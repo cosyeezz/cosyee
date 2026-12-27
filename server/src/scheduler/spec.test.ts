@@ -83,6 +83,9 @@ describe('parsePayload', () => {
   });
 
   it('agent：后端、会话策略、思考强度', () => {
+    const kiro = { kind: 'agent', prompt: 'p', cwd: '/w', backend: 'kirocli', session: 'new' };
+    expect(parsePayload(kiro)).toMatchObject(kiro);
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) fails(() => parsePayload({ ...kiro, effort }), 'bad_spec');
     expect(parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'claude', session: 'new' }))
       .toMatchObject({ kind: 'agent', backend: 'claude', session: 'new', cwd: '/w' });
     expect(parsePayload({ kind: 'agent', prompt: 'p', cwd: '/w', backend: 'claude', session: 'new', effort: 'max' }))

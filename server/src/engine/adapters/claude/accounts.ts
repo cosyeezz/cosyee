@@ -1,9 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { AccountEntry, AccountRef, EngineAccountInfo } from '@cosyee/shared';
-import { apiSettingsEnv, applyApiEnv, readApiConfigAsync, withEffectiveModels, type ApiConfig, type ApiGroupMaps } from '../../../accounts/api-config.js';
-import { isIsolatedDir } from '../../../accounts/isolated.js';
-import { baseClaudeHome, encodeCwd, isSafeId } from '../../../paths.js';
+import type { AccountEntry, AccountRef, ApiModelMap, EngineAccountInfo } from '@cosyee/shared';
+import { encodeCwd, isSafeId } from '../../shared/pathIds.js';
 import { EngineFault, fault, type AccountSite, type Placement, type SandboxMount } from '../../contract.js';
 import { isTesting } from '../../runtime/diagnostic.js';
 import { resolveCli } from './cli.js';
@@ -45,26 +43,32 @@ export interface ClaudeBridge {
   fetch(input: string | URL, init?: RequestInit): Promise<Response>;
 }
 
+type ApiGroupMaps = Record<string, { models: ApiModelMap }>;
+
+export interface SiteApi {
+  codebuddy?: { accountId: string };
+  kiro: boolean;
+  apply(env: Record<string, string>, unset: Set<string>, baseUrl?: string): void;
+}
+
 export interface AccountOptions {
   machine: string;
   accounts: ClaudeAccounts;
   /** 宿主机原有的共享目录（其他账号的 projects 链接指向这里）。 */
-  baseHome?: string;
-  /** 本机账号服务合并凭据文件、SQLite 元数据和分组模型。不可再回退到裸文件。 */
-  resolveApi?(id: string, dir: string | null): ApiConfig | null;
+  baseHome: string;
+  resolveApi(id: string, dir: string | null, groups?: ApiGroupMaps): SiteApi | null | Promise<SiteApi | null>;
   platform?: NodeJS.Platform;
   placement?: () => Pick<Placement, 'fetch' | 'spawn' | 'resolve'>;
   /** 注册或更新指定账号的网关路由，返回只监听回环的 Claude API 入口。 */
   bindBridge?(binding: ClaudeBridge): Promise<string>;
-  /** 判断目录是否属于虚拟机独立账号根；默认使用 isIsolatedDir(dir, 'claude')。 */
-  isIsolatedDir?(dir: string): boolean;
+  isIsolatedDir(dir: string): boolean;
 }
 
 export class AccountSites {
   readonly base: string;
   private readonly loggingIn = new Set<string>();
   constructor(private o: AccountOptions) {
-    this.base = o.baseHome ?? baseClaudeHome();
+    this.base = o.baseHome;
   }
 
   private ref(accountId: string, type = 'claude'): AccountRef {
@@ -121,8 +125,7 @@ export class AccountSites {
     }
     const home = dir ?? this.base;
     if (!(await fs.stat(home).catch(() => null))?.isDirectory()) throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号目录不可用');
-    const api = this.o.resolveApi ? this.o.resolveApi(id, dir)
-      : withEffectiveModels(await readApiConfigAsync(dir), apiGroups ?? {});
+    const api = await this.o.resolveApi(id, dir, apiGroups);
     if ((entry.api || entry.kiro || entry.codebuddy) && !api ||
         entry.codebuddy?.accountId !== api?.codebuddy?.accountId || !!entry.kiro !== !!api?.kiro) {
       throw fault('ACCOUNT_UNAVAILABLE', 'Claude 账号配置不可用');
@@ -130,7 +133,7 @@ export class AccountSites {
     return { dir, home, api };
   }
 
-  private async bridge(id: string, api: ApiConfig) {
+  private async bridge(id: string, api: SiteApi) {
     const { bindBridge, placement } = this.o;
     if (!bindBridge || !placement) throw fault('EGRESS_BLOCKED', 'Claude 账号桥接未就绪');
     const upstream = api.codebuddy ? this.ref(api.codebuddy.accountId, 'codebuddy') : this.ref(id, 'kirocli');
@@ -158,7 +161,7 @@ export class AccountSites {
 
   private isIsolated(dir: string | null): boolean {
     if (!dir) return false;
-    return this.o.isIsolatedDir ? this.o.isIsolatedDir(dir) : isIsolatedDir(dir, 'claude');
+    return this.o.isIsolatedDir(dir);
   }
 
   async site(id: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
@@ -198,13 +201,13 @@ export class AccountSites {
       unset.add('CLAUDE_SECURESTORAGE_CONFIG_DIR');
     }
     if (api) {
+      let baseUrl: string | undefined;
       if (api.codebuddy || api.kiro) {
         const url = await this.bridge(id, api);
-        api.baseUrl = url.href.replace(/\/$/, '');
+        baseUrl = url.href.replace(/\/$/, '');
         if (sandbox) site.loopback = [Number(url.port)];
       }
-      for (const key of Object.keys(apiSettingsEnv(api))) unset.add(key);
-      applyApiEnv(env, api);
+      api.apply(env, unset, baseUrl);
     } else if (dir || sandbox) {
       for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL']) unset.add(k);
     }

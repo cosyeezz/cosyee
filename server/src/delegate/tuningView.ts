@@ -6,7 +6,7 @@ import { CODEX_DELEGATE_DISABLED_FEATURES, CODEX_LOCKED_DISABLED_FEATURES, codex
 import { DSH_DISABLED_PLUGINS, DSH_LOCKED_DISABLED_PLUGINS, dshEffectiveDisabledPlugins } from '../engine/adapters/dsh/profile.js';
 import { KIROCLI_EXCLUDED_TOOLS, KIROCLI_LOCKED_EXCLUDED_TOOLS, kiroEffectiveExcludedTools } from '../engine/adapters/kirocli/protocol.js';
 import { NATIVE_SUBAGENT_TOOLS } from './mcp.js';
-import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './parse/claude.js';
+import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from '../engine/host/claudeDelegateProtocol.js';
 
 interface BackendTuningInfo {
   /** deny = 名单里的被禁用；allow = 名单里的才可用（agy 子代理工具表） */

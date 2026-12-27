@@ -5,13 +5,29 @@
 // 虚拟机里登录的账号（isVmKiro）不经 kiro.rs，账号目录本身就是 KIRO_HOME；两种账号只能在各自的模式里使用。
 import path from 'node:path';
 import type { KiroCredentialState } from '@cosyee/shared';
-import type { AcpAccountRef, AcpAccountSource } from '../delegate/parse/acp.js';
 import { kirocliHomeRoot } from '../paths.js';
 import { isLegacyKiro, isVmKiro, readApiConfig, vmKiroLoggedIn } from './api-config.js';
 import { isIsolatedDir } from './isolated.js';
 
 type KiroCandidate = { id: string; dir: string; label: string; disabled?: boolean };
 type KiroTarget = { dir: string; generation?: number; label?: string };
+
+interface AcpAccountRef {
+  id: string;
+  /** 创建进程时的账号代次，旧进程的事件不能归到重登后的账号。 */
+  generation?: number;
+  /** 账号数据目录；null 表示 CLI 自己的默认目录 */
+  dir: string | null;
+  label?: string;
+}
+
+interface AcpAccountSource {
+  activeAccount(): AcpAccountRef | null;
+  accountFor(id: string): AcpAccountRef | null;
+  /** null 表示登录状态未知 */
+  isLoggedIn?(): boolean | null;
+  isAccountLoggedIn?(id: string): boolean | null;
+}
 
 export interface KirocliAccountDeps {
   /** 全部 Kiro 账号；只有自动选择或旧调用方才需要枚举。 */

@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountService } from './accounts/account-service.js';
 import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
@@ -44,7 +43,6 @@ import {
   isLocalCodeBuddyGatewayUrl,
   patchArgs,
 } from './engine/adapters/dsh/profile.js';
-import { bareModel, decodeZstdFrames, DshUsageAdapter, findDshSessionLog, parseDshTurnUsage, readDshSessionLog } from './delegate/usage/dshUsage.js';
 import { sanitize, StateStore } from './workspaces.js';
 import { testDual } from './engine/testing/testDual.js';
 
@@ -110,8 +108,6 @@ const API_KEY = 'sk-test-secret-key-123456';
 const TOKEN = 'platform-secret-token-abcdef';
 const PLATFORM = 'https://platform.test';
 const API = 'https://api.test';
-
-const zstd = (zlib as unknown as { zstdCompressSync?: (b: Buffer) => Buffer }).zstdCompressSync;
 
 function makePkg(root: string, version = '0.2.2-rc.5'): string {
   const pkg = path.join(root, 'node_modules', '@deepseek-ai', 'dsh');
@@ -566,123 +562,6 @@ describe('凭据与平台响应解析', () => {
     expect(platformBrowserUrl('https://evil.test/dsh/authorize', PLATFORM, '/dsh/authorize')).toBeNull();
     expect(platformBrowserUrl(`${PLATFORM}/other`, PLATFORM, '/dsh/authorize')).toBeNull();
     expect(platformBrowserUrl(42, PLATFORM, '/dsh/authorize')).toBeNull();
-  });
-});
-
-// ───────────── 用量 ─────────────
-
-function logLines(turn: number, reqs: { id: string; input: number; read?: number; write?: number; output: number; reasoning?: number; tools?: string[] }[], ended = true): string {
-  const out = [JSON.stringify({ type: 'turn/start', data: { turn } })];
-  for (const r of reqs) {
-    out.push(
-      JSON.stringify({
-        type: 'assistant/message',
-        data: {
-          turn,
-          message: {
-            id: r.id,
-            source: { model: 'deepseek-v4-flash' },
-            content: [{ type: 'text', text: 'hi' }, ...(r.tools ?? []).map((id) => ({ type: 'tool-call', id }))],
-          },
-          usage: { inputTokens: r.input, cacheReadTokens: r.read ?? 0, cacheWriteTokens: r.write ?? 0, outputTokens: r.output, reasoningTokens: r.reasoning ?? 0 },
-        },
-      }),
-    );
-  }
-  if (ended) out.push(JSON.stringify({ type: 'turn/end', data: { turn } }));
-  return out.join('\n') + '\n';
-}
-
-describe('DshUsageAdapter', () => {
-  it('会话日志：多帧 zstd 解码（坏帧跳过），只取最后一轮，同 id 覆盖', async () => {
-    const text = logLines(1, [{ id: 'm0', input: 1, output: 1 }]) + logLines(2, [{ id: 'm1', input: 100, read: 900, output: 20, reasoning: 5, tools: ['t1'] }, { id: 'm1', input: 120, read: 900, output: 30 }]);
-    const parsed = parseDshTurnUsage(text);
-    expect(parsed.turn).toBe(2);
-    expect(parsed.ended).toBe(true);
-    expect(parsed.requests).toEqual([{ messageId: 'm1', turn: 2, input: 120, read: 900, create: 0, output: 30, reasoning: 0, model: 'deepseek-v4-flash', tools: [] }]);
-    expect(parseDshTurnUsage(logLines(3, [], false)).ended).toBe(false);
-
-    if (!zstd) return;
-    const half = Math.floor(text.length / 2);
-    const buf = Buffer.concat([zstd(Buffer.from(text.slice(0, half))), zstd(Buffer.from(text.slice(half))), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2])]);
-    expect(decodeZstdFrames(buf)).toBe(text);
-
-    const sid = 'sess-0123456789';
-    const sdir = path.join(tmp, 'home', 'sessions', 'F--proj', sid);
-    fs.mkdirSync(sdir, { recursive: true });
-    fs.writeFileSync(path.join(sdir, 'session.v4.jsonl.zstd'), buf);
-    expect(findDshSessionLog(path.join(tmp, 'home'), sid)).toBe(path.join(sdir, 'session.v4.jsonl.zstd'));
-    expect(findDshSessionLog(path.join(tmp, 'home'), '../x')).toBeNull();
-    expect(await readDshSessionLog(path.join(tmp, 'home'), sid)).toBe(text);
-  });
-
-  it('usage_update 缺 messageId 也出 live 估算点；tool_call 挂到最近的点；settle 按顺序写回同 id 且补多出的请求（不双计）', async () => {
-    let log: string | null = null;
-    const sleep = vi.fn(async () => {
-      log = logLines(1, [
-        { id: 'm0', input: 100, read: 800, output: 15, tools: ['call-0'] },
-        { id: 'm1', input: 50, read: 950, output: 40, reasoning: 12, tools: ['call-1'] },
-        { id: 'm2', input: 30, read: 970, output: 20 },
-      ]);
-    });
-    const a = new DshUsageAdapter({
-      sessionId: 's1',
-      turnId: 't1',
-      home: null,
-      model: '["deepseek-official","deepseek-v4-pro"]',
-      readLog: async () => log,
-      sleep,
-      settleMs: 300,
-    });
-    expect(a.wants('agent_message_chunk')).toBe(true);
-    expect(a.wants('plan')).toBe(false);
-    // 还没有 messageId（纯工具调用请求）也立即出估算点
-    const [liveEst] = a.push({ sessionUpdate: 'usage_update', used: 900, size: 1_000_000 });
-    expect(liveEst).toMatchObject({ id: 'dsh:s1:live:t1:1', input: 900, output: 0, estimated: true, model: 'deepseek-v4-pro' });
-    expect(a.window()).toBe(1_000_000);
-    const [liveWithTool] = a.push({ sessionUpdate: 'tool_call', toolCallId: 'call-0' });
-    expect(liveWithTool).toMatchObject({ id: 'dsh:s1:live:t1:1', tools: ['call-0'] });
-
-    a.push({ sessionUpdate: 'agent_message_chunk', messageId: 'm1' });
-    const [est] = a.push({ sessionUpdate: 'usage_update', used: 1000, size: 1_000_000 });
-    expect(est).toMatchObject({ id: 'dsh:m1', input: 1000, output: 0, estimated: true, model: 'deepseek-v4-pro' });
-    expect(a.push({ sessionUpdate: 'usage_update', used: 1000 })).toEqual([]);
-    const [withTool] = a.push({ sessionUpdate: 'tool_call', toolCallId: 'call-1' });
-    expect(withTool?.tools).toEqual(['call-1']);
-    expect(a.push({ sessionUpdate: 'tool_call', toolCallId: 'call-1' })).toEqual([]);
-
-    const exact = await a.settle();
-    expect(sleep).toHaveBeenCalled();
-    expect(exact).toEqual([
-      { id: 'dsh:s1:live:t1:1', turn: 0, input: 100, create: 0, read: 800, rate: expect.closeTo(800 / 9, 5), output: 15, at: expect.any(Number), tools: ['call-0'], model: 'deepseek-v4-flash' },
-      { id: 'dsh:m1', turn: 0, input: 50, create: 0, read: 950, rate: 95, output: 40, at: expect.any(Number), tools: ['call-1'], model: 'deepseek-v4-flash' },
-      { id: 'dsh:m2', turn: 0, input: 30, create: 0, read: 970, rate: 97, output: 20, at: expect.any(Number), model: 'deepseek-v4-flash' },
-    ]);
-    expect(exact.every((p) => p.estimated === undefined)).toBe(true);
-    expect(a.reasoningOf('dsh:m1')).toBe(12);
-  });
-
-  it('连续纯工具请求（全部缺 messageId）依次出 live 点，settle 按顺序覆盖同一批 id 且不双计', async () => {
-    const log = logLines(1, [
-      { id: 'req-1', input: 200, read: 300, output: 10 },
-      { id: 'req-2', input: 100, read: 500, output: 20 },
-    ]);
-    const a = new DshUsageAdapter({ sessionId: 's2', turnId: 't2', home: null, readLog: async () => log, sleep: async () => {}, settleMs: 100 });
-    const [p1] = a.push({ sessionUpdate: 'usage_update', used: 500 });
-    const [p2] = a.push({ sessionUpdate: 'usage_update', used: 600 });
-    expect(p1?.id).toBe('dsh:s2:live:t2:1');
-    expect(p2?.id).toBe('dsh:s2:live:t2:2');
-    const exact = await a.settle();
-    expect(exact.map((p) => p.id)).toEqual(['dsh:s2:live:t2:1', 'dsh:s2:live:t2:2']);
-    expect(exact[0]).toMatchObject({ input: 200, read: 300, output: 10 });
-    expect(exact[1]).toMatchObject({ input: 100, read: 500, output: 20 });
-  });
-
-  it('读不到日志：settle 不出点，估算点保留', async () => {
-    const a = new DshUsageAdapter({ sessionId: 's1', home: null, readLog: async () => null, sleep: async () => {}, settleMs: 300 });
-    expect(await a.settle()).toEqual([]);
-    expect(bareModel('deepseek-official/deepseek-v4-flash')).toBe('deepseek-v4-flash');
-    expect(bareModel('["deepseek-account","deepseek-v4-pro"]')).toBe('deepseek-v4-pro');
   });
 });
 

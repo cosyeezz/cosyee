@@ -845,6 +845,15 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(limitCalls).toBe(0);
   });
 
+  it('账号引用与登录状态区分账号不存在、未登录、凭据状态未知', () => {
+    const { acc, baseHome } = setup({ resolveCodex: () => null });
+    expect(acc.accountFor('missing')).toBeNull();
+    expect(acc.loggedIn('missing')).toBeNull();
+    expect(acc.loggedIn('default')).toBe(false);
+    fs.writeFileSync(path.join(baseHome, 'auth.json'), '{}');
+    expect(acc.loggedIn('default')).toBe('unknown');
+  });
+
   it('默认账号用账号根目录下的 default，不碰 ~/.codex；未登录也不被当孤儿清理；重登写进该目录', async () => {
     let procRef = makeFakeProc();
     let lastHome = '';

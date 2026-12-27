@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateJobInfo, DelegateNotification } from '@cosyee/shared';
 import { pathKey } from '../paths.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { createCodexAdapter } from '../engine/adapters/codex/index.js';
+import { createCodexAdapter } from '../engine/host/codexFamily.js';
 import type { DriverProcess } from '../engine/contract.js';
 import { createDelegateBackend } from '../engine/host/delegateBackend.js';
 import { createHostTestRegistry } from '../engine/runtime/testing.js';
@@ -908,36 +908,36 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     expect(disk1?.unreadNotifications?.[0]?.description).toBe('长输出任务');
     expect(disk1?.unreadNotifications?.[0]?.result).toBe('');
 
-    // 模拟重启：restore() 恢复 unread，compactNote() 仍列出该未读结果
+    // 模拟重启：restore() 恢复 unread，仍列出该未读结果
     const jobs2 = new DelegateJobs({
+      sessionId: sid,
       git: noGit,
       limiter: new WorkspaceLimiter(),
       ...rec.ports(sid),
     });
-    const noteBefore = jobs2.compactNote();
-    expect(noteBefore).toContain(notif.resultId!);
-    expect(noteBefore).toContain('长输出任务');
+    expect(jobs2.unreadResultIds(sid)).toEqual([notif.resultId]);
 
     // 只读第一段（offset 0，未到结尾）：仍保留在 unread 与磁盘上
     const rPart1 = await jobs2.callTool('delegate_result', { result_id: notif.resultId, offset: 0 }, makeCtx(), 'tu-res1', new AbortController().signal);
     expect(rPart1.content[0].text).toContain('continue with offset: 20000');
     await jobs2.flushPersist();
-    expect(jobs2.compactNote()).toContain(notif.resultId!);
+    expect(jobs2.unreadResultIds(sid)).toEqual([notif.resultId]);
     expect(rec.readJobs(sid)?.unreadNotifications).toHaveLength(1);
 
     // 读完剩余段（offset 20000）：标已读并立即落盘
     const rPart2 = await jobs2.callTool('delegate_result', { result_id: notif.resultId, offset: 20000 }, makeCtx(), 'tu-res2', new AbortController().signal);
     expect(rPart2.isError).toBeUndefined();
     await jobs2.flushPersist();
-    expect(jobs2.compactNote()).toBeNull();
+    expect(jobs2.unreadResultIds(sid)).toEqual([]);
     expect(rec.readJobs(sid)?.unreadNotifications).toBeUndefined();
 
     // 再次重启后不再出现已读结果
     const jobs3 = new DelegateJobs({
+      sessionId: sid,
       git: noGit,
       limiter: new WorkspaceLimiter(),
       ...rec.ports(sid),
     });
-    expect(jobs3.compactNote()).toBeNull();
+    expect(jobs3.unreadResultIds(sid)).toEqual([]);
   });
 });

@@ -30,14 +30,6 @@ interface TurnInfo {
   error: TurnError | null;
 }
 
-export interface TokenUsageBreakdown {
-  totalTokens: number;
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  reasoningOutputTokens: number;
-}
-
 interface CodexModel {
   id: string;
   model: string;
@@ -102,7 +94,6 @@ export const SR = {
 
 const isObj = (v: unknown): v is JsonObj => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
-const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
 /** 通知所属线程：大多数在 params.threadId，thread/started 在 params.thread.id */
 export function threadIdOf(params: unknown): string | null {
@@ -129,31 +120,6 @@ export function parseTurn(v: unknown): TurnInfo | null {
     rawStatus: s,
     error: e ? { message: str(e.message) ?? '', codexErrorInfo: e.codexErrorInfo ?? null, additionalDetails: str(e.additionalDetails) } : null,
   };
-}
-
-interface ParsedTokenUsage {
-  total: TokenUsageBreakdown;
-  last: TokenUsageBreakdown;
-  modelContextWindow: number | null;
-}
-
-export function parseTokenUsage(v: unknown): ParsedTokenUsage | null {
-  if (!isObj(v)) return null;
-  const b = (x: unknown): TokenUsageBreakdown | null => {
-    if (!isObj(x)) return null;
-    return {
-      totalTokens: num(x.totalTokens) ?? 0,
-      inputTokens: num(x.inputTokens) ?? 0,
-      cachedInputTokens: num(x.cachedInputTokens) ?? 0,
-      outputTokens: num(x.outputTokens) ?? 0,
-      reasoningOutputTokens: num(x.reasoningOutputTokens) ?? 0,
-    };
-  };
-  const total = b(v.total);
-  if (!total) return null;
-  const rawWin = num(v.modelContextWindow);
-  const modelContextWindow = rawWin !== null && rawWin > 0 ? rawWin : null;
-  return { total, last: b(v.last) ?? total, modelContextWindow };
 }
 
 export function parseModelPage(res: unknown): ModelListPage {

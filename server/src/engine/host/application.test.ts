@@ -96,8 +96,8 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
   const { store } = dual.local;
   const { mailbox } = dual.local;
   const resume = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
-  const ids = [id, ...['3', '4', '5', '6', '7'].map(c => c + id.slice(1))];
-  const remote = ids[5]!;
+  const ids = [id, ...['3', '4', '5', '6', '7', '8', '9', 'a'].map(c => c + id.slice(1))];
+  const remote = ids[5]!, compacting = ids[6]!, stopped = ids[7]!, asking = ids[8]!;
   const msg = { id: 'held', text: 'text', createdAt: 42, mode: 'later', state: 'held', heldReason: 'restart' } as const;
   try {
     for (const sid of ids) {
@@ -110,23 +110,38 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     const item = { messageId: msg.id, content: [{ type: 'text' as const, text: msg.text }], mode: 'queue' as const, at: 42 };
     store.enqueue(reserved, item);
     expect(store.receipts.reserve(reserved, 'uncertain', [item])).toBeTruthy();
-    seedLegacyQueue(dir, ids[3]!, [{ ...msg, heldReason: 'compact' }]);
+    for (const sid of [ids[3]!, compacting, stopped, asking]) seedLegacyQueue(dir, sid, [{ ...msg, heldReason: 'compact' }]);
+    for (const sid of [compacting, stopped, asking]) {
+      store.writeCompaction(sid, { id: 'manual', origin: 'manual', stage: 'compact', attempt: 1, resume: false, startedAt: 1 });
+    }
+    const start = vi.fn();
+    const runner = manager['recoveryRunner'].bind(manager);
+    vi.spyOn(manager as never, 'recoveryRunner').mockImplementation(((...args: Parameters<typeof runner>) =>
+      [compacting, stopped, asking].includes(args[0]) ? { start: () => start(args[0]) } : runner(...args)) as never);
     await Promise.all([manager.startRecovery(), manager.startRecovery()]);
     // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
     expect(resume).not.toHaveBeenCalled();
     expect(manager.hasPendingResume(id)).toBe(true);
     expect(manager.hasPendingResume(ids[1]!)).toBe(true);
     expect(manager.hasPendingResume(reserved)).toBe(false);
-    expect(manager.hasPendingResume(ids[3]!)).toBe(false);
+    expect(manager.hasPendingResume(ids[3]!)).toBe(true);
+    // 压缩记录已落盘但没开轮：错峰打开会话接着压，暂扣留到压缩结束。
+    for (const sid of [compacting, stopped, asking]) expect(manager.hasPendingResume(sid)).toBe(true);
+    expect(mailbox.holdReasons(compacting)).toEqual(['compact']);
     const scheduledRemote = manager.hasPendingResume(remote);
     expect(() => manager.forgetSession(ids[1]!)).toThrow(/未完成/);
     expect(await mailbox.cancel(ids[1]!, msg.id)).toMatchObject({ ok: true });
     manager.forgetSession(ids[1]!);
     expect(manager.hasPendingResume(ids[1]!)).toBe(false);
     expect(await mailbox.cancel(ids[4]!, msg.id)).toMatchObject({ ok: true });
-    await vi.advanceTimersByTimeAsync(6000);
+    // 错峰等待期间用户停止或出现待回应，到点不能再打开会话。
+    vi.spyOn(manager as never, 'hasPendingPrompt').mockImplementation(((sid: string) => sid === asking) as never);
+    manager['stops']!.set(stopped, { kind: 'interrupted', reason: '用户停止', attempts: 0, state: 'stopped', at: 1 });
+    await vi.advanceTimersByTimeAsync(9000);
     expect(scheduledRemote).toBe(false);
-    expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id]]);
+    expect(start.mock.calls).toEqual([[compacting]]);
+    expect(mailbox.holdReasons(compacting)).toEqual(['compact']);
+    expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id], [ids[3], msg.id]]);
     expect(store.receipts.hasPending(reserved)).toBe(true);
     expect(mailbox.queue(remote)).toMatchObject([{ id: msg.id, text: msg.text, held: 'restart' }]);
     expect(mailbox.entries(reserved)).toMatchObject([{ id: msg.id, text: msg.text, mode: msg.mode, at: msg.createdAt, state: 'unknown' }]);
@@ -140,7 +155,8 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
   const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
   const fresh = '3' + id.slice(1);
   try {
-    store.save({ sessionId: id, engine: 'claude', cwd: dir, account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
+    store.save({ sessionId: id, kind: 'chat', model: config.model, cwd: dir, createdAt: 1, lastActiveAt: 1, revision: 0,
+      account: { machine: 'local', type: 'claude', accountId: 'default' } });
     seedLegacyQueue(dir, id, [{ id: 'old', text: 'old', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
     sessionStore.setConfig(fresh, { ...config });
     await Promise.all([manager.openMailbox(), manager.openMailbox()]);
@@ -283,7 +299,7 @@ it('ends only the matching handoff on asynchronous send failure, including cance
     for (const code of ['CANCELLED', 'TRANSPORT_LOST']) {
       manager['activeHandoffs'].set(id, {
         info: { state: 'preparing' }, cwd: dir, writer: runner, writerMessageId: 'current',
-        jobs: { endWrapUp }, heldIds: new Set(),
+        jobs: { endWrapUp },
       } as never);
       onSendFailed('old', { code });
       expect(manager['activeHandoffs'].has(id)).toBe(true);

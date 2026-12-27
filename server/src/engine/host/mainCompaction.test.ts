@@ -161,7 +161,7 @@ it.each(MAIN_ENGINE_IDS)('%s 摘要无编号时只补回本会话未读引用，
   expect(text).toContain(`【未读委派结果】用 delegate_result 读取：\nresult_id ${id}`);
   expect(text.split(id)).toHaveLength(2);
   expect(await sendAndWait(h, '再继续')).not.toContain(id);
-  expect(jobs.compactNote()).toContain(id);
+  expect(jobs.unreadResultIds(sessionId)).toEqual([id]);
   expect(jobs.pendingNotifications()).toEqual([]);
   expect(JSON.stringify(await read(text.match(/res_[a-f0-9]{32}/)![0]))).toContain('正文-' + id);
   expect(h.main.compactContext() ?? '').not.toContain(id);
@@ -174,7 +174,7 @@ it.each(MAIN_ENGINE_IDS)('%s 不回注其他会话的结果', async engine => {
   const jobs = new DelegateJobs({ sessionId: 'other', persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'other', status: 'done', result: '' }] }) } as never });
   const h = await open({ sessionId: randomUUID(), jobs, engine });
-  expect(jobs.compactNote()).toContain(id);
+  expect(jobs.unreadResultIds('other')).toEqual([id]);
   await finishCompact(h);
   expect(await sendAndWait(h, '继续')).not.toContain(id);
   expect(h.main.compactContext() ?? '').not.toContain(id);

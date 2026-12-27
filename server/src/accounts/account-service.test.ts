@@ -1542,7 +1542,7 @@ it.each([4, 100])('%i 个账号：单键改名、读取和账本不重扫、不�
   expect(service.subagentModelSource({ family: 'codebuddy', id: key.id })).toBeUndefined();
   const options = service.subagentAccounts(false);
   expect(options).toHaveLength(count);
-  expect(options.at(-1)).toEqual({ id: key.id, backend: 'agy', group: 'agy', label: '目标' });
+  expect(options.at(-1)).toEqual({ id: key.id, backend: 'agy', group: 'agy', label: '目标', subscription: true });
   options[0].label = '修改副本';
   expect(service.subagentAccounts(true)[0].label).toBe(keys[0].id);
   const usage = service.accountUsage(keys[0]);
@@ -1717,7 +1717,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     capturedLocalDual = createDual(opts);
     return capturedLocalDual;
   });
-  const { createCodeBuddyHost } = await import('../engine/adapters/codebuddy/host.js');
+  const { createCodeBuddyHost } = await import('../engine/host/assemble.js');
   const { accountCandidates } = await import('../delegate/routes.js');
   const gateway = await import('../codebuddy/gateway.js');
   const checkin = await import('../checkin/service.js');

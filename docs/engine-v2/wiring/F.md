@@ -38,7 +38,7 @@
 | `cards.ts` | `SessionCards`：question/plan 请求同步、计划/意图/压缩卡倒计时、hold/retime、reply 校验与 onApproved、cancel。一个会话只有一组计时器；浏览器断线不重建。 |
 | `main.ts` | `stopInfo`、`MainSession`（事件镜像、cards 同步、stop 落盘/自动重试/到点 onReset、watch/publish、hostSnapshot/refreshHostCards/refreshDecisions、send/configure/cancelQueued/rewind/interrupt/detach、`cancelRetry` 对已 stopped 且无 retryAt 的记录幂等早退）、`MainSessions`（active 共享观察者、open/resume/observe/deliver/updated/release/dispose；`attach` 已有 current 时复用当前句柄并刷新元数据）；配置 `MainOptions.decisions` 时在 `turn.end`/`compaction` 驱动压缩周期与纪要提醒。 |
 | `routes.ts` | `engineRoute(sessions, method, url, readBody?)`：全部 `ENGINE_ROUTES`（engines/accounts/models/quota/tools/skills/mcp/policy/session/context/invoke），严格参数校验、HTTP 状态映射、`invoke` 能力白名单。 |
-| `bridge.ts` | `EngineSocketBridge`：浏览器 WebSocket 消息桥；复用 `ServerMsg`（契约已含会话帧可选 `epoch/seq`），仅保留 subscribe 顶层 `epoch/seq` 兼容旧前端；订阅维护请求列表与 watch 缓冲（有效游标即时放行；快照/补发追到订阅水位后才放行 watch）；除 `later` 外发送前按能力预判 steer/queue；提供 `addClient/removeClient/handle/dispose` 与给 G 组 mirror 用的原始事件 `subscribe(sessionId, after, receive, machine?)`。 |
+| `bridge.ts` | `EngineSocketBridge`：浏览器 WebSocket 消息桥；复用 `ServerMsg`（契约已含会话帧可选 `epoch/seq`），仅保留 subscribe 顶层 `epoch/seq` 兼容旧前端；订阅维护请求列表与 watch 缓冲（有效游标即时放行；快照/补发追到订阅水位后才放行 watch）；除 `later` 外发送前按能力预判 steer/queue；提供 `addClient/removeClient/handle/dispose` 与原始事件订阅接口 `subscribe(sessionId, after, receive, machine?)`。 |
 
 ### 纪要与压缩接入语义（P1-a）
 
@@ -54,8 +54,8 @@
 - 订阅语义：
   - 无游标/游标失效/epoch 替换：`EngineSession.events(after)` 先产出 snapshot，桥映射为旧快照帧并全部附该 snapshot 的 `epoch/seq`：`status`、`mode`（有 permissionMode）、`stop`、`replay`（当前回合消息）、`queue`、`prompts`、`delegates`、`browser_cards`、`vault_cards`、`decisions`（仅配置了 `MainOptions.decisions` 宿主时发送，经 `bridge.ts` 转发）、`settings`（有 model/effort/permissionMode 任一存在时）、`context`（有 `detail` 时）。
   - 同 epoch 有效游标：只转发游标之后的事件帧，不重发完整快照；游标恰在当前水位时立即放行订阅期间缓冲的 watch 帧；若游标落后，缓冲的 watch 帧在补发事件追到订阅时水位后才放行，保证全部重放帧都排在 watch 帧之前；若需要等待快照，watch 帧排在快照帧之后。已知兜底（接受为已知项）：`info()` 探测订阅时水位失败且游标落后多条时，拿不到水位只能退回首个事件/snapshot 放行 watch（避免订阅永久挂起），此时 watch 帧可能夹在剩余重放帧中间。`request`/`request.closed` 同时产出当前 `prompts` 帧，请求列表由订阅自身按事件维护（不依赖 `MainSession.track` 迭代时序），断线期间新增的卡片也能在补发时恢复。
-  - `unsubscribe`/`removeClient` 会 abort 迭代器并置 stopped/active 标记；异步等待中的旧订阅不会再转发（满足 G mirror「注销后不得再转发上一次订阅事件」）。重复订阅替换旧订阅；草稿/不存在会话先回旧空快照（status idle、空 queue/prompts/卡片），`send` 后自动挂到新 `MainSession`。
-  - 原始 `bridge.subscribe` 直接透传 `EngineEvent`（含 snapshot/usage/compaction 等旧 `ServerMsg` 无法表达的事件），供 G 组 mirror 使用。
+  - `unsubscribe`/`removeClient` 会 abort 迭代器并置 stopped/active 标记；异步等待中的旧订阅不会再转发。重复订阅替换旧订阅；草稿/不存在会话先回旧空快照（status idle、空 queue/prompts/卡片），`send` 后自动挂到新 `MainSession`。
+  - 原始 `bridge.subscribe` 直接透传 `EngineEvent`（含 snapshot/usage/compaction 等旧 `ServerMsg` 无法表达的事件）。网页通过 `Socket` 按会话编号订阅，由 `useSessionStream` 处理映射后的消息，不直接调用此接口。
 - 事件到 `ServerMsg` 映射：
   - `message` → `event { e: data }`（客户端 reducer 不变）。
   - `status` → `status`；`turn.start` → `status running`；`turn.end` → `status idle/error`；`closed` → `status exited/error`；相同 status/error 去重。
@@ -105,7 +105,7 @@
 
 ## 契约问题 / 缺口清单
 
-1. **WebSocket 游标已入契约**：`shared/src/protocol.ts` 的 `ClientMsg subscribe` 已带可选 `after?: { epoch: string; seq: number }`，会话事件/快照帧已带可选 `epoch?/seq?`；`bridge.ts` 的 `BridgeMsg = ServerMsg`，仅保留 subscribe 顶层 `epoch`/`seq` 兼容旧前端。`ServerMsg` 也已包含 `engine.topology` 等新增帧。G 组 `mirror.ts` 的 `SubscribeEngine` 目前由 `EngineSocketBridge.subscribe` 适配。
+1. **WebSocket 游标已入契约**：`shared/src/protocol.ts` 的 `ClientMsg subscribe` 已带可选 `after?: { epoch: string; seq: number }`，会话事件/快照帧已带可选 `epoch?/seq?`；`bridge.ts` 的 `BridgeMsg = ServerMsg`，仅保留 subscribe 顶层 `epoch`/`seq` 兼容旧前端。`ServerMsg` 也已包含 `engine.topology` 等新增帧。网页实际由 `Socket` 按会话编号重订，未使用独立游标镜像。
 2. **`EngineQueueItem` 与旧 `QueueItem` 差异**：字段名/内容形态/mode 枚举不同；桥映射 `queue→later`、`steer/now→next`，`now` 无法在旧队列 UI 区分，`source/meta` 丢失；旧 `QueueItem.held`（compact/restart 暂存）在引擎新模型中无对应。若第 2 步新 UI 直接读 `EngineEvent` 可保留完整语义。
 3. **`EngineSettings` 与旧 `AppliedSettings` 差异**：新 `effort: string | null`，旧为 `Effort` 联合；`ultracode/ultracodeAvailable` 新模型无字段。桥只映射字符串 effort 与 model，其余字段丢弃。
 4. **`EngineContextUsage` 与旧 `ContextUsage` 差异**：旧 `context` 帧需要完整 `ContextUsage`，新结构只在 `detail?: ContextUsage` 存在时可无损映射；无 detail 时桥不发 `context`（旧 UI 会退回 HTTP context 读取）。live context 事件同理。

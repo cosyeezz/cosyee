@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { PLAN_APPROVED_NOTE } from '../../../claude/notices.js';
+import { PLAN_APPROVED_NOTE } from '../../shared/planReply.js';
 import { fixture, mcp, prompt } from './common/fixture.js';
 import { Bridge } from './common/resources.js';
 

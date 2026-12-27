@@ -1,4 +1,4 @@
-import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
+import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import type { MainRetryActions } from '../host/engineAvailability.js';
 import { MainRuntime } from '../host/mainRuntime.js';
 import { Store } from '../runtime/store.js';
 import { fixture } from '../runtime/fake-adapter.js';
+import { seedBlockedHead } from '../testing/blockedHead.js';
 import type { InternalJob, JobCtx } from '../../scheduler/index.js';
 import { EngineSocketBridge, type BridgeMsg } from './bridge.js';
 import { MainSessions } from './main.js';
@@ -352,7 +353,7 @@ it('系统重试受理未开轮的副本重启不复投，原库匹配开轮后�
     expect(cold.store.receipts.systemHead('s', attempt)).toBe(messageId);
     expect(await cold.main.retry(true)).toBe(false);
     expect(await cold.main.retry()).toBe(false);
-    await cold.session.resumeQueue(() => true);
+    await cold.session.registry.mailbox.wakeHead('s');
     expect(cold.store.receipts.blocked('s')).toMatchObject([{ attempt, item: { messageId,
       source: 'system', content: [{ type: 'text', text: retryText }] } }]);
     expect(cold.prompts).toEqual([]);
@@ -502,7 +503,7 @@ it.each(['先订阅', '先轮询', '首轮挂起再轮询', '普通中断', '暂
       await poll();
       expect(f.requests).toEqual([]);
       const session = await registry.session('s');
-      await session.resumeQueue(() => registry.isCurrent(session));
+      await session.sendNow('old-1');
       if (order === '首轮挂起再轮询') {
         await poll(); await subscribe(); await nextTurn();
         expect(f.requests.map(r => r.messages)).toEqual([[messages[0]]]);
@@ -531,7 +532,7 @@ it.each(['先订阅', '先轮询', '首轮挂起再轮询', '普通中断', '暂
   } finally { release(); f.release('first'); bridge.dispose(); await runtime.dispose(); }
 });
 
-it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，启动后不得跨身份发送', async () => {
+it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，兑现前失效不得跨身份发送', async () => {
   for (const change of ['account', 'cwd', 'token', 'unchanged']) {
     const database = file();
     const f = fixture(true, { database });
@@ -546,27 +547,27 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
       try {
         seed(f);
         store.enqueue('s', item);
+        const blocked = seedBlockedHead(store, 's');
         stops.set('s', waiting);
         const old = store.readStopRow('s')!;
         const main = await mains.resume('s');
         const record = peer.get('s')!;
         const { driver } = await registry.placement.driver(record.account);
-        const start = driver.start.bind(driver);
-        let saved: ReturnType<typeof peer.get>;
-        const started = vi.fn(async (...params: Parameters<typeof start>) => {
-          const live = await start(...params);
-          if (change === 'account') peer.save({ ...record, account: { ...record.account, accountId: 'b' } });
-          if (change === 'cwd') peer.save({ ...record, cwd: '/other' });
-          if (change === 'account' || change === 'cwd') saved = peer.get('s');
-          if (change === 'token') peer.writeStop('s', waiting, now, old.identity);
-          return live;
-        });
-        driver.start = started;
+        const started = vi.spyOn(driver, 'start');
         const session = await registry.session('s');
         expect(main.session).toBe(session);
-        await session.resumeQueue(() => true);
+        expect(await registry.mailbox.resolve('s', blocked, 'discard')).toEqual({ ok: true });
         await nextTurn();
-        expect(started).toHaveBeenCalledOnce();
+        expect(started).not.toHaveBeenCalled();
+        const permit = registry.mailbox.recoveryPermit('s', () => registry.isCurrent(session) ? session : undefined)!;
+        if (change === 'account') peer.save({ ...record, account: { ...record.account, accountId: 'b' } });
+        if (change === 'cwd') peer.save({ ...record, cwd: '/other' });
+        const saved = peer.get('s');
+        if (change === 'token') peer.writeStop('s', waiting, now, old.identity);
+        expect(permit()).toBe(change === 'unchanged');
+        if (change === 'unchanged') await session.warm();
+        await nextTurn();
+        expect(started).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
         if (change === 'unchanged') {
           expect(f.requests).toMatchObject([{ messages: [msg('old-queue')] }]);
           expect(peer.pending('s')).toEqual([]);
@@ -616,11 +617,11 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
         expect(coldStore.receipts.blocked('s')).toEqual([]);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);
 
-        await session.resumeQueue(() => true);
+        await cold.registry.mailbox.wakeHead('s');
         await nextTurn();
         expect(cold.requests).toHaveLength(0);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);
-        await session.resumeQueue(() => true);
+        await cold.registry.mailbox.wakeHead('s');
         await nextTurn();
         expect(cold.requests).toHaveLength(0);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);

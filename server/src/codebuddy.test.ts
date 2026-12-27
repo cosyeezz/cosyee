@@ -1,6 +1,7 @@
 import { type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import { fault } from './engine/contract.js';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -17,7 +18,6 @@ import { accountUseCount, createAccountPurge } from './accounts/account-purge.js
 import * as quotaIO from './accounts/codebuddy-quota.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './delegate/codebuddy.js';
-import { parseCodeBuddyModels } from './delegate/parse/codebuddy.js';
 import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './engine/adapters/codebuddy/requestUsage.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
 import { GatewayKeyStore } from './codebuddy/keys.js';
@@ -171,28 +171,6 @@ describe('账号隔离环境', () => {
     expect(cleanAuthUrl('https://evil.com/codebuddy.ai')).toBeNull();
     expect(cleanAuthUrl('https://codebuddy.ai.evil.com/')).toBeNull();
     expect(cleanAuthUrl(42)).toBeNull();
-  });
-});
-
-// ───────────── ACP flavor ─────────────
-
-describe('parseCodeBuddyModels', () => {
-  const MODELS = {
-    currentModelId: 'hy4flash-free',
-    availableModels: [
-      { modelId: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', _meta: { maxInputTokens: 960000, effortOptions: [{ value: 'enabled' }] } },
-      { modelId: 'hy4flash', name: 'Hy4 flash', description: 'x0.29 credits', _meta: { effortOptions: [{ value: 'high' }, { value: 'low' }, { value: 'medium' }, { value: 'bogus' }] } },
-      { modelId: '', name: 'bad' },
-      null,
-    ],
-  };
-
-  it('parseModels：解析模型与档位，同名模型带积分倍率区分', () => {
-    const raw = parseCodeBuddyModels(MODELS);
-    expect(raw.map((m) => m.id)).toEqual(['hy4flash-free', 'hy4flash']);
-    expect(raw[0]!.efforts).toEqual([]);
-    expect(raw[0]!.maxInputTokens).toBe(960000);
-    expect(raw[1]!.efforts).toEqual(['low', 'medium', 'high']);
   });
 });
 
@@ -486,13 +464,61 @@ describe('CodeBuddyAccounts', () => {
     expect(accountUseCount(store.accountDb, key)).toBe(0);
   });
 
-  it.each(['超时', '启动失败'])('虚拟机探测%s保留旧值并限频，途中停机不计失败', async failure => {
+  it.each(['换代成功', '换代失败', '换位置成功', '换位置失败', '停机后立即开机', '进程启动后停机并立即开机', '主动取消'])('虚拟机探测途中%s，丢弃结果且下次列表立即重试', async reason => {
+    vi.stubEnv('COSYEE_HOME', tmp);
+    cleanups.push(() => { vi.unstubAllEnvs(); });
+    const id = 'guest001', dir = path.join(isolatedAccountsRoot('codebuddy'), id);
+    const key = { family: 'codebuddy', id } as const;
+    const controller = new AbortController();
+    const probe = async () => {
+      const child = userInfoAcp([])('', {});
+      const exited = new Promise<{ code: number; signal: null }>(resolve => child.once('close', () => resolve({ code: 0, signal: null })));
+      return { child, exited, pid: 0, async stop() { child.kill(); } };
+    };
+    const guest = vi.fn(probe);
+    const { store, acc, changed } = await setup({ vmRunning: () => true, vmProbe: guest });
+    const db = store.accountDb;
+    writeCred(credFileIn(dir), { nickname: '' });
+    db.write([{ op: 'add', family: key.family, place: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    const before = db.get(key)!;
+    guest.mockImplementationOnce(async () => {
+      if (reason.startsWith('换代')) db.write([{ op: 'invalidate', key }]);
+      if (reason.startsWith('换位置')) db.setPlace(key, 'host');
+      if (reason === '主动取消') controller.abort();
+      if (reason === '停机后立即开机') throw fault('vm_not_running', '停机');
+      if (reason === '进程启动后停机并立即开机') {
+        const child = fakeAcp(() => 'none');
+        setImmediate(() => child.emit('close', -1, null));
+        return { child, exited: Promise.resolve({ code: -1, signal: null }), pid: 0, async stop() {} };
+      }
+      if (reason.endsWith('失败') || controller.signal.aborted) throw fault('INTERNAL', '断网');
+      return probe();
+    });
+    changed.mockClear();
+    const result = await acc.refreshSnapshot(id, before.generation, controller.signal);
+    expect(guest).toHaveBeenCalledOnce();
+    expect(changed).not.toHaveBeenCalled();
+    expect(result).toBe(false);
+    expect(db.get(key)).toEqual({ ...before, generation: before.generation + Number(reason.startsWith('换代')),
+      place: reason.startsWith('换位置') ? 'host' : 'vm' });
+    if (reason.startsWith('换位置')) db.setPlace(key, 'vm');
+    const refresh = vi.spyOn(acc, 'triggerRefresh');
+    acc.list();
+    await Promise.all(refresh.mock.results.map(r => r.value));
+    expect(guest).toHaveBeenCalledTimes(2);
+    expect(db.get(key)?.observation?.login.status).toBe('loggedIn');
+    acc.list();
+    expect(guest).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['超时', '启动失败', '运行中取消错误'])('虚拟机探测%s保留旧值并限频，途中停机不计失败', async failure => {
     vi.stubEnv('COSYEE_HOME', tmp);
     cleanups.push(() => { vi.unstubAllEnvs(); });
     let now = Date.now(), running = true, stopDuringProbe = false, success = true;
     const guest = vi.fn(async () => {
       if (stopDuringProbe) running = false;
       if (!success && failure === '启动失败') throw new Error('启动失败');
+      if (!success && failure === '运行中取消错误') throw fault('CANCELLED', '超时');
       const child = success ? userInfoAcp([])('', {}) : fakeAcp(() => 'none');
       const exited = new Promise<{ code: number; signal: null }>(resolve => child.once('close', () => resolve({ code: 0, signal: null })));
       return { child, exited, pid: 0, async stop() { child.kill(); } };

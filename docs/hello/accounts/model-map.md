@@ -30,7 +30,7 @@ paths:
 
 ## 类型分组的共享映射（组映射）
 - 组映射按类型标签存 SQLite。旧 `cosyee-api-groups.json` 只在首次迁移和[离线回退](../../account-sqlite-rollback.md)核对，不再双写。账号展示组只管同族归类，不参与模型选择。
-- 生效映射只有一个函数：`effectiveModels(cfg, groups)`，优先级 账号单独配置（`modelsCustom` 且有 models）> 所在 tag 的组映射 > 账号自身默认 / 自动映射。运行时经 `Accounts.resolveApi` 核对[账号私有来源](api-accounts.md)，合并库中元数据和组映射。`withEffectiveModels` 得到只读副本。`readEffectiveApiConfig(dir)` 旧名仅兼容读凭据，不能靠目录算出当前映射。展示取快照，不将组值写回单账号。
+- 生效映射只有一个函数：`effectiveModels(cfg, groups)`，优先级 账号单独配置（`modelsCustom` 且有 models）> 所在 tag 的组映射 > 账号自身默认 / 自动映射。运行时经 `Accounts.resolveApi` 核对[账号私有来源](api-accounts.md)，合并库中元数据和组映射。`withEffectiveModels` 得到只读副本。`readApiConfig(dir)` 只读取目录配置，不能靠目录算出当前映射。展示取快照，不将组值写回单账号。
 - 普通 API 表单保存非空映射为单独配置，清空映射跟随分组。Kiro / CodeBuddy 主账号「恢复自动 / 默认」= 清单独配置，之后跟随组映射（对话框里按钮叫「跟随分组」）。
 - 接口：`GET /api/accounts/group-model-map?tag=`（当前值、成员数、可选模型）、`POST /api/accounts/group-model-map {tag, models|null}`；服务端 `Accounts.apiGroupModelMap / saveApiGroupModelMap`。受影响账号 = 组内没有单独配置的；有执行中会话拒绝（409），空闲进程停掉。改账号 tag（`setApiTag`）若换掉了生效映射同样检查。
 - 下发：`AccountList.apiGroups`、`AccountModelMapInfo.followsGroup`、`AccountApiInfo.followsGroup`（编辑普通 API 时不要把组映射当成账号自己的预填）。界面：API 与 Kiro 分区按 tag 分小组，组标题行的「模型映射」按钮复用 ModelMapDialog（`account.group` 为分组模式）。

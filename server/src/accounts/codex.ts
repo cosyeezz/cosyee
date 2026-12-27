@@ -12,7 +12,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountLastTest, AccountTestResult, CodexAccountEntry, CodexAccountList, CodexLoginMethod, CodexQuota, LedgerAccountKind, ResetProbeStatus } from '@cosyee/shared';
 import { killTree, spawnSpec, watchProxyChild } from '../cli/process.js';
 import { type CodexInfo, resolveCodexInfo } from '../delegate/codex.js';
-import { type CodexAccountRef, type CodexAccountSource } from '../delegate/parse/codex.js';
 import { type CodexAccountInfo, N } from '../engine/adapters/codex/protocol.js';
 import { JsonRpcConnection } from '../delegate/jsonRpc.js';
 import { recordCodexRateLimits } from '../ledger/collect/codex.js';
@@ -59,6 +58,24 @@ const CHATGPT_RPC_TIMEOUT_MS = 30_000;
 
 const CLIENT_INFO = { name: 'cosyee', title: 'Cosyee', version: '1' };
 const LOGIN_METHODS: readonly CodexLoginMethod[] = ['chatgpt', 'deviceAuth', 'apiKey'];
+
+interface CodexAccountRef {
+  id: string;
+  generation?: number;
+  /** CODEX_HOME 目录；null = 沿用宿主环境（委派账号都带独立目录，含默认账号） */
+  dir: string | null;
+  label?: string;
+}
+
+interface CodexAccountSource {
+  active(): CodexAccountRef;
+  /** 账号已移除返回 null */
+  accountFor(id: string): CodexAccountRef | null;
+  /** 探测中或未知返回 'unknown' */
+  activeLoggedIn(): boolean | 'unknown';
+  /** 指定账号是否已登录（不起进程不联网）；账号不存在返回 null */
+  loggedIn?(id: string): boolean | 'unknown' | null;
+}
 
 export interface CodexAccountsDeps {
   store: StateStore;

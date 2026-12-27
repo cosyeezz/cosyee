@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import type { NativeContext, NativeInputContent } from "./contracts.js";
-import { codeBuddyBuiltinModels } from "./codebuddy/models.js";
+import { codeBuddyBuiltinModels } from "../../engine/shared/gatewayModels.js";
 import { prepareCodeBuddyRequest } from "./codebuddy/request.js";
 
 const model = codeBuddyBuiltinModels().find(model => model.id === "deepseek-v4.1-flash")!;

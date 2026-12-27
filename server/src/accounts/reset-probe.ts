@@ -22,8 +22,6 @@ import {
   type ResetProbeWindow,
   type UsageInfo,
 } from '@cosyee/shared';
-import type { CodeBuddyModel } from '../delegate/parse/codebuddy.js';
-import type { PiModelInfo } from '../delegate/parse/pi.js';
 import { scheduler } from '../scheduler/index.js';
 import { lstat } from './fs.js';
 import { writeFileAtomic } from './subagent-space.js';
@@ -845,6 +843,14 @@ export function parseCodeBuddyCreditMultiplier(credits: string): number | null {
   return null;
 }
 
+interface CodeBuddyModel {
+  id: string;
+  name: string;
+  credits: string;
+  efforts: DelegateEffort[];
+  maxInputTokens: number | null;
+}
+
 /** CodeBuddy 测试模型选择：按 credits 倍率取最小（免费模型 0 优先），不走 findPrice；最低 effort */
 export function pickCodeBuddyTestModel(
   models: readonly CodeBuddyModel[],
@@ -883,7 +889,18 @@ export function pickDshTestModel(
   return { model: chosen.value, effort: pickLowestEffort(chosen.efforts) ?? 'none' };
 }
 
-/** Pi 测试模型选择：parsePiModels + findPrice 最小；无价格时用 currentModelId，再不行用列表首项 */
+interface PiModelInfo {
+  id: string;
+  name: string;
+  provider: string;
+  levels: string[];
+  contextWindow: number | null;
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+  unsupportedEfforts?: string[];
+}
+
+/** Pi 测试模型选择：findPrice 最小；无价格时用 currentModelId，再不行用列表首项 */
 export function pickPiTestModel(
   models: readonly PiModelInfo[],
   currentModelId?: string | null,

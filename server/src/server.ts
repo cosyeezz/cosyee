@@ -57,7 +57,7 @@ import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
 import { SessionStore } from './session/store.js';
 import { isAcpEngine, type EngineId } from './engine/types.js';
-import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
+import { cachedMappedDelegateModels } from './engine/host/claudeDelegateProtocol.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { KiroCli } from './delegate/kirocliCli.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
@@ -139,7 +139,8 @@ import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
-import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, normalizeDir, pathKey } from './paths.js';
+import { isSafeId } from './engine/shared/pathIds.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -2023,13 +2024,10 @@ async function assembleServer(
     resetAccount: (id) => {
       dual.opened?.reset('codebuddy', id);
     },
-    runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'codebuddy', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
-      pickModel: list => pickCodeBuddyTestModel(
-        list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
-        list.find(m => m.isDefault)?.id ?? null,
-      ),
-    }),
+    runTest: o => vmIO.manualTest(accountTestDeps, 'codebuddy', o, list => pickCodeBuddyTestModel(
+      list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
+      list.find(m => m.isDefault)?.id ?? null,
+    )),
     onChanged: () => {
       codebuddyAccounts?.localImportStatus();
       notifyProjection?.(['codebuddy']);
@@ -2225,16 +2223,13 @@ async function assembleServer(
     stopAccount: (id) => {
       dual.opened?.stop('pi', id);
     },
-    runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'pi', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
-      pickModel: list => ({
-        model: pickPiTestModel(
-          list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
-          list.find(m => m.isDefault)?.id ?? null,
-        ),
-        effort: null,
-      }),
-    }),
+    runTest: o => vmIO.manualTest(accountTestDeps, 'pi', o, list => ({
+      model: pickPiTestModel(
+        list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
+        list.find(m => m.isDefault)?.id ?? null,
+      ),
+      effort: null,
+    })),
     onChanged: () => {
       notifyProjection?.(['pi']);
       notifyPiChanged();

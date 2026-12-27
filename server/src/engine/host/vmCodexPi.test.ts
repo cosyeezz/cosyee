@@ -15,7 +15,7 @@ import { piPlacement } from './piPlacement.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools } from './appTools.js';
 import { RuntimeGate } from '../runtime/gate.js';
-import { createTestResources } from '../runtime/testing.js';
+import { createResourceResolver } from '../resources/application.js';
 import { createRouteResolver } from '../../accounts/route.js';
 import { memoryLink, syntheticVm, waitFor } from '../../vm/testkit.js';
 import { bindDriver } from '../../../../engine-host/host.js';
@@ -231,7 +231,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       vmRunning: () => running, readRateLimits: o => runtime.codexRateLimits(o.account.id) });
     const spawn = vi.fn(guest.spawn);
     const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: acc,
-      createAppTools: o => ({ ...createAppTools(o), resources: createTestResources({ skills: [], mcp: [] }) }),
+      createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
       codexGuest: { kind: 'npm', package: '@openai/codex', bin: 'codex', version: '0.177.1' },
       installed: () => ({ available: true }),
       routing: { machine: 'local', gate: new RuntimeGate(), bindings,
@@ -470,9 +470,10 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const bindings = { namespaceOf: (r: { accountId: string }) => vm(r.accountId) ? 'direct' : null,
       info: () => ({ mode: 'direct', placement: 'vm', state: 'ok' } as const), onChange: () => () => {} };
     const starts: DriverStart[] = [];
+    const sessionDirs = new Map<string, string>();
     let running = true, leases = 0, moved = false, moveOnAcquire = false, requests = 0;
     const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: {} as never, ...placed,
-      createAppTools: o => ({ ...createAppTools(o), resources: createTestResources({ skills: [], mcp: [] }) }),
+      createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
       installed: () => ({ available: true }),
       routing: { machine: 'local', gate: new RuntimeGate(), bindings,
         route: createRouteResolver({ placeOf: r => !moved && vm(r.accountId) ? 'vm' : 'host', bindings }),
@@ -495,9 +496,16 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
             const driver = await guest.adapter.createDriver({ ...guest.ctx, cli: { command: 'guest-cli' },
               spawn(command, args, opts) {
                 const at = args.indexOf('--session');
+                if (args.includes('--session-dir') && opts?.cwd === '/project') {
+                  const spec = starts.at(-1)!;
+                  const sessions = args[args.indexOf('--session-dir') + 1];
+                  sessionDirs.set(spec.sessionId, sessions);
+                  if (spec.spec.persistence === 'ephemeral') expect(sessions).toBe(path.dirname(args[args.indexOf('-e') + 1]));
+                  else expect(sessions).toBe(path.join(dir, 'sessions'));
+                }
                 if (at >= 0 && opts?.cwd === '/project') {
                   const file = args[at + 1];
-                  expect(path.dirname(file)).toBe(path.join(dir, 'sessions'));
+                  expect(path.dirname(file)).toBe(sessionDirs.get(starts.at(-1)!.sessionId));
                   if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ type: 'session', cwd: opts.cwd }) + '\n');
                 }
                 return guest.ctx.spawn(command, args, opts);
@@ -576,6 +584,15 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ type: 'session', cwd: '/project' });
       fs.appendFileSync(file, JSON.stringify({ type: 'compaction', timestamp: new Date().toISOString() }) + '\n');
       expect(await placed.piAdapter.compactedAfter!({ accountId: account.accountId, native, cwd: tmp, since: 0 })).toBe(true);
+      const once = await engine.open({ account, cwd: tmp, model: models[0].id, kind: 'oneshot', ephemeral: true, unattended: true });
+      await send(once, 'once');
+      await waitFor(() => guest.requests.length === 4);
+      await once.close({ drain: true });
+      expect(starts.at(-1)?.spec.persistence).toBe('ephemeral');
+      expect(sessionDirs.get(session.sessionId)).toBe(path.join(dir, 'sessions'));
+      expect(sessionDirs.get(once.sessionId)).toBeTruthy();
+      expect(sessionDirs.get(once.sessionId)).not.toBe(path.join(dir, 'sessions'));
+      expect(fs.existsSync(path.join(dir, 'sessions', once.sessionId + '.jsonl'))).toBe(false);
       expect(host.requests).toHaveLength(1);
       expect(request).not.toHaveBeenCalled();
     } finally { await runtime.dispose(); expect(leases).toBe(0); }

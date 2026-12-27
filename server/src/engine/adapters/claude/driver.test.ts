@@ -1,3 +1,4 @@
+import { fileAccountSites } from '../../host/claudeAccounts.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -147,7 +148,7 @@ it('Claude 回收经运行时进入 MainSession，关闭不产生停止记录', 
   vi.stubEnv('COSYEE_CLAUDE', 'fake-claude');
   scheduler = new Scheduler();
   scheduler.startForTest();
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local', baseHome: root, version: async () => '2.1.351', idle: { scheduler },
     accounts: {
       listAsync: async () => ({ list: [{ id: 'one', label: 'one', name: null, plan: null, loggedIn: true,
@@ -180,7 +181,7 @@ it('Claude 回收经运行时进入 MainSession，关闭不产生停止记录', 
 
 it('限流帧后跟错误结果：主会话停下并带重置时间，不算完成', async () => {
   vi.stubEnv('COSYEE_CLAUDE', 'fake-claude');
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local', baseHome: root, version: async () => '2.1.351',
     accounts: {
       listAsync: async () => ({ list: [{ id: 'one', label: 'one', name: null, plan: null, loggedIn: true,

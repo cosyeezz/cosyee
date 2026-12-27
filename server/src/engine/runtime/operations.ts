@@ -226,7 +226,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   const revision = r.revision;
   if (s.restart && !s.busy) {
     try {
-      await s.reload(true);
+      await s.reload();
     } catch (error) {
       if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
         const revert: ResourceFlagPatch = { hasReadOnly, readOnly: prevReadOnly, hasTuning, tuning: prevTuning };

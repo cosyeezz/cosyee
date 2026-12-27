@@ -17,8 +17,7 @@ export type DeliveryOrigin = { kind: 'interrupted'; turnId: string } | { kind: '
 type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string;
   checkQueue?: () => boolean;
   separateTail?: readonly EngineQueueItem[];
-  bindingConsent?: EngineQueueItem;
-  recoveryHead?: EngineQueueItem };
+  bindingConsent?: EngineQueueItem };
 
 // 只跟随宿主写后绑定的原对象；复制消息、客户端字段和 meta 都不能携带操作身份。
 const retries = new WeakMap<object, string>();
@@ -240,8 +239,7 @@ export class DeliveryReceipts {
     const head = items[0];
     const recoveringHead = head && kind === 'prompt' && items.length === 1
       && origin === undefined && steerOwner === undefined && steerTurnId === undefined
-      && ((options.recoveryHead === head && recoveryMember(head))
-        || (options.bindingConsent === head && !!binding && bindingOnly(head)));
+      && options.bindingConsent === head && !!binding && bindingOnly(head);
     if (!valid(sessionId) || !valid(attempt) || (kind !== 'prompt' && kind !== 'steer')
         || !head || (!pending(head) && !recoveringHead)) return false;
     if (kind === 'steer') {

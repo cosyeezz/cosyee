@@ -45,6 +45,7 @@ const e1Cache: CachePoint[] = [
   { id: 's1', turn: 0, input: 2_000, create: 3_000, read: 15_000, rate: 75, output: 500, model: S45 },
 ];
 const LONG_TITLE = '排查后端接口超时与缓存命中率骤降的根本原因并整理完整修复方案';
+const subagentAccounts = [{ backend: 'agy', group: 'agy', id: 'a', label: 'A', subscription: true }] as const;
 const turns: Turn[] = [
   {
     id: 't0',
@@ -59,7 +60,7 @@ const turns: Turn[] = [
       { toolUseId: 'tu_e1', title: LONG_TITLE, subagentType: 'Explore', status: 'done', model: S45, cache: e1Cache, turn: inner },
       { toolUseId: 'tu_e2', title: '查测试配置', subagentType: 'Explore', status: 'done', turn: inner },
       { toolUseId: 'tu_p1', title: '排计划', subagentType: 'Plan', status: 'done', turn: inner },
-      { toolUseId: 'tu_agy', title: '前端调研', subagentType: 'Plan', delegate: true, status: 'done', turn: inner },
+      { toolUseId: 'tu_agy', title: '前端调研', subagentType: 'Plan', delegate: true, route: { backend: 'agy', accountId: 'a' }, status: 'done', turn: inner },
     ],
   },
 ];
@@ -157,10 +158,16 @@ describe('UsageSection', () => {
     expect(emptyEl.querySelector('[data-testid="usage-drill"]')).toBeNull();
   });
 
+  it('历史委派没有实际账号时，即使有订阅账号可选也不标等价', () => {
+    const el = render({ points, subs, subagentAccounts, billing: 'api' });
+    click(el.querySelector('[data-testid="usage-subs"] > .cz-ctx__usage-row'));
+    expect(rowByLabel(el, '.cz-ctx__usage-row.is-source', 'Antigravity').querySelector('.cz-ctx__usage-name')?.textContent).toBe('Antigravity');
+  });
+
   it('下钻到单次调用、面包屑返回、叶子展开 ContextTrend、长标题完整渲染无截断、无点调用不可展开、#n 与打开按钮生效', () => {
     const onOpenSubagent = vi.fn();
     const onJumpTurn = vi.fn();
-    const el = render({ points, turns, subs, billing: 'api', onOpenSubagent, onJumpTurn });
+    const el = render({ points, turns, subs, subagentAccounts, billing: 'api', onOpenSubagent, onJumpTurn });
 
     // 下钻：全部 → 子代理
     click(el.querySelector('[data-testid="usage-subs"] > .cz-ctx__usage-row'));

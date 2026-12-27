@@ -1,6 +1,6 @@
 # 第 2 步 VM 项目搜索计时
 
-本包实现 `server/src/vm/searchTiming.ts`，配套测试 `server/src/vm/searchTiming.test.ts`。下文未注明的行号均指实现文件。文件开头注明：只计已建库的 S3 回退场景，调用方负责实测挂载和工作量，不能用计划挂载值代替回执（1 行）。当前全仓没有生产调用方，未接入 H 组代码、WSL 集成测试、驱动或生产入口。
+基准实现 `server/scripts/searchTiming.ts`，配套测试 `server/scripts/searchTiming.test.ts`。两者不在 `server/tsconfig.json` 的 include 范围内。下文未注明的行号均指实现文件。文件开头注明：只计已建库的 S3 回退场景，调用方负责实测挂载和工作量，不能用计划挂载值代替回执（1 行）。当前全仓没有生产调用方，未接入 H 组代码、WSL 集成测试、驱动或生产入口。
 
 ## 做什么
 
@@ -50,7 +50,7 @@
 
 ## 测试覆盖
 
-`server/src/vm/searchTiming.test.ts` 共 6 个用例（204–209 行），使用内存假 runner 和假时钟，不访问文件、工具或 VM（5–6 行注释）：
+`server/scripts/searchTiming.test.ts` 共 6 个用例（204–209 行），使用内存假 runner 和假时钟，不访问文件、工具或 VM（5–6 行注释）：
 
 - 204：核对完整请求顺序、执行路径、参数、显式环境、挂载只开关一次，以及夹具分段和结果字段。
 - 205：核对挂载回执、工具路径、两端工作量和版本信息。

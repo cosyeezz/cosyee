@@ -4,9 +4,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EvolveTarget, EvolveWorkspaceInfo, Workspace } from '@cosyee/shared';
+import { encodeCwd, isSafeId } from '../engine/shared/pathIds.js';
 import {
-  encodeCwd,
-  isSafeId,
   pathKey,
   projectsDir,
   subagentAccountDir,

@@ -58,6 +58,13 @@ describe('handoffDefaults', () => {
 });
 
 describe('resetHandoffChoices', () => {
+  it('Agy 立即整理沿用原强度，像到点执行一样由驱动选变体', () => {
+    const choices = resetHandoffChoices({
+      ...base, engine: 'agy', session: { model: 'a', effort: 'high' },
+      models: { a: { map: null, list: [{ value: 'a', displayName: 'A', efforts: ['low', 'xhigh'] }] } },
+    });
+    expect(choices.organize).toEqual({ account: 'a', model: 'a', effort: 'high' });
+  });
   it('到点交接：整理与新会话都取记忆（记忆的新会话账号 / 模型生效）', () => {
     expect(resetHandoffChoices({ ...base, pref, session: { model: 'm1', effort: 'high' } })).toEqual({
       organize: pref.organize,

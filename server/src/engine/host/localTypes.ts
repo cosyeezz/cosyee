@@ -60,9 +60,9 @@ export interface LocalDualOptions {
   database?: string;
   gate?: AccountGate;
   piAdapter?: EngineAdapter;
-  agy?: Omit<AgyHostOptions, 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
-  codebuddy?: Omit<CodeBuddyHostOptions, 'machine' | 'legacy'>;
-  dsh?: Omit<DshHostOptions, 'machine' | 'legacy'>;
+  agy?: Omit<AgyHostOptions, 'locate' | 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
+  codebuddy?: Omit<CodeBuddyHostOptions, 'locate' | 'machine' | 'legacy'>;
+  dsh?: Omit<DshHostOptions, 'locate' | 'machine' | 'legacy'>;
   kirocli?: Omit<KiroHostOptions, 'legacy'>;
   piLaunch?(accountId: string): { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
   codexGuest?: GuestInstall;

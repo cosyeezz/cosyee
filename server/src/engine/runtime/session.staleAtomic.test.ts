@@ -324,7 +324,7 @@ if (process.argv[2] === '--stale-probe') {
       await expect(s.sendNow('q1')).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
       expect(await s.send(msg('q1'))).toEqual({ state: 'duplicate' });
       await expect(s.send(msg('auto'), () => true)).resolves.toBeUndefined();
-      await s.resumeQueue(() => true);
+      await s.registry.mailbox.wakeHead('s');
       await expect(s.send(msg('new-2'))).rejects.toMatchObject({
         code: 'INTERNAL', message: expect.stringContaining('修复存储'),
       });

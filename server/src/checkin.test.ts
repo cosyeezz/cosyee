@@ -698,6 +698,25 @@ describe('CheckinService 自动调度与重启安全', () => {
     expect(saved.expired).toBeUndefined();
   });
 
+  it('本机自动签到等待期间换代，不提交也不记失败', async () => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    const acc = { ...makeAccountDir('a1'), place: 'host' as const };
+    let generation = 1;
+    const fetch = vi.fn(async (url: string | URL | Request) => jsonResponse(String(url) === WORKBUDDY_STATUS_URL
+      ? statusPayload({ today_checked_in: false }) : claimPayload()));
+    const svc = track(new CheckinService({ listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'),
+      fetch, random: () => 0.99, balanceGeneration: () => generation }));
+    svc.start();
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 500);
+    expect(fetch).toHaveBeenCalledOnce();
+    generation++;
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([WORKBUDDY_STATUS_URL]);
+    expect((await svc.overview()).accounts[0]?.state).toBe('unchecked');
+  });
+
   it.each(['换代', '换位置'])('虚拟机自动签到等待期间%s，不再用旧凭据提交', async change => {
     vi.useFakeTimers();
     scheduler.startForTest();
@@ -822,7 +841,14 @@ describe('CheckinService 自动调度与重启安全', () => {
     await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
     expect(svc.getBalanceSnapshot('a2')?.credits).toBe(30);
     expect(balance).toHaveBeenCalledTimes(1);
-    expect(inner).toHaveBeenCalledTimes(checked ? 2 : 4);
+    const urls = () => inner.mock.calls.map(([url]) => String(url));
+    const sameGeneration = checked ? [WORKBUDDY_STATUS_URL] : [WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL];
+    expect(urls()).toEqual([WORKBUDDY_STATUS_URL, ...sameGeneration]);
+    expect(svc.nextRun()?.accountId).toBe('a1');
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
+    expect(urls()).toEqual([WORKBUDDY_STATUS_URL, ...sameGeneration, ...sameGeneration]);
+    expect(svc.getBalanceSnapshot('a1')?.credits).toBe(30);
+    expect(balance).toHaveBeenCalledTimes(2);
     expect(svc.nextRun()).toBeNull();
   });
 

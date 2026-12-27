@@ -194,9 +194,9 @@ describe('sessionCost', () => {
       ['agy', 'Explore', 1, ['tu_agy']],
     ]);
 
-    // 混合计费：主线程与原生是 api，codex 与 agy 是订阅
-    expect(r.mixedBilling).toBe(true);
-    expect(r.subscriptionSources).toEqual(['codex', 'agy']);
+    // 只有模型名，没有实际账号，不能判定订阅。
+    expect(r.mixedBilling).toBe(false);
+    expect(r.subscriptionSources).toEqual([]);
   });
 });
 
@@ -392,7 +392,22 @@ describe('inferRunSource：离真实数据由近到远', () => {
     });
     expect(r.bySource.claude).toBeGreaterThan(0);
     expect(r.mixedBilling).toBe(false);
-    expect(r.subscriptionSources).toEqual(['main', 'claude']);
+    expect(r.subscriptionSources).toEqual(['main']);
+  });
+
+  it.each([
+    ['codex', true], ['codex', false], ['dsh', false], ['pi', true], ['pi', false], ['codex', undefined], ['pi', undefined],
+  ] as const)('%s 按实际账号计费，订阅标记 %s', (backend, subscription) => {
+    const t = turn('t0');
+    t.subagents = [{ toolUseId: 'tu', title: 'x', status: 'done', delegate: true, turn: t,
+      route: { backend, accountId: 'a' }, cache: [pt({ id: 's', turn: 0, input: 1000 })] } as never];
+    const r = sessionCost({ table: BUILTIN_PRICES, turns: [t], billing: 'subscription',
+      points: [pt({ id: 'm', turn: 0, input: 1000 })],
+      subagentAccounts: [{ backend: 'agy', group: 'agy', id: 'a', label: 'A', subscription: true },
+        ...subscription === undefined ? [] : [{ backend, group: backend, id: 'a', label: 'B', subscription }]],
+    });
+    expect(r.subscriptionSources.includes(backend)).toBe(subscription === true);
+    expect(r.mixedBilling).toBe(subscription === false);
   });
 
   it('计费按实际路线的账号判断，不按设置', () => {

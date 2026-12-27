@@ -8,7 +8,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isSafeId, piAccountsRoot } from '../../paths.js';
+import { piAccountsRoot } from '../../paths.js';
+import { isSafeId } from '../../engine/shared/pathIds.js';
 
 const RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 

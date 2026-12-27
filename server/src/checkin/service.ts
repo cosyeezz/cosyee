@@ -405,7 +405,11 @@ export class CheckinService {
   }
 
   private staleCheckin(acc: CheckinAccountSource, expected: number | undefined | null): boolean {
-    return this.moved(acc) || (acc.place === 'vm' && (expected === null || this.balanceGeneration(acc.id) !== expected));
+    return this.moved(acc) || (acc.place === 'vm' && this.generationChanged(acc.id, expected));
+  }
+
+  private generationChanged(id: string, expected: number | undefined | null): boolean {
+    return expected === null || this.balanceGeneration(id) !== expected;
   }
 
   private blocked(acc: CheckinAccountSource) {
@@ -1236,7 +1240,7 @@ export class CheckinService {
         this.data.lastAutoAt = this.now();
         this.save();
 
-        const stale = () => this.disposed || this.offVm(acc) || this.staleCheckin(acc, expected);
+        const stale = () => this.disposed || this.offVm(acc) || this.moved(acc) || this.generationChanged(id, expected);
         // 1) 每次签到前必须先查状态
         let status: WorkbuddyStatusData;
         try {

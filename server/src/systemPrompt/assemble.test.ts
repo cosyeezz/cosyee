@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { encodeCwd } from '../paths.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
 import { describe, expect, it, vi } from 'vitest';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
 import { agentSystemPrompt, BUILTIN_AGENTS } from '../delegate/agents.js';

@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -541,7 +542,7 @@ it('Claude 适配器收到宿主后台和委派标记，重排后实际回收通
     scheduler, hasBackground: sid => sid === id && background,
     hasRunningDelegateJobs: sid => sid === id && delegate,
   }, { idleMs: 1234, probeIdleMs: 456 });
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local', baseHome: root, version: async () => '2.1.351', idle,
     accounts: {
       listAsync: async () => ({ list: [{ id: 'one', label: 'one', name: null, plan: null, loggedIn: true,

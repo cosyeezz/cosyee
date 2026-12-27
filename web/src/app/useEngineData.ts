@@ -1,14 +1,12 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type Effort, type ModelListItem } from '@cosyee/shared';
+import { isMainEngineId, isSafeEffortValue, normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type ModelListItem } from '@cosyee/shared';
 import { displayWindows, meterInfo, type QuotaWindow } from '../ui/sidebar/AccountQuota';
 import type { AvailQuota } from '../ui/header/accountAvail';
 import { claudeUsable } from '../ui/sidebar/accountParts';
 import { usePiModelVersions } from '../core/piModelVersions';
 import { accountLists } from '../core/accountView';
 import { api, type EngineId, type EngineInfo } from '../core/api';
-import { codexEfforts, followsModelEffort } from '../core/effort';
-
-const levels: Effort[] = ['low', 'medium', 'high', 'xhigh'];
+import { catalogLevels, followsModelEffort, usesAccountCatalog, usesDynamicCatalog } from '../core/effort';
 
 /** 共享在途请求的消费者守卫：任一仍在等的有效消费者可让结果写入缓存。 */
 export function hasLiveConsumer(accepts: Iterable<() => boolean>): boolean {
@@ -24,18 +22,19 @@ export function hasLiveConsumer(accepts: Iterable<() => boolean>): boolean {
  * 引擎模型 → 模型菜单条目。
  * - info 缺失 / models 不是数组 = 还没加载（undefined）；models 为空数组 = 已加载但没有模型（[]）。
  * - Pi 保留服务端返回顺序与全部可选字段；efforts 缺失/空数组不补固定四档。
- * - Agy 维持原有固定四档过滤与缺省兜底；Codex、CodeBuddy、DeepSeek Harness、Kiro 保留真实档位与 defaultEffort。
+ * - Agy 固定四档；Codex、CodeBuddy、DeepSeek Harness 保留实际档位与 defaultEffort，Kiro 不开放档位。
  */
 export function engineModels(
   info?: Pick<EngineInfo, 'models'> & { id?: string },
   engine?: EngineId,
 ): ModelListItem[] | undefined {
   if (!info || !Array.isArray(info.models)) return undefined;
+  const id = engine ?? (isMainEngineId(info.id) ? info.id : 'agy');
+  const follows = followsModelEffort(id);
+  const dynamic = usesDynamicCatalog(id);
   return info.models.map((m): ModelListItem => {
-    const id = engine ?? info.id;
-    if (followsModelEffort(id)) {
-      // 保留模型实际返回的真实档位（按固定顺序），不补档。Codex 缺档位表示能力未知，其余三家表示模型没有强度
-      const efforts = m.efforts !== undefined || id !== 'codex' ? codexEfforts(m.efforts) : undefined;
+    const efforts = catalogLevels(id, m.efforts);
+    if (follows) {
       return {
         value: m.id,
         displayName: m.name,
@@ -44,13 +43,12 @@ export function engineModels(
         ...(m.isDefault ? { isDefault: true } : {}),
       };
     }
-    if (engine === 'pi' || info?.id === 'pi') {
-      const efforts = normalizeEffortList(m.efforts);
+    if (dynamic) {
       const description = m.description || m.note;
       const out: ModelListItem = { value: m.id, displayName: m.name };
       if (description) out.description = description;
       if (efforts !== undefined) out.efforts = efforts;
-      if (typeof m.defaultEffort === 'string' && m.defaultEffort) out.defaultEffort = normalizeEffortId(m.defaultEffort);
+      if (isSafeEffortValue(m.defaultEffort)) out.defaultEffort = normalizeEffortId(m.defaultEffort);
       if (m.effortDescriptions && typeof m.effortDescriptions === 'object') {
         const descriptions: Record<string, string> = {};
         for (const [key, value] of Object.entries(m.effortDescriptions)) {
@@ -59,8 +57,10 @@ export function engineModels(
         }
         out.effortDescriptions = descriptions;
       }
-      if (Array.isArray(m.unsupportedEfforts)) {
-        out.unsupportedEfforts = normalizeEffortList(m.unsupportedEfforts) ?? [];
+      // 非法标识符保留在原位置展示，但不能选中或参与默认值拟合。
+      const invalid = efforts?.filter(e => !isSafeEffortValue(e));
+      if (Array.isArray(m.unsupportedEfforts) || invalid?.length) {
+        out.unsupportedEfforts = normalizeEffortList([...(m.unsupportedEfforts ?? []), ...(invalid ?? [])]);
       }
       if (m.isDefault) out.isDefault = true;
       return out;
@@ -68,7 +68,7 @@ export function engineModels(
     return {
       value: m.id,
       displayName: m.name,
-      efforts: m.efforts?.length ? levels.filter((e) => m.efforts!.includes(e)) : levels,
+      efforts,
     };
   });
 }
@@ -208,7 +208,7 @@ export function useEngineData(engine: EngineId, account: string | null, modelKey
   const cached = lists.get(target);
   const info = cached?.modelKey === modelKey && identityRef.current === identity ? cached.info : undefined;
   const refresh = useCallback(async (force = true) => {
-    if (!account || engine === 'claude' || (!force && info)) return;
+    if (!account || usesAccountCatalog(engine) || (!force && info)) return;
     const prev = pending.current;
     if (prev?.target === target && prev.modelKey === modelKey && (!force || prev.force)) return prev.request;
     setStatus('loading');

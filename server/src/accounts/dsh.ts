@@ -43,7 +43,7 @@ import {
 } from './dsh-status.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
-import { EngineFault, fault } from '../engine/contract.js';
+import { fault, vmStopped } from '../engine/contract.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AccountRecord } from './database.js';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
@@ -81,11 +81,6 @@ export class DshPlatformError extends Error {
   constructor(readonly kind: 'unauthorized' | 'network' | 'protocol', message?: string) {
     super(message ?? `dsh platform: ${kind}`);
   }
-}
-
-// 请求失败后虚拟机可能已经重启；超时也会报 CANCELLED，不能据此判断停机。
-function vmStopped(error: unknown) {
-  return error instanceof EngineFault && error.code === 'vm_not_running';
 }
 
 function observedQuota(row: AccountRecord): DshQuota | null {

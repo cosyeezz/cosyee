@@ -9,7 +9,7 @@ import {
   type CliModel,
 } from '@cosyee/shared';
 import { baseCodexHome, codexAccountsRoot } from '../../paths.js';
-import { createCodexAdapter as createEngineAdapter } from '../../engine/adapters/codex/index.js';
+import { createCodexAdapter as createEngineAdapter } from '../../engine/host/codexFamily.js';
 import { codexLogin } from '../../engine/adapters/codex/common/host.js';
 import { kindOfRecord } from '../record-kind.js';
 import { vmAccountRoot } from '../isolated.js';

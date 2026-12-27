@@ -8,7 +8,8 @@ import { CodeBuddyAccounts } from '../../../accounts/codebuddy.js';
 import type { CodeBuddyQuota } from './requestUsage.js';
 import { StateStore } from '../../../workspaces.js';
 import { FakeCli, turn } from '../acp/fake.js';
-import { createCodeBuddyHost, locateCodeBuddy, type CodeBuddyHostOptions } from './host.js';
+import { locateCodeBuddy } from '../../host/cliFiles.js';
+import { createCodeBuddyHost, type CodeBuddyHostOptions } from './host.js';
 import { createCodeBuddyAdapter } from './index.js';
 
 let dir: string;
@@ -22,7 +23,7 @@ function setup(rows: CodeBuddyAccountEntry[], o: Partial<CodeBuddyHostOptions> =
   const list = vi.fn(() => ({ installed: true, list: rows }) as never);
   const noteQuota = vi.fn();
   const accountFor = vi.fn((id: string) => missing.includes(id) ? null : { id, generation: 1, dir });
-  const host = createCodeBuddyHost({ machine: 'local', accounts: { list, noteQuota, accountFor }, ...o });
+  const host = createCodeBuddyHost({ locate: locateCodeBuddy, machine: 'local', accounts: { list, noteQuota, accountFor }, ...o });
   return { host, list, noteQuota };
 }
 
@@ -137,7 +138,7 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
       const db = store.accountDb;
       const key = { family: 'codebuddy' as const, id };
 
-      const host = createCodeBuddyHost({
+      const host = createCodeBuddyHost({ locate: locateCodeBuddy,
         machine: 'local',
         accounts: acc,
         recordQuotaHistory: (accountId, q) => history.push({ id: accountId, q }),
