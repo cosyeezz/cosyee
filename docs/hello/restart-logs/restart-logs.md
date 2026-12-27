@@ -17,6 +17,11 @@ paths:
 - 服务端进程记录：`server/src/processLog.ts` 由 `index.ts` 在 `main()` 之前安装，往 stderr 写带 ISO 时间的「启动 pid / node / version」、`uncaughtExceptionMonitor` 的异常堆栈（只观察，不改崩溃行为，不注册 `uncaughtException` / `unhandledRejection`）、`exit` 事件的退出码；`index.ts` 的 `shutdown` 里调 `logShutdownRequest(sig)` 记一行「收到退出请求」（SIGINT / SIGTERM / SIGBREAK / POST /api/shutdown）。
 - rebuild：`server/src/rebuild/orchestrator.ts` 校验源码目录 → 调本机客户端暂存编译（build-staged）→ 原子写 `restart.json`（状态目录）→ 响应后排空并 restart-staged 切换重启；新进程启动时读取并删除 `restart.json`，版本变了判成功；版本没变（回退）则短超时向客户端 `/status` 查失败原因，回报「新版本启动失败，已回退到上一版。原因：…」，查不到则提示看客户端日志。
 
+## 重启后恢复
+
+- `server/src/session/coordinator/startup.ts` 先在本机引擎就绪时迁移旧消息并打开信箱，代理就绪后再恢复旧会话。恢复失败从 1 秒开始加倍重试，最多间隔 60 秒，关闭取消等待；成功安排后才恢复委派、扫描协作消息和补发重启通知。
+- 首个立即恢复，其余每秒一个。`recovery.ts` 复核实例、绑定、模型、待答、停止记录和回合身份；待答不自动续跑。只剩重启暂扣时直接投递，不编造回合。投递结果不明且历史无法确认时等用户选择，不自动重发。
+
 ## 重启前排空
 
 - `server/src/session/coordinator/drain.ts` 的 `DrainController` 先暂扣新消息，再并行等待主会话和委派。主会话重启和换号共用 `DrainGate`；取消全局排空不会解除独立换号的等待或暂扣。信箱先加新扣再解旧扣，未决回执不重投。

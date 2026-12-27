@@ -201,10 +201,10 @@ it('失效绑定拦截启动、队列和委派恢复，不改绑或清理历史'
   const config = { model: 'sonnet', effort: 'medium' } as const;
   expect(() => manager['createRunner']('old', dir, false, config, true)).toThrow('会话账号不可用');
   await expect(manager['sendInternal']('old', dir, 'test', config)).rejects.toThrow('会话账号不可用');
-  await manager.resumeSession('old', 'deliver-only', 'restart', { cwd: dir });
+  await manager.coordinator.recovery.resumeSession('old', 'deliver-only', 'restart', { cwd: dir });
   expect(set).toHaveBeenCalledWith('old', expect.objectContaining({ state: 'stopped', reason: expect.stringContaining('账号不可用') }));
   await expect(manager['buildResumeCtx']('old', { ...job, cwd: dir })).resolves.toBeNull();
-  manager['reconcileGhostSessions']();
+  manager.coordinator.recovery['reconcileGhostSessions']();
   expect(locateSync).not.toHaveBeenCalled();
   expect(accounts.resolve).not.toHaveBeenCalled();
   expect(accounts.prepare).not.toHaveBeenCalled();

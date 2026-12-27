@@ -182,7 +182,7 @@ it.each(MAIN_ENGINE_IDS)('%s 不回注其他会话的结果', async engine => {
   expect(h.main.compactContext() ?? '').not.toContain(id);
 });
 
-it('主会话有运行库中断回合和旧队列时，单独预留续接头并按序放行旧消息', async () => {
+it('主会话单独续接中断回合，导入暂扣等待用户继续后才按序放行', async () => {
   const h = await open();
   const { store } = h.f.registry;
   store.start(h.sessionId, { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
@@ -191,6 +191,10 @@ it('主会话有运行库中断回合和旧队列时，单独预留续接头并�
       state: 'held', heldReason: 'restart', meta: { holdReasons: [messageId] } });
   }
   await h.main.resumeInterrupted('old', '先续接', () => true, true);
+  await expect.poll(h.asked).toEqual(['先续接']);
+  const mailbox = h.f.registry.mailbox as import('../../session/mailbox.js').SessionMailbox;
+  expect(mailbox.entries(h.sessionId)[0]?.heldReasons).toEqual(['imported']);
+  mailbox.continueSession(h.sessionId);
   await expect.poll(h.asked).toEqual(['先续接', 'imported', 'restart']);
   expect(store.hasInflight(h.sessionId, 'old')).toBe(false);
   expect(store.pending(h.sessionId)).toEqual([]);

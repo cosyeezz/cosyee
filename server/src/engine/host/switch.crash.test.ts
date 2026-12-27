@@ -83,7 +83,7 @@ it.each([
 ] as const)('%s时断电：重启后两边绑定一致，续跑一次，排队消息按原序发出', async (_name, at, nth, before, to) => {
   const h = await busy();
   const copy = at === 'bind' ? f.crashAt(h.sessionStore, 'bind', { before, nth })
-    : at === 'resume' ? f.crashAt(h.manager, 'resumeSession', { before, nth }) : f.crashAt(h.store, at, { before, nth });
+    : at === 'resume' ? f.crashAt(h.manager.coordinator.recovery, 'resumeSession', { before, nth }) : f.crashAt(h.store, at, { before, nth });
   void swap(h);
   const home = await copy;
   await h.close();

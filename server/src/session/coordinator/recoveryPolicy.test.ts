@@ -8,7 +8,7 @@ const none = { action: 'none', startVm: false };
 it.each(['generating', 'tool-running', 'tool-boundary', 'drained'] as const)('%s：续接说明单独在前，受理后才释放旧暂扣并按原序送', phase => {
   expect(recoveryPlan({ ...turn, phase, queue: 'imported' })).toEqual({
     action: 'resume', startVm: true, phase, head: 'separate',
-    onAccepted: { release: ['imported', 'compact', 'restart'], deliver: 'fifo' },
+    onAccepted: { release: ['compact', 'restart'], deliver: 'fifo' },
   });
 });
 

@@ -114,7 +114,7 @@ function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOp
     },
     ...extra,
   });
-  vi.spyOn(manager, 'resumeSession').mockResolvedValue();
+  vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockResolvedValue();
   vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
   vi.spyOn(manager, 'awaitRunnerExit').mockResolvedValue();
   vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(false);
@@ -223,7 +223,7 @@ function mainSession(extra: Partial<ManagerOptions> = {}) {
     ...h, accounts, idle,
     probe: () => manager['startProbe']('session', dir),
     send: async () => {
-      await manager.startRecovery();
+      await manager.coordinator.recovery.startRecovery();
       return manager['sendInternal']('session', dir, 'hello', config);
     },
   };
@@ -293,7 +293,7 @@ it.each(['原绑定缺失', '解析到别的号', '读取异常'])('计划任务
 
 it('计划任务拒绝冲突、失效原绑定，显式切换后允许复用', async () => {
   const h = scheduled('original', true);
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   expect(await h.execute('next')).toMatchObject({ status: 'fail', summary: expect.stringContaining('显式切换') });
   db.write([{ op: 'patch', key: key('original'), patch: { disabled: true } }]);
   expect((await h.execute()).status).toBe('fail');
@@ -314,7 +314,7 @@ it.each([
   [true, 'next', undefined, 'next'],
 ] as const)('计划任务 existing=%s 原绑定=%s 指定=%s，实际启动 %s', async (existing, bound, account, expected) => {
   const h = scheduled(bound, existing);
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   const result = await h.execute(account);
   expect(result.status).toBe('ok');
   expect(h.defaults).toHaveBeenCalledWith(result.sessionId, expected);
@@ -672,7 +672,7 @@ it.each(nativeFamilies)('%s 空闲替换时旧实例脱离映射仍持有，退�
   const h = nativeSession(engine);
   const old = await h.probe();
   h.sessionStore.bind('session', { engine, accountId: 'next', nativeId: path.join(dir, 'target') });
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   await manager['sendInternal']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(manager.runnerCount).toBe(0);
   expect(ids.map(id => count(id, engine))).toEqual([1, 0]);
@@ -777,7 +777,7 @@ it.each(nativeFamilies)('%s 构造、启动失败及重启暂存不遗留未启�
   expect(during).toEqual([1, 1]);
   expect(count('original', engine)).toBe(0);
   manager.coordinator.setHoldForRestart(true);
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   await manager['sendInternal']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(spawn).toHaveBeenCalledTimes(1);
   host.last().exit();

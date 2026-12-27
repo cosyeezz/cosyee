@@ -52,7 +52,7 @@ import { DEFAULT_CODEBUDDY_MODEL_MAP } from './codebuddy/anthropic.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
 import { GatewayKeyStore, keyEquals } from './codebuddy/keys.js';
 import { findClaude, setBeforeClaudeEnv, setClaudeApiResolver } from './claude/bin.js';
-import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
+import { Manager } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
 import { SessionStore } from './session/store.js';
 import { isAcpEngine, type EngineId } from './engine/types.js';
@@ -3060,15 +3060,9 @@ async function assembleServer(
   collabPeers.start();
   collabMailbox.start();
   // 恢复失败不能让待发消息停到下次重启，间隔加倍重试；服务关闭后不再继续。
-  async function untilDone(run: () => Promise<void>): Promise<boolean> {
-    for (let wait = 1000; !stopping && accountsOpen(); wait = Math.min(wait * 2, 60_000)) {
-      try { await run(); return !stopping && accountsOpen(); }
-      catch (error) { console.error('[server] 会话恢复未完成，稍后重试', error); }
-      await new Promise<void>(resolve => { setTimeout(resolve, wait).unref(); });
-    }
-    return false;
-  }
-  dual.whenReady(() => { void untilDone(() => manager.openMailbox()); });
+  const recovery = manager.coordinator.recovery;
+  const canRecover = () => !stopping && accountsOpen();
+  dual.whenReady(() => { void recovery.untilDone(() => recovery.openMailbox(), canRecover); });
   const ready = waitProxyReady({ timeoutMs: Infinity });
   // 本机密钥可解开内核订阅，只有远端探测与同步等待网关。
   void vault.start(ready);
@@ -3076,7 +3070,7 @@ async function assembleServer(
     if (stopping || !accountsOpen()) return;
     evolve.startUpstreamCheck();
     const recover = async () => {
-      if (!await untilDone(() => manager.startRecovery())) return;
+      if (!await recovery.untilDone(() => recovery.startRecovery(), canRecover)) return;
       manager.recoverInterruptedDelegates();
       // 两者都要看哪些会话正在续跑，须等恢复安排完。
       void collabExecutor.scanOnStartup().catch(() => {});

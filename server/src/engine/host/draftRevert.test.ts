@@ -61,12 +61,20 @@ function setup(engineAccount?: (engine: unknown, account?: string) => { id: stri
     made.push({ context, runner });
     return runner as never;
   });
+  // 以下用例模拟入箱前已经确定失败的旧发送回调；真实信箱撤回另测。
+  vi.spyOn(dual.local.mailbox, 'accept').mockImplementation(async message => {
+    const runner = manager['recoveryRunner'](id, dir, message.config!, !!message.opening?.isNew);
+    await runner.send(message.text, message.config!, message.messageId);
+    return { messageId: message.messageId, duplicate: false };
+  });
   const sent = vi.fn();
   manager.addClient({ send: sent });
   const client = [...manager['clients']].at(-1)!;
-  const post = (n: number, isNew: boolean, engine: 'claude' | 'codex' | 'pi' | 'agy' = 'codex', account?: string) => manager.handle(client, {
+  const post = async (n: number, isNew: boolean, engine: 'claude' | 'codex' | 'pi' | 'agy' = 'codex', account?: string) => { manager.handle(client, {
     t: 'send', sessionId: id, cwd: dir, isNew, text: '正文' + n, id: msgId(n), ...(account ? { account } : {}),
     config: { engine, model: 'm1', effort: 'high' } } as never);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
   const rejected = () => sent.mock.calls.map(([m]) => m).filter(m => m.t === 'send.rejected');
   const errors = () => sent.mock.calls.map(([m]) => m).filter(m => m.t === 'error');
   const close = async () => { manager['runners'].clear(); await manager.shutdown(); await dual.dispose(); };
@@ -77,7 +85,7 @@ describe('新会话首条消息打开失败', () => {
   it.each(['claude', 'codex'] as const)('%s：退回草稿，账号、模型、强度保留，只通知一次且不重发', async engine => {
     const f = setup();
     try {
-      f.post(1, true, engine);
+      await f.post(1, true, engine);
       expect(f.errors()).toEqual([]);
       const [{ context, runner }] = f.made as [typeof f.made[number]];
       expect(runner.send).toHaveBeenCalledOnce();
@@ -99,7 +107,7 @@ describe('新会话首条消息打开失败', () => {
       expect(f.made).toHaveLength(1);
       expect(runner.send).toHaveBeenCalledOnce();
       // 用户改完再发：仍是新会话，用新的实例
-      f.post(2, true, engine);
+      await f.post(2, true, engine);
       expect(f.errors().filter(e => !/引擎/.test(e.message))).toEqual([]);
       expect(f.made).toHaveLength(2);
       expect(f.made[1]!.context.init.isNew).toBe(true);
@@ -111,13 +119,13 @@ describe('新会话首条消息打开失败', () => {
   it('缺配置：退回原文并写成带类型的停止提示，不另弹错误；配好后重发照常打开', async () => {
     const f = setup();
     try {
-      f.post(1, true);
+      await f.post(1, true);
       const setupError = { need: 'login' as const, type: 'codex', accountId: 'dev' };
       f.made[0]!.context.onSendFailed(msgId(1), fault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发', { detail: { setup: setupError } }));
       expect(f.rejected()).toEqual([{ t: 'send.rejected', sessionId: id, id: msgId(1), retryNew: true }]);
       expect(f.stops.get(id)).toMatchObject({ kind: 'fatal', state: 'stopped', reason: '这个账号还没登录，请登录后重发', setup: setupError });
       expect(f.errors()).toEqual([]);
-      f.post(2, true);
+      await f.post(2, true);
       expect(f.stops.get(id)).toBeFalsy();
       expect(f.made).toHaveLength(2);
       expect(f.made[1]!.runner.send).toHaveBeenCalledOnce();
@@ -129,7 +137,7 @@ describe('新会话首条消息打开失败', () => {
     const checkAccount = vi.fn(async () => { throw fault('ACCOUNT_UNAVAILABLE', '这个账号已停用，请启用后重发', { detail: { setup: { need: 'account', type: 'codex', accountId: 'dev' } } }); });
     vi.spyOn(f.dual.local.registry, 'checkAccount').mockImplementation(checkAccount);
     try {
-      f.post(1, true, 'codex', 'dev');
+      await f.post(1, true, 'codex', 'dev');
       await vi.waitFor(() => expect(f.stops.get(id)?.setup).toMatchObject({ need: 'account', type: 'codex' }));
       expect(checkAccount).toHaveBeenCalledOnce();
       expect(f.stops.get(id)?.reason).toBe('这个账号已停用，请启用后重发');
@@ -141,10 +149,10 @@ describe('新会话首条消息打开失败', () => {
   it('退回草稿后可以改用别的账号再发', async () => {
     const f = setup();
     try {
-      f.post(1, true);
+      await f.post(1, true);
       f.made[0]!.context.onNativeId!('thread-1');
       f.made[0]!.context.onSendFailed(msgId(1), failure);
-      f.post(2, true, 'codex', 'other');
+      await f.post(2, true, 'codex', 'other');
       expect(f.made[1]!.context.accountId).toBe('other');
     } finally { await f.close(); }
   });
@@ -157,7 +165,7 @@ describe('新会话首条消息打开失败', () => {
       return list[0] ? { id: list[0], dir: tmpdir() } : null;
     });
     try {
-      f.post(1, true, 'codex', 'codex-a');
+      await f.post(1, true, 'codex', 'codex-a');
       f.made[0]!.context.onNativeId!('thread-1');
       f.store.save({ ...draftRecord(f.dir, 'codex-a'), native: { kind: 'thread', id: 'thread-1' } });
       f.made[0]!.context.onSendFailed(msgId(1), failure);
@@ -165,13 +173,15 @@ describe('新会话首条消息打开失败', () => {
       await Promise.resolve(); // 等本次草稿作废的清理回调
       expect(f.store.get(id)).toBeUndefined();
       const errBefore = f.errors().length;
+      // 此处测试绑定拒绝，不模拟账号缺配置（另有专例）。
+      vi.spyOn(f.dual.local.registry, 'checkAccount').mockResolvedValue(undefined);
       // 显式传新引擎不存在的账号（例如旧引擎账号）：拒绝，不静默改绑
-      f.post(2, true, 'agy', 'codex-a');
+      await f.post(2, true, 'agy', 'codex-a');
       await vi.waitFor(() => expect(f.errors().slice(errBefore).at(-1)?.message ?? '').toContain('引擎账号不可用'));
       expect(f.made).toHaveLength(1);
       const errBeforeOk = f.errors().length;
       // 换引擎且未显式指定账号：按新引擎默认账号，不沿用 codex-a
-      f.post(3, true, 'agy');
+      await f.post(3, true, 'agy');
       expect(f.errors().slice(errBeforeOk)).toEqual([]);
       expect(f.made).toHaveLength(2);
       expect(f.made[1]!.context.engine).toBe('agy');
@@ -185,11 +195,11 @@ describe('新会话首条消息打开失败', () => {
   it('非 Claude 退回草稿后换到 Claude 再发：清除旧引擎绑定并发送成功', async () => {
     const f = setup();
     try {
-      f.post(1, true, 'codex', 'dev');
+      await f.post(1, true, 'codex', 'dev');
       f.made[0]!.context.onNativeId!('thread-1');
       f.made[0]!.context.onSendFailed(msgId(1), failure);
       const errBefore = f.errors().length;
-      f.post(2, true, 'claude');
+      await f.post(2, true, 'claude');
       expect(f.errors().slice(errBefore)).toEqual([]);
       expect(f.engines.has(id)).toBe(false);
       expect(f.made).toHaveLength(2);
@@ -200,10 +210,10 @@ describe('新会话首条消息打开失败', () => {
   it('已有消息被接收的会话换引擎仍拒绝', async () => {
     const f = setup();
     try {
-      f.post(1, true, 'codex', 'dev');
+      await f.post(1, true, 'codex', 'dev');
       f.made[0]!.context.onNativeId!('thread-1');
       f.made[0]!.context.onDelivery!(msgId(1));
-      f.post(2, true, 'agy');
+      await f.post(2, true, 'agy');
       expect(f.errors().at(-1)?.message).toContain('不能更换已有会话引擎');
       expect(f.made).toHaveLength(1);
     } finally { await f.close(); }
@@ -212,7 +222,7 @@ describe('新会话首条消息打开失败', () => {
   it.each(['回合已结束', '回合查询失败'] as const)('%s：未收到发送回执也不退回草稿', async state => {
     const f = setup();
     try {
-      f.post(1, true);
+      await f.post(1, true);
       const { context, runner } = f.made[0]!;
       context.onNativeId!('thread-1');
       f.store.save(draftRecord(f.dir));
@@ -238,7 +248,7 @@ describe('新会话首条消息打开失败', () => {
     const closeOwner = () => { f.dual['owners'].delete(id); f.dual['retiring'].delete(id); finish(); };
     const target = { engine: 'agy', model: 'm1', effort: 'high' } as const;
     try {
-      f.post(1, true);
+      await f.post(1, true);
       const { context, runner } = f.made[0]!;
       f.store.save(draftRecord(f.dir));
       const owner = { ...runner, whenClosed: () => closed } as never;
@@ -276,10 +286,30 @@ describe('新会话首条消息打开失败', () => {
     } finally { f.dual['runtime'] = runtime; await f.close(); }
   });
 
+  it('真实信箱撤回最后一条只退一次；重复撤回和晚到的失败不再退', async () => {
+    const f = setup();
+    try {
+      const box = f.dual.local.mailbox;
+      vi.mocked(box.accept).mockRestore();
+      const revert = vi.spyOn(f.manager as never, 'revertDraft');
+      await f.post(1, true);
+      await f.post(2, false);
+      expect(box.entries(id)).toHaveLength(2);
+      for (const n of [1, 2, 2]) {
+        await f.manager['queueCancel'](f.client, id, msgId(n));
+        expect(revert).toHaveBeenCalledTimes(n === 1 ? 0 : 1);
+      }
+      f.manager['rejectSend'](id, msgId(2));
+      expect(revert).toHaveBeenCalledOnce();
+      expect(f.manager.isDraft(id)).toBe(true);
+      expect(f.discard).toHaveBeenCalledOnce();
+    } finally { await f.close(); }
+  });
+
   it('连发两条：全部失败才退回草稿', async () => {
     const f = setup();
     try {
-      f.post(1, true); f.post(2, false);
+      await f.post(1, true); await f.post(2, false);
       const { context } = f.made[0]!;
       context.onSendFailed(msgId(1), failure);
       expect(f.rejected()).toEqual([{ t: 'send.rejected', sessionId: id, id: msgId(1) }]);
@@ -292,7 +322,7 @@ describe('新会话首条消息打开失败', () => {
   it('已有消息被接收：后面的失败不退回草稿', async () => {
     const f = setup();
     try {
-      f.post(1, true); f.post(2, false);
+      await f.post(1, true); await f.post(2, false);
       const { context, runner } = f.made[0]!;
       context.onDelivery!(msgId(1));
       context.onSendFailed(msgId(2), failure);
@@ -305,7 +335,7 @@ describe('新会话首条消息打开失败', () => {
   it('发送者已断线：会话照样还原，不发通知', async () => {
     const f = setup();
     try {
-      f.post(1, true);
+      await f.post(1, true);
       f.manager.removeClient(f.client);
       f.made[0]!.context.onSendFailed(msgId(1), failure);
       expect(f.manager['drafts'].has(id)).toBe(true);
@@ -317,7 +347,7 @@ describe('新会话首条消息打开失败', () => {
   it('投递不明：不退回草稿，也不通知', async () => {
     const f = setup();
     try {
-      f.post(1, true);
+      await f.post(1, true);
       vi.spyOn(f.store, 'seen').mockReturnValue(true);
       f.made[0]!.context.onSendFailed(msgId(1), failure);
       expect(f.rejected()).toEqual([]);

@@ -79,7 +79,7 @@ function makeFakeManager(opts: {
   const manager: RebuildManager & { notices: typeof notices } = {
     notices,
     knownCwd: (id) => opts.cwds?.[id],
-    hasPendingResume: (id) => pending.has(id),
+    coordinator: { recovery: { hasPendingResume: id => pending.has(id) } },
     sendNotice: async (sessionId, text, fallbackCwd) => {
       notices.push({ sessionId, text, fallbackCwd });
       return true;

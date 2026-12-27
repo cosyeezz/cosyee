@@ -2,14 +2,27 @@ import type { Coordinator } from '../types.js';
 import { Drains, type DrainPorts } from './drain.js';
 import { sessionPhase, type PhaseFacts } from './phase.js';
 
+import { Startup } from './startup.js';
+import type { RecoveryPorts } from './recovery.js';
+
 interface Ports extends DrainPorts {
+  recovery: RecoveryPorts;
   facts(id: string): PhaseFacts;
 }
 
 class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | 'dispose'> {
   private tails = new Map<string, Promise<void>>();
   private generations = new Map<string, object>();
-  constructor(private readonly source: Ports) { super(source); }
+  readonly recovery: Startup;
+  constructor(private readonly source: Ports) {
+    super(source);
+    this.recovery = new Startup(source.recovery, this, source);
+  }
+
+  override dispose() {
+    this.recovery.dispose();
+    return super.dispose();
+  }
 
   state(id: string) {
     if (this.closed) return 'closed';
@@ -45,6 +58,7 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
 
   override forget(id: string) {
     this.generations.delete(id);
+    this.recovery.forget(id);
     super.forget(id);
   }
 }

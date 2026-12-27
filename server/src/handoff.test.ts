@@ -895,7 +895,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(out).toBe('ok');
     expect(h.accounts.boundAccount(NEW_SID)).toBe('acc-c');
     expect(h.configs.get(NEW_SID)).toMatchObject({ model: 'opus', effort: 'low' });
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     await h.mailbox.whenIdle(NEW_SID);
     const r = h.host.last(NEW_SID);
     expect(r.accountId).toBe('acc-c');
@@ -1107,7 +1107,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(decisions.list(NEW_SID).map(d => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
     expect(received.some((m) => m.t === 'decisions' && m.sessionId === NEW_SID && m.items?.length)).toBe(true);
 
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     await h.mailbox.whenIdle(NEW_SID);
     expect(h.host.last(NEW_SID).sends.map(s => s.text)).toEqual(['交接说明']);
     const promptStore = (h.manager as any).promptStore as { read(sid: string): { notes: string[] } };
@@ -1345,10 +1345,10 @@ describe('额度压缩与原账号续跑', () => {
 
   it.each([null, 'acc-c'])('直接压缩并按原配置重试，恢复绑定 %s，隔离并发请求和用户消息', async bound => {
     const h = setup(bound);
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     h.host.dual.local.store.save({ sessionId: SID, kind: 'chat', cwd: dir, model: original.model,
       account: { type: 'claude', accountId: bound ?? 'default', machine: 'local' }, createdAt: 1, lastActiveAt: 1, revision: 0 });
-    const resume = vi.spyOn(h.manager, 'resumeSession');
+    const resume = vi.spyOn(h.manager.coordinator.recovery, 'resumeSession');
     const restored = vi.fn();
     h.stops.onChange((_, info) => { if (info?.state === 'waiting') restored(info); });
     h.start();
@@ -1399,7 +1399,7 @@ describe('额度压缩与原账号续跑', () => {
   it('服务启动恢复不接管本进程刚收到的压缩请求，空错误也按失败处理', async () => {
     const h = setup(null, true);
     h.start();
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const r = await h.running();
     h.manager['onRunnerStopped'](SID, { kind: 'transient', reason: '' });
     r.compress('done');

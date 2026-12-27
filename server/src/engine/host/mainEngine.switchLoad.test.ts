@@ -639,7 +639,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
     engineLoggedIn: (eng, id) => eng === engine && (id === 'a' || id === 'b'),
   });
   manager['cwdOf'].set(SID, cwd);
-  dual.whenReady(() => { void manager.startRecovery(); });
+  dual.whenReady(() => { void manager.coordinator.recovery.startRecovery(); });
 
   const errors: string[] = [];
   const shownConfigs: SessionConfig[] = [];

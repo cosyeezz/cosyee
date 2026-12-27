@@ -39,10 +39,10 @@ async function crashOnSend(before: number, more: string[] = []) {
 }
 async function recover(home: string) {
   const h = f.boot(home);
-  h.manager.startRecovery();
+  h.manager.coordinator.recovery.startRecovery();
   return h;
 }
-const choose = (h: Host, action: 'resend' | 'discard', messageId = M(5)) => h.manager['resolveDelivery'](SID, messageId, action);
+const choose = (h: Host, action: 'resend' | 'discard', messageId = M(5)) => h.manager.coordinator.recovery.resolveDelivery(SID, messageId, action);
 
 it.each([0, 1])('此前 %i 轮，历史里没有这条：自动放回队列并只发一次', async before => {
   const h = await recover(await crashOnSend(before));
@@ -103,8 +103,8 @@ it('未决停止记录重启后仍在，仍可选择', async () => {
   await first.close();
   const h = f.boot(again);
   expect(h.stop?.undelivered).toBe(M(5));
-  h.manager.startRecovery();
-  await until(() => !h.manager.hasPendingResume(SID) && h.stop?.undelivered);
+  h.manager.coordinator.recovery.startRecovery();
+  await until(() => !h.manager.coordinator.recovery.hasPendingResume(SID) && h.stop?.undelivered);
   expect(f.received()).toEqual([]);
   await choose(h, 'resend');
   await until(() => f.received().length === 1);
@@ -157,7 +157,7 @@ it('暂存后断电的几条按原序补发，重启后新发的排在后面', a
   await h.close();
   f.clear();
   const next = f.boot(home);
-  next.manager.startRecovery();
+  next.manager.coordinator.recovery.startRecovery();
   next.send('四', M(8));
   await until(() => f.received().length === 4);
   await settled(next);

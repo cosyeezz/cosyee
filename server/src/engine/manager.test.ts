@@ -186,7 +186,7 @@ it.each(['agy', 'pi'] as const)('%s 排空停机后换号，以原生会话启�
   const steps: string[] = [];
   vi.spyOn(manager.coordinator, 'drainSession').mockImplementation(async () => { steps.push('drain'); return 'idle' as const; });
   vi.spyOn(manager, 'awaitRunnerExit').mockImplementation(async () => { steps.push('exit'); });
-  vi.spyOn(manager, 'resumeSession').mockImplementation(async () => { steps.push('resume'); });
+  vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockImplementation(async () => { steps.push('resume'); });
   vi.spyOn(manager as any, 'createEngine').mockReturnValue({
     setDraining: vi.fn(), setHoldForRestart: vi.fn(), loadSession: async () => { steps.push('load'); },
   });
@@ -620,7 +620,7 @@ it('等待启动恢复时不投递消息，启动后按实际绑定反向迁移 
   expect(stops.get(id)).toEqual(info);
   expect(m['dual'].local.mailbox.entries(id)).toMatchObject([{ text: '追加', state: 'held' }]);
   expect(await m.switchSessionAccount(id, 'b')).toMatchObject({ ok: false, code: 409 });
-  await m.startRecovery();
+  await m.coordinator.recovery.startRecovery();
   await vi.waitFor(() => expect(stops.get(id)?.state).toBe('waiting'));
   expect(stops.get(id)?.error).toContain('服务重启');
   expect(engines.get(id)).toEqual(originalBinding.binding);

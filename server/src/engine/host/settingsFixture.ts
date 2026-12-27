@@ -476,7 +476,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
       },
     });
     manager['cwdOf'].set(SID, cwd);
-    dual.whenReady(() => { void manager.startRecovery(); });
+    dual.whenReady(() => { void manager.coordinator.recovery.startRecovery(); });
 
     const errors: string[] = [];
     const broadcasts: Record<string, any>[] = [];

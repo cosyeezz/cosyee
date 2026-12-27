@@ -54,7 +54,7 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
   try {
     if (engine === 'codex') engines.set(id, { engine, accountId: 'dev' });
     seedLegacyQueue(dir, id, [{ id: 'old', text: 'old', createdAt: 1, state: 'held', heldReason: 'restart', mode: 'later' }]);
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     await manager['subscribe']({ send }, id);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', items: [expect.objectContaining({ id: 'old' })] }));
     expect(deliver).not.toHaveBeenCalled();
@@ -74,7 +74,7 @@ it('hands restart messages to the runtime during an active compact, and refuses 
   const { mailbox } = dual.local;
   const flows = manager['compactFlows'];
   const forward = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   try {
     flows.add(id);
     manager['cwdOf'].set(id, dir);
@@ -109,22 +109,115 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     store.enqueue(reserved, item);
     expect(store.receipts.reserve(reserved, 'uncertain', [item])).toBeTruthy();
     seedLegacyQueue(dir, ids[3]!, [{ ...msg, heldReason: 'compact' }]);
-    await Promise.all([manager.startRecovery(), manager.startRecovery()]);
+    await Promise.all([manager.coordinator.recovery.startRecovery(), manager.coordinator.recovery.startRecovery()]);
     // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
     expect(resume).not.toHaveBeenCalled();
-    expect(manager.hasPendingResume(id)).toBe(true);
-    expect(manager.hasPendingResume(ids[1]!)).toBe(true);
-    expect(manager.hasPendingResume(reserved)).toBe(false);
-    expect(manager.hasPendingResume(ids[3]!)).toBe(false);
+    expect(manager.coordinator.recovery.hasPendingResume(id)).toBe(true);
+    expect(manager.coordinator.recovery.hasPendingResume(ids[1]!)).toBe(true);
+    expect(manager.coordinator.recovery.hasPendingResume(reserved)).toBe(false);
+    expect(manager.coordinator.recovery.hasPendingResume(ids[3]!)).toBe(false);
     expect(() => manager.forgetSession(ids[1]!)).toThrow(/未完成/);
     expect(await mailbox.cancel(ids[1]!, msg.id)).toMatchObject({ ok: true });
     manager.forgetSession(ids[1]!);
-    expect(manager.hasPendingResume(ids[1]!)).toBe(false);
+    expect(manager.coordinator.recovery.hasPendingResume(ids[1]!)).toBe(false);
     expect(await mailbox.cancel(ids[4]!, msg.id)).toMatchObject({ ok: true });
     await vi.advanceTimersByTimeAsync(6000);
     expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id]]);
     expect(store.receipts.hasPending(reserved)).toBe(true);
     expect(mailbox.entries(reserved)).toMatchObject([{ id: msg.id, text: msg.text, mode: msg.mode, at: msg.createdAt, state: 'unknown' }]);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['绑定', '模型', '待答', '写停再清', '停止', '远端', '实例', '有效'])('只兑现原启动许可：%s', async change => {
+  const { manager, dir, dual, sessionStore, stops } = fixture(true, true);
+  const { mailbox, store } = dual.local;
+  const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
+  const sign = vi.spyOn(mailbox, 'recoveryPermit');
+  try {
+    store.save({ sessionId: id, kind: 'chat', model: 'sonnet', createdAt: 1, cwd: dir,
+      account: { machine: change === '远端' ? 'remote' : 'local', type: 'claude', accountId: 'default' } } as never);
+    seedLegacyQueue(dir, id, [{ id: 'old', text: '旧', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
+    const recovery = manager.coordinator.recovery;
+    await recovery.openMailbox();
+    expect(sign).toHaveBeenCalledTimes(change === '远端' ? 0 : 1);
+    if (change === '绑定') sessionStore.bind(id, { engine: 'claude', accountId: 'other' });
+    if (change === '模型') sessionStore.setConfig(id, { ...config, model: 'other' });
+    if (change === '待答') vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(true);
+    if (change === '写停再清') {
+      stops.set(id, { kind: 'fatal', state: 'stopped', reason: '暂停', attempts: 0, at: 1 });
+      stops.clear(id);
+    }
+    if (change === '停止') expect(manager.interruptSession(id)).toBe(true);
+    if (change === '实例') manager['runners'].set(id, { promptItems: () => [] } as never);
+    await recovery.startRecovery();
+    await mailbox.whenIdle(id);
+    expect(prepare).toHaveBeenCalledTimes(change === '有效' ? 1 : 0);
+    expect(mailbox.entries(id)[0]?.heldReasons).toEqual(change === '有效' ? [] : ['restart']);
+  } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['停止', '同值写停', '换轮', '待答', '换实例', '新发', '关闭', '正常'])('等待原文证据时重新核对：%s', async change => {
+  const { manager, dir, dual, stops } = fixture(true, true);
+  const { store } = dual.local;
+  const recovery = manager.coordinator.recovery;
+  const stop = { kind: 'fatal', state: 'stopped', reason: '暂停', attempts: 0, at: 1 } as const;
+  const turn = { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] } as const;
+  const acquire = vi.spyOn(manager as never, 'recoveryRunner').mockImplementation(() => { throw new Error('未能启动'); });
+  let finish!: (found: 'present') => void;
+  const evidence = vi.spyOn(dual.local, 'evidence').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  try {
+    store.save({ sessionId: id, kind: 'chat', model: 'sonnet', createdAt: 1, cwd: dir,
+      account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
+    store.start(id, { ...turn, messageIds: [] });
+    vi.spyOn(store, 'turnInput').mockReturnValue([{ id: 'first', text: '原文' }]);
+    if (change === '同值写停') stops.set(id, stop);
+    await recovery.openMailbox();
+    const task = recovery.resumeSession(id, 'generating', 'restart', { cwd: dir });
+    expect(evidence).toHaveBeenCalledOnce();
+    if (change === '停止') expect(manager.interruptSession(id)).toBe(true);
+    if (change === '同值写停') stops.set(id, stop);
+    if (change === '换轮') store.start(id, { ...turn, turnId: 'new', messageIds: [] });
+    if (change === '待答') vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(true);
+    if (change === '换实例') manager['runners'].set(id, { status: 'idle', promptItems: () => [] } as never);
+    if (change === '关闭') await manager.shutdown();
+    if (change === '新发') {
+      const client = { send: vi.fn() };
+      await manager.handle(client as never, { t: 'send', sessionId: id, id: '11111111-1111-4111-8111-111111111111', isNew: false, cwd: dir, text: '新发', config });
+      expect(dual.local.mailbox.queue(id).map(item => item.text)).toContain('新发');
+    }
+    finish('present');
+    await task;
+    expect(acquire).toHaveBeenCalledTimes(change === '正常' ? 1 : 0);
+    if (change === '正常') expect(stops.get(id)?.kind).toBe('interrupted');
+    else expect(stops.get(id)).toEqual(change === '同值写停' ? stop : null);
+  } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['成功', '关闭'])('恢复失败按 1、2、4…60 秒重试，重试不重复开闸：%s', async outcome => {
+  vi.useFakeTimers();
+  const { manager, dual } = fixture(true, true);
+  const recovery = manager.coordinator.recovery;
+  const open = vi.spyOn(dual.local.mailbox, 'startup');
+  const run = vi.spyOn(manager as never, 'recoverOperations').mockImplementation(() => { throw new Error('试验'); });
+  const follow = vi.fn();
+  try {
+    const task = recovery.untilDone(() => recovery.startRecovery(), () => true).then(ok => { if (ok) follow(); });
+    await vi.advanceTimersByTimeAsync(0);
+    let count = 1;
+    for (const ms of [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]) {
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(run).toHaveBeenCalledTimes(count++);
+      expect(follow).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(run).toHaveBeenCalledTimes(count);
+    run.mockRestore();
+    if (outcome === '关闭') await manager.shutdown();
+    else await vi.advanceTimersByTimeAsync(60_000);
+    await task;
+    expect(open).toHaveBeenCalledOnce();
+    expect(follow).toHaveBeenCalledTimes(outcome === '成功' ? 1 : 0);
+    expect(recovery['sleepers'].size).toBe(0);
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
@@ -138,14 +231,14 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
     store.save({ sessionId: id, engine: 'claude', cwd: dir, account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
     seedLegacyQueue(dir, id, [{ id: 'old', text: 'old', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
     sessionStore.setConfig(fresh, { ...config });
-    await Promise.all([manager.openMailbox(), manager.openMailbox()]);
+    await Promise.all([manager.coordinator.recovery.openMailbox(), manager.coordinator.recovery.openMailbox()]);
     expect(mailbox.gateClosed).toBe(false);
     await manager['sendInternal'](fresh, dir, 'new', config, { msgId: 'new', mode: 'next', isNew: true });
     await vi.advanceTimersByTimeAsync(6000);
     expect(new Set(prepare.mock.calls.map(([sid]) => sid))).toEqual(new Set([fresh]));
     expect(mailbox.queue(id)).toMatchObject([{ id: 'old', held: 'restart' }]);
     prepare.mockClear();
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     await vi.advanceTimersByTimeAsync(6000);
     expect(prepare.mock.calls.filter(([sid]) => sid === id).map(([, q]) => q.messageId)).toEqual(['old']);
   } finally { await manager.shutdown(); await dual.dispose(); }
@@ -161,7 +254,7 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
   manager['replacingRunner'].set(id, closing);
   const message = { id: 'delayed', text: 'original', state: 'pending', mode: 'later', createdAt: 1 } as const;
   try {
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     const original = mailbox['delivery'].prepare.bind(mailbox['delivery']);
     const prepare = vi.spyOn(mailbox['delivery'], 'prepare');
     prepare.mockImplementationOnce(async (...params) => { await closing; return original(...params); });

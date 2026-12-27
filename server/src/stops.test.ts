@@ -668,7 +668,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
-    await m2.startRecovery();
+    await m2.coordinator.recovery.startRecovery();
 
     expect(stops2.get(SID)).toEqual({
       kind: 'interrupted',
@@ -700,7 +700,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions: { findCwd: async () => null } as any, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
-    await m2.startRecovery();
+    await m2.coordinator.recovery.startRecovery();
 
     expect(stops2.get(SID)).toEqual({
       kind: 'transient',
@@ -766,10 +766,11 @@ describe('Manager 错误停止与自动重试', () => {
     expect(dots.getInflight(SID)).not.toBeNull();
 
     // shuttingDown=true 时当前 runner 变 idle 不清标记
+    // 关停保护随协调器一起生效；模拟 shutdown 在等待引擎前执行的同步步骤。
     anyM.shuttingDown = true;
+    await m.coordinator.dispose();
     newRunner.hooks.onStatus('idle');
     expect(dots.getInflight(SID)).not.toBeNull();
-    anyM.shuttingDown = false;
 
     await store.idle();
     anyM.runners.delete(SID);

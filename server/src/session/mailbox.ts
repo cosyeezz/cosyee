@@ -880,7 +880,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   /** 在中断头预留事务内调用；若仍有活跃流程或绑定冲突，连同旧扣变更一起回滚。 */
   protected override releaseResumeTail(id: string) {
     this.releaseLegacy(id, 'resume');
-    return !this.holdReasons(id).length;
+    // 仅属于旧消息的导入扣不拦单独续接头，也不能随头一起解除。
+    return this.holdReasons(id).every(reason => reason === 'imported');
   }
 
   private releaseLegacy(id: string, purpose: 'user' | 'resume' | 'restart' = 'user', limit = Infinity): boolean {
@@ -889,7 +890,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const candidates = Number.isFinite(limit) ? this.store.pending(id, true, limit) : this.store.heldItems(id);
     for (const item of candidates) {
       const reasons = readItemHoldReasons(item);
-      const keep = reasons.filter(r => live?.has(r) || !(r === 'restart' || (r === 'imported' && purpose !== 'restart') ||
+      const keep = reasons.filter(r => live?.has(r) || !(r === 'restart' || (r === 'imported' && purpose === 'user') ||
         (r === 'compact' && purpose === 'resume')));
       if (keep.length === reasons.length || !mutableHold(item) || this.store.receipts.protectedId(id, item.messageId)) continue;
       if (!this.store.updatePending(id, item, withHoldReasons(item, keep))) throw new Error('队列已变更');

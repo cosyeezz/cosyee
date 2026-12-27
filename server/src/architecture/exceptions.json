@@ -824,10 +824,6 @@
       "reason": "等块 4 交接搬迁接入"
     },
     {
-      "file": "server/src/session/coordinator/recoveryPolicy.ts",
-      "reason": "等块 3 接入协调器"
-    },
-    {
       "file": "server/src/session/coordinator/retryPolicy.ts",
       "reason": "等块 3 接入协调器"
     },

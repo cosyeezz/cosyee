@@ -242,7 +242,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       await drainGate;
       return 'idle';
     });
-    vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
+    vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockResolvedValue(undefined);
 
     accounts = makeAccounts(store);
 
@@ -590,7 +590,7 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
       },
     });
     vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
-    vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
+    vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockResolvedValue(undefined);
     const retrySpy = vi
       .spyOn(manager as unknown as { executeRetry: (...a: unknown[]) => Promise<{ ok: boolean }> }, 'executeRetry')
       .mockResolvedValue({ ok: true });

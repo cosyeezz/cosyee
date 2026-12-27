@@ -178,11 +178,11 @@ it('重启后普通消息错峰，只有导入暂扣的不占名额，用户可�
   h.store.updatePending(key, head, { ...head, heldReason: 'restart', state: 'held', meta: { ...head.meta, holdReasons: ['imported'] } });
   const allow = vi.spyOn(box, 'allowSession');
   await start();
-  const delayed = [SID, second].filter(id => h.manager['pendingResume'].has(id));
+  const delayed = [SID, second].filter(id => h.manager.coordinator.recovery['pendingResume'].has(id));
   expect(delayed).toHaveLength(1);
   const id = delayed[0]!;
   expect(h.dual.hasOwner(id)).toBe(false);
-  expect(h.manager['pendingResume'].has(key)).toBe(false);
+  expect(h.manager.coordinator.recovery['pendingResume'].has(key)).toBe(false);
   await h.manager['sendInternal'](id, h.cwd, '用户提前发', CONFIG, { msgId: second });
   await box.whenIdle(id);
   expect(h.dual.hasOwner(id)).toBe(true);
@@ -512,7 +512,7 @@ it.each([
   const mailbox = target.dual.local.mailbox;
   expect(mailbox.messageState(SID, id)).toBe('unknown');
   expect(f.received()).toEqual(['首条', expect.stringContaining('自动重试')]);
-  await target.manager['resolveDelivery'](SID, id, choice);
+  await target.manager.coordinator.recovery.resolveDelivery(SID, id, choice);
   expect(mailbox.hasBlockedDelivery(SID)).toBe(false);
   expect(target.stop).toBeNull();
   if (choice === 'resend') {
