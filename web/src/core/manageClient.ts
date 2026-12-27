@@ -200,6 +200,7 @@ export function createManageClient(): ManageClient {
       const { error } = topology.snapshot();
       if (error) throw new Error(error);
     },
+    vmCli: (type, method, signal) => api.vmCli(type, method, signal),
     vmPolicy: signal => api.vmPolicy(signal),
     saveVmPolicy: policy => api.saveVmPolicy(policy),
     subscribeState(listener) {

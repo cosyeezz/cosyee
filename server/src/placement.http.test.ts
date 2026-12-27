@@ -43,6 +43,19 @@ function request(dispatch: Dispatch, method: string, url: string, hint?: string,
   return (body?: unknown) => { stream.end(JSON.stringify(body)); return result; };
 }
 
+it('虚拟机命令行读、安装、取消只允许界面会话和已开放引擎', async () => {
+  const cliManager = { status: vi.fn(async () => ({ state: 'missing' })), start: vi.fn(async () => {}), cancel: vi.fn() };
+  const handler = createHandler({ port: () => 12345, cliManager, agentToken: 'agent-token' } as unknown as HttpDeps);
+  for (const method of ['GET', 'POST', 'DELETE']) {
+    const url = '/api/vm-cli?type=claude';
+    expect(await request(handler, method, url, undefined, 'agent-token')()).toMatchObject({ status: 403 });
+    expect(await request(handler, method, '/api/vm-cli?type=codex')()).toMatchObject({ status: 400 });
+    expect(await request(handler, method, url)()).toMatchObject({ status: 200, body: { state: 'missing' } });
+  }
+  expect(cliManager.start).toHaveBeenCalledOnce();
+  expect(cliManager.cancel).toHaveBeenCalledOnce();
+});
+
 it('观测设置只由界面修改，旧用量变量只提醒，环境和启动参数均可锁定', async () => {
   const store = { state: {}, save: vi.fn(), idle: async () => {} } as unknown as StateStore;
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

@@ -2667,6 +2667,7 @@ async function assembleServer(
   const { facade: accountFacade, manageRoutes } = management;
   const handler = createHandler({
     manageRoutes,
+    cliManager: opened?.problem ? undefined : owned?.cliManager,
     vmPolicy: opened?.problem ? undefined : owned?.vmLifecycle,
     features: featureApi(store, settings),
     engineApi: {
@@ -3080,6 +3081,7 @@ async function assembleServer(
 
   function stop(): Promise<void> {
     stopping ??= (async () => {
+      await owned?.cliManager?.shutdown();
       await accountFacade.dispose();
       detachAccounts();
       for (const provider of usages.values()) provider.reset();

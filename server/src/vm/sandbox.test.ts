@@ -240,7 +240,9 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       async status() { return { kind: 'wsl2', state: 'running' }; },
       async ensure() { if (options.ensureError) throw options.ensureError; },
       async exec(argv, o) {
+        if (argv[0] === 'setsid') argv = argv.slice(2);
         execs.push({ argv, input: o?.input });
+        if (argv[3] === 'check-cli') return { code: 0, stdout: '/opt/engine/cli-' + 'a'.repeat(64), stderr: '' };
         if (argv[0] === 'stat' && argv[1] === '-Lc' && argv[2] === '%i') {
           return { code: 0, stdout: inodeFor(argv[argv.length - 1]) + '\n', stderr: '' };
         }
@@ -338,7 +340,10 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       return pair.a;
     };
     const host = createSandboxHost({
-      vm, vmUse: { async acquire(_u, o) { if (o.start) await vm.ensure({ signal: o.signal }); return { release() {} }; } },
+      vm, vmUse: {
+        async refreshPolicy() {}, policy: () => ({ resident: false, idleMinutes: 10 }),
+        async acquire(_u, o) { if (o.start) await vm.ensure({ signal: o.signal }); return { release() {} }; },
+      },
       network, machine: 'local', bundle, connect,
       guestInstall: async type => { installTypes.push(type); return installSpec; },
       report: message => { reports.push(message); },

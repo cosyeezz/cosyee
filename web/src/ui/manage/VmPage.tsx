@@ -5,6 +5,7 @@ import { VmPolicyForm, formatBytes, vmStateLabel, vmUnavailable, vmUnavailableRe
 import { Button, Dialog, StatusDot } from '../kit';
 import type { ManageClient } from './client';
 import { effectiveRoute, type MapAccountItem } from './logic';
+import { VmCliInstall } from './VmCliInstall';
 import { RouteMap } from './RouteMap';
 import type {
   AccountDisplayMeta,
@@ -174,6 +175,7 @@ export function VmPage({
           {locked ? <p role="alert">{locked}</p> : <VmPolicyForm service={client} />}
           {size && <p className="cz-mg-vm__meta">{size}</p>}
         </div>
+        <VmCliInstall key={vm.state} client={client} locked={!!locked || off} />
         {mapItems.length > 0 && (
           <>
             <h4 className="cz-mg-sub">全部线路</h4>

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ACCOUNT_KIND_CONTINUITY,
   ACCOUNT_KINDS,
+  MAIN_ENGINE_IDS, supportsVm, VM_CLI_REQUIRED_MESSAGE,
   type AccountKind,
   type AccountRow,
   type LoginFlowView,
@@ -152,6 +153,37 @@ async function mountDialog(
   );
   return client;
 }
+
+describe('虚拟机命令行', () => {
+  it.each(['light', 'dark'])('%s 主题按登记表显示，只有已开放类型可安装和取消', async theme => {
+    const previous = document.documentElement.dataset.theme;
+    document.documentElement.dataset.theme = theme;
+    try {
+      await mountDialog('default', undefined, { initialTab: 'vm' });
+      const rows = queryAll('.cz-mg-page .cz-am-install');
+      expect(rows).toHaveLength(MAIN_ENGINE_IDS.length);
+      MAIN_ENGINE_IDS.forEach((type, i) => {
+        expect(!!rows[i].querySelector('button')).toBe(supportsVm(type));
+        expect(rows[i].textContent).toContain(supportsVm(type) ? '未安装' : '仅可在本机使用');
+      });
+      await clickButton('安装');
+      expect(bodyText()).toContain('安装中');
+      await clickButton('取消');
+      expect(bodyText()).not.toContain('安装中');
+    } finally {
+      if (previous === undefined) delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = previous;
+    }
+  });
+  it('登录缺少虚拟机命令行时跳转虚拟机页', async () => {
+    const client = await mountDialog('waiting');
+    await act(async () => { client.simulateAuthorize(client.initialFlowId!, { fail: VM_CLI_REQUIRED_MESSAGE }); });
+    await flush(8);
+    await clickButton('查看虚拟机');
+    expect(bodyText()).toContain('虚拟机命令行');
+    expect(bodyText()).toContain('仅可在本机使用');
+  });
+});
 
 describe('统一管理入口', () => {
   it('管家入口可选，打开账号页，关闭后回到设置按钮', async () => {

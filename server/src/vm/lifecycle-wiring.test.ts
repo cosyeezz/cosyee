@@ -725,6 +725,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
       async exec(argv) {
         if (argv[0] === 'stat' && argv[1] === '-Lc') return { code: 0, stdout: '4026530001\n', stderr: '' };
         if (argv[0] === 'test') return { code: 1, stdout: '', stderr: '' };
+        if (argv[3] === 'check-cli') return { code: 0, stdout: argv[4], stderr: '' };
         if (argv[0] === 'mktemp') return { code: 0, stdout: '/opt/engine/host.read1234\n', stderr: '' };
         if (argv[0] === 'nsenter' && argv.some(a => a.includes('cdn-cgi/trace'))) {
           return { code: 0, stdout: 'ip=198.51.100.1\nloc=US\n', stderr: '' };

@@ -1,0 +1,112 @@
+import { expect, it, vi } from 'vitest';
+import type { VmHost } from '../engine/contract.js';
+import { CliManager } from './cliManager.js';
+import { cliRoute } from './cliRoute.js';
+import { InstallRequired } from './vm.js';
+
+const spec = { kind: 'npm', package: 'tool', version: '2.0.0', bin: 'tool' } as const;
+const old = '/opt/engine/cli-' + 'a'.repeat(64);
+const net = '/run/netns/test';
+function fixture(root = '') {
+  const release = vi.fn();
+  const acquire = vi.fn(async (_use, { start }) => {
+    if (!start && !f.running) throw Error();
+    return { release };
+  });
+  const refreshPolicy = vi.fn(async () => {});
+  const installs: string[][] = [];
+  const cleanups: string[][] = [];
+  const f = { running: true, fail: false, hang: false, installs, cleanups, acquire, release, refreshPolicy };
+  const vm = { async exec(argv: string[], opts: { signal?: AbortSignal }) {
+    if (argv[3] === 'cleanup-cli') cleanups.push(argv);
+    if (argv[3] === 'check-cli') return { code: 0, stdout: root };
+    if (argv[0] === 'setsid') {
+      installs.push(argv.slice(2));
+      if (f.hang) await new Promise<void>(resolve => opts.signal!.addEventListener('abort', () => resolve(), { once: true }));
+      if (f.fail || opts.signal?.aborted) throw Error('private raw output');
+      root = argv[6];
+    }
+    return { code: 0, stdout: '' };
+  } } as unknown as VmHost;
+  const manager = new CliManager(vm, { acquire, refreshPolicy, policy: () => ({ resident: false, idleMinutes: 5 }) }, async () => spec);
+  return Object.assign(f, { manager });
+}
+it('首次打开只检查，点安装共用一次虚拟机网络下载，安装后可打开', async () => {
+  const f = fixture();
+  await expect(f.manager.open('claude', net)).rejects.toMatchObject({ code: 'VM_CLI_REQUIRED' });
+  expect(f.installs).toHaveLength(0);
+  await Promise.all([f.manager.start('claude'), f.manager.start('claude')]);
+  expect(f.installs).toHaveLength(1);
+  expect(f.installs[0][7]).toBe('vm');
+  expect(await f.manager.open('claude', net)).toMatchObject({ version: spec.version });
+  expect(f.release).toHaveBeenCalledOnce();
+});
+it('旧版并发打开共享沙箱网络更新，安装脚本不清理使用中的旧目录', async () => {
+  const f = fixture(old);
+  const opened = await Promise.all([f.manager.open('claude', net), f.manager.open('claude', net)]);
+  expect(opened[0].version).toBe(spec.version);
+  expect(f.installs).toHaveLength(1);
+  expect(f.installs[0].slice(7, 9)).toEqual(['netns', 'test']);
+  expect(f.installs[0][2]).not.toContain('cli-*');
+});
+it('更新失败沿用旧版、隐藏原始输出，十分钟后才重试', async () => {
+  const f = fixture(old);
+  f.fail = true;
+  const now = vi.spyOn(Date, 'now');
+  try {
+    now.mockReturnValue(1);
+    expect(await f.manager.open('claude', net)).toMatchObject({ root: old, version: spec.version });
+    now.mockReturnValue(600000);
+    expect((await f.manager.open('claude', net)).root).toBe(old);
+    expect(f.installs).toHaveLength(1);
+    const status = await f.manager.status('claude');
+    expect(status.state).toBe('fallback');
+    expect(JSON.stringify(status)).not.toContain('private');
+    now.mockReturnValue(600001);
+    await f.manager.open('claude', net);
+    expect(f.installs).toHaveLength(2);
+  } finally { now.mockRestore(); }
+});
+it.each(['cancel', 'shutdown'])('%s 中断安装并释放占用', async action => {
+  const f = fixture();
+  f.hang = true;
+  const done = f.manager.start('claude');
+  await vi.waitFor(() => expect(f.installs).toHaveLength(1));
+  if (action === 'cancel') await f.manager.cancel('claude'); else await f.manager.shutdown();
+  await done;
+  expect(f.cleanups).toHaveLength(1);
+  expect(f.cleanups[0][4]).toBe('/opt/engine/stage.' + f.installs[0][3]);
+  expect(f.release).toHaveBeenCalledOnce();
+  expect((await f.manager.status('claude')).state).not.toBe('installing');
+});
+it('未安装虚拟机时只申请按需启动，提示先启用，不下载', async () => {
+  const f = fixture();
+  f.acquire.mockRejectedValue(new InstallRequired('private'));
+  expect(await f.manager.start('claude')).toMatchObject({ state: 'failed', reason: '请先启用虚拟机' });
+  expect(f.installs).toHaveLength(0);
+  expect(await f.manager.status('claude')).toMatchObject({ state: 'unknown', reason: expect.stringContaining('请先启用虚拟机') });
+});
+it('路由拒绝未开放类型，手动安装与自动更新共享在途任务', async () => {
+  const f = fixture(old);
+  f.hang = true;
+  await expect(cliRoute(f.manager, 'POST', 'codex')).rejects.toMatchObject({ status: 400 });
+  expect((await cliRoute(f.manager, 'POST', 'claude')).state).toBe('installing');
+  await vi.waitFor(() => expect(f.installs).toHaveLength(1));
+  const opening = f.manager.open('claude', net);
+  expect((await cliRoute(f.manager, 'GET', 'claude')).state).toBe('installing');
+  expect((await cliRoute(f.manager, 'DELETE', 'claude')).state).toBe('fallback');
+  expect((await opening).root).toBe(old);
+  expect(f.installs).toHaveLength(1);
+  f.hang = false;
+  expect((await f.manager.start('claude')).state).toBe('current');
+});
+it('拒绝未开放类型，未运行查询不启动，策略不可读拒绝安装', async () => {
+  const f = fixture();
+  f.running = false;
+  await expect(f.manager.start('codex')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect((await f.manager.status('claude')).state).toBe('unknown');
+  expect(f.acquire).toHaveBeenCalledWith(expect.anything(), { start: false });
+  f.refreshPolicy.mockRejectedValue(Error('private'));
+  expect((await f.manager.start('claude')).state).toBe('failed');
+  expect(f.installs).toHaveLength(0);
+});

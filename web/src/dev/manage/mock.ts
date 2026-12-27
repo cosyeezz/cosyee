@@ -833,6 +833,7 @@ export function createMockManageClient(
   scene: MockScene = 'default',
   options: MockManageOptions = {},
 ): MockManageClient {
+  const cliReady = new Map<string, number>();
   const getCapFor = (kind: AccountKind): AccountCapabilities => {
     const base = DEFAULT_CAPABILITIES[kind];
     const override = options.capabilitiesOverride?.[kind];
@@ -1045,6 +1046,13 @@ export function createMockManageClient(
     async groupModelMap(tag) { return { tag, models: null, members: 0, options: [] }; },
     async saveGroupModelMap() {},
     async previewApiModels() { return { url: '', models: ['demo-model'] }; },
+    async vmCli(type, method) {
+      if (method === 'POST') cliReady.set(type, Date.now() + 2000);
+      if (method === 'DELETE') cliReady.delete(type);
+      const ready = cliReady.get(type);
+      if (!ready) return { state: 'missing' };
+      return ready > Date.now() ? { state: 'installing', reason: '正在下载' } : { state: 'current', version: '1.0.0' };
+    },
     async vmPolicy() { return { resident: false, idleMinutes: 10, activeUses: 0 }; },
     async saveVmPolicy(policy) { return { ...policy, activeUses: 0 }; },
     getAccountDisplayMeta(_kind: AccountKind, accountId: string): AccountDisplayMeta | undefined {

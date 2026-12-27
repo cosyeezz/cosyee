@@ -301,6 +301,10 @@ describe('账号放置', () => {
     const f = setup();
     f.open.mockRejectedValueOnce(new Error('offline'));
     await expect(f.p.driver(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED', message: '沙箱或网络出口不可用' });
+    f.open.mockRejectedValueOnce(fault('VM_CLI_REQUIRED', '虚拟机命令行需要安装'));
+    await expect(f.p.driver(ref)).rejects.toMatchObject({
+      code: 'VM_CLI_REQUIRED', error: { detail: { setup: { need: 'vm', type: ref.type } } },
+    });
     f.open.mockRejectedValueOnce(fault('ENGINE_UNAVAILABLE', '虚拟机 CLI 安装或校验失败'));
     await expect(f.p.driver(ref)).rejects.toMatchObject({
       code: 'EGRESS_BLOCKED', message: '沙箱或网络出口不可用：虚拟机 CLI 安装或校验失败',

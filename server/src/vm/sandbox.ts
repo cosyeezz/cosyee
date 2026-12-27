@@ -9,7 +9,8 @@ import {
 } from '../engine/contract.ts';
 import { ensureBrowserRuntime } from './browserRuntime.ts';
 import { locateEngineHost } from './engineHost.ts';
-import { deployHost, installCli } from './install.ts';
+import { deployHost } from './install.ts';
+import { CliManager } from './cliManager.js';
 import { drvfs } from './paths.ts';
 import { serveRead, type IsolatedProject } from './readonly.ts';
 
@@ -18,7 +19,7 @@ type Open = Parameters<SandboxHost['open']>[0];
 type BrowserOpen = Parameters<NonNullable<SandboxHost['openBrowser']>>[0];
 export interface SandboxOptions {
   vm: VmHost;
-  vmUse: VmUseTracker;
+  vmUse: VmUseTracker & Partial<Pick<import('./lifecycle.js').VmLifecycle, 'policy' | 'refreshPolicy'>>;
   network: NamespaceNetwork;
   machine: string;
   /** Directory produced by bundleHost; defaults to locateEngineHost(). */
@@ -208,7 +209,7 @@ export function loopback(link: Link, ports: number[]) {
   return () => { off(); sockets.forEach(socket => socket.destroy()); };
 }
 
-async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): Promise<SandboxHandle> {
+async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, forget: () => void): Promise<SandboxHandle> {
   const { vm, vmUse, network } = o;
   const ports = [...new Set(spec.site.loopback ?? [])];
   if (spec.site.mounts.length > 256 || ports.length > 64) throw invalid();
@@ -226,7 +227,7 @@ async function openSandbox(o: SandboxOptions, spec: Open, forget: () => void): P
   if (!/^\/(?:proc\/[1-9]\d*\/ns\/net|run\/netns\/[a-zA-Z0-9_.-]+)$/.test(net)
     || net.split('/').some(part => part === '.' || part === '..')) throw blocked();
   const key = await netnsIdentity(vm, net);
-  const cli = await installCli(vm, await o.guestInstall(spec.type), net);
+  const cli = await manager.open(spec.type, net);
   const host = await deployHost(vm, o.bundle ?? locateEngineHost());
   const launch = ['unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I', host + '/sandbox.py'];
   let slot = 0;
@@ -473,10 +474,12 @@ async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: 
   }
 }
 
-export function createSandboxHost(options: SandboxOptions): SandboxHost {
+export function createSandboxHost(options: SandboxOptions): SandboxHost & { cliManager: CliManager } {
+  const cliManager = new CliManager(options.vm, options.vmUse, options.guestInstall);
   const live = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
   const browserLive = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
   return {
+    cliManager,
     async open(spec) {
       const key = JSON.stringify([spec.namespaceId, spec.key]);
       const identity = JSON.stringify([spec.type, spec.site]);
@@ -486,7 +489,7 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost {
         return prior.handle;
       }
       const forget = () => { if (live.get(key)?.handle === handle) live.delete(key); };
-      const handle = openSandbox(options, spec, forget).catch(err => {
+      const handle = openSandbox(options, cliManager, spec, forget).catch(err => {
         forget();
         throw err instanceof EngineFault ? err : unavailable();
       });

@@ -44,6 +44,9 @@ type Site = Awaited<ReturnType<Placement['driver']>> & {
 };
 
 function blocked(cause?: unknown, ref?: AccountRef) {
+  if (ref && cause instanceof EngineFault && cause.code === 'VM_CLI_REQUIRED') {
+    return setupFault(cause.code, cause.message, 'vm', ref, cause);
+  }
   // 带上引擎错误的文字，才能区分安装失败和断网；普通异常可能含路径或地址，只留在 cause。
   const detail = cause instanceof EngineFault && cause.code !== 'EGRESS_BLOCKED' ? `：${cause.message}` : '';
   const message = `沙箱或网络出口不可用${detail}`;

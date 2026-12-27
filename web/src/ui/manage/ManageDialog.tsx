@@ -798,6 +798,7 @@ export function ManageDialog({
           loginView={loginView}
           onStart={handleDraftStart}
           onReloadFlow={async (id) => { await loginFlow.open(id); }}
+          onOpenVm={() => setTab('vm')}
           onConfirmInstallVm={async (id) => { await loginFlow.confirmInstallVm(id); }}
           onSubmitCode={async (id, code) => { await loginFlow.submitCode(id, code); }}
           onSubmitAnswer={async (id, pid, val, sensitive) => { await loginFlow.submitAnswer(id, pid, val, sensitive); }}

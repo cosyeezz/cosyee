@@ -16,7 +16,7 @@ import type {
   DesignApplyResult, DesignBoardData, DesignBoardFile, DesignBoardList, DesignBoardPutResult, DesignCheckResult, DesignCodegenResult, DesignData, DesignOverview, DesignPutResult,
 } from '@cosyee/shared';
 import { localPathHref } from '@cosyee/shared';
-import type { VmPolicy, VmPolicyView } from '@cosyee/shared';
+import type { VmCliStatus, VmEngineId, VmPolicy, VmPolicyView } from '@cosyee/shared';
 import type { BrowserHandoffResponse, BrowserTransferTargetsResponse, VaultSetupBeginResponse, VaultStatus } from '@cosyee/shared';
 import type {
   TabsDeletePairingResponse,
@@ -168,7 +168,7 @@ async function req<T>(
     res = await fetch(url, {
       method,
       headers,
-      ...(url === '/api/vm-policy' && { cache: 'no-store' as const }),
+      ...((url === '/api/vm-policy' || url.startsWith('/api/vm-cli?')) && { cache: 'no-store' as const }),
       ...(management && { redirect:'error' as const, cache:'no-store' as const }),
       body: body === undefined ? undefined : JSON.stringify(body),
       ...(signal ? { signal } : {}),
@@ -367,6 +367,8 @@ export function capabilityClient(session: string, workspace: string) {
 export type CapabilityClient = ReturnType<typeof capabilityClient>;
 
 export const api = {
+  vmCli: (type: VmEngineId, method: 'GET' | 'POST' | 'DELETE', signal?: AbortSignal) =>
+    req<VmCliStatus>(method, `/api/vm-cli?type=${type}`, undefined, signal),
   vmPolicy: (signal: AbortSignal) => req<VmPolicyView>('GET', '/api/vm-policy', undefined, signal),
   saveVmPolicy: (policy: VmPolicy) => req<VmPolicyView>('PUT', '/api/vm-policy', policy),
   engines: (account?: string, refresh = false, engine?: EngineId) => {

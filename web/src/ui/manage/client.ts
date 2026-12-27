@@ -2,7 +2,7 @@
 import type {
   AccountActionName, AccountDisplayGroup, AccountDisplayGroupRequest, AccountDedupeResult,
   AccountFamily, AccountPlace, ApiAuthType, ApiModelListing, ApiModelMap, CliModel, ModelMapOptions,
-  RemovedAccount, VmPolicy, VmPolicyView,
+  RemovedAccount, VmCliStatus, VmEngineId, VmPolicy, VmPolicyView,
   AccountActionPayloadMap,
   AccountCapabilities,
   AccountKind,
@@ -128,6 +128,7 @@ export interface ManageClient {
   removeSubscription(id: string): Promise<void>;
   vmAction(action: 'install' | 'start' | 'stop'): Promise<void>;
   openVm?(): void;
+  vmCli(type: VmEngineId, method: 'GET' | 'POST' | 'DELETE', signal?: AbortSignal): Promise<VmCliStatus>;
   vmPolicy(signal: AbortSignal): Promise<VmPolicyView>;
   saveVmPolicy(policy: VmPolicy): Promise<VmPolicyView>;
   topology?: import('../evolve/topology/topology').TopologyModel;

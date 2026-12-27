@@ -1,9 +1,17 @@
+---
+paths:
+  - server/src/vm/cliManager.ts
+  - server/src/vm/cliRoute.ts
+  - server/src/vm/sandbox.ts
+  - server/src/vm/install.ts
+  - web/src/ui/manage/VmCliInstall.tsx
+---
 # V2 委派和 VM 放置
 
 服务始终运行新引擎（`server/src/engine/`），主会话与七种委派均走新引擎链路。
 
 - 账号能否使用虚拟机只看 `shared/src/protocol.ts` 中的 `MAIN_ENGINES.vm`（`supportsVm`），不看是否已有客体驱动或安装包。Claude、Antigravity、Kiro 已开放，Codex、Pi、DeepSeek、CodeBuddy 仍只能本机。`RouteResolver` 先拒绝未登记引擎；未开放引擎被写成虚拟机时明确报错，不改走本机。不得从请求体或会话参数构造适配器。
-- server/src/vm/runtimeBridge.ts 返回 machine、gate、bindings、sandbox。server/src/engine/host/assemble.ts 只接受本机及同一账号闸门，经 RuntimeRegistry 的 placement 校验每个账号。direct 模式下无命名空间为宿主执行，不代表宿主绕开系统代理；虚拟机账号未选择出口则拒绝执行，不回落宿主。绑定代理时缺失沙箱或网关故障必须拒绝。
+- server/src/vm/runtimeBridge.ts 返回 machine、gate、bindings、sandbox、cliManager。server/src/engine/host/assemble.ts 只接受本机及同一账号闸门，经 RuntimeRegistry 的 placement 校验每个账号。direct 模式下无命名空间为宿主执行，不代表宿主绕开系统代理；虚拟机账号未选择出口则拒绝执行，不回落宿主。绑定代理时缺失沙箱或网关故障必须拒绝。
 - server/src/engine/host/bindLocalDelegates.ts 在监听与恢复前一起替换两项后端。登记时读取账号，不启动驱动探测。可用性缓存仅供路由参考，实际运行仍由 Runtime 复查。delegateBackend.ts 通过 consumers/session.ts 和 turn.ts 使用公开会话，恢复须核对用途、账号及目录。
 - engine/host/appTools.ts 处理无人值守委派的独立资源。首次 open 在分配会话编号前先解析策略。此时无主会话工具、技能目录或默认 MCP。未经授权的附加服务和技能拒绝。engine/resources/application.ts 将客体常驻技能目录映射到客体路径，项目内使用现有挂载，项目外申请只读挂载。按需正文完整目录交付仍须联验。
 - 回归见 engine/host/routing.test.ts、appTools.test.ts。只使用隔离守卫。Pi 原 RPC 测试需专用 Pi 守卫。adapters/pi/piDirect.test.ts 使用专属守卫，验证 Pi 驱动与合成 CLI 的主会话发送、同编号去重及独立子会话归属。未覆盖模型自主委派、官方账号或公网出口。
@@ -24,5 +32,6 @@ V2 委派停止时，stopped 表示宿主停止等待。当前任务列表的 st
 
 - **启动不校验**：虚拟机打不开、网络配置损坏、被另一个 Cosyee 占用都能正常启动进界面；发消息时只检查本次要用的账号，按「引擎 → 账号 → 登录 → 网络 → 虚拟机 → 安装」报第一项并给跳转按钮（`shared/src/engine/setup.ts`、`server/src/engine/runtime/ready.ts`、`engine/host/processPlacement.ts`）。配好后重发即可；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。
 - 本机账号忽略残留节点绑定。委派目录先换算到本机路径，目标账号在虚拟机时校验可映射性，实际启动再按最终账号转为客体路径。浏览器按请求身份分派：登录身份和绑定分组的身份走虚拟机，本机入口再经门禁复核，不能靠伪造提示绕过绑定。
-- 虚拟机（`processPlacement.ts` 的 `VM_SETTING` 固定 CLI 版本）使用当前服务根下的 `cosyee-engine-v2` 专用发行版，需要已构建的 `engine-host`。未安装也能启动服务，在用户点安装或首次使用时才安装。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。
+- 虚拟机（`processPlacement.ts` 的 `VM_SETTING` 固定 CLI 版本）使用当前服务根下的 `cosyee-engine-v2` 专用发行版，需要已构建的 `engine-host`。未安装也能启动服务。首次安装命令行只由虚拟机页发起。沙箱入口检查 `/opt/engine/cli-*/bin/<命令>`；未装报 `VM_CLI_REQUIRED` 并引导到虚拟机页，已有旧版则走沙箱网络更新，失败沿用旧版，同一目标版本暂停自动重试 10 分钟。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。
+- `/api/vm-cli` 仅界面会话可用。GET 不启动虚拟机，POST 只按需启动已启用的虚拟机，使用虚拟机自身网络和空白环境，DELETE 取消。每个虚拟机的 `CliManager` 统一管理手动安装和自动更新，停机先取消任务再释放虚拟机。
 - `server/src/engine/host/processPlacement.ts` 使用 `TopologyStore` 的读校验与写锁，`virtualPlacement.ts` 复用现有网关和运行桥。停止先释放会话、网络及自有 VM 再释放锁。配置损坏时拓扑接口返回 503，浏览器打开请求由门禁说明恢复原因。

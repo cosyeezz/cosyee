@@ -64,6 +64,12 @@ export const MAIN_ENGINES = {
   kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro' },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
+export interface VmCliStatus {
+  state: 'unknown' | 'missing' | 'installing' | 'failed' | 'current' | 'old' | 'fallback';
+  version?: string;
+  reason?: string;
+}
+export const VM_CLI_REQUIRED_MESSAGE = '虚拟机命令行需要安装，请前往虚拟机页安装';
 export type VmEngineId = { [K in MainEngineId]: (typeof MAIN_ENGINES)[K]['vm'] extends true ? K : never }[MainEngineId];
 
 /** vm 指账号全链路已开放，不是仅有客体驱动或安装包。 */

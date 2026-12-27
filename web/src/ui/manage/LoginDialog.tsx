@@ -12,6 +12,7 @@ import type {
   Route,
   StartLoginInput,
 } from '@cosyee/shared';
+import { VM_CLI_REQUIRED_MESSAGE } from '@cosyee/shared';
 import type { PiLoginMethod } from '@cosyee/shared';
 import { KIND_UI } from './kindUi';
 import { isRemoteHost } from '../../core/api';
@@ -610,6 +611,7 @@ export interface LoginDialogProps {
   onConfirmInstallVm: (flowId: string) => Promise<void>;
   onSubmitCode: (flowId: string, code: string) => Promise<void>;
   onSubmitAnswer: (flowId: string, promptId: string, value: string, sensitive?: boolean) => Promise<void>;
+  onOpenVm?: () => void;
   onRetry: (flowId: string) => Promise<void>;
   onUpdateRoute: (flowId: string, route: Route) => Promise<void>;
   onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
@@ -653,6 +655,7 @@ export function LoginDialog(props: LoginDialogProps) {
     onConfirmInstallVm,
     onSubmitCode,
     onSubmitAnswer,
+    onOpenVm,
     onRetry,
     onUpdateRoute,
     onResolveDuplicate,
@@ -983,6 +986,10 @@ export function LoginDialog(props: LoginDialogProps) {
 
     case 'failed':
       body = <DialogError>{flow.error ?? '登录失败，请稍后重试'}</DialogError>;
+      if (onOpenVm && flow.error?.includes(VM_CLI_REQUIRED_MESSAGE)) {
+        foot = d => <Button variant="primary" onClick={() => { d.close(); onOpenVm(); }}>查看虚拟机</Button>;
+        break;
+      }
       foot = (d) => (
         <>
           <Button onClick={d.close}>关闭</Button>
