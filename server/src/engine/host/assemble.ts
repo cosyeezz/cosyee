@@ -8,7 +8,7 @@ import { isBackendDirect } from '../../proxy/env.js';
 import { onProxyRuntimeChange } from '../../proxy/runtime.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
-import { baseClaudeHome, cosyeeHome } from '../../paths.js';
+import { baseClaudeHome, cosyeeHome, subagentAccountDir } from '../../paths.js';
 import { encodeCwdCandidates, isSafeId, isSessionUuid } from '../shared/pathIds.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
 import { locateAgy, locateCodeBuddy, locateDsh } from './cliFiles.js';
@@ -169,7 +169,9 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
     legacy: id => {
       const c = claims.get(id);
-      return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : legacyDelegate('claude', id);
+      if (c?.engine === 'claude') return { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' };
+      const old = legacyDelegate('claude', id);
+      return old && { ...old, fallbackRoot: () => path.join(subagentAccountDir(old.accountId), 'projects') };
     },
     placement: () => registry.placement,
     // 到线整理由压缩流程发起，压缩前不再拦截。

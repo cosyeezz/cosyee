@@ -7,13 +7,7 @@
       "reason": "历史分页与转录解析仍由会话层提供，等 2b"
     }
   ],
-  "R2": [
-    {
-      "file": "server/src/engine/adapters/claude/history.ts",
-      "count": 1,
-      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
-    }
-  ],
+  "R2": [],
   "R3": [
     {
       "from": "server/src/http.ts",

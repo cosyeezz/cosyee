@@ -21,6 +21,8 @@ export interface LegacySession {
   model?: string;
   effort?: string;
   title?: string;
+  /** 主目录找不到记录时再查的项目根目录 */
+  fallbackRoot?(): string;
 }
 
 const invalid = () => fault('INVALID_ARGUMENT', '无效的 Claude 历史定位');
@@ -238,9 +240,8 @@ export class ClaudeHistory implements NativeHistory {
     const legacy = this.legacy(id);
     let file = await this.locate(id, legacy.cwd);
     let isolated = false;
-    if (!file && legacy.kind === 'delegate' && legacy.accountId) {
-      const root = path.join(this.sites.subagentAccountDir(legacy.accountId), 'projects');
-      file = await this.locate(id, legacy.cwd, root);
+    if (!file && legacy.fallbackRoot) {
+      file = await this.locate(id, legacy.cwd, legacy.fallbackRoot());
       isolated = !!file;
     }
     if (!file) return null;

@@ -72,13 +72,13 @@ it('冷认领取原绑定、模型与标题，旧配置优先，保留已删除�
 
 it('旧委派的独立历史只导入 JSONL，源记录保持不变', async () => {
   const legacy = path.join(root, 'sub');
-  vi.stubEnv('COSYEE_SUBAGENT_ACCOUNTS_DIR', legacy);
   const oldDir = path.join(legacy, 'one', 'projects', encodeCwd(cwd));
   await fs.mkdir(oldDir, { recursive: true });
   const oldFile = path.join(oldDir, id + '.jsonl');
   await fs.rename(file, oldFile);
   const before = await fs.readFile(oldFile, 'utf8');
-  const delegated = createClaudeAdapter({ ...options, legacy: () => ({ cwd, kind: 'delegate', accountId: 'one' }) });
+  const delegated = createClaudeAdapter({ ...options, legacy: () => ({ cwd, kind: 'delegate', accountId: 'one',
+    fallbackRoot: () => path.join(legacy, 'one', 'projects') }) });
   expect(await delegated.adopt!(id)).toMatchObject({ kind: 'delegate', cwd, accountId: 'one' });
   expect((await delegated.nativeHistory!.page(ref(), cwd, {})).entries.length).toBeGreaterThan(0);
   expect(await fs.readFile(oldFile, 'utf8')).toBe(before);

@@ -56,7 +56,6 @@ export interface AccountOptions {
   accounts: ClaudeAccounts;
   /** 宿主机原有的共享目录（其他账号的 projects 链接指向这里）。 */
   baseHome: string;
-  subagentAccountDir(id: string): string;
   resolveApi(id: string, dir: string | null, groups?: ApiGroupMaps): SiteApi | null | Promise<SiteApi | null>;
   platform?: NodeJS.Platform;
   placement?: () => Pick<Placement, 'fetch' | 'spawn' | 'resolve'>;
@@ -70,10 +69,6 @@ export class AccountSites {
   private readonly loggingIn = new Set<string>();
   constructor(private o: AccountOptions) {
     this.base = o.baseHome;
-  }
-
-  subagentAccountDir(id: string) {
-    return this.o.subagentAccountDir(id);
   }
 
   private ref(accountId: string, type = 'claude'): AccountRef {
