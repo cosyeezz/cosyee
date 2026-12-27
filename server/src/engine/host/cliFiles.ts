@@ -1,6 +1,6 @@
 // 本机 CLI 文件是否变过：只定位文件并读大小和修改时间，不启动 CLI。
 import fs from 'node:fs';
-import path from 'node:path';
+import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
 import type { DelegateBackendId } from '@cosyee/shared';
 import { findClaude } from '../../claude/bin.js';
 import { fault } from '../contract.js';
@@ -37,32 +37,11 @@ export function locateDsh(env: NodeJS.ProcessEnv = process.env) {
   return { command: node.node, args: [bin], ...(version && { version }) };
 }
 
-const manifest = (entry: string, up: number) => path.join(entry, ...Array<string>(up).fill('..'), 'package.json');
+const sources = { findClaude, resolveAgy, resolveKiroCli, resolveCodexInfo, resolveCodeBuddyInfo, resolveDshInfo, resolvePiInfo };
 
 /** 决定版本的文件；没装返回空数组 */
 export function cliFiles(id: DelegateBackendId, env: NodeJS.ProcessEnv = process.env): string[] {
-  const one = (file: string | null | undefined) => file ? [file] : [];
-  switch (id) {
-    case 'claude': return one(findClaude(env));
-    case 'agy': return one(resolveAgy(env));
-    case 'kirocli': return one(resolveKiroCli(env));
-    case 'codex': {
-      const info = resolveCodexInfo(env);
-      return info ? [info.execPath, info.rawPath] : [];
-    }
-    case 'codebuddy': {
-      const info = resolveCodeBuddyInfo(env);
-      return info ? [info.execPath, info.rawPath, manifest(info.execPath, 2)] : [];
-    }
-    case 'dsh': {
-      const info = resolveDshInfo(env);
-      return info ? [info.binJs, manifest(info.binJs, 2)] : [];
-    }
-    case 'pi': {
-      const info = resolvePiInfo(env);
-      return info ? [info.cliJs ?? info.rawPath, ...info.pkgRoot ? [path.join(info.pkgRoot, 'package.json')] : []] : [];
-    }
-  }
+  return ADAPTER_DECLARATIONS[id].cli.files(sources, env);
 }
 
 function markOf(files: readonly string[]): string {

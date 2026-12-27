@@ -1,3 +1,4 @@
+import { cliFor } from '../adapters/declarations.js';
 import fs from 'node:fs/promises';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { win32 as path } from 'node:path';
@@ -19,16 +20,6 @@ interface NpmEntry {
   stringBin?: boolean;
   codexNative?: boolean;
 }
-
-// 只登记有安装布局依据的命令。不能按文件名猜引擎，或把任意 bin 当作脚本路径。
-const packages = new Map<string, NpmEntry>([
-  ['claude', { name: '@anthropic-ai/claude-code', bin: 'claude', entry: 'cli.js' }],
-  ['pi', { name: '@earendil-works/pi-coding-agent', bin: 'pi', entry: 'dist/bundle/cli.js', stringBin: true }],
-  ['dsh', { name: '@deepseek-ai/dsh', bin: 'dsh', entry: 'lib/bin.js', stringBin: true }],
-  ['codebuddy', { name: '@tencent-ai/codebuddy-code', bin: 'codebuddy', alias: 'cbc', entry: 'bin/codebuddy' }],
-  ['codex', { name: '@openai/codex', bin: 'codex', entry: 'bin/codex.js', stringBin: true, codexNative: true }],
-]);
-const executables = new Set(['claude', 'pi', 'codebuddy', 'codex', 'agy']);
 
 function unsupported(): never {
   throw fault('UNSUPPORTED', '无法确认 Windows CLI 入口，请指定受支持的原生程序或标准 npm 安装');
@@ -213,16 +204,17 @@ export async function prepareWindowsCli(type: string, cli: Cli, options: Windows
   if (options.placement === 'vm') return cli;
   const command = absolute(cli.command);
   const base = path.basename(command).toLowerCase();
-  const spec = packages.get(type);
+  const layout = cliFor(type);
+  const spec = layout?.windows && { ...layout.windows, bin: layout.bin };
   const arch = options.arch ?? process.arch;
   try {
-    if (type === 'agy' && (base === 'agy.cmd' || base === 'agy.bat')) {
+    if (layout?.wrapper === 'native-sibling' && (base === layout.bin + '.cmd' || base === layout.bin + '.bat')) {
       // 只认转发给同目录原生程序的固定样板，不执行脚本，也不展开其中的路径。
       const native = agyTarget(command, await smallText(command));
       await checkedFile(native);
       return { ...cli, command: native };
     }
-    if ((executables.has(type) && base === type + '.exe') || (type === 'kirocli' && base === 'kiro-cli.exe')) {
+    if (layout?.executable && base === layout.bin + '.exe') {
       await verifyNative(command, spec, arch);
       return { ...cli, command };
     }

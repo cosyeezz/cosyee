@@ -10,6 +10,7 @@ import {
 } from '../paths.js';
 import { API_FILE, API_GROUPS_FILE } from './api-config.js';
 import { check, listField, stored, usesLegacyKind } from './account-migration.js';
+import { canHideLocal } from './sources/index.js';
 import { isolatedAccountsRoot } from './isolated.js';
 import {
   AccountDatabase, accountFields, type AccountCommit, type AccountFields, type AccountKey,
@@ -233,7 +234,7 @@ export function subscribeAccounts(
           if (old !== row.position) list.splice(locate(row.position), 0, item);
           positions.set(key, row.position);
         } else positions.delete(key);
-      } else if (family === 'claude' || family === 'codex') {
+      } else if (canHideLocal(family)) {
         if (row?.hiddenIdentity) (state.hiddenLocalAccounts ??= {})[family] = row.hiddenIdentity;
         else if (state.hiddenLocalAccounts) {
           delete state.hiddenLocalAccounts[family];
