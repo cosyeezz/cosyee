@@ -7,7 +7,6 @@ import {
   type AccountPlace,
   type AccountTestResult,
   type CliModel,
-  type RawQuotaResult,
 } from '@cosyee/shared';
 import { dshSite } from '../../engine/adapters/dsh/index.js';
 import { kindOfRecord } from '../record-kind.js';
@@ -33,7 +32,6 @@ export interface DshAdapterDeps {
   setActive: (accountId: string | null) => Promise<void> | void;
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
 }
 
@@ -105,7 +103,6 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
     setActive: deps.setActive,
     setLabel: deps.setLabel,
     test: deps.test,
-    fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(_accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
       throw new Error(`DSH 账号不支持动作: ${action}`);
