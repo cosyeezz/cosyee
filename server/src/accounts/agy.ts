@@ -986,9 +986,7 @@ export class AgyAccounts {
     const existing = this.probing.get(id);
     if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
-    const valid = this.captureAccount(id);
-    // 传到存活进程读取和一次性探测，等待代理等异步步骤后也要核对本轮开关与代次。
-    const current = resetAlive ? () => resetAlive() && valid() : valid;
+    const current = this.captureAccount(id);
     const p = (async () => {
       const pids = this.deps.livePids?.(id) ?? [];
       if (pids.length > 0) {
@@ -997,7 +995,8 @@ export class AgyAccounts {
           { ok: !!st, email: st?.email, quota: st?.quota }, source);
         if (signal?.aborted || !current() || this.blocked(id)) return false;
       }
-      const res = await this.runProbe(dir, signal, { id, generation: g, current });
+      // 读取可能已被常规采集合并，复查关闭只拦新进程，已读到的结果照常入库。
+      const res = await this.runProbe(dir, signal, { id, generation: g, current, start: resetAlive });
       return !signal?.aborted && this.applyStatus(id, dir, g, at, current, res.kind === 'ok'
         ? { ok: true, plan: res.plan, email: res.email, quota: res.quota }
         : { ok: false }, source);
@@ -1151,16 +1150,17 @@ export class AgyAccounts {
   /** 进程和外层写回共用发起时的校验，短暂读失败也不能被当作一次有效刷新。 */
   private async runProbe(
     dir: string, signal: AbortSignal | undefined,
-    target: { id: string; generation: number; current: () => boolean } | { login: LoginJob },
+    target: { id: string; generation: number; current: () => boolean; start?: () => boolean } | { login: LoginJob },
   ): Promise<ProbeResult> {
     const agyPath = this.hostBin(dir);
     if (!agyPath || this.disposed || signal?.aborted) return { kind: 'error' };
     const current = () => 'id' in target
       ? target.current() && this.available(target.id, target.generation)?.dir === dir
       : this.login === target.login && this.busy() && !target.login.finishing;
-    if (!current()) return { kind: 'error' };
+    const canStart = () => current() && (!('id' in target) || !target.start || target.start());
+    if (!canStart()) return { kind: 'error' };
     if (proxyPending()) await waitProxyReady({ signal });
-    if (this.disposed || signal?.aborted || !current()) return { kind: 'error' };
+    if (this.disposed || signal?.aborted || !canStart()) return { kind: 'error' };
     const cwd = os.tmpdir();
     const logDir = path.join(dir, 'log');
     const use = 'id' in target ? acquireAccountUse(this.deps.store.accountDb, { family: 'agy', id: target.id }, 'collection') : null;

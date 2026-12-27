@@ -11,6 +11,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgyQuota, AgyTestResult, PriceTable } from '@cosyee/shared';
+import { AccountCollector } from './accounts/account-collector.js';
 import { AgyAccounts } from './accounts/agy.js';
 import * as proxy from './proxy/runtime.js';
 import { accountUseCount, acquireAccountUse } from './accounts/account-purge.js';
@@ -28,6 +29,7 @@ import {
 } from './accounts/agy-reset-probe.js';
 import type { AgyStatus } from './accounts/agy-status.js';
 import { responseError } from './engine/adapters/agy/protocol.js';
+import { Scheduler } from './scheduler/engine.js';
 import { runAccountTest } from './engine/host/oneshotRunner.js';
 import type { TranslateRun } from './translate/engine.js';
 import { StateStore } from './workspaces.js';
@@ -1124,6 +1126,37 @@ describe('AgyAccounts.testAccount', () => {
       expect(blocked).toBe(true);
       expect(spawnProbe).not.toHaveBeenCalled();
     } finally { agy.dispose(); }
+  });
+
+  it.each([true, false])('常规采集并入复查后关闭开关，读到额度：%s，照常入库且不另起进程', async found => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'shared01' } as const;
+    createAcc(store, key.id);
+    const db = store.accountDb;
+    const generation = db.get(key)!.generation;
+    const quota = makeQuota({ at: Date.now() + 1 });
+    let release!: () => void;
+    const reading = new Promise<void>(resolve => { release = resolve; });
+    const probeStatus = vi.fn(async () => { await reading; return found ? { email: null, quota } : null; });
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('fake probe'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42], probeStatus, spawnProbe });
+    const scheduler = new Scheduler();
+    const collector = new AccountCollector({ scheduler, get: k => db.get(k), supportsRefresh: () => true,
+      refresh: (k, g, signal) => agy.refreshSnapshot(k.id, g, signal) });
+    agy.bindQuotaRunner((id, g, manual, run) => collector.immediate({ family: 'agy', id }, g, manual, run));
+    try {
+      let alive = true;
+      const reset = agy['refreshQuotaNow'](key.id, () => alive);
+      await vi.waitFor(() => expect(probeStatus).toHaveBeenCalledOnce());
+      const normal = collector.immediate(key, generation, false, async () => { throw new Error('应合并到进行中的读取'); });
+      alive = false;
+      release();
+      expect(await normal).toBe(found);
+      expect(await reset).toBeNull();
+      expect(db.get(key)!.observation?.quota.fullAt).toBe(found ? quota.at : undefined);
+      expect(probeStatus).toHaveBeenCalledOnce();
+      expect(spawnProbe).not.toHaveBeenCalled();
+    } finally { collector.stop(); agy.dispose(); await scheduler.shutdown({ timeoutMs: 0 }); }
   });
 
   it.each([true, false])('回退等待代理期间关闭开关：%s，恢复后只允许有效复查启动', async disable => {
