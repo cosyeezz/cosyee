@@ -95,6 +95,40 @@ it('余额请求期间换用目标位置已有账号，旧账号的结果不能�
   expect(store.accountDb.get(target)?.observation).toBeFalsy();
 });
 
+it('直接探测有官方密钥的虚拟机目录，缺少客体请求时不调用本机网络', async () => {
+  const { store, dir } = fixture();
+  const fetch = vi.fn<DshFetch>(async () => Response.json({ balance_infos: [] }));
+  const acc = new DshAccounts({ store, fetch });
+  onTestFinished(() => acc.dispose());
+  const result = await acc.probeDir(dir);
+  expect(fetch.mock.calls.length).toBe(0);
+  expect(result).toEqual({ kind: 'error' });
+});
+
+it.each(['loggedOut', 'changedDir'])('虚拟机停机时不展示不再匹配的数据库余额：%s', reason => {
+  const { store, key, dir } = fixture();
+  const quota = { available: true, fetchedAt: 10, wallets: [{ currency: 'CNY', total: 8, granted: 0, toppedUp: 8 }] };
+  store.accountDb.write([{ op: 'observe', key, generation: 1, value: { at: 10, login: { status: 'loggedIn' }, quota } }]);
+  const acc = new DshAccounts({ store, resolveDsh: () => null, vmRunning: () => false });
+  onTestFinished(() => acc.dispose());
+  const entry = () => acc.list({ probe: false }).list.find(a => a.id === key.id)!;
+  expect(entry().quota?.wallets[0].total).toBe(8);
+  expect(acc.quotaSnapshots()).toHaveLength(1);
+  if (reason === 'loggedOut') {
+    store.accountDb.write([{ op: 'observe', key, generation: 1, value: { at: 11, login: { status: 'loggedOut' } } }]);
+  } else {
+    // 模拟管理器拿到的目录与余额所在数据库行不一致，两边均有有效凭据。
+    const next = path.join(vmAccountRoot('dsh'), 'guest002');
+    fs.mkdirSync(next);
+    fs.copyFileSync(path.join(dir, DSH_CRED_FILE), path.join(next, DSH_CRED_FILE));
+    store.state.dshAccounts.list.find(a => a.id === key.id)!.dir = next;
+  }
+  expect(store.accountDb.get(key)?.observation?.quota.value).toMatchObject({ fetchedAt: 10 });
+  expect(acc.loggedIn(key.id)).toBe(true);
+  expect(entry().quota).toBeNull();
+  expect(acc.quotaSnapshots()).toEqual([]);
+});
+
 it('网页账号身份与钱包共用客体读取，宿主没有命令行或网络请求', async () => {
   const { store, key, dir } = fixture();
   fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials('fixture', 'device'));
