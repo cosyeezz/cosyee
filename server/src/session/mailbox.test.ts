@@ -523,6 +523,25 @@ describe('SessionMailbox', () => {
     expect(counts[1]).toBe(counts[0]);
   });
 
+  it('整批读取启动信息失败时只试一次，每个会话都报同一错误，下次查询重新读取', () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    let emit!: (status: VmStatus) => void;
+    const env = mailboxVmEnv({ usesVm: (id, openingOf) => openingOf(id)?.accountId === 'vm',
+      host: { status: () => new Promise(() => {}), onState(cb) { emit = cb; return () => {}; } } });
+    const box = new RealMailbox({ store, env, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+    emit({ kind: 'wsl2', state: 'starting' });
+    for (const id of ['a', 'b', 'c']) {
+      store.enqueue(id, { messageId: 'm', at: 1, content: [], mode: 'queue' });
+      store.insertOpening(id, { ...opening, accountId: 'vm', at: 1 });
+    }
+    const broken = new Error('读取失败');
+    const read = vi.spyOn(store, 'openings').mockImplementationOnce(() => { throw broken; });
+    const batch = box.directoryPending();
+    for (const id of ['a', 'b', 'c']) expect(() => batch(id)).toThrow(broken);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(box.directoryPending()('a')).toEqual(['env']);
+  });
+
   it.each(['准备', '投递'])('forget 同号重建后，旧%s迟到失败不复活原件、通知、错误或暂扣', async stage => {
     const store = openStore(path.join(createTempDir(), 'engine.db'));
     const gate = deferred<void>(), entered = deferred<void>();
