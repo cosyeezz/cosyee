@@ -1588,7 +1588,7 @@ export class Accounts {
     return this.serial(async () => {
 
       const source = this.codeBuddySource(codebuddyAccountId);
-      if (!source) throw new HttpError(409, 'CodeBuddy 来源账号不可用');
+      if (!source || source.place === 'vm') throw new HttpError(409, 'CodeBuddy 来源账号不可用');
       const base = this.deps.codebuddyBaseUrl?.();
       if (!base) throw new HttpError(500, 'CodeBuddy 网关没有启用');
       const [existing] = this.db.byCodeBuddyReference(codebuddyAccountId);
@@ -1649,7 +1649,7 @@ export class Accounts {
     const revision = this.db.revision;
     if (cfg.codebuddy || expectedSource) {
       const source = cfg.codebuddy && this.codeBuddySource(cfg.codebuddy.accountId);
-      if (!source || (expectedSource && (source.id !== expectedSource.id || source.generation !== expectedSource.generation))) {
+      if (!source || source.place === 'vm' || (expectedSource && (source.id !== expectedSource.id || source.generation !== expectedSource.generation))) {
         throw new HttpError(409, 'CodeBuddy 来源账号不可用');
       }
     }
