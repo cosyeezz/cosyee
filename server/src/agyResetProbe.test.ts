@@ -1079,6 +1079,65 @@ describe('AgyAccounts.testAccount', () => {
     } finally { read.mockRestore(); clock.mockRestore(); agy.dispose(); }
   });
 
+  it('稳定凭据被等长同修改时间改写后不沿用旧身份，变更时间仍新时不复用，读取途中改写当次隐藏额度', () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'swap001' } as const;
+    const file = path.join(createAcc(store, key.id), 'antigravity-oauth-token');
+    const db = store.accountDb;
+    db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: {
+      at: 100, login: { status: 'loggedIn' }, email: 'swap001@example.com', quota: makeQuota({ at: 100 }),
+    } }]);
+    const save = (id: string) => {
+      fs.writeFileSync(file, JSON.stringify({ id_token_email: `${id}@example.com` }));
+      fs.utimesSync(file, 100, 100);
+    };
+    save('swap001');
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const original = fs.readFileSync;
+    const read = vi.spyOn(fs, 'readFileSync');
+    const reads = () => read.mock.calls.filter(([p]) => p === file).length;
+    const shown = () => !!agy.list({ probe: false }).list[0].quota;
+    try {
+      // 修改时间早已过去，但变更时间就在刚才，不能算稳定。
+      expect([shown(), shown(), reads()]).toEqual([true, true, 2]);
+      clock.mockReturnValue(now + 60_000);
+      expect([shown(), shown(), reads()]).toEqual([true, true, 3]);
+      save('swap002');
+      expect([shown(), reads()]).toEqual([false, 4]);
+      save('swap001');
+      read.mockImplementation(((target: fs.PathOrFileDescriptor, ...rest: never[]) => {
+        const data = original(target, ...rest);
+        if (target === file) save('swap002');
+        return data;
+      }) as typeof fs.readFileSync);
+      expect(shown()).toBe(false);
+    } finally { read.mockRestore(); clock.mockRestore(); agy.dispose(); }
+  });
+
+  it('等待代理时取消立即结束，不等代理恢复也不启动探测', async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const dir = createAcc(store, 'abort01');
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('fake probe'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', spawnProbe });
+    const previous = proxy.getProxyReadiness();
+    const abort = new AbortController();
+    try {
+      proxy.setProxyReadiness({ state: 'connecting', since: Date.now() });
+      let settled = false;
+      const pending = agy.probeDir(dir, abort.signal).then(() => {}, () => {}).then(() => { settled = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(false);
+      abort.abort();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(true);
+      proxy.setProxyReadiness(previous);
+      await pending;
+      expect(spawnProbe).not.toHaveBeenCalled();
+    } finally { proxy.setProxyReadiness(previous); agy.dispose(); }
+  });
+
   it('延后恢复时拒绝联网只跳过该账号，清空队列且不泄露原因', () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     for (const id of ['deny001', 'allow01']) {
