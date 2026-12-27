@@ -1285,8 +1285,6 @@ export class Manager {
         const cwd = row?.cwd ?? first?.cwd;
         if (this.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
-        const flows = (['handoff', 'switch'] as const).filter(kind => store.intents(kind, id).length);
-        if (flows.length) this.pendingFlows.set(id, new Set(flows));
         this.syncFlowHolds(id, false);
         // 流程扣可能先于意图落库。已恢复的流程由 flowHolds 保护；普通压缩另有独立记录。
         const held = mailbox.holdReasons(id);
@@ -1315,6 +1313,14 @@ export class Manager {
           routes.set(id, head && mailbox.messageState(id, head.messageId) === 'held' ? 'ready' : 'staggered');
         }
       };
+      // 断电时队列可能为空。先按意图登记并加扣，开闸后的首条新消息也要等流程接管。
+      for (const kind of ['handoff', 'switch'] as const) {
+        for (const { session } of this.recoveryIntents(kind)) {
+          const flows = this.pendingFlows.get(session) ?? new Set();
+          this.pendingFlows.set(session, flows.add(kind));
+        }
+      }
+      for (const id of this.pendingFlows.keys()) this.syncFlowHolds(id, false);
       for (const id of mailbox.pendingSessions()) {
         routes.set(id, 'recovery');
         if (mailbox.isIsolated(id)) continue;
@@ -1603,6 +1609,7 @@ export class Manager {
     if (reasons.size) this.flowSessions.add(id);
     else if (!this.flowSessions.delete(id)) return;
     this.dual.local.mailbox.setFlowHolds(id, reasons, wake);
+    if (!reasons.size) this.deferCompaction(id);
   }
 
   /**
@@ -7176,7 +7183,12 @@ export class Manager {
         const row = store.get(id);
         if (!row) continue;
         const { type, accountId } = row.account;
-        if (accountId !== data.from && accountId !== data.target) continue;
+        if (accountId !== data.from && accountId !== data.target) {
+          // 会话早已换到别的账号，这次换号不再有效，不能继续扣住消息。
+          this.takeFlow(id, 'switch');
+          this.syncFlowHolds(id);
+          continue;
+        }
         if (type === 'claude') this.sessionStore.bind(id, { engine: 'claude', accountId });
         else if (type === 'codex' || type === 'pi' || isAcpEngine(type)) this.sessionStore.bind(id, { ...this.knownBinding(id), engine: type, accountId });
         else continue;
@@ -7354,22 +7366,39 @@ export class Manager {
     }
     // 压缩记录落盘后、驱动开轮前断电：没有中断回合或纯重启许可负责加载会话。
     for (const [id, route] of this.startupRoutes) {
-      if (route !== 'ready' || !mailbox.holdReasons(id).includes('compact') || this.pendingResume.has(id)) continue;
-      const record = store.readCompaction(id) as CompactionRecord | undefined;
-      if (!record || record.origin === 'quota' || this.isQuotaCompactActive(id)) continue;
-      this.deferResume(id, delayIndex++, async () => {
-        const row = store.get(id);
-        if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
-            this.runners.has(id) || !this.isDeliveryIdle(id) || this.stops?.get(id) || this.hasPendingPrompt(id) || row.requests?.length ||
-            store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || this.store?.state.deleted[id] ||
-            (store.readCompaction(id) as CompactionRecord | undefined)?.id !== record.id || this.stopUnavailableEngine(id)) return;
-        const config = this.sessionStore.configOf(id);
-        if (config && dirExists(row.cwd) && this.matchesMailbox(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
-          this.recoveryRunner(id, row.cwd, config).start();
-        }
-      });
+      if (route !== 'ready' || !mailbox.holdReasons(id).includes('compact')) continue;
+      this.interruptedCompactions.add(id);
+      if (this.deferCompaction(id, delayIndex)) delayIndex++;
     }
     return delayIndex;
+  }
+
+  // 普通压缩等待接着压的会话。遇到排空、交接或换号时留着，流程结束后再排一次。
+  private readonly interruptedCompactions = new Set<string>();
+
+  private deferCompaction(id: string, index = this.pendingResume.size + 1): boolean {
+    if (!this.interruptedCompactions.has(id) || this.shuttingDown || this.pendingResume.has(id) || !this.isDeliveryIdle(id)) return false;
+    const { store, mailbox } = this.dual.local;
+    const pending = () => {
+      const record = store.readCompaction(id) as CompactionRecord | undefined;
+      return record && record.origin !== 'quota' && mailbox.holdReasons(id).includes('compact') ? record : undefined;
+    };
+    const record = pending();
+    if (!record) { this.interruptedCompactions.delete(id); return false; }
+    this.deferResume(id, index, async () => {
+      if (!this.isDeliveryIdle(id)) return;
+      this.interruptedCompactions.delete(id);
+      const row = store.get(id);
+      if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
+          this.runners.has(id) || this.stops?.get(id) || this.hasPendingPrompt(id) || row.requests?.length ||
+          store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || this.store?.state.deleted[id] ||
+          pending()?.id !== record.id || this.stopUnavailableEngine(id)) return;
+      const config = this.sessionStore.configOf(id);
+      if (config && dirExists(row.cwd) && this.matchesMailbox(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
+        this.recoveryRunner(id, row.cwd, config).start();
+      }
+    });
+    return true;
   }
 
   private deferResume(id: string, index: number, resume: () => Promise<void>) {
