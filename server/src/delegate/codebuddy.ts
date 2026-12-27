@@ -3,8 +3,6 @@
 // npm 安装在 Windows 上只放 codebuddy.cmd / .ps1 / 无扩展名 sh 垫片，真正的入口是 node 脚本
 // <pkg>/bin/codebuddy；经 cmd.exe 套一层既慢又杀不干净进程树，所以这里穿透到脚本本身，再用 node 直接启动。
 import { withGatewayDomainEnv } from '../proxy/env.js';
-import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +10,7 @@ import { cachedBinLookup, isFile, spawnSpec } from '../cli/process.js';
 
 export const CODEBUDDY_PKG = '@tencent-ai/codebuddy-code';
 
-export type CodeBuddyInstallKind = 'npm' | 'standalone' | 'custom';
+type CodeBuddyInstallKind = 'npm' | 'standalone' | 'custom';
 
 export interface CodeBuddyInfo {
   /** 实际启动的路径：npm 垫片已穿透到 <pkg>/bin/codebuddy（node 脚本）；穿透不了就是垫片本身 */
@@ -22,7 +20,7 @@ export interface CodeBuddyInfo {
   installKind: CodeBuddyInstallKind;
 }
 
-export interface ResolveOptions {
+interface ResolveOptions {
   platform?: NodeJS.Platform;
   homedir?: string;
 }
@@ -86,7 +84,7 @@ export function isNodeScript(p: string): boolean {
 }
 
 /** 找 node：当前进程就是 node 时直接用它，否则在 PATH 里找（桌面版的宿主可能不是 node） */
-export function findNode(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+function findNode(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
   const base = path.basename(process.execPath).toLowerCase();
   if (base === 'node' || base === 'node.exe') return process.execPath;
   const names = platform === 'win32' ? ['node.exe'] : ['node'];
@@ -172,24 +170,4 @@ export function parseCodeBuddyVersion(out: string): string | null {
 /** 构造 CodeBuddy 版本探测环境（遵循网关域名规则） */
 export function codebuddyVersionProbeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return withGatewayDomainEnv({ ...env });
-}
-
-/** 同步读版本；失败 / 超时返回 null */
-export async function probeCodeBuddyVersion(execPath: string, env: NodeJS.ProcessEnv = process.env, timeoutMs = 8000): Promise<string | null> {
-  if (proxyPending()) await waitProxyReady();
-  try {
-    const spec = codebuddySpawnSpec(execPath, ['--version']);
-    assertProxyReady();
-    const r = spawnSync(spec.command, spec.args, {
-      env: codebuddyVersionProbeEnv(env),
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      windowsHide: true,
-      windowsVerbatimArguments: spec.verbatim,
-    });
-    if (r.error || r.status !== 0) return null;
-    return parseCodeBuddyVersion(String(r.stdout ?? ''));
-  } catch {
-    return null;
-  }
 }

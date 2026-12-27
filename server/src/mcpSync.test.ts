@@ -9,9 +9,9 @@ import {
   codexMcpConfig,
   mcpServersFor,
   readMainMcpServers,
-  resolveMcpCommand,
   type SyncedMcp,
 } from './delegate/mcpSync.js';
+import { resolveMcpCommand } from './engine/resources/command.js';
 
 let tmp: string;
 let configDir: string;

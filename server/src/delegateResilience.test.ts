@@ -79,6 +79,17 @@ describe('failure.ts 失败分类', () => {
     expect(classifyFailure({ backend: 'agy', message: 'model not found' }).kind).toBe('fatal');
   });
 
+  it('agy 模型未就绪要求每个非空行都是冷启动报错', () => {
+    const check = (text: string) => isErrorReply('agy', text, null, T0);
+    const missing = '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M437: model not found';
+    const unset = 'failed to construct executor: plan model not specified';
+    const failed = 'failed to construct executor: permission denied';
+    expect(check(`${missing}\r\n  \n ⚠️ ${unset}\nplan model not specified`)).toBe(true);
+    expect(check(failed)).toBe(false);
+    expect(check(`${missing}\n${failed}`)).toBe(false);
+    expect(check(`${failed}\n${unset}`)).toBe(false);
+  });
+
   it('模型短报错只认开头，排除解释、代码和长回答', () => {
     const check = (text: string) => isErrorReply('codex', text, null, T0);
     const warning = '⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M437: model not found';

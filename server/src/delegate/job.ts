@@ -254,7 +254,7 @@ export function clearRun(job: Job): void {
   clearTimers(job);
 }
 
-export function clearTimers(job: Job): void {
+function clearTimers(job: Job): void {
   if (job.watchdogObservation) {
     scheduler.unobserve(job.watchdogObservation);
     job.watchdogObservation = undefined;

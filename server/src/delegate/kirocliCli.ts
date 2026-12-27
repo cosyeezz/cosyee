@@ -32,17 +32,17 @@ import {
 import { fetchJsonLimited } from '../components/common.js';
 import { type KiroCliInfo, parseKiroCliVersion, resolveKiroCliInfo } from './kirocli.js';
 
-export const KIROCLI_INSTALL_PS1_URL = 'https://cli.kiro.dev/install.ps1';
+const KIROCLI_INSTALL_PS1_URL = 'https://cli.kiro.dev/install.ps1';
 /** 官方安装包清单（每个包带 size） */
-export const KIROCLI_MANIFEST_URL = 'https://prod.download.cli.kiro.dev/stable/latest/manifest.json';
-export const KIROCLI_INSTALL_SH_URL = 'https://cli.kiro.dev/install';
+const KIROCLI_MANIFEST_URL = 'https://prod.download.cli.kiro.dev/stable/latest/manifest.json';
+const KIROCLI_INSTALL_SH_URL = 'https://cli.kiro.dev/install';
 
 const VERSION_TIMEOUT_MS = 8_000;
 const CHECK_TIMEOUT_MS = 30_000;
 
-export type KiroCliPool = CliPool;
+type KiroCliPool = CliPool;
 
-export interface KiroCliOptions {
+interface KiroCliOptions {
   pool?: KiroCliPool;
   resolveKiroCli?: (env?: NodeJS.ProcessEnv) => KiroCliInfo | null;
   env?: () => NodeJS.ProcessEnv;

@@ -22,7 +22,7 @@ export interface FailureClassification {
   label: string;
 }
 
-export interface ClassifyFailureInput {
+interface ClassifyFailureInput {
   backend: string;
   message: string;
   model?: string | null;

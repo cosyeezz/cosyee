@@ -284,7 +284,7 @@ const AGENT_DEFAULTS = {
   'ui-review': UI_REVIEW_PROMPT,
 };
 
-export type BuiltinAgentName = keyof typeof AGENT_DEFAULTS;
+type BuiltinAgentName = keyof typeof AGENT_DEFAULTS;
 
 /** tools.json 里认得的工具名（从统一宿主工具登记表派生） */
 const OVERRIDABLE_TOOLS: ReadonlySet<string> = new Set(OVERRIDABLE_HOST_TOOL_NAMES);
@@ -648,7 +648,7 @@ export function progressTemplate(): string {
   return load('prompts/progress.md', 'delegate:progress', (raw) => ({ value: validateProgress(raw), problems: [] }), PROGRESS_DEFAULT).value;
 }
 
-export interface ProgressTextVars {
+interface ProgressTextVars {
   /** tokens 档给 limit，time 档给 duration */
   reason: { kind: 'tokens'; limit: string } | { kind: 'time'; duration: string };
   /** 正在执行的命令；不传则不出现那一行 */

@@ -122,7 +122,7 @@ try {
   return ['--input-type=module', '-e', source];
 }
 
-export type PiHelperMessage =
+type PiHelperMessage =
   | { t: 'prompt'; id: string; kind: string; message: string; placeholder: string | null; options: { id: string; label: string; description: string | null }[] | null }
   | { t: 'prompt_done'; id: string }
   | { t: 'url'; url: string; instructions: string | null }

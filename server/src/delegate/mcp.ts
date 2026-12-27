@@ -159,7 +159,7 @@ export function delegateTool(agents: DelegateAgent[], base: typeof DELEGATE_TOOL
   };
 }
 
-export const DELEGATE_TOOL = delegateTool(BUILTIN_AGENTS);
+const DELEGATE_TOOL = delegateTool(BUILTIN_AGENTS);
 
 export const DELEGATE_SEND_TOOL = {
   name: 'delegate_send',

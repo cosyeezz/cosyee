@@ -10,7 +10,7 @@ export interface AvailableModel {
 
 const SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/;
 
-export interface SplitModel {
+interface SplitModel {
   model: string;
   effort: DelegateEffort | null;
 }
@@ -56,7 +56,7 @@ function nearest(efforts: DelegateEffort[], want: DelegateEffort): DelegateEffor
   return efforts.reduce((best, e) => (dist(e) < dist(best) ? e : best));
 }
 
-export interface ResolveOptions {
+interface ResolveOptions {
   /** 基础模型或完整 id；不传 = 沿用 current 的基础模型 */
   model?: string;
   effort?: DelegateEffort;

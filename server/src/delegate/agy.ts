@@ -4,7 +4,6 @@ import path from 'node:path';
 import { cachedBinLookup, isFile } from '../cli/process.js';
 
 const isWin = process.platform === 'win32';
-export const AGY_NOT_LOGGED_IN = 'Antigravity CLI 未登录：请先在终端运行 agy 完成登录';
 
 /** 找 agy：COSYEE_AGY > PATH > 默认安装目录（新装后服务端 PATH 可能还是旧的）。找不到返回 null。 */
 export function resolveAgy(env: NodeJS.ProcessEnv = process.env): string | null {

@@ -4,7 +4,7 @@
 // 只认明确的额度信号，猜不准的一律不记（宁可多跑一次失败再回退，也不把能用的路线关掉）：
 // - Claude 订阅：CLI 的 rate_limit_event（status = rejected，带 resetsAt / rateLimitType），
 //   或报错文字「You've hit your 5-hour limit · resets 4:40am (America/Los_Angeles)」「Claude AI usage limit reached|<秒>」；
-// - Antigravity（agy）：agyQuotaError 的提示（或 agy 原文 Individual / Third-party quota reached … Resets in 3h36m4s）、
+// - Antigravity（agy）：中文额度提示（或 agy 原文 Individual / Third-party quota reached … Resets in 3h36m4s）、
 //   账号状态里的额度快照（某组 5h / 每周桶已用 100% 且重置时间未到）；
 // - Kiro（Claude 的 Kiro 账号与 Kiro CLI 共用一个 Kiro 账号）：kiro.rs 凭据被禁用且 disabledReason = QuotaExceeded；
 // - 其它后端（Codex、CodeBuddy、DeepSeek、Pi、Kiro CLI）：报错里有明确的额度用完字样时按整个账号记。
@@ -25,16 +25,16 @@ import type { AgyQuota } from '@cosyee/shared';
 import { scheduler } from '../scheduler/index.js';
 
 /** 整个账号 */
-export const WHOLE_ACCOUNT = '*';
+const WHOLE_ACCOUNT = '*';
 /** 解析不出重置时间时记录多久失效 */
 export const QUOTA_UNKNOWN_RESET_MS = 15 * 60_000;
 
 /** 各后端已知的全部额度池（路线没指定模型时，全部用完才挡） */
 const KNOWN_POOLS: Record<string, readonly string[]> = { agy: ['gemini', 'third-party'] };
 
-export type QuotaSource = 'event' | 'error' | 'snapshot';
+type QuotaSource = 'event' | 'error' | 'snapshot';
 
-export interface QuotaEntry {
+interface QuotaEntry {
   backend: string;
   accountId: string;
   /** '*' = 整个账号；其它见文件头 */
@@ -85,7 +85,7 @@ export function routePool(backend: string, model: string | null | undefined): st
 }
 
 /** CodeBuddy 按模型独立的额度池：池名 = 模型 id（小写）；没有模型为 null */
-export function codebuddyModelPool(model: string | null | undefined): string | null {
+function codebuddyModelPool(model: string | null | undefined): string | null {
   const m = (model ?? '').trim().toLowerCase();
   return m && !m.startsWith('<') ? m : null;
 }
@@ -114,7 +114,7 @@ function blockReason(e: QuotaEntry, now: number): string {
 }
 
 /** 给账号选项标注用的额度状态 */
-export interface QuotaAccountState {
+interface QuotaAccountState {
   /** true = 不指定模型的路线也会被挡（整个账号用完，或所有池都用完）；false = 只有部分模型的额度用完 */
   exhausted: boolean;
   resetsAt: number | null;
@@ -122,7 +122,7 @@ export interface QuotaAccountState {
   scope: string;
 }
 
-export interface QuotaMemoryOptions {
+interface QuotaMemoryOptions {
   now?: () => number;
 }
 
@@ -607,7 +607,7 @@ const CLAUDE_EPOCH_RE = /usage limit reached\|(\d{9,13})/i;
 /** Claude 的 Kiro 账号请求被 kiro.rs 拒绝（Claude 委派的提示），原因说不准 */
 const KIRO_REJECT_RE = /被 kiro\.rs 拒绝/;
 
-/** agy：第三方模型池 / 账号自己的额度（agyQuotaError 的中文提示或 agy 原文） */
+/** agy：第三方模型池 / 账号自己的额度（中文提示或 agy 原文） */
 const AGY_THIRD_PARTY_RE = /第三方模型额度已用完|Third-party quota reached/i;
 const AGY_QUOTA_RE = /额度已用完|Individual quota reached(?=\s*(?:$|[.。:：!！,，;；·∙•|(（\[{\-—…]))/i;
 const AGY_RESET_RE = /约\s*([0-9dhms ]+?)\s*后重置|Resets in\s+([0-9dhms ]+?)\s*(?:\.|$)/i;
