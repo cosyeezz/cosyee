@@ -35,6 +35,24 @@ function setup(saved?: CompactionRecord) {
 beforeEach(() => { vi.useFakeTimers({ now: 1_000 }); });
 afterEach(() => { vi.useRealTimers(); });
 
+it('压缩阶段和清理均写库失败：不发命令，记录两次错误，放行并结束等待', async () => {
+  const t = setup();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    t.flow.start('manual');
+    await flush();
+    t.read();
+    t.io.write = record => { throw Error(record ? '保存失败' : '清理失败'); };
+    await t.end();
+    expect(t.io.compact).not.toHaveBeenCalled();
+    expect(t.flow.active).toBe(false);
+    expect(t.progress.at(-1)).toMatchObject({ phase: 'failed' });
+    expect(t.io.release).toHaveBeenCalledOnce();
+    expect(t.io.settled.mock.calls).toEqual([[false]]);
+    expect(warn.mock.calls.flat().join(' ')).toMatch(/保存失败.*清理失败/);
+  } finally { warn.mockRestore(); }
+});
+
 describe('正常流程', () => {
   it('手动：整理、压缩、带回纪要，内部回合都不外报', async () => {
     const t = setup();

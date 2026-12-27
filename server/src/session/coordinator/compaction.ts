@@ -294,14 +294,21 @@ export class Compaction {
   }
 
   private save(patch: Partial<CompactionRecord>): void {
-    this.record = { ...this.record!, ...patch };
-    this.io.write(this.record);
+    const next = { ...this.record!, ...patch };
+    try { this.io.write(next); }
+    catch (error) {
+      console.warn('保存压缩阶段失败', next.stage, message(error));
+      throw error;
+    }
+    this.record = next;
   }
 
   private clear(): void {
     clearTimeout(this.timer);
     this.record = undefined;
-    this.io.write(null);
+    // 内存已经解除占用，清库失败也不能阻断失败通知、放行和等待者收尾。
+    try { this.io.write(null); }
+    catch (error) { console.warn('清理压缩记录失败', message(error)); }
   }
 
   private report(): void {
