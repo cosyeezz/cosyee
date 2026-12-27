@@ -11,7 +11,8 @@ function credits(value: CodeBuddyCredits): CodeBuddyCredits {
     at: time(value.at), credits: amount(value.credits),
     groups: list(value.groups, g => {
       const group: CodeBuddyCredits['groups'][number] = {
-        kind: text(g.kind), name: text(g.name), total: amount(g.total), used: amount(g.used), remain: amount(g.remain),
+        kind: g.kind.startsWith('slice:') ? `slice:${text(g.kind.slice(6))}` : text(g.kind),
+        name: text(g.name), total: amount(g.total), used: amount(g.used), remain: amount(g.remain),
       };
       if (g.resetsAt !== undefined) group.resetsAt = time(g.resetsAt);
       if (g.expiresAt !== undefined) group.expiresAt = time(g.expiresAt);

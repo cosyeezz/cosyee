@@ -1935,9 +1935,7 @@ async function assembleServer(
       notifyProjection?.(['codebuddy']);
       notifyCodeBuddyChanged();
     },
-    creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
-    refreshCredits: (id) => checkin?.refreshBalanceThrottled(id) ?? Promise.resolve(false),
-    quotaFile: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'codebuddy-quota.json'),
+    collectBalance: (id, generation, signal, manual) => checkin?.collectBalance(id, generation, signal, manual) ?? Promise.resolve(false),
   });
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({
@@ -1973,11 +1971,15 @@ async function assembleServer(
     placeOf: id => accountsOpen() ? accountDb.placeOf({ family: 'codebuddy', id }) : null,
     balanceGeneration: id => {
       try {
-        if (!accountsOpen() || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;
-        const row = accountDb.get({ family: 'codebuddy', id });
-        if (row && row.removedAt === null && !row.disabled && !row.hiddenIdentity) return row.generation;
+        if (accountsOpen()) return codebuddyAccounts?.balanceGeneration(id);
       } catch { return undefined; }
     },
+    readBalance: (id, generation) => {
+      const row = accountDb.get({ family: 'codebuddy', id });
+      return row?.generation === generation ? row?.observation?.credits?.value ?? null : null;
+    },
+    observeBalance: (id, generation, at, value) => generation !== undefined && accountsOpen()
+      && !!codebuddyAccounts?.observeBalance(id, generation, at, value),
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
     hostBlocked: hostBlocked('codebuddy'),
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),

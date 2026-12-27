@@ -74,6 +74,8 @@ export interface CheckinServiceDeps {
   onVmChange?(cb: () => void): (() => void) | undefined;
   /** 当前可用账号的代次；返回 undefined 时不读写余额。未注入时保持独立模式。 */
   balanceGeneration?(id: string): number | undefined;
+  readBalance?(id: string, generation: number | undefined): import('@cosyee/shared').CodeBuddyCredits | null;
+  observeBalance?(id: string, generation: number | undefined, at: number, value?: import('@cosyee/shared').CodeBuddyCredits): boolean;
   /** 持久化文件路径，默认 ~/.cosyee/checkin.json */
   file?: string;
   fetch?: typeof fetch;

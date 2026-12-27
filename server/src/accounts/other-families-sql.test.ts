@@ -597,7 +597,7 @@ describe.each(['codebuddy', 'dsh'] as const)('%s 本地登录观测', (family) =
     const unused = vi.fn((): never => { throw new Error('不应触发外部操作'); });
     const acc = family === 'dsh'
       ? new DshAccounts({ store, now: () => now, resolveDsh: unused, fetch: unused })
-      : new CodeBuddyAccounts({ store, now: () => now, resolveCodeBuddy: unused, spawnAcp: unused, refreshCredits: unused });
+      : new CodeBuddyAccounts({ store, now: () => now, resolveCodeBuddy: unused, spawnAcp: unused, collectBalance: unused });
     dispose.push(() => acc.dispose());
     vi.spyOn(acc, 'list').mockImplementation(unused);
     const observe = (generation = 1, signal = new AbortController().signal) => acc.observeLocalLogin(key.id, generation, signal);

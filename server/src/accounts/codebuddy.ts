@@ -44,7 +44,7 @@ import {
   ensureCodeBuddySettings,
   localCredFile,
 } from './codebuddy-env.js';
-import { currentModelQuota, loadQuotaFile, saveQuotaFile, scanTranscriptQuota } from './codebuddy-quota.js';
+import { currentModelQuota, scanTranscriptQuota } from './codebuddy-quota.js';
 import type { AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
@@ -190,18 +190,13 @@ export interface CodeBuddyAccountsDeps {
   stopAccount?: (accountId: string, force?: boolean) => boolean;
   resetAccount?: (accountId: string) => void;
   onChanged?: () => void;
-  /** 积分余额快照（签到服务缓存）；没有为 null */
-  creditsOf?: (accountId: string) => CodeBuddyCredits | null;
-  /** 后台节流刷新积分余额；有更新返回 true。失败自己吞掉 */
-  refreshCredits?: (accountId: string) => Promise<boolean>;
+  collectBalance?(id: string, generation: number, signal: AbortSignal, manual: boolean): Promise<boolean>;
   /** 测试替换 */
   resolveCodeBuddy?: () => string | null;
   /** 测试替换：起 codebuddy --acp（登录 / 探测共用） */
   spawnAcp?: (binPath: string, env: NodeJS.ProcessEnv, cwd: string) => ChildProcess;
   /** 测试替换：本机凭据文件路径 */
   localCredFile?: () => string;
-  /** 额度观测持久化文件（只存 accountId→[{model, percent, resetAt, at}]）；不给就不落盘 */
-  quotaFile?: string;
   now?: () => number;
   probeTimeoutMs?: number;
   /** 测试替换：执行一次性连通性测试 */
@@ -339,7 +334,6 @@ export class CodeBuddyAccounts {
   private readonly testing = new Map<string, SharedProbe<AccountTestResult>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly activeProbes = new Set<ChildProcess>();
-  private readonly quota: Map<string, Map<string, CodeBuddyQuotaObserved>> = new Map();
   private readonly quotaScanAt = new Map<string, number>();
   private readonly quotaScanning = new Set<string>();
   private disposed = false;
@@ -355,7 +349,6 @@ export class CodeBuddyAccounts {
     this.localFile = deps.localCredFile ?? localCredFile;
     this.probeTimeoutMs = deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
-    if (deps.quotaFile) this.quota = loadQuotaFile(deps.quotaFile, this.now());
   }
 
   private get db() {
@@ -556,7 +549,6 @@ export class CodeBuddyAccounts {
       this.cache.delete(id);
       this.lastTests.delete(id);
       this.quotaScanAt.delete(id);
-      if (this.quota.delete(id)) this.persistQuota();
     } catch { /* 本地状态无法确认，保留原观测。 */ }
     finally { use.release(); }
   }
@@ -626,21 +618,14 @@ export class CodeBuddyAccounts {
     return row.identityHash ? currentModelQuota(row.observation?.quota.value, this.now()) : [];
   }
 
-  // 文件只是兼容输出。只持久化 SQL 已接纳的本代样本，旧文件不参与合并。
-  private syncQuota(row: AccountRecord): boolean {
+  // 只对账号库已接纳的本代观测通知变化。
+  private quotaChanged(row: AccountRecord): boolean {
     const current = this.db.get({ family: 'codebuddy', id: row.id });
     if (!current || current.generation !== row.generation || !this.matchesIdentity(current)) return false;
     const before = this.quotaOf(row);
     const after = this.quotaOf(current);
     if (!after.length) return false;
-    this.quota.set(row.id, new Map(after.map(q => [q.model, q])));
-    const changed = after.some(q => !before.some(p => p.model === q.model && p.percent === q.percent && p.resetAt === q.resetAt));
-    if (changed) this.persistQuota();
-    return changed;
-  }
-
-  private persistQuota(): void {
-    if (this.deps.quotaFile) saveQuotaFile(this.deps.quotaFile, this.quota, this.now());
+    return after.some(q => !before.some(p => p.model === q.model && p.percent === q.percent && p.resetAt === q.resetAt));
   }
 
   /** 委派用量帧里观测到额度百分比（由引擎 host observeQuota 调进来） */
@@ -653,7 +638,7 @@ export class CodeBuddyAccounts {
     const at = this.now();
     const item = { model: q.model, percent: q.percent, resetAt: q.resetAt, at };
     this.db.write([{ op: 'observe', key, generation: row.generation, value: { at, quota: [item] } }]);
-    if (this.syncQuota(row)) this.deps.onChanged?.();
+    if (this.quotaChanged(row)) this.deps.onChanged?.();
   }
 
   /** 后台从 CLI transcript 回填各模型最新额度（每账号节流，不阻塞 list）；返回是否有新数据并入 */
@@ -680,7 +665,7 @@ export class CodeBuddyAccounts {
       if (!current || current.disabled || current.removedAt !== null || current.generation !== row.generation
           || current.dir !== row.dir || current.identityHash !== row.identityHash || !this.matchesIdentity(current)) return false;
       this.db.write([{ op: 'observe', key, generation: row.generation, value: { at: t, quota: found } }]);
-      return this.syncQuota(row);
+      return this.quotaChanged(row);
     } catch {
       return false;
     } finally {
@@ -689,39 +674,20 @@ export class CodeBuddyAccounts {
     }
   }
 
-  /** 积分保留独立采样时间。未核实的旧源不能借一次登录探测刷新历史余额。 */
-  private sampledCredits(row: AccountRecord, started: number): CodeBuddyCredits | undefined {
-    if (!row.identityHash) return;
-    const sample = this.deps.creditsOf?.(row.id);
-    if (!sample || sample.at > this.now() || sample.at <= (row.observation?.credits?.checkedAt ?? -1)
-        || (row.generation > 1 && sample.at < (row.observation?.login.checkedAt ?? started))) return;
-    return sample;
+  balanceGeneration(id: string): number | undefined {
+    if (this.disposed) return;
+    const row = this.db.get({ family: 'codebuddy', id });
+    if (row?.identityHash && this.matchesIdentity(row)) return row.generation;
   }
 
-  /** 列表请求时后台刷新积分余额（服务端节流，不阻塞响应；刷新到新值就推一次变更） */
-  private refreshCreditsInBackground(id: string): void {
-    const fn = this.deps.refreshCredits;
-    if (!fn || this.disposed || this.isLoggingIn(id)) return;
+  observeBalance(id: string, generation: number, at: number, credits?: CodeBuddyCredits): boolean {
+    if (this.balanceGeneration(id) !== generation) return false;
     const key = { family: 'codebuddy' as const, id };
-    const row = this.db.get(key);
-    if (!row?.identityHash || !this.matchesIdentity(row)) return;
-    const started = this.now();
-    const use = acquireAccountUse(this.db, key, 'collection');
-    if (!use) return;
-    void (async () => {
-      const changed = await fn(id);
-      if (this.disposed || this.isLoggingIn(id)) return;
-      const current = this.db.get(key);
-      if (!current || current.disabled || current.removedAt !== null || current.generation !== row.generation
-          || (current.observation?.credits?.checkedAt ?? -1) > started || !this.matchesIdentity(current)) return;
-      const credits = this.sampledCredits(current, started);
-      if (!credits) return;
-      const latest = this.db.get(key);
-      if (latest?.generation !== row.generation || latest.dir !== row.dir || latest.identityHash !== row.identityHash
-          || !this.matchesIdentity(latest)) return;
-      this.db.write([{ op: 'observe', key, generation: row.generation, value: { at: credits.at, credits } }]);
-      if (changed) this.deps.onChanged?.();
-    })().catch(() => {}).finally(() => use.release());
+    const prior = this.db.get(key)?.observation?.credits;
+    if ((prior?.checkedAt ?? -1) >= at) return false;
+    this.db.write([{ op: 'observe', key, generation, value: credits ? { at, credits } : { at, creditsFailed: true } }]);
+    const sample = this.db.get(key)?.observation?.credits;
+    return sample?.checkedAt === at && (!credits || sample.fetchedAt === at);
   }
 
   private partition(opts: { probe?: boolean; host?: boolean } = {}): { kept: CodeBuddyAccountEntry[]; hiddenIds: string[] } {
@@ -802,7 +768,6 @@ export class CodeBuddyAccounts {
     const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false, host: installed });
     for (const e of kept) {
       if (opts.probe !== false && e.loggedIn) {
-        this.refreshCreditsInBackground(e.id);
         void this.backfillQuota(e.id).then((changed) => {
           if (changed && !this.disposed) this.deps.onChanged?.();
         });
@@ -860,7 +825,7 @@ export class CodeBuddyAccounts {
     if (row && row.removedAt === null && !row.disabled) await this.refreshSnapshot(id, row.generation, new AbortController().signal);
   }
 
-  async refreshSnapshot(id: string, generation: number, signal: AbortSignal): Promise<boolean> {
+  async refreshSnapshot(id: string, generation: number, signal: AbortSignal, manual?: boolean): Promise<boolean> {
     if (signal.aborted || !this.supportsSnapshotRefresh(id) || this.isLoggingIn(id)) return false;
     const key = { family: 'codebuddy' as const, id };
     const row = this.db.get(key);
@@ -886,7 +851,18 @@ export class CodeBuddyAccounts {
       } catch { return false; }
     }
     const existing = this.probing.get(id);
-    if (existing?.generation === generation) return existing.credKey === credKey ? existing.result : false;
+    if (existing?.generation === generation) {
+      if (existing.credKey !== credKey) return false;
+      if (manual === undefined || !this.deps.collectBalance) return existing.result;
+      const use = acquireAccountUse(this.db, key, 'collection');
+      if (!use) return false;
+      try {
+        if (!await existing.result || signal.aborted || this.balanceGeneration(id) !== generation) return false;
+        const latest = this.db.get(key);
+        if (!latest || latest.place !== row.place || latest.observation?.login.status !== 'loggedIn') return false;
+        return await this.deps.collectBalance(id, generation, signal, manual);
+      } finally { use.release(); }
+    }
     const at = this.now();
     const use = acquireAccountUse(this.db, key, 'collection');
     if (!use) return false;
@@ -907,7 +883,6 @@ export class CodeBuddyAccounts {
         if (!row.identityHash && (!register || this.inUse(id)
             || Math.max(current.observation?.quota.checkedAt ?? -1, current.observation?.credits?.checkedAt ?? -1,
               current.observation?.lastTest?.at ?? -1, ...Object.values(current.observation?.profileAt ?? {})) >= at)) return false;
-        const credits = res.loggedIn ? this.sampledCredits(current, at) : undefined;
         if (signal.aborted || this.disposed || !this.matchesIdentity(current) || credKey !== this.credKey(dir)) return false;
         this.db.write([
           ...(register ? [{ op: 'patch' as const, key, patch: { identityHash: cred.uidHash } }] : []),
@@ -916,7 +891,6 @@ export class CodeBuddyAccounts {
             nickname: res.nickname ?? cred.nickname ?? undefined,
             plan: planName(cred.type, res.enterprise) ?? undefined,
           } },
-          ...(credits ? [{ op: 'observe' as const, key, generation, value: { at: credits.at, credits } }] : []),
         ], revision);
       }
       const cached = this.cache.get(id);
@@ -928,6 +902,9 @@ export class CodeBuddyAccounts {
       this.cache.set(id, next);
       const changed = !prev || prev.valid !== next.valid || prev.enterprise !== next.enterprise || prev.nickname !== next.nickname;
       if (changed) this.deps.onChanged?.();
+      if (manual !== undefined && res.kind === 'ok' && res.loggedIn && this.deps.collectBalance) {
+        return this.deps.collectBalance(id, nextGeneration, signal, manual);
+      }
       return res.kind === 'ok';
     })().catch(() => false).finally(() => {
       if (this.probing.get(id)?.result === result) this.probing.delete(id);
@@ -1073,7 +1050,6 @@ export class CodeBuddyAccounts {
     ]);
     this.cache.delete(id);
     this.probing.delete(id);
-    this.quota.delete(id);
     this.quotaScanAt.delete(id);
     this.lastTests.delete(id);
   }
@@ -1313,7 +1289,6 @@ export class CodeBuddyAccounts {
         this.cache.delete(id);
         this.lastTests.delete(id);
         this.quotaScanAt.delete(id);
-        if (this.quota.delete(id)) this.persistQuota();
         this.deps.onChanged?.();
       },
     };

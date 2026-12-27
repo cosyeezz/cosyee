@@ -108,6 +108,7 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
     const accountsDir = path.join(dir, 'cb-accounts');
     const localCred = path.join(dir, 'local-auth.json');
     const quotaFile = path.join(dir, 'quota.json');
+    writeFileSync(quotaFile, '{}');
     vi.stubEnv('COSYEE_CODEBUDDY_ACCOUNTS_DIR', accountsDir);
     const store = new StateStore(path.join(dir, 'state.json'));
     await store.load();
@@ -116,7 +117,6 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
     const acc = new CodeBuddyAccounts({
       store,
       localCredFile: () => localCred,
-      quotaFile,
       resolveCodeBuddy: () => 'fake-cb',
       onChanged: changed,
       now: () => ++now,
