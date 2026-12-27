@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { accountKey } from '../runtime/common.js';
 import { Store } from '../runtime/store.js';
 import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
 
@@ -331,7 +332,9 @@ it('还有另一批未决时停止：不再往下查证或重发，剩下的交�
   vi.spyOn(mailbox, 'resolve').mockImplementationOnce(async (...args) => {
     const result = await resolve(...args);
     const next = h.store.pending(SID, true).find(q => q.messageId === M(6))!;
-    expect(h.store.receipts.reserve(SID, '另一批', [next])).toBeTruthy();
+    const row = h.store.get(SID)!;
+    const binding = JSON.stringify([accountKey(row.account), row.cwd]);
+    expect(h.store.receipts.reserve(SID, '另一批', [next], 'prompt', { binding })).toBeTruthy();
     h.manager.handle({ send() {} } as never, { t: 'interrupt', sessionId: SID });
     return result;
   });
