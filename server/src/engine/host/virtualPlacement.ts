@@ -81,7 +81,9 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
   versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver) {
   const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
   const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
-  const guests = { claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
+  const codebuddyGuest: GuestInstall = { kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3' };
+  const guests = { claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL, codebuddyGuest };
+  const acpInstalls = new Map<string, GuestInstall>([['codebuddy', codebuddyGuest]]);
   for (const spec of [pi, ...Object.values(guests)]) checkInstall(spec);
   const bindings = routeBindings(route, topology);
   const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, route, network: topology.network }, vm, {
@@ -92,6 +94,8 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
       if (type === 'claude') return guests.claudeGuest;
       if (type === 'agy') return guests.agyGuest;
       if (type === 'kirocli') return guests.kiroGuest;
+      const spec = acpInstalls.get(type);
+      if (spec) return spec;
       throw fault('UNSUPPORTED', '引擎没有已授权的客体安装配置');
     },
     report: message => console.warn('[engine-v2]', message),
