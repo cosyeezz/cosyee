@@ -162,6 +162,15 @@ describe('虚拟机 CLI 与宿主部署', () => {
       .rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
   });
 
+  it.each([[41, '命令行下载失败'], [42, '安装包校验失败'], [1, '安装或校验失败']] as const)('installCli 退出码 %i 给出对应原因，并只删除本次暂存目录', async (code, reason) => {
+    const vm = fakeVm(argv => ({ code: argv[3] === 'cleanup-cli' ? 0 : code }));
+    await expect(installCli(vm, { kind: 'npm', package: 'pkg', version: '1.0.0', bin: 'x' }, null)).rejects.toThrow(reason);
+    expect(vm.calls).toHaveLength(2);
+    const [run, clean] = vm.calls;
+    expect(clean.argv.slice(3)).toEqual(['cleanup-cli', '/opt/engine/stage.' + run.argv[3], run.argv[3]]);
+    expect(clean.argv[2]).toMatch(/\nrm -rf -- "\$1"$/);
+  });
+
   it('deployHost 计算部署目录、逐文件传输并校验哈希，最后清理临时目录', async () => {
     const dir = await tempDir('cosyee-deploy-');
     const files = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'];

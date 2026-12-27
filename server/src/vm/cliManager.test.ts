@@ -79,6 +79,13 @@ it.each(['cancel', 'shutdown'])('%s 中断安装并释放占用', async action =
   expect(f.release).toHaveBeenCalledOnce();
   expect((await f.manager.status('claude')).state).not.toBe('installing');
 });
+it('停机后不再受理安装，旧版也不再打开', async () => {
+  const f = fixture(old);
+  await f.manager.shutdown();
+  await expect(f.manager.start('claude')).rejects.toMatchObject({ code: 'CANCELLED' });
+  await expect(f.manager.open('claude', net)).rejects.toMatchObject({ code: 'CANCELLED' });
+  expect(f.installs).toHaveLength(0);
+});
 it('未安装虚拟机时只申请按需启动，提示先启用，不下载', async () => {
   const f = fixture();
   f.acquire.mockRejectedValue(new InstallRequired('private'));
