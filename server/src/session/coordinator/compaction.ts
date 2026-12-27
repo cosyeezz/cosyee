@@ -169,14 +169,14 @@ export class Compaction {
       return;
     }
     if (data.phase === 'running') {
-      this.io.publish({ origin: 'native', phase: 'compact', startedAt: at, before: this.used || undefined });
+      this.notify({ origin: 'native', phase: 'compact', startedAt: at, before: this.used || undefined });
       return;
     }
     if (data.phase === 'failed') {
-      this.io.publish({ origin: 'native', phase: 'failed', startedAt: at, error: data.error?.message ?? '压缩失败' });
+      this.notify({ origin: 'native', phase: 'failed', startedAt: at, error: data.error?.message ?? '压缩失败' });
       return;
     }
-    this.io.publish({ origin: 'native', phase: 'done', startedAt: at, before: this.used || undefined,
+    this.notify({ origin: 'native', phase: 'done', startedAt: at, before: this.used || undefined,
       after: data.afterTokens ?? undefined });
     if (handled) return;
     const next = this.open('native', { stage: 'inject', after: data.afterTokens ?? undefined }, false);
@@ -330,7 +330,7 @@ export class Compaction {
 
   private report(): void {
     const { origin, stage, attempt, startedAt, before, after } = this.record!;
-    this.io.publish({ origin, phase: stage, startedAt, before, after, ...(attempt > 1 ? { attempt } : {}) });
+    this.notify({ origin, phase: stage, startedAt, before, after, ...(attempt > 1 ? { attempt } : {}) });
   }
 
   private wait(ms: number, work: () => Promise<void>): void {
@@ -432,14 +432,14 @@ export class Compaction {
 
   private done(more: boolean, record = this.record!): void {
     const { origin, startedAt, before, after } = record;
-    this.conclude({ origin, phase: 'done', startedAt, before, after });
+    this.notify({ origin, phase: 'done', startedAt, before, after });
     if (!more) this.settled(true);
   }
 
-  /** 收尾的几步互不相挡：通知界面失败，仍要放行消息并结束等待。 */
-  private conclude(progress: CompressionProgress): void {
+  /** 通知只供界面显示，失败不能挡住压缩、带回、放行和结束等待。 */
+  private notify(progress: CompressionProgress): void {
     try { this.io.publish(progress); }
-    catch (error) { console.warn('通知压缩结果失败', message(error)); }
+    catch (error) { console.warn('通知压缩进度失败', message(error)); }
   }
 
   private settled(ok: boolean): void {
@@ -452,7 +452,7 @@ export class Compaction {
     const quota = this.record?.origin === 'quota';
     this.finish(error);
     if (quota) { this.settled(false); return; }
-    void this.io.release().catch(error => {
+    void (async () => this.io.release())().catch(error => {
       console.warn('压缩失败后放行消息失败', message(error));
       return false;
     }).then(more => { if (!more) this.settled(false); });
@@ -461,6 +461,6 @@ export class Compaction {
   private finish(error: string): void {
     const { origin, attempt, startedAt, before } = this.record!;
     this.clear();
-    this.conclude({ origin, phase: 'failed', startedAt, before, error, ...(attempt > 1 ? { attempt } : {}) });
+    this.notify({ origin, phase: 'failed', startedAt, before, error, ...(attempt > 1 ? { attempt } : {}) });
   }
 }

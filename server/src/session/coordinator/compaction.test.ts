@@ -158,12 +158,13 @@ describe('写库故障', () => {
     counts(t, 0, 0, [], 0);
   });
 
-  it.each(['publish', 'release', 'settled'])('收尾时 %s 抛错，其余两步照常各做一次', async point => {
+  it.each(['publish', 'release', '同步 release', 'settled'])('收尾时 %s 抛错，其余两步照常各做一次', async point => {
     const t = setup();
     t.io.write = () => { throw Error('保存失败'); };
     const publish = t.io.publish;
     if (point === 'publish') t.io.publish = p => { publish(p); throw Error(point); };
     else if (point === 'release') t.io.release.mockRejectedValueOnce(Error(point));
+    else if (point === '同步 release') t.io.release.mockImplementationOnce(() => { throw Error(point); });
     else t.io.settled.mockImplementationOnce(() => { throw Error(point); });
     t.flow.start('manual');
     await flush();
@@ -180,6 +181,32 @@ describe('写库故障', () => {
     expect(t.phases().at(-1)).toBe('done');
     expect(t.flow.injecting).toBeDefined();
     counts(t, 0, 0, [true], 1);
+  });
+
+  it('每次通知都抛错，仍能压完、带回并结束等待', async () => {
+    const t = setup();
+    const publish = t.io.publish;
+    t.io.publish = p => { publish(p); throw Error('通知'); };
+    t.flow.start('manual');
+    await flush();
+    t.read();
+    await t.end();
+    await t.end(packed);
+    expect(t.phases()).toEqual(['waiting', 'check', 'compact', 'inject', 'done']);
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+    counts(t, 0, 0, [true], 1);
+  });
+
+  it('引擎自己压缩时通知抛错，仍留下待带回的内容并插话', async () => {
+    const t = setup();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.io.publish = () => { throw Error('通知'); };
+    expect(() => t.flow.compaction({ trigger: 'auto', phase: 'running' }, 1)).not.toThrow();
+    expect(() => t.flow.compaction({ trigger: 'auto', phase: 'failed' }, 1)).not.toThrow();
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, 1);
+    await flush();
+    expect(t.flow.injecting?.origin).toBe('native');
+    expect(t.io.steerContext).toHaveBeenCalledOnce();
   });
 
   it('完成通知抛错也只报一次完成，并结束等待', async () => {
