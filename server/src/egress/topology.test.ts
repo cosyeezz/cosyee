@@ -430,7 +430,7 @@ describe('TopologyService', () => {
       const ns = s.browserEgress.namespaceOf(profile)!;
       await s.network.ensure(ns);
       await start();
-      expect(open).toHaveBeenCalledWith(expect.objectContaining({ namespaceId: ns, key: `${type}:${id}:1:1`, startVm: false,
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ namespaceId: ns, key: `${type}:${id}:1:1`, startVm: false, updateCli: true,
         site: expect.objectContaining({ mounts: [expect.objectContaining({ host: dir })] }) }));
       expect(spawn).toHaveBeenCalledOnce();
       expect(spawn).toHaveBeenCalledWith(command, expect.any(Array), expect.objectContaining({

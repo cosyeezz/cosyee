@@ -850,6 +850,15 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
         .rejects.toMatchObject({ code: 'vm_not_running' });
       expect(execs.some(argv => argv[3] === 'check-cli')).toBe(true);
       expect(execs.filter(argv => argv[0] === 'setsid')).toEqual([]);
+      // 登录自持虚拟机占用，不记活动，但仍可更新旧版
+      const onCliUpdate = vi.fn();
+      const login = await sandboxHost.open({
+        key: 'login', namespaceId: DIRECT_NAMESPACE_ID, type: 'claude', startVm: false, updateCli: true, onCliUpdate,
+        site: { home: '/storage', env: {}, mounts: [{ host: accDir, guest: '/storage', mode: 'rw' }] },
+      });
+      await login.close();
+      expect(execs.filter(argv => argv[0] === 'setsid')).toHaveLength(1);
+      expect(onCliUpdate).toHaveBeenCalledOnce();
       oldCli = false;
       const q = await placement.withDriver(ref1, { startVm: false }, d => d.driver.quota!(d.account));
       expect(q).toEqual({ status: 'ok' });

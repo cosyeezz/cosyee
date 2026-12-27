@@ -303,6 +303,32 @@ describe('账号放置', () => {
     expect(f.open.mock.calls.map(([o]) => o.startVm)).toEqual([false, false, false, undefined]);
   });
 
+  it('真实发送正在更新命令行时，后台读取不等待；不更新时共用同一沙箱', async () => {
+    const f = setup();
+    const engine = await f.registry.get(ref.type);
+    const real = f.open.getMockImplementation()!;
+    let update!: () => void;
+    let ready!: () => void;
+    f.open.mockImplementationOnce(async spec => {
+      update = spec.onCliUpdate!;
+      await new Promise<void>(done => { ready = done; });
+      return real(spec);
+    });
+    const sent = engine.open({ cwd }).then(s => s.send({ messageId: 'one', content: [{ type: 'text', text: 'x' }] }));
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledOnce());
+    // 只是普通打开时读取照旧等同一沙箱，开始更新后立即按读不到返回。
+    const before = engine.modelsIfAvailable();
+    expect(await Promise.race([before.then(() => 'done'), new Promise(r => setTimeout(r, 30, 'waiting'))])).toBe('waiting');
+    update();
+    expect(await before).toBeNull();
+    expect(await engine.quota()).toBeNull();
+    ready();
+    await sent;
+    expect(f.starts).toHaveLength(1);
+    expect(await engine.modelsIfAvailable()).not.toBeNull();
+    expect(f.open).toHaveBeenCalledOnce();
+  });
+
   it('虚拟机直连进沙箱；本机目标不受残留虚拟机出口信息影响，未选网络阻断', async () => {
     const f = setup();
     const direct = { mode: 'direct', placement: 'vm', state: 'ok' } as const;

@@ -70,6 +70,8 @@ interface Cached {
   ready: Promise<Site>;
   opening: boolean;
   startVm: boolean;
+  /** 建沙箱时开始等待命令行更新 */
+  updating: Promise<void>;
   closing?: Promise<void>;
 }
 
@@ -157,7 +159,7 @@ export class RuntimePlacement implements Placement {
     return this.options.route.onChange(notify);
   }
 
-  private async create(ref: AccountRef, target: PlacementTarget, o?: { startVm?: boolean }): Promise<Site> {
+  private async create(ref: AccountRef, target: PlacementTarget, o?: { startVm?: boolean }, onCliUpdate?: () => void): Promise<Site> {
     const adapter = this.adapter(ref.type);
     const site = await adapter.site(ref.accountId, target.mode === 'host' ? 'host' : 'sandbox');
     const account = { accountId: ref.accountId, home: site.home, env: site.env, unset: site.unset, ...(site.auth && { auth: site.auth }) };
@@ -173,7 +175,7 @@ export class RuntimePlacement implements Placement {
           namespaceId: target.namespaceId,
           type: ref.type,
           site, skillPort: skillPort(sandbox.skillApi?.()),
-          ...(o?.startVm === false ? { startVm: false } : {}),
+          ...(o?.startVm === false ? { startVm: false } : {}), onCliUpdate,
         });
         this.check(ref, target);
         const client = await (sandbox.connect ?? connectSandbox)(handle.link, this.services(ref), ref, install, sandbox.vmUse, handle.grantSkillPort);
@@ -228,14 +230,17 @@ export class RuntimePlacement implements Placement {
     if (item?.closing || (item && !same(item.target, target))) throw blocked();
     let joinedReadOpen = false;
     if (!item) {
+      let onCliUpdate!: () => void;
+      const updating = new Promise<void>(done => { onCliUpdate = done; });
       const created: Cached = {
         ref,
         target,
         opening: true,
         startVm: wantStart,
+        updating,
         ready: Promise.resolve() as unknown as Promise<Site>,
       };
-      created.ready = this.create(ref, target, o).then(
+      created.ready = this.create(ref, target, o, onCliUpdate).then(
         res => { created.opening = false; return res; },
         err => {
           created.opening = false;
@@ -265,6 +270,11 @@ export class RuntimePlacement implements Placement {
       } finally {
         joinLease.release();
       }
+    } else if (!wantStart && item.opening) {
+      // 真实发送正在更新命令行时读取不跟着等，按读不到处理。
+      result = await Promise.race([item.ready, item.updating.then((): never => {
+        throw fault('vm_not_running', '虚拟机命令行正在更新');
+      })]);
     } else {
       result = await item.ready;
     }

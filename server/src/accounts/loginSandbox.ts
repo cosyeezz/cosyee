@@ -41,7 +41,7 @@ export function loginSandbox(machine: string, sandbox: SandboxOptions | undefine
       const site = await execution.site(t, sites);
       check();
       const handle = await sandbox.host.open({ key: `${type}:${accountId}:${t.generation}:${t.attempt}`,
-        type, namespaceId, site, startVm: false });
+        type, namespaceId, site, startVm: false, updateCli: true });
       const close = () => { void handle.close().catch(() => console.error('[login-sandbox] close-failed')); };
       if (lifetime.aborted) close();
       check();

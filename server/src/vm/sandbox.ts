@@ -246,7 +246,7 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
   if (!/^\/(?:proc\/[1-9]\d*\/ns\/net|run\/netns\/[a-zA-Z0-9_.-]+)$/.test(net)
     || net.split('/').some(part => part === '.' || part === '..')) throw blocked();
   const key = await netnsIdentity(vm, net);
-  const cli = await manager.open(spec.type, net, start);
+  const cli = await manager.open(spec.type, net, spec.updateCli ?? start, spec.onCliUpdate);
   const host = await deployHost(vm, o.bundle ?? locateEngineHost());
   const launch = ['unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I', host + '/sandbox.py'];
   let slot = 0;

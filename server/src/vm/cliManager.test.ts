@@ -49,6 +49,26 @@ it('旧版并发打开共享沙箱网络更新，安装脚本不清理使用中�
   expect(f.installs[0].slice(7, 9)).toEqual(['netns', 'test']);
   expect(f.installs[0][2]).not.toContain('cli-*');
 });
+it('开始等安装或更新时通知一次，不用等时不通知', async () => {
+  const f = fixture();
+  f.hang = true;
+  const waits = [vi.fn(), vi.fn(), vi.fn(), vi.fn()];
+  const manual = f.manager.start('claude');
+  await vi.waitFor(() => expect(f.installs).toHaveLength(1));
+  const joined = f.manager.open('claude', net, true, waits[0]).catch(e => e);
+  await vi.waitFor(() => expect(waits[0]).toHaveBeenCalledOnce());
+  await f.manager.cancel('claude');
+  await manual;
+  expect(await joined).toMatchObject({ code: 'VM_CLI_REQUIRED' });
+  const g = fixture(old);
+  g.fail = true;
+  await g.manager.open('claude', net, true, waits[1]);
+  expect(waits[1]).toHaveBeenCalledOnce();
+  await g.manager.open('claude', net, true, waits[2]);
+  await fixture('/opt/engine/cli-' + '0'.repeat(64)).manager.open('claude', net, false, waits[3]).catch(() => {});
+  expect(waits[2]).not.toHaveBeenCalled();
+  expect(waits[3]).not.toHaveBeenCalled();
+});
 it('后台读取不下载也不等在途更新，冷却期内仍可用旧版读取', async () => {
   const f = fixture(old);
   await expect(f.manager.open('claude', net, false)).rejects.toMatchObject({ code: 'vm_not_running' });
