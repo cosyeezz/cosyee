@@ -39,14 +39,19 @@ describe('会话索引', () => {
 
   it('单条序号按编号判旧，等号也丢弃，不插入未加载的会话', () => {
     const initial = replaceList(emptyIndex(), dir, [row, { ...row, id: 'b' }], 1);
-    const changed = { ...row, title: '新题' };
-    const next = updateSummary(initial, changed, 4);
+    const changed = { title: '新题' };
+    const next = updateSummary(initial, 'a', changed, 4);
     expect(project(initial, [dir])[0]).toBe(row);
-    expect(project(next, [dir])[0]).toBe(changed);
-    expect(updateSummary(next, row, 4)).toBe(next);
-    expect(updateSummary(next, row, 3)).toBe(next);
-    expect(updateSummary(next, { ...row, id: 'c' }, 5)).toBe(next);
-    expect(updateSummary(next, { ...changed, id: 'b' }, 2).entries.get('b')?.summary.title).toBe('新题');
+    expect(project(next, [dir])[0]).toEqual({ ...row, ...changed });
+    expect(updateSummary(next, 'a', { title: row.title }, 4)).toBe(next);
+    expect(updateSummary(next, 'a', { title: row.title }, 3)).toBe(next);
+    expect(updateSummary(next, 'c', changed, 5)).toBe(next);
+    expect(updateSummary(next, 'b', changed, 2).entries.get('b')?.summary.title).toBe('新题');
+    const mixed = updateSummary(next, 'a', { title: row.title, dot: null }, 3);
+    expect(project(mixed, [dir])[0]).toEqual({ ...row, ...changed, dot: null });
+    const snapshot = replaceList(mixed, dir, [row], 3);
+    expect(project(snapshot, [dir])[0]).toEqual({ ...row, ...changed });
+    expect(updateSummary(snapshot, 'a', { dot: null }, 3)).toBe(snapshot);
   });
 
   it('千条重拉只替换变化的对象，单条更新不改编号顺序', () => {
@@ -56,7 +61,7 @@ describe('会话索引', () => {
     copy[300].planHandoffs[0].to = 'next';
     const reloaded = replaceList(initial, dir, copy, 2);
     expect(project(reloaded, [dir]).filter((s, i) => s !== rows[i]).map(s => s.id)).toEqual(['300']);
-    const next = updateSummary(reloaded, { ...rows[800], title: '改名' }, 3);
+    const next = updateSummary(reloaded, '800', { title: '改名' }, 3);
     expect(next.lists).toBe(reloaded.lists);
     expect(project(next, [dir]).filter((s, i) => s !== rows[i]).map(s => s.id)).toEqual(['300', '800']);
   });
@@ -119,6 +124,54 @@ describe('摘要请求与本地写入', () => {
     await act(async () => { await get().loadSessions('/a'); });
     expect(get().findSession('a')).toBe(row);
     expect(get().pins).toEqual([]);
+  });
+
+  it('在途列表更新未读点和标题，保留较新的配置；下一份快照接管配置', async () => {
+    const { get } = mount();
+    const old = deferred();
+    const config = { engine: 'codex', model: '通知', effort: 'default' } as const;
+    const listed = { ...row, title: '生成标题', lastActiveAt: 2, running: true, config: { ...config, model: '旧' } };
+    const fresh = { ...listed, config: { ...config, model: '新' } };
+    vi.spyOn(api, 'pins').mockResolvedValue([{ ...row, dot: null }]);
+    vi.spyOn(api, 'sessions').mockReturnValueOnce(old.promise).mockResolvedValueOnce([fresh]);
+    await act(async () => { await get().loadPins(); });
+    const request = get().loadSessions('/a');
+    act(() => { get().patchSummary('a', { config }); });
+    await act(async () => { old.resolve([listed]); await request; });
+    expect(get().sessions[0]).toEqual({ ...listed, config });
+    expect(get().pins[0]).toBe(get().sessions[0]);
+    await act(async () => { await get().loadSessions('/a'); });
+    expect(get().pins[0]).toEqual(fresh);
+  });
+
+  it('乐观标题遇到在途列表，失败时回退标题但保留列表的未读点和活动时间', async () => {
+    const { get } = mount();
+    const old = deferred();
+    vi.spyOn(api, 'sessions').mockResolvedValueOnce([row]).mockReturnValueOnce(old.promise);
+    await act(async () => { await get().loadSessions('/a'); });
+    const request = get().loadSessions('/a');
+    let undo!: () => void;
+    act(() => { undo = get().optimistic('a', 'title', '试改')!; });
+    const listed = { ...row, dot: null, lastActiveAt: 3 };
+    await act(async () => { old.resolve([listed]); await request; });
+    expect(get().sessions[0]).toEqual({ ...listed, title: '试改' });
+    act(undo);
+    expect(get().sessions[0]).toEqual(listed);
+  });
+
+  it('同值局部写入或删除恢复后，旧请求不再拥有回退权', async () => {
+    const { get } = mount();
+    vi.spyOn(api, 'sessions').mockResolvedValueOnce([row]).mockResolvedValueOnce([{ ...row, title: '恢复' }]);
+    await act(async () => { await get().loadSessions('/a'); });
+    let undo!: () => void;
+    act(() => { undo = get().optimistic('a', 'title', '试改')!; });
+    const before = get().sessions[0];
+    act(() => { get().patchSummary('a', { title: '试改' }); undo(); });
+    expect(get().sessions[0]).toBe(before);
+    act(() => { undo = get().optimistic('a', 'title', '恢复')!; get().removeSessions(['a']); });
+    await act(async () => { await get().loadSessions('/a'); });
+    act(undo);
+    expect(get().sessions[0].title).toBe('恢复');
   });
 
   it('乐观失败只回退自己写的字段，保留后来的账号、标题，挡住更早发出的目录响应', async () => {

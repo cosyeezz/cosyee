@@ -5,7 +5,8 @@ import { samePath } from '../ui/sidebar/sidebarUtil';
 
 export const pathKey = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
 const directory = (dir: string) => `dir:${pathKey(dir)}`;
-type Entry = { summary: SessionSummary; seq: number; snapshot: number };
+type Patch = Partial<Omit<SessionSummary, 'id' | 'cwd'>>;
+type Entry = { summary: SessionSummary; snapshot: number; fields?: Map<keyof Patch, number> };
 type Index = { entries: Map<string, Entry>; lists: Map<string, string[]> };
 export const emptyIndex = (): Index => ({ entries: new Map(), lists: new Map() });
 
@@ -20,19 +21,36 @@ function sameData(a: unknown, b: unknown): boolean {
 }
 
 function newer(prev: Entry | undefined, summary: SessionSummary, seq: number): Entry {
-  if (prev && prev.seq >= seq) return prev;
-  return { summary: prev && sameData(prev.summary, summary) ? prev.summary : summary, seq, snapshot: seq };
+  if (!prev) return { summary, snapshot: seq };
+  if (prev.snapshot >= seq) return prev;
+  // 在途快照仍可补齐其他字段，只保护请求发出后局部写入的字段。
+  const fields = prev.fields && new Map(prev.fields);
+  if (fields) {
+    summary = { ...summary };
+    for (const [key, stamp] of fields) {
+      if (stamp > seq) Object.assign(summary, { [key]: prev.summary[key] });
+      else fields.delete(key);
+    }
+  }
+  return { summary: sameData(prev.summary, summary) ? prev.summary : summary, snapshot: seq, fields: fields?.size ? fields : undefined };
 }
 
 // 单条通知只更新已有行，不猜测目录、置顶或阶段列表的成员资格。
-export function updateSummary(state: Index, summary: SessionSummary, seq: number, partial = false): Index {
-  const prev = state.entries.get(summary.id);
-  if (!prev) return state;
-  const next = newer(prev, summary, seq);
-  if (next === prev) return state;
-  // 其他字段的局部更新不妨碍回滚，但刷新、删除后恢复的同名会话不能被旧请求回滚。
-  if (partial) next.snapshot = prev.snapshot;
-  return { ...state, entries: new Map(state.entries).set(summary.id, next) };
+export function updateSummary(state: Index, id: string, patch: Patch, seq: number): Index {
+  const prev = state.entries.get(id);
+  if (!prev || prev.snapshot >= seq) return state;
+  let fields: Entry['fields'];
+  let summary = prev.summary;
+  for (const key of Object.keys(patch) as (keyof Patch)[]) {
+    if ((prev.fields?.get(key) ?? prev.snapshot) >= seq) continue;
+    fields ??= new Map(prev.fields);
+    fields.set(key, seq);
+    if (sameData(summary[key], patch[key])) continue;
+    if (summary === prev.summary) summary = { ...summary };
+    Object.assign(summary, { [key]: patch[key] });
+  }
+  if (!fields) return state;
+  return { ...state, entries: new Map(state.entries).set(id, { ...prev, summary, fields }) };
 }
 
 export function replaceList(state: Index, key: string, rows: SessionSummary[] | null, seq: number): Index {
@@ -166,19 +184,18 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     return hit() ?? null;
   }, [loadSessions]);
   const readSummary = useCallback((id: string) => latest.current.entries.get(id)?.summary, []);
-  const patchSummary = useCallback((id: string, patch: Partial<Omit<SessionSummary, 'id' | 'cwd'>>) => {
-    const before = readSummary(id);
-    if (before) commit(updateSummary(latest.current, { ...before, ...patch }, ++seq.current, true));
-  }, [commit, readSummary]);
+  const patchSummary = useCallback((id: string, patch: Patch) => {
+    const ticket = ++seq.current;
+    commit(updateSummary(latest.current, id, patch, ticket));
+    return ticket;
+  }, [commit]);
   const optimistic = useCallback(<K extends 'dot' | 'title'>(id: string, key: K, value: SessionSummary[K]) => {
     const entry = latest.current.entries.get(id);
     if (!entry || entry.summary[key] === value) return;
     const previous = entry.summary[key];
-    const snapshot = entry.snapshot;
-    patchSummary(id, { [key]: value });
+    const ticket = patchSummary(id, { [key]: value });
     return () => {
-      const now = latest.current.entries.get(id);
-      if (now?.snapshot === snapshot && now.summary[key] === value) patchSummary(id, { [key]: previous });
+      if (latest.current.entries.get(id)?.fields?.get(key) === ticket) patchSummary(id, { [key]: previous });
     };
   }, [patchSummary]);
   const loadStage = useCallback(async (id: string) => {
