@@ -24,6 +24,7 @@ import { codebuddyAccountEnv, credFileIn } from './codebuddy-env.js';
 import { AccountDatabase } from './database.js';
 import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
+import * as staging from './loginStaging.js';
 import { hasStagingMarker } from './loginStaging.js';
 import { createRouteResolver } from './route.js';
 import type { AdapterLoginContext, AdapterLoginOutcome } from './types.js';
@@ -196,6 +197,63 @@ async function guestSetup(timeout = 5000, missing = false) {
   };
   return { ...h, begin: h.start, start, manager, db, changed, tmp };
 }
+
+it('客体启动返回前取消：收到迟到的进程后先停止，真实退出后才完成清理', async () => {
+  const s = setup();
+  vi.stubEnv('COSYEE_HOME', s.tmp);
+  const flowId = 'late-start';
+  const { dir } = staging.allocateStagingDir({ root: vmAccountRoot(family), family, db: s.db, flowId, mark: true });
+  const child = browser(dir, 1).proc;
+  let started!: () => void, exit!: () => void;
+  const pending = new Promise<void>(resolve => { started = resolve; });
+  const exited = new Promise<{ code: number; signal: null }>(resolve => { exit = () => resolve({ code: 0, signal: null }); });
+  // stop 只确认收到停止指令，不能替代 exited。
+  const stop = vi.fn(async () => { child.kill(); });
+  const start = vi.fn(async () => {
+    await pending;
+    return { child: child as unknown as ChildProcess, pid: 0, stop, exited };
+  });
+  const manager = new CodeBuddyAccounts({ ...s.deps, vmLogin: { start, page: vi.fn() } });
+  try {
+    const handle = await manager.beginAccountLogin({ accountId: path.basename(dir), dir, flowId, kind: family,
+      route: vmRoute, method: 'browser', mode: 'add', signal: new AbortController().signal, onWaiting: vi.fn(),
+      vmLogin: { dir, browser: 'vm' } });
+    expect(start).toHaveBeenCalledOnce();
+    const settled = vi.fn();
+    const done = handle.done.then(settled, error => { settled(); return error; });
+    handle.cancel();
+    const cleanup = Promise.resolve(handle.cleanup!()).then(settled);
+    started();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(child.exitCode).not.toBeNull();
+    expect(settled).not.toHaveBeenCalled();
+    exit();
+    expect(await done).toMatchObject({ message: '已取消' });
+    await cleanup;
+    expect(settled).toHaveBeenCalledTimes(2);
+  } finally { started(); exit(); manager.dispose(); }
+});
+
+it('客体重登失败只由门面按流程标记清理暂存目录，管理器不提前尝试删除', async () => {
+  const r = await guestSetup();
+  const first = await r.start();
+  first.finish();
+  const id = await first.wait(true);
+  const job = await r.start(id);
+  const discard = staging.discardStagingDir;
+  const attempts: boolean[] = [];
+  vi.spyOn(staging, 'discardStagingDir').mockImplementation(opts => {
+    if (opts.dir === job.dir) attempts.push(opts.root === vmAccountRoot(family) && opts.requireFlowId === job.flow
+      && hasStagingMarker(job.dir) && fs.existsSync(job.dir));
+    return discard(opts);
+  });
+  job.proc.kill();
+  await job.wait(false);
+  expect(attempts).toEqual([true]);
+  expect(fs.existsSync(job.dir)).toBe(false);
+  expect(fs.existsSync(credFileIn(first.dir))).toBe(true);
+});
 
 it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '应用退出'])('虚拟机网页登录新增和重登：%s', async reason => {
   const r = await guestSetup(reason === '超时' ? 350 : 5000);
