@@ -53,40 +53,55 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
   return typeof v === 'string' && (DELEGATE_EFFORTS as readonly string[]).includes(v);
 }
 
+// 回退与分叉先看会话能力，再看目录；目录的 fork 不一定能按消息分叉。
+const sessionUi = {
+  capabilityPanel: true, rewind: false, messageFork: false, acceptCatalogFork: true, bindDraft: false,
+  ultracode: false, meter: 'none',
+} as const;
+
 const hostedTools = { route: 'host', privateMcp: false, unknownMcp: false, optionalLs: false } as const;
 
 /** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
 export const MAIN_ENGINES = {
   claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1,
+    extraGroups: ['api', 'kiro'],
+    ui: { ...sessionUi, rewind: true, messageFork: true, bindDraft: true, ultracode: true, meter: 'turn' },
     ledger: { billing: 'directory', missing: null, pointScope: 'global', credits: 'standard' },
     tools: { ...hostedTools, route: 'sdk', privateMcp: true, unknownMcp: true },
     routing: { effort: 'standard', task: 'session', mcp: 'native', inheritParent: true }, implicitHostDefault: true, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
   agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3,
+    ui: { ...sessionUi, capabilityPanel: false, acceptCatalogFork: false, meter: 'snapshot' },
     ledger: { billing: 'subscription', missing: null, pointScope: 'session', credits: 'standard' },
     tools: hostedTools,
     routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, topologyLabel: 'Agy', topologyCheckPlace: true, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
   codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2,
+    ui: { ...sessionUi, meter: 'turn' },
     ledger: { billing: 'account', missing: 'write', pointScope: 'session', credits: 'standard' },
     tools: { ...hostedTools, unknownMcp: true },
     routing: { effort: 'extended', task: 'delegate', mcp: ['stdio', 'http'], inheritParent: false }, model: { mode: 'extended' } },
   pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6,
+    ui: { ...sessionUi, rewind: true, messageFork: true },
     ledger: { billing: 'account', missing: 'reasoning', pointScope: 'session', credits: 'standard' },
-    vaultImageRoute: true, tools: { ...hostedTools, route: 'native', optionalLs: true },
+    sessionOnlyModelRefresh: true, vaultImageRoute: true, tools: { ...hostedTools, route: 'native', optionalLs: true },
     routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, model: { mode: 'dynamic' } },
   codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4,
+    ui: sessionUi,
     ledger: { billing: 'subscription', missing: null, pointScope: 'session', credits: 'points' },
     tools: hostedTools,
     routing: { effort: 'legacy', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, model: { mode: 'declared' } },
   dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5,
+    ui: sessionUi,
     ledger: { billing: 'api', missing: null, pointScope: 'session', credits: 'standard' },
     tools: hostedTools,
     routing: { effort: 'legacy', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'DSH', model: { mode: 'declared' } },
   kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7,
+    ui: sessionUi,
     ledger: { billing: 'kiro', missing: 'creditsOnly', pointScope: 'session', credits: 'standard' },
     tools: hostedTools,
     routing: { effort: 'absent', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', model: { mode: 'defaultOnly' } },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
+export const DEFAULT_MAIN_ENGINE = 'claude' satisfies MainEngineId;
 export interface VmCliStatus {
   state: 'unknown' | 'missing' | 'installing' | 'failed' | 'current' | 'old' | 'fallback';
   version?: string;
@@ -133,7 +148,12 @@ export function ledgerPolicy(source: string | null | undefined) {
 
 /** 旧会话没有 engine 时使用账号目录（含映射和内置模型）。 */
 export function mainModelPolicy(engine?: MainEngineId) {
-  return MAIN_ENGINES[engine ?? 'claude'].model;
+  return MAIN_ENGINES[engine ?? DEFAULT_MAIN_ENGINE].model;
+}
+
+type AccountCatalogEngine = { [K in MainEngineId]: (typeof MAIN_ENGINES)[K]['model']['mode'] extends 'account' ? K : never }[MainEngineId];
+export function hasAccountCatalog(engine: MainEngineId): engine is AccountCatalogEngine {
+  return mainModelPolicy(engine).mode === 'account';
 }
 
 /** 主会话配置里的思考强度是否合法，不核对具体模型。'default' 表示跟随模型默认，不发给引擎；Kiro 没有思考强度，只有它 */
@@ -529,12 +549,12 @@ export function scheduledViaSession(backend: string): boolean {
 
 /** 委派账号类型（group 唯一决定 backend） */
 export type DelegateAccountGroup = DelegateBackendId | 'api' | 'kiro';
-export const DELEGATE_ACCOUNT_GROUPS: readonly DelegateAccountGroup[] = DELEGATE_BACKEND_IDS.flatMap<DelegateAccountGroup>(
-  id => id === 'claude' ? [id, 'api', 'kiro'] : [id],
-);
-export const DELEGATE_GROUP_BACKEND = Object.fromEntries(DELEGATE_ACCOUNT_GROUPS.map(group =>
-  [group, group === 'api' || group === 'kiro' ? 'claude' : group],
-)) as Readonly<Record<DelegateAccountGroup, DelegateBackendId>>;
+const delegateGroups = DELEGATE_BACKEND_IDS.flatMap(id => {
+  const entry = MAIN_ENGINES[id];
+  return [id, ...('extraGroups' in entry ? entry.extraGroups : [])].map(group => [group, id] as const);
+});
+export const DELEGATE_ACCOUNT_GROUPS: readonly DelegateAccountGroup[] = delegateGroups.map(([group]) => group);
+export const DELEGATE_GROUP_BACKEND = Object.fromEntries(delegateGroups) as Readonly<Record<DelegateAccountGroup, DelegateBackendId>>;
 export function isDelegateAccountGroup(v: unknown): v is DelegateAccountGroup {
   return typeof v === 'string' && (DELEGATE_ACCOUNT_GROUPS as readonly string[]).includes(v);
 }
@@ -3093,7 +3113,7 @@ export interface HandoffProgress {
 }
 
 export function handoffPrefKey(engine: SessionConfig['engine'], account: string) {
-  return !engine || engine === 'claude' ? account : engine + ':' + account;
+  return !engine || (isMainEngineId(engine) && hasAccountCatalog(engine)) ? account : engine + ':' + account;
 }
 
 /**

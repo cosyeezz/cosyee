@@ -16,6 +16,8 @@ paths:
 
 ## 概要
 
+- `MainApp` 按 `MAIN_ENGINES[engine].ui.capabilityPanel` 开放管理入口。回退和按消息分叉优先看会话能力，再看引擎目录，两者都没加载时仅 Claude、Pi 开放。Agy 的目录 `fork` 不开放消息分叉；已有会话能力时仍按通用 `fork`，两种分叉尚未拆开。SDK 专属的压缩设置和 MCP 控件按 `tools.route` 展示，手动压缩的忙碌与草稿限制不变。
+
 从已建立的本机会话右栏进入能力管理。主界面只传会话与工作区标识，服务端从当前绑定取得账号、引擎、环境、项目及账号执行代次。每个 startServer 持有一个 CapabilityService。Manager.openCapabilities 对接宿主，CapabilitySession 管理当轮许可、驱动回执和活动。在草稿或静态查询时不发消息、不启动 CLI。管理请求受会话登录、同源与本机检查限制。
 
 - `shared/src/engine/capabilities.ts` 分开定义、可选策略、驱动能力和当前事实。宿主工具元数据统一登记在 `server/src/engine/tools/registry.ts`（纯引擎层、不依赖业务代码，引擎原生工具不入表），由该表派生宿主权限（`hosted.ts`）、桥目录（`engine/kit/catalog.ts`）、委派工具列表与规范名（`delegate/mcp.ts`）、主会话专属拦截（`engine/host/appTools.ts`）、上下文自带工具说明（`context.ts`）、启动下发清单与顺序（`engine/host/appResources.ts`）、提示词预览（`systemPrompt/preview.ts`）及可覆盖工具白名单（`evolve/targets.ts`、`evolve/apply.ts`）。`tools.json` 工具说明覆盖由 `delegate/mcp.ts:applyToolOverride` 统一校验与应用，生产路径在 `engine/host/appTools.ts` 按会话登记实例连同来源标记一起冻结（首次解析读盘一次，会话中途改文件不影响已启动会话也不重复上报），`appResources.ts:definitions()` 与 `systemPrompt/preview.ts` 共用同一函数。`tools.json` 仅支持覆盖 `delegate` 系列 5 项与 `request_compaction`，旧配置里若包含 `confirm_intent`、`record_decision` 等不可改宿主工具，会按「这个工具的说明不支持修改」上报并跳过。目录层（`capabilities/catalog.ts`）保留技能自身的全局/用户默认模式，内置技能与外部技能的重叠隐藏唯一算法在能力会话（`CapabilitySession.overlapHidden()`，按本会话实际生效的完整内置技能集合动态计算），管理页（`manager.ts`）只引用该结果不再二次推算。宿主工具、原生工具、外部 MCP、内置和共享技能共用目录。稳定标识包含受信来源与范围。设置按执行环境、引擎、账号和项目区分。内存中只有同一范围的会话共用策略和关键词，授权与调用不跨会话。
