@@ -125,7 +125,7 @@ export function checkSwitchTarget(request: SwitchTargetRequest, ports: SwitchTar
   try {
     const row = resolveAccount(account, ports.accounts);
     if (typeof row === 'string') return fail(row);
-    if (row.family !== account.family || ACCOUNT_KIND_ENGINE[kindOfRecord(row)] !== engine) return fail('account-type');
+    if (ACCOUNT_KIND_ENGINE[kindOfRecord(row)] !== engine) return fail('account-type');
     if (row.disabled) return fail('account-disabled');
     const state = ports.status(row);
     if (!state.bindable) return fail('account-unbindable');

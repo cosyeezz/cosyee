@@ -214,6 +214,8 @@ describe('分类、降级与确认后复核', () => {
     ['目标模型', f => { f.request.model = 'other'; f.models.mockReturnValue([{ id: 'other', efforts: ['medium'] }]); }],
     ['模型档位', f => { f.models.mockReturnValue([{ id: 'model1', efforts: ['medium', 'high'] }]); }],
     ['强度', f => { f.request.effort = 'default'; }],
+    ['默认强度', f => { f.models.mockReturnValue([{ id: 'model1', efforts: ['medium'], defaultEffort: 'medium' }]); }],
+    ['不支持的强度', f => { f.models.mockReturnValue([{ id: 'model1', efforts: ['medium'], unsupportedEfforts: ['high'] }]); }],
   ])('确认后%s变化', (_, change) => {
     const f = fixture();
     const { target } = f.preview();
