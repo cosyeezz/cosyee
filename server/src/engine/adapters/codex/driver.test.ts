@@ -31,6 +31,28 @@ it.each([undefined, 'bad', '258400', 0, -1, NaN, 258400])('用量窗口：正式
   await s.close();
 });
 
+it.each(['agentMessage', 'plan'])('%s 完成只补严格前缀的尾巴，条目和轮末清空', async type => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  const session = s as unknown as { update(method: string, p: unknown): void; turnId: string; delta: Map<string, string> };
+  await s.prompt(prompt('hold'));
+  await f.wait('turn.start');
+  const send = (method: string, data: object) => session.update(method, { threadId: s.native!.id, turnId: session.turnId, ...data });
+  const chunk = (itemId: string, delta: string) => send(type === 'plan' ? N.planDelta : N.agentMessageDelta, { itemId, delta });
+  const end = (id: string, text: string) => send(N.itemCompleted, { item: { type, id, text } });
+  chunk('a', '甲'); chunk('b', '乙'); chunk('a', '丙');
+  end('a', '甲丙尾'); end('b', '乙');
+  chunk('c', '丁'); end('c', '不同');
+  expect(session.delta.size).toBe(0);
+  chunk('d', '未完');
+  await s.interrupt();
+  await f.wait('turn.end');
+  expect(session.delta.size).toBe(0);
+  const rows = f.events.flatMap(e => e.kind === 'message' ? [e.data as Record<string, any>] : []);
+  expect(rows.flatMap(r => r.event?.delta?.text ?? [])).toEqual(['甲', '乙', '丙', '尾', '丁', '未完']);
+  await s.close();
+});
+
 it('逐次扣除缓存，推理不重复计入输出，跨轮请求编号唯一', async () => {
   const f = await fixture('codex');
   const s = await f.start({ model: 'gpt-5.4' });

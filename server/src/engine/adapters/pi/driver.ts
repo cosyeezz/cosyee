@@ -77,7 +77,9 @@ export class PiSession extends Session {
   private readonly sessionSpec: SessionSpec;
   private file = '';
   private seen?: DriverInventory;
-  private streamed = new Set<number>();
+  private streamed = new Map<number, string>();
+  // Pi 的 responseId 可能到 message_end 才有，按原生消息边界给整条流同一个身份。
+  private assistantId = randomUUID();
   /** 已换成截短版的工具结果原文，界面仍显示它 */
   private originals = new Map<string, string>();
   private error?: EngineError;
@@ -102,6 +104,7 @@ export class PiSession extends Session {
       ? (this.rawAuthError ?? (error?.code === 'AUTH_REQUIRED' ? error.message : undefined))
       : undefined;
     this.rawAuthError = undefined;
+    this.streamed.clear();
     super.finish(rawReason, error);
     if (!active || interrupted) return;
     if (authMessage) {
@@ -461,18 +464,6 @@ export class PiSession extends Session {
     return { message: await textContent(messages, this.resources), images: await images(messages, this.spec.cwd) };
   }
 
-  private async reminders() {
-    const value = await this.ctx.host.call('takeReminders', {}, { sessionId: this.spec.sessionId })
-      .catch(e => { if (e?.code !== 'UNSUPPORTED') throw e; });
-    return Array.isArray(value) ? value.filter((s): s is string => typeof s === 'string' && !!s) : [];
-  }
-
-  private async returnReminders(reminders: string[]) {
-    if (!reminders.length) return;
-    await this.ctx.host.call('returnReminders', {}, { sessionId: this.spec.sessionId })
-      .catch(e => { if (e?.code !== 'UNSUPPORTED') throw e; });
-  }
-
   async prompt(turn: Turn) {
     this.requireIdle();
     const params = await this.content(turn.messages);
@@ -480,30 +471,12 @@ export class PiSession extends Session {
     this.error = undefined;
     this.stopReason = 'stop';
     const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(params.message.trim());
-    let reminders: string[] = [];
-    if (!compact && this.sessionSpec.persistence === 'durable' && this.sessionSpec.policy.hostReminders) {
-      reminders = await this.reminders();
-      if (reminders.length) params.message = [...reminders, params.message].join('\n\n');
-      try {
-        this.requireIdle();
-      } catch (e) {
-        await this.returnReminders(reminders).catch(() => {});
-        throw e;
-      }
-    }
-    let sent: Promise<Json> | undefined;
-    try {
-      sent = compact ? undefined : this.rpc.request('prompt', params, 30_000, turn.messages[0]?.messageId, COMPACT_WAIT_MS);
-    } catch (e) {
-      await this.returnReminders(reminders).catch(() => {});
-      throw e;
-    }
+    const sent = compact ? undefined : this.rpc.request('prompt', params, 30_000, turn.messages[0]?.messageId, COMPACT_WAIT_MS);
     this.begin(turn);
     // RPC 的确认与 agent_settled 分离。压缩期间也允许调用方中断。
     void (sent ?? this.runCompact({ focus: compact?.[1] })).then(() => {
       if (compact && this.turn === turn) this.finish('stop');
-    }, async e => {
-      if (sent) await this.returnReminders(reminders).catch(() => {});
+    }, e => {
       if (this.turn !== turn) return;
       const error = cliError(e);
       if (error.code === 'TIMEOUT') this.crash(error.error);
@@ -657,11 +630,13 @@ export class PiSession extends Session {
     const d = e.assistantMessageEvent;
     this.activity();
     switch (e.type) {
-      case 'message_start': this.streamed.clear(); break;
+      case 'message_start': this.streamed.clear(); this.assistantId = randomUUID(); break;
       case 'message_update':
         if (d?.type === 'text_delta' || d?.type === 'thinking_delta') {
-          this.streamed.add(d.contentIndex ?? 0);
-          this.delta(d.delta, d.type === 'thinking_delta');
+          if (typeof d.delta !== 'string') break;
+          const index = d.contentIndex ?? 0;
+          this.streamed.set(index, (this.streamed.get(index) ?? '') + d.delta);
+          this.delta(d.delta, d.type === 'thinking_delta', this.assistantId);
         }
         break;
       case 'message_end':
@@ -671,9 +646,14 @@ export class PiSession extends Session {
             const tool = piToolShape(b.name, b.arguments);
             this.tool(b.id, tool.name, tool.rawInput, b.name);
           }
-          if (this.streamed.has(i)) return;
-          if (b.type === 'text' || b.type === 'thinking') this.delta(b[b.type], b.type === 'thinking');
+          if (b.type !== 'text' && b.type !== 'thinking') return;
+          const full = b[b.type], sent = this.streamed.get(i) ?? '';
+          if (typeof full === 'string' && full.length > sent.length && full.startsWith(sent)) {
+            this.delta(full.slice(sent.length), b.type === 'thinking', this.assistantId);
+          }
         });
+        this.streamed.clear();
+        this.assistantId = randomUUID();
         this.stopReason = m.stopReason ?? 'stop';
         if (m.errorMessage || this.stopReason === 'error') {
           const rawErr = String(m.errorMessage ?? this.text);

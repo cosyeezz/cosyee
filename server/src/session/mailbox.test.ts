@@ -95,14 +95,27 @@ describe('端口代次与队首复查', () => {
     const item: EngineQueueItem = { messageId: 'a', content: [], at: 1, mode: 'queue' };
     const deliver = vi.fn<MailboxDeliveryPort['deliver']>(async () => ({ status: 'confirmed' }));
     const prepare = vi.fn(defaultPrepare(store));
-    const box = new SessionMailbox({ store, delivery: { prepare, deliver } });
+    const unknown = vi.fn(), release = vi.fn();
+    const box = new SessionMailbox({ store, delivery: { prepare, deliver }, onDeliveryUnknown: unknown,
+      deliveryGuard: () => ({ current: () => true, bind() {}, release }) });
     const port: EnginePort = { binding, valid: () => true, warn: vi.fn(), write: f => store.transaction(f), serial: f => f(),
       prepare: async () => ({ ready: () => true, async deliver(claim) {
         expect(store.receipts.confirm(claim)).toBe(true);
         return { state: 'started', turnId: 't' };
       } }) };
-    return { store, box, item, port, prepare, deliver };
+    return { store, box, item, port, prepare, deliver, unknown, release };
   }
+
+  it.each(['确认', '延后', '准备抛错', '投递抛错'])('每次投递%s后都释放停止归属', async kind => {
+    const { store, box, item, prepare, deliver, release } = fixture();
+    store.enqueue('s', item);
+    if (kind === '延后') deliver.mockResolvedValueOnce({ status: 'deferred' } as never);
+    if (kind === '准备抛错') prepare.mockRejectedValueOnce(new Error('失败'));
+    if (kind === '投递抛错') deliver.mockRejectedValueOnce(new Error('失败'));
+    await box.pump('s');
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
 
   it.each(['引擎', '宿主'])('%s准备中 detach，换另一端口后迟到结果不能投递或结清新预留', async kind => {
     const { store, box, item, port, prepare, deliver } = fixture();
@@ -133,13 +146,13 @@ describe('端口代次与队首复查', () => {
     expect(deliver).toHaveBeenCalledTimes(kind === '引擎' ? 1 : 0);
   });
 
-  it('旧宿主投递迟到确认，不得结清同号重接后的新预留', async () => {
-    const { store, box, item, port, deliver } = fixture();
+  it.each(['confirmed', 'unknown'] as const)('旧宿主投递迟到返回 %s，不得结清同号重接后的新预留，也不替它报未决', async status => {
+    const { store, box, item, port, deliver, unknown } = fixture();
     const gate = deferred<void>(), entered = deferred<void>();
     store.enqueue('s', item);
     deliver.mockImplementationOnce(async () => {
       entered.resolve(); await gate.promise;
-      return { status: 'confirmed' };
+      return { status };
     });
     const old = box.pump('s');
     await entered.promise;
@@ -154,6 +167,7 @@ describe('端口代次与队首复查', () => {
     expect(next).toHaveLength(1);
     expect(next[0]!.attempt).not.toBe(previous.attempt);
     gate.resolve(); await old;
+    expect(unknown).not.toHaveBeenCalled();
     expect(store.receipts.blocked('s')).toEqual(next);
     expect(store.pending('s')).toEqual([item]);
   });

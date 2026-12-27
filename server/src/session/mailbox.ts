@@ -243,6 +243,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly sessionHolds = new Map<string, Set<HoldReason>>();
   /** 按消息记录准备/预留/投递失败原因，只挂在出错的那条消息上 */
   private readonly itemErrors = new Map<string, Map<string, string>>();
+  /** 用户又发过消息的队首：下次重投允许再次报告同一原因。原错误保留，队首仍被暂扣时照样可见。 */
+  private readonly reraise = new Map<string, string>();
   /** 每会话串行泵送，防止并发投递破坏顺序 */
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpAgain = new Set<string>();
@@ -720,6 +722,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.sessionHolds.delete(id);
     this.flowHolds.delete(id);
     this.itemErrors.delete(id);
+    this.reraise.delete(id);
     for (const [attempt, session] of this.awaitingStart) if (session === id) this.awaitingStart.delete(attempt);
   }
 
@@ -826,13 +829,15 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return true;
     });
     if (!inserted) return { messageId: m.messageId, duplicate: true };
-    if (user) this.userReady(m.sessionId);
+    if (user) {
+      this.userReady(m.sessionId);
+      // 上层受理后会清掉旧停止提示；自动唤醒仍按原因去重。
+      const head = this.store.pending(m.sessionId, true, 1)[0];
+      if (head && this.getItemError(m.sessionId, head.messageId)) this.reraise.set(m.sessionId, head.messageId);
+    }
     if (envWait && !this.disposed) this.addSessionHold(m.sessionId, 'env');
     this.onQueueChange?.(m.sessionId);
     if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) {
-      // 新消息受理后会清除旧停止提示，队首重投时允许再次报告同一原因；自动唤醒仍去重。
-      const head = user && this.store.pending(m.sessionId, true, 1)[0];
-      if (head) this.clearItemError(m.sessionId, head.messageId);
       this.wakeHead(m.sessionId);
     }
     return { messageId: m.messageId, duplicate: false, ...(holds.length && { held: holds }) };
@@ -1018,6 +1023,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (empty) {
       this.removeSessionHold(sessionId, 'env');
       this.itemErrors.delete(sessionId);
+      this.reraise.delete(sessionId);
       this.onQueueEmpty?.(sessionId);
     }
     this.onQueueChange?.(sessionId);
@@ -1576,7 +1582,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
     if (this.disposed) return 'disposed';
     // 队首原件可能被反复唤醒；相同原因沿用本次进程的快照，不重复推送。
-    if (prepared.status === 'deferred' && prepared.error && !prepared.holdReason &&
+    const again = this.reraise.get(sessionId) === item.messageId && this.reraise.delete(sessionId);
+    if (!again && prepared.status === 'deferred' && prepared.error && !prepared.holdReason &&
         this.getItemError(sessionId, item.messageId) === prepared.error) {
       return this.isStillPending(sessionId, item.messageId) ? 'deferred' : 'changed';
     }
@@ -1794,6 +1801,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   private clearItemError(sessionId: string, messageId: string): void {
+    if (this.reraise.get(sessionId) === messageId) this.reraise.delete(sessionId);
     const map = this.itemErrors.get(sessionId);
     if (!map) return;
     map.delete(messageId);

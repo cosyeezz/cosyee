@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { isMainEngineId } from '@cosyee/shared';
-import type { CompactionRecord } from '../../engine/consumers/compaction.js';
+import type { CompactionRecord } from './compaction.js';
 import { Recovery } from './recovery.js';
 import { recoveryPlan, resumeAt } from './recoveryPolicy.js';
 
