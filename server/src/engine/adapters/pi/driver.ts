@@ -77,7 +77,7 @@ export class PiSession extends Session {
   private readonly sessionSpec: SessionSpec;
   private file = '';
   private seen?: DriverInventory;
-  private streamed = new Set<number>();
+  private streamed = new Map<number, string>();
   // Pi 的 responseId 可能到 message_end 才有，按原生消息边界给整条流同一个身份。
   private assistantId = randomUUID();
   /** 已换成截短版的工具结果原文，界面仍显示它 */
@@ -104,6 +104,7 @@ export class PiSession extends Session {
       ? (this.rawAuthError ?? (error?.code === 'AUTH_REQUIRED' ? error.message : undefined))
       : undefined;
     this.rawAuthError = undefined;
+    this.streamed.clear();
     super.finish(rawReason, error);
     if (!active || interrupted) return;
     if (authMessage) {
@@ -632,7 +633,9 @@ export class PiSession extends Session {
       case 'message_start': this.streamed.clear(); this.assistantId = randomUUID(); break;
       case 'message_update':
         if (d?.type === 'text_delta' || d?.type === 'thinking_delta') {
-          this.streamed.add(d.contentIndex ?? 0);
+          if (typeof d.delta !== 'string') break;
+          const index = d.contentIndex ?? 0;
+          this.streamed.set(index, (this.streamed.get(index) ?? '') + d.delta);
           this.delta(d.delta, d.type === 'thinking_delta', this.assistantId);
         }
         break;
@@ -643,8 +646,11 @@ export class PiSession extends Session {
             const tool = piToolShape(b.name, b.arguments);
             this.tool(b.id, tool.name, tool.rawInput, b.name);
           }
-          if (this.streamed.has(i)) return;
-          if (b.type === 'text' || b.type === 'thinking') this.delta(b[b.type], b.type === 'thinking', this.assistantId);
+          if (b.type !== 'text' && b.type !== 'thinking') return;
+          const full = b[b.type], sent = this.streamed.get(i) ?? '';
+          if (typeof full === 'string' && full.length > sent.length && full.startsWith(sent)) {
+            this.delta(full.slice(sent.length), b.type === 'thinking', this.assistantId);
+          }
         });
         this.streamed.clear();
         this.assistantId = randomUUID();

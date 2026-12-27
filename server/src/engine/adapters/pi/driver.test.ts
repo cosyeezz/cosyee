@@ -19,6 +19,29 @@ let spawned: { args: readonly string[]; env: Record<string, string | undefined> 
 const children: ReturnType<typeof spawn>[] = [];
 const emit = (event: DriverEvent) => f.events.push(event);
 const ended = (n = 1) => vi.waitFor(() => expect(f.events.filter(e => e.kind === 'turn.end')).toHaveLength(n), { interval: 5 });
+it.each(['text', 'thinking'])('Pi %s 完成只补严格前缀的尾巴，条目和轮末清空', async type => {
+  const d = await f.adapter.createDriver(f.ctx);
+  try {
+    const s = await d.start(await f.spec(), emit);
+    const session = s as unknown as { streamed: Map<number, string> };
+    f.intercept = m => m.type === 'prompt';
+    await s.prompt(turn());
+    f.child.reply(f.child.input.at(-1)!);
+    const chunk = (contentIndex: number, delta: string) => f.child.send({ type: 'message_update',
+      assistantMessageEvent: { type: type + '_delta', contentIndex, delta } });
+    chunk(0, '甲'); chunk(1, '乙'); chunk(0, '丙'); chunk(2, '丁');
+    f.child.send({ type: 'message_end', message: { role: 'assistant',
+      content: ['甲丙尾', '乙', '不同'].map(value => ({ type, [type]: value })) } });
+    await vi.waitFor(() => expect(session.streamed.size).toBe(0));
+    chunk(0, '未完');
+    f.child.send({ type: 'agent_settled' });
+    await ended();
+    const rows = f.events.flatMap(e => e.kind === 'message' ? [e.data as Record<string, any>] : []);
+    expect(rows.flatMap(r => r.event?.delta?.[type] ?? [])).toEqual(['甲', '乙', '丙', '丁', '尾', '未完']);
+    expect(session.streamed.size).toBe(0);
+  } finally { await d.dispose(); }
+});
+
 it('助手消息按响应编号记账，推理已含在输出内，重放不重记', async () => {
   const d = await f.adapter.createDriver(f.ctx);
   try {
