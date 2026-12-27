@@ -44,8 +44,9 @@ const rules = {
     'switch-account': reject('会话正在更换进程，暂时无法切换账号'), configure: wait, delete: pending },
   purge: { send: purging, stop: allow, retry: purging, compact: purging, handoff: purging,
     'switch-account': purging, configure: purging, delete: purging },
-  // sendInternal / executeRetry / WS config 未查独占，按 sessionHold、handoffSession、switchConflict 取严。
-  exclusive: { send: exclusive, stop: allow, retry: exclusive, compact: exclusive, handoff: exclusive,
+  // 发送先受理再等，拒绝会丢掉定时和跨机消息。
+  // executeRetry / WS config 未查独占，按 sessionHold、handoffSession、switchConflict 取严。
+  exclusive: { send: wait, stop: allow, retry: exclusive, compact: exclusive, handoff: exclusive,
     'switch-account': exclusive, configure: exclusive, delete: pending },
   // 仅人工未决，不含正常等回执。dualHandoffConflict 比 switchConflict 的运行中豁免严格；
   // 压缩、配置按 Mailbox.accept 的绑定保护取严，不能走 sendInternal / WS config 直接修改。

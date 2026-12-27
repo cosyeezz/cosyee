@@ -17,7 +17,7 @@ const cases = [
   ['drain', 'wait', 'allow', '服务正在关闭', '会话正在排空，暂时无法压缩', 'wait', '会话正在等待重启', '会话正在等待重启', pending],
   ['replace', 'wait', 'allow', 'wait', 'wait', 'wait', '会话正在更换进程，暂时无法切换账号', 'wait', pending],
   ['purge', purge, 'allow', purge, purge, purge, purge, purge, purge],
-  [{ exclusive: '分支' }, fork, 'allow', fork, fork, fork, fork, fork, pending],
+  [{ exclusive: '分支' }, 'wait', 'allow', fork, fork, fork, fork, fork, pending],
   ['unknown', 'wait', 'allow', '上一条消息可能没有送达，请选择重新发送或放弃', unknown, '上次投递尚未确认，暂时无法交接',
     '上次投递尚未确认，暂时无法切换账号', unknown, pending],
 ] as const;
@@ -44,5 +44,5 @@ it('换号并直接执行不能等当前轮结束', () => {
 });
 
 it('独占文案使用当前操作名', () => {
-  expect(occupancy({ exclusive: '回退' }, 'send')).toEqual({ action: 'reject', error: '会话正在回退' });
+  expect(occupancy({ exclusive: '回退' }, 'retry')).toEqual({ action: 'reject', error: '会话正在回退' });
 });
