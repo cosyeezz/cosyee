@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ACCOUNT_KIND_ENGINE, MAIN_ENGINE_IDS, MAIN_ENGINES, isMainEngineId, supportsVm, type AccountFamily, type AccountKind } from '@cosyee/shared';
-import { cosyeeHome, isSafeId, normalizeDir, pathKey } from '../paths.js';
+import { cosyeeHome, normalizeDir, pathKey } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 
 const RESERVED_NAMES = new Set(['default', 'shared']);
 const WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i;

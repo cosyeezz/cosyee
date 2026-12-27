@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isLockedTool, type DelegateTuningPolicy, type EngineContextUsage, type ToolPolicy } from '@cosyee/shared';
-import { codeBuddyBuiltinModels } from '../../../codebuddy/native/codebuddy/models.js';
+import { codeBuddyBuiltinModels } from '../../shared/gatewayModels.js';
 import { DELEGATE_NATIVE_COMPACT_RATIO, nativeCompactTokens } from '../../shared/compact.js';
 import { fault, type DriverContext } from '../../contract.js';
 import { bridgeTool, nativeDisabled, tunedExclusions } from '../../resources/tools.js';

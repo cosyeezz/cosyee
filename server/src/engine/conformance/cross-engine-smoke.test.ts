@@ -1,3 +1,4 @@
+import { fileAccountSites } from '../host/claudeAccounts.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -90,7 +91,7 @@ async function exercise(cwd: string) {
   await mkdir(baseHome);
   // 七个账号故意同名，目录各自独立。只按 accountId 缓存驱动或查账号会串线。
   const claude = new FakeClaude(baseHome);
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine, baseHome, version: async () => '2.1.351',
     accounts: {
       listAsync: async () => ({ list: [{ id: 'a', label: 'A', name: null, plan: null,

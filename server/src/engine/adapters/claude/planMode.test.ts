@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { appendHandoff, HANDOFF_BLOCK } from '@cosyee/shared';
-import { PLAN_APPROVED_NOTE } from '../../../claude/notices.js';
+import { PLAN_APPROVED_NOTE } from '../../shared/planReply.js';
 import type { DriverContext, DriverEvent, DriverMessage, DriverStart } from '../../contract.js';
 import { testDriverStart } from '../../testing/specFixture.js';
 import { createClaudeDriver } from './driver.js';

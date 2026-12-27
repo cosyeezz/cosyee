@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { StopInfo, StopKind, StopState } from '@cosyee/shared';
-import { isSafeId } from '../../paths.js';
+import { isSafeId } from '../shared/pathIds.js';
 import {
   cloneStop as copyFields, RATE_LIMIT_BUFFER_MS, RECOVER_RETRY_DELAY_MS,
   type StopChangeListener, type StopEntry, type StopStoreOptions,

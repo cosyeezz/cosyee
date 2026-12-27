@@ -8,7 +8,7 @@ import { createHostTestRegistry } from '../../runtime/testing.js';
 import type { Json } from './common/rpc.js';
 import type { Limits } from './common/session.js';
 import { createCodexDriver } from './driver.js';
-import { createCodexAdapter } from './index.js';
+import { createCodexAdapter } from '../../host/codexFamily.js';
 
 const compact = 'thread/compact/start';
 const inject = 'thread/inject_items';

@@ -10,7 +10,8 @@ import {
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
 import type { DelegateUsageRecord } from './delegate/record.js';
-import { cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid, projectsDir } from './paths.js';
+import { cosyeeHome, projectsDir } from './paths.js';
+import { encodeCwdCandidates, isSafeId, isSessionUuid } from './engine/shared/pathIds.js';
 import type { DotState } from './state.js';
 import {
   DetailScan, HistoryFilter, LineSplitter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,

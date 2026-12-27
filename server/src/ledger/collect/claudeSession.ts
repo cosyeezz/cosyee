@@ -16,7 +16,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { type CachePoint, type LedgerAccountKind, cachePointOf, pushCachePoint } from '@cosyee/shared';
 import { ClaudeUsageAdapter } from '../../delegate/usage/claudeUsage.js';
-import { isSafeId } from '../../paths.js';
+import { isSafeId } from '../../engine/shared/pathIds.js';
 import { parseLine } from '../../transcript.js';
 import { recordClaudeRateLimitEvent } from './claudeSnapshots.js';
 import { cachePointToRequest, emitLedgerRequest, isObj, posNum, str } from './common.js';

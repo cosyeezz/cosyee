@@ -8,7 +8,7 @@ import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
 import { TestStores } from '../../../test-setup/state-stores.js';
 import { TranscriptStore } from './transcript.js';
-import { encodeCwd } from '../../paths.js';
+import { encodeCwd } from '../shared/pathIds.js';
 
 let tmp: string;
 let sessions: Sessions;

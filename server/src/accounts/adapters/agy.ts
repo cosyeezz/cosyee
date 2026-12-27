@@ -10,7 +10,7 @@ import {
 } from '@cosyee/shared';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
-import { createAgyAdapter as createEngineAdapter } from '../../engine/adapters/agy/index.js';
+import { createAgyAdapter as createEngineAdapter } from '../../engine/host/codexFamily.js';
 import { agyLoginArgs, agyLoginEnv } from '../../engine/adapters/codex/common/host.js';
 import { agyAccountsRoot } from '../../paths.js';
 import { vmAccountRoot } from '../isolated.js';

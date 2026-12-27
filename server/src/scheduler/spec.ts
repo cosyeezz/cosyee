@@ -1,6 +1,6 @@
 import { delegateEfforts } from '../workspaces.js';
 import { EFFORTS, isDelegateBackendId, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { nextCronTime } from './cron.js';
 
 export class ScheduleError extends Error {
