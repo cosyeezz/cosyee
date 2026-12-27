@@ -1,0 +1,6 @@
+.cz-switch-engine { overflow-wrap: anywhere; }
+.cz-switch-engine .cz-handoff__field .ui-select { width: 100%; min-width: 0; }
+.cz-switch-engine .cz-handoff__err { color: var(--danger-text, var(--danger)); }
+@media (max-width: 599px) {
+  .cz-switch-engine .cz-handoff__cfg { grid-template-columns: minmax(0, 1fr); }
+}

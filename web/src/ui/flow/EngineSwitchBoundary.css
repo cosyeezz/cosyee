@@ -1,0 +1,13 @@
+.cz-flow__divider.cz-engine-boundary > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.cz-engine-boundary__summary {
+  margin: var(--sp-2) var(--sp-3);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
