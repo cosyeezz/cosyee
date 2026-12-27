@@ -302,7 +302,7 @@ export class RuntimePlacement implements Placement {
   async withDriver<T>(
     ref: AccountRef,
     options: { startVm?: boolean },
-    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap }) => Promise<T>,
+    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap; vmFetch?: (input: string, init: RequestInit) => Promise<Response> }) => Promise<T>,
   ): Promise<T> {
     if (options.startVm === false) {
       const target = this.resolve(ref);
@@ -314,8 +314,14 @@ export class RuntimePlacement implements Placement {
         );
         try {
           const readOpts = { startVm: false as const };
-          const { driver, account, paths } = await this.site(ref, await this.prepare(ref, readOpts), true, readOpts);
-          return await fn({ driver, account, paths });
+          const { driver, account, paths, client } = await this.site(ref, await this.prepare(ref, readOpts), true, readOpts);
+          // 后台读取在本次占用和沙箱内消费响应体，不能经普通 fetch 重新拉起虚拟机。
+          const vmFetch = (input: string, init: RequestInit) => forwardFetch(this.forwarding, ref, init?.signal, async signal => {
+            this.check(ref, target);
+            if (!client?.fetch) throw blocked();
+            return client.fetch(input, { ...init, signal });
+          });
+          return await fn({ driver, account, paths, vmFetch });
         } finally {
           lease.release();
         }

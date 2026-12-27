@@ -2184,7 +2184,22 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('pi'),
     isVmAccount: isVmAccount('pi'),
+    vmRunning: () => owned?.vmLifecycle.status().state === 'running',
+    vmRead: (accountId, read) => dual.local.registry.placement.withDriver(
+      { machine: 'local', type: 'pi', accountId }, { startVm: false }, async ({ vmFetch }) => {
+        if (!vmFetch) throw fault('UNSUPPORTED', '虚拟机模型读取不可用');
+        return read(vmFetch);
+      }),
     loginBlocked: loginBlocked('pi'),
+    vmLogin: {
+      start: (id, signal, args) => dual.local.vmLogin.start('pi', id, signal, args),
+      fetch: (id, url, init) => dual.local.vmLogin.fetch('pi', id, url, init),
+      page: login => {
+        const type = 'pi';
+        if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
+        return vmLoginPage(type)(login);
+      },
+    },
     snapshotActiveId: () => {
       try { return accountsOpen() ? snapshotActiveId?.('pi') ?? null : null; }
       catch { return null; }

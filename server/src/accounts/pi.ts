@@ -31,15 +31,17 @@ import { resolveNodeBin } from '../engine/runtime/nodeBin.js';
 import { sanitizeLogLine } from '../cli/command.js';
 import { piAiProvidersDir, resolvePiInfo, type PiInfo } from '../delegate/pi.js';
 import { type PiAccountRef, type PiAccountSource } from '../delegate/parse/pi.js';
-import { parseHelperLine, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelper.js';
+import { parseHelperLine, piGuestLoginArgs, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelper.js';
 import { piAccountsRoot, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, PI_PROVIDER_RE, effectiveDefaultAccount, type PiStoredAccount, type StateStore } from '../workspaces.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
-import { fault } from '../engine/contract.js';
+import { EngineFault, fault, type DriverProcess } from '../engine/contract.js';
+import type { VmLogin } from './index.js';
+import { isolatedAccountsRoot, isIsolatedDir, vmAccountRoot } from './isolated.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
-import { commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
+import { commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker, verifyStagingMarker } from './loginStaging.js';
 import { ensurePiAgentDir, piAccountEnv } from './pi-env.js';
 import {
   authFile,
@@ -63,6 +65,9 @@ import {
   readPiCredential,
   readObject,
   writePiCredential,
+  plainPiAccountDir,
+  type PiFetch,
+  ensurePiCustomCapabilities,
   type PiCatalogModel,
   type PiCustomRange,
 } from './pi-status.js';
@@ -86,8 +91,14 @@ export interface PiAccountsDeps {
   hostBlocked?: (accountId: string) => string | undefined;
   /** 该账号运行在虚拟机里（走新引擎，不受 hostBlocked 与本机 CLI 缺失阻断） */
   isVmAccount?: (accountId: string) => boolean;
+  vmRunning?: () => boolean;
+  vmRead?<T>(id: string, read: (fetcher: PiFetch) => Promise<T>): Promise<T>;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
+  vmLogin?: Pick<VmLogin, 'page'> & {
+    start(id: string, signal: AbortSignal, argv: readonly string[]): Promise<DriverProcess>;
+    fetch(id: string, url: string, init: RequestInit): Promise<Response>;
+  };
   /** 只读 Pi 快照索引的当前账号。服务尚未就绪时返回 null。 */
   snapshotActiveId?: () => string | null;
   occupied?: (id: string) => boolean;
@@ -111,6 +122,7 @@ export interface PiAccountsDeps {
 }
 
 interface LoginTarget {
+  place?: AccountPlace;
   use?: AccountUseLease;
   id: string;
   dir: string;
@@ -129,6 +141,7 @@ interface AdapterAttempt {
 interface LoginJob {
   adapter: AdapterAttempt;
   closed?: Promise<void>;
+  vm?: { abort: AbortController; page?: ReturnType<VmLogin['page']> };
   state: { url: string | null; userCode: string | null; prompt: AccountLoginPrompt | null; progress: string | null };
   method: PiLoginMethod;
   provider: string;
@@ -169,6 +182,12 @@ function fetchHttpError(e: unknown): HttpError {
     if (e.kind === 'invalid') return new HttpError(400, `读取模型列表失败（${e.message}），请手动填写模型`);
   }
   return new HttpError(400, '连接接口失败，请检查地址，或手动填写模型');
+}
+
+function safeGuestDir(dir: string): boolean {
+  if (!isIsolatedDir(dir, 'pi')) return false;
+  try { plainPiAccountDir(dir, vmAccountRoot('pi')); return true; }
+  catch { return false; }
 }
 
 /** API Key 的基本校验：去空白、长度、不能有控制字符 */
@@ -230,8 +249,11 @@ export class PiAccounts implements PiAccountSource {
 
   /** 显式默认优先，未绑定时复用快照的登录排序。这里只读内存，执行资格仍由 accountFor 校验。 */
   activeId(): string | null {
-    const enabled = (id: string) => this.deps.store.accountDb.placeOf({ family: 'pi', id }) === 'host' && !this.deps.store.isAccountDisabled('pi', id);
     const { active, list } = this.s;
+    const place = (id: string) => this.db.placeOf({ family: 'pi', id });
+    const hasVm = list.some(a => place(a.id) === 'vm');
+    const host = !hasVm || this.installed();
+    const enabled = (id: string) => (place(id) === 'vm' || (host && place(id) === 'host')) && !this.deps.store.isAccountDisabled('pi', id);
     if (active && this.find(active) && enabled(active)) return active;
     if (this.readingSnapshotActive) return null;
     if (this.deps.snapshotActiveId) {
@@ -243,7 +265,12 @@ export class PiAccounts implements PiAccountSource {
         this.readingSnapshotActive = false;
       }
     }
-    return list.find(a => enabled(a.id))?.id ?? null;
+    if (!hasVm) return list.find(a => enabled(a.id))?.id ?? null;
+    const candidates = list.filter(a => enabled(a.id));
+    return (candidates.find(a => {
+      const status = this.db.get({ family: 'pi', id: a.id })?.observation?.login.status ?? 'unknown';
+      return status === 'loggedIn' || (place(a.id) === 'vm' && status === 'unknown');
+    }) ?? candidates[0])?.id ?? null;
   }
 
   active(): PiAccountRef | null {
@@ -261,6 +288,7 @@ export class PiAccounts implements PiAccountSource {
       if (!row?.dir || !row.provider || row.family !== key.family || row.id !== id ||
           row.removedAt !== null || (row.disabled && !isTesting('pi', id)) || row.hiddenIdentity !== undefined) return null;
       const { dir, provider, generation } = row;
+      if (row.place === 'vm' && !safeGuestDir(dir)) return null;
       // 快照的同身份胜者优先当前账号，再按创建时间、位置、ID 排序。只查同哈希行。
       if (row.identityHash && this.s.active !== id) {
         const peers = this.db.byIdentity('pi', row.identityHash);
@@ -269,6 +297,7 @@ export class PiAccounts implements PiAccountSource {
           for (const peer of peers) {
             if (active === id || peer.id === id) continue;
             const other = this.db.get(peer);
+            if (other && other.place !== row.place) continue;
             if (!other || other.id === active ||
                 (other.createdAt - row.createdAt || other.position - row.position || (other.id < id ? -1 : 1)) < 0) return null;
           }
@@ -301,7 +330,7 @@ export class PiAccounts implements PiAccountSource {
   loggedIn(id: string): boolean | null {
     if (typeof id !== 'string' || !ACCOUNT_ID_RE.test(id) || id === 'default') return null;
     const a = this.db.get({ family: 'pi', id });
-    if (!a?.dir || !a.provider || a.removedAt !== null) return null;
+    if (!a?.dir || !a.provider || a.removedAt !== null || (a.place === 'vm' && !safeGuestDir(a.dir))) return null;
     if (this.authErrorFresh(id)) return false;
     return readPiCredential(a.dir, a.provider) !== null;
   }
@@ -326,6 +355,7 @@ export class PiAccounts implements PiAccountSource {
       const row = this.db.get(key);
       if (!row?.dir || !row.provider || row.family !== key.family || row.id !== id || row.generation !== generation ||
           row.disabled || row.hiddenIdentity || row.removedAt !== null || (row.observation?.login.checkedAt ?? -1) >= at) return;
+      if (row.place === 'vm' && (this.deps.vmRunning?.() === false || !safeGuestDir(row.dir))) return;
       return { dir: row.dir, provider: row.provider, identityHash: row.identityHash, observation: row.observation };
     };
     const target = current();
@@ -483,7 +513,7 @@ export class PiAccounts implements PiAccountSource {
     const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
     if (this.login) activeLoginDirs.add(pathKey(this.login.loginDir));
     cleanupStagingDirs({
-      roots: [this.rootFn()],
+      roots: [this.rootFn(), isolatedAccountsRoot('pi')],
       family: 'pi',
       db: this.db,
       activeDirs: activeLoginDirs,
@@ -520,7 +550,8 @@ export class PiAccounts implements PiAccountSource {
   }
 
   private entryOf(a: PiStoredAccount, activeId: string | null): PiAccountEntry {
-    const cred = readPiCredential(a.dir, a.provider);
+    const unsafe = this.db.placeOf({ family: 'pi', id: a.id }) === 'vm' && !safeGuestDir(a.dir);
+    const cred = unsafe ? null : readPiCredential(a.dir, a.provider);
     const authError = this.authErrorFresh(a.id) ? (this.authErrors.get(a.id) ?? null) : null;
     const { email } = piIdentity(a.provider, cred);
     return {
@@ -548,7 +579,7 @@ export class PiAccounts implements PiAccountSource {
     const kept: typeof rows = [];
     const hiddenIds: string[] = [];
     for (const r of ordered) {
-      const h = r.a.identityHash;
+      const h = r.a.identityHash && `${this.db.placeOf({ family: 'pi', id: r.a.id })}:${r.a.identityHash}`;
       if (h) {
         if (seen.has(h)) {
           hiddenIds.push(r.a.id);
@@ -564,10 +595,9 @@ export class PiAccounts implements PiAccountSource {
 
   list(): PiAccountList {
     const installed = this.installed();
-    if (!installed && !this.deps.isVmAccount) return { installed: false, list: [] };
     const activeId = this.activeId();
     const { kept: allKept, hiddenIds } = this.partition();
-    const kept = installed ? allKept : allKept.filter((a) => this.deps.isVmAccount?.(a.id));
+    const kept = installed ? allKept : allKept.filter((a) => this.isGuest(a.id));
     if (!installed && !kept.length) return { installed: false, list: [] };
     const list = kept.map((a) => this.entryOf(a, activeId));
     for (const e of list) if (this.deps.store.isAccountDisabled('pi', e.id)) e.disabled = true;
@@ -674,15 +704,43 @@ export class PiAccounts implements PiAccountSource {
 
   // ───────────── 登录 ─────────────
 
+  isGuest(id: string): boolean {
+    return this.db.placeOf({ family: 'pi', id }) === 'vm' || !!this.deps.isVmAccount?.(id);
+  }
+
+  private guestRead<T>(id: string, read: (fetcher: PiFetch) => Promise<T>): Promise<T> {
+    if (!this.deps.vmRead || !this.deps.vmRunning) throw new PiModelManagementError('虚拟机模型读取不可用');
+    return this.deps.vmRead(id, fetcher => {
+      if (!fetcher) throw new PiModelManagementError('虚拟机模型读取不可用');
+      return read(fetcher);
+    });
+  }
+
+  async prepareGuestModels(id: string, dir: string, refresh: boolean) {
+    const account = this.accountFor(id);
+    if (account?.dir !== dir || this.db.placeOf({ family: 'pi', id }) !== 'vm') throw new PiModelManagementError('虚拟机账号不可用');
+    if (account.provider !== PI_CUSTOM_PROVIDER || this.deps.vmRunning?.() === false) return;
+    await this.guestRead(id, fetcher => ensurePiCustomCapabilities(dir, refresh, vmAccountRoot('pi'), fetcher));
+  }
+
   async manageModels(id: string, request: Parameters<typeof managePiCustomModels>[1]) {
     const account = this.accountFor(id);
     if (!account) throw new HttpError(409, 'Pi 账号不可用，请检查登录和启用状态');
     if (account.provider !== PI_CUSTOM_PROVIDER) throw new HttpError(400, '只能管理自定义接口账号的模型');
-    const blocked = request.action === 'preview' || (request.action === 'save' && request.range === 'auto') ? this.deps.hostBlocked?.(id) : undefined;
+    const vm = this.db.placeOf({ family: 'pi', id }) === 'vm';
+    const network = request.action === 'preview' || (request.action === 'save' && request.range === 'auto');
+    const blocked = !vm && network ? this.deps.hostBlocked?.(id) : undefined;
     if (blocked) throw new HttpError(409, blocked);
     const release = this.track(id, account.generation, 'models');
     try {
-      const result = await managePiCustomModels(account.dir, request, this.rootFn());
+      const root = vm ? vmAccountRoot('pi') : this.rootFn();
+      if (vm && network && this.deps.vmRunning?.() === false) {
+        if (request.action === 'save') throw new PiModelManagementError('虚拟机未运行，无法同步模型');
+        return await managePiCustomModels(account.dir, { action: 'read' }, root);
+      }
+      const result = vm && network
+        ? await this.guestRead(id, fetcher => managePiCustomModels(account.dir, request, root, fetcher))
+        : await managePiCustomModels(account.dir, request, root);
       if (request.action === 'save') this.deps.resetAccount?.(id);
       return result;
     } catch (error) {
@@ -696,13 +754,17 @@ export class PiAccounts implements PiAccountSource {
   reloginProblem(id: string): string | null {
     const row = this.db.get({ family: 'pi', id });
     if (id === 'default' || !row?.provider || row.removedAt !== null || row.hiddenIdentity) return '这个账号不支持重新登录';
-    if (row.place === 'vm') return 'Pi 账号只能在本机登录';
     if (!row.dir || !fs.statSync(row.dir, { throwIfNoEntry: false })?.isDirectory()) return '账号目录不存在，请重新添加';
+    if (row.place === 'vm') {
+      if (!this.deps.vmLogin) return '虚拟机登录不可用';
+      return safeGuestDir(row.dir) ? null : '虚拟机账号目录或凭据文件不安全';
+    }
     return this.deps.loginBlocked?.(id) ?? null;
   }
 
   async inspectAccountDir(dir: string, place: AccountPlace): Promise<AdapterInspection> {
-    const auth = place === 'host' ? readObject(authFile(dir)) : null;
+    if (place === 'vm' && !safeGuestDir(dir)) return { loggedIn: false, identityHash: null };
+    const auth = readObject(authFile(dir));
     for (const [provider, raw] of Object.entries(auth ?? {})) {
       const cred = parseCredential(raw);
       if (!cred) continue;
@@ -721,11 +783,11 @@ export class PiAccounts implements PiAccountSource {
     const row = this.db.get(key);
     if (!row?.dir || row.removedAt !== null || row.hiddenIdentity || !row.provider) throw new HttpError(404, '账号不存在');
     if (this.disposed || row.disabled || row.family !== key.family || row.id !== id ||
-        (expected && (expected.id !== id || expected.generation !== row.generation || expected.dir !== row.dir || expected.provider !== row.provider)) ||
+        (expected && (expected.id !== id || expected.place !== row.place || expected.generation !== row.generation || expected.dir !== row.dir || expected.provider !== row.provider)) ||
         (job && (job.cancelled || job.target !== expected))) {
       throw new HttpError(409, '账号状态已变化，请重新登录');
     }
-    return { id, dir: row.dir, generation: row.generation, identityHash: row.identityHash, authType: row.authType, provider: row.provider };
+    return { id, place: row.place, dir: row.dir, generation: row.generation, identityHash: row.identityHash, authType: row.authType, provider: row.provider };
   }
 
   /**
@@ -765,8 +827,10 @@ export class PiAccounts implements PiAccountSource {
 
   private runLogin(adapter: AdapterAttempt): LoginJob {
     const opts = adapter.ctx;
-    const info = this.resolveFn();
-    if (!info) throw new HttpError(503, '没有安装 Pi');
+    const guest = opts.route.place === 'vm';
+    const info = guest ? null : this.resolveFn();
+    if (!guest && !info) throw new HttpError(503, '没有安装 Pi');
+    if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (this.login) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     const method = opts.method;
     if (typeof method !== 'string' || !(METHODS as readonly string[]).includes(method)) throw new HttpError(400, '登录方式必须是 oauth、apiKey 或 custom');
@@ -776,6 +840,14 @@ export class PiAccounts implements PiAccountSource {
       const blocked = this.reloginProblem(opts.accountId);
       if (blocked) throw new HttpError(409, blocked);
       target = this.loginTarget(opts.accountId);
+      if (target.dir !== opts.dir || target.place !== opts.route.place) throw new HttpError(409, '账号位置已变化');
+    }
+    const vm = guest ? this.deps.vmLogin : undefined;
+    const registered = opts.vmLogin?.dir;
+    if (guest && (!vm || (method === 'custom' && !vm.fetch))) throw new HttpError(503, '虚拟机登录不可用');
+    if (guest && (!registered || !safeGuestDir(registered) || !verifyStagingMarker(registered, 'pi', opts.flowId).ok
+      || (target ? pathKey(registered) === pathKey(opts.dir) : registered !== opts.dir))) {
+      throw new HttpError(409, '虚拟机登录目录不可用');
     }
 
     let provider: string;
@@ -810,7 +882,7 @@ export class PiAccounts implements PiAccountSource {
     }
 
     let oauthModule: string | null = null;
-    if (method === 'oauth') {
+    if (method === 'oauth' && info) {
       const dir = piAiProvidersDir(info);
       const mod = PI_OAUTH_MODULES[provider]!;
       const file = dir ? path.join(dir, mod.file) : null;
@@ -818,12 +890,12 @@ export class PiAccounts implements PiAccountSource {
       oauthModule = file;
     }
 
-    const loginDir = !target ? opts.dir
+    const loginDir = guest ? registered! : !target ? opts.dir
       : allocateStagingDir({ root: this.rootFn(), family: 'pi', db: this.db, mark: true, prepare: ensurePiAgentDir }).dir;
-    if (!target) ensurePiAgentDir(loginDir);
+    if (!target || guest) ensurePiAgentDir(loginDir);
     const state: LoginJob['state'] = { url: null, userCode: null, prompt: null, progress: null };
     const job: LoginJob = {
-      adapter, state,
+      adapter, state, vm: vm ? { abort: new AbortController() } : undefined,
       method: method as PiLoginMethod,
       provider,
       proc: null,
@@ -838,14 +910,23 @@ export class PiAccounts implements PiAccountSource {
     if (target) {
       const use = acquireAccountUse(this.db, { family: 'pi', id: target.id });
       if (!use) {
-        void discardStagingDir({ dir: loginDir, root: this.rootFn(), family: 'pi', db: () => this.db });
+        if (!guest) void discardStagingDir({ dir: loginDir, root: this.rootFn(), family: 'pi', db: () => this.db });
         throw new HttpError(409, '该账号暂不可用');
       }
       target.use = use;
     }
     this.login = job;
 
+    if (vm && job.vm) {
+      job.closed = this.runVmHelper(job, vm, job.vm, apiKey).catch(e => {
+        job.error = e instanceof EngineFault && e.code === 'VM_CLI_REQUIRED' ? e.message : '虚拟机登录失败';
+      });
+    }
     if (method === 'oauth') {
+      if (job.closed) {
+        void job.closed.then(() => this.finishLogin(job, job.error));
+        return job;
+      }
       try {
         this.launchOauth(job, oauthModule!);
       } catch {
@@ -859,22 +940,36 @@ export class PiAccounts implements PiAccountSource {
       this.waiting(job);
       void (async () => {
         try {
+          if (job.closed) {
+            await job.closed;
+            if (job.error || job.cancelled) return await this.finishLogin(job, job.error);
+          }
           if (method === 'custom') {
             const targetAccount = job.target;
             const existingIds = targetAccount ? readCustomModels(targetAccount.dir)?.models ?? [] : [];
             const existingRange = targetAccount ? readPiCustomRange(targetAccount.dir) : null;
             const explicitIds = models;
-            const injected = this.deps.fetchModels;
+            const injected = vm ? undefined : this.deps.fetchModels;
+            const request: PiFetch | undefined = vm ? (url, init) => vm.fetch(opts.accountId, url, init) : undefined;
+            const signal = job.vm?.abort.signal;
+            // 客体登录即使保留旧范围或手填模型也必须验证新密钥，不得用缓存掩盖出口故障。
+            const pullList = () => fetchPiModelsList(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS, signal, request);
+            const verified = vm ? await pullList().catch(e => { throw fetchHttpError(e); }) : undefined;
+            if (job.cancelled || this.disposed || this.login !== job) return;
             let ids: string[] = [];
             let catalog: PiCatalogModel[] = [];
             let range: PiCustomRange | undefined;
             const hasDeclared = (list: PiCatalogModel[]) => list.some((m) => m.declared !== false);
             const pullInjected = async (): Promise<PiCatalogModel[]> => normalizePiFetchResult(await injected!(baseUrl!, apiKey!));
             const pullCatalog = async (): Promise<PiCatalogModel[]> => {
-              try { return await fetchPiModelsCatalog(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS); } catch { return []; }
+              try { return await fetchPiModelsCatalog(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS, signal, request); }
+              catch (e) {
+                if (vm && e instanceof PiModelsFetchError && (e.kind === 'network' || e.kind === 'auth')) throw fetchHttpError(e);
+                return [];
+              }
             };
             if (explicitIds.length) {
-              // 指定模型范围：不扩展列表；只尝试能力目录，失败不挡登录（注入的旧 fetchModels 仍按原约定不调用）
+              // 指定模型不扩展范围；本机只尝试能力目录，客体已另行验证密钥。
               range = 'specified';
               ids = explicitIds;
               if (!injected) catalog = await pullCatalog();
@@ -901,7 +996,7 @@ export class PiAccounts implements PiAccountSource {
                 }
                 if (!ids.length) ids = existingIds;
               } else {
-                const list = await fetchPiModelsList(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS).catch(() => []);
+                const list = verified ?? await pullList().catch(() => []);
                 ids = list.length ? list : existingIds;
                 if (list.length && !job.cancelled && !this.disposed && this.login === job) {
                   this.loginTarget(targetAccount.id, targetAccount, job);
@@ -916,7 +1011,7 @@ export class PiAccounts implements PiAccountSource {
                 ids = norm.map((m) => m.id);
                 catalog = norm;
               } else {
-                try { ids = await fetchPiModelsList(baseUrl!, apiKey!, MODELS_FETCH_TIMEOUT_MS); }
+                try { ids = verified ?? await pullList(); }
                 catch (e) { throw fetchHttpError(e); }
                 if (this.disposed || job.cancelled || this.login !== job) return;
                 if (targetAccount) this.loginTarget(targetAccount.id, targetAccount, job);
@@ -928,6 +1023,9 @@ export class PiAccounts implements PiAccountSource {
             if (!ids.length) throw new HttpError(400, '接口没有返回模型，请手动填写模型');
             if (this.disposed || job.cancelled || this.login !== job) return;
             if (targetAccount) this.loginTarget(targetAccount.id, targetAccount, job);
+            if (vm && (!safeGuestDir(loginDir) || (targetAccount && !safeGuestDir(targetAccount.dir)))) {
+              throw new HttpError(409, '虚拟机账号目录或凭据文件不安全');
+            }
             const fetchedCap = hasDeclared(catalog);
             preparePiCustomModels({
               dir: loginDir,
@@ -939,7 +1037,7 @@ export class PiAccounts implements PiAccountSource {
               ...(fetchedCap ? { checkedAt: Date.now() } : {}),
             });
           }
-          writePiCredential(loginDir, provider, { type: 'api_key', key: apiKey! });
+          if (!vm) writePiCredential(loginDir, provider, { type: 'api_key', key: apiKey! });
           await this.finishLogin(job, null);
         } catch (e) {
           await this.finishLogin(job, e instanceof HttpError ? e.message : '保存登录失败');
@@ -947,6 +1045,30 @@ export class PiAccounts implements PiAccountSource {
       })();
     }
     return job;
+  }
+
+  private async runVmHelper(job: LoginJob, vm: NonNullable<PiAccountsDeps['vmLogin']>, state: NonNullable<LoginJob['vm']>, key: string | null) {
+    const ctx = job.adapter.ctx;
+    const signal = AbortSignal.any([ctx.signal, state.abort.signal]);
+    const argv = piGuestLoginArgs(job.provider, job.method === 'oauth' ? PI_OAUTH_MODULES[job.provider] : undefined);
+    const proc = await vm.start(ctx.accountId, signal, argv);
+    job.proc = proc.child;
+    const closed = new Promise<void>(resolve => proc.child.once('close', () => resolve()));
+    try {
+      this.listenHelper(job, proc.child);
+      signal.throwIfAborted();
+      if (ctx.vmLogin?.browser === 'vm') {
+        state.page = vm.page({ accountId: ctx.accountId, flowId: ctx.flowId, label: job.label || ctx.accountId, page: () => job.state.url });
+      }
+      if (key) proc.child.stdin!.end(JSON.stringify({ provider: job.provider, apiKey: key }) + '\n');
+      if ((await proc.exited).code !== 0) job.error = '虚拟机登录失败';
+    } catch {
+      this.terminateJobProc(job);
+      await proc.exited.catch(() => closed);
+      job.error = '虚拟机登录失败';
+    } finally {
+      await state.page?.end().catch(() => {});
+    }
   }
 
   private launchOauth(job: LoginJob, modulePath: string): void {
@@ -959,6 +1081,16 @@ export class PiAccounts implements PiAccountSource {
     const proc = (this.deps.spawnHelper ?? defaultSpawnHelper)(['--input-type=module', '-e', PI_LOGIN_HELPER_SOURCE], env);
     job.proc = proc;
     job.closed = new Promise(resolve => proc.once('close', () => resolve()));
+    this.listenHelper(job, proc);
+    proc.on('close', (code) => {
+      // Windows 上 Node 退出时偶发 libuv 断言崩溃（0xC0000409），凭据已写好就按成功处理
+      if ((code === 0 || job.succeeded) && !job.cancelled) void this.finishLogin(job, null);
+      else if (code === 2 || job.cancelled) void this.finishLogin(job, '已取消');
+      else void this.finishLogin(job, job.error || `登录进程异常退出（${code ?? '?'}）`);
+    });
+  }
+
+  private listenHelper(job: LoginJob, proc: ChildProcess): void {
     let buf = '';
     proc.stdout?.setEncoding?.('utf8');
     proc.stdout?.on('data', (d: Buffer | string) => {
@@ -974,12 +1106,6 @@ export class PiAccounts implements PiAccountSource {
     proc.stderr?.on('data', () => { /* 不记录：可能含敏感信息 */ });
     proc.stdin?.on('error', () => {});
     proc.on('error', () => void this.finishLogin(job, '启动登录进程失败'));
-    proc.on('close', (code) => {
-      // Windows 上 Node 退出时偶发 libuv 断言崩溃（0xC0000409），凭据已写好就按成功处理
-      if ((code === 0 || job.succeeded) && !job.cancelled) void this.finishLogin(job, null);
-      else if (code === 2 || job.cancelled) void this.finishLogin(job, '已取消');
-      else void this.finishLogin(job, job.error || `登录进程异常退出（${code ?? '?'}）`);
-    });
   }
 
   private onHelperLine(job: LoginJob, line: string): void {
@@ -1036,7 +1162,7 @@ export class PiAccounts implements PiAccountSource {
 
   private waiting(job: LoginJob): void {
     const { url, userCode, prompt, progress } = job.state;
-    job.adapter.ctx.onWaiting({ authCode: 'none', url, userCode, prompt, progress, method: job.method });
+    job.adapter.ctx.onWaiting({ authCode: 'none', url: job.vm ? (url && job.vm.page?.url) || null : url, userCode, prompt, progress, method: job.method });
   }
 
   /** 回答登录流程的问题 */
@@ -1056,6 +1182,11 @@ export class PiAccounts implements PiAccountSource {
   }
 
   private terminateJobProc(job: LoginJob): void {
+    if (job.vm) {
+      // sandboxSpawn 将取消转为 vm.stop；runVmHelper 仍等 proc.exited。
+      job.vm.abort.abort();
+      return;
+    }
     const proc = job.proc;
     if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
     try {
@@ -1082,6 +1213,8 @@ export class PiAccounts implements PiAccountSource {
   }
 
   private discardLogin(job: LoginJob) {
+    // 客体暂存归门面，换入或回滚完成后由门面清理。
+    if (job.vm) return;
     return discardStagingDir({ dir: job.loginDir, root: this.rootFn(), family: 'pi', db: () => this.db });
   }
 
@@ -1094,6 +1227,9 @@ export class PiAccounts implements PiAccountSource {
     if (error !== null) return fail(error);
     if (this.disposed) return fail('服务已关闭');
 
+    if (job.vm && (!safeGuestDir(job.loginDir) || (job.target && !safeGuestDir(job.target.dir)))) {
+      return fail('虚拟机账号目录或凭据文件不安全');
+    }
     const cred = readPiCredential(job.loginDir, job.provider);
     if (!cred) return fail('登录没有完成（没有拿到凭据）');
     const { identity, email } = piIdentity(job.provider, cred);
@@ -1133,6 +1269,9 @@ export class PiAccounts implements PiAccountSource {
             this.loginTarget(stored.id, stored, job);
             this.deps.resetAccount?.(stored.id);
             this.loginTarget(stored.id, stored, job);
+            if (job.vm && (!safeGuestDir(job.loginDir) || !safeGuestDir(stored.dir))) {
+              throw new HttpError(409, '虚拟机账号目录或凭据文件不安全');
+            }
             await replaceAuthFiles(job.loginDir, stored.dir, names, names, commit);
           } finally {
             if (this.login === job) this.login = null;
@@ -1195,10 +1334,10 @@ export class PiAccounts implements PiAccountSource {
   testAccount(id: string, caller?: AbortSignal): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
-    const vm = !!this.deps.isVmAccount?.(id);
+    const vm = this.isGuest(id);
     const blocked = vm ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) return Promise.reject(new HttpError(409, blocked));
-    const info = this.resolveFn();
+    const info = vm ? null : this.resolveFn();
     if (!info && !vm) return Promise.reject(new HttpError(503, '没有安装 Pi'));
     if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
@@ -1208,7 +1347,7 @@ export class PiAccounts implements PiAccountSource {
 
     const key = { family: 'pi' as const, id };
     const row = this.db.get(key);
-    if (this.disposed || !row || row.dir !== a.dir || this.isLoggingIn(id) || row.provider !== a.provider) {
+    if (this.disposed || !row || row.dir !== a.dir || (row.place === 'vm' && !safeGuestDir(row.dir)) || this.isLoggingIn(id) || row.provider !== a.provider) {
       return Promise.reject(new HttpError(409, '该账号暂不可用'));
     }
     const { generation } = row;
@@ -1276,7 +1415,8 @@ export class PiAccounts implements PiAccountSource {
     if (this.login && !this.login.finishing) {
       const job = this.login;
       job.cancelled = true;
-      if (job.proc) killProc(job.proc);
+      if (job.vm) this.terminateJobProc(job);
+      else if (job.proc) killProc(job.proc);
       void this.finishLogin(job, '服务已关闭');
     }
     this.disposed = true;
