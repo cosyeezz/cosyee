@@ -602,7 +602,7 @@ it('永久删除锁拒绝重复删除；空信箱有待接管交接也不能按�
   const { manager, dual, sessionStore } = fixture(true, true);
   try {
     manager['purging'].add(id);
-    await expect(manager.preparePurge([id])).rejects.toMatchObject({ status: 409, message: '会话正在永久删除' });
+    await expect(manager.preparePurge([id]).then(lock => lock.release())).rejects.toMatchObject({ status: 409, message: '会话正在永久删除' });
     manager['purging'].delete(id);
     manager.coordinator.pendingFlows.set(id, new Set(['handoff']));
     expect(() => manager.forgetSession(id, { ghost: true })).toThrow('会话仍有原生记录');

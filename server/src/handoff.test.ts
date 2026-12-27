@@ -369,7 +369,60 @@ describe('Manager.handoffSession', () => {
   });
 });
 
+function reserveInput(h: ReturnType<typeof makeHarness>) {
+  const { store } = h.host.dual.local;
+  const item = { messageId: MSG, content: [{ type: 'text' as const, text: '旧原件' }], mode: 'queue' as const, at: 1 };
+  store.enqueue(SID, item);
+  expect(store.receipts.reserve(SID, 'attempt', [item])).toBeTruthy();
+}
+
 describe('交接安全点与委派等待', () => {
+  it.each(['进程替换', '活进程待补报'])('交接遇到%s先等待，转人工未决后不发整理', async kind => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    if (kind === '进程替换') h.manager['replacingRunner'].set(SID, wait);
+    else reserveInput(h);
+    try {
+      expect(await h.manager.startHandoff(SID, SAME_ACCOUNT)).toEqual({ ok: true, wrapping: 0 });
+      expect(h.started).toHaveLength(0);
+      if (kind === '进程替换') reserveInput(h);
+      h.stops.set(SID, h.waitingStop({ state: 'stopped', undelivered: MSG }));
+      h.manager['replacingRunner'].delete(SID);
+      release();
+      await vi.waitFor(() => expect(h.manager.handoffs.active.has(SID)).toBe(false));
+      expect(h.started).toHaveLength(0);
+      expect(h.mailbox.messageState(SID, MSG)).toBe('unknown');
+    } finally { h.manager['replacingRunner'].delete(SID); release(); await h.store.idle(); }
+  });
+
+  it('整理换号只投影交接，不再叠加外部换号', async () => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    const seen: string[][] = [];
+    const emit = h.manager.emitAccountSwitch.bind(h.manager);
+    vi.spyOn(h.manager, 'emitAccountSwitch').mockImplementation(event => {
+      if (event.state === 'waiting') seen.push(h.manager.coordinator.occupants(SID).map(String));
+      emit(event);
+    });
+    expect(await h.manager.handoffSession(SID, PREF)).toEqual({ ok: true });
+    expect(seen).toEqual([['handoff']]);
+    expect(h.started).toHaveLength(1);
+    await h.store.idle();
+  });
+
+  it('同目标重复请求沿用首次受理，不重新验证第二次传入的模型', async () => {
+    const h = wrapHarness();
+    const r = h.startSession(SID);
+    const switching = h.manager.switchSessionAccount(SID, 'acc-b');
+    await vi.waitFor(() => expect(r.draining).toBe(true));
+    const result = h.manager.validateAccountSwitch(SID, 'acc-b', { model: 'missing/model' });
+    r.finish();
+    expect(await switching).toMatchObject({ ok: true });
+    expect(result).toEqual({ ok: true });
+    await h.store.idle();
+  });
   it.each((['codex', 'agy', 'pi'] as const).flatMap(engine => (['running', 'idle'] as const).map(status => [engine, status] as const)))(
     '%s 主轮 %s 时按真实委派表等待，后台计数不会挡住准入或收尾', async (engine, status) => {
     const h = wrapHarness();
@@ -1275,6 +1328,33 @@ describe('额度压缩与原账号续跑', () => {
     const compacts = () => h.host.runners.flatMap(r => r.calls).filter(c => c === 'startQuotaCompact').length;
     return { ...h, start, client, stop, running, sent, compacts };
   }
+
+  it.each(['手动', '额度'])('排空期间出现人工未决：%s换号只拦外部请求', async kind => {
+    const h = setup('default');
+    await h.manager.coordinator.recovery.startRecovery();
+    h.manager['cwdOf'].set(SID, dir);
+    const emit = h.manager.emitAccountSwitch.bind(h.manager);
+    const seen: string[][] = [];
+    vi.spyOn(h.manager, 'emitAccountSwitch').mockImplementation(event => {
+      if (event.state === 'waiting' && event.to === 'acc-b') {
+        seen.push(h.manager.coordinator.occupants(SID).map(String));
+        reserveInput(h);
+      }
+      emit(event);
+    });
+    if (kind === '手动') {
+      expect(await h.manager.switchSessionAccount(SID, 'acc-b')).toEqual({ ok: false, code: 409, error: '上次投递尚未确认，暂时无法切换账号' });
+      expect(h.accounts.boundAccount(SID)).toBe('default');
+      expect(seen).toEqual([['switch-account']]);
+    } else {
+      h.start();
+      await h.running();
+      expect(h.accounts.boundAccount(SID)).toBe('acc-b');
+      expect(seen).toEqual([['quota-compact']]);
+    }
+    expect(h.mailbox.messageState(SID, MSG)).toBe('unknown');
+    await h.store.idle();
+  });
 
   it.each([null, 'acc-c'])('直接压缩并按原配置重试，恢复绑定 %s，隔离并发请求和用户消息', async bound => {
     const h = setup(bound);

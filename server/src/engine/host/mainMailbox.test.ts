@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { openObservability } from '../../observability/host.js';
 import { Session } from '../runtime/session.js';
+import { seedBlockedHead } from '../testing/blockedHead.js';
 import { currentStartSignal } from '../runtime/startAttempt.js';
 import { HttpError } from '../../workspaces.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
@@ -1470,6 +1471,87 @@ it('同账号提交即放行 validating 期间受理的消息，无需再发一�
   expect(await switching).toEqual({ ok: true });
   await untilTurn(h, 'idle', second, '同账号提交未唤醒原件');
   expect(f.received()).toEqual(['第一条', '第二条']);
+});
+
+it('重试在入口等换进程，退出后重新检查分支占用，不提前消费停止记录', async () => {
+  const { h, f, start } = setup();
+  await start();
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+  const original = h.stop;
+  let release!: () => void;
+  h.manager['replacingRunner'].set(SID, new Promise<void>(resolve => { release = resolve; }));
+  const task = h.manager.coordinator.retry.now(SID);
+  const settled = vi.fn();
+  void task.then(settled);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(settled).not.toHaveBeenCalled();
+    expect(h.manager['retrying'].has(SID)).toBe(false);
+    h.manager['exclusiveOps'].set(SID, '分支');
+    h.manager['replacingRunner'].delete(SID);
+    release();
+    expect(await task).toEqual({ ok: false, error: '会话正在分支' });
+    expect(h.stop).toEqual(original);
+    expect(f.starts()).toEqual([]);
+  } finally { h.manager['replacingRunner'].delete(SID); h.manager['exclusiveOps'].delete(SID); release(); }
+});
+
+it('手动重试先核对人工未决，已有送达证据则确认原件而非另开轮', async () => {
+  const { h, f, start, box } = setup();
+  await start();
+  h.store.save({ sessionId: SID, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0, createdAt: 1, lastActiveAt: 1,
+    account: { type: 'claude', machine: 'local', accountId: 'a' } });
+  const undelivered = seedBlockedHead(h.store, SID);
+  h.stops.set(SID, { ...dueStop, state: 'stopped', undelivered, cwd: h.cwd });
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('present');
+  expect(await h.manager.coordinator.retry.now(SID)).toEqual({ ok: true });
+  expect(box.hasBlockedDelivery(SID)).toBe(false);
+  expect(f.received()).toEqual([]);
+});
+
+it('恢复回退意图时已有独占操作，不再拉起探测进程', async () => {
+  const { h, start, f } = setup();
+  h.store.save({ sessionId: SID, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0, createdAt: 1, lastActiveAt: 1,
+    account: { type: 'claude', machine: 'local', accountId: 'a' } });
+  h.sessionStore.setConfig(SID, CONFIG);
+  h.store.intent(SID, 'rewind', 'started', {});
+  h.manager['exclusiveOps'].set(SID, '分支');
+  try {
+    await start();
+    expect(h.manager.hasLiveRunner(SID)).toBe(false);
+    expect(h.store.intents('rewind', SID)).toHaveLength(1);
+    expect(f.starts()).toEqual([]);
+  } finally { h.manager['exclusiveOps'].delete(SID); }
+});
+
+it('引擎请求自动压缩时遇到回退，不开启压缩也不挂扣', async () => {
+  const { manager, runner, box, h } = await idleHost();
+  manager['exclusiveOps'].set(SID, '回退');
+  try {
+    runner.requestCompaction('保留重点');
+    expect(h.store.readCompaction(SID)).toBeUndefined();
+    expect(box.holdReasons(SID)).toEqual([]);
+  } finally { manager['exclusiveOps'].delete(SID); }
+});
+
+it('草稿换账号等旧进程退出，已受理原件先挂扣再放行', async () => {
+  const { h, box } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }, { id: 'b', label: 'B', placement: 'host' }] });
+  const m = h.manager;
+  const old = { accountId: 'a', status: 'idle', shutdown: vi.fn(), exited: false, killSync: vi.fn() };
+  vi.spyOn(m, 'refreshContext').mockResolvedValue(null);
+  vi.spyOn(m['profiles'], 'isBound').mockReturnValue(false);
+  vi.spyOn(m['sessions'], 'locate').mockResolvedValue(null);
+  m['runners'].set(SID, old as never);
+  h.store.enqueue(SID, { messageId: key, content: [{ type: 'text', text: '原件' }], mode: 'queue', at: 1 });
+  const task = m.setDraftAccount(SID, h.cwd, 'b');
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(box.holdReasons(SID)).toEqual(['restart']);
+    old.exited = true;
+    await task;
+    expect(box.holdReasons(SID)).toEqual([]);
+    expect(box.messageState(SID, key)).toBe('pending');
+  } finally { old.exited = true; m['runners'].delete(SID); await task; }
 });
 
 it('会话正在切换账号时手动重试报错，不启动引擎也不改停止记录', async () => {
