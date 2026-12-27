@@ -1,3 +1,4 @@
+import { testSessions } from './session/sessionFixture.js';
 import { setTestRunning } from './session/sessionFixture.js';
 import { testSessionStore } from './engine/testing/testDual.js';
 import fs from 'node:fs';
@@ -399,7 +400,7 @@ describe('Manager 错误停止与自动重试', () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const stops = new StopStore(store, { now: opts.now });
-    const sessions = { findCwd: async (id: string) => (id === SID ? dir : null) } as any;
+    const sessions = Object.assign(testSessions(dots), { findCwd: async (id: string) => (id === SID ? dir : null) });
     const m = new Manager({ sessionStore: testSessionStore(),
       dual: fakeMainHost().dual,
       dots,

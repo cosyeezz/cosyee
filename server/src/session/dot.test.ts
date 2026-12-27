@@ -1,7 +1,28 @@
+import { sessionIndicators } from '../state.js';
 import { setTestRunning } from './sessionFixture.js';
 import type { SessionDot, StopInfo } from '@cosyee/shared';
 import { expect, it, vi } from 'vitest';
 import { cwd, directoryFixture, stop } from './directoryFixture.js';
+
+it.each([
+  ['idle', undefined, false, false, false, false, undefined, null, false],
+  ['running', undefined, false, false, false, false, undefined, null, false],
+  ['running', 'starting', false, false, false, false, undefined, 'running', true],
+  ['running', 'running', false, false, true, false, undefined, 'waiting', true],
+  ['waiting-user', 'running', false, true, true, true, 'retry', 'attention', true],
+  ['waiting-user', undefined, false, true, false, true, 'error', 'attention', false],
+  ['waiting-retry', undefined, false, false, false, true, 'retry', 'retry', false],
+  ['compacting', undefined, false, false, false, false, 'retry', 'retry', false],
+  ['compacting', 'running', false, false, false, false, 'retry', 'running', true],
+  ['handing-off', undefined, false, false, true, true, 'error', 'error', false],
+  ['handing-off', 'running', false, false, false, false, undefined, 'running', true],
+  ['idle', undefined, true, false, true, false, undefined, 'waiting', true],
+  ['idle', undefined, false, false, true, true, undefined, 'unread', false],
+] as const)('阶段与执行事实独立：%s / %s / 后台 %s / 待答 %s / 等待 %s',
+  (phase, engine, background, attention, waiting, unread, stop, dot, running) => {
+    expect(sessionIndicators({ phase, engine, background, attention, waiting, unread, stop }))
+      .toStrictEqual({ phase, dot, running });
+  });
 
 type Facts = {
   main?: boolean; awaited?: number; delegates?: number; persistent?: number;

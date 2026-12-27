@@ -1,3 +1,4 @@
+import { testSessions } from './session/sessionFixture.js';
 // 主会话待回应请求（AskUserQuestion / ExitPlanMode）与 pendingNotes 持久化与重启恢复单测：
 // 覆盖 PromptStore 原子写与空删、Runner 落盘同步、P4 shutdown 写 deny 且保留磁盘记录、
 // 重启快照带 stale: true、stale approve / revise / 问答回答三条路径、P5 notes 注入一次、
@@ -156,10 +157,11 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     const m = new Manager({
       dual: host.dual,
       dots,
-      sessions: {
+      sessions: Object.assign(testSessions(dots), {
         findCwd: async () => cwd,
         locate: async () => ({ file: path.join(dir, `${SID1}.jsonl`) }),
-      } as any,
+        locateSync: () => ({ file: path.join(dir, `${SID1}.jsonl`), dir }),
+      }),
       sessionStore,
       accounts: {
         resolve: () => ({ id: 'acc-1', dir: null }),

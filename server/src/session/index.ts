@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import type { Pins } from '../pins.js';
 import type { Trash } from '../trash.js';
 import { SessionActivityService, type SessionActivityDeps } from '../activity.js';
+import type { ServerMsg, PermissionMode, RunStatus, WaitingDetail, StopInfo, HandoffProgress, QueueItem, CompressionProgress, PendingPrompt, DelegateJobInfo } from '@cosyee/shared';
+import { EventNameIndex, stripEventImages } from '../engine/shared/history.js';
 import path from 'node:path';
 import type { CachePoint, PeerOrigin, PinKind, PlanBrief, PriceTable, ReplyMap, TranslationMap,
   SessionPhase, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SubagentCost } from '@cosyee/shared';
@@ -91,6 +93,33 @@ class SessionReader {
   activity(id: string, cwd: string) { return this.stats.get(id, cwd); }
   skillContent(id: string, cwd: string, name: string, historyId: string) {
     return this.stats.skillContent(id, cwd, name, historyId);
+  }
+
+  *snapshot(id: string, source: {
+    status: RunStatus; mode?: PermissionMode; waiting?: WaitingDetail | null;
+    stop: StopInfo | null; handoff: HandoffProgress | null;
+    replay(): { events: unknown[]; status: RunStatus } | undefined;
+    compression(): CompressionProgress | undefined; queue(): QueueItem[];
+    prompts(): PendingPrompt[]; jobs(): DelegateJobInfo[];
+  }, omitImages: boolean): Generator<ServerMsg> {
+    // 按原有顺序惰性生成，先发送状态，再读取可能较大的回放。
+    yield { t: 'status', sessionId: id, status: source.status };
+    if (source.mode) yield { t: 'mode', sessionId: id, permissionMode: source.mode };
+    if (source.waiting) yield { t: 'waiting', sessionId: id, waiting: source.waiting };
+    yield { t: 'stop', sessionId: id, info: source.stop };
+    yield { t: 'handoff', sessionId: id, info: source.handoff };
+    const snap = source.replay();
+    if (snap?.events.length) {
+      const names = new EventNameIndex();
+      const events = snap.events.map(e => {
+        names.observe(e);
+        return stripEventImages(e, names, omitImages);
+      });
+      yield { t: 'replay', sessionId: id, events, status: snap.status };
+    }
+    yield { t: 'queue', sessionId: id, compression: source.compression(), items: source.queue() };
+    yield { t: 'prompts', sessionId: id, items: source.prompts() };
+    yield { t: 'delegates', sessionId: id, jobs: source.jobs() };
   }
 
   locate = (id: string, cwd?: string) => this.deps.transcripts.locate(id, cwd);

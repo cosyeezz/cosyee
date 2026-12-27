@@ -1,3 +1,4 @@
+import { testSessions } from './session/sessionFixture.js';
 import { testSessionStore } from './engine/testing/testDual.js';
 import { seedLegacyQueue } from './engine/testing/legacyQueue.js';
 import { randomUUID } from 'node:crypto';
@@ -133,7 +134,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const m2 = new Manager({
       dual: host.dual,
       dots: dots2,
-      sessions: { findCwd: async () => cwd } as any,
+      sessions: Object.assign(testSessions(dots2), { findCwd: async () => cwd }),
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
@@ -212,7 +213,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const m2 = new Manager({
       dual: host.dual,
       dots: dots2,
-      sessions: { findCwd: async (id: string) => (id === SID2 ? cwd : null) } as any,
+      sessions: Object.assign(testSessions(dots2), { findCwd: async (id: string) => (id === SID2 ? cwd : null) }),
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });

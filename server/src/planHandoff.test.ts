@@ -238,7 +238,9 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       plans: planMem.store,
       sessionStore,
       now: () => now,
-      sessions: { findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }) } as any,
+      sessions: Object.assign(testSessions(dots), {
+        findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }),
+      }),
     } as any);
     m.addClient(client);
     const anyM = m as any;

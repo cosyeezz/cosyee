@@ -1875,34 +1875,19 @@ export class Manager {
     }
 
     const r = this.runners.get(id);
-    const status = r ? r.status : 'idle';
-    this.safeSend(client, { t: 'status', sessionId: id, status });
-    // 模式快照：t:'mode' 只推一次，重连 / 刷新 / 重新打开时靠这条恢复输入框模式标签
-    const mode = r && 'autoTurn' in r && r.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode);
-    if (mode) this.safeSend(client, { t: 'mode', sessionId: id, permissionMode: mode });
-    const waiting = this.waitingOf.get(id) ?? r?.waitingDetail?.() ?? null;
-    if (waiting) this.safeSend(client, { t: 'waiting', sessionId: id, waiting });
-    // 停止记录快照（紧跟 status；没有记录发 null）
-    this.safeSend(client, { t: 'stop', sessionId: id, info: this.stops?.get(id) ?? null });
-    this.safeSend(client, { t: 'handoff', sessionId: id, info: this.activeHandoffs.get(id)?.info ??
-      (this.lostHandoffs.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null) });
-    if (r) {
-      const snap = r.snapshot();
-      if (snap.events.length > 0) {
-        const names = new EventNameIndex();
-        const events = snap.events.map((e) => {
-          names.observe(e);
-          return stripEventImages(e, names, omitImages);
-        });
-        this.safeSend(client, { t: 'replay', sessionId: id, events, status: snap.status });
-      }
-    }
-    // 排队消息快照（紧跟 replay；没有排队也发空数组，前端据此清掉旧状态）
-    this.safeSend(client, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id), items: this.dual.local.mailbox.queue(id) });
-    // 待回应请求快照（同上，空数组也发；含服务重启后从磁盘恢复的 stale 请求）
-    this.safeSend(client, { t: 'prompts', sessionId: id, items: this.mergedPromptItems(id) });
-    // 委派任务快照（同上，空数组也发；有落盘记录时一并恢复展示）
-    this.safeSend(client, { t: 'delegates', sessionId: id, jobs: this.peekJobs(id)?.list() ?? [] });
+    const mailbox = this.dual.opened?.mailbox;
+    const messages = this.sessions.snapshot(id, {
+      status: this.coordinator.engineStatus(id) ?? 'idle',
+      mode: r?.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode),
+      waiting: this.waitingOf.get(id) ?? r?.waitingDetail?.(),
+      stop: this.stops?.get(id) ?? null,
+      handoff: this.activeHandoffs.get(id)?.info ??
+        (this.lostHandoffs.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null),
+      replay: () => r?.snapshot(), compression: () => this.compression.snapshot(id),
+      queue: () => mailbox?.queue(id) ?? [], prompts: () => this.mergedPromptItems(id),
+      jobs: () => this.peekJobs(id)?.list() ?? [],
+    }, omitImages);
+    for (const message of messages) this.safeSend(client, message);
     this.safeSend(client, { t: 'browser_cards', sessionId: id, cards: this.browserCards?.list(id) ?? [] });
     this.safeSend(client, { t: 'vault_cards', sessionId: id, cards: this.vaultCards?.list(id) ?? [] });
     const st = this.settingsCache.get(id);
@@ -1914,11 +1899,10 @@ export class Manager {
     switched?.();
     // V2 subscriptions are observational. Only an explicit send or recovery
     // may start a CLI or move a saved message into the delivery journal.
-    const dual = this.dual;
     // 有停止记录时由它给出重新发送和放弃的选择。
-    const error = dual.local.mailbox.sessionError(id);
+    const error = mailbox?.sessionError(id);
     if (error) this.safeSend(client, { t: 'error', message: error });
-    if (dual.local.mailbox.hasBlockedDelivery(id) && !this.stops?.get(id)?.undelivered) {
+    if (mailbox?.hasBlockedDelivery(id) && !this.stops?.get(id)?.undelivered) {
       this.safeSend(client, { t: 'error', message: '上次投递尚未确认，队列已保留，不会自动重发' });
     }
   }
