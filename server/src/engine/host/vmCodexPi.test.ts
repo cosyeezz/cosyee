@@ -54,6 +54,10 @@ function writePiAuth(dir: string, provider = 'openai') {
   }));
 }
 
+function bindQuotaRunner(acc: CodexAccounts) {
+  acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
+}
+
 function makeTempStore(prefix: string) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const savedHome = process.env.COSYEE_HOME;
@@ -90,6 +94,12 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const acc = new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
       isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readRateLimits, runTest });
     onTestFinished(async () => { acc.dispose(); await cleanup(); });
+    acc.init();
+    acc.list();
+    await acc.waitForProbes();
+    expect(readRateLimits).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
+    bindQuotaRunner(acc);
     expect(acc.activeId()).toBe(key.id);
     expect(acc.activeLoggedIn()).toBe(true);
     expect(acc.list({ probe: false }).list.map(a => a.id)).toEqual(installed ? ['host0001', key.id] : [key.id]);
@@ -154,6 +164,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       setTimer: fn => timers.push(fn), clearTimer: () => {} });
     let acc = create();
     onTestFinished(async () => { acc.dispose(); await cleanup(); });
+    acc.init();
+    bindQuotaRunner(acc);
     const signal = new AbortController().signal;
     expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
     const old = store.accountDb.get(key)?.observation;
@@ -177,6 +189,11 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     acc.init();
     expect(fs.existsSync(left.dir)).toBe(false);
     expect(fs.existsSync(dir)).toBe(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(readRateLimits).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
+    expect(timers).toHaveLength(0);
+    bindQuotaRunner(acc);
     await waitFor(() => timers.length === 1);
     expect(runTest).toHaveBeenCalledOnce();
     expect(runTest.mock.calls[0][0]).not.toHaveProperty('startVm');
