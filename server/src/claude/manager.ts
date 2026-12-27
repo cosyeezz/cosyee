@@ -2,7 +2,8 @@ import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import { EngineFault } from '../engine/contract.js';
 import type { MainBinding } from '../engine/host/localTypes.js';
 import { createCoordinator } from '../session/coordinator/index.js';
-import { resumePhaseOf, type ResumePhase } from '../session/coordinator/recovery.js';
+import { ACCOUNT_UNAVAILABLE, SwitchAccount, type SwitchPorts, type AccountSwitchEvent, type SwitchAccountResult } from '../session/coordinator/switchAccount.js';
+export type { AccountSwitchEvent, SwitchAccountResult } from '../session/coordinator/switchAccount.js';
 import type { DualApplication } from '../engine/host/application.js';
 import type { V2MainEngine } from '../engine/host/mainEngine.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -126,13 +127,11 @@ import { type PersistedPrompt, PromptStore, toPendingPrompt } from './promptStor
 import { TranslationStore } from '../translate/store.js';
 import { buildToolCatalog, staticEngineTools, staticSessionTools } from '../engine/kit/catalog.js';
 import { presentHostTools, presentSessionPolicy } from '../engine/tools/presentation.js';
-import { migrateSession as migrateCodexSession } from '../engine/host/migrateCodex.js';
 import { PiModelManagementError } from '../accounts/pi-status.js';
 import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEngineConfig, type EngineConfigModel } from '../engine/validate.js';
 import type { SessionEngineBinding, SessionStore } from '../session/store.js';
 import { isAcpEngine, mainCaps, type AcpEngineId, type EngineCaps, type EngineModel, type EngineId } from '../engine/types.js';
 import type { ForkIntent } from '../engine/runtime/operations.js';
-import type { RecordData } from '../engine/runtime/store.js';
 import {
   type RunnerStopInfo,
   type RunnerTimings,
@@ -351,20 +350,6 @@ export interface ManagerOptions {
   onHandoffStarted?: (fromAccount: string, pref: HandoffPref) => void;
 }
 
-/** 会话级账号切换状态事件 */
-export interface AccountSwitchEvent {
-  sessionId: string;
-  state: 'waiting' | 'done' | 'failed' | 'cancelled';
-  from?: string | null;
-  to?: string;
-  phase?: string;
-  error?: string;
-  forced?: boolean;
-}
-
-/** 单会话切换账号返回结果 */
-export type SwitchAccountResult = { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 };
-
 interface HandoffOptions {
   record?: boolean;
   background?: boolean;
@@ -415,7 +400,6 @@ export interface PendingAccountSwitch {
 /** 重启自动续接的额外文案提供方：返回要追加到续接消息末尾的段落列表 */
 export type ResumeExtrasProvider = (sessionId: string) => string[];
 
-const ACCOUNT_UNAVAILABLE = '会话账号不可用，请重新选择账号';
 /** 目标引擎或其账号在本机不可用，需要重新选择，不属于信箱传输故障。 */
 class EngineUnavailableError extends Error {}
 
@@ -725,11 +709,6 @@ export class Manager {
   /** 每个会话实时事件的 tool_use id → 工具名（只在发送时裁剪图片，不改 runner 缓冲） */
   private eventNames = new Map<string, EventNameIndex>();
   private settingsCache = new Map<string, AppliedSettings>();
-  /**
-   * 换号加载目标会话期间（从迁移到换号成功前）：引擎回报的配置不写宿主配置、不推给界面。
-   * 成功后由换号按最终值写一次、广播一次；失败退回时丢弃。值为期间暂存的最后一次 settings。
-   */
-  private switchLoading = new Map<string, { applied?: AppliedSettings }>();
   /** 按会话记录已同步到 configs 的引擎配置序号，防止旧结果覆盖新结果 */
   private configRevisions = new Map<string, { createdAt: number; revision: number }>();
   private contextCache = new Map<string, ContextUsage>();
@@ -855,25 +834,54 @@ export class Manager {
   private readonly toolResults?: Pick<ToolResults, 'deleteSession'>;
   private readonly promptCountdown?: () => PromptCountdownSettings;
   private readonly translationStore?: Pick<TranslationStore, 'delete'>;
-  /** 当前进行中的单会话账号切换任务（同一会话串行） */
-  private activeAccountSwitches = new Map<
-    string,
-    {
-      from: string | null;
-      to: string;
-      since: number;
-      stage: 'validating' | 'waiting' | 'switching';
-      cancelled: boolean;
-      forced: boolean;
-      committed: boolean;
-      internal: boolean;
-      promise: Promise<SwitchAccountResult>;
-      /** 换号前的配置 */
-      original?: SessionConfig;
-      /** 换号途中用户改过的配置，失败退回时保留 */
-      picked?: SessionConfig;
-    }
-  >();
+  private readonly switches = new SwitchAccount(this.switchPorts());
+  private readonly activeAccountSwitches = this.switches.active;
+  private readonly switchLoading = this.switches.loading;
+
+  private switchPorts(): SwitchPorts {
+    const host = this;
+    return {
+      get coordinator() { return host.coordinator; },
+      get accounts() { return host.accounts; },
+      get engineLoggedIn() { return host.engineLoggedIn; },
+      get engineAccount() { return host.engineAccount; },
+      get useAccount() { return host.useAccount; },
+      get sessionStore() { return host.sessionStore; },
+      get dual() { return host.dual; },
+      get runners() { return host.runners; },
+      get cwdOf() { return host.cwdOf; },
+      get stops() { return host.stops; },
+      get dots() { return host.dots; },
+      get settingsCache() { return host.settingsCache; },
+      get switchLog() { return host.switchLog; },
+      get sessions() { return host.sessions; },
+      get store() { return host.store; },
+      get shuttingDown() { return host.shuttingDown; },
+      knownBinding: (...params) => this.knownBinding(...params),
+      engineIdOf: (...params) => this.engineIdOf(...params),
+      sessionAccount: (...params) => this.sessionAccount(...params),
+      sessionConfigOf: (...params) => this.sessionConfigOf(...params),
+      validateEngineChoice: (...params) => this.validateEngineChoice(...params),
+      applyModelToSession: (...params) => this.applyModelToSession(...params),
+      alignConfigToAccount: (...params) => this.alignConfigToAccount(...params),
+      now: (...params) => this.now(...params),
+      hasPendingPrompt: (...params) => this.hasPendingPrompt(...params),
+      awaitRunnerExit: (...params) => this.awaitRunnerExit(...params),
+      clearSessionAccountCache: (...params) => this.clearSessionAccountCache(...params),
+      createEngine: (...params) => this.createEngine(...params),
+      isQuotaCompactActive: (...params) => this.isQuotaCompactActive(...params),
+      interruptSession: (...params) => this.interruptSession(...params),
+      handoffSession: (...params) => this.handoffSession(...params),
+      finishSwitchIntent: (...params) => this.finishSwitchIntent(...params),
+      emitAccountSwitch: (...params) => this.emitAccountSwitch(...params),
+      emit: (...params) => this.emit(...params),
+      broadcast: (...params) => this.broadcast(...params),
+      changed: (...params) => this.changed(...params),
+      copyAgyConversation,
+      quotaCancelled: id => !!this.quotaCompacts.get(id)?.cancelled,
+      wakeHandoff: id => this.activeHandoffs.get(id)?.wake?.(),
+    };
+  }
   private shuttingDown = false;
   /** permissions.deny 下发串行链：防止并发调用导致 apply_flag_settings 与 contextCache 乱序覆盖 */
   private denyChain: Promise<void> = Promise.resolve();
@@ -1557,7 +1565,7 @@ export class Manager {
           this.requireId(msg.sessionId);
           this.checkConfiguration(msg.sessionId);
           this.validateSessionConfig(msg.sessionId, msg.config, true);
-          this.notePicked(msg.sessionId, msg.config);
+          this.switches.notePicked(msg.sessionId, msg.config);
           this.sessionStore.setConfig(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
           const current = this.runners.get(msg.sessionId);
           current?.setConfig(msg.config);
@@ -2754,7 +2762,7 @@ export class Manager {
     if (own) this.unstarted.get(id)?.add(messageId);
     else this.unstarted.delete(id);
     if (!quota && !handoff) {
-      this.notePicked(id, config);
+      this.switches.notePicked(id, config);
       this.sessionStore.setConfig(id, config);
       if (!opts.preserveBinding) this.bindDeliveryAccount(id, engine, accountId);
     }
@@ -7308,20 +7316,6 @@ export class Manager {
     return next;
   }
 
-  /** 换号途中记下用户改的配置，须在写入 configs 前调用。模型和强度只认用户改过的，换号写入的目标值不算 */
-  private notePicked(id: string, config: SessionConfig): void {
-    const entry = this.activeAccountSwitches.get(id);
-    if (!entry) return;
-    const shown = this.sessionStore.configOf(id);
-    const kept = entry.picked ?? entry.original ?? config;
-    entry.picked = {
-      ...config,
-      model: config.model === shown?.model ? kept.model : config.model,
-      effort: config.effort === shown?.effort ? kept.effort : config.effort,
-    };
-  }
-
-  /** 新引擎会话配置确认后写回持久化配置并广播；按 revision 单调保护，不触发二次下发，被拒字段不写回 */
   syncEngineConfigured(info: EngineSessionInfo, result?: ConfigureResult): void {
     const id = info.sessionId;
     // 换号加载期间不写宿主配置、不广播：强杀时宿主配置不能停在目标值，失败时界面不能闪现新模型；也不记 revision，退回后原会话回执照常生效
@@ -7366,494 +7360,24 @@ export class Manager {
     return this.alignConfigToAccount(id, res.id, { base: config, dir: res.dir }) ?? config;
   }
 
-  /**
-   * 换号请求的同步校验（路由在返回 202 之前先调，错误才能以 400 回给调用方）：
-   * 目标账号可用；给了 model 时它在目标账号可用（该账号不支持模型 X）；
-   * run:true 只在会话有停止记录（额度停止 / 报错停下）且没在执行时允许。
-   */
-  validateAccountSwitch(
-    id: string,
-    target: string,
-    opts: { model?: string; effort?: Effort; run?: boolean } = {},
-  ): SwitchAccountResult {
-    const decision = this.coordinator.admit(id, 'switch-account', { sameTarget: this.activeAccountSwitches.get(id)?.to === target, run: opts.run });
-    if (decision.action === 'reject') return { ok: false, error: decision.error, code: decision.error === '会话正在执行中，无法直接执行' ? 400 : 409 };
-    return decision.action === 'join' ? { ok: true } : this.checkAccountSwitch(id, target, opts);
+  validateAccountSwitch(...params: Parameters<SwitchAccount['validateAccountSwitch']>) {
+    return this.switches.validateAccountSwitch(...params);
   }
 
-  private checkAccountSwitch(id: string, target: string, opts: { model?: string; effort?: Effort; run?: boolean }): SwitchAccountResult {
-    const engine = this.engineIdOf(id);
-    const current = this.sessionConfigOf(id);
-    const valid = this.validateEngineChoice(engine, target, opts.model, id, opts.effort, current?.model ?? undefined);
-    if (!valid.ok) return valid;
-    if (opts.run === true) {
-      const stop = this.stops?.get(id);
-      if (!stop || stop.state === 'retrying') return { ok: false, error: '会话没有可重试的停止记录，无法直接执行', code: 400 };
-    }
-    return { ok: true };
+  switchSessionAccount(id: string, target: string, opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort } = {}) {
+    return this.switches.start(id, target, opts);
   }
 
-  /**
-   * 单会话换绑账号：
-   * 校验目标账号与会话 → 通知 waiting → drainSession 安全点排空 → 再次校验 → awaitRunnerExit →
-   * 绑定到目标账号 → 记录切换事件 → cancelSessionDrain(release:false) → 对齐 / 应用模型 → resumeSession → 通知 done。
-   * 同一会话串行：同 target 返回进行中的 Promise；不同 target 返回 409。
-   * model / effort：给了就显式写入会话配置（须在目标账号可用），没给按 alignConfigToAccount 对齐；
-   * run：只有 true 才在换完后对停止记录里的原消息立即重试，空闲且没给 run 只改绑定、不执行。
-   */
-  switchSessionAccount(
-    id: string,
-    target: string,
-    opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort } = {},
-  ): Promise<SwitchAccountResult> {
-    return this.performAccountSwitch(id, target, opts);
+  startBackgroundSwitch(id: string, target: string, opts: Parameters<SwitchAccount['start']>[2]) {
+    return this.switches.start(id, target, opts, undefined, true, false, true);
   }
 
-  private performAccountSwitch(
-    id: string,
-    target: string,
-    opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort },
-    quota?: QuotaCompactSnapshot,
-    loadSession = true,
-    organizing = false,
-  ): Promise<SwitchAccountResult> {
-    if (!quota && !organizing) {
-      const valid = this.validateAccountSwitch(id, target, opts);
-      if (!valid.ok) return Promise.resolve(valid);
-    }
-    const existing = this.activeAccountSwitches.get(id);
-    if (existing) {
-      if (existing.to === target) {
-        if (opts.force) {
-          existing.forced = true;
-          void this.coordinator.drainSession(id, { force: true, reason: 'account' });
-        }
-        return existing.promise;
-      }
-      return Promise.resolve({ ok: false, error: '该会话正在切换账号', code: 409 });
-    }
-
-    const validate = (): SwitchAccountResult => {
-      if (!quota) return this.checkAccountSwitch(id, target, opts);
-      const engine = this.engineIdOf(id);
-      if (engine !== 'claude' && this.engineLoggedIn && !this.engineLoggedIn(engine, target)) {
-        return { ok: false, error: '账号已停用或未登录', code: 400 };
-      }
-      const current = this.sessionConfigOf(id);
-      return this.validateEngineChoice(engine, target, opts.model, id, opts.effort, current?.model ?? undefined);
-    };
-    if (!this.useAccount) {
-      const valid = validate();
-      if (!valid.ok) return Promise.resolve(valid);
-    }
-    const binding = this.knownBinding(id);
-    const native = binding && binding.engine !== 'claude' ? binding : undefined;
-    const engine = native?.engine ?? 'claude';
-    const family = familyForBackend(engine);
-    const prevBound = native ? native.accountId : this.accounts?.boundAccount?.(id) ?? null;
-    const from = quota ? (quota.phase === 'switching-out' ? quota.originalAccount : quota.target.account)
-      : this.runners.get(id)?.accountId ?? prevBound ?? this.sessionAccount(id)?.id;
-    if (!from) return Promise.resolve({ ok: false, error: '原账号不可用', code: 410 });
-    const saved = this.sessionStore.configOf(id);
-    const previous = native ? saved ?? this.runners.get(id)?.config ?? quota?.originalConfig : undefined;
-    const bind = () => {
-      if (native) this.sessionStore.bind(id, { ...this.knownBinding(id)!, accountId: target });
-      else this.sessionStore.bind(id, { engine: 'claude', accountId: target });
-    };
-    const applyConfig = (): void => {
-      // 反向切换由 restoreQuotaCompact 完整写回，避免夹取强度、重复广播。
-      if (quota?.phase === 'switching-back') return;
-      if (native) {
-        if (previous) this.applyModelToSession(id, target, opts.model ?? previous.model, opts.effort);
-        return;
-      }
-      // 模型配置跟着账号走：给了 model 就显式应用，否则旧账号专属的模型别名在新账号不存在时对齐
-      if (opts.model !== undefined) this.applyModelToSession(id, target, opts.model, opts.effort);
-      else this.alignConfigToAccount(id, target);
-    };
-    const runStop = opts.run ? this.stops?.get(id) : null;
-    const maybeRun = (): void => {
-      if (runStop && runStop.state !== 'retrying') void this.coordinator.retry.execute(id, runStop).catch(() => {});
-    };
-
-    let resolvePromise!: (res: SwitchAccountResult) => void;
-    const promise = new Promise<SwitchAccountResult>((resolve) => {
-      resolvePromise = resolve;
-    });
-    const entry = {
-      from,
-      to: target,
-      since: this.now(),
-      stage: 'validating' as 'validating' | 'waiting' | 'switching',
-      cancelled: false,
-      forced: opts.force === true,
-      committed: false,
-      internal: !!quota || organizing,
-      promise,
-      original: previous ?? saved ?? undefined,
-      picked: undefined as SessionConfig | undefined,
-    };
-    this.activeAccountSwitches.set(id, entry);
-    this.coordinator.syncFlowHolds(id);
-
-    const run = async (): Promise<SwitchAccountResult> => {
-      let drainStarted = false;
-      let bindWritten = false;
-      let runtimeMoved = false;
-      /** 换号前的会话记录，失败时按它还原模型和强度 */
-      let recorded: RecordData | undefined;
-      let restored = false;
-      let sourceUse: AccountUseLease | null = null;
-      let targetUse: AccountUseLease | null = null;
-      let rebindOnly = false;
-      let canHandoff = false;
-      let failure = '账号不可用或会话迁移失败';
-      const acquire = (account: string) => (family && this.useAccount?.({ family, id: account })) || null;
-      const checkUse = () => {
-        if (this.shuttingDown || entry.cancelled) throw new Error('已取消切换');
-        if (!this.useAccount) return;
-        const latest = this.knownBinding(id);
-        const bound = native ? latest?.accountId : this.accounts?.boundAccount?.(id);
-        if ((latest?.engine ?? 'claude') !== engine ||
-            (native && latest?.nativeId !== native.nativeId) ||
-            ((native || this.accounts?.boundAccount) && bound !== (bindWritten ? target : prevBound))) {
-          throw new Error(ACCOUNT_UNAVAILABLE);
-        }
-        for (const account of sourceUse ? [from, target] : [target]) {
-          const probe = acquire(account);
-          if (!probe) throw new Error(ACCOUNT_UNAVAILABLE);
-          probe.release();
-        }
-        if (engine !== 'claude' && this.engineAccount?.(engine, target)?.id !== target) throw new Error(ACCOUNT_UNAVAILABLE);
-      };
-
-      try {
-        if (this.useAccount) {
-          if (prevBound && prevBound !== from) return { ok: false, error: ACCOUNT_UNAVAILABLE, code: 409 };
-          targetUse = acquire(target);
-          if (!targetUse) return { ok: false, error: ACCOUNT_UNAVAILABLE, code: 409 };
-          if (from !== target) {
-            sourceUse = acquire(from);
-            // 仅用户显式改绑可跳过已失效来源。不得迁移旧目录、交接或恢复旧进程。
-            rebindOnly = !sourceUse;
-            const automatic = opts.run && this.stops?.get(id)?.onReset === 'switch';
-            if (rebindOnly && (quota || automatic || prevBound !== from)) return { ok: false, error: ACCOUNT_UNAVAILABLE, code: 409 };
-          }
-          const valid = validate();
-          if (!valid.ok) return valid;
-        }
-        let cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
-        if (!cwd && this.sessions?.findCwd) {
-          try {
-            cwd = (await this.sessions.findCwd(id)) ?? undefined;
-          } catch { /* ignore */ }
-        }
-        if (!cwd && !this.runners.has(id)) {
-          return { ok: false, error: '会话不存在', code: 404 };
-        }
-        if (cwd) this.cwdOf.set(id, cwd);
-
-        if (entry.cancelled) {
-          return { ok: false, error: '已取消切换', code: 409 };
-        }
-
-        // 与当前实际账号相同：只改绑定 / 配置，不排空
-        checkUse();
-        if (from === target) {
-          const valid = validate();
-          if (!valid.ok) return valid;
-          bind();
-          bindWritten = true;
-          checkUse();
-          applyConfig();
-          this.changed(id, cwd);
-          entry.committed = true;
-          this.coordinator.syncFlowHolds(id, false);
-          maybeRun();
-          return { ok: true };
-        }
-
-        entry.stage = 'waiting';
-        const initialPhase = this.runners.get(id)?.phase ?? undefined;
-        this.emitAccountSwitch({
-          sessionId: id,
-          state: 'waiting',
-          from,
-          to: target,
-          ...(initialPhase ? { phase: initialPhase } : {}),
-        });
-
-        const journal = this.dual.local.store;
-        if (journal.get(id)) journal.intent(id, 'switch', 'drain', { from, target, model: opts.model, effort: opts.effort, quota });
-        drainStarted = true;
-        const outcome = await this.coordinator.drainSession(id, { reason: 'account', force: opts.force || entry.forced });
-
-        if (outcome === 'cancelled' || entry.cancelled || this.shuttingDown) {
-          this.coordinator.cancelSessionDrain(id, { release: false });
-          return { ok: false, error: '已取消切换', code: 409 };
-        }
-
-        checkUse();
-        const uncertain = !quota && this.coordinator.occupants(id).includes('unknown');
-        const recheck = uncertain ? { ok: false, code: 409 as const, error: '上次投递尚未确认，暂时无法切换账号' }
-          : native || quota ? validate() : this.accounts!.validateTarget?.(target);
-        if (recheck && !recheck.ok) {
-          const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;
-          this.coordinator.cancelSessionDrain(id, { release: !quota && !rebindOnly });
-          drainStarted = false;
-          this.emitAccountSwitch({
-            sessionId: id,
-            state: 'failed',
-            from,
-            to: target,
-            error: recheck.error,
-          });
-          return { ok: false, error: recheck.error, code };
-        }
-
-        entry.stage = 'switching';
-        const prevPhase =
-          (outcome === 'forced' ? this.dots.getInflight(id)?.phase : null) ??
-          this.runners.get(id)?.phase ??
-          this.dots.getInflight(id)?.phase ??
-          null;
-        const hasPrompt = outcome === 'waiting-user' || this.hasPendingPrompt(id);
-
-        await this.awaitRunnerExit(id);
-        checkUse();
-        if (!validate().ok) throw new Error(ACCOUNT_UNAVAILABLE);
-        this.clearSessionAccountCache(id);
-
-        const latest = this.knownBinding(id);
-        if (native && !rebindOnly && (!previous || !latest?.nativeId)) throw new Error('缺少原生会话或配置');
-        this.switchLoading.set(id, {});
-        const dual = this.dual;
-        if (dual.local.store.get(id)) {
-          if (rebindOnly) throw new Error(ACCOUNT_UNAVAILABLE);
-          journal.intent(id, 'switch', 'migrate', { from, target, model: opts.model, effort: opts.effort, quota });
-          recorded = dual.local.store.get(id);
-          await dual.switchAccount(id, from, target);
-          runtimeMoved = true;
-          checkUse();
-        } else if (!rebindOnly && latest?.engine === 'codex' && latest.nativeId) {
-          const copied = await migrateCodexSession({ sessionId: latest.nativeId, cwd: cwd ?? '', fromAccountId: from, toAccountId: target });
-          if (!copied.ok) {
-            // 迁移器只有文本原因，只识别确定的缺失记录，不透传任何原文。
-            if (copied.reason === `源账号 ${from} 中找不到 Codex rollout 文件 (${latest.nativeId})`) {
-              failure = '未找到 Codex 会话记录';
-            }
-            throw new Error(failure);
-          }
-        }
-        if (!rebindOnly && latest?.engine === 'agy' && latest.nativeId) {
-          const src = this.engineAccount?.('agy', from)?.dir;
-          const dst = this.engineAccount?.('agy', target)?.dir;
-          if (!src || !dst) throw new Error('账号目录不可用');
-          checkUse();
-          canHandoff = true;
-          try {
-            copyAgyConversation(src, dst, latest.nativeId);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') failure = '复制 Agy 会话记录所需的文件或目录不存在';
-            throw new Error(failure);
-          }
-        }
-        checkUse();
-        if (!validate().ok) throw new Error(ACCOUNT_UNAVAILABLE);
-        bind();
-        bindWritten = true;
-        checkUse();
-        if (!rebindOnly && native && previous && cwd && latest?.nativeId && loadSession && (!quota || !this.quotaCompacts.get(id)?.cancelled)) {
-          const next = this.createEngine(id, cwd, false, { ...previous, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort }, true);
-          this.runners.set(id, next);
-          await next.loadSession?.({ allowDuringDrain: true });
-          checkUse();
-          // Agy 拒绝 set_model 时仍能加载会话，但 config 会保留实际模型。
-          if (quota && native.engine === 'agy' && next.config.model !== opts.model) {
-            failure = 'Agy 未能切换到所选模型';
-            throw new Error(failure);
-          }
-        }
-
-        const forced = Boolean(opts.force || entry.forced || outcome === 'forced');
-        try {
-          this.switchLog?.append({
-            sessionId: id,
-            at: this.now(),
-            from,
-            to: target,
-            forced,
-          });
-        } catch { /* ignore */ }
-
-        this.coordinator.cancelSessionDrain(id, { release: false });
-        drainStarted = false;
-
-        // 换号成功：结束加载期，按最终值写一次宿主配置、广播一次
-        const heldSettings = this.switchLoading.get(id)?.applied;
-        this.switchLoading.delete(id);
-        if (heldSettings) {
-          this.settingsCache.set(id, { ...this.settingsCache.get(id), ...heldSettings });
-          this.emit(id, { t: 'settings', sessionId: id, applied: heldSettings });
-        }
-        applyConfig();
-        if (runtimeMoved) {
-          await this.store?.idle();
-          checkUse();
-          journal.finishIntent(id, 'switch');
-        }
-
-        // 仍以 entry 串行化换号，但中断续跑预留前必须解除本次 switch。
-        entry.committed = true;
-        this.coordinator.syncFlowHolds(id, false);
-        const phase: ResumePhase = hasPrompt ? 'waiting-user' : resumePhaseOf(outcome, prevPhase);
-        if (!quota) await this.coordinator.recovery.resumeSession(id, phase, 'account', cwd ? { cwd } : undefined);
-        checkUse();
-        if (!quota && phase === 'deliver-only') dual.local.mailbox.wakeHead(id);
-
-        this.emitAccountSwitch({
-          sessionId: id,
-          state: 'done',
-          from,
-          to: target,
-          forced,
-        });
-        // 账号变了：侧栏摘要里的 account / 配置要刷新（不依赖 HTTP 路由的同步 / 异步分支）
-        this.changed(id, cwd);
-        // 只有显式 run:true 才对停止记录里的原消息立即重试（空闲且没给 run 只改绑定）
-        if (outcome === 'idle' && !hasPrompt) maybeRun();
-        return { ok: true };
-      } catch {
-        entry.committed = false;
-        this.coordinator.syncFlowHolds(id);
-        if (runtimeMoved) {
-          try {
-            await this.awaitRunnerExit(id);
-            this.dual.local.store.intent(id, 'switch', 'rollback', { from: target, target: from, model: previous?.model, effort: previous?.effort });
-            await this.dual.switchAccount(id, target, from, recorded);
-            restored = true;
-          } catch {
-            // 回滚也可能发生在排空已取消之后，重新持有直到核对绑定。
-            this.coordinator.retainSwitch(id);
-            failure = '账号切换未能安全还原，已暂停会话，请核对绑定';
-            this.emitAccountSwitch({ sessionId: id, state: 'failed', from, to: target, error: failure });
-            return { ok: false, error: failure, code: 409 };
-          }
-        }
-        if (bindWritten) {
-          try {
-            if (native) {
-              await this.awaitRunnerExit(id);
-              this.sessionStore.bind(id, { ...this.knownBinding(id)!, accountId: from });
-              bindWritten = false;
-            } else if (prevBound) this.sessionStore.bind(id, { engine: 'claude', accountId: prevBound });
-            else this.sessionStore.unbind(id, 'account');
-            const { original, picked } = entry;
-            let kept = picked ?? original;
-            if (original && picked && (picked.model !== original.model || picked.effort !== original.effort)) {
-              // 途中按目标账号的模型列表选的，原账号未必支持
-              const valid = this.validateEngineChoice(engine, from, picked.model, id, picked.effort);
-              if (!valid.ok) {
-                kept = { ...picked, model: original.model, effort: original.effort };
-                this.emit(id, { t: 'error', message: valid.error });
-              }
-            }
-            const current = this.sessionStore.configOf(id);
-            if (kept && (current?.model !== kept.model || current.effort !== kept.effort)) {
-              this.sessionStore.setConfig(id, kept);
-              // 目标账号上的新值可能已经推给界面
-              this.broadcast({ t: 'session.config', sessionId: id, config: kept, account: from });
-            }
-          } catch {
-            restored = false;
-            this.coordinator.retainSwitch(id);
-            failure = '账号切换未能安全还原，已暂停会话，请核对绑定';
-            this.emitAccountSwitch({ sessionId: id, state: 'failed', from, to: target, error: failure });
-            return { ok: false, error: failure, code: 409 };
-          }
-        }
-        // 退回已完成：结束加载期，之后的交接兜底按正常路径同步配置
-        this.switchLoading.delete(id);
-        if (drainStarted) {
-          this.coordinator.cancelSessionDrain(id, { release: !quota && !rebindOnly });
-        }
-        if (!quota && canHandoff && native?.engine === 'agy' && previous && drainStarted && entry.stage === 'switching') {
-          try {
-            checkUse();
-            if (!validate().ok) throw new Error(ACCOUNT_UNAVAILABLE);
-          } catch {
-            return { ok: false, error: ACCOUNT_UNAVAILABLE, code: 409 };
-          }
-          this.emitAccountSwitch({ sessionId: id, state: 'failed', from, to: target, error: '迁移失败，改用交接' });
-          this.activeAccountSwitches.delete(id);
-          this.activeHandoffs.get(id)?.wake?.();
-          const { model, effort } = this.sessionStore.configOf(id) ?? previous;
-          const organize = { account: from, model, effort };
-          try {
-            const result = await this.handoffSession(id, { organize, target: { account: target, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort } }, { record: false });
-            if (result.ok) return result;
-          } catch { /* 不回显后端异常 */ }
-          finally { this.coordinator.syncFlowHolds(id); }
-          return { ok: false, error: '会话交接失败', code: 409 };
-        }
-        this.emitAccountSwitch({
-          sessionId: id,
-          state: 'failed',
-          from,
-          to: target,
-          error: failure,
-        });
-        return { ok: false, error: failure, code: 409 };
-      } finally {
-        // 失败退回：暂存的目标值丢弃，不写不广播
-        this.switchLoading.delete(id);
-        sourceUse?.release();
-        targetUse?.release();
-        if (restored || drainStarted && !bindWritten && !runtimeMoved) this.finishSwitchIntent(id, from);
-        if (this.activeAccountSwitches.get(id) === entry) {
-          this.activeAccountSwitches.delete(id);
-          this.coordinator.syncFlowHolds(id, !quota);
-          this.activeHandoffs.get(id)?.wake?.();
-          if (this.coordinator.recovery.externalRecovery.has(id) || this.coordinator.recovery.answeredPrompts.has(id)) this.coordinator.recovery.releaseRecovery(id);
-        }
-      }
-    };
-
-    void run().then(resolvePromise, error => resolvePromise({ ok: false, error: String(error), code: 409 }));
-    return promise;
+  private performAccountSwitch(...params: Parameters<SwitchAccount['start']>) {
+    return this.switches.start(...params);
   }
 
-  /** 取消等待阶段的单会话账号切换，放行暂存消息到原账号 */
-  cancelSessionSwitch(id: string): boolean {
-    if (this.isQuotaCompactActive(id)) return this.interruptSession(id);
-    const entry = this.activeAccountSwitches.get(id);
-    if (!entry || entry.cancelled || entry.stage === 'switching') return false;
-    entry.cancelled = true;
-    this.coordinator.cancelSessionDrain(id, { release: true });
-    this.emitAccountSwitch({
-      sessionId: id,
-      state: 'cancelled',
-      from: entry.from,
-      to: entry.to,
-    });
-    return true;
-  }
-
-  /** 强制立即中断正在等待安全点的单会话切换（对全局切换等待中的会话也生效） */
-  forceSessionSwitch(id: string): boolean {
-    if (this.isQuotaCompactActive(id)) return false;
-    const entry = this.activeAccountSwitches.get(id);
-    if (entry && !entry.cancelled) {
-      entry.forced = true;
-      void this.coordinator.drainSession(id, { force: true, reason: 'account' });
-      return true;
-    }
-    if (this.coordinator.switching(id)) {
-      void this.coordinator.drainSession(id, { force: true, reason: 'account' });
-      return true;
-    }
-    return false;
-  }
+  cancelSessionSwitch(id: string) { return this.switches.cancelSessionSwitch(id); }
+  forceSessionSwitch(id: string) { return this.switches.forceSessionSwitch(id); }
 
   /**
    * 切换账号：结束所有进程，清掉与账号有关的缓存（设置、上下文、skill 列表…）。

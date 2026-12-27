@@ -626,6 +626,28 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
     return { srv, post, manager, accounts, cfgMap, retrySpy, recv, setStop };
   }
 
+  it.each(['异常', '返回失败'])('HTTP 202 后排空前%s：只发布一次 failed', async mode => {
+    const t = await setup();
+    try {
+      const notify = vi.spyOn(t.manager, 'emitAccountSwitch');
+      const accounts = t.manager['accounts']!;
+      const check = accounts.validateTarget!.bind(accounts);
+      let checks = 0;
+      accounts.validateTarget = id => {
+        if (id !== 'acca' || ++checks === 1) return check(id);
+        if (mode === '异常') throw new Error('内部异常不可外传');
+        return { ok: false, code: 410, error: '账号不可用' };
+      };
+      const response = await t.post({ account: 'acca' });
+      expect(response.status).toBe(202);
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+      expect(notify).toHaveBeenCalledWith(expect.objectContaining({ state: 'failed', sessionId: sid, to: 'acca',
+        error: mode === '异常' ? '账号不可用或会话迁移失败' : '账号不可用' }));
+      expect(t.manager.coordinator.drainSession).not.toHaveBeenCalled();
+      expect(t.manager.pendingAccountSwitch(sid)).toBeNull();
+    } finally { await t.srv.close(); }
+  });
+
   it('model 在目标账号不可用返回 400 且文案含「该账号不支持模型」，绑定不变', async () => {
     const t = await setup();
     try {

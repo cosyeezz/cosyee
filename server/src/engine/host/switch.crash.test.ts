@@ -1,5 +1,5 @@
 // 换号：断电后绑定以引擎会话行为准，被打断的回合续跑一次，排队消息不丢、不重、不乱序。
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HandoffPref } from '@cosyee/shared';
 import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
 
@@ -146,6 +146,32 @@ it('暂扣还没执行会话就关闭，换号成功：续跑一次，排队消�
   querying(h);
   expect(await swap(h)).toEqual({ ok: true });
   await settled(h, B);
+});
+
+it.each(['取消', '强制'])('等待工具时重复换号再%s：同一个结果且只有一个终态', async mode => {
+  const h = await busy('TOOL 进行中');
+  await until(() => h.manager['runners'].get(SID)?.phaseToolUseId);
+  const events = vi.spyOn(h.manager, 'emitAccountSwitch');
+  const start = performance.now();
+  const first = swap(h, B, false);
+  expect(events.mock.calls[0]?.[0].state).toBe('waiting');
+  expect(performance.now() - start).toBeLessThan(100);
+  const second = swap(h, B, false);
+  expect(second).toBe(first);
+  if (mode === '取消') expect(h.manager.cancelSessionSwitch(SID)).toBe(true);
+  else expect(h.manager.forceSessionSwitch(SID)).toBe(true);
+  expect(await first).toMatchObject({ ok: mode === '强制' });
+  expect(events.mock.calls.map(([e]) => e.state)).toEqual(['waiting', mode === '取消' ? 'cancelled' : 'done']);
+  f.release();
+});
+
+it('排空前未取得账号租约，只发一次失败', async () => {
+  const h = await hello();
+  const events = vi.spyOn(h.manager, 'emitAccountSwitch');
+  Object.assign(h.manager, { useAccount: () => null });
+  expect(await swap(h)).toMatchObject({ ok: false, code: 409 });
+  expect(events.mock.calls.map(([e]) => e.state)).toEqual(['failed']);
+  expect(h.manager.pendingAccountSwitch(SID)).toBeNull();
 });
 
 it('有工具在执行：等工具做完才停，换完续跑', async () => {

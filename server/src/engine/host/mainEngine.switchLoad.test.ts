@@ -951,6 +951,27 @@ describe('换号加载 - 公共场景', () => {
     expect(spawnsAfter).toBe(spawnsBefore);
   }, 30_000);
 
+  it('Agy 回滚后交接兜底前账号失效：仅一次 failed，不发起交接', async () => {
+    const h = createSwitchHarness('agy');
+    await seedSession(h);
+    h.setBehavior({ b: { mode: 'failLoad' } });
+    const account = h.manager['engineAccount']!;
+    const migrate = h.dual.switchAccount.bind(h.dual);
+    let restored = false;
+    vi.spyOn(h.dual, 'switchAccount').mockImplementation(async (...params) => {
+      const result = await migrate(...params);
+      if (params[2] === 'a') restored = true;
+      return result;
+    });
+    vi.spyOn(h.manager, 'handoffSession');
+    vi.spyOn(h.manager as unknown as { engineAccount: typeof account }, 'engineAccount').mockImplementation((engine, target) =>
+      restored && target === 'b' ? null : account(engine, target));
+    expect(await h.switchAccount('b')).toMatchObject({ ok: false, code: 409 });
+    expect(restored).toBe(true);
+    expect(h.switchEvents.map(e => e.state)).toEqual(['waiting', 'failed']);
+    expect(h.manager.handoffSession).not.toHaveBeenCalled();
+  }, 30_000);
+
   it('S10: Agy 手动换号加载失败时触发交接兜底，行为与 main 一致', async () => {
     const h = createSwitchHarness('agy');
     await seedSession(h);

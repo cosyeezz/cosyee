@@ -3280,7 +3280,7 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 200, { ok: true });
       }
 
-      void deps.manager.switchSessionAccount(id, body.account, switchOpts).catch(() => {});
+      void deps.manager.startBackgroundSwitch(id, body.account, switchOpts);
       return sendJson(res, 202, { ok: true, pending: true });
     }
 
