@@ -67,6 +67,8 @@ export interface CheckinServiceDeps {
   listAccounts: () => CheckinAccountSource[];
   /** 不能从本机替这个账号联网的原因；没给就不限制。有原因时不查询也不签到 */
   hostBlocked?(id: string): string | undefined;
+  /** 按 ID 复核请求发起时的位置，避免重新枚举全部账号。 */
+  placeOf?(id: string): CheckinAccountSource['place'] | null;
   vmRunning?(): boolean;
   vmFetch?(id: string, url: string, init?: RequestInit): Promise<Response>;
   onVmChange?(cb: () => void): (() => void) | undefined;

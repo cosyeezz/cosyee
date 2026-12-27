@@ -892,8 +892,9 @@ export class CodeBuddyAccounts {
     if (!use) return false;
     let closed: Promise<void> | undefined;
     const result = (async () => {
-      const res = guest ? await this.probeGuest(id, signal) : await this.probeDir(dir, signal, (done) => { closed = done; });
-      if (guest && (res.kind !== 'ok' || !this.deps.vmRunning?.())) return false;
+      const res = guest ? await this.probeGuest(id, signal).catch((): CodeBuddyProbeResult => ({ kind: 'error' }))
+        : await this.probeDir(dir, signal, (done) => { closed = done; });
+      if (guest && !this.deps.vmRunning?.()) return false;
       if (this.disposed || signal.aborted || this.isLoggingIn(id) || credKey !== this.credKey(dir)) return false;
       const revision = this.db.revision;
       const current = this.db.get(key);

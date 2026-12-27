@@ -22,6 +22,7 @@ import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './engine/adapters/co
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
 import { GatewayKeyStore } from './codebuddy/keys.js';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
+import { allocateStagingDir, hasStagingMarker } from './accounts/loginStaging.js';
 import { StateStore } from './workspaces.js';
 import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { testDual } from './engine/testing/testDual.js';
@@ -403,6 +404,134 @@ describe('CodeBuddyAccounts', () => {
     expect(acc.list({ probe: false }).list).toHaveLength(2);
     expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 0 });
     expect(acc.verifySource('guest001')).toBe(false);
+  });
+
+  function guestRoot() {
+    vi.stubEnv('COSYEE_HOME', tmp);
+    cleanups.push(() => { vi.unstubAllEnvs(); });
+    return isolatedAccountsRoot('codebuddy');
+  }
+
+  function registerGuest(store: StateStore, dir: string) {
+    const id = path.basename(dir);
+    writeCred(credFileIn(dir));
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: 'vm', account: {
+      id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')!,
+    } }]);
+    return id;
+  }
+
+  it('虚拟机账号目录越界时 accountFor 拒绝且不读取有效凭据', async () => {
+    guestRoot();
+    const { store, acc } = await setup();
+    const dir = path.join(tmp, 'outside1');
+    const id = registerGuest(store, dir);
+    const reads = vi.spyOn(fs, 'readFileSync');
+    try {
+      const ref = acc.accountFor(id);
+      expect(reads.mock.calls.some(([file]) => file === credFileIn(dir))).toBe(false);
+      expect(ref === null).toBe(true);
+    } finally { reads.mockRestore(); }
+  });
+
+  it('启动清理虚拟机隔离根遗留暂存，保留活跃流程及已登记目录', async () => {
+    const root = guestRoot();
+    const active = new Set<string>();
+    const { store, acc } = await setup({ activeStagingDirs: () => active });
+    const stage = () => allocateStagingDir({ root, family: 'codebuddy', db: store.accountDb, mark: true }).dir;
+    const orphan = stage(), pending = stage(), registered = stage();
+    active.add(pending);
+    registerGuest(store, registered);
+    acc.init();
+    expect(fs.existsSync(orphan)).toBe(false);
+    expect(hasStagingMarker(pending)).toBe(true);
+    expect(hasStagingMarker(registered)).toBe(true);
+    expect(fs.existsSync(credFileIn(registered))).toBe(true);
+  });
+
+  it('只有同身份虚拟机账号时本机导入不显示已添加', async () => {
+    const root = guestRoot();
+    const { store, acc, local } = await setup();
+    writeCred(local);
+    registerGuest(store, path.join(root, 'guest001'));
+    expect(acc.localImportStatus()).toMatchObject({ available: true, added: false });
+  });
+
+  it.each(['成功', '失败', '中止', '成功但停止报错'])('虚拟机探测%s：请求停止后等真实退出才释放占用并返回', async mode => {
+    const root = guestRoot();
+    const controller = new AbortController();
+    const child = mode.startsWith('成功') ? userInfoAcp([])('', {}) : fakeAcp((m, send) => {
+      if (mode === '中止') queueMicrotask(() => controller.abort());
+      else send({ id: m.id, error: { message: '探测失败' } });
+      return 'none';
+    });
+    let exit!: () => void;
+    const exited = new Promise<{ code: number; signal: null }>(resolve => { exit = () => resolve({ code: 0, signal: null }); });
+    const stop = vi.fn(async () => {
+      child.kill();
+      if (mode === '成功但停止报错') throw new Error('停止失败');
+    });
+    const { store, acc } = await setup({ vmRunning: () => true, vmProbe: async () => ({ child, exited, pid: 0, stop }) });
+    const id = registerGuest(store, path.join(root, 'guest001'));
+    const key = { family: 'codebuddy', id } as const;
+    const settled = vi.fn();
+    const result = acc.refreshSnapshot(id, store.accountDb.get(key)!.generation, controller.signal).finally(settled);
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(stop).toHaveBeenCalledOnce();
+      expect(settled).not.toHaveBeenCalled();
+      expect(accountUseCount(store.accountDb, key)).toBe(1);
+    } finally { exit(); await result; }
+    expect(await result).toBe(mode.startsWith('成功'));
+    expect(accountUseCount(store.accountDb, key)).toBe(0);
+  });
+
+  it.each(['超时', '启动失败'])('虚拟机探测%s保留旧值并限频，途中停机不计失败', async failure => {
+    vi.stubEnv('COSYEE_HOME', tmp);
+    cleanups.push(() => { vi.unstubAllEnvs(); });
+    let now = Date.now(), running = true, stopDuringProbe = false, success = true;
+    const guest = vi.fn(async () => {
+      if (stopDuringProbe) running = false;
+      if (!success && failure === '启动失败') throw new Error('启动失败');
+      const child = success ? userInfoAcp([])('', {}) : fakeAcp(() => 'none');
+      const exited = new Promise<{ code: number; signal: null }>(resolve => child.once('close', () => resolve({ code: 0, signal: null })));
+      return { child, exited, pid: 0, async stop() { child.kill(); } };
+    });
+    const { store, acc, envs } = await setup({ now: () => now, vmRunning: () => running, vmProbe: guest, probeTimeoutMs: 15 });
+    const id = 'guest001', dir = path.join(isolatedAccountsRoot('codebuddy'), id);
+    writeCred(credFileIn(dir), { nickname: '' });
+    const key = { family: 'codebuddy', id } as const;
+    store.accountDb.write([{ op: 'add', family: key.family, place: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    await acc.triggerRefresh(id);
+    const old = store.accountDb.get(key)?.observation;
+    expect(old?.login.status).toBe('loggedIn');
+    success = false;
+    guest.mockClear();
+    now += 30 * 60_000;
+    const refresh = vi.spyOn(acc, 'triggerRefresh');
+    const list = async () => {
+      refresh.mockClear();
+      expect(acc.list().list[0]).toMatchObject({ id, loggedIn: true, nickname: '小明' });
+      // 等本轮结束，避免在途合并掩盖失败缓存缺失。
+      await Promise.all(refresh.mock.results.map(r => r.value));
+    };
+    await list();
+    now += 59_999;
+    await list();
+    await list();
+    expect(guest).toHaveBeenCalledOnce();
+    now++;
+    stopDuringProbe = true;
+    await list();
+    await list();
+    expect(guest).toHaveBeenCalledTimes(2);
+    running = true;
+    stopDuringProbe = false;
+    await list();
+    await list();
+    expect(guest).toHaveBeenCalledTimes(3);
+    expect(store.accountDb.get(key)?.observation).toEqual(old);
+    expect(envs).toHaveLength(0);
   });
 
   it('没装 CLI：列表为空，不能登录', async () => {

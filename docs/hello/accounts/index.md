@@ -1,6 +1,6 @@
 - 换号绑定 → session-switch.md
 - 引擎/强度/Pi 自定义接口客体验证、按位置管理模型与停机保留、强刷门禁 → engine.md
-- 额度压缩/单账号 usage 查询/Codex 分位置采集与停机保留/DeepSeek 与 CodeBuddy 侧栏免本机安装/客体余额、测试连接、探测与签到、本机网关限制 → quota.md
+- 额度压缩/单账号 usage 查询/Codex 分位置采集与停机保留/DeepSeek 与 CodeBuddy 侧栏免本机安装/客体余额、测试连接、探测与签到、换位置或换代后的签到复核、本机网关限制 → quota.md
 - 交接/纪要复制与回退/安全点/到点 → handoff.md
 - MCP → mcp-sync.md
 - 授权、kiro.rs 手动安装和启停 → account-menu.md

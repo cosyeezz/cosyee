@@ -2063,6 +2063,7 @@ async function assembleServer(
   });
   checkin = new CheckinService({
     ...vmIO.checkin,
+    placeOf: id => accountsOpen() ? accountDb.placeOf({ family: 'codebuddy', id }) : null,
     balanceGeneration: id => {
       try {
         if (!accountsOpen() || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;
