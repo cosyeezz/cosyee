@@ -239,10 +239,16 @@ it('错峰到点前收到新消息，仍核对原回执', async () => {
   expect(h.stop?.undelivered).toBe(M(5));
 });
 
-it.each(['新消息', '停止记录', '换绑'] as const)('结清最后一条的同时发生%s：核对收尾后队列有人放行', async event => {
+it.each([
+  ['新消息', 'absent'],
+  ['停止记录', 'absent'],
+  // 已送达时留着没跑完的回合，停止记录要挡住它的续跑。
+  ['停止记录', 'present'],
+  ['换绑', 'absent'],
+] as const)('结清最后一条的同时发生%s（证据 %s）：核对收尾后队列有人放行', async (event, evidence) => {
   const h = f.boot(await crashOnSend(1));
   if (event === '新消息') h.stops.set(SID, { kind: 'interrupted', reason: '旧记录', state: 'stopped', attempts: 0, at: Date.now() });
-  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('absent');
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue(evidence);
   const release = vi.spyOn(h.manager.coordinator.recovery, 'releaseRecovery');
   const acquire = h.manager['recoveryRunner'].bind(h.manager);
   vi.spyOn(h.manager as never, 'recoveryRunner').mockImplementation(((...args: Parameters<typeof acquire>) => {
@@ -262,6 +268,8 @@ it.each(['新消息', '停止记录', '换绑'] as const)('结清最后一条的
   await until(() => release.mock.calls.length > 0);
   await until(() => !h.manager.coordinator.recovery.busy(SID));
   if (event === '停止记录') {
+    if (evidence === 'present') expect(h.store.inflightTurnId(SID)).toBeTruthy();
+    await until(() => h.manager['runners'].get(SID)?.status === 'idle');
     expect(h.stop?.reason).toBe('用户停止');
     expect(f.received()).toEqual([]);
     return;
