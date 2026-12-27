@@ -93,6 +93,11 @@ describe('AccountSnapshotIndex', () => {
     expect(index.activeId('pi')).toBe('guest');
   });
 
+  it('Kiro 同一登录仅大小写不同时合并为一行', () => {
+    const rows = ['K@Example.test', 'k@example.test'].map((kiroEmail, i) => account('claude', 'k' + i, i + 1, { api: { kind: 'kiro', kiroEmail } }));
+    expect(new AccountSnapshotIndex(state(rows)).snapshot().rows.map(a => a.id)).toEqual(['k0']);
+  });
+
   it('DeepSeek 同身份按位置计数，未安装时跳过本机，虚拟机未知登录也能成为默认', () => {
     const rows = (['host', 'vm', 'vm'] as const).map((place, i) => account('dsh', 'row' + i, i + 1, { place, identityHash: 'same' }));
     rows[1].observation = undefined;

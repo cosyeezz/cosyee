@@ -5,6 +5,8 @@ import { Scheduler } from '../scheduler/engine.js';
 import { AccountDatabase } from './database.js';
 import { AccountService } from './account-service.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
+import type { AccountRecord } from './database.js';
+import { cleanupRequirement } from './sources/claude.js';
 
 it('旧库占位与允许隐藏的本机账号不同', () => {
   const db = new AccountDatabase({ file: ':memory:' });
@@ -44,4 +46,19 @@ it.each([false, true])('Pi 只刷新本地身份，注入登录读取能力：%s
     await scheduler.shutdown();
     db.close();
   }
+});
+
+it.each([
+  ['claude', { kind: 'kiro' }, 'owned'],
+  ['claude', { kind: 'codebuddy', codebuddyAccountId: 'source' }, 'localOnly'],
+  ['claude', { kind: 'codebuddy' }, 'reject'],
+  ['claude', { kind: 'api' }, 'ordinary'],
+  ['codebuddy', undefined, 'localOnly'],
+  ['codebuddy', { kind: 'api' }, 'reject'],
+  // 绑定只属于 Claude 族；出现在其他族说明记录异常，不能当成已确认归属。
+  ['agy', { kind: 'kiro' }, 'reject'],
+  ['codex', { kind: 'codebuddy', codebuddyAccountId: 'source' }, 'reject'],
+  ['dsh', undefined, 'ordinary'],
+] as const)('%s 绑定 %o 的清除要求为 %s', (family, api, expected) => {
+  expect(cleanupRequirement({ family, id: 'synthetic', api } as AccountRecord)).toBe(expected);
 });
