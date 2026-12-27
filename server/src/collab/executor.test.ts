@@ -16,7 +16,7 @@ function makeFakeManager() {
   const activeSessions = new Set<string>();
 
   const manager: PeerSessionManager = {
-    startPeerTurn: (params) => {
+    startPeerTurn: async (params) => {
       started.push(params);
     },
     cancelPeerTurn: cancelImpl,
@@ -101,6 +101,67 @@ async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 describe('CollabExecutor', () => {
+  const first: MailEnvelope = { id: 'in', from: 'win-a', taskId: 'task', turn: 1, type: 'task.new', payload: { prompt: '执行' }, createdAt: 1 };
+
+  it.each(['受理前', '受理后回执前'] as const)('%s断电：用原会话、来源和编号补受理及排队回执', async point => {
+    const created = vi.fn();
+    const h = makeHarness({ onSessionCreated: created });
+    const peer = { machine: 'win-a', sessionId: 'source', title: '原来源' };
+    const isNew = point === '受理前';
+    const turn = isNew ? 1 : 2;
+    h.db.insertTask({ task_id: 'task', role: 'in', peer: 'win-a', session_id: 'sid', origin: JSON.stringify(peer), cwd: process.cwd(), state: 'queued', created_at: 1, updated_at: 1 });
+    h.db.upsertTurn({ task_id: 'task', turn, msg_id: 'original', state: 'queued', updated_at: 1 });
+    const received = new Set(isNew ? [] : ['original']);
+    const accept = vi.spyOn(h.fakeMgr.manager, 'startPeerTurn').mockImplementation(async p => { received.add(p.msgId); });
+    h.mailbox.receive({ ...first, turn, type: isNew ? 'task.new' : 'task.append' });
+    await h.mailbox.drainDispatch();
+    expect(accept).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sid', peer, msgId: 'original', isNew, cwd: process.cwd() }));
+    expect([...received]).toEqual(['original']);
+    expect(created).toHaveBeenCalledTimes(isNew ? 1 : 0);
+    expect(JSON.parse(h.db.getMailOut('original')!.payload)).toEqual({ state: 'queued', sessionId: 'sid', msgId: 'original' });
+    h.executor.stop(); h.mailbox.stop(); h.db.close();
+  });
+
+  it.each(['running', 'done'] as const)('已 %s 的重复来信不再受理或回执', async state => {
+    const h = makeHarness();
+    h.db.insertTask({ task_id: 'task', role: 'in', peer: 'win-a', session_id: 'sid', origin: '{}', state, created_at: 1, updated_at: 1 });
+    h.db.upsertTurn({ task_id: 'task', turn: 1, msg_id: 'original', state, updated_at: 1 });
+    h.mailbox.receive(first);
+    await h.mailbox.drainDispatch();
+    expect(h.fakeMgr.started).toEqual([]);
+    expect(h.db.getMailOut('original')).toBeNull();
+    expect(h.db.getTurn('task', 1)?.state).toBe(state);
+    h.executor.stop(); h.mailbox.stop(); h.db.close();
+  });
+
+  it.each(['取消', '停机', '抛错'])('受理途中%s：不提前确认，完成后核对状态', async action => {
+    const h = makeHarness();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const accept = vi.spyOn(h.fakeMgr.manager, 'startPeerTurn').mockImplementation(async () => {
+      await gate;
+      if (action === '抛错') throw new Error('未受理');
+    });
+    h.mailbox.receive(first);
+    const dispatch = h.mailbox.drainDispatch();
+    await waitUntil(() => accept.mock.calls.length === 1);
+    expect(h.db.getMailIn('in')?.processed_at).toBeNull();
+    const { sessionId, msgId } = accept.mock.calls[0]![0];
+    if (action === '停机') h.executor.stop();
+    if (action === '取消') {
+      h.fakeMgr.cancelImpl.mockResolvedValueOnce('cancelled_queued');
+      h.mailbox.receive({ ...first, id: 'cancel', type: 'task.cancel' });
+      expect(h.fakeMgr.cancelImpl).not.toHaveBeenCalled();
+    }
+    release();
+    await dispatch;
+    if (action === '取消') expect(h.fakeMgr.cancelImpl).toHaveBeenCalledWith(sessionId, msgId);
+    else expect(h.db.getMailOut(msgId)).toBeNull();
+    if (action === '停机') expect(h.db.getMailIn('in')?.processed_at).toBeNull();
+    expect(h.db.getTurn('task', 1)?.state).toBe(action === '停机' ? 'queued' : action === '取消' ? 'cancelled' : 'error');
+    h.executor.stop(); h.mailbox.stop(); h.db.close();
+  });
+
   it('handles task.new -> start -> event(usage) -> end -> task.result and ignores duplicate task.new', async () => {
     const h = makeHarness({ detailReply: '最终详细结论\n第二行' });
 

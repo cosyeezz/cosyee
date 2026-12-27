@@ -42,6 +42,7 @@ paths:
 ## 踩坑
 
 - 接收端必须「写盘成功再回 200」，且业务处理器按 `(task_id, turn)` 再次幂等去重：`mail_in` 主键防网络重试重复，业务去重防进程在分发中途崩溃重启后重分发产生重复会话或重复轮次。
+- 执行器等待 `startPeerTurn` 受理后才确认来信，取消信排在受理之后。`queued` 轮用原 `msg_id` 作排队回执编号；重放时若缺回执，用原会话、原来源和原编号补受理，主信箱按编号去重。已开轮或终态不重投。
 - A 重启恢复 `attach` 时，对端 B 可能正离线导致 `remoteAgentsProvider` 里查不到该机器；`resumeInterruptedJob` 需按 `collab_task.peer` 补齐 `job.agent.remote` 并直接路由到 `remote` 后端，否则会错误落回本地后端或标中断。
 - B 侧 `recoverInterrupted` 重启续跑会发出新的 `msgId`，不能仅按原始 `msgId` 匹配轮结束；会话内同时最多一轮 `running`，轮结束统一归给当前 `running` 轮即可兼容续跑。
 
