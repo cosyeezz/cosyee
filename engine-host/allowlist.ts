@@ -38,7 +38,6 @@ export const HOST_BUNDLE_ALLOWED_SERVER_FILES = [
   'server/src/browser/vm/pipe.ts',
   'server/src/browser/vm/protocol.ts',
   'server/src/browser/vm/window.ts',
-  'server/src/codebuddy/native/codebuddy/models.ts',
   'server/src/egress/entry/protocol.ts',
 ] as const;
 

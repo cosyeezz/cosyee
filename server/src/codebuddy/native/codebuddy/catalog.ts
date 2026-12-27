@@ -1,5 +1,6 @@
 import type { NativeModel } from "../contracts.js";
-import { codeBuddyBuiltinModels, parseCodeBuddyConfiguration } from "./models.js";
+import { codeBuddyBuiltinModels } from "../../../engine/shared/gatewayModels.js";
+import { parseCodeBuddyConfiguration } from "./models.js";
 import { createCodeBuddyJsonRequest, validCodeBuddyToken } from "./json.js";
 
 export interface CodeBuddyCatalogSnapshot {

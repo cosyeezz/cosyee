@@ -89,12 +89,6 @@
       "to": "server/src/delegate/dsh.ts",
       "kind": "value",
       "reason": "dsh 定位及 Node 探测依赖 cli/process 与 paths，等 7b"
-    },
-    {
-      "from": "server/src/engine/adapters/dsh/profile.ts",
-      "to": "server/src/codebuddy/native/codebuddy/models.ts",
-      "kind": "value",
-      "reason": "dsh 网关复用带思考档位和输入能力转换的原生模型目录函数，非纯常量"
     }
   ],
   "R2": [
