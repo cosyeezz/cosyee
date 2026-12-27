@@ -130,6 +130,15 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     run: async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's1', toolCalls: 0 }),
   };
 
+  it('缺少任务元数据时，Pi 有无请求编号的用量都能认出来源', async () => {
+    const recorder = new DelegateRecorder(path.join(tmp, 'records'));
+    const point = (id: string) => ({ id, turn: 1, input: 17, create: 0, read: 0, rate: 0 });
+    recorder.write(SID, ['pi-anon:s:t1:1', 'pi:s:t1:1'].map((id, i) => ({
+      type: 'system', subtype: COSYEE_USAGE_SUBTYPE, parent_tool_use_id: `tool_${i}`, point: point(id),
+    })));
+    expect((await recorder.listUsage(SID)).map(r => r.source)).toEqual(['pi', 'pi']);
+  });
+
   it('jobs 把 onUsage 转成 cosyee_usage（含 tools id 换算）、落盘并由历史接口原样返回', async () => {
     const recDir = path.join(tmp, 'records');
     const cwd = path.join(tmp, 'ws');

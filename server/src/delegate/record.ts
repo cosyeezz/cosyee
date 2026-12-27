@@ -177,7 +177,7 @@ export function inferSourceFromPoints(points: readonly CachePoint[]): DelegateUs
     if (p.id.startsWith('agy:')) return 'agy';
     if (p.id.startsWith('codebuddy:')) return 'codebuddy';
     if (p.id.startsWith('dsh:')) return 'dsh';
-    if (p.id.startsWith('pi:')) return 'pi';
+    if (p.id.startsWith('pi:') || p.id.startsWith('pi-anon:')) return 'pi';
     if (p.id.startsWith('kirocli:')) return 'kirocli';
     if (p.id.startsWith('msg_')) return 'claude';
   }
