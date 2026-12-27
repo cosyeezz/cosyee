@@ -17,7 +17,8 @@ it('目录及置顶每批只读一次信箱，坏消息只降级本行，整库�
   const ids = ['bad', 'broken', 'ok', 'isolated', 'opening'];
   const directoryState = vi.fn(() => coord.directoryState());
   const { get, sessions } = open({ directoryState, phase: id => coord.state(id),
-    pins: { list: () => ids.map(id => ({ id, cwd, kind: 'manual' })), isRunning: () => false } });
+    // blank 正在执行但还没写出转录，置顶区用占位行。
+    pins: { list: () => [...ids, 'blank'].map(id => ({ id, cwd, kind: 'manual' })), isRunning: id => id === 'blank' } });
   try {
     ids.forEach((id, i) => write(id, i, [question(id)]));
     box.isolate('isolated');
@@ -35,22 +36,23 @@ it('目录及置顶每批只读一次信箱，坏消息只降级本行，整库�
     const empty = { bad: 'idle', broken: 'idle', ok: 'idle', isolated: 'running', opening: 'idle' };
     expect(await phases('sessions')).toEqual(empty);
     const selects = sql.mock.calls.length;
+    expect(Object.fromEntries(ids.map(id => [id, coord.state(id)]))).toEqual(empty);
     expect(selects).toBe(3);
     expect(titles).toHaveBeenCalledOnce();
     expect(lookup).not.toHaveBeenCalled();
-    store['db'].exec(`INSERT INTO inputs VALUES ('bad','1','{'),('broken','2','{')`);
+    store['db'].exec(`INSERT INTO inputs VALUES ('bad','1','{'),('broken','2','{'),('blank','3','{')`);
     for (let i = 0; i < 1000; i++) store.enqueue(i ? `other${i}` : 'ok', {
       messageId: 'm', at: 1, content: [], mode: 'queue', state: 'held', heldReason: 'compact',
     });
     for (const route of ['sessions', 'pins']) {
-      expect(await phases(route)).toEqual({ ...empty, ok: 'compacting' });
+      expect(await phases(route)).toEqual({ ...empty, ok: 'compacting', ...(route === 'pins' && { blank: 'idle' }) });
       expect(sql).toHaveBeenCalledTimes(selects);
       expect(warn).toHaveBeenCalledOnce();
     }
     expect(() => coord.state('bad')).toThrow();
     sql.mockImplementation(() => { throw Error('read failed'); });
     for (const route of ['sessions', 'pins']) {
-      expect(await phases(route)).toEqual({ ...empty, isolated: 'idle' });
+      expect(await phases(route)).toEqual({ ...empty, isolated: 'idle', ...(route === 'pins' && { blank: 'idle' }) });
       expect(warn).toHaveBeenCalledOnce();
     }
     expect(() => coord.state('ok')).toThrow('read failed');
@@ -62,10 +64,11 @@ it('摘要保留扫描出的互动，配置覆盖推断模型，详情保留切�
   const { open, write } = directoryFixture();
   const config = { model: 'configured', effort: 'medium' } as const;
   const switching = { to: 'other', since: 10 };
+  const peerMsgIdsOf = vi.fn(() => ['q']);
   write('a', 0, [question('q'), { type: 'assistant', uuid: 'a', parentUuid: 'q', message: {
     role: 'assistant', model: 'synthetic', content: [{ type: 'tool_use', name: 'mcp__cosyee__session_send', id: 'send', input: {} }],
   } }]);
-  const { sessions } = open({ configOf: () => config, accountSwitchingOf: () => switching, peerMsgIdsOf: () => ['q'] });
+  const { sessions } = open({ configOf: () => config, accountSwitchingOf: () => switching, peerMsgIdsOf });
   expect((await open().sessions.get('a', cwd))?.lastModel).toBe('synthetic');
   const [row] = await sessions.list(cwd);
   expect(row).toMatchObject({ config, talk: true });
@@ -73,7 +76,9 @@ it('摘要保留扫描出的互动，配置覆盖推断模型，详情保留切�
   expect((await sessions.detail('a', cwd)).accountSwitching).toEqual(switching);
   const first = await sessions.historyVersioned('a', cwd);
   expect(first.peerMsgIds).toEqual(['q']);
+  peerMsgIdsOf.mockClear();
   const next = await sessions.historyVersioned('a', cwd, first.version);
+  expect(peerMsgIdsOf).not.toHaveBeenCalled();
   expect(next.unchanged).toBe(true);
   expect(next).not.toHaveProperty('peerMsgIds');
 });

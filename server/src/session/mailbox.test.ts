@@ -473,12 +473,20 @@ describe('SessionMailbox', () => {
     box.isolate('isolated');
     store.enqueue('flow', { messageId: 'flow', at: 1, content: [], mode: 'queue' });
     box.setFlowHolds('flow', new Set(['switch']), false);
+    // 已确认送达、只差清理的暂扣项不再算待投递，也不影响后面消息的原因。
+    for (const id of ['sent', 'sent-next']) {
+      store.enqueue(id, { messageId: 'old', at: 1, content: [], mode: 'queue', state: 'held', heldReason: 'compact' });
+      store['db'].prepare("INSERT INTO delivery_receipts(s,id,state) VALUES(?,'old','confirmed')").run(id);
+    }
+    store.enqueue('sent-next', { messageId: 'new', at: 2, content: [], mode: 'queue' });
     const batch = box.directoryPending();
-    for (const id of [...reasons, 'flow', 'isolated', 'empty']) {
+    for (const id of [...reasons, 'flow', 'isolated', 'empty', 'sent', 'sent-next']) {
       expect(batch(id)).toEqual(box.hasPending(id) ? box.holdReasons(id) : undefined);
     }
     for (const reason of reasons) expect(batch(reason)).toEqual([reason]);
     expect(batch('isolated')).toEqual([]);
+    expect(batch('sent')).toBeUndefined();
+    expect(batch('sent-next')).toEqual([]);
     expect(batch('flow')).toEqual(['switch']);
   });
 
