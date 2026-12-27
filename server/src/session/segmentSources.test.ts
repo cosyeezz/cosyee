@@ -108,6 +108,31 @@ describe('独立段文件', () => {
       expect((await run()).skipped.map(r => r.reason)).toEqual(['unknown','unknown','unknown']);
     } finally { db.close(); }
   });
+  it.each([
+    ['BOM 后他人在前', '\ufeff{"sessionId":"other"}\r\n{"sessionId":"s"}\n', 'mismatch'],
+    ['本身份在前', '{"sessionId":"s"}\n{"sessionId":"other"}\n', 'mismatch'],
+    ['开头坏行', 'bad\n{}\n{"sessionId":"s"}\n', 'unknown'],
+    ['中间坏行', '{"sessionId":"s"}\nbad\n{"sessionId":"s"}\n', 'unknown'],
+    ['无身份', '{}\n', 'unknown'],
+    ['截断末行', '{"sessionId":"s"}\n{"sessionId":"oth', null],
+    ['跳过空白行', '\r\n \t\n{"sessionId":"s"}\r\n  \r\n', null],
+    ['正常 BOM', '\ufeff{"sessionId":"s"}\r\n', null],
+  ] as const)('删除逐行核对前缀身份：%s', async (_, text, reason) => {
+    const read = vi.fn(async (buffer: Buffer) => ({ bytesRead: buffer.write(text) }));
+    const close = vi.fn(async () => {});
+    const rows = segmentSources([segment(0, 'claude')], '', fixture());
+    const plan = await segmentPurgeTargets(rows, { ...purge,
+      readIdentity: file => readPurgeIdentity(file, async () => ({ read, close })) });
+    const target = { root: 'native', id: 's' };
+    expect(plan).toEqual(reason ? { targets: [], skipped: [{ ...target, reason }] } : { targets: [target], skipped: [] });
+    expect(read).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+  });
+  it('删除身份读取失败也关闭句柄', async () => {
+    const close = vi.fn(async () => {});
+    await expect(readPurgeIdentity('file', async () => ({ read: async () => { throw new Error('EIO'); }, close }))).rejects.toThrow('EIO');
+    expect(close).toHaveBeenCalledOnce();
+  });
   it('删除只读大文件头 64 KiB，越界身份不删除，不解析历史', async () => {
     const file = join(process.env.COSYEE_HOME!, 'purge-large.jsonl');
     const ports = fixture();
@@ -115,7 +140,7 @@ describe('独立段文件', () => {
     const rows = segmentSources([segment(0, 'claude')], '', ports);
     const line = '{"sessionId":"s"}\n';
     const large = JSON.stringify({ text: 'x'.repeat(2 ** 20) }) + '\n';
-    for (const [text, expected] of [['bad\n{}\n' + line + large, true], [large + line, false]] as const) {
+    for (const [text, expected] of [['{}\n' + line + large + 'bad\n', true], [large + line, false]] as const) {
       await writeFile(file, text);
       let bytes = 0;
       const readIdentity = (path: string) => readPurgeIdentity(path, async name => {
@@ -164,7 +189,7 @@ describe('独立段文件', () => {
     expect(ports.runtime).toHaveBeenCalledTimes(2);
     expect(ports.native).toHaveBeenCalledOnce();
   });
-  it('删除跳过两根错属、身份不明和共享原生，缺失不报错，坏行有身份证明可删', async () => {
+  it('删除跳过两根错属、身份不明和共享原生，缺失不报错，身份明确可删', async () => {
     const ports = fixture();
     const rows = segmentSources([0,1,2,3,4,5,6].map(i => segment(i, i === 1 ? 'pi' : 'claude')), '', ports);
     const otherBindings = vi.fn(() => [{ ...segment(1, 'claude', 'n5'), sessionId: 'z' }]);

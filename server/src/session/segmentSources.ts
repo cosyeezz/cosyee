@@ -115,27 +115,34 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
 
 // 两根均用顶层 sessionId。只信完整行；首条消息过大或前导元数据太长时宁可保留文件。
 type OpenPrefix = (file: string) => Promise<{ read(buffer: Buffer): Promise<{ bytesRead: number }>; close(): Promise<void> }>;
-export async function readPurgeIdentity(file: string, openPrefix: OpenPrefix = name => open(name, 'r')) {
+const conflictingIdentity = Symbol('conflictingIdentity');
+type PurgeIdentity = string | typeof conflictingIdentity | null;
+export async function readPurgeIdentity(file: string, openPrefix: OpenPrefix = name => open(name, 'r')): Promise<PurgeIdentity> {
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const handle = await openPrefix(file);
   try {
     const { bytesRead } = await handle.read(buffer);
-    const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
-    lines.pop();
+    const lines = buffer.toString('utf8', 0, bytesRead).replace(/^\uFEFF/, '').split('\n');
+    lines.pop(); // 前缀末尾可能只包含半行。
+    let owner: string | null = null;
+    let invalid = false;
     for (const line of lines) {
-      if (!line.includes('"sessionId"')) continue;
+      if (!line.trim()) continue;
       try {
         const id = JSON.parse(line)?.sessionId;
-        if (typeof id === 'string' && id) return id;
-      } catch { /* 坏行不证明身份。 */ }
+        if (id === undefined) continue;
+        if (typeof id !== 'string' || !id) invalid = true;
+        else if (owner !== null && owner !== id) return conflictingIdentity;
+        else owner = id;
+      } catch { invalid = true; }
     }
-    return null;
+    return invalid ? null : owner;
   } finally { await handle.close(); }
 }
 
 interface PurgePorts {
   otherBindings(sessionId: string): Iterable<Reference>;
-  readIdentity(file: string): Promise<string | null>;
+  readIdentity(file: string): Promise<PurgeIdentity>;
 }
 
 // 只交付文件身份；回收站仍须在删除前核对根、文件及附属目录，不能用原生引用拼路径。
