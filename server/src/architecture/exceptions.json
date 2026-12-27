@@ -163,11 +163,6 @@
       "reason": "从 delegateBackend.ts 搬来，改查引擎能力声明与驱动注册表后清除"
     },
     {
-      "file": "server/src/engine/host/ledgerAccountKind.ts",
-      "count": 9,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/host/legacySession.ts",
       "count": 3,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
@@ -195,7 +190,7 @@
     {
       "file": "server/src/engine/host/usageLedger.ts",
       "count": 1,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+      "reason": "Pi 历史模型号含 provider 前缀，待专属用量转换器接管"
     },
     {
       "file": "server/src/engine/host/virtualPlacement.ts",
@@ -250,17 +245,12 @@
     {
       "file": "server/src/ledger/collect/codex.ts",
       "count": 1,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/ledger/collect/delegate.ts",
-      "count": 1,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+      "reason": "Codex 采集器判别原生 limitId，不是引擎能力"
     },
     {
       "file": "server/src/ledger/windows.ts",
-      "count": 2,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+      "count": 1,
+      "reason": "仅 CodeBuddy 的旧 scoped 积分样本可补算重置时刻"
     },
     {
       "file": "server/src/mail/ai.ts",
@@ -305,22 +295,12 @@
     {
       "file": "server/src/usage.ts",
       "count": 1,
-      "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
-    },
-    {
-      "file": "server/src/usageService/event.ts",
-      "count": 3,
-      "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
+      "reason": "Codex 主额度组的固定 limitId，非引擎能力"
     },
     {
       "file": "server/src/usageService/normalize.ts",
       "count": 12,
-      "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
-    },
-    {
-      "file": "server/src/usageService/pricing.ts",
-      "count": 2,
-      "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
+      "reason": "七家原始用量事件解码边界，分别解释事件包装、模型来源和原生字段"
     },
     {
       "file": "server/src/vault/ai.ts",
@@ -379,8 +359,8 @@
     },
     {
       "file": "web/src/ui/context/cost.ts",
-      "count": 5,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+      "count": 2,
+      "reason": "原生请求和 Kiro CLI 的品牌图标别名"
     },
     {
       "file": "web/src/ui/context/useRouteModelSources.ts",
@@ -408,24 +388,14 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/ui/ledger/BreakdownTable.tsx",
-      "count": 1,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/ui/ledger/LedgerPanel.tsx",
       "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/ledger/WindowRow.tsx",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+      "reason": "窗口目标未指定品牌时的图标兜底"
     },
     {
       "file": "web/src/ui/ledger/overviewModel.ts",
-      "count": 4,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+      "count": 2,
+      "reason": "账本概览按 Kiro CLI 别名和 Claude 账号类型选择品牌"
     },
     {
       "file": "web/src/ui/sidebar/AccountCard.tsx",

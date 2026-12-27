@@ -2,7 +2,7 @@
 // 子代理优先取服务端算好的 SubagentCost，运行中或尚未落盘的用 run.cache 实时补齐（按 toolUseId 去重）。
 // 纯函数，面板与测试共用。金额单位：美元。
 import {
-  DELEGATE_LABELS, USAGE_ENGINE_IDS, type MainEngineId,
+  DELEGATE_LABELS, USAGE_ENGINE_IDS, ledgerPolicy, type MainEngineId,
   ZERO_COST, addCost, costTotal, findPrice, requestCost, uncachedCost,
   type AccountEntry, type CachePoint, type DelegateRunRoute, type CostParts, type PriceTable, type SessionActivity,
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
@@ -190,7 +190,7 @@ export function resolveSubagentBilling(
   inp: Pick<CostInput, 'accounts' | 'subagentAccounts'>,
 ): UsageBilling | undefined {
   if (!actual?.accountId) return;
-  if (actual.backend === 'claude') {
+  if (ledgerPolicy(actual.backend)?.billing === 'directory') {
     const acc = inp.accounts?.find(a => a.id === actual.accountId);
     if (acc) return accountBilling(acc);
   }
@@ -198,7 +198,8 @@ export function resolveSubagentBilling(
   if (!opt) return;
   if (opt.subscription !== undefined) return opt.subscription ? 'subscription' : 'api';
   if (opt.group === 'api') return 'api';
-  if (opt.group === 'claude' || opt.group === 'kiro' || opt.group === 'kirocli') return 'subscription';
+  const billing = ledgerPolicy(opt.group)?.billing;
+  if (billing === 'directory' || opt.group === 'kiro' || billing === 'kiro') return 'subscription';
 }
 
 export function sessionCost(inp: CostInput): SessionCost {

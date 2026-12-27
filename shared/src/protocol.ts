@@ -56,18 +56,25 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
 /** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
 export const MAIN_ENGINES = {
   claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1,
+    ledger: { billing: 'directory', missing: null, pointScope: 'global', credits: 'standard' },
     routing: { effort: 'standard', task: 'session', mcp: 'native', inheritParent: true }, implicitHostDefault: true, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
   agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3,
+    ledger: { billing: 'subscription', missing: null, pointScope: 'session', credits: 'standard' },
     routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, topologyLabel: 'Agy', topologyCheckPlace: true, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
   codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2,
+    ledger: { billing: 'account', missing: 'write', pointScope: 'session', credits: 'standard' },
     routing: { effort: 'extended', task: 'delegate', mcp: ['stdio', 'http'], inheritParent: false }, model: { mode: 'extended' } },
   pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6,
+    ledger: { billing: 'account', missing: 'reasoning', pointScope: 'session', credits: 'standard' },
     routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, model: { mode: 'dynamic' } },
   codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4,
+    ledger: { billing: 'subscription', missing: null, pointScope: 'session', credits: 'points' },
     routing: { effort: 'legacy', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, model: { mode: 'declared' } },
   dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5,
+    ledger: { billing: 'api', missing: null, pointScope: 'session', credits: 'standard' },
     routing: { effort: 'legacy', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'DSH', model: { mode: 'declared' } },
   kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7,
+    ledger: { billing: 'kiro', missing: 'creditsOnly', pointScope: 'session', credits: 'standard' },
     routing: { effort: 'absent', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', model: { mode: 'defaultOnly' } },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
@@ -97,6 +104,11 @@ export const ENGINE_LABELS = Object.fromEntries(MAIN_ENGINE_IDS.map(id => [id, M
 
 export function isMainEngineId(v: unknown): v is MainEngineId {
   return typeof v === 'string' && (MAIN_ENGINE_IDS as readonly string[]).includes(v);
+}
+
+/** 原始事件和旧账本也可能带有非引擎来源，不能猜测其缺失量或计费方式。 */
+export function ledgerPolicy(source: string | null | undefined) {
+  return isMainEngineId(source) ? MAIN_ENGINES[source].ledger : undefined;
 }
 
 /** 旧会话没有 engine 时使用账号目录（含映射和内置模型）。 */

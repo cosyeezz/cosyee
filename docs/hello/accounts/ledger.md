@@ -17,6 +17,8 @@ paths:
 
 ## 概要
 
+- `MAIN_ENGINES.ledger` 分开声明账本计费来源、委派请求编号作用域、旧采集缺失量和积分单位。先确认账号存在再查计费；Codex 缺写缓存只在估价时按零并保留警告，Pi 缺推理量，Kiro CLI 仅报积分时各 token 量未知。CodeBuddy 积分单列，不按账号族推断。
+
 - `openAutoUsageBooks`（`server/src/autoUsageBooks.ts`）管理总用量账本：实时用量始终只写新账本（`usage-v2`），不再有旧账本写入或开关；旧账本文件 `usage-ledger.sqlite` 保留并仅作只读，服务启动后在后台自动导入，失败可重试。新账本打不开时报「用量账本不可用」，不影响启动与对话，也不回写旧账本或补记。
 - `useServiceTools` 独立查询 `usage-v2`、`observability` 的 status，在工具箱展示「用量」「系统健康」。总用量的明细优先沿用选中账号，否则取当前会话账号；`httpPort` 查询新账本。健康面板可见时每 5 秒刷新概览和最近告警，支持确认及静音一小时。
 

@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import type { LedgerRequest, UnknownAmount } from '../ledger/sink.js';
+import { resolveDelegateRequestId } from '../ledger/collect/delegate.js';
 import { LegacyFixture } from './legacy.fixture.ts';
 import { aliases, factOf, toEvent, toFact, type Fact } from './event.ts';
 import { valid } from './ledger.ts';
@@ -8,6 +9,23 @@ import { random, row } from './official.fixture.ts';
 import { authority, type UsageEvent } from './v1.ts';
 
 const parts = ['input', 'write', 'read', 'output', 'reasoning'] as const satisfies readonly UnknownAmount[];
+for (const [backend, missing] of [
+  ['claude', []], ['agy', []], ['codex', ['write']], ['pi', ['reasoning']],
+  ['codebuddy', []], ['dsh', []], ['kirocli', parts],
+] as const) {
+  it(`${backend}：仅有积分的旧请求保留未知量，有实数则不标未知`, () => {
+    const zero = row({ backend, input: 0, create5m: 0, create1h: 0, read: 0, output: 0, reasoning: 0, credits: 1 });
+    expect(toFact(zero).unknown).toEqual(missing);
+    expect(toFact({ ...zero, create1h: 1, reasoning: 1 }).unknown).toEqual([]);
+  });
+}
+it('委派请求号只给会话内编号加前缀，已有完整编号不重复加', () => {
+  expect(resolveDelegateRequestId('claude', 'p', 's')).toBe('p');
+  for (const backend of ['agy', 'codex', 'pi', 'codebuddy', 'dsh', 'kirocli'] as const) {
+    expect(resolveDelegateRequestId(backend, 'p', 's')).toBe(`${backend}:s:p`);
+    expect(resolveDelegateRequestId(backend, 'full:p', 's')).toBe('full:p');
+  }
+});
 const fold = (...rows: LedgerRequest[]) => rows.map(toFact).reduce<Fact | undefined>(merge, undefined)!;
 
 /** 与账本受理时的质量等级同一算法：后来的版本不得低于之前的。 */
