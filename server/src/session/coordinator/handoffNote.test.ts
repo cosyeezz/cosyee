@@ -92,6 +92,40 @@ it.each(['pi', 'kirocli', 'codebuddy', 'dsh'] as const)('%s：真实消息跨思
   } finally { f.cleanup(); }
 });
 
+it('补尾排除任意位置、跨空白的全部旧消息和每段工具前正文', () => {
+  const row = (id: string, text: string) => ({ type: 'assistant', message: { id, content: [{ type: 'text', text }] } });
+  const tool = { type: 'assistant', message: { content: [{ type: 'tool_use' }] } };
+  const old = row('a', '过程话'), last = row('b', '新');
+  const read = (turnEvents: unknown[], text: string) => handoffNote({ ...normal, turnEvents, text });
+  expect(read([old, tool, last], '新过程话尾')).toEqual({ ok: true, text: '新' });
+  expect(read([row('x', '甲'), old, row('y', '乙'), tool], '过程话')).toEqual(empty);
+  expect(read([old, tool], ' 过程话')).toEqual(empty);
+  expect(read([row('x', '甲'), tool, row('a', '过 程话'), tool, row('y', '乙'), tool], '过程\n话')).toEqual(empty);
+  expect(read([old, tool], text)).toEqual(note);
+  expect(read([row('a', text.slice(0, 3))], text)).toEqual(note);
+});
+
+it.each(['块', '增量', '起始'])('思考%s按消息编号切换，不取上一条正文', kind => {
+  const row = (id: string, text: string) => ({ type: 'assistant', assistant_id: id, message: { content: [{ type: 'text', text }] } });
+  const thinking = (id: string) => kind === '块'
+    ? { type: 'assistant', assistant_id: id, message: { content: [{ type: 'thinking' }] } }
+    : { type: 'stream_event', assistant_id: id, event: kind === '增量' ? { delta: { type: 'thinking_delta' } } : { content_block: { type: 'thinking' } } };
+  const first = row('a', '过程');
+  expect(handoffNote({ ...normal, turnEvents: [first, thinking('b')], text: '过程' })).toEqual(empty);
+  expect(handoffNote({ ...normal, turnEvents: [first, thinking('a'), row('a', '话')] })).toEqual({ ok: true, text: '过程话' });
+});
+
+it('Claude 思考沿用 message_start 或消息块编号；无原生编号的显示块不切消息', () => {
+  const row = (id: string, type: string) => ({ type: 'assistant', message: { id, content: [{ type, text }] } });
+  const first = row('msg_a', 'text');
+  const start = { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_b' } } };
+  const thought = { type: 'stream_event', event: { delta: { type: 'thinking_delta' } } };
+  expect(handoffNote({ ...normal, turnEvents: [first, start, thought] })).toEqual(empty);
+  expect(handoffNote({ ...normal, turnEvents: [first, row('msg_b', 'thinking')] })).toEqual(empty);
+  const display = (type: string) => row('msg_' + crypto.randomUUID(), type);
+  expect(handoffNote({ ...normal, turnEvents: [display('text'), display('thinking')] })).toEqual(note);
+});
+
 it('只用最后一条的更完整版本补尾，不能带回其他消息或工具前文字', () => {
   const delta = (id: string, text: string) => ({ type: 'stream_event', api_message_id: id, event: { delta: { type: 'text_delta', text } } });
   const last = delta('b', '完整');
