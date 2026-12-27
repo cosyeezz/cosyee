@@ -18,7 +18,8 @@ paths:
 ## 概要
 
 - 未接生产：`segmentSources` 按根惰性定位，投影编号与文件名取 `segmentProjectionFile`。`segmentHistory` 和 `segmentUsage` 无段直接调旧查询，有段的解析端口须返回坏行、身份校验结果；损坏显示占位。两种查询均由最新通过身份核对的段认领物理文件；消息与轮数定位共用 `locateHistoryTurns`。运行库仅传 main 点，找不到回合的点计入主合计并单列 `unassigned`，此时运行段只能是部分或缺失。
-- `segmentPurgeTargets(sources, bindings)` 异步交付 `targets` 和 `skipped`。两根都须明确匹配身份，读不出身份传 null；坏行不影响已确认身份。原生文件另以 `BindingSegments.sharedNative` 排除其他会话引用。删除执行时仍须复核文件与引用。
+- `segmentUsage` 只对本段已有主用量的运行段跳过 v2 投影；未归段点不影响其他段读投影。投影消息号不保证是请求号，接线方须在写入时保留对应关系，读端以 `projectionRequests` 提供消息号到运行库请求号的映射。没有映射的点须已按请求号标识或确属独立历史；不能用时间、金额或同回合猜测，旧数据缺证据时不能保证精确去重。
+- `segmentPurgeTargets(sources, { otherBindings, readIdentity })` 异步交付 `targets` 和 `skipped`。`BindingSegments.otherBindings` 一批遍历其他会话的段及正式绑定，按根和实际文件编号保护共享引用，包括零段宿主名；查询失败或绑定损坏时跳过。`readPurgeIdentity` 只读头 64 KiB 完整行的顶层 `sessionId`，原生比文件编号，投影比宿主编号；无法证明则保留。执行删除时仍须复核文件与引用。
 - `segmentCaps` 从适配器声明投影 `forkScope`，`checkSegmentAnchor` 只准操作当前段，非零段首轮拒绝分叉（`first-turn`），不能从回退能力推断按消息分叉。
 
 - 会话历史按轮分页：首页 `HISTORY_PAGE_TURNS` 轮，向上翻页 `useSessionStream.fetchOlder` → `prependHistory`（`reducer/history.ts` 的 `prependFromHistory`）把更早一页拼到前面。

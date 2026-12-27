@@ -167,9 +167,9 @@ it('旧快照不能重复关段；批查不串会话，永久删除只清本会�
   apply(change);
   expect(() => apply({ ...change, requestId: 'other' })).toThrow();
   expect(() => apply({ ...change, seq: 0, requestId: 'late' })).toThrow();
-  expect(store.sharedNative('s', 'n0')).toBe(false);
+  expect([...store.otherBindings('s')]).toEqual([]);
   apply({ ...change, sessionId: 'z' });
-  expect(store.sharedNative('s', 'n0')).toBe(true);
+  expect([...store.otherBindings('s')].map(r => r.native)).toEqual(['n0', 'n1']);
   expect(store.list(['s','z'])).toHaveLength(4);
   db.exec('BEGIN');
   store.purge('s');

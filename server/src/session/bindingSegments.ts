@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { AccountPlace, MainEngineId } from '@cosyee/shared';
+import { isMainEngineId, type AccountPlace, type MainEngineId } from '@cosyee/shared';
 
 export interface SegmentBinding {
   engine: MainEngineId;
@@ -84,12 +84,30 @@ export class BindingSegments {
       PRIMARY KEY(s,seq), UNIQUE(s,native)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS binding_active ON binding_segments(s) WHERE ended_at IS NULL;
-    CREATE INDEX IF NOT EXISTS binding_native ON binding_segments(native,s);
     CREATE INDEX IF NOT EXISTS binding_request ON binding_segments(s,json_extract(data,'$.requestId'));`);
   }
 
-  sharedNative(sessionId: string, native: string) {
-    return !!this.db.prepare('SELECT 1 FROM binding_segments WHERE native=? AND s<>? LIMIT 1').get(native, sessionId);
+  // 删除整批只读一次快照，不为每个候选文件重扫 JSON。seq=null 表示正式绑定（含未分段旧会话）。
+  *otherBindings(sessionId: string) {
+    const rows = this.db.prepare(`SELECT s,seq,engine,native,NULL AS data FROM binding_segments WHERE s<>?
+      UNION ALL SELECT id,NULL,NULL,NULL,data FROM sessions WHERE id<>?`).iterate(sessionId, sessionId);
+    for (const row of rows) {
+      const s = row.s;
+      const seq = row.seq;
+      let { engine, native } = row;
+      if (seq === null) {
+        const record = JSON.parse(String(row.data));
+        if (record.sessionId !== s) throw new Error('正式绑定会话编号不符');
+        engine = record.account?.type;
+        native = record.native === undefined ? s : record.native?.id;
+      } else if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+        throw new Error('段号不合法');
+      }
+      if (typeof s !== 'string' || !s || !isMainEngineId(engine)) throw new Error('无法确认转录引用');
+      if (native === null && seq !== null && seq > 0) continue;
+      if (typeof native !== 'string' || !native.trim()) throw new Error('原生编号不合法');
+      yield { sessionId: s, seq, engine, native };
+    }
   }
 
   active(sessionId: string): BindingSegment | null {

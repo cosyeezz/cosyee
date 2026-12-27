@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { segmentProjectionFile, segmentPurgeTargets, segmentSources, type Segment } from './segmentSources.js';
+import { open, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Store } from '../engine/runtime/store.js';
+import { BindingSegments } from './bindingSegments.js';
+import { readPurgeIdentity, segmentProjectionFile, segmentPurgeTargets, segmentSources, type Segment } from './segmentSources.js';
 import type { ParsedHistory } from '../engine/shared/history.js';
 
 function segment(seq: number, engine: Segment['engine'], native: string | null = `n${seq}`): Segment {
@@ -17,7 +21,71 @@ function fixture() {
   return { native, runtime, parsedHistory, stat, adapter };
 }
 
+const purge = { otherBindings: () => [], readIdentity: async (file: string) => file.startsWith('engine-') ? 's' : 'n2' };
+
 describe('独立段文件', () => {
+  it('零段宿主与他会话后续原生同文件，双向保护；不同根不互挡', async () => {
+    const db = new Store(':memory:');
+    try {
+      const bindings = new BindingSegments(db['db']);
+      db['db'].exec(`INSERT INTO binding_segments VALUES
+        ('s',0,'claude','a','host','different',1,2,NULL,'initial','{}'),
+        ('z',0,'pi','a','host','p',1,2,NULL,'initial','{}'),
+        ('z',1,'claude','a','host','s',2,NULL,NULL,'engine','{}'),
+        ('s-1',0,'claude','a','host','x',1,NULL,NULL,'initial','{}')`);
+      const ports = { otherBindings: bindings.otherBindings.bind(bindings), readIdentity: async () => 's' };
+      const a = segmentSources([segment(0, 'claude', 'different'), segment(1, 'pi')], '', fixture());
+      const b = segmentSources(bindings.list(['z']), '', fixture());
+      for (const rows of [a, b]) expect((await segmentPurgeTargets(rows, ports)).skipped).toContainEqual({ root: 'native', id: 's', reason: 'shared' });
+      expect((await segmentPurgeTargets(a, ports)).targets).toEqual([{ root: 'runtime', id: 's-1' }]);
+    } finally { db.close(); }
+  });
+  it('无分段正式绑定也保护两根，绑定损坏或查询失败不删除', async () => {
+    const db = new Store(':memory:');
+    try {
+      const bindings = new BindingSegments(db['db']);
+      const rows = segmentSources([segment(0, 'pi'), segment(1, 'pi'), segment(2, 'claude')], '', fixture());
+      const otherBindings = vi.fn(bindings.otherBindings.bind(bindings));
+      const run = () => segmentPurgeTargets(rows, { ...purge, otherBindings });
+      for (const [id, type] of [['old','claude'], ['s-1','pi']] as const) {
+        db['db'].prepare('INSERT INTO sessions VALUES(?,?,?)').run(id, JSON.stringify({ sessionId: id, account: { type }, native: { kind: type, id: 'n2' } }), '1');
+      }
+      expect((await run()).skipped.map(r => [r.id, r.reason])).toEqual([['s-1','shared'], ['n2','shared']]);
+      expect(otherBindings).toHaveBeenCalledOnce();
+      for (const data of ['{', '{}', '{"sessionId":"old","account":{"type":"claude"},"native":{}}']) {
+        db['db'].prepare("INSERT OR REPLACE INTO sessions VALUES('old',?,'1')").run(data);
+        expect((await run()).targets).toEqual([]);
+      }
+      db['db'].exec('DROP TABLE sessions');
+      expect((await run()).skipped.map(r => r.reason)).toEqual(['unknown','unknown','unknown']);
+    } finally { db.close(); }
+  });
+  it('删除只读大文件头 64 KiB，越界身份不删除，不解析历史', async () => {
+    const file = join(process.env.COSYEE_HOME!, 'purge-large.jsonl');
+    const ports = fixture();
+    ports.native.mockResolvedValue({ file, dir: '' });
+    const rows = segmentSources([segment(0, 'claude')], '', ports);
+    const line = '{"sessionId":"s"}\n';
+    const large = JSON.stringify({ text: 'x'.repeat(2 ** 20) }) + '\n';
+    for (const [text, expected] of [['bad\n{}\n' + line + large, true], [large + line, false]] as const) {
+      await writeFile(file, text);
+      let bytes = 0;
+      const readIdentity = (path: string) => readPurgeIdentity(path, async name => {
+        const handle = await open(name, 'r');
+        return { close: () => handle.close(), async read(buffer: Buffer) {
+          const read = await handle.read(buffer);
+          bytes += read.bytesRead;
+          return read;
+        } };
+      });
+      const plan = await segmentPurgeTargets(rows, { ...purge, readIdentity });
+      expect(bytes).toBeGreaterThan(0);
+      expect(bytes).toBeLessThanOrEqual(65536);
+      expect(plan.targets.length).toBe(Number(expected));
+      if (!expected) expect(plan.skipped[0]?.reason).toBe('unknown');
+    }
+    expect(ports.parsedHistory).not.toHaveBeenCalled();
+  });
   it('零段沿用宿主名，后续段共用文件名和定位编号', () => {
     expect(segmentProjectionFile('s', 0)).toEqual({ id: 's', name: 's.jsonl' });
     expect(segmentProjectionFile('s', 12)).toEqual({ id: 's-12', name: 's-12.jsonl' });
@@ -41,7 +109,7 @@ describe('独立段文件', () => {
   it.each(['claude', 'agy'] as const)('永久删除只列出已打开段的文件身份，跳过未打开的 %s', async engine => {
     const ports = fixture();
     const rows = segmentSources([segment(0, 'codex'), segment(1, 'pi'), segment(2, 'claude'), segment(3, engine, null)], '', ports);
-    expect(await segmentPurgeTargets(rows, { sharedNative: () => false })).toEqual({ targets: [
+    expect(await segmentPurgeTargets(rows, purge)).toEqual({ targets: [
       { root: 'runtime', id: 's' }, { root: 'runtime', id: 's-1' }, { root: 'native', id: 'n2' },
     ], skipped: [] });
     expect((await rows[3]!.read()).status).toBe('unopened');
@@ -50,20 +118,19 @@ describe('独立段文件', () => {
   });
   it('删除跳过两根错属、身份不明和共享原生，缺失不报错，坏行有身份证明可删', async () => {
     const ports = fixture();
-    const rows = segmentSources([0,1,2,3,4,5,6].map(i => segment(i, i === 1 ? 'pi' : 'claude')), '', {
-      ...ports, parsedHistory: async (file, s) => {
-        if (s.seq === 3) throw new Error('无法读取');
-        if (s.seq === 4) throw Object.assign(new Error(), { code: 'ENOENT' });
-        return { ...await ports.parsedHistory(), identityMatches: s.seq === 2 ? null : s.seq > 2, badLines: true };
-      },
-    });
-    const sharedNative = vi.fn((_session: string, native: string) => native === 'n5');
-    const plan = await segmentPurgeTargets(rows, { sharedNative });
+    const rows = segmentSources([0,1,2,3,4,5,6].map(i => segment(i, i === 1 ? 'pi' : 'claude')), '', ports);
+    const otherBindings = vi.fn(() => [{ ...segment(1, 'claude', 'n5'), sessionId: 'z' }]);
+    const plan = await segmentPurgeTargets(rows, { otherBindings, readIdentity: async file => {
+      if (file.endsWith('n3.jsonl')) throw new Error('无法读取');
+      if (file.endsWith('n4.jsonl')) throw Object.assign(new Error(), { code: 'ENOENT' });
+      if (file.endsWith('n2.jsonl')) return null;
+      return file.endsWith('n6.jsonl') ? 'n6' : 'other';
+    } });
     expect(plan.targets).toEqual([{ root: 'native', id: 'n6' }]);
     expect(plan.skipped.map(s => [s.id, s.reason])).toEqual([
       ['s', 'mismatch'], ['s-1', 'mismatch'], ['n2', 'unknown'], ['n3', 'unknown'], ['n5', 'shared'],
     ]);
-    expect(sharedNative).toHaveBeenCalledWith('s', 'n5');
+    expect(otherBindings).toHaveBeenCalledWith('s');
   });
   it('身份不符不抢占同一文件', async () => {
     const ports = fixture();
@@ -75,7 +142,7 @@ describe('独立段文件', () => {
   });
   it('删除计划遇到非法原生文件身份时整体拒绝', async () => {
     const rows = segmentSources([segment(0, 'pi'), segment(1, 'claude', '../other')], '', fixture());
-    await expect(segmentPurgeTargets(rows, { sharedNative: () => false })).rejects.toThrow('文件编号不合法');
+    await expect(segmentPurgeTargets(rows, purge)).rejects.toThrow('文件编号不合法');
   });
   it('空文件、找不到和解析失败分开表示', async () => {
     const ports = fixture();

@@ -17,7 +17,11 @@ interface UsageData {
 }
 interface Ports {
   readJsonlPoints(file: string, opts: Parameters<typeof readJsonlPoints>[1], segment: Segment):
-    Promise<ReadDiagnostics & { points: CachePoint[] }>;
+    Promise<ReadDiagnostics & {
+      points: CachePoint[];
+      // 投影写入方保留的 message.id → requestId；未映射的点须已用请求编号或确认为独立历史。
+      projectionRequests?: ReadonlyMap<string, string>;
+    }>;
   aggregatePoints: typeof aggregatePoints;
   prices(engine: Segment['engine']): PriceTable;
   pricePoints: Transcripts['pricePoints'];
@@ -33,17 +37,19 @@ function bySegment(segments: readonly Segment[], data: UsageData) {
   }
   const result = new Map<number, Map<string, CachePoint>>();
   const unassigned: CachePoint[] = [];
+  const lateIds = new Set<string>();
   for (const { turnId, point } of data.runtime) {
     const owner = owners.get(turnId);
     if (owner === undefined) {
       unassigned.push(point);
+      lateIds.add(point.id);
       continue;
     }
     let points = result.get(owner);
     if (!points) result.set(owner, points = new Map());
     points.set(point.id, point);
   }
-  return { runtime: result, unassigned };
+  return { runtime: result, unassigned, lateIds };
 }
 
 export type UsageStatus = 'complete' | 'partial' | 'missing';
@@ -53,7 +59,7 @@ export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>
   if (!sources.length) return legacy();
   const data = await load();
   const { aggregatePoints } = ports;
-  const { runtime, unassigned } = bySegment(sources.map(s => s.segment), data);
+  const { runtime, unassigned, lateIds } = bySegment(sources.map(s => s.segment), data);
   const main: CachePoint[][] = [];
   const rows = [];
   for (let i = sources.length - 1; i >= 0; i--) {
@@ -66,14 +72,18 @@ export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>
     let complete = source.status === 'unopened' || source.status === 'empty';
     if (source.status === 'located' && !duplicate(source.key)) {
       try {
-        const read = await ports.readJsonlPoints(source.file, { skipSidechain: true, skipProjection: !!db || uncertain }, segment);
+        const read = await ports.readJsonlPoints(source.file, { skipSidechain: true, skipProjection: !!db }, segment);
         if (read.identityMatches === true && claim(source.key)) {
-          jsonl = read.points;
+          // 投影消息号可能是随机值。同轮、同 token 数都不证明是同一次请求。
+          jsonl = root === 'runtime' && (db || uncertain) ? read.points.filter(p => {
+            const request = read.projectionRequests?.get(p.id) ?? p.id;
+            return !lateIds.has(request) && !db?.has(request);
+          }) : read.points;
           complete = !read.badLines;
         }
       } catch { /* 定位后消失或损坏，仍保留运行库记录。 */ }
     }
-    const points = db ? [...jsonl.filter(p => !db.has(p.id)), ...db.values()] : jsonl;
+    const points = db ? [...jsonl, ...db.values()] : jsonl;
     main[i] = points;
     const status: UsageStatus = complete && !uncertain ? 'complete' : points.length ? 'partial' : 'missing';
     rows[i] = { seq, engine, status, usage: aggregatePoints(points), ...ports.pricePoints(points, ports.prices(engine)) };

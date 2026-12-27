@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { Stats } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { normalize } from 'node:path';
 import type { EngineAdapter } from '../engine/contract.js';
 import { isSafeId } from '../engine/shared/pathIds.js';
 import type { Transcripts } from './transcripts.js';
 import type { ParsedHistory } from '../engine/shared/history.js';
-import type { BindingSegment, BindingSegments } from './bindingSegments.js';
+import type { BindingSegment } from './bindingSegments.js';
 import type { SwitchIntent } from './coordinator/engineSwitchJournal.js';
 
 export type Segment = Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'firstTurn' | 'requestId' | 'native'> &
@@ -20,6 +21,15 @@ export interface ReadDiagnostics {
 export function segmentProjectionFile(sessionId: string, seq: number) {
   const id = seq === 0 ? sessionId : `${sessionId}-${seq}`;
   return { id, name: `${id}.jsonl` };
+}
+
+type Reference = Pick<Segment, 'sessionId' | 'engine' | 'native'> & { seq: number | null };
+type Target = { root: EngineAdapter['history']; id: string };
+
+function fileId(root: Target['root'], { sessionId, seq, native }: Reference) {
+  if (native === null) return null;
+  if (root === 'runtime') return segmentProjectionFile(sessionId, seq ?? 0).id;
+  return seq === 0 ? sessionId : native;
 }
 
 interface Ports {
@@ -51,7 +61,7 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
     if (seq !== index || sessionId !== segments[0]?.sessionId) throw new Error('分段目录不连续');
     const root = ports.adapter(engine).history;
     // 第零段沿用原宿主编号。非原生投影按宿主编号和段号命名，不信任原生路径。
-    const id = native === null ? null : root === 'runtime' ? segmentProjectionFile(sessionId, seq).id : seq === 0 ? sessionId : native;
+    const id = fileId(root, segment);
     const identity = digest([root, cwd, id, engine, native, sessionId, seq, segment.firstTurn, segment.requestId, segment.descriptionId]);
     function absent(status: Absent['status'], file?: string, stamp?: string): Absent {
       return { status, file, range: null, version: digest([identity, file, status, stamp]) };
@@ -81,14 +91,13 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
       owners.set(key, seq);
       return true;
     }
-    const history = (file: string) => ports.parsedHistory(file, segment);
     async function read(): Promise<Source> {
       const location = await locate();
       if (location.status !== 'located') return location;
       const { file, version, key } = location;
       if (duplicate(key)) return absent('duplicate', file, version);
       try {
-        const { parsed, badLines, identityMatches } = await history(file);
+        const { parsed, badLines, identityMatches } = await ports.parsedHistory(file, segment);
         if (identityMatches !== true) return absent('mismatch', file, version);
         if (!claim(key)) return absent('duplicate', file, version);
         if (badLines) return absent('corrupt', file, version);
@@ -100,27 +109,76 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
         return absent(failure(error), file, version);
       }
     }
-    return { segment, root, id, identity, locate, read, history, duplicate, claim, owns: (key: string) => owners.get(key) === seq };
+    return { segment, root, id, identity, locate, read, adapter: ports.adapter, duplicate, claim, owns: (key: string) => owners.get(key) === seq };
   });
 }
 
+// 两根均用顶层 sessionId。只信完整行；首条消息过大或前导元数据太长时宁可保留文件。
+type OpenPrefix = (file: string) => Promise<{ read(buffer: Buffer): Promise<{ bytesRead: number }>; close(): Promise<void> }>;
+export async function readPurgeIdentity(file: string, openPrefix: OpenPrefix = name => open(name, 'r')) {
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const handle = await openPrefix(file);
+  try {
+    const { bytesRead } = await handle.read(buffer);
+    const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
+    lines.pop();
+    for (const line of lines) {
+      if (!line.includes('"sessionId"')) continue;
+      try {
+        const id = JSON.parse(line)?.sessionId;
+        if (typeof id === 'string' && id) return id;
+      } catch { /* 坏行不证明身份。 */ }
+    }
+    return null;
+  } finally { await handle.close(); }
+}
+
+interface PurgePorts {
+  otherBindings(sessionId: string): Iterable<Reference>;
+  readIdentity(file: string): Promise<string | null>;
+}
+
 // 只交付文件身份；回收站仍须在删除前核对根、文件及附属目录，不能用原生引用拼路径。
-export async function segmentPurgeTargets(sources: ReturnType<typeof segmentSources>, bindings: Pick<BindingSegments, 'sharedNative'>) {
-  type Target = { root: 'native' | 'runtime'; id: string };
+export async function segmentPurgeTargets(sources: ReturnType<typeof segmentSources>, ports: PurgePorts) {
   const targets: Target[] = [];
   const skipped: (Target & { reason: 'unknown' | 'mismatch' | 'shared' })[] = [];
-  for (const { root, id, segment, locate, history } of sources) {
-    if (id === null || segment.native === null) continue;
+  const first = sources[0];
+  if (!first) return { targets, skipped };
+  const candidates = new Set<string>();
+  for (const { root, id } of sources) {
+    if (id === null) continue;
     if (!isSafeId(id)) throw new Error('转录文件编号不合法');
+    candidates.add(`${root}:${id}`);
+  }
+  const shared = new Set<string>();
+  let known = true;
+  try {
+    for (const ref of ports.otherBindings(first.segment.sessionId)) {
+      const root = first.adapter(ref.engine).history;
+      const id = fileId(root, ref);
+      if (id === null) continue;
+      if (!isSafeId(id) || (root !== 'runtime' && root !== 'native')) throw new Error('无效的转录引用');
+      const key = `${root}:${id}`;
+      if (candidates.has(key)) shared.add(key);
+    }
+  } catch { known = false; }
+  for (const { root, id, segment, locate } of sources) {
+    if (id === null) continue;
     const location = await locate();
     if (location.status === 'missing') continue;
+    if (!known || shared.has(`${root}:${id}`)) {
+      skipped.push({ root, id, reason: known ? 'shared' : 'unknown' });
+      continue;
+    }
     let match: boolean | null = null;
     if (location.status === 'located') {
-      try { match = (await history(location.file)).identityMatches; }
+      try {
+        const owner = await ports.readIdentity(location.file);
+        match = owner ? owner === (root === 'runtime' ? segment.sessionId : id) : null;
+      }
       catch (error) { if (failure(error) === 'missing') continue; }
     }
     if (match !== true) skipped.push({ root, id, reason: match === false ? 'mismatch' : 'unknown' });
-    else if (root === 'native' && bindings.sharedNative(segment.sessionId, segment.native)) skipped.push({ root, id, reason: 'shared' });
     else targets.push({ root, id });
   }
   return { targets, skipped };
