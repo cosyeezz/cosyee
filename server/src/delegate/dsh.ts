@@ -9,15 +9,12 @@ import semver from 'semver';
 import { cachedBinLookup, isFile } from '../cli/process.js';
 import { cosyeeHome, pathKey } from '../paths.js';
 
-/** 未登录时给用户 / 模型看的提示 */
-export const DSH_NOT_LOGGED_IN = 'DeepSeek Harness 尚未登录：请先在左下角账号菜单「管理账号」里添加 DeepSeek 账号或 API Key，再重试。';
-
 /** dsh 要求的最低 Node.js 版本（package.json engines：>=24.9） */
-export const DSH_MIN_NODE: readonly [number, number] = [24, 9];
+const DSH_MIN_NODE: readonly [number, number] = [24, 9];
 
 export const DSH_PACKAGE = '@deepseek-ai/dsh';
 
-export type DshInstallKind = 'npm' | 'custom';
+type DshInstallKind = 'npm' | 'custom';
 
 export interface DshInfo {
   /** dsh 的 node 入口（…/@deepseek-ai/dsh/lib/bin.js）；同时作为进程池分桶键 */
@@ -27,7 +24,7 @@ export interface DshInfo {
   installKind: DshInstallKind;
 }
 
-export interface DshResolveOptions {
+interface DshResolveOptions {
   platform?: NodeJS.Platform;
   homedir?: string;
 }
@@ -277,7 +274,7 @@ function fileSignature(p: string): { mtimeMs: number; size: number } | null {
  * 探测 `node --version`（同步；缓存 10 分钟且按可执行文件 mtime/size 签名失效：同路径替换后重测）；
  * 失败或输出不是有效版本返回 null。process.execPath 直接读 process.version，不计为探测。
  */
-export function probeNodeVersion(nodePath: string, timeoutMs = 8000): string | null {
+function probeNodeVersion(nodePath: string, timeoutMs = 8000): string | null {
   if (nodePath === process.execPath) return process.version;
   const sig = fileSignature(nodePath);
   if (!sig) return null;
@@ -358,13 +355,8 @@ export function resolveDshNode(binJs: string, env: NodeJS.ProcessEnv = process.e
   return resolved.node;
 }
 
-/** 安装包声明的有效 engines.node 范围；缺失/无效返回 null（表示走旧门槛兜底） */
-export function dshNodeRange(binJs: string): string | null {
-  return readDshEngine(binJs).range;
-}
-
 /** 解析结果与拒绝原因（可用性检查、模型发现与 spawn 共用同一结果/绝对路径） */
-export interface DshNodeResolution {
+interface DshNodeResolution {
   node: string;
   ok: boolean;
   /** 无兼容解释器时的简短版本提示（不含本地路径）；可用为 null */

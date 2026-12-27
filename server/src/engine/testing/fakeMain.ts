@@ -238,10 +238,6 @@ export class FakeMain implements V2MainEngine {
     if (!this.holdingForRestart && !this.draining) this.mailbox.releaseSync(this.sessionId, 'restart');
     this.wake();
   }
-  async resumeQueue(allowed: () => boolean) {
-    this.calls.push('resumeQueue');
-    if (allowed()) await this.mailbox.pump(this.sessionId);
-  }
   async resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {
     this.calls.push('resumeInterrupted:' + turnId);
     if (allowed()) this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);

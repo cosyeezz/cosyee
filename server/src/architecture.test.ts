@@ -22,6 +22,8 @@ import { isR3EntryFile, isR3ForbiddenTarget } from './architecture/rules.ts';
 import {
   scanArchitecture,
   scanR2InSourceFile,
+  scanR4InFile,
+  type R4Hit,
   scanR5InSourceFile,
   scanR5ShadowInterfacesInSourceFile,
   type ArchitectureScanResult,
@@ -164,6 +166,15 @@ describe('架构边界与依赖方向检查', () => {
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
   });
 
+  it('R4L: 直接用引擎名数组或 Set 判断的次数独立缩减', () => {
+    const diff = compareRuleR4(scan, exceptions, 'R4L');
+    expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
+    const hit = { file: 'web/src/extra.ts', line: 1, engine: 'agy', snippet: "['agy'].includes(id)" };
+    expect(shrinkExceptions({ ...scan, r4l: [...scan.r4l, hit] }, exceptions).ok).toBe(false);
+    const shrunk = shrinkExceptions({ ...scan, r4l: [] }, exceptions);
+    expect(shrunk).toMatchObject({ ok: true, next: { R4: exceptions.R4, R4L: [] } });
+  });
+
   it('R5: 同一事实的写入口只许收口、不许新增', () => {
     const diff = compareRuleR5(scan, exceptions);
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
@@ -189,12 +200,13 @@ describe('架构边界与依赖方向检查', () => {
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
   });
 
-  it('exceptions.json 按规则与文件排序，且六条规则原因均非空', () => {
+  it('exceptions.json 按规则与文件排序，且各规则原因均非空', () => {
     expect(exceptions).toEqual(sortExceptions(exceptions));
     for (const e of exceptions.R1) expect(e.reason.trim().length, `R1 ${e.from} -> ${e.to}`).toBeGreaterThan(0);
     for (const e of exceptions.R2) expect(e.reason.trim().length, `R2 ${e.file}`).toBeGreaterThan(0);
     for (const e of exceptions.R3) expect(e.reason.trim().length, `R3 ${e.from} -> ${e.to}`).toBeGreaterThan(0);
     for (const e of exceptions.R4) expect(e.reason.trim().length, `R4 ${e.file}`).toBeGreaterThan(0);
+    for (const e of exceptions.R4L) expect(e.reason.trim().length, `R4L ${e.file}`).toBeGreaterThan(0);
     for (const e of exceptions.R5) expect(e.reason.trim().length, `R5 ${e.fact} ${e.file}`).toBeGreaterThan(0);
     for (const e of exceptions.R6) expect(e.reason.trim().length, `R6 ${e.file}`).toBeGreaterThan(0);
   });
@@ -295,6 +307,221 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     expect(isR3EntryFile('server/src/accounts/route.ts')).toBe(false);
   });
 
+  function scanEngines(file: string, code: string) {
+    const hits: R4Hit[] = [], lists: R4Hit[] = [];
+    scanR4InFile(ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true), file, hits, lists);
+    return { r4: hits.map(h => h.engine), r4l: lists.map(h => h.engine) };
+  }
+
+  it('R4: 登记只认精确路径与该文件的引擎名，复制、改大小写和同目录新文件均不继承', () => {
+    const driver = 'server/src/engine/adapters/acp/driver.ts';
+    const code = "type === 'dsh'; 'pi' !== type; switch(type) { case 'claude': break }";
+    expect(scanEngines(driver, code).r4).toEqual(['pi', 'claude']);
+    for (const file of [driver.replace('driver', 'Driver'), driver.replace('driver', 'copy'), 'web/src/dev/new.ts']) {
+      expect(scanEngines(file, code).r4).toEqual(['dsh', 'pi', 'claude']);
+    }
+    expect(scanEngines('web/src/dev/ledger.tsx', "id === 'agy'; id === ('pi' as const)").r4).toEqual(['pi']);
+    expect(scanEngines('server/src/engine/adapters/acp/session.ts', code).r4).toEqual(['dsh', 'claude']);
+    expect(scanEngines('web/src/core/example.ts', "'pi' === 'pi'").r4).toEqual(['pi']);
+  });
+
+  it('R4L: 比较改为直接 includes 或 Set.has 仍报，声明和混合列表不计', () => {
+    const code = `
+      ['pi'].includes(id);
+      (new Set(['agy', 'codex'] as const)).has(id);
+      const names = ['agy']; const ids = new Set(['pi']);
+      ['claude', 'api'].includes(group); names.includes(id); ids.has(id);
+    `;
+    expect(scanEngines('web/src/core/example.ts', code)).toEqual({ r4: [], r4l: ['pi', 'agy,codex'] });
+    expect(scanEngines('web/src/dev/ledger.tsx', code).r4l).toEqual(['pi']);
+  });
+
+  it('R4: 开发夹具只允许 App 入口、开发页内部和测试引用，违规不能靠缩表放行', () => {
+    const base = os.tmpdir();
+    const root = fs.mkdtempSync(path.join(base, 'cosyee-r4-dev-'));
+    try {
+      const write = (file: string, text: string) => {
+        const full = path.join(root, file);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, text);
+      };
+      write('server/tsconfig.json', '{"compilerOptions":{"noLib":true}}');
+      write('web/src/dev/page.tsx', "import './mock';");
+      write('web/src/dev/mock.ts', 'export const mock = 1;');
+      const glob = "import.meta.glob(['./**/*.tsx', '!./dev/other.tsx']);";
+      write('web/src/App.tsx', glob);
+      write('web/src/page.test.ts', "import './dev/mock';");
+      write('web/src/other.ts', [
+        "import './dev/mock';", "import('./dev/page.tsx');", "export * from './dev/mock.js';",
+        "require('./sub/../dev/mock');", glob, "import.meta.glob('/src/dev/*.ts');",
+        "import.meta.glob(['./**/*.tsx', '!./dev/**']);",
+      ].join('\n'));
+      write('web/src/ui/deep.ts', [
+        "import '@icons/../web/src/dev/mock';", "import('/@fs/F:/x/web/src/dev/mock.ts');",
+        'import(`../dev/${name}.tsx?raw`);', "import('../dev/' + name);", "import.meta.glob('../DEV/*');",
+        "import.meta.glob('../{dev,core}/*.ts');", "import.meta.glob('../*/page.tsx');", "import.meta.glob('/src/**/*.ts');",
+        "new URL('../dev/mock.ts', import.meta.url);", "type M = import('../dev/mock').M;", "import mock = require('../dev/mock');",
+        // 以下都到不了开发页。
+        "import '@scope/dev-tools';", "import('../device/page');", "import.meta.glob('./portraits/**/*.svg');",
+        "import.meta.glob('../*.tsx');", "import.meta.glob('../../../design/designs/*.json');", "const text = './dev/mock';",
+      ].join('\n'));
+      write('shared/src/other.ts', "import '../../web/src/dev/mock';");
+      const result = scanArchitecture(root);
+      expect(result.r4DevImports.map(s => s.split(' 不得')[0]).sort()).toEqual([
+        '[R4] shared/src/other.ts:1', ...[1, 2, 3, 4, 5, 6, 7].map(i => `[R4] web/src/other.ts:${i}`),
+        ...Array.from({ length: 11 }, (_, i) => `[R4] web/src/ui/deep.ts:${i + 1}`),
+      ].sort());
+      expect(shrinkExceptions(result, loadExceptions(exceptionsPath)).ok).toBe(false);
+    } finally {
+      const rel = path.relative(base, root);
+      if (rel.startsWith('cosyee-r4-dev-') && !path.isAbsolute(rel) && !rel.includes(path.sep)) {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  function scanWrites(code: string) {
+    const { program, checker } = createInMemoryProgram({ '/writes.ts': code });
+    const hits: R5Hit[] = [];
+    scanR5InSourceFile(program.getSourceFile('/writes.ts')!, 'server/src/other.ts', checker, hits);
+    return hits.map(h => h.field);
+  }
+
+  it('R5: 写 sessions 表的语句一律命中，不按语句内容或调用形状放行', () => {
+    for (const sql of [
+      'INSERT OR REPLACE INTO sessions VALUES(?,?)',
+      'INSERT OR REPLACE INTO sessions VALUES(?,?,?)',
+      'UPDATE sessions SET version=? WHERE id=?',
+      "UPDATE sessions SET version=?, data=json_set(data,'$.account',json(?)) WHERE id=?",
+      'DELETE FROM sessions WHERE id=?',
+    ]) {
+      const text = JSON.stringify(sql);
+      for (const code of [
+        `${text};`,
+        `this.sql(${text}).run();`,
+        `this.sql(${text}.replace(/.*/, next));`,
+        `this.sql(${text} + suffix);`,
+        `const q = ${text}; const a = q; this.sql(a.replace(pattern, next));`,
+      ]) expect(scanWrites(code), code).toEqual(['sql:sessions']);
+    }
+    expect(scanWrites('this.sql(`UPDATE sessions SET version=? WHERE ${sameBinding}`)')).toEqual(['sql:sessions']);
+  });
+
+  it('R5: 收尾补丁始终命中，不根据 stringify 或 run 调用形状放行', () => {
+    const sql = 'INSERT INTO sessions (id,data,version) SELECT id,json_patch(data,?),version FROM sessions WHERE ${sameBinding} ON CONFLICT(id) DO UPDATE SET data=excluded.data';
+    const patch = (value: string, run = 'db.sql(save).run(data)', replace = "/\\s+/g, ' '") => scanWrites(`
+      const save = \`${sql}\`.replace(${replace});
+      const data = JSON.stringify(${value});
+      ${run};
+    `);
+    const fields = '{ requests: [], lastActiveAt: 1, lastContext: null }';
+    expect(patch(fields)).toEqual(['sql:sessions']);
+    expect(patch('{ requests: [], account: next }')).toEqual(['sql:sessions']);
+    expect(patch('unknown')).toEqual(['sql:sessions']);
+    expect(patch(`${fields}, (k,v) => k ? v : {account:next}`)).toEqual(['sql:sessions']);
+    expect(patch(fields, `function exec(q:string) { return {run(p:string) { db.sql(q).run(JSON.stringify({account:next})) }} }
+      exec(save).run(data)`)).toEqual(['sql:sessions']);
+    expect(patch(fields, undefined, `'json_patch(data,?)', "json_set(data,'$.account',?)"`)).toEqual(['sql:sessions']);
+    expect(patch(fields, `db.sql(save).run(data); const obj={save}; db.sql(obj.save).run(JSON.stringify({account:next}))`)).toEqual(['sql:sessions']);
+  });
+
+  it('R5: 引号、方括号、两段字面量和冲突更新不隐藏 SQL 写入', () => {
+    for (const query of ['UPDATE "sessions" SET data=?', 'DELETE FROM [sessions]', 'UPDATE\nsessions\nSET data=?']) {
+      expect(scanWrites(JSON.stringify(query))).toEqual(['sql:sessions']);
+    }
+    for (const query of [
+      'UPDATE "accounts" SET place=?', 'UPDATE accounts SET "place"=?', 'UPDATE [accounts] SET [place]=?',
+      'INSERT INTO `accounts` (`id`, `place`) VALUES(?,?)',
+      'INSERT INTO accounts(id) VALUES(?) ON CONFLICT(id) DO UPDATE SET place=?',
+      'INSERT INTO [accounts](id) VALUES(?) ON CONFLICT(id) DO UPDATE SET label=?, [place]=?',
+    ]) expect(scanWrites(JSON.stringify(query)), query).toEqual(['sql:accounts.place']);
+    expect(scanWrites('"UPDATE accounts SET label=? WHERE place=?"')).toEqual([]);
+    expect(scanWrites('"UPDATE " + "sessions SET data=?"')).toEqual(['sql:sessions']);
+    expect(scanWrites('"UPDATE sessions SET " + "data=?"')).toEqual(['sql:sessions']);
+    expect(scanWrites('"UPDATE accounts SET " + "place=?"')).toEqual(['sql:accounts.place']);
+  });
+
+  it('R5: 账号记录与库表位置写入，非位置列不报', () => {
+    expect(scanWrites(`
+      interface AccountRecord { place?: string }
+      declare const row: AccountRecord;
+      row.place = 'vm';
+      'UPDATE accounts SET place=? WHERE id=?';
+      'INSERT INTO accounts(id,place) VALUES(?,?)';
+      'UPDATE accounts SET label=? WHERE id=?';
+    `)).toEqual(['AccountRecord.place', 'sql:accounts.place', 'sql:accounts.place']);
+  });
+
+  it('R5: 反序列化和落盘副本也登记写入，不能靠函数名判定是否共享', () => {
+    expect(scanWrites(`
+      interface PersistedState { sessionConfigs: Record<string,string>; forks: Record<string,string>; unknownSessionConfigs?: Record<string,string> }
+      declare const live: PersistedState;
+      function emptyState(): PersistedState { return { sessionConfigs: {}, forks: {} }; }
+      function sanitize() {
+        const fresh = emptyState();
+        fresh.sessionConfigs.a = 'x';
+        live.sessionConfigs.a = 'x';
+        return fresh;
+      }
+      function save() {
+        const copy = { ...live, sessionConfigs: { ...live.sessionConfigs } } as PersistedState;
+        copy.sessionConfigs.a = 'x';
+        delete copy.unknownSessionConfigs;
+        copy.forks.a = 'x';
+        delete live.unknownSessionConfigs;
+        const json = JSON.stringify(stateForDisk(copy));
+      }
+    `)).toEqual(['sessionConfigs', 'sessionConfigs', 'sessionConfigs', 'unknownSessionConfigs', 'forks', 'unknownSessionConfigs']);
+  });
+
+  it('R5: 功能开关不算位置，账号别名和同名局部变量写 place 仍报', () => {
+    expect(scanWrites(`
+      interface PersistedState { features: { enabled: boolean } }
+      interface AccountRecord { place: string }
+      declare const s: PersistedState, row: AccountRecord;
+      s.features = {enabled:true};
+      const features = s.features;
+      features.enabled = false;
+      function move() {
+        let features = row;
+        features = row;
+        features.place = 'vm';
+      }
+    `)).toEqual(['AccountRecord.place']);
+  });
+
+  it('R5: 新状态发布、接入活字典和浅复制后修改或删除嵌套记录仍报', () => {
+    const state = `
+      interface PersistedState { sessionConfigs: Record<string,{model:string}> }
+      let live: PersistedState;
+      function emptyState(): PersistedState { return {sessionConfigs:{}}; }
+    `;
+    const sanitize = (code: string) => scanWrites(`${state} function sanitize() {
+      const s = emptyState();
+      ${code};
+      return s;
+    }`);
+    expect(sanitize('live=s;\ns.sessionConfigs.x={model:"x"}')).toEqual(['sessionConfigs']);
+    expect(sanitize('s.sessionConfigs=live.sessionConfigs;\ndelete s.sessionConfigs.x')).toEqual(['sessionConfigs', 'sessionConfigs']);
+    const flush = (code: string) => scanWrites(`${state} function flush() {
+      const s = {...live, sessionConfigs:{...live.sessionConfigs}} as PersistedState;
+      ${code};
+      const json = JSON.stringify(stateForDisk(s));
+    }`);
+    expect(flush('s.sessionConfigs.x.model="x"')).toEqual(['sessionConfigs']);
+    expect(flush('delete s.sessionConfigs.x.model')).toEqual(['sessionConfigs']);
+    // 发布副本整体替换字典，随后又写入该字典，两处都要登记。
+    expect(flush('live=s;\ns.sessionConfigs.x={model:"x"}')).toEqual(['sessionConfigs', 'sessionConfigs']);
+  });
+
+  it('R5: 真写会话状态不能被当成初始化', () => {
+    expect(scanWrites(`
+      interface PersistedState { unread: Record<string,boolean> }
+      declare const live: PersistedState;
+      live.unread.a = true;
+    `)).toEqual(['unread']);
+  });
+
   it('R5: 识别括号访问、??=、delete、Object.assign、别名解构、集合变更、SQL REPLACE/INSERT OR、DELETE 与任意文件写 session-engines.json', () => {
     const typesDef = `
       export interface PersistedState {
@@ -314,7 +541,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
           active: string | null;
           sessions: Record<string, string>;
         };
-        features?: { placement?: string; observability?: boolean };
+        features?: { observability?: boolean };
       }
       export interface PlacementState {
         saved: string;
@@ -346,11 +573,8 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         Object.assign(s, { planOrigins: {} });
         // 5. 数组变更（非属主写入 plans -> session-state 越界）
         s.plans[id].push({ id: 'p1' });
-        // 6. features 整体写入、回滚与 settings.placement.saved
-        const before = s.features;
-        s.features = { ...before, observability: true };
+        // 6. 显式位置字段
         settings.placement.saved = 'wsl2';
-        s.features = before;
         // 7. 旧消息表删除和普通插入也计为写入
         const del = 'DELETE FROM inputs WHERE s=?';
         const insert = 'INSERT INTO inputs(s,id,item) VALUES(?,?,?)';
@@ -382,6 +606,10 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         other.features = { placement: 'direct' };
         // 1b. FeatureSettings.placement.problem 不是运行位置配置，不应误报
         settings.placement.problem = 'wsl unavailable';
+        const before = s.features;
+        s.features = { ...before, observability: true };
+        s.features.observability = false;
+        s.features = before;
         // 2. 纯读取 PersistedState 不应误报
         const x = s.sessionConfigs[id];
         const keys = Object.keys(s.plans);
@@ -418,7 +646,6 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       'session-binding:forks',
       'session-binding:planOrigins',
       'session-state:plans',
-      'account-placement:features',
       'account-placement:FeatureSettings.placement.saved',
       'message-queue:sql:inputs',
       'session-binding:sql:sessions',

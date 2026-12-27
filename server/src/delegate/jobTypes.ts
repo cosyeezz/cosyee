@@ -28,7 +28,7 @@ export interface DelegateRouteChoice {
 }
 
 /** 路线链里 afterGroup 之后的下一个可用账号类型（中途失效提示用） */
-export interface DelegateChainInfo {
+interface DelegateChainInfo {
   /** 该代理类型所在的路线链是否配了备选 */
   hasChain: boolean;
   next: { group: DelegateAccountGroup; label: string } | null;

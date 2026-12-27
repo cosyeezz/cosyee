@@ -4,7 +4,7 @@ import {
   codexDefaultEffortLabel,
   codexDefaultEffortNote,
   codexEfforts,
-  codexModelEfforts,
+  fitMainEffort,
   effortLabel,
   fitCodexDelegateEffort,
   fitCodexEffort,
@@ -28,9 +28,28 @@ describe('core/effort', () => {
       .toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
     expect(codexEfforts([])).toEqual([]);
     expect(codexEfforts(undefined)).toEqual([]);
-    expect(codexModelEfforts('astra', [{ value: 'astra', efforts: ['low', 'persistent'] }])).toEqual(['low', 'persistent']);
-    expect(codexModelEfforts('missing', [{ value: 'astra', efforts: ['low'] }])).toBeUndefined();
-    expect(codexModelEfforts('astra', null)).toBeUndefined();
+  });
+
+  it('Pi 未声明档位时保留合法动态值，不透传非法输入', () => {
+    const list = [{ value: 'p', displayName: 'P' }];
+    expect(fitMainEffort('pi', 'vendor.custom', 'p', list)).toBe('vendor.custom');
+    expect(fitMainEffort('pi', 'vendor/custom', 'p', list)).toBe('medium');
+  });
+
+  it('未知、无档位、模型默认和显式关闭不混用', () => {
+    const list = [{ value: 'a', displayName: 'A', efforts: ['none', 'low'] },
+      { value: 'b', displayName: 'B', efforts: [] }, { value: 'c', displayName: 'C' }];
+    expect(fitMainEffort('codex', 'high', 'a', null)).toBe('high');
+    expect(fitMainEffort('codex', 'high', 'missing', list)).toBe('high');
+    expect(fitMainEffort('codex', 'high', 'c', list)).toBe('high');
+    expect(fitMainEffort('codex', 'high', 'b', list)).toBe('default');
+    expect(fitMainEffort('codex', 'none', 'a', list)).toBe('none');
+    expect(fitMainEffort('codex', 'default', 'a', list)).toBe('default');
+    expect(fitMainEffort('pi', 'high', 'b', list)).toBe('none');
+    expect(fitMainEffort('pi', 'high', 'c', list)).toBe('high');
+    expect(fitMainEffort('dsh', 'high', 'c', list)).toBe('default');
+    expect(fitMainEffort('codebuddy', 'custom', 'a', [{ ...list[0]!, efforts: ['custom'] }])).toBe('custom');
+    expect(fitMainEffort('kirocli', 'low', 'a', list)).toBe('default');
   });
 
   it('默认项备注 / 下拉标签写出真实默认档位，缺失时只说「默认」', () => {

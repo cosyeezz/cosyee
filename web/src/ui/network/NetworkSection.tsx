@@ -3,7 +3,7 @@ import { TOPOLOGY_ROUTES, type TopologyView } from '@cosyee/shared';
 import { socket } from '../../core/api';
 import { Fold, useFoldOpen, type FoldTone } from '../context/Fold';
 import { Button, Dialog, Switch, Text } from '../kit';
-import { TopologyModel, vmSessions } from '../evolve/topology/topology';
+import { TopologyModel, vmStopWarning } from '../evolve/topology/topology';
 import './NetworkSection.css';
 
 export interface NetworkSectionProps {
@@ -122,7 +122,7 @@ export function NetworkSection({ onOpen }: NetworkSectionProps) {
   if (support !== 'yes') return null;
 
   const { text: statusText, tone } = statusInfo(view, error, pendingTarget, busy);
-  const activeSessions = view ? vmSessions(view) : 0;
+  const stopWarning = vmStopWarning(view?.vmSessions);
 
   const isVmMode = !!view && !view.readOnly;
   const vm = view?.vm;
@@ -145,7 +145,7 @@ export function NetworkSection({ onOpen }: NetworkSectionProps) {
       runStart();
       return;
     }
-    if (activeSessions > 0) {
+    if (stopWarning) {
       setConfirmStop(true);
       return;
     }
@@ -285,7 +285,7 @@ export function NetworkSection({ onOpen }: NetworkSectionProps) {
             </>
           )}
         >
-          <Text variant="body">有 {activeSessions} 个会话会断开，确认要关闭虚拟机吗？</Text>
+          <Text variant="body">{stopWarning}确认要关闭虚拟机吗？</Text>
         </Dialog>
       )}
     </Fold>

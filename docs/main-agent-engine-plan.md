@@ -24,7 +24,7 @@
 | 9 | `systemPrompt/assemble.ts`：`assembleMainPrompt` 加可选参数 `engine`，默认 `'claude'` 时输出与现在逐字相同；新引擎换成对应的工具名说明、MEMORY.md 索引、skills 清单 | 现有提示词写的是 cc 的工具名和机制 | 加一条快照测试：cc 输出必须与改前逐字一致 |
 | 10 | `engine/agy/`：`AgyEngine`（每会话一个 `agy acp` 进程）、ACP→归一化事件、hooks 桥（`cosyee-engine-hook` 小 CLI + `hooks.json`）、权限 / elicitation 映射 | agy 主引擎本体 | 新目录；不复用 `AcpPool.run`（它在 busy 时拒绝、只发 text），可抽用其中的进程启动与 env 工具函数 |
 | 11 | `engine/pi/`：`PiEngine`（每会话一个 `pi --mode rpc` + `-e cosyee-pi-ext`）、扩展本体（本地 WS 连宿主、桥工具代理、计划模式拦截、压缩钩子、隐藏注入） | pi 主引擎本体 | 新目录；扩展作为资源文件随包分发，不打进 esbuild 主 bundle |
-| 12 | 账号 / 额度 / 账本：`engine/<id>/account.ts`，复用 `accounts/agy-env.ts`、`pi-env.ts`、`AgyUsageAdapter` / `PiUsageAdapter`；`ClaudeSessionCollector` 按引擎换成对应的 collector | 换号、交接、额度提示、用量账本 | `manager.ts` 的 `switchSessionAccount` 按引擎能力分流（§3.12） |
+| 12 | 账号 / 额度 / 账本：`engine/<id>/account.ts`，复用 `accounts/agy-env.ts`、`pi-env.ts`、`AgyUsage` / `PiSession`；`ClaudeSessionCollector` 按引擎换成对应的 collector | 换号、交接、额度提示、用量账本 | `manager.ts` 的 `switchSessionAccount` 按引擎能力分流（§3.12） |
 | 13 | 前端：新建会话时选引擎；模型选择器按引擎取模型列表（`GET /api/engines`）；按 `caps` 隐藏不支持的操作（rewind 等）；`foreignTool.ts` 补 agy 的工具名 | 唯一必须新增的界面；消息渲染路径不变 | 改动小；没有绑定记录的会话按 cc 处理，界面不变 |
 | 14 | `http.ts` 的 `validateConfig` 按引擎校验 model（新引擎的 model 从引擎模型列表校验） | 现在的正则只认 claude 的 model id（`runner.ts:372`） | cc 分支不变 |
 | 15 | **沉淀 skill**：用 `cosyee:builtin-skill-creator` 新建内置 skill「engine-onboarding」（接入主代理） | 用户要求：以后把其他后端提升为主代理时照着做 | 新增一个内置 skill，需要在仓库里逐项登记 |
@@ -145,7 +145,7 @@ Hooks 沿用 RunnerHooks 的 17 个事件，名字不变，Manager 的监听代�
 | 3.11 编排 MCP | 桥（http） | 扩展经 WS 代理同一个 handler | 无 | `CosyeeMcp` 增加按会话取 handler 的入口 |
 | 3.12 账号 / 换号 / 交接 | 换号：先排空 → 停进程 → 把 `conversations/<sid>.db`（含 wal）复制到新账号目录 （含 wal / shm）→ 用新账号 `session/load`（spike 已实测通过）；交接（新建同引擎会话 + 交接摘要，`handoff.ts`）只作失败兜底 | 换号：停进程 → 换 `PI_CODING_AGENT_DIR` → 用同一个 `--session` 文件（调研已确认可行） | 无 | `switchSessionAccount` 按引擎分流，cc 分支保持原样 |
 | 3.13 额度 / 限流 | 识别文本 `⚠ Individual quota reached…`（已有正则，`agyAcp.ts:26-62`）→ `rateLimit` 事件 → `onStopped`；`agy usage --json` 接 `UsageProvider` | 从文本识别（`pi-status.ts:248-254`）；没有额度查询接口 | pi 不显示剩余额度 | 无 |
-| 3.14 用量账本 | 用 `AgyUsageAdapter` 写账本 | 用 `PiUsageAdapter` 写账本 | 订阅制的 cost 记 0 | createRunner 的 collector 改由工厂注入 |
+| 3.14 用量账本 | 用 `AgyUsage` 写账本 | 用 `PiSession` 写账本 | 订阅制的 cost 记 0 | createRunner 的 collector 改由工厂注入 |
 | 3.15 模型切换 | `set_model`（实测返回 `{}`）；effort 映射到 `thought_level`（low / medium / high / xhigh）；也可以直接选带档位的 model id | `set_model`（spike 实测运行中调用生效且不重置思考等级）；effort 变化时再发 `set_thinking_level`；可在流式中调用 | 新引擎没有 cc 的 `max` effort 和 ultracode，前端按引擎隐藏 | `validateConfig` 按引擎分流 |
 | 3.16 轮间提醒注入（collectPendingContext / 委派完成 / init notes） | 默认用 prompt 前缀：在 ContentBlock 数组里加一个 `<system-reminder>` 文本块，jsonl 里记成 isMeta；S5 已通过，可改走 PreInvocation（按每次模型调用触发，宿主按提醒 id 幂等去重） | 用扩展 `sendMessage({display:false, deliverAs:'nextTurn'})`，运行中用 `'steer'` | agy 的前缀会进 agy 自己的历史，不影响 Cosyee 显示 | 无 |
 | 3.17 连续查找提醒（PostToolBatch） | PostToolUse hook 的 `overwriteResult`：在工具结果后追加提醒 | 扩展的 `tool_result` 钩子：追加到结果末尾 | 提醒的粒度是单个工具，不是一批工具 | 无 |

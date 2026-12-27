@@ -12,7 +12,7 @@ import type {
   DesignCodegenResult,
 } from '@cosyee/shared';
 import { isInside } from '../files.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { HttpError } from '../workspaces.js';
 import { runSpec } from './designApi.js';
 

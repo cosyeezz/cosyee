@@ -358,15 +358,14 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
   codebuddy: {
     kind: 'codebuddy',
     family: 'codebuddy',
-    places: ['host'],
-    vmUnavailableReason: '此类型当前仅支持在本机运行',
+    places: ['host', 'vm'],
     canMoveLocalDefault: false,
     loginMethods: [
       {
         id: 'browser',
         authCode: 'none',
         label: '浏览器登录',
-        places: ['host'],
+        places: ['host', 'vm'],
         fields: [{ name: 'label', label: '备注名', type: 'text', required: false }],
       },
       {
@@ -382,7 +381,7 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
     supportsRelogin: true,
     supportsTest: true,
     supportsModels: true,
-    actions: [{ name: 'create-main', label: '绑定到主账号' }],
+    actions: [{ name: 'create-main', label: '绑定到主账号', places: ['host'] }],
   },
   dsh: {
     kind: 'dsh',

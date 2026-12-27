@@ -1,14 +1,13 @@
 // 「交给新会话」确认框：先用「整理用」的账号 / 模型把未完成的工作写成交接说明，再交给「新会话用」的账号 / 模型继续。
 // 两组各有账号（写明能不能用与各窗口剩余，打开期间定时刷新额度）、模型、思考程度下拉；模型按账号取，默认值规则见 handoffDefaults。
-// 「新会话用」可切换引擎类型（Claude / Agy / Pi / Codex），账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
+// 「新会话用」可切换主会话引擎类型，账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
 // 执行状态只用于提示，等待由服务端处理。
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Effort, HandoffChoice, HandoffPref, SessionConfig } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
 import type { EngineId } from '../../core/api';
-import { modelAvailable } from '../../app/useDraftModelMemory';
-import { initialEffort } from '../../core/effort';
+import { fitMainEffort, initialEffort, mainEffortOptions, usesAccountCatalog, usesDynamicCatalog } from '../../core/effort';
 import { ENGINE_NAME } from '../../core/engineNames';
 import { DraftEnginePicker, type EngineCatalog } from '../composer/DraftEnginePicker';
 import { defaultModelConfig, lowText, useLiveQuota, type AccountModelSource } from './SwitchAccountDialog';
@@ -16,7 +15,7 @@ import { accountAvail, recommendAccount, type AvailQuota } from './accountAvail'
 import { AccountAvailRow } from './AccountAvailRow';
 import { handoffDefaults } from './handoffDefaults';
 import {
-  NO_MODEL_SOURCE, clampEffortFor, effortOptionList, effortSelectHint, effortSelectLabel, modelOptionList,
+  NO_MODEL_SOURCE, effortSelectHint, effortSelectLabel, modelOptionList,
 } from './modelPick';
 import './HandoffDialog.css';
 
@@ -96,17 +95,22 @@ export function resolveGroup(
   defaults: SessionConfig,
   engine?: EngineId,
 ): HandoffChoice {
-  const src = models?.[g.account] ?? NO_MODEL_SOURCE;
+  let src = models?.[g.account] ?? NO_MODEL_SOURCE;
+  // 非账号目录按服务端的精确 ID 校验，不用 Claude 的别名或日期匹配；目录默认项排第一，回落时先选它。
+  const list = !usesAccountCatalog(engine) && src.list?.length
+    ? [...src.list].sort((a, b) => Number(!!b.isDefault) - Number(!!a.isDefault))
+    : undefined;
+  if (list) src = { ...src, list };
   const base = defaultModelConfig(g.account, memory, defaults, src, engine);
   // Pi 目录未知时只沿用本组或该账号的记忆，不从全局占位配置补模型或档位。
-  if (engine === 'pi' && !Array.isArray(src.list)) {
+  if (usesDynamicCatalog(engine) && !Array.isArray(src.list)) {
     const known = g.model ? g : memory?.[g.account];
     return { account: g.account, model: known?.model ?? '', ...(known?.effort ? { effort: known.effort } : {}) };
   }
-  // 初值为空或 Pi 模型已移除时，模型和强度一起回落。
-  const useBase = !g.model || (engine === 'pi' && modelAvailable(g.model, src, engine) === false);
-  const model = useBase ? base.model : g.model!;
-  const effort = clampEffortFor(useBase ? base.effort : g.effort ?? base.effort, model, src, engine);
+  const useBase = !g.model || (list && !list.some(m => m.value === g.model));
+  let model = useBase ? base.model : g.model!;
+  if (useBase && list && !list.some(m => m.value === model)) model = list[0]!.value;
+  const effort = fitMainEffort(engine, useBase ? base.effort : g.effort ?? base.effort, model, src.list);
   return { account: g.account, model, ...(effort ? { effort } : {}) };
 }
 
@@ -153,12 +157,12 @@ export function HandoffGroup({
   const src = models?.[value.account] ?? NO_MODEL_SOURCE;
   const loading = !!models?.[value.account]?.loading;
   const eff = resolveGroup(value, models, memory, defaults, engine);
-  const pi = engine === 'pi';
-  const dynamic = !!engine && engine !== 'claude';
-  const missing = dynamic && !Array.isArray(src.list);
-  const empty = dynamic && src.list?.length === 0;
+  const dynamic = usesDynamicCatalog(engine);
+  const external = !usesAccountCatalog(engine);
+  const missing = external && !Array.isArray(src.list);
+  const empty = external && src.list?.length === 0;
   const modelOptions = useMemo(() => missing || empty ? [] : modelOptionList(src, eff.model, engine), [missing, empty, src, eff.model, engine]);
-  const effortOptions = missing || empty ? [] : effortOptionList(eff.model, src, engine);
+  const effortOptions = missing || empty ? [] : mainEffortOptions(engine, eff.model, src.list, 'select');
   const avail = acc ? accountAvail(acc, now) : null;
   const remain = avail?.remain ?? null;
   const low = remain !== null && remain < LOW_PCT;
@@ -197,7 +201,7 @@ export function HandoffGroup({
         />
       </div>
       <div className="cz-handoff__cfg">
-        {empty || (missing && !onNeedModels && (pi || !eff.model)) ? (
+        {empty || (missing && !onNeedModels && (dynamic || !eff.model)) ? (
           <p className="cz-handoff__note" role="status">{empty ? '该账号暂无可用模型' : '正在加载模型…'}</p>
         ) : (<>
           <div className="cz-handoff__field">
@@ -212,12 +216,12 @@ export function HandoffGroup({
               options={missing ? [{ value: 'loading', label: '正在加载模型…', disabled: true }] : modelOptions.map((o) => ({
                 value: o.id,
                 label: o.label,
-                ...(pi && o.description && o.description !== o.label ? { title: o.description } : {}),
+                ...(dynamic && o.description && o.description !== o.label ? { title: o.description } : {}),
               }))}
-              onValueChange={(model) => onChange({ account: value.account, model, effort: clampEffortFor((eff.effort ?? initialEffort(engine)) as Effort, model, src, engine) })}
+              onValueChange={(model) => onChange({ account: value.account, model, effort: fitMainEffort(engine, eff.effort ?? initialEffort(engine), model, src.list) })}
               renderOption={(o) => {
                 const desc = modelOptions.find((x) => x.id === o.value)?.description;
-                if (pi) return <span>{o.label}</span>;
+                if (dynamic) return <span>{o.label}</span>;
                 return desc ? <span>{o.label} · {desc}</span> : <span>{o.label}</span>;
               }}
             />
@@ -235,16 +239,16 @@ export function HandoffGroup({
                 disabled={disabled || loading}
                 options={effortOptions.map((e) => ({
                   value: e.id,
-                  label: pi
+                  label: dynamic
                     ? effortSelectLabel(e)
                     : e.disabled
                       ? `${e.label}（${e.reason ?? '暂不支持'}）`
                       : e.description && e.description !== e.label ? `${e.label} · ${e.description}` : e.label,
-                  ...(pi ? { title: effortSelectHint(e) } : {}),
+                  ...(dynamic ? { title: effortSelectHint(e) } : {}),
                   disabled: e.disabled,
                 }))}
                 onValueChange={(v) => onChange({ account: value.account, model: eff.model, effort: v as Effort })}
-                renderOption={pi ? (o) => {
+                renderOption={dynamic ? (o) => {
                   return <span>{o.label}</span>;
                 } : undefined}
               />
@@ -337,8 +341,8 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
   // 交接必须有两个实际模型。目录未知可沿用已有值，明确为空则不能提交。
   const modelBlocked = (engine: EngineId, source: HandoffTargetSource, group: GroupState) => {
     const list = source.models?.[group.account]?.list;
-    if (engine !== 'claude' && list?.length === 0) return true;
-    if (engine === 'pi' && !list && !source.onNeedModels) return true;
+    if (!usesAccountCatalog(engine) && list?.length === 0) return true;
+    if (usesDynamicCatalog(engine) && !list && !source.onNeedModels) return true;
     return !(group.model || resolveGroup(group, source.models, source.memory, source.defaults, engine).model).trim();
   };
   const blocked = !!notice || !usableIn(accounts, state.organize.account) || !usableIn(tgtAccounts, state.target.account)

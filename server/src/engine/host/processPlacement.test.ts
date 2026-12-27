@@ -77,16 +77,33 @@ it('服务启动时不自动打开虚拟机，退出经由 VmLifecycle 关闭运
     },
   };
   try {
-    const first = await openProcessPlacement(root, setting, { places: defaultPlaces });
+    const refs = [vmAccount, { ...vmAccount, accountId: 'host' }];
+    const first = await openProcessPlacement(root, setting, {
+      places: { placeOf: ref => ref.accountId === 'host' ? 'host' : 'vm' },
+      accounts: async () => refs.map(ref => ({ ref, state: 'unknown', label: ref.accountId, groupLabel: ref.type, isDefault: false })),
+    });
     await new Promise(r => setTimeout(r, 30));
     expect(ensure).not.toHaveBeenCalled();
     expect(first.vmLifecycle.activeUses()).toBe(0);
 
     // 按需启动一次后，关闭服务会通过 VmLifecycle 停机并归零占用
-    const lease = await first.vmLifecycle.acquire({ kind: 'session', id: 's1' }, { start: true });
+    const leaves = await Promise.all(refs.map(ref => first.routing.gate.enter(ref, {
+      label: '引擎会话', sessionId: ref.accountId, stop: async () => {},
+    })));
+    const lease = await first.vmLifecycle.acquire({ kind: 'session', id: 'session:s1' }, { start: true });
+    const boot = await first.vmLifecycle.acquire({ kind: 'session', id: 'sandbox-open:b' }, { start: true });
+    const view = await first.topology.view();
+    expect(view.members.map(m => m.active)).toEqual([1, 1]);
+    expect(view.vmSessions).toBe(1);
+    boot.release();
+    const child = await first.vmLifecycle.acquire({ kind: 'delegate', id: 'delegate:s2' }, { start: true });
+    expect((await first.topology.view()).vmSessions).toBe(2);
+    child.release();
+    leaves.forEach(leave => leave());
     expect(ensure).toHaveBeenCalledTimes(1);
     expect(first.vmLifecycle.activeUses()).toBe(1);
     lease.release();
+    expect((await first.topology.view()).vmSessions).toBe(0);
     await first.close();
     expect(stop).toHaveBeenCalledTimes(1);
     expect(first.vmLifecycle.activeUses()).toBe(0);

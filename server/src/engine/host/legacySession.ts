@@ -2,6 +2,7 @@ import { isDelegateBackendId, isDelegateEffort, type DelegateBackendId } from '@
 import type { Manager } from '../../claude/manager.js';
 import type { BackendResult } from '../../delegate/backend.js';
 import type { LegacySessionPort, LegacyTurnRequest, LegacyTurnResult } from '../../scheduler/legacySession.js';
+import { delegateEfforts } from '../../workspaces.js';
 import { assistantText, cancelMessage } from '../consumers/turn.js';
 import type { EngineSession } from '../contract.js';
 import type { Store } from '../runtime/store.js';
@@ -208,7 +209,8 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     if (before.kind === 'ended') return ended(before, s, false);
     if (before.kind !== 'absent') return { state: 'unknown', reason: '上次运行的回合没有结束记录' };
     if (marked(s, r.runId)) return { state: 'unknown', reason: '上次运行的消息记录已不在会话里' };
-    const effort = isDelegateEffort(r.effort) ? r.effort : engine === 'codex' ? null : 'none';
+    const effort = !delegateEfforts(engine, 'task').length ? null
+      : isDelegateEffort(r.effort) ? r.effort : engine === 'codex' ? null : 'none';
     const resume = { model: r.model || null, effort } as const;
     let accepted = false;
     for (;;) {

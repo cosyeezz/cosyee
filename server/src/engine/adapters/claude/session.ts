@@ -3,9 +3,7 @@ import { appendHandoff, classifyBackgroundTask, HANDOFF_BLOCK, preferContextWind
 import { fault, notSent, toEngineError, type DriverCompactOptions, type DriverContext, type DriverEvent, type DriverMessage, type DriverPatch,
   type DriverSession, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { SessionSpec } from '../../spec.js';
-import { PLAN_APPROVED_NOTE } from '../../../claude/notices.js';
-import { sanitizeQuestions } from '../../../claude/promptStore.js';
-import type { Scheduler } from '../../../scheduler/index.js';
+import { PLAN_APPROVED_NOTE, sanitizeQuestions } from '../../shared/planReply.js';
 import { launch, warn, type ClaudeCli } from './cli.js';
 import { contextFrom, failure, modelsFrom, quotaFrom, usageFrom } from './protocol.js';
 import { inventory, policy, sdkRequest, toolId, userFrame, type Json, type Policy } from './resources.js';
@@ -18,7 +16,14 @@ type Emit = (event: DriverEvent) => void;
 export interface ClaudeIdleOptions {
   idleMs?: number;
   probeIdleMs?: number;
-  scheduler?: Pick<Scheduler, 'upsertKeyed' | 'unregister'>;
+  scheduler?: {
+    upsertKeyed(job: {
+      id: string; owner: `session:${string}`; title: string;
+      group: 'session'; lane: 'memory'; cost: 'low';
+      schedule: { kind: 'delay'; delayMs: number }; run(): void;
+    }, key: string): string;
+    unregister(id: string): void;
+  };
   /** 宿主后台任务和委派，另加驱动自己追踪的 CLI 任务。 */
   hasBackground?(sessionId: string): boolean;
 }

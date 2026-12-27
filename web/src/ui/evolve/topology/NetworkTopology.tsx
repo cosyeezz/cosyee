@@ -8,7 +8,7 @@ import {
   type TopologyChange, type TopologyMemberInfo, type TopologyNamespace, type TopologyNode,
   type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
-import { TopologyModel, isDirect, namespaceName, plainText, requiresReview, vmSessions, type Review, type VmAction } from './topology';
+import { TopologyModel, isDirect, namespaceName, plainText, requiresReview, type Review, type VmAction } from './topology';
 import { AppLogo, CityArt, Computer, Flag, LinuxIcon, ProtoIcon } from './art';
 import {
   buildLayout, engineTypes, groupLabelOf, isBrowser, onNativeSide,
@@ -900,7 +900,7 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
     }
     return (
       <VmContent
-        vm={view.vm} sessions={vmSessions(view)} hostName={view.hostName} readOnly={readOnly} busy={busy} error={snapshot.error}
+        vm={view.vm} sessions={view.vmSessions} hostName={view.hostName} readOnly={readOnly} busy={busy} error={snapshot.error}
         onAction={(action: VmAction) => { void model.run({ action }); }} onClose={close}
       />
     );

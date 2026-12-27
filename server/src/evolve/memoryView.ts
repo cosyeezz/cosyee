@@ -9,7 +9,7 @@ import type {
   EvolveMemoryWorkspace,
   Workspace,
 } from '@cosyee/shared';
-import { encodeCwd } from '../paths.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
 import { countChars } from './budget.js';
 import {
   MEMORY_INBOX_COUNT_THRESHOLD,

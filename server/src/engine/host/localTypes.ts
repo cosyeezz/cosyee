@@ -14,7 +14,7 @@ import type { MailboxDeps } from '../../session/mailbox.js';
 import type { LocalMainEngine, V2MainEngine } from './mainEngine.js';
 import type { Opening, RecordData, Store } from '../runtime/store.js';
 import type { Evidence } from '../runtime/nativeEvidence.js';
-import type { createAppTools, AppToolOptions } from './appTools.js';
+import type { createAppTools } from './appTools.js';
 
 export type MainBinding = Omit<Opening, 'at'>;
 export type MainMailboxHost = Required<Pick<MailboxDeps,
@@ -54,16 +54,15 @@ export interface LocalDualOptions {
   watchCodexAccounts?(cb: () => void): () => void;
   onCodexRateLimits?(accountId: string, raw: unknown, generation?: number): void;
   onCodexProtocolChange?(reason: string | null): void;
-  agentTools?: AppToolOptions['agentTools'];
   /** 不传时不截短，也不登记回查工具 */
   toolResults?: Pick<ToolResults, 'toolResult' | 'recall'>;
   createAppTools: typeof createAppTools;
   database?: string;
   gate?: AccountGate;
   piAdapter?: EngineAdapter;
-  agy?: Omit<AgyHostOptions, 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
-  codebuddy?: Omit<CodeBuddyHostOptions, 'machine' | 'legacy'>;
-  dsh?: Omit<DshHostOptions, 'machine' | 'legacy'>;
+  agy?: Omit<AgyHostOptions, 'locate' | 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
+  codebuddy?: Omit<CodeBuddyHostOptions, 'locate' | 'machine' | 'legacy'>;
+  dsh?: Omit<DshHostOptions, 'locate' | 'machine' | 'legacy'>;
   kirocli?: Omit<KiroHostOptions, 'legacy'>;
   piLaunch?(accountId: string): { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
   codexGuest?: GuestInstall;
@@ -85,6 +84,7 @@ export interface LocalDualRuntime {
   readonly store: Store;
   readonly vmLogin: {
     start(type: MainEngineId, accountId: string, signal: AbortSignal, args?: readonly string[]): Promise<DriverProcess>;
+    fetch(type: MainEngineId, accountId: string, url: string, init: RequestInit): Promise<Response>;
     profile(type: MainEngineId, accountId: string): Promise<Record<string, unknown> | null>;
   };
   open(context: LocalDualContext): Promise<EngineSession>;

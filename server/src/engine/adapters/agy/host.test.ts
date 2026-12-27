@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AgyAccountEntry } from '@cosyee/shared';
-import { createAgyHost, locateAgy, type AgyHostOptions } from './host.js';
-import { createAgyAdapter } from './index.js';
+import { locateAgy } from '../../host/cliFiles.js';
+import { createAgyHost, type AgyHostOptions } from './host.js';
+import { createAgyAdapter } from '../../host/codexFamily.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(path.join(tmpdir(), 'cosyee-agy-host-')); });
@@ -16,7 +17,7 @@ const entry = (id: string, o: Partial<AgyAccountEntry> = {}): AgyAccountEntry =>
 function setup(rows: AgyAccountEntry[], o: Partial<AgyHostOptions> = {}) {
   const list = vi.fn((_?: { probe?: boolean }) => ({ installed: true, list: rows }) as never);
   const accountFor = (id: string) => rows.some(a => a.id === id) ? { id, dir, label: id } : null;
-  return { host: createAgyHost({ machine: 'local', accounts: { list, accountFor }, ...o }), list };
+  return { host: createAgyHost({ locate: locateAgy, machine: 'local', accounts: { list, accountFor }, ...o }), list };
 }
 
 it('公共适配器要求探测时也只读本地；停用账号不给目录', async () => {

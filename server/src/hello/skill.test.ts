@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { HELLO_INDEX_LIMIT } from '../evolve/roots.js';
-import { encodeCwd, normalizeDir } from '../paths.js';
+import { normalizeDir } from '../paths.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
 import {
   ensureHelloPlugin,
   HELLO_FULL_SKILL,

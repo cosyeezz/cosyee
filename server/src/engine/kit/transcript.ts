@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { cosyeeHome, encodeCwd, isSafeId } from '../../paths.js';
+import { cosyeeHome } from '../../paths.js';
+import { encodeCwd, isSafeId } from '../shared/pathIds.js';
 import { parseLine, type Json } from '../../transcript.js';
 
 /** 一个活动会话持有一个 writer。按调用顺序串行落盘，重启和 fork 后接上原链。 */

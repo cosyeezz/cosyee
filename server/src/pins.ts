@@ -50,11 +50,6 @@ export class Pins {
     this.schedule();
   }
 
-  /** 会话「是否执行中」变化时调用（兼容旧调用，等价于 onStatus） */
-  onRunning(id: string, cwd: string, running: boolean): boolean {
-    return this.onStatus(id, cwd, running);
-  }
-
   /**
    * 会话状态点出现 / 消失时调用（DotState.onChange）。返回置顶集合是否变化。
    * 出现：自动置顶（手动置顶 / 已删除的除外；用户在有状态期间手动取消的，要等状态消失后下一次出现才回来）。

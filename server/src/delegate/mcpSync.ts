@@ -6,13 +6,11 @@ import path from 'node:path';
 import { claudeJsonPath, pathKey } from '../paths.js';
 import { resolveMcpCommand } from '../engine/resources/command.js';
 
-export { resolveMcpCommand };
-
 export type SyncedMcp =
   | { name: string; type: 'stdio'; command: string; args: string[]; env: Record<string, string> }
   | { name: string; type: 'http' | 'sse'; url: string; headers: Record<string, string> };
 
-export type McpTransport = SyncedMcp['type'];
+type McpTransport = SyncedMcp['type'];
 
 type Obj = Record<string, unknown>;
 
@@ -27,7 +25,7 @@ function readJson(file: string): Obj {
 }
 
 /** server 名在工具名里的写法（mcp__<名字>__工具） */
-export function mcpToolName(name: string): string {
+function mcpToolName(name: string): string {
   return name.replace(/[^A-Za-z0-9_-]/g, '_');
 }
 

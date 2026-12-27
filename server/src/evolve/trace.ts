@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { EvolveIssue, ToolCallRecord } from '@cosyee/shared';
 import { claudeToolCommand, delegateJobsOf } from './anchor.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 
 /** 定位点前后各取几条 */
 export const TRACE_CONTEXT = 5;

@@ -17,7 +17,7 @@ import { testDriverStart } from '../testing/specFixture.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
 import { CodexSession } from '../adapters/codex/driver.js';
 import { AgySession } from '../adapters/agy/driver.js';
-import { AgyUsageAdapter } from '../adapters/agy/usage.js';
+import { AgyUsage } from '../adapters/agy/usage.js';
 import { PiSession } from '../adapters/pi/driver.js';
 import { AcpSession } from '../adapters/acp/driver.js';
 import { createV2MainEngine, type V2MainOptions } from './mainEngine.js';
@@ -329,14 +329,14 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     const p1 = s1 as unknown as {
       native: { kind: string; id: string };
       turn: { turnId: string; messages: unknown[] };
-      meter: AgyUsageAdapter;
+      meter: AgyUsage;
       lastWindow: { tokens: number | null; source: string } | null;
       watch(): void;
       settle(): void;
     };
     p1.native = { kind: 'session', id: 's1' };
     p1.turn = { turnId: 't1', messages: [] };
-    p1.meter = new AgyUsageAdapter({ sessionId: 'acc-1:s1', model: MODEL });
+    p1.meter = new AgyUsage({ sessionId: 'acc-1:s1', model: MODEL });
     p1.watch = p1.settle = () => {};
 
     s1.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 50_000, size: 200_000 } });
@@ -345,13 +345,13 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     expect(h1.getCompactCalls()).toBe(0);
 
     // 实测后不带 size：179999 不触发，180000 触发
-    p1.meter = new AgyUsageAdapter({ sessionId: 'acc-1:s1', model: MODEL });
+    p1.meter = new AgyUsage({ sessionId: 'acc-1:s1', model: MODEL });
     s1.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 179_999, size: 0 } });
     await h1.flush();
     expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured' });
     expect(h1.getCompactCalls()).toBe(0);
 
-    p1.meter = new AgyUsageAdapter({ sessionId: 'acc-1:s1', model: MODEL });
+    p1.meter = new AgyUsage({ sessionId: 'acc-1:s1', model: MODEL });
     s1.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 180_000, size: 0 } });
     await h1.flush();
     expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured', percent: 90 });
@@ -372,7 +372,7 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     const pInf = sInf as unknown as typeof p1;
     pInf.native = { kind: 'session', id: 's2' };
     pInf.turn = { turnId: 't2', messages: [] };
-    pInf.meter = new AgyUsageAdapter({ sessionId: 'acc-1:s2', model: 'gemini-4-hydrogen' });
+    pInf.meter = new AgyUsage({ sessionId: 'acc-1:s2', model: 'gemini-4-hydrogen' });
     pInf.watch = pInf.settle = () => {};
     sInf.update('session/update', { sessionId: 's2', update: { sessionUpdate: 'usage_update', used: 899_999, size: 0 } });
     await hInf.flush();

@@ -4,7 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { NoteFile } from '../notes/index.js';
 import { appendSessionMsgFooter, isMainEffort, isMainEngineId, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
-import { isSafeId, isSessionUuid } from '../paths.js';
+import { isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
 import type { CollabDb, MailInRow, MailOutRow } from './db.js';
 import type { Mailbox } from './mailbox.js';
 

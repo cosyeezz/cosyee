@@ -1,5 +1,6 @@
 // 委派路线：每个代理类型由哪个账号类型（group，唯一决定 backend）、用什么模型执行（SubagentConfig.delegate）。
 // 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派整体能不能生效。
+import { backendMcpTransports } from './mcpSync.js';
 import {
   backendForGroup,
   DELEGATE_LABELS,
@@ -56,7 +57,7 @@ function checkQuota(ref: QuotaRouteRef, deps: RouteDeps): QuotaBlock | null {
   }
 }
 
-export interface AccountCandidatesOptions {
+interface AccountCandidatesOptions {
   /** 额度池（如 'gemini' / 'third-party' / 'opus' / 'sonnet'）；指定时按该池 + 整账号判断是否额度用完 */
   pool?: string | null;
   /** 路线模型（未指定 pool 时用于推算额度池） */
@@ -149,7 +150,7 @@ export function modelForAccount(route: SubagentRoute, accountId: string, deps?: 
 }
 
 /** 额度已知用完时的原因：仅当该类型下全部候选账号都额度用完才返回 QuotaBlock；只要还有一个没用完就返回 null */
-export function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: RouteDeps): QuotaBlock | null {
+function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: RouteDeps): QuotaBlock | null {
   if (!route) return null;
   const candidates = accountCandidates(route.group, { model: route.model, deps });
   if (!candidates.length) return null;
@@ -208,7 +209,7 @@ export function groupLabel(group: DelegateAccountGroup): string {
 }
 
 /** 备选项展开成普通路线：backend 由 group 推出，不带备选 */
-export function expandStep(step: SubagentRouteStep): SubagentRoute {
+function expandStep(step: SubagentRouteStep): SubagentRoute {
   return { backend: backendForGroup(step.group), group: step.group, model: step.model, effort: step.effort };
 }
 
@@ -246,7 +247,7 @@ export function delegateAvailability(cfg: SubagentConfig, deps: RouteDeps): Suba
   return routeAvailability(cfg.delegate.default, deps);
 }
 
-export interface ResolvedRoute {
+interface ResolvedRoute {
   backend: DelegateBackend;
   /** 实际选中的那一步（单步路线，不带 fallbacks） */
   route: SubagentRoute;
@@ -335,14 +336,14 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
   };
 }
 
-export interface FallbackRoute extends ResolvedRoute {
+interface FallbackRoute extends ResolvedRoute {
   /** true = 同一后端同一账号，改用账号自己的默认模型（不传模型）；false = 改走默认路线 / 链里下一个类型 */
   accountDefault: boolean;
   /** chain = 同一条路线链里的下一个类型；default = 自己的链用完改走默认路线；accountDefault = 同账号默认模型 */
   kind: 'chain' | 'default' | 'accountDefault';
 }
 
-export interface FallbackOptions {
+interface FallbackOptions {
   /** 这次一开始就因额度 / 未登录跳过了自己的路线、跑的是默认路线 */
   onDefault?: boolean;
   /** 已经没能开始的类型（own = 在类型自己的路线里，否则在默认路线里）；不传 = 把当前 resolveRoute 选中的当作刚失败的 */
@@ -472,7 +473,7 @@ function filteredGroupReason(group: DelegateAccountGroup, deps: RouteDeps): stri
  * key：默认路线 'default'（没选也给，原因是还没选账号），类型自己的路线 `agent:<类型名>`。
  * 另有 `group:<账号类型>`：该类型有合格候选账号但因运行环境（如 dsh 的 Node 版本）全部被筛掉时，给出该组不可用的简短原因。
  * 和 delegateAvailability 不同，默认路线这里也看额度：只用于界面提示，不影响实际走哪条路线。
- * mcp = false 表示该后端的子代理用不了 MCP（目前只有 agy），其它后端不给。
+ * mcp = false 表示该后端的子代理用不了 MCP（原生读取也算支持），其它后端不给。
  */
 export function routeStatus(cfg: SubagentConfig, deps: RouteDeps): NonNullable<SubagentState['routeStatus']> {
   const one = (route: SubagentRoute | null) => {
@@ -482,7 +483,7 @@ export function routeStatus(cfg: SubagentConfig, deps: RouteDeps): NonNullable<S
     const eff = active?.route ?? route;
     return {
       ...a,
-      ...(eff?.backend === 'agy' ? { mcp: false } : {}),
+      ...(eff && backendMcpTransports(eff.backend).length === 0 ? { mcp: false } : {}),
       ...(active && active.index > 0 ? { chainIndex: active.index } : {}),
     };
   };

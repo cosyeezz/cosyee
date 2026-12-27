@@ -1,6 +1,7 @@
 // 主会话与引擎之间共用的类型和少量纯函数。
 import type { SetupIssue } from '@cosyee/shared';
 import {
+  isMainEffort,
   type AccountFamily,
   type AppliedSettings,
   type Decision,
@@ -170,7 +171,7 @@ const MODEL_RE = /^[A-Za-z0-9._:/@+[\]-]{1,120}$/;
 
 export function validateConfig(c: SessionConfig): void {
   if (!c || typeof c.model !== 'string' || !MODEL_RE.test(c.model)) throw new Error('model 不合法');
-  if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(c.effort)) throw new Error('effort 不合法');
+  if (!isMainEffort('claude', c.effort)) throw new Error('effort 不合法');
   if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
 }
 

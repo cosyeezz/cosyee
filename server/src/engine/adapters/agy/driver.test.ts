@@ -8,8 +8,8 @@ import { scripted } from '../codex/common/conformance.js';
 
 if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('agy', () => scripted('agy'));
 import { fixture, mcp, message, prompt } from '../codex/common/fixture.js';
-import { createAgyAdapter } from './index.js';
-import { AgyUsageAdapter } from './usage.js';
+import { createAgyAdapter } from '../../host/codexFamily.js';
+import { AgyUsage } from './usage.js';
 import { responseError } from './protocol.js';
 
 async function agentOf(f: Awaited<ReturnType<typeof fixture>>) {
@@ -159,7 +159,7 @@ it('原生工具已执行后不重放，取消长工具只发一次 end', async 
 });
 
 it('跨轮首点重复值去重，分摊保持每项总数和请求编号', () => {
-  const meter = new AgyUsageAdapter({ sessionId: 'session', prevTurnLastUsed: 40 });
+  const meter = new AgyUsage({ sessionId: 'session', prevTurnLastUsed: 40 });
   const report = (used: number) => meter.push({ sessionUpdate: 'usage_update', used });
   expect(report(40)).toEqual([]);
   const ids = [...report(50), ...report(70)].map(p => p.id);

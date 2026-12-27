@@ -14,7 +14,13 @@ async function reserve(gate: ForwardGate, ref: AccountRef, label: string, input?
     controller.abort();
     await (await ready)?.();
   } }, signal);
-  const done = () => { resolve(); leave(); };
+  let released = false;
+  const done = () => {
+    if (released) return;
+    released = true;
+    resolve();
+    leave();
+  };
   if (signal.aborted) {
     done();
     throw fault('CANCELLED', '账号操作已取消');

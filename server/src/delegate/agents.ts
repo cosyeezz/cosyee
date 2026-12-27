@@ -180,7 +180,7 @@ function parseFrontmatterList(head: string, key: string): string[] | undefined {
   return items.length ? items : undefined;
 }
 
-export const AGENTS_CACHE_TTL_MS = 5_000;
+const AGENTS_CACHE_TTL_MS = 5_000;
 const AGENTS_CACHE_MAX = 64;
 
 function parseAgentEntry(
@@ -482,23 +482,9 @@ export async function listAllAgentsAsync(
   return appendRemoteAgents(mergeBuiltinAndDisk(disk));
 }
 
-/** 按名字查找磁盘自定义智能体（项目 > 用户 > 插件）；内置或不存在返回 undefined */
-export function findDiskAgent(configDir: string, cwd: string, name: string): DelegateAgent | undefined {
-  return scanDiskAgents(configDir, cwd).get(name);
-}
-
-export async function findDiskAgentAsync(configDir: string, cwd: string, name: string): Promise<DelegateAgent | undefined> {
-  return (await getDiskAgentsAsync(configDir, cwd)).get(name);
-}
-
 export function listAgents(scope: AgentScope): DelegateAgent[] {
   const disabled = new Set(scope.disabled);
   return listAllAgents(scope).filter((a) => !disabled.has(a.name));
-}
-
-export async function listAgentsAsync(scope: AgentScope): Promise<DelegateAgent[]> {
-  const disabled = new Set(scope.disabled);
-  return (await listAllAgentsAsync(scope)).filter((a) => !disabled.has(a.name));
 }
 
 function collapseDesc(desc: string): string {

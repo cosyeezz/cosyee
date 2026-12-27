@@ -1,3 +1,4 @@
+import { fileAccountSites } from './host/claudeAccounts.js';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -10,11 +11,11 @@ import { vi } from 'vitest';
 import type { PiAccounts } from '../accounts/pi.js';
 import type { DriverContext, DriverProcess, DriverSpawnOptions } from './contract.js';
 import { FakeCli } from './adapters/acp/fake.js';
-import { createAgyAdapter } from './adapters/agy/index.js';
+import { createAgyAdapter } from './host/codexFamily.js';
 import { FakeClaude } from './adapters/claude/fake.js';
 import { createClaudeAdapter } from './adapters/claude/index.js';
 import { createCodeBuddyAdapter } from './adapters/codebuddy/index.js';
-import { createCodexAdapter } from './adapters/codex/index.js';
+import { createCodexAdapter } from './host/codexFamily.js';
 import { createDshAdapter } from './adapters/dsh/index.js';
 import { createKiroCliAdapter } from './adapters/kirocli/index.js';
 import { openSession } from './consumers/session.js';
@@ -541,7 +542,7 @@ export async function createMatrixHarness(waitForEnv = false) {
   });
 
   // 1. Claude（acc-first 首位可用非默认，acc-main 第二位为默认，acc-delegate 为委派默认）
-  registry.register(createClaudeAdapter({
+  registry.register(createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local',
     baseHome: claudeBase,
     version: async () => '2.1.0',

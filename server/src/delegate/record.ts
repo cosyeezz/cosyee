@@ -20,7 +20,7 @@ import {
   pushCachePoint,
   type SubagentRoute,
 } from '@cosyee/shared';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { parseLine, type Json } from '../transcript.js';
 import { ACCOUNT_ID_RE } from '../workspaces.js';
 import { DELEGATE_PROMPT_SUBTYPE } from '../systemPrompt/delegate.js';
@@ -150,7 +150,7 @@ export interface DelegateIndexEntry {
   wasForeground?: boolean;
 }
 
-export type DelegateUsageSource = MainEngineId;
+type DelegateUsageSource = MainEngineId;
 
 export interface DelegateUsageRecord {
   /** 委派任务 conversationId；没有持久化任务元信息时回退为 toolUseId */
@@ -177,14 +177,14 @@ export function inferSourceFromPoints(points: readonly CachePoint[]): DelegateUs
     if (p.id.startsWith('agy:')) return 'agy';
     if (p.id.startsWith('codebuddy:')) return 'codebuddy';
     if (p.id.startsWith('dsh:')) return 'dsh';
-    if (p.id.startsWith('pi:')) return 'pi';
+    if (p.id.startsWith('pi:') || p.id.startsWith('pi-anon:')) return 'pi';
     if (p.id.startsWith('kirocli:')) return 'kirocli';
     if (p.id.startsWith('msg_')) return 'claude';
   }
   return undefined;
 }
 
-export interface DelegateRecorderOptions {
+interface DelegateRecorderOptions {
   retentionMs?: number;
   now?: () => number;
   forkSrcOf?: (id: string) => string | null;

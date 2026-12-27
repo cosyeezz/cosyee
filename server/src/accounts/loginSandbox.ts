@@ -64,7 +64,7 @@ export function loginSandbox(machine: string, sandbox: SandboxOptions | undefine
       },
       forwardLogin: (_, port) => forwardLogin(link, port),
     };
-    return { execution, site, place, ref, lifetime };
+    return { execution, site, place, ref, lifetime, client };
   }
 
   return {
@@ -72,6 +72,14 @@ export function loginSandbox(machine: string, sandbox: SandboxOptions | undefine
       signal.throwIfAborted();
       const { execution, site, place, ref, lifetime } = await at(type, id);
       return spawnVmLogin(place, ref, execution, site, args, AbortSignal.any([signal, lifetime]));
+    },
+    async fetch(type: MainEngineId, id: string, url: string, init: RequestInit) {
+      init.signal?.throwIfAborted();
+      const { client, lifetime } = await at(type, id);
+      if (!client.fetch) throw fault('UNSUPPORTED', '虚拟机登录网络不可用');
+      const signal = init.signal ? AbortSignal.any([init.signal, lifetime]) : lifetime;
+      signal.throwIfAborted();
+      return client.fetch(url, { ...init, signal });
     },
     async profile(type: MainEngineId, id: string) {
       const { execution, place } = await at(type, id);

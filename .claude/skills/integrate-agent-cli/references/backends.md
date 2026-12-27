@@ -103,7 +103,7 @@
   - 禁子代理：Pi 没有内置子代理，扩展是唯一来源：`--no-extensions --no-skills --no-prompt-templates --no-themes --no-mcp --no-approve`；保留 AGENTS.md/CLAUDE.md。
 - 用量：每条 `message_end`（role=assistant）带这次请求的 usage。Pi 已把各家口径归一：`input` 是未缓存输入，`cacheRead`/`cacheWrite` 分开，`output` 已含推理。窗口取 `get_state` 的 `contextWindow`。`CachePoint.id = pi:<sessionId>:<responseId>`。
 - 组件：`delegate/piCli.ts`，版本读包里的 `package.json`（不起进程），升级走 npm 绝对路径。短进程模型，升级后不需要 `retireAll()`。
-- 关键文件：`delegate/pi*.ts`、`delegate/usage/piUsage.ts`、`accounts/pi*.ts`、`components/pi.ts`、`web/src/ui/sidebar/PiAccountDialog.tsx`；冒烟测试 `server/src/piLive.test.ts`（`COSYEE_PI_LIVE=1`，内置 OpenAI SSE 模拟接口，不花钱）。
+- 关键文件：`delegate/pi*.ts`、`engine/adapters/pi/driver.ts`、`accounts/pi*.ts`、`components/pi.ts`、`web/src/ui/sidebar/PiAccountDialog.tsx`；冒烟测试 `server/src/piLive.test.ts`（`COSYEE_PI_LIVE=1`，内置 OpenAI SSE 模拟接口，不花钱）。
 
 ### Kiro CLI（`kirocli`）— 已接入（2026-11-29，kiro-cli 3.7.1）
 - 安装：官方脚本，Windows 是 `irm https://cli.kiro.dev/install.ps1 | iex`，macOS / Linux 是 `curl -fsSL https://cli.kiro.dev/install | bash`。Windows 默认装到 `%LOCALAPPDATA%\Kiro-Cli\kiro-cli`。升级用 `kiro-cli update`（非交互），查新版用 `kiro-cli update --check`，自己不查网络。升级完成后要调 `retireAll()`。

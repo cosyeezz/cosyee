@@ -15,7 +15,7 @@ import type {
   DesignValidateResult,
 } from '@cosyee/shared';
 import { isInside } from '../files.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { factoryDir } from '../skillAssets.js';
 import { HttpError } from '../workspaces.js';
 

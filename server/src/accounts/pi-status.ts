@@ -905,14 +905,17 @@ export function piCustomModelsUrl(baseUrl: string): string | null {
   return piCustomModelsEndpoint(baseUrl, 'client_version=1');
 }
 
-async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: string, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+export type PiFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: string, timeoutMs: number, signal?: AbortSignal, request: PiFetch = fetch): Promise<unknown> {
   if (!endpoint) throw new PiModelsFetchError('invalid', undefined, '接口地址不合法');
   const baseOrigin = new URL(normalizeBaseUrl(baseUrl)!).origin;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   timer.unref?.();
+  let res: Response | undefined;
   try {
-    const res = await fetch(endpoint, {
+    res = await request(endpoint, {
       method: 'GET',
       headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
       credentials: 'omit',
@@ -940,6 +943,7 @@ async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: str
     throw new PiModelsFetchError('network', undefined, e instanceof Error ? e.message : String(e));
   } finally {
     clearTimeout(timer);
+    if (res?.body && !res.bodyUsed) await res.body.cancel().catch(() => {});
   }
 }
 
@@ -947,8 +951,8 @@ async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: str
  * 安全读取普通 /models 全量模型列表：
  * 不跟随重定向、只向同源发 Key、限制超时/大小；兼容 {data:[{id}]} / {models:[...]}。
  */
-export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS, signal?: AbortSignal): Promise<string[]> {
-  const body = await fetchPiJson(baseUrl, piCustomModelsListUrl(baseUrl), apiKey, timeoutMs, signal);
+export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS, signal?: AbortSignal, request?: PiFetch): Promise<string[]> {
+  const body = await fetchPiJson(baseUrl, piCustomModelsListUrl(baseUrl), apiKey, timeoutMs, signal, request);
   return parsePiModelsListResponse(body).filter(id => safeModelId(id, apiKey));
 }
 
@@ -956,8 +960,8 @@ export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeout
  * 安全读取自定义接口同源 /models?client_version=1：
  * 不跟随重定向、只向同源发 Key、限制超时/大小；响应只按白名单字段解析，不把其它远端字段带进配置。
  */
-export async function fetchPiModelsCatalog(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS): Promise<PiCatalogModel[]> {
-  const body = await fetchPiJson(baseUrl, piCustomModelsUrl(baseUrl), apiKey, timeoutMs);
+export async function fetchPiModelsCatalog(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS, signal?: AbortSignal, request?: PiFetch): Promise<PiCatalogModel[]> {
+  const body = await fetchPiJson(baseUrl, piCustomModelsUrl(baseUrl), apiKey, timeoutMs, signal, request);
   return parsePiModelCatalog(body).filter(model => safeModelId(model.id, apiKey));
 }
 
@@ -1057,9 +1061,9 @@ function managementError(error: unknown, fallback: string): PiModelManagementErr
   return new PiModelManagementError(fallback);
 }
 
-async function upstreamIds(acc: CustomAuth, signal?: AbortSignal): Promise<string[]> {
+async function upstreamIds(acc: CustomAuth, signal?: AbortSignal, fetcher?: PiFetch): Promise<string[]> {
   // 列表入口统一过滤回显，登录拉取与此处的预览、自动保存都不能绕过。
-  const ids = await fetchPiModelsList(acc.baseUrl, acc.apiKey, PI_FETCH_TIMEOUT_MS, signal);
+  const ids = await fetchPiModelsList(acc.baseUrl, acc.apiKey, PI_FETCH_TIMEOUT_MS, signal, fetcher);
   if (!ids.length) throw new PiModelManagementError('自定义接口未返回有效模型');
   return ids;
 }
@@ -1073,6 +1077,7 @@ export async function managePiCustomModels(
   dir: string,
   request: { action: 'read' | 'preview' | 'save'; range?: PiCustomRange; models?: string[]; signal?: AbortSignal },
   root?: string,
+  fetcher?: PiFetch,
 ): Promise<{ range: PiCustomRange; models: string[] }> {
   try {
     const resolved = plainPiAccountDir(dir, root);
@@ -1084,7 +1089,7 @@ export async function managePiCustomModels(
       return { range: customRange(resolved, acc), models };
     }
     if (request.action === 'preview') {
-      const models = await upstreamIds(acc, request.signal);
+      const models = await upstreamIds(acc, request.signal, fetcher);
       plainPiAccountDir(resolved, root);
       requireCurrent(resolved, acc);
       return { range: 'auto', models };
@@ -1103,7 +1108,7 @@ export async function managePiCustomModels(
     const key = accountKey(resolved, acc);
     pendingWrites.set(slot, { token, key, kind: 'save' });
     try {
-      const models = range === 'auto' ? await upstreamIds(acc) : specified;
+      const models = range === 'auto' ? await upstreamIds(acc, undefined, fetcher) : specified;
       plainPiAccountDir(resolved, root);
       requireCurrent(resolved, acc, token);
       preparePiCustomModels({ dir: resolved, sourceDir: resolved, baseUrl: acc.baseUrl, ids: models, range });
@@ -1123,7 +1128,7 @@ function noteEnsureFailure(key: string): void {
 }
 
 /** 能力补全失败静默回退；强刷绕过 TTL，只有自动范围同步普通列表失败才抛安全错误。 */
-export async function ensurePiCustomCapabilities(dir: string, refresh = false, root?: string): Promise<void> {
+export async function ensurePiCustomCapabilities(dir: string, refresh = false, root?: string, fetcher?: PiFetch): Promise<void> {
   let sync = false;
   try {
     const resolved = plainPiAccountDir(dir, root);
@@ -1144,7 +1149,7 @@ export async function ensurePiCustomCapabilities(dir: string, refresh = false, r
       if (!sync || running.kind === 'sync') return await running.task;
     }
     const token = Symbol();
-    const task = runEnsurePiCustomCapabilities(resolved, acc, token, sync, root).then(() => {
+    const task = runEnsurePiCustomCapabilities(resolved, acc, token, sync, root, fetcher).then(() => {
       ensureFailures.delete(key);
     }).catch((error) => {
       if (pendingWrites.get(slot)?.token === token && currentCustomView(plainPiAccountDir(resolved, root), acc)) noteEnsureFailure(key);
@@ -1161,10 +1166,10 @@ export async function ensurePiCustomCapabilities(dir: string, refresh = false, r
   }
 }
 
-async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean, accountsRoot?: string): Promise<void> {
+async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean, accountsRoot?: string, fetcher?: PiFetch): Promise<void> {
   const [catalog, ids] = await Promise.all([
-    fetchPiModelsCatalog(acc.baseUrl, acc.apiKey).catch(() => []),
-    sync ? upstreamIds(acc) : undefined,
+    fetchPiModelsCatalog(acc.baseUrl, acc.apiKey, undefined, undefined, fetcher).catch(() => []),
+    sync ? upstreamIds(acc, undefined, fetcher) : undefined,
   ]);
   plainPiAccountDir(dir, accountsRoot);
   const freshView = requireCurrent(dir, acc, token);
@@ -1266,5 +1271,3 @@ export const PI_OAUTH_MODULES: Readonly<Record<string, { file: string; exportNam
   'kimi-coding': { file: 'kimi-coding.js', exportName: 'kimiCodingProvider' },
   meta: { file: 'meta.js', exportName: 'metaProvider' },
 };
-
-export { isPiAuthError } from '../engine/adapters/pi/levels.js';

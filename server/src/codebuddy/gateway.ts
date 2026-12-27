@@ -20,7 +20,7 @@ import type { GatewayKeyStore } from './keys.js';
 import { fetchCodeBuddyCatalog } from './native/codebuddy/catalog.js';
 import { createCodeBuddyClient } from './native/codebuddy/client.js';
 import { createCodeBuddyIdentityScope } from './native/codebuddy/ids.js';
-import { codeBuddyBuiltinModels } from './native/codebuddy/models.js';
+import { codeBuddyBuiltinModels } from '../engine/shared/gatewayModels.js';
 import type { NativeModel, NativeStreamEvent } from './native/contracts.js';
 
 export const GATEWAY_PREFIX = '/codebuddy';
@@ -33,6 +33,7 @@ const STREAM_TIMEOUT_MS = 30 * 60_000;
 
 export interface GatewayAccount {
   id: string;
+  place?: 'host' | 'vm';
   dir: string;
   label?: string;
 }
@@ -190,7 +191,7 @@ export class CodeBuddyGateway {
   /** 尝试顺序：绑定账号优先，然后其它已登录账号；额度用尽的排到最后 */
   candidates(caller: Caller): GatewayAccount[] {
     if (caller.kind === 'main' && !this.verified(caller.accountId)) return [];
-    const listed = this.deps.listAccounts();
+    const listed = this.deps.listAccounts().filter(a => a.place !== 'vm');
     if (caller.kind === 'main' && !listed.some((a) => a.id === caller.accountId)) return [];
     const all = listed.filter((a) => this.deps.loggedIn(a.id) !== false);
     const bound = caller.kind === 'main' ? all.filter((a) => a.id === caller.accountId) : [];

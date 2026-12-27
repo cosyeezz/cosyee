@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,8 +10,7 @@ import type { GuestInstall } from '../contract.js';
 import type { Engine, EngineAdapter } from '../contract.js';
 import type { AdapterOptions } from '../adapters/acp/adapter.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
-import { createCodexAdapter } from '../adapters/codex/index.js';
-import { createAgyAdapter } from '../adapters/agy/index.js';
+import { createAgyAdapter, createCodexAdapter } from './codexFamily.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
@@ -40,7 +40,7 @@ function realAdapters(): Array<{ adapter: EngineAdapter; images: boolean }> {
     machine: 'local',
     accounts: { list: () => ({ list: [] }), accountFor: () => null },
   };
-  const claude = createClaudeAdapter({
+  const claude = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local',
     baseHome: path.join(os.tmpdir(), 'cosyee-images-fixture'),
     accounts: {

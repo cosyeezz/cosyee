@@ -1,4 +1,4 @@
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { HttpError } from '../workspaces.js';
 import { nextCronTimes } from './cron.js';
 import { ScheduleError, object, requiredText } from './spec.js';

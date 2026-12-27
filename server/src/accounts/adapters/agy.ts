@@ -7,11 +7,10 @@ import {
   type AccountPlace,
   type AccountTestResult,
   type CliModel,
-  type RawQuotaResult,
 } from '@cosyee/shared';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
-import { createAgyAdapter as createEngineAdapter } from '../../engine/adapters/agy/index.js';
+import { createAgyAdapter as createEngineAdapter } from '../../engine/host/codexFamily.js';
 import { agyLoginArgs, agyLoginEnv } from '../../engine/adapters/codex/common/host.js';
 import { agyAccountsRoot } from '../../paths.js';
 import { vmAccountRoot } from '../isolated.js';
@@ -33,7 +32,6 @@ export interface AgyAdapterDeps {
   setActive: (accountId: string | null) => Promise<void> | void;
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
   setResetProbe: (id: string, enabled: boolean) => void;
   resetProbe: (accountId: string) => Promise<unknown> | unknown;
@@ -104,7 +102,6 @@ export function createAgyAdapter(deps: AgyAdapterDeps): AccountAdapter {
     setActive: deps.setActive,
     setLabel: deps.setLabel,
     test: deps.test,
-    fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
       if (action === 'reset-probe-enabled') return deps.setResetProbe(accountId, (_payload as AccountActionPayloadMap['reset-probe-enabled']).enabled);

@@ -10,7 +10,7 @@ import { spawnSpec } from './cli/process.js';
 import { Manager } from './claude/manager.js';
 import type { V2MainEngine } from './engine/host/mainEngine.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
-import { ClaudeStreamTranslator } from './delegate/parse/claude.js';
+import { ClaudeStreamTranslator } from './engine/host/claudeDelegateProtocol.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import type { RunnerInit } from './claude/runnerTypes.js';
