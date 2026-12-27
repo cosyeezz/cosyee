@@ -151,7 +151,7 @@ describe('replies 清洗与持久化', () => {
     expect(replies.get(SID_A)).toEqual({});
   });
 
-  it('Manager.send：带 replyTo 时校验并记录；非法项丢弃；无有效项或不带 id 时不记录', () => {
+  it('Manager.send：受理后才校验并记录 replyTo；非法项丢弃；无有效项、不带 id、重复提交或被拒时不记录', async () => {
     const file = path.join(tmp, 'state.json');
     const store = stores.track(new StateStore(file));
     const dots = new DotState(store);
@@ -160,8 +160,10 @@ describe('replies 清洗与持久化', () => {
     const replies = new Replies(store);
     const recordSpy = vi.spyOn(replies, 'record');
     const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins, replies });
-    const sendInternal = vi.spyOn(manager as unknown as { sendInternal: (...args: unknown[]) => void }, 'sendInternal').mockImplementation(() => {});
+    const sendInternal = vi.spyOn(manager as unknown as { sendInternal: (...args: unknown[]) => Promise<{ duplicate: boolean }> }, 'sendInternal')
+      .mockResolvedValue({ duplicate: false });
     const client = { send: vi.fn() };
+    const settle = () => new Promise(resolve => setImmediate(resolve));
     const baseMsg = {
       t: 'send' as const,
       sessionId: SID_A,
@@ -171,11 +173,9 @@ describe('replies 清洗与持久化', () => {
       config: { model: 'sonnet', effort: 'medium' as const },
     };
 
-    // 混合合法与非法 replyTo：合法项被记录，非法项丢弃，在 sendInternal 之前写入
-    let recordedBeforeSend = false;
-    sendInternal.mockImplementationOnce(() => {
-      recordedBeforeSend = !!replies.get(SID_A)[MSG_1];
-    });
+    // 混合合法与非法 replyTo：合法项被记录，非法项丢弃；信箱受理前不写入
+    let accept!: (result: { duplicate: boolean }) => void;
+    sendInternal.mockReturnValueOnce(new Promise(resolve => { accept = resolve; }));
     manager.handle(client, {
       ...baseMsg,
       id: MSG_1,
@@ -184,7 +184,10 @@ describe('replies 清洗与持久化', () => {
         { msgId: '', exact: 'bad' } as ReplySource,
       ],
     });
-    expect(recordedBeforeSend).toBe(true);
+    await settle();
+    expect(recordSpy).not.toHaveBeenCalled();
+    accept({ duplicate: false });
+    await settle();
     expect(replies.get(SID_A)).toEqual({
       [MSG_1]: [{ msgId: 'turn-0', exact: 'target text', prefix: 'before ', suffix: ' after' }],
     });
@@ -196,15 +199,31 @@ describe('replies 清洗与持久化', () => {
       id: MSG_2,
       replyTo: [{ msgId: '', exact: '' } as ReplySource],
     });
+    await settle();
     expect(recordSpy).not.toHaveBeenCalled();
 
     // 不带 replyTo：不调用 record
     manager.handle(client, { ...baseMsg, id: MSG_3 });
+    await settle();
     expect(recordSpy).not.toHaveBeenCalled();
 
     // 空数组 replyTo：不调用 record
     manager.handle(client, { ...baseMsg, id: MSG_3, replyTo: [] });
+    await settle();
     expect(recordSpy).not.toHaveBeenCalled();
+
+    // 重复提交：保留首次记录，不覆盖
+    sendInternal.mockResolvedValueOnce({ duplicate: true });
+    manager.handle(client, { ...baseMsg, id: MSG_1, replyTo: [{ msgId: 'turn-9', exact: 'other' }] });
+    await settle();
+    expect(recordSpy).not.toHaveBeenCalled();
+
+    // 被拒的消息：不留下记录
+    sendInternal.mockRejectedValueOnce(new Error('拒绝'));
+    manager.handle(client, { ...baseMsg, id: MSG_3, replyTo: [{ msgId: 'turn-9', exact: 'other' }] });
+    await settle();
+    expect(recordSpy).not.toHaveBeenCalled();
+    expect(sendInternal).toHaveBeenCalledTimes(6);
   });
 
   it('Trash.purge 清理该会话的 replies，softDelete 保留（可恢复）', async () => {
