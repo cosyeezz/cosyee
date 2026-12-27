@@ -8,7 +8,6 @@ import {
   type AccountPlace,
   type AccountTestResult,
   type CliModel,
-  type RawQuotaResult,
 } from '@cosyee/shared';
 import { fault } from '../../engine/contract.js';
 import { accountsRoot } from '../../paths.js';
@@ -32,7 +31,6 @@ export interface KiroAdapterDeps {
   setActive: (accountId: string | null) => Promise<void> | void;
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
   updateModelMap: (id: string, payload: AccountActionPayloadMap['model-map']) => Promise<void>;
   serviceStatus: (accountId: string) => Promise<unknown> | unknown;
@@ -162,7 +160,6 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
     setActive: deps.setActive,
     setLabel: deps.setLabel,
     test: deps.test,
-    fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
       if (action === 'model-map') return deps.updateModelMap(accountId, _payload as AccountActionPayloadMap['model-map']);

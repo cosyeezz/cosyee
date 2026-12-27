@@ -433,7 +433,6 @@ function createFullAdapterDeps(
       {
         ...baseFor('claude'),
         defaultAccountDir: () => path.join(root, 'claude', 'default-home'),
-        fetchRawQuota: async accountId => ({ kind: 'claude', accountId, sampledAt: Date.now(), raw: {} }),
         resetProbe: () => ({ ok: true }),
       },
       overrides.claude,
@@ -449,7 +448,6 @@ function createFullAdapterDeps(
     kiro: mergeDefined(
       {
         ...baseFor('kiro'),
-        fetchRawQuota: async accountId => ({ kind: 'kiro', accountId, sampledAt: Date.now(), raw: {} }),
         updateModelMap: async () => {},
         serviceStatus: () => ({ running: false }),
         serviceStart: () => ({ running: true }),
@@ -460,7 +458,6 @@ function createFullAdapterDeps(
     agy: mergeDefined(
       {
         ...baseFor('agy'),
-        fetchRawQuota: async accountId => ({ kind: 'agy', accountId, sampledAt: Date.now(), raw: {} }),
         resetProbe: () => ({ ok: true }),
       },
       overrides.agy,
@@ -469,7 +466,6 @@ function createFullAdapterDeps(
       {
         ...baseFor('codex'),
         defaultAccountDir: () => path.join(root, 'codex', 'default-home'),
-        fetchRawQuota: async accountId => ({ kind: 'codex', accountId, sampledAt: Date.now(), raw: {} }),
         resetProbe: () => ({ ok: true }),
       },
       overrides.codex,
@@ -485,7 +481,6 @@ function createFullAdapterDeps(
     codebuddy: mergeDefined(
       {
         ...baseFor('codebuddy'),
-        fetchRawQuota: async accountId => ({ kind: 'codebuddy', accountId, sampledAt: Date.now(), raw: {} }),
         createMain: () => ({ ok: true }),
       },
       overrides.codebuddy,
@@ -493,7 +488,6 @@ function createFullAdapterDeps(
     dsh: mergeDefined(
       {
         ...baseFor('dsh'),
-        fetchRawQuota: async accountId => ({ kind: 'dsh', accountId, sampledAt: Date.now(), raw: {} }),
       },
       overrides.dsh,
     ),
@@ -923,17 +917,11 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
 
     const resetSpy = vi.fn().mockReturnValue({ cleared: true });
     const modelMapSpy = vi.fn().mockReturnValue({ updated: true });
-    const rawQuotaSpy = vi.fn().mockResolvedValue({
-      kind: 'claude',
-      accountId: 'acc1',
-      sampledAt: 123456,
-      raw: { utilization: 0.42 },
-    });
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
-        claude: { resetProbe: resetSpy, fetchRawQuota: rawQuotaSpy },
+        claude: { resetProbe: resetSpy },
         api: { updateModelMap: modelMapSpy },
       }),
     });
@@ -993,9 +981,6 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     await expect(
       facade.runAction('acc1', 'service-status', { kind: 'claude' }),
     ).rejects.toThrow(/未声明动作/);
-
-    const quota = await facade.fetchRawQuota('acc1', { kind: 'claude', refresh: true });
-    expect(quota.raw).toEqual({ utilization: 0.42 });
   });
 
   it('A2：boundSessions > 0 不阻止移除与换位置（仍在 usage 返回），running > 0 才阻止', async () => {
