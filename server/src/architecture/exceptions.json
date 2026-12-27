@@ -296,7 +296,7 @@
     },
     {
       "file": "server/src/engine/host/appTools.ts",
-      "count": 6,
+      "count": 5,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -306,7 +306,7 @@
     },
     {
       "file": "server/src/engine/host/assemble.ts",
-      "count": 51,
+      "count": 50,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -793,10 +793,6 @@
     },
     {
       "file": "server/src/engine/host/mainRuntime.ts",
-      "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
-    },
-    {
-      "file": "server/src/engine/host/recoveredQueue.ts",
       "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
     },
     {

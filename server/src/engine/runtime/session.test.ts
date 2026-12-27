@@ -152,8 +152,11 @@ it('失联早于交付确认时不合成用户帧，重开后仅显式重发一�
     expect(resumed.state().queue).toMatchObject([msg('lost')]);
     expect((await resumed.history()).entries).toEqual([]);
 
-    const resend = () => resumed.resolveUnknown('lost', 'resend');
-    expect(await Promise.all([resend(), resend()])).toEqual([true, false]);
+    const resend = () => g.registry.mailbox.resolve(s.sessionId, 'lost', 'resend');
+    expect(await Promise.all([resend(), resend()])).toMatchObject([{ ok: true }, { ok: false, code: 409 }]);
+    await nextTurn();
+    expect(g.requests).toEqual([]);
+    await resumed.warm();
     await nextTurn();
     expect(g.requests).toHaveLength(1);
     const messages = g.requests[0]!.messages;
@@ -161,7 +164,7 @@ it('失联早于交付确认时不合成用户帧，重开后仅显式重发一�
     expect(messages[0]!.content).toEqual(msg('lost').content);
     expect(messages[0]!.messageId).toBeTruthy();
     expect(messages[0]!.messageId).not.toBe('lost');
-    expect(await resend()).toBe(false);
+    expect(await resend()).toMatchObject({ ok: false, code: 404 });
     expect((await resumed.history()).entries).toHaveLength(1);
   } finally { await g.dispose(); }
 }));

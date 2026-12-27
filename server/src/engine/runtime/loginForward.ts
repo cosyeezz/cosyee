@@ -55,7 +55,7 @@ export async function forwardLogin(link: Link, port: number, onStop?: () => void
   } catch (err) {
     await stop();
     if ((err as NodeJS.ErrnoException | undefined)?.code === 'EADDRINUSE') {
-      throw fault('CONFLICT', '本机登录回调端口已被占用');
+      throw fault('CONFLICT', `本机登录回调端口已被占用（${port}），请先完成或取消其他网页登录后再试`);
     }
     throw fault('EGRESS_BLOCKED', '登录回调不可用');
   }

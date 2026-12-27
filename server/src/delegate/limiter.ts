@@ -17,7 +17,7 @@ export function remoteLimiterKey(machine: string): string {
 }
 
 /** 归还名额；重复调用只算一次 */
-export type ReleaseSlot = () => void;
+type ReleaseSlot = () => void;
 
 /** 多 key 申请成功时的返回：实际拿到的 key 与归还句柄 */
 export interface AcquiredSlot {

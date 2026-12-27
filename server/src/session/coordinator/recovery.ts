@@ -1,5 +1,6 @@
 import type { SessionConfig } from '@cosyee/shared';
 import { accountKey } from '../../engine/runtime/common.js';
+import type { MainBinding } from '../../engine/host/localTypes.js';
 import type { DualApplication } from '../../engine/host/application.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import type { DotState, InflightPhase } from '../../state.js';
@@ -27,6 +28,7 @@ export interface RecoveryPorts {
   checkNotPurging(id: string): void;
   switching(id: string): boolean;
   prompt(id: string, answered?: string): boolean;
+  matches(id: string, target: MainBinding): boolean;
   unavailable(id: string): boolean;
   error(id: string, message: string): void;
   queue(id: string): void;
@@ -294,7 +296,7 @@ export class Recovery {
       !this.drains.isDraining(id) && !flow.quota && !flow.handoff && !this.p.stops?.get(id)?.error;
   }
 
-  private isDeliveryIdle(id: string) {
+  protected isDeliveryIdle(id: string) {
     const runner = this.p.runners.get(id);
     const flow = this.host.flow(id);
     return !flow.handoff && !this.p.switching(id) && !flow.quota && !flow.compact && !this.drains.isHolding(id) &&

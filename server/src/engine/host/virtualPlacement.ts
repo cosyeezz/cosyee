@@ -1,8 +1,13 @@
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, type AccountRef, type EgressInfo } from '@cosyee/shared';
+import { TEST_PROMPT, TEST_TIMEOUT_MS } from '../../accounts/reset-probe.js';
+import { runAccountTest, type AccountTestDeps, type RunAccountTestOptions } from './oneshotRunner.js';
 import type { TopologyService } from '../../egress/topology.js';
+import { DSH_PACKAGE } from '../../delegate/dsh.js';
+import { NODE_RANGE } from '../adapters/dsh/profile.js';
 import { checkInstall } from '../../vm/install.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
+import type { LocalDualRuntime } from './localTypes.js';
 import { vmRuntimeBridge } from '../../vm/runtimeBridge.js';
 import { createVmHost } from '../../vm/vm.js';
 import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall, type RouteResolver, type VmHost } from '../contract.js';
@@ -50,6 +55,32 @@ export function routeBindings(
   };
 }
 
+export function accountVmIO(lifecycle: Pick<VmLifecycle, 'status' | 'onStatus'> | undefined,
+    placement: () => Pick<LocalDualRuntime['registry']['placement'], 'vmFetch' | 'vmProbe'>) {
+  const vmRunning = () => lifecycle?.status().state === 'running';
+  const ref = (type: 'pi' | 'dsh' | 'codebuddy', accountId: string): AccountRef => ({ machine: 'local', type, accountId });
+  const requests = (type: Parameters<typeof ref>[0]) => ({
+    vmRunning,
+    vmFetch: (id: string, url: string, init?: RequestInit) => placement().vmFetch(ref(type, id), url, init),
+  });
+  return {
+    vmRunning,
+    manualTest(deps: AccountTestDeps, type: 'pi' | 'codebuddy', o: { account: { id: string }; signal: AbortSignal },
+        pickModel: RunAccountTestOptions['pickModel']) {
+      return runAccountTest(deps, {
+        type, id: o.account.id, startVm: true, signal: o.signal, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, pickModel,
+      });
+    },
+    pi: requests('pi'),
+    dsh: requests('dsh'),
+    codebuddy: {
+      vmRunning,
+      vmProbe: (id: string, signal?: AbortSignal) => placement().vmProbe(ref('codebuddy', id), 'codebuddy', ['--acp'], signal),
+    },
+    checkin: { ...requests('codebuddy'), onVmChange: (cb: () => void) => lifecycle?.onStatus(cb) },
+  };
+}
+
 export const CLAUDE_GUEST_INSTALL: GuestInstall = {
   kind: 'archive',
   url: 'https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.357.tgz',
@@ -81,8 +112,11 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
   versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver) {
   const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
   const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
-  const guests = { claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
+  const codebuddyGuest: GuestInstall = { kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3' };
+  const dshGuest: GuestInstall = { kind: 'npm', package: DSH_PACKAGE, bin: 'dsh', version: '0.3.0-rc.3', node: NODE_RANGE };
+  const guests = { codebuddyGuest, dshGuest, claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
   for (const spec of [pi, ...Object.values(guests)]) checkInstall(spec);
+  const npmGuests = new Map<string, GuestInstall>([[codebuddyGuest.bin, codebuddyGuest], [dshGuest.bin, dshGuest]]);
   const bindings = routeBindings(route, topology);
   const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, route, network: topology.network }, vm, {
     vmUse: vmLifecycle,
@@ -92,6 +126,8 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
       if (type === 'claude') return guests.claudeGuest;
       if (type === 'agy') return guests.agyGuest;
       if (type === 'kirocli') return guests.kiroGuest;
+      const install = npmGuests.get(type);
+      if (install) return install;
       throw fault('UNSUPPORTED', '引擎没有已授权的客体安装配置');
     },
     report: message => console.warn('[engine-v2]', message),

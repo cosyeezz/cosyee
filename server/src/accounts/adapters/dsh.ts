@@ -7,12 +7,12 @@ import {
   type AccountPlace,
   type AccountTestResult,
   type CliModel,
-  type RawQuotaResult,
 } from '@cosyee/shared';
 import { dshSite } from '../../engine/adapters/dsh/index.js';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { dshAccountsRoot } from '../../paths.js';
+import { DSH_CALLBACK_PORT, DSH_LOGIN_SCRIPT } from '../dsh-vm-login.js';
 import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -32,7 +32,6 @@ export interface DshAdapterDeps {
   setActive: (accountId: string | null) => Promise<void> | void;
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
 }
 
@@ -43,9 +42,9 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
   return {
     kind,
     vmLogin: method => ({
-      command: 'node', browser: method === 'apiKey' ? 'none' : 'host', port: method === 'apiKey' ? null : 'dynamic',
+      command: 'node', browser: method === 'apiKey' ? 'none' : 'host', port: method === 'apiKey' ? null : DSH_CALLBACK_PORT, stageRelogin: true,
       site: t => dshSite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
-      args: (_, input) => input,
+      args: () => ['-e', DSH_LOGIN_SCRIPT],
     }),
     family,
     capabilities(): AccountCapabilities {
@@ -104,7 +103,6 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
     setActive: deps.setActive,
     setLabel: deps.setLabel,
     test: deps.test,
-    fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(_accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
       throw new Error(`DSH 账号不支持动作: ${action}`);

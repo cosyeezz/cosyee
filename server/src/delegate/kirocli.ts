@@ -3,20 +3,18 @@
 // - Windows：官方安装包装到 %LOCALAPPDATA%\Kiro-Cli\kiro-cli.exe（3.7.1 实测）；
 // - macOS / Linux：~/.local/bin/kiro-cli（官方脚本默认），以及 Kiro CLI.app 里的可执行文件。
 // 版本：`kiro-cli --version` 输出 "kiro-cli 3.7.1"。
-import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
-import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { cachedBinLookup, isFile } from '../cli/process.js';
 
-export type KiroCliInstallKind = 'standalone' | 'custom';
+type KiroCliInstallKind = 'standalone' | 'custom';
 
 export interface KiroCliInfo {
   execPath: string;
   installKind: KiroCliInstallKind;
 }
 
-export interface KiroCliResolveOptions {
+interface KiroCliResolveOptions {
   platform?: NodeJS.Platform;
   homedir?: string;
 }
@@ -73,17 +71,4 @@ export function resolveKiroCli(env: NodeJS.ProcessEnv = process.env): string | n
 export function parseKiroCliVersion(out: string): string | null {
   const m = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(out);
   return m ? m[1]! : null;
-}
-
-/** 同步读版本；失败 / 超时返回 null */
-export async function probeKiroCliVersion(execPath: string, env: NodeJS.ProcessEnv = process.env, timeoutMs = 8000): Promise<string | null> {
-  if (proxyPending()) await waitProxyReady();
-  try {
-    assertProxyReady();
-    const r = spawnSync(execPath, ['--version'], { env, encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
-    if (r.error || r.status !== 0) return null;
-    return parseKiroCliVersion(String(r.stdout ?? ''));
-  } catch {
-    return null;
-  }
 }

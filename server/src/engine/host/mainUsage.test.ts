@@ -24,7 +24,6 @@ import { ledger, type LedgerRequest } from '../../ledger/sink.js';
 import { LegacyFixture } from '../../usageService/legacy.fixture.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { DualApplication } from './application.js';
-import { registerTestMailbox } from '../testing/mainMailbox.js';
 import type { LocalDualOptions } from './assemble.js';
 
 const sessionId = '22222222-2222-4222-8222-222222222222';
@@ -62,7 +61,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
     manager['sessionStore'].bind(sessionId, { engine, accountId: account.id });
     manager['cwdOf'].set(sessionId, cwd);
-    registerTestMailbox(dual, dir, manager);
+    await manager.coordinator.recovery.openMailbox();
     const end = vi.fn(), status = vi.fn();
     const init = { drainGate: manager.coordinator.openGate(sessionId), sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
       onSettings() {}, onTurnEnd: end } } as unknown as RunnerInit;

@@ -59,14 +59,11 @@ describe('createRouteResolver', () => {
     expect(resolver.routeOf(ref('claude', 'vm-deleted-node'))).toEqual({ place: 'vm', via: 'unset' });
   });
 
-  it('规则 4：只能本机的三类引擎（pi/dsh/codebuddy）填 vm 时明确报错，不悄悄改到本机', () => {
-    expect(MAIN_ENGINE_IDS.filter(type => !supportsVm(type)).sort()).toEqual(['codebuddy', 'dsh', 'pi']);
+  it('规则 4：按登记表核对 vm，只能本机的引擎明确报错，不悄悄改到本机', () => {
 
     const places = new Map<string, AccountPlace>([
       ['codex:a1', 'vm'],
-      ['pi:a2', 'vm'],
-      ['dsh:a3', 'vm'],
-      ['codebuddy:a4', 'vm'],
+      ...MAIN_ENGINE_IDS.map(type => [`${type}:a2`, 'vm'] as const),
       ['codex:a5', 'host'],
     ]);
     const resolver = createRouteResolver({
@@ -78,7 +75,13 @@ describe('createRouteResolver', () => {
     });
 
     expect(resolver.routeOf(ref('codex', 'a1'))).toEqual({ place: 'vm', via: 'direct' });
-    for (const [type, id] of [['pi', 'a2'], ['dsh', 'a3'], ['codebuddy', 'a4']] as const) {
+    expect(() => resolver.routeOf(ref('unknown', 'a2'))).toThrow('未登记的引擎类型');
+    for (const type of MAIN_ENGINE_IDS) {
+      const id = 'a2';
+      if (supportsVm(type)) {
+        expect(resolver.routeOf(ref(type, id))).toEqual({ place: 'vm', via: 'direct' });
+        continue;
+      }
       let err: unknown;
       try {
         resolver.routeOf(ref(type, id));
@@ -203,8 +206,8 @@ describe('createRouteResolver', () => {
     });
 
     // 8a. hostOnly 与 networkProblem 同时命中 -> hostOnly 的 UNSUPPORTED 优先于 EGRESS_BLOCKED
-    try {
-      resolver.routeOf(ref('pi', 'c1'));
+    for (const type of [...MAIN_ENGINE_IDS.filter(t => !supportsVm(t)), 'unknown']) try {
+      resolver.routeOf(ref(type, 'c1'));
       expect.unreachable();
     } catch (e) {
       expect(e).toBeInstanceOf(EngineFault);

@@ -1,4 +1,4 @@
-// 会话级切换账号：HTTP 路由、按账号分段用量、额度汇总缓存、accountOf 两种模式、StopInfo.suggest、WS 广播与 sendToRunner 等待旧进程退出
+// 会话级切换账号：HTTP 路由、按账号分段用量、额度汇总缓存、accountOf 两种模式、StopInfo.suggest、WS 广播与信箱等待旧进程退出
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,7 +9,6 @@ import {
   BUILTIN_PRICES,
   type KiroBalance,
   type ServerMsg,
-  type SessionConfig,
   type UsageInfo,
 } from '@cosyee/shared';
 import { AccountService } from './accounts/account-service.js';
@@ -32,6 +31,7 @@ import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
+import { CONFIG, crashFixture, SID, untilTurn } from './engine/host/crashFixture.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
@@ -869,7 +869,7 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
   });
 });
 
-describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出', () => {
+describe('WS account-switch 事件推送与信箱等待旧进程退出', () => {
   it('account-switch 事件只推给该会话的订阅者，不再有全局 "*" 广播', async () => {
     const { dots, sessions } = await fixture('cosyee-ws-acc-');
     const onSwitch = vi.fn();
@@ -913,74 +913,53 @@ describe('WS account-switch 事件推送与 sendToRunner 等待旧进程退出',
     expect(onSwitch).toHaveBeenCalledTimes(2);
   });
 
-  it('sendToRunner 遇到空闲进程账号不符时，先 shutdown 并等待旧进程真正退出再 createRunner', async () => {
-    const { tmp, dots, sessions } = await fixture('cosyee-send-wait-');
-    let resolvedAccount = 'default';
-    const manager = new Manager({ sessionStore: testSessionStore(),
-      dual: testDual(),
-      dots,
-      sessions,
-      accounts: {
-        resolve: () => ({ id: resolvedAccount, dir: null }),
-        activeDir: () => null,
-        prepare: () => {},
-      },
-    });
-
-    const sid = '66666666-6666-4666-8666-666666666666';
+  it('公开发送遇到空闲进程账号不符时，等旧进程真正退出才建新进程并只发送一次', async () => {
+    const f = crashFixture('claude');
+    const h = f.boot();
+    const { manager, dual, cwd } = h;
+    const id = '66666666-6666-4666-8666-666666666666';
+    let exit!: () => void;
+    const closed = new Promise<void>(done => { exit = done; });
     const order: string[] = [];
-    const oldRunner = {
-      sessionId: sid,
-      cwd: tmp,
-      accountId: 'accA',
-      profileId: null,
-      status: 'idle' as const,
-      alive: true,
-      exited: false,
-      shutdown: vi.fn(() => {
-        order.push('old.shutdown');
-        setTimeout(() => {
-          oldRunner.exited = true;
-          oldRunner.alive = false;
-          order.push('old.exited');
-        }, 80);
-      }),
-      killSync: vi.fn(),
-      send: vi.fn(),
+    const old = {
+      engine: 'claude', sessionId: SID, cwd, accountId: 'b', profileId: null, status: 'idle',
+      alive: true, closing: false, exited: false,
+      shutdown: vi.fn(() => { old.closing = true; old.alive = false; order.push('old.shutdown'); }),
+      whenClosed: vi.fn(() => closed),
     };
-    const newRunner = {
-      sessionId: sid,
-      cwd: tmp,
-      accountId: 'default',
-      profileId: null,
-      status: 'idle' as const,
-      alive: true,
-      exited: false,
-      send: vi.fn(() => {
-        order.push('new.send');
-      }),
-    };
-
-    const runnersMap = (manager as unknown as { runners: Map<string, unknown> }).runners;
-    runnersMap.set(sid, oldRunner);
-    const createSpy = vi
-      .spyOn(manager as unknown as { createRunner: (...args: unknown[]) => unknown }, 'createRunner')
-      .mockImplementation(() => {
+    try {
+      await manager.coordinator.recovery.startRecovery();
+      h.bindAccount(SID, 'a');
+      manager['runners'].set(SID, old as never);
+      dual['owners'].set(SID, old as never);
+      const create = dual.create.bind(dual);
+      const created = vi.spyOn(dual, 'create').mockImplementation(context => {
         order.push('createRunner');
-        return newRunner;
+        return create(context);
       });
-
-    const cfg: SessionConfig = { model: 'sonnet', effort: 'medium', permissionMode: 'auto' };
-    (manager as unknown as { sendToRunner: (...args: unknown[]) => void }).sendToRunner(sid, tmp, 'hello after switch', cfg, {});
-
-    // 同步阶段：旧进程尚未退出，不应立即 createRunner
-    expect(oldRunner.shutdown).toHaveBeenCalledTimes(1);
-    expect(createSpy).not.toHaveBeenCalled();
-
-    // 等旧进程真正退出后，才 createRunner 并发送
-    await vi.waitFor(() => {
-      expect(newRunner.send).toHaveBeenCalledTimes(1);
-    });
-    expect(order).toEqual(['old.shutdown', 'old.exited', 'createRunner', 'new.send']);
+      const client = { send: vi.fn() };
+      manager.addClient(client);
+      manager.handle(client, { t: 'send', sessionId: SID, id, cwd, isNew: true, config: CONFIG, text: 'hello after switch' });
+      await vi.waitFor(() => expect(old.whenClosed).toHaveBeenCalled());
+      expect(old.shutdown).toHaveBeenCalledOnce();
+      expect(dual.local.mailbox.queue(SID)).toMatchObject([{ id, text: 'hello after switch' }]);
+      expect(created).not.toHaveBeenCalled();
+      expect(f.starts()).toEqual([]);
+      old.exited = true;
+      dual['owners'].delete(SID);
+      order.push('old.exited');
+      exit();
+      await untilTurn(h, 'idle', id, '新账号未完成开轮');
+      await dual.local.mailbox.whenIdle(SID);
+      expect(created.mock.calls[0][0].accountId).toBe('a');
+      expect(f.starts()).toMatchObject([{ account: 'claude' }]);
+      expect(f.received()).toEqual(['hello after switch']);
+      expect(order).toEqual(['old.shutdown', 'old.exited', 'createRunner']);
+      expect(dual.local.mailbox.messageState(SID, id)).toBe('confirmed');
+    } finally {
+      exit();
+      if (dual['owners'].get(SID) === (old as unknown)) dual['owners'].delete(SID);
+      await f.dispose();
+    }
   });
 });

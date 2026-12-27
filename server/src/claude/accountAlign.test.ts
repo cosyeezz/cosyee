@@ -155,7 +155,10 @@ describe('Manager.alignConfigToAccount', () => {
     try {
       const { manager } = setup({ deferRecover: true });
       expect(recover).not.toHaveBeenCalled();
-      await Promise.all([manager.coordinator.recovery.startRecovery(), manager.coordinator.recovery.startRecovery()]);
+      const first = manager.coordinator.recovery.startRecovery();
+      const second = manager.coordinator.recovery.startRecovery();
+      expect(second).toBe(first);
+      await Promise.all([first, second]);
       expect(recover).toHaveBeenCalledTimes(1);
     } finally {
       recover.mockRestore();

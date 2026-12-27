@@ -110,15 +110,24 @@ export class Drains {
     this.syncFlowHolds(id, false);
     gate.notify();
   }
-  syncFlowHolds(id: string, wake = true, recovering?: { handoff: boolean; switch: boolean }) {
+  readonly pendingFlows = new Map<string, Set<'handoff' | 'switch'>>();
+
+  takeFlow(id: string, kind: 'handoff' | 'switch', wake = true) {
+    const pending = this.pendingFlows.get(id);
+    if (pending?.delete(kind) && !pending.size) this.pendingFlows.delete(id);
+    this.syncFlowHolds(id, wake);
+  }
+
+  syncFlowHolds(id: string, wake = true) {
     if (this.closed) return;
     const flow = this.ports.flow(id);
     const gate = this.gates.get(id);
     const reasons = new Set<HoldReason>();
     if (this.isHolding(id) || this.isDraining(id) || flow.quota || flow.paused) reasons.add('restart');
-    if (gate?.local === 'account' || flow.switching || recovering?.switch) reasons.add('switch');
-    if (recovering?.switch && this.ports.mailbox()?.holdReasons(id).includes('restart')) reasons.add('restart');
-    if (gate?.local === 'handoff' || gate?.handoff || flow.handoff || recovering?.handoff) reasons.add('handoff');
+    const pending = this.pendingFlows.get(id);
+    if (gate?.local === 'account' || flow.switching || pending?.has('switch')) reasons.add('switch');
+    if (pending && this.ports.mailbox()?.holdReasons(id).includes('restart')) reasons.add('restart');
+    if (gate?.local === 'handoff' || gate?.handoff || flow.handoff || pending?.has('handoff')) reasons.add('handoff');
     if (flow.quota) reasons.add('compact');
     if (reasons.size) this.flows.add(id);
     else if (!this.flows.delete(id)) return;
@@ -296,6 +305,7 @@ export class Drains {
   forget(id: string) {
     for (const [scope, w] of this.waits.get(id) ?? []) this.advance(id, scope, w, { type: 'cancel' });
     this.singles.delete(id);
+    this.pendingFlows.delete(id);
     this.flows.delete(id);
     this.records.delete(id);
     this.gates.get(id)?.dispose();
@@ -303,6 +313,7 @@ export class Drains {
   }
   dispose() {
     this.closed = true;
+    this.pendingFlows.clear();
     // 未到安全点就被关闭，不能让引擎再无限等待一次自然排空。已结算的仍按原方式关闭。
     for (const id of this.waits.keys()) {
       const gate = this.gates.get(id);

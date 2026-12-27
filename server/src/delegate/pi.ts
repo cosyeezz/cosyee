@@ -1,8 +1,6 @@
 // 定位 Pi（@earendil-works/pi-coding-agent）：COSYEE_PI > PATH > 默认 npm 全局目录。
 // npm 在 Windows 上只放 pi.cmd / pi.ps1 / 无扩展名 sh 垫片（node 跑 dist/bundle/cli.js），
 // 直接 spawn 垫片要经 cmd.exe，慢且杀不干净进程树，所以解析到 cli.js，用 node 直接跑（桌面打包版的 process.execPath 不是 node）。
-import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,10 +9,7 @@ import { resolveNodeBin } from '../engine/runtime/nodeBin.js';
 
 export const PI_PACKAGE = '@earendil-works/pi-coding-agent';
 
-/** 没有可用 Pi 账号时给用户 / 模型看的提示 */
-export const PI_NOT_LOGGED_IN = 'Pi 尚未登录：请先在设置里添加 Pi 账号（订阅登录或 API Key），再重试。';
-
-export type PiInstallKind = 'npm' | 'other' | 'custom';
+type PiInstallKind = 'npm' | 'other' | 'custom';
 
 export interface PiInfo {
   /** 在 PATH / 默认目录 / COSYEE_PI 里找到的原始路径（可能是垫片） */
@@ -26,7 +21,7 @@ export interface PiInfo {
   installKind: PiInstallKind;
 }
 
-export interface PiResolveOptions {
+interface PiResolveOptions {
   platform?: NodeJS.Platform;
   homedir?: string;
 }
@@ -45,7 +40,7 @@ function readJson(file: string): Record<string, unknown> | null {
 }
 
 /** 包根 → bin 指向的 cli.js（读 package.json 的 bin.pi；读不到用 dist/bundle/cli.js） */
-export function cliFromPackageRoot(pkgRoot: string): string | null {
+function cliFromPackageRoot(pkgRoot: string): string | null {
   const pj = readJson(path.join(pkgRoot, 'package.json'));
   if (!pj || pj.name !== PI_PACKAGE) return null;
   const bin = pj.bin;
@@ -183,7 +178,7 @@ export function resolvePiInfo(env: NodeJS.ProcessEnv = process.env, o: PiResolve
   });
 }
 
-export interface PiSpawn {
+interface PiSpawn {
   command: string;
   args: string[];
   verbatim: boolean;
@@ -194,29 +189,6 @@ export function piSpawnSpec(info: PiInfo, args: string[]): PiSpawn {
   if (info.cliJs) return { command: resolveNodeBin(), args: [info.cliJs, ...args], verbatim: false };
   const s = spawnSpec(info.rawPath, args);
   return { command: s.command, args: s.args, verbatim: s.verbatim };
-}
-
-/** Pi 的版本号：优先读包里的 package.json（不起进程），读不到再跑 `pi --version` */
-export async function probePiVersion(info: PiInfo, env: NodeJS.ProcessEnv, timeoutMs = 8000): Promise<string | null> {
-  if (proxyPending()) await waitProxyReady();
-  const fromPkg = piPackageVersion(info.pkgRoot);
-  if (fromPkg) return fromPkg;
-  try {
-    const spec = piSpawnSpec(info, ['--version']);
-    assertProxyReady();
-    const r = spawnSync(spec.command, spec.args, {
-      env,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      windowsHide: true,
-      windowsVerbatimArguments: spec.verbatim,
-    });
-    if (r.error || r.status !== 0) return null;
-    const m = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(String(r.stdout ?? ''));
-    return m ? m[1]! : null;
-  } catch {
-    return null;
-  }
 }
 
 /** pi-ai 包里各提供方的模块文件（OAuth 登录用）；找不到返回 null */

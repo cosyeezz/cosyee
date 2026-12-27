@@ -19,21 +19,21 @@ import { ClaudeStreamTranslator } from './parse/claude.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';
 import { safePush } from './usage/index.js';
 
-export interface RemotePeerTarget {
+interface RemotePeerTarget {
   name: string;
   /** 形如 http://100.x.y.z:7878 */
   url: string;
   online?: boolean;
 }
 
-export interface RemotePeerResolver {
+interface RemotePeerResolver {
   /** 未知时返回 undefined */
   resolve(machine: string): RemotePeerTarget | undefined;
   /** 本机别名 */
   selfName(): string;
 }
 
-export interface RemoteBackendOptions {
+interface RemoteBackendOptions {
   peers: RemotePeerResolver;
   db: CollabDb;
   mailbox: Mailbox;

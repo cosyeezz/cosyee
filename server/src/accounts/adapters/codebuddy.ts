@@ -7,7 +7,6 @@ import {
   type AccountPlace,
   type AccountTestResult,
   type CliModel,
-  type RawQuotaResult,
 } from '@cosyee/shared';
 import { codeBuddySite } from '../../engine/adapters/codebuddy/index.js';
 import { kindOfRecord } from '../record-kind.js';
@@ -32,7 +31,6 @@ export interface CodebuddyAdapterDeps {
   setActive: (accountId: string | null) => Promise<void> | void;
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
   createMain: (accountId: string, payload: AccountActionPayloadMap['create-main']) => Promise<unknown> | unknown;
 }
@@ -44,7 +42,7 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
   return {
     kind,
     vmLogin: () => ({
-      command: kind, browser: 'vm', port: null,
+      command: kind, browser: 'vm', port: null, stageRelogin: true,
       site: t => codeBuddySite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
       args: () => ['--acp'],
     }),
@@ -83,7 +81,7 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
         supportsTest: true,
         supportsModels: true,
         actions: [
-          { name: 'create-main', label: '绑定到主账号' },
+          { name: 'create-main', label: '绑定到主账号', places: ['host'] },
         ],
       };
     },
@@ -105,7 +103,6 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
     setActive: deps.setActive,
     setLabel: deps.setLabel,
     test: deps.test,
-    fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A]) {
       if (action === 'create-main') {

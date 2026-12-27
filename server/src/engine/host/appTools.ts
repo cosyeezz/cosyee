@@ -1,5 +1,3 @@
-import { createAgentTools } from '../../delegate/toolSpecs.js';
-import { agentNames, type AgentPorts, type AgentScope } from '../../delegate/toolSpecs.contract.js';
 import { randomUUID } from 'node:crypto';
 import { canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
 import { isDelegateBackendId } from '@cosyee/shared';
@@ -14,7 +12,7 @@ import { createResourceResolver } from '../resources/application.js';
 import { toolAllowed } from '../resources/tools.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { claudeSdk, hostedDefinition, hostedPermission, hostRegistrations } from '../tools/hosted.js';
-import { LEGACY_AGENT_HOST_TOOL_NAMES, SUBAGENT_GUARDED_MAIN_TOOLS } from '../tools/registry.js';
+import { SUBAGENT_GUARDED_MAIN_TOOLS } from '../tools/registry.js';
 import { permittedInMode } from '../resources/tools.js';
 import { EngineTools, type ToolDefinition, type ToolScope } from '../tools/session.js';
 import { appResources, liveDeny } from './appResources.js';
@@ -37,16 +35,7 @@ export interface AppToolContext {
   requestCompaction?(focus: string): string | undefined;
 }
 
-type LegacyPermit = (call: Readonly<CosyeeToolCall>) => boolean;
 export interface AppToolOptions {
-  /** Optional trusted registration. Aborted on ownership loss. Never supplied by a tool call. */
-  agentTools?(context: AppToolContext, signal: AbortSignal): {
-    scope: AgentScope;
-    ports: AgentPorts;
-    permitLegacy: LegacyPermit;
-    /** Live attestation for this exact driver binding. A deny list alone is insufficient. */
-    nativeAgentsDisabled(): boolean;
-  } | undefined;
   gate?: AccountGate;
   activity?(sessionId: string, event: EngineToolActivity): void;
   /** 回查被截短的工具结果 */
@@ -124,7 +113,7 @@ function decision(init: RunnerInit, args: CosyeeToolCall['args']) {
 
 export function createAppTools(options: AppToolOptions = {}) {
   const gate = options.gate ?? new RuntimeGate();
-  type Entry = { agentAccess?: () => boolean; legacy?: LegacyPermit; agents?: ReturnType<typeof createAgentTools>; capability?: AppToolContext['init']['capabilities']; context: AppToolContext; stop: AbortController; request?: ResourceRequest; checklist: boolean;
+  type Entry = { context: AppToolContext; stop: AbortController; request?: ResourceRequest; checklist: boolean;
     enabled?: Set<string>; only?: string[]; tools?: EngineTools; resolving?: ResourceRequest;
     /** 进程/会话内冻结的 tools.json 覆盖与来源标记：首次解析读一次，会话中途改文件不破坏提示词缓存也不重复上报 */
     toolOverrides?: ToolOverridesSnapshot;
@@ -139,29 +128,6 @@ export function createAppTools(options: AppToolOptions = {}) {
     if (sessions.has(id)) throw fault('CONFLICT', '会话已登记');
     const entry: Entry = { context, engine, accountId, cwd: init.cwd, dir: init.account?.dir,
       stop: new AbortController(), checklist: false };
-    if (engine !== 'claude' && init.capabilities && options.agentTools) {
-      try {
-        const binding = options.agentTools(context, entry.stop.signal);
-        if (binding) {
-          const {scope,ports} = binding;
-          if (typeof binding.permitLegacy !== 'function' || !scope.projectId?.trim() || !scope.revision?.trim() ||
-              scope.sessionId !== id || scope.accountId !== accountId || scope.role !== 'main')
-            throw fault('INVALID_ARGUMENT', 'Agent scope mismatch');
-          const revision = scope.revision, project = scope.projectId;
-          entry.agentAccess = () => {
-            if (entry.stop.signal.aborted || binding.nativeAgentsDisabled?.() !== true) return false;
-            const live = ports.current();
-            return !!live && live.subagent === false && live.role === 'main' && live.sessionId === id &&
-              live.accountId === accountId && live.cwd === entry.cwd &&
-              live.revision === revision && live.projectId === project;
-          };
-          if (!entry.agentAccess()) throw fault('UNSUPPORTED', 'Agent binding or native isolation unverified');
-          entry.legacy = call => binding.permitLegacy(call);
-          entry.capability = init.capabilities;
-          entry.agents = createAgentTools(scope,ports);
-        }
-      } catch (error) { entry.stop.abort(); throw error; }
-    }
     sessions.set(id, entry);
     return () => {
       if (sessions.get(id) !== entry) return;
@@ -187,8 +153,6 @@ export function createAppTools(options: AppToolOptions = {}) {
   // 只在生成启动资源时固定 SDK 清单。只读目录查询不应覆盖在途会话的许可。
   const staged = new WeakMap<ResourceRequest, ToolDefinition[]>();
   const worker = (r: ResourceRequest) => isDelegateBackendId(r.type) && r.spec.origin.source !== 'user';
-  const interactiveOwner = (r: ResourceRequest) => r.spec.origin.source === 'user' &&
-    r.spec.persistence === 'durable' && r.spec.policy.interactive && !r.policy?.tools?.unattended;
   const resolver = createResourceResolver(r => {
     if (worker(r)) {
       // Engine.open resolves the policy before allocating a session id. No parent tools are available here.
@@ -205,9 +169,6 @@ export function createAppTools(options: AppToolOptions = {}) {
     const local = appResources(entry.context, r, !!options.recall, overrides);
     const defs = staged.get(r);
     const caps = entry.context.init.capabilities;
-    if (entry.agents && caps && caps === entry.capability && interactiveOwner(r) && entry.agentAccess?.()) {
-      local.definitions.push(...entry.agents.definitions());
-    }
     if (caps && entry.resolving === r && r.spec.persistence === 'durable') {
       caps.offer(local.definitions, local.pluginDir ?? undefined);
       local.definitions = local.definitions.filter(d => caps.toolMode(d.name) !== 'disabled');
@@ -309,26 +270,6 @@ export function createAppTools(options: AppToolOptions = {}) {
       return text(`${name} 只能在主会话调用，不能在子代理中调用。`, true);
     }
     if (signal.aborted) throw cancelled();
-    if (entry.agents && (LEGACY_AGENT_HOST_TOOL_NAMES.has(name) || agentNames.some(n => n === name)) &&
-        (!interactiveOwner(request) ||
-         entry.agentAccess?.() !== true)) throw fault('UNSUPPORTED', 'Agent authority revoked');
-    if (entry.agents && LEGACY_AGENT_HOST_TOOL_NAMES.has(name) &&
-        (call.subagent || !init.capabilities || init.capabilities !== entry.capability ||
-         owner(sessionId) !== entry || entry.legacy?.(call) !== true))
-      throw fault('UNSUPPORTED','Legacy agent access denied');
-    if (entry.agents && agentNames.some(n => n === name)) {
-      const def = entry.agents.definitions().find(d => d.name === name);
-      if (!def || !init.capabilities || entry.capability !== init.capabilities || owner(sessionId) !== entry ||
-          call.subagent || !toolUseId?.trim() || !interactiveOwner(request) ||
-          !permittedInMode(mode(entry),def.permission))
-        throw fault('UNSUPPORTED','Agent access denied');
-      const result = await entry.agents.callTool(name,args,{toolUseId,signal});
-      if ((name === 'AgentResult' || name === 'AgentList') &&
-          (owner(sessionId) !== entry || entry.agentAccess?.() !== true || entry.capability !== init.capabilities ||
-           !entry.enabled?.has(name) || !init.capabilities.permitsTool(name) ||
-           !toolAllowed({ disable: liveDeny(c) }, name))) throw fault('UNSUPPORTED', 'Agent read revoked');
-      return result;
-    }
     switch (name) {
       case searchTool.name:
         if (!init.capabilities || call.subagent) break;

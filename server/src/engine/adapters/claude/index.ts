@@ -46,7 +46,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<Acco
   }, o.messageMeta);
 
   return {
-    type: 'claude', label: ENGINE_LABELS.claude, icon: 'claude', capabilities, history: 'native',
+    type: 'claude', label: ENGINE_LABELS.claude, icon: 'claude', capabilities, history: 'native', skillLoopback: true,
     accounts: () => sites.list(),
     defaultAccount: ({ preferDelegate }) => sites.defaultAccount(preferDelegate),
     watchAccounts: o.watchAccounts,

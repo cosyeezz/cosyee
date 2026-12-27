@@ -1,7 +1,6 @@
 import path from 'node:path';
-import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, MAIN_ENGINE_IDS, isMainEngineId, supportsVm } from '@cosyee/shared';
 import { afterEach, expect, it, vi } from 'vitest';
-import { isMainEngineId, supportsVm } from '@cosyee/shared';
 import { createRouteResolver } from '../../accounts/route.js';
 import type { TopologyService } from '../../egress/topology.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
@@ -25,9 +24,31 @@ vi.mock('../../vm/runtimeBridge.js', async importOriginal => {
     return real.vmRuntimeBridge(...args);
   } };
 });
-const { CLAUDE_GUEST_INSTALL, placementVm, virtualPlacement } = await import('./virtualPlacement.js');
+const { accountVmIO, CLAUDE_GUEST_INSTALL, placementVm, virtualPlacement } = await import('./virtualPlacement.js');
 
 afterEach(() => { vi.unstubAllEnvs(); created.length = 0; bridgeOpts.length = 0; });
+
+it('三类后台装配按账号类型转发，和 Codex、签到共用运行状态', async () => {
+  let running = false;
+  const onStatus = vi.fn(() => vi.fn());
+  const vmFetch = vi.fn(async () => new Response(null));
+  const vmProbe = vi.fn(async () => { throw Error('模拟结束'); });
+  const io = accountVmIO({ status: () => ({ kind: 'wsl2', state: running ? 'running' : 'stopped' }), onStatus }, () => ({ vmFetch, vmProbe }));
+  for (running of [false, true, false]) {
+    for (const service of [io, io.pi, io.dsh, io.checkin, io.codebuddy]) expect(service.vmRunning()).toBe(running);
+  }
+  const notify = vi.fn();
+  io.checkin.onVmChange(notify);
+  expect(onStatus).toHaveBeenCalledWith(notify);
+  running = true;
+  const signal = new AbortController().signal;
+  for (const [service, type] of [[io.pi, 'pi'], [io.dsh, 'dsh'], [io.checkin, 'codebuddy']] as const) {
+    await service.vmFetch('one', 'test', { signal });
+    expect(vmFetch).toHaveBeenLastCalledWith({ machine: 'local', type, accountId: 'one' }, 'test', { signal });
+  }
+  await expect(io.codebuddy.vmProbe('two', signal)).rejects.toThrow('模拟结束');
+  expect(vmProbe).toHaveBeenCalledWith({ machine: 'local', type: 'codebuddy', accountId: 'two' }, 'codebuddy', ['--acp'], signal);
+});
 
 it('默认用固定名，设了 COSYEE_ENGINE_VM_NAME 就换名和磁盘目录', () => {
   vi.stubEnv('COSYEE_ENGINE_VM_NAME', '');
@@ -79,12 +100,19 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
   expect(result.agyGuest).toMatchObject({ version: '1.6.4', bin: 'agy', member: 'antigravity' });
   expect(result.kiroGuest).toMatchObject({ version: '3.14.0', bin: 'kiro-cli', preunpack: 'kiro-runtime' });
 
+  expect(result.codebuddyGuest).toEqual({ kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3' });
+  checkInstall(result.codebuddyGuest);
+  expect(await bridgeOpts[0].guestInstall('codebuddy')).toBe(result.codebuddyGuest);
   expect(bridgeOpts).toHaveLength(1);
   expect(await bridgeOpts[0].guestInstall('agy')).toBe(result.agyGuest);
   expect(await bridgeOpts[0].guestInstall('kirocli')).toBe(result.kiroGuest);
   expect(await bridgeOpts[0].guestInstall('claude')).toEqual(result.claudeGuest);
   expect(await bridgeOpts[0].guestInstall('codex')).toEqual(result.codexGuest);
   expect(await bridgeOpts[0].guestInstall('pi')).toEqual(await result.piGuest());
+  const dsh = await bridgeOpts[0].guestInstall('dsh');
+  expect(dsh).toEqual({ kind: 'npm', package: '@deepseek-ai/dsh', bin: 'dsh', version: '0.3.0-rc.3', node: '^24.22.3 || >=26.13.1' });
+  expect(dsh).toBe(result.dshGuest);
+  checkInstall(dsh);
   await expect(bridgeOpts[0].guestInstall('unknown')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
@@ -112,29 +140,32 @@ function bindings(bound: Record<string, string>, places?: Record<string, 'host' 
 const blocked = ['', { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' }];
 const hostOk = [null, { mode: 'direct', placement: 'host', label: '直连', state: 'ok' }];
 
-it('虚拟机账号没配置网络时阻断，三类本机引擎始终走本机直连', () => {
+const hostOnly = MAIN_ENGINE_IDS.filter(type => !supportsVm(type));
+const dual = MAIN_ENGINE_IDS.filter(supportsVm);
+
+it('虚拟机账号没配置网络时阻断，仅本机引擎始终走本机直连', () => {
   const at = bindings({});
-  for (const type of ['claude', 'agy', 'kirocli', 'codex']) expect(at(type)).toEqual(blocked);
+  for (const type of dual) expect(at(type)).toEqual(blocked);
   expect(at('unknown')[1]).toMatchObject({ state: 'blocked', reason: '未登记的引擎类型' });
-  for (const type of ['pi', 'codebuddy', 'dsh']) expect(at(type)).toEqual(hostOk);
+  for (const type of hostOnly) expect(at(type)).toEqual(hostOk);
 });
 
-it('三类本机引擎（pi/codebuddy/dsh）在本机运行，其余类型的直连仍在虚拟机', () => {
+it('仅本机引擎在本机运行，其余类型的直连仍在虚拟机', () => {
   const at = bindings(Object.fromEntries(['claude', 'agy', 'kirocli', 'codex', 'pi', 'codebuddy', 'dsh', 'unknown'].map(t => [t, DIRECT_NAMESPACE_ID])));
-  for (const type of ['pi', 'codebuddy', 'dsh']) {
+  for (const type of hostOnly) {
     // 虚拟机直连的故障状态不影响在本机运行的账号。
     expect(at(type)).toEqual(hostOk);
   }
   expect(at('unknown')[1]).toMatchObject({ state: 'blocked', reason: '未登记的引擎类型' });
-  for (const type of ['claude', 'agy', 'kirocli', 'codex']) {
+  for (const type of dual) {
     expect(at(type)).toEqual([DIRECT_NAMESPACE_ID, { mode: 'direct', placement: 'vm', state: 'fault' }]);
   }
 });
 
-it('配置文件被手工改成 vm 时，三类本机引擎按 RouteResolver 拒绝', () => {
+it('配置文件被手工改成 vm 时，仅本机引擎按 RouteResolver 拒绝', () => {
   const at = bindings({ codex: 'ns1', pi: 'ns1', codebuddy: 'ns1', dsh: 'ns1' }, { codex: 'vm', pi: 'vm', codebuddy: 'vm', dsh: 'vm' });
-  expect(at('codex')[0]).toBe('ns1');
-  for (const type of ['pi', 'codebuddy', 'dsh']) {
+  for (const type of ['codex', 'pi', 'codebuddy', 'dsh'] as const) {
+    if (supportsVm(type)) { expect(at(type)[0]).toBe('ns1'); continue; }
     expect(at(type)[0]).toBe('');
     expect(at(type)[1]).toMatchObject({ mode: 'proxy', state: 'blocked' });
   }

@@ -37,7 +37,7 @@ function tagOf(api: AccountApi) {
   return api.tag ?? (api.kind === 'kiro' ? 'kiro' : api.kind === 'codebuddy' ? 'wb' : '');
 }
 /** 本机和虚拟机分开登录、同一身份在两处各算一个账号的类型。 */
-const PER_PLACE: ReadonlySet<AccountFamily> = new Set(['codex']);
+const PER_PLACE: ReadonlySet<AccountFamily> = new Set(['codex', 'pi', 'codebuddy', 'dsh']);
 function identity(a: AccountRecord) {
   const ref = a.api?.codebuddyAccountId ?? a.api?.kiroEmail?.toLowerCase() ?? a.identityHash;
   const place = PER_PLACE.has(a.family) ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';
@@ -380,7 +380,7 @@ export class AccountSnapshotIndex {
       else if (a.position !== old.position || a.createdAt !== old.createdAt) buckets.add(identity(a));
     }
     // 主账号的展示登录态取关联账号。积分、额度更新不触发主账号更新。
-    if ((a ?? old)?.family === 'codebuddy' && (!old || !a || old.removedAt !== a.removedAt ||
+    if ((a ?? old)?.family === 'codebuddy' && (!old || !a || old.place !== a.place || old.removedAt !== a.removedAt ||
         !isDeepStrictEqual(old.observation?.login, a.observation?.login) || old.observation?.nickname !== a.observation?.nickname)) {
       for (const main of this.bindings.get((a ?? old)!.id) ?? []) dirty.add(main);
     }
@@ -390,7 +390,7 @@ export class AccountSnapshotIndex {
   private buddy(a: AccountRecord) {
     const id = a.api?.codebuddyAccountId;
     const b = id && this.records.get('codebuddy:' + id);
-    return b && present(b) ? b.observation : undefined;
+    return b && b.place !== 'vm' && present(b) ? b.observation : undefined;
   }
   private loggedIn(a: AccountRecord) {
     const o = a.api?.kind === 'codebuddy' ? this.buddy(a) : a.observation;

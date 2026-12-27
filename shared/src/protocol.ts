@@ -58,9 +58,9 @@ export const MAIN_ENGINES = {
   claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true },
   agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true },
   codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2 },
-  pi:        { label: 'Pi',               family: 'pi',        vm: false, acp: false, tunable: false, delegate: 6, usage: 6 },
-  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: false, acp: true,  tunable: true,  delegate: 4, usage: 4 },
-  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: false, acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH' },
+  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6 },
+  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4 },
+  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH' },
   kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro' },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;

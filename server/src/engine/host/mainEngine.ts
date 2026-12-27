@@ -77,7 +77,6 @@ export interface V2MainEngine extends MainEngine {
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;
-  resumeQueue(allowed: () => boolean): Promise<void>;
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean, separateTail?: boolean): Promise<void>;
   /** 换号或重启前强行停下，回合留着以后续跑 */
   suspendTurn(): void;
@@ -364,14 +363,13 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       // 恢复说明不是队列项；不能在核对旧回合前让普通泵抢走原批次。
       lane.clearHoldSync(sessionId, 'compact');
       await resume(target);
-      return true;
-    }
-    lane.finishCompact(sessionId);
+      // 压缩重试可能已经结清旧回合，续接头未获预留；仍用原批次许可复核后放行。
+    } else lane.finishCompact(sessionId);
     if (any && !parked && !suspended() && lane.holdReasons(sessionId).includes('restart')) {
       const permit = lane.recoveryPermit(sessionId, () => closing ? undefined : session);
       permit?.();
     }
-    return !parked && any;
+    return !!resume || (!parked && any);
   }
   async function deliver(s: EngineSession, record: CompactionRecord): Promise<boolean> {
     if (!contextText(record)) compaction.delivered(record.id);
@@ -1032,15 +1030,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       }
     },
     loadSession: opts => run('加载会话', s => probe(s, opts?.allowDuringDrain === true)),
-    resumeQueue(allowed) {
-      const ready = guard(allowed);
-      return run('恢复队列', async s => {
-        // 压缩没做完时先不恢复，做完后由流程放行。
-        const resume = (target: Session) => target.resumeQueue(ready);
-        if (compaction.active) { afterCompact ??= resume; return; }
-        await resume(local(s));
-      });
-    },
     retryHead(text, next, allowed) {
       const ready = guard(() => !compaction.active && allowed());
       const seq = ++desiredSeq;

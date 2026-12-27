@@ -1038,6 +1038,7 @@ export class Manager {
         purging: id => this.purging.has(id), checkNotPurging: id => this.checkNotPurging(id),
         switching: id => this.activeAccountSwitches.has(id),
         prompt: (id, answered) => answered ? this.mergedPromptItems(id).some(p => p.id !== answered) : this.hasPendingPrompt(id),
+        matches: (id, target) => this.matchesMailbox(id, target),
         unavailable: id => this.stopUnavailableEngine(id),
         error: (id, message) => this.emit(id, { t: 'error', message }), queue: id => this.emitQueue(id),
         extras: id => this.collectResumeExtras(id), fallback: id => this.defaultFallbackConfig(id),
@@ -3813,7 +3814,7 @@ export class Manager {
         this.foreground.end(id);
         this.quotaCompacts.get(id)?.settle?.(progress.phase === 'failed' ? progress.error ?? '压缩失败' : undefined);
         this.activeHandoffs.get(id)?.wake?.();
-        if (this.coordinator.recovery.externalRecovery.has(id) || this.coordinator.recovery.answeredPrompts.has(id)) this.coordinator.recovery.releaseRecovery(id);
+        this.coordinator.recovery.releaseRecovery(id);
       },
       compactAllowed: () => !this.shuttingDown && !this.activeHandoffs.has(id) && !this.activeAccountSwitches.has(id) &&
         !this.isQuotaCompactActive(id) && !this.coordinator.isDraining(id) && !this.coordinator.isHolding(id),
@@ -6236,7 +6237,10 @@ export class Manager {
       if (locked.size) this.activePurges.add(completed);
       return {
         remove: (id: string, cwd?: string) => {
-          if (locked.has(id) && this.purging.has(id)) this.dual.local.mailbox.forget(id);
+          if (locked.has(id) && this.purging.has(id)) {
+            this.coordinator.pendingFlows.delete(id);
+            this.dual.local.mailbox.forget(id);
+          }
           // 冷会话也要保留位置到 forgetSession 清完纪要之后。
           if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
         },
@@ -6387,7 +6391,7 @@ export class Manager {
           this.sessionStore.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
         }
         this.finishSwitchIntent(id, accountId);
-        this.coordinator.syncFlowHolds(id);
+        this.coordinator.takeFlow(id, 'switch');
       } catch (err) {
         console.warn('[engine-v2] 换号恢复失败，保留意图待下次启动重试', id, err);
         this.dots.markUnread(id);
@@ -6999,7 +7003,7 @@ export class Manager {
         msgId: data.msgId, toId: data.toId, notifications: data.notifications,
       };
       this.activeHandoffs.set(id, active);
-      this.coordinator.syncFlowHolds(id);
+      this.coordinator.takeFlow(id, 'handoff');
       if (step === 'done' || mail === 'done') this.handoffDelivery(id, data.msgId!, data.toId!);
       else if (mail !== 'pending') this.failHandoff(id, active, mail!.error);
       return;
@@ -7009,7 +7013,7 @@ export class Manager {
       this.dots.markUnread(id);
     }
     this.lostHandoffs.add(id);
-    this.coordinator.syncFlowHolds(id, !store.hasAnyInflight(id));
+    this.coordinator.takeFlow(id, 'handoff', !store.hasAnyInflight(id));
     // 整理前断电时仍有原回合，须让续跑先占系统头，不能先放普通队列。
     if (!store.hasAnyInflight(id)) this.coordinator.recovery.releaseRecovery(id);
   }

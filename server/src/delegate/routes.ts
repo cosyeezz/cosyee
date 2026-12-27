@@ -56,7 +56,7 @@ function checkQuota(ref: QuotaRouteRef, deps: RouteDeps): QuotaBlock | null {
   }
 }
 
-export interface AccountCandidatesOptions {
+interface AccountCandidatesOptions {
   /** 额度池（如 'gemini' / 'third-party' / 'opus' / 'sonnet'）；指定时按该池 + 整账号判断是否额度用完 */
   pool?: string | null;
   /** 路线模型（未指定 pool 时用于推算额度池） */
@@ -149,7 +149,7 @@ export function modelForAccount(route: SubagentRoute, accountId: string, deps?: 
 }
 
 /** 额度已知用完时的原因：仅当该类型下全部候选账号都额度用完才返回 QuotaBlock；只要还有一个没用完就返回 null */
-export function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: RouteDeps): QuotaBlock | null {
+function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: RouteDeps): QuotaBlock | null {
   if (!route) return null;
   const candidates = accountCandidates(route.group, { model: route.model, deps });
   if (!candidates.length) return null;
@@ -208,7 +208,7 @@ export function groupLabel(group: DelegateAccountGroup): string {
 }
 
 /** 备选项展开成普通路线：backend 由 group 推出，不带备选 */
-export function expandStep(step: SubagentRouteStep): SubagentRoute {
+function expandStep(step: SubagentRouteStep): SubagentRoute {
   return { backend: backendForGroup(step.group), group: step.group, model: step.model, effort: step.effort };
 }
 
@@ -246,7 +246,7 @@ export function delegateAvailability(cfg: SubagentConfig, deps: RouteDeps): Suba
   return routeAvailability(cfg.delegate.default, deps);
 }
 
-export interface ResolvedRoute {
+interface ResolvedRoute {
   backend: DelegateBackend;
   /** 实际选中的那一步（单步路线，不带 fallbacks） */
   route: SubagentRoute;
@@ -335,14 +335,14 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
   };
 }
 
-export interface FallbackRoute extends ResolvedRoute {
+interface FallbackRoute extends ResolvedRoute {
   /** true = 同一后端同一账号，改用账号自己的默认模型（不传模型）；false = 改走默认路线 / 链里下一个类型 */
   accountDefault: boolean;
   /** chain = 同一条路线链里的下一个类型；default = 自己的链用完改走默认路线；accountDefault = 同账号默认模型 */
   kind: 'chain' | 'default' | 'accountDefault';
 }
 
-export interface FallbackOptions {
+interface FallbackOptions {
   /** 这次一开始就因额度 / 未登录跳过了自己的路线、跑的是默认路线 */
   onDefault?: boolean;
   /** 已经没能开始的类型（own = 在类型自己的路线里，否则在默认路线里）；不传 = 把当前 resolveRoute 选中的当作刚失败的 */

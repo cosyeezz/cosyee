@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { isMainEngineId } from '@cosyee/shared';
+import type { CompactionRecord } from '../../engine/consumers/compaction.js';
 import { Recovery } from './recovery.js';
 import { recoveryPlan, resumeAt } from './recoveryPolicy.js';
 
@@ -84,6 +85,7 @@ export class Startup extends Recovery {
     const report = mailbox.gateClosed ? await mailbox.startup(path.join(this.p.dots.stateDir, 'queues'), () => {
       routes.clear();
       permits.clear();
+      this.drains.pendingFlows.clear();
       const planSession = (id: string) => {
         const row = store.get(id);
         const first = mailbox.opening(id);
@@ -98,14 +100,24 @@ export class Startup extends Recovery {
         const cwd = row?.cwd ?? first?.cwd;
         if (this.p.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.p.cwdOf.has(id)) this.p.cwdOf.set(id, cwd);
-        this.drains.syncFlowHolds(id, false, { handoff: !!store.intents('handoff', id).length, switch: !!store.intents('switch', id).length });
-        const reasons = mailbox.holdReasons(id);
+        const flows = (['handoff', 'switch'] as const).filter(kind => store.intents(kind, id).length);
+        if (flows.length) this.drains.pendingFlows.set(id, new Set(flows));
+        this.drains.syncFlowHolds(id, false);
+        // 流程扣可能先于意图落库；仍在接管的扣由信箱的 flowHolds 保护。
+        const held = mailbox.holdReasons(id);
+        const reconcile = held.filter(reason => reason === 'switch' || reason === 'handoff' ||
+          (reason === 'compact' && store.readCompaction(id) === undefined));
+        for (const reason of reconcile) mailbox.clearHoldSync(id, reason);
+        const reasons = reconcile.length ? mailbox.holdReasons(id) : held;
         const dot = this.p.dots.getInflight(id);
         const recovering = store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
           this.p.prompt(id) || (dot && ((!row && !first) || dot.phase === 'waiting-user')) || this.p.stops?.get(id) || this.p.store?.state.deleted[id];
-        if (!recovering && row && (!row.kind || row.kind === 'chat') && !row.ephemeral && row.account.machine === 'local' && isMainEngineId(row.account.type) &&
-            reasons.length === 1 && reasons[0] === 'restart' && this.p.sessionStore.configOf(id)) {
-          const permit = mailbox.recoveryPermit(id, () => this.p.runners.get(id) ?? this);
+        const target = row ? ((!row.kind || row.kind === 'chat') && !row.ephemeral && row.account.machine === 'local' && isMainEngineId(row.account.type)
+          ? { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false } : undefined)
+          : first?.machine === 'local' && isMainEngineId(first.engine) ? first : undefined;
+        const flow = reasons.filter(reason => reason !== 'env');
+        if (!recovering && target && flow.length === 1 && flow[0] === 'restart' && this.p.sessionStore.configOf(id)) {
+          const permit = mailbox.recoveryPermit(id, () => this.p.matches(id, target) ? this.p.runners.get(id) ?? this : undefined);
           if (permit) {
             const valid = this.identity(id);
             permits.set(id, () => valid() && permit());
@@ -141,6 +153,8 @@ export class Startup extends Recovery {
     const { mailbox } = this.p.dual.local;
     this.recoveryStarted = true;
     this.p.operations();
+    // 单项接管失败时保留意图和现有扣，下一次同步按实际流程判断。
+    this.drains.pendingFlows.clear();
     this.p.quota();
     this.host.wake();
     if (this.p.stops) this.p.poll();
@@ -203,6 +217,23 @@ export class Startup extends Recovery {
         const live = recoveryPlan({ phase, expectedTurn, currentTurn: store.inflightTurnId(id), queue: 'empty', vm: false,
           prompt: p.prompt(id), switching: p.switching(id), stop: p.stops?.get(id)?.state });
         if (live.action === 'resume') await this.resumeSession(id, live.phase, 'restart', { cwd });
+      });
+    }
+    // 普通压缩已落盘但尚未开轮，没有中断回合或纯重启许可负责加载会话。
+    for (const [id, route] of this.startupRoutes) {
+      if (route !== 'ready' || !mailbox.holdReasons(id).includes('compact') || this.busy(id)) continue;
+      const record = store.readCompaction(id) as CompactionRecord | undefined;
+      if (!record || record.origin === 'quota' || this.host.flow(id).quota) continue;
+      index = this.deferResume(id, index, () => {
+        const row = store.get(id);
+        if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
+            p.runners.has(id) || !this.isDeliveryIdle(id) || p.stops?.get(id) || p.prompt(id) || row.requests?.length ||
+            store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || p.store?.state.deleted[id] ||
+            (store.readCompaction(id) as CompactionRecord | undefined)?.id !== record.id || p.unavailable(id)) return;
+        const config = p.sessionStore.configOf(id);
+        if (config && p.dirExists(row.cwd) && p.matches(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
+          p.acquire(id, row.cwd, config).start();
+        }
       });
     }
     return index;

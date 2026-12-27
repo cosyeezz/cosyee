@@ -116,7 +116,7 @@ describe('端口代次与队首复查', () => {
     const old = kind === '引擎' ? box.resumeQueue('s', { ...port, async prepare() {
       entered.resolve(); await gate.promise;
       return { ready: () => true, deliver: late };
-    } }, false) : box.pump('s');
+    } }) : box.pump('s');
     await entered.promise;
     box.detach('s');
     if (kind === '引擎') {
@@ -124,7 +124,7 @@ describe('端口代次与队首复查', () => {
       await box.pump('s');
     } else await box.resumeQueue('s', { ...port, async prepare() {
       return { ready: () => true, deliver: async () => ({ state: 'started', turnId: 'new' }) };
-    } }, false);
+    } });
     const pending = store.receipts.blocked('s');
     expect(pending).toHaveLength(1);
     gate.resolve(); await old;
@@ -149,7 +149,7 @@ describe('端口代次与队首复查', () => {
     expect(store.receipts.release(previous)).toBe(true);
     await box.resumeQueue('s', { ...port, async prepare() {
       return { ready: () => true, deliver: async () => ({ state: 'started', turnId: 'new' }) };
-    } }, false);
+    } });
     const next = store.receipts.blocked('s');
     expect(next).toHaveLength(1);
     expect(next[0]!.attempt).not.toBe(previous.attempt);
@@ -165,48 +165,17 @@ describe('端口代次与队首复查', () => {
       entered.resolve(); await gate.promise; await run();
     }) };
     store.enqueue('s', item);
-    await box.resumeQueue('s', old, false);
+    await box.resumeQueue('s', old);
     box.wakeHead('s'); await entered.promise;
     box.detach('s');
     const next = { ...port, prepare: vi.fn(port.prepare).mockResolvedValueOnce(undefined) };
-    await box.resumeQueue('s', next, false);
+    await box.resumeQueue('s', next);
     gate.resolve(); await old.serial.mock.results[0]!.value;
     expect(next.prepare).toHaveBeenCalledOnce();
     expect(old.prepare).toHaveBeenCalledOnce();
     expect(store.pending('s')).toEqual([item]);
-    await box.resumeQueue('s', next, false);
+    await box.resumeQueue('s', next);
     expect(store.pending('s')).toEqual([]);
-  });
-
-  it('冷授权后另加 0、99、999 条，准备完成至确认只复查原批次', async () => {
-    const counts: number[] = [];
-    for (const size of [1, 100, 1000]) {
-      const { store, box, item, port } = fixture();
-      store.enqueue('s', item);
-      const prefix = vi.spyOn(store, 'deliveryPrefix');
-      const pending = vi.spyOn(store, 'pending');
-      const sql = vi.spyOn(store as unknown as { sql(query: string): unknown }, 'sql');
-      const exec = vi.spyOn(store['db'], 'exec');
-      let start = 0;
-      await box.resumeQueue('s', { ...port, async prepare(...args) {
-        const prepared = await port.prepare(...args);
-        store.transaction(() => {
-          for (let i = 1; i < size; i++) store.enqueue('s', { ...item, messageId: String(i) });
-        });
-        sql.mockClear(); exec.mockClear(); pending.mockClear();
-        start = performance.now();
-        return prepared;
-      } }, true);
-      const ms = performance.now() - start;
-      const count = sql.mock.calls.length + exec.mock.calls.length;
-      counts.push(count);
-      console.log(`冷批次 size=${size} sql=${count} prepared=${sql.mock.calls.length} exec=${exec.mock.calls.length} ms=${ms.toFixed(3)}`);
-      expect(pending).not.toHaveBeenCalled();
-      expect(prefix.mock.calls).toEqual([['s', 1]]);
-      expect(store.pending('s')).toHaveLength(size - 1);
-      expect(store.receipts.stateOf('s', 'a')?.state).toBe('confirmed');
-    }
-    expect(new Set(counts).size).toBe(1);
   });
 
   it('队长 1、100、1000：一次热队首投递只复查一条，SQL 数量不随队长增长', async () => {
@@ -220,7 +189,7 @@ describe('端口代次与队首复查', () => {
       const sql = vi.spyOn(store as unknown as { sql(query: string): unknown }, 'sql');
       const exec = vi.spyOn(store['db'], 'exec');
       const start = performance.now();
-      await box.resumeQueue('s', port, false);
+      await box.resumeQueue('s', port);
       const ms = performance.now() - start;
       const count = sql.mock.calls.length + exec.mock.calls.length;
       counts.push(count);
@@ -344,6 +313,8 @@ describe('SessionMailbox', () => {
   it.each([
     { state: 'held' }, { state: 'started' }, { state: 'started', heldReason: 'restart' },
     { state: 'unknown' }, { state: 'held', heldReason: 'other' },
+    { state: 'started', heldReason: 'compact' }, { state: 'unknown', heldReason: 'restart' },
+    { state: 'pending', heldReason: 'unknown' },
     { state: 'held', heldReason: 'restart', meta: { holdReasons: ['imported'] } },
     { state: 'held', heldReason: 'restart', meta: { holdReasons: ['binding'] } },
   ])('冷恢复整批检查，尾项异常或须用户授权时不发凭据：%j', async tail => {
@@ -590,6 +561,24 @@ describe('SessionMailbox', () => {
     expect(sent).toEqual(['a1', 'b1', 'b2', 'c1', 'c2', 'd1', 'e1']);
   });
 
+  it.each(['engine', 'accountId', 'machine', 'cwd', 'isNew'] as const)('首条重启许可签发后 opening 的 %s 改变，不得放行', async field => {
+    const db = path.join(createTempDir(), 'engine.db');
+    const store = openStore(db), other = openStore(db);
+    store.insertOpening('s', { ...opening, at: 1 });
+    store.enqueue('s', { messageId: 'first', content: [{ type: 'text', text: '首条' }], at: 1, mode: 'queue', state: 'held', heldReason: 'restart' });
+    const deliver = vi.fn(async () => ({ status: 'confirmed' as const }));
+    const box = new SessionMailbox({ store, startClosed: true, delivery: { prepare: defaultPrepare(store), deliver } });
+    await box.startup(createTempDir(), () => new Map([['s', 'recovery']]));
+    const permit = box.recoveryPermit('s', () => store);
+    expect(permit).toBeDefined();
+    const changed = { engine: 'pi', accountId: 'acc-2', machine: 'remote', cwd: '/other', isNew: 0 };
+    other['db'].prepare(`UPDATE openings SET ${field}=? WHERE s=?`).run(changed[field], 's');
+    expect(permit!()).toBe(false);
+    expect(box.holdReasons('s')).toEqual(['restart']);
+    expect(store.receipts.hasPending('s')).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it.each(['撤回', '换号', '删除重建', '暂停', '新增暂扣', '实例变化', '正文变化', '成功'])('冷恢复凭据限原批次且一次有效：%s', async action => {
     const db = path.join(createTempDir(), 'engine.db');
     const store = openStore(db);
@@ -619,6 +608,98 @@ describe('SessionMailbox', () => {
     expect(box.queue('s').every(q => q.held === 'restart')).toBe(true);
     if (action === '成功') expect(box.queue('s').map(q => q.id)).toEqual(['later']);
   });
+  it.each(['换目录', '目录换回', '改模型', '新增待答', '换用途', '新增停止', '换令牌', '改期', '撤回队尾', '换实例', '关闭', '重签', '无变化'])(
+    '冷恢复检查迟到：%s，旧许可不能解扣或清除新许可', async change => {
+      const db = path.join(createTempDir(), 'engine.db');
+      const store = openStore(db), peer = openStore(db);
+      const record = saveSessionRecord(peer, 's');
+      const originals = ['a', 'b'].map(messageId => ({ messageId, at: 1, mode: 'queue' as const,
+        content: [{ type: 'text' as const, text: messageId }], state: 'held' as const, heldReason: 'restart' as const }));
+      for (const item of originals) peer.enqueue('s', item);
+      const waiting = { kind: 'transient', reason: '等待', state: 'waiting', at: 1, retryAt: 2, attempts: 1 };
+      if (change === '换令牌' || change === '改期') peer.writeStop('s', waiting, 1);
+      const old = peer.readStopRow('s');
+      const sent: string[] = [];
+      const box = new RealMailbox({ store, startClosed: true, delivery: { prepare: defaultPrepare(store),
+        async deliver(_, q) { sent.push(q.messageId); return { status: 'confirmed' }; } } });
+      let owner = {};
+      const issue = () => box.recoveryPermit('s', () => owner)!;
+      let permit!: () => boolean;
+      await box.startup(createTempDir(), () => { permit = issue(); return new Map([['s', 'recovery']]); });
+      expect(permit).toBeTypeOf('function');
+      const gate = deferred<void>();
+      const late = gate.promise.then(permit);
+      if (change === '换目录' || change === '目录换回') peer.save({ ...record, cwd: '/other' });
+      if (change === '目录换回') peer.save(record);
+      if (change === '改模型') peer.save({ ...record, model: 'other' });
+      if (change === '新增待答') peer.save({ ...record, requests: [{ kind: 'question', requestId: 'q', questions: [], at: 1 }] });
+      if (change === '换用途') peer.save({ ...record, kind: 'delegate' });
+      if (change === '新增停止' || change === '换令牌') peer.writeStop('s', waiting, 2);
+      if (change === '改期') peer.writeStop('s', { ...waiting, retryAt: 3 }, 2);
+      if (change === '撤回队尾') await box.cancel('s', 'b');
+      if (change === '换实例') owner = {};
+      if (change === '关闭') box.dispose();
+      const next = change === '重签' ? issue() : undefined;
+      const stop = peer.readStopRow('s');
+      if (old) expect(stop?.identity).not.toEqual(old.identity);
+      gate.resolve();
+      expect(await late).toBe(change === '无变化');
+      expect(permit()).toBe(false);
+      await box.whenIdle('s');
+      if (change !== '无变化') {
+        expect(sent).toEqual([]);
+        expect(peer.pending('s', true)).toEqual(change === '撤回队尾' ? originals.slice(0, 1) : originals);
+        expect(peer.receipts.blocked('s')).toEqual([]);
+      }
+      if (change === '重签') {
+        expect(next!()).toBe(true);
+        expect(next!()).toBe(false);
+        await box.whenIdle('s');
+      }
+      if (change === '重签' || change === '无变化') {
+        expect(sent).toEqual(['a', 'b']);
+        expect(peer.pending('s', true)).toEqual([]);
+      }
+      expect(peer.readStopRow('s')).toEqual(stop);
+      box.dispose();
+    });
+
+  it.each([
+    { kind: 'delegate' }, { cwd: ' ' }, { model: ' ' }, { model: undefined },
+    { requests: [{ kind: 'question', requestId: 'q', questions: [], at: 1 }] },
+    { account: { type: 'claude', machine: 'local', accountId: '' } },
+  ] satisfies Partial<RecordData>[])('不为损坏、非主会话或待答记录签出恢复许可：%j', (patch: Partial<RecordData>) => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    store.save({ ...saveSessionRecord(store, 's'), ...patch });
+    const item = { messageId: 'a', at: 1, content: [], mode: 'queue' as const, state: 'held' as const, heldReason: 'restart' as const };
+    store.enqueue('s', item);
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new RealMailbox({ store, delivery: { prepare, async deliver() { throw Error(); } } });
+    expect(box.recoveryPermit('s', () => store)).toBeUndefined();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(store.pending('s', true)).toEqual([item]);
+    box.dispose();
+  });
+
+  it.each([{ state: 'retrying' }, { state: 'compacting' }, { error: '失败' }, { quotaCompact: {} },
+    { account: 'other' }, { cwd: '/other' }])('停止记录不允许恢复：%j，保留原件和停卡', async patch => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const item = { messageId: 'a', at: 1, content: [], mode: 'queue' as const, state: 'held' as const, heldReason: 'restart' as const };
+    store.enqueue('s', item);
+    store.writeStop('s', { kind: 'transient', state: 'waiting', attempts: 1, reason: '暂停', at: 1, ...patch }, 1);
+    const stop = store.readStopRow('s');
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new RealMailbox({ store, delivery: { prepare, async deliver() { throw Error(); } } });
+    expect(box.recoveryPermit('s', () => store)).toBeUndefined();
+    await box.pump('s');
+    expect(prepare).not.toHaveBeenCalled();
+    expect(store.pending('s', true)).toEqual([item]);
+    expect(store.readStopRow('s')).toEqual(stop);
+    expect(store.receipts.blocked('s')).toEqual([]);
+    box.dispose();
+  });
+
   it('旧意图逐条提交：第二条结清前断电，重开原库只补一次，坏数据隔离，同号不覆盖', async () => {
     const db = path.join(createTempDir(), 'engine.db');
     const warn = vi.fn();
