@@ -41,11 +41,64 @@ it('助手消息按响应编号记账，推理已含在输出内，重放不重�
     const prefix = `pi:${spec.sessionId}:`;
     expect(f.events.filter(e => e.kind === 'usage').map(e => e.data)).toMatchObject([
       { requestId: prefix + 'resp1', input: 100, cacheRead: 300, cacheWrite: 100, output: 50, reasoning: 20 },
-      { requestId: prefix + input.turnId + ':1', input: 10, output: 1, cacheRead: null, cacheWrite: null },
-      { requestId: prefix + input.turnId + ':2', input: 20, output: 1, cacheRead: null, cacheWrite: null },
+      { requestId: `pi-anon:${spec.sessionId}:${input.turnId}:1`, input: 10, output: 1, cacheRead: null, cacheWrite: null },
+      { requestId: `pi-anon:${spec.sessionId}:${input.turnId}:2`, input: 20, output: 1, cacheRead: null, cacheWrite: null },
       { requestId: prefix + 'output-only', input: 0, output: 5, reasoning: null },
     ]);
   } finally { await d.dispose(); }
+});
+
+async function usageMessages(messages: Record<string, unknown>[]) {
+  const d = await f.adapter.createDriver(f.ctx);
+  try {
+    const spec = await f.spec();
+    const s = await d.start(spec, emit);
+    f.intercept = m => m.type === 'prompt';
+    await s.prompt({ ...turn(), turnId: 't1' });
+    f.child.reply(f.child.input.at(-1)!);
+    for (const message of messages) f.child.send({ type: 'message_end', message: { role: 'assistant', ...message } });
+    f.child.send({ type: 'agent_settled' });
+    await ended();
+    return { session: spec.sessionId, points: f.events.filter(e => e.kind === 'usage').map(e => e.data) };
+  } finally { await d.dispose(); }
+}
+
+it('用量补齐：空用量不占响应编号，完整值只发一次', async () => {
+  const { session, points } = await usageMessages([
+    { responseId: 'partial', usage: {} },
+    { responseId: 'partial', usage: { input: 0, output: 0, cost: { total: 0 } } },
+    { responseId: 'partial', usage: { input: 37, output: 9 } },
+    { responseId: 'partial', usage: { input: 37, output: 9 } },
+  ]);
+  expect(points).toMatchObject([{ requestId: `pi:${session}:partial`, input: 37, output: 9 }]);
+});
+
+it('用量编号：空 responseId 回落到 message.id，不因时间变化重复记账', async () => {
+  const { session, points } = await usageMessages([100, 101].map(timestamp => ({
+    responseId: '', id: 'valid', timestamp, usage: { input: 13 },
+  })));
+  expect(points).toMatchObject([{ requestId: `pi:${session}:valid`, input: 13 }]);
+});
+
+it('用量重放：无编号只合并同轮同时间戳同用量，缺时间戳逐笔记', async () => {
+  const usage = { input: 17, output: 2 };
+  const { points } = await usageMessages([
+    { timestamp: 101, usage }, { timestamp: 102, usage }, { timestamp: 101, usage: { output: 2, input: 17 } },
+    { timestamp: 101, usage: { ...usage, cacheRead: 3 } }, { timestamp: 101, usage: { ...usage, reasoning: 1 } },
+    { timestamp: 101, usage: { ...usage, cost: { total: 0.5 } } }, { usage }, { usage },
+  ]);
+  expect(points).toMatchObject([
+    { input: 17 }, { input: 17 }, { cacheRead: 3 }, { reasoning: 1 },
+    { amounts: [{ unit: 'usd', value: 0.5 }] }, { input: 17 }, { input: 17 },
+  ]);
+  expect(new Set(points.map(p => p.requestId)).size).toBe(7);
+});
+
+it('用量键：匿名请求和形如轮号加序号的正式响应不相撞', async () => {
+  const { session, points } = await usageMessages([
+    { usage: { input: 17 } }, { responseId: 't1:1', usage: { input: 31 } },
+  ]);
+  expect(points.map(p => p.requestId)).toEqual([`pi-anon:${session}:t1:1`, `pi:${session}:t1:1`]);
 });
 
 const trace = async () => (await readFile(path.join(f.root, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(s => JSON.parse(s));

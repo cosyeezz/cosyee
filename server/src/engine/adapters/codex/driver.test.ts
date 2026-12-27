@@ -7,13 +7,28 @@ import { scripted } from './common/conformance.js';
 if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('codex', () => scripted('codex'));
 import { fixture, message, mcp, prompt } from './common/fixture.js';
 import { Bridge } from './common/resources.js';
-import { N, parseTokenUsage } from './protocol.js';
+import { N } from './protocol.js';
 
-it('parseTokenUsage 保留窗口，缺失或非法时为 null', () => {
+it.each([undefined, 'bad', '258400', 0, -1, NaN, 258400])('用量窗口：正式通知校验实测值 %s', async modelContextWindow => {
+  const f = await fixture('codex');
+  const s = await f.start({ model: 'unknown-test-model' });
+  const session = s as unknown as { update(method: string, p: unknown): void; turnId: string };
+  await s.prompt(prompt('hold'));
+  await f.wait('turn.start');
   const total = { totalTokens: 21286, inputTokens: 21135, cachedInputTokens: 16000, outputTokens: 151, reasoningOutputTokens: 40 };
-  expect(parseTokenUsage({ total, last: total, modelContextWindow: 258400 })?.modelContextWindow).toBe(258400);
-  expect(parseTokenUsage({ total })?.modelContextWindow).toBeNull();
-  expect(parseTokenUsage({ total, modelContextWindow: 'bad' })?.modelContextWindow).toBeNull();
+  session.update(N.threadTokenUsage, {
+    threadId: s.native!.id, turnId: session.turnId,
+    tokenUsage: { last: total, total, ...(modelContextWindow !== undefined && { modelContextWindow }) },
+  });
+  const expected = modelContextWindow === 258400 ? 258400 : null;
+  const context = await s.context?.();
+  expect(context).toMatchObject({ usedTokens: 21286, windowTokens: expected });
+  expect(context?.windowSource).toBe(expected ? 'measured' : undefined);
+  await s.interrupt();
+  await f.wait('turn.end');
+  const rows = f.events.flatMap(e => e.kind === 'message' ? [e.data as Record<string, any>] : []);
+  expect(rows.find(r => r.type === 'result')?.modelUsage['unknown-test-model'].contextWindow).toBe(expected ?? 0);
+  await s.close();
 });
 
 it('逐次扣除缓存，推理不重复计入输出，跨轮请求编号唯一', async () => {

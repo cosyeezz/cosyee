@@ -626,12 +626,19 @@ export class PiSession extends Session {
     super.begin(turn);
   }
 
-  private record(u: Json, mid?: string) {
-    if (!u || (mid && this.recorded.has(mid))) return;
-    if (mid) this.recorded.add(mid);
+  private record(u: Json, mid?: string, timestamp?: number) {
+    if (!u) return;
     const values = { input: number(u.input), output: number(u.output), cacheRead: number(u.cacheRead), cacheWrite: number(u.cacheWrite) };
-    this.point('pi:' + this.spec.sessionId + ':' + (mid || (this.turn?.turnId ?? randomUUID()) + ':' + ++this.seq),
-      { ...values, reasoning: number(u.reasoning), final: true, ...(number(u.cost?.total) != null && { amounts: [{ unit: 'usd', value: u.cost.total }] }) });
+    const reasoning = number(u.reasoning), cost = number(u.cost?.total);
+    const tokens = [...Object.values(values), reasoning];
+    if (tokens.some(n => n !== null && !Number.isSafeInteger(n)) || (!tokens.some(Boolean) && !cost)) return;
+    // 无编号时只合并同轮同时间戳的相同计量点，不拿用量本身猜请求身份。
+    const key = mid ? `id:${mid}` : Number.isFinite(timestamp) ? `at:${timestamp}:${tokens.join(':')}:${cost}` : null;
+    if (key && this.recorded.has(key)) return;
+    const requestId = mid ? `pi:${this.spec.sessionId}:${mid}`
+      : `pi-anon:${this.spec.sessionId}:${this.turn?.turnId ?? randomUUID()}:${++this.seq}`;
+    this.point(requestId, { ...values, reasoning, final: true, ...(cost !== null && { amounts: [{ unit: 'usd', value: cost }] }) });
+    if (key) this.recorded.add(key);
     if (!this.compacting && values.input != null) {
       const win = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog: this.window(), model: this.model }));
       this.lastWindow = win;
@@ -679,7 +686,8 @@ export class PiSession extends Session {
         } else {
           this.error = undefined;
         }
-        this.record(m.usage, m.responseId ?? m.id);
+        const mid = [m.responseId, m.id].find(id => typeof id === 'string' && id.trim());
+        this.record(m.usage, mid, m.timestamp);
         break;
       case 'tool_execution_start': {
         const tool = piToolShape(e.toolName, e.args);
