@@ -487,7 +487,7 @@ describe('CodeBuddyAccounts', () => {
     expect(accountUseCount(store.accountDb, key)).toBe(0);
   });
 
-  it.each(['换代成功', '换代失败', '换位置成功', '换位置失败', '停机后立即开机', '主动取消'])('虚拟机探测途中%s，丢弃结果且下次列表立即重试', async reason => {
+  it.each(['换代成功', '换代失败', '换位置成功', '换位置失败', '停机后立即开机', '进程启动后停机并立即开机', '主动取消'])('虚拟机探测途中%s，丢弃结果且下次列表立即重试', async reason => {
     vi.stubEnv('COSYEE_HOME', tmp);
     cleanups.push(() => { vi.unstubAllEnvs(); });
     const id = 'guest001', dir = path.join(isolatedAccountsRoot('codebuddy'), id);
@@ -509,6 +509,11 @@ describe('CodeBuddyAccounts', () => {
       if (reason.startsWith('换位置')) db.setPlace(key, 'host');
       if (reason === '主动取消') controller.abort();
       if (reason === '停机后立即开机') throw fault('vm_not_running', '停机');
+      if (reason === '进程启动后停机并立即开机') {
+        const child = fakeAcp(() => 'none');
+        setImmediate(() => child.emit('close', -1, null));
+        return { child, exited: Promise.resolve({ code: -1, signal: null }), pid: 0, async stop() {} };
+      }
       if (reason.endsWith('失败') || controller.signal.aborted) throw fault('INTERNAL', '断网');
       return probe();
     });

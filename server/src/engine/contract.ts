@@ -74,8 +74,9 @@ export class EngineFault extends Error {
 }
 
 // 请求失败后虚拟机可能已经重启；超时也会报 CANCELLED，不能据此判断停机。
+// 途中停机时先断的是与虚拟机的连接，同样不算账号本身失败。
 export function vmStopped(error: unknown) {
-  return error instanceof EngineFault && error.code === 'vm_not_running';
+  return error instanceof EngineFault && (error.code === 'vm_not_running' || error.code === 'TRANSPORT_LOST');
 }
 
 export function fault(

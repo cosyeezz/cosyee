@@ -970,13 +970,17 @@ export class CodeBuddyAccounts {
     const abort = AbortSignal.any([signal, controller.signal]);
     try {
       const proc = await this.deps.vmProbe(id, abort);
+      let result: CodeBuddyProbeResult;
       try {
         abort.throwIfAborted();
-        return await this.readUserInfo(proc.child, abort);
+        result = await this.readUserInfo(proc.child, abort);
       } finally {
         await proc.stop().catch(() => {});
         await proc.exited;
       }
+      // 客体进程的退出码不会是负数，-1 表示与虚拟机的连接断了。
+      if (result.kind === 'error' && (await proc.exited).code === -1) throw fault('TRANSPORT_LOST', '虚拟机连接已断开');
+      return result;
     } finally { this.guestProbes.delete(controller); }
   }
 
