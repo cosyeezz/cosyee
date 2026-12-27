@@ -556,7 +556,8 @@ it('每次原生命令前保存引用，注入时已读的不再带回，新增�
   const old = 'res_' + 'a'.repeat(32), fresh = 'res_' + 'b'.repeat(32);
   const jobs = new DelegateJobs({ sessionId: 's' });
   const unread = vi.spyOn(jobs, 'unreadResultIds').mockReturnValue([old]);
-  vi.spyOn(jobs, 'list').mockReturnValue([{ state: 'running', conversationId: 'job', description: '委派正文' }] as never);
+  vi.spyOn(jobs, 'list').mockReturnValue([{ state: 'running', conversationId: 'job', description: '委派正文' },
+    { state: 'resuming', conversationId: 'resuming' }, { state: 'done', conversationId: 'ended' }] as never);
   const saved: unknown[] = [];
   const h = await open({ engine: 'codex', jobs, compact: emit => {
     saved.push(h.record());
@@ -575,7 +576,7 @@ it('每次原生命令前保存引用，注入时已读的不再带回，新增�
   for (const [i, record] of saved.entries()) {
     expect(record).toMatchObject({ stage: 'compact', attempt: i + 1, snapshot: {
       engine: 'codex', accountId: 'a', model: 'one', effort: 'default', notesPath: '/work/notes.md',
-      queueMessageIds: ['m1'], backgroundTaskIds: ['task'], delegateConversationIds: ['job'], unreadResultIds: [i ? fresh : old],
+      queueMessageIds: ['m1'], backgroundTaskIds: ['task'], delegateConversationIds: ['job', 'resuming'], unreadResultIds: [i ? fresh : old],
     } });
     expect(JSON.stringify(record)).not.toMatch(/正文|选甲/);
   }
@@ -632,7 +633,7 @@ it.each(['done', 'unchanged', 'unknown'])('Agy 压缩中重启：%s，只有确�
   const first = await open({ agy:true, compact: emit => { emit(event('running')); } });
   first.main.send('/compact', config);
   await expect.poll(() => first.progress.at(-1)?.error ?? first.compact.mock.calls.length).toBe(1);
-  expect(first.record()).toMatchObject({ stage:'compact', previousNativeId:'original' });
+  expect(first.record()).toMatchObject({ stage:'compact', previousNativeId:'original', snapshot:{ nativeId:'original' } });
   first.drain.setDraining(true);
   await first.stop();
   const h = await open({ database:first.database, agy:true });

@@ -38,6 +38,11 @@ it.each(['text', 'thinking'])('Pi %s 完成只补严格前缀的尾巴，条目�
     await ended();
     const rows = f.events.flatMap(e => e.kind === 'message' ? [e.data as Record<string, any>] : []);
     expect(rows.flatMap(r => r.event?.delta?.[type] ?? [])).toEqual(['甲', '乙', '丙', '丁', '尾', '未完']);
+    const ids = rows.filter(r => r.event?.delta?.[type]).map(r => r.assistant_id);
+    expect(ids[0]).toBeTruthy();
+    expect(new Set(ids.slice(0, 5)).size).toBe(1);
+    expect(ids[5]).toBeTruthy();
+    expect(ids[5]).not.toBe(ids[0]);
     expect(session.streamed.size).toBe(0);
   } finally { await d.dispose(); }
 });

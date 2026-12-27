@@ -103,6 +103,19 @@ it('补尾排除任意位置、跨空白的全部旧消息和每段工具前正�
   expect(read([row('x', '甲'), tool, row('a', '过 程话'), tool, row('y', '乙'), tool], '过程\n话')).toEqual(empty);
   expect(read([old, tool], text)).toEqual(note);
   expect(read([row('a', text.slice(0, 3))], text)).toEqual(note);
+  expect(read([last], '开头不同的更长全文')).toEqual({ ok: true, text: '新' });
+  expect(read([{ ...row('b', '过程话目标'), assistant_id: 'b', assistant_start: 3 }], '目标，过程话')).toEqual({ ok: true, text: '目标' });
+});
+
+it('只有工具起始流帧时，工具前文字也不复活', () => {
+  const stream = (event: object) => ({ type: 'stream_event', event });
+  const turnEvents = [stream({ delta: { type: 'text_delta', text: '过程话' } }), stream({ content_block: { type: 'tool_use' } })];
+  expect(handoffNote({ ...normal, turnEvents, text: '过程话' })).toEqual(empty);
+});
+
+it('消息已有原生编号时，没有原生编号的思考块不切消息', () => {
+  const row = (type: string, extra: object) => ({ type: 'assistant', ...extra, message: { id: 'show-' + type, content: [{ type, text }] } });
+  expect(handoffNote({ ...normal, turnEvents: [row('text', { assistant_id: 'a' }), row('thinking', {})] })).toEqual(note);
 });
 
 it.each(['块', '增量', '起始'])('思考%s按消息编号切换，不取上一条正文', kind => {

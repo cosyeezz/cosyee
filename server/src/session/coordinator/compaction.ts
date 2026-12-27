@@ -309,7 +309,6 @@ export class Compaction {
     const next = { ...this.record!, ...patch };
     try {
       this.io.write(next);
-      this.pendingClear = false;
     } catch (error) {
       console.warn('保存压缩阶段失败', next.stage, message(error));
       if (required) { this.abandon(message(error)); return false; }

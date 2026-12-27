@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
+import type { TurnEndInfo } from '../../claude/runnerTypes.js';
 import { saveHandoffNote } from './handoffNote.js';
 import { HandoffStore, legacyHandoffRecovery, type HandoffRecord } from './handoffStore.js';
 
@@ -197,6 +198,24 @@ it.each(['sent', 'unsent', 'unknown'] as const)('投递中重启：%s，已送�
   expect(() => store.advance(step!.record, 'failed')).toThrow();
   expect(store.advance(step!.record, 'done')?.state).toBe('done');
   expect(store.unfinished()).toEqual([]);
+});
+
+it('整理轮没有回合编号时按失败收尾，不留下可投递的说明', () => {
+  const { store } = open();
+  const saved = saveHandoffNote(store, store.begin('s', 'r'), { ok: true, interrupted: false, text: description } as TurnEndInfo, target, []);
+  expect(saved).toMatchObject({ state: 'failed' });
+  expect(saved?.description).toBeUndefined();
+  expect(store.unfinished()).toEqual([]);
+});
+
+it('恢复只处理交接类记录，其他类别原样保留', () => {
+  const { db, store } = open();
+  const other = store.begin('s', 'r');
+  db.prepare("UPDATE handoffs SET kind='other' WHERE id=?").run(other.id);
+  const drop = vi.fn();
+  expect(store.recover(drop, () => 'unsent', () => 'turn')).toEqual([]);
+  expect(drop).not.toHaveBeenCalled();
+  expect(store.unfinished()).toMatchObject([{ id: other.id, state: 'writing', version: other.version }]);
 });
 
 it('旧意图只按原信箱结果收尾，未发送的整理不重放', () => {

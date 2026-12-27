@@ -171,6 +171,17 @@ describe('写库故障', () => {
     expect(vi.mocked(console.warn).mock.calls.flat()).toContain(point);
   });
 
+  it('带回内容时投递失败：按已压完收尾并结束等待，内容留给下一条', async () => {
+    const t = setup();
+    t.flow.request('重点');
+    await t.end();
+    t.io.deliver.mockRejectedValueOnce(Error('投递失败'));
+    await t.end(packed);
+    expect(t.phases().at(-1)).toBe('done');
+    expect(t.flow.injecting).toBeDefined();
+    counts(t, 0, 0, [true], 1);
+  });
+
   it('完成通知抛错也只报一次完成，并结束等待', async () => {
     const t = setup();
     t.flow.request('重点');
