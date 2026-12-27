@@ -311,7 +311,8 @@ export class LocalEngine implements Engine {
     if (session && session.engine !== this) throw fault('SESSION_NOT_FOUND', '会话不属于此引擎');
     const ref = await this.account(session?.record.account ?? scope.account, { cwd: scope.cwd });
     const request = this.request(session?.record ?? { cwd: scope.cwd ?? '', account: ref });
-    request.paths = session?.paths ?? this.registry.placement.pathsFor(ref);
+    request.paths = session?.paths ?? (this.registry.options.sandbox && this.registry.placement.resolve(ref).mode === 'vm'
+      ? this.registry.options.sandbox.paths : undefined);
     let seen: DriverInventory | null = null;
     if (inventory) {
       if (session?.live) seen = await session.live.inventory();

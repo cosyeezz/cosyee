@@ -200,16 +200,6 @@ describe('账号放置', () => {
     ]);
   });
 
-  it.each([['EGRESS_BLOCKED', true], ['ACCOUNT_UNAVAILABLE', false]] as const)('位置解析报 %s 时清单仍能打开', async (code, guest) => {
-    const f = setup();
-    const engine = await f.registry.get(ref.type);
-    const skills = vi.fn(async () => []);
-    Object.assign(f.registry.resources, { skills });
-    vi.spyOn(f.p, 'resolve').mockImplementation(() => { throw fault(code, '无法解析'); });
-    await expect(engine.skills({ account: ref, cwd })).resolves.toEqual([]);
-    expect(skills).toHaveBeenCalledWith(expect.objectContaining({ paths: guest ? paths : undefined }));
-  });
-
   it('资源已声明只读挂载项目目录时，不再追加可写挂载', async () => {
     const f = setup();
     const readonly = { host: cwd, guest: paths.toGuest(cwd), mode: 'ro' as const };

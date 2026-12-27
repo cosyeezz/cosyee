@@ -100,14 +100,6 @@ export class RuntimePlacement implements Placement {
     return { mode: 'vm', namespaceId: this.options.bindings.namespaceOf(ref) ?? '' };
   }
 
-  /** 只为查看清单决定路径写法。位置解析报错时不能让清单整个打不开；网络类错误只会出现在虚拟机账号上。 */
-  pathsFor(ref: AccountRef): PathMap | undefined {
-    const paths = this.options.sandbox?.paths;
-    if (!paths) return;
-    try { return this.resolve(ref).mode === 'vm' ? paths : undefined; }
-    catch (e) { return asFault(e).code === 'EGRESS_BLOCKED' ? paths : undefined; }
-  }
-
   egress(ref: AccountRef): EgressInfo {
     try {
       const route = this.options.route.routeOf(ref);
