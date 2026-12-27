@@ -299,7 +299,7 @@ export const ENGINE_SPEC_PROFILES: Record<EngineType, Record<SessionKind, Engine
     oneshot: { identityMode: 'none', sandboxResources: true },
   }),
   dsh: makeProfile({
-    chat: { identityMode: 'none', sandboxResources: false },
+    chat: { identityMode: 'none', sandboxResources: true },
     delegate: { identityMode: 'delegate', sandboxResources: true },
     automation: { identityMode: 'automation', sandboxResources: true },
     oneshot: { identityMode: 'none', sandboxResources: true },

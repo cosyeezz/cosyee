@@ -18,7 +18,7 @@ it('取消时立即释放端口，不等登录进程退出', async () => {
   const proc = { exited: new Promise(() => {}) } as unknown as DriverProcess;
   const stopped = vi.fn();
   expect(await withLoginForward(() => forwardLogin(link, port, stopped), controller.signal, async () => proc)).toBe(proc);
-  await expect(forwardLogin(link, port)).rejects.toMatchObject({ code: 'CONFLICT' });
+  await expect(forwardLogin(link, port)).rejects.toMatchObject({ code: 'CONFLICT', message: expect.stringContaining(String(port)) });
   expect(stopped).not.toHaveBeenCalled();
   controller.abort();
   expect(stopped).toHaveBeenCalledOnce();

@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, type AccountRef, type EgressInfo } from '@cosyee/shared';
 import type { TopologyService } from '../../egress/topology.js';
+import { DSH_PACKAGE } from '../../delegate/dsh.js';
+import { NODE_RANGE } from '../adapters/dsh/profile.js';
 import { checkInstall } from '../../vm/install.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
 import { vmRuntimeBridge } from '../../vm/runtimeBridge.js';
@@ -81,8 +83,10 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
   versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver) {
   const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
   const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
-  const guests = { claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
+  const dshGuest: GuestInstall = { kind: 'npm', package: DSH_PACKAGE, bin: 'dsh', version: '0.3.0-rc.3', node: NODE_RANGE };
+  const guests = { dshGuest, claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
   for (const spec of [pi, ...Object.values(guests)]) checkInstall(spec);
+  const npmGuests = new Map<string, GuestInstall>([[dshGuest.bin, dshGuest]]);
   const bindings = routeBindings(route, topology);
   const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, route, network: topology.network }, vm, {
     vmUse: vmLifecycle,
@@ -92,6 +96,8 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
       if (type === 'claude') return guests.claudeGuest;
       if (type === 'agy') return guests.agyGuest;
       if (type === 'kirocli') return guests.kiroGuest;
+      const install = npmGuests.get(type);
+      if (install) return install;
       throw fault('UNSUPPORTED', '引擎没有已授权的客体安装配置');
     },
     report: message => console.warn('[engine-v2]', message),

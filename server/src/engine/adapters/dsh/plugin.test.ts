@@ -7,6 +7,14 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import type { Json } from '../acp/rpc.js';
 import { pipeServer, type Answer } from '../codebuddy/pipe.fixture.js';
 import { pluginEntries } from './plugin.js';
+import { DSH_DISABLED_PLUGINS, DSH_LOCKED_DISABLED_PLUGINS } from './profile.js';
+
+it('离线探测的停用和锁定插件与本机、客体共用的驱动配置一致', async () => {
+  const file = new URL('../../../delegateProbe/assets/scripts/lib.mjs', import.meta.url);
+  const { FALLBACK_TUNING_DEFAULTS } = await import(/* @vite-ignore */ file.href);
+  expect(FALLBACK_TUNING_DEFAULTS.dsh.defaults).toEqual([...DSH_DISABLED_PLUGINS]);
+  expect(FALLBACK_TUNING_DEFAULTS.dsh.locked).toEqual([...DSH_LOCKED_DISABLED_PLUGINS]);
+});
 
 async function setup(answer: Answer = () => '短', shaping = true) {
   const server = await pipeServer(answer);

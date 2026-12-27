@@ -302,7 +302,7 @@ export class RuntimePlacement implements Placement {
   async withDriver<T>(
     ref: AccountRef,
     options: { startVm?: boolean },
-    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap; vmFetch?: (input: string, init: RequestInit) => Promise<Response> }) => Promise<T>,
+    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap; vmFetch?: (input: string, init: RequestInit) => Promise<Response> }, guestFetch?: typeof globalThis.fetch) => Promise<T>,
   ): Promise<T> {
     if (options.startVm === false) {
       const target = this.resolve(ref);
@@ -321,7 +321,7 @@ export class RuntimePlacement implements Placement {
             if (!client?.fetch) throw blocked();
             return client.fetch(input, { ...init, signal });
           });
-          return await fn({ driver, account, paths, vmFetch });
+          return await fn({ driver, account, paths, vmFetch }, client?.fetch);
         } finally {
           lease.release();
         }
@@ -329,6 +329,19 @@ export class RuntimePlacement implements Placement {
     }
     const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
     return await fn({ driver, account, paths });
+  }
+
+  /** 账号后台请求：租约覆盖响应体读取，只允许已运行的虚拟机，不借用本机网络。 */
+  async withVmFetch<T>(ref: AccountRef, read: (fetch: typeof globalThis.fetch) => Promise<T>): Promise<T> {
+    const target = this.resolve(ref);
+    if (target.mode !== 'vm' || !this.options.sandbox?.vmUse) throw blocked();
+    return this.withDriver(ref, { startVm: false }, async (_, fetch) => {
+      if (!fetch) throw blocked();
+      return read((input, init) => {
+        this.check(ref, target);
+        return fetch(input, init);
+      });
+    });
   }
 
   /** 已建好驱动（含正在建）的账号 */

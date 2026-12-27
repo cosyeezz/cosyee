@@ -109,6 +109,7 @@ export interface ProcessPlacement {
   claudeGuest?: GuestInstall;
   agyGuest?: GuestInstall;
   kiroGuest?: GuestInstall;
+  dshGuest?: GuestInstall;
   piAdapter?: never;
   piLaunch?: never;
   piGuest(): Promise<GuestInstall>;

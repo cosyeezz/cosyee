@@ -85,6 +85,10 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
   expect(await bridgeOpts[0].guestInstall('claude')).toEqual(result.claudeGuest);
   expect(await bridgeOpts[0].guestInstall('codex')).toEqual(result.codexGuest);
   expect(await bridgeOpts[0].guestInstall('pi')).toEqual(await result.piGuest());
+  const dsh = await bridgeOpts[0].guestInstall('dsh');
+  expect(dsh).toEqual({ kind: 'npm', package: '@deepseek-ai/dsh', bin: 'dsh', version: '0.3.0-rc.3', node: '^24.22.3 || >=26.13.1' });
+  expect(dsh).toBe(result.dshGuest);
+  checkInstall(dsh);
   await expect(bridgeOpts[0].guestInstall('unknown')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 

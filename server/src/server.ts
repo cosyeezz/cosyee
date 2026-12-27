@@ -1105,6 +1105,7 @@ async function assembleServer(
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     const guests = 'claudeGuest' in placement ? placement : undefined;
     const kiroGuest = guests?.kiroGuest;
+    const dshGuest = guests?.dshGuest;
     return { accounts, codexAccounts, toolResults,
       onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
       acquireSessionUse: ref => {
@@ -1148,7 +1149,9 @@ async function assembleServer(
         recordQuotaHistory: (id, q) => { if (accountsOpen()) recordCodeBuddyQuotaSnapshot(id, q); },
         watch: watchAdapter('codebuddy'),
       } : undefined,
-      dsh: dshAccounts ? { accounts: dshAccounts, watch: watchAdapter('dsh') } : undefined,
+      dsh: dshAccounts
+        ? { accounts: dshAccounts, watch: watchAdapter('dsh'), ...(dshGuest && { install: async () => dshGuest }) }
+        : undefined,
       kirocli: kiro ? {
         listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],
         accountSource: kirocliAccounts, tokens: kiroTokens, service: kiro, watch: watchAdapter('kirocli'),
@@ -2160,6 +2163,9 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('dsh'),
     loginBlocked: loginBlocked('dsh'),
+    vmLogin: { start: (id, signal) => dual.local.vmLogin.start('dsh', id, signal) },
+    vmRunning: () => owned?.vmLifecycle.status().state === 'running',
+    withVmFetch: (accountId, read) => dual.local.registry.placement.withVmFetch({ machine: 'local', type: 'dsh', accountId }, read),
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
     stopAccount: (id, force) => dualStop('dsh', id, force),
@@ -2167,7 +2173,7 @@ async function assembleServer(
       dual.opened?.reset('dsh', id);
     },
     runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'dsh', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      type: 'dsh', id: o.account.id, startVm: o.startVm, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
       pickModel: list => {
         const def = list.find(m => m.isDefault)?.id;
         return pickDshTestModel({

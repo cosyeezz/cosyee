@@ -56,6 +56,16 @@ describe('AccountSnapshotIndex', () => {
     expect(index.activeId('pi')).toBe('guest');
   });
 
+  it('DeepSeek 同身份按位置计数，未安装时跳过本机，虚拟机未知登录也能成为默认', () => {
+    const rows = (['host', 'vm', 'vm'] as const).map((place, i) => account('dsh', 'row' + i, i + 1, { place, identityHash: 'same' }));
+    rows[1].observation = undefined;
+    const initial = state(rows);
+    initial.active.dsh = 'row0';
+    const index = new AccountSnapshotIndex(initial, { families: () => ({ dsh: { installed: false, duplicates: 0 } }) });
+    expect(index.activeId('dsh')).toBe('row1');
+    expect(index.snapshot().families.dsh.duplicates).toBe(1);
+  });
+
   it('Codex 两处同身份各占一行；本机没装命令行时默认落到虚拟机账号，装好后换回', () => {
     const records = ['host', 'vm'].map((place, i) => account('codex', place, i + 1, { place: place as 'host' | 'vm', identityHash: 'same' }));
     records.push(account('codex', 'again', 3, { place: 'vm', identityHash: 'same' }));

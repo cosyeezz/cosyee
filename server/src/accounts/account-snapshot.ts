@@ -37,7 +37,7 @@ function tagOf(api: AccountApi) {
   return api.tag ?? (api.kind === 'kiro' ? 'kiro' : api.kind === 'codebuddy' ? 'wb' : '');
 }
 /** 本机和虚拟机分开登录、同一身份在两处各算一个账号的类型。 */
-const PER_PLACE: ReadonlySet<AccountFamily> = new Set(['codex', 'pi']);
+const PER_PLACE: ReadonlySet<AccountFamily> = new Set(['codex', 'pi', 'dsh']);
 function identity(a: AccountRecord) {
   const ref = a.api?.codebuddyAccountId ?? a.api?.kiroEmail?.toLowerCase() ?? a.identityHash;
   const place = PER_PLACE.has(a.family) ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';

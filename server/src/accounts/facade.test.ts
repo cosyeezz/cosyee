@@ -538,6 +538,7 @@ it('七类引擎均声明登录环境，能否启动只由登记表决定', () =
       expect(['vm', 'host', 'none']).toContain(spec.browser);
       expect(spec.port).toBeDefined();
       if (kind === 'pi') expect(spec).toMatchObject({ browser: method.id === 'oauth' ? 'vm' : 'none', port: null });
+      else if (kind === 'dsh') expect(spec).toMatchObject(method.id === 'account' ? { browser: 'host', port: 1455 } : { browser: 'none', port: null });
       else if (supportsVm(type) && kind !== 'codex') expect(spec).toMatchObject({ browser: 'vm', port: null });
     }
   }
@@ -942,10 +943,13 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
 
     const caps = facade.capabilities();
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
-    for (const kind of ['claude', 'api', 'kiro', 'agy', 'codex', 'pi', 'dsh', 'codebuddy'] as const) {
-      const dual = supportsVm(ACCOUNT_KIND_ENGINE[kind]);
-      expect(caps[kind].places).toEqual(dual ? ['host', 'vm'] : ['host']);
-      expect(!!caps[kind].vmUnavailableReason).toBe(!dual);
+    for (const hostOnlyKind of ACCOUNT_KINDS.filter(k => !supportsVm(ACCOUNT_KIND_ENGINE[k]))) {
+      expect(caps[hostOnlyKind].places).toEqual(['host']);
+      expect(caps[hostOnlyKind].vmUnavailableReason).toBeTruthy();
+    }
+    for (const dualKind of ACCOUNT_KINDS.filter(k => supportsVm(ACCOUNT_KIND_ENGINE[k]))) {
+      expect(caps[dualKind].places).toEqual(['host', 'vm']);
+      expect(caps[dualKind].vmUnavailableReason).toBeUndefined();
     }
     // B1：各类型登录方式与结构化字段与七个管理器代码一致
     expect(caps.claude.loginMethods.map(m => m.id)).toEqual(['oauth']);
@@ -4560,7 +4564,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       },
       dsh: {
         family: 'dsh',
-        places: ['host'],
+        places: supportsVm('dsh') ? ['host', 'vm'] : ['host'],
         canMoveLocalDefault: false,
         supportsQuota: true,
         supportsRelogin: true,
@@ -4568,10 +4572,10 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsModels: true,
         actions: [],
         loginMethods: [
-          { id: 'account', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'account', places: supportsVm('dsh') ? ['host', 'vm'] : ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           {
             id: 'apiKey',
-            places: ['host'],
+            places: supportsVm('dsh') ? ['host', 'vm'] : ['host'],
             needsApiKey: true,
             fields: [
               { name: 'apiKey', type: 'secret', required: true },
