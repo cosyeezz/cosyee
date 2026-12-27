@@ -21,7 +21,7 @@ paths:
 # 账号门面、登录流程与暂存清理
 
 - `server.ts` 通过 `assembleAccountManagement` 建一份门面和一套管理路由。没有拓扑时仍能管理本机账号；`accountNetwork` 拒绝虚拟机登录目标和绑定写入，绑定读取返回不可读，不自动改成本机或直连。正常启动时门面必传同一 `TopologyService` 的 `loginTargets`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding` 和 `clearNetworkBinding`。本机只登记，不核验虚拟机。虚拟机在已有登录占用下核验出口；分配目录后登记，协议完成或终止立即释放，重复确认不保留沙箱。仅登录启动器和登录浏览器读临时映射，普通位置解析与账号列表不读。原账号的会话、网络分组不随尝试变化。
-- 七类账号适配器必填 `vmLogin(method)`，声明命令和参数、目录挂载与环境、回传端口、登录页位置；只写配置的 API 子账号返回 `null`。声明不代表开放：`supportsVm` 仍挡住 Pi、CodeBuddy、DeepSeek。门面只在虚拟机尝试登记 `execution`，仅 `browser: 'vm'` 设置 `openIn`。`loginSandbox.start(type,id,signal,args?)` 按本次登记复用专用 Link，`profile` 也在同一沙箱读取；撤销登记即停止回传，不代表进程已经退出，原占用和 `stopping` 仍等进程收尾。
+- 七类账号适配器必填 `vmLogin(method)`，声明命令和参数、目录挂载与环境、回传端口、登录页位置；只写配置的 API 子账号返回 `null`。声明不代表开放：`supportsVm` 仍挡住 Pi、CodeBuddy、DeepSeek。门面只在虚拟机尝试登记 `execution`，仅 `browser: 'vm'` 设置 `openIn`。`loginSandbox.start(type,id,signal,args?)` 按本次登记复用专用 Link，`profile` 和 `fetch` 也在同一沙箱读取，登录请求同时受调用者和登记生命周期约束，缺少客体网络不回落本机；撤销登记即停止回传，不代表进程已经退出，原占用和 `stopping` 仍等进程收尾。
 - Claude、Agy、Kiro 的虚拟机登录使用登录专用沙箱，挂载登记目录。登录页必须在登记后调用 `beginLogin`，身份绑定本次临时出口，不能跨重试复用。未登记拒绝启动。Claude 和 Kiro 不再先建待登录账号。Kiro 虚拟机登录只保留执行中的进程和取消句柄，`KiroAttempt` 用门面流程编号回报等待状态，重登前核对运行位置与目录，失败等进程退出后恢复凭据。
 - 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），写库失败按旧分组补偿；并发变化则拒绝覆盖并报警。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
 

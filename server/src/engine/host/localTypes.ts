@@ -66,6 +66,7 @@ export interface LocalDualRuntime {
   readonly store: Store;
   readonly vmLogin: {
     start(type: MainEngineId, accountId: string, signal: AbortSignal, args?: readonly string[]): Promise<DriverProcess>;
+    fetch(type: MainEngineId, accountId: string, url: string, init: RequestInit): Promise<Response>;
     profile(type: MainEngineId, accountId: string): Promise<Record<string, unknown> | null>;
   };
   open(context: LocalDualContext): Promise<EngineSession>;
