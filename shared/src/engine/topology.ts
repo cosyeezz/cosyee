@@ -131,6 +131,8 @@ export interface TopologyView {
   /** 这次不能运行的原因（虚拟机打不开、被另一个 Cosyee 占用）；有值时 readOnly 也为真，只能查看，虚拟机账号不能联网 */
   blocked?: string;
   vm: EngineVmStatus;
+  /** 虚拟机中持有驱动租约的主会话及委派数，不含本机和浏览器。 */
+  vmSessions?: number;
   namespaces: TopologyNamespace[];
   nodes: TopologyNode[];
   subscriptions: TopologySubscription[];

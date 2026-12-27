@@ -980,9 +980,9 @@ describe('虚拟机弹窗与只读配置', () => {
   });
 
   it('有会话在用时，关闭前写明会断开几个', async () => {
-    await mount();
+    await mount(true, makeView({ vmSessions: 1 }));
     click(q('.ntc-vm'));
-    expect(q('#dialog').textContent).toContain('关闭后，2 个正在用的会话会断开。');
+    expect(q('#dialog').textContent).toContain('关闭后，1 个正在用的会话会断开。');
   });
 
   it.each([

@@ -28,6 +28,8 @@ paths:
 - `server.ts` 的 `topologySources.accounts` 只读账号索引的拓扑投影。未开放虚拟机的引擎标 `directOnly`，只能本机直连；桥接账号或不符合目录要求的账号标 `unsupported`，不能绑定。登录浏览器身份经 `egress/loginProfile.ts` 按 `MAIN_ENGINES.vm` 判断，不能独立绑定，出口跟随账号。Codex 已开放虚拟机位置，运行与额度均跟随账号出口：设备码页跟随本次临时出口，网页授权由本机浏览器经 1455 回传，密钥登录不登记浏览器。DeepSeek 的虚拟机网页登录复用同一条 1455 回传，只连本次登录沙箱；与 Codex 等网页登录争用端口时提示被占用的端口号，请先完成或取消其他网页登录，不回落本机。DeepSeek 本机网页登录仍监听动态端口。
 - 预览用 `?dev=network&net=topology&topo=<状态>`，侧栏模块用 `net=section`；状态见 `web/src/dev/topologyMock.ts`。
 
+- 两处停机确认只读拓扑的 `vmSessions`。服务端统计虚拟机沙箱驱动持有的主会话和委派租约，包括启动中和空闲未释放的会话；不计本机、浏览器、建沙箱等临时占用。成员 `active` 不区分运行位置，不能用来判断停机影响。手动停机不会因有占用被拒绝。
+
 ## 安装虚拟机
 
 - 虚拟机卡片经 `api.vmPolicy` / `api.saveVmPolicy` 读写 `/api/vm-policy`，共享 `VmPolicy` / `VmPolicyView`（`shared/src/engine/topology.ts`）。读取失败可重试；空闲时间须为 1–1440 整数分钟，未改动不能保存，保存失败保留输入并显示原因。

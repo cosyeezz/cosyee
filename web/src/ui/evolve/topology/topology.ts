@@ -169,9 +169,7 @@ const vmMoving = (view?: TopologyView) => view?.vm.state === 'installing' || vie
 
 /** 正在虚拟机里跑的会话数：关掉虚拟机时会断开 */
 export function vmSessions(view: TopologyView) {
-  return view.members.reduce((sum, { member, active }) => (
-    member.kind === 'account' && (member.type === 'codex' || member.type === 'pi') ? sum + active : sum
-  ), 0);
+  return view.vmSessions ?? 0;
 }
 
 export class TopologyModel {

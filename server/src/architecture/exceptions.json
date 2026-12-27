@@ -620,11 +620,6 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/ui/evolve/topology/topology.ts",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/ui/header/HandoffDialog.tsx",
       "count": 6,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"

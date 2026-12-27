@@ -53,6 +53,7 @@ export interface VmLifecycleDeps {
   vm: VmHost;
   policyStore?: VmPolicyStore;
   initialPolicy?: VmPolicy;
+  onSessionsChanged?(): void;
   /** 首次同步前的初始状态；默认 { kind: 'wsl2', state: 'stopped' } */
   initialStatus?: VmStatus;
   clock?: VmClock;
@@ -109,7 +110,7 @@ function sameStatus(a: VmStatus, b: VmStatus): boolean {
  * - 之后通过 `vm.onState`、启动前/后的 `vm.status()` 检查以及 `stop()` 刷新缓存状态，
  *   `status()` 本身始终同步返回缓存，不调用 `vm.status()`。
  */
-export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
+export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle & { activeSessions(): number } {
   const { vm, policyStore, beforeStop, beforeShutdown } = deps;
   const clock = deps.clock ?? defaultClock;
   const onError = deps.onError ?? ((err: unknown) => {
@@ -237,6 +238,11 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     }
   }
 
+  // 只计 connectSandbox 给驱动会话持有的租约，排除同属 session 的 sandbox-open、site-join。
+  function driverSession(rec: LeaseRecord) {
+    return (rec.kind === 'session' || rec.kind === 'delegate') && rec.id.startsWith(`${rec.kind}:`);
+  }
+
   function createLease(use: { kind: VmUseKind; id: string }, activity: boolean): VmLease {
     clearIdleTimer();
     if (activity) {
@@ -244,11 +250,13 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     }
     const rec: LeaseRecord = { kind: use.kind, id: use.id, activity, released: false };
     leases.add(rec);
+    if (driverSession(rec)) deps.onSessionsChanged?.();
     return {
       release() {
         if (rec.released) return;
         rec.released = true;
         if (!leases.delete(rec)) return;
+        if (driverSession(rec)) deps.onSessionsChanged?.();
         if (rec.activity && !hasActivityLease()) {
           // 混合占用时以最后一个 start:true 占用的释放时刻为空闲起点。
           idleSince = clock.now();
@@ -558,6 +566,12 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
           return createLease(use, true);
         }
       }
+    },
+
+    activeSessions() {
+      let count = 0;
+      for (const rec of leases) if (driverSession(rec)) count++;
+      return count;
     },
 
     activeUses() {
