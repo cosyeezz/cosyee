@@ -125,6 +125,19 @@ describe('跨段历史', () => {
     segments[0]!.native = 'changed';
     for (const cursor of [1, '1', 'x', before]) expect((await read({ before: cursor })).invalidCursor).toBe(true);
   });
+  it('新段身份不符未认领文件，翻页后仍能读出同一文件的旧段正文', async () => {
+    const { read, stat, parsedHistory, files } = fixture();
+    stat.mockImplementation(async file => ({ size: 30, mtimeMs: 42, dev: 1, ino: file === 's-1' ? 1 : 2 }));
+    parsedHistory.mockResolvedValueOnce({ parsed: files.get('s')!, badLines: false, identityMatches: false });
+    const latest = await read({ turns: 2 });
+    expect(latest.records).toContainEqual(expect.objectContaining({ type: 'unavailable', seq: 2, reason: 'mismatch' }));
+    expect(ids(latest)).toEqual(['1:1', '1:2', '1:3', '1:4']);
+    expect(latest.before).toBeDefined();
+    const oldest = await read({ turns: 2, before: latest.before });
+    expect(ids(oldest)).toEqual(['0:1', '0:2', '0:3', '0:4']);
+    expect(oldest.records.some(r => r.type === 'unavailable')).toBe(false);
+    expect(oldest.before).toBeUndefined();
+  });
   it('跨页也不能把非相邻的同一文件重复拼接', async () => {
     const { read, stat } = fixture();
     stat.mockImplementation(async file => ({ size: 30, mtimeMs: 42, dev: 1, ino: file === 's-1' ? 1 : 2 }));
