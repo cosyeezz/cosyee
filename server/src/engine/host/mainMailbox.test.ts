@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { openObservability } from '../../observability/host.js';
+import { Session } from '../runtime/session.js';
 import { currentStartSignal } from '../runtime/startAttempt.js';
 import { HttpError } from '../../workspaces.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
@@ -1111,6 +1112,29 @@ it.each(['自然退出', '信箱', '重试', '交接', '停后改期', '停后�
     expect(prompt).toHaveBeenCalledOnce();
     expect(f.received()).toEqual([]);
   } finally { prompt.mockRestore(); }
+});
+
+it.each([['awaiting', false], ['awaiting', true], ['unknown', false], ['unknown', true]] as const)('驱动先放手才返回 %s，期间另有新停止记录=%s：只收尾自己的未决原件', async (status, changed) => {
+  const { h, start, box, accept } = setup();
+  await start();
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('unknown');
+  let user: typeof h.stop = null;
+  const deliver = vi.spyOn(Session.prototype, 'deliverReserved').mockImplementationOnce(async function (this: Session, _item, claim) {
+    box.beginAttempt(claim.attempt);
+    box.finishAttempt(SID, claim.attempt);
+    if (changed) { h.stops.set(SID, dueStop); user = h.stop; }
+    return status === 'awaiting' ? { status } : { status, error: '连接中断' };
+  });
+  try {
+    await accept();
+    await box.whenIdle(SID);
+    expect(deliver).toHaveBeenCalledOnce();
+    expect(box.messageState(SID, key)).toBe('unknown');
+    if (changed) {
+      expect(user).not.toBeNull();
+      expect(h.stops.isCurrent(SID, user)).toBe(true);
+    } else expect(h.stop).toMatchObject({ state: 'stopped', undelivered: key });
+  } finally { deliver.mockRestore(); }
 });
 
 const loginRequired = () => fault('ACCOUNT_UNAVAILABLE', '请先登录', { detail: { setup: { need: 'login', type: 'claude' } } });
