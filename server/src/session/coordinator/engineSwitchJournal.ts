@@ -13,7 +13,8 @@ type Choice = SegmentBinding & Omit<SessionConfig, 'engine'>;
 interface Request {
   sessionId: string;
   requestId: string;
-  from: Choice;
+  nativeMode: 'new';
+  from: Choice & { native: string };
   target: Choice;
   epoch: string;
   seq: number | null;
@@ -23,7 +24,7 @@ interface Request {
 interface Evidence {
   descriptionId?: string;
   lastTurnId?: string;
-  proof?: Choice;
+  proof?: Choice & { native: string };
 }
 export interface SwitchIntent extends Request, Evidence {
   phase: Phase;
@@ -70,7 +71,8 @@ export class EngineSwitchJournal {
 
   begin(request: Request, at: number): SwitchIntent {
     const { sessionId, requestId, epoch, seq, createdAt, organizingAccountId } = request;
-    const data = { epoch, seq, createdAt, organizingAccountId, from: choice(request.from), target: choice(request.target), version: 0 };
+    const data = { epoch, seq, createdAt, organizingAccountId, nativeMode: request.nativeMode,
+      from: choice(request.from), target: choice(request.target), version: 0 };
     this.db.prepare(`INSERT INTO operations(s,kind,id,step,data,at) VALUES (?,'switch-engine',?,'waiting',?,?)
       ON CONFLICT DO NOTHING`).run(sessionId, requestId, JSON.stringify(data), at);
     const row = this.db.prepare(`SELECT * FROM operations WHERE s=? AND kind='switch-engine' AND id=?`).get(sessionId, requestId);
@@ -107,10 +109,24 @@ export class EngineSwitchJournal {
     if (phase === 'stopping') {
       const { proof } = evidence;
       const { target } = intent;
-      if (!proof?.native.trim() || proof.native === target.native || proof.native === intent.from.native ||
+      if (!proof?.native?.trim() || (target.native !== null && proof.native === target.native) || proof.native === intent.from.native ||
           proof.engine !== target.engine || proof.accountId !== target.accountId || proof.model !== target.model ||
           proof.place !== target.place) throw new Error('试开结果与目标不符');
-      return this.update(intent, phase, at, { proof: choice(proof) });
+      return this.update(intent, phase, at, { proof: { ...choice(proof), native: proof.native } });
+    }
+    if (phase === 'done') {
+      // 正式打开可能晚于提交。用同一条语句核对活动段并收敛编号，重启后不必重开已补号的会话。
+      const row = this.db.prepare(`UPDATE operations SET step='done', at=?,
+        data=json_set(json_remove(operations.data,'$.error'),'$.target.native',b.native,'$.version',?)
+        FROM binding_segments AS b
+        WHERE operations.s=? AND kind='switch-engine' AND id=? AND step='configuring'
+          AND json_extract(operations.data,'$.version')=? AND b.s=operations.s AND b.ended_at IS NULL
+          AND b.seq=json_extract(operations.data,'$.injection.seq') AND b.native IS NOT NULL
+          AND b.native<>json_extract(operations.data,'$.proof.native')
+          AND b.native=coalesce(json_extract(operations.data,'$.target.native'),b.native) RETURNING *`)
+        .get(at, intent.version + 1, intent.sessionId, intent.requestId, intent.version);
+      if (!row) throw new Error('正式会话尚未打开或切换意图已变化');
+      return decode(row);
     }
     return this.update(intent, phase, at, { error: phase === 'interrupted' ? '切换已中断，保留原引擎。' : null });
   }

@@ -5,8 +5,8 @@ export interface SegmentBinding {
   engine: MainEngineId;
   accountId: string;
   place: AccountPlace;
-  /** 正式原生编号（也可能是文件引用），不是试开编号。 */
-  native: string;
+  /** 正式原生编号或文件引用；null 表示正式会话还没打开。 */
+  native: string | null;
 }
 
 export interface BindingSegment extends SegmentBinding {
@@ -22,6 +22,7 @@ export interface BindingSegment extends SegmentBinding {
 interface Change {
   sessionId: string;
   requestId: string;
+  nativeMode: 'new' | 'reuse';
   from: SegmentBinding;
   target: SegmentBinding;
   seq: number | null;
@@ -31,7 +32,7 @@ interface Change {
 }
 
 function binding({ engine, accountId, place, native }: SegmentBinding): SegmentBinding {
-  if (!native.trim()) throw new Error('缺少正式原生编号');
+  if (native !== null && !native.trim()) throw new Error('正式原生编号不能为空白');
   return { engine, accountId, place, native };
 }
 
@@ -39,8 +40,12 @@ export function planBindingChange(change: Change) {
   const { sessionId, requestId, seq, epoch, createdAt, at } = change;
   const from = binding(change.from);
   const target = binding(change.target);
-  const split = from.native !== target.native;
-  if (!split && from.engine !== target.engine) throw new Error('换引擎必须使用新原生编号');
+  if (from.native === null) throw new Error('来源缺少正式原生编号');
+  const split = change.nativeMode === 'new';
+  if (split && from.native === target.native) throw new Error('新原生会话不能使用来源编号');
+  if (!split && (change.nativeMode !== 'reuse' || from.engine !== target.engine || from.native !== target.native)) {
+    throw new Error('沿用原生会话必须保持引擎和编号不变');
+  }
   const segment = (value: SegmentBinding, index: number, reason: BindingSegment['reason']): BindingSegment => ({
     ...value, sessionId, requestId, seq: index, startedAt: index === 0 ? createdAt : at,
     endedAt: null, firstTurn: null, reason,
@@ -58,7 +63,7 @@ export function planBindingChange(change: Change) {
 function decode(row: Record<string, unknown>): BindingSegment {
   return {
     sessionId: String(row.s), seq: Number(row.seq), engine: row.engine as MainEngineId,
-    accountId: String(row.account_id), place: row.place as AccountPlace, native: String(row.native),
+    accountId: String(row.account_id), place: row.place as AccountPlace, native: row.native as string | null,
     startedAt: Number(row.started_at), endedAt: row.ended_at as number | null, firstTurn: row.first_turn as string | null,
     reason: row.reason as BindingSegment['reason'], requestId: JSON.parse(String(row.data)).requestId,
   };
@@ -68,7 +73,8 @@ export class BindingSegments {
   constructor(private readonly db: DatabaseSync) {
     db.exec(`CREATE TABLE IF NOT EXISTS binding_segments(
       s TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq>=0), engine TEXT NOT NULL, account_id TEXT NOT NULL,
-      place TEXT NOT NULL CHECK(place IN ('host','vm')), native TEXT NOT NULL, started_at INTEGER NOT NULL,
+      place TEXT NOT NULL CHECK(place IN ('host','vm')), native TEXT CHECK(seq>0 OR native IS NOT NULL),
+      started_at INTEGER NOT NULL,
       ended_at INTEGER, first_turn TEXT, reason TEXT NOT NULL, data TEXT NOT NULL,
       PRIMARY KEY(s,seq), UNIQUE(s,native)
     );
@@ -120,6 +126,18 @@ export class BindingSegments {
         WHERE s=? AND seq=? AND ended_at IS NULL`).run(target.accountId, target.place, requestId, sessionId, expectedSeq ?? 0);
     }
     return true;
+  }
+
+  bindNative(sessionId: string, seq: number, native: string): boolean {
+    this.writing();
+    if (!native.trim()) throw new Error('正式原生编号不能为空白');
+    const result = this.db.prepare(`UPDATE binding_segments SET native=? WHERE s=? AND seq=?
+      AND ended_at IS NULL AND native IS NULL`).run(native, sessionId, seq);
+    if (result.changes) return true;
+    const current = this.active(sessionId);
+    if (current?.seq !== seq) throw new Error('活动段已变化');
+    if (current.native !== native) throw new Error('正式原生编号已确定');
+    return false;
   }
 
   firstTurn(sessionId: string, seq: number, turnId: string) {
