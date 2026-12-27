@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
 import { afterEach, expect, it, vi } from 'vitest';
-import { isMainEngineId, supportsVm } from '@cosyee/shared';
+import { MAIN_ENGINE_IDS, isMainEngineId, supportsVm } from '@cosyee/shared';
 import { createRouteResolver } from '../../accounts/route.js';
 import type { TopologyService } from '../../egress/topology.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
@@ -116,29 +116,29 @@ function bindings(bound: Record<string, string>, places?: Record<string, 'host' 
 const blocked = ['', { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' }];
 const hostOk = [null, { mode: 'direct', placement: 'host', label: '直连', state: 'ok' }];
 
-it('虚拟机账号没配置网络时阻断，三类本机引擎始终走本机直连', () => {
+it('虚拟机账号没配置网络时阻断，本机引擎始终走本机直连', () => {
   const at = bindings({});
-  for (const type of ['claude', 'agy', 'kirocli', 'codex']) expect(at(type)).toEqual(blocked);
+  for (const type of MAIN_ENGINE_IDS) expect(at(type)).toEqual(supportsVm(type) ? blocked : hostOk);
   expect(at('unknown')[1]).toMatchObject({ state: 'blocked', reason: '未登记的引擎类型' });
-  for (const type of ['pi', 'codebuddy', 'dsh']) expect(at(type)).toEqual(hostOk);
 });
 
-it('三类本机引擎（pi/codebuddy/dsh）在本机运行，其余类型的直连仍在虚拟机', () => {
+it('直连位置跟随登记表', () => {
   const at = bindings(Object.fromEntries(['claude', 'agy', 'kirocli', 'codex', 'pi', 'codebuddy', 'dsh', 'unknown'].map(t => [t, DIRECT_NAMESPACE_ID])));
-  for (const type of ['pi', 'codebuddy', 'dsh']) {
+  for (const type of MAIN_ENGINE_IDS.filter(t => !supportsVm(t))) {
     // 虚拟机直连的故障状态不影响在本机运行的账号。
     expect(at(type)).toEqual(hostOk);
   }
   expect(at('unknown')[1]).toMatchObject({ state: 'blocked', reason: '未登记的引擎类型' });
-  for (const type of ['claude', 'agy', 'kirocli', 'codex']) {
+  for (const type of MAIN_ENGINE_IDS.filter(supportsVm)) {
     expect(at(type)).toEqual([DIRECT_NAMESPACE_ID, { mode: 'direct', placement: 'vm', state: 'fault' }]);
   }
 });
 
-it('配置文件被手工改成 vm 时，三类本机引擎按 RouteResolver 拒绝', () => {
+it('配置文件被手工改成 vm 时，未开放的引擎按 RouteResolver 拒绝', () => {
   const at = bindings({ codex: 'ns1', pi: 'ns1', codebuddy: 'ns1', dsh: 'ns1' }, { codex: 'vm', pi: 'vm', codebuddy: 'vm', dsh: 'vm' });
   expect(at('codex')[0]).toBe('ns1');
-  for (const type of ['pi', 'codebuddy', 'dsh']) {
+  for (const type of ['pi', 'codebuddy', 'dsh'] as const) {
+    if (supportsVm(type)) { expect(at(type)[0]).toBe('ns1'); continue; }
     expect(at(type)[0]).toBe('');
     expect(at(type)[1]).toMatchObject({ mode: 'proxy', state: 'blocked' });
   }

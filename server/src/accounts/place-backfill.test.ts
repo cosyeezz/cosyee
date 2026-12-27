@@ -43,7 +43,7 @@ afterEach(() => {
 
 const engines = [
   ['claude', 'claude', true], ['agy', 'agy', true], ['kiro', 'kirocli', true],
-  ['codex', 'codex', true], ['pi', 'pi', false], ['dsh', 'dsh', false], ['codebuddy', 'codebuddy', false],
+  ['codex', 'codex', true], ['pi', 'pi', false], ['dsh', 'dsh', supportsVm('dsh')], ['codebuddy', 'codebuddy', false],
 ] as const;
 
 it.each(engines)('%s：能力、目录、新增位置、登录身份与拓扑一致', (kind, type, enabled) => {
@@ -192,9 +192,9 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
       expect(db.placeOf({ family, id: `${prefix}none` })).toBe(expectUnbound);
     }
 
-    // Pi / DSH / CodeBuddy：绝不填 vm；直连 → host；节点 → null；无绑定按 oldPlacement
+    // 隔离目录按登记表判断；直连 → host；节点 → null；无绑定按 oldPlacement
     for (const fam of ['pi', 'dsh', 'codebuddy'] as const) {
-      expect(db.placeOf({ family: fam, id: `${fam}iso` })).toBe(expectUnbound);
+      expect(db.placeOf({ family: fam, id: `${fam}iso` })).toBe(supportsVm(fam) ? 'vm' : expectUnbound);
       expect(db.placeOf({ family: fam, id: `${fam}direct` })).toBe('host');
       expect(db.placeOf({ family: fam, id: `${fam}node` })).toBeNull();
       expect(db.placeOf({ family: fam, id: `${fam}none` })).toBe(expectUnbound);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAIN_ENGINE_IDS, supportsVm, DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef } from '@cosyee/shared';
+import { supportsVm, DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
 import {
   createRouteResolver,
@@ -59,8 +59,7 @@ describe('createRouteResolver', () => {
     expect(resolver.routeOf(ref('claude', 'vm-deleted-node'))).toEqual({ place: 'vm', via: 'unset' });
   });
 
-  it('规则 4：只能本机的三类引擎（pi/dsh/codebuddy）填 vm 时明确报错，不悄悄改到本机', () => {
-    expect(MAIN_ENGINE_IDS.filter(type => !supportsVm(type)).sort()).toEqual(['codebuddy', 'dsh', 'pi']);
+  it('规则 4：按登记表处理 vm，不悄悄改到本机', () => {
 
     const places = new Map<string, AccountPlace>([
       ['codex:a1', 'vm'],
@@ -79,6 +78,10 @@ describe('createRouteResolver', () => {
 
     expect(resolver.routeOf(ref('codex', 'a1'))).toEqual({ place: 'vm', via: 'direct' });
     for (const [type, id] of [['pi', 'a2'], ['dsh', 'a3'], ['codebuddy', 'a4']] as const) {
+      if (supportsVm(type)) {
+        expect(resolver.routeOf(ref(type, id))).toEqual({ place: 'vm', via: 'direct' });
+        continue;
+      }
       let err: unknown;
       try {
         resolver.routeOf(ref(type, id));

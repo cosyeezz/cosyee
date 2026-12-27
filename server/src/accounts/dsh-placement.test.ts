@@ -23,9 +23,7 @@ import { fault, type DriverStart, type EngineSession } from '../engine/contract.
 import * as localCli from '../delegate/dsh.js';
 
 function fixture(baseUrl: string | null = null) {
-  const previous = MAIN_ENGINES.dsh.vm;
-  Object.assign(MAIN_ENGINES.dsh, { vm: true });
-  onTestFinished(() => { Object.assign(MAIN_ENGINES.dsh, { vm: previous }); });
+  expect(MAIN_ENGINES.dsh.vm).toBe(true);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dsh-placement-'));
   const old = process.env.COSYEE_HOME;
   process.env.COSYEE_HOME = tmp;

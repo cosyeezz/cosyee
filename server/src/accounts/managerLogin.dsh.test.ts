@@ -104,8 +104,7 @@ async function vmSetup(timeout: number) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dsh-vm-'));
   vi.stubEnv('COSYEE_HOME', tmp);
   vi.stubEnv('COSYEE_DSH_ACCOUNTS_DIR', path.join(tmp, 'host'));
-  const previous = MAIN_ENGINES.dsh.vm;
-  Object.assign(MAIN_ENGINES.dsh, { vm: true });
+  expect(MAIN_ENGINES.dsh.vm).toBe(true);
   vi.stubEnv('HTTPS_PROXY', 'http://proxy.invalid');
   vi.stubEnv('DEEPSEEK_API_KEY', 'synthetic');
   const vm = await syntheticVm(family);
@@ -194,7 +193,6 @@ async function vmSetup(timeout: number) {
   const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never });
   teardown = async () => {
     await h.facade.dispose(); manager.dispose(); db.close(); await vm.dispose();
-    Object.assign(MAIN_ENGINES.dsh, { vm: previous });
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-dsh-vm-')) fs.rmSync(tmp, { recursive: true, force: true });
     expect(host.mock.calls.length).toBe(0); expect(vm.hostIO).toEqual([]);
   };
