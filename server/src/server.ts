@@ -155,6 +155,7 @@ import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/agentResolution.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
+import { createSessions, type Sessions } from './session/index.js';
 import { Transcripts } from './session/transcripts.js';
 import { createEngineTextFactory } from './translate/engineText.js';
 import { createAuxiliaryUsageRecorder, runAuxiliaryText } from './translate/auxiliaryText.js';
@@ -289,7 +290,7 @@ export interface RunningServer {
   /** 本次启动生成的 2FA Agent 令牌（仅限 /api/2fa/agent/*） */
   agentToken: string;
   manager: Manager;
-  sessions: Transcripts;
+  sessions: Sessions;
   workspaces: Workspaces;
   store: StateStore;
   pins: Pins;
@@ -428,11 +429,11 @@ async function assembleServer(
     state: store,
     engineDbFile: path.join(sessionHome, 'engine-v2.sqlite'),
   });
-  const sessions = new Transcripts(dots, null, path.join(sessionHome, 'session-scans.json'), {
+  const transcripts = new Transcripts(path.join(sessionHome, 'session-scans.json'), {
     titleFile: path.join(sessionHome, 'session-titles.sqlite'),
   });
   sessionStore.setClaudeTranscriptChecker((id, cwd) => {
-    const loc = sessions.locateSync(id, cwd);
+    const loc = transcripts.locateSync(id, cwd);
     if (!loc) return false;
     return path.dirname(path.resolve(loc.dir)) !== path.resolve(cosyeeHome(), 'engine-projects');
   });
@@ -623,7 +624,8 @@ async function assembleServer(
   };
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
-  sessions.setFlags({
+  const sessions = createSessions({
+    transcripts, dots,
     engineOf: (id) => sessionStore.knownEngineId(id),
     engineUsage: (id) => dual.mainUsage(id),
     translationsOf: (id) => translationStore.read(id),
@@ -1295,7 +1297,7 @@ async function assembleServer(
       return level === 'full' ? 'full' : 'lite';
     },
     dots,
-    sessions,
+    sessions, transcriptWrites: transcripts,
     store,
     pins,
     stops,
@@ -3232,8 +3234,8 @@ async function assembleServer(
       wss.close();
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
-      await sessions.flushScanCache();
-      sessions.titles.close();
+      await transcripts.flushScanCache();
+      transcripts.titles.close();
       await store.idle();
       if (engineFailures.length) {
         if (proxyFailure) engineFailures.push(proxyFailure.error);

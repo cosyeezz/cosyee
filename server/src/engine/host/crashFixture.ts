@@ -13,7 +13,7 @@ import { SessionMessenger } from '../../collab/sessionMsg.js';
 import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../shared/pathIds.js';
-import { Transcripts } from '../../session/transcripts.js';
+import { testSessions } from '../../session/sessionFixture.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
@@ -512,7 +512,7 @@ export function crashFixture(
     const boundTo = (id: string) => sessionStore.boundClaudeAccount(id) ?? defaultAccountId;
     const dots = new DotState(state);
     const stops = new StopStore(state);
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     const accounts = {
       listAsync: async () => ({ list: accountIds.map(({ id, label }) => ({ id, label, loggedIn: true, active: id === defaultAccountId })) }),
       dirFor: dirOf, activeId: () => defaultAccountId, subagentClaudeId: () => defaultAccountId,
@@ -660,7 +660,7 @@ export function crashFixture(
     if (!from && !sessionStore.configOf(SID)) sessionStore.setConfig(SID, CONFIG);
     const promptStore = new PromptStore(dir);
     const connect = vi.spyOn(dual, 'connectMailbox');
-    const manager = new Manager({ dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
+    const manager = new Manager({ dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, sessions, transcriptWrites: sessions.transcripts, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
       ...(opts?.cavemanLevel ? { cavemanLevel: opts.cavemanLevel } : {}),
       ...(opts?.rtkBin ? { rtkBin: opts.rtkBin } : {}),
       accounts: accounts as never, sessionStore });

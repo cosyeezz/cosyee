@@ -16,7 +16,7 @@ import {
   unavailableEngineReason,
 } from './store.js';
 import { DotState } from '../state.js';
-import { Transcripts } from './transcripts.js';
+import { testSessionPorts, testSessions } from './sessionFixture.js';
 import { StopStore } from '../stops.js';
 import { Manager } from '../claude/manager.js';
 import { testDual } from '../engine/testing/testDual.js';
@@ -731,7 +731,7 @@ describe('SessionStore', () => {
       hasClaudeTranscript: () => false,
     });
     const dots = new DotState(state);
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     const stops = new StopStore(state);
     const manager = new Manager({
       dual: testDual(),
@@ -878,7 +878,7 @@ describe('SessionStore', () => {
     const manager = new Manager({
       dual: testDual(),
       dots,
-      sessions: new Transcripts(dots),
+      ...testSessionPorts(dots),
       store: state2,
       sessionStore: store2,
       deferRecover: true,
@@ -955,7 +955,7 @@ describe('SessionStore', () => {
     const manager1 = new Manager({
       dual: dual1,
       dots: dots1,
-      sessions: new Transcripts(dots1),
+      ...testSessionPorts(dots1),
       store: state1,
       sessionStore: sessionStore1,
       deferRecover: true,
@@ -978,7 +978,7 @@ describe('SessionStore', () => {
     const manager2 = new Manager({
       dual: dual2,
       dots: dots2,
-      sessions: new Transcripts(dots2),
+      ...testSessionPorts(dots2),
       store: state2,
       sessionStore: sessionStore2,
       deferRecover: true,
@@ -1008,7 +1008,7 @@ describe('SessionStore', () => {
     const manager = new Manager({
       dual,
       dots,
-      sessions: new Transcripts(dots),
+      ...testSessionPorts(dots),
       store: state,
       sessionStore: new SessionStore({ state, enginesFile: path.join(dir, 'session-engines.json'), log: () => {} }),
       deferRecover: true,
@@ -1052,7 +1052,7 @@ describe('SessionStore', () => {
     state.state.sessionConfigs[stale] = { model: 'sonnet', effort: 'medium' };
     state.state.sessionConfigs[child] = { model: 'sonnet', effort: 'medium' };
     const dots = new DotState(state);
-    const manager = new Manager({ dual, dots, sessions: new Transcripts(dots), store: state, sessionStore, deferRecover: true });
+    const manager = new Manager({ dual, dots, ...testSessionPorts(dots), store: state, sessionStore, deferRecover: true });
     const recoverFork = vi.spyOn(manager as never as { recoverFork(id: string): Promise<void> }, 'recoverFork').mockResolvedValue();
     manager['recoverOperations']();
     expect(sessionStore.binding(same)).toMatchObject({ engine: 'codex', accountId: 'cx-2' });

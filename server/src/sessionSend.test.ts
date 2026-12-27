@@ -8,7 +8,7 @@ import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
 import { Manager } from './claude/manager.js';
 import { SessionStore } from './session/store.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessionPorts, testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { testDual } from './engine/testing/testDual.js';
@@ -36,7 +36,7 @@ describe('Manager.deliverSessionMessage', () => {
     const baseSessionStore = new SessionStore({ state: baseStore, enginesFile: path.join(dir, 'base', 'session-engines.json') });
     vi.spyOn(baseSessionStore, 'setPeer').mockImplementation(peerSet);
     const dots = new DotState(baseStore);
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     vi.spyOn(sessions, 'findCwd').mockImplementation(async (id: string) => (id === TO ? dir : null));
     dual = testDual({ database: path.join(dir, 'engine.sqlite') });
     manager = new Manager({
@@ -125,7 +125,7 @@ describe('Manager.deliverSessionMessage', () => {
     manager = new Manager({
       dual: testDual(),
       dots: dots2,
-      sessions: new Transcripts(dots2),
+      ...testSessionPorts(dots2),
       claudePath: 'node',
       sessionStore: createSessionStore,
       plans: { upsert: () => {}, get: () => undefined, forget: () => {} },
@@ -174,7 +174,7 @@ describe('Manager.deliverSessionMessage', () => {
       dual: testDual(),
       dots: dots2,
       store: store2,
-      sessions: new Transcripts(dots2),
+      ...testSessionPorts(dots2),
       claudePath: 'node',
       plans: { upsert: () => {}, get: () => undefined, forget: () => {} },
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'stage-send', 'session-engines.json') }),

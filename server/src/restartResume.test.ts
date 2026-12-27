@@ -10,7 +10,7 @@ import { encodeCwd } from './engine/shared/pathIds.js';
 import { SessionStore } from './session/store.js';
 import { seedLegacyQueue } from './engine/testing/legacyQueue.js';
 import { Pins } from './pins.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessionPorts, testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
@@ -195,7 +195,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     store.state.sessionConfigs[SID1] = CFG;
     const m = new Manager({
       dual: fakeMainHost().dual,
-      store, dots, stops, sessionStore, sessions: new Transcripts(dots),
+      store, dots, stops, sessionStore, ...testSessionPorts(dots),
       accounts: { resolve } as never, engineAccount, retryPollMs: 0,
     });
     await vi.advanceTimersByTimeAsync(RESUME_STAGGER_MS);
@@ -511,7 +511,7 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
     const dots = new DotState(store);
     const stops = new StopStore(store);
     const pins = new Pins(store, { hasStatus: (id) => dots.dot(id) !== null });
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
 
     const m = new Manager({
       dual: fakeMainHost().dual,
@@ -558,7 +558,7 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
     const host = fakeMainHost();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     const m = new Manager({
       dual: host.dual,
       dots,

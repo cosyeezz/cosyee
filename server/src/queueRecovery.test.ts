@@ -7,7 +7,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QueueItem, ServerMsg, SessionConfig } from '@cosyee/shared';
 import { type Client, Manager } from './claude/manager.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessionPorts } from './session/sessionFixture.js';
 import { SessionStore } from './session/store.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
@@ -53,7 +53,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: host.dual,
       dots,
-      sessions: new Transcripts(dots),
+      ...testSessionPorts(dots),
     });
     managers.push(manager);
 
@@ -256,7 +256,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: fakeMainHost().dual,
       dots,
-      sessions: new Transcripts(dots),
+      ...testSessionPorts(dots),
       retryPollMs: 0,
     });
     managers.push(manager);
@@ -284,7 +284,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const manager = new Manager({
       dual: host.dual,
       dots,
-      sessions: new Transcripts(dots),
+      ...testSessionPorts(dots),
       sessionStore,
       retryPollMs: 0,
     });

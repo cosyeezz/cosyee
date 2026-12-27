@@ -12,7 +12,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTes
 import { DelegateRecorder } from './delegate/recordFixture.js';
 import { encodeCwd } from './engine/shared/pathIds.js';
 import { startServer, type RunningServer } from './server.js';
-import { Transcripts, aggregatePoints, readJsonlPoints } from './session/transcripts.js';
+import { testSessions } from './session/sessionFixture.js';
+import { aggregatePoints, readJsonlPoints } from './session/transcripts.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
@@ -210,8 +211,8 @@ describe('readJsonlPoints 与 Transcripts.usage', () => {
       at: Date.parse(t2),
     });
 
-    const sessions = new Transcripts(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))));
-    onTestFinished(() => sessions.titles.close());
+    const sessions = testSessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))));
+    onTestFinished(() => sessions.transcripts.titles.close());
     const u = await sessions.usage(sid, cwd);
     expect(u.main.total).toEqual({
       requests: 1 + extraCount,
@@ -304,14 +305,14 @@ describe('readJsonlPoints 与 Transcripts.usage', () => {
     expect(delegateUsages.find((r) => r.toolUseId === 'toolu_agy')?.points[0]?.at).toBe(atAgy);
     expect(delegateUsages.find((r) => r.toolUseId === 'toolu_kiro')?.points[0]?.at).toBe(atKiro);
 
-    const sessions = new Transcripts(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
+    const sessions = testSessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
       isDeleted: () => false,
       pinKind: () => null,
       forkSrcOf: (id) => (id === forkSid ? srcSid : null),
       delegateUsages: (sid) => recorder.listUsage(sid),
     });
 
-    onTestFinished(() => sessions.titles.close());
+    onTestFinished(() => sessions.transcripts.titles.close());
     const u = await sessions.usage(forkSid, cwd);
     expect(u.main.total).toEqual({ requests: 1, input: 10, create: 0, read: 90, output: 20 });
     expect(u.subs.total).toEqual({

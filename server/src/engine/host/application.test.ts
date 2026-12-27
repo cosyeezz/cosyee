@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
 import { seedLegacyQueue } from '../testing/legacyQueue.js';
-import { Transcripts } from '../../session/transcripts.js';
+import { testSessionPorts } from '../../session/sessionFixture.js';
 import { scheduler } from '../../scheduler/index.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
@@ -39,7 +39,7 @@ function fixture(withConfig = false, openMailbox = false) {
   const database = join(dir, 'saved.sqlite');
   const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
   const manager = new Manager({
-    dual, sessionStore, dots, stops, sessions: new Transcripts(dots),
+    dual, sessionStore, dots, stops, ...testSessionPorts(dots),
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });
@@ -344,7 +344,7 @@ it('preserves the Claude source model and mode on a local history fork before th
   const branch = '01900000-0000-7000-8000-000000000001';
   const selected = { model: 'haiku', effort: 'low', permissionMode: 'plan' };
   const runner = { sessionId: id, engine: 'claude', accountId: 'dev', alive: true, config: selected, cwd: dir, whenClosed: vi.fn() };
-  vi.spyOn(manager['sessions'], 'fork').mockResolvedValue({ sessionId: branch });
+  vi.spyOn(manager['transcriptWrites'], 'fork').mockResolvedValue({ sessionId: branch });
   try {
     manager['runners'].set(id, runner as never);
     await manager.fork(id, dir);

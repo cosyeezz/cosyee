@@ -26,7 +26,8 @@ import { Pins } from './pins.js';
 import { Previews } from './preview.js';
 import { suggestAccountFromQuota } from './server.js';
 import { SessionStore } from './session/store.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessions, type TestSessions } from './session/sessionFixture.js';
+import { createSessions } from './session/index.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { Trash } from './trash.js';
@@ -36,7 +37,7 @@ import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
 const stores: StateStore[] = [];
-const sessionStores: Transcripts[] = [];
+const sessionStores: TestSessions[] = [];
 const disposables: (Pins | Accounts)[] = [];
 let snapshots: AccountService | undefined;
 let scheduler: Scheduler | undefined;
@@ -85,7 +86,7 @@ async function fixture(prefix: string) {
   const store = await openStore(tmp);
   const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
   const dots = new DotState(store);
-  const sessions = new Transcripts(dots);
+  const sessions = testSessions(dots);
   sessionStores.push(sessions);
   return { tmp, claudeDir, store, sessionStore, dots, sessions };
 }
@@ -172,7 +173,7 @@ afterEach(async () => {
   setActiveConfigDir(null);
   vi.restoreAllMocks();
   for (const item of disposables.splice(0)) item.dispose();
-  for (const sessions of sessionStores.splice(0)) sessions.titles.close();
+  for (const sessions of sessionStores.splice(0)) sessions.transcripts.titles.close();
   for (const store of stores.splice(0)) {
     try { await store.idle(); } finally { store.closeAccounts(); }
   }
@@ -745,7 +746,7 @@ describe('buildAccountUsageSegments 边界行为', () => {
 
 describe('accountOf 会话绑定与 accountSwitching', () => {
   it('未绑定回落默认账号、绑定后返回绑定账号 id，并填实时 accountSwitching', async () => {
-    const { tmp, claudeDir, store, sessions } = await fixture('cosyee-accof-');
+    const { tmp, claudeDir, store, dots, sessions: original } = await fixture('cosyee-accof-');
     const accA = path.join(tmp, 'accounts', 'acca');
     const cwd = path.join(tmp, 'proj');
     fs.mkdirSync(cwd, { recursive: true });
@@ -759,7 +760,7 @@ describe('accountOf 会话绑定与 accountSwitching', () => {
     const accounts = makeAccounts(store);
     let pendingSwitch: { to: string; since: number } | null = null;
 
-    sessions.setFlags({
+    const sessions = createSessions({ dots, transcripts: original.transcripts,
       isDeleted: () => false,
       pinKind: () => null,
       accountOf: (id) => accounts.resolve(id).id,

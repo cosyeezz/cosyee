@@ -21,7 +21,8 @@ import {
 } from '@cosyee/shared';
 import type { DelegateIndexEntry, DelegateRecorder } from './delegate/record.js';
 import { isSafeId } from './engine/shared/pathIds.js';
-import type { LocatedSession, Transcripts } from './session/transcripts.js';
+import type { Sessions } from './session/index.js';
+import type { LocatedSession } from './session/transcripts.js';
 import { HistoryFilter, type ParsedHistory } from './engine/shared/history.js';
 import { type Json, parseLine } from './engine/shared/jsonLines.js';
 import { HttpError } from './workspaces.js';
@@ -793,7 +794,7 @@ async function collectNativeSubagents(loc: LocatedSession, chain: readonly strin
 }
 
 export interface SessionActivityDeps {
-  sessions: Pick<Transcripts, 'locate'> & Partial<Pick<Transcripts, 'parsedHistory'>>;
+  sessions: Pick<Sessions, 'locate'> & Partial<Pick<Sessions, 'parsedHistory'>>;
   forkSrcOf?: (id: string) => string | null;
   delegateRecord?: Pick<DelegateRecorder, 'readIndex' | 'indexMtime'>;
   liveDelegateIndex?: (id: string) => DelegateIndexEntry[];

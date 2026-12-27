@@ -16,7 +16,7 @@ import { PiCli } from './delegate/piCli.js';
 import { clearGitBranchCache, gitBranch, waitForGitBranchRefresh } from './git.js';
 import { etagMatches, pickStaticEncoding } from './http.js';
 import { startServer } from './server.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { UsageProvider } from './usage.js';
 import { StateStore } from './workspaces.js';
@@ -340,17 +340,17 @@ describe('Transcripts 摘要缓存落盘持久化', () => {
       const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
       const dots = new DotState(store);
 
-      const s1 = new Transcripts(dots, null, cacheFile);
+      const s1 = testSessions(dots, null, cacheFile);
       const list1 = await s1.list(cwd);
       expect(list1).toHaveLength(1);
       expect(list1[0]!.title).toBe('Hello persisted cache');
-      await s1.flushScanCache();
+      await s1.transcripts.flushScanCache();
       expect(fs.existsSync(cacheFile)).toBe(true);
 
       // 模拟重启：新 Transcripts 实例不应再 open jsonl 读取内容
       const openSpy = vi.spyOn(fs.promises, 'open');
       try {
-        const s2 = new Transcripts(dots, null, cacheFile);
+        const s2 = testSessions(dots, null, cacheFile);
         const list2 = await s2.list(cwd);
         expect(list2).toHaveLength(1);
         expect(list2[0]!.title).toBe('Hello persisted cache');

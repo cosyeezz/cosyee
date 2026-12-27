@@ -40,8 +40,8 @@ function workload() {
         hiddenOf: id => id === 'hidden' ? { target: 'skill:cosyee:browser', stage: 'struct' } : null,
       });
       for (let i = 0; i < count; i += 3) {
-        if (i % 2) query.sessions.titles.seed(String(i), cwd, '生成中');
-        else query.sessions.titles.seed(String(i), cwd, '', 'manual', `标题 ${i}`);
+        if (i % 2) query.sessions.transcripts.titles.seed(String(i), cwd, '生成中');
+        else query.sessions.transcripts.titles.seed(String(i), cwd, '', 'manual', `标题 ${i}`);
       }
       return query;
     },
@@ -108,7 +108,7 @@ it.runIf(process.env.COSYEE_DIRECTORY_BENCH === '1')('间隔查询：每次都�
     }
   } finally {
     fs.promises.stat = stat;
-    await sessions.flushScanCache();
+    await sessions.transcripts.flushScanCache();
   }
   console.log('directory-spaced', JSON.stringify({ ...percentiles(times), foreground: percentiles(foreground), max: Math.max(...foreground) }));
   expect(Math.max(...foreground)).toBe(0);

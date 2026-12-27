@@ -135,7 +135,7 @@ it('同一目录并发查询共享一轮后台核验', async () => {
 
 it('flushScanCache 释放监听后禁止后台写回', async () => {
   const { sessions, finish } = await pausedRecheck();
-  try { await sessions.flushScanCache(); } finally { await finish(); }
+  try { await sessions.transcripts.flushScanCache(); } finally { await finish(); }
   expect(sessions.cachedTitle('a')).toBe('问题 a');
 });
 
@@ -193,7 +193,7 @@ it('几百个目录只保留有限监听，关闭时全部释放', async () => {
   expect(watchers.size).toBe(210);
   const live = () => [...watchers.values()].filter(w => !w.close.mock.calls.length).length;
   expect(live()).toBe(64);
-  await sessions.flushScanCache();
+  await sessions.transcripts.flushScanCache();
   expect(live()).toBe(0);
 });
 

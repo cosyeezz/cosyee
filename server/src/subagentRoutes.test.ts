@@ -21,7 +21,7 @@ import { createHandler, type HttpDeps } from './http.js';
 import { Manager, type ManagerOptions } from './claude/manager.js';
 import { activeConfigDir, baseClaudeHome, setActiveConfigDir } from './paths.js';
 import { DotState } from './state.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessionPorts } from './session/sessionFixture.js';
 import { migrateSubagents, parseSubagents, sanitizeRoute, StateStore, Workspaces } from './workspaces.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
@@ -991,7 +991,7 @@ describe('公共委派账号视图', () => {
     };
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
-      dots, sessions: new Transcripts(dots), deferRecover: true,
+      dots, ...testSessionPorts(dots), deferRecover: true,
       subagents: { get: () => config, set: c => { config = c; } },
       accounts: { resolve: privateRead, prepare: privateRead, activeDir: privateRead },
       delegateBackends: {

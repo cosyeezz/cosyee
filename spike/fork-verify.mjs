@@ -6,8 +6,6 @@ import path from 'node:path';
 import os from 'node:os';
 import readline from 'node:readline';
 import { Transcripts } from '../server/src/session/transcripts.ts';
-import { DotState } from '../server/src/state.ts';
-import { StateStore } from '../server/src/workspaces.ts';
 
 const CWD = 'F:/Cosyee';
 const PROJ = path.join(os.homedir(), '.claude', 'projects', 'F--Cosyee');
@@ -44,7 +42,7 @@ const show = (r) => {
 
 const srcFile = path.join(PROJ, `${SRC}.jsonl`);
 const before = fs.statSync(srcFile);
-const sessions = new Transcripts(new DotState(new StateStore(path.join(os.tmpdir(), 'cosyee-fork-verify.json'))));
+const sessions = new Transcripts();
 
 const base = await ctx(SRC);
 console.log(`源会话基线: ${show(base.out)}`);

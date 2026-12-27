@@ -116,7 +116,7 @@ function makeHarness(opts: {
     dual: host.dual,
     dots,
     deferRecover: opts.deferRecover,
-    sessions,
+    sessions, transcriptWrites: sessions,
     sessionStore,
     accounts,
     stops,
@@ -985,7 +985,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     store.append(SID, '原文 #3');
     const source = path.join(dir, '.cosyee', 'notes', SID);
     fs.writeFileSync(path.join(source, '3.md'), '详情');
-    Object.assign(manager['sessions'], { fork: async () => ({ sessionId: NEW_SID }) });
+    Object.assign(manager['transcriptWrites'], { fork: async () => ({ sessionId: NEW_SID }) });
     await manager.fork(SID, dir);
     const branch = path.join(dir, '.cosyee', 'notes', NEW_SID);
     expect(fs.readFileSync(path.join(branch, '3.md'), 'utf8')).toBe('详情');

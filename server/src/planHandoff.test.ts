@@ -6,7 +6,7 @@ import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type Pe
 import { Manager, type PlanStore } from './claude/manager.js';
 import { Pins } from './pins.js';
 import { SessionStore } from './session/store.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessions } from './session/sessionFixture.js';
 import { stripAdded } from './engine/shared/history.js';
 import { DotState } from './state.js';
 import { StateStore, type PlanOrigin, type PlanRecord } from './workspaces.js';
@@ -401,6 +401,8 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       sessions: {
         findCwd: async () => dir,
         locate: async () => ({ file: path.join(dir, 's.jsonl') }),
+      } as any,
+      transcriptWrites: {
         fork: async () => ({ sessionId: forkedId }),
       } as any,
     } as any);
@@ -442,7 +444,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
   it('Transcripts.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
     const stateStore = stores.track(new StateStore(path.join(dir, 'state-sess.json')));
     const dots = new DotState(stateStore);
-    const sessions = new Transcripts(dots, {
+    const sessions = testSessions(dots, {
       isDeleted: () => false,
       pinKind: () => null,
       planOf: (id) =>
@@ -457,7 +459,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       persistentOf: (id) => (id === SID ? 2 : 0),
     });
 
-    onTestFinished(() => sessions.titles.close());
+    onTestFinished(() => sessions.transcripts.titles.close());
     const withPlan = sessions.placeholder(SID, dir)!;
     expect(withPlan.plan).toEqual({ status: 'handoff', toolUseId: 'tu_1', handoffTo: '22222222-2222-4222-8222-222222222222', at: 100 });
     expect(withPlan.planHandoffs).toEqual([{ toolUseId: 'tu_1', to: '22222222-2222-4222-8222-222222222222' }]);

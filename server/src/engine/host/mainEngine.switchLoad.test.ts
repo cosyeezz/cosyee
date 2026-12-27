@@ -9,7 +9,7 @@ import { Manager } from '../../claude/manager.js';
 import * as bin from '../../cli/process.js';
 import type { RunnerTimings } from '../../claude/runnerTypes.js';
 import { PromptStore } from '../../claude/promptStore.js';
-import { Transcripts } from '../../session/transcripts.js';
+import { testSessions } from '../../session/sessionFixture.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
@@ -604,7 +604,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
 
   const dots = new DotState(state);
   const stops = new StopStore(state);
-  const sessions = new Transcripts(dots);
+  const sessions = testSessions(dots);
   const sessionStore = new SessionStore({ state, enginesFile: path.join(home, 'bindings.json') });
   sessionStore.bind(SID, { engine, accountId: 'a' });
   const promptStore = new PromptStore(home);

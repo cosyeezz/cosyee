@@ -17,7 +17,7 @@ import {
   sanitizeReplySources,
 } from './replies.js';
 import { startServer } from './server.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore } from './workspaces.js';
@@ -155,7 +155,7 @@ describe('replies 清洗与持久化', () => {
     const file = path.join(tmp, 'state.json');
     const store = stores.track(new StateStore(file));
     const dots = new DotState(store);
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     const pins = new Pins(store);
     const replies = new Replies(store);
     const recordSpy = vi.spyOn(replies, 'record');

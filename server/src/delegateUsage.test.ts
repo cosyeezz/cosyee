@@ -9,7 +9,7 @@ import { delegateToolId } from './delegate/progress.js';
 import { DelegateRecorder } from './delegate/recordFixture.js';
 import { ClaudeUsageAdapter } from './delegate/usage/claudeUsage.js';
 import { encodeCwd } from './engine/shared/pathIds.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { filterHistory } from './engine/shared/history.js';
 import { type Json } from './engine/shared/jsonLines.js';
@@ -203,12 +203,12 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     // 落盘后用新 DelegateRecorder 实例与 Transcripts.subagent 读回
     await recorder.read(SID, TOOL_USE_ID);
     const freshRec = new DelegateRecorder(recDir);
-    const sessions = new Transcripts(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
+    const sessions = testSessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
       isDeleted: () => false,
       pinKind: () => null,
       delegateEntries: (sid, tid) => freshRec.read(sid, tid),
     });
-    onTestFinished(() => sessions.titles.close());
+    onTestFinished(() => sessions.transcripts.titles.close());
     const entries = await sessions.subagent(SID, TOOL_USE_ID, cwd);
     const diskUsage = entries.filter(isCosyeeUsageEvent);
     expect(diskUsage).toHaveLength(1);
@@ -322,7 +322,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
       cosyeeUsageEvent('toolu_dlg_agy', { id: 'agy:s1:t1:1', turn: 0, input: 2000, create: 0, read: 7500, rate: (7500 / 9500) * 100, output: 500, model: 'gemini-2.5-pro' }, 1048576),
     ]);
 
-    const sessions = new Transcripts(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
+    const sessions = testSessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
       isDeleted: () => false,
       pinKind: () => null,
       forkSrcOf: (sid) => (sid === FORK_SID ? SRC_SID : null),
@@ -330,7 +330,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
       delegateUsages: (sid) => recorder.listUsage(sid),
     });
 
-    onTestFinished(() => sessions.titles.close());
+    onTestFinished(() => sessions.transcripts.titles.close());
     const items = await sessions.subagentCosts(FORK_SID, cwd, BUILTIN_PRICES);
     expect(items).toHaveLength(3);
 

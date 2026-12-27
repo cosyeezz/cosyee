@@ -138,18 +138,18 @@ describe('host titles', () => {
 
   it('skips peer notifications and imports only the handoff body once', async () => {
     const file = path.join(tmpDir(), 'history.jsonl');
-    const sessions = new Transcripts({} as never);
+    const sessions = new Transcripts();
     vi.spyOn(sessions, 'locate').mockResolvedValue({ file } as never);
     const origin = { title: '', machine: 'local', sessionId: 'abc' };
     const user = (content: string) => JSON.stringify({ type: 'user', message: { content } });
     fs.writeFileSync(file, user(appendSessionMsgFooter('通知', origin)) + '\n');
-    await sessions.importTitle('a', '.');
+    await sessions.importTitle('a', '.', () => true);
     expect(sessions.titles.get('a', '.')).toBeUndefined();
     fs.appendFileSync(file, user(appendSessionMsgFooter('交接正文', origin, { handoff: true })));
-    await sessions.importTitle('a', '.');
+    await sessions.importTitle('a', '.', () => true);
     expect(sessions.titles.get('a', '.')?.prompt).toBe('交接正文');
     sessions.titles.save('a', '.', '手动', 'manual');
-    await sessions.importTitle('a', '.');
+    await sessions.importTitle('a', '.', () => true);
     expect(sessions.cachedTitle('a')).toBe('手动');
   });
 
@@ -157,12 +157,12 @@ describe('host titles', () => {
     const file = path.join(tmpDir(), 'history.jsonl');
     const line = JSON.stringify({ type: 'user', message: { content: 'x'.repeat(80000) } });
     fs.writeFileSync(file, [line, '{"type":"custom-title","customTitle":"历史标题"}', line].join('\n'));
-    const sessions = new Transcripts({} as never);
+    const sessions = new Transcripts();
     vi.spyOn(sessions, 'locate').mockResolvedValue({ file } as never);
-    await sessions.importTitle('a', '.');
+    await sessions.importTitle('a', '.', () => true);
     expect((await sessions.scan('a', '.'))?.userTitle).toBe('历史标题');
     sessions.titles.save('a', '.', '改名', 'manual');
-    await sessions.importTitle('a', '.');
+    await sessions.importTitle('a', '.', () => true);
     expect(sessions.cachedTitle('a')).toBe('改名');
   });
 });

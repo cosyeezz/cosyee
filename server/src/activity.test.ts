@@ -15,7 +15,7 @@ import type { GitRunner } from './delegate/context.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { DelegateRecorder, type DelegateIndexEntry } from './delegate/recordFixture.js';
 import { encodeCwd } from './engine/shared/pathIds.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { HistoryFilter, sliceHistoryPage } from './engine/shared/history.js';
 import { StateStore } from './workspaces.js';
@@ -501,7 +501,7 @@ describe('SessionActivity 计算与缓存', () => {
     const lastPage = sliceHistoryPage(parsed, { limit: 1 });
     expect(lastPage.range.startTurn).toBe(2); // Turn 0=第一轮, Turn 1=/compact, Turn 2=/deploy
 
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     let liveList: DelegateIndexEntry[] = [];
     const svc = new SessionActivityService({
       sessions,
@@ -691,7 +691,7 @@ describe('SessionActivity 计算与缓存', () => {
     meta.toolUseId = 'toolu_01FIXTUREAGENT0001';
     fs.writeFileSync(path.join(subDir, 'agent-afixture0000000001.meta.json'), JSON.stringify(meta));
 
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     const svc = new SessionActivityService({ sessions });
     const act = await svc.get(fixSid, CWD);
     const sub = act.subagents.find((s) => s.toolUseId === 'toolu_01FIXTUREAGENT0001');

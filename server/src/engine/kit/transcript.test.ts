@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Transcripts } from '../../session/transcripts.js';
+import { testSessions, type TestSessions } from '../../session/sessionFixture.js';
 import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
 import { TestStores } from '../../../test-setup/state-stores.js';
@@ -11,16 +11,16 @@ import { TranscriptStore } from './transcript.js';
 import { encodeCwd } from '../shared/pathIds.js';
 
 let tmp: string;
-let sessions: Transcripts;
+let sessions: TestSessions;
 const stores = new TestStores();
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-kit-'));
   vi.stubEnv('COSYEE_HOME', tmp);
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(tmp, 'claude'));
-  sessions = new Transcripts(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))));
+  sessions = testSessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))));
 });
 afterEach(async () => {
-  sessions?.titles.close();
+  sessions?.transcripts.titles.close();
   await stores.close();
   vi.unstubAllEnvs();
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -44,7 +44,7 @@ it('顺序追加、标题不打断父链、跨实例续写、版本命中、分�
   const page = await sessions.historyVersioned(id, cwd, null, { turns: 1 });
   expect(page.hasMore).toBe(true);
   expect(page.entries?.[0]?.message.content).toBe('second');
-  const fork = await sessions.fork(id, cwd);
+  const fork = await sessions.transcripts.fork(id, cwd);
   expect((await sessions.locate(fork.sessionId))?.dir).toBe(path.dirname(store.file));
   const copy = new TranscriptStore(fork.sessionId, cwd);
   expect(JSON.parse(fs.readFileSync(copy.file, 'utf8').split('\n')[0]).sessionId).toBe(fork.sessionId);

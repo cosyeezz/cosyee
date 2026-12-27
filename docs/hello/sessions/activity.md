@@ -2,6 +2,8 @@
 
 历史按轮懒加载后，前端已加载的轮次不全，会话级统计（子代理、技能、MCP、工具与技能次数）不能再从前端 conv.turns 聚合，改为以服务端汇总为准。
 
+会话列表、单条摘要、草稿占位、账号、历史附加字段与跨分支用量由 `server/src/session/index.ts` 的 `createSessions` 只读拼装。`server/src/session/transcripts.ts` 保留文件扫描与缓存；列表先过滤隐藏和删除，再扫描。
+
 ## 接口
 - `GET /api/sessions/:id/activity?cwd=<cwd>` → `SessionActivity`（类型见 `shared/src/activity.ts`）。
 - 路由在 `server/src/http.ts`（搜 `/activity`），服务实现在 `server/src/activity.ts` 的 `SessionActivityService`，纯计算函数是 `computeSessionActivity`。

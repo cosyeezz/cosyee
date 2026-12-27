@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { AccountRow, SubagentAccountOption, SubagentConfig } from '../../../shared/src/protocol.js';
 import { Manager } from '../claude/manager.js';
 import { DotState } from '../state.js';
-import { Transcripts } from '../session/transcripts.js';
+import { testSessions } from '../session/sessionFixture.js';
 import { StateStore } from '../workspaces.js';
 import {
   filterRunnableAccounts, kiroProjection,
@@ -163,7 +163,7 @@ describe('子代理展示候选', () => {
       });
       await store.load();
       const dots = new DotState(store);
-      const sessions = new Transcripts(dots);
+      const sessions = testSessions(dots);
       const rawAccounts: SubagentAccountOption[] = [
         { backend: 'claude', id: 'local-sub', label: '本机订阅', group: 'claude' },
         { backend: 'claude', id: 'iso-sub', label: 'VM 订阅', group: 'claude' },

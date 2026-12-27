@@ -13,7 +13,7 @@ import type { SessionConfig, SkillMode } from '@cosyee/shared';
 import { Manager } from '../../claude/manager.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../shared/pathIds.js';
-import { Transcripts } from '../../session/transcripts.js';
+import { testSessions } from '../../session/sessionFixture.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
@@ -432,7 +432,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     });
     const dots = new DotState(state);
     const stops = new StopStore(state);
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     const prompts = new PromptStore(stateDir);
     const accounts = {
       listAsync: async () => ({ list: [{ id: 'a', label: 'A', loggedIn: true, active: true }] }),
@@ -461,7 +461,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     const manager = new Manager({
       dual,
       ...(engine !== 'claude' && { engineAccount: () => ({ id: 'a', dir: accDir }) }),
-      dots, stops, sessions, prompts, store: state, retryPollMs: 0, deferRecover: true,
+      dots, stops, sessions, transcriptWrites: sessions.transcripts, prompts, store: state, retryPollMs: 0, deferRecover: true,
       accounts: accounts as never,
       sessionStore,
       skills: {

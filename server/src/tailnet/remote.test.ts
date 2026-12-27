@@ -10,7 +10,7 @@ import { Manager } from '../claude/manager.js';
 import { createHandler } from '../http.js';
 import { Pins } from '../pins.js';
 import { Previews } from '../preview.js';
-import { Transcripts } from '../session/transcripts.js';
+import { testSessions } from '../session/sessionFixture.js';
 import { DotState } from '../state.js';
 import { Trash } from '../trash.js';
 import { StateStore, Workspaces } from '../workspaces.js';
@@ -677,7 +677,7 @@ describe('HTTP 路由', () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const pins = new Pins(store);
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     let port = 0;
     const handler = createHandler({
       port: () => port, version: 'test', webDist: null, workspaces: new Workspaces(store), sessions,

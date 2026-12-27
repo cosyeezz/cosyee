@@ -12,7 +12,7 @@ import { encodeCwd, isSessionUuid } from './engine/shared/pathIds.js';
 import { AUTO_PIN_IDLE_MS, Pins } from './pins.js';
 import { revealCommand, revealFolder } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
-import { Transcripts } from './session/transcripts.js';
+import { testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
@@ -361,7 +361,7 @@ describe('Trash：软删除 / 恢复', () => {
     const dots = new DotState(store);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins, () => 5000);
-    const sessions = new Transcripts(dots, { isDeleted: (id) => trash.isDeleted(id), pinKind: (id) => pins.kind(id) });
+    const sessions = testSessions(dots, { isDeleted: (id) => trash.isDeleted(id), pinKind: (id) => pins.kind(id) });
 
     pins.pin(A, CWD);
     expect((await sessions.list(CWD)).map((s) => [s.id, s.pinned])).toEqual([[A, 'manual']]);
@@ -418,7 +418,7 @@ describe('Trash：永久删除的路径校验', () => {
     const dots = new DotState(store);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
-    const sessions = new Transcripts(dots);
+    const sessions = testSessions(dots);
     const locate = (id: string, cwd: string) => sessions.locate(id, cwd);
     return { store, dots, pins, trash, locate };
   }
@@ -784,7 +784,7 @@ describe('HTTP 接口', () => {
 
     const batch = (ids: string[], excludeOrigins?: string[]) =>
       post('/api/sessions/delete-many', { cwd: wsDir, ids, excludeOrigins });
-    const dots = srv.sessions['dots'];
+    const dots = srv.manager['dots'];
     const notifications: string[] = [];
     const client = { send: (m: { t: string }) => notifications.push(m.t) };
     srv.manager.addClient(client);
@@ -932,7 +932,7 @@ describe('HTTP 接口', () => {
       srv.store.state.stops[id] = stop;
       srv.store.state.sessionConfigs[id] = { model: 'sonnet', effort: 'medium' };
       srv.store.state.accounts.sessions[id] = 'acc-1';
-      srv.sessions['dots'].setStop(id, stop);
+      srv.manager['dots'].setStop(id, stop);
     };
     seedGhost(ghost1);
     seedGhost(ghost2);
@@ -955,7 +955,7 @@ describe('HTTP 接口', () => {
     expect(srv.store.state.stops[ghost1]).toBeUndefined();
     expect(srv.store.state.sessionConfigs[ghost1]).toBeUndefined();
     expect(srv.store.state.accounts.sessions[ghost1]).toBeUndefined();
-    expect(srv.sessions['dots'].dot(ghost1)).toBeNull();
+    expect(srv.manager['dots'].dot(ghost1)).toBeNull();
     expect((await get('/api/pins')).map((p: { id: string }) => p.id)).not.toContain(ghost1);
     expect(await get('/api/deleted')).toEqual([]);
 

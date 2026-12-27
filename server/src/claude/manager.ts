@@ -97,6 +97,7 @@ import { BROWSER_CALLER_ENV, registerBrowserCaller, releaseBrowserCallerId, sess
 import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
+import type { Sessions } from '../session/index.js';
 import { Transcripts } from '../session/transcripts.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
@@ -226,7 +227,8 @@ export interface ManagerOptions {
   useAccount?: (key: AccountKey) => AccountUseLease | null;
   browserCardDir?: string;
   dots: DotState;
-  sessions: Transcripts;
+  sessions: Sessions;
+  transcriptWrites?: Pick<Transcripts, 'titles' | 'fork' | 'importTitle' | 'appendTitle'>;
   /** 持久化状态存储（用于彻底清理会话记录与启动对账）；不传则只清理内存与各子存储（旧测试） */
   store?: StateStore;
   /** 置顶：会话开始 / 停止执行时自动置顶、顺延到期时间；不传则不做自动置顶（旧测试） */
@@ -735,7 +737,8 @@ export class Manager {
   /** 回合进行中的上下文刷新节流状态（按会话） */
   private ctxLive = new Map<string, { timer: NodeJS.Timeout | null; last: number; busy: boolean }>();
   private readonly dots: DotState;
-  private readonly sessions: Transcripts;
+  private readonly sessions: Sessions;
+  private readonly transcriptWrites: Pick<Transcripts, 'titles' | 'fork' | 'importTitle' | 'appendTitle'>;
   private readonly store?: StateStore;
   private readonly pins?: Pins;
   private readonly stops?: StopStore;
@@ -957,6 +960,7 @@ export class Manager {
     }
     this.dots = opts.dots;
     this.sessions = opts.sessions;
+    this.transcriptWrites = opts.transcriptWrites!;
     this.store = opts.store;
     this.useAccount = opts.useAccount;
     this.pins = opts.pins;
@@ -1134,9 +1138,9 @@ export class Manager {
     this.toolResults = opts.toolResults;
     this.translationStore = opts.translations ?? (opts.dots?.stateDir ? new TranslationStore(opts.dots.stateDir) : undefined);
     this.switchLog = opts.switchLog ?? (opts.dots?.stateDir ? new AccountSwitchLog(opts.dots.stateDir) : undefined);
-    if (this.sessions?.titles) this.autoTitle = new AutoTitle({
+    if (this.transcriptWrites?.titles) this.autoTitle = new AutoTitle({
       isEnabled: opts.autoTitle?.isEnabled ?? (() => false),
-      store: this.sessions.titles,
+      store: this.transcriptWrites.titles,
       visible: id => this.sessions.titleVisible(id),
       describe: async (id, name, cwd) => {
         const detail = await this.readSkillDetail(id, name, cwd).catch(() => null);
@@ -1151,7 +1155,7 @@ export class Manager {
             return;
           } catch { /* 退回直接写文件 */ }
         }
-        await this.sessions.appendTitle(id, cwd, title);
+        await this.transcriptWrites.appendTitle(id, cwd, title);
         return;
       },
       onTitled: (_id, cwd) => {
@@ -2750,8 +2754,8 @@ export class Manager {
       this.clearLostHandoff(id);
       try {
         if (opts.isNew || this.drafts.has(id)) this.autoTitle?.first(id, cwd, text);
-        else if (this.autoTitle && this.sessions.titles.lookup(id, cwd) === undefined) {
-          void this.sessions.importTitle(id, cwd).catch(() => console.warn('[title] import failed', id));
+        else if (this.autoTitle && this.transcriptWrites.titles.lookup(id, cwd) === undefined) {
+          void this.transcriptWrites.importTitle(id, cwd, sid => this.sessions.titleVisible(sid)).catch(() => console.warn('[title] import failed', id));
         }
       } catch { console.warn('[title] capture failed', id); }
     }
@@ -5841,7 +5845,7 @@ export class Manager {
       if (this.shuttingDown) return;
       for (const { id } of await this.sessions.list(cwd)) {
         if (this.shuttingDown) return;
-        try { await this.sessions.importTitle(id, cwd); }
+        try { await this.transcriptWrites.importTitle(id, cwd, sid => this.sessions.titleVisible(sid)); }
         catch { console.warn('[title] migration failed', id); }
       }
       this.changed(cwd);
@@ -5942,7 +5946,7 @@ export class Manager {
     }
     let res: { sessionId: string };
     try {
-      res = branchId ? await this.sessions.fork(id, dir, targetId, branchId) : await this.sessions.fork(id, dir, targetId);
+      res = branchId ? await this.transcriptWrites.fork(id, dir, targetId, branchId) : await this.transcriptWrites.fork(id, dir, targetId);
     } catch (error) {
       // 原生线程撤不掉，只撤登记，否则重启会把已经报错的分支又建出来。
       if (branchId) this.dropForks(id, unfinished);
@@ -6002,7 +6006,7 @@ export class Manager {
   private async recoverFork(child: string, { from, messageId, cwd }: ForkIntent) {
     const done = this.trackSessionWork(child);
     try {
-      await this.sessions.fork(from, cwd, messageId, child, true);
+      await this.transcriptWrites.fork(from, cwd, messageId, child, true);
       if (this.shuttingDown) return;
       this.finishFork(from, child, cwd);
       this.finishForkIntent(child);
