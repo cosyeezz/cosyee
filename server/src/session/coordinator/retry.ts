@@ -64,17 +64,52 @@ export class Retry {
     this.registered = false;
   }
 
-  stopped(id: string, ev: RunnerStopInfo, held = this.p.stops?.get(id)) {
+  // 轮到执行才登记，排队中的命令、别的实例和账号诊断不参与；投递中又有准备重叠时，写停归最早登记的一次。
+  private readonly deliveries = new WeakMap<object, { held: StopInfo | null }[]>();
+
+  delivery(id: string, held = this.p.stops?.get(id) ?? null) {
+    let owners: { held: StopInfo | null }[] | undefined;
+    const owner = {
+      held,
+      bind: (target: object) => {
+        owners = this.deliveries.get(target) ?? [];
+        owners.push(owner);
+        this.deliveries.set(target, owners);
+      },
+      release: () => {
+        const at = owners?.indexOf(owner) ?? -1;
+        if (at >= 0) owners!.splice(at, 1);
+      },
+    };
+    return owner;
+  }
+
+  stopped(id: string, ev: RunnerStopInfo, held?: StopInfo | null, runner?: V2MainEngine) {
     const { stops, runners, cwdOf } = this.p;
-    if (!stops || this.closed || held === undefined) return;
+    if (!stops || this.closed) return;
+    const owner = runner && this.deliveries.get(runner)?.[0];
+    if (owner) {
+      // 冷启动尚无回合；即便已有回合快照，也只能按本次投递持有的身份写停。
+      held = owner.held;
+      if (!stops.isCurrent(id, held)) {
+        if (!stops.isCurrent(id, null)) return;
+        held = null;
+      }
+      // 自动重投仍缺同一项配置时，信箱会去重；closed 也不能重复发布或抹掉原提示。
+      const prior = held?.setup;
+      if (ev.kind === 'fatal' && prior && ev.setup?.need === prior.need && ev.setup.type === prior.type
+          && ev.setup.accountId === prior.accountId) return;
+    } else if (held === undefined) held = stops.get(id);
     const cwd = runners.get(id)?.cwd ?? cwdOf.get(id) ?? held?.cwd;
     const account = ev.kind === 'rate_limit' ? runners.get(id)?.accountId ?? this.actions.account(id)?.id : undefined;
     let suggest;
     if (account) {
       try { suggest = this.actions.suggest(account); } catch { /* 建议不可用不影响排期 */ }
     }
-    return stops.replaceIfCurrent(id, held, { ...scheduleStop(ev, held, this.p.now()),
+    const written = stops.replaceIfCurrent(id, held, { ...scheduleStop(ev, held, this.p.now()),
       ...(cwd && { cwd }), ...(account && { account }), ...(suggest && { suggest }) });
+    if (written && owner) owner.held = written;
+    return written;
   }
 
   unavailable(id: string, reason: string, held: StopInfo | null) {
@@ -203,6 +238,7 @@ export class Retry {
     if (!this.idle(id, restored)) return busy;
     retrying.add(id);
     let written: StopInfo | undefined;
+    let delivery: ReturnType<Retry['delivery']> | undefined;
     let runner: V2MainEngine | undefined;
     try {
       const account = this.actions.account(id);
@@ -239,36 +275,41 @@ export class Retry {
       if (paused() || !bound()) return changed;
       written = stops.replaceIfCurrent(id, expected, retryAttempt(expected, cwd, this.p.now()));
       if (!written) return changed;
+      delivery = this.delivery(id, written);
+      delivery.bind(owner);
       if (!ready() || !await owner.retryHead(retryPromptText(expected.kind), aligned, ready)) throw new Error('会话状态已变更，重试未发送');
       if (paused() || !bound() || !stops.isCurrent(id, written)) return changed;
       this.actions.release(id);
       return { ok: true };
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
-      if (written && !this.closed && stops.isCurrent(id, written)) {
+      const held = delivery?.held;
+      if (delivery && held && !this.closed && stops.isCurrent(id, held)) {
         const { mailbox, store } = dual.local;
         const pending = store.receipts.blocked(id)[0];
-        if (!pending) stops.replaceIfCurrent(id, written, restored ? { ...expected, error, at: this.p.now() } : expected);
-        else {
+        if (!pending) {
+          // 引擎已明确报停时保留本次失败，不还原投递前的旧排期。
+          if (held === written) stops.replaceIfCurrent(id, held, restored ? { ...expected, error, at: this.p.now() } : expected);
+        } else {
           // 活驱动仍可补报开轮。等本次实例真正退出，再把仍未决的同一预留交给用户。
           if (mailbox.isDelivering(pending.attempt) && runner && store.receipts.systemHead(id, pending.attempt) === pending.item.messageId) {
             runner.shutdown();
             try { await runner.whenClosed(); }
             catch {
               const reason = '重试投递未确认，原进程未能关闭，请重启后核对';
-              if (!this.closed) stops.replaceIfCurrent(id, written, { ...written, state: 'stopped', reason });
+              if (!this.closed && delivery.held) stops.replaceIfCurrent(id, delivery.held, { ...delivery.held, state: 'stopped', reason });
               return { ok: false, error: reason };
             }
           }
-          if (!paused() && stops.isCurrent(id, written) && store.receipts.blocked(id)[0]?.attempt === pending.attempt &&
+          if (!paused() && delivery.held && stops.isCurrent(id, delivery.held) && store.receipts.blocked(id)[0]?.attempt === pending.attempt &&
               !mailbox.isDelivering(pending.attempt)) {
             mailbox.awaitSettlement(id);
-            this.undelivered(id, written, restored);
+            this.undelivered(id, delivery.held, restored);
             this.p.queue(id);
           }
         }
       }
       return { ok: false, error };
-    } finally { retrying.delete(id); }
+    } finally { delivery?.release(); retrying.delete(id); }
   }
 }

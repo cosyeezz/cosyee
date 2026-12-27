@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { StopStore } from '../stops.js';
+import type { StateStore } from '../workspaces.js';
 import { withEffectiveModels, writeApiConfig, type ApiConfig } from '../accounts/api-config.js';
 import type { PersistedJob } from '../delegate/record.js';
 import { accountCandidates, modelForAccount, setDefaultRouteDeps, type RouteDeps } from '../delegate/routes.js';
@@ -188,12 +190,12 @@ it('显式空标签不推断，桥接不改动解析结果', () => {
 });
 
 it('失效绑定拦截启动、队列和委派恢复，不改绑或清理历史', async () => {
-  const set = vi.fn();
+  const stops = new StopStore({ state: { stops: {} }, save: vi.fn() } as unknown as StateStore);
   const locateSync = vi.fn();
   const { manager, accounts } = session({
     sessionAccountState: () => ({ id: 'gone', missing: true }), boundAccount: () => 'gone',
   }, {
-    stops: { set, get: vi.fn(), onChange: vi.fn() } as unknown as ManagerOptions['stops'],
+    stops,
     sessions: { locateSync } as unknown as ManagerOptions['sessions'],
     store: { state: { stops: { old: {} }, autoPinned: {}, deleted: {} } } as unknown as ManagerOptions['store'],
     delegateBackends: {},
@@ -202,7 +204,7 @@ it('失效绑定拦截启动、队列和委派恢复，不改绑或清理历史'
   expect(() => manager['createRunner']('old', dir, false, config, true)).toThrow('会话账号不可用');
   await expect(manager['sendInternal']('old', dir, 'test', config)).rejects.toThrow('会话账号不可用');
   await manager.coordinator.recovery.resumeSession('old', 'deliver-only', 'restart', { cwd: dir });
-  expect(set).toHaveBeenCalledWith('old', expect.objectContaining({ state: 'stopped', reason: expect.stringContaining('账号不可用') }));
+  expect(stops.get('old')).toMatchObject({ state: 'stopped', reason: expect.stringContaining('账号不可用') });
   await expect(manager['buildResumeCtx']('old', { ...job, cwd: dir })).resolves.toBeNull();
   manager.coordinator.recovery['reconcileGhostSessions']();
   expect(locateSync).not.toHaveBeenCalled();

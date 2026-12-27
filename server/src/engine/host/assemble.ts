@@ -177,7 +177,7 @@ export function createLocalMailbox(store: RuntimeRegistry['store'], registry: ()
             registered ??= store.bindingEpoch(id);
             if (!current() || registered !== store.bindingEpoch(id)) throw conflict();
             return !!store.inputState(id, item.messageId).item;
-          });
+          }, () => opts?.bind?.(runner));
           if (result.status !== 'ready') return result;
           const session = registry().peekLocal(id);
           if (!session || !current() || registered !== store.bindingEpoch(id) || !store.matchesSession(session.record)) throw conflict();

@@ -59,7 +59,7 @@ export interface MailboxDeliveryPort {
   prepare(
     sessionId: string,
     item: EngineQueueItem,
-    options?: { urgent?: boolean },
+    options?: { urgent?: boolean; bind?: (runner: object) => void },
   ): Promise<DeliveryPrepared>;
   /**
    * 将已预留回执的消息投递给会话引擎。
@@ -97,7 +97,7 @@ export interface MailboxDeps {
   /** 撤回最后一条消息导致会话队列清空且无未决投递时触发 */
   onQueueEmpty?: (sessionId: string) => void;
   /** 准备前捕获本次失败通知的归属，不影响受理、预留、队列更新和回执结清。 */
-  deliveryGuard?: (sessionId: string) => (() => boolean) | undefined;
+  deliveryGuard?: (sessionId: string) => { current(): boolean; bind(runner: object): void; release(): void } | undefined;
   /** 投递明确延迟/启动失败时通知上层记录停止原因 */
   onDeliveryDeferred?: (sessionId: string, messageId: string, error?: string, cause?: unknown, current?: () => boolean) => void;
   /** 投递结果不明时通知上层展示未决确认 */
@@ -243,6 +243,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly sessionHolds = new Map<string, Set<HoldReason>>();
   /** 按消息记录准备/预留/投递失败原因，只挂在出错的那条消息上 */
   private readonly itemErrors = new Map<string, Map<string, string>>();
+  /** 用户又发过消息的队首：下次重投允许再次报告同一原因。原错误保留，队首仍被暂扣时照样可见。 */
+  private readonly reraise = new Map<string, string>();
   /** 每会话串行泵送，防止并发投递破坏顺序 */
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpAgain = new Set<string>();
@@ -720,6 +722,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.sessionHolds.delete(id);
     this.flowHolds.delete(id);
     this.itemErrors.delete(id);
+    this.reraise.delete(id);
     for (const [attempt, session] of this.awaitingStart) if (session === id) this.awaitingStart.delete(attempt);
   }
 
@@ -810,10 +813,17 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return true;
     });
     if (!inserted) return { messageId: m.messageId, duplicate: true };
-    if (user) this.userReady(m.sessionId);
+    if (user) {
+      this.userReady(m.sessionId);
+      // 上层受理后会清掉旧停止提示；自动唤醒仍按原因去重。
+      const head = this.store.pending(m.sessionId, true, 1)[0];
+      if (head && this.getItemError(m.sessionId, head.messageId)) this.reraise.set(m.sessionId, head.messageId);
+    }
     if (envWait && !this.disposed) this.addSessionHold(m.sessionId, 'env');
     this.onQueueChange?.(m.sessionId);
-    if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) this.wakeHead(m.sessionId);
+    if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) {
+      this.wakeHead(m.sessionId);
+    }
     return { messageId: m.messageId, duplicate: false, ...(holds.length && { held: holds }) };
   }
 
@@ -997,6 +1007,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (empty) {
       this.removeSessionHold(sessionId, 'env');
       this.itemErrors.delete(sessionId);
+      this.reraise.delete(sessionId);
       this.onQueueEmpty?.(sessionId);
     }
     this.onQueueChange?.(sessionId);
@@ -1528,15 +1539,22 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   ): Promise<DeliverResult> {
     if (this.disposed) return 'disposed';
 
+    if (this.systemHeads.has(sessionId)) return 'blocked';
+    const owner = this.deliveryGuard?.(sessionId);
+    try { return await this.deliverOwned(sessionId, item, urgent, owner); }
+    finally { owner?.release(); }
+  }
+
+  private async deliverOwned(sessionId: string, item: EngineQueueItem, urgent: boolean,
+    owner: ReturnType<NonNullable<MailboxDeps['deliveryGuard']>>): Promise<DeliverResult> {
     // 1. 准备会话与引擎（不发送、不占用消息）
     let prepared: DeliveryPrepared;
-    if (this.systemHeads.has(sessionId)) return 'blocked';
     const token = this.generations.get(sessionId);
-    const guard = this.deliveryGuard?.(sessionId);
+    const guard = owner?.current;
     const preparation = Symbol();
     this.preparing.set(sessionId, preparation);
     try {
-      prepared = await this.delivery.prepare(sessionId, item, urgent ? { urgent: true } : undefined);
+      prepared = await this.delivery.prepare(sessionId, item, owner ? { urgent, bind: owner.bind } : urgent ? { urgent: true } : undefined);
       if (this.generations.get(sessionId) !== token) return 'disposed';
     } catch (e) {
       const msg = errorText(e);
@@ -1548,7 +1566,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
     if (this.disposed) return 'disposed';
     // 队首原件可能被反复唤醒；相同原因沿用本次进程的快照，不重复推送。
-    if (prepared.status === 'deferred' && prepared.error && !prepared.holdReason &&
+    const again = this.reraise.get(sessionId) === item.messageId && this.reraise.delete(sessionId);
+    if (!again && prepared.status === 'deferred' && prepared.error && !prepared.holdReason &&
         this.getItemError(sessionId, item.messageId) === prepared.error) {
       return this.isStillPending(sessionId, item.messageId) ? 'deferred' : 'changed';
     }
@@ -1589,7 +1608,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const reason = '会话准备完成但缺少账号或工作目录绑定，已暂停投递';
       this.setItemError(sessionId, item.messageId, reason);
       this.onQueueChange?.(sessionId);
-      this.onDeliveryDeferred?.(sessionId, item.messageId, reason);
+      this.onDeliveryDeferred?.(sessionId, item.messageId, reason, undefined, guard);
       return 'deferred';
     }
 
@@ -1618,7 +1637,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       this.logger.warn(`[mailbox] 投递预留落盘失败 (${sessionId}/${item.messageId}):`, msg);
       this.setItemError(sessionId, item.messageId, msg);
       this.onQueueChange?.(sessionId);
-      this.onDeliveryDeferred?.(sessionId, item.messageId, msg, e);
+      this.onDeliveryDeferred?.(sessionId, item.messageId, msg, e, guard);
       return 'reservation_error';
     }
     if (!claim) return 'skipped';
@@ -1643,6 +1662,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
     if (this.generations.get(sessionId) !== token) {
       this.activeDeliveries.delete(claim.attempt);
+      // 驱动先退出会 detach。只通知仍被同一预留阻塞的原件，不结清、不接管新代次。
+      if (!this.disposed && (outcome.status === 'unknown' || outcome.status === 'awaiting') &&
+          !this.isDelivering(claim.attempt) && this.store.receipts.blocked(sessionId)[0]?.attempt === claim.attempt) {
+        this.onQueueChange?.(sessionId);
+        this.onDeliveryUnknown?.(sessionId, item.messageId, outcome.status === 'unknown' ? outcome.error : undefined, guard);
+      }
       return 'disposed';
     }
     if (outcome.status === 'awaiting') {
@@ -1760,6 +1785,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   private clearItemError(sessionId: string, messageId: string): void {
+    if (this.reraise.get(sessionId) === messageId) this.reraise.delete(sessionId);
     const map = this.itemErrors.get(sessionId);
     if (!map) return;
     map.delete(messageId);
