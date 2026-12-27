@@ -32,6 +32,16 @@ const rows: AccountRow[] = [
 ];
 
 describe('子代理展示候选', () => {
+  it('按账号的登录方式投影委派计费，缺少 Codex 登录方式时不猜', () => {
+    const codex = { ...common, family: 'codex', email: null, planType: null } as const;
+    expect(subagentOption({ ...codex, authMode: 'apiKey' })?.subscription).toBe(false);
+    expect(subagentOption({ ...codex, authMode: 'chatgpt' })?.subscription).toBe(true);
+    expect(subagentOption({ ...codex, authMode: null })?.subscription).toBeUndefined();
+    expect(subagentOption(rows[4])?.subscription).toBe(false);
+    expect(subagentOption(rows[5])?.subscription).toBe(false);
+    expect(subagentOption({ ...common, family: 'pi', email: null, provider: 'test', providerName: 'Test', authType: 'oauth' })?.subscription).toBe(true);
+  });
+
   it.each(rows)('$family 排除停用、没选位置、已退出和确认失效；未知只保留旧列表允许的非默认账号', row => {
     expect(subagentOption(row)).toBeDefined();
     expect(subagentOption({ ...row, disabled: true })).toBeUndefined();

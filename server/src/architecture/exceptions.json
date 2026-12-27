@@ -119,7 +119,7 @@
     },
     {
       "file": "server/src/delegate/routes.ts",
-      "count": 4,
+      "count": 3,
       "reason": "委派层按引擎名分派，改查后端能力表后清除"
     },
     {
@@ -249,7 +249,7 @@
     },
     {
       "file": "server/src/engine/validate.ts",
-      "count": 6,
+      "count": 4,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -289,7 +289,7 @@
     },
     {
       "file": "server/src/scheduler/spec.ts",
-      "count": 2,
+      "count": 1,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
@@ -414,7 +414,7 @@
     },
     {
       "file": "web/src/ui/context/cost.ts",
-      "count": 13,
+      "count": 5,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
@@ -435,16 +435,6 @@
     {
       "file": "web/src/ui/evolve/topology/art.tsx",
       "count": 5,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/evolve/topology/topology.ts",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/flow/SubagentStatsDock.tsx",
-      "count": 8,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {

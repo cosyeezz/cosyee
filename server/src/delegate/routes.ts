@@ -1,5 +1,6 @@
 // 委派路线：每个代理类型由哪个账号类型（group，唯一决定 backend）、用什么模型执行（SubagentConfig.delegate）。
 // 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派整体能不能生效。
+import { backendMcpTransports } from './mcpSync.js';
 import {
   backendForGroup,
   DELEGATE_LABELS,
@@ -472,7 +473,7 @@ function filteredGroupReason(group: DelegateAccountGroup, deps: RouteDeps): stri
  * key：默认路线 'default'（没选也给，原因是还没选账号），类型自己的路线 `agent:<类型名>`。
  * 另有 `group:<账号类型>`：该类型有合格候选账号但因运行环境（如 dsh 的 Node 版本）全部被筛掉时，给出该组不可用的简短原因。
  * 和 delegateAvailability 不同，默认路线这里也看额度：只用于界面提示，不影响实际走哪条路线。
- * mcp = false 表示该后端的子代理用不了 MCP（目前只有 agy），其它后端不给。
+ * mcp = false 表示该后端的子代理用不了 MCP（原生读取也算支持），其它后端不给。
  */
 export function routeStatus(cfg: SubagentConfig, deps: RouteDeps): NonNullable<SubagentState['routeStatus']> {
   const one = (route: SubagentRoute | null) => {
@@ -482,7 +483,7 @@ export function routeStatus(cfg: SubagentConfig, deps: RouteDeps): NonNullable<S
     const eff = active?.route ?? route;
     return {
       ...a,
-      ...(eff?.backend === 'agy' ? { mcp: false } : {}),
+      ...(eff && backendMcpTransports(eff.backend).length === 0 ? { mcp: false } : {}),
       ...(active && active.index > 0 ? { chainIndex: active.index } : {}),
     };
   };

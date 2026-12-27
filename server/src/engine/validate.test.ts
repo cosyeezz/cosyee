@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import type { Effort, PermissionMode, SessionConfig } from '@cosyee/shared';
+import { isMainEffort, type Effort, type PermissionMode, type SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runnerTypes.js';
 import { effortAllowedForEngine, isPiModelEffortAllowed, validateEngineConfig } from './validate.js';
 
 describe('validateConfig 与 validateEngineConfig 逐项校验', () => {
+  it('共享校验与运行时都只给 Claude 开放第五档', () => {
+    for (const check of [isMainEffort, effortAllowedForEngine]) {
+      expect(check('agy', 'max')).toBe(false);
+      expect(check('claude', 'max')).toBe(true);
+      for (const effort of ['low', 'medium', 'high', 'xhigh']) expect(check('agy', effort)).toBe(true);
+    }
+  });
+
   describe('claude 引擎（validateConfig 与 validateEngineConfig("claude") 等价）', () => {
     const checkBoth = (cfg: unknown) => {
       const a = () => validateConfig(cfg as SessionConfig);
