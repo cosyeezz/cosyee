@@ -29,6 +29,9 @@ paths:
   - server/src/browser/vm/network.ts
   - server/src/browser/vm/entry.ts
   - server/src/accounts/isolated.ts
+  - server/scripts/picker-try.ts
+  - server/scripts/searchTiming.ts
+  - server/scripts/searchTiming.test.ts
   - server/src/vm/install.ts
   - engine-host/
   - server/src/engine/host/processPlacement.ts
@@ -42,6 +45,8 @@ paths:
 ---
 
 ## 概要
+
+- 服务外手工脚本在 `server/scripts/`：`picker-try.ts` 调原生选择框，`searchTiming.ts` 由调用方注入 runner 对比宿主与虚拟机的 Git、rg 耗时。`searchTiming.test.ts` 只用假 runner；三者不在服务端 tsconfig 覆盖范围。
 
 - WSL2 首次安装只在 `createVmHost().ensure()` 时触发。`assets.ts` 通过宿主全局代理调度器下载固定版本，校验后发布到 `<disk>/<sha256>/asset`；`image.ts` 用 Node 流式替换固定 Ubuntu 镜像里的 WSL 配置，不需要宿主 Python。重试先核对注册表位置和 engine-owner，不自动删除残留磁盘。旧发行版单独检查并补装 mihomo，不重装系统。独立与桌面包都带两个 worker、engine-host 客体文件和可用的 `secure-pipe.node`，打包缺少 `secure-pipe.node` 直接失败（`server/scripts/bundle.mjs`、`desktop/scripts/build.mjs`）。
 - `shared/src/engine/contract.ts` 与 `server/src/engine/contract.ts` 是 engine-v2 第一/二/三层契约；第 1 步只增可选字段和方法，不改既有调用形状。`REQUIRED_CAPS` 必须声明，暂不支持可用 `disabledReason` 标注并由接口测试跳过。
