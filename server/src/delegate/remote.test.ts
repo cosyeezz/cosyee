@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
 import { CollabDb } from '../collab/db.js';
+import { CollabPeers } from '../collab/peers.js';
 import { CollabExecutor, type PeerSessionManager } from '../collab/executor.js';
 import { MAIL_OLD_VERSION_ERROR, Mailbox, type MailEnvelope, type MailboxPeers } from '../collab/mailbox.js';
 import type { Json } from '../transcript.js';
@@ -18,7 +19,7 @@ interface TwoNodeHarness {
   mbB: Mailbox;
   backendA: RemoteBackend;
   executorB: CollabExecutor;
-  peersA: MailboxPeers & { setOnline(online: boolean): void; triggerOnline(): void };
+  peersA: MailboxPeers & { selfPeer(): CollabPeer; setOnline(online: boolean): void; triggerOnline(): void };
   bStarted: PeerTurnStartParams[];
   bCancelled: { sessionId: string; msgId: string }[];
   emitB: (sessionId: string, ev: PeerTurnEvent) => void;
@@ -47,6 +48,7 @@ function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?
   const onlineListenersA = new Set<(p: CollabPeer) => void>();
   const peersA: TwoNodeHarness['peersA'] = {
     selfName: () => 'win-desk',
+    selfPeer: () => ({ name: 'win-desk', agent: 'win-desk', url: aUrl, online: true }),
     resolve: (name) =>
       name.toLowerCase() === 'mac-mini'
         ? { name: 'mac-mini', agent: 'mac-mini', url: bUrl, online: bOnline }
@@ -529,6 +531,89 @@ describe('RemoteBackend (mailbox)', () => {
 
     const res = await runP;
     expect(res.response).toBe('断网后依然通过信箱拿到结果');
+  });
+
+  it.each(['task.status', 'task.result'] as const)('%s 带不认识的状态时忽略并确认，不反复重试', async type => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+    h.dbA.insertTask({ task_id: 'task', role: 'out', peer: 'mac-mini', session_id: null, origin: null, state: 'sent', created_at: 1, updated_at: 1 });
+    h.dbA.upsertTurn({ task_id: 'task', turn: 1, state: 'sent', updated_at: 1 });
+    const task = h.dbA.getTask('task');
+    h.mbA.receive({ id: 'odd', from: 'mac-mini', taskId: 'task', turn: 1, type, createdAt: 1,
+      payload: { state: 'later', status: 'later', sessionId: 'sid', msgId: 'msg' } });
+    await h.mbA.drainDispatch();
+    expect(h.dbA.getMailIn('odd')).toMatchObject({ processed_at: expect.any(Number), error: null });
+    expect(h.dbA.getTask('task')).toEqual(task);
+    expect(h.dbA.getTurn('task', 1)?.state).toBe('sent');
+  });
+
+  it.each(['task.status', 'task.result'] as const)('%s 拒绝非目标机器的回执', async type => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      h.dbA.insertTask({ task_id: 'task', role: 'out', peer: 'mac-mini', session_id: null, origin: null, state: 'sent', created_at: 1, updated_at: 1 });
+      h.dbA.upsertTurn({ task_id: 'task', turn: 1, state: 'sent', updated_at: 1 });
+      const task = h.dbA.getTask('task');
+      const turn = h.dbA.getTurn('task', 1);
+      h.mbA.receive({ id: 'wrong', from: 'other', taskId: 'task', turn: 1, type, createdAt: 1,
+        payload: { state: 'running', status: 'done', sessionId: 'sid', msgId: 'msg', origin: { machine: 'mac-mini' } } });
+      await h.mbA.drainDispatch();
+      expect(h.dbA.getTask('task')).toEqual(task);
+      expect(h.dbA.getTurn('task', 1)).toEqual(turn);
+      expect(warn.mock.calls).toEqual([['[collab] 任务来源不符', JSON.stringify(['task', 'mac-mini', 'other'])]]);
+    } finally { warn.mockRestore(); }
+  });
+
+  it.each(['task.status', 'task.result'] as const)('%s 不接受与离线目标同名的代理回执', async type => {
+    const peers = new CollabPeers({ env: { COSYEE_COLLAB_PEERS: 'foo=http://100.64.0.1' },
+      hostname: () => 'local', localAgentNames: () => ['foo'], overview: async () => { throw new Error(); },
+      fetch: async () => new Response('', { status: 404 }) });
+    await peers.refresh();
+    expect(peers.resolve('remote-foo')?.name).toBe('foo');
+    const db = new CollabDb(':memory:');
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const mailbox = new Mailbox({ db, peers, fetch });
+    const backend = new RemoteBackend({ db, peers, mailbox, fetchImpl: fetch });
+    const ctl = new AbortController();
+    const run = backend.run({ cwd: '/a/work', prompt: '任务', taskId: 'task', routeAccountId: ' REMOTE-FOO ', signal: ctl.signal });
+    try {
+      expect(db.getTask('task')?.peer).toBe('remote-foo');
+      mailbox.receive({ id: 'wrong', from: 'foo', taskId: 'task', turn: 1, type, createdAt: 1,
+        payload: { state: 'running', status: 'done', sessionId: 'sid', msgId: 'msg' } });
+      await mailbox.drainDispatch();
+      expect(db.getMailIn('wrong')?.processed_at).toBeTypeOf('number');
+      expect(db.getTask('task')).toMatchObject({ state: 'sent', session_id: null });
+      expect(db.getTurn('task', 1)).toMatchObject({ state: 'sent', msg_id: null });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      ctl.abort(); await run.catch(() => {});
+      backend.dispose(); mailbox.stop(); db.close();
+    }
+  });
+
+  it('恢复已有 sessionId 和 msgId 的任务，进度订阅拒绝同名代理', async () => {
+    const peers = new CollabPeers({ env: { COSYEE_COLLAB_PEERS: 'foo=http://100.64.0.1' },
+      hostname: () => 'local', localAgentNames: () => ['foo'], overview: async () => { throw new Error(); },
+      fetch: async () => new Response('', { status: 404 }) });
+    await peers.refresh();
+    expect(peers.resolve('remote-foo')?.name).toBe('foo');
+    const resolve = vi.spyOn(peers, 'resolve');
+    const db = new CollabDb(':memory:');
+    const mailbox = new Mailbox({ db, peers, fetch: vi.fn() });
+    const sockets = vi.fn(function () { throw new Error('不实际连接'); });
+    const backend = new RemoteBackend({ db, mailbox, peers, WebSocketImpl: sockets as unknown as typeof WebSocket });
+    db.insertTask({ task_id: 'task', role: 'out', peer: 'remote-foo', session_id: 'sid', origin: null, state: 'running', created_at: 1, updated_at: 1 });
+    db.upsertTurn({ task_id: 'task', turn: 1, msg_id: 'msg', state: 'running', updated_at: 1 });
+    const ctl = new AbortController();
+    const run = backend.run({ cwd: '/a/work', prompt: '', taskId: 'task', attach: true, signal: ctl.signal });
+    try {
+      expect(resolve).toHaveBeenCalledWith('remote-foo');
+      expect(sockets).not.toHaveBeenCalled();
+    } finally {
+      ctl.abort(); await run.catch(() => {});
+      backend.dispose(); mailbox.stop(); db.close();
+    }
   });
 
   it('enforces monotonic task.status and ignores duplicate task.result', async () => {
