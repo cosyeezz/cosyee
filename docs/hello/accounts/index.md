@@ -1,6 +1,6 @@
 - 换号绑定 → session-switch.md
 - 引擎/强度/Pi 管理模型与强刷门禁 → engine.md
-- 额度压缩/单账号 usage 查询/Codex 分位置采集与停机保留/DeepSeek 分位置去重与默认选择 → quota.md
+- 额度压缩/单账号 usage 查询/Codex 分位置采集与停机保留/DeepSeek 分位置去重、默认选择、客体余额与测试连接 → quota.md
 - 交接/纪要复制与回退/安全点/到点 → handoff.md
 - MCP → mcp-sync.md
 - 授权、kiro.rs 手动安装和启停 → account-menu.md

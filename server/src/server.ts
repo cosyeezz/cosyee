@@ -2164,6 +2164,8 @@ async function assembleServer(
     hostBlocked: hostBlocked('dsh'),
     loginBlocked: loginBlocked('dsh'),
     vmLogin: { start: (id, signal) => dual.local.vmLogin.start('dsh', id, signal) },
+    vmRunning: () => owned?.vmLifecycle.status().state === 'running',
+    withVmFetch: (accountId, read) => dual.local.registry.placement.withVmFetch({ machine: 'local', type: 'dsh', accountId }, read),
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
     stopAccount: (id, force) => dualStop('dsh', id, force),
@@ -2171,7 +2173,7 @@ async function assembleServer(
       dual.opened?.reset('dsh', id);
     },
     runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'dsh', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      type: 'dsh', id: o.account.id, startVm: o.startVm, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
       pickModel: list => {
         const def = list.find(m => m.isDefault)?.id;
         return pickDshTestModel({
