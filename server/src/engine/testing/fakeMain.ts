@@ -3,7 +3,7 @@ import { AUTO_CONTINUE_TEXT, type CompressionProgress, type PendingPrompt, type 
 import type { DrainReason, RunnerStopInfo, TurnEndInfo } from '../../claude/runnerTypes.js';
 import type { InflightPhase } from '../../state.js';
 import type { ApplicationContext, DualApplication } from '../host/application.js';
-import type { StagedSend, V2MainEngine } from '../host/mainEngine.js';
+import type { V2MainEngine } from '../host/mainEngine.js';
 import { mainCaps, type MainEngine } from '../types.js';
 import { testDual } from './testDual.js';
 
@@ -80,7 +80,6 @@ export class FakeMain implements V2MainEngine {
     this.sends.push({ text, config, id, mode, origin, source, auto });
     if (this.status !== 'idle' || this.holdingForRestart || this.draining) {
       this.queue.push({ id, text, mode: mode === 'next' ? 'next' : 'later', at: Date.now(), ...(this.holdingForRestart ? { held: 'restart' as const } : {}) });
-      this.hooks.onQueue?.(this.queueItems());
       return;
     }
     this.begin(id, text, source);
@@ -158,7 +157,6 @@ export class FakeMain implements V2MainEngine {
     if (!item) return { ok: false };
     this.queue = this.queue.filter(other => other !== item);
     this.context.onDelivery(id);
-    this.hooks.onQueue?.(this.queueItems());
     return { ok: true, text: item.text };
   }
 
@@ -193,7 +191,6 @@ export class FakeMain implements V2MainEngine {
   private hold(enabled: boolean) {
     if (!this.queue.length) return;
     this.queue = this.queue.map(({ held: _held, ...item }) => enabled ? { ...item, held: 'restart' as const } : item);
-    this.hooks.onQueue?.(this.queueItems());
   }
   async resumeQueue(allowed: () => boolean) { this.calls.push('resumeQueue'); if (allowed()) this.next(); }
   /** 空闲时放行下一条排队消息 */
@@ -201,10 +198,8 @@ export class FakeMain implements V2MainEngine {
     const item = this.queue.find(item => !item.held);
     if (!item || this.status !== 'idle' || !this.alive) return;
     this.queue = this.queue.filter(other => other !== item);
-    this.hooks.onQueue?.(this.queueItems());
     this.begin(item.id, item.text);
   }
-  resumeStaged(send: StagedSend) { this.calls.push('resumeStaged'); this.send(...send.args); }
   async resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {
     this.calls.push('resumeInterrupted:' + turnId);
     if (allowed()) this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);

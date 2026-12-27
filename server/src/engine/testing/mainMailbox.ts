@@ -10,8 +10,7 @@ export function registerTestMailbox(dual: DualApplication, stateDir: string,
   const manager = 'init' in owner ? undefined : owner;
   const queue = (id: string) => {
     const items = dual.local.mailbox.queue(id);
-    if ('init' in owner) owner.init.hooks.onQueue?.(items);
-    else owner['emit'](id, { t: 'queue', sessionId: id, items, compression: owner['compression'].snapshot(id) });
+    if (!('init' in owner)) owner['emit'](id, { t: 'queue', sessionId: id, items, compression: owner['compression'].snapshot(id) });
     return items;
   };
   const host: MainMailboxHost = {

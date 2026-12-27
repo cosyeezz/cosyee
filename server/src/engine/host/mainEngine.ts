@@ -16,6 +16,7 @@ import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.j
 import { SessionCards } from '../consumers/cards.js';
 import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
 import { Session } from '../runtime/session.js';
+import { configOrder } from '../../session/mailbox.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
 import { isAcpEngine, mainCaps, type MainEngine } from '../types.js';
@@ -36,13 +37,6 @@ function signal() {
   const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
-export interface StagedSend {
-  cwd: string;
-  engine: V2MainOptions['engine'];
-  accountId: string;
-  isNew: boolean;
-  args: Parameters<MainEngine['send']>;
-}
 export interface StartInputs {
   /** 停用的工具，已去重排序 */
   deny: string[];
@@ -52,7 +46,6 @@ export interface StartInputs {
   prompt: string;
 }
 export interface V2MainOptions {
-  stage?(id: string, send: StagedSend): boolean;
   engine: MainEngineId;
   init: RunnerInit;
   accountId: string;
@@ -84,7 +77,6 @@ export interface V2MainEngine extends MainEngine {
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;
   resumeQueue(allowed: () => boolean): Promise<void>;
-  resumeStaged(send: StagedSend): void;
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean): Promise<void>;
   /** 换号或重启前强行停下，回合留着以后续跑 */
   suspendTurn(): void;
@@ -162,7 +154,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let applied: SessionConfig | undefined;
   let settingsRevision = -1;
   let desiredSeq = 0;
-  let settingsAt = -Infinity;
+  let settingsOrder = 0;
   let pendingConfig: number | undefined;
   let ultraWarning: string | undefined;
   function warnUltra(message: string) {
@@ -518,7 +510,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           return msg?.type !== 'cosyee_user' || msg.source !== 'system';
         });
         syncCards();
-        hooks.onQueue?.(queue());
         if (event.data.truncated) report('回放', fault('CONFLICT', '回合过长，请刷新历史'));
         break;
       case 'message': evolveMonitor.onEvent(event); frame(event.data); if ((event.data as Json | null)?.type !== 'stream_event') { stopAtBoundary(); suspendAtBoundary(event.data); } return;
@@ -553,7 +544,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (state.queue.some(q => !prior.queue.some(p => p.messageId === q.messageId))) streak.reset();
         // 带回纪要的那条已投递或已撤走；没投成的让下一条接着带。
         if (prior.queue.some(q => q.messageId === carrier) && !state.queue.some(q => q.messageId === carrier)) carrier = undefined;
-        hooks.onQueue?.(queue());
         break;
       case 'settings': case 'phase': case 'status': break;
       case 'background': case 'context': case 'compaction': break;
@@ -966,7 +956,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           return { status: 'busy' as const };
         }
         // 排队期间用户显式更新过的设置优先；等待配置时的新设置由后续串行命令应用。
-        if (next && item.at > settingsAt && seq === desiredSeq) config = { ...next };
+        if (next && seq === desiredSeq && (!settingsOrder || configOrder.after(item, settingsOrder))) config = { ...next };
         await apply(s, config, seq);
         if (!valid()) return { status: 'busy' as const };
         return target.prepareDelivery(item, urgent, 'main');
@@ -998,18 +988,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       });
     },
     shutdown, kill: shutdown, killSync: shutdown, whenClosed: () => closed.promise,
-    // 返回即已落库，驱动接管输入时同事务移除暂存。压缩指令不是消息，不存。
-    send(...[text, next, id = randomUUID(), ...rest]) {
+    send(...args) {
       if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
-      const args: StagedSend['args'] = [text, next, id, ...rest];
-      if (!/^\/compact(?:\s|$)/.test(text) && options.stage?.(id, { cwd, engine, accountId, isNew: !!init.isNew, args }) === false) return;
       void submit(...args).catch(() => {});
     },
-    resumeStaged(send) {
-      if (send.accountId !== accountId || send.cwd !== cwd || send.engine !== engine) throw fault('CONFLICT', '待发消息绑定已变更');
-      void submit(...send.args).catch(() => {});
-    },
-    // 调用方自己留着通知，受理后才删，不必再暂存一份。
     inject: (text, cfg, messageId) => submit(text, cfg, messageId, 'next', undefined, 'system'),
     pushExternal(e) { if (!closing) frame(e); },
     interrupt(accepted) {
@@ -1188,7 +1170,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     markInputsChanged: checkInputs,
     get configPending() { return pendingConfig !== undefined; },
     setConfig(next) {
-      settingsAt = Date.now();
+      settingsOrder = configOrder.next();
       config = { ...next };
       const seq = pendingConfig = ++desiredSeq;
       const done = () => { if (pendingConfig === seq) pendingConfig = undefined; };

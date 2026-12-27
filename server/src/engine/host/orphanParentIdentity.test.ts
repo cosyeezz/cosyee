@@ -129,7 +129,6 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string, data
   if (!database) cleanups.push(() => reg.dispose());
   const manager = {
     deliverScheduledTurn: vi.fn(),
-    scheduledTurnHeld: vi.fn(() => false),
     cancelScheduledMessage: vi.fn(async () => {}),
     onTurnEnd: vi.fn(() => () => {}),
   } as unknown as LegacySessionDeps['manager'];
@@ -446,7 +445,6 @@ rl.on('line', line => {
       peek: () => undefined,
       manager: {
         deliverScheduledTurn: vi.fn(),
-        scheduledTurnHeld: vi.fn(() => false),
         cancelScheduledMessage: vi.fn(async () => {}),
         onTurnEnd: vi.fn(() => () => {}),
       } as unknown as LegacySessionDeps['manager'],

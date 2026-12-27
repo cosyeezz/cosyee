@@ -102,6 +102,27 @@ it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑
   expect(again.asked()).toEqual([]);
 });
 
+it.each(['设置先', '受理先'] as const)('同毫秒两次改配置与信箱受理并发，按调用次序准备：%s', async order => {
+  const { main, f, sessionId } = await open();
+  const { mailbox, store } = f.registry;
+  mailbox.applyHoldSync(sessionId, 'restart');
+  const arrival = () => mailbox.accept({ sessionId, messageId: 'msg', text: '原文', mode: 'later', config });
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  let accepted;
+  try {
+    main.setConfig(config);
+    if (order === '受理先') accepted = arrival();
+    main.setConfig({ ...config, model: 'two' });
+    if (order === '设置先') accepted = arrival();
+  } finally { clock.mockRestore(); }
+  await accepted;
+  const item = store.inputState(sessionId, 'msg').item!;
+  await main.prepareMainDelivery(item, config, false, () => true);
+  const expected = order === '设置先' ? 'one' : 'two';
+  expect(main.config.model).toBe(expected);
+  expect((await (await f.registry.session(sessionId)).info()).model).toBe(expected);
+});
+
 type Harness = Awaited<ReturnType<typeof open>>;
 async function sendAndWait(h: Harness, text: string) {
   const count = h.f.requests.length;

@@ -66,7 +66,6 @@ function setup(cancelTimeoutMs?: number) {
       engine.accept(p.runId);
       return { state: 'sent', accountId: 'acc', release: () => released.push(p.runId) };
     }),
-    scheduledTurnHeld: vi.fn((_s: string, _id: string) => false),
     cancelScheduledMessage: vi.fn(async () => {}),
     onTurnEnd: vi.fn((_s: string, cb: () => void) => { listeners.add(cb); return () => listeners.delete(cb); }),
   };
@@ -471,15 +470,14 @@ it('Claude：会话拒收时删掉标记，之后可以重新投递', async () =
   await expect(pending).resolves.toMatchObject({ state: 'done', text: '好' });
 });
 
-it('Claude：消息还暂扣在宿主手里时不重投，等它结束', async () => {
+it('Claude：消息还暂扣在信箱时不重投，等它结束', async () => {
   const t = setup();
-  t.manager.scheduledTurnHeld.mockReturnValue(true);
+  t.store.enqueue('s', { messageId: 'run-1', at: 1, mode: 'queue', state: 'held', heldReason: 'restart',
+    content: [{ type: 'text', text: 'run-1' }], meta: { holdReasons: ['restart'] } });
   const pending = t.port.run(t.request());
   await new Promise(r => setTimeout(r, 30));
   expect(t.manager.deliverScheduledTurn).not.toHaveBeenCalled();
   expect(t.accepted).toEqual([undefined]);
-  t.manager.scheduledTurnHeld.mockReturnValue(false);
-  t.engine.accept('run-1');
   t.engine.end(t.engine.start('run-1'), 'ok', '好');
   await expect(pending).resolves.toMatchObject({ state: 'done' });
 });

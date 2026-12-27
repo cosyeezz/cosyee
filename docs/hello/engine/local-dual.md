@@ -47,11 +47,12 @@ paths:
 - 宿主工具统一走 appTools.ts，不再保留单独的工具路由与技能处理器。Claude 用原生技能、提问及计划；Codex、Pi、Agy 按各自目录注入，Agy 提问仍由原生处理。无人值守时不下发提问、意图或计划工具。Claude 子代理调用主会话专用工具时，SDK 门禁先拒绝，外部仅收到脱敏错误。
 - Claude 适配器（`engine/adapters/claude/session.ts`）计划模式与提问对齐旧引擎：EnterPlanMode 与 `system/status.permissionMode` 同步 `planMode` 并向主代理 PostToolUse 附 `HANDOFF_BLOCK`（忽略子代理、缺字段、重复值和 `set_permission_mode` 回显）；计划模式首条用户消息附 `appendHandoff`，压缩后 `SessionStart` 补回 `HANDOFF_BLOCK` 并与 `compactContext` 并存；ExitPlanMode 修改意见带未批准前缀及 `@"路径"` 的 Read 指引，批准切 auto 后注入一次 `PLAN_APPROVED_NOTE`；AskUserQuestion 经 `sanitizeQuestions` 清洗，空结果直接 allow 不弹空卡，跳过默认英文文案。
 - 计划与提问卡片回复统一由 `engine/shared/planReply.ts` 格式化（复用 `promptStore.sanitizeQuestions` 与 `claude/notices.ts` 的 `PLAN_APPROVED_NOTE`）：Codex/Agy 桥（`adapters/codex/common/resources.ts`）、ACP 桥（`adapters/acp/resources.ts`，覆盖 Pi、CodeBuddy、DSH、Kiro CLI）与过时卡续跑（`runtime/session.ts`）共用同一英文前缀、`@"path"` Read 引导、空反馈兜底、跳过文案及批准提示（模型仅收到一次）；提问卡片弹出前清洗，清洗后为空不弹空卡（工具调用返回错误，`ask` 返回 `skip`，`elicit` 返回 `decline`）。
+- 主会话不再写发送暂存意图，队列快照由信箱宿主发布。`session/mailbox.ts` 在受理带配置的原件时记录进程标识和递增序号，`mainEngine.ts` 的显式设置共用此序号，同毫秒也按调用顺序比较；上次进程的原件不覆盖本次显式设置。正文在 `renderInput` 加工，开轮确认才消费提示。定时任务探测按消息编号查原件、回执和回合，不再查宿主暂存。
 - mainEngine.ts 按请求编号合并旧问题、计划卡与引擎请求。旧卡恢复为 stale，答复转为固定消息编号的续跑消息；意图与压缩选择不写入旧卡文件。重启和双击回归见 mainCompaction.test.ts。
 - appTools.ts 调用时复核会话、账号、目录、曝光范围和实时禁用。appResources.ts 读取提示词、技能和工具定义。ApplicationPlugins 在服务启动时准备内置文件，仅在同一同步渲染中复用已成功的资源扫描。使用时检查浏览器文档。资源、程序路径变更或部分失败后重新渲染。账号和权限每次单独判定。
 
 ## 踩坑
-- 本机压缩、交接、重试和中断恢复通过信箱的 `deliverSystemHead` 投递。准备前后核对授权与绑定，系统头只记在回执旁表，不写 `inputs`；中断恢复和当时可投递的整队共用一次预留。自动唤醒、选队首、中断批次和写锁复核都排除绑定冲突保留的原件；它们仍然可见，只能回原绑定主动重发。普通消息即使来源是 `system`，也不能越过暂扣。没有尾批次的重试系统头不改变队列，开轮时不发布空队列事件。
+- 本机压缩、交接、重试和中断恢复通过信箱的 `deliverSystemHead` 投递。准备前后核对授权与绑定，系统头只记在回执旁表，不写 `inputs`；中断恢复和当时可投递的整队共用一次预留。会话自动准备、中断批次和写锁复核都排除绑定冲突保留的原件；它们仍然可见，只能回原绑定主动重发。普通消息即使来源是 `system`，也不能越过暂扣。没有尾批次的重试系统头不改变队列，开轮时不发布空队列事件。
 - 运行层开轮事务已经确认回执时，信箱用 `settledBy` 同时核对投递编号和原始队列已出队，不再重复确认。仅有 confirmed 状态不够。驱动已接收但开轮尚未确认时，同进程其他连接也将该项视作投递中，不能提前处置；失去驱动且仍未确认才转为结果不明。
 - `DeliveryLane.wakeHead` 是必填的唤醒入口。旧文件只有纯 restart 暂扣才自动恢复，混有 pending 时等显式恢复或新消息，不能把后面的 restart 拆出来先送。
 - `DualApplication` 的主会话信箱初始关闸。`connectMailbox` 只登记创建、业务绑定复核和队列变化、清空、延迟、结果不明四个事件；`startup` 才放行。冷准备先等代理和旧实例，再按已有绑定或首条 `opening` 走原宿主注册流程，应用消息配置。准备不占消息，投递只交给同一会话实例和绑定代次，使用原预留。裸引擎不通过主会话创建入口。换号唤醒不能代替裸引擎对冷批次的显式恢复授权。取消主会话的重启暂扣时，若仍在重启排空，须等排空结束才解扣。

@@ -14,6 +14,16 @@ const itemOnly = (reason: HoldReason) => reason === 'binding' || reason === 'imp
 const HOLD_SET = new Set<string>(HOLD_ORDER);
 const VALID_MODES = new Set<QueueMode>(['next', 'later']);
 
+// 消息受理和显式配置可能在同一毫秒交错。重启前的条目一定早于本进程的显式设置。
+const boot = randomUUID();
+let order = 0;
+export const configOrder = {
+  next: () => ++order,
+  after(item: EngineQueueItem, setting: number) {
+    return item.meta?.configBoot === boot && typeof item.meta.configOrder === 'number' && item.meta.configOrder > setting;
+  },
+};
+
 export type DeliveryReservation =
   | { kind: 'prompt' }
   | { kind: 'steer'; steerOwner: string; steerTurnId: string };
@@ -799,7 +809,11 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const mode: QueueMode = VALID_MODES.has(m.mode) ? m.mode : 'later';
 
     const meta: Record<string, unknown> = {};
-    if (m.config !== undefined) meta.config = m.config;
+    if (m.config !== undefined) {
+      meta.config = m.config;
+      meta.configBoot = boot;
+      meta.configOrder = configOrder.next();
+    }
     if (m.origin !== undefined) meta.origin = m.origin;
     if (m.auto === true) meta.auto = true;
     if (m.machine !== undefined) meta.machine = m.machine;

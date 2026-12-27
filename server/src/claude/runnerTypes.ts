@@ -9,7 +9,6 @@ import {
   type PendingPrompt,
   type PermissionMode,
   type PromptCountdownSettings,
-  type QueueItem,
   type RunStatus,
   type SessionConfig,
   type StopKind,
@@ -73,8 +72,6 @@ export interface RunnerHooks {
   onStopped?(info: RunnerStopInfo): void;
   /** 本轮以成功 result 正常收尾（用于清除之前的错误停止记录） */
   onTurnOk?(): void;
-  /** 排队消息列表变了（完整快照）：新排入、开始执行、被撤回、进程退出 */
-  onQueue?(items: QueueItem[]): void;
   /** 待用户回应的请求（AskUserQuestion / ExitPlanMode / EnterPlanMode / confirm_intent）变了（完整快照） */
   onPrompts?(items: PendingPrompt[]): void;
   /** 会话纪要列表变了（完整快照） */
