@@ -10,7 +10,7 @@ import {
 } from '../contract.js';
 import { accountKey, asFault } from './common.js';
 import { egressFault, setupFault } from './ready.js';
-import { connectSandbox, type SandboxClient, type SandboxOptions } from './sandbox.js';
+import { connectSandbox, skillPort, type SandboxClient, type SandboxOptions } from './sandbox.js';
 import { forwardFetch, forwardSpawn } from './forward.js';
 import { RuntimeGate } from './gate.js';
 import { trackStartSpawn } from './startAttempt.js';
@@ -170,11 +170,11 @@ export class RuntimePlacement implements Placement {
           key,
           namespaceId: target.namespaceId,
           type: ref.type,
-          site,
+          site, skillPort: skillPort(sandbox.skillApi?.()),
           ...(o?.startVm === false ? { startVm: false } : {}),
         });
         this.check(ref, target);
-        const client = await (sandbox.connect ?? connectSandbox)(handle.link, this.services(ref), ref, install, sandbox.vmUse);
+        const client = await (sandbox.connect ?? connectSandbox)(handle.link, this.services(ref), ref, install, sandbox.vmUse, handle.grantSkillPort);
         const { driver } = client;
         return { account, driver, handle, client, paths: sandbox.paths, dispose: async () => {
           try {

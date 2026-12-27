@@ -193,12 +193,29 @@ export function bridgeFactory(vm: VmHost, script: string, id: string) {
   return { nextBridge, close() { closed = true; for (const io of live) io.destroy(); } };
 }
 
-export function loopback(link: Link, ports: number[]) {
-  const sockets = new Set<Duplex>();
+export function loopback(link: Link, ports: number[], skillPort?: number,
+  dial: (port: number) => Duplex & { setTimeout(ms: number, cb: () => void): void } =
+    port => tcp({ host: '127.0.0.1', port, allowHalfOpen: true })) {
+  const sockets = new Map<Duplex, number>();
+  let grants = 0;
+  function grant(port: number) {
+    if (port !== skillPort) throw fault('UNSUPPORTED', '技能接口端口与沙箱不符');
+    grants++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--grants !== 0) return;
+      for (const [socket, target] of sockets) if (target === skillPort) socket.destroy();
+      if (link.state !== 'closed') void link.call('vm.skillListener', false).catch(() => {});
+    };
+  }
   const off = link.onStream('vm.loopback', (stream, port) => {
-    if (typeof port !== 'number' || !ports.includes(port) || sockets.size >= 64) { stream.destroy(); return; }
-    const socket = tcp({ host: '127.0.0.1', port, allowHalfOpen: true });
-    sockets.add(socket);
+    if (typeof port !== 'number' || (port === skillPort ? !grants : !ports.includes(port)) || sockets.size >= 64) {
+      stream.destroy(); return;
+    }
+    const socket = dial(port);
+    sockets.set(socket, port);
     socket.setTimeout(300_000, () => socket.destroy());
     socket.on('error', () => socket.destroy());
     stream.on('error', () => socket.destroy());
@@ -206,12 +223,14 @@ export function loopback(link: Link, ports: number[]) {
     socket.once('close', () => { sockets.delete(socket); stream.destroy(); });
     stream.pipe(socket).pipe(stream);
   });
-  return () => { off(); sockets.forEach(socket => socket.destroy()); };
+  return Object.assign(() => { off(); for (const socket of sockets.keys()) socket.destroy(); }, { grant });
 }
 
 async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, forget: () => void): Promise<SandboxHandle> {
   const { vm, vmUse, network } = o;
   const ports = [...new Set(spec.site.loopback ?? [])];
+  // nft 按沙箱 uid 在启动时预留；实际宿主连接只在技能授权存续期间允许。
+  if (spec.skillPort !== undefined && !ports.includes(spec.skillPort)) ports.push(spec.skillPort);
   if (spec.site.mounts.length > 256 || ports.length > 64) throw invalid();
   if (ports.some(p => !Number.isInteger(p) || p <= 0 || p > 65535)) throw fault('INVALID_ARGUMENT', '回环端口无效');
   const id = randomUUID();
@@ -257,7 +276,7 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     const uid = 1000 + slot;
     const start = {
       machine: o.machine, type: spec.type, cli: { command: cli.command, version: cli.version },
-      ports, env: spec.site.env, unset: spec.site.unset, accelerate: !!o.isolate,
+      ports, skillPort: spec.skillPort, env: spec.site.env, unset: spec.site.unset, accelerate: !!o.isolate,
       uid, gid: uid, loopbackAddress: `127.0.0.${slot + 1}`,
     };
     const input = JSON.stringify({ netns: net, mounts, cliRoot: cli.root, start }) + '\n';
@@ -268,6 +287,7 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     const projects = new Map<string, IsolatedProject>();
     const cleanup: (() => void)[] = [];
     let link: Link | undefined;
+    let grantSkillPort: SandboxHandle['grantSkillPort'];
     let closing: Promise<void> | undefined;
     let tail = Promise.resolve();
 
@@ -298,7 +318,9 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
           const bridges = bridgeFactory(vm, host + '/sandbox.py', id);
           cleanup.push(bridges.close);
           link = o.connect(bridges.nextBridge);
-          cleanup.push(loopback(link, ports), serveRead(link, projects));
+          const bridge = loopback(link, ports, spec.skillPort);
+          grantSkillPort = bridge.grant;
+          cleanup.push(bridge, serveRead(link, projects));
           cleanup.push(link.on('vm.ready', () => { clearTimeout(timer); ok(); }));
           cleanup.push(link.onState(state => {
             if (state === 'closed') { fail(unavailable()); void close().catch(() => {}); }
@@ -313,7 +335,7 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     await ready;
     if (!link || closing) throw unavailable();
     const handle: SandboxHandle = {
-      link, close,
+      link, close, grantSkillPort,
       mount(batch) {
         const result = tail.then(async () => {
           if (closing) throw fault('SESSION_CLOSED', '沙箱已关闭');
@@ -482,7 +504,7 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost & { cliM
     cliManager,
     async open(spec) {
       const key = JSON.stringify([spec.namespaceId, spec.key]);
-      const identity = JSON.stringify([spec.type, spec.site]);
+      const identity = JSON.stringify([spec.type, spec.site, spec.skillPort]);
       const prior = live.get(key);
       if (prior) {
         if (identity !== prior.identity) throw fault('CONFLICT', '账号挂载已变化，请先关闭旧沙箱');

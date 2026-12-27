@@ -769,6 +769,8 @@ export interface SandboxHost {
     namespaceId: string;
     type: EngineType;
     site: AccountSite;
+    /** 仅预留沙箱回环规则；宿主转发还须逐会话授权。 */
+    skillPort?: number;
     /** 仅用于只读查询时传 false，内层占位不拉起虚拟机也不重置空闲计时 */
     startVm?: boolean;
   }): Promise<SandboxHandle>;
@@ -785,6 +787,7 @@ export interface SandboxHost {
 
 export interface SandboxHandle {
   readonly link: Link;
+  grantSkillPort?(port: number): () => void;
   mount(mounts: SandboxMount[]): Promise<void>;
   /** 结束沙箱内全部进程 */
   close(): Promise<void>;

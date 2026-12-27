@@ -183,6 +183,23 @@ describe('账号放置', () => {
     expect(f.registry.gate.holders(ref)).toEqual([]);
   });
 
+  it('未预热的虚拟机会话清单也按客体解析，文件和图片映射而正文不改写', async () => {
+    const f = setup();
+    const engine = await f.registry.get(ref.type);
+    const s = await engine.open({ cwd });
+    const mcp = vi.fn(async () => []);
+    Object.assign(f.registry.resources, { liveInventoryOnly: true, mcp });
+    await engine.mcp({ sessionId: s.sessionId });
+    expect(mcp).toHaveBeenCalledWith(expect.objectContaining({ paths }), null);
+    const file = join(cwd, 'file'), image = join(cwd, 'image.png');
+    await s.send({ messageId: 'mixed', content: [
+      { type: 'file', path: file }, { type: 'image', path: image }, { type: 'text', text: image },
+    ] });
+    expect(f.lastRequest()?.messages[0].content).toEqual([
+      { type: 'file', path: paths.toGuest(file) }, { type: 'image', path: paths.toGuest(image) }, { type: 'text', text: image },
+    ]);
+  });
+
   it('资源已声明只读挂载项目目录时，不再追加可写挂载', async () => {
     const f = setup();
     const readonly = { host: cwd, guest: paths.toGuest(cwd), mode: 'ro' as const };

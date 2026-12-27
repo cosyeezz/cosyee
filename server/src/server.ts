@@ -837,6 +837,7 @@ async function assembleServer(
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
   // 监听 0.0.0.0 或 tailscale 时 127.0.0.1 可达且通过 hostAllowed；监听指定非回环 IPv4 时用该 IP
   const agentApiHost = bindHost === '0.0.0.0' || bindHost === TAILSCALE_MODE ? '127.0.0.1' : bindHost;
+  if (placement.routing.sandbox) placement.routing.sandbox.skillApi = () => `http://${agentApiHost}:${actualPort}`;
   const toolProfiles = new ToolProfiles(store.state, () => store.save());
   const tailnetNodes = new TailnetNodes();
   const rdpStats = new RdpStatsSampler();

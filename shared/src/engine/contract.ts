@@ -248,7 +248,7 @@ export interface EngineSkillInfo {
 }
 
 export type McpServerSpec =
-  | { name: string; transport: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
+  | { name: string; transport: 'stdio'; command: string; cwd?: string; args?: string[]; env?: Record<string, string> }
   | { name: string; transport: 'http' | 'sse'; url: string; headers?: Record<string, string> };
 
 export interface EngineMcpInfo {

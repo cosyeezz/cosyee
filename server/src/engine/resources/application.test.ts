@@ -20,6 +20,10 @@ import {
 import { appResources } from '../host/appResources.js';
 import { createAppTools } from '../host/appTools.js';
 import { GenericDelegateBackend } from '../host/delegateBackend.js';
+import { bindDriver } from '../../../../engine-host/host.js';
+import { memoryLink } from '../../vm/testkit.js';
+import { fakeAdapter } from '../runtime/fake-adapter.js';
+import { createEngineRegistry } from '../runtime/index.js';
 import { accountKey } from '../runtime/common.js';
 import { configure } from '../runtime/operations.js';
 import type { Session as RuntimeSession } from '../runtime/session.js';
@@ -68,6 +72,62 @@ describe('虚拟机里的主会话资源', () => {
     expect(resources.skills).toEqual([expect.objectContaining({ id: 'cosyee:mine', dir: paths.toGuest(dir) })]);
     expect(mounts).toEqual([{ host: dir, guest: paths.toGuest(dir), mode: 'ro' }]);
     expect(resources.mcp).toEqual([]);
+  });
+
+  it.each(['claude', 'agy', 'kirocli'])('%s 仅交付客体可用的 MCP，拒绝项在清单说明原因', async type => {
+    const dir = path.join(pluginDir, 'skills', 'mine');
+    const script = path.join(dir, 'tool.js');
+    const local = ['localhost.', '127.25.3.4', '[::1]', '[::ffff:127.0.0.1]'];
+    const stdio = (name: string, command = 'node') => ({ name, command, transport: 'stdio' as const });
+    const other = path.join(root, 'project-other', 'bad');
+    const remote = { name: 'remote', transport: 'sse' as const, url: 'https://example.invalid/mcp' };
+    const add = [remote, ...local.map(host => ({ name: host, transport: 'http' as const, url: `http://${host}/mcp` })),
+      ...['exe', 'CMD', 'bat', 'ps1'].map(ext => stdio(ext, 'run.' + ext)), stdio('unc', '\\\\server\\share\\run'),
+      stdio('outside', other), { ...stdio('badArg'), args: [other] }, { ...stdio('badEnv'), env: { FILE: other } },
+      { ...stdio('badCwd'), cwd: other }, stdio('python', 'python'), stdio('npx', 'npx'),
+      { ...stdio('tool', path.join(cwd, 'run')), cwd, args: [script, '--file=' + other], env: { FILE: script } }];
+    const service = createResourceResolver(() => ({ configDir: accountDir, pluginDir, definitions: [], prompt: () => '',
+      policy: { skills: { 'cosyee:mine': 'on' }, mcp: { add } } }));
+    const r = request({ type });
+    const { resources } = await service.resolve(r);
+    expect(resources.mcp).toEqual([remote, stdio('python', 'python'), stdio('npx', 'npx'), {
+      ...stdio('tool', paths.toGuest(path.join(cwd, 'run'))), cwd: paths.toGuest(cwd),
+      args: [paths.toGuest(script), '--file=' + other], env: { FILE: paths.toGuest(script) },
+    }]);
+    const list = await service.mcp!(r);
+    expect(list.filter(s => s.state === 'failed')).toHaveLength(add.length - 4);
+    for (const host of local) expect(list.find(s => s.name === host)?.error).toBe('该 MCP 只在本机可用，虚拟机会话连不上');
+    for (const s of list.filter(s => s.state === 'failed')) expect(s.error).toMatch(/虚拟机/);
+
+    const { a, b } = memoryLink();
+    const f = fakeAdapter();
+    const mount = vi.fn(async () => {});
+    const registry = createEngineRegistry({ machine: 'local', database: ':memory:', resources: service,
+      bindings: { namespaceOf: () => 'direct', info: () => ({ mode: 'direct', placement: 'vm', state: 'ok' }), onChange: () => () => {} },
+      route: { routeOf: () => ({ place: 'vm', via: 'direct' }), onChange: () => () => {} },
+      sandbox: { paths, vmUse: { acquire: async () => ({ release() {} }) },
+        network: { ensure: async () => ({ netns: 'test' }) },
+        host: { open: async () => ({ link: a, mount, close: async () => a.close() }) } },
+    });
+    const guest = await f.adapter.createDriver({ machine: 'local', platform: 'linux', workDir: '/work',
+      host: { api: vi.fn(), call: vi.fn(), callTool: vi.fn() }, log() {}, spawn: vi.fn(), fetch: vi.fn() });
+    const start = vi.spyOn(guest, 'start');
+    const dispose = await bindDriver(b, guest);
+    b.handle('driver.init', async () => {});
+    b.handle('driver.dispose', dispose);
+    registry.register({ ...f.adapter, type,
+      accounts: async () => [{ ref: { machine: 'local', type, accountId: 'a' }, label: 'a', state: 'ready', isDefault: true }],
+      guestInstall: async () => ({ kind: 'npm', package: 'fake', version: '1', bin: 'fake' }),
+    });
+    try {
+      const session = await (await registry.get(type)).open({ cwd });
+      await session.send({ messageId: 'mixed', content: [{ type: 'file', path: script }, { type: 'image', path: path.join(cwd, 'x.png') }] });
+      expect(start.mock.calls[0]?.[0].resources.mcp).toEqual(resources.mcp);
+      expect(start.mock.calls[0]?.[0].resources.skills[0]?.dir).toBe(paths.toGuest(dir));
+      expect(mount).toHaveBeenCalledWith(expect.arrayContaining([{ host: dir, guest: paths.toGuest(dir), mode: 'ro' }]));
+      expect(f.lastRequest()?.messages[0]?.content).toEqual([{ type: 'file', path: paths.toGuest(script) },
+        { type: 'image', path: paths.toGuest(path.join(cwd, 'x.png')) }]);
+    } finally { await registry.dispose(); }
   });
 
   it('本机会话仍读账号自己的目录', async () => {
