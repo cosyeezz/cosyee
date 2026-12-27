@@ -10,6 +10,7 @@ paths:
   - server/src/accounts/account-service.ts
   - server/src/accounts/account-collector.ts
   - server/src/accounts/account-observation.ts
+  - server/src/accounts/sources/
   - server/src/accounts/account-purge.ts
   - server/src/accounts/subagent-accounts.ts
   - server/src/accountSnapshotRoute.ts
@@ -37,7 +38,8 @@ paths:
 首次回填和新增账号根据 `kindOfRecord`、`ACCOUNT_KIND_ENGINE`、`ownsVmDirectory` 判断隔离归属。API 随 Claude，Kiro 共用 Claude 表但目录归 `kirocli`，检查旧节点绑定时两种引用都要看。`familyHasVmDirectory` 只用于防止同族隔离凭据被误当成本机凭据。拓扑由 `AccountSnapshotIndex.topologyAccounts()` 单独投影，目录只在进程内弱关联，不进入账号快照或拓扑响应。
 
 ### 展示和委派
-- `PER_PLACE` 让 Codex、Pi、CodeBuddy、DeepSeek 按位置去重；有虚拟机账号且本机未安装时，本机行不参与默认选择。虚拟机未观测登录状态不等于登出，仍可候选，停用行除外。
+- `sources/index.ts` 按存储族选择来源。各来源负责观测解析、公开行白名单、委派候选和清除依赖；索引仍负责去重、排序和增量更新。旧库给 Claude、Agy、Codex 保留 `default`，只有 Claude、Codex 展示并允许隐藏本机默认，隐式本机配置仅适用于 Claude 引擎。
+- 来源的 `perPlace` 让 Codex、Pi、CodeBuddy、DeepSeek 按位置去重；有虚拟机账号且本机未安装时，本机行不参与默认选择。虚拟机未观测登录状态不等于登出，仍可候选，停用行除外。
 
 每类账号行都必须返回 `place`（`host`、`vm` 或未选的 `null`），不能省略。本机和虚拟机账号共用列表；未选位置的行保留展示，不进入默认池和委派候选。新建时指定位置，重登按库中位置选登录器，不能通过重登改位置。Claude、Agy、Kiro 服务的 `isolated(dir)` 只检查各自的隔离目录，不代替账号 `place`；重登时两者不一致必须拒绝。
 

@@ -4,6 +4,8 @@ import { isAccountFamily, type AccountPurgeRequest } from '@cosyee/shared';
 import { baseClaudeHome, baseCodexHome, codexDefaultAccountHome, kirocliHomeRoot, subagentAccountsRoot } from '../paths.js';
 import type { AccountDatabase, AccountKey, AccountRecord } from './database.js';
 import { API_FILE } from './api-config.js';
+import { cleanupRequirement } from './sources/claude.js';
+import { accountSource } from './sources/index.js';
 import { SHARED_DIRS } from './links.js';
 
 export function validatePurgeRequest(raw: unknown): AccountPurgeRequest {
@@ -395,6 +397,7 @@ export function createAccountPurge(db: AccountDatabase, deps: AccountPurgeServic
       // 基础目录的共享项本身也可能通过 junction 指向外部。
       for (const name of SHARED_DIRS) protectedDirs.add(path.join(base, name));
       let found = false;
+      const { checkReference } = accountSource(record.family);
       for (const other of db.snapshot(true).accounts) {
         if (other.family === record.family && other.id === record.id) {
           found = other.generation === record.generation && other.removedAt === record.removedAt && other.dir === record.dir;
@@ -402,11 +405,7 @@ export function createAccountPurge(db: AccountDatabase, deps: AccountPurgeServic
         }
         if (other.dir !== null) protectedDirs.add(other.dir);
         else safe(other.id === 'default');
-        // 还在墓碑中的主账号也保留来源。旧记录缺少绑定 ID 时不能排除引用。
-        if (record.family === 'codebuddy' && other.api?.kind === 'codebuddy'
-          && (!other.api.codebuddyAccountId || other.api.codebuddyAccountId === record.id)) {
-          throw new Error('无法排除主账号对该 CodeBuddy 账号的引用');
-        }
+        checkReference?.(record, other);
       }
       if (!found) throw new Error('清理期间账号或目录发生变化');
       return { ...state, protectedDirs: [...protectedDirs] };
@@ -423,12 +422,11 @@ function sameEntry(a?: fs.BigIntStats, b?: fs.BigIntStats): boolean {
 }
 
 function allowsCleanup(row: AccountRecord, state: PurgeProtection): boolean {
-  const kind = row.api?.kind;
-  if (kind === 'kiro') return row.family === 'claude' && state.external === 'owned';
-  if (row.family === 'codebuddy' || kind === 'codebuddy') {
-    const source = row.family === 'codebuddy' && !row.api;
-    const proxy = row.family === 'claude' && kind === 'codebuddy' && !!row.api?.codebuddyAccountId;
-    return (source || proxy) && state.external === 'localOnly' && !!row.dir
+  const required = cleanupRequirement(row);
+  if (required === 'reject') return false;
+  if (required === 'owned') return state.external === 'owned';
+  if (required === 'localOnly') {
+    return state.external === 'localOnly' && !!row.dir
       && absolute(row.dir) === path.join(absolute(state.root), row.id);
   }
   return state.external === 'none' || state.external === 'owned';
