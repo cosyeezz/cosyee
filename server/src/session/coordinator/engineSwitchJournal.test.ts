@@ -27,18 +27,18 @@ for (const [phase, ...answers] of rows) {
 
 const from = { engine: 'claude', accountId: 'a', place: 'host', native: 'n0', model: 'm', effort: 'high' } as const;
 const target = { ...from, engine: 'pi', native: 'n1', accountId: 'b' } as const;
-const request = { sessionId: 's', requestId: 'r', from, target, epoch: 'e', seq: null, createdAt: 1 };
+const request = { nativeMode: 'new' as const, sessionId: 's', requestId: 'r', from, target, epoch: 'e', seq: null, createdAt: 1 };
 const proof = { ...target, native: 'temporary' };
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 const dbs: InstanceType<typeof DatabaseSync>[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
-function setup() {
+function setup(native: string | null = target.native) {
   const db = new DatabaseSync(':memory:');
   dbs.push(db);
   db.exec('CREATE TABLE operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id))');
   const journal = new EngineSwitchJournal(db);
   const segments = new BindingSegments(db);
-  const waiting = journal.begin(request, 2);
+  const waiting = journal.begin({ ...request, target: { ...target, native } }, 2);
   const writing = journal.advance(waiting, 'success', 3);
   const probing = journal.advance(writing, 'success', 4, { descriptionId: 'd', lastTurnId: 't' });
   const stopping = journal.advance(probing, 'success', 5, { proof });
@@ -65,7 +65,7 @@ it('并发请求互斥，重复编号读取原进度，过期版本不能推进�
 it('无说明、错误试开凭据、绕过提交事务均拒绝；不记驱动输出', () => {
   const { journal, writing, probing, ready, db } = setup();
   expect(() => journal.advance(writing, 'success', 4)).toThrow(/说明/);
-  for (const patch of [{ place: 'vm' as const }, { model: 'wrong' }, { native: target.native }]) {
+  for (const patch of [{ place: 'vm' as const }, { model: 'wrong' }, { native: target.native }, { native: from.native }]) {
     expect(() => journal.advance(probing, 'success', 5, { proof: { ...proof, ...patch } })).toThrow(/试开/);
   }
   expect(() => journal.advance(ready, 'success', 7)).toThrow(/提交/);
@@ -114,6 +114,84 @@ it('提交事务包含意图和段，未决或过期拒绝；重启从绑定、�
   db.exec('BEGIN');
   expect(new EngineSwitchJournal(db).inject(current, reserve, 16)).toBeUndefined();
   db.exec('COMMIT');
+});
+
+it('试开不提供正式编号：提交后重启等待正式打开，补号后再重启能收尾并仅预留一次', () => {
+  const { db, segments, journal, ready, probing } = setup(null);
+  expect(() => journal.advance(probing, 'success', 5, { proof: { ...proof, native: from.native } })).toThrow(/试开/);
+  db.exec('BEGIN');
+  const result = journal.commit(ready, { epoch: 'e', lastTurnId: 't', deliveries: [] }, 7)!;
+  segments.apply(result.plan);
+  db.exec('COMMIT');
+  const recovered = new EngineSwitchJournal(db);
+  const committed = recovered.advance(recovered.unfinished()[0], 'restart', 8);
+  expect(committed).toMatchObject({ nativeMode: 'new', phase: 'committed', target: { native: null } });
+  expect(segments.active('s')).toMatchObject({ native: null, seq: 1 });
+  const configuring = recovered.advance(committed, 'success', 9);
+  expect(() => recovered.advance(configuring, 'success', 10)).toThrow(/正式/);
+  const current = { sessionId: 's', seq: 1, epoch: 'new' };
+  const reserve = { kind: 'reserve', messageId: 'm', seq: 1, epoch: 'new' } as const;
+  db.exec('BEGIN');
+  expect(recovered.inject(current, reserve, 11)).toBeUndefined();
+  segments.bindNative('s', 1, 'assigned');
+  db.exec('COMMIT');
+  const reopened = new EngineSwitchJournal(db);
+  const pending = reopened.advance(reopened.unfinished()[0], 'restart', 12);
+  expect(pending.phase).toBe('configuring');
+  expect(segments.active('s')?.native).toBe('assigned');
+  const done = reopened.advance(pending, 'success', 13);
+  expect(done).toMatchObject({ phase: 'done', target: { native: 'assigned' } });
+  db.exec('BEGIN');
+  expect(reopened.inject(current, reserve, 14)).toBe('d');
+  expect(reopened.inject(current, reserve, 15)).toBeUndefined();
+  db.exec('COMMIT');
+});
+
+function configuringSwitch(native: string | null) {
+  const { db, journal, segments, ready } = setup(native);
+  db.exec('BEGIN');
+  const result = journal.commit(ready, { epoch: 'e', lastTurnId: 't', deliveries: [] }, 7)!;
+  segments.apply(result.plan);
+  db.exec('COMMIT');
+  const configuring = journal.advance(result.intent, 'success', 8);
+  return { db, journal, segments, configuring };
+}
+
+it('正式打开未完成时再次切换在登记前给出明确错误', () => {
+  const { journal, segments, configuring } = configuringSwitch(null);
+  const current = segments.active('s')!;
+  expect(() => journal.begin({ ...request, requestId: 'again', seq: current.seq,
+    from: { ...target, native: current.native }, target: { ...from, native: null } }, 9))
+    .toThrow(/^当前引擎还没打开完成$/);
+  expect(journal.unfinished()).toEqual([configuring]);
+});
+
+it('补写的正式编号与试开编号相同时拒绝收尾', () => {
+  const { db, journal, segments, configuring } = configuringSwitch(null);
+  db.exec('BEGIN');
+  segments.bindNative('s', 1, proof.native);
+  db.exec('COMMIT');
+  expect(() => journal.advance(configuring, 'success', 9)).toThrow(/正式/);
+  expect(journal.unfinished()).toEqual([configuring]);
+});
+
+it('活动段编号偏离意图中已知的目标正式编号时拒绝收尾', () => {
+  const { db, journal, configuring } = configuringSwitch(target.native);
+  db.exec(`UPDATE binding_segments SET native='unexpected' WHERE s='s' AND seq=1`);
+  expect(() => journal.advance(configuring, 'success', 9)).toThrow(/正式/);
+  expect(journal.unfinished()).toEqual([configuring]);
+});
+
+it('同阶段旧版本不能收尾，保留新版本错误、时间和说明状态', () => {
+  const { db, journal, configuring } = configuringSwitch(target.native);
+  const retry = journal.advance(configuring, 'failure', 9);
+  expect(retry.phase).toBe('configuring');
+  expect(retry.version).toBeGreaterThan(configuring.version);
+  const read = () => db.prepare(`SELECT * FROM operations WHERE s='s' AND kind='switch-engine'`).get();
+  const saved = read();
+  expect(() => journal.advance(configuring, 'success', 10)).toThrow(/意图已变化/);
+  expect(read()).toEqual(saved);
+  expect(journal.advance(retry, 'success', 11).phase).toBe('done');
 });
 
 it('两个 SQLite 连接同时争用同一会话，仅一条切换意图能落库', async () => {

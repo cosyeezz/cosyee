@@ -4,7 +4,7 @@ import { BindingSegments, planBindingChange, type SegmentBinding } from './bindi
 
 const old: SegmentBinding = { engine: 'claude', accountId: 'a', place: 'host', native: 'n0' };
 const next: SegmentBinding = { ...old, engine: 'pi', native: 'n1' };
-const change = { sessionId: 's', from: old, target: next, seq: null, epoch: 'e', createdAt: 1, at: 10, requestId: 'r' };
+const change = { nativeMode: 'new' as const, sessionId: 's', from: old, target: next, seq: null, epoch: 'e', createdAt: 1, at: 10, requestId: 'r' };
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 const dbs: InstanceType<typeof DatabaseSync>[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
@@ -53,13 +53,62 @@ it('同账号新原生会话也换代并清空占用；同原生换号、换位�
     rotateEpoch: true, clearLastContext: true, expectedEpoch: 'e', close: 0, open: { seq: 1 },
   });
   const account = { ...old, accountId: 'b' };
-  const move = { ...change, target: account };
+  const move = { ...change, nativeMode: 'reuse' as const, target: account };
   expect(planBindingChange(move)).toMatchObject({ clearLastContext: false, close: null, open: null });
   apply(move);
   expect(apply(move)).toBe(false);
-  apply({ ...change, from: account, seq: 0, requestId: 'place', target: { ...account, place: 'vm' } });
+  apply({ ...move, from: account, seq: 0, requestId: 'place', target: { ...account, place: 'vm' } });
   expect(store.list(['s'])).toMatchObject([{ ...account, place: 'vm', seq: 0, endedAt: null }]);
   expect(() => planBindingChange({ ...change, target: { ...next, native: old.native } })).toThrow();
+});
+
+it('显式区分新开与沿用，不接受空来源、复用时换引擎或换编号、新开时沿用旧编号', () => {
+  const reuse = { ...change, nativeMode: 'reuse' as const };
+  for (const target of [{ ...old, native: null }, { ...old, native: 'new' }, { ...next, native: old.native }]) {
+    expect(() => planBindingChange({ ...reuse, target })).toThrow(/沿用/);
+  }
+  expect(() => planBindingChange({ ...change, target: old })).toThrow(/新原生/);
+  expect(() => planBindingChange({ ...change, from: { ...old, native: null } })).toThrow(/来源/);
+  expect(() => planBindingChange({ ...change, target: { ...next, native: '  ' } })).toThrow(/编号/);
+});
+
+it('同引擎正式编号待定时仍切段，读出的是空值，第零段不能清空', () => {
+  const { db, store, apply } = setup();
+  const pending = { ...change, target: { ...old, native: null } };
+  expect(planBindingChange(pending)).toMatchObject({ open: { seq: 1, native: null }, rotateEpoch: true, clearLastContext: true });
+  apply(pending);
+  expect(store.active('s')?.native).toBeNull();
+  expect(store.list(['s']).map(x => x.native)).toEqual(['n0', null]);
+  expect(() => db.exec('UPDATE binding_segments SET native=NULL WHERE seq=0')).toThrow();
+});
+
+it('仅在调用方事务给活动段补一次正式编号，拒绝旧段编号、错段、改号和迟到回调', () => {
+  const { db, store, apply } = setup();
+  apply({ ...change, target: { ...next, native: null } });
+  expect(() => store.bindNative('s', 1, 'n1')).toThrow(/事务/);
+  db.exec('BEGIN');
+  expect(() => store.bindNative('s', 1, ' ')).toThrow(/编号/);
+  expect(() => store.bindNative('s', 1, 'n0')).toThrow();
+  expect(() => store.bindNative('s', 2, 'n1')).toThrow(/活动段/);
+  expect(() => store.bindNative('s', 0, 'n0')).toThrow(/活动段/);
+  expect(store.bindNative('s', 1, 'n1')).toBe(true);
+  db.exec('ROLLBACK');
+  expect(store.active('s')?.native).toBeNull();
+  db.exec('BEGIN');
+  expect(store.bindNative('s', 1, 'n1')).toBe(true);
+  expect(store.bindNative('s', 1, 'n1')).toBe(false);
+  expect(() => store.bindNative('s', 1, 'n2')).toThrow(/编号/);
+  db.exec('COMMIT');
+  expect(store.active('s')?.native).toBe('n1');
+});
+
+it('空编号段关闭后拒绝迟到的正式编号，旧段保持空值', () => {
+  const { db, store, apply } = setup();
+  apply({ ...change, target: { ...next, native: null } });
+  db.exec(`BEGIN; UPDATE binding_segments SET ended_at=20 WHERE s='s' AND seq=1`);
+  expect(() => store.bindNative('s', 1, 'late')).toThrow(/活动段/);
+  db.exec('COMMIT');
+  expect(store.list(['s'])[1]).toMatchObject({ seq: 1, endedAt: 20, native: null });
 });
 
 it('旧快照不能重复关段；批查不串会话，永久删除只清本会话', () => {
