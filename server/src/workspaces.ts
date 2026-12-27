@@ -4,7 +4,7 @@ import type { EngineId } from './engine/types.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isMainEngineId, isLockedTool, isMainEffort, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { isMainEngineId, isLockedTool, isMainEffort, storedMainEffort, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_VAULT_SETTINGS, isVaultAutoLock, type VaultSettings, type VaultSettingsPatch, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import type { AccountDatabase, AccountFields } from './accounts/database.js';
@@ -897,8 +897,9 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   if (o.engineConfigs && typeof o.engineConfigs === 'object') {
     for (const [key, c] of Object.entries(o.engineConfigs as Record<string, SessionConfig>)) {
       if (!c || !isMainEngineId(c.engine) || c.engine === 'claude' || !key.startsWith(c.engine + ':')) continue;
-      if (typeof c.model !== 'string' || !c.model.trim() || !isMainEffort(c.engine, c.effort)) continue;
-      (s.engineConfigs ??= {})[key] = { engine: c.engine, model: c.model, effort: c.effort };
+      const effort = storedMainEffort(c.engine, c.effort);
+      if (typeof c.model !== 'string' || !c.model.trim() || !effort) continue;
+      (s.engineConfigs ??= {})[key] = { engine: c.engine, model: c.model, effort };
     }
   }
   if (o.accountConfigs && typeof o.accountConfigs === 'object' && !Array.isArray(o.accountConfigs)) {
@@ -953,19 +954,19 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
       if (typeof c.model !== 'string') continue;
       const unknownEngine = typeof c.engine === 'string' && !isMainEngineId(c.engine);
       const engine = isMainEngineId(c.engine) && c.engine !== 'claude' ? c.engine : undefined;
-      const effortOk = unknownEngine ? ALL_EFFORT_VALUES.includes(c.effort as string) : isMainEffort(engine ?? 'claude', c.effort);
-      if (!effortOk) continue;
       if (unknownEngine) {
+        if (!ALL_EFFORT_VALUES.includes(c.effort as string)) continue;
         if (c.model.trim()) {
           (s.unknownSessionConfigs ??= {})[sid] = { engine: c.engine as string, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}), ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' } : {}) };
         }
         continue;
       }
-      if (!(engine ? c.model.trim() : MODEL_ID_RE.test(c.model))) continue;
+      const effort = storedMainEffort(engine ?? 'claude', c.effort);
+      if (!effort || !(engine ? c.model.trim() : MODEL_ID_RE.test(c.model))) continue;
       s.sessionConfigs[sid] = {
         ...(engine ? { engine } : {}),
         model: c.model,
-        effort: c.effort as Effort,
+        effort,
         ...(c.ultracode === true ? { ultracode: true } : {}),
         ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' as const } : {}), // 只认 plan / auto，auto 是缺省不存
       };

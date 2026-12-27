@@ -1,6 +1,6 @@
 - 主会话引擎接入、引擎名单、MainEngine、EngineCaps、kit、Agy 路径、TodoWrite、MCP 命名、并行工具补参、命令/续读摘要与历史 → kit.md
 - 引擎绑定、交接记录与重试、草稿改绑与已结束回合保护、nativeId、未知引擎配置旁路、session-engines.json、配置校验与恢复 → binding.md
-- Agy、ACP、工具管理与封禁、hook fail-closed、模型未就绪重试、计划权限与压缩、engine-v2 自定义 Agent 白名单、自动压缩观测、回退检测、elicitation 映射 → agy.md
+- Agy 四档强度、ACP、工具管理与封禁、hook fail-closed、模型未就绪重试、计划权限与压缩、engine-v2 自定义 Agent 白名单、自动压缩观测、回退检测、elicitation 映射 → agy.md
 - Pi、RPC、开轮压缩超时与交接、上下文用量、动态思考强度与 RPC 回读、管理模型与能力快照、扩展、WS 代理、分支与压缩 → pi.md
 - Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
 - 前端选引擎、系统健康开关 `/api/features`、按账号选择位置、引擎目录与会话 PATCH、新会话主代理与账号记忆、useEngineData、引擎默认清单、拒发草稿恢复、模型与 MCP 面板刷新、caps 入口 → frontend.md

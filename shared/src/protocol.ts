@@ -92,7 +92,10 @@ export function isMainEngineId(v: unknown): v is MainEngineId {
   return typeof v === 'string' && (MAIN_ENGINE_IDS as readonly string[]).includes(v);
 }
 
-const CLAUDE_MAIN_EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const FIXED_MAIN_EFFORTS: Partial<Record<MainEngineId, readonly string[]>> = {
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  agy: ['low', 'medium', 'high', 'xhigh'],
+};
 
 /** 主会话配置里的思考强度是否合法，不核对具体模型。'default' 表示跟随模型默认，不发给引擎；Kiro 没有思考强度，只有它 */
 export function isMainEffort(engine: MainEngineId, v: unknown): v is Effort {
@@ -100,7 +103,13 @@ export function isMainEffort(engine: MainEngineId, v: unknown): v is Effort {
   if (engine === 'kirocli') return v === 'default';
   if (engine === 'pi' || engine === 'codebuddy' || engine === 'dsh') return isSafeEffortValue(v);
   if (engine === 'codex') return v === 'default' || (CODEX_EFFORTS as readonly string[]).includes(v);
-  return CLAUDE_MAIN_EFFORTS.includes(v);
+  return FIXED_MAIN_EFFORTS[engine]?.includes(v) ?? false;
+}
+
+/** 旧版固定档误收了 max；只在读必填配置时补默认档，其余非法值仍拒绝。 */
+export function storedMainEffort(engine: MainEngineId, value: unknown): Effort | undefined {
+  if (isMainEffort(engine, value)) return value;
+  return value === 'max' && FIXED_MAIN_EFFORTS[engine] ? defaultMainEffort(engine) : undefined;
 }
 
 /** 没有选过思考强度时的取值 */

@@ -1,12 +1,9 @@
-import { EFFORTS, isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
+import { isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runnerTypes.js';
 import type { EngineId } from './types.js';
 
 export const agyModels = ['gemini-4-hydrogen-low'];
 
-/** 非 Pi 引擎保持原有固定四档（Claude 由 validateConfig 校验五档） */
-const ENGINE_EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const;
-const OTHER_ENGINE_EFFORTS: readonly string[] = ENGINE_EFFORTS;
 const KNOWN_EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 
 /** 校验 / 对齐所需的模型元数据；兼容旧的 string[] 模型表 */
@@ -90,13 +87,7 @@ export function pickPiEffort(meta: EngineConfigModel | undefined, want?: string)
   return asEffort('none');
 }
 
-/** 各引擎主会话允许的思考强度：Claude、Agy 用各自的白名单，其余按共享协议 */
-export function effortAllowedForEngine(engine: EngineId, effort: unknown): effort is Effort {
-  if (typeof effort !== 'string') return false;
-  if (engine === 'claude') return EFFORTS.some((e) => e.id === effort);
-  if (engine === 'agy') return OTHER_ENGINE_EFFORTS.includes(effort);
-  return isMainEffort(engine, effort);
-}
+export const effortAllowedForEngine = isMainEffort;
 
 /** 按引擎校验会话配置：claude 沿用 validateConfig；Codex 固定真实档位 + default；Pi 动态档位并做语法安全限制；Agy 固定四档；CodeBuddy、DSH 按模型返回的档位；Kiro 没有档位 */
 export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?: EngineConfigModels): void {
