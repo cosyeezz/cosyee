@@ -253,20 +253,43 @@ export function remainingOf(w: QuotaWindow) {
 
 /** 额度看板的颜色档：复用共享严重度（已用 ≥90% / 剩余 ≤10% 为 danger，已用 ≥75% / 剩余 ≤25% 为 warn） */
 export function windowTone(w: QuotaWindow) {
-  return w.rejected || w.severity === 'critical' ? 'danger' : w.severity === 'warning' ? 'warn' : 'ok';
+  return blockedBy(w) || w.severity === 'critical' ? 'danger' : w.severity === 'warning' ? 'warn' : 'ok';
 }
 
-/** 剩余最少的窗口（额度看板一行只看最紧张的那个）；剩余相同取先重置的 */
-export function tightestWindow(ws: QuotaWindow[]): KnownWindow | null {
-  let best: KnownWindow | null = null;
+function blockedBy(w: QuotaWindow) {
+  if (w.rejected) return '上游拒绝';
+  return knownWindow(w) && w.percent >= 100 ? '已用尽' : null;
+}
+
+/** 明确阻断优先于缺值。缺值时仍可指出阻断窗口，但不能推算账号余量。 */
+export function quotaDecision(ws: readonly QuotaWindow[]) {
+  let lowest: KnownWindow | null = null;
+  let blocked: QuotaWindow | null = null;
+  let incomplete = false;
+  let until = 0;
   for (const w of ws) {
-    if (!knownWindow(w)) return null;
-    if (!best) best = w;
-    else if (!!w.rejected !== !!best.rejected) { if (w.rejected) best = w; }
-    else if (w.percent > best.percent) best = w;
-    else if (w.percent === best.percent && (w.resetsAt ?? Infinity) < (best.resetsAt ?? Infinity)) best = w;
+    if (blockedBy(w)) {
+      until = Math.max(until, w.resetsAt ?? Infinity);
+      if (!blocked || (w.rejected && !blocked.rejected) ||
+        (!!w.rejected === !!blocked.rejected && tighter(w, blocked))) blocked = w;
+    }
+    if (!knownWindow(w)) incomplete = true;
+    else if (!lowest || tighter(w, lowest)) lowest = w;
   }
-  return best;
+  if (incomplete) lowest = null;
+  return {
+    lowest, incomplete, tight: blocked ?? lowest, reason: blocked && blockedBy(blocked),
+    until: blocked && Number.isFinite(until) ? until : null,
+  };
+}
+
+function tighter(w: QuotaWindow, other: QuotaWindow) {
+  return (w.percent ?? -1) > (other.percent ?? -1) ||
+    (w.percent === other.percent && (w.resetsAt ?? Infinity) < (other.resetsAt ?? Infinity));
+}
+
+export function tightestWindow(ws: QuotaWindow[]) {
+  return quotaDecision(ws).tight;
 }
 
 // 到点不代表额度已恢复。逐窗口判断，其他窗口仍展示原本的倒计时。

@@ -23,7 +23,7 @@ import { UsageOverview, type UsageOverviewTarget } from '../ledger/UsageOverview
 import { AccountTools } from './AccountTools';
 import { AccountEdit } from './AccountEdit';
 import { AccountHistory, accountFacts, probeText } from './accountFacts';
-import { QuotaLines, tightestWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
+import { QuotaLines, tightestWindow, knownWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
 import {
   effectiveRoute,
   FLOW_STATUS_TEXT,
@@ -356,11 +356,10 @@ export function AccountsPage({
         resetsAt: w.resetsAt ?? null,
       }))
       : [];
-    const worstReportedCritical = showQuota && (meta?.quotaWindows ?? []).some(w => w.rejected);
     const tight = tightestWindow(quotaWindows);
     const summary: RowSummary = !showQuota
       ? { kind: 'none' }
-      : tight
+      : tight && knownWindow(tight)
         ? { kind: 'pct', left: remainingOf(tight), tone: windowTone(tight), reset: meta?.summary?.kind === 'pct' ? meta.summary.reset : undefined }
         : meta?.summary ?? { kind: 'none' };
     const summaryTone = summary.kind === 'pct' ? summary.tone : 'ok';
@@ -368,7 +367,7 @@ export function AccountsPage({
     const issue = credential === 'quota' ? '额度用完' : credential === 'disabled' ? '凭据已停用' : credential === 'missing' ? '凭据缺失' : null;
     const flag = meta?.flag
       ?? (issue ? { text: issue, tone: 'danger' as const } : undefined)
-      ?? (worstReportedCritical
+      ?? (tight?.rejected
         ? { text: '上游已拒绝请求', tone: 'danger' as const }
         : undefined);
     const detailNode = showQuota

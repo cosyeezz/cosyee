@@ -4,11 +4,11 @@
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
 import { KIND_UI } from '../manage/kindUi';
-import { familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
+import { dropExpiredQuotaWindows, familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
-  displayWindows, meterInfo, formatMoney, remainingOf, tightestWindow,
+  displayWindows, meterInfo, formatMoney, remainingOf, tightestWindow, quotaDecision,
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';
@@ -65,11 +65,17 @@ export interface BoardGroup {
 export const shortWin = shortQuotaWindowLabel;
 
 /** 窗口 → 行的额度部分；没有窗口算读取失败 */
-function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity'> {
-  if (!ws.length) return { left: null, fail: true };
+function fromWindows(ws: QuotaWindow[], now: number, all: ReturnType<typeof displayWindows>): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity' | 'issue'> {
+  // 只画选中的窗口；未画出的有效窗口同样可能阻断账号或令余量未知。
+  const live = dropExpiredQuotaWindows(all.filter(w => !w.unavailableReason), now);
+  const { reason, incomplete } = quotaDecision(live);
+  const status = reason ? { issue: reason, severity: 'critical' as const } : {};
+  if (!ws.length) return { left: null, fail: true, ...status };
   const lines = ws.map((w): BoardLine => ({ key: w.key, severity: w.severity, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
-  const { left } = lines.reduce((a, b) => b.left === null || (a.left !== null && b.left < a.left) ? b : a);
-  return { left, lines };
+  const lowest = incomplete ? null : quotaDecision(ws).lowest;
+  const left = lowest ? remainingOf(lowest) : null;
+  if (reason || left == null) return { left, lines, ...status };
+  return { left, lines, severity: worstQuotaSeverity(live) };
 }
 
 /** 5h 在前、7d 在后，只留这两档（Claude 的模型专属周额度、Codex 其他时长的窗口不进看板） */
@@ -165,7 +171,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (!q || q.status === 'loading') return { ...base, left: null };
       if (q.status !== 'ok') return { ...base, left: null, fail: true };
       const u = snapshot('claude', a.id);
-      return { ...base, ...fromWindows(sessionAndWeek(u ? displayWindows(u) : []), now) };
+      const windows = u ? displayWindows(u) : [];
+      return { ...base, ...fromWindows(sessionAndWeek(windows), now, windows) };
     });
   if (claudeRows.length) groups.push({ kind: 'claude', title: 'Claude 订阅', unit: '剩余', rows: claudeRows.sort(byLeft) });
 
@@ -180,7 +187,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (b.status !== 'ok') return { ...base, left: null, fail: true };
       const u = snapshot('claude', a.id);
       const windows = u ? displayWindows(u) : [];
-      return windows.length ? { ...base, ...fromWindows(windows, now) } : { ...base, left: null, noWindow: true };
+      return windows.length ? { ...base, ...fromWindows(windows, now, windows) } : { ...base, left: null, noWindow: true };
     });
   if (kiroRows.length) groups.push({ kind: 'kiro', title: 'Kiro', unit: '剩余', rows: kiroRows.sort(byLeft) });
 
@@ -189,7 +196,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
     const u = snapshot('agy', a.id);
     if (u?.sampledAt == null) return { ...base, left: null };
-    return { ...base, ...fromWindows(agyBoardWindows(displayWindows(u)), now) };
+    const windows = displayWindows(u);
+    return { ...base, ...fromWindows(agyBoardWindows(windows), now, windows) };
   });
   if (agyRows.length) groups.push({ kind: 'agy', title: 'Antigravity', unit: '剩余', rows: agyRows.sort(byLeft) });
 
@@ -198,7 +206,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
     const u = snapshot('codex', a.id);
     if (u?.sampledAt == null) return { ...base, left: null };
-    return { ...base, ...fromWindows(codexBoardWindows(displayWindows(u)), now) };
+    const windows = displayWindows(u);
+    return { ...base, ...fromWindows(codexBoardWindows(windows), now, windows) };
   });
   if (codexRows.length) groups.push({ kind: 'codex', title: 'Codex', unit: '剩余', rows: codexRows.sort(byLeft) });
 
@@ -215,7 +224,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     // 积分总进度没有重置时间：取各积分类别里最早的重置时间
     const resets = w.key === 'cr:total' ? (credits?.groups ?? []).map(g => g.resetsAt).filter((t): t is number => t != null) : [];
     const withReset = resets.length ? { ...w, resetsAt: Math.min(...resets) } : w;
-    return { ...base, ...fromWindows([withReset], now) };
+    return { ...base, ...fromWindows([withReset], now, ws) };
   });
   if (cbRows.length) groups.push({ kind: 'codebuddy', title: 'CodeBuddy', unit: '剩余', rows: cbRows.sort(byLeft) });
 
@@ -237,10 +246,6 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       const source = i.sources?.get(`${family}:${row.key.slice(2)}`);
       if (!source) continue;
       row.source = source;
-      if (row.left != null) {
-        const live = source.unifiedQuota.windows.filter(w => w.usedPercent != null && !w.unavailableReason && (w.resetsAt === null || w.resetsAt > now));
-        row.severity = worstQuotaSeverity(live);
-      }
       row.at = now;
       row.target = { family: source.family, id: source.id };
       const q = 'credits' in source && !row.lines?.[0]?.key.startsWith('cb:')

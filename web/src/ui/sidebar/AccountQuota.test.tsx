@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
-import { accountAvail, recommendAccount } from '../header/accountAvail';
+import { accountAvail, availText, recommendAccount } from '../header/accountAvail';
 import { remainPct } from '../header/SwitchAccountDialog';
 import { snapshotUsageForMeter, UsageMeter } from '../usage/UsageMeter';
 import { AccountAvailRow } from '../header/AccountAvailRow';
@@ -57,6 +57,46 @@ it('未知窗口保留在详情与看板，混合已知值也不排序、推荐�
   const zero = displayWindows(q);
   expect(remainPct(zero, now)).toBe(100);
   expect(recommendAccount([{ id: 'a', quota: zero }], null, now)).toBe('a');
+});
+
+it.each([
+  ['已用尽＋未知', 100, false, null, false, 'out', '已用尽', 'session'],
+  ['拒绝＋未知', 42, true, null, false, 'out', '上游拒绝', 'session'],
+  ['未知且拒绝', null, true, 20, false, 'out', '上游拒绝', 'session'],
+  ['仅未知且拒绝', null, true, undefined, false, 'out', '上游拒绝', 'session'],
+  ['用尽＋未知且拒绝', 100, false, null, true, 'out', '上游拒绝', 'weekly'],
+  ['正常＋未知', 20, false, null, false, 'unknown', '无额度信息', undefined],
+  ['全部已知', 20, false, 40, false, 'ok', '可用', 'weekly'],
+] as const)('%s：换号、紧凑条和看板共用阻断结论，缺值不推算余量', (name, first, denied, second, otherDenied, state, reason, tight) => {
+  const now = 1000;
+  const reset = now + 3600000;
+  const q: UnifiedQuotaSnapshot = { family: 'claude', sampledAt: now, unavailableReason: null, windows: [
+    { key: 'session', kind: 'session', label: '5h', usedPercent: first, rejected: denied, resetsAt: reset, sampledAt: now, severity: 'normal', unavailableReason: null },
+  ] };
+  if (second !== undefined) q.windows.push({ key: 'weekly', kind: 'weekly', label: '本周', usedPercent: second,
+    rejected: otherDenied, resetsAt: null, sampledAt: now, severity: 'normal', unavailableReason: null });
+  const quota = displayWindows(q);
+  const avail = accountAvail({ quota }, now);
+  const until = state === 'out' && !otherDenied ? reset : null;
+  expect(avail).toMatchObject({ state, until, remain: state === 'ok' ? 60 : null });
+  expect(availText(avail, undefined, now)).toContain(reason);
+  expect(availText(avail, undefined, now).includes('恢复')).toBe(until !== null);
+  expect(renderText(<AccountAvailRow compact label={name} avail={avail} now={now} />)).toContain(reason);
+  expect(tightestWindow(quota)?.key).toBe(tight);
+  expect(tightestWindow([...quota].reverse())?.key).toBe(tight);
+  expect(remainPct(quota, now)).toBe(state === 'ok' ? 60 : null);
+  expect(recommendAccount([{ id: 'a', quota }], null, now)).toBe(state === 'ok' ? 'a' : null);
+  const row: AccountRow = { id: 'a', family: 'claude', name: null, label: '', plan: null, active: true, disabled: false,
+    isDefault: true, maxRuns: 1, delegateDefault: false, displayGroupId: null, showInQuota: true,
+    login: { status: 'loggedIn', checkedAt: now, expiresAt: null, lastLoginAt: null }, place: 'host', unifiedQuota: q,
+    quota: { status: 'ok', checkedAt: now, fetchedAt: now, value: { kind: 'claude', info: { at: now, limits: [] } } } };
+  const board = buildBoard({ ...snapshotDisplay([row]), now, claude: [{ id: 'a', loggedIn: true } as AccountEntry],
+    agy: null, codex: null, codebuddy: null, dsh: null })[0].rows[0];
+  expect(board.left).toBe(state === 'ok' ? 60 : null);
+  if (state === 'out') {
+    expect(board).toMatchObject({ issue: reason, severity: 'critical' });
+    if (!otherDenied) expect(accountAvail({ quota }, reset).state).not.toBe('out');
+  }
 });
 
 it('显示对照：订阅显示剩余，月额度显示已用和上限', () => {
