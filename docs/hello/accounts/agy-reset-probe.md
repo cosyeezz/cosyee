@@ -27,7 +27,7 @@ paths:
     - **Codex 订阅 / API Key（`CodexAccounts.testAccount`）**：`pickCodexTestModel` 按模型目录 + `findPrice` 最小 + 最低 reasoning effort；订阅测完经 `dual.local.codexRateLimits` 回读额度；一次性测试由引擎发 `thread/start(ephemeral: true)`，不持久化 rollout，管理器不扫描会话目录。
     - **CodeBuddy（`CodeBuddyAccounts.testAccount`）**：`pickCodeBuddyTestModel` 按 `credits` 倍率取最小（免费 0 优先，不走 `findPrice`）+ 最低 effort，保留 `usage.quota` 观测回写（代次不符或缺失不更新当前额度）；只有注入的测试实现返回会话编号，`cleanupCodeBuddySessionFile` 才能删 `.codebuddy/projects/<proj>/<sid>.jsonl`。
     - **DeepSeek（`DshAccounts.testAccount`）**：`pickDshTestModel` 按 `dshModelList` + `findPrice`（如 `deepseek-flash`）+ 最低 effort；只有注入的测试实现返回会话编号，`cleanupDshSessionFile` 才能删 `$DSH_HOME/sessions/` 中本次会话文件。
-    - **Pi（`PiAccounts.testAccount`）**：`pickPiTestModel` 按 `parsePiModels` + `findPrice` 取最小，无价格退回 `currentModelId`。
+    - **Pi（`PiAccounts.testAccount`）**：`server.ts` 将引擎模型列表转成探测输入，`pickPiTestModel` 按 `findPrice` 取最小，无价格退回 `currentModelId`，其次首项。
     - 所有会话文件清理前经 `isPathInsideDir` + `realpathSync` 严格校验路径在账号目录内，拒绝 `..` 逃逸与符号链接。
 - **通用窗口重置探测调度器（`ResetProbeScheduler`）**：
   - 适用范围：**Antigravity**（Gemini 组 5h 优先，无 5h 用 weekly；检测中 5h 出现即切换）、**Claude 订阅**（`claudeUsageToSnapshot`：`session` 5h，`resetsAt === null` 视为未固定）、**Codex 订阅**（`codexQuotaToSnapshot`：`primary` 5h，无 `primary` 用 `secondary` weekly，优先用 API 的 `windowMins`）。API Key / Kiro / CodeBuddy / DeepSeek / Pi 不支持探测（调用返回 400）。

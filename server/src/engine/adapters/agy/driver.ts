@@ -16,7 +16,7 @@ import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { AgyTasks, taskDir } from './background.js';
 import { externalTool, permit, prepare, register, shapeInput } from './hooks.js';
-import { AgyUsageAdapter, turnUsageOf } from './usage.js';
+import { AgyUsage, turnUsageOf } from './usage.js';
 
 export interface AgyOptions {
   cli?: Cli;
@@ -48,10 +48,10 @@ export class AgySession extends Session {
   private retry?: NodeJS.Timeout;
   private completed = new Set<string>();
   private lastWindow: ContextWindowResult | null = null;
-  private meter!: AgyUsageAdapter;
+  private meter!: AgyUsage;
   private usageTotals: Json = {};
-  private usageStates = new Map<string, { turnId: string; meter: AgyUsageAdapter; totals: Json; scope: 'main' | 'compaction' }>();
-  private currentUsage?: { turnId: string; meter: AgyUsageAdapter; totals: Json; scope: 'main' | 'compaction' };
+  private usageStates = new Map<string, { turnId: string; meter: AgyUsage; totals: Json; scope: 'main' | 'compaction' }>();
+  private currentUsage?: { turnId: string; meter: AgyUsage; totals: Json; scope: 'main' | 'compaction' };
   private lastUsageId?: string;
   private defaults = '';
   private searches = 0;
@@ -443,7 +443,7 @@ export class AgySession extends Session {
   private prepare() {
     this.answerText = this.reason = '';
     this.held = false;
-    this.meter = new AgyUsageAdapter({ sessionId: this.spec.account.accountId + ':' + this.id, model: this.current });
+    this.meter = new AgyUsage({ sessionId: this.spec.account.accountId + ':' + this.id, model: this.current });
     this.usageTotals = {};
     const turnId = this.turn?.turnId;
     if (turnId) {

@@ -30,7 +30,10 @@ async function decode(buffer: Buffer) {
   let start = buffer.indexOf(magic);
   while (start >= 0) {
     const next = buffer.indexOf(magic, start + 4);
-    const bytes = await decompress(buffer.subarray(start, next < 0 ? undefined : next), { maxOutputLength: limit });
+    // 末帧可能还没写完，保留此前已解出的完整轮；中间帧损坏时不能错配匿名请求。
+    const bytes = await decompress(buffer.subarray(start, next < 0 ? undefined : next), { maxOutputLength: limit })
+      .catch(() => null);
+    if (!bytes) return next < 0 ? text : '';
     text += bytes.toString();
     if (text.length > limit) return '';
     start = next;
