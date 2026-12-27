@@ -931,8 +931,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 返回发往前端的队列快照（不含正在投递中的 delivering 项，保留 unknown 与暂扣/排队项）。 */
-  queue(sessionId: string, observe?: (pending: boolean, holds: HoldReason[]) => void): QueueItem[] {
-    return this.entries(sessionId, observe)
+  queue(sessionId: string): QueueItem[] {
+    return this.entries(sessionId)
       .filter((e) => e.state !== 'delivering')
       .map((e) => {
         const held = toProtocolHeld(e.heldReasons);
@@ -947,7 +947,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 返回包含完整暂扣原因、投递中/未决状态和逐条错误信息的队列明细。 */
-  entries(sessionId: string, observe?: (pending: boolean, holds: HoldReason[]) => void): MailboxEntry[] {
+  entries(sessionId: string): MailboxEntry[] {
     const isolated = this.isIsolated(sessionId);
     const blockedIds = new Set<string>();
     const out: MailboxEntry[] = [];
@@ -996,13 +996,6 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       });
     }
 
-    // 复用业务帧已读出的逐条原因，避免为摘要再查收据和持久队列。
-    // 隔离时 readableInputs 过滤了坏行，不能代替目录批读。
-    if (observe && !isolated) {
-      const holds = this.recordedHoldReasons(sessionId, inputs);
-      if (liveEnvWait && !holds.includes('env')) holds.push('env');
-      observe(out.length > 0, holds);
-    }
     return out;
   }
 

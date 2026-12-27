@@ -28,8 +28,6 @@ export interface SessionDeps {
   hasLiveRunner?(id: string): boolean;
   activity?: Pick<SessionActivityDeps, 'delegateRecord' | 'liveDelegateIndex'>;
   phase(id: string): SessionPhase;
-  cachedPhase?(id: string): SessionPhase | undefined;
-  bindingAccount?(id: string): string | undefined;
   actionableStop?(id: string): boolean;
   directoryState(): (id: string) => SessionPhase;
   engineOf?(id: string): SessionSummary['engine'];
@@ -68,6 +66,7 @@ export interface SessionDeps {
   createdByOf?(id: string): string | null | undefined;
   /** 协同库里是否有该会话收到的会话间消息（local_turn）；供新会话占位摘要与大文件快速识别 */
   hasTalk?(id: string): boolean;
+  talkSessions?(ids: readonly string[]): Set<string>;
   /** 跨机协同入站任务的各轮消息 uuid（用于历史记录标记 fromPeer）；无或未启用协同库时返回空数组 */
   peerMsgIdsOf?(id: string): string[];
   /** Skill 优化阶段隐藏会话标记：非空时该会话不在左侧列表展示，summarize 带 hidden:true + skillOpt */
@@ -90,9 +89,10 @@ class SessionReader {
     const pins = this.deps.pins.list();
     if (!pins.length) return [];
     const state = this.deps.directoryState();
-    const rows = await Promise.all(pins.map(async ({ id, cwd }) =>
-      (await this.get(id, cwd, state)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd, state) : null)));
-    return rows.filter((row): row is SessionSummary => row !== null);
+    const titles = this.deps.transcripts.titles.pinTitles(pins);
+    const rows = await mapLimit(pins, CONCURRENCY, async ({ id, cwd }) =>
+      (await this.get(id, cwd, state, titles)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd, state, true) : null));
+    return this.addTalk(rows.filter((row): row is SessionSummary => row !== null));
   }
 
   deleted() { return this.deps.trash.list(); }
@@ -140,9 +140,9 @@ class SessionReader {
   }
 
   /** 账号与进行中的单会话账号切换字段 */
-  private accountField(id: string, cached?: Pick<SessionSummary, 'account' | 'accountMissing'>): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
-    const a = cached ? cached.account : this.deps.accountOf?.(id);
-    const missing = cached ? cached.accountMissing : this.deps.accountMissingOf?.(id);
+  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
+    const a = this.deps.accountOf?.(id);
+    const missing = this.deps.accountMissingOf?.(id);
     const switching = this.deps.accountSwitchingOf?.(id);
     return {
       ...(a ? { account: a } : {}),
@@ -158,45 +158,48 @@ class SessionReader {
     return scan?.model ? { lastModel: scan.model } : {};
   }
 
-
-  list(cwd: string) {
+  readonly listedDirs = new Set<string>();
+  async list(cwd: string) {
+    this.listedDirs.add(cwd);
     let state: ((id: string) => SessionPhase) | undefined;
-    return this.deps.transcripts.list(cwd, id => this.titleVisible(id), (id, cwd, title, at, scan) => {
+    const rows = await this.deps.transcripts.list(cwd, id => this.titleVisible(id), (id, cwd, title, at, scan) => {
       state ??= this.deps.directoryState();
-      return this.summary(id, cwd, title, at, scan, state(id));
+      return this.summary(id, cwd, title, at, scan, state(id), true);
     });
+    return this.addTalk(rows);
   }
 
-  private readonly facts = new Map<string, Pick<SessionSummary, 'account' | 'accountMissing' | 'talk'> & { binding?: string }>();
+  private addTalk(rows: SessionSummary[]) {
+    if (rows.length && this.deps.talkSessions) {
+      const ids = this.deps.talkSessions(rows.map(row => row.id));
+      for (const row of rows) if (ids.has(row.id)) row.talk = true;
+    }
+    return rows;
+  }
+
   cachedCwd = (id: string) => this.deps.transcripts.cachedCwd(id);
 
   cachedSummary(id: string, cwd: string) {
-    const facts = this.facts.get(id);
-    if (!facts) return null;
-    const validPhase = () => this.facts.get(id) === facts && !this.deps.isDeleted?.(id) && !this.deps.isDraft?.(id) &&
-      this.deps.bindingAccount?.(id) === facts.binding ? this.deps.cachedPhase?.(id) : undefined;
-    const result = this.deps.transcripts.cachedSummary(id, cwd, (sid, dir, title, at, scan) => {
-      const phase = validPhase();
-      return phase ? this.summary(sid, dir, title, at, scan, phase, facts) : null;
+    return this.deps.transcripts.cachedSummary(id, cwd, (sid, dir, title, at, scan) => {
+      if (this.deps.isDeleted?.(id) || this.deps.isDraft?.(id)) return null;
+      return this.summary(sid, dir, title, at, scan, this.deps.phase(id));
     });
-    // 已知事实失效就不排队读文件；读完还要重新检查一次。
-    return typeof result === 'function' && !validPhase() ? null : result;
   }
 
   /** 单个会话的摘要（置顶区用）；文件不存在 / 没有消息 / 已删除返回 null。 */
-  async get(id: string, cwd: string, state = this.deps.phase): Promise<SessionSummary | null> {
+  async get(id: string, cwd: string, state = this.deps.phase, titles?: ReadonlyMap<string, string>): Promise<SessionSummary | null> {
     if (!isSafeId(id) || this.deps.isDeleted?.(id)) return null;
     const loc = await this.locate(id, cwd);
     if (!loc) return null;
     return this.deps.transcripts.summarize(id, cwd, loc.file, (sid, dir, title, at, scan) =>
-      this.summary(sid, dir, title, at, scan, state(sid)));
+      this.summary(sid, dir, title, at, scan, state(sid), !!titles), undefined, undefined, undefined, titles);
   }
 
   /**
    * 执行中、但记录文件还没写出第一条消息的会话（新会话刚发出第一条消息时）的占位摘要：
    * 置顶区先显示「新会话」，等这一轮结束（sessions.changed）后再换成真正的标题。已删除返回 null。
    */
-  placeholder(id: string, cwd: string, state = this.deps.phase): SessionSummary | null {
+  placeholder(id: string, cwd: string, state = this.deps.phase, batch = false): SessionSummary | null {
     if (!isSafeId(id) || this.deps.isDeleted?.(id)) return null;
     return {
       id,
@@ -214,7 +217,7 @@ class SessionReader {
       ...this.persistentField(id),
       ...this.peerField(id),
       ...this.createdByField(id),
-      ...this.talkField(id),
+      ...this.talkField(id, undefined, batch),
     };
   }
 
@@ -228,8 +231,8 @@ class SessionReader {
     return createdBy ? { createdBy } : {};
   }
 
-  private talkField(id: string, scan?: Scan, cached?: Pick<SessionSummary, 'talk'>): Pick<SessionSummary, 'talk'> {
-    return scan?.talk || (cached ? cached.talk : this.deps.hasTalk?.(id)) ? { talk: true } : {};
+  private talkField(id: string, scan?: Scan, batch = false): Pick<SessionSummary, 'talk'> {
+    return scan?.talk || (!(batch && this.deps.talkSessions) && this.deps.hasTalk?.(id)) ? { talk: true } : {};
   }
 
   private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom' | 'origin'> {
@@ -255,29 +258,20 @@ class SessionReader {
 
 
   private summary = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan, phase: SessionPhase,
-    cached?: Pick<SessionSummary, 'account' | 'accountMissing' | 'talk'>): SessionSummary => {
-    // 账号可用性可能探测文件，互动标记会查协作库；推送只读上次查询的结果。
-    const account = this.accountField(id, cached);
-    const talk = this.talkField(id, scan, cached);
-    if (!cached) {
-      this.facts.delete(id);
-      this.facts.set(id, { account: account.account, accountMissing: account.accountMissing, talk: talk.talk,
-        binding: this.deps.bindingAccount?.(id) });
-      if (this.facts.size > 2000) this.facts.delete(this.facts.keys().next().value!);
-    }
+    batch = false): SessionSummary => {
     return {
     id, cwd, title, lastActiveAt,
     ...this.deps.dots.indicators(id, phase),
     ...(this.deps.actionableStop?.(id) ? { actionableStop: true } : {}),
     pinned: this.deps.pinKind?.(id) ?? null,
-    ...account,
+    ...this.accountField(id),
     engine: this.deps.engineOf?.(id),
     ...this.configField(id, scan),
     ...this.planField(id),
     ...this.persistentField(id),
     ...this.peerField(id),
     ...this.createdByField(id),
-    ...talk,
+    ...this.talkField(id, scan, batch),
     ...this.hiddenField(id),
     };
   };

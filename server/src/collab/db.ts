@@ -590,6 +590,12 @@ export class CollabDb {
     return Boolean(this.db.prepare('SELECT 1 AS ok FROM local_turn WHERE msg_id = ?').get(msgId));
   }
 
+  localTurnSessions(ids: readonly string[]) {
+    const rows = this.db.prepare(`SELECT value FROM json_each(?) WHERE EXISTS
+      (SELECT 1 FROM local_turn WHERE session_id = value)`).all(JSON.stringify(ids));
+    return new Set(rows.map(row => String(row.value)));
+  }
+
   hasLocalTurnForSession(sessionId: string): boolean {
     return Boolean(this.db.prepare('SELECT 1 AS ok FROM local_turn WHERE session_id = ? LIMIT 1').get(sessionId));
   }

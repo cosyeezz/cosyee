@@ -1070,6 +1070,9 @@ export class Manager {
       drop: id => this.dropSuspended(id),
       release: id => { if (this.dual.opened) this.coordinator.recovery.releaseRecovery(id); },
       delegateIds: () => this.delegateJobs.keys(),
+      drainingChanged: () => {
+        for (const dir of this.sessions?.listedDirs ?? []) this.changes.structure(dir);
+      },
       flush: id => { if (this.delegateJobs.has(id)) void this.flushPending(id, { allowSpawn: true }); },
       wake: id => {
         if (id) this.activeHandoffs.get(id)?.wake?.();
@@ -2404,14 +2407,20 @@ export class Manager {
     this.requireSessionBinding(id);
     const cwd = normalizeDir(params.cwd);
     this.peerSessions.add(id);
-    const peerChanged = this.sessionStore.setPeer(id, params.peer) ?? false;
+    this.recordPeer(id, cwd, params.peer);
     await this.sendInternal(id, cwd, params.text, params.config, {
       isNew: params.isNew,
       msgId: params.msgId,
       mode: 'later',
       source: 'peer', machine: params.peer.machine, external: 'peer',
     });
-    if (peerChanged) this.changed(params.sessionId, cwd);
+  }
+
+  private recordPeer(id: string, cwd: string, peer: PeerOrigin) {
+    const auto = this.pins?.kind?.(id) === 'auto';
+    if (!this.sessionStore.setPeer(id, peer)) return;
+    if (auto && this.pins?.kind(id) !== 'auto') this.changes.scope('pins');
+    this.changed(id, cwd);
   }
 
   /** B 侧执行器入口：取消排队中或正在执行的跨机任务轮 */
@@ -2533,6 +2542,7 @@ export class Manager {
     }
     const binding = this.sessionStore.hasEngineBinding(id) ? this.knownBinding(id) : undefined;
     if (binding?.nativeId) this.sessionStore.bind(id, { engine: binding.engine, accountId: binding.accountId });
+    if (!this.drafts.has(id) && this.pins?.kind?.(id)) this.changes.scope('pins');
     this.drafts.add(id);
     this.revertedDrafts.add(id);
     this.profiles.unbind(id);
@@ -2566,7 +2576,7 @@ export class Manager {
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
 
-    const peerChanged = msg.peer ? this.sessionStore.setPeer(id, msg.peer) : false;
+    if (msg.peer) this.recordPeer(id, cwd, msg.peer);
     this.foreground.begin(id);
     const messageId = msg.id ?? (client.trustedUserInput && this.capabilities ? randomUUID() : undefined);
     try {
@@ -2592,7 +2602,6 @@ export class Manager {
           if (clean.length > 0) this.replies?.record(id, msg.id, clean);
         }
         this.coordinator.recovery.releaseRecovery(id);
-        if (peerChanged) this.changed(id, cwd);
         this.dots.viewed(id);
       }, error => {
         if (messageId && this.dual.local.mailbox.messageState(id, messageId) === 'absent') this.capabilities?.ingress.revoke(id, messageId);
@@ -2765,10 +2774,8 @@ export class Manager {
   // ───────────── 排队消息 / 回退 ─────────────
 
   private emitQueue(id: string): void {
-    // 读取失败或隔离过滤了坏记录时，不能沿用上次的待投递结论。
-    this.coordinator.invalidateQueue(id);
     this.emit(id, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id),
-      items: this.dual.local.mailbox.queue(id, (pending, holds) => this.coordinator.recordQueue(id, pending, holds)) });
+      items: this.dual.local.mailbox.queue(id) });
   }
 
   /** 撤回成功后把信箱原文填回输入框。 */

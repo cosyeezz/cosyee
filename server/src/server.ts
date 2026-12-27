@@ -630,8 +630,6 @@ async function assembleServer(
     hasLiveRunner: id => manager.hasLiveRunner(id),
     activity: { delegateRecord, liveDelegateIndex: id => manager.liveDelegateIndex(id) },
     phase: id => manager.coordinator.state(id),
-    cachedPhase: id => manager.coordinator.cachedState(id),
-    bindingAccount: id => sessionStore.binding(id).accountId,
     actionableStop: id => {
       const stop = stops.get(id);
       return !!stop && stop.state !== 'retrying' && stop.state !== 'compacting';
@@ -650,6 +648,7 @@ async function assembleServer(
     peerOf: (id) => sessionStore.peer(id),
     createdByOf: (id) => sessionStore.createdBy(id),
     hasTalk: (id) => collabDb.hasLocalTurnForSession(id),
+    talkSessions: ids => collabDb.localTurnSessions(ids),
     hiddenOf: (id) => store.getSkillOptSession(id),
     peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),

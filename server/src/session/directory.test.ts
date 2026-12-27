@@ -1,3 +1,6 @@
+import type { StatementSync } from 'node:sqlite';
+import { CollabDb } from '../collab/db.js';
+import { SessionChanges } from './changes.js';
 import { Store } from '../engine/runtime/store.js';
 import { SessionMailbox } from './mailbox.js';
 import { createCoordinator } from './coordinator/index.js';
@@ -7,6 +10,90 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { cwd, directoryFixture, epoch, mixedDirectory, question } from './directoryFixture.js';
+
+it('真实 SQLite：1/20/100/1000 行目录和置顶的标题、互动、信箱 SELECT 不随行数增长', async () => {
+  const { open, write, dots } = directoryFixture();
+  const store = new Store(':memory:');
+  const db = new CollabDb(':memory:');
+  const box = new SessionMailbox({ store, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+  const coord = createCoordinator({ runners: new Map(), mailbox: () => box, recovery: {}, retry: {},
+    facts: () => ({}), flow: () => ({}) } as never);
+  const ids: string[] = [];
+  let limit = 1000;
+  const deps = { directoryState: () => coord.directoryState(), phase: (id: string) => coord.state(id),
+    hasTalk: (id: string) => db.hasLocalTurnForSession(id), accountOf: () => 'a', accountMissingOf: () => false,
+    pins: { list: () => ids.slice(0, limit).map(id => ({ id, cwd, kind: 'manual' as const })), isRunning: () => false } };
+  const { sessions } = open({ ...deps, talkSessions: list => db.localTurnSessions(list) });
+  const changes = new SessionChanges((id, dir) => sessions.cachedSummary(id, dir), f => {
+    if (f.dirs.length) throw Error('热目录不应降级');
+    JSON.stringify(f);
+  }, () => () => {});
+  const hot = (count: number) => {
+    for (const id of ids.slice(0, count)) changes.session(id, cwd);
+    return changes.flush();
+  };
+  vi.spyOn(fs, 'watch').mockImplementation(() => Object.assign(new EventEmitter(), { close() {} }) as fs.FSWatcher);
+  const counts: number[][] = [];
+  try {
+    for (const n of [1, 20, 100, 1000]) {
+      while (ids.length < n) {
+        const id = `s${ids.length}`;
+        write(id, ids.length, [question(id)]);
+        ids.push(id);
+        sessions.transcripts.titles.save(id, cwd, `标题${id}`, 'manual');
+        db.insertLocalTurn({ msg_id: id, session_id: id, origin: 'local', created_at: 1 });
+      }
+      await sessions.list(cwd);
+      const sql: string[] = [];
+      const { StatementSync } = process.getBuiltinModule('node:sqlite');
+      const spies = (['get', 'all', 'iterate'] as const).map(method => {
+        const original = StatementSync.prototype[method];
+        return vi.spyOn(StatementSync.prototype, method).mockImplementation(function(this: StatementSync, ...args: unknown[]) {
+          if (/SELECT/i.test(this.sourceSQL)) sql.push(this.sourceSQL);
+          return Reflect.apply(original, this, args);
+        });
+      });
+      const result: number[] = [];
+      for (const query of [() => sessions.list(cwd), () => sessions.pins()]) {
+        sql.length = 0;
+        const rows = await query();
+        expect(rows).toHaveLength(n);
+        expect(rows.every(r => r.talk && r.title === `标题${r.id}`)).toBe(true);
+        for (const table of ['titles', 'local_turn', 'inputs']) expect(sql.filter(q => q.includes(table)), table).toHaveLength(table === 'inputs' ? 2 : 1);
+        result.push(sql.length);
+      }
+      for (const size of [1, Math.min(n, 20)]) {
+        sql.length = 0;
+        await hot(size);
+        result.push(sql.length / size);
+      }
+      spies.forEach(s => s.mockRestore());
+      counts.push(result);
+      expect(result).toEqual(counts[0]);
+    }
+    console.log('目录、置顶、单行、20 行每行 SELECT', counts);
+    const base = process.env.COSYEE_NOTIFY_BASE;
+    if (!base) return;
+    const baseline = await import(/* @vite-ignore */ base + '/server/src/session/sessionFixture.ts');
+    const old = baseline.testSessions(dots, deps);
+    try {
+      const sample = async (runs: (() => unknown)[]) => {
+        const values = runs.map(() => [] as number[]);
+        for (let i = 0; i < 110; i++) for (let j = 0; j < runs.length; j++) {
+          const k = (i + j) % runs.length;
+          const start = performance.now();
+          const rows = await runs[k]!();
+          if (i >= 10) values[k]!.push(performance.now() - start);
+          if (Array.isArray(rows)) expect(rows).toHaveLength(limit);
+        }
+        return values.map(xs => { xs.sort((a,b) => a-b); return [xs[49], xs[94]]; });
+      };
+      console.log('目录 old/new', await sample([() => old.list(cwd), () => sessions.list(cwd)]));
+      console.log('单行/20行', await sample([() => hot(1), () => hot(20)]));
+      for (limit of [20, 100]) console.log('置顶', limit, await sample([() => sessions.pins()]));
+    } finally { old.transcripts.titles.close(); }
+  } finally { changes.dispose(); store.close(); db.close(); }
+}, 60000);
 
 it('目录及置顶每批只读一次信箱，坏消息只降级本行，整库失败不吞行且流程判断仍抛错', async () => {
   const { open, write } = directoryFixture();

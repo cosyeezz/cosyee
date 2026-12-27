@@ -39,6 +39,7 @@ export class DrainGate {
 type Runner = Pick<MainEngine, 'alive' | 'cwd' | 'status' | 'phase' | 'phaseToolUseId' | 'awaitingBackground' |
   'promptItems' | 'interrupt'> & { readonly turnId?: string; suspendTurn(): void };
 export interface DrainPorts {
+  drainingChanged?(): void;
   runners: ReadonlyMap<string, Runner>;
   mailbox(): Pick<SessionMailbox, 'holdReasons' | 'setFlowHolds' | 'pendingSessions' | 'hasPending' | 'directoryPending'> | undefined;
   dots(): Pick<DotState, 'markInflight' | 'clearInflight' | 'getInflight'>;
@@ -248,6 +249,7 @@ export class Drains {
     if (this.closed) return Promise.resolve({ sessions: {}, timedOut: false, cancelled: true });
     if (this.all) return this.all;
     this.global.draining = this.global.holding = true;
+    this.ports.drainingChanged?.();
     for (const id of this.ids()) this.syncFlowHolds(id);
     const sessions: DrainSessionsResult['sessions'] = {};
     let timedOut = false, cancelled = false;
@@ -295,7 +297,9 @@ export class Drains {
   }
   cancelDrainSessions() {
     if (!this.draining && !this.holdingForRestart) return;
+    const wasDraining = this.global.draining;
     this.global.draining = this.global.holding = false;
+    if (wasDraining) this.ports.drainingChanged?.();
     this.all = undefined;
     for (const id of new Set([...this.ids(), ...this.records.keys(), ...this.waits.keys()])) this.cancel(id, 'global');
     if (!this.closed) {
