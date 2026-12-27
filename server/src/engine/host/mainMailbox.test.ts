@@ -1212,6 +1212,29 @@ it.each(['新建记录', '改期', '同值重写', '后来一轮引擎写停', '
   }
 });
 
+it('会话正在切换账号时手动重试报错，不启动引擎也不改停止记录', async () => {
+  const { h, f, start } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }, { id: 'b', label: 'B', placement: 'host' }] });
+  await start();
+  const retry = h.manager.coordinator.retry;
+  h.manager['cwdOf'].delete(SID);
+  h.sessionStore.setConfig(SID, CONFIG);
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+  const held = h.stop;
+  const create = vi.spyOn(h.dual, 'create');
+  let release!: (cwd: null) => void;
+  const lookup = new Promise<null>(resolve => { release = resolve; });
+  const find = vi.spyOn(retry['p'].sessions, 'findCwd').mockReturnValueOnce(lookup);
+  const switching = h.manager.switchSessionAccount(SID, 'b');
+  try {
+    await until(() => find.mock.calls.length);
+    expect(await retry.now(SID)).toEqual({ ok: false, error: '会话正在切换账号' });
+    expect(create).not.toHaveBeenCalled();
+    expect(f.starts()).toEqual([]);
+    expect(h.stops.isCurrent(SID, held)).toBe(true);
+    expect(h.stop).toEqual(held);
+  } finally { release(null); await switching; }
+});
+
 it.each(['改期', '手动重试'])('到点换号选配置期间%s：只执行用户动作', async mode => {
   const { h, start } = setup();
   await start();
