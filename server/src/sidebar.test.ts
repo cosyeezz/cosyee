@@ -91,7 +91,7 @@ describe('Pins：手动 / 自动置顶', () => {
   });
 
   it('手动置顶按置顶时间正序，排在自动置顶之前', () => {
-    pins.onRunning('auto1', CWD, true);
+    pins.onStatus('auto1', CWD, true);
     now += 1000;
     pins.pin('m1', CWD);
     now += 1000;
@@ -125,7 +125,7 @@ describe('Pins：手动 / 自动置顶', () => {
   });
 
   it('开始执行就自动置顶；执行期间永不过期', () => {
-    expect(pins.onRunning('a', CWD, true)).toBe(true);
+    expect(pins.onStatus('a', CWD, true)).toBe(true);
     expect(pins.kind('a')).toBe('auto');
     now += 5 * AUTO_PIN_IDLE_MS;
     vi.advanceTimersByTime(5 * AUTO_PIN_IDLE_MS);
@@ -134,9 +134,9 @@ describe('Pins：手动 / 自动置顶', () => {
   });
 
   it('停止后从停止时刻起空闲满 15 分钟自动失效，并回调 onExpire（不需要刷新）', () => {
-    pins.onRunning('a', CWD, true);
+    pins.onStatus('a', CWD, true);
     now += 2 * AUTO_PIN_IDLE_MS; // 跑了很久
-    pins.onRunning('a', CWD, false); // 此刻停止
+    pins.onStatus('a', CWD, false); // 此刻停止
     now += AUTO_PIN_IDLE_MS - 1000;
     vi.advanceTimersByTime(AUTO_PIN_IDLE_MS - 1000);
     expect(pins.kind('a')).toBe('auto');
@@ -149,8 +149,8 @@ describe('Pins：手动 / 自动置顶', () => {
   });
 
   it('touch（回合结束）顺延到期时间', () => {
-    pins.onRunning('a', CWD, true);
-    pins.onRunning('a', CWD, false);
+    pins.onStatus('a', CWD, true);
+    pins.onStatus('a', CWD, false);
     now += AUTO_PIN_IDLE_MS - 1000;
     pins.touch('a');
     now += AUTO_PIN_IDLE_MS - 1000;
@@ -160,20 +160,20 @@ describe('Pins：手动 / 自动置顶', () => {
   });
 
   it('取消自动置顶：即使还在执行也隐藏，下次开始执行再回来', () => {
-    pins.onRunning('a', CWD, true);
+    pins.onStatus('a', CWD, true);
     pins.unpin('a');
     expect(pins.kind('a')).toBeNull();
     expect(pins.list()).toEqual([]);
-    pins.onRunning('a', CWD, false);
-    expect(pins.onRunning('a', CWD, true)).toBe(true);
+    pins.onStatus('a', CWD, false);
+    expect(pins.onStatus('a', CWD, true)).toBe(true);
     expect(pins.kind('a')).toBe('auto');
   });
 
   it('手动置顶的会话开始执行不会产生自动置顶；手动置顶会盖掉自动置顶', () => {
     pins.pin('m', CWD);
-    expect(pins.onRunning('m', CWD, true)).toBe(false);
+    expect(pins.onStatus('m', CWD, true)).toBe(false);
     expect(store.state.autoPinned.m).toBeUndefined();
-    pins.onRunning('x', CWD, true);
+    pins.onStatus('x', CWD, true);
     pins.pin('x', CWD);
     expect(store.state.autoPinned.x).toBeUndefined();
     expect(pins.kind('x')).toBe('manual');
@@ -182,7 +182,7 @@ describe('Pins：手动 / 自动置顶', () => {
   it('已删除的会话不能置顶，也不会被自动置顶', () => {
     store.state.deleted.d = { cwd: CWD, title: 't', deletedAt: 1 };
     expect(() => pins.pin('d', CWD)).toThrow(/已删除/);
-    expect(pins.onRunning('d', CWD, true)).toBe(false);
+    expect(pins.onStatus('d', CWD, true)).toBe(false);
     expect(pins.kind('d')).toBeNull();
   });
 
@@ -629,11 +629,11 @@ describe('HTTP 接口', () => {
 
   it('执行中的新会话（记录文件还没写出来）在 /api/pins 里有占位行，停止后不再返回', async () => {
     const C = '22222222-3333-4444-8555-666666666666';
-    srv.pins.onRunning(C, wsDir, true);
+    srv.pins.onStatus(C, wsDir, true);
     const pins = await get('/api/pins');
     expect(pins).toHaveLength(1);
     expect(pins[0]).toMatchObject({ id: C, cwd: wsDir, title: '', pinned: 'auto' });
-    srv.pins.onRunning(C, wsDir, false);
+    srv.pins.onStatus(C, wsDir, false);
     expect(await get('/api/pins')).toEqual([]);
     srv.pins.clear(C);
   });
