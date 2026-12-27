@@ -28,7 +28,7 @@ import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from '.
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { EngineFault, fault, type DriverProcess } from '../engine/contract.js';
-import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
+import { familyHasVmDirectory, isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
 import { ensureLinks } from './links.js';
 import { lstat } from './fs.js';
 import { cleanupStagingDirs, commitStagedAccount, discardStagingDirSync, type LoginCommit } from './loginStaging.js';
@@ -592,7 +592,7 @@ export class Accounts {
 
   /** 独立目录的凭据不能用于本机进程或请求。 */
   private noHost(dir: string | null | undefined): boolean {
-    return this.isolated(dir) || isIsolatedDir(dir, 'kirocli');
+    return familyHasVmDirectory('claude', dir);
   }
 
   /** Kiro 本机与虚拟机的登录互不通用 */
@@ -2431,8 +2431,9 @@ export class Accounts {
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (!this.current(id, row.generation) || (!manual && row.disabled)) throw new HttpError(409, '账号状态已变化');
     if (!row.place) throw new HttpError(409, '请先选择运行位置');
-    if ((row.place === 'vm') !== (isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli'))) throw new HttpError(409, '账号目录与运行位置不符');
-    const blocked = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli') ? undefined : this.deps.hostBlocked?.(id);
+    const isolated = familyHasVmDirectory(row.family, row.dir);
+    if ((row.place === 'vm') !== isolated) throw new HttpError(409, '账号目录与运行位置不符');
+    const blocked = isolated ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) throw new HttpError(409, blocked);
     caller?.throwIfAborted();
     const existing = this.testing.get(id);

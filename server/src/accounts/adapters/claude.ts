@@ -12,7 +12,7 @@ import {
 } from '@cosyee/shared';
 import { fault } from '../../engine/contract.js';
 import { accountsRoot, baseClaudeHome } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -60,8 +60,8 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
   return {
     kind,
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -91,7 +91,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : accountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : accountsRoot();
     },
     defaultAccountDir() {
       return deps.defaultAccountDir ? deps.defaultAccountDir() : baseClaudeHome();
@@ -126,8 +126,8 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
   return {
     kind,
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -166,7 +166,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : accountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : accountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'API 账号不支持本机默认账号目录');

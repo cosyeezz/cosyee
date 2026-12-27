@@ -1,17 +1,33 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { ACCOUNT_KIND_ENGINE, MAIN_ENGINE_IDS, MAIN_ENGINES, isMainEngineId, supportsVm, type AccountFamily, type AccountKind } from '@cosyee/shared';
 import { cosyeeHome, isSafeId, normalizeDir, pathKey } from '../paths.js';
 
-const TYPE_RE = /^[a-z0-9_-]{1,32}$/;
 const RESERVED_NAMES = new Set(['default', 'shared']);
 const WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i;
 
 /** 虚拟机隔离模式下的账号根目录：<cosyeeHome()>/engine-isolated/accounts/<type> */
-export function isolatedAccountsRoot(type = 'claude'): string {
-  if (typeof type !== 'string' || !TYPE_RE.test(type)) {
+export function isolatedAccountsRoot(type: string): string {
+  if (!isMainEngineId(type)) {
     throw new Error(`非法的独立账号类型: ${String(type)}`);
   }
   return path.join(cosyeeHome(), 'engine-isolated', 'accounts', type);
+}
+
+export function vmAccountRoot(kind: AccountKind): string {
+  const type = ACCOUNT_KIND_ENGINE[kind];
+  if (!supportsVm(type)) throw new Error(`引擎 ${type} 暂不支持在虚拟机中运行`);
+  return isolatedAccountsRoot(type);
+}
+
+export function ownsVmDirectory(kind: AccountKind, dir: string | null | undefined): boolean {
+  const type = ACCOUNT_KIND_ENGINE[kind];
+  return supportsVm(type) && isIsolatedDir(dir, type);
+}
+
+/** 阻止同族不同类型的隔离凭据被当成本机凭据读取。 */
+export function familyHasVmDirectory(family: AccountFamily, dir: string | null | undefined): boolean {
+  return MAIN_ENGINE_IDS.some(type => MAIN_ENGINES[type].family === family && supportsVm(type) && isIsolatedDir(dir, type));
 }
 
 function checkRealDirOrMissing(p: string): boolean {
@@ -29,9 +45,9 @@ function checkRealDirOrMissing(p: string): boolean {
  * - 先规范化路径（兼容 Windows 大小写与斜杠差异），拒绝越界与非法名称；
  * - 拒绝独立根（及其 engine-isolated/accounts 祖先）或账号目录本身是符号链接 / junction。
  */
-export function isIsolatedDir(dir: string | null | undefined, type = 'claude'): boolean {
+export function isIsolatedDir(dir: string | null | undefined, type: string): boolean {
+  if (!isMainEngineId(type)) throw new Error('未登记的引擎类型');
   if (typeof dir !== 'string' || !dir || dir.includes('\0') || !path.isAbsolute(dir)) return false;
-  if (typeof type !== 'string' || !TYPE_RE.test(type)) return false;
   if (dir.split(/[\\/]+/).includes('..')) return false;
 
   const homeAbs = normalizeDir(cosyeeHome());

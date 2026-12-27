@@ -12,7 +12,7 @@ import {
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { codebuddyAccountsRoot } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -43,8 +43,8 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
   return {
     kind,
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -83,7 +83,7 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : codebuddyAccountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : codebuddyAccountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'CodeBuddy 账号不支持本机默认账号目录');

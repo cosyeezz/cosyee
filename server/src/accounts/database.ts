@@ -16,17 +16,9 @@ import {
   listField, localFamilies, modelMap, natural, panelKey, prepareLegacy, projectFields, rollbackBindings, runs, stored, text,
   type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
 } from './account-migration.js';
-import { isIsolatedDir } from './isolated.js';
-import { ROUTE_HOST_ONLY_ENGINES } from './route.js';
+import { ownsVmDirectory } from './isolated.js';
+import { kindOfRecord } from './record-kind.js';
 export type { AccountApi, AccountFields, AccountLegacy, AccountRollback } from './account-migration.js';
-
-const ISOLATED_DIR_BY_FAMILY: Partial<Record<AccountFamily, string>> = {
-  claude: 'claude',
-  agy: 'agy',
-};
-const API_KIND_DIR_TYPE: Partial<Record<string, string>> = {
-  kiro: 'kirocli',
-};
 
 export interface AccountDatabaseOptions {
   file: string;
@@ -765,9 +757,8 @@ export class AccountDatabase {
           this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, family, a.id);
           affected.touchPlace({ family, id: a.id });
         } else {
-          const dirType = (change.api?.kind ? API_KIND_DIR_TYPE[change.api.kind] : undefined) ?? ISOLATED_DIR_BY_FAMILY[family];
           let resolved: AccountPlace | null;
-          if (dirType && !ROUTE_HOST_ONLY_ENGINES.has(family) && a.dir && isIsolatedDir(a.dir, dirType)) {
+          if (ownsVmDirectory(kindOfRecord(change), a.dir)) {
             resolved = 'vm';
           } else {
             const bindingStatus: NodeBindingStatus = this.nodeBindingCheck?.(family, a.id, change.api?.kind) ?? 'none';

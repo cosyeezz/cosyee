@@ -1074,47 +1074,7 @@ async function assembleServer(
   topologySources.push = msg => broadcastGlobal(msg);
   topologySources.accounts = async () => {
     if (!accountsOpen()) return [];
-    const rows: import('./egress/topology.js').TopologyAccount[] = [];
-    for (const a of codexAccounts?.list({ probe: false }).list ?? []) {
-      rows.push({ ref: { machine: 'local', type: 'codex', accountId: a.id }, label: a.label || a.email || a.id,
-        groupLabel: 'Codex', icon: 'codex', state: 'unknown', isDefault: !!a.isDefault });
-    }
-    for (const a of piAccounts?.list().list ?? []) {
-      rows.push({ ref: { machine: 'local', type: 'pi', accountId: a.id }, label: a.label || a.email || a.providerName || a.id,
-        groupLabel: 'Pi', icon: 'pi', state: 'unknown', isDefault: false });
-    }
-    // 其余引擎还不能在虚拟机里运行，只列出来说明原因，不能选节点。
-    const waiting = (type: string, groupLabel: string, list: { id: string; label: string; isDefault?: boolean }[]) => {
-      for (const a of list) {
-        rows.push({ ref: { machine: 'local', type, accountId: a.id }, label: a.label, groupLabel, icon: type,
-          state: 'unknown', isDefault: !!a.isDefault, unsupported: '虚拟机里还不能运行' });
-      }
-    };
-    for (const a of accounts?.list().list ?? []) {
-      if (a.kiro?.vm) {
-        rows.push({ ref: { machine: 'local', type: 'kirocli', accountId: a.id }, label: a.label || a.kiro.email || a.id, groupLabel: 'Kiro',
-          icon: 'kiro', state: 'unknown', isDefault: false });
-        continue;
-      }
-      const unsupported = a.kiro || a.codebuddy ? '桥接账号不能在虚拟机里使用'
-        : isIsolatedDir(accounts?.dirFor(a.id)) ? undefined : '请重新添加账号，在虚拟机里登录';
-      rows.push({ ref: { machine: 'local', type: 'claude', accountId: a.id }, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id),
-        groupLabel: 'Claude', icon: 'claude', state: 'unknown', isDefault: a.isDefault, ...(unsupported && { unsupported }) });
-    }
-    for (const a of agyAccounts?.list({ probe: false }).list ?? []) {
-      rows.push({ ref: { machine: 'local', type: 'agy', accountId: a.id }, label: a.label || a.email || a.id, groupLabel: 'Agy', icon: 'agy',
-        state: 'unknown', isDefault: a.isDefault, ...(!agyAccounts?.accountFor(a.id) && { unsupported: '请重新添加账号，在虚拟机里登录' }) });
-    }
-    const hostOnly = (type: string, groupLabel: string, list: { id: string; label: string; isDefault?: boolean }[]) => {
-      for (const a of list) {
-        rows.push({ ref: { machine: 'local', type, accountId: a.id }, label: a.label, groupLabel, icon: type,
-          state: 'unknown', isDefault: !!a.isDefault, directOnly: '还不能在虚拟机里运行，只能直连' });
-      }
-    };
-    hostOnly('codebuddy', 'CodeBuddy', (codebuddyAccounts?.list({ probe: false }).list ?? []).map(a =>
-      ({ id: a.id, label: a.label || a.nickname || a.id })));
-    hostOnly('dsh', 'DSH', (dshAccounts?.list({ probe: false }).list ?? []).map(a => ({ id: a.id, label: a.label || a.email || a.id })));
-    return rows;
+    return accountSnapshots.topologyAccounts();
   };
   const claudeListeners = new Set<() => void>();
   const codexListeners = new Set<() => void>();

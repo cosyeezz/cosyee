@@ -12,7 +12,7 @@ import {
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { agyAccountsRoot } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -44,8 +44,8 @@ export function createAgyAdapter(deps: AgyAdapterDeps): AccountAdapter {
   return {
     kind,
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -75,7 +75,7 @@ export function createAgyAdapter(deps: AgyAdapterDeps): AccountAdapter {
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : agyAccountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : agyAccountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'Antigravity 账号不支持本机默认账号目录');

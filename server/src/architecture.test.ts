@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { MAIN_ENGINE_IDS, supportsVm } from '@cosyee/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
   compareRuleR1,
@@ -32,6 +33,47 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../..');
 const exceptionsPath = path.join(here, 'architecture/exceptions.json');
+
+// 既检查数组/Set、对象键，也检查顺序不同的短路比较；名单随登记表变化。
+function duplicateVmLists(source: string): number[] {
+  const sf = ts.createSourceFile('vm.ts', source, ts.ScriptTarget.Latest, true);
+  const groups = [true, false].map(vm => MAIN_ENGINE_IDS.filter(id => supportsVm(id) === vm).sort().join(','));
+  const lines: number[] = [];
+  function visit(node: ts.Node) {
+    let names: string[] = [];
+    if (ts.isArrayLiteralExpression(node)) names = node.elements.filter(ts.isStringLiteral).map(e => e.text);
+    if (ts.isObjectLiteralExpression(node)) names = node.properties.flatMap(p =>
+      p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? [p.name.text] : []);
+    if (ts.isBinaryExpression(node) && [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(node.operatorToken.kind)) {
+      const collect = (n: ts.Node) => {
+        if (ts.isStringLiteral(n)) names.push(n.text);
+        else if (ts.isBinaryExpression(n) || ts.isParenthesizedExpression(n)) ts.forEachChild(n, collect);
+      };
+      collect(node);
+    }
+    if (names.length > 1 && groups.includes(names.sort().join(','))) lines.push(sf.getLineAndCharacterOfPosition(node.getStart()).line + 1);
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+  return lines;
+}
+
+it('账号位置、拓扑和浏览器身份不得另列虚拟机或本机引擎', () => {
+  const vm = MAIN_ENGINE_IDS.filter(supportsVm).reverse();
+  expect(duplicateVmLists(`new Set(${JSON.stringify(vm)})`)).toEqual([1]);
+  expect(duplicateVmLists(`const labels = {${vm.map(id => `${id}: 1`)}}`)).toEqual([1]);
+  expect(duplicateVmLists(vm.map(id => `type === '${id}'`).join(' || '))).toEqual([1]);
+  for (const dir of ['accounts', 'egress', 'browser']) {
+    for (const name of fs.readdirSync(path.join(here, dir), { recursive: true, encoding: 'utf8' })) {
+      if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue;
+      expect(duplicateVmLists(fs.readFileSync(path.join(here, dir, name), 'utf8')), `${dir}/${name}`).toEqual([]);
+    }
+  }
+  const server = fs.readFileSync(path.join(here, 'server.ts'), 'utf8');
+  const catalog = server.match(/topologySources\.accounts = async \(\) => \{([\s\S]*?)\n  \};/)?.[1];
+  expect(catalog).toContain('accountSnapshots.topologyAccounts()');
+  expect(catalog).not.toMatch(/\.list\(|directOnly|unsupported|groupLabel/);
+});
 
 /** 在内存中构建微型 TypeScript Program，避免向 server/src 写入任何探针文件 */
 function createInMemoryProgram(files: Record<string, string>): {

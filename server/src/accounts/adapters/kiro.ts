@@ -1,6 +1,5 @@
 import { kindOfRecord } from '../record-kind.js';
 import {
-  ACCOUNT_KIND_ENGINE,
   familyOfKind,
   type AccountActionName,
   type AccountActionPayloadMap,
@@ -13,7 +12,7 @@ import {
 } from '@cosyee/shared';
 import { fault } from '../../engine/contract.js';
 import { accountsRoot } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -43,13 +42,12 @@ export interface KiroAdapterDeps {
 export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
   const kind = 'kiro' as const;
   const family: AccountFamily = familyOfKind(kind);
-  const isolatedType = ACCOUNT_KIND_ENGINE[kind];
 
   return {
     kind,
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -142,7 +140,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(isolatedType) : accountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : accountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'Kiro 账号不支持本机默认账号目录');

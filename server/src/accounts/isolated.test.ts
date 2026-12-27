@@ -216,7 +216,7 @@ describe('独立账号目录（isolated）', () => {
       const { accounts, store } = await openAccounts();
       seedSyntheticLocalEnv();
 
-      expect(isIsolatedDir(accounts.dirFor(existingVmAccount(store, '待登录')))).toBe(true);
+      expect(isIsolatedDir(accounts.dirFor(existingVmAccount(store, '待登录')), 'claude')).toBe(true);
 
       const apiId = await accounts.saveApi({
         label: '本机API',

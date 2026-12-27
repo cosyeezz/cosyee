@@ -34,6 +34,8 @@ paths:
 - Web 先校验整链，再从本地版本接上。已收版本跳过，同一提交先到 WS 或先到 HTTP 都只应用一次。按集合校验增删键，软移除可同帧从 `rows` 删除、加入 `removed`。未变行复用。缺口、坏帧、旧接口无版本回执或 `proxy.state.accountRevision` 领先时合并补读。在途增量按新基线重放，仍落后最多再追读一次。服务端重建成功发的零基线空帧只提示补读，不能凭空推进数据。
 - `useAppAccountSnapshot` 在 bootstrap 成功后按主目录与授权周期订阅。断线重连补读，切目录、失权或重新授权先屏蔽旧视图，再清订阅、缓存和在途回执。旧请求的成功、错误或迟到的失权响应不能覆盖新身份。打开[管理面板](account-menu.md)、热切会话不逐族查登录、刷额度或预拉模型。
 
+首次回填和新增账号根据 `kindOfRecord`、`ACCOUNT_KIND_ENGINE`、`ownsVmDirectory` 判断隔离归属。API 随 Claude，Kiro 共用 Claude 表但目录归 `kirocli`，检查旧节点绑定时两种引用都要看。`familyHasVmDirectory` 只用于防止同族隔离凭据被误当成本机凭据。拓扑由 `AccountSnapshotIndex.topologyAccounts()` 单独投影，目录只在进程内弱关联，不进入账号快照或拓扑响应。
+
 ### 展示和委派
 
 每类账号行都必须返回 `place`（`host`、`vm` 或未选的 `null`），不能省略。本机和虚拟机账号共用列表；未选位置的行保留展示，不进入默认池和委派候选。新建时指定位置，重登按库中位置选登录器，不能通过重登改位置。Claude、Agy、Kiro 服务的 `isolated(dir)` 只检查各自的隔离目录，不代替账号 `place`；重登时两者不一致必须拒绝。

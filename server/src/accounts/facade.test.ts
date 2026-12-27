@@ -40,7 +40,8 @@ import { API_FILE } from './api-config.js';
 import { replaceAuthFiles } from './fs.js';
 import { sanitizeLoginMessage } from './loginFlow.js';
 import { cleanupStagingDirs, commitStagedAccount, hasStagingMarker, LOGIN_STAGING_MARKER } from './loginStaging.js';
-import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from './route.js';
+import { supportsVm } from '@cosyee/shared';
+import { createRouteResolver } from './route.js';
 import type {
   AdapterLoginContext,
   AdapterLoginHandle,
@@ -885,7 +886,7 @@ describe('真实管理器延迟提交', () => {
 });
 
 describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B1/B5）', () => {
-  it('B1/B5：capabilities 完整暴露各类型登录方式与字段、canMoveLocalDefault、ROUTE_HOST_ONLY_ENGINES 与强类型 runAction', async () => {
+  it('B1/B5：capabilities 完整暴露各类型登录方式与字段、canMoveLocalDefault、引擎位置与强类型 runAction', async () => {
     const db = createMemoryDb();
     openDbs.push(db);
     const root = createTempDir();
@@ -912,7 +913,7 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     const caps = facade.capabilities();
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
     for (const hostOnlyKind of ['codex', 'pi', 'dsh', 'codebuddy'] as const) {
-      expect(ROUTE_HOST_ONLY_ENGINES.has(hostOnlyKind)).toBe(true);
+      expect(supportsVm(hostOnlyKind)).toBe(false);
       expect(caps[hostOnlyKind].places).toEqual(['host']);
       expect(caps[hostOnlyKind].vmUnavailableReason).toBeTruthy();
     }

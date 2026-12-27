@@ -11,7 +11,7 @@ import {
 } from '@cosyee/shared';
 import { baseCodexHome, codexAccountsRoot } from '../../paths.js';
 import { kindOfRecord } from '../record-kind.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -44,8 +44,8 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
   return {
     kind,
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -97,7 +97,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : codexAccountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : codexAccountsRoot();
     },
     defaultAccountDir() {
       return deps.defaultAccountDir ? deps.defaultAccountDir() : baseCodexHome();

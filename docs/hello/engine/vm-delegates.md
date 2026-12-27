@@ -2,7 +2,7 @@
 
 服务始终运行新引擎（`server/src/engine/`），主会话与七种委派均走新引擎链路。
 
-- `server/src/server.ts` 的 `startServer` 可从受信进程参数 `enginePlacement` 接收 `routing`、`codexGuest` 等放置配置；未传时按界面「运行设置」保存的 `placement`（`direct` 本机或 `wsl2` 虚拟机）启动，不得从请求体或会话参数构造适配器。
+- 账号能否使用虚拟机只看 `shared/src/protocol.ts` 中的 `MAIN_ENGINES.vm`（`supportsVm`），不看是否已有客体驱动或安装包。Claude、Antigravity、Kiro 已开放，Codex、Pi、DeepSeek、CodeBuddy 仍只能本机。`RouteResolver` 先拒绝未登记引擎；未开放引擎被写成虚拟机时明确报错，不改走本机。不得从请求体或会话参数构造适配器。
 - server/src/vm/runtimeBridge.ts 返回 machine、gate、bindings、sandbox。server/src/engine/host/assemble.ts 只接受本机及同一账号闸门，经 RuntimeRegistry 的 placement 校验每个账号。direct 模式下无命名空间为宿主执行，不代表宿主绕开系统代理；虚拟机账号未选择出口则拒绝执行，不回落宿主。绑定代理时缺失沙箱或网关故障必须拒绝。
 - server/src/engine/host/bindLocalDelegates.ts 在监听与恢复前一起替换两项后端。登记时读取账号，不启动驱动探测。可用性缓存仅供路由参考，实际运行仍由 Runtime 复查。delegateBackend.ts 通过 consumers/session.ts 和 turn.ts 使用公开会话，恢复须核对用途、账号及目录。
 - engine/host/appTools.ts 处理无人值守委派的独立资源。首次 open 在分配会话编号前先解析策略。此时无主会话工具、技能目录或默认 MCP。未经授权的附加服务和技能拒绝。engine/resources/application.ts 将客体常驻技能目录映射到客体路径，项目内使用现有挂载，项目外申请只读挂载。按需正文完整目录交付仍须联验。

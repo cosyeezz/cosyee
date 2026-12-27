@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CodexAccounts } from '../../accounts/codex.js';
 import { PiAccounts } from '../../accounts/pi.js';
-import { ROUTE_HOST_ONLY_ENGINES } from '../../accounts/route.js';
+import { supportsVm } from '@cosyee/shared';
 import { StateStore } from '../../workspaces.js';
 import { piPlacement } from './piPlacement.js';
 
@@ -176,7 +176,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
   });
 
   it('保留客体装配但生产路由不放行 codex 与 pi', () => {
-    expect(ROUTE_HOST_ONLY_ENGINES.has('codex')).toBe(true);
-    expect(ROUTE_HOST_ONLY_ENGINES.has('pi')).toBe(true);
+    expect(supportsVm('codex')).toBe(false);
+    expect(supportsVm('pi')).toBe(false);
   });
 });

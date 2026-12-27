@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef } from '@cosyee/shared';
+import { MAIN_ENGINE_IDS, supportsVm, DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
 import {
   createRouteResolver,
   nodeIdFromTopologyConfig,
-  ROUTE_HOST_ONLY_ENGINES,
 } from './route.js';
 
 const ref = (type: string, accountId: string): AccountRef => ({ machine: 'local', type, accountId });
@@ -61,7 +60,7 @@ describe('createRouteResolver', () => {
   });
 
   it('规则 4：只能本机的四类引擎（codex/pi/dsh/codebuddy）填 vm 时明确报错，不悄悄改到本机', () => {
-    expect([...ROUTE_HOST_ONLY_ENGINES].sort()).toEqual(['codebuddy', 'codex', 'dsh', 'pi']);
+    expect(MAIN_ENGINE_IDS.filter(type => !supportsVm(type)).sort()).toEqual(['codebuddy', 'codex', 'dsh', 'pi']);
 
     const places = new Map<string, AccountPlace>([
       ['codex:a1', 'vm'],
