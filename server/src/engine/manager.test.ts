@@ -142,7 +142,7 @@ it('列表按已知类型读取时保留未知引擎的历史和账号', async (
   expect(await sessions.list(root)).toMatchObject([{ id, engine: undefined, account: 'old' }]);
 });
 
-it.each([undefined, 'claude', 'agy', 'retired'])('未知绑定拒绝 WS 发送和内部执行，指定类型 %s', engine => {
+it.each([undefined, 'claude', 'agy', 'retired'])('未知绑定拒绝 WS 发送和内部执行，指定类型 %s', async engine => {
   const old = { engine: 'retired', accountId: 'old', nativeId: 'native' };
   fs.writeFileSync(path.join(root, 'session-engines.json'), JSON.stringify({ [id]: old }));
   const resolve = vi.fn();
@@ -157,7 +157,7 @@ it.each([undefined, 'claude', 'agy', 'retired'])('未知绑定拒绝 WS 发送�
   const cfg = { model: 'sonnet', effort: 'medium', engine };
   m.handle({ send } as never, { t: 'send', sessionId: id, cwd: root, text: 'test', config: cfg } as never);
   expect(send).toHaveBeenCalledWith({ t: 'error', message: '会话引擎不可用：retired' });
-  expect(() => m['sendInternal'](id, root, '继续', config)).toThrow('引擎不可用');
+  await expect(m['sendInternal'](id, root, '继续', config)).rejects.toThrow('引擎不可用');
   expect(() => m['createEngine'](id, root, false, config, false)).toThrow('引擎不可用');
   expect(build).not.toHaveBeenCalled();
   expect(resolve).not.toHaveBeenCalled();
@@ -614,9 +614,9 @@ it('等待启动恢复时不投递消息，启动后按实际绑定反向迁移 
   const create = vi.spyOn(m as any, 'createEngine');
   m.handle({ send: vi.fn() }, { t: 'send', sessionId: id, id, cwd: root, config: originalConfig, text: '追加', isNew: false });
   expect(stops.get(id)).toEqual(info);
-  expect(m['queueStore']?.read(id)).toMatchObject([{ text: '追加', state: 'held' }]);
+  expect(m['dual'].local.mailbox.entries(id)).toMatchObject([{ text: '追加', state: 'held' }]);
   expect(await m.switchSessionAccount(id, 'b')).toMatchObject({ ok: false, code: 409 });
-  m.startRecovery();
+  await m.startRecovery();
   await vi.waitFor(() => expect(stops.get(id)?.state).toBe('waiting'));
   expect(stops.get(id)?.error).toContain('服务重启');
   expect(engines.get(id)).toEqual(originalBinding.binding);

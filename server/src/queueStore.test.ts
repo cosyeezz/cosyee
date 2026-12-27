@@ -129,7 +129,6 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       dual: host.dual,
       dots,
       sessions: new Sessions(dots),
-      queues: qs,
     });
     managers.push(manager);
 
@@ -145,8 +144,8 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
 
     expect(manager.runnerCount).toBe(0);
     expect(host.runners).toEqual([]);
-    expect(qs.read(SID1)).toEqual([
-      expect.objectContaining({ id: m1, text: '排空消息A', state: 'held', heldReason: 'restart' }),
+    expect(host.dual.local.mailbox.entries(SID1)).toEqual([
+      expect.objectContaining({ id: m1, text: '排空消息A', state: 'held', heldReasons: ['restart'] }),
     ]);
     expect(queueSnapshots(msgs, SID1).at(-1)).toEqual([
       expect.objectContaining({ id: m1, text: '排空消息A', held: 'restart' }),
@@ -169,7 +168,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     await vi.waitFor(() => {
       expect(msgs.some((m) => m.t === 'queue.cancelled' && m.id === m1)).toBe(true);
     });
-    expect(qs.read(SID1)).toEqual([]);
+    expect(host.dual.local.mailbox.entries(SID1)).toEqual([]);
     expect(fs.existsSync(qs.filePath(SID1))).toBe(false);
   });
 
@@ -201,14 +200,14 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       dual: host.dual,
       dots: dots2,
       sessions: { findCwd: async () => cwd } as any,
-      queues: qs2,
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
     managers.push(m2);
 
     // 启动瞬间：started 已被丢弃，pending / held 按原顺序保留
-    expect(qs2.read(SID1).map((m) => m.text)).toEqual([
+    await m2.startRecovery();
+    expect(host.dual.local.mailbox.queue(SID1).map((m) => m.text)).toEqual([
       '第一条待发消息',
       '第二条压缩暂存',
       '第三条重启暂存',
@@ -240,7 +239,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     expect(host.last(SID1).events.map((e) => (e as { type: string; text?: string }).text)).toEqual(sends.map((s) => s.text));
 
     // 发出后队列文件被删除，且通知订阅者队列清空
-    expect(qs2.read(SID1)).toEqual([]);
+    expect(host.dual.local.mailbox.entries(SID1)).toEqual([]);
     expect(fs.existsSync(qs2.filePath(SID1))).toBe(false);
     expect(queueSnapshots(subMsgs, SID1).at(-1)).toEqual([]);
   });
@@ -266,19 +265,18 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const host = fakeMainHost({ prepare: autoFinish });
     const store2 = stores.track(new StateStore(stateFile));
     const dots2 = new DotState(store2);
-    const qs2 = new QueueStore(dir);
     const m2 = new Manager({
       dual: host.dual,
       dots: dots2,
       sessions: { findCwd: async (id: string) => (id === SID2 ? cwd : null) } as any,
-      queues: qs2,
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
     managers.push(m2);
 
     // 启动时只清理 started，不主动拉起进程
-    expect(qs2.read(SID2).map((m) => m.id)).toEqual([id1, id2]);
+    await m2.startRecovery();
+    expect(host.dual.local.mailbox.queue(SID2).map((m) => m.id)).toEqual([id1, id2]);
     expect(m2.runnerCount).toBe(0);
 
     // 客户端订阅：快照带持久化队列，只展示不投递
@@ -301,10 +299,10 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       { id: id2, text: '恢复消息2' },
       { id: id3, text: '新消息' },
     ]);
-    await vi.waitFor(() => expect(qs2.read(SID2)).toEqual([]));
+    await vi.waitFor(() => expect(host.dual.local.mailbox.entries(SID2)).toEqual([]));
   });
 
-  it('forgetSession 时删除对应会话的队列文件', () => {
+  it('forgetSession 时清除已导入的会话消息，旧文件不再待导入', async () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
     const qs = new QueueStore(dir);
@@ -315,12 +313,17 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       dual: fakeMainHost().dual,
       dots,
       sessions: new Sessions(dots),
-      queues: qs,
       retryPollMs: 0,
     });
     managers.push(manager);
 
+    await manager.startRecovery();
+    const box = manager['dual'].local.mailbox;
+    expect(box.entries(SID1)).toMatchObject([{ text: '待删消息' }]);
+    expect(() => manager.forgetSession(SID1)).toThrow(/未完成/);
+    expect(await box.cancel(SID1, box.entries(SID1)[0]!.id)).toMatchObject({ ok: true });
     manager.forgetSession(SID1);
+    expect(box.entries(SID1)).toEqual([]);
     expect(fs.existsSync(qs.filePath(SID1))).toBe(false);
     expect(qs.read(SID1)).toEqual([]);
   });
@@ -372,7 +375,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
 
     // 再通过 startPeerTurn 发送：peers 变为 mac-a → 空闲 runner peerPrompt 不匹配 → 销毁重建并带 peerPrompt + source:'peer'
     const peerMsgId = randomUUID();
-    manager.startPeerTurn({
+    await manager.startPeerTurn({
       sessionId: SID1,
       cwd,
       config: CFG,
@@ -392,7 +395,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     // 同 peer 再次发送：peerPrompt 一致，复用同一空闲进程不重建
     await vi.waitFor(() => expect(secondRunner.status).toBe('idle'));
     expect(secondRunner.sends).toMatchObject([{ id: peerMsgId, source: 'peer' }]);
-    manager.startPeerTurn({
+    await manager.startPeerTurn({
       sessionId: SID1,
       cwd,
       config: CFG,
