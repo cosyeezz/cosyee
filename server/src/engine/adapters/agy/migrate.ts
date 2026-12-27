@@ -8,7 +8,6 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncType, SQLInputValue } from 'node:sqlite';
-import { agyAccountsRoot } from '../../paths.js';
 
 const require = createRequire(import.meta.url);
 function loadSqlite(): { DatabaseSync: typeof DatabaseSyncType } | null {
@@ -28,7 +27,7 @@ export interface MigrateSessionOptions {
   fromAccountId: string;
   toAccountId: string;
   /** 两个账号所在的根目录，默认本机登录的账号根 */
-  root?: string;
+  root: string;
 }
 
 export type MigrateSessionResult = { ok: true; sessionId: string } | { ok: false; reason: string };
@@ -41,7 +40,7 @@ function safeLstat(p: string): fs.Stats | null {
   }
 }
 
-function accountDir(accountId: string, root = agyAccountsRoot()): string {
+function accountDir(accountId: string, root: string): string {
   return path.join(path.resolve(root), accountId);
 }
 

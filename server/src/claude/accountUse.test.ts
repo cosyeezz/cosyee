@@ -6,7 +6,7 @@ import { Accounts, type AccountsDeps } from '../accounts/index.js';
 import { AccountDatabase, type AccountKey } from '../accounts/database.js';
 import { emptyFields } from '../accounts/account-migration.js';
 import { acquireAccountUse, accountUseCount, createAccountPurge } from '../accounts/account-purge.js';
-import { migrateSession } from '../delegate/migrate/codex.js';
+import { migrateSession } from '../engine/host/migrateCodex.js';
 import { Manager, type ManagerOptions } from './manager.js';
 import { executeAgent, type AgentDeps } from '../scheduler/executors/agent.js';
 import type { DelegateBackend } from '../delegate/backend.js';
@@ -36,7 +36,7 @@ function launchable(runner: FakeMain) {
   runner.inject = (...args) => { launch(); inject(...args); };
 }
 
-vi.mock('../delegate/migrate/codex.js', () => ({ migrateSession: vi.fn() }));
+vi.mock('../engine/host/migrateCodex.js', () => ({ migrateSession: vi.fn() }));
 
 let dir: string;
 let db: AccountDatabase;

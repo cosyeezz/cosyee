@@ -6,7 +6,8 @@ import {
   isAccountFamily, isDelegateAccountGroup, type AccountFamily, type AccountPlace, type ApiModelMap, type ApiAuthType, type KiroLoginMethod,
 } from '@cosyee/shared';
 import type { PersistedState, PiStoredAccount, StoredAccount } from '../workspaces.js';
-import { isSafeId, normalizeDir, pathKey } from '../paths.js';
+import { normalizeDir, pathKey } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { API_FILE, normalizeApiTag, normalizeModelMap, type ApiGroupMaps } from './api-config.js';
 
 export type LocalFamily = 'claude' | 'agy' | 'codex';

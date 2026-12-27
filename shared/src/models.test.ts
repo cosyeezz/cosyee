@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { modelEffortOptions, piEffortLabel, type ModelListItem } from './models.ts';
+import { fitEffortForModel, modelEffortOptions, piEffortLabel, type ModelListItem } from './models.ts';
+
+it('仅指定空档回退时过滤非法值、将全禁用视为无档位，不改变未知目录', () => {
+  const item = { value: 'p', displayName: 'P', efforts: ['vendor/custom', 'low'], unsupportedEfforts: ['low'] };
+  expect(fitEffortForModel('high', item, undefined, 'none')).toBe('none');
+  expect(fitEffortForModel('high', item)).toBe('vendor/custom');
+  expect(fitEffortForModel('high', { ...item, efforts: undefined }, undefined, 'none')).toBe('high');
+  expect(fitEffortForModel('high', { ...item, efforts: ['vendor/custom', 'custom'], defaultEffort: 'vendor/custom' }, undefined, 'none')).toBe('custom');
+});
 
 describe('piEffortLabel', () => {
   it('Pi 动态档位用短中文；off 归一为 none；未知 ID 原样保留', () => {

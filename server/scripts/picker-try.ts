@@ -1,9 +1,9 @@
-// Manual test:  npx -y tsx server/src/picker/try.ts [mixed|files|folders] [startDir]
-import { pick, supportsMixed, type PickMode } from './index.js';
+// Manual test:  npx -y tsx server/scripts/picker-try.ts [mixed|files|folders] [startDir]
+import { pick, supportsMixed, type PickMode } from '../src/picker/index.js';
 
 const mode = (process.argv[2] ?? 'mixed') as PickMode;
 if (!['mixed', 'files', 'folders'].includes(mode)) {
-  console.error('usage: try.ts [mixed|files|folders] [startDir]');
+  console.error('usage: picker-try.ts [mixed|files|folders] [startDir]');
   process.exit(2);
 }
 const startDir = process.argv[3];

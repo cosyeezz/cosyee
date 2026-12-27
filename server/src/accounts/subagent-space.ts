@@ -11,7 +11,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { baseClaudeHome, claudeJsonPath, isSafeId, pathKey, subagentAccountDir, subagentAccountsRoot } from '../paths.js';
+import { baseClaudeHome, claudeJsonPath, pathKey, subagentAccountDir, subagentAccountsRoot } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { readApiConfig } from './api-config.js';
 import { ensureLinks, removeLink, SUBAGENT_SHARED_DIRS, SUBAGENT_SHARED_FILES, SUBAGENT_UNLINK_DIRS, unlinkShared } from './links.js';
 

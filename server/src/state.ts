@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { SessionDot, StopInfo } from '@cosyee/shared';
-import { isSafeId } from './paths.js';
+import { isSafeId } from './engine/shared/pathIds.js';
 import type { StateStore } from './workspaces.js';
 
 /** 后台任务来源：claude=Claude 原生后台子代理/命令（随进程退出清零）；delegate=Antigravity 委派任务（独立于进程） */

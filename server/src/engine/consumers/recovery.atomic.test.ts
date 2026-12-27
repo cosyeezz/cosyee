@@ -1,4 +1,4 @@
-import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
+import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';

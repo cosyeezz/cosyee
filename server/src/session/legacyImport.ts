@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isMainEngineId, type EngineQueueItem } from '@cosyee/shared';
 import type { Store } from '../engine/runtime/store.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import type { HoldReason, IncomingMessage } from './types.js';
 
 export interface LegacyImportOptions {

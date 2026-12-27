@@ -14,7 +14,7 @@ import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { DelegateRecorder, type DelegateIndexEntry } from './delegate/recordFixture.js';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { HistoryFilter, sliceHistoryPage } from './transcript.js';

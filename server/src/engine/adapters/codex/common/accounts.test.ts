@@ -1,6 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { createAgyAdapter } from '../../agy/index.js';
-import { createCodexAdapter } from '../index.js';
+import { createAgyAdapter, createCodexAdapter } from '../../../host/codexFamily.js';
 
 it('Codex 账号只投影旧源 loggedIn 三态、统一 Codex 分组名并触发旧源探测', async () => {
   const entries = [

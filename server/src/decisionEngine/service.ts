@@ -7,7 +7,6 @@ import type {
 } from '@cosyee/shared';
 import { check, DecisionFailure, decodeDecision, encodeDecision, record, safeKey } from './protocol.js';
 
-export { decodeDecision, encodeDecision } from './protocol.js';
 export interface DecisionWire { url:string; headers:Record<string,string>; body:unknown }
 export type DecisionTransport=(wire:DecisionWire, signal:AbortSignal)=>Promise<unknown>;
 export type PrivateEndpoint=DecisionEndpoint & {secret?:string};

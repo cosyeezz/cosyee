@@ -2,11 +2,11 @@
 // 看清风险（缓存失效要重新写入的估算花费、执行中会等安全点），再「仅切换」或（会话因额度 / 出错停下时）「立即执行」。
 // 目标账号任一窗口剩余不足 5% 时醒目提示但不禁止。
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { effortsFor, fitEffortForModel, type Effort, type SessionConfig } from '@cosyee/shared';
+import type { Effort, SessionConfig } from '@cosyee/shared';
 import { fitConfigToModels, type ModelSource } from '../../app/useDraftModelMemory';
-import { codexModelEfforts, fitCodexEffort, followsModelEffort } from '../../core/effort';
+import { fitMainEffort, mainEffortOptions, usesAccountCatalog, usesDynamicCatalog } from '../../core/effort';
 import {
-  NO_MODEL_SOURCE, clampEffortFor, effortOptionList, effortSelectHint, effortSelectLabel, modelOptionList,
+  NO_MODEL_SOURCE, effortSelectHint, effortSelectLabel, modelOptionList,
 } from './modelPick';
 import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
@@ -111,19 +111,9 @@ export function defaultModelConfig(
   engine?: SessionConfig['engine'],
 ): SessionConfig {
   const fit = fitConfigToModels(memory?.[account] ?? defaults, src, defaults, engine);
-  if (followsModelEffort(engine)) {
-    const effort = fitCodexEffort(fit.effort, codexModelEfforts(fit.model, src.list));
-    return { ...fit, effort };
-  }
-  if (engine === 'pi') {
-    const model = Array.isArray(src.list) ? src.list.find((m) => m.value === fit.model) : undefined;
-    if (!model) return fit;
-    // 没记忆且全局默认模型不在这份列表里：落到第一项时用新模型的 defaultEffort（而不是占位的 medium/旧模型强度）
-    const useModelDefault = !memory?.[account] && fit.model !== defaults.model;
-    const effort = fitEffortForModel(useModelDefault ? undefined : fit.effort, model, undefined, 'none') ?? fit.effort;
-    return { ...fit, effort: effort as Effort };
-  }
-  const effort = clampEffortFor(fit.effort, fit.model, src);
+  // 动态目录回落到第一项时优先新模型的 defaultEffort，不带旧模型强度。
+  const useModelDefault = usesDynamicCatalog(engine) && !memory?.[account] && fit.model !== defaults.model;
+  const effort = fitMainEffort(engine, useModelDefault ? undefined : fit.effort, fit.model, src.list);
   return { ...fit, effort };
 }
 
@@ -189,8 +179,8 @@ export function SwitchAccountDialog({
   const selectable = !!target && !target.disabled;
   const needModels = !pickOnly && !!defaults && selectable;
   const src = (pick ? models?.[pick] : undefined) ?? NO_MODEL_SOURCE;
-  const missing = needModels && engine !== 'claude' && !Array.isArray(src.list);
-  const unavailable = needModels && engine !== 'claude' && src.list?.length === 0;
+  const missing = needModels && !usesAccountCatalog(engine) && !Array.isArray(src.list);
+  const unavailable = needModels && !usesAccountCatalog(engine) && src.list?.length === 0;
   // 目录未知时仍能改绑，只提交账号，不带上一个账号的模型或强度。
   const showModel = needModels && !unavailable && !missing;
   const modelLoading = !!(pick && models?.[pick]?.loading);
@@ -198,24 +188,23 @@ export function SwitchAccountDialog({
   const base = showModel ? defaultModelConfig(pick!, memory, defaults!, src, engine) : null;
   const ov = override && override.account === pick ? override : null;
   const model = showModel ? ov?.model ?? base!.model : null;
-  const effortOptions = model ? effortOptionList(model, src, engine) : [];
-  const legacyLevels = model && engine !== 'pi' ? effortsFor(model, src.list) : null;
-  const showEffort = !!model && effortOptions.length > 0 && (engine === 'pi' || !!legacyLevels);
-  const pi = engine === 'pi';
-  const effort = model ? clampEffortFor((ov?.effort ?? base!.effort) as Effort, model, src, engine) : null;
+  const dynamic = usesDynamicCatalog(engine);
+  const effortOptions = model ? mainEffortOptions(engine, model, src.list, 'switch') : [];
+  const showEffort = effortOptions.length > 0;
+  const effort = model ? fitMainEffort(engine, ov?.effort ?? base!.effort, model, src.list) : null;
   const modelOptions = useMemo(() => (showModel ? modelOptionList(src, model, engine) : []), [showModel, src, model, engine]);
   // 选的是会话当前账号：没改模型 / 思考程度就等于什么都没变，「仅切换」不可点
   const sameAccount = !pickOnly && !!target?.current;
   const unchanged = sameAccount && (!ov || ((ov.model ?? base?.model) === base?.model && (ov.effort ?? base?.effort) === base?.effort));
   const pickModel = (id: string) => {
     if (!pick) return;
-    setOverride({ account: pick, model: id, effort: clampEffortFor((effort ?? base!.effort) as Effort, id, src, engine) });
+    setOverride({ account: pick, model: id, effort: fitMainEffort(engine, effort ?? base!.effort, id, src.list) });
   };
   const pickEffort = (e: Effort) => {
     if (!pick) return;
     setOverride({ account: pick, model: model ?? undefined, effort: e });
   };
-  const includeEffort = showModel && !!effort && (engine === 'pi' || showEffort);
+  const includeEffort = showModel && !!effort && (dynamic || showEffort);
 
   const confirm = async (run: boolean) => {
     if (!pick || !selectable || busy || modelBlocked) return;
@@ -312,12 +301,12 @@ export function SwitchAccountDialog({
               options={missing ? [{ value: 'loading', label: '正在加载模型…', disabled: true }] : modelOptions.map((o) => ({
                 value: o.id,
                 label: o.label,
-                ...(pi && o.description && o.description !== o.label ? { title: o.description } : {}),
+                ...(dynamic && o.description && o.description !== o.label ? { title: o.description } : {}),
               }))}
               onValueChange={pickModel}
               renderOption={(o) => {
                 const desc = modelOptions.find((x) => x.id === o.value)?.description;
-                if (pi) return <span>{o.label}</span>;
+                if (dynamic) return <span>{o.label}</span>;
                 return desc ? <span>{o.label} · {desc}</span> : <span>{o.label}</span>;
               }}
             />
@@ -332,16 +321,16 @@ export function SwitchAccountDialog({
                 disabled={busy || modelLoading}
                 options={effortOptions.map((e) => ({
                   value: e.id,
-                  label: pi
+                  label: dynamic
                     ? effortSelectLabel(e)
                     : e.disabled
                       ? `${e.label}（${e.reason ?? '暂不支持'}）`
                       : e.description && e.description !== e.label ? `${e.label} · ${e.description}` : e.label,
-                  ...(pi ? { title: effortSelectHint(e) } : {}),
+                  ...(dynamic ? { title: effortSelectHint(e) } : {}),
                   disabled: e.disabled,
                 }))}
                 onValueChange={(v) => pickEffort(v as Effort)}
-                renderOption={pi ? (o) => {
+                renderOption={dynamic ? (o) => {
                   return <span>{o.label}</span>;
                 } : undefined}
               />

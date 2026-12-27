@@ -1,3 +1,4 @@
+import { fileAccountSites } from '../../host/claudeAccounts.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AccountEntry } from '@cosyee/shared';
 import { fault } from '../../contract.js';
 import { isolatedAccountsRoot } from '../../../accounts/isolated.js';
-import { encodeCwd } from '../../../paths.js';
+import { encodeCwd } from '../../shared/pathIds.js';
 import { AccountSites, type AccountOptions, type ClaudeBridge } from './accounts.js';
 
 let base: string;
@@ -26,7 +27,7 @@ beforeEach(async () => {
   await fs.mkdir(isoDir, { recursive: true });
   row = { id: 'extra', label: '额外', active: true, name: null, plan: null, isDefault: false, loggedIn: true };
   isoRow = { id: 'iso1', label: '隔离', active: false, name: null, plan: null, isDefault: false, loggedIn: true };
-  options = { machine: 'test', baseHome: base, platform: 'win32',
+  options = { ...fileAccountSites(), machine: 'test', baseHome: base, platform: 'win32',
     accounts: {
       listAsync: async () => ({ list: [row, isoRow, { ...row, id: 'default', active: false, isDefault: true }] }),
       activeId: () => 'extra', subagentClaudeId: () => 'default', sessionAccountState: () => ({ id: 'extra', missing: false }),

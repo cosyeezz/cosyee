@@ -9,6 +9,7 @@ import {
 } from '@cosyee/shared';
 import { DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
 import { Chevron } from '../context/Fold';
+import { resolveSubagentBilling } from '../context/cost';
 import { UsageBoard } from '../context/UsageBoard';
 import { resolveSubagentContextWindow } from '../context/usageStats';
 import { effortText, formatDuration, prettyModel, runParams } from './format';
@@ -39,50 +40,6 @@ const defaultGroupOption = (
 ): SubagentAccountOption | undefined =>
   subagentAccounts?.find((a) => a.group === group && a.delegateDefault)
   ?? subagentAccounts?.find((a) => a.group === group);
-
-/** 根据 AccountEntry 判断计费方式（与主会话 MainApp 一致） */
-export function billingOfAccount(acc: AccountEntry | undefined): UsageBilling {
-  if (!acc?.api) return 'subscription';
-  const base = acc.api.baseUrl.trim();
-  return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
-}
-
-/** 推算子代理的计费方式：原生跟随主会话；委派按路线账号类型（Claude 订阅/agy/codex/codebuddy/kiro/Kiro CLI → subscription，dsh 按量 → api，API → api/thirdParty） */
-export function resolveSubagentBilling(opts: {
-  run: SubagentRun;
-  subagents?: SubagentConfig | null;
-  subagentAccounts?: readonly SubagentAccountOption[];
-  accounts?: readonly AccountEntry[];
-  sessionBilling?: UsageBilling;
-}): UsageBilling {
-  const { run, subagents, subagentAccounts, accounts, sessionBilling = 'subscription' } = opts;
-  if (run.delegate !== true) return sessionBilling;
-  const route = resolveDelegateRoute(run, subagents);
-  if (!route) return sessionBilling;
-  if (route.backend === 'agy' || route.backend === 'codex' || route.backend === 'codebuddy' || route.backend === 'kirocli') return 'subscription';
-  if (route.backend === 'dsh') return 'api';
-  if (route.backend === 'pi') {
-    const opt = route.accountId
-      ? subagentAccounts?.find((a) => a.backend === 'pi' && a.id === route.accountId)
-      : defaultGroupOption(subagentAccounts, 'pi');
-    return opt?.subscription === true ? 'subscription' : 'api';
-  }
-  // claude 委派：有实际 accountId 优先查完整 AccountEntry（可区分官方 API 与第三方地址），否则按配置的账号类型判断
-  if (route.accountId) {
-    const acc = accounts?.find((a) => a.id === route.accountId);
-    if (acc) return billingOfAccount(acc);
-    const opt = subagentAccounts?.find((a) => a.backend === 'claude' && a.id === route.accountId);
-    if (opt) return opt.group === 'api' ? 'api' : 'subscription';
-  } else if (route.group) {
-    if (route.group === 'api') {
-      const opt = defaultGroupOption(subagentAccounts, 'api');
-      const acc = opt ? accounts?.find((a) => a.id === opt.id) : undefined;
-      return acc ? billingOfAccount(acc) : 'api';
-    }
-    return 'subscription';
-  }
-  return sessionBilling;
-}
 
 /** 推算子代理的账号与后端展示文案 */
 export function resolveSubagentAccountText(opts: {
@@ -178,8 +135,8 @@ export function SubagentStatsDock({
   const points = run.cache ?? [];
 
   const billing = useMemo(
-    () => resolveSubagentBilling({ run, subagents, subagentAccounts, accounts, sessionBilling }),
-    [run, subagents, subagentAccounts, accounts, sessionBilling],
+    () => run.delegate ? resolveSubagentBilling(run.route, { subagentAccounts, accounts }) : sessionBilling,
+    [run, subagentAccounts, accounts, sessionBilling],
   );
 
   const windowTokens = useMemo(

@@ -24,12 +24,12 @@ import { NetworkSection } from './NetworkSection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeView(vm: EngineVmStatus, opts?: { readOnly?: boolean; members?: TopologyMemberInfo[]; version?: number }): TopologyView {
+function makeView(vm: EngineVmStatus, opts?: { readOnly?: boolean; vmSessions?: number; members?: TopologyMemberInfo[]; version?: number }): TopologyView {
   return {
     machine: 'local',
     version: opts?.version ?? 1,
     readOnly: opts?.readOnly,
-    vm,
+    vm, vmSessions: opts?.vmSessions,
     namespaces: [],
     nodes: [],
     subscriptions: [],
@@ -164,10 +164,11 @@ describe('NetworkSection', () => {
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
-  it('无活跃 codex/pi 会话时直接关闭，进行中显示正在关闭且 aria-disabled 不丢焦点', async () => {
+  it('没有虚拟机会话时直接关闭，进行中显示正在关闭且 aria-disabled 不丢焦点', async () => {
     const view = makeView(
       { kind: 'wsl2', state: 'running', version: '1.0.0' },
       {
+        vmSessions: 0,
         members: [
           { member: { kind: 'account', type: 'claude', accountId: 'c1' }, label: 'Claude', groupLabel: 'Claude', namespaceId: null, active: 3 },
           { member: { kind: 'browser', profileId: 'default' }, label: '浏览器', groupLabel: '内置浏览器', namespaceId: null, active: 2 },
@@ -212,12 +213,16 @@ describe('NetworkSection', () => {
     expect(host!.querySelector('.cz-ctx__fold-text')?.textContent).toBe('已关闭');
   });
 
-  it('有活跃 codex/pi 会话时弹 alertdialog 确认，取消为默认焦点，确认后才关闭', async () => {
+  it.each([
+    [3, '关闭后，3 个正在用的会话会断开。'],
+    [undefined, '关闭后，正在使用虚拟机的会话可能会断开。'],
+  ] as const)('虚拟机会话数为 %s 时弹 alertdialog，取消为默认焦点，确认后才关闭', async (vmSessions, warning) => {
     const view = makeView(
       { kind: 'wsl2', state: 'running', version: '1.0.0' },
       {
+        vmSessions,
         members: [
-          { member: { kind: 'account', type: 'codex', accountId: 'x1' }, label: 'Codex', groupLabel: 'Codex', namespaceId: 'work', active: 2 },
+          { member: { kind: 'account', type: 'claude', accountId: 'x1' }, label: 'Claude', groupLabel: 'Claude', namespaceId: 'work', active: 2 },
           { member: { kind: 'account', type: 'pi', accountId: 'p1' }, label: 'Pi', groupLabel: 'Pi', namespaceId: 'work', active: 1 },
           { member: { kind: 'browser', profileId: 'default' }, label: '浏览器', groupLabel: '内置浏览器', namespaceId: null, active: 4 },
         ],
@@ -240,7 +245,7 @@ describe('NetworkSection', () => {
 
     const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]');
     expect(dialog).not.toBeNull();
-    expect(dialog!.textContent).toContain('有 3 个会话会断开');
+    expect(dialog!.textContent).toContain(warning);
     const cancelBtn = btn('取消')!;
     const confirmBtn = btn('关闭虚拟机')!;
     expect(document.activeElement).toBe(cancelBtn);

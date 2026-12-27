@@ -1,6 +1,6 @@
 // 「用量与花费」合并的数据层：把 computeTokenUsage（token）与 sessionCost（金额）按 key 合成一棵树
 // 合计 → 主线程 / 子代理 → 来源 → 子代理类型 → 单次调用（来源下只有一个类型时省掉类型层）。纯函数。
-import { ZERO_COST, addCost, type CostParts, type SessionActivity as ActivitySummary, type SubagentCost, type SubagentRun, type TokenTotals } from '@cosyee/shared';
+import { ZERO_COST, addCost, type CostParts, type SubagentCost, type SubagentRun, type TokenTotals } from '@cosyee/shared';
 import {
   COST_SOURCES, inferRunSource, sessionCost,
   type CostInput, type CostSource, type SessionCost, type SubagentCostSource, type SubagentRunCostItem,
@@ -147,10 +147,7 @@ function absTurnIdx(turnId: string | undefined, localIdx: number | undefined): n
 }
 
 export function computeUsageTree(
-  inp: TokenUsageInput & CostInput & {
-    /** 服务端会话活动汇总：补上还没有用量、或所在轮没加载的子代理 */
-    activity?: ActivitySummary | null;
-  },
+  inp: TokenUsageInput & CostInput,
 ): UsageTree {
   const turnList = inp.turns ?? [];
   // 同一 toolUseId 跨轮复制时以最新一轮为准（同 cost.ts / tokenUsage.ts）
