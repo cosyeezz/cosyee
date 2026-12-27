@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { DrainBeginOptions, DrainReport } from '../drain.js';
+import type { DrainBeginOptions, DrainReport } from '../session/coordinator/drain.js';
 import { writeJsonAtomicSync } from '../state.js';
 import {
   ManageClient,

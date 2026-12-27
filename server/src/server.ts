@@ -108,7 +108,7 @@ import { ComponentUpdater } from './components/updater.js';
 import { createPackAdapter } from './pack/adapter.js';
 import { registerPackRebuild } from './pack/api.js';
 import { PackManager } from './pack/manager.js';
-import { DrainController } from './drain.js';
+import { DrainController } from './session/coordinator/drain.js';
 import { RebuildOrchestrator } from './rebuild/index.js';
 import { cleanupPreviousChildren, initChildRegistry, removeOwnJournal } from './childRegistry.js';
 import { Journal } from './proxy/monitor/tracker.js';
@@ -1502,7 +1502,7 @@ async function assembleServer(
   manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
   manager.setHandoffMail(msgId => sessionMessenger.mailState(msgId));
   const drain = new DrainController({
-    manager,
+    manager: manager.coordinator,
     delegates: {
       drain: (o) => manager.drainDelegates(o),
       cancelDrain: () => manager.cancelDrainDelegates(),

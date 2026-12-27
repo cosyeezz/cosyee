@@ -78,11 +78,11 @@ it('hands restart messages to the runtime during an active compact, and refuses 
   try {
     flows.add(id);
     manager['cwdOf'].set(id, dir);
-    manager.setHoldForRestart(true);
+    manager.coordinator.setHoldForRestart(true);
     await manager['sendInternal'](id, dir, 'two', config, { msgId: 'second', mode: 'next', source: 'peer' });
     expect(forward).not.toHaveBeenCalled();
     expect(mailbox.queue(id)).toMatchObject([{ id: 'second', held: 'restart' }]);
-    manager.cancelDrainSessions();
+    manager.coordinator.cancelDrainSessions();
     await expect.poll(() => forward.mock.calls.length).toBe(1);
     expect(JSON.stringify(forward.mock.calls[0])).toContain('"second"');
     expect(manager.validateAccountSwitch(id, 'new')).toMatchObject({ ok: false, code: 409 });
@@ -200,12 +200,15 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
 it('does not resume a runtime queue while handing off or move an outstanding receipt to a second account', async () => {
   const { manager, dual, dir } = fixture(false, true);
   const { store, mailbox } = dual.local;
-  const runner = { alive: false, whenClosed: vi.fn(), setDraining: vi.fn(), clearHeldForRestart: vi.fn(),
+  const runner = { alive: false, whenClosed: vi.fn(), clearHeldForRestart: vi.fn(),
     queueItems: () => [], promptItems: () => [] };
   try {
     manager['runners'].set(id, runner as never);
+    const gate = manager.coordinator.openGate(id);
+    manager.coordinator.pauseHandoff(id, true);
+    expect(gate.reason).toBe('handoff');
     manager['releaseHandoffPause'](id, { pausing: runner } as never);
-    expect(runner.setDraining).toHaveBeenCalledWith(false);
+    expect(gate.reason).toBeUndefined();
     expect(runner.clearHeldForRestart).not.toHaveBeenCalled();
     expect(manager['dualHandoffConflict'](id)).toBeUndefined();
     const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
@@ -608,7 +611,7 @@ describe('明确拒发只回给发送者', () => {
       fail(2);
       store.enqueue(id, { ...input(3), state: 'held', heldReason: 'restart' });
       fail(3);
-      const draining = vi.spyOn(manager as never, 'isDraining' as never).mockReturnValue(true as never);
+      const draining = vi.spyOn(manager.coordinator, 'isDraining').mockReturnValue(true);
       fail(4);
       draining.mockRestore();
       manager.removeClient(gone.origin);

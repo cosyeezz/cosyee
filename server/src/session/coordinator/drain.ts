@@ -1,0 +1,483 @@
+// 服务端排空控制器：服务计划重启前编排主会话与委派任务在安全点停下，记录状态供重启后自动续接。
+import type { DrainReason } from '../../claude/runnerTypes.js';
+import type { MainEngine } from '../../engine/types.js';
+import type { DotState } from '../../state.js';
+import type { SessionMailbox } from '../mailbox.js';
+import type { HoldReason } from '../types.js';
+import { advanceDrain, atBoundary, beginDrain, cancelDrainEffects, DEFAULT_DRAIN_TIMEOUT_MS } from './drainPolicy.js';
+
+export type SessionDrainOutcome = 'idle' | 'waiting-user' | 'tool-boundary' | 'text-done' | 'forced';
+interface DrainSessionsResult {
+  sessions: Record<string, SessionDrainOutcome>;
+  timedOut: boolean;
+}
+
+interface GlobalGate { draining: boolean; holding: boolean }
+export type GateView = Pick<DrainGate, 'reason' | 'holding' | 'subscribe' | 'boundary'>;
+
+export class DrainGate {
+  private listeners = new Set<() => void>();
+  local?: DrainReason;
+  handoff = false;
+  closing = false;
+  constructor(private readonly global: GlobalGate) {}
+  get reason() { return this.closing ? undefined : this.global.draining ? 'restart' : this.local ?? (this.handoff ? 'handoff' : undefined); }
+  get holding() { return this.global.holding || !!this.local; }
+  subscribe(listener: () => void) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  notify() { for (const fn of this.listeners) fn(); }
+  boundary(facts: Omit<Parameters<typeof atBoundary>[0], 'reason'>) {
+    return this.reason ? atBoundary({ ...facts, reason: this.reason }) : 'wait';
+  }
+}
+
+type Runner = Pick<MainEngine, 'alive' | 'cwd' | 'status' | 'phase' | 'phaseToolUseId' | 'awaitingBackground' |
+  'promptItems' | 'interrupt'> & { readonly turnId?: string; suspendTurn(): void };
+export interface DrainPorts {
+  runners: ReadonlyMap<string, Runner>;
+  mailbox(): Pick<SessionMailbox, 'holdReasons' | 'setFlowHolds' | 'pendingSessions' | 'hasPending'> | undefined;
+  dots(): Pick<DotState, 'markInflight' | 'clearInflight' | 'getInflight'>;
+  flow(id: string): { switching: boolean; handoff: boolean; quota: boolean; paused: boolean; compact: boolean };
+  abort(id: string): void;
+  wake(id?: string): void;
+  drop(id: string): void;
+  release(id: string): void;
+  delegateIds(): Iterable<string>;
+  flush(id: string): void;
+  now(): number;
+}
+
+type Scope = 'single' | 'global';
+type Event = Parameters<typeof advanceDrain>[1];
+type Result = { outcome: SessionDrainOutcome; timedOut: boolean };
+interface Wait {
+  runner: Runner;
+  turnId?: string;
+  state: ReturnType<typeof beginDrain>;
+  timer?: NodeJS.Timeout;
+  finish(result: Result): void;
+}
+
+export class Drains {
+  private global = { draining: false, holding: false };
+  private gates = new Map<string, DrainGate>();
+  private flows = new Set<string>();
+  private records = new Map<string, SessionDrainOutcome>();
+  private waits = new Map<string, Map<Scope, Wait>>();
+  private singles = new Map<string, Promise<SessionDrainOutcome>>();
+  private all?: Promise<DrainSessionsResult>;
+  protected closed = false;
+  constructor(protected readonly ports: DrainPorts) {}
+  get draining() { return this.global.draining; }
+  get holdingForRestart() { return this.global.holding; }
+  isDraining(id: string) { return this.draining || !!this.gates.get(id)?.local; }
+  isHolding(id: string) { return this.holdingForRestart || !!this.gates.get(id)?.holding; }
+  waiting(id: string) { return this.waits.has(id); }
+  switching(id: string) { return this.singles.has(id) && this.gates.get(id)?.local === 'account'; }
+  protectedInflight(id: string) { return this.closed || this.isDraining(id) || this.records.has(id); }
+  private gate(id: string) {
+    let gate = this.gates.get(id);
+    if (!gate) this.gates.set(id, gate = new DrainGate(this.global));
+    return gate;
+  }
+  openGate(id: string): GateView {
+    this.syncFlowHolds(id, false);
+    return this.gate(id);
+  }
+  pauseHandoff(id: string, active: boolean) {
+    const gate = this.gate(id);
+    gate.handoff = active;
+    this.syncFlowHolds(id);
+    gate.notify();
+  }
+  retainSwitch(id: string) {
+    const gate = this.gate(id);
+    gate.local = 'account';
+    this.syncFlowHolds(id, false);
+    gate.notify();
+  }
+  syncFlowHolds(id: string, wake = true, recovering?: { handoff: boolean; switch: boolean }) {
+    if (this.closed) return;
+    const flow = this.ports.flow(id);
+    const gate = this.gates.get(id);
+    const reasons = new Set<HoldReason>();
+    if (this.isHolding(id) || this.isDraining(id) || flow.quota || flow.paused) reasons.add('restart');
+    if (gate?.local === 'account' || flow.switching || recovering?.switch) reasons.add('switch');
+    if (recovering?.switch && this.ports.mailbox()?.holdReasons(id).includes('restart')) reasons.add('restart');
+    if (gate?.local === 'handoff' || gate?.handoff || flow.handoff || recovering?.handoff) reasons.add('handoff');
+    if (flow.quota) reasons.add('compact');
+    if (reasons.size) this.flows.add(id);
+    else if (!this.flows.delete(id)) return;
+    this.ports.mailbox()?.setFlowHolds(id, reasons, wake);
+  }
+  private ids() {
+    return new Set([...this.ports.runners.keys(), ...this.flows, ...this.gates.keys(), ...(this.ports.mailbox()?.pendingSessions() ?? [])]);
+  }
+  setHoldForRestart(enabled: boolean) {
+    if (this.closed || enabled === this.global.holding) return;
+    this.global.holding = enabled;
+    for (const id of this.ids()) {
+      this.syncFlowHolds(id);
+      this.gates.get(id)?.notify();
+    }
+    if (!enabled) this.ports.wake();
+  }
+  private facts(r: Runner) {
+    return { phase: r.phase, toolUseId: r.phaseToolUseId, awaitingBackground: r.awaitingBackground };
+  }
+  private wait(id: string, scope: Scope, runner: Runner, reason: DrainReason, timeoutMs?: number, force?: boolean) {
+    let finish!: Wait['finish'];
+    const promise = new Promise<Result>(resolve => { finish = resolve; });
+    const idle = !runner.alive || runner.status === 'idle';
+    const state = beginDrain({ ...this.facts(runner), idle, prompt: !idle && !!runner.promptItems().length },
+      this.ports.now(), reason, timeoutMs, force);
+    let group = this.waits.get(id);
+    if (!group) this.waits.set(id, group = new Map());
+    const wait = { runner, turnId: runner.turnId, state, finish };
+    group.set(scope, wait);
+    this.advance(id, scope, wait);
+    return promise;
+  }
+  private advance(id: string, scope: Scope, w: Wait, event?: Event) {
+    const group = this.waits.get(id);
+    if (group?.get(scope) !== w) return;
+    const r = w.runner;
+    if (event && event.type !== 'cancel' && event.type !== 'exit' &&
+        (this.ports.runners.get(id) !== r || (w.turnId && r.turnId && w.turnId !== r.turnId))) event = { type: 'cancel' };
+    if (event) w.state = advanceDrain(w.state, event);
+    const state = w.state;
+    clearTimeout(w.timer);
+    if (state.outcome === 'waiting') {
+      w.timer = setTimeout(() => this.advance(id, scope, w, { type: 'tick', now: this.ports.now(), runner: this.facts(r) }),
+        Math.max(0, state.checkAt - this.ports.now()));
+      w.timer.unref?.();
+      return;
+    }
+    group.delete(scope);
+    if (!group.size) this.waits.delete(id);
+    const outcome = state.outcome;
+    const result = { outcome: outcome === 'cancelled' ? 'idle' as const : outcome, timedOut: state.outcome === 'forced' && state.timedOut };
+    w.finish(result);
+    if (outcome === 'cancelled') return;
+    // 任一时限到达，两个观察者共享同一次停机；取消则只撤自己的观察者。
+    for (const [other, wait] of group) if (wait.runner === r) {
+      clearTimeout(wait.timer);
+      group.delete(other);
+      wait.finish(result);
+    }
+    if (!group.size) this.waits.delete(id);
+    if (state.outcome === 'forced') {
+      this.records.set(id, outcome);
+      if (event?.type === 'exit') return;
+      this.ports.dots().markInflight(id, r.cwd, state.phase, state.toolUseId);
+      this.ports.abort(id);
+      if (this.ports.flow(id).compact) r.interrupt();
+      else r.suspendTurn();
+    } else if (outcome === 'waiting-user') this.ports.dots().markInflight(id, r.cwd, outcome);
+    else if (outcome !== 'idle') {
+      this.records.set(id, outcome);
+      this.ports.dots().markInflight(id, r.cwd, 'drained');
+    }
+  }
+  private signal(id: string, runner: Runner, event: Event, turnId?: string) {
+    for (const [scope, w] of this.waits.get(id) ?? []) {
+      if (w.runner === runner && (!turnId || !w.turnId || turnId === w.turnId)) this.advance(id, scope, w, event);
+    }
+  }
+  running(id: string) { this.records.delete(id); }
+  waitingUser(id: string, runner: Runner) { this.signal(id, runner, { type: 'waiting-user' }); }
+  turnEnd(id: string, runner: Runner, stopped?: boolean, turnId?: string) {
+    this.signal(id, runner, { type: stopped ? 'tool-boundary' : 'text-done' }, turnId);
+  }
+  exit(id: string, runner: Runner) {
+    this.signal(id, runner, { type: 'exit', runner: this.facts(runner) });
+    const gate = this.gates.get(id);
+    if (!gate?.local && !gate?.handoff && this.ports.runners.get(id) === runner) this.gates.delete(id);
+  }
+  drainSession(id: string, opts: { reason?: DrainReason; timeoutMs?: number; force?: boolean } = {}): Promise<SessionDrainOutcome> {
+    if (this.closed) return Promise.resolve('idle');
+    const current = this.singles.get(id);
+    if (current) {
+      const w = this.waits.get(id)?.get('single');
+      if (opts.force && w) this.advance(id, 'single', w, { type: 'force', runner: this.facts(w.runner) });
+      return current;
+    }
+    const gate = this.gate(id);
+    const reason = gate.local = opts.reason ?? 'restart';
+    this.syncFlowHolds(id);
+    const r = this.ports.runners.get(id);
+    if (!r) return Promise.resolve('idle');
+    const promise = this.wait(id, 'single', r, reason, opts.timeoutMs, opts.force).then(result => {
+      if (this.singles.get(id) === promise) this.singles.delete(id);
+      return result.outcome;
+    });
+    this.singles.set(id, promise);
+    gate.notify();
+    return promise;
+  }
+  drainSessions(opts: { timeoutMs?: number } = {}): Promise<DrainSessionsResult> {
+    if (this.closed) return Promise.resolve({ sessions: {}, timedOut: false });
+    if (this.all) return this.all;
+    this.global.draining = this.global.holding = true;
+    for (const id of this.ids()) this.syncFlowHolds(id);
+    const sessions: DrainSessionsResult['sessions'] = {};
+    let timedOut = false;
+    const pending = [...this.ports.runners].map(async ([id, runner]) => {
+      const result = await this.wait(id, 'global', runner, 'restart', opts.timeoutMs);
+      sessions[id] = result.outcome;
+      timedOut ||= result.timedOut;
+    });
+    const all = this.all = Promise.all(pending).then(() => {
+      if (this.all === all) this.all = undefined;
+      return { sessions, timedOut };
+    });
+    for (const gate of this.gates.values()) gate.notify();
+    return all;
+  }
+  private cancel(id: string, scope: Scope, release = true) {
+    const w = this.waits.get(id)?.get(scope);
+    if (w) this.advance(id, scope, w, { type: 'cancel' });
+    const r = this.ports.runners.get(id);
+    const effects = cancelDrainEffects({ outcome: this.records.get(id) ?? 'idle', stillDraining: this.isDraining(id),
+      stillHolding: this.isHolding(id), idle: !r?.alive || r.status === 'idle', release,
+      inflight: this.records.has(id) ? this.ports.dots().getInflight(id)?.phase ?? null : null });
+    if (effects.clearInflight) this.ports.dots().clearInflight(id);
+    if (!this.isDraining(id)) this.records.delete(id);
+    this.syncFlowHolds(id, release);
+    this.gates.get(id)?.notify();
+    if (!r && !this.gates.get(id)?.local && !this.gates.get(id)?.handoff) this.gates.delete(id);
+    if (effects.releaseRestart && !this.closed) {
+      if (r || scope === 'single') this.ports.drop(id);
+      this.ports.release(id);
+    }
+  }
+  cancelSessionDrain(id: string, opts?: { release?: boolean }) {
+    const gate = this.gates.get(id);
+    if (!gate?.local) return;
+    gate.local = undefined;
+    this.singles.delete(id);
+    this.cancel(id, 'single', opts?.release);
+    if (!this.closed) {
+      this.ports.wake(id);
+      if (opts?.release !== false && !this.isHolding(id) && !this.isDraining(id)) this.ports.flush(id);
+    }
+  }
+  cancelDrainSessions() {
+    if (!this.draining && !this.holdingForRestart) return;
+    this.global.draining = this.global.holding = false;
+    this.all = undefined;
+    for (const id of new Set([...this.ids(), ...this.records.keys(), ...this.waits.keys()])) this.cancel(id, 'global');
+    if (!this.closed) {
+      this.ports.wake();
+      for (const id of this.ports.delegateIds()) if (!this.isDraining(id)) this.ports.flush(id);
+    }
+  }
+  forget(id: string) {
+    for (const [scope, w] of this.waits.get(id) ?? []) this.advance(id, scope, w, { type: 'cancel' });
+    this.singles.delete(id);
+    this.flows.delete(id);
+    this.records.delete(id);
+    this.gates.delete(id);
+  }
+  dispose() {
+    this.closed = true;
+    // 未到安全点就被关闭，不能让引擎再无限等待一次自然排空。已结算的仍按原方式关闭。
+    for (const id of this.waits.keys()) {
+      const gate = this.gates.get(id);
+      if (gate) gate.closing = true;
+      this.forget(id);
+    }
+    return Promise.resolve();
+  }
+}
+
+interface DrainPort {
+  setHoldForRestart(enabled: boolean): void;
+  drainSessions(opts?: { timeoutMs?: number }): Promise<DrainSessionsResult>;
+  cancelDrainSessions(): void;
+}
+
+export interface DrainDelegates {
+  drain(opts: { timeoutMs: number }): Promise<unknown>;
+  cancelDrain(): void;
+}
+
+export interface DrainControllerDeps {
+  manager: DrainPort;
+  delegates?: DrainDelegates;
+  /** 当前时间函数（测试可注入），默认 Date.now */
+  now?: () => number;
+}
+
+export interface DrainBeginOptions {
+  initiator?: string;
+  timeoutMs?: number;
+}
+
+export type DrainPhase = 'idle' | 'draining' | 'drained';
+
+export interface DrainReport {
+  reason: string;
+  initiator?: string;
+  sessions: Record<string, SessionDrainOutcome>;
+  delegates: unknown;
+  timedOut: boolean;
+  cancelled?: boolean;
+  durationMs: number;
+}
+
+export interface DrainState {
+  active: boolean;
+  phase: DrainPhase;
+  reason?: string;
+  initiator?: string;
+  startedAt?: number;
+  deadlineAt?: number;
+  finishedAt?: number;
+  report?: DrainReport;
+}
+
+export type DrainStateListener = (state: DrainState) => void;
+
+interface ActiveRun {
+  promise: Promise<DrainReport>;
+  cancelled: boolean;
+}
+
+function delegatesTimedOut(report: unknown): boolean {
+  if (!report || typeof report !== 'object') return false;
+  const r = report as Record<string, unknown>;
+  if (r.timedOut === true) return true;
+  if (Array.isArray(r.forced) && r.forced.length > 0) return true;
+  return false;
+}
+
+export class DrainController {
+  private readonly manager: DrainPort;
+  private readonly delegates?: DrainDelegates;
+  private readonly now: () => number;
+  private readonly listeners = new Set<DrainStateListener>();
+  private _state: DrainState = { active: false, phase: 'idle' };
+  private currentRun: ActiveRun | null = null;
+
+  constructor(deps: DrainControllerDeps) {
+    this.manager = deps.manager;
+    this.delegates = deps.delegates;
+    this.now = deps.now ?? Date.now;
+  }
+
+  /** 当前是否处于排空状态（draining 或 drained，直到进程退出或 cancel） */
+  get active(): boolean {
+    return this._state.active;
+  }
+
+  /** 当前排空状态快照 */
+  get state(): DrainState {
+    return this.snapshot();
+  }
+
+  /** 订阅状态变化；返回取消订阅函数 */
+  onChange(listener: DrainStateListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /**
+   * 开始排空：先开启主会话 hold，再并行排空主会话与委派任务；全部就绪或超时后 resolve。
+   * 重复调用返回同一个 Promise（直到 cancel() 放弃排空）。
+   */
+  begin(reason: string, opts?: DrainBeginOptions): Promise<DrainReport> {
+    if (this.currentRun) return this.currentRun.promise;
+
+    const timeoutMs = Math.max(0, opts?.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS);
+    const startedAt = this.now();
+    const initiator = opts?.initiator;
+
+    this.setState({
+      active: true,
+      phase: 'draining',
+      reason,
+      ...(initiator !== undefined ? { initiator } : {}),
+      startedAt,
+      deadlineAt: startedAt + timeoutMs,
+    });
+
+    const run: ActiveRun = {
+      promise: null as unknown as Promise<DrainReport>,
+      cancelled: false,
+    };
+
+    // 开始时先打开 hold，阻止新消息/新会话启动
+    this.manager.setHoldForRestart(true);
+
+    const sessionsP = this.manager.drainSessions({ timeoutMs });
+    const delegatesP = this.delegates ? this.delegates.drain({ timeoutMs }) : Promise.resolve(null);
+
+    run.promise = Promise.all([sessionsP, delegatesP]).then(([sessionsRes, delegatesRes]) => {
+      const finishedAt = this.now();
+      const durationMs = Math.max(0, finishedAt - startedAt);
+      const timedOut = !run.cancelled && (sessionsRes.timedOut || delegatesTimedOut(delegatesRes));
+      const report: DrainReport = {
+        reason,
+        ...(initiator !== undefined ? { initiator } : {}),
+        sessions: { ...sessionsRes.sessions },
+        delegates: delegatesRes,
+        timedOut,
+        ...(run.cancelled ? { cancelled: true } : {}),
+        durationMs,
+      };
+      if (!run.cancelled && this.currentRun === run) {
+        this.setState({
+          active: true,
+          phase: 'drained',
+          reason,
+          ...(initiator !== undefined ? { initiator } : {}),
+          startedAt,
+          deadlineAt: startedAt + timeoutMs,
+          finishedAt,
+          report,
+        });
+      }
+      return report;
+    });
+
+    this.currentRun = run;
+    return run.promise;
+  }
+
+  /** 放弃排空，恢复正常（关 hold、放行 held 消息与被压住的续轮、委派 cancelDrain） */
+  cancel(): void {
+    if (!this.currentRun && !this._state.active) return;
+    if (this.currentRun) {
+      this.currentRun.cancelled = true;
+      this.currentRun = null;
+    }
+    this.manager.cancelDrainSessions();
+    this.manager.setHoldForRestart(false);
+    this.delegates?.cancelDrain();
+    this.setState({ active: false, phase: 'idle' });
+  }
+
+  private snapshot(): DrainState {
+    const s = this._state;
+    return {
+      ...s,
+      ...(s.report ? { report: { ...s.report, sessions: { ...s.report.sessions } } } : {}),
+    };
+  }
+
+  private setState(next: DrainState): void {
+    this._state = next;
+    if (this.listeners.size === 0) return;
+    const snap = this.snapshot();
+    for (const fn of [...this.listeners]) {
+      try {
+        fn(snap);
+      } catch { /* 单个订阅者异常不影响状态广播 */ }
+    }
+  }
+}

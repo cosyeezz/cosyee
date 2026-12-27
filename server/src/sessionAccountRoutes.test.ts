@@ -234,7 +234,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     });
 
     // 模拟排空挂起，验证 HTTP 立即返回 202 且期间并发切换返回 409
-    const drainSpy = vi.spyOn(manager, 'drainSession').mockImplementation(async (_id, opts) => {
+    const drainSpy = vi.spyOn(manager.coordinator, 'drainSession').mockImplementation(async (_id, opts) => {
       if (opts?.force) {
         releaseDrain();
         return 'forced';
@@ -589,7 +589,7 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
         boundAccount: (s) => accounts.boundAccount(s),
       },
     });
-    vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
+    vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
     vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
     const retrySpy = vi
       .spyOn(manager as unknown as { executeRetry: (...a: unknown[]) => Promise<{ ok: boolean }> }, 'executeRetry')

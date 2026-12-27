@@ -17,6 +17,12 @@ paths:
 - 服务端进程记录：`server/src/processLog.ts` 由 `index.ts` 在 `main()` 之前安装，往 stderr 写带 ISO 时间的「启动 pid / node / version」、`uncaughtExceptionMonitor` 的异常堆栈（只观察，不改崩溃行为，不注册 `uncaughtException` / `unhandledRejection`）、`exit` 事件的退出码；`index.ts` 的 `shutdown` 里调 `logShutdownRequest(sig)` 记一行「收到退出请求」（SIGINT / SIGTERM / SIGBREAK / POST /api/shutdown）。
 - rebuild：`server/src/rebuild/orchestrator.ts` 校验源码目录 → 调本机客户端暂存编译（build-staged）→ 原子写 `restart.json`（状态目录）→ 响应后排空并 restart-staged 切换重启；新进程启动时读取并删除 `restart.json`，版本变了判成功；版本没变（回退）则短超时向客户端 `/status` 查失败原因，回报「新版本启动失败，已回退到上一版。原因：…」，查不到则提示看客户端日志。
 
+## 重启前排空
+
+- `server/src/session/coordinator/drain.ts` 的 `DrainController` 先暂扣新消息，再并行等待主会话和委派。主会话重启和换号共用 `DrainGate`；取消全局排空不会解除独立换号的等待或暂扣。信箱先加新扣再解旧扣，未决回执不重投。
+- `drainPolicy.ts` 决定安全点。空闲、待答立即就绪；纯文本允许自然结束，生成宽限 20 秒，此后每秒复查。工具结果落地且没有其他工具运行才暂停。换号等后台不因宽限强停；总时限默认 180 秒，到时保留生成或工具阶段和工具编号。交接撤卡、等工具结束再中断，不走强停计时器。
+- `index.ts` 按引擎、信箱和流程事实算阶段。停止命令直达引擎，不等待协调队列。关停作废还在等安全点的请求；已排空的记录留给下次启动。
+
 ## 踩坑
 
 - 编译切换时，旧服务开始清理就会让 `/api/running` 返回 503，端口可能仍在监听。部分客户端这时已拉起新版，导致 `EADDRINUSE`。独立包入口在打开状态库前调用 `waitForPreviousServer`，仅在有效的 `restart.json` 和同端口的 `agent-api.json` 同时存在时检查旧 PID，等其退出，最多等原服务的 10 秒退出保护窗口。启动检查保留重启记录供 `prepareStartup` 判定结果。排查时对照旧进程退出时间与客户端的启动时间。此窗口只用于服务重启，与会话交接无关。

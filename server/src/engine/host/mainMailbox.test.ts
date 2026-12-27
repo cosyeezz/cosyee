@@ -239,17 +239,17 @@ it.each(['跨机', '会话间'])('%s重放时账号不可用，已受理的原�
 it.each([true, false])('无实例时全局和单会话排空不互解，先撤全局=%s', async globalFirst => {
   const { h, box, start, accept, f } = setup();
   await start();
-  await h.manager.drainSession(SID, { reason: 'account' });
-  h.manager.setHoldForRestart(true);
+  await h.manager.coordinator.drainSession(SID, { reason: 'account' });
+  h.manager.coordinator.setHoldForRestart(true);
   await accept();
   expect(box.holdReasons(SID)).toEqual(expect.arrayContaining(['restart', 'switch']));
-  if (globalFirst) h.manager.setHoldForRestart(false);
-  else h.manager.cancelSessionDrain(SID);
+  if (globalFirst) h.manager.coordinator.setHoldForRestart(false);
+  else h.manager.coordinator.cancelSessionDrain(SID);
   await box.whenIdle(SID);
   expect(box.holdReasons(SID)).toContain('restart');
   expect(f.starts()).toEqual([]);
-  if (globalFirst) h.manager.cancelSessionDrain(SID);
-  else h.manager.setHoldForRestart(false);
+  if (globalFirst) h.manager.coordinator.cancelSessionDrain(SID);
+  else h.manager.coordinator.setHoldForRestart(false);
   await box.whenIdle(SID);
   expect(box.holdReasons(SID)).toEqual([]);
   await until(() => f.received().length === 1);
@@ -360,14 +360,14 @@ it('热会话已经调用驱动、尚未收到开轮回执时，换号排空等�
     expect(box.messageState(SID, second)).toBe('delivering');
     expect(manager['switchConflict'](SID)).toBeUndefined();
     expect(runner.status).not.toBe('idle');
-    const drained = manager.drainSession(SID, { reason: 'account' });
-    expect(manager['drainWaiters'].has(SID)).toBe(true);
+    const drained = manager.coordinator.drainSession(SID, { reason: 'account' });
+    expect(manager.coordinator.waiting(SID)).toBe(true);
     release();
     expect(await drained).toBe('text-done');
     expect(box.hasBlockedDelivery(SID)).toBe(false);
   } finally {
     release();
-    manager.cancelSessionDrain(SID);
+    manager.coordinator.cancelSessionDrain(SID);
   }
 });
 
@@ -560,7 +560,7 @@ it.each(['正常', '同值重写停止记录', '账号', '目录', '实例', '�
 
 it('暂扣消息替换旧实例而没有接替者时仍清理退出状态', async () => {
   const { h, manager, runner, box } = await idleHost();
-  manager.setHoldForRestart(true);
+  manager.coordinator.setHoldForRestart(true);
   manager['waitingOf'].set(SID, { delegates: 0, awaited: 1, queued: 0 });
   manager['persistentOf'].set(SID, 1);
   manager['compactFlows'].add(SID);
@@ -619,7 +619,7 @@ it.each(['排空', '压缩', '交接', '换号', '额度压缩', '关闭'])('%s�
   const { h, box, start } = setup();
   await start();
   const m = h.manager;
-  if (phase === '排空') m.setHoldForRestart(true);
+  if (phase === '排空') m.coordinator.setHoldForRestart(true);
   if (phase === '压缩') m['compactFlows'].add(SID);
   if (phase === '交接') m['activeHandoffs'].set(SID, { info: { state: 'preparing' }, jobs: m['jobsFor'](SID), cwd: h.cwd });
   if (phase === '换号') m['activeAccountSwitches'].set(SID, { stage: 'waiting' } as never);
@@ -755,6 +755,30 @@ it('虚拟机启动失败不遗留占用，不吞掉原件', async () => {
   expect(box.queue(SID)).toMatchObject([{ text: '首条' }]);
   expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
   expect(f.received()).toEqual([]);
+});
+
+it.each(['关闭', '异常退出'])('虚拟机启动中登记使用，排空不重复占用，%s后归零', async end => {
+  const { f, h, accept, start } = setup({ accounts: [{ id: 'vm-a', label: 'VM', placement: 'vm', namespaceId: 'ns-a' }] });
+  const vm = f.vm!;
+  const gate = vm.block();
+  const acquire = vi.spyOn(vm.lifecycle, 'acquire');
+  try {
+    await start();
+    await accept('HOLD');
+    await until(() => gate.waiting);
+    expect(h.manager.coordinator.state(SID)).toBe('waiting-env');
+    expect(acquire).toHaveBeenCalledWith(expect.objectContaining({ kind: 'session' }), expect.objectContaining({ start: true }));
+  } finally { gate.resolve(); }
+  await untilTurn(h, 'running', key, '虚拟机回合未开始');
+  expect(vm.lifecycle.activeUses()).toBe(1);
+  const count = acquire.mock.calls.length;
+  const draining = h.manager.coordinator.drainSession(SID);
+  expect(vm.lifecycle.activeUses()).toBe(1);
+  expect(acquire).toHaveBeenCalledTimes(count);
+  if (end === '关闭') await h.close();
+  else await vm.crashVm();
+  await until(() => vm.lifecycle.activeUses() === 0);
+  await draining;
 });
 
 it('等待虚拟机期间撤回，释放启动门后不投递', async () => {

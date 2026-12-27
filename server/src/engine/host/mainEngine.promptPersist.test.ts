@@ -43,7 +43,7 @@ describe('M8：关闭/排空关闭/换号保留未答复卡片，答复/撤回/�
     const expectedKind = kind === 'ASK' ? 'question' : 'plan';
 
     if (way === 'drain') {
-      await h.manager.drainSessions({ timeoutMs: 200 });
+      await h.manager.coordinator.drainSessions({ timeoutMs: 200 });
     }
     await h.close();
 

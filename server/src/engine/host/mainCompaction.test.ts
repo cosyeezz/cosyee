@@ -1,3 +1,4 @@
+import { testDrainGate } from '../testing/drainGate.js';
 import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -50,9 +51,10 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
     (await f.adapter.accounts()).map(a => ({ ...a, ref:{ ...a.ref, type } })) });
   const resets: number[] = [];
   const ends: TurnEndInfo[] = [], shown: string[] = [], progress: CompressionProgress[] = [];
+  const drain = testDrainGate(f.registry.mailbox, sessionId);
   const main = createV2MainEngine({
     engine: type as MainEngineId, accountId: 'a', nativeId: () => undefined,
-    init: { sessionId, delegateJobs: o.jobs, cwd: '/work', config, promptStore: o.promptStore, decisions: {
+    init: { drainGate: drain.gate, sessionId, delegateJobs: o.jobs, cwd: '/work', config, promptStore: o.promptStore, decisions: {
       compactContext: ({ phase }: { phase: string }) => (phase === 'before' ? '整理提示' : o.notes ?? '【纪要】选甲'), resetCycle() {},
     }, hooks: {
       onStatus: (_: unknown, error?: string) => { if (error) errors.push(error); }, onExit() {}, onSettings() {},
@@ -75,7 +77,7 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
   /** 每次请求模型时新带的文字 */
   const asked = () => f.requests.map(r => r.messages.flatMap(m => m.content.map(p => (p.type === 'text' ? p.text : ''))).join(''));
   const phase = (expected: string) => expect.poll(() => progress.at(-1)?.phase, { timeout: 3000 }).toBe(expected);
-  return { f, main, compact, focuses, errors, persistent, resets, ends, shown, progress, asked, phase, stop, database, sessionId,
+  return { f, main, drain, compact, focuses, errors, persistent, resets, ends, shown, progress, asked, phase, stop, database, sessionId,
     emit: (e: DriverEvent) => notify(e), record: () => store.readCompaction(sessionId) };
 }
 
@@ -198,7 +200,7 @@ it('换号转重启先加后解，交接仍阻止投递，最后解扣才交付�
   const h = await open();
   await h.main.loadSession!();
   const lane = h.f.registry.mailbox;
-  h.main.setDraining(true, 'account');
+  h.drain.setDraining(true, 'account');
   h.main.send('保留原件', config, 'pending', 'later');
   await expect.poll(() => h.main.queueItems()).toMatchObject([{ id: 'pending', held: 'switch' }]);
   const seen: string[][] = [];
@@ -207,13 +209,15 @@ it('换号转重启先加后解，交接仍阻止投递，最后解扣才交付�
     seen.push([...lane.holdReasons(id)].sort());
     refresh(id);
   });
-  h.main.setDraining(true, 'restart');
+  h.drain.setDraining(true, 'restart');
   expect(seen).toEqual([['restart', 'switch'], ['restart']]);
+  h.drain.handoff(true);
   await h.main.holdForHandoff();
-  h.main.setDraining(false);
+  h.drain.setDraining(false);
   expect(lane.holdReasons(h.sessionId)).toEqual(['handoff']);
   expect(h.asked()).toEqual([]);
   h.main.clearHeldForRestart();
+  h.drain.handoff(false);
   await expect.poll(h.asked).toEqual(['保留原件']);
   expect(h.main.queueItems()).toEqual([]);
 });
@@ -444,7 +448,7 @@ it('交接排空与原生压缩同时开始，不中断压缩中的回合', asyn
   h.f.script([{ kind: 'gate', id: 'active' }]);
   h.main.send('继续工作', config);
   await expect.poll(h.asked).toEqual(['继续工作']);
-  h.main.setDraining(true, 'handoff');
+  h.drain.setDraining(true, 'handoff');
   h.emit({ kind: 'compaction', data: { trigger: 'auto', phase: 'running' } });
   await h.phase('compact');
   // 等排空动作和由它排入的中断检查都执行完。
@@ -531,7 +535,7 @@ it.each([true, false])('压缩途中重启（重启前已压完：%s）：消息
   first.main.send('一', config, 'm1', 'later');
   first.main.send('二', config, 'm2', 'later');
   await expect.poll(() => first.main.queueItems()).toHaveLength(2);
-  first.main.setDraining(true);
+  first.drain.setDraining(true);
   await first.stop();
 
   const h = await open({ database: first.database, compacted });
@@ -549,7 +553,7 @@ it.each(['done', 'unchanged', 'unknown'])('Agy 压缩中重启：%s，只有确�
   first.main.send('/compact', config);
   await expect.poll(() => first.progress.at(-1)?.error ?? first.compact.mock.calls.length).toBe(1);
   expect(first.record()).toMatchObject({ stage:'compact', previousNativeId:'original' });
-  first.main.setDraining(true);
+  first.drain.setDraining(true);
   await first.stop();
   const h = await open({ database:first.database, agy:true });
   const store = h.f.registry.store;
@@ -763,12 +767,12 @@ it('排空时保留压缩请求，解除后接着压缩并续接', async () => {
   h.main.send('干活', config);
   await expect.poll(h.asked).toHaveLength(1);
   h.main.requestCompaction('原重点');
-  h.main.setDraining(true, 'account');
+  h.drain.setDraining(true, 'account');
   h.f.release('turn');
   await expect.poll(() => h.ends).toHaveLength(1);
   expect(h.compact).not.toHaveBeenCalled();
   expect(h.record()).toMatchObject({ origin: 'request', focus: '原重点' });
-  h.main.setDraining(false);
+  h.drain.setDraining(false);
   await expect.poll(() => h.shown).toEqual(['干活', AUTO_CONTINUE_TEXT]);
   expect(h.focuses).toEqual(['原重点']);
 });

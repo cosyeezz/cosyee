@@ -57,8 +57,8 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     });
     managers.push(manager);
 
-    manager.setHoldForRestart(true);
-    expect(manager.holdingForRestart).toBe(true);
+    manager.coordinator.setHoldForRestart(true);
+    expect(manager.coordinator.holdingForRestart).toBe(true);
 
     const msgs: ServerMsg[] = [];
     const client: Client = { send: (m) => msgs.push(m) };

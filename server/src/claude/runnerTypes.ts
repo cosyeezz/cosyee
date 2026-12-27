@@ -41,6 +41,7 @@ export interface RunnerStopInfo {
 }
 
 export interface TurnEndInfo {
+  turnId?: string;
   /** 引擎明确报告的本轮失败原因；正常结束但未交接时不填。 */
   failureReason?: string;
   /** 收尾时保留本轮事件引用，回调触发时 runner 已换用空缓冲区。 */
@@ -101,6 +102,7 @@ export interface RunnerTimings {
 }
 
 export interface RunnerInit {
+  drainGate?: import('../session/coordinator/drain.js').GateView;
   /** 仅宿主持有。不能从会话记录、远端或 CLI 参数恢复策略对象。 */
   capabilities?: import('../capabilities/session.js').CapabilitySession;
   sessionId: string;

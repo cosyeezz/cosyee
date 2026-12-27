@@ -5,7 +5,7 @@ import {
   type EngineSessionInfo, type PermissionMode, type PromptReply, type QueueItem,
   type MainEngineId, type RunStatus, type SessionConfig,
 } from '@cosyee/shared';
-import { DRAIN_STOP_REASONS, type DrainReason, type RunnerInit, type TurnEndInfo } from '../../claude/runnerTypes.js';
+import { DRAIN_STOP_REASONS, type RunnerInit, type TurnEndInfo } from '../../claude/runnerTypes.js';
 import { toPendingPrompt } from '../../claude/promptStore.js';
 import { SearchStreak } from '../../claude/searchStreak.js';
 import { DELEGATE_TOOL_NAME } from '../../delegate/mcp.js';
@@ -71,6 +71,7 @@ export interface V2MainOptions {
   monitor?: MainEvolveMonitor;
 }
 export interface V2MainEngine extends MainEngine {
+  readonly turnId?: string;
   readonly configPending?: boolean;
   promptPermissionMode?: string;
   intent: SessionCards['intent'];
@@ -164,7 +165,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     ultraWarning = key;
     change(status, message);
   }
-  let closing = false, exited = false, draining = false, holding = false, dirty = false;
+  let closing = false, exited = false, dirty = false;
+  const gate = init.drainGate;
   /** 当前会话启动时的内容，和最近一次核对时的内容 */
   let startInputs: StartInputs | undefined, seenInputs = '';
   let started = false, cancelled = 0, pending = 0, compactedAt = 0, liveChangedAt = 0;
@@ -210,10 +212,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const waiting = () => ({ delegates: init.delegateJobs?.list().filter(j => j.background &&
     (j.state === 'running' || j.state === 'resuming')).length ?? 0,
     awaited: active().filter(t => t.awaited).length, queued: state.queue.filter(q => !q.heldReason).length });
-  const suspended = () => holding || draining || closing;
+  const suspended = () => !!gate?.holding || !!gate?.reason || closing;
   /** 等着在安全点停下当前回合，交接用 */
-  let stopping = false;
-  let drainReason: DrainReason = 'restart';
   let interrupting = false;
   /** 排空时在工具做完后停下的回合 */
   let drainStopped = false;
@@ -237,7 +237,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   function arm() {
     clearTimeout(idle);
     if (!canReset()) return;
-    if (!draining && !holding && dirty && compactedAt > liveChangedAt) {
+    if (!gate?.reason && !gate?.holding && dirty && compactedAt > liveChangedAt) {
       hooks.onTasksEmpty?.();
       if (closing) return;
     }
@@ -261,35 +261,41 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     // 参数还在生成，工具消息没到
     return open.size > 0 || (state.phaseToolUseId ? !seen.has(state.phaseToolUseId) : state.phase === 'tool-running');
   }
-  /** 卡片直接撤掉，工具等它跑完，然后中断。同一批消息里可能紧接着启动另一个工具，轮到执行时再查一次 */
-  function stopAtBoundary() {
-    const canStop = () => stopping && !closing && !!state.turn && state.compaction?.phase !== 'running';
-    if (interrupting || !canStop()) return;
-    if (cards?.list().length) cards.cancel();
-    if (toolRunning()) return;
-    interrupting = true;
-    void run('中断', async s => { if (canStop() && !toolRunning()) await s.interrupt(); }, true)
-      .catch(error => report('中断', error)).finally(() => { interrupting = false; });
-  }
-  /** 换号、重启排空：刚做完工具就停，不让模型接着调下一个。只在生成文字时由宿主等到宽限期满 */
-  function suspendAtBoundary(data: unknown) {
-    if (!draining || stopping || closing || drainStopped || !state.turn || compaction.active || state.requests.length) return;
+  function checkBoundary(data?: unknown) {
+    if (!gate?.reason || !state.turn || closing || interrupting || drainStopped || forced) return;
     const content = (data as { message?: { content?: unknown } } | null)?.message?.content;
-    if (!Array.isArray(content) || !content.some(part => part?.type === 'tool_result') || toolRunning()) return;
-    drainStopped = true;
-    suspendTurn();
+    const toolResult = Array.isArray(content) && content.some(part => part?.type === 'tool_result');
+    const decide = () => gate.boundary({ turn: !!state.turn, closing, toolResult,
+      toolRunning: (gate.reason === 'handoff' || toolResult) && toolRunning(),
+      prompt: gate.reason === 'handoff' ? !!cards?.list().length : !!state.requests.length,
+      compacting: gate.reason === 'handoff' ? state.compaction?.phase === 'running' : compaction.active });
+    let action = decide();
+    if (action === 'cancel-cards') { cards?.cancel(); action = decide(); }
+    if (action === 'suspend') {
+      const turnId = state.turn.turnId;
+      interrupting = true;
+      void run('中断', async s => {
+        if (state.turn?.turnId !== turnId || forced || decide() !== 'suspend') return;
+        drainStopped = true;
+        forced = true;
+        await suspend(s);
+      }, true).catch(error => report('中断', error)).finally(() => { interrupting = false; });
+    } else if (action === 'interrupt') {
+      const turnId = state.turn.turnId;
+      interrupting = true;
+      // 同批消息可能启动下一个工具，执行时复核回合与安全点。
+      void run('中断', async s => {
+        if (state.turn?.turnId === turnId && decide() === 'interrupt') await s.interrupt();
+      }, true).catch(error => report('中断', error)).finally(() => { interrupting = false; });
+    }
   }
+  const suspend = (s: EngineSession) => s instanceof Session ? s.suspend() : s.interrupt();
   function suspendTurn() {
+    const turnId = state.turn?.turnId;
     forced = true;
-    void run('中断', s => s instanceof Session ? s.suspend() : s.interrupt(), true).catch(error => report('中断', error));
-  }
-  const drainHold = (reason: DrainReason) => reason === 'account' ? 'switch' : reason;
-  /** 暂停必须先于中断生效；未打开的实例在绑定 Session 时补登记。 */
-  function pause(s: Session) {
-    const lane = s.registry.mailbox;
-    if (holding) lane.applyHoldSync(sessionId, 'restart');
-    if (draining) lane.applyHoldSync(sessionId, drainHold(drainReason));
-    if (parked && !(draining && drainReason === 'handoff')) lane.applyHoldSync(sessionId, 'handoff');
+    void run('中断', async s => {
+      if (!turnId || state.turn?.turnId === turnId) await suspend(s);
+    }, true).catch(error => report('中断', error));
   }
   function change(next: RunStatus, error?: string) {
     if (exited || status === next && lastError === error) return;
@@ -513,7 +519,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         syncCards();
         if (event.data.truncated) report('回放', fault('CONFLICT', '回合过长，请刷新历史'));
         break;
-      case 'message': evolveMonitor.onEvent(event); frame(event.data); if ((event.data as Json | null)?.type !== 'stream_event') { stopAtBoundary(); suspendAtBoundary(event.data); } return;
+      case 'message': evolveMonitor.onEvent(event); frame(event.data); if ((event.data as Json | null)?.type !== 'stream_event') checkBoundary(event.data); return;
       case 'usage':
         return;
       case 'turn.start':
@@ -528,7 +534,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         turn = [];
         const { outcome, compacted } = event.data;
         const ok = outcome === 'ok', interrupted = outcome === 'interrupted';
-        const info: TurnEndInfo = { ok, interrupted, turnEvents: events,
+        const info: TurnEndInfo = { turnId: event.turnId, ok, interrupted, turnEvents: events,
           ...(outcome === 'error' && event.data.error && { failureReason: event.data.error.message }),
           compactedInTurn: !!compacted, compactRequestedInTurn: false };
         if (compaction.turnEnd({ ok, interrupted, compacted: !!compacted, code: event.data.error?.code })) {
@@ -632,7 +638,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       change(state.status, state.error?.message);
     }
     if (event.kind === 'background' || event.kind === 'turn.end' || event.kind === 'queue') hooks.onWaiting?.(main.waitingDetail());
-    stopAtBoundary();
+    checkBoundary();
     arm();
   }
   async function read(s: EngineSession, ready: ReturnType<typeof signal>) {
@@ -707,7 +713,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         await ready.promise;
         await settleRewind(s);
         if (s instanceof Session) {
-          pause(s);
           compaction.recover();
           if (compaction.active) s.registry.mailbox.applyHoldSync(sessionId, 'compact');
         }
@@ -746,7 +751,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     cancelQuery?.();
     void chain.then(async () => {
       // 已要求停下，或卡片还没人答复：等不到回合自然结束
-      try { await session?.close({ drain: draining && !forced && !state.requests.length }); }
+      try { await session?.close({ drain: !!gate?.reason && !forced && !state.requests.length }); }
       finally { if (session instanceof Session && session.renderInput === renderInput) session.renderInput = undefined; }
       // 等待读者处理完 close 之前已发布的终帧，再解除订阅。
       if (session && reader && consumed >= 0) {
@@ -759,6 +764,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       await options.release?.();
       exited = true;
       status = 'exited';
+      unsubscribe?.();
       try { hooks.onStatus(status, lastError); } finally { hooks.onExit(); }
       closed.resolve();
     }).catch(error => { report('关闭', error); closed.reject(error); });
@@ -815,7 +821,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   }
   function guard(allowed: () => boolean) {
     const token = cancelled;
-    return () => !closing && !holding && !draining && token === cancelled && allowed();
+    return () => !closing && !gate?.holding && !gate?.reason && token === cancelled && allowed();
   }
   /**
    * 查模型的进程不归会话管，放进会话命令里就会挡住关闭和回滚。先在外面查好，apply 随后直接用驱动的缓存。
@@ -836,7 +842,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     finally { cancelQuery = undefined; }
   }
   async function probe(s: EngineSession, allowDuringDrain = false) {
-    if (!closing && (allowDuringDrain || (!holding && !draining)) && s instanceof Session) {
+    if (!closing && (allowDuringDrain || (!gate?.holding && !gate?.reason)) && s instanceof Session) {
       if (allowDuringDrain) {
         const timeoutMs = init.timings?.requestTimeoutMs ?? 180_000;
         loading = s;
@@ -927,7 +933,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         compaction.start('manual', compact[1]);
         return;
       }
-      if (id !== headId && (compaction.active || holding || draining)) {
+      if (id !== headId && (compaction.active || gate?.holding || gate?.reason)) {
         await local(s).registry.mailbox.accept({ sessionId, messageId: id, text, mode: acp ? 'later' : mode,
           config: next, origin, source, ...(auto && { auto: true }) });
         return;
@@ -977,7 +983,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     },
     get phaseToolUseId() { return state.phaseToolUseId; }, get exited() { return exited; },
     get alive() { return !closing && (started || !!opening || pending > 0); },
-    get holdingForRestart() { return holding; }, get draining() { return draining; },
+    get holdingForRestart() { return !!gate?.holding; }, get draining() { return !!gate?.reason; },
+    get turnId() { return state.turn?.turnId; },
     get autoTurn() { return session instanceof Session && session.autoPermission; },
     get awaitingBackground() { return !!state.turn && active().some(t => t.awaited); },
     get resetPending() { return dirty; }, get compactedAt() { return compactedAt; },
@@ -1068,7 +1075,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       parked = true;
       return run('交接', async s => {
         if (legacy.length) { legacy = []; syncCards(); }
-        if (s instanceof Session) s.registry.mailbox.applyHoldSync(sessionId, 'handoff');
       }, true);
     },
     startQuotaCompact: () => run('压缩', async s => { await apply(s, config); compaction.start('quota'); }, true),
@@ -1077,7 +1083,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!blocked) compaction.request(focus);
       return blocked;
     },
-    toolGate: () => draining && !closing ? DRAIN_STOP_REASONS[drainReason] : null,
+    toolGate: () => gate?.reason && !closing ? DRAIN_STOP_REASONS[gate.reason] : null,
     toolBatch(calls) {
       const now = limits();
       // 没有可用的调研角色或停用了委派时不提醒
@@ -1143,7 +1149,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
             if (!cards?.accepts(id, reply) || !(await cards.reply(id, reply)).ok) throw fault('CONFLICT', '卡片已变更');
             return;
           }
-          if (holding || draining || s.state().requests.length) throw fault('CONFLICT', '暂时无法答复旧卡片');
+          if (gate?.holding || gate?.reason || s.state().requests.length) throw fault('CONFLICT', '暂时无法答复旧卡片');
           const answer: EngineMessage = { messageId: `reply-${id}`, content: [{ type: 'text', text }], meta: { legacyReply: id } };
           if (!compaction.active) await apply(s, config);
           await s.send(answer);
@@ -1159,42 +1165,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     holdPrompt: (id, hold, manual) => cards?.hold(id, hold, manual) ?? false,
     retimePrompt: (id, seconds) => cards?.retime(id, seconds) ?? false,
     addPendingNote(note) { if (!notes.includes(note)) notes = [...notes, note]; promptStore?.addNote(sessionId, note); },
-    setHoldForRestart(enabled) {
-      const previous = holding;
-      holding = enabled;
-      if (session instanceof Session && previous !== enabled) {
-        const lane = session.registry.mailbox;
-        if (enabled) lane.applyHoldSync(sessionId, 'restart');
-        else if (!draining || drainReason !== 'restart') lane.releaseSync(sessionId, 'restart');
-      }
-      if (previous && !enabled && !draining && (compaction.active || compaction.injecting)) compaction.recover();
-    },
-    setDraining(enabled, reason) {
-      const previous = draining && drainHold(drainReason);
-      draining = enabled;
-      drainReason = reason ?? 'restart';
-      if (session instanceof Session) {
-        if (enabled) session.registry.mailbox.applyHoldSync(sessionId, drainHold(drainReason));
-        if (previous && (!enabled || previous !== drainHold(drainReason)) && !(previous === 'restart' && holding)
-            && !(previous === 'handoff' && parked)) session.registry.mailbox.releaseSync(sessionId, previous);
-      }
-      if (!enabled) forced = false;
-      stopping = enabled && reason === 'handoff';
-      if (previous && !enabled && !holding && (compaction.active || compaction.injecting)) compaction.recover();
-      if (stopping) void main.holdForHandoff().then(stopAtBoundary, error => report('交接', error));
-    },
-    clearHeldForRestart(scope) {
-      const handoff = parked;
+    clearHeldForRestart() {
       parked = false;
       headId = undefined;
-      if (scope === 'handoff') return;
-      void run('恢复排队', async s => {
-        if (!(s instanceof Session)) return;
-        if (handoff && !(draining && drainReason === 'handoff')) s.registry.mailbox.releaseSync(sessionId, 'handoff');
-        if (holding || draining) return;
-        compaction.recover();
-        s.registry.mailbox.releaseSync(sessionId, 'restart');
-      });
     },
     canReset,
     markInputsChanged: checkInputs,
@@ -1273,5 +1246,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     }),
     initInfo: () => run('初始化信息', async () => initFrame),
   };
+  const unsubscribe = gate?.subscribe(() => {
+    if (closing) return;
+    if (!gate.reason) forced = false;
+    if (!suspended() && (compaction.active || compaction.injecting)) compaction.recover();
+    if (gate.reason === 'handoff') void main.holdForHandoff().then(() => checkBoundary(), error => report('交接', error));
+    else checkBoundary();
+  });
   return main;
 }

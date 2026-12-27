@@ -65,8 +65,8 @@ it.each(['等待排空', '续跑前'] as const)('S22: Claude 换号中（%s）�
   // 用户改完后界面就显示所选值，只看之后推送的配置
   const pick = () => { shown.length = 0; m.handle(client, { t: 'config', sessionId: SID, config: picked } as never); };
   if (at === '等待排空') {
-    const drain = m.drainSession.bind(m);
-    vi.spyOn(m, 'drainSession').mockImplementationOnce(async (...args) => { pick(); return drain(...args); });
+    const drain = m.coordinator.drainSession.bind(m.coordinator);
+    vi.spyOn(m.coordinator, 'drainSession').mockImplementationOnce(async (...args) => { pick(); return drain(...args); });
     vi.spyOn(m, 'resumeSession').mockRejectedValueOnce(Error('目标账号已停用'));
   } else vi.spyOn(m, 'resumeSession').mockImplementationOnce(async () => { pick(); throw Error('目标账号已停用'); });
   const res = await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' });

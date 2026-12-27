@@ -12,7 +12,7 @@ interface BoundaryFacts {
   interrupting?: boolean;
 }
 
-// mainEngine.stopAtBoundary / suspendAtBoundary：工具是否仍在运行由宿主从结果和请求推断。
+// 工具是否仍在运行由宿主从结果和请求推断。
 export function atBoundary(f: BoundaryFacts) {
   if (!f.turn || f.closing || f.compacting || f.interrupting) return 'wait';
   if (f.reason === 'handoff') {
@@ -39,9 +39,11 @@ function forced(r: RunnerFacts, timedOut: boolean): DrainState {
     : { outcome: 'forced', timedOut, phase: 'generating' };
 }
 
-// Manager.waitForSessionDrain：已有待答优先于显式强停。
+export const DEFAULT_DRAIN_TIMEOUT_MS = 180_000;
+
+// 已有待答优先于显式强停。
 export function beginDrain(r: RunnerFacts & { idle: boolean; prompt?: boolean }, now: number,
-  reason: DrainReason, timeoutMs = 180_000, force = false): DrainState {
+  reason: DrainReason, timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS, force = false): DrainState {
   if (r.idle) return { outcome: 'idle' };
   if (r.phase === 'waiting-user' || r.prompt) return { outcome: 'waiting-user' };
   if (force) return forced(r, false);
@@ -54,7 +56,7 @@ type DrainEvent =
   | { type: 'force' | 'exit'; runner: RunnerFacts }
   | { type: 'tick'; runner: RunnerFacts; now: number };
 
-// Manager.onTurnEnd / onPhase / onClose 和排空计时器；只投递匹配当前 waiter 的事件。
+// 只投递匹配当前等待者的事件。
 export function advanceDrain(state: DrainState, event: DrainEvent): DrainState {
   if (state.outcome !== 'waiting') return state;
   switch (event.type) {
@@ -72,7 +74,7 @@ export function advanceDrain(state: DrainState, event: DrainEvent): DrainState {
   }
 }
 
-// Manager.cancelSessionDrain / cancelDrainSessions：另一排空仍在时不能动它的记录和暂扣。
+// 另一排空仍在时不能动它的记录和暂扣。
 export function cancelDrainEffects(f: {
   outcome: DrainState['outcome']; stillDraining: boolean; stillHolding: boolean;
   idle: boolean; inflight: InflightPhase | null; release?: boolean;

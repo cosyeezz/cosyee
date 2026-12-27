@@ -115,7 +115,7 @@ function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOp
     ...extra,
   });
   vi.spyOn(manager, 'resumeSession').mockResolvedValue();
-  vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
+  vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
   vi.spyOn(manager, 'awaitRunnerExit').mockResolvedValue();
   vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(false);
   return { bind, engineAccount, sessionStore, start: () => manager.switchSessionAccount('session', 'next') };
@@ -169,9 +169,9 @@ it.each(['original', 'next'])('等待退出时 %s 停用不改绑', async id => 
 it('取消排空后等任务退场再释放两端', async () => {
   const h = fixture();
   const wait = deferred<'idle'>();
-  vi.mocked(manager.drainSession).mockReturnValue(wait.promise);
+  vi.mocked(manager.coordinator.drainSession).mockReturnValue(wait.promise);
   const result = h.start();
-  await vi.waitFor(() => expect(manager.drainSession).toHaveBeenCalled());
+  await vi.waitFor(() => expect(manager.coordinator.drainSession).toHaveBeenCalled());
   expect(manager.cancelSessionSwitch('session')).toBe(true);
   expect(ids.map(id => count(id))).toEqual([1, 1]);
   wait.resolve('idle');
@@ -193,7 +193,7 @@ it('目标失效在排空前拒绝，不动来源', async () => {
   const h = fixture();
   db.write([{ op: 'remove', key: key('next'), at: 2 }]);
   expect((await h.start()).ok).toBe(false);
-  expect(manager.drainSession).not.toHaveBeenCalled();
+  expect(manager.coordinator.drainSession).not.toHaveBeenCalled();
   expect(h.bind).not.toHaveBeenCalled();
   expect(ids.map(id => count(id))).toEqual([0, 0]);
 });
@@ -205,7 +205,7 @@ it('额度重置自动换号不能绕过失效的原绑定', async () => {
   db.write([{ op: 'remove', key: key('original'), at: 2 }]);
   expect((await manager.switchSessionAccount('session', 'next', { run: true })).ok).toBe(false);
   expect(h.bind).not.toHaveBeenCalled();
-  expect(manager.drainSession).not.toHaveBeenCalled();
+  expect(manager.coordinator.drainSession).not.toHaveBeenCalled();
   expect(count('next')).toBe(0);
 });
 
@@ -517,13 +517,12 @@ it('恢复通知启动失败不确认送达，下一次成功启动持有到退�
 
 it('重启暂存时占用跟随主会话，退出后不遗留', async () => {
   const h = mainSession();
-  manager.setHoldForRestart(true);
+  manager.coordinator.setHoldForRestart(true);
   await h.send();
   expect(spawn).not.toHaveBeenCalled();
   expect(host.dual.local.mailbox.queue('session')).toEqual([expect.objectContaining({ text: 'hello', held: 'restart' })]);
   expect(count('original')).toBe(0);
-  manager.setHoldForRestart(false);
-  manager.releaseHeldRestartQueues();
+  manager.coordinator.cancelDrainSessions();
   await host.dual.local.mailbox.whenIdle('session');
   expect(host.last().sends.map(s => s.text)).toEqual(['hello']);
   expect(count('original')).toBe(1);
@@ -777,7 +776,7 @@ it.each(nativeFamilies)('%s 构造、启动失败及重启暂存不遗留未启�
   await expect(h.probe()).rejects.toThrow('fake start failure');
   expect(during).toEqual([1, 1]);
   expect(count('original', engine)).toBe(0);
-  manager.setHoldForRestart(true);
+  manager.coordinator.setHoldForRestart(true);
   await manager.startRecovery();
   await manager['sendInternal']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(spawn).toHaveBeenCalledTimes(1);

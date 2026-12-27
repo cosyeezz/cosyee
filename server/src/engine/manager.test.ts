@@ -184,7 +184,7 @@ it.each(['agy', 'pi'] as const)('%s 排空停机后换号，以原生会话启�
   for (const suffix of ['', '-wal', '-shm']) fs.writeFileSync(path.join(dir, 'native.db' + suffix), 'data' + suffix);
   manager['cwdOf'].set(id, root);
   const steps: string[] = [];
-  vi.spyOn(manager, 'drainSession').mockImplementation(async () => { steps.push('drain'); return 'idle' as const; });
+  vi.spyOn(manager.coordinator, 'drainSession').mockImplementation(async () => { steps.push('drain'); return 'idle' as const; });
   vi.spyOn(manager, 'awaitRunnerExit').mockImplementation(async () => { steps.push('exit'); });
   vi.spyOn(manager, 'resumeSession').mockImplementation(async () => { steps.push('resume'); });
   vi.spyOn(manager as any, 'createEngine').mockReturnValue({
@@ -504,7 +504,7 @@ it('agy 复制失败时回到原账号并请求交接', async () => {
   engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'missing' });
   sessionStore.setConfig(id, { engine: 'agy', ...config });
   manager['cwdOf'].set(id, root);
-  vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
+  vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
   const handoff = vi.spyOn(manager, 'handoffSession').mockResolvedValue({ ok: true });
   expect(await manager.switchSessionAccount(id, 'b')).toEqual({ ok: true });
   expect(engines.get(id).accountId).toBe('a');
@@ -776,7 +776,7 @@ it('Codex 缺失 rollout 时保留原绑定并报错', async () => {
   engines.set(id, { engine: 'codex', accountId: 'a', nativeId: 'missing' });
   sessionStore.setConfig(id, { engine: 'codex', ...config });
   manager['cwdOf'].set(id, root);
-  vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
+  vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
   const events = vi.spyOn(manager, 'emitAccountSwitch');
   const bind = vi.spyOn(sessionStore, 'bind');
   const error = '未找到 Codex 会话记录';
