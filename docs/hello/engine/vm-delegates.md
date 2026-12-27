@@ -8,6 +8,8 @@ paths:
 ---
 # V2 委派和 VM 放置
 
+- 仅声明 `skillLoopback` 的 Claude 适配器获技能端口。CodeBuddy 分别挂载 auth 和 `.codebuddy`，`assemble.directory` 复核 `site.isolatedRoot` 后以隔离账号根定位原生记录，不拿子挂载当 HOME。
+- `placement.vmFetch` / `vmProbe` 只接受客体路由，后台租约禁止启动，建沙箱传 `startVm: false`，占用保持到响应体结束或进程退出；`withSandboxIO` 的后台 spawn 也不得申请启动。
 - 虚拟机技能接口：`runtime/sandbox.ts` 仅为带技能的持久会话接受 `host.api`，经宿主归属校验后按会话授权。`vm/sandbox.ts` 启动时预留宿主指定端口的 uid 规则，授权后才让 `engine-host/ports.ts` 监听，客体访问 127.0.0.1 经 DNAT 和 `vm.loopback` 到宿主；最后一个授权释放时断流并撤监听。指定非回环网卡时提示原因，不发地址或令牌。目前仅 Claude 驱动请求这对环境变量。
 - `engine/resources/external.ts` 对客体外部 MCP 逐项检查，回环地址、Windows 可执行文件和挂载外的完整 Windows 路径在清单显示失败原因，不影响其他服务。项目和常驻技能目录内的路径转换为客体路径，裸命令由客体查找，不替换正文。
 

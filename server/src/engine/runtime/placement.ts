@@ -174,7 +174,7 @@ export class RuntimePlacement implements Placement {
           key,
           namespaceId: target.namespaceId,
           type: ref.type,
-          site, skillPort: skillPort(sandbox.skillApi?.()),
+          site, skillPort: adapter.skillLoopback ? skillPort(sandbox.skillApi?.()) : undefined,
           ...(o?.startVm === false ? { startVm: false } : {}), onCliUpdate,
         });
         this.check(ref, target);
@@ -372,6 +372,45 @@ export class RuntimePlacement implements Placement {
     try { await handle!.mount([...extra, ...mounts]); }
     catch (e) { throw blocked(e); }
     this.check(ref, target);
+  }
+
+  // 只用于已登记的客体账号。占用随响应体或进程释放，不能因等待排空或位置变更回落到本机。
+  private backgroundGate(): Pick<AccountGate, 'enter'> {
+    return { enter: async (ref, holder, signal) => {
+      const leave = await this.forwarding.enter(ref, holder, signal);
+      try {
+        if (!this.options.sandbox || this.resolve(ref).mode !== 'vm') throw blocked();
+        const lease = await this.options.sandbox.vmUse.acquire(
+          { kind: 'background', id: `io:${accountKey(ref)}` }, { start: false, signal });
+        return () => { lease.release(); leave(); };
+      } catch (err) { leave(); throw err; }
+    } };
+  }
+
+  private async backgroundClient(ref: AccountRef, signal: AbortSignal) {
+    const opts = { startVm: false };
+    const target = await this.prepare(ref, opts);
+    if (target.mode !== 'vm') throw blocked();
+    const { client } = await this.site(ref, target, true, opts);
+    this.check(ref, target);
+    if (signal.aborted) throw fault('CANCELLED', '账号操作已取消');
+    return client;
+  }
+
+  async vmFetch(ref: AccountRef, url: string, init?: RequestInit) {
+    return forwardFetch(this.backgroundGate(), ref, init?.signal, async signal => {
+      const fetch = (await this.backgroundClient(ref, signal))?.fetch;
+      if (!fetch) throw fault('UNSUPPORTED', '虚拟机请求不可用');
+      return fetch(url, { ...init, signal });
+    });
+  }
+
+  async vmProbe(ref: AccountRef, command: string, args: readonly string[], input?: AbortSignal) {
+    return forwardSpawn(this.backgroundGate(), ref, input, async signal => {
+      const spawn = (await this.backgroundClient(ref, signal))?.backgroundSpawn;
+      if (!spawn) throw fault('UNSUPPORTED', '虚拟机账号探测不可用');
+      return spawn(command, args, { signal });
+    });
   }
 
   async fetch(ref: AccountRef, input: string | URL, init?: RequestInit) {

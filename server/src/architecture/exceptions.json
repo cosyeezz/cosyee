@@ -306,7 +306,7 @@
     },
     {
       "file": "server/src/engine/host/assemble.ts",
-      "count": 51,
+      "count": 50,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
