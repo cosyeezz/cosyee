@@ -123,4 +123,4 @@ export interface HostMessaging {
 }
 
 export type SessionQueries = Pick<import('./index.js').Sessions,
-  'list' | 'get' | 'placeholder' | 'findCwd' | 'locate' | 'parsedHistory' | 'detail' | 'historyVersioned' | 'usage' | 'subagent' | 'subagentCosts'>;
+  'list' | 'get' | 'pins' | 'deleted' | 'findCwd' | 'locate' | 'parsedHistory' | 'detail' | 'historyVersioned' | 'usage' | 'subagent' | 'subagentCosts'>;

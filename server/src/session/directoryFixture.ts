@@ -56,6 +56,7 @@ export function directoryFixture() {
   }
   function open(extra: Partial<SessionDeps> = {}) {
     const sessions = testSessions(dots, {
+      pins, trash,
       isDeleted: id => trash.isDeleted(id), pinKind: id => pins.kind(id),
       ...extra,
     });

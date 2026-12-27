@@ -2993,13 +2993,8 @@ export function createHandler(deps: HttpDeps) {
 
     // 置顶：所有工作空间的置顶会话（手动在前，自动在后）；文件已不存在 / 没有消息的置顶项不返回。
     // 例外：正在执行的会话即使记录文件还没写出来（新会话的第一轮）也返回占位行，否则自动置顶后要等这一轮结束才出现
-    if (method === 'GET' && p === '/api/pins') {
-      const rows = await Promise.all(deps.pins.list().map(async (e) =>
-        (await deps.sessions.get(e.id, e.cwd)) ?? (deps.pins.isRunning(e.id) ? deps.sessions.placeholder(e.id, e.cwd) : null)));
-      return sendJson(res, 200, rows.filter((r): r is SessionSummary => r !== null));
-    }
-
-    if (method === 'GET' && p === '/api/deleted') return sendJson(res, 200, deps.trash.list());
+    if (method === 'GET' && p === '/api/pins') return sendJson(res, 200, await deps.sessions.pins());
+    if (method === 'GET' && p === '/api/deleted') return sendJson(res, 200, deps.sessions.deleted());
 
     // 批量删除只从这个工作空间中的指定会话出发，来源允许跨工作空间。
     const findTrashOrigin = async (id: string, fromCwd: string) => {

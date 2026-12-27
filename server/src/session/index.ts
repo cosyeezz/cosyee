@@ -1,5 +1,8 @@
 // 会话查询只拼装读取结果。文件定位、扫描和缓存由转录层负责。
 import fs from 'node:fs';
+import type { Pins } from '../pins.js';
+import type { Trash } from '../trash.js';
+
 import path from 'node:path';
 import type { CachePoint, PeerOrigin, PinKind, PlanBrief, PriceTable, ReplyMap, TranslationMap,
   SessionPhase, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SubagentCost } from '@cosyee/shared';
@@ -18,6 +21,8 @@ const FORK_CHAIN_MAX = 20;
 export interface SessionDeps {
   transcripts: Transcripts;
   dots: DotState;
+  pins: Pick<Pins, 'list' | 'isRunning'>;
+  trash: Pick<Trash, 'list'>;
   phase(id: string): SessionPhase;
   directoryState(): (id: string) => SessionPhase;
   engineOf?(id: string): SessionSummary['engine'];
@@ -70,6 +75,14 @@ export type Sessions = ReturnType<typeof createSessions>;
 
 class SessionReader {
   constructor(private readonly deps: SessionDeps) {}
+
+  async pins() {
+    const rows = await Promise.all(this.deps.pins.list().map(async ({ id, cwd }) =>
+      (await this.get(id, cwd)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd) : null)));
+    return rows.filter((row): row is SessionSummary => row !== null);
+  }
+
+  deleted() { return this.deps.trash.list(); }
 
   locate = (id: string, cwd?: string) => this.deps.transcripts.locate(id, cwd);
   locateSync = (id: string, cwd?: string, accountDir?: string | null) => this.deps.transcripts.locateSync(id, cwd, accountDir);

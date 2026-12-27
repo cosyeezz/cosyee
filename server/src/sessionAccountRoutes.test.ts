@@ -760,7 +760,7 @@ describe('accountOf 会话绑定与 accountSwitching', () => {
     const accounts = makeAccounts(store);
     let pendingSwitch: { to: string; since: number } | null = null;
 
-    const sessions = createSessions({ dots, transcripts: original.transcripts, phase: () => 'idle', directoryState: () => () => 'idle',
+    const sessions = createSessions({ dots, pins: { list: () => [], isRunning: () => false }, trash: { list: () => [] }, transcripts: original.transcripts, phase: () => 'idle', directoryState: () => () => 'idle',
       isDeleted: () => false,
       pinKind: () => null,
       accountOf: (id) => accounts.resolve(id).id,

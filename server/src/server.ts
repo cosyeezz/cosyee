@@ -625,7 +625,7 @@ async function assembleServer(
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
   const sessions = createSessions({
-    transcripts, dots,
+    transcripts, dots, pins, trash,
     phase: id => manager.coordinator.state(id),
     directoryState: () => manager.coordinator.directoryState(),
     engineOf: (id) => sessionStore.knownEngineId(id),
