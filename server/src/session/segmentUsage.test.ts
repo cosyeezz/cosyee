@@ -116,6 +116,42 @@ describe('段用量', () => {
       expect(f.ports.readJsonlPoints.mock.calls.map(c => c[0])).toEqual(['0']);
     } finally { f.store.close(); }
   });
+  it.each([['t1', 'gone'], ['gone', 't1'], ['t1', 't2']])('同号库点只计一次且优先归段：%s → %s', async (first, second) => {
+    const { segments, data, ports, run } = fixture();
+    segments[2]!.engine = 'pi';
+    data.runtime = [first, second].map(turnId => ({ turnId, point: point('same') }));
+    ports.readJsonlPoints.mockResolvedValue(result([]));
+    const value = await run();
+    expect(value.main.total.requests).toBe(1);
+    expect(value.unassigned.total.requests).toBe(0);
+    expect(value.segments.map(r => r.usage.total.requests)).toEqual([0, 1, 0]);
+  });
+  it('原生零段无首轮且未补号，已有所属库点则缺失而不补算', async () => {
+    const { segments, data, run } = fixture();
+    segments.splice(1);
+    segments[0]!.native = null;
+    data.runtime = [{ turnId: 't0', point: point('native') }];
+    const value = await run();
+    expect(value.segments[0]?.status).toBe('missing');
+    expect(value.main.total.requests).toBe(0);
+  });
+  it('运行段未补号已开始，有未归段点时为部分', async () => {
+    const f = stored('pi');
+    try {
+      f.start();
+      f.usage('current');
+      f.usage('late', 'removed');
+      const value = await f.query();
+      expect(value.segments[1]?.status).toBe('partial');
+      expect(value.unassigned.total.requests).toBe(1);
+    } finally { f.store.close(); }
+  });
+  it('原生正文忽略投影映射，按自身编号与库点去重', async () => {
+    const { ports, run } = fixture();
+    ports.readJsonlPoints.mockImplementation(async file => ({ ...result(file === '0' ? [point('db')] : []),
+      projectionRequests: new Map([['db', 'other']]) }));
+    expect((await run()).main.total.requests).toBe(1);
+  });
   it('无段只调旧查询', async () => {
     const { data, ports } = fixture();
     const old = {};

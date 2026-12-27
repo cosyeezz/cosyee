@@ -88,6 +88,30 @@ describe('独立段文件', () => {
       expect((await segmentPurgeTargets(b, ports)).skipped).toContainEqual({ root: 'native', id: 's', reason: 'shared' });
     } finally { db.close(); }
   });
+  it('他会话未打开新段跳过引用且不阻止删除，非法引用则两根都保留', async () => {
+    const db = new Store(':memory:');
+    try {
+      const bindings = new BindingSegments(db['db']);
+      db.transaction(() => bindings.apply(planBindingChange({ sessionId: 'other', seq: null, nativeMode: 'new',
+        from: { engine: 'claude', accountId: 'a', place: 'host', native: 'old' },
+        target: { engine: 'claude', accountId: 'a', place: 'host', native: null },
+        epoch: 'e', requestId: 'r', createdAt: 1, at: 2 })));
+      const rows = segmentSources([segment(0, 'pi'), segment(1, 'claude', 'n2')], '', fixture());
+      const run = () => segmentPurgeTargets(rows, { ...purge, otherBindings: bindings.otherBindings.bind(bindings) });
+      const targets = [{ root: 'runtime', id: 's' }, { root: 'native', id: 'n2' }];
+      expect([...bindings.otherBindings('s')].map(r => r.native)).toEqual(['old']);
+      expect(await run()).toEqual({ targets, skipped: [] });
+      db.transaction(() => bindings.bindNative('other', 1, '../unsafe'));
+      expect(await run()).toEqual({ targets: [], skipped: targets.map(t => ({ ...t, reason: 'unknown' })) });
+    } finally { db.close(); }
+  });
+  it.each([null, 1, 0])('独立原生编号只在零段额外保护宿主同名文件：段号 %s', async seq => {
+    const rows = segmentSources([segment(0, 'claude', 'n2')], '', fixture());
+    const plan = await segmentPurgeTargets(rows, { ...purge,
+      otherBindings: () => [{ sessionId: 'n2', seq, engine: 'claude', native: 'other' }] });
+    const target = { root: 'native', id: 'n2' };
+    expect(plan).toEqual(seq === 0 ? { targets: [], skipped: [{ ...target, reason: 'shared' }] } : { targets: [target], skipped: [] });
+  });
   it('新会话无原生引用不误挡；正式绑定种类与适配器不符时两根均无法确认', async () => {
     const db = new Store(':memory:');
     try {
@@ -147,6 +171,12 @@ describe('独立段文件', () => {
     expect(plan).toEqual(reason ? { targets: [], skipped: [{ ...target, reason }] } : { targets: [target], skipped: [] });
     expect(read).toHaveBeenCalledOnce();
     expect(close).toHaveBeenCalledOnce();
+  });
+  it.each([[42], [''], ['s', 42], ['', 's']])('删除身份存在无效编号即无法确认：%j（%#）', async (...ids) => {
+    const text = ids.map(sessionId => JSON.stringify({ sessionId }) + '\n').join('');
+    expect(await readPurgeIdentity('file', async () => ({
+      read: async buffer => ({ bytesRead: buffer.write(text) }), close: async () => {},
+    }))).toBeNull();
   });
   it('删除身份读取失败也关闭句柄', async () => {
     const close = vi.fn(async () => {});

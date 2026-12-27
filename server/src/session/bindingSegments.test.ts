@@ -45,6 +45,19 @@ it('真实回退删首轮后活动段读空并可重记，已关闭段保留边�
   expect(store.list(['s'])[1]?.firstTurn).toBe('again');
 });
 
+it.each([
+  ['会话编号与行键不符', { sessionId: 'different' }, '正式绑定会话编号不符'],
+  ['原生引用缺编号', { native: { kind: 'claude' } }, '原生编号不合法'],
+  ['未知引擎且无原生引用', { account: { type: 'unknown' } }, '无法确认转录引用'],
+  ['数字原生编号', { native: { kind: 'claude', id: 42 } }, '原生编号不合法'],
+  ['空白原生编号', { native: { kind: 'claude', id: '  ' } }, '原生编号不合法'],
+] as const)('遍历正式绑定拒绝%s', (_, fields, reason) => {
+  const { db, store } = setup();
+  const record = { sessionId: 'other', account: { type: 'claude' }, ...fields };
+  db.prepare('INSERT INTO sessions VALUES(?,?,?)').run('other', JSON.stringify(record), '1');
+  expect(() => [...store.otherBindings('s')]).toThrow(reason);
+});
+
 it('零段不登记首轮', () => {
   const { db, store, apply, runtime } = setup();
   const reuse = { ...change, nativeMode: 'reuse' as const, target: old };
