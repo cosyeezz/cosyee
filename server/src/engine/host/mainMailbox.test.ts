@@ -1276,9 +1276,11 @@ it.each(['自动投递时立即发送', '引擎直接发送'])('冷启动等待�
     kept.push(h.stops.isCurrent(SID, other));
     return written;
   });
-  const direct = mode === '引擎直接发送'
-    ? Promise.resolve(h.manager['recoveryRunner'](SID, h.cwd, CONFIG, true).send('整理', CONFIG, key, 'later', undefined, 'system')).catch(() => {}) : undefined;
-  if (!direct) await accept();
+  const direct = mode === '引擎直接发送';
+  // 引擎发送不等结果，失败只从回调回来。
+  const rejected = vi.spyOn(h.manager as unknown as { rejectSend(): void }, 'rejectSend');
+  if (direct) void h.manager['recoveryRunner'](SID, h.cwd, CONFIG, true).send('整理', CONFIG, key, 'later', undefined, 'system');
+  else await accept();
   await until(() => driver.mock.calls.length);
   h.stops.set(SID, dueStop);
   other = h.stop;
@@ -1290,8 +1292,8 @@ it.each(['自动投递时立即发送', '引擎直接发送'])('冷启动等待�
   }
   expect(driver).toHaveBeenCalledOnce();
   fail();
-  await direct;
   if (direct) {
+    await until(() => rejected.mock.calls.length);
     expect(h.stops.isCurrent(SID, other)).toBe(true);
     return;
   }
