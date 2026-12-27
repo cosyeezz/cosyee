@@ -1,12 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
-import { ACCOUNT_KIND_ENGINE, MAIN_ENGINES, supportsVm } from '@cosyee/shared';
+import { ACCOUNT_KIND_ENGINE, ACCOUNT_KIND_FAMILY, MAIN_ENGINES, supportsVm } from '@cosyee/shared';
 import {
-  ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DELEGATE_ACCOUNT_GROUPS, MODEL_ALIASES, familyForGroup,
+  ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DELEGATE_ACCOUNT_GROUPS, familyForGroup,
   type AccountDelta, type AccountDisplayGroup, type AccountFamily, type AccountFamilyStates,
-  type AccountKey, type AccountQuota, type AccountRow, type AccountSnapshot, type AccountUsage, type ApiModelMap, type ApiModelTarget,
+  type AccountKey, type AccountQuota, type AccountRow, type AccountSnapshot, type AccountUsage, type ApiModelMap,
   type DelegateAccountGroup, type RemovedAccount, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
-import type { AccountApi, AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
+import type { AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
 import { kindOfRecord } from './record-kind.js';
 import type { TopologyAccount } from '../egress/topology.js';
 import { ownsVmDirectory } from './isolated.js';
@@ -14,7 +14,11 @@ import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
 import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, type KiroRuntime } from './subagent-accounts.js';
 
-import { agyQuotaToUnified, buddyQuota, codexQuotaToUnified, dshQuotaToUnified, piQuotaToUnified, subscriptionQuota } from './quota.js';
+import { dshQuotaToUnified, subscriptionQuota } from './quota.js';
+import { accountSource } from './sources/index.js';
+import { unavailableQuota } from './sources/types.js';
+import { choice, cleanApi, modelsOf, origin, tagOf, text, validId, validTag } from './sources/public-fields.js';
+import { credentialAlias, delegatePoolFor, kiroCandidate, linkedAccount } from './sources/claude.js';
 
 interface Options {
   walletVisible?: (row: AccountRecord, dir: string) => boolean;
@@ -34,20 +38,16 @@ function order(a: DisplayGroup | AccountRecord, b: DisplayGroup | AccountRecord)
 export function groupOf(a: AccountRecord): DelegateAccountGroup {
   return kindOfRecord(a);
 }
-function tagOf(api: AccountApi) {
-  return api.tag ?? (api.kind === 'kiro' ? 'kiro' : api.kind === 'codebuddy' ? 'wb' : '');
-}
-/** 本机和虚拟机分开登录、同一身份在两处各算一个账号的类型。 */
-const PER_PLACE: ReadonlySet<AccountFamily> = new Set(['codex', 'pi', 'codebuddy', 'dsh']);
+const perPlace = ACCOUNT_FAMILIES.filter(family => accountSource(family).perPlace);
 function identity(a: AccountRecord) {
-  const ref = a.api?.codebuddyAccountId ?? a.api?.kiroEmail?.toLowerCase() ?? a.identityHash;
-  const place = PER_PLACE.has(a.family) ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';
+  const ref = credentialAlias(a);
+  const place = accountSource(a.family).perPlace ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';
   return ref ? `${a.family}:${a.api?.kind ?? 'native'}:${ref}${place}` : keyOf(a);
 }
 function present(a: AccountRecord) {
   if (a.removedAt !== null) return false;
   if (a.id !== 'default') return true;
-  if ((a.family !== 'claude' && a.family !== 'codex') || a.observation?.login.status !== 'loggedIn') return false;
+  if (!accountSource(a.family).localDefault || a.observation?.login.status !== 'loggedIn') return false;
   // 旧 Claude 隐藏标记也可能是 uuid:/email:，没有可比身份时等采集层确认换号。
   if (!a.hiddenIdentity) return true;
   if (a.hiddenIdentity.startsWith('name:')) return !!a.observation.name && a.hiddenIdentity !== 'name:' + a.observation.name;
@@ -58,98 +58,12 @@ function present(a: AccountRecord) {
 function natural(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
-function choice<T extends string>(value: unknown, ...allowed: T[]): T | undefined {
-  return allowed.find(item => item === value);
-}
-function text(value: unknown, max: number) {
-  if (typeof value !== 'string' || value.length > max || /[\x00-\x1f\x7f{}]|:\/\/|^[a-z]:[\\/]|^[/\\]/i.test(value)) return;
-  if (/\b(?:bearer\s+|(?:token|api[_-]?key|password|secret|authorization)\s*[:=]|sk-[\w-]{6,}|gh[pousr]_|eyJ[\w-]+\.)/i.test(value)) return;
-  return value;
-}
-function validId(id: unknown): id is string {
-  return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
-}
 function validKey(key: AccountKey) {
   return ACCOUNT_FAMILIES.includes(key?.family) && validId(key.id);
 }
-function validTag(tag: unknown): tag is string {
-  return typeof tag === 'string' && tag !== '__proto__' && /^[a-z0-9_-]{1,16}$/.test(tag);
-}
-function origin(value?: string | null) {
-  if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return null;
-  try {
-    const url = new URL(value);
-    return text(url.host, 255) ? url.origin : null;
-  } catch { return null; }
-}
-
-function modelsOf(m?: ApiModelMap, api?: AccountApi): ApiModelMap | undefined {
-  if (!m || typeof m !== 'object' || Array.isArray(m)) return;
-  // 模型 id 和自定义标题都是自由文本。拒绝与同份输入中的凭据、原始响应等相同的回显。
-  const privateValues = new Set<string>();
-  function exclude(source: object | undefined) {
-    if (!source || typeof source !== 'object') return;
-    for (const key of ['raw', 'apiKey', 'keyHint', 'token', 'error']) {
-      const value = (source as Record<string, unknown>)[key];
-      if (typeof value === 'string' && value) privateValues.add(value);
-    }
-  }
-  exclude(api);
-  exclude(m);
-  if (typeof api?.authType === 'string' && !choice(api.authType, 'apiKey', 'authToken')) privateValues.add(api.authType);
-  const extra = Array.isArray(m.extra) ? m.extra.slice(0, 30) : [];
-  for (const key of MODEL_ALIASES) exclude(m.alias?.[key]);
-  for (const item of extra) exclude(item);
-  function modelId(value: unknown) {
-    const id = text(value, 120);
-    return id && /^[A-Za-z0-9._:/@+[\]-]+$/.test(id) && !privateValues.has(id) ? id : undefined;
-  }
-  function target(t?: ApiModelTarget): ApiModelTarget | undefined {
-    if (!t || typeof t !== 'object' || Array.isArray(t)) return;
-    const id = modelId(t.id);
-    if (!id) return;
-    const label = text(t.label, 40);
-    return {
-      id, ...(label !== undefined && !privateValues.has(label) && { label }),
-      ...(typeof t.m1 === 'boolean' && { m1: t.m1 }),
-    };
-  }
-  const models: ApiModelMap = {};
-  for (const key of MODEL_ALIASES) {
-    const t = target(m.alias?.[key]);
-    if (t) (models.alias ??= {})[key] = t;
-  }
-  const fallback = modelId(m.fallback);
-  if (fallback) models.fallback = fallback;
-  for (const item of extra) {
-    const t = target(item);
-    if (t) (models.extra ??= []).push(t);
-  }
-  return models;
-}
-
-function cleanApi(api: AccountApi): AccountApi | undefined {
-  const kind = choice(api.kind, 'api', 'kiro', 'codebuddy');
-  if (!kind) return;
-  const result: AccountApi = {
-    kind, authType: choice(api.authType, 'apiKey', 'authToken'), origin: origin(api.origin) ?? undefined,
-    tag: validTag(api.tag) || api.tag === '' ? api.tag : undefined,
-    models: modelsOf(api.models, api), modelsCustom: api.modelsCustom === true,
-  };
-  if (kind === 'kiro') {
-    result.kiroMethod = choice(api.kiroMethod, 'google', 'github', 'builderId', 'idc', 'kiroIde', 'kiroCli', 'apiKey');
-    const email = text(api.kiroEmail, 200);
-    if (email && /^[^\s@:]+@[^\s@:]+$/.test(email)) result.kiroEmail = email;
-  }
-  if (kind === 'codebuddy' && validId(api.codebuddyAccountId)) result.codebuddyAccountId = api.codebuddyAccountId;
-  return result;
-}
-
-const unavailableQuota = { status: 'unavailable', value: null, checkedAt: null, fetchedAt: null } as const;
-
 // 初始投影和按时钟重算共用；只遮蔽展示，不改历史样本或时间。
 function displayQuota(family: AccountFamily, o: AccountObservation) {
-  return family === 'codex' && (o.authMode === 'apiKey' || o.login.status === 'loggedOut') ? unavailableQuota : o.quota;
+  return accountSource(family).maskQuota?.(o) ? unavailableQuota : o.quota;
 }
 
 function quotaState<T>(source: AccountQuota<T>, value: T | null): AccountQuota<T> {
@@ -179,7 +93,7 @@ function cleanObservation(family: AccountFamily, o: AccountObservation): Account
   };
   clean.origin = origin(o.origin);
   if (o.walletCredential) clean.walletCredential = o.walletCredential;
-  if (family !== 'pi') {
+  if (accountSource(family).parseQuota) {
     type Value = NonNullable<AccountRow['quota']['value']>;
     clean.quota = quotaState<Value>(o.quota, clean.quota.value) as AccountRow['quota'];
   }
@@ -205,7 +119,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
     displayGroup: validId(a.displayGroup) ? a.displayGroup : undefined,
     provider: text(a.provider, 64) ?? '', authType: choice(a.authType, 'apiKey', 'custom', 'oauth') ?? 'custom',
     source: choice(a.source, 'browser', 'importLocal'),
-    api: a.family === 'claude' && a.api ? cleanApi(a.api) : undefined,
+    api: a.family === ACCOUNT_KIND_FAMILY.api && a.api ? cleanApi(a.api) : undefined,
     observation: a.observation ? cleanObservation(a.family, a.observation) : undefined,
   };
 }
@@ -382,20 +296,20 @@ export class AccountSnapshotIndex {
       else if (a.position !== old.position || a.createdAt !== old.createdAt) buckets.add(identity(a));
     }
     // 主账号的展示登录态取关联账号。积分、额度更新不触发主账号更新。
-    if ((a ?? old)?.family === 'codebuddy' && (!old || !a || old.place !== a.place || old.removedAt !== a.removedAt ||
-        !isDeepStrictEqual(old.observation?.login, a.observation?.login) || old.observation?.nickname !== a.observation?.nickname)) {
-      for (const main of this.bindings.get((a ?? old)!.id) ?? []) dirty.add(main);
+    const linked = a ?? old;
+    if (linked && accountSource(linked.family).linkedChanged?.(old, a)) {
+      for (const main of this.bindings.get(linked.id) ?? []) dirty.add(main);
     }
     if (old && (!a || !present(a))) this.activePool.get(old.family)!.set(key, 0);
   }
 
   private buddy(a: AccountRecord) {
-    const id = a.api?.codebuddyAccountId;
-    const b = id && this.records.get('codebuddy:' + id);
+    const ref = linkedAccount(a);
+    const b = ref?.id && this.records.get(ref.family + ':' + ref.id);
     return b && b.place !== 'vm' && present(b) ? b.observation : undefined;
   }
   private loggedIn(a: AccountRecord) {
-    const o = a.api?.kind === 'codebuddy' ? this.buddy(a) : a.observation;
+    const o = linkedAccount(a) ? this.buddy(a) : a.observation;
     return o?.login.status === 'loggedIn';
   }
 
@@ -405,7 +319,7 @@ export class AccountSnapshotIndex {
 
   private select(state: StoredSnapshot, dirty: Set<string>, buckets: Set<string>) {
     const installed = this.options.families?.();
-    for (const family of PER_PLACE) {
+    for (const family of perPlace) {
       const list = [...this.records.values()].filter(a => a.family === family && a.removedAt === null);
       const off = installed?.[family]?.installed === false && list.some(a => a.place === 'vm');
       if (off === this.hostOff.has(family)) continue;
@@ -417,12 +331,12 @@ export class AccountSnapshotIndex {
     for (const key of dirty) {
       const a = this.records.get(key);
       if (!a || !present(a)) continue;
-      const local = a.family === 'claude' || a.family === 'codex';
+      const source = accountSource(a.family);
       // 虚拟机停机时补不了登录观测，没读到不等于没登录，与账号管理器一致。
-      const logged = this.loggedIn(a) || (PER_PLACE.has(a.family) && a.place === 'vm'
+      const logged = this.loggedIn(a) || (source.perPlace && a.place === 'vm'
         && (a.observation?.login.status ?? 'unknown') === 'unknown');
-      const priority = !this.usable(a) || (local && !logged) ? undefined
-        : a.id === 'default' ? -1 : a.family === 'pi' && !logged ? 1 : 0;
+      const priority = !this.usable(a) || (source.unlogged === 'exclude' && !logged) ? undefined
+        : a.id === 'default' ? -1 : source.unlogged === 'preferLogged' && !logged ? 1 : 0;
       this.activePool.get(a.family)!.set(key, a.position, priority);
     }
     for (const family of ACCOUNT_FAMILIES) {
@@ -469,7 +383,7 @@ export class AccountSnapshotIndex {
       const id = state.delegateDefaults[group];
       if (validId(id)) this.configured[group] = id;
       else delete this.configured[group];
-      const pool = this.delegatePool.get(group === 'kirocli' ? 'kiro' : group)!;
+      const pool = this.delegatePool.get(delegatePoolFor(group))!;
       const wanted = validId(id) && familyForGroup(group) + ':' + id;
       const next = wanted && pool.has(wanted) ? wanted : pool.first();
       const old = this.delegates.get(group);
@@ -549,7 +463,7 @@ export class AccountSnapshotIndex {
   }
 
   private project(a: AccountRecord, now: number): AccountRow {
-    const { family, id, label, disabled, shown, api } = a;
+    const { family, id, label, disabled, shown } = a;
     const key = keyOf(a);
     const o = this.visibleObservation(a, now);
     const running = natural(this.options.running?.({ family, id }));
@@ -561,82 +475,15 @@ export class AccountSnapshotIndex {
       ...(running !== undefined && { running }),
       ...(o.lastTest && { lastTest: o.lastTest }),
     };
-    const probe = o.resetProbe ? { resetProbe: o.resetProbe } : {};
-    const email = o.email ?? null;
-    // mergeObservation 已按族检查额度结构。
-    type Quota<F extends AccountFamily> = Extract<AccountRow, { family: F }>['quota'];
-    switch (family) {
-      case 'agy':
-        return { ...common, family, email, quota: o.quota as Quota<'agy'>, ...probe,
-          unifiedQuota: agyQuotaToUnified((o.quota as Quota<'agy'>).value, now) };
-      case 'codex': {
-        const quota = displayQuota(family, o) as Quota<'codex'>;
-        return {
-          ...common, family, email, quota, planType: o.planType ?? null,
-          unifiedQuota: o.authMode === 'apiKey' ? { family, windows: [], sampledAt: null, unavailableReason: 'unsupported' }
-            : codexQuotaToUnified(quota.value, now),
-          authMode: o.authMode === 'account' ? null : o.authMode ?? null, ...probe,
-        };
-      }
-      case 'dsh':
-        return {
-          ...common, family, email, quota: o.quota as Quota<'dsh'>, origin: o.origin ?? null,
-          unifiedQuota: dshQuotaToUnified({ quota: (o.quota as Quota<'dsh'>).value, baseUrl: o.origin }),
-          authMode: o.authMode === 'chatgpt' ? null : o.authMode ?? null,
-        };
-      case 'pi':
-        return {
-          ...common, family, email, quota: o.quota as Quota<'pi'>, unifiedQuota: piQuotaToUnified(), provider: a.provider!,
-          providerName: o.name ?? a.provider!, authType: a.authType!,
-        };
-      case 'codebuddy':
-        return {
-          ...common, family, nickname: o.nickname ?? null, source: a.source ?? null,
-          quota: o.quota as Quota<'codebuddy'>, credits: o.credits!,
-          unifiedQuota: buddyQuota({ quota: (o.quota as Quota<'codebuddy'>).value ?? undefined, credits: o.credits?.value ?? undefined }, now),
-        };
-      case 'claude': {
-        const row: Omit<Extract<AccountRow, { family: 'claude' }>, 'unifiedQuota'> = {
-          ...common, family, name: o.name ?? null, quota: o.quota as Quota<'claude'>,
-        };
-        if (!api) return { ...row, ...probe, unifiedQuota: subscriptionQuota(row, now) };
-        const tag = tagOf(api);
-        if (tag) row.apiTag = tag;
-        const custom = !!(api.modelsCustom && api.models);
-        const group = !custom && tag ? this.models.get(tag) : undefined;
-        const models = group ?? api.models;
-        const follows = group ? { followsGroup: true } : {};
-        if (api.kind !== 'api') {
-          row.modelMap = { custom, source: api.kind, autoUpdates: api.kind === 'kiro', ...follows };
-        }
-        if (api.kind === 'kiro') {
-          const email = api.kiroEmail ?? o.email ?? null;
-          row.name = label || email || 'Kiro';
-          row.plan = 'Kiro';
-          const kiro = this.kiroState(a, now);
-          this.kiroStates.set(key, kiro);
-          row.kiro = {
-            method: api.kiroMethod ?? 'builderId', email, ...kiro.fields,
-            ...(models && { models }), ...(custom && { modelsCustom: true }),
-            ...(this.delegates.get('kirocli') === key && { kirocliDelegateDefault: true }),
-          };
-        } else {
-          row.api = {
-            authType: api.authType ?? 'apiKey', origin: origin(api.origin), ...follows, ...(models && { models }),
-          };
-          row.name = label || o.name || row.api.origin;
-          if (api.kind === 'codebuddy') {
-            const buddy = this.buddy(a);
-            const accountId = api.codebuddyAccountId;
-            row.name = label || 'CodeBuddy · ' + (buddy?.nickname || accountId || '');
-            row.plan = 'CodeBuddy';
-            row.login = buddy?.login ?? observationView('codebuddy', undefined, now).login;
-            if (accountId) row.codebuddy = { accountId, loggedIn: row.login.status === 'loggedIn' };
-          }
-        }
-        return { ...row, unifiedQuota: subscriptionQuota(row, now) };
-      }
-    }
+    return accountSource(family).project({
+      common, account: a, observation: o, now, models: this.models,
+      linkedLogin: () => this.buddy(a), kiroDefault: this.delegates.get('kirocli') === key,
+      kiro: () => {
+        const kiro = this.kiroState(a, now);
+        this.kiroStates.set(key, kiro);
+        return kiro;
+      },
+    });
   }
 
   private render(key: string, now: number, delta?: AccountDelta) {
@@ -644,7 +491,7 @@ export class AccountSnapshotIndex {
     const old = this.rows.get(key);
     const tomb = this.removed.get(key);
     if (a && present(a) && this.winners.get(identity(a)) === key) {
-      if (a.api?.kind !== 'kiro' && old?.family === 'claude' && old.kiro) this.kiroStates.delete(key);
+      if (a.api?.kind !== 'kiro' && old && 'kiro' in old && old.kiro) this.kiroStates.delete(key);
       const row = this.project(a, now);
       if (!isDeepStrictEqual(row, old)) {
         this.rows.set(key, row);
@@ -676,7 +523,7 @@ export class AccountSnapshotIndex {
   /** 纯代理变化只替换运行态字段。资格可单独变化，此时仍提交该帧，但不伪造公开行变更。 */
   private renderKiroRuntime(key: string, now: number, delta: AccountDelta) {
     const old = this.rows.get(key);
-    if (old?.family !== 'claude' || !old.kiro) return;
+    if (!old || !('kiro' in old) || !old.kiro) return;
     const previous = this.kiroStates.get(key);
     const next = this.kiroState(this.records.get(key)!, now);
     // 候选展示字段不依赖代理状态；CLI 资格直接读取本帧缓存，不必重建或重排候选。
@@ -703,7 +550,7 @@ export class AccountSnapshotIndex {
     const running = natural(this.options.running?.(keyOnly(row)));
     const quota = displayQuota(row.family, o);
     const expired = row.unifiedQuota.windows.some(w => !w.unavailableReason && w.resetsAt !== null && w.resetsAt <= now);
-    if (!expired && quota === row.quota && running === row.running && (row.family !== 'codebuddy' || o.credits === row.credits)) return row;
+    if (!expired && quota === row.quota && running === row.running && (!('credits' in row) || o.credits === row.credits)) return row;
     const updated = { ...row };
     if (expired) {
       const windows = row.unifiedQuota.windows.map(w => w.resetsAt !== null && w.resetsAt <= now
@@ -715,7 +562,7 @@ export class AccountSnapshotIndex {
       updated.unifiedQuota = dshQuotaToUnified({ quota: quota.value && 'wallets' in quota.value ? quota.value : null, baseUrl: o.origin });
     }
     updated.quota = quota;
-    if (updated.family === 'codebuddy') updated.credits = o.credits!;
+    if ('credits' in updated) updated.credits = o.credits!;
     if (running !== undefined) updated.running = running;
     else delete updated.running;
     return updated;
@@ -768,8 +615,7 @@ export class AccountSnapshotIndex {
   private updateSubagent(key: string, row: AccountRow, position: number, incremental: boolean) {
     const option = subagentOption(row);
     if (!option) return this.moveSubagent(key, row.family, undefined);
-    const kirocli: SubagentAccountOption | undefined = option.group === 'kiro'
-      ? { backend: 'kirocli', id: row.id, label: row.label || row.id, group: 'kirocli' } : undefined;
+    const kirocli = kiroCandidate(row);
     const prev = this.subagents.get(key);
     if (prev && prev.position === position) {
       prev.option = option;

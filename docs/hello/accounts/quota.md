@@ -20,6 +20,7 @@ paths:
   - web/src/ui/sidebar/quotaBoardData.ts
   - server/src/checkin/service.ts
   - server/src/accounts/account-observation.ts
+  - server/src/accounts/sources/
   - server/src/accounts/account-collector.ts
   - server/src/accounts/shared-probe.ts
   - server/src/accounts/index.ts
@@ -47,6 +48,7 @@ paths:
 
 ### 采集与时效
 
+- `accounts/sources` 中各族的 `parseQuota`、`parseCredits` 决定观测通道，`resetProbe` 决定是否接受重置探测状态。`mergeObservation` 统一合并时间和失败状态。Pi 没有额度通道，能否刷新取决于注入的本地登录读取能力。
 - 启动和重新启用先限并发补本地身份，不靠打开管理页触发。`AccountCollector` 按键登记，默认并发 2，正常间隔 5 分钟，暂停会推迟采集，失败翻倍退避至 60 分钟。暂停和退避只管周期采集，手动刷新照常执行，失败也不改还没到点的周期计划；暂停只撤下在途的周期采集，排在后面的手动请求接着执行。`POST /api/accounts/refresh` 只刷新一项。收到 `refreshed: false` 先应用回执中的观测，再提示未能刷新。
 - [按位置去重与默认选择](account-snapshot.md)以快照为准。侧栏 DeepSeek、CodeBuddy 已安装或有账号就展示，`installed` 只代表本机。
 - DeepSeek 列表和账本从同一账号库观测读取钱包，按目录、身份、登录和凭据变化过滤。平台凭据没有可直接比对的稳定用户标识，成功核实身份并取得钱包时随观测保存 `credKey` 的不可逆摘要，不对外投影。重启也要核对；摘要缺失或不符就隐藏，明确异身份则撤销对应凭据的证明。令牌续期写回后不沿用旧证明，列表补采或周期采集重新确认同号并取得余额后恢复展示。官方密钥仍核登记摘要。管理器只缓存探测状态和联系信息，不保存钱包。列表补采和轮末刷新在绑定后进入 `AccountCollector`，未绑定不直连。

@@ -20,52 +20,27 @@
     {
       "file": "server/src/accounts/account-migration.ts",
       "count": 11,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
-    },
-    {
-      "file": "server/src/accounts/account-observation.ts",
-      "count": 12,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
-    },
-    {
-      "file": "server/src/accounts/account-purge.ts",
-      "count": 8,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+      "reason": "旧账号文件的字段校验、网关类型与历史委派绑定必须按旧枚举解释，不能套用当前来源能力"
     },
     {
       "file": "server/src/accounts/account-service.ts",
-      "count": 27,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
-    },
-    {
-      "file": "server/src/accounts/account-snapshot.ts",
-      "count": 24,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+      "count": 4,
+      "reason": "Claude 专用可用性通知仅追踪本族变更；订阅用量和 Kiro 余额共用采集队列，返回值与采样时钟按样本类型区分"
     },
     {
       "file": "server/src/accounts/account-state.ts",
-      "count": 3,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
-    },
-    {
-      "file": "server/src/accounts/database.ts",
-      "count": 12,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+      "count": 1,
+      "reason": "旧 subagents.kind 为 Claude 时须保留 accounts.subagent 绑定，避免重启后误用默认账号"
     },
     {
       "file": "server/src/accounts/index.ts",
       "count": 9,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+      "reason": "Claude 管理器核对本族订阅身份和委派设置，维护 Kiro 与 CodeBuddy 网关映射并限制代理账号编辑"
     },
     {
       "file": "server/src/accounts/reset-probe.ts",
       "count": 4,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
-    },
-    {
-      "file": "server/src/accounts/subagent-accounts.ts",
-      "count": 8,
-      "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
+      "reason": "调度任务沿用三种探测标签；Codex 响应以原生 limitId 选择主额度组，不是探测资格判断"
     },
     {
       "file": "server/src/capabilities/catalog.ts",
@@ -504,11 +479,6 @@
     }
   ],
   "R4L": [
-    {
-      "file": "server/src/accounts/account-observation.ts",
-      "count": 1,
-      "reason": "按账号族筛选重置探测，待收口到账号观测通道"
-    },
     {
       "file": "server/src/engine/tools/session.ts",
       "count": 1,
