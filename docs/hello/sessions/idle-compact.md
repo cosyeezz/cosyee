@@ -38,7 +38,7 @@ paths:
   - 压缩后 `mainEngine.ts` 的 `contextText` 汇总引擎后台任务和运行中、恢复中的委派。七种引擎都只列本会话未读结果编号，同行正文或队列已有的编号不再列出，不改变已读状态。
   - 运行时 `CompactionWatchdog` 收到原生 running 后默认保护 10 分钟；协调器独立整理轮超时 10 分钟，每次压缩命令上限 11 分钟。未收到完成信号先核对完成证据，最多尝试 3 次。
   - 手动 `/compact [focus]` 由 `session/coordinator/compaction.ts` 的 `Compaction` 持久记录推进（`manual`，`waiting → check → compact → inject`）。运行中可插话就插入整理提示，否则等待轮末。流程中再发外部手动压缩直接拒绝，不追加重点；整理期间引擎已压缩则直接进入带回阶段。
-  - 每次发原生压缩命令前，同一次 `compactions.data` 阶段写入保存 `snapshot`（引擎、账号编号、模型、强度、原生编号、队列/后台/委派/未读编号、纪要路径）。旧记录可以没有快照；重启和注入不从中恢复已读结果或结束任务。首次恢复核对引擎、普通压缩账号及双方都有的原生编号；不符时停止重压和注入，原样放行。借号切回允许账号不同；轮换引擎按原摘要证据核对，缺 previousNativeId 时取快照编号。
+  - 每次发原生压缩命令前，同一次 `compactions.data` 阶段写入保存 `snapshot`（引擎、账号编号、模型、强度、原生编号、队列/后台/委派/未读编号、纪要路径）。重启和注入不从快照恢复已读结果或结束任务。命令阶段已有原生编号而当前缺失时不重压；轮换引擎仅在这个阶段按摘要证据核对，缺 previousNativeId 时取快照编号。进入 `inject` 同次写入压完后的 `completedBinding`，所有引擎（含 Agy）恢复前均核对引擎、账号、最新原生编号；缺失或不符时清记录、报失败并原样放行，既不重压也不带回。借号切回只允许账号不同。
   - 额度压缩（见 [额度压缩](../accounts/quota.md)）经 `startQuotaCompact` 跳过清单轮，由 `quotaCompacts` 单独收尾，不走普通压缩的自动续接和队列投递。
   - `cleanCompactFocus` 在 `decisions.ts` 折叠空白。压缩后仅用 `renderNotes` 给非空纪要原文加上【纪要】标题，不追加旧归档路径；旧归档只读，见 [plan/intent-and-decisions](../plan/intent-and-decisions.md)。
 - Pi、Codex、Agy 统一由压缩流程的消息载体带回纪要，不再每轮请求宿主提醒。Agy 不再注册用于拉取提醒的 PreInvocation。

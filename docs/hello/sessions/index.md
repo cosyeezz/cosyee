@@ -6,6 +6,6 @@
 - 翻译、七后端文本待命槽、短文本超时 → translate.md
 - 辅助/标题 → auxiliary-models.md
 - 接续/回收站 → origin-nest.md
-- 协调器手动压缩启动前复核与借号压缩入口、纪要消息载体、命令前快照与重启绑定核对、写库失败放行、后台任务与未读回注 → idle-compact.md
+- 协调器手动压缩启动前复核与借号压缩入口、纪要消息载体、命令前快照、压完后绑定与重启核对、写库失败放行、后台任务与未读回注 → idle-compact.md
 - 草稿 → composer-draft.md
 - 引擎/分支 → main-engine.md

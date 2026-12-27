@@ -11,6 +11,7 @@ function setup(saved?: CompactionRecord) {
   const box = { saved, running: false, steerable: false, suspended: false, allowed: true, completed: false, more: false };
   const progress: CompressionProgress[] = [];
   const io = {
+    binding: () => ({ engine: 'pi', accountId: 'a', nativeId: 'old' }),
     snapshot: () => ({ engine: 'pi', accountId: 'a', queueMessageIds: [], backgroundTaskIds: [], delegateConversationIds: [], unreadResultIds: [] }),
     read: () => box.saved, write: (r: CompactionRecord | null) => { box.saved = r ?? undefined; },
     running: () => box.running, steerable: () => box.steerable, suspended: () => box.suspended, allowed: () => box.allowed,
@@ -497,7 +498,8 @@ describe('重启恢复', () => {
 
   it.each(['compact', 'inject'] as const)('%s 重启绑定变化：不跨会话查证、重压或注入，原样放行', async stage => {
     for (const change of [{ engine: 'codex' as const }, { accountId: 'b' }, { nativeId: 'other' }]) {
-      const t = setup(record({ stage, attempt: 1, callAt: 5, snapshot: { ...saved, ...change } }));
+      const t = setup(record({ stage, attempt: 1, callAt: 5, snapshot: { ...saved, ...change },
+        completedBinding: { engine: 'pi', accountId: 'a', nativeId: 'old', ...change } }));
       t.io.snapshot = () => saved;
       t.flow.recover();
       await flush();
@@ -527,7 +529,7 @@ describe('重启恢复', () => {
 
   it('恢复读取快照失败时放行，不把读错当作未压缩', async () => {
     const t = setup(record({ stage: 'compact', snapshot: saved, attempt: 1, callAt: 5 }));
-    t.io.snapshot = () => { throw Error('读失败'); };
+    t.io.binding = () => { throw Error('读失败'); };
     t.flow.recover();
     await flush();
     expect(t.io.release).toHaveBeenCalledOnce();
@@ -538,7 +540,7 @@ describe('重启恢复', () => {
   it('轮换记录缺旧编号时用快照编号核对，已完成不再重压', async () => {
     const t = setup(record({ stage: 'compact', snapshot: saved, attempt: 1, callAt: 5 }));
     const completed = vi.fn(() => true);
-    const flow = new Compaction({ ...t.io, snapshot: () => ({ ...saved, nativeId: 'new' }), rotation: { current: () => 'new', completed } });
+    const flow = new Compaction({ ...t.io, binding: () => ({ ...saved, nativeId: 'new' }), rotation: { current: () => 'new', completed } });
     flow.recover();
     await flush();
     expect(completed).toHaveBeenCalledWith('old');
@@ -574,7 +576,7 @@ describe('重启恢复', () => {
   });
 
   it('停在带回：只补带回', async () => {
-    const t = setup(record({ stage: 'inject', attempt: 1 }));
+    const t = setup(record({ stage: 'inject', attempt: 1, completedBinding: { engine: 'pi', accountId: 'a', nativeId: 'old' } }));
     t.flow.recover();
     await flush();
     expect(t.io.compact).not.toHaveBeenCalled();

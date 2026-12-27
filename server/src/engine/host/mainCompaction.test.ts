@@ -39,7 +39,7 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
   }
   if (!o.database) store.save({ sessionId, kind: 'chat', account: { type, machine: f.registry.machine, accountId: 'a' },
     cwd: '/work', model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1,
-    ...(o.agy && { native: { kind: 'session', id: 'original', extra: { pendingSummary: '上一次摘要' } } }) });
+    native: o.agy ? { kind: 'session', id: 'original', extra: { pendingSummary: '上一次摘要' } } : { kind: 'session', id: 'native' } });
   const compact = vi.fn(o.compact ?? done);
   const focuses: (string | undefined)[] = [], errors: string[] = [], persistent: number[] = [];
   f.adapter.compactedAfter = vi.fn(async () => o.compacted ?? false);
@@ -644,6 +644,46 @@ it.each(['done', 'unchanged', 'unknown'])('Agy 压缩中重启：%s，只有确�
   await h.phase(outcome === 'unknown' ? 'failed' : 'done');
   expect(h.compact).toHaveBeenCalledTimes(outcome === 'unchanged' ? 1 : 0);
   if (outcome === 'unknown') expect(h.progress.at(-1)?.error).toContain('无法确认');
+});
+
+it.each(['一致', '更换', '缺失'] as const)('Agy 压完轮换后重启，完成绑定%s才允许随下一条消息带回', async change => {
+  const first = await open({ agy: true, compact: emit => {
+    emit(event('running'));
+    emit({ kind: 'native', data: { kind: 'session', id: 'rotated', extra: { pendingSummary: '本次摘要' } } });
+    emit(event('done'));
+  } });
+  await first.main.startQuotaCompact();
+  await expect.poll(first.record).toMatchObject({ stage: 'inject', snapshot: { nativeId: 'original' } });
+  const saved = first.record();
+  await first.stop();
+  const h = await open({ database: first.database, agy: true });
+  const store = h.f.registry.store;
+  if (change !== '一致') store.save({ ...store.get(h.sessionId)!, native: change === '缺失' ? undefined : { kind: 'session', id: 'other' } });
+  h.main.send('接着做', config);
+  await expect.poll(() => h.shown).toEqual(['接着做']);
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(h.asked()).toEqual([change === '一致' ? '【纪要】选甲\n\n接着做' : '接着做']);
+  await expect.poll(h.record).toBeUndefined();
+  expect(saved).toMatchObject({ completedBinding: { engine: 'agy', accountId: 'a', nativeId: 'rotated' } });
+});
+
+it('普通压缩重启缺少快照中的原生编号：不重压、不带回，放行原消息', async () => {
+  const first = await open({ compact: emit => emit(event('running')) });
+  const store = first.f.registry.store;
+  store.save({ ...store.get(first.sessionId)!, native: { kind: 'session', id: 'previous' } });
+  first.main.send('/compact', config);
+  await expect.poll(first.record).toMatchObject({ stage: 'compact', snapshot: { nativeId: 'previous' } });
+  first.drain.setDraining(true);
+  await first.stop();
+  const h = await open({ database: first.database });
+  const next = h.f.registry.store;
+  next.save({ ...next.get(h.sessionId)!, native: undefined });
+  await h.main.loadSession!();
+  await h.phase('failed');
+  h.main.send('继续', config);
+  await expect.poll(h.asked).toEqual(['继续']);
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(h.record()).toBeUndefined();
 });
 
 it('额度换号：不发整理提示，压完停住，切回后随下一条消息带回', async () => {

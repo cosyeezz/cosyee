@@ -18,6 +18,8 @@ export interface CompactionRecord {
   callAt?: number;
   /** 轮换原生会话的引擎用它区分本次摘要与上次尚未消费的摘要。 */
   previousNativeId?: string;
+  /** 进入带回时的绑定；轮换后的编号不能从命令前快照推断。 */
+  completedBinding?: { engine: MainEngineId; accountId: string; nativeId?: string };
   /** 发命令时的引用，仅供核对，带回内容始终读现状。 */
   snapshot?: {
     engine: MainEngineId; accountId: string; model?: string; effort?: string; nativeId?: string;
@@ -31,6 +33,7 @@ export interface CompactionRecord {
 export interface CompactionIO {
   read(): CompactionRecord | undefined;
   snapshot(): NonNullable<CompactionRecord['snapshot']>;
+  binding(): NonNullable<CompactionRecord['completedBinding']>;
   write(record: CompactionRecord | null): void;
   running(): boolean;
   steerable(): boolean;
@@ -258,13 +261,15 @@ export class Compaction {
     const record = this.record ??= this.io.read();
     if (!record) { this.io.unhold(); return; }
     // 重新加载后不再等整理提示，直接压缩。
-    if (fresh && record.snapshot) {
+    if (fresh && (record.stage === 'inject' || record.snapshot)) {
       try {
-        const saved = record.snapshot;
-        const current = this.io.snapshot();
-        // 借号后会切回；原生轮换由摘要证据核对。模型和任务列表允许变化。
-        if (saved.engine !== current.engine || (record.origin !== 'quota' && saved.accountId !== current.accountId) ||
-          (!this.io.rotation && saved.nativeId && current.nativeId && saved.nativeId !== current.nativeId)) {
+        const injecting = record.stage === 'inject';
+        const saved = injecting ? record.completedBinding : record.snapshot;
+        const current = this.io.binding();
+        // 只在核对命令是否完成时允许原生轮换。借号切回仅豁免账号差异。
+        if (!saved || !saved.accountId || saved.engine !== current.engine || (record.origin !== 'quota' && saved.accountId !== current.accountId) ||
+          (injecting ? !saved.nativeId || saved.nativeId !== current.nativeId :
+            saved.nativeId && (!current.nativeId || (!this.io.rotation && saved.nativeId !== current.nativeId)))) {
           throw new Error('压缩时的会话绑定已变更，无法确认压缩结果');
         }
       } catch (error) {
@@ -322,6 +327,10 @@ export class Compaction {
   /** 只有发起流程、整理和发压缩命令前必须写成功；已压完不能因写失败重压。 */
   private save(patch: Partial<CompactionRecord>, required = false): boolean {
     const next = { ...this.record!, ...patch };
+    if (next.stage === 'inject' && !next.completedBinding) {
+      try { next.completedBinding = this.io.binding(); }
+      catch (error) { console.warn('读取压缩完成绑定失败', message(error)); }
+    }
     try {
       this.io.write(next);
     } catch (error) {

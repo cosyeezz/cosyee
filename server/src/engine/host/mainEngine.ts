@@ -390,6 +390,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const compaction = new Compaction({
     now: Date.now,
     read: () => (session instanceof Session ? session.compactionRecord as CompactionRecord | undefined : temporary),
+    binding: () => ({ engine, accountId, nativeId: session instanceof Session ? session.record.native?.id : options.nativeId(sessionId) }),
     snapshot() {
       const current = session instanceof Session ? session.record : undefined;
       return {
