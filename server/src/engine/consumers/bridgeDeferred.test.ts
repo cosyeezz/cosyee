@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { EventCursor } from '@cosyee/shared';
 import { deliveryFixture, delta } from '../runtime/deliveryPerformanceFixture.js';
 import { EngineSocketBridge, type BridgeClient, type BridgeMsg } from './bridge.js';
+import { MainSessions } from './main.js';
 
 const bridges = new Set<EngineSocketBridge>();
 afterEach(() => {
@@ -25,14 +26,20 @@ function page(onSend?: (msg: BridgeMsg) => void) {
 
 async function setup(eventLimit?: number) {
   let revision = 0;
-  const f = deliveryFixture({ eventLimit, mainOptions: { decisions: {
+  const f = deliveryFixture({ eventLimit });
+  const sessions = new MainSessions(f.registry, () => ({ decisions: {
     snapshot: () => ({ items: [], archived: revision }),
     takeCompactRequest: () => null, markCompacted() {},
-  } } });
-  const { main, session } = await f.open();
+  } }));
+  f.beforeClose.push(() => sessions.dispose());
+  async function open(id?: string) {
+    const { session } = await f.open(id);
+    return { session, main: await sessions.resume(session.sessionId) };
+  }
+  const { main, session } = await open();
   const { stream } = session;
   const onSubscribe = vi.fn<(current: typeof main, signal: AbortSignal) => void>();
-  const bridge = new EngineSocketBridge(f.sessions, { onSubscribe });
+  const bridge = new EngineSocketBridge(sessions, { onSubscribe });
   bridges.add(bridge);
   const sessionId = main.id;
   const publish = (n: number) => stream.publish('message', delta(String(n)));
@@ -45,7 +52,7 @@ async function setup(eventLimit?: number) {
   const decision = (archived: number): BridgeMsg => ({ t: 'decisions', sessionId, items: [], archived });
   const emit = (msg: BridgeMsg) => (main as unknown as { publish(msg: BridgeMsg): void }).publish(msg);
   const failed = (message: string): BridgeMsg => ({ t: 'error', sessionId, message });
-  return { open: f.open, main, sessionId, stream, bridge, onSubscribe, after, subscribe, publish, watch, decision, emit, failed };
+  return { open, main, sessionId, stream, bridge, onSubscribe, after, subscribe, publish, watch, decision, emit, failed };
 }
 
 type Fixture = Awaited<ReturnType<typeof setup>>;

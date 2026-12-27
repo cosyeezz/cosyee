@@ -3,17 +3,22 @@ import { setImmediate as drain } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { deliveryFixture, delta, percentiles, workload } from '../runtime/deliveryPerformanceFixture.js';
 import type { ReplayOptions } from '../runtime/events.js';
-import type { BridgeClient, BridgeMsg } from './bridge.js';
+import { EngineSocketBridge, type BridgeClient, type BridgeMsg } from './bridge.js';
+import { MainSessions } from './main.js';
 
 const payload = (n: number) => delta(String(n).padEnd(1024, '.'));
 
 async function setup(limits: ReplayOptions = {}) {
   let revision = 0;
-  const f = deliveryFixture({ ...limits, mainOptions: { decisions: {
+  const f = deliveryFixture(limits);
+  const sessions = new MainSessions(f.registry, () => ({ decisions: {
     snapshot: () => ({ items: [], archived: revision }),
     takeCompactRequest: () => null, markCompacted() {},
-  } } });
-  const { main, session } = await f.open();
+  } }));
+  const bridge = new EngineSocketBridge(sessions);
+  f.beforeClose.push(() => { bridge.dispose(); return sessions.dispose(); });
+  const { session } = await f.open();
+  const main = await sessions.resume(session.sessionId);
   const { stream } = session;
   stream.publish('turn.start', { turnId: 't', startedAt: 1, startedBy: 'engine', messageIds: [] });
   const publish = (n: number) => stream.publish('message', payload(n));
@@ -21,12 +26,12 @@ async function setup(limits: ReplayOptions = {}) {
   const after = { epoch: stream.epoch, seq: stream.seq };
   await drain(); // 先让共享观察者追平起点，其快照不能插入待测订阅。
   function subscribe(client: BridgeClient, offset = 0) {
-    return f.bridge.handle(client, { t: 'subscribe', sessionId: main.id, after: { ...after, seq: after.seq + offset } });
+    return bridge.handle(client, { t: 'subscribe', sessionId: main.id, after: { ...after, seq: after.seq + offset } });
   }
   function watch() { revision++; main.refreshDecisions(); }
   const event = (n: number) => ({ t: 'event', sessionId: main.id, e: payload(n), epoch: after.epoch, seq: after.seq + n });
   const decision = (archived: number) => ({ t: 'decisions', sessionId: main.id, items: [], archived });
-  return { ...f, main, session, stream, after, publish, subscribe, watch, event, decision };
+  return { ...f, sessions, bridge, main, session, stream, after, publish, subscribe, watch, event, decision };
 }
 
 type Fixture = Awaited<ReturnType<typeof setup>>;

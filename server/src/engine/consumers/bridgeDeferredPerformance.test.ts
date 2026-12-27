@@ -1,17 +1,22 @@
 import { setImmediate as drain } from 'node:timers/promises';
 import { expect, vi } from 'vitest';
 import { deliveryFixture, delta, workload } from '../runtime/deliveryPerformanceFixture.js';
-import type { BridgeClient } from './bridge.js';
+import { EngineSocketBridge, type BridgeClient } from './bridge.js';
+import { MainSessions } from './main.js';
 
 const sample = process.env.COSYEE_DELIVERY_PERF === 'smoke';
 
 async function setup(count: number) {
   let revision = 0;
-  const f = deliveryFixture({ mainOptions: { decisions: {
+  const f = deliveryFixture();
+  const sessions = new MainSessions(f.registry, () => ({ decisions: {
     snapshot: () => ({ items: [], archived: revision }),
     takeCompactRequest: () => null, markCompacted() {},
-  } } });
-  const { main, session } = await f.open();
+  } }));
+  const bridge = new EngineSocketBridge(sessions);
+  f.beforeClose.push(() => { bridge.dispose(); return sessions.dispose(); });
+  const { session } = await f.open();
+  const main = await sessions.resume(session.sessionId);
   const { stream } = session;
   stream.publish('turn.start', { turnId: 't', startedAt: 1, startedBy: 'engine', messageIds: [] });
   const after = { epoch: stream.epoch, seq: stream.seq };
@@ -21,13 +26,13 @@ async function setup(count: number) {
     return JSON.stringify(body);
   });
   await drain();
-  const subscribe = (client: BridgeClient) => f.bridge.handle(client, { t: 'subscribe', sessionId: main.id, after });
+  const subscribe = (client: BridgeClient) => bridge.handle(client, { t: 'subscribe', sessionId: main.id, after });
   function watch() { revision++; main.refreshDecisions(); }
   function resources() {
     const { listeners } = main as unknown as { listeners: Set<unknown> };
     const { waiting } = stream as unknown as { waiting: Set<unknown> };
     type Sub = { deferred: { length: number; bytes: number } };
-    const { clients } = f.bridge as unknown as { clients: Map<BridgeClient, { subs: Map<string, Sub> }> };
+    const { clients } = bridge as unknown as { clients: Map<BridgeClient, { subs: Map<string, Sub> }> };
     let pending = 0, bytes = 0, subscriptions = 0;
     for (const { subs } of clients.values()) {
       subscriptions += subs.size;
@@ -38,7 +43,7 @@ async function setup(count: number) {
     }
     return { clients: clients.size, subscriptions, listeners: listeners.size, waiting: waiting.size, pending, bytes };
   }
-  return { ...f, main, session, after, expected, subscribe, watch, resources };
+  return { ...f, sessions, bridge, main, session, after, expected, subscribe, watch, resources };
 }
 
 function memory() {

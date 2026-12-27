@@ -8,8 +8,7 @@ import { expect } from 'vitest';
 import { WebSocketServer } from 'ws';
 import { bindDriver } from '../../../../engine-host/host.ts';
 import { transportPair } from '../../vm/testkit.ts';
-import { EngineSocketBridge, type BridgeMsg } from '../consumers/bridge.js';
-import { MainSessions } from '../consumers/main.js';
+import type { EngineEvent } from '@cosyee/shared';
 import type { DriverEvent, EngineAdapter, EngineDriver } from '../contract.js';
 import { acceptWebSocket, createLink, MAX_FRAME_BYTES, webSocketConnector } from '../transport/index.ts';
 import { fakeAdapter } from './fake-adapter.js';
@@ -97,27 +96,28 @@ async function open(carrier: Carrier, root: string, cleanups: Cleanup[]) {
 
   const registry = createHostTestRegistry([controlled], { database: ':memory:', workRoot: root });
   cleanups.push(() => registry.dispose());
-  const sessions = new MainSessions(registry);
-  cleanups.push(() => sessions.dispose());
-  const bridge = new EngineSocketBridge(sessions, { defaultType: adapter.type });
-  cleanups.push(() => bridge.dispose());
-  const options = { type: adapter.type, cwd: root, model: 'one' };
-  const main = await sessions.open({ ...options, sessionId: 'latency-' + carrier });
-  const { stream } = await registry.session(main.id);
+  const engine = await registry.get(adapter.type);
+  const options = { kind: 'chat' as const, cwd: root, model: 'one' };
+  const main = await engine.open({ ...options, sessionId: 'latency-' + carrier });
+  const { stream } = await registry.session(main.sessionId);
   await main.send({ messageId: 'begin', content: [{ type: 'text', text: 'test' }] });
   // 同账号、同一 Link 上再启动一个空闲会话，防止只按最后一个句柄分发。
-  const other = await sessions.open({ ...options, sessionId: 'quiet-' + carrier });
-  const quiet = await registry.session(other.id);
+  const other = await engine.open({ ...options, sessionId: 'quiet-' + carrier });
+  const quiet = await registry.session(other.sessionId);
   await quiet.warm();
   await drain();
   expect(drivers, '同账号应复用驱动').toBe(1);
-  expect(main.state.turn?.messageIds).toEqual(['begin']);
+  expect(main.state().turn?.messageIds).toEqual(['begin']);
   const quietSeq = quiet.stream.seq;
   const after = { epoch: stream.epoch, seq: stream.seq };
-  const frames: { at: number; msg: BridgeMsg }[] = [];
-  // safeSend 会吞客户端异常，热路径只打点、收帧。
-  await bridge.handle({ send(msg) { frames.push({ at: performance.now(), msg }); } },
-    { t: 'subscribe', sessionId: main.id, after: { ...after } });
+  const frames: { at: number; msg: EngineEvent }[] = [];
+  const controller = new AbortController();
+  const reader = (async () => {
+    for await (const msg of main.events({ ...after }, { signal: controller.signal })) {
+      frames.push({ at: performance.now(), msg });
+    }
+  })();
+  cleanups.push(() => { controller.abort(); return reader; });
   await drain();
   expect(frames).toHaveLength(0);
 
@@ -130,7 +130,7 @@ async function open(carrier: Carrier, root: string, cleanups: Cleanup[]) {
     await drain();
     expect(quiet.stream.seq, carrier + ' 串到同账号另一会话').toBe(quietSeq);
   }
-  return { carrier, sessionId: main.id, stream, after, emit, frames, flush, ws, memory };
+  return { carrier, sessionId: main.sessionId, stream, after, emit, frames, flush, ws, memory, main };
 }
 
 export type Arm = Awaited<ReturnType<typeof open>>;
@@ -151,9 +151,10 @@ export async function withTransports<T>(run: (arms: Record<Carrier, Arm>) => Pro
     for (const arm of Object.values(arms)) {
       arm.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
       await arm.flush();
-      expect(arm.frames.map(f => f.msg), arm.carrier + ' 收尾不能夹杂迟到帧').toEqual([{
-        t: 'status', status: 'idle', sessionId: arm.sessionId, epoch: arm.after.epoch, seq: arm.after.seq + 1,
+      expect(arm.frames.map(f => f.msg), arm.carrier + ' 收尾不能夹杂迟到帧').toMatchObject([{
+        kind: 'turn.end', data: { outcome: 'ok' }, sessionId: arm.sessionId, epoch: arm.after.epoch, seq: arm.after.seq + 1,
       }]);
+      expect(arm.main.state().status).toBe('idle');
     }
     return result;
   } finally {

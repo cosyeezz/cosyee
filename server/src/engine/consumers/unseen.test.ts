@@ -3,8 +3,7 @@ import { afterEach, expect, it } from 'vitest';
 import { createUnseenAdapter } from '../conformance/unseen.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { executeAgent } from './automation.js';
-import { EngineSocketBridge, type BridgeClient, type BridgeMsg } from './bridge.js';
-import { MainSessions } from './main.js';
+import { applyEngineEvent, createEngineSessionState, type EngineEvent } from '@cosyee/shared';
 import { oneShot } from './oneshot.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -26,23 +25,31 @@ async function waitFor<T>(check: () => T | undefined | false, ms = 2000): Promis
 it('陌生引擎端到端：主会话、自动化与一问一答均不修改消费者代码', async () => {
   const seen = createUnseenAdapter();
   const registry = createHostTestRegistry([seen.adapter]);
-  const sessions = new MainSessions(registry);
-  const bridge = new EngineSocketBridge(sessions, { defaultType: seen.type });
-  cleanups.push(async () => { bridge.dispose(); await sessions.dispose(); await registry.dispose(); });
-
-  // 主会话：通过浏览器桥发送，引擎没有 steer 能力时自动退回 queue
-  const frames: (BridgeMsg & Record<string, any>)[] = [];
-  const client: BridgeClient = { send: (m) => { frames.push(m as any); } };
+  cleanups.push(() => registry.dispose());
   const work = tmpdir();
-  await bridge.handle(client, {
-    t: 'send', sessionId: 'unseen-main', cwd: work, isNew: true, text: '你好', id: 'um1',
-    config: { engine: seen.type, model: 'u-model' },
+  const session = await (await registry.get(seen.type)).open({
+    kind: 'chat', sessionId: 'unseen-main', cwd: work, model: 'u-model',
   });
-  const echo = await waitFor(() => frames.find((m) => m.t === 'event'
-    && (m.e as { type?: string } | undefined)?.type === 'assistant'));
-  expect((echo.e as any).message.content[0].text).toBe('回声:你好');
-  expect(echo).toMatchObject({ epoch: expect.any(String), seq: expect.any(Number) });
-  await waitFor(() => frames.find((m) => m.t === 'status' && m.status === 'idle' && m.seq! > 0));
+  const controller = new AbortController();
+  const frames: EngineEvent[] = [];
+  let state = createEngineSessionState();
+  const reader = (async () => {
+    for await (const event of session.events(undefined, { signal: controller.signal })) {
+      frames.push(event);
+      state = applyEngineEvent(state, event);
+    }
+  })();
+  cleanups.push(() => { controller.abort(); return reader; });
+  await waitFor(() => frames[0]?.kind === 'snapshot');
+  await session.send({ messageId: 'um1', content: [{ type: 'text', text: '你好' }] });
+  const echo = await waitFor(() => frames.find(m => m.kind === 'message'
+    && (m.data as { type?: string } | undefined)?.type === 'assistant'));
+  expect(echo).toMatchObject({ epoch: expect.any(String), seq: expect.any(Number),
+    data: { message: { content: [{ text: '回声:你好' }] } } });
+  await waitFor(() => state.status === 'idle' && state.lastTurn?.outcome === 'ok');
+  const ends = frames.filter(m => m.kind === 'turn.end');
+  expect(ends).toHaveLength(1);
+  expect(ends[0].seq).toBeGreaterThan(0);
   const mainInfo = await (await registry.session('unseen-main')).info();
   expect(mainInfo).toMatchObject({ kind: 'chat', account: { type: seen.type, accountId: 'one' } });
   const mainStart = seen.starts.find((s) => s.sessionId === 'unseen-main')!;

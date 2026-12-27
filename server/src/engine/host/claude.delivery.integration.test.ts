@@ -10,11 +10,9 @@ import { expect, it, vi } from 'vitest';
 import type { EngineEvent, EngineQueueItem } from '@cosyee/shared';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createConformanceDir } from '../conformance/fixture.js';
-import { EngineSocketBridge } from '../consumers/bridge.js';
 import type { DriverContext } from '../contract.js';
 import { currentStartSignal, START_TIMEOUT_MS } from '../runtime/startAttempt.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
-import { MainRuntime, type MainRuntimeOptions } from './mainRuntime.js';
 
 // 不带 type 的回执只供测试观察；有 type 的行原样交给 ClaudeCli。
 const script = String.raw`
@@ -231,7 +229,7 @@ function harness(cwd: string) {
     return owned;
   }
 
-  async function boot(mode: 'open' | 'cold' | 'main', hold = false) {
+  async function boot(mode: 'open' | 'cold', hold = false) {
     if (current || ending) throw new Error('前一代未关闭');
     const events: EngineEvent[] = [];
     const first = children.length;
@@ -258,35 +256,26 @@ function harness(cwd: string) {
       async fetch() { throw new Error('禁止联网'); },
       onEvent(key, event) { if (key === id) { events.push(event); changed(); } },
     });
-    let runtime: MainRuntime | undefined, bridge: EngineSocketBridge | undefined;
+    const observers = new AbortController();
+    const readers: Promise<void>[] = [];
     let recovery: Promise<void> | undefined;
     let closing: Promise<void> | undefined;
     const close = () => closing ??= (async () => {
-      if (runtime) await runtime.dispose();
-      else await registry.dispose();
+      observers.abort();
+      try { await Promise.all([...readers, recovery]); } finally { await registry.dispose(); }
       expect(registry.gate.holders(account)).toEqual([]);
       current = undefined;
     })();
     current = close;
     if (mode === 'open') await (await registry.get('claude', account.machine)).open({ sessionId: id, cwd, account });
     const session = await registry.session(id);
-    if (mode === 'main') {
-      const options: MainRuntimeOptions = {
-        registry, now: () => Date.now(), onError: fail, onChange() {}, markUnread() {}, canResume: () => true,
-        optionsFor: () => ({ onEvent() {} }),
-        scheduler: { register() {}, unregister: () => false, upsertKeyed: (job, key) => job.id + ':' + key },
-        schedule: () => () => {}, shuttingDown: () => !!closing, draining: () => false, holding: () => false,
-        hasBackground: () => false, hasRunningDelegateJobs: () => false, isQuotaCompactActive: () => false,
-        isHostCompacting: () => false, driverOf: () => undefined,
-        stopDelivery() { bridge?.dispose(); return recovery; },
-      };
-      runtime = new MainRuntime(options);
-      await runtime.start();
-      bridge = new EngineSocketBridge(runtime.mains);
-    }
     async function subscribe() {
-      if (!bridge) throw new Error('未启动主会话');
-      await bridge.handle({ send() {} }, { t: 'subscribe', sessionId: id });
+      const stream = session.events(undefined, { signal: observers.signal });
+      const first = await stream.next();
+      expect(first.value).toMatchObject({ kind: 'snapshot', sessionId: id, data: { state: session.state() } });
+      readers.push((async () => {
+        for await (const event of stream) expect(event.sessionId).toBe(id);
+      })().catch(fail));
     }
     function recover() {
       return recovery = session.resumeQueue(() => !closing && registry.isCurrent(session));
@@ -464,7 +453,7 @@ scenario('冷队列启动超时，释放启动占用再重开文件库，原输�
 scenario('订阅只读，冷恢复卡在初始化时关停，未发送的队列由下一代接管', async h => {
   const items = [message('恢复甲'), message('恢复乙')];
   await h.seed(items);
-  const old = await h.boot('main', true);
+  const old = await h.boot('cold', true);
   await old.subscribe();
   expect(old.targetStarts()).toBe(0);
   const recovering = old.recover().then(() => null, e => e);
@@ -489,7 +478,7 @@ scenario('订阅只读，冷恢复卡在初始化时关停，未发送的队列�
   await bounded(shutdown, '主会话关停');
   const result = await bounded(recovering, '旧恢复结束');
   if (result !== null) expect(result).toMatchObject({ code: 'CANCELLED' });
-  const fresh = await h.boot('main');
+  const fresh = await h.boot('cold');
   expect(fresh.pending()).toMatchObject(items);
   await bounded(fresh.subscribe(), '新订阅只读');
   expect(fresh.targetStarts()).toBe(0);
