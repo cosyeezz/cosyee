@@ -89,7 +89,7 @@ function guestServer(spec: McpServerSpec, paths: NonNullable<ResourceRequest['pa
     const host = URL.parse(spec.url)?.hostname.toLowerCase().replace(/\.$/, '');
     if (!host) return '该 MCP 地址无效，虚拟机会话无法连接';
     if (host === 'localhost' || host.endsWith('.localhost') || /^127\.\d+\.\d+\.\d+$/.test(host)
-      || host === '[::1]' || /^\[::ffff:7f[\da-f]{2}:/.test(host)) return '该 MCP 只在本机可用，虚拟机会话连不上';
+      || host === '0.0.0.0' || host === '[::]' || host === '[::1]' || /^\[::ffff:7f[\da-f]{2}:/.test(host)) return '该 MCP 只在本机可用，虚拟机会话连不上';
     return spec;
   }
   if (spec.cwd !== undefined && typeof spec.cwd !== 'string') return '该 MCP 的工作目录无效，虚拟机会话无法启动';

@@ -74,7 +74,7 @@ describe('虚拟机里的主会话资源', () => {
   it.each(['claude', 'agy', 'kirocli'])('%s 仅交付客体可用的 MCP，拒绝项在清单说明原因', async type => {
     const dir = path.join(pluginDir, 'skills', 'mine');
     const script = path.join(dir, 'tool.js');
-    const local = ['localhost.', '127.25.3.4', '[::1]', '[::ffff:127.0.0.1]'];
+    const local = ['localhost.', '127.25.3.4', '0.0.0.0', '[::]', '[::1]', '[::ffff:127.0.0.1]'];
     const stdio = (name: string, command = 'node') => ({ name, command, transport: 'stdio' as const });
     const other = path.join(root, 'project-other', 'bad');
     const remote = { name: 'remote', transport: 'sse' as const, url: 'https://example.invalid/mcp' };
