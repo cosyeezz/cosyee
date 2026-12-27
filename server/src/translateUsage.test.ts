@@ -221,26 +221,28 @@ describe('新引擎文本运行器用量与提示', () => {
     } finally { runner.dispose(); }
   });
 
-  it('Dsh 未安装、无可用账号、代次失效均不启动会话', async () => {
+  it('Dsh 无可用账号、代次失效、未安装均不启动会话', async () => {
     const kit = createKit([{ type: 'dsh', accounts: [{ id: 'a' }] }]);
     onTestFinished(() => kit.dispose());
-    let installed = false;
     let cands: string[] = [];
     let gen: number | undefined = undefined;
     const factory = createEngineTextFactory({
       registry: () => kit.registry,
       cwd: tmpDir(),
       candidates: () => cands,
-      cliInstalled: () => installed,
+      cliInstalled: () => false,
       executionGeneration: () => gen,
       accountKind: () => undefined,
     });
     const route: SubagentRoute = { backend: 'dsh', group: 'dsh', model: null, effort: null };
-    expect(() => factory.create(route)).toThrow('没有安装');
-    installed = true;
+    // 先选账号并核对代次，再按账号所在位置检查命令行。
     expect(() => factory.create(route)).toThrow('没有可用');
     cands = ['a'];
     expect(() => factory.create(route)).toThrow('账号已失效');
+    gen = 1;
+    const runner = factory.create(route);
+    onTestFinished(() => runner.dispose());
+    await expect(runner.ready).rejects.toThrow('没有安装');
     expect(kit.starts).toHaveLength(0);
   });
 
