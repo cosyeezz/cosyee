@@ -1,5 +1,5 @@
 import { delegateEfforts } from '../workspaces.js';
-import { isDelegateBackendId, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
+import { EFFORTS, isDelegateBackendId, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 import { nextCronTime } from './cron.js';
 
@@ -64,9 +64,9 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const MAX_TIMEOUT_MS = 0x7fffffff - 300_000;
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 
-/** 旧任务可能带有后端不支持的强度；新建和编辑仍严格校验。 */
+/** 旧任务可能带有当时合法、现在后端不支持的强度；从来不合法的值留给 parsePayload 拒绝。 */
 export function normalizeStoredPayload(p: Record<string, unknown>): void {
-  if (p.kind === 'agent' && p.effort !== undefined && isDelegateBackendId(p.backend) && !delegateEfforts(p.backend, 'task').length) delete p.effort;
+  if (p.kind === 'agent' && EFFORTS.some(e => e.id === p.effort) && isDelegateBackendId(p.backend) && !delegateEfforts(p.backend, 'task').length) delete p.effort;
 }
 
 export function parsePayload(raw: unknown): ScheduleTaskPayload {
