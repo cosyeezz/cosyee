@@ -131,7 +131,7 @@ async function mockStartup() {
   vi.spyOn(await import('./evolve/userAssets.js'), 'syncUserAssets').mockReturnValue({ copied: [], updated: [], pending: [], removed: [] });
   vi.spyOn(await import('./evolve/skill.js'), 'watchSkillAssets').mockReturnValue(() => {});
   vi.spyOn((await import('./evolve/service.js')).EvolveService.prototype, 'startUpstreamCheck').mockImplementation(() => {});
-  vi.spyOn(Manager.prototype, 'startRecovery').mockImplementation(() => {});
+  vi.spyOn(Manager.prototype, 'startRecovery').mockResolvedValue(undefined);
   vi.spyOn(Manager.prototype, 'recoverInterruptedDelegates').mockImplementation(() => {});
   vi.spyOn((await import('./pricing.js')).PricingService.prototype, 'start').mockImplementation(() => {});
   vi.spyOn(CheckinService.prototype, 'start').mockImplementation(() => {});

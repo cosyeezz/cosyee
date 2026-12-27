@@ -39,7 +39,7 @@ function fixture(withConfig = false, openMailbox = false) {
   const database = join(dir, 'saved.sqlite');
   const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
   const manager = new Manager({
-    dual, sessionStore, dots, stops, queues: queueStore, sessions: new Sessions(dots),
+    dual, sessionStore, dots, stops, sessions: new Sessions(dots),
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });
@@ -51,10 +51,11 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
   const { manager, dir, dual, engines, queueStore } = fixture(false, true);
   const { store } = dual.local;
   const send = vi.fn();
-  const deliver = manager['deliverRecoveredQueue'] = vi.fn(async () => {});
+  const deliver = vi.spyOn(dual.local.mailbox['delivery'], 'prepare');
   try {
     if (engine === 'codex') engines.set(id, { engine, accountId: 'dev' });
     queueStore.upsert(id, { id: 'old', text: 'old', createdAt: 1, state: 'held', heldReason: 'restart', mode: 'later' });
+    await manager.startRecovery();
     await manager['subscribe']({ send }, id);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', items: [expect.objectContaining({ id: 'old' })] }));
     expect(deliver).not.toHaveBeenCalled();
@@ -65,22 +66,23 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
     expect(deliver).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message: expect.stringContaining('未确认') }));
     expect(store.receipts.hasPending(id)).toBe(true);
-    expect(queueStore.read(id)).toHaveLength(1);
+    expect(dual.local.mailbox.entries(id).filter(q => q.id === 'old')).toHaveLength(1);
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
 it('hands restart messages to the runtime during an active compact, and refuses account switches', async () => {
-  const { manager, dir, dual, queueStore } = fixture(false, true);
-  const { store } = dual.local;
+  const { manager, dir, dual } = fixture(false, true);
+  const { mailbox } = dual.local;
   const flows = manager['compactFlows'];
-  const forward = manager['sendToRunner'] = vi.fn();
+  const forward = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
+  await manager.startRecovery();
   try {
     flows.add(id);
     manager['cwdOf'].set(id, dir);
     manager.setHoldForRestart(true);
-    manager['sendInternal'](id, dir, 'two', config, { msgId: 'second', mode: 'next', source: 'peer' });
+    await manager['sendInternal'](id, dir, 'two', config, { msgId: 'second', mode: 'next', source: 'peer' });
     expect(forward).not.toHaveBeenCalled();
-    expect(queueStore.read(id)).toMatchObject([{ id: 'second', heldReason: 'restart' }]);
+    expect(mailbox.queue(id)).toMatchObject([{ id: 'second', held: 'restart' }]);
     manager.cancelDrainSessions();
     await expect.poll(() => forward.mock.calls.length).toBe(1);
     expect(JSON.stringify(forward.mock.calls[0])).toContain('"second"');
@@ -93,35 +95,43 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
   vi.useFakeTimers();
   const { manager, dir, dual, queueStore, sessionStore } = fixture(true, true);
   const { store } = dual.local;
-  const resume = vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
+  const { mailbox } = dual.local;
+  const resume = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
   const ids = [id, ...['3', '4', '5', '6'].map(c => c + id.slice(1))];
   const msg = { id: 'held', text: 'text', createdAt: 42, mode: 'later', state: 'held', heldReason: 'restart' } as const;
   try {
-    for (const sid of ids) { queueStore.upsert(sid, msg); sessionStore.setConfig(sid, { ...config }); }
+    for (const sid of ids) {
+      store.save({ sessionId: sid, engine: 'claude', cwd: dir, account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
+      queueStore.upsert(sid, msg);
+      sessionStore.setConfig(sid, { ...config });
+    }
     const reserved = ids[2]!;
     const item = { messageId: msg.id, content: [{ type: 'text' as const, text: msg.text }], mode: 'queue' as const, at: 42 };
     store.enqueue(reserved, item);
     expect(store.receipts.reserve(reserved, 'uncertain', [item])).toBeTruthy();
     queueStore.upsert(ids[3]!, { ...msg, heldReason: 'compact' });
-    manager.startRecovery();
-    manager.startRecovery();
+    await Promise.all([manager.startRecovery(), manager.startRecovery()]);
+    // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
+    expect(resume).not.toHaveBeenCalled();
     expect(manager.hasPendingResume(id)).toBe(true);
     expect(manager.hasPendingResume(ids[1]!)).toBe(true);
     expect(manager.hasPendingResume(reserved)).toBe(false);
     expect(manager.hasPendingResume(ids[3]!)).toBe(false);
+    expect(() => manager.forgetSession(ids[1]!)).toThrow(/未完成/);
+    expect(await mailbox.cancel(ids[1]!, msg.id)).toMatchObject({ ok: true });
     manager.forgetSession(ids[1]!);
     expect(manager.hasPendingResume(ids[1]!)).toBe(false);
-    queueStore.remove(ids[4]!, msg.id);
+    expect(await mailbox.cancel(ids[4]!, msg.id)).toMatchObject({ ok: true });
     await vi.advanceTimersByTimeAsync(6000);
-    expect(resume.mock.calls).toEqual([[id, 'deliver-only', 'restart']]);
+    expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id]]);
     expect(store.receipts.hasPending(reserved)).toBe(true);
-    expect(queueStore.read(reserved)).toEqual([msg]);
+    expect(mailbox.entries(reserved)).toMatchObject([{ id: msg.id, text: msg.text, mode: msg.mode, at: msg.createdAt, state: 'unknown' }]);
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
 it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work delayed by old process exit: %s', async action => {
-  const { manager, dir, dual, queueStore } = fixture(false, true);
-  const { store } = dual.local;
+  const { manager, dir, dual } = fixture(false, true);
+  const { mailbox } = dual.local;
   const create = vi.fn(() => { throw new Error('stale message must not open an engine'); });
   manager['createEngine'] = create;
   let finish!: () => void;
@@ -129,20 +139,26 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
   manager['replacingRunner'].set(id, closing);
   const message = { id: 'delayed', text: 'original', state: 'pending', mode: 'later', createdAt: 1 } as const;
   try {
-    queueStore.upsert(id, message);
+    await manager.startRecovery();
+    const original = mailbox['delivery'].prepare.bind(mailbox['delivery']);
+    const prepare = vi.spyOn(mailbox['delivery'], 'prepare');
+    prepare.mockImplementationOnce(async (...params) => { await closing; return original(...params); });
+    await manager['sendInternal'](id, dir, message.text, config, { msgId: message.id, mode: message.mode });
     expect(manager.hasLiveRunner(id)).toBe(true);
     expect(manager.liveSessionIds()).toContain(id);
     expect(() => manager.forgetSession(id)).toThrow('更换进程');
     await expect(manager['performAccountSwitch'](id, 'new', {})).resolves.toMatchObject({ ok: false, code: 409 });
     await expect(manager.awaitRunnerExit(id)).rejects.toMatchObject({ status: 409 });
     const send = vi.fn();
-    manager['flushPersistedQueueBeforeSend'](id, dir, config);
-    expect(queueStore.read(id)).toEqual([message]);
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+    expect(mailbox.entries(id)).toMatchObject([{ id: message.id, text: message.text, mode: message.mode, state: message.state }]);
     if (action === 'withdraw') {
       await manager['queueCancel']({ send }, id, message.id);
       expect(send).toHaveBeenCalledWith({ t: 'queue.cancelled', sessionId: id, id: message.id, text: message.text, ok: true });
     } else if (action === 'replace') {
-      queueStore.upsert(id, { ...message, text: 'edited' });
+      expect(await mailbox.cancel(id, message.id)).toMatchObject({ ok: true });
+      await mailbox.hold(id, 'restart');
+      await manager['sendInternal'](id, dir, 'edited', config, { msgId: 'edited', mode: message.mode });
     } else {
       await manager.shutdown();
     }
@@ -150,7 +166,7 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
     finish();
     await new Promise<void>(done => setImmediate(done));
     expect(create).not.toHaveBeenCalled();
-    expect(queueStore.read(id).map(q => q.text)).toEqual(action === 'withdraw' ? [] : [action === 'replace' ? 'edited' : message.text]);
+    expect(mailbox.queue(id).map(q => q.text)).toEqual(action === 'withdraw' ? [] : [action === 'replace' ? 'edited' : message.text]);
   } finally {
     manager['replacingRunner'].delete(id);
     finish();
@@ -259,13 +275,11 @@ it('ends only the matching handoff on asynchronous send failure, including cance
 });
 
 it('protects a pending receipt from ghost cleanup even without a transcript or live process', async () => {
-  const { manager, dir, dual, engines, queueStore } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  dual['runtime'] = { store, dispose: async () => store.close() } as never;
+  const { manager, dual, engines } = fixture(false, true);
+  const { store } = dual.local;
   const msg = { messageId: 'pending', mode: 'queue', at: 2, content: [{ type: 'text', text: 'keep' }] } as const;
   try {
     engines.set(id, { engine: 'codex', accountId: 'dev' });
-    queueStore.upsert(id, { id: 'pending', text: 'keep', createdAt: 2, state: 'held', heldReason: 'restart', mode: 'later' });
     const item = { ...msg, content: [...msg.content] };
     store.enqueue(id, item);
     expect(store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
@@ -273,7 +287,7 @@ it('protects a pending receipt from ghost cleanup even without a transcript or l
     expect(manager.validateAccountSwitch(id, 'new')).toMatchObject({ ok: false, code: 409 });
     await expect(manager.switchSessionAccount(id, 'new')).resolves.toMatchObject({ ok: false, code: 409 });
     expect(engines.get(id).engine).toBe('codex');
-    expect(queueStore.read(id)).toHaveLength(1);
+    expect(dual.local.mailbox.queue(id)).toHaveLength(1);
     expect(store.receipts.hasPending(id)).toBe(true);
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
@@ -310,9 +324,8 @@ it.each(['idle', 'replaced', 'running', 'queued', 'other-work'] as const)(
 );
 
 it('keeps the store available until an admitted permanent deletion has released its group', async () => {
-  const { manager, dir, dual } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  dual['runtime'] = { store, dispose: async () => store.close() } as never;
+  const { manager, dir, dual } = fixture(false, true);
+  const { store } = dual.local;
   store.save({ sessionId: id, engine: 'claude', cwd: dir } as never);
   const guard = await manager.preparePurge([id]);
   const completed = vi.fn();
@@ -332,9 +345,7 @@ it('keeps the store available until an admitted permanent deletion has released 
 });
 
 it('does not stop or remove any group member if a later member is busy', async () => {
-  const { manager, dir, dual } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  dual['runtime'] = { store, dispose: async () => store.close() } as never;
+  const { manager, dual } = fixture(false, true);
   const other = '3' + id.slice(1);
   const idle = { status: 'idle', shutdown: vi.fn(), whenClosed: async () => {}, queueItems: () => [], promptItems: () => [] };
   manager['runners'].set(id, idle as never);
@@ -352,9 +363,8 @@ it('does not stop or remove any group member if a later member is busy', async (
 });
 
 it('rejects a purge while switching, then closes the idle owner before forgetting only its own data', async () => {
-  const { manager, dir, dual, engines, dots, state } = fixture();
-  const store = new Store(join(dir, 'engine.sqlite'));
-  dual['runtime'] = { store, dispose: async () => store.close() } as never;
+  const { manager, dir, dual, engines, dots, state } = fixture(false, true);
+  const { store } = dual.local;
   const other = '3' + id.slice(1);
   const pins = { clear: vi.fn() };
   const trash = new Trash(state, dots, pins as never, Date.now, undefined, ids => manager.preparePurge(ids));
@@ -380,7 +390,7 @@ it('rejects a purge while switching, then closes the idle owner before forgettin
     const purging = trash.purge(id, locate, forgotten);
     await new Promise<void>(done => setImmediate(done));
     expect(idle.shutdown).toHaveBeenCalledTimes(1);
-    expect(() => manager['sendInternal'](id, dir, 'racing', config)).toThrow(/删除/);
+    await expect(manager['sendInternal'](id, dir, 'racing', config)).rejects.toThrow(/删除/);
     expect(store.get(id)).toBeDefined();
     expect(forgotten).not.toHaveBeenCalled();
     idle.exited = true;
@@ -564,7 +574,7 @@ describe('明确拒发只回给发送者', () => {
   });
 
   it('已送达、投递不明、仍在排队、排空中和断线都不通知', async () => {
-    const { manager, store, queueStore, hooks, client, close } = setup();
+    const { manager, store, hooks, client, close } = setup();
     try {
       const a = client(), gone = client();
       const { onSendFailed, onDelivery } = hooks();
@@ -575,7 +585,7 @@ describe('明确拒发只回给发送者', () => {
       fail(1);
       store.enqueue(id, input(2));
       fail(2);
-      queueStore.upsert(id, { id: msgId(3), text: 'x', createdAt: 1, state: 'held', heldReason: 'restart', mode: 'later' });
+      store.enqueue(id, { ...input(3), state: 'held', heldReason: 'restart' });
       fail(3);
       const draining = vi.spyOn(manager as never, 'isDraining' as never).mockReturnValue(true as never);
       fail(4);

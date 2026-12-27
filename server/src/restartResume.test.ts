@@ -194,13 +194,13 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     store.state.sessionConfigs[SID1] = CFG;
     const m = new Manager({
       dual: fakeMainHost().dual,
-      store, dots, stops, queues, sessionStore, sessions: new Sessions(dots),
+      store, dots, stops, sessionStore, sessions: new Sessions(dots),
       accounts: { resolve } as never, engineAccount, retryPollMs: 0,
     });
     await vi.advanceTimersByTimeAsync(RESUME_STAGGER_MS);
     expect(stops.get(SID1)).toMatchObject({ state: 'stopped', reason: '会话引擎不可用：retired' });
     await m.resumeSession(SID1, 'deliver-only', 'restart', { cwd: dir });
-    expect(queues.read(SID1).map(q => q.text)).toEqual(['继续']);
+    expect(m['dual'].local.mailbox.queue(SID1).map(q => q.text)).toEqual(['继续']);
     expect(new SessionStore({ state: store, enginesFile: file }).binding(SID1)).toEqual(binding);
     expect(build).not.toHaveBeenCalled();
     expect(resolve).not.toHaveBeenCalled();
@@ -248,6 +248,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
 
     // 构造函数返回瞬间尚未触发任何发送
     expect(sent).toHaveLength(0);
+    await m2.startRecovery();
     // waiting-user 原记录仍保留在 inflight.json，其余已取出
     expect(dots2.getInflight(SID4)?.phase).toBe('waiting-user');
     expect(dots2.getInflight(SID1)).toBeNull();
@@ -321,6 +322,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     const unsub = m2.registerResumeExtras((id) => (id === SID1 ? ['待投递消息：请跑测试'] : []));
     const unsubDropped = m2.registerResumeExtras(() => ['不该出现']);
     unsubDropped();
+    await m2.startRecovery();
 
     vi.advanceTimersByTime(0);
     expect(sent).toEqual([
@@ -364,6 +366,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       now: () => T_BOOT,
     });
 
+    await m2.startRecovery();
     vi.advanceTimersByTime(10_000);
     expect(sendSpy).not.toHaveBeenCalled();
 
@@ -410,6 +413,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       retryPollMs: 0,
     });
 
+    await m2.startRecovery();
     vi.advanceTimersByTime(0);
     expect(sent).toEqual([SID1]);
 
@@ -494,6 +498,7 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
       retryPollMs: 0,
     });
 
+    await m.startRecovery();
     // 两个幽灵被清理
     expect(st.stops[ghostStop]).toBeUndefined();
     expect(st.autoPinned[ghostStop]).toBeUndefined();

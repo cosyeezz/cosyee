@@ -16,7 +16,7 @@ import { TERMINAL_TURN_STATES, type CollabDb, type CollabTaskRow, type CollabTur
 import type { Mailbox } from './mailbox.js';
 
 export interface PeerSessionManager {
-  startPeerTurn(params: PeerTurnStartParams): void;
+  startPeerTurn(params: PeerTurnStartParams): Promise<void>;
   cancelPeerTurn(sessionId: string, msgId: string): Promise<'cancelled_queued' | 'interrupted' | 'noop'>;
   deliverPeerQueue(sessionId: string): Promise<void>;
   isSessionActiveOrPendingResume(sessionId: string): boolean;
@@ -221,13 +221,12 @@ export class CollabExecutor {
     return toInId(mail.task_id, this.mailbox.isSelfPeer(mail.peer));
   }
 
-  private handleTaskNew(mail: MailInRow, payload: Record<string, unknown>): void {
+  private async handleTaskNew(mail: MailInRow, payload: Record<string, unknown>): Promise<void | 'retry'> {
     const taskId = this.inIdOf(mail);
-    // 幂等去重：task_id 已存在则忽略
-    if (this.db.getTask(taskId)) return;
-
     const prompt = asStr(payload.prompt);
     if (!prompt.trim()) return;
+    const task = this.db.getTask(taskId);
+    if (task) return this.resumeQueued(mail, task, prompt, true);
 
     const origin = parseOrigin(payload.origin, mail.peer);
     const sessionId = randomUUID();
@@ -271,48 +270,30 @@ export class CollabExecutor {
     });
     if (!inserted) return;
 
-    try {
-      this.manager.startPeerTurn({
-        sessionId,
-        cwd,
-        config,
-        text,
-        msgId,
-        peer: origin,
-        isNew: true,
-      });
-    } catch (e) {
-      this.finishTurn(taskId, mail.turn, mail.peer, sessionId, 'error', `启动执行失败: ${errMsg(e)}`);
-      return;
-    }
-
-    // 指定了非协作工作空间的目录：通知宿主加入工作空间并刷新侧栏，否则该执行方会话在侧栏不可见
-    if (pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(this.collabWorkspace()))) {
-      try {
-        this.onSessionCreated?.(sessionId, cwd);
-      } catch { /* 通知失败不影响执行 */ }
-    }
-
-    // 如果 startPeerTurn 没有同步推进到 running/终态，回发 queued 状态
-    const cur = this.db.getTurn(taskId, mail.turn);
-    if (cur && cur.state === 'queued') {
-      this.mailbox.enqueue(mail.peer, 'task.status', mail.task_id, mail.turn, {
-        state: 'queued',
-        sessionId,
-        msgId,
-      });
-    }
+    return this.acceptTurn(mail, taskId, mail.peer, { sessionId, cwd, config, text, msgId, peer: origin, isNew: true });
   }
 
-  private handleTaskAppend(mail: MailInRow, payload: Record<string, unknown>): void {
+  private appendCwd(mail: MailInRow, task: CollabTaskRow, raw: unknown, replay: boolean): string | null {
+    // 来信指定的目录优先；仅默认协作工作空间交给启动阶段检查。
+    const requested = specifiedCwd(raw) ?? (task.cwd && task.cwd !== this.collabWorkspace() ? task.cwd : null);
+    if (!requested) return this.collabWorkspace();
+    if (this.checkCwd(requested)) return requested;
+    const text = `工作目录不可用：${requested}`;
+    if (replay) this.finishTurn(task.task_id, mail.turn, task.peer, task.session_id, 'error', text);
+    else this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, { status: 'error', text });
+    return null;
+  }
+
+  private async handleTaskAppend(mail: MailInRow, payload: Record<string, unknown>): Promise<void | 'retry'> {
     const taskId = this.inIdOf(mail);
     const task = this.db.getTask(taskId);
     if (!task || task.role !== 'in' || !task.session_id) return;
-    // 幂等去重：(task_id, turn) 已存在则忽略
-    if (this.db.getTurn(taskId, mail.turn)) return;
-
     const rawText = asStr(payload.text) || asStr(payload.prompt);
     if (!rawText.trim()) return;
+    const turn = this.db.getTurn(taskId, mail.turn);
+    if (turn) return this.resumeQueued(mail, task, rawText, false, turn, payload.cwd);
+    const cwd = this.appendCwd(mail, task, payload.cwd, false);
+    if (cwd === null) return;
 
     const storedOrigin = parseStoredOrigin(task.origin, task.peer);
     const nextOrigin: PeerOrigin = isObj(payload.origin)
@@ -325,17 +306,6 @@ export class CollabExecutor {
 
     const sessionId = task.session_id;
     const msgId = randomUUID();
-    // 后续轮沿用任务建立时的目录（payload 不再给也算数）：显式目录被删时按本轮失败回执；
-    // 任务原本用的就是协作工作空间（默认）时不预检，目录缺了让启动阶段报真实错误
-    const requested = specifiedCwd(payload.cwd) ?? (task.cwd && task.cwd !== this.collabWorkspace() ? task.cwd : null);
-    if (requested && !this.checkCwd(requested)) {
-      this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, {
-        status: 'error',
-        text: `工作目录不可用：${requested}`,
-      });
-      return;
-    }
-    const cwd = requested ?? this.collabWorkspace();
     const config = this.defaultConfig();
     const text = rawText;
     const now = this.now();
@@ -354,28 +324,43 @@ export class CollabExecutor {
     });
     if (!inserted) return;
 
+    return this.acceptTurn(mail, taskId, task.peer, { sessionId, cwd, config, text, msgId, peer: nextOrigin, isNew: false });
+  }
+
+  private async resumeQueued(mail: MailInRow, task: CollabTaskRow, text: string, isNew: boolean,
+    turn = this.db.getTurn(task.task_id, mail.turn), appendDir?: unknown): Promise<void | 'retry'> {
+    if (task.role !== 'in' || !task.session_id || turn?.state !== 'queued' || !turn.msg_id) return;
+    // 以原消息号写排队回执；回执已入发件箱说明受理和工作空间登记都已完成。
+    if (this.db.getMailOut(turn.msg_id)) return;
+    const cwd = isNew ? task.cwd || this.collabWorkspace() : this.appendCwd(mail, task, appendDir, true);
+    if (cwd === null) return;
+    return this.acceptTurn(mail, task.task_id, task.peer, {
+      sessionId: task.session_id, msgId: turn.msg_id, cwd,
+      config: this.defaultConfig(), peer: parseStoredOrigin(task.origin, task.peer), text, isNew,
+    });
+  }
+
+  private async acceptTurn(mail: MailInRow, taskId: string, peer: string, params: PeerTurnStartParams): Promise<void | 'retry'> {
+    const { sessionId, msgId, cwd, isNew } = params;
     try {
-      this.manager.startPeerTurn({
-        sessionId,
-        cwd,
-        config,
-        text,
-        msgId,
-        peer: nextOrigin,
-        isNew: false,
-      });
+      await this.manager.startPeerTurn(params);
     } catch (e) {
-      this.finishTurn(taskId, mail.turn, task.peer, sessionId, 'error', `追加任务失败: ${errMsg(e)}`);
+      if (this.stopped || this.db.isClosed) return 'retry';
+      if (this.db.getTurn(taskId, mail.turn)?.state === 'queued') {
+        this.finishTurn(taskId, mail.turn, peer, sessionId, 'error', `${isNew ? '启动执行' : '追加任务'}失败: ${errMsg(e)}`);
+      }
       return;
     }
-
+    if (this.stopped || this.db.isClosed) return 'retry';
     const cur = this.db.getTurn(taskId, mail.turn);
-    if (cur && cur.state === 'queued') {
-      this.mailbox.enqueue(task.peer, 'task.status', mail.task_id, mail.turn, {
-        state: 'queued',
-        sessionId,
-        msgId,
-      });
+    if (!cur || TERMINAL_TURN_STATES.has(cur.state)) return;
+    if (isNew && pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(this.collabWorkspace()))) {
+      try {
+        this.onSessionCreated?.(sessionId, cwd);
+      } catch { /* 通知失败不影响执行 */ }
+    }
+    if (cur.state === 'queued') {
+      this.mailbox.enqueue(peer, 'task.status', mail.task_id, mail.turn, { state: 'queued', sessionId, msgId }, undefined, msgId);
     }
   }
 

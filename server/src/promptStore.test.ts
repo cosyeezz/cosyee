@@ -244,6 +244,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       reply: { kind: 'approve' },
     });
 
+    await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
     // 回执 ok、配置切到 auto、磁盘 prompt 已删、推送空 prompts
     expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
       t: 'prompt.reply.result',
@@ -296,6 +297,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       reply: { kind: 'revise', feedback: '把第二步拆细一点' },
     });
 
+    await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
     expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
       t: 'prompt.reply.result',
       sessionId: SID1,
@@ -355,6 +357,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       },
     });
 
+    await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
     expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
       t: 'prompt.reply.result',
       sessionId: SID1,
