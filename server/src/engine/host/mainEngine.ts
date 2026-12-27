@@ -1,7 +1,7 @@
 import { classifyEngineStop } from '../../session/coordinator/retryPolicy.js';
 import { randomUUID } from 'node:crypto';
 import {
-  applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, type CompressionProgress, type ConfigureResult,
+  applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, MAIN_ENGINES, type CompressionProgress, type ConfigureResult,
   type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
   type EngineSessionInfo, type PermissionMode, type PromptReply, type QueueItem,
   type MainEngineId, type RunStatus, type SessionConfig, type StopInfo,
@@ -18,7 +18,6 @@ import { SessionCards } from '../consumers/cards.js';
 import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
 import { Session } from '../runtime/session.js';
 import { configOrder } from '../../session/mailbox.js';
-import { ClaudeSession } from '../adapters/claude/session.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
 import { isAcpEngine, mainCaps, type MainEngine } from '../types.js';
 import { createSessionEvolveMonitor, type MainEvolveMonitor } from './evolveMonitor.js';
@@ -119,7 +118,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const { init, engine, accountId } = options;
   const { hooks, sessionId, cwd, promptStore } = init;
   const acp = isAcpEngine(engine);
-  const { history, triggerWindowSources, host } = ADAPTER_DECLARATIONS[engine];
+  const supportsUltra = MAIN_ENGINES[engine].ui.ultracode;
+  const { history, triggerWindowSources, host, control } = ADAPTER_DECLARATIONS[engine];
   const { compactRestart, compactByHook, rotationCompleted, configureBeforeLoad } = host;
   const evolveMonitor = createSessionEvolveMonitor({
     monitor: options.monitor ?? init.evolve?.monitor,
@@ -575,7 +575,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       }
       hooks.onSettings({ model, effort: effort ?? undefined,
         ...(ultracode !== undefined && { ultracode }), ...(ultracodeAvailable !== undefined && { ultracodeAvailable }) });
-      if (engine === 'claude' && config.ultracode && (event.kind === 'snapshot' || event.kind === 'settings' &&
+      if (supportsUltra && config.ultracode && (event.kind === 'snapshot' || event.kind === 'settings' &&
           (event.data.ultracode !== undefined || event.data.ultracodeAvailable !== undefined))) {
         if (ultracodeAvailable === false) warnUltra('当前模型不支持超强模式');
         else if (ultracode === false) warnUltra('超强模式未生效');
@@ -774,7 +774,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const patch: ConfigureSession = {};
     // 首轮已由启动参数设置。记录请求值而不是回读值，避免失败后每轮重试。
     const previous = applied ?? init.config;
-    if (engine === 'claude' && next.ultracode !== undefined && next.ultracode !== !!previous.ultracode) {
+    if (supportsUltra && next.ultracode !== undefined && next.ultracode !== !!previous.ultracode) {
       patch.ultracode = next.ultracode;
     }
     if (patch.ultracode !== undefined || next.model !== previous.model) ultraWarning = undefined;
@@ -887,9 +887,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const changed = now && told ? changeNotice(told, now, { wireTools: null }) : null;
     const expanded = system ? text : [...(changed ? [changed] : []), ...prefix, expand(text)].join('\n');
     const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
-    if (engine === 'codex' && !system) {
-      for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
-    }
+    if (!system) host.appendImages?.(text, content);
     let body = { ...item, content, meta: { ...item.meta, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
     const record = compaction.injecting;
     // 上次没投成又轮到同一条时仍由它带回。
@@ -1173,57 +1171,20 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     settleWaiting: () => hooks.onWaiting?.(main.waitingDetail()),
     request: (subtype, extra = {}) => run('会话控制', async s => {
       if (!main.caps.controlRequests.includes(subtype)) throw fault('UNSUPPORTED', '未提供此控制能力');
+      if (subtype === 'rename_session') {
+        if (typeof extra.title !== 'string') throw fault('UNSUPPORTED', '未提供此控制能力');
+        await configure(s, { title: extra.title });
+      }
+      const raw = control ? await control(s instanceof Session ? s : undefined, subtype, extra) : null;
       if (subtype === 'get_context_usage') {
-        if (engine === 'claude') {
-          const live = s instanceof Session ? s.live : undefined;
-          if (live instanceof ClaudeSession) {
-            const raw = await live.rawContext();
-            if (raw) return { ...raw };
-          }
-        }
+        if (raw) return { ...raw };
         const ctx = await s.context() ?? state.context;
         // 旧面板的原始响应中 totalTokens 是已用量，maxTokens 才是窗口。
         return { totalTokens: ctx?.usedTokens, maxTokens: ctx?.windowTokens, percentage: ctx?.percent };
       }
-      if (subtype === 'mcp_status' && engine === 'claude') {
-        const live = s instanceof Session ? s.live : undefined;
-        if (live instanceof ClaudeSession) return await live.mcpStatus();
-        return {};
-      }
-      if (subtype === 'mcp_toggle' && engine === 'claude') {
-        if (typeof extra.serverName !== 'string' || !extra.serverName || typeof extra.enabled !== 'boolean') {
-          throw fault('INVALID_ARGUMENT', 'MCP 开关参数不合法');
-        }
-        const live = s instanceof Session ? (s.live ?? await s.start()) : undefined;
-        if (!(live instanceof ClaudeSession)) throw fault('UNSUPPORTED', '未提供此控制能力');
-        return await live.toggleMcp(extra.serverName, extra.enabled);
-      }
-      if (subtype === 'apply_flag_settings' && engine === 'claude') {
-        const settings = extra.settings;
-        if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
-          throw fault('INVALID_ARGUMENT', '设置参数不合法');
-        }
-        const live = s instanceof Session ? s.live : undefined;
-        if (!(live instanceof ClaudeSession)) throw fault('SESSION_CLOSED', 'Claude 会话未运行');
-        return await live.applyFlagSettings(settings as Record<string, unknown>);
-      }
-      if (subtype === 'get_settings') {
-        if (engine === 'claude') {
-          const live = s instanceof Session ? s.live : undefined;
-          if (live instanceof ClaudeSession) {
-            const raw = await live.rawSettings(extra.background === true);
-            if (raw) return { ...state.settings, ...raw };
-          }
-        }
-        return { ...state.settings };
-      }
-      if (subtype === 'rename_session' && typeof extra.title === 'string') {
-        await configure(s, { title: extra.title });
-        const live = s instanceof Session ? s.live : undefined;
-        // 命令行不认时抛错，由上层改为直接写进会话记录
-        if (live instanceof ClaudeSession) await live.rename(extra.title);
-        return {};
-      }
+      if (subtype === 'get_settings') return { ...state.settings, ...raw };
+      if (raw) return raw;
+      if (subtype === 'rename_session') return {};
       throw fault('UNSUPPORTED', '未提供此控制能力');
     }),
     initInfo: () => run('初始化信息', async () => initFrame),

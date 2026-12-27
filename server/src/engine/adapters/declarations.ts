@@ -1,9 +1,10 @@
 import path from 'node:path';
-import type { NativeSessionRef } from '../contract.js';
-import { isMainEngineId, type ContextWindowSource, type LedgerAccountKind, type MainEngineId, type OptionalCap, type PromptSegment, type ToolLoadEntry } from '@cosyee/shared';
+import type { DriverSession, NativeSessionRef } from '../contract.js';
+import { isMainEngineId, type ContextWindowSource, type EngineMessage, type LedgerAccountKind, type MainEngineId, type OptionalCap, type PromptSegment, type ToolLoadEntry } from '@cosyee/shared';
 import { agyRotationCompleted } from './agy/rotation.js';
 import { agyCatalog, agyPrompt } from './agy/catalog.js';
 import { codexCatalog } from './codex/catalog.js';
+import { claudeMainControl } from './claude/mainControl.js';
 import { claudeStorage } from './claude/storage.js';
 import { codexStorage } from './codex/storage.js';
 import { piStorage } from './pi/storage.js';
@@ -35,6 +36,7 @@ interface HostPolicy {
   compactWithoutFocus?: boolean;
   rotationCompleted?(previous: string | undefined, native?: NativeSessionRef | null): boolean;
   configureBeforeLoad?: boolean;
+  appendImages?(text: string, content: EngineMessage['content']): void;
 }
 const ordinary: HostPolicy = { cancel: 'normal', watchdog: 'first', compactTimeoutMs: 300_000 };
 
@@ -104,6 +106,8 @@ interface Declaration {
   rewindMode?: 'native' | 'fork';
   compact: 'native' | 'host';
   controls: readonly string[];
+  control?(session: { live?: DriverSession; start(): Promise<DriverSession> } | undefined,
+    subtype: string, extra: Record<string, unknown>): Promise<Record<string, unknown> | null>;
   triggerWindowSources: readonly ContextWindowSource[];
 }
 
@@ -130,7 +134,7 @@ const declarations = {
       limitation: '设置和旧配置由宿主规范化桥名，SDK 清单仍须按完整 MCP 编号登记',
     },
     optional: ['steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login', 'subagents'],
-    rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, triggerWindowSources: standardWindows,
+    rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, control: claudeMainControl, triggerWindowSources: standardWindows,
   },
   agy: {
     cli: { bin: 'agy', files: (s, env) => single(s.resolveAgy(env)), executable: true, wrapper: 'native-sibling',
@@ -163,7 +167,10 @@ const declarations = {
         return info ? [info.execPath, info.rawPath] : [];
       } },
     directory: 'directory', storage: codexStorage, history: 'runtime',
-    host: { ...ordinary, spawn: 'app-server', cancel: 'pool' },
+    host: { ...ordinary, spawn: 'app-server', cancel: 'pool',
+      appendImages(text, content) {
+        for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
+      } },
     text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription', persistent: true },
     policy: {
       catalog: codexCatalog, prompt: { injectMemory: true }, skillDirectory: 'Codex', startupSkills: 'slash',
