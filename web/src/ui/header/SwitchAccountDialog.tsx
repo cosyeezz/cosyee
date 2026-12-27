@@ -8,13 +8,13 @@ import { fitMainEffort, mainEffortOptions, usesAccountCatalog, usesDynamicCatalo
 import {
   NO_MODEL_SOURCE, effortSelectHint, effortSelectLabel, modelOptionList,
 } from './modelPick';
-import { quotaDecision, type QuotaWindow } from '../sidebar/AccountQuota';
+import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 import { formatTokens } from '../context/formatTokens';
 import { formatUsd } from '../context/cost';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
-import { accountAvail, liveWindows, recommendAccount, type AvailQuota } from './accountAvail';
+import { accountAvail, availabilityDecision, recommendAccount, type AvailQuota } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
 import './SwitchAccountDialog.css';
 
@@ -133,7 +133,7 @@ export function lowText(label: string, win: (Pick<QuotaWindow, 'label' | 'resets
 /** 额度窗口里用量最高的那个（低额度提示里点名的窗口）；没有窗口返回 null */
 export function lowestWindow(quota: AvailQuota | null | undefined, now = Date.now()) {
   if (!quota) return null;
-  return quotaDecision(liveWindows(quota, now)).lowest;
+  return availabilityDecision(quota, now).lowest;
 }
 
 export function SwitchAccountDialog({

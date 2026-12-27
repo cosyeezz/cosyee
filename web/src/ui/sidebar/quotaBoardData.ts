@@ -4,11 +4,11 @@
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
 import { KIND_UI } from '../manage/kindUi';
-import { dropExpiredQuotaWindows, familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
+import { familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
-  displayWindows, meterInfo, formatMoney, remainingOf, tightestWindow, quotaDecision,
+  displayWindows, meterInfo, formatMoney, remainingOf, decideLiveWindows, liveQuotaWindows,
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';
@@ -65,14 +65,12 @@ export interface BoardGroup {
 export const shortWin = shortQuotaWindowLabel;
 
 /** 窗口 → 行的额度部分；没有窗口算读取失败 */
-function fromWindows(ws: QuotaWindow[], now: number, all: ReturnType<typeof displayWindows>): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity' | 'issue'> {
+function fromWindows(ws: QuotaWindow[], now: number, live: QuotaWindow[]): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity' | 'issue'> {
   // 只画选中的窗口；未画出的有效窗口同样可能阻断账号或令余量未知。
-  const live = dropExpiredQuotaWindows(all.filter(w => !w.unavailableReason), now);
-  const { reason, incomplete } = quotaDecision(live);
+  const { reason, lowest } = decideLiveWindows(live, ws);
   const status = reason ? { issue: reason, severity: 'critical' as const } : {};
   if (!ws.length) return { left: null, fail: true, ...status };
   const lines = ws.map((w): BoardLine => ({ key: w.key, severity: w.severity, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
-  const lowest = incomplete ? null : quotaDecision(ws).lowest;
   const left = lowest ? remainingOf(lowest) : null;
   if (reason || left == null) return { left, lines, ...status };
   return { left, lines, severity: worstQuotaSeverity(live) };
@@ -172,7 +170,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (q.status !== 'ok') return { ...base, left: null, fail: true };
       const u = snapshot('claude', a.id);
       const windows = u ? displayWindows(u) : [];
-      return { ...base, ...fromWindows(sessionAndWeek(windows), now, windows) };
+      return { ...base, ...fromWindows(sessionAndWeek(windows), now, liveQuotaWindows(windows, now)) };
     });
   if (claudeRows.length) groups.push({ kind: 'claude', title: 'Claude 订阅', unit: '剩余', rows: claudeRows.sort(byLeft) });
 
@@ -187,7 +185,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (b.status !== 'ok') return { ...base, left: null, fail: true };
       const u = snapshot('claude', a.id);
       const windows = u ? displayWindows(u) : [];
-      return windows.length ? { ...base, ...fromWindows(windows, now, windows) } : { ...base, left: null, noWindow: true };
+      return windows.length ? { ...base, ...fromWindows(windows, now, liveQuotaWindows(windows, now)) } : { ...base, left: null, noWindow: true };
     });
   if (kiroRows.length) groups.push({ kind: 'kiro', title: 'Kiro', unit: '剩余', rows: kiroRows.sort(byLeft) });
 
@@ -197,7 +195,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     const u = snapshot('agy', a.id);
     if (u?.sampledAt == null) return { ...base, left: null };
     const windows = displayWindows(u);
-    return { ...base, ...fromWindows(agyBoardWindows(windows), now, windows) };
+    return { ...base, ...fromWindows(agyBoardWindows(windows), now, liveQuotaWindows(windows, now)) };
   });
   if (agyRows.length) groups.push({ kind: 'agy', title: 'Antigravity', unit: '剩余', rows: agyRows.sort(byLeft) });
 
@@ -207,7 +205,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     const u = snapshot('codex', a.id);
     if (u?.sampledAt == null) return { ...base, left: null };
     const windows = displayWindows(u);
-    return { ...base, ...fromWindows(codexBoardWindows(windows), now, windows) };
+    return { ...base, ...fromWindows(codexBoardWindows(windows), now, liveQuotaWindows(windows, now)) };
   });
   if (codexRows.length) groups.push({ kind: 'codex', title: 'Codex', unit: '剩余', rows: codexRows.sort(byLeft) });
 
@@ -218,13 +216,14 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     if (!u) return { ...base, left: null };
     const credits = u.detail?.kind === 'codebuddy' ? u.detail.credits : undefined;
     const ws = displayWindows(u);
+    const live = liveQuotaWindows(ws, now);
     const w = ws.find(w => w.key.startsWith('cr:') && w.label === '今日') ?? ws.find(w => w.key === 'cr:total')
-      ?? tightestWindow(ws.filter(w => w.key.startsWith('cb:')));
+      ?? decideLiveWindows(live.filter(w => w.key.startsWith('cb:'))).tight;
     if (!w) return u.sampledAt != null ? { ...base, left: null, fail: true } : { ...base, left: null };
     // 积分总进度没有重置时间：取各积分类别里最早的重置时间
     const resets = w.key === 'cr:total' ? (credits?.groups ?? []).map(g => g.resetsAt).filter((t): t is number => t != null) : [];
     const withReset = resets.length ? { ...w, resetsAt: Math.min(...resets) } : w;
-    return { ...base, ...fromWindows([withReset], now, ws) };
+    return { ...base, ...fromWindows([withReset], now, live) };
   });
   if (cbRows.length) groups.push({ kind: 'codebuddy', title: 'CodeBuddy', unit: '剩余', rows: cbRows.sort(byLeft) });
 

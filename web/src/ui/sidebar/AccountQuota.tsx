@@ -31,7 +31,7 @@ export function meterInfo(q: UnifiedQuotaSnapshot): UsageInfo {
   }) };
 }
 import type { AgyQuota, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshAccountEntry, DshQuota, DshWallet, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
-import { clampQuotaPercent, classifyAgyWindow, CODEBUDDY_CNY_PER_CREDIT, codexWindowLabel, quotaSeverity } from '@cosyee/shared';
+import { isQuotaWindowExpired, clampQuotaPercent, classifyAgyWindow, CODEBUDDY_CNY_PER_CREDIT, codexWindowLabel, quotaSeverity } from '@cosyee/shared';
 import { formatCredits, formatCreditsDelta } from '../checkin/credits';
 import { limitShortTitle, resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
@@ -258,27 +258,42 @@ export function windowTone(w: QuotaWindow) {
 
 function blockedBy(w: QuotaWindow) {
   if (w.rejected) return '上游拒绝';
-  return knownWindow(w) && w.percent >= 100 ? '已用尽' : null;
+  return knownWindow(w) && Math.round(remainingOf(w)) === 0 ? '已用尽' : null;
 }
 
 /** 明确阻断优先于缺值。缺值时仍可指出阻断窗口，但不能推算账号余量。 */
-export function quotaDecision(ws: readonly QuotaWindow[]) {
+export function quotaDecision(ws: readonly QuotaWindow[], now: number) {
+  return decideLiveWindows(liveQuotaWindows(ws, now));
+}
+
+export function liveQuotaWindows(ws: readonly QuotaWindow[], now: number) {
+  return ws.filter(w => !('unavailableReason' in w && w.unavailableReason) && !isQuotaWindowExpired(w.resetsAt, now));
+}
+
+/** 同一行另选展示子集时复用已过滤的窗口。 */
+export function decideLiveWindows(live: QuotaWindow[], selected?: readonly QuotaWindow[]) {
   let lowest: KnownWindow | null = null;
+  let tightest: KnownWindow | null = null;
   let blocked: QuotaWindow | null = null;
   let incomplete = false;
   let until = 0;
-  for (const w of ws) {
+  for (const w of live) {
     if (blockedBy(w)) {
       until = Math.max(until, w.resetsAt ?? Infinity);
       if (!blocked || (w.rejected && !blocked.rejected) ||
         (!!w.rejected === !!blocked.rejected && tighter(w, blocked))) blocked = w;
     }
     if (!knownWindow(w)) incomplete = true;
-    else if (!lowest || tighter(w, lowest)) lowest = w;
+    else {
+      if (!tightest || tighter(w, tightest)) tightest = w;
+      // 换号按显示值取首个瓶颈；看板只按选中窗口的原始余量排序。
+      if (selected ? selected.some(s => s.key === w.key) && (!lowest || tighter(w, lowest))
+        : !lowest || Math.round(remainingOf(w)) < Math.round(remainingOf(lowest))) lowest = w;
+    }
   }
   if (incomplete) lowest = null;
   return {
-    lowest, incomplete, tight: blocked ?? lowest, reason: blocked && blockedBy(blocked),
+    live, lowest, incomplete, tight: blocked ?? (incomplete ? null : tightest), reason: blocked && blockedBy(blocked),
     until: blocked && Number.isFinite(until) ? until : null,
   };
 }
@@ -288,8 +303,8 @@ function tighter(w: QuotaWindow, other: QuotaWindow) {
     (w.percent === other.percent && (w.resetsAt ?? Infinity) < (other.resetsAt ?? Infinity));
 }
 
-export function tightestWindow(ws: QuotaWindow[]) {
-  return quotaDecision(ws).tight;
+export function tightestWindow(ws: QuotaWindow[], now: number) {
+  return quotaDecision(ws, now).tight;
 }
 
 // 到点不代表额度已恢复。逐窗口判断，其他窗口仍展示原本的倒计时。

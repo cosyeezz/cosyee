@@ -1,6 +1,6 @@
 // 账号可用性：把一个账号的额度窗口（5h / 本周 / 模型专属）归成「能不能用」的结论，供切换框 / 交接框的账号行使用。
 // 任一窗口用尽即「已用尽」（例：5h 剩 100% 但本周用完，照样不能用），恢复时间取用尽窗口里最晚重置的那个。
-import { dropExpiredQuotaWindows, type UsageInfo } from '@cosyee/shared';
+import type { UsageInfo } from '@cosyee/shared';
 import { claudeWindows, knownWindow, quotaDecision, type QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 
@@ -44,8 +44,8 @@ export interface AvailInput {
 const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
 
 /** 统一成还没到重置时间的窗口（已过重置时间的窗口数据已失效，那个窗口已经恢复，不计入） */
-export function liveWindows(q: AvailQuota, now = Date.now()) {
-  return dropExpiredQuotaWindows(Array.isArray(q) ? q : claudeWindows(q), now);
+export function availabilityDecision(q: AvailQuota, now: number) {
+  return quotaDecision(Array.isArray(q) ? q : claudeWindows(q), now);
 }
 
 export function accountAvail(a: AvailInput, now = Date.now()): AccountAvail {
@@ -53,8 +53,7 @@ export function accountAvail(a: AvailInput, now = Date.now()): AccountAvail {
   if (a.disabled) return { state: 'disabled', ...none };
   if (a.quota === undefined) return { state: 'loading', ...none };
   if (a.quota === null) return { state: 'unknown', ...none };
-  const live = liveWindows(a.quota, now);
-  const { reason, until, lowest } = quotaDecision(live);
+  const { live, reason, until, lowest } = availabilityDecision(a.quota, now);
   if (!lowest && !reason) return { state: 'unknown', ...none };
   const windows: AvailWindow[] = [];
   let bottleneck: AvailWindow | null = null;

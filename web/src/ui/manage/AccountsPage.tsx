@@ -356,12 +356,12 @@ export function AccountsPage({
         resetsAt: w.resetsAt ?? null,
       }))
       : [];
-    const tight = tightestWindow(quotaWindows);
+    const tight = tightestWindow(quotaWindows, Date.now());
     const summary: RowSummary = !showQuota
       ? { kind: 'none' }
       : tight && knownWindow(tight)
         ? { kind: 'pct', left: remainingOf(tight), tone: windowTone(tight), reset: meta?.summary?.kind === 'pct' ? meta.summary.reset : undefined }
-        : meta?.summary ?? { kind: 'none' };
+        : quotaWindows.length && meta?.summary?.kind === 'pct' ? { kind: 'none' } : meta?.summary ?? { kind: 'none' };
     const summaryTone = summary.kind === 'pct' ? summary.tone : 'ok';
     const credential = ui.showHostCredential && curRoute.place !== 'vm' && row && 'kiro' in row ? row.kiro?.credential : undefined;
     const issue = credential === 'quota' ? '额度用完' : credential === 'disabled' ? '凭据已停用' : credential === 'missing' ? '凭据缺失' : null;
