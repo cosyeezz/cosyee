@@ -1188,10 +1188,10 @@ async function assembleServer(
       piLaunch: localPi?.piLaunch ?? placement.piLaunch,
       codexGuest: placement.codexGuest,
       claudeGuest: guests?.claudeGuest,
-      ...(owned && { mailboxVm: { host: owned.vm, usesVm: (id: string) => {
+      ...(owned && { mailboxVm: { host: owned.vm, usesVm: (id, openingOf) => {
         const { engine, accountId } = sessionStore.binding(id);
         // 首条消息已受理、绑定还没落盘时按受理时记下的账号判断。
-        const first = accountId ? undefined : dual.opened?.mailbox.opening(id);
+        const first = accountId ? undefined : openingOf(id);
         const account = accountId ?? first?.accountId;
         return !!account && accountsOpen() && isVmAccount(first?.engine ?? engine)(account);
       } } }),

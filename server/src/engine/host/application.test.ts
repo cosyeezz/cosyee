@@ -52,7 +52,7 @@ function fixture(withConfig = false, openMailbox = false, now?: () => number) {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 it.each(['pending', 'compact', 'unknown'])('冷订阅在回放之后打开本地库，恢复队列和未决提示：%s', async scenario => {
-  const { manager, dual, database } = fixture(true, true);
+  const { manager, dual, database, stops } = fixture(true, true);
   const store = new Store(database);
   const item = { messageId: 'saved', at: 1, mode: 'queue' as const, content: [{ type: 'text' as const, text: 'saved' }],
     ...(scenario === 'compact' ? { state: 'held' as const, heldReason: 'compact' as const } : {}) };
@@ -71,6 +71,16 @@ it.each(['pending', 'compact', 'unknown'])('冷订阅在回放之后打开本地
     expect(sent[0].status).toBe('starting');
     expect(sent.find(m => m.t === 'queue').items).toMatchObject([{ id: 'saved', ...(scenario === 'compact' && { held: 'compact' }) }]);
     expect(sent.some(m => m.t === 'error' && m.message === '上次投递尚未确认，队列已保留，不会自动重发')).toBe(scenario === 'unknown');
+    // 停止记录已给出重发选择时不再重复提示；会话损坏的原因每次订阅都要送到。
+    const errors = async () => {
+      sent.length = 0;
+      await manager['subscribe']({ send(msg) { sent.push(msg); } }, id);
+      return sent.filter(m => m.t === 'error').map(m => m.message);
+    };
+    stops.set(id, { kind: 'interrupted', reason: '可能没有送达', attempts: 0, state: 'stopped', at: 1, undelivered: 'saved' });
+    expect(await errors()).toEqual([]);
+    dual.local.mailbox.isolate(id);
+    expect(await errors()).toEqual(['会话数据损坏，已暂停投递，请修复后重启']);
   } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
 });
 

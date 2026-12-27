@@ -95,3 +95,13 @@ it('待答遮住运行切换，最后一个后台退出才空闲；压缩中断�
   dots.turnFinished(id, true);
   expect(dots.dot(id)).toBeNull();
 });
+
+it('停下后再开始，不残留上一轮的等待', () => {
+  const { dots } = directoryFixture();
+  setTestRunning(dots, 'again', true);
+  dots.setWaiting('again', true);
+  expect(dots.dot('again')).toBe('waiting');
+  setTestRunning(dots, 'again', false);
+  setTestRunning(dots, 'again', true);
+  expect(dots.dot('again')).toBe('running');
+});

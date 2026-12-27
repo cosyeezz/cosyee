@@ -14,6 +14,7 @@ import { DeliveryReceipts, deliveryRows } from './deliveryReceipts.js';
 export interface Opening {
   cwd: string; engine: MainEngineId; machine: string; accountId: string; isNew: boolean; at: number;
 }
+export type OpeningLookup = (sessionId: string) => Opening | undefined;
 
 export interface RecordData extends Omit<OpenSession, 'parent'> {
   sessionId: string;
@@ -347,10 +348,18 @@ export class Store {
   hasSendIntent(s: string, id: string, raw: string) {
     return !!this.sql(`SELECT 1 FROM operations WHERE s=? AND kind='send' AND id=? AND data=?`).get(s, id, raw);
   }
+  private readonly openingRow = (row: Record<string, unknown>): Opening => ({
+    cwd: String(row.cwd), engine: row.engine as MainEngineId, machine: String(row.machine),
+    accountId: String(row.accountId), isNew: !!row.isNew, at: Number(row.at),
+  });
   opening(s: string): Opening | undefined {
     const row = this.sql('SELECT cwd,engine,machine,accountId,isNew,at FROM openings WHERE s=?').get(s);
-    return row && { cwd: String(row.cwd), engine: row.engine as MainEngineId, machine: String(row.machine),
-      accountId: String(row.accountId), isNew: !!row.isNew, at: Number(row.at) };
+    return row && this.openingRow(row);
+  }
+  /** 目录批量判断用，一次取全，不逐会话查。 */
+  openings(): Map<string, Opening> {
+    return new Map(this.sql('SELECT s,cwd,engine,machine,accountId,isNew,at FROM openings').all()
+      .map(row => [String(row.s), this.openingRow(row)]));
   }
   insertOpening(s: string, data: Opening) {
     this.sql('INSERT INTO openings VALUES(?,?,?,?,?,?,?)')
