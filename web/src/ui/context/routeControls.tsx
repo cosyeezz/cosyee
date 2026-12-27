@@ -2,7 +2,7 @@
 // 独立于 Subagents.tsx 避免把 Markdown / FilePreview 等重模块带入邮件等轻面板。
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  DELEGATE_ACCOUNT_GROUPS, DELEGATE_LABELS, DELEGATE_EFFORTS, EFFORTS, backendForGroup, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels,
+  DELEGATE_ACCOUNT_GROUPS, DELEGATE_LABELS, DELEGATE_EFFORTS, EFFORTS, backendForGroup, delegatePolicy, mainModelPolicy, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList,
   type Effort, type SubagentAccountOption, type SubagentRoute, type SubagentRouteStep,
 } from '@cosyee/shared';
@@ -74,9 +74,9 @@ export function normalizeRouteStepEffort(
   defaultAccounts: Partial<Record<DelegateAccountGroup, string>> | undefined,
   delegateModels: Record<string, DelegateModelsEntry> | undefined,
 ): DelegateEffort | null {
-  if (step.backend !== 'codex' || step.effort === null) return step.effort;
+  if (delegatePolicy(step.backend).effort !== 'extended' || step.effort === null) return step.effort;
   const accId = resolveGroupDefaultAccountId(step.group, accounts, defaultAccounts);
-  const list = accId ? delegateModels?.[delegateCacheKey('codex', accId)]?.list : undefined;
+  const list = accId ? delegateModels?.[delegateCacheKey(step.backend, accId)]?.list : undefined;
   if (!list) return step.effort;
   const modelId = step.model ?? list.current?.model;
   const entry = modelId ? list.models.find((m) => m.value === modelId) : undefined;
@@ -229,7 +229,7 @@ export function buildRouteControls(o: {
     ...(route.fallbacks?.length ? { fallbacks: route.fallbacks } : {}),
   });
 
-  if (route.backend === 'claude') {
+  if (mainModelPolicy(route.backend).mode === 'account') {
     const accData = defaultAccountId ? claudeModels?.[defaultAccountId] : undefined;
     // 已指定目标时不要用主会话另一账号的列表或映射冒充它的目录。
     const scoped = defaultAccountId && claudeModels;
@@ -331,13 +331,14 @@ export function buildRouteControls(o: {
   const cur = list?.current ?? null;
   const nameOf = (v: string) => models.find((m) => m.value === v)?.displayName ?? v;
   const effortsOf = (v: string | undefined) => models.find((m) => m.value === v)?.efforts;
-  const isCodex = route.backend === 'codex';
+  const effortMode = delegatePolicy(route.backend).effort;
+  const isCodex = effortMode === 'extended';
   const routeModelId = route.model ?? cur?.model;
   const currentModel = routeModelId ? models.find((m) => m.value === routeModelId) : undefined;
   const effortsList = effortsOf(routeModelId);
   const codexLevels = isCodex ? codexEfforts(effortsList) : [];
   // 模型列表已加载且该模型没有 efforts 时隐藏强度菜单；Kiro CLI 没有思考强度参数，一律不显示
-  const showEffort = route.backend !== 'kirocli' && (
+  const showEffort = effortMode !== 'absent' && (
     isCodex ? !(effortsList !== undefined && codexLevels.length === 0) : !(effortsList && effortsList.length === 0)
   );
   // Codex 默认项提示模型实际默认档位；无明确默认值时保留原有 cur.effort 提示
@@ -440,7 +441,7 @@ export function formatRouteSummary(
   const defaultAccountId = resolveGroupDefaultAccountId(route.group, accounts, defaultAccounts);
   let modelText: string | null = null;
   if (route.model) {
-    if (route.backend === 'claude') {
+    if (mainModelPolicy(route.backend).mode === 'account') {
       const accData = defaultAccountId ? claudeModels?.[defaultAccountId] : undefined;
       modelText = claudeModelDisplayName(menuModelLabel(route.model, accData ? accData.list : fallbackModelList, accData ? accData.map : fallbackModelMap));
     } else {
@@ -524,7 +525,7 @@ export function switchRouteGroupMain(
   if (!prev || prev.backend !== nextBackend || !prev.model) {
     return { backend: nextBackend, group: nextGroup, model: null, effort: null };
   }
-  if (nextBackend === 'claude') {
+  if (mainModelPolicy(nextBackend).mode === 'account') {
     const accData = defaultAccountId ? claudeModels?.[defaultAccountId] : undefined;
     if (!accData) return { backend: nextBackend, group: nextGroup, model: null, effort: null };
     const mm = menuModels(accData.list, accData.map);
@@ -545,7 +546,7 @@ export function switchRouteGroupMain(
     backend: nextBackend,
     group: nextGroup,
     model: prev.model,
-    effort: nextBackend === 'codex' ? fitCodexDelegateEffort(prev.effort, found.efforts) : fitDelegateEffort(prev.effort, found.efforts),
+    effort: delegatePolicy(nextBackend).effort === 'extended' ? fitCodexDelegateEffort(prev.effort, found.efforts) : fitDelegateEffort(prev.effort, found.efforts),
   };
 }
 
@@ -668,7 +669,7 @@ export function RouteCards({
       onSelect: (g) => {
         const target = resolveGroupDefaultAccountId(g, accounts, defaultAccounts);
         // 同后端换分组，尚未读取的目录不能证明原模型无效。
-        const sw = asRoute.backend === 'claude' && backendForGroup(g) === 'claude' && target && !claudeModels?.[target]?.list
+        const sw = mainModelPolicy(asRoute.backend).mode === 'account' && backendForGroup(g) === asRoute.backend && target && !claudeModels?.[target]?.list
           ? asRoute : switchRouteGroupMain(asRoute, g, target, claudeModels, delegateModels);
         patch(i, { group: g, model: sw.model, effort: sw.effort });
       },

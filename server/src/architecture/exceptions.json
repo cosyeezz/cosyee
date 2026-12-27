@@ -105,22 +105,17 @@
     {
       "file": "server/src/delegate/failure.ts",
       "count": 2,
-      "reason": "委派层按引擎名分派，改查后端能力表后清除"
-    },
-    {
-      "file": "server/src/delegate/mcpSync.ts",
-      "count": 5,
-      "reason": "委派层按引擎名分派，改查后端能力表后清除"
+      "reason": "CodeBuddy 和 Agy 失败协议解码，待驱动提供统一错误分类"
     },
     {
       "file": "server/src/delegate/quota.ts",
       "count": 11,
-      "reason": "委派层按引擎名分派，改查后端能力表后清除"
+      "reason": "模型池与错误协议、Agy 快照证据、Kiro 共享凭据失效和 CodeBuddy 池标签，不能按普通账号族判断"
     },
     {
       "file": "server/src/delegate/routes.ts",
-      "count": 3,
-      "reason": "委派层按引擎名分派，改查后端能力表后清除"
+      "count": 2,
+      "reason": "Agy 原生模型号与 DSH 运行环境过滤提示，只解释相应后端协议"
     },
     {
       "file": "server/src/engine/defaultInventory.ts",
@@ -273,21 +268,6 @@
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
-      "file": "server/src/scheduler/executors/agent.ts",
-      "count": 2,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/scheduler/legacySession.ts",
-      "count": 1,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/scheduler/spec.ts",
-      "count": 1,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
       "file": "server/src/server.ts",
       "count": 86,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
@@ -349,8 +329,8 @@
     },
     {
       "file": "server/src/workspaces.ts",
-      "count": 18,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+      "count": 14,
+      "reason": "旧路线迁移、草稿和账号配置分库存储及默认字段省略；图片整理准入归隔离文本批次"
     },
     {
       "file": "shared/src/lockedTools.ts",
@@ -398,24 +378,14 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/ui/context/ModelRoutePicker.tsx",
-      "count": 1,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/ui/context/cost.ts",
       "count": 5,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/ui/context/routeControls.tsx",
-      "count": 9,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/ui/context/useRouteModelSources.ts",
       "count": 7,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+      "reason": "各账号族公开行的模型缓存身份与 Kiro 别名，旧子代理快照另含 Pi 版本号"
     },
     {
       "file": "web/src/ui/evolve/ProxyMonitorPanel.tsx",
@@ -489,13 +459,8 @@
     },
     {
       "file": "web/src/ui/tasks/AgentRoutePicker.tsx",
-      "count": 6,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/tasks/TaskForm.tsx",
       "count": 1,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+      "reason": "绑定账号缺失时不能猜 Claude 订阅、API 或 Kiro，显示类型待确认"
     },
     {
       "file": "web/src/ui/vault/memo/VaultSettingsView.tsx",

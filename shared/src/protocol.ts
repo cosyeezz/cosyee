@@ -55,13 +55,20 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
 
 /** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
 export const MAIN_ENGINES = {
-  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
-  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
-  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2, model: { mode: 'extended' } },
-  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6, model: { mode: 'dynamic' } },
-  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4, model: { mode: 'declared' } },
-  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH', model: { mode: 'declared' } },
-  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', model: { mode: 'defaultOnly' } },
+  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1,
+    routing: { effort: 'standard', task: 'session', mcp: 'native', inheritParent: true }, implicitHostDefault: true, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3,
+    routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, topologyLabel: 'Agy', topologyCheckPlace: true, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
+  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2,
+    routing: { effort: 'extended', task: 'delegate', mcp: ['stdio', 'http'], inheritParent: false }, model: { mode: 'extended' } },
+  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6,
+    routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, model: { mode: 'dynamic' } },
+  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4,
+    routing: { effort: 'legacy', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, model: { mode: 'declared' } },
+  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5,
+    routing: { effort: 'legacy', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'DSH', model: { mode: 'declared' } },
+  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7,
+    routing: { effort: 'absent', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', model: { mode: 'defaultOnly' } },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
 export interface VmCliStatus {
@@ -476,6 +483,16 @@ export const DELEGATE_LABELS = {
 } as Readonly<Record<DelegateBackendId, string>>;
 export function isDelegateBackendId(v: unknown): v is DelegateBackendId {
   return typeof v === 'string' && (DELEGATE_BACKEND_IDS as readonly string[]).includes(v);
+}
+
+/** 委派持久化档位与主会话不同；真实可发档位还需核对目标账号模型。 */
+export function delegatePolicy(backend: DelegateBackendId) {
+  return MAIN_ENGINES[backend].routing;
+}
+
+/** 只有委派执行器落实只读；旧表单可能还携带已移除的后端。 */
+export function scheduledViaSession(backend: string): boolean {
+  return isDelegateBackendId(backend) && delegatePolicy(backend).task === 'session';
 }
 
 /** 委派账号类型（group 唯一决定 backend） */
