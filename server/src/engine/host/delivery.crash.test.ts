@@ -282,7 +282,7 @@ it.each([
   expect(f.received()).toEqual(['断电', '后来6']);
 });
 
-it.each(['写入前', '写入后', '写入后又排空'] as const)('结清%s用户点停止：不留失效的选择入口，队尾按序放行', async when => {
+it.each(['写入前', '写入后', '写入后又排空', '写入后又换号'] as const)('结清%s用户点停止：不留失效的选择入口，队尾按序放行', async when => {
   const { h, finish } = await checking();
   await userSend(h, 6);
   const { mailbox } = h.dual.local;
@@ -300,6 +300,9 @@ it.each(['写入前', '写入后', '写入后又排空'] as const)('结清%s用�
   finish('absent');
   await until(() => reached);
   if (when === '写入后又排空') h.manager.coordinator.setHoldForRestart(true);
+  // 换号结束不会主动唤醒核对，只能靠核对自己等到占用结束。
+  const switches = h.manager['activeAccountSwitches'];
+  if (when === '写入后又换号') switches.set(SID, { committed: false } as never);
   const stop = () => h.manager.handle({ send() {} } as never, { t: 'interrupt', sessionId: SID });
   stop();
   release();
@@ -310,10 +313,33 @@ it.each(['写入前', '写入后', '写入后又排空'] as const)('结清%s用�
     expect(f.received()).toEqual([]);
     h.manager.coordinator.cancelDrainSessions();
   }
+  if (when === '写入后又换号') {
+    expect(f.received()).toEqual([]);
+    switches.delete(SID);
+  }
   await until(() => f.received().length === 2, '队尾没有放行');
   await settled(h);
   expect(f.received()).toEqual(['断电', '后来6']);
   expect(h.stop).toBeNull();
+});
+
+it('还有另一批未决时停止：不再往下查证或重发，剩下的交用户选', async () => {
+  const { h, finish } = await checking();
+  await userSend(h, 6);
+  const { mailbox } = h.dual.local;
+  const resolve = mailbox.resolve.bind(mailbox);
+  vi.spyOn(mailbox, 'resolve').mockImplementationOnce(async (...args) => {
+    const result = await resolve(...args);
+    const next = h.store.pending(SID, true).find(q => q.messageId === M(6))!;
+    expect(h.store.receipts.reserve(SID, '另一批', [next])).toBeTruthy();
+    h.manager.handle({ send() {} } as never, { t: 'interrupt', sessionId: SID });
+    return result;
+  });
+  finish('absent');
+  await until(() => !h.manager['retrying'].has(SID) && !h.manager.coordinator.recovery.busy(SID));
+  expect(h.dual.local.evidence).toHaveBeenCalledOnce();
+  expect(h.stop?.undelivered).toBe(M(6));
+  expect(f.received()).toEqual([]);
 });
 
 it('证据查询异常不丢失选择入口', async () => {
