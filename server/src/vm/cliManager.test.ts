@@ -61,6 +61,12 @@ it('后台读取不下载也不等在途更新，冷却期内仍可用旧版读�
   expect((await opening).root).toBe(old);
   expect((await f.manager.open('claude', net, false)).root).toBe(old);
   expect(f.installs).toHaveLength(1);
+  // 冷却期内用户又点了安装：读取仍不等
+  const manual = f.manager.start('claude');
+  await vi.waitFor(() => expect(f.installs).toHaveLength(2));
+  await expect(f.manager.open('claude', net, false)).rejects.toMatchObject({ code: 'vm_not_running' });
+  await f.manager.cancel('claude');
+  await manual;
 });
 it('从未安装时后台读取不等在途安装', async () => {
   const f = fixture();
