@@ -541,7 +541,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     }
   });
 
-  it('探测缓存 TTL（成功 30min、失败 60s、额度 90s）与 noteRateLimits', async () => {
+  it('探测缓存 TTL（成功 30min、失败 60s、完整额度 60s）与 noteRateLimits', async () => {
     let accountCalls = 0;
     let limitCalls = 0;
     const { acc, baseHome, advance } = setup({
@@ -568,14 +568,14 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(accountCalls).toBe(1);
     expect(limitCalls).toBe(1);
 
-    // 超过 90 秒：只刷额度，不重查 account/read
+    // 超过 60 秒：只刷额度，不重查 account/read
     advance(70_000);
     acc.list();
     await acc.waitForProbes();
     expect(accountCalls).toBe(1);
     expect(limitCalls).toBe(2);
 
-    // 同刻首个观测保留，下一次较新的推送同时更新数据库和缓存。
+    // 同刻首个观测保留，列表直接读下一次较新的推送。
     acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 60 } } });
     expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(12);
     advance(1);
@@ -633,7 +633,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     acc.list();
     await acc.waitForProbes();
     expect(limitCalls).toBe(1);
-    advance(85_000);
+    advance(55_000);
     acc.noteRateLimits('default', limits(30));
     acc.list();
     await acc.waitForProbes();
@@ -1360,8 +1360,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       const same = acc.captureAccount(key.id);
       expect(same()).toBe(true);
       const entry = acc.list({ probe: false }).list.find(r => r.id === key.id);
-      if (cached) expect(entry?.quota?.groups[0]?.primary?.usedPercent).toBe(25);
-      else expect(entry?.quota).toBeNull();
+      // 换回原身份后，只要库中仍有同身份观测，重启后也应可见。
+      expect(entry?.quota?.groups[0]?.primary?.usedPercent).toBe(25);
       advance(10);
       acc.noteRateLimits(key.id, update, 1);
       expect(record).toHaveBeenCalledTimes(1);
@@ -1491,7 +1491,9 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(stopped.resetProbe).toMatchObject({ enabled: false, state: 'idle' });
       resume();
       await vi.waitFor(() => expect(purge.accountUseCount(db, key)).toBe(0));
-      expect(db.get(key)?.observation).toEqual(stopped);
+      // 关闭计划不撤销已发出的共享查询；失败只记入额度，不能重启计划。
+      expect(db.get(key)?.observation?.resetProbe).toEqual(stopped.resetProbe);
+      expect(db.get(key)?.observation?.quota.status).toBe('failed');
       expect(setTimer).not.toHaveBeenCalled();
       expect(runTest).not.toHaveBeenCalled();
     } finally { resume(); acc.dispose(); }
@@ -1563,6 +1565,37 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(runTest).toHaveBeenCalledTimes(1);
       expect(setTimer).not.toHaveBeenCalled();
     } finally { resume(); acc.dispose(); }
+  });
+
+  it('重置评估与手动测试后补采走同一入口；外部额度更新直接反映在列表', async () => {
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    const readRateLimits = vi.fn(async () => limits(30));
+    const { acc, store, baseHome, advance } = setup({ readRateLimits, setTimer: vi.fn(),
+      runTest: async () => ({ ok: true, model: 'test', ms: 1 }) });
+    const key = { family: 'codex', id: 'default' } as const;
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    const calls: boolean[] = [];
+    acc.bindQuotaRunner((id, generation, manual, run) => {
+      expect(id).toBe(key.id);
+      expect(generation).toBe(store.accountDb.get(key)!.generation);
+      calls.push(manual);
+      return run(new AbortController().signal);
+    });
+    try {
+      acc.setResetProbe(key.id, true);
+      await acc.waitForProbes();
+      acc.setResetProbe(key.id, false);
+      advance(10);
+      expect((await acc.testAccount(key.id)).ok).toBe(true);
+      expect(calls).toEqual([false, true]);
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+      const row = store.accountDb.get(key)!;
+      const at = row.observation!.quota.checkedAt! + 1;
+      store.accountDb.write([{ op: 'observe', key, generation: row.generation,
+        value: { at, quota: parseCodexRateLimits(limits(77), at) } }]);
+      expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(77);
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+    } finally { acc.dispose(); }
   });
 
   it('Codex 重置检测回读额度时本地换号，不提交迟到窗口', async () => {

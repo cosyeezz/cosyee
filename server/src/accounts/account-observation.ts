@@ -46,6 +46,11 @@ export interface AccountObservation extends Profile {
 }
 
 export const OBSERVATION_TTL_MS = 15 * 60_000;
+export const QUOTA_RETRY_MS = 30_000;
+
+export function freshFullQuota(at: number | null | undefined, now: number): boolean {
+  return at != null && now >= at && now - at < 60_000;
+}
 
 function initial(family: AccountFamily): AccountObservation {
   const empty = { status: 'unknown', value: null, checkedAt: null, fetchedAt: null } as const;

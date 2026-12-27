@@ -115,20 +115,20 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(guestReads()).toBe(1);
     acc.setResetProbe(key.id, false);
     expect((await acc.testAccount(key.id)).ok).toBe(true);
-    expect(guestReads()).toBe(2); // 用户主动测试成功后顺带刷新一次额度
+    expect(guestReads()).toBe(1); // 测试允许申请开机，但客体仍停机时补采不发 RPC。
     // 界面“测试连接”对订阅账号走手动探测，停机时也由用户这一下申请启动。
     expect(acc.runResetProbe(key.id).state).toBe('sending');
     await waitFor(() => runTest.mock.calls.length === 2);
     for (const [o] of runTest.mock.calls) expect(o).toMatchObject({ startVm: true });
     acc.setResetProbe(key.id, false);
     await new Promise(resolve => setImmediate(resolve));
-    expect(guestReads()).toBe(2);
+    expect(guestReads()).toBe(1);
     expect(resolveCodex).not.toHaveBeenCalled();
     // 开机后列表照常触发过期账号的后台采集，本机没装命令行也一样。
     running = true;
     skew += 2 * 3600_000;
     acc.list();
-    await waitFor(() => guestReads() === 3);
+    await waitFor(() => guestReads() === 2);
     await acc.switchTo('host0001');
     expect(acc.activeId()).toBe(installed ? 'host0001' : key.id);
     await acc.remove('host0001');
