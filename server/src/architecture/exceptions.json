@@ -844,8 +844,24 @@
       "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
     },
     {
+      "file": "server/src/session/coordinator/drainPolicy.ts",
+      "reason": "等块 3 接入协调器"
+    },
+    {
       "file": "server/src/session/coordinator/handoffStore.ts",
       "reason": "等块 4 交接搬迁接入"
+    },
+    {
+      "file": "server/src/session/coordinator/phase.ts",
+      "reason": "等块 3 接入协调器"
+    },
+    {
+      "file": "server/src/session/coordinator/recoveryPolicy.ts",
+      "reason": "等块 3 接入协调器"
+    },
+    {
+      "file": "server/src/session/coordinator/retryPolicy.ts",
+      "reason": "等块 3 接入协调器"
     },
     {
       "file": "server/src/session/types.ts",
