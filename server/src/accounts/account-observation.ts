@@ -28,6 +28,7 @@ export interface ObservationSample extends Profile {
   quotaFailed?: boolean;
   /** 事件或推送只带部分窗口，不推进完整采集时间。 */
   partialQuota?: boolean;
+  walletCredential?: string | null;
   creditsFailed?: boolean;
   lastTest?: LastTest;
   resetProbe?: Probe;
@@ -36,6 +37,9 @@ export interface ObservationSample extends Profile {
 export interface AccountObservation extends Profile {
   login: AccountLoginState;
   quota: AccountRow['quota'];
+  // 仅供管理器核验，不放入对外的 quota。
+  walletCredential?: string;
+  fullFailureAt?: number;
   credits?: AccountQuota<CodeBuddyCredits>;
   authMode?: AuthMode;
   lastTest?: LastTest;
@@ -316,6 +320,8 @@ function copy(old: AccountObservation): AccountObservation {
       if (old.authMode !== undefined) next.authMode = old.authMode;
     } else if (old[key] !== undefined) next[key] = old[key];
   }
+  if (old.walletCredential) next.walletCredential = old.walletCredential;
+  if (old.fullFailureAt !== undefined) next.fullFailureAt = old.fullFailureAt;
   if (old.profileAt) next.profileAt = old.profileAt;
   if (old.credits) next.credits = old.credits;
   if (old.lastTest) next.lastTest = old.lastTest;
@@ -371,6 +377,15 @@ export function mergeObservation(
       sample.quotaFailed || sample.quota == null ? undefined : quota(family, sample.quota, old.quota.value),
     ) as AccountRow['quota'];
     if (next.quota !== old.quota) {
+      if (!sample.partialQuota) {
+        if (next.quota.status === 'failed') next.fullFailureAt = at;
+        else delete next.fullFailureAt;
+      }
+      if (next.quota.status === 'ok' && 'wallets' in next.quota.value) {
+        if (typeof sample.walletCredential === 'string' && /^[a-f0-9]{64}$/.test(sample.walletCredential))
+          next.walletCredential = sample.walletCredential;
+        else delete next.walletCredential;
+      }
       if (sample.partialQuota || next.quota.status === 'failed') {
         if (old.quota.fullAt !== undefined) next.quota.fullAt = old.quota.fullAt;
       } else next.quota.fullAt = next.quota.fetchedAt;
@@ -381,7 +396,8 @@ export function mergeObservation(
       sample.creditsFailed || sample.credits == null ? undefined : credits(sample.credits),
     );
   }
-  return next.login === old.login && next.profileAt === old.profileAt && next.lastTest === old.lastTest
+  if (sample.walletCredential === null && at >= (old.quota.checkedAt ?? -1)) delete next.walletCredential;
+  return next.walletCredential === old.walletCredential && next.login === old.login && next.profileAt === old.profileAt && next.lastTest === old.lastTest
     && next.resetProbe === old.resetProbe && next.quota === old.quota && next.credits === old.credits ? old : next;
 }
 

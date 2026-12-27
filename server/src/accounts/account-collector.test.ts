@@ -44,6 +44,42 @@ describe('AccountCollector', () => {
     vi.useRealTimers();
   });
 
+  it('订阅等待各自取消，最后一人离开才中止请求，不记失败', async () => {
+    collector.start([a]);
+    const pending = deferred();
+    const run = vi.fn((_signal: AbortSignal) => pending.promise);
+    const first = new AbortController(), second = new AbortController();
+    const one = collector.subscriptionProbe(a.id, 1, run, first.signal);
+    const two = collector.subscriptionProbe(a.id, 1, run, second.signal);
+    expect(run).toHaveBeenCalledOnce();
+    first.abort();
+    await expect(one).rejects.toMatchObject({ name: 'AbortError' });
+    expect(run.mock.calls[0][0].aborted).toBe(false);
+    second.abort();
+    await expect(two).rejects.toMatchObject({ name: 'AbortError' });
+    expect(run.mock.calls[0][0].aborted).toBe(true);
+    pending.resolve(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onFailure).not.toHaveBeenCalled();
+  });
+
+  it('订阅回读排在在途周期之后，与手动共用一次完整采集', async () => {
+    const periodic = deferred();
+    refresh.mockReturnValueOnce(periodic.promise);
+    collector.start([a]);
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(refresh).toHaveBeenCalledOnce();
+    const full = vi.fn(async () => true);
+    const read = collector.subscriptionProbe(a.id, 1, full);
+    const manual = collector.refresh(a);
+    expect(full).not.toHaveBeenCalled();
+    periodic.resolve(false);
+    expect(await Promise.all([read, manual])).toEqual([true, true]);
+    expect(full).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
   it('提前部署，按账号错峰，重复通知和采集提交都不重排', async () => {
     const register = vi.spyOn(scheduler, 'upsertKeyed');
     collector.start([a, b, a]);

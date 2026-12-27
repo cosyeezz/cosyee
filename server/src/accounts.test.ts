@@ -201,7 +201,7 @@ class FakeProc extends EventEmitter {
 }
 
 type UsageReader = (dir?: string | null, signal?: AbortSignal) => Promise<UsageInfo | null>;
-function makeAccounts(opts: { running?: number | Record<string, number>; extraDeps?: Partial<AccountsDeps> & { fetchUsage?: UsageReader } } = {}) {
+function makeAccounts(opts: { unbound?: boolean; running?: number | Record<string, number>; extraDeps?: Partial<AccountsDeps> & { fetchUsage?: UsageReader } } = {}) {
   const { fetchUsage, ...deps } = opts.extraDeps ?? {};
   const store = openStore(path.join(tmp, 'state.json'));
   store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
@@ -244,7 +244,7 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
   instances.push(accounts);
   setClaudeApiResolver((id, dir) => accounts.resolveApi(id, dir));
   accounts.init();
-  accounts.bindQuotaRunner(async (id, generation, signal) => {
+  if (!opts.unbound) accounts.bindQuotaRunner(async (id, generation, signal) => {
     const key = { family: 'claude', id } as const;
     const row = store.accountDb.get(key);
     if (!fetchUsage || !row || row.generation !== generation) return false;
@@ -369,6 +369,53 @@ function sessionWindow(at: number): UsageInfo {
 }
 
 describe('Accounts', () => {
+  it.each(['停用', '换代', '关闭开关', '关停'])('绑定前开启后%s，不恢复旧计划', async mode => {
+    const a = makeAccounts({ unbound: true, extraDeps: { setTimer: vi.fn() } });
+    const { id } = await addAccount(a, 'probe', 'Probe');
+    a.accounts.setResetProbe(id, true);
+    if (mode === '停用') a.store.setAccountDisabled('claude', id, true);
+    if (mode === '换代') a.store.accountDb.write([{ op: 'invalidate', key: { family: 'claude', id } }]);
+    if (mode === '关闭开关') a.accounts.setResetProbe(id, false);
+    if (mode === '关停') a.accounts.dispose();
+    const runner = vi.fn(async () => false);
+    a.accounts.bindQuotaRunner(runner);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(runner).not.toHaveBeenCalled();
+  });
+
+  it('绑定前开启只登记，绑定后恢复一次', async () => {
+    const runTest = vi.fn(async () => ({ ok: true, model: 'test', ms: 1 }));
+    const a = makeAccounts({ unbound: true, extraDeps: { runTest, setTimer: vi.fn() } });
+    const { id } = await addAccount(a, 'probe', 'Probe');
+    a.accounts.setResetProbe(id, true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(runTest).not.toHaveBeenCalled();
+    const usage = vi.fn(async () => sessionWindow(Date.now()));
+    const { close } = subscriptionService(a, usage);
+    try { await vi.waitFor(() => expect(usage).toHaveBeenCalledOnce()); } finally { await close(); }
+  });
+
+  it.each([true, false])('取消测试补采只退出自身等待，手动加入 %s', async joined => {
+    const a = makeAccounts({ extraDeps: { runTest: async () => ({ ok: true, model: 'test', ms: 1 }) } });
+    const { id } = await addAccount(a, 'probe', 'Probe');
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const usage = vi.fn(async () => { await gate; return sessionWindow(Date.now()); });
+    const { service, record, close } = subscriptionService(a, usage);
+    const caller = new AbortController();
+    try {
+      const test = a.accounts.testAccount(id, caller.signal).catch(e => e);
+      await vi.waitFor(() => expect(usage).toHaveBeenCalledOnce());
+      const manual = joined && service.refresh({ family: 'claude', id });
+      caller.abort();
+      expect(await test).toMatchObject({ name: 'AbortError' });
+      finish();
+      expect(await manual).toBe(joined);
+      await vi.waitFor(() => expect(accountUseCount(a.store.accountDb, { family: 'claude', id }, 'collection')).toBe(0));
+      expect(record).toHaveBeenCalledTimes(joined ? 1 : 0);
+    } finally { finish(); await close(); }
+  });
+
   it.each(['列表', '重置', '测试'])('%s先发时，列表、重置回读和测试补采共用一次完整查询', async first => {
     const runTest = vi.fn(async () => ({ ok: true, model: 'test', ms: 1 }));
     const a = makeAccounts({ extraDeps: { runTest, setTimer: vi.fn() } });

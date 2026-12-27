@@ -748,6 +748,7 @@ async function setup(over: Partial<ConstructorParameters<typeof DshAccounts>[0]>
     onChanged: changed,
     ...over,
   });
+  acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
   instances.push(acc);
   const login = loginFacade('dsh', acc, store.accountDb);
   instances.push(login.facade);
@@ -926,6 +927,41 @@ describe('DshAccounts', () => {
     plat.extra.push((u) => (u.pathname.endsWith('/auth_init') ? ok({ authorize_url: 'https://evil.test/dsh/authorize', authorize_id: 'az2' }) : undefined));
     const l2 = login.start({ method: 'account' });
     expect((await login.wait(l2, 'failed')).waiting).toBeUndefined();
+  });
+
+  it('平台钱包重启核对凭据，原凭据被明确判为另一身份也永久撤下旧余额', async () => {
+    let now = Date.now();
+    const { store, acc, plat } = await setup({ now: () => now });
+    const dir = path.join(tmp, 'wallet01');
+    fs.mkdirSync(dir);
+    const write = (token: string) => fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials(token, 'dev', PLATFORM));
+    write(TOKEN);
+    const id = 'wallet01';
+    const identityHash = computeDshIdentityHash({ authMode: 'account', userId: 'user-1' })!;
+    store.accountDb.write([{ op: 'add', family: 'dsh', account: { id, dir, label: '', createdAt: now, identityHash } }]);
+    const restart = () => {
+      const manager = new DshAccounts({ store, resolveDsh: () => 'mock', fetch: plat.fetch, now: () => ++now });
+      instances.push(manager);
+      return manager;
+    };
+    const at = now - 1;
+    store.accountDb.write([{ op: 'observe', key: { family: 'dsh', id }, generation: 1, value: {
+      at, login: { status: 'loggedIn' }, quota: { available: true, fetchedAt: at,
+        wallets: [{ currency: 'CNY', total: 10, granted: null, toppedUp: null }] },
+    } }]);
+    expect.soft(restart().quotaSnapshots()).toEqual([]);
+    expect(await acc.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
+    expect(restart().quotaSnapshots()).toHaveLength(1);
+    write('rotated');
+    const next = restart();
+    expect.soft(next.list({ probe: false }).list[0]?.quota).toBeNull();
+    expect.soft(next.quotaSnapshots()).toEqual([]);
+    plat.extra.push(url => url.pathname.endsWith('/current') ? ok({ id: 'user-1' }) : ok({ normal_wallets: [{ currency: 'CNY', balance: '4' }] }));
+    expect(await next.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
+    expect(restart().quotaSnapshots()).toHaveLength(1);
+    plat.extra[0] = url => url.pathname.endsWith('/current') ? ok({ id: 'other' }) : undefined;
+    expect(await next.refreshSnapshot(id, 1, new AbortController().signal)).toBe(false);
+    expect(restart().quotaSnapshots()).toEqual([]);
   });
 
   it('平台身份冲突拒绝整次刷新，同号轮换后仍可采集', async () => {

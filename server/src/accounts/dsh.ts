@@ -295,12 +295,10 @@ export class DshAccounts {
     return readDshCredentials(a.dir);
   }
 
-  // 仅在本进程比较请求所用凭据，随机密钥使摘要不能跨进程关联或用于账号判重。
-  private readonly evidenceKey = crypto.randomBytes(32);
-
+  // 平台钱包要在重启后复核同一份凭据；仅比较证据，不用它判重。
   private evidence(dir: string, creds = readDshCredentials(dir), meta = readDshAccountMeta(dir)): string {
     if (!creds?.authMode) return '';
-    return crypto.createHmac('sha256', this.evidenceKey)
+    return crypto.createHash('sha256')
       .update(JSON.stringify([creds.authMode, creds.authMode === 'account' ? creds.token : creds.apiKey,
         creds.deviceId, meta?.method, meta?.baseUrl])).digest('hex');
   }
@@ -310,6 +308,10 @@ export class DshAccounts {
     const st = lstat(path.join(dir, DSH_CRED_FILE));
     const config = lstat(path.join(dir, DSH_ACCOUNT_META_FILE));
     return evidence && st ? `${st.mtimeMs}:${st.size}:${config?.mtimeMs ?? 0}:${evidence}` : '';
+  }
+
+  private walletCredential(key: string): string {
+    return crypto.createHash('sha256').update(key).digest('hex');
   }
 
   /** 进程创建时捕获。短令牌变化只令旧进程失去回写资格，不改变账号身份。 */
@@ -439,11 +441,12 @@ export class DshAccounts {
     const row = this.db.get({ family: 'dsh', id: a.id });
     const cached = this.cache.get(a.id);
     const current = row?.dir === a.dir && row.removedAt === null && row.identityHash === a.identityHash;
-    const c = current && cached?.generation === row.generation && cached.credKey
-      && cached.credKey === this.credKey(a.dir, creds, meta) ? cached : undefined;
+    const digest = current && row.observation?.walletCredential;
+    const key = cached || digest ? this.credKey(a.dir, creds, meta) : '';
+    const c = current && cached?.generation === row.generation && key && cached.credKey === key ? cached : undefined;
     const loggedIn = !!creds?.authMode && c?.valid !== false;
-    // 凭据在进程内变过，须重新确认身份。重启后官方密钥可以直接核对登记摘要。
-    const matches = creds?.authMode === 'account' || (creds?.apiKey && !meta?.baseUrl && hashDshApiKey(creds.apiKey) === a.identityHash);
+    const matches = creds?.authMode === 'account' ? key && digest === this.walletCredential(key)
+      : creds?.apiKey && !meta?.baseUrl && hashDshApiKey(creds.apiKey) === a.identityHash;
     const quota = current && loggedIn && matches && (!cached || c) ? observedQuota(row) : null;
     return { creds, meta, c, loggedIn, quota };
   }
@@ -467,7 +470,7 @@ export class DshAccounts {
 
   /** 委派跑完一轮：余额标记过期；距上次轮末查询满 3 分钟才后台重读 */
   refreshAfterRun(id: string): void {
-    if (!this.supportsSnapshotRefresh(id) || this.isLoggingIn(id)) return;
+    if (!this.quotaRunner || !this.supportsSnapshotRefresh(id) || this.isLoggingIn(id)) return;
     const row = this.db.get({ family: 'dsh', id });
     if (!row?.dir || row.disabled || row.hiddenIdentity || row.removedAt !== null) return;
     this.noteRun(id);
@@ -577,7 +580,7 @@ export class DshAccounts {
 
   private scheduleRefresh(id: string, generation: number) {
     const run = (signal: AbortSignal) => this.refreshSnapshot(id, generation, signal);
-    return this.quotaRunner ? this.quotaRunner(id, generation, false, run) : run(new AbortController().signal);
+    return this.quotaRunner?.(id, generation, false, run);
   }
 
   async refreshSnapshot(id: string, generation: number, signal: AbortSignal): Promise<boolean> {
@@ -616,7 +619,15 @@ export class DshAccounts {
         || (current.observation?.quota.checkedAt ?? -1) > at) return false;
       const ok = res.kind === 'ok';
       const confirmed = ok ? apiHash ?? res.identityHash : null;
-      if (confirmed && ((row.identityHash && confirmed !== row.identityHash) || this.db.byIdentity('dsh', confirmed).some(a => a.id !== id && this.place(a.id) === row.place))) return false;
+      if (confirmed && row.identityHash && confirmed !== row.identityHash) {
+        if (current.observation?.walletCredential === this.walletCredential(credKey)) {
+          this.db.write([{ op: 'observe', key, generation, value: { at, walletCredential: null } }], revision);
+          this.cache.delete(id);
+          this.deps.onChanged?.();
+        }
+        return false;
+      }
+      if (confirmed && this.db.byIdentity('dsh', confirmed).some(a => a.id !== id && this.place(a.id) === row.place)) return false;
       if (ok && res.loggedIn && !confirmed) return false;
       // 平台未确认身份时不写新余额；已登记的客体账号仍记录失败时间。
       if (!ok && authMode === 'account' && (!vm || !row.identityHash)) return false;
@@ -628,7 +639,8 @@ export class DshAccounts {
         at, authMode, origin: baseUrl ? new URL(baseUrl).origin : undefined,
         login: ok ? { status: res.loggedIn ? 'loggedIn' as const : 'invalid' as const } : undefined,
         email: ok ? res.contact ?? undefined : undefined,
-        ...(ok && res.quota ? { quota: res.quota } : { quotaFailed: quotaCapable }),
+        ...(ok && res.quota ? { quota: res.quota,
+          walletCredential: authMode === 'account' ? this.walletCredential(credKey) : undefined } : { quotaFailed: quotaCapable }),
       };
       this.db.write([
         ...(register ? [{ op: 'patch' as const, key, patch: { identityHash: confirmed } }] : []),

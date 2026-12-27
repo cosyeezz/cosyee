@@ -23,6 +23,10 @@ import { ToolBridge } from '../engine/adapters/acp/resources.js';
 import { fault, type DriverStart, type EngineSession } from '../engine/contract.js';
 import * as localCli from '../delegate/dsh.js';
 
+function bind(acc: DshAccounts) {
+  acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
+}
+
 function fixture(baseUrl: string | null = null) {
   expect(MAIN_ENGINES.dsh.vm).toBe(true);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dsh-placement-'));
@@ -174,11 +178,13 @@ it.each(['超时', '断网', '正文中断', '网页身份断网', '网页钱包
   });
   const deps = { store, now: () => now, resolveDsh: () => null, vmRunning: () => true, vmFetch: guest };
   let acc = new DshAccounts(deps);
+  bind(acc);
   onTestFinished(() => acc.dispose());
   await acc.triggerRefresh(key.id);
   if (reason === '重启后断网') {
     acc.dispose();
     acc = new DshAccounts(deps);
+    bind(acc);
   }
   const refresh = vi.spyOn(acc, 'triggerRefresh');
   const list = () => acc.list().list[0].quota;
@@ -223,6 +229,7 @@ it.each(['停机', '停机后立即开机', '主动取消'])('虚拟机探测途
   expect(await acc.refreshSnapshot(key.id, 1, controller.signal)).toBe(false);
   expect(store.accountDb.get(key)?.observation).toEqual(before);
   running = true;
+  bind(acc);
   const refresh = vi.spyOn(acc, 'triggerRefresh');
   acc.list();
   expect(guest).toHaveBeenCalledTimes(2);
@@ -244,6 +251,9 @@ it('网页账号身份与钱包共用客体读取，宿主没有命令行或网�
     return Response.json({ code: 0, data: { biz_data: url.endsWith('/current') ? { id: 'one' } : { normal_wallets: [{ currency: 'CNY', balance: '12' }] } } });
   } });
   onTestFinished(() => acc.dispose());
+  await acc.triggerRefresh(key.id);
+  expect(calls).toEqual([]);
+  bind(acc);
   await acc.triggerRefresh(key.id);
   expect(calls.sort()).toEqual(['/api/v0/users/get_user_summary', '/auth-api/v0/users/current']);
   expect(acc.quotaSnapshots()[0]?.quota.wallets[0].total).toBe(12);
@@ -386,6 +396,7 @@ it.each([[true, true], [true, false], [false, false]])('真实装配跨位置：
   await waitFor(() => guest.requests.length === 3);
   await session.close({ drain: true });
   expect(starts).toHaveLength(3);
+  bind(acc);
   await acc.triggerRefresh(key.id);
   expect(reads).toBe(1);
   expect(acc.quotaSnapshots()[0]?.quota.wallets[0].total).toBe(7);
@@ -400,6 +411,7 @@ it('自定义接口不请求官方余额', async () => {
   const fetch = vi.fn<DshFetch>();
   const acc = new DshAccounts({ store, fetch, vmRunning: () => true, vmFetch: (_, url, init) => fetch(url, init) });
   onTestFinished(() => acc.dispose());
+  bind(acc);
   await acc.triggerRefresh(key.id);
   expect(acc.accountFor(key.id)).not.toBeNull();
   writeDshAccountMeta(dir, { method: 'apiKey', baseUrl: null });

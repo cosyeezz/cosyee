@@ -229,13 +229,21 @@ function defaultSpawnLogin(execPath: string, args: string[], env: NodeJS.Process
 
 export class CodexAccounts implements CodexAccountSource {
   private quotaRunner?: import('./account-collector.js').QuotaRunner;
-  bindQuotaRunner(run: import('./account-collector.js').QuotaRunner) { this.quotaRunner = run; }
+  private readonly pendingProbes = new Map<string, number>();
+  bindQuotaRunner(run: import('./account-collector.js').QuotaRunner) {
+    if (this.disposed) return;
+    this.quotaRunner = run;
+    for (const [id, generation] of this.pendingProbes) {
+      if (this.probeGeneration(id) === generation) this.resetProbe.setEnabled(id, true);
+    }
+    this.pendingProbes.clear();
+  }
 
   private login: LoginJob | null = null;
   private switching: Promise<void> = Promise.resolve();
   private disposed = false;
   private readonly cache = new Map<string, ProbeCache>();
-  private readonly probing = new Map<string, { generation: number; promise: Promise<boolean> }>();
+  private readonly probing = new Map<string, { generation: number; quota: boolean; promise: Promise<boolean> }>();
   private readonly testing = new Map<string, SharedProbe<AccountTestResult & { quota?: CodexQuota | null }>>();
   private readonly lastTests = new Map<string, { generation: number; value: AccountLastTest }>();
   private readonly now: () => number;
@@ -387,11 +395,25 @@ export class CodexAccounts implements CodexAccountSource {
     return value;
   }
 
-  private quotaValid(id: string): boolean {
-    const q = this.available(id)?.observation?.quota;
+  private readonly rollback = new Map<string, { at: number; since: number }>();
+
+  private quotaValid(id: string, dispatch: boolean): boolean {
+    const observation = this.available(id)?.observation;
+    const failed = observation?.fullFailureAt;
+    const at = failed ?? observation?.quota.fullAt;
+    if (at == null) return false;
     const now = this.now();
-    if (q?.status === 'failed') return q.checkedAt != null && now >= q.checkedAt && now - q.checkedAt < QUOTA_RETRY_MS;
-    return freshFullQuota(q?.fullAt, now);
+    const fresh = (start: number, end: number) => failed !== undefined ? end - start < QUOTA_RETRY_MS : freshFullQuota(start, end);
+    if (now >= at) {
+      this.rollback.delete(id);
+      return fresh(at, now);
+    }
+    // 回拨时旧观测可能长期在未来，改按单调时间限流。
+    const tick = performance.now();
+    const last = this.rollback.get(id);
+    if (last?.at === at && fresh(last.since, tick)) return true;
+    if (last?.at !== at || dispatch) this.rollback.set(id, { at, since: tick });
+    return last?.at !== at;
   }
 
   /** 指定账号是否已登录（同步、不阻塞）：true / false / 'unknown'；账号不存在返回 null */
@@ -763,10 +785,11 @@ export class CodexAccounts implements CodexAccountSource {
     const row = target ?? this.available(acc.id);
     if (!row || signal?.aborted) return Promise.resolve(false);
     const existing = this.probing.get(acc.id);
-    if ((!this.quotaRunner || !quota) && existing?.generation === row.generation) return existing.promise;
+    if (!signal && !this.quotaRunner) return Promise.resolve(false);
+    if (existing?.generation === row.generation && (!quota || (target && existing.quota))) return existing.promise;
     const hit = this.cached(acc.id);
     const needAccount = force || !hit || !this.cacheValid(hit);
-    const needQuota = quota && (force || ((!hit || (hit.loggedIn && hit.authMode !== 'apiKey')) && !this.quotaValid(acc.id)));
+    const needQuota = quota && (force || ((!hit || (hit.loggedIn && hit.authMode !== 'apiKey')) && !this.quotaValid(acc.id, !!signal)));
     if (!needAccount && !needQuota) return Promise.resolve(false);
     if (this.quotaRunner && needQuota && !signal) {
       return this.quotaRunner(acc.id, row.generation, force, lifetime =>
@@ -782,7 +805,7 @@ export class CodexAccounts implements CodexAccountSource {
         use.release();
         if (this.probing.get(acc.id)?.promise === p) this.probing.delete(acc.id);
       });
-    this.probing.set(acc.id, { generation: row.generation, promise: p });
+    this.probing.set(acc.id, { generation: row.generation, quota: needQuota, promise: p });
     return p;
   }
 
@@ -1111,6 +1134,8 @@ export class CodexAccounts implements CodexAccountSource {
     this.cache.delete(id);
     this.probing.delete(id);
     this.resetProbe.remove(id);
+    this.pendingProbes.delete(id);
+    this.rollback.delete(id);
     this.lastTests.delete(id);
   }
 
@@ -1653,9 +1678,8 @@ export class CodexAccounts implements CodexAccountSource {
     if (!current()) return null;
     const { generation } = target;
     const before = this.available(id, generation)?.observation?.quota.fullAt ?? -1;
-    const run = (signal: AbortSignal) => current() && !caller?.aborted
-      ? this.refreshSnapshot(id, generation, caller ? AbortSignal.any([signal, caller]) : signal) : Promise.resolve(false);
-    const ok = this.quotaRunner ? await this.quotaRunner(id, generation, manual, run) : await run(new AbortController().signal);
+    const run = (signal: AbortSignal) => current() ? this.refreshSnapshot(id, generation, signal) : Promise.resolve(false);
+    const ok = await this.quotaRunner?.(id, generation, manual, run, caller);
     if (!ok || !current() || this.vmStopped(id)) return null;
     const saved = this.available(id, generation)?.observation?.quota;
     return saved?.status === 'ok' && (saved.fullAt ?? -1) > before ? this.observedQuota(id) : null;
@@ -1850,6 +1874,11 @@ export class CodexAccounts implements CodexAccountSource {
       if (readResetProbeEnabled(dir) !== enabled) writeResetProbeEnabled(dir, enabled);
     } catch { throw new HttpError(500, '无法保存重置探测开关'); }
     if (this.probeGeneration(id) !== generation) throw new HttpError(409, '该账号暂不可用');
+    if (enabled && !this.quotaRunner) {
+      this.pendingProbes.set(id, generation);
+      return this.listReceipt();
+    }
+    this.pendingProbes.delete(id);
     if (status.enabled !== enabled || (enabled && status.state === 'idle')) {
       this.resetProbe.setEnabled(id, enabled);
     } else {
@@ -1866,6 +1895,8 @@ export class CodexAccounts implements CodexAccountSource {
 
   dispose(): void {
     this.disposed = true;
+    this.pendingProbes.clear();
+    this.rollback.clear();
     this.resetProbe.dispose();
     this.probeOwners.clear();
     if (this.login) {

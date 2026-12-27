@@ -608,7 +608,13 @@ export class Accounts {
     return !row || row.api || this.noHost(row.dir) || this.quotaAvailable?.() === false ? undefined : row;
   }
 
+  private enableProbe(id: string, generation: number): void {
+    if (this.quotaRunner) this.resetProbe.setEnabled(id, true);
+    else this.pendingProbes.set(id, generation);
+  }
+
   bindQuotaRunner(run: ClaudeQuotaRunner, available?: () => boolean): void {
+    if (this.disposed) return;
     this.quotaRunner = run;
     this.quotaAvailable = available;
     // init 早于账号服务装配，不能把队列尚未就绪误判为窗口缺失并发出测试。
@@ -1103,8 +1109,7 @@ export class Accounts {
           }
           const generation = row.generation + (hash && !row.identityHash ? 1 : 0);
           if (this.probeAccount(id)?.generation === generation) {
-            if (this.quotaRunner) this.resetProbe.setEnabled(id, true);
-            else this.pendingProbes.set(id, generation);
+            this.enableProbe(id, generation);
           }
         } else if (enabled || row.observation?.resetProbe) {
           const change = this.probeChange(id, row.generation, row.observation,
@@ -2400,7 +2405,10 @@ export class Accounts {
     // 重新登录：凭据变了，该账号的信息与额度要重取；下次启动子代理时会同步新凭据
     if (job.target) {
       this.clearStatus(id);
-      if (!this.isolated(job.dir) && !this.deps.store.isAccountDisabled('claude', id) && readResetProbeEnabled(job.dir)) this.resetProbe.setEnabled(id, true);
+      if (!this.isolated(job.dir) && readResetProbeEnabled(job.dir)) {
+        const row = this.probeAccount(id);
+        if (row) this.enableProbe(id, row.generation);
+      }
       if (this.subagentClaudeError && job.target === this.subagentClaudeId()) this.subagentClaudeError = null;
       this.notifyChange({ reset: job.target });
     }
@@ -2564,7 +2572,8 @@ export class Accounts {
     catch { throw new HttpError(500, '无法保存重置探测开关'); }
     if (this.probeAccount(id)?.generation !== generation) throw new HttpError(409, '账号状态已变化');
     this.pendingProbes.delete(id);
-    if (status.enabled !== enabled || (enabled && status.state === 'idle')) this.resetProbe.setEnabled(id, enabled);
+    if (enabled && (!status.enabled || status.state === 'idle')) this.enableProbe(id, generation);
+    else if (!enabled && status.enabled) this.resetProbe.setEnabled(id, false);
     else this.observeResetProbe(id, generation);
     return this.listReceipt();
   }

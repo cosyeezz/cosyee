@@ -117,10 +117,6 @@ export class AccountService implements AccountSnapshots {
       supportsRefresh: ({ family }) => family !== 'pi' || !!deps.sources.pi.observeLocalLogin,
       refresh: (key, generation, signal, manual) => this.collect(key, generation, signal, manual),
     });
-    for (const family of ['agy', 'codex', 'dsh'] as const) {
-      deps.sources[family].bindQuotaRunner?.((id, generation, manual, run) =>
-        this.collector.immediate({ family, id }, generation, manual, run));
-    }
     const purge = createAccountPurge(deps.db, {
       inspect: row => this.protection(row),
       cleanupExternal: async (row, recheck) => {
@@ -132,14 +128,19 @@ export class AccountService implements AccountSnapshots {
     this.purge = async raw => { this.ready(); await purge(raw); };
     this.rebuild(true);
     this.unsubscribe = deps.db.subscribe(event => this.commit(event));
+    // 绑定时会立即恢复重置探测，先装好目标表和写库监听。
+    for (const family of ['agy', 'codex', 'dsh'] as const) {
+      deps.sources[family].bindQuotaRunner?.((id, generation, manual, run, caller) =>
+        this.collector.immediate({ family, id }, generation, manual, run, caller));
+    }
     deps.sources.claude.bindQuotaRunner?.((id, generation, caller) => {
       const row = this.current(id, generation);
       if (!row || row.api || familyHasVmDirectory('claude', row.dir) || caller?.aborted) return Promise.resolve(false);
       return this.collector.subscriptionProbe(id, generation, signal => {
         const current = this.current(id, generation);
         if (!current || current.api || familyHasVmDirectory('claude', current.dir)) return Promise.resolve(false);
-        return this.collect({ family: 'claude', id }, generation, caller ? AbortSignal.any([signal, caller]) : signal, false, true);
-      });
+        return this.collect({ family: 'claude', id }, generation, signal, false, true);
+      }, caller);
     }, () => this.available());
   }
 
