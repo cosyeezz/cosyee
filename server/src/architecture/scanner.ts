@@ -6,7 +6,9 @@ import {
   isR3ForbiddenTarget,
   isTestOrFixtureFile,
   R1_ALLOWED_COMMON,
+  R4_DEV_ENTRY,
   R4_ENGINE_NAMES,
+  R4_OWNERS,
   R5_FACTS,
   R5_SESSION_ENGINES_OWNERS,
   R5_STATE_SESSION_FIELDS,
@@ -65,6 +67,8 @@ export interface ArchitectureScanResult {
   r2: R2Hit[];
   r3: R3Hit[];
   r4: R4Hit[];
+  r4l: R4Hit[];
+  r4DevImports: string[];
   r5: R5Hit[];
   r5ShadowInterfaces: R5ShadowInterfaceHit[];
   r6: string[];
@@ -181,6 +185,8 @@ const R5_PREFILTER_WORDS = [
   'defaultSessionEnginesFile',
 ];
 const R5_PREFILTER_RE = new RegExp(`\\b(?:${[...new Set(R5_PREFILTER_WORDS)].join('|')})\\b`);
+
+const DEV_SEGMENT_RE = /(^|[/{,])dev([/},?#]|$)/i;
 
 function toRepoRel(repoRoot: string, absPath: string): string {
   return path.relative(repoRoot, absPath).replaceAll('\\', '/');
@@ -340,26 +346,85 @@ function unwrapExpr(expr: ts.Expression): ts.Expression {
   return cur;
 }
 
-function scanR4InFile(sf: ts.SourceFile, repoRel: string, out: R4Hit[]) {
-  const adapterMatch = repoRel.match(/^server\/src\/engine\/adapters\/([^/]+)\//);
-  const selfAdapter = adapterMatch ? adapterMatch[1] : null;
+/**
+ * 开发夹具引用：只看引用语句里写出的路径片段，不解析别名、不展开通配。
+ * 片段含 dev 目录就报；含跨目录通配的 glob 从 web/src 往下扫也会带上开发页，写了排除项也报，应改窄通配范围。
+ */
+export function scanDevRefs(sf: ts.SourceFile, repoRel: string): string[] {
+  if (repoRel === R4_DEV_ENTRY || repoRel.startsWith('web/src/dev/')) return [];
+  const hits: string[] = [];
+
+  function texts(n: ts.Node, out: string[] = []): string[] {
+    if (ts.isStringLiteralLike(n) || ts.isTemplateHead(n) || ts.isTemplateMiddleOrTemplateTail(n)) out.push(n.text);
+    else ts.forEachChild(n, child => { texts(child, out); });
+    return out;
+  }
+  function globCoversDev(pattern: string): boolean {
+    const wild = pattern.search(/[*?{[(]/);
+    if (wild < 0 || !pattern.includes('/', wild)) return false;
+    const head = pattern.slice(0, pattern.lastIndexOf('/', wild) + 1);
+    const dir = path.posix.join(head.startsWith('/') ? 'web' : path.posix.dirname(repoRel), head, '.');
+    return 'web/src/'.startsWith(dir === '.' ? '' : `${dir.replace(/\/$/, '')}/`);
+  }
+  function visit(n: ts.Node) {
+    let target: ts.Node | undefined;
+    let glob = false;
+    if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) target = n.moduleSpecifier;
+    else if (ts.isExternalModuleReference(n)) target = n.expression;
+    else if (ts.isImportTypeNode(n)) target = n.argument;
+    else if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'URL') target = n.arguments?.[0];
+    else if (ts.isCallExpression(n)) {
+      const callee = n.expression;
+      glob = ts.isPropertyAccessExpression(callee) && callee.name.text === 'glob' && ts.isMetaProperty(callee.expression);
+      if (glob || callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) target = n.arguments[0];
+    }
+    if (target) {
+      const used = texts(target).filter(text => !text.startsWith('!'));
+      if (used.some(text => DEV_SEGMENT_RE.test(text) || (glob && globCoversDev(text)))) {
+        hits.push(`[R4] ${repoRel}:${lineOf(sf, n)} 不得引入开发夹具 ${target.getText(sf).slice(0, 80)}`);
+      }
+    }
+    ts.forEachChild(n, visit);
+  }
+  visit(sf);
+  return hits;
+}
+
+export function scanR4InFile(sf: ts.SourceFile, repoRel: string, out: R4Hit[], lists: R4Hit[]) {
+  const selfAdapter = repoRel.match(/^server\/src\/engine\/adapters\/([^/]+)\//)?.[1];
+  const allowed: readonly string[] = R4_OWNERS[repoRel] ?? (selfAdapter ? [selfAdapter] : []);
+
+  // R4L 只看直接参与判断的纯引擎名集合，每次调用计一次，不追踪变量。
+  function checkList(call: ts.CallExpression) {
+    const method = call.expression;
+    if (!ts.isPropertyAccessExpression(method) || !call.arguments.length) return;
+    let list = unwrapExpr(method.expression);
+    if (method.name.text === 'has') {
+      if (!ts.isNewExpression(list) || !ts.isIdentifier(list.expression) ||
+        list.expression.text !== 'Set' || !list.arguments?.[0]) return;
+      list = unwrapExpr(list.arguments[0]);
+    } else if (method.name.text !== 'includes') return;
+    if (!ts.isArrayLiteralExpression(list)) return;
+    const names: string[] = [];
+    for (const element of list.elements) {
+      const lit = unwrapExpr(element);
+      if (!ts.isStringLiteralLike(lit) || !ENGINE_NAME_SET.has(lit.text)) return;
+      if (!allowed.includes(lit.text)) names.push(lit.text);
+    }
+    if (names.length) lists.push({ file: repoRel, line: lineOf(sf, call), engine: names.join(','), snippet: call.getText(sf).slice(0, 80) });
+  }
 
   function visit(n: ts.Node) {
     if (ts.isBinaryExpression(n) && isEqualityOp(n.operatorToken.kind)) {
-      const lit = ts.isStringLiteral(n.right)
-        ? n.right.text
-        : ts.isStringLiteral(n.left)
-          ? n.left.text
-          : null;
-      if (lit && ENGINE_NAME_SET.has(lit) && lit !== selfAdapter) {
-        out.push({ file: repoRel, line: lineOf(sf, n), engine: lit, snippet: n.getText(sf).slice(0, 80) });
+      const lit = [n.right, n.left].map(unwrapExpr).filter(ts.isStringLiteralLike)
+        .find(side => ENGINE_NAME_SET.has(side.text) && !allowed.includes(side.text));
+      if (lit) out.push({ file: repoRel, line: lineOf(sf, n), engine: lit.text, snippet: n.getText(sf).slice(0, 80) });
+    } else if (ts.isCaseClause(n)) {
+      const lit = unwrapExpr(n.expression);
+      if (ts.isStringLiteralLike(lit) && ENGINE_NAME_SET.has(lit.text) && !allowed.includes(lit.text)) {
+        out.push({ file: repoRel, line: lineOf(sf, n), engine: lit.text, snippet: `case '${lit.text}':` });
       }
-    } else if (ts.isCaseClause(n) && ts.isStringLiteral(n.expression)) {
-      const lit = n.expression.text;
-      if (ENGINE_NAME_SET.has(lit) && lit !== selfAdapter) {
-        out.push({ file: repoRel, line: lineOf(sf, n), engine: lit, snippet: `case '${lit}':` });
-      }
-    }
+    } else if (ts.isCallExpression(n)) checkList(n);
     ts.forEachChild(n, visit);
   }
   visit(sf);
@@ -1199,6 +1264,7 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
     f => !isTestOrFixtureFile(toRepoRel(repoRoot, f)),
   );
 
+  const r4DevImports: string[] = [];
   const sfCache = new Map<string, ts.SourceFile>();
   const refsCache = new Map<string, ParsedRef[]>();
   const getSourceAndRefs = (abs: string): { sf: ts.SourceFile; refs: ParsedRef[] } => {
@@ -1221,6 +1287,7 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
   const r2: R2Hit[] = [];
   const r3: R3Hit[] = [];
   const r4: R4Hit[] = [];
+  const r4l: R4Hit[] = [];
   const r5: R5Hit[] = [];
   const r5ShadowInterfaces: R5ShadowInterfaceHit[] = [];
 
@@ -1256,14 +1323,16 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
       }
     }
 
-    scanR4InFile(sf, repoRel, r4);
+    scanR4InFile(sf, repoRel, r4, r4l);
+    r4DevImports.push(...scanDevRefs(sf, repoRel));
     scanR5ShadowInterfacesInSourceFile(sf, repoRel, r5ShadowInterfaces);
   }
 
   for (const abs of [...webProdFiles, ...sharedProdFiles]) {
     const repoRel = toRepoRel(repoRoot, abs);
     const { sf } = getSourceAndRefs(abs);
-    scanR4InFile(sf, repoRel, r4);
+    scanR4InFile(sf, repoRel, r4, r4l);
+    r4DevImports.push(...scanDevRefs(sf, repoRel));
   }
 
   // R6: 从真实入口按值引用、类型引用和 new URL() 计算可达文件
@@ -1356,6 +1425,8 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
     r2,
     r3,
     r4,
+    r4l,
+    r4DevImports,
     r5,
     r5ShadowInterfaces,
     r6,

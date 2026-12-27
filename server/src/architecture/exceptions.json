@@ -123,36 +123,6 @@
       "reason": "委派层按引擎名分派，改查后端能力表后清除"
     },
     {
-      "file": "server/src/engine/adapters/acp/adapter.ts",
-      "count": 5,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/acp/driver.ts",
-      "count": 57,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/acp/migrate.ts",
-      "count": 8,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/acp/session.ts",
-      "count": 4,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/codex/common/host.ts",
-      "count": 1,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/codex/common/resources.ts",
-      "count": 5,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/defaultInventory.ts",
       "count": 1,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
@@ -438,26 +408,6 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/dev/accountSnapshotMock.ts",
-      "count": 27,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/dev/ledger-summary-mock.ts",
-      "count": 1,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/dev/ledger.tsx",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/dev/shell.tsx",
-      "count": 4,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/ui/context/ModelRoutePicker.tsx",
       "count": 1,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
@@ -596,6 +546,18 @@
       "file": "web/src/ui/vault/memo/VaultSettingsView.tsx",
       "count": 1,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+    }
+  ],
+  "R4L": [
+    {
+      "file": "server/src/accounts/account-observation.ts",
+      "count": 1,
+      "reason": "按账号族筛选重置探测，待收口到账号观测通道"
+    },
+    {
+      "file": "server/src/engine/tools/session.ts",
+      "count": 1,
+      "reason": "会话工具按引擎名单校验入口，待改查能力声明"
     }
   ],
   "R5": [
