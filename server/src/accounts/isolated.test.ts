@@ -707,7 +707,11 @@ describe('独立账号目录（isolated）', () => {
       expect(row?.observation?.quota.status).not.toBe('failed');
     });
 
-    it.each([[true, 3], [false, 2]])('停机读不到登录不算失败：虚拟机账号=%s 时，后台采集 12 分钟内跑 %i 次', async (guest, times) => {
+    it.each([
+      [true, 3, { login: { status: 'loggedIn' } }], [false, 2, { login: { status: 'loggedIn' } }],
+      [true, 3, { login: { status: 'loggedOut' } }], [false, 2, { login: { status: 'loggedOut' } }],
+      [true, 3, { login: { status: 'loggedIn' }, authMode: 'apiKey' }],
+    ] as const)('停机读不到登录不算失败：虚拟机账号=%s 时，后台采集 12 分钟内跑 %i 次（%j）', async (guest, times, sample) => {
       const store = new StateStore(path.join(tmp, 'cosyee', 'state.json'));
       cleanup.push(() => store.closeAccounts());
       await store.load();
@@ -717,7 +721,7 @@ describe('独立账号目录（isolated）', () => {
       const key = { family: 'codex', id: 'guest001' } as const;
       const dir = guest ? path.join(vmAccountRoot('codex'), key.id) : path.join(tmp, key.id);
       db.write([{ op: 'add', family: 'codex', place: guest ? 'vm' : 'host', account: { id: key.id, dir, label: 'cx', createdAt: 1 } }]);
-      db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: { at: Date.now(), login: { status: 'loggedIn' } } }]);
+      db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: { at: Date.now(), ...sample } }]);
       const other = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
       // 停机时适配器不读登录、不写观测。
       const codex = { ...other, supportsSnapshotRefresh: () => true, refreshSnapshot: vi.fn(async () => false), observeLocalLogin: vi.fn(async (_id: string) => {}) };

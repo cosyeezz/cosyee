@@ -1907,6 +1907,12 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(acc.list().list.map((x) => x.id)).toEqual(['bbbb2222']);
     writeChatgptAuth(baseHome, 'newlocal@example.com', 'ws-new', 'plus');
     expect(acc.list().list.map((x) => x.id)).toEqual(['default', 'bbbb2222']);
+
+    // 没指定当前账号时默认落到本机账号；它被停用后改用下一个可用的。
+    store.state.codexAccounts.active = null;
+    expect(acc.activeId()).toBe('default');
+    store.setAccountDisabled('codex', 'default', true);
+    expect(acc.activeId()).toBe('bbbb2222');
   });
 });
 
