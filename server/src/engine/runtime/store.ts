@@ -9,7 +9,7 @@ import type {
 } from '@cosyee/shared';
 import { fault, type NativeSessionRef, type SessionParent } from '../contract.js';
 import { userFrame } from './common.js';
-import { DeliveryReceipts } from './deliveryReceipts.js';
+import { DeliveryReceipts, deliveryRows } from './deliveryReceipts.js';
 
 export interface Opening {
   cwd: string; engine: MainEngineId; machine: string; accountId: string; isNew: boolean; at: number;
@@ -592,11 +592,7 @@ export class Store {
   }
   // 仅取授权前缀。索引按 (s,rowid) 排序，不能用 IN 忽略插队或重排。
   deliveryPrefix(s: string, count: number) {
-    return this.sql(`SELECT item FROM inputs INDEXED BY pending WHERE s=? AND item IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed')
-      AND NOT EXISTS (SELECT 1 FROM delivery_unsent u WHERE u.s=inputs.s AND u.id=inputs.id
-        AND json_extract(inputs.item,'$.messageId')=u.id AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=u.s AND r.id=u.id))
-      ORDER BY rowid LIMIT ?`).all(s, count).map(row => JSON.parse(String(row.item)) as EngineQueueItem);
+    return this.sql(`SELECT item ${deliveryRows} LIMIT ?`).all(s, count).map(row => JSON.parse(String(row.item)) as EngineQueueItem);
   }
   private readonly heldQuery = `SELECT item FROM inputs INDEXED BY held_order WHERE s=? AND item IS NOT NULL
       AND CASE WHEN json_valid(item) THEN json_extract(item,'$.heldReason') IS NOT NULL

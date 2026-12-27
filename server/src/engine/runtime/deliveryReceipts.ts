@@ -67,6 +67,13 @@ export function bindingDigest(binding: string) {
   return createHash('sha256').update(binding).digest('hex');
 }
 
+// 绑定冲突时保留的原件只能主动重发；普通队首与中断整批必须使用同一筛选条件。
+export const deliveryRows = `FROM inputs INDEXED BY pending WHERE s=? AND item IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed')
+  AND NOT EXISTS (SELECT 1 FROM delivery_unsent u WHERE u.s=inputs.s AND u.id=inputs.id
+    AND json_extract(inputs.item,'$.messageId')=u.id AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=u.s AND r.id=u.id))
+  ORDER BY inputs.rowid`;
+
 function pending(item: EngineQueueItem) {
   return item && valid(item.messageId) && !item.heldReason && (item.state === undefined || item.state === 'pending');
 }
@@ -259,9 +266,7 @@ export class DeliveryReceipts {
         if (origin) this.checkOrigin(sessionId, origin);
         if (origin?.kind === 'interrupted') {
           // 单项 INSERT 已核对原文，但不能发现另一连接在准备期间追加或重排了队尾。
-          const rows = this.sql(`SELECT id FROM inputs WHERE s=? AND item IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed'
-          ) ORDER BY inputs.rowid`).all(sessionId);
+          const rows = this.sql(`SELECT id ${deliveryRows}`).all(sessionId);
           if (rows.length !== ids.length - 1 || rows.some((row, i) => row.id !== ids[i + 1])) throw stale;
         }
         // 写锁内也要拦住另一连接的直发，不能绕过未决队首另领后项。

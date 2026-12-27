@@ -738,7 +738,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
     // 立即发送只看目标和它前面的条目。准备可能中断当前回合，前后两次检查范围必须一致。
     const candidates = throughMessageId ? this.store.heldItems(sessionId, throughMessageId)
-      : this.store.pending(sessionId, true, 1);
+      : this.store.deliveryPrefix(sessionId, 1);
     for (const item of candidates) {
       if (readItemHoldReasons(item).some(r => r !== 'env' && !(r === 'binding' && throughMessageId === item.messageId))) return true;
     }
@@ -1074,7 +1074,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }): void | Promise<void> {
     if (this.disposed || !this.canPump(sessionId) || (this.urgentCount.get(sessionId) ?? 0) > 0) return;
     try {
-      const head = this.store.pending(sessionId, true, 1)[0];
+      const head = this.store.deliveryPrefix(sessionId, 1)[0];
       if (
         !head ||
         this.store.receipts.hasPending(sessionId) ||
@@ -1356,7 +1356,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   private markHeadStopped(sessionId: string, error: string): void {
     if (this.disposed) return;
     try {
-      const head = this.store.pending(sessionId, true, 1)[0];
+      const head = this.store.deliveryPrefix(sessionId, 1)[0];
       if (!head || this.getItemError(sessionId, head.messageId)) return;
       this.setItemError(sessionId, head.messageId, error);
       this.onQueueChange?.(sessionId);
@@ -1381,7 +1381,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       }
       this.clearStaleEnvHold(sessionId);
 
-      const head = this.store.pending(sessionId, true, 1)[0];
+      const head = this.store.deliveryPrefix(sessionId, 1)[0];
       if (!head) return;
 
       // 队首仍被暂扣时严禁越过投递后续消息
@@ -1394,7 +1394,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         continue;
       }
       if (outcome === 'changed') {
-        const nextHead = this.store.pending(sessionId, true, 1)[0];
+        const nextHead = this.store.deliveryPrefix(sessionId, 1)[0];
         if (!nextHead || nextHead.messageId !== head.messageId || !sameItem(nextHead, head)) {
           noProgressRetries = 0;
           continue;
@@ -1406,7 +1406,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         // 队首是 later（queue）且会话正忙时，按顺序找后面第一条未暂扣的 next（steer）试一次；
         // 遇暂扣项停止，遵循 session.ts 不得越过暂扣项插话的规则。
         if (head.mode !== 'steer') {
-          const steerCandidate = this.findFirstSteerCandidate(this.store.pending(sessionId, true), 1);
+          const steerCandidate = this.findFirstSteerCandidate(this.store.deliveryPrefix(sessionId, -1), 1);
           if (steerCandidate) {
             const steerOutcome = await this.deliverItem(sessionId, steerCandidate, false);
             if (!current()) return;
@@ -1415,7 +1415,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
               continue;
             }
             if (steerOutcome === 'changed') {
-              const after = this.store.pending(sessionId, true);
+              const after = this.store.deliveryPrefix(sessionId, -1);
               const afterHead = after[0];
               const afterCandidate = after.find((e) => e.messageId === steerCandidate.messageId);
               const progressed =
@@ -1433,7 +1433,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
               continue;
             }
             if (steerOutcome === 'skipped') {
-              const stillSame = this.store.pending(sessionId, true).find((e) => e.messageId === steerCandidate.messageId);
+              const stillSame = this.store.deliveryPrefix(sessionId, -1).find((e) => e.messageId === steerCandidate.messageId);
               if (stillSame && sameItem(stillSame, steerCandidate)) {
                 const reason = '消息无法预留投递（可能因会话绑定已变更），已暂停投递';
                 this.setItemError(sessionId, steerCandidate.messageId, reason);
@@ -1450,7 +1450,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       }
       if (outcome === 'skipped') {
         // 仅当队首确实发生变化（如并发撤回）才继续；否则停止本轮并通知上层，避免微任务死循环
-        const nextHead = this.store.pending(sessionId, true, 1)[0];
+        const nextHead = this.store.deliveryPrefix(sessionId, 1)[0];
         if (nextHead && nextHead.messageId === head.messageId && sameItem(nextHead, head)) {
           const reason = '消息无法预留投递（可能因会话绑定已变更），已暂停投递';
           this.setItemError(sessionId, head.messageId, reason);
@@ -1525,7 +1525,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.clearStaleEnvHold(sessionId);
 
     const promptHead = !urgent && prepared.reservation.kind === 'prompt';
-    const current = promptHead ? this.store.pending(sessionId, true, 1)[0]
+    const current = promptHead ? this.store.deliveryPrefix(sessionId, 1)[0]
       : this.store.inputState(sessionId, item.messageId).item;
     if (!current || !sameItem(current, item)) {
       return 'changed';
@@ -1551,7 +1551,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const checkQueue = () => {
       if (this.generations.get(sessionId) !== token) return false;
       if (!promptHead) return !this.hasBlockingHold(sessionId, item.messageId);
-      const head = this.store.pending(sessionId, true, 1)[0];
+      const head = this.store.deliveryPrefix(sessionId, 1)[0];
       return !!head && sameItem(head, item);
     };
     let claim: DeliveryClaim | false;

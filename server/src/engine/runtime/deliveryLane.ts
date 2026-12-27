@@ -105,7 +105,7 @@ export abstract class DeliveryLane {
     try {
       if (!options.ready() || !available() || this.store.receipts.hasPending(sessionId)) return;
       // 只授权准备开始时的完整批次；预留写锁内再核对顺序及原文。
-      const batch = options.origin.kind === 'interrupted' ? this.store.pending(sessionId, true) : [];
+      const batch = options.origin.kind === 'interrupted' ? this.store.deliveryPrefix(sessionId, -1) : [];
       const prepared = await options.prepare();
       if (this.systemHeads.get(sessionId) !== token || prepared === undefined || !available() || !options.ready(prepared) || !available()
           || this.systemHeads.get(sessionId) !== token) return;

@@ -320,7 +320,8 @@ it('重开只退旧订阅，不移除会话，不干扰同账号其他 ID 或同
     await sibling.send(msg('sibling'));
     expect(peer.f.requests).toHaveLength(0);
     await away.send(msg('away'));
-    await nextTurn();
+    // 排在冷队首后面只等受理，驱动启动可能跨多个事件循环。等队列清空再核对全部请求。
+    await vi.waitFor(() => expect(remote.state().queue).toEqual([]));
     expect(h.f.requests).toMatchObject([{ messages: [msg('sibling')] }]);
     expect(peer.f.requests).toHaveLength(2);
     expect(peer.f.requests[0]!.messages).toHaveLength(1);
