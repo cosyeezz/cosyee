@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
 import { scheduler } from './scheduler/index.js';
-import { encodeCwd, isSessionUuid } from './paths.js';
+import { encodeCwd, isSessionUuid } from './engine/shared/pathIds.js';
 import { AUTO_PIN_IDLE_MS, Pins } from './pins.js';
 import { revealCommand, revealFolder } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';

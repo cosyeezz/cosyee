@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, getEventListeners } from 'node:events';
@@ -237,7 +238,7 @@ function harness(cwd: string) {
     const events: EngineEvent[] = [];
     const first = children.length;
     let targetStarts = 0;
-    const adapter = createClaudeAdapter({
+    const adapter = createClaudeAdapter({ ...fileAccountSites(),
       machine: account.machine, baseHome, version: async () => '2.1.351',
       accounts: {
         listAsync: async () => ({ list: [{ id: 'a', label: 'A', name: null, plan: null,

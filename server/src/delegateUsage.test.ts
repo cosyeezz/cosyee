@@ -11,7 +11,7 @@ import { DelegateRecorder } from './delegate/recordFixture.js';
 import { AgyUsageAdapter } from './delegate/usage/agyUsage.js';
 import { ClaudeUsageAdapter } from './delegate/usage/claudeUsage.js';
 import { CodexUsageAdapter } from './delegate/usage/codexUsage.js';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { filterHistory, type Json } from './transcript.js';

@@ -1,3 +1,4 @@
+import { fileAccountSites } from './host/claudeAccounts.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -107,7 +108,7 @@ async function setupClaude() {
     isDefault: id === 'default', active: id === 'default',
   }));
   let sessions: EngineRegistry;
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local',
     baseHome: root,
     version: async () => '2.1.351',

@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { ServerMsg } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHandler, type HttpDeps } from '../http.js';
-import { encodeCwd } from '../paths.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
 import { setSourceRepo } from '../skillAssets.js';
 import { setWorkspaceSource } from './roots.js';
 import { EvolveService, isWaitTool, skillTargetFromSummary } from './service.js';

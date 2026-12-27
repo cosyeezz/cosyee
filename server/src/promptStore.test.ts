@@ -8,7 +8,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { planHandoffMessage, type PendingPrompt, type ServerMsg, type SessionConfig } from '@cosyee/shared';
 import { Manager, STALE_PLAN_APPROVE_TEXT, formatStalePromptReply } from './claude/manager.js';
-import { PLAN_APPROVED_NOTE } from './claude/notices.js';
+import { PLAN_APPROVED_NOTE } from './engine/shared/planReply.js';
 import { PromptStore, toPendingPrompt } from './claude/promptStore.js';
 import { DotState } from './state.js';
 import { SessionStore } from './session/store.js';

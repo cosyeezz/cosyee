@@ -18,6 +18,7 @@ paths:
   - server/src/engine/adapters/kirocli/protocol.ts
   - server/src/engine/adapters/kirocli/window.ts
   - server/src/engine/adapters/dsh/profile.ts
+  - server/src/engine/shared/gatewayModels.ts
   - server/src/accounts/dsh-env.ts
   - server/src/engine/adapters/claude/session.ts
   - server/src/engine/adapters/codex/driver.ts

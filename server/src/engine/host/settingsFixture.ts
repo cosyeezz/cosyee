@@ -13,7 +13,7 @@ import type { SessionConfig, SkillMode } from '@cosyee/shared';
 import { Manager } from '../../claude/manager.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { QueueStore } from '../../claude/queueStore.js';
-import { encodeCwd } from '../../paths.js';
+import { encodeCwd } from '../shared/pathIds.js';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';

@@ -7,7 +7,7 @@ paths:
   - server/src/engine/adapters/pi/
   - server/src/engine/adapters/codex/
   - server/src/engine/host/delegateBackend.ts
-  - server/src/delegate/migrate/codex.ts
+  - server/src/engine/adapters/codex/migrate.ts
   - server/src/engine/validate.ts
   - server/src/accounts/pi.ts
   - server/src/accounts/pi-status.ts
@@ -42,7 +42,7 @@ paths:
 - Codex 默认/引擎/会话/交接配置与压缩快照白名单含 CODEX_EFFORTS 与 `'default'`；未知引擎会话配置只保留 `ALL_EFFORT_VALUES` 中的已知档位（`sanitize`、`cloneQuotaCompact`）。
 - 订阅账号经新引擎 `dual.local.codexRateLimits`（`server.ts:2087`、`engine/adapters/codex/pool.ts`）查 `account/rateLimits/read`，记录窗口并用 `parseCodexUsage` 解析；迟到或缺少账号代次时不更新当前额度。API 账号或账号缺失返回 null。
 - 普通轮和压缩轮的用量经 `engine/adapters/codex/` 与 `engine/host/usageLedger.ts` 写入新用量账本，记录账号、账号类型、会话和思考强度。
-- 交接偏好按来源账号读写 `codex:<accountId>`（`handoffPrefKey`）。换号时若有 nativeId，先复制原线程的 rollout 到目标账号，再写绑定、创建引擎并 loadSession，用原 threadId 调 `thread/resume`（`delegate/migrate/codex.ts`、`performAccountSwitch`、`engine/adapters/codex/`）。
+- 交接偏好按来源账号读写 `codex:<accountId>`（`handoffPrefKey`）。换号时若有 nativeId，先复制原线程的 rollout 到目标账号，再写绑定、创建引擎并 loadSession，用原 threadId 调 `thread/resume`（`engine/adapters/codex/migrate.ts`、`performAccountSwitch`、`engine/adapters/codex/`）。
 
 ## 踩坑
 

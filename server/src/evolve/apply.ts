@@ -35,7 +35,7 @@ import {
 } from '../delegate/mcp.js';
 import { applySchemaOverride, type ToolDef } from '../delegate/schemaOverride.js';
 import { CONFIG_BOUNDS, FACTORY_CONFIG } from '../delegate/texts.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { budgetLimits, checkBudget, countChars, countRules } from './budget.js';
 import type { IssueStore } from './issues.js';
 import { markCurated } from './memoryScan.js';

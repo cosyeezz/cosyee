@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DshAccountEntry, DshWallet } from '@cosyee/shared';
-import { createDshHost, locateDsh, type DshHostOptions } from './host.js';
+import { locateDsh } from '../../host/cliFiles.js';
+import { createDshHost, type DshHostOptions } from './host.js';
 import { createDshAdapter } from './index.js';
 
 let dir: string;
@@ -15,7 +16,7 @@ const entry = (id: string, o: Partial<DshAccountEntry> = {}): DshAccountEntry =>
 
 function setup(rows: DshAccountEntry[], o: Partial<DshHostOptions> = {}, wallets: DshWallet[] = []) {
   const list = vi.fn(() => ({ installed: true, list: rows }) as never);
-  const host = createDshHost({ machine: 'local', accounts: { list, accountFor: id => ({ id, dir }),
+  const host = createDshHost({ locate: locateDsh, machine: 'local', accounts: { list, accountFor: id => ({ id, dir }),
     quotaSnapshots: () => [{ id: 'a', label: 'a', quota: { wallets, available: true, fetchedAt: 1 } }] }, ...o });
   return { host, list };
 }

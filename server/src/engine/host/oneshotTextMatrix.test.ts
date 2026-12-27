@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,8 +13,7 @@ import { FakeCli, type FakeProcess } from '../adapters/acp/fake.js';
 import { FakeClaude } from '../adapters/claude/fake.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { agyAgentFile } from '../adapters/agy/agents.js';
-import { createAgyAdapter } from '../adapters/agy/index.js';
-import { createCodexAdapter } from '../adapters/codex/index.js';
+import { createAgyAdapter, createCodexAdapter } from './codexFamily.js';
 import { TranslateEngine } from '../../translate/engine.js';
 import { runAuxiliaryText } from '../../translate/auxiliaryText.js';
 import { createEngineRunnerFactory } from './oneshotRunner.js';
@@ -245,7 +245,7 @@ function createClaudeHarness(): Harness {
     return proc;
   };
 
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local',
     baseHome: home,
     version: async () => '2.1.351',

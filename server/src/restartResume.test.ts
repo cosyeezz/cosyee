@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { Manager, RESUME_STAGGER_MS, resumePromptText } from './claude/manager.js';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { SessionStore } from './session/store.js';
 import { QueueStore } from './claude/queueStore.js';
 import { Pins } from './pins.js';
