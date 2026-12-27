@@ -38,21 +38,23 @@ function bySegment(sources: ReturnType<typeof segmentSources>, data: UsageData) 
   const result = new Map<number, Map<string, CachePoint>>();
   const unassigned = new Map<string, CachePoint>();
   const assigned = new Set<string>();
+  const started = new Set<number>(starts.values());
   for (const { turnId, point } of data.runtime) {
     const owner = owners.get(turnId);
     if (owner === undefined) {
       if (!assigned.has(point.id)) unassigned.set(point.id, point);
       continue;
     }
-    const source = sources[owner];
-    if (source?.root !== 'runtime' || source.segment.native == null || assigned.has(point.id)) continue;
+    // 回合归属不依赖补号；原生段的库点只能证明已开始，不能替代正文计费。
+    started.add(owner);
+    if (sources[owner]!.root !== 'runtime' || assigned.has(point.id)) continue;
     assigned.add(point.id);
     unassigned.delete(point.id);
     let points = result.get(owner);
     if (!points) result.set(owner, points = new Map());
     points.set(point.id, point);
   }
-  return { runtime: result, unassigned, seen: assigned };
+  return { runtime: result, unassigned, seen: assigned, started };
 }
 
 export type UsageStatus = 'complete' | 'partial' | 'missing';
@@ -63,7 +65,7 @@ export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>
   const data = await load();
   const { aggregatePoints } = ports;
   // 先保留可计入的运行库请求，再按物理文件认领顺序去重。
-  const { runtime, unassigned, seen } = bySegment(sources, data);
+  const { runtime, unassigned, seen, started } = bySegment(sources, data);
   const main: CachePoint[][] = [];
   const readable: boolean[] = [];
   for (let i = sources.length - 1; i >= 0; i--) {
@@ -72,7 +74,7 @@ export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>
     const db = runtime.get(seq);
     const source = await locate();
     let jsonl: CachePoint[] = [];
-    let complete = source.status === 'unopened' || source.status === 'empty';
+    let complete = source.status === 'empty' || (source.status === 'unopened' && (!started.has(seq) || !!db));
     if (source.status === 'located' && !duplicate(source.key)) {
       try {
         const read = await ports.readJsonlPoints(source.file, { skipSidechain: true, skipProjection: !!db }, segment);
@@ -98,9 +100,9 @@ export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>
     readable[i] = complete;
   }
   // 旧段原生文件也可能认领迟到点，全部核对后再判断运行段是否降级。
-  const rows = sources.map(({ segment: { seq, engine }, root }, i) => {
+  const rows = sources.map(({ segment: { seq, engine, native }, root }, i) => {
     const points = main[i]!;
-    const uncertain = root === 'runtime' && unassigned.size > 0;
+    const uncertain = root === 'runtime' && unassigned.size > 0 && (native !== null || started.has(seq));
     const status: UsageStatus = readable[i] && !uncertain ? 'complete' : points.length ? 'partial' : 'missing';
     return { seq, engine, status, usage: aggregatePoints(points), ...ports.pricePoints(points, ports.prices(engine)) };
   });

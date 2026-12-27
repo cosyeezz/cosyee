@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { CachePoint, PriceTable } from '@cosyee/shared';
 import { Store } from '../engine/runtime/store.js';
+import { cachePointFromEngineUsage } from '../engine/host/oneshotRunner.js';
+import { BindingSegments, planBindingChange } from './bindingSegments.js';
 import { aggregatePoints, readJsonlPoints, Transcripts } from './transcripts.js';
 import { segmentUsage } from './segmentUsage.js';
 import { segmentSources, type Segment } from './segmentSources.js';
@@ -42,7 +44,78 @@ function fixture() {
   return { segments, ports, data, missing, run: () => segmentUsage(sources(), () => data, ports, async () => { throw new Error('不应走旧路径'); }) };
 }
 
+function stored(engine: 'pi' | 'claude') {
+  const store = new Store(':memory:');
+  const bindings = new BindingSegments(store['db']);
+  const from = { engine: 'codex', native: 'thread', place: 'host', accountId: 'a' } as const;
+  store.transaction(() => bindings.apply(planBindingChange({ sessionId: 's', from, target: { ...from, engine, native: null },
+    seq: null, nativeMode: 'new', epoch: 'e', requestId: 'r', createdAt: 1, at: 2 })));
+  const start = () => store.transaction(() => {
+    store.start('s', { turnId: 't1', messageIds: ['m'], startedAt: 2, startedBy: 'message' });
+    bindings.firstTurn('s', 1, 't1');
+  });
+  const bind = () => store.transaction(() => bindings.bindNative('s', 1, 'n1'));
+  const usage = (requestId: string, turnId = 't1') => store.usage('s', turnId, {
+    requestId, scope: 'main', model: 'gpt-5', input: 33, output: 5, cacheRead: 0, cacheWrite: 0, at: 3,
+  });
+  const { segments, ports, data, run } = fixture();
+  const files = [0, 1].map(i => join(process.env.COSYEE_HOME!, `${crypto.randomUUID()}-${i}.jsonl`));
+  function write(i: number, ids: (string | undefined)[], projected = false) {
+    writeFileSync(files[i]!, ids.map(id => JSON.stringify({ type: 'assistant', v2Line: projected ? 1 : undefined,
+      message: { id, model: 'gpt-5', usage: { input_tokens: 33, output_tokens: 5 } } })).join('\n') + '\n');
+  }
+  write(0, []);
+  write(1, []);
+  ports.readJsonlPoints.mockImplementation(async (name, opts) => result(await readJsonlPoints(files[Number(name)]!, opts)));
+  function query() {
+    segments.splice(0, segments.length, ...bindings.list(['s']));
+    data.turns = store['db'].prepare("SELECT id FROM turns WHERE s='s' ORDER BY rowid").all().map(r => String(r.id));
+    data.runtime = store['db'].prepare("SELECT t,data FROM usages WHERE s='s'").all().map(r => ({
+      turnId: String(r.t), point: cachePointFromEngineUsage(JSON.parse(String(r.data)))!,
+    }));
+    return run();
+  }
+  return { store, start, bind, usage, write, query, ports };
+}
+
 describe('段用量', () => {
+  it('Pi 已登记首轮，补号前后主用量、计价和完整状态一致，补号后投影不重计', async () => {
+    const f = stored('pi');
+    try {
+      f.start();
+      f.usage('pi:req');
+      f.write(1, ['pi:req'], true);
+      const before = await f.query();
+      expect(before.main.total).toMatchObject({ requests: 1, input: 33, output: 5 });
+      expect(before.segments[1]).toMatchObject({ status: 'complete', usage: { total: { input: 33 } } });
+      expect(before.segments[1]!.cost.input).toBeCloseTo(0.000066, 8);
+      expect(f.ports.readJsonlPoints.mock.calls.map(c => c[0])).toEqual(['0']);
+      f.bind();
+      expect(await f.query()).toEqual(before);
+    } finally { f.store.close(); }
+  });
+  it('Claude 补号前有首轮即缺失，不拿运行库补算，补号后读原生正文', async () => {
+    const f = stored('claude');
+    try {
+      f.start();
+      expect((await f.query()).segments[1]?.status).toBe('missing');
+      f.usage('db');
+      expect((await f.query()).segments[1]).toMatchObject({ status: 'missing', usage: { total: { requests: 0 } } });
+      f.write(1, ['native']);
+      f.bind();
+      expect((await f.query()).segments[1]).toMatchObject({ status: 'complete', usage: { total: { requests: 1 } } });
+    } finally { f.store.close(); }
+  });
+  it('未补号无首轮无主用量是真空段，其他段有迟到点也不降级或读文件', async () => {
+    const f = stored('pi');
+    try {
+      f.usage('late', 'removed');
+      const value = await f.query();
+      expect(value.segments[1]).toMatchObject({ status: 'complete', usage: { total: { requests: 0 } }, cost: { input: 0 } });
+      expect(value.unassigned.total.input).toBe(33);
+      expect(f.ports.readJsonlPoints.mock.calls.map(c => c[0])).toEqual(['0']);
+    } finally { f.store.close(); }
+  });
   it('无段只调旧查询', async () => {
     const { data, ports } = fixture();
     const old = {};
