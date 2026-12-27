@@ -1728,6 +1728,25 @@ for (const stage of ['取目录', '预留前']) {
   });
 }
 
+it('重试取目录出现回退且目录缺失，不用旧查询结果消耗重试次数', async () => {
+  const { h, f, start } = setup();
+  await start();
+  const retry = h.manager.coordinator.retry;
+  h.manager['cwdOf'].delete(SID);
+  h.stops.set(SID, dueStop);
+  vi.spyOn(retry['p'].sessions, 'findCwd').mockImplementationOnce(async () => {
+    h.manager['exclusiveOps'].set(SID, '回退');
+    return null;
+  });
+  try {
+    expect(await retry.now(SID)).toEqual({ ok: false, error: '会话正在回退' });
+    expect(h.stop).toEqual(dueStop);
+    expect(f.received()).toEqual([]);
+  } finally {
+    h.manager['exclusiveOps'].delete(SID);
+  }
+});
+
 it('确认缺目录期间同值重排，不由旧结果收尾', async () => {
   const { h, start } = setup();
   await start();
