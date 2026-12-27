@@ -2185,6 +2185,15 @@ async function assembleServer(
     hostBlocked: hostBlocked('pi'),
     isVmAccount: isVmAccount('pi'),
     loginBlocked: loginBlocked('pi'),
+    vmLogin: {
+      start: (id, signal, args) => dual.local.vmLogin.start('pi', id, signal, args),
+      fetch: (id, url, init) => dual.local.vmLogin.fetch('pi', id, url, init),
+      page: login => {
+        const type = 'pi';
+        if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
+        return vmLoginPage(type)(login);
+      },
+    },
     snapshotActiveId: () => {
       try { return accountsOpen() ? snapshotActiveId?.('pi') ?? null : null; }
       catch { return null; }
