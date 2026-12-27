@@ -268,6 +268,81 @@ it('自定义接口收到地址、模型范围和密钥，留空自动读取或�
   expect(s.deps.fetchModels).toHaveBeenCalledTimes(2);
 });
 
+function guestAccounts() {
+  const s = setup();
+  vi.stubEnv('COSYEE_HOME', s.tmp);
+  const root = vmAccountRoot(family);
+  expect(root).toBe(path.join(s.tmp, 'engine-isolated', 'accounts', family));
+  let running = true;
+  const active = new Set<string>();
+  const manager = new PiAccounts({ ...s.deps, vmRunning: () => running, activeStagingDirs: () => active });
+  const cleanup = teardown;
+  teardown = async () => { manager.dispose(); await cleanup(); };
+  function add(id: string, dir = path.join(root, id)) {
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'auth.json');
+    fs.writeFileSync(file, JSON.stringify({ anthropic: { type: 'api_key', key: 'synthetic' } }));
+    s.db.write([{ op: 'add', family, place: 'vm', account: {
+      id, dir, label: '', provider: 'anthropic', authType: 'apiKey', createdAt: s.db.revision + 1,
+    } }]);
+    return { id, dir, file, key: { family, id } as const };
+  }
+  return { ...s, root, manager, add, active, setRunning: (value: boolean) => { running = value; } };
+}
+
+it('登记为虚拟机的账号不能从隔离根外读取凭据或执行', async () => {
+  const r = guestAccounts();
+  const { id, file } = r.add('outside1', path.join(r.tmp, 'outside1'));
+  const reads = vi.spyOn(fs, 'readFileSync');
+  expect(r.manager.accountFor(id)).toBeNull();
+  expect(r.manager.loggedIn(id)).toBeNull();
+  expect(r.manager.list().list).toMatchObject([{ id, loggedIn: false }]);
+  await expect(r.manager.testAccount(id)).rejects.toMatchObject({ status: 409 });
+  expect(reads.mock.calls.some(([name]) => name === file)).toBe(false);
+});
+
+it.each(['开始前', '读取中'])('虚拟机在%s停机，不更新 Pi 登录观测或身份', async when => {
+  const r = guestAccounts();
+  const { id, key, dir } = r.add('observ01');
+  const generation = r.db.get(key)!.generation;
+  const revision = r.db.revision;
+  const stat = vi.spyOn(fs, 'lstatSync');
+  const pendingStat = vi.spyOn(fs.promises, 'lstat');
+  const observe = () => r.manager.observeLocalLogin(id, generation, new AbortController().signal);
+  r.setRunning(when === '读取中');
+  const pending = observe();
+  // 首次异步 lstat 发出后、恢复执行前停机。
+  r.setRunning(false);
+  await pending;
+  expect(pendingStat.mock.calls.some(([name]) => name === dir)).toBe(when === '读取中');
+  if (when === '开始前') expect(stat.mock.calls.some(([name]) => name === dir)).toBe(false);
+  expect(r.db.revision).toBe(revision);
+  r.setRunning(true);
+  await observe();
+  expect(r.db.get(key)?.observation?.login.status).toBe('loggedIn');
+});
+
+it('启动清理虚拟机根下的 Pi 遗留暂存，保留进行中和已登记的目录', () => {
+  const r = guestAccounts();
+  const stage = () => staging.allocateStagingDir({ root: r.root, family, db: r.db, mark: true });
+  const stale = stage(), live = stage(), registered = stage();
+  r.active.add(live.dir);
+  const { file } = r.add(registered.id, registered.dir);
+  r.manager.init();
+  expect(fs.existsSync(stale.dir)).toBe(false);
+  expect(hasStagingMarker(live.dir)).toBe(true);
+  expect(fs.existsSync(file)).toBe(true);
+});
+
+it('无显式默认和快照候选时，登录未知的虚拟机账号优先于已登出账号', () => {
+  const r = guestAccounts();
+  const first = r.add('logged01');
+  const second = r.add('unknown2');
+  r.db.write([{ op: 'observe', key: first.key, generation: r.db.get(first.key)!.generation,
+    value: { at: Date.now(), login: { status: 'loggedOut' } } }]);
+  expect(r.manager.activeId()).toBe(second.id);
+});
+
 function guestSetup(timeout = 5000, missing = false) {
   const s = setup();
   const cleanup = teardown;

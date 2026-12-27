@@ -348,7 +348,6 @@ export class PiAccounts implements PiAccountSource {
   public async observeLocalLogin(id: string, generation: number, signal: AbortSignal): Promise<void> {
     if (id === 'default' || !ACCOUNT_ID_RE.test(id)) return;
     const key = { family: 'pi' as const, id };
-    if (this.db.placeOf(key) === 'vm' && this.deps.vmRunning?.() === false) return;
     const at = this.now();
     const current = () => {
       if (this.disposed || signal.aborted || this.isLoggingIn(id)) return;
@@ -356,7 +355,7 @@ export class PiAccounts implements PiAccountSource {
       const row = this.db.get(key);
       if (!row?.dir || !row.provider || row.family !== key.family || row.id !== id || row.generation !== generation ||
           row.disabled || row.hiddenIdentity || row.removedAt !== null || (row.observation?.login.checkedAt ?? -1) >= at) return;
-      if (row.place === 'vm' && (!safeGuestDir(row.dir) || this.deps.vmRunning?.() === false)) return;
+      if (row.place === 'vm' && (this.deps.vmRunning?.() === false || !safeGuestDir(row.dir))) return;
       return { dir: row.dir, provider: row.provider, identityHash: row.identityHash, observation: row.observation };
     };
     const target = current();
