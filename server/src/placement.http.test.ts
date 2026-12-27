@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { runInNewContext } from 'node:vm';
+import { MAIN_ENGINES, MAIN_ENGINE_IDS } from '@cosyee/shared';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BrowserFacade } from './browser/facade.js';
 import { ChromeProcess } from './browser/chrome.js';
@@ -49,7 +50,9 @@ it('虚拟机命令行读、安装、取消只允许界面会话和已开放引�
   for (const method of ['GET', 'POST', 'DELETE']) {
     const url = '/api/vm-cli?type=claude';
     expect(await request(handler, method, url, undefined, 'agent-token')()).toMatchObject({ status: 403 });
-    expect(await request(handler, method, '/api/vm-cli?type=codex')()).toMatchObject({ status: 400 });
+    for (const type of [...MAIN_ENGINE_IDS.filter((id) => !MAIN_ENGINES[id].vm), 'nope']) {
+      expect(await request(handler, method, `/api/vm-cli?type=${type}`)()).toMatchObject({ status: 400 });
+    }
     expect(await request(handler, method, url)()).toMatchObject({ status: 200, body: { state: 'missing' } });
   }
   expect(cliManager.start).toHaveBeenCalledOnce();
