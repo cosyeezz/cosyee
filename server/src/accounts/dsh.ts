@@ -45,6 +45,7 @@ import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assert
 import { AuthFileRollbackError, lstat, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
 import { EngineFault, fault } from '../engine/contract.js';
 import type { AccountPlace } from '@cosyee/shared';
+import type { AccountRecord } from './database.js';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
 import { guestLogin, type DshVmLogin } from './dsh-vm-login.js';
 import { isolatedAccountsRoot, ownsVmDirectory } from './isolated.js';
@@ -80,6 +81,16 @@ export class DshPlatformError extends Error {
   constructor(readonly kind: 'unauthorized' | 'network' | 'protocol', message?: string) {
     super(message ?? `dsh platform: ${kind}`);
   }
+}
+
+// 请求失败后虚拟机可能已经重启；超时也会报 CANCELLED，不能据此判断停机。
+function vmStopped(error: unknown) {
+  return error instanceof EngineFault && error.code === 'vm_not_running';
+}
+
+function observedQuota(row: AccountRecord): DshQuota | null {
+  const quota = row.observation?.quota.value;
+  return row.identityHash && row.observation?.login.status === 'loggedIn' && quota && 'wallets' in quota ? quota : null;
 }
 
 export type DshFetch = (url: string, init: RequestInit) => Promise<Response>;
@@ -425,8 +436,7 @@ export class DshAccounts {
   private savedQuota(a: StoredAccount): DshQuota | null {
     if (this.place(a.id) !== 'vm' || this.cache.has(a.id) || !a.identityHash) return null;
     const row = this.db.get({ family: 'dsh', id: a.id });
-    const quota = row?.observation?.quota.value;
-    return row?.dir === a.dir && row.observation?.login.status === 'loggedIn' && quota && 'wallets' in quota ? quota : null;
+    return row?.dir === a.dir ? observedQuota(row) : null;
   }
 
   /** 余额快照（账本采集用）：只给已登录、读到过余额的账号 */
@@ -598,8 +608,8 @@ export class DshAccounts {
       const confirmed = ok ? apiHash ?? res.identityHash : null;
       if (confirmed && ((row.identityHash && confirmed !== row.identityHash) || this.db.byIdentity('dsh', confirmed).some(a => a.id !== id && this.place(a.id) === row.place))) return false;
       if (ok && res.loggedIn && !confirmed) return false;
-      // 平台未确认身份时，不把余额或新的采样时间拼给上次的账号。
-      if (!ok && authMode === 'account') return false;
+      // 平台未确认身份时不写新余额；已登记的客体账号仍记录失败时间。
+      if (!ok && authMode === 'account' && (!vm || !row.identityHash)) return false;
       const register = ok && res.loggedIn && !row.identityHash && !!confirmed;
       if (register && (this.inUse(id) || (current.observation?.lastTest?.at ?? -1) >= at
           || Object.values(current.observation?.profileAt ?? {}).some(t => t >= at))) return false;
@@ -616,18 +626,19 @@ export class DshAccounts {
       ], revision);
       const cached = this.cache.get(id);
       const prev = cached?.generation === nextGeneration && cached.credKey === credKey ? cached : undefined;
+      const oldQuota = prev?.quota ?? (vm && !cached ? observedQuota(current) : null);
       const next: StatusCache =
         res.kind === 'ok'
           ? {
               generation: nextGeneration,
               valid: res.loggedIn,
               contact: res.contact ?? prev?.contact ?? null,
-              quota: res.quota ?? prev?.quota ?? null,
+              quota: res.quota ?? oldQuota,
               at: this.now(),
-              ok: true,
+              ok: !vm || !quotaCapable || !res.loggedIn || !!res.quota,
               credKey,
             }
-          : { generation: nextGeneration, valid: prev?.valid ?? null, contact: prev?.contact ?? null, quota: prev?.quota ?? null, at: this.now(), ok: false, credKey };
+          : { generation: nextGeneration, valid: prev?.valid ?? null, contact: prev?.contact ?? null, quota: oldQuota, at: this.now(), ok: false, credKey };
       this.cache.set(id, next);
       const changed =
         !prev ||
@@ -660,7 +671,7 @@ export class DshAccounts {
       const options: RequestInit = { ...init, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
       res = vmId === undefined ? await this.fetchFn(url, options) : await this.deps.vmFetch!(vmId, url, options);
     } catch (e) {
-      if (vmId !== undefined && e instanceof EngineFault) throw e;
+      if (vmId !== undefined && vmStopped(e)) throw e;
       throw new DshPlatformError('network');
     }
     if (res.status === 401) {
@@ -675,7 +686,7 @@ export class DshAccounts {
     try {
       text = await res.text();
     } catch (e) {
-      if (vmId !== undefined && e instanceof EngineFault) throw e;
+      if (vmId !== undefined && vmStopped(e)) throw e;
       throw new DshPlatformError('network');
     }
     if (text.length > BODY_MAX) throw new DshPlatformError('protocol');
@@ -725,12 +736,12 @@ export class DshAccounts {
         const identityHash = profile?.userId ? computeDshIdentityHash({ authMode: 'account', userId: profile.userId }) : null;
         const results = [profileRes, summaryRes];
         for (const r of results) {
-          if (r.status === 'rejected' && r.reason instanceof EngineFault) throw r.reason;
+          if (r.status === 'rejected' && vmStopped(r.reason)) throw r.reason;
         }
         if (results.some(r => r.status === 'rejected' && r.reason instanceof DshPlatformError && r.reason.kind === 'unauthorized')) {
           return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash };
         }
-        if (profileRes.status === 'rejected' && summaryRes.status === 'rejected') return { kind: 'error' };
+        if (profileRes.status === 'rejected' && (vmId !== undefined || summaryRes.status === 'rejected')) return { kind: 'error' };
         const quota = summaryRes.status === 'fulfilled' ? parseAccountSummary(summaryRes.value, at) : null;
         return {
           kind: 'ok',
@@ -748,7 +759,7 @@ export class DshAccounts {
       }
       return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash: null };
     } catch (e) {
-      if (e instanceof EngineFault) throw e;
+      if (vmStopped(e)) throw e;
       if (e instanceof DshPlatformError && e.kind === 'unauthorized') {
         return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash: null };
       }

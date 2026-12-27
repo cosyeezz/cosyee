@@ -129,6 +129,83 @@ it.each(['loggedOut', 'changedDir'])('虚拟机停机时不展示不再匹配的
   expect(acc.quotaSnapshots()).toEqual([]);
 });
 
+it.each(['超时', '断网', '正文中断', '网页身份断网', '网页钱包断网', '重启后断网'])('虚拟机运行中%s：列表失败保留余额，60 秒后才重试', async reason => {
+  const { store, key, dir } = fixture();
+  const web = reason.startsWith('网页');
+  if (web) {
+    fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials('fixture', 'device'));
+    writeDshAccountMeta(dir, { method: 'account', baseUrl: null });
+    const identityHash = computeDshIdentityHash({ authMode: 'account', userId: 'one' })!;
+    store.accountDb.write([{ op: 'patch', key, patch: { identityHash } }]);
+  }
+  let now = 100_000, failed = false;
+  const guest = vi.fn(async (_id: string, url: string) => {
+    const profile = url.endsWith('/current');
+    if (failed && (!web || profile === (reason === '网页身份断网'))) {
+      if (reason === '正文中断') return new Response(new ReadableStream({ start(c) { c.error(fault('INTERNAL', '断流')); } }));
+      throw fault(reason === '超时' ? 'CANCELLED' : 'INTERNAL', reason);
+    }
+    if (web) return Response.json({ code: 0, data: { biz_data: profile ? { id: 'one' } : { normal_wallets: [{ currency: 'CNY', balance: failed ? '99' : '8' }] } } });
+    return Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '8' }] });
+  });
+  const deps = { store, now: () => now, resolveDsh: () => null, vmRunning: () => true, vmFetch: guest };
+  let acc = new DshAccounts(deps);
+  onTestFinished(() => acc.dispose());
+  await acc.triggerRefresh(key.id);
+  if (reason === '重启后断网') {
+    acc.dispose();
+    acc = new DshAccounts(deps);
+  }
+  const refresh = vi.spyOn(acc, 'triggerRefresh');
+  const list = () => acc.list().list[0].quota;
+  const quota = () => store.accountDb.get(key)!.observation!.quota;
+  const old = quota();
+  expect(old.status).toBe('ok');
+  guest.mockClear();
+  failed = true;
+  now += 90_000;
+  list();
+  await refresh.mock.results.at(-1)!.value;
+  expect(quota()).toMatchObject({ status: 'failed', checkedAt: now, fetchedAt: old.fetchedAt, value: old.value });
+  failed = false;
+  expect(list()?.wallets[0].total).toBe(8);
+  now += 59_999;
+  expect(list()?.wallets[0].total).toBe(8);
+  expect(guest).toHaveBeenCalledTimes(web ? 2 : 1);
+  now++;
+  list();
+  await refresh.mock.results.at(-1)!.value;
+  expect(guest).toHaveBeenCalledTimes(web ? 4 : 2);
+  expect(quota()).toMatchObject({ status: 'ok', fetchedAt: now });
+});
+
+it.each(['停机', '停机后立即开机', '主动取消'])('虚拟机探测途中%s：不写失败，下一次列表立即重试', async reason => {
+  const { store, key } = fixture();
+  let running = true;
+  const controller = new AbortController();
+  const guest = vi.fn(async () => Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '8' }] }));
+  guest.mockImplementationOnce(async () => {
+    if (reason === '主动取消') controller.abort();
+    else running = false;
+    if (reason === '停机后立即开机') {
+      running = true;
+      throw fault('vm_not_running', '停机');
+    }
+    throw fault('CANCELLED', '中断');
+  });
+  const acc = new DshAccounts({ store, resolveDsh: () => null, vmRunning: () => running, vmFetch: guest });
+  onTestFinished(() => acc.dispose());
+  const before = store.accountDb.get(key)?.observation;
+  expect(await acc.refreshSnapshot(key.id, 1, controller.signal)).toBe(false);
+  expect(store.accountDb.get(key)?.observation).toEqual(before);
+  running = true;
+  const refresh = vi.spyOn(acc, 'triggerRefresh');
+  acc.list();
+  expect(guest).toHaveBeenCalledTimes(2);
+  await refresh.mock.results[0].value;
+  expect(store.accountDb.get(key)?.observation?.quota.status).toBe('ok');
+});
+
 it('网页账号身份与钱包共用客体读取，宿主没有命令行或网络请求', async () => {
   const { store, key, dir } = fixture();
   fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials('fixture', 'device'));
