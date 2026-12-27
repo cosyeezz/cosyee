@@ -33,10 +33,8 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
   function eligible(accounts: PiAccounts, snapshot: ReturnType<PiAccounts['list']>,
     entry: ReturnType<PiAccounts['list']>['list'][number]) {
     const { id } = entry;
-    const login = snapshot.login;
     if ((!snapshot.installed && !isVmAccount?.(id)) || (entry.disabled && !isTesting('pi', id)) || !entry.loggedIn ||
-        (login?.accountId === id && (login.status === 'starting' || login.status === 'waiting')) ||
-        accounts.loggedIn(id) !== true) return;
+        accounts.isLoggingIn(id) || accounts.loggedIn(id) !== true) return;
     const ref = accounts.accountFor(id);
     if (ref?.id === id && ref.dir) return ref;
   }

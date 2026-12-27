@@ -25,6 +25,7 @@ it.each(['before', 'models', 'levels', 'sessions', 'settings', 'outside', 'norma
   const source = {
     list: () => ({ installed: true, list: [row] }),
     loggedIn: () => true,
+    isLoggingIn: () => false,
     accountFor: () => ref,
   } as unknown as PiAccounts;
   const placed = piPlacement('local', () => source, async () => { throw Error('no guest'); });
