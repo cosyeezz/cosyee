@@ -64,6 +64,18 @@ describe('独立段文件', () => {
     expect((await rows[0]!.read()).status).toBe('duplicate');
     expect(ports.parsedHistory).toHaveBeenCalledTimes(1);
   });
+  it.each([
+    { kind: '有缺口', first: 0, second: 2 },
+    { kind: '乱序', first: 1, second: 0 },
+    { kind: '重复', first: 0, second: 0 },
+  ])('段号$kind（$first、$second）在定位文件前报错', ({ first, second }) => {
+    const ports = fixture();
+    const segments = [segment(first, 'claude', 'a'), segment(second, 'codex', 'b')];
+    expect(() => segmentSources(segments, 'cwd', ports)).toThrow(/^分段目录不连续$/);
+    expect(ports.native).not.toHaveBeenCalled();
+    expect(ports.runtime).not.toHaveBeenCalled();
+    expect(ports.stat).not.toHaveBeenCalled();
+  });
   it('没有段不做额外定位', () => {
     const ports = fixture();
     expect(segmentSources([], '', ports)).toEqual([]);
