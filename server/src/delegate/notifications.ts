@@ -21,7 +21,6 @@ interface NotificationJob {
 interface NotificationOptions {
   sessionId?: string;
   isClosed: () => boolean;
-  isActiveState: (state: DelegateJobState) => boolean;
   onFinish?: (n: DelegateNotification, opts?: { fromRestart?: boolean }) => void;
 }
 
@@ -195,21 +194,6 @@ export class DelegateNotifications {
       this.markUnread(n);
     }
     if (changed || this.persistence.hasPendingHandoff()) this.persistence.schedulePersist(true);
-  }
-
-  compactNote(jobs: readonly NotificationJob[]): string | null {
-    const running = jobs.filter((j) => this.o.isActiveState(j.state));
-    if (running.length === 0 && this.unread.size === 0) return null;
-    const lines = ['Delegate status after context compaction (host state, not a user message):'];
-    for (const j of running) {
-      lines.push(`- ${j.state}: conversation_id ${j.conversationId}, agent ${j.agent.name}${j.description ? `, "${j.description}"` : ''}`);
-    }
-    for (const n of this.unread.values()) {
-      lines.push(`- finished, result not read yet: result_id ${n.resultId}, status ${n.status}${n.description ? `, "${n.description}"` : ''}, conversation_id ${n.conversationId}`);
-    }
-    if (running.length) lines.push('Running delegates notify you when they finish; do not poll.');
-    if (this.unread.size) lines.push('Read unread results with delegate_result before relying on them.');
-    return lines.join('\n');
   }
 
   unreadResultIds(sessionId: string): string[] {

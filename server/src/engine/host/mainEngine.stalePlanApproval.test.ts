@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ServerMsg } from '@cosyee/shared';
 import { STALE_PLAN_APPROVE_TEXT } from '../../claude/manager.js';
-import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
+import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { CONFIG, SID, until } from './crashFixture.js';
 import { planApprovalFixture } from './planApprovalFixture.js';
 

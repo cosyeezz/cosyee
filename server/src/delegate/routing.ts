@@ -1,6 +1,6 @@
 import {
   type AccountFamily, type DelegateAccountGroup, type DelegateBackendId, type LedgerAccountKind, type LedgerBackend,
-  type SubagentRoute, delegateRouteOf, EFFORTS, familyForBackend, familyForGroup, isDelegateAccountGroup,
+  type SubagentRoute, delegatePolicy, delegateRouteOf, EFFORTS, familyForBackend, familyForGroup, isDelegateAccountGroup,
   isDelegateBackendId, isDelegateEffort,
 } from '@cosyee/shared';
 import type { Json } from '../transcript.js';
@@ -88,7 +88,7 @@ export function parentAccountId(backendId: string, ctx?: DelegateCtx | null): st
 
 /**
  * 新会话传给后端的模型 / 强度：Claude 后端依次看类型路线 > 智能体定义 > 默认路线 > 主会话；其它后端看类型路线 > 默认路线，
- * 智能体定义的强度另作兜底。accountDefault（回退到账号默认模型）时不传模型，强度照旧
+ * 智能体定义的强度另作兜底，但后端不接受强度时不传（传了会被引擎拒绝）。accountDefault（回退到账号默认模型）时不传模型，强度照旧
  */
 export function runDefaults(
   agent: DelegateAgent,
@@ -111,7 +111,8 @@ export function runDefaults(
     const agentEffort = isDelegateEffort(agent.effort) ? agent.effort : null;
     model = ov?.model ?? defaults?.model ?? null;
     effort = ov?.effort ?? defaults?.effort ?? null;
-    if (agentEffort) fallbackEffort = agentEffort;
+    const accepts = !isDelegateBackendId(backendId) || delegatePolicy(backendId).effort !== 'absent';
+    if (agentEffort && accepts) fallbackEffort = agentEffort;
   }
   if (accountDefault) model = null;
   return { resolvedDefaults: model || effort ? { model, effort } : undefined, fallbackEffort };

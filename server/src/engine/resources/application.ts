@@ -1,7 +1,7 @@
 // 本机宿主：策略来自 Manager，不另建一份可被会话覆盖的全局设置。
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import type { ResourcePolicy } from '@cosyee/shared';
+import { isMainEngineId, supportsVm, type ResourcePolicy } from '@cosyee/shared';
 import { baseClaudeHome, claudeJsonPath, cosyeeHome } from '../../paths.js';
 import { fault, type CosyeeToolSpec, type DriverInventory, type ResourceRequest, type ResourceResolver,
   type ResolvedResources, type SandboxMount } from '../contract.js';
@@ -27,7 +27,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
   function context(r: ResourceRequest) {
     const { spec } = r;
     const discovery = spec.policy.discovery;
-    if (r.paths && !spec.policy.sandboxResources) throw fault('UNSUPPORTED', '不支持跨机资源');
+    if (r.paths && !(isMainEngineId(spec.account.type) && supportsVm(spec.account.type))) throw fault('UNSUPPORTED', '不支持跨机资源');
     const local = bind(r);
     const tools = local.policy.tools ?? {};
     const removed = new Set(local.policy.mcp?.remove);

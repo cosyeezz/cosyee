@@ -13,7 +13,8 @@ import {
 } from '../contract.js';
 import type { ConformanceFixture, ModelRequest, ScriptStep } from '../conformance/fixture.js';
 import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
-import { buildSessionSpec, registerTestEngineProfile } from '../spec.js';
+import { buildSessionSpec } from '../spec.js';
+import { installFixtureProfile } from './specFixture.js';
 
 type MockCap = 'steer' | 'ask' | 'plan' | 'background' | 'quota' | 'effort' | 'images';
 const defaults: MockCap[] = ['steer', 'ask', 'plan', 'background', 'quota', 'effort', 'images'];
@@ -57,7 +58,7 @@ class MockEngine implements Engine {
     private readonly onUnregister: () => void,
   ) {
     this.type = adapter.type;
-    registerTestEngineProfile(this.type);
+    installFixtureProfile(this.type);
     this.accountList = ['first', 'second', unavailableAccount.accountId].map((id, i) => ({
       ref: { machine, type: this.type, accountId: id }, label: id, isDefault: i === 0,
       state: id === unavailableAccount.accountId ? 'disabled' : 'ready',

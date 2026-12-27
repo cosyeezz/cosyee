@@ -20,7 +20,7 @@ import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigD
 import { AccountRefusal } from './refusal.js';
 import { SharedProbe } from './shared-probe.js';
 import { safeModelId } from './model-id.js';
-import { fetchUsage } from '../usage.js';
+import type { ClaudeQuotaRunner } from './account-collector.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
 import { apiProjection } from './account-migration.js';
@@ -156,8 +156,6 @@ export interface AccountsDeps {
   resolveClaude?: () => string | null;
   /** 连通性测试入口（统一走新引擎一次性会话） */
   runTest?: (opts: { signal?: AbortSignal; id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
-  /** 测试替换：读取订阅额度 */
-  fetchUsage?: (dir?: string | null, signal?: AbortSignal) => Promise<UsageInfo | null>;
   /** 测试替换：读取 CLI 模型列表 */
   fetchCliModels?: (dir?: string | null, signal?: AbortSignal) => Promise<FetchedModels | null>;
   /** 测试替换：时间源 */
@@ -545,10 +543,11 @@ export class Accounts {
   private disposed = false;
   private readonly testing = new Map<string, SharedProbe<AccountTestResult & { usage?: UsageInfo | null }>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
-  private readonly usageCache = new Map<string, UsageInfo>();
+  private quotaRunner?: ClaudeQuotaRunner;
+  private quotaAvailable?: () => boolean;
+  private readonly pendingProbes = new Map<string, number>();
   private readonly now: () => number;
   private readonly resolveClaudeFn: () => string | null;
-  private readonly fetchUsageFn: NonNullable<AccountsDeps['fetchUsage']>;
   private readonly fetchCliModelsFn: NonNullable<AccountsDeps['fetchCliModels']>;
   private readonly testTimeoutMs: number;
   private readonly resetProbe: ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>;
@@ -556,25 +555,12 @@ export class Accounts {
   constructor(private readonly deps: AccountsDeps) {
     this.now = deps.now ?? Date.now;
     this.resolveClaudeFn = deps.resolveClaude ?? (() => findClaude());
-    this.fetchUsageFn = deps.fetchUsage ?? fetchUsage;
     this.fetchCliModelsFn = deps.fetchCliModels ?? ((dir, signal) => fetchCliModels(dir, undefined, signal));
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.resetProbe = new ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>({
       testAccount: (id) => this.runTestAccount(id, false),
-      readWindow: async (id) => {
-        const row = this.record(id);
-        if (!row || row.disabled || row.api || this.noHost(row.dir) || this.isLoggingIn(id)
-          || this.deps.hostBlocked?.(id)) return null;
-        const lease = acquireAccountUse(this.db, claudeKey(id));
-        if (!lease) return null;
-        try {
-          const u = await this.fetchUsageFn(row.id === DEFAULT_ID ? null : row.dir);
-          if (!this.current(id, row.generation)) return null;
-          if (u) this.usageCache.set(id, u);
-          return claudeUsageToSnapshot(u, this.now());
-        } finally { lease.release(); }
-      },
-      getCachedWindow: (id) => claudeUsageToSnapshot(this.usageCache.get(id), this.now()),
+      readWindow: async id => claudeUsageToSnapshot(await this.refreshUsage(id), this.now()),
+      getCachedWindow: id => claudeUsageToSnapshot(this.observedUsage(id), this.now()),
       extractWindow: (res, at) => claudeUsageToSnapshot(res.usage, at),
       backend: 'claude',
       defaultWindow: '5h',
@@ -619,7 +605,42 @@ export class Accounts {
 
   private probeAccount(id: string): AccountRecord | undefined {
     const row = this.availableAccount(id);
-    return !row || row.api || this.noHost(row.dir) ? undefined : row;
+    return !row || row.api || this.noHost(row.dir) || this.quotaAvailable?.() === false ? undefined : row;
+  }
+
+  private enableProbe(id: string, generation: number): void {
+    if (this.quotaRunner) this.resetProbe.setEnabled(id, true);
+    else this.pendingProbes.set(id, generation);
+  }
+
+  bindQuotaRunner(run: ClaudeQuotaRunner, available?: () => boolean): void {
+    if (this.disposed) return;
+    this.quotaRunner = run;
+    this.quotaAvailable = available;
+    // init 早于账号服务装配，不能把队列尚未就绪误判为窗口缺失并发出测试。
+    for (const [id, generation] of this.pendingProbes) {
+      this.resetProbe.restore(id, generation);
+    }
+    this.pendingProbes.clear();
+  }
+
+  private observedUsage(id: string, generation?: number, after?: number): UsageInfo | null {
+    const row = this.probeAccount(id);
+    if (!row || (generation !== undefined && generation !== row.generation)
+      || row.observation?.login.status !== 'loggedIn' || this.currentUsageGeneration(id) !== row.generation) return null;
+    const q = row.observation.quota;
+    if (after !== undefined && (q.status !== 'ok' || (q.fullAt ?? -1) <= after)) return null;
+    return q.value && 'kind' in q.value && q.value.kind === claudeKey(id).family ? q.value.info : null;
+  }
+
+  private async refreshUsage(id: string, generation?: number, signal?: AbortSignal): Promise<UsageInfo | null> {
+    const row = this.record(id);
+    if (!row || row.api || this.noHost(row.dir) || this.deps.hostBlocked?.(id) || !this.quotaRunner
+      || (generation === undefined ? row.disabled : generation !== row.generation)
+      || signal?.aborted || !this.current(id, row.generation)) return null;
+    const before = row.observation?.quota.fullAt ?? -1;
+    const ok = await this.quotaRunner(id, row.generation, signal);
+    return ok && !signal?.aborted ? this.observedUsage(id, row.generation, before) : null;
   }
 
   private observeResetProbe(id: string, generation?: number): void {
@@ -1086,8 +1107,9 @@ export class Accounts {
               } },
             ], revision);
           }
-          if (this.probeAccount(id)?.generation === row.generation + (hash && !row.identityHash ? 1 : 0)) {
-            this.resetProbe.setEnabled(id, true);
+          const generation = row.generation + (hash && !row.identityHash ? 1 : 0);
+          if (this.probeAccount(id)?.generation === generation) {
+            this.enableProbe(id, generation);
           }
         } else if (enabled || row.observation?.resetProbe) {
           const change = this.probeChange(id, row.generation, row.observation,
@@ -1570,6 +1592,7 @@ export class Accounts {
   codebuddyMainAccounts(): Array<{ id: string; dir: string }> {
     const out: Array<{ id: string; dir: string; position: number }> = [];
     for (const source of this.deps.store.state.codebuddyAccounts.list) {
+      if (this.db.placeOf({ family: 'codebuddy', id: source.id }) === 'vm') continue;
       for (const { id } of this.db.byCodeBuddyReference(source.id)) {
         const a = this.record(id);
         if (a?.dir && a.api?.codebuddyAccountId === source.id && joinApiConfig(readApiConfig(a.dir), a.api)) {
@@ -1611,7 +1634,7 @@ export class Accounts {
     const key = { family: 'codebuddy' as const, id };
     try { assertAccountAvailable(this.db, key); } catch { return; }
     const source = this.db.get(key);
-    return source && source.removedAt === null && !source.disabled && !source.hiddenIdentity ? source : undefined;
+    return source && source.place !== 'vm' && source.removedAt === null && !source.disabled && !source.hiddenIdentity ? source : undefined;
   }
 
   /** 启动前只同步已登记的 CodeBuddy 主账号，来源失效时不写入。 */
@@ -1990,7 +2013,7 @@ export class Accounts {
     this.usableCache.delete(id);
     this.resetProbe.remove(id);
     this.lastTests.delete(id);
-    this.usageCache.delete(id);
+    this.pendingProbes.delete(id);
   }
 
   private assertIdle(id: string): void {
@@ -2382,7 +2405,10 @@ export class Accounts {
     // 重新登录：凭据变了，该账号的信息与额度要重取；下次启动子代理时会同步新凭据
     if (job.target) {
       this.clearStatus(id);
-      if (!this.isolated(job.dir) && !this.deps.store.isAccountDisabled('claude', id) && readResetProbeEnabled(job.dir)) this.resetProbe.setEnabled(id, true);
+      if (!this.isolated(job.dir) && readResetProbeEnabled(job.dir)) {
+        const row = this.probeAccount(id);
+        if (row) this.enableProbe(id, row.generation);
+      }
       if (this.subagentClaudeError && job.target === this.subagentClaudeId()) this.subagentClaudeError = null;
       this.notifyChange({ reset: job.target });
     }
@@ -2395,6 +2421,7 @@ export class Accounts {
   /** 服务关闭时：结束进行中的登录进程，停止重置探测调度 */
   dispose(): void {
     this.disposed = true;
+    this.pendingProbes.clear();
     this.resetProbe.dispose();
     if (this.login) this.stopLogin(this.login, '服务已关闭');
   }
@@ -2528,8 +2555,7 @@ export class Accounts {
     if (res.ok && isSub && this.current(id, generation)) {
       let usage: UsageInfo | null = null;
       try {
-        usage = await this.fetchUsageFn(dir, signal);
-        if (!signal?.aborted && usage && this.current(id, generation)) this.usageCache.set(id, usage);
+        usage = await this.refreshUsage(id, generation, signal);
       } catch {
         usage = null;
       }
@@ -2545,7 +2571,9 @@ export class Accounts {
     try { writeResetProbeEnabled(dir, enabled); }
     catch { throw new HttpError(500, '无法保存重置探测开关'); }
     if (this.probeAccount(id)?.generation !== generation) throw new HttpError(409, '账号状态已变化');
-    if (status.enabled !== enabled || (enabled && status.state === 'idle')) this.resetProbe.setEnabled(id, enabled);
+    this.pendingProbes.delete(id);
+    if (enabled && (!status.enabled || status.state === 'idle')) this.enableProbe(id, generation);
+    else if (!enabled && status.enabled) this.resetProbe.setEnabled(id, false);
     else this.observeResetProbe(id, generation);
     return this.listReceipt();
   }

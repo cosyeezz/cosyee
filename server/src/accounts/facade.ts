@@ -24,7 +24,6 @@ import {
   type LoginFlowSummary,
   type LoginFlowView,
   type ManagedAccountView,
-  type RawQuotaResult,
   type Route,
   type RouteChangeOptions,
   type RouteChangeResult,
@@ -134,8 +133,6 @@ export interface AccountFacade extends ManagementSources {
   purge(req: AccountPurgeRequest, kind?: AccountKind): Promise<void>;
   /** 连通性测试 */
   test(accountId: string, opts?: { kind?: AccountKind; signal?: AbortSignal }): Promise<AccountTestResult>;
-  /** 留给 8c 的原始额度入口，不定义颜色和窗口分类 */
-  fetchRawQuota(accountId: string, opts?: { kind?: AccountKind; refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
   /** 列出模型 */
   models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean; signal?: AbortSignal }): Promise<CliModel[]>;
   /** 修改标签（委托适配器调用原管理器） */
@@ -526,18 +523,6 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   async function test(accountId: string, opts?: { kind?: AccountKind; signal?: AbortSignal }): Promise<AccountTestResult> {
     const { row, kind } = findActiveRecord(accountId, opts?.kind);
     return adapterOfKind(kind).test(row.id, opts?.signal ? { signal: opts.signal } : undefined);
-  }
-
-  async function fetchRawQuota(
-    accountId: string,
-    opts?: { kind?: AccountKind; refresh?: boolean; signal?: AbortSignal },
-  ): Promise<RawQuotaResult> {
-    const { row, kind } = findActiveRecord(accountId, opts?.kind);
-    const adapter = adapterOfKind(kind);
-    if (!adapter.fetchRawQuota) {
-      throw fault('UNSUPPORTED', `该账号类型不支持额度查询`);
-    }
-    return adapter.fetchRawQuota(row.id, { refresh: opts?.refresh, signal: opts?.signal });
   }
 
   async function models(accountId: string, opts?: { kind?: AccountKind; fresh?: boolean; signal?: AbortSignal }): Promise<CliModel[]> {
@@ -1125,7 +1110,6 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     remove,
     purge,
     test,
-    fetchRawQuota,
     models,
     setLabel,
     displayGroups,

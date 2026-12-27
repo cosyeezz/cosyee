@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { EngineContextUsage, ModelEffortMeta, SessionConfig, StopInfo } from '@cosyee/shared';
-import { Manager, retryPromptText } from '../claude/manager.js';
+import { retryPromptText } from '../session/coordinator/retry.js';
+import { Manager } from '../claude/manager.js';
 import { StopStore } from '../stops.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
@@ -186,7 +187,7 @@ it.each(['agy', 'pi'] as const)('%s 排空停机后换号，以原生会话启�
   const steps: string[] = [];
   vi.spyOn(manager.coordinator, 'drainSession').mockImplementation(async () => { steps.push('drain'); return 'idle' as const; });
   vi.spyOn(manager, 'awaitRunnerExit').mockImplementation(async () => { steps.push('exit'); });
-  vi.spyOn(manager, 'resumeSession').mockImplementation(async () => { steps.push('resume'); });
+  vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockImplementation(async () => { steps.push('resume'); });
   vi.spyOn(manager as any, 'createEngine').mockReturnValue({
     setDraining: vi.fn(), setHoldForRestart: vi.fn(), loadSession: async () => { steps.push('load'); },
   });
@@ -581,7 +582,7 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复�
   stops.set(id, stop);
   loggedIn.mockReturnValueOnce(false);
   expect(m.setStopOnReset(id, 'compact', target)).toMatchObject({ ok: false, error: expect.stringContaining('未登录') });
-  expect(await m['executeQuotaCompact'](id, stop, target)).toEqual({ ok: true });
+  expect(await m['executeQuotaCompact'](id, stops.get(id)!, target)).toEqual({ ok: true });
   expect(events).toEqual([
     'load b initial', 'b provider/compact 压缩', 'stop b', 'load a compacted', 'a original ' + retryPromptText('rate_limit'),
   ]);
@@ -620,7 +621,7 @@ it('等待启动恢复时不投递消息，启动后按实际绑定反向迁移 
   expect(stops.get(id)).toEqual(info);
   expect(m['dual'].local.mailbox.entries(id)).toMatchObject([{ text: '追加', state: 'held' }]);
   expect(await m.switchSessionAccount(id, 'b')).toMatchObject({ ok: false, code: 409 });
-  await m.startRecovery();
+  await m.coordinator.recovery.startRecovery();
   await vi.waitFor(() => expect(stops.get(id)?.state).toBe('waiting'));
   expect(stops.get(id)?.error).toContain('服务重启');
   expect(engines.get(id)).toEqual(originalBinding.binding);
@@ -656,7 +657,7 @@ it.each(['迁移失败', '拒绝切换模型'])('Agy 额度压缩%s 不转为交
   const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', reason: 'limit', at: 1, attempts: 0, cwd: root };
   stops.set(id, stop);
   const error = mode === '迁移失败' ? '复制 Agy 会话记录所需的文件或目录不存在' : 'Agy 未能切换到所选模型';
-  expect(await m['executeQuotaCompact'](id, stop, { account: 'b', model: 'compact' })).toEqual({ ok: false, error });
+  expect(await m['executeQuotaCompact'](id, stops.get(id)!, { account: 'b', model: 'compact' })).toEqual({ ok: false, error });
   expect(events).toHaveBeenLastCalledWith({ sessionId: id, state: 'failed', from: 'a', to: 'b', error });
   expect(handoff).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();

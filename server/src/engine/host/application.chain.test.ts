@@ -107,7 +107,7 @@ describe('生产装配：旧队列与热会话', () => {
     const snapshot = f.crash();
     await h.close();
     const next = f.boot(snapshot, { manualMailbox: true });
-    const schedule = vi.spyOn(next.manager as never, 'deferResume');
+    const schedule = vi.spyOn(next.manager.coordinator.recovery as never, 'deferResume');
     await next.mainMailbox.start();
     expect(next.dual.local.mailbox.queue(SID).map(q => q.id)).toEqual([M(2)]);
     expect(schedule.mock.calls.map(([id]) => id)).toEqual(state === 'held' ? [SID] : []);
@@ -131,7 +131,7 @@ describe('生产装配：旧队列与热会话', () => {
     await h.close();
     const next = f.boot(snapshot);
     await next.mainMailbox.start();
-    expect(next.manager['pendingResume'].has(SID)).toBe(false);
+    expect(next.manager.coordinator.recovery['pendingResume'].has(SID)).toBe(false);
     expect(f.received()).toEqual(['首轮']);
     next.dual.local.mailbox.continueSession(SID);
     await untilTurn(next, 'idle', M(3), '混合队列没有恢复');
@@ -250,7 +250,7 @@ describe('生产装配：升级前后恢复资格', () => {
         expect(next.store.pending(SID, true).map(q => q.messageId)).toEqual(state === 'restart' ? [] : [M(2), M(3)]);
         expect(f.received()).toEqual(state === 'restart' ? ['前', '后'] : []);
         if (state !== 'restart') {
-          expect(next.manager['pendingResume'].has(SID)).toBe(false);
+          expect(next.manager.coordinator.recovery['pendingResume'].has(SID)).toBe(false);
           expect(next.dual.local.mailbox.queue(SID)[0]?.held).toBeUndefined();
         }
         if (generation === 2) {
@@ -705,8 +705,8 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     next.recover();
     const client = attachClient(next, SID_HOST);
     await client.subscribe();
-    await next.manager.pollRetries();
-    await until(() => !next.manager.hasPendingResume(SID_HOST));
+    await next.manager.coordinator.retry.poll();
+    await until(() => !next.manager.coordinator.recovery.hasPendingResume(SID_HOST));
     // 发一条新消息并等其完整送达，确保任何异步恢复任务都已落地，再断言全程没有收到续跑提示
     next.send('停后新消息', M(2));
     await until(() => f.received().includes('停后新消息'));
@@ -736,12 +736,12 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     const next = f.boot(home);
     const gate = next.dual.local.registry.gate;
     await next.mainMailbox.start();
-    expect(next.manager['pendingResume'].size).toBeGreaterThan(0);
+    expect(next.manager.coordinator.recovery['pendingResume'].size).toBeGreaterThan(0);
     // 定时器尚未触发时立刻关闭
     await next.close();
 
-    expect(next.manager['pendingResume'].size).toBe(0);
-    expect(next.manager['retryPollRegistered']).toBe(false);
+    expect(next.manager.coordinator.recovery['pendingResume'].size).toBe(0);
+    expect(next.manager.coordinator.retry['registered']).toBe(false);
     expect(next.manager['unsubStops']).toBeNull();
     expect(next.manager['turnEndListeners'].size).toBe(0);
     expect(next.manager['runners'].size).toBe(0);
@@ -773,8 +773,8 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     // 恢复进程正处于一轮运行中时关闭 Manager：先验证 shutdown 本身已停掉恢复进程并释放占用，再做完整收尾
     await next.manager.shutdown();
 
-    expect(next.manager['pendingResume'].size).toBe(0);
-    expect(next.manager['retryPollRegistered']).toBe(false);
+    expect(next.manager.coordinator.recovery['pendingResume'].size).toBe(0);
+    expect(next.manager.coordinator.retry['registered']).toBe(false);
     expect(next.manager['unsubStops']).toBeNull();
     expect(next.manager['turnEndListeners'].size).toBe(0);
     expect(next.manager['runners'].size).toBe(0);

@@ -7,7 +7,7 @@ import { fault } from '../contract.js';
 import type {
   CosyeeToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
 } from '../contract.js';
-import { registerTestEngineProfile } from '../spec.js';
+import { installFixtureProfile } from '../testing/specFixture.js';
 import { allowed, blockEditForReadOnly, mergePolicy } from './common.js';
 import { testMailbox } from '../testing/mailbox.js';
 import { RuntimeRegistry, type RegistryOptions } from './index.js';
@@ -87,7 +87,7 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
 
 /** 只用直连定位。测试可临时阻断某账号或所有账号，不访问真实拓扑。 */
 export function createHostTestRegistry(adapters: readonly EngineAdapter[], o: HostTestOptions = {}) {
-  for (const a of adapters) registerTestEngineProfile(a.type);
+  for (const a of adapters) installFixtureProfile(a.type);
   let state: EgressInfo['state'] = 'ok';
   const listeners = new Set<(accounts: AccountRef[]) => void>();
   const registry: RuntimeRegistry = new RuntimeRegistry({

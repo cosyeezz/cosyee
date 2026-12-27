@@ -2,9 +2,9 @@
 // 子代理优先取服务端算好的 SubagentCost，运行中或尚未落盘的用 run.cache 实时补齐（按 toolUseId 去重）。
 // 纯函数，面板与测试共用。金额单位：美元。
 import {
-  DELEGATE_LABELS, USAGE_ENGINE_IDS, type MainEngineId,
+  DELEGATE_LABELS, USAGE_ENGINE_IDS, ledgerPolicy, MAIN_ENGINES, type MainEngineId,
   ZERO_COST, addCost, costTotal, findPrice, requestCost, uncachedCost,
-  type AccountEntry, type CachePoint, type DelegateRunRoute, type CostParts, type PriceTable,
+  type AccountEntry, type CachePoint, type DelegateRunRoute, type CostParts, type PriceTable, type SessionActivity,
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
 } from '@cosyee/shared';
 
@@ -20,9 +20,9 @@ export function sourceBrand(source: RunCostSource): BrandKind;
 export function sourceBrand(source: SubagentCostSource): BrandKind | null;
 export function sourceBrand(source: SubagentCostSource): BrandKind | null {
   if (source === 'translate') return null;
-  if (source === 'native' || source === 'claude') return 'claude';
-  if (source === 'kirocli') return 'kiro';
-  return source;
+  if (source === 'native') return 'claude';
+  const engine = MAIN_ENGINES[source];
+  return engine && 'icon' in engine ? engine.icon : engine?.family ?? source;
 }
 
 /** 单个子代理运行的花费摘要（用于点击打开浮层） */
@@ -122,6 +122,7 @@ export interface CostInput {
   /** 服务端算好的子代理花费；还没取到为 null / undefined */
   subs?: readonly SubagentCost[] | null;
   turns?: readonly Turn[];
+  activity?: SessionActivity | null;
   table: PriceTable;
   /** 点里没有模型时用的模型（会话的模型） */
   fallbackModel?: string;
@@ -164,7 +165,7 @@ const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p
  * 服务端上报的实际路线 → 带 credits 的点（只有 Kiro CLI / CodeBuddy 有）→ 模型名 → claude。
  * 不读当前子代理设置（设置可能在运行后改过）。
  */
-export function inferRunSource(run: SubagentRun, _cfg?: SubagentConfig | null): RunCostSource {
+export function inferRunSource(run: Omit<SubagentRun, 'turn'>, _cfg?: SubagentConfig | null): RunCostSource {
   if (run.delegate !== true) return 'native';
   if (run.route?.backend) return run.route.backend === 'remote' ? 'claude' : run.route.backend;
   // 按 credits 计量的只有 Kiro CLI 和 CodeBuddy；CodeBuddy 的用量点 id 固定以 codebuddy: 开头
@@ -183,33 +184,22 @@ function accountBilling(acc: AccountEntry | undefined): UsageBilling {
   return !base || /^https?:\/\/api\.anthropic\.com(\/|$)/i.test(base) ? 'api' : 'thirdParty';
 }
 
-/** 判断某子代理来源是否按订阅计费 */
-function isSubSourceSubscription(
-  src: SubagentCostSource,
-  _agentType: string | undefined,
-  inp: Pick<CostInput, 'billing' | 'subagents' | 'accounts' | 'subagentAccounts'>,
-  /** 服务端上报的实际路线；有它就按它的账号判断 */
-  actual?: DelegateRunRoute,
-): boolean {
-  if (src === 'agy' || src === 'codex' || src === 'codebuddy' || src === 'kirocli') return true;
-  // 选中翻译没有按账号的计费信息：跟随会话主账号的计费，避免凭空把整体判成混合计费
-  if (src === 'native' || src === 'translate') return inp.billing === 'subscription';
-  if (src === 'pi') {
-    // Pi：订阅登录按订阅计，API Key / 自定义接口按量计
-    const opt = actual?.backend === 'pi'
-      ? inp.subagentAccounts?.find((a) => a.backend === 'pi' && a.id === actual.accountId)
-      : inp.subagentAccounts?.find((a) => a.group === 'pi' && a.delegateDefault)
-        ?? inp.subagentAccounts?.find((a) => a.group === 'pi');
-    return opt?.subscription === true;
+/** 只按实际账号匹配，不能用当前默认路线给历史请求补计费方式。 */
+export function resolveSubagentBilling(
+  actual: DelegateRunRoute | undefined,
+  inp: Pick<CostInput, 'accounts' | 'subagentAccounts'>,
+): UsageBilling | undefined {
+  if (!actual?.accountId) return;
+  if (ledgerPolicy(actual.backend)?.billing === 'directory') {
+    const acc = inp.accounts?.find(a => a.id === actual.accountId);
+    if (acc) return accountBilling(acc);
   }
-  // claude 委派：有 actual 按 actual.accountId 查；无 actual 不读当前设置，按会话计费兜底
-  if (actual?.backend === 'claude') {
-    const acc = inp.accounts?.find((a) => a.id === actual.accountId);
-    if (acc) return accountBilling(acc) === 'subscription';
-    const opt = inp.subagentAccounts?.find((a) => a.backend === 'claude' && a.id === actual.accountId);
-    if (opt) return opt.group !== 'api';
-  }
-  return inp.billing === 'subscription';
+  const opt = inp.subagentAccounts?.find(a => a.backend === actual.backend && a.id === actual.accountId);
+  if (!opt) return;
+  if (opt.subscription !== undefined) return opt.subscription ? 'subscription' : 'api';
+  if (opt.group === 'api') return 'api';
+  const billing = ledgerPolicy(opt.group)?.billing;
+  if (billing === 'directory' || opt.group === 'kiro' || billing === 'kiro') return 'subscription';
 }
 
 export function sessionCost(inp: CostInput): SessionCost {
@@ -276,15 +266,22 @@ export function sessionCost(inp: CostInput): SessionCost {
 
   // 子代理 → 所属轮（同一 toolUseId 跨轮复制时以最新一轮为准，其 cache 最全）
   interface RunLoc {
-    turnIdx: number;
-    turnId: string;
-    run: SubagentRun;
+    turnIdx?: number;
+    turnId?: string;
+    run: Omit<SubagentRun, 'turn'>;
   }
   const byTool = new Map<string, RunLoc>();
   const byTask = new Map<string, RunLoc>();
+  for (const run of inp.activity?.subagents ?? []) {
+    if (!run.route) continue;
+    const loc = { run };
+    byTool.set(run.toolUseId, loc);
+    if (run.taskId) byTask.set(run.taskId, loc);
+  }
   turnList.forEach((t, i) => {
     for (const r of t.subagents) {
-      const loc: RunLoc = { turnIdx: i, turnId: t.id, run: r };
+      const route = byTool.get(r.toolUseId)?.run.route;
+      const loc: RunLoc = { turnIdx: i, turnId: t.id, run: !r.route && route ? { ...r, route } : r };
       byTool.set(r.toolUseId, loc);
       if (r.taskId) byTask.set(r.taskId, loc);
     }
@@ -307,9 +304,10 @@ export function sessionCost(inp: CostInput): SessionCost {
     if (item.toolUseId && !g.toolUseIds.includes(item.toolUseId)) g.toolUseIds.push(item.toolUseId);
     g.runs.push(item);
 
-    const isSub = isSubSourceSubscription(item.source, item.agentType, inp, actual);
+    const billing = item.source === 'native' || item.source === 'translate' ? inp.billing : resolveSubagentBilling(actual, inp);
+    if (!billing) return;
     const flag = (subBillBySource[item.source] ??= { sub: false, nonSub: false });
-    if (isSub) flag.sub = true;
+    if (billing === 'subscription') flag.sub = true;
     else flag.nonSub = true;
   };
 
@@ -366,7 +364,7 @@ export function sessionCost(inp: CostInput): SessionCost {
     }
     if (sCredits > 0 && !creditsByPoint) addModel('sub', s.models[0], 0, sCredits);
 
-    const t = hit !== undefined ? turns[hit.turnIdx] : undefined;
+    const t = hit?.turnIdx !== undefined ? turns[hit.turnIdx] : undefined;
     if (priced > 0) {
       if (t) {
         t.sub = addCost(t.sub, s.cost);
@@ -390,7 +388,7 @@ export function sessionCost(inp: CostInput): SessionCost {
 
   // 2) 运行中或 subCosts 尚未覆盖的子代理：用实时 run.cache 补算，按 toolUseId 去重
   for (const [toolUseId, loc] of byTool) {
-    if (seenToolIds.has(toolUseId)) continue;
+    if (loc.turnIdx === undefined || seenToolIds.has(toolUseId)) continue;
     if (loc.run.taskId && seenTaskIds.has(loc.run.taskId)) continue;
     const runPts = loc.run.cache;
     if (!runPts?.length) continue;

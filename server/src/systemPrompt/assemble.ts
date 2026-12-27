@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { builtinSkills, listDiskSkills, skillDescription } from '../skillsDisk.js';
 import type { EngineId } from '../engine/types.js';
-import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, projectsDir } from '../paths.js';
-import { BUILTIN_SKILLS, type SkillMode, type PromptEditable, type PromptSegment, type PromptSourceKind } from '@cosyee/shared';
+import { baseClaudeHome, cosyeeHome, projectsDir } from '../paths.js';
+import { encodeCwdCandidates } from '../engine/shared/pathIds.js';
+import { adapterPolicy } from '../engine/adapters/declarations.js';
+import { engineTools, BUILTIN_SKILLS, type SkillMode, type PromptEditable, type PromptSegment, type PromptSourceKind } from '@cosyee/shared';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
 import { renderGuidance } from '../delegate/texts.js';
 import { cavemanLine, type CavemanLevel } from '../toolkit/caveman.js';
@@ -170,8 +172,9 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
     });
   }
 
-  if (opts.engine && opts.engine !== 'claude') {
-    const kit = opts.engine === 'agy' ? 'mcp_cosyee_' : opts.engine === 'pi' ? '' : 'mcp__cosyee__';
+  if (opts.engine && engineTools(opts.engine).route !== 'sdk') {
+    const prompt = adapterPolicy(opts.engine)?.prompt;
+    const kit = prompt?.prefix ?? 'mcp__cosyee__';
     const prefix = kit || 'mcp__cosyee__';
     for (const seg of segs) {
       if (seg.id === 'main:work' || seg.id === 'main:delegate') {
@@ -182,11 +185,9 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
       `用 ${kit}EnterPlanMode 进入计划模式，用 ${kit}ExitPlanMode 提交完整方案，用 ${kit}AskUserQuestion 提问。`,
       '工具返回等待用户回应时，结束本轮，收到下一轮结果后再继续。',
     ];
-    if (opts.engine === 'agy') {
-      lines.push('不要使用原生子代理，invoke_subagent 和 define_subagent 会被拒绝。委派请用 mcp_cosyee_delegate。');
-    }
+    if (prompt?.agentRestriction) lines.push(prompt.agentRestriction);
     // Kiro CLI 还不能按会话核对技能，不列出来。
-    const skills = opts.engine === 'kirocli' ? [] : visibleSkills(opts);
+    const skills = prompt?.omitSkills ? [] : visibleSkills(opts);
     if (skills.length) {
       lines.push(`【可用技能】调用 ${kit}Skill 工具，传入完整技能名 skill 获取正文。`);
       for (const skill of skills) lines.push('- ' + skill.name + ' ' + skill.description);
@@ -214,16 +215,8 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
 export function assembleDelegatePrompt(opts: DelegatePromptOptions): PromptSegment[] {
   const segs: PromptSegment[] = [];
 
-  if (opts.backend === 'agy') {
-    segs.push({
-      id: 'sub:backend',
-      title: '后端前置（Antigravity）',
-      text: AGY_DELEGATE_SYSTEM_PROMPT,
-      source: { kind: 'backend', ref: 'server/src/accounts/agy-prompt.ts:AGY_DELEGATE_SYSTEM_PROMPT' },
-      condition: 'Antigravity 后端',
-      editable: 'backend',
-    });
-  }
+  const preview = adapterPolicy(opts.backend)?.prompt?.delegatePreview;
+  if (preview) segs.push(preview(AGY_DELEGATE_SYSTEM_PROMPT));
 
   const agentPrompt = opts.agentPrompt.trim();
   if (agentPrompt) {

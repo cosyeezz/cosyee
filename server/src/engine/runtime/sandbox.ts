@@ -12,6 +12,7 @@ export interface SandboxClient {
   driver: EngineDriver;
   fetch?: typeof globalThis.fetch;
   spawn?: (...args: Parameters<DriverContext['spawn']>) => Promise<ReturnType<DriverContext['spawn']>>;
+  backgroundSpawn?: SandboxClient['spawn'];
 }
 
 export interface SandboxOptions {

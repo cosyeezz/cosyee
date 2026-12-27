@@ -23,8 +23,6 @@ export interface HostToolEntry {
   readonly promptTarget?: `tool:${string}`;
   /** 是否属于 delegate 系列工具（用于 delegate/mcp.ts 名单派生） */
   readonly delegateGroup?: boolean;
-  /** 是否属于旧委派/协作工具（用于 appTools.ts 的 legacyAgent 门禁） */
-  readonly legacyAgent?: boolean;
   /** 在 appResources.ts definitions() 中的排列顺序（未设置则不经 MCP definitions 下发） */
   readonly definitionsOrder?: number;
   /** 在宿主桥目录 HOST_BRIDGE_META 中的来源标记 */
@@ -111,7 +109,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate',
     delegateGroup: true,
-    legacyAgent: true,
     definitionsOrder: 2,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '向子代理委派独立任务（支持前台等待或后台并发）',
@@ -128,7 +125,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate_send',
     delegateGroup: true,
-    legacyAgent: true,
     definitionsOrder: 3,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '向运行中的委派子代理追加消息或指令',
@@ -145,7 +141,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate_stop',
     delegateGroup: true,
-    legacyAgent: true,
     definitionsOrder: 4,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '终止指定的委派子代理任务',
@@ -162,7 +157,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate_result',
     delegateGroup: true,
-    legacyAgent: true,
     definitionsOrder: 5,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '查询委派子代理的运行状态与输出结果',
@@ -179,7 +173,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     overridable: true,
     promptTarget: 'tool:delegate_agents',
     delegateGroup: true,
-    legacyAgent: true,
     definitionsOrder: 6,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '列出当前可用的委派子代理类型与路由',
@@ -250,7 +243,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     mainOnly: false,
     eager: true,
     overridable: false,
-    legacyAgent: true,
     definitionsOrder: 7,
     bridgeSource: 'mcp:cosyee',
     bridgeDescription: '向同机或跨机的其他会话发送协作消息',
@@ -351,11 +343,6 @@ export const DELEGATE_HOST_TOOL_NAMES: readonly string[] = HOST_TOOLS
 export const DELEGATE_HOST_TOOL_CANONICAL_NAMES: readonly string[] = HOST_TOOLS
   .filter((t) => t.delegateGroup)
   .map((t) => t.canonicalName);
-
-/** 旧委派/协作工具裸名集合（用于 appTools.ts 的 legacyAgent 门禁） */
-export const LEGACY_AGENT_HOST_TOOL_NAMES: ReadonlySet<string> = new Set(
-  HOST_TOOLS.filter((t) => t.legacyAgent).map((t) => t.name),
-);
 
 /** 非 Claude 引擎下发的宿主套件工具名（Skill / 计划模式 / 问答卡） */
 export const HOSTED_KIT_TOOL_NAMES: readonly string[] = HOST_TOOLS

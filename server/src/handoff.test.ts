@@ -8,7 +8,8 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HandoffPref, SessionConfig } from '@cosyee/shared';
-import { Manager, retryPromptText, type SessionAccounts } from './claude/manager.js';
+import { retryPromptText } from './session/coordinator/retry.js';
+import { Manager, type SessionAccounts } from './claude/manager.js';
 import type { DecisionStore } from './claude/decisionStore.js';
 import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE, HANDOFF_INSTRUCTION } from './claude/handoff.js';
 import { createHandler, type HttpDeps } from './http.js';
@@ -895,7 +896,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(out).toBe('ok');
     expect(h.accounts.boundAccount(NEW_SID)).toBe('acc-c');
     expect(h.configs.get(NEW_SID)).toMatchObject({ model: 'opus', effort: 'low' });
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     await h.mailbox.whenIdle(NEW_SID);
     const r = h.host.last(NEW_SID);
     expect(r.accountId).toBe('acc-c');
@@ -1107,7 +1108,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(decisions.list(NEW_SID).map(d => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
     expect(received.some((m) => m.t === 'decisions' && m.sessionId === NEW_SID && m.items?.length)).toBe(true);
 
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     await h.mailbox.whenIdle(NEW_SID);
     expect(h.host.last(NEW_SID).sends.map(s => s.text)).toEqual(['交接说明']);
     const promptStore = (h.manager as any).promptStore as { read(sid: string): { notes: string[] } };
@@ -1162,7 +1163,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     const h = makeHarness();
     h.startSession(SID).finish();
     h.stops.set(SID, h.waitingStop({ onReset: 'handoff' }));
-    (h.manager as any).retryCancel(SID);
+    h.manager.coordinator.retry.cancel(SID);
     expect(h.stops.get(SID)).toMatchObject({ state: 'stopped' });
     expect(h.stops.get(SID)?.onReset).toBeUndefined();
   });
@@ -1174,7 +1175,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     h.stops.set(SID, h.waitingStop({ retryAt: Date.now() - 1, onReset: 'handoff' }));
     h.subscribe();
     const send = vi.spyOn(r, 'send');
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.jobs.wrapping).toBe(true);
     expect(h.states().at(-1)).toMatchObject({ state: 'wrapping', remaining: 1 });
     r.finish();
@@ -1191,9 +1192,9 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     r.finish();
     const a = await h.child('等待中的委派');
     h.stops.set(SID, h.waitingStop({ retryAt: Date.now() - 1, onReset: 'handoff' }));
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.manager.cancelHandoff(SID)).toBe(true);
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.jobs.wrapping).toBe(false);
     expect(h.stops.get(SID)?.onReset).toBeUndefined();
     await a.complete('继续原任务');
@@ -1208,7 +1209,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     });
     h.startSession(SID, '第一条').finish();
     h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'handoff' }));
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.accounts.boundAccount(SID)).toBe('acc-b');
     expect(h.configs.get(SID)).toMatchObject({ model: 'opus', effort: 'high' });
     // 新会话用 = 记忆里的 target（有效时）
@@ -1227,7 +1228,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     Object.assign(h.manager, { engineAccount: (engine: string) => engine === 'agy' ? { id: target.account, dir } : null });
     h.startSession(SID).finish();
     h.stops.set(SID, h.waitingStop({ retryAt: Date.now() - 1, onReset: 'handoff' }));
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.manager.takePendingHandoff(SID)).toEqual(target);
     expect(h.started).toEqual([]);
   });
@@ -1240,7 +1241,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     });
     h.startSession(SID, '第一条').finish();
     h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'handoff' }));
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.accounts.boundAccount(SID)).toBe('acc-b');
     expect(h.manager.takePendingHandoff(SID)).toEqual({ account: 'default', model: 'opus', effort: 'high' });
   });
@@ -1251,7 +1252,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     h.startSession(SID, '第一条').finish();
     h.configs.set(SID, { model: 'opus', effort: 'max' });
     h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'handoff' }));
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.accounts.boundAccount(SID)).toBe('default');
     expect(h.configs.get(SID)).toMatchObject({ model: 'opus', effort: 'max' });
     expect(h.manager.takePendingHandoff(SID)).toMatchObject({ account: 'default' });
@@ -1262,7 +1263,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     const h = makeHarness({ now: () => now });
     h.startSession(SID, '第一条').finish();
     h.stops.set(SID, h.waitingStop({ retryAt: now - 1 }));
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.stops.get(SID)?.state).toBe('retrying');
     expect(h.manager.takePendingHandoff(SID)).toBeNull();
   });
@@ -1273,7 +1274,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     h.startSession(SID, '第一条').finish();
     h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'handoff', account: 'acc-c' }));
     h.accounts.valid.delete('acc-c');
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     const stop = h.stops.get(SID)!;
     expect(stop.state).toBe('stopped');
     expect(stop.reason).toContain('交接失败');
@@ -1300,7 +1301,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     });
     h.startSession(SID, '第一条').finish();
     h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'switch' }));
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.accounts.boundAccount(SID)).toBe('acc-c');
     expect(h.stops.get(SID)?.state).toBe('retrying');
   });
@@ -1313,7 +1314,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     });
     h.startSession(SID, '第一条').finish();
     h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'switch' }));
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     const stop = h.stops.get(SID)!;
     expect(stop.state).toBe('stopped');
     expect(stop.reason).toContain('切换账号失败');
@@ -1345,10 +1346,10 @@ describe('额度压缩与原账号续跑', () => {
 
   it.each([null, 'acc-c'])('直接压缩并按原配置重试，恢复绑定 %s，隔离并发请求和用户消息', async bound => {
     const h = setup(bound);
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     h.host.dual.local.store.save({ sessionId: SID, kind: 'chat', cwd: dir, model: original.model,
       account: { type: 'claude', accountId: bound ?? 'default', machine: 'local' }, createdAt: 1, lastActiveAt: 1, revision: 0 });
-    const resume = vi.spyOn(h.manager, 'resumeSession');
+    const resume = vi.spyOn(h.manager.coordinator.recovery, 'resumeSession');
     const restored = vi.fn();
     h.stops.onChange((_, info) => { if (info?.state === 'waiting') restored(info); });
     h.start();
@@ -1369,7 +1370,7 @@ describe('额度压缩与原账号续跑', () => {
     h.start();
     h.manager.handle(h.client, { t: 'retry.now', sessionId: SID });
     h.manager.handle(h.client, { t: 'retry.cancel', sessionId: SID });
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.client.send.mock.calls.filter(([m]) => m.t === 'error')).toHaveLength(2);
     expect(await h.manager.switchSessionAccount(SID, 'acc-c')).toMatchObject({ ok: false, code: 409 });
     expect(h.manager.setStopOnReset(SID, 'retry')).toMatchObject({ ok: false });
@@ -1399,7 +1400,7 @@ describe('额度压缩与原账号续跑', () => {
   it('服务启动恢复不接管本进程刚收到的压缩请求，空错误也按失败处理', async () => {
     const h = setup(null, true);
     h.start();
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const r = await h.running();
     h.manager['onRunnerStopped'](SID, { kind: 'transient', reason: '' });
     r.compress('done');
@@ -1434,7 +1435,7 @@ describe('额度压缩与原账号续跑', () => {
 
   it('到点压缩后原账号再次额度用尽，产生全新的停止记录', async () => {
     const h = setup();
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     const r = await h.running();
     r.compress('done');
     await vi.waitFor(() => expect(h.stops.get(SID)?.state).toBe('retrying'));
@@ -1501,7 +1502,7 @@ describe('额度压缩与原账号续跑', () => {
     if (mode === '压缩失败') expect(result?.error).toContain('compact failed');
     expect(h.accounts.boundAccount(SID)).toBeNull();
     expect(h.configs.get(SID)).toEqual(original);
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.stops.get(SID)).toEqual(signal);
     expect(h.sent()).toEqual([]);
     expect(h.compacts()).toBe(1);
@@ -1551,11 +1552,11 @@ describe('额度压缩与原账号续跑', () => {
     h.manager.handle(h.client, { t: 'retry.cancel', sessionId: SID });
     expect(h.stops.get(SID)).not.toHaveProperty('onResetCompact');
     h.stops.set(SID, { ...h.stop, onResetCompact: undefined });
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.stops.get(SID)?.error).toContain('缺少');
     h.stops.set(SID, h.stop);
     h.accounts.valid.delete('acc-b');
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     expect(h.stops.get(SID)).toMatchObject({ state: 'waiting', error: '账号不存在' });
     expect(h.host.runners).toHaveLength(0);
     await h.manager.shutdown();

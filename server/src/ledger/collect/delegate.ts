@@ -1,7 +1,7 @@
 // 委派任务用量采集（jobs.ts 的 onUsage 挂钩）：
 // Kiro 订阅和 Kiro CLI 共享账号，但按实际请求后端记账。
 // 所有函数内部 try/catch，绝不抛错、绝不阻塞。
-import { isMainEngineId, type CachePoint, type LedgerAccountKind, type LedgerBackend } from '@cosyee/shared';
+import { isMainEngineId, ledgerPolicy, type CachePoint, type LedgerAccountKind, type LedgerBackend } from '@cosyee/shared';
 import { cachePointToRequest, emitLedgerRequest } from './common.js';
 
 export interface DelegateUsageMeta {
@@ -27,7 +27,7 @@ export function resolveDelegateRequestId(
   pointId: string,
   backendSessionId?: string | null,
 ): string {
-  if (backend === 'claude') return pointId;
+  if (ledgerPolicy(backend)?.pointScope === 'global') return pointId;
   if (pointId.includes(':')) return pointId;
   const sess = backendSessionId || 'unknown';
   return `${backend}:${sess}:${pointId}`;

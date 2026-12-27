@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { JobRecord, MonitorStats, MonitorToolStat, OrphanProcess, ToolCallRecord, ToolCallStatus } from '@cosyee/shared';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { scheduler } from '../scheduler/index.js';
 
 export type MonitorSignal =

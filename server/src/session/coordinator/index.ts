@@ -2,14 +2,30 @@ import type { Coordinator } from '../types.js';
 import { Drains, type DrainPorts } from './drain.js';
 import { sessionPhase, type PhaseFacts } from './phase.js';
 
+import { Retry, type RetryPorts } from './retry.js';
+import { Startup } from './startup.js';
+import type { RecoveryPorts } from './recovery.js';
+
 interface Ports extends DrainPorts {
+  recovery: RecoveryPorts;
+  retry: RetryPorts;
   facts(id: string): PhaseFacts;
 }
 
 class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | 'dispose'> {
-  private tails = new Map<string, Promise<void>>();
-  private generations = new Map<string, object>();
-  constructor(private readonly source: Ports) { super(source); }
+  readonly recovery: Startup;
+  readonly retry: Retry;
+  constructor(private readonly source: Ports) {
+    super(source, id => this.recovery.deferCompaction(id));
+    this.recovery = new Startup(source.recovery, this, source);
+    this.retry = new Retry(source.recovery, source.retry, this, source, this.recovery);
+  }
+
+  override dispose() {
+    this.retry.dispose();
+    this.recovery.dispose();
+    return super.dispose();
+  }
 
   state(id: string) {
     if (this.closed) return 'closed';
@@ -22,29 +38,8 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
       switching: flow.switching, handingOff: flow.handoff, draining: this.isDraining(id) });
   }
 
-  // 只串行受理，不把安全点的等待、强停或取消排在长任务后面。
-  serial<T>(id: string, action: (current: () => boolean) => Promise<T>): Promise<T | undefined> {
-    if (this.closed) return Promise.resolve(undefined);
-    let generation = this.generations.get(id);
-    if (!generation) this.generations.set(id, generation = {});
-    const previous = this.tails.get(id) ?? Promise.resolve();
-    let active = true;
-    const current = () => active && !this.closed && this.generations.get(id) === generation;
-    const result = previous.then(() => current() ? action(current) : undefined);
-    const done = () => {
-      active = false;
-      if (this.tails.get(id) === tail) {
-        this.tails.delete(id);
-        this.generations.delete(id);
-      }
-    };
-    const tail = result.then(done, done);
-    this.tails.set(id, tail);
-    return result;
-  }
-
   override forget(id: string) {
-    this.generations.delete(id);
+    this.recovery.forget(id);
     super.forget(id);
   }
 }

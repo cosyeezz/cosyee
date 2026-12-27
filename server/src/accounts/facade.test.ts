@@ -433,7 +433,6 @@ function createFullAdapterDeps(
       {
         ...baseFor('claude'),
         defaultAccountDir: () => path.join(root, 'claude', 'default-home'),
-        fetchRawQuota: async accountId => ({ kind: 'claude', accountId, sampledAt: Date.now(), raw: {} }),
         resetProbe: () => ({ ok: true }),
       },
       overrides.claude,
@@ -449,7 +448,6 @@ function createFullAdapterDeps(
     kiro: mergeDefined(
       {
         ...baseFor('kiro'),
-        fetchRawQuota: async accountId => ({ kind: 'kiro', accountId, sampledAt: Date.now(), raw: {} }),
         updateModelMap: async () => {},
         serviceStatus: () => ({ running: false }),
         serviceStart: () => ({ running: true }),
@@ -460,7 +458,6 @@ function createFullAdapterDeps(
     agy: mergeDefined(
       {
         ...baseFor('agy'),
-        fetchRawQuota: async accountId => ({ kind: 'agy', accountId, sampledAt: Date.now(), raw: {} }),
         resetProbe: () => ({ ok: true }),
       },
       overrides.agy,
@@ -469,7 +466,6 @@ function createFullAdapterDeps(
       {
         ...baseFor('codex'),
         defaultAccountDir: () => path.join(root, 'codex', 'default-home'),
-        fetchRawQuota: async accountId => ({ kind: 'codex', accountId, sampledAt: Date.now(), raw: {} }),
         resetProbe: () => ({ ok: true }),
       },
       overrides.codex,
@@ -485,7 +481,6 @@ function createFullAdapterDeps(
     codebuddy: mergeDefined(
       {
         ...baseFor('codebuddy'),
-        fetchRawQuota: async accountId => ({ kind: 'codebuddy', accountId, sampledAt: Date.now(), raw: {} }),
         createMain: () => ({ ok: true }),
       },
       overrides.codebuddy,
@@ -493,7 +488,6 @@ function createFullAdapterDeps(
     dsh: mergeDefined(
       {
         ...baseFor('dsh'),
-        fetchRawQuota: async accountId => ({ kind: 'dsh', accountId, sampledAt: Date.now(), raw: {} }),
       },
       overrides.dsh,
     ),
@@ -537,7 +531,9 @@ it('七类引擎均声明登录环境，能否启动只由登记表决定', () =
       expect(spec.args).toBeTypeOf('function');
       expect(['vm', 'host', 'none']).toContain(spec.browser);
       expect(spec.port).toBeDefined();
-      if (supportsVm(type) && kind !== 'codex') expect(spec).toMatchObject({ browser: 'vm', port: null });
+      if (kind === 'pi') expect(spec).toMatchObject({ browser: method.id === 'oauth' ? 'vm' : 'none', port: null });
+      else if (kind === 'dsh') expect(spec).toMatchObject(method.id === 'account' ? { browser: 'host', port: 1455 } : { browser: 'none', port: null });
+      else if (supportsVm(type) && kind !== 'codex') expect(spec).toMatchObject({ browser: 'vm', port: null });
     }
   }
   expect(types).toEqual(new Set(MAIN_ENGINE_IDS));
@@ -923,17 +919,11 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
 
     const resetSpy = vi.fn().mockReturnValue({ cleared: true });
     const modelMapSpy = vi.fn().mockReturnValue({ updated: true });
-    const rawQuotaSpy = vi.fn().mockResolvedValue({
-      kind: 'claude',
-      accountId: 'acc1',
-      sampledAt: 123456,
-      raw: { utilization: 0.42 },
-    });
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
-        claude: { resetProbe: resetSpy, fetchRawQuota: rawQuotaSpy },
+        claude: { resetProbe: resetSpy },
         api: { updateModelMap: modelMapSpy },
       }),
     });
@@ -941,12 +931,11 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
 
     const caps = facade.capabilities();
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
-    for (const hostOnlyKind of ['pi', 'dsh', 'codebuddy'] as const) {
-      expect(supportsVm(hostOnlyKind)).toBe(false);
+    for (const hostOnlyKind of ACCOUNT_KINDS.filter(k => !supportsVm(ACCOUNT_KIND_ENGINE[k]))) {
       expect(caps[hostOnlyKind].places).toEqual(['host']);
       expect(caps[hostOnlyKind].vmUnavailableReason).toBeTruthy();
     }
-    for (const dualKind of ['claude', 'api', 'kiro', 'agy', 'codex'] as const) {
+    for (const dualKind of ACCOUNT_KINDS.filter(k => supportsVm(ACCOUNT_KIND_ENGINE[k]))) {
       expect(caps[dualKind].places).toEqual(['host', 'vm']);
       expect(caps[dualKind].vmUnavailableReason).toBeUndefined();
     }
@@ -993,9 +982,6 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     await expect(
       facade.runAction('acc1', 'service-status', { kind: 'claude' }),
     ).rejects.toThrow(/未声明动作/);
-
-    const quota = await facade.fetchRawQuota('acc1', { kind: 'claude', refresh: true });
-    expect(quota.raw).toEqual({ utilization: 0.42 });
   });
 
   it('A2：boundSessions > 0 不阻止移除与换位置（仍在 usage 返回），running > 0 才阻止', async () => {
@@ -4508,7 +4494,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       },
       pi: {
         family: 'pi',
-        places: ['host'],
+        places: supportsVm('pi') ? ['host', 'vm'] : ['host'],
         canMoveLocalDefault: false,
         supportsQuota: false,
         supportsRelogin: true,
@@ -4518,7 +4504,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         loginMethods: [
           {
             id: 'oauth',
-            places: ['host'],
+            places: supportsVm('pi') ? ['host', 'vm'] : ['host'],
             fields: [
               { name: 'provider', type: 'text', required: true },
               { name: 'label', type: 'text', required: false },
@@ -4526,7 +4512,7 @@ describe('返工 5：独立复核必修项与补测', () => {
           },
           {
             id: 'apiKey',
-            places: ['host'],
+            places: supportsVm('pi') ? ['host', 'vm'] : ['host'],
             needsApiKey: true,
             fields: [
               { name: 'provider', type: 'text', required: true },
@@ -4536,7 +4522,7 @@ describe('返工 5：独立复核必修项与补测', () => {
           },
           {
             id: 'custom',
-            places: ['host'],
+            places: supportsVm('pi') ? ['host', 'vm'] : ['host'],
             needsApiKey: true,
             fields: [
               { name: 'baseUrl', type: 'url', required: true },
@@ -4549,7 +4535,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       },
       codebuddy: {
         family: 'codebuddy',
-        places: ['host'],
+        places: supportsVm('codebuddy') ? ['host', 'vm'] : ['host'],
         canMoveLocalDefault: false,
         supportsQuota: true,
         supportsRelogin: true,
@@ -4557,13 +4543,13 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsModels: true,
         actions: ['create-main'],
         loginMethods: [
-          { id: 'browser', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'browser', places: supportsVm('codebuddy') ? ['host', 'vm'] : ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           { id: 'importLocal', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
         ],
       },
       dsh: {
         family: 'dsh',
-        places: ['host'],
+        places: supportsVm('dsh') ? ['host', 'vm'] : ['host'],
         canMoveLocalDefault: false,
         supportsQuota: true,
         supportsRelogin: true,
@@ -4571,10 +4557,10 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsModels: true,
         actions: [],
         loginMethods: [
-          { id: 'account', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'account', places: supportsVm('dsh') ? ['host', 'vm'] : ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           {
             id: 'apiKey',
-            places: ['host'],
+            places: supportsVm('dsh') ? ['host', 'vm'] : ['host'],
             needsApiKey: true,
             fields: [
               { name: 'apiKey', type: 'secret', required: true },

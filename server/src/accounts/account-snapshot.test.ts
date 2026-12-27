@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
-import type { AccountFamilyStates, AccountKey } from '../../../shared/src/protocol.js';
+import { familyForBackend, hasImplicitHostDefault, type AccountFamilyStates, type AccountKey } from '../../../shared/src/protocol.js';
 import { makeSubagentAccountPatch } from '../../../shared/src/subagentAccountPatch.js';
 import { AccountDatabase, type AccountCommit, type AccountRecord, type AccountSnapshot } from './database.js';
 import * as subagents from './subagent-accounts.js';
@@ -34,6 +34,43 @@ function event(s: AccountSnapshot, patch: Partial<AccountCommit> = {}): AccountC
   };
 }
 
+describe('账号来源合同', () => {
+  // 引擎、存储族、隐式目录、展示本机默认、额度、积分、探测、未知登录委派、本机未知自动选中、虚拟机未知自动选中。
+  const matrix = [
+    ['claude', 'claude', true, true, 'failed', false, true, false, false, false],
+    ['agy', 'agy', false, false, 'failed', false, true, true, true, true],
+    ['codex', 'codex', false, true, 'failed', false, true, true, false, true],
+    ['pi', 'pi', false, false, 'unavailable', false, false, false, true, true],
+    ['codebuddy', 'codebuddy', false, false, 'failed', true, false, true, true, true],
+    ['dsh', 'dsh', false, false, 'failed', false, false, true, true, true],
+    ['kirocli', 'claude', false, false, 'failed', false, true, false, false, false],
+  ] as const;
+  for (const [engine, family, implicit, local, quota, credits, probe, delegate, host, vm] of matrix) {
+    it(engine, () => {
+      expect(familyForBackend(engine)).toBe(family);
+      expect(hasImplicitHostDefault(engine)).toBe(implicit);
+      const observation = mergeObservation(family, undefined, { at: 5, quotaFailed: true, creditsFailed: true,
+        resetProbe: { enabled: true, window: '5h', state: 'idle' } });
+      expect(observation.quota.status).toBe(quota);
+      expect(observation.credits?.status).toBe(credits ? 'failed' : undefined);
+      expect(!!observation.resetProbe).toBe(probe);
+      const api = engine === 'kirocli' ? { kind: 'kiro' as const } : undefined;
+      const localRow = new AccountSnapshotIndex(state([account(family, 'default')])).snapshot().rows[0];
+      expect(!!localRow && !api).toBe(local);
+      for (const place of ['host', 'vm'] as const) {
+        const index = new AccountSnapshotIndex(state([account(family, 'acct', 1, { place, observation, api })]));
+        expect(index.snapshot().rows[0].login.status).toBe('unknown');
+        expect(index.activeId(family)).toBe((place === 'host' ? host : vm) ? 'acct' : null);
+        expect(index.subagentAccounts(true).length).toBe(delegate ? 1 : 0);
+      }
+      const logged = new AccountSnapshotIndex(state([account(family, 'acct', 1, { api })]));
+      expect(logged.subagentAccounts(true).map(a => a.group)).toEqual([api ? 'kiro' : family]);
+      const competing = new AccountSnapshotIndex(state([account(family, 'first', 1, { observation, api }), account(family, 'second', 2)]));
+      expect(competing.activeId(family)).toBe(host && engine !== 'pi' ? 'first' : 'second');
+    });
+  }
+});
+
 describe('AccountSnapshotIndex', () => {
   it('Claude 族墓碑的快照及增量保留清理需要的对外类型', () => {
     const records = (['api', 'kiro', 'codebuddy'] as const).map((kind, i) =>
@@ -44,6 +81,44 @@ describe('AccountSnapshotIndex', () => {
     const expected = records.map(({ id }) => ({ family: 'claude', id, kind: id === 'kiro' ? 'kiro' : 'api', label: '', removedAt: 10 }));
     expect(delta.removedUpserts).toEqual(expect.arrayContaining(expected));
     expect(new AccountSnapshotIndex(changed).snapshot().removed).toEqual(expect.arrayContaining(expected));
+  });
+
+  it('Pi 同身份按位置展示，本机未装时未知登录的虚拟机账号也可作默认', () => {
+    const rows = [account('pi', 'local', 1, { place: 'host', identityHash: 'same' }),
+      account('pi', 'guest', 2, { place: 'vm', identityHash: 'same', observation: undefined })];
+    const initial = state(rows);
+    initial.active.pi = 'local';
+    const index = new AccountSnapshotIndex(initial, { families: () => ({ pi: { installed: false, duplicates: 0 } }) });
+    expect(index.snapshot().rows.map(a => a.id).sort()).toEqual(['guest', 'local']);
+    expect(index.activeId('pi')).toBe('guest');
+  });
+
+  it('Kiro 同一登录仅大小写不同时合并为一行', () => {
+    const rows = ['K@Example.test', 'k@example.test'].map((kiroEmail, i) => account('claude', 'k' + i, i + 1, { api: { kind: 'kiro', kiroEmail } }));
+    expect(new AccountSnapshotIndex(state(rows)).snapshot().rows.map(a => a.id)).toEqual(['k0']);
+  });
+
+  it('DeepSeek 同身份按位置计数，未安装时跳过本机，虚拟机未知登录也能成为默认', () => {
+    const rows = (['host', 'vm', 'vm'] as const).map((place, i) => account('dsh', 'row' + i, i + 1, { place, identityHash: 'same' }));
+    rows[1].observation = undefined;
+    const initial = state(rows);
+    initial.active.dsh = 'row0';
+    const index = new AccountSnapshotIndex(initial, { families: () => ({ dsh: { installed: false, duplicates: 0 } }) });
+    expect(index.activeId('dsh')).toBe('row1');
+    expect(index.snapshot().families.dsh.duplicates).toBe(1);
+  });
+
+  it('CodeBuddy 按位置去重，本机没装时保留未观测的虚拟机候选，桥接不采用客体登录', () => {
+    const host = account('codebuddy', 'host', 1, { place: 'host', identityHash: 'same' });
+    const guest = account('codebuddy', 'guest', 2, { place: 'vm', identityHash: 'same', observation: undefined });
+    const main = account('claude', 'main', 3, { api: { kind: 'codebuddy', codebuddyAccountId: 'guest' } });
+    const initial = state([host, guest, main]);
+    initial.active.codebuddy = 'host';
+    const index = new AccountSnapshotIndex(initial, { families: () => ({ codebuddy: { installed: false } } as Partial<AccountFamilyStates>) });
+    expect(index.snapshot().rows.map(a => a.id).sort()).toEqual(['guest', 'host', 'main']);
+    expect(index.activeId('codebuddy')).toBe('guest');
+    guest.observation = mergeObservation('codebuddy', undefined, { at: 10, login: { status: 'loggedIn' } });
+    expect(new AccountSnapshotIndex(initial).snapshot().rows.find(a => a.id === 'main')?.login.status).not.toBe('loggedIn');
   });
 
   it('Codex 两处同身份各占一行；本机没装命令行时默认落到虚拟机账号，装好后换回', () => {
@@ -390,10 +465,10 @@ describe('AccountSnapshotIndex', () => {
       { backend: 'claude', id: 'k', label: 'k@example.test', group: 'kiro' },
       { backend: 'claude', id: 'same', label: '备注', group: 'claude' },
       { backend: 'claude', id: 'main', label: 'CodeBuddy · Nick', group: 'api' },
-      { backend: 'agy', id: 'same', label: 'agy@example.test', group: 'agy' },
+      { backend: 'agy', id: 'same', label: 'agy@example.test', group: 'agy', subscription: true },
       { backend: 'codex', id: 'same', label: 'same', group: 'codex' },
-      { backend: 'codebuddy', id: 'same', label: 'Nick', group: 'codebuddy' },
-      { backend: 'dsh', id: 'same', label: 'API Key · example.test:8443', group: 'dsh' },
+      { backend: 'codebuddy', id: 'same', label: 'Nick', group: 'codebuddy', subscription: true },
+      { backend: 'dsh', id: 'same', label: 'API Key · example.test:8443', group: 'dsh', subscription: false },
       { backend: 'pi', id: 'same', label: 'mock', group: 'pi', subscription: true },
       { backend: 'pi', id: 'key', label: 'mock', group: 'pi', subscription: false },
       { backend: 'pi', id: 'custom', label: 'Custom', group: 'pi', subscription: false },

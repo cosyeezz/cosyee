@@ -4,7 +4,6 @@ import { ADAPTER_DECLARATIONS } from '../../declarations.js';
 import { ENGINE_LABELS, REQUIRED_CAPS, type EngineAccountInfo } from '@cosyee/shared';
 import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type EngineAdapter,
   type GuestInstall, type Placement } from '../../../contract.js';
-import { isIsolatedDir } from '../../../../accounts/isolated.js';
 import { isTesting } from '../../../runtime/diagnostic.js';
 import { withLoginForward } from '../../../runtime/loginForward.js';
 import { childEnv, siteEnv, type Cli } from './rpc.js';
@@ -73,7 +72,7 @@ type Migrate = (o: { sessionId: string; fromAccountId: string; toAccountId: stri
   Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }>;
 
 export function createAdapter(type: Family, options: HostOptions, createDriver: EngineAdapter['createDriver'],
-  root: (dir: string) => string, migrate: Migrate): CliAdapter {
+  root: (dir: string) => string, isIsolatedDir: (dir: string, type: Family) => boolean, migrate: Migrate): CliAdapter {
   const codex = type === 'codex';
   const label = ENGINE_LABELS[type];
   const kind = codex ? 'thread' : 'session';
@@ -143,7 +142,7 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
   }
 
   return {
-    type, label, icon: type, history: 'runtime', accounts, directory, site, createDriver, watchAccounts: options.watchAccounts,
+    type, label, icon: type, history: ADAPTER_DECLARATIONS[type].history, accounts, directory, site, createDriver, watchAccounts: options.watchAccounts,
     capabilities: [...REQUIRED_CAPS, ...ADAPTER_DECLARATIONS[type].optional].map(id => ({ id, version: 1 })),
     async defaultAccount({ preferDelegate }) {
       const entries = list();

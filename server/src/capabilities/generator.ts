@@ -1,11 +1,11 @@
-import type { CachePoint, SubagentAccountOption } from '@cosyee/shared';
+import { singleUseText, type SingleUseEngine as Backend } from '../engine/adapters/declarations.js';
+import { backendForGroup, isDelegateAccountGroup, type CachePoint, type SubagentAccountOption } from '@cosyee/shared';
 import type { TextRouteStep, TranslateRunner, TranslateRunnerFactory, TranslateUsageMeta } from '../translate/engine.js';
 import { digest, scopeKey, type Binding } from './access.js';
 import { cleanKeywords } from './discovery.js';
 import { requireSafe } from './files.js';
 import type { WordRoute } from './service.js';
 
-type Backend = 'claude' | 'pi';
 type Pinned = { backend: Backend; step: TextRouteStep; account: string; generation: number };
 // A legacy factory may lack account evidence. Generation then fails before run().
 export interface KeywordRunner extends TranslateRunner {
@@ -39,8 +39,8 @@ export class KeywordRoutes {
   private readonly latest = new Map<string, Pinned>();
   constructor(private readonly options: Options) {}
   private pin(a: SubagentAccountOption | undefined, model: unknown): Pinned | undefined {
-    if (!a || !validModel(model) || (a.backend !== 'claude' && a.backend !== 'pi')) return;
-    if (a.backend === 'pi' ? a.group !== 'pi' : !['api','claude','kiro'].includes(a.group)) return;
+    if (!a || !validModel(model) || !singleUseText(a.backend)) return;
+    if (!isDelegateAccountGroup(a.group) || backendForGroup(a.group) !== a.backend) return;
     const generation = this.options.generation(a.backend, a.id);
     if (!generation || !Number.isSafeInteger(generation)) return;
     return { backend: a.backend, account:a.id, generation, step:{ backend:a.backend, group:a.group, model } };

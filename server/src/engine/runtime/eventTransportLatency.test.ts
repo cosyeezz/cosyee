@@ -24,14 +24,14 @@ async function batch(arm: Arm, id: string, count: number, gapMs: number) {
   await arm.flush();
   const label = carrier + ' ' + id;
   expect(stream.seq - after.seq, label + ' Session 丢帧或重复发布').toBe(count);
-  expect(frames.length, label + ' Bridge 排空后仍有积压、丢帧或重复').toBe(count);
+  expect(frames.length, label + ' 订阅排空后仍有积压、丢帧或重复').toBe(count);
   const times = frames.map(({ at, msg }, i) => {
     const where = label + ' 第 ' + (i + 1) + ' 帧';
-    if (msg.t !== 'event' || msg.sessionId !== arm.sessionId) throw new Error(where + ' 类型或会话错误');
+    if (msg.kind !== 'message' || msg.sessionId !== arm.sessionId) throw new Error(where + ' 类型或会话错误');
     if (msg.epoch !== after.epoch || msg.seq !== after.seq + i + 1) throw new Error(where + ' epoch/seq 不连续');
-    const part = assistantText(msg.e);
+    const part = assistantText(msg.data);
     if (!part?.delta || !part.text || Buffer.byteLength(part.text) !== 1024
-        || JSON.stringify(msg.e) !== JSON.stringify(delta(texts[i]))) throw new Error(where + ' 内容或顺序错误');
+        || JSON.stringify(msg.data) !== JSON.stringify(delta(texts[i]))) throw new Error(where + ' 内容或顺序错误');
     if (at < sent[i] || !Number.isFinite(at - sent[i])) throw new Error(where + ' 时间戳无效');
     return at - sent[i];
   });
@@ -114,10 +114,10 @@ async function benchmark(large: boolean) {
   }
 }
 
-it('直连、Link Duplex 和回环 WebSocket 经 Session 到 Bridge 的正常与突发增量逐帧配对', () => benchmark(false));
+it('直连、Link Duplex 和回环 WebSocket 经 Session 到订阅端 的正常与突发增量逐帧配对', () => benchmark(false));
 if (perf === '1') it('大样本配对额外 P95 ≤ 50 ms', () => benchmark(true), 120_000);
 
-it('Duplex 原样重放同一 Link 序号，Session 和 Bridge 都只接收一次', async () => {
+it('Duplex 原样重放同一 Link 序号，Session 和订阅端 都只接收一次', async () => {
   await withTransports(async ({ duplex }) => {
     const socket = duplex.memory!.sockets[0];
     let packet: Buffer | undefined;

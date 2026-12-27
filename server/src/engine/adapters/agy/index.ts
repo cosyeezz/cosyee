@@ -1,10 +1,9 @@
-import { isIsolatedDir, isolatedAccountsRoot } from '../../../accounts/isolated.js';
-import { agyAccountsRoot } from '../../../paths.js';
-import { migrateSession } from '../../../delegate/migrate/agy.js';
+import { migrateSession } from './migrate.js';
 import { createAdapter, type HostOptions } from '../codex/common/host.js';
 import { createAgyDriver, type AgyOptions } from './driver.js';
 
-export function createAgyAdapter(options: HostOptions & AgyOptions) {
+export function createAgyAdapter(options: HostOptions & AgyOptions, root: (dir: string) => string,
+  isIsolatedDir: Parameters<typeof createAdapter>[4]) {
   return createAdapter('agy', options, async ctx => createAgyDriver(ctx, options),
-    dir => isIsolatedDir(dir, 'agy') ? isolatedAccountsRoot('agy') : agyAccountsRoot(), migrateSession);
+    root, isIsolatedDir, migrateSession);
 }

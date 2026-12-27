@@ -29,7 +29,7 @@ describe('M10：空闲时 CLI 异常退出不登记停止', () => {
     expect(f.starts()).toHaveLength(1);
 
     await vi.advanceTimersByTimeAsync(70_000);
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     await vi.advanceTimersByTimeAsync(500);
 
     expect(h.stop).toBeNull();
@@ -52,7 +52,7 @@ describe('M10：空闲时 CLI 异常退出不登记停止', () => {
     expect(f.starts()).toHaveLength(1);
 
     await vi.advanceTimersByTimeAsync(70_000);
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     await until(() => f.starts().length === 2, '到点后应自动重启并续跑');
     await until(() => f.received().length >= 3, '应发出自动重试消息');
   }, 30_000);
@@ -70,7 +70,7 @@ describe('M10：空闲时 CLI 异常退出不登记停止', () => {
 
     expect(h.stop?.state).not.toBe('waiting');
     await vi.advanceTimersByTimeAsync(70_000);
-    await h.manager.pollRetries();
+    await h.manager.coordinator.retry.poll();
     await vi.advanceTimersByTimeAsync(500);
     expect(h.stop?.state).not.toBe('waiting');
     expect(f.starts()).toHaveLength(1);

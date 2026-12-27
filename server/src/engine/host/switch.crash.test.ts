@@ -53,6 +53,7 @@ async function settled(h: Host, to: string, first = 'HOLD 进行中') {
   h.send('之后再聊');
   await until(() => log().at(-1) === '之后再聊');
   await idle(h);
+  expect(log().slice(2).join('').replace(/\s/g, '')).toBe('续跑排队甲排队乙之后再聊');
   expect(f.starts().at(-1)).toMatchObject({ account: to === B ? `claude-${B}` : 'claude', resume: true });
 }
 
@@ -74,6 +75,7 @@ it('有回合在跑、有排队：停下换号，续跑后按原序发排队消�
 });
 
 it.each([
+  ['换号暂扣已落库、意图还未记下', 'intent', 1, true, A],
   ['意图刚记下', 'intent', 1, false, A],
   ['已停下、还没迁移', 'intent', 2, true, A],
   ['迁移刚开始', 'intent', 2, false, A],
@@ -83,7 +85,7 @@ it.each([
 ] as const)('%s时断电：重启后两边绑定一致，续跑一次，排队消息按原序发出', async (_name, at, nth, before, to) => {
   const h = await busy();
   const copy = at === 'bind' ? f.crashAt(h.sessionStore, 'bind', { before, nth })
-    : at === 'resume' ? f.crashAt(h.manager, 'resumeSession', { before, nth }) : f.crashAt(h.store, at, { before, nth });
+    : at === 'resume' ? f.crashAt(h.manager.coordinator.recovery, 'resumeSession', { before, nth }) : f.crashAt(h.store, at, { before, nth });
   void swap(h);
   const home = await copy;
   await h.close();

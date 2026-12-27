@@ -1,7 +1,8 @@
-import { isDelegateBackendId, isDelegateEffort, type DelegateBackendId } from '@cosyee/shared';
+import { delegatePolicy, isDelegateBackendId, isDelegateEffort, scheduledViaSession, type DelegateBackendId } from '@cosyee/shared';
 import type { Manager } from '../../claude/manager.js';
 import type { BackendResult } from '../../delegate/backend.js';
 import type { LegacySessionPort, LegacyTurnRequest, LegacyTurnResult } from '../../scheduler/legacySession.js';
+import { delegateEfforts } from '../../workspaces.js';
 import { assistantText, cancelMessage } from '../consumers/turn.js';
 import type { EngineSession } from '../contract.js';
 import type { Store } from '../runtime/store.js';
@@ -208,7 +209,8 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     if (before.kind === 'ended') return ended(before, s, false);
     if (before.kind !== 'absent') return { state: 'unknown', reason: '上次运行的回合没有结束记录' };
     if (marked(s, r.runId)) return { state: 'unknown', reason: '上次运行的消息记录已不在会话里' };
-    const effort = isDelegateEffort(r.effort) ? r.effort : engine === 'codex' ? null : 'none';
+    const effort = !delegateEfforts(engine, 'task').length ? null
+      : isDelegateEffort(r.effort) ? r.effort : delegatePolicy(engine).effort === 'extended' ? null : 'none';
     const resume = { model: r.model || null, effort } as const;
     let accepted = false;
     for (;;) {
@@ -261,7 +263,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     run(r) {
       r.signal.throwIfAborted();
       const engine = r.engine;
-      if (engine !== 'claude' && !isDelegateBackendId(engine)) {
+      if (!isDelegateBackendId(engine)) {
         return Promise.resolve({ state: 'unavailable', cause: 'not-found', reason: '未知委派后端' });
       }
       const key = r.sessionId + '\0' + r.runId;
@@ -305,7 +307,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
             for (const w of current.waiters) w.onAccepted(accountId);
           },
         };
-        current.promise = (engine === 'claude' ? runClaude(shared) : runDelegate(shared, engine));
+        current.promise = (scheduledViaSession(engine) ? runClaude(shared) : runDelegate(shared, engine));
         current.promise.then(
           result => {
             if (inflight.get(key) === current) inflight.delete(key);

@@ -35,7 +35,7 @@ type RecoveryPlan =
   | { action: 'deliver-only'; startVm: boolean; releaseRestart: boolean }
   | {
     action: 'resume'; startVm: boolean; phase: Exclude<InflightPhase, 'waiting-user'>;
-    head: 'separate'; onAccepted: { release: readonly ['imported', 'compact', 'restart']; deliver: 'fifo' };
+    head: 'separate'; onAccepted: { release: readonly ['compact', 'restart']; deliver: 'fifo' };
   };
 
 // Manager.recoverInterrupted / recoverIdleRestartQueues / resumeBoundSession。
@@ -55,7 +55,7 @@ export function recoveryPlan(f: RecoveryFacts): RecoveryPlan {
     // 决策 123：头不继承旧暂扣；信箱在受理头的事务中只解除上次运行遗留的原因。
     return {
       action: 'resume', phase: f.phase, startVm: f.vm, head: 'separate',
-      onAccepted: { release: ['imported', 'compact', 'restart'], deliver: 'fifo' },
+      onAccepted: { release: ['compact', 'restart'], deliver: 'fifo' },
     };
   }
   if (f.stop || f.stopError || f.runner || f.missingCwd) return none;

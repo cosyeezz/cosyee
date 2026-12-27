@@ -293,6 +293,19 @@ describe('沙箱客户端流式 HTTP 与进程转发', () => {
     } finally { pair.close(); }
   });
 
+  it('withSandboxIO 后台进程申请租约不启动虚拟机', async () => {
+    const pair = await openPair();
+    try {
+      const starts: boolean[] = [];
+      const stopped = new Error('虚拟机已停止');
+      const client = await withSandboxIO(async () => ({ driver: {} as never }), {
+        async acquire(_, options) { starts.push(options.start); throw stopped; },
+      })(clientLink(pair), {} as never, {} as never, {} as never);
+      await expect(client.backgroundSpawn('codebuddy', ['--acp'])).rejects.toBe(stopped);
+      expect(starts).toEqual([false]);
+    } finally { pair.close(); }
+  });
+
   it('withSandboxIO 保留驱动连接并注入 fetch/spawn', async () => {
     const pair = await openPair();
     try {

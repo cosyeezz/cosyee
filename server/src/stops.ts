@@ -1,6 +1,6 @@
 // 会话因错误停止的记录与错误分类。
 // 数据存在 state.json 的 stops 里，按 sessionId 索引；服务重启时把 retrying 状态的记录改回 waiting。
-import { isMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
+import { DEFAULT_MAIN_ENGINE, storedMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
 import type { StateStore } from './workspaces.js';
 
 /** 额度用尽时在 resetsAt 之后额外等待的缓冲时间（毫秒） */
@@ -108,8 +108,8 @@ function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | 
   if (phase !== 'switching-out' && phase !== 'compacting' && phase !== 'switching-back') return;
   if (!isCompactTarget(target) || !nonempty(originalAccount) || originalAccount === target.account) return;
   const effortEngine = c?.engine ?? (b?.kind === 'engine' && b.binding ? b.binding.engine : undefined);
-  const effortOk = isMainEffort(isMainEngineId(effortEngine) ? effortEngine : 'claude', c?.effort);
-  if (!nonempty(c?.model) || !effortOk) return;
+  const effort = storedMainEffort(isMainEngineId(effortEngine) ? effortEngine : DEFAULT_MAIN_ENGINE, c?.effort);
+  if (!nonempty(c?.model) || !effort) return;
   let originalBinding: QuotaCompactSnapshot['originalBinding'];
   if (b?.kind === 'claude' && (b.boundAccount === null || nonempty(b.boundAccount))) {
     if (c.engine !== undefined && c.engine !== 'claude') return;
@@ -124,7 +124,7 @@ function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | 
   return {
     phase, target: cloneTarget(target), originalAccount, originalBinding,
     originalConfig: {
-      model: c.model, effort: c.effort,
+      model: c.model, effort,
       ...(c.engine && { engine: c.engine }),
       ...(typeof c.ultracode === 'boolean' && { ultracode: c.ultracode }),
       ...((c.permissionMode === 'auto' || c.permissionMode === 'plan') && { permissionMode: c.permissionMode }),
@@ -233,9 +233,27 @@ export class StopStore {
     return copy;
   }
 
-  isCurrent(sessionId: string, snapshot: StopInfo): boolean {
+  isCurrent(sessionId: string, snapshot: StopInfo | null): boolean {
     const current = this.store.state.stops[sessionId];
-    return !!current && this.originals.get(snapshot) === current;
+    return snapshot === null ? !current : !!current && this.originals.get(snapshot) === current;
+  }
+
+  /** 快照本身作为不透明操作号，不暴露存储中的可变对象。 */
+  operation(sessionId: string, held: StopInfo): StopInfo | null {
+    return this.isCurrent(sessionId, held) ? held : null;
+  }
+
+  /** 监听器可能同步改期。只有写后仍属于调用方，才允许继续收尾或通知。 */
+  replaceIfCurrent(sessionId: string, held: StopInfo | null, next: StopInfo): StopInfo | undefined;
+  replaceIfCurrent(sessionId: string, held: StopInfo | null, next: null): boolean;
+  replaceIfCurrent(sessionId: string, held: StopInfo | null, next: StopInfo | null) {
+    if (!this.isCurrent(sessionId, held)) return next ? undefined : false;
+    if (!next) {
+      this.clear(sessionId);
+      return this.isCurrent(sessionId, null);
+    }
+    const written = this.writeSnapshot(sessionId, next);
+    return this.isCurrent(sessionId, written) ? written : undefined;
   }
 
   get(sessionId: string): StopInfo | null {
@@ -262,6 +280,15 @@ export class StopStore {
     this.store.save();
     this.notify(sessionId, null);
     return true;
+  }
+
+  /** 轮询多数时候没有到期项，仅为候选记录制作带身份的副本。 */
+  matching(matches: (info: Readonly<StopInfo>) => boolean): StopEntry[] {
+    const entries: StopEntry[] = [];
+    for (const [sessionId, info] of Object.entries(this.store.state.stops)) {
+      if (matches(info)) entries.push({ sessionId, info: this.snapshot(info) });
+    }
+    return entries;
   }
 
   list(): StopEntry[] {

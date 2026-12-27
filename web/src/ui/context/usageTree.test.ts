@@ -113,11 +113,12 @@ describe('computeUsageTree', () => {
   });
 
   it('混合计费时订阅来源标 equivalent；全按订阅时不标', () => {
-    const mixed = computeUsageTree({ ...fixture(), billing: 'api' });
+    const subagentAccounts = [{ backend: 'codex', group: 'codex', id: 'c', label: 'C', subscription: true }] as const;
+    const mixed = computeUsageTree({ ...fixture(), subagentAccounts, billing: 'api' });
     expect(mixed.main.equivalent).toBe(false);
     expect(mixed.subs.children.map((n) => n.equivalent)).toEqual([true, false]);
 
-    const all = computeUsageTree({ ...fixture(), billing: 'subscription' });
+    const all = computeUsageTree({ ...fixture(), subagentAccounts, billing: 'subscription' });
     expect(all.main.equivalent).toBe(false);
     expect(all.subs.children.map((n) => n.equivalent)).toEqual([false, false]);
   });
@@ -275,6 +276,17 @@ describe('computeUsageTree', () => {
 describe('computeUsageTree 合并服务端活动汇总', () => {
   const summaryOf = (subagents: SessionActivity['subagents']): SessionActivity => ({
     version: 'v1', subagents, skills: [], mcp: [], toolCalls: {}, skillCalls: {},
+  });
+
+  it('加载历史轮次前后，落盘的委派都按活动摘要中的实际账号标等价', () => {
+    const base = fixture();
+    const activity = summaryOf([{ toolUseId: 'tu-c1', title: '小改动', delegate: true, status: 'done', turn: 0,
+      route: { backend: 'codex', accountId: 'c' } }]);
+    for (const turns of [[], base.turns.slice(0, 1)]) {
+      const r = computeUsageTree({ ...base, turns, activity, billing: 'api',
+        subagentAccounts: [{ backend: 'codex', group: 'codex', id: 'c', label: 'C', subscription: true }] });
+      expect(r.subs.children.find(n => n.source === 'codex')?.equivalent).toBe(true);
+    }
   });
 
   it('没有用量的子代理（未加载的轮 / 刚派发）也列出来，标 noUsage，不改变合计，turnIdx 用全量序号', () => {

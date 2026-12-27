@@ -40,6 +40,9 @@ const flush = async () => {
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
 };
 
+type Receipt = Awaited<ReturnType<typeof api.applyToolProfile>>;
+const receipt = (state: SubagentState): Receipt => ({ ok: true, state, disabledTools: [], disabledAgents: state.disabledAgents ?? [] });
+
 function deferred<T>() {
   let resolve!: (v: T) => void;
   let reject!: (e: unknown) => void;
@@ -101,9 +104,9 @@ describe('useSubagents', () => {
 
   it('快速连续切换（竞态）：先发请求慢、后发请求快，旧响应不覆盖新状态', async () => {
     vi.spyOn(api, 'subagents').mockResolvedValueOnce(mkState());
-    const slowFirst = deferred<{ ok: true; state: SubagentState }>();
-    const fastSecond = deferred<{ ok: true; state: SubagentState }>();
-    vi.spyOn(api, 'saveSubagents')
+    const slowFirst = deferred<Receipt>();
+    const fastSecond = deferred<Receipt>();
+    vi.spyOn(api, 'applyToolProfile')
       .mockReturnValueOnce(slowFirst.promise)
       .mockReturnValueOnce(fastSecond.promise);
 
@@ -119,12 +122,12 @@ describe('useSubagents', () => {
     expect(h.get().subagents?.config.delegate.default).toEqual(agyRoute);
 
     // 后发的先返回
-    fastSecond.resolve({ ok: true, state: mkState({ config: cfg2 }) });
+    fastSecond.resolve(receipt(mkState({ config: cfg2 })));
     await flush();
     expect(h.get().subagents?.config.delegate.default).toEqual(agyRoute);
 
     // 先发的后返回，必须被忽略
-    slowFirst.resolve({ ok: true, state: mkState({ config: cfg1 }) });
+    slowFirst.resolve(receipt(mkState({ config: cfg1 })));
     await flush();
     expect(h.get().subagents?.config.delegate.default).toEqual(agyRoute);
   });
@@ -133,7 +136,7 @@ describe('useSubagents', () => {
     vi.spyOn(api, 'subagents')
       .mockResolvedValueOnce(mkState())
       .mockRejectedValueOnce(new Error('network down'));
-    vi.spyOn(api, 'saveSubagents').mockRejectedValueOnce(new Error('save failed'));
+    vi.spyOn(api, 'applyToolProfile').mockRejectedValueOnce(new Error('save failed'));
 
     const h = mountHook();
     await flush();
@@ -147,9 +150,9 @@ describe('useSubagents', () => {
 
   it('先发请求失败不打扰也不回滚后续已发出的新切换请求', async () => {
     vi.spyOn(api, 'subagents').mockResolvedValueOnce(mkState());
-    const failFirst = deferred<{ ok: true; state: SubagentState }>();
-    const okSecond = deferred<{ ok: true; state: SubagentState }>();
-    vi.spyOn(api, 'saveSubagents')
+    const failFirst = deferred<Receipt>();
+    const okSecond = deferred<Receipt>();
+    vi.spyOn(api, 'applyToolProfile')
       .mockReturnValueOnce(failFirst.promise)
       .mockReturnValueOnce(okSecond.promise);
 
@@ -166,7 +169,7 @@ describe('useSubagents', () => {
     expect(h.flash).not.toHaveBeenCalled();
     expect(h.get().subagents?.config.delegate.default).toEqual(agyRoute);
 
-    okSecond.resolve({ ok: true, state: mkState({ config: cfg2 }) });
+    okSecond.resolve(receipt(mkState({ config: cfg2 })));
     await flush();
     expect(h.get().subagents?.config.delegate.default).toEqual(agyRoute);
   });
@@ -209,7 +212,7 @@ describe('useSubagents', () => {
   it('带 cwd 请求并在切换工作区时重新拉取；保存设置也带 cwd', async () => {
     const getSpy = vi.spyOn(api, 'subagents').mockResolvedValue(mkState());
     const nextCfg = mkCfg(claudeRoute);
-    const saveSpy = vi.spyOn(api, 'saveSubagents').mockResolvedValue({ ok: true, state: mkState({ config: nextCfg }) });
+    const saveSpy = vi.spyOn(api, 'applyToolProfile').mockResolvedValue(receipt(mkState({ config: nextCfg })));
 
     const h = mountHook(vi.fn(), 'F:\\proj-a');
     await flush();
@@ -217,7 +220,7 @@ describe('useSubagents', () => {
 
     act(() => h.get().changeSubagents(nextCfg));
     await flush();
-    expect(saveSpy).toHaveBeenLastCalledWith(nextCfg, 'F:\\proj-a');
+    expect(saveSpy).toHaveBeenLastCalledWith({ subagents: nextCfg }, 'live', undefined, 'F:\\proj-a');
 
     h.setCwd('F:\\proj-b');
     await flush();
@@ -231,8 +234,8 @@ describe('useSubagents', () => {
       .mockResolvedValueOnce(initial)
       .mockResolvedValueOnce(afterOff)
       .mockRejectedValueOnce(new Error('offline'));
-    const setSpy = vi.spyOn(api, 'setAgent')
-      .mockResolvedValueOnce({ ok: true, disabledAgents: ['Explore', 'Plan'] })
+    const setSpy = vi.spyOn(api, 'applyToolProfile')
+      .mockResolvedValueOnce(receipt(afterOff))
       .mockRejectedValueOnce(new Error('denied'));
 
     const h = mountHook(vi.fn(), 'F:\\proj-a');
@@ -244,7 +247,7 @@ describe('useSubagents', () => {
     expect(h.get().subagents?.disabledAgents).toEqual(['Explore', 'Plan']);
     await flush();
     expect(await p1).toBe(true);
-    expect(setSpy).toHaveBeenCalledWith('Plan', false);
+    expect(setSpy).toHaveBeenCalledWith({ agents: { Plan: false } }, 'live', undefined, 'F:\\proj-a');
     expect(getSpy).toHaveBeenCalledTimes(2);
     expect(h.get().subagents?.disabledAgents).toEqual(['Explore', 'Plan']);
 
@@ -263,8 +266,8 @@ describe('useSubagents', () => {
     const getSpy = vi.spyOn(api, 'subagents')
       .mockResolvedValueOnce(mkState())
       .mockResolvedValueOnce(mkState({ config: agyCfg }));
-    const pendingSave = deferred<{ ok: true; state: SubagentState }>();
-    vi.spyOn(api, 'saveSubagents').mockReturnValueOnce(pendingSave.promise);
+    const pendingSave = deferred<Receipt>();
+    vi.spyOn(api, 'applyToolProfile').mockReturnValueOnce(pendingSave.promise);
 
     const h = mountHook(vi.fn(), 'F:\\proj-a');
     await flush();
@@ -278,7 +281,7 @@ describe('useSubagents', () => {
     expect(getSpy).toHaveBeenCalledTimes(1);
     expect(h.get().subagents?.config.delegate.default).toEqual(claudeRoute);
 
-    pendingSave.resolve({ ok: true, state: mkState({ config: nextCfg }) });
+    pendingSave.resolve(receipt(mkState({ config: nextCfg })));
     await flush();
     expect(h.get().subagents?.config.delegate.default).toEqual(claudeRoute);
 
@@ -431,8 +434,8 @@ describe('useSubagents', () => {
 
   it('乐观保存期间缓存账号帧，旧回执只确认配置；外部工具回执也不能回退选项', async () => {
     const get = vi.spyOn(api, 'subagents').mockResolvedValue(version(0));
-    const save = deferred<{ ok: true; state: SubagentState }>();
-    vi.spyOn(api, 'saveSubagents').mockReturnValue(save.promise);
+    const save = deferred<Receipt>();
+    vi.spyOn(api, 'applyToolProfile').mockReturnValue(save.promise);
     const h = mountHook();
     await flush();
     const config = mkCfg(claudeRoute);
@@ -443,7 +446,7 @@ describe('useSubagents', () => {
     });
     expect(h.get().subagents?.config).toEqual(config);
     expect(h.get().subagents?.accounts).toBe(sampleAccounts);
-    save.resolve({ ok: true, state: { ...version(0), config } });
+    save.resolve(receipt({ ...version(0), config }));
     await flush();
     const saved = h.get().subagents!;
     expect(saved.config).toEqual(config);
@@ -457,7 +460,7 @@ describe('useSubagents', () => {
 
   it('保存和回滚读取都失败时，撤销配置但保留期间收到的选项', async () => {
     const get = vi.spyOn(api, 'subagents').mockResolvedValueOnce(version(0)).mockRejectedValueOnce(new Error('mock'));
-    vi.spyOn(api, 'saveSubagents').mockRejectedValue(new Error('mock'));
+    vi.spyOn(api, 'applyToolProfile').mockRejectedValue(new Error('mock'));
     const h = mountHook();
     await flush();
     act(() => { h.get().changeSubagents(mkCfg(claudeRoute)); h.get().receiveAccountPatch(rename(0, '已确认')); });
@@ -498,8 +501,8 @@ describe('useSubagents', () => {
   it('授权同步失效后，即使 React 还未提交停用，也不补读、不回滚请求', async () => {
     const authLostRef = { current: false };
     const get = vi.spyOn(api, 'subagents').mockResolvedValue(version(2));
-    const save = deferred<{ ok: true; state: SubagentState }>();
-    vi.spyOn(api, 'saveSubagents').mockReturnValue(save.promise);
+    const save = deferred<Receipt>();
+    vi.spyOn(api, 'applyToolProfile').mockReturnValue(save.promise);
     const h = mountHook(vi.fn(), 'a', 's', { authLostRef });
     await flush();
     act(() => h.get().changeSubagents(mkCfg(claudeRoute)));
@@ -536,8 +539,8 @@ describe('useSubagents', () => {
   it('停用或等待空闲时不提前读取；重启重建低版本，旧保存和旧提交不污染新连接', async () => {
     vi.useFakeTimers();
     const get = vi.spyOn(api, 'subagents').mockResolvedValueOnce(version(8)).mockResolvedValue(version(0));
-    const save = deferred<{ ok: true; state: SubagentState }>();
-    vi.spyOn(api, 'saveSubagents').mockReturnValue(save.promise);
+    const save = deferred<Receipt>();
+    vi.spyOn(api, 'applyToolProfile').mockReturnValue(save.promise);
     const h = mountHook(vi.fn(), 'a', 's', { enabled: false });
     act(() => { h.get().receiveAccountPatch(rename(0, '不应生效')); h.get().refreshSubagents(); h.get().reconnectSubagents(); });
     h.setCwd('a', 's', { defer: true });
@@ -552,7 +555,7 @@ describe('useSubagents', () => {
       previous.reconnectSubagents();
       h.get().receiveAccountPatch(rename(0, '重启后'));
     });
-    save.resolve({ ok: true, state: version(10) });
+    save.resolve(receipt(version(10)));
     await flush();
     act(() => previous.applySubagentState(version(11)));
     expect(h.get().subagents?.accountOptionsRevision).toBe(1);

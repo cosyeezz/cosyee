@@ -586,7 +586,7 @@ function createHarness(engine: NativeEngine, opts: { timings?: Partial<RunnerTim
     engineLoggedIn: (eng, id) => eng === engine && (id === 'a' || id === 'b'),
   });
   manager['cwdOf'].set(SID, cwd);
-  dual.whenReady(() => { void manager.startRecovery(); });
+  dual.whenReady(() => { void manager.coordinator.recovery.startRecovery(); });
 
   const errors: string[] = [];
   const switchEvents: Array<{ state: string; from: string; to: string; error?: string }> = [];

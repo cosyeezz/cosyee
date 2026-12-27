@@ -193,7 +193,7 @@ it('Claude：真实 Manager 归还定时占用后，运行器退出前账号仍�
   manager['cwdOf'].set(sessionId, dir);
   try {
     vi.spyOn(dual.local, 'open').mockImplementation(open);
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     expect(count()).toBe(0);
     const sent = await manager.deliverScheduledTurn({ sessionId, runId: randomUUID(), accountId: key.id,
       text: '检查', signal: new AbortController().signal });
@@ -546,6 +546,12 @@ it('委派：用 runId 作消息编号续接原会话，带旧会话接管信息
   // 重复调用返回原结果
   await expect(t.port.run(t.request({ engine: 'codex' }))).resolves.toMatchObject({ state: 'done', text: '委派完成' });
   expect(t.backend.run).toHaveBeenCalledTimes(1);
+});
+
+it('委派：续接旧 Kiro 会话不补 none 强度', async () => {
+  const t = setup();
+  await expect(t.port.run(t.request({ engine: 'kirocli', model: 'auto' }))).resolves.toMatchObject({ state: 'done' });
+  expect(t.runs[0]).toMatchObject({ resume: { model: 'auto', effort: null }, defaults: { effort: null } });
 });
 
 it('委派：没投出去的报错返回不可用并删标记；投出去后的报错算失败', async () => {

@@ -262,6 +262,32 @@ describe('北京时间边界与调度间隔计算', () => {
 // ───────────── 2. 核心安全规则：已签跳过、1001 视为已签、失败不重试、token 不泄露 ─────────────
 
 describe('CheckinService 核心行为与安全规则', () => {
+  it('虚拟机停机跳过，状态、签到、余额和套餐只走客体，重启不重复签到', async () => {
+    const acc = { ...makeAccountDir('guest'), place: 'vm' as const };
+    let running = false;
+    const host = vi.fn(async () => { throw Error('不能从本机发出'); });
+    const guest = vi.fn(withBalance(async input => jsonResponse(String(input) === WORKBUDDY_STATUS_URL
+      ? statusPayload({ today_checked_in: false }) : claimPayload())));
+    const svc = track(new CheckinService({ listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'),
+      now: () => bjMs(2026, 12, 1, 9, 30, 0), hostBlocked: () => '本机出口不可用', fetch: host,
+      vmRunning: () => running, vmFetch: (id, url, init) => { expect(id).toBe(acc.id); return guest(url, init); } }));
+    await svc.overview({ refresh: true });
+    await expect(svc.claim(acc.id)).rejects.toThrow('虚拟机');
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    expect(guest).not.toHaveBeenCalled();
+    running = true;
+    expect((await svc.claim(acc.id)).state).toBe('checked');
+    expect(guest.mock.calls.map(([input]) => String(input))).toEqual([
+      WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL, WORKBUDDY_BALANCE_URL, expect.stringContaining(PACKAGES_URL_PART), expect.stringContaining(PACKAGES_URL_PART),
+    ]);
+    running = false;
+    expect((await svc.overview({ refresh: true })).accounts[0]).toMatchObject({ state: 'checked', balance: 1755.23 });
+    running = true;
+    await expect(svc.claim(acc.id)).rejects.toThrow('今日已签到');
+    expect(guest).toHaveBeenCalledTimes(5);
+    expect(host).not.toHaveBeenCalled();
+  });
+
   it('手动签到：请求头严格匹配，先查状态再立即签到，已签返回 409 且不发请求', async () => {
     const acc = makeAccountDir('a1', { nickname: '拾年' });
     const calls: Array<{ url: string; headers: Record<string, string>; body: string; redirect?: string }> = [];
@@ -644,6 +670,147 @@ describe('CheckinService 自动调度与重启安全', () => {
     expect(uids).toContain('uid-a1');
   });
 
+  it('虚拟机停机时只调度本机，刷新总览不把客体凭据异常写成签到记录', async () => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    const guest = { ...makeAccountDir('guest'), place: 'vm' as const };
+    const expired = { ...makeAccountDir('expired', { expiresAt: Date.now() - 1 }), place: 'vm' as const };
+    const host = makeAccountDir('host');
+    const file = path.join(tmp, 'checkin.json');
+    const vmFetch = vi.fn();
+    const local = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      expect((init?.headers as Record<string, string>)['X-User-Id']).toBe('uid-host');
+      return jsonResponse(String(url) === WORKBUDDY_STATUS_URL ? statusPayload({ today_checked_in: false }) : claimPayload());
+    });
+    const svc = track(new CheckinService({ listAccounts: () => [guest, expired, host], file,
+      vmRunning: () => false, vmFetch, fetch: withBalance(local), random: () => 0.99 }));
+    svc.start();
+    expect(svc.nextRun()?.accountId).toBe(host.id);
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
+    expect(svc.nextRun()).toBeNull();
+    await svc.overview({ refresh: true });
+    expect(vmFetch).not.toHaveBeenCalled();
+    expect(local.mock.calls.map(([url]) => url)).toEqual([WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL]);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')).accounts;
+    expect(saved.host.state).toBe('checked');
+    expect(saved.guest).toBeUndefined();
+    expect(saved.expired).toBeUndefined();
+  });
+
+  it('本机自动签到等待期间换代，不提交也不记失败', async () => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    const acc = { ...makeAccountDir('a1'), place: 'host' as const };
+    let generation = 1;
+    const fetch = vi.fn(async (url: string | URL | Request) => jsonResponse(String(url) === WORKBUDDY_STATUS_URL
+      ? statusPayload({ today_checked_in: false }) : claimPayload()));
+    const svc = track(new CheckinService({ listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'),
+      fetch, random: () => 0.99, balanceGeneration: () => generation }));
+    svc.start();
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 500);
+    expect(fetch).toHaveBeenCalledOnce();
+    generation++;
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([WORKBUDDY_STATUS_URL]);
+    expect((await svc.overview()).accounts[0]?.state).toBe('unchecked');
+  });
+
+  it.each(['换代', '换位置'])('虚拟机自动签到等待期间%s，不再用旧凭据提交', async change => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    let acc: CheckinAccountSource = { ...makeAccountDir('a1'), place: 'vm' };
+    let generation = 1;
+    const local = vi.fn();
+    const vmFetch = vi.fn(async (_id: string, url: string) => jsonResponse(url === WORKBUDDY_STATUS_URL
+      ? statusPayload({ today_checked_in: false }) : claimPayload()));
+    const svc = track(new CheckinService({ listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'),
+      vmRunning: () => true, vmFetch, fetch: local, random: () => 0.99, balanceGeneration: () => generation }));
+    svc.start();
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 500);
+    expect(vmFetch).toHaveBeenCalledOnce();
+    if (change === '换代') generation++;
+    else acc = { ...acc, place: 'host' };
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(vmFetch.mock.calls.map(([, url]) => url)).toEqual([WORKBUDDY_STATUS_URL]);
+    expect(local).not.toHaveBeenCalled();
+    expect((await svc.overview()).accounts[0]?.state).toBe('unchecked');
+  });
+
+  it.each(['状态', '签到'])('虚拟机自动%s请求返回时换代，不记旧结果也不查余额', async stage => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    const acc = { ...makeAccountDir('a1'), place: 'vm' as const };
+    let generation = 1;
+    const vmFetch = vi.fn(async (_id: string, url: string) => {
+      if (url === WORKBUDDY_STATUS_URL && stage === '签到') return jsonResponse(statusPayload({ today_checked_in: false }));
+      generation++;
+      return jsonResponse(stage === '状态' ? statusPayload({ today_checked_in: true }) : claimPayload());
+    });
+    const svc = track(new CheckinService({ listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'),
+      vmRunning: () => true, vmFetch, fetch: vi.fn(), random: () => 0.99, balanceGeneration: () => generation }));
+    svc.start();
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
+    expect(vmFetch).toHaveBeenCalledTimes(stage === '状态' ? 1 : 2);
+    expect((await svc.overview()).accounts[0]?.state).toBe('unchecked');
+  });
+
+  it.each(['状态', '签到', '余额'])('虚拟机%s请求中换代或换位置，旧结果不写入', async stage => {
+    const file = path.join(tmp, 'checkin.json');
+    let acc: CheckinAccountSource = { ...makeAccountDir('a1'), place: 'vm' };
+    let generation = 1;
+    const local = vi.fn();
+    const remote = withBalance(async url => {
+      if (String(url) === WORKBUDDY_STATUS_URL) {
+        if (stage === '状态') generation++;
+        return jsonResponse(statusPayload({ today_checked_in: stage === '状态' }));
+      }
+      generation++;
+      return jsonResponse(claimPayload());
+    }, () => {
+      acc = { ...acc, place: 'host' };
+      return jsonResponse(balancePayload(30));
+    });
+    const svc = track(new CheckinService({ listAccounts: () => [acc], file, fetch: local, vmRunning: () => true,
+      placeOf: () => acc.place, vmFetch: (_, url, init) => remote(url, init), balanceGeneration: () => generation }));
+    if (stage === '余额') expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    else if (stage === '状态') await svc.overview({ refresh: true });
+    else await expect(svc.claim(acc.id)).rejects.toThrow('账号已变化');
+    expect((await svc.overview()).accounts[0]?.state).toBe('unchecked');
+    expect(svc.getBalanceSnapshot(acc.id)).toBeNull();
+    expect(local).not.toHaveBeenCalled();
+  });
+
+  it('虚拟机启动后重排自动签到，停机再启动不重复提交', async () => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    const acc = { ...makeAccountDir('a1'), place: 'vm' as const };
+    let running = false, change = () => {};
+    const off = vi.fn(), host = vi.fn();
+    const inner = vi.fn(async (url: string | URL | Request) => jsonResponse(String(url) === WORKBUDDY_STATUS_URL
+      ? statusPayload({ today_checked_in: false }) : claimPayload()));
+    const fetch = withBalance(inner);
+    const svc = track(new CheckinService({
+      listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'), fetch: host,
+      vmRunning: () => running, onVmChange: cb => { change = cb; return off; },
+      vmFetch: (_, url, init) => fetch(url, init), random: () => 0.99,
+    }));
+    svc.start();
+    expect(svc.nextRun()).toBeNull();
+    running = true; change();
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
+    running = false; change(); running = true; change();
+    expect(svc.nextRun()).toBeNull();
+    expect(inner.mock.calls.map(([url]) => String(url))).toEqual([WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL]);
+    expect(host).not.toHaveBeenCalled();
+    svc.stop();
+    expect(off).toHaveBeenCalledOnce();
+  });
+
   it.each([true, false])('自动流程（已签=%s）：状态查询期间换代不再附带查旧余额，同代正常更新', async (checked) => {
     vi.useFakeTimers();
     scheduler.startForTest();
@@ -674,7 +841,14 @@ describe('CheckinService 自动调度与重启安全', () => {
     await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
     expect(svc.getBalanceSnapshot('a2')?.credits).toBe(30);
     expect(balance).toHaveBeenCalledTimes(1);
-    expect(inner).toHaveBeenCalledTimes(checked ? 2 : 4);
+    const urls = () => inner.mock.calls.map(([url]) => String(url));
+    const sameGeneration = checked ? [WORKBUDDY_STATUS_URL] : [WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL];
+    expect(urls()).toEqual([WORKBUDDY_STATUS_URL, ...sameGeneration]);
+    expect(svc.nextRun()?.accountId).toBe('a1');
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
+    expect(urls()).toEqual([WORKBUDDY_STATUS_URL, ...sameGeneration, ...sameGeneration]);
+    expect(svc.getBalanceSnapshot('a1')?.credits).toBe(30);
+    expect(balance).toHaveBeenCalledTimes(2);
     expect(svc.nextRun()).toBeNull();
   });
 

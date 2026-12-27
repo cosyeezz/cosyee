@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { encodeCwd } from '../paths.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
 import { describe, expect, it, vi } from 'vitest';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
 import { agentSystemPrompt, BUILTIN_AGENTS } from '../delegate/agents.js';
@@ -284,6 +284,23 @@ it('Codex 计划工具使用单层 MCP 前缀', () => {
   }));
   expect(prompt.split('\n').find(line => line.includes('mcp__cosyee__EnterPlanMode')))
       .toMatchInlineSnapshot('"用 mcp__cosyee__EnterPlanMode 进入计划模式，用 mcp__cosyee__ExitPlanMode 提交完整方案，用 mcp__cosyee__AskUserQuestion 提问。"');
+});
+
+it('可用技能写进引擎提示，不能按会话核对技能的 Kiro 不列', () => {
+  const pluginDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-prompt-skills-'));
+  try {
+    const dir = path.join(pluginDir, 'skills', 'demo-skill');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: demo-skill\ndescription: 演示技能\n---\n正文');
+    const render = (engine: 'codex' | 'kirocli') => joinPromptSegments(assembleMainPrompt({
+      engine, planMode: false, intentTools: true, caveman: null, delegate: null, global: '', peer: '', report: '',
+      pluginDir, skillOverrides: { 'cosyee:demo-skill': 'on' },
+    }));
+    expect(render('codex')).toMatch(/【可用技能】[^]*- cosyee:demo-skill 演示技能/);
+    expect(render('kirocli')).not.toMatch(/【可用技能】|demo-skill/);
+  } finally {
+    fs.rmSync(pluginDir, { recursive: true, force: true });
+  }
 });
 
 describe('composeMainPrompt 桥接引擎场景', () => {

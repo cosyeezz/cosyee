@@ -2,6 +2,7 @@
 paths:
   - server/src/translate/
   - server/src/engine/host/oneshotRunner.ts
+  - server/src/engine/adapters/declarations.ts
   - shared/src/auxiliary.ts
   - shared/src/translate.ts
   - server/src/translate.test.ts
@@ -18,7 +19,8 @@ paths:
 - 目标语言：设置里的 `target`（译成，默认 zh）与 `alt`（原文已是 target 时译成，默认 en），可选语言表 `TRANSLATE_LANGS`。auto 时 `resolveTargetLang` 用 `detectTranslateLang`（按文字系统 + 拉丁语系常用词粗判，简繁算同语系）决定；只改语言时 `engine.applyConfig` 不重启待命进程。
 - `service.ts` `TranslateService`：校验、按设置解析目标语言、客户端断开即 abort 且不保存；`store.ts` `TranslationStore` 存 `~/.cosyee/translations/<sessionId>.json`，同一 (msgId, toolUseId, exact, prefix, suffix) 替换并沿用 id，每会话 500 条、原文 8000 字、译文 20000 字；`manager.forgetSession` 删 sidecar。
 - `engine.ts` `TranslateEngine`：按设置保持一个待命运行器；单次运行器（claude / pi）用完即弃再补；待命被占用时另起临时运行器；待命意外退出按指数退避重启，通过统一调度器触发重启，连续失败 `maxAutoRestarts` 次后停，等下次请求再试；`warm=false` 时每次临时起、用完关。
-- `engineText.ts`（`server.ts:971` `createEngineTextFactory`）：七后端纯文本任务（翻译、标题、邮件等）统一经 `engine/host/oneshotRunner.ts` 创建一次性无工具引擎会话，工具权限请求一律拒绝。先同步检查 CLI，再按候选、固定账号与排除列表选号。Claude、Pi 只执行一次；其他后端复用同一待命槽，固定账号和代次，Kiro CLI 归 Claude 账号族。每次都用独立原生会话，避免跨请求串上下文；槽复用不保证进程复用。
+- `engineText.ts`（`server.ts:971` `createEngineTextFactory`）：七后端纯文本任务（翻译、标题、邮件等）统一经 `engine/host/oneshotRunner.ts` 创建一次性无工具引擎会话，工具权限请求一律拒绝。先按候选、固定账号与排除列表选号，仅本机账号在 `ready` 阶段检查本机 CLI。Claude、Pi 只执行一次；其他后端复用同一待命槽，固定账号和代次，Kiro CLI 归 Claude 账号族。每次都用独立原生会话，避免跨请求串上下文；槽复用不保证进程复用。
+- `textPolicy` 声明待命槽、最低档、persistent、预热模型回执和缺计费事实时的兜底类型。邮件、标签和保险箱用 `translate/shortText.ts` 统一处理短文本强度及超时：Claude 只认标准档，无档或 low 为 60 秒，其余 120 秒；其他引擎原样传档并等待 120 秒。
 - `TranslateCreateOptions` 可传 `systemPrompt` 覆盖系统提示、`rawMessage` 直接发送原始用户消息、`effort` 指定思考强度。缺省仍使用翻译提示和消息模板，`effort` 缺省或为 `null` 时沿用各后端原有最低档。
 - 用量：`TranslateRun.onUsage(point, { backend, account?, accountKind? })` 逐点回调，取消 / 出错前已到的点也会回调。`service.handle` 收到点：`ledger/collect/translate.ts` `recordTranslateUsage` 写账本（layer `translate`，id `translate:<sessionId>:<point.id>`，账号类型缺省按 `server.ts` 注入的 codex / pi 解析器或后端规则），并由 `TranslationStore.appendUsage` 追加到 `~/.cosyee/translations/<sessionId>.usage.jsonl`（`delete` 一并删）。`Sessions` flags `translateUsageOf` 沿 fork 链读它：`usage()` 计入 subs，`subagentCosts()` 多出一条 `source: 'translate'`，前端作为「子代理」下的来源「翻译」显示；账号轨迹 `buildAccountUsageSegments` 排除 translate。kirocli 只报 credits，翻译时记 credits 不记 token。
 - 候选轮询与额度换号：`TranslateEngine` 按 `routeChain(route)` 展开主候选与 `fallbacks`，待命进程只预热首候选（首候选与 `warm` 未变时改备选或语言不重启待命）；请求执行时先在当前候选 group 内按 `exclude` 换可用账号，同组耗尽或启动失败且尚未吐过 delta、未取消时，继续按顺序切换到下一个候选 `step`，每号每候选最多试一次，全部失败抛最后一次错误；切换时回调 `onSwitch` 写 `{ type: 'switch', message }`，成功时 `noteSuccess`。单轮非流式辅助调用由 `auxiliaryText.ts` `runAuxiliaryText` 复用同一套候选轮询。

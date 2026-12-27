@@ -3,8 +3,6 @@
 import type { CodexCliStatus } from '@cosyee/shared';
 import { fetchJsonLimited, pickString } from '../components/common.js';
 import {
-  type CliCommandOpts,
-  type CliCommandResult,
   type CliCommandRunner,
   type CliFileStat,
   defaultFindNpm,
@@ -33,8 +31,6 @@ const VERSION_TIMEOUT_MS = 8_000;
 const CHECK_TIMEOUT_MS = 15_000;
 const MANIFEST_MAX_BYTES = 256 * 1024;
 
-export type CodexCommandOpts = CliCommandOpts;
-export type CodexCommandResult = CliCommandResult;
 export type CodexCommandRunner = CliCommandRunner;
 export type CodexCliPool = CliPool;
 

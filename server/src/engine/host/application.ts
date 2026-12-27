@@ -1,3 +1,5 @@
+import { engineTools } from '@cosyee/shared';
+import { storageFor } from '../adapters/declarations.js';
 import type { MainEngine } from '../types.js';
 import { cachePointFromEngineUsage } from './oneshotRunner.js';
 import { EngineFault, fault, type EngineSession } from '../contract.js';
@@ -15,6 +17,7 @@ export type ApplicationContext = LocalDualContext & {
   deny(): string[];
   onDelivery(messageId: string): void;
   onRewound?(): void;
+  sendStop?: V2MainOptions['sendStop'];
   onSendFailed: NonNullable<V2MainOptions['onSendFailed']>;
   onContext?: V2MainOptions['onContext'];
   onConfigured?: V2MainOptions['onConfigured'];
@@ -113,7 +116,9 @@ export class DualApplication {
   mainUsage(id: string) {
     const { store } = this.local;
     const row = store.get(id);
-    if (row?.kind !== 'chat' || row.ephemeral || row.account.type === 'claude') return;
+    if (row?.kind !== 'chat' || row.ephemeral) return;
+    const storage = storageFor(row.account.type);
+    if (storage && 'transcript' in storage) return;
     function* points() {
       for (const usage of store.usages(id)) {
         const point = cachePointFromEngineUsage(usage);
@@ -169,7 +174,7 @@ export class DualApplication {
     const runner = createV2MainEngine({
       init, engine, accountId, onContext, onConfigured: context.onConfigured,
       onDelivery,
-      onSendFailed: context.onSendFailed,
+      sendStop: context.sendStop, onSendFailed: context.onSendFailed,
       onCompression: context.onCompression,
       onRewound: context.onRewound,
       compactAllowed: context.compactAllowed,
@@ -191,7 +196,7 @@ export class DualApplication {
           onPromptMode: (mode: string | undefined) => { runner.promptPermissionMode = mode; },
         };
         const opened = await local.open(registration);
-        if (engine === 'claude') this.toolOwners.set(runner, registration);
+        if (engineTools(engine).route === 'sdk') this.toolOwners.set(runner, registration);
         session = opened;
         return opened;
       },

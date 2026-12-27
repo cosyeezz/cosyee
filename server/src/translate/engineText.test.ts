@@ -1,3 +1,4 @@
+import { fileAccountSites } from '../engine/host/claudeAccounts.js';
 import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
 import fs from 'node:fs';
@@ -165,7 +166,7 @@ describe('独立 Claude 账号：翻译启动拦截与虚拟机连通性测试',
     process.env.COSYEE_HOME = tmp;
     const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
     fs.mkdirSync(isoDir, { recursive: true });
-    const sites = new AccountSites({
+    const sites = new AccountSites({ ...fileAccountSites(),
       machine: 'local',
       baseHome: tmp,
       accounts: {

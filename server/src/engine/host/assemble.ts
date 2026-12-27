@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -8,15 +8,19 @@ import { isBackendDirect } from '../../proxy/env.js';
 import { onProxyRuntimeChange, proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
-import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
+import { baseClaudeHome, cosyeeHome, subagentAccountDir } from '../../paths.js';
+import { isSafeId } from '../shared/pathIds.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
+import { locateAgy, locateCodeBuddy, locateDsh } from './cliFiles.js';
 import { createAgyHost } from '../adapters/agy/host.js';
-import { createAgyAdapter } from '../adapters/agy/index.js';
-import { createCodeBuddyHost } from '../adapters/codebuddy/host.js';
+import { createAgyAdapter } from './codexFamily.js';
+import { createCodeBuddyHost as projectCodeBuddy, type CodeBuddyHostOptions } from '../adapters/codebuddy/host.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
+import { claudeDirectories, fileAccountSites, managedApi } from './claudeAccounts.js';
 import { AccountSites } from '../adapters/claude/accounts.js';
+import { isIsolatedDir } from '../../accounts/isolated.js';
 import { loginSandbox } from '../../accounts/loginSandbox.js';
 import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
 import { drainCleanup } from '../runtime/cancellation.js';
@@ -24,7 +28,8 @@ import { CLOSE_WAIT_MS } from './delegateBackend.js';
 import { createKiroHost } from './kiro.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
-import { createCodexAdapter } from '../adapters/codex/index.js';
+import { createCodexAdapter } from './codexFamily.js';
+import { ADAPTER_DECLARATIONS, hostPolicy, storageFor } from '../adapters/declarations.js';
 import type { CodexPool } from '../adapters/codex/pool.js';
 import { isMainEngineId, type AccountRef, type EngineQueueItem, type SessionConfig } from '@cosyee/shared';
 import { EngineFault, fault, type EngineAdapter, type EngineSession } from '../contract.js';
@@ -45,50 +50,19 @@ import type { LocalDualContext, LocalDualOptions, LocalDualRuntime, MainBinding,
 
 export type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
 const machine = 'local';
-const validPiFile = (id: string) => /^[\w-][\w.-]{0,233}\.jsonl$/.test(id) && !id.includes('..')
-  && !/^(con|aux|nul|prn|com[0-9]|lpt[0-9])\./i.test(id);
-function piName(id: string, native?: string) {
-  if (!native) return native;
-  if (path.isAbsolute(native)) {
-    if (path.dirname(native) !== path.join(cosyeeHome(), 'pi-sessions')) throw fault('INVALID_ARGUMENT', '旧 Pi 会话超出历史目录');
-    return path.basename(native);
-  }
-  return /^[\w-]{1,128}$/.test(native) ? id + '.jsonl' : native;
-}
-function piPublished(dir: string | undefined, id: string) {
-  if (!dir || !validPiFile(id)) return false;
-  try {
-    const sessions = path.join(dir, 'sessions');
-    if (!lstatSync(dir).isDirectory() || !lstatSync(sessions).isDirectory()) return false;
-    const file = lstatSync(path.join(sessions, id));
-    return file.isFile() && file.nlink === 1 && file.size > 0;
-  } catch { return false; }
-}
 const conflict = () => fault('CONFLICT', '会话、账号、原生编号或工作目录已变更');
 const unavailable = () => fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
 
-// A successful stdin write is not proof that Claude has published the JSONL yet.
-function claudeFile(id: string, cwd: string) {
-  if (!isSessionUuid(id)) return;
-  for (const name of encodeCwdCandidates(cwd)) {
-    const dir = path.join(baseClaudeHome(), 'projects', name);
-    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
-    const file = path.join(dir, id + '.jsonl');
-    const info = lstatSync(file, { throwIfNoEntry: false });
-    if (info?.isFile() && info.size > 0) return file;
-  }
-}
-const published = (id: string, cwd: string) => !!claudeFile(id, cwd);
-
-function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapter {
-  const type = adapter.type === 'claude' ? 'claude' : 'codex';
+function localAdapter(adapter: EngineAdapter, o: LocalDualOptions, type: 'claude' | 'codex',
+    locate: () => string | undefined, versionOf?: (command: string) => Promise<string | undefined | null>): EngineAdapter {
+  const sdk = ADAPTER_DECLARATIONS[type].host.spawn === 'sdk';
   return { ...adapter, async createDriver(ctx) {
-    const command = type === 'claude' ? resolveClaude() : resolveCodexInfo()?.execPath;
+    const command = locate();
     if (!command) throw fault('ENGINE_UNAVAILABLE', '找不到本机引擎');
-    const version = type === 'codex' ? await readCodexVersion(command, codexAccountEnv(null)) : undefined;
+    const version = versionOf ? await versionOf(command) : undefined;
     const driver = await adapter.createDriver({ ...ctx, cli: { command, ...(version && { version }) } });
     if (o.models) driver.models = (a, opts) => o.models!(type, a.accountId, opts?.fresh);
-    if (type === 'claude') {
+    if (sdk) {
       const normal = driver.models.bind(driver);
       driver.models = (account, opts) => {
         const scoped = delegateLaunch.getStore();
@@ -159,8 +133,9 @@ export function createLocalMailbox(store: RuntimeRegistry['store'], registry: ()
     ...(main && {
       onQueueChange: id => main.host().onQueueChange(id),
       onQueueEmpty: id => main.host().onQueueEmpty(id),
-      onDeliveryDeferred: (id, key, error, cause) => main.host().onDeliveryDeferred(id, key, error, cause),
-      onDeliveryUnknown: (id, key, error) => main.host().onDeliveryUnknown(id, key, error),
+      deliveryGuard: id => main.host().deliveryGuard?.(id),
+      onDeliveryDeferred: (id, key, error, cause, current) => main.host().onDeliveryDeferred(id, key, error, cause, current),
+      onDeliveryUnknown: (id, key, error, current) => main.host().onDeliveryUnknown(id, key, error, current),
     }),
     delivery: {
       async prepare(id, item, opts) {
@@ -202,7 +177,7 @@ export function createLocalMailbox(store: RuntimeRegistry['store'], registry: ()
             registered ??= store.bindingEpoch(id);
             if (!current() || registered !== store.bindingEpoch(id)) throw conflict();
             return !!store.inputState(id, item.messageId).item;
-          });
+          }, () => opts?.bind?.(runner));
           if (result.status !== 'ready') return result;
           const session = registry().peekLocal(id);
           if (!session || !current() || registered !== store.bindingEpoch(id) || !store.matchesSession(session.record)) throw conflict();
@@ -228,6 +203,10 @@ export function createLocalMailbox(store: RuntimeRegistry['store'], registry: ()
   });
 }
 
+export function createCodeBuddyHost(o: Omit<CodeBuddyHostOptions, 'locate'>) {
+  return projectCodeBuddy({ ...o, locate: locateCodeBuddy });
+}
+
 export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOwners): LocalDualRuntime {
   if (o.piAdapter && o.piAdapter.type !== 'pi') throw fault('INVALID_ARGUMENT', 'Pi 适配器类型不符');
   const routing = o.routing;
@@ -238,7 +217,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   const database = o.database ?? path.join(cosyeeHome(), 'engine-local-dual.sqlite');
   if (!path.isAbsolute(database)) throw fault('INVALID_ARGUMENT', '需要独立引擎数据库绝对路径');
   mkdirSync(path.dirname(database), { recursive: true, mode: 0o700 });
-  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, recall: o.toolResults?.recall, ...(o.agentTools ? { agentTools: o.agentTools } : {}) });
+  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, recall: o.toolResults?.recall });
   const piHomes = new Map<string, string>();
   const owners = new Map<string, Owner>();
   const pending = new Map<string, Promise<void>>();
@@ -287,11 +266,13 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   const { accounts, codexAccounts } = o;
   const claude = createClaudeAdapter({ machine, accounts, guest: o.claudeGuest,
     watchAccounts: o.watchClaudeAccounts,
-    resolveApi: (id, dir) => accounts.resolveApi(id, dir),
+    ...claudeDirectories(), resolveApi: managedApi((id, dir) => accounts.resolveApi(id, dir)),
     async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
     legacy: id => {
       const c = claims.get(id);
-      return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : legacyDelegate('claude', id);
+      if (c?.engine === 'claude') return { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' };
+      const old = legacyDelegate('claude', id);
+      return old && { ...old, fallbackRoot: () => path.join(subagentAccountDir(old.accountId), 'projects') };
     },
     placement: () => registry.placement,
     // 到线整理由压缩流程发起，压缩前不再拦截。
@@ -317,7 +298,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     },
   });
   const refOf = (type: string, accountId: string): AccountRef => ({ machine, type, accountId });
-  registry.register(localAdapter(claude, o));
+  registry.register(localAdapter(claude, o, 'claude', () => resolveClaude()));
   registry.register(localAdapter(createCodexAdapter({ machine, guest: o.codexGuest,
     watchAccounts: o.watchCodexAccounts,
     directKey: () => resolveSpawnDirect('codex').direct,
@@ -339,12 +320,12 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       if (c.engine !== 'codex' || !c.nativeId) return null;
       return { engine: c.engine, accountId: c.accountId, nativeId: c.nativeId, cwd: c.init.cwd, kind: 'chat' };
     },
-  }), o));
+  }), o, 'codex', () => resolveCodexInfo()?.execPath, command => readCodexVersion(command, codexAccountEnv(null))));
 
   if (o.piAdapter) registry.register(o.piAdapter);
   // 四家各自定位 CLI，不能经过只区分 Claude 与 Codex 的 localAdapter。
   const agyProcReady = o.agy?.onProcReady;
-  const agy = o.agy && createAgyHost({ ...o.agy, machine, placement: () => registry.placement,
+  const agy = o.agy && createAgyHost({ locate: locateAgy, ...o.agy, machine, placement: () => registry.placement,
     onProcReady: agyProcReady && ((id, pid) => {
       if (!disposed && registry.placement.resolve(refOf('agy', id)).mode === 'host') agyProcReady(id, pid);
     }),
@@ -365,9 +346,11 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   }
   const agyAdapter = agy && createAgyAdapter(agy);
   if (agyAdapter) registry.register(agyAdapter);
+  const sites = new Map<string, EngineAdapter>();
+  for (const adapter of [o.piAdapter, agyAdapter]) if (adapter) sites.set(adapter.type, adapter);
   if (o.codebuddy) registry.register(createCodeBuddyAdapter(createCodeBuddyHost({ ...o.codebuddy, machine,
     legacy: id => legacyDelegate('codebuddy', id) })));
-  if (o.dsh) registry.register(createDshAdapter(createDshHost({ ...o.dsh, machine,
+  if (o.dsh) registry.register(createDshAdapter(createDshHost({ locate: locateDsh, ...o.dsh, machine,
     legacy: id => legacyDelegate('dsh', id) })));
   const kiroAdapter = o.kirocli && createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
     vm: !!routing?.sandbox, legacy: id => legacyDelegate('kirocli', id) }) });
@@ -377,7 +360,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   const workers = (type: string, accountId?: string) => disposed ? []
     : registry.liveSessions(type, accountId).filter(s => !owners.has(s.sessionId));
   const residents = (type: string, accountId?: string) =>
-    type === 'codex' ? [...codexPools].reduce((n, pool) => n + pool.residents(accountId), 0) : 0;
+    hostPolicy(type).cancel === 'pool' ? [...codexPools].reduce((n, pool) => n + pool.residents(accountId), 0) : 0;
   /** 没有会话进程时独占账号一次：等短操作结束、释放驱动和常驻进程，之后按新凭据重建。 */
   function renew(ref: AccountRef, force = false) {
     const key = accountKey(ref);
@@ -389,12 +372,12 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     void registry.gate.exclusive(ref, '账号换代', async () => {}).catch(() => {});
   }
   function reset(type: string, accountId: string) {
-    if (type === 'codex') for (const pool of codexPools) pool.retire(undefined, { accountId });
+    if (hostPolicy(type).cancel === 'pool') for (const pool of codexPools) pool.retire(undefined, { accountId });
     renew(refOf(type, accountId));
   }
   function retire(type: string) {
     if (disposed) return;
-    if (type === 'codex') for (const pool of codexPools) pool.retire();
+    if (hostPolicy(type).cancel === 'pool') for (const pool of codexPools) pool.retire();
     for (const ref of registry.placement.accounts(type)) renew(ref);
   }
   async function inspectCodex<T>(accountId: string, op: 'account' | 'rateLimits', signal?: AbortSignal): Promise<T> {
@@ -422,16 +405,16 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     return result;
   }
   registry.watch(change => {
-    if (change.kind === 'accounts' && change.type === 'pi' && change.machine === machine) piHomes.clear();
+    if (change.kind === 'accounts' && storageFor(change.type)?.kind === 'file' && change.machine === machine) piHomes.clear();
   });
   function nativeId(id: string) {
     const row = store.get(id);
     if (!row?.native || row.account.machine !== machine || row.kind !== 'chat') return;
-    if (row.account.type === 'claude') return row.native.kind === 'claude' && published(row.native.id, row.cwd) ? row.native.id : undefined;
-    if (row.account.type === 'pi' && row.native.kind === 'file' && piPublished(piHomes.get(row.account.accountId), row.native.id)) return row.native.id;
-    if (row.account.type === 'codex' && row.native.kind === 'thread') return row.native.id;
-    if (row.account.type === 'agy' && row.native.kind === 'session') return row.native.id;
-    if (isAcpEngine(row.account.type) && row.native.kind === 'acp') return row.native.id;
+    const storage = storageFor(row.account.type);
+    if (!storage || row.native.kind !== storage.kind) return;
+    if ('transcript' in storage && !storage.transcript(row.native.id, row.cwd, baseClaudeHome)) return;
+    if ('published' in storage && !storage.published(piHomes.get(row.account.accountId), row.native.id)) return;
+    return row.native.id;
   }
   function report(owner: Owner) {
     const id = owner.session.record.native?.id;
@@ -446,29 +429,33 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   });
   async function directory(engine: string, id: string) {
     if (!isSafeId(id)) throw unavailable();
-    if (engine === 'claude') {
+    const source = isMainEngineId(engine) && ADAPTER_DECLARATIONS[engine].directory;
+    if (source === 'bound') {
       const dir = accounts.dirFor(id);
       if (dir === undefined) throw unavailable();
       return dir;
     }
-    if (engine === 'pi' || engine === 'agy' || isAcpEngine(engine)) {
-      const adapter = engine === 'pi' ? o.piAdapter
-        : engine === 'agy' ? agyAdapter
-        : (await registry.get(engine)).adapter;
+    if (source === 'site') {
+      const adapter = isAcpEngine(engine) ? (await registry.get(engine)).adapter : sites.get(engine);
       if (!adapter) throw unavailable();
-      const inVm = engine !== 'codebuddy' && registry.placement.resolve(refOf(engine, id)).mode === 'vm';
+      const inVm = registry.placement.resolve(refOf(engine, id)).mode === 'vm';
       const site = await adapter.site(id, inVm ? 'sandbox' : 'host');
+      if (inVm && site.isolatedRoot !== undefined) {
+        if (!isIsolatedDir(site.isolatedRoot, engine)) throw unavailable();
+        return site.isolatedRoot;
+      }
       const home = inVm ? site.mounts?.find(m => m.guest === site.home)?.host : site.home;
       if (!home || !path.isAbsolute(home)) throw unavailable();
       return home;
     }
     const entry = codexAccounts.accountFor(id);
-    if (engine !== 'codex' || !entry?.dir || entry.id !== id) throw unavailable();
+    if (source !== 'directory' || !entry?.dir || entry.id !== id) throw unavailable();
     return entry.dir;
   }
   async function recordFile(row: RecordData) {
     const { type, accountId } = row.account;
-    if (type === 'claude') return claudeFile(row.native?.id ?? row.sessionId, row.cwd) ?? null;
+    const storage = storageFor(type);
+    if (storage && 'transcript' in storage) return storage.transcript(row.native?.id ?? row.sessionId, row.cwd, baseClaudeHome) ?? null;
     const dir = await directory(type, accountId);
     return dir ? nativeFile(row, dir) : undefined;
   }
@@ -484,10 +471,10 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   /** 首条消息发出时崩溃，原生编号和原生文件可能只留下一个。按文件是否存在对齐，否则续接和新建都会被引擎拒绝。 */
   async function align(c: LocalDualContext, row: RecordData | undefined) {
     if (!row || row.kind !== 'chat' || row.ephemeral || !store.firstTurn(row.sessionId)) return row;
-    const { type } = row.account;
+    const storage = storageFor(row.account.type);
     const file = await recordFile(row).catch(() => undefined);
     const native = file === null ? undefined
-      : file && type === 'claude' ? { kind: 'claude' as const, id: row.native?.id ?? row.sessionId } : row.native;
+      : file && storage && 'transcript' in storage ? { kind: storage.kind, id: row.native?.id ?? row.sessionId } : row.native;
     // 调用方也是按文件是否存在给的编号，要拿对齐后的结果核对。
     checkRecord(native ? c : { ...c, nativeId: undefined }, { ...row, native });
     if (!native) c.nativeId = undefined;
@@ -497,23 +484,24 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   }
   function checkRecord(c: LocalDualContext, row: RecordData | undefined) {
     const { engine, init, accountId } = c;
-    const kind = engine === 'claude' ? 'claude' : engine === 'pi' ? 'file' : engine === 'agy' ? 'session' : isAcpEngine(engine) ? 'acp' : 'thread';
+    const { storage } = ADAPTER_DECLARATIONS[engine];
     if (row && (row.sessionId !== init.sessionId || row.kind !== 'chat' || row.ephemeral || row.cwd !== init.cwd ||
       row.account.machine !== machine || row.account.type !== engine || row.account.accountId !== accountId ||
-      (c.nativeId !== undefined && (engine === 'pi' ? piName(init.sessionId, c.nativeId) : c.nativeId) !== row.native?.id) ||
-      (row.native && (row.native.kind !== kind || (engine === 'pi' && !validPiFile(row.native.id)))))) throw conflict();
+      (c.nativeId !== undefined && ('name' in storage ? storage.name(init.sessionId, c.nativeId, cosyeeHome) : c.nativeId) !== row.native?.id) ||
+      (row.native && (row.native.kind !== storage.kind || (storage.kind === 'file' && !storage.valid(row.native.id)))))) throw conflict();
   }
   async function check(c: LocalDualContext, row?: RecordData) {
     const { engine, init, accountId } = c;
-    if ((engine === 'pi' || engine === 'agy' || isAcpEngine(engine)) && !init.account) throw unavailable();
+    const { storage, directory: source } = ADAPTER_DECLARATIONS[engine];
+    if (source === 'site' && !init.account) throw unavailable();
     const dir = await directory(engine, accountId);
     if (init.account && (init.account.id !== accountId || init.account.dir !== dir)) throw conflict();
     checkRecord(c, row);
-    if (engine === 'pi' && dir) {
-      if (row?.native && !piPublished(dir, row.native.id)) throw fault('SESSION_NOT_FOUND', 'Pi 原生会话不可用');
+    if ('published' in storage && dir) {
+      if (row?.native && !storage.published(dir, row.native.id)) throw fault('SESSION_NOT_FOUND', 'Pi 原生会话不可用');
       piHomes.set(accountId, dir);
     }
-    if (engine === 'claude') {
+    if (source === 'bound') {
       const bound = accounts.sessionAccountState(init.sessionId);
       if (bound.missing || bound.id !== accountId) throw unavailable();
     }
@@ -523,9 +511,10 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     const { sessionId: id, cwd, config } = init;
     const effort = isAcpEngine(engine) && config.effort === 'default' ? undefined : config.effort;
     const before = owners.has(id) ? store.get(id) : await align(c, store.get(id));
-    const requested = engine === 'pi' ? piName(id, c.nativeId) : c.nativeId;
-    if (!isSafeId(id) || !path.isAbsolute(cwd) || (requested !== undefined && (engine === 'pi' ? !validPiFile(requested) : !/^[\w-]{1,128}$/.test(requested))) ||
-        (engine === 'claude' && !isSessionUuid(requested ?? id))) throw fault('INVALID_ARGUMENT', '会话编号或目录不合法');
+    const { storage } = ADAPTER_DECLARATIONS[engine];
+    const requested = 'name' in storage ? storage.name(id, c.nativeId, cosyeeHome) : c.nativeId;
+    if (!isSafeId(id) || !path.isAbsolute(cwd) || (requested !== undefined && (storage.kind === 'file' ? !storage.valid(requested) : !/^[\w-]{1,128}$/.test(requested))) ||
+        ('transcript' in storage && !storage.valid(requested ?? id))) throw fault('INVALID_ARGUMENT', '会话编号或目录不合法');
     await check(c, before);
     const prior = owners.get(id);
     if (prior && prior.context.init !== init) throw conflict();
@@ -540,33 +529,30 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
         if (effort && !model.efforts.includes(effort)) throw fault('UNSUPPORTED', '思考强度不可用');
       }
       if (before?.native && nativeId(id) !== before.native.id) throw fault('SESSION_NOT_FOUND', '原生记录尚未落盘或已丢失');
-      const legacy = requested ?? (engine === 'pi' && !init.isNew ? id + '.jsonl'
-        : engine === 'claude' && (!init.isNew || published(id, cwd)) ? id : undefined);
+      const legacy = requested ?? ('legacy' in storage ? storage.legacy(id, init.isNew)
+        : 'transcript' in storage && (!init.isNew || storage.transcript(id, cwd, baseClaudeHome)) ? id : undefined);
       let adopted;
       // 三家以前只作子代理，没有可认领的旧主会话。
       if (!before && legacy && isAcpEngine(engine)) throw fault('SESSION_NOT_FOUND', '找不到这个会话的运行记录，请新建会话');
       if (!before && legacy) {
-        const key = engine === 'claude' ? legacy : id;
+        const key = 'transcript' in storage ? legacy : id;
         if (claims.has(key)) throw conflict();
         claims.set(key, c);
         try {
           adopted = await local.adapter.adopt?.(key);
-          if (!adopted && engine === 'pi') {
+          if (!adopted && 'importLegacy' in storage) {
             // 旧绑定保留原路径；只有本机注册表和驱动使用账号内的文件名。
-            const root = path.join(cosyeeHome(), 'pi-sessions');
             if (init.account?.id !== accountId || !init.account.dir || init.account.dir !== piHomes.get(accountId)) throw conflict();
-            const native = await importPiFile(root, init.account.dir, path.join(root, legacy), {
-              cwd, accountId, id: c.nativeId && /^[\w-]+$/.test(c.nativeId) && c.nativeId !== id ? c.nativeId : undefined,
-            });
+            const native = await storage.importLegacy(importPiFile, cosyeeHome(), init.account.dir, legacy, cwd, accountId, id, c.nativeId);
             adopted = { native, accountId, cwd, kind: 'chat' };
           }
         } finally { claims.delete(key); }
-        if (!adopted || (engine === 'pi' && adopted.native.kind !== 'file') || adopted.native.id !== legacy || adopted.accountId !== accountId || adopted.cwd !== cwd ||
+        if (!adopted || (storage.kind === 'file' && adopted.native.kind !== storage.kind) || adopted.native.id !== legacy || adopted.accountId !== accountId || adopted.cwd !== cwd ||
             adopted.kind !== 'chat') throw fault('SESSION_NOT_FOUND', '无法认领已有会话');
       } else if (!before && !init.isNew) throw fault('SESSION_NOT_FOUND', '缺少已有会话的原生编号');
       await check(c, before);
       if (!isDeepStrictEqual(store.get(id), before)) throw conflict();
-      if (engine === 'pi' && adopted && !piPublished(piHomes.get(accountId), adopted.native.id)) {
+      if ('published' in storage && adopted && !storage.published(piHomes.get(accountId), adopted.native.id)) {
         throw fault('SESSION_NOT_FOUND', 'Pi 原生会话尚未落盘');
       }
       const unregister = tools.register(c);
@@ -576,7 +562,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
         }, adopted && { native: adopted.native, title: adopted.title, createdAt: adopted.createdAt ?? Date.now() });
         if (!session) throw conflict();
         checkRecord(c, session.record);
-        const owner = { session, context: c, unregister, reported: engine === 'pi' ? legacy : requested };
+        const owner = { session, context: c, unregister, reported: storage.kind === 'file' ? legacy : requested };
         report(owner);
         owners.set(id, owner);
         return session;
@@ -614,7 +600,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     });
   }
   return { registry, store, mailbox, nativeId, evidence,
-    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts }), async type => (await registry.get(type)).adapter),
+    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts, ...fileAccountSites() }), async type => (await registry.get(type)).adapter),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, async () => {
@@ -633,7 +619,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     },
     stop(type, accountId) {
       if (workers(type, accountId).some(s => s.busy)) return false;
-      if (type === 'codex') for (const pool of codexPools) pool.retire(undefined, { accountId });
+      if (hostPolicy(type).cancel === 'pool') for (const pool of codexPools) pool.retire(undefined, { accountId });
       // 空闲的委派进程一起停掉；主会话还在时由调用方先拦下。
       renew(refOf(type, accountId), true);
       return true;
@@ -665,7 +651,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
         await drainCleanup(registry, CLOSE_WAIT_MS, async cancelled => {
           // 只让原委派驱动进入正常关闭流程。共享池其他租户、换代后的句柄都不能提前释放。
           const local = registry.peekLocal(cancelled.sessionId);
-          if (local === cancelled && local.record.kind === 'delegate' && local.record.account.type === 'codex') {
+          if (local === cancelled && local.record.kind === 'delegate' && hostPolicy(local.record.account.type).cancel === 'pool') {
             await local.live?.close();
           }
         });

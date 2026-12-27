@@ -146,7 +146,7 @@ export interface DelegateProgressNotice {
   text: string;
 }
 
-export interface PendingNotification {
+interface PendingNotification {
   n: DelegateNotification;
   /** true = 从持久化快照恢复（含服务重启中断 / 续跑通知） */
   fromRestart: boolean;
@@ -234,7 +234,6 @@ export class DelegateJobs {
       sessionId: o.sessionId,
       onFinish: o.onFinish,
       isClosed: closed,
-      isActiveState,
     });
     this.routing = new DelegateRouting(o, {
       persistence: this.persistence,
@@ -353,10 +352,6 @@ export class DelegateJobs {
     return this.persistence.indexSnapshot();
   }
 
-  hasBackground(): boolean {
-    return this.table.all.some((j) => isActiveState(j.state) && j.background);
-  }
-
   get wrapping(): boolean {
     return this.notifications.wrapping;
   }
@@ -387,14 +382,6 @@ export class DelegateJobs {
   /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘。交接时带上目标会话，让它也能读这些结果 */
   ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
     this.notifications.ackNotification(notification, target);
-  }
-
-  /**
-   * 上下文压缩后补给模型的委派状态：在跑的任务、已通知但还没用 delegate_result 读过的结果。
-   * 压缩摘要可能丢掉这些 id，没有它们模型就没法续接或取结果。都没有时返回 null
-   */
-  compactNote(): string | null {
-    return this.notifications.compactNote(this.table.all);
   }
 
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */

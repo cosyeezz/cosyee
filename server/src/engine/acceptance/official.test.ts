@@ -134,7 +134,9 @@ for (const parent of engines) for (const child of engines) {
       await api('workspaces/open', { path: cwd });
       const account = await login(parent);
       if (parent !== child) await login(child);
-      await api('subagents', { delegate: { default: { backend: child, group: child, model: null, effort: null } } });
+      await api('tool-profile', {
+        apply: 'live', patch: { subagents: { delegate: { default: { backend: child, group: child, model: null, effort: null } } } },
+      });
       const ws = (data: Json) => socket!.send(JSON.stringify({ sessionId, ...data }));
       const expected: string[] = [];
       async function turn(tag: string) {

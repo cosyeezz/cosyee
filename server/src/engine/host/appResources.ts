@@ -1,4 +1,4 @@
-import { canonicalCosyeeToolName, isLockedTool, SKILL_MODES, type SkillMode } from '@cosyee/shared';
+import { engineTools, canonicalCosyeeToolName, isLockedTool, SKILL_MODES, type SkillMode } from '@cosyee/shared';
 import { reportPrompt, type RunnerInit } from '../../claude/runnerTypes.js';
 import { SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
 import { listAgents } from '../../delegate/agents.js';
@@ -38,7 +38,7 @@ export function agentScope(init: RunnerInit) {
 export function nativeSubagentTools(engine: string): readonly string[] {
   // 三家 ACP 引擎由各自的驱动封禁，名称不经过这里。
   if (isAcpEngine(engine)) return [];
-  return engine === 'claude' ? NATIVE_SUBAGENT_TOOLS : ['spawn_agent', 'send_input', 'resume_agent', 'wait_agent', 'close_agent'];
+  return engineTools(engine).route === 'sdk' ? NATIVE_SUBAGENT_TOOLS : ['spawn_agent', 'send_input', 'resume_agent', 'wait_agent', 'close_agent'];
 }
 
 export function denyList(c: AppToolContext, flags?: Record<string, unknown>) {
@@ -124,7 +124,7 @@ export function definitions(
     return d ? [d] : [];
   });
   // 非 Claude 驱动拦截卡片；按引擎目录排除原生工具（例如 Agy 自带提问），名单从登记表派生。
-  const kit = c.engine !== 'claude' ? defaultCosyeeTools(r).filter(t => HOSTED_KIT_TOOL_SET.has(t.name)) : [];
+  const kit = engineTools(c.engine).route !== 'sdk' ? defaultCosyeeTools(r).filter(t => HOSTED_KIT_TOOL_SET.has(t.name)) : [];
   return [...kit, ...defs.map(d => ({ name: d.name, description: d.description, inputSchema: d.inputSchema,
     category: toolCategory(d.name) }))];
 }

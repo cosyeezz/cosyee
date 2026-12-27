@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { isMainEngineId } from '@cosyee/shared';
+import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
 import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession, DelegateTuningPolicy, ResourcePolicy } from '@cosyee/shared';
 import { EngineFault, fault, type DriverPatch, type NativeSessionRef, type ResolvedResources } from '../contract.js';
 import { normalizeTuning } from '../resources/tools.js';
@@ -139,7 +141,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
     }
   }
   // 超强模式由宿主保存，冷启动走启动参数；没有回执也不要求重启。
-  if (r.account.type === 'claude' && patch.ultracode !== undefined) changes.ultracode = patch.ultracode;
+  if (patch.ultracode !== undefined && isMainEngineId(r.account.type) && ADAPTER_DECLARATIONS[r.account.type].controls.includes('apply_flag_settings')) changes.ultracode = patch.ultracode;
   const prevModel = r.model;
   const applied = s.live && Object.keys(changes).length ? await s.live.configure(changes) : {};
   if (applied.ultracode) fields.ultracode = applied.ultracode;
@@ -226,7 +228,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   const revision = r.revision;
   if (s.restart && !s.busy) {
     try {
-      await s.reload(true);
+      await s.reload();
     } catch (error) {
       if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
         const revert: ResourceFlagPatch = { hasReadOnly, readOnly: prevReadOnly, hasTuning, tuning: prevTuning };

@@ -43,6 +43,7 @@ import {
   unreliableReason,
   type TokenUnitMode,
 } from './format';
+import { brandOf } from './overviewModel';
 import { WindowRow, type DetailState } from './WindowRow';
 import './LedgerPanel.css';
 
@@ -431,7 +432,7 @@ export function LedgerPanel({
     }
   };
 
-  const brand: BrandKind = target.brand ?? (target.backend === 'claude' ? 'claude' : target.backend === 'kirocli' ? 'kiro' : target.backend);
+  const brand: BrandKind = target.brand ?? brandOf(target.backend);
 
   const panelBody = (
     <div

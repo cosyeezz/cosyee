@@ -63,12 +63,12 @@ describe('applyToolPatch', () => {
     expect(out.disabledAgents).toEqual(['Plan', 'custom', 'reviewer']);
   });
 
-  it('兼容旧格式 agents { delegate, native }：只应用 delegate 部分，忽略 native', () => {
+  it('应用快照时不再展开旧格式 agents { delegate, native }', () => {
     const base = makeProfile({ disabledAgents: ['Plan'] });
     const out = applyToolPatch(base, {
       agents: { delegate: { Plan: true, reviewer: false }, native: { Explore: false } } as unknown as Record<string, boolean>,
     });
-    expect(out.disabledAgents).toEqual(['reviewer']);
+    expect(out.disabledAgents).toEqual(['Plan']);
     const nativeOnly = applyToolPatch(base, {
       agents: { native: { Explore: false } } as unknown as Record<string, boolean>,
     });

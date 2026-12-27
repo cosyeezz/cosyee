@@ -44,8 +44,7 @@ paths:
 
 | job id | 标题 | lane / cost | 排程 | owner | critical | 位置 |
 |---|---|---|---|---|---|---|
-| `claude.retryPoll` | 限流/额度到期自动重试 | memory / low | interval 默认 60 秒 | `claude` | 否 | `claude/manager.ts:7590` |
-| `engine.retryPoll` | 限流/额度到期自动重试 | memory / low | interval 默认 60 秒 | `engine` | 否 | `engine/consumers/retryPoller.ts:60` |
+| `claude.retryPoll` | 限流/额度到期自动重试 | memory / low | interval 默认 60 秒 | `claude` | 否 | `session/coordinator/retry.ts` |
 | `session.claude.idle-reclaim:<sessionId>:<uuid>` | Claude 会话空闲回收 | memory / low | delay 默认 30 分钟 | `session:<sessionId>` | 否 | `engine/adapters/claude/session.ts:1069` |
 | `session.auto-unpin:<n>` | 自动取消会话置顶 | disk / low | once：最早置顶时间 + 15 分钟 | `session:pins` | 否 | `pins.ts:212` |
 | `session.translate.restart:<n>` | 翻译待命进程重启 | process / medium | delay：指数退避 | `session:translate` | 否 | `translate/engine.ts:358` |

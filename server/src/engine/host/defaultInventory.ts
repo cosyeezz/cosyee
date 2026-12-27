@@ -1,7 +1,7 @@
 // 无会话“引擎默认”只读清单的宿主侧组装。不取 registry，不启动或探测引擎，不写任何状态。
 import fs from 'node:fs';
 import path from 'node:path';
-import { filterDisabledToolsForEngine, isMainEngineId, type EngineApiResponses, type EngineType, type SkillMode } from '@cosyee/shared';
+import { engineTools, filterDisabledToolsForEngine, isMainEngineId, type EngineApiResponses, type EngineType, type SkillMode } from '@cosyee/shared';
 import { DEFAULT_ID } from '../../accounts/index.js';
 import { searchTool } from '../../capabilities/bridge.js';
 import { checked } from '../../capabilities/files.js';
@@ -88,7 +88,7 @@ export function createDefaultInventory(host: DefaultInventoryHost) {
     return resolveDefaultInventory(kind, {
       type, cwd: dir, definitions, pluginDir: host.pluginDir(),
       policy: { tools: { disable }, skills },
-      ...(kind === 'mcp' && type === 'claude' ? { defaultAccount: host.claudeAccount() } : {}),
+      ...(kind === 'mcp' && engineTools(type).privateMcp ? { defaultAccount: host.claudeAccount() } : {}),
     });
   };
 }

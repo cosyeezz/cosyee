@@ -150,13 +150,15 @@ describe('Manager.alignConfigToAccount', () => {
     return { manager, cfgMap, msgs, accounts, bindAccount };
   }
 
-  it('deferRecover 延后恢复且只启动一次', () => {
-    const recover = vi.spyOn(Manager.prototype as any, 'recoverInterrupted');
+  it('deferRecover 延后恢复且只启动一次', async () => {
+    const recover = vi.spyOn((await import('../session/coordinator/startup.js')).Startup.prototype as any, 'recoverInterrupted');
     try {
       const { manager } = setup({ deferRecover: true });
       expect(recover).not.toHaveBeenCalled();
-      manager.startRecovery();
-      manager.startRecovery();
+      const first = manager.coordinator.recovery.startRecovery();
+      const second = manager.coordinator.recovery.startRecovery();
+      expect(second).toBe(first);
+      await Promise.all([first, second]);
       expect(recover).toHaveBeenCalledTimes(1);
     } finally {
       recover.mockRestore();

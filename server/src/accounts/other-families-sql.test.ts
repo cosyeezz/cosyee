@@ -56,6 +56,7 @@ function dshAccounts(fetch: DshFetch, running = () => 0) {
     store, fetch, running, now: () => now, resolveDsh: () => path.join(tmp, 'bin', 'mock.js'),
     platformOrigin: 'https://mock.invalid', apiOrigin: 'https://mock.invalid',
   });
+  acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
   dispose.push(() => acc.dispose());
   return acc;
 }
@@ -137,7 +138,7 @@ describe('重登代次保护', () => {
       expect(db.get(key)?.generation).toBe(3);
       expect(fs.readFileSync(file)).toEqual(original);
       db.write([{ op: 'patch', key, patch: { disabled: true } }]);
-      expect((await login.wait(login.start(retry), 'failed')).error).toMatch(/状态已变化/);
+      expect((await login.wait(login.start(retry), 'failed')).error).toMatch(family === 'dsh' ? /已停用/ : /状态已变化/);
       expect(fs.readFileSync(file)).toEqual(original);
     } finally {
       const server = createServer.mock.results[0]?.value as http.Server | undefined;
@@ -780,9 +781,9 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
     };
     const first = manager(), second = manager();
     const { start, wait } = flows(second);
-    const blocked = async () => {
+    const blocked = async (reason = /任务/) => {
       const flow = start({ accountId: id, method: family === 'codebuddy' ? 'browser' : 'apiKey' });
-      expect((await wait(flow, 'failed')).error).toMatch(/任务/);
+      expect((await wait(flow, 'failed')).error).toMatch(reason);
     };
     await expect(second.remove(id)).rejects.toMatchObject({ status: 409 });
     await blocked();
@@ -802,7 +803,7 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
     expect(accountUseCount(db, other)).toBe(0);
     const independent = acquireAccountUse(db, other)!;
     expect(independent).not.toBeNull();
-    await blocked();
+    await blocked(disabled && family === 'dsh' ? /已停用/ : /任务/);
     await expect(second.remove(id)).rejects.toMatchObject({ status: 409 });
     await expect(createAccountPurge(db, { inspect: () => { throw new Error('不应开始清理'); } })(
       { ...key, confirm: 'purge' })).rejects.toThrow(/占用/);

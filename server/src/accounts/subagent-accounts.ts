@@ -1,43 +1,18 @@
 import {
   KIROCLI_NOT_INSTALLED, type AccountKiroInfo, type AccountRow, type DelegateBackendId, type KiroCredentialState, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
+import { accountSource } from './sources/index.js';
+import { unsafeSubagentText } from './sources/validation.js';
 
 /** 只从已清洗的可见行取展示字段。默认标记由 Manager 在过滤后计算。 */
 export function subagentOption(row: AccountRow): SubagentAccountOption | undefined {
-  const { family, id, label, login } = row;
+  const { family, id, login } = row;
   if (row.place === null || row.disabled || login.status === 'loggedOut' || login.status === 'invalid') return;
   // 旧列表中 unknown 对应 null，只有 Claude、Pi 和本机默认必须确认登录。
-  if ((family === 'claude' || family === 'pi' || row.isDefault) && login.status !== 'loggedIn') return;
-  const fallback = row.isDefault ? '默认账号' : id;
-  switch (family) {
-    case 'claude':
-      return {
-        backend: family, id, label: label || row.name || fallback,
-        group: row.kiro ? 'kiro' : row.api ? 'api' : 'claude',
-      };
-    case 'agy': case 'codex':
-      return { backend: family, id, label: label || row.email || fallback, group: family };
-    case 'codebuddy':
-      return { backend: family, id, label: label || row.nickname || id, group: family };
-    case 'dsh': {
-      const custom = label.trim() && !unsafeSubagentText.test(label) ? label : undefined;
-      let name = custom || (row.email && !unsafeSubagentText.test(row.email) ? row.email : null);
-      if (!name && row.authMode === 'apiKey') {
-        const url = row.origin && URL.canParse(row.origin) ? new URL(row.origin) : null;
-        name = url && /^https?:$/.test(url.protocol) && url.origin === row.origin ? `API Key · ${url.host}` : 'API Key';
-      }
-      return { backend: family, id, label: name || id, group: family };
-    }
-    case 'pi':
-      return {
-        backend: family, id, label: label || row.email || row.providerName || id, group: family,
-        subscription: row.authType === 'oauth',
-      };
-  }
+  const source = accountSource(family);
+  if ((source.delegateRequiresLogin || row.isDefault) && login.status !== 'loggedIn') return;
+  return source.delegate(row, row.isDefault ? '默认账号' : id);
 }
-
-/** 与 Manager.unsafeSubagentText 和共享补丁 display 同步，只作用于委派展示文本。 */
-const unsafeSubagentText = /[\x00-\x1f\x7f/\\{}]|\b(?:bearer|password|token|secret|api[_-]?key|authorization)\s*[:= ]|\b(?:sk|ghp|cbk)[_-][\w-]{6,}|\b[A-Za-z]*Error:/i;
 
 export function subagentLabel(label: string): string {
   return unsafeSubagentText.test(label) ? '委派账号' : label;

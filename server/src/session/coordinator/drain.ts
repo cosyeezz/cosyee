@@ -7,8 +7,10 @@ import type { HoldReason } from '../types.js';
 import { advanceDrain, atBoundary, beginDrain, cancelDrainEffects, DEFAULT_DRAIN_TIMEOUT_MS } from './drainPolicy.js';
 
 export type SessionDrainOutcome = 'idle' | 'waiting-user' | 'tool-boundary' | 'text-done' | 'forced';
+type DrainOutcome = SessionDrainOutcome | 'cancelled';
 interface DrainSessionsResult {
-  sessions: Record<string, SessionDrainOutcome>;
+  cancelled?: boolean;
+  sessions: Record<string, DrainOutcome>;
   timedOut: boolean;
 }
 
@@ -27,6 +29,7 @@ export class DrainGate {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
+  dispose() { this.listeners.clear(); }
   notify() { for (const fn of this.listeners) fn(); }
   boundary(facts: Omit<Parameters<typeof atBoundary>[0], 'reason'>) {
     return this.reason ? atBoundary({ ...facts, reason: this.reason }) : 'wait';
@@ -51,7 +54,7 @@ export interface DrainPorts {
 
 type Scope = 'single' | 'global';
 type Event = Parameters<typeof advanceDrain>[1];
-type Result = { outcome: SessionDrainOutcome; timedOut: boolean };
+type Result = { outcome: DrainOutcome; timedOut: boolean };
 interface Wait {
   runner: Runner;
   turnId?: string;
@@ -66,10 +69,16 @@ export class Drains {
   private flows = new Set<string>();
   private records = new Map<string, SessionDrainOutcome>();
   private waits = new Map<string, Map<Scope, Wait>>();
-  private singles = new Map<string, Promise<SessionDrainOutcome>>();
+  private singles = new Map<string, Promise<DrainOutcome>>();
   private all?: Promise<DrainSessionsResult>;
   protected closed = false;
-  constructor(protected readonly ports: DrainPorts) {}
+  constructor(protected readonly ports: DrainPorts, private readonly onReleased: (id: string) => void) {}
+  private readonly closing = new Set<() => void>();
+  onDispose(listener: () => void) {
+    if (this.closed) listener();
+    else this.closing.add(listener);
+    return () => this.closing.delete(listener);
+  }
   get draining() { return this.global.draining; }
   get holdingForRestart() { return this.global.holding; }
   isDraining(id: string) { return this.draining || !!this.gates.get(id)?.local; }
@@ -79,7 +88,10 @@ export class Drains {
   protectedInflight(id: string) { return this.closed || this.isDraining(id) || this.records.has(id); }
   private gate(id: string) {
     let gate = this.gates.get(id);
-    if (!gate) this.gates.set(id, gate = new DrainGate(this.global));
+    if (!gate) {
+      gate = new DrainGate(this.global);
+      if (!this.closed) this.gates.set(id, gate);
+    }
     return gate;
   }
   openGate(id: string): GateView {
@@ -98,19 +110,29 @@ export class Drains {
     this.syncFlowHolds(id, false);
     gate.notify();
   }
-  syncFlowHolds(id: string, wake = true, recovering?: { handoff: boolean; switch: boolean }) {
+  readonly pendingFlows = new Map<string, Set<'handoff' | 'switch'>>();
+
+  takeFlow(id: string, kind: 'handoff' | 'switch', wake = true) {
+    const pending = this.pendingFlows.get(id);
+    if (pending?.delete(kind) && !pending.size) this.pendingFlows.delete(id);
+    this.syncFlowHolds(id, wake);
+  }
+
+  syncFlowHolds(id: string, wake = true) {
     if (this.closed) return;
     const flow = this.ports.flow(id);
     const gate = this.gates.get(id);
     const reasons = new Set<HoldReason>();
     if (this.isHolding(id) || this.isDraining(id) || flow.quota || flow.paused) reasons.add('restart');
-    if (gate?.local === 'account' || flow.switching || recovering?.switch) reasons.add('switch');
-    if (recovering?.switch && this.ports.mailbox()?.holdReasons(id).includes('restart')) reasons.add('restart');
-    if (gate?.local === 'handoff' || gate?.handoff || flow.handoff || recovering?.handoff) reasons.add('handoff');
+    const pending = this.pendingFlows.get(id);
+    if (gate?.local === 'account' || flow.switching || pending?.has('switch')) reasons.add('switch');
+    if (pending && this.ports.mailbox()?.holdReasons(id).includes('restart')) reasons.add('restart');
+    if (gate?.local === 'handoff' || gate?.handoff || flow.handoff || pending?.has('handoff')) reasons.add('handoff');
     if (flow.quota) reasons.add('compact');
     if (reasons.size) this.flows.add(id);
     else if (!this.flows.delete(id)) return;
     this.ports.mailbox()?.setFlowHolds(id, reasons, wake);
+    if (!reasons.size) this.onReleased(id);
   }
   private ids() {
     return new Set([...this.ports.runners.keys(), ...this.flows, ...this.gates.keys(), ...(this.ports.mailbox()?.pendingSessions() ?? [])]);
@@ -158,7 +180,7 @@ export class Drains {
     group.delete(scope);
     if (!group.size) this.waits.delete(id);
     const outcome = state.outcome;
-    const result = { outcome: outcome === 'cancelled' ? 'idle' as const : outcome, timedOut: state.outcome === 'forced' && state.timedOut };
+    const result = { outcome, timedOut: state.outcome === 'forced' && state.timedOut };
     w.finish(result);
     if (outcome === 'cancelled') return;
     // 任一时限到达，两个观察者共享同一次停机；取消则只撤自己的观察者。
@@ -194,10 +216,14 @@ export class Drains {
   exit(id: string, runner: Runner) {
     this.signal(id, runner, { type: 'exit', runner: this.facts(runner) });
     const gate = this.gates.get(id);
-    if (!gate?.local && !gate?.handoff && this.ports.runners.get(id) === runner) this.gates.delete(id);
+    const current = this.ports.runners.get(id);
+    if (gate && !gate.local && !gate.handoff && (!current || current === runner)) {
+      gate.dispose();
+      this.gates.delete(id);
+    }
   }
-  drainSession(id: string, opts: { reason?: DrainReason; timeoutMs?: number; force?: boolean } = {}): Promise<SessionDrainOutcome> {
-    if (this.closed) return Promise.resolve('idle');
+  drainSession(id: string, opts: { reason?: DrainReason; timeoutMs?: number; force?: boolean } = {}): Promise<DrainOutcome> {
+    if (this.closed) return Promise.resolve('cancelled');
     const current = this.singles.get(id);
     if (current) {
       const w = this.waits.get(id)?.get('single');
@@ -210,7 +236,8 @@ export class Drains {
     const r = this.ports.runners.get(id);
     if (!r) return Promise.resolve('idle');
     const promise = this.wait(id, 'single', r, reason, opts.timeoutMs, opts.force).then(result => {
-      if (this.singles.get(id) === promise) this.singles.delete(id);
+      if (this.singles.get(id) !== promise) return 'cancelled' as const;
+      this.singles.delete(id);
       return result.outcome;
     });
     this.singles.set(id, promise);
@@ -218,20 +245,22 @@ export class Drains {
     return promise;
   }
   drainSessions(opts: { timeoutMs?: number } = {}): Promise<DrainSessionsResult> {
-    if (this.closed) return Promise.resolve({ sessions: {}, timedOut: false });
+    if (this.closed) return Promise.resolve({ sessions: {}, timedOut: false, cancelled: true });
     if (this.all) return this.all;
     this.global.draining = this.global.holding = true;
     for (const id of this.ids()) this.syncFlowHolds(id);
     const sessions: DrainSessionsResult['sessions'] = {};
-    let timedOut = false;
+    let timedOut = false, cancelled = false;
     const pending = [...this.ports.runners].map(async ([id, runner]) => {
       const result = await this.wait(id, 'global', runner, 'restart', opts.timeoutMs);
       sessions[id] = result.outcome;
       timedOut ||= result.timedOut;
+      cancelled ||= result.outcome === 'cancelled';
     });
     const all = this.all = Promise.all(pending).then(() => {
       if (this.all === all) this.all = undefined;
-      return { sessions, timedOut };
+      else cancelled = true;
+      return { sessions, timedOut, ...(cancelled && { cancelled }) };
     });
     for (const gate of this.gates.values()) gate.notify();
     return all;
@@ -277,23 +306,39 @@ export class Drains {
   forget(id: string) {
     for (const [scope, w] of this.waits.get(id) ?? []) this.advance(id, scope, w, { type: 'cancel' });
     this.singles.delete(id);
+    this.pendingFlows.delete(id);
     this.flows.delete(id);
     this.records.delete(id);
+    this.gates.get(id)?.dispose();
     this.gates.delete(id);
   }
   dispose() {
     this.closed = true;
+    this.pendingFlows.clear();
     // 未到安全点就被关闭，不能让引擎再无限等待一次自然排空。已结算的仍按原方式关闭。
     for (const id of this.waits.keys()) {
       const gate = this.gates.get(id);
       if (gate) gate.closing = true;
       this.forget(id);
     }
+    for (const gate of this.gates.values()) {
+      if (gate.handoff) gate.closing = true;
+      gate.dispose();
+    }
+    this.gates.clear();
+    this.singles.clear();
+    this.flows.clear();
+    this.records.clear();
+    this.all = undefined;
+    this.global = { draining: false, holding: false };
+    for (const listener of this.closing) listener();
+    this.closing.clear();
     return Promise.resolve();
   }
 }
 
 interface DrainPort {
+  onDispose?(listener: () => void): () => void;
   setHoldForRestart(enabled: boolean): void;
   drainSessions(opts?: { timeoutMs?: number }): Promise<DrainSessionsResult>;
   cancelDrainSessions(): void;
@@ -321,7 +366,7 @@ export type DrainPhase = 'idle' | 'draining' | 'drained';
 export interface DrainReport {
   reason: string;
   initiator?: string;
-  sessions: Record<string, SessionDrainOutcome>;
+  sessions: Record<string, DrainOutcome>;
   delegates: unknown;
   timedOut: boolean;
   cancelled?: boolean;
@@ -344,6 +389,7 @@ export type DrainStateListener = (state: DrainState) => void;
 interface ActiveRun {
   promise: Promise<DrainReport>;
   cancelled: boolean;
+  unsubscribe?: () => void;
 }
 
 function delegatesTimedOut(report: unknown): boolean {
@@ -417,7 +463,12 @@ export class DrainController {
     const sessionsP = this.manager.drainSessions({ timeoutMs });
     const delegatesP = this.delegates ? this.delegates.drain({ timeoutMs }) : Promise.resolve(null);
 
-    run.promise = Promise.all([sessionsP, delegatesP]).then(([sessionsRes, delegatesRes]) => {
+    const observed = sessionsP.then(result => {
+      if (result.cancelled && this.currentRun === run) this.cancel();
+      return result;
+    });
+    run.promise = Promise.all([observed, delegatesP]).then(([sessionsRes, delegatesRes]) => {
+      run.unsubscribe?.();
       const finishedAt = this.now();
       const durationMs = Math.max(0, finishedAt - startedAt);
       const timedOut = !run.cancelled && (sessionsRes.timedOut || delegatesTimedOut(delegatesRes));
@@ -446,6 +497,8 @@ export class DrainController {
     });
 
     this.currentRun = run;
+    // 主会话可能已经停稳，但委派仍在等待，关停也要撤销这次重启。
+    run.unsubscribe = this.manager.onDispose?.(() => this.cancel());
     return run.promise;
   }
 
@@ -453,6 +506,7 @@ export class DrainController {
   cancel(): void {
     if (!this.currentRun && !this._state.active) return;
     if (this.currentRun) {
+      this.currentRun.unsubscribe?.();
       this.currentRun.cancelled = true;
       this.currentRun = null;
     }

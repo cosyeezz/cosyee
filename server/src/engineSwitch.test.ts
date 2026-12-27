@@ -101,7 +101,7 @@ function pick(engine: 'codex' | 'pi') {
 describe('在本机运行', () => {
   it('Claude 走新引擎，停用名单在启动参数和运行中都完整下发', async () => {
     await start();
-    expect((await post('/api/tools', { name: 'NotebookEdit', enabled: false })).status).toBe(200);
+    expect((await post('/api/tool-profile', { apply: 'live', patch: { tools: { NotebookEdit: false } } })).status).toBe(200);
     // 新引擎不为草稿预启动进程，要真发一条消息。
     const ws = new WebSocket(`ws://127.0.0.1:${srv!.port}/ws`);
     await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
@@ -126,10 +126,10 @@ describe('在本机运行', () => {
     expect(prompt.includes('\n')).toBe(process.platform !== 'win32');
     expect(argv).toContain('--session-id');
 
-    await post('/api/tools', { name: 'LSP', enabled: false });
+    await post('/api/tool-profile', { apply: 'live', patch: { tools: { LSP: false } } });
     await vi.waitFor(() => expect(seen('apply').at(-1)?.permissions.deny)
       .toEqual(expect.arrayContaining(['NotebookEdit', 'LSP', ...NATIVE_SUBAGENT_TOOLS])), 5000);
-    await post('/api/tools', { name: 'NotebookEdit', enabled: true });
+    await post('/api/tool-profile', { apply: 'live', patch: { tools: { NotebookEdit: true } } });
     await vi.waitFor(() => {
       const deny = seen('apply').at(-1)?.permissions.deny;
       expect(deny).toEqual(expect.arrayContaining(['LSP', ...NATIVE_SUBAGENT_TOOLS]));

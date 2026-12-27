@@ -4,7 +4,7 @@ import { classifyEngineStop, dueRetry, retryAttempt, scheduleStop, type RetryFac
 
 const now = 1_000_000;
 const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', reason: '限流', at: 0, retryAt: now, attempts: 2 };
-const facts: RetryFacts = { expectedOperation: 'a', currentOperation: 'a', stop };
+const facts: RetryFacts = { expectedOperation: stop, currentOperation: stop, stop };
 
 it.each([
   ['RATE_LIMITED', true, 'rate_limit'], ['QUOTA_EXCEEDED', false, 'rate_limit'],
@@ -80,7 +80,7 @@ it.each(['stopped', 'gave_up', 'retrying', 'compacting'] as const)('已变为 %s
 });
 
 it('同值重写、已清除、未排期均不重试', () => {
-  expect(dueRetry({ ...facts, currentOperation: 'b', stop: { ...stop } }, now)).toBe('skip');
+  expect(dueRetry({ ...facts, currentOperation: { ...stop }, stop: { ...stop } }, now)).toBe('skip');
   expect(dueRetry({ ...facts, stop: null }, now)).toBe('skip');
   expect(dueRetry({ ...facts, stop: { ...stop, retryAt: undefined } }, now)).toBe('skip');
 });

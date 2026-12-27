@@ -3,7 +3,8 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Workspace } from '@cosyee/shared';
-import { encodeCwd, pathKey } from '../paths.js';
+import { pathKey } from '../paths.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
 import type { IssueReport } from './issues.js';
 import { gitCommonDir, listMdFiles, memoryDirsForPaths } from './roots.js';
 

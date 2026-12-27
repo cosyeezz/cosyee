@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { isSessionUuid } from './paths.js';
+import { isSessionUuid } from './engine/shared/pathIds.js';
 import { localShared } from './capabilities/skills.js';
 import { checked, descendant, guardedBytes } from './capabilities/files.js';
 import { frontmatterDescription, splitFrontmatter } from './capabilities/frontmatter.js';

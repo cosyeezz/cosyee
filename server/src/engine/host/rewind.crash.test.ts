@@ -24,7 +24,7 @@ async function talk(count = 3) {
 async function recover(home: string) {
   f.clear();
   const h = f.boot(home);
-  h.manager.startRecovery();
+  h.manager.coordinator.recovery.startRecovery();
   return h;
 }
 

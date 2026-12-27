@@ -12,6 +12,7 @@
 //    - 若检测到外部用量（external = true），或推算区间内含未定稿估算点（只记了 input 总量，不计价），
 //      estimate.reliable = false，但仍给出 usdPer100 供参考（前端标灰）。
 import {
+  ACCOUNT_KIND_ENGINE, backendForGroup,
   costTotal,
   isMainEngineId,
   requestCost,
@@ -224,7 +225,8 @@ export function sliceWindowShells(snapshots: readonly LedgerSnapshot[]): WindowS
 
 /** 窗口统计哪些后端的请求：Kiro 月额度（claude + kiro）同时含 Kiro CLI 委派（同一个 Kiro 账号、同一份额度） */
 export function windowRequestBackends(shell: { backend: LedgerBackend; accountKind: LedgerAccountKind }): readonly LedgerBackend[] {
-  return shell.backend === 'claude' && shell.accountKind === 'kiro' ? ['claude', 'kirocli'] : [shell.backend];
+  return shell.accountKind === 'kiro' && shell.backend === backendForGroup('kiro')
+    ? [shell.backend, ACCOUNT_KIND_ENGINE.kiro] : [shell.backend];
 }
 
 export const roundCredits = (n: number): number => Math.round(n * 1e6) / 1e6;

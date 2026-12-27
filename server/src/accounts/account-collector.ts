@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { SharedProbe } from './shared-probe.js';
 import type { Scheduler } from '../scheduler/engine.ts';
 import type { AccountKey, AccountRecord } from './database.ts';
 
@@ -9,7 +10,7 @@ const MAX_DELAY = 60 * 60_000;
 const TIMEOUT = 30_000;
 
 export interface AccountCollectorDeps {
-  scheduler: Pick<Scheduler, 'upsertKeyed' | 'unregister' | 'wake' | 'disposeOwner'>;
+  scheduler: Pick<Scheduler, 'upsertKeyed' | 'unregister' | 'wake' | 'disposeOwner'> & Partial<Pick<Scheduler, 'isShuttingDown'>>;
   get(key: AccountKey): Pick<AccountRecord, 'generation' | 'disabled' | 'removedAt'> | null | undefined;
   supportsRefresh(key: AccountKey): boolean;
   /** 只调用单账号入口。投影前由调用方检查 signal、代次与观测时间。 */
@@ -21,15 +22,19 @@ export interface AccountCollectorDeps {
 
 /** 账号管理器发起的后台探测和轮末补采也排入同一账号队列。 */
 export type QuotaRunner = (id: string, generation: number, manual: boolean,
-  run: (signal: AbortSignal) => Promise<boolean>) => Promise<boolean>;
+  run: (signal: AbortSignal) => Promise<boolean>, caller?: AbortSignal) => Promise<boolean>;
+
+export type ClaudeQuotaRunner = (id: string, generation: number, signal?: AbortSignal) => Promise<boolean>;
 
 interface Work {
   controller: AbortController;
-  scheduled: boolean;
+  periodic?: AbortController;
   immediate?: (signal: AbortSignal) => Promise<boolean>;
   followup?: Work;
   manual: boolean;
-  result: Promise<boolean>;
+  /** 本机订阅探测已经发起完整查询，列表手动刷新可以直接加入。 */
+  fullProbe?: boolean;
+  probe: SharedProbe<boolean>;
   resolve: (ok: boolean) => void;
 }
 
@@ -82,14 +87,22 @@ export class AccountCollector {
 
   refresh(key: AccountKey): Promise<boolean> {
     const entry = this.sync(key);
-    return (entry && this.request(entry, true)?.result) ?? Promise.resolve(false);
+    return (entry && this.request(entry, true)?.probe.wait()) ?? Promise.resolve(false);
   }
 
   /** 即时查询与调度使用同一代次、队列和在途工作，另有自己的时效策略。 */
-  immediate(key: AccountKey, generation: number, manual: boolean, run: NonNullable<Work['immediate']>): Promise<boolean> {
+  immediate(key: AccountKey, generation: number, manual: boolean, run: NonNullable<Work['immediate']>, caller?: AbortSignal): Promise<boolean> {
     const entry = this.sync(key, true);
     if (entry?.generation !== generation) return Promise.resolve(false);
-    return this.request(entry, manual, run)?.result ?? Promise.resolve(false);
+    if (caller?.aborted) return Promise.resolve(false);
+    return this.request(entry, manual, run)?.probe.wait(caller) ?? Promise.resolve(false);
+  }
+
+  subscriptionProbe(id: string, generation: number, run: NonNullable<Work['immediate']>, caller?: AbortSignal): Promise<boolean> {
+    const entry = this.sync({ family: 'claude', id }, true);
+    if (entry?.generation !== generation) return Promise.resolve(false);
+    if (caller?.aborted) return Promise.resolve(false);
+    return this.request(entry, false, run, true)?.probe.wait(caller) ?? Promise.resolve(false);
   }
 
   invalidate(key: AccountKey): void {
@@ -147,7 +160,10 @@ export class AccountCollector {
       },
       onPauseChange: paused => {
         entry.paused = paused;
-        if (paused) this.cancelPeriodic(entry);
+        if (paused) {
+          entry.work?.periodic?.abort();
+          entry.work?.followup?.periodic?.abort();
+        }
       },
       run: async ({ signal, skip }) => {
         if (signal.aborted || this.entries.get(token) !== entry || this.sync(key) !== entry) {
@@ -159,18 +175,23 @@ export class AccountCollector {
           skip('采集已暂停或退避中');
           return;
         }
-        work.scheduled = true;
+        const periodic = work.periodic = new AbortController();
+        const cancel = () => {
+          if (entry.work === work || entry.work?.followup === work) entry.nextAt = this.now() + entry.delay;
+        };
+        periodic.signal.addEventListener('abort', cancel, { once: true });
         const abort = () => {
-          if (entry.work === work) this.cancel(entry);
+          if (this.deps.scheduler.isShuttingDown && entry.work === work) this.cancel(entry);
+          else periodic.abort();
         };
         signal.addEventListener('abort', abort, { once: true });
         try {
-          if (!await work.result) {
-            if (work.controller.signal.aborted) skip('采集已取消');
-            else throw new Error('额度采集失败');
-          }
+          const ok = await work.probe.wait(periodic.signal).catch(() => false);
+          if (periodic.signal.aborted || work.controller.signal.aborted) skip('采集已取消');
+          else if (!ok) throw new Error('额度采集失败');
         } finally {
           signal.removeEventListener('abort', abort);
+          periodic.signal.removeEventListener('abort', cancel);
         }
       },
     }, digest);
@@ -186,20 +207,26 @@ export class AccountCollector {
     } catch { /* 资格未知时不发请求，也不把底层异常传给调度面板。 */ }
   }
 
-  private request(entry: Entry, manual = false, immediate?: Work['immediate']): Work | undefined {
+  private request(entry: Entry, manual = false, immediate?: Work['immediate'], fullProbe = false): Work | undefined {
     const active = entry.work;
-    if (active && (!manual || active.manual)) return active;
+    if (active && !active.controller.signal.aborted && ((!manual && !fullProbe) || active.manual || active.fullProbe)) return active;
+    if (active?.followup?.controller.signal.aborted) {
+      active.followup.resolve(false);
+      active.followup = undefined;
+    }
     if (active?.followup) return active.followup;
     // 暂停和退避只管周期采集，点刷新、轮末补采等即时查询照常执行。
     if (!manual && !immediate && (entry.paused !== false || (entry.delay > INTERVAL && this.now() < (entry.nextAt ?? 0)))) return;
-    if (active && this.pending.has(entry)) {
-      active.manual = true;
+    if (active && !active.controller.signal.aborted && this.pending.has(entry)) {
+      active.manual = manual;
+      active.fullProbe = fullProbe;
       active.immediate = immediate;
       return active;
     }
     let resolve!: Work['resolve'];
     const result = new Promise<boolean>(done => { resolve = done; });
-    const work: Work = { controller: new AbortController(), scheduled: false, manual, immediate, result, resolve };
+    const controller = new AbortController();
+    const work: Work = { controller, manual, immediate, fullProbe, probe: new SharedProbe(result, controller), resolve };
     if (active) {
       active.followup = work;
       return work;
@@ -208,19 +235,6 @@ export class AccountCollector {
     this.pending.add(entry);
     this.drain();
     return work;
-  }
-
-  /** 暂停只撤下周期采集。排在它后面的手动请求接着执行。 */
-  private cancelPeriodic(entry: Entry): void {
-    const work = entry.work;
-    if (!work || work.manual || work.immediate) return;
-    const next = work.followup;
-    work.followup = undefined;
-    this.cancel(entry);
-    if (!next) return;
-    entry.work = next;
-    this.pending.add(entry);
-    this.drain();
   }
 
   private cancel(entry: Entry): void {
@@ -250,6 +264,10 @@ export class AccountCollector {
     const { key, generation } = entry;
     const current = () => entry.work === work && this.sync(key, true) === entry && entry.generation === generation;
     if (!current()) return;
+    if (work.controller.signal.aborted) {
+      await this.settle(entry, work, this.now(), Promise.resolve(false), current);
+      return;
+    }
     const startedAt = this.now();
     const signal = AbortSignal.any([work.controller.signal, AbortSignal.timeout(TIMEOUT)]);
     const request = (async () => work.immediate ? work.immediate(signal) : this.deps.refresh(key, generation, signal, work.manual))()
@@ -264,13 +282,13 @@ export class AccountCollector {
     const { key, generation } = entry;
     const ok = await answer;
     if (!current()) return;
-    if (!ok) {
+    if (!ok && !work.controller.signal.aborted) {
       try {
         await this.deps.onFailure?.(key, generation, startedAt);
       } catch { /* 标记失败也保留退避。 */ }
       if (!current()) return;
     }
-    if (!work.immediate || work.scheduled) {
+    if (!work.periodic?.signal.aborted && (!work.immediate || work.periodic)) {
       if (ok) entry.delay = INTERVAL;
       else if (!work.manual) entry.delay = Math.min(MAX_DELAY, entry.delay * 2);
       // 手动失败不加重退避，也不动还没到点的周期计划，反复点刷新不会把它越推越远。
@@ -280,6 +298,6 @@ export class AccountCollector {
     if (entry.work) this.pending.add(entry);
     work.resolve(ok);
     // 定时执行返回后 Scheduler 自行读取 nextAt，只有独立手动请求需重排。
-    if (!work.scheduled && !work.immediate) this.deps.scheduler.wake(entry.jobId);
+    if (!work.periodic && !work.immediate) this.deps.scheduler.wake(entry.jobId);
   }
 }

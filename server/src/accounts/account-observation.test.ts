@@ -136,6 +136,9 @@ describe('账号观测', () => {
     const c = mergeObservation('codebuddy', b, { at: 16, creditsFailed: true });
     expect(c.credits).toMatchObject({ status: 'failed', checkedAt: 16, fetchedAt: 12 });
     expect(c.credits?.value).toBe(b.credits?.value);
+    const d = mergeObservation('codebuddy', c, { at: 18, quota: [{ ...observed[0], at: 17 }] });
+    expect(d.quota).toMatchObject({ status: 'ok', checkedAt: 18, fetchedAt: 17 });
+    expect(d.credits).toBe(c.credits);
     expect(mergeObservation('codebuddy', c, { at: 11, quotaFailed: true }).quota.status).toBe('failed');
     clean(b);
   });

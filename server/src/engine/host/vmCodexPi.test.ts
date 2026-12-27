@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CodexAccounts } from '../../accounts/codex.js';
+import { connectSandbox } from '../runtime/sandbox.js';
+import { piIdentity, readPiCredential } from '../../accounts/pi-status.js';
 import { PiAccounts } from '../../accounts/pi.js';
 import { supportsVm } from '@cosyee/shared';
 import { vmAccountRoot } from '../../accounts/isolated.js';
@@ -13,13 +15,15 @@ import { piPlacement } from './piPlacement.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools } from './appTools.js';
 import { RuntimeGate } from '../runtime/gate.js';
-import { createTestResources } from '../runtime/testing.js';
+import { createResourceResolver } from '../resources/application.js';
 import { createRouteResolver } from '../../accounts/route.js';
 import { memoryLink, syntheticVm, waitFor } from '../../vm/testkit.js';
 import { bindDriver } from '../../../../engine-host/host.js';
 import { scriptedCli } from '../adapters/codex/common/conformance.js';
 import { Bridge } from '../adapters/codex/common/resources.js';
 import { fault, type DriverStart, type EngineSession } from '../contract.js';
+import { FakeCli } from '../adapters/acp/fake.js';
+import * as piCli from '../../delegate/pi.js';
 import * as localCli from '../../delegate/codex.js';
 
 function makeJwt(email: string, accountId: string, planType = 'plus'): string {
@@ -48,6 +52,10 @@ function writePiAuth(dir: string, provider = 'openai') {
   fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
     [provider]: { type: 'api_key', key: 'sk-pi-test' },
   }));
+}
+
+function bindQuotaRunner(acc: CodexAccounts) {
+  acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
 }
 
 function makeTempStore(prefix: string) {
@@ -86,6 +94,12 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const acc = new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
       isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readRateLimits, runTest });
     onTestFinished(async () => { acc.dispose(); await cleanup(); });
+    acc.init();
+    acc.list();
+    await acc.waitForProbes();
+    expect(readRateLimits).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
+    bindQuotaRunner(acc);
     expect(acc.activeId()).toBe(key.id);
     expect(acc.activeLoggedIn()).toBe(true);
     expect(acc.list({ probe: false }).list.map(a => a.id)).toEqual(installed ? ['host0001', key.id] : [key.id]);
@@ -111,20 +125,20 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(guestReads()).toBe(1);
     acc.setResetProbe(key.id, false);
     expect((await acc.testAccount(key.id)).ok).toBe(true);
-    expect(guestReads()).toBe(2); // 用户主动测试成功后顺带刷新一次额度
+    expect(guestReads()).toBe(1); // 测试允许申请开机，但客体仍停机时补采不发 RPC。
     // 界面“测试连接”对订阅账号走手动探测，停机时也由用户这一下申请启动。
     expect(acc.runResetProbe(key.id).state).toBe('sending');
     await waitFor(() => runTest.mock.calls.length === 2);
     for (const [o] of runTest.mock.calls) expect(o).toMatchObject({ startVm: true });
     acc.setResetProbe(key.id, false);
     await new Promise(resolve => setImmediate(resolve));
-    expect(guestReads()).toBe(2);
+    expect(guestReads()).toBe(1);
     expect(resolveCodex).not.toHaveBeenCalled();
     // 开机后列表照常触发过期账号的后台采集，本机没装命令行也一样。
     running = true;
     skew += 2 * 3600_000;
     acc.list();
-    await waitFor(() => guestReads() === 3);
+    await waitFor(() => guestReads() === 2);
     await acc.switchTo('host0001');
     expect(acc.activeId()).toBe(installed ? 'host0001' : key.id);
     await acc.remove('host0001');
@@ -150,6 +164,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       setTimer: fn => timers.push(fn), clearTimer: () => {} });
     let acc = create();
     onTestFinished(async () => { acc.dispose(); await cleanup(); });
+    acc.init();
+    bindQuotaRunner(acc);
     const signal = new AbortController().signal;
     expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
     const old = store.accountDb.get(key)?.observation;
@@ -173,6 +189,11 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     acc.init();
     expect(fs.existsSync(left.dir)).toBe(false);
     expect(fs.existsSync(dir)).toBe(true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(readRateLimits).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
+    expect(timers).toHaveLength(0);
+    bindQuotaRunner(acc);
     await waitFor(() => timers.length === 1);
     expect(runTest).toHaveBeenCalledOnce();
     expect(runTest.mock.calls[0][0]).not.toHaveProperty('startVm');
@@ -210,7 +231,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       vmRunning: () => running, readRateLimits: o => runtime.codexRateLimits(o.account.id) });
     const spawn = vi.fn(guest.spawn);
     const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: acc,
-      createAppTools: o => ({ ...createAppTools(o), resources: createTestResources({ skills: [], mcp: [] }) }),
+      createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
       codexGuest: { kind: 'npm', package: '@openai/codex', bin: 'codex', version: '0.177.1' },
       installed: () => ({ available: true }),
       routing: { machine: 'local', gate: new RuntimeGate(), bindings,
@@ -363,12 +384,12 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       await cleanup();
     });
 
-    const vmDir = path.join(root, 'abcd3001');
+    const vmDir = path.join(vmAccountRoot('pi'), 'abcd3001');
     const hostDir = path.join(root, 'abcd3002');
     writePiAuth(vmDir);
     writePiAuth(hostDir);
     store.accountDb.write([
-      { op: 'add', family: 'pi', account: { id: 'abcd3001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
+      { op: 'add', family: 'pi', place: 'vm', account: { id: 'abcd3001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
       { op: 'add', family: 'pi', account: { id: 'abcd3002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
@@ -396,15 +417,17 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       await cleanup();
     });
 
-    const vmDir = path.join(root, 'abcd4001');
+    const vmDir = path.join(vmAccountRoot('pi'), 'abcd4001');
     const hostDir = path.join(root, 'abcd4002');
     writePiAuth(vmDir);
     writePiAuth(hostDir);
     store.accountDb.write([
-      { op: 'add', family: 'pi', account: { id: 'abcd4001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
+      { op: 'add', family: 'pi', place: 'vm', account: { id: 'abcd4001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
       { op: 'add', family: 'pi', account: { id: 'abcd4002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
+    store.accountDb.write([{ op: 'active', family: 'pi', id: 'abcd4002' }]);
+    expect(pi.activeId()).toBe('abcd4001');
     expect(pi.list().installed).toBe(false);
     const placed = piPlacement(
       'local',
@@ -416,10 +439,167 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
 
     const accounts = await placed.piAdapter.accounts();
     expect(accounts.map((a) => a.ref.accountId)).toEqual(['abcd4001']);
+    expect(placed.piLaunch('abcd4001')).toBeUndefined();
+    store.accountDb.write([{ op: 'patch', key: { family: 'pi', id: 'abcd4001' }, patch: { disabled: true } }]);
+    expect(pi.activeId()).toBeNull();
   });
 
-  it('生产路由开放 Codex，Pi 仍仅支持本机', () => {
+  it.each([[false, false], [true, false], [true, true]])('Pi 主会话在虚拟机=%s，委派在另一位置，客体版本不匹配=%s', async (parentVm, mismatch) => {
+    const { tmp, store, cleanup } = makeTempStore('cosyee-pi-wire-');
+    const guest = new FakeCli('pi'), host = new FakeCli('pi');
+    const vm = (id: string) => id === 'guest001';
+    const ref = (remote: boolean) => ({ machine: 'local', type: 'pi', accountId: remote ? 'guest001' : 'local001' });
+    const info = { rawPath: 'fake-host', cliJs: null, pkgRoot: null, installKind: 'npm' } as const;
+    const acc = new PiAccounts({ store, resolvePi: () => info, isVmAccount: vm });
+    const dir = path.join(vmAccountRoot('pi'), 'guest001');
+    const local = path.join(tmp, 'home', 'pi-accounts', 'local001');
+    onTestFinished(async () => { acc.dispose(); vi.restoreAllMocks(); guest.cleanup(); host.cleanup(); await cleanup(); });
+    vi.spyOn(piCli, 'resolvePiInfo').mockReturnValue(info);
+    const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('不应走宿主网络'));
+    for (const remote of [false, true]) {
+      const home = remote ? dir : local;
+      writePiAuth(home, 'test');
+      store.accountDb.write([{ op: 'add', family: 'pi', place: remote ? 'vm' : 'host', account: {
+        id: ref(remote).accountId, dir: home, label: 'test', provider: 'test', authType: 'apiKey', createdAt: remote ? 2 : 1,
+        identityHash: piIdentity('test', readPiCredential(home, 'test')).identity!,
+      } }]);
+    }
+    const installed = async () => ({ kind: 'npm' as const, package: '@earendil-works/pi-coding-agent', version: '1.11.0', bin: 'pi' });
+    expect(acc.list().list.map(a => a.id).sort()).toEqual(['guest001', 'local001']);
+    const placed = piPlacement('local', () => acc, installed, undefined, vm);
+    const bindings = { namespaceOf: (r: { accountId: string }) => vm(r.accountId) ? 'direct' : null,
+      info: () => ({ mode: 'direct', placement: 'vm', state: 'ok' } as const), onChange: () => () => {} };
+    const starts: DriverStart[] = [];
+    const sessionDirs = new Map<string, string>();
+    let running = true, leases = 0, moved = false, moveOnAcquire = false, requests = 0;
+    const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: {} as never, ...placed,
+      createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
+      installed: () => ({ available: true }),
+      routing: { machine: 'local', gate: new RuntimeGate(), bindings,
+        route: createRouteResolver({ placeOf: r => !moved && vm(r.accountId) ? 'vm' : 'host', bindings }),
+        sandbox: { paths: { toGuest: () => '/project', toHost: () => tmp },
+          vmUse: { async acquire(_, o) {
+            if (moveOnAcquire) moved = true;
+            if (!running && !o.start) throw fault('vm_not_running', '已停止');
+            running = true; leases++; return { release() { leases--; } };
+          } }, network: { async ensure() { return { netns: 'test' }; } },
+          async connect(...args) {
+            return { ...await connectSandbox(...args), fetch: async () => {
+              expect(leases).toBeGreaterThan(0);
+              requests++;
+              return new Response('guest');
+            } };
+          },
+          host: { async open(o) {
+            expect(o.site.mounts).toMatchObject([{ host: dir, guest: '/home/engine/.pi/agent', mode: 'rw' }]);
+            const { a, b } = memoryLink();
+            const driver = await guest.adapter.createDriver({ ...guest.ctx, cli: { command: 'guest-cli' },
+              spawn(command, args, opts) {
+                const at = args.indexOf('--session');
+                if (args.includes('--session-dir') && opts?.cwd === '/project') {
+                  const spec = starts.at(-1)!;
+                  const sessions = args[args.indexOf('--session-dir') + 1];
+                  sessionDirs.set(spec.sessionId, sessions);
+                  if (spec.spec.persistence === 'ephemeral') expect(sessions).toBe(path.dirname(args[args.indexOf('-e') + 1]));
+                  else expect(sessions).toBe(path.join(dir, 'sessions'));
+                }
+                if (at >= 0 && opts?.cwd === '/project') {
+                  const file = args[at + 1];
+                  expect(path.dirname(file)).toBe(sessionDirs.get(starts.at(-1)!.sessionId));
+                  if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({ type: 'session', cwd: opts.cwd }) + '\n');
+                }
+                return guest.ctx.spawn(command, args, opts);
+              },
+              host: { ...guest.ctx.host, call: (op, payload) => placed.piAdapter.hostCall!(op, payload, { accountId: 'guest001' }) } });
+            const start = driver.start.bind(driver);
+            driver.start = (spec, emit) => {
+              starts.push(spec);
+              // 只在假客体边界模拟挂载，绝不在本机创建客体绝对路径。
+              return start({ ...spec, account: { ...spec.account, home: dir } }, emit);
+            };
+            const dispose = await bindDriver(b, driver);
+            b.handle('driver.init', async raw => {
+              if ((raw as { install: { version: string } }).install.version !== (mismatch ? '0' : '1.11.0')) throw fault('CONFLICT', '安装信息不一致');
+            });
+            b.handle('driver.dispose', dispose);
+            return { link: a, mount: async () => {}, close: async () => a.close() };
+          } },
+        },
+      },
+    });
+    runtime.registry.options.spawnFor = () => host.ctx.spawn;
+    try {
+      const engine = await runtime.registry.get('pi');
+      const account = ref(true);
+      if (mismatch) {
+        await expect(engine.models({ account })).rejects.toThrow();
+        expect(guest.children).toHaveLength(0);
+        expect(host.children).toHaveLength(0);
+        return;
+      }
+      const models = await engine.models({ account });
+      expect(models.length).toBeGreaterThan(0);
+      const read = () => runtime.registry.placement.vmFetch(account, 'https://example.invalid/models');
+      const response = await read();
+      expect(leases).toBe(1);
+      expect(await response.text()).toBe('guest');
+      expect(leases).toBe(0);
+      const cancelled = await read();
+      expect(leases).toBe(1);
+      await cancelled.body!.cancel();
+      expect(leases).toBe(0);
+      moveOnAcquire = true;
+      await expect(read()).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+      moveOnAcquire = moved = false;
+      expect(requests).toBe(2);
+      expect(leases).toBe(0);
+      expect(host.children).toHaveLength(0);
+      running = false;
+      expect(await engine.models({ account, fresh: true })).toEqual(models);
+      await expect(read()).rejects.toMatchObject({ code: 'vm_not_running' });
+      expect(running).toBe(false);
+      running = true;
+      const send = (s: EngineSession, messageId: string) => s.send({ messageId, content: [{ type: 'text', text: 'test' }] });
+      const parent = await engine.open({ account: ref(parentVm), cwd: tmp, model: models[0].id });
+      await send(parent, 'first');
+      const child = await engine.open({ account: ref(!parentVm), cwd: tmp, model: models[0].id, kind: 'delegate', parent: { sessionId: parent.sessionId } });
+      await send(child, 'child');
+      await waitFor(() => guest.requests.length === 1 && host.requests.length === 1);
+      const session = parentVm ? parent : child;
+      expect(starts[0]).toMatchObject({ cwd: '/project', account: { home: '/home/engine/.pi/agent', env: { PI_CODING_AGENT_DIR: '/home/engine/.pi/agent' } } });
+      await session.close({ drain: true });
+      guest.scripts.push([{ kind: 'gate', id: 'hold' }]);
+      await send(session, 'resume');
+      await waitFor(() => guest.requests.length === 2);
+      expect(await session.interrupt()).toBe(true);
+      guest.gate('hold').release();
+      await session.close({ drain: true });
+      await send(session, 'after-idle');
+      await waitFor(() => guest.requests.length === 3);
+      await session.close({ drain: true });
+      expect(starts).toHaveLength(3);
+      const native = { kind: 'file' as const, id: session.sessionId + '.jsonl' };
+      expect(starts[2].native).toEqual(native);
+      const file = path.join(dir, 'sessions', native.id);
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ type: 'session', cwd: '/project' });
+      fs.appendFileSync(file, JSON.stringify({ type: 'compaction', timestamp: new Date().toISOString() }) + '\n');
+      expect(await placed.piAdapter.compactedAfter!({ accountId: account.accountId, native, cwd: tmp, since: 0 })).toBe(true);
+      const once = await engine.open({ account, cwd: tmp, model: models[0].id, kind: 'oneshot', ephemeral: true, unattended: true });
+      await send(once, 'once');
+      await waitFor(() => guest.requests.length === 4);
+      await once.close({ drain: true });
+      expect(starts.at(-1)?.spec.persistence).toBe('ephemeral');
+      expect(sessionDirs.get(session.sessionId)).toBe(path.join(dir, 'sessions'));
+      expect(sessionDirs.get(once.sessionId)).toBeTruthy();
+      expect(sessionDirs.get(once.sessionId)).not.toBe(path.join(dir, 'sessions'));
+      expect(fs.existsSync(path.join(dir, 'sessions', once.sessionId + '.jsonl'))).toBe(false);
+      expect(host.requests).toHaveLength(1);
+      expect(request).not.toHaveBeenCalled();
+    } finally { await runtime.dispose(); expect(leases).toBe(0); }
+  });
+
+  it('生产路由开放 Codex 和 Pi', () => {
     expect(supportsVm('codex')).toBe(true);
-    expect(supportsVm('pi')).toBe(false);
+    expect(supportsVm('pi')).toBe(true);
   });
 });

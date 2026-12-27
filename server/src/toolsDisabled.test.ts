@@ -1,4 +1,4 @@
-// 内置工具的启用 / 停用：POST /api/tools 校验、落盘、启动时经 --settings 的 permissions.deny 下发、
+// 内置工具的启用 / 停用：POST /api/tool-profile 校验、落盘、启动时经 --settings 的 permissions.deny 下发、
 // 运行中经 apply_flag_settings 整体替换，并随上下文用量带给前端。用假 claude 记录收到的参数与控制请求。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -102,18 +102,20 @@ const savedTools = (want: string[]) =>
   });
 const SID = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a11';
 
-describe('POST /api/tools', () => {
+const live = (patch: unknown) => post('/api/tool-profile', { apply: 'live', patch });
+
+describe('工具开关', () => {
   it('校验：非法工具名与非布尔 enabled 返回 400，不落盘', async () => {
-    expect((await post('/api/tools', { name: 'mcp__bad', enabled: false })).status).toBe(400);
-    expect((await post('/api/tools', { name: 'a b', enabled: false })).status).toBe(400);
-    expect((await post('/api/tools', { name: 'WebFetch', enabled: 'no' })).status).toBe(400);
-    expect((await post('/api/tools', {})).status).toBe(400);
+    expect((await live({ tools: { mcp__bad: false } })).status).toBe(400);
+    expect((await live({ tools: { 'a b': false } })).status).toBe(400);
+    expect((await live({ tools: { WebFetch: 'no' } })).status).toBe(400);
+    expect((await live({ tools: null })).status).toBe(400);
     expect(fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')).disabledTools ?? [] : []).toEqual([]);
   });
 
-  it('锁定工具不允许停用：POST /api/tools 返回 400 且不落盘', async () => {
+  it('锁定工具不允许停用：POST /api/tool-profile 返回 400 且不落盘', async () => {
     for (const name of ['Bash', 'Read', 'WebFetch', 'mcp__cosyee__delegate']) {
-      const r = await post('/api/tools', { name, enabled: false });
+      const r = await live({ tools: { [name]: false } });
       expect(r.status).toBe(400);
       const body = (await r.json()) as { error?: string };
       expect(body.error).toContain('锁定');
@@ -122,10 +124,10 @@ describe('POST /api/tools', () => {
   });
 
   it('停用后落盘；重复停用不重复；启动的进程经 --settings 带上 permissions.deny，并随上下文下发', async () => {
-    const r = await post('/api/tools', { name: 'NotebookEdit', enabled: false });
+    const r = await live({ tools: { NotebookEdit: false } });
     expect(r.status).toBe(200);
     expect(((await r.json()) as { disabledTools: string[] }).disabledTools).toEqual(['NotebookEdit']);
-    await post('/api/tools', { name: 'NotebookEdit', enabled: false });
+    await live({ tools: { NotebookEdit: false } });
     await savedTools(['NotebookEdit']);
 
     const ctx = (await (await post(`/api/context/${SID}/refresh`, { cwd, draft: true })).json()) as { disabledTools?: string[] };
@@ -140,37 +142,37 @@ describe('POST /api/tools', () => {
     const applies = () =>
       log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).map((l) => JSON.parse(l.slice('CTRL apply_flag_settings '.length)) as { permissions: { deny: string[] } });
     const before = applies().length;
-    await post('/api/tools', { name: 'LSP', enabled: false });
+    await live({ tools: { LSP: false } });
     expect(applies().slice(before).pop()?.permissions.deny).toEqual(['NotebookEdit', 'LSP', ...NATIVE_SUBAGENT_TOOLS]);
-    await post('/api/tools', { name: 'NotebookEdit', enabled: true });
+    await live({ tools: { NotebookEdit: true } });
     expect(applies().pop()?.permissions.deny).toEqual(['LSP', ...NATIVE_SUBAGENT_TOOLS]);
-    await post('/api/tools', { name: 'LSP', enabled: true });
+    await live({ tools: { LSP: true } });
     expect(applies().pop()?.permissions.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
     await savedTools([]);
     // 本来就是启用状态：不再下发
     const n = applies().length;
-    await post('/api/tools', { name: 'LSP', enabled: true });
+    await live({ tools: { LSP: true } });
     expect(applies().length).toBe(n);
   }, 30_000);
 
   it('委派辅助工具不允许单独停用；固定委派下忽略对辅助工具的历史残留 deny，且重新启用 delegate 时清理残留', async () => {
     for (const aux of DELEGATE_TOOL_NAMES.slice(1)) {
-      expect((await post('/api/tools', { name: aux, enabled: false })).status).toBe(400);
+      expect((await live({ tools: { [aux]: false } })).status).toBe(400);
     }
 
     try {
       // 写一份委派配置并起一个新会话
-      await post('/api/subagents', {
+      await live({ subagents: {
         ...structuredClone(DEFAULT_SUBAGENTS),
         delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
-      });
+      } });
       const dlgSid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a91';
       await post(`/api/context/${dlgSid}/refresh`, { cwd, draft: true });
 
       // 模拟历史 state.json 中残留了单独停用的 delegate_result
       srv.store.state.toolProfiles[srv.store.state.currentProfile]!.disabledTools = ['mcp__cosyee__delegate_result', 'NotebookEdit'];
       srv.store.state.disabledTools = ['mcp__cosyee__delegate_result', 'NotebookEdit'];
-      const r = await post('/api/tools', { name: 'NotebookEdit', enabled: true });
+      const r = await live({ tools: { NotebookEdit: true } });
       expect(r.status).toBe(200);
       const lastForDlg = JSON.parse(
         log()
@@ -183,10 +185,10 @@ describe('POST /api/tools', () => {
       expect(lastForDlg.permissions.deny).not.toContain('mcp__cosyee__delegate_result');
 
       // 重新启用 delegate 时顺手清理残留的辅助工具停用项
-      const cleaned = (await (await post('/api/tools', { name: 'mcp__cosyee__delegate', enabled: true })).json()) as { disabledTools: string[] };
+      const cleaned = (await (await live({ tools: { mcp__cosyee__delegate: true } })).json()) as { disabledTools: string[] };
       expect(cleaned.disabledTools).toEqual([]);
     } finally {
-      await post('/api/subagents', structuredClone(DEFAULT_SUBAGENTS));
+      await live({ subagents: structuredClone(DEFAULT_SUBAGENTS) });
     }
   }, 30_000);
 
@@ -198,31 +200,31 @@ describe('POST /api/tools', () => {
   }, 30_000);
 });
 
-describe('POST /api/agents', () => {
+describe('智能体开关', () => {
   const appliesForSid = () =>
     log()
       .filter((l) => l.startsWith(`SCTRL ${SID} apply_flag_settings `))
       .map((l) => JSON.parse(l.slice(`SCTRL ${SID} apply_flag_settings `.length)) as { permissions: { deny: string[] } });
 
-  it('校验：无 mode 的新格式可用；非法 mode、含括号 / 空白的名字与非布尔 enabled 返回 400', async () => {
-    expect((await post('/api/agents', { mode: 'bad', name: 'Explore', enabled: false })).status).toBe(400);
-    expect((await post('/api/agents', { mode: 'native', name: 'a(b)', enabled: false })).status).toBe(400);
-    expect((await post('/api/agents', { mode: 'native', name: 'a b', enabled: false })).status).toBe(400);
-    expect((await post('/api/agents', { mode: 'native', name: 'Explore', enabled: 1 })).status).toBe(400);
+  it('校验：非法分组、含括号 / 空白的名字与非布尔 enabled 返回 400', async () => {
+    expect((await live({ agents: { bad: { Explore: false } } })).status).toBe(400);
+    expect((await live({ agents: { 'a(b)': false } })).status).toBe(400);
+    expect((await live({ agents: { 'a b': false } })).status).toBe(400);
+    expect((await live({ agents: { Explore: 1 } })).status).toBe(400);
   });
 
   it('关闭后落盘单份名单；旧 native 写请求不改状态；整体下发保留原生子代理停用；重新开启后移除', async () => {
-    await post('/api/tools', { name: 'LSP', enabled: false });
-    const rDel = await post('/api/agents', { mode: 'delegate', name: 'Plan', enabled: false });
+    await live({ tools: { LSP: false } });
+    const rDel = await live({ agents: { Plan: false } });
     expect(rDel.status).toBe(200);
     expect(((await rDel.json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Plan']);
     // 委派角色名单不进入 permissions.deny 的 Agent(x)
     expect(appliesForSid().pop()?.permissions.deny).toEqual(['LSP', ...NATIVE_SUBAGENT_TOOLS]);
 
     const appliesBeforeOld = appliesForSid().length;
-    const r = await post('/api/agents', { mode: 'native', name: 'Explore', enabled: false });
-    expect(r.status).toBe(200);
-    expect(((await r.json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Plan']);
+    const r = await live({ agents: { native: { Explore: false } } });
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { error: string }).error).toMatch(/agents/);
     expect(appliesForSid().length).toBe(appliesBeforeOld);
     await vi.waitFor(() => {
       const o = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { disabledAgents?: string[] };
@@ -237,16 +239,16 @@ describe('POST /api/agents', () => {
     const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]!) as { permissions?: { deny?: string[] } };
     expect(settings.permissions?.deny).toEqual(['LSP', ...NATIVE_SUBAGENT_TOOLS]);
 
-    await post('/api/agents', { name: 'Plan', enabled: true });
-    expect(((await (await post('/api/agents', { name: 'Plan', enabled: false })).json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Plan']);
-    await post('/api/agents', { name: 'Plan', enabled: true });
+    await live({ agents: { Plan: true } });
+    expect(((await (await live({ agents: { Plan: false } })).json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Plan']);
+    await live({ agents: { Plan: true } });
     expect(appliesForSid().pop()?.permissions.deny).toEqual(['LSP', ...NATIVE_SUBAGENT_TOOLS]);
-    await post('/api/tools', { name: 'LSP', enabled: true });
+    await live({ tools: { LSP: true } });
     expect(appliesForSid().pop()?.permissions.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
   }, 30_000);
 });
 
-describe('POST /api/subagents', () => {
+describe('子代理配置', () => {
   const lastDeny = () =>
     (JSON.parse(log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).pop()!.slice('CTRL apply_flag_settings '.length)) as { permissions: { deny: string[] } }).permissions.deny;
   const savedSub = (wantBackend?: 'claude' | 'agy') =>
@@ -263,15 +265,15 @@ describe('POST /api/subagents', () => {
   });
 
   it('非法配置返回 400；默认固定委派，无 nativeAgents 字段', async () => {
-    expect((await post('/api/subagents', { mode: 'bad' })).status).toBe(400);
-    expect((await post('/api/subagents', {})).status).toBe(400);
+    expect((await live({ subagents: { mode: 'bad' } })).status).toBe(400);
+    expect((await live({ subagents: {} })).status).toBe(400);
     const ctx = await refresh('0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a14');
     expect('nativeAgents' in ctx).toBe(false);
     expect(ctx.disabledAgents).toEqual([]);
   }, 30_000);
 
   it('切到 claude / agy 后落盘，新进程启动始终带上 NATIVE_SUBAGENT_TOOLS，不退回原生', async () => {
-    const r = await post('/api/subagents', delegateCfg('claude'));
+    const r = await live({ subagents: delegateCfg('claude') });
     expect(r.status).toBe(200);
     const body = (await r.json()) as { ok: boolean; state: SubagentState };
     expect(body.ok).toBe(true);
@@ -287,10 +289,10 @@ describe('POST /api/subagents', () => {
     const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]!) as { permissions?: { deny?: string[] } };
     expect(settings.permissions?.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
 
-    await post('/api/subagents', delegateCfg('agy'));
+    await live({ subagents: delegateCfg('agy') });
     await savedSub('agy');
 
-    await post('/api/subagents', defaultCfg());
+    await live({ subagents: defaultCfg() });
     await savedSub();
     const ctxBack = await refresh('0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a16');
     expect('nativeAgents' in ctxBack).toBe(false);
@@ -298,16 +300,16 @@ describe('POST /api/subagents', () => {
   }, 30_000);
 
   it('不能经接口停用锁定的 delegate：返回 400 且运行中进程 deny 不变', async () => {
-    await post('/api/subagents', delegateCfg('claude'));
+    await live({ subagents: delegateCfg('claude') });
     const dlgSid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a92';
     await refresh(dlgSid);
     const beforeCtrl = log().filter((l) => l.startsWith(`SCTRL ${dlgSid} apply_flag_settings `)).length;
-    const r = await post('/api/tools', { name: 'mcp__cosyee__delegate', enabled: false });
+    const r = await live({ tools: { mcp__cosyee__delegate: false } });
     expect(r.status).toBe(400);
     expect('effective' in srv.manager.subagentState()).toBe(false);
     expect(log().filter((l) => l.startsWith(`SCTRL ${dlgSid} apply_flag_settings `)).length).toBe(beforeCtrl);
 
-    const r2 = await post('/api/tools', { name: 'LSP', enabled: false });
+    const r2 = await live({ tools: { LSP: false } });
     expect(r2.status).toBe(200);
     const lastForDlg = () =>
       (
@@ -320,9 +322,9 @@ describe('POST /api/subagents', () => {
       ).permissions.deny;
     expect(lastForDlg()).toContain('LSP');
     expect(lastForDlg()).not.toContain('mcp__cosyee__delegate');
-    await post('/api/tools', { name: 'LSP', enabled: true });
+    await live({ tools: { LSP: true } });
     expect(lastForDlg()).toEqual([...NATIVE_SUBAGENT_TOOLS]);
-    await post('/api/subagents', defaultCfg());
+    await live({ subagents: defaultCfg() });
   }, 30_000);
 
   it('不修改用户级 / 项目级 settings.json（含用户自定义 deny、注释、损坏 JSON），且多工作区运行中会话同时收到 liveApply、无重复项', async () => {
@@ -343,7 +345,7 @@ describe('POST /api/subagents', () => {
     await post(`/api/context/${sid2}/refresh`, { cwd: cwd2, draft: true });
 
     const beforeApplies = log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).length;
-    await post('/api/subagents', delegateCfg('claude'));
+    await live({ subagents: delegateCfg('claude') });
     const afterClaude = log()
       .filter((l) => l.startsWith('CTRL apply_flag_settings '))
       .slice(beforeApplies)
@@ -356,7 +358,7 @@ describe('POST /api/subagents', () => {
 
     // 换到 agy：同样推送且无重复
     const beforeAgy = log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).length;
-    await post('/api/subagents', delegateCfg('agy'));
+    await live({ subagents: delegateCfg('agy') });
     const afterAgy = log()
       .filter((l) => l.startsWith('CTRL apply_flag_settings '))
       .slice(beforeAgy)
@@ -404,7 +406,7 @@ describe('POST /api/subagents', () => {
       // 拉起运行中进程
       await post2('/api/context/0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a21/refresh', { cwd: ws, draft: true });
       // 尝试切到不可用的 agy -> 仍保存配置，routeStatus 报告不可用原因
-      const r = await post2('/api/subagents', delegateCfg('agy', 'abcd1234'));
+      const r = await post2('/api/tool-profile', { apply: 'live', patch: { subagents: delegateCfg('agy', 'abcd1234') } });
       expect(r.status).toBe(200);
       const body = (await r.json()) as { ok: boolean; state: SubagentState };
       expect(body.state.config.delegate.default?.backend).toBe('agy');
@@ -480,7 +482,7 @@ describe('POST /api/tool-profile 与按会话快照解析', () => {
 
   it('new 生效：已有会话保持旧 deny 并标 sessionStale / profileStale，新草稿使用新 deny 且不标 stale', async () => {
     // 先把全局清干净
-    await post('/api/tool-profile', { patch: { subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { NotebookEdit: true, LSP: true, TodoWrite: true, CronCreate: true }, agents: { native: { Explore: true }, delegate: { Explore: true } } }, apply: 'live' });
+    await post('/api/tool-profile', { patch: { subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { NotebookEdit: true, LSP: true, TodoWrite: true, CronCreate: true }, agents: { Explore: true } }, apply: 'live' });
 
     const oldSid = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a01';
     const newDraft = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a02';

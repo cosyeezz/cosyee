@@ -14,8 +14,9 @@ import {
   type TranslateState,
   type TranslationMap,
 } from '@cosyee/shared';
+import { textPolicy } from '../engine/adapters/declarations.js';
 import { recordTranslateUsage } from '../ledger/collect/translate.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import type { TextRouteStep, TranslateCreateOptions, TranslateEngine, TranslateRunner, TranslateRunnerFactory, TranslateUsageMeta } from './engine.js';
 import { TRANSLATE_SOURCE_MAX, type TranslationStore } from './store.js';
 
@@ -56,9 +57,7 @@ function parseSource(v: unknown): ReplySource {
 
 /** 翻译用量的账号计费类型：agy / codebuddy 订阅，dsh 按量，kirocli 走 Kiro 月额度，其余由 resolver 决定 */
 export function fallbackKind(backend: LedgerBackend): LedgerAccountKind {
-  if (backend === 'dsh' || backend === 'pi') return 'api';
-  if (backend === 'kirocli') return 'kiro';
-  return 'subscription';
+  return textPolicy(backend)?.fallbackKind ?? 'subscription';
 }
 
 export class TranslateService {

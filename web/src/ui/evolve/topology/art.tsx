@@ -1,3 +1,4 @@
+import { isAccountKind } from '@cosyee/shared';
 import { useId, type ReactNode } from 'react';
 import { BrandIcon, type BrandKind } from '../../icons/BrandIcon';
 
@@ -203,14 +204,12 @@ export function Computer({ active }: { active: boolean }) {
   return rawSvg('0 0 280 247', inner, 'laptop');
 }
 
-const BRAND_KINDS: BrandKind[] = ['claude', 'api', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'];
-
-function appKind(words: (string | undefined)[]): 'codex' | 'agy' | BrandKind | undefined {
+function appKind(words: (string | undefined)[]): BrandKind | undefined {
   const list = words.filter((word): word is string => !!word).map(word => word.toLowerCase());
   if (list.some(word => word === 'codex')) return 'codex';
   if (list.some(word => word === 'agy' || word === 'antigravity')) return 'agy';
   for (const word of list) {
-    if ((BRAND_KINDS as string[]).includes(word)) return word as BrandKind;
+    if (isAccountKind(word)) return word;
   }
   return undefined;
 }

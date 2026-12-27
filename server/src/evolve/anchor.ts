@@ -6,7 +6,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { IssueAnchor, ToolCallRecord } from '@cosyee/shared';
-import { isSafeId, projectsDir } from '../paths.js';
+import { projectsDir } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 
 /** 上报命令执行的时间窗口：定位点必须出现在上报到达前这么久之内 */
 export const ANCHOR_WINDOW_MS = 120_000;

@@ -97,8 +97,8 @@ export function AccountMenu({ account, initialOpen = false }: AccountMenuProps) 
     claude: lists.claude.list, ...display, now,
     agy: lists.agy.installed ? lists.agy.list : null,
     codex: lists.codex.installed || lists.codex.list.length ? lists.codex.list : null,
-    codebuddy: lists.codebuddy.installed ? lists.codebuddy.list : null,
-    dsh: lists.dsh.installed ? lists.dsh.list : null,
+    codebuddy: lists.codebuddy.installed || lists.codebuddy.list.length ? lists.codebuddy.list : null,
+    dsh: lists.dsh.installed || lists.dsh.list.length ? lists.dsh.list : null,
   }), [mounted, lists, display, now]);
   const vaultRow = vaultStatus ? vaultTone(vaultStatus) : null;
   const showManager = () => {
@@ -273,8 +273,8 @@ export function AccountMenu({ account, initialOpen = false }: AccountMenuProps) 
 
       <AccountCardLayer ctrl={card}>{current && cardBody && <>
         <CardQuota.Provider value={current.unifiedQuota}>{cardBody}</CardQuota.Provider>
-        {cardNote(current.family === 'codebuddy' ? '观测' : '额度', current.quota)}
-        {current.family === 'codebuddy' && cardNote('积分', current.credits)}
+        {cardNote('credits' in current ? '观测' : '额度', current.quota)}
+        {'credits' in current && cardNote('积分', current.credits)}
       </>}</AccountCardLayer>
 
     </div>

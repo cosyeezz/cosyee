@@ -10,7 +10,7 @@ import { type CliCommandRunner, defaultFindNpm } from '../cli/command.js';
 import { CliManager, type CliPool, customProgramError, poolUsage, stopPool } from '../cli/manager.js';
 import { DSH_PACKAGE, type DshInfo, dshNodeError, readDshVersion, resetDshResolveCache, resolveDshInfo } from './dsh.js';
 
-export const DSH_NPM_LATEST_URL = 'https://registry.npmjs.org/@deepseek-ai/dsh/latest';
+const DSH_NPM_LATEST_URL = 'https://registry.npmjs.org/@deepseek-ai/dsh/latest';
 
 const CHECK_TIMEOUT_MS = 15_000;
 const MANIFEST_MAX_BYTES = 256 * 1024;
@@ -56,9 +56,9 @@ export function compareDshVersion(a: string, b: string): number {
   return 0;
 }
 
-export type DshCliPool = CliPool;
+type DshCliPool = CliPool;
 
-export interface DshCliOptions {
+interface DshCliOptions {
   pool?: DshCliPool;
   resolveDsh?: (env?: NodeJS.ProcessEnv) => DshInfo | null;
   readVersion?: (binJs: string) => string | null;

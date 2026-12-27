@@ -2,7 +2,7 @@
 import type {
   CapabilityActivity, CapabilityEdit, CapabilityMatches, CapabilityOverview, CapabilityQuery, CapabilitySettingsInput,
   DecisionEndpoint, DecisionRegistryView, SharedSkillSelection, SkillScanRow, SkillSyncSelection, SkillSyncResult,
-  HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, DelegateModelList, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentConfig, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, DelegateModelList, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   AccountMutationResult, AccountRefreshRequest, AccountSnapshot,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxyKernelKind, ProxyKernelView, ProxyMonitorView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
@@ -638,8 +638,6 @@ export const api = {
     const qs = q(p);
     return req<SubagentState>('GET', `/api/subagents${qs ? `?${qs}` : ''}`);
   },
-  saveSubagents: (c: SubagentConfig, cwd?: string | null) =>
-    req<{ ok: true; state: SubagentState }>('POST', `/api/subagents${cwd ? `?${q({ cwd })}` : ''}`, c),
   /** 读取单个代理类型的定义提示词正文（内置与磁盘自定义代理） */
   subagentAgentPrompt: (name: string, cwd?: string | null) => {
     const p: Record<string, string> = { name };
@@ -1028,8 +1026,6 @@ export const api = {
   },
   setSkillModes: (modes: Record<string, SkillMode>, selection?: SharedSkillSelection) =>
     req<{ ok: true }>('POST', '/api/skills', { modes, ...(selection && !isRemoteHost() && { selection }) }),
-  /** 启用 / 停用一个内置工具（全局保存）；返回当前的已停用名单 */
-  setTool: (name: string, enabled: boolean) => req<{ ok: true; disabledTools: string[] }>('POST', '/api/tools', { name, enabled }),
   /** 自动压缩窗口（全局，token 数；null = 不覆盖）；运行中的会话立即生效，服务端随后推送新的上下文 */
   setCompactWindow: (window: number | null) => req<{ ok: true; window: number | null }>('POST', '/api/compact-window', { window }),
   /** 闲置预压缩（全局）：缓存即将过期时，上下文超过阈值就请模型判断是否预先压缩 */
@@ -1046,8 +1042,6 @@ export const api = {
     req<CollabPeersResponse>('GET', refresh ? '/api/collab/peers?refresh=1' : '/api/collab/peers'),
   getCollabSettings: () => req<CollabSettings>('GET', '/api/collab/settings'),
   setCollabSettings: (settings: CollabSettings) => req<CollabSettings>('POST', '/api/collab/settings', settings),
-  setAgent: (name: string, enabled: boolean) =>
-    req<{ ok: true; disabledAgents: string[] }>('POST', '/api/agents', { name, enabled }),
   /** 所有会话的工具累计调用次数（服务端增量扫描会话记录）；老服务端没有这个接口时抛错 */
   getToolStats: () => req<ToolStats>('GET', '/api/tools/stats'),
   /** 某个工具或 skill 的跨会话近期调用记录 */

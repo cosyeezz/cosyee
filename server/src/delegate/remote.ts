@@ -15,25 +15,25 @@ import {
 import { MAIL_OLD_VERSION_ERROR, taskPeerKey, taskTarget, type Mailbox } from '../collab/mailbox.js';
 import type { Json } from '../transcript.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { ClaudeStreamTranslator } from './parse/claude.js';
+import { ClaudeStreamTranslator } from '../engine/host/claudeDelegateProtocol.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';
 import { safePush } from './usage/index.js';
 
-export interface RemotePeerTarget {
+interface RemotePeerTarget {
   name: string;
   /** 形如 http://100.x.y.z:7878 */
   url: string;
   online?: boolean;
 }
 
-export interface RemotePeerResolver {
+interface RemotePeerResolver {
   /** 未知时返回 undefined */
   resolve(machine: string): RemotePeerTarget | undefined;
   selfName(): string;
   selfPeer(): RemotePeerTarget;
 }
 
-export interface RemoteBackendOptions {
+interface RemoteBackendOptions {
   peers: RemotePeerResolver;
   db: CollabDb;
   mailbox: Mailbox;

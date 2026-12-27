@@ -2,11 +2,12 @@ import { testDrainGate } from '../testing/drainGate.js';
 import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { AUTO_CONTINUE_TEXT, formatDelegateNotification, MAIN_ENGINE_IDS, type MainEngineId, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, formatDelegateNotification, MAIN_ENGINES, MAIN_ENGINE_IDS, type MainEngineId, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { notSent, type DriverEvent } from '../contract.js';
+import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
 import { fixture } from '../runtime/fake-adapter.js';
 import { createV2MainEngine, type StartInputs } from './mainEngine.js';
 
@@ -28,6 +29,13 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
   const { store } = f.registry;
   const sessionId = o.sessionId ?? (o.agy ? basename(database, '.sqlite') : 's');
   const type = o.engine ?? (o.claude ? 'claude' : o.agy ? 'agy' : f.type);
+  // 仅在本测试文件登记模拟驱动；使用普通压缩策略，不创建运行时历史投影。
+  if (type === f.type && !Object.hasOwn(MAIN_ENGINES, type)) {
+    Object.defineProperty(MAIN_ENGINES, type, { value: MAIN_ENGINES.pi, configurable: true });
+    Object.defineProperty(ADAPTER_DECLARATIONS, type, {
+      value: { ...ADAPTER_DECLARATIONS.pi, history: 'native' }, configurable: true,
+    });
+  }
   if (!o.database) store.save({ sessionId, kind: 'chat', account: { type, machine: f.registry.machine, accountId: 'a' },
     cwd: '/work', model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1,
     ...(o.agy && { native: { kind: 'session', id: 'original', extra: { pendingSummary: '上一次摘要' } } }) });
@@ -163,7 +171,7 @@ it.each(MAIN_ENGINE_IDS)('%s 摘要无编号时只补回本会话未读引用，
   expect(text).toContain(`【未读委派结果】用 delegate_result 读取：\nresult_id ${id}`);
   expect(text.split(id)).toHaveLength(2);
   expect(await sendAndWait(h, '再继续')).not.toContain(id);
-  expect(jobs.compactNote()).toContain(id);
+  expect(jobs.unreadResultIds(sessionId)).toEqual([id]);
   expect(jobs.pendingNotifications()).toEqual([]);
   expect(JSON.stringify(await read(text.match(/res_[a-f0-9]{32}/)![0]))).toContain('正文-' + id);
   expect(h.main.compactContext() ?? '').not.toContain(id);
@@ -176,13 +184,13 @@ it.each(MAIN_ENGINE_IDS)('%s 不回注其他会话的结果', async engine => {
   const jobs = new DelegateJobs({ sessionId: 'other', persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'other', status: 'done', result: '' }] }) } as never });
   const h = await open({ sessionId: randomUUID(), jobs, engine });
-  expect(jobs.compactNote()).toContain(id);
+  expect(jobs.unreadResultIds('other')).toEqual([id]);
   await finishCompact(h);
   expect(await sendAndWait(h, '继续')).not.toContain(id);
   expect(h.main.compactContext() ?? '').not.toContain(id);
 });
 
-it('主会话有运行库中断回合和旧队列时，单独预留续接头并按序放行旧消息', async () => {
+it('主会话单独续接中断回合，导入暂扣等待用户继续后才按序放行', async () => {
   const h = await open();
   const { store } = h.f.registry;
   store.start(h.sessionId, { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
@@ -191,6 +199,10 @@ it('主会话有运行库中断回合和旧队列时，单独预留续接头并�
       state: 'held', heldReason: 'restart', meta: { holdReasons: [messageId] } });
   }
   await h.main.resumeInterrupted('old', '先续接', () => true, true);
+  await expect.poll(h.asked).toEqual(['先续接']);
+  const mailbox = h.f.registry.mailbox as import('../../session/mailbox.js').SessionMailbox;
+  expect(mailbox.entries(h.sessionId)[0]?.heldReasons).toEqual(['imported']);
+  mailbox.continueSession(h.sessionId);
   await expect.poll(h.asked).toEqual(['先续接', 'imported', 'restart']);
   expect(store.hasInflight(h.sessionId, 'old')).toBe(false);
   expect(store.pending(h.sessionId)).toEqual([]);

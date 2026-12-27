@@ -38,7 +38,7 @@ export function registerTestMailbox(dual: DualApplication, stateDir: string,
       if ('init' in owner && error) owner.onSendFailed(key, cause ?? new Error(error));
     }),
     onDeliveryUnknown: vi.fn((id, key, error) => {
-      manager?.['stopUndelivered'](id);
+      manager?.coordinator.retry.undelivered(id);
       if ('init' in owner) owner.onSendFailed(key, new Error(error ?? '投递结果不明'));
       queue(id);
     }),

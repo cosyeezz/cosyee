@@ -1,12 +1,12 @@
 // 委派会话的权限策略纯计算，由 GenericDelegateBackend 与权限对照测试共用。
 import {
-  isTunableDelegateBackend,
+  engineTools, isTunableDelegateBackend,
   type DelegateTuning,
   type EngineType,
   type ResourcePolicy,
 } from '@cosyee/shared';
 import { NATIVE_SUBAGENT_TOOLS } from '../../delegate/mcp.js';
-import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from '../../delegate/parse/claude.js';
+import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './claudeDelegateProtocol.js';
 import { claudeDelegateTools, normalizeTuning } from '../resources/tools.js';
 import { restrictedResources } from '../consumers/session.js';
 
@@ -32,7 +32,7 @@ const EMPTY_TUNING: DelegateTuning = { extraDenied: {}, allowed: {} };
 export function delegateResourcePolicy(input: DelegateResourcePolicyInput): ResourcePolicy | undefined {
   const { type, readOnly = false, reuse = false } = input;
   const tuning = input.tuning ?? EMPTY_TUNING;
-  if (type === 'claude') {
+  if (engineTools(type).route === 'sdk') {
     return {
       tools: claudeDelegateTools(NATIVE_SUBAGENT_TOOLS, CLAUDE_DELEGATE_DISALLOWED_TOOLS,
         tuning, input.tools, input.disallowedTools),

@@ -5,7 +5,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateJobInfo, MainEngineId, PendingPrompt, QueueItem, ServerMsg, StopInfo } from '@cosyee/shared';
 import { DEFAULT_ID } from './accounts/index.js';
-import { Manager, retryPromptText } from './claude/manager.js';
+import { retryPromptText } from './session/coordinator/retry.js';
+import { Manager } from './claude/manager.js';
 import { Pins } from './pins.js';
 import { scheduler } from './scheduler/index.js';
 import { DotState } from './state.js';
@@ -16,6 +17,7 @@ import {
   StopStore,
   TRANSIENT_BACKOFF_MS,
   classifyStop,
+  cloneStop,
   transientRetryDelay,
 } from './stops.js';
 import { Trash } from './trash.js';
@@ -172,6 +174,22 @@ describe('StopStore 持久化与重启恢复', () => {
     expect(stops.get(SID2)?.setup).toBeUndefined();
   });
 
+  it('旧额度压缩快照缺引擎时按默认强度校验，但绑定格式不能混用', () => {
+    const info: StopInfo = { kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', at: 1 };
+    const snapshot: NonNullable<StopInfo['quotaCompact']> = {
+      phase: 'compacting', target: { account: 'b', model: 'm' }, originalAccount: 'a',
+      originalBinding: { kind: 'claude', boundAccount: null }, originalConfig: { model: 'm', effort: 'max' },
+    };
+    const copy = () => cloneStop({ ...info, quotaCompact: snapshot }).quotaCompact;
+    expect(copy()).toEqual(snapshot);
+    snapshot.originalConfig.engine = 'pi';
+    expect(copy()).toBeUndefined();
+    snapshot.originalConfig.engine = 'claude';
+    expect(copy()).toEqual(snapshot);
+    snapshot.originalBinding = { kind: 'engine', binding: { engine: 'claude' } } as never;
+    expect(copy()).toBeUndefined();
+  });
+
   it('额度压缩快照保留 Pi 动态 effort（none/minimal/自定义），保留 Codex 扩展档位并丢弃非法值', async () => {
     const file = path.join(dir, 'pi-quota.json');
     const stopWith = (engine: MainEngineId, effort: string): StopInfo => ({
@@ -212,6 +230,9 @@ describe('StopStore 持久化与重启恢复', () => {
       const stops = new StopStore(stores.track(new StateStore(file)));
       stops.set(SID, stopWith(engine, effort));
       expect(Boolean(stops.get(SID)?.quotaCompact), `${engine}:${effort}`).toBe(kept);
+      if (engine === 'agy' && effort === 'max') {
+        expect(stops.get(SID)?.quotaCompact?.originalConfig).toEqual({ engine, model: 'provider/original', effort: 'medium', permissionMode: 'plan' });
+      }
       await stores.close();
     }
   });
@@ -419,31 +440,31 @@ describe('Manager 错误停止与自动重试', () => {
     stops.set(SID, { kind: 'transient', reason: '529 overloaded', attempts: 0, state: 'waiting', retryAt: now + 500, at: now });
 
     // 未到期不触发
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(fake.sent).toHaveLength(0);
 
     // 到期但 runner 正在运行 → 跳过
     now += 1000;
     fake.status = 'running';
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(fake.sent).toHaveLength(0);
 
     // idle 但队列非空 → 跳过
     fake.status = 'idle';
     fake.queue = [{ id: MSG_ID, text: 'q', mode: 'later', at: now }];
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(fake.sent).toHaveLength(0);
     fake.queue = [];
 
     // idle 但有待回应 prompt → 跳过
     fake.prompts = [{ kind: 'plan', id: 'p1', plan: 'p', at: now }];
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(fake.sent).toHaveLength(0);
     fake.prompts = [];
 
     // idle 但有后台任务计数 → 跳过
     dots.setBackground(SID, 1, 'claude');
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(fake.sent).toHaveLength(0);
     dots.setBackground(SID, 0, 'claude');
 
@@ -451,14 +472,14 @@ describe('Manager 错误停止与自动重试', () => {
     const jobs = anyM.jobsFor(SID);
     const origList = jobs.list.bind(jobs);
     jobs.list = (): DelegateJobInfo[] => [{ toolUseId: 't1', conversationId: 'c1', description: 'd', background: true, state: 'running', startedAt: now, pending: 0, tail: '' }];
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(fake.sent).toHaveLength(0);
     jobs.list = origList;
 
     // 全部空闲，定时器推进触发轮询 → 发出重试消息（retrying 保留原 retryAt 与 cwd）
     const origRetryAt = now - 500;
     await vi.advanceTimersByTimeAsync(1000);
-    await anyM.retryPoll; // 重试前的前台检查走真实异步
+    await m.coordinator.retry['polling']; // 重试前的前台检查走真实异步
     expect(fake.sent).toHaveLength(1);
     expect(fake.sent[0]!.text).toBe(retryPromptText('transient'));
     expect(stops.get(SID)).toEqual({
@@ -491,12 +512,13 @@ describe('Manager 错误停止与自动重试', () => {
 
     // 自动重试不清除记录，转为 retrying
     stops.set(SID, { kind: 'rate_limit', reason: 'limit', attempts: 0, state: 'waiting', retryAt: now, at: now });
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(stops.get(SID)?.state).toBe('retrying');
     expect(fake.sent[0]!.text).toBe(retryPromptText('rate_limit'));
 
     // 模拟重试成功（Runner onTurnOk hook）→ 清除记录并广播 stop: null
     const probeRunner = anyM.createRunner(SID, dir, false, cfg, true);
+    probeRunner.hooks.onStatus('running');
     probeRunner.hooks.onTurnOk();
     expect(stops.get(SID)).toBeNull();
     expect(clientMsgs.filter((x) => x.t === 'stop').at(-1)).toEqual({ t: 'stop', sessionId: SID, info: null });
@@ -553,7 +575,7 @@ describe('Manager 错误停止与自动重试', () => {
 
     // 第 1 次自动重试 → 失败 → 等待 5 分钟
     now += 60_000;
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(stops.get(SID)).toMatchObject({ state: 'retrying', attempts: 1 });
     fake.status = 'idle';
     anyM.onRunnerStopped(SID, { kind: 'transient', reason: '500' });
@@ -561,7 +583,7 @@ describe('Manager 错误停止与自动重试', () => {
 
     // 第 2 次自动重试 → 失败 → 等待 15 分钟
     now += 5 * 60_000;
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(stops.get(SID)).toMatchObject({ state: 'retrying', attempts: 2 });
     fake.status = 'idle';
     anyM.onRunnerStopped(SID, { kind: 'transient', reason: '500' });
@@ -569,7 +591,7 @@ describe('Manager 错误停止与自动重试', () => {
 
     // 第 3 次自动重试 → 失败 → gave_up（无 retryAt，保留 cwd）
     now += 15 * 60_000;
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(stops.get(SID)).toMatchObject({ state: 'retrying', attempts: 3 });
     fake.status = 'idle';
     anyM.onRunnerStopped(SID, { kind: 'transient', reason: '500' });
@@ -668,7 +690,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
-    await m2.startRecovery();
+    await m2.coordinator.recovery.startRecovery();
 
     expect(stops2.get(SID)).toEqual({
       kind: 'interrupted',
@@ -700,7 +722,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions: { findCwd: async () => null } as any, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
-    await m2.startRecovery();
+    await m2.coordinator.recovery.startRecovery();
 
     expect(stops2.get(SID)).toEqual({
       kind: 'transient',
@@ -766,10 +788,11 @@ describe('Manager 错误停止与自动重试', () => {
     expect(dots.getInflight(SID)).not.toBeNull();
 
     // shuttingDown=true 时当前 runner 变 idle 不清标记
+    // 关停保护随协调器一起生效；模拟 shutdown 在等待引擎前执行的同步步骤。
     anyM.shuttingDown = true;
+    await m.coordinator.dispose();
     newRunner.hooks.onStatus('idle');
     expect(dots.getInflight(SID)).not.toBeNull();
-    anyM.shuttingDown = false;
 
     await store.idle();
     anyM.runners.delete(SID);
@@ -803,7 +826,7 @@ describe('Manager 错误停止与自动重试', () => {
       state: 'waiting',
       at: now - 5000,
     });
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(host.runners).toHaveLength(1);
     const runner = host.last(SID);
     expect(runner.sessionId).toBe(SID);
@@ -833,7 +856,7 @@ describe('Manager 错误停止与自动重试', () => {
       at: now - 5000,
     });
     clientMsgs.length = 0;
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(stops.get(SID2)).toEqual({
       kind: 'transient',
       reason: '500',
@@ -855,7 +878,7 @@ describe('Manager 错误停止与自动重试', () => {
 
     // 再次轮询不会再触发推送或发送
     clientMsgs.length = 0;
-    await m.pollRetries();
+    await m.coordinator.retry.poll();
     expect(clientMsgs).toHaveLength(0);
     expect(host.runners).toHaveLength(1);
     expect(runner.sends).toHaveLength(1);

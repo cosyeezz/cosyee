@@ -18,6 +18,7 @@ const TO = '33333333-3333-4333-8333-333333333333';
 describe('Manager.deliverSessionMessage', () => {
   let dir: string;
   let manager: Manager;
+  let dual: ReturnType<typeof testDual>;
   let sent: Array<{ id: string; cwd: string; text: string; opts: Record<string, unknown> }>;
   const peerSet = vi.fn(() => true);
   const stores = new TestStores();
@@ -37,24 +38,29 @@ describe('Manager.deliverSessionMessage', () => {
     const dots = new DotState(baseStore);
     const sessions = new Sessions(dots);
     vi.spyOn(sessions, 'findCwd').mockImplementation(async (id: string) => (id === TO ? dir : null));
+    dual = testDual({ database: path.join(dir, 'engine.sqlite') });
     manager = new Manager({
-      dual: testDual(),
+      dual,
+      deferRecover: true,
       dots,
       sessions,
       claudePath: 'node',
       sessionStore: baseSessionStore,
       retryPollMs: 0,
     });
+  });
+
+  function captureSend() {
     sent = [];
     vi.spyOn(manager as unknown as { sendInternal: (...a: unknown[]) => void }, 'sendInternal').mockImplementation(
       (...a: unknown[]) => {
         sent.push({ id: a[0] as string, cwd: a[1] as string, text: a[2] as string, opts: a[4] as Record<string, unknown> });
       },
     );
-  });
+  }
 
   afterEach(async () => {
-    try { await stores.close(); } finally {
+    try { await dual.dispose(); await stores.close(); } finally {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -62,26 +68,37 @@ describe('Manager.deliverSessionMessage', () => {
   });
 
   it('steer → next、queue → later，source 为 peer，isNew 为 false', async () => {
+    captureSend();
     const a = randomUUID();
     const b = randomUUID();
     expect(await manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: a, mode: 'next' })).toBe('ok');
     expect(await manager.deliverSessionMessage({ toId: TO, text: 'y', msgId: b, mode: 'later' })).toBe('ok');
     expect(sent.map((s) => s.opts)).toEqual([
-      { isNew: false, msgId: a, mode: 'next', source: 'peer' },
-      { isNew: false, msgId: b, mode: 'later', source: 'peer' },
+      { isNew: false, msgId: a, mode: 'next', source: 'peer', external: 'session' },
+      { isNew: false, msgId: b, mode: 'later', source: 'peer', external: 'session' },
     ]);
     expect(sent[0].cwd).toBe(dir);
     expect(peerSet).not.toHaveBeenCalled();
   });
 
-  it('同一 msgId 重复投递只发一次', async () => {
+  it.each(['先后', '并发'])('同一 msgId %s重复投递只发一次', async order => {
     const id = randomUUID();
-    await manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: id, mode: 'next' });
-    await manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: id, mode: 'next' });
-    expect(sent).toHaveLength(1);
+    const { mailbox, store } = dual.local;
+    const accept = vi.spyOn(mailbox, 'accept');
+    const send = () => manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: id, mode: 'next' });
+    const results = order === '并发' ? await Promise.all([send(), send()]) : [await send(), await send()];
+    expect(results).toEqual(['ok', 'ok']);
+    expect(accept).toHaveBeenCalledOnce();
+    expect(await accept.mock.results[0]!.value).toEqual({ messageId: id, duplicate: false });
+    expect(store.pending(TO, true).map(item => item.messageId)).toEqual([id]);
+    expect(mailbox.queue(TO)).toHaveLength(1);
+    // 第二次投递已由 messageState 拦下；再用同一原件验证受理事务自身也拒绝重复写入。
+    expect(await mailbox.accept(...accept.mock.calls[0]!)).toEqual({ messageId: id, duplicate: true });
+    expect(store.pending(TO, true).map(item => item.messageId)).toEqual([id]);
   });
 
   it('目标会话不存在返回 not_found', async () => {
+    captureSend();
     const res = await manager.deliverSessionMessage({
       toId: '44444444-4444-4444-8444-444444444444',
       text: 'x',
@@ -117,12 +134,7 @@ describe('Manager.deliverSessionMessage', () => {
         created.push([id, cwd]);
       },
     });
-    sent = [];
-    vi.spyOn(manager as unknown as { sendInternal: (...a: unknown[]) => void }, 'sendInternal').mockImplementation(
-      (...a: unknown[]) => {
-        sent.push({ id: a[0] as string, cwd: a[1] as string, text: a[2] as string, opts: a[4] as Record<string, unknown> });
-      },
-    );
+    captureSend();
     const id = '55555555-5555-4555-8555-555555555555';
     const res = await manager.deliverSessionMessage({ toId: id, text: 'x', msgId: randomUUID(), mode: 'next', createCwd: dir, sendFrom: TO });
     expect(res).toBe('ok');
@@ -133,6 +145,7 @@ describe('Manager.deliverSessionMessage', () => {
   });
 
   it('createCwd 不可用返回 bad_cwd，不建会话', async () => {
+    captureSend();
     const res = await manager.deliverSessionMessage({
       toId: '66666666-6666-4666-8666-666666666666',
       text: 'x',

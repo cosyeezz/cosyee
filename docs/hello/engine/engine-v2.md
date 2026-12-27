@@ -12,7 +12,6 @@ paths:
   - server/src/engine/host/appTools.ts
   - server/src/engine/host/appToolsDelegate.ts
   - server/src/engine/host/appResources.ts
-  - server/src/delegate/toolSpecs.ts
   - server/src/engine/tools/
   - shared/src/engine/tooling.ts
   - shared/src/engine/capabilities.ts
@@ -29,6 +28,9 @@ paths:
   - server/src/browser/vm/network.ts
   - server/src/browser/vm/entry.ts
   - server/src/accounts/isolated.ts
+  - server/scripts/picker-try.ts
+  - server/scripts/searchTiming.ts
+  - server/scripts/searchTiming.test.ts
   - server/src/vm/install.ts
   - engine-host/
   - server/src/engine/host/processPlacement.ts
@@ -43,6 +45,8 @@ paths:
 
 ## 概要
 
+- 服务外手工脚本在 `server/scripts/`：`picker-try.ts` 调原生选择框，`searchTiming.ts` 由调用方注入 runner 对比宿主与虚拟机的 Git、rg 耗时。`searchTiming.test.ts` 只用假 runner；三者不在服务端 tsconfig 覆盖范围。
+
 - WSL2 首次安装只在 `createVmHost().ensure()` 时触发。`assets.ts` 通过宿主全局代理调度器下载固定版本，校验后发布到 `<disk>/<sha256>/asset`；`image.ts` 用 Node 流式替换固定 Ubuntu 镜像里的 WSL 配置，不需要宿主 Python。重试先核对注册表位置和 engine-owner，不自动删除残留磁盘。旧发行版单独检查并补装 mihomo，不重装系统。独立与桌面包都带两个 worker、engine-host 客体文件和可用的 `secure-pipe.node`，打包缺少 `secure-pipe.node` 直接失败（`server/scripts/bundle.mjs`、`desktop/scripts/build.mjs`）。
 - `shared/src/engine/contract.ts` 与 `server/src/engine/contract.ts` 是 engine-v2 第一/二/三层契约；第 1 步只增可选字段和方法，不改既有调用形状。`REQUIRED_CAPS` 必须声明，暂不支持可用 `disabledReason` 标注并由接口测试跳过。
 - 运行时 Session 对 `meta.auto` 的消息（定时任务）仅在 Claude 引擎的计划模式下临时关驱动计划模式（`autoTurn`），本轮公开状态 `settings.permissionMode` 显示 `auto`，回合结束、失败或驱动退出时恢复 `plan`；运行时记录临时 `settings` 事件序号，宿主据此只触发不落盘的 `onTemporaryMode` 而不调 `hooks.onMode`、不改写保存配置。`plan.set` 开计划被忽略、关计划需等驱动确认后再清标志并转为正式 `auto`（失败则保留标志待恢复）。不用切换时不多让出一次异步，保持“最后检查到 prompt 不让出”。
@@ -53,7 +57,7 @@ paths:
 - `EngineSessionInfo.resources` 缺省表示旧/未知，`{}` 表示显式空覆盖；冷列表、会话信息和持久化都保留两者区别。
 - 浏览器网络/沙箱在契约中为可选 `attachBrowser`、`openBrowser`，`browser/vm/network.ts` 的本地接口用 `NonNullable` 要求实现必填；I 组已生产实现 `NamespaceNetworks.attachBrowser`（`server/src/egress/network.ts`、`gateway.ts`）：只在浏览器身份 netns 建 TUN 并挂到所属 Namespace 网关，核验 IPv6 关闭、只有 lo+TUN、唯一默认路由经 TUN，任何失败报可重试 `EGRESS_BLOCKED`、绝不回退直连，随 Namespace 停止/切换/重置/关闭联动；`openBrowser` 已完成（提交 55b91f8e，补测试待复验）。Kiro 地址类型统一为契约的 `KiroEndpoint`/`KiroEndpoints`；kirocli 局部命名 `KiroAccess`/`KiroAccessProvider`。
 - 账号门面按 `AccountAdapter.vmLogin` 声明启动临时登录沙箱（见 `accounts/facade-login.md`），不要求存在正式账号。`EngineAdapter.login(accountId,{signal,mode})` 是引擎侧已有账号的登录能力。Claude 走 `AccountSites.login` 并拒绝任何 `mode`。Codex 和 Agy 通过共用适配器声明并实现 `login`，调用 `spawnLogin` 时分别默认使用 `chatgpt` 和 `agy` 模式。两者均需注入 `HostOptions.placement`，缺省时调用 `login` 报 `UNSUPPORTED`。Codex 的三种登录均支持本机和 VM。虚拟机账号只挂载隔离目录；`deviceAuth` 在虚拟机打开登录页，`apiKey` 不开浏览器，`chatgpt` 在本机打开授权页、经 `Placement.forwardLogin` 申请 1455 回环转发，进程退出、取消或启动失败都会释放。Pi、CodeBuddy、DSH 和 Kiro CLI 共用的 ACP 适配器仅在注入 `login` 函数时才声明并暴露该能力。
-- `server/src/engine/runtime/loginForward.ts` 的 `forwardLogin(link,port,onStop?)` 是唯一宿主回传实现。正式账号由 `RuntimePlacement.forwardLogin` 校验位置并持有租约；临时登录直接使用本次沙箱 Link。`withLoginForward` 绑定进程退出、启动失败和取消，临时登记在协议结束、超时或服务关停时撤销，Link 关闭也独立释放。宿主只在 `127.0.0.1:<port>` 监听，经 Link `vm.login` 流转发到沙箱同号端口；直连放置为空操作；端口占用报 `CONFLICT`、端口非法报 `INVALID_ARGUMENT`、出口或沙箱不可用报 `EGRESS_BLOCKED`；释放幂等，随 `releaseAccount`/`release` 联动关闭。沙箱侧 `engine-host/ports.ts` 的 `serveLogin` 用端口白名单（默认只放行 1455），最多 64 个并发连接、300 秒空闲超时。不放宽白名单：DeepSeek 动态端口只作声明，临时沙箱拒绝未授权动态回传。`vm.loopback` 是客体访问宿主，方向相反。
+- `server/src/engine/runtime/loginForward.ts` 的 `forwardLogin(link,port,onStop?)` 是唯一宿主回传实现。正式账号由 `RuntimePlacement.forwardLogin` 校验位置并持有租约；临时登录直接使用本次沙箱 Link。`withLoginForward` 绑定进程退出、启动失败和取消，临时登记在协议结束、超时或服务关停时撤销，Link 关闭也独立释放。宿主只在 `127.0.0.1:<port>` 监听，经 Link `vm.login` 流转发到沙箱同号端口；直连放置为空操作；端口占用报 `CONFLICT`、端口非法报 `INVALID_ARGUMENT`、出口或沙箱不可用报 `EGRESS_BLOCKED`；释放幂等，随 `releaseAccount`/`release` 联动关闭。沙箱侧 `engine-host/ports.ts` 的 `serveLogin` 用端口白名单（默认只放行 1455），最多 64 个并发连接、300 秒空闲超时。不放宽白名单：DeepSeek 虚拟机网页登录与 Codex 共用固定回调端口 1455，本机网页登录仍用动态端口，临时沙箱拒绝未授权动态回传。`vm.loopback` 是客体访问宿主，方向相反。
 - 虚拟机发行版名默认 `cosyee-engine-v2`，整机唯一；同机再开一份服务要用 `COSYEE_ENGINE_VM_NAME` 换名（`server/src/engine/host/virtualPlacement.ts`），否则两份服务争用同一台。`server/src/vm/vm.ts` 开机后用 `hold()` 挂一个 `cat` 占位进程，否则 WSL 空闲约 15 秒就自动关机；停止虚拟机或服务退出时关掉它的 stdin。
 - `engine-host` 已纳入 server 的 typecheck（`server/tsconfig.json` 的 include 增加 `../engine-host`），新增 `engine-host/drivers.ts` 与 `build.ts`；`npm run build:engine-host` 输出到 `server/dist/engine-host`，server 的 `predev` 会自动构建；独立服务端包（`server/scripts/bundle.mjs`）和桌面包（`desktop/scripts/build.mjs`）都会产出 `engine-host/`。`engine-host/bundle.ts` 的 `dependencies()` 改为白名单校验（独立白名单见 `engine-host/allowlist.ts`），除 `engine-host/`、`server/src/engine/{adapters,shared,transport,resources}/`、`shared/src/` 外，仅允许白名单列出的引擎单文件（`HOST_BUNDLE_ALLOWED_ENGINE_FILES`）、`server/src/` 文件（`HOST_BUNDLE_ALLOWED_SERVER_FILES`）、Node 内置模块与外部包（`ws` 打包入内，`bufferutil`/`utf-8-validate` 为可选外部依赖），禁止 `engine/host/`、`engine/consumers/` 与存储模块进入宿主包，越界时标明引入方，未再使用的白名单条目由 `server/src/vm/engine-host.test.ts` 报错。`server/src/vm/engineHost.ts` 的 `locateEngineHost` 先找打包态（`server.mjs` 同目录的 `engine-host/`），再找开发态（`server/dist/engine-host/`），都找不到报 `ENGINE_UNAVAILABLE`；`openSandbox` 未传 `bundle` 时自动定位。
 - Agy（C）适配器已落地自定义 Agent 显式工具白名单（主 9/委派 5/无人值守去 `ask_question`，策略哈希 Agent 文件只增不删）、恢复策略不一致时摘要迁移、手动压缩宿主摘要+换新原生会话、同会话 `usage_update.used` 回落 ≥50% 发 `compaction`（`trigger:'auto'`）观测、`--log-file` 回退/unknown component 终止、外部 MCP 整服裁剪规则和 `Bridge.elicit` 按 5.10 节映射；方案与限制见 `docs/engine-v2/wiring/C.md`，证据见 `docs/engine-v2/wiring/agy-acp-evidence.md`。
@@ -94,7 +98,7 @@ paths:
 
 - Pi 档位校验按模型声明过滤不支持值。重试写入须比对等待记录身份，清除须使用写入后返回的身份。权威目录热重试的两次绑定复核须分开保留。
 
-- MainSessions 按机器和会话共享观察者。本机恢复判无效的旧句柄即使尚占注册槽也不能复用，退订只释放原观察者。桥的订阅初始化缓冲独立验证。
+- 主会话由 Manager 装配引擎宿主，恢复、重试、排空由 session/coordinator 负责。引擎会话订阅直接使用 events；HTTP 路由只依赖注册表的 machine、list、get、session。
 
 - 闲置顾问通过 Session.send 投递，重试启动后要复核时间窗口、会话绑定和宿主状态。回归覆盖 startFor 的 retry 分支，主入口装配另验。
 
@@ -117,10 +121,10 @@ paths:
 - bindLocalDelegates 按账号代次更新各委派后端，注销后旧句柄失效。账号表只在收到 registry 的 `accounts` 事件时刷新，适配器必须传 `watchAccounts`，否则新加的账号要重启才能用于委派。Claude 由 `AccountService.onClaudeAccountsChanged` 触发，只在账号增删、登录状态和启停变化时通知；额度采样不触发，因为刷新会先把旧句柄标为失效。停止请求按原消息和轮次定位，只有撤回成功或观察到终态才能确认结果。DelegateJobs.list 仅在本代任务已停止时返回 stopEvidence，completed 表示停止信号未能阻止完成。未收到证据不能推定中断。原委派列表按 toolUseId 显示停止证据，任务只有宿主停止状态时显示宿主已停止等待。server.ts 在账号就绪后调用 bindLocalDelegates。通用后端按旧 Codex 首包 120 秒、无输出 10 分钟和 Pi 无活动 15 分钟计时；工具停滞放宽到 30 分钟，待答、审批和压缩期间暂停。
 
 - 无会话默认清单 `defaultInventory.ts` 只消费宿主已授权的工作空间、静态定义、有效限制和明确配置的默认账号，不使用活跃会话。工具按静态策略过滤，模型可见性未知；技能在扫描前限定为已授权项目与显式可信插件，不用会读取用户全局目录去重的 `scanSkills`，缺插件仍列项目项；Claude 项目 MCP 仍需对应账号批准。不得用此入口兜底失效会话。
-- 默认清单的宿主组装在 `host/defaultInventory.ts`，`consumers/routes.ts` 在取惰性 registry 之前分流，查看清单不会启动引擎。只接受无 `sessionId` 的 GET，带 `accountId`、缺少或重复 `cwd` 返回 400，不在工作空间列表返回 403，工作空间目录缺失返回 400，非本机或非四种主引擎返回 422。工作空间路径经过目录链接时，工具清单照常返回（不读该目录），技能和 MCP 返回 400 并说明原因，不跟随链接。
+- 默认清单的宿主组装在 `host/defaultInventory.ts`，`consumers/routes.ts` 在取惰性 registry 之前分流，查看清单不会启动引擎。只接受无 `sessionId` 的 GET，带 `accountId`、缺少或重复 `cwd` 返回 400，不在工作空间列表返回 403，工作空间目录缺失返回 400，`machine` 省略或为 `local` 才支持；指定非本机或引擎未在 `MAIN_ENGINE_IDS` 登记返回 422。当前登记的是 `claude、agy、codex、pi、codebuddy、dsh、kirocli`。工作空间路径经过目录链接时，工具清单照常返回（不读该目录），技能和 MCP 返回 400 并说明原因，不跟随链接。
 - 默认清单的 Claude 账号只读原始的 `accounts.active`，空值表示内置默认账号。不能用会回退的 `activeId()`；账号不存在、停用、隐藏或目录缺失时 MCP 为空，不换账号，因此可能与新会话实际回退到的账号短暂不一致。
 - 默认清单只反映全局停用项。不读按账号和项目保存的能力服务技能设置，不列隐私库工具，也不判断 CodeBuddy 网关账号的网页搜索限制。核心锁定工具和委派不受停用设置影响。MCP 只合并名称和来源，配置文件经 `guardedBytes` 读取，不查 PATH。
-- 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。五项 Agent 工具默认未注入，宿主须同时提供可信作用域、原生禁用证明和旧入口权限检查。当前模块不接管持久队列。
+- 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。宿主不注入五项 Agent 工具，委派由 `delegate` 系列工具交给 `DelegateJobs`。当前模块不接管持久队列。
 
 - 能力目录先授权再发现，点名只认可信本机用户当轮输入。关键词生成与决策分别授权，关键词运行器缺账号类型、代次或当前性证明时禁止发送元数据。本批仅提供底层服务，旧入口尚未切换。外部技能由能力服务从用户和项目的 .agents/skills 读取，原生目录仅供主动扫描与同步。
 
@@ -128,7 +132,7 @@ paths:
 
 - 工具权限、驱动登记和模型可见性分别记录，未知可见性保留 null。AgentList、AgentStart、AgentAppend、AgentCancel、AgentResult 与 CapabilitySearch 仅属于主会话的宿主命名空间。外部 MCP 同名项不继承权限。名称和目录定义本身不会注册执行处理者。
 
-- 进程放置由受信启动方打开，持有拓扑锁直到关闭；退出经 `closePlacement()` 以单份 20 秒总时限统一覆盖拓扑收尾与 `VmLifecycle.shutdown()`，收尾入口即调用 `beginShutdown()` 取消在途按需启动，超时或抛错只记日志且照常释放锁。启动阶段不因虚拟机打不开、网络配置损坏或锁被占用而阻止进界面，也不自动拉起虚拟机；发消息时按账号级 `place` 经 `RouteResolver`（`accounts/route.ts`）唯一入口解析：本机账号（`place = 'host'`）直接走本机且忽略残留节点绑定，不受网络配置损坏或占锁影响；虚拟机账号（`place = 'vm'`）走对应网络出口；未选位置（`place = null`）报“请先选择运行位置”；账号库未打开或读库异常报“账号位置暂时读不出”（不落本机也不报不存在）。历史无 `place` 账号在开库后经 `backfillAccountPlaces` 按 4 来源×7 类幂等首次填充（日志把 `unset` 与 `unreadable` 分开计数，单账号读绑定抛错单记仅含类型和编号的日志）；新插入账号在 `AccountDatabase` 写入处自动填默认 `place`（隔离目录填 `vm`，经三态节点检查明确 `'none'` 填 `host`，`'node'` 或 `'unreadable'` 留空待恢复后补填）。翻译预热（`TranslateEngine`）对 `place = 'vm'` 账号不建待命，本机切虚拟机时丢弃已有待命；`LocalEngine` 缓存额度和模型列表记住 `(mode, namespaceId)` 与账号代次，停机不误清缓存、在途旧身份/旧位置晚到响应不回写、`sharedModels` 不跨代次合并，停机改模型/强度遇到目录暂不可用（`modelsIfAvailable() === null`）时保存选择留待启动校验；`connectSandbox` 在 `session.close()` 失败时保留占用并记日志，待重试/`exit`/链路关闭/`dispose` 收敛，取消启动立即释放占用。占锁、网络配置损坏或虚拟机名写错处理后仍需重启。Pi、DSH、CodeBuddy 仅支持本机。VM 桥接复用同一网络、闸门、生命周期和路由解析器，宿主直连仍受系统代理影响。
+- 进程放置由受信启动方打开，持有拓扑锁直到关闭；退出经 `closePlacement()` 以单份 20 秒总时限统一覆盖拓扑收尾与 `VmLifecycle.shutdown()`，收尾入口即调用 `beginShutdown()` 取消在途按需启动，超时或抛错只记日志且照常释放锁。启动阶段不因虚拟机打不开、网络配置损坏或锁被占用而阻止进界面，也不自动拉起虚拟机；发消息时按账号级 `place` 经 `RouteResolver`（`accounts/route.ts`）唯一入口解析：本机账号（`place = 'host'`）直接走本机且忽略残留节点绑定，不受网络配置损坏或占锁影响；虚拟机账号（`place = 'vm'`）走对应网络出口；未选位置（`place = null`）报“请先选择运行位置”；账号库未打开或读库异常报“账号位置暂时读不出”（不落本机也不报不存在）。历史无 `place` 账号在开库后经 `backfillAccountPlaces` 按 4 来源×7 类幂等首次填充（日志把 `unset` 与 `unreadable` 分开计数，单账号读绑定抛错单记仅含类型和编号的日志）；新插入账号在 `AccountDatabase` 写入处自动填默认 `place`（隔离目录填 `vm`，经三态节点检查明确 `'none'` 填 `host`，`'node'` 或 `'unreadable'` 留空待恢复后补填）。翻译预热（`TranslateEngine`）对 `place = 'vm'` 账号不建待命，本机切虚拟机时丢弃已有待命；`LocalEngine` 缓存额度和模型列表记住 `(mode, namespaceId)` 与账号代次，停机不误清缓存、在途旧身份/旧位置晚到响应不回写、`sharedModels` 不跨代次合并，停机改模型/强度遇到目录暂不可用（`modelsIfAvailable() === null`）时保存选择留待启动校验；`connectSandbox` 在 `session.close()` 失败时保留占用并记日志，待重试/`exit`/链路关闭/`dispose` 收敛，取消启动立即释放占用。占锁、网络配置损坏或虚拟机名写错处理后仍需重启。虚拟机可用性由 `MAIN_ENGINES.vm` 决定。VM 桥接复用同一网络、闸门、生命周期和路由解析器，宿主直连仍受系统代理影响。
 
 - 停止委派时，直接投递的消息按原轮次等开轮或投递结束。已受理但未开轮的队首和恢复批次仍受保护，不能撤回，也不必等待开轮。驱动等待接收期间允许中断已发布的原轮次，真实队列撤回仍串行。停止请求不代表中断成功，终态以驱动事件为准。迟到的停止不得作用于下一轮。见 server/src/engine/runtime/promptControl.test.ts。
 

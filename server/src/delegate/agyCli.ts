@@ -7,8 +7,6 @@ import type { AgyCliStatus } from '@cosyee/shared';
 import { fetchJsonLimited } from '../components/common.js';
 import { resolveAgy } from './agy.js';
 import {
-  type CliCommandOpts,
-  type CliCommandResult,
   type CliCommandRunner,
   type CliFileStat,
   compareSemver,
@@ -44,8 +42,6 @@ const MANIFEST_MAX_BYTES = 64 * 1024;
 
 const EMBEDDED_SEMVER_RE = /(?:^|[\svV])(\d{1,9}\.\d{1,9}\.\d{1,9})(?=$|[\s+-])/;
 
-export type AgyCommandResult = CliCommandResult;
-export type AgyCommandOpts = CliCommandOpts;
 export type AgyCommandRunner = CliCommandRunner;
 export type AgyCliPool = CliPool;
 

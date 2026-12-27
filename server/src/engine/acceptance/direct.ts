@@ -70,7 +70,9 @@ export function acceptance(parent: Engine, child: Engine) {
       await api('workspaces/open', { path: cwd });
       account = await login(parent);
       worker = parent === child ? account : await login(child);
-      await api('subagents', { delegate: { default: { backend: child, group: child, model: null, effort: null } } });
+      await api('tool-profile', {
+        apply: 'live', patch: { subagents: { delegate: { default: { backend: child, group: child, model: null, effort: null } } } },
+      });
     }, 25000);
     afterEach(async () => {
       try { await stop(); }

@@ -1,7 +1,10 @@
 ---
 paths:
   - server/src/session/mailbox.ts
+  - server/src/session/coordinator/
   - web/src/ui/composer/Composer.tsx
+  - server/src/engine/adapters/declarations.ts
+  - server/src/engine/adapters/pi/storage.ts
   - server/src/engine/adapters/claude/control.ts
   - server/src/engine/spec.ts
   - server/src/engine/host/
@@ -10,6 +13,7 @@ paths:
   - server/src/engine/adapters/codex/
   - server/src/engine/adapters/acp/resources.ts
   - server/src/engine/shared/planReply.ts
+  - server/src/engine/shared/pathIds.ts
   - server/src/engine/consumers/cards.ts
   - server/src/engine/consumers/routes.ts
   - server/src/features.ts
@@ -26,6 +30,11 @@ paths:
 
 ## 概要
 
+- `engine/host/claudeAccounts.ts` 提供 Claude 账号目录、隔离判断与 API 环境写入。主运行时使用账号服务合并后的配置，返回空时不回读文件。`engine/host/codexFamily.ts` 为 Agy 和 Codex 注入隔离判断与迁移根目录。
+
+- `adapters/declarations.ts` 的 `host.spawn` 区分本机启动协议：Agy 与 CodeBuddy、DeepSeek、Kiro CLI 都走 ACP，但 Agy 的原生编号仍是 session，不是 acp。`cli` 声明监听文件、Windows 安装布局和虚拟机命令名，`directory` 选择账号来源。`storage` 连接各家 `storage.ts`，分别处理 Claude 历史发布与投递证据、Codex 线程定位、Pi 文件校验和旧记录认领。
+- `engine/host/assemble.ts` 从 `engine/host/cliFiles.ts` 为 Agy、CodeBuddy、DeepSeek 注入 `locate`，各适配器仍按需取 CLI，不在装配时缓存结果。
+
 服务只保留新引擎（`server/src/engine/`），旧主会话引擎与旧委派后端类已移除。下文路径相对 `server/src`。
 
 - `GET/PUT /api/features` 只管理观测开关 `observability`，旧 `COSYEE_USAGE_V2` 只提醒。运行位置按账号登记（`host` / `vm` / `null` 未选），`POST /api/account-place` 只允许首次选择且须与账号目录相符。`GET/PUT /api/vm-policy` 管理虚拟机空闲关闭与常驻策略。`engine-vm.json` 不存在才用整套默认值，单个字段非法只回落该字段。文件读不出时返回 503，暂停空闲关闭并拒绝写入；每次 GET 都重读，修复后恢复计时。
@@ -36,18 +45,21 @@ paths:
 - 新目录随页面加载请求，`describe()` 只读宿主传入的 `installed`（server.ts 的 `environment`，来自路径查找和组件探测），不建驱动、不启动 CLI 或隔离环境；账号绑定隔离环境时只核对账号和出口。真正打开会话时 `open()` 仍执行 `driver.probe()`。未传 `installed` 的注册中心沿用驱动探测。
 - server.ts 的 startServer 向 Manager 注入 DualApplication，账号服务就绪后按需创建本服务的本机注册中心。engine-v2.sqlite 位于服务状态目录。应用编号和原生编号分开，Claude 沿用 UUID，Codex 将 thread.id 写入 SessionEngines。
 - 主会话支持 Claude、Codex、Pi、Agy。`assemble.ts` 直接注册四个新增适配器；`bindLocalDelegates.ts` 按本机后端表替换七家委派，账号刷新失败不退回旧池。CodeBuddy、DSH、Kiro CLI 不新增主会话。Kiro 本机端点每次按账号取，不能把隔离位置的账号回落到本机。
+- 全局通知 `createGlobalNotifier` 只订阅注册中心，不接收适配器列表，不重复订阅账号变化。假引擎的模式映射仅由 `engine/testing/specFixture.ts` 在测试侧安装，生产没有假引擎登记入口。
 - 会话属性统一由 `engine/spec.ts` 的 `buildSessionSpec` 按七引擎四模式映射为 `SessionSpec`，由 `Session` 持有快照随配置/换号/父身份更新；运行层、资源层、`usageLedger.ts` 与七引擎适配器均只读 `SessionSpec`（`DriverStart.spec` 必填，已去掉 `kind`/`unattended`/`ephemeral`），不再按 `kind` 判断主会话或子代理（仅 `claude/history.ts` 保留旧持久化历史目录回退）。认领与 SQLite 恢复均透传 `ephemeral`/`unattended`/`resources`，确保恢复前后属性一致。
+- `adapters/declarations.ts` 的 `host` 声明委派取消、看门狗初始路径和压缩时限。共享池只查活租约，不回放缓存。首包默认 120 秒，Claude 从进度档 10 分钟开始，Pi 无输出 15 分钟；有工具运行改为 30 分钟，待答与压缩暂停。委派压缩另计 Claude 10 分钟、其余 5 分钟，不据此推断主会话压缩重启。
 - 委派取消先释放忙碌状态，不代表消息已撤回；续接等旧绑定关闭与只读还原，停服限时等待迟到绑定。`openSignal` 的异步上下文在 `LocalEngine.open` 第一行同步读出后立即 `withoutOpenSignal` 退出，内部等账号闸门和探测模型改由显式传参，避免懒建的虚拟机连接或探测池进程继承已取消信号；定时任务 `fitEffort` 另显式传信号；同驱动同账号最后一个等待者取消才中止探测（Codex 探测进程启动后取消不中止本次查询，查完回池最多留 10 分钟），不把信号绑到会话进程。Pi 在宿主显式传 `fastCancel: true` 关闭时等 500ms 的 `abort` 应答；超时先结束输入、断开工具管道并等退出，再由原关闭流程兜底（已移除 `piCancelClose` 异步上下文）。Codex 按 `spec.launch.fastCancel` 经 `abortCodexDelegate` 急停：无回合号时等 500ms 宽限期，期内拿到照常 `turn/interrupt`；到期独占进程先 `stdin.end()` 等退出 250ms 再 `rpc.stop()`（`release` 等退出后才结算 `closing`），共享进程立刻退役 worker、摘除监听并中止本次 `turn/start`（其他租户归还后旧进程才退出），主会话仍等 5 秒应答、10 秒中断看门狗且不走该分支。
 - 分支 B 续接 A 的委派时，持久 `parent.sessionId` 仍是 A，任务号、浏览器调用者不变。`delegateBackend.ts` 对续接、换号、压缩通过 `session.overrideLaunchParent(parentSessionId)` 显式传递本次来源（已移除 `delegateSource.ts` 异步上下文），由 `runtime/session.ts` 单处计算启动来源并生成 `spec.origin.identity`（`runtime/sandbox.ts` 不再重复计算）。Codex 每次按线程下发 shell 配置；Pi 先用委派自身编号校验启动归属，再换成来源编号。Claude 继续走 `delegateLaunch`。不要从持久父会话推断本次 `schedule create` 或 `rebuild` 的通知对象。
 - `runtime/placement.ts` 按账号类型选择本机启动器，`localProcess.ts` 清除继承的身份变量，再叠加本次驱动环境。Agy 保留动态定位，Windows 的 cmd/bat 只解析转发同目录 agy.exe 的固定样板，不执行脚本。
-- Agy 主会话历史走宿主投影。`mainEngine.ts` 与 `consumers/compaction.ts` 在压缩前保存原生编号；中断恢复时，编号变化且有待消费摘要才认定完成，编号未变可重试，证据不明停止自动重试。Claude 有常驻后台命令时，手动、模型请求和到线压缩都会拒绝并说明原因（`mainEngine.ts:198-200`、`adapters/claude/session.ts:971`），靠命令行自动压缩兜底。
+- `adapters/declarations.ts` 的 `history` 同时决定历史来源和宿主投影：Claude 读原生历史，其余六家投影运行时已提交的帧。Agy 换号加载先查模型、套配置，启动后回填实际模型和强度。压缩前保存原生编号，恢复时由 `adapters/agy/rotation.ts` 核对：编号变化且有待消费摘要才认定完成，编号未变可重试，证据不明停止自动重试。
+- 压缩副作用读 `host`，与压缩由谁发起无关。Agy、DSH 有后台命令就阻止重启式压缩；Claude 只看常驻命令，等结果的命令会拖住回合，自主压缩时由钩子带回内容。DSH 不收压缩重点，重点留给压缩后的消息。
 - 本机能力服务与注册中心同属当前服务。Manager 将实际账号、环境、工作区与会话绑定后，才交给 [能力目录](capabilities.md)。打开静态管理页不能启动对话进程。装配、适配器及其会话兼容层保持冻结，普通工具与技能检查不改变双引擎验收结论。
 - claude/manager.ts 保留原订阅、账号租约、目录、配置、工具策略和回执处理。engine/host/application.ts 持有会话实例，mainEngine.ts 消费公开 EngineSession 的快照和事件，assemble.ts 注册适配器，localProcess.ts 启动 CLI。单独的适配器或 CodexPool 单元测试不能替代宿主完整链路验证。
-- Claude 超强模式（ultracode）由宿主保存。`localProcess.ts` 按当前配置启动；热切换经 `mainEngine.ts` → `runtime/operations.ts` → Claude 适配器，与强度合发 `apply_flag_settings`。进程就绪和切模型、改强度或开关后从 `get_settings.applied` 取实际值和 `ultracodeAvailable`。请求值用于去重，不能当实际值；开着超强模式时失败提示一次，没开时不提示（只读回失败也不提示），两种情况都不拦消息、不重启。其他引擎忽略该字段。
-- Claude 会话控制扩展：`mainEngine.ts` 仅对 Claude 开放 `mcp_status`、`mcp_toggle`、`apply_flag_settings`，直连 `ClaudeSession` 的 `rawContext()` / `rawSettings()` / `mcpStatus()` / `toggleMcp()` / `applyFlagSettings()`。`get_context_usage` 活进程返回原始明细（不落盘进引擎库），进程退出后退回 `totalTokens/maxTokens` 避免面板 0/0；面板主动 `get_settings` 读 CLI 当前 `effective`，自动采集只复用最近回读的技能映射。`applyFlagSettings` 成败都按 `settingsRead` 序号回读，失败提示但不拦消息。轮换时 `localProcess.ts` 重新取宿主 `init.flagSettings()`，不叠加上次下发成功的旧值；`compactAdvisor.currentLimits()` 在存在自动压缩线时优先以自动压缩线计算提醒点，其余引擎行为不变。
+- Claude 超强模式（ultracode）由宿主保存，生效警告和热切换补丁共用 `MAIN_ENGINES[engine].ui.ultracode`。`localProcess.ts` 按当前配置启动；热切换经 `mainEngine.ts` → `runtime/operations.ts` → Claude 适配器，与强度合发 `apply_flag_settings`。进程就绪和切模型、改强度或开关后从 `get_settings.applied` 取实际值和 `ultracodeAvailable`。请求值用于去重，不能当实际值；开着超强模式时失败提示一次，没开时不提示（只读回失败也不提示），两种情况都不拦消息、不重启。其他引擎忽略该字段。
+- Claude 会话控制扩展：`mainEngine.ts` 核对控制清单后走可选 `control`，`adapters/claude/mainControl.ts` 负责调用 `ClaudeSession`。没有活动进程时，`mcp_status` 返回空对象，`mcp_toggle` 校验后先启动，`apply_flag_settings` 报会话未运行，改名只写宿主记录。有进程时先保存标题再转发，失败交给上层处理。`get_context_usage` 活进程返回原始明细（不落盘进引擎库），进程退出后退回 `totalTokens/maxTokens` 避免面板 0/0；面板主动 `get_settings` 读 CLI 当前 `effective`，自动采集只复用最近回读的技能映射。`applyFlagSettings` 成败都按 `settingsRead` 序号回读，失败提示但不拦消息。轮换时 `localProcess.ts` 重新取宿主 `init.flagSettings()`，不叠加上次下发成功的旧值；`compactAdvisor.currentLimits()` 在存在自动压缩线时优先以自动压缩线计算提醒点，其余引擎行为不变。
 - 宿主工具统一走 appTools.ts，不再保留单独的工具路由与技能处理器。Claude 用原生技能、提问及计划；Codex、Pi、Agy 按各自目录注入，Agy 提问仍由原生处理。无人值守时不下发提问、意图或计划工具。Claude 子代理调用主会话专用工具时，SDK 门禁先拒绝，外部仅收到脱敏错误。
 - Claude 适配器（`engine/adapters/claude/session.ts`）计划模式与提问对齐旧引擎：EnterPlanMode 与 `system/status.permissionMode` 同步 `planMode` 并向主代理 PostToolUse 附 `HANDOFF_BLOCK`（忽略子代理、缺字段、重复值和 `set_permission_mode` 回显）；计划模式首条用户消息附 `appendHandoff`，压缩后 `SessionStart` 补回 `HANDOFF_BLOCK` 并与 `compactContext` 并存；ExitPlanMode 修改意见带未批准前缀及 `@"路径"` 的 Read 指引，批准切 auto 后注入一次 `PLAN_APPROVED_NOTE`；AskUserQuestion 经 `sanitizeQuestions` 清洗，空结果直接 allow 不弹空卡，跳过默认英文文案。
-- 计划与提问卡片回复统一由 `engine/shared/planReply.ts` 格式化（复用 `promptStore.sanitizeQuestions` 与 `claude/notices.ts` 的 `PLAN_APPROVED_NOTE`）：Codex/Agy 桥（`adapters/codex/common/resources.ts`）、ACP 桥（`adapters/acp/resources.ts`，覆盖 Pi、CodeBuddy、DSH、Kiro CLI）与过时卡续跑（`runtime/session.ts`）共用同一英文前缀、`@"path"` Read 引导、空反馈兜底、跳过文案及批准提示（模型仅收到一次）；提问卡片弹出前清洗，清洗后为空不弹空卡（工具调用返回错误，`ask` 返回 `skip`，`elicit` 返回 `decline`）。
+- 计划与提问卡片回复统一由 `engine/shared/planReply.ts` 格式化（同文件定义 `sanitizeQuestions` 与 `PLAN_APPROVED_NOTE`，旧会话层也从这里引用）：Codex/Agy 桥（`adapters/codex/common/resources.ts`）、ACP 桥（`adapters/acp/resources.ts`，覆盖 Pi、CodeBuddy、DSH、Kiro CLI）与过时卡续跑（`runtime/session.ts`）共用同一英文前缀、`@"path"` Read 引导、空反馈兜底、跳过文案及批准提示（模型仅收到一次）；提问卡片弹出前清洗，清洗后为空不弹空卡（工具调用返回错误，`ask` 返回 `skip`，`elicit` 返回 `decline`）。
 - 主会话不再写发送暂存意图，队列快照由信箱宿主发布。`session/mailbox.ts` 在受理带配置的原件时记录进程标识和递增序号，`mainEngine.ts` 的显式设置共用此序号，同毫秒也按调用顺序比较；上次进程的原件不覆盖本次显式设置。正文在 `renderInput` 加工，开轮确认才消费提示。预留或确认时即使原件已离开可见队列，纪要仍归原消息携带，消费事件到达前不让后项重复带回。定时任务探测按运行编号查原件、回执和回合。委派完成通知按结果编号持久受理，受理后才移出待通知表；进度提醒仍是临时注入。等环境时断电，若运行库只有与首条新消息完全匹配、没有原生编号或回合的空壳，会在同步环境和开闸前补齐缺失的账号绑定，不覆盖已选账号。
 - mainEngine.ts 按请求编号合并旧问题、计划卡与引擎请求。旧卡恢复为 stale，答复转为固定消息编号的续跑消息；意图与压缩选择不写入旧卡文件。重启和双击回归见 mainCompaction.test.ts。
 - appTools.ts 调用时复核会话、账号、目录、曝光范围和实时禁用。appResources.ts 读取提示词、技能和工具定义。ApplicationPlugins 在服务启动时准备内置文件，仅在同一同步渲染中复用已成功的资源扫描。使用时检查浏览器文档。资源、程序路径变更或部分失败后重新渲染。账号和权限每次单独判定。
@@ -55,15 +67,19 @@ paths:
 ## 踩坑
 - 本机压缩、交接、重试和中断恢复通过信箱的 `deliverSystemHead` 投递。准备前后核对授权与绑定，系统头只记在回执旁表，不写 `inputs`；普通中断恢复和当时可投递的整队共用一次预留；主会话换号或有旧暂扣队列时只预留续接头，尾队列按原序逐条投递。会话自动准备、中断批次和写锁复核都排除绑定冲突保留的原件；它们仍然可见，只能回原绑定主动重发。普通消息即使来源是 `system`，也不能越过暂扣。没有尾批次的重试系统头不改变队列，开轮时不发布空队列事件。
 - 运行层开轮事务已经确认回执时，信箱用 `settledBy` 同时核对投递编号和原始队列已出队，不再重复确认。仅有 confirmed 状态不够。驱动已接收但开轮尚未确认时，同进程其他连接也将该项视作投递中，不能提前处置；失去驱动且仍未确认才转为结果不明。
-- `DeliveryLane.wakeHead` 是必填的唤醒入口。旧文件在没有中断回合时只有纯 restart 暂扣才自动恢复，混有 pending 时等显式恢复或新消息。需要自动续接时，接受续接说明与解除旧 imported、compact、restart 在同一事务；无引擎库中断号时由信箱把说明放在队首。活跃流程扣不解除。首条消息受理时若运行器尚未创建，保留会话已绑定的工具快照。
+- 订阅只读，不触发冷队列投递。协调器启动时只给本机主引擎的纯重启暂扣安排恢复；`SessionMailbox.recoveryPermit` 限原实例和原批次，一次有效。签发和兑现都核对绑定、模型、待答和停止记录身份，同值重写停止记录也会使旧许可失效。默认模型空串合法。排空期间受理的首条消息还没有会话行时，启动许可改核对完整的本机 `opening`（引擎、账号、机器、目录、新建标志和时间）及当前业务绑定；有会话行时不回退。兑现后先解除原批次的重启扣，再通过 `wakeHead` 普通投递；没有单独的引擎冷队列接管命令。
+- 结果不明必须先由当前实例结清。`resolveUnknown` 只按原批次处置并发布队列变化，不启动驱动，不自动重发或抢发队尾。主宿主在 `resolveDelivery` 后决定是否继续；确认已收交给中断续跑，另按中断号复核。
+- `DeliveryLane.wakeHead` 是必填的唤醒入口。旧文件没有中断回合时，忽略 `env` 后只剩 `restart` 暂扣才自动恢复，混有 pending 时等显式恢复或新消息。需要自动续接时，接受续接说明与解除旧 compact、restart 在同一事务；无引擎库中断号时由信箱把说明放在队首。导入暂扣（imported）只拦原消息，不拦单独续接头，也不被自动解除；用户明确继续或新发后才按原顺序投递。活跃流程扣不解除。首条消息受理时若运行器尚未创建，保留会话已绑定的工具快照。
 - 启动规划时，待投输入、会话记录或操作意图的 JSON 损坏只暂停对应会话。原件留库，队列显示可读的消息并提示修复后重启；损坏的输入不授予外部消息恢复资格。
-- `DualApplication` 的主会话信箱初始关闸。`connectMailbox` 只登记创建、业务绑定复核和队列变化、清空、延迟、结果不明四个事件；`startup` 才放行。冷准备先等代理和旧实例，再按已有绑定或首条 `opening` 走原宿主注册流程，应用消息配置。准备不占消息，投递只交给同一会话实例和绑定代次，使用原预留。裸引擎不通过主会话创建入口。换号唤醒不能代替裸引擎对冷批次的显式恢复授权。取消主会话的重启暂扣时，若仍在重启排空，须等排空结束才解扣。
-- 持久 `Session` 的队列只显示信箱投影。确认、冻结、插话收尾和处置后都重读原件与回执，不在运行层另排队。临时会话只用内存。结果不明时阻挡后队，`resolveUnknown` 按原批次处置；确认已收交给中断续跑，授权重发或放弃才可带原资格唤醒信箱。
+- `DualApplication` 的主会话信箱初始关闸。`connectMailbox` 只登记创建、业务绑定复核和队列变化、清空、延迟、结果不明四个事件；协调器 `startup.ts` 先开信箱闸门，代理就绪后再恢复旧会话；失败按 1 至 60 秒指数退避，成功后才恢复委派、扫描协作和补发通知。冷准备先等代理和旧实例，再按已有绑定或首条 `opening` 走原宿主注册流程，应用消息配置。准备不占消息，投递只交给同一会话实例和绑定代次，使用原预留。裸引擎不通过主会话创建入口。换号唤醒不能代替裸引擎的显式恢复。取消主会话的重启暂扣时，若仍在重启排空，须等排空结束才解扣。
+- 持久 `Session` 的队列只显示信箱投影。确认、冻结、插话收尾和处置后都重读原件与回执，不在运行层另排队。临时会话只用内存。结果不明时阻挡后队，授权重发换新编号并保留顺序。
 - 打开真实主会话的测试工厂统一用 `server/src/engine/testing/mainMailbox.ts` 登记宿主。普通工厂在引擎库首次可用时启动信箱；验证关闸行为的用例显式调用 `start()`。仅验证目录或禁止打开引擎的用例不提前建库。
-- `session/coordinator/drain.ts` 统一登记交接、换号、重启的流程扣，主引擎只读 `DrainGate`、执行停止并回报。压缩、交接、换号、重启的信箱原因分别是 `compact`、`handoff`、`switch`、`restart`。排空切换时先加新原因，再解除旧原因。压缩中的普通消息不等压缩命令返回就能撤回。中断续跑不能把交接或换号当作旧版重启放行。
+- `session/coordinator/drain.ts` 统一登记流程扣，主引擎只读 `DrainGate`、执行停止并回报。主会话把压缩、交接、换号、重启分别登记为 `compact`、`handoff`、`switch`、`restart`。排空切换时先加新原因，再解除旧原因。开闸前按未完成意图、额度压缩和普通压缩记录核对流程扣，只撤销没有流程负责的换号、交接、压缩扣，保留重启、导入、绑定等其他扣，再按正常恢复计划放行。重启许可核对实例、绑定和原队列前缀，忽略签发到兑现间环境扣的增减；只解除 `restart`，环境未就绪仍显示等待，等就绪通知唤醒，不启动虚拟机。恢复中的交接和换号负责在收尾时解除旧重启扣，普通压缩结束后由续接或重启许可处理。压缩中的普通消息不等压缩命令返回就能撤回。中断续跑不能把交接或换号当作旧版重启放行。
+- 开闸前按交接、换号意图登记 `Drains.pendingFlows` 并加扣，即使队列为空也保护开闸后第一条新消息。预登记加扣和会话规划共用 `isolating`：遇到损坏的 JSON 时撤销该会话的待接管登记并隔离，保留原记录，不阻塞其他会话；其他故障仍交给启动方重试。现账号既非换号来源也非目标时撤标解扣。每次 `syncFlowHolds` 都查它，期间新消息、跨会话消息或新的排空结束都不能提前解扣。接管、收尾或判定丢失时由 `takeFlow` 撤标并同步；恢复失败保留意图等下次启动，不留标记。普通压缩在记录落盘后、开轮前断电时，没有中断回合也没有重启许可负责它，由 `Startup.interruptedCompactions` 登记并错峰打开会话接着压。排空、交接或换号挡住时保留登记，最后一个流程解扣后重新排期，到点复核停止、待答、删除、绑定和记录编号。压缩结束一律调用 `releaseRecovery`；续接返回后 `wakeHead` 唤醒队首，旧回合已结束、续接不开轮时也能投递。
 - 宿主从 `settleUnknown` 进入信箱 `resolve`，由当前会话在一次事务内补记已收到的中断轮和输入帧并结清回执。事务失败不推送新队列；成功后由恢复负责人决定下一步，不抢发队尾。
-- 冷启动 `resumeQueue` 和回合结束后的 `wakeHead` 由信箱选择队首。引擎端口校验驱动代际，信箱在预留写锁内按索引复核授权前缀和绑定代次；账号换回也不能复用旧授权。`detach` 撤销旧端口的准备和排队唤醒，不删除消息。预留失败不能当驱动拒收处理。
-- `mainEngine.ts` 在驱动投递时才展开原文、附加提示、工具变化和压缩纪要、提取图片。撤回不会消耗提示，开轮或插话确认后才更新提示与已告知状态；随正文带回的纪要在同一开轮事务中结清。
+- 重启后未决投递由 `session/coordinator/recovery.ts` 的 `checks` 负责核对，与自动续跑分开：新消息只取消续跑，不取消核对。核对只从 `finishCheck` 退出，流程占用时等待，查不清、被停止或已换绑则登记“未送达”让用户选，全部结清就放行队尾。换绑后不查新账号历史，也不自动重发。
+- 冷启动许可兑现和回合结束都由 `wakeHead` 唤醒信箱选择队首。`SessionMailbox.resumeQueue` 只在已有引擎端口上执行投递，不是启动恢复入口。引擎端口校验驱动代际，信箱在预留写锁内按索引复核授权前缀和绑定代次；账号换回也不能复用旧授权。`detach` 撤销旧端口的准备和排队唤醒，不删除消息。预留失败不能当驱动拒收处理。
+- `mainEngine.ts` 在驱动投递时才展开原文、附加提示、工具变化和压缩纪要。只有 Codex 的 `host.appendImages` 从非系统消息原文提取带引号的图片路径。撤回不会消耗提示，开轮或插话确认后才更新提示与已告知状态；随正文带回的纪要在同一开轮事务中结清。
 - `assemble.ts` 的 `mailboxVmEnv` 只订阅注入的 VM 状态，初始读取一次 `status`，后到的旧读数不能覆盖推送；`needsWait` 只读，按会话绑定区分虚拟机与本机。它不负责启动虚拟机，停止或故障仍走启动检查。若准备会话触发按需启动，收到 starting 时即把对应队列标为等环境并推送，准备期间仍可撤回。生产由 `server.ts` 传入虚拟机宿主和按绑定（首条未落盘时按受理记录）判断位置的 `usesVm`。
 - `assemble.ts` 的 `createLocalMailbox` 装配运行层准备与预留后投递。明确拒收只释放预留，不删除已经受理的原件。七引擎矩阵通过这个端口核对等环境时撤回、就绪后假命令行实收顺序和回合结束后的续发。
 - 信箱快照中的 `env`、`switch` 分别显示“虚拟机环境准备中”“正在切换账号”，可撤回，不可立即发送。未知暂扣按普通排队展示。不要用落盘的兼容字段 `heldReason` 拼快照。
@@ -71,7 +87,7 @@ paths:
 - 信箱准备插话时核对进程与回合，按该回合的所有权预留一次。普通排队插话明确未发时保留原件，同轮不反复尝试；仅限本轮的插话在预留事务内才写原件，明确未发则整条拒收。`steer.consumed` 才是消费证明，若驱动先退出、后返回接收，仍展示为未决。
 - 信箱的立即发送在中断前、预留前都检查暂扣：会话级暂扣拦全部，条目级只看目标和前面的消息。后面的暂扣不能阻止前面的消息立即发送。环境只看实时就绪状态。
 
-- `assemble.ts` 的 `directory()` 按账号经 `registry.placement.resolve(ref).mode === 'vm'` 决定取 `'sandbox'` 还是 `'host'` 站点（`codebuddy` 固定 `'host'`），不按沙箱服务是否存在推断位置；对 Agy/Pi 误传 `'host'` 会让虚拟机账号直接报「只能在虚拟机里使用」，也会在未选网络时遮蔽「请先为账号选择网络」。
+- `assemble.ts` 的 `directory()` 按账号经 `registry.placement.resolve(ref).mode === 'vm'` 决定取 `'sandbox'` 还是 `'host'` 站点，CodeBuddy 也遵循此规则，不按沙箱服务是否存在推断位置。虚拟机站点提供 `isolatedRoot` 时先核验它属于该引擎的隔离目录，再返回该根；未提供时由 `site.home` 对应的挂载取宿主目录。对 Agy/Pi 误传 `'host'` 会让虚拟机账号直接报「只能在虚拟机里使用」，也会在未选网络时遮蔽「请先为账号选择网络」。
 - 模型别名和用户所选强度以带 revision 的配置事件为准，Claude 无序号的 `get_settings.applied` 只作展示。WS 配置在途时旧 PATCH 回执不能回写待发送配置；Manager 按会话创建时间区分重建后的序号，遗忘会话或清账号缓存时清除。
 
 - 七种引擎压缩后重建上下文时，按父会话号重读已送达未读的委派结果编号，保留运行中和恢复中清单；不重发通知、不注入正文，只有工具读到结尾才清除未读。Claude 压缩流程进行中或待注入时，`SessionStart(compact)` 不重复带回。

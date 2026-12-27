@@ -170,7 +170,11 @@ describe('REST', () => {
 
   it('subagents：默认值与状态；整体提交；不合法 400；旧接口 404', async () => {
     const url = `${base}/api/subagents`;
-    const post = (b: unknown) => fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(b) });
+    const writeUrl = `${base}/api/tool-profile`;
+    const post = (subagents: unknown) => fetch(writeUrl, {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ apply: 'live', patch: { subagents } }),
+    });
     const get = async () => (await fetch(url, { headers: auth })).json() as Promise<any>;
     const init = await get();
     expect(init.config).toEqual(DEFAULT_SUBAGENTS);
@@ -215,8 +219,8 @@ describe('REST', () => {
     // 非法方法（PUT / DELETE）、非法 JSON、非对象 JSON、缺字段、错误类型、超大 body
     expect((await fetch(url, { method: 'PUT', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(next) })).status).toBe(404);
     expect((await fetch(url, { method: 'DELETE', headers: auth })).status).toBe(404);
-    expect((await fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{bad json' })).status).toBe(400);
-    expect((await fetch(url, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '' })).status).toBe(400);
+    expect((await fetch(writeUrl, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{bad json' })).status).toBe(400);
+    expect((await fetch(writeUrl, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '' })).status).toBe(400);
     for (const bad of [
       null,
       [],
@@ -229,11 +233,7 @@ describe('REST', () => {
       expect((await post(bad)).status).toBe(400);
     }
     expect(
-      (await fetch(url, {
-        method: 'POST',
-        headers: { ...auth, 'content-type': 'application/json' },
-        body: JSON.stringify({ ...next, delegate: { default: { backend: 'agy', accountId: 'agy1', model: 'x'.repeat(1024 * 1024 + 10), effort: null } } }),
-      })).status,
+      (await post({ ...next, delegate: { default: { backend: 'agy', accountId: 'agy1', model: 'x'.repeat(1024 * 1024 + 10), effort: null } } })).status,
     ).toBe(413);
     // 返回结构与 SubagentState 协议一致，且确实落盘到 state.json
     const after = await get();
@@ -264,8 +264,8 @@ describe('REST', () => {
     expect((await post({ patch: { agents: { 'bad(name)': false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { agents: { badmode: { Explore: false } } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { subagents: { mode: 'bad' } }, apply: 'live' })).status).toBe(400);
-    // 旧 agents 格式兼容：只应用 delegate 部分，native 部分忽略
-    expect((await post({ patch: { agents: { native: { Explore: false } } }, apply: 'live' })).status).toBe(200);
+    // 旧分组补丁拒绝写入
+    expect((await post({ patch: { agents: { native: { Explore: false } } }, apply: 'live' })).status).toBe(400);
     expect((await fetch(`${base}/api/subagents?sessionId=../evil`, { headers: auth })).status).toBe(400);
 
     // new 生效：未知已有会话 sessionStale = true；session 生效后变为 false
@@ -325,12 +325,12 @@ describe('REST', () => {
         ...(legacyDelegate ? { mode: 'delegate', native: { model: 'sonnet', effort: 'medium' } } : {}),
         delegate: { ...init.config.delegate, default: { backend, group: backend, model: null, effort: null } },
       });
-      const resps = await Promise.all([
-        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('claude', true)) }),
-        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('agy')) }),
-        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('agy', true)) }),
-        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(mk('claude')) }),
-      ]);
+      const resps = await Promise.all([mk('claude', true), mk('agy'), mk('agy', true), mk('claude')].map(subagents =>
+        fetch(`http://127.0.0.1:${s.port}/api/tool-profile`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ apply: 'live', patch: { subagents } }),
+        }),
+      ));
       expect(resps.every((r) => r.status === 200)).toBe(true);
       await s.store.idle();
       const got = (await (await fetch(url)).json()) as any;

@@ -1,12 +1,13 @@
+import { fileAccountSites } from '../host/claudeAccounts.js';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { vmAccountRoot } from '../../accounts/isolated.js';
-import { encodeCwd } from '../../paths.js';
+import { encodeCwd } from '../shared/pathIds.js';
 import type { EngineAdapter } from '../contract.js';
 import { createClaudeAdapter, type ClaudeOptions } from './claude/index.js';
-import { createCodexAdapter } from './codex/index.js';
+import { createCodexAdapter } from '../host/codexFamily.js';
 import { createPiAdapter } from './pi/index.js';
 
 const id = '33333333-3333-4333-8333-333333333333';
@@ -16,7 +17,7 @@ type Options<T extends (o: never) => unknown> = Parameters<T>[0];
 
 const engines: [string, object, string, string, (home: string) => EngineAdapter][] = [
   ['claude', { type: 'system', subtype: 'compact_boundary' }, id, join('projects', encodeCwd(cwd), id + '.jsonl'),
-    home => createClaudeAdapter({ machine: 'local', baseHome: home, version: async () => '2.1.351', accounts: none } as unknown as ClaudeOptions)],
+    home => createClaudeAdapter({ ...fileAccountSites(), machine: 'local', baseHome: home, version: async () => '2.1.351', accounts: none } as unknown as ClaudeOptions)],
   ['thread', { type: 'compacted', payload: {} }, id, join('sessions', '2026', '12', '01', `rollout-2026-12-01T00-00-00-${id}.jsonl`),
     home => createCodexAdapter({ machine: 'local', accounts: { ...none, accountFor: () => ({ dir: home }) } } as Options<typeof createCodexAdapter>)],
   ['file', { type: 'compaction', summary: '略' }, 'one.jsonl', join('sessions', 'one.jsonl'),
