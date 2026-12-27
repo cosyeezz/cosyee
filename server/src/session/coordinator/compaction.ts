@@ -106,6 +106,8 @@ export class Compaction {
   private used = 0;
   private closed = false;
   private failure?: string;
+  /** 磁盘仍有已结束的记录，本实例不能恢复它。 */
+  private pendingClear = false;
 
   constructor(private readonly io: CompactionIO) {}
 
@@ -122,7 +124,7 @@ export class Compaction {
       if (focus) this.save({ userFocus: [this.record!.userFocus, focus].filter(Boolean).join(' ') });
       return;
     }
-    this.open(origin, { userFocus: focus || undefined });
+    if (!this.open(origin, { userFocus: focus || undefined })) return;
     if (origin === 'quota') this.advance(() => this.compact());
     else this.advance(() => this.tidy());
   }
@@ -135,7 +137,7 @@ export class Compaction {
       return;
     }
     if (!this.io.allowed()) return;
-    this.open('request', { stage: 'check', resume: true, focus: focus || undefined });
+    if (!this.open('request', { stage: 'check', resume: true, focus: focus || undefined })) return;
     this.tidied = true;
   }
 
@@ -178,7 +180,7 @@ export class Compaction {
       after: data.afterTokens ?? undefined });
     if (handled) return;
     const next = this.open('native', { stage: 'inject', after: data.afterTokens ?? undefined }, false);
-    if (this.io.running() && this.io.steerable()) this.advance(() => this.io.steerContext(next));
+    if (next && this.io.running() && this.io.steerable()) this.advance(() => this.io.steerContext(next));
   }
 
   /** 返回真表示这是流程内的回合，不对外报告 */
@@ -243,6 +245,11 @@ export class Compaction {
   /** 加载会话或解除等待重启后接着做 */
   recover(): void {
     if (this.closed || this.io.suspended()) return;
+    if (!this.record && this.pendingClear) {
+      this.clear();
+      this.io.unhold();
+      return;
+    }
     const fresh = !this.record;
     const record = this.record ??= this.io.read();
     if (!record) { this.io.unhold(); return; }
@@ -279,7 +286,7 @@ export class Compaction {
 
   tidyId(record: CompactionRecord) { return `compact-tidy-${record.id}`; }
 
-  private open(origin: CompactionRecord['origin'], patch: Partial<CompactionRecord>, publish = true): CompactionRecord {
+  private open(origin: CompactionRecord['origin'], patch: Partial<CompactionRecord>, publish = true): CompactionRecord | undefined {
     this.record = { id: randomUUID(), origin, stage: 'waiting', attempt: 0, resume: false,
       startedAt: this.io.now(), before: this.used || undefined, ...patch };
     this.tidied = false;
@@ -287,28 +294,35 @@ export class Compaction {
     this.finishing = false;
     this.failure = undefined;
     this.armed = false;
-    this.io.write(this.record);
+    if (!this.save({}, this.active)) return;
     if (this.active) this.io.holdQueued();
     if (publish) this.report();
     return this.record;
   }
 
-  private save(patch: Partial<CompactionRecord>): void {
+  /** 只有发起流程、整理和发压缩命令前必须写成功；已压完不能因写失败重压。 */
+  private save(patch: Partial<CompactionRecord>, required = false): boolean {
     const next = { ...this.record!, ...patch };
-    try { this.io.write(next); }
-    catch (error) {
+    try {
+      this.io.write(next);
+      this.pendingClear = false;
+    } catch (error) {
       console.warn('保存压缩阶段失败', next.stage, message(error));
-      throw error;
+      if (required) { this.abandon(message(error)); return false; }
     }
     this.record = next;
+    return true;
   }
 
   private clear(): void {
     clearTimeout(this.timer);
     this.record = undefined;
     // 内存已经解除占用，清库失败也不能阻断失败通知、放行和等待者收尾。
-    try { this.io.write(null); }
-    catch (error) { console.warn('清理压缩记录失败', message(error)); }
+    try { this.io.write(null); this.pendingClear = false; }
+    catch (error) {
+      this.pendingClear = true;
+      console.warn('清理压缩记录失败', message(error));
+    }
   }
 
   private report(): void {
@@ -337,7 +351,7 @@ export class Compaction {
     const record = this.record!;
     const running = this.io.running();
     if (running && !this.io.steerable()) return;
-    this.save({ stage: 'check' });
+    if (!this.save({ stage: 'check' }, true)) return;
     this.report();
     try {
       await this.io.tidy(this.tidyId(record), running);
@@ -354,8 +368,8 @@ export class Compaction {
     const attempt = this.record!.attempt + 1;
     this.settling = 0;
     this.failure = undefined;
-    this.save({ stage: 'compact', attempt, snapshot: this.io.snapshot(), callAt: this.io.now(),
-      ...(this.io.rotation && { previousNativeId: this.io.rotation.current() }) });
+    if (!this.save({ stage: 'compact', attempt, snapshot: this.io.snapshot(), callAt: this.io.now(),
+      ...(this.io.rotation && { previousNativeId: this.io.rotation.current() }) }, true)) return;
     this.report();
     const { id, focus, userFocus } = this.record!;
     this.wait(COMPACT_LIMIT_MS, () => this.timeout());
