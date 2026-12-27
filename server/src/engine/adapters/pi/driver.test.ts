@@ -199,6 +199,18 @@ it('原版 fake-pi 取消只收尾一次，同一会话可继续', async () => {
   expect(f.events.filter(e => e.kind === 'turn.end').map(e => e.data.outcome)).toEqual(['interrupted', 'ok']);
 });
 
+it('并发 prompt 只有一个开始，冲突方不发 RPC，中断后下一轮顺序正常', async () => {
+  const s = await driver.start(await f.spec(), emit);
+  const results = await Promise.allSettled([s.prompt(turn('hold')), s.prompt(turn('冲突'))]);
+  expect(results).toMatchObject([{ status: 'fulfilled' }, { status: 'rejected', reason: { code: 'CONFLICT' } }]);
+  expect(f.events.filter(e => e.kind === 'turn.start')).toHaveLength(1);
+  await s.interrupt();
+  await ended();
+  await s.prompt(turn('继续'));
+  await ended(2);
+  expect((await trace()).filter(c => c.type === 'prompt').map(c => c.message)).toEqual(['hold', '继续']);
+});
+
 it('Pi 不提供旧压缩提醒接口', async () => {
   const adapter = createPiAdapter(f.options);
   for (const op of ['takeReminders', 'returnReminders', 'unknown']) {
