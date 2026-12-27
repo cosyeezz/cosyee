@@ -1,14 +1,15 @@
 // 子代理配置、迁移、权限 deny、固定委派（不退回原生）、settings.json 隔离与并发串行化测试。
 // 全程使用临时目录与 mock，绝不触碰真实 ~/.claude 或 ~/.cosyee。
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import { ToolProfiles } from './toolProfiles.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
-import { DEFAULT_SUBAGENTS, type DelegateEffort, type SubagentConfig, type SubagentState } from '@cosyee/shared';
+import { DEFAULT_SUBAGENTS, type DelegateEffort, type SubagentConfig } from '@cosyee/shared';
 import type { DelegateBackend } from './delegate/backend.js';
 import { DELEGATE_TOOL_NAMES } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
@@ -523,7 +524,7 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
     });
 
     // 1. 切到 claude 默认路线，但 claude 后端不可用 -> 仍保持固定委派，routeStatus 报告原因
-    const s1 = await manager.setSubagents(delegateCfg('claude'));
+    const { state: s1 } = await manager.applyToolProfile({ subagents: delegateCfg('claude') }, 'live');
     expect(s1.config.delegate.default?.backend).toBe('claude');
     expect('effective' in s1).toBe(false);
     expect('fallbackReason' in s1).toBe(false);
@@ -537,7 +538,7 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
     expect(s2.routeStatus?.default?.reason).toBeUndefined();
 
     // 3. 切到 agy 默认路线，但 agy 不可用 -> 不改变默认路线，也不误用 claude
-    const s3 = await manager.setSubagents(delegateCfg('agy'));
+    const { state: s3 } = await manager.applyToolProfile({ subagents: delegateCfg('agy') }, 'live');
     expect(s3.config.delegate.default?.backend).toBe('agy');
     expect(s3.routeStatus?.default?.ok).toBe(false);
     expect(s3.routeStatus?.default?.reason).toBeTruthy();
@@ -548,69 +549,45 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
     expect(s4.routeStatus?.default?.ok).toBe(true);
 
     // 5. mcp__cosyee__delegate 已锁定，不能经接口停用
-    await expect(manager.setToolEnabled('mcp__cosyee__delegate', false)).rejects.toMatchObject({ status: 400 });
+    await expect(manager.applyToolProfile({ tools: { mcp__cosyee__delegate: false } }, 'live')).rejects.toMatchObject({ status: 400 });
     expect(store.state.disabledTools).toEqual([]);
 
     await store.idle();
   });
 });
 
-describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', () => {
-  it('并发快速切换子代理类型时，manager.setSubagents 串行执行，不会出现乱序或重叠', async () => {
+describe('POST /api/tool-profile', () => {
+  function setup() {
     const dir = mkTmp();
-    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const workspaces = new Workspaces(store);
-    let inFlight = 0;
-    let maxInFlight = 0;
-    const order: string[] = [];
-    let current = structuredClone(DEFAULT_SUBAGENTS);
-
-    // 第一次调用故意延迟，验证第二次调用必须等第一次完成后才进入
-    let callCount = 0;
-    const fakeManager = {
-      subagentState: (): SubagentState => ({
-        config: structuredClone(current),
-        accounts: [],
-        routeFallbacks: {},
-      }),
-      setSubagents: async (c: SubagentConfig): Promise<SubagentState> => {
-        const idx = ++callCount;
-        inFlight++;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        order.push(`start:${idx}:${c.delegate.default?.backend ?? 'none'}`);
-        await new Promise((r) => setTimeout(r, idx === 1 ? 60 : 5));
-        current = structuredClone(c);
-        order.push(`end:${idx}:${c.delegate.default?.backend ?? 'none'}`);
-        inFlight--;
-        return fakeManager.subagentState();
+    const file = path.join(dir, 'state.json');
+    const store = stores.track(new StateStore(file));
+    const dots = new DotState(store);
+    const sessions = new Sessions(dots);
+    onTestFinished(() => sessions.titles.close());
+    const profiles = new ToolProfiles(store.state, () => store.save());
+    const manager = new Manager({
+      sessionStore: testSessionStore(), dual: testDual(), dots, sessions, toolProfiles: profiles,
+      tools: {
+        get: () => store.state.disabledTools, set: names => { store.state.disabledTools = [...names]; },
+        agents: () => store.state.disabledAgents, setAgents: names => { store.state.disabledAgents = [...names]; },
       },
-      setToolEnabled: async (name: string, enabled: boolean): Promise<string[]> => {
-        inFlight++;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        order.push(`tool:${name}:${enabled}`);
-        await new Promise((r) => setTimeout(r, 10));
-        inFlight--;
-        return enabled ? [] : [name];
-      },
-      setAgentEnabled: async (name: string, enabled: boolean): Promise<string[]> => {
-        inFlight++;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        order.push(`agent:${name}:${enabled}`);
-        await new Promise((r) => setTimeout(r, 10));
-        inFlight--;
-        return enabled ? [] : [name];
-      },
-      currentDisabledAgents: (): string[] => [],
-    };
-
-    let port = 0;
+      subagents: { get: () => store.state.subagents, set: c => { store.state.subagents = structuredClone(c); } },
+    });
+    const send = vi.fn();
+    manager.addClient({ send });
+    function runner(id: string) {
+      const r = manager['createRunner'](id, dir, false, { model: 'sonnet', effort: 'medium' }, false);
+      Object.defineProperty(r, 'alive', { get: () => true });
+      manager['runners'].set(id, r);
+      return vi.spyOn(r, 'liveApply').mockImplementation(async (_, pid) => { r.profileId = pid; });
+    }
     const handler = createHandler({
-      port: () => port,
+      port: () => 12345,
       version: '0.0.0-test',
       webDist: null,
-      workspaces,
-      sessions: {} as HttpDeps['sessions'],
-      manager: fakeManager as unknown as HttpDeps['manager'],
+      workspaces: new Workspaces(store),
+      sessions,
+      manager,
       usage: { get: async () => null },
       store,
       previews: {} as HttpDeps['previews'],
@@ -619,31 +596,140 @@ describe('HTTP 层 /api/subagents、/api/tools、/api/agents 并发串行化', (
       pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
     });
 
-    const server = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    port = (server.address() as AddressInfo).port;
-    const base = `http://127.0.0.1:${port}`;
-    const post = (p: string, body: unknown) =>
-      fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-
-    try {
-      const [r1, r2, r3, r4] = await Promise.all([
-        post('/api/subagents', delegateCfg('claude')),
-        post('/api/tools', { name: 'WebFetch', enabled: false }),
-        post('/api/agents', { name: 'reviewer', enabled: false }),
-        post('/api/subagents', delegateCfg('agy')),
-      ]);
-      expect(r1.status).toBe(200);
-      expect(r2.status).toBe(200);
-      expect(r3.status).toBe(200);
-      expect(r4.status).toBe(200);
-      // 关键断言：不能重叠执行
-      expect(maxInFlight).toBe(1);
-      // 第一次（delegate）必须完整结束后，后续操作才开始
-      expect(order.indexOf('end:1:claude')).toBeLessThan(order.indexOf('start:2:agy'));
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+    async function request(url: string, body?: string) {
+      const req = Object.assign(Readable.from(body ? [Buffer.from(body)] : []), {
+        url, method: body === undefined ? 'GET' : 'POST', headers: { host: '127.0.0.1:12345', 'content-type': 'application/json' },
+      }) as unknown as IncomingMessage;
+      let status = 0, data = '';
+      const res = { writeHead: (s: number) => { status = s; }, end: (s: string) => { data = s; } } as unknown as ServerResponse;
+      await handler(req, res);
+      return { status, body: JSON.parse(data) };
     }
+    const post = (body: unknown, url = '/api/tool-profile') => request(url, JSON.stringify(body));
+    const live = (patch: unknown) => post({ patch, apply: 'live' });
+    const disk = async () => { await store.idle(); return JSON.parse(fs.readFileSync(file, 'utf8')); };
+    return { request, post, live, disk, profiles, runner, send, dir, manager };
+  }
+
+  it('旧写入口均返回 404，不提交配置', async () => {
+    const { post, profiles } = setup();
+    const commit = vi.spyOn(profiles, 'commit');
+    expect((await post({ name: 'LSP', enabled: false }, '/api/tools')).status).toBe(404);
+    expect((await post({ name: 'Plan', enabled: false }, '/api/agents')).status).toBe(404);
+    expect((await post(delegateCfg('agy'), '/api/subagents?cwd=test')).status).toBe(404);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('范围、补丁、工具锁、智能体和路线校验失败不提交、不广播', async () => {
+    const { request, post, live, profiles, send } = setup();
+    const commit = vi.spyOn(profiles, 'commit');
+    expect((await request('/api/tool-profile', '{bad json')).status).toBe(400);
+    expect((await request('/api/tool-profile', '')).status).toBe(400);
+    expect((await live({ subagents: { hiddenAgents: ['x'.repeat(1024 * 1024)] } })).status).toBe(413);
+    for (const body of [
+      { apply: 'bad', patch: {} }, { apply: 'session', patch: {} },
+      { apply: 'session', sessionId: '../evil', patch: {} }, { apply: 'new', sessionId: 1, patch: {} },
+      { apply: 'live', cwd: {}, patch: {} }, { apply: 'live', cwd: 4, patch: {} },
+    ]) expect((await post(body)).status).toBe(400);
+    for (const patch of [
+      null, [], { tools: null }, { tools: { 'a b': false } }, { tools: { mcp__bad: true } }, { tools: { LSP: 1 } },
+      { tools: { invoke_subagent: false } }, { agents: { 'bad(name)': false } }, { agents: { 'a b': true } },
+      { agents: { Plan: 'no' } }, { agents: { bad: { Plan: true } } }, { subagents: {} },
+      { subagents: { ...delegateCfg('agy'), mode: 'native' } }, { subagents: { delegate: { default: { backend: 'bad' } } } },
+    ]) expect((await live(patch)).status, JSON.stringify(patch)).toBe(400);
+    for (const name of ['Bash', 'Read', 'WebFetch', ...DELEGATE_TOOL_NAMES]) {
+      const r = await live({ tools: { NotebookEdit: false, [name]: false } });
+      expect(r.status).toBe(400);
+      expect(r.body.error).toMatch(/锁定|辅助工具/);
+    }
+    expect(commit).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ t: 'subagents.changed' }));
+  });
+
+  it('cwd 只参与项目智能体解析，委派覆写与开关写入全局快照，不修改项目设置', async () => {
+    const { post, live, disk, dir } = setup();
+    const cwd = path.join(dir, 'project');
+    const agents = path.join(cwd, '.claude', 'agents');
+    fs.mkdirSync(agents, { recursive: true });
+    fs.writeFileSync(path.join(agents, 'reviewer.md'), '---\nname: reviewer\ndescription: Project reviewer\n---\nReview.');
+    const settings = path.join(cwd, '.claude', 'settings.json');
+    const original = '{"permissions":{"deny":["Read(.env)"]}}';
+    fs.writeFileSync(settings, original);
+    const subagents = {
+      delegate: { default: routeOf('agy'), agents: { reviewer: routeOf('claude', 'haiku', 'low') } },
+      hiddenAgents: ['verify'],
+    };
+    const reply = await post({ apply: 'live', cwd, patch: { subagents, agents: { reviewer: false } } });
+    expect(reply.status).toBe(200);
+    expect(reply.body.state.agents).toContainEqual(expect.objectContaining({ name: 'reviewer', source: 'projectSettings' }));
+    expect(reply.body.state.config).toEqual(subagents);
+    expect(reply.body.state.disabledAgents).toEqual(['reviewer']);
+    expect((await disk()).subagents).toEqual(subagents);
+    const enabled = await live({ agents: { reviewer: true } });
+    expect(enabled.body.disabledAgents).toEqual([]);
+    expect(enabled.body.state.agents).not.toContainEqual(expect.objectContaining({ name: 'reviewer' }));
+    expect(fs.readFileSync(settings, 'utf8')).toBe(original);
+  });
+
+  it('混合并发写等待前一次权限下发，回执和磁盘与提交顺序一致', async () => {
+    const { live, disk, runner, send, profiles, manager } = setup();
+    const push = runner('one');
+    let inFlight = 0, maxInFlight = 0;
+    const order: string[] = [];
+    push.mockImplementation(async (_, pid) => {
+      const backend = profiles.current().profile.subagents.delegate.default?.backend;
+      order.push(`start:${backend}`);
+      maxInFlight = Math.max(maxInFlight, ++inFlight);
+      await new Promise(resolve => setTimeout(resolve, order.length === 1 ? 30 : 1));
+      manager['runners'].get('one')!.profileId = pid;
+      order.push(`end:${backend}`);
+      inFlight--;
+    });
+    const subagents = { ...delegateCfg('agy'), hiddenAgents: ['verify'] };
+    const replies = await Promise.all([
+      live({ subagents: delegateCfg('claude') }), live({ tools: { NotebookEdit: false } }),
+      live({ agents: { reviewer: false } }), live({ subagents }),
+    ]);
+    expect(replies.map(r => r.status)).toEqual([200, 200, 200, 200]);
+    expect(maxInFlight).toBe(1);
+    expect(order).toEqual(['claude', 'claude', 'claude', 'agy'].flatMap(b => [`start:${b}`, `end:${b}`]));
+    expect(push.mock.calls.map(([deny]) => deny)).toEqual([[], ['NotebookEdit'], ['NotebookEdit'], ['NotebookEdit']]);
+    expect(replies[1].body).toMatchObject({ disabledTools: ['NotebookEdit'], disabledAgents: [] });
+    expect(replies[3].body).toMatchObject({ ok: true, state: { config: subagents }, disabledAgents: ['reviewer'] });
+    expect(send.mock.calls.filter(([m]) => m.t === 'subagents.changed')).toHaveLength(3);
+    const saved = await disk();
+    const expected = { disabledTools: ['NotebookEdit'], disabledAgents: ['reviewer'], subagents };
+    expect(saved.toolProfiles[saved.currentProfile]).toEqual(expected);
+    expect(saved).toMatchObject(expected);
+  });
+
+  it('new 保留旧快照，session 也改默认，live 对齐全部并清掉旧绑定', async () => {
+    const { request, post, live, runner, disk, profiles } = setup();
+    const one = runner('one'), two = runner('two');
+    const old = profiles.current().id;
+    expect((await post({ apply: 'new', patch: { tools: { NotebookEdit: false } } })).status).toBe(200);
+    expect(profiles.resolve('one', false)).toBe(old);
+    expect((await request('/api/subagents?sessionId=one')).body.sessionStale).toBe(true);
+    expect(profiles.current().profile.disabledTools).toEqual(['NotebookEdit']);
+    expect(one).not.toHaveBeenCalled();
+    expect(two).not.toHaveBeenCalled();
+    expect((await post({ apply: 'session', sessionId: 'one', patch: { tools: { LSP: false } } })).status).toBe(200);
+    const saved = await disk();
+    expect(saved.sessionProfiles).toEqual({ one: saved.currentProfile, two: old });
+    expect((await request('/api/subagents?sessionId=one')).body.sessionStale).toBeFalsy();
+    expect((await request('/api/subagents?sessionId=two')).body.sessionStale).toBe(true);
+    expect(saved.toolProfiles[saved.currentProfile].disabledTools).toEqual(['NotebookEdit', 'LSP']);
+    expect(one).toHaveBeenCalledWith(['NotebookEdit', 'LSP'], saved.currentProfile);
+    expect(two).not.toHaveBeenCalled();
+    expect((await live({ tools: { NotebookEdit: true } })).status).toBe(200);
+    const aligned = await disk();
+    expect(aligned).toMatchObject({ legacyProfile: null, disabledTools: ['LSP'] });
+    expect(aligned.sessionProfiles).toEqual({});
+    for (const push of [one, two]) expect(push).toHaveBeenLastCalledWith(['LSP'], profiles.current().id);
+    expect((await live({ tools: { LSP: false } })).body.disabledTools).toEqual(['LSP']);
+    expect(two).toHaveBeenCalledTimes(1);
+    expect((await live({ tools: { LSP: true } })).body.disabledTools).toEqual([]);
+    expect(two).toHaveBeenLastCalledWith([], profiles.current().id);
   });
 
   it('DELEGATE_TOOL_NAMES 与 Agent 互斥集合非空且无重叠', () => {

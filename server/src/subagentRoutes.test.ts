@@ -1032,7 +1032,7 @@ describe('公共委派账号视图', () => {
       usedTokens: 0, totalTokens: 1, percent: 0, categories: [], deferred: [], mcpTools: [],
       agents: [], skills: [], mcpServers: [], untilAutocompact: null, at: 0,
     });
-    const receipt = await manager.setSubagents({ ...config, hiddenAgents: ['Explore'] }, cwd);
+    const { state: receipt } = await manager.applyToolProfile({ subagents: { ...config, hiddenAgents: ['Explore'] } }, 'live', undefined, cwd);
     const usage = manager['contextCache'].get('idle');
     expect(usage).toMatchObject({ agents: [], usedTokens: 0 });
     expect(usage).not.toHaveProperty('nativeAgents');
@@ -1147,7 +1147,7 @@ describe('公共委派账号视图', () => {
       await notify();
       expect(subagentConfigDir).not.toHaveBeenCalled();
       current = second;
-      const saved = await manager.setSubagents(config, cwd);
+      const { state: saved } = await manager.applyToolProfile({ subagents: config }, 'live', undefined, cwd);
       expect(saved.agents!.map(a => a.name)).toEqual(expect.arrayContaining(['next-reviewer', 'project-reviewer']));
       expect(await manager.subagentAgentPrompt('active-reviewer', cwd)).toBeNull();
       expect((await manager.subagentAgentPrompt('next-reviewer', cwd))?.prompt).toBe('Body for next-reviewer');
@@ -1177,9 +1177,9 @@ describe('公共委派账号视图', () => {
     const route = { backend: backendForGroup(group), group, model, effort: null };
     delegateQuota.record({ backend: group, accountId: 'default', pool });
     try {
-      const initial = await manager.setSubagents({
-        ...config, delegate: { ...config.delegate, agents: { 'cb-model': route } },
-      });
+      const { state: initial } = await manager.applyToolProfile({
+        subagents: { ...config, delegate: { ...config.delegate, agents: { 'cb-model': route } } },
+      }, 'live');
       const capability = group === 'agy' ? { mcp: false } : {};
       expect(initial.routeStatus?.['agent:cb-model']).toEqual({ ok: true, ...capability });
       expect(initial.routeFallbacks).toEqual({});
@@ -1351,9 +1351,9 @@ describe('公共委派账号视图', () => {
       if (id === 'claude') return '未安装 Claude Code';
       return undefined;
     });
-    const initial = await manager.setSubagents({
-      ...config, delegate: { ...config.delegate, agents: { 'old::route': config.delegate.default! } },
-    });
+    const { state: initial } = await manager.applyToolProfile({
+      subagents: { ...config, delegate: { ...config.delegate, agents: { 'old::route': config.delegate.default! } } },
+    }, 'live');
     expect(initial.routeStatus?.default?.reason).toBe('未安装 Claude Code');
     expect(initial.accounts.some(a => a.group === 'pi')).toBe(false);
     expect(initial.routeStatus).not.toHaveProperty('agent:old::route');
