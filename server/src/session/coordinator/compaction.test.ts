@@ -492,6 +492,60 @@ describe('重启恢复', () => {
   const record = (patch: Partial<CompactionRecord>): CompactionRecord =>
     ({ id: 'r', origin: 'manual', stage: 'check', attempt: 0, resume: false, startedAt: 1, ...patch });
 
+  const saved = { engine: 'pi', accountId: 'a', nativeId: 'old', queueMessageIds: [], backgroundTaskIds: [],
+    delegateConversationIds: [], unreadResultIds: [] } satisfies NonNullable<CompactionRecord['snapshot']>;
+
+  it.each(['compact', 'inject'] as const)('%s 重启绑定变化：不跨会话查证、重压或注入，原样放行', async stage => {
+    for (const change of [{ engine: 'codex' as const }, { accountId: 'b' }, { nativeId: 'other' }]) {
+      const t = setup(record({ stage, attempt: 1, callAt: 5, snapshot: { ...saved, ...change } }));
+      t.io.snapshot = () => saved;
+      t.flow.recover();
+      await flush();
+      expect(t.io.completed).not.toHaveBeenCalled();
+      expect(t.io.compact).not.toHaveBeenCalled();
+      expect(t.io.deliver).not.toHaveBeenCalled();
+      expect(t.io.release).toHaveBeenCalledOnce();
+      expect(t.progress.at(-1)).toMatchObject({ phase: 'failed', error: expect.stringContaining('会话绑定') });
+      expect(t.box.saved).toBeUndefined();
+    }
+  });
+
+  it('切回原账号后容许借号快照的账号差异，但不能跨引擎查证', async () => {
+    for (const engine of ['pi', 'codex'] as const) {
+      const t = setup(record({ origin: 'quota', stage: 'compact', attempt: 1, callAt: 5,
+        snapshot: { ...saved, engine, accountId: 'borrowed' } }));
+      t.box.completed = true;
+      t.flow.recover();
+      await flush();
+      expect(t.io.completed).toHaveBeenCalledTimes(engine === 'pi' ? 1 : 0);
+      expect(t.box.saved?.stage).toBe(engine === 'pi' ? 'inject' : undefined);
+      expect(t.io.unhold).toHaveBeenCalledOnce();
+      expect(t.io.compact).not.toHaveBeenCalled();
+      expect(t.io.deliver).not.toHaveBeenCalled();
+    }
+  });
+
+  it('恢复读取快照失败时放行，不把读错当作未压缩', async () => {
+    const t = setup(record({ stage: 'compact', snapshot: saved, attempt: 1, callAt: 5 }));
+    t.io.snapshot = () => { throw Error('读失败'); };
+    t.flow.recover();
+    await flush();
+    expect(t.io.release).toHaveBeenCalledOnce();
+    expect(t.io.compact).not.toHaveBeenCalled();
+    expect(t.phases()).toEqual(['failed']);
+  });
+
+  it('轮换记录缺旧编号时用快照编号核对，已完成不再重压', async () => {
+    const t = setup(record({ stage: 'compact', snapshot: saved, attempt: 1, callAt: 5 }));
+    const completed = vi.fn(() => true);
+    const flow = new Compaction({ ...t.io, snapshot: () => ({ ...saved, nativeId: 'new' }), rotation: { current: () => 'new', completed } });
+    flow.recover();
+    await flush();
+    expect(completed).toHaveBeenCalledWith('old');
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+    expect(t.io.compact).not.toHaveBeenCalled();
+  });
+
   it('没有记录：解除遗留的暂存', () => {
     const t = setup();
     t.flow.recover();

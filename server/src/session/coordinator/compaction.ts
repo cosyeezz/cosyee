@@ -258,6 +258,21 @@ export class Compaction {
     const record = this.record ??= this.io.read();
     if (!record) { this.io.unhold(); return; }
     // 重新加载后不再等整理提示，直接压缩。
+    if (fresh && record.snapshot) {
+      try {
+        const saved = record.snapshot;
+        const current = this.io.snapshot();
+        // 借号后会切回；原生轮换由摘要证据核对。模型和任务列表允许变化。
+        if (saved.engine !== current.engine || (record.origin !== 'quota' && saved.accountId !== current.accountId) ||
+          (!this.io.rotation && saved.nativeId && current.nativeId && saved.nativeId !== current.nativeId)) {
+          throw new Error('压缩时的会话绑定已变更，无法确认压缩结果');
+        }
+      } catch (error) {
+        if (record.origin === 'quota') { this.finish(message(error)); this.io.unhold(); }
+        else this.abandon(message(error));
+        return;
+      }
+    }
     if (fresh) this.tidied = true;
     if (fresh && record.origin === 'quota') { this.advance(() => this.recoverQuota()); return; }
     if (this.io.running()) { if (this.active) this.report(); return; }
@@ -394,7 +409,7 @@ export class Compaction {
   }
 
   private async completed(since: number) {
-    if (this.io.rotation) return this.io.rotation.completed(this.record?.previousNativeId);
+    if (this.io.rotation) return this.io.rotation.completed(this.record?.previousNativeId ?? this.record?.snapshot?.nativeId);
     return this.io.completed(since);
   }
 

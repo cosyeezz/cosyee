@@ -593,14 +593,14 @@ it('阶段已提交但命令未发即退出，重开同一库可核对快照并�
     const db = new DatabaseSync(process.argv[2]);
     const flow = new Compaction({
       read: () => ({ id: 'test', stage: 'check', origin: 'manual', attempt: 0, resume: false, startedAt: 1 }),
-      snapshot: () => ({ engine: 'pi', accountId: 'a', nativeId: 'native', queueMessageIds: [], backgroundTaskIds: [],
+      snapshot: () => ({ engine: process.argv[3], accountId: 'a', nativeId: 'native', queueMessageIds: [], backgroundTaskIds: [],
         delegateConversationIds: [], unreadResultIds: [] }),
       write: record => db.prepare('INSERT INTO compactions VALUES(?,?)').run('s', JSON.stringify(record)),
       now: Date.now, suspended: () => false, running: () => false,
       publish: p => { if (p.phase === 'compact') process.exit(23); }, compact: () => process.exit(24),
     });
     flow.recover();
-  `, new URL('../../session/coordinator/compaction.ts', import.meta.url).href, first.database], { timeout: 5000 });
+  `, new URL('../../session/coordinator/compaction.ts', import.meta.url).href, first.database, first.f.type], { timeout: 5000 });
   expect(child.status, child.stderr?.toString()).toBe(23);
   const h = await open({ database: first.database });
   expect(h.record()).toMatchObject({ stage: 'compact', attempt: 1, snapshot: { nativeId: 'native' } });
