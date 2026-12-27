@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AgyAccountEntry } from '@cosyee/shared';
 import { locateAgy } from '../../host/cliFiles.js';
 import { createAgyHost, type AgyHostOptions } from './host.js';
-import { createAgyAdapter } from './index.js';
+import { createAgyAdapter } from '../../host/codexFamily.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(path.join(tmpdir(), 'cosyee-agy-host-')); });

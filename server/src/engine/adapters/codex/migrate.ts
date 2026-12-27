@@ -9,7 +9,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { codexAccountsRoot, isSafeId } from '../../paths.js';
 
 const RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
@@ -38,9 +37,9 @@ function copyFileAtomic(src: string, dst: string): void {
   }
 }
 
-function resolveCodexAccountDir(accountId: string): string {
+function resolveCodexAccountDir(accountId: string, base: string, isSafeId: (id: string) => boolean): string {
   if (!isSafeId(accountId)) throw new Error(`非法的 Codex 账号 id: ${String(accountId)}`);
-  const root = path.resolve(codexAccountsRoot());
+  const root = path.resolve(base);
   const abs = path.resolve(root, accountId);
   const rel = path.relative(root, abs);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep) || rel.includes('/')) {
@@ -95,11 +94,12 @@ function findRollouts(baseDir: string, subDir: string, threadId: string): Rollou
 }
 
 export async function migrateSession(o: {
+  root: string;
   sessionId: string;
   cwd: string;
   fromAccountId: string;
   toAccountId: string;
-}): Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }> {
+}, isSafeId: (id: string) => boolean): Promise<{ ok: true; sessionId: string } | { ok: false; reason: string }> {
   const { sessionId, fromAccountId, toAccountId } = o;
   if (!isSafeId(sessionId)) return { ok: false, reason: `非法的 Codex threadId: ${String(sessionId)}` };
   if (!isSafeId(fromAccountId)) return { ok: false, reason: `非法的源账号 id: ${String(fromAccountId)}` };
@@ -109,8 +109,8 @@ export async function migrateSession(o: {
   let fromDir: string;
   let toDir: string;
   try {
-    fromDir = resolveCodexAccountDir(fromAccountId);
-    toDir = resolveCodexAccountDir(toAccountId);
+    fromDir = resolveCodexAccountDir(fromAccountId, o.root, isSafeId);
+    toDir = resolveCodexAccountDir(toAccountId, o.root, isSafeId);
   } catch (e) {
     return { ok: false, reason: e instanceof Error ? e.message : String(e) };
   }

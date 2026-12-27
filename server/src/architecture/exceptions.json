@@ -1,24 +1,6 @@
 {
   "R1": [
     {
-      "from": "server/src/engine/adapters/agy/index.ts",
-      "to": "server/src/accounts/isolated.ts",
-      "kind": "value",
-      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/index.ts",
-      "to": "server/src/delegate/migrate/agy.ts",
-      "kind": "value",
-      "reason": "迁移依赖 paths 的 Agy 账号根目录，等 8a/7b"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/index.ts",
-      "to": "server/src/paths.ts",
-      "kind": "value",
-      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
       "from": "server/src/engine/adapters/claude/accounts.ts",
       "to": "server/src/accounts/api-config.ts",
       "kind": "value",
@@ -53,18 +35,6 @@
       "to": "server/src/accounts/isolated.ts",
       "kind": "value",
       "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
-    },
-    {
-      "from": "server/src/engine/adapters/codex/index.ts",
-      "to": "server/src/delegate/migrate/codex.ts",
-      "kind": "value",
-      "reason": "迁移依赖 paths 的 Codex 账号根目录与标识校验，等 8a/7b"
-    },
-    {
-      "from": "server/src/engine/adapters/codex/index.ts",
-      "to": "server/src/paths.ts",
-      "kind": "value",
-      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
     }
   ],
   "R2": [

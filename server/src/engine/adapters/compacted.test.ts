@@ -6,7 +6,7 @@ import { vmAccountRoot } from '../../accounts/isolated.js';
 import { encodeCwd } from '../../paths.js';
 import type { EngineAdapter } from '../contract.js';
 import { createClaudeAdapter, type ClaudeOptions } from './claude/index.js';
-import { createCodexAdapter } from './codex/index.js';
+import { createCodexAdapter } from '../host/codexFamily.js';
 import { createPiAdapter } from './pi/index.js';
 
 const id = '33333333-3333-4333-8333-333333333333';

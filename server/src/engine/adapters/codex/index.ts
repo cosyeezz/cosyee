@@ -1,14 +1,13 @@
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { codexAccountsRoot } from '../../../paths.js';
-import { migrateSession } from '../../../delegate/migrate/codex.js';
+import { migrateSession } from './migrate.js';
 import { fault } from '../../contract.js';
 import { compactedIn } from '../compacted.js';
 import { createAdapter, type HostOptions } from './common/host.js';
 import { createCodexDriver, type CodexOptions } from './driver.js';
 
-export function createCodexAdapter(options: HostOptions & CodexOptions) {
-  const codex = createAdapter('codex', options, async ctx => createCodexDriver(ctx, options), codexAccountsRoot, migrateSession);
+export function createCodexAdapter(options: HostOptions & CodexOptions, root: (dir: string) => string, isSafeId: (id: string) => boolean) {
+  const codex = createAdapter('codex', options, async ctx => createCodexDriver(ctx, options), root, o => migrateSession(o, isSafeId));
   codex.compactedAfter = async ({ native, accountId, since }) => {
     const root = path.join(await codex.directory(accountId), 'sessions');
     const files = await readdir(root, { recursive: true }).catch(() => []);

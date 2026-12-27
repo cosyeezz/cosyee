@@ -12,7 +12,7 @@ import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUui
 import { importPiFile } from '../adapters/acp/migrate.js';
 import { locateAgy, locateCodeBuddy, locateDsh } from './cliFiles.js';
 import { createAgyHost } from '../adapters/agy/host.js';
-import { createAgyAdapter } from '../adapters/agy/index.js';
+import { createAgyAdapter } from './codexFamily.js';
 import { createCodeBuddyHost as projectCodeBuddy, type CodeBuddyHostOptions } from '../adapters/codebuddy/host.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
@@ -26,7 +26,7 @@ import { CLOSE_WAIT_MS } from './delegateBackend.js';
 import { createKiroHost } from './kiro.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
-import { createCodexAdapter } from '../adapters/codex/index.js';
+import { createCodexAdapter } from './codexFamily.js';
 import type { CodexPool } from '../adapters/codex/pool.js';
 import type { AccountRef } from '@cosyee/shared';
 import { EngineFault, fault, type EngineAdapter, type EngineSession } from '../contract.js';

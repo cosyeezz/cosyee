@@ -123,7 +123,7 @@ import { TranslationStore } from '../translate/store.js';
 import { QueueStore, toQueueItems, type QueuedMessage } from './queueStore.js';
 import { buildToolCatalog, staticEngineTools, staticSessionTools } from '../engine/kit/catalog.js';
 import { presentHostTools, presentSessionPolicy } from '../engine/tools/presentation.js';
-import { migrateSession as migrateCodexSession } from '../delegate/migrate/codex.js';
+import { migrateSession as migrateCodexSession } from '../engine/host/migrateCodex.js';
 import { PiModelManagementError } from '../accounts/pi-status.js';
 import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEngineConfig, type EngineConfigModel } from '../engine/validate.js';
 import type { SessionEngineBinding, SessionStore } from '../session/store.js';
