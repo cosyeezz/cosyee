@@ -1,13 +1,12 @@
 // 「交给新会话」确认框：先用「整理用」的账号 / 模型把未完成的工作写成交接说明，再交给「新会话用」的账号 / 模型继续。
 // 两组各有账号（写明能不能用与各窗口剩余，打开期间定时刷新额度）、模型、思考程度下拉；模型按账号取，默认值规则见 handoffDefaults。
-// 「新会话用」可切换引擎类型（Claude / Agy / Pi / Codex），账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
+// 「新会话用」可切换主会话引擎类型，账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
 // 执行状态只用于提示，等待由服务端处理。
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Effort, HandoffChoice, HandoffPref, SessionConfig } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
 import type { EngineId } from '../../core/api';
-import { modelAvailable } from '../../app/useDraftModelMemory';
 import { fitMainEffort, initialEffort, mainEffortOptions, usesAccountCatalog, usesDynamicCatalog } from '../../core/effort';
 import { ENGINE_NAME } from '../../core/engineNames';
 import { DraftEnginePicker, type EngineCatalog } from '../composer/DraftEnginePicker';
@@ -103,9 +102,13 @@ export function resolveGroup(
     const known = g.model ? g : memory?.[g.account];
     return { account: g.account, model: known?.model ?? '', ...(known?.effort ? { effort: known.effort } : {}) };
   }
-  // 初值为空或 Pi 模型已移除时，模型和强度一起回落。
-  const useBase = !g.model || (usesDynamicCatalog(engine) && modelAvailable(g.model, src, engine) === false);
-  const model = useBase ? base.model : g.model!;
+  // 非账号目录按服务端的精确 ID 校验，不用 Claude 的别名或日期匹配。
+  const list = !usesAccountCatalog(engine) && src.list?.length ? src.list : undefined;
+  const useBase = !g.model || (list && !list.some(m => m.value === g.model));
+  let model = useBase ? base.model : g.model!;
+  if (useBase && list && !list.some(m => m.value === model)) {
+    model = (list.find(m => m.isDefault) ?? list[0]!).value;
+  }
   const effort = fitMainEffort(engine, useBase ? base.effort : g.effort ?? base.effort, model, src.list);
   return { account: g.account, model, ...(effort ? { effort } : {}) };
 }

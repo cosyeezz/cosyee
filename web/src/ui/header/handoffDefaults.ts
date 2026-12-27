@@ -4,7 +4,7 @@ import type { HandoffChoice, HandoffPref, SessionConfig } from '@cosyee/shared';
 import { modelAvailable } from '../../app/useDraftModelMemory';
 import { defaultModelConfig } from './SwitchAccountDialog';
 import { NO_MODEL_SOURCE } from './modelPick';
-import { fitMainEffort, usesAccountCatalog, usesDynamicCatalog } from '../../core/effort';
+import { fitMainEffort, followsModelEffort, usesDynamicCatalog } from '../../core/effort';
 import { ENGINE_NAME } from '../../core/engineNames';
 import type { ModelSource } from '../../app/useDraftModelMemory';
 
@@ -43,7 +43,7 @@ export function handoffDefaults(args: {
   if (usesDynamicCatalog(engine) && session?.model && modelAvailable(session.model, src, engine) === false) {
     model = own.model;
     effort = own.effort;
-  } else if (!usesAccountCatalog(engine)) {
+  } else if (followsModelEffort(engine) || usesDynamicCatalog(engine)) {
     effort = fitMainEffort(engine, effort, model, src.list);
   }
   return {

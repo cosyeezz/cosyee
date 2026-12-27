@@ -30,6 +30,12 @@ describe('core/effort', () => {
     expect(codexEfforts(undefined)).toEqual([]);
   });
 
+  it('Pi 未声明档位时保留合法动态值，不透传非法输入', () => {
+    const list = [{ value: 'p', displayName: 'P' }];
+    expect(fitMainEffort('pi', 'vendor.custom', 'p', list)).toBe('vendor.custom');
+    expect(fitMainEffort('pi', 'vendor/custom', 'p', list)).toBe('medium');
+  });
+
   it('未知、无档位、模型默认和显式关闭不混用', () => {
     const list = [{ value: 'a', displayName: 'A', efforts: ['none', 'low'] },
       { value: 'b', displayName: 'B', efforts: [] }, { value: 'c', displayName: 'C' }];

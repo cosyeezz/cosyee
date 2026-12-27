@@ -41,17 +41,14 @@ export function supportedModelEfforts(meta: EngineConfigModel | undefined): stri
 
 /**
  * 某个 Pi 档位是否被模型支持。
- * - 未声明 efforts：只查语法安全（模型表不可用 / 旧模型没有档位元数据时不假造四档）
- * - efforts 为空：模型不支持可选强度，只接受 off 对应的 none（不把四档当默认）
- * - efforts 非空：必须命中声明顺序中的某个值，且不在 unsupportedEfforts
+ * - 未声明 efforts：只查语法与明确禁用项。
+ * - 已声明但无可用档位：none 是无档占位，即使列在禁用项里也只接受它。
  */
 export function isPiModelEffortAllowed(meta: EngineConfigModel | undefined, effort: string): boolean {
   if (!isSafeEffortValue(effort)) return false;
-  if (!meta) return true;
-  if (meta.unsupportedEfforts?.includes(effort)) return false;
-  if (!Array.isArray(meta.efforts)) return true;
-  if (meta.efforts.length === 0) return effort === 'none';
-  return meta.efforts.includes(effort);
+  const supported = supportedModelEfforts(meta);
+  if (supported === null) return !meta?.unsupportedEfforts?.includes(effort);
+  return supported.length ? supported.includes(effort) : effort === 'none';
 }
 
 function nearestSupportedEffort(efforts: readonly string[], want: string): string {
@@ -75,8 +72,8 @@ export function pickPiEffort(meta: EngineConfigModel | undefined, want?: string)
   const unsupported = new Set(meta.unsupportedEfforts ?? []);
   const allowed = (e: unknown): e is string => isSafeEffortValue(e) && !unsupported.has(e);
   const supported = supportedModelEfforts(meta);
-  if (Array.isArray(meta.efforts) && meta.efforts.length === 0) return asEffort('none');
-  if (supported && supported.length > 0) {
+  if (supported !== null) {
+    if (!supported.length) return 'none';
     if (want && allowed(want) && supported.includes(want)) return asEffort(want);
     if (meta.defaultEffort && allowed(meta.defaultEffort) && supported.includes(meta.defaultEffort)) return asEffort(meta.defaultEffort);
     return asEffort(nearestSupportedEffort(supported, want && allowed(want) ? want : 'medium'));

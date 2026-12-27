@@ -32,8 +32,8 @@ paths:
 - `useEngineData` 在展开模型菜单或草稿首次发送时按目标引擎、账号加载，复用同一身份下匹配 `modelKey` 的缓存和在途请求。`engineModels` 用 `undefined` 表示没有目录，成功返回 `[]` 表示已加载为空并覆盖旧表。请求失败保留同目标、同版本的旧表，无旧表则仍无目录。切换账号、身份或版本后旧回包不能覆盖新选择。Codex 保留实际档位与 defaultEffort，Pi 保留服务端顺序与全部字段（efforts、defaultEffort、effortDescriptions、unsupportedEfforts，off→none；efforts 缺失/空数组不补固定四档），Agy 仍四档。Pi 模型菜单 / 思考强度下拉按服务端顺序列出可用档位，defaultEffort 标「默认」，unsupportedEfforts 置灰并带原因（effortDescriptions 或「当前引擎暂不支持此档位」）；空模型表禁用确认。手动刷新才传 force（useEngineData.ts、MainApp.tsx）。
 - rewindEnabled 优先读 caps.rewind，未加载时 Agy 关闭。逐消息分支还要求引擎不是 Agy 且 caps.fork 未明确关闭。对应入口分别传开关和回调（MainApp.tsx）。Ultracode 单独按 Claude 判断。
 - 换号框以目标会话确定引擎，初开和切号不预取模型，展开下拉才查所选账号，从 engineConfigs 恢复偏好。`useSessionAccount` 的 `needModels` 缓存成功的空表，不缓存失败。非 Claude 需要模型时，目录未知且有加载回调可只换账号；无回调或已确认空表则禁止提交（`SwitchAccountDialog` 的 `modelBlocked`、`confirm`）。Codex 空默认 `'default'`，按模型实际档位收敛（`engineEmptyDefaults`）。见[换号和校验](../accounts/engine.md)。
-- 主会话读 `shared/src/protocol.ts` 的 `MAIN_ENGINES[engine].model`。`core/effort.ts` 的 `catalogLevels`、`fitMainEffort`、`mainEffortOptions` 统一目录、草稿、换号、交接与菜单。Claude 有账号映射和内置回退；Agy 即使缺目录也不提供 max。Pi 未声明档位保留原值，明确空档用 none，none 不是默认占位；不符合服务端语法的档位保留原名并置灰。CodeBuddy、DSH 保留模型声明的安全自定义档位；Kiro 只用 default，不显示强度。
-- Codex 存储缺省 medium，新草稿默认 `'default'`；能力未知或加载中保持、不支持回默认、支持保留。已有会话不支持强度时回默认并同步配置（MainApp.tsx）。菜单只列实际档位 + 默认项（备注真实默认），persistent 最后提示「适合长时间任务」，无推荐（modelMenuItems.ts）。
+- 主会话读 `shared/src/protocol.ts` 的 `MAIN_ENGINES[engine].model`。`core/effort.ts` 的 `catalogLevels`、`fitMainEffort`、`mainEffortOptions` 统一目录、草稿、换号、交接与菜单。Claude 有账号映射和内置回退；Agy 即使缺目录也不提供 max。Pi 未声明档位时保留合法且未禁用的原值，已声明但滤掉非法、禁用项后无可用档位时只接受 none（即使禁用列表含 none），none 不是默认占位；不符合服务端语法的档位保留原名并置灰。CodeBuddy、DSH 保留模型声明的安全自定义档位；Kiro 只用 default，不显示强度。
+- Codex 的 `defaultMainEffort` 返回 medium，不用于修复缺 effort 的已存配置（`workspaces.ts` 读取时丢弃该条）。新草稿默认 `'default'`；能力未知或加载中保持、不支持回默认、支持保留。已有会话不支持强度时回默认并同步配置（MainApp.tsx）。菜单只列实际档位 + 默认项（备注真实默认），persistent 最后提示「适合长时间任务」，无推荐（modelMenuItems.ts）。
 
 ### 运行设置与引擎接入
 

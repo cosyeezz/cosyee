@@ -3,6 +3,7 @@ import type { SessionConfig } from '@cosyee/shared';
 import type { CliModel } from '@cosyee/shared';
 import { clampEffort, effortsFor, findModel, menuModels } from '@cosyee/shared';
 import { engineModels } from '../../app/useEngineData';
+import { validateEngineConfig } from '../../../../server/src/engine/validate';
 import { buildModelMenu, effortSummary, modelHotkeys, modelSummary } from './modelMenuItems';
 import type { MenuItem } from './Menu';
 
@@ -20,6 +21,19 @@ describe('modelSummary', () => {
 
 describe('buildModelMenu', () => {
   const find = (items: ReturnType<typeof buildModelMenu>, key: string) => items.find((i) => i.key === key) as MenuItem;
+  it.each([
+    { id: 'invalid', name: 'Invalid', efforts: ['vendor/custom'] },
+    { id: 'empty', name: 'Empty', efforts: [], unsupportedEfforts: ['none'] },
+  ])('Pi 选中无可用档位的 $id 时提交服务端可接受的 none', meta => {
+    const list = engineModels({ models: [meta] }, 'pi');
+    const change = vi.fn();
+    const items = buildModelMenu({ engine: 'pi', model: 'old', effort: 'high' }, change, true, { list });
+    find(items, `m:${meta.id}`).onSelect!();
+    const selected = change.mock.calls[0]![0];
+    expect(selected).toEqual({ engine: 'pi', model: meta.id, effort: 'none' });
+    expect(() => validateEngineConfig('pi', selected, [meta])).not.toThrow();
+  });
+
   it('Pi 空列表不回落到内置模型，有列表时只显示声明的强度', () => {
     const pi = { ...cfg, engine: 'pi' as const, model: 'p' };
     expect(buildModelMenu(pi, vi.fn(), true, { list: [] })).toEqual([
