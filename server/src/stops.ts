@@ -1,6 +1,6 @@
 // 会话因错误停止的记录与错误分类。
 // 数据存在 state.json 的 stops 里，按 sessionId 索引；服务重启时把 retrying 状态的记录改回 waiting。
-import { isMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
+import { storedMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
 import type { StateStore } from './workspaces.js';
 
 /** 额度用尽时在 resetsAt 之后额外等待的缓冲时间（毫秒） */
@@ -108,8 +108,8 @@ function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | 
   if (phase !== 'switching-out' && phase !== 'compacting' && phase !== 'switching-back') return;
   if (!isCompactTarget(target) || !nonempty(originalAccount) || originalAccount === target.account) return;
   const effortEngine = c?.engine ?? (b?.kind === 'engine' && b.binding ? b.binding.engine : undefined);
-  const effortOk = isMainEffort(isMainEngineId(effortEngine) ? effortEngine : 'claude', c?.effort);
-  if (!nonempty(c?.model) || !effortOk) return;
+  const effort = storedMainEffort(isMainEngineId(effortEngine) ? effortEngine : 'claude', c?.effort);
+  if (!nonempty(c?.model) || !effort) return;
   let originalBinding: QuotaCompactSnapshot['originalBinding'];
   if (b?.kind === 'claude' && (b.boundAccount === null || nonempty(b.boundAccount))) {
     if (c.engine !== undefined && c.engine !== 'claude') return;
@@ -124,7 +124,7 @@ function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | 
   return {
     phase, target: cloneTarget(target), originalAccount, originalBinding,
     originalConfig: {
-      model: c.model, effort: c.effort,
+      model: c.model, effort,
       ...(c.engine && { engine: c.engine }),
       ...(typeof c.ultracode === 'boolean' && { ultracode: c.ultracode }),
       ...((c.permissionMode === 'auto' || c.permissionMode === 'plan') && { permissionMode: c.permissionMode }),
@@ -224,16 +224,36 @@ export class StopStore {
     }
   }
 
+  // 对外仍只给副本。即使内容相同，清除再写也不是发起重试时的那条记录。
+  private readonly originals = new WeakMap<StopInfo, StopInfo>();
+
+  private snapshot(info: StopInfo): StopInfo {
+    const copy = cloneStop(info);
+    this.originals.set(copy, info);
+    return copy;
+  }
+
+  isCurrent(sessionId: string, snapshot: StopInfo): boolean {
+    const current = this.store.state.stops[sessionId];
+    return !!current && this.originals.get(snapshot) === current;
+  }
+
   get(sessionId: string): StopInfo | null {
     const info = this.store.state.stops[sessionId];
-    return info ? cloneStop(info) : null;
+    return info ? this.snapshot(info) : null;
   }
 
   set(sessionId: string, info: StopInfo): void {
+    this.writeSnapshot(sessionId, info);
+  }
+
+  /** 先捕获写入对象，再通知；监听器同步重排时返回的副本会立即失效。 */
+  writeSnapshot(sessionId: string, info: StopInfo): StopInfo {
     const next = cloneStop(info);
     this.store.state.stops[sessionId] = next;
     this.store.save();
     this.notify(sessionId, next);
+    return this.snapshot(next);
   }
 
   clear(sessionId: string): boolean {
@@ -247,7 +267,7 @@ export class StopStore {
   list(): StopEntry[] {
     return Object.entries(this.store.state.stops).map(([sessionId, info]) => ({
       sessionId,
-      info: cloneStop(info),
+      info: this.snapshot(info),
     }));
   }
 }

@@ -147,7 +147,7 @@ export class MainRuntime {
       ...this.activity(id),
       state: record && {
         turn: null, compaction: null, background: [], requests: record.requests ?? [],
-        queue: this.options.registry.store.pending(id),
+        queue: this.options.registry.mailbox.projection(id).queue,
       },
     };
   }

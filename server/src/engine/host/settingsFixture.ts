@@ -12,8 +12,7 @@ import { vi } from 'vitest';
 import type { SessionConfig, SkillMode } from '@cosyee/shared';
 import { Manager } from '../../claude/manager.js';
 import { PromptStore } from '../../claude/promptStore.js';
-import { QueueStore } from '../../claude/queueStore.js';
-import { encodeCwd } from '../../paths.js';
+import { encodeCwd } from '../shared/pathIds.js';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
@@ -375,7 +374,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
       Object.defineProperty(createAgy(o), 'cli', { value: { command: process.execPath, args: [agy.js] } }));
   }
   if (engine === 'pi' || engine === 'agy') {
-    vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation(o => {
+    vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation((o, main) => {
       const accDir = o.codexAccounts.accountFor('a')!.dir!;
       return createDual({
         ...o,
@@ -388,7 +387,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
             install: async () => ({ kind: 'npm', package: 'fake', version: '0.55.0', bin: 'fake' }),
           }),
         } : { agy: { accounts: o.codexAccounts as never } }),
-      });
+      }, main);
     });
   }
 
@@ -433,7 +432,6 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     });
     const dots = new DotState(state);
     const stops = new StopStore(state);
-    const queues = new QueueStore(stateDir);
     const sessions = new Sessions(dots);
     const prompts = new PromptStore(stateDir);
     const accounts = {
@@ -463,7 +461,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     const manager = new Manager({
       dual,
       ...(engine !== 'claude' && { engineAccount: () => ({ id: 'a', dir: accDir }) }),
-      dots, stops, queues, sessions, prompts, store: state, retryPollMs: 0, deferRecover: true,
+      dots, stops, sessions, prompts, store: state, retryPollMs: 0, deferRecover: true,
       accounts: accounts as never,
       sessionStore,
       skills: {
@@ -478,6 +476,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
       },
     });
     manager['cwdOf'].set(SID, cwd);
+    dual.whenReady(() => { void manager.startRecovery(); });
 
     const errors: string[] = [];
     const broadcasts: Record<string, any>[] = [];

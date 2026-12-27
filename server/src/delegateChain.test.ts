@@ -133,6 +133,17 @@ describe('routes.ts 链选择', () => {
     ...(quota ? { quota } : {}),
   });
 
+  it('routeStatus 按实际生效项报告七家 MCP 能力，包括原生读取和双向备选', () => {
+    for (const group of ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh', 'kirocli'] as const) {
+      const deps: RouteDeps = { ...mk({ [group]: ['a'] }), backendFor: () => cc.backend };
+      const capability = group === 'agy' || group === 'pi' ? { mcp: false } : {};
+      const route = { ...R(group), backend: group };
+      expect(routeStatus(cfgOf(route), deps).default).toEqual({ ok: true, ...capability });
+      const chain = { ...R(group === 'claude' ? 'agy' : 'claude'), fallbacks: [route] };
+      expect(routeStatus(cfgOf(chain), deps).default).toEqual({ ok: true, chainIndex: 1, ...capability });
+    }
+  });
+
   it('routeChain：主类型去掉 fallbacks，备选展开出 backend', () => {
     const chain = routeChain(R('kiro', 'sonnet', [{ group: 'codebuddy', model: 'm', effort: 'high' }]));
     expect(chain).toEqual([

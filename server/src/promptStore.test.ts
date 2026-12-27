@@ -8,7 +8,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { planHandoffMessage, type PendingPrompt, type ServerMsg, type SessionConfig } from '@cosyee/shared';
 import { Manager, STALE_PLAN_APPROVE_TEXT, formatStalePromptReply } from './claude/manager.js';
-import { PLAN_APPROVED_NOTE } from './claude/notices.js';
+import { PLAN_APPROVED_NOTE } from './engine/shared/planReply.js';
 import { PromptStore, toPendingPrompt } from './claude/promptStore.js';
 import { DotState } from './state.js';
 import { SessionStore } from './session/store.js';
@@ -244,6 +244,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       reply: { kind: 'approve' },
     });
 
+    await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
     // 回执 ok、配置切到 auto、磁盘 prompt 已删、推送空 prompts
     expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
       t: 'prompt.reply.result',
@@ -296,6 +297,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       reply: { kind: 'revise', feedback: '把第二步拆细一点' },
     });
 
+    await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
     expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
       t: 'prompt.reply.result',
       sessionId: SID1,
@@ -355,6 +357,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       },
     });
 
+    await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
     expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
       t: 'prompt.reply.result',
       sessionId: SID1,

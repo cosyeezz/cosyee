@@ -8,8 +8,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { TopologyService } from '../../egress/topology.js';
 import type { EngineAdapter } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
+import { Store } from '../runtime/store.js';
+import { seedLegacyQueue } from '../testing/legacyQueue.js';
 import { RuntimePlacement } from '../runtime/placement.js';
-import { crashFixture, SID, until, type Host } from './crashFixture.js';
+import { CONFIG, crashFixture, SID, until, untilTurn, type Host } from './crashFixture.js';
 
 // 仅用于“打开 Cosyee 不启动虚拟机”目标用例，绝不碰本机真实发行版。
 const fakeBootVm = vi.hoisted(() => ({ current: undefined as unknown }));
@@ -26,9 +28,16 @@ const SID_VM = '33333333-3333-4333-8333-333333333333';
 const SID_BAD = '44444444-4444-4444-8444-444444444444';
 const M = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;
 
+const samples = 200;
+function latency(label: string, times: number[]) {
+  expect(times).toHaveLength(samples);
+  expect(times.every(Number.isFinite)).toBe(true);
+  times.sort((a, b) => a - b);
+  console.log(`${label} n=${samples} ms p50=${times[99]!.toFixed(3)} p95=${times[189]!.toFixed(3)}`);
+}
+
 const settled = (h: Host, sessionId = SID_HOST) => until(
-  () => !h.dual.queue.outstanding(sessionId)
-    && !h.store.hasStaged(sessionId)
+  () => !h.dual.local.mailbox.hasOutstanding(sessionId)
     && h.manager['runners'].get(sessionId)?.status === 'idle',
   `会话 ${sessionId} 没有回到空闲`,
 );
@@ -45,13 +54,21 @@ function mixedFixture() {
 
 function attachClient(h: Host, sessionId: string) {
   const messages: ServerMsg[] = [];
-  const send = vi.fn((msg: ServerMsg) => { messages.push(msg); });
+  const snapshots = new Map<string, number>();
+  const send = vi.fn((msg: ServerMsg) => {
+    if (msg.t === 'queue') for (const q of msg.items) if (!snapshots.has(q.id)) snapshots.set(q.id, performance.now());
+    messages.push(msg);
+  });
   const client = { send };
   h.manager.addClient(client);
   return {
     client,
     send,
     messages,
+    snapshots,
+    sendLater: (text: string, id: string) => h.manager.handle(client as never, {
+      t: 'send', sessionId, isNew: false, cwd: h.cwd, config: CONFIG, text, id, mode: 'later',
+    }),
     subscribe: () => h.manager['subscribe'](client as never, sessionId),
     cancel: (msgId: string) => h.manager['queueCancel'](client as never, sessionId, msgId),
     detach: () => h.manager.removeClient(client),
@@ -74,6 +91,280 @@ afterEach(async ctx => {
   while (tempDirs.length) {
     const dir = tempDirs.pop()!;
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe('生产装配：旧队列与热会话', () => {
+  it.each(['pending', 'held'] as const)('旧文件 %s：跳过 started，只有纯重启暂扣自动恢复', async state => {
+    const f = activeFixture = crashFixture('claude');
+    const h = f.boot();
+    h.send('首轮', M(1), true);
+    await untilTurn(h, 'idle', M(1), '首轮没有结束');
+    seedLegacyQueue(h.dots.stateDir, SID, [
+      { id: M(1), text: '首轮', createdAt: 1, state: 'started', mode: 'later' },
+      { id: M(2), text: '旧消息', createdAt: 2, state, mode: 'later', ...(state === 'held' && { heldReason: 'restart' as const }) },
+    ]);
+    const snapshot = f.crash();
+    await h.close();
+    const next = f.boot(snapshot, { manualMailbox: true });
+    const schedule = vi.spyOn(next.manager as never, 'deferResume');
+    await next.mainMailbox.start();
+    expect(next.dual.local.mailbox.queue(SID).map(q => q.id)).toEqual([M(2)]);
+    expect(schedule.mock.calls.map(([id]) => id)).toEqual(state === 'held' ? [SID] : []);
+    if (state === 'held') await untilTurn(next, 'idle', M(2), '重启暂扣未恢复');
+    else expect(f.received()).toEqual(['首轮']);
+    next.send('新消息', M(3));
+    await untilTurn(next, 'idle', M(3), '新消息未结束');
+    expect(f.received()).toEqual(['首轮', '旧消息', '新消息']);
+  });
+
+  it('旧文件混合 pending 和 restart：启动不拆队抢发，显式恢复按文件顺序送达一次', async () => {
+    const f = activeFixture = crashFixture('claude');
+    const h = f.boot();
+    h.send('首轮', M(1), true);
+    await untilTurn(h, 'idle', M(1), '首轮没有结束');
+    seedLegacyQueue(h.dots.stateDir, SID, [
+      { id: M(2), text: '前', createdAt: 2, state: 'pending', mode: 'later' },
+      { id: M(3), text: '后', createdAt: 3, state: 'held', heldReason: 'restart', mode: 'later' },
+    ]);
+    const snapshot = f.crash();
+    await h.close();
+    const next = f.boot(snapshot);
+    await next.mainMailbox.start();
+    expect(next.manager['pendingResume'].has(SID)).toBe(false);
+    expect(f.received()).toEqual(['首轮']);
+    next.dual.local.mailbox.continueSession(SID);
+    await untilTurn(next, 'idle', M(3), '混合队列没有恢复');
+    next.dual.local.mailbox.continueSession(SID);
+    expect(f.received()).toEqual(['首轮', '前', '后']);
+  });
+
+  it('忙时按编号推送快照，撤回归还原文，立即发送打断当前轮', async () => {
+    const f = activeFixture = crashFixture('claude');
+    const h = f.boot();
+    const client = attachClient(h, SID);
+    h.send('首轮 HOLD', M(1), true);
+    await untilTurn(h, 'running', M(1), '首轮未开始');
+    await client.subscribe();
+    const times: number[] = [];
+    const accepted: number[] = [];
+    for (let i = 2; i <= samples + 1; i++) {
+      const start = performance.now();
+      const id = M(i);
+      client.sendLater(`撤回${i}`, id);
+      accepted.push(performance.now() - start);
+      expect(h.dual.local.mailbox.queue(SID).map(x => x.id)).toEqual([id]);
+      await until(() => client.snapshots.has(id));
+      times.push(client.snapshots.get(id)! - start);
+      await client.cancel(id);
+      expect(client.messages).toContainEqual({ t: 'queue.cancelled', sessionId: SID, id, ok: true, text: `撤回${i}` });
+    }
+    latency('热会话受理返回', accepted);
+    latency('热会话受理快照', times);
+    const urgent = M(samples + 2);
+    h.send('立即执行', urgent);
+    await until(() => h.dual.local.mailbox.queue(SID).some(q => q.id === urgent));
+    await h.manager['queueSendNow'](client.client as never, SID, urgent);
+    await untilTurn(h, 'idle', urgent, '立即发送未完成');
+    expect(f.received()).toEqual(['首轮 HOLD', '立即执行']);
+    expect(f.interrupts()).toBe(1);
+    client.detach();
+  }, 60_000);
+
+  it('本机热会话按消息编号核对命令行接收时间', async () => {
+    const f = activeFixture = crashFixture('claude');
+    const h = f.boot();
+    h.send('预热', M(1), true);
+    await untilTurn(h, 'idle', M(1), '预热未完成');
+    const client = attachClient(h, SID);
+    const times: number[] = [];
+    for (let i = 2; i <= samples + 1; i++) {
+      const start = performance.timeOrigin + performance.now();
+      client.sendLater(`热会话${i}`, M(i));
+      await untilTurn(h, 'idle', M(i), '热会话未完成');
+      const row = f.inputs().find(r => r.uuid === M(i));
+      expect(row?.user).toBe(`热会话${i}`);
+      times.push(row!.receivedAt! - start);
+    }
+    client.detach();
+    expect(f.starts()).toHaveLength(1);
+    latency('热会话命令行', times);
+  }, 60_000);
+});
+
+describe('生产装配：升级前后恢复资格', () => {
+  const oldSend = (h: Host) => ({ cwd: h.cwd, engine: 'claude', accountId: 'a', isNew: false,
+    args: ['旧意图', CONFIG, M(2), 'later'] });
+
+  async function seed() {
+    const f = activeFixture = crashFixture();
+    const h = f.boot();
+    h.send('首轮', M(1), true);
+    await untilTurn(h, 'idle', M(1), '首轮未完成');
+    return { f, h };
+  }
+
+  it('只订阅残留队列：完整快照可撤回，不启动命令行', async () => {
+    const { f, h } = await seed();
+    seedLegacyQueue(h.dots.stateDir, SID, [
+      { id: M(2), text: '前\n原文', createdAt: 2, state: 'pending', mode: 'next' },
+      { id: M(3), text: '后', createdAt: 3, state: 'held', heldReason: 'restart', mode: 'later' },
+    ]);
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const next = f.boot(copy);
+    await next.mainMailbox.start();
+    const client = attachClient(next, SID);
+    await client.subscribe();
+    const snapshots = () => client.messages.filter(m => m.t === 'queue').at(-1)?.items;
+    expect(snapshots()).toMatchObject([{ id: M(2), text: '前\n原文', mode: 'next' },
+      { id: M(3), text: '后', mode: 'later', held: 'restart' }]);
+    await client.cancel(M(2));
+    expect(client.messages).toContainEqual({ t: 'queue.cancelled', sessionId: SID, id: M(2), ok: true, text: '前\n原文' });
+    expect(snapshots()?.map(q => q.id)).toEqual([M(3)]);
+    expect(next.manager['runners'].has(SID)).toBe(false);
+    expect(f.starts()).toEqual([]);
+    client.detach();
+  });
+
+  for (const state of ['pending', 'mixed', 'restart'] as const) {
+    it(`决策67 导入 ${state} 后连续两次重启不改变资格`, async () => {
+      const { f, h } = await seed();
+      seedLegacyQueue(h.dots.stateDir, SID, [
+        { id: M(2), text: '前', createdAt: 2, mode: 'later', ...(state === 'restart'
+          ? { state: 'held' as const, heldReason: 'restart' as const } : { state: 'pending' as const }) },
+        { id: M(3), text: '后', createdAt: 3, mode: 'later', ...(state !== 'pending'
+          ? { state: 'held' as const, heldReason: 'restart' as const } : { state: 'pending' as const }) },
+      ]);
+      let copy = f.crash();
+      await h.close();
+      f.clear();
+      for (let generation = 0; generation < 3; generation++) {
+        const next = f.boot(copy);
+        await next.mainMailbox.start();
+        if (state === 'restart' && !generation) await untilTurn(next, 'idle', M(3), '纯重启暂扣应续发');
+        const file = path.join(next.home, 'state', 'queues', `${SID}.json`);
+        expect(fs.existsSync(file + '.imported')).toBe(true);
+        expect(fs.existsSync(file)).toBe(false);
+        expect(next.store.pending(SID, true).map(q => q.messageId)).toEqual(state === 'restart' ? [] : [M(2), M(3)]);
+        expect(f.received()).toEqual(state === 'restart' ? ['前', '后'] : []);
+        if (state !== 'restart') {
+          expect(next.manager['pendingResume'].has(SID)).toBe(false);
+          expect(next.dual.local.mailbox.queue(SID)[0]?.held).toBeUndefined();
+        }
+        if (generation === 2) {
+          next.send('新消息', M(4));
+          await untilTurn(next, 'idle', M(4), '新消息未完成');
+          expect(f.received()).toEqual(['前', '后', '新消息']);
+        } else copy = f.crash();
+        await next.close();
+      }
+    });
+  }
+
+  it('首条受理时无 sessions 行，重启按旧 send 的目录、引擎与账号只发一次', async () => {
+    const f = activeFixture = crashFixture();
+    const h = f.boot();
+    h.bindAccount(SID, 'a');
+    h.store.intent(SID, 'send', 'waiting', { ...oldSend(h), isNew: true, args: ['首条', CONFIG, M(1), 'later'] }, M(1));
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const next = f.boot(copy);
+    next.manager['cwdOf'].delete(SID);
+    expect(next.store.get(SID)).toBeFalsy();
+    expect(next.store.pending(SID)).toEqual([]);
+    expect(next.store.intents('send', SID)).toMatchObject([{ id: M(1), data: {
+      cwd: h.cwd, engine: 'claude', accountId: 'a', isNew: true,
+    } }]);
+    next.recover();
+    await untilTurn(next, 'idle', M(1), '首条未恢复');
+    expect(next.store.get(SID)).toMatchObject({ cwd: h.cwd, account: { type: 'claude', accountId: 'a' } });
+    expect(next.store.intents('send', SID)).toEqual([]);
+    expect(f.starts()).toMatchObject([{ account: 'claude', resume: false }]);
+    expect(f.received()).toEqual(['首条']);
+  });
+
+  it('决策66 首条仅信箱受理，无 sessions 和旧 send 时也能恢复原绑定', async () => {
+    const f = activeFixture = crashFixture();
+    const h = f.boot();
+    h.send('新会话首条', M(1), true);
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const next = f.boot(copy);
+    next.manager['cwdOf'].delete(SID);
+    expect(next.store.get(SID)).toBeFalsy();
+    expect(next.store.pending(SID).map(q => q.messageId)).toEqual([M(1)]);
+    expect(next.store.intents('send', SID)).toEqual([]);
+    next.recover();
+    await untilTurn(next, 'idle', M(1), '首条丢失');
+    expect(next.store.get(SID)).toMatchObject({ cwd: h.cwd, account: { type: 'claude', accountId: 'a' } });
+    expect(f.starts()).toMatchObject([{ resume: false }]);
+    expect(f.received()).toEqual(['新会话首条']);
+  });
+
+  it('旧意图已由 inputs 接管：同号再受理被拒，重启只投原件', async () => {
+    const { f, h } = await seed();
+    h.store.intent(SID, 'send', 'waiting', oldSend(h), M(2));
+    h.store.enqueue(SID, { messageId: M(2), mode: 'queue', at: 2, content: [{ type: 'text', text: '原件' }] });
+    expect(await h.dual.local.mailbox.accept({ sessionId: SID, messageId: M(2), text: '旧意图', mode: 'later' })).toMatchObject({ duplicate: true });
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const next = f.boot(copy);
+    expect(next.store.intents('send', SID)).toEqual([]);
+    next.recover();
+    await untilTurn(next, 'idle', M(2), '原件未送达');
+    expect(f.received()).toEqual(['原件']);
+  });
+
+  for (const state of ['未受理', '同号已受理', '账号已变', '目录已变'] as const) {
+    const changed = state === '账号已变' || state === '目录已变';
+    async function restart() {
+      const { f, h } = await seed();
+      const data = oldSend(h);
+      if (state === '账号已变') data.accountId = 'b';
+      if (state === '目录已变') data.cwd = f.root;
+      if (state === '同号已受理') h.store.enqueue(SID, {
+        messageId: M(2), mode: 'queue', at: 2, content: [{ type: 'text', text: '原件' }],
+      });
+      // 构造升级前两份同号记录共存的数据库。
+      h.store.intent(SID, 'send', 'waiting', data, M(2));
+      const copy = f.crash();
+      await h.close();
+      f.clear();
+      const next = f.boot(copy);
+      await next.mainMailbox.start();
+      return { f, next };
+    }
+    if (changed) it(`旧意图${state}：不投给当前绑定，以绑定暂扣保留原文`, async () => {
+      const { f, next } = await restart();
+      expect(next.dual.local.mailbox.queue(SID)).toMatchObject([{ id: M(2), text: '旧意图', held: 'binding' }]);
+      expect(next.store.intents('send', SID)).toEqual([]);
+      expect(next.store.pending(SID, true).map(item => item.messageId)).toEqual([M(2)]);
+      expect(f.received()).toEqual([]);
+      expect(f.starts()).toEqual([]);
+    });
+    it(`决策66 ${state}的旧 send 转受理一次，绑定不符暂扣`, async () => {
+      const { f, next } = await restart();
+      expect(next.store.intents('send', SID)).toEqual([]);
+      expect(next.store.pending(SID, true).map(q => q.messageId)).toEqual([M(2)]);
+      if (changed) {
+        expect(next.store.pending(SID)[0]?.heldReason).toBeTruthy();
+        expect(f.starts()).toEqual([]);
+        expect(next.dual.local.mailbox.queue(SID)).toMatchObject([{ id: M(2), text: '旧意图' }]);
+        const client = attachClient(next, SID);
+        await client.cancel(M(2));
+        expect(client.messages).toContainEqual({ t: 'queue.cancelled', sessionId: SID, id: M(2), ok: true, text: '旧意图' });
+        client.detach();
+      } else {
+        await untilTurn(next, 'idle', M(2), '未恢复旧意图');
+        expect(f.received()).toEqual([state === '未受理' ? '旧意图' : '原件']);
+        expect(f.inputs().filter(row => row.uuid === M(2))).toHaveLength(1);
+      }
+    });
   }
 });
 
@@ -110,7 +401,7 @@ describe('生产装配：混合位置与等待虚拟机', () => {
     const gate = f.vm.block();
     const concurrentEnsure = f.vm.vm.ensure();
     h.sendTo(SID_VM, '虚拟机一', M(2), true);
-    await until(() => gate.waiting && f.vm.openCount === 1);
+    await until(() => gate.waiting && h.dual.local.mailbox.queue(SID_VM).some(q => q.held === 'env'));
     expect(f.vm.startCount).toBe(1);
     expect(f.received()).toEqual(['本机一']);
 
@@ -121,6 +412,7 @@ describe('生产装配：混合位置与等待虚拟机', () => {
     // 已运行时再次 ensure 不重复计入启动次数
     await f.vm.vm.ensure();
     expect(f.vm.startCount).toBe(1);
+    expect(f.vm.openCount).toBe(1);
     expect(f.vmSpawns()).toBe(1);
     expect(f.received()).toEqual(['本机一', '虚拟机一']);
     expect(f.starts().map(s => s.account)).toEqual(['claude', 'claude-vm-vm-a']);
@@ -153,7 +445,7 @@ describe('生产装配：混合位置与等待虚拟机', () => {
     await settled(h, SID_VM);
     expect(f.vm.startCount).toBe(2);
     expect(f.vmSpawns()).toBe(1);
-    expect(f.received()).toEqual(['重试启动成功']);
+    expect(f.received()).toEqual(['首次启动失败', '重试启动成功']);
     expect(f.starts().map(s => s.account)).toEqual(['claude-vm-vm-a']);
   });
 
@@ -168,7 +460,7 @@ describe('生产装配：混合位置与等待虚拟机', () => {
     h.sendTo(SID_HOST, '本机 HOLD', M(1), true);
     await until(() => f.received().includes('本机 HOLD') && h.manager['runners'].get(SID_HOST)?.status === 'running');
     h.sendTo(SID_HOST, '本机后续', M(2));
-    await until(() => h.dual.queue.pending(SID_HOST).some(q => q.id === M(2)));
+    await until(() => h.dual.local.mailbox.queue(SID_HOST).some(q => q.id === M(2)));
 
     // 虚拟机账号并发完成一轮，队列与占用互不干扰
     h.sendTo(SID_VM, '虚拟机独立', M(3), true);
@@ -178,8 +470,8 @@ describe('生产装配：混合位置与等待虚拟机', () => {
     const gate = h.dual.local.registry.gate;
     expect(gate.holders({ machine: 'local', type: 'claude', accountId: 'host-a' }).some(x => x.sessionId === SID_HOST)).toBe(true);
     expect(gate.holders({ machine: 'local', type: 'claude', accountId: 'vm-a' }).some(x => x.sessionId === SID_HOST)).toBe(false);
-    expect(h.dual.queue.pending(SID_VM)).toEqual([]);
-    expect(h.dual.queue.pending(SID_HOST).map(q => q.id)).toEqual([M(2)]);
+    expect(h.dual.local.mailbox.queue(SID_VM)).toEqual([]);
+    expect(h.dual.local.mailbox.queue(SID_HOST).map(q => q.id)).toEqual([M(2)]);
 
     // 给本机账号写入停止记录，不影响虚拟机账号
     h.stops.set(SID_HOST, {
@@ -296,7 +588,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await settled(h);
 
     // 受理暂存第 2 条后立刻断电（尚未发给驱动）
-    const copy = f.crashAt(h.store, 'stage', { nth: 2 });
+    const copy = f.crashAt(h.dual.local.mailbox, 'accept', { nth: 2 });
     h.send('序一', M(2));
     h.send('序二', M(3));
     const home = await copy;
@@ -327,7 +619,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await settled(h);
 
     // 预留投递回执后、驱动尚未落盘开轮前断电
-    const copy = f.crashAt(h.store.receipts, 'reserve');
+    const copy = new Promise<string>(resolve => f.atCommit(h.store, SID, M(2), 'reserved', () => resolve(f.crash())));
     h.send('开轮前一', M(2));
     h.send('开轮前二', M(3));
     const home = await copy;
@@ -335,7 +627,10 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     f.clear();
 
     const next = f.boot(home);
-    next.recover();
+    expect(next.store.receipts.blocked(SID).map(r => r.item.messageId)).toEqual([M(2)]);
+    expect(next.store.hasAnyInflight(SID)).toBe(false);
+    await next.mainMailbox.start();
+    // 历史可证尚未开轮，恢复流程自动重发，无需人工选择。
     await until(() => f.received().length === 2);
     await settled(next);
     const delivered = next.raw().filter(t => t.user !== undefined);
@@ -355,11 +650,19 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await settled(h);
 
     // 开轮后（store.inflight 非空）挂两条后续消息，然后断电
+    const committed = new Promise<string>(resolve => f.atCommit(h.store, SID, M(2), 'started', () => resolve(f.crash())));
     h.send('开轮后 HOLD', M(2));
+    const saved = new Store(f.databaseOf(await committed));
+    try {
+      expect(saved.hasAnyInflight(SID)).toBe(true);
+      expect(saved.receipts.hasPending(SID)).toBe(false);
+      expect(saved.pending(SID)).toEqual([]);
+      expect(saved.turnInput(SID, [...saved.inflight()][0]!.turnId)).toEqual([{ id: M(2), text: '开轮后 HOLD' }]);
+    } finally { saved.close(); }
     await until(() => [...h.store.inflight()].some(x => x.sessionId === SID_HOST) && f.received().length === 2);
     h.send('开轮后续一', M(3));
     h.send('开轮后续二', M(4));
-    await until(() => h.dual.queue.pending(SID_HOST).map(q => q.id).join(',') === `${M(3)},${M(4)}`);
+    await until(() => h.dual.local.mailbox.queue(SID_HOST).map(q => q.id).join(',') === `${M(3)},${M(4)}`);
     const home = f.crash();
     await h.close();
     f.clear();
@@ -422,14 +725,17 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
 
     h.send('恢复中 HOLD', M(2));
     await until(() => [...h.store.inflight()].some(x => x.sessionId === SID_HOST) && f.received().length === 2);
-    h.queues.upsert(SID_HOST, { id: M(3), text: '暂扣消息', createdAt: Date.now(), state: 'held', heldReason: 'restart', mode: 'later' });
+    // 首个恢复名额立即执行，用第二个独立会话覆盖尚未触发的错峰定时器。
+    h.bindAccount(SID_BAD, 'a');
+    h.sessionStore.setConfig(SID_BAD, CONFIG);
+    h.sendTo(SID_BAD, '错峰消息', M(3), true);
     const home = f.crash();
     await h.close();
     f.clear();
 
     const next = f.boot(home);
     const gate = next.dual.local.registry.gate;
-    next.recover();
+    await next.mainMailbox.start();
     expect(next.manager['pendingResume'].size).toBeGreaterThan(0);
     // 定时器尚未触发时立刻关闭
     await next.close();
@@ -451,7 +757,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await settled(h);
 
     // 受理暂存一条 HOLD 消息后断电，使重启恢复时真正拉起进程并停在运行中一轮
-    const copy = f.crashAt(h.store, 'stage');
+    const copy = f.crashAt(h.dual.local.mailbox, 'accept');
     h.send('恢复进程 HOLD', M(2));
     const home = await copy;
     await h.close();
@@ -478,8 +784,29 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
   });
 });
 
-describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () => {
-  it.fails('目标：等虚拟机期间消息在队列里看得见且撤得回', async () => {
+describe('虚拟机准备、撤回与关闭', () => {
+  it('准备中断点：等待虚拟机时副本已持久受理，尚无预留和开轮', async () => {
+    const f = activeFixture = mixedFixture();
+    const h = f.boot();
+    h.bindAccount(SID_VM, 'vm-a');
+    const gate = f.vm.block();
+    try {
+      h.sendTo(SID_VM, '准备中', M(10), true);
+      await until(() => gate.waiting);
+      const saved = new Store(f.databaseOf(f.crash()));
+      try {
+        expect(saved.pending(SID_VM, true).map(i => i.messageId)).toEqual([M(10)]);
+        expect(saved.receipts.hasPending(SID_VM)).toBe(false);
+        expect(saved.hasAnyInflight(SID_VM)).toBe(false);
+        expect(f.starts()).toEqual([]);
+      } finally { saved.close(); }
+    } finally { gate.resolve(); }
+    await until(() => f.received().includes('准备中'));
+    await settled(h, SID_VM);
+    expect(f.received()).toEqual(['准备中']);
+  });
+
+  it('决策49 等虚拟机期间消息在队列里看得见且撤得回', async () => {
     const f = activeFixture = mixedFixture();
     const h = f.boot();
     h.bindAccount(SID_VM, 'vm-a');
@@ -493,9 +820,9 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     try {
       // 期望：等虚拟机期间，持久队列和推送给前端的 queue 快照里都能看到这条消息
       const queueEvents = client.messages.filter(m => m.t === 'queue');
-      const visibleInPush = queueEvents.some(m => m.items.some(item => item.id === msgId));
-      const visibleInStore = h.queues.read(SID_VM).some(item => item.id === msgId);
-      expect(visibleInPush || visibleInStore).toBe(true);
+      const visibleInPush = queueEvents.some(m => m.items.some(item => item.id === msgId && item.held === 'env'));
+      expect(visibleInPush).toBe(true);
+      expect(h.store.pending(SID_VM).map(item => item.messageId)).toEqual([msgId]);
 
       // 期望：能撤回并拿到原文，且虚拟机就绪后不会再发给命令行
       await client.cancel(msgId);
@@ -509,7 +836,7 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     expect(f.received()).not.toContain('等虚拟机撤回测试');
   });
 
-  it.fails('目标：等虚拟机期间崩溃重启消息不丢，就绪后只发一次', async () => {
+  it('决策49、66 等虚拟机期间崩溃重启消息不丢，就绪后只发一次', async () => {
     const f = activeFixture = mixedFixture();
     const h = f.boot();
     h.bindAccount(SID_VM, 'vm-a');
@@ -518,9 +845,8 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     const msgId = h.sendTo(SID_VM, '等虚拟机重启不丢', M(11), true);
     await until(() => gate.waiting);
 
-    // 等待虚拟机期间断电：队列里应当已经落盘（重启可恢复）
-    const persisted = h.queues.read(SID_VM).some(item => item.id === msgId)
-      || h.dual.queue.pending(SID_VM).some(item => item.id === msgId);
+    // gate.waiting 是准备中断点：ensure 已进入，尚未获准启动驱动。
+    const persisted = h.dual.local.mailbox.queue(SID_VM).some(item => item.id === msgId);
     const home = f.crash();
     gate.reject(new Error('断电前结束等待'));
     await h.close();
@@ -530,6 +856,7 @@ describe('目标行为（尚未实现，后续块实现后去掉 .fails）', () 
     const next = f.boot(home);
     next.recover();
     await until(() => f.received().includes('等虚拟机重启不丢'));
+    expect(next.sessionStore.boundClaudeAccount(SID_VM)).toBe('vm-a');
     await settled(next, SID_VM);
     expect(f.received()).toEqual(['等虚拟机重启不丢']);
   });

@@ -8,11 +8,27 @@ import type { CodexAccounts } from '../../accounts/codex.js';
 import type { CodexAccountInfo } from '../adapters/codex/protocol.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import type { ToolResults } from '../../toolResults/index.js';
-import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall } from '../contract.js';
+import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall, VmHost } from '../contract.js';
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
-import type { RecordData, Store } from '../runtime/store.js';
+import type { MailboxDeps } from '../../session/mailbox.js';
+import type { LocalMainEngine, V2MainEngine } from './mainEngine.js';
+import type { Opening, RecordData, Store } from '../runtime/store.js';
 import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools } from './appTools.js';
+
+export type MainBinding = Omit<Opening, 'at'>;
+export type MainMailboxHost = Required<Pick<MailboxDeps,
+  'onQueueChange' | 'onQueueEmpty' | 'onDeliveryDeferred' | 'onDeliveryUnknown'>> & {
+  /** 走正常的业务登记路径，包含工具权限、账号租约和退出回调。 */
+  create(id: string, binding: MainBinding, config: SessionConfig | undefined): V2MainEngine;
+  matches(id: string, binding: MainBinding): boolean;
+};
+export interface MainMailboxOwners {
+  host(): MainMailboxHost;
+  owner(id: string): LocalMainEngine | undefined;
+  retiring(id: string): Promise<void>[];
+  signal: AbortSignal;
+}
 
 export interface LocalDualContext {
   engine: MainEngineId;
@@ -44,13 +60,15 @@ export interface LocalDualOptions {
   database?: string;
   gate?: AccountGate;
   piAdapter?: EngineAdapter;
-  agy?: Omit<AgyHostOptions, 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
-  codebuddy?: Omit<CodeBuddyHostOptions, 'machine' | 'legacy'>;
-  dsh?: Omit<DshHostOptions, 'machine' | 'legacy'>;
+  agy?: Omit<AgyHostOptions, 'locate' | 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
+  codebuddy?: Omit<CodeBuddyHostOptions, 'locate' | 'machine' | 'legacy'>;
+  dsh?: Omit<DshHostOptions, 'locate' | 'machine' | 'legacy'>;
   kirocli?: Omit<KiroHostOptions, 'legacy'>;
   piLaunch?(accountId: string): { command: string; args?: readonly string[]; dir: string; provider?: string } | undefined;
   codexGuest?: GuestInstall;
   claudeGuest?: GuestInstall;
+  /** 只订阅已有虚拟机，不获得启动权限。包含尚未建会话行的绑定。 */
+  mailboxVm?: { host: Pick<VmHost, 'status' | 'onState'>; usesVm(sessionId: string): boolean };
   routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'route' | 'sandbox'> & { gate: AccountGate };
   /** 引擎事件的旁路，用来记账。不影响事件交付 */
   onEvent?: RegistryOptions['onEvent'];
@@ -62,6 +80,7 @@ export interface LocalDualOptions {
 }
 export interface LocalDualRuntime {
   readonly registry: RuntimeRegistry;
+  readonly mailbox: import('../../session/mailbox.js').SessionMailbox;
   readonly store: Store;
   readonly vmLogin: {
     start(type: MainEngineId, accountId: string, signal: AbortSignal, args?: readonly string[]): Promise<DriverProcess>;

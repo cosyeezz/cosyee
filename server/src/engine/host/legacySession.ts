@@ -2,6 +2,7 @@ import { isDelegateBackendId, isDelegateEffort, type DelegateBackendId } from '@
 import type { Manager } from '../../claude/manager.js';
 import type { BackendResult } from '../../delegate/backend.js';
 import type { LegacySessionPort, LegacyTurnRequest, LegacyTurnResult } from '../../scheduler/legacySession.js';
+import { delegateEfforts } from '../../workspaces.js';
 import { assistantText, cancelMessage } from '../consumers/turn.js';
 import type { EngineSession } from '../contract.js';
 import type { Store } from '../runtime/store.js';
@@ -16,7 +17,7 @@ export interface LegacySessionDeps {
   store: Store;
   /** 只看已存在的会话句柄，不为取消而拉起会话 */
   peek(sessionId: string): EngineSession | undefined;
-  manager: Pick<Manager, 'deliverScheduledTurn' | 'scheduledTurnHeld' | 'cancelScheduledMessage' | 'onTurnEnd'>;
+  manager: Pick<Manager, 'deliverScheduledTurn' | 'cancelScheduledMessage' | 'onTurnEnd'>;
   backendFor(id: DelegateBackendId): Pick<GenericDelegateBackend, 'run' | 'isBusy'> | null | undefined;
   now?(): number;
   pollMs?: number;
@@ -67,15 +68,15 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     return { id, receipt: store.receipts.stateOf(s, id) };
   }
 
-  function probe(s: string, runId: string, claude: boolean): Probe {
+  function probe(s: string, runId: string): Probe {
     const { id, receipt } = resolveId(s, runId);
     const turn = store.turnOfMessage(s, id);
     if (turn?.outcome) return { kind: 'ended', turn, id };
     if (turn) return { kind: 'running' };
     if (receipt?.state === 'withdrawn' || receipt?.state === 'discarded') return { kind: 'cancelled' };
     if (receipt?.state === 'reserved') return { kind: 'reserved' };
-    if (store.seen(s, id)) return store.pending(s).some(item => item.messageId === id) ? { kind: 'queued' } : { kind: 'seen' };
-    if (claude && (store.intents('send', s).some(row => row.id === id) || manager.scheduledTurnHeld(s, id))) return { kind: 'queued' };
+    if (store.inputState(s, id).item) return { kind: 'queued' };
+    if (store.seen(s, id)) return { kind: 'seen' };
     return { kind: 'absent' };
   }
 
@@ -101,7 +102,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
 
   async function runClaude(r: LegacyTurnRequest): Promise<LegacyTurnResult> {
     const s = r.sessionId;
-    let first = probe(s, r.runId, true);
+    let first = probe(s, r.runId);
     let accountId: string | undefined;
     let release: (() => void) | undefined;
     if (first.kind === 'ended') return ended(first, s, false);
@@ -114,7 +115,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
         sent = await manager.deliverScheduledTurn({ sessionId: s, runId: r.runId, text: r.prompt, accountId: r.accountId, signal: r.signal });
       } catch (error) {
         // 报错时可能已经落库，标记留着。
-        if (probe(s, r.runId, true).kind === 'absent' && !manager.scheduledTurnHeld(s, r.runId)) store.finishIntent(s, MARK, r.runId);
+        if (probe(s, r.runId).kind === 'absent') store.finishIntent(s, MARK, r.runId);
         throw error;
       }
       if (sent.state === 'unavailable') {
@@ -142,7 +143,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
       cancelling ??= withdraw().catch(() => false);
     };
     try {
-      if (release) first = probe(s, r.runId, true);
+      if (release) first = probe(s, r.runId);
       r.onAccepted(accountId);
       let wake: (() => void) | undefined;
       off = manager.onTurnEnd(s, () => wake?.());
@@ -154,7 +155,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
         if (cancelling) {
           // 终态可能已落库但通知尚未到达，不让撤回阻塞已结束的回合。
           let current: Probe | undefined;
-          try { current = probe(s, r.runId, true); } catch { /* 撤回后再查 */ }
+          try { current = probe(s, r.runId); } catch { /* 撤回后再查 */ }
           if (current?.kind === 'ended') return ended(current, s, true, accountId);
           // 只限制占用的等待时间，不中断撤回；迟到的拒绝已由 cancel 接住。
           let timer: ReturnType<typeof setTimeout> | undefined;
@@ -163,7 +164,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
           });
           const withdrawn = await Promise.race([cancelling, timeout]).finally(() => clearTimeout(timer));
           try {
-            const final = probe(s, r.runId, true);
+            const final = probe(s, r.runId);
             if (final.kind === 'ended') return ended(final, s, true, accountId);
             if (final.kind === 'cancelled' || withdrawn === true) return { state: 'cancelled' };
             if (withdrawn === 'timeout') return { state: 'unknown', reason: '撤回未在时限内完成' };
@@ -172,7 +173,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
           }
           return { state: 'unknown', reason: '消息撤回失败，未确认最终状态' };
         }
-        const p = probe(s, r.runId, true);
+        const p = probe(s, r.runId);
         if (p.kind === 'ended') return ended(p, s, false, accountId);
         if (p.kind === 'cancelled') return { state: 'cancelled' };
         if (p.kind !== last) { since = now(); last = p.kind; }
@@ -204,11 +205,12 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     const backend = deps.backendFor(engine);
     if (!backend) return { state: 'unavailable', cause: 'not-found', reason: '委派后端不可用' };
     // 委派回合不跨重启续跑：查到投过就只认已结束的回合。
-    const before = probe(s, r.runId, false);
+    const before = probe(s, r.runId);
     if (before.kind === 'ended') return ended(before, s, false);
     if (before.kind !== 'absent') return { state: 'unknown', reason: '上次运行的回合没有结束记录' };
     if (marked(s, r.runId)) return { state: 'unknown', reason: '上次运行的消息记录已不在会话里' };
-    const effort = isDelegateEffort(r.effort) ? r.effort : engine === 'codex' ? null : 'none';
+    const effort = !delegateEfforts(engine, 'task').length ? null
+      : isDelegateEffort(r.effort) ? r.effort : engine === 'codex' ? null : 'none';
     const resume = { model: r.model || null, effort } as const;
     let accepted = false;
     for (;;) {
@@ -228,7 +230,7 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
       } catch (error) {
         if (r.signal.aborted) return { state: 'cancelled' };
         const message = error instanceof Error ? error.message : String(error);
-        const after = probe(s, r.runId, false);
+        const after = probe(s, r.runId);
         if (after.kind === 'ended') return ended(after, s, false);
         if (after.kind !== 'absent') return { state: 'failed', reason: message.slice(0, 500) };
         // 引擎库里没有这条消息：确定没有投递。

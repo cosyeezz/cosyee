@@ -660,6 +660,24 @@ describe('跨机 session.msg', () => {
     db.close();
   });
 
+  it('不同信封重放同一消息和失败回执：来源唯一，通知沿用原受理编号', async () => {
+    const { mailbox, db, manager } = setup({ peers: new Map([['mac-b', peer('mac-b')]]) });
+    const msgId = '22222222-0000-4000-8000-000000000008';
+    for (const type of ['session.msg', 'session.msg.failed'] as const) {
+      for (const suffix of ['1', '2']) mailbox.receive({
+        id: type + suffix, from: 'mac-b', type, taskId: msgId, turn: 1, createdAt: 1,
+        payload: { msgId, toSession: TO, fromSession: FROM, text: '正文', reason: '失败' },
+      });
+    }
+    await mailbox.drainDispatch();
+    expect(db.listLocalTurnMsgIdsBySession(TO)).toEqual([msgId]);
+    const ids = manager.delivered.filter(p => p.source === 'system').map(p => p.msgId);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).not.toBe(msgId);
+    expect(new Set(ids).size).toBe(1);
+    mailbox.stop(); db.close();
+  });
+
   it('来源机器收到 session.msg.failed → 给发送方会话插入失败通知', async () => {
     const { mailbox, db, manager } = setup({ peers: new Map([['mac-b', peer('mac-b')]]) });
     const id = '22222222-0000-4000-8000-000000000008';

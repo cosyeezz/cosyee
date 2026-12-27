@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import { testDriverStart } from '../testing/specFixture.js';
 import { accountReady } from '../runtime/ready.js';
 import { isTesting, testingAccount } from '../runtime/diagnostic.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
+import { accountVmIO } from './virtualPlacement.js';
 import { ACCOUNT_TEST_REPLY_MAX, createEngineRunnerFactory, runAccountTest } from './oneshotRunner.js';
 import { createKit } from './oneshotTestKit.js';
 
@@ -201,7 +203,7 @@ describe('runAccountTest 统一账号测试', () => {
     const baseHome = mkTempDir('cosyee-claude-sites-');
     fs.mkdirSync(path.join(baseHome, 'd-logged'), { recursive: true });
     fs.mkdirSync(path.join(baseHome, 'd-unlogged'), { recursive: true });
-    const sites = new AccountSites({
+    const sites = new AccountSites({ ...fileAccountSites(),
       machine: 'local',
       baseHome,
       accounts: {
@@ -230,6 +232,17 @@ describe('runAccountTest 统一账号测试', () => {
     await testingAccount({ type: 'claude', accountId: 'd-unlogged' }, async () => {
       await expect(sites.resolve('d-unlogged')).rejects.toThrow(/不可用|还没登录/);
     });
+  });
+
+  it.each(['pi', 'codebuddy'] as const)('%s 手测装配允许启动已停止的虚拟机', async type => {
+    const io = accountVmIO(undefined, () => { throw Error('不应探测'); });
+    const acquire = vi.fn(async () => { throw Error('模拟启动失败'); });
+    const signal = new AbortController().signal;
+    const namespaceOf = vi.fn(() => 'direct');
+    await io.manualTest({ namespaceOf, vmUse: { acquire }, factory: vi.fn() }, type,
+      { account: { id: 'guest001' }, signal }, () => ({ model: null }));
+    expect(namespaceOf).toHaveBeenCalledWith({ machine: 'local', type, accountId: 'guest001' });
+    expect(acquire).toHaveBeenCalledWith(expect.objectContaining({ kind: 'account-test' }), { start: true, signal });
   });
 
   it.each([true, false])('只有显式手测可启动虚拟机：startVm=%s', async manual => {

@@ -470,6 +470,43 @@ describe('HandoffDialog', () => {
     expect(sel('新会话用思考程度').value).toBe('low');
   });
 
+  describe.each(['agy', 'codex', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 交接模型', sourceEngine => {
+    const pref = {
+      organize: { account: 'a', model: 'removed' },
+      target: { account: 'b', model: 'removed' },
+    };
+    it('非空目录回落到可用的账号默认，显示与提交一致', async () => {
+      const p = mount({ sourceEngine, pref });
+      expect(sel('整理用模型').value).toBe('m2');
+      expect(sel('新会话用模型').value).toBe('m3');
+      await click(btn('交给新会话'));
+      expect(p.onConfirm).toHaveBeenCalledWith({
+        organize: expect.objectContaining({ model: 'm2' }), target: expect.objectContaining({ model: 'm3' }),
+      });
+    });
+    it.each(['FIRST', 'gone'])('账号默认（%s）也不在目录时按精确 ID 取目录默认或首项，保留有效选择', async saved => {
+      const list = [{ value: 'first', displayName: 'First' }, { value: 'live', displayName: 'Live', isDefault: true }];
+      const p = mount({
+        sourceEngine, pref: { ...pref, target: { account: 'b', model: 'first' } },
+        models: { a: { list, map: null }, b: { list, map: null } },
+        memory: { a: { model: saved, effort: 'medium' } },
+      });
+      expect(sel('整理用模型').value).toBe('live');
+      expect(sel('新会话用模型').value).toBe('first');
+      await click(btn('交给新会话'));
+      expect(p.onConfirm).toHaveBeenCalledWith({
+        organize: expect.objectContaining({ model: 'live' }), target: expect.objectContaining({ model: 'first' }),
+      });
+    });
+    it('未加载时沿用已保存模型', async () => {
+      const p = mount({ sourceEngine, pref, models: {} });
+      await click(btn('交给新会话'));
+      expect(p.onConfirm).toHaveBeenCalledWith({
+        organize: expect.objectContaining(pref.organize), target: expect.objectContaining(pref.target),
+      });
+    });
+  });
+
   it('提交失败：错误显示在框内，保留选择并可重试', async () => {
     const onClose = vi.fn();
     const onConfirm = vi.fn().mockRejectedValueOnce(new Error('网络中断')).mockResolvedValueOnce(undefined);

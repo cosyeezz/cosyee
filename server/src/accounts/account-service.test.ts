@@ -1654,7 +1654,7 @@ async function mockAutoWork() {
   vi.spyOn(await import('../evolve/userAssets.js'), 'syncUserAssets').mockReturnValue({ copied: [], updated: [], pending: [], removed: [] });
   vi.spyOn(await import('../evolve/skill.js'), 'watchSkillAssets').mockReturnValue(() => {});
   vi.spyOn((await import('../evolve/service.js')).EvolveService.prototype, 'startUpstreamCheck').mockImplementation(() => {});
-  vi.spyOn(Manager.prototype, 'startRecovery').mockImplementation(() => {});
+  vi.spyOn(Manager.prototype, 'startRecovery').mockResolvedValue(undefined);
   vi.spyOn(Manager.prototype, 'recoverInterruptedDelegates').mockImplementation(() => {});
   vi.spyOn((await import('../pricing.js')).PricingService.prototype, 'start').mockImplementation(() => {});
   // 保留组件正式排程；scheduler.start 被隔离，测试只执行 agent-cli 预热。
@@ -1717,7 +1717,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     capturedLocalDual = createDual(opts);
     return capturedLocalDual;
   });
-  const { createCodeBuddyHost } = await import('../engine/adapters/codebuddy/host.js');
+  const { createCodeBuddyHost } = await import('../engine/host/assemble.js');
   const { accountCandidates } = await import('../delegate/routes.js');
   const gateway = await import('../codebuddy/gateway.js');
   const checkin = await import('../checkin/service.js');

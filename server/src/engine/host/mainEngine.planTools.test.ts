@@ -110,7 +110,7 @@ it.each(['pi', 'agy'] as const)('%s 计划新建及重启续聊拒绝原生和�
   const create = assemble.createLocalDualRuntime;
   const createHost = agyHost.createAgyHost;
   vi.spyOn(agyHost, 'createAgyHost').mockImplementation(o => Object.defineProperty(createHost(o), 'cli', { value: cli }));
-  vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation(o => {
+  vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation((o, main) => {
     const home = o.codexAccounts.accountFor('a')!.dir!;
     return create({ ...o, ...(engine === 'pi' ? {
       piLaunch: () => ({ ...cli, dir: home }),
@@ -132,7 +132,7 @@ it.each(['pi', 'agy'] as const)('%s 计划新建及重启续聊拒绝原生和�
         return { content: [{ type: 'text', text: '执行:' + name }] };
       };
       return tools;
-    } });
+    } }, main);
   });
   const answers = path.join(f.root, 'answers');
   const rows = () => fs.existsSync(answers) ? fs.readFileSync(answers, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];

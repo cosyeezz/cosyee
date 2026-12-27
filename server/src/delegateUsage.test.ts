@@ -8,7 +8,7 @@ import { DelegateJobs, type DelegateProgressNotice } from './delegate/jobs.js';
 import { delegateToolId } from './delegate/progress.js';
 import { DelegateRecorder } from './delegate/recordFixture.js';
 import { ClaudeUsageAdapter } from './delegate/usage/claudeUsage.js';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { filterHistory, type Json } from './transcript.js';

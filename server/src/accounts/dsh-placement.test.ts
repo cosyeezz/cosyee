@@ -79,6 +79,24 @@ it('停机时即使隔离目录有凭据也不播种登录观测，启动后才�
   expect(store.accountDb.get(key)?.observation?.login.status).toBe('loggedIn');
 });
 
+it.each(['成功', '失败'])('余额请求期间只换位置，迟到的%s不回写', async result => {
+  const { store, key } = fixture();
+  const db = store.accountDb;
+  db.write([{ op: 'patch', key: { family: 'dsh', id: 'local001' }, patch: { identityHash: hashDshApiKey('other') } }]);
+  const before = db.get(key)!;
+  const guest = vi.fn(async () => {
+    db.setPlace(key, 'host');
+    if (result === '失败') throw fault('INTERNAL', '断网');
+    return Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '8' }] });
+  });
+  const acc = new DshAccounts({ store, vmRunning: () => true, vmFetch: guest });
+  onTestFinished(() => acc.dispose());
+  const refreshed = await acc.refreshSnapshot(key.id, before.generation, new AbortController().signal);
+  expect(guest).toHaveBeenCalledOnce();
+  expect(db.get(key)).toEqual({ ...before, place: 'host' });
+  expect(refreshed).toBe(false);
+});
+
 it('余额请求期间换用目标位置已有账号，旧账号的结果不能写回', async () => {
   const { store, key } = fixture();
   const target = { family: 'dsh', id: 'local001' } as const;
@@ -179,7 +197,7 @@ it.each(['超时', '断网', '正文中断', '网页身份断网', '网页钱包
   expect(quota()).toMatchObject({ status: 'ok', fetchedAt: now });
 });
 
-it.each(['停机', '停机后立即开机', '主动取消'])('虚拟机探测途中%s：不写失败，下一次列表立即重试', async reason => {
+it.each(['停机', '停机后立即开机', '连接断开后立即开机', '主动取消'])('虚拟机探测途中%s：不写失败，下一次列表立即重试', async reason => {
   const { store, key } = fixture();
   let running = true;
   const controller = new AbortController();
@@ -187,9 +205,9 @@ it.each(['停机', '停机后立即开机', '主动取消'])('虚拟机探测途
   guest.mockImplementationOnce(async () => {
     if (reason === '主动取消') controller.abort();
     else running = false;
-    if (reason === '停机后立即开机') {
+    if (reason.endsWith('后立即开机')) {
       running = true;
-      throw fault('vm_not_running', '停机');
+      throw fault(reason.startsWith('连接') ? 'TRANSPORT_LOST' : 'vm_not_running', '停机');
     }
     throw fault('CANCELLED', '中断');
   });

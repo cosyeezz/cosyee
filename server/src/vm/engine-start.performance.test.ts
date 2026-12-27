@@ -196,7 +196,8 @@ if (process.env.COSYEE_START_COST === 'current') {
 
   describe('远端启动的完整参数检查', () => {
     it('并发传送 8/47 KiB，独立与共享 schema 完整到达，信号分离并在关闭前解除监听', async () => {
-      const sent = [payload(8), payload(47), payload(47, true)];
+      // 同一技能会话不能重复启动，三份用等长的不同编号。
+      const sent = [payload(8), payload(47), payload(47, true)].map((spec, i) => ({ ...spec, sessionId: 's000' + i }));
       const expected = structuredClone(sent), got: DriverStart[] = [];
       const f = await open(spec => got.push(spec));
       try {

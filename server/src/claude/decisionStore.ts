@@ -1,7 +1,7 @@
 // 会话纪要的旧接口：存取都交给 notes 模块，这里保留原有方法签名和旧归档的只读查看。
 import fs from 'node:fs';
 import type { Decision, DecisionArchiveVersion } from '@cosyee/shared';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { normalizeText, parseDecisionsMarkdown } from '../notes/markdown.js';
 import { NotesStore, type NotesStoreOptions } from '../notes/store.js';
 

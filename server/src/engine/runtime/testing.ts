@@ -9,6 +9,7 @@ import type {
 } from '../contract.js';
 import { registerTestEngineProfile } from '../spec.js';
 import { allowed, blockEditForReadOnly, mergePolicy } from './common.js';
+import { testMailbox } from '../testing/mailbox.js';
 import { RuntimeRegistry, type RegistryOptions } from './index.js';
 
 export interface HostTestOptions extends Partial<Omit<RegistryOptions, 'bindings'>> {
@@ -89,7 +90,8 @@ export function createHostTestRegistry(adapters: readonly EngineAdapter[], o: Ho
   for (const a of adapters) registerTestEngineProfile(a.type);
   let state: EgressInfo['state'] = 'ok';
   const listeners = new Set<(accounts: AccountRef[]) => void>();
-  const registry = new RuntimeRegistry({
+  const registry: RuntimeRegistry = new RuntimeRegistry({
+    createMailbox: testMailbox(() => registry),
     ...o, machine: o.machine ?? 'local', database: o.database ?? ':memory:',
     resources: o.resources ?? createTestResources(o),
     route: o.route ?? {

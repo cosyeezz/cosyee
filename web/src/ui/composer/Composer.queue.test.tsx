@@ -98,6 +98,23 @@ describe('Composer 发送模式', () => {
 });
 
 describe('Composer 队列列表', () => {
+  it.each([['env', '虚拟机环境准备中'], ['switch', '正在切换账号']] as const)('%s 显示原因，只允许撤回编辑', (held, label) => {
+    const cancel = vi.fn();
+    const { host } = mount({ queue: [{ id: 'q', text: '原文', at: 1, mode: 'later', held }], onQueueCancel: cancel });
+    expect(host.querySelector('.cz-queue__tag')?.textContent).toBe(label);
+    const buttons = host.querySelectorAll<HTMLButtonElement>('.cz-queue__btn');
+    expect([...buttons].map(b => b.textContent)).toEqual(['撤回编辑']);
+    act(() => buttons[0].click());
+    expect(cancel).toHaveBeenCalledWith('q');
+  });
+
+  it('不认识的暂扣原因按普通排队展示', () => {
+    const { host } = mount({ queue: [{ id: 'q', text: '原文', at: 1, mode: 'later', held: 'future' as never }] });
+    expect(host.querySelector('.cz-queue__tag')?.textContent).toBe('排队');
+    expect(host.querySelector('.cz-queue__item')?.classList.contains('is-held')).toBe(false);
+    expect(host.querySelectorAll('.cz-queue__btn')).toHaveLength(2);
+  });
+
   const queue = [
     { id: 'q1', text: '第一条\n第二行', mode: 'next' as const, at: 1 },
     { id: 'q2', text: '稍后再说', mode: 'later' as const, at: 2 },

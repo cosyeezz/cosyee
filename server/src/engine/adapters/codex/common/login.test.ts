@@ -4,8 +4,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createAgyAdapter } from '../../agy/index.js';
-import { createCodexAdapter } from '../index.js';
+import { createAgyAdapter, createCodexAdapter } from '../../../host/codexFamily.js';
 import type { LoginPlacement } from './host.js';
 
 function deferred<T>() {

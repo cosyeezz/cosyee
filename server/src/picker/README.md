@@ -11,7 +11,7 @@ const items = await pick({ mode: 'mixed', title: '选择文件或文件夹', sta
 | `index.ts` | `pick()`, `supportsMixed`, types; dispatches on `process.platform`, `kind` via `fs.stat`, dedupes. Optional extra `signal: AbortSignal` kills the helper and closes the dialog. |
 | `win.ts` + `win.ps1` | Windows: spawns `powershell.exe -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File win.ps1`. Parameters go in via env vars `PICK_MODE/PICK_TITLE/PICK_START_DIR`. The script prints one line of **pure-ASCII** JSON (`\uXXXX` escapes), so Chinese paths survive any console code page. |
 | `mac.ts` | macOS: `osascript -l JavaScript` + `NSOpenPanel` (files + directories + multiple). Tested on macOS 26.6, see [macOS](#macos). |
-| `try.ts` | Manual test: `npx -y tsx server/src/picker/try.ts mixed` (or `files` / `folders`, optional 2nd arg = start dir). |
+| `server/scripts/picker-try.ts` | Manual test: `npx -y tsx server/scripts/picker-try.ts mixed` (or `files` / `folders`, optional 2nd arg = start dir). |
 
 `win.ps1` must be shipped next to `win.js` when compiled (or set `COSYEE_PICKER_PS1`). Keep it ASCII-only
 (Windows PowerShell 5.1 reads BOM-less files as ANSI) and C# 5 compatible (5.1's CodeDom compiler).
@@ -108,7 +108,7 @@ Not covered by automation: dragging the panel (synthetic drags don't reach it) a
 ## Manual test steps (human)
 
 ```
-npx -y tsx server/src/picker/try.ts mixed
+npx -y tsx server/scripts/picker-try.ts mixed
 ```
 1. Browser/other window in front: the dialog must appear in front, title "Cosyee picker test (mixed)".
 2. Ctrl+click one folder and one file, click "Open" -> two items listed (`kind` folder + file).

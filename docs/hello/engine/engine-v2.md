@@ -9,7 +9,6 @@ paths:
   - server/src/engine/host/piPlacement.ts
   - server/src/engine/host/piLaunch.ts
   - server/src/engine/host/bindLocalDelegates.ts
-  - server/src/engine/host/applicationQueue.ts
   - server/src/engine/host/appTools.ts
   - server/src/engine/host/appToolsDelegate.ts
   - server/src/engine/host/appResources.ts
@@ -29,6 +28,9 @@ paths:
   - server/src/browser/vm/network.ts
   - server/src/browser/vm/entry.ts
   - server/src/accounts/isolated.ts
+  - server/scripts/picker-try.ts
+  - server/scripts/searchTiming.ts
+  - server/scripts/searchTiming.test.ts
   - server/src/vm/install.ts
   - engine-host/
   - server/src/engine/host/processPlacement.ts
@@ -42,6 +44,8 @@ paths:
 ---
 
 ## 概要
+
+- 服务外手工脚本在 `server/scripts/`：`picker-try.ts` 调原生选择框，`searchTiming.ts` 由调用方注入 runner 对比宿主与虚拟机的 Git、rg 耗时。`searchTiming.test.ts` 只用假 runner；三者不在服务端 tsconfig 覆盖范围。
 
 - WSL2 首次安装只在 `createVmHost().ensure()` 时触发。`assets.ts` 通过宿主全局代理调度器下载固定版本，校验后发布到 `<disk>/<sha256>/asset`；`image.ts` 用 Node 流式替换固定 Ubuntu 镜像里的 WSL 配置，不需要宿主 Python。重试先核对注册表位置和 engine-owner，不自动删除残留磁盘。旧发行版单独检查并补装 mihomo，不重装系统。独立与桌面包都带两个 worker、engine-host 客体文件和可用的 `secure-pipe.node`，打包缺少 `secure-pipe.node` 直接失败（`server/scripts/bundle.mjs`、`desktop/scripts/build.mjs`）。
 - `shared/src/engine/contract.ts` 与 `server/src/engine/contract.ts` 是 engine-v2 第一/二/三层契约；第 1 步只增可选字段和方法，不改既有调用形状。`REQUIRED_CAPS` 必须声明，暂不支持可用 `disabledReason` 标注并由接口测试跳过。
@@ -117,7 +121,7 @@ paths:
 - bindLocalDelegates 按账号代次更新各委派后端，注销后旧句柄失效。账号表只在收到 registry 的 `accounts` 事件时刷新，适配器必须传 `watchAccounts`，否则新加的账号要重启才能用于委派。Claude 由 `AccountService.onClaudeAccountsChanged` 触发，只在账号增删、登录状态和启停变化时通知；额度采样不触发，因为刷新会先把旧句柄标为失效。停止请求按原消息和轮次定位，只有撤回成功或观察到终态才能确认结果。DelegateJobs.list 仅在本代任务已停止时返回 stopEvidence，completed 表示停止信号未能阻止完成。未收到证据不能推定中断。原委派列表按 toolUseId 显示停止证据，任务只有宿主停止状态时显示宿主已停止等待。server.ts 在账号就绪后调用 bindLocalDelegates。通用后端按旧 Codex 首包 120 秒、无输出 10 分钟和 Pi 无活动 15 分钟计时；工具停滞放宽到 30 分钟，待答、审批和压缩期间暂停。
 
 - 无会话默认清单 `defaultInventory.ts` 只消费宿主已授权的工作空间、静态定义、有效限制和明确配置的默认账号，不使用活跃会话。工具按静态策略过滤，模型可见性未知；技能在扫描前限定为已授权项目与显式可信插件，不用会读取用户全局目录去重的 `scanSkills`，缺插件仍列项目项；Claude 项目 MCP 仍需对应账号批准。不得用此入口兜底失效会话。
-- 默认清单的宿主组装在 `host/defaultInventory.ts`，`consumers/routes.ts` 在取惰性 registry 之前分流，查看清单不会启动引擎。只接受无 `sessionId` 的 GET，带 `accountId`、缺少或重复 `cwd` 返回 400，不在工作空间列表返回 403，工作空间目录缺失返回 400，非本机或非四种主引擎返回 422。工作空间路径经过目录链接时，工具清单照常返回（不读该目录），技能和 MCP 返回 400 并说明原因，不跟随链接。
+- 默认清单的宿主组装在 `host/defaultInventory.ts`，`consumers/routes.ts` 在取惰性 registry 之前分流，查看清单不会启动引擎。只接受无 `sessionId` 的 GET，带 `accountId`、缺少或重复 `cwd` 返回 400，不在工作空间列表返回 403，工作空间目录缺失返回 400，`machine` 省略或为 `local` 才支持；指定非本机或引擎未在 `MAIN_ENGINE_IDS` 登记返回 422。当前登记的是 `claude、agy、codex、pi、codebuddy、dsh、kirocli`。工作空间路径经过目录链接时，工具清单照常返回（不读该目录），技能和 MCP 返回 400 并说明原因，不跟随链接。
 - 默认清单的 Claude 账号只读原始的 `accounts.active`，空值表示内置默认账号。不能用会回退的 `activeId()`；账号不存在、停用、隐藏或目录缺失时 MCP 为空，不换账号，因此可能与新会话实际回退到的账号短暂不一致。
 - 默认清单只反映全局停用项。不读按账号和项目保存的能力服务技能设置，不列隐私库工具，也不判断 CodeBuddy 网关账号的网页搜索限制。核心锁定工具和委派不受停用设置影响。MCP 只合并名称和来源，配置文件经 `guardedBytes` 读取，不查 PATH。
 - 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。宿主不注入五项 Agent 工具，委派由 `delegate` 系列工具交给 `DelegateJobs`。当前模块不接管持久队列。

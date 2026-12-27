@@ -110,7 +110,7 @@ function digest(value: unknown) {
 }
 
 export class TopologyService {
-  readonly lifecycle: VmLifecycle;
+  readonly lifecycle: ReturnType<typeof createVmLifecycle>;
   readonly network: NamespaceNetworks;
   readonly bindings: EgressBindings;
   readonly browserEgress: BrowserEgress;
@@ -144,6 +144,7 @@ export class TopologyService {
         write: p => store.writeVmPolicy(p),
       },
       beforeStop: () => this.beginIntentionalStop(),
+      onSessionsChanged: () => this.changed(),
     });
     this.network = new NamespaceNetworks(o.gateways ?? vmGateways(o.vm, this.lifecycle), () => this.config,
       target => this.loginChanged(target));
@@ -444,6 +445,7 @@ export class TopologyService {
     return {
       machine: this.o.machine, hostName: hostname(), version: c.version, ...(this.o.readOnly ? { readOnly: true } : {}),
       ...(this.o.blocked !== undefined ? { blocked: this.o.blocked } : {}), vm, members,
+      vmSessions: this.lifecycle.activeSessions(),
       namespaces: c.namespaces.map(n => this.network.view(n.id)),
       nodes: c.nodes.map(n => this.tests.get(n.id) ?? publicNode(n)),
       subscriptions: c.subscriptions.map(publicSubscription),

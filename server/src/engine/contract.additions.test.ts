@@ -9,7 +9,6 @@ import type {
 import type { EngineSession, ResourceRequest } from './contract.js';
 import type { RegistryOptions } from './runtime/index.js';
 import type { Session } from './runtime/session.js';
-import type { QueuedMessageHeldReason, QueuedMessageState } from '../claude/queueStore.js';
 import { fixture } from './runtime/fake-adapter.js';
 import { testResourceRequest } from './testing/specFixture.js';
 
@@ -25,11 +24,12 @@ type _Checks = [
   Expect<Equal<EngineCompaction['startedAt'], CompressionProgress['startedAt'] | undefined>>,
   Expect<Equal<EngineCompaction['stage'], Exclude<CompressionProgress['phase'], 'done' | 'failed'> | undefined>>,
   Expect<Equal<EngineCompaction['phase'], 'running' | 'done' | 'failed'>>,
-  // handoff 只是 Manager 投影给界面的展示值，队列里仍存 restart
-  Expect<Equal<EngineQueueItem['heldReason'], Exclude<QueueItem['held'], 'handoff'>>>,
-  Expect<Equal<NonNullable<EngineQueueItem['heldReason']>, QueuedMessageHeldReason>>,
-  Expect<Equal<EngineQueueItem['state'], QueuedMessageState | undefined>>,
-  Expect<Equal<NonNullable<EngineQueueItem['state']>, QueuedMessageState>>,
+  // 快照展示真实原因，旧版可读的 heldReason 只存 compact / restart。
+  Expect<Equal<NonNullable<QueueItem['held']>, 'compact' | 'restart' | 'handoff' | 'env' | 'switch' | 'binding'>>,
+  Expect<Equal<EngineQueueItem['heldReason'], Exclude<QueueItem['held'], 'handoff' | 'env' | 'switch' | 'binding'>>>,
+  Expect<Equal<NonNullable<EngineQueueItem['heldReason']>, 'compact' | 'restart'>>,
+  Expect<Equal<EngineQueueItem['state'], 'pending' | 'started' | 'held' | undefined>>,
+  Expect<Equal<NonNullable<EngineQueueItem['state']>, 'pending' | 'started' | 'held'>>,
   Expect<Equal<EngineQueueItem['source'], EngineMessage['source']>>,
   Expect<CosyeeUserEvent['source'] extends EngineQueueItem['source'] ? true : false>,
   Expect<Equal<ResourceRequest['permissionMode'], EngineSettings['permissionMode']>>,
@@ -105,8 +105,8 @@ describe('契约只增类型', () => {
     expectTypeOf<EngineCompaction['stage']>()
       .toEqualTypeOf<'waiting' | 'check' | 'compact' | 'restore' | 'inject' | undefined>();
     expectTypeOf<EngineCompaction['phase']>().toEqualTypeOf<'running' | 'done' | 'failed'>();
-    expectTypeOf<EngineQueueItem['heldReason']>().toEqualTypeOf<Exclude<QueueItem['held'], 'handoff'>>();
-    expectTypeOf<NonNullable<EngineQueueItem['state']>>().toEqualTypeOf<QueuedMessageState>();
+    expectTypeOf<EngineQueueItem['heldReason']>().toEqualTypeOf<Exclude<QueueItem['held'], 'handoff' | 'env' | 'switch' | 'binding'>>();
+    expectTypeOf<NonNullable<EngineQueueItem['state']>>().toEqualTypeOf<'pending' | 'started' | 'held'>();
     expectTypeOf<ResourceRequest['permissionMode']>().toEqualTypeOf<EngineSettings['permissionMode']>();
     expectTypeOf<RegistryOptions['onEvent']>()
       .toEqualTypeOf<((sessionId: string, event: EngineEvent) => void) | undefined>();
@@ -121,7 +121,7 @@ describe('契约只增类型', () => {
     const badOrigin: EngineCompaction = { phase: 'running', trigger: 'auto', origin: 'auto' };
     // @ts-expect-error stage 不能取新 phase 的值
     const badStage: EngineCompaction = { phase: 'running', trigger: 'auto', stage: 'done' };
-    // @ts-expect-error state 取值对齐 queueStore
+    // @ts-expect-error state 只接受运行库定义的状态
     const badState: EngineQueueItem = { messageId: 'm', content: [], mode: 'queue', at: 1, state: 'running' };
     // @ts-expect-error status.code 必须是错误码
     const badCode: ServerMsg = { t: 'status', sessionId: 's', status: 'idle', code: 42 };
@@ -443,12 +443,12 @@ describe('RegistryOptions.onEvent', () => {
         await vi.waitFor(() => expect(session.state().turn).toBeTruthy());
         seen.length = 0;
         const { store } = session;
-        const original = store.transaction.bind(store);
-        // 第一笔是驱动调用前的投递预留，照常提交；只让其后的 steer.consumed 落库失败
-        const spy = vi.spyOn(store, 'transaction').mockImplementationOnce(original).mockImplementationOnce((work) => original(() => {
-          work();
+        // 受理、队列投影和预留均有事务；只让 steer.consumed 的回执确认落库失败。
+        const confirm = store.receipts.confirm.bind(store.receipts);
+        const spy = vi.spyOn(store.receipts, 'confirm').mockImplementationOnce((claim, acknowledge) => {
+          confirm(claim, acknowledge);
           throw new Error('写入失败');
-        }));
+        });
         let result: Awaited<ReturnType<typeof session.send>>;
         try {
           result = await session.send({
@@ -549,8 +549,10 @@ describe('RegistryOptions.onEvent', () => {
         const info = await session.info();
         const replayed = await eventsFromStart(session, info.lastSeq);
         expect(replayed.map((event) => event.kind)).toEqual([
-          'status', 'status', 'turn.start', 'message', 'message', 'usage', 'turn.end',
+          'queue', 'status', 'status', 'turn.start', 'queue', 'message', 'message', 'usage', 'turn.end',
         ]);
+        expect(replayed.filter(event => event.kind === 'queue').map(event => event.data.items.map(item => item.messageId)))
+          .toEqual([['m1'], []]);
         const history = await session.history({ turns: 'all' });
         expect(history.entries.map((entry) => (entry as { type?: string }).type)).toEqual(['user', 'assistant']);
         expect(history.turns?.[0]?.outcome).toBe('ok');

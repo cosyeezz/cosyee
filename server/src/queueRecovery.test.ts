@@ -1,8 +1,5 @@
 import { testSessionStore } from './engine/testing/testDual.js';
-// 主会话消息队列持久化单测：
-// 覆盖 QueueStore 原子写与空删、排空开关（held: 'restart' 不建主会话）、
-// 重启恢复（started 丢弃、pending/held 顺序、续接文案在前、无续接时随下次发送投递）、
-// 订阅快照带持久化队列、forgetSession 删除队列文件。
+import { seedLegacyQueue } from './engine/testing/legacyQueue.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,7 +7,6 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QueueItem, ServerMsg, SessionConfig } from '@cosyee/shared';
 import { type Client, Manager } from './claude/manager.js';
-import { QueueStore, toQueueItems } from './claude/queueStore.js';
 import { Sessions } from './sessions.js';
 import { SessionStore } from './session/store.js';
 import { DotState } from './state.js';
@@ -27,76 +23,6 @@ function queueSnapshots(msgs: ServerMsg[], sid: string): QueueItem[][] {
     .filter((m): m is Extract<ServerMsg, { t: 'queue' }> => m.t === 'queue' && m.sessionId === sid)
     .map((m) => m.items);
 }
-
-describe('QueueStore 同步原子落盘与基本操作', () => {
-  let dir = '';
-
-  beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-qstore-'));
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('使用 writeJsonAtomicSync 同步原子落盘到 <state>/queues/<sessionId>.json，队列为空时删除文件', () => {
-    const qs = new QueueStore(dir);
-    const renameSpy = vi.spyOn(fs, 'renameSync');
-
-    const m1 = randomUUID();
-    const m2 = randomUUID();
-
-    qs.upsert(SID1, { id: m1, text: '第一条', mode: 'next', createdAt: 100, state: 'pending' });
-    expect(renameSpy).toHaveBeenCalledTimes(1);
-    const file = qs.filePath(SID1);
-    expect(file).toBe(path.join(dir, 'queues', `${SID1}.json`));
-    expect(fs.existsSync(file)).toBe(true);
-    expect(fs.readdirSync(qs.dir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
-    expect(qs.listSessions()).toEqual([SID1]);
-
-    // 按 id 去重原地更新
-    qs.upsert(SID1, { id: m1, text: '第一条改', mode: 'later', createdAt: 101, state: 'held', heldReason: 'compact' });
-    qs.upsert(SID1, { id: m2, text: '第二条', mode: 'next', createdAt: 102, state: 'pending' });
-    expect(qs.read(SID1)).toEqual([
-      { id: m1, text: '第一条改', mode: 'later', createdAt: 101, state: 'held', heldReason: 'compact' },
-      { id: m2, text: '第二条', mode: 'next', createdAt: 102, state: 'pending' },
-    ]);
-
-    // updateState 标为 started 时自动清除 heldReason，toQueueItems 过滤 started
-    expect(qs.updateState(SID1, m1, 'started')).toBe(true);
-    expect(qs.updateState(SID1, m1, 'started')).toBe(false);
-    expect(qs.read(SID1)[0]).toEqual({ id: m1, text: '第一条改', mode: 'later', createdAt: 101, state: 'started' });
-    expect(toQueueItems(qs.read(SID1))).toEqual([{ id: m2, text: '第二条', mode: 'next', at: 102 }]);
-
-    // 删除全部条目后文件自动移除
-    expect(qs.remove(SID1, m1)?.id).toBe(m1);
-    expect(fs.existsSync(file)).toBe(true);
-    expect(qs.remove(SID1, m2)?.id).toBe(m2);
-    expect(fs.existsSync(file)).toBe(false);
-    expect(qs.listSessions()).toEqual([]);
-  });
-
-  it('无人值守标记随条目落盘，改状态后保留，非 true 的值被丢弃', () => {
-    const qs = new QueueStore(dir);
-    const m1 = randomUUID();
-    qs.upsert(SID1, { id: m1, text: '定时任务', mode: 'later', createdAt: 1, state: 'held', heldReason: 'restart', auto: true });
-    expect(new QueueStore(dir).read(SID1)[0]).toMatchObject({ id: m1, auto: true });
-    expect(qs.updateState(SID1, m1, 'pending')).toBe(true);
-    expect(new QueueStore(dir).read(SID1)[0]).toMatchObject({ id: m1, state: 'pending', auto: true });
-    fs.writeFileSync(qs.filePath(SID1), JSON.stringify([{ id: m1, text: 'x', mode: 'later', createdAt: 1, state: 'pending', auto: 'yes' }]));
-    expect(new QueueStore(dir).read(SID1)[0]).not.toHaveProperty('auto');
-  });
-
-  it('损坏 JSON 容错返回空数组，非法 sessionId 被拦截', () => {
-    const qs = new QueueStore(dir);
-    fs.mkdirSync(qs.dir, { recursive: true });
-    fs.writeFileSync(qs.filePath(SID1), '{not-valid-json', 'utf8');
-    expect(qs.read(SID1)).toEqual([]);
-    expect(() => qs.filePath('../evil')).toThrow();
-    expect(qs.read('../evil')).toEqual([]);
-  });
-});
 
 describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => {
   let dir = '';
@@ -124,12 +50,10 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const host = fakeMainHost();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
-    const qs = new QueueStore(dir);
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: host.dual,
       dots,
       sessions: new Sessions(dots),
-      queues: qs,
     });
     managers.push(manager);
 
@@ -145,8 +69,8 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
 
     expect(manager.runnerCount).toBe(0);
     expect(host.runners).toEqual([]);
-    expect(qs.read(SID1)).toEqual([
-      expect.objectContaining({ id: m1, text: '排空消息A', state: 'held', heldReason: 'restart' }),
+    expect(host.dual.local.mailbox.entries(SID1)).toEqual([
+      expect.objectContaining({ id: m1, text: '排空消息A', state: 'held', heldReasons: ['restart'] }),
     ]);
     expect(queueSnapshots(msgs, SID1).at(-1)).toEqual([
       expect.objectContaining({ id: m1, text: '排空消息A', held: 'restart' }),
@@ -164,16 +88,22 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       expect.objectContaining({ id: m1, text: '排空消息A', held: 'restart' }),
     ]);
 
-    // 撤回该 restart held 消息
+    const m2 = randomUUID();
+    manager.handle(client, { t: 'send', sessionId: SID1, cwd, isNew: false, text: '排空消息B', config: CFG, id: m2 });
+    expect(queueSnapshots(lateMsgs, SID1).at(-1)?.map(item => item.id)).toEqual([m1, m2]);
     manager.handle(client, { t: 'queue.cancel', sessionId: SID1, id: m1 });
     await vi.waitFor(() => {
-      expect(msgs.some((m) => m.t === 'queue.cancelled' && m.id === m1)).toBe(true);
+      expect(msgs).toContainEqual({ t: 'queue.cancelled', sessionId: SID1, id: m1, ok: true, text: '排空消息A' });
     });
-    expect(qs.read(SID1)).toEqual([]);
-    expect(fs.existsSync(qs.filePath(SID1))).toBe(false);
+    expect(queueSnapshots(lateMsgs, SID1).at(-1)).toEqual([expect.objectContaining({ id: m2, text: '排空消息B', held: 'restart' })]);
+    expect(host.runners).toEqual([]);
+    manager.handle(client, { t: 'queue.cancel', sessionId: SID1, id: m2 });
+    await vi.waitFor(() => expect(queueSnapshots(lateMsgs, SID1).at(-1)).toEqual([]));
+    expect(host.dual.local.mailbox.entries(SID1)).toEqual([]);
+    expect(fs.existsSync(path.join(dir, 'queues', `${SID1}.json`))).toBe(false);
   });
 
-  it('重启恢复（有 inflight 需续接）：丢弃 started，先发续接文案，pending/held 再按原顺序逐条送出并删除文件', async () => {
+  it('重启恢复（有 inflight 需续接）：丢弃 started，先发续接文案，pending/held 再按原顺序逐条送出并保留备份', async () => {
     vi.useFakeTimers();
     const stateFile = path.join(dir, 'state.json');
     const store1 = stores.track(new StateStore(stateFile));
@@ -181,11 +111,15 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     store1.save();
     await store1.idle();
 
+    // 独立会话占用立即恢复的名额，才能观察目标会话的错峰前快照。
+    store1.state.sessionConfigs[SID2] = CFG;
+    store1.save();
     const dots1 = new DotState(store1);
+    dots1.markInflight(SID2, cwd, 'generating');
     dots1.markInflight(SID1, cwd, 'tool-running', 'tu_1');
+    await store1.idle();
 
-    const qs1 = new QueueStore(dir);
-    qs1.write(SID1, [
+    seedLegacyQueue(dir, SID1, [
       { id: randomUUID(), text: '已开始的旧消息', mode: 'next', createdAt: 100, state: 'started' },
       { id: randomUUID(), text: '第一条待发消息', mode: 'next', createdAt: 200, state: 'pending' },
       { id: randomUUID(), text: '第二条压缩暂存', mode: 'later', createdAt: 300, state: 'held', heldReason: 'compact' },
@@ -196,19 +130,18 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const host = fakeMainHost({ prepare: autoFinish });
     const store2 = stores.track(new StateStore(stateFile));
     const dots2 = new DotState(store2);
-    const qs2 = new QueueStore(dir);
     const m2 = new Manager({
       dual: host.dual,
       dots: dots2,
       sessions: { findCwd: async () => cwd } as any,
-      queues: qs2,
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
     managers.push(m2);
 
     // 启动瞬间：started 已被丢弃，pending / held 按原顺序保留
-    expect(qs2.read(SID1).map((m) => m.text)).toEqual([
+    await m2.startRecovery();
+    expect(host.dual.local.mailbox.queue(SID1).map((m) => m.text)).toEqual([
       '第一条待发消息',
       '第二条压缩暂存',
       '第三条重启暂存',
@@ -227,7 +160,9 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     ]);
 
     // 推进定时器触发续接：续接文案先单独开一轮（source:system），用户消息原文按原顺序随后逐条送出
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    await host.dual.local.mailbox.whenIdle(SID1);
+    expect(host.dual.local.mailbox.entries(SID1).map(q => [q.text, q.heldReasons])).toEqual([]);
     const { sends, cwd: runCwd, sessionId } = host.last(SID1);
     expect([sessionId, runCwd]).toEqual([SID1, cwd]);
     expect(sends.map((s) => ({ text: s.text, source: s.source }))).toEqual([
@@ -239,9 +174,11 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     expect(sends.every((s) => s.config.model === CFG.model && s.config.effort === CFG.effort)).toBe(true);
     expect(host.last(SID1).events.map((e) => (e as { type: string; text?: string }).text)).toEqual(sends.map((s) => s.text));
 
-    // 发出后队列文件被删除，且通知订阅者队列清空
-    expect(qs2.read(SID1)).toEqual([]);
-    expect(fs.existsSync(qs2.filePath(SID1))).toBe(false);
+    // 导入后只留备份，且通知订阅者队列清空
+    expect(host.dual.local.mailbox.entries(SID1)).toEqual([]);
+    const file = path.join(dir, 'queues', `${SID1}.json`);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(fs.existsSync(`${file}.imported`)).toBe(true);
     expect(queueSnapshots(subMsgs, SID1).at(-1)).toEqual([]);
   });
 
@@ -252,11 +189,10 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     store1.save();
     await store1.idle();
 
-    const qs1 = new QueueStore(dir);
     const idStarted = randomUUID();
     const id1 = randomUUID();
     const id2 = randomUUID();
-    qs1.write(SID2, [
+    seedLegacyQueue(dir, SID2, [
       { id: idStarted, text: '已开始的丢弃', mode: 'next', createdAt: 100, state: 'started' },
       { id: id1, text: '恢复消息1', mode: 'next', createdAt: 200, state: 'pending' },
       { id: id2, text: '恢复消息2', mode: 'later', createdAt: 300, state: 'held', heldReason: 'restart' },
@@ -266,19 +202,18 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const host = fakeMainHost({ prepare: autoFinish });
     const store2 = stores.track(new StateStore(stateFile));
     const dots2 = new DotState(store2);
-    const qs2 = new QueueStore(dir);
     const m2 = new Manager({
       dual: host.dual,
       dots: dots2,
       sessions: { findCwd: async (id: string) => (id === SID2 ? cwd : null) } as any,
-      queues: qs2,
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
     managers.push(m2);
 
     // 启动时只清理 started，不主动拉起进程
-    expect(qs2.read(SID2).map((m) => m.id)).toEqual([id1, id2]);
+    await m2.startRecovery();
+    expect(host.dual.local.mailbox.queue(SID2).map((m) => m.id)).toEqual([id1, id2]);
     expect(m2.runnerCount).toBe(0);
 
     // 客户端订阅：快照带持久化队列，只展示不投递
@@ -301,46 +236,37 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       { id: id2, text: '恢复消息2' },
       { id: id3, text: '新消息' },
     ]);
-    await vi.waitFor(() => expect(qs2.read(SID2)).toEqual([]));
+    await vi.waitFor(() => expect(host.dual.local.mailbox.entries(SID2)).toEqual([]));
   });
 
-  it('forgetSession 时删除对应会话的队列文件', () => {
+  it('forgetSession 时清除已导入的会话消息，旧文件不再待导入', async () => {
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
-    const qs = new QueueStore(dir);
-    qs.upsert(SID1, { id: randomUUID(), text: '待删消息', mode: 'next', createdAt: 100, state: 'pending' });
-    expect(fs.existsSync(qs.filePath(SID1))).toBe(true);
+    seedLegacyQueue(dir, SID1, [{ id: randomUUID(), text: '待删消息', mode: 'next', createdAt: 100, state: 'pending' }]);
+    const file = path.join(dir, 'queues', `${SID1}.json`);
+    expect(fs.existsSync(file)).toBe(true);
 
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: fakeMainHost().dual,
       dots,
       sessions: new Sessions(dots),
-      queues: qs,
       retryPollMs: 0,
     });
     managers.push(manager);
 
+    await manager.startRecovery();
+    const box = manager['dual'].local.mailbox;
+    expect(box.entries(SID1)).toMatchObject([{ text: '待删消息' }]);
+    expect(() => manager.forgetSession(SID1)).toThrow(/未完成/);
+    expect(await box.cancel(SID1, box.entries(SID1)[0]!.id)).toMatchObject({ ok: true });
     manager.forgetSession(SID1);
-    expect(fs.existsSync(qs.filePath(SID1))).toBe(false);
-    expect(qs.read(SID1)).toEqual([]);
-  });
-
-  it('QueueStore 落盘与 updateState 保留 source:system 与 source:peer', () => {
-    const qs = new QueueStore(dir);
-    const idSys = randomUUID();
-    const idPeer = randomUUID();
-    qs.upsert(SID1, { id: idSys, text: '内部通知', mode: 'later', createdAt: 100, state: 'held', heldReason: 'restart', source: 'system' });
-    qs.upsert(SID1, { id: idPeer, text: '跨机任务', mode: 'later', createdAt: 101, state: 'held', heldReason: 'restart', source: 'peer' });
-    expect(qs.read(SID1).map((m) => [m.id, m.source])).toEqual([
-      [idSys, 'system'],
-      [idPeer, 'peer'],
-    ]);
-    expect(qs.updateState(SID1, idSys, 'pending')).toBe(true);
-    expect(qs.updateState(SID1, idPeer, 'pending')).toBe(true);
-    expect(qs.read(SID1)).toMatchObject([
-      { id: idSys, state: 'pending', source: 'system' },
-      { id: idPeer, state: 'pending', source: 'peer' },
-    ]);
+    expect(box.entries(SID1)).toEqual([]);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(fs.existsSync(`${file}.imported`)).toBe(true);
+    expect(box.recoveryPermit(SID1, () => manager)).toBeUndefined();
+    expect(box.opening(SID1)).toBeUndefined();
+    expect(box.importLegacyQueues(path.dirname(file)).importedMessages).toBe(0);
+    expect(box.entries(SID1)).toEqual([]);
   });
 
   it('Manager.startPeerTurn 发出 source=peer 且空闲进程 peerPrompt 不匹配时自动重建', async () => {
@@ -372,7 +298,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
 
     // 再通过 startPeerTurn 发送：peers 变为 mac-a → 空闲 runner peerPrompt 不匹配 → 销毁重建并带 peerPrompt + source:'peer'
     const peerMsgId = randomUUID();
-    manager.startPeerTurn({
+    await manager.startPeerTurn({
       sessionId: SID1,
       cwd,
       config: CFG,
@@ -392,7 +318,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     // 同 peer 再次发送：peerPrompt 一致，复用同一空闲进程不重建
     await vi.waitFor(() => expect(secondRunner.status).toBe('idle'));
     expect(secondRunner.sends).toMatchObject([{ id: peerMsgId, source: 'peer' }]);
-    manager.startPeerTurn({
+    await manager.startPeerTurn({
       sessionId: SID1,
       cwd,
       config: CFG,

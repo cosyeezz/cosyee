@@ -14,7 +14,10 @@ export type DeliveryChoice = 'resend' | 'discard' | 'confirm';
 
 export type DeliveryOrigin = { kind: 'interrupted'; turnId: string } | { kind: 'retry'; token: string } | { kind: 'system' };
 
-type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string; recoveryHead?: EngineQueueItem };
+type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string;
+  checkQueue?: () => boolean;
+  separateTail?: readonly EngineQueueItem[];
+  bindingConsent?: EngineQueueItem };
 
 // 只跟随宿主写后绑定的原对象；复制消息、客户端字段和 meta 都不能携带操作身份。
 const retries = new WeakMap<object, string>();
@@ -64,13 +67,27 @@ export function bindingDigest(binding: string) {
   return createHash('sha256').update(binding).digest('hex');
 }
 
+// 绑定冲突时保留的原件只能主动重发；普通队首与中断整批必须使用同一筛选条件。
+export const deliveryRows = `FROM inputs INDEXED BY pending WHERE s=? AND item IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed')
+  AND NOT EXISTS (SELECT 1 FROM delivery_unsent u WHERE u.s=inputs.s AND u.id=inputs.id
+    AND json_extract(inputs.item,'$.messageId')=u.id AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=u.s AND r.id=u.id))
+  ORDER BY inputs.rowid`;
+
 function pending(item: EngineQueueItem) {
   return item && valid(item.messageId) && !item.heldReason && (item.state === undefined || item.state === 'pending');
 }
 
+function bindingOnly(item: EngineQueueItem) {
+  const reasons = item.meta?.holdReasons;
+  return item.state === 'held' && item.heldReason === 'restart' && Array.isArray(reasons)
+    && reasons.length === 1 && reasons[0] === 'binding';
+}
+
 // 只有宿主重核过的中断整批可以带入原队列里的暂扣成员。
 function recoveryMember(item: EngineQueueItem) {
-  return item && valid(item.messageId) && (item.heldReason === 'compact' || item.heldReason === 'restart')
+  return item && valid(item.messageId) && !(Array.isArray(item.meta?.holdReasons)
+    && item.meta.holdReasons.some(r => r === 'binding' || r === 'imported')) && (item.heldReason === 'compact' || item.heldReason === 'restart')
     && (item.state === undefined || item.state === 'pending' || item.state === 'held');
 }
 
@@ -220,8 +237,9 @@ export class DeliveryReceipts {
       kind: DeliveryClaim['kind'] = 'prompt', options: ReservationOptions = {}): DeliveryClaim | false {
     const { origin, steerOwner, steerTurnId, binding } = options;
     const head = items[0];
-    const recoveringHead = head && options.recoveryHead === head && kind === 'prompt' && items.length === 1
-      && origin === undefined && steerOwner === undefined && steerTurnId === undefined && recoveryMember(head);
+    const recoveringHead = head && kind === 'prompt' && items.length === 1
+      && origin === undefined && steerOwner === undefined && steerTurnId === undefined
+      && options.bindingConsent === head && !!binding && bindingOnly(head);
     if (!valid(sessionId) || !valid(attempt) || (kind !== 'prompt' && kind !== 'steer')
         || !head || (!pending(head) && !recoveringHead)) return false;
     if (kind === 'steer') {
@@ -240,10 +258,18 @@ export class DeliveryReceipts {
     if (new Set(ids).size !== ids.length) return false;
     const payloads = items.map(item => ({ id: item.messageId, body: JSON.stringify(item) }));
     return this.atomic(() => {
+      if (options.checkQueue && !options.checkQueue()) throw stale;
       if (kind === 'steer' && steerOwner && steerTurnId) {
         this.reserveSteer(sessionId, attempt, head.messageId, steerOwner, steerTurnId);
       } else {
         if (origin) this.checkOrigin(sessionId, origin);
+        if (origin?.kind === 'interrupted') {
+          // 单项 INSERT 已核对原文，但不能发现另一连接在准备期间追加或重排了队尾。
+          const tail = options.separateTail;
+          const rows = this.sql(`SELECT id ${deliveryRows}`).all(sessionId);
+          if (tail ? ids.length !== 1 || rows.length !== tail.length || rows.some((row, i) => row.id !== tail[i].messageId)
+            : rows.length !== ids.length - 1 || rows.some((row, i) => row.id !== ids[i + 1])) throw stale;
+        }
         // 写锁内也要拦住另一连接的直发，不能绕过未决队首另领后项。
         changed(this.sql(`INSERT INTO delivery_attempts(s,attempt) SELECT ?,?
           WHERE NOT EXISTS (SELECT 1 FROM delivery_receipts INDEXED BY delivery_reserved WHERE s=? AND state='reserved')
@@ -289,23 +315,25 @@ export class DeliveryReceipts {
         ON a.s=o.s AND a.turn_id=o.turn_id WHERE o.s=? AND o.attempt=? AND o.origin='steer' AND a.connection=?`)
         .get(sessionId, attempt, this.connection)) throw stale;
       const write = confirm ? "UPDATE delivery_receipts SET state='confirmed'" : 'DELETE FROM delivery_receipts';
-      // 首项 CAS 同时读旁表，普通组不多发 SQL。只有开轮事务登记了原系统头才能交给 ack。
+      // 系统头只在旁表中，确认后清正文、留回执去重；旧库已登记的头仍须核对原文并出队。
       const cas = this.sql(`${write} WHERE s=? AND id=? AND attempt=? AND kind=?
         AND position=? AND total=? AND state='reserved'
         RETURNING CASE WHEN position=0 THEN (SELECT CASE WHEN o.payload IS NULL THEN 0
-          WHEN o.payload=i.item THEN 1 ELSE -1 END FROM delivery_origins o LEFT JOIN inputs i
+          WHEN i.id IS NULL THEN 2 WHEN o.payload=i.item THEN 1 ELSE -1 END FROM delivery_origins o LEFT JOIN inputs i
           ON i.s=o.s AND i.id=o.head WHERE o.s=? AND o.attempt=?) END AS header`);
       let origin = false;
-      let payload = false;
+      let payload = false, detached = false;
       for (const [position, id] of ids.entries()) {
         const row = cas.get(sessionId, id, attempt, kind, position, ids.length, sessionId, attempt);
         if (!row || (confirm && row.header === -1)) throw stale;
         if (position === 0) {
           origin = row.header !== null;
-          payload = row.header === 1;
+          detached = row.header === 2;
+          payload = detached || row.header === 1;
         }
       }
       if (confirm && payload) {
+        if (detached) this.sql("DELETE FROM operations WHERE s=? AND kind='send' AND id=?").run(sessionId, ids[0]!);
         changed(this.sql('UPDATE delivery_origins SET payload=NULL WHERE s=? AND attempt=?').run(sessionId, attempt));
       } else if (!confirm && origin) {
         changed(this.sql('DELETE FROM delivery_origins WHERE s=? AND attempt=?').run(sessionId, attempt));
@@ -313,6 +341,7 @@ export class DeliveryReceipts {
       // 全组身份命中后才按原顺序确认输入，Session 的真实 ack 与独立清空二选一。
       if (confirm) {
         for (const id of ids) {
+          if (detached && id === ids[0]) continue;
           if (acknowledge) acknowledge(id);
           else this.clear(sessionId, id);
         }
@@ -330,6 +359,13 @@ export class DeliveryReceipts {
     const row = this.sql('SELECT state,replacement FROM delivery_receipts WHERE s=? AND id=?').get(sessionId, messageId);
     if (!row) return;
     return { state: String(row.state), ...(typeof row.replacement === 'string' && { replacement: row.replacement }) };
+  }
+
+  /** 同一快照核对本次回执和原始队列，不能用会过滤已确认消息的投递视图。 */
+  settledBy(sessionId: string, messageId: string, attempt: string): boolean {
+    return !!this.sql(`SELECT 1 FROM delivery_receipts r WHERE r.s=? AND r.id=? AND r.attempt=? AND r.state='confirmed'
+      AND NOT EXISTS (SELECT 1 FROM inputs i WHERE i.s=r.s AND i.id=r.id AND i.item IS NOT NULL)`)
+      .get(sessionId, messageId, attempt);
   }
 
   protectedId(sessionId: string, messageId: string): boolean {
@@ -392,7 +428,8 @@ export class DeliveryReceipts {
       : this.sql(`${query} AND r.attempt=? ORDER BY r.position`).all(sessionId, attempt);
     return rows.map(row => {
       const item: EngineQueueItem = JSON.parse(String(row.item));
-      const held = row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item);
+      const held = (row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item))
+        || (row.origin == null && row.total === 1 && (bindingOnly(item) || recoveryMember(item)));
       if (typeof row.attempt !== 'string' || row.total !== row.members || (!pending(item) && !held)
           || item.messageId !== row.id) throw new Error('未决投递记录不完整');
       return { attempt: row.attempt, item };
@@ -456,7 +493,8 @@ export class DeliveryReceipts {
         }
         // 原位换键保留 rowid；旧号另留空行，让旧版 seen 也能去重。
         const next = { ...item, messageId: replacement };
-        if (recoveryMember(item)) {
+        if (recoveryMember(item) || bindingOnly(item)) {
+          if (bindingOnly(item)) delete next.meta!.holdReasons;
           delete next.heldReason;
           next.state = 'pending';
         }

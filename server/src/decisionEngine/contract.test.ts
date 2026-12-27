@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { encodeDecision, decodeDecision, DecisionService } from './service.js';
+import { encodeDecision, decodeDecision } from './protocol.js';
+import { DecisionService } from './service.js';
 import type { DecisionEndpoint, DecisionInput } from '@cosyee/shared';
 
 const endpoint:DecisionEndpoint={id:'test',label:'local',protocol:'jev',model:'fixture',url:'http://127.0.0.1:12345/v1/systemone',

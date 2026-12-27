@@ -8,7 +8,7 @@ import { scripted } from '../codex/common/conformance.js';
 
 if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('agy', () => scripted('agy'));
 import { fixture, mcp, message, prompt } from '../codex/common/fixture.js';
-import { createAgyAdapter } from './index.js';
+import { createAgyAdapter } from '../../host/codexFamily.js';
 import { AgyUsage } from './usage.js';
 import { responseError } from './protocol.js';
 

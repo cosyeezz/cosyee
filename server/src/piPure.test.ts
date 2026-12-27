@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PI_CUSTOM_PROVIDER, PI_PROVIDERS } from '@cosyee/shared';
 import { ensurePiCompactionSettings, isPiStrippedVar, piAccountEnv } from './accounts/pi-env.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS, nativeCompactTokens } from './engine/shared/compact.js';
+import { isPiAuthError } from './engine/adapters/pi/levels.js';
 import {
-  buildPiThinkingLevelMap, decodeJwtPayload, ensurePiCustomCapabilities, fetchPiModelsCatalog, isPiAuthError,
+  buildPiThinkingLevelMap, decodeJwtPayload, ensurePiCustomCapabilities, fetchPiModelsCatalog,
   fetchPiModelsList, mergePiCustomModels, normalizeBaseUrl, normalizePiFetchResult, parseCredential, parseModelIds,
   parseModelsResponse, parsePiModelCatalog, parsePiModelsListResponse, piCustomModelsListUrl, piCustomModelsUrl,
   piIdentity, piNativeThinkingLevels, planOf, preparePiCustomModels, providerName,

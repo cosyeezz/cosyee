@@ -46,6 +46,7 @@ export interface ArchitectureExceptions {
   R2: R2Exception[];
   R3: R3Exception[];
   R4: R4Exception[];
+  R4L: R4Exception[];
   R5: R5Exception[];
   R6: R6Exception[];
 }
@@ -64,6 +65,7 @@ export function sortExceptions(ex: ArchitectureExceptions): ArchitectureExceptio
     R2: [...ex.R2].sort((a, b) => cmp(a.file, b.file)),
     R3: [...ex.R3].sort((a, b) => cmp(a.from, b.from) || cmp(a.to, b.to) || cmp(a.kind, b.kind)),
     R4: [...ex.R4].sort((a, b) => cmp(a.file, b.file)),
+    R4L: [...ex.R4L].sort((a, b) => cmp(a.file, b.file)),
     R5: [...ex.R5].sort((a, b) => cmp(a.fact, b.fact) || cmp(a.file, b.file)),
     R6: [...ex.R6].sort((a, b) => cmp(a.file, b.file)),
   };
@@ -185,16 +187,16 @@ export function compareRuleR3(scan: ArchitectureScanResult, ex: ArchitectureExce
   return { rule: 'R3', added, stale };
 }
 
-export function compareRuleR4(scan: ArchitectureScanResult, ex: ArchitectureExceptions): RuleDiff {
+export function compareRuleR4(scan: ArchitectureScanResult, ex: ArchitectureExceptions, rule: 'R4' | 'R4L' = 'R4'): RuleDiff {
   const actual = new Map<string, { line: number; snippet: string }[]>();
-  for (const h of scan.r4) {
+  for (const h of rule === 'R4' ? scan.r4 : scan.r4l) {
     const list = actual.get(h.file) ?? [];
     list.push({ line: h.line, snippet: h.snippet });
     actual.set(h.file, list);
   }
-  const expected = new Map<string, R4Exception>(ex.R4.map(e => [e.file, e]));
+  const expected = new Map<string, R4Exception>(ex[rule].map(e => [e.file, e]));
 
-  const added: string[] = [];
+  const added = rule === 'R4' ? [...scan.r4DevImports] : [];
   const stale: string[] = [];
 
   for (const [file, hits] of [...actual].sort((a, b) => cmp(a[0], b[0]))) {
@@ -202,19 +204,19 @@ export function compareRuleR4(scan: ArchitectureScanResult, ex: ArchitectureExce
     if (hits.length > expCount) {
       const samples = hits.slice(0, 5).map(h => `:${h.line} (${h.snippet})`).join('; ');
       added.push(
-        `[R4] ${file} 按引擎名字面量判断次数增加：实际 ${hits.length} 次，清单 ${expCount} 次（示例：${samples}）。` +
+        `[${rule}] ${file} 按引擎名字面量判断次数增加：实际 ${hits.length} 次，清单 ${expCount} 次（示例：${samples}）。` +
         `请改查引擎能力声明或登记表，不要新增按引擎名硬编码的分支。`,
       );
     } else if (hits.length < expCount) {
-      stale.push(`[R4] ${file} 引擎名判断已减少到 ${hits.length} 次（清单为 ${expCount} 次），请从 exceptions.json 缩减。`);
+      stale.push(`[${rule}] ${file} 引擎名判断已减少到 ${hits.length} 次（清单为 ${expCount} 次），请从 exceptions.json 缩减。`);
     }
   }
   for (const [file] of [...expected].sort((a, b) => cmp(a[0], b[0]))) {
     if (!actual.has(file)) {
-      stale.push(`[R4] ${file} 已无引擎名判断，请从 exceptions.json 删除该条目。`);
+      stale.push(`[${rule}] ${file} 已无引擎名判断，请从 exceptions.json 删除该条目。`);
     }
   }
-  return { rule: 'R4', added, stale };
+  return { rule, added, stale };
 }
 
 export function compareRuleR5(scan: ArchitectureScanResult, ex: ArchitectureExceptions): RuleDiff {
@@ -278,6 +280,7 @@ export function compareAllRules(scan: ArchitectureScanResult, ex: ArchitectureEx
     compareRuleR2(scan, ex),
     compareRuleR3(scan, ex),
     compareRuleR4(scan, ex),
+    compareRuleR4(scan, ex, 'R4L'),
     compareRuleR5(scan, ex),
     compareRuleR6(scan, ex),
   ];
@@ -335,18 +338,22 @@ export function shrinkExceptions(
     else nextR3.push(e);
   }
 
-  // R4
-  const r4Counts = new Map<string, number>();
-  for (const h of scan.r4) r4Counts.set(h.file, (r4Counts.get(h.file) ?? 0) + 1);
-  const nextR4: R4Exception[] = [];
-  for (const e of current.R4) {
-    const c = r4Counts.get(e.file) ?? 0;
-    if (c === 0) summary.push(`R4 删除 ${e.file}`);
-    else {
-      if (c < e.count) summary.push(`R4 缩减 ${e.file}: ${e.count} -> ${c}`);
-      nextR4.push({ file: e.file, count: c, reason: e.reason });
+  function shrinkR4(rule: 'R4' | 'R4L') {
+    const counts = new Map<string, number>();
+    for (const h of rule === 'R4' ? scan.r4 : scan.r4l) counts.set(h.file, (counts.get(h.file) ?? 0) + 1);
+    const next: R4Exception[] = [];
+    for (const e of current[rule]) {
+      const count = counts.get(e.file) ?? 0;
+      if (!count) summary.push(`${rule} 删除 ${e.file}`);
+      else {
+        if (count < e.count) summary.push(`${rule} 缩减 ${e.file}: ${e.count} -> ${count}`);
+        next.push({ ...e, count });
+      }
     }
+    return next;
   }
+  const nextR4 = shrinkR4('R4');
+  const nextR4L = shrinkR4('R4L');
 
   // R5
   const r5Counts = new Map<string, number>();
@@ -369,7 +376,7 @@ export function shrinkExceptions(
     else nextR6.push(e);
   }
 
-  const next = sortExceptions({ R1: nextR1, R2: nextR2, R3: nextR3, R4: nextR4, R5: nextR5, R6: nextR6 });
+  const next = sortExceptions({ R1: nextR1, R2: nextR2, R3: nextR3, R4: nextR4, R4L: nextR4L, R5: nextR5, R6: nextR6 });
   return { ok: true, next, changed: summary.length > 0, summary };
 }
 

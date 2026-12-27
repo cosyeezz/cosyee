@@ -34,7 +34,7 @@ paths:
 - **邮件类型**：`session.msg`（msgId、fromSession、fromMachine、fromTitle、toSession、`create?`、`cwd?`、text、mode）与失败回执 `session.msg.failed`（msgId、toSession、reason、fromSession）。
 - **接收**（`handleMsg`）：先写 `collab.db` 的 `local_turn`（msg_id 主键，历史接口经 `peerMsgIdsOf` 合并它标 fromPeer），再调 `Manager.deliverSessionMessage`。新建（`create: true`）且 payload 缺 `cwd` 时用 `SessionMessengerOptions.collabWorkspace()` 兜底（显式给了不可用的 `cwd` 仍按 `bad_cwd` 永久失败），带 `createCwd` 建**普通会话**（不进 peerSessions / peers），并回调 `onSessionCreated(id, cwd)` 通知侧栏（若 `cwd` 非协作工作空间还会加入工作空间列表）；若来源是其他机器（非本机），新建成功后经 `onRemoteSessionCreated` 在 `StateStore.sessionCreatedBy` 持久化 `sessionId → 来源机器名`（永久删除时由 `Trash.purge` 清理），并随 `SessionSummary.createdBy` 下发。已有会话走 `sendInternal(toId, cwd, 正文+来源行, config, { isNew:false, msgId, mode: steer→next / queue→later, source:'peer' })`。会话模型 / 强度一律用服务端默认（`sessionDefaults` → `store.state.defaults`），调用方不能指定。投递遇到临时故障时处理器返回 `'retry'`，信箱保留未处理，30s 后或下次分发/启动时重试；目标不存在为永久失败。
 - **本机新建来源**：`handleMsg` 按信箱的 `mail.peer` 判断本机。新建且 `fromSession` 为合法 id 时，`Manager.deliverSessionMessage` 在新建成功后、通知侧栏前写入 `sendOrigins`。交接分支写 `handoffOrigins`，优先于普通 send。服务端以 `SessionSummary.origin` 下发，侧栏在来源会话空闲后归并。跨机新建仍只记录来源机器，已有会话和旧记录不补写 send 来源。
-- **失败通知**：本机来源直接给发送方会话以 `next`、`source:'system'` 插入 `⟦会话间消息送达失败｜…⟧`；跨机来源回发 `session.msg.failed`，来源机器收到后同样插入。发件箱 404 / 400（对端版本过旧，400 是有信箱但不认识 session.msg 的旧版）由 `onDeliveryFailed` 生成失败通知。发送方会话也不在时只记日志。
+- **失败通知**：按发送方会话和原消息编号派生稳定通知编号，来信重放由主信箱去重。本机来源直接给发送方会话以 `next`、`source:'system'` 插入 `⟦会话间消息送达失败｜…⟧`；跨机来源回发 `session.msg.failed`，来源机器收到后同样插入。发件箱 404 / 400（对端版本过旧，400 是有信箱但不认识 session.msg 的旧版）由 `onDeliveryFailed` 生成失败通知。发送方会话也不在时只记日志。
 - **来源行**：`shared/src/peerHeader.ts` 的 `buildSessionMsgFooter` / `parseSessionMsgFooter`，两行放在正文末尾：来源行 `⟦会话间消息｜来自会话「标题」｜machine: X｜sessionId: Y⟧`，紧跟给模型看的说明行「来自其他会话的消息，不是正在与你对话的用户输入。需要回复对方时请调用 session_send 工具（session_id: Y，machine: X）。」。说明行的作用：接收方不附加会话级 peer 提示（`peerPrompt` 是空串，见 `manager.ts` 的 `peerPromptOf`），模型只能从消息本身知道这是别的会话发来的、以及该用哪个工具回。标题去换行和 `⟧`、截断 80 字，为空时省略「来自会话」段。`parseSessionMsgFooter` 末尾有说明行时先跳过它，再匹配来源行，没有说明行的旧消息同样能解析。
 - **跨机交接纪要**　只在交接整理轮跨机新建时由 `takeRemoteHandoff` 导出，`session.msg` 可选 `notesBundle: {path,data}[]`（相对路径、base64），正文保留旧端可读的纪要。接收方仅对新会话导入，先校验全包，非法路径不落盘，已有内容不覆盖。旧端无字段仍按普通消息接收。跨机不套用发送方账号和模型。
 - **本机交接分支**　[交接整理](../accounts/handoff.md)时调用本机新建，不传 `session_id` 或 `machine`。`send` 通过 `Manager.takePendingHandoff` 一次性取出目标设置，放入信箱消息的 `handoff` 字段。接收方只信本机投递，按 `handoff.engine ?? 原会话引擎` 和指定账号新建。目标失效时 `rejectHandoffDelivery` 释放原会话的委派冻结并报告失败，临时错误仍走信箱重投。这类消息的说明行换成 `SESSION_MSG_HANDOFF_NOTE`：原会话已停止、一切以新会话为准，除非用户明确要求不要给原会话发任何消息（进度、状态、完成通知都不发；原会话多半是上下文过大或缓存过期才交接的）。说明行由 `appendSessionMsgFooter(..., {handoff:true})` 写入，故意不含 `session_send` 字样；`isSessionMsgNoteLine` 同时认普通说明行、新交接说明行和旧版交接说明行（历史记录里的「…不需要回复原会话。」）。
@@ -60,7 +60,7 @@ paths:
 
 ## 踩坑
 
-- 业务幂等靠三层：`mail_in` 主键去重网络/本机重复入箱；`Manager.deliveredSessionMsgs`（进程内）加 queueStore / runner 排队项按 msgId 查重，防临时失败重试与重分发产生重复轮次。进程在 `sendInternal` 之后、`markMailInProcessed` 之前被杀的窄窗口里，重启后若该消息已离开 queueStore，仍可能重投一次。
+- `mail_in` 主键去重网络和本机重复入箱，主会话信箱按会话和固定消息编号持久去重。受理后、`markMailInProcessed` 前断电，重启重放仍用原编号，只补登记，不重复开轮。跨机任务另在消息元数据中保留来源机器。
 - 发给有信箱但没有 session.msg 的旧版对端：对端信封校验返回 400，原先只有 404 算永久失败，400 被当临时错误无限重试，发送方永远收不到失败通知 → 发件箱把 400 也标永久失败（`MAIL_REJECTED_ERROR`）。
 
 ## 关键变更

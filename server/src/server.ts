@@ -139,7 +139,8 @@ import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
-import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, normalizeDir, pathKey } from './paths.js';
+import { isSafeId } from './engine/shared/pathIds.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -1170,6 +1171,13 @@ async function assembleServer(
       piLaunch: localPi?.piLaunch ?? placement.piLaunch,
       codexGuest: placement.codexGuest,
       claudeGuest: guests?.claudeGuest,
+      ...(owned && { mailboxVm: { host: owned.vm, usesVm: (id: string) => {
+        const { engine, accountId } = sessionStore.binding(id);
+        // 首条消息已受理、绑定还没落盘时按受理时记下的账号判断。
+        const first = accountId ? undefined : dual.opened?.mailbox.opening(id);
+        const account = accountId ?? first?.accountId;
+        return !!account && accountsOpen() && isVmAccount(first?.engine ?? engine)(account);
+      } } }),
       database: engineDatabase };
   }, () => mainPlugins.directory(), engineDatabase);
   engineRuntime = () => dual.opened;
@@ -2016,13 +2024,10 @@ async function assembleServer(
     resetAccount: (id) => {
       dual.opened?.reset('codebuddy', id);
     },
-    runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'codebuddy', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
-      pickModel: list => pickCodeBuddyTestModel(
-        list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
-        list.find(m => m.isDefault)?.id ?? null,
-      ),
-    }),
+    runTest: o => vmIO.manualTest(accountTestDeps, 'codebuddy', o, list => pickCodeBuddyTestModel(
+      list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
+      list.find(m => m.isDefault)?.id ?? null,
+    )),
     onChanged: () => {
       codebuddyAccounts?.localImportStatus();
       notifyProjection?.(['codebuddy']);
@@ -2218,16 +2223,13 @@ async function assembleServer(
     stopAccount: (id) => {
       dual.opened?.stop('pi', id);
     },
-    runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'pi', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
-      pickModel: list => ({
-        model: pickPiTestModel(
-          list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
-          list.find(m => m.isDefault)?.id ?? null,
-        ),
-        effort: null,
-      }),
-    }),
+    runTest: o => vmIO.manualTest(accountTestDeps, 'pi', o, list => ({
+      model: pickPiTestModel(
+        list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
+        list.find(m => m.isDefault)?.id ?? null,
+      ),
+      effort: null,
+    })),
     onChanged: () => {
       notifyProjection?.(['pi']);
       notifyPiChanged();
@@ -3074,19 +3076,31 @@ async function assembleServer(
   }
   collabPeers.start();
   collabMailbox.start();
+  // 恢复失败不能让待发消息停到下次重启，间隔加倍重试；服务关闭后不再继续。
+  async function untilDone(run: () => Promise<void>): Promise<boolean> {
+    for (let wait = 1000; !stopping && accountsOpen(); wait = Math.min(wait * 2, 60_000)) {
+      try { await run(); return !stopping && accountsOpen(); }
+      catch (error) { console.error('[server] 会话恢复未完成，稍后重试', error); }
+      await new Promise<void>(resolve => { setTimeout(resolve, wait).unref(); });
+    }
+    return false;
+  }
+  dual.whenReady(() => { void untilDone(() => manager.openMailbox()); });
   const ready = waitProxyReady({ timeoutMs: Infinity });
   // 本机密钥可解开内核订阅，只有远端探测与同步等待网关。
   void vault.start(ready);
   function startAutoWork(): void {
     if (stopping || !accountsOpen()) return;
     evolve.startUpstreamCheck();
-    const recover = () => {
-      if (stopping || !accountsOpen()) return;
-      manager.startRecovery();
+    const recover = async () => {
+      if (!await untilDone(() => manager.startRecovery())) return;
       manager.recoverInterruptedDelegates();
+      // 两者都要看哪些会话正在续跑，须等恢复安排完。
+      void collabExecutor.scanOnStartup().catch(() => {});
+      void rebuild.deliverStartupNoticeIfNotResuming();
     };
     // 引擎打不开时先不恢复旧会话，等它可用后补上。
-    dual.whenReady(() => queueMicrotask(recover));
+    dual.whenReady(() => { void recover(); });
     pricing.start?.();
     components.start();
     vaultSnapshots.start();
@@ -3104,8 +3118,6 @@ async function assembleServer(
     scheduleService.start();
     accountSnapshots.start();
     scheduler.start();
-    void collabExecutor.scanOnStartup().catch(() => {});
-    void rebuild.deliverStartupNoticeIfNotResuming();
   }
   void ready.then(startAutoWork);
 

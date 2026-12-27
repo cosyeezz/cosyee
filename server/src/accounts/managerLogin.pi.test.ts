@@ -493,6 +493,22 @@ it('登录结束撤销沙箱在途请求，不依赖调用方取消；结束后�
   expect(r.requests).toHaveLength(2);
 });
 
+it('客体重登取目标后只换位置，不换入凭据或修改账号行', async () => {
+  const r = guestSetup();
+  const first = await r.start('apiKey'); first.complete();
+  const id = await first.wait('done');
+  const key = { family, id } as const;
+  const file = path.join(first.dir, 'auth.json');
+  const old = fs.readFileSync(file);
+  const job = await r.start('apiKey', id);
+  const before = r.db.get(key)!;
+  r.db.setPlace(key, 'host');
+  job.complete();
+  await job.wait('failed');
+  expect(old.equals(fs.readFileSync(file))).toBe(true);
+  expect(r.db.get(key)).toEqual({ ...before, place: 'host' });
+});
+
 it('客体重登写库失败，凭据回滚后仅门面按流程标记清理暂存目录', async () => {
   const r = guestSetup();
   const first = await r.start('apiKey'); first.complete();

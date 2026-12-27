@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -215,7 +216,10 @@ it('驱动已接收用户消息但还没发 turn.start，手动和轮询都不�
   expect(await main.retry()).toBe(false);
   await h.poll();
   expect(prompt).toHaveBeenCalledOnce();
-  expect(session.state().queue).toEqual([]);
+  const queue = session.state().queue;
+  expect(queue.map(item => item.messageId)).toEqual(['first']);
+  expect(queue[0]!.source).not.toBe('system');
+  expect(h.registry.mailbox.queue('s')).toEqual([]);
   expect(h.stops.get('s')).toEqual(waiting);
 });
 
@@ -538,7 +542,7 @@ it('Claude 适配器收到宿主后台和委派标记，重排后实际回收通
     scheduler, hasBackground: sid => sid === id && background,
     hasRunningDelegateJobs: sid => sid === id && delegate,
   }, { idleMs: 1234, probeIdleMs: 456 });
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local', baseHome: root, version: async () => '2.1.351', idle,
     accounts: {
       listAsync: async () => ({ list: [{ id: 'one', label: 'one', name: null, plan: null, loggedIn: true,

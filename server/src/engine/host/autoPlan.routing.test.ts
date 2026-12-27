@@ -16,7 +16,6 @@ it.each(['codex', 'pi', 'agy'] as const)(
     stores.push(store);
     const manager: LegacySessionDeps['manager'] = {
       deliverScheduledTurn: vi.fn(async () => ({ state: 'unavailable' as const, cause: 'not-found' as const })),
-      scheduledTurnHeld: vi.fn(() => false),
       cancelScheduledMessage: vi.fn(async () => {}),
       onTurnEnd: vi.fn(() => () => {}),
     };

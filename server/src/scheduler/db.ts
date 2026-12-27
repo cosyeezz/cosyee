@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { normalizeStoredPayload } from './spec.js';
 import type { ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec, ScheduleTaskState } from '@cosyee/shared';
 import { cosyeeHome } from '../paths.js';
 import type { SchedulerPersist, SchedulerPersistState } from './types.js';
@@ -56,8 +57,10 @@ interface RunRow {
 }
 
 function taskFromRow(row: TaskRow): StoredTask {
+  const spec: ScheduleTaskSpec = JSON.parse(row.spec);
+  normalizeStoredPayload(spec.payload);
   return {
-    id: row.id, spec: JSON.parse(row.spec),
+    id: row.id, spec,
     state: { ...JSON.parse(row.state), nextAt: row.next_at },
     createdAt: row.created_at, updatedAt: row.updated_at,
   };

@@ -10,6 +10,7 @@ import { TopologyService } from '../../egress/topology.js';
 import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { fault, type EngineAdapter, type EngineDriver, type HostServices, type Link, type VmHost } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
+import { testMailbox } from '../testing/mailbox.js';
 import { RuntimeRegistry } from '../runtime/index.js';
 import { RuntimePlacement } from '../runtime/placement.js';
 import { fitEffort } from './oneshotRunner.js';
@@ -161,7 +162,8 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     });
 
     let openCount = 0;
-    const registry = new RuntimeRegistry({
+    const registry: RuntimeRegistry = new RuntimeRegistry({
+      createMailbox: testMailbox(() => registry),
       machine: 'local',
       database: join(dir, 'engine.sqlite'),
       resources: {
@@ -278,7 +280,8 @@ describe('RouteResolver 接入放置层与降级行为', () => {
       dispose: async () => {},
     };
 
-    const registry = new RuntimeRegistry({
+    const registry: RuntimeRegistry = new RuntimeRegistry({
+      createMailbox: testMailbox(() => registry),
       machine: 'local',
       database: ':memory:',
       route,
@@ -435,7 +438,8 @@ describe('RouteResolver 接入放置层与降级行为', () => {
       dispose: async () => {},
     };
 
-    const registry = new RuntimeRegistry({
+    const registry: RuntimeRegistry = new RuntimeRegistry({
+      createMailbox: testMailbox(() => registry),
       machine: 'local',
       database: ':memory:',
       route,
@@ -573,7 +577,8 @@ describe('RouteResolver 接入放置层与降级行为', () => {
       dispose: async () => {},
     };
 
-    const registry = new RuntimeRegistry({
+    const registry: RuntimeRegistry = new RuntimeRegistry({
+      createMailbox: testMailbox(() => registry),
       machine: 'local',
       database: ':memory:',
       route,

@@ -1,10 +1,10 @@
 // 委派会话跨账号迁移入口：把某后端会话从一个账号目录复制到同后端另一个账号目录，
 // 换账号后用原 sessionId 续接，不新开会话。各后端的存储细节见同目录下对应文件。
 import type { DelegateBackendId } from '@cosyee/shared';
-import { migrateSession as agy } from './agy.js';
+import { migrateSession as agy } from '../../engine/host/migrateAgy.js';
 import { migrateSession as claude } from './claude.js';
 import { migrateSession as codebuddy } from './codebuddy.js';
-import { migrateSession as codex } from './codex.js';
+import { migrateSession as codex } from '../../engine/host/migrateCodex.js';
 import { migrateSession as dsh } from './dsh.js';
 import { migrateSession as kirocli } from './kirocli.js';
 import { migrateSession as pi } from './pi.js';

@@ -4,6 +4,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import type { EngineMessage, EngineQueueItem } from '@cosyee/shared';
 import { fixture } from '../runtime/fake-adapter.js';
+import { seedBlockedHead } from '../testing/blockedHead.js';
 import { Store } from '../runtime/store.js';
 import { MainSessions } from './main.js';
 import { Recovery } from './recovery.js';
@@ -57,10 +58,12 @@ function host(database: string, pendingExits?: Promise<void>[]) {
     return driver;
   };
 
-  function seed(queued: EngineQueueItem = item) {
+  let blocked: string;
+  function seed(queued: EngineQueueItem = item, conflict = false) {
     store.save({ sessionId: 's', kind: 'chat', account: a, cwd: f.cwd, model: 'one',
       revision: 0, createdAt: 1, lastActiveAt: 1 });
     store.enqueue('s', structuredClone(queued));
+    if (conflict) blocked = seedBlockedHead(store, 's');
   }
 
   const exits: (() => void)[] = [];
@@ -86,7 +89,8 @@ function host(database: string, pendingExits?: Promise<void>[]) {
         peer.save({ ...row, account: b, model: 'two', native: { kind: 'fake', id: 'native-b' } });
         return live;
       };
-      await old.resumeQueue(() => true);
+      expect(await registry.mailbox.resolve('s', blocked, 'confirm')).toEqual({ ok: true });
+      await old.resumeInterrupted(store.inflightTurnId('s')!, '续接', () => true);
       await old.close();
       expect(exits.length).toBeGreaterThan(0);
       expect(peer.get('s')).toMatchObject({ account: b, model: 'two', native: { id: 'native-b' } });
@@ -119,7 +123,7 @@ async function withHost(database: string, run: (h: ReturnType<typeof host>) => P
 
 it('关闭已返回但退出未到时保留占用和只读旧句柄，真实退出后才能重开', async () => {
   await withHost(file(), async h => {
-    h.seed();
+    h.seed(item, true);
     const old = await h.registry.session('s');
     const holders = () => h.registry.gate.holders(h.a).filter(holder => holder.sessionId === 's');
     await h.conflict();
@@ -143,7 +147,7 @@ it('关闭已返回但退出未到时保留占用和只读旧句柄，真实退�
 
 it('并发重开只建一个主会话和订阅，迟到的 observe、resume 和 updated 不能回挂旧绑定', async () => {
   await withHost(file(), async h => {
-    h.seed();
+    h.seed(item, true);
     const { mains, registry } = h;
     const old = await registry.session('s');
     const info = await old.info();
@@ -193,7 +197,7 @@ it('并发重开只建一个主会话和订阅，迟到的 observe、resume 和 
 it('新账号只收新消息和自己的中断批次，原文附件跨冷开保留，回原账号才能主动重发一次', async () => {
   const database = file();
   await withHost(database, async h => {
-    h.seed();
+    h.seed(item, true);
     await h.mains.resume('s');
     await h.conflict();
     h.releaseExit();
@@ -203,7 +207,7 @@ it('新账号只收新消息和自己的中断批次，原文附件跨冷开保�
     expect(main.binding.info.account).toEqual(h.b);
     const copy = structuredClone(s.state().queue[0]!.content);
     expect(copy).toEqual(item.content);
-    await s.resumeQueue(() => true);
+    await s.registry.mailbox.wakeHead('s');
     await expect(s.sendNow(item.messageId)).rejects.toMatchObject({ code: 'CONFLICT' });
     expect(h.f.requests).toEqual([]);
     h.f.script([{ kind: 'gate', id: 'hold-b' }]);
@@ -230,11 +234,12 @@ it('新账号只收新消息和自己的中断批次，原文附件跨冷开保�
       expect(h.f.requests).toMatchObject([{ messages: [{ source: 'system' }, msg('queued-b')] }]);
       const s = await registry.session('s');
       expect(s.state().queue).toMatchObject([{ messageId: item.messageId, content: item.content }]);
-      await s.resumeQueue(() => true);
+      await s.registry.mailbox.wakeHead('s');
       await expect(s.sendNow(item.messageId)).rejects.toMatchObject({ code: 'CONFLICT' });
       expect(h.f.requests).toHaveLength(1);
       await s.configure({ account: h.a, model: 'one' });
-      await s.resumeQueue(() => true);
+      await s.registry.mailbox.wakeHead('s');
+      await nextTurn();
       expect(h.f.requests).toHaveLength(1);
       const resend = () => s.sendNow(item.messageId);
       const results = await Promise.allSettled([resend(), resend()]);
@@ -265,7 +270,7 @@ it('重开只退旧订阅，不移除会话，不干扰同账号其他 ID 或同
   try {
     const h = isolatedHost();
     const peer = isolatedHost();
-    h.seed();
+    h.seed(item, true);
     const peerItem: EngineQueueItem = {
       messageId: 'peer-cold', at: 1, mode: 'queue', source: 'user',
       content: [{ type: 'text', text: '仅远端冷队列' }],
@@ -320,7 +325,8 @@ it('重开只退旧订阅，不移除会话，不干扰同账号其他 ID 或同
     await sibling.send(msg('sibling'));
     expect(peer.f.requests).toHaveLength(0);
     await away.send(msg('away'));
-    await nextTurn();
+    // 排在冷队首后面只等受理，驱动启动可能跨多个事件循环。等队列清空再核对全部请求。
+    await vi.waitFor(() => expect(remote.state().queue).toEqual([]));
     expect(h.f.requests).toMatchObject([{ messages: [msg('sibling')] }]);
     expect(peer.f.requests).toHaveLength(2);
     expect(peer.f.requests[0]!.messages).toHaveLength(1);
@@ -348,7 +354,7 @@ it('旧未标记队列正常恢复，原实例经 configure 换号后仍能在�
     h.seed();
     const main = await h.mains.resume('s');
     const s = await h.registry.session('s');
-    await s.resumeQueue(() => true);
+    await s.sendNow(item.messageId);
     await nextTurn();
     expect(h.f.requests).toMatchObject([{ messages: [{ messageId: item.messageId, content: item.content }] }]);
     expect(h.store.pending('s')).toEqual([]);

@@ -1,6 +1,7 @@
 // 主会话与引擎之间共用的类型和少量纯函数。
 import type { SetupIssue } from '@cosyee/shared';
 import {
+  isMainEffort,
   type AccountFamily,
   type AppliedSettings,
   type Decision,
@@ -9,7 +10,6 @@ import {
   type PendingPrompt,
   type PermissionMode,
   type PromptCountdownSettings,
-  type QueueItem,
   type RunStatus,
   type SessionConfig,
   type StopKind,
@@ -73,8 +73,6 @@ export interface RunnerHooks {
   onStopped?(info: RunnerStopInfo): void;
   /** 本轮以成功 result 正常收尾（用于清除之前的错误停止记录） */
   onTurnOk?(): void;
-  /** 排队消息列表变了（完整快照）：新排入、开始执行、被撤回、进程退出 */
-  onQueue?(items: QueueItem[]): void;
   /** 待用户回应的请求（AskUserQuestion / ExitPlanMode / EnterPlanMode / confirm_intent）变了（完整快照） */
   onPrompts?(items: PendingPrompt[]): void;
   /** 会话纪要列表变了（完整快照） */
@@ -173,7 +171,7 @@ const MODEL_RE = /^[A-Za-z0-9._:/@+[\]-]{1,120}$/;
 
 export function validateConfig(c: SessionConfig): void {
   if (!c || typeof c.model !== 'string' || !MODEL_RE.test(c.model)) throw new Error('model 不合法');
-  if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(c.effort)) throw new Error('effort 不合法');
+  if (!isMainEffort('claude', c.effort)) throw new Error('effort 不合法');
   if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
 }
 

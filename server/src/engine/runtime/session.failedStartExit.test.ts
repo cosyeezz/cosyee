@@ -1020,7 +1020,8 @@ it.each(['普通', '旧计划'])('集成：%s 开轮的 SQL 条数包含一次�
     const confirmations = queries.filter(q => q.startsWith("UPDATE delivery_receipts SET state='confirmed'"));
     expect(confirmations).toHaveLength(1);
     expect(confirmations[0]).toMatch(/\bAND state='reserved'\s+RETURNING\b/);
-    expect(queries).toHaveLength(mode === '普通' ? 9 : 10);
+    expect(queries.filter(q => q === 'DELETE FROM openings WHERE s=?')).toHaveLength(1);
+    expect(queries).toHaveLength(mode === '普通' ? 10 : 11);
     expect(s.current.requests).toEqual([]);
   } finally { await f.dispose(); f.release('next'); }
 });

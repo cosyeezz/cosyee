@@ -1,4 +1,4 @@
-import { DELEGATE_EFFORTS, type ApiModelMap, type CliModel, type DelegateEffort, type Effort, MODEL_ALIASES } from './protocol.ts';
+import { DELEGATE_EFFORTS, isSafeEffortValue, type ApiModelMap, type CliModel, type DelegateEffort, type Effort, MODEL_ALIASES } from './protocol.ts';
 
 export interface ModelOption {
   /** 传给 --model 的值 */
@@ -292,7 +292,7 @@ export function validDefaultEffort(model: ModelListItem | null | undefined): str
 /**
  * 动态模型的强度适配：当前值仍可用（任意字符串）则原样保留；
  * 否则优先模型 defaultEffort；再按内置档位顺序找最近档；都不行取返回的第一个可用档。
- * 模型没有可用档位时保留当前值（与旧行为一致，不伪造档位）。
+ * 指定 emptyEffort 时只认合法档位，无可用档位就返回它；未声明档位不等于没有档位。
  */
 export function fitEffortForModel(
   current: string | null | undefined,
@@ -302,10 +302,6 @@ export function fitEffortForModel(
 ): string | undefined {
   const cur = typeof current === 'string' && current.trim() ? normalizeEffortId(current) : undefined;
   const fb = typeof fallback === 'string' && fallback.trim() ? normalizeEffortId(fallback) : undefined;
-  if (model && Array.isArray(model.efforts)) {
-    const declared = normalizeEffortList(model.efforts) ?? [];
-    if (!declared.length && emptyEffort) return normalizeEffortId(emptyEffort);
-  }
   if (model && !Array.isArray(model.efforts)) {
     const unsupported = new Set(normalizeEffortList(model.unsupportedEfforts) ?? []);
     if (cur && !unsupported.has(cur)) return cur;
@@ -318,11 +314,11 @@ export function fitEffortForModel(
   }
   const lists = modelEffortLists(model);
   if (!model || !lists) return cur ?? fb;
-  const { supported } = lists;
-  if (!supported.length) return cur ?? fb;
+  const supported = emptyEffort === undefined ? lists.supported : lists.supported.filter(isSafeEffortValue);
+  if (!supported.length) return emptyEffort === undefined ? cur ?? fb : normalizeEffortId(emptyEffort);
   if (cur && supported.includes(cur)) return cur;
   const def = validDefaultEffort(model);
-  if (def) return def;
+  if (def && supported.includes(def)) return def;
   const nearest = (want: string | undefined): string | undefined => {
     if (!want) return undefined;
     const i = DYNAMIC_EFFORT_ORDER.indexOf(want as (typeof DYNAMIC_EFFORT_ORDER)[number]);

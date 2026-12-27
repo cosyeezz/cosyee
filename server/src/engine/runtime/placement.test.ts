@@ -8,9 +8,11 @@ import {
   fault, type DriverContext, type DriverStart, type EgressBindings, type EngineDriver, type Link,
   type SandboxHost,
 } from '../contract.js';
+import { forwardFetch } from './forward.js';
 import { createEngineRegistry, type RuntimeRegistry, type SandboxClient } from './index.js';
 import { fakeAdapter } from './fake-adapter.js';
 import { memoryPair } from './fake-link.js';
+import { testMailbox } from '../testing/mailbox.js';
 import { createTestResources } from './testing.js';
 import { NamespaceNetworks } from '../../egress/network.js';
 import { memoryLink, waitFor } from '../../vm/testkit.js';
@@ -68,7 +70,8 @@ function setup(pair: readonly Link[] = memoryPair()) {
   resources.resolve = async (o) => ({ ...await resolve(o), mounts: [resource] });
   const starts: DriverStart[] = [];
   const release = vi.fn<EngineDriver['release']>(async () => {});
-  const registry = createEngineRegistry({ machine, bindings, database: ':memory:', resources,
+  const registry: RuntimeRegistry = createEngineRegistry({ machine, bindings, database: ':memory:', resources,
+    createMailbox: testMailbox(() => registry),
     route: {
       routeOf: () => namespaceId === null
         ? { place: 'host' }
@@ -164,6 +167,19 @@ function nextData(socket: Socket) {
 }
 
 describe('账号放置', () => {
+  it('响应体读取出错与取消同时发生只释放一次', async () => {
+    const release = vi.fn();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(c) { source = c; } });
+    const response = await forwardFetch({ enter: async () => release }, ref, undefined, async () => new Response(body));
+    const reader = response.body!.getReader();
+    const pending = reader.read();
+    source.error(new Error('断流'));
+    await expect(reader.cancel()).rejects.toThrow('断流');
+    expect((await pending).done).toBe(true);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
   it.each(['read', 'cancel'])('后台响应体 %s 前保持租约，结束后只释放一次', async action => {
     const f = setup();
     const release = vi.fn();

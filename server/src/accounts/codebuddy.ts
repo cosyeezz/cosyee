@@ -48,7 +48,7 @@ import { currentModelQuota, loadQuotaFile, saveQuotaFile, scanTranscriptQuota } 
 import type { AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
-import { EngineFault, fault, type DriverProcess } from '../engine/contract.js';
+import { EngineFault, fault, vmStopped, type DriverProcess } from '../engine/contract.js';
 import type { VmLogin } from './index.js';
 import { isolatedAccountsRoot, isIsolatedDir } from './isolated.js';
 import type { AccountPlace } from '@cosyee/shared';
@@ -892,13 +892,13 @@ export class CodeBuddyAccounts {
     if (!use) return false;
     let closed: Promise<void> | undefined;
     const result = (async () => {
-      const res = guest ? await this.probeGuest(id, signal).catch((): CodeBuddyProbeResult => ({ kind: 'error' }))
+      const res = guest ? await this.probeGuest(id, signal).catch((e): CodeBuddyProbeResult | null => vmStopped(e) ? null : { kind: 'error' })
         : await this.probeDir(dir, signal, (done) => { closed = done; });
-      if (guest && !this.deps.vmRunning?.()) return false;
+      if (!res || (guest && !this.deps.vmRunning?.())) return false;
       if (this.disposed || signal.aborted || this.isLoggingIn(id) || credKey !== this.credKey(dir)) return false;
       const revision = this.db.revision;
       const current = this.db.get(key);
-      if (!current || current.generation !== generation || current.dir !== dir || current.identityHash !== row.identityHash
+      if (!current || current.generation !== generation || current.place !== row.place || current.dir !== dir || current.identityHash !== row.identityHash
         || !this.matchesIdentity(current) || (res.kind === 'ok' && res.loggedIn && res.uidHash !== cred.uidHash)
         || (current.observation?.login.checkedAt ?? -1) > at) return false;
       const register = !row.identityHash && res.kind === 'ok' && res.loggedIn && !!res.uidHash;
@@ -970,13 +970,17 @@ export class CodeBuddyAccounts {
     const abort = AbortSignal.any([signal, controller.signal]);
     try {
       const proc = await this.deps.vmProbe(id, abort);
+      let result: CodeBuddyProbeResult;
       try {
         abort.throwIfAborted();
-        return await this.readUserInfo(proc.child, abort);
+        result = await this.readUserInfo(proc.child, abort);
       } finally {
         await proc.stop().catch(() => {});
         await proc.exited;
       }
+      // 客体进程的退出码不会是负数，-1 表示与虚拟机的连接断了。
+      if (result.kind === 'error' && (await proc.exited).code === -1) throw fault('TRANSPORT_LOST', '虚拟机连接已断开');
+      return result;
     } finally { this.guestProbes.delete(controller); }
   }
 

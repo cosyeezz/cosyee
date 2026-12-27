@@ -59,6 +59,9 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
     sessions.setFlags({ isDeleted: () => false, pinKind: () => null, engineUsage: id => dual.mainUsage(id) });
     const manager = new Manager({ sessionStore: testSessionStore(), dual, dots, sessions, deferRecover: true, retryPollMs: 0,
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
+    manager['sessionStore'].bind(sessionId, { engine, accountId: account.id });
+    manager['cwdOf'].set(sessionId, cwd);
+    await manager.openMailbox();
     const end = vi.fn(), status = vi.fn();
     const init = { sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
       onSettings() {}, onTurnEnd: end } } as unknown as RunnerInit;

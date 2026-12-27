@@ -13,7 +13,7 @@ import { FakeCli } from '../adapters/acp/fake.js';
 import { withSandboxIO } from '../../vm/client.js';
 import { connectSandbox } from '../runtime/sandbox.js';
 import { RuntimeGate } from '../runtime/gate.js';
-import { createTestResources } from '../runtime/testing.js';
+import { createResourceResolver } from '../resources/application.js';
 import { fault, type EngineSession, type GuestInstall } from '../contract.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools } from './appTools.js';
@@ -40,7 +40,7 @@ it.each([[false, false], [true, false], [true, true]])('CodeBuddy 主会话在�
   const methods: string[] = [];
   guest.intercept = m => { methods.push(m.method); return false; };
   const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: {} as never,
-    createAppTools: o => ({ ...createAppTools(o), resources: createTestResources({ skills: [], mcp: [] }) }),
+    createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
     codebuddy: { accounts: acc, install: async () => ({ kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3' }) },
     installed: () => ({ available: true }),
     routing: { machine: 'local', gate: new RuntimeGate(),
