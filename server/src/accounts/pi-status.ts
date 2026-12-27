@@ -905,14 +905,16 @@ export function piCustomModelsUrl(baseUrl: string): string | null {
   return piCustomModelsEndpoint(baseUrl, 'client_version=1');
 }
 
-async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: string, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+export type PiFetch = (url: string, init: RequestInit) => Promise<Response>;
+
+async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: string, timeoutMs: number, signal?: AbortSignal, request: PiFetch = fetch): Promise<unknown> {
   if (!endpoint) throw new PiModelsFetchError('invalid', undefined, '接口地址不合法');
   const baseOrigin = new URL(normalizeBaseUrl(baseUrl)!).origin;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   timer.unref?.();
   try {
-    const res = await fetch(endpoint, {
+    const res = await request(endpoint, {
       method: 'GET',
       headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
       credentials: 'omit',
@@ -947,8 +949,8 @@ async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: str
  * 安全读取普通 /models 全量模型列表：
  * 不跟随重定向、只向同源发 Key、限制超时/大小；兼容 {data:[{id}]} / {models:[...]}。
  */
-export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS, signal?: AbortSignal): Promise<string[]> {
-  const body = await fetchPiJson(baseUrl, piCustomModelsListUrl(baseUrl), apiKey, timeoutMs, signal);
+export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS, signal?: AbortSignal, request?: PiFetch): Promise<string[]> {
+  const body = await fetchPiJson(baseUrl, piCustomModelsListUrl(baseUrl), apiKey, timeoutMs, signal, request);
   return parsePiModelsListResponse(body).filter(id => safeModelId(id, apiKey));
 }
 
@@ -956,8 +958,8 @@ export async function fetchPiModelsList(baseUrl: string, apiKey: string, timeout
  * 安全读取自定义接口同源 /models?client_version=1：
  * 不跟随重定向、只向同源发 Key、限制超时/大小；响应只按白名单字段解析，不把其它远端字段带进配置。
  */
-export async function fetchPiModelsCatalog(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS): Promise<PiCatalogModel[]> {
-  const body = await fetchPiJson(baseUrl, piCustomModelsUrl(baseUrl), apiKey, timeoutMs);
+export async function fetchPiModelsCatalog(baseUrl: string, apiKey: string, timeoutMs = PI_FETCH_TIMEOUT_MS, signal?: AbortSignal, request?: PiFetch): Promise<PiCatalogModel[]> {
+  const body = await fetchPiJson(baseUrl, piCustomModelsUrl(baseUrl), apiKey, timeoutMs, signal, request);
   return parsePiModelCatalog(body).filter(model => safeModelId(model.id, apiKey));
 }
 
