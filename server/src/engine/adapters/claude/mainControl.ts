@@ -3,23 +3,23 @@ import { ClaudeSession } from './session.js';
 
 type Json = Record<string, unknown>;
 
-/** 未运行时只有切换 MCP 可以启动；读不到原始响应时交还宿主快照。 */
-export async function claudeMainControl(session: { live?: DriverSession; start(): Promise<DriverSession> } | undefined,
-  subtype: string, extra: Json): Promise<Json | null> {
+type ControlSession = { live?: DriverSession; start(): Promise<DriverSession> };
+
+/** 直接返回原始 Promise，宿主在响应兑现时读取快照；未运行时同步回落。 */
+export function claudeMainControl(session: ControlSession | undefined,
+  subtype: string, extra: Json): Promise<Json | null> | null {
   switch (subtype) {
     case 'get_context_usage':
       return session?.live instanceof ClaudeSession ? session.live.rawContext() : null;
     case 'get_settings':
       return session?.live instanceof ClaudeSession ? session.live.rawSettings(extra.background === true) : null;
     case 'mcp_status':
-      return session?.live instanceof ClaudeSession ? session.live.mcpStatus() : {};
+      return session?.live instanceof ClaudeSession ? session.live.mcpStatus() : Promise.resolve({});
     case 'mcp_toggle': {
       if (typeof extra.serverName !== 'string' || !extra.serverName || typeof extra.enabled !== 'boolean') {
         throw fault('INVALID_ARGUMENT', 'MCP 开关参数不合法');
       }
-      const live = session?.live ?? await session?.start();
-      if (!(live instanceof ClaudeSession)) throw fault('UNSUPPORTED', '未提供此控制能力');
-      return live.toggleMcp(extra.serverName, extra.enabled);
+      return toggleMcp(session, extra.serverName, extra.enabled);
     }
     case 'apply_flag_settings': {
       const settings = extra.settings;
@@ -31,8 +31,14 @@ export async function claudeMainControl(session: { live?: DriverSession; start()
     }
     case 'rename_session':
       // 命令行不认时抛错，由上层改为直接写进会话记录。
-      if (session?.live instanceof ClaudeSession && typeof extra.title === 'string') await session.live.rename(extra.title);
-      return {};
+      if (session?.live instanceof ClaudeSession && typeof extra.title === 'string') return session.live.rename(extra.title).then(() => ({}));
+      return null;
     default: return null;
   }
+}
+
+async function toggleMcp(session: ControlSession | undefined, serverName: string, enabled: boolean) {
+  const live = session?.live ?? await session?.start();
+  if (!(live instanceof ClaudeSession)) throw fault('UNSUPPORTED', '未提供此控制能力');
+  return live.toggleMcp(serverName, enabled);
 }

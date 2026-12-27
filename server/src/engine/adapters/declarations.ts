@@ -107,7 +107,7 @@ interface Declaration {
   compact: 'native' | 'host';
   controls: readonly string[];
   control?(session: { live?: DriverSession; start(): Promise<DriverSession> } | undefined,
-    subtype: string, extra: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+    subtype: string, extra: Record<string, unknown>): Promise<Record<string, unknown> | null> | null;
   triggerWindowSources: readonly ContextWindowSource[];
 }
 

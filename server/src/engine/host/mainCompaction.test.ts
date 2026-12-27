@@ -2,11 +2,12 @@ import { testDrainGate } from '../testing/drainGate.js';
 import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { AUTO_CONTINUE_TEXT, formatDelegateNotification, MAIN_ENGINE_IDS, type MainEngineId, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, formatDelegateNotification, MAIN_ENGINES, MAIN_ENGINE_IDS, type MainEngineId, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { notSent, type DriverEvent } from '../contract.js';
+import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
 import { fixture } from '../runtime/fake-adapter.js';
 import { createV2MainEngine, type StartInputs } from './mainEngine.js';
 
@@ -28,6 +29,13 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
   const { store } = f.registry;
   const sessionId = o.sessionId ?? (o.agy ? basename(database, '.sqlite') : 's');
   const type = o.engine ?? (o.claude ? 'claude' : o.agy ? 'agy' : f.type);
+  // 仅在本测试文件登记模拟驱动；使用普通压缩策略，不创建运行时历史投影。
+  if (type === f.type && !Object.hasOwn(MAIN_ENGINES, type)) {
+    Object.defineProperty(MAIN_ENGINES, type, { value: MAIN_ENGINES.pi, configurable: true });
+    Object.defineProperty(ADAPTER_DECLARATIONS, type, {
+      value: { ...ADAPTER_DECLARATIONS.pi, history: 'native' }, configurable: true,
+    });
+  }
   if (!o.database) store.save({ sessionId, kind: 'chat', account: { type, machine: f.registry.machine, accountId: 'a' },
     cwd: '/work', model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1,
     ...(o.agy && { native: { kind: 'session', id: 'original', extra: { pendingSummary: '上一次摘要' } } }) });

@@ -1175,7 +1175,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (typeof extra.title !== 'string') throw fault('UNSUPPORTED', '未提供此控制能力');
         await configure(s, { title: extra.title });
       }
-      const raw = control ? await control(s instanceof Session ? s : undefined, subtype, extra) : null;
+      const response = control?.(s instanceof Session ? s : undefined, subtype, extra);
+      const raw = response ? await response : null;
       if (subtype === 'get_context_usage') {
         if (raw) return { ...raw };
         const ctx = await s.context() ?? state.context;
