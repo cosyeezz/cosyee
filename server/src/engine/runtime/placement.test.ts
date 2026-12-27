@@ -281,6 +281,28 @@ describe('账号放置', () => {
     } finally { await networks.close(); }
   });
 
+  it('命令行待更新时后台读取保留旧值，同时加入的真实发送自己打开', async () => {
+    const f = setup();
+    const engine = await f.registry.get(ref.type);
+    const stale = fault('vm_not_running', '虚拟机命令行待更新');
+    f.open.mockRejectedValueOnce(stale);
+    expect(await engine.modelsIfAvailable()).toBeNull();
+    f.open.mockRejectedValueOnce(stale);
+    expect(await engine.quota()).toBeNull();
+    let reject!: (e: Error) => void;
+    f.open.mockImplementationOnce(() => new Promise((_, no) => { reject = no; }));
+    const read = engine.modelsIfAvailable();
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledTimes(3));
+    const acquire = vi.spyOn(f.registry.options.sandbox!.vmUse, 'acquire');
+    const sent = engine.open({ cwd }).then(s => s.send({ messageId: 'one', content: [{ type: 'text', text: 'x' }] }));
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledWith(expect.objectContaining({ id: expect.stringContaining('site-join:') }), { start: true }));
+    reject(stale);
+    expect(await read).toBeNull();
+    await sent;
+    expect(f.starts).toHaveLength(1);
+    expect(f.open.mock.calls.map(([o]) => o.startVm)).toEqual([false, false, false, undefined]);
+  });
+
   it('虚拟机直连进沙箱；本机目标不受残留虚拟机出口信息影响，未选网络阻断', async () => {
     const f = setup();
     const direct = { mode: 'direct', placement: 'vm', state: 'ok' } as const;

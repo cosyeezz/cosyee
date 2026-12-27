@@ -8,7 +8,7 @@ import { object, readJson, type Json, type ResourceWatch } from './files.js';
 type Mcp = NonNullable<ResourcePolicy['mcp']>;
 type Source = EngineMcpInfo['source'];
 
-function parse(name: string, raw: unknown, env: NodeJS.ProcessEnv, guest: boolean): McpServerSpec | undefined {
+function parse(name: string, raw: unknown, env: NodeJS.ProcessEnv): McpServerSpec | undefined {
   const v = object(raw);
   const type = v.type ?? v.transport;
   const expand = (s: string) => s.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g,
@@ -17,8 +17,7 @@ function parse(name: string, raw: unknown, env: NodeJS.ProcessEnv, guest: boolea
     ['string', 'number', 'boolean'].includes(typeof value) ? [[key, expand(String(value))]] : []));
   if ((type === undefined || type === 'stdio') && typeof v.command === 'string' && v.command.trim()) {
     const args = Array.isArray(v.args) ? v.args.filter((a): a is string => typeof a === 'string').map(expand) : [];
-    return { name, transport: 'stdio', command: expand(v.command), args, env: strings(v.env),
-      ...(guest && typeof v.cwd === 'string' && { cwd: expand(v.cwd) }) };
+    return { name, transport: 'stdio', command: expand(v.command), args, env: strings(v.env) };
   }
   if ((type === 'http' || type === 'sse') && typeof v.url === 'string' && v.url.trim()) {
     return { name, transport: type, url: expand(v.url), headers: strings(v.headers) };
@@ -62,7 +61,7 @@ export function mergeServers(
     const merge = (input: unknown, source: Source) => {
       for (const [name, raw] of Object.entries(object(input))) {
         if (!name.trim() || name === 'cosyee') continue;
-        const spec = parse(name, raw, env, !!r.paths);
+        const spec = parse(name, raw, env);
         if (spec) servers.set(name, { source, spec });
         else servers.delete(name);
       }
@@ -92,7 +91,6 @@ function guestServer(spec: McpServerSpec, paths: NonNullable<ResourceRequest['pa
       || host === '0.0.0.0' || host === '[::]' || host === '[::1]' || /^\[::ffff:7f[\da-f]{2}:/.test(host)) return '该 MCP 只在本机可用，虚拟机会话连不上';
     return spec;
   }
-  if (spec.cwd !== undefined && typeof spec.cwd !== 'string') return '该 MCP 的工作目录无效，虚拟机会话无法启动';
   if (/\.(exe|cmd|bat|ps1)$/i.test(spec.command.trim())) return '虚拟机会话不能运行 Windows 命令';
   const convert = (value: string) => {
     if (!/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(value)) return value;
@@ -102,7 +100,6 @@ function guestServer(spec: McpServerSpec, paths: NonNullable<ResourceRequest['pa
   };
   try {
     return { ...spec, command: convert(spec.command),
-      ...(spec.cwd !== undefined && { cwd: convert(spec.cwd) }),
       ...(spec.args && { args: spec.args.map(convert) }),
       ...(spec.env && { env: Object.fromEntries(Object.entries(spec.env).map(([k, v]) => [k, convert(v)])) }) };
   } catch { return '该 MCP 的 Windows 路径不在虚拟机会话已挂载的目录中'; }

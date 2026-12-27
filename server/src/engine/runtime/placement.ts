@@ -44,6 +44,8 @@ type Site = Awaited<ReturnType<Placement['driver']>> & {
 };
 
 function blocked(cause?: unknown, ref?: AccountRef) {
+  // 后台读取暂时读不到，原样交给调用方保留旧值，不算出口故障。
+  if (cause instanceof EngineFault && cause.code === 'vm_not_running') return cause;
   if (ref && cause instanceof EngineFault && cause.code === 'VM_CLI_REQUIRED') {
     return setupFault(cause.code, cause.message, 'vm', ref, cause);
   }
@@ -256,6 +258,10 @@ export class RuntimePlacement implements Placement {
       );
       try {
         result = await item.ready;
+      } catch (e) {
+        // 读取不更新旧版命令行；真实发送不能跟着失败，改由自己打开并更新。
+        if (!(e instanceof EngineFault) || e.code !== 'vm_not_running') throw e;
+        return await this.site(ref, target, retryClosed, o);
       } finally {
         joinLease.release();
       }

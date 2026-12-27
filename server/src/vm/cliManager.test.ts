@@ -49,6 +49,28 @@ it('旧版并发打开共享沙箱网络更新，安装脚本不清理使用中�
   expect(f.installs[0].slice(7, 9)).toEqual(['netns', 'test']);
   expect(f.installs[0][2]).not.toContain('cli-*');
 });
+it('后台读取不下载也不等在途更新，冷却期内仍可用旧版读取', async () => {
+  const f = fixture(old);
+  await expect(f.manager.open('claude', net, false)).rejects.toMatchObject({ code: 'vm_not_running' });
+  expect(f.installs).toHaveLength(0);
+  f.hang = true;
+  const opening = f.manager.open('claude', net);
+  await vi.waitFor(() => expect(f.installs).toHaveLength(1));
+  await expect(f.manager.open('claude', net, false)).rejects.toMatchObject({ code: 'vm_not_running' });
+  await f.manager.cancel('claude');
+  expect((await opening).root).toBe(old);
+  expect((await f.manager.open('claude', net, false)).root).toBe(old);
+  expect(f.installs).toHaveLength(1);
+});
+it('从未安装时后台读取不等在途安装', async () => {
+  const f = fixture();
+  f.hang = true;
+  const done = f.manager.start('claude');
+  await vi.waitFor(() => expect(f.installs).toHaveLength(1));
+  await expect(f.manager.open('claude', net, false)).rejects.toMatchObject({ code: 'VM_CLI_REQUIRED' });
+  await f.manager.cancel('claude');
+  await done;
+});
 it('更新失败沿用旧版、隐藏原始输出，十分钟后才重试', async () => {
   const f = fixture(old);
   f.fail = true;

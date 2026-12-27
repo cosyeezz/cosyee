@@ -32,11 +32,12 @@ export class CliManager {
     finally { lease.release(); }
   }
 
-  async open(type: string, net: string) {
+  /** update 为 false 是后台读取：不下载、也不等在途安装，待更新时按读不到处理，调用方保留旧值。 */
+  async open(type: string, net: string, update = true) {
     const spec = await this.specOf(type);
     const found = await checkCli(this.vm, spec);
     if (found.state === 'missing') {
-      const pending = this.jobs.get(type);
+      const pending = update && this.jobs.get(type);
       if (!pending || (await pending.done).state !== 'current') throw fault('VM_CLI_REQUIRED', VM_CLI_REQUIRED_MESSAGE);
     }
     const command = '/cli/bin/' + spec.bin;
@@ -45,6 +46,7 @@ export class CliManager {
       const last = this.failures.get(type);
       const cooling = last?.target === target && last.retryAt > Date.now();
       const job = this.jobs.get(type);
+      if (!update && (job || !cooling)) throw fault('vm_not_running', '虚拟机命令行待更新，打开会话时会自动更新');
       const result = job ? await job.done : cooling ? last.view : await this.run(type, { spec, net });
       if (this.closed) throw fault('CANCELLED', '应用正在退出');
       // driver.init 核对的是两端的安装描述版本；回退只换挂载目录，实际状态由 status 展示。

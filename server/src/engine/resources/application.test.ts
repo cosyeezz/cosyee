@@ -81,14 +81,14 @@ describe('虚拟机里的主会话资源', () => {
     const add = [remote, ...local.map(host => ({ name: host, transport: 'http' as const, url: `http://${host}/mcp` })),
       ...['exe', 'CMD', 'bat', 'ps1'].map(ext => stdio(ext, 'run.' + ext)), stdio('unc', '\\\\server\\share\\run'),
       stdio('outside', other), { ...stdio('badArg'), args: [other] }, { ...stdio('badEnv'), env: { FILE: other } },
-      { ...stdio('badCwd'), cwd: other }, stdio('python', 'python'), stdio('npx', 'npx'),
-      { ...stdio('tool', path.join(cwd, 'run')), cwd, args: [script, '--file=' + other], env: { FILE: script } }];
+      stdio('python', 'python'), stdio('npx', 'npx'),
+      { ...stdio('tool', path.join(cwd, 'run')), args: [script, '--file=' + other], env: { FILE: script } }];
     const service = createResourceResolver(() => ({ configDir: accountDir, pluginDir, definitions: [], prompt: () => '',
       policy: { skills: { 'cosyee:mine': 'on' }, mcp: { add } } }));
     const r = request({ type });
     const { resources } = await service.resolve(r);
     expect(resources.mcp).toEqual([remote, stdio('python', 'python'), stdio('npx', 'npx'), {
-      ...stdio('tool', paths.toGuest(path.join(cwd, 'run'))), cwd: paths.toGuest(cwd),
+      ...stdio('tool', paths.toGuest(path.join(cwd, 'run'))),
       args: [paths.toGuest(script), '--file=' + other], env: { FILE: paths.toGuest(script) },
     }]);
     const list = await service.mcp!(r);
