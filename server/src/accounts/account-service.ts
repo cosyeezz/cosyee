@@ -356,7 +356,8 @@ export class AccountService implements AccountSnapshots {
           || (o.authMode === 'apiKey' && (!wallet || o.origin))) return observed;
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。
       // DSH 仅首次播种登录；钱包请求自身核对凭据和身份哈希。
-      if (!observed && !wallet && (family !== 'claude' || seed)) return false;
+      // 虚拟机停机时不读登录，与下面取不到额度一样不算失败，否则开机后还要等完退避才更新。
+      if (!observed && !wallet && (family !== 'claude' || seed)) return !manual && ownsVmDirectory(kindOfRecord(row), row.dir);
       const { sample, at: fullAt } = fullSample(o);
       if (!immediate && !manual && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
         return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);

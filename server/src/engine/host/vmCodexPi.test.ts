@@ -76,12 +76,13 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 2 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
-    let running = true;
+    let running = true, skew = 0;
     const resolveCodex = vi.fn(() => installed ? { execPath: 'host-only' } as never : null);
-    const readRateLimits = vi.fn(async () => ({ rateLimits: { primary: { usedPercent: 35 } } }));
+    const readRateLimits = vi.fn(async (_o: { account: { id: string } }) => ({ rateLimits: { primary: { usedPercent: 35 } } }));
+    const guestReads = () => readRateLimits.mock.calls.filter(([o]) => o.account.id === key.id).length;
     const runTest = vi.fn(async (_o: { startVm?: boolean; account: { id: string } }) => ({ ok: true, model: 'base', ms: 1 }));
     const acc = new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
-      isVmAccount: id => id === key.id, vmRunning: () => running, readRateLimits, runTest });
+      isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readRateLimits, runTest });
     onTestFinished(async () => { acc.dispose(); await cleanup(); });
     expect(acc.activeId()).toBe(key.id);
     expect(acc.activeLoggedIn()).toBe(true);
@@ -92,23 +93,36 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
     const old = store.accountDb.get(key)?.observation;
     running = false;
+    // 缓存已过期，停机时仍不读。
+    skew += 2 * 3600_000;
     expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(false);
+    expect(resolveCodex).not.toHaveBeenCalled();
+    acc.list(); // 列表本身要看本机装没装
+    resolveCodex.mockClear();
     await acc.observeLocalLogin(key.id, 1, signal);
-    expect(readRateLimits).toHaveBeenCalledTimes(1);
+    expect(guestReads()).toBe(1);
     expect(runTest).not.toHaveBeenCalled();
     expect(store.accountDb.get(key)?.observation).toEqual(old);
     acc.setResetProbe(key.id, true);
     await new Promise(resolve => setImmediate(resolve));
     expect(runTest).not.toHaveBeenCalled();
-    expect(readRateLimits).toHaveBeenCalledTimes(1);
+    expect(guestReads()).toBe(1);
     acc.setResetProbe(key.id, false);
     expect((await acc.testAccount(key.id)).ok).toBe(true);
+    expect(guestReads()).toBe(2); // 用户主动测试成功后顺带刷新一次额度
     // 界面“测试连接”对订阅账号走手动探测，停机时也由用户这一下申请启动。
     expect(acc.runResetProbe(key.id).state).toBe('sending');
     await waitFor(() => runTest.mock.calls.length === 2);
     for (const [o] of runTest.mock.calls) expect(o).toMatchObject({ startVm: true });
     acc.setResetProbe(key.id, false);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(guestReads()).toBe(2);
     expect(resolveCodex).not.toHaveBeenCalled();
+    // 开机后列表照常触发过期账号的后台采集，本机没装命令行也一样。
+    running = true;
+    skew += 2 * 3600_000;
+    acc.list();
+    await waitFor(() => guestReads() === 3);
     await acc.switchTo('host0001');
     expect(acc.activeId()).toBe(installed ? 'host0001' : key.id);
     await acc.remove('host0001');
