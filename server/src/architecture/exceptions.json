@@ -120,7 +120,7 @@
     {
       "file": "server/src/stops.ts",
       "count": 3,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+      "reason": "额度压缩旧快照的绑定格式固定：claude 只读 boundAccount，配置不得指向其他引擎；engine.binding 不接受 Claude，避免恢复时混用两种格式"
     },
     {
       "file": "server/src/usage.ts",

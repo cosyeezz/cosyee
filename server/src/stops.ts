@@ -1,6 +1,6 @@
 // 会话因错误停止的记录与错误分类。
 // 数据存在 state.json 的 stops 里，按 sessionId 索引；服务重启时把 retrying 状态的记录改回 waiting。
-import { storedMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
+import { DEFAULT_MAIN_ENGINE, storedMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
 import type { StateStore } from './workspaces.js';
 
 /** 额度用尽时在 resetsAt 之后额外等待的缓冲时间（毫秒） */
@@ -108,7 +108,7 @@ function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | 
   if (phase !== 'switching-out' && phase !== 'compacting' && phase !== 'switching-back') return;
   if (!isCompactTarget(target) || !nonempty(originalAccount) || originalAccount === target.account) return;
   const effortEngine = c?.engine ?? (b?.kind === 'engine' && b.binding ? b.binding.engine : undefined);
-  const effort = storedMainEffort(isMainEngineId(effortEngine) ? effortEngine : 'claude', c?.effort);
+  const effort = storedMainEffort(isMainEngineId(effortEngine) ? effortEngine : DEFAULT_MAIN_ENGINE, c?.effort);
   if (!nonempty(c?.model) || !effort) return;
   let originalBinding: QuotaCompactSnapshot['originalBinding'];
   if (b?.kind === 'claude' && (b.boundAccount === null || nonempty(b.boundAccount))) {
