@@ -1,5 +1,7 @@
 import path from 'node:path';
+import type { NativeSessionRef } from '../contract.js';
 import { isMainEngineId, type ContextWindowSource, type LedgerAccountKind, type MainEngineId, type OptionalCap, type PromptSegment, type ToolLoadEntry } from '@cosyee/shared';
+import { agyRotationCompleted } from './agy/rotation.js';
 import { agyCatalog, agyPrompt } from './agy/catalog.js';
 import { codexCatalog } from './codex/catalog.js';
 import { claudeStorage } from './claude/storage.js';
@@ -28,6 +30,11 @@ interface HostPolicy {
   cancel: 'normal' | 'pool' | 'fast';
   watchdog: 'first' | 'progress' | 'quiet';
   compactTimeoutMs: number;
+  compactRestart?: { product: string; ignoreAwaited?: boolean };
+  compactByHook?: boolean;
+  compactWithoutFocus?: boolean;
+  rotationCompleted?(previous: string | undefined, native?: NativeSessionRef | null): boolean;
+  configureBeforeLoad?: boolean;
 }
 const ordinary: HostPolicy = { cancel: 'normal', watchdog: 'first', compactTimeoutMs: 300_000 };
 
@@ -54,6 +61,7 @@ interface Declaration {
     gatewayDomain?: boolean;
   };
   host: HostPolicy;
+  history: 'native' | 'runtime';
   directory: 'bound' | 'directory' | 'site';
   storage: typeof claudeStorage | typeof codexStorage | typeof piStorage | { kind: 'session' | 'acp' };
   text: {
@@ -104,8 +112,9 @@ const declarations = {
   claude: {
     cli: { bin: 'claude', files: (s, env) => single(s.findClaude(env)), executable: true,
       windows: { name: '@anthropic-ai/claude-code', entry: 'cli.js' } },
-    directory: 'bound', storage: claudeStorage,
+    directory: 'bound', storage: claudeStorage, history: 'native',
     host: { ...ordinary, spawn: 'sdk', autoTurnExitPlan: true, watchdog: 'progress', compactTimeoutMs: 600_000,
+      compactRestart: { product: 'Claude Code', ignoreAwaited: true }, compactByHook: true,
       quotaSuffix: retryAt => retryAt !== null ? `usage limit reached|${Math.round(retryAt)}` : 'usage limit reached' },
     text: { slot: 'single', lowest: 'low', fallbackKind: 'subscription', shortEffort: 'standard' },
     policy: {
@@ -129,10 +138,12 @@ const declarations = {
         const value = (name: string) => args[args.indexOf(name) + 1] ?? '';
         return args.includes('--gemini-dir') ? path.join(value('--gemini-dir'), value('--app-data-dir')) : undefined;
       } },
-    directory: 'site', storage: { kind: 'session' },
-    host: { ...ordinary, spawn: 'acp', quotaSuffix(retryAt, now, duration) {
-      return retryAt !== null ? `额度已用完，约 ${duration(retryAt - now)} 后重置` : '额度已用完';
-    } },
+    directory: 'site', storage: { kind: 'session' }, history: 'runtime',
+    host: { ...ordinary, spawn: 'acp', configureBeforeLoad: true,
+      compactRestart: { product: 'Agy' }, rotationCompleted: agyRotationCompleted,
+      quotaSuffix(retryAt, now, duration) {
+        return retryAt !== null ? `额度已用完，约 ${duration(retryAt - now)} 后重置` : '额度已用完';
+      } },
     text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription' },
     policy: {
       catalog: agyCatalog, prompt: agyPrompt, hideIdleTools: true,
@@ -151,7 +162,7 @@ const declarations = {
         const info = s.resolveCodexInfo(env);
         return info ? [info.execPath, info.rawPath] : [];
       } },
-    directory: 'directory', storage: codexStorage,
+    directory: 'directory', storage: codexStorage, history: 'runtime',
     host: { ...ordinary, spawn: 'app-server', cancel: 'pool' },
     text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription', persistent: true },
     policy: {
@@ -172,7 +183,7 @@ const declarations = {
         const info = s.resolvePiInfo(env);
         return info ? [info.cliJs ?? info.rawPath, ...info.pkgRoot ? [path.join(info.pkgRoot, 'package.json')] : []] : [];
       } },
-    directory: 'site', storage: piStorage,
+    directory: 'site', storage: piStorage, history: 'runtime',
     host: { ...ordinary, spawn: 'rpc', cancel: 'fast', watchdog: 'quiet' },
     text: { slot: 'single', lowest: 'none', fallbackKind: 'api', warmSettingsModel: true },
     policy: {
@@ -190,7 +201,7 @@ const declarations = {
         const info = s.resolveCodeBuddyInfo(env);
         return info ? [info.execPath, info.rawPath, manifest(info.execPath)] : [];
       } },
-    directory: 'site', storage: { kind: 'acp' },
+    directory: 'site', storage: { kind: 'acp' }, history: 'runtime',
     host: { ...ordinary, spawn: 'acp' },
     text: { slot: 'reusable', lowest: 'none', fallbackKind: 'subscription' },
     policy: {
@@ -216,8 +227,8 @@ const declarations = {
         const info = s.resolveDshInfo(env);
         return info ? [info.binJs, manifest(info.binJs)] : [];
       } },
-    directory: 'site', storage: { kind: 'acp' },
-    host: { ...ordinary, spawn: 'acp' },
+    directory: 'site', storage: { kind: 'acp' }, history: 'runtime',
+    host: { ...ordinary, spawn: 'acp', compactRestart: { product: 'DeepSeek Harness' }, compactWithoutFocus: true },
     text: { slot: 'reusable', lowest: 'none', fallbackKind: 'api' },
     policy: { differences: {}, limitation: '只支持插件粒度，不把插件编号冒充工具名' },
     optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
@@ -225,7 +236,7 @@ const declarations = {
   kirocli: {
     cli: { bin: 'kiro-cli', files: (s, env) => single(s.resolveKiroCli(env)), executable: true,
       isolatedHome: (_, env) => env?.KIRO_HOME },
-    directory: 'site', storage: { kind: 'acp' },
+    directory: 'site', storage: { kind: 'acp' }, history: 'runtime',
     host: { ...ordinary, spawn: 'acp' },
     text: { slot: 'reusable', fallbackKind: 'kiro' },
     policy: {
