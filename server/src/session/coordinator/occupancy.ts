@@ -1,7 +1,8 @@
 type Occupant = 'turn' | 'compact' | 'quota-compact' | 'handoff' | 'switch-account' | 'drain' | 'replace' | 'purge' | 'exclusive' | 'unknown';
-type Request = 'send' | 'stop' | 'retry' | 'compact' | 'handoff' | 'switch-account' | 'configure' | 'delete';
+export type Held = Exclude<Occupant, 'exclusive'> | { exclusive: string };
+export type Request = 'send' | 'stop' | 'retry' | 'compact' | 'handoff' | 'switch-account' | 'configure' | 'delete';
 type Decision = { action: 'allow' | 'wait' | 'join' } | { action: 'reject'; error: string };
-type Options = { sameTarget?: boolean; run?: boolean; quota?: boolean };
+export type Options = { exclusiveOperation?: boolean; sameTarget?: boolean; run?: boolean; quota?: boolean };
 const allow = { action: 'allow' } as const;
 const wait = { action: 'wait' } as const;
 const join = { action: 'join' } as const;
@@ -32,10 +33,10 @@ const rules = {
     handoff: wait, 'switch-account': quota, configure: quota, delete: pending },
   handoff: { send: wait, stop: allow, retry: busy, compact: manual(reject('会话正在交接，暂时无法压缩')),
     handoff: join, 'switch-account': handing, configure: handing, delete: pending },
-  // executeRetry / isSessionIdleForRetry 未覆盖换号排空前的窗口，按 sessionHold 取严。
+  // 普通换号从 validating 起允许用户选配置，失败由 notePicked 还原；借号走 quota-compact。
   'switch-account': { send: wait, stop: allow, retry: reject('会话正在切换账号'), compact: manual(reject('会话正在换号，暂时无法压缩')),
     handoff: wait, 'switch-account': (opts: Options) => opts.sameTarget ? join : reject('该会话正在切换账号'),
-    configure: reject('会话正在切换账号'), delete: pending },
+    configure: (opts: Options) => opts.exclusiveOperation ? reject('会话正在切换账号') : allow, delete: pending },
   // 独立排空按 sessionHold 取严，不让 performAccountSwitch 复用别人的 drainSession。
   drain: { send: wait, stop: allow, retry: reject('服务正在关闭'), compact: manual(reject('会话正在排空，暂时无法压缩')),
     handoff: wait, 'switch-account': restart, configure: restart, delete: pending },
@@ -55,7 +56,20 @@ const rules = {
     configure: unresolved, delete: pending },
 } satisfies Record<Occupant, Record<Request, Decision | typeof exclusive | ((opts: Options) => Decision)>>;
 
-export function occupancy(held: Exclude<Occupant, 'exclusive'> | { exclusive: string }, request: Request, opts: Options = {}): Decision {
+const rank = { allow: 0, wait: 1, join: 2, reject: 3 };
+
+/** facts 按拒绝文案优先级排列，同级保留第一项。 */
+export function decide(facts: Held[], request: Request, opts?: Options): Decision {
+  let result: Decision = allow;
+  for (const fact of facts) {
+    const next = occupancy(fact, request, opts);
+    if (next.action === 'reject') return next;
+    if (rank[next.action] > rank[result.action]) result = next;
+  }
+  return result;
+}
+
+export function occupancy(held: Held, request: Request, opts: Options = {}): Decision {
   if (typeof held === 'object') {
     const rule = rules.exclusive[request];
     return typeof rule === 'function' ? rule(held.exclusive) : rule;

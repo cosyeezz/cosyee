@@ -1,5 +1,45 @@
 import { expect, it } from 'vitest';
 import { occupancy } from './occupancy.js';
+import { Drains, type DrainPorts } from './drain.js';
+
+function withFlow(extra: Partial<ReturnType<DrainPorts['flow']>>, turn = true) {
+  return new Drains({ runners: new Map(turn ? [['s', { status: 'running' }]] : []),
+    flow: () => ({ switching: false, handoff: false, quota: false, compact: false, paused: false, ...extra }),
+  } as unknown as DrainPorts, () => {});
+}
+
+it('换号+整轮：同目标并入优先于等待，run 拒绝优先于并入，普通换号允许配置', () => {
+  const d = withFlow({ switching: true, replacing: Promise.resolve() });
+  expect(d.occupants('s')).toEqual(['switch-account', 'turn']);
+  expect(d.admit('s', 'switch-account', { sameTarget: true })).toEqual({ action: 'join' });
+  expect(d.admit('s', 'switch-account', { sameTarget: true, run: true })).toEqual({ action: 'reject', error: '会话正在执行中，无法直接执行' });
+  expect(d.admit('s', 'configure')).toEqual({ action: 'allow' });
+  expect(d.admit('s', 'retry')).toEqual({ action: 'reject', error: '会话正在切换账号' });
+});
+it('交接+整轮：交接并入，内部换号不另算', () => {
+  const d = withFlow({ handoff: true, switching: true, internalSwitch: true });
+  expect(d.occupants('s')).toEqual(['handoff', 'turn']);
+  expect(d.admit('s', 'handoff')).toEqual({ action: 'join' });
+  expect(d.admit('s', 'compact')).toEqual({ action: 'reject', error: '会话正在交接，暂时无法压缩' });
+});
+it('额度压缩+换号：借号和压缩只算额度占用', () => {
+  const d = withFlow({ quota: true, compact: true, switching: true, internalSwitch: true }, false);
+  expect(d.occupants('s')).toEqual(['quota-compact']);
+  expect(d.admit('s', 'configure')).toEqual({ action: 'reject', error: '会话正在压缩并切回原账号' });
+  expect(d.admit('s', 'send')).toEqual({ action: 'wait' });
+});
+it('独占+换号：独占文案优先，发送等待，永久删除优先拒绝', () => {
+  const d = withFlow({ exclusive: '回退', switching: true }, false);
+  expect(d.admit('s', 'switch-account')).toEqual({ action: 'reject', error: '会话正在回退' });
+  expect(d.admit('s', 'send')).toEqual({ action: 'wait' });
+  expect(withFlow({ exclusive: '回退', purge: true }).admit('s', 'send')).toEqual({ action: 'reject', error: '会话正在永久删除' });
+});
+it('投递不明+整轮：交接拒绝优先于等待，重试取整轮文案', () => {
+  const d = withFlow({ unknown: () => true });
+  expect(d.admit('s', 'handoff')).toEqual({ action: 'reject', error: '上次投递尚未确认，暂时无法交接' });
+  expect(d.admit('s', 'retry')).toEqual({ action: 'reject', error: '会话正在执行中，无法重试' });
+  expect(d.admit('s', 'send')).toEqual({ action: 'wait' });
+});
 
 const requests = ['send', 'stop', 'retry', 'compact', 'handoff', 'switch-account', 'configure', 'delete'] as const;
 const busy = '会话正在执行中，无法重试';
@@ -13,7 +53,7 @@ const cases = [
   ['compact', 'wait', 'allow', busy, '已有压缩进行中', 'wait', '请先处理当前压缩请求，再切换账号', '已有压缩进行中', pending],
   ['quota-compact', 'wait', 'allow', busy, '正在额度压缩，暂时无法手动压缩', 'wait', quota, quota, pending],
   ['handoff', 'wait', 'allow', busy, '会话正在交接，暂时无法压缩', 'join', '会话正在交接', '会话正在交接', pending],
-  ['switch-account', 'wait', 'allow', '会话正在切换账号', '会话正在换号，暂时无法压缩', 'wait', '该会话正在切换账号', '会话正在切换账号', pending],
+  ['switch-account', 'wait', 'allow', '会话正在切换账号', '会话正在换号，暂时无法压缩', 'wait', '该会话正在切换账号', 'allow', pending],
   ['drain', 'wait', 'allow', '服务正在关闭', '会话正在排空，暂时无法压缩', 'wait', '会话正在等待重启', '会话正在等待重启', pending],
   ['replace', 'wait', 'allow', 'wait', 'wait', 'wait', '会话正在更换进程，暂时无法切换账号', 'wait', pending],
   ['purge', purge, 'allow', purge, purge, purge, purge, purge, purge],
@@ -31,6 +71,7 @@ for (const [held, ...row] of cases) {
 }
 
 it('同目标换号共用结果', () => {
+  expect(occupancy('switch-account', 'configure', { exclusiveOperation: true })).toEqual({ action: 'reject', error: '会话正在切换账号' });
   expect(occupancy('switch-account', 'switch-account', { sameTarget: true })).toEqual({ action: 'join' });
 });
 

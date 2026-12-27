@@ -796,7 +796,7 @@ it('热会话已经调用驱动、尚未收到开轮回执时，换号排空等�
   try {
     await until(() => vi.mocked(live.prompt).mock.calls.length === 1);
     expect(box.messageState(SID, second)).toBe('delivering');
-    expect(manager['switchConflict'](SID)).toBeUndefined();
+    expect(manager.coordinator.admit(SID, 'switch-account')).toEqual({ action: 'wait' });
     expect(runner.status).not.toBe('idle');
     const drained = manager.coordinator.drainSession(SID, { reason: 'account' });
     expect(manager.coordinator.waiting(SID)).toBe(true);

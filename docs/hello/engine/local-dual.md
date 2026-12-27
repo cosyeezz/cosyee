@@ -29,6 +29,7 @@ paths:
 ---
 
 ## 概要
+- `session/coordinator/drain.ts` 的 `occupants` 给状态和准入提供占用事实，`occupancy.ts` 按拒绝、并入、等待、允许取最严。换号从 validating 起暂扣发送，但普通换号全程允许用户选配置，由 `notePicked` 保留回滚选择；借号压缩拒绝配置。独占与更换进程复用信箱暂扣，永久删除拒绝受理。
 
 - `engine/host/claudeAccounts.ts` 提供 Claude 账号目录、隔离判断与 API 环境写入。主运行时使用账号服务合并后的配置，返回空时不回读文件。`engine/host/codexFamily.ts` 为 Agy 和 Codex 注入隔离判断与迁移根目录。
 

@@ -864,6 +864,7 @@ export class Manager {
       cancelled: boolean;
       forced: boolean;
       committed: boolean;
+      internal: boolean;
       promise: Promise<SwitchAccountResult>;
       /** 换号前的配置 */
       original?: SessionConfig;
@@ -1076,8 +1077,14 @@ export class Manager {
       facts: id => ({ prompt: this.dots.hasAttention(id), stop: this.stops?.get(id)?.state }),
       flow: id => {
         const change = this.activeAccountSwitches.get(id);
-        return { switching: !!change && !change.committed, handoff: this.activeHandoffs.has(id),
-          quota: this.isQuotaCompactActive(id), paused: this.quotaRetryPaused.has(id), compact: this.compactFlows.has(id) };
+        return { switching: !!change && !change.committed, internalSwitch: change?.internal, handoff: this.activeHandoffs.has(id),
+          purge: this.purging.has(id), exclusive: this.exclusiveOps.get(id), replacing: this.replacingRunner.get(id),
+          unknown: () => {
+            const box = this.dual.opened?.mailbox;
+            return !!box?.hasBlockedDelivery(id) && (!!this.stops?.get(id)?.undelivered ||
+              (!this.runners.get(id)?.alive && box.entries(id).some(item => item.state === 'unknown')));
+          },
+          quota: this.isQuotaCompactActive(id), paused: this.quotaRetryPaused.has(id), compact: this.compactFlows.has(id) || this.compression.snapshot(id)?.phase === 'compact' };
       },
     });
     if (this.dots) this.dots.engineStatus = id => this.runners.get(id)?.reportedStatus;
@@ -1551,7 +1558,8 @@ export class Manager {
         }
         case 'config': {
           this.requireId(msg.sessionId);
-          if (this.isQuotaCompactActive(msg.sessionId)) throw new Error('会话正在压缩并切回原账号');
+          const wait = this.checkConfiguration(msg.sessionId);
+          if (wait) { void wait.then(() => this.handle(client, msg)); break; }
           this.validateSessionConfig(msg.sessionId, msg.config, true);
           this.notePicked(msg.sessionId, msg.config);
           this.sessionStore.setConfig(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
@@ -2668,24 +2676,24 @@ export class Manager {
     if (opts.isNew && !this.sessionStore.hasEngineBinding(id) && this.sessionStore.isRebuilt()) {
       this.sessionStore.bind(id, { engine: 'claude' });
     }
+    const compact = /^\/compact(?:\s|$)/.test(text.trim());
+    while (!opts.handoff) {
+      const decision = this.coordinator.admit(id, compact ? 'compact' : 'send');
+      if (decision.action === 'reject') throw new Error(decision.error);
+      if (!compact || decision.action !== 'wait') break;
+      await this.coordinator.replacement(id);
+      if (this.shuttingDown) throw new Error('服务正在关闭');
+    }
     const engine = this.engineIdOf(id, cwd);
     this.requireSessionBinding(id);
     const messageId = opts.msgId ?? randomUUID();
-    const compact = /^\/compact(?:\s|$)/.test(text.trim());
     const { mailbox } = this.dual.local;
     const quota = this.isQuotaCompactActive(id);
     const handoff = this.activeHandoffs.get(id);
-    if (compact) {
-      if (quota) throw new Error('正在额度压缩，暂时无法手动压缩');
-      if (this.activeAccountSwitches.has(id)) throw new Error('会话正在换号，暂时无法压缩');
-      if (this.coordinator.isHolding(id) || this.coordinator.isDraining(id)) throw new Error('会话正在排空，暂时无法压缩');
-      if (handoff) throw new Error('会话正在交接，暂时无法压缩');
-      if (this.compactFlows.has(id) || this.compression.snapshot(id)?.phase === 'compact') throw new Error('已有压缩进行中');
-    }
     const epoch = this.shutdownEpoch;
     if (opts.handoff) {
       this.checkHandoffWriter(id, opts.handoff, epoch);
-      while (this.handoffBusy(id) || this.handoffTransition(id) || this.replacingRunner.has(id)) {
+      while (this.handoffSafety(id).waiting) {
         await this.waitForHandoff(id, opts.handoff);
         this.checkHandoffWriter(id, opts.handoff, epoch);
       }
@@ -2711,7 +2719,7 @@ export class Manager {
         for (;;) {
           await runner.holdForHandoff(messageId);
           this.checkHandoffWriter(id, active, epoch, runner);
-          if (!this.handoffBusy(id) && !this.handoffTransition(id)) break;
+          if (!this.handoffSafety(id).waiting) break;
           // 跨过等待又开了一轮：回到安全点，重新登记同一条整理指令。
           await this.waitForHandoff(id, active, true);
           this.checkHandoffWriter(id, active, epoch, runner);
@@ -2834,25 +2842,20 @@ export class Manager {
   }
 
   /** 会话正被哪项操作占着，空表示可以开始回退或分支。换号、交接等自己会等前一项做完，不查这里。 */
-  private sessionHold(id: string): string | undefined {
-    if (this.shuttingDown) return '服务正在关闭';
-    if (this.purging.has(id)) return '会话正在永久删除';
-    if (this.exclusiveOps.has(id)) return `会话正在${this.exclusiveOps.get(id)}`;
-    if (this.isQuotaCompactActive(id)) return '会话正在压缩并切回原账号';
-    if (this.activeHandoffs.has(id)) return '会话正在交接';
-    if (this.activeAccountSwitches.has(id)) return '会话正在切换账号';
-    if (this.replacingRunner.has(id)) return '会话正在更换进程';
-    if (this.coordinator.isDraining(id) || this.coordinator.isHolding(id)) return '会话正在等待重启';
+  private checkConfiguration(id: string, exclusiveOperation = false) {
+    if (this.shuttingDown) throw new HttpError(409, '服务正在关闭');
+    const decision = this.coordinator.admit(id, 'configure', { exclusiveOperation });
+    if (decision.action === 'reject') throw new HttpError(409, decision.error);
+    return decision.action === 'wait' ? this.coordinator.replacement(id) : undefined;
   }
 
   /** 回退和分支期间，别的操作不能插进来 */
   private async exclusive<T>(id: string, name: string, work: () => Promise<T>): Promise<T> {
-    const hold = this.sessionHold(id);
-    if (hold) throw new HttpError(409, hold);
+    if (this.checkConfiguration(id, true)) throw new HttpError(409, '会话正在更换进程');
     const done = this.trackSessionWork(id);
     this.exclusiveOps.set(id, name);
-    try { return await work(); }
-    finally { this.exclusiveOps.delete(id); done(); }
+    try { this.coordinator.syncFlowHolds(id); return await work(); }
+    finally { this.exclusiveOps.delete(id); done(); this.coordinator.syncFlowHolds(id); }
   }
 
   private historyRewound(id: string, cwd: string) {
@@ -2900,7 +2903,7 @@ export class Manager {
   private async recoverRewind(id: string, cwd: string) {
     if (proxyPending()) await waitProxyReady();
     const config = this.sessionStore.configOf(id);
-    if (!config || this.runners.has(id) || this.sessionHold(id)) return;
+    if (!config || this.runners.has(id) || this.shuttingDown || this.coordinator.admit(id, 'configure', { exclusiveOperation: true }).action !== 'allow') return;
     try { this.openProbe(id, cwd, config); } catch { this.dots.markUnread(id); }
   }
 
@@ -3829,8 +3832,7 @@ export class Manager {
         this.activeHandoffs.get(id)?.wake?.();
         this.coordinator.recovery.releaseRecovery(id);
       },
-      compactAllowed: () => !this.shuttingDown && !this.activeHandoffs.has(id) && !this.activeAccountSwitches.has(id) &&
-        !this.isQuotaCompactActive(id) && !this.coordinator.isDraining(id) && !this.coordinator.isHolding(id),
+      compactAllowed: () => !this.shuttingDown && this.coordinator.admit(id, 'compact').action === 'allow',
       onDelivery: messageId => {
         this.unstarted.delete(id);
         this.sendOrigins.delete(id + '\0' + messageId);
@@ -4893,8 +4895,12 @@ export class Manager {
         })();
         this.replacingRunner.set(id, wait);
         void wait.finally(() => {
-          if (this.replacingRunner.get(id) === wait) this.replacingRunner.delete(id);
+          if (this.replacingRunner.get(id) === wait) {
+            this.replacingRunner.delete(id);
+            this.coordinator.syncFlowHolds(id);
+          }
         });
+        this.coordinator.syncFlowHolds(id);
         await wait;
       }
     }
@@ -6137,8 +6143,8 @@ export class Manager {
   }
 
   private hasPendingSessionWork(id: string, ownOperations = 0) {
-    return this.shuttingDown || this.handoffTransition(id) || this.activeHandoffs.has(id) ||
-      this.replacingRunner.has(id) || (this.sessionWork.get(id) ?? 0) > ownOperations ||
+    return this.shuttingDown || this.coordinator.occupants(id).some(f => f !== 'purge' && !(ownOperations && typeof f === 'object')) ||
+      (this.sessionWork.get(id) ?? 0) > ownOperations ||
       this.coordinator.recovery.busy(id) || this.retrying.has(id) ||
       this.dots.isRunning(id) || !!this.dots.getInflight(id) ||
       this.hasPendingPrompt(id) || this.dual.local.mailbox.hasOutstanding(id);
@@ -6166,7 +6172,8 @@ export class Manager {
       }
     };
     for (const id of locked) {
-      this.checkNotPurging(id);
+      const decision = this.coordinator.admit(id, 'delete');
+      if (decision.action === 'reject') throw new HttpError(409, decision.error);
       check(id, true);
     }
     for (const id of locked) this.purging.add(id);
@@ -6757,22 +6764,12 @@ export class Manager {
   }
 
   /** 换号、已有压缩和重启排空自己完成清理，交接跟随完成事件继续。 */
-  private handoffTransition(id: string): boolean {
-    return this.activeAccountSwitches.has(id) || this.coordinator.isDraining(id) || this.coordinator.isHolding(id) ||
-      this.isQuotaCompactActive(id) || this.compactFlows.has(id) ||
-      (this.runners.get(id)?.status === 'running' && this.compression.snapshot(id)?.phase === 'compact');
-  }
-
-  private dualHandoffConflict(id: string): string | undefined {
-    const dual = this.dual;
-    // 刚发出、还在等回执的会自己结清。没有进程在等，或已经停下让用户选的，才算查不清。
-    if (this.undelivered(id) || (dual.local.mailbox.hasBlockedDelivery(id) && !this.runners.get(id)?.alive)) return '上次投递尚未确认，暂时无法交接';
-  }
-
-  /** 引擎还在执行，或还有没暂扣住的消息会抢在整理指令前面 */
-  private handoffBusy(id: string): boolean {
-    const runner = this.runners.get(id);
-    return runner?.status === 'running' || runner?.status === 'starting' || this.handoffUnsettled(id);
+  private handoffSafety(id: string) {
+    const held = this.coordinator.occupants(id);
+    if (held.includes('unknown')) throw new HttpError(409, '上次投递尚未确认，暂时无法交接');
+    const transition = held.some(f => f !== 'handoff' && f !== 'turn');
+    const busy = held.includes('turn') || this.handoffUnsettled(id);
+    return { busy, transition, waiting: busy || transition };
   }
 
   private handoffUnsettled(id: string): boolean {
@@ -6794,12 +6791,10 @@ export class Manager {
   /** 等待两个独立事件：主轮停在工具边界、最后一个委派自然结束。不等空闲时长，不强停。 */
   private async waitForHandoff(id: string, active: ActiveHandoff, delivering = false): Promise<void> {
     while (this.activeHandoffs.get(id) === active) {
-      const conflict = this.dualHandoffConflict(id);
-      if (conflict) throw new HttpError(409, conflict);
-      const replacing = !delivering && this.replacingRunner.get(id);
-      if (!replacing && !this.handoffTransition(id)) {
+      const { transition, busy } = this.handoffSafety(id);
+      const replacing = !delivering && this.coordinator.replacement(id);
+      if (!transition) {
         const r = this.runners.get(id);
-        const busy = this.handoffBusy(id);
         if (r && busy && (active.pausing !== r || !r.draining)) {
           active.pausing = r;
           if (r.queueItems().some(q => !q.held)) this.holdHandoffQueue(id, active);
@@ -6836,8 +6831,8 @@ export class Manager {
     req: HandoffPref,
     opts: HandoffOptions = {},
   ): Promise<SwitchAccountResult & { wrapping?: number }> {
-    if (this.purging.has(id)) return { ok: false, error: '会话正在永久删除', code: 409 };
-    if (this.exclusiveOps.has(id)) return { ok: false, error: `会话正在${this.exclusiveOps.get(id)}`, code: 409 };
+    const decision = this.coordinator.admit(id, 'handoff');
+    if (decision.action === 'reject') return { ok: false, error: decision.error, code: 409 };
     const done = this.trackSessionWork(id);
     try { return await this.beginHandoff(id, req, opts); }
     finally { done(); }
@@ -6853,15 +6848,15 @@ export class Manager {
     if (existing) return existing.info.state === 'wrapping'
       ? { ok: true, wrapping: existing.info.remaining ?? 0 } : { ok: true };
     const engine = this.engineIdOf(id, cwd);
-    const conflict = this.dualHandoffConflict(id);
-    if (conflict) return { ok: false, code: 409, error: conflict };
+    const decision = this.coordinator.admit(id, 'handoff');
+    if (decision.action === 'reject') return { ok: false, code: 409, error: decision.error };
     if (req.organize.engine !== undefined && req.organize.engine !== engine) {
       return { ok: false, error: '整理引擎必须与原会话一致', code: 400 };
     }
     const runner = this.runners.get(id);
     const fromAccount = runner?.accountId ?? this.sessionAccount(id)?.id;
     if (!fromAccount) return { ok: false, code: 410, error: '原账号不可用' };
-    if (!this.handoffTransition(id)) {
+    if (!this.handoffSafety(id).transition) {
       try {
         if (runner) this.checkRunnerAccount(id, runner);
         else this.requireSessionBinding(id);
@@ -6919,15 +6914,14 @@ export class Manager {
         const current = this.runners.get(id);
         if (current && this.compactFlows.has(id)) await current.holdForHandoff(); // 压完不放行排队的消息
         if (this.shuttingDown || this.activeHandoffs.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
-        if (active.info.remaining || this.handoffBusy(id) || this.replacingRunner.has(id) || this.handoffTransition(id)) {
+        if (active.info.remaining || this.handoffSafety(id).waiting) {
           this.updateHandoff(id, active, active.info);
           await this.waitForHandoff(id, active);
           if (this.activeHandoffs.get(id) !== active) return { ok: false, code: 409, error: active.info.error ?? '交接已取消' };
           const valid = validate();
           if (!valid.ok) throw new Error(valid.error);
         }
-        const conflict = this.dualHandoffConflict(id);
-        if (conflict) throw new HttpError(409, conflict);
+        this.handoffSafety(id);
         this.updateHandoff(id, active, { state: 'preparing' });
         const result = await this.prepareHandoff(id, cwd, req, fromAccount, active, opts);
         if (!result.ok) this.failHandoff(id, active, result.error);
@@ -6954,7 +6948,7 @@ export class Manager {
     if (org.account === currentAccount) {
       this.applyModelToSession(id, org.account, org.model, org.effort);
     } else {
-      const r = await this.performAccountSwitch(id, org.account, { model: org.model, ...(org.effort ? { effort: org.effort } : {}) });
+      const r = await this.performAccountSwitch(id, org.account, { model: org.model, ...(org.effort ? { effort: org.effort } : {}) }, undefined, true, true);
       if (!r.ok) return r;
       if (this.activeHandoffs.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
     }
@@ -7029,8 +7023,9 @@ export class Manager {
   }
 
   private async executeQuotaCompact(id: string, expected: StopInfo, target: CompactTarget): Promise<{ ok: boolean; error?: string; busy?: boolean }> {
-    if (this.shuttingDown || this.coordinator.isDraining(id) || this.coordinator.isHolding(id) || this.activeAccountSwitches.has(id)
-        || this.retrying.has(id) || this.replacingRunner.has(id) || !this.coordinator.retry.idle(id)) {
+    const decision = this.coordinator.admit(id, 'compact', { quota: true });
+    if (decision.action === 'reject') return { ok: false, busy: true, error: decision.error };
+    if (this.shuttingDown || this.retrying.has(id) || !this.coordinator.retry.idle(id)) {
       return { ok: false, busy: true, error: '会话正在执行中，无法压缩' };
     }
     const stop = expected;
@@ -7367,14 +7362,12 @@ export class Manager {
     target: string,
     opts: { model?: string; effort?: Effort; run?: boolean } = {},
   ): SwitchAccountResult {
-    if (this.activeHandoffs.has(id)) return { ok: false, error: '会话正在交接', code: 409 };
-    return this.checkAccountSwitch(id, target, opts);
+    const decision = this.coordinator.admit(id, 'switch-account', { sameTarget: this.activeAccountSwitches.get(id)?.to === target, run: opts.run });
+    if (decision.action === 'reject') return { ok: false, error: decision.error, code: decision.error === '会话正在执行中，无法直接执行' ? 400 : 409 };
+    return decision.action === 'join' ? { ok: true } : this.checkAccountSwitch(id, target, opts);
   }
 
   private checkAccountSwitch(id: string, target: string, opts: { model?: string; effort?: Effort; run?: boolean }): SwitchAccountResult {
-    const conflict = this.switchConflict(id);
-    if (conflict) return { ok: false, error: conflict, code: 409 };
-    if (this.isQuotaCompactActive(id)) return { ok: false, error: '会话正在压缩并切回原账号', code: 409 };
     const engine = this.engineIdOf(id);
     const current = this.sessionConfigOf(id);
     const valid = this.validateEngineChoice(engine, target, opts.model, id, opts.effort, current?.model ?? undefined);
@@ -7382,10 +7375,6 @@ export class Manager {
     if (opts.run === true) {
       const stop = this.stops?.get(id);
       if (!stop || stop.state === 'retrying') return { ok: false, error: '会话没有可重试的停止记录，无法直接执行', code: 400 };
-      const r = this.runners.get(id);
-      if (r && (r.status === 'running' || r.status === 'starting')) {
-        return { ok: false, error: '会话正在执行中，无法直接执行', code: 400 };
-      }
     }
     return { ok: true };
   }
@@ -7403,23 +7392,7 @@ export class Manager {
     target: string,
     opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort } = {},
   ): Promise<SwitchAccountResult> {
-    if (this.activeHandoffs.has(id)) return Promise.resolve({ ok: false, error: '会话正在交接', code: 409 });
-    if (this.isQuotaCompactActive(id)) return Promise.resolve({ ok: false, error: '会话正在压缩并切回原账号', code: 409 });
     return this.performAccountSwitch(id, target, opts);
-  }
-
-  /** Both the immediate 202 validation and the actual switch must observe
-   * the same holds, including changes while waiting for a safe point. */
-  private switchConflict(id: string, quota = false): string | undefined {
-    if (this.purging.has(id)) return '会话正在永久删除';
-    if (this.exclusiveOps.has(id)) return `会话正在${this.exclusiveOps.get(id)}`;
-    const dual = this.dual;
-    if (this.replacingRunner.has(id)) return '会话正在更换进程，暂时无法切换账号';
-    if (!quota && this.compactFlows.has(id)) return '请先处理当前压缩请求，再切换账号';
-    const status = this.runners.get(id)?.status;
-    if (!quota && status !== 'running' && status !== 'starting' && dual.local.mailbox.hasBlockedDelivery(id)) {
-      return '上次投递尚未确认，暂时无法切换账号';
-    }
   }
 
   private performAccountSwitch(
@@ -7428,9 +7401,12 @@ export class Manager {
     opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort },
     quota?: QuotaCompactSnapshot,
     loadSession = true,
+    organizing = false,
   ): Promise<SwitchAccountResult> {
-    const conflict = this.switchConflict(id, !!quota);
-    if (conflict) return Promise.resolve({ ok: false, code: 409, error: conflict });
+    if (!quota && !organizing) {
+      const valid = this.validateAccountSwitch(id, target, opts);
+      if (!valid.ok) return Promise.resolve(valid);
+    }
     const existing = this.activeAccountSwitches.get(id);
     if (existing) {
       if (existing.to === target) {
@@ -7498,6 +7474,7 @@ export class Manager {
       cancelled: false,
       forced: opts.force === true,
       committed: false,
+      internal: !!quota || organizing,
       promise,
       original: previous ?? saved ?? undefined,
       picked: undefined as SessionConfig | undefined,
@@ -7576,6 +7553,8 @@ export class Manager {
           checkUse();
           applyConfig();
           this.notifySidebar();
+          entry.committed = true;
+          this.coordinator.syncFlowHolds(id, false);
           maybeRun();
           return { ok: true };
         }
@@ -7601,8 +7580,8 @@ export class Manager {
         }
 
         checkUse();
-        const held = this.switchConflict(id, !!quota);
-        const recheck = held ? { ok: false, code: 409 as const, error: held }
+        const uncertain = !quota && this.coordinator.occupants(id).includes('unknown');
+        const recheck = uncertain ? { ok: false, code: 409 as const, error: '上次投递尚未确认，暂时无法切换账号' }
           : native || quota ? validate() : this.accounts!.validateTarget?.(target);
         if (recheck && !recheck.ok) {
           const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;

@@ -206,7 +206,6 @@ export class Retry {
 
   async now(id: string): Promise<Result> {
     if (!this.p.stops) return { ok: false, error: '未启用重试记录' };
-    if (this.p.switching(id)) return { ok: false, error: '会话正在切换账号' };
     const info = this.p.stops.get(id);
     return info ? this.execute(id, info) : { ok: false, error: '该会话没有停止记录' };
   }
@@ -226,14 +225,21 @@ export class Retry {
     const paused = () => this.closed || epoch !== this.actions.epoch() || this.drains.isDraining(id) || this.drains.isHolding(id);
     const changed = { ok: false, error: '会话状态已变更' };
     const busy = { ok: false, error: '会话正在执行中，无法重试' };
-    if (this.p.purging(id)) return { ok: false, error: '会话正在永久删除' };
-    if (!stops || paused()) return { ok: false, error: '服务正在关闭' };
+    if (!stops || this.closed) return { ok: false, error: '服务正在关闭' };
+    while (!restored) {
+      const decision = this.drains.admit(id, 'retry');
+      if (decision.action === 'wait') { await this.drains.replacement(id); continue; }
+      if (decision.action === 'reject' && !this.drains.occupants(id).includes('unknown')) return { ok: false, error: decision.error };
+      break;
+    }
+    if (paused()) return { ok: false, error: '服务正在关闭' };
     if (retrying.has(id)) return { ok: false, error: '正在重试中' };
     if (!stops.isCurrent(id, expected)) return { ok: false, error: '停止记录已变更' };
     if (dual.local.mailbox.hasBlockedDelivery(id)) {
       await this.recovery.resumeSession(id, 'deliver-only', 'restart');
-      return dual.local.mailbox.hasBlockedDelivery(id)
-        ? { ok: false, error: '上一条消息可能没有送达，请选择重新发送或放弃' } : { ok: true };
+      const decision = this.drains.admit(id, 'retry');
+      return dual.local.mailbox.hasBlockedDelivery(id) && decision.action === 'reject'
+        ? { ok: false, error: decision.error } : { ok: true };
     }
     if (!this.idle(id, restored)) return busy;
     retrying.add(id);

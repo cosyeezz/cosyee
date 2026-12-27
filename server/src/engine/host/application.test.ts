@@ -418,6 +418,27 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
+it.each(['独占', '换进程'])('%s期间先受理暂扣，放行前不进入 prepare', async kind => {
+  const { manager, dir, dual } = fixture(false, true);
+  const { mailbox } = dual.local;
+  try {
+    await manager.coordinator.recovery.startRecovery();
+    const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
+    if (kind === '独占') manager['exclusiveOps'].set(id, '回退');
+    else manager['replacingRunner'].set(id, Promise.resolve());
+    await manager['sendInternal'](id, dir, '原文', config, { msgId: 'held' });
+    expect(mailbox.entries(id)).toMatchObject([{ id: 'held', text: '原文', state: 'held' }]);
+    expect(prepare).not.toHaveBeenCalled();
+    manager['exclusiveOps'].delete(id);
+    manager['replacingRunner'].delete(id);
+    manager.coordinator.syncFlowHolds(id);
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+  } finally {
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
 it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work delayed by old process exit: %s', async action => {
   const { manager, dir, dual } = fixture(false, true);
   const { mailbox } = dual.local;
@@ -425,13 +446,17 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
   manager['createEngine'] = create;
   let finish!: () => void;
   const closing = new Promise<void>(done => { finish = done; });
-  manager['replacingRunner'].set(id, closing);
   const message = { id: 'delayed', text: 'original', state: 'pending', mode: 'later', createdAt: 1 } as const;
   try {
     await manager.coordinator.recovery.startRecovery();
     const original = mailbox['delivery'].prepare.bind(mailbox['delivery']);
     const prepare = vi.spyOn(mailbox['delivery'], 'prepare');
-    prepare.mockImplementationOnce(async (...params) => { await closing; return original(...params); });
+    // 覆盖已经进入 prepare 才开始换进程的竞态；先换进程的消息由信箱暂扣。
+    prepare.mockImplementationOnce(async (...params) => {
+      manager['replacingRunner'].set(id, closing);
+      await closing;
+      return original(...params);
+    });
     await manager['sendInternal'](id, dir, message.text, config, { msgId: message.id, mode: message.mode });
     expect(manager.hasLiveRunner(id)).toBe(true);
     expect(manager.liveSessionIds()).toContain(id);
@@ -477,12 +502,12 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
     manager['releaseHandoffPause'](id, { pausing: runner } as never);
     expect(gate.reason).toBeUndefined();
     expect(runner.clearHeldForRestart).not.toHaveBeenCalled();
-    expect(manager['dualHandoffConflict'](id)).toBeUndefined();
+    expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'allow' });
     const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
     store.enqueue(id, item);
-    expect(manager['dualHandoffConflict'](id)).toBeUndefined();
+    expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'allow' });
     expect(store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
-    expect(manager['dualHandoffConflict'](id)).toMatch(/未确认/);
+    expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'reject', error: '上次投递尚未确认，暂时无法交接' });
     expect(mailbox.queue(id)).toHaveLength(1);
   } finally {
     manager['runners'].delete(id);

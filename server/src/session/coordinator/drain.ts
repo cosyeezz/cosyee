@@ -3,6 +3,7 @@ import type { DrainReason } from '../../claude/runnerTypes.js';
 import type { MainEngine } from '../../engine/types.js';
 import type { DotState } from '../../state.js';
 import type { SessionMailbox } from '../mailbox.js';
+import { decide, type Held, type Options, type Request } from './occupancy.js';
 import type { HoldReason } from '../types.js';
 import { advanceDrain, atBoundary, beginDrain, cancelDrainEffects, DEFAULT_DRAIN_TIMEOUT_MS } from './drainPolicy.js';
 
@@ -42,7 +43,8 @@ export interface DrainPorts {
   runners: ReadonlyMap<string, Runner>;
   mailbox(): Pick<SessionMailbox, 'holdReasons' | 'setFlowHolds' | 'pendingSessions' | 'hasPending' | 'directoryPending'> | undefined;
   dots(): Pick<DotState, 'markInflight' | 'clearInflight' | 'getInflight'>;
-  flow(id: string): { switching: boolean; handoff: boolean; quota: boolean; paused: boolean; compact: boolean };
+  flow(id: string): { switching: boolean; handoff: boolean; quota: boolean; paused: boolean; compact: boolean;
+    purge?: boolean; exclusive?: string; replacing?: Promise<void>; internalSwitch?: boolean; unknown?(): boolean };
   abort(id: string): void;
   wake(id?: string): void;
   drop(id: string): void;
@@ -83,6 +85,30 @@ export class Drains {
   get holdingForRestart() { return this.global.holding; }
   isDraining(id: string) { return this.draining || !!this.gates.get(id)?.local; }
   isHolding(id: string) { return this.holdingForRestart || !!this.gates.get(id)?.holding; }
+  occupants(id: string, pending = true): Held[] {
+    const f = this.ports.flow(id);
+    const held: Held[] = [];
+    if (f.purge) held.push('purge');
+    if (f.exclusive) held.push({ exclusive: f.exclusive });
+    if (f.quota) held.push('quota-compact');
+    if (f.handoff) held.push('handoff');
+    if (f.switching && !f.internalSwitch) held.push('switch-account');
+    if (f.replacing && !f.switching) held.push('replace');
+    const local = this.gates.get(id)?.local;
+    if (this.draining || this.holdingForRestart || (local && !(local === 'account' && f.switching))) held.push('drain');
+    if (f.compact && !f.quota) held.push('compact');
+    const status = this.ports.runners.get(id)?.status;
+    if (status === 'running' || status === 'starting') held.push('turn');
+    if (pending && f.unknown?.()) held.push('unknown');
+    return held;
+  }
+
+  admit(id: string, request: Request, options?: Options) {
+    return decide(this.occupants(id), request, options);
+  }
+
+  replacement(id: string) { return this.ports.flow(id).replacing; }
+
   waiting(id: string) { return this.waits.has(id); }
   switching(id: string) { return this.singles.has(id) && this.gates.get(id)?.local === 'account'; }
   protectedInflight(id: string) { return this.closed || this.isDraining(id) || this.records.has(id); }
@@ -123,7 +149,7 @@ export class Drains {
     const flow = this.ports.flow(id);
     const gate = this.gates.get(id);
     const reasons = new Set<HoldReason>();
-    if (this.isHolding(id) || this.isDraining(id) || flow.quota || flow.paused) reasons.add('restart');
+    if (this.isHolding(id) || this.isDraining(id) || flow.quota || flow.paused || flow.exclusive || flow.replacing) reasons.add('restart');
     const pending = this.pendingFlows.get(id);
     if (gate?.local === 'account' || flow.switching || pending?.has('switch')) reasons.add('switch');
     if (pending && this.ports.mailbox()?.holdReasons(id).includes('restart')) reasons.add('restart');

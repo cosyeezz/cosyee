@@ -53,10 +53,11 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
 
   private phase(id: string, holds: PhaseFacts['holds']) {
     if (this.closed) return 'closed';
-    const flow = this.source.flow(id);
-    return sessionPhase({ ...this.source.facts(id), engine: this.source.runners.get(id)?.status,
-      pending: holds !== undefined, holds, waitingEnv: holds?.includes('env'), compacting: flow.compact || flow.quota,
-      switching: flow.switching, handingOff: flow.handoff, draining: this.isDraining(id) });
+    // 未决投递没有单独的 phase，目录投影不逐行补查回执。
+    const held = this.occupants(id, false);
+    return sessionPhase({ ...this.source.facts(id), engine: held.includes('turn') ? 'running' : undefined,
+      pending: holds !== undefined, holds, waitingEnv: holds?.includes('env'), compacting: held.includes('compact') || held.includes('quota-compact'),
+      switching: held.includes('switch-account'), handingOff: held.includes('handoff'), draining: held.includes('drain') });
   }
 
   override forget(id: string) {

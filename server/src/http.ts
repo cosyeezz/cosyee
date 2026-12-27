@@ -3250,10 +3250,9 @@ export function createHandler(deps: HttpDeps) {
         ...(typeof body.effort === 'string' ? { effort: body.effort as Effort } : {}),
       };
 
-      if (deps.manager.isQuotaCompactActive(id)) throw new HttpError(409, '会话正在压缩并切回原账号');
-      const pending = deps.manager.pendingAccountSwitch(id);
-      if (pending) {
-        if (pending.to !== body.account) return sendJson(res, 409, { error: '该会话正在切换账号' });
+      if (deps.manager.pendingAccountSwitch(id)) {
+        const admission = deps.manager.validateAccountSwitch(id, body.account, switchOpts);
+        if (!admission.ok) return sendJson(res, admission.code, { error: admission.error });
         if (force) deps.manager.forceSessionSwitch(id);
         return sendJson(res, 202, { ok: true, pending: true });
       }

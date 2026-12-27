@@ -267,10 +267,6 @@
     {
       "file": "server/src/session/coordinator/handoffStore.ts",
       "reason": "等块 4 接线"
-    },
-    {
-      "file": "server/src/session/coordinator/occupancy.ts",
-      "reason": "等块 4 接线"
     }
   ]
 }
