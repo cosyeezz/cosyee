@@ -122,6 +122,128 @@ describe('Mailbox', () => {
     db.close();
   });
 
+  it('同前缀不同点号后缀的完整机器名不属于同一任务，也不是本机', async () => {
+    const db = new CollabDb(':memory:');
+    const mb = new Mailbox({ db, peers: makePeersStub('node.one', new Map()) });
+    try {
+      mb.receive({ id: 'in', type: 'task.cancel', from: 'NODE.two', taskId: 'task', turn: 1, payload: {}, createdAt: 1 });
+      const mail = db.getMailIn('in')!;
+      expect(mb.matchesTaskPeer(mail, ' node.TWO ')).toBe(true);
+      expect(mb.matchesTaskPeer(mail, 'node.one')).toBe(false);
+      expect(mb.isSelfPeer(mail.peer)).toBe(false);
+    } finally { mb.stop(); db.close(); }
+  });
+
+  it('退避封顶，跨页积压和时钟回拨不越序，停机注销重试', async () => {
+    const db = new CollabDb(':memory:');
+    const mb = new Mailbox({ db, peers: makePeersStub('local', new Map()), backoffMs: [100, 300] });
+    const register = vi.spyOn(scheduler, 'register');
+    const unregister = vi.spyOn(scheduler, 'unregister');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const seen: string[] = [];
+    mb.registerHandler('task.new', row => {
+      seen.push(row.id);
+      if (row.id === 'head') return 'retry';
+    });
+    try {
+      mb.receiveLocal('head', 'task.new', 't', 1, {});
+      clock.mockReturnValue(9_000);
+      for (let i = 0; i < 130; i++) mb.receiveLocal(`later-${i}`, 'task.new', 't', 1, {});
+      mb.receiveLocal('other', 'task.new', 'other', 1, {});
+      await mb.drainDispatch();
+      expect(seen).toEqual(['head', 'other']);
+      for (const at of [9_100, 9_400, 9_700]) {
+        const job = register.mock.calls.at(-1)![0];
+        expect(job.schedule).toEqual({ kind: 'once', at });
+        clock.mockReturnValue(at);
+        job.run({} as Parameters<typeof job.run>[0]);
+        await mb.drainDispatch();
+      }
+      expect(seen).toEqual(['head', 'other', 'head', 'head', 'head']);
+      mb.stop();
+      expect(unregister).toHaveBeenCalledWith('collab.mailbox.redispatch');
+    } finally {
+      clock.mockRestore(); register.mockRestore(); unregister.mockRestore(); mb.stop(); db.close();
+    }
+  });
+
+  it('同一趟扫描里队头刚到重试时间，后面的同任务来信也不能先处理', async () => {
+    const db = new CollabDb(':memory:');
+    const mb = new Mailbox({ db, peers: makePeersStub('local', new Map()), backoffMs: [100] });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const seen: string[] = [];
+    mb.registerHandler('task.new', row => {
+      seen.push(row.id);
+      if (row.id === 'head') return 'retry';
+      if (row.id === 'slow') clock.mockReturnValue(20_000);
+    });
+    try {
+      mb.receiveLocal('head', 'task.new', 't', 1, {});
+      mb.receiveLocal('slow', 'task.new', 'other', 1, {});
+      mb.receiveLocal('later', 'task.new', 't', 2, {});
+      await mb.drainDispatch();
+      expect(seen).toEqual(['head', 'slow']);
+      expect(db.getMailIn('later')?.processed_at).toBeNull();
+    } finally { clock.mockRestore(); mb.stop(); db.close(); }
+  });
+
+  it('更早的重试会提前已排的重扫，不被更晚的一次压住', async () => {
+    const db = new CollabDb(':memory:');
+    const mb = new Mailbox({ db, peers: makePeersStub('local', new Map()), backoffMs: [100], redispatchMs: 60_000 });
+    const register = vi.spyOn(scheduler, 'register');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    mb.registerHandler('session.msg', () => 'retry');
+    mb.registerHandler('task.new', () => 'retry');
+    try {
+      mb.receiveLocal('msg', 'session.msg', 'msg', 1, {});
+      mb.receiveLocal('task', 'task.new', 'task', 1, {});
+      await mb.drainDispatch();
+      expect(register.mock.calls.map(([job]) => job.schedule))
+        .toEqual([{ kind: 'once', at: 70_000 }, { kind: 'once', at: 10_100 }]);
+    } finally { clock.mockRestore(); register.mockRestore(); mb.stop(); db.close(); }
+  });
+
+  it('处理器自己确认过的来信不改写确认时间，也不再分发', async () => {
+    const db = new CollabDb(':memory:');
+    const mb = new Mailbox({ db, peers: makePeersStub('local', new Map()), now: () => 500 });
+    const seen: string[] = [];
+    mb.registerHandler('task.new', row => {
+      seen.push(row.id);
+      for (const id of ['first', 'second']) db.markMailInProcessed(id, 123);
+      row.processed_at = 123;
+      return { error: '不应覆盖' };
+    });
+    try {
+      mb.receiveLocal('first', 'task.new', 'first', 1, {});
+      mb.receiveLocal('second', 'task.new', 'second', 1, {});
+      await mb.drainDispatch();
+      expect(seen).toEqual(['first']);
+      expect(db.getMailIn('first')).toMatchObject({ processed_at: 123, error: null });
+    } finally { mb.stop(); db.close(); }
+  });
+
+  it('扫描收件本身失败时稍后重扫，来信不丢', async () => {
+    const db = new CollabDb(':memory:');
+    const mb = new Mailbox({ db, peers: makePeersStub('local', new Map()), redispatchMs: 60_000 });
+    const register = vi.spyOn(scheduler, 'register');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const seen: string[] = [];
+    mb.registerHandler('task.new', row => { seen.push(row.id); });
+    try {
+      vi.spyOn(db, 'pendingMailIn').mockImplementationOnce(() => { throw new Error('disk I/O error'); });
+      const drained = mb.drainDispatch();
+      await drained;
+      const job = register.mock.calls.at(-1)![0];
+      expect(job.schedule).toEqual({ kind: 'once', at: 70_000 });
+      db.insertMailIn({ id: 'in', peer: 'local', type: 'task.new', task_id: 't', turn: 1, payload: '{}', received_at: 1 });
+      job.run({} as Parameters<typeof job.run>[0]);
+      await Promise.resolve();
+      await mb.drainDispatch();
+      expect(seen).toEqual(['in']);
+    } finally { clock.mockRestore(); register.mockRestore(); warn.mockRestore(); mb.stop(); db.close(); }
+  });
+
   it('delivers per-peer FIFO strictly in order with retry backoff', async () => {
     const db = new CollabDb(':memory:');
     const peerMap = new Map<string, CollabPeer>([

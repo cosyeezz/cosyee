@@ -64,19 +64,21 @@ export class Retry {
     this.registered = false;
   }
 
-  // 只在实际投递的 runner 上交接归属，排队中的命令、别的实例和账号诊断不参与。
-  private readonly deliveries = new WeakMap<object, { held: StopInfo | null }>();
+  // 轮到执行才登记，排队中的命令、别的实例和账号诊断不参与；投递中又有准备重叠时，写停归最早登记的一次。
+  private readonly deliveries = new WeakMap<object, { held: StopInfo | null }[]>();
 
   delivery(id: string, held = this.p.stops?.get(id) ?? null) {
-    let runner: object | undefined;
+    let owners: { held: StopInfo | null }[] | undefined;
     const owner = {
       held,
       bind: (target: object) => {
-        runner = target;
-        this.deliveries.set(target, owner);
+        owners = this.deliveries.get(target) ?? [];
+        owners.push(owner);
+        this.deliveries.set(target, owners);
       },
       release: () => {
-        if (runner && this.deliveries.get(runner) === owner) this.deliveries.delete(runner);
+        const at = owners?.indexOf(owner) ?? -1;
+        if (at >= 0) owners!.splice(at, 1);
       },
     };
     return owner;
@@ -85,7 +87,7 @@ export class Retry {
   stopped(id: string, ev: RunnerStopInfo, held?: StopInfo | null, runner?: V2MainEngine) {
     const { stops, runners, cwdOf } = this.p;
     if (!stops || this.closed) return;
-    const owner = runner && this.deliveries.get(runner);
+    const owner = runner && this.deliveries.get(runner)?.[0];
     if (owner) {
       // 冷启动尚无回合；即便已有回合快照，也只能按本次投递持有的身份写停。
       held = owner.held;

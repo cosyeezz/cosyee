@@ -7,7 +7,7 @@ import { api } from '../core/api';
 import { emptyIndex, project, replaceList, updateSummary, useSessionSummaries } from './useSessionSummaries';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-const row: SessionSummary = { id: 'a', cwd: '/a', title: '原题', lastActiveAt: 1, dot: 'unread', pinned: null };
+const row: SessionSummary = { phase: 'idle', id: 'a', cwd: '/a', title: '原题', lastActiveAt: 1, dot: 'unread', pinned: null };
 const dir = 'dir:/a';
 
 describe('会话索引', () => {

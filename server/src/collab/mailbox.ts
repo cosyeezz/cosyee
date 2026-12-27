@@ -5,6 +5,15 @@ import { scheduler } from '../scheduler/index.js';
 import { isLoopbackAddr, isTailscaleAddr, plainAddr } from '../security.js';
 import type { CollabDb, MailInRow, MailOutRow, MailType } from './db.js';
 
+export function taskPeerKey(peer: string): string {
+  return peer.trim().toLowerCase();
+}
+
+/** 已选定的机器离线时，不能把同名代理当成投递目标。 */
+export function taskTarget<T extends { name: string }>(peer: string, target: T | undefined): T | undefined {
+  return target && taskPeerKey(target.name) === taskPeerKey(peer) ? target : undefined;
+}
+
 export const MAIL_BACKOFF_MS: readonly number[] = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
 export const MAIL_OLD_VERSION_ERROR = '对方版本过旧，不支持跨机信箱';
 /** 与对端 /api/collab/mail 的请求体上限一致；超限的邮件入队即失败，投递时对端回 413 也按永久失败处理 */
@@ -50,8 +59,9 @@ export interface MailboxPeers {
   isOverrideMode?(): boolean;
 }
 
-/** 返回 'retry' 表示临时失败：邮件保持未处理，下次分发（新邮件 / 启动 / 定时重分发）时重试 */
-export type MailHandler = (mail: MailInRow, payload: Record<string, unknown>) => Promise<void | 'retry'> | void | 'retry';
+/** 永久拒收返回错误原因；抛错或返回 retry 均保留来信。 */
+export type MailOutcome = void | 'retry' | { error: string };
+export type MailHandler = (mail: MailInRow, payload: Record<string, unknown>) => Promise<MailOutcome> | MailOutcome;
 
 export interface MailboxOptions {
   db: CollabDb;
@@ -60,7 +70,7 @@ export interface MailboxOptions {
   now?: () => number;
   backoffMs?: readonly number[];
   sendTimeoutMs?: number;
-  /** 处理器返回 'retry' 后的重分发间隔，默认 30s */
+  /** 非任务信返回 'retry' 或收件扫描失败后的重分发间隔，默认 30s */
   redispatchMs?: number;
 }
 
@@ -153,7 +163,8 @@ export class Mailbox {
   private readonly backoffMs: readonly number[];
   private readonly sendTimeoutMs: number;
   private readonly redispatchMs: number;
-  private redispatchScheduled = false;
+  private redispatchAt = Infinity;
+  private readonly deferred = new Map<string, { id: string; at: number; attempts: number }>();
 
   private readonly handlers = new Map<MailType, MailHandler>();
   private readonly deliveredListeners = new Set<(mail: MailOutRow) => void>();
@@ -226,7 +237,7 @@ export class Mailbox {
     this.retryJobs.clear();
     this.pendingForceFlush.clear();
     scheduler.unregister(MAIL_REDISPATCH_JOB);
-    this.redispatchScheduled = false;
+    this.deferred.clear();
   }
 
   /**
@@ -274,9 +285,23 @@ export class Mailbox {
    * 接收一封入站邮件：INSERT OR IGNORE 落盘（写盘成功才返回），重复邮件返回 dup: true，新邮件异步分发。
    */
   receive(envelope: MailEnvelope): { ok: true; dup: boolean } {
+    if (!envelope.type.startsWith('task.')) return this.storeIncoming(envelope, envelope.from);
+    const peer = this.peers.resolve(envelope.from)?.name ?? envelope.from.trim();
+    // 远端别名可以恰好等于本机名，但解析后的机器不能冒充自投。
+    if (this.isSelfPeer(peer)) {
+      return this.db.transaction(() => {
+        const result = this.storeIncoming(envelope, peer);
+        if (!result.dup) this.db.markMailInProcessed(envelope.id, this.now(), '远端任务来源与本机同名');
+        return result;
+      });
+    }
+    return this.storeIncoming(envelope, peer);
+  }
+
+  private storeIncoming(envelope: Pick<MailEnvelope, 'id' | 'type' | 'taskId' | 'turn' | 'payload'>, peer: string) {
     const { inserted } = this.db.insertMailIn({
       id: envelope.id,
-      peer: envelope.from,
+      peer,
       type: envelope.type,
       task_id: envelope.taskId,
       turn: envelope.turn,
@@ -286,7 +311,7 @@ export class Mailbox {
     if (inserted && !this.stopped) {
       this.scheduleDispatch();
     }
-    return { ok: true, dup: !inserted };
+    return { ok: true as const, dup: !inserted };
   }
 
   /**
@@ -300,7 +325,7 @@ export class Mailbox {
     turn: number,
     payload: Record<string, unknown>,
   ): { ok: true; dup: boolean } {
-    return this.receive({ id, from: this.peers.selfName(), type, taskId, turn, payload, createdAt: this.now() });
+    return this.storeIncoming({ id, type, taskId, turn, payload }, this.peers.selfName());
   }
 
   /** 本机名（与 CollabPeers.selfName 一致） */
@@ -308,10 +333,16 @@ export class Mailbox {
     return this.peers.selfName();
   }
 
+  matchesTaskPeer(mail: MailInRow, expected: string): boolean {
+    if (taskPeerKey(mail.peer) === taskPeerKey(expected)) return true;
+    console.warn('[collab] 任务来源不符', JSON.stringify([mail.task_id, expected, mail.peer]));
+    return false;
+  }
+
   /** 对端是否就是本机（本机委派本机：邮件不走 HTTP） */
   isSelfPeer(peer: string): boolean {
-    const key = peer.trim().toLowerCase();
-    return key !== '' && key === this.peers.selfName().trim().toLowerCase();
+    const key = taskPeerKey(peer);
+    return key !== '' && key === taskPeerKey(this.peers.selfName());
   }
 
   /** 冲刷所有有待投递邮件的机器 */
@@ -358,9 +389,9 @@ export class Mailbox {
     });
   }
 
-  private scheduleRedispatch(): void {
-    if (this.stopped || this.redispatchScheduled) return;
-    this.redispatchScheduled = true;
+  private scheduleRedispatch(at: number): void {
+    if (this.stopped || this.db.isClosed || at >= this.redispatchAt) return;
+    this.redispatchAt = at;
     scheduler.register({
       id: MAIL_REDISPATCH_JOB,
       owner: 'collab.mailbox',
@@ -369,9 +400,9 @@ export class Mailbox {
       lane: 'disk',
       cost: 'low',
       critical: true,
-      schedule: { kind: 'once', at: Date.now() + this.redispatchMs },
+      schedule: { kind: 'once', at },
       run: () => {
-        this.redispatchScheduled = false;
+        this.redispatchAt = Infinity;
         this.scheduleDispatch();
       },
     });
@@ -383,35 +414,51 @@ export class Mailbox {
     try {
       do {
         this.dispatchQueued = false;
-        const rows = this.db.listUnprocessedMailIn();
-        for (const row of rows) {
+        for (const row of this.db.pendingMailIn()) {
           if (this.stopped || this.db.isClosed) return;
           const handler = this.handlers.get(row.type);
           if (!handler) continue;
-          let payload: Record<string, unknown> = {};
-          try {
-            const parsed = JSON.parse(row.payload) as unknown;
-            if (isObj(parsed)) payload = parsed;
-          } catch {
-            this.db.markMailInProcessed(row.id, this.now(), '无效的邮件载荷 JSON');
+          const head = this.deferred.get(row.task_id);
+          if (head && head.id !== row.id) continue;
+          if (head && head.at > Date.now()) {
+            this.scheduleRedispatch(head.at);
             continue;
           }
           try {
-            const outcome = await handler(row, payload);
-            if (outcome === 'retry') {
-              this.scheduleRedispatch();
+            const mail = this.db.getMailIn(row.id);
+            if (!mail || mail.processed_at != null) {
+              this.deferred.delete(row.task_id);
               continue;
             }
-            if (!this.db.isClosed) {
-              this.db.markMailInProcessed(row.id, this.now(), null);
+            let payload: unknown;
+            try { payload = JSON.parse(mail.payload); } catch { /* 非法载荷永久拒收 */ }
+            const outcome = isObj(payload) ? await handler(mail, payload) : { error: '无效的邮件载荷 JSON' };
+            if (outcome !== 'retry') {
+              if (!this.db.isClosed && mail.processed_at == null) {
+                this.db.markMailInProcessed(row.id, this.now(), outcome?.error ?? null);
+              }
+              this.deferred.delete(row.task_id);
+              continue;
+            }
+            if (!head && !row.type.startsWith('task.')) {
+              this.scheduleRedispatch(Date.now() + this.redispatchMs);
+              continue;
             }
           } catch (e) {
-            if (!this.db.isClosed) {
-              this.db.markMailInProcessed(row.id, this.now(), errMsg(e));
-            }
+            console.warn('[collab] 收件处理失败，稍后重试', row.id, errMsg(e));
           }
+          if (this.stopped || this.db.isClosed) return;
+          // 只暂扣失败任务的队头；新邮件触发的扫描也不能绕过退避。
+          const attempts = (head?.attempts ?? 0) + 1;
+          const delay = this.backoffMs[Math.min(attempts - 1, this.backoffMs.length - 1)] ?? 60_000;
+          const at = Date.now() + Math.max(1, delay);
+          this.deferred.set(row.task_id, { id: row.id, at, attempts });
+          this.scheduleRedispatch(at);
         }
       } while (this.dispatchQueued && !this.stopped && !this.db.isClosed);
+    } catch (e) {
+      console.warn('[collab] 收件扫描失败，稍后重试', errMsg(e));
+      this.scheduleRedispatch(Date.now() + this.redispatchMs);
     } finally {
       this.dispatching = false;
     }
@@ -552,7 +599,8 @@ export class Mailbox {
         return { kind: 'retry', error: errMsg(e) };
       }
     }
-    const target = this.peers.resolve(row.peer);
+    const resolved = this.peers.resolve(row.peer);
+    const target = row.type.startsWith('task.') ? taskTarget(row.peer, resolved) : resolved;
     if (!target?.url) {
       return { kind: 'retry', error: `机器 ${row.peer} 离线或未发现` };
     }

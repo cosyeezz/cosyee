@@ -8,6 +8,8 @@ import { testSessionPorts } from '../../session/sessionFixture.js';
 import { scheduler } from '../../scheduler/index.js';
 import { DotState } from '../../state.js';
 import { Pins } from '../../pins.js';
+import { Session } from '../runtime/session.js';
+import { createV2MainEngine } from './mainEngine.js';
 import { StopStore } from '../../stops.js';
 import { Trash } from '../../trash.js';
 import { StateStore } from '../../workspaces.js';
@@ -21,7 +23,7 @@ import { RuntimeGate } from '../runtime/index.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const config = { model: 'sonnet', effort: 'medium' } as const;
-function fixture(withConfig = false, openMailbox = false, withPins = false) {
+function fixture(withConfig = false, openMailbox = false, now?: () => number) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
@@ -39,15 +41,153 @@ function fixture(withConfig = false, openMailbox = false, withPins = false) {
   const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
   const database = join(dir, 'saved.sqlite');
   const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
-  const pins = withPins ? new Pins(store) : undefined;
+  const pins = now ? new Pins(store, { now, hasStatus: sid => !!dots.dot(sid) }) : undefined;
   const manager = new Manager({
-    dual, sessionStore, dots, stops, ...testSessionPorts(dots), pins,
+    dual, sessionStore, dots, stops, pins, ...testSessionPorts(dots),
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });
   return { manager, dir, dual, database, engines, sessionStore, options, stops, dots, pins, state: store };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
+
+it.each(['pending', 'compact', 'unknown'])('冷订阅在回放之后打开本地库，恢复队列和未决提示：%s', async scenario => {
+  const { manager, dual, database } = fixture(true, true);
+  const store = new Store(database);
+  const item = { messageId: 'saved', at: 1, mode: 'queue' as const, content: [{ type: 'text' as const, text: 'saved' }],
+    ...(scenario === 'compact' ? { state: 'held' as const, heldReason: 'compact' as const } : {}) };
+  store.enqueue(id, item);
+  if (scenario === 'unknown') expect(store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
+  store.close();
+  const sent: any[] = [];
+  const beforeOpen: string[] = [];
+  manager['runners'].set(id, { status: 'starting', reportedStatus: 'idle', autoTurn: true,
+    waitingDetail: () => ({ delegates: 1, awaited: 0, queued: 0 }), promptItems: () => [],
+    snapshot: () => ({ events: [{ type: 'user' }], status: 'idle' }) } as never);
+  try {
+    expect(dual.opened).toBeUndefined();
+    await manager['subscribe']({ send(msg) { sent.push(msg); if (!dual.opened) beforeOpen.push(msg.t); } }, id);
+    expect(beforeOpen).toEqual(['status', 'mode', 'waiting', 'stop', 'handoff', 'replay']);
+    expect(sent[0].status).toBe('starting');
+    expect(sent.find(m => m.t === 'queue').items).toMatchObject([{ id: 'saved', ...(scenario === 'compact' && { held: 'compact' }) }]);
+    expect(sent.some(m => m.t === 'error' && m.message === '上次投递尚未确认，队列已保留，不会自动重发')).toBe(scenario === 'unknown');
+  } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
+});
+
+it('引擎已先改状态，边沿按旧值比较且停下清除 waiting', async () => {
+  const { manager, dual, dots } = fixture();
+  try {
+    let current: 'running' | 'idle' = 'running';
+    dots.engineStatus = () => current;
+    dots.onChange = vi.fn(); dots.onRunningChange = vi.fn();
+    expect(dots.setRunning(id, true, 'idle')).toBe(true);
+    expect(dots.onChange).toHaveBeenCalledOnce();
+    expect(dots.onChange).toHaveBeenCalledWith(id, null, 'running');
+    expect(dots.onRunningChange).toHaveBeenCalledOnce();
+    dots.setWaiting(id, true);
+    expect(dots.dot(id)).toBe('waiting');
+    current = 'idle'; dots.setRunning(id, false, 'running');
+    current = 'running'; dots.setRunning(id, true, 'idle');
+    expect(dots.dot(id)).toBe('running');
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each([false, true])('待答、重复上报、运行直接退出和关闭中探测替换，替换=%s', async replace => {
+  const { manager, dir, dual, dots } = fixture(true, true);
+  function make(probe: boolean) {
+    return manager['buildRunner'](id, dir, true, config, probe, ({ hooks }) => {
+      const r = { status: 'idle', get reportedStatus() { return this.status; }, alive: false,
+        start() { this.status = 'running'; hooks.onStatus('running'); },
+        idle() { this.status = 'idle'; hooks.onStatus('idle'); }, exit: hooks.onExit };
+      return r as never;
+    });
+  }
+  try {
+    const runner = make(false);
+    manager['runners'].set(id, runner);
+    const edge = dots.onRunningChange = vi.fn();
+    dots.onChange = vi.fn();
+    runner.start(); runner.start();
+    expect(dots.dot(id)).toBe('running');
+    expect(edge).toHaveBeenCalledOnce();
+    expect(dots.onChange).toHaveBeenCalledOnce();
+    dots.setAttention(id, true);
+    expect(manager.coordinator.state(id)).toBe('waiting-user');
+    dots.setAttention(id, false);
+    if (replace) {
+      manager['createEngine'] = () => make(true);
+      const probe = await manager['startProbe'](id, dir, true);
+      (runner as any).exit();
+      expect(dots.dot(id)).toBe('running');
+      edge.mockClear();
+      (probe as any).idle();
+    } else {
+      edge.mockClear();
+      (runner as any).exit();
+    }
+    expect(edge).toHaveBeenCalledOnce();
+    expect(dots.dot(id)).toBeNull();
+    expect(dots.isRunning(id)).toBe(false);
+  } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['reject', 'notice', 'twonotices', 'delegate'])('热进程等待开轮不产生运行点或永久置顶：%s', async scenario => {
+  let clock = 100, seq = 0, delivering = false;
+  const { manager, dir, dual, dots, pins } = fixture(true, true, () => clock);
+  let send!: (event: unknown) => void;
+  // 只替代底层驱动和持久化；开轮窗口由真实 Session.deliver 建立、撤销。
+  const session = Object.create(Session.prototype);
+  Object.defineProperties(session, { compactionRecord: { value: undefined }, busy: { value: false }, sessionId: { value: id } });
+  Object.assign(session, { record: {}, registry: {
+    mailbox: { finishCompact() {}, beginAttempt() { delivering = true; }, finishAttempt() { delivering = false; }, isDelivering: () => delivering },
+    store: { transaction: (work: () => void) => work(), receipts: { release: () => true } },
+  }, message: (x: unknown) => x, checkWritable() {}, close: async () => {},
+  info: async () => ({ sessionId: id, cwd: dir, account: { type: 'claude', accountId: 'a' }, lastSeq: seq }),
+  async *events(_: unknown, { signal }: { signal: AbortSignal }) {
+    yield { kind: 'status', sessionId: id, seq: ++seq, data: { status: 'idle' } };
+    while (!signal.aborted) {
+      const event = await new Promise(resolve => { send = resolve; signal.addEventListener('abort', () => resolve(null), { once: true }); });
+      if (!event) return;
+      yield event;
+    }
+  } });
+  const runner = manager['buildRunner'](id, dir, true, config, false, init => createV2MainEngine({
+    init, accountId: 'a', engine: 'claude', open: async () => session, nativeId: () => undefined,
+  }));
+  manager['runners'].set(id, runner);
+  try {
+    await runner.initInfo!();
+    clock += 901_000; pins!.sweep(false);
+    expect(pins!.kind(id)).toBeNull();
+    const jobs = manager['jobsFor'](id)['o'].onChange!;
+    if (scenario === 'delegate') jobs([{ state: 'running' } as never]);
+    const edges = dots.onChange = vi.fn(dots.onChange!);
+    const statuses = vi.spyOn(dots, 'setRunning');
+    let reject!: (error: Error) => void;
+    const gate = new Promise<void>((_, fail) => { reject = fail; });
+    Object.assign(session, { live: { prompt: () => gate }, check() {}, stream: { state: {} } });
+    const delivery = session.deliver(session.live, { messageId: 'm' }, true, undefined, undefined, undefined, { attempt: 't' });
+    expect(runner.status).toBe('starting');
+    expect(manager.coordinator.state(id)).toBe('running');
+    expect(runner.reportedStatus).toBe('idle');
+    expect(dots.dot(id)).toBe(scenario === 'delegate' ? 'running' : null);
+    if (scenario === 'delegate') jobs([]);
+    const count = scenario === 'notice' ? 1 : scenario === 'twonotices' ? 2 : 0;
+    for (let i = 0; i < count; i++) {
+      send({ sessionId: id, seq: ++seq, kind: 'notice', data: { message: `warn${i}` } });
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect(statuses).toHaveBeenCalledTimes(count);
+    reject(Error('validation'));
+    await expect(delivery).rejects.toThrow('validation');
+    expect(runner.status).toBe('idle');
+    runner.shutdown(); await runner.whenClosed();
+    clock += 901_000; pins!.sweep(false);
+    expect(edges.mock.calls).toEqual(scenario === 'delegate' ? [[id, 'running', null], [id, null, 'unread']] : []);
+    expect(dots.dot(id)).toBe(scenario === 'delegate' ? 'unread' : null);
+    expect(pins!.kind(id)).toBe(scenario === 'delegate' ? 'auto' : null);
+  } finally { runner.shutdown(); await runner.whenClosed(); pins!.dispose(); await manager.shutdown(); await dual.dispose(); }
+});
 
 it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue without starting a sender', async engine => {
   const { manager, dir, dual, engines } = fixture(false, true);
@@ -73,7 +213,7 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
 });
 
 it('待答点不变时，后台开始和结束都通知对应目录；只在新增置顶时刷新集合', async () => {
-  const { manager, dual, dir, dots, pins } = fixture(false, true, true);
+  const { manager, dual, dir, dots, pins } = fixture(false, true, Date.now);
   const send = vi.fn();
   try {
     manager['cwdOf'].set(id, dir);

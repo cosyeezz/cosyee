@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 const pin = (id: string, title: string, dot: SessionSummary['dot'] = null): SessionSummary =>
-  ({ id, cwd: '/w', title, lastActiveAt: 0, dot, pinned: 'manual' });
+  ({ phase: 'idle', id, cwd: '/w', title, lastActiveAt: 0, dot, pinned: 'manual' });
 
 function render(p: Partial<PinnedRailProps>) {
   const props: PinnedRailProps = {

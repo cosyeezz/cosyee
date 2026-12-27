@@ -42,6 +42,14 @@ export class TitleStore {
     return row as unknown as TitleRow | undefined;
   }
 
+  workspaceTitles(cwd: string) {
+    const titles = new Map<string, string>();
+    for (const row of this.db.prepare('SELECT id,title FROM titles WHERE workspace=?').iterate(pathKey(cwd))) {
+      titles.set(String(row.id), String(row.title));
+    }
+    return titles;
+  }
+
   // List rendering must not load a whole pending prompt (possibly a long paste).
   lookup(id: string, cwd?: string): string | undefined {
     const row = cwd

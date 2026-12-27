@@ -1081,7 +1081,7 @@ export class Manager {
           quota: this.isQuotaCompactActive(id), paused: this.quotaRetryPaused.has(id), compact: this.compactFlows.has(id) };
       },
     });
-    if (this.dots) this.dots.engineStatus = id => this.coordinator.engineStatus(id);
+    if (this.dots) this.dots.engineStatus = id => this.runners.get(id)?.reportedStatus;
     this.dual.connectMailbox({
       matches: (id, target) => this.matchesMailbox(id, target),
       create: (id, target, config) => {
@@ -1867,16 +1867,15 @@ export class Manager {
     if (this.dots.viewed(id)) this.changed(id);
 
     const r = this.runners.get(id);
-    const mailbox = this.dual.opened?.mailbox;
     const messages = this.sessions.snapshot(id, {
-      status: this.coordinator.engineStatus(id) ?? 'idle',
+      status: r?.status ?? 'idle',
       mode: r?.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode),
       waiting: this.waitingOf.get(id) ?? r?.waitingDetail?.(),
       stop: this.stops?.get(id) ?? null,
       handoff: this.activeHandoffs.get(id)?.info ??
         (this.lostHandoffs.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null),
       replay: () => r?.snapshot(), compression: () => this.compression.snapshot(id),
-      queue: () => mailbox?.queue(id) ?? [], prompts: () => this.mergedPromptItems(id),
+      queue: () => this.dual.local.mailbox.queue(id), prompts: () => this.mergedPromptItems(id),
       jobs: () => this.peekJobs(id)?.list() ?? [],
     }, omitImages);
     for (const message of messages) this.safeSend(client, message);
@@ -1892,9 +1891,9 @@ export class Manager {
     // V2 subscriptions are observational. Only an explicit send or recovery
     // may start a CLI or move a saved message into the delivery journal.
     // 有停止记录时由它给出重新发送和放弃的选择。
-    const error = mailbox?.sessionError(id);
+    const error = this.dual.local.mailbox.sessionError(id);
     if (error) this.safeSend(client, { t: 'error', message: error });
-    if (mailbox?.hasBlockedDelivery(id) && !this.stops?.get(id)?.undelivered) {
+    if (this.dual.local.mailbox.hasBlockedDelivery(id) && !this.stops?.get(id)?.undelivered) {
       this.safeSend(client, { t: 'error', message: '上次投递尚未确认，队列已保留，不会自动重发' });
     }
   }

@@ -114,6 +114,7 @@ describe('SearchRow', () => {
 });
 
 const s = (id: string, title: string, over: Partial<SessionSummary> = {}): SessionSummary => ({
+  phase: 'idle',
   id, cwd: 'F:\\Cosyee', title, lastActiveAt: Date.now(), dot: null, pinned: null, ...over,
 });
 

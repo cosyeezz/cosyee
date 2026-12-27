@@ -341,7 +341,8 @@ export class AcpSession extends Session {
     }
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
       this.delivered = true;
-      this.delta(u.content?.text, kind === 'agent_thought_chunk');
+      const messageId = u.messageId ?? u._meta?.['codebuddy.ai/messageId'];
+      this.delta(u.content?.text, kind === 'agent_thought_chunk', typeof messageId === 'string' ? messageId : undefined);
     }
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       this.delivered = true;

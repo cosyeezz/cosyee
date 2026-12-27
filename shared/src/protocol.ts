@@ -252,8 +252,8 @@ export interface SessionsChanged {
 
 export interface SessionSummary {
   actionableStop?: boolean;
-  /** 服务端协调阶段；旧缓存和本地占位可能没有。 */
-  phase?: SessionPhase;
+  /** 服务端协调阶段；与运行点区分，排队不等于正在执行。 */
+  phase: SessionPhase;
   engine?: MainEngineId;
   id: string;
   cwd: string;

@@ -43,6 +43,8 @@ export interface RunnerStopInfo {
 
 export interface TurnEndInfo {
   turnId?: string;
+  /** 原生结束事件的全文，可能含工具前的过程话。 */
+  text?: string;
   /** 引擎明确报告的本轮失败原因；正常结束但未交接时不填。 */
   failureReason?: string;
   /** 收尾时保留本轮事件引用，回调触发时 runner 已换用空缓冲区。 */
