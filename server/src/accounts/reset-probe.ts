@@ -137,7 +137,8 @@ export function isWindowFixedPair(prev: ResetReading, curr: ResetReading): boole
 }
 
 export interface ResetProbeSchedulerDeps<TResult extends AccountTestResult = AccountTestResult> {
-  testAccount: (id: string) => Promise<TResult>;
+  /** `manual` 表示用户点的，可以按需启动虚拟机；自动轮次不行。 */
+  testAccount: (id: string, manual: boolean) => Promise<TResult>;
   readWindow: (id: string) => Promise<ProbeWindowSnapshot | null>;
   /** 运行位置不可读时只延后，不记作检测或失败。 */
   paused?: (id: string) => boolean;
@@ -449,8 +450,8 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   private async sendAndCheck(id: string, e: AccountProbeEntry, runId: number, manual = false): Promise<void> {
     if (!this.isRunAlive(e, runId, manual)) return;
 
-    if (this.deps.paused?.(id)) return this.scheduleAt(id, e, runId, this.now() + CHECK_INTERVAL_MS, () => this.sendAndCheck(id, e, runId, manual), manual);
     if (!manual) {
+      if (this.deps.paused?.(id)) return this.scheduleAt(id, e, runId, this.now() + CHECK_INTERVAL_MS, () => this.sendAndCheck(id, e, runId));
       // 计划到点前再次检查缓存里的长窗口是否用尽
       const cached = this.deps.getCachedWindow?.(id) ?? null;
       const nowBefore = this.now();
@@ -478,7 +479,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     if (!this.isRunAlive(e, runId, manual)) return;
     let res: TResult;
     try {
-      res = await this.deps.testAccount(id);
+      res = await this.deps.testAccount(id, manual);
     } catch (err) {
       res = {
         ok: false,
@@ -544,8 +545,16 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   ): Promise<void> {
     if (!this.isRunAlive(e, runId, manual)) return;
 
-    if (this.deps.paused?.(id)) return this.scheduleAt(id, e, runId, this.now() + CHECK_INTERVAL_MS,
-      () => this.runCheck(id, e, runId, checkNum, prev, manual), manual);
+    if (this.deps.paused?.(id)) {
+      // 复核中途停机：手动那轮就此结束，自动的等恢复后重新评估，不停在“检测中”。
+      e.manualActive = false;
+      e.checks = undefined;
+      e.state = e.enabled ? 'waiting' : 'idle';
+      e.nextAt = e.enabled ? this.now() + CHECK_INTERVAL_MS : undefined;
+      this.changed(e);
+      if (e.enabled) this.scheduleAt(id, e, runId, e.nextAt!, () => this.evaluate(id, e, runId));
+      return;
+    }
     let snap: ProbeWindowSnapshot | null = null;
     try {
       snap = await this.deps.readWindow(id);

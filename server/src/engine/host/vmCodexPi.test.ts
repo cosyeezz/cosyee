@@ -94,7 +94,6 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     running = false;
     expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(false);
     await acc.observeLocalLogin(key.id, 1, signal);
-    expect(acc.runResetProbe(key.id).state).toBe('idle');
     expect(readRateLimits).toHaveBeenCalledTimes(1);
     expect(runTest).not.toHaveBeenCalled();
     expect(store.accountDb.get(key)?.observation).toEqual(old);
@@ -104,11 +103,11 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(readRateLimits).toHaveBeenCalledTimes(1);
     acc.setResetProbe(key.id, false);
     expect((await acc.testAccount(key.id)).ok).toBe(true);
-    expect(runTest).toHaveBeenCalledWith(expect.objectContaining({ startVm: true }));
-    running = true;
-    acc.runResetProbe(key.id);
+    // 界面“测试连接”对订阅账号走手动探测，停机时也由用户这一下申请启动。
+    expect(acc.runResetProbe(key.id).state).toBe('sending');
     await waitFor(() => runTest.mock.calls.length === 2);
-    expect(runTest.mock.calls[1][0]).not.toHaveProperty('startVm');
+    for (const [o] of runTest.mock.calls) expect(o).toMatchObject({ startVm: true });
+    acc.setResetProbe(key.id, false);
     expect(resolveCodex).not.toHaveBeenCalled();
     await acc.switchTo('host0001');
     expect(acc.activeId()).toBe(installed ? 'host0001' : key.id);

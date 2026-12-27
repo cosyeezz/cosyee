@@ -257,7 +257,7 @@ export class CodexAccounts implements CodexAccountSource {
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.baseEnv = deps.baseEnv ?? process.env;
     this.resetProbe = new ResetProbeScheduler<AccountTestResult & { quota?: CodexQuota | null }>({
-      testAccount: (id) => this.runTestAccount(id, false),
+      testAccount: (id, manual) => this.runTestAccount(id, false, undefined, manual),
       paused: id => this.vmStopped(id),
       readWindow: async (id) => {
         const q = await this.refreshQuotaNow(id);
@@ -1682,7 +1682,7 @@ export class CodexAccounts implements CodexAccountSource {
     return this.runTestAccount(id, true, signal).then(({ quota: _q, ...res }) => res);
   }
 
-  private runTestAccount(id: string, manual: boolean, caller?: AbortSignal): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
+  private runTestAccount(id: string, manual: boolean, caller?: AbortSignal, startVm = manual): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
     if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
     const key = { family: 'codex', id } as const;
     const db = this.deps.store.accountDb;
@@ -1699,7 +1699,7 @@ export class CodexAccounts implements CodexAccountSource {
 
     if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing.join(caller, () => this.runTestAccount(id, manual, caller));
+    if (existing) return existing.join(caller, () => this.runTestAccount(id, manual, caller, startVm));
     const controller = caller && new AbortController();
     const signal = controller?.signal;
 
@@ -1711,10 +1711,10 @@ export class CodexAccounts implements CodexAccountSource {
     const diagnostic = manual && row.disabled;
     const use = diagnostic ? acquireAccountDiagnosticUse(db, key) : acquireAccountUse(db, key);
     if (!use) return Promise.reject(new HttpError(409, '该账号暂不可用'));
-    const p = this.execTestAccount(info?.execPath ?? '', acc, isSub, generation, current, manual, signal)
+    const p = this.execTestAccount(info?.execPath ?? '', acc, isSub, generation, current, manual, startVm, signal)
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效' };
-        if (!manual && this.vmStopped(id)) return res;
+        if (!startVm && this.vmStopped(id)) return res;
         if (db.get(key)?.generation === generation) {
           const lastTest = toLastTest(res, this.now());
           this.lastTests.set(id, { generation, value: lastTest });
@@ -1741,6 +1741,7 @@ export class CodexAccounts implements CodexAccountSource {
     generation: number,
     current: () => boolean,
     manual: boolean,
+    startVm: boolean,
     signal?: AbortSignal,
   ): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
     const startMs = this.now();
@@ -1758,7 +1759,7 @@ export class CodexAccounts implements CodexAccountSource {
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
     try {
-      const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, ...(manual && this.isVmAccount(acc.id) && { startVm: true }), signal: signal ? AbortSignal.any([signal, ac.signal]) : ac.signal });
+      const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, ...(startVm && this.isVmAccount(acc.id) && { startVm: true }), signal: signal ? AbortSignal.any([signal, ac.signal]) : ac.signal });
       if (!current() || ac.signal.aborted) throw new HttpError(409, '测试已失效');
       let freshQuota: CodexQuota | null = res.quota ?? null;
       if (res.quota) {
@@ -1884,7 +1885,6 @@ export class CodexAccounts implements CodexAccountSource {
 
   runResetProbe(id: string): ResetProbeStatus {
     this.probeTarget(id, true);
-    if (this.vmStopped(id)) return this.resetProbe.statusOf(id);
     if (!this.isVmAccount(id) && !this.resolveFn()) throw new HttpError(503, '没有安装 Codex CLI');
     return this.resetProbe.runNow(id);
   }

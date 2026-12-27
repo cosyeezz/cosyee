@@ -277,6 +277,39 @@ describe('ResetProbeScheduler 与窗口适配器', () => {
     scheduler.dispose();
   });
 
+  it('手动探测可申请开机，自动轮次停机时只延后；复核中途停机不停在检测中', async () => {
+    const clock = new FakeClock();
+    let paused = true;
+    const testAccount = vi.fn(async (_id: string, _manual: boolean) => ({ ok: true, model: 'm', ms: 1 }));
+    const readWindow = vi.fn(async () => null);
+    const s = new ResetProbeScheduler({ testAccount, readWindow, paused: () => paused,
+      now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    s.setEnabled('a', true);
+    await clock.advance(CHECK_INTERVAL_MS * 3);
+    expect(testAccount).not.toHaveBeenCalled();
+    expect(readWindow).not.toHaveBeenCalled();
+    s.setEnabled('a', false);
+
+    s.runNow('a');
+    await clock.advance(0);
+    expect(testAccount.mock.calls).toEqual([['a', true]]);
+    expect(s.statusOf('a').state).toBe('checking');
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(s.statusOf('a')).toMatchObject({ enabled: false, state: 'idle' });
+
+    s.setEnabled('a', true);
+    s.runNow('a');
+    await clock.flush();
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(s.statusOf('a')).toMatchObject({ enabled: true, state: 'waiting', nextAt: clock.nowMs + CHECK_INTERVAL_MS });
+    expect(readWindow).not.toHaveBeenCalled();
+    paused = false;
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(readWindow).toHaveBeenCalled();
+    expect(testAccount.mock.calls.at(-1)).toEqual(['a', false]);
+    s.dispose();
+  });
+
   it('统一调度器按账号登记，检查态每 60 秒读取，关闭开关后注销', async () => {
     const now = 1_700_000_000_000;
     const resetsAt = now + FIVE_HOURS_MS;
