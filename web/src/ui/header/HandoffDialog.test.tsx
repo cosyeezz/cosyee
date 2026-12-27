@@ -484,12 +484,12 @@ describe('HandoffDialog', () => {
         organize: expect.objectContaining({ model: 'm2' }), target: expect.objectContaining({ model: 'm3' }),
       });
     });
-    it('账号默认也不在目录时按精确 ID 取目录默认或首项，保留有效选择', async () => {
+    it.each(['FIRST', 'gone'])('账号默认（%s）也不在目录时按精确 ID 取目录默认或首项，保留有效选择', async saved => {
       const list = [{ value: 'first', displayName: 'First' }, { value: 'live', displayName: 'Live', isDefault: true }];
       const p = mount({
         sourceEngine, pref: { ...pref, target: { account: 'b', model: 'first' } },
         models: { a: { list, map: null }, b: { list, map: null } },
-        memory: { a: { model: 'FIRST', effort: 'medium' } },
+        memory: { a: { model: saved, effort: 'medium' } },
       });
       expect(sel('整理用模型').value).toBe('live');
       expect(sel('新会话用模型').value).toBe('first');

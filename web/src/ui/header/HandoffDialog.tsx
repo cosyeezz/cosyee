@@ -95,20 +95,21 @@ export function resolveGroup(
   defaults: SessionConfig,
   engine?: EngineId,
 ): HandoffChoice {
-  const src = models?.[g.account] ?? NO_MODEL_SOURCE;
+  let src = models?.[g.account] ?? NO_MODEL_SOURCE;
+  // 非账号目录按服务端的精确 ID 校验，不用 Claude 的别名或日期匹配；目录默认项排第一，回落时先选它。
+  const list = !usesAccountCatalog(engine) && src.list?.length
+    ? [...src.list].sort((a, b) => Number(!!b.isDefault) - Number(!!a.isDefault))
+    : undefined;
+  if (list) src = { ...src, list };
   const base = defaultModelConfig(g.account, memory, defaults, src, engine);
   // Pi 目录未知时只沿用本组或该账号的记忆，不从全局占位配置补模型或档位。
   if (usesDynamicCatalog(engine) && !Array.isArray(src.list)) {
     const known = g.model ? g : memory?.[g.account];
     return { account: g.account, model: known?.model ?? '', ...(known?.effort ? { effort: known.effort } : {}) };
   }
-  // 非账号目录按服务端的精确 ID 校验，不用 Claude 的别名或日期匹配。
-  const list = !usesAccountCatalog(engine) && src.list?.length ? src.list : undefined;
   const useBase = !g.model || (list && !list.some(m => m.value === g.model));
   let model = useBase ? base.model : g.model!;
-  if (useBase && list && !list.some(m => m.value === model)) {
-    model = (list.find(m => m.isDefault) ?? list[0]!).value;
-  }
+  if (useBase && list && !list.some(m => m.value === model)) model = list[0]!.value;
   const effort = fitMainEffort(engine, useBase ? base.effort : g.effort ?? base.effort, model, src.list);
   return { account: g.account, model, ...(effort ? { effort } : {}) };
 }
