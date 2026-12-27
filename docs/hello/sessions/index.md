@@ -6,6 +6,6 @@
 - 翻译、七后端文本待命槽、短文本超时 → translate.md
 - 辅助/标题 → auxiliary-models.md
 - 接续/回收站 → origin-nest.md
-- 协调器压缩清单、换号保留请求与后台任务 → idle-compact.md
+- 协调器压缩、命令前快照、写库失败放行、后台任务与未读回注 → idle-compact.md
 - 草稿 → composer-draft.md
 - 引擎/分支 → main-engine.md

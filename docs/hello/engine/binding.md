@@ -16,7 +16,7 @@ paths:
 
 以下路径相对 server/src。
 
-- `session/coordinator/handoffStore.ts`（`HandoffStore`，暂未接入生产）在传入的 SQLite 连接建 `handoffs` 表，按来源和确认编号判重。保存说明时固定目标会话号、消息号和委派通知引用。明确失败退回 `prepared`，可改选目标重试，来源有新回合则作废。`recover` 丢弃整理轮并标中断，已存说明续投，`delivering` 先查信箱、不明则等，`delivered` 清正文只补确认，委派落盘后才 `done`。旧意图用 `legacyHandoffRecovery` 判定收尾。永久删除按来源清记录。不替代 `handoffOrigins`。
+- `session/coordinator/handoffStore.ts`（`HandoffStore`，暂未接入生产）在传入的 SQLite 连接建 `handoffs` 表，按来源和确认编号判重。保存说明时固定目标会话号、消息号和委派通知引用。`recover(dropWriter, delivery, latestTurnId)` 丢弃整理轮并标中断；`prepared` 有明确失败原因则 `waitUser`，再次发起时 `reusable` 核对来源回合，可沿用原编号改选目标。无失败原因时仅 `lastTurnId` 与来源最新回合一致才续投，否则标中断。`delivering` 先查信箱、不明则 `waitMailbox`，`delivered` 清正文只补确认，委派落盘后才 `done`。旧意图用 `legacyHandoffRecovery` 判定收尾。永久删除按来源清记录。不替代 `handoffOrigins`。
 
 - `session/store.ts`（`SessionStore`）是会话绑定、配置与来源关系的唯一写入口，不改变物理文件与字段格式：非 Claude 引擎绑定原子写 `~/.cosyee/session-engines.json`（随 `cosyeeHome` 变化），Claude 账号绑定（`accounts.sessions`）、`sessionConfigs`（含 `unknownSessionConfigs` 清理）、`forks`、`planOrigins`、`handoffOrigins`、`sendOrigins`、`sessionPeers`、`sessionCreatedBy` 经 `StateStore` 写 `state.json`；`remove(id)` 一次清掉上述全部条目。原 `engine/sessionEngines.ts`、`server.ts` 中的对应闭包、`AccountManager.bind/unbind` 与 `workspaces.ts` 中对应写方法已移除；引擎 ID 判定统一使用 `@cosyee/shared` 的 `isMainEngineId`。
 - `AccountManager` 不再直接写 `accounts.sessions`，只经注入的只读回调查询 Claude 绑定账号与占用集合，并提供 `isAccountAvailable` 给 `SessionStore.bind` 校验。
