@@ -4,6 +4,7 @@ import type { CollabPeer } from '@cosyee/shared';
 import { scheduler } from '../scheduler/index.js';
 import { isLoopbackAddr, isTailscaleAddr, plainAddr } from '../security.js';
 import type { CollabDb, MailInRow, MailOutRow, MailType } from './db.js';
+import { shortMachineName } from './peers.js';
 
 export const MAIL_BACKOFF_MS: readonly number[] = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
 export const MAIL_OLD_VERSION_ERROR = '对方版本过旧，不支持跨机信箱';
@@ -276,7 +277,8 @@ export class Mailbox {
   receive(envelope: MailEnvelope): { ok: true; dup: boolean } {
     const { inserted } = this.db.insertMailIn({
       id: envelope.id,
-      peer: envelope.from,
+      // 趁来源校验时的发现缓存仍在，把任务信封中的代理别名固定为机器名。
+      peer: envelope.type.startsWith('task.') ? this.peers.resolve(envelope.from)?.name ?? envelope.from : envelope.from,
       type: envelope.type,
       task_id: envelope.taskId,
       turn: envelope.turn,
@@ -306,6 +308,17 @@ export class Mailbox {
   /** 本机名（与 CollabPeers.selfName 一致） */
   selfName(): string {
     return this.peers.selfName();
+  }
+
+  /** 只认发现列表中的机器名或代理别名；离线重放时不猜测改名关系。 */
+  taskPeerKey(peer: string): string {
+    return shortMachineName(this.peers.resolve(peer)?.name ?? peer);
+  }
+
+  matchesTaskPeer(mail: MailInRow, expected: string): boolean {
+    if (this.taskPeerKey(mail.peer) === this.taskPeerKey(expected)) return true;
+    console.warn('[collab] 任务来源不符', JSON.stringify([mail.task_id, expected, mail.peer]));
+    return false;
   }
 
   /** 对端是否就是本机（本机委派本机：邮件不走 HTTP） */

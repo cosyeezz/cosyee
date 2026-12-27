@@ -531,6 +531,24 @@ describe('RemoteBackend (mailbox)', () => {
     expect(res.response).toBe('断网后依然通过信箱拿到结果');
   });
 
+  it.each(['task.status', 'task.result'] as const)('%s 拒绝非目标机器的回执', async type => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      h.dbA.insertTask({ task_id: 'task', role: 'out', peer: 'mac-mini', session_id: null, origin: null, state: 'sent', created_at: 1, updated_at: 1 });
+      h.dbA.upsertTurn({ task_id: 'task', turn: 1, state: 'sent', updated_at: 1 });
+      const task = h.dbA.getTask('task');
+      const turn = h.dbA.getTurn('task', 1);
+      h.mbA.receive({ id: 'wrong', from: 'other', taskId: 'task', turn: 1, type, createdAt: 1,
+        payload: { state: 'running', status: 'done', sessionId: 'sid', msgId: 'msg', origin: { machine: 'mac-mini' } } });
+      await h.mbA.drainDispatch();
+      expect(h.dbA.getTask('task')).toEqual(task);
+      expect(h.dbA.getTurn('task', 1)).toEqual(turn);
+      expect(warn.mock.calls).toEqual([['[collab] 任务来源不符', JSON.stringify(['task', 'mac-mini', 'other'])]]);
+    } finally { warn.mockRestore(); }
+  });
+
   it('enforces monotonic task.status and ignores duplicate task.result', async () => {
     const h = createTwoNodeHarness();
     cleanups.push(() => h.close());

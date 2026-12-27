@@ -21,7 +21,7 @@ paths:
 
 跨机委派（A 委派 B）的控制与结果通道由持久化信箱承载，不再依赖长连 WS 存活；WS 仅保留为尽力而为的实时进度流。
 
-- **持久化层**（`server/src/collab/db.ts`）：惰性加载 `node:sqlite`，库文件 `<stateDir>/collab.db`（WAL），包含 `mail_out`、`mail_in`、`collab_task`、`collab_turn`、`local_turn`（会话间消息落到接收方的轮次，供历史标 fromPeer）五张表。
+- **持久化层**（`server/src/collab/db.ts`）：惰性加载 `node:sqlite`，库文件 `<stateDir>/collab.db`（WAL），包含 `mail_out`、`mail_in`、`collab_task`、`collab_turn`、`early_cancel`、`local_turn`（会话间消息落到接收方的轮次，供历史标 fromPeer）六张表。
 - **信箱核心**（`server/src/collab/mailbox.ts`）：
   - `collab.mailbox.redispatch` 在收件处理器返回 `retry` 后默认等 30 秒重分发。`collab.mailbox.retry` 按对端排程发件重试。两项均为关键任务。`CollabPeers` 启动时立即发现对端，随后由 `collab.peers.refresh` 每 30 秒刷新。
   - 发件箱按对端机器一条 FIFO 串行 `POST /api/collab/mail`，保证 `task.new → task.append → task.cancel` 不乱序；失败按 `1/2/5/15/30/60s` 封顶无限退避；`CollabPeers.onPeerOnline` 上线回调和启动时立即冲刷；对方回 404 标永久失败并报错「对方版本过旧，不支持跨机信箱」；回 400（信封校验不过，多半是旧版不认识新邮件类型）也标永久失败，报「对方拒收（HTTP 400）…」；回 413 同样标永久失败，报「邮件体积超限（HTTP 413）」，队列继续投后面的邮件。`enqueue` 按序列化后的信封字节数对照 `MAIL_MAX_BODY_BYTES`（8 MiB，与对端请求体上限同值）预检，超限的邮件入队即失败并通知 `failedListeners`，不会堵住队首。
@@ -42,7 +42,9 @@ paths:
 ## 踩坑
 
 - 接收端必须「写盘成功再回 200」，且业务处理器按 `(task_id, turn)` 再次幂等去重：`mail_in` 主键防网络重试重复，业务去重防进程在分发中途崩溃重启后重分发产生重复会话或重复轮次。
-- 执行器等待 `startPeerTurn` 受理后才确认来信，取消信排在受理之后。`queued` 轮用原 `msg_id` 作排队回执编号；重放时若缺回执，用原会话、原来源和原编号补受理，主信箱按编号去重。已开轮或终态不重投。
+- 任务归属只认校验过的信封 `from`（入库 `mail_in.peer`），不信正文 `origin.machine`。用 `CollabPeers.resolve` 和 `shortMachineName` 归一；改名没有历史映射，不猜测。执行侧重发新任务、追加、取消与发起侧状态、结果均须匹配 `collab_task.peer`，不符只记任务号和两台机器名。
+- `task.cancel` 早于任务或轮次时，按来源、任务和轮次记 `early_cancel`。任务信无重投期限，不能按 7 天清理。命中时只回取消结果，同事务用终态轮次接替去重；追加也早于首轮时先记已回执，不抢占任务号，首轮确定归属再转终态并清理异机记录。首轮取消不建会话，后续首个未取消的追加轮才新建。
+- 执行器等待 `startPeerTurn` 受理后才确认来信，串行分发时后到的取消信排在受理之后。`queued` 轮用原 `msg_id` 作排队回执编号；重放时若缺回执，用原会话、原来源和原编号补受理，主信箱按编号去重。已开轮或终态不重投。
 - A 重启恢复 `attach` 时，对端 B 可能正离线导致 `remoteAgentsProvider` 里查不到该机器；`resumeInterruptedJob` 需按 `collab_task.peer` 补齐 `job.agent.remote` 并直接路由到 `remote` 后端，否则会错误落回本地后端或标中断。
 - B 侧 `recoverInterrupted` 重启续跑会发出新的 `msgId`，不能仅按原始 `msgId` 匹配轮结束；会话内同时最多一轮 `running`，轮结束统一归给当前 `running` 轮即可兼容续跑。
 

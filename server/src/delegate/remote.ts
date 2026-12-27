@@ -621,7 +621,7 @@ export class RemoteBackend implements DelegateBackend {
 
   private handleTaskStatus(mail: MailInRow, payload: Record<string, unknown>): void {
     const task = this.db.getTask(mail.task_id);
-    if (!task || task.role !== 'out') return;
+    if (!task || task.role !== 'out' || !this.mailbox.matchesTaskPeer(mail, task.peer)) return;
     const turn = this.db.getTurn(mail.task_id, mail.turn);
     if (!turn) return;
 
@@ -660,7 +660,7 @@ export class RemoteBackend implements DelegateBackend {
 
   private handleTaskResult(mail: MailInRow, payload: Record<string, unknown>): void {
     const task = this.db.getTask(mail.task_id);
-    if (!task || task.role !== 'out') return;
+    if (!task || task.role !== 'out' || !this.mailbox.matchesTaskPeer(mail, task.peer)) return;
     const turn = this.db.getTurn(mail.task_id, mail.turn);
     if (!turn) return;
     // 幂等去重：该轮已有终态结果则忽略

@@ -38,18 +38,19 @@ function makeFakeManager() {
 }
 
 function makeHarness(opts?: {
+  file?: string;
   detailReply?: string | null;
   detailBySession?: Record<string, string | null>;
   onSessionCreated?: (sessionId: string, cwd: string) => void;
 }) {
-  const db = new CollabDb(':memory:');
+  const db = new CollabDb(opts?.file ?? ':memory:');
   const sentToA: MailEnvelope[] = [];
   const peerMap = new Map<string, CollabPeer>([
     ['win-a', { name: 'win-a', agent: 'win-a', url: 'http://100.64.0.1:7878', online: true }],
   ]);
   const peers: MailboxPeers = {
     selfName: () => 'mac-b',
-    resolve: (n) => peerMap.get(n.toLowerCase()),
+    resolve: (n) => peerMap.get(n.toLowerCase() === 'remote-win-a' ? 'win-a' : n.toLowerCase()),
     refresh: async () => [...peerMap.values()],
   };
   const mailbox = new Mailbox({
@@ -102,6 +103,121 @@ async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
 
 describe('CollabExecutor', () => {
   const first: MailEnvelope = { id: 'in', from: 'win-a', taskId: 'task', turn: 1, type: 'task.new', payload: { prompt: '执行' }, createdAt: 1 };
+
+  async function send(h: ReturnType<typeof makeHarness>, changes: Partial<MailEnvelope>) {
+    h.mailbox.receive({ ...first, ...changes });
+    await h.mailbox.drainDispatch();
+    expect(h.db.getMailIn(changes.id ?? first.id)?.error).toBeNull();
+  }
+
+  it.each(['task.new', 'task.append', 'task.cancel'] as const)('%s 拒绝冒用来源，不改任务或轮次', async type => {
+    const h = makeHarness();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      h.db.insertTask({ task_id: 'task', role: 'in', peer: 'win-a', session_id: 'sid', origin: null, state: 'queued', created_at: 1, updated_at: 1 });
+      h.db.upsertTurn({ task_id: 'task', turn: 1, msg_id: 'original', state: 'queued', updated_at: 1 });
+      const task = h.db.getTask('task');
+      const turns = h.db.listTurns('task');
+      await send(h, { type, from: 'other', turn: type === 'task.append' ? 2 : 1,
+        payload: { prompt: 'x', origin: { machine: 'win-a' } } });
+      expect(h.fakeMgr.started).toHaveLength(0);
+      expect(h.fakeMgr.cancelImpl).not.toHaveBeenCalled();
+      expect(h.db.getTask('task')).toEqual(task);
+      expect(h.db.listTurns('task')).toEqual(turns);
+      expect(h.sentToA).toHaveLength(0);
+      expect(warn.mock.calls).toEqual([['[collab] 任务来源不符', JSON.stringify(['task', 'win-a', 'other'])]]);
+    } finally {
+      warn.mockRestore(); h.executor.stop(); h.mailbox.stop(); h.db.close();
+    }
+  });
+
+  it('提前取消跨重启保留，命中清理后仍去重，下一轮才建会话', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cancel-'));
+    const file = path.join(dir, 'collab.db');
+    let h = makeHarness({ file });
+    try {
+      for (const id of ['cancel', 'again']) {
+        await send(h, { id, type: 'task.cancel', from: 'REMOTE-WIN-A', payload: {} });
+      }
+      expect(h.db.getTask('task')).toBeNull();
+      h.executor.stop(); h.mailbox.stop(); h.db.close();
+      h = makeHarness({ file });
+      await h.executor.scanOnStartup();
+      expect(h.db.earlyCancel('win-a', 'task', 1)).toBe('pending');
+      await send(h, {});
+      await send(h, { id: 'duplicate' });
+      expect(h.db.earlyCancel('win-a', 'task', 1)).toBeNull();
+      expect(h.db.getTask('task')?.session_id).toBeNull();
+      expect(h.db.getTurn('task', 1)?.state).toBe('cancelled');
+      expect(h.fakeMgr.started).toHaveLength(0);
+      expect(h.sentToA).toMatchObject([{ type: 'task.result', turn: 1, payload: { status: 'cancelled' } }]);
+      await send(h, { id: 'next', type: 'task.append', turn: 2 });
+      expect(h.fakeMgr.started).toMatchObject([{ isNew: true, msgId: h.db.getTurn('task', 2)?.msg_id }]);
+    } finally {
+      h.executor.stop(); h.mailbox.stop(); h.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('别机提前取消无效；追加命中只取消指定轮，终态再取消不留记录', async () => {
+    const h = makeHarness();
+    try {
+      await send(h, { id: 'other', type: 'task.cancel', from: 'other' });
+      expect(h.db.earlyCancel('other', 'task', 1)).toBe('pending');
+      await send(h, {});
+      expect(h.db.earlyCancel('other', 'task', 1)).toBeNull();
+      expect(h.fakeMgr.started).toHaveLength(1);
+      await send(h, { id: 'cancel', type: 'task.cancel', turn: 2 });
+      expect(h.db.earlyCancel('win-a', 'task', 2)).toBe('pending');
+      await send(h, { id: 'append', type: 'task.append', turn: 2 });
+      await send(h, { id: 'late', type: 'task.cancel', turn: 2 });
+      expect(h.db.earlyCancel('win-a', 'task', 2)).toBeNull();
+      expect(h.db.getTurn('task', 2)?.state).toBe('cancelled');
+      expect(h.db.getTurn('task', 1)?.state).toBe('queued');
+      expect(h.fakeMgr.started).toHaveLength(1);
+      expect(h.fakeMgr.cancelImpl).not.toHaveBeenCalled();
+      expect(h.sentToA.filter(m => m.type === 'task.result')).toMatchObject([{ turn: 2, payload: { status: 'cancelled' } }]);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); }
+  });
+
+  it('追加与取消都早于首轮，回执一次且不抢占首轮', async () => {
+    const h = makeHarness();
+    try {
+      await send(h, { id: 'cancel', type: 'task.cancel', turn: 2 });
+      await send(h, { id: 'append', type: 'task.append', turn: 2 });
+      expect(h.db.getTask('task')).toBeNull();
+      expect(h.sentToA).toMatchObject([{ type: 'task.result', turn: 2, payload: { status: 'cancelled' } }]);
+      await send(h, {});
+      expect(h.db.getTurn('task', 2)?.state).toBe('cancelled');
+      expect(h.db.earlyCancel('win-a', 'task', 2)).toBeNull();
+      await send(h, { id: 'duplicate', type: 'task.append', turn: 2 });
+      expect(h.fakeMgr.started).toMatchObject([{ isNew: true }]);
+      expect(h.sentToA).toHaveLength(2);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); }
+  });
+
+  it('启动扫描和未处理来信重放只按原编号补受理一次', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-resume-'));
+    const file = path.join(dir, 'collab.db');
+    let h = makeHarness({ file });
+    try {
+      h.mailbox.stop();
+      h.mailbox.receive(first);
+      h.db.insertTask({ task_id: 'task', role: 'in', peer: 'win-a', session_id: 'sid', origin: null, state: 'queued', created_at: 1, updated_at: 1 });
+      h.db.upsertTurn({ task_id: 'task', turn: 1, msg_id: 'original', state: 'queued', updated_at: 1 });
+      h.executor.stop(); h.db.close();
+      h = makeHarness({ file });
+      await h.executor.scanOnStartup();
+      await h.mailbox.drainDispatch();
+      await send(h, { id: 'duplicate' });
+      expect(h.fakeMgr.started).toMatchObject([{ sessionId: 'sid', msgId: 'original' }]);
+      expect(h.db.getMailOut('original')?.type).toBe('task.status');
+      expect(h.db.getMailIn(first.id)?.processed_at).toBeTypeOf('number');
+    } finally {
+      h.executor.stop(); h.mailbox.stop(); h.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it.each(['受理前', '受理后回执前'] as const)('%s断电：用原会话、来源和编号补受理及排队回执', async point => {
     const created = vi.fn();
