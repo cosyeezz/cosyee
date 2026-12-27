@@ -1367,7 +1367,6 @@ export function MainApp() {
     setWsState(next);
     // 局部写入不能代替首份完整列表，也不能丢掉在途刷新中的其他目录。
     if (!workspaceComplete.current || workspacePending.current) loadWorkspaces();
-    else ++workspaceTicket.current;
   }, [loadWorkspaces]);
   // 首屏并发启动：bootstrap / workspaces / pins / deleted / WebSocket 同时发起；
   // 若本地记着上次会话，同时预拉该会话的列表与 history，消除串行等待链
