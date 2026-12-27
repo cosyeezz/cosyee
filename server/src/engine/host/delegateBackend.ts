@@ -4,6 +4,7 @@
 // 池化后端才需要的旧可选方法（prewarm / hold / forgetSession）在通用引擎上没有对应概念，直接省略，
 // 调用方按可选方法处理；进程号通过会话 processInfo / options.processInfo（以及 Claude 的 delegateLaunch）统一上报给 onPid，
 // 并经 processFor 提供给 DelegateJobs 做残留子进程检测（不含旧进程池的 browserCaller）。
+import { hostPolicy } from '../adapters/declarations.js';
 import { randomUUID } from 'node:crypto';
 import { abortCodexDelegate } from '../adapters/codex/driver.js';
 import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
@@ -810,16 +811,14 @@ function compactResultOf(compaction: EngineCompaction): BackendCompactResult {
 
 // ───────────────────────── 通用委派后端 ─────────────────────────
 
-// 沿用旧 Codex 的启动到完成时限。运行时看门狗要等到首个 running 事件才启动。
-const COMPACT_TIMEOUT_MS = 5 * 60_000;
 /** 与 DelegateJobs.prevRunWaitMs 默认值一致（server/src/delegate/jobs.ts:1079）。 */
 export const CLOSE_WAIT_MS = 30_000;
 
-function runWatchdog(type: string, session: EngineSession, sid: string, expire: (reason: string) => void) {
+function runWatchdog(initial: ReturnType<typeof hostPolicy>['watchdog'], session: EngineSession, sid: string, expire: (reason: string) => void) {
   const id = `delegate.engine.watchdog:${randomUUID()}`;
   const tools = new Set<string>();
-  const pi = type === 'pi';
-  let progress = type === 'claude';
+  const pi = initial === 'quiet';
+  let progress = initial === 'progress';
   let paused = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let delay = 0;
@@ -877,6 +876,7 @@ function runWatchdog(type: string, session: EngineSession, sid: string, expire: 
 export class GenericDelegateBackend implements DelegateBackend {
   private generation = 0;
   private descriptor: EngineDescriptor;
+  private host: ReturnType<typeof hostPolicy>;
 
   private requireAvailable(generation = this.generation) {
     if (!this.available() || generation !== this.generation) throw new BackendError('委派引擎已注销或账号已变更');
@@ -899,7 +899,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   private recordProcess(sessionId: string, info: NormalizedProcessInfo) {
     // Codex 使用常驻共享进程池，禁止缓存租约快照，以免进入关闭或归还后误回放旧独占状态。
-    if (this.id === 'codex') return;
+    if (this.host.cancel === 'pool') return;
     this.lastProcess.delete(sessionId);
     this.lastProcess.set(sessionId, info);
     if (this.lastProcess.size > MAX_TRACKED_PROCESSES) {
@@ -913,7 +913,7 @@ export class GenericDelegateBackend implements DelegateBackend {
    * Codex 为常驻共享进程池：仅实时持有且未进入关闭的租约可返回，查不到当前租约、进入关闭或已归还一律不回放旧独占快照。
    */
   processFor(sessionId: string): NormalizedProcessInfo | null {
-    if (this.id === 'codex') {
+    if (this.host.cancel === 'pool') {
       if (this.closing.has(sessionId)) return null;
       const session = this.active.get(sessionId);
       if (!session) return null;
@@ -934,6 +934,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     private readonly options: DelegateBackendsOptions = {},
   ) {
     this.descriptor = descriptor;
+    this.host = hostPolicy(descriptor.type);
     this.closeWaitMs = options.closeWaitMs ?? CLOSE_WAIT_MS;
     for (const account of accounts) this.accounts.set(account.ref.accountId, account);
   }
@@ -950,6 +951,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     this.generation++;
     this.modelCache.clear();
     this.descriptor = descriptor;
+    this.host = hostPolicy(descriptor.type);
     if (!accounts) return;
     this.accounts.clear();
     for (const account of accounts) this.accounts.set(account.ref.accountId, account);
@@ -1229,7 +1231,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       timer = setTimeout(() => {
         timedOut = true;
         ac.abort();
-      }, this.id === 'claude' ? 600_000 : COMPACT_TIMEOUT_MS);
+      }, this.host.compactTimeoutMs);
       const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
       if (scope) scope.activity = () => { if (!timedOut) timer?.refresh(); };
       timer.unref?.();
@@ -1482,11 +1484,11 @@ export class GenericDelegateBackend implements DelegateBackend {
     const ac = new AbortController();
     let timeout: BackendError | undefined;
     let watchdog: ReturnType<typeof runWatchdog> | undefined;
-    const fastCancel = () => this.id === 'pi' && Boolean(activeId) && stopped && !timeout;
+    const fastCancel = () => this.host.cancel === 'fast' && Boolean(activeId) && stopped && !timeout;
     const onAbort = () => {
       stopped = true;
       watchdog?.dispose();
-      if (this.id === 'codex' && !timeout) {
+      if (this.host.cancel === 'pool' && !timeout) {
         abortCodexDelegate((session as { live?: unknown } | undefined)?.live);
       }
       ac.abort();
@@ -1658,7 +1660,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       if (stopped) throw new BackendError('已取消', sid, aid);
       this.active.set(sid, session);
       const expired = new Promise<never>((_, reject) => {
-        watchdog = runWatchdog(this.id, session!, sid, reason => {
+        watchdog = runWatchdog(this.host.watchdog, session!, sid, reason => {
           timeout = new BackendError(reason, sid, aid);
           stopped = true;
           reject(timeout);
@@ -1726,7 +1728,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       try {
         if (session) {
-          if (activeId && this.id !== 'codex') {
+          if (activeId && this.host.cancel !== 'pool') {
             const finalProc = readProcessInfo(session, this.options.processInfo);
             if (finalProc) this.recordProcess(activeId, finalProc);
           }
@@ -1738,7 +1740,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           if (timeout || stopped) {
             // Codex 未确认 turn/start 时 close 排在 RPC 后。仅主动取消的原句柄在停服时加速关闭。
             this.trackClosing(activeId ?? session.sessionId, closing,
-              !timeout && o.signal.aborted && this.id === 'codex' && turnMessageId && !turnStarted ? session : undefined);
+              !timeout && o.signal.aborted && this.host.cancel === 'pool' && turnMessageId && !turnStarted ? session : undefined);
           } else await closing;
         }
       } finally {

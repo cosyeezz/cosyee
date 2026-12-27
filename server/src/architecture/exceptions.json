@@ -99,7 +99,7 @@
     },
     {
       "file": "server/src/engine/host/assemble.ts",
-      "count": 50,
+      "count": 45,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -109,7 +109,7 @@
     },
     {
       "file": "server/src/engine/host/delegateBackend.ts",
-      "count": 25,
+      "count": 16,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {

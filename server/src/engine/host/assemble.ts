@@ -29,6 +29,7 @@ import { createKiroHost } from './kiro.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
 import { createCodexAdapter } from './codexFamily.js';
+import { hostPolicy } from '../adapters/declarations.js';
 import type { CodexPool } from '../adapters/codex/pool.js';
 import { isMainEngineId, type AccountRef, type EngineQueueItem, type SessionConfig } from '@cosyee/shared';
 import { EngineFault, fault, type EngineAdapter, type EngineSession } from '../contract.js';
@@ -387,7 +388,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   const workers = (type: string, accountId?: string) => disposed ? []
     : registry.liveSessions(type, accountId).filter(s => !owners.has(s.sessionId));
   const residents = (type: string, accountId?: string) =>
-    type === 'codex' ? [...codexPools].reduce((n, pool) => n + pool.residents(accountId), 0) : 0;
+    hostPolicy(type).cancel === 'pool' ? [...codexPools].reduce((n, pool) => n + pool.residents(accountId), 0) : 0;
   /** 没有会话进程时独占账号一次：等短操作结束、释放驱动和常驻进程，之后按新凭据重建。 */
   function renew(ref: AccountRef, force = false) {
     const key = accountKey(ref);
@@ -399,12 +400,12 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     void registry.gate.exclusive(ref, '账号换代', async () => {}).catch(() => {});
   }
   function reset(type: string, accountId: string) {
-    if (type === 'codex') for (const pool of codexPools) pool.retire(undefined, { accountId });
+    if (hostPolicy(type).cancel === 'pool') for (const pool of codexPools) pool.retire(undefined, { accountId });
     renew(refOf(type, accountId));
   }
   function retire(type: string) {
     if (disposed) return;
-    if (type === 'codex') for (const pool of codexPools) pool.retire();
+    if (hostPolicy(type).cancel === 'pool') for (const pool of codexPools) pool.retire();
     for (const ref of registry.placement.accounts(type)) renew(ref);
   }
   async function inspectCodex<T>(accountId: string, op: 'account' | 'rateLimits', signal?: AbortSignal): Promise<T> {
@@ -647,7 +648,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     },
     stop(type, accountId) {
       if (workers(type, accountId).some(s => s.busy)) return false;
-      if (type === 'codex') for (const pool of codexPools) pool.retire(undefined, { accountId });
+      if (hostPolicy(type).cancel === 'pool') for (const pool of codexPools) pool.retire(undefined, { accountId });
       // 空闲的委派进程一起停掉；主会话还在时由调用方先拦下。
       renew(refOf(type, accountId), true);
       return true;
@@ -679,7 +680,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
         await drainCleanup(registry, CLOSE_WAIT_MS, async cancelled => {
           // 只让原委派驱动进入正常关闭流程。共享池其他租户、换代后的句柄都不能提前释放。
           const local = registry.peekLocal(cancelled.sessionId);
-          if (local === cancelled && local.record.kind === 'delegate' && local.record.account.type === 'codex') {
+          if (local === cancelled && local.record.kind === 'delegate' && hostPolicy(local.record.account.type).cancel === 'pool') {
             await local.live?.close();
           }
         });

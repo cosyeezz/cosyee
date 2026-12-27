@@ -16,7 +16,16 @@ const standardWindows = ['measured', 'catalog'] as const;
 const common = ['steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login'] as const;
 const acp = ['compact', 'ask', 'plan', 'effort', 'login', 'background'] as const;
 
+interface HostPolicy {
+  // 共享池只允许查询当前租约，取消也必须交给持有该租约的驱动。
+  cancel: 'normal' | 'pool' | 'fast';
+  watchdog: 'first' | 'progress' | 'quiet';
+  compactTimeoutMs: number;
+}
+const ordinary: HostPolicy = { cancel: 'normal', watchdog: 'first', compactTimeoutMs: 300_000 };
+
 interface Declaration {
+  host: HostPolicy;
   text: {
     slot: 'single' | 'reusable';
     lowest?: 'low' | 'none';
@@ -63,6 +72,7 @@ interface Declaration {
 // 只放静态声明。登录、额度和禁用原因仍由适配器按实际注入的服务决定。
 const declarations = {
   claude: {
+    host: { ...ordinary, watchdog: 'progress', compactTimeoutMs: 600_000 },
     text: { slot: 'single', lowest: 'low', fallbackKind: 'subscription', shortEffort: 'standard' },
     policy: {
       startupSkills: 'fixed',
@@ -80,6 +90,7 @@ const declarations = {
     rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, triggerWindowSources: standardWindows,
   },
   agy: {
+    host: ordinary,
     text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription' },
     policy: {
       catalog: agyCatalog, prompt: agyPrompt, hideIdleTools: true,
@@ -92,6 +103,7 @@ const declarations = {
     optional: common, compact: 'host', controls: standardControls, triggerWindowSources: ['measured', 'catalog', 'inferred'],
   },
   codex: {
+    host: { ...ordinary, cancel: 'pool' },
     text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription', persistent: true },
     policy: {
       catalog: codexCatalog, prompt: { injectMemory: true }, skillDirectory: 'Codex', startupSkills: 'slash',
@@ -105,6 +117,7 @@ const declarations = {
     optional: [...common, 'rewind'], rewindMode: 'native', compact: 'host', controls: standardControls, triggerWindowSources: ['measured'],
   },
   pi: {
+    host: { ...ordinary, cancel: 'fast', watchdog: 'quiet' },
     text: { slot: 'single', lowest: 'none', fallbackKind: 'api', warmSettingsModel: true },
     policy: {
       catalog: piCatalog, prompt: { prefix: '', injectMemory: true }, skillDirectory: 'Pi',
@@ -115,6 +128,7 @@ const declarations = {
     rewindMode: 'fork', compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   codebuddy: {
+    host: ordinary,
     text: { slot: 'reusable', lowest: 'none', fallbackKind: 'subscription' },
     policy: {
       differences: { 'static-deny-list-not-full-catalog': 'CLI 只接受设置中的排除表，不提供完整目录' },
@@ -134,11 +148,13 @@ const declarations = {
     optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   dsh: {
+    host: ordinary,
     text: { slot: 'reusable', lowest: 'none', fallbackKind: 'api' },
     policy: { differences: {}, limitation: '只支持插件粒度，不把插件编号冒充工具名' },
     optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   kirocli: {
+    host: ordinary,
     text: { slot: 'reusable', fallbackKind: 'kiro' },
     policy: {
       prompt: { omitSkills: true },
@@ -154,6 +170,10 @@ const declarations = {
 export const ADAPTER_DECLARATIONS: {
   [K in MainEngineId]: Declaration & { policy: typeof declarations[K]['policy'] }
 } = declarations;
+
+export function hostPolicy(engine: string): HostPolicy {
+  return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].host : ordinary;
+}
 
 export function textPolicy(engine: string): Declaration['text'] | undefined {
   return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].text : undefined;
