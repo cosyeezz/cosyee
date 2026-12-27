@@ -735,9 +735,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 仅读取已记录的暂扣原因（内存态 + 持久项上保存的原因），不含实时环境判断 */
-  private recordedHoldReasons(sessionId: string): HoldReason[] {
+  private recordedHoldReasons(sessionId: string, items = this.store.heldItems(sessionId)): HoldReason[] {
     const reasons = new Set<HoldReason>(this.sessionHolds.get(sessionId) ?? []);
-    for (const item of this.store.heldItems(sessionId)) {
+    for (const item of items) {
       for (const r of readItemHoldReasons(item)) reasons.add(r);
     }
     return normalizeReasons(reasons);
@@ -760,8 +760,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return false;
   }
 
-  private effectiveHoldReasons(sessionId: string): HoldReason[] {
-    const reasons = new Set<HoldReason>(this.recordedHoldReasons(sessionId));
+  private effectiveHoldReasons(sessionId: string, items?: EngineQueueItem[]): HoldReason[] {
+    const reasons = new Set<HoldReason>(this.recordedHoldReasons(sessionId, items));
     if (this.liveEnvNeedsWait(sessionId)) reasons.add('env');
     return normalizeReasons(reasons);
   }
@@ -770,8 +770,24 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return this.store.receipts.hasPending(sessionId);
   }
 
+  private pendingFrom(id: string, batch?: { pending: ReadonlySet<string>; receipts: ReadonlySet<string> }) {
+    return this.isIsolated(id) || (batch ? batch.pending.has(id) : this.store.pending(id, true, 1).length > 0)
+      || (batch ? batch.receipts.has(id) : this.store.receipts.hasPending(id));
+  }
+
   hasPending(sessionId: string): boolean {
-    return this.isIsolated(sessionId) || this.store.pending(sessionId, true, 1).length > 0 || this.store.receipts.hasPending(sessionId);
+    return this.pendingFrom(sessionId);
+  }
+
+  /** undefined 表示无待投递，空数组表示有待投递但未扣。逐会话解析，损坏不波及同批其他会话。 */
+  directoryPending() {
+    const { pending, held, corrupt } = this.store.directoryInputs();
+    const batch = { pending, receipts: new Set(this.store.receipts.pendingSessions().map(row => row.sessionId)) };
+    return (id: string) => {
+      if (corrupt.has(id)) throw new SyntaxError(`会话 ${id} 的待投递消息损坏`);
+      if (!this.pendingFrom(id, batch)) return undefined;
+      return this.effectiveHoldReasons(id, held.get(id)?.map(item => JSON.parse(item)) ?? []);
+    };
   }
 
   /** 返回该会话当前第一条记录的错误原因（兼容上层汇总查询） */

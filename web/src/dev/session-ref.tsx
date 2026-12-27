@@ -19,8 +19,8 @@ const A = '3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b';
 const B = '9e8d7c6b-5a49-4382-9170-6f5e4d3c2b1a';
 const UNKNOWN = '00000000-1111-4222-8333-444444444444';
 const SESSIONS: SessionSummary[] = [
-  { id: A, cwd: 'F:/proj', title: '修复登录跳转', lastActiveAt: 0, pinned: null } as unknown as SessionSummary,
-  { id: B, cwd: 'F:/proj', title: '整理本周的提交说明并写成周报', lastActiveAt: 0, pinned: null } as unknown as SessionSummary,
+  { phase: 'idle', id: A, cwd: 'F:/proj', title: '修复登录跳转', lastActiveAt: 0, pinned: null } as unknown as SessionSummary,
+  { phase: 'idle', id: B, cwd: 'F:/proj', title: '整理本周的提交说明并写成周报', lastActiveAt: 0, pinned: null } as unknown as SessionSummary,
 ];
 const META: FlowMeta = { mcpServers: [], loadSkill: defaultSkillLoader, findSession: (id) => SESSIONS.find((s) => s.id === id) };
 

@@ -443,6 +443,29 @@ describe('SessionMailbox', () => {
       'prompt', { origin: { kind: 'system' } })).toBeTruthy();
     expect(box.pendingSessions().slice().sort()).toEqual(['only', 'r', 's']);
     for (const id of ['only', 'r', 's']) expect(box.hasOutstanding(id)).toBe(true);
+    const batch = box.directoryPending();
+    for (const id of ['only', 'r', 's']) {
+      expect(batch(id)).toEqual(box.hasPending(id) ? box.holdReasons(id) : undefined);
+      expect(batch(id)).toEqual(id === 'r' ? [] : undefined);
+    }
+  });
+
+  it('目录批读与逐条待投递和暂扣口径一致，包含隔离、内存扣和全部持久原因', () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const box = new RealMailbox({ store, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+    const reasons = ['compact', 'handoff', 'switch', 'env', 'restart', 'imported', 'binding'] as const;
+    for (const reason of reasons) store.enqueue(reason, { messageId: reason, at: 1, content: [], mode: 'queue',
+      state: 'held', heldReason: 'restart', meta: { holdReasons: [reason] } });
+    box.isolate('isolated');
+    store.enqueue('flow', { messageId: 'flow', at: 1, content: [], mode: 'queue' });
+    box.setFlowHolds('flow', new Set(['switch']), false);
+    const batch = box.directoryPending();
+    for (const id of [...reasons, 'flow', 'isolated', 'empty']) {
+      expect(batch(id)).toEqual(box.hasPending(id) ? box.holdReasons(id) : undefined);
+    }
+    for (const reason of reasons) expect(batch(reason)).toEqual([reason]);
+    expect(batch('isolated')).toEqual([]);
+    expect(batch('flow')).toEqual(['switch']);
   });
 
   it.each(['准备', '投递'])('forget 同号重建后，旧%s迟到失败不复活原件、通知、错误或暂扣', async stage => {

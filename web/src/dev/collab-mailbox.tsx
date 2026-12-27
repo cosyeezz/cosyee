@@ -13,7 +13,7 @@ const WORKSPACES: Workspace[] = [
 ];
 
 function s(id: string, cwd: string, title: string, minsAgo: number, extra: Partial<SessionSummary> = {}): SessionSummary {
-  return { id, cwd, title, lastActiveAt: NOW - minsAgo * 60_000, dot: null, pinned: null, ...extra } as SessionSummary;
+  return { phase: 'idle', id, cwd, title, lastActiveAt: NOW - minsAgo * 60_000, dot: null, pinned: null, ...extra } as SessionSummary;
 }
 const peer = (machine: string, title: string) => ({ peer: { machine, sessionId: `src-${machine}`, title } });
 

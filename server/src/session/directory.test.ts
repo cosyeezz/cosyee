@@ -1,9 +1,112 @@
+import { Store } from '../engine/runtime/store.js';
+import { SessionMailbox } from './mailbox.js';
+import { createCoordinator } from './coordinator/index.js';
 import { setTestRunning } from './sessionFixture.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { cwd, directoryFixture, epoch, mixedDirectory, question } from './directoryFixture.js';
+
+it('目录及置顶每批只读一次信箱，坏消息只降级本行，整库失败不吞行且流程判断仍抛错', async () => {
+  const { open, write } = directoryFixture();
+  const store = new Store(':memory:');
+  const box = new SessionMailbox({ store, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+  const coord = createCoordinator({ runners: new Map(), mailbox: () => box, recovery: {}, retry: {},
+    facts: () => ({}), flow: () => ({}) } as never);
+  const ids = ['bad', 'broken', 'ok', 'isolated', 'opening'];
+  const directoryState = vi.fn(() => coord.directoryState());
+  const { get, sessions } = open({ directoryState, phase: id => coord.state(id),
+    pins: { list: () => ids.map(id => ({ id, cwd, kind: 'manual' })), isRunning: () => false } });
+  try {
+    ids.forEach((id, i) => write(id, i, [question(id)]));
+    box.isolate('isolated');
+    store['db'].exec(`INSERT INTO openings VALUES('opening','cwd','claude','local','a',1,1)`);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const sql = vi.spyOn(store as any, 'sql');
+    const titles = vi.spyOn(sessions.transcripts.titles, 'workspaceTitles');
+    const lookup = vi.spyOn(sessions.transcripts.titles, 'lookup');
+    const phases = async (route: string) => {
+      directoryState.mockClear(); sql.mockClear(); warn.mockClear();
+      const rows = await get(route) as { id: string; phase: string }[];
+      expect(directoryState).toHaveBeenCalledOnce();
+      return Object.fromEntries(rows.map(r => [r.id, r.phase]));
+    };
+    const empty = { bad: 'idle', broken: 'idle', ok: 'idle', isolated: 'running', opening: 'idle' };
+    expect(await phases('sessions')).toEqual(empty);
+    const selects = sql.mock.calls.length;
+    expect(selects).toBe(3);
+    expect(titles).toHaveBeenCalledOnce();
+    expect(lookup).not.toHaveBeenCalled();
+    store['db'].exec(`INSERT INTO inputs VALUES ('bad','1','{'),('broken','2','{')`);
+    for (let i = 0; i < 1000; i++) store.enqueue(i ? `other${i}` : 'ok', {
+      messageId: 'm', at: 1, content: [], mode: 'queue', state: 'held', heldReason: 'compact',
+    });
+    for (const route of ['sessions', 'pins']) {
+      expect(await phases(route)).toEqual({ ...empty, ok: 'compacting' });
+      expect(sql).toHaveBeenCalledTimes(selects);
+      expect(warn).toHaveBeenCalledOnce();
+    }
+    expect(() => coord.state('bad')).toThrow();
+    sql.mockImplementation(() => { throw Error('read failed'); });
+    for (const route of ['sessions', 'pins']) {
+      expect(await phases(route)).toEqual({ ...empty, isolated: 'idle' });
+      expect(warn).toHaveBeenCalledOnce();
+    }
+    expect(() => coord.state('ok')).toThrow('read failed');
+    sql.mockRestore();
+  } finally { store.close(); }
+});
+
+it('摘要保留扫描出的互动，配置覆盖推断模型，详情保留切换，未改版不重发跨机消息 id', async () => {
+  const { open, write } = directoryFixture();
+  const config = { model: 'configured', effort: 'medium' } as const;
+  const switching = { to: 'other', since: 10 };
+  write('a', 0, [question('q'), { type: 'assistant', uuid: 'a', parentUuid: 'q', message: {
+    role: 'assistant', model: 'synthetic', content: [{ type: 'tool_use', name: 'mcp__cosyee__session_send', id: 'send', input: {} }],
+  } }]);
+  const { sessions } = open({ configOf: () => config, accountSwitchingOf: () => switching, peerMsgIdsOf: () => ['q'] });
+  expect((await open().sessions.get('a', cwd))?.lastModel).toBe('synthetic');
+  const [row] = await sessions.list(cwd);
+  expect(row).toMatchObject({ config, talk: true });
+  expect(row).not.toHaveProperty('lastModel');
+  expect((await sessions.detail('a', cwd)).accountSwitching).toEqual(switching);
+  const first = await sessions.historyVersioned('a', cwd);
+  expect(first.peerMsgIds).toEqual(['q']);
+  const next = await sessions.historyVersioned('a', cwd, first.version);
+  expect(next.unchanged).toBe(true);
+  expect(next).not.toHaveProperty('peerMsgIds');
+});
+
+it('a→b→a 只读两层，重复委派按 toolUseId 取本层，保留来源独有的用量', async () => {
+  const { open, write } = directoryFixture();
+  write('a', 0, [question('a')]);
+  const forkSrcOf = vi.fn((id: string) => id === 'a' ? 'b' : 'a');
+  const record = (toolUseId: string, input: number) => ({ toolUseId, agentId: String(input),
+    points: [{ id: String(input), turn: 1, input, create: 0, read: 0, rate: 0 }] });
+  const delegateUsages = vi.fn(async (id: string) => id === 'a' ? [record('same', 3)] : [record('same', 5), record('other', 7)]);
+  const { sessions } = open({ forkSrcOf, delegateUsages });
+  expect((await sessions.usage('a', cwd)).subs.total).toMatchObject({ requests: 2, input: 10 });
+  expect(forkSrcOf.mock.calls).toEqual([['a'], ['b']]);
+  expect(delegateUsages.mock.calls).toEqual([['a'], ['b']]);
+});
+
+it('快照带等待详情，空事件不回放，省图时剥离原本保留的工具图片', () => {
+  const { sessions } = directoryFixture().open();
+  const waiting = { delegates: 1, awaited: 2, queued: 3 };
+  const snap = (events: unknown[], omit: boolean) => [...sessions.snapshot('a', {
+    status: 'running', waiting, stop: null, handoff: null, replay: () => ({ events, status: 'running' }),
+    compression: () => undefined, queue: () => [], prompts: () => [], jobs: () => [],
+  }, omit)];
+  expect(snap([], true).map(m => m.t)).toEqual(['status', 'waiting', 'stop', 'handoff', 'queue', 'prompts', 'delegates']);
+  expect(snap([], true)[1]).toEqual({ t: 'waiting', sessionId: 'a', waiting });
+  const events = [{ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'mcp',
+    content: [{ type: 'image', source: { data: 'secret-pixels' } }, { type: 'text', text: '保留' }] }] } }];
+  const replay = (omit: boolean) => JSON.stringify(snap(events, omit).find(m => m.t === 'replay'));
+  expect(replay(false)).toContain('secret-pixels');
+  expect(replay(true)).not.toContain('secret-pixels');
+  expect(replay(true)).toContain('保留');
+});
 
 it('外部追加后立即刷新标题和时间，同大小同修改时间覆盖也重扫', async () => {
   const { open, write } = directoryFixture();
@@ -226,6 +329,7 @@ it('双根按活动时间交错排序，标题区分覆盖、空记录和未导�
   const placeholder = { ...base, pinned: 'auto', title: '', lastActiveAt: epoch, engine: 'claude' };
   const draft = { ...placeholder, phase: 'waiting-user', id: 'draft', draft: true, dot: 'attention' };
   expect(await get('pins')).toStrictEqual([agy, claude, { ...placeholder, phase: 'running', id: 'new', dot: 'running', running: true }, draft]);
+  expect(await get('sessions/new/history')).toStrictEqual({ entries: [] });
   expect(await get('sessions/new/history?turns=20')).toStrictEqual({ entries: [] });
   await get('sessions/gone/history?turns=20', 404);
   setTestRunning(dots, 'new', false);

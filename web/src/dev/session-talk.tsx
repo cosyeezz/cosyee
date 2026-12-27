@@ -53,7 +53,7 @@ const TURNS: Turn[] = [
 ];
 
 const SESSIONS: Record<string, SessionSummary> = {
-  [A]: { id: A, title: 'Session send 控制代理并发' } as SessionSummary,
+  [A]: { phase: 'idle', id: A, title: 'Session send 控制代理并发' } as SessionSummary,
 };
 
 export default function SessionTalkDev() {

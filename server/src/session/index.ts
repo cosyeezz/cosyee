@@ -84,8 +84,11 @@ class SessionReader {
   }
 
   async pins() {
-    const rows = await Promise.all(this.deps.pins.list().map(async ({ id, cwd }) =>
-      (await this.get(id, cwd)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd) : null)));
+    const pins = this.deps.pins.list();
+    if (!pins.length) return [];
+    const state = this.deps.directoryState();
+    const rows = await Promise.all(pins.map(async ({ id, cwd }) =>
+      (await this.get(id, cwd, state)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd, state) : null)));
     return rows.filter((row): row is SessionSummary => row !== null);
   }
 
@@ -162,25 +165,26 @@ class SessionReader {
   }
 
   /** 单个会话的摘要（置顶区用）；文件不存在 / 没有消息 / 已删除返回 null。 */
-  async get(id: string, cwd: string): Promise<SessionSummary | null> {
+  async get(id: string, cwd: string, state = this.deps.phase): Promise<SessionSummary | null> {
     if (!isSafeId(id) || this.deps.isDeleted?.(id)) return null;
     const loc = await this.locate(id, cwd);
     if (!loc) return null;
-    return this.deps.transcripts.summarize(id, cwd, loc.file, this.summary);
+    return this.deps.transcripts.summarize(id, cwd, loc.file, (sid, dir, title, at, scan) =>
+      this.summary(sid, dir, title, at, scan, state(sid)));
   }
 
   /**
    * 执行中、但记录文件还没写出第一条消息的会话（新会话刚发出第一条消息时）的占位摘要：
    * 置顶区先显示「新会话」，等这一轮结束（sessions.changed）后再换成真正的标题。已删除返回 null。
    */
-  placeholder(id: string, cwd: string): SessionSummary | null {
+  placeholder(id: string, cwd: string, state = this.deps.phase): SessionSummary | null {
     if (!isSafeId(id) || this.deps.isDeleted?.(id)) return null;
     return {
       id,
       cwd,
       title: '',
       lastActiveAt: Date.now(),
-      ...this.deps.dots.indicators(id, this.deps.phase(id)),
+      ...this.deps.dots.indicators(id, state(id)),
       ...(this.deps.isDraft?.(id) ? { draft: true as const } : {}),
       pinned: this.deps.pinKind?.(id) ?? null,
       ...this.accountField(id),
@@ -230,7 +234,7 @@ class SessionReader {
   }
 
 
-  private summary = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan, phase = this.deps.phase(id)): SessionSummary => ({
+  private summary = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan, phase: SessionPhase): SessionSummary => ({
     id, cwd, title, lastActiveAt,
     ...this.deps.dots.indicators(id, phase),
     pinned: this.deps.pinKind?.(id) ?? null,

@@ -44,6 +44,7 @@ const RAIL_STATE_TEXT: Record<(typeof STATES)[number][0], string> = {
 };
 
 const mk = (id: string, title: string, over: Partial<SessionSummary> = {}): SessionSummary => ({
+  phase: 'idle',
   id, cwd: '/w', title, lastActiveAt: Date.now(), dot: null, pinned: null, ...over,
 });
 

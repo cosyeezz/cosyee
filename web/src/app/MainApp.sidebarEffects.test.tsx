@@ -97,7 +97,7 @@ describe('主会话轮末额度', () => {
     at, limits: [{ ...info(96).limits[0], resetsAt: now }],
   } } } };
   const codex = { ...common, family: 'codex', authMode: 'chatgpt', quota: empty } satisfies AccountRow;
-  const session: SessionSummary = { id: 's1', cwd: '/mock', title: '模拟会话', lastActiveAt: at, dot: null, pinned: null };
+  const session: SessionSummary = { phase: 'idle', id: 's1', cwd: '/mock', title: '模拟会话', lastActiveAt: at, dot: null, pinned: null };
   const listeners = new Set<(msg: ServerMsg) => void>();
   const emit = (...messages: ServerMsg[]) => act(async () => {
     for (const msg of messages) for (const fn of listeners) fn(msg);

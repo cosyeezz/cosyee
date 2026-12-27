@@ -21,6 +21,7 @@ function session(id: string, machine: string, src: string, title: string, minsAg
     cwd: INFO.workspace,
     title,
     lastActiveAt: NOW - minsAgo * 60_000,
+    phase: running ? 'running' : 'idle',
     dot: running ? 'running' : null,
     peer: { machine, sessionId: src, title },
   } as unknown as SessionSummary;

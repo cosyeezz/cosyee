@@ -960,6 +960,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     get closing() { return closing; },
     engine, accountId, sessionId, cwd, pid: undefined,
     caps: mainCaps(engine),
+    get reportedStatus() { return status; },
     get status() {
       // 热进程投递时不会再发启动事件。排空须等正在交付的回合，不能把未知回执也算作启动中。
       return status === 'idle' && session instanceof Session && session.awaitingTurnStart ? 'starting' : status;

@@ -69,6 +69,7 @@ const makeDetail = (over: Partial<SessionDetail> = {}): SessionDetail => ({
 });
 
 const makeSession = (id: string, title: string, over: Partial<SessionSummary> = {}): SessionSummary => ({
+  phase: 'idle',
   id,
   cwd: 'F:\\Cosyee',
   title,
