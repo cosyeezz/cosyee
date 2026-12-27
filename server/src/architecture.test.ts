@@ -323,6 +323,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     }
     expect(scanEngines('web/src/dev/ledger.tsx', "id === 'agy'; id === ('pi' as const)").r4).toEqual(['pi']);
     expect(scanEngines('server/src/engine/adapters/acp/session.ts', code).r4).toEqual(['dsh', 'claude']);
+    expect(scanEngines('web/src/core/example.ts', "'pi' === 'pi'").r4).toEqual(['pi']);
   });
 
   it('R4L: 比较改为直接 includes 或 Set.has 仍报，声明和混合列表不计', () => {
@@ -356,11 +357,21 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         "require('./sub/../dev/mock');", glob, "import.meta.glob('/src/dev/*.ts');",
         "import.meta.glob(['./**/*.tsx', '!./dev/**']);",
       ].join('\n'));
+      write('web/src/ui/deep.ts', [
+        "import '@icons/../web/src/dev/mock';", "import('/@fs/F:/x/web/src/dev/mock.ts');",
+        'import(`../dev/${name}.tsx?raw`);', "import('../dev/' + name);", "import.meta.glob('../DEV/*');",
+        "import.meta.glob('../{dev,core}/*.ts');", "import.meta.glob('../*/page.tsx');", "import.meta.glob('/src/**/*.ts');",
+        "new URL('../dev/mock.ts', import.meta.url);", "type M = import('../dev/mock').M;", "import mock = require('../dev/mock');",
+        // 以下都到不了开发页。
+        "import '@scope/dev-tools';", "import('../device/page');", "import.meta.glob('./portraits/**/*.svg');",
+        "import.meta.glob('../*.tsx');", "import.meta.glob('../../../design/designs/*.json');", "const text = './dev/mock';",
+      ].join('\n'));
       write('shared/src/other.ts', "import '../../web/src/dev/mock';");
       const result = scanArchitecture(root);
       expect(result.r4DevImports.map(s => s.split(' 不得')[0]).sort()).toEqual([
         '[R4] shared/src/other.ts:1', ...[1, 2, 3, 4, 5, 6].map(i => `[R4] web/src/other.ts:${i}`),
-      ]);
+        ...Array.from({ length: 11 }, (_, i) => `[R4] web/src/ui/deep.ts:${i + 1}`),
+      ].sort());
       expect(shrinkExceptions(result, loadExceptions(exceptionsPath)).ok).toBe(false);
     } finally {
       const rel = path.relative(base, root);
