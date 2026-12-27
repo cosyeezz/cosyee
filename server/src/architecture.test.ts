@@ -369,7 +369,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       write('shared/src/other.ts', "import '../../web/src/dev/mock';");
       const result = scanArchitecture(root);
       expect(result.r4DevImports.map(s => s.split(' 不得')[0]).sort()).toEqual([
-        '[R4] shared/src/other.ts:1', ...[1, 2, 3, 4, 5, 6].map(i => `[R4] web/src/other.ts:${i}`),
+        '[R4] shared/src/other.ts:1', ...[1, 2, 3, 4, 5, 6, 7].map(i => `[R4] web/src/other.ts:${i}`),
         ...Array.from({ length: 11 }, (_, i) => `[R4] web/src/ui/deep.ts:${i + 1}`),
       ].sort());
       expect(shrinkExceptions(result, loadExceptions(exceptionsPath)).ok).toBe(false);

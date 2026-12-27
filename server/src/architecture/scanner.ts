@@ -348,7 +348,7 @@ function unwrapExpr(expr: ts.Expression): ts.Expression {
 
 /**
  * 开发夹具引用：只看引用语句里写出的路径片段，不解析别名、不展开通配。
- * 片段含 dev 目录就报；含跨目录通配的 glob 从 web/src 往下扫也会带上开发页，除非明确排除。
+ * 片段含 dev 目录就报；含跨目录通配的 glob 从 web/src 往下扫也会带上开发页，写了排除项也报，应改窄通配范围。
  */
 export function scanDevRefs(sf: ts.SourceFile, repoRel: string): string[] {
   if (repoRel === R4_DEV_ENTRY || repoRel.startsWith('web/src/dev/')) return [];
@@ -379,10 +379,8 @@ export function scanDevRefs(sf: ts.SourceFile, repoRel: string): string[] {
       if (glob || callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require')) target = n.arguments[0];
     }
     if (target) {
-      const all = texts(target);
-      const used = all.filter(text => !text.startsWith('!'));
-      const excluded = all.some(text => text.startsWith('!') && /\/dev\/\*\*/i.test(text));
-      if (used.some(text => DEV_SEGMENT_RE.test(text)) || (glob && !excluded && used.some(globCoversDev))) {
+      const used = texts(target).filter(text => !text.startsWith('!'));
+      if (used.some(text => DEV_SEGMENT_RE.test(text) || (glob && globCoversDev(text)))) {
         hits.push(`[R4] ${repoRel}:${lineOf(sf, n)} 不得引入开发夹具 ${target.getText(sf).slice(0, 80)}`);
       }
     }
