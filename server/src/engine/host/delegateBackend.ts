@@ -44,7 +44,7 @@ import {
   resolveClaudeDelegateParams,
   isAuthRetry,
   extractCompactUsage,
-} from '../../delegate/parse/claude.js';
+} from './claudeDelegateProtocol.js';
 import { ClaudeUsageAdapter } from '../../delegate/usage/claudeUsage.js';
 import { safePush } from '../../delegate/usage/index.js';
 import { getDelegateTuning } from '../../delegate/tuning.js';

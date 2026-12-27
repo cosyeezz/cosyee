@@ -24,6 +24,33 @@ async function setup(type: Family) {
   driver = await f.adapter.createDriver(f.ctx);
   return f.spec();
 }
+
+it('CodeBuddy 模型列表按协议保留描述与多档顺序，单档不可选', async () => {
+  const spec = await setup('codebuddy');
+  const models = {
+    currentModelId: 'hy4flash-free',
+    availableModels: [
+      { modelId: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', _meta: { maxInputTokens: 960000, effortOptions: [{ value: 'enabled' }] } },
+      { modelId: 'hy4flash', name: 'Hy4 flash', description: ' x0.29 credits ', _meta: {
+        effortOptions: ['high', 'low', 'medium', 'bogus', 'persistent', '', 'low'].map(value => ({ value })),
+      } },
+      { modelId: '', name: 'bad' },
+    ],
+  };
+  f.intercept = (m, child) => {
+    if (m.method !== 'session/new') return false;
+    child.reply(m, { sessionId: 'catalog', models });
+    return true;
+  };
+  const raw = await driver.models(spec.account);
+  expect(raw.map(m => m.id)).toEqual(['hy4flash-free', 'hy4flash']);
+  expect(raw[0]).toMatchObject({ label: 'Hy4 flash', efforts: [], contextWindow: 960000, isDefault: true, note: 'x0.00 credits' });
+  expect(raw[1]).toMatchObject({
+    label: 'Hy4 flash', isDefault: false, note: ' x0.29 credits ',
+    efforts: ['high', 'low', 'medium', 'bogus', 'persistent', 'low'],
+  });
+});
+
 const emit = (event: DriverEvent) => f.events.push(event);
 const events = <K extends DriverEvent['kind']>(kind: K) =>
   f.events.filter((e): e is Extract<DriverEvent, { kind: K }> => e.kind === kind)
