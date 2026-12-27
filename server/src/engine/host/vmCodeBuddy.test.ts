@@ -87,6 +87,20 @@ it.each([[false, false], [true, false], [true, true]])('CodeBuddy 主会话在�
     expect(leases).toBe(0);
     return;
   }
+  if (parentVm) {
+    const site = await engine.adapter.site(account.accountId, 'sandbox');
+    const outside = path.join(tmp, 'outside');
+    fs.mkdirSync(outside);
+    const resolveSite = vi.spyOn(engine.adapter, 'site').mockResolvedValueOnce({ ...site, isolatedRoot: outside });
+    await expect(runtime.open({ engine: 'codebuddy', accountId: account.accountId, onNativeId() {},
+      init: { sessionId: 'bad-root', cwd: tmp, config: { model: 'one' }, isNew: true,
+        account: { id: account.accountId, dir: outside } } as never,
+    })).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+    expect(resolveSite).toHaveBeenCalledWith(account.accountId, 'sandbox');
+    resolveSite.mockRestore();
+    expect(guest.children).toHaveLength(0);
+    expect(host.children).toHaveLength(0);
+  }
   const io = runtime.registry.placement;
   const url = 'https://example.invalid/status';
   await expect(io.vmFetch(ref(false), url)).rejects.toThrow();

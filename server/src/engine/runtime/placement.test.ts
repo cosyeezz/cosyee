@@ -164,6 +164,51 @@ function nextData(socket: Socket) {
 }
 
 describe('账号放置', () => {
+  it.each(['read', 'cancel'])('后台响应体 %s 前保持租约，结束后只释放一次', async action => {
+    const f = setup();
+    const release = vi.fn();
+    f.registry.options.sandbox!.vmUse.acquire = async () => ({ release });
+    const response = await f.p.vmFetch(ref, 'https://example.invalid/');
+    expect(release).not.toHaveBeenCalled();
+    if (action === 'read') expect(await response.text()).toBe('vm');
+    else await response.body!.cancel();
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('后台探测进程退出前保持租约，退出后只释放一次', async () => {
+    const f = setup();
+    const release = vi.fn();
+    const sandbox = f.registry.options.sandbox!;
+    sandbox.vmUse.acquire = async () => ({ release });
+    const connect = sandbox.connect!;
+    let exit!: () => void;
+    const exited = new Promise<{ code: number; signal: null }>(resolve => {
+      exit = () => resolve({ code: 0, signal: null });
+    });
+    sandbox.connect = async (...args) => ({ ...await connect(...args),
+      backgroundSpawn: async () => ({ child: {} as never, pid: 1, exited, stop: async () => exit() }),
+    });
+    const proc = await f.p.vmProbe(ref, 'fake', []);
+    expect(release).not.toHaveBeenCalled();
+    exit();
+    await proc.exited;
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('本机账号在申请租约前拒绝后台请求和探测', async () => {
+    const f = setup();
+    f.change('ok', null);
+    const acquire = vi.spyOn(f.registry.options.sandbox!.vmUse, 'acquire');
+    await expect(f.p.vmFetch(ref, 'https://example.invalid/')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    await expect(f.p.vmProbe(ref, 'fake', [])).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(acquire).not.toHaveBeenCalled();
+    expect(f.open).not.toHaveBeenCalled();
+    expect(f.vmFetch).not.toHaveBeenCalled();
+    expect(f.hostFetch).not.toHaveBeenCalled();
+    expect(f.hostSpawn).not.toHaveBeenCalled();
+    expect(f.vmSpawn).not.toHaveBeenCalled();
+  });
+
   it('后台占用期间更换出口即拒绝，释放占用且不访问新旧网络', async () => {
     const f = setup();
     const release = vi.fn();
