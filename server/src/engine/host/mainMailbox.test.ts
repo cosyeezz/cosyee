@@ -544,7 +544,7 @@ for (const reason of ['handoff', 'switch'] as const) {
       await lane.whenIdle(SID);
       expect(lane.holdReasons(SID)).toContain('handoff');
       expect(f.received()).toEqual([]);
-      await n.manager['handoffDelivery'](SID, key, third);
+      await n.manager.handoffs.handoffDelivery(SID, key, third);
     }
     const extra = action !== '新排空结束';
     await until(() => f.received().length >= (extra ? 2 : 1), '接管结束未放行');
@@ -576,7 +576,7 @@ it.each(['handoff', 'switch'] as const)('断电时队列为空，%s 未接管前
   if (reason === 'handoff') {
     await lane.whenIdle(SID);
     expect(f.received()).toEqual([]);
-    await n.manager['handoffDelivery'](SID, key, third);
+    await n.manager.handoffs.handoffDelivery(SID, key, third);
   }
   await untilTurn(n, 'idle', third, '收尾后未放行');
   expect(f.received()).toEqual(['新消息']);
@@ -624,7 +624,7 @@ it.each(['排空', '交接'])('普通压缩恢复遇到%s，结束后接着压�
   expect(n.manager['runners'].has(SID)).toBe(false);
   expect(f.received()).toEqual([]);
   if (flow === '排空') n.manager.coordinator.setHoldForRestart(false);
-  else await n.manager['handoffDelivery'](SID, key, third);
+  else await n.manager.handoffs.handoffDelivery(SID, key, third);
   await until(() => f.received().includes('/compact'), '流程结束后没有接着压缩');
   f.release();
   await untilTurn(n, 'idle', second, '压缩完成未恢复队尾');
@@ -1771,13 +1771,13 @@ it('停止记录同时有待答卡片，外部通知不能提前放行', async (
 
 it('整理指令等待期间交接被取消，调用方不报告失败或覆盖接替者', async () => {
   const { h, manager, runner } = await idleHost();
-  const fail = vi.spyOn(manager, 'failHandoff' as never);
+  const fail = vi.spyOn(manager.handoffs, 'failHandoff');
   const hold = runner.holdForHandoff.bind(runner);
   const next = { info: { state: 'wrapping' as const }, jobs: manager['jobsFor'](SID), cwd: h.cwd };
   vi.spyOn(runner, 'holdForHandoff').mockImplementation(async id => {
     await hold(id);
     if (!id) return;
-    manager['endHandoff'](SID, manager['activeHandoffs'].get(SID)!, { state: 'cancelled' });
+    manager.handoffs.endHandoff(SID, manager['activeHandoffs'].get(SID)!, { state: 'cancelled' });
     manager['activeHandoffs'].set(SID, next);
   });
   const result = await manager.startHandoff(SID, { organize: { account: 'a', model: 'sonnet' }, target: { account: 'b', model: 'sonnet' } });
@@ -1801,7 +1801,7 @@ it('整理指令等待暂扣时交接已结束，不发给旧实例', async () =
   manager['activeHandoffs'].set(SID, active);
   const send = vi.spyOn(runner, 'send');
   const pending = manager['sendInternal'](SID, h.cwd, '整理', CONFIG, { handoff: active, source: 'system' });
-  manager['endHandoff'](SID, active, { state: 'cancelled' });
+  manager.handoffs.endHandoff(SID, active, { state: 'cancelled' });
   await expect(pending).rejects.toThrow(/交接/);
   expect(send).not.toHaveBeenCalled();
 });

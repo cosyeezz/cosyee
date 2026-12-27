@@ -21,7 +21,7 @@ const children = () => [...new Set(f.starts().map(t => t.start!).filter(id => id
 const info = (h: Host) => h.manager['activeHandoffs'].get(SID)?.info.state;
 const intent = (h: Host) => h.store.intents('handoff', SID)[0]?.step;
 /** 订阅会话时看到的交接状态 */
-const shown = (h: Host) => h.manager['activeHandoffs'].get(SID)?.info ?? (h.manager['lostHandoffs'].has(SID) ? 'lost' : null);
+const shown = (h: Host) => h.manager['activeHandoffs'].get(SID)?.info ?? (h.manager.handoffs.lost.has(SID) ? 'lost' : null);
 const start = (h: Host) => h.manager.startHandoff(SID, REQ);
 async function hello() {
   const h = f.boot();
@@ -223,7 +223,7 @@ it.each(['旧发送意图', '已预留'])('整理指令%s时断电，恢复时�
 });
 
 it.each([
-  ['整理指令刚记下、还没发出', async (h: Host) => { const at = f.crashAt(h.manager as never, 'saveHandoff' as never, { nth: 2 }); void start(h); return at; }],
+  ['整理指令刚记下、还没发出', async (h: Host) => { const at = f.crashAt(h.manager.handoffs, 'saveHandoff', { nth: 2 }); void start(h); return at; }],
   ['整理到一半', async (h: Host) => { await start(h); await wrapping(h); return f.crash(); }],
   ['信还没写进信箱', async (h: Host) => { await start(h); await wrapping(h);
     const at = f.crashAt(h.mailbox, 'receiveLocal', { before: true }); await h.sessionSend(LETTER); return at; }],

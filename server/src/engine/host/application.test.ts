@@ -264,9 +264,9 @@ it('压缩与交接开始、阶段变化和结束不依赖运行点通知', asyn
     check('idle');
     const active = { cwd: dir, jobs: { endWrapUp() {} }, info: { state: 'wrapping' } } as never;
     manager['activeHandoffs'].set(id, active);
-    manager['updateHandoff'](id, active, { state: 'preparing' });
+    manager.handoffs.updateHandoff(id, active, { state: 'preparing' });
     check('handing-off');
-    manager['endHandoff'](id, active);
+    manager.handoffs.endHandoff(id, active);
     check('idle');
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
@@ -639,7 +639,7 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
     const gate = manager.coordinator.openGate(id);
     manager.coordinator.pauseHandoff(id, true);
     expect(gate.reason).toBe('handoff');
-    manager['releaseHandoffPause'](id, { pausing: runner } as never);
+    manager.handoffs['releaseHandoffPause'](id, { pausing: runner } as never);
     expect(gate.reason).toBeUndefined();
     expect(runner.clearHeldForRestart).not.toHaveBeenCalled();
     expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'allow' });

@@ -1,5 +1,6 @@
 ---
 paths:
+  - server/src/session/coordinator/handoff.ts
   - server/src/session/coordinator/handoffNote.ts
   - server/src/claude/runnerTypes.ts
   - server/src/claude/handoff.ts
@@ -43,7 +44,7 @@ paths:
 - **默认值** `handoffDefaults.ts`：有原账号（会话交接前的账号）的记忆就用记忆；没有时整理 = 原账号 + 会话当前模型 / 思考程度，新会话 = 原账号 + 该账号默认模型（`defaultModelConfig`：`accountConfigs[账号]` → `defaults` → 首项）。偏好不能修复失效绑定，原绑定不可用须显式改绑。未保存交接设置时，Agy 的「立即执行」和到点自动执行均沿用原会话整理强度，由驱动选变体。Pi 按可用档位、defaultEffort 和声明顺序拟合，不补四档；已声明但无可用档位时用 none。Codex 空默认 `'default'`，能力未知保留。
 - **记忆**：服务端 `state.handoffPrefs[handoffPrefKey(原引擎, 原账号)] = {organize, target}`，`target.engine` 缺省 = 原引擎（旧数据兼容）（`workspaces.ts` 的 `sanitizeHandoffPrefs` 丢弃已删账号：organize 按键里的原引擎、target 按 `target.engine ?? 原引擎` 校验；Pi 的 effort 按安全字符集保留动态值，其他引擎仍按原档位规则；`StateStore.setHandoffPref`）。`sanitizeHandoffChoice` / `parseHandoffChoice` 按主会话声明校验：Codex 接受 `CODEX_EFFORTS` 与 `'default'`，Pi、CodeBuddy、DSH 接受安全标识符，Kiro 仅 default，Agy 四档，Claude 五档。手动交接成功后经 `Manager.onHandoffStarted` 写入，提示条「设置」保存时经 PUT 写入；到点自动交接不写。`GET /api/handoff-prefs` 返回整张表，前端取当前账号那一条。
 - **接线** `useSessionAccount.tsx`：交接框按引擎组装 `HandoffTargetSource`。账号和额度取[共享快照](account-snapshot.md)，排除停用，区分登录未知、未登录及 Claude 登录失效。Pi 无额度。非 Claude 用 `api.engines(account, false, e)` 只查目标引擎，按引擎和账号复用缓存及在途请求。记忆按 `engineConfigs[引擎:账号]`，默认取 `engineConfigs[引擎:]`，不继承 Claude 配置。停止提示条小字跨类型时写成「新会话 Agy 账号·模型」。`onHandoff`（当前会话）、`handoffDialog`（框节点，`MainApp` 渲染）、`stopHandoff`（给 `ConversationView` → `StopNotice`：`onOpen`（打开 settings 模式）/ `onRunNow`（按 `resetHandoffChoices` 立即调 `handoffSession`）/ `onSwitchNow`（多账号时打开 `SwitchAccountDialog`，默认选中 `stop.suggest?.account`）/ `onResetAction / summary / switchSummary`）。打开框时读 `handoffPrefs`，不主动探测登录或额度，读到偏好后才渲染框（框内默认值只在打开时算一次）。提交调 `api.handoffSession(id, {organize, target})`。
-- **发起交接**　`POST /api/sessions/:id/handoff` 和到点交接均走 `Manager.handoffSession`，换号迁移失败改用交接时也调用它。整理限原引擎，目标按 `target.engine ?? 原引擎` 校验。Manager 在异步加载模型表前冻结原会话新增、续跑和追加委派。校验会话、绑定、两组账号和模型，Pi 根据模型元数据校验 effort。校验失败解除冻结。重复点击返回当前进度。
+- **发起交接**　`POST /api/sessions/:id/handoff` 和到点交接均走 `session/coordinator/handoff.ts` 的 `Handoff.handoffSession`，换号迁移失败改用交接时也调用它。整理限原引擎，目标按 `target.engine ?? 原引擎` 校验。协调器在异步加载模型表前冻结原会话新增、续跑和追加委派。校验会话、绑定、两组账号和模型，Pi 根据模型元数据校验 effort。校验失败解除冻结。重复点击返回当前进度。
 - **主会话安全点**　`waitForHandoff` 跟随换号、压缩、暂存解除和引擎事件继续。主轮生成中请求暂停，有并行工具时先等它们返回，待确认的卡片按拒绝处理。Claude 与原生引擎用 `setDraining(true, 'handoff')`，不启用交接强停计时器。执行中、待回应、已有排队消息以及其他后台任务均可发起。
 - **等待与取消**　`Manager.startHandoff` 等待时返回 202 和 `{ok:true,wrapping:数量}`。按 `DelegateJobs.list()` 统计运行、恢复、暂停待恢复的前后台委派，已接收的任务自然执行。主轮和委派同时就绪就整理，无空闲时长要求和交接超时。WS `handoff` 在订阅和重连时补发，`wrapping.remaining=0` 表示只等主会话安全点。同路径 DELETE 只在等待时取消，解除冻结，已有委派照常执行。
 - **交接暂存**　交接前已排队和后来新增的用户消息留在原会话，结束后放行。信箱持久记录 `handoff`，叠加的原因保存在 `meta.holdReasons`。交接结束只解除交接扣，其他原因仍阻止投递；未预留的暂存消息可以撤回。
