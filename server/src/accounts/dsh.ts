@@ -46,7 +46,9 @@ import { AuthFileRollbackError, lstat, replaceAuthFiles, cleanupEmptyAccountDirs
 import { fault } from '../engine/contract.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
-import { commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
+import { guestLogin, type DshVmLogin } from './dsh-vm-login.js';
+import { ownsVmDirectory } from './isolated.js';
+import { verifyStagingMarker, commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
 import {
   TEST_TIMEOUT_MS,
   cleanupDshSessionFile,
@@ -121,6 +123,7 @@ interface LoginJob {
 }
 
 export interface DshAccountsDeps {
+  vmLogin?: DshVmLogin;
   store: StateStore;
   activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
@@ -182,6 +185,7 @@ const resultPage = (ok: boolean): string => {
 
 export class DshAccounts {
   private login: LoginJob | null = null;
+  private cancelGuest?: () => void;
   private pendingLogin?: LoginTarget | null;
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
@@ -807,13 +811,14 @@ export class DshAccounts {
   reloginProblem(id: string): string | null {
     const row = this.db.get({ family: 'dsh', id });
     if (id === 'default' || !row || row.removedAt !== null || row.hiddenIdentity) return '这个账号不支持重新登录';
-    if (row.place === 'vm') return 'DeepSeek 账号只能在本机登录';
+    if (row.disabled) return '账号已停用，请先启用';
+    if (row.place === 'vm' && !ownsVmDirectory('dsh', row.dir)) return '虚拟机账号目录不可用';
     if (!row.dir || !fs.statSync(row.dir, { throwIfNoEntry: false })?.isDirectory()) return '账号目录不存在，请重新添加';
-    return this.deps.loginBlocked?.(id) ?? null;
+    return row.place === 'vm' ? null : this.deps.loginBlocked?.(id) ?? null;
   }
 
   async inspectAccountDir(dir: string, place: AccountPlace): Promise<AdapterInspection> {
-    const creds = place === 'host' ? readDshCredentials(dir) : null;
+    const creds = (place === 'host' || ownsVmDirectory('dsh', dir)) ? readDshCredentials(dir) : null;
     if (!creds?.authMode) return { loggedIn: false, identityHash: null };
     if (creds.authMode === 'account') return { loggedIn: true, identityHash: null };
     const base = readDshAccountMeta(dir)?.baseUrl;
@@ -847,9 +852,24 @@ export class DshAccounts {
 
   async beginAccountLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle> {
     ctx.signal.throwIfAborted();
+    if (this.disposed) throw new HttpError(503, '服务已关闭');
+    if (ctx.route.place !== 'host' && ctx.route.place !== 'vm') throw new HttpError(409, '登录位置不可用');
     if (this.pendingLogin !== undefined) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     if (ctx.method !== 'account' && ctx.method !== 'apiKey') throw new HttpError(400, 'method 只能是 account 或 apiKey');
-    if (!this.resolveFn()) throw new HttpError(503, '没有安装 DeepSeek Harness（npm i -g @deepseek-ai/dsh）');
+    const guest = ctx.route.place === 'vm';
+    const registered = ctx.vmLogin?.dir;
+    if (guest) {
+      if (!this.deps.vmLogin) throw new HttpError(409, '虚拟机登录不可用');
+      if (!registered || !ownsVmDirectory('dsh', registered) || !verifyStagingMarker(registered, 'dsh', ctx.flowId).ok ||
+          (ctx.mode === 'relogin' ? pathKey(ctx.dir) === pathKey(registered) : registered !== ctx.dir)) {
+        throw new HttpError(409, '虚拟机登录目录不可用');
+      }
+    } else if (ctx.vmLogin || ownsVmDirectory('dsh', ctx.dir)) throw new HttpError(409, '登录位置与目录不符');
+    else if (!this.resolveFn()) throw new HttpError(503, '没有安装 DeepSeek Harness（npm i -g @deepseek-ai/dsh）');
+    if (ctx.mode === 'relogin') {
+      const row = this.db.get({ family: 'dsh', id: ctx.accountId });
+      if (row?.place !== ctx.route.place || row.dir !== ctx.dir) throw new HttpError(409, '账号位置已变化');
+    }
     const problem = ctx.mode === 'relogin' && this.reloginProblem(ctx.accountId);
     if (problem) throw new HttpError(409, problem);
     const target = this.parseTarget(ctx.mode === 'relogin' ? ctx.accountId : undefined);
@@ -865,13 +885,33 @@ export class DshAccounts {
         void this.finishLogin(job, '已取消');
       }
     };
+    if (guest) this.cancelGuest = cancel;
     ctx.signal.addEventListener('abort', cancel, { once: true });
     const done = (async () => {
+      if (guest) ensureDshHome(registered!);
       if (ctx.method === 'apiKey') return this.apiKeyLogin(target, label, ctx.apiKey, ctx.baseUrl, ctx, abort.signal);
+      if (guest) {
+        const result = await guestLogin(this.deps.vmLogin!, ctx.accountId, abort.signal, {
+          method: 'account', platform: this.platform, headers: platformClientHeaders(null), timeout: this.requestTimeoutMs,
+        }, raw => {
+          const url = platformBrowserUrl(raw, this.platform, '/dsh/authorize');
+          if (!url) throw new Error('登录地址无效');
+          ctx.onWaiting({ authCode: 'none', url, method: 'account' });
+        });
+        abort.signal.throwIfAborted();
+        const profile = parseAccountProfile(result.profile);
+        const hash = profile && computeDshIdentityHash({ authMode: 'account', userId: profile.userId, contact: profile.contact });
+        try {
+          fs.writeFileSync(path.join(registered!, DSH_CRED_FILE), renderAccountCredentials(result.token!, result.deviceId, this.platform), { mode: 0o600, flag: 'wx' });
+          writeDshAccountMeta(registered!, { method: 'account', baseUrl: null });
+          return this.prepareLogin(registered!, target, label, hash, 'account', cleanText(profile?.contact ?? null, CONTACT_MAX), null, ctx);
+        } catch { throw new HttpError(500, '保存登录失败'); }
+      }
       return new Promise<AdapterLoginOutcome>((resolve, reject) => {
         job = this.startAccountLogin(target, label, { ctx, resolve, reject });
       });
     })().finally(() => {
+      this.cancelGuest = undefined;
       ctx.signal.removeEventListener('abort', cancel);
       this.pendingLogin = undefined;
       if (job && this.login === job) this.login = null;
@@ -893,7 +933,12 @@ export class DshAccounts {
       if (target) this.loginTarget(target.id, target);
       signal.throwIfAborted();
       let quota: DshQuota | null = null;
-      if (!baseUrl) {
+      const guest = ctx.route.place === 'vm';
+      if (guest) {
+        const result = await guestLogin(this.deps.vmLogin!, ctx.accountId, signal, { method: 'apiKey', api: this.api,
+          timeout: this.requestTimeoutMs, custom: !!baseUrl, ...(!baseUrl && { key: apiKey }) });
+        if (!baseUrl) quota = parseApiBalance(result.balance, this.now());
+      } else if (!baseUrl) {
         try {
           quota = await this.apiBalance(apiKey, signal);
         } catch (e) {
@@ -903,14 +948,14 @@ export class DshAccounts {
       }
       if (this.disposed) throw new HttpError(503, '服务已关闭');
       signal.throwIfAborted();
-      const tmp = !target ? ctx.dir : allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: true, prepare: ensureDshHome }).dir;
+      const tmp = guest ? ctx.vmLogin!.dir : !target ? ctx.dir : allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: true, prepare: ensureDshHome }).dir;
       try {
-        if (!target) ensureDshHome(tmp);
-        fs.writeFileSync(path.join(tmp, DSH_CRED_FILE), renderApiKeyCredentials(apiKey), { mode: 0o600 });
+        if (!guest && !target) ensureDshHome(tmp);
+        fs.writeFileSync(path.join(tmp, DSH_CRED_FILE), renderApiKeyCredentials(apiKey), { mode: 0o600, ...(guest && { flag: 'wx' }) });
         writeDshAccountMeta(tmp, { method: 'apiKey', baseUrl });
         return this.prepareLogin(tmp, target, label, hash, 'apiKey', null, quota, ctx);
       } catch (e) {
-        if (target) await this.discardLogin(tmp);
+        if (target && !guest) await this.discardLogin(tmp);
         throw e instanceof HttpError ? e : new HttpError(500, e instanceof AuthFileRollbackError ? e.message : '保存 API Key 失败');
       }
     });
@@ -965,11 +1010,15 @@ export class DshAccounts {
         }
       },
     };
-    const discard = () => { void this.discardLogin(tmp); };
+    const guest = ctx.route.place === 'vm';
+    const discard = () => { if (!guest) void this.discardLogin(tmp); };
     ctx.signal.addEventListener('abort', discard, { once: true });
     const check = () => {
       ctx.signal.throwIfAborted();
       this.loginTarget(id, target);
+      if (this.db.get(key)?.place !== ctx.route.place || (guest && !ownsVmDirectory('dsh', dir))) {
+        throw new HttpError(409, '账号位置已变化');
+      }
     };
     return {
       ...result,
@@ -991,7 +1040,7 @@ export class DshAccounts {
           if (this.pendingLogin === target) this.pendingLogin = undefined;
           target.use?.release();
           delete target.use;
-          await this.discardLogin(tmp);
+          if (!guest) await this.discardLogin(tmp);
         }
       },
       commitAccount: () => {
@@ -1276,6 +1325,7 @@ export class DshAccounts {
 
   dispose(): void {
     this.disposed = true;
+    this.cancelGuest?.();
     if (this.login && !this.login.finishing) {
       this.login.cancelled = true;
       void this.finishLogin(this.login, '服务已关闭');

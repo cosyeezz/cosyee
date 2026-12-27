@@ -10,6 +10,7 @@ paths:
   - server/src/accounts/codex.ts
   - server/src/accounts/facade.ts
   - server/src/accounts/dsh.ts
+  - server/src/accounts/dsh-vm-login.ts
   - server/src/accounts/loginFlow.ts
   - server/src/accounts/loginTargets.ts
   - server/src/accounts/loginSandbox.ts
@@ -29,6 +30,7 @@ paths:
 
 - Pi 只由门面经适配器调用 `beginAccountLogin`。助手问题由句柄回答，取消时终止助手并等进程退出；自定义接口通过 `extra.models` 传模型，重登失败恢复凭据、模型和能力目录。
 - CodeBuddy 本机导入与网页登录都经门面调用 `beginAccountLogin`。网页进程退出后才交付；重登换入期间保护目标并复核主账号引用，失败恢复凭据与登出标记。重复身份由门面判定，桥接主账号仍归 `api`，需到来源账号重新登录。
+- DeepSeek 虚拟机登录尚未开放。`dsh-vm-login.ts` 经登录沙箱在客体执行 PKCE 回调、换取凭据、身份读取和官方密钥验证，敏感参数只走私有管道。自定义接口只校验沙箱可用性，不向官方发送密钥。管理器等待 `exited` 后使用登记的隔离暂存目录，重登由 `stageRelogin` 分配独立目录，门面负责提交和清理。
 - DeepSeek 只由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
 
 - Codex 三种登录方式均可选本机或虚拟机，虚拟机登录与运行不要求本机安装 CLI。`stageRelogin` 让门面先分配隔离暂存目录，再用同一目录登记目标并传给管理器；重登保留正式账号编号和 `ctx.dir`，不把正式目录挂给登录进程。客体退出以 `DriverProcess.exited` 为准，不能拿客体进程号在本机结束进程。门面在换入或失败后清理暂存。

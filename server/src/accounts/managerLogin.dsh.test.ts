@@ -3,10 +3,19 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { AccountKind } from '@cosyee/shared';
+import { MAIN_ENGINES, type AccountKind } from '@cosyee/shared';
+import { ChildProcess } from 'node:child_process';
+import { Server } from 'node:net';
+import { PassThrough } from 'node:stream';
+import { EventEmitter } from 'node:events';
+import { runInNewContext } from 'node:vm';
+import { NamespaceNetworks } from '../egress/network.js';
+import { memoryLink, syntheticVm } from '../vm/testkit.js';
+import { loginSandbox } from './loginSandbox.js';
+import { vmAccountRoot } from './isolated.js';
 import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
-import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
+import { loginDeps, loginFacade, occupyIdentity } from './managerLoginTestHelper.js';
 import { createDshAdapter } from './adapters/dsh.js';
 import { AccountDatabase } from './database.js';
 import { DshAccounts } from './dsh.js';
@@ -90,6 +99,158 @@ function setup(timeout = 5000) {
   const wait = (id: string, status: string) => vi.waitFor(() => expect(facade.getLogin(id)?.status).toBe(status), { interval: 5 });
   return { tmp, root, before, deps, manager, db, changed, facade, start, wait, finish, request, release, prepared: () => prepared, context: () => context };
 }
+
+async function vmSetup(timeout: number) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dsh-vm-'));
+  vi.stubEnv('COSYEE_HOME', tmp);
+  vi.stubEnv('COSYEE_DSH_ACCOUNTS_DIR', path.join(tmp, 'host'));
+  const previous = MAIN_ENGINES.dsh.vm;
+  Object.assign(MAIN_ENGINES.dsh, { vm: true });
+  vi.stubEnv('HTTPS_PROXY', 'http://proxy.invalid');
+  vi.stubEnv('DEEPSEEK_API_KEY', 'synthetic');
+  const vm = await syntheticVm(family);
+  const db = new AccountDatabase({ file: ':memory:' });
+  const store = Object.create(StateStore.prototype, { accountDb: { value: db }, state: { get: () => db.legacyFields() } }) as StateStore;
+  const unused = (): never => { throw new Error('不应使用本机'); };
+  const host = vi.fn(unused);
+  const network = new NamespaceNetworks({} as never, unused);
+  let ports = 0, live = 0, leases = 0, opened = 0, serial = 0;
+  let dir = '', mode = 'success', callback = () => {}, shutdown = () => {};
+  const requests: string[] = [];
+  const vmUse = { acquire: async () => { leases++; return { release() { leases--; } }; } };
+  vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...params: unknown[]) {
+    expect(params[0]).toEqual({ host: '127.0.0.1', port: 1455 });
+    ports++; (params[1] as () => void)(); return this;
+  });
+  vi.spyOn(Server.prototype, 'close').mockImplementation(function (this: Server, cb) { ports--; cb?.(); return this; });
+  const sandbox = loginSandbox('local', {
+    network, vmUse, paths: { toGuest: unused, toHost: unused },
+    host: { open: async ({ site, namespaceId }) => {
+      dir = network.loginTarget(namespaceId)!.dir;
+      expect(path.dirname(dir)).toBe(vmAccountRoot(family));
+      expect(hasStagingMarker(dir)).toBe(true);
+      expect(site.mounts).toEqual([{ host: dir, guest: '/home/engine/.dsh', mode: 'rw', create: false }]);
+      const { a, b } = memoryLink(); opened++;
+      shutdown = () => b.close();
+      return { link: a, mount: unused, close: async () => { opened--; a.close(); } };
+    } },
+    connect: async link => ({ driver: {} as never, spawn: async (command, args, opts) => {
+      expect(command).toBe('node'); expect(args[0]).toBe('-e');
+      expect(args.join('').includes('synthetic')).toBe(false);
+      expect(Object.keys(opts?.env ?? {}).some(k => /proxy|key|token/i.test(k))).toBe(false);
+      expect(opts?.env).toEqual({ DSH_HOME: '/home/engine/.dsh', DSH_AGENTS_HOME: '/home/engine/.dsh/agents',
+        DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'danger-full-access' });
+      const stdin = new PassThrough(), stdout = new PassThrough();
+      const child = Object.assign(new ChildProcess(), { stdin, stdout, stderr: new PassThrough() });
+      let finish!: (code: number) => void;
+      const exited = new Promise<{ code: number; signal: null }>(resolve => {
+        live++;
+        finish = code => {
+          if (child.exitCode !== null) return;
+          Object.assign(child, { exitCode: code }); stdout.end(); child.emit('close', code);
+          setTimeout(() => { live--; resolve({ code, signal: null }); }, 10);
+        };
+      });
+      link.onState(() => finish(-1));
+      const platform = 'https://platform.invalid';
+      let state = '';
+      const request = async (raw: string, init: RequestInit) => {
+        const op = new URL(raw).pathname.split('/').pop()!;
+        requests.push(op);
+        if (op === 'balance') {
+          if (mode === 'failure') return new Response(null, { status: 401 });
+          if (mode !== 'success') return new Promise(() => {});
+          return Response.json({ balance_infos: [] });
+        }
+        const ok = (biz_data: unknown) => Response.json({ code: 0, data: { biz_code: 0, biz_data } });
+        if (op === 'auth_init') {
+          const body = JSON.parse(String(init.body)); state = body.state;
+          if (new URL(body.redirect_uri).port !== '1455') throw new Error('回传端口不一致');
+          return ok({ authorize_url: platform + '/dsh/authorize', authorize_id: 'fake' });
+        }
+        if (op === 'auth_exchange') return ok(mode === 'failure' ? {} : { token: `synthetic-${++serial}` });
+        return ok({ id: 'one' });
+      };
+      const createServer = (handler: (req: object, res: object) => void) => {
+        const server = Object.assign(new EventEmitter(), {
+          listen(o: { port: number }, cb: () => void) { if (o.port === 1455) cb(); },
+          close(cb?: () => void) { cb?.(); }, closeAllConnections() {},
+        });
+        callback = () => handler({ method: 'GET', url: `/oauth/callback?state=${state}&code=fake` }, {
+          writeHead() { return this; }, end() {},
+        });
+        return server;
+      };
+      // 直接执行传给客体的脚本，只提供假回调和假出口。
+      const guest = Object.assign(new EventEmitter(), { stdin, stdout, exit: finish });
+      runInNewContext(args[1], { process: guest,
+        require: (id: string) => id === 'node:http' ? { createServer } : id === 'node:os' ? os : unused(),
+        fetch: request, URL, Buffer, AbortSignal, setTimeout, clearTimeout });
+      return { child, pid: 0, exited, stop: async () => { guest.emit('SIGTERM'); await exited; } };
+    } }),
+  }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
+  const manager = new DshAccounts({ store, resolveDsh: host, loginBlocked: host, fetch: host, platformOrigin: 'https://platform.invalid',
+    vmLogin: { start: (id, signal) => sandbox.start(family, id, signal) } });
+  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never });
+  teardown = async () => {
+    await h.facade.dispose(); manager.dispose(); db.close(); await vm.dispose();
+    Object.assign(MAIN_ENGINES.dsh, { vm: previous });
+    if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-dsh-vm-')) fs.rmSync(tmp, { recursive: true, force: true });
+    expect(host.mock.calls.length).toBe(0); expect(vm.hostIO).toEqual([]);
+  };
+  async function run(method: string, next: string, accountId?: string, baseUrl?: string) {
+    mode = next; requests.length = 0;
+    const flow = h.start({ method, accountId, route: { place: 'vm', via: 'direct' }, ...(method === 'apiKey' && { apiKey: 'synthetic', baseUrl }) });
+    if (method === 'account') {
+      await vi.waitFor(() => expect(!!h.facade.getLogin(flow)?.waiting?.url).toBe(true), { interval: 5 });
+      expect(ports).toBe(1);
+      if (mode === 'success' || mode === 'failure') callback();
+    } else if (!baseUrl) await vi.waitFor(() => expect(requests.includes('balance')).toBe(true), { interval: 5 });
+    if (mode === 'cancel') await h.facade.cancelLogin(flow);
+    if (mode === 'stop') shutdown();
+    if (mode === 'dispose') manager.dispose();
+    const view = await h.wait(flow, mode === 'success' ? 'done' : 'failed');
+    expect([live, leases, ports, opened]).toEqual([0, 0, 0, 0]);
+    expect(view.error?.includes('synthetic') ?? false).toBe(false);
+    if (method === 'account' && ['cancel', 'timeout', 'dispose', 'failure'].includes(mode)) expect(requests.includes('auth_cancel')).toBe(true);
+    if (mode === 'success') expect(requests).toEqual(baseUrl ? [] : method === 'account' ? ['auth_init', 'auth_exchange', 'current'] : ['balance']);
+    return { dir, id: view.accountId! };
+  }
+  return { run, db, manager };
+}
+
+for (const method of ['account', 'apiKey']) {
+  it(`虚拟机 ${method} 管理器退出释放沙箱和暂存`, async () => {
+    const s = await vmSetup(5000);
+    const before = s.db.snapshot();
+    const attempt = await s.run(method, 'dispose');
+    expect(fs.existsSync(attempt.dir)).toBe(false);
+    expect(s.db.snapshot()).toEqual(before);
+  });
+  it.each(['success', 'failure', 'cancel', 'timeout', 'stop'])(`虚拟机 ${method} 新增与重登 %s`, async mode => {
+    const s = await vmSetup(mode === 'timeout' ? 350 : 5000);
+    const before = s.db.snapshot();
+    if (mode !== 'success') {
+      const failed = await s.run(method, mode);
+      expect(fs.existsSync(failed.dir)).toBe(false); expect(s.db.snapshot()).toEqual(before);
+    }
+    const { dir, id } = await s.run(method, 'success');
+    expect(s.manager.reloginProblem(id)).toBeNull();
+    expect((await s.manager.inspectAccountDir(dir, 'vm')).loggedIn).toBe(true);
+    const old = fs.readFileSync(path.join(dir, DSH_CRED_FILE));
+    const retry = await s.run(method, mode, id);
+    expect(retry.dir).not.toBe(dir); expect(fs.existsSync(retry.dir)).toBe(false);
+    expect(s.db.get({ family, id })).toMatchObject({ place: 'vm', generation: mode === 'success' ? 2 : 1 });
+    if (mode !== 'success') expect(old.equals(fs.readFileSync(path.join(dir, DSH_CRED_FILE)))).toBe(true);
+    expect(accountUseCount(s.db, { family, id })).toBe(0);
+  });
+}
+
+it('虚拟机自定义接口只检查沙箱，不向官方验证密钥', async () => {
+  const s = await vmSetup(5000);
+  const { dir } = await s.run('apiKey', 'success', undefined, options.baseUrl);
+  expect(readDshAccountMeta(dir)?.baseUrl).toBe(options.baseUrl);
+});
 
 it('更换密钥更新身份但保留账号编号，清空默认通知一次', async () => {
   const s = setup(); s.release();
