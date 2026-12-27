@@ -1,6 +1,14 @@
 import type { AccountRef, EngineType, SessionKind } from '@cosyee/shared';
 import type { DriverStart, ResourceRequest } from '../contract.js';
-import { buildSessionSpec, type SessionSpec, type SessionSpecInput } from '../spec.js';
+import { buildSessionSpec, ENGINE_SPEC_PROFILES, type SessionSpec, type SessionSpecInput } from '../spec.js';
+
+/** 仅扩展当前测试文件的映射表。CodeBuddy 四种模式沿用基础策略，不覆盖正式引擎。 */
+export function installFixtureProfile(engine: string): void {
+  if (Object.hasOwn(ENGINE_SPEC_PROFILES, engine)) return;
+  Object.defineProperty(ENGINE_SPEC_PROFILES, engine, {
+    value: structuredClone(ENGINE_SPEC_PROFILES.codebuddy), configurable: true,
+  });
+}
 
 export function testSessionSpec(
   engine: EngineType,

@@ -55,7 +55,7 @@ async function setup(engineAccount?: (engine: unknown, account?: string) => { id
     dual, sessionStore, dots, stops, sessions,
     engineAccount: engineAccount ?? ((_: unknown, account = 'dev') => ({ id: account, dir })), deferRecover: true, retryPollMs: 0,
   } as never);
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   const box = dual.local.mailbox;
   const create = dual.create.bind(dual);
   // 保留真实宿主、旧实例退出和预留流程，只在启动命令行的边界注入明确失败。
@@ -322,6 +322,27 @@ describe('首条消息的受理与退稿', () => {
     } finally { f.dual['runtime'] = runtime; await f.close(); }
   });
 
+  it('真实信箱撤回最后一条只退一次；重复撤回和晚到的失败不再退', async () => {
+    const f = await setup();
+    try {
+      const box = f.dual.local.mailbox;
+
+      const revert = vi.spyOn(f.manager as never, 'revertDraft');
+      await f.post(1, true);
+      await f.post(2, false);
+      await f.pending(1, 2);
+      expect(box.entries(id)).toHaveLength(2);
+      for (const n of [1, 2, 2]) {
+        await f.manager['queueCancel'](f.client, id, msgId(n));
+        expect(revert).toHaveBeenCalledTimes(n === 1 ? 0 : 1);
+      }
+      f.manager['rejectSend'](id, msgId(2));
+      expect(revert).toHaveBeenCalledOnce();
+      expect(f.manager.isDraft(id)).toBe(true);
+      expect(f.discard).toHaveBeenCalledOnce();
+    } finally { await f.close(); }
+  });
+
   it('连发两条：失败保留原序，全部撤回才退回草稿', async () => {
     const f = await setup();
     try {
@@ -343,7 +364,7 @@ describe('首条消息的受理与退稿', () => {
     const f = crashFixture('claude');
     const h = f.boot();
     try {
-      await h.manager.startRecovery();
+      await h.manager.coordinator.recovery.startRecovery();
       const ws = sender(h.manager);
       const discard = vi.spyOn(h.dual, 'discard');
       const post = (n: number) => h.manager.handle(ws.client, { t: 'send', sessionId: id, cwd: h.cwd,
@@ -382,7 +403,7 @@ describe('首条消息的受理与退稿', () => {
     const f = crashFixture('claude');
     const h = f.boot();
     try {
-      await h.manager.startRecovery();
+      await h.manager.coordinator.recovery.startRecovery();
       const ws = sender(h.manager);
       const deliver = vi.spyOn(Session.prototype, 'deliverReserved').mockResolvedValue({ status: 'unknown', error: '结果不明' });
       const post = (n: number) => h.manager.handle(ws.client, { t: 'send', sessionId: id, cwd: h.cwd,

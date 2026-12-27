@@ -1,10 +1,15 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import type { EngineSessionInfo, ServerMsg } from '@cosyee/shared';
 import type { RegistryChange } from '../contract.js';
 import { accountFrames, changeFrames, createGlobalNotifier, engineUpdatedFrames } from './notifier.js';
 
 type RegistryWatch = (change: RegistryChange) => void;
 type AccountWatch = () => void;
+
+// 适配器属于注册中心；即便运行时能访问，也不允许通知器绕过 watch 直订。
+function registryWithAdapters<T>(registry: T, adapters: unknown[]) {
+  return { ...registry, adapters };
+}
 
 const sessionChange = (cwd: string, machine = 'local'): RegistryChange => ({
   kind: 'session', machine, info: { sessionId: 's1', cwd } as unknown as EngineSessionInfo,
@@ -39,7 +44,7 @@ function setup(types: string[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 
   const frames: ServerMsg[] = [];
   const broadcast = vi.fn((msg: ServerMsg) => { frames.push(msg); });
   const onError = vi.fn();
-  const notifier = createGlobalNotifier({ registry, adapters, broadcast, onError });
+  const notifier = createGlobalNotifier({ registry: registryWithAdapters(registry, adapters), broadcast, onError });
   const registryChange = (change: RegistryChange) => {
     if (!registryCb) throw new Error('registry.watch 未订阅');
     registryCb(change);
@@ -208,8 +213,7 @@ describe('同步时机', () => {
     watchAccounts(() => { registryCb!(accountsChange('codex')); });
     const frames: ServerMsg[] = [];
     const notifier = createGlobalNotifier({
-      registry,
-      adapters: [adapter],
+      registry: registryWithAdapters(registry, [adapter]),
       broadcast: (msg) => frames.push(msg),
     });
     expect(callbacks).toHaveLength(1);
@@ -234,12 +238,11 @@ describe('同步时机', () => {
     const throwing = vi.fn(() => { throw new Error('注册失败'); });
     const returningPromise = vi.fn(() => Promise.resolve(() => {}) as unknown as () => void);
     const notifier = createGlobalNotifier({
-      registry,
-      adapters: [
+      registry: registryWithAdapters(registry, [
         { type: 'codex' },
         { type: 'pi', watchAccounts: throwing },
         { type: 'dsh', watchAccounts: returningPromise },
-      ],
+      ]),
       broadcast: (msg) => frames.push(msg),
       onError,
     });
@@ -259,6 +262,10 @@ describe('同步时机', () => {
 });
 
 describe('账号变化只走 registry', () => {
+  it('通知器不接受直接订阅适配器的参数', () => {
+    expectTypeOf<Parameters<typeof createGlobalNotifier>[0]>().not.toHaveProperty('adapters');
+  });
+
   it('同一类型重新注册后 registry accounts 仍正常发帧（问题 1 的等价断言）', () => {
     const h = setup();
     h.registryChange(accountsChange('codex'));
@@ -292,8 +299,7 @@ describe('账号变化只走 registry', () => {
     };
     const frames: ServerMsg[] = [];
     const notifier = createGlobalNotifier({
-      registry,
-      adapters: [adapter],
+      registry: registryWithAdapters(registry, [adapter]),
       broadcast: (msg) => frames.push(msg),
     });
     // 直订若存在会等异步登记完成；notifier 只订阅 registry，事件在完成前到达也不丢
@@ -336,8 +342,7 @@ describe('dispose', () => {
     };
     const onError = vi.fn();
     const notifier = createGlobalNotifier({
-      registry,
-      adapters: [{ type: 'codex', watchAccounts: () => adapterOff }],
+      registry: registryWithAdapters(registry, [{ type: 'codex', watchAccounts: () => adapterOff }]),
       broadcast: () => {},
       onError,
     });
@@ -421,8 +426,7 @@ describe('异常隔离', () => {
     const frames: ServerMsg[] = [];
     const onError = vi.fn();
     const notifier = createGlobalNotifier({
-      registry,
-      adapters: [adapter],
+      registry: registryWithAdapters(registry, [adapter]),
       broadcast: (msg) => frames.push(msg),
       onError,
     });

@@ -193,7 +193,7 @@ it('Claude：真实 Manager 归还定时占用后，运行器退出前账号仍�
   manager['cwdOf'].set(sessionId, dir);
   try {
     vi.spyOn(dual.local, 'open').mockImplementation(open);
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     expect(count()).toBe(0);
     const sent = await manager.deliverScheduledTurn({ sessionId, runId: randomUUID(), accountId: key.id,
       text: '检查', signal: new AbortController().signal });

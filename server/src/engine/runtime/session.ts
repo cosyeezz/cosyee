@@ -2,6 +2,7 @@ import { hostPolicy, storageFor } from '../adapters/declarations.js';
 import { randomUUID } from 'node:crypto';
 import { cancelRequest } from '../../observability/host.js';
 import { isDeepStrictEqual } from 'node:util';
+import { setupIssueOf } from '@cosyee/shared';
 import type {
   AccountRef, ConfigureSession, EgressInfo, EngineContextUsage, EngineEvent, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
   EngineSessionInfo, EventCursor, HistoryPage, HistoryQuery, SendResult,
@@ -34,6 +35,12 @@ function nativeUserId(entry: unknown) {
 
 const REQUEST_SAVE_ERROR = '待答状态保存失败，请修复存储后再继续。';
 
+// 明确拒收只透传设置提示需要的字段，不把驱动原始异常带出运行层。
+function deferredDelivery(error: unknown) {
+  const setup = setupIssueOf(error);
+  return { status: 'deferred' as const, error: asFault(error).message, ...(setup && { cause: { detail: { setup } } }) };
+}
+
 // prompt 在受理前拒绝可重试；传输中断、超时或缺少回执并不证明驱动拒收。
 function rejectedBeforeReceipt(error: unknown) {
   if (!(error instanceof Error)) return false;
@@ -56,6 +63,7 @@ interface Delivery {
 interface Startup {
   attempt: StartAttempt;
   startingRecovery?: boolean;
+  retry?: boolean;
   cleanupError?: ReturnType<typeof asFault>;
   releasing?: Promise<void>;
 }
@@ -1427,7 +1435,7 @@ export class Session implements EngineSession {
     this.recoveryCheck = guard;
     const generation = ++this.generation;
     const attempt = new StartAttempt();
-    const startup: Startup = { attempt };
+    const startup: Startup = { attempt, retry: purpose === 'retry' };
     this.startup = startup;
     const isCurrent = () => this.generation === generation && this.startup === startup;
     const check = () => {
@@ -1736,7 +1744,7 @@ export class Session implements EngineSession {
   }
 
   async deliverReserved(item: EngineQueueItem, claim: DeliveryClaim): Promise<
-    { status: 'confirmed' } | { status: 'awaiting' } | { status: 'deferred'; error: string } | { status: 'unknown'; error: string }> {
+    { status: 'confirmed' } | { status: 'awaiting' } | { status: 'deferred'; error: string; cause?: unknown } | { status: 'unknown'; error: string }> {
     const prepared = this.prepared;
     if (!prepared || prepared.item !== item || this.live !== prepared.live || this.invalid
         || (claim.kind === 'steer' ? !prepared.steerTurnId || this.current.turn?.turnId !== prepared.steerTurnId || !this.steerable
@@ -1752,7 +1760,7 @@ export class Session implements EngineSession {
       this.attemptedSteers.add(item.messageId);
       let message: ReturnType<Session['message']>;
       try { this.checkDelivery(); message = this.message(target); }
-      catch (error) { return { status: 'deferred', error: asFault(error).message }; }
+      catch (error) { return deferredDelivery(error); }
       const pending = { turnId, item: target, claim, consumed: false, outsideQueue: !queued };
       this.registry.mailbox.beginAttempt(claim.attempt);
       this.steering.set(item.messageId, pending);
@@ -1761,7 +1769,7 @@ export class Session implements EngineSession {
         if (!pending.consumed && isNotSent(error) && this.steering.get(item.messageId) === pending) {
           this.steering.delete(item.messageId);
           this.finishClaim(claim);
-          return { status: 'deferred', error: asFault(error).message };
+          return deferredDelivery(error);
         }
         if (!pending.consumed) return { status: 'unknown', error: asFault(error).message };
       }
@@ -1772,10 +1780,9 @@ export class Session implements EngineSession {
       await this.deliver(prepared.live, queued ?? item, true, undefined, undefined, undefined, claim);
       return this.store.receipts.settledBy(this.sessionId, item.messageId, claim.attempt) ? { status: 'confirmed' } : { status: 'awaiting' };
     } catch (error) {
-      const message = asFault(error).message;
       if (this.store.receipts.settledBy(this.sessionId, item.messageId, claim.attempt)) return { status: 'confirmed' };
-      if (!this.store.receipts.hasPending(this.sessionId, claim.attempt)) return { status: 'deferred', error: message };
-      return { status: 'unknown', error: message };
+      if (!this.store.receipts.hasPending(this.sessionId, claim.attempt)) return deferredDelivery(error);
+      return { status: 'unknown', error: asFault(error).message };
     }
   }
 
@@ -2293,6 +2300,10 @@ export class Session implements EngineSession {
   interrupt(o?: { turnId?: string; fastCancel?: boolean }, accepted?: ReturnType<NonNullable<typeof cancelRequest>>): Promise<boolean> {
     const turnId = o?.turnId ?? this.prompting?.delivery.turnId ?? this.current.turn?.turnId ?? this.pending?.turnId;
     const accept = accepted ?? cancelRequest?.(turnId ? { turnId } : undefined);
+    if (!turnId && !this.live && this.startup?.retry) {
+      this.startup.attempt.cancel();
+      return Promise.resolve(true);
+    }
     const driverOpts = o?.fastCancel ? { fastCancel: true } : undefined;
     const control = this.prompting;
     if (control) {

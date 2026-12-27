@@ -17,7 +17,7 @@ import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools } from './appTools.js';
 
 export type MainBinding = Omit<Opening, 'at'>;
-export type MainMailboxHost = Required<Pick<MailboxDeps,
+export type MainMailboxHost = Pick<MailboxDeps, 'deliveryGuard'> & Required<Pick<MailboxDeps,
   'onQueueChange' | 'onQueueEmpty' | 'onDeliveryDeferred' | 'onDeliveryUnknown'>> & {
   /** 走正常的业务登记路径，包含工具权限、账号租约和退出回调。 */
   create(id: string, binding: MainBinding, config: SessionConfig | undefined): V2MainEngine;

@@ -276,14 +276,14 @@ describe('M12 压缩后按需重建并用上新参数（真引擎路径 + 假 CL
     const before = f.received().length;
     h.send('/compact');
     await until(() => f.received().slice(before).includes('/compact'), '假 CLI 收到 /compact');
-    firstRunner.setHoldForRestart(true);
+    h.manager.coordinator.setHoldForRestart(true);
     f.release();
     await until(() => firstRunner.status === 'idle' && firstRunner.compactedAt > firstRunner.liveChangedAt, '压缩完成并回到空闲');
     expect(h.manager['runners'].get(SID)).toBe(firstRunner);
     expect(firstRunner.resetPending).toBe(true);
 
     // 解除挂起后下一回合回到空闲：按保留的标记完成重建，新进程带上新档位并清除标记
-    firstRunner.setHoldForRestart(false);
+    h.manager.coordinator.setHoldForRestart(false);
     h.send('解除挂起后的普通回合');
     await until(() => {
       const r = h.manager['runners'].get(SID);

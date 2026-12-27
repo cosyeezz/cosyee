@@ -1654,7 +1654,7 @@ async function mockAutoWork() {
   vi.spyOn(await import('../evolve/userAssets.js'), 'syncUserAssets').mockReturnValue({ copied: [], updated: [], pending: [], removed: [] });
   vi.spyOn(await import('../evolve/skill.js'), 'watchSkillAssets').mockReturnValue(() => {});
   vi.spyOn((await import('../evolve/service.js')).EvolveService.prototype, 'startUpstreamCheck').mockImplementation(() => {});
-  vi.spyOn(Manager.prototype, 'startRecovery').mockResolvedValue(undefined);
+  vi.spyOn((await import('../session/coordinator/startup.js')).Startup.prototype, 'startRecovery').mockResolvedValue(undefined);
   vi.spyOn(Manager.prototype, 'recoverInterruptedDelegates').mockImplementation(() => {});
   vi.spyOn((await import('../pricing.js')).PricingService.prototype, 'start').mockImplementation(() => {});
   // 保留组件正式排程；scheduler.start 被隔离，测试只执行 agent-cli 预热。
@@ -2095,7 +2095,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
       if (route === 'get') await server.manager.subagentStateAsync();
       if (route === 'save') {
         expect(full).not.toHaveBeenCalled();
-        await server.manager.setSubagents(state.config);
+        await server.manager.applyToolProfile({ subagents: state.config }, 'live');
         expect(full).toHaveBeenCalledOnce(); // 显式保存才发完整设置通知。
         full.mockClear();
       }

@@ -3,16 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PendingPrompt, SessionConfig, WaitingDetail } from '@cosyee/shared';
-import { AccountSwitchLog } from './accounts/switchLog.js';
-import { type AccountSwitchEvent, DRAIN_GENERATING_GRACE_MS, Manager, type SessionAccounts, resumePhaseOf, resumePromptText } from './claude/manager.js';
-import { DRAIN_STOP_REASONS } from './claude/runnerTypes.js';
+import { AccountSwitchLog } from '../../accounts/switchLog.js';
+import { type AccountSwitchEvent, Manager, type SessionAccounts } from '../../claude/manager.js';
+import { resumePhaseOf, resumePromptText } from './recovery.js';
+import { DRAIN_STOP_REASONS } from '../../claude/runnerTypes.js';
 import { DrainController, type DrainDelegates, type DrainState } from './drain.js';
-import { DotState } from './state.js';
-import { SessionStore } from './session/store.js';
-import { StopStore } from './stops.js';
-import { StateStore } from './workspaces.js';
-import { TestStores } from '../test-setup/state-stores.js';
-import { type FakeMain, fakeMainAccounts, fakeMainHost } from './engine/testing/fakeMain.js';
+import { DotState } from '../../state.js';
+import { SessionStore } from '../../session/store.js';
+import { StopStore } from '../../stops.js';
+import { StateStore } from '../../workspaces.js';
+import { TestStores } from '../../../test-setup/state-stores.js';
+import { type FakeMain, fakeMainAccounts, fakeMainHost } from '../../engine/testing/fakeMain.js';
 
 const stores = new TestStores();
 
@@ -146,7 +147,7 @@ describe('DrainController 与主会话排空', () => {
     expect(s2.r.phase).toBe('waiting-user');
     expect(h.dots.getInflight(SID2)?.phase).toBe('waiting-user');
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const report = await ctrl.begin('planned-restart', { initiator: SID1, timeoutMs: 5000 });
 
     expect(report.timedOut).toBe(false);
@@ -159,19 +160,19 @@ describe('DrainController 与主会话排空', () => {
     // 空闲不写 drained，等待用户保持 waiting-user
     expect(h.dots.getInflight(SID1)).toBeNull();
     expect(h.dots.getInflight(SID2)?.phase).toBe('waiting-user');
-    expect(h.manager.holdingForRestart).toBe(true);
+    expect(h.manager.coordinator.holdingForRestart).toBe(true);
     expect(ctrl.active).toBe(true);
     expect(ctrl.state.phase).toBe('drained');
   });
 
   it('工具执行中：等工具跑完在边界停下，本轮结束后记 drained 且结果 tool-boundary', async () => {
     const h = makeFakeHarness(dir);
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const { r } = h.startSession(SID1, 'run tool');
     r.toPhase('tool-running', 'tu-bash-1');
     expect(r.phase).toBe('tool-running');
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 5000 });
 
     // 工具尚未结束，排空仍在进行
@@ -189,10 +190,10 @@ describe('DrainController 与主会话排空', () => {
 
   it('生成中纯文本回复：不打断，等 result 自然结束，结果 text-done 并记 drained', async () => {
     const h = makeFakeHarness(dir);
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const { r } = h.startSession(SID1, 'explain');
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 5000 });
 
     // 不发 interrupt
@@ -217,7 +218,7 @@ describe('DrainController 与主会话排空', () => {
     const s2 = h.startSession(SID2, 'turn2');
     s2.r.setWaiting({ tasks: [] } as unknown as WaitingDetail);
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 5000 });
 
     // 排空期间对全新会话 SID4 发消息：不启动进程，落盘为 held(restart)
@@ -252,7 +253,7 @@ describe('DrainController 与主会话排空', () => {
     const s2 = h.startSession(SID2, 'stuck-gen');
     expect(s2.r.phase).toBe('generating');
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 200 });
 
     await vi.advanceTimersByTimeAsync(200);
@@ -272,17 +273,17 @@ describe('DrainController 与主会话排空', () => {
     expect([s1.r.status, s2.r.status]).toEqual(['idle', 'idle']);
   });
 
-  it('生成中宽限期：generating 会话超过 DRAIN_GENERATING_GRACE_MS 后立刻强停并记 generating，不等总超时', async () => {
+  it('生成中宽限期：generating 会话超过 20_000 后立刻强停并记 generating，不等总超时', async () => {
     vi.useFakeTimers();
     const h = makeFakeHarness(dir);
     const { r } = h.startSession(SID1, 'long-text');
     expect(r.phase).toBe('generating');
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 180_000 });
 
     // 未超过宽限期：不发 interrupt，仍在排空中
-    await vi.advanceTimersByTimeAsync(DRAIN_GENERATING_GRACE_MS - 1);
+    await vi.advanceTimersByTimeAsync(20_000 - 1);
     expect(ctrl.state.phase).toBe('draining');
     expect(stopped(r)).toBe(0);
 
@@ -300,16 +301,16 @@ describe('DrainController 与主会话排空', () => {
   it('生成中宽限期：tool-running 会话在宽限期不被强停；宽限期后转为 generating 时被强停', async () => {
     vi.useFakeTimers();
     const h = makeFakeHarness(dir);
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const { r } = h.startSession(SID1, 'long-tool');
     r.toPhase('tool-running', 'tu-long-1');
     expect(r.phase).toBe('tool-running');
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 180_000 });
 
     // 超过宽限期仍处于 tool-running：继续等待，不发 interrupt
-    await vi.advanceTimersByTimeAsync(DRAIN_GENERATING_GRACE_MS + 5_000);
+    await vi.advanceTimersByTimeAsync(20_000 + 5_000);
     expect(ctrl.state.phase).toBe('draining');
     expect(stopped(r)).toBe(0);
     expect(h.dots.getInflight(SID1)).toMatchObject({ phase: 'tool-running', toolUseId: 'tu-long-1' });
@@ -339,7 +340,7 @@ describe('DrainController 与主会话排空', () => {
     s2.r.toPhase('tool-running', 'tu-slow-2');
     expect(s2.r.phase).toBe('tool-running');
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 180_000 });
 
     // SID1 在宽限期内正常结束
@@ -348,7 +349,7 @@ describe('DrainController 与主会话排空', () => {
     expect(h.dots.getInflight(SID1)?.phase).toBe('drained');
 
     // 推进超过宽限期：SID1 不应被再次处理或强停，SID2（tool-running）也不应被强停
-    await vi.advanceTimersByTimeAsync(DRAIN_GENERATING_GRACE_MS);
+    await vi.advanceTimersByTimeAsync(20_000);
     expect(ctrl.state.phase).toBe('draining');
     expect(stopped(s1.r)).toBe(0);
     expect(stopped(s2.r)).toBe(0);
@@ -369,9 +370,9 @@ describe('DrainController 与主会话排空', () => {
 
   it('drained 记录在 manager.shutdown() 与进程退出后仍保留在磁盘上', async () => {
     const h = makeFakeHarness(dir);
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const { r } = h.startSession(SID1, 'work');
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 5000 });
     r.finish();
     const report = await drainP;
@@ -397,12 +398,12 @@ describe('DrainController 与主会话排空', () => {
     };
 
     const states: DrainState[] = [];
-    const ctrl = new DrainController({ manager: h.manager, delegates });
+    const ctrl = new DrainController({ manager: h.manager.coordinator, delegates });
     ctrl.onChange((s) => states.push(s));
 
     const drainP = ctrl.begin('rebuild', { timeoutMs: 5000 });
     expect(ctrl.active).toBe(true);
-    expect(h.manager.holdingForRestart).toBe(true);
+    expect(h.manager.coordinator.holdingForRestart).toBe(true);
 
     // 排空期间 SID1 收到一条用户消息 → 暂存为 held(restart)
     h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'after-cancel', config: CFG, id: MSG3, isNew: false });
@@ -419,7 +420,7 @@ describe('DrainController 与主会话排空', () => {
     expect(report.cancelled).toBe(true);
     expect(ctrl.active).toBe(false);
     expect(ctrl.state.phase).toBe('idle');
-    expect(h.manager.holdingForRestart).toBe(false);
+    expect(h.manager.coordinator.holdingForRestart).toBe(false);
     expect(r.draining).toBe(false);
     expect(delegates.cancelDrain).toHaveBeenCalledTimes(1);
     // drained inflight 已清除（随后 held 消息被放行重新开轮，进入 generating）
@@ -442,7 +443,7 @@ describe('DrainController 与主会话排空', () => {
       cancelDrain: vi.fn(),
     };
 
-    const ctrl = new DrainController({ manager: h.manager, delegates, now: () => nowVal });
+    const ctrl = new DrainController({ manager: h.manager.coordinator, delegates, now: () => nowVal });
     const p1 = ctrl.begin('rebuild', { initiator: SID1, timeoutMs: 30_000 });
     const p2 = ctrl.begin('other-reason', { timeoutMs: 1000 });
     expect(p1).toBe(p2);
@@ -472,7 +473,7 @@ describe('DrainController 与主会话排空', () => {
     const { r } = h.startSession(SID1, 'delegate-host');
     r.finish();
 
-    const ctrl = new DrainController({ manager: h.manager });
+    const ctrl = new DrainController({ manager: h.manager.coordinator });
     await ctrl.begin('rebuild', { timeoutMs: 5000 });
 
     // 模拟一个后台委派完成通知在排空期间到达：deliverNotification 应被拦截，不注入
@@ -517,11 +518,11 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     const s1 = h.startSession(SID1, 'turn-s1');
     const s2 = h.startSession(SID2, 'turn-s2');
 
-    const drainP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+    const drainP = h.manager.coordinator.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
 
     // 全局标记不受影响
-    expect(h.manager.draining).toBe(false);
-    expect(h.manager.holdingForRestart).toBe(false);
+    expect(h.manager.coordinator.draining).toBe(false);
+    expect(h.manager.coordinator.holdingForRestart).toBe(false);
     expect(s1.r.draining).toBe(true);
     expect(s1.r.holdingForRestart).toBe(true);
     expect(s2.r.draining).toBe(false);
@@ -551,7 +552,7 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     expect(h.dots.getInflight(SID1)?.phase).toBe('drained');
 
     // cancelSessionDrain(SID1) 清掉 SID1 的排空状态并放行暂存消息
-    h.manager.cancelSessionDrain(SID1);
+    h.manager.coordinator.cancelSessionDrain(SID1);
     expect(s1.r.draining).toBe(false);
     expect(s1.r.holdingForRestart).toBe(false);
     await tick();
@@ -564,34 +565,34 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     const h = makeFakeHarness(dir);
 
     // 1. idle（无 runner 与空闲 runner）
-    expect(await h.manager.drainSession(SID4, { reason: 'account' })).toBe('idle');
+    expect(await h.manager.coordinator.drainSession(SID4, { reason: 'account' })).toBe('idle');
     expect(h.dots.getInflight(SID4)).toBeNull();
-    h.manager.cancelSessionDrain(SID4);
+    h.manager.coordinator.cancelSessionDrain(SID4);
 
     const s1 = h.startSession(SID1, 'done');
     s1.r.finish();
-    expect(await h.manager.drainSession(SID1, { reason: 'account' })).toBe('idle');
+    expect(await h.manager.coordinator.drainSession(SID1, { reason: 'account' })).toBe('idle');
     expect(h.dots.getInflight(SID1)).toBeNull();
-    h.manager.cancelSessionDrain(SID1);
+    h.manager.coordinator.cancelSessionDrain(SID1);
 
     // 2. waiting-user
     const s2 = h.startSession(SID2, 'ask');
     ask(s2.r);
-    expect(await h.manager.drainSession(SID2, { reason: 'account' })).toBe('waiting-user');
+    expect(await h.manager.coordinator.drainSession(SID2, { reason: 'account' })).toBe('waiting-user');
     expect(h.dots.getInflight(SID2)?.phase).toBe('waiting-user');
-    h.manager.cancelSessionDrain(SID2);
+    h.manager.coordinator.cancelSessionDrain(SID2);
 
     // 3. force: true 立即 interrupt 并返回 forced
     const s3 = h.startSession(SID3, 'force-me');
     s3.r.toPhase('tool-running', 'tu-force-1');
-    expect(await h.manager.drainSession(SID3, { reason: 'account', force: true })).toBe('forced');
+    expect(await h.manager.coordinator.drainSession(SID3, { reason: 'account', force: true })).toBe('forced');
     expect(stopped(s3.r)).toBe(1);
     expect(h.dots.getInflight(SID3)).toMatchObject({ phase: 'tool-running', toolUseId: 'tu-force-1' });
-    h.manager.cancelSessionDrain(SID3);
+    h.manager.coordinator.cancelSessionDrain(SID3);
 
     // 4. 超时 forced
     const s4 = h.startSession(SID4, 'timeout-me');
-    const timeoutP = h.manager.drainSession(SID4, { reason: 'account', timeoutMs: 200 });
+    const timeoutP = h.manager.coordinator.drainSession(SID4, { reason: 'account', timeoutMs: 200 });
     await vi.advanceTimersByTimeAsync(200);
     expect(await timeoutP).toBe('forced');
     expect(stopped(s4.r)).toBe(1);
@@ -600,7 +601,7 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
 
   it('排空一开始就暂存排队消息和新消息；停下并退出旧进程后取消排空，暂存的新消息在新进程上送出', async () => {
     const h = makeFakeHarness(dir);
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const { r } = h.startSession(SID1, 'turn-tool', true);
     const s2 = h.startSession(SID2, 'other');
     r.toPhase('tool-running', 'tu-drain-1');
@@ -610,7 +611,7 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     expect(r.queueItems().map((m) => m.id)).toEqual([MSG1, MSG2]);
 
     // 工具还没结束，两条消息已经扣住
-    const drainP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+    const drainP = h.manager.coordinator.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
     expect(r.holdingForRestart).toBe(true);
     expect(r.queueItems()).toMatchObject([{ id: MSG1, mode: 'next', held: 'switch' }, { id: MSG2, mode: 'later', held: 'switch' }]);
 
@@ -630,7 +631,7 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     expect((h.manager as any).runners.has(SID1)).toBe(false);
     expect(s2.r.alive).toBe(true);
 
-    h.manager.cancelSessionDrain(SID1);
+    h.manager.coordinator.cancelSessionDrain(SID1);
     await tick();
     const next = h.last(SID1);
     expect(h.mailbox.holdReasons(SID1)).toEqual([]);
@@ -650,10 +651,10 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     const s2 = h.startSession(SID2, 'global-drain');
 
     // SID1 先进入单会话排空
-    const singleP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+    const singleP = h.manager.coordinator.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
     // 随后全局排空启动并取消
-    const globalP = h.manager.drainSessions({ timeoutMs: 5000 });
-    h.manager.cancelDrainSessions();
+    const globalP = h.manager.coordinator.drainSessions({ timeoutMs: 5000 });
+    h.manager.coordinator.cancelDrainSessions();
     await globalP;
 
     // SID2 恢复正常，SID1 仍处于单会话排空与暂存状态
@@ -665,7 +666,7 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     // SID1 完成本轮后正常解析
     s1.r.finish();
     expect(await singleP).toBe('text-done');
-    h.manager.cancelSessionDrain(SID1);
+    h.manager.coordinator.cancelSessionDrain(SID1);
   });
 });
 
@@ -714,11 +715,11 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     h.configs.set(SID2, CFG);
 
     // waiting-user：直接返回，不拉起 runner、不发消息
-    await h.manager.resumeSession(SID1, 'waiting-user', 'account', { cwd: dir });
+    await h.manager.coordinator.recovery.resumeSession(SID1, 'waiting-user', 'account', { cwd: dir });
     expect(h.started(SID1)).toBe(false);
 
     // tool-running（account）：发送带核实文案的续接消息
-    await h.manager.resumeSession(SID2, 'tool-running', 'account', { cwd: dir });
+    await h.manager.coordinator.recovery.resumeSession(SID2, 'tool-running', 'account', { cwd: dir });
     await tick();
     expect(h.last(SID2).sends.map((m) => m.text)).toEqual([
       '执行账号已切换，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。',
@@ -737,14 +738,14 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
       h.mailbox.accept({ sessionId: SID2, messageId: MSG1, text: '用户暂存一', config: CFG, opening, mode: 'next' }),
       h.mailbox.accept({ sessionId: SID2, messageId: MSG2, text: '用户暂存二', config: CFG, opening, mode: 'later' }),
     ]);
-    await h.manager.startRecovery();
-    await h.manager.resumeSession(SID1, 'deliver-only', 'account', { cwd: dir });
+    await h.manager.coordinator.recovery.startRecovery();
+    await h.manager.coordinator.recovery.resumeSession(SID1, 'deliver-only', 'account', { cwd: dir });
     expect(h.started(SID1)).toBe(false);
     expect(h.started(SID2)).toBe(false);
     expect(h.mailbox.queue(SID2).map(m => m.id)).toEqual([MSG1, MSG2]);
     h.dots.clearInflight(SID2);
 
-    await h.manager.resumeSession(SID2, 'deliver-only', 'account', { cwd: dir });
+    await h.manager.coordinator.recovery.resumeSession(SID2, 'deliver-only', 'account', { cwd: dir });
     await tick();
     expect(h.mailbox.holdReasons(SID2)).toEqual([]);
     expect(h.last(SID2).sends.map(m => m.id)).toEqual([MSG1]);
@@ -758,12 +759,12 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
 
   it('账号切换完整链路：drainSession → awaitRunnerExit → cancelSessionDrain({ release: false }) → resumeSession 先发续接说明，再逐条送出暂存消息且不重复', async () => {
     const h = makeFakeHarness(dir);
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const { r } = h.startSession(SID1, 'initial-turn', true);
     r.toPhase('tool-running', 'tu-acc-1');
 
     // 发起账号切换排空，期间来两条消息
-    const drainP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
+    const drainP = h.manager.coordinator.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
     h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: '排空期间消息一', config: CFG, id: MSG1, isNew: false, mode: 'next' });
     h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: '排空期间消息二', config: CFG, id: MSG2, isNew: false, mode: 'later' });
 
@@ -771,21 +772,22 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     r.finish({ drainStopped: true });
     const outcome = await drainP;
     expect(outcome).toBe('tool-boundary');
+    if (outcome === 'cancelled') throw new Error('排空已作废');
 
     // 旧进程退出
     await h.manager.awaitRunnerExit(SID1, 1000);
     expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1, MSG2]);
 
     // 仍处于排空/暂存状态时调用 resumeSession 应直接忽略
-    await h.manager.resumeSession(SID1, resumePhaseOf(outcome), 'account', { cwd: dir });
+    await h.manager.coordinator.recovery.resumeSession(SID1, resumePhaseOf(outcome), 'account', { cwd: dir });
     expect((h.manager as any).runners.has(SID1)).toBe(false);
 
     // 解除排空（release: false 不提前释放队列），由 resumeSession 统一投递
-    h.manager.cancelSessionDrain(SID1, { release: false });
+    h.manager.coordinator.cancelSessionDrain(SID1, { release: false });
     expect((h.manager as any).runners.has(SID1)).toBe(false);
     expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1, MSG2]);
 
-    await h.manager.resumeSession(SID1, resumePhaseOf(outcome), 'account', { cwd: dir });
+    await h.manager.coordinator.recovery.resumeSession(SID1, resumePhaseOf(outcome), 'account', { cwd: dir });
     await tick();
     const next = h.last(SID1);
     expect(h.mailbox.holdReasons(SID1)).toEqual([]);
@@ -806,8 +808,8 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     h.configs.set(SID1, CFG);
 
     // SID1: cwd 不存在；SID2: 缺少 config
-    await h.manager.resumeSession(SID1, 'generating', 'account', { cwd: missingCwd });
-    await h.manager.resumeSession(SID2, 'tool-running', 'account', { cwd: dir });
+    await h.manager.coordinator.recovery.resumeSession(SID1, 'generating', 'account', { cwd: missingCwd });
+    await h.manager.coordinator.recovery.resumeSession(SID2, 'tool-running', 'account', { cwd: dir });
 
     for (const sid of [SID1, SID2]) {
       expect(h.stops!.get(sid)).toEqual({
@@ -875,7 +877,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       now: () => T_NOW,
     });
 
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const { r } = h.startSession(SID1, '干活', true);
     // 进入 tool-running
     r.toPhase('tool-running', 'tu-1');
@@ -962,7 +964,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       now: () => T_NOW,
     });
 
-    await h.manager.startRecovery();
+    await h.manager.coordinator.recovery.startRecovery();
     const { r } = h.startSession(SID1, '干活', true);
     r.toPhase('tool-running', 'tu-f1');
 
@@ -1064,7 +1066,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
   });
 
   it('回合已答完、还在等后台任务时：安全点切换等任务跑完再切，不提前杀掉进程', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const acc = makeMockAccounts();
     const h = makeFakeHarness(dir, { accounts: acc });
     const { r } = h.startSession(SID1, '后台跑个任务');

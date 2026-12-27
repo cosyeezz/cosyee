@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AUTO_CONTINUE_TEXT, type CompressionProgress, isMainEngineId, type PendingPrompt, type EngineQueueItem, type SessionConfig, type WaitingDetail } from '@cosyee/shared';
-import type { DrainReason, RunnerStopInfo, TurnEndInfo } from '../../claude/runnerTypes.js';
+import type { RunnerStopInfo, TurnEndInfo } from '../../claude/runnerTypes.js';
 import type { SessionMailbox } from '../../session/mailbox.js';
 import type { MainBinding } from '../host/localTypes.js';
 import type { InflightPhase } from '../../state.js';
@@ -23,10 +23,11 @@ export class FakeMain implements V2MainEngine {
   alive = false;
   exited = false;
   pid: number | undefined;
-  holdingForRestart = false;
+  get holdingForRestart() { return !!this.init.drainGate?.holding; }
   awaitingBackground = false;
-  draining = false;
-  drainReason: DrainReason | undefined;
+  get drainReason() { return this.init.drainGate?.reason; }
+  get draining() { return !!this.drainReason; }
+  private unsubscribe?: () => void;
   autoTurn = false;
   resetPending = false;
   compactedAt = 0;
@@ -46,7 +47,6 @@ export class FakeMain implements V2MainEngine {
   readonly requests: { subtype: string; extra?: unknown }[] = [];
   /** 控制请求的回答，按 subtype 覆盖 */
   readonly answers: Record<string, (extra?: Record<string, unknown>) => unknown> = {};
-  private parked = false;
   private handoffHead?: string;
   /** /compact 是引擎控制指令，不是可撤回的普通用户输入。 */
   pendingManualCompact?: { id: string; text: string; config: SessionConfig };
@@ -63,6 +63,9 @@ export class FakeMain implements V2MainEngine {
   constructor(readonly context: ApplicationContext, private readonly mailbox: SessionMailbox) {
     const { init } = context;
     this.init = init;
+    this.unsubscribe = init.drainGate?.subscribe(() => {
+      if (init.drainGate?.reason === 'handoff') void this.holdForHandoff();
+    });
     this.hooks = init.hooks;
     this.engine = context.engine;
     this.accountId = context.accountId;
@@ -167,6 +170,7 @@ export class FakeMain implements V2MainEngine {
     try {
       if (this.status !== 'idle') this.run('idle');
     } finally {
+      this.unsubscribe?.();
       try { this.hooks.onExit(); } finally { this.close(); }
     }
   }
@@ -212,32 +216,7 @@ export class FakeMain implements V2MainEngine {
   retimePrompt() { return true; }
   addPendingNote(note: string) { this.notes.push(note); }
 
-  setHoldForRestart(enabled: boolean) {
-    if (enabled === this.holdingForRestart) return;
-    this.holdingForRestart = enabled;
-    if (enabled) this.mailbox.applyHoldSync(this.sessionId, 'restart');
-    else if (this.drainReason !== 'restart') this.mailbox.releaseSync(this.sessionId, 'restart');
-  }
-  setDraining(enabled: boolean, reason?: DrainReason) {
-    const previous = this.drainReason;
-    this.draining = enabled;
-    this.drainReason = enabled ? reason ?? 'restart' : undefined;
-    const hold = (r: DrainReason) => r === 'account' ? 'switch' : r;
-    if (this.drainReason) this.mailbox.applyHoldSync(this.sessionId, hold(this.drainReason));
-    if (previous && previous !== this.drainReason && !(previous === 'restart' && this.holdingForRestart)
-      && !(previous === 'handoff' && this.parked)) this.mailbox.releaseSync(this.sessionId, hold(previous));
-    if (this.drainReason === 'handoff') void this.holdForHandoff();
-  }
-  /** 放行暂扣的消息 */
-  clearHeldForRestart(scope?: 'handoff') {
-    const parked = this.parked;
-    this.parked = false;
-    this.handoffHead = undefined;
-    if (scope === 'handoff') return;
-    if (parked && this.drainReason !== 'handoff') this.mailbox.releaseSync(this.sessionId, 'handoff');
-    if (!this.holdingForRestart && !this.draining) this.mailbox.releaseSync(this.sessionId, 'restart');
-    this.wake();
-  }
+  clearHeldForRestart() { this.handoffHead = undefined; }
   async resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {
     this.calls.push('resumeInterrupted:' + turnId);
     if (allowed()) this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);
@@ -266,8 +245,6 @@ export class FakeMain implements V2MainEngine {
     this.handoffHead = messageId;
     this.calls.push('holdForHandoff');
     if (this.prompts.length) this.setPrompts([]);
-    this.parked = true;
-    this.mailbox.applyHoldSync(this.sessionId, 'handoff');
   }
   requestCompaction(focus: string) { this.calls.push('requestCompaction:' + focus); return undefined; }
   compactContext() { return null; }

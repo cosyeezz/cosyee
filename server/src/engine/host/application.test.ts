@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
 import { seedLegacyQueue } from '../testing/legacyQueue.js';
 import { Sessions } from '../../sessions.js';
+import { scheduler } from '../../scheduler/index.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { Trash } from '../../trash.js';
@@ -54,7 +55,7 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
   try {
     if (engine === 'codex') engines.set(id, { engine, accountId: 'dev' });
     seedLegacyQueue(dir, id, [{ id: 'old', text: 'old', createdAt: 1, state: 'held', heldReason: 'restart', mode: 'later' }]);
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     await manager['subscribe']({ send }, id);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', items: [expect.objectContaining({ id: 'old' })] }));
     expect(deliver).not.toHaveBeenCalled();
@@ -74,15 +75,15 @@ it('hands restart messages to the runtime during an active compact, and refuses 
   const { mailbox } = dual.local;
   const flows = manager['compactFlows'];
   const forward = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   try {
     flows.add(id);
     manager['cwdOf'].set(id, dir);
-    manager.setHoldForRestart(true);
+    manager.coordinator.setHoldForRestart(true);
     await manager['sendInternal'](id, dir, 'two', config, { msgId: 'second', mode: 'next', source: 'peer' });
     expect(forward).not.toHaveBeenCalled();
     expect(mailbox.queue(id)).toMatchObject([{ id: 'second', held: 'restart' }]);
-    manager.cancelDrainSessions();
+    manager.coordinator.cancelDrainSessions();
     await expect.poll(() => forward.mock.calls.length).toBe(1);
     expect(JSON.stringify(forward.mock.calls[0])).toContain('"second"');
     expect(manager.validateAccountSwitch(id, 'new')).toMatchObject({ ok: false, code: 409 });
@@ -118,21 +119,21 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     const runner = manager['recoveryRunner'].bind(manager);
     vi.spyOn(manager as never, 'recoveryRunner').mockImplementation(((...args: Parameters<typeof runner>) =>
       [compacting, stopped, asking].includes(args[0]) ? { start: () => start(args[0]) } : runner(...args)) as never);
-    await Promise.all([manager.startRecovery(), manager.startRecovery()]);
+    await Promise.all([manager.coordinator.recovery.startRecovery(), manager.coordinator.recovery.startRecovery()]);
     // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
     expect(resume).not.toHaveBeenCalled();
-    expect(manager.hasPendingResume(id)).toBe(true);
-    expect(manager.hasPendingResume(ids[1]!)).toBe(true);
-    expect(manager.hasPendingResume(reserved)).toBe(false);
-    expect(manager.hasPendingResume(ids[3]!)).toBe(true);
+    expect(manager.coordinator.recovery.hasPendingResume(id)).toBe(true);
+    expect(manager.coordinator.recovery.hasPendingResume(ids[1]!)).toBe(true);
+    expect(manager.coordinator.recovery.hasPendingResume(reserved)).toBe(false);
+    expect(manager.coordinator.recovery.hasPendingResume(ids[3]!)).toBe(true);
     // 压缩记录已落盘但没开轮：错峰打开会话接着压，暂扣留到压缩结束。
-    for (const sid of [compacting, stopped, asking]) expect(manager.hasPendingResume(sid)).toBe(true);
+    for (const sid of [compacting, stopped, asking]) expect(manager.coordinator.recovery.hasPendingResume(sid)).toBe(true);
     expect(mailbox.holdReasons(compacting)).toEqual(['compact']);
-    const scheduledRemote = manager.hasPendingResume(remote);
+    const scheduledRemote = manager.coordinator.recovery.hasPendingResume(remote);
     expect(() => manager.forgetSession(ids[1]!)).toThrow(/未完成/);
     expect(await mailbox.cancel(ids[1]!, msg.id)).toMatchObject({ ok: true });
     manager.forgetSession(ids[1]!);
-    expect(manager.hasPendingResume(ids[1]!)).toBe(false);
+    expect(manager.coordinator.recovery.hasPendingResume(ids[1]!)).toBe(false);
     expect(await mailbox.cancel(ids[4]!, msg.id)).toMatchObject({ ok: true });
     // 错峰等待期间用户停止或出现待回应，到点不能再打开会话。
     vi.spyOn(manager as never, 'hasPendingPrompt').mockImplementation(((sid: string) => sid === asking) as never);
@@ -148,6 +149,99 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
+it.each(['绑定', '模型', '待答', '写停再清', '停止', '远端', '实例', '有效'])('只兑现原启动许可：%s', async change => {
+  const { manager, dir, dual, sessionStore, stops } = fixture(true, true);
+  const { mailbox, store } = dual.local;
+  const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
+  const sign = vi.spyOn(mailbox, 'recoveryPermit');
+  try {
+    store.save({ sessionId: id, kind: 'chat', model: 'sonnet', createdAt: 1, cwd: dir,
+      account: { machine: change === '远端' ? 'remote' : 'local', type: 'claude', accountId: 'default' } } as never);
+    seedLegacyQueue(dir, id, [{ id: 'old', text: '旧', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
+    const recovery = manager.coordinator.recovery;
+    await recovery.openMailbox();
+    expect(sign).toHaveBeenCalledTimes(change === '远端' ? 0 : 1);
+    if (change === '绑定') sessionStore.bind(id, { engine: 'claude', accountId: 'other' });
+    if (change === '模型') sessionStore.setConfig(id, { ...config, model: 'other' });
+    if (change === '待答') vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(true);
+    if (change === '写停再清') {
+      stops.set(id, { kind: 'fatal', state: 'stopped', reason: '暂停', attempts: 0, at: 1 });
+      stops.clear(id);
+    }
+    if (change === '停止') expect(manager.interruptSession(id)).toBe(true);
+    if (change === '实例') manager['runners'].set(id, { promptItems: () => [] } as never);
+    await recovery.startRecovery();
+    await mailbox.whenIdle(id);
+    expect(prepare).toHaveBeenCalledTimes(change === '有效' ? 1 : 0);
+    expect(mailbox.entries(id)[0]?.heldReasons).toEqual(change === '有效' ? [] : ['restart']);
+  } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['停止', '同值写停', '换轮', '待答', '换实例', '新发', '关闭', '正常'])('等待原文证据时重新核对：%s', async change => {
+  const { manager, dir, dual, stops } = fixture(true, true);
+  const { store } = dual.local;
+  const recovery = manager.coordinator.recovery;
+  const stop = { kind: 'fatal', state: 'stopped', reason: '暂停', attempts: 0, at: 1 } as const;
+  const turn = { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] } as const;
+  const acquire = vi.spyOn(manager as never, 'recoveryRunner').mockImplementation(() => { throw new Error('未能启动'); });
+  let finish!: (found: 'present') => void;
+  const evidence = vi.spyOn(dual.local, 'evidence').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  try {
+    store.save({ sessionId: id, kind: 'chat', model: 'sonnet', createdAt: 1, cwd: dir,
+      account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
+    store.start(id, { ...turn, messageIds: [] });
+    vi.spyOn(store, 'turnInput').mockReturnValue([{ id: 'first', text: '原文' }]);
+    if (change === '同值写停') stops.set(id, stop);
+    await recovery.openMailbox();
+    const task = recovery.resumeSession(id, 'generating', 'restart', { cwd: dir });
+    expect(evidence).toHaveBeenCalledOnce();
+    if (change === '停止') expect(manager.interruptSession(id)).toBe(true);
+    if (change === '同值写停') stops.set(id, stop);
+    if (change === '换轮') store.start(id, { ...turn, turnId: 'new', messageIds: [] });
+    if (change === '待答') vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(true);
+    if (change === '换实例') manager['runners'].set(id, { status: 'idle', promptItems: () => [] } as never);
+    if (change === '关闭') await manager.shutdown();
+    if (change === '新发') {
+      const client = { send: vi.fn() };
+      await manager.handle(client as never, { t: 'send', sessionId: id, id: '11111111-1111-4111-8111-111111111111', isNew: false, cwd: dir, text: '新发', config });
+      expect(dual.local.mailbox.queue(id).map(item => item.text)).toContain('新发');
+    }
+    finish('present');
+    await task;
+    expect(acquire).toHaveBeenCalledTimes(change === '正常' ? 1 : 0);
+    if (change === '正常') expect(stops.get(id)?.kind).toBe('interrupted');
+    else expect(stops.get(id)).toEqual(change === '同值写停' ? stop : null);
+  } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['成功', '关闭'])('恢复失败按 1、2、4…60 秒重试，重试不重复开闸：%s', async outcome => {
+  vi.useFakeTimers();
+  const { manager, dual } = fixture(true, true);
+  const recovery = manager.coordinator.recovery;
+  const open = vi.spyOn(dual.local.mailbox, 'startup');
+  const run = vi.spyOn(manager as never, 'recoverOperations').mockImplementation(() => { throw new Error('试验'); });
+  const follow = vi.fn();
+  try {
+    const task = recovery.untilDone(() => recovery.startRecovery(), () => true).then(ok => { if (ok) follow(); });
+    await vi.advanceTimersByTimeAsync(0);
+    let count = 1;
+    for (const ms of [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]) {
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(run).toHaveBeenCalledTimes(count++);
+      expect(follow).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(run).toHaveBeenCalledTimes(count);
+    run.mockRestore();
+    if (outcome === '关闭') await manager.shutdown();
+    else await vi.advanceTimersByTimeAsync(60_000);
+    await task;
+    expect(open).toHaveBeenCalledOnce();
+    expect(follow).toHaveBeenCalledTimes(outcome === '成功' ? 1 : 0);
+    expect(recovery['sleepers'].size).toBe(0);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
 it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排', async () => {
   vi.useFakeTimers();
   const { manager, dir, dual, sessionStore } = fixture(true, true);
@@ -159,14 +253,14 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
       account: { machine: 'local', type: 'claude', accountId: 'default' } });
     seedLegacyQueue(dir, id, [{ id: 'old', text: 'old', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
     sessionStore.setConfig(fresh, { ...config });
-    await Promise.all([manager.openMailbox(), manager.openMailbox()]);
+    await Promise.all([manager.coordinator.recovery.openMailbox(), manager.coordinator.recovery.openMailbox()]);
     expect(mailbox.gateClosed).toBe(false);
     await manager['sendInternal'](fresh, dir, 'new', config, { msgId: 'new', mode: 'next', isNew: true });
     await vi.advanceTimersByTimeAsync(6000);
     expect(new Set(prepare.mock.calls.map(([sid]) => sid))).toEqual(new Set([fresh]));
     expect(mailbox.queue(id)).toMatchObject([{ id: 'old', held: 'restart' }]);
     prepare.mockClear();
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     await vi.advanceTimersByTimeAsync(6000);
     expect(prepare.mock.calls.filter(([sid]) => sid === id).map(([, q]) => q.messageId)).toEqual(['old']);
   } finally { await manager.shutdown(); await dual.dispose(); }
@@ -182,7 +276,7 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
   manager['replacingRunner'].set(id, closing);
   const message = { id: 'delayed', text: 'original', state: 'pending', mode: 'later', createdAt: 1 } as const;
   try {
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     const original = mailbox['delivery'].prepare.bind(mailbox['delivery']);
     const prepare = vi.spyOn(mailbox['delivery'], 'prepare');
     prepare.mockImplementationOnce(async (...params) => { await closing; return original(...params); });
@@ -221,12 +315,15 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
 it('does not resume a runtime queue while handing off or move an outstanding receipt to a second account', async () => {
   const { manager, dual, dir } = fixture(false, true);
   const { store, mailbox } = dual.local;
-  const runner = { alive: false, whenClosed: vi.fn(), setDraining: vi.fn(), clearHeldForRestart: vi.fn(),
+  const runner = { alive: false, whenClosed: vi.fn(), clearHeldForRestart: vi.fn(),
     queueItems: () => [], promptItems: () => [] };
   try {
     manager['runners'].set(id, runner as never);
+    const gate = manager.coordinator.openGate(id);
+    manager.coordinator.pauseHandoff(id, true);
+    expect(gate.reason).toBe('handoff');
     manager['releaseHandoffPause'](id, { pausing: runner } as never);
-    expect(runner.setDraining).toHaveBeenCalledWith(false);
+    expect(gate.reason).toBeUndefined();
     expect(runner.clearHeldForRestart).not.toHaveBeenCalled();
     expect(manager['dualHandoffConflict'](id)).toBeUndefined();
     const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
@@ -284,6 +381,43 @@ it('refreshes permissions immediately for mode changes from the owning V2 Claude
     await manager.shutdown();
     await dual.dispose();
   }
+});
+
+it.each(['setup', 'retrying', '未确认', '清空后setup', '清空后retrying', '清空后未确认'])('旧发送失败回调不覆盖后来重写的记录：%s', async mode => {
+  const { manager, dual, stops, dots } = fixture(true, true);
+  const create = vi.spyOn(dual, 'create').mockReturnValue({ clearHeldForRestart: vi.fn(), queueItems: () => [] } as never);
+  try {
+    manager['buildDual']({ sessionId: id, config } as never, 'claude', 'a', undefined, vi.fn());
+    const { sendStop, onSendFailed } = create.mock.calls[0]![0];
+    const cleared = mode.startsWith('清空后');
+    const retrying = { kind: 'transient', state: 'retrying', attempts: 1, at: 1, reason: '重试' } as const;
+    if (cleared) stops.set(id, retrying);
+    const delivery = sendStop!();
+    const held = delivery.held;
+    if (cleared) { expect(held).toMatchObject(retrying); stops.clear(id); }
+    else { expect(held).toBeNull(); stops.set(id, retrying); }
+    const current = stops.get(id);
+    if (mode.endsWith('未确认')) {
+      const item = { messageId: 'old', content: [{ type: 'text' as const, text: 'old' }], mode: 'queue' as const, at: 2 };
+      dual.local.store.enqueue(id, item);
+      expect(dual.local.store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
+      expect(dual.local.mailbox.hasBlockedDelivery(id)).toBe(true);
+    }
+    const unread = vi.spyOn(dots, 'markUnread');
+    const send = vi.fn();
+    manager['subs'].set(id, new Set([{ send }]));
+    onSendFailed('old', mode.endsWith('setup') ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } }) : fault('TRANSPORT_LOST', '断开'), delivery);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', sessionId: id }));
+    if (!cleared) {
+      expect(stops.isCurrent(id, current)).toBe(true);
+      expect(unread).not.toHaveBeenCalled();
+    } else if (mode === '清空后setup') expect(stops.get(id)).toMatchObject({ setup: { need: 'login' } });
+    else if (mode === '清空后未确认') expect(stops.get(id)).toMatchObject({ undelivered: 'old' });
+    else {
+      expect(stops.get(id)).toBeNull();
+      expect(send).toHaveBeenCalledWith({ t: 'error', message: '断开' });
+    }
+  } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
 it('ends only the matching handoff on asynchronous send failure, including cancellation', async () => {
@@ -528,6 +662,195 @@ it('reading draft context never claims a Claude session before Codex is chosen',
   }
 });
 
+for (const action of ['handoff', 'switch', 'compact'] as const) {
+  it.each(['成功', '明确失败', '抛错', '改期后失败', '同值重写后抛错'])(`到点只派发一次 ${action}：%s`, async mode => {
+    const { manager, stops, dual, dir } = fixture(true, true);
+    const retry = manager.coordinator.retry;
+    try {
+      const now = 1000;
+      vi.spyOn(retry['p'], 'now').mockReturnValue(now);
+      const original = { kind: 'rate_limit', state: 'waiting', attempts: 0, at: 1, retryAt: now, cwd: dir, reason: '额度',
+        onReset: action, ...(action === 'compact' && { onResetCompact: { account: 'b', model: 'sonnet' } }) } as const;
+      stops.set(id, original);
+      let held: ReturnType<typeof stops.get> = null;
+      let entry: ReturnType<typeof stops.get> = null;
+      const dispatch = vi.fn(async () => {
+        entry = stops.get(id);
+        if (mode === '成功') { stops.clear(id); return { ok: true }; }
+        if (mode === '改期后失败') stops.set(id, { ...original, retryAt: now + 100 });
+        if (mode === '同值重写后抛错') stops.set(id, entry!);
+        held = stops.get(id);
+        if (mode.endsWith('抛错')) throw new Error('动作异常');
+        return { ok: false, error: '动作拒绝' };
+      });
+      retry['actions'][action] = dispatch;
+      const first = retry.poll();
+      expect(retry.poll()).toBe(first);
+      await first;
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(entry).toMatchObject({ state: action === 'handoff' ? 'stopped' : 'waiting' });
+      if (mode === '成功') expect(stops.get(id)).toBeNull();
+      else if (mode.includes('后')) expect(stops.isCurrent(id, held)).toBe(true);
+      else {
+        const stop = stops.get(id)!;
+        expect(stop.state).toBe(action === 'compact' ? 'waiting' : 'stopped');
+        expect(stop.error ?? stop.reason).toContain(mode === '抛错' ? '动作异常' : '动作拒绝');
+      }
+      if (!mode.includes('后')) { await retry.poll(); expect(dispatch).toHaveBeenCalledOnce(); }
+    } finally { await manager.shutdown(); await dual.dispose(); }
+  });
+}
+
+it.each(['保留', '改期', '同值重写'])('不可用引擎优先于压缩，写后归属：%s', async mode => {
+  const { manager, dual, stops, sessionStore, dots } = fixture(true, true);
+  try {
+    const retry = manager.coordinator.retry;
+    const unread = vi.spyOn(dots, 'markUnread');
+    const compact = vi.spyOn(retry['actions'], 'compact');
+    vi.spyOn(sessionStore, 'resolveExistingBinding').mockImplementation(() => { throw new Error('引擎不可用'); });
+    const original = { kind: 'rate_limit', state: 'waiting', attempts: 0, at: 1, retryAt: 2, reason: '额度',
+      onReset: 'compact', onResetCompact: { account: 'b', model: 'sonnet' } } as const;
+    stops.set(id, original);
+    const off = stops.onChange((sid, info) => {
+      off();
+      if (mode === '改期') stops.set(sid, { ...original, retryAt: 9999 });
+      if (mode === '同值重写') stops.set(sid, info!);
+    });
+    await retry.poll();
+    expect(compact).not.toHaveBeenCalled();
+    expect(stops.get(id)?.kind).toBe(mode === '改期' ? 'rate_limit' : 'interrupted');
+    expect(unread).toHaveBeenCalledTimes(mode === '保留' ? 1 : 0);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['关停', '删除', '启动失败'])('错峰任务清理：%s', async mode => {
+  const { manager, dual } = fixture(true, true);
+  const { recovery, retry } = manager.coordinator;
+  const run = vi.fn();
+  try {
+    await recovery.openMailbox();
+    vi.useFakeTimers();
+    if (mode === '启动失败') {
+      const poll = vi.spyOn(retry, 'start');
+      vi.spyOn(recovery, 'reconcileGhostSessions').mockImplementationOnce(() => { throw new Error('规划失败'); });
+      vi.spyOn(recovery as never, 'recoverInterrupted').mockImplementationOnce(() => recovery['deferResume'](id, 1, run));
+      await expect(recovery.startRecovery()).rejects.toThrow('规划失败');
+      expect(poll).not.toHaveBeenCalled();
+    } else {
+      recovery['deferResume'](id, 1, run);
+      expect(recovery.hasPendingResume(id)).toBe(true);
+      if (mode === '关停') await manager.shutdown();
+      else manager.coordinator.forget(id);
+    }
+    expect(recovery.hasPendingResume(id)).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(run).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each([undefined, 25, 0, -1])('重试周期 %s：只登记一次，注销后的旧任务不再扫描', async interval => {
+  const { manager, dual, stops } = fixture(true, true);
+  const retry = manager.coordinator.retry;
+  retry['actions'].interval = interval;
+  const register = vi.spyOn(scheduler, 'register').mockImplementation(() => {});
+  const unregister = vi.spyOn(scheduler, 'unregister').mockReturnValue(true);
+  const scan = vi.spyOn(stops, 'matching');
+  try {
+    retry.start(); retry.start();
+    const enabled = interval === undefined || interval > 0;
+    expect(register).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    const job = register.mock.calls[0]?.[0];
+    if (job) {
+      expect(job).toMatchObject({ id: 'claude.retryPoll', schedule: { kind: 'interval', everyMs: interval ?? 60_000 } });
+      await job.run({} as never);
+      expect(scan).toHaveBeenCalledOnce();
+    }
+    retry.dispose(); retry.dispose();
+    expect(unregister).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    if (job) {
+      expect(unregister).toHaveBeenCalledWith(job.id);
+      await job.run({} as never);
+      expect(scan).toHaveBeenCalledOnce();
+    }
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['retry', 'switch', 'handoff'] as const)('设置 %s 保留原排期且精确清理旧目标，取消幂等', async action => {
+  const { manager, dual, stops } = fixture(true, true);
+  const base = { kind: 'rate_limit', state: 'waiting', reason: '额度', attempts: 2, at: 13, retryAt: 5000, resetsAt: 4 } as const;
+  try {
+    stops.set(id, { ...base, onReset: 'compact', onResetCompact: { account: 'b', model: 'sonnet' }, error: '旧错误' });
+    const notify = vi.fn();
+    stops.onChange(notify);
+    expect(manager.setStopOnReset(id, action)).toEqual({ ok: true });
+    expect(stops.get(id)).toEqual(action === 'retry' ? base : { ...base, onReset: action });
+    manager.coordinator.retry.cancel(id);
+    const held = stops.get(id)!;
+    manager.coordinator.retry.cancel(id);
+    expect(stops.isCurrent(id, held)).toBe(true);
+    expect(notify).toHaveBeenCalledTimes(2);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['stopped', 'retrying', 'gave_up', 'compacting', '非额度', '无记录'] as const)('非等待额度 %s 不写动作', async mode => {
+  const { manager, dual, stops } = fixture(true, true);
+  try {
+    if (mode !== '无记录') stops.set(id, { kind: mode === '非额度' ? 'transient' : 'rate_limit',
+      state: mode === '非额度' ? 'waiting' : mode, reason: '', attempts: 0, at: 1 });
+    const held = stops.get(id);
+    const notify = vi.fn();
+    stops.onChange(notify);
+    expect(manager.setStopOnReset(id, 'switch')).toMatchObject({ ok: false, code: 400 });
+    expect(stops.isCurrent(id, held)).toBe(true);
+    expect(notify).not.toHaveBeenCalled();
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it('批量到期首项执行中关停，剩余会话不再执行', async () => {
+  const { manager, dual, stops } = fixture(true, true);
+  const retry = manager.coordinator.retry;
+  const tail = '3' + id.slice(1);
+  try {
+    for (const sid of [id, tail]) stops.set(sid, { kind: 'rate_limit', state: 'waiting', reason: '额度', attempts: 0, at: 1, retryAt: 2, onReset: 'handoff' });
+    const held = stops.get(tail);
+    const action = vi.spyOn(retry['actions'], 'handoff').mockImplementation(async () => {
+      await manager.shutdown();
+      return { ok: true };
+    });
+    await retry.poll();
+    expect(action).toHaveBeenCalledOnce();
+    expect(action.mock.calls[0]![0]).toBe(id);
+    expect(stops.isCurrent(tail, held)).toBe(true);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['同值改写尾项', '慢压缩'])('批量到期：%s，旧轮不倒灌、下一轮重新扫描', async mode => {
+  const { manager, dual, stops } = fixture(true, true);
+  const retry = manager.coordinator.retry;
+  const tail = '3' + id.slice(1);
+  const base = { kind: 'rate_limit', state: 'waiting', reason: '额度', attempts: 0, at: 1, retryAt: 2 } as const;
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const seen: string[] = [];
+  try {
+    stops.set(id, { ...base, onReset: 'compact', onResetCompact: { account: 'b', model: 'sonnet' } });
+    stops.set(tail, { ...base, onReset: 'handoff' });
+    retry['actions'].compact = async sid => {
+      seen.push(sid);
+      if (mode === '同值改写尾项') stops.set(tail, stops.get(tail)!);
+      stops.clear(sid);
+      await gate;
+      return { ok: true };
+    };
+    retry['actions'].handoff = async sid => { seen.push(sid); return { ok: true }; };
+    await retry.poll();
+    expect(seen).toEqual(mode === '慢压缩' ? [id, tail] : [id]);
+    finish();
+    await retry.poll();
+    expect(seen).toEqual([id, tail]);
+  } finally { finish(); await manager.shutdown(); await dual.dispose(); }
+});
+
 it('coalesces overlapping V2 retry polls and skips cancelled work across an I/O yield', async () => {
   const { manager, dir, dual, stops } = fixture();
   try {
@@ -537,14 +860,14 @@ it('coalesces overlapping V2 retry polls and skips cancelled work across an I/O 
       kind: 'transient', reason: 'test', cwd: dir, attempts: 0, state: 'waiting', at: now - 2000, retryAt: now - 1000,
     });
     const attempted: string[] = [];
-    manager['executeRetry'] = async sid => { attempted.push(sid); return { ok: true }; };
-    const first = manager.pollRetries();
-    const second = manager.pollRetries();
+    manager.coordinator.retry.execute = async sid => { attempted.push(sid); return { ok: true }; };
+    const first = manager.coordinator.retry.poll();
+    const second = manager.coordinator.retry.poll();
     expect(attempted).toEqual([]);
     stops.clear(id);
     await Promise.all([first, second]);
     expect(attempted).toEqual([other]);
-    const third = manager.pollRetries();
+    const third = manager.coordinator.retry.poll();
     await manager.shutdown();
     await third;
     expect(attempted).toEqual([other]);
@@ -629,7 +952,7 @@ describe('明确拒发只回给发送者', () => {
       fail(2);
       store.enqueue(id, { ...input(3), state: 'held', heldReason: 'restart' });
       fail(3);
-      const draining = vi.spyOn(manager as never, 'isDraining' as never).mockReturnValue(true as never);
+      const draining = vi.spyOn(manager.coordinator, 'isDraining').mockReturnValue(true);
       fail(4);
       draining.mockRestore();
       manager.removeClient(gone.origin);

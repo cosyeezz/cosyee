@@ -1,7 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { ENGINE_ROUTES as routes } from '@cosyee/shared';
 import { createMockFixture } from '../testing/mock-engine.js';
-import { MainSessions } from './main.js';
 import { engineRoute } from './routes.js';
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -13,12 +12,13 @@ afterEach(async () => {
 async function setup() {
   const f = createMockFixture();
   const { registry, type, cwd } = f;
-  const sessions = new MainSessions(registry);
-  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
-  const main = await sessions.open({ type, cwd, sessionId: 'a/b %' });
+  const sessions = { registry, updated: vi.fn() };
+  cleanups.push(async () => { await f.dispose(); });
+  const engine = await registry.get(type);
+  const session = await engine.open({ cwd, sessionId: 'a/b %', kind: 'chat' });
+  const main = { id: session.sessionId, session };
   const request = (path: string, method = 'GET', data?: unknown) =>
     engineRoute(sessions, method, new URL(path, 'http://local'), async () => data);
-  const engine = await registry.get(type);
   return { f, registry, type, main, engine, request, sessions };
 }
 
@@ -97,18 +97,20 @@ it('MCP 清单读取异常返回明确的服务不可用，不泄露驱动内部
 });
 
 it('会话路径解码一次，配置的部分失败原样返回并同步主会话实际账号', async () => {
-  const { main, request } = await setup();
+  const { main, request, sessions } = await setup();
   const path = routes.session(main.id);
   expect((await request(path))?.body).toMatchObject({
     info: { sessionId: main.id }, capabilities: expect.arrayContaining([expect.objectContaining({ id: 'plan' })]),
   });
   const result = await request(path, 'PATCH', {
-    account: { ...main.binding.info.account, accountId: 'second' }, model: 'missing',
+    account: { ...(await main.session.info()).account, accountId: 'second' }, model: 'missing',
   });
   expect(result).toMatchObject({ status: 200, body: { fields: {
     account: { actual: 'second' }, model: { error: { code: 'MODEL_UNAVAILABLE' } },
   } } });
-  expect(main.binding.info.account.accountId).toBe('second');
+  const actual = await main.session.info();
+  expect(actual.account.accountId).toBe('second');
+  expect(sessions.updated).toHaveBeenCalledWith(actual, result?.body);
   expect((await request(routes.context(main.id)))?.body).toBeNull();
   const invoke = (cap: string, op: string, payload: unknown) => request(routes.invoke(main.id), 'POST', { cap, op, payload });
   expect((await invoke('plan', 'set', { on: true }))?.status).toBe(200);

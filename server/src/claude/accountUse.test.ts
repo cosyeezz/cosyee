@@ -11,6 +11,7 @@ import { Manager, type ManagerOptions } from './manager.js';
 import { executeAgent, type AgentDeps } from '../scheduler/executors/agent.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { SessionStore } from '../session/store.js';
+import { StopStore } from '../stops.js';
 import { StateStore } from '../workspaces.js';
 import { delegateQuota } from '../delegate/quota.js';
 import { setClaudeRateLimitListener } from '../ledger/collect/claudeSnapshots.js';
@@ -104,7 +105,7 @@ function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOp
     sessionStore,
     dots: {
       stateDir: dir, takeInflight: () => [], allInflight: () => ({}),
-      getInflight: () => null, setBackground: vi.fn(), markInflight: vi.fn(), clearInflight: vi.fn(),
+      getInflight: () => null, setBackground: vi.fn(), markInflight: vi.fn(), clearInflight: vi.fn(), setStop: vi.fn(),
       setRunning: vi.fn(), setWaiting: vi.fn(), isRunning: () => false, turnFinished: vi.fn(),
     } as unknown as ManagerOptions['dots'],
     sessions: { findCwd: async () => dir, locate: async () => ({}), locateSync: () => ({}) } as unknown as ManagerOptions['sessions'],
@@ -114,8 +115,8 @@ function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOp
     },
     ...extra,
   });
-  vi.spyOn(manager, 'resumeSession').mockResolvedValue();
-  vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
+  vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockResolvedValue();
+  vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
   vi.spyOn(manager, 'awaitRunnerExit').mockResolvedValue();
   vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(false);
   return { bind, engineAccount, sessionStore, start: () => manager.switchSessionAccount('session', 'next') };
@@ -169,9 +170,9 @@ it.each(['original', 'next'])('等待退出时 %s 停用不改绑', async id => 
 it('取消排空后等任务退场再释放两端', async () => {
   const h = fixture();
   const wait = deferred<'idle'>();
-  vi.mocked(manager.drainSession).mockReturnValue(wait.promise);
+  vi.mocked(manager.coordinator.drainSession).mockReturnValue(wait.promise);
   const result = h.start();
-  await vi.waitFor(() => expect(manager.drainSession).toHaveBeenCalled());
+  await vi.waitFor(() => expect(manager.coordinator.drainSession).toHaveBeenCalled());
   expect(manager.cancelSessionSwitch('session')).toBe(true);
   expect(ids.map(id => count(id))).toEqual([1, 1]);
   wait.resolve('idle');
@@ -193,7 +194,7 @@ it('目标失效在排空前拒绝，不动来源', async () => {
   const h = fixture();
   db.write([{ op: 'remove', key: key('next'), at: 2 }]);
   expect((await h.start()).ok).toBe(false);
-  expect(manager.drainSession).not.toHaveBeenCalled();
+  expect(manager.coordinator.drainSession).not.toHaveBeenCalled();
   expect(h.bind).not.toHaveBeenCalled();
   expect(ids.map(id => count(id))).toEqual([0, 0]);
 });
@@ -205,7 +206,7 @@ it('额度重置自动换号不能绕过失效的原绑定', async () => {
   db.write([{ op: 'remove', key: key('original'), at: 2 }]);
   expect((await manager.switchSessionAccount('session', 'next', { run: true })).ok).toBe(false);
   expect(h.bind).not.toHaveBeenCalled();
-  expect(manager.drainSession).not.toHaveBeenCalled();
+  expect(manager.coordinator.drainSession).not.toHaveBeenCalled();
   expect(count('next')).toBe(0);
 });
 
@@ -223,7 +224,7 @@ function mainSession(extra: Partial<ManagerOptions> = {}) {
     ...h, accounts, idle,
     probe: () => manager['startProbe']('session', dir),
     send: async () => {
-      await manager.startRecovery();
+      await manager.coordinator.recovery.startRecovery();
       return manager['sendInternal']('session', dir, 'hello', config);
     },
   };
@@ -293,7 +294,7 @@ it.each(['原绑定缺失', '解析到别的号', '读取异常'])('计划任务
 
 it('计划任务拒绝冲突、失效原绑定，显式切换后允许复用', async () => {
   const h = scheduled('original', true);
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   expect(await h.execute('next')).toMatchObject({ status: 'fail', summary: expect.stringContaining('显式切换') });
   db.write([{ op: 'patch', key: key('original'), patch: { disabled: true } }]);
   expect((await h.execute()).status).toBe('fail');
@@ -314,7 +315,7 @@ it.each([
   [true, 'next', undefined, 'next'],
 ] as const)('计划任务 existing=%s 原绑定=%s 指定=%s，实际启动 %s', async (existing, bound, account, expected) => {
   const h = scheduled(bound, existing);
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   const result = await h.execute(account);
   expect(result.status).toBe('ok');
   expect(h.defaults).toHaveBeenCalledWith(result.sessionId, expected);
@@ -517,13 +518,12 @@ it('恢复通知启动失败不确认送达，下一次成功启动持有到退�
 
 it('重启暂存时占用跟随主会话，退出后不遗留', async () => {
   const h = mainSession();
-  manager.setHoldForRestart(true);
+  manager.coordinator.setHoldForRestart(true);
   await h.send();
   expect(spawn).not.toHaveBeenCalled();
   expect(host.dual.local.mailbox.queue('session')).toEqual([expect.objectContaining({ text: 'hello', held: 'restart' })]);
   expect(count('original')).toBe(0);
-  manager.setHoldForRestart(false);
-  manager.releaseHeldRestartQueues();
+  manager.coordinator.cancelDrainSessions();
   await host.dual.local.mailbox.whenIdle('session');
   expect(host.last().sends.map(s => s.text)).toEqual(['hello']);
   expect(count('original')).toBe(1);
@@ -673,7 +673,7 @@ it.each(nativeFamilies)('%s 空闲替换时旧实例脱离映射仍持有，退�
   const h = nativeSession(engine);
   const old = await h.probe();
   h.sessionStore.bind('session', { engine, accountId: 'next', nativeId: path.join(dir, 'target') });
-  await manager.startRecovery();
+  await manager.coordinator.recovery.startRecovery();
   await manager['sendInternal']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(manager.runnerCount).toBe(0);
   expect(ids.map(id => count(id, engine))).toEqual([1, 0]);
@@ -777,8 +777,8 @@ it.each(nativeFamilies)('%s 构造、启动失败及重启暂存不遗留未启�
   await expect(h.probe()).rejects.toThrow('fake start failure');
   expect(during).toEqual([1, 1]);
   expect(count('original', engine)).toBe(0);
-  manager.setHoldForRestart(true);
-  await manager.startRecovery();
+  manager.coordinator.setHoldForRestart(true);
+  await manager.coordinator.recovery.startRecovery();
   await manager['sendInternal']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(spawn).toHaveBeenCalledTimes(1);
   host.last().exit();
@@ -818,15 +818,18 @@ it.each(nativeFamilies)('同名 %s 进程不阻止首个 Claude 进程准备账�
   }
 });
 
-it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s后只保留迟到的历史快照和正常停机处理', mode => {
+it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s后只保留迟到的历史快照和正常停机处理', async mode => {
   let throws = false;
   const claudeGeneration = vi.fn((id: string) => {
     if (throws) throw new Error('unavailable');
     const row = db.get(key(id));
     return row && !row.disabled && row.removedAt === null ? row.generation : undefined;
   });
-  const stops = { get: vi.fn(), set: vi.fn(), clear: vi.fn(), onChange: () => vi.fn(), list: () => [] };
-  fixture('claude', { claudeGeneration, claudePath: 'mock-claude', stops: stops as unknown as ManagerOptions['stops'] });
+  const state = new StateStore(path.join(dir, 'quota', 'state.json'), { groupsFile: null });
+  await state.load();
+  const stops = new StopStore(state);
+  const writes = vi.spyOn(stops, 'writeSnapshot');
+  fixture('claude', { claudeGeneration, claudePath: 'mock-claude', stops });
   vi.spyOn(manager['accounts']!, 'resolve').mockReturnValue({ id: 'original', dir: null });
   const start = () => {
     manager['runners'].set('session', manager['createRunner']('session', dir, false, { model: 'sonnet', effort: 'medium' }, true));
@@ -862,7 +865,7 @@ it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s�
     expect(snapshot).toHaveBeenCalledTimes(2);
     expect(failure).toHaveBeenCalledTimes(2);
     expect(success).toHaveBeenCalledTimes(1);
-    expect(stops.set).toHaveBeenCalledTimes(replacement ? 2 : 3);
+    expect(writes).toHaveBeenCalledTimes(replacement ? 2 : 3);
     if (replacement) {
       replacement.onTurnOk!();
       expect(success).toHaveBeenCalledTimes(1);
@@ -876,6 +879,7 @@ it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s�
     manager['runners'].clear();
     setClaudeRateLimitListener(null);
     setLedgerSink(null);
+    try { await stops.idle(); } finally { state.closeAccounts(); }
   }
 });
 

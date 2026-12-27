@@ -234,7 +234,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     });
 
     // 模拟排空挂起，验证 HTTP 立即返回 202 且期间并发切换返回 409
-    const drainSpy = vi.spyOn(manager, 'drainSession').mockImplementation(async (_id, opts) => {
+    const drainSpy = vi.spyOn(manager.coordinator, 'drainSession').mockImplementation(async (_id, opts) => {
       if (opts?.force) {
         releaseDrain();
         return 'forced';
@@ -242,7 +242,7 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       await drainGate;
       return 'idle';
     });
-    vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
+    vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockResolvedValue(undefined);
 
     accounts = makeAccounts(store);
 
@@ -589,10 +589,10 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
         boundAccount: (s) => accounts.boundAccount(s),
       },
     });
-    vi.spyOn(manager, 'drainSession').mockResolvedValue('idle');
-    vi.spyOn(manager, 'resumeSession').mockResolvedValue(undefined);
+    vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
+    vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockResolvedValue(undefined);
     const retrySpy = vi
-      .spyOn(manager as unknown as { executeRetry: (...a: unknown[]) => Promise<{ ok: boolean }> }, 'executeRetry')
+      .spyOn(manager.coordinator.retry, 'execute')
       .mockResolvedValue({ ok: true });
     const recv: ServerMsg[] = [];
     manager.addClient({ send: (m) => recv.push(m) });
@@ -928,7 +928,7 @@ describe('WS account-switch 事件推送与信箱等待旧进程退出', () => {
       whenClosed: vi.fn(() => closed),
     };
     try {
-      await manager.startRecovery();
+      await manager.coordinator.recovery.startRecovery();
       h.bindAccount(SID, 'a');
       manager['runners'].set(SID, old as never);
       dual['owners'].set(SID, old as never);

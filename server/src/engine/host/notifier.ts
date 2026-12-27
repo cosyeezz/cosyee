@@ -1,20 +1,9 @@
 import { isMainEngineId, type ServerMsg } from '@cosyee/shared';
 import type { EngineRegistry, RegistryChange } from '../contract.js';
 
-/** 旧版直订参数的元素类型；仅为兼容调用方保留，createGlobalNotifier 不再读取。 */
-export interface AccountWatchAdapter {
-  readonly type: string;
-  watchAccounts?(cb: () => void): () => void;
-}
-
 export interface GlobalNotifierOptions {
   /** 只需要 machine 与 watch；RuntimeRegistry / 模拟注册中心结构上满足。 */
   registry: Pick<EngineRegistry, 'machine' | 'watch'>;
-  /**
-   * 已弃用：账号变化只走 registry 转发。LocalEngine 在注册适配器时已订阅 watchAccounts
-   * 并同步转发为 registry 的 accounts 事件，这里不再直接订阅；保留参数只为兼容旧调用方。
-   */
-  adapters?: Iterable<AccountWatchAdapter>;
   broadcast: (msg: ServerMsg) => void;
   /**
    * 只接收返回 true 的变化，缺省全收。旧广播按类别逐步移除，还没移除的类别在这里挡掉，避免同一变化发两遍。

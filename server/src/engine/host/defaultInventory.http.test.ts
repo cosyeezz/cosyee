@@ -10,7 +10,6 @@ import { Accounts, DEFAULT_ID } from '../../accounts/index.js';
 import { createHandler, type HttpDeps } from '../../http.js';
 import { claudeHome, setActiveConfigDir } from '../../paths.js';
 import { StateStore, Workspaces } from '../../workspaces.js';
-import { MainSessions } from '../consumers/main.js';
 import { createMockFixture } from '../testing/mock-engine.js';
 import { configuredClaudeAccount, createDefaultInventory } from './defaultInventory.js';
 
@@ -95,9 +94,8 @@ async function setup() {
   workspaces.add(two);
 
   const f = createMockFixture();
-  const sessions = new MainSessions(f.registry);
-  cleanups.push(async () => { await sessions.dispose(); await f.dispose(); });
-  await sessions.open({ type: f.type, cwd: f.cwd, sessionId: 'live' });
+  cleanups.push(() => f.dispose());
+  await (await f.registry.get(f.type)).open({ kind: 'chat', cwd: f.cwd, sessionId: 'live' });
   const registry = vi.fn(() => f.registry);
   const off: string[] = [];
   const skills: Record<string, 'on' | 'off'> = { 'off-skill': 'off', 'one-skill': 'on' };

@@ -220,7 +220,7 @@ describe('GET /api/subagents?cwd= 与 POST /api/tool-profile 的代理类型列�
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ apply: 'live', patch: { agents: { native: { Explore: false } } } }),
       });
-      expect(oldNative.status).toBe(200);
+      expect(oldNative.status).toBe(400);
       await fetch(`${base}/api/tool-profile`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -537,7 +537,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
 });
 
 describe('多窗口同步（subagents.changed 广播）', () => {
-  it('子代理、智能体、开关 delegate 工具各广播一次；无关工具或无变化不广播', async () => {
+  it('子代理、智能体和 delegate 每次提交各广播一次；无关工具或拒绝写入不广播', async () => {
     const dir = mkTmp();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
@@ -588,19 +588,19 @@ describe('多窗口同步（subagents.changed 广播）', () => {
 
     await manager.applyToolProfile({ agents: { Explore: false } }, 'live');
     expect(countSub()).toBe(2);
-    // Manager 的单项方法会短路重复写；显式 live 提交还会清除会话绑定。
-    await manager.setAgentEnabled('Explore', false);
-    expect(countSub()).toBe(2);
+    // 重复提交 live 也会清除会话绑定并广播。
+    await manager.applyToolProfile({ agents: { Explore: false } }, 'live');
+    expect(countSub()).toBe(3);
     await manager.applyToolProfile({ agents: { Explore: true } }, 'live');
-    expect(countSub()).toBe(3);
+    expect(countSub()).toBe(4);
 
-    // 3. 开关普通工具不广播；锁定的 mcp__cosyee__delegate 不能停用（400 且不广播），重复启用无变化也不广播
+    // 3. 普通工具不广播；锁定的 delegate 停用被拒绝，重复启用仍广播。
     await manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live');
-    expect(countSub()).toBe(3);
+    expect(countSub()).toBe(4);
     await expect(manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: false } }, 'live')).rejects.toMatchObject({ status: 400 });
-    expect(countSub()).toBe(3);
-    await manager.setToolEnabled(DELEGATE_TOOL_NAME, true);
-    expect(countSub()).toBe(3);
+    expect(countSub()).toBe(4);
+    await manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: true } }, 'live');
+    expect(countSub()).toBe(5);
   });
 
   it('ComponentUpdater 更新成功后触发 onUpdated 回调', async () => {

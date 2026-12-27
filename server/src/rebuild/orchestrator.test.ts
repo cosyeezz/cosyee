@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { compactDetail, waitForPreviousServer } from './orchestrator.js';
-import type { DrainBeginOptions, DrainReport } from '../drain.js';
+import type { DrainBeginOptions, DrainReport } from '../session/coordinator/drain.js';
 import { packAgentRoutes, registerPackRebuild } from '../pack/api.js';
 import type { PackManager } from '../pack/manager.js';
 import {
@@ -79,7 +79,7 @@ function makeFakeManager(opts: {
   const manager: RebuildManager & { notices: typeof notices } = {
     notices,
     knownCwd: (id) => opts.cwds?.[id],
-    hasPendingResume: (id) => pending.has(id),
+    coordinator: { recovery: { hasPendingResume: id => pending.has(id) } },
     sendNotice: async (sessionId, text, fallbackCwd) => {
       notices.push({ sessionId, text, fallbackCwd });
       return true;

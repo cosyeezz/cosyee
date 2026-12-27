@@ -57,7 +57,7 @@ it.each([
   await h.close();
   const next = f.boot(home);
   expect(next.store.intents('fork').map(i => i.session)).toEqual([sessionId]);
-  await next.manager.startRecovery();
+  await next.manager.coordinator.recovery.startRecovery();
   expect(next.sessionStore.binding(sessionId).engine).toBe('codex');
   await complete(next, sessionId);
 });
@@ -72,7 +72,7 @@ it('历史只写了一半时断电：重启后重新复制', async () => {
   fs.writeFileSync(file, '{"type":"us');
   fs.writeFileSync(file + '.tmp', '{"type":"user"');
   const next = f.boot(home);
-  next.manager.startRecovery();
+  next.manager.coordinator.recovery.startRecovery();
   await complete(next, sessionId);
 });
 
@@ -85,7 +85,7 @@ it('来源历史已经没有：撤掉子会话登记和绑定，来源标未读'
   fs.unlinkSync(f.historyOf(home));
   const next = f.boot(home);
   const unread = vi.spyOn(next.dots, 'markUnread');
-  next.manager.startRecovery();
+  next.manager.coordinator.recovery.startRecovery();
   await until(() => !next.store.intents('fork').length);
   expect(children(next)).toEqual([]);
   expect(next.sessionStore.hasEngineBinding(sessionId)).toBe(false);
@@ -101,13 +101,13 @@ it('暂时读不了：保留记录，下次启动再补', async () => {
   const next = f.boot(home);
   vi.spyOn(next.manager['sessions'], 'fork').mockRejectedValue(Object.assign(new Error('busy'), { code: 'EBUSY' }));
   const unread = vi.spyOn(next.dots, 'markUnread');
-  next.manager.startRecovery();
+  next.manager.coordinator.recovery.startRecovery();
   await until(() => unread.mock.calls.length);
   expect(next.store.intents('fork').map(i => i.session)).toEqual([sessionId]);
   const again = f.crash();
   await next.close();
   const last = f.boot(again);
-  last.manager.startRecovery();
+  last.manager.coordinator.recovery.startRecovery();
   await complete(last, sessionId);
 });
 

@@ -26,7 +26,7 @@ import {
 import { DshAccounts, platformBrowserUrl } from './accounts/dsh.js';
 import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { compareDshVersion, DshCli, isDshVersion } from './delegate/dshCli.js';
-import { dshNodeError, dshNodeProbeStats, nodeVersionOk, parseNodeVersion, readDshVersion, resetDshNodeCache, resolveDshInfo, resolveDshNode, resolveDshNodeDetailed } from './delegate/dsh.js';
+import { dshNodeError, dshNodeProbeStats, readDshVersion, resetDshNodeCache, resolveDshInfo, resolveDshNode, resolveDshNodeDetailed } from './delegate/dsh.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS, DELEGATE_NATIVE_COMPACT_RATIO } from './engine/shared/compact.js';
 import {
   DSH_COMPACT_HEADROOM,
@@ -135,16 +135,6 @@ describe('dsh 定位', () => {
     // 同名但不是 dsh 的包不认
     fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'other' }));
     expect(resolveDshInfo({ PATH: npmDir }, { homedir: tmp })).toBeNull();
-  });
-
-  it('旧兼容门槛：parseNodeVersion / nodeVersionOk 保持 >= 24.9 语义', () => {
-    expect(parseNodeVersion('v24.19.0')).toEqual([24, 19]);
-    expect(parseNodeVersion('garbage')).toBeNull();
-    expect(nodeVersionOk([24, 9])).toBe(true);
-    expect(nodeVersionOk([25, 0])).toBe(true);
-    expect(nodeVersionOk([24, 8])).toBe(false);
-    expect(nodeVersionOk([22, 20])).toBe(false);
-    expect(nodeVersionOk(null)).toBe(false);
   });
 
   describe.skipIf(process.platform === 'win32')('Node 运行时解析（真实范围边界/缓存/优先级/与 spawn 一致）', () => {

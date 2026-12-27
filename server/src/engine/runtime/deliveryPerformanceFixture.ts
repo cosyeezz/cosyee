@@ -4,8 +4,8 @@ import { cpus, freemem, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterEach, it } from 'vitest';
 import type { EngineAdapter } from '../contract.js';
-import { EngineSocketBridge } from '../consumers/bridge.js';
-import { MainSessions, type MainOptions } from '../consumers/main.js';
+import type { EngineEvent } from '@cosyee/shared';
+import type { Session } from './session.js';
 import { fakeAdapter } from './fake-adapter.js';
 import { createHostTestRegistry, type HostTestOptions } from './testing.js';
 
@@ -22,25 +22,32 @@ const cleanups = new Set<() => Promise<void>>();
 afterEach(async () => { await Promise.all(Array.from(cleanups, (cleanup) => cleanup())); });
 
 export function deliveryFixture(options: Pick<HostTestOptions, 'eventLimit' | 'byteLimit' | 'onEvent'> & {
-  adapter?: EngineAdapter; mainOptions?: MainOptions;
+  adapter?: EngineAdapter;
 } = {}) {
-  const { adapter = fakeAdapter().adapter, mainOptions, ...limits } = options;
+  const { adapter = fakeAdapter().adapter, ...limits } = options;
   const database = databaseFile();
   const cwd = dirname(database);
   const registry = createHostTestRegistry([adapter], { database, workRoot: cwd, ...limits });
-  const sessions = new MainSessions(registry, () => mainOptions ?? {});
-  const bridge = new EngineSocketBridge(sessions, { defaultType: adapter.type });
+  const beforeClose: (() => Promise<void>)[] = [];
+  const controller = new AbortController();
+  const readers: Promise<void>[] = [];
+  function subscribe(session: Session, receive: (event: EngineEvent) => void) {
+    const { epoch, seq } = session.stream;
+    readers.push((async () => {
+      for await (const event of session.events({ epoch, seq }, { signal: controller.signal })) receive(event);
+    })());
+  }
   async function dispose() {
     if (!cleanups.delete(dispose)) return;
-    bridge.dispose();
-    try { await sessions.dispose(); } finally { await registry.dispose(); }
+    controller.abort();
+    try { await Promise.all([...readers, ...beforeClose.map(close => close())]); } finally { await registry.dispose(); }
   }
   cleanups.add(dispose);
   async function open(sessionId = 'delivery') {
-    const main = await sessions.open({ type: adapter.type, cwd, sessionId, model: 'one' });
-    return { main, session: await registry.session(main.id) };
+    await (await registry.get(adapter.type)).open({ kind: 'chat', cwd, sessionId, model: 'one' });
+    return { session: await registry.session(sessionId) };
   }
-  return { cwd, database, registry, sessions, bridge, open, dispose };
+  return { cwd, database, registry, subscribe, open, dispose, beforeClose };
 }
 
 export function delta(text: string) {

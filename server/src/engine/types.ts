@@ -14,7 +14,7 @@ import type {
 } from '@cosyee/shared';
 import { ADAPTER_DECLARATIONS } from './adapters/declarations.js';
 import type { InflightPhase } from '../state.js';
-import type { DrainReason, RunnerHooks } from '../claude/runnerTypes.js';
+import type { RunnerHooks } from '../claude/runnerTypes.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
@@ -131,8 +131,6 @@ export interface MainEngine {
   addPendingNote(note: string): void;
 
   // 排空 / 重启
-  setHoldForRestart(enabled: boolean): void;
-  setDraining(enabled: boolean, reason?: DrainReason): void;
   clearHeldForRestart(scope?: 'handoff'): void;
 
   // 重建判定

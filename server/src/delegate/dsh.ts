@@ -291,18 +291,6 @@ function probeNodeVersion(nodePath: string, timeoutMs = 8000): string | null {
   return version;
 }
 
-/** `v24.19.0` / `24.9.1` → [24, 19]（兼容旧调用）；认不出返回 null */
-export function parseNodeVersion(raw: string): [number, number] | null {
-  const m = /v?(\d+)\.(\d+)/.exec(raw.trim());
-  return m ? [Number(m[1]), Number(m[2])] : null;
-}
-
-/** 旧兼容门槛判断（>=24.9，不读 engines）；保留导出供旧调用/测试使用 */
-export function nodeVersionOk(v: [number, number] | null): boolean {
-  if (!v) return false;
-  return v[0] > DSH_MIN_NODE[0] || (v[0] === DSH_MIN_NODE[0] && v[1] >= DSH_MIN_NODE[1]);
-}
-
 function nodeVersionOfRaw(raw: string): string | null {
   const clean = raw.trim().replace(/^v/, '');
   return semver.valid(clean) ?? semver.coerce(clean)?.version ?? null;

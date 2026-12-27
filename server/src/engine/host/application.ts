@@ -17,6 +17,7 @@ export type ApplicationContext = LocalDualContext & {
   deny(): string[];
   onDelivery(messageId: string): void;
   onRewound?(): void;
+  sendStop?: V2MainOptions['sendStop'];
   onSendFailed: NonNullable<V2MainOptions['onSendFailed']>;
   onContext?: V2MainOptions['onContext'];
   onConfigured?: V2MainOptions['onConfigured'];
@@ -173,7 +174,7 @@ export class DualApplication {
     const runner = createV2MainEngine({
       init, engine, accountId, onContext, onConfigured: context.onConfigured,
       onDelivery,
-      onSendFailed: context.onSendFailed,
+      sendStop: context.sendStop, onSendFailed: context.onSendFailed,
       onCompression: context.onCompression,
       onRewound: context.onRewound,
       compactAllowed: context.compactAllowed,

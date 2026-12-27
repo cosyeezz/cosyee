@@ -30,7 +30,7 @@ it('没有要停下时放行新工具', async () => {
 
 it.each(['account', 'restart'] as const)('%s 排空：拒绝新工具，等执行中的工具做完再停', async reason => {
   const h = await working();
-  const drained = h.manager.drainSession(SID, { reason, timeoutMs: 15_000 });
+  const drained = h.manager.coordinator.drainSession(SID, { reason, timeoutMs: 15_000 });
   f.moreTool();
   await until(() => f.policies().length);
   expect(f.policies()).toEqual([DRAIN_STOP_REASONS[reason]]);
@@ -38,7 +38,7 @@ it.each(['account', 'restart'] as const)('%s 排空：拒绝新工具，等执�
   expect(f.interrupts()).toBe(0);
   f.release();
   expect(await drained).toBe('tool-boundary');
-  h.manager.cancelSessionDrain(SID);
+  h.manager.coordinator.cancelSessionDrain(SID);
 });
 
 it('交接：并行工具仍在执行时拒绝新工具，不停掉正在执行的工具', async () => {
@@ -88,13 +88,13 @@ describe('命令改写', () => {
   it('要停下时只拒绝，不改写', async () => {
     rewriter();
     const h = await working({ rtkBin: () => process.execPath });
-    const drained = h.manager.drainSession(SID, { reason: 'restart', timeoutMs: 15_000 });
+    const drained = h.manager.coordinator.drainSession(SID, { reason: 'restart', timeoutMs: 15_000 });
     f.moreTool('Bash', bash);
     await until(() => f.policies().length);
     expect([f.policies(), f.rewrites()]).toEqual([[DRAIN_STOP_REASONS.restart], [undefined]]);
     f.release();
     await drained;
-    h.manager.cancelSessionDrain(SID);
+    h.manager.coordinator.cancelSessionDrain(SID);
   });
 });
 

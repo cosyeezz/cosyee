@@ -1,0 +1,319 @@
+import path from 'node:path';
+import { isMainEngineId } from '@cosyee/shared';
+import type { CompactionRecord } from '../../engine/consumers/compaction.js';
+import { Recovery } from './recovery.js';
+import { recoveryPlan, resumeAt } from './recoveryPolicy.js';
+
+export class Startup extends Recovery {
+  private readonly sleepers = new Set<() => void>();
+
+  async untilDone(run: () => Promise<void>, enabled: () => boolean): Promise<boolean> {
+    for (let wait = 1000; !this.closed && enabled(); wait = Math.min(wait * 2, 60_000)) {
+      try { await run(); return !this.closed && enabled(); }
+      catch (error) { console.error('[server] 会话恢复未完成，稍后重试', error); }
+      if (this.closed || !enabled()) break;
+      await new Promise<void>(resolve => {
+        const finish = () => { clearTimeout(timer); this.sleepers.delete(finish); resolve(); };
+        const timer = setTimeout(finish, wait);
+        timer.unref?.();
+        this.sleepers.add(finish);
+      });
+    }
+    return false;
+  }
+
+  override dispose() {
+    super.dispose();
+    this.startupPermits.clear();
+    this.interruptedCompactions.clear();
+    for (const finish of this.sleepers) finish();
+  }
+
+  override forget(id: string) {
+    this.interruptedCompactions.delete(id);
+    super.forget(id);
+  }
+
+  override cancelResume(id: string) {
+    const permit = this.startupPermits.delete(id);
+    return super.cancelResume(id) || permit;
+  }
+
+  recoveryIntents<T>(kind: string) {
+    const { store, mailbox } = this.p.dual.local;
+    return store.recoveryIntents<T>(kind, id => mailbox.isolate(id)).filter(row => !mailbox.isIsolated(row.session));
+  }
+
+  private startup?: Promise<void>;
+
+  startRecovery(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (this.startup) return this.startup;
+    // 首次开库可能同步回调 whenReady，先登记共享任务，避免重入启动。
+    const task = Promise.resolve().then(() => this.startMailbox());
+    this.startup = task;
+    void task.catch(error => {
+      if (this.startup === task) {
+        this.startup = undefined;
+        this.recoveryStarted = false;
+        for (const timer of this.pendingResume.values()) clearTimeout(timer);
+        this.pendingResume.clear();
+      }
+      console.error('[manager] 信箱启动失败', error);
+    });
+    return task;
+  }
+
+  private readonly startupPermits = new Map<string, () => boolean>();
+
+  private gateOpening?: Promise<void>;
+
+  /** 只迁移旧消息并开闸，不续接旧会话。不等代理就绪，否则代理连不上时新消息会一直压在闸门后且没有原因。 */
+  openMailbox(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    return this.gateOpening ??= Promise.resolve().then(() => this.openGate()).finally(() => { this.gateOpening = undefined; });
+  }
+
+  private async openGate() {
+    if (this.closed) return;
+    const { mailbox, store } = this.p.dual.local;
+    const routes = this.startupRoutes, permits = this.startupPermits;
+    // 旧整理指令不能被普通发送意图迁移抢先变成待投正文。
+    if (mailbox.gateClosed) {
+      for (const { session, data } of this.recoveryIntents<{ writer?: string }>('handoff')) {
+        if (!data.writer || this.host.flow(session).handoff) continue;
+        try { this.p.dropWriter(session, data.writer); }
+        catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          mailbox.isolate(session);
+        }
+      }
+    }
+    // 开闸后的恢复失败只能重试业务收尾，不能重复启动信箱或重签原批次许可。
+    const report = mailbox.gateClosed ? await mailbox.startup(path.join(this.p.dots.stateDir, 'queues'), () => {
+      routes.clear();
+      permits.clear();
+      this.drains.pendingFlows.clear();
+      const planSession = (id: string) => {
+        const row = store.get(id);
+        const first = mailbox.opening(id);
+        // 等环境时可能已登记空壳。同步环境可能直接放行，须在开闸前补齐首条新会话的绑定。
+        if (first?.isNew && first.machine === 'local' && !this.p.store?.state.deleted[id] &&
+            !this.p.sessionStore.hasEngineBinding(id) && !this.p.sessionStore.boundClaudeAccount(id) && this.p.sessionStore.knownEngineId(id) &&
+            (!row || (row.kind === 'chat' && !row.ephemeral && !row.native && !store.hasAnyTurn(id) && row.cwd === first.cwd &&
+              row.account.machine === first.machine && row.account.type === first.engine && row.account.accountId === first.accountId))) {
+          try { this.p.sessionStore.bind(id, { engine: first.engine, accountId: first.accountId }); }
+          catch (e) { this.p.error(id, e instanceof Error ? e.message : '会话账号不可用，请重新选择账号'); }
+        }
+        const cwd = row?.cwd ?? first?.cwd;
+        if (this.p.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
+        if (cwd && !this.p.cwdOf.has(id)) this.p.cwdOf.set(id, cwd);
+        if (!this.drains.pendingFlows.has(id)) this.drains.syncFlowHolds(id, false);
+        // 流程扣可能先于意图落库；仍在接管的扣由信箱的 flowHolds 保护。
+        const held = mailbox.holdReasons(id);
+        const reconcile = held.filter(reason => reason === 'switch' || reason === 'handoff' ||
+          (reason === 'compact' && store.readCompaction(id) === undefined));
+        for (const reason of reconcile) mailbox.clearHoldSync(id, reason);
+        const reasons = reconcile.length ? mailbox.holdReasons(id) : held;
+        const dot = this.p.dots.getInflight(id);
+        const recovering = store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
+          this.p.prompt(id) || (dot && ((!row && !first) || dot.phase === 'waiting-user')) || this.p.stops?.get(id) || this.p.store?.state.deleted[id];
+        const target = row ? ((!row.kind || row.kind === 'chat') && !row.ephemeral && row.account.machine === 'local' && isMainEngineId(row.account.type)
+          ? { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false } : undefined)
+          : first?.machine === 'local' && isMainEngineId(first.engine) ? first : undefined;
+        const flow = reasons.filter(reason => reason !== 'env');
+        if (!recovering && target && flow.length === 1 && flow[0] === 'restart' && this.p.sessionStore.configOf(id)) {
+          const permit = mailbox.recoveryPermit(id, () => this.p.matches(id, target) ? this.p.runners.get(id) ?? this : undefined);
+          if (permit) {
+            const valid = this.identity(id);
+            permits.set(id, () => valid() && permit());
+          }
+        }
+        if (recovering || permits.has(id)) routes.set(id, 'recovery');
+        else {
+          // 只看队首：导入暂扣不占名额，后项暂扣也不能让普通队首跳过错峰。
+          const head = reasons.length ? store.pending(id, true, 1)[0] : undefined;
+          routes.set(id, head && mailbox.messageState(id, head.messageId) === 'held' ? 'ready' : 'staggered');
+        }
+      };
+      // 断电时队列可能为空，开闸后的首条新消息也要等意图被接管。
+      for (const kind of ['handoff', 'switch'] as const) {
+        for (const { session } of this.recoveryIntents(kind)) {
+          const flows = this.drains.pendingFlows.get(session) ?? new Set<'handoff' | 'switch'>();
+          this.drains.pendingFlows.set(session, flows.add(kind));
+        }
+      }
+      const isolating = (id: string, run: () => void) => {
+        if (mailbox.isIsolated(id)) return;
+        try { run(); }
+        catch (error) {
+          // JSON 损坏仅隔离本会话；数据库、环境等其他故障仍由启动方重试。
+          if (!(error instanceof SyntaxError)) throw error;
+          this.drains.pendingFlows.delete(id);
+          mailbox.isolate(id);
+        }
+      };
+      for (const id of [...this.drains.pendingFlows.keys()]) isolating(id, () => this.drains.syncFlowHolds(id, false));
+      for (const id of mailbox.pendingSessions()) {
+        routes.set(id, 'recovery');
+        isolating(id, () => planSession(id));
+      }
+      return routes;
+    }) : undefined;
+    if (report && (report.files.failedFiles.length || report.files.corruptFiles.length || report.sends.failed)) {
+      console.warn('[manager] 部分旧消息未能迁移，保留原记录', report);
+    }
+  }
+
+  private async startMailbox() {
+    await this.openMailbox();
+    if (this.closed) return;
+    const { mailbox } = this.p.dual.local;
+    this.recoveryStarted = true;
+    this.p.operations();
+    // 单项接管失败时保留意图和现有扣，下一次同步按实际流程判断。
+    this.drains.pendingFlows.clear();
+    this.p.quota();
+    this.host.wake();
+    let index = this.recoverInterrupted();
+    for (const id of this.answeredPrompts.keys()) this.releaseRecovery(id);
+    for (const id of this.externalRecovery) this.releaseRecovery(id);
+    // 计划和开闸间新受理的会话由信箱默认分到 recovery。
+    for (const id of mailbox.pendingSessions()) if (!this.startupRoutes.has(id)) this.releaseRecovery(id);
+    for (const [id, permit] of this.startupPermits) {
+      index = this.deferResume(id, index, () => this.releaseRecovery(id, 'recovery', permit));
+    }
+    for (const [id, route] of this.startupRoutes) {
+      if (route === 'staggered') index = this.deferResume(id, index, () => { mailbox.allowSession(id, route); });
+    }
+    this.reconcileGhostSessions();
+    if (this.p.stops) this.p.poll();
+    this.startupRoutes.clear();
+    this.startupPermits.clear();
+  }
+
+  private recoverInterrupted(): number {
+    const p = this.p;
+    const { store, mailbox } = p.dual.local;
+    let index = this.pendingResume.size;
+    const planned = new Set<string>();
+    for (const { sessionId: id } of store.receipts.pendingSessions()) {
+      if (planned.has(id) || mailbox.isIsolated(id) || !mailbox.hasBlockedDelivery(id) || p.store?.state.deleted[id]) continue;
+      planned.add(id);
+      if (!this.busy(id)) void this.checkDelivery(id, 'restart', resumeAt(0, index++));
+    }
+    // 没有开轮的首条消息不能凭旧状态点虚构中断回合。
+    const entries = p.dots.takeInflight((rec, id) => rec.phase !== 'waiting-user' && !mailbox.isIsolated(id))
+      .filter(({ id }) => !store.get(id) && !mailbox.opening(id));
+    for (const item of store.inflight() ?? []) {
+      const id = item.sessionId;
+      if (mailbox.isIsolated(id) || planned.has(id)) continue;
+      const row = store.get(id);
+      if (!row || row.account.machine !== 'local' || row.kind !== 'chat' || row.ephemeral) continue;
+      if (row.requests?.length || p.prompt(id) || mailbox.hasBlockedDelivery(id) || p.store?.state.deleted[id]) continue;
+      entries.push({ id, cwd: row.cwd, at: row.lastActiveAt, phase: item.tool ? 'tool-running' : 'generating' });
+    }
+    for (const [id, rec] of Object.entries(p.dots.allInflight?.() ?? {})) {
+      if (rec.phase === 'waiting-user' && rec.cwd) p.cwdOf.set(id, rec.cwd);
+    }
+    for (const { id, cwd, phase } of entries) {
+      if (this.closed || planned.has(id) || this.busy(id)) continue;
+      p.cwdOf.set(id, cwd);
+      const flow = this.host.flow(id);
+      const stop = p.stops?.get(id);
+      const plan = recoveryPlan({ phase, vm: false, queue: 'empty', deleted: !!p.store?.state.deleted[id],
+        compacting: flow.quota, handingOff: flow.handoff, switching: flow.switching,
+        draining: this.drains.isDraining(id), holding: this.drains.isHolding(id), stop: stop?.state, stopError: !!stop?.error,
+        unavailable: !flow.quota && p.unavailable(id), missingCwd: !p.dirExists(cwd), missingConfig: !p.sessionStore.configOf(id) });
+      if (plan.action === 'mark-unread') p.dots.markUnread(id);
+      if (plan.action === 'interrupted-stop') this.fallbackInterrupted(id, 'restart');
+      if (plan.action !== 'resume') continue;
+      const expectedTurn = store.inflightTurnId(id);
+      const same = index ? this.identity(id, !expectedTurn) : undefined;
+      index = this.deferResume(id, index, async () => {
+        if (same && !same()) return;
+        const live = recoveryPlan({ phase, expectedTurn, currentTurn: store.inflightTurnId(id), queue: 'empty', vm: false,
+          prompt: p.prompt(id), switching: p.switching(id), stop: p.stops?.get(id)?.state });
+        if (live.action === 'resume') await this.resumeSession(id, live.phase, 'restart', { cwd });
+      });
+    }
+    // 普通压缩已落盘但尚未开轮，没有中断回合或纯重启许可负责加载会话。
+    for (const [id, route] of this.startupRoutes) {
+      if (route !== 'ready' || !mailbox.holdReasons(id).includes('compact') || this.busy(id)) continue;
+      this.interruptedCompactions.add(id);
+      index = this.deferCompaction(id, index);
+    }
+    return index;
+  }
+
+  private readonly interruptedCompactions = new Set<string>();
+
+  deferCompaction(id: string, index = this.pendingResume.size + 1) {
+    if (!this.interruptedCompactions.has(id) || this.closed || this.busy(id) || !this.isDeliveryIdle(id)) return index;
+    const p = this.p;
+    const { store, mailbox } = p.dual.local;
+    const pending = () => {
+      const record = store.readCompaction(id) as CompactionRecord | undefined;
+      return record && record.origin !== 'quota' && mailbox.holdReasons(id).includes('compact') ? record : undefined;
+    };
+    const record = pending();
+    if (!record) { this.interruptedCompactions.delete(id); return index; }
+    return this.deferResume(id, index, () => {
+      // 错峰期间也可能开始排空、交接或换号。留到最后一个流程解扣后重新排期。
+      if (!this.isDeliveryIdle(id)) return;
+      this.interruptedCompactions.delete(id);
+      const row = store.get(id);
+      if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
+          p.runners.has(id) || p.stops?.get(id) || p.prompt(id) || row.requests?.length ||
+          store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || p.store?.state.deleted[id] ||
+          pending()?.id !== record.id || p.unavailable(id)) return;
+      const config = p.sessionStore.configOf(id);
+      if (config && p.dirExists(row.cwd) && p.matches(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
+        p.acquire(id, row.cwd, config).start();
+      }
+    });
+  }
+
+  private deferResume(id: string, index: number, resume: () => void | Promise<void>) {
+    if (this.closed || this.busy(id)) return index;
+    const run = async () => {
+      if (this.closed) return;
+      try { await resume(); }
+      catch (error) {
+        if (this.closed) return;
+        this.p.error(id, error instanceof Error ? error.message : '恢复会话失败');
+        this.p.dots.markUnread(id);
+      } finally { this.retire(id); }
+    };
+    if (!index) void run();
+    else {
+      const timer = setTimeout(() => {
+        if (this.pendingResume.get(id) !== timer) return;
+        this.pendingResume.delete(id);
+        void run();
+      }, resumeAt(0, index));
+      timer.unref?.();
+      this.pendingResume.set(id, timer);
+    }
+    return index + 1;
+  }
+
+  reconcileGhostSessions() {
+    const p = this.p;
+    if (!p.store || typeof p.sessions?.locateSync !== 'function') return;
+    const st = p.store.state;
+    const candidates = new Set([...Object.keys(st.stops), ...Object.keys(st.autoPinned)]);
+    let cleaned = false;
+    for (const id of candidates) {
+      if (this.closed || st.deleted[id] || this.busy(id) || this.host.flow(id).quota || !p.sessionStore.knownEngineId(id) || p.protectedGhost(id)) continue;
+      const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
+      if (cwd && !p.dirExists(cwd)) continue;
+      let accountDir: string | null;
+      try { accountDir = p.accountDir(id); } catch { continue; }
+      if (p.sessions.locateSync(id, cwd, accountDir)) continue;
+      p.forgetGhost(id);
+      cleaned = true;
+    }
+    if (cleaned) p.sidebar();
+  }
+}

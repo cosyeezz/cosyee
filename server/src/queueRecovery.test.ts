@@ -57,8 +57,8 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     });
     managers.push(manager);
 
-    manager.setHoldForRestart(true);
-    expect(manager.holdingForRestart).toBe(true);
+    manager.coordinator.setHoldForRestart(true);
+    expect(manager.coordinator.holdingForRestart).toBe(true);
 
     const msgs: ServerMsg[] = [];
     const client: Client = { send: (m) => msgs.push(m) };
@@ -103,7 +103,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     expect(fs.existsSync(path.join(dir, 'queues', `${SID1}.json`))).toBe(false);
   });
 
-  it('重启恢复（有 inflight 需续接）：丢弃 started，先发续接文案，pending/held 再按原顺序逐条送出并保留备份', async () => {
+  it('重启恢复（有 inflight 需续接）：丢弃 started，先发续接文案，用户继续后 pending/held 按原顺序逐条送出并保留备份', async () => {
     vi.useFakeTimers();
     const stateFile = path.join(dir, 'state.json');
     const store1 = stores.track(new StateStore(stateFile));
@@ -140,7 +140,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     managers.push(m2);
 
     // 启动瞬间：started 已被丢弃，pending / held 按原顺序保留
-    await m2.startRecovery();
+    await m2.coordinator.recovery.startRecovery();
     expect(host.dual.local.mailbox.queue(SID1).map((m) => m.text)).toEqual([
       '第一条待发消息',
       '第二条压缩暂存',
@@ -159,9 +159,16 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
       '第三条重启暂存',
     ]);
 
-    // 推进定时器触发续接：续接文案先单独开一轮（source:system），用户消息原文按原顺序随后逐条送出
+    // 系统头只解除旧 compact/restart；导入队首仍须用户明确继续。
     await vi.advanceTimersByTimeAsync(1000);
-    await host.dual.local.mailbox.whenIdle(SID1);
+    const box = host.dual.local.mailbox;
+    await box.whenIdle(SID1);
+    expect(host.last(SID1).sends.map(s => s.source)).toEqual(['system']);
+    expect(box.entries(SID1).map(q => [q.text, q.heldReasons])).toEqual([
+      ['第一条待发消息', ['imported']], ['第二条压缩暂存', []], ['第三条重启暂存', []],
+    ]);
+    box.continueSession(SID1);
+    await box.whenIdle(SID1);
     expect(host.dual.local.mailbox.entries(SID1).map(q => [q.text, q.heldReasons])).toEqual([]);
     const { sends, cwd: runCwd, sessionId } = host.last(SID1);
     expect([sessionId, runCwd]).toEqual([SID1, cwd]);
@@ -212,7 +219,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     managers.push(m2);
 
     // 启动时只清理 started，不主动拉起进程
-    await m2.startRecovery();
+    await m2.coordinator.recovery.startRecovery();
     expect(host.dual.local.mailbox.queue(SID2).map((m) => m.id)).toEqual([id1, id2]);
     expect(m2.runnerCount).toBe(0);
 
@@ -254,7 +261,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     });
     managers.push(manager);
 
-    await manager.startRecovery();
+    await manager.coordinator.recovery.startRecovery();
     const box = manager['dual'].local.mailbox;
     expect(box.entries(SID1)).toMatchObject([{ text: '待删消息' }]);
     expect(() => manager.forgetSession(SID1)).toThrow(/未完成/);

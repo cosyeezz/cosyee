@@ -264,8 +264,8 @@ describe('REST', () => {
     expect((await post({ patch: { agents: { 'bad(name)': false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { agents: { badmode: { Explore: false } } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { subagents: { mode: 'bad' } }, apply: 'live' })).status).toBe(400);
-    // 旧 agents 格式兼容：只应用 delegate 部分，native 部分忽略
-    expect((await post({ patch: { agents: { native: { Explore: false } } }, apply: 'live' })).status).toBe(200);
+    // 旧分组补丁拒绝写入
+    expect((await post({ patch: { agents: { native: { Explore: false } } }, apply: 'live' })).status).toBe(400);
     expect((await fetch(`${base}/api/subagents?sessionId=../evil`, { headers: auth })).status).toBe(400);
 
     // new 生效：未知已有会话 sessionStale = true；session 生效后变为 false

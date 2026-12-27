@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { crashFixture, SID, until } from './crashFixture.js';
+import { CONFIG, crashFixture, SID, until } from './crashFixture.js';
 
 let f: ReturnType<typeof crashFixture>;
 afterEach(() => f.dispose());
@@ -53,7 +53,10 @@ it('codex：原记录已不在时报出原因，不另建会话', async () => {
   const before = files(dir);
   h.send('接着做');
   await until(() => h.errors.length, '没有报错');
+  await h.dual.local.mailbox.whenIdle(SID);
   expect(h.errors.join()).toContain('找不到这个会话的原生记录');
+  expect(h.errors).toHaveLength(1);
+  expect(h.stop).toMatchObject({ state: 'stopped', reason: expect.stringContaining('找不到这个会话的原生记录') });
   expect(f.starts()).toEqual([]);
   expect(f.received()).toEqual([]);
   expect(files(dir)).toEqual(before);
@@ -80,6 +83,24 @@ it('claude：引擎登记过的会话原记录丢了就报错；从没登记过�
   fresh.send('开始');
   await until(() => f.received().length, '没有新建');
   expect(f.starts()).toMatchObject([{ start: SID, resume: false }]);
+});
+
+it.each(['交接', '重试'])('%s：系统头启动失败，保留引擎停止记录并返回明确错误', async mode => {
+  const { h } = claude(true);
+  h.sessionStore.setConfig(SID, CONFIG);
+  fs.writeFileSync(path.join(f.root, 'cli.cjs'), `if (process.argv.includes('--version')) console.log('2.1.351'); else process.exitCode = 1;`);
+  if (mode === '交接') {
+    const runner = h.manager['recoveryRunner'](SID, h.cwd, CONFIG, true);
+    await runner.holdForHandoff(THREAD);
+    await expect(runner.send('整理', CONFIG, THREAD, 'later', undefined, 'system')).rejects.toThrow();
+    expect(h.errors).toHaveLength(1);
+    expect(h.errors[0]).toMatch(/已断开|已退出/);
+  } else {
+    h.stops.set(SID, { kind: 'fatal', reason: '原记录', state: 'stopped', attempts: 0, at: 1, cwd: h.cwd });
+    expect(await h.manager.coordinator.retry.now(SID)).toMatchObject({ ok: false, error: expect.stringMatching(/已断开|已退出/) });
+  }
+  expect(h.stop).toMatchObject({ state: 'stopped', reason: expect.stringMatching(/已断开|已退出/) });
+  expect(f.received()).toEqual([]);
 });
 
 it.each(['claude', 'codex'] as const)('%s：命令行起不来时报错，原记录一字不变', async engine => {

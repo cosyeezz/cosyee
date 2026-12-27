@@ -666,7 +666,7 @@ export function crashFixture(
       accounts: accounts as never, sessionStore });
     const registered = connect.mock.calls[0]![0];
     for (const name of ['onQueueChange', 'onQueueEmpty', 'onDeliveryDeferred', 'onDeliveryUnknown'] as const) vi.spyOn(registered, name);
-    const start = () => manager.startRecovery();
+    const start = () => manager.coordinator.recovery.startRecovery();
     if (!opts?.manualMailbox) dual.whenReady(() => { void start(); });
     manager['cwdOf'].set(SID, cwd);
     const mail = new CollabDb(path.join(dir, 'collab.db'));
@@ -710,7 +710,7 @@ export function crashFixture(
         return id;
       },
       raw: () => read(),
-      recover() { mailbox.start(); manager.startRecovery(); },
+      recover() { mailbox.start(); manager.coordinator.recovery.startRecovery(); },
       sessionSend: (message, from = SID) => manager['sessionSender']!(from, { message }),
       close: () => closed ??= (async () => {
         mailbox.stop();

@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { DrainBeginOptions, DrainReport } from '../drain.js';
+import type { DrainBeginOptions, DrainReport } from '../session/coordinator/drain.js';
 import { writeJsonAtomicSync } from '../state.js';
 import {
   ManageClient,
@@ -106,7 +106,7 @@ export interface RebuildDrain {
 
 export interface RebuildManager {
   knownCwd(id: string): string | undefined;
-  hasPendingResume(id: string): boolean;
+  coordinator: { recovery: { hasPendingResume(id: string): boolean } };
   sendNotice(sessionId: string, text: string, fallbackCwd?: string): Promise<boolean>;
 }
 
@@ -350,7 +350,7 @@ export class RebuildOrchestrator {
     if (!this.pendingNotice || this.pendingNotice.delivered) return;
     const manager = this.manager;
     if (!manager) return;
-    if (manager.hasPendingResume(this.pendingNotice.initiator)) return;
+    if (manager.coordinator.recovery.hasPendingResume(this.pendingNotice.initiator)) return;
     this.pendingNotice.delivered = true;
     await manager.sendNotice(this.pendingNotice.initiator, this.pendingNotice.text, this.pendingNotice.cwd);
   }

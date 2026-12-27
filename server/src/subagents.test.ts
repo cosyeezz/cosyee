@@ -635,6 +635,8 @@ describe('POST /api/tool-profile', () => {
       null, [], { tools: null }, { tools: { 'a b': false } }, { tools: { mcp__bad: true } }, { tools: { LSP: 1 } },
       { tools: { invoke_subagent: false } }, { agents: { 'bad(name)': false } }, { agents: { 'a b': true } },
       { agents: { Plan: 'no' } }, { agents: { bad: { Plan: true } } }, { subagents: {} },
+      { agents: { native: { Explore: false } } }, { agents: { delegate: { Plan: false } } },
+      { tools: { NotebookEdit: false }, agents: { native: {}, delegate: { Plan: false } } },
       { subagents: { ...delegateCfg('agy'), mode: 'native' } }, { subagents: { delegate: { default: { backend: 'bad' } } } },
     ]) expect((await live(patch)).status, JSON.stringify(patch)).toBe(400);
     for (const name of ['Bash', 'Read', 'WebFetch', ...DELEGATE_TOOL_NAMES]) {

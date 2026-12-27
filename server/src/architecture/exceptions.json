@@ -264,30 +264,6 @@
       "reason": "等块 8c 第二段（二）接入服务端额度路由"
     },
     {
-      "file": "server/src/engine/consumers/bridge.ts",
-      "reason": "未接入骨架，随协调器接管后清除或删除"
-    },
-    {
-      "file": "server/src/engine/consumers/recovery.ts",
-      "reason": "未接入骨架，随协调器接管后清除或删除"
-    },
-    {
-      "file": "server/src/engine/consumers/resetActions.ts",
-      "reason": "未接入骨架，随协调器接管后清除或删除"
-    },
-    {
-      "file": "server/src/engine/consumers/retryPoller.ts",
-      "reason": "未接入骨架，随协调器接管后清除或删除"
-    },
-    {
-      "file": "server/src/engine/host/engineAvailability.ts",
-      "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
-    },
-    {
-      "file": "server/src/engine/host/mainRuntime.ts",
-      "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
-    },
-    {
       "file": "server/src/engine/runtime/windowsCommand.ts",
       "reason": "Windows 进程托管，去留待定"
     },

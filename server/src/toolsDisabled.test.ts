@@ -223,8 +223,8 @@ describe('智能体开关', () => {
 
     const appliesBeforeOld = appliesForSid().length;
     const r = await live({ agents: { native: { Explore: false } } });
-    expect(r.status).toBe(200);
-    expect(((await r.json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Plan']);
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { error: string }).error).toMatch(/agents/);
     expect(appliesForSid().length).toBe(appliesBeforeOld);
     await vi.waitFor(() => {
       const o = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { disabledAgents?: string[] };
@@ -482,7 +482,7 @@ describe('POST /api/tool-profile 与按会话快照解析', () => {
 
   it('new 生效：已有会话保持旧 deny 并标 sessionStale / profileStale，新草稿使用新 deny 且不标 stale', async () => {
     // 先把全局清干净
-    await post('/api/tool-profile', { patch: { subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { NotebookEdit: true, LSP: true, TodoWrite: true, CronCreate: true }, agents: { native: { Explore: true }, delegate: { Explore: true } } }, apply: 'live' });
+    await post('/api/tool-profile', { patch: { subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { NotebookEdit: true, LSP: true, TodoWrite: true, CronCreate: true }, agents: { Explore: true } }, apply: 'live' });
 
     const oldSid = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a01';
     const newDraft = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a02';

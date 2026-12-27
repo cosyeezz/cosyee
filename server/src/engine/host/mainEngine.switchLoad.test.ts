@@ -639,7 +639,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
     engineLoggedIn: (eng, id) => eng === engine && (id === 'a' || id === 'b'),
   });
   manager['cwdOf'].set(SID, cwd);
-  dual.whenReady(() => { void manager.startRecovery(); });
+  dual.whenReady(() => { void manager.coordinator.recovery.startRecovery(); });
 
   const errors: string[] = [];
   const shownConfigs: SessionConfig[] = [];
@@ -939,7 +939,7 @@ describe('换号加载 - 公共场景', () => {
     const h = createSwitchHarness('codex');
     await seedSession(h);
 
-    await h.manager.drainSession(SID, { reason: 'restart', force: true });
+    await h.manager.coordinator.drainSession(SID, { reason: 'restart', force: true });
     await h.manager['awaitRunnerExit'](SID);
     const spawnsBefore = h.readTrace().filter(t => t.event === 'spawn').length;
 
@@ -1234,9 +1234,9 @@ describe('换号加载 - 公共场景', () => {
       expect((await switching).ok).toBe(false);
       // 用快照重启：宿主配置按快照恢复，停掉进程后重新加载
       h.configs.set(SID, snapshot);
-      await h.manager.drainSession(SID, { reason: 'restart', force: true });
+      await h.manager.coordinator.drainSession(SID, { reason: 'restart', force: true });
       await h.manager['awaitRunnerExit'](SID);
-      h.manager['cancelSessionDrain'](SID, { release: true });
+      h.manager.coordinator.cancelSessionDrain(SID, { release: true });
       h.send('快照重启后续聊');
       await until(() => h.readTrace().some(t => t.event === 'user' && t.text?.includes('快照重启后续聊')));
       await h.waitIdle();

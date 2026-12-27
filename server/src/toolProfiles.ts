@@ -95,16 +95,7 @@ export function applyToolPatch(p: ToolProfile, patch: ToolProfilePatch): ToolPro
 
   let disabledAgents = dedupe(p.disabledAgents);
   if (patch.agents) {
-    const raw = patch.agents as Record<string, unknown>;
-    const entries = Object.entries(raw);
-    const isPlain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
-    // 兼容旧补丁 { delegate: {...}, native: {...} }：只应用 delegate 部分，native 忽略
-    const toggles = entries.every(([, v]) => typeof v === 'boolean')
-      ? raw
-      : isPlain(raw.delegate)
-        ? raw.delegate
-        : {};
-    for (const [name, enabled] of Object.entries(toggles)) {
+    for (const [name, enabled] of Object.entries(patch.agents)) {
       if (typeof enabled !== 'boolean') continue;
       if (enabled) {
         disabledAgents = disabledAgents.filter((n) => n !== name);

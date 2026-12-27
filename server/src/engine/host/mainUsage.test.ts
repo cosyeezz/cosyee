@@ -61,9 +61,9 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
     manager['sessionStore'].bind(sessionId, { engine, accountId: account.id });
     manager['cwdOf'].set(sessionId, cwd);
-    await manager.openMailbox();
+    await manager.coordinator.recovery.openMailbox();
     const end = vi.fn(), status = vi.fn();
-    const init = { sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
+    const init = { drainGate: manager.coordinator.openGate(sessionId), sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
       onSettings() {}, onTurnEnd: end } } as unknown as RunnerInit;
     const runner = manager['buildDual'](init, engine, account.id, undefined, () => {});
     const { registry } = dual.local;
@@ -85,7 +85,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
         expect(record).toHaveBeenCalledTimes(1);
         expect(await sessions.subagentCosts(sessionId, cwd, {} as never)).toEqual([]);
       } else {
-        runner.setHoldForRestart(true);
+        manager.coordinator.setHoldForRestart(true);
         runner.start();
         await expect.poll(() => runner.status).toBe('idle');
         expect(record).not.toHaveBeenCalled();
@@ -113,7 +113,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
         await expect.poll(() => store.queryRequests().filter(r => r.layer !== 'main'))
           .toMatchObject([{ layer: 'native', toolUseId: 'child', session: sessionId }]);
       } else {
-        runner.setHoldForRestart(false);
+        manager.coordinator.setHoldForRestart(false);
         runner.send('again', config);
         await expect.poll(() => end.mock.calls[0]?.[0] ?? status.mock.calls, { timeout: 5000 }).toMatchObject({ ok: true });
         expect((await sessions.historyVersioned(sessionId, cwd)).entries?.length).toBeGreaterThan(3);

@@ -61,7 +61,7 @@ paths:
 
 ## 界面
 
-工具、智能体开关和委派配置只写 `POST /api/tool-profile`。`patch.tools`、`patch.agents` 按名传布尔值，`patch.subagents` 整体替换（含 `delegate.agents` 覆写和 `hiddenAgents`）。写请求在正文传 `cwd`，只影响回执里的项目智能体解析，不写项目设置；读仍用 `GET /api/subagents?cwd=...`。`Manager.applyToolProfile` 校验后由 `denyChain` 串行提交快照、更新权限和通知。`new` 只更新默认，`live` 清除旧绑定并更新全部存活会话，`session` 更新指定会话，配置变化时也改默认。
+工具、智能体开关和委派配置只写 `POST /api/tool-profile`。`patch.tools`、`patch.agents` 按名传布尔值，旧 `patch.agents` 的 `native` / `delegate` 分组对象返回 400，不提交、不广播。重复提交角色或委派工具的 `live` 设置仍会广播。`patch.subagents` 整体替换（含 `delegate.agents` 覆写和 `hiddenAgents`）。写请求在正文传 `cwd`，只影响回执里的项目智能体解析，不写项目设置；读仍用 `GET /api/subagents?cwd=...`。`Manager.applyToolProfile` 校验后由 `denyChain` 串行提交快照、更新权限和通知。`new` 只更新默认，`live` 清除旧绑定并更新全部存活会话，`session` 更新指定会话，配置变化时也改默认。
 
 `RouteCards` 定义在 `routeControls.tsx:562`（`Subagents.tsx` 与 `ModelRoutePicker.tsx` 共用，样式在 `routeControls.css`），基于 kit `SortableList` 把路线画成 [主类型, ...fallbacks] 的折叠卡片，卡片 id = 账号类型：收起一行「把手 · 主类型 / 备选 N · 品牌图标 · 类型 · 模型 · 强度 · 删除」，展开后是账号类型 / 模型 / 思考强度下拉；所有卡片默认收起（`defaultOpenIds={openHint}`），只有新加或换了类型的卡片自动展开。拖把手（键盘 ↑↓）改优先级：重排后第 1 张成为主类型，`backend` 由 `backendForGroup` 推出，类型没变才保留主路线专属字段（`accountId` / `pinAccount`）；删掉主卡片时第一个备选升为主；只剩一张不可删。代理类型详情里第 1 张的账号类型菜单多「跟随默认」（选它删掉单独路线）；跟随默认时只显示账号类型下拉，不显示卡片。本路线已用的类型在各下拉里置灰（`buildGroupMenuItems` 的 `usedGroups`）。当 dsh 账号存在但全部因 Node 版本不可用时，服务端在 `routeStatus['group:dsh'].reason` 给出原因，`Subagents.tsx` 的 `dshGroupReasons` 经 `routeControls.tsx` 的 `formatDshUnavailableReason` 做前缀、长度与字符白名单校验（只接受 `DeepSeek Harness 需要 Node.js ...`、禁止 `/ \ :` 与控制字符），再把「运行环境不可用：…」经 `unavailableGroupReasons` 传给默认路线、代理类型独立路线与「跟随默认」下拉，菜单沿用置灰样式并替换误导的「暂无可用账号，请先在账号管理中添加」；其它无账号、已停用、未登录或组内仍可用时仍按原提示，`group:dsh` 只在无可用账号时生效。`formatRouteSummary` 的 `fallbackTexts` 给摘要加「→ 备选」。
 

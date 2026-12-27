@@ -2,8 +2,7 @@ import {
   ENGINE_ROUTES, type ConfigureResult, type ConfigureSession, type EngineApiResponses, type EngineError,
   type EngineSessionInfo, type HistoryQuery, type McpServerSpec, type ResourcePolicy,
 } from '@cosyee/shared';
-import { EngineFault, fault, type EngineSession } from '../contract.js';
-import type { MainSessions } from './main.js';
+import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
 import { accountRef } from './session.js';
 
 function invalid(): never {
@@ -135,7 +134,8 @@ type Result = EngineApiResponses[keyof EngineApiResponses] | Awaited<ReturnType<
 
 /** 鉴权和限长由 HTTP 入口统一做。未命中返回 undefined，不读取请求体。 */
 export async function engineRoute(
-  sessions: Pick<MainSessions, 'registry'> & {
+  sessions: {
+    readonly registry: Pick<EngineRegistry, 'machine' | 'list' | 'get' | 'session'>;
     updated?: (info: EngineSessionInfo, result?: ConfigureResult) => void;
     ownsChat?: (id: string, machine: string) => boolean;
     defaultInventory?: (kind: 'tools' | 'skills' | 'mcp', type: string, cwd: string, machine?: string) =>

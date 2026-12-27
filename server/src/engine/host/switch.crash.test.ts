@@ -85,7 +85,7 @@ it.each([
 ] as const)('%s时断电：重启后两边绑定一致，续跑一次，排队消息按原序发出', async (_name, at, nth, before, to) => {
   const h = await busy();
   const copy = at === 'bind' ? f.crashAt(h.sessionStore, 'bind', { before, nth })
-    : at === 'resume' ? f.crashAt(h.manager, 'resumeSession', { before, nth }) : f.crashAt(h.store, at, { before, nth });
+    : at === 'resume' ? f.crashAt(h.manager.coordinator.recovery, 'resumeSession', { before, nth }) : f.crashAt(h.store, at, { before, nth });
   void swap(h);
   const home = await copy;
   await h.close();
@@ -163,7 +163,7 @@ it('等工具时取消：回合照常跑完，排队消息用原账号发', asyn
   const h = await busy('TOOL 进行中');
   await until(() => h.manager['runners'].get(SID)?.phaseToolUseId);
   const result = swap(h, B, false);
-  await until(() => h.manager['activeAccountSwitches'].get(SID)?.stage === 'waiting' && h.manager['isDraining'](SID));
+  await until(() => h.manager['activeAccountSwitches'].get(SID)?.stage === 'waiting' && h.manager.coordinator.isDraining(SID));
   expect(h.manager.cancelSessionSwitch(SID)).toBe(true);
   expect(await result).toMatchObject({ ok: false, error: '已取消切换' });
   f.release();
@@ -195,7 +195,7 @@ it('有卡片没答复：换号后卡片还在，答复后用新账号继续', a
 
 it('重启前强行停下的回合：重启后续跑一次，排队消息跟在后面', async () => {
   const h = await busy();
-  await h.manager.drainSessions({ timeoutMs: 50 });
+  await h.manager.coordinator.drainSessions({ timeoutMs: 50 });
   await h.close();
   const home = f.crash();
   const next = f.boot(home);
@@ -205,8 +205,8 @@ it('重启前强行停下的回合：重启后续跑一次，排队消息跟在�
 
 it('放弃重启：强行停下的回合不续跑，排队消息照常发出', async () => {
   const h = await busy();
-  await h.manager.drainSessions({ timeoutMs: 50 });
-  h.manager.cancelDrainSessions();
+  await h.manager.coordinator.drainSessions({ timeoutMs: 50 });
+  h.manager.coordinator.cancelDrainSessions();
   await until(() => log().at(-1)!.includes('排队乙'));
   await idle(h);
   expect(log().join('').replace(/\s/g, '')).toBe('你好HOLD进行中排队甲排队乙');
