@@ -961,12 +961,13 @@ describe('交接等待安全点和子代理完成', () => {
   });
 
   it.each([
+    ['attention', 0, '等待主会话到达安全点'],
     ['running', 0, '等待主会话到达安全点'],
     ['waiting', 1, '等待 1 个子代理完成'],
   ] as const)('侧栏其他会话状态点为 %s 时由服务端校验，不继承当前会话进度', async (dot, wrapping, message) => {
     const flash = vi.fn();
     const selectSession = vi.fn();
-    const other = { ...session, id: 'other', dot };
+    const other = { ...session, id: 'other', dot, running: true };
     render({ ...base, flash, selectSession, findSession: id => id === other.id ? other : undefined,
       view: { ...view, handoff: { state: 'wrapping', remaining: 2 } } });
     act(() => latestApi!.rowAccountOf(other)!.onHandoff!(other));

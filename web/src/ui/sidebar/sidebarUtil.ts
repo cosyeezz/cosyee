@@ -39,7 +39,7 @@ type OriginItem = Pick<SessionSummary, 'id' | 'origin' | 'planFrom' | 'running'>
 type OriginOptions = { ignoreRunning?: boolean; exclude?: ReadonlySet<string> };
 
 export function sessionIsRunning(s: SessionSummary): boolean {
-  return s.running ?? (s.dot === 'running' || s.dot === 'waiting');
+  return !!s.running;
 }
 
 function originLookup<T extends OriginItem>(list: T[], { ignoreRunning, exclude }: OriginOptions) {
