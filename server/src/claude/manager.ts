@@ -2,6 +2,7 @@ import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import { EngineFault } from '../engine/contract.js';
 import type { MainBinding } from '../engine/host/localTypes.js';
 import type { HoldReason } from '../session/types.js';
+import type { CompactionRecord } from '../engine/consumers/compaction.js';
 import type { StartupRoute } from '../session/mailbox.js';
 import type { DualApplication } from '../engine/host/application.js';
 import type { V2MainEngine } from '../engine/host/mainEngine.js';
@@ -1239,6 +1240,7 @@ export class Manager {
   }
 
   private readonly startupRoutes = new Map<string, StartupRoute>();
+  private readonly pendingFlows = new Map<string, Set<'handoff' | 'switch'>>();
   private readonly startupPermits = new Map<string, () => boolean>();
 
   private gateOpening?: Promise<void>;
@@ -1268,6 +1270,7 @@ export class Manager {
     const report = mailbox.gateClosed ? await mailbox.startup(path.join(this.dots.stateDir, 'queues'), () => {
       routes.clear();
       permits.clear();
+      this.pendingFlows.clear();
       const planSession = (id: string) => {
         const row = store.get(id);
         const first = mailbox.opening(id);
@@ -1282,7 +1285,9 @@ export class Manager {
         const cwd = row?.cwd ?? first?.cwd;
         if (this.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
-        this.syncFlowHolds(id, false, { handoff: !!store.intents('handoff', id).length, switch: !!store.intents('switch', id).length });
+        const flows = (['handoff', 'switch'] as const).filter(kind => store.intents(kind, id).length);
+        if (flows.length) this.pendingFlows.set(id, new Set(flows));
+        this.syncFlowHolds(id, false);
         // 流程扣可能先于意图落库。已恢复的流程由 flowHolds 保护；普通压缩另有独立记录。
         const held = mailbox.holdReasons(id);
         const reconcile = held.filter(reason => reason === 'switch' || reason === 'handoff' ||
@@ -1334,6 +1339,8 @@ export class Manager {
     const routes = this.startupRoutes, permits = this.startupPermits;
     this.recoveryStarted = true;
     this.recoverOperations();
+    // 接管失败时保留意图与现有扣，下一次同步仍按实际流程判断。
+    this.pendingFlows.clear();
     this.recoverQuotaCompacts();
     for (const active of this.activeHandoffs.values()) active.wake?.();
     if (this.stops) this.startRetryPoller();
@@ -1572,16 +1579,22 @@ export class Manager {
   /** 会话级排空开始时（以及停下兜底），把还没开始的排队消息改为重启后再发 */
   private readonly flowSessions = new Set<string>();
 
-  private syncFlowHolds(id: string, wake = true, recovering?: { handoff: boolean; switch: boolean }): void {
+  private takeFlow(id: string, kind: 'handoff' | 'switch') {
+    const pending = this.pendingFlows.get(id);
+    if (pending?.delete(kind) && !pending.size) this.pendingFlows.delete(id);
+  }
+
+  private syncFlowHolds(id: string, wake = true): void {
     if (this.shuttingDown) return;
     const reasons = new Set<HoldReason>();
     const drain = this.drainingSessions.get(id);
     if (this.isHolding(id) || this.isDraining(id)) reasons.add('restart');
     const change = this.activeAccountSwitches.get(id);
-    if (drain === 'account' || (change && !change.committed) || recovering?.switch) reasons.add('switch');
+    const pending = this.pendingFlows.get(id);
+    if (drain === 'account' || (change && !change.committed) || pending?.has('switch')) reasons.add('switch');
     // 断电时已有的排空扣随恢复中的流程一起收尾，不能留给普通启动许可。
-    if ((recovering?.switch || recovering?.handoff) && this.dual.local.mailbox.holdReasons(id).includes('restart')) reasons.add('restart');
-    if (drain === 'handoff' || this.activeHandoffs.has(id) || recovering?.handoff) reasons.add('handoff');
+    if (pending && this.dual.local.mailbox.holdReasons(id).includes('restart')) reasons.add('restart');
+    if (drain === 'handoff' || this.activeHandoffs.has(id) || pending?.has('handoff')) reasons.add('handoff');
     if (this.isQuotaCompactActive(id)) {
       reasons.add('compact');
       reasons.add('restart');
@@ -4414,7 +4427,7 @@ export class Manager {
         this.foreground.end(id);
         this.quotaCompacts.get(id)?.settle?.(progress.phase === 'failed' ? progress.error ?? '压缩失败' : undefined);
         this.activeHandoffs.get(id)?.wake?.();
-        if (this.externalRecovery.has(id) || this.answeredPrompts.has(id)) this.releaseRecovery(id);
+        this.releaseRecovery(id);
       },
       compactAllowed: () => !this.shuttingDown && !this.activeHandoffs.has(id) && !this.activeAccountSwitches.has(id) &&
         !this.isQuotaCompactActive(id) && !this.isDraining(id) && !this.isHolding(id),
@@ -6850,7 +6863,10 @@ export class Manager {
       if (locked.size) this.activePurges.add(completed);
       return {
         remove: (id: string, cwd?: string) => {
-          if (locked.has(id) && this.purging.has(id)) this.dual.local.mailbox.forget(id);
+          if (locked.has(id) && this.purging.has(id)) {
+            this.pendingFlows.delete(id);
+            this.dual.local.mailbox.forget(id);
+          }
           // 冷会话也要保留位置到 forgetSession 清完纪要之后。
           if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
         },
@@ -6882,6 +6898,7 @@ export class Manager {
     this.foreground.end(id);
     const handoff = this.activeHandoffs.get(id);
     if (handoff) this.endHandoff(id, handoff);
+    this.pendingFlows.delete(id);
     this.flowSessions.delete(id);
     this.quotaRetryPaused.delete(id);
     this.drafts.delete(id);
@@ -7168,6 +7185,7 @@ export class Manager {
           this.sessionStore.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
         }
         this.finishSwitchIntent(id, accountId);
+        this.takeFlow(id, 'switch');
         this.syncFlowHolds(id);
       } catch (err) {
         console.warn('[engine-v2] 换号恢复失败，保留意图待下次启动重试', id, err);
@@ -7332,6 +7350,23 @@ export class Manager {
       this.deferResume(id, delayIndex++, async () => {
         if (!store.get(id) || store.hasAnyInflight(id)) await this.resumeSession(id, phase, 'restart', { cwd });
         this.releaseRecovery(id);
+      });
+    }
+    // 压缩记录落盘后、驱动开轮前断电：没有中断回合或纯重启许可负责加载会话。
+    for (const [id, route] of this.startupRoutes) {
+      if (route !== 'ready' || !mailbox.holdReasons(id).includes('compact') || this.pendingResume.has(id)) continue;
+      const record = store.readCompaction(id) as CompactionRecord | undefined;
+      if (!record || record.origin === 'quota' || this.isQuotaCompactActive(id)) continue;
+      this.deferResume(id, delayIndex++, async () => {
+        const row = store.get(id);
+        if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
+            this.runners.has(id) || !this.isDeliveryIdle(id) || this.stops?.get(id) || this.hasPendingPrompt(id) || row.requests?.length ||
+            store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || this.store?.state.deleted[id] ||
+            (store.readCompaction(id) as CompactionRecord | undefined)?.id !== record.id || this.stopUnavailableEngine(id)) return;
+        const config = this.sessionStore.configOf(id);
+        if (config && dirExists(row.cwd) && this.matchesMailbox(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
+          this.recoveryRunner(id, row.cwd, config).start();
+        }
       });
     }
     return delayIndex;
@@ -7720,6 +7755,7 @@ export class Manager {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
     this.shutdownEpoch++;
+    this.pendingFlows.clear();
     this.dual.stopDelivery();
     this.foreground.close();
     this.subagentAccountsStopped = true;
@@ -7934,6 +7970,7 @@ export class Manager {
         msgId: data.msgId, toId: data.toId, notifications: data.notifications,
       };
       this.activeHandoffs.set(id, active);
+      this.takeFlow(id, 'handoff');
       this.syncFlowHolds(id);
       if (step === 'done' || mail === 'done') this.handoffDelivery(id, data.msgId!, data.toId!);
       else if (mail !== 'pending') this.failHandoff(id, active, mail!.error);
@@ -7944,6 +7981,7 @@ export class Manager {
       this.dots.markUnread(id);
     }
     this.lostHandoffs.add(id);
+    this.takeFlow(id, 'handoff');
     this.syncFlowHolds(id, !store.hasAnyInflight(id));
     // 整理前断电时仍有原回合，须让续跑先占系统头，不能先放普通队列。
     if (!store.hasAnyInflight(id)) this.releaseRecovery(id);

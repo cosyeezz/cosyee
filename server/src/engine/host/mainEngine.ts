@@ -357,14 +357,13 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       // 恢复说明不是队列项；不能在核对旧回合前让普通泵抢走原批次。
       lane.clearHoldSync(sessionId, 'compact');
       await resume(target);
-      return true;
-    }
-    lane.finishCompact(sessionId);
+      // 压缩重试可能已经结清旧回合，续接头未获预留；仍用原批次许可复核后放行。
+    } else lane.finishCompact(sessionId);
     if (any && !parked && !suspended() && lane.holdReasons(sessionId).includes('restart')) {
       const permit = lane.recoveryPermit(sessionId, () => closing ? undefined : session);
       permit?.();
     }
-    return !parked && any;
+    return !!resume || (!parked && any);
   }
   async function deliver(s: EngineSession, record: CompactionRecord): Promise<boolean> {
     if (!contextText(record)) compaction.delivered(record.id);

@@ -470,6 +470,144 @@ it.each([
   expect(vm.startCount).toBe(0);
 });
 
+for (const reason of ['handoff', 'switch'] as const) {
+  it.each(['用户发送', '跨会话发送', '新排空结束'])(`${reason} 开闸未接管时%s，收尾前不放行`, async action => {
+    const { h, f, box } = await idleHost();
+    const third = '99999999-9999-4999-8999-999999999999';
+    box.applyHoldSync(SID, 'restart');
+    box.applyHoldSync(SID, reason);
+    await box.accept({ sessionId: SID, messageId: second, text: '旧队尾', mode: 'later', config: CONFIG });
+    if (reason === 'handoff') h.store.intent(SID, reason, 'sending', { cwd: h.cwd, msgId: key, toId: third });
+    else h.store.intent(SID, reason, 'preparing', { from: 'a', target: 'b' });
+    await h.state.idle();
+    const copy = f.crash();
+    await h.close();
+    f.clear();
+    const n = f.boot(copy, { manualMailbox: true });
+    const lane = n.dual.local.mailbox;
+    n.manager.setHandoffMail(() => 'pending');
+    await n.manager.openMailbox();
+    if (action === '用户发送') await n.manager['sendInternal'](SID, n.cwd, '新消息', CONFIG, { msgId: third });
+    else if (action === '跨会话发送') await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+    else {
+      n.manager.setHoldForRestart(true);
+      n.manager.setHoldForRestart(false);
+    }
+    await lane.whenIdle(SID);
+    expect(lane.holdReasons(SID)).toEqual([reason, 'restart']);
+    expect(f.received()).toEqual([]);
+    await n.mainMailbox.start();
+    expect(n.manager['pendingFlows'].has(SID)).toBe(false);
+    if (reason === 'handoff') {
+      await lane.whenIdle(SID);
+      expect(lane.holdReasons(SID)).toContain('handoff');
+      expect(f.received()).toEqual([]);
+      await n.manager['handoffDelivery'](SID, key, third);
+    }
+    const extra = action !== '新排空结束';
+    await until(() => f.received().length >= (extra ? 2 : 1), '接管结束未放行');
+    await lane.whenIdle(SID);
+    expect(lane.queue(SID)).toEqual([]);
+    expect(f.received()).toEqual(extra ? ['旧队尾', '新消息'] : ['旧队尾']);
+    expect(lane.holdReasons(SID)).toEqual([]);
+  });
+}
+
+it('换号恢复失败保留意图，不留下待接管标记阻挡后续同步', async () => {
+  const { h, f, box } = await idleHost();
+  box.applyHoldSync(SID, 'switch');
+  await box.accept({ sessionId: SID, messageId: second, text: '旧队尾', mode: 'later', config: CONFIG });
+  h.store.intent(SID, 'switch', 'preparing', { from: 'a', target: 'b' });
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  await n.manager.openMailbox();
+  vi.spyOn(n.sessionStore, 'bind').mockImplementationOnce(() => { throw new Error('模拟绑定失败'); });
+  await n.mainMailbox.start();
+  expect(n.store.intents('switch', SID)).toHaveLength(1);
+  expect(n.manager['pendingFlows'].size).toBe(0);
+  expect(n.dual.local.mailbox.holdReasons(SID)).toEqual(['switch']);
+  n.manager.setHoldForRestart(true);
+  n.manager.setHoldForRestart(false);
+  await untilTurn(n, 'idle', second, '后续同步仍被阻挡');
+  expect(f.received()).toEqual(['旧队尾']);
+});
+
+it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩'])('%s不由普通压缩恢复开轮', async blocked => {
+  const { h, f, box } = await idleHost();
+  box.applyHoldSync(SID, 'compact');
+  await box.accept({ sessionId: SID, messageId: second, text: '队尾', mode: 'later', config: CONFIG });
+  h.store.writeCompaction(SID, { id: key, stage: 'compact', origin: blocked === '额度压缩' ? 'quota' : 'manual',
+    attempt: 1, resume: false, startedAt: 1 });
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  if (blocked === '停止') n.stops.set(SID, { kind: 'fatal', reason: '已停止', attempts: 0, state: 'stopped', at: 1 });
+  if (blocked === '待回应') n.store.save({ ...n.store.get(SID)!, requests: [{ kind: 'question', requestId: 'q', at: 1, questions: [] }] });
+  if (blocked === '已删除') n.state.state.deleted[SID] = { cwd: n.cwd, title: 'test', deletedAt: 1 };
+  if (blocked === '引擎不可用') vi.spyOn(n.sessionStore, 'resolveExistingBinding').mockImplementation(() => { throw new Error('不可用'); });
+  await n.mainMailbox.start();
+  expect(n.manager['runners'].has(SID)).toBe(false);
+  expect(n.manager['pendingResume'].has(SID)).toBe(false);
+  expect(n.dual.local.mailbox.holdReasons(SID)).toContain('compact');
+  expect(f.received()).toEqual([]);
+});
+
+it.each(['未开轮', '未开轮无重启扣', '已开轮', '已开轮再排空'])('普通压缩%s断电，恢复完成后队尾只发一次', async phase => {
+  const { h, f, box } = await idleHost();
+  await h.state.idle();
+  const live = phase.startsWith('已');
+  const tail = () => box.accept({ sessionId: SID, messageId: second, text: '压缩队尾', mode: 'later', config: CONFIG });
+  let copy: string | undefined;
+  if (live) {
+    h.send('/compact');
+    await until(() => f.received().includes('/compact') && h.store.hasAnyInflight(SID));
+    h.manager.setHoldForRestart(true);
+    await tail();
+    copy = f.crash();
+  } else {
+    const write = h.store.writeCompaction.bind(h.store);
+    h.store.writeCompaction = (id, data) => {
+      write(id, data);
+      if (!copy && (data as { stage?: string } | null)?.stage === 'compact') {
+        if (phase === '未开轮') h.manager.setHoldForRestart(true);
+        void tail();
+        copy = f.crash();
+      }
+    };
+    h.send('/compact');
+    await until(() => copy);
+  }
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  const lane = n.dual.local.mailbox;
+  expect(n.store.hasAnyInflight(SID)).toBe(live);
+  expect(n.store.readCompaction(SID)).toMatchObject({ stage: 'compact' });
+  await n.manager.openMailbox();
+  expect(lane.holdReasons(SID)).toEqual(phase === '未开轮无重启扣' ? ['compact'] : ['compact', 'restart']);
+  await n.mainMailbox.start();
+  expect(n.manager['runners'].has(SID)).toBe(true);
+  await until(() => f.received().includes('/compact'));
+  expect(f.received()).toEqual(['/compact']);
+  if (phase === '已开轮再排空') n.manager.setHoldForRestart(true);
+  f.release();
+  if (phase === '已开轮再排空') {
+    await until(() => !n.store.hasAnyInflight(SID));
+    await lane.whenIdle(SID);
+    expect(lane.holdReasons(SID)).toContain('restart');
+    expect(f.received()).toEqual(['/compact']);
+    n.manager.setHoldForRestart(false);
+  }
+  await untilTurn(n, 'idle', second, '压缩完成未恢复队尾');
+  expect(lane.holdReasons(SID)).toEqual([]);
+  expect(f.received()).toEqual(['/compact', '压缩队尾']);
+});
+
 it.each(['handoff', 'switch'] as const)('断电后 %s 意图收尾同时解除重启扣', async reason => {
   const { h, f, box } = await idleHost();
   box.applyHoldSync(SID, 'restart');

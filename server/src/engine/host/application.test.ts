@@ -112,6 +112,10 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     expect(store.receipts.reserve(reserved, 'uncertain', [item])).toBeTruthy();
     for (const sid of [ids[3]!, compacting]) seedLegacyQueue(dir, sid, [{ ...msg, heldReason: 'compact' }]);
     store.writeCompaction(compacting, { id: 'manual', origin: 'manual', stage: 'compact', attempt: 1, resume: false, startedAt: 1 });
+    const start = vi.fn();
+    const runner = manager['recoveryRunner'].bind(manager);
+    vi.spyOn(manager as never, 'recoveryRunner').mockImplementation(((...args: Parameters<typeof runner>) =>
+      args[0] === compacting ? { start } : runner(...args)) as never);
     await Promise.all([manager.startRecovery(), manager.startRecovery()]);
     // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
     expect(resume).not.toHaveBeenCalled();
@@ -119,7 +123,8 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     expect(manager.hasPendingResume(ids[1]!)).toBe(true);
     expect(manager.hasPendingResume(reserved)).toBe(false);
     expect(manager.hasPendingResume(ids[3]!)).toBe(true);
-    expect(manager.hasPendingResume(compacting)).toBe(false);
+    // 压缩记录已落盘但没开轮：错峰打开会话接着压，暂扣留到压缩结束。
+    expect(manager.hasPendingResume(compacting)).toBe(true);
     expect(mailbox.holdReasons(compacting)).toEqual(['compact']);
     const scheduledRemote = manager.hasPendingResume(remote);
     expect(() => manager.forgetSession(ids[1]!)).toThrow(/未完成/);
@@ -129,6 +134,8 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     expect(await mailbox.cancel(ids[4]!, msg.id)).toMatchObject({ ok: true });
     await vi.advanceTimersByTimeAsync(6000);
     expect(scheduledRemote).toBe(false);
+    expect(start).toHaveBeenCalledOnce();
+    expect(mailbox.holdReasons(compacting)).toEqual(['compact']);
     expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id], [ids[3], msg.id]]);
     expect(store.receipts.hasPending(reserved)).toBe(true);
     expect(mailbox.queue(remote)).toMatchObject([{ id: msg.id, text: msg.text, held: 'restart' }]);
