@@ -61,6 +61,15 @@ describe('AccountSnapshotIndex', () => {
     const next = { ...initial, revision: 2 };
     index.apply(event(next, { keys: [], projectionFamilies: ['codex'] }), next);
     expect(index.activeId('codex')).toBe('host');
+    // 没有指定当前账号时，按候选次序选出的默认账号同样要跟着变。
+    families.codex!.installed = false;
+    const unset = { ...initial, active: { ...initial.active, codex: undefined } } as typeof initial;
+    const auto = new AccountSnapshotIndex(unset, { families: () => families });
+    expect(auto.activeId('codex')).toBe('vm');
+    families.codex!.installed = true;
+    const later = { ...unset, revision: 2 };
+    auto.apply(event(later, { keys: [], projectionFamilies: ['codex'] }), later);
+    expect(auto.activeId('codex')).toBe('host');
     // 没有虚拟机账号时，没装也维持原有选择。
     families.codex!.installed = false;
     expect(new AccountSnapshotIndex(state(records.slice(0, 1)), { families: () => families }).activeId('codex')).toBe('host');
