@@ -281,8 +281,13 @@ export class Handoff {
       return { ok: true };
     } catch {
       if (this.p.shuttingDown || this.active.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
-      const failed = record.state === 'prepared' || record.state === 'delivering' ? handoffs.advance(record, 'failed') : null;
-      const error = failed?.error ?? '交接确认未能保存，请重启后重试';
+      // 受理之后的异常不撤销投递；查不清时也保留原编号，下次先核对信箱。
+      let error = '交接确认未能保存，请重启后重试';
+      try {
+        if (record.state === 'prepared' || (record.state === 'delivering' && toId && msgId && mailbox.messageState(toId, msgId) === 'absent')) {
+          error = handoffs.advance(record, 'failed')?.error ?? error;
+        }
+      } catch { /* 保留上次落盘阶段 */ }
       this.failHandoff(id, active, error);
       return { ok: false, code: 409, error };
     }

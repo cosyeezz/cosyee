@@ -604,6 +604,28 @@ describe('交接安全点与委派等待', () => {
     await h.store.idle();
   });
 
+  it.each(['重试', '重启'])('目标已受理后抛错，%s只补确认并释放来源', async mode => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    const deliver = h.manager.deliverSessionMessage.bind(h.manager);
+    const delivery = vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async input => {
+      await deliver(input);
+      throw new Error('受理后异常');
+    });
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const saved = finishNote(h);
+    await vi.waitFor(() => expect(h.manager.handoffs.active.has(SID)).toBe(false));
+    expect(h.host.dual.local.mailbox.messageState(saved.targetS!, saved.messageId!)).not.toBe('absent');
+    if (mode === '重启') h.manager.handoffs.recoverSaved();
+    else expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(h.states().at(-1)).toMatchObject({ state: 'done', newSessionId: saved.targetS }));
+    expect(h.manager.coordinator.occupants(SID)).not.toContain('handoff');
+    expect(h.host.dual.local.handoffs.unfinished()).toEqual([]);
+    expect(delivery).toHaveBeenCalledOnce();
+    expect(h.started).toHaveLength(1);
+  });
+
   it('整理轮拒绝新建，已有会话照发；目标失败后改选复用说明与两个编号', async () => {
     const h = makeHarness();
     h.startSession(SID).finish();

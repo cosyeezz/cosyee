@@ -277,6 +277,28 @@ it.each([
   expect(log().filter(t => t === '排队甲')).toHaveLength(1);
 });
 
+it('新会话受理后抛错，断电重启只补确认', async () => {
+  const h = await hello();
+  await start(h);
+  await wrapping(h);
+  const send = h.manager.deliverSessionMessage.bind(h.manager);
+  vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async input => {
+    await send(input);
+    throw new Error('受理后异常');
+  });
+  f.release();
+  await until(() => !shown(h));
+  const saved = h.dual.local.handoffs.unfinished()[0]!;
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const next = f.boot(copy);
+  const delivery = vi.spyOn(next.manager, 'deliverSessionMessage');
+  next.recover();
+  await finished(next, saved.targetS!);
+  expect(delivery).not.toHaveBeenCalled();
+});
+
 it('投递失败已告知后重启不自动投递，新回合后重新整理', async () => {
   const h = await hello();
   await start(h);
