@@ -444,12 +444,12 @@ describe('RegistryOptions.onEvent', () => {
         await vi.waitFor(() => expect(session.state().turn).toBeTruthy());
         seen.length = 0;
         const { store } = session;
-        const original = store.transaction.bind(store);
-        // 第一笔是驱动调用前的投递预留，照常提交；只让其后的 steer.consumed 落库失败
-        const spy = vi.spyOn(store, 'transaction').mockImplementationOnce(original).mockImplementationOnce((work) => original(() => {
-          work();
+        // 受理、队列投影和预留均有事务；只让 steer.consumed 的回执确认落库失败。
+        const confirm = store.receipts.confirm.bind(store.receipts);
+        const spy = vi.spyOn(store.receipts, 'confirm').mockImplementationOnce((claim, acknowledge) => {
+          confirm(claim, acknowledge);
           throw new Error('写入失败');
-        }));
+        });
         let result: Awaited<ReturnType<typeof session.send>>;
         try {
           result = await session.send({
@@ -550,8 +550,10 @@ describe('RegistryOptions.onEvent', () => {
         const info = await session.info();
         const replayed = await eventsFromStart(session, info.lastSeq);
         expect(replayed.map((event) => event.kind)).toEqual([
-          'status', 'status', 'turn.start', 'message', 'message', 'usage', 'turn.end',
+          'queue', 'status', 'status', 'turn.start', 'queue', 'message', 'message', 'usage', 'turn.end',
         ]);
+        expect(replayed.filter(event => event.kind === 'queue').map(event => event.data.items.map(item => item.messageId)))
+          .toEqual([['m1'], []]);
         const history = await session.history({ turns: 'all' });
         expect(history.entries.map((entry) => (entry as { type?: string }).type)).toEqual(['user', 'assistant']);
         expect(history.turns?.[0]?.outcome).toBe('ok');

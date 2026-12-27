@@ -143,6 +143,7 @@ import type { CavemanLevel } from '../toolkit/caveman.js';
 
 interface QuotaCompactRuntime {
   snapshot: QuotaCompactSnapshot;
+  restored?: boolean;
   cancelled?: string;
   failure?: string;
   settle?: (error?: string) => void;
@@ -387,7 +388,7 @@ interface ActiveHandoff {
   writer?: V2MainEngine;
   writerMessageId?: string;
   writerEnded?: boolean;
-  finishing?: boolean;
+  finishing?: Promise<void>;
   /** 重启后接着等送达，整理回合已不在 */
   recovered?: boolean;
   sending?: boolean;
@@ -839,6 +840,7 @@ export class Manager {
   /** 正在压缩的会话，流程由引擎宿主推进 */
   private readonly compactFlows = this.compression.active;
   private readonly quotaCompacts = new Map<string, QuotaCompactRuntime>();
+  private readonly quotaRetryPaused = new Set<string>();
   /** 无 promptStore 时给新 runner 注入的一次性 pendingNote 队列 */
   private pendingInitNotes = new Map<string, string[]>();
   private readonly accounts?: SessionAccounts;
@@ -1124,6 +1126,11 @@ export class Manager {
       onDeliveryDeferred: (id, _key, error, cause) => {
         this.foreground.end(id);
         if (this.shuttingDown || !error) return;
+        const runner = this.runners.get(id);
+        if (runner && this.useAccount) {
+          try { this.checkRunnerAccount(id, runner); }
+          catch { error = ACCOUNT_UNAVAILABLE; }
+        }
         const setup = setupIssueOf(cause);
         if (!setup || !this.stopForSetup(id, error, setup)) this.emit(id, { t: 'error', message: error });
       },
@@ -1181,6 +1188,7 @@ export class Manager {
     if (opts.autoTitle) this.autoTitle?.start();
     if (this.stops) {
       this.unsubStops = this.stops.onChange((id, info) => {
+        if (!info && this.quotaRetryPaused.delete(id)) this.syncFlowHolds(id);
         this.emit(id, { t: 'stop', sessionId: id, info });
         // 出错 / 等重试的状态点：侧栏标题前标记，查看不清除，记录清除后才消失
         if (this.dots.setStop?.(id, info)) {
@@ -1199,7 +1207,9 @@ export class Manager {
     try {
       const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dual.record(id)?.cwd ?? this.dual.local.mailbox.opening(id)?.cwd;
       if (!cwd || cwd !== target.cwd || this.knownBinding(id, cwd).engine !== target.engine) return false;
-      this.requireSessionBinding(id);
+      const runner = this.runners.get(id);
+      if (runner) this.checkRunnerAccount(id, runner);
+      else this.requireSessionBinding(id);
       return this.deliveryAccount(id, target.engine) === target.accountId;
     } catch { return false; }
   }
@@ -1256,8 +1266,7 @@ export class Manager {
         const cwd = row?.cwd ?? first?.cwd;
         if (this.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
-        if (this.isQuotaCompactActive(id)) mailbox.applyHoldSync(id, 'compact');
-        if (this.activeHandoffs.has(id) || store.intents('handoff', id).length) mailbox.applyHoldSync(id, 'handoff');
+        this.syncFlowHolds(id, false, { handoff: !!store.intents('handoff', id).length, switch: !!store.intents('switch', id).length });
         const reasons = mailbox.holdReasons(id);
         const dot = this.dots.getInflight(id);
         const recovering = store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
@@ -1538,15 +1547,20 @@ export class Manager {
   /** 会话级排空开始时（以及停下兜底），把还没开始的排队消息改为重启后再发 */
   private readonly flowSessions = new Set<string>();
 
-  private syncFlowHolds(id: string, wake = true): void {
+  private syncFlowHolds(id: string, wake = true, recovering?: { handoff: boolean; switch: boolean }): void {
     if (this.shuttingDown) return;
     const reasons = new Set<HoldReason>();
     const drain = this.drainingSessions.get(id);
     if (this.isHolding(id) || this.isDraining(id)) reasons.add('restart');
     const change = this.activeAccountSwitches.get(id);
-    if (drain === 'account' || (change && !change.committed)) reasons.add('switch');
-    if (drain === 'handoff' || this.activeHandoffs.has(id)) reasons.add('handoff');
-    if (this.isQuotaCompactActive(id)) reasons.add('compact');
+    if (drain === 'account' || (change && !change.committed) || recovering?.switch) reasons.add('switch');
+    if (recovering?.switch && this.dual.local.mailbox.holdReasons(id).includes('restart')) reasons.add('restart');
+    if (drain === 'handoff' || this.activeHandoffs.has(id) || recovering?.handoff) reasons.add('handoff');
+    if (this.isQuotaCompactActive(id)) {
+      reasons.add('compact');
+      reasons.add('restart');
+    }
+    if (this.quotaRetryPaused.has(id)) reasons.add('restart');
     if (reasons.size) this.flowSessions.add(id);
     else if (!this.flowSessions.delete(id)) return;
     this.dual.local.mailbox.setFlowHolds(id, reasons, wake);
@@ -1794,9 +1808,9 @@ export class Manager {
   /** 放行排空期间暂存的 held(restart) 消息与被压住的待送达委派通知（传 id 时仅放行该会话） */
   releaseHeldRestartQueues(id?: string): void {
     const box = this.dual.opened?.mailbox;
-    for (const sid of id !== undefined ? [id] : new Set([...this.runners.keys(), ...(box?.pendingSessions() ?? [])])) {
+    for (const sid of id !== undefined ? [id] : new Set([...this.runners.keys(), ...this.flowSessions, ...(box?.pendingSessions() ?? [])])) {
       if (this.isHolding(sid) || this.isDraining(sid)) continue;
-      box?.releaseSync(sid, 'restart');
+      this.syncFlowHolds(sid);
       if (box) this.releaseRecovery(sid);
     }
     const delegateSids = id !== undefined ? (this.delegateJobs.has(id) ? [id] : []) : [...this.delegateJobs.keys()];
@@ -2763,7 +2777,7 @@ export class Manager {
         if (p.handoff) this.sessionStore.setOrigin('handoff', p.toId, from);
         else this.sessionStore.setOrigin('send', p.toId, from);
         this.inheritStageSession(from, p.toId, cwd!, true);
-        if (p.handoff) this.handoffDelivery(from, p.msgId, p.toId);
+        if (p.handoff) await this.handoffDelivery(from, p.msgId, p.toId);
       }
       try {
         this.onSessionCreated?.(p.toId, cwd!);
@@ -3203,7 +3217,7 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; auto?: boolean; preserveBinding?: boolean; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; resume?: boolean; auto?: boolean; preserveBinding?: boolean; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
   ) {
     this.checkNotPurging(id);
     if (this.shuttingDown) throw new Error('服务正在关闭');
@@ -3234,7 +3248,8 @@ export class Manager {
     }
     const accountId = this.deliveryAccount(id, engine);
     if (!accountId) throw new Error(ACCOUNT_UNAVAILABLE);
-    if (!quota) config = this.alignedForSend(id, config);
+    if (quota) config = this.quotaCompacts.get(id)?.snapshot.originalConfig ?? this.stops?.get(id)?.quotaCompact?.originalConfig ?? config;
+    else config = this.alignedForSend(id, config);
     const isNew = mailbox.opening(id)?.isNew ?? (!!opts.isNew || this.drafts.has(id));
     const existing = this.runners.get(id);
     if (existing?.status === 'idle' && (existing.engine !== engine || existing.accountId !== accountId ||
@@ -3262,13 +3277,13 @@ export class Manager {
         active.writerMessageId = messageId;
         this.saveHandoff(id, active, 'writing');
       }
-      runner.send(compact ? text.trim() : text, config, messageId, opts.mode, compact ? 'compact-request' : opts.origin, opts.source);
+      await runner.send(compact ? text.trim() : text, config, messageId, opts.mode, compact ? 'compact-request' : opts.origin, opts.source);
       return;
     }
     this.syncFlowHolds(id);
     const accepted = await mailbox.accept({ sessionId: id, messageId, text, mode: opts.mode ?? 'next',
       opening: { engine, accountId, cwd, machine: 'local', isNew }, config, origin: opts.origin, source: opts.source,
-      ...(opts.auto && { auto: true }), ...(opts.external && { external: true }) });
+      ...(opts.auto && { auto: true }), ...(opts.external && { external: true }) }, opts.resume ? 'resume' : 'message');
     if (accepted.duplicate) {
       if (opts.external) this.resumeExternal(id);
       return accepted;
@@ -3289,7 +3304,7 @@ export class Manager {
       if (own && !this.unstarted.has(id)) this.unstarted.set(id, new Set());
       this.drafts.delete(id);
       this.revertedDrafts.delete(id);
-      this.profiles.bind(id, this.runners.get(id)?.profileId ?? this.profiles.current().id);
+      this.profiles.bind(id, this.runners.get(id)?.profileId ?? this.profiles.resolve(id, true));
     }
     if (own) this.unstarted.get(id)?.add(messageId);
     else this.unstarted.delete(id);
@@ -4748,7 +4763,7 @@ export class Manager {
           if (!cur || cur === runner) this.onRunnerStopped(id, ev, runner);
         },
         onTurnOk: () => {
-          if (this.isQuotaCompactActive(id)) return;
+          if (this.isQuotaCompactActive(id) && !this.quotaCompacts.get(id)?.restored) return;
           this.stops?.clear(id);
           this.noteQuotaTurnOk(id, runner.accountId, runner);
         },
@@ -6841,6 +6856,7 @@ export class Manager {
     const handoff = this.activeHandoffs.get(id);
     if (handoff) this.endHandoff(id, handoff);
     this.flowSessions.delete(id);
+    this.quotaRetryPaused.delete(id);
     this.drafts.delete(id);
     this.unstarted.delete(id);
     this.revertedDrafts.delete(id);
@@ -7047,10 +7063,13 @@ export class Manager {
           text += `\n\n上一轮的用户消息没有写入历史，原文如下：\n${original}`;
         }
         const runner = this.recoveryRunner(id, cwd, config);
-        await runner.resumeInterrupted(turnId, text, () => this.canRecover(id, runner));
+        // 换号与遗留队列先单独续接；普通中断的未送达插话仍并入原轮。
+        const separate = reason === 'account' || dual.local.mailbox.holdReasons(id)
+          .some(r => r === 'imported' || r === 'compact' || r === 'restart');
+        await runner.resumeInterrupted(turnId, text, () => this.canRecover(id, runner), separate);
         if (!this.canRecover(id, runner)) return;
       } else {
-        await this.sendInternal(id, cwd, text, config, { source: 'system' });
+        await this.sendInternal(id, cwd, text, config, { source: 'system', resume: true });
       }
     } catch {
       this.fallbackResumeInterrupted(id, reason);
@@ -7122,11 +7141,7 @@ export class Manager {
           this.sessionStore.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
         }
         this.finishSwitchIntent(id, accountId);
-        const box = this.dual.local.mailbox;
-        if (box.holdReasons(id).includes('switch')) {
-          box.clearHoldSync(id, 'switch');
-          if (!this.isHolding(id) && !this.isDraining(id)) box.releaseSync(id, 'restart');
-        }
+        this.syncFlowHolds(id);
       } catch (err) {
         console.warn('[engine-v2] 换号恢复失败，保留意图待下次启动重试', id, err);
         this.dots.markUnread(id);
@@ -7344,7 +7359,7 @@ export class Manager {
   /** Runner 报告本轮因错误停止或进程异常退出：按规则记录并安排自动重试 */
   private onRunnerStopped(id: string, ev: RunnerStopInfo, runner = this.runners.get(id)): void {
     const quota = this.quotaCompacts.get(id);
-    if (quota) {
+    if (quota && !quota.restored) {
       if (quota.snapshot.phase === 'compacting') {
         quota.failure = ev.reason.trim() || '压缩失败';
         quota.settle?.(quota.failure);
@@ -7441,7 +7456,7 @@ export class Manager {
     const r = this.runners.get(id);
     if (r) {
       if (!r.alive || r.status !== 'idle') return false;
-      if (!restored && r.queueItems().length > 0) return false;
+      if (!restored && !this.quotaRetryPaused.has(id) && r.queueItems().length > 0) return false;
       if (r.promptItems().length > 0) return false;
     }
     const jobs = this.peekJobs(id);
@@ -7610,6 +7625,7 @@ export class Manager {
       const runner = this.recoveryRunner(id, cwd, aligned);
       retryRunner = runner;
       const ready = () => {
+        this.checkRunnerAccount(id, runner);
         const bound = this.sessionAccount(id);
         return bound?.id === account?.id && bound?.dir === account?.dir && runner.cwd === cwd &&
           runner.accountId === (account?.id ?? DEFAULT_ID) && this.cwdOf.get(id) === cwd && this.runners.get(id) === runner &&
@@ -7621,6 +7637,9 @@ export class Manager {
       if (!this.stops.isCurrent(id, expected)) return { ok: false, error: '停止记录已变更' };
       written = this.stops.writeSnapshot(id, retrying);
       if (!ready() || !await runner.retryHead(retryPromptText(latest.kind), aligned, ready)) throw new Error('会话状态已变更，重试未发送');
+      const stopped = this.stops.get(id);
+      if (stopped && !this.stops.isCurrent(id, written)) return { ok: false, error: stopped.reason };
+      if (this.quotaRetryPaused.delete(id)) this.syncFlowHolds(id);
       return { ok: true };
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
@@ -7837,21 +7856,15 @@ export class Manager {
   private endHandoff(id: string, active: ActiveHandoff, info?: HandoffProgress): void {
     if (this.activeHandoffs.get(id) !== active) return;
     // 信箱重放可能早于启动计划。确认落盘前保留 active，避免计划把即将结束的交接重新扣住。
-    if (info?.state === 'done' && !active.finishing) {
-      active.finishing = true;
-      void active.jobs.flushPersist().then(() => {
-        if (!this.shuttingDown) this.endHandoff(id, active, info);
-      }).catch(() => {
-        if (this.activeHandoffs.get(id) !== active) return;
-        active.finishing = false;
-        this.emit(id, { t: 'error', message: '交接确认未能保存，请重启后重试' });
-      });
-      return;
-    }
+    if (info?.state === 'done' && active.finishing) return;
     this.activeHandoffs.delete(id);
     this.releaseHandoffPause(id, active);
     active.jobs.endWrapUp();
-    if (!this.shuttingDown) this.dual.local.store.finishIntent(id, 'handoff');
+    if (!this.shuttingDown) {
+      this.dual.local.store.finishIntent(id, 'handoff');
+      // 先撤运行器的整理占位，再由流程并集决定是否放行队首。
+      this.runners.get(id)?.clearHeldForRestart('handoff');
+    }
     this.syncFlowHolds(id);
     active.wake?.();
     if (!info) return; // 会话已删除或服务正在关闭
@@ -7859,7 +7872,6 @@ export class Manager {
     active.info = info;
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id)) return;
     // 交接期间的消息仍在原队列。失败时委派结果也仍处于 pending，沿原有路径补投。
-    this.dual.local.mailbox.releaseSync(id, 'handoff');
     this.releaseRecovery(id);
     void this.flushPending(id, { allowSpawn: true });
   }
@@ -7905,7 +7917,7 @@ export class Manager {
       this.dots.markUnread(id);
     }
     this.lostHandoffs.add(id);
-    this.dual.local.mailbox.releaseSync(id, 'handoff');
+    this.syncFlowHolds(id, !store.hasAnyInflight(id));
     // 整理前断电时仍有原回合，须让续跑先占系统头，不能先放普通队列。
     if (!store.hasAnyInflight(id)) this.releaseRecovery(id);
   }
@@ -7949,18 +7961,27 @@ export class Manager {
     // 信箱可能还在投递。只有实际新建成功才确认委派结果并发送 done。
   }
 
-  private handoffDelivery(id: string, msgId: string, newSessionId: string, error?: string): void {
+  private handoffDelivery(id: string, msgId: string, newSessionId: string, error?: string): Promise<void> | void {
     this.recoverHandoff(id);
     const active = this.activeHandoffs.get(id);
-    if (!(active?.writer || active?.recovered) || active.finishing || active.pending || (active.msgId && active.msgId !== msgId)) return;
+    if (!(active?.writer || active?.recovered) || active.pending || (active.msgId && active.msgId !== msgId)) return;
+    if (active.info.state === 'done') return active.finishing;
     if (error) return this.failHandoff(id, active, error);
     active.msgId = msgId;
     active.toId = newSessionId;
     this.saveHandoff(id, active, 'done');
     active.jobs.ackNotification(active.notifications ?? [], newSessionId);
+    // 确认落盘和整理轮结束都完成后，才能放行原会话。
+    active.finishing = active.jobs.flushPersist().then(() => {
+      if (this.shuttingDown || this.activeHandoffs.get(id) !== active) return;
+      active.finishing = undefined;
+      if (active.writerEnded) this.endHandoff(id, active, active.info);
+    }).catch(() => {
+      if (this.activeHandoffs.get(id) !== active) return;
+      this.emit(id, { t: 'error', message: '交接确认未能保存，请重启后重试' });
+    });
     this.updateHandoff(id, active, { state: 'done', newSessionId });
-    // 整理轮若还在执行，继续防止同轮第二次新建。
-    if (active.writerEnded) this.endHandoff(id, active, active.info);
+    return active.finishing;
   }
 
   /** 本机信箱投递时目标已失效，重复分发同一个目标无法恢复。临时故障仍由信箱重试。 */
@@ -8005,7 +8026,7 @@ export class Manager {
 
   /** 已经排队的消息留在原会话，可撤回，不能在整理前抢开下一轮。 */
   private holdHandoffQueue(id: string, active: ActiveHandoff): void {
-    if (this.activeHandoffs.get(id) === active) this.dual.local.mailbox.applyHoldSync(id, 'handoff');
+    if (this.activeHandoffs.get(id) === active) this.syncFlowHolds(id);
   }
 
   private releaseHandoffPause(id: string, active: ActiveHandoff): void {
@@ -8467,7 +8488,9 @@ export class Manager {
       const saved = this.stops!.writeSnapshot(id, restored);
       if (error) return { ok: false, error };
       if (this.activeHandoffs.has(id)) return { ok: true };
+      runtime.restored = true;
       const result = await this.executeRetry(id, saved, runtime);
+      if (!result.ok && this.stops!.get(id)) this.quotaRetryPaused.add(id);
       if (!result.ok && this.stops!.isCurrent(id, saved)) {
         this.stops!.set(id, { ...restored, error: result.error || '续跑失败', at: this.now() });
       }
@@ -9012,8 +9035,7 @@ export class Manager {
         // 仍以 entry 串行化换号，但中断续跑预留前必须解除本次 switch。
         entry.committed = true;
         this.syncFlowHolds(id, false);
-        const phase: ResumePhase = hasPrompt ? 'waiting-user'
-          : runtimeMoved && !dual.local.store.inflightTurnId(id) ? 'deliver-only' : resumePhaseOf(outcome, prevPhase);
+        const phase: ResumePhase = hasPrompt ? 'waiting-user' : resumePhaseOf(outcome, prevPhase);
         if (!quota) await this.resumeSession(id, phase, 'account', cwd ? { cwd } : undefined);
         checkUse();
         if (!quota && phase === 'deliver-only') dual.local.mailbox.wakeHead(id);

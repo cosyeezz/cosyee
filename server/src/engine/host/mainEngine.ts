@@ -77,7 +77,7 @@ export interface V2MainEngine extends MainEngine {
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;
   resumeQueue(allowed: () => boolean): Promise<void>;
-  resumeInterrupted(turnId: string, text: string, allowed: () => boolean): Promise<void>;
+  resumeInterrupted(turnId: string, text: string, allowed: () => boolean, separateTail?: boolean): Promise<void>;
   /** 换号或重启前强行停下，回合留着以后续跑 */
   suspendTurn(): void;
   /** 不换号、不重启了，停下的回合不再续跑 */
@@ -991,6 +991,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     shutdown, kill: shutdown, killSync: shutdown, whenClosed: () => closed.promise,
     send(...args) {
       if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
+      // 整理指令必须等系统头预留完成，调用方才能结束交接准备阶段。
+      if (headId && args[2] === headId) return submit(...args);
       void submit(...args).catch(() => {});
     },
     inject: (text, cfg, messageId) => submit(text, cfg, messageId, 'next', undefined, 'system'),
@@ -1035,11 +1037,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!closing && status === 'starting') change('idle');
       return ok;
     }, true),
-    resumeInterrupted(turnId, text, allowed) {
+    resumeInterrupted(turnId, text, allowed, separateTail) {
       const ready = guard(allowed);
       return run('恢复回合', async s => {
         const target = local(s);
-        const resume = (current: Session) => current.resumeInterrupted(turnId, text, ready);
+        const resume = (current: Session) => current.resumeInterrupted(turnId, text, ready, separateTail);
         if (compaction.active) { afterCompact = resume; return; }
         await resume(target);
       });
@@ -1166,10 +1168,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (previous && !enabled && !holding && (compaction.active || compaction.injecting)) compaction.recover();
       if (stopping) void main.holdForHandoff().then(stopAtBoundary, error => report('交接', error));
     },
-    clearHeldForRestart() {
+    clearHeldForRestart(scope) {
       const handoff = parked;
       parked = false;
       headId = undefined;
+      if (scope === 'handoff') return;
       void run('恢复排队', async s => {
         if (!(s instanceof Session)) return;
         if (handoff && !(draining && drainReason === 'handoff')) s.registry.mailbox.releaseSync(sessionId, 'handoff');

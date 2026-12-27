@@ -1,7 +1,7 @@
-- 换号绑定 → session-switch.md
+- 换号绑定、账号代次与中断续接 → session-switch.md
 - 引擎/强度/Pi 管理模型与强刷门禁 → engine.md
-- 额度压缩 → quota.md
-- 交接/纪要复制与回退/安全点/到点 → handoff.md
+- 额度压缩、切回与续跑失败暂扣 → quota.md
+- 交接/纪要复制与回退/安全点/到点/整理与确认落盘 → handoff.md
 - MCP → mcp-sync.md
 - 授权、kiro.rs 手动安装和启停 → account-menu.md
 - 看板/并发 → quota-panel.md

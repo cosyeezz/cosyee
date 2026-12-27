@@ -16,6 +16,7 @@ export type DeliveryOrigin = { kind: 'interrupted'; turnId: string } | { kind: '
 
 type ReservationOptions = { origin?: DeliveryOrigin; steerOwner?: string; steerTurnId?: string; binding?: string;
   checkQueue?: () => boolean;
+  separateTail?: readonly EngineQueueItem[];
   bindingConsent?: EngineQueueItem;
   recoveryHead?: EngineQueueItem };
 
@@ -266,8 +267,10 @@ export class DeliveryReceipts {
         if (origin) this.checkOrigin(sessionId, origin);
         if (origin?.kind === 'interrupted') {
           // 单项 INSERT 已核对原文，但不能发现另一连接在准备期间追加或重排了队尾。
+          const tail = options.separateTail;
           const rows = this.sql(`SELECT id ${deliveryRows}`).all(sessionId);
-          if (rows.length !== ids.length - 1 || rows.some((row, i) => row.id !== ids[i + 1])) throw stale;
+          if (tail ? ids.length !== 1 || rows.length !== tail.length || rows.some((row, i) => row.id !== tail[i].messageId)
+            : rows.length !== ids.length - 1 || rows.some((row, i) => row.id !== ids[i + 1])) throw stale;
         }
         // 写锁内也要拦住另一连接的直发，不能绕过未决队首另领后项。
         changed(this.sql(`INSERT INTO delivery_attempts(s,attempt) SELECT ?,?

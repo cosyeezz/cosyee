@@ -229,10 +229,12 @@ export class FakeMain implements V2MainEngine {
     if (this.drainReason === 'handoff') void this.holdForHandoff();
   }
   /** 放行暂扣的消息 */
-  clearHeldForRestart() {
-    if (this.parked && this.drainReason !== 'handoff') this.mailbox.releaseSync(this.sessionId, 'handoff');
+  clearHeldForRestart(scope?: 'handoff') {
+    const parked = this.parked;
     this.parked = false;
     this.handoffHead = undefined;
+    if (scope === 'handoff') return;
+    if (parked && this.drainReason !== 'handoff') this.mailbox.releaseSync(this.sessionId, 'handoff');
     if (!this.holdingForRestart && !this.draining) this.mailbox.releaseSync(this.sessionId, 'restart');
     this.wake();
   }

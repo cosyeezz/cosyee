@@ -53,6 +53,7 @@ export abstract class DeliveryLane {
   abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract clearHoldSync(id: string, reason: 'compact'): void;
   abstract finishCompact(id: string): void;
+  protected abstract releaseResumeTail(id: string): boolean;
   abstract carryRecovery(id: string): () => void;
   abstract recoveryPermit(id: string, instance: () => unknown): (() => boolean) | undefined;
   abstract detach(id: string): void;
@@ -89,7 +90,7 @@ export abstract class DeliveryLane {
 
   /** 只接受本机控制流程的显式授权。来源字段本身不代表授权。 */
   async deliverSystemHead<T, R>(sessionId: string, item: EngineQueueItem, options: {
-    origin: DeliveryOrigin; ready: (prepared?: T) => boolean;
+    origin: DeliveryOrigin; ready: (prepared?: T) => boolean; separateTail?: boolean;
     prepare: () => Promise<T | undefined>;
     deliverReserved: (prepared: T, claim: DeliveryClaim, batch: EngineQueueItem[]) => Promise<R>;
     binding: string;
@@ -105,14 +106,16 @@ export abstract class DeliveryLane {
     try {
       if (!options.ready() || !available() || this.store.receipts.hasPending(sessionId)) return;
       // 只授权准备开始时的完整批次；预留写锁内再核对顺序及原文。
-      const batch = options.origin.kind === 'interrupted' ? this.store.deliveryPrefix(sessionId, -1) : [];
+      const tail = options.origin.kind === 'interrupted' ? this.store.deliveryPrefix(sessionId, -1) : [];
+      const separate = options.origin.kind === 'interrupted' && options.separateTail;
+      const batch = separate ? [] : tail;
       const prepared = await options.prepare();
       if (this.systemHeads.get(sessionId) !== token || prepared === undefined || !available() || !options.ready(prepared) || !available()
           || this.systemHeads.get(sessionId) !== token) return;
       claim = this.store.receipts.reserve(sessionId, randomUUID(), [item, ...batch], 'prompt', {
-        origin: options.origin, binding: options.binding,
-        checkQueue: () => options.origin.kind !== 'interrupted'
-          || !this.holdReasons(sessionId).some(r => r !== 'compact' && r !== 'restart'),
+        origin: options.origin, binding: options.binding, separateTail: separate ? tail : undefined,
+        checkQueue: () => options.origin.kind !== 'interrupted' || (separate ? this.releaseResumeTail(sessionId)
+          : !this.holdReasons(sessionId).some(r => r !== 'compact' && r !== 'restart')),
       });
       if (!claim) return;
       this.activeDeliveries.add(claim.attempt);

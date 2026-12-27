@@ -411,10 +411,10 @@ it('rejects a purge while switching, then closes the idle owner before forgettin
 });
 
 it('does not lose a failed prior owner when a replacement is closed before opening', async () => {
-  const { dual, manager } = fixture();
-  const dispose = vi.fn(async () => {});
-  const detach = vi.fn(), wake = vi.fn();
-  dual['runtime'] = { dispose, mailbox: { detach, wakeHead: wake } } as never;
+  const { dual, manager } = fixture(false, true);
+  const dispose = vi.spyOn(dual.local, 'dispose');
+  const detach = vi.spyOn(dual.local.mailbox, 'detach');
+  const wake = vi.spyOn(dual.local.mailbox, 'wakeHead');
   const error = new Error('old owner not closed');
   const prior = { shutdown: vi.fn(), whenClosed: () => Promise.reject(error), alive: false, exited: false };
   dual['owners'].set(id, prior as never);
@@ -433,9 +433,8 @@ it('does not lose a failed prior owner when a replacement is closed before openi
 });
 
 it('waits for the other owner, runs cleanup once and preserves a close error', async () => {
-  const { dual, manager } = fixture();
-  const dispose = vi.fn(async () => {});
-  dual['runtime'] = { dispose } as never;
+  const { dual, manager } = fixture(false, true);
+  const dispose = vi.spyOn(dual.local, 'dispose');
   let finish!: () => void;
   const waiting = new Promise<void>(done => { finish = done; });
   const failure = new Error('unconfirmed close');

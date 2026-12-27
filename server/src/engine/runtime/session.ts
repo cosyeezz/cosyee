@@ -2084,7 +2084,7 @@ export class Session implements EngineSession {
   }
 
   /** 本机启动恢复专用。和用户发送串行，拉起驱动后再核对旧回合、请求与宿主状态。 */
-  resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {
+  resumeInterrupted(turnId: string, text: string, allowed: () => boolean, separateTail = false) {
     const ready = this.recoveryGuard(allowed, turnId);
     return this.serial(async () => {
       const item: EngineQueueItem = { messageId: randomUUID(), source: 'system', mode: 'queue', at: Date.now(),
@@ -2092,7 +2092,7 @@ export class Session implements EngineSession {
       const origin: DeliveryOrigin = { kind: 'interrupted', turnId };
       try {
         await this.registry.mailbox.deliverSystemHead<DriverSession, SendResult>(this.sessionId, item, {
-          binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]), origin,
+          binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]), origin, separateTail,
           ready: live => {
             const allowed = ready(live);
             if (live && this.recoveryCheck && !this.verifyRecovery(this.recoveryCheck)) return false;

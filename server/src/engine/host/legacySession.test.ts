@@ -1,4 +1,4 @@
-import { testSessionStore } from '../testing/testDual.js';
+import { testDual, testSessionStore } from '../testing/testDual.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,6 @@ import { Sessions } from '../../sessions.js';
 import { SessionStore, CORRUPT_BINDING_ERROR, UNREADABLE_BINDING_ERROR } from '../../session/store.js';
 import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
-import { DualApplication } from './application.js';
 import type { BackendResult, BackendRunOptions } from '../../delegate/backend.js';
 import { SqliteSchedulerPersist } from '../../scheduler/db.js';
 import { Scheduler } from '../../scheduler/engine.js';
@@ -184,17 +183,17 @@ it('Claude：真实 Manager 归还定时占用后，运行器退出前账号仍�
   db.write([{ op: 'add', family: key.family, account }]);
   const count = () => accountUseCount(db, key, 'operation');
   const dots = new DotState(new StateStore(join(dir, `${sessionId}.json`)));
-  const dual = new DualApplication(() => { throw new Error('不应启动 CLI'); });
-  const { store } = setup();
+  const dual = testDual();
   // 只截住运行器打开底层会话的边界，投递、运行器和两份租约均走真实实现。
   let stop!: () => void;
   const open = vi.fn(() => new Promise<never>((_, reject) => { stop = () => reject(new Error('测试结束')); }));
-  vi.spyOn(dual, 'local', 'get').mockReturnValue({ store, open } as unknown as DualApplication['local']);
   const manager = new Manager({ sessionStore: testSessionStore(), dual, dots, sessions: new Sessions(dots), deferRecover: true, retryPollMs: 0,
     accounts: { resolve: () => account, prepare: vi.fn(), boundAccount: () => key.id },
     useAccount: k => acquireAccountUse(db, k) });
   manager['cwdOf'].set(sessionId, dir);
   try {
+    vi.spyOn(dual.local, 'open').mockImplementation(open);
+    await manager.startRecovery();
     expect(count()).toBe(0);
     const sent = await manager.deliverScheduledTurn({ sessionId, runId: randomUUID(), accountId: key.id,
       text: '检查', signal: new AbortController().signal });
@@ -373,9 +372,8 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
     hasClaudeTranscript: () => false,
   });
   const dots = new DotState(state);
-  const dual = new DualApplication(() => { throw new Error('不应启动 CLI'); });
-  const { store } = setup();
-  vi.spyOn(dual, 'local', 'get').mockReturnValue({ store } as unknown as DualApplication['local']);
+  const dual = testDual();
+  const dual2 = testDual();
   const manager = new Manager({
     sessionStore,
     dual,
@@ -386,6 +384,7 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
     accounts: { resolve: () => ({ id: 'acc', dir }), prepare: vi.fn(), boundAccount: () => 'acc' },
   });
   manager['cwdOf'].set(sessionId, dir);
+  const { store } = dual.local;
   const port = createLegacySessionPort({
     store,
     manager,
@@ -422,7 +421,7 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
     });
     const manager2 = new Manager({
       sessionStore: sessionStore2,
-      dual,
+      dual: dual2,
       dots,
       sessions: new Sessions(dots),
       deferRecover: true,
@@ -430,7 +429,7 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
       accounts: { resolve: () => ({ id: 'acc', dir }), prepare: vi.fn(), boundAccount: () => 'acc' },
     });
     manager2['cwdOf'].set(sessionId, dir);
-    const port2 = createLegacySessionPort({ store, manager: manager2, backendFor: () => null, peek: () => undefined });
+    const port2 = createLegacySessionPort({ store: dual2.local.store, manager: manager2, backendFor: () => null, peek: () => undefined });
     const runAgent2 = createLegacyAgent(port2, { toolkitCommand: 'cosyee-toolkit' });
     const res2 = await runAgent2(
       { kind: 'agent', prompt: '检查', cwd: dir, backend: 'claude', session: 'reuse', sessionId },
@@ -454,6 +453,7 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
   } finally {
     await manager.shutdown();
     await dual.dispose();
+    await dual2.dispose();
     state.closeAccounts();
   }
 });

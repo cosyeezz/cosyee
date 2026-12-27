@@ -180,6 +180,20 @@ it.each(MAIN_ENGINE_IDS)('%s 不回注其他会话的结果', async engine => {
   expect(h.main.compactContext() ?? '').not.toContain(id);
 });
 
+it('主会话有运行库中断回合和旧队列时，单独预留续接头并按序放行旧消息', async () => {
+  const h = await open();
+  const { store } = h.f.registry;
+  store.start(h.sessionId, { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
+  for (const messageId of ['imported', 'restart']) {
+    store.enqueue(h.sessionId, { messageId, content: [{ type: 'text', text: messageId }], mode: 'queue', at: 1,
+      state: 'held', heldReason: 'restart', meta: { holdReasons: [messageId] } });
+  }
+  await h.main.resumeInterrupted('old', '先续接', () => true, true);
+  await expect.poll(h.asked).toEqual(['先续接', 'imported', 'restart']);
+  expect(store.hasInflight(h.sessionId, 'old')).toBe(false);
+  expect(store.pending(h.sessionId)).toEqual([]);
+});
+
 it('换号转重启先加后解，交接仍阻止投递，最后解扣才交付一次', async () => {
   const h = await open();
   await h.main.loadSession!();

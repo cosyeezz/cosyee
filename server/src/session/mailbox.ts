@@ -630,7 +630,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
             || JSON.stringify(this.holdReasons(id)) !== JSON.stringify(holds)) return false;
         const current = this.store.pending(id, true);
         if (current.length < items.length || items.some((item, i) => !sameItem(item, current[i]!))) return false;
-        this.releaseLegacy(id, true, items.length);
+        this.releaseLegacy(id, 'restart', items.length);
         return true;
       });
       if (!valid) return false;
@@ -800,7 +800,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 先落库再返回，按 (sessionId, messageId) 幂等去重（重启后仍有效）。 */
-  async accept(m: IncomingMessage): Promise<Accepted> {
+  async accept(m: IncomingMessage, purpose: 'message' | 'resume' = 'message'): Promise<Accepted> {
+    const resume = purpose === 'resume';
+    if (resume && m.source !== 'system') throw new Error('续接说明必须是系统消息');
     if (!isNonEmptyString(m.sessionId)) throw new Error('sessionId 不能为空');
     if (!isNonEmptyString(m.messageId)) throw new Error('messageId 不能为空');
     if (typeof m.text !== 'string') throw new Error('消息正文必须是字符串');
@@ -814,10 +816,13 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         return false;
       }
       this.ensureOpening(m, baseItem.at);
-      if (user) this.releaseLegacy(m.sessionId);
+      if (resume && (this.store.receipts.hasPending(m.sessionId) || this.holdReasons(m.sessionId).includes('binding'))) {
+        throw new Error('有投递或绑定尚未确认');
+      }
+      if (user || resume) this.releaseLegacy(m.sessionId, resume ? 'resume' : 'user');
       const inherited = this.recordedHoldReasons(m.sessionId).filter(r => !itemOnly(r));
       holds = envWait ? normalizeReasons([...inherited, 'env']) : inherited;
-      this.store.enqueue(m.sessionId, holds.length ? withHoldReasons(baseItem, holds) : baseItem);
+      this.store.enqueue(m.sessionId, holds.length ? withHoldReasons(baseItem, holds) : baseItem, resume ? 'head' : 'tail');
       return true;
     });
     if (!inserted) return { messageId: m.messageId, duplicate: true };
@@ -872,13 +877,20 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.store.insertOpening(sessionId, { ...opening, at });
   }
 
-  private releaseLegacy(id: string, restartOnly = false, limit = Infinity): boolean {
+  /** 在中断头预留事务内调用；若仍有活跃流程或绑定冲突，连同旧扣变更一起回滚。 */
+  protected override releaseResumeTail(id: string) {
+    this.releaseLegacy(id, 'resume');
+    return !this.holdReasons(id).length;
+  }
+
+  private releaseLegacy(id: string, purpose: 'user' | 'resume' | 'restart' = 'user', limit = Infinity): boolean {
     let changed = false;
-    const draining = this.sessionHolds.get(id)?.has('restart');
+    const live = this.sessionHolds.get(id);
     const candidates = Number.isFinite(limit) ? this.store.pending(id, true, limit) : this.store.heldItems(id);
     for (const item of candidates) {
       const reasons = readItemHoldReasons(item);
-      const keep = reasons.filter(r => !(r === 'restart' && !draining) && !(r === 'imported' && !restartOnly));
+      const keep = reasons.filter(r => live?.has(r) || !(r === 'restart' || (r === 'imported' && purpose !== 'restart') ||
+        (r === 'compact' && purpose === 'resume')));
       if (keep.length === reasons.length || !mutableHold(item) || this.store.receipts.protectedId(id, item.messageId)) continue;
       if (!this.store.updatePending(id, item, withHoldReasons(item, keep))) throw new Error('队列已变更');
       changed = true;

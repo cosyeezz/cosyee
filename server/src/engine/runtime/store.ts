@@ -637,8 +637,11 @@ export class Store {
     const rows = limit === undefined ? this.sql(query).all(s) : this.sql(query + ' LIMIT ?').all(s, limit);
     return rows.map((row) => JSON.parse(String(row.item)));
   }
-  enqueue(s: string, item: EngineQueueItem) {
-    this.sql('INSERT INTO inputs(s,id,item) VALUES(?,?,?)').run(s, item.messageId, JSON.stringify(item));
+  enqueue(s: string, item: EngineQueueItem, position: 'head' | 'tail' = 'tail') {
+    // 普通消息仍由 SQLite 分配 rowid；仅续接说明占用现有队首之前的位置。
+    this.sql(`INSERT INTO inputs(rowid,s,id,item) VALUES(
+      CASE WHEN ? THEN (SELECT coalesce(min(rowid),0)-1 FROM inputs) END,?,?,?)`)
+      .run(position === 'head' ? 1 : 0, s, item.messageId, JSON.stringify(item));
   }
   matchesSession(expected: RecordData): boolean {
     return !expected.ephemeral && !!this.sql(`SELECT 1 FROM sessions WHERE ${sameBinding}`).get(...bindingValues(expected));

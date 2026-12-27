@@ -1464,14 +1464,16 @@ describe('额度压缩与原账号续跑', () => {
     await h.store.idle();
   });
 
-  it.each(['压缩失败', '进程退出', '取消', '切回失败'])('%s 时恢复 waiting 和原绑定，不续跑也不反复触发', async mode => {
+  it.each(['压缩失败', '进程退出', '取消', '切回失败'])('%s 时保留原绑定，切回成功才恢复 waiting，不续跑也不反复触发', async mode => {
     const h = setup();
+    const failedBack = mode === '切回失败';
+    const state = failedBack ? 'compacting' : 'waiting';
     const restored = new Promise<Parameters<StopStore['set']>[1]>(resolve => {
       let compacting = false;
       const unsubscribe = h.stops.onChange((id, info) => {
         if (id !== SID || !info) return;
         if (info.state === 'compacting' && info.quotaCompact?.phase === 'compacting') compacting = true;
-        if (compacting && info.state === 'waiting' && info.quotaCompact === undefined) {
+        if (compacting && info.state === state && (failedBack ? info.quotaCompact?.phase === 'switching-back' && info.error : !info.quotaCompact)) {
           unsubscribe();
           resolve(info);
         }
@@ -1487,16 +1489,20 @@ describe('额度压缩与原账号续跑', () => {
     const signal = await restored;
     const result = h.stops.get(SID);
     expect(result).toEqual(signal);
-    expect(result?.state).toBe('waiting');
+    expect(result?.state).toBe(state);
     if (mode === '取消') expect(result?.error).toBe('压缩已取消');
     expect(result).toMatchObject({ retryAt: 100, resetsAt: 1, error: expect.any(String), onReset: 'compact', onResetCompact: compact });
-    expect(result?.quotaCompact).toBeUndefined();
-    if (mode === '切回失败') expect(result?.error).toContain('切回原账号失败');
+    if (failedBack) {
+      expect(result?.error).toContain('切回原账号失败');
+      expect(result?.quotaCompact).toEqual({ phase: 'switching-back', originalAccount: 'default',
+        originalBinding: { kind: 'claude', boundAccount: null }, originalConfig: original, target: compact });
+      expect(h.mailbox.holdReasons(SID)).toContain('compact');
+    } else expect(result?.quotaCompact).toBeUndefined();
     if (mode === '压缩失败') expect(result?.error).toContain('compact failed');
     expect(h.accounts.boundAccount(SID)).toBeNull();
     expect(h.configs.get(SID)).toEqual(original);
     await h.manager.pollRetries();
-    expect(h.stops.get(SID)?.state).toBe('waiting');
+    expect(h.stops.get(SID)).toEqual(signal);
     expect(h.sent()).toEqual([]);
     expect(h.compacts()).toBe(1);
     await h.manager.shutdown();

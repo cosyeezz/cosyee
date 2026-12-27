@@ -57,7 +57,7 @@ it.each([
   await h.close();
   const next = f.boot(home);
   expect(next.store.intents('fork').map(i => i.session)).toEqual([sessionId]);
-  next.manager.startRecovery();
+  await next.manager.startRecovery();
   expect(next.sessionStore.binding(sessionId).engine).toBe('codex');
   await complete(next, sessionId);
 });
