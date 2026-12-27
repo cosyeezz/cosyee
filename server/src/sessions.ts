@@ -284,9 +284,10 @@ async function exists(p: string): Promise<boolean> {
   }
 }
 
-async function readRange(file: string, start: number, length: number): Promise<string> {
+async function readRange(file: string, start: number, length: number, signal?: AbortSignal): Promise<string> {
   const fh = await fs.promises.open(file, 'r');
   try {
+    signal?.throwIfAborted();
     const buf = Buffer.alloc(length);
     const { bytesRead } = await fh.read(buf, 0, length, start);
     return buf.subarray(0, bytesRead).toString('utf8');
@@ -368,6 +369,7 @@ const WATCH_MAX = 64;
 const STAT_TTL_MS = 1000;
 interface DirectoryWatch {
   watcher: fs.FSWatcher;
+  lifetime: AbortController;
   revision: number;
   all: number;
   changed: Map<string, number>;
@@ -380,6 +382,7 @@ function releaseWatch(key: string, state: DirectoryWatch) {
   locateCache.clear();
   state.all = ++state.revision;
   state.changed.clear();
+  state.lifetime.abort();
   state.watcher.close();
 }
 
@@ -402,7 +405,7 @@ function watchLocateDir(dir: string): DirectoryWatch | undefined {
         state.changed.set(name.toLowerCase(), ++state.revision);
       }
     });
-    const state: DirectoryWatch = { watcher, revision: 0, all: 0, changed: new Map() };
+    const state: DirectoryWatch = { watcher, lifetime: new AbortController(), revision: 0, all: 0, changed: new Map() };
     watcher.on('error', () => releaseWatch(key, state));
     watcher.on('close', () => releaseWatch(key, state));
     watches.set(key, state);
@@ -572,6 +575,7 @@ export class Sessions {
   private cache = new Map<string, CacheEntry>();
   // 只信任本进程在同一监听期间核验过的扫描，不改变落盘格式。
   private verified = new WeakMap<Scan, { watch?: DirectoryWatch; revision: number; until: number; ctimeMs: number; ino: number }>();
+  private readonly rechecks = new Map<DirectoryWatch, string[]>();
   private scanCacheLoaded: Promise<void> | null = null;
   private scanCacheDirty = false;
   private scanCacheTimer: ReturnType<typeof setTimeout> | null = null;
@@ -789,12 +793,51 @@ export class Sessions {
   // ───────────── 列表 ─────────────
 
   async list(cwd: string): Promise<SessionSummary[]> {
+    const expired = new Map<DirectoryWatch, string[]>();
     const rows = await Promise.all([projectsDir(), path.join(cosyeeHome(), 'engine-projects')]
-      .map(root => this.listRoot(cwd, root)));
+      .map(root => this.listRoot(cwd, root, expired)));
+    for (const [watch, files] of expired) {
+      if (watch.lifetime.signal.aborted || this.rechecks.has(watch)) continue;
+      this.rechecks.set(watch, files);
+      if (this.rechecks.size === 1) setImmediate(() => void this.recheckDirectories());
+      if (this.rechecks.size > WATCH_MAX) {
+        for (const queued of this.rechecks.keys()) {
+          if (queued.lifetime.signal.aborted) this.rechecks.delete(queued);
+        }
+      }
+    }
     return rows.flat().sort((a, b) => b.lastActiveAt - a.lastActiveAt);
   }
 
-  private async listRoot(cwd: string, root: string): Promise<SessionSummary[]> {
+  // 两根都返回后再启动；目录串行，避免同时打开多个工作区时按目录数放大并发。
+  private async recheckDirectories() {
+    for (const [watch, files] of this.rechecks) {
+      const { signal } = watch.lifetime;
+      const worker = async () => {
+        while (!signal.aborted && files.length) {
+          const file = files.pop()!;
+          const entry = this.cache.get(file);
+          const checked = entry && this.verified.get(entry.scan);
+          if (!entry || !checked || checked.watch !== watch || performance.now() < checked.until) continue;
+          const name = path.basename(file).toLowerCase();
+          const current = () => !signal.aborted && this.cache.get(file) === entry && this.verified.get(entry.scan) === checked &&
+            (watch.changed.get(name) ?? watch.all) === checked.revision;
+          if (!current()) continue;
+          try {
+            const st = await fs.promises.stat(file);
+            if (current()) await this.scanFile(file, st, watch, checked.revision, current);
+          } catch {
+            // 删除或失去权限后，下一次前台查询必须重新核验。
+            if (current()) this.cache.delete(file);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker));
+      this.rechecks.delete(watch);
+    }
+  }
+
+  private async listRoot(cwd: string, root: string, expired: Map<DirectoryWatch, string[]>): Promise<SessionSummary[]> {
     const dir = await this.projectDir(cwd, root);
     if (!dir) return [];
     const watch = dir.startsWith('\\\\') ? undefined : watchLocateDir(dir);
@@ -814,7 +857,9 @@ export class Sessions {
 
     const now = performance.now();
     const prefix = path.join(dir, path.sep);
-    const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, `${prefix}${id}.jsonl`, watch, now));
+    const files: string[] = [];
+    const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, `${prefix}${id}.jsonl`, watch, now, files));
+    if (watch && files.length) expired.set(watch, files);
     return rows.filter((r): r is SessionSummary => r !== null);
   }
 
@@ -887,13 +932,14 @@ export class Sessions {
     return opt ? { hidden: true, skillOpt: { ...opt } } : {};
   }
 
-  private async summarize(id: string, cwd: string, file: string, watch?: DirectoryWatch, now = performance.now()): Promise<SessionSummary | null> {
+  private async summarize(id: string, cwd: string, file: string, watch?: DirectoryWatch, now = performance.now(), expired?: string[]): Promise<SessionSummary | null> {
     try {
       const hit = this.cache.get(file);
       const checked = hit && this.verified.get(hit.scan);
       const revision = watch ? watch.changed.get(`${id.toLowerCase()}.jsonl`) ?? watch.all : 0;
       let entry: CacheEntry;
-      if (watch && hit && checked?.watch === watch && checked.revision === revision && now < checked.until) {
+      if (watch && hit && checked?.watch === watch && checked.revision === revision && !watch.lifetime.signal.aborted) {
+        if (now >= checked.until) expired?.push(file);
         this.cache.delete(file);
         this.cache.set(file, hit);
         entry = hit;
@@ -966,35 +1012,40 @@ export class Sessions {
     return out;
   }
 
-  private async scanFile(file: string, st: fs.Stats, watch?: DirectoryWatch, revision = 0): Promise<CacheEntry> {
-    await this.ensureScanCacheLoaded();
+  private async scanFile(file: string, st: fs.Stats, watch?: DirectoryWatch, revision = 0, current?: () => boolean): Promise<CacheEntry> {
+    // 后台只处理已加载的条目，核对身份后到命中写回之间不能让出事件循环。
+    if (!current) await this.ensureScanCacheLoaded();
+    const signal = current ? watch?.lifetime.signal : undefined;
     let hit = this.cache.get(file);
     const prior = hit && this.verified.get(hit.scan);
     const checked = { watch, revision, until: performance.now() + STAT_TTL_MS, ctimeMs: st.ctimeMs, ino: st.ino };
     // Windows 读取也可能触发 change。用文件身份和变更时间识别保留 mtime 的覆盖，不能每次通知都重读。
     if (prior && (prior.ino !== st.ino || (hit?.size === st.size && prior.ctimeMs !== st.ctimeMs))) hit = undefined;
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      // 命中则移到末尾，保持最近使用
-      this.cache.delete(file);
-      this.cache.set(file, hit);
+      // 后台核验不改变前台访问顺序。
+      if (!current) {
+        this.cache.delete(file);
+        this.cache.set(file, hit);
+      }
       if (watch || !prior) this.verified.set(hit.scan, checked);
       return hit;
     }
     let scan: Scan;
     if (st.size <= WINDOW * 2) {
-      const text = await readRange(file, 0, st.size);
+      const text = await readRange(file, 0, st.size, signal);
       scan = scanLines(splitLines(text));
     } else {
       const [headText, tailText] = await Promise.all([
-        readRange(file, 0, WINDOW),
-        readRange(file, st.size - WINDOW, WINDOW),
+        readRange(file, 0, WINDOW, signal),
+        readRange(file, st.size - WINDOW, WINDOW, signal),
       ]);
       const head = scanLines(splitLines(headText, { dropLast: true }), newScan());
       const tail = scanLines(splitLines(tailText, { dropFirst: true }), newScan());
       scan = mergeScans(head, tail);
       let fallbackReachedEof = false;
       if (!scan.hasMessages) {
-        const fallback = await this.scanFallback(file, st.size, tail);
+        signal?.throwIfAborted();
+        const fallback = await this.scanFallback(file, st.size, tail, signal);
         fallbackReachedEof = fallback.reachedEof;
         scan = mergeScans(fallback.scan, tail);
       }
@@ -1005,14 +1056,15 @@ export class Sessions {
           // 大文件头尾窗口之外的未扫区间：仅冷缓存或单次增长超过 WINDOW 时流式快扫，命中即停，结果随扫描缓存持久化
           const gapStart = hit && st.size >= hit.size ? Math.max(0, hit.size - WINDOW) : 0;
           const needsGap = !hit || st.size - hit.size > WINDOW;
-          if (needsGap && (await this.scanRangeForTalk(file, gapStart))) {
+          if (needsGap && (await this.scanRangeForTalk(file, gapStart, signal))) {
             scan.talk = true;
           }
         }
       }
     }
-    this.cache.delete(file);
     const entry = { mtimeMs: st.mtimeMs, size: st.size, scan };
+    if (current && !current()) return entry;
+    this.cache.delete(file);
     this.verified.set(scan, checked);
     this.cache.set(file, entry);
     if (this.cache.size > SCAN_CACHE_MAX) {
@@ -1027,7 +1079,7 @@ export class Sessions {
    * 大文件头尾 64KiB 窗口因跨界超长行漏读时的分段补扫：
    * 按块切出完整记录并沿用 scanLines 判定；识别到消息后尽早停止，同时在有限字节预算内兼顾中间标题。
    */
-  private async scanFallback(file: string, size: number, tail: Scan): Promise<{ scan: Scan; reachedEof: boolean }> {
+  private async scanFallback(file: string, size: number, tail: Scan, signal?: AbortSignal): Promise<{ scan: Scan; reachedEof: boolean }> {
     const scan = newScan();
     const splitter = new LineSplitter();
     const buf = Buffer.allocUnsafe(SCAN_FALLBACK_CHUNK_BYTES);
@@ -1039,6 +1091,7 @@ export class Sessions {
     const fh = await fs.promises.open(file, 'r');
     try {
       while (pos < size) {
+        signal?.throwIfAborted();
         const toRead = Math.min(SCAN_FALLBACK_CHUNK_BYTES, size - pos);
         const { bytesRead } = await fh.read(buf, 0, toRead, pos);
         if (bytesRead === 0) break;
@@ -1072,8 +1125,9 @@ export class Sessions {
   }
 
   /** 流式快扫文件从 start 起是否有会话间互动记录：先按关键字过滤再 parseLine，命中即停。 */
-  private async scanRangeForTalk(file: string, start: number): Promise<boolean> {
-    const stream = fs.createReadStream(file, { encoding: 'utf8', ...(start > 0 ? { start } : {}) });
+  private async scanRangeForTalk(file: string, start: number, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    const stream = fs.createReadStream(file, { encoding: 'utf8', signal, ...(start > 0 ? { start } : {}) });
     const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
     let skipFirst = start > 0;
     let linesSinceYield = 0;

@@ -78,6 +78,42 @@ function percentiles(times: number[]) {
   return { n: times.length, p50: at(0.5), p95: at(0.95) };
 }
 
+it.runIf(process.env.COSYEE_DIRECTORY_BENCH === '1')('间隔查询：每次都过期，分别统计返回前和后台的文件核验', async () => {
+  const { fresh } = workload();
+  const { request, sessions } = fresh();
+  const now = performance.now.bind(performance);
+  let elapsed = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => now() + elapsed);
+  await request('sessions');
+  await request('sessions');
+  const times: number[] = [], foreground: number[] = [];
+  const stat = fs.promises.stat;
+  let started = 0, finished = 0;
+  try {
+    fs.promises.stat = ((file, options) => {
+      if (!String(file).endsWith('.jsonl')) return stat(file, options);
+      started++;
+      return stat(file, options).finally(() => finished++);
+    }) as typeof stat;
+    for (let i = 0; i < 40; i++) {
+      elapsed += 5000;
+      const start = now();
+      const body = await request('sessions');
+      times.push(now() - start);
+      foreground.push(started);
+      if (JSON.parse(body).length !== count) throw new Error('列表不完整');
+      await vi.waitFor(() => expect(finished).toBe(count), { interval: 10, timeout: 5000 });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      started = finished = 0;
+    }
+  } finally {
+    fs.promises.stat = stat;
+    await sessions.flushScanCache();
+  }
+  console.log('directory-spaced', JSON.stringify({ ...percentiles(times), foreground: percentiles(foreground), max: Math.max(...foreground) }));
+  expect(Math.max(...foreground)).toBe(0);
+}, 120_000);
+
 // 冷指新查询实例，操作系统页缓存不清。计入处理函数和 JSON 序列化，不含客户端解析。
 it.runIf(process.env.COSYEE_DIRECTORY_BENCH === '1')('列表与长历史打开耗时（毫秒）', async () => {
   const { fresh, files } = workload();

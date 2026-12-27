@@ -74,7 +74,88 @@ it('丢事件后按上次核验时间过期，不因连续热查延后', async (
   clock.mockReturnValue(900);
   expect((await sessions.list(cwd))[0]?.title).toBe('问题 a');
   clock.mockReturnValue(1001);
+  expect((await sessions.list(cwd))[0]?.title).toBe('问题 a');
+  await vi.waitFor(() => expect(sessions.cachedTitle('a')).toBe('问题 longer'));
   expect((await sessions.list(cwd))[0]?.title).toBe('问题 longer');
+});
+
+// 后台读完旧内容、尚未写回时暂停，确保覆盖发生在同一次读取中间。
+async function pausedRecheck() {
+  const { open, write, roots } = directoryFixture();
+  const { sessions } = open();
+  const watchers = silentWatch();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  const file = write('a', 0, [question('a')]);
+  await sessions.list(cwd);
+  write('a', 0, [question('background')]);
+  const stat = vi.spyOn(fs.promises, 'stat');
+  const original = fs.promises.open;
+  let resume!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  let paused = false;
+  vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...params) => {
+    const handle = await original(...params);
+    const close = handle.close.bind(handle);
+    handle.close = async () => {
+      await close();
+      paused = true;
+      await gate;
+    };
+    return handle;
+  });
+  clock.mockReturnValue(2000);
+  await sessions.list(cwd);
+  await vi.waitFor(() => expect(paused).toBe(true));
+  return {
+    sessions, write, watcher: watchers.get(roots[0]!)!,
+    checks: () => stat.mock.calls.filter(([name]) => name === file).length,
+    finish: async () => { resume(); await new Promise<void>(resolve => setImmediate(resolve)); },
+  };
+}
+
+it('后台读到的旧内容不能覆盖监听通知后前台更新的扫描', async () => {
+  const { sessions, write, watcher, finish } = await pausedRecheck();
+  try {
+    write('a', 0, [question('foreground')]);
+    watcher.emit('change', 'change', 'a.jsonl');
+    expect((await sessions.list(cwd))[0]?.title).toBe('问题 foreground');
+  } finally { await finish(); }
+  expect(sessions.cachedTitle('a')).toBe('问题 foreground');
+});
+
+it('同一目录并发查询共享一轮后台核验', async () => {
+  const { sessions, checks, finish } = await pausedRecheck();
+  try {
+    await Promise.all(Array.from({ length: 8 }, () => sessions.list(cwd)));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(checks()).toBe(1);
+  } finally { await finish(); }
+  expect(sessions.cachedTitle('a')).toBe('问题 background');
+});
+
+it('flushScanCache 释放监听后禁止后台写回', async () => {
+  const { sessions, finish } = await pausedRecheck();
+  try { await sessions.flushScanCache(); } finally { await finish(); }
+  expect(sessions.cachedTitle('a')).toBe('问题 a');
+});
+
+it('后台核验文件失去权限时淘汰旧扫描，下一次查询可恢复', async () => {
+  const { open, write } = directoryFixture();
+  const { sessions } = open();
+  silentWatch();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  const file = write('a', 0, [question('a')]);
+  await sessions.list(cwd);
+  const stat = fs.promises.stat;
+  const spy = vi.spyOn(fs.promises, 'stat').mockImplementation(async name => {
+    if (name === file) throw new Error('EACCES');
+    return stat(name);
+  });
+  clock.mockReturnValue(2000);
+  expect((await sessions.list(cwd))[0]?.title).toBe('问题 a');
+  await vi.waitFor(() => expect(sessions.cachedTitle('a')).toBe(''));
+  spy.mockRestore();
+  expect((await sessions.list(cwd))[0]?.title).toBe('问题 a');
 });
 
 it('监听事件缺文件名时核验整目录', async () => {
