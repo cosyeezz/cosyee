@@ -4,6 +4,7 @@ import os from 'node:os';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { StateStore } from '../workspaces.js';
 import { vmAccountRoot } from './isolated.js';
+import { allocateStagingDir, hasStagingMarker, writeStagingMarker } from './loginStaging.js';
 import { DshAccounts, type DshFetch } from './dsh.js';
 import { DSH_CRED_FILE, computeDshIdentityHash, hashDshApiKey, renderAccountCredentials, renderApiKeyCredentials, writeDshAccountMeta } from './dsh-status.js';
 
@@ -45,6 +46,54 @@ function fixture(baseUrl: string | null = null) {
   }
   return { store, tmp, key, dir };
 }
+
+it('启动只清理虚拟机根下遗留的登录暂存，保留进行中和已登记目录', () => {
+  const { store, tmp, dir } = fixture();
+  vi.stubEnv('COSYEE_DSH_ACCOUNTS_DIR', path.join(tmp, 'host'));
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const stage = () => allocateStagingDir({ root: vmAccountRoot('dsh'), family: 'dsh', db: store.accountDb });
+  const stale = stage(), active = stage();
+  writeStagingMarker(dir, 'dsh');
+  const acc = new DshAccounts({ store, resolveDsh: () => null, activeStagingDirs: () => new Set([active.dir]) });
+  onTestFinished(() => acc.dispose());
+  expect(hasStagingMarker(stale.dir)).toBe(true);
+  acc.init();
+  expect(fs.existsSync(stale.dir)).toBe(false);
+  expect(hasStagingMarker(active.dir)).toBe(true);
+  expect(hasStagingMarker(dir)).toBe(true);
+  expect(fs.existsSync(path.join(dir, DSH_CRED_FILE))).toBe(true);
+});
+
+it('停机时即使隔离目录有凭据也不播种登录观测，启动后才写入', async () => {
+  const { store, key } = fixture();
+  let running = false;
+  const acc = new DshAccounts({ store, vmRunning: () => running });
+  onTestFinished(() => acc.dispose());
+  const observe = () => acc.observeLocalLogin(key.id, 1, new AbortController().signal);
+  const revision = store.accountDb.revision;
+  await observe();
+  expect(store.accountDb.revision).toBe(revision);
+  expect(store.accountDb.get(key)?.observation).toBeFalsy();
+  running = true;
+  await observe();
+  expect(store.accountDb.get(key)?.observation?.login.status).toBe('loggedIn');
+});
+
+it('余额请求期间换用目标位置已有账号，旧账号的结果不能写回', async () => {
+  const { store, key } = fixture();
+  const target = { family: 'dsh', id: 'local001' } as const;
+  const writes = vi.spyOn(store.accountDb, 'write');
+  onTestFinished(() => { writes.mockRestore(); });
+  const acc = new DshAccounts({ store, vmRunning: () => true, withVmFetch: (_, read) => read(async () => {
+    store.accountDb.write([{ op: 'replaceMoved', from: key, to: target, at: Date.now() }]);
+    return Response.json({ is_available: true, balance_infos: [] });
+  }) });
+  onTestFinished(() => acc.dispose());
+  expect(await acc.refreshSnapshot(key.id, 1, new AbortController().signal)).toBe(false);
+  expect(store.accountDb.placeOf(key)).toBeUndefined();
+  expect(writes.mock.calls.some(([changes]) => changes.some(c => c.op === 'observe'))).toBe(false);
+  expect(store.accountDb.get(target)?.observation).toBeFalsy();
+});
 
 it('网页账号身份与钱包共用客体读取，宿主没有命令行或网络请求', async () => {
   const { store, key, dir } = fixture();

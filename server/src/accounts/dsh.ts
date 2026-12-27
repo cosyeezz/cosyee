@@ -593,7 +593,7 @@ export class DshAccounts {
       const revision = this.db.revision;
       const current = this.db.get(key);
       if (!current || current.generation !== generation || current.disabled || current.removedAt !== null
-        || current.hiddenIdentity || current.dir !== dir || current.place !== row.place || current.identityHash !== row.identityHash
+        || current.hiddenIdentity || current.dir !== dir || current.identityHash !== row.identityHash
         || (current.observation?.login.checkedAt ?? -1) > at
         || (current.observation?.quota.checkedAt ?? -1) > at) return false;
       const ok = res.kind === 'ok';
