@@ -19,6 +19,7 @@ import { loginDeps, loginFacade, occupyIdentity } from './managerLoginTestHelper
 import { createDshAdapter } from './adapters/dsh.js';
 import { AccountDatabase } from './database.js';
 import { DshAccounts } from './dsh.js';
+import { guestLogin } from './dsh-vm-login.js';
 import { DSH_CRED_FILE, readDshAccountMeta } from './dsh-status.js';
 import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
@@ -114,7 +115,8 @@ async function vmSetup(timeout: number) {
   const host = vi.fn(unused);
   const network = new NamespaceNetworks({} as never, unused);
   let ports = 0, live = 0, leases = 0, opened = 0, serial = 0;
-  let dir = '', mode = 'success', callback = () => {}, shutdown = () => {};
+  let dir = '', mode = 'success', shutdown = () => {};
+  let callback!: (variant?: string) => void, status = 0, acknowledged = false;
   const requests: string[] = [];
   const vmUse = { acquire: async () => { leases++; return { release() { leases--; } }; } };
   vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...params: unknown[]) {
@@ -146,6 +148,7 @@ async function vmSetup(timeout: number) {
         live++;
         finish = code => {
           if (child.exitCode !== null) return;
+          if (code === 0 && mode === 'nonzero') { acknowledged = true; code = 1; }
           Object.assign(child, { exitCode: code }); stdout.end(); child.emit('close', code);
           setTimeout(() => { live--; resolve({ code, signal: null }); }, 10);
         };
@@ -175,9 +178,17 @@ async function vmSetup(timeout: number) {
           listen(o: { port: number }, cb: () => void) { if (o.port === 1455) cb(); },
           close(cb?: () => void) { cb?.(); }, closeAllConnections() {},
         });
-        callback = () => handler({ method: 'GET', url: `/oauth/callback?state=${state}&code=fake` }, {
-          writeHead() { return this; }, end() {},
-        });
+        callback = variant => {
+          status = 0;
+          const query = new URLSearchParams({ state, code: 'fake' });
+          if (variant === 'wrong') query.set('state', 'wrong');
+          if (variant === 'missing') query.delete('state');
+          if (variant === 'duplicate') query.append('state', state);
+          const pathname = variant === 'path' ? '/other' : '/oauth/callback';
+          handler({ method: variant === 'method' ? 'POST' : 'GET', url: `${pathname}?${query}` }, {
+            writeHead(code: number) { status = code; return this; }, end() {},
+          });
+        };
         return server;
       };
       // 直接执行传给客体的脚本，只提供假回调和假出口。
@@ -202,13 +213,23 @@ async function vmSetup(timeout: number) {
     if (method === 'account') {
       await vi.waitFor(() => expect(!!h.facade.getLogin(flow)?.waiting?.url).toBe(true), { interval: 5 });
       expect(ports).toBe(1);
-      if (mode === 'success' || mode === 'failure') callback();
+      if (mode === 'invalidCallbacks') {
+        for (const variant of ['wrong', 'missing', 'duplicate', 'path', 'method']) {
+          callback(variant);
+          expect(status, variant).toBe(400);
+          expect(requests, variant).toEqual(['auth_init']);
+        }
+        mode = 'success';
+      }
+      if (mode === 'success' || mode === 'failure' || mode === 'nonzero') callback();
     } else if (!baseUrl) await vi.waitFor(() => expect(requests.includes('balance')).toBe(true), { interval: 5 });
     if (mode === 'cancel') await h.facade.cancelLogin(flow);
     if (mode === 'stop') shutdown();
     if (mode === 'dispose') manager.dispose();
     const view = await h.wait(flow, mode === 'success' ? 'done' : 'failed');
     expect([live, leases, ports, opened]).toEqual([0, 0, 0, 0]);
+    if (method === 'account' && (mode === 'success' || mode === 'nonzero')) expect(status).toBe(200);
+    if (mode === 'nonzero') expect(acknowledged).toBe(true);
     expect(view.error?.includes('synthetic') ?? false).toBe(false);
     if (method === 'account' && ['cancel', 'timeout', 'dispose', 'failure'].includes(mode)) expect(requests.includes('auth_cancel')).toBe(true);
     if (mode === 'success') expect(requests).toEqual(baseUrl ? [] : method === 'account' ? ['auth_init', 'auth_exchange', 'current'] : ['balance']);
@@ -216,6 +237,40 @@ async function vmSetup(timeout: number) {
   }
   return { run, db, manager };
 }
+
+it('客体拒绝错误、缺失、重复 state 和错误路径或方法，不消耗随后正确的回调', async () => {
+  const s = await vmSetup(5000);
+  const { id } = await s.run('account', 'invalidCallbacks');
+  expect(s.db.get({ family, id })?.place).toBe('vm');
+});
+
+it('客体结果已确认但非零退出时不提交账号', async () => {
+  const s = await vmSetup(5000);
+  const before = s.db.snapshot();
+  const { dir } = await s.run('account', 'nonzero');
+  expect(fs.existsSync(dir)).toBe(false);
+  expect(s.db.snapshot()).toEqual(before);
+});
+
+it('首次写入同步失败后，即使 stop 已返回也要等客体退出才报告失败', async () => {
+  teardown = async () => {};
+  const stdin = new PassThrough();
+  stdin.write = () => { throw new Error('管道已关闭'); };
+  const child = Object.assign(new ChildProcess(), { stdin, stdout: new PassThrough(), stderr: new PassThrough() });
+  let exit!: () => void;
+  const exited = new Promise<{ code: number; signal: null }>(resolve => { exit = () => resolve({ code: 1, signal: null }); });
+  const stop = vi.fn(async () => {});
+  const attempt = guestLogin({ start: async () => ({ child, pid: 0, exited, stop }) }, 'guest001', new AbortController().signal,
+    { method: 'apiKey', custom: true, api: 'https://custom.invalid', timeout: 5000 });
+  const settled = vi.fn();
+  void attempt.then(settled, settled);
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalled();
+  } finally { exit(); }
+  await expect(attempt).rejects.toThrow('虚拟机验证 API Key 失败');
+});
 
 for (const method of ['account', 'apiKey']) {
   it(`虚拟机 ${method} 管理器退出释放沙箱和暂存`, async () => {
