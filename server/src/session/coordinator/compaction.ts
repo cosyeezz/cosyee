@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { CompressionProgress, EngineCompaction, EngineErrorCode } from '@cosyee/shared';
+import type { CompressionProgress, EngineCompaction, EngineErrorCode, MainEngineId } from '@cosyee/shared';
 
 /** 未完成的一次压缩。每会话最多一条，先落盘再动作，重启后据此接着做。 */
 export interface CompactionRecord {
@@ -18,12 +18,19 @@ export interface CompactionRecord {
   callAt?: number;
   /** 轮换原生会话的引擎用它区分本次摘要与上次尚未消费的摘要。 */
   previousNativeId?: string;
+  /** 发命令时的引用，仅供核对，带回内容始终读现状。 */
+  snapshot?: {
+    engine: MainEngineId; accountId: string; model?: string; effort?: string; nativeId?: string;
+    queueMessageIds: string[]; backgroundTaskIds: string[]; delegateConversationIds: string[];
+    unreadResultIds: string[]; notesPath?: string;
+  };
   before?: number;
   after?: number;
 }
 
 export interface CompactionIO {
   read(): CompactionRecord | undefined;
+  snapshot(): NonNullable<CompactionRecord['snapshot']>;
   write(record: CompactionRecord | null): void;
   running(): boolean;
   steerable(): boolean;
@@ -99,6 +106,8 @@ export class Compaction {
   private used = 0;
   private closed = false;
   private failure?: string;
+  /** 磁盘仍有已结束的记录，本实例不能恢复它。 */
+  private pendingClear = false;
 
   constructor(private readonly io: CompactionIO) {}
 
@@ -115,7 +124,7 @@ export class Compaction {
       if (focus) this.save({ userFocus: [this.record!.userFocus, focus].filter(Boolean).join(' ') });
       return;
     }
-    this.open(origin, { userFocus: focus || undefined });
+    if (!this.open(origin, { userFocus: focus || undefined })) return;
     if (origin === 'quota') this.advance(() => this.compact());
     else this.advance(() => this.tidy());
   }
@@ -128,7 +137,7 @@ export class Compaction {
       return;
     }
     if (!this.io.allowed()) return;
-    this.open('request', { stage: 'check', resume: true, focus: focus || undefined });
+    if (!this.open('request', { stage: 'check', resume: true, focus: focus || undefined })) return;
     this.tidied = true;
   }
 
@@ -160,18 +169,22 @@ export class Compaction {
       return;
     }
     if (data.phase === 'running') {
-      this.io.publish({ origin: 'native', phase: 'compact', startedAt: at, before: this.used || undefined });
+      this.notify({ origin: 'native', phase: 'compact', startedAt: at, before: this.used || undefined });
       return;
     }
     if (data.phase === 'failed') {
-      this.io.publish({ origin: 'native', phase: 'failed', startedAt: at, error: data.error?.message ?? '压缩失败' });
+      this.notify({ origin: 'native', phase: 'failed', startedAt: at, error: data.error?.message ?? '压缩失败' });
       return;
     }
-    this.io.publish({ origin: 'native', phase: 'done', startedAt: at, before: this.used || undefined,
+    this.notify({ origin: 'native', phase: 'done', startedAt: at, before: this.used || undefined,
       after: data.afterTokens ?? undefined });
     if (handled) return;
     const next = this.open('native', { stage: 'inject', after: data.afterTokens ?? undefined }, false);
-    if (this.io.running() && this.io.steerable()) this.advance(() => this.io.steerContext(next));
+    if (next && this.io.running() && this.io.steerable()) this.advance(async () => {
+      // 压缩已报完成，插话失败就留给下一条消息带回，不能再收尾一次。
+      try { await this.io.steerContext(next); }
+      catch (error) { console.warn('压缩后插话失败', message(error)); }
+    });
   }
 
   /** 返回真表示这是流程内的回合，不对外报告 */
@@ -236,6 +249,11 @@ export class Compaction {
   /** 加载会话或解除等待重启后接着做 */
   recover(): void {
     if (this.closed || this.io.suspended()) return;
+    if (!this.record && this.pendingClear) {
+      this.clear();
+      this.io.unhold();
+      return;
+    }
     const fresh = !this.record;
     const record = this.record ??= this.io.read();
     if (!record) { this.io.unhold(); return; }
@@ -272,7 +290,7 @@ export class Compaction {
 
   tidyId(record: CompactionRecord) { return `compact-tidy-${record.id}`; }
 
-  private open(origin: CompactionRecord['origin'], patch: Partial<CompactionRecord>, publish = true): CompactionRecord {
+  private open(origin: CompactionRecord['origin'], patch: Partial<CompactionRecord>, publish = true): CompactionRecord | undefined {
     this.record = { id: randomUUID(), origin, stage: 'waiting', attempt: 0, resume: false,
       startedAt: this.io.now(), before: this.used || undefined, ...patch };
     this.tidied = false;
@@ -280,26 +298,39 @@ export class Compaction {
     this.finishing = false;
     this.failure = undefined;
     this.armed = false;
-    this.io.write(this.record);
+    if (!this.save({}, this.active)) return;
     if (this.active) this.io.holdQueued();
     if (publish) this.report();
     return this.record;
   }
 
-  private save(patch: Partial<CompactionRecord>): void {
-    this.record = { ...this.record!, ...patch };
-    this.io.write(this.record);
+  /** 只有发起流程、整理和发压缩命令前必须写成功；已压完不能因写失败重压。 */
+  private save(patch: Partial<CompactionRecord>, required = false): boolean {
+    const next = { ...this.record!, ...patch };
+    try {
+      this.io.write(next);
+    } catch (error) {
+      console.warn('保存压缩阶段失败', next.stage, message(error));
+      if (required) { this.abandon(message(error)); return false; }
+    }
+    this.record = next;
+    return true;
   }
 
   private clear(): void {
     clearTimeout(this.timer);
     this.record = undefined;
-    this.io.write(null);
+    // 内存已经解除占用，清库失败也不能阻断失败通知、放行和等待者收尾。
+    try { this.io.write(null); this.pendingClear = false; }
+    catch (error) {
+      this.pendingClear = true;
+      console.warn('清理压缩记录失败', message(error));
+    }
   }
 
   private report(): void {
     const { origin, stage, attempt, startedAt, before, after } = this.record!;
-    this.io.publish({ origin, phase: stage, startedAt, before, after, ...(attempt > 1 ? { attempt } : {}) });
+    this.notify({ origin, phase: stage, startedAt, before, after, ...(attempt > 1 ? { attempt } : {}) });
   }
 
   private wait(ms: number, work: () => Promise<void>): void {
@@ -323,7 +354,7 @@ export class Compaction {
     const record = this.record!;
     const running = this.io.running();
     if (running && !this.io.steerable()) return;
-    this.save({ stage: 'check' });
+    if (!this.save({ stage: 'check' }, true)) return;
     this.report();
     try {
       await this.io.tidy(this.tidyId(record), running);
@@ -340,8 +371,8 @@ export class Compaction {
     const attempt = this.record!.attempt + 1;
     this.settling = 0;
     this.failure = undefined;
-    this.save({ stage: 'compact', attempt, callAt: this.io.now(),
-      ...(this.io.rotation && { previousNativeId: this.io.rotation.current() }) });
+    if (!this.save({ stage: 'compact', attempt, snapshot: this.io.snapshot(), callAt: this.io.now(),
+      ...(this.io.rotation && { previousNativeId: this.io.rotation.current() }) }, true)) return;
     this.report();
     const { id, focus, userFocus } = this.record!;
     this.wait(COMPACT_LIMIT_MS, () => this.timeout());
@@ -401,21 +432,35 @@ export class Compaction {
 
   private done(more: boolean, record = this.record!): void {
     const { origin, startedAt, before, after } = record;
-    this.io.publish({ origin, phase: 'done', startedAt, before, after });
-    if (!more) this.io.settled(true);
+    this.notify({ origin, phase: 'done', startedAt, before, after });
+    if (!more) this.settled(true);
+  }
+
+  /** 通知只供界面显示，失败不能挡住压缩、带回、放行和结束等待。 */
+  private notify(progress: CompressionProgress): void {
+    try { this.io.publish(progress); }
+    catch (error) { console.warn('通知压缩进度失败', message(error)); }
+  }
+
+  private settled(ok: boolean): void {
+    try { this.io.settled(ok); }
+    catch (error) { console.warn('结束压缩等待失败', message(error)); }
   }
 
   /** 放弃这次压缩，暂存消息原样放行 */
   private abandon(error: string): void {
     const quota = this.record?.origin === 'quota';
     this.finish(error);
-    if (quota) { this.io.settled(false); return; }
-    void this.io.release().then(more => { if (!more) this.io.settled(false); }, () => this.io.settled(false));
+    if (quota) { this.settled(false); return; }
+    void (async () => this.io.release())().catch(error => {
+      console.warn('压缩失败后放行消息失败', message(error));
+      return false;
+    }).then(more => { if (!more) this.settled(false); });
   }
 
   private finish(error: string): void {
     const { origin, attempt, startedAt, before } = this.record!;
     this.clear();
-    this.io.publish({ origin, phase: 'failed', startedAt, before, error, ...(attempt > 1 ? { attempt } : {}) });
+    this.notify({ origin, phase: 'failed', startedAt, before, error, ...(attempt > 1 ? { attempt } : {}) });
   }
 }

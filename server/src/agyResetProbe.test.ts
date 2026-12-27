@@ -11,7 +11,9 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgyQuota, AgyTestResult, PriceTable } from '@cosyee/shared';
+import { AccountCollector } from './accounts/account-collector.js';
 import { AgyAccounts } from './accounts/agy.js';
+import * as proxy from './proxy/runtime.js';
 import { accountUseCount, acquireAccountUse } from './accounts/account-purge.js';
 import {
   AFTER_RESET_DELAY_MS,
@@ -27,6 +29,7 @@ import {
 } from './accounts/agy-reset-probe.js';
 import type { AgyStatus } from './accounts/agy-status.js';
 import { responseError } from './engine/adapters/agy/protocol.js';
+import { Scheduler } from './scheduler/engine.js';
 import { runAccountTest } from './engine/host/oneshotRunner.js';
 import type { TranslateRun } from './translate/engine.js';
 import { StateStore } from './workspaces.js';
@@ -975,6 +978,316 @@ describe('AgyAccounts.testAccount', () => {
     }
   });
 
+  it('列表每行只读一次凭据和账号，同大小同时间替换及退出都隐藏额度', () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'list001' } as const;
+    const file = path.join(createAcc(store, key.id), 'antigravity-oauth-token');
+    const db = store.accountDb;
+    db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: {
+      at: 100, login: { status: 'loggedIn' }, email: 'list001@example.com', quota: makeQuota({ at: 100 }),
+    } }]);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
+    const list = () => agy.list({ probe: false }).list[0];
+    fs.utimesSync(file, 100, 100);
+    const read = vi.spyOn(fs, 'readFileSync');
+    const get = vi.spyOn(db, 'get');
+    try {
+      expect(list().quota).toBeTruthy();
+      expect(read.mock.calls.filter(([p]) => p === file)).toHaveLength(1);
+      expect(get).not.toHaveBeenCalled();
+      fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list002@example.com' }));
+      fs.utimesSync(file, 100, 100);
+      expect(list().quota).toBeNull();
+      fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list001@example.com' }));
+      expect(list().quota).toBeTruthy();
+      fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list001@example.com', logged_out: true }));
+      expect(list().quota).toBeNull();
+      fs.unlinkSync(file);
+      expect(list().quota).toBeNull();
+    } finally { get.mockRestore(); read.mockRestore(); agy.dispose(); }
+  });
+
+  it.each(['登记身份不同', '已退出', '停用'])('保留额度观测但%s时不展示旧额度', mode => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'guard01' } as const;
+    createAcc(store, key.id);
+    const db = store.accountDb;
+    if (mode === '登记身份不同') db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
+    const generation = db.get(key)!.generation;
+    db.write([{ op: 'observe', key, generation, value: { at: 100, quota: makeQuota({ at: 100 }) } }]);
+    if (mode === '已退出') db.write([{ op: 'observe', key, generation, value: { at: 101, login: { status: 'loggedOut' } } }]);
+    if (mode === '停用') store.setAccountDisabled('agy', key.id, true);
+    expect(db.get(key)?.observation?.quota.value).toBeTruthy();
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
+    try { expect(agy.list({ probe: false }).list[0].quota).toBeFalsy(); } finally { agy.dispose(); }
+  });
+
+  it('同代完整采集后凭据丢失身份字段，不再展示此前身份的额度', async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const id = 'guard02';
+    const dir = createAcc(store, id);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42],
+      probeStatus: async () => ({ email: null, quota: makeQuota({ at: Date.now() }) }) });
+    try {
+      expect(await agy.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
+      expect(agy.list({ probe: false }).list[0].quota).toBeTruthy();
+      fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), '{}');
+      expect(agy.list({ probe: false }).list[0].quota).toBeFalsy();
+    } finally { agy.dispose(); }
+  });
+
+  it('原址快速交替写入等长身份，列表不能沿用上一身份的额度', () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'race001' } as const;
+    const file = path.join(createAcc(store, key.id), 'antigravity-oauth-token');
+    const db = store.accountDb;
+    db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: {
+      at: 100, login: { status: 'loggedIn' }, email: 'race001@example.com', quota: makeQuota({ at: 100 }),
+    } }]);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
+    try {
+      for (let i = 0; i < 400; i++) {
+        const original = i % 2 === 0;
+        fs.writeFileSync(file, JSON.stringify({ id_token_email: original ? 'race001@example.com' : 'race002@example.com' }));
+        expect(!!agy.list({ probe: false }).list[0].quota).toBe(original);
+      }
+    } finally { agy.dispose(); }
+  });
+
+  it('列表仅复用稳定凭据，近期改写、时钟回拨和未来修改时间均重读', () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const file = path.join(createAcc(store, 'stamp01'), 'antigravity-oauth-token');
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const read = vi.spyOn(fs, 'readFileSync');
+    const reads = () => read.mock.calls.filter(([p]) => p === file).length;
+    const list = () => agy.list({ probe: false });
+    try {
+      list(); list();
+      expect(reads()).toBe(2);
+      clock.mockReturnValue(now + 3000);
+      list(); list();
+      expect(reads()).toBe(3);
+      clock.mockReturnValue(now - 3000);
+      list();
+      expect(reads()).toBe(4);
+      clock.mockReturnValue(now + 3000);
+      fs.utimesSync(file, now / 1000, now / 1000 + 60);
+      list(); list();
+      expect(reads()).toBe(6);
+    } finally { read.mockRestore(); clock.mockRestore(); agy.dispose(); }
+  });
+
+  it('稳定凭据被等长同修改时间改写后不沿用旧身份，变更时间仍新时不复用，读取途中改写当次隐藏额度', () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'swap001' } as const;
+    const file = path.join(createAcc(store, key.id), 'antigravity-oauth-token');
+    const db = store.accountDb;
+    db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: {
+      at: 100, login: { status: 'loggedIn' }, email: 'swap001@example.com', quota: makeQuota({ at: 100 }),
+    } }]);
+    const save = (id: string) => {
+      fs.writeFileSync(file, JSON.stringify({ id_token_email: `${id}@example.com` }));
+      fs.utimesSync(file, 100, 100);
+    };
+    save('swap001');
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const original = fs.readFileSync;
+    const read = vi.spyOn(fs, 'readFileSync');
+    const reads = () => read.mock.calls.filter(([p]) => p === file).length;
+    const shown = () => !!agy.list({ probe: false }).list[0].quota;
+    try {
+      // 修改时间早已过去，但变更时间就在刚才，不能算稳定。
+      expect([shown(), shown(), reads()]).toEqual([true, true, 2]);
+      clock.mockReturnValue(now + 60_000);
+      expect([shown(), shown(), reads()]).toEqual([true, true, 3]);
+      save('swap002');
+      expect([shown(), reads()]).toEqual([false, 4]);
+      save('swap001');
+      read.mockImplementation(((target: fs.PathOrFileDescriptor, ...rest: never[]) => {
+        const data = original(target, ...rest);
+        if (target === file) save('swap002');
+        return data;
+      }) as typeof fs.readFileSync);
+      expect(shown()).toBe(false);
+    } finally { read.mockRestore(); clock.mockRestore(); agy.dispose(); }
+  });
+
+  it('等待代理时取消立即结束，不等代理恢复也不启动探测', async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const dir = createAcc(store, 'abort01');
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('fake probe'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', spawnProbe });
+    const previous = proxy.getProxyReadiness();
+    const abort = new AbortController();
+    try {
+      proxy.setProxyReadiness({ state: 'connecting', since: Date.now() });
+      let settled = false;
+      const pending = agy.probeDir(dir, abort.signal).then(() => {}, () => {}).then(() => { settled = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(false);
+      abort.abort();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(settled).toBe(true);
+      proxy.setProxyReadiness(previous);
+      await pending;
+      expect(spawnProbe).not.toHaveBeenCalled();
+    } finally { proxy.setProxyReadiness(previous); agy.dispose(); }
+  });
+
+  it('延后恢复时拒绝联网只跳过该账号，清空队列且不泄露原因', () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    for (const id of ['deny001', 'allow01']) {
+      fs.writeFileSync(path.join(createAcc(store, id), 'cosyee-reset-probe.json'), '{"enabled":true}');
+    }
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', hostBlocked: id => id === 'deny001' ? 'private' : undefined });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const runner = vi.fn(async () => false);
+    try {
+      agy.init();
+      expect(() => agy.bindQuotaRunner(runner)).not.toThrow();
+      expect(agy['pendingProbes'].size).toBe(0);
+      expect(store.accountDb.get({ family: 'agy', id: 'deny001' })?.observation?.resetProbe)
+        .toMatchObject({ enabled: true, state: 'idle' });
+      expect(runner.mock.calls).toHaveLength(1);
+      expect(warn.mock.calls).toEqual([['[agy] 恢复重置探测失败']]);
+      expect(store.accountDb.get({ family: 'agy', id: 'deny001' })?.observation?.resetProbe?.enabled).toBe(true);
+    } finally { warn.mockRestore(); agy.dispose(); }
+  });
+
+  it('周期采集读不到存活进程的额度不另起进程', async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'period01' } as const;
+    createAcc(store, key.id);
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('unexpected'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42],
+      probeStatus: async () => null, spawnProbe });
+    try {
+      expect(await agy.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, new AbortController().signal)).toBe(false);
+      expect(spawnProbe).not.toHaveBeenCalled();
+    } finally { agy.dispose(); }
+  });
+
+  it('存活读取期间撤销联网资格，不再回退启动探测', async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const id = 'guard03';
+    createAcc(store, id);
+    let blocked = false;
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('fake probe'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42], spawnProbe,
+      hostBlocked: () => blocked ? 'blocked' : undefined, probeStatus: async () => { blocked = true; return null; } });
+    agy.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
+    try {
+      expect(await agy['refreshQuotaNow'](id, () => true)).toBeNull();
+      expect(blocked).toBe(true);
+      expect(spawnProbe).not.toHaveBeenCalled();
+    } finally { agy.dispose(); }
+  });
+
+  it.each([true, false])('常规采集并入复查后关闭开关，读到额度：%s，照常入库且不另起进程', async found => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'shared01' } as const;
+    createAcc(store, key.id);
+    const db = store.accountDb;
+    const generation = db.get(key)!.generation;
+    const quota = makeQuota({ at: Date.now() + 1 });
+    let release!: () => void;
+    const reading = new Promise<void>(resolve => { release = resolve; });
+    const probeStatus = vi.fn(async () => { await reading; return found ? { email: null, quota } : null; });
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('fake probe'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42], probeStatus, spawnProbe });
+    const scheduler = new Scheduler();
+    const collector = new AccountCollector({ scheduler, get: k => db.get(k), supportsRefresh: () => true,
+      refresh: (k, g, signal) => agy.refreshSnapshot(k.id, g, signal) });
+    agy.bindQuotaRunner((id, g, manual, run) => collector.immediate({ family: 'agy', id }, g, manual, run));
+    try {
+      let alive = true;
+      const reset = agy['refreshQuotaNow'](key.id, () => alive);
+      await vi.waitFor(() => expect(probeStatus).toHaveBeenCalledOnce());
+      const normal = collector.immediate(key, generation, false, async () => { throw new Error('应合并到进行中的读取'); });
+      alive = false;
+      release();
+      expect(await normal).toBe(found);
+      expect(await reset).toBeNull();
+      expect(db.get(key)!.observation?.quota.fullAt).toBe(found ? quota.at : undefined);
+      expect(probeStatus).toHaveBeenCalledOnce();
+      expect(spawnProbe).not.toHaveBeenCalled();
+    } finally { collector.stop(); agy.dispose(); await scheduler.shutdown({ timeoutMs: 0 }); }
+  });
+
+  it.each([true, false])('回退等待代理期间关闭开关：%s，恢复后只允许有效复查启动', async disable => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const id = 'proxy01';
+    createAcc(store, id);
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('fake probe'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42],
+      probeStatus: async () => null, spawnProbe, runTest: successfulTest });
+    let pending!: Promise<boolean>;
+    agy.bindQuotaRunner((_id, _generation, _manual, run) => pending = run(new AbortController().signal));
+    const previous = proxy.getProxyReadiness();
+    const wait = vi.spyOn(proxy, 'waitProxyReady');
+    try {
+      proxy.setProxyReadiness({ state: 'connecting', since: Date.now() });
+      agy.setResetProbe(id, true);
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(1));
+      expect(spawnProbe).not.toHaveBeenCalled();
+      if (disable) agy.setResetProbe(id, false);
+      proxy.setProxyReadiness(previous);
+      await pending;
+      expect(spawnProbe).toHaveBeenCalledTimes(disable ? 0 : 1);
+    } finally { wait.mockRestore(); agy.dispose(); proxy.setProxyReadiness(previous); }
+  });
+
+  it.each(['补采返回前取消', '合并失败', '补采失败', '自己失败', '失败时取消', '新鲜命中', '已写未结束', '等待时推进', '自己执行', '自己未推进', '再次合并', '取消', '停机', '换代'] as const)('重置合并：%s', async mode => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'join001' } as const;
+    createAcc(store, key.id);
+    const db = store.accountDb;
+    const generation = db.get(key)!.generation;
+    const save = (at: number) => db.write([{ op: 'observe', key, generation, value: { at, quota: makeQuota({ at }) } }]);
+    const now = Date.now();
+    save(now - 1);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', now: () => now + 1,
+      livePids: () => [42], probeStatus: async () => ({ email: null, quota: makeQuota({ at: now + 1 }) }) });
+    let calls = 0;
+    let finish!: () => void;
+    const waiting = new Promise<void>(resolve => { finish = resolve; });
+    let alive = true;
+    agy.bindQuotaRunner(async (_id, _generation, _manual, run) => {
+      calls++;
+      if (mode === '自己失败') return run(AbortSignal.abort());
+      if (mode === '补采失败' || mode === '失败时取消' || (mode === '合并失败' && calls === 1)) return false;
+      if (mode === '自己未推进') {
+        await run(AbortSignal.abort());
+        return true;
+      }
+      if (mode === '补采返回前取消' && calls === 2) {
+        save(now);
+        alive = false;
+        return true;
+      }
+      if (mode === '再次合并') return true;
+      if (calls > 1 || mode === '自己执行') return run(new AbortController().signal);
+      if (mode !== '新鲜命中') await waiting;
+      return true;
+    });
+    try {
+      if (mode === '已写未结束') save(now);
+      const result = agy['refreshQuotaNow'](key.id, () => alive);
+      if (mode === '等待时推进') save(now);
+      if (mode === '取消' || mode === '失败时取消') alive = false;
+      if (mode === '停机') agy.dispose();
+      if (mode === '换代') db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
+      finish();
+      const expected = ['合并失败', '新鲜命中', '已写未结束', '自己执行'].includes(mode) ? now + 1 : mode === '等待时推进' ? now : undefined;
+      expect((await result)?.at).toBe(expected);
+      expect(calls).toBe(['补采返回前取消', '合并失败', '补采失败', '新鲜命中', '已写未结束', '再次合并'].includes(mode) ? 2 : 1);
+    } finally { agy.dispose(); }
+  });
+
   it('Agy 重置回执按需读取一次，连续状态只推进重置时间，隔离同名 Codex', async () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const key = { family: 'agy', id: 'reset01' } as const;
@@ -992,9 +1305,14 @@ describe('AgyAccounts.testAccount', () => {
     const runTest = vi.fn(successfulTest);
     const readTestQuota = vi.fn(async () => makeQuota({ at, h5ResetsAt: at + FIVE_HOURS_MS }));
     const agy = new AgyAccounts({
-      store, resolveAgy: () => '/fake/agy', spawnProbe, runTest, readTestQuota,
+      store, resolveAgy: () => '/fake/agy', spawnProbe, runTest, readTestQuota, livePids: () => [42],
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
-      probeStatus: async () => ({ email: null, quota: makeQuota({ at: clock.nowMs, h5ResetsAt: at + FIVE_HOURS_MS }) }),
+      probeStatus: async (_dir, pid) => pid === 42 ? null : ({ email: null, quota: makeQuota({ at: clock.nowMs, h5ResetsAt: at + FIVE_HOURS_MS }) }),
+    });
+    const collected = vi.fn();
+    agy.bindQuotaRunner((id, generation, manual, run) => {
+      collected(id, generation, manual);
+      return run(new AbortController().signal);
     });
     const list = vi.spyOn(agy, 'list');
     const snapshot = vi.spyOn(db, 'snapshot');
@@ -1028,7 +1346,8 @@ describe('AgyAccounts.testAccount', () => {
       await vi.waitFor(() => expect(db.get(key)?.observation?.resetProbe).toMatchObject({
         state: 'idle', lastRun: { ok: true },
       }));
-      // 只有随后的一分钟额度复查还走独立 ACP 探测。
+      expect(collected.mock.calls).toEqual([[key.id, db.get(key)!.generation, false]]);
+      expect(db.get(key)?.observation?.quota.fullAt).toBe(clock.nowMs);
       expect(spawnProbe).toHaveBeenCalledTimes(1);
       expect(proc.killed).toBe(true);
       await agy.waitCleanups();
@@ -1040,7 +1359,8 @@ describe('AgyAccounts.testAccount', () => {
   it('Agy 重复开启不重发，关闭后同代迟到的窗口不改写探测状态', async () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const key = { family: 'agy', id: 'reset04' } as const;
-    createAcc(store, key.id);
+    const dir = createAcc(store, key.id);
+    fs.writeFileSync(path.join(dir, 'cosyee-reset-probe.json'), '{"enabled":true}');
     const db = store.accountDb;
     const clock = new FakeClock();
     let resume!: () => void;
@@ -1052,7 +1372,10 @@ describe('AgyAccounts.testAccount', () => {
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
     try {
-      agy.setResetProbe(key.id, true);
+      agy.init();
+      expect(probeStatus).not.toHaveBeenCalled();
+      agy.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
+      expect(probeStatus).toHaveBeenCalledTimes(1);
       const revision = db.revision;
       agy.setResetProbe(key.id, true);
       expect(db.revision).toBe(revision);
@@ -1170,6 +1493,7 @@ describe('AgyAccounts.testAccount', () => {
       store, resolveAgy: () => '/fake/agy', runTest, readTestQuota, spawnProbe, probeStatus, livePids: () => [42],
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
+    agy.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
     try {
       agy.runResetProbe(key.id);
       await vi.waitFor(() => expect(agy.list({ probe: false }).list[0]?.resetProbe?.state).toBe('checking'));
@@ -1290,7 +1614,7 @@ describe('AgyAccounts.testAccount', () => {
     agy.dispose();
   });
 
-  it('testAccount：选最便宜低强度模型、发固定问候、截断回复、回读额度更新缓存、释放运行器、允许 disabled 与并发去重', async () => {
+  it('testAccount：选最便宜低强度模型、发固定问候、截断回复、回读额度只随诊断返回、释放运行器、允许 disabled 与并发去重', async () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     createAcc(store, 'acc001');
     store.setAccountDisabled('agy', 'acc001', true);
@@ -1314,8 +1638,9 @@ describe('AgyAccounts.testAccount', () => {
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ text: AGY_TEST_PROMPT }));
     expect(dispose).toHaveBeenCalledTimes(1);
 
-    // 缓存已更新
-    expect(agy.list({ probe: false }).list[0]?.quota?.groups[0]?.buckets[0]?.percent).toBe(12);
+    // 停用诊断不写当前值，重新启用也不能从管理器复活它。
+    store.setAccountDisabled('agy', 'acc001', false);
+    expect(agy.list({ probe: false }).list[0]?.quota).toBeNull();
 
     expect(accountUseCount(store.accountDb, { family: 'agy', id: 'acc001' })).toBe(0);
     agy.dispose();

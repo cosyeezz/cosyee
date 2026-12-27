@@ -46,7 +46,7 @@ export abstract class Session implements DriverSession {
   protected tools = new Set<string>();
   protected text = '';
   protected resources: ResolvedResources;
-  private chunk?: { type: string; text: string; id: string };
+  private chunk?: { type: string; text: string; id: string; assistantId?: string; start?: number };
   private opening?: Promise<void>;
   private closing?: Promise<void>;
   private draining?: { resume: () => void; result: Promise<void> };
@@ -156,25 +156,33 @@ export abstract class Session implements DriverSession {
     this.emit({ kind: 'message', data: { uuid: randomUUID(), session_id: this.spec.sessionId, parent_tool_use_id: null, ...data } });
   }
   private stream(event: Json) {
-    this.frame({ type: 'stream_event', api_message_id: this.chunk?.id, event });
+    this.frame({ type: 'stream_event', api_message_id: this.chunk?.id, event,
+      ...(this.chunk?.assistantId && { assistant_id: this.chunk.assistantId }) });
   }
   private flush() {
     if (!this.chunk) return;
-    const { id, type, text } = this.chunk;
+    const { id, type, text, assistantId, start } = this.chunk;
     this.stream({ type: 'content_block_stop', index: 0 });
-    this.frame({ type: 'assistant', message: { id, role: 'assistant', model: this.model, content: [{ type, [type]: text }] } });
+    this.frame({ type: 'assistant', ...(assistantId && { assistant_id: assistantId, assistant_start: start }), message: { id, role: 'assistant', model: this.model, content: [{ type, [type]: text }] } });
     this.stream({ type: 'message_stop' });
     this.chunk = undefined;
   }
-  protected delta(value: string, thinking = false) {
+  protected delta(value: string, thinking = false, assistantId?: string) {
     if (!value || typeof value !== 'string') return;
+    // 原生编号可能跨工具复用，流式消费者没有 assistant/tool_result 行。
+    if (assistantId) assistantId = `${this.finishedTools.size + this.tools.size}:${assistantId}`;
     const type = thinking ? 'thinking' : 'text';
     if (type !== this.chunk?.type) {
       this.flush();
-      this.chunk = { type, text: '', id: 'msg_' + randomUUID() };
+      this.chunk = { type, text: '', id: 'msg_' + randomUUID(), assistantId };
       if (!thinking) this.text = '';
       this.stream({ type: 'message_start', message: { id: this.chunk.id, role: 'assistant', model: this.model, content: [] } });
       this.stream({ type: 'content_block_start', index: 0, content_block: { type, [type]: '' } });
+    }
+    // 同一显示块可能合并多条原生消息，投影仅需最后一条的起点，不拆块。
+    if (assistantId && assistantId !== this.chunk.assistantId) {
+      this.chunk.assistantId = assistantId;
+      this.chunk.start = this.chunk.text.length;
     }
     this.chunk.text += value;
     if (!thinking) this.text += value;

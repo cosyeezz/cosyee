@@ -181,7 +181,7 @@ export class CodexSession extends Session {
   private delegateForceRelease = false;
   private opening = true;
   private legacy = false;
-  private delta = new Set<string>();
+  private delta = new Map<string, string>();
   private output = new Map<string, string>();
   private files = new Set<string>();
   private exits = new Map<string, number>();
@@ -360,11 +360,6 @@ export class CodexSession extends Session {
     const textOnly = this.sessionSpec.persistence === 'ephemeral' || Boolean(this.sessionSpec.launch.textOnly);
     const requested = this.spec.effort;
     const effort = requested && (!entry || entry.efforts.includes(requested)) ? requested : entry?.defaultEffort ?? entry?.efforts[0];
-    if (!textOnly && normal.length && this.sessionSpec.policy.hostReminders) {
-      const reminders = await this.reminders();
-      if (reminders.length) hidden.unshift({ messageId: 'cosyee-hidden:' + t.turnId, source: 'system',
-        content: reminders.map(text => ({ type: 'text', text })) });
-    }
     this.checkIdle();
     this.reset(t);
     const modelChanged = model !== this.model;
@@ -405,6 +400,11 @@ export class CodexSession extends Session {
       if (this.started) this.finish('failed', e);
       else { this.rejected(); throw e; }
     }
+  }
+
+  protected override finish(reason?: string, error?: unknown) {
+    this.delta.clear();
+    super.finish(reason, error);
   }
 
   private reset(prompt?: Prompt, spontaneous = false) {
@@ -661,8 +661,8 @@ export class CodexSession extends Session {
     switch (method) {
       case N.agentMessageDelta:
       case N.planDelta:
-        this.delta.add(p.itemId);
-        this.frame({ type: 'textDelta', text: p.delta });
+        this.delta.set(p.itemId, (this.delta.get(p.itemId) ?? '') + p.delta);
+        this.frame({ type: 'textDelta', text: p.delta, itemId: p.itemId });
         break;
       case N.reasoningSummaryDelta:
       case N.reasoningTextDelta: this.frame({ type: 'thinkingDelta', text: p.delta }); break;
@@ -795,7 +795,13 @@ export class CodexSession extends Session {
         break;
       case 'agentMessage':
       case 'plan':
-        if (done && !this.delta.has(id) && item.text) this.frame({ type: 'textDelta', text: item.text });
+        if (done) {
+          const sent = this.delta.get(id) ?? '';
+          this.delta.delete(id);
+          if (typeof item.text === 'string' && item.text.length > sent.length && item.text.startsWith(sent)) {
+            this.frame({ type: 'textDelta', text: item.text.slice(sent.length), itemId: id });
+          }
+        }
         break;
       case 'commandExecution': {
         const { name, command } = unwrapShellCommand(item.command ?? '');
@@ -990,8 +996,6 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
       }
     },
     async quota(a) {
-      const hit = pool.rates.get(a.accountId);
-      if (hit && Date.now() - hit.at < 60000) return hit.windows;
       const rawAccGen = await ctx.host.call('accountGeneration', {}).catch(() => null);
       const accountGen = typeof rawAccGen === 'number' && Number.isInteger(rawAccGen) ? rawAccGen : undefined;
       return probe(a, async rpc => {
@@ -999,9 +1003,7 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
         if (account?.type === 'apiKey') return null;
         const raw = await rpc.call('account/rateLimits/read', {});
         void ctx.host.call('observeRateLimits', accountGen !== undefined ? { raw, generation: accountGen } : raw).catch(() => {});
-        const windows = limits(raw);
-        if (windows) pool.rates.set(a.accountId, { windows, at: Date.now() });
-        return windows;
+        return limits(raw);
       });
     },
     async inspect(a, op) {
@@ -1012,10 +1014,7 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
         return probe(a, async rpc => {
           const { account } = await rpc.call('account/read', { refreshToken: false });
           if (account?.type === 'apiKey') return null;
-          const raw = await rpc.call('account/rateLimits/read', {});
-          const windows = limits(raw);
-          if (windows) pool.rates.set(a.accountId, { windows, at: Date.now() });
-          return raw;
+          return rpc.call('account/rateLimits/read', {});
         });
       }
       throw fault('UNSUPPORTED', '不支持该探测操作');

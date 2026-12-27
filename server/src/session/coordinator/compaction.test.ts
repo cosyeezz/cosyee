@@ -11,6 +11,7 @@ function setup(saved?: CompactionRecord) {
   const box = { saved, running: false, steerable: false, suspended: false, allowed: true, completed: false, more: false };
   const progress: CompressionProgress[] = [];
   const io = {
+    snapshot: () => ({ engine: 'pi', accountId: 'a', queueMessageIds: [], backgroundTaskIds: [], delegateConversationIds: [], unreadResultIds: [] }),
     read: () => box.saved, write: (r: CompactionRecord | null) => { box.saved = r ?? undefined; },
     running: () => box.running, steerable: () => box.steerable, suspended: () => box.suspended, allowed: () => box.allowed,
     holdQueued: vi.fn(), unhold: vi.fn(),
@@ -33,6 +34,221 @@ function setup(saved?: CompactionRecord) {
 
 beforeEach(() => { vi.useFakeTimers({ now: 1_000 }); });
 afterEach(() => { vi.useRealTimers(); });
+
+it('压缩阶段和清理均写库失败：不发命令，记录两次错误，放行并结束等待', async () => {
+  const t = setup();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    t.flow.start('manual');
+    await flush();
+    t.read();
+    t.io.write = record => { throw Error(record ? '保存失败' : '清理失败'); };
+    await t.end();
+    expect(t.io.compact).not.toHaveBeenCalled();
+    expect(t.flow.active).toBe(false);
+    expect(t.progress.at(-1)).toMatchObject({ phase: 'failed' });
+    expect(t.io.release).toHaveBeenCalledOnce();
+    expect(t.io.settled.mock.calls).toEqual([[false]]);
+    expect(warn.mock.calls.flat().join(' ')).toMatch(/保存失败.*清理失败/);
+  } finally { warn.mockRestore(); }
+});
+
+describe('写库故障', () => {
+  beforeEach(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  function counts(t: ReturnType<typeof setup>, failed: number, release: number, settled: boolean[], commands: number) {
+    expect(t.phases().filter(p => p === 'failed')).toHaveLength(failed);
+    expect(t.io.release).toHaveBeenCalledTimes(release);
+    expect(t.io.settled.mock.calls).toEqual(settled.map(ok => [ok]));
+    expect(t.io.compact).toHaveBeenCalledTimes(commands);
+    expect(t.flow.active).toBe(false);
+  }
+
+  it.each(['open', 'request', 'usage', 'quota', 'check', 'compact'])('%s 写失败只放弃一次，不继续推进', async point => {
+    const t = setup();
+    const write = t.io.write;
+    t.io.write = r => {
+      if (r && (point === 'check' || point === 'compact' ? r.stage === point : true)) throw Error(point);
+      write(r);
+    };
+    if (point === 'request') t.flow.request('重点');
+    else if (point === 'usage') t.flow.usage(95, 100);
+    else t.flow.start(point === 'quota' ? 'quota' : 'manual');
+    if (point === 'compact') {
+      t.read();
+      t.box.running = false;
+      t.flow.turnEnd(ok);
+    }
+    // 失败后同一事件栈内的回合结束也不能再次推进。
+    expect(t.flow.turnEnd(ok)).toBe(false);
+    await flush();
+    expect(t.io.tidy).toHaveBeenCalledTimes(point === 'compact' ? 1 : 0);
+    expect(t.flow.turnEnd(ok)).toBe(false);
+    expect(t.box.saved).toBeUndefined();
+    counts(t, 1, point === 'quota' ? 0 : 1, [false], 0);
+  });
+
+  it('追加重点和 tidyRead 写失败仍以最新内存压缩', async () => {
+    const t = setup();
+    t.flow.start('manual', '甲');
+    const write = t.io.write;
+    t.io.write = r => { if (r?.stage === 'check') throw Error('追加'); write(r); };
+    t.flow.start('manual', '乙');
+    t.flow.request('模型');
+    t.read(true);
+    expect(t.box.saved).toMatchObject({ userFocus: '甲', resume: false });
+    await t.end();
+    await t.end(packed);
+    expect(t.io.compact.mock.calls).toEqual([['模型 甲 乙']]);
+    expect(t.box.saved).toMatchObject({ stage: 'inject', resume: true });
+    counts(t, 0, 0, [true], 1);
+  });
+
+  it.each([false, true])('inject 写失败仍带回，重启按 callAt 核对不重压（暂停 %s）', async suspended => {
+    const t = setup();
+    t.flow.request('重点');
+    await t.end();
+    const disk = t.box.saved!;
+    t.io.write = () => { throw Error('inject'); };
+    t.box.suspended = suspended;
+    if (!suspended) t.flow.compaction({ trigger: 'auto', phase: 'done', afterTokens: 42 }, Date.now());
+    await t.end(packed);
+    expect(t.flow.injecting?.stage).toBe('inject');
+    if (suspended) { t.box.suspended = false; t.flow.recover(); await flush(); }
+    else expect(t.flow.injecting?.after).toBe(42);
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+    expect(t.phases().filter(p => p === 'done')).toHaveLength(1);
+    expect(t.box.saved).toBe(disk);
+    expect(disk.stage).toBe('compact');
+    counts(t, 0, 0, [true], 1);
+    t.flow.dispose();
+    const u = setup(disk);
+    u.box.completed = true;
+    u.flow.recover();
+    await flush();
+    expect(u.io.completed.mock.calls).toEqual([[disk.callAt]]);
+    expect(u.box.saved?.stage).toBe('inject');
+    expect(u.io.deliver).toHaveBeenCalledOnce();
+    counts(u, 0, 0, [true], 0);
+  });
+
+  it('native 首写 inject 失败仍插话，不重复收尾', async () => {
+    const t = setup();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.io.write = () => { throw Error('native'); };
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, Date.now());
+    await flush();
+    expect(t.box.saved).toBeUndefined();
+    expect(t.flow.injecting?.origin).toBe('native');
+    expect(t.io.steerContext.mock.calls).toEqual([[t.flow.injecting]]);
+    expect(t.phases()).toEqual(['done']);
+    counts(t, 0, 0, [], 0);
+  });
+
+  it('native 插话失败只记日志，留给下一条消息带回，不再报一次完成', async () => {
+    const t = setup();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.io.steerContext.mockRejectedValueOnce(Error('投递不明'));
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, Date.now());
+    await flush();
+    expect(console.warn).toHaveBeenCalledWith('压缩后插话失败', '投递不明');
+    expect(t.phases()).toEqual(['done']);
+    expect(t.flow.injecting?.origin).toBe('native');
+    counts(t, 0, 0, [], 0);
+  });
+
+  it.each(['publish', 'release', '同步 release', 'settled'])('收尾时 %s 抛错，其余两步照常各做一次', async point => {
+    const t = setup();
+    t.io.write = () => { throw Error('保存失败'); };
+    const publish = t.io.publish;
+    if (point === 'publish') t.io.publish = p => { publish(p); throw Error(point); };
+    else if (point === 'release') t.io.release.mockRejectedValueOnce(Error(point));
+    else if (point === '同步 release') t.io.release.mockImplementationOnce(() => { throw Error(point); });
+    else t.io.settled.mockImplementationOnce(() => { throw Error(point); });
+    t.flow.start('manual');
+    await flush();
+    counts(t, 1, 1, [false], 0);
+    expect(vi.mocked(console.warn).mock.calls.flat()).toContain(point);
+  });
+
+  it('带回内容时投递失败：按已压完收尾并结束等待，内容留给下一条', async () => {
+    const t = setup();
+    t.flow.request('重点');
+    await t.end();
+    t.io.deliver.mockRejectedValueOnce(Error('投递失败'));
+    await t.end(packed);
+    expect(t.phases().at(-1)).toBe('done');
+    expect(t.flow.injecting).toBeDefined();
+    counts(t, 0, 0, [true], 1);
+  });
+
+  it('每次通知都抛错，仍能压完、带回并结束等待', async () => {
+    const t = setup();
+    const publish = t.io.publish;
+    t.io.publish = p => { publish(p); throw Error('通知'); };
+    t.flow.start('manual');
+    await flush();
+    t.read();
+    await t.end();
+    await t.end(packed);
+    expect(t.phases()).toEqual(['waiting', 'check', 'compact', 'inject', 'done']);
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+    counts(t, 0, 0, [true], 1);
+  });
+
+  it('引擎自己压缩时通知抛错，仍留下待带回的内容并插话', async () => {
+    const t = setup();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.io.publish = () => { throw Error('通知'); };
+    expect(() => t.flow.compaction({ trigger: 'auto', phase: 'running' }, 1)).not.toThrow();
+    expect(() => t.flow.compaction({ trigger: 'auto', phase: 'failed' }, 1)).not.toThrow();
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, 1);
+    await flush();
+    expect(t.flow.injecting?.origin).toBe('native');
+    expect(t.io.steerContext).toHaveBeenCalledOnce();
+  });
+
+  it('完成通知抛错也只报一次完成，并结束等待', async () => {
+    const t = setup();
+    t.flow.request('重点');
+    await t.end();
+    const publish = t.io.publish;
+    t.io.publish = p => { publish(p); if (p.phase === 'done') throw Error('通知'); };
+    await t.end(packed);
+    expect(t.phases().filter(p => p === 'done')).toHaveLength(1);
+    counts(t, 0, 0, [true], 1);
+  });
+
+  it.each([false, true])('清除失败只重试清库，不重做；新记录覆盖 %s', async replace => {
+    const t = setup();
+    t.flow.request('旧');
+    const old = t.box.saved;
+    const write = t.io.write;
+    t.io.write = () => { throw Error('清除'); };
+    await t.end(failed);
+    const read = vi.spyOn(t.io, 'read');
+    t.flow.recover();
+    expect(t.io.unhold).toHaveBeenCalledOnce();
+    expect(read).not.toHaveBeenCalled();
+    expect(t.box.saved).toBe(old);
+    counts(t, 1, 1, [false], 0);
+    t.io.write = write;
+    if (replace) { t.flow.request('新'); t.box.running = true; }
+    t.flow.recover();
+    expect(read).not.toHaveBeenCalled();
+    if (replace) {
+      expect(t.box.saved?.focus).toBe('新');
+      await t.end();
+      await t.end(packed);
+      counts(t, 1, 1, [false, true], 1);
+    } else {
+      expect(t.box.saved).toBeUndefined();
+      expect(t.io.unhold).toHaveBeenCalledTimes(2);
+      counts(t, 1, 1, [false], 0);
+    }
+  });
+});
 
 describe('正常流程', () => {
   it('手动：整理、压缩、带回纪要，内部回合都不外报', async () => {

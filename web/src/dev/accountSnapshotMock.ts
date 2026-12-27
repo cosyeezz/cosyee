@@ -80,7 +80,7 @@ export function mockQuota(row: AccountRow): UnifiedQuotaSnapshot {
         usedPercent: null, rejected: false, resetsAt: null, sampledAt: q.sampledAt, severity: dshBalanceLow(balance) ? 'critical' : 'normal', unavailableReason: null }));
       return { ...q, unavailableReason: null };
   }
-  q.windows = ws.filter(w => w.percent >= 0 && w.percent <= 100).map(w => ({ ...w, rejected: w.rejected === true, usedPercent: w.percent, sampledAt: q.sampledAt,
+  q.windows = ws.filter(w => w.percent === null || (w.percent >= 0 && w.percent <= 100)).map(w => ({ ...w, rejected: w.rejected === true, usedPercent: w.percent, sampledAt: q.sampledAt,
     kind: w.label === '5h' ? 'session' : w.label === '本周' ? 'weekly' : family === 'kiro' ? 'monthly' : w.key.startsWith('cr:') ? 'credit' : 'scoped', unavailableReason: null }));
   if (q.windows.length) q.unavailableReason = null;
   return q;

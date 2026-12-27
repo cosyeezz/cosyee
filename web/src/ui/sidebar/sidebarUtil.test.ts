@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SessionSummary, Workspace } from '@cosyee/shared';
 import { COLLAB_GROUP_KEY, EVOLVE_GROUP_KEY, evolveGroup, displayTitle, excludePinned, filterByTitle, collabGroup, groupByWorkspace, isCollabSession, nestAcross, nestOrigins, samePath, workspaceName, type SubGroup } from './sidebarUtil';
 
-const mk = (id: string, title: string): SessionSummary => ({ id, cwd: 'F:\\a', title, lastActiveAt: 0, dot: null, pinned: null });
+const mk = (id: string, title: string): SessionSummary => ({ phase: 'idle', id, cwd: 'F:\\a', title, lastActiveAt: 0, dot: null, pinned: null });
 
 describe('sidebarUtil', () => {
   it('samePath 不区分大小写，忽略末尾分隔符，空值为 false', () => {

@@ -142,7 +142,7 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
   }
 
   return {
-    type, label, icon: type, history: 'runtime', accounts, directory, site, createDriver, watchAccounts: options.watchAccounts,
+    type, label, icon: type, history: ADAPTER_DECLARATIONS[type].history, accounts, directory, site, createDriver, watchAccounts: options.watchAccounts,
     capabilities: [...REQUIRED_CAPS, ...ADAPTER_DECLARATIONS[type].optional].map(id => ({ id, version: 1 })),
     async defaultAccount({ preferDelegate }) {
       const entries = list();

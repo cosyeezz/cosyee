@@ -36,6 +36,7 @@ const baseMeta: FlowMeta = {
 };
 
 const mkSession = (id: string, title: string, dot: SessionSummary['dot'] = null): SessionSummary => ({
+  phase: 'idle',
   id,
   cwd: '/w',
   title,

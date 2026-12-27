@@ -6,7 +6,7 @@ import { DeliveryLane, type EnginePort } from '../engine/runtime/deliveryLane.js
 import type { SendResult } from '@cosyee/shared';
 import { fault } from '../engine/contract.js';
 import type { DeliveryChoice, DeliveryClaim } from '../engine/runtime/deliveryReceipts.js';
-import type { Store } from '../engine/runtime/store.js';
+import type { OpeningLookup, Store } from '../engine/runtime/store.js';
 import type { Accepted, HoldReason, IncomingMessage, Mailbox, Result } from './types.js';
 
 const HOLD_ORDER: readonly HoldReason[] = ['compact', 'handoff', 'switch', 'env', 'restart', 'imported', 'binding'];
@@ -74,8 +74,11 @@ export interface MailboxDeliveryPort {
 }
 
 export interface MailboxEnvPort {
-  /** 只读判断该会话是否需等环境（如账号在虚拟机且虚拟机未就绪）。Mailbox 自身不启动虚拟机。 */
-  needsWait(sessionId: string): boolean;
+  /**
+   * 只读判断该会话是否需等环境（如账号在虚拟机且虚拟机未就绪）。Mailbox 自身不启动虚拟机。
+   * 受理时记下的启动信息一律经 openingOf 取，目录批量判断时由信箱换成整批结果。
+   */
+  needsWait(sessionId: string, openingOf: OpeningLookup): boolean;
   /** 环境就绪通知；传 sessionId 表示单会话，省略表示检查所有等待环境的会话。 */
   onReady?(cb: (sessionId?: string) => void, onWaiting?: () => void): () => void;
 }
@@ -243,6 +246,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly sessionHolds = new Map<string, Set<HoldReason>>();
   /** 按消息记录准备/预留/投递失败原因，只挂在出错的那条消息上 */
   private readonly itemErrors = new Map<string, Map<string, string>>();
+  /** 用户又发过消息的队首：下次重投允许再次报告同一原因。原错误保留，队首仍被暂扣时照样可见。 */
+  private readonly reraise = new Map<string, string>();
   /** 每会话串行泵送，防止并发投递破坏顺序 */
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpAgain = new Set<string>();
@@ -267,7 +272,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly earlyUsers = new Set<string>();
 
   constructor(deps: MailboxDeps) {
-    super(deps.store, deps.env && (id => deps.env!.needsWait(id)));
+    super(deps.store, deps.env && ((id, openingOf) => deps.env!.needsWait(id, openingOf)));
     this.closed = !!deps.startClosed;
     this.delivery = deps.delivery;
     this.deliveryGuard = deps.deliveryGuard;
@@ -720,6 +725,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.sessionHolds.delete(id);
     this.flowHolds.delete(id);
     this.itemErrors.delete(id);
+    this.reraise.delete(id);
     for (const [attempt, session] of this.awaitingStart) if (session === id) this.awaitingStart.delete(attempt);
   }
 
@@ -735,9 +741,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 仅读取已记录的暂扣原因（内存态 + 持久项上保存的原因），不含实时环境判断 */
-  private recordedHoldReasons(sessionId: string): HoldReason[] {
+  private recordedHoldReasons(sessionId: string, items = this.store.heldItems(sessionId)): HoldReason[] {
     const reasons = new Set<HoldReason>(this.sessionHolds.get(sessionId) ?? []);
-    for (const item of this.store.heldItems(sessionId)) {
+    for (const item of items) {
       for (const r of readItemHoldReasons(item)) reasons.add(r);
     }
     return normalizeReasons(reasons);
@@ -760,9 +766,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return false;
   }
 
-  private effectiveHoldReasons(sessionId: string): HoldReason[] {
-    const reasons = new Set<HoldReason>(this.recordedHoldReasons(sessionId));
-    if (this.liveEnvNeedsWait(sessionId)) reasons.add('env');
+  private effectiveHoldReasons(sessionId: string, items?: EngineQueueItem[], openingOf?: OpeningLookup): HoldReason[] {
+    const reasons = new Set<HoldReason>(this.recordedHoldReasons(sessionId, items));
+    if (this.liveEnvNeedsWait(sessionId, openingOf)) reasons.add('env');
     return normalizeReasons(reasons);
   }
 
@@ -770,8 +776,34 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return this.store.receipts.hasPending(sessionId);
   }
 
+  private pendingFrom(id: string, batch?: { pending: ReadonlySet<string>; receipts: ReadonlySet<string> }) {
+    return this.isIsolated(id) || (batch ? batch.pending.has(id) : this.store.pending(id, true, 1).length > 0)
+      || (batch ? batch.receipts.has(id) : this.store.receipts.hasPending(id));
+  }
+
   hasPending(sessionId: string): boolean {
-    return this.isIsolated(sessionId) || this.store.pending(sessionId, true, 1).length > 0 || this.store.receipts.hasPending(sessionId);
+    return this.pendingFrom(sessionId);
+  }
+
+  /** undefined 表示无待投递，空数组表示有待投递但未扣。逐会话解析，损坏不波及同批其他会话。 */
+  directoryPending() {
+    const { pending, held, corrupt } = this.store.directoryInputs();
+    const batch = { pending, receipts: new Set(this.store.receipts.pendingSessions().map(row => row.sessionId)) };
+    // 只有判断环境等待时才用得到，用到才读，整批只读一次；读失败也记住，不逐会话重试。
+    let openings: { rows: ReturnType<Store['openings']> } | { error: unknown } | undefined;
+    const openingOf: OpeningLookup = id => {
+      if (!openings) {
+        try { openings = { rows: this.store.openings() }; }
+        catch (error) { openings = { error }; }
+      }
+      if ('error' in openings) throw openings.error;
+      return openings.rows.get(id);
+    };
+    return (id: string) => {
+      if (corrupt.has(id)) throw new SyntaxError(`会话 ${id} 的待投递消息损坏`);
+      if (!this.pendingFrom(id, batch)) return undefined;
+      return this.effectiveHoldReasons(id, held.get(id)?.map(item => JSON.parse(item)) ?? [], openingOf);
+    };
   }
 
   /** 返回该会话当前第一条记录的错误原因（兼容上层汇总查询） */
@@ -810,13 +842,15 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return true;
     });
     if (!inserted) return { messageId: m.messageId, duplicate: true };
-    if (user) this.userReady(m.sessionId);
+    if (user) {
+      this.userReady(m.sessionId);
+      // 上层受理后会清掉旧停止提示；自动唤醒仍按原因去重。
+      const head = this.store.pending(m.sessionId, true, 1)[0];
+      if (head && this.getItemError(m.sessionId, head.messageId)) this.reraise.set(m.sessionId, head.messageId);
+    }
     if (envWait && !this.disposed) this.addSessionHold(m.sessionId, 'env');
     this.onQueueChange?.(m.sessionId);
     if (!this.disposed && holds.length === 0 && !this.store.receipts.hasPending(m.sessionId)) {
-      // 新消息受理后会清除旧停止提示，队首重投时允许再次报告同一原因；自动唤醒仍去重。
-      const head = user && this.store.pending(m.sessionId, true, 1)[0];
-      if (head) this.clearItemError(m.sessionId, head.messageId);
       this.wakeHead(m.sessionId);
     }
     return { messageId: m.messageId, duplicate: false, ...(holds.length && { held: holds }) };
@@ -1002,6 +1036,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (empty) {
       this.removeSessionHold(sessionId, 'env');
       this.itemErrors.delete(sessionId);
+      this.reraise.delete(sessionId);
       this.onQueueEmpty?.(sessionId);
     }
     this.onQueueChange?.(sessionId);
@@ -1560,7 +1595,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
     if (this.disposed) return 'disposed';
     // 队首原件可能被反复唤醒；相同原因沿用本次进程的快照，不重复推送。
-    if (prepared.status === 'deferred' && prepared.error && !prepared.holdReason &&
+    const again = this.reraise.get(sessionId) === item.messageId && this.reraise.delete(sessionId);
+    if (!again && prepared.status === 'deferred' && prepared.error && !prepared.holdReason &&
         this.getItemError(sessionId, item.messageId) === prepared.error) {
       return this.isStillPending(sessionId, item.messageId) ? 'deferred' : 'changed';
     }
@@ -1778,6 +1814,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   private clearItemError(sessionId: string, messageId: string): void {
+    if (this.reraise.get(sessionId) === messageId) this.reraise.delete(sessionId);
     const map = this.itemErrors.get(sessionId);
     if (!map) return;
     map.delete(messageId);

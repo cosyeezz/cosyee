@@ -23,6 +23,7 @@ vi.mock('../ui/layout/AppShell', () => ({
 
 const at = Date.UTC(2026, 10, 16, 10);
 const session: SessionSummary = {
+  phase: 'idle',
   id: 's1', cwd: '/mock', title: '模拟会话', lastActiveAt: at, dot: null, pinned: null,
   engine: 'codex', account: 'default', config: { engine: 'codex', model: 'astra', effort: 'high' },
 };

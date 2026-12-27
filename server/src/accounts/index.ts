@@ -41,6 +41,7 @@ import {
   TEST_PROMPT,
   TEST_TIMEOUT_MS,
   claudeUsageToSnapshot,
+  readResetSample,
   pickClaudeTestModel,
   readResetProbeEnabled,
   toLastTest,
@@ -559,7 +560,7 @@ export class Accounts {
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.resetProbe = new ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>({
       testAccount: (id) => this.runTestAccount(id, false),
-      readWindow: async id => claudeUsageToSnapshot(await this.refreshUsage(id), this.now()),
+      readWindow: async (id, alive) => claudeUsageToSnapshot(await this.refreshUsage(id, undefined, undefined, alive), this.now()),
       getCachedWindow: id => claudeUsageToSnapshot(this.observedUsage(id), this.now()),
       extractWindow: (res, at) => claudeUsageToSnapshot(res.usage, at),
       backend: 'claude',
@@ -633,13 +634,18 @@ export class Accounts {
     return q.value && 'kind' in q.value && q.value.kind === claudeKey(id).family ? q.value.info : null;
   }
 
-  private async refreshUsage(id: string, generation?: number, signal?: AbortSignal): Promise<UsageInfo | null> {
+  private async refreshUsage(id: string, generation?: number, signal?: AbortSignal, alive?: () => boolean): Promise<UsageInfo | null> {
     const row = this.record(id);
     if (!row || row.api || this.noHost(row.dir) || this.deps.hostBlocked?.(id) || !this.quotaRunner
       || (generation === undefined ? row.disabled : generation !== row.generation)
       || signal?.aborted || !this.current(id, row.generation)) return null;
     const before = row.observation?.quota.fullAt ?? -1;
-    const ok = await this.quotaRunner(id, row.generation, signal);
+    const runner = this.quotaRunner;
+    if (alive) return readResetSample(started => runner(id, row.generation, signal, started),
+      () => alive() && !signal?.aborted && this.current(id, row.generation) && !this.deps.hostBlocked?.(id),
+      () => (this.record(id)?.observation?.quota.fullAt ?? -1) <= before
+        ? undefined : this.observedUsage(id, row.generation, before));
+    const ok = await runner(id, row.generation, signal);
     return ok && !signal?.aborted ? this.observedUsage(id, row.generation, before) : null;
   }
 

@@ -247,7 +247,7 @@ describe('Transcripts', () => {
   });
 
   it('history 过滤个人信息条目', async () => {
-    const h = await sessions.transcripts.history(SID, CWD);
+    const h = (await sessions.history(SID, CWD)).entries!;
     const s = JSON.stringify(h);
     expect(s).not.toContain('accountUuid');
     expect(h.some((e) => e.type === 'attachment' && e.attachment?.type !== 'queued_command')).toBe(false);
@@ -255,13 +255,13 @@ describe('Transcripts', () => {
   });
 
   it('history：会话不存在抛 404；路径穿越的 id 被拒绝', async () => {
-    await expect(sessions.transcripts.history('00000000-0000-4000-8000-0000000000ff', CWD)).rejects.toMatchObject({ status: 404 });
-    await expect(sessions.transcripts.history('../../x', CWD)).rejects.toMatchObject({ status: 404 });
+    await expect(sessions.history('00000000-0000-4000-8000-0000000000ff', CWD)).rejects.toMatchObject({ status: 404 });
+    await expect(sessions.history('../../x', CWD)).rejects.toMatchObject({ status: 404 });
   });
 
   it('historyVersioned：版本没变只回 unchanged；文件追加后版本变化并返回条目', async () => {
     const a = await sessions.historyVersioned(SID, CWD);
-    expect(a.entries).toEqual(await sessions.transcripts.history(SID, CWD));
+    expect(a.entries).toEqual((await sessions.history(SID, CWD)).entries);
     expect(a.version).toMatch(/^\d+\.\d+\./);
     expect(a.replies).toEqual({});
     expect(await sessions.historyVersioned(SID, CWD, a.version)).toEqual({ version: a.version, unchanged: true, replies: {}, translations: {} });

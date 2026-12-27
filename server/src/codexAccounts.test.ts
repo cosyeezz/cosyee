@@ -562,6 +562,26 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     } finally { acc.dispose(); }
   });
 
+  it.each(['合并失败', '自己失败', '合并时取消'])('Codex 重置复查：%s', async mode => {
+    const readRateLimits = vi.fn(async () => null);
+    const { acc, baseHome } = setup({ readRateLimits }, true);
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    let alive = true;
+    let calls = 0;
+    acc.bindQuotaRunner(async (_id, _generation, _manual, run) => {
+      if (++calls === 1 && mode !== '自己失败') {
+        if (mode === '合并时取消') alive = false;
+        return false;
+      }
+      return run(new AbortController().signal);
+    });
+    try {
+      expect(await acc['refreshQuotaNow']('default', false, undefined, () => alive)).toBeNull();
+      expect(calls).toBe(mode === '合并失败' ? 2 : 1);
+      expect(readRateLimits).toHaveBeenCalledTimes(mode === '合并时取消' ? 0 : 1);
+    } finally { acc.dispose(); }
+  });
+
   function bindService(acc: CodexAccounts) {
     const db = store.accountDb;
     const scheduler = new Scheduler();

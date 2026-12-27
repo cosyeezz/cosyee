@@ -57,7 +57,7 @@ export function adapter(type: Family, o: AdapterOptions,
   driver: (ctx: Parameters<EngineAdapter['createDriver']>[0], cli?: Cli) => ReturnType<EngineAdapter['createDriver']>,
   call?: (op: string, account: AccountRef) => Promise<unknown>): EngineAdapter {
   const label = ENGINE_LABELS[type];
-  const { optional } = ADAPTER_DECLARATIONS[type];
+  const { optional, history } = ADAPTER_DECLARATIONS[type];
   const ref = (accountId: string) => ({ machine: o.machine, type, accountId });
   const login = o.login;
   const hasLogin = typeof login === 'function';
@@ -76,7 +76,7 @@ export function adapter(type: Family, o: AdapterOptions,
     return a;
   }
   return {
-    type, label, icon: type, history: 'runtime',
+    type, label, icon: type, history,
     // 能力声明与实现一致：没有注入 login 实现就不声明；注入后声明并暴露 login。
     capabilities: declaredCaps.map(id => {
       const disabledReason = o.disabledCapabilities?.[id];

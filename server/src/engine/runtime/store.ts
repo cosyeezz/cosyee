@@ -14,6 +14,7 @@ import { DeliveryReceipts, deliveryRows } from './deliveryReceipts.js';
 export interface Opening {
   cwd: string; engine: MainEngineId; machine: string; accountId: string; isNew: boolean; at: number;
 }
+export type OpeningLookup = (sessionId: string) => Opening | undefined;
 
 export interface RecordData extends Omit<OpenSession, 'parent'> {
   sessionId: string;
@@ -347,10 +348,18 @@ export class Store {
   hasSendIntent(s: string, id: string, raw: string) {
     return !!this.sql(`SELECT 1 FROM operations WHERE s=? AND kind='send' AND id=? AND data=?`).get(s, id, raw);
   }
+  private readonly openingRow = (row: Record<string, unknown>): Opening => ({
+    cwd: String(row.cwd), engine: row.engine as MainEngineId, machine: String(row.machine),
+    accountId: String(row.accountId), isNew: !!row.isNew, at: Number(row.at),
+  });
   opening(s: string): Opening | undefined {
     const row = this.sql('SELECT cwd,engine,machine,accountId,isNew,at FROM openings WHERE s=?').get(s);
-    return row && { cwd: String(row.cwd), engine: row.engine as MainEngineId, machine: String(row.machine),
-      accountId: String(row.accountId), isNew: !!row.isNew, at: Number(row.at) };
+    return row && this.openingRow(row);
+  }
+  /** 目录批量判断用，一次取全，不逐会话查。 */
+  openings(): Map<string, Opening> {
+    return new Map(this.sql('SELECT s,cwd,engine,machine,accountId,isNew,at FROM openings').all()
+      .map(row => [String(row.s), this.openingRow(row)]));
   }
   insertOpening(s: string, data: Opening) {
     this.sql('INSERT INTO openings VALUES(?,?,?,?,?,?,?)')
@@ -609,10 +618,31 @@ export class Store {
   deliveryPrefix(s: string, count: number) {
     return this.sql(`SELECT item ${deliveryRows} LIMIT ?`).all(s, count).map(row => JSON.parse(String(row.item)) as EngineQueueItem);
   }
-  private readonly heldQuery = `SELECT item FROM inputs INDEXED BY held_order WHERE s=? AND item IS NOT NULL
+  private readonly unconfirmed = `NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed')`;
+  private readonly heldRows = `FROM inputs INDEXED BY held_order WHERE item IS NOT NULL
       AND CASE WHEN json_valid(item) THEN json_extract(item,'$.heldReason') IS NOT NULL
         OR json_array_length(item,'$.meta.holdReasons')>0 ELSE 1 END
-      AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed')`;
+      AND ${this.unconfirmed}`;
+  private readonly heldQuery = `SELECT item ${this.heldRows} AND s=?`;
+
+  // 目录只读待投递 id 和暂扣索引中的项（含坏 JSON），不搬运普通消息正文。
+  directoryInputs() {
+    const pending = new Set(this.sql(`SELECT DISTINCT s FROM inputs INDEXED BY pending
+      WHERE item IS NOT NULL AND ${this.unconfirmed}`).all().map(row => String(row.s)));
+    // 暂扣消息也可能含大图；只取判定所需的两个字段，不让坏 JSON 中断整批 SELECT。
+    const held = new Map<string, string[]>();
+    const corrupt = new Set<string>();
+    for (const row of this.sql(`SELECT s, CASE WHEN json_valid(item) THEN json_object(
+      'heldReason',json_extract(item,'$.heldReason'),
+      'meta',json_object('holdReasons',json_extract(item,'$.meta.holdReasons'))) END AS reasons ${this.heldRows}`).iterate()) {
+      const id = String(row.s);
+      if (row.reasons === null) { corrupt.add(id); continue; }
+      const items = held.get(id) ?? [];
+      items.push(String(row.reasons));
+      held.set(id, items);
+    }
+    return { pending, held, corrupt };
+  }
   hasHeldThrough(s: string, id?: string) {
     return !!(id === undefined ? this.sql(this.heldQuery + ' LIMIT 1').get(s)
       : this.sql(this.heldQuery + ' AND rowid<=(SELECT rowid FROM inputs WHERE s=? AND id=?) LIMIT 1').get(s, s, id));
@@ -630,9 +660,7 @@ export class Store {
   }
   pending(s: string, forDelivery?: boolean, limit?: number): EngineQueueItem[] {
     const query = forDelivery
-      ? `SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND NOT EXISTS (
-          SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed'
-        ) ORDER BY inputs.rowid`
+      ? `SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND ${this.unconfirmed} ORDER BY inputs.rowid`
       : 'SELECT item FROM inputs WHERE s=? AND item IS NOT NULL ORDER BY rowid';
     const rows = limit === undefined ? this.sql(query).all(s) : this.sql(query + ' LIMIT ?').all(s, limit);
     return rows.map((row) => JSON.parse(String(row.item)));

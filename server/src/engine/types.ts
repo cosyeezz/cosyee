@@ -83,6 +83,8 @@ export interface MainEngine {
 
   // 状态
   readonly status: RunStatus;
+  /** 最近一次 onStatus 上报值；不同于 status，不含等待投递开轮时的临时 starting。 */
+  readonly reportedStatus: RunStatus;
   readonly phase: InflightPhase | null;
   readonly phaseToolUseId: string | undefined;
   readonly config: SessionConfig;

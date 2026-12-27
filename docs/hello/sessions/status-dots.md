@@ -18,9 +18,9 @@ paths:
 
 ## 概要
 
-- `SessionSummary.phase` 来自协调器 `state`；列表按批筛选待投递候选，待答读已恢复的内存标记，不逐行读 prompt 文件。`sessionIndicators` 统一派生 `running` 和 `dot`。流程阶段与执行事实不能互推：仅排队或重试可能没有进程，待答、交接、压缩可能仍在执行。主执行读协调器的引擎状态，另计原生与委派活跃后台，不计常驻。
-
-- 类型：`SessionDot`（shared/src/protocol.ts），服务端 `DotState.dot(id)`（server/src/state.ts）计算，随 `SessionSummary.dot` 下发。
+- `SessionSummary.phase` 来自协调器。目录与置顶批读待投递和暂扣，待答读内存标记；读取信箱失败仅查询降级，流程判断仍抛错。流程阶段与执行事实不能互推：仅排队或重试可能没有进程，待答、交接、压缩可能仍在执行。
+- 摘要直接调用 `DotState.indicators`（server/src/state.ts），由纯函数 `sessionIndicators` 派生 `running` 与 `dot`（`SessionDot`，shared/src/protocol.ts），计入原生与委派活跃后台，不计常驻。
+- 运行点只读执行器最近一次 `onStatus` 上报的 `reportedStatus`。热进程投递等待开轮时，`status` 可临时从 idle 变为 starting 而没有状态通知；订阅和协调阶段仍用 `status`，运行点不据此置顶或阻止未读。
 - 优先级：attention（待回应提问 / 计划审阅）> waiting（等后台）> running（执行中）> error（出错停下）/ retry（等待自动重试）> unread（已完成未查看）；null 为空闲。
 - error / retry 来自停止记录 `StopStore`（state.json 的 stops）。waiting、retrying、compacting 显示 retry，运行中优先显示 running。gave_up、stopped 显示 error。
   - `DotState` 内部 `stopMarks` 镜像 stops：构造时从 state.json 载入，运行时由 manager 订阅 `stops.onChange` 调 `dots.setStop`，变化后发 `sessions.changed`。
@@ -29,7 +29,7 @@ paths:
   - 协调器按 `retryPolicy` 分类、排期并在启动规划完成后注册轮询。交接先撤排期再校验，不等普通空闲；切号、借号压缩和普通重试先核对空闲与引擎可用性。持久化待答卡和错峰恢复也算忙碌；到点压缩尚未开始就遇忙，原排期留到下一轮，只有真正失败才记错误。选完换号配置再核对排期，手动重试和换号不能同时占用。发送失败和账号诊断按开始时的停止快照收尾，包括当时没有记录的情况。
   - 停止不排在重试发送后面：驱动启动中取消本次启动信号，已开轮但发送未返回时直接中断该轮；投递确认仍由信箱处理。
   - `StopStore` 每次写入都换记录身份，异步收尾通过 `replaceIfCurrent` 只改自己持有的快照，写后仍归属才标未读。取消、改期、同值重写都会使旧操作失效；回合成功不清除回合中另写的记录。
-  - 发送失败和账号诊断收尾时，受理已清空旧记录就按空位处理：未确认投递提示重发或放弃，缺配置提示设置，普通失败报错，不复活已清掉的重试。同一投递的引擎写停成功后，投递改用新快照收尾；即使进程先退出，也只提示仍未决的同一预留。用户改期、同值重写或别的流程写下的记录不能覆盖，队列仍刷新；账号诊断不接手引擎写停。
+  - 发送失败和账号诊断收尾时，受理已清空旧记录就按空位处理：未确认投递提示重发或放弃，缺配置提示设置，普通失败报错，不复活已清掉的重试。同一投递的引擎写停成功后，投递改用新快照收尾；即使进程先退出，也只提示仍未决的同一预留。用户改期、同值重写或别的流程写下的记录不能覆盖，队列仍刷新；账号诊断不接手引擎写停。归属在本会话引擎轮到执行该次投递时登记（早于冷启动），同一引擎上多次投递重叠时写停归最早登记的一次。队首投递失败的原因一直保留到处置；用户又发消息后只允许同一原因再提示一次，自动唤醒不重复提示。
   - 查看会话（viewed / subscribe）只清 unread，不清 error / retry；停止记录被清除（用户发消息、回退、删除、重试成功）后才消失。
 - 前端主会话头像：侧栏行、置顶、搜索与收起置顶栏复用同一枚动漫头像，根节点是 `<span class="ui-avatar ui-session-avatar">`（`web/src/ui/kit/SessionAvatar.tsx`，七个引擎 × 七种状态的立绘在 `web/src/ui/kit/portraits/<引擎>/<状态>.svg`，共用角标在 `web/src/ui/kit/portraits/mark/`，按项目资产以 URL 引用并用 `<img>` 加载，不内联 SVG）。首个子元素是 `<img class="portrait" width={size} height={size}>`，非空闲态另叠一个 `<span class="corner">`（内含 `<img class="signal">`，running 时再加两个 `<img class="beat">`）；常规 28px、收起栏根加 `is-compact` 时为 22px。根节点 `role="img"`，带 `data-engine="claude|agy|pi|codex|kirocli|codebuddy|dsh"` 与 `data-state="idle|attention|waiting|running|error|retry|unread"`；可访问名格式为「引擎名，状态文案」，收起栏行按钮的可访问名同时保留行名称。引擎取有效值 `s.engine ?? s.config?.engine ?? 'claude'`（web/src/app/useSessionAccount.tsx:65-67），头像组件对缺失或未知引擎值回退 Claude；dot 为 null 时 `data-state="idle"`。旧状态点 `.cz-sidebar__dot--*` / `.cz-prail__dot--*` 与标题后的非 Claude 类型胶囊 `.cz-sidebar__engine` 已移除，跨机 / 互动 / 计划 / 常驻后台标记、时间与行菜单保持不变。
 - 聊天标题和会话悬停详情卡用 [SessionPortrait](../ui/tool-icons.md)，始终取对应引擎的 `idle.svg`。人物只标识引擎，不带角标、动效或空闲播报。标题左侧 24px，窄屏 22px，改名时保留。详情卡标题与状态行左侧 36px，真实状态仍由 `cz-scard__dot--*` 和文字表达，非 Claude 会话另显示「引擎」事实。已删除卡与账号卡不加人物。

@@ -508,8 +508,8 @@ export class Transcripts {
     }
   }
 
-  private withTitle(scan: Scan, id: string, cwd: string): Scan {
-    const title = this.titles.lookup(id, cwd);
+  private withTitle(scan: Scan, id: string, cwd: string, titles?: ReadonlyMap<string, string>): Scan {
+    const title = titles ? titles.get(id) : this.titles.lookup(id, cwd);
     if (title === undefined) return scan;
     return { ...scan, userTitle: title || undefined, customTitle: title || undefined,
       agentName: undefined, aiTitle: undefined };
@@ -716,8 +716,9 @@ export class Transcripts {
 
   async list<T extends { lastActiveAt: number }>(cwd: string, visible: (id: string) => boolean, project: Project<T>): Promise<T[]> {
     const expired = new Map<DirectoryWatch, string[]>();
+    const titles = this.titles.workspaceTitles(cwd);
     const rows = await Promise.all([projectsDir(), path.join(cosyeeHome(), 'engine-projects')]
-      .map(root => this.listRoot(cwd, root, expired, visible, project)));
+      .map(root => this.listRoot(cwd, root, expired, visible, project, titles)));
     for (const [watch, files] of expired) {
       if (watch.lifetime.signal.aborted || this.rechecks.has(watch)) continue;
       this.rechecks.set(watch, files);
@@ -759,7 +760,7 @@ export class Transcripts {
     }
   }
 
-  private async listRoot<T extends object>(cwd: string, root: string, expired: Map<DirectoryWatch, string[]>, visible: (id: string) => boolean, project: Project<T>): Promise<T[]> {
+  private async listRoot<T extends object>(cwd: string, root: string, expired: Map<DirectoryWatch, string[]>, visible: (id: string) => boolean, project: Project<T>, titles: ReadonlyMap<string, string>): Promise<T[]> {
     const dir = await this.projectDir(cwd, root);
     if (!dir) return [];
     const watch = dir.startsWith('\\\\') ? undefined : watchLocateDir(dir);
@@ -780,12 +781,12 @@ export class Transcripts {
     const now = performance.now();
     const prefix = path.join(dir, path.sep);
     const files: string[] = [];
-    const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, `${prefix}${id}.jsonl`, project, watch, now, files));
+    const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, `${prefix}${id}.jsonl`, project, watch, now, files, titles));
     if (watch && files.length) expired.set(watch, files);
     return rows.filter((r): r is T => r !== null);
   }
 
-  async summarize<T>(id: string, cwd: string, file: string, project: Project<T>, watch?: DirectoryWatch, now = performance.now(), expired?: string[]): Promise<T | null> {
+  async summarize<T>(id: string, cwd: string, file: string, project: Project<T>, watch?: DirectoryWatch, now = performance.now(), expired?: string[], titles?: ReadonlyMap<string, string>): Promise<T | null> {
     try {
       const hit = this.cache.get(file);
       const checked = hit && this.verified.get(hit.scan);
@@ -800,7 +801,7 @@ export class Transcripts {
         const st = await fs.promises.stat(file);
         entry = await this.scanFile(file, st, watch, revision);
       }
-      const scan = this.withTitle(entry.scan, id, cwd);
+      const scan = this.withTitle(entry.scan, id, cwd, titles);
       if (!scan.hasMessages) return null;
       return project(id, cwd, pickTitle(scan, id), pickLastActive(scan.lastTs, entry.mtimeMs), scan);
     } catch {
@@ -1250,12 +1251,6 @@ export class Transcripts {
       });
     this.detailInflight.set(key, job);
     return await job;
-  }
-
-  async history(id: string, cwd: string): Promise<Json[]> {
-    const loc = await this.locate(id, cwd);
-    if (!loc) throw new HttpError(404, '会话不存在');
-    return this.filterFile(loc.file);
   }
 
   /**

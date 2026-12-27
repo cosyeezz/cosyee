@@ -18,6 +18,7 @@ import {
 import type { HoldReason, IncomingMessage } from './types.js';
 
 const opening = { cwd: '/work/demo', engine: 'claude', accountId: 'acc-1', machine: 'local', isNew: true } as const;
+const noOpening = () => undefined;
 class SessionMailbox extends RealMailbox {
   override accept(m: IncomingMessage) { return super.accept({ opening, ...m }); }
 }
@@ -95,14 +96,27 @@ describe('端口代次与队首复查', () => {
     const item: EngineQueueItem = { messageId: 'a', content: [], at: 1, mode: 'queue' };
     const deliver = vi.fn<MailboxDeliveryPort['deliver']>(async () => ({ status: 'confirmed' }));
     const prepare = vi.fn(defaultPrepare(store));
-    const box = new SessionMailbox({ store, delivery: { prepare, deliver } });
+    const unknown = vi.fn(), release = vi.fn();
+    const box = new SessionMailbox({ store, delivery: { prepare, deliver }, onDeliveryUnknown: unknown,
+      deliveryGuard: () => ({ current: () => true, bind() {}, release }) });
     const port: EnginePort = { binding, valid: () => true, warn: vi.fn(), write: f => store.transaction(f), serial: f => f(),
       prepare: async () => ({ ready: () => true, async deliver(claim) {
         expect(store.receipts.confirm(claim)).toBe(true);
         return { state: 'started', turnId: 't' };
       } }) };
-    return { store, box, item, port, prepare, deliver };
+    return { store, box, item, port, prepare, deliver, unknown, release };
   }
+
+  it.each(['确认', '延后', '准备抛错', '投递抛错'])('每次投递%s后都释放停止归属', async kind => {
+    const { store, box, item, prepare, deliver, release } = fixture();
+    store.enqueue('s', item);
+    if (kind === '延后') deliver.mockResolvedValueOnce({ status: 'deferred' } as never);
+    if (kind === '准备抛错') prepare.mockRejectedValueOnce(new Error('失败'));
+    if (kind === '投递抛错') deliver.mockRejectedValueOnce(new Error('失败'));
+    await box.pump('s');
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
 
   it.each(['引擎', '宿主'])('%s准备中 detach，换另一端口后迟到结果不能投递或结清新预留', async kind => {
     const { store, box, item, port, prepare, deliver } = fixture();
@@ -133,13 +147,13 @@ describe('端口代次与队首复查', () => {
     expect(deliver).toHaveBeenCalledTimes(kind === '引擎' ? 1 : 0);
   });
 
-  it('旧宿主投递迟到确认，不得结清同号重接后的新预留', async () => {
-    const { store, box, item, port, deliver } = fixture();
+  it.each(['confirmed', 'unknown'] as const)('旧宿主投递迟到返回 %s，不得结清同号重接后的新预留，也不替它报未决', async status => {
+    const { store, box, item, port, deliver, unknown } = fixture();
     const gate = deferred<void>(), entered = deferred<void>();
     store.enqueue('s', item);
     deliver.mockImplementationOnce(async () => {
       entered.resolve(); await gate.promise;
-      return { status: 'confirmed' };
+      return { status };
     });
     const old = box.pump('s');
     await entered.promise;
@@ -154,6 +168,7 @@ describe('端口代次与队首复查', () => {
     expect(next).toHaveLength(1);
     expect(next[0]!.attempt).not.toBe(previous.attempt);
     gate.resolve(); await old;
+    expect(unknown).not.toHaveBeenCalled();
     expect(store.receipts.blocked('s')).toEqual(next);
     expect(store.pending('s')).toEqual([item]);
   });
@@ -443,6 +458,88 @@ describe('SessionMailbox', () => {
       'prompt', { origin: { kind: 'system' } })).toBeTruthy();
     expect(box.pendingSessions().slice().sort()).toEqual(['only', 'r', 's']);
     for (const id of ['only', 'r', 's']) expect(box.hasOutstanding(id)).toBe(true);
+    const batch = box.directoryPending();
+    for (const id of ['only', 'r', 's']) {
+      expect(batch(id)).toEqual(box.hasPending(id) ? box.holdReasons(id) : undefined);
+      expect(batch(id)).toEqual(id === 'r' ? [] : undefined);
+    }
+  });
+
+  it('目录批读与逐条待投递和暂扣口径一致，包含隔离、内存扣和全部持久原因', () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const box = new RealMailbox({ store, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+    const reasons = ['compact', 'handoff', 'switch', 'env', 'restart', 'imported', 'binding'] as const;
+    for (const reason of reasons) store.enqueue(reason, { messageId: reason, at: 1, content: [], mode: 'queue',
+      state: 'held', heldReason: 'restart', meta: { holdReasons: [reason] } });
+    box.isolate('isolated');
+    store.enqueue('flow', { messageId: 'flow', at: 1, content: [], mode: 'queue' });
+    box.setFlowHolds('flow', new Set(['switch']), false);
+    // 已确认送达、只差清理的暂扣项不再算待投递，也不影响后面消息的原因。
+    for (const id of ['sent', 'sent-next']) {
+      store.enqueue(id, { messageId: 'old', at: 1, content: [], mode: 'queue', state: 'held', heldReason: 'compact' });
+      store['db'].prepare("INSERT INTO delivery_receipts(s,id,state) VALUES(?,'old','confirmed')").run(id);
+    }
+    store.enqueue('sent-next', { messageId: 'new', at: 2, content: [], mode: 'queue' });
+    const batch = box.directoryPending();
+    for (const id of [...reasons, 'flow', 'isolated', 'empty', 'sent', 'sent-next']) {
+      expect(batch(id)).toEqual(box.hasPending(id) ? box.holdReasons(id) : undefined);
+    }
+    for (const reason of reasons) expect(batch(reason)).toEqual([reason]);
+    expect(batch('isolated')).toEqual([]);
+    expect(batch('sent')).toBeUndefined();
+    expect(batch('sent-next')).toEqual([]);
+    expect(batch('flow')).toEqual(['switch']);
+  });
+
+  it.each([['全是本机会话，一直不探测', undefined, false], ['环境启动中', 'starting', true]] as const)(
+    '目录判断环境等待时启动信息整批只读一次，会话再多也不加查询，结果与逐条一致（%s）', (_name, state, waiting) => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    let emit!: (status: VmStatus) => void;
+    const env = mailboxVmEnv({ usesVm: (id, openingOf) => openingOf(id)?.accountId === 'vm',
+      host: { status: () => new Promise(() => {}), onState(cb) { emit = cb; return () => {}; } } });
+    const box = new RealMailbox({ store, env, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+    if (state) emit({ kind: 'wsl2', state });
+    let next = 0;
+    const add = (until: number) => {
+      for (; next < until; next++) {
+        store.enqueue(`s${next}`, { messageId: 'm', at: 1, content: [], mode: 'queue' });
+        store.insertOpening(`s${next}`, { ...opening, accountId: waiting && next % 2 ? 'vm' : 'host', at: 1 });
+      }
+    };
+    const queries: string[] = [];
+    const sql = store['sql'].bind(store);
+    store['sql'] = query => { queries.push(query); return sql(query); };
+    const counts = [10, 200].map(until => {
+      add(until);
+      queries.length = 0;
+      const batch = box.directoryPending();
+      const holds = Array.from({ length: until }, (_, i) => batch(`s${i}`));
+      const selects = queries.filter(query => /SELECT/.test(query)).length;
+      expect(queries.filter(query => /FROM openings/.test(query))).toHaveLength(1);
+      expect(holds).toEqual(Array.from({ length: until }, (_, i) => waiting && i % 2 ? ['env'] : []));
+      expect(holds).toEqual(Array.from({ length: until }, (_, i) => box.holdReasons(`s${i}`)));
+      return selects;
+    });
+    expect(counts[1]).toBe(counts[0]);
+  });
+
+  it('整批读取启动信息失败时只试一次，每个会话都报同一错误，下次查询重新读取', () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    let emit!: (status: VmStatus) => void;
+    const env = mailboxVmEnv({ usesVm: (id, openingOf) => openingOf(id)?.accountId === 'vm',
+      host: { status: () => new Promise(() => {}), onState(cb) { emit = cb; return () => {}; } } });
+    const box = new RealMailbox({ store, env, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+    emit({ kind: 'wsl2', state: 'starting' });
+    for (const id of ['a', 'b', 'c']) {
+      store.enqueue(id, { messageId: 'm', at: 1, content: [], mode: 'queue' });
+      store.insertOpening(id, { ...opening, accountId: 'vm', at: 1 });
+    }
+    const broken = new Error('读取失败');
+    const read = vi.spyOn(store, 'openings').mockImplementationOnce(() => { throw broken; });
+    const batch = box.directoryPending();
+    for (const id of ['a', 'b', 'c']) expect(() => batch(id)).toThrow(broken);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(box.directoryPending()('a')).toEqual(['env']);
   });
 
   it.each(['准备', '投递'])('forget 同号重建后，旧%s迟到失败不复活原件、通知、错误或暂扣', async stage => {
@@ -893,16 +990,16 @@ describe('SessionMailbox', () => {
     const env = mailboxVmEnv({ usesVm: id => id !== 'host', host: { status, onState(cb) { emit = cb; return vi.fn(); } } });
     const waiting = vi.fn();
     const off = env.onReady!(vi.fn(), waiting);
-    expect(env.needsWait('host')).toBe(false);
+    expect(env.needsWait('host', noOpening)).toBe(false);
     expect(status).not.toHaveBeenCalled();
-    expect(env.needsWait('vm-a')).toBe(false);
-    expect(env.needsWait('vm-b')).toBe(false);
+    expect(env.needsWait('vm-a', noOpening)).toBe(false);
+    expect(env.needsWait('vm-b', noOpening)).toBe(false);
     expect(status).toHaveBeenCalledTimes(1);
     if (pushed) emit({ kind: 'wsl2', state: 'running' });
     probe.resolve({ kind: 'wsl2', state: 'starting' });
     await probe.promise;
-    expect(env.needsWait('vm-a')).toBe(!pushed);
-    expect(env.needsWait('host')).toBe(false);
+    expect(env.needsWait('vm-a', noOpening)).toBe(!pushed);
+    expect(env.needsWait('host', noOpening)).toBe(false);
     expect(waiting).toHaveBeenCalledTimes(pushed ? 0 : 1);
     expect(status).toHaveBeenCalledTimes(1);
     off();
@@ -936,7 +1033,7 @@ describe('SessionMailbox', () => {
     await box.accept({ sessionId: 'vm', messageId: 'a', text: '撤回我', mode: 'later' });
     await started.promise;
     expect(pushed).toContainEqual(['a']);
-    expect(env.needsWait('host')).toBe(false);
+    expect(env.needsWait('host', noOpening)).toBe(false);
     await box.accept({ sessionId: 'vm', messageId: 'b', text: '发我', mode: 'later' });
     expect(await box.cancel('vm', 'a')).toEqual({ ok: true, text: '撤回我' });
     expect(sent).toEqual([]);

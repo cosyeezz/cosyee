@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS mail_in (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_mail_in_unprocessed ON mail_in(processed_at, received_at);
+CREATE INDEX IF NOT EXISTS idx_mail_in_pending ON mail_in(processed_at) WHERE processed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS collab_task (
   task_id TEXT PRIMARY KEY,
@@ -159,6 +160,15 @@ CREATE TABLE IF NOT EXISTS collab_turn (
   result_payload TEXT,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (task_id, turn)
+);
+
+CREATE TABLE IF NOT EXISTS early_cancel (
+  peer TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  replied INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (task_id, peer, turn)
 );
 
 CREATE TABLE IF NOT EXISTS local_turn (
@@ -413,17 +423,58 @@ export class CollabDb {
     return r ? toMailIn(r) : null;
   }
 
+  // 用入箱顺序而非墙钟排序。积压时只扫队列头信息，跳过的邮件不加载正文。
+  *pendingMailIn(): Generator<Pick<MailInRow, 'id' | 'type' | 'task_id'>> {
+    let cursor = 0;
+    const page = this.db.prepare(`SELECT rowid, id, type, task_id FROM mail_in
+      WHERE processed_at IS NULL AND rowid > ? ORDER BY rowid LIMIT 128`);
+    while (!this.isClosed) {
+      const rows = page.all(cursor);
+      for (const row of rows) {
+        cursor = asNum(row.rowid);
+        yield { id: asStr(row.id), type: asStr(row.type) as MailType, task_id: asStr(row.task_id) };
+      }
+      if (rows.length < 128) break;
+    }
+  }
+
   listUnprocessedMailIn(): MailInRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM mail_in WHERE processed_at IS NULL ORDER BY received_at ASC, rowid ASC')
-      .all();
-    return rows.map(toMailIn);
+    return Array.from(this.pendingMailIn(), row => this.getMailIn(row.id)!);
   }
 
   markMailInProcessed(id: string, processedAt: number, error?: string | null): void {
     this.db
       .prepare('UPDATE mail_in SET processed_at = ?, error = ? WHERE id = ?')
       .run(processedAt, error ?? null, id);
+  }
+
+  // 任务邮件无限重试，不能按时间丢弃；等终态轮次接替去重后再清理。
+  recordEarlyCancel(peer: string, taskId: string, turn: number, receivedAt: number): void {
+    this.db.prepare('INSERT OR IGNORE INTO early_cancel (peer, task_id, turn, received_at) VALUES (?, ?, ?, ?)')
+      .run(peer, taskId, turn, receivedAt);
+  }
+
+  earlyCancel(peer: string, taskId: string, turn: number): 'pending' | 'replied' | null {
+    const row = this.db.prepare('SELECT replied FROM early_cancel WHERE peer = ? AND task_id = ? AND turn = ?')
+      .get(peer, taskId, turn);
+    return row ? (row.replied ? 'replied' : 'pending') : null;
+  }
+
+  markEarlyCancelReplied(peer: string, taskId: string, turn: number): void {
+    this.db.prepare('UPDATE early_cancel SET replied = 1 WHERE peer = ? AND task_id = ? AND turn = ?')
+      .run(peer, taskId, turn);
+  }
+
+  /** 首轮确定归属后，收拢先到且已回执的追加轮；其他机器的记录已不可能命中。 */
+  bindEarlyCancels(peer: string, taskId: string, now: number): void {
+    this.db.prepare(`INSERT OR IGNORE INTO collab_turn (task_id, turn, state, updated_at)
+      SELECT task_id, turn, 'cancelled', ? FROM early_cancel WHERE task_id = ? AND peer = ? AND replied = 1`)
+      .run(now, taskId, peer);
+    this.db.prepare('DELETE FROM early_cancel WHERE task_id = ? AND (peer <> ? OR replied = 1)').run(taskId, peer);
+  }
+
+  clearEarlyCancel(peer: string, taskId: string, turn: number): void {
+    this.db.prepare('DELETE FROM early_cancel WHERE peer = ? AND task_id = ? AND turn = ?').run(peer, taskId, turn);
   }
 
   // ───────────── collab_task ─────────────
@@ -491,6 +542,14 @@ export class CollabDb {
       .prepare('SELECT * FROM collab_turn WHERE task_id = ? AND turn = ?')
       .get(taskId, turn);
     return r ? toTurn(r) : null;
+  }
+
+  /** 首轮提前取消后，首次实际执行的追加轮负责新建会话，重放也要沿用。 */
+  startsAfterEarlyCancel(taskId: string, turn: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM collab_turn
+      WHERE task_id = ? AND turn = 1 AND state = 'cancelled' AND msg_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM collab_turn WHERE task_id = ? AND turn < ? AND msg_id IS NOT NULL)`)
+      .get(taskId, taskId, turn));
   }
 
   getLatestTurn(taskId: string): CollabTurnRow | null {

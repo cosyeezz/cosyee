@@ -495,6 +495,7 @@ const DEV_ACCT_Q = new URLSearchParams(location.search).get('acct');
 /** &evolve=1：侧栏「自我优化」组带几条阶段会话；&evolve=focus：再模拟从 Skill 面板最大化打开其中一条 */
 const DEV_EVOLVE_Q = new URLSearchParams(location.search).get('evolve');
 const devStage = (id: string, title: string, target: string, stage: 'struct' | 'effect' | 'cases', ago: number): SessionSummary => ({
+  phase: 'idle',
   id, cwd: `C:/Users/dev/.cosyee/evolve/skill-opt/${target.replace(/:/g, '__')}`, title,
   lastActiveAt: Date.now() - ago * 60_000, dot: null, pinned: null, hidden: true, skillOpt: { target, stage },
 });
@@ -609,6 +610,7 @@ export default function ShellDev() {
       for (const d of restored.values()) {
         const base = next[d.cwd] ?? mockSessionsFor(d.cwd);
         const back: SessionSummary = {
+          phase: 'idle',
           id: d.id, cwd: d.cwd, title: d.title, origin: d.origin, lastActiveAt: Date.now(), dot: null, pinned: null,
         };
         next[d.cwd] = [back, ...base];

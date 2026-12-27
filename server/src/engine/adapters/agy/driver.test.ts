@@ -79,7 +79,7 @@ it('并发 prompt 插话合并收尾，保留多份 usage，提问选项还原�
   await expect(s.fork!({ dropTurns: 1 })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
-it('额度查询从在线同账号日志取端口，复用请求且不写入登录文件', async () => {
+it('额度查询从在线同账号日志取端口，每次读取新值且不写入登录文件', async () => {
   const f = await fixture('agy');
   const { home } = f.spec.account;
   const log = path.join(home, 'log');
@@ -92,9 +92,12 @@ it('额度查询从在线同账号日志取端口，复用请求且不写入登�
   ] }] } }));
   Object.assign(f.ctx, { fetch });
   const read = () => f.driver.quota!(f.spec.account);
-  const [q] = await Promise.all([read(), read()]);
-  expect(q?.map(w => w.usedPercent)).toEqual([70, null]);
-  expect(fetch).toHaveBeenCalledOnce();
+  expect((await read())?.map(w => w.usedPercent)).toEqual([70, null]);
+  fetch.mockResolvedValueOnce(Response.json({ response: { groups: [{ displayName: 'g', buckets: [
+    { window: 'weekly', remainingFraction: 0.2 },
+  ] }] } }));
+  expect((await read())?.map(w => w.usedPercent)).toEqual([80]);
+  expect(fetch).toHaveBeenCalledTimes(2);
   expect(await readdir(home)).toEqual(['log']);
   expect(f.processes.size).toBe(1);
 });
