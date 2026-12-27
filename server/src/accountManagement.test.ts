@@ -72,9 +72,9 @@ function setup(online = true) {
     await facade.dispose(); db.close();
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-wire-')) fs.rmSync(tmp, { recursive: true, force: true });
   };
-  async function call(endpoint: string, body?: object, ui = owner, auth = 'session') {
+  async function call(endpoint: string, body?: object, ui = owner, auth = 'session', headers = {}) {
     const req = Object.assign(Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []), {
-      headers: { 'x-cosyee-ui-client': ui }, method: body ? 'POST' : 'GET',
+      headers: { 'x-cosyee-ui-client': ui, ...headers }, method: body ? 'POST' : 'GET',
     }) as unknown as IncomingMessage;
     let status = 0, data = '';
     const res = Object.assign(new EventEmitter(), { setHeader: vi.fn(), writeHead: (s: number) => { status = s; },
@@ -140,6 +140,9 @@ it('同一门面和路由共享发起者及目标，五项网络依赖同源，�
   expect(h.messages.filter(msg => canReceiveGlobal(msg, true))).toEqual([]);
   expect(h.messages.filter(msg => canReceiveGlobal(msg, false))).toEqual(h.messages);
   expect(JSON.stringify(h.messages)).not.toContain('synthetic');
+  for (const msg of h.messages) {
+    if (msg.t === 'accounts.login') expect(Object.keys(msg.event)).not.toEqual(expect.arrayContaining([expect.stringMatching(/^(error|warning)$/)]));
+  }
 });
 
 it('管理器提供本机导入状态；并发上限写库后再改限额和通知', () => {
@@ -199,6 +202,7 @@ it('管理路由拒绝代理与强制移除，手动测试、探测不回显内�
   const h = setup(); h.seed();
   const root = `accounts/claude/${key.id}/`;
   expect((await h.call(root + 'test', {}, owner, 'agent')).status).toBe(403);
+  expect((await h.call(root + 'test', {}, owner, 'session', { 'x-cosyee-agent-token': '' })).status).toBe(403);
   expect(h.testAccount).not.toHaveBeenCalled();
   expect((await h.call(root + 'remove', { force: true })).status).toBe(400);
   const test = await h.call(root + 'test', {});

@@ -976,13 +976,23 @@ export class DshAccounts {
       swapCredentials: async commit => {
         ctx.signal.removeEventListener('abort', discard);
         try {
+          // 句柄交付时已释放登录占用，异步换入期间重新独占目标，避免引擎读到半套凭据。
+          if (this.pendingLogin !== undefined) throw new HttpError(409, '已有一个登录正在进行');
+          target.use = acquireAccountUse(this.db, key) ?? undefined;
+          if (!target.use) throw new HttpError(409, '该账号暂不可用');
+          this.pendingLogin = target;
           check();
           this.deps.resetAccount?.(id);
           check();
           ensureDshHome(dir);
           const names = [DSH_CRED_FILE, DSH_ACCOUNT_META_FILE];
           await replaceAuthFiles(tmp, dir, names, names, commit);
-        } finally { await this.discardLogin(tmp); }
+        } finally {
+          if (this.pendingLogin === target) this.pendingLogin = undefined;
+          target.use?.release();
+          delete target.use;
+          await this.discardLogin(tmp);
+        }
       },
       commitAccount: () => {
         this.deps.resetAccount?.(id);

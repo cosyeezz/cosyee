@@ -19,7 +19,7 @@ const entry = (id: string, o: Partial<CodeBuddyAccountEntry> = {}): CodeBuddyAcc
   ({ id, label: '', plan: null, loggedIn: true, active: false, isDefault: false, running: 0, ...o });
 
 function setup(rows: CodeBuddyAccountEntry[], o: Partial<CodeBuddyHostOptions> = {}, missing: string[] = []) {
-  const list = vi.fn(() => ({ installed: true, list: rows, login: null }) as never);
+  const list = vi.fn(() => ({ installed: true, list: rows }) as never);
   const noteQuota = vi.fn();
   const accountFor = vi.fn((id: string) => missing.includes(id) ? null : { id, generation: 1, dir });
   const host = createCodeBuddyHost({ machine: 'local', accounts: { list, noteQuota, accountFor }, ...o });

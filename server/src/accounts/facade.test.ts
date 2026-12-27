@@ -1533,6 +1533,30 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     await vmLifecycle.shutdown();
   });
 
+  it.each([['另一位置在前', ['vm', 'host']], ['同位置在前', ['host', 'vm']]] as const)('两处都有同一身份时按同位置的账号拒绝新增：%s', async (_name, places) => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const hash = sha('both-places');
+    places.forEach((place, i) => {
+      const dir = path.join(root, 'claude', place, `dup${place}`);
+      fs.mkdirSync(dir, { recursive: true });
+      db.write([{ op: 'add', family: 'claude', place, account: { id: `dup${place}`, dir, label: place, createdAt: i + 1, identityHash: hash } }]);
+    });
+    const driver = createDeferredDriver(db);
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }),
+    });
+    activeFacades.push(facade);
+    const { flowId } = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
+    const d = await waitFor(() => driver.logins[0]);
+    d.resolve({ dir: d.ctx.dir, identityHash: hash, commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => ['failed', 'duplicate'].includes(facade.getLogin(flowId)?.status ?? ''));
+    expect(facade.getLogin(flowId)).toMatchObject({ status: 'failed', error: '这个账号已经添加过了' });
+  });
+
   it('句柄已返回但尚无提示时仍在正常等待，成功后也不标记正在停止', async () => {
     const db = createMemoryDb();
     openDbs.push(db);

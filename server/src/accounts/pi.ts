@@ -1125,11 +1125,21 @@ export class PiAccounts implements PiAccountSource {
           signal.removeEventListener('abort', discard);
           try {
             signal.throwIfAborted();
+            // 句柄交付时已释放登录占用，异步换入期间重新独占目标，避免引擎读到半套凭据。
+            if (this.login) throw new HttpError(409, '已有一个登录正在进行');
+            stored.use = acquireAccountUse(this.db, key) ?? undefined;
+            if (!stored.use) throw new HttpError(409, '该账号暂不可用');
+            this.login = job;
             this.loginTarget(stored.id, stored, job);
             this.deps.resetAccount?.(stored.id);
             this.loginTarget(stored.id, stored, job);
             await replaceAuthFiles(job.loginDir, stored.dir, names, names, commit);
-          } finally { await this.discardLogin(job); }
+          } finally {
+            if (this.login === job) this.login = null;
+            stored.use?.release();
+            delete stored.use;
+            await this.discardLogin(job);
+          }
         },
         commitAccount: () => {
           signal.throwIfAborted();

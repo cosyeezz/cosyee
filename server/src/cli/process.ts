@@ -185,7 +185,7 @@ export function killChild(proc: ChildProcess): void {
   // 退出后编号可能已分给别的进程；退出事件到达前 Node 一直握着句柄，编号不会被重用
   // 后代可能还占着管道；退出后关掉自己这一端，等 close 的调用方才能结束
   const drop = () => { for (const pipe of proc.stdio ?? []) pipe?.destroy(); };
-  if (proc.exitCode !== null || proc.signalCode !== null) return drop();
+  if (proc.exitCode != null || proc.signalCode != null) return drop();
   proc.once('exit', drop);
   if (proc.pid) void killTree(proc.pid);
   else try { proc.kill('SIGKILL'); } catch { /* 没起来 */ }

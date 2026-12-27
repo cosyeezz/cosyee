@@ -873,6 +873,8 @@ export function LoginDialog(props: LoginDialogProps) {
 
     case 'waiting': {
       const w = flow.waiting;
+      // 虚拟机登录给的是本服务的相对地址，内置浏览器只认完整地址
+      const url = w?.openIn && w.url?.startsWith('/api/manage/logins/') ? new URL(w.url, window.location.origin).href : w?.url;
       const customView = loginView ? loginView(flow) : null;
       const hasCodePrompt = w?.prompt?.kind === 'code';
       const needCode = !hasCodePrompt
@@ -882,7 +884,7 @@ export function LoginDialog(props: LoginDialogProps) {
           <LoginLead>{w?.progress ?? '请按下方提示完成登录'}</LoginLead>
           {customView && <div className="cz-mg-login__view">{customView}</div>}
           {w?.userCode && <DeviceCodeBlock code={w.userCode} />}
-          {w?.url && /^https?:\/\//i.test(w.url) && <LoginLinkActions url={w.url} profile={w.openIn === null ? undefined : w.openIn.profile} />}
+          {url && /^https?:\/\//i.test(url) && <LoginLinkActions url={url} profile={w?.openIn?.profile} />}
           {w?.prompt && (
             <PromptBlock
               prompt={w.prompt}

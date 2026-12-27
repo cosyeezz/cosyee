@@ -16,17 +16,18 @@ vi.mock('../../delegate/pi.js', () => ({ resolvePiInfo: () => ({ rawPath: proces
 
 function fixture(blocked?: (id: string) => unknown) {
   const row = { id: 'pi-a', label: 'Pi', loggedIn: true, disabled: false };
-  const state = { installed: true, list: [row], login: null as null | { accountId: string; status: string } };
+  const state = { installed: true, list: [row] };
+  const loggingIn = new Set<string>();
   const ref = { id: row.id, dir: process.cwd(), label: 'Pi' };
   const source = { list: () => state, loggedIn: () => true, accountFor: () => ref,
-    isLoggingIn: () => state.login?.accountId === row.id };
+    isLoggingIn: (id: string) => loggingIn.has(id) };
   const host = piPlacement('test', () => source as unknown as PiAccounts, async () => { throw Error('no guest'); }, blocked);
-  return { row, state, ref, host };
+  return { row, state, loggingIn, ref, host };
 }
 
-it.each(['disabled', 'logged out', 'hidden', 'uninstalled', 'identity changed', 'starting', 'waiting'])(
+it.each(['disabled', 'logged out', 'hidden', 'uninstalled', 'identity changed', 'logging in'])(
   'rechecks Pi at launch after discovery: %s', async reason => {
-    const { host, state, row, ref } = fixture();
+    const { host, state, loggingIn, row, ref } = fixture();
     expect(await host.piAdapter.accounts()).toHaveLength(1);
     expect(host.piLaunch(row.id)?.dir).toBe(ref.dir);
     if (reason === 'disabled') row.disabled = true;
@@ -34,14 +35,14 @@ it.each(['disabled', 'logged out', 'hidden', 'uninstalled', 'identity changed', 
     else if (reason === 'hidden') state.list = [];
     else if (reason === 'uninstalled') state.installed = false;
     else if (reason === 'identity changed') ref.id = 'pi-b';
-    else state.login = { accountId: row.id, status: reason };
+    else loggingIn.add(row.id);
     expect(host.piLaunch(row.id)).toBeUndefined();
     expect(await host.piAdapter.accounts()).toEqual([]);
   });
 
 it('does not borrow another account while one is logging in', () => {
-  const { host, state, row } = fixture();
-  state.login = { accountId: 'pi-b', status: 'waiting' };
+  const { host, loggingIn, row } = fixture();
+  loggingIn.add('pi-b');
   expect(host.piLaunch('pi-b')).toBeUndefined();
   expect(host.piLaunch(row.id)?.dir).toBe(process.cwd());
 });

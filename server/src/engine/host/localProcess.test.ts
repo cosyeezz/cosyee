@@ -41,13 +41,13 @@ it('localSpawn 的 claude 分支拒绝独立目录，直接抛 ACCOUNT_UNAVAILAB
     {
       accounts: {
         dirFor: (id: string) => (id === 'iso1' ? isoDir : undefined),
-        listAsync: async () => ({ list: [], login: null }),
+        listAsync: async () => ({ list: [] }),
         activeId: () => '',
         subagentClaudeId: () => '',
         sessionAccountState: (id: string) => ({ id, missing: false }),
         resolveApi: () => null,
       },
-      codexAccounts: { list: () => ({ list: [], login: null, installed: false }), accountFor: () => null },
+      codexAccounts: { list: () => ({ list: [], installed: false }), accountFor: () => null },
       createAppTools: (() => ({})) as never,
     },
     () => undefined,

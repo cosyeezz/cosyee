@@ -121,6 +121,13 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
     expect(old.equals(fs.readFileSync(file))).toBe(true);
     const spy = vi.spyOn(db, 'write');
     if (mode === 'write') spy.mockImplementationOnce(() => { throw new Error('写入失败'); });
+    // 换入凭据到写库期间账号必须算登录占用，否则引擎会读到半套凭据。
+    const held: unknown[] = [];
+    const real = AccountDatabase.prototype.write.bind(db);
+    if (mode === 'success') spy.mockImplementation(changes => {
+      held.push([manager.isLoggingIn(id), accountUseCount(db, key)]);
+      return real(changes);
+    });
     if (mode === 'cancel') await facade.cancelLogin(retry);
     else if (mode === 'failure') child.close(1);
     else child.finish(mode === 'identity' ? 'other' : 'one');
@@ -129,6 +136,8 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
     expect(facade.listLogins()).toEqual([]);
     spy.mockRestore();
     release?.();
+    if (mode === 'success') expect(held[0]).toEqual([true, 1]);
+    expect(manager.isLoggingIn(id)).toBe(false);
     expect(old.equals(fs.readFileSync(file))).toBe(mode !== 'success');
     expect(accountUseCount(db, key)).toBe(0);
     expect(fs.existsSync(child.dir)).toBe(false);

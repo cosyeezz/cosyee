@@ -28,6 +28,7 @@ import * as browserApi from '../../core/api';
 import { HubShell } from '../hub/HubShell';
 import { MANAGE_OPEN_EVENT, openManage } from './open';
 import { openNetworkPanel } from '../network/open';
+import { BROWSER_OPEN_EVENT } from '../browser/links';
 import type { ManageTab } from './types';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -1686,6 +1687,25 @@ describe('登录归属与输入契约', () => {
     await clickButton('继续登录');
     expect(bodyText()).toContain('回调地址');
     expect(document.querySelector('a.cz-mg-link__open')).toBeNull();
+  });
+  it('虚拟机登录给的是本服务相对地址，仍能用登录身份在内置浏览器里打开', async () => {
+    const base = createMockManageClient('resume');
+    const flow = (await base.getLogin((await base.listLogins())[0]!.flowId))!;
+    const url = `/api/manage/logins/${flow.flowId}/open`;
+    await mountWithClient({ ...base, getLogin: async () => ({ ...flow, waiting: { ...flow.waiting, authCode: 'none', input: 'none', url, openIn: { profile: 'login-agy-g1' } } }) });
+    await clickButton('继续登录');
+    const opened = vi.fn((e: Event) => e.preventDefault());
+    window.addEventListener(BROWSER_OPEN_EVENT, opened);
+    try { await clickButton('在虚拟机浏览器里打开'); } finally { window.removeEventListener(BROWSER_OPEN_EVENT, opened); }
+    expect((opened.mock.calls[0]![0] as CustomEvent).detail).toEqual({ url: window.location.origin + url, profile: 'login-agy-g1' });
+  });
+  it('网络配置读不到时本机账号照常显示，只锁住代理节点页', async () => {
+    const base = createMockManageClient('default');
+    await mountWithClient({ ...base, getEnvironment: async () => { throw new Error('虚拟机与网络不可用'); } });
+    expect(document.querySelector('[data-row="default"]')).not.toBeNull();
+    expect(bodyText()).not.toContain('读取账号列表失败');
+    await clickButton('代理节点');
+    expect(bodyText()).toContain('虚拟机与网络不可用');
   });
   it.each([['critical', 'danger'], ['warning', 'warn']] as const)('42%% %s 折叠数字与条颜色一致', async (reported, tone) => {
     const base = createMockManageClient('default');

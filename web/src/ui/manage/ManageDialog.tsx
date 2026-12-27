@@ -159,7 +159,8 @@ export function ManageDialog({
       const [nextAccounts, nextCaps, nextEnv] = await Promise.all([
         client.listAccounts(),
         client.getCapabilities(),
-        client.getEnvironment(),
+        // 网络配置损坏时本机账号照常管理，只锁住节点和虚拟机
+        client.getEnvironment().catch((e: unknown) => ({ ...EMPTY_ENV, blocked: errorText(e, '网络配置不可用') })),
       ]);
       if (!mountedRef.current) return false;
       if (seq < appliedSnapshotSeqRef.current) return false;
