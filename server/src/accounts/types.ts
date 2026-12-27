@@ -13,7 +13,8 @@ import {
   type RawQuotaResult,
   type Route,
 } from '@cosyee/shared';
-import { EngineFault } from '../engine/contract.js';
+import { EngineFault, type AccountSite, type Placement } from '../engine/contract.js';
+import type { ActiveLogin } from './loginTargets.js';
 
 /** 账号被占用的唯一错误，一律可稍后重试。 */
 export class AccountBusyFault extends EngineFault {
@@ -110,8 +111,24 @@ export interface AdapterInspection {
   emailHint?: string | null;
 }
 
+export interface LoginSiteServices {
+  loginSite(id: string, dir: string): Promise<AccountSite>;
+  loginProfile(id: string, placement: Pick<Placement, 'spawn'>): Promise<Record<string, unknown> | null>;
+}
+
+export interface VmLoginExecution {
+  readonly browser: 'vm' | 'host' | 'none';
+  readonly command: string;
+  readonly port: number | null | 'dynamic';
+  site(target: ActiveLogin, sites: LoginSiteServices): Promise<AccountSite> | AccountSite;
+  args(site: AccountSite, input: readonly string[]): readonly string[];
+  profile?(id: string, sites: LoginSiteServices, placement: Pick<Placement, 'spawn'>): Promise<Record<string, unknown> | null>;
+}
+
 export interface AccountAdapter {
   readonly kind: AccountKind;
+  /** 只写配置的子账号显式声明不启动命令。 */
+  vmLogin(method: string | undefined): VmLoginExecution | null;
   readonly family: AccountFamily;
   capabilities(): AccountCapabilities;
   /** 返回该类型在指定位置下的账号根目录 */

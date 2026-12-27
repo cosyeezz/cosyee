@@ -1,87 +1,82 @@
-import type { AccountRef } from '@cosyee/shared';
-import { fault, type AccountSite, type EngineAdapter, type Placement, type SandboxHandle } from '../engine/contract.js';
+import { supportsVm, type AccountRef, type MainEngineId } from '@cosyee/shared';
+import { fault, type AccountSite, type EngineAdapter, type Link, type Placement } from '../engine/contract.js';
 import type { SandboxClient, SandboxOptions } from '../engine/runtime/sandbox.js';
-import { AccountSites, type ClaudeAccounts } from '../engine/adapters/claude/accounts.js';
-import { createAgyAdapter } from '../engine/adapters/agy/index.js';
-import { kiroSite, spawnKiroLogin } from '../engine/adapters/kirocli/index.js';
+import { forwardLogin, withLoginForward } from '../engine/runtime/loginForward.js';
 import { NamespaceNetworks } from '../egress/network.js';
 import { isIsolatedDir } from './isolated.js';
 import type { ActiveLogin } from './loginTargets.js';
+import type { LoginSiteServices, VmLoginExecution } from './types.js';
+
+export async function spawnVmLogin(place: Pick<Placement, 'resolve' | 'spawn' | 'forwardLogin'>, ref: AccountRef,
+  execution: VmLoginExecution, site: AccountSite, input: readonly string[], signal: AbortSignal) {
+  if (place.resolve(ref).mode !== 'vm') throw fault('UNSUPPORTED', '只能在虚拟机里登录');
+  const env = { ...Object.fromEntries((site.unset ?? []).map(k => [k, undefined])), ...site.env };
+  const spawn = () => place.spawn(ref, execution.command, execution.args(site, input), { env, signal });
+  const { port } = execution;
+  if (port === null) return spawn();
+  if (port === 'dynamic' || !place.forwardLogin) throw fault('UNSUPPORTED', '虚拟机未授权该登录回调端口');
+  return withLoginForward(() => place.forwardLogin!(ref, port), signal, spawn);
+}
 
 /** 每次协议独占沙箱，后续读取资料和多条命令复用同一个 Link，不加入会话驱动池。 */
-export function loginSandbox(machine: string, sandbox: SandboxOptions | undefined, accounts: ClaudeAccounts) {
-  const clients = new WeakMap<ActiveLogin, Promise<SandboxClient>>();
-  const claude = new AccountSites({ machine, accounts });
+export function loginSandbox(machine: string, sandbox: SandboxOptions | undefined, sites: LoginSiteServices,
+  adapter: (type: MainEngineId) => Promise<EngineAdapter>) {
+  const clients = new WeakMap<ActiveLogin, Promise<{ client: SandboxClient; link: Link; site: AccountSite }>>();
   const denied = async (): Promise<never> => { throw fault('UNSUPPORTED', '登录沙箱不提供会话服务'); };
 
-  function target(type: string, accountId: string) {
+  async function at(type: MainEngineId, accountId: string) {
+    if (!supportsVm(type)) throw fault('UNSUPPORTED', '该引擎不支持虚拟机登录');
+    const ref = { machine, type, accountId };
     const net = sandbox?.network;
-    const login = net instanceof NamespaceNetworks && net.loginTargets.lookup({ machine, type, accountId });
-    if (!login || login.route.place !== 'vm' || !login.namespaceId || !isIsolatedDir(login.dir, type))
+    const t = net instanceof NamespaceNetworks && net.loginTargets.lookup(ref);
+    if (!t || !t.execution || t.route.place !== 'vm' || !t.namespaceId || !isIsolatedDir(t.dir, type))
       throw fault('ACCOUNT_UNAVAILABLE', '虚拟机登录目标不可用');
-    return login;
-  }
-
-  function placement(t: ActiveLogin, adapter: EngineAdapter, site: () => Promise<AccountSite>) {
-    const { type, accountId, namespaceId, lifetime } = t;
-    const ref: AccountRef = { machine, type, accountId };
+    const { execution, namespaceId, lifetime } = t;
     const check = () => {
       if (lifetime.aborted) throw fault('CANCELLED', '登录已结束');
     };
-    async function open() {
+    const open = async () => {
       if (!sandbox?.connect) throw fault('UNSUPPORTED', '虚拟机不可用');
-      const install = await adapter.guestInstall();
-      const spec = await site();
+      const install = await (await adapter(type)).guestInstall();
+      const site = await execution.site(t, sites);
       check();
-      const handle: SandboxHandle = await sandbox.host.open({ key: `${type}:${accountId}:${t.generation}:${t.attempt}`,
-        type, namespaceId, site: spec, startVm: false });
+      const handle = await sandbox.host.open({ key: `${type}:${accountId}:${t.generation}:${t.attempt}`,
+        type, namespaceId, site, startVm: false });
       const close = () => { void handle.close().catch(() => console.error('[login-sandbox] close-failed')); };
       if (lifetime.aborted) close();
       check();
       lifetime.addEventListener('abort', close, { once: true });
-      return sandbox.connect(handle.link, { callTool: denied, api: denied, call: denied }, ref, install, sandbox.vmUse);
-    }
-    const spawn: Placement['spawn'] = async (_, command, args, options) => {
-      check();
-      const signal = options?.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime;
-      signal.throwIfAborted();
-      let client = clients.get(t);
-      if (!client) clients.set(t, client = open());
-      const service = await client;
-      signal.throwIfAborted();
-      if (!service.spawn) throw fault('UNSUPPORTED', '虚拟机登录不可用');
-      return service.spawn(command, args, { ...options, signal });
+      const client = await sandbox.connect(handle.link, { callTool: denied, api: denied, call: denied }, ref, install, sandbox.vmUse);
+      return { client, link: handle.link, site };
     };
-    return { resolve: () => ({ mode: 'vm' as const, namespaceId }), spawn, forwardLogin: denied };
+    let pending = clients.get(t);
+    if (!pending) clients.set(t, pending = open());
+    const { client, link, site } = await pending;
+    check();
+    const place: Pick<Placement, 'resolve' | 'spawn' | 'forwardLogin'> = {
+      resolve: () => ({ mode: 'vm', namespaceId }),
+      async spawn(_, command, args, options) {
+        check();
+        const signal = options?.signal ?? lifetime;
+        signal.throwIfAborted();
+        if (!client.spawn) throw fault('UNSUPPORTED', '虚拟机登录不可用');
+        return client.spawn(command, args, { ...options, signal });
+      },
+      forwardLogin: (_, port) => forwardLogin(link, port),
+    };
+    return { execution, site, place, ref, lifetime };
   }
 
   return {
-    claude(adapter: EngineAdapter) {
-      const at = (id: string) => {
-        const t = target('claude', id);
-        const site = () => claude.loginSite(id, t.dir);
-        return { site, place: placement(t, adapter, site) };
-      };
-      return {
-        async start(id: string, signal: AbortSignal) {
-          const { site, place } = at(id);
-          const { env, unset } = await site();
-          return place.spawn({ machine, type: 'claude', accountId: id }, '/cli/bin/claude', ['auth', 'login', '--claudeai'],
-            { env: { ...Object.fromEntries((unset ?? []).map(k => [k, undefined])), ...env }, signal });
-        },
-        async profile(id: string) { return claude.loginProfile(id, at(id).place); },
-      };
+    async start(type: MainEngineId, id: string, signal: AbortSignal, args: readonly string[] = []) {
+      signal.throwIfAborted();
+      const { execution, site, place, ref, lifetime } = await at(type, id);
+      return spawnVmLogin(place, ref, execution, site, args, AbortSignal.any([signal, lifetime]));
     },
-    async agy(adapter: EngineAdapter, id: string, signal: AbortSignal) {
-      const t = target('agy', id);
-      const login = createAgyAdapter({ machine, accounts: { list: () => ({ list: [] }),
-        accountFor: key => key === id ? { dir: t.dir, generation: t.generation } : null } });
-      return login.spawnLogin(placement(t, adapter, () => login.site(id, 'sandbox')), id, 'agy', signal);
-    },
-    async kiro(adapter: EngineAdapter, id: string, args: readonly string[], signal: AbortSignal) {
-      const t = target('kirocli', id);
-      const site = async () => kiroSite({ id, label: '', home: t.dir, state: 'ready', vm: true }, true);
-      return spawnKiroLogin({ site }, placement(t, adapter, site), { machine, type: t.type, accountId: id }, args, signal);
+    async profile(type: MainEngineId, id: string) {
+      const { execution, place } = await at(type, id);
+      if (!execution.profile) throw fault('UNSUPPORTED', '无法读取登录资料');
+      return execution.profile(id, sites, place);
     },
   };
 }

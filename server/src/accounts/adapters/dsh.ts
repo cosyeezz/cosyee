@@ -9,6 +9,7 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
+import { dshSite } from '../../engine/adapters/dsh/index.js';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { dshAccountsRoot } from '../../paths.js';
@@ -41,6 +42,11 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: method => ({
+      command: 'node', browser: method === 'apiKey' ? 'none' : 'host', port: method === 'apiKey' ? null : 'dynamic',
+      site: t => dshSite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
+      args: (_, input) => input,
+    }),
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);

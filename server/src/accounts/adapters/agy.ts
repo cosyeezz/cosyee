@@ -11,6 +11,8 @@ import {
 } from '@cosyee/shared';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
+import { createAgyAdapter as createEngineAdapter } from '../../engine/adapters/agy/index.js';
+import { agyLoginArgs, agyLoginEnv } from '../../engine/adapters/codex/common/host.js';
 import { agyAccountsRoot } from '../../paths.js';
 import { vmAccountRoot } from '../isolated.js';
 import {
@@ -43,6 +45,17 @@ export function createAgyAdapter(deps: AgyAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: () => ({
+      command: kind, browser: 'vm', port: null,
+      async site(t) {
+        const engine = createEngineAdapter({ machine: t.machine, accounts: { list: () => ({ list: [] }),
+          accountFor: id => id === t.accountId ? { dir: t.dir, generation: t.generation } : null } });
+        const site = await engine.site(t.accountId, 'sandbox');
+        Object.assign(site.env, agyLoginEnv);
+        return site;
+      },
+      args: site => agyLoginArgs(site.home),
+    }),
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);

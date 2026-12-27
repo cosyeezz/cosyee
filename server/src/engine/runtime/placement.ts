@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Duplex } from 'node:stream';
+import { checkLoginPort, forwardLogin } from './loginForward.js';
 import { DIRECT_NAMESPACE_ID, setupIssueOf, type AccountRef, type EgressInfo } from '@cosyee/shared';
 import {
   EngineFault, fault, vmEgress, type AccountGate, type DriverAccount, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineDriver, type EngineLog,
@@ -380,9 +379,7 @@ export class RuntimePlacement implements Placement {
   }
 
   async forwardLogin(ref: AccountRef, port: number) {
-    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-      throw fault('INVALID_ARGUMENT', '登录回调端口无效');
-    }
+    checkLoginPort(port);
     const target = await this.prepare(ref);
     if (target.mode === 'host') return async () => {};
     const loginLease = await this.options.sandbox?.vmUse?.acquire(
@@ -400,82 +397,16 @@ export class RuntimePlacement implements Placement {
       loginLease?.release();
       throw blocked();
     }
-    const link = handle.link;
-    const linkClosed = () => link.state === 'closed';
-    if (linkClosed()) {
-      loginLease?.release();
-      throw blocked();
-    }
-
-    const sockets = new Set<Socket>();
-    const streams = new Set<Duplex>();
-    let stopping = false;
-    const server = createServer({ allowHalfOpen: true }, (socket) => {
-      sockets.add(socket);
-      socket.on('error', () => socket.destroy());
-      socket.once('close', () => sockets.delete(socket));
-      void (async () => {
-        let stream: Duplex;
-        try {
-          if (stopping || linkClosed()) { socket.destroy(); return; }
-          stream = await link.openStream('vm.login', port);
-        } catch {
-          socket.destroy();
-          return;
-        }
-        if (stopping || socket.destroyed) { stream.destroy(); return; }
-        streams.add(stream);
-        stream.once('close', () => {
-          streams.delete(stream);
-          socket.destroy();
-        });
-        stream.on('error', () => socket.destroy());
-        socket.once('close', () => stream.destroy());
-        socket.pipe(stream).pipe(socket);
-      })();
-    });
-    const closeAll = async () => {
-      stopping = true;
-      loginLease?.release();
-      const closed = server.listening
-        ? new Promise<void>((resolve) => server.close(() => resolve())) : undefined;
-      for (const stream of [...streams]) stream.destroy();
-      streams.clear();
-      for (const socket of [...sockets]) socket.destroy();
-      sockets.clear();
-      await closed;
-    };
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const fail = (err: Error) => reject(err);
-        server.once('error', fail);
-        server.listen({ host: '127.0.0.1', port }, () => {
-          server.off('error', fail);
-          resolve();
-        });
-      });
-    } catch (e) {
-      await closeAll();
-      if ((e as NodeJS.ErrnoException).code === 'EADDRINUSE') {
-        throw fault('CONFLICT', '本机登录回调端口已被占用', { cause: e });
-      }
-      throw asFault(e);
-    }
-    const key = accountKey(ref);
-    if (this.sites.get(key)?.closing || linkClosed()) {
-      await closeAll();
-      throw blocked();
-    }
-    try { this.check(ref, target); }
-    catch (e) { await closeAll(); throw e; }
+    const site = this.sites.get(accountKey(ref));
     let entry: { ref: AccountRef; stop: () => Promise<void> } | undefined;
-    let closing: Promise<void> | undefined;
-    const stop = () => {
-      if (closing) return closing;
+    const stop = await forwardLogin(handle.link, port, () => {
       if (entry) this.logins.delete(entry);
-      return closing = closeAll();
-    };
-    server.on('error', () => { void stop(); });
+      loginLease?.release();
+    });
+    try {
+      if (!site || site.closing || this.sites.get(accountKey(ref)) !== site || handle.link.state === 'closed') throw blocked();
+      this.check(ref, target);
+    } catch (e) { await stop(); throw e; }
     entry = { ref, stop };
     this.logins.add(entry);
     return stop;

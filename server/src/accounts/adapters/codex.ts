@@ -10,6 +10,8 @@ import {
   type RawQuotaResult,
 } from '@cosyee/shared';
 import { baseCodexHome, codexAccountsRoot } from '../../paths.js';
+import { createCodexAdapter as createEngineAdapter } from '../../engine/adapters/codex/index.js';
+import { codexLogin } from '../../engine/adapters/codex/common/host.js';
 import { kindOfRecord } from '../record-kind.js';
 import { vmAccountRoot } from '../isolated.js';
 import {
@@ -43,6 +45,18 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin(method = 'chatgpt') {
+      const { args, port } = codexLogin(method);
+      return {
+        command: kind, browser: port ? 'host' : method === 'apiKey' ? 'none' : 'vm', port,
+        site(t) {
+          const engine = createEngineAdapter({ machine: t.machine, accounts: { list: () => ({ list: [] }),
+            accountFor: id => id === t.accountId ? { dir: t.dir, generation: t.generation } : null } });
+          return engine.site(t.accountId, 'sandbox');
+        },
+        args: () => args,
+      };
+    },
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);

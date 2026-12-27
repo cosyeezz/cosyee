@@ -59,6 +59,12 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: () => ({
+      command: '/cli/bin/claude', browser: 'vm', port: null,
+      site: (t, sites) => sites.loginSite(t.accountId, t.dir),
+      args: () => ['auth', 'login', '--claudeai'],
+      profile: (id, sites, place) => sites.loginProfile(id, place),
+    }),
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
@@ -125,6 +131,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: () => null,
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);

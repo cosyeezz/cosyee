@@ -12,6 +12,7 @@ import {
 } from '@cosyee/shared';
 import { fault } from '../../engine/contract.js';
 import { accountsRoot } from '../../paths.js';
+import { kiroSite } from '../../engine/adapters/kirocli/index.js';
 import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -45,6 +46,11 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: () => ({
+      command: '/cli/bin/kiro-cli', browser: 'vm', port: null,
+      site: t => kiroSite({ id: t.accountId, label: '', home: t.dir, state: 'ready', vm: true }, true),
+      args: (_, input) => input,
+    }),
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);

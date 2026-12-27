@@ -115,7 +115,7 @@ it('无拓扑仍能通过管理路由在本机登录、写库、列出；虚拟�
   expect(await net.readNetworkBinding(ref)).toMatchObject({ status: 'unreadable' });
   expect(() => net.setNetworkBinding(ref, vm, { expected: h.expected })).toThrow(/网络配置不可用/);
   expect(() => net.clearNetworkBinding(ref, { expected: h.expected })).toThrow(/网络配置不可用/);
-  expect(() => net.loginTargets.register({ ...ref, route: vm, signal: new AbortController().signal,
+  expect(() => net.loginTargets.register({ ...ref, execution: null, route: vm, signal: new AbortController().signal,
     flowId: 'test', generation: 1, dir: h.ctx.dir, attempt: 1 })).toThrow(/网络配置不可用/);
   expect(net.loginTargets.lookup(ref)).toBeUndefined();
 });

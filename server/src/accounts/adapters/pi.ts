@@ -8,6 +8,7 @@ import {
   type AccountTestResult,
   type CliModel,
 } from '@cosyee/shared';
+import { piSite } from '../../engine/adapters/pi/index.js';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { piAccountsRoot } from '../../paths.js';
@@ -41,6 +42,11 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: method => ({
+      command: 'node', browser: method === 'oauth' ? 'vm' : 'none', port: null,
+      site: t => piSite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
+      args: (_, input) => input,
+    }),
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);

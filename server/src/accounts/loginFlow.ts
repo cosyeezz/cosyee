@@ -908,7 +908,9 @@ export class LoginFlowManager {
 
       const row = flow.mode === 'relogin' ? this.deps.db.get({ family: flow.adapter.family, id: accountId }) : null;
       if (flow.mode === 'relogin' && !row) throw fault('ACCOUNT_NOT_FOUND', '重登账号不存在');
+      const execution = flow.route.place === 'vm' ? flow.adapter.vmLogin(flow.input.method) : null;
       releaseTarget = this.deps.loginTargets.register({
+        execution,
         machine: this.deps.machineId, type: ACCOUNT_KIND_ENGINE[flow.kind], accountId, dir,
         generation: row?.generation ?? 1, flowId: flow.flowId, attempt: token, route: flow.route, signal: abort.signal,
       });
@@ -941,7 +943,7 @@ export class LoginFlowManager {
           this.transition(flow, 'waiting', { waiting: sanitizeWaitingPayload({
             ...payload,
             input: payload.input ?? (payload.authCode === 'none' ? 'none' : 'code'),
-            openIn: flow.route.place === 'vm' ? { profile: loginProfileId(ACCOUNT_KIND_ENGINE[flow.kind], accountId) } : null,
+            openIn: execution?.browser === 'vm' ? { profile: loginProfileId(ACCOUNT_KIND_ENGINE[flow.kind], accountId) } : null,
           }), error: null });
         },
       });

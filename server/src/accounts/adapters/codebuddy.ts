@@ -9,6 +9,7 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
+import { codeBuddySite } from '../../engine/adapters/codebuddy/index.js';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { codebuddyAccountsRoot } from '../../paths.js';
@@ -42,6 +43,11 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
 
   return {
     kind,
+    vmLogin: () => ({
+      command: kind, browser: 'vm', port: null,
+      site: t => codeBuddySite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
+      args: () => ['--acp'],
+    }),
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);

@@ -1781,8 +1781,8 @@ async function assembleServer(
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
     vmLogin: {
-      start: (id, signal) => dual.local.claudeLogin.start(id, signal),
-      profile: id => dual.local.claudeLogin.profile(id),
+      start: (id, signal) => dual.local.vmLogin.start('claude', id, signal),
+      profile: id => dual.local.vmLogin.profile('claude', id),
       page: vmLoginPage('claude'),
     },
     runTest: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
@@ -1892,10 +1892,7 @@ async function assembleServer(
       runtimeChanged: targets => notifyProjection?.([], targets ?? 'all'),
     },
     vm: {
-      start: async (id, signal, args) => {
-        if (!dual.local.kiroLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
-        return dual.local.kiroLogin(id, args, signal);
-      },
+      start: (id, signal, args) => dual.local.vmLogin.start('kirocli', id, signal, args),
       page: vmLoginPage('kirocli'),
     },
   });
@@ -1935,10 +1932,7 @@ async function assembleServer(
     hostBlocked: hostBlocked('agy'),
     // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
     vmLogin: {
-      start: async (id, signal) => {
-        if (!dual.local.agyLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
-        return dual.local.agyLogin(id, signal);
-      },
+      start: (id, signal) => dual.local.vmLogin.start('agy', id, signal),
       page: vmLoginPage('agy'),
     },
     vmQuota: vmAgyQuota,
