@@ -12,7 +12,7 @@ import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestIns
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
 import type { RecordData, Store } from '../runtime/store.js';
 import type { Evidence } from '../runtime/nativeEvidence.js';
-import type { createAppTools, AppToolOptions } from './appTools.js';
+import type { createAppTools } from './appTools.js';
 
 export interface LocalDualContext {
   engine: MainEngineId;
@@ -38,7 +38,6 @@ export interface LocalDualOptions {
   watchCodexAccounts?(cb: () => void): () => void;
   onCodexRateLimits?(accountId: string, raw: unknown, generation?: number): void;
   onCodexProtocolChange?(reason: string | null): void;
-  agentTools?: AppToolOptions['agentTools'];
   /** 不传时不截短，也不登记回查工具 */
   toolResults?: Pick<ToolResults, 'toolResult' | 'recall'>;
   createAppTools: typeof createAppTools;
@@ -66,6 +65,7 @@ export interface LocalDualRuntime {
   readonly store: Store;
   readonly vmLogin: {
     start(type: MainEngineId, accountId: string, signal: AbortSignal, args?: readonly string[]): Promise<DriverProcess>;
+    fetch(type: MainEngineId, accountId: string, url: string, init: RequestInit): Promise<Response>;
     profile(type: MainEngineId, accountId: string): Promise<Record<string, unknown> | null>;
   };
   open(context: LocalDualContext): Promise<EngineSession>;

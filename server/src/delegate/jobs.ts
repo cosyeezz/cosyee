@@ -146,7 +146,7 @@ export interface DelegateProgressNotice {
   text: string;
 }
 
-export interface PendingNotification {
+interface PendingNotification {
   n: DelegateNotification;
   /** true = 从持久化快照恢复（含服务重启中断 / 续跑通知） */
   fromRestart: boolean;

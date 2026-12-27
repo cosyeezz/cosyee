@@ -8,6 +8,7 @@ import {
   fault, type DriverContext, type DriverStart, type EgressBindings, type EngineDriver, type Link,
   type SandboxHost,
 } from '../contract.js';
+import { forwardFetch } from './forward.js';
 import { createEngineRegistry, type RuntimeRegistry, type SandboxClient } from './index.js';
 import { fakeAdapter } from './fake-adapter.js';
 import { memoryPair } from './fake-link.js';
@@ -164,6 +165,86 @@ function nextData(socket: Socket) {
 }
 
 describe('账号放置', () => {
+  it('响应体读取出错与取消同时发生只释放一次', async () => {
+    const release = vi.fn();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(c) { source = c; } });
+    const response = await forwardFetch({ enter: async () => release }, ref, undefined, async () => new Response(body));
+    const reader = response.body!.getReader();
+    const pending = reader.read();
+    source.error(new Error('断流'));
+    await expect(reader.cancel()).rejects.toThrow('断流');
+    expect((await pending).done).toBe(true);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it.each(['read', 'cancel'])('后台响应体 %s 前保持租约，结束后只释放一次', async action => {
+    const f = setup();
+    const release = vi.fn();
+    f.registry.options.sandbox!.vmUse.acquire = async () => ({ release });
+    const response = await f.p.vmFetch(ref, 'https://example.invalid/');
+    expect(release).not.toHaveBeenCalled();
+    if (action === 'read') expect(await response.text()).toBe('vm');
+    else await response.body!.cancel();
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('后台探测进程退出前保持租约，退出后只释放一次', async () => {
+    const f = setup();
+    const release = vi.fn();
+    const sandbox = f.registry.options.sandbox!;
+    sandbox.vmUse.acquire = async () => ({ release });
+    const connect = sandbox.connect!;
+    let exit!: () => void;
+    const exited = new Promise<{ code: number; signal: null }>(resolve => {
+      exit = () => resolve({ code: 0, signal: null });
+    });
+    sandbox.connect = async (...args) => ({ ...await connect(...args),
+      backgroundSpawn: async () => ({ child: {} as never, pid: 1, exited, stop: async () => exit() }),
+    });
+    const proc = await f.p.vmProbe(ref, 'fake', []);
+    expect(release).not.toHaveBeenCalled();
+    exit();
+    await proc.exited;
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it('本机账号在申请租约前拒绝后台请求和探测', async () => {
+    const f = setup();
+    f.change('ok', null);
+    const acquire = vi.spyOn(f.registry.options.sandbox!.vmUse, 'acquire');
+    await expect(f.p.vmFetch(ref, 'https://example.invalid/')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    await expect(f.p.vmProbe(ref, 'fake', [])).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(acquire).not.toHaveBeenCalled();
+    expect(f.open).not.toHaveBeenCalled();
+    expect(f.vmFetch).not.toHaveBeenCalled();
+    expect(f.hostFetch).not.toHaveBeenCalled();
+    expect(f.hostSpawn).not.toHaveBeenCalled();
+    expect(f.vmSpawn).not.toHaveBeenCalled();
+  });
+
+  it('后台占用期间更换出口即拒绝，释放占用且不访问新旧网络', async () => {
+    const f = setup();
+    const release = vi.fn();
+    f.registry.options.sandbox!.vmUse.acquire = async () => {
+      f.change('ok', 'other');
+      return { release };
+    };
+    await expect(f.p.vmFetch(ref, 'https://example.invalid/')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(release).toHaveBeenCalledOnce();
+    expect(f.vmFetch).not.toHaveBeenCalled();
+    expect(f.hostFetch).not.toHaveBeenCalled();
+  });
+
+  it('后台沙箱缺少网络时不借用本机请求', async () => {
+    const f = setup();
+    const sandbox = f.registry.options.sandbox!;
+    const connect = sandbox.connect!;
+    sandbox.connect = async (...args) => ({ ...await connect(...args), fetch: undefined });
+    await expect(f.p.vmFetch(ref, 'https://example.invalid/')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+    expect(f.hostFetch).not.toHaveBeenCalled();
+  });
+
   it.each(['blocked', 'fault', 'applying'] as const)('%s 拒绝全部出口并且不启动直连', async (state) => {
     const f = setup();
     const port = await freePort();

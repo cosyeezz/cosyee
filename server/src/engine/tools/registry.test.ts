@@ -9,7 +9,6 @@ import {
   RECORD_DECISION_TOOL_NAME,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../../delegate/mcp.js';
-import { agentNames } from '../../delegate/toolSpecs.contract.js';
 import { OWN_TOOL_NAMES } from '../../evolve/targets.js';
 import { mainPromptPreview } from '../../systemPrompt/preview.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
@@ -24,7 +23,6 @@ import {
   HOST_DEFINITION_TOOL_NAMES,
   HOST_TOOLS,
   HOSTED_KIT_TOOL_NAMES,
-  LEGACY_AGENT_HOST_TOOL_NAMES,
   OVERRIDABLE_HOST_TOOL_NAMES,
   PREVIEW_MAIN_HOST_TOOLS,
   SUBAGENT_GUARDED_MAIN_TOOLS,
@@ -170,19 +168,11 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
     expect(preview.tools.find((t) => t.name === 'session_send')?.description).not.toBe('Should not apply');
   });
 
-  it('DELEGATE_TOOLS、LEGACY_AGENT_HOST_TOOL_NAMES、context.COSYEE_DEFS 与 appResources.definitions 均由登记表派生，对不上时报错', () => {
+  it('DELEGATE_TOOLS、context.COSYEE_DEFS 与 appResources.definitions 均由登记表派生，对不上时报错', () => {
     // 1. delegate/mcp.ts DELEGATE_TOOLS 顺序与成员由登记表决定
     expect(DELEGATE_TOOLS.map((t) => t.name)).toEqual(DELEGATE_HOST_TOOL_NAMES);
 
-    // 2. appTools.ts 旧代理工具集合由登记表派生
-    expect([...LEGACY_AGENT_HOST_TOOL_NAMES]).toEqual([
-      'delegate',
-      'delegate_send',
-      'delegate_stop',
-      'delegate_result',
-      'delegate_agents',
-      'session_send',
-    ]);
+    expect(DELEGATE_HOST_TOOL_NAMES).toEqual(['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents']);
 
     // 3. context.ts COSYEE_DEFS 说明清单由登记表派生
     expect([...COSYEE_DEFS.keys()]).toEqual(PREVIEW_MAIN_HOST_TOOLS.map((t) => t.name));
@@ -244,9 +234,7 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
       'vault_request_secret',
     ]);
 
-    // 4b. delegate/toolSpecs.contract.ts 的 agentNames 直接引用登记表同一常量（只留一处字面量）
-    expect(agentNames).toBe(AGENT_HOST_TOOL_NAMES);
-    expect(agentNames).toEqual(['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult']);
+    expect(AGENT_HOST_TOOL_NAMES).toEqual(['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult']);
 
     // 5. 登记表与定义表对不上（缺少定义或存在未登记的孤立定义）时必须抛出异常
     const defsMap = new Map([

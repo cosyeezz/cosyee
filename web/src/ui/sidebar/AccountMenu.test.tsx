@@ -809,14 +809,26 @@ describe('账号悬浮详情卡', () => {
     expect(card()).toBeNull();
   });
 
-  it('CodeBuddy 观测不使用积分的重置点，关联主账号独立展示两次采样', async () => {
+  it('未安装本机 DeepSeek 时仍展示虚拟机账号', () => {
+    const snap = accountStore.getSnapshot()!;
+    const guest = withMockQuota({ family: 'dsh', id: 'guest', label: '客体余额账号', place: 'vm', active: false,
+      isDefault: false, login: snap.rows[0].login, plan: null, email: null, authMode: 'apiKey', origin: null,
+      disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12, displayGroupId: null,
+      unifiedQuota: { family: 'dsh', windows: [], sampledAt: null, unavailableReason: 'no_data' },
+      quota: { status: 'unknown', value: null, checkedAt: null, fetchedAt: null } });
+    act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [],
+      families: { dsh: { ...snap.families.dsh, installed: false } }, upserts: [guest] }));
+    expect(rowOf('客体余额账号')).toBeDefined();
+  });
+
+  it.each(['host', 'vm'] as const)('CodeBuddy %s 观测不使用积分的重置点，虚拟机不要求本机安装', async place => {
     const snap = accountStore.getSnapshot()!;
     const first = snap.rows[0];
     if (first.family !== 'claude') throw new Error('缺少测试账号');
     const now = Date.now();
     const observed = now - 3600_000;
     const cb = { family: 'codebuddy' as const, id: 'cb', label: '观测账号', isDefault: false, active: false,
-      place: 'host' as const, unifiedQuota: { family: 'codebuddy' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
+      place, unifiedQuota: { family: 'codebuddy' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
       login: first.login, plan: null, disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12, displayGroupId: null,
       quota: { status: 'expired' as const, checkedAt: observed, fetchedAt: observed,
         value: [{ model: 'demo', percent: 23, at: observed, resetAt: null }] },
@@ -826,8 +838,8 @@ describe('账号悬浮详情卡', () => {
     if (main?.family !== 'claude') throw new Error('缺少主账号');
     calls.length = 0;
     act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [],
-      families: { codebuddy: { ...snap.families.codebuddy, installed: true } },
-      upserts: [withMockQuota(cb), { ...main, codebuddy: { accountId: 'cb', loggedIn: true } }] }));
+      families: { codebuddy: { ...snap.families.codebuddy, installed: place === 'host' } },
+      upserts: place === 'vm' ? [withMockQuota(cb)] : [withMockQuota(cb), { ...main, codebuddy: { accountId: 'cb', loggedIn: true } }] }));
     const pick = rowOf('观测账号')!;
     expect(pick.textContent).toContain('77%');
     expect(pick.querySelector('.cz-qb-reset')?.textContent).toBe('');

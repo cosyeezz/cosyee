@@ -1,7 +1,7 @@
 // 自有 MCP 工具定义的覆盖校验：只允许改提示部分、收紧约束。
 // 参数名、类型、结构是服务端代码要解析的契约，不能改；任何一条违规都让整份覆盖作废。
 
-export interface ParamDef {
+interface ParamDef {
   type?: string;
   description?: string;
   examples?: unknown;
@@ -24,7 +24,7 @@ export interface ToolDef {
   [key: string]: unknown;
 }
 
-export type SchemaOverrideResult = { ok: true; tool: ToolDef } | { ok: false; errors: string[] };
+type SchemaOverrideResult = { ok: true; tool: ToolDef } | { ok: false; errors: string[] };
 
 /** 描述最多比出厂长这么多倍；出厂本身超过绝对上限的，只能不变或变短 */
 const DESC_GROWTH = 1.15;

@@ -150,7 +150,7 @@ export interface DelegateIndexEntry {
   wasForeground?: boolean;
 }
 
-export type DelegateUsageSource = MainEngineId;
+type DelegateUsageSource = MainEngineId;
 
 export interface DelegateUsageRecord {
   /** 委派任务 conversationId；没有持久化任务元信息时回退为 toolUseId */
@@ -184,7 +184,7 @@ export function inferSourceFromPoints(points: readonly CachePoint[]): DelegateUs
   return undefined;
 }
 
-export interface DelegateRecorderOptions {
+interface DelegateRecorderOptions {
   retentionMs?: number;
   now?: () => number;
   forkSrcOf?: (id: string) => string | null;

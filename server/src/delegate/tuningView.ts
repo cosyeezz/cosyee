@@ -35,7 +35,7 @@ function claudeEffective(tuning: DelegateTuning): string[] {
   return tunedDenyList(CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'claude', filtered);
 }
 
-export const DELEGATE_TUNING_DEFAULTS: Record<TunableDelegateBackend, BackendTuningInfo> = {
+const DELEGATE_TUNING_DEFAULTS: Record<TunableDelegateBackend, BackendTuningInfo> = {
   claude: {
     kind: 'deny',
     unit: 'tool',

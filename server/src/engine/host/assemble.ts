@@ -17,6 +17,7 @@ import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
 import { AccountSites } from '../adapters/claude/accounts.js';
+import { isIsolatedDir } from '../../accounts/isolated.js';
 import { loginSandbox } from '../../accounts/loginSandbox.js';
 import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
 import { drainCleanup } from '../runtime/cancellation.js';
@@ -110,7 +111,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const database = o.database ?? path.join(cosyeeHome(), 'engine-local-dual.sqlite');
   if (!path.isAbsolute(database)) throw fault('INVALID_ARGUMENT', '需要独立引擎数据库绝对路径');
   mkdirSync(path.dirname(database), { recursive: true, mode: 0o700 });
-  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, recall: o.toolResults?.recall, ...(o.agentTools ? { agentTools: o.agentTools } : {}) });
+  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, recall: o.toolResults?.recall });
   const piHomes = new Map<string, string>();
   const owners = new Map<string, Owner>();
   const pending = new Map<string, Promise<void>>();
@@ -326,8 +327,12 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
         : engine === 'agy' ? agyAdapter
         : (await registry.get(engine)).adapter;
       if (!adapter) throw unavailable();
-      const inVm = engine !== 'codebuddy' && registry.placement.resolve(refOf(engine, id)).mode === 'vm';
+      const inVm = registry.placement.resolve(refOf(engine, id)).mode === 'vm';
       const site = await adapter.site(id, inVm ? 'sandbox' : 'host');
+      if (inVm && site.isolatedRoot !== undefined) {
+        if (!isIsolatedDir(site.isolatedRoot, engine)) throw unavailable();
+        return site.isolatedRoot;
+      }
       const home = inVm ? site.mounts?.find(m => m.guest === site.home)?.host : site.home;
       if (!home || !path.isAbsolute(home)) throw unavailable();
       return home;

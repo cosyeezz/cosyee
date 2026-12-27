@@ -15,7 +15,7 @@ import { definitions } from './appResources.js';
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
 import { createLocalDualRuntime } from './assemble.js';
 import { CapabilityService } from '../../capabilities/service.js';
-import { agentNames, type AgentAccess, type AgentPorts } from '../../delegate/toolSpecs.contract.js';
+import { AGENT_HOST_TOOL_NAMES, DELEGATE_HOST_TOOL_NAMES } from '../tools/registry.js';
 
 function fixture(engine: AppToolContext['engine'] = 'codex', options?: AppToolOptions) {
   const cwd = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
@@ -542,120 +542,67 @@ it.each(['codex', 'pi'] as const)('does not import Claude account or project MCP
   expect((await resources.resolve(r)).resources.mcp).toEqual([]);
 });
 
-it.each(['codex', 'pi'] as const)('binds five agent tools through %s host with live revocation and disposal', async engine => {
+it.each(['codex', 'pi'] as const)('isolates static agent names and enforces live permissions and disposal on the %s host', async engine => {
   const cwd = mkdtempSync(join(tmpdir(), 'cosyee-agent-host-'));
   const sessionId = 'S', accountId = 'A';
-  const scope = { sessionId, accountId, role: 'main', projectId: 'P', revision: 'v1' };
-  const access: AgentAccess = { ...scope, cwd, local: 'local', subagent: false, plan: false, enabled: agentNames,
-    defaultType: 'verify', routes: [{ type: 'verify', detail: 'mock', machine: 'local', engine, model: 'm', effort: 'medium',
-      account: 'A', quota: null, active: 0, capacity: 2, modes: ['delegate'], skills: [] }] };
-  let allowed = true, plan = false, nativeSafe = true;
-  const start = vi.fn(async () => ({ sessionId: 'D', taskId: 'T', attemptId: 'A1' }));
-  const ports: AgentPorts = {
-    current: () => access, authorize: () => allowed, start,
-    target: () => ({ sessionId: 'D', relation: 'delegate', version: 'T', running: true }),
-    append: async () => ({ messageId: 'M' }), cancel: async () => true,
-    read: async resultId => ({ resultId, terminal: true, text: 'fixture' }),
-  };
-  let lifetime: AbortSignal | undefined;
+  let plan = false, allowDelegate = true;
   let tools!: ReturnType<typeof createAppTools>;
   const runtime = createLocalDualRuntime({
     database: join(cwd, 'registry.sqlite'),
     accounts: { listAsync: vi.fn(), dirFor: vi.fn(), activeId: vi.fn(), subagentClaudeId: vi.fn(), sessionAccountState: vi.fn(), resolveApi: vi.fn() },
     codexAccounts: { list: vi.fn(), accountFor: vi.fn() },
     createAppTools: options => (tools = createAppTools(options)),
-    agentTools: (_, signal) => { lifetime = signal; return { scope, ports, permitLegacy: () => allowed, nativeAgentsDisabled: () => nativeSafe }; },
   });
-  let currentHost = tools;
   const caps = new CapabilityService({ state: join(cwd, 'state') });
   const session = caps.open({ current: () => ({ engine, account: accountId, session: sessionId, project: cwd, environment: 'local' }),
-    allowed: () => true, active: () => true, native: () => [], home: cwd, modes: () => ({}), plan: () => plan, status: () => currentHost.inspect(sessionId) });
-  const dispatchLegacy = vi.fn(async () => ({ content: [] }));
-  const ctx: AppToolContext = { engine, accountId, onNativeId: vi.fn(), init: { sessionId, cwd, isNew: true,
+    allowed: (_, name) => allowDelegate || !name.includes('delegate'), active: () => true, native: () => [],
+    home: cwd, modes: () => ({}), plan: () => plan, status: () => tools.inspect(sessionId) });
+  const dispatchDelegate = vi.fn(async () => ({ content: [] }));
+  const ctx: AppToolContext = { engine, accountId, onNativeId: vi.fn(), intent: vi.fn(), init: { sessionId, cwd, isNew: true,
     account: { id: accountId, dir: cwd }, config: { model: 'm', effort: 'medium', permissionMode: 'auto' },
     hooks: { onEvent: vi.fn(), onSettings: vi.fn(), onStatus: vi.fn(), onTurnEnd: vi.fn(), onExit: vi.fn() },
-    delegateJobs: { callTool: dispatchLegacy } as unknown as NonNullable<AppToolContext['init']['delegateJobs']>,
+    delegateJobs: { callTool: dispatchDelegate } as unknown as NonNullable<AppToolContext['init']['delegateJobs']>,
     capabilities: session, sessionSend: vi.fn(async () => ({ ok: false as const, error: 'offline' })) } };
-  const bad = vi.fn(() => { throw Error('broken binding'); });
-  const broken = createAppTools({ agentTools: (_, s) => { lifetime = s; return bad(); } });
-  expect(() => broken.register(ctx)).toThrow(/broken binding/);
-  expect(lifetime?.aborted).toBe(true);
-  const invalid = createAppTools({ agentTools: () => ({ scope: { ...scope, accountId: 'other' }, ports, permitLegacy: () => false, nativeAgentsDisabled: () => true }) });
-  expect(() => invalid.register(ctx)).toThrow();
-  const untouched = broken.register({ ...ctx, engine: 'claude' });
-  untouched();
-  expect(bad).toHaveBeenCalledTimes(1);
-  const defaults = createAppTools({});
-  currentHost = defaults;
-  const off = defaults.register(ctx);
-  try {
-    const idle = await defaults.resources.resolve(testResourceRequest({ sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false, unattended: false }));
-    expect(idle.resources.cosyeeTools.some(t => agentNames.some(name => name === t.name))).toBe(false);
-    await expect(defaults.callTool({ sessionId, name: 'AgentStart', args: {}, toolUseId: 'no-binding' })).rejects.toBeDefined();
-  } finally { off(); currentHost = tools; }
-  nativeSafe = false;
-  expect(() => tools.register(ctx)).toThrow(/isolation/);
-  expect(lifetime?.aborted).toBe(true);
-  nativeSafe = true;
   const release = tools.register(ctx);
   const call = (name: string, args: Record<string, unknown> = {}, subagent = false) =>
     tools.callTool({ sessionId, name, args, subagent, toolUseId: 'use-' + name });
   try {
     const r = await tools.resources.resolve(testResourceRequest({ sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false, unattended: false }));
-    expect(r.resources.cosyeeTools.map(t => t.name)).toEqual(expect.arrayContaining([...agentNames, 'session_send']));
-    const input = { description: 'test', message: 'task' };
+    const names = r.resources.cosyeeTools.map(t => t.name);
+    expect(names).toEqual(expect.arrayContaining([...DELEGATE_HOST_TOOL_NAMES, 'session_send', 'confirm_intent']));
+    for (const name of AGENT_HOST_TOOL_NAMES) {
+      expect(names).not.toContain(name);
+      await expect(call(name)).rejects.toThrow('工具未获授权');
+    }
     const main = { sessionId, cwd, accountId, type: engine, kind: 'chat', ephemeral: false } as const;
     const quiet = await tools.resources.resolve(testResourceRequest({ ...main, unattended: true }));
-    expect(quiet.resources.cosyeeTools.filter(t => agentNames.some(name => name === t.name))).toEqual([]);
+    expect(quiet.resources.cosyeeTools.filter(t => AGENT_HOST_TOOL_NAMES.some(name => name === t.name))).toEqual([]);
+    expect(quiet.resources.cosyeeTools.map(t => t.name)).not.toContain('confirm_intent');
     await expect(call('AgentList')).rejects.toThrow('工具未获授权');
     await tools.resources.resolve(testResourceRequest({ ...main, unattended: false }));
-    for (const [name, args] of [['AgentList', {}], ['AgentStart', input], ['AgentAppend', { sessionId: 'D', message: 'more' }],
-      ['AgentCancel', { sessionId: 'D' }], ['AgentResult', { resultId: 'R' }]] as const)
-      expect((await call(name, args)).isError, name).not.toBe(true);
-    const read = ports.read;
-    ports.read = async (...args) => { const page = await read(...args); allowed = false; return page; };
-    const denied = await call('AgentResult', { resultId: 'late' });
-    expect(denied.isError).toBe(true);
-    expect(JSON.stringify(denied)).not.toContain('fixture');
-    ports.read = read;
-    allowed = true;
+    expect((await call('confirm_intent', { understanding: 'test' }, true)).isError).toBe(true);
+    expect(ctx.intent).not.toHaveBeenCalled();
     const legacy = { session_id: 'D', message: 'legacy', mode: 'queue' };
     await call('session_send', legacy);
     expect(ctx.init.sessionSend).toHaveBeenCalledWith(sessionId, legacy);
-    nativeSafe = false;
-    await expect(call('AgentStart', input)).rejects.toBeDefined();
-    await expect(call('session_send', legacy)).rejects.toBeDefined();
-    nativeSafe = true;
-    access.cwd = cwd + '-other';
-    await expect(call('AgentList')).rejects.toBeDefined();
-    access.cwd = cwd;
-    ctx.deny = () => ['mcp__cosyee__AgentStart'];
-    await expect(call('AgentStart', input)).rejects.toBeDefined();
+    ctx.deny = () => ['mcp__cosyee__session_send'];
+    await expect(call('session_send', legacy)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
     ctx.deny = () => [];
-    allowed = false;
-    await expect(call('session_send', legacy)).rejects.toBeDefined();
-    expect(ctx.init.sessionSend).toHaveBeenCalledTimes(1);
-    for (const name of ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents']) {
-      await expect(call(name)).rejects.toBeDefined();
+    allowDelegate = false;
+    for (const name of DELEGATE_HOST_TOOL_NAMES) {
+      await expect(call(name)).rejects.toThrow('工具未获授权');
     }
-    expect(dispatchLegacy).not.toHaveBeenCalled();
-    expect((await call('AgentStart', input)).isError).toBe(true);
-    allowed = true;
-    await expect(call('AgentStart', input, true)).rejects.toBeDefined();
-    access.revision = 'v2';
-    await expect(call('AgentList')).rejects.toBeDefined();
-    access.revision = 'v1';
+    expect(dispatchDelegate).not.toHaveBeenCalled();
     plan = true;
     ctx.init.config.permissionMode = 'plan';
-    await expect(call('AgentStart', input)).rejects.toBeDefined();
-    expect(start).toHaveBeenCalledTimes(1);
+    await expect(call('session_send', legacy)).rejects.toBeDefined();
+    expect(ctx.init.sessionSend).toHaveBeenCalledTimes(1);
     release();
-    expect(lifetime?.aborted).toBe(true);
-    await expect(call('AgentList')).rejects.toBeDefined();
+    await expect(call('session_send', legacy)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
     const unregister = tools.register(ctx);
     release();
-    expect(lifetime?.aborted).toBe(false);
-    unregister();
-    expect(lifetime?.aborted).toBe(true);
+    try { await tools.resources.resolve(testResourceRequest({ ...main, unattended: false })); }
+    finally { unregister(); }
+    await expect(call('session_send', legacy)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
   } finally { release(); caps.close(); await runtime.dispose(); }
 });

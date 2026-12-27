@@ -149,6 +149,32 @@ describe('主会话轮末额度', () => {
     expect(connections).not.toHaveBeenCalled();
   });
 
+  it('单工作空间：目录通知延后重拉两项，侧栏通知立即重拉五项，两个队列独立', async () => {
+    await mount([claude()]);
+    await tick(5000);
+    const fetches = vi.mocked(fetch);
+    const paths = ['/api/deleted', '/api/evolve/skill-opt/sessions', '/api/pins', '/api/sessions', '/api/workspaces'];
+    const requests = () => fetches.mock.calls.map(([url]) => String(url).split('?')[0]!).filter(p => paths.includes(p)).sort();
+    const change = { t: 'sessions.changed', cwd: session.cwd } as const;
+    fetches.mockClear();
+    await emit(change);
+    await tick(149);
+    expect(requests()).toEqual([]);
+    await tick(1);
+    expect(requests()).toEqual(['/api/pins', '/api/sessions']);
+
+    fetches.mockClear();
+    await emit({ t: 'sidebar.changed' });
+    expect(requests()).toEqual(paths);
+    await tick(150);
+    expect(requests()).toEqual(paths);
+
+    fetches.mockClear();
+    await emit(change, change, { t: 'sidebar.changed' });
+    await tick(150);
+    expect(requests()).toEqual([...paths, '/api/pins', '/api/sessions'].sort());
+  });
+
   it('未显式绑定时使用合法默认订阅；轮末不等旧响应，迟到高值不覆盖新快照', async () => {
     const { usage, props } = await mount([codex, claude()]);
     const initial = props().usageTarget;

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MAIN_ENGINES, isMainEngineId, supportsVm } from '@cosyee/shared';
 import { fault, type DriverContext, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter, type ResourceRequest } from '../contract.js';
 import { testDriverStart, testSessionSpec, testResourceRequest, type LegacyResourceRequestInput } from '../testing/specFixture.js';
 import { agyAgentForSpec } from '../adapters/agy/agents.js';
@@ -31,6 +32,8 @@ import { configuredMode } from './applicationSkills.js';
 import { registerTestEngineProfile } from '../spec.js';
 
 registerTestEngineProfile('unknown');
+const engines = Object.keys(MAIN_ENGINES).filter(isMainEngineId);
+const vmEngines = engines.filter(supportsVm);
 
 let root: string, accountDir: string, pluginDir: string, cwd: string;
 
@@ -71,7 +74,7 @@ describe('虚拟机里的主会话资源', () => {
     expect(resources.mcp).toEqual([]);
   });
 
-  it.each(['claude', 'agy', 'kirocli'])('%s 仅交付客体可用的 MCP，拒绝项在清单说明原因', async type => {
+  it.each(vmEngines)('%s 仅交付客体可用的 MCP，拒绝项在清单说明原因', async type => {
     const dir = path.join(pluginDir, 'skills', 'mine');
     const script = path.join(dir, 'tool.js');
     const local = ['localhost.', '127.25.3.4', '0.0.0.0', '[::]', '[::1]', '[::ffff:127.0.0.1]'];
@@ -123,18 +126,18 @@ describe('虚拟机里的主会话资源', () => {
     expect(mode(true)).toBe('off');
   });
 
-  it.each(['agy', 'kirocli'])('%s 主会话同样能用内置 Skill，不带入本机 MCP', async type => {
+  it.each(vmEngines)('%s 主会话同样能用内置 Skill，不带入本机 MCP', async type => {
     const { resources, mounts } = await resolver().resolve(request({ type }));
     expect(resources.skills).toEqual([expect.objectContaining({ id: 'cosyee:mine' })]);
     expect(mounts).toHaveLength(1);
     expect(resources.mcp).toEqual([]);
   });
 
-  it.each(['codebuddy', 'dsh', 'unknown'])('不能在虚拟机里运行的 %s 主会话仍拒绝', async type => {
+  it.each([...engines.filter(type => !supportsVm(type)), 'unknown'])('不能在虚拟机里运行的 %s 主会话仍拒绝', async type => {
     await expect(resolver().resolve(request({ type }))).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   });
 
-  it.each(['claude', 'codex', 'pi', 'agy', 'kirocli'] as const)(
+  it.each(vmEngines)(
     '虚拟机会话 %s 的资源里不出现宿主路径的外部 MCP，且应用资源入口拒绝 mcp.add',
     async type => {
       const hostMcp = { name: 'host-tool', transport: 'stdio' as const, command: 'C:\\tools\\mcp.exe', args: [] };

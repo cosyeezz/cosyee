@@ -5,6 +5,7 @@ import { fault } from './engine/contract.js';
 import type { LocalDualRuntime } from './engine/host/localTypes.js';
 import { bindLocalDelegates, holdLocalDelegates } from './engine/host/bindLocalDelegates.js';
 import { piPlacement } from './engine/host/piPlacement.js';
+import { accountVmIO } from './engine/host/virtualPlacement.js';
 import { CliFileWatch, cliFiles } from './engine/host/cliFiles.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
 import type { DelegateBackend } from './delegate/backend.js';
@@ -1105,6 +1106,8 @@ async function assembleServer(
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     const guests = 'claudeGuest' in placement ? placement : undefined;
     const kiroGuest = guests?.kiroGuest;
+    const codebuddyGuest = guests?.codebuddyGuest;
+    const dshGuest = guests?.dshGuest;
     return { accounts, codexAccounts, toolResults,
       onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
       acquireSessionUse: ref => {
@@ -1145,10 +1148,13 @@ async function assembleServer(
       } : undefined,
       codebuddy: codebuddyAccounts ? {
         accounts: codebuddyAccounts,
+        ...(codebuddyGuest && { install: async () => codebuddyGuest }),
         recordQuotaHistory: (id, q) => { if (accountsOpen()) recordCodeBuddyQuotaSnapshot(id, q); },
         watch: watchAdapter('codebuddy'),
       } : undefined,
-      dsh: dshAccounts ? { accounts: dshAccounts, watch: watchAdapter('dsh') } : undefined,
+      dsh: dshAccounts
+        ? { accounts: dshAccounts, watch: watchAdapter('dsh'), ...(dshGuest && { install: async () => dshGuest }) }
+        : undefined,
       kirocli: kiro ? {
         listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],
         accountSource: kirocliAccounts, tokens: kiroTokens, service: kiro, watch: watchAdapter('kirocli'),
@@ -1574,11 +1580,11 @@ async function assembleServer(
     if (!p) map.set(id, (p = make(dir)));
     return p;
   };
-  const vmRunning = async () => owned?.vmLifecycle.status().state === 'running';
+  const vmIO = accountVmIO(owned?.vmLifecycle, () => dual.local.registry.placement);
   const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = placement.routing.sandbox ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
-    vmRunning,
+    vmRunning: async () => vmIO.vmRunning(),
     quota: async ref => (await dual.local.registry.get(ref.type)).quota(ref),
     models: async (ref, fresh) => (await dual.local.registry.get(ref.type)).models({
       account: ref, ...(fresh ? { fresh: true } : {}),
@@ -1755,6 +1761,10 @@ async function assembleServer(
     if (!target?.namespaceId || target.flowId !== flowId || target.lifetime.aborted) throw fault('CONFLICT', '登录目标已失效');
     return { url: loginPagePath(flowId), end: vmBrowser.beginLogin(type, accountId, label, flowId, page) };
   };
+  const accountLoginPage = (type: 'codex' | 'pi' | 'codebuddy'): VmLogin['page'] => login => {
+    if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
+    return vmLoginPage(type)(login);
+  };
   const accountTestDeps: AccountTestDeps = {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     vmUse: owned?.vmLifecycle ?? placement.routing.sandbox?.vmUse ?? { acquire: async () => { throw fault('vm_not_running', '虚拟机未运行'); } },
@@ -1813,6 +1823,7 @@ async function assembleServer(
     kiroLoggingIn: id => kiro?.isLoggingIn(id) ?? false,
     removeKiroAccount: (id, dir) => kiro?.removeAccount(id, dir) ?? Promise.resolve(),
     codebuddyInfo: (id) => {
+      if (accountDb.placeOf({ family: 'codebuddy', id }) === 'vm') return null;
       const a = codebuddyAccounts?.accountFor(id);
       if (!a || store.isAccountDisabled('codebuddy', id)) return null;
       return { name: a.label || id, loggedIn: codebuddyAccounts?.loggedIn(id) === true };
@@ -1962,15 +1973,11 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codex'),
     isVmAccount: isVmAccount('codex'),
-    vmRunning: () => owned?.vmLifecycle.status().state === 'running',
+    vmRunning: vmIO.vmRunning,
     loginBlocked: loginBlocked('codex'),
     vmLogin: {
       start: (id, signal) => dual.local.vmLogin.start('codex', id, signal),
-      page: login => {
-        const type = 'codex';
-        if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
-        return vmLoginPage(type)(login);
-      },
+      page: accountLoginPage('codex'),
     },
     running: (id) => running({ family: 'codex', id }),
     ...externalOccupancy('codex'),
@@ -1995,22 +2002,24 @@ async function assembleServer(
   });
   codexAccounts.init();
   codebuddyAccounts = new CodeBuddyAccounts({
+    ...vmIO.codebuddy,
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codebuddy'),
     loginBlocked: loginBlocked('codebuddy'),
+    vmLogin: {
+      start: (id, signal) => dual.local.vmLogin.start('codebuddy', id, signal),
+      page: accountLoginPage('codebuddy'),
+    },
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
     stopAccount: (id, force) => dualStop('codebuddy', id, force),
     resetAccount: (id) => {
       dual.opened?.reset('codebuddy', id);
     },
-    runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'codebuddy', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
-      pickModel: list => pickCodeBuddyTestModel(
-        list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
-        list.find(m => m.isDefault)?.id ?? null,
-      ),
-    }),
+    runTest: o => vmIO.manualTest(accountTestDeps, 'codebuddy', o, list => pickCodeBuddyTestModel(
+      list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
+      list.find(m => m.isDefault)?.id ?? null,
+    )),
     onChanged: () => {
       codebuddyAccounts?.localImportStatus();
       notifyProjection?.(['codebuddy']);
@@ -2023,7 +2032,7 @@ async function assembleServer(
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({
     verifySource: (id, uid) => codebuddyAccounts?.verifySource(id, uid) ?? false,
-    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).map((a) => ({ id: a.id, dir: a.dir, label: a.label || a.nickname || undefined })),
+    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).map((a) => ({ id: a.id, dir: a.dir, place: a.place, label: a.label || a.nickname || undefined })),
     loggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
     resolveMainKey: (key) => {
       if (!key.startsWith('cbk_')) return null;
@@ -2034,7 +2043,7 @@ async function assembleServer(
         if (!c?.codebuddy || !c.apiKey || !keyEquals(key, c.apiKey)) continue;
         const id = c.codebuddy.accountId;
         const source = accountDb.get({ family: 'codebuddy', id });
-        return source && source.removedAt === null && !source.disabled && !source.hiddenIdentity
+        return source && source.place === 'host' && source.removedAt === null && !source.disabled && !source.hiddenIdentity
           && codebuddyAccounts && !codebuddyAccounts.isLoggingIn(id) ? id : null;
       }
       return null;
@@ -2050,6 +2059,8 @@ async function assembleServer(
     restore: (id) => accounts!.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
   });
   checkin = new CheckinService({
+    ...vmIO.checkin,
+    placeOf: id => accountsOpen() ? accountDb.placeOf({ family: 'codebuddy', id }) : null,
     balanceGeneration: id => {
       try {
         if (!accountsOpen() || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;
@@ -2160,6 +2171,8 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('dsh'),
     loginBlocked: loginBlocked('dsh'),
+    vmLogin: { start: (id, signal) => dual.local.vmLogin.start('dsh', id, signal) },
+    ...vmIO.dsh,
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
     stopAccount: (id, force) => dualStop('dsh', id, force),
@@ -2167,7 +2180,7 @@ async function assembleServer(
       dual.opened?.reset('dsh', id);
     },
     runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'dsh', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      type: 'dsh', id: o.account.id, startVm: o.startVm, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
       pickModel: list => {
         const def = list.find(m => m.isDefault)?.id;
         return pickDshTestModel({
@@ -2184,7 +2197,13 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('pi'),
     isVmAccount: isVmAccount('pi'),
+    ...vmIO.pi,
     loginBlocked: loginBlocked('pi'),
+    vmLogin: {
+      start: (id, signal, args) => dual.local.vmLogin.start('pi', id, signal, args),
+      fetch: (id, url, init) => dual.local.vmLogin.fetch('pi', id, url, init),
+      page: accountLoginPage('pi'),
+    },
     snapshotActiveId: () => {
       try { return accountsOpen() ? snapshotActiveId?.('pi') ?? null : null; }
       catch { return null; }
@@ -2196,16 +2215,13 @@ async function assembleServer(
     stopAccount: (id) => {
       dual.opened?.stop('pi', id);
     },
-    runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'pi', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
-      pickModel: list => ({
-        model: pickPiTestModel(
-          list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
-          list.find(m => m.isDefault)?.id ?? null,
-        ),
-        effort: null,
-      }),
-    }),
+    runTest: o => vmIO.manualTest(accountTestDeps, 'pi', o, list => ({
+      model: pickPiTestModel(
+        list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
+        list.find(m => m.isDefault)?.id ?? null,
+      ),
+      effort: null,
+    })),
     onChanged: () => {
       notifyProjection?.(['pi']);
       notifyPiChanged();

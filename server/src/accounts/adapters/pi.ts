@@ -43,7 +43,7 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
   return {
     kind,
     vmLogin: method => ({
-      command: 'node', browser: method === 'oauth' ? 'vm' : 'none', port: null,
+      stageRelogin: true, command: 'node', browser: method === 'oauth' ? 'vm' : 'none', port: null,
       site: t => piSite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
       args: (_, input) => input,
     }),
