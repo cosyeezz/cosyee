@@ -1,4 +1,5 @@
-import type { DelegateBackendId } from '@cosyee/shared';
+import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
+import { isMainEngineId, type DelegateBackendId } from '@cosyee/shared';
 import { piEnvironment, type PiOwner } from './piLaunch.js';
 import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
 import { spawn } from 'node:child_process';
@@ -67,6 +68,8 @@ export function acpEnvironment(base: NodeJS.ProcessEnv, overlay: DriverSpawnOpti
 
 /** The registry owns the process until Node reports exit, not until a kill request returns. */
 export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDualContext | undefined, piOwner?: PiOwner, engine?: string): DriverContext['spawn'] {
+  const acp = isMainEngineId(engine) && ADAPTER_DECLARATIONS[engine].host.spawn === 'acp';
+  const cli = acp ? ADAPTER_DECLARATIONS[engine].cli : undefined;
   return (command, argv, options: Launch = {}) => {
     const launch = options[claudeLaunch];
     const args = [...argv];
@@ -78,7 +81,6 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     if (options.signal?.aborted) throw fault('CANCELLED', '启动已取消');
     assertProxyReady();
     const pi = options.env?.PI_CODING_AGENT_DIR !== undefined || options.env?.COSYEE_PI_PIPE !== undefined;
-    const acp = engine === 'agy' || engine === 'kirocli' || engine === 'dsh' || engine === 'codebuddy';
     const backend: DelegateBackendId = acp ? engine : pi ? 'pi' : launch ? 'claude' : 'codex';
     // 本次 spawn 只读一次直连开关，与 CodexPool 分组键共用同一判定函数；环境清理、代理重载监听与子进程登记共用同一判定。
     const { direct } = resolveSpawnDirect(backend, {
@@ -87,18 +89,12 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
     });
     if (acp) {
       if (launch || pi) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
-      if (engine === 'agy') {
-        const value = (name: string) => args[args.indexOf(name) + 1] ?? '';
-        if (args.includes('--gemini-dir') && isIsolatedDir(path.join(value('--gemini-dir'), value('--app-data-dir')), 'agy')) {
-          throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
-        }
-      }
-      if (engine === 'kirocli' && isIsolatedDir(options.env?.KIRO_HOME, 'kirocli')) {
+      if (cli?.isolatedHome && isIsolatedDir(cli.isolatedHome(args, options.env), engine)) {
         throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能在虚拟机里使用');
       }
-      if (engine === 'agy' && process.platform === 'win32') command = agyNativeCommand(command);
+      if (cli?.wrapper === 'native-sibling' && process.platform === 'win32') command = agyNativeCommand(command);
       env = acpEnvironment(cleanEnv(), options.env);
-      if (engine === 'codebuddy') withGatewayDomainEnv(env);
+      if (cli?.gatewayDomain) withGatewayDomainEnv(env);
     } else if (pi) {
       if (launch) throw fault('ACCOUNT_UNAVAILABLE', '引擎身份冲突');
       env = piEnvironment(o.piLaunch, piOwner, command, args, options);

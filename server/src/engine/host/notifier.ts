@@ -1,4 +1,4 @@
-import type { ServerMsg } from '@cosyee/shared';
+import { isMainEngineId, type ServerMsg } from '@cosyee/shared';
 import type { EngineRegistry, RegistryChange } from '../contract.js';
 
 /** 旧版直订参数的元素类型；仅为兼容调用方保留，createGlobalNotifier 不再读取。 */
@@ -40,31 +40,19 @@ export interface GlobalNotifier {
  * 旧版未知家族没有 watcher 分支，不发帧。
  */
 export function accountFrames(type: string): ServerMsg[] {
-  switch (type) {
-    case 'claude':
-      // 旧 server.ts:1462-1463：refresh → account.changed(false) + subagents.changed
-      return [{ t: 'account.changed', reload: false }, { t: 'subagents.changed' }];
-    case 'agy':
-      // 旧 server.ts:1527-1529
-      return [{ t: 'agy.changed' }, { t: 'subagents.changed' }];
-    case 'codex':
-      // 旧 server.ts:1306-1309
-      return [{ t: 'codex.changed' }, { t: 'subagents.changed' }];
-    case 'codebuddy':
-      // 旧 server.ts:1310-1314（checkin.onAccountsChanged 为非广播副作用，由宿主保留）
-      return [{ t: 'codebuddy.changed' }, { t: 'subagents.changed' }];
-    case 'dsh':
-      // 旧 server.ts:1315-1318
-      return [{ t: 'dsh.changed' }, { t: 'subagents.changed' }];
-    case 'pi':
-      // 旧 server.ts:1319-1322
-      return [{ t: 'pi.changed' }, { t: 'subagents.changed' }];
-    case 'kirocli':
-      // 旧 server.ts:1323-1327
-      return [{ t: 'kirocli.changed' }, { t: 'subagents.changed' }, { t: 'account.changed', reload: false }];
-    default:
-      return [];
-  }
+  return legacyFrames(type, false);
+}
+
+function legacyFrames(type: string, updated: boolean): ServerMsg[] {
+  const refresh = { t: 'subagents.changed' } as const;
+  if (!isMainEngineId(type)) return updated ? [refresh] : [];
+  const account = { t: 'account.changed', reload: false } as const;
+  // 旧客户端区分组件更新和账号变化，Kiro 还要在刷新委派之后同步共享账号。
+  if (type === 'claude') return updated ? [refresh] : [account, refresh];
+  if (updated && type === 'agy') return [refresh];
+  const frames: ServerMsg[] = [{ t: `${type}.changed` }, refresh];
+  if (type === 'kirocli') frames.push(account);
+  return frames;
 }
 
 /**
@@ -72,30 +60,7 @@ export function accountFrames(type: string): ServerMsg[] {
  * 的 notifyXChanged；manager.ts:7459-7496 定义各帧）。未知类型只发 subagents.changed。
  */
 export function engineUpdatedFrames(type: string): ServerMsg[] {
-  switch (type) {
-    case 'codex':
-      // 旧 server.ts:1875-1879 → notifyCodexChanged
-      return [{ t: 'codex.changed' }, { t: 'subagents.changed' }];
-    case 'codebuddy':
-      // 旧 server.ts:1881-1885 → notifyCodeBuddyChanged（checkin 副作用由宿主保留）
-      return [{ t: 'codebuddy.changed' }, { t: 'subagents.changed' }];
-    case 'dsh':
-      // 旧 server.ts:1886-1890 → notifyDshChanged
-      return [{ t: 'dsh.changed' }, { t: 'subagents.changed' }];
-    case 'pi':
-      // 旧 server.ts:1891-1895 → notifyPiChanged
-      return [{ t: 'pi.changed' }, { t: 'subagents.changed' }];
-    case 'kirocli':
-      // 旧 server.ts:1896-1900 → notifyKirocliChanged：kirocli → subagents → account(false)
-      return [{ t: 'kirocli.changed' }, { t: 'subagents.changed' }, { t: 'account.changed', reload: false }];
-    case 'claude':
-    case 'agy':
-      // 旧 server.ts:1901：claude/agy 组件更新只 notifySubagents()
-      return [{ t: 'subagents.changed' }];
-    default:
-      // 未知类型只刷新后端可用性（任务约定）
-      return [{ t: 'subagents.changed' }];
-  }
+  return legacyFrames(type, true);
 }
 
 /** RegistryChange → 旧版全局帧；逐字段与旧 Manager.broadcast 一致，无额外字段。 */

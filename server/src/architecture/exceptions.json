@@ -50,7 +50,7 @@
     {
       "file": "server/src/components/updater.ts",
       "count": 1,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+      "reason": "组件管理接口只准 Kiro 服务和 Kiro CLI 两个组件进入专属日志脱敏流程，校验的是组件编号"
     },
     {
       "file": "server/src/delegate/failure.ts",
@@ -68,39 +68,19 @@
       "reason": "Agy 原生模型号与 DSH 运行环境过滤提示，只解释相应后端协议"
     },
     {
-      "file": "server/src/engine/host/application.ts",
-      "count": 2,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/host/assemble.ts",
-      "count": 50,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/host/cliFiles.ts",
-      "count": 7,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+      "count": 8,
+      "reason": "核验 Pi 注入和进程归属、Claude/Codex/Agy 旧记录认领与 Agy 提醒归属、CodeBuddy/Kiro 桥接凭据来源，不能按同类能力放宽身份"
     },
     {
       "file": "server/src/engine/host/delegateBackend.ts",
-      "count": 25,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/host/delegatePolicy.ts",
-      "count": 1,
-      "reason": "从 delegateBackend.ts 搬来，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/host/legacySession.ts",
-      "count": 3,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+      "count": 4,
+      "reason": "登录失效时给出 Kiro、Antigravity、CodeBuddy、DeepSeek 各自的账号菜单或终端登录指引"
     },
     {
       "file": "server/src/engine/host/localProcess.ts",
-      "count": 9,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+      "count": 1,
+      "reason": "调用 Claude 专属启动入口前，同时核对主会话的引擎身份、账号和工作目录"
     },
     {
       "file": "server/src/engine/host/mainEngine.ts",
@@ -109,8 +89,8 @@
     },
     {
       "file": "server/src/engine/host/notifier.ts",
-      "count": 14,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+      "count": 3,
+      "reason": "旧客户端帧协议：Claude 与 Agy 更新只刷新委派，Claude 账号变化用 account.changed，Kiro CLI 末尾追加共享账号刷新"
     },
     {
       "file": "server/src/engine/host/oneshotRunner.ts",
@@ -121,31 +101,6 @@
       "file": "server/src/engine/host/usageLedger.ts",
       "count": 1,
       "reason": "Pi 历史模型号含 provider 前缀，待专属用量转换器接管"
-    },
-    {
-      "file": "server/src/engine/host/virtualPlacement.ts",
-      "count": 5,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/host/windowsCli.ts",
-      "count": 2,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/runtime/nativeEvidence.ts",
-      "count": 4,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/runtime/operations.ts",
-      "count": 1,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/runtime/session.ts",
-      "count": 2,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
       "file": "server/src/http.ts",
