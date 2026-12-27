@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS mail_in (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_mail_in_unprocessed ON mail_in(processed_at, received_at);
+CREATE INDEX IF NOT EXISTS idx_mail_in_pending ON mail_in(processed_at) WHERE processed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS collab_task (
   task_id TEXT PRIMARY KEY,
@@ -422,11 +423,23 @@ export class CollabDb {
     return r ? toMailIn(r) : null;
   }
 
+  // 用入箱顺序而非墙钟排序。积压时只扫队列头信息，跳过的邮件不加载正文。
+  *pendingMailIn(): Generator<Pick<MailInRow, 'id' | 'type' | 'task_id'>> {
+    let cursor = 0;
+    const page = this.db.prepare(`SELECT rowid, id, type, task_id FROM mail_in
+      WHERE processed_at IS NULL AND rowid > ? ORDER BY rowid LIMIT 128`);
+    while (!this.isClosed) {
+      const rows = page.all(cursor);
+      for (const row of rows) {
+        cursor = asNum(row.rowid);
+        yield { id: asStr(row.id), type: asStr(row.type) as MailType, task_id: asStr(row.task_id) };
+      }
+      if (rows.length < 128) break;
+    }
+  }
+
   listUnprocessedMailIn(): MailInRow[] {
-    const rows = this.db
-      .prepare('SELECT * FROM mail_in WHERE processed_at IS NULL ORDER BY received_at ASC, rowid ASC')
-      .all();
-    return rows.map(toMailIn);
+    return Array.from(this.pendingMailIn(), row => this.getMailIn(row.id)!);
   }
 
   markMailInProcessed(id: string, processedAt: number, error?: string | null): void {

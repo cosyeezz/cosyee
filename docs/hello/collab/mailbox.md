@@ -23,12 +23,12 @@ paths:
 
 - **持久化层**（`server/src/collab/db.ts`）：惰性加载 `node:sqlite`，库文件 `<stateDir>/collab.db`（WAL），包含 `mail_out`、`mail_in`、`collab_task`、`collab_turn`、`early_cancel`、`local_turn`（会话间消息落到接收方的轮次，供历史标 fromPeer）六张表。
 - **信箱核心**（`server/src/collab/mailbox.ts`）：
-  - `collab.mailbox.redispatch` 在收件处理器返回 `retry` 后默认等 30 秒重分发。`collab.mailbox.retry` 按对端排程发件重试。两项均为关键任务。`CollabPeers` 启动时立即发现对端，随后由 `collab.peers.refresh` 每 30 秒刷新。
+  - `collab.mailbox.redispatch` 只排最近一次收件重试，停机注销。`collab.mailbox.retry` 按对端排程发件重试。两项均为关键任务。`CollabPeers` 启动时立即发现对端，随后由 `collab.peers.refresh` 每 30 秒刷新。
   - 发件箱按对端机器一条 FIFO 串行 `POST /api/collab/mail`，保证 `task.new → task.append → task.cancel` 不乱序；失败按 `1/2/5/15/30/60s` 封顶无限退避；`CollabPeers.onPeerOnline` 上线回调和启动时立即冲刷；对方回 404 标永久失败并报错「对方版本过旧，不支持跨机信箱」；回 400（信封校验不过，多半是旧版不认识新邮件类型）也标永久失败，报「对方拒收（HTTP 400）…」；回 413 同样标永久失败，报「邮件体积超限（HTTP 413）」，队列继续投后面的邮件。`enqueue` 按序列化后的信封字节数对照 `MAIL_MAX_BODY_BYTES`（8 MiB，与对端请求体上限同值）预检，超限的邮件入队即失败并通知 `failedListeners`，不会堵住队首。
   - 收件箱按 `POST /api/collab/mail` 校验来源 IP（tailnet 或本机回环，且匹配 `from` 机器在 `CollabPeers` 解析出的 IP，未命中/不匹配强制刷新一次，否则 403），`INSERT OR IGNORE` 写盘成功才回 200（重复带 `dup: true`），再串行异步分发；启动时重分发 `processed_at` 为空的邮件。
   - `/api/collab/info` 暴露 `mailbox: 1` 与 `vault: 1` 能力标记（`CollabPeer` 同步透传 `vault?: 1`）。
   - `vault.*` 邮件（`vault.change`、`vault.key.request`、`vault.key.grant`）：`POST /api/collab/mail` 在 `verifyMailSource` 之后额外做 tailscale whois 核对（不通过回 403）；发件箱超过 7 天直接 `markMailOutFailed`（由 GitHub 兜底）；禁止本机自投。
-  - 处理器可返回 `'retry'` 表示临时失败：邮件保持未处理，30s 后（`redispatchMs`）或下次分发 / 启动时重试。`receiveLocal` 让本机发给本机的邮件走同一套入箱去重；`enqueue` 可传固定邮件 id。
+  - 处理器正常返回或返回 `{error}`（永久失败）才写 `processed_at`。异常、写确认失败及任务信返回 `retry` 时保留来信，按 `1/2/5/15/30/60s` 封顶退避；同 `task_id` 后信不得越过队头，其他任务继续。按入箱 `rowid` 分页扫描，跳过暂扣信不读正文；重启从未处理记录重试，不持久化等待时间。非任务信主动返回 `retry` 仍按 `redispatchMs`（默认 30s）或下次分发重试。`receiveLocal` 让本机发给本机的邮件走同一套入箱去重；`enqueue` 可传固定邮件 id。
   - 会话间消息类型 `session.msg` / `session.msg.failed` 由 `server/src/collab/sessionMsg.ts` 处理，404 / 400 永久失败经 `onDeliveryFailed` 给发送方会话插入失败通知，见 session-send.md。
 - **B 侧执行器**（`server/src/collab/executor.ts`）：消费 `task.new` / `task.append` / `task.cancel`；消息正文直传不拼信封头；调用 `Manager.startPeerTurn`（内部以 `source: 'peer'` 发出 `cosyee_user`） / `cancelPeerTurn` 并挂 `setPeerTurnListener`（只对 peer 会话触发）；角色说明由 `engine/host/appResources.ts` 经 `assembleMainPrompt` 注入 `--append-system-prompt`（`peerPrompt` 不一致且进程空闲时自动重建）；历史接口由 `collab_turn.msg_id` 经 `peerMsgIds` 标记跨机轮次（前端 `Turn.fromPeer` + 会话 `peer` 渲染跨机气泡，旧消息仍用 `parsePeerHeader` 兼容）；轮结束从 `sessions.detail(..., { full: true })` 取 `lastReplyFull`、用 `ClaudeUsageAdapter` 汇总用量并回发 `task.result`；启动扫描补发已空闲 `running` 轮的结果并调用 `deliverPeerQueue` 补投 `queued` 轮。
 - **执行方目录**：`task.new` 的 payload 带 `cwd` 时按它建执行方会话并写进 `collab_task.cwd`；不带则用协同工作空间。新建执行方会话（`isNew: true`）后若 `cwd` 不是协作工作空间，`CollabExecutor` 调用注入的 `onSessionCreated(sessionId, cwd)`（与 `session_send` 同一套回调）将目录加入工作空间并刷新侧栏，保证指定目录的执行方会话在侧栏可见。`task.append` 首次处理和断电补受理都优先使用来信 `payload.cwd`，未指定则沿用 `task.cwd`，再缺省才用协作工作空间。来信显式目录及非默认任务目录均预检；默认目录缺了留给启动阶段报真实错误。显式目录在建立时和后续轮不可用都按本轮 `task.result` 永久失败回执（`工作目录不可用：…`），不悄悄换目录。
@@ -42,7 +42,7 @@ paths:
 ## 踩坑
 
 - 接收端必须「写盘成功再回 200」，且业务处理器按 `(task_id, turn)` 再次幂等去重：`mail_in` 主键防网络重试重复，业务去重防进程在分发中途崩溃重启后重分发产生重复会话或重复轮次。
-- 任务归属只认校验过的信封 `from`（入库 `mail_in.peer`），不信正文 `origin.machine`。用 `CollabPeers.resolve` 和 `shortMachineName` 归一；改名没有历史映射，不猜测。执行侧重发新任务、追加、取消与发起侧状态、结果均须匹配 `collab_task.peer`，不符只记任务号和两台机器名。
+- 任务归属只认校验过的信封 `from`（入库 `mail_in.peer`），不信正文 `origin.machine`。任务来信入箱时用 `CollabPeers.resolve` 固定机器名，后续只去首尾空白、忽略大小写；不再解析库内名称（包括旧任务），也不按点号截断。`server.ts` 把 `peer.name` 写入 `remote.machine`，`appToolsDelegate.ts` 以它路由，发起侧不存代理名。目标离线时同名代理可能指向其他机器，任务发件、能力探测和进度订阅也要比对解析结果的 `name`。新建、追加和重放传给会话的 `peer.machine` 均取信封，正文只提供会话号和标题。执行侧重发新任务、追加、取消与发起侧状态、结果均须匹配 `collab_task.peer`，不符只记任务号和两台机器名。
 - `task.cancel` 早于任务或轮次时，按来源、任务和轮次记 `early_cancel`。任务信无重投期限，不能按 7 天清理。命中时只回取消结果，同事务用终态轮次接替去重；追加也早于首轮时先记已回执，不抢占任务号，首轮确定归属再转终态并清理异机记录。首轮取消不建会话，后续首个未取消的追加轮才新建。
 - 执行器等待 `startPeerTurn` 受理后才确认来信，串行分发时后到的取消信排在受理之后。`queued` 轮用原 `msg_id` 作排队回执编号；重放时若缺回执，用原会话、原来源和原编号补受理，主信箱按编号去重。已开轮或终态不重投。
 - A 重启恢复 `attach` 时，对端 B 可能正离线导致 `remoteAgentsProvider` 里查不到该机器；`resumeInterruptedJob` 需按 `collab_task.peer` 补齐 `job.agent.remote` 并直接路由到 `remote` 后端，否则会错误落回本地后端或标中断。

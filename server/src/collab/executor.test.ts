@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
+import { scheduler } from '../scheduler/index.js';
 import { CollabDb } from './db.js';
+import { CollabPeers } from './peers.js';
 import { CollabExecutor, type PeerSessionManager } from './executor.js';
 import { Mailbox, type MailEnvelope, type MailboxPeers } from './mailbox.js';
 
@@ -39,6 +41,8 @@ function makeFakeManager() {
 
 function makeHarness(opts?: {
   file?: string;
+  peers?: CollabPeers;
+  backoffMs?: number[];
   detailReply?: string | null;
   detailBySession?: Record<string, string | null>;
   onSessionCreated?: (sessionId: string, cwd: string) => void;
@@ -55,7 +59,8 @@ function makeHarness(opts?: {
   };
   const mailbox = new Mailbox({
     db,
-    peers,
+    peers: opts?.peers ?? peers,
+    backoffMs: opts?.backoffMs,
     fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
       sentToA.push(JSON.parse(String(init?.body ?? '{}')) as MailEnvelope);
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -129,6 +134,171 @@ describe('CollabExecutor', () => {
     } finally {
       warn.mockRestore(); h.executor.stop(); h.mailbox.stop(); h.db.close();
     }
+  });
+
+  it.each(['task.new', 'task.append', 'task.cancel'] as const)('%s 不把离线机器名重新解释成在线机器的代理名', async type => {
+    const env = { COSYEE_COLLAB_PEERS: 'foo=http://100.64.0.1' };
+    const peers = new CollabPeers({ env, hostname: () => 'mac-b', localAgentNames: () => ['foo'],
+      overview: async () => { throw new Error(); }, fetch: async () => new Response('', { status: 404 }) });
+    await peers.refresh();
+    expect(peers.resolve('remote-foo')?.name).toBe('foo');
+    const h = makeHarness({ peers });
+    try {
+      h.db.insertTask({ task_id: 'task', role: 'in', peer: 'remote-foo', session_id: 'sid', origin: null, state: 'queued', created_at: 1, updated_at: 1 });
+      h.db.upsertTurn({ task_id: 'task', turn: 1, msg_id: 'original', state: 'queued', updated_at: 1 });
+      await send(h, { type, from: 'foo', turn: type === 'task.append' ? 2 : 1 });
+      expect(h.db.getMailIn('in')?.processed_at).not.toBeNull();
+      expect(h.fakeMgr.started).toHaveLength(0);
+      expect(h.fakeMgr.cancelImpl).not.toHaveBeenCalled();
+      expect(h.db.listTurns('task')).toMatchObject([{ state: 'queued' }]);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); }
+  });
+
+  it('入箱后发现缓存改变，信封身份不变，正文不能改写新建和追加来源', async () => {
+    const env = { COSYEE_COLLAB_PEERS: 'remote-foo=http://100.64.0.2' };
+    const peers = new CollabPeers({ env, hostname: () => 'mac-b', localAgentNames: () => ['foo'],
+      overview: async () => { throw new Error(); }, fetch: async () => new Response('', { status: 404 }) });
+    await peers.refresh();
+    const h = makeHarness({ peers });
+    try {
+      h.mailbox.stop();
+      const payload = { prompt: '执行', origin: { machine: 'fake', title: '标题' } };
+      h.mailbox.receive({ ...first, from: 'REMOTE-FOO', payload });
+      h.mailbox.receive({ ...first, id: 'append', type: 'task.append', turn: 2, from: 'remote-foo', payload });
+      expect(h.db.getMailIn('in')?.peer).toBe('remote-foo');
+      env.COSYEE_COLLAB_PEERS = 'foo=http://100.64.0.1';
+      await peers.refresh(true);
+      expect(peers.resolve('remote-foo')?.name).toBe('foo');
+      const fetch = vi.fn<typeof globalThis.fetch>();
+      const mailbox = new Mailbox({ db: h.db, peers, fetch });
+      const executor = new CollabExecutor({ db: h.db, mailbox, manager: h.fakeMgr.manager, sessions: { detail: h.detailFn },
+        collabWorkspace: () => '/collab/ws', defaultConfig: () => ({ model: 'sonnet', effort: 'medium' }) });
+      try {
+        await mailbox.drainDispatch();
+        expect(h.db.getTask('task')?.peer).toBe('remote-foo');
+        expect(h.fakeMgr.started.map(s => s.peer)).toEqual(Array(2).fill({ machine: 'remote-foo', title: '标题', sessionId: '' }));
+        expect(fetch).not.toHaveBeenCalled();
+      } finally { executor.stop(); mailbox.stop(); }
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); }
+  });
+
+  it('取消回执写盘失败仅暂扣同任务，自动重试后顺序执行且不重复受理或回执', async () => {
+    const h = makeHarness({ backoffMs: [100, 150] });
+    scheduler.startForTest();
+    try {
+      await send(h, { id: 'cancel', type: 'task.cancel' });
+      const write = vi.spyOn(h.db, 'insertMailOut').mockImplementationOnce(() => { throw new Error('写回执失败'); });
+      await send(h, {});
+      expect(h.db.getMailIn('in')?.processed_at).toBeNull();
+      expect(h.db.getTask('task')).toBeNull();
+      expect(h.db.earlyCancel('win-a', 'task', 1)).toBe('pending');
+      await send(h, { id: 'append', turn: 2, type: 'task.append' });
+      await send(h, { id: 'other', taskId: 'other' });
+      expect(h.db.getMailIn('append')?.processed_at).toBeNull();
+      expect(h.db.getMailIn('other')?.processed_at).toBeTypeOf('number');
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(h.mailbox.receive(first).dup).toBe(true);
+      await waitUntil(() => h.db.getMailIn('append')?.processed_at != null);
+      expect(h.db.getMailIn('in')?.processed_at).toBeTypeOf('number');
+      expect(h.db.listTurns('task')).toMatchObject([{ state: 'cancelled' }, { state: 'queued' }]);
+      expect(h.fakeMgr.started.map(p => p.msgId)).toEqual([h.db.getTurn('other', 1)?.msg_id, h.db.getTurn('task', 2)?.msg_id]);
+      expect(h.sentToA.filter(m => m.taskId === 'task')).toMatchObject([{ type: 'task.result', payload: { status: 'cancelled' } }, { type: 'task.status', turn: 2 }]);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); await scheduler.shutdown(); }
+  });
+
+  it('会话侧受理和取消遇到数据库异常，不误判为执行失败或已取消', async () => {
+    const h = makeHarness({ backoffMs: [30] });
+    scheduler.startForTest();
+    try {
+      const busy = Object.assign(new Error('busy'), { code: 'ERR_SQLITE_ERROR' });
+      const start = vi.spyOn(h.fakeMgr.manager, 'startPeerTurn').mockRejectedValueOnce(busy);
+      await send(h, {});
+      expect(h.db.getMailIn('in')?.processed_at).toBeNull();
+      await waitUntil(() => h.db.getMailIn('in')?.processed_at != null);
+      expect(h.fakeMgr.started).toEqual([start.mock.calls[0]![0]]);
+      h.fakeMgr.cancelImpl.mockRejectedValueOnce(busy).mockResolvedValueOnce('cancelled_queued');
+      await send(h, { id: 'cancel', type: 'task.cancel' });
+      expect(h.db.getMailIn('cancel')?.processed_at).toBeNull();
+      expect(h.db.getTurn('task', 1)?.state).toBe('queued');
+      await waitUntil(() => h.db.getMailIn('cancel')?.processed_at != null);
+      expect(h.db.getTurn('task', 1)?.state).toBe('cancelled');
+      expect(h.sentToA).toMatchObject([{ type: 'task.status' }, { type: 'task.result', payload: { status: 'cancelled' } }]);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); await scheduler.shutdown(); }
+  });
+
+  it('确认来信写盘失败时复用原受理和回执', async () => {
+    const h = makeHarness({ backoffMs: [20] });
+    scheduler.startForTest();
+    try {
+      vi.spyOn(h.db, 'markMailInProcessed').mockImplementationOnce(() => { throw new Error('确认失败'); });
+      await send(h, {});
+      expect(h.db.getMailIn('in')?.processed_at).toBeNull();
+      await waitUntil(() => h.db.getMailIn('in')?.processed_at != null);
+      expect(h.fakeMgr.started).toHaveLength(1);
+      expect(h.sentToA).toMatchObject([{ id: h.fakeMgr.started[0]!.msgId, type: 'task.status' }]);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); await scheduler.shutdown(); }
+  });
+
+  it('写回执失败后重启，未处理来信继续，非法和来源不符来信不重试', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-retry-'));
+    const file = path.join(dir, 'collab.db');
+    let h = makeHarness({ file });
+    try {
+      await send(h, { id: 'cancel', type: 'task.cancel' });
+      vi.spyOn(h.db, 'insertMailOut').mockImplementationOnce(() => { throw new Error('写回执失败'); });
+      await send(h, {});
+      expect(h.db.getMailIn('in')?.processed_at).toBeNull();
+      h.executor.stop(); h.mailbox.stop(); h.db.close();
+      h = makeHarness({ file });
+      await h.mailbox.drainDispatch();
+      await send(h, { id: 'bad', type: 'task.append', turn: 2, payload: {} });
+      await send(h, { id: 'wrong', from: 'other', type: 'task.cancel', turn: 2 });
+      expect(h.db.listUnprocessedMailIn()).toEqual([]);
+      expect(h.db.getTurn('task', 1)?.state).toBe('cancelled');
+      expect(h.sentToA).toMatchObject([{ type: 'task.result', turn: 1 }]);
+      expect(h.fakeMgr.started).toEqual([]);
+    } finally {
+      h.executor.stop(); h.mailbox.stop(); h.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['task.new', 'task.append'] as const)('%s 登记事务内再次检查提前取消', async type => {
+    const h = makeHarness({ backoffMs: [20] });
+    scheduler.startForTest();
+    try {
+      const turn = type === 'task.new' ? 1 : 2;
+      if (turn === 2) await send(h, { id: 'first' });
+      vi.spyOn(h.db, 'earlyCancel').mockImplementationOnce((peer, id, n) => {
+        h.db.recordEarlyCancel(peer, id, n, 1);
+        return null;
+      });
+      await send(h, { type, turn });
+      expect(h.db.getTurn('task', turn)).toBeNull();
+      expect(h.db.getMailIn('in')?.processed_at).toBeNull();
+      await waitUntil(() => h.db.getMailIn('in')?.processed_at != null);
+      expect(h.db.getTurn('task', turn)?.state).toBe('cancelled');
+      expect(h.fakeMgr.started).toHaveLength(turn - 1);
+      expect(h.sentToA.filter(m => m.type === 'task.result')).toMatchObject([{ turn, payload: { status: 'cancelled' } }]);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); await scheduler.shutdown(); }
+  });
+
+  it('首轮取消、第二轮执行后第三轮断电重放沿用会话，不再新建', async () => {
+    const h = makeHarness();
+    try {
+      await send(h, { id: 'cancel', type: 'task.cancel' });
+      await send(h, {});
+      await send(h, { id: 'second', type: 'task.append', turn: 2 });
+      const { sessionId, msgId } = h.fakeMgr.started[0]!;
+      h.fakeMgr.emit(sessionId, { kind: 'start', msgId });
+      h.fakeMgr.emit(sessionId, { kind: 'end', info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false } });
+      await h.executor.drain();
+      expect(h.db.getTurn('task', 2)?.state).toBe('done');
+      h.db.upsertTurn({ task_id: 'task', turn: 3, msg_id: 'third', state: 'queued', updated_at: 1 });
+      h.db.updateTaskOrigin('task', JSON.stringify({ machine: 'fake' }), 1);
+      await send(h, { id: 'third', type: 'task.append', turn: 3 });
+      expect(h.fakeMgr.started).toMatchObject([{ sessionId, isNew: true }, { sessionId, isNew: false, msgId: 'third', peer: { machine: 'win-a' } }]);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); }
   });
 
   it('提前取消跨重启保留，命中清理后仍去重，下一轮才建会话', async () => {

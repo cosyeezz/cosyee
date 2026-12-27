@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
 import { CollabDb } from '../collab/db.js';
+import { CollabPeers } from '../collab/peers.js';
 import { CollabExecutor, type PeerSessionManager } from '../collab/executor.js';
 import { MAIL_OLD_VERSION_ERROR, Mailbox, type MailEnvelope, type MailboxPeers } from '../collab/mailbox.js';
 import type { Json } from '../transcript.js';
@@ -547,6 +548,33 @@ describe('RemoteBackend (mailbox)', () => {
       expect(h.dbA.getTurn('task', 1)).toEqual(turn);
       expect(warn.mock.calls).toEqual([['[collab] 任务来源不符', JSON.stringify(['task', 'mac-mini', 'other'])]]);
     } finally { warn.mockRestore(); }
+  });
+
+  it.each(['task.status', 'task.result'] as const)('%s 不接受与离线目标同名的代理回执', async type => {
+    const peers = new CollabPeers({ env: { COSYEE_COLLAB_PEERS: 'foo=http://100.64.0.1' },
+      hostname: () => 'local', localAgentNames: () => ['foo'], overview: async () => { throw new Error(); },
+      fetch: async () => new Response('', { status: 404 }) });
+    await peers.refresh();
+    expect(peers.resolve('remote-foo')?.name).toBe('foo');
+    const db = new CollabDb(':memory:');
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const mailbox = new Mailbox({ db, peers, fetch });
+    const backend = new RemoteBackend({ db, peers, mailbox, fetchImpl: fetch });
+    const ctl = new AbortController();
+    const run = backend.run({ cwd: '/a/work', prompt: '任务', taskId: 'task', routeAccountId: ' REMOTE-FOO ', signal: ctl.signal });
+    try {
+      expect(db.getTask('task')?.peer).toBe('remote-foo');
+      mailbox.receive({ id: 'wrong', from: 'foo', taskId: 'task', turn: 1, type, createdAt: 1,
+        payload: { state: 'running', status: 'done', sessionId: 'sid', msgId: 'msg' } });
+      await mailbox.drainDispatch();
+      expect(db.getMailIn('wrong')?.processed_at).toBeTypeOf('number');
+      expect(db.getTask('task')).toMatchObject({ state: 'sent', session_id: null });
+      expect(db.getTurn('task', 1)).toMatchObject({ state: 'sent', msg_id: null });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      ctl.abort(); await run.catch(() => {});
+      backend.dispose(); mailbox.stop(); db.close();
+    }
   });
 
   it('enforces monotonic task.status and ignores duplicate task.result', async () => {

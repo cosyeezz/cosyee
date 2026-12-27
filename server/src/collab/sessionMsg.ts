@@ -6,7 +6,7 @@ import type { NoteFile } from '../notes/index.js';
 import { appendSessionMsgFooter, isMainEffort, isMainEngineId, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../paths.js';
 import type { CollabDb, MailInRow, MailOutRow } from './db.js';
-import type { Mailbox } from './mailbox.js';
+import type { Mailbox, MailOutcome } from './mailbox.js';
 
 export const SESSION_SEND_TOOL_NAME = 'session_send';
 export const SESSION_SEND_FULL_NAME = 'mcp__cosyee__session_send';
@@ -276,7 +276,7 @@ export class SessionMessenger {
   }
 
   /** 接收方分发 session.msg */
-  private async handleMsg(mail: MailInRow, raw: Record<string, unknown>): Promise<void | 'retry'> {
+  private async handleMsg(mail: MailInRow, raw: Record<string, unknown>): Promise<MailOutcome> {
     const msgId = asStr(raw.msgId) || mail.id;
     const toSession = asStr(raw.toSession);
     const fromSession = asStr(raw.fromSession);
@@ -296,7 +296,7 @@ export class SessionMessenger {
     if (!isSessionUuid(msgId) || !isSafeId(toSession) || !text.trim()) {
       const reason = '消息格式无效';
       await this.reportFailure(mail, { msgId, toSession, reason, fromSession });
-      throw new Error(reason);
+      return { error: reason };
     }
 
     // 先写 local_turn（按 msg_id 幂等），历史接口据此在刷新后仍标 fromPeer
@@ -325,7 +325,7 @@ export class SessionMessenger {
     } catch (e) {
       if (handoff && this.manager.rejectHandoffDelivery?.(fromSession, msgId, toSession, e)) {
         await this.reportFailure(mail, { msgId, toSession, reason: errMsg(e), fromSession });
-        throw e;
+        return { error: errMsg(e) };
       }
       this.log(`投递给 ${toSession} 暂时失败，稍后重试：${errMsg(e)}`);
       return 'retry';
@@ -341,7 +341,7 @@ export class SessionMessenger {
     const reason =
       outcome === 'bad_cwd' ? `工作目录不可用：${cwd}` : creating ? '新建会话失败' : `目标会话不存在：${toSession}`;
     await this.reportFailure(mail, { msgId, toSession, reason, fromSession });
-    throw new Error(reason);
+    return { error: reason };
   }
 
   /** 来源机器收到 session.msg.failed：给发送方会话插入失败通知 */

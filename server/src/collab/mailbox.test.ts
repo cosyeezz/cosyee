@@ -122,6 +122,39 @@ describe('Mailbox', () => {
     db.close();
   });
 
+  it('退避封顶，跨页积压和时钟回拨不越序，停机注销重试', async () => {
+    const db = new CollabDb(':memory:');
+    const mb = new Mailbox({ db, peers: makePeersStub('local', new Map()), backoffMs: [100, 300] });
+    const register = vi.spyOn(scheduler, 'register');
+    const unregister = vi.spyOn(scheduler, 'unregister');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const seen: string[] = [];
+    mb.registerHandler('task.new', row => {
+      seen.push(row.id);
+      if (row.id === 'head') return 'retry';
+    });
+    try {
+      mb.receiveLocal('head', 'task.new', 't', 1, {});
+      clock.mockReturnValue(9_000);
+      for (let i = 0; i < 130; i++) mb.receiveLocal(`later-${i}`, 'task.new', 't', 1, {});
+      mb.receiveLocal('other', 'task.new', 'other', 1, {});
+      await mb.drainDispatch();
+      expect(seen).toEqual(['head', 'other']);
+      for (const at of [9_100, 9_400, 9_700]) {
+        const job = register.mock.calls.at(-1)![0];
+        expect(job.schedule).toEqual({ kind: 'once', at });
+        clock.mockReturnValue(at);
+        job.run({} as Parameters<typeof job.run>[0]);
+        await mb.drainDispatch();
+      }
+      expect(seen).toEqual(['head', 'other', 'head', 'head', 'head']);
+      mb.stop();
+      expect(unregister).toHaveBeenCalledWith('collab.mailbox.redispatch');
+    } finally {
+      clock.mockRestore(); register.mockRestore(); unregister.mockRestore(); mb.stop(); db.close();
+    }
+  });
+
   it('delivers per-peer FIFO strictly in order with retry backoff', async () => {
     const db = new CollabDb(':memory:');
     const peerMap = new Map<string, CollabPeer>([
