@@ -732,18 +732,6 @@
   ],
   "R5": [
     {
-      "fact": "account-placement",
-      "file": "server/src/features.ts",
-      "count": 2,
-      "reason": "特性开关接口写入 features 容器，已不保存账号位置"
-    },
-    {
-      "fact": "account-placement",
-      "file": "server/src/workspaces.ts",
-      "count": 2,
-      "reason": "state.json 反序列化写入功能开关容器，已不保存账号位置"
-    },
-    {
       "fact": "message-queue",
       "file": "server/src/claude/manager.ts",
       "count": 8,
@@ -769,21 +757,9 @@
     },
     {
       "fact": "session-binding",
-      "file": "server/src/delegate/store.ts",
-      "count": 1,
-      "reason": "委派存储直接写 sessions 表，会话存储模块接管后清除"
-    },
-    {
-      "fact": "session-binding",
       "file": "server/src/engine/runtime/store.ts",
-      "count": 7,
-      "reason": "引擎存储直接写 SQLite sessions 表，会话存储模块接管后清除"
-    },
-    {
-      "fact": "session-binding",
-      "file": "server/src/workspaces.ts",
-      "count": 13,
-      "reason": "state.json 读写与清理直接操作会话绑定/配置/来源字段，会话存储模块接管后清除"
+      "count": 3,
+      "reason": "引擎 sessions 表局部更新可切换 account、整行保存可改绑定、删除会话移除绑定，待收口至会话存储"
     }
   ],
   "R6": [

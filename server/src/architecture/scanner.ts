@@ -111,7 +111,7 @@ const SQL_INPUTS_WRITE_RE = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|U
 
 interface TrackedField {
   path: string;
-  ownerType: 'PersistedState' | 'AccountsState' | 'FeatureSettings' | 'PlacementState';
+  ownerType: 'PersistedState' | 'AccountsState' | 'FeatureSettings' | 'PlacementState' | 'AccountRecord';
   property: string;
   fact: R5FactId;
   allowedWriters: ReadonlySet<string>;
@@ -131,9 +131,9 @@ const TRACKED_FIELDS: readonly TrackedField[] = [
     allowedWriters: new Set(f.allowedWriters),
   })),
   {
-    path: 'features',
-    ownerType: 'PersistedState',
-    property: 'features',
+    path: 'AccountRecord.place',
+    ownerType: 'AccountRecord',
+    property: 'place',
     fact: 'account-placement',
     allowedWriters: ACCOUNT_PLACEMENT_ALLOWED,
   },
@@ -175,7 +175,7 @@ for (const f of TRACKED_FIELDS) {
 /** R5 类型检查预筛词表：文件文本出现任一受追踪字段名或路径函数名即进入类型检查，不跳过任何依赖边 */
 const R5_PREFILTER_WORDS = [
   ...R5_STATE_SESSION_FIELDS.map(f => f.property),
-  'features',
+  'place',
   'placement',
   'PlacementState',
   'defaultSessionEnginesFile',
@@ -752,14 +752,62 @@ function hasFileWriteCall(sf: ts.SourceFile): boolean {
   return found;
 }
 
+/** 仅当收尾 SQL 的所有引用都能核实为非绑定补丁时才忽略；未知参数仍按整行写入处理。 */
+function isTurnMetadataPatch(node: ts.Node, checker: ts.TypeChecker): boolean {
+  const decl = node.parent;
+  if (!ts.isPropertyAccessExpression(decl) || decl.name.text !== 'replace' || !ts.isCallExpression(decl.parent)) return false;
+  const sql = decl.parent.parent;
+  if (!ts.isVariableDeclaration(sql) || !ts.isIdentifier(sql.name)) return false;
+  const symbol = checker.getSymbolAtLocation(sql.name);
+  if (!symbol || !(ts.isVariableDeclarationList(sql.parent) && sql.parent.flags & ts.NodeFlags.Const)) return false;
+  const safeKeys = new Set(['requests', 'lastActiveAt', 'lastContext']);
+  let uses = 0;
+  let safe = true;
+  const visit = (n: ts.Node) => {
+    if (!safe) return;
+    if (ts.isIdentifier(n) && n !== sql.name && n.text === symbol.name && checker.getSymbolAtLocation(n) === symbol) {
+      uses++;
+      const call = n.parent;
+      const method = call.parent;
+      const run = method.parent;
+      const arg = ts.isCallExpression(call) && ts.isPropertyAccessExpression(method) && method.name.text === 'run' && ts.isCallExpression(run) && run.arguments[0];
+      const patch = arg && ts.isIdentifier(arg) && checker.getSymbolAtLocation(arg)?.valueDeclaration;
+      const init = patch && ts.isVariableDeclaration(patch) && ts.isVariableDeclarationList(patch.parent)
+        && (patch.parent.flags & ts.NodeFlags.Const) !== 0 && patch.initializer;
+      const obj = init && ts.isCallExpression(init) && init.expression.getText() === 'JSON.stringify' && init.arguments[0];
+      safe = !!obj && ts.isObjectLiteralExpression(obj) && obj.properties.every(p =>
+        ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && safeKeys.has(p.name.text));
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(node.getSourceFile());
+  return uses > 0 && safe;
+}
+
+function writesSessionBinding(text: string, node: ts.Node, checker?: ts.TypeChecker): boolean {
+  if (!SQL_SESSIONS_WRITE_RE.test(text)) return false;
+  const sql = text.trim().replace(/\s+/g, ' ');
+  // 委派库的双列表与引擎库的三列表同名，不按文件路径放行。
+  if (/^INSERT OR REPLACE INTO sessions ?(?:\(owner, ?stamp\) )?VALUES ?\(\?, ?\?\);?$/i.test(sql)) return false;
+  if (/^UPDATE sessions SET (?:version ?= ?\?(?:, )?)?(?:data ?= ?json_set\(data, ?'\$\.lastActiveAt', ?json\(\?\)\))? WHERE [^;]+;?$/i.test(sql)) return false;
+  if (checker && /^INSERT INTO sessions ?\(id,data,version\) SELECT id,json_patch\(data,\?\),version FROM sessions WHERE \$\{\.\.\.\} ON CONFLICT\(id\) DO UPDATE SET data=excluded\.data$/i.test(sql)) {
+    return !isTurnMetadataPatch(node, checker);
+  }
+  return true;
+}
+
 function checkR5StaticStringNode(
   n: ts.Node,
   fileHasWriteCall: boolean,
   recordFact: (fact: R5FactId, node: ts.Node, snippet: string, field?: string, fieldAllowed?: ReadonlySet<string>) => void,
+  checker?: ts.TypeChecker,
 ): boolean {
   const text = extractStaticTemplateOrString(n);
   if (text === null) return false;
-  if (SQL_SESSIONS_WRITE_RE.test(text)) {
+  if (/\baccounts\b/i.test(text) && /\b(?:UPDATE accounts SET (?:(?!\bWHERE\b)[^;])*?\bplace\s*=|(?:INSERT(?: OR \w+)?|REPLACE) INTO accounts\s*\([^)]*\bplace\b)/i.test(text.replace(/\s+/g, ' '))) {
+    recordFact('account-placement', n, text.trim(), 'sql:accounts.place');
+  }
+  if (writesSessionBinding(text, n, checker)) {
     recordFact('session-binding', n, text.trim(), 'sql:sessions');
   }
   if (SQL_INPUTS_WRITE_RE.test(text)) {
@@ -850,7 +898,7 @@ export function scanR5InSourceFile(
         if (viaObj) return [viaObj];
       }
 
-      // 嵌套访问（例如 s.features.observability）：向上追溯接收者；
+      // 嵌套访问向上追溯接收者；
       // FeatureSettings.placement 的子属性仅显式追踪 PlacementState.saved / active，不把 problem 算作位置写入
       return resolveTrackedFields(expr.expression, inWriteContext).filter(
         f => f.path !== 'FeatureSettings.placement',
@@ -1036,10 +1084,43 @@ export function scanR5InSourceFile(
     return decls.some(d => d.getSourceFile().fileName.replaceAll('\\', '/').endsWith('/session/store.ts'));
   };
 
+  // 只排除反序列化构造的新状态和落盘副本自己的字段，浅拷贝共享的字典仍是活状态。
+  function isDetachedBinding(target: ts.Expression, field: TrackedField): boolean {
+    if (field.fact !== 'session-binding') return false;
+    let root = unwrapExpr(target);
+    while (!ts.isIdentifier(root)) {
+      if (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = unwrapExpr(root.expression);
+      else if (ts.isBinaryExpression(root) && root.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) root = unwrapExpr(root.left);
+      else return false;
+    }
+    const rootSymbol = checker.getSymbolAtLocation(root);
+    const decl = rootSymbol?.valueDeclaration;
+    if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isVariableDeclarationList(decl.parent)
+      || !(decl.parent.flags & ts.NodeFlags.Const)) return false;
+    const init = unwrapExpr(decl.initializer);
+    const block = decl.parent.parent.parent;
+    if (!ts.isBlock(block)) return false;
+    const fn = block.parent;
+    if (ts.isFunctionDeclaration(fn) && fn.name?.text === 'sanitize' && ts.isCallExpression(init)
+      && ts.isIdentifier(init.expression) && init.expression.text === 'emptyState' && init.arguments.length === 0) {
+      const last = block.statements.at(-1);
+      return !!last && ts.isReturnStatement(last) && !!last.expression && checker.getSymbolAtLocation(last.expression) === rootSymbol;
+    }
+    if (!ts.isObjectLiteralExpression(init) || !block.statements.some(st => ts.isVariableStatement(st) && st.declarationList.declarations.some(d => {
+      const call = d.initializer;
+      const disk = call && ts.isCallExpression(call) && call.arguments[0];
+      return call && ts.isCallExpression(call) && call.expression.getText(sf) === 'JSON.stringify'
+        && disk && ts.isCallExpression(disk) && disk.expression.getText(sf) === 'stateForDisk' && disk.arguments[0]
+        && checker.getSymbolAtLocation(disk.arguments[0]) === rootSymbol;
+    }))) return false;
+    if (ts.isDeleteExpression(target.parent) && ts.isPropertyAccessExpression(target) && target.expression === root) return true;
+    return init.properties.some(p => ts.isPropertyAssignment(p) && p.name.getText(sf) === field.property && ts.isObjectLiteralExpression(p.initializer));
+  }
+
   // 第二遍：扫描全部写入点
   function visit(n: ts.Node) {
     // 1. SQL 写 sessions / inputs 表 & 任意文件写入 session-engines.json
-    if (checkR5StaticStringNode(n, fileHasWriteCall, recordFact)) return;
+    if (checkR5StaticStringNode(n, fileHasWriteCall, recordFact, checker)) return;
 
     // 1b. 非属主文件引用 session/store.ts 导出的路径函数 defaultSessionEnginesFile
     if (ts.isIdentifier(n) && n.text === 'defaultSessionEnginesFile' && isSessionEnginesPathHelper(n)) {
@@ -1050,6 +1131,7 @@ export function scanR5InSourceFile(
     if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
       const fields = resolveTrackedFields(n.left, true);
       for (const f of fields) {
+        if (isDetachedBinding(n.left, f)) continue;
         recordFact(f.fact, n, n.getText(sf), f.path, f.allowedWriters);
       }
       // 根状态或 Pick 派生状态整体替换（如 `this.data = { ...this.data, sessionConfigs: {...} }` / `tp = { ...tp, sessionProfiles: {} }`）
@@ -1062,6 +1144,7 @@ export function scanR5InSourceFile(
     if (ts.isDeleteExpression(n)) {
       const fields = resolveTrackedFields(n.expression, true);
       for (const f of fields) {
+        if (isDetachedBinding(n.expression, f)) continue;
         recordFact(f.fact, n, n.getText(sf), f.path, f.allowedWriters);
       }
     }

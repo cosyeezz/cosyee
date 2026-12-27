@@ -296,6 +296,76 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     expect(isR3EntryFile('server/src/accounts/route.ts')).toBe(false);
   });
 
+  function scanWrites(code: string) {
+    const { program, checker } = createInMemoryProgram({ '/writes.ts': code });
+    const hits: R5Hit[] = [];
+    scanR5InSourceFile(program.getSourceFile('/writes.ts')!, 'server/src/other.ts', checker, hits);
+    return hits.map(h => h.field);
+  }
+
+  it('R5: 委派索引、版本和活动时间不改绑定，同条更新改账号仍报', () => {
+    expect(scanWrites(`
+      'INSERT OR REPLACE INTO sessions VALUES(?,?)';
+      'UPDATE sessions SET version=? WHERE id=?';
+      "UPDATE sessions SET version=?, data=json_set(data,'$.lastActiveAt',json(?)) WHERE id=?";
+      "UPDATE sessions SET version=?, data=json_set(data,'$.account',json(?)) WHERE id=?";
+      'INSERT OR REPLACE INTO sessions VALUES(?,?,?)';
+      'DELETE FROM sessions WHERE id=?';
+    `)).toEqual(['sql:sessions', 'sql:sessions', 'sql:sessions']);
+  });
+
+  it('R5: 收尾补丁按字段判定，混入账号或无法解析仍报', () => {
+    const patch = (value: string) => scanWrites(`
+      const save = \`INSERT INTO sessions (id,data,version) SELECT id,json_patch(data,?),version FROM sessions WHERE \${sameBinding} ON CONFLICT(id) DO UPDATE SET data=excluded.data\`.replace(/\\s+/g, ' ');
+      const data = JSON.stringify(${value});
+      db.sql(save).run(data);
+    `);
+    expect(patch('{ requests: [], lastActiveAt: 1, lastContext: null }')).toEqual([]);
+    expect(patch('{ requests: [], account: next }')).toEqual(['sql:sessions']);
+    expect(patch('unknown')).toEqual(['sql:sessions']);
+  });
+
+  it('R5: 账号记录与库表位置写入，非位置列不报', () => {
+    expect(scanWrites(`
+      interface AccountRecord { place?: string }
+      declare const row: AccountRecord;
+      row.place = 'vm';
+      'UPDATE accounts SET place=? WHERE id=?';
+      'INSERT INTO accounts(id,place) VALUES(?,?)';
+      'UPDATE accounts SET label=? WHERE id=?';
+    `)).toEqual(['AccountRecord.place', 'sql:accounts.place', 'sql:accounts.place']);
+  });
+
+  it('R5: 新状态反序列化与落盘副本不是活绑定，原对象和共享字典仍报', () => {
+    expect(scanWrites(`
+      interface PersistedState { sessionConfigs: Record<string,string>; forks: Record<string,string>; unknownSessionConfigs?: Record<string,string> }
+      declare const live: PersistedState;
+      function emptyState(): PersistedState { return { sessionConfigs: {}, forks: {} }; }
+      function sanitize() {
+        const fresh = emptyState();
+        fresh.sessionConfigs.a = 'x';
+        live.sessionConfigs.a = 'x';
+        return fresh;
+      }
+      function save() {
+        const copy = { ...live, sessionConfigs: { ...live.sessionConfigs } } as PersistedState;
+        copy.sessionConfigs.a = 'x';
+        delete copy.unknownSessionConfigs;
+        copy.forks.a = 'x';
+        delete live.unknownSessionConfigs;
+        const json = JSON.stringify(stateForDisk(copy));
+      }
+    `)).toEqual(['sessionConfigs', 'forks', 'unknownSessionConfigs']);
+  });
+
+  it('R5: 真写会话状态不能被当成初始化', () => {
+    expect(scanWrites(`
+      interface PersistedState { unread: Record<string,boolean> }
+      declare const live: PersistedState;
+      live.unread.a = true;
+    `)).toEqual(['unread']);
+  });
+
   it('R5: 识别括号访问、??=、delete、Object.assign、别名解构、集合变更、SQL REPLACE/INSERT OR、QueueStore 类型与任意文件写 session-engines.json', () => {
     const typesDef = `
       export interface PersistedState {
@@ -315,7 +385,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
           active: string | null;
           sessions: Record<string, string>;
         };
-        features?: { placement?: string; observability?: boolean };
+        features?: { observability?: boolean };
       }
       export interface PlacementState {
         saved: string;
@@ -353,11 +423,8 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         Object.assign(s, { planOrigins: {} });
         // 5. 数组变更（非属主写入 plans -> session-state 越界）
         s.plans[id].push({ id: 'p1' });
-        // 6. features 整体写入、回滚与 settings.placement.saved
-        const before = s.features;
-        s.features = { ...before, observability: true };
+        // 6. 显式位置字段
         settings.placement.saved = 'wsl2';
-        s.features = before;
         // 7. QueueStore 不依赖变量名，按类型识别
         myQ.upsert(id, {});
         // 8. SQL REPLACE INTO 与 INSERT OR ...
@@ -384,6 +451,10 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         other.features = { placement: 'direct' };
         // 1b. FeatureSettings.placement.problem 不是运行位置配置，不应误报
         settings.placement.problem = 'wsl unavailable';
+        const before = s.features;
+        s.features = { ...before, observability: true };
+        s.features.observability = false;
+        s.features = before;
         // 2. 纯读取 PersistedState 不应误报
         const x = s.sessionConfigs[id];
         const keys = Object.keys(s.plans);
@@ -419,7 +490,6 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       'session-binding:forks',
       'session-binding:planOrigins',
       'session-state:plans',
-      'account-placement:features',
       'account-placement:FeatureSettings.placement.saved',
       'message-queue:QueueStore.upsert',
       'message-queue:sql:inputs',
