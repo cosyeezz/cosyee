@@ -118,7 +118,6 @@ import { ensureOfficesPlugin } from './offices/skill.js';
 import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
 import { toolkitPack } from './toolkit/pack.js';
 import { ensureToolkitPlugin } from './toolkit/skill.js';
-import { SessionActivityService } from './activity.js';
 import { beginSpan, openObservability, type ObservabilityHost } from './observability/host.js';
 import { createHandler, fromLocal, hostAllowed } from './http.js';
 import { CapabilityService } from './capabilities/service.js';
@@ -155,7 +154,8 @@ import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/agentResolution.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
-import { Sessions } from './sessions.js';
+import { createSessions, type Sessions } from './session/index.js';
+import { Transcripts } from './session/transcripts.js';
 import { createEngineTextFactory } from './translate/engineText.js';
 import { createAuxiliaryUsageRecorder, runAuxiliaryText } from './translate/auxiliaryText.js';
 import { cleanSessionTitle, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
@@ -428,11 +428,11 @@ async function assembleServer(
     state: store,
     engineDbFile: path.join(sessionHome, 'engine-v2.sqlite'),
   });
-  const sessions = new Sessions(dots, null, path.join(sessionHome, 'session-scans.json'), {
+  const transcripts = new Transcripts(path.join(sessionHome, 'session-scans.json'), {
     titleFile: path.join(sessionHome, 'session-titles.sqlite'),
   });
   sessionStore.setClaudeTranscriptChecker((id, cwd) => {
-    const loc = sessions.locateSync(id, cwd);
+    const loc = transcripts.locateSync(id, cwd);
     if (!loc) return false;
     return path.dirname(path.resolve(loc.dir)) !== path.resolve(cosyeeHome(), 'engine-projects');
   });
@@ -623,7 +623,12 @@ async function assembleServer(
   };
   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
   const translationStore = new TranslationStore(dots.stateDir);
-  sessions.setFlags({
+  const sessions = createSessions({
+    transcripts, dots, pins, trash,
+    hasLiveRunner: id => manager.hasLiveRunner(id),
+    activity: { delegateRecord, liveDelegateIndex: id => manager.liveDelegateIndex(id) },
+    phase: id => manager.coordinator.state(id),
+    directoryState: () => manager.coordinator.directoryState(),
     engineOf: (id) => sessionStore.knownEngineId(id),
     engineUsage: (id) => dual.mainUsage(id),
     translationsOf: (id) => translationStore.read(id),
@@ -1171,10 +1176,10 @@ async function assembleServer(
       piLaunch: localPi?.piLaunch ?? placement.piLaunch,
       codexGuest: placement.codexGuest,
       claudeGuest: guests?.claudeGuest,
-      ...(owned && { mailboxVm: { host: owned.vm, usesVm: (id: string) => {
+      ...(owned && { mailboxVm: { host: owned.vm, usesVm: (id, openingOf) => {
         const { engine, accountId } = sessionStore.binding(id);
         // 首条消息已受理、绑定还没落盘时按受理时记下的账号判断。
-        const first = accountId ? undefined : dual.opened?.mailbox.opening(id);
+        const first = accountId ? undefined : openingOf(id);
         const account = accountId ?? first?.accountId;
         return !!account && accountsOpen() && isVmAccount(first?.engine ?? engine)(account);
       } } }),
@@ -1295,7 +1300,7 @@ async function assembleServer(
       return level === 'full' ? 'full' : 'lite';
     },
     dots,
-    sessions,
+    sessions, transcriptWrites: transcripts,
     store,
     pins,
     stops,
@@ -2665,12 +2670,6 @@ async function assembleServer(
     vault,
   });
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
-  const sessionActivity = new SessionActivityService({
-    sessions,
-    forkSrcOf: (id) => sessionStore.forkOf(id)?.src ?? null,
-    delegateRecord,
-    liveDelegateIndex: (id) => manager.liveDelegateIndex(id),
-  });
   let observability: ObservabilityHost | undefined;
   // 不在共享 HttpDeps 上切换状态。请求头只用于选择入口；两个入口仍各自校验实际身份的绑定。
   const browserRequest = new AsyncLocalStorage<boolean>();
@@ -2724,7 +2723,6 @@ async function assembleServer(
     },
     get observability() { return observability; },
     scheduler: scheduleService,
-    sessionActivity,
     browserCards: manager.browserCards,
     toolResults,
     delegatePromptOf: (id, toolUseId) => delegateRecord.readPrompt(id, toolUseId),
@@ -3232,8 +3230,8 @@ async function assembleServer(
       wss.close();
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
-      await sessions.flushScanCache();
-      sessions.titles.close();
+      await transcripts.flushScanCache();
+      transcripts.titles.close();
       await store.idle();
       if (engineFailures.length) {
         if (proxyFailure) engineFailures.push(proxyFailure.error);

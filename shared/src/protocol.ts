@@ -235,7 +235,13 @@ export interface SessionOrigin {
   kind: 'plan' | 'handoff' | 'send';
 }
 
+export type SessionPhase =
+  | 'idle' | 'waiting-env' | 'running' | 'waiting-user' | 'waiting-retry'
+  | 'compacting' | 'handing-off' | 'switching' | 'draining' | 'closed';
+
 export interface SessionSummary {
+  /** 服务端协调阶段；与运行点区分，排队不等于正在执行。 */
+  phase: SessionPhase;
   engine?: MainEngineId;
   id: string;
   cwd: string;

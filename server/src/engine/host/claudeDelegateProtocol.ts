@@ -16,7 +16,7 @@ import {
   type Effort,
 } from '@cosyee/shared';
 import { type ApiConfig } from '../../accounts/api-config.js';
-import { type Json } from '../../transcript.js';
+import { type Json } from '../shared/jsonLines.js';
 import { type BackendRunOptions } from '../../delegate/backend.js';
 import { nativeCompactTokens } from '../shared/compact.js';
 

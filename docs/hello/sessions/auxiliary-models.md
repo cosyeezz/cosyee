@@ -10,7 +10,7 @@ paths:
   - server/src/translate/auxiliaryText.ts
   - server/src/claude/autotitle.ts
   - server/src/claude/titleStore.ts
-  - server/src/sessions.ts
+  - server/src/session/transcripts.ts
   - server/src/claude/manager.ts
   - server/src/claude/bin.ts
   - server/src/cli/process.ts

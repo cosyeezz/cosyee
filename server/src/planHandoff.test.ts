@@ -1,3 +1,4 @@
+import { setTestRunning } from './session/sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,8 +7,8 @@ import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type Pe
 import { Manager, type PlanStore } from './claude/manager.js';
 import { Pins } from './pins.js';
 import { SessionStore } from './session/store.js';
-import { Sessions } from './sessions.js';
-import { stripAdded } from './transcript.js';
+import { testSessions } from './session/sessionFixture.js';
+import { stripAdded } from './engine/shared/history.js';
 import { DotState } from './state.js';
 import { StateStore, type PlanOrigin, type PlanRecord } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
@@ -237,7 +238,9 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       plans: planMem.store,
       sessionStore,
       now: () => now,
-      sessions: { findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }) } as any,
+      sessions: Object.assign(testSessions(dots), {
+        findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }),
+      }),
     } as any);
     m.addClient(client);
     const anyM = m as any;
@@ -323,7 +326,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     const { m, anyM, fake, dots, pins, planMem, broadcasts } = setupFull([planPrompt]);
 
     // 原会话执行中 + 橙点 → 自动置顶，且有 inflight
-    dots.setRunning(SID, true);
+    setTestRunning(dots, SID, true);
     dots.markInflight(SID, dir, 'waiting-user');
     anyM.emitPrompts(SID, [planPrompt]);
     expect(dots.dot(SID)).toBe('attention');
@@ -349,7 +352,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     expect(broadcasts.some((b) => b.t === 'sessions.changed')).toBe(true);
 
     // 模拟原会话中断后的回合结束（无订阅者）：不出现蓝点，也不重新自动置顶
-    dots.setRunning(SID, false);
+    setTestRunning(dots, SID, false);
     anyM.onRunnerTurnEnd(SID, fake, dir, { ok: false, interrupted: true, compactedInTurn: false, compactRequestedInTurn: false });
     expect(dots.dot(SID)).toBeNull();
     expect(pins.kind(SID)).toBeNull();
@@ -360,7 +363,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     const planPrompt: PendingPrompt = { kind: 'plan', id: 'req_m', toolUseId: 'tu_m', at: 1, plan: '# 计划' };
     const { m, anyM, dots, pins } = setupFull([planPrompt]);
     pins.pin(SID, dir);
-    dots.setRunning(SID, true);
+    setTestRunning(dots, SID, true);
     anyM.emitPrompts(SID, [planPrompt]);
     expect(pins.kind(SID)).toBe('manual');
 
@@ -401,6 +404,8 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       sessions: {
         findCwd: async () => dir,
         locate: async () => ({ file: path.join(dir, 's.jsonl') }),
+      } as any,
+      transcriptWrites: {
         fork: async () => ({ sessionId: forkedId }),
       } as any,
     } as any);
@@ -439,10 +444,10 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     pins.dispose();
   });
 
-  it('Sessions.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
+  it('Transcripts.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
     const stateStore = stores.track(new StateStore(path.join(dir, 'state-sess.json')));
     const dots = new DotState(stateStore);
-    const sessions = new Sessions(dots, {
+    const sessions = testSessions(dots, {
       isDeleted: () => false,
       pinKind: () => null,
       planOf: (id) =>
@@ -457,7 +462,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
       persistentOf: (id) => (id === SID ? 2 : 0),
     });
 
-    onTestFinished(() => sessions.titles.close());
+    onTestFinished(() => sessions.transcripts.titles.close());
     const withPlan = sessions.placeholder(SID, dir)!;
     expect(withPlan.plan).toEqual({ status: 'handoff', toolUseId: 'tu_1', handoffTo: '22222222-2222-4222-8222-222222222222', at: 100 });
     expect(withPlan.planHandoffs).toEqual([{ toolUseId: 'tu_1', to: '22222222-2222-4222-8222-222222222222' }]);

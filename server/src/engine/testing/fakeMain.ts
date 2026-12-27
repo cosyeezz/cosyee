@@ -18,6 +18,7 @@ export class FakeMain implements V2MainEngine {
   readonly hooks;
   config: SessionConfig;
   status: V2MainEngine['status'] = 'idle';
+  get reportedStatus() { return this.status; }
   phase: InflightPhase | null = null;
   phaseToolUseId: string | undefined;
   alive = false;

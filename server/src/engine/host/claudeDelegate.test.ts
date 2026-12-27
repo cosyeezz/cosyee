@@ -12,7 +12,7 @@ import type { BackendRunOptions } from '../../delegate/backend.js';
 import type { ApiConfig } from '../../accounts/api-config.js';
 import { subagentAccountDir } from '../../paths.js';
 import { encodeCwd } from '../shared/pathIds.js';
-import type { Json } from '../../transcript.js';
+import type { Json } from '../shared/jsonLines.js';
 import { createAppTools } from './appTools.js';
 import { createLocalDualRuntime, type LocalDualOptions, type LocalDualRuntime } from './assemble.js';
 import { bindLocalDelegates } from './bindLocalDelegates.js';

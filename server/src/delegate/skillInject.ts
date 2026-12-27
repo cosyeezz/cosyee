@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { availableMcpNames, readMainMcpServers } from './mcpSync.js';
-import { renderSkillBlock, TASK_SKILL_NOTE, type MentionedSkill } from '../skillMention.js';
+import { renderSkillBlock, TASK_SKILL_NOTE, type MentionedSkill } from '../engine/shared/skillMention.js';
 import { readSkillContent, splitFrontmatter } from '../skillsDisk.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
 import { stripEvolveFooter } from '../evolve/skill.js';

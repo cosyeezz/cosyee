@@ -8,7 +8,7 @@ import { CollabDb } from '../collab/db.js';
 import { CollabPeers } from '../collab/peers.js';
 import { CollabExecutor, type PeerSessionManager } from '../collab/executor.js';
 import { MAIL_OLD_VERSION_ERROR, Mailbox, type MailEnvelope, type MailboxPeers } from '../collab/mailbox.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import { BackendError } from './backend.js';
 import { RemoteBackend } from './remote.js';
 

@@ -1,6 +1,28 @@
+import { sessionIndicators } from '../state.js';
+import { setTestRunning } from './sessionFixture.js';
 import type { SessionDot, StopInfo } from '@cosyee/shared';
 import { expect, it, vi } from 'vitest';
 import { cwd, directoryFixture, stop } from './directoryFixture.js';
+
+it.each([
+  ['idle', undefined, false, false, false, false, undefined, null, false],
+  ['running', undefined, false, false, false, false, undefined, null, false],
+  ['running', 'starting', false, false, false, false, undefined, 'running', true],
+  ['running', 'running', false, false, true, false, undefined, 'waiting', true],
+  ['waiting-user', 'running', false, true, true, true, 'retry', 'attention', true],
+  ['waiting-user', undefined, false, true, false, true, 'error', 'attention', false],
+  ['waiting-retry', undefined, false, false, false, true, 'retry', 'retry', false],
+  ['compacting', undefined, false, false, false, false, 'retry', 'retry', false],
+  ['compacting', 'running', false, false, false, false, 'retry', 'running', true],
+  ['handing-off', undefined, false, false, true, true, 'error', 'error', false],
+  ['handing-off', 'running', false, false, false, false, undefined, 'running', true],
+  ['idle', undefined, true, false, true, false, undefined, 'waiting', true],
+  ['idle', undefined, false, false, true, true, undefined, 'unread', false],
+] as const)('阶段与执行事实独立：%s / %s / 后台 %s / 待答 %s / 等待 %s',
+  (phase, engine, background, attention, waiting, unread, stop, dot, running) => {
+    expect(sessionIndicators({ phase, engine, background, attention, waiting, unread, stop }))
+      .toStrictEqual({ phase, dot, running });
+  });
 
 type Facts = {
   main?: boolean; awaited?: number; delegates?: number; persistent?: number;
@@ -35,7 +57,7 @@ it('状态真值表：状态点和运行标志相互独立，常驻数只进摘�
     const id = String(i);
     if (facts.unread) store.state.unread[id] = true;
     if (facts.stopped) dots.setStop(id, stop(facts.stopped));
-    dots.setRunning(id, !!facts.main);
+    setTestRunning(dots, id, !!facts.main);
     dots.setBackground(id, facts.awaited ?? 0);
     dots.setBackground(id, facts.delegates ?? 0, 'delegate');
     dots.setWaiting(id, !!facts.waiting);
@@ -66,10 +88,20 @@ it('待答遮住运行切换，最后一个后台退出才空闲；压缩中断�
   dots.setStop(id, stop('stopped'));
   expect(dots.viewed(id)).toBe(true);
   expect(dots.dot(id)).toBe('error');
-  dots.setRunning(id, true);
+  setTestRunning(dots, id, true);
   expect(dots.dot(id)).toBe('running');
   dots.setStop(id, null);
-  dots.setRunning(id, false);
+  setTestRunning(dots, id, false);
   dots.turnFinished(id, true);
   expect(dots.dot(id)).toBeNull();
+});
+
+it('停下后再开始，不残留上一轮的等待', () => {
+  const { dots } = directoryFixture();
+  setTestRunning(dots, 'again', true);
+  dots.setWaiting('again', true);
+  expect(dots.dot('again')).toBe('waiting');
+  setTestRunning(dots, 'again', false);
+  setTestRunning(dots, 'again', true);
+  expect(dots.dot('again')).toBe('running');
 });

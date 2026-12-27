@@ -14,7 +14,7 @@ import type { ProcessInfo } from '../cli/process.js';
 import type { Monitor } from '../evolve/monitor.js';
 import { RunNotices, RunUpdates } from './updates.js';
 import { runTurns } from './turn.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import type { GitRunner } from './context.js';
 import {
   RATE_LIMIT_MAX_WAIT_MS,

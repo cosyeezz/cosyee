@@ -175,7 +175,7 @@ export function compareRuleR3(scan: ArchitectureScanResult, ex: ArchitectureExce
     if (!expected.has(k)) {
       added.push(
         `[R3] ${act.from}:${act.lines.join(',')} [${act.kind}] 直接引用了 ${act.to}。` +
-        `HTTP/WS/路由入口不得直接引用转录模块 sessions.ts 或引擎存储，请通过会话查询/编排层调用。`,
+        `HTTP/WS/路由入口不得直接引用转录模块 session/transcripts.ts 或引擎存储，请通过会话查询/编排层调用。`,
       );
     }
   }

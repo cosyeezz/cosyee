@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import type { DelegateBackend } from './backend.js';
 import { DelegateJobs } from './jobs.js';
 import type { DelegateCtx } from './jobTypes.js';

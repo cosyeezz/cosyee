@@ -3,7 +3,7 @@
 // 后端名（label）只给界面用，永远不进工具说明、提示词或返回给模型的文字。
 import type { CachePoint, DelegateEffort, DelegateModelList, Effort, SetupNeed, SubagentAvailability, SubagentTypeOverrides } from '@cosyee/shared';
 import { BROWSER_CALLER_ENV } from '../browser/caller.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import type { SyncedMcp } from './mcpSync.js';
 
 export interface BackendDefaults {

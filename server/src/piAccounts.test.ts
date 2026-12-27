@@ -16,7 +16,7 @@ import type { PiInfo } from './delegate/pi.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
-import { Sessions } from './sessions.js';
+import { testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
@@ -717,7 +717,7 @@ describe('Pi 模型强刷权限', () => {
     const { acc, store } = setup();
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const sessions = testSessions(dots);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
     const manager = new Manager({ sessionStore: testSessionStore(),
@@ -770,7 +770,7 @@ describe('Pi 模型强刷权限', () => {
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
       pins.dispose();
-      sessions.titles.close();
+      sessions.transcripts.titles.close();
     }
   });
 });

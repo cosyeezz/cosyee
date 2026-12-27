@@ -16,7 +16,7 @@ import { killTree, spawnSpec } from '../cli/process.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { agyAccountsRoot, pathKey } from '../paths.js';
 import { isSessionUuid } from '../engine/shared/pathIds.js';
-import { type Json, LineSplitter } from '../transcript.js';
+import { type Json, LineSplitter } from '../engine/shared/jsonLines.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import type { AccountChange } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';

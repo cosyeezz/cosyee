@@ -7,7 +7,7 @@ import {
   hostToolCanonicalName,
   selectByRegistry,
 } from '../engine/tools/registry.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import { BUILTIN_AGENTS, type DelegateAgent } from './agents.js';
 import type { BackendResult, BackendRunOptions } from './backend.js';
 import { applySchemaOverride, type ToolDef } from './schemaOverride.js';

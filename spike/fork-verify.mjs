@@ -1,13 +1,11 @@
-// 用服务端的 Sessions.fork 在真实会话上分支一次，再用 get_context_usage 验证 CLI 认这个新会话。
+// 用服务端的 Transcripts.fork 在真实会话上分支一次，再用 get_context_usage 验证 CLI 认这个新会话。
 // 不发用户消息 => 不调用模型。用完删掉新会话文件。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import readline from 'node:readline';
-import { Sessions } from '../server/src/sessions.ts';
-import { DotState } from '../server/src/state.ts';
-import { StateStore } from '../server/src/workspaces.ts';
+import { Transcripts } from '../server/src/session/transcripts.ts';
 
 const CWD = 'F:/Cosyee';
 const PROJ = path.join(os.homedir(), '.claude', 'projects', 'F--Cosyee');
@@ -44,7 +42,7 @@ const show = (r) => {
 
 const srcFile = path.join(PROJ, `${SRC}.jsonl`);
 const before = fs.statSync(srcFile);
-const sessions = new Sessions(new DotState(new StateStore(path.join(os.tmpdir(), 'cosyee-fork-verify.json'))));
+const sessions = new Transcripts();
 
 const base = await ctx(SRC);
 console.log(`源会话基线: ${show(base.out)}`);

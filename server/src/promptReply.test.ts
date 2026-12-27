@@ -1,3 +1,4 @@
+import { testSessions } from './session/sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,11 +31,12 @@ describe('Manager prompt.reply 回执', () => {
       set: (id: string, c: SessionConfig) => { sessionStore.setConfig(id, c); },
       delete: (id: string) => { sessionStore.remove(id); },
     };
+    const dots = new DotState(store);
     const m = new Manager({
       dual: fakeMainHost().dual,
       sessionStore,
-      dots: new DotState(store),
-      sessions: { findCwd: async () => dir } as any,
+      dots,
+      sessions: Object.assign(testSessions(dots), { findCwd: async () => dir }),
     } as any);
     const replyFn = vi.fn((_id: string, _reply: PromptReply) => opts.replyOk ?? true);
     if (opts.hasRunner !== false) {

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import type { RunningServer } from '../../server.js';
-import type { Json } from '../../transcript.js';
+import type { Json } from '../shared/jsonLines.js';
 import type { Engine } from './cli.js';
 import { denyProxy, listen, modelService } from './officialModel.js';
 

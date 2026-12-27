@@ -4,7 +4,7 @@ import type { MainBinding } from '../../engine/host/localTypes.js';
 import type { DualApplication } from '../../engine/host/application.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import type { DotState, InflightPhase } from '../../state.js';
-import type { Sessions } from '../../sessions.js';
+import type { Sessions } from '../index.js';
 import type { StopStore } from '../../stops.js';
 import type { StateStore } from '../../workspaces.js';
 import type { SessionStore } from '../store.js';
@@ -14,7 +14,7 @@ import type { DrainPorts, Drains, SessionDrainOutcome } from './drain.js';
 export interface RecoveryPorts {
   dual: DualApplication;
   dots: DotState;
-  sessions: Sessions;
+  sessions: Pick<Sessions, 'findCwd' | 'locateSync'>;
   store?: StateStore;
   stops?: StopStore;
   sessionStore: SessionStore;

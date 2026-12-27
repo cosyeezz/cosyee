@@ -9,7 +9,7 @@ import type { BackendResult, BackendRunOptions, DelegateBackend } from './delega
 import { DelegateJobs } from './delegate/jobs.js';
 import type { DelegateCtx, DelegateRouteChoice } from './delegate/jobTypes.js';
 import type { DelegateIdRecord } from './delegate/record.js';
-import type { Json } from './transcript.js';
+import type { Json } from './engine/shared/jsonLines.js';
 
 type BackendId = 'claude' | 'codex' | 'agy' | 'pi';
 const GROUP: Record<BackendId, DelegateAccountGroup> = { claude: 'claude', codex: 'codex', agy: 'agy', pi: 'pi' };

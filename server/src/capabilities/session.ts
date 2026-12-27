@@ -7,7 +7,7 @@ import {
   type CapabilityEdit, type CapabilityKind, type CapabilityMatches, type CapabilityMode, type CapabilityOverview, type CapabilityQuery,
   type CapabilitySettingsInput, type EngineToolSnapshot, type SkillMode, type SkillPolicyView,
 } from '@cosyee/shared';
-import { renderSkillBlock, TASK_SKILL_NOTE } from '../skillMention.js';
+import { renderSkillBlock, TASK_SKILL_NOTE } from '../engine/shared/skillMention.js';
 import { accessTo, capabilityId, CapabilityGrant, digest, explicitMentions, scopeKey, type AccessRule, type Binding, type Timeline } from './access.js';
 import { Operation } from './activity.js';
 import {

@@ -21,7 +21,7 @@ import {
   type SubagentRoute,
 } from '@cosyee/shared';
 import { isSafeId } from '../engine/shared/pathIds.js';
-import { parseLine, type Json } from '../transcript.js';
+import { parseLine, type Json } from '../engine/shared/jsonLines.js';
 import { ACCOUNT_ID_RE } from '../workspaces.js';
 import { DELEGATE_PROMPT_SUBTYPE } from '../systemPrompt/delegate.js';
 import { DELEGATE_WARN_SUBTYPE } from './mcp.js';

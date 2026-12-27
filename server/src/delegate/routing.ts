@@ -3,7 +3,7 @@ import {
   type SubagentRoute, delegatePolicy, delegateRouteOf, EFFORTS, familyForBackend, familyForGroup, isDelegateAccountGroup,
   isDelegateBackendId, isDelegateEffort,
 } from '@cosyee/shared';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import { resolveAccountKind } from './usage.js';
 import type { DelegateAgent } from './agents.js';
 import type { BackendDefaults, BackendRunOptions, DelegateBackend } from './backend.js';

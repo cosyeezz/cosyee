@@ -27,6 +27,7 @@ function buildSessions(cwd: string): SessionSummary[] {
     dot: SessionSummary['dot'],
     extra: Partial<SessionSummary> = {},
   ): SessionSummary => ({
+    phase: dot === 'running' ? 'running' : dot === 'attention' ? 'waiting-user' : 'idle',
     id,
     cwd,
     title,
@@ -233,6 +234,7 @@ export function mockPinned(): SessionSummary[] {
   const now = Date.now();
   return [
     {
+      phase: 'idle',
       id: 'p1@axiom',
       cwd: mockWorkspaces[2].path,
       title: '审查 Origin 校验的边界情况',
@@ -244,6 +246,7 @@ export function mockPinned(): SessionSummary[] {
       account: '个人',
     },
     {
+      phase: 'running',
       id: 's1',
       cwd: mockWorkspaces[0].path,
       title: '实现左侧栏与工作空间切换',
@@ -255,6 +258,7 @@ export function mockPinned(): SessionSummary[] {
       talk: true,
     },
     {
+      phase: 'waiting-user',
       id: 'p2@attention',
       cwd: mockWorkspaces[0].path,
       title: '确认数据迁移计划',

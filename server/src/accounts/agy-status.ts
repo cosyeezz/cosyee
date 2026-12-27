@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgyQuota, AgyQuotaBucket, AgyQuotaGroup } from '@cosyee/shared';
 import { classifyAgyWindow, quotaSeverity } from '@cosyee/shared';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 
 const SERVICE = 'exa.language_server_pb.LanguageServerService';
 const METADATA = { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' };

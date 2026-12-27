@@ -12,7 +12,7 @@ paths:
   - server/src/evolve/service.ts
   - server/src/http.ts
   - server/src/workspaces.ts
-  - server/src/sessions.ts
+  - server/src/session/transcripts.ts
   - server/src/claude/manager.ts
   - server/scripts/bundle.mjs
 ---

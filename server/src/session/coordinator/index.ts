@@ -27,14 +27,35 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
     return super.dispose();
   }
 
+  // 只有目录与置顶允许信箱读取失败时降级；流程决策仍走严格的 state。
+  directoryState() {
+    let warned = false;
+    const warn = (error: unknown) => {
+      if (!warned) console.warn('[sessions] 无法读取待投递状态', error);
+      warned = true;
+    };
+    let pending: ((id: string) => PhaseFacts['holds']) | undefined;
+    try { pending = this.source.mailbox()?.directoryPending(); }
+    catch (error) { warn(error); }
+    return (id: string) => {
+      let holds: PhaseFacts['holds'];
+      try { holds = pending?.(id); }
+      catch (error) { warn(error); }
+      return this.phase(id, holds);
+    };
+  }
+
   state(id: string) {
     if (this.closed) return 'closed';
     const box = this.source.mailbox();
-    const pending = box?.hasPending(id);
-    const holds = pending ? box?.holdReasons(id) : undefined;
+    return this.phase(id, box?.hasPending(id) ? box.holdReasons(id) : undefined);
+  }
+
+  private phase(id: string, holds: PhaseFacts['holds']) {
+    if (this.closed) return 'closed';
     const flow = this.source.flow(id);
     return sessionPhase({ ...this.source.facts(id), engine: this.source.runners.get(id)?.status,
-      pending, holds, waitingEnv: holds?.includes('env'), compacting: flow.compact || flow.quota,
+      pending: holds !== undefined, holds, waitingEnv: holds?.includes('env'), compacting: flow.compact || flow.quota,
       switching: flow.switching, handingOff: flow.handoff, draining: this.isDraining(id) });
   }
 

@@ -2,28 +2,24 @@
 // 写入只有两处：改名往末尾追加两行；分支写出一份新的 <新id>.jsonl（源记录始终只读）。
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import type { LocatedSession } from './types.js';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  type CachePoint, type CostParts, type ModelTokenTotals, type PeerOrigin, type PinKind, type PlanBrief, type PriceTable, type ReplyMap, type RequestUsage, type TranslationMap,
-  type SessionConfig, type SessionDetail, type SessionSummary, type SessionUsage, type SubagentCost, type TokenTotals, type TokenUsageSide,
+  type CachePoint, type CostParts, type ModelTokenTotals, type PriceTable, type ReplyMap, type RequestUsage, type TranslationMap,
+  type SessionDetail, type SubagentCost, type TokenTotals, type TokenUsageSide,
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
-import type { DelegateUsageRecord } from './delegate/record.js';
-import { cosyeeHome, projectsDir } from './paths.js';
-import { encodeCwdCandidates, isSafeId, isSessionUuid } from './engine/shared/pathIds.js';
-import type { DotState } from './state.js';
-import {
-  DetailScan, HistoryFilter, LineSplitter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
-} from './transcript.js';
-import { TitleStore } from './claude/titleStore.js';
-import { invalidTitle, titleSeedText } from './claude/autotitle.js';
-import { HttpError } from './workspaces.js';
+import { cosyeeHome, projectsDir } from '../paths.js';
+import { encodeCwdCandidates, isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
+import { DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
+import { LineSplitter, type Json, parseLine, splitLines } from '../engine/shared/jsonLines.js';
+import { TitleStore } from '../claude/titleStore.js';
+import { invalidTitle, titleSeedText } from '../claude/autotitle.js';
+import { HttpError } from '../workspaces.js';
 
 const WINDOW = 64 * 1024;
 const CONCURRENCY = 16;
-/** 分支链最多往上追几层（防环、防无意义的深链） */
-const FORK_CHAIN_MAX = 20;
 /** 会话详情缓存上限，超出淘汰最早写入的条目 */
 const DETAIL_CACHE_MAX = 200;
 /** 摘要扫描缓存落盘版本与上限 */
@@ -297,7 +293,7 @@ async function readRange(file: string, start: number, length: number, signal?: A
   }
 }
 
-async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R>): Promise<R[]> {
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (x: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
   const worker = async () => {
@@ -350,10 +346,7 @@ function forkTitle(src: string): string {
   return (FORK_PREFIX + base).slice(0, 200);
 }
 
-export interface LocatedSession {
-  file: string;
-  dir: string;
-}
+
 
 const LOCATE_CACHE_MAX = 300;
 const LOCATE_SCAN_TTL_MS = 5000;
@@ -440,50 +433,6 @@ async function locateInRoot(root: string, id: string): Promise<LocatedSession | 
   return task;
 }
 
-/** 置顶 / 软删除对列表的影响（由 Pins / Trash 提供；不设置则列表不过滤、都不置顶） */
-export interface SessionFlags {
-  engineOf?(id: string): SessionSummary['engine'];
-  engineUsage?(id: string): { version?: string; points: Iterable<CachePoint> } | undefined;
-  isDeleted(id: string): boolean;
-  /** 首条消息没发出去、已退回草稿的会话 */
-  isDraft?(id: string): boolean;
-  pinKind(id: string): PinKind | null;
-  /** 分支会话的来源会话 id（子代理记录留在来源会话下，要顺着它去找）；不是分支返回 null */
-  forkSrcOf?(id: string): string | null;
-  /** 委派（Antigravity）的执行过程记录；没有返回 null */
-  delegateEntries?(id: string, toolUseId: string): Promise<Json[] | null>;
-  /** 委派子代理的逐次用量记录（按会话 id 列出）；没有返回空数组 */
-  delegateUsages?(id: string): Promise<DelegateUsageRecord[]>;
-  /** 选中翻译产生的逐次用量（单会话 sidecar，已按 point.id 合并）；没有返回空数组 */
-  translateUsageOf?(id: string): CachePoint[];
-  /** 会话实际使用的账号 id（未启用多账号时返回 null / 不提供） */
-  accountOf?(id: string): string | null;
-  /** 会话绑定了账号但该账号已不存在（被移除或隐藏的 default）时为 true */
-  accountMissingOf?(id: string): boolean;
-  /** 会话正在进行中的单会话账号切换摘要（无则返回 null） */
-  accountSwitchingOf?(id: string): { to: string; since: number } | null;
-  /** 会话最近一次使用的配置（发送 / 切换时记下）；没有记录返回 null */
-  configOf?(id: string): SessionConfig | null;
-  /** 会话记下的回复关系（消息 id → 被回复的原文列表）；没有记录返回 {} */
-  repliesOf?(id: string): ReplyMap;
-  /** 会话保存的选中翻译译文（消息 id → 译文列表）；没有记录返回 {} */
-  translationsOf?(id: string): TranslationMap;
-  /** 会话的计划摘要 / 转新会话记录 / 计划来源 */
-  planOf?(id: string): { plan?: PlanBrief; planHandoffs?: { toolUseId: string; to: string }[]; planFrom?: { sessionId: string; toolUseId?: string }; origin?: SessionSummary['origin'] } | null;
-  /** 会话正在运行的常驻后台任务数（不卡住一轮）；0 不带 */
-  persistentOf?(id: string): number;
-  /** 跨机协同来源（别的机器委派过来的会话）；本机会话返回 undefined / null */
-  peerOf?(id: string): PeerOrigin | null | undefined;
-  /** 跨机经 session_send 新建会话的来源机器名；非跨机新建返回 undefined / null */
-  createdByOf?(id: string): string | null | undefined;
-  /** 协同库里是否有该会话收到的会话间消息（local_turn）；供新会话占位摘要与大文件快速识别 */
-  hasTalk?(id: string): boolean;
-  /** 跨机协同入站任务的各轮消息 uuid（用于历史记录标记 fromPeer）；无或未启用协同库时返回空数组 */
-  peerMsgIdsOf?(id: string): string[];
-  /** Skill 优化阶段隐藏会话标记：非空时该会话不在左侧列表展示，summarize 带 hidden:true + skillOpt */
-  hiddenOf?(id: string): NonNullable<SessionSummary['skillOpt']> | null | undefined;
-}
-
 interface PagedHistoryResult {
   dev: number;
   ino: number;
@@ -506,17 +455,24 @@ function sha1Hex(buf: Buffer): string {
   return createHash('sha1').update(buf).digest('hex');
 }
 
-export class Sessions {
+type Project<T> = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan) => T;
+
+export class Transcripts {
   readonly titles: TitleStore;
 
-  titleVisible(id: string) {
-    return !this.flags?.isDeleted(id) && !this.flags?.hiddenOf?.(id);
+  constructor(
+    private readonly scanCacheFile: string | null = null,
+    opts?: { pagedHistoryCacheMaxBytes?: number; titleFile?: string },
+  ) {
+    this.titles = new TitleStore(opts?.titleFile);
+    Transcripts.instances.add(new WeakRef(this));
+    this.pagedHistoryCacheMaxBytes = opts?.pagedHistoryCacheMaxBytes ?? PAGED_HISTORY_CACHE_MAX_BYTES;
   }
 
   // One streaming pass per legacy session. Never infer an absent title from
   // just the two summary windows, and never overwrite a concurrent rename.
-  async importTitle(id: string, cwd: string) {
-    if (!this.titleVisible(id) || this.titles.lookup(id, cwd) !== undefined) return;
+  async importTitle(id: string, cwd: string, visible: (id: string) => boolean) {
+    if (!visible(id) || this.titles.lookup(id, cwd) !== undefined) return;
     const loc = await this.locate(id, cwd);
     if (!loc) return;
     const stream = fs.createReadStream(loc.file, { encoding: 'utf8' });
@@ -546,26 +502,26 @@ export class Sessions {
       lines.close();
       stream.destroy();
     }
-    if (!this.titleVisible(id)) return;
+    if (!visible(id)) return;
     if (manual || generated || prompt) {
       this.titles.seed(id, cwd, prompt, manual ? 'manual' : generated ? 'generated' : 'pending', manual || generated);
     }
   }
 
-  private withTitle(scan: Scan, id: string, cwd: string): Scan {
-    const title = this.titles.lookup(id, cwd);
+  private withTitle(scan: Scan, id: string, cwd: string, titles?: ReadonlyMap<string, string>): Scan {
+    const title = titles ? titles.get(id) : this.titles.lookup(id, cwd);
     if (title === undefined) return scan;
     return { ...scan, userTitle: title || undefined, customTitle: title || undefined,
       agentName: undefined, aiTitle: undefined };
   }
 
-  // 引擎只有文件路径，不持有 Sessions；弱引用避免缓存实例被全局注册表保活。
-  private static readonly instances = new Set<WeakRef<Sessions>>();
+  // 引擎只有文件路径，不持有 Transcripts；弱引用避免缓存实例被全局注册表保活。
+  private static readonly instances = new Set<WeakRef<Transcripts>>();
 
-  static invalidateHistory(file: string): void {
-    for (const ref of Sessions.instances) {
+  invalidateHistory(file: string): void {
+    for (const ref of Transcripts.instances) {
       const sessions = ref.deref();
-      if (!sessions) Sessions.instances.delete(ref);
+      if (!sessions) Transcripts.instances.delete(ref);
       else {
         sessions.deletePagedHistoryCache(file);
         sessions.pagedHistoryInflight.delete(file);
@@ -590,17 +546,6 @@ export class Sessions {
   private pagedHistoryCacheBytes = 0;
   private pagedHistoryInflight = new Map<string, Promise<PagedHistoryResult>>();
   private readonly pagedHistoryCacheMaxBytes: number;
-
-  constructor(
-    private readonly dots: DotState,
-    private flags: SessionFlags | null = null,
-    private readonly scanCacheFile: string | null = null,
-    opts?: { pagedHistoryCacheMaxBytes?: number; titleFile?: string },
-  ) {
-    this.titles = new TitleStore(opts?.titleFile);
-    Sessions.instances.add(new WeakRef(this));
-    this.pagedHistoryCacheMaxBytes = opts?.pagedHistoryCacheMaxBytes ?? PAGED_HISTORY_CACHE_MAX_BYTES;
-  }
 
   private ensureScanCacheLoaded(): Promise<void> {
     if (!this.scanCacheFile) return Promise.resolve();
@@ -670,30 +615,6 @@ export class Sessions {
     });
     this.scanCacheWriting = run;
     return run;
-  }
-
-  /** server.ts 在 Pins / Trash 构造好之后接上 */
-  setFlags(flags: SessionFlags): void {
-    this.flags = flags;
-  }
-
-  /** 账号与进行中的单会话账号切换字段 */
-  private accountField(id: string): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
-    const a = this.flags?.accountOf?.(id);
-    const missing = this.flags?.accountMissingOf?.(id);
-    const switching = this.flags?.accountSwitchingOf?.(id);
-    return {
-      ...(a ? { account: a } : {}),
-      ...(missing ? { accountMissing: true } : {}),
-      ...(switching !== undefined ? { accountSwitching: switching } : {}),
-    };
-  }
-
-  /** 会话配置字段：有记录带 config；没有记录时带从会话记录推断的 lastModel */
-  private configField(id: string, scan?: Scan): { config?: SessionConfig; lastModel?: string } {
-    const c = this.flags?.configOf?.(id);
-    if (c) return { config: { ...c } };
-    return scan?.model ? { lastModel: scan.model } : {};
   }
 
   /** cwd 对应的 projects 子目录；不存在返回 null。 */
@@ -793,10 +714,11 @@ export class Sessions {
 
   // ───────────── 列表 ─────────────
 
-  async list(cwd: string): Promise<SessionSummary[]> {
+  async list<T extends { lastActiveAt: number }>(cwd: string, visible: (id: string) => boolean, project: Project<T>): Promise<T[]> {
     const expired = new Map<DirectoryWatch, string[]>();
+    const titles = this.titles.workspaceTitles(cwd);
     const rows = await Promise.all([projectsDir(), path.join(cosyeeHome(), 'engine-projects')]
-      .map(root => this.listRoot(cwd, root, expired)));
+      .map(root => this.listRoot(cwd, root, expired, visible, project, titles)));
     for (const [watch, files] of expired) {
       if (watch.lifetime.signal.aborted || this.rechecks.has(watch)) continue;
       this.rechecks.set(watch, files);
@@ -838,7 +760,7 @@ export class Sessions {
     }
   }
 
-  private async listRoot(cwd: string, root: string, expired: Map<DirectoryWatch, string[]>): Promise<SessionSummary[]> {
+  private async listRoot<T extends object>(cwd: string, root: string, expired: Map<DirectoryWatch, string[]>, visible: (id: string) => boolean, project: Project<T>, titles: ReadonlyMap<string, string>): Promise<T[]> {
     const dir = await this.projectDir(cwd, root);
     if (!dir) return [];
     const watch = dir.startsWith('\\\\') ? undefined : watchLocateDir(dir);
@@ -854,86 +776,17 @@ export class Sessions {
     const ids = names
       .filter((n) => n.endsWith('.jsonl'))
       .map((n) => n.slice(0, -'.jsonl'.length))
-      .filter((id) => isSafeId(id) && !released.has(id) && !this.flags?.isDeleted(id) && !this.flags?.hiddenOf?.(id));
+      .filter((id) => isSafeId(id) && !released.has(id) && visible(id));
 
     const now = performance.now();
     const prefix = path.join(dir, path.sep);
     const files: string[] = [];
-    const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, `${prefix}${id}.jsonl`, watch, now, files));
+    const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, `${prefix}${id}.jsonl`, project, watch, now, files, titles));
     if (watch && files.length) expired.set(watch, files);
-    return rows.filter((r): r is SessionSummary => r !== null);
+    return rows.filter((r): r is T => r !== null);
   }
 
-  /** 单个会话的摘要（置顶区用）；文件不存在 / 没有消息 / 已删除返回 null。 */
-  async get(id: string, cwd: string): Promise<SessionSummary | null> {
-    if (!isSafeId(id) || this.flags?.isDeleted(id)) return null;
-    const loc = await this.locate(id, cwd);
-    if (!loc) return null;
-    return this.summarize(id, cwd, loc.file);
-  }
-
-  /**
-   * 执行中、但记录文件还没写出第一条消息的会话（新会话刚发出第一条消息时）的占位摘要：
-   * 置顶区先显示「新会话」，等这一轮结束（sessions.changed）后再换成真正的标题。已删除返回 null。
-   */
-  placeholder(id: string, cwd: string): SessionSummary | null {
-    if (!isSafeId(id) || this.flags?.isDeleted(id)) return null;
-    return {
-      id,
-      cwd,
-      title: '',
-      lastActiveAt: Date.now(),
-      dot: this.dots.dot(id),
-      running: this.dots.isRunning(id),
-      ...(this.flags?.isDraft?.(id) ? { draft: true as const } : {}),
-      pinned: this.flags?.pinKind(id) ?? null,
-      ...this.accountField(id),
-      engine: this.flags?.engineOf?.(id),
-      ...this.configField(id),
-      ...this.planField(id),
-      ...this.persistentField(id),
-      ...this.peerField(id),
-      ...this.createdByField(id),
-      ...this.talkField(id),
-    };
-  }
-
-  private peerField(id: string): Pick<SessionSummary, 'peer'> {
-    const peer = this.flags?.peerOf?.(id);
-    return peer ? { peer } : {};
-  }
-
-  private createdByField(id: string): Pick<SessionSummary, 'createdBy'> {
-    const createdBy = this.flags?.createdByOf?.(id);
-    return createdBy ? { createdBy } : {};
-  }
-
-  private talkField(id: string, scan?: Scan): Pick<SessionSummary, 'talk'> {
-    return scan?.talk || this.flags?.hasTalk?.(id) ? { talk: true } : {};
-  }
-
-  private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom' | 'origin'> {
-    const info = this.flags?.planOf?.(id);
-    if (!info) return {};
-    return {
-      ...(info.plan ? { plan: info.plan } : {}),
-      ...(info.planHandoffs && info.planHandoffs.length > 0 ? { planHandoffs: info.planHandoffs } : {}),
-      ...(info.planFrom ? { planFrom: info.planFrom } : {}),
-      ...(info.origin ? { origin: info.origin } : {}),
-    };
-  }
-
-  private persistentField(id: string): Pick<SessionSummary, 'persistent'> {
-    const n = this.flags?.persistentOf?.(id) ?? 0;
-    return n > 0 ? { persistent: n } : {};
-  }
-
-  private hiddenField(id: string): Pick<SessionSummary, 'hidden' | 'skillOpt'> {
-    const opt = this.flags?.hiddenOf?.(id);
-    return opt ? { hidden: true, skillOpt: { ...opt } } : {};
-  }
-
-  private async summarize(id: string, cwd: string, file: string, watch?: DirectoryWatch, now = performance.now(), expired?: string[]): Promise<SessionSummary | null> {
+  async summarize<T>(id: string, cwd: string, file: string, project: Project<T>, watch?: DirectoryWatch, now = performance.now(), expired?: string[], titles?: ReadonlyMap<string, string>): Promise<T | null> {
     try {
       const hit = this.cache.get(file);
       const checked = hit && this.verified.get(hit.scan);
@@ -948,26 +801,9 @@ export class Sessions {
         const st = await fs.promises.stat(file);
         entry = await this.scanFile(file, st, watch, revision);
       }
-      const scan = this.withTitle(entry.scan, id, cwd);
+      const scan = this.withTitle(entry.scan, id, cwd, titles);
       if (!scan.hasMessages) return null;
-      return {
-        id,
-        cwd,
-        title: pickTitle(scan, id),
-        lastActiveAt: pickLastActive(scan.lastTs, entry.mtimeMs),
-        dot: this.dots.dot(id),
-        running: this.dots.isRunning(id),
-        pinned: this.flags?.pinKind(id) ?? null,
-        ...this.accountField(id),
-        engine: this.flags?.engineOf?.(id),
-        ...this.configField(id, scan),
-        ...this.planField(id),
-        ...this.persistentField(id),
-        ...this.peerField(id),
-        ...this.createdByField(id),
-        ...this.talkField(id, scan),
-        ...this.hiddenField(id),
-      };
+      return project(id, cwd, pickTitle(scan, id), pickLastActive(scan.lastTs, entry.mtimeMs), scan);
     } catch {
       return null;
     }
@@ -1383,26 +1219,22 @@ export class Sessions {
     } catch {
       throw new HttpError(404, '会话不存在');
     }
-    const withLive = (detail: SessionDetail): SessionDetail => {
-      const sw = this.flags?.accountSwitchingOf?.(id);
-      return sw !== undefined ? { ...detail, accountSwitching: sw } : detail;
-    };
     if (opts?.full) {
       const key = `${loc.file}\0${st.mtimeMs}\0${st.size}\0full`;
       const pending = this.detailInflight.get(key);
-      if (pending) return withLive(await pending);
+      if (pending) return await pending;
       const job = this.readDetail(loc.file, true).finally(() => {
         this.detailInflight.delete(key);
       });
       this.detailInflight.set(key, job);
-      return withLive(await job);
+      return await job;
     }
     const hit = this.detailCache.get(loc.file);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return withLive(hit.detail);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.detail;
 
     const key = `${loc.file}\0${st.mtimeMs}\0${st.size}`;
     const pending = this.detailInflight.get(key);
-    if (pending) return withLive(await pending);
+    if (pending) return await pending;
 
     const job = this.readDetail(loc.file)
       .then((detail) => {
@@ -1418,13 +1250,7 @@ export class Sessions {
         this.detailInflight.delete(key);
       });
     this.detailInflight.set(key, job);
-    return withLive(await job);
-  }
-
-  async history(id: string, cwd: string): Promise<Json[]> {
-    const loc = await this.locate(id, cwd);
-    if (!loc) throw new HttpError(404, '会话不存在');
-    return this.filterFile(loc.file);
+    return await job;
   }
 
   /**
@@ -1433,7 +1259,8 @@ export class Sessions {
    * 传 limit / before 时按活跃分支分页返回（before 为 1-based JSONL 行号游标）；不传则行为与旧版完全一致。
    * 先取版本再读文件：读的过程中文件又追加了，下次版本对不上会重新拉，不会漏。
    */
-  async historyVersioned(id: string, cwd: string, since?: string | null, opts?: HistoryPageOptions): Promise<HistoryVersionedResult> {
+  async historyVersioned(id: string, cwd: string, since: string | null | undefined, opts: HistoryPageOptions | undefined,
+    metadata: (unchanged: boolean) => Pick<HistoryVersionedResult, 'replies' | 'translations' | 'peerMsgIds'>): Promise<HistoryVersionedResult> {
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     let st: fs.Stats;
@@ -1443,13 +1270,11 @@ export class Sessions {
       throw new HttpError(404, '会话不存在');
     }
     const version = `${HISTORY_FORMAT}.${st.size}.${st.mtimeMs}`;
-    const replies = this.flags?.repliesOf?.(id) ?? {};
-    const translations = this.flags?.translationsOf?.(id) ?? {};
+    const unchanged = !!since && since === version && !opts?.locate && opts?.before === undefined;
+    const { replies, translations, ...peerField } = metadata(unchanged);
     const paged = opts !== undefined && (opts.locate !== undefined || opts.turns !== undefined || opts.limit !== undefined || opts.before !== undefined);
     // 仅在未指定 before（请求最新范围 / 全量）时 since 命中 unchanged 才成立
-    if (since && since === version && !opts?.locate && opts?.before === undefined) return { version, unchanged: true, replies, translations };
-    const peerMsgIds = this.flags?.peerMsgIdsOf?.(id);
-    const peerField = peerMsgIds && peerMsgIds.length > 0 ? { peerMsgIds } : {};
+    if (unchanged) return { version, unchanged: true, replies, translations };
     if (!paged) {
       return { version, entries: await this.filterFile(loc.file), replies, translations, ...peerField };
     }
@@ -1496,31 +1321,7 @@ export class Sessions {
     };
   }
 
-  /**
-   * 会话自身加上它的来源会话（分支链，最多 FORK_CHAIN_MAX 层）。
-   * 分支只复制主记录，分支点之前的子代理记录还在来源会话的目录下。
-   */
-  private forkChain(id: string): string[] {
-    const chain = [id];
-    for (let i = 0; i < FORK_CHAIN_MAX; i++) {
-      const src = this.flags?.forkSrcOf?.(chain[chain.length - 1]!);
-      if (!src || chain.includes(src)) break;
-      chain.push(src);
-    }
-    return chain;
-  }
-
-  async subagent(id: string, toolUseId: string, cwd: string): Promise<Json[]> {
-    if (!isSafeId(toolUseId)) throw new HttpError(400, 'toolUseId 不合法');
-    const loc = await this.locate(id, cwd);
-    if (!loc) throw new HttpError(404, '会话不存在');
-    // 分支会话与来源会话同属一个 projects 子目录，直接在 loc.dir 下按 id 取各自的 subagents
-    const chain = this.forkChain(id);
-    // 委派（Antigravity）不是 claude 的子代理，过程由 Cosyee 自己记录
-    for (const sid of chain) {
-      const own = await this.flags?.delegateEntries?.(sid, toolUseId);
-      if (own) return own;
-    }
+  async nativeSubagent(loc: LocatedSession, chain: string[], toolUseId: string): Promise<Json[]> {
     const subDirs = chain.map((sid) => path.join(loc.dir, sid, 'subagents'));
     let agentId: string | null = null;
 
@@ -1556,7 +1357,7 @@ export class Sessions {
   }
 
   /** 收集分支链上所有原生子代理文件（按 agentId 去重，当前会话优先） */
-  private async collectNativeSubagents(loc: LocatedSession, chain: string[]): Promise<{ subDir: string; agentId: string }[]> {
+  async collectNativeSubagents(loc: LocatedSession, chain: string[]): Promise<{ subDir: string; agentId: string }[]> {
     const targets: { subDir: string; agentId: string }[] = [];
     const seenAgents = new Set<string>();
     for (const sid of chain) {
@@ -1578,46 +1379,15 @@ export class Sessions {
     return targets;
   }
 
-  /** 收集分支链上所有委派子代理的逐次用量记录（按 toolUseId 去重，当前会话优先） */
-  private async collectDelegateUsages(chain: string[]): Promise<DelegateUsageRecord[]> {
-    if (!this.flags?.delegateUsages) return [];
-    const out: DelegateUsageRecord[] = [];
-    const seenTools = new Set<string>();
-    for (const sid of chain) {
-      const recs = await this.flags.delegateUsages(sid);
-      for (const rec of recs) {
-        if (seenTools.has(rec.toolUseId)) continue;
-        seenTools.add(rec.toolUseId);
-        out.push(rec);
-      }
-    }
-    return out;
-  }
-
-  /** 沿分支链收集选中翻译的用量点（同 point.id 当前会话优先；翻译的点 id 是后端消息 id，跨会话不重复，去重只是保险） */
-  private collectTranslateUsage(chain: string[]): CachePoint[] {
-    if (!this.flags?.translateUsageOf) return [];
-    const out: CachePoint[] = [];
-    const seen = new Set<string>();
-    for (const sid of chain) {
-      for (const p of this.flags.translateUsageOf(sid)) {
-        if (seen.has(p.id)) continue;
-        seen.add(p.id);
-        out.push(p);
-      }
-    }
-    return out;
-  }
-
   /** 主会话完整 token 用量：按 mtimeMs + size 缓存，并发请求合并成一次流式读取 */
-  private async mainUsage(file: string, id: string): Promise<TokenUsageSide> {
+  async mainUsage(file: string, readEngine: () => { version?: string; points: Iterable<CachePoint> } | undefined): Promise<TokenUsageSide> {
     let st: fs.Stats;
     try {
       st = await fs.promises.stat(file);
     } catch {
       throw new HttpError(404, '会话不存在');
     }
-    const engine = this.flags?.engineUsage?.(id);
+    const engine = readEngine();
     const version = engine?.version;
     const hit = this.mainUsageCache.get(file);
     if (hit && hit.version === version && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.side;
@@ -1645,91 +1415,7 @@ export class Sessions {
     return job;
   }
 
-  /** 会话完整 token 用量统计：主会话扫完整 jsonl（跳过 isSidechain），子代理复用原生 + 委派记录 */
-  async usage(id: string, cwd: string): Promise<SessionUsage> {
-    const loc = await this.locate(id, cwd);
-    if (!loc) throw new HttpError(404, '会话不存在');
-    const chain = this.forkChain(id);
-
-    const [main, nativeTargets, delegateRecs] = await Promise.all([
-      this.mainUsage(loc.file, id),
-      this.collectNativeSubagents(loc, chain),
-      this.collectDelegateUsages(chain),
-    ]);
-    const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId }) =>
-      readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`)).catch(() => [] as CachePoint[]),
-    );
-    const subPoints: CachePoint[] = [];
-    for (const pts of nativePointLists) subPoints.push(...pts);
-    for (const rec of delegateRecs) subPoints.push(...rec.points);
-    subPoints.push(...this.collectTranslateUsage(chain));
-
-    return {
-      main,
-      subs: aggregatePoints(subPoints),
-      at: Date.now(),
-    };
-  }
-
-  /** 每个子代理的花费：原生 agent-<id>.jsonl + 委派记录 cosyee_usage，均按 forkChain 查找并按价格表计价 */
-  async subagentCosts(id: string, cwd: string, table: PriceTable): Promise<SubagentCost[]> {
-    const loc = await this.locate(id, cwd);
-    if (!loc) throw new HttpError(404, '会话不存在');
-    const chain = this.forkChain(id);
-
-    // 1) 原生子代理（subagents/agent-<id>.jsonl），沿分支链去重（当前会话优先）
-    const nativeTargets = await this.collectNativeSubagents(loc, chain);
-    const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId }) => {
-      let meta: Json = {};
-      try {
-        meta = JSON.parse(await fs.promises.readFile(path.join(subDir, `agent-${agentId}.meta.json`), 'utf8')) as Json;
-      } catch { /* 没有 meta（老会话）或坏文件 */ }
-      return this.costOfAgent(path.join(subDir, `agent-${agentId}.jsonl`), agentId, meta, table);
-    });
-
-    // 2) 委派子代理（~/.cosyee/delegates/<sid>/<toolUseId>.jsonl 里的 cosyee_usage），沿分支链去重
-    const delegateRecs = await this.collectDelegateUsages(chain);
-    const delegateCosts: SubagentCost[] = delegateRecs.map((rec) => {
-      const { cost, uncached, unpriced, models, credits, creditPoints } = this.pricePoints(rec.points, table);
-      return {
-        agentId: rec.agentId,
-        toolUseId: rec.toolUseId,
-        ...(rec.agentType ? { agentType: rec.agentType } : {}),
-        ...(rec.source ? { source: rec.source } : {}),
-        requests: rec.points.length - creditPoints,
-        cost,
-        uncached,
-        unpriced,
-        models,
-        ...(credits > 0 ? { credits } : {}),
-        points: rec.points,
-      };
-    });
-
-    // 3) 选中翻译：整个会话（含分支链）合成一条，source = translate
-    const translatePoints = this.collectTranslateUsage(chain);
-    const translateCosts: SubagentCost[] = [];
-    if (translatePoints.length > 0) {
-      const { cost, uncached, unpriced, models, credits, creditPoints } = this.pricePoints(translatePoints, table);
-      translateCosts.push({
-        agentId: 'translate',
-        toolUseId: null,
-        agentType: '翻译',
-        source: 'translate',
-        requests: translatePoints.length - creditPoints,
-        cost,
-        uncached,
-        unpriced,
-        models,
-        ...(credits > 0 ? { credits } : {}),
-        points: translatePoints,
-      });
-    }
-
-    return [...nativeCosts, ...delegateCosts, ...translateCosts];
-  }
-
-  private pricePoints(points: readonly CachePoint[], table: PriceTable): {
+  pricePoints(points: readonly CachePoint[], table: PriceTable): {
     cost: CostParts;
     uncached: number;
     unpriced: number;
@@ -1772,7 +1458,7 @@ export class Sessions {
     return { cost, uncached, unpriced, models: [...models].sort(), credits: Math.round(credits * 1e4) / 1e4, creditPoints };
   }
 
-  private async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable): Promise<SubagentCost> {
+  async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable): Promise<SubagentCost> {
     const points = await readJsonlPoints(file);
     const { cost, uncached, unpriced, models } = this.pricePoints(points, table);
     return {

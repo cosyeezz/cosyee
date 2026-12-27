@@ -1,3 +1,4 @@
+import { testSessions } from './session/sessionFixture.js';
 import { testSessionStore } from './engine/testing/testDual.js';
 import { seedLegacyQueue } from './engine/testing/legacyQueue.js';
 import { randomUUID } from 'node:crypto';
@@ -7,7 +8,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QueueItem, ServerMsg, SessionConfig } from '@cosyee/shared';
 import { type Client, Manager } from './claude/manager.js';
-import { Sessions } from './sessions.js';
+import { testSessionPorts } from './session/sessionFixture.js';
 import { SessionStore } from './session/store.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
@@ -53,7 +54,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: host.dual,
       dots,
-      sessions: new Sessions(dots),
+      ...testSessionPorts(dots),
     });
     managers.push(manager);
 
@@ -133,7 +134,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const m2 = new Manager({
       dual: host.dual,
       dots: dots2,
-      sessions: { findCwd: async () => cwd } as any,
+      sessions: Object.assign(testSessions(dots2), { findCwd: async () => cwd }),
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
@@ -212,7 +213,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const m2 = new Manager({
       dual: host.dual,
       dots: dots2,
-      sessions: { findCwd: async (id: string) => (id === SID2 ? cwd : null) } as any,
+      sessions: Object.assign(testSessions(dots2), { findCwd: async (id: string) => (id === SID2 ? cwd : null) }),
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'session-engines.json') }),
       retryPollMs: 0,
     });
@@ -256,7 +257,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: fakeMainHost().dual,
       dots,
-      sessions: new Sessions(dots),
+      ...testSessionPorts(dots),
       retryPollMs: 0,
     });
     managers.push(manager);
@@ -284,7 +285,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     const manager = new Manager({
       dual: host.dual,
       dots,
-      sessions: new Sessions(dots),
+      ...testSessionPorts(dots),
       sessionStore,
       retryPollMs: 0,
     });
