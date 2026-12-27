@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { CompressionProgress, EngineCompaction, EngineErrorCode } from '@cosyee/shared';
+import type { CompressionProgress, EngineCompaction, EngineErrorCode, MainEngineId } from '@cosyee/shared';
 
 /** 未完成的一次压缩。每会话最多一条，先落盘再动作，重启后据此接着做。 */
 export interface CompactionRecord {
@@ -18,12 +18,19 @@ export interface CompactionRecord {
   callAt?: number;
   /** 轮换原生会话的引擎用它区分本次摘要与上次尚未消费的摘要。 */
   previousNativeId?: string;
+  /** 发命令时的引用，仅供核对，带回内容始终读现状。 */
+  snapshot?: {
+    engine: MainEngineId; accountId: string; model?: string; effort?: string; nativeId?: string;
+    queueMessageIds: string[]; backgroundTaskIds: string[]; delegateConversationIds: string[];
+    unreadResultIds: string[]; notesPath?: string;
+  };
   before?: number;
   after?: number;
 }
 
 export interface CompactionIO {
   read(): CompactionRecord | undefined;
+  snapshot(): NonNullable<CompactionRecord['snapshot']>;
   write(record: CompactionRecord | null): void;
   running(): boolean;
   steerable(): boolean;
@@ -340,7 +347,7 @@ export class Compaction {
     const attempt = this.record!.attempt + 1;
     this.settling = 0;
     this.failure = undefined;
-    this.save({ stage: 'compact', attempt, callAt: this.io.now(),
+    this.save({ stage: 'compact', attempt, snapshot: this.io.snapshot(), callAt: this.io.now(),
       ...(this.io.rotation && { previousNativeId: this.io.rotation.current() }) });
     this.report();
     const { id, focus, userFocus } = this.record!;

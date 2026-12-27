@@ -11,6 +11,7 @@ function setup(saved?: CompactionRecord) {
   const box = { saved, running: false, steerable: false, suspended: false, allowed: true, completed: false, more: false };
   const progress: CompressionProgress[] = [];
   const io = {
+    snapshot: () => ({ engine: 'pi', accountId: 'a', queueMessageIds: [], backgroundTaskIds: [], delegateConversationIds: [], unreadResultIds: [] }),
     read: () => box.saved, write: (r: CompactionRecord | null) => { box.saved = r ?? undefined; },
     running: () => box.running, steerable: () => box.steerable, suspended: () => box.suspended, allowed: () => box.allowed,
     holdQueued: vi.fn(), unhold: vi.fn(),

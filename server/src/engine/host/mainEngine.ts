@@ -399,6 +399,19 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const compaction = new Compaction({
     now: Date.now,
     read: () => (session instanceof Session ? session.compactionRecord as CompactionRecord | undefined : temporary),
+    snapshot() {
+      const current = session instanceof Session ? session.record : undefined;
+      return {
+        engine, accountId, model: state.settings.model ?? current?.model ?? config.model,
+        effort: state.settings.effort ?? current?.effort ?? config.effort,
+        nativeId: current?.native?.id ?? options.nativeId(sessionId),
+        queueMessageIds: queue().map(item => item.id), backgroundTaskIds: active().map(task => task.taskId),
+        delegateConversationIds: (init.delegateJobs?.list() ?? [])
+          .filter(job => job.state === 'running' || job.state === 'resuming').map(job => job.conversationId),
+        unreadResultIds: init.delegateJobs?.unreadResultIds(sessionId) ?? [],
+        notesPath: init.decisionStore?.notes.filePath(sessionId),
+      };
+    },
     write(record) {
       if (session instanceof Session) session.saveCompaction(record);
       else temporary = record ?? undefined;

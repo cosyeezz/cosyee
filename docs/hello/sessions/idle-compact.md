@@ -37,6 +37,7 @@ paths:
   - 压缩后 `mainEngine.ts` 的 `contextText` 汇总引擎后台任务和运行中、恢复中的委派。七种引擎都只列本会话未读结果编号，同行正文或队列已有的编号不再列出，不改变已读状态。
   - 压缩状态进入 `compact` 后由宿主看门狗（`engine/runtime/compactionWatchdog.ts`）保护 5 分钟；超时只中断当前回合，保留流水线到统一收尾，暂存消息按失败路径继续投递，避免永久停在「压缩中」。
   - 手动 `/compact [focus]` 由 `session/coordinator/compaction.ts` 的 `Compaction` 持久记录推进（`manual`，`waiting → check → compact → inject`）。运行中可插话就插入整理提示，否则等待轮末。流程中再发手动压缩只追加用户重点；整理期间引擎已压缩则直接进入带回阶段。
+  - 每次发原生压缩命令前，同一次 `compactions.data` 阶段写入保存 `snapshot`（引擎、账号编号、模型、强度、原生编号、队列/后台/委派/未读编号、纪要路径）。旧记录可以没有快照；重启和注入不从中恢复已读结果或结束任务。
   - 额度压缩（见 [额度压缩](../accounts/quota.md)）经 `startQuotaCompact` 跳过清单轮，由 `quotaCompacts` 单独收尾，不走普通压缩的自动续接和队列投递。
   - `cleanCompactFocus` 在 `decisions.ts` 折叠空白。压缩后仅用 `renderNotes` 给非空纪要原文加上【纪要】标题，不追加旧归档路径；旧归档只读，见 [plan/intent-and-decisions](../plan/intent-and-decisions.md)。
 - **压缩后带回**：`compactContext(after)` 从 `notes.md` 取原文。Claude 自主压缩走 `SessionStart(compact)` 钩子；宿主流程进行中或待注入时该钩子的压缩上下文返回空，由暂扣消息、自动续接或下一条普通消息携带。重复投递只释放本次新占的载体标记。配置变更重建不补发。
