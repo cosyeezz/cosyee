@@ -2,22 +2,27 @@ import type { Coordinator } from '../types.js';
 import { Drains, type DrainPorts } from './drain.js';
 import { sessionPhase, type PhaseFacts } from './phase.js';
 
+import { Retry, type RetryPorts } from './retry.js';
 import { Startup } from './startup.js';
 import type { RecoveryPorts } from './recovery.js';
 
 interface Ports extends DrainPorts {
   recovery: RecoveryPorts;
+  retry: RetryPorts;
   facts(id: string): PhaseFacts;
 }
 
 class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | 'dispose'> {
   readonly recovery: Startup;
+  readonly retry: Retry;
   constructor(private readonly source: Ports) {
     super(source, id => this.recovery.deferCompaction(id));
     this.recovery = new Startup(source.recovery, this, source);
+    this.retry = new Retry(source.recovery, source.retry, this, source, this.recovery);
   }
 
   override dispose() {
+    this.retry.dispose();
     this.recovery.dispose();
     return super.dispose();
   }

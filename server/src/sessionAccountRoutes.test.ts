@@ -592,7 +592,7 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
     vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
     vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockResolvedValue(undefined);
     const retrySpy = vi
-      .spyOn(manager as unknown as { executeRetry: (...a: unknown[]) => Promise<{ ok: boolean }> }, 'executeRetry')
+      .spyOn(manager.coordinator.retry, 'execute')
       .mockResolvedValue({ ok: true });
     const recv: ServerMsg[] = [];
     manager.addClient({ send: (m) => recv.push(m) });

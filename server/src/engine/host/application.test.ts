@@ -633,14 +633,14 @@ it('coalesces overlapping V2 retry polls and skips cancelled work across an I/O 
       kind: 'transient', reason: 'test', cwd: dir, attempts: 0, state: 'waiting', at: now - 2000, retryAt: now - 1000,
     });
     const attempted: string[] = [];
-    manager['executeRetry'] = async sid => { attempted.push(sid); return { ok: true }; };
-    const first = manager.pollRetries();
-    const second = manager.pollRetries();
+    manager.coordinator.retry.execute = async sid => { attempted.push(sid); return { ok: true }; };
+    const first = manager.coordinator.retry.poll();
+    const second = manager.coordinator.retry.poll();
     expect(attempted).toEqual([]);
     stops.clear(id);
     await Promise.all([first, second]);
     expect(attempted).toEqual([other]);
-    const third = manager.pollRetries();
+    const third = manager.coordinator.retry.poll();
     await manager.shutdown();
     await third;
     expect(attempted).toEqual([other]);

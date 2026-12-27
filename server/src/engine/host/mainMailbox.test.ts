@@ -786,7 +786,7 @@ it.each([true, false])('额度压缩切回成功=%s：临时实例结束压缩�
     if (!ok) throw new Error('模拟切回失败');
     await restore(SID, h.stop!.quotaCompact!, true);
   });
-  const task = manager['executeQuotaCompact'](SID, stop, { account: 'b', model: 'sonnet' });
+  const task = manager['executeQuotaCompact'](SID, h.stop!, { account: 'b', model: 'sonnet' });
   await until(() => f.received().includes('/compact') || back.mock.calls.length, '临时账号没有开始压缩');
   f.release();
   const result = await task;
@@ -898,7 +898,7 @@ it.each([
     await prompt(turn);
   });
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
-  expect(await manager['executeRetry'](SID, h.stop!)).toMatchObject({ ok: false, error: '写出后回执丢失' });
+  expect(await manager.coordinator.retry.execute(SID, h.stop!)).toMatchObject({ ok: false, error: '写出后回执丢失' });
   let target = h;
   if (restart) {
     await h.close();
@@ -944,7 +944,7 @@ it.each(['正常', '同值重写停止记录', '账号', '目录', '实例', '�
     },
   }));
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
-  const result = await manager['executeRetry'](SID, h.stop!);
+  const result = await manager.coordinator.retry.execute(SID, h.stop!);
   if (change === '实例') manager['runners'].set(SID, runner);
   expect(result.ok).toBe(!rewrite);
   expect(accept).not.toHaveBeenCalled();

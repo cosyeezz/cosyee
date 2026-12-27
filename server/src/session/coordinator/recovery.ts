@@ -205,9 +205,9 @@ export class Recovery {
     const { stops, dots } = this.p;
     if (this.closed) return;
     if (stops && !stops.get(id)) {
-      const written = stops.writeSnapshot(id, { kind: 'interrupted', attempts: 0, state: 'stopped', at: this.p.now(),
+      const written = stops.replaceIfCurrent(id, null, { kind: 'interrupted', attempts: 0, state: 'stopped', at: this.p.now(),
         reason: reason === 'restart' ? '服务重启，这一轮没有执行完' : '切换执行账号后没能自动继续' });
-      if (!stops.isCurrent(id, written) || this.closed) return;
+      if (!written || this.closed) return;
     }
     dots.markUnread(id);
   }

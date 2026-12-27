@@ -1,3 +1,4 @@
+import { classifyEngineStop } from '../../session/coordinator/retryPolicy.js';
 import { randomUUID } from 'node:crypto';
 import {
   applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, type CompressionProgress, type ConfigureResult,
@@ -308,10 +309,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     change(status, `${action}：${reason}`);
   }
   function stop(error: EngineError) {
-    const limited = error.code === 'QUOTA_EXCEEDED' || error.code === 'RATE_LIMITED';
-    hooks.onStopped?.({ kind: limited ? 'rate_limit' : error.code === 'CANCELLED' ? 'interrupted'
-      : error.retryable && error.code !== 'TRANSPORT_LOST' ? 'transient' : 'fatal',
-      reason: `[${error.code}] ${error.message}`, resetsAt: error.retryAt && Math.ceil(error.retryAt / 1000) });
+    hooks.onStopped?.(classifyEngineStop(error));
   }
   /** 模型现在受到的限制。启动时就停用的工具要重建会话才能用，重建前仍算停用 */
   function limits(): Announced | undefined {

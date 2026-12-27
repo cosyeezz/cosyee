@@ -11,6 +11,7 @@ import { Manager, type ManagerOptions } from './manager.js';
 import { executeAgent, type AgentDeps } from '../scheduler/executors/agent.js';
 import type { DelegateBackend } from '../delegate/backend.js';
 import { SessionStore } from '../session/store.js';
+import { StopStore } from '../stops.js';
 import { StateStore } from '../workspaces.js';
 import { delegateQuota } from '../delegate/quota.js';
 import { setClaudeRateLimitListener } from '../ledger/collect/claudeSnapshots.js';
@@ -104,7 +105,7 @@ function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOp
     sessionStore,
     dots: {
       stateDir: dir, takeInflight: () => [], allInflight: () => ({}),
-      getInflight: () => null, setBackground: vi.fn(), markInflight: vi.fn(), clearInflight: vi.fn(),
+      getInflight: () => null, setBackground: vi.fn(), markInflight: vi.fn(), clearInflight: vi.fn(), setStop: vi.fn(),
       setRunning: vi.fn(), setWaiting: vi.fn(), isRunning: () => false, turnFinished: vi.fn(),
     } as unknown as ManagerOptions['dots'],
     sessions: { findCwd: async () => dir, locate: async () => ({}), locateSync: () => ({}) } as unknown as ManagerOptions['sessions'],
@@ -817,15 +818,18 @@ it.each(nativeFamilies)('同名 %s 进程不阻止首个 Claude 进程准备账�
   }
 });
 
-it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s后只保留迟到的历史快照和正常停机处理', mode => {
+it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s后只保留迟到的历史快照和正常停机处理', async mode => {
   let throws = false;
   const claudeGeneration = vi.fn((id: string) => {
     if (throws) throw new Error('unavailable');
     const row = db.get(key(id));
     return row && !row.disabled && row.removedAt === null ? row.generation : undefined;
   });
-  const stops = { get: vi.fn(), set: vi.fn(), clear: vi.fn(), onChange: () => vi.fn(), list: () => [] };
-  fixture('claude', { claudeGeneration, claudePath: 'mock-claude', stops: stops as unknown as ManagerOptions['stops'] });
+  const state = new StateStore(path.join(dir, 'quota', 'state.json'), { groupsFile: null });
+  await state.load();
+  const stops = new StopStore(state);
+  const writes = vi.spyOn(stops, 'writeSnapshot');
+  fixture('claude', { claudeGeneration, claudePath: 'mock-claude', stops });
   vi.spyOn(manager['accounts']!, 'resolve').mockReturnValue({ id: 'original', dir: null });
   const start = () => {
     manager['runners'].set('session', manager['createRunner']('session', dir, false, { model: 'sonnet', effort: 'medium' }, true));
@@ -861,7 +865,7 @@ it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s�
     expect(snapshot).toHaveBeenCalledTimes(2);
     expect(failure).toHaveBeenCalledTimes(2);
     expect(success).toHaveBeenCalledTimes(1);
-    expect(stops.set).toHaveBeenCalledTimes(replacement ? 2 : 3);
+    expect(writes).toHaveBeenCalledTimes(replacement ? 2 : 3);
     if (replacement) {
       replacement.onTurnOk!();
       expect(success).toHaveBeenCalledTimes(1);
@@ -875,6 +879,7 @@ it.each(['重登', '停用', '移除', '替换', '读取异常'])('主会话%s�
     manager['runners'].clear();
     setClaudeRateLimitListener(null);
     setLedgerSink(null);
+    try { await stops.idle(); } finally { state.closeAccounts(); }
   }
 });
 

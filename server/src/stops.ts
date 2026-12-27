@@ -233,9 +233,27 @@ export class StopStore {
     return copy;
   }
 
-  isCurrent(sessionId: string, snapshot: StopInfo): boolean {
+  isCurrent(sessionId: string, snapshot: StopInfo | null): boolean {
     const current = this.store.state.stops[sessionId];
-    return !!current && this.originals.get(snapshot) === current;
+    return snapshot === null ? !current : !!current && this.originals.get(snapshot) === current;
+  }
+
+  /** 快照本身作为不透明操作号，不暴露存储中的可变对象。 */
+  operation(sessionId: string, held: StopInfo): StopInfo | null {
+    return this.isCurrent(sessionId, held) ? held : null;
+  }
+
+  /** 监听器可能同步改期。只有写后仍属于调用方，才允许继续收尾或通知。 */
+  replaceIfCurrent(sessionId: string, held: StopInfo | null, next: StopInfo): StopInfo | undefined;
+  replaceIfCurrent(sessionId: string, held: StopInfo | null, next: null): boolean;
+  replaceIfCurrent(sessionId: string, held: StopInfo | null, next: StopInfo | null) {
+    if (!this.isCurrent(sessionId, held)) return next ? undefined : false;
+    if (!next) {
+      this.clear(sessionId);
+      return this.isCurrent(sessionId, null);
+    }
+    const written = this.writeSnapshot(sessionId, next);
+    return this.isCurrent(sessionId, written) ? written : undefined;
   }
 
   get(sessionId: string): StopInfo | null {
@@ -262,6 +280,15 @@ export class StopStore {
     this.store.save();
     this.notify(sessionId, null);
     return true;
+  }
+
+  /** 轮询多数时候没有到期项，仅为候选记录制作带身份的副本。 */
+  matching(matches: (info: Readonly<StopInfo>) => boolean): StopEntry[] {
+    const entries: StopEntry[] = [];
+    for (const [sessionId, info] of Object.entries(this.store.state.stops)) {
+      if (matches(info)) entries.push({ sessionId, info: this.snapshot(info) });
+    }
+    return entries;
   }
 
   list(): StopEntry[] {

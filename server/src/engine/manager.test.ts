@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { EngineContextUsage, ModelEffortMeta, SessionConfig, StopInfo } from '@cosyee/shared';
-import { Manager, retryPromptText } from '../claude/manager.js';
+import { retryPromptText } from '../session/coordinator/retry.js';
+import { Manager } from '../claude/manager.js';
 import { StopStore } from '../stops.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
@@ -581,7 +582,7 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复�
   stops.set(id, stop);
   loggedIn.mockReturnValueOnce(false);
   expect(m.setStopOnReset(id, 'compact', target)).toMatchObject({ ok: false, error: expect.stringContaining('未登录') });
-  expect(await m['executeQuotaCompact'](id, stop, target)).toEqual({ ok: true });
+  expect(await m['executeQuotaCompact'](id, stops.get(id)!, target)).toEqual({ ok: true });
   expect(events).toEqual([
     'load b initial', 'b provider/compact 压缩', 'stop b', 'load a compacted', 'a original ' + retryPromptText('rate_limit'),
   ]);
@@ -656,7 +657,7 @@ it.each(['迁移失败', '拒绝切换模型'])('Agy 额度压缩%s 不转为交
   const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', reason: 'limit', at: 1, attempts: 0, cwd: root };
   stops.set(id, stop);
   const error = mode === '迁移失败' ? '复制 Agy 会话记录所需的文件或目录不存在' : 'Agy 未能切换到所选模型';
-  expect(await m['executeQuotaCompact'](id, stop, { account: 'b', model: 'compact' })).toEqual({ ok: false, error });
+  expect(await m['executeQuotaCompact'](id, stops.get(id)!, { account: 'b', model: 'compact' })).toEqual({ ok: false, error });
   expect(events).toHaveBeenLastCalledWith({ sessionId: id, state: 'failed', from: 'a', to: 'b', error });
   expect(handoff).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();

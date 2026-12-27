@@ -1,4 +1,4 @@
-- 头像/状态点/立绘/沙漏 → status-dots.md
+- 头像/状态点/立绘/沙漏、停止记录归属与到点重试 → status-dots.md
 - 加载/心跳/交接等待与重连/Mermaid → stream-load.md
 - 分页 → history-paging.md
 - 活动/纪要面板、按编号读取详情 → activity.md

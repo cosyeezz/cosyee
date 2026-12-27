@@ -56,6 +56,8 @@ export class Startup extends Recovery {
       if (this.startup === task) {
         this.startup = undefined;
         this.recoveryStarted = false;
+        for (const timer of this.pendingResume.values()) clearTimeout(timer);
+        this.pendingResume.clear();
       }
       console.error('[manager] 信箱启动失败', error);
     });
@@ -173,7 +175,6 @@ export class Startup extends Recovery {
     this.drains.pendingFlows.clear();
     this.p.quota();
     this.host.wake();
-    if (this.p.stops) this.p.poll();
     let index = this.recoverInterrupted();
     for (const id of this.answeredPrompts.keys()) this.releaseRecovery(id);
     for (const id of this.externalRecovery) this.releaseRecovery(id);
@@ -186,6 +187,7 @@ export class Startup extends Recovery {
       if (route === 'staggered') index = this.deferResume(id, index, () => { mailbox.allowSession(id, route); });
     }
     this.reconcileGhostSessions();
+    if (this.p.stops) this.p.poll();
     this.startupRoutes.clear();
     this.startupPermits.clear();
   }

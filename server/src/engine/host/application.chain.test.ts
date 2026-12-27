@@ -705,7 +705,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     next.recover();
     const client = attachClient(next, SID_HOST);
     await client.subscribe();
-    await next.manager.pollRetries();
+    await next.manager.coordinator.retry.poll();
     await until(() => !next.manager.coordinator.recovery.hasPendingResume(SID_HOST));
     // 发一条新消息并等其完整送达，确保任何异步恢复任务都已落地，再断言全程没有收到续跑提示
     next.send('停后新消息', M(2));
@@ -741,7 +741,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await next.close();
 
     expect(next.manager.coordinator.recovery['pendingResume'].size).toBe(0);
-    expect(next.manager['retryPollRegistered']).toBe(false);
+    expect(next.manager.coordinator.retry['registered']).toBe(false);
     expect(next.manager['unsubStops']).toBeNull();
     expect(next.manager['turnEndListeners'].size).toBe(0);
     expect(next.manager['runners'].size).toBe(0);
@@ -774,7 +774,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     await next.manager.shutdown();
 
     expect(next.manager.coordinator.recovery['pendingResume'].size).toBe(0);
-    expect(next.manager['retryPollRegistered']).toBe(false);
+    expect(next.manager.coordinator.retry['registered']).toBe(false);
     expect(next.manager['unsubStops']).toBeNull();
     expect(next.manager['turnEndListeners'].size).toBe(0);
     expect(next.manager['runners'].size).toBe(0);

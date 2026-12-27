@@ -225,7 +225,7 @@ it.each(['关停', '取消'])('额度压缩等待换号时%s，原账号和等�
     else m.interruptSession(SID);
     return result;
   });
-  const result = await m['executeQuotaCompact'](SID, stop, { account: 'accb', model: 'sonnet' });
+  const result = await m['executeQuotaCompact'](SID, h.stop!, { account: 'accb', model: 'sonnet' });
   expect(waiting).toHaveBeenCalledOnce();
   await closing;
   expect(result.ok).toBe(false);

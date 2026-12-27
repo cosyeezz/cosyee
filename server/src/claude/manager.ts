@@ -74,9 +74,8 @@ import { VaultCardStore } from '../vault/cards.js';
 import { abortSessionSecretWaiters } from '../vault/mcp.js';
 import type { VaultService } from '../vault/index.js';
 import { BrowserCardStore } from '../browser/cards.js';
-import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, ModelEffortMeta, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, StopKind, VideoJobView, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, ModelEffortMeta, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, type ApiConfig } from '../accounts/api-config.js';
-import { scheduler } from '../scheduler/index.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
 import { ClaudeSessionCollector } from '../ledger/collect/claudeSession.js';
@@ -105,7 +104,7 @@ import { type MentionedSkill, appendSkills } from '../skillMention.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
 import { EventNameIndex, stripAdded, stripEventImages } from '../transcript.js';
 import type { DotState, InflightPhase } from '../state.js';
-import { isCompactTarget, MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, type StopStore, transientRetryDelay } from '../stops.js';
+import { isCompactTarget, type StopStore } from '../stops.js';
 import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosyee/shared';
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
@@ -143,6 +142,7 @@ import { composeMainPrompt } from '../systemPrompt/runtime.js';
 import type { CavemanLevel } from '../toolkit/caveman.js';
 
 interface QuotaCompactRuntime {
+  held?: StopInfo;
   snapshot: QuotaCompactSnapshot;
   restored?: boolean;
   cancelled?: string;
@@ -380,6 +380,7 @@ interface HandoffIntent {
 type HandoffMail = 'pending' | 'done' | { error: string } | undefined;
 
 interface ActiveHandoff {
+  stop?: StopInfo | null;
   info: HandoffProgress;
   jobs: DelegateJobs;
   cwd: string;
@@ -538,24 +539,8 @@ const TITLE_MAX_INPUT = 500;
 const CONTEXT_LIVE_MS = 3000;
 /** delegate.send 的消息长度上限 */
 const DELEGATE_SEND_MAX = 100_000;
-/** 自动重试轮询默认间隔（毫秒） */
-const DEFAULT_RETRY_POLL_MS = 60_000;
 /** 临时账号不能因引擎缺失结束事件而一直占用会话。 */
 const QUOTA_COMPACT_TIMEOUT_MS = 10 * 60_000;
-
-/** 根据错误类型构造重试消息文案 */
-export function retryPromptText(kind: StopKind): string {
-  switch (kind) {
-    case 'rate_limit':
-      return '【自动重试】上一次请求因额度用尽中断，现已恢复。请从中断处继续，不要重复已完成的步骤。';
-    case 'transient':
-      return '【自动重试】上一次请求因网络或服务异常中断。请从中断处继续，不要重复已完成的步骤。';
-    case 'fatal':
-      return '【重试】上一次请求出错中断，请从中断处继续，不要重复已完成的步骤。';
-    case 'interrupted':
-      return '【重试】上一次请求因服务重启中断，请从中断处继续，不要重复已完成的步骤。';
-  }
-}
 
 /** 重启后批准待确认计划时发送给主会话的用户消息文案（不含产品品牌名） */
 export const STALE_PLAN_APPROVE_TEXT = '计划已批准，按计划执行。';
@@ -754,7 +739,6 @@ export class Manager {
   private readonly store?: StateStore;
   private readonly pins?: Pins;
   private readonly stops?: StopStore;
-  private readonly retryPollMs: number;
   private readonly now: () => number;
   private readonly timings?: Partial<RunnerTimings>;
   private readonly claudePath?: string;
@@ -835,12 +819,10 @@ export class Manager {
   private readonly delivering = new Set<string>();
   /** 正在执行重试发送的会话 id，避免轮询与手动重试并发重复触发 */
   private retrying = new Set<string>();
-  private retryPoll?: Promise<void>;
   private shutdownEpoch = 0;
   private readonly foreground = new ApplicationPriority();
   /** 本会话的 rate_limit 已写进 delegateQuota（下一轮成功时解除） */
   private quotaNoted = new Set<string>();
-  private retryPollRegistered = false;
   private unsubStops: (() => void) | null = null;
   private readonly useAccount: ManagerOptions['useAccount'];
   private resumeExtrasProviders: ResumeExtrasProvider[] = [];
@@ -979,7 +961,6 @@ export class Manager {
     this.useAccount = opts.useAccount;
     this.pins = opts.pins;
     this.stops = opts.stops;
-    this.retryPollMs = opts.retryPollMs ?? DEFAULT_RETRY_POLL_MS;
     this.now = opts.now ?? Date.now;
     this.timings = opts.timings;
     this.onKiroTurnEnd = opts.onKiroTurnEnd;
@@ -1033,6 +1014,27 @@ export class Manager {
     this.cavemanLevel = opts.cavemanLevel;
     this.dual = opts.dual;
     this.coordinator = createCoordinator({
+      retry: {
+        interval: opts.retryPollMs, epoch: () => this.shutdownEpoch,
+        beforeRetry: () => this.foreground.beforeRetry(),
+        delegate: id => !!this.peekJobs(id)?.list().some(j => j.state === 'running'),
+        account: id => this.sessionAccount(id), defaultAccount: DEFAULT_ID,
+        suggest: account => this.suggestAccount?.(account),
+        check: (id, runner) => this.checkRunnerAccount(id, runner), align: (id, config) => this.alignedForSend(id, config),
+        restored: (id, runtime) => this.quotaCompacts.get(id) === runtime,
+        release: id => { if (this.quotaRetryPaused.delete(id)) this.coordinator.syncFlowHolds(id); },
+        handoff: (id, stop) => {
+          const from = stop.account ?? this.accounts?.resolve(id).id ?? DEFAULT_ID;
+          return this.handoffSession(id, this.resetHandoffRequest(id, from), { record: false, background: true });
+        },
+        switch: async (id, stop) => {
+          const pick = this.suggestAccount?.(stop.account ?? this.accounts?.resolve(id).id ?? DEFAULT_ID);
+          if (!pick) return { ok: false, error: '没有其它可用账号' };
+          const { model, effort } = this.defaultConfigForAccount(id, pick.account);
+          return this.switchSessionAccount(id, pick.account, { model, effort, run: true });
+        },
+        compact: (id, stop, target) => this.executeQuotaCompact(id, stop, target),
+      },
       recovery: {
         dual: this.dual, dots: this.dots, sessions: this.sessions, store: this.store, stops: this.stops,
         sessionStore: this.sessionStore, cwdOf: this.cwdOf, runners: this.runners, retrying: this.retrying,
@@ -1046,9 +1048,9 @@ export class Manager {
         extras: id => this.collectResumeExtras(id), fallback: id => this.defaultFallbackConfig(id),
         send: (id, cwd, text, config) => this.sendInternal(id, cwd, text, config, { source: 'system', resume: true }),
         acquire: (id, cwd, config) => this.recoveryRunner(id, cwd, config),
-        dropWriter: (id, writer) => this.dropHandoffTurn(id, writer), undelivered: id => this.stopUndelivered(id),
+        dropWriter: (id, writer) => this.dropHandoffTurn(id, writer), undelivered: id => this.coordinator.retry.undelivered(id),
         operations: () => this.recoverOperations(), quota: () => this.recoverQuotaCompacts(),
-        poll: () => this.startRetryPoller(),
+        poll: () => this.coordinator.retry.start(),
         protectedGhost: id => this.drafts.has(id) || this.protectedGhost(id) || this.missingClaudeBinding(id),
         accountDir: id => this.sessionAccount(id)?.dir ?? null,
         forgetGhost: id => this.forgetSession(id, { notify: false, ghost: true }), sidebar: () => this.notifySidebar(),
@@ -1103,7 +1105,7 @@ export class Manager {
       },
       onDeliveryUnknown: id => {
         this.foreground.end(id);
-        if (!this.shuttingDown) this.stopUndelivered(id);
+        if (!this.shuttingDown) this.coordinator.retry.undelivered(id);
       },
     });
     this.capabilities = opts.capabilities;
@@ -1592,7 +1594,9 @@ export class Manager {
           break;
         case 'retry.now':
           this.requireId(msg.sessionId);
-          void this.retryNow(client, msg.sessionId);
+          void this.coordinator.retry.now(msg.sessionId).then(res => {
+            if (!res.ok) this.safeSend(client, { t: 'error', message: res.error ?? '重试失败' });
+          });
           break;
         case 'delivery.resolve':
           this.requireId(msg.sessionId);
@@ -1607,7 +1611,7 @@ export class Manager {
           break;
         case 'retry.cancel':
           this.requireId(msg.sessionId);
-          this.retryCancel(msg.sessionId);
+          this.coordinator.retry.cancel(msg.sessionId);
           break;
         default:
           throw new Error('未知消息类型');
@@ -3802,7 +3806,7 @@ export class Manager {
           this.failHandoff(id, active, cancelled && !uncertain ? '交接整理已取消' : reason);
         }
         if (this.coordinator.isDraining(id) || (cancelled && !uncertain)) return;
-        if (uncertain) { this.stopUndelivered(id); this.emitQueue(id); return; }
+        if (uncertain) { this.coordinator.retry.undelivered(id); this.emitQueue(id); return; }
         const setup = setupIssueOf(error);
         if (setup && this.stopForSetup(id, reason, setup)) { this.emitQueue(id); return; }
         if (this.stops?.get(id)?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason });
@@ -3975,6 +3979,7 @@ export class Manager {
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
     const turn = turnObserver();
+    let turnStop: StopInfo | null | undefined;
     const holder: { owner?: V2MainEngine } = {};
     const capabilities = this.openCapabilities(id, cwd, account, () => holder.owner);
     const init: RunnerInit = {
@@ -4073,7 +4078,10 @@ export class Manager {
           if (type === 'assistant' || type === 'user') this.scheduleLiveContext(runner);
         },
         onStatus: (status, error) => {
-          if (status === 'running') turn?.start();
+          if (status === 'running') {
+            if (turnStop === undefined) turnStop = this.stops?.get(id) ?? null;
+            turn?.start();
+          }
           const running = status === 'running' || status === 'starting';
           const other = this.runners.get(id);
           if (other && other !== runner) return;
@@ -4164,6 +4172,7 @@ export class Manager {
           this.emit(id, { t: 'settings', sessionId: id, applied });
         },
         onTurnEnd: (info) => {
+          turnStop = undefined;
           turn?.end(info);
           // Some engines also issue onTurnOk after an interruption. Only a positively
           // completed turn of this live owner can nominate a keyword generation model.
@@ -4181,11 +4190,11 @@ export class Manager {
           if (this.abandoned.has(runner)) return;
           // 目标账号起不来由换号结果说明，会话随即退回原账号，不另记停止
           if (this.activeAccountSwitches.get(id)?.stage === 'switching') return;
-          if (!cur || cur === runner) this.onRunnerStopped(id, ev, runner);
+          if (!cur || cur === runner) this.onRunnerStopped(id, ev, runner, turnStop);
         },
         onTurnOk: () => {
           if (this.isQuotaCompactActive(id) && !this.quotaCompacts.get(id)?.restored) return;
-          this.stops?.clear(id);
+          if (turnStop) this.stops?.replaceIfCurrent(id, turnStop, null);
           this.noteQuotaTurnOk(id, runner.accountId, runner);
         },
         onExit: () => {
@@ -6344,6 +6353,7 @@ export class Manager {
   }
 
   private stopUnavailableEngine(id: string): boolean {
+    const held = this.stops?.get(id) ?? null;
     let reason: string | null = null;
     try {
       this.sessionStore.resolveExistingBinding(id, { cwd: this.cwdOf.get(id) });
@@ -6352,11 +6362,7 @@ export class Manager {
       reason = e instanceof Error ? e.message : String(e);
     }
     if (!reason) return false;
-    this.stops?.set(id, {
-      kind: 'interrupted', reason,
-      attempts: 0, state: 'stopped', at: this.now(),
-    });
-    this.dots.markUnread(id);
+    this.coordinator.retry.unavailable(id, reason, held);
     return true;
   }
 
@@ -6449,18 +6455,8 @@ export class Manager {
     return !!this.stops?.get(id)?.undelivered && this.dual.local.mailbox.hasBlockedDelivery(id);
   }
 
-  /** 查不清引擎有没有收到：停下，由用户选重新发送或放弃 */
-  private stopUndelivered(id: string, restored?: QuotaCompactRuntime) {
-    const messageId = this.dual.local.store.receipts.blocked(id)[0]?.item.messageId;
-    if (!messageId || (this.isQuotaCompactActive(id) && (!restored || this.quotaCompacts.get(id) !== restored))) return;
-    const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
-    this.stops?.set(id, { kind: 'fatal', reason: '上一条消息可能没有送达，请选择重新发送或放弃',
-      attempts: 0, state: 'stopped', at: this.now(), ...(cwd && { cwd }), undelivered: messageId });
-    this.dots.markUnread(id);
-  }
-
   /** Runner 报告本轮因错误停止或进程异常退出：按规则记录并安排自动重试 */
-  private onRunnerStopped(id: string, ev: RunnerStopInfo, runner = this.runners.get(id)): void {
+  private onRunnerStopped(id: string, ev: RunnerStopInfo, runner = this.runners.get(id), held?: StopInfo | null): void {
     const quota = this.quotaCompacts.get(id);
     if (quota && !quota.restored) {
       if (quota.snapshot.phase === 'compacting') {
@@ -6469,64 +6465,7 @@ export class Manager {
       }
       return;
     }
-    if (!this.stops) return;
-    const now = this.now();
-    const prev = this.stops.get(id);
-    // 自动重试发出的那一轮再次失败时沿用已累计的 attempts；其它情况从 0 起算
-    const attempts = prev?.state === 'retrying' ? prev.attempts : 0;
-    let state: StopInfo['state'];
-    let retryAt: number | undefined;
-    let resetsAt: number | undefined;
-    if (ev.kind === 'fatal') {
-      state = 'stopped';
-    } else if (ev.kind === 'rate_limit') {
-      const hasReset = typeof ev.resetsAt === 'number' && Number.isFinite(ev.resetsAt) && ev.resetsAt > 0;
-      if (hasReset) {
-        // 拿到新的 resetsAt 时不累计次数上限，等到额度重置后再试
-        state = 'waiting';
-        resetsAt = ev.resetsAt!;
-        retryAt = resetsAt * 1000 + RATE_LIMIT_BUFFER_MS;
-      } else if (attempts >= MAX_AUTO_RETRIES) {
-        state = 'gave_up';
-      } else {
-        state = 'waiting';
-        retryAt = now + RATE_LIMIT_FALLBACK_MS;
-      }
-    } else {
-      // transient
-      if (attempts >= MAX_AUTO_RETRIES) {
-        state = 'gave_up';
-      } else {
-        state = 'waiting';
-        retryAt = now + transientRetryDelay(attempts);
-      }
-    }
-    const cwd = this.runners.get(id)?.cwd ?? this.cwdOf.get(id) ?? prev?.cwd;
-    let account: string | undefined;
-    let suggest: { account: string; remainPct: number } | undefined;
-    if (ev.kind === 'rate_limit') {
-      account = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? undefined;
-      if (account && this.suggestAccount) {
-        try {
-          const picked = this.suggestAccount(account);
-          if (picked) suggest = picked;
-        } catch { /* ignore */ }
-      }
-    }
-    const info: StopInfo = {
-      kind: ev.kind,
-      reason: ev.reason,
-      ...(retryAt !== undefined ? { retryAt } : {}),
-      ...(resetsAt !== undefined ? { resetsAt } : {}),
-      ...(cwd ? { cwd } : {}),
-      ...(account ? { account } : {}),
-      ...(suggest ? { suggest } : {}),
-      ...(ev.setup ? { setup: ev.setup } : {}),
-      attempts,
-      state,
-      at: now,
-    };
-    this.stops.set(id, info);
+    const account = this.coordinator.retry.stopped(id, ev, held)?.account;
     if (ev.kind === 'rate_limit' && account) {
       // 同时让委派路线知道这个账号额度用完了（routes 按 delegateQuota.check 跳过），下一轮成功时解除
       try {
@@ -6550,231 +6489,6 @@ export class Manager {
     try {
       delegateQuota.noteSuccess('claude', accountId, null);
     } catch { /* ignore */ }
-  }
-
-  /** 判断会话当前是否满足重试的空闲条件 */
-  private isSessionIdleForRetry(id: string, restored?: QuotaCompactRuntime): boolean {
-    if (this.activeHandoffs.has(id) || this.dual.opened?.mailbox.isIsolated(id)) return false;
-    if ((restored ? this.quotaCompacts.get(id) !== restored : this.isQuotaCompactActive(id)) || this.compactFlows.has(id)) return false;
-    const r = this.runners.get(id);
-    if (r) {
-      if (!r.alive || r.status !== 'idle') return false;
-      if (!restored && !this.quotaRetryPaused.has(id) && r.queueItems().length > 0) return false;
-      if (r.promptItems().length > 0) return false;
-    }
-    const jobs = this.peekJobs(id);
-    if (jobs && jobs.list().some((j) => j.state === 'running')) return false;
-    if (this.dots?.hasBackground(id)) return false;
-    return true;
-  }
-
-  private startRetryPoller(): void {
-    if (this.retryPollRegistered || this.retryPollMs <= 0) return;
-    this.retryPollRegistered = true;
-    scheduler.register({
-      id: 'claude.retryPoll',
-      owner: 'claude',
-      title: '限流/额度到期自动重试',
-      group: 'session',
-      lane: 'memory',
-      cost: 'low',
-      schedule: { kind: 'interval', everyMs: this.retryPollMs },
-      run: async () => {
-        await this.pollRetries();
-      },
-    });
-  }
-
-  /** 到点交接直接登记，其他自动动作仍需满足重试的空闲条件。 */
-  async pollRetries(): Promise<void> {
-    if (this.retryPoll) return this.retryPoll;
-    const work = this.pollDueRetries();
-    this.retryPoll = work;
-    try { await work; }
-    finally { if (this.retryPoll === work) this.retryPoll = undefined; }
-  }
-
-  private async pollDueRetries(): Promise<void> {
-    if (this.shuttingDown || this.coordinator.draining || this.coordinator.holdingForRestart || !this.stops) return;
-    const epoch = this.shutdownEpoch;
-    const now = this.now();
-    for (const { sessionId, info } of this.stops.list()) {
-      if (epoch !== this.shutdownEpoch || this.shuttingDown || this.coordinator.draining || this.coordinator.holdingForRestart) return;
-      if (info.state !== 'waiting' || typeof info.retryAt !== 'number' || info.retryAt > now) continue;
-      // 已经到点并失败的动作等用户重新选择，避免每次轮询重复借号。未到点的原排期仍有效。
-      if (info.error && info.retryAt <= info.at) continue;
-      await this.foreground.beforeRetry();
-      if (epoch !== this.shutdownEpoch || this.shuttingDown || this.coordinator.draining || this.coordinator.holdingForRestart) return;
-      const current = this.stops.get(sessionId);
-      if (!this.stops.isCurrent(sessionId, info) || !isDeepStrictEqual(current, info) || info.retryAt > this.now()) continue;
-      if (this.activeHandoffs.has(sessionId)) continue;
-      if (this.retrying.has(sessionId)) continue;
-      if (info.kind === 'rate_limit' && info.onReset === 'handoff') {
-        if (this.stopUnavailableEngine(sessionId)) continue;
-        await this.executeResetHandoff(sessionId, info);
-        continue;
-      }
-      if (this.coordinator.isDraining(sessionId) || this.coordinator.isHolding(sessionId) || !this.isSessionIdleForRetry(sessionId)) continue;
-      if (this.stopUnavailableEngine(sessionId)) continue;
-      if (info.kind === 'rate_limit' && info.onReset === 'compact') {
-        // 原生压缩可能耗时数分钟，不阻塞其它会话的到点动作。
-        void this.executeResetCompact(sessionId, info).catch(e => console.warn('[manager] 到点压缩失败', sessionId, e));
-        continue;
-      }
-      if (info.kind === 'rate_limit' && info.onReset === 'switch') {
-        await this.executeResetSwitch(sessionId, info);
-        continue;
-      }
-      await this.executeRetry(sessionId, info);
-    }
-  }
-
-  /** 立即重试一次因错误停止的会话；无记录或会话不空闲时给客户端回 error */
-  private async retryNow(client: Client, id: string): Promise<void> {
-    if (!this.stops) {
-      this.safeSend(client, { t: 'error', message: '未启用重试记录' });
-      return;
-    }
-    const info = this.stops.get(id);
-    if (!info) {
-      this.safeSend(client, { t: 'error', message: '该会话没有停止记录' });
-      return;
-    }
-    const res = await this.executeRetry(id, info);
-    if (!res.ok) this.safeSend(client, { t: 'error', message: res.error ?? '重试失败' });
-  }
-
-  /** 取消自动重试：保留记录用于展示原因，state 置为 stopped 并去掉 retryAt */
-  private retryCancel(id: string): void {
-    if (!this.stops || this.isQuotaCompactActive(id)) return;
-    const info = this.stops.get(id);
-    if (!info) return;
-    if (info.state === 'stopped' && info.retryAt === undefined) return;
-    this.stops.set(id, {
-      kind: info.kind,
-      reason: info.reason,
-      ...(info.cwd ? { cwd: info.cwd } : {}),
-      ...(info.account ? { account: info.account } : {}),
-      ...(info.suggest ? { suggest: info.suggest } : {}),
-      ...(info.resetsAt !== undefined ? { resetsAt: info.resetsAt } : {}),
-      attempts: info.attempts,
-      state: 'stopped',
-      at: info.at,
-    });
-  }
-
-  private async executeRetry(id: string, expected: StopInfo, afterQuotaCompact?: QuotaCompactRuntime): Promise<{ ok: boolean; error?: string }> {
-    if (this.purging.has(id)) return { ok: false, error: '会话正在永久删除' };
-    const epoch = this.shutdownEpoch;
-    if (this.shuttingDown || this.coordinator.isDraining(id) || this.coordinator.isHolding(id) || !this.stops) return { ok: false, error: '服务正在关闭' };
-    if (this.retrying.has(id)) return { ok: false, error: '正在重试中' };
-    const dual = this.dual;
-    if (!this.stops.isCurrent(id, expected)) return { ok: false, error: '停止记录已变更' };
-    if (dual.local.mailbox.hasBlockedDelivery(id)) {
-      await this.coordinator.recovery.resumeSession(id, 'deliver-only', 'restart');
-      return dual.local.mailbox.hasBlockedDelivery(id)
-        ? { ok: false, error: '上一条消息可能没有送达，请选择重新发送或放弃' } : { ok: true };
-    }
-    if (!this.isSessionIdleForRetry(id, afterQuotaCompact)) return { ok: false, error: '会话正在执行中，无法重试' };
-    this.retrying.add(id);
-    let written: StopInfo | undefined;
-    let retryRunner: V2MainEngine | undefined;
-    try {
-      const account = this.sessionAccount(id);
-      const current = this.runners.get(id);
-      let cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? expected.cwd ?? this.stops.get(id)?.cwd;
-      if (!cwd && this.sessions?.findCwd) {
-        try {
-          cwd = (await this.sessions.findCwd(id)) ?? undefined;
-        } catch { /* ignore */ }
-      }
-      if (epoch !== this.shutdownEpoch || this.shuttingDown || this.coordinator.isDraining(id) || this.coordinator.isHolding(id)) {
-        return { ok: false, error: '服务正在关闭或会话正在排空' };
-      }
-      if (!this.stops.isCurrent(id, expected) || current !== this.runners.get(id) ||
-          (this.cwdOf.has(id) && this.cwdOf.get(id) !== cwd)) return { ok: false, error: '会话状态已变更' };
-      if (cwd) this.cwdOf.set(id, cwd);
-      if (!cwd) {
-        if (!this.shuttingDown) {
-          const latest = this.stops.get(id);
-          if (latest && latest.state === expected.state) {
-            this.stops.set(id, {
-              kind: latest.kind,
-              reason: latest.reason,
-              attempts: latest.attempts,
-              state: 'gave_up',
-              at: this.now(),
-            });
-          }
-        }
-        return { ok: false, error: '找不到会话的工作目录' };
-      }
-      if (this.shuttingDown) return { ok: false, error: '服务正在关闭' };
-      const latest = this.stops.get(id);
-      if (!latest || latest.state !== expected.state) return { ok: false, error: '停止记录已变更' };
-      if (!this.isSessionIdleForRetry(id, afterQuotaCompact)) return { ok: false, error: '会话正在执行中，无法重试' };
-      const config = this.sessionStore.configOf(id) ?? this.defaultFallbackConfig(id);
-      const retrying: StopInfo = {
-        kind: latest.kind,
-        reason: latest.reason,
-        ...(latest.retryAt !== undefined ? { retryAt: latest.retryAt } : {}),
-        ...(latest.resetsAt !== undefined ? { resetsAt: latest.resetsAt } : {}),
-        cwd,
-        attempts: latest.attempts + 1,
-        state: 'retrying',
-        at: this.now(),
-      };
-      const aligned = this.alignedForSend(id, config);
-      const runner = this.recoveryRunner(id, cwd, aligned);
-      retryRunner = runner;
-      const ready = () => {
-        this.checkRunnerAccount(id, runner);
-        const bound = this.sessionAccount(id);
-        return bound?.id === account?.id && bound?.dir === account?.dir && runner.cwd === cwd &&
-          runner.accountId === (account?.id ?? DEFAULT_ID) && this.cwdOf.get(id) === cwd && this.runners.get(id) === runner &&
-          !runner.exited && epoch === this.shutdownEpoch && !this.shuttingDown && !this.purging.has(id) &&
-          !this.coordinator.isHolding(id) && !this.coordinator.isDraining(id) && !this.activeHandoffs.has(id) &&
-          (afterQuotaCompact ? this.quotaCompacts.get(id) === afterQuotaCompact && !afterQuotaCompact.cancelled : !this.isQuotaCompactActive(id)) &&
-          !!written && this.stops!.isCurrent(id, written) && this.stops!.get(id)?.state === 'retrying';
-      };
-      if (!this.stops.isCurrent(id, expected)) return { ok: false, error: '停止记录已变更' };
-      written = this.stops.writeSnapshot(id, retrying);
-      if (!ready() || !await runner.retryHead(retryPromptText(latest.kind), aligned, ready)) throw new Error('会话状态已变更，重试未发送');
-      const stopped = this.stops.get(id);
-      if (stopped && !this.stops.isCurrent(id, written)) return { ok: false, error: stopped.reason };
-      if (this.quotaRetryPaused.delete(id)) this.coordinator.syncFlowHolds(id);
-      return { ok: true };
-    } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      if (written && this.stops.isCurrent(id, written)) {
-        const { mailbox, store } = dual.local;
-        const pending = store.receipts.blocked(id)[0];
-        if (!pending) this.stops.set(id, afterQuotaCompact ? { ...expected, error, at: this.now() } : expected);
-        else {
-          // 活驱动仍可补报开轮。等本次实例真正退出，再把仍未决的同一预留交给用户。
-          if (mailbox.isDelivering(pending.attempt) && retryRunner &&
-              store.receipts.systemHead(id, pending.attempt) === pending.item.messageId) {
-            retryRunner.shutdown();
-            try { await retryRunner.whenClosed(); }
-            catch {
-              // 退出失败不能假定驱动已停止，更不能把原件自动发第二次。
-              const reason = '重试投递未确认，原进程未能关闭，请重启后核对';
-              if (this.stops.isCurrent(id, written)) this.stops.set(id, { ...written, state: 'stopped', reason });
-              return { ok: false, error: reason };
-            }
-          }
-          if (!this.shuttingDown && epoch === this.shutdownEpoch && this.stops.isCurrent(id, written) &&
-              store.receipts.blocked(id)[0]?.attempt === pending.attempt && !mailbox.isDelivering(pending.attempt)) {
-            mailbox.awaitSettlement(id);
-            this.stopUndelivered(id, afterQuotaCompact);
-            this.emitQueue(id);
-          }
-        }
-      }
-      return { ok: false, error };
-    } finally {
-      this.retrying.delete(id);
-    }
   }
 
   private recordPlanAutoApproved(id: string, promptId: string, toolUseId?: string): void {
@@ -6808,10 +6522,6 @@ export class Manager {
       quota.settle?.(quota.cancelled);
     }
     this.autoTitle?.stop();
-    if (this.retryPollRegistered) {
-      scheduler.unregister('claude.retryPoll');
-      this.retryPollRegistered = false;
-    }
     this.turnEndListeners.clear();
     this.pendingInitNotes.clear();
     this.eventNames.clear();
@@ -7192,7 +6902,8 @@ export class Manager {
   private async beginHandoff(id: string, req: HandoffPref, opts: HandoffOptions): Promise<SwitchAccountResult & { wrapping?: number }> {
     if (!this.accounts) return { ok: false, error: '多账号未启用', code: 400 };
     if (this.shuttingDown) return { ok: false, error: '服务正在关闭', code: 409 };
-    const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.stops?.get(id)?.cwd ?? await this.sessions.findCwd(id);
+    const stop = this.stops?.get(id);
+    const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? stop?.cwd ?? await this.sessions.findCwd(id);
     if (!cwd) return { ok: false, error: '会话不存在', code: 404 };
     const existing = this.activeHandoffs.get(id);
     if (existing) return existing.info.state === 'wrapping'
@@ -7217,7 +6928,7 @@ export class Manager {
     const jobs = this.jobsFor(id);
     const total = activeDelegates(jobs.list());
     const active: ActiveHandoff = {
-      jobs, cwd,
+      jobs, cwd, stop,
       info: { state: 'wrapping', total, remaining: total },
     };
     jobs.beginWrapUp();
@@ -7292,8 +7003,7 @@ export class Manager {
     id: string, cwd: string, req: HandoffPref, fromAccount: string, active: ActiveHandoff,
     opts: HandoffOptions,
   ): Promise<SwitchAccountResult> {
-    const stop = this.stops?.get(id);
-    if (stop?.state === 'waiting') this.retryCancel(id);
+    const stop = active.stop?.state === 'waiting' ? this.coordinator.retry.cancel(id, active.stop) : active.stop;
     const org = req.organize;
     // 等待期间可能完成一次已在进行的换号。用实际账号决定是否还需切换。
     const currentAccount = this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id;
@@ -7314,7 +7024,7 @@ export class Manager {
     const handoffText = buildHandoffInstruction(items, digest?.text, items.length ? { notesCopied: true } : undefined);
     await this.sendInternal(id, cwd, handoffText, config, { source: 'system', handoff: active });
     // 交接指令已发出：停止记录（原请求）不再需要，新一轮若再次失败会重新记录
-    this.stops?.clear(id);
+    if (stop) this.stops?.replaceIfCurrent(id, stop, null);
     if (opts.record !== false) {
       try {
         this.onHandoffStarted?.(handoffPrefKey(this.engineIdOf(id), fromAccount), { organize: { ...req.organize }, target: { ...req.target } });
@@ -7339,82 +7049,6 @@ export class Manager {
     return { organize, target };
   }
 
-  /** 额度重置到点、用户选了「原账号开新会话继续」：改为执行交接，不重试原请求；失败时 stop 转为 stopped 并写明原因 */
-  private async executeResetHandoff(id: string, expected: StopInfo): Promise<void> {
-    if (this.retrying.has(id) || !this.stops) return;
-    this.retrying.add(id);
-    try {
-      const latest = this.stops.get(id);
-      if (!latest || latest.state !== 'waiting' || latest.onReset !== 'handoff') return;
-      const fromAccount = latest.account ?? expected.account ?? this.accounts?.resolve(id).id ?? 'default';
-      // 到点动作只消费一次，等待过程中取消交接后，下一轮轮询不能重新发起。
-      this.retryCancel(id);
-      let error: string | null = null;
-      try {
-        const r = await this.handoffSession(id, this.resetHandoffRequest(id, fromAccount), { record: false, background: true });
-        if (!r.ok) error = r.error;
-      } catch (e) {
-        error = e instanceof Error ? e.message : String(e);
-      }
-      if (error !== null) {
-        const now = this.stops.get(id) ?? latest;
-        this.stops.set(id, {
-          kind: now.kind,
-          reason: `交接失败：${error}`,
-          ...(now.cwd ? { cwd: now.cwd } : {}),
-          ...(now.account ? { account: now.account } : {}),
-          ...(now.resetsAt !== undefined ? { resetsAt: now.resetsAt } : {}),
-          attempts: now.attempts,
-          state: 'stopped',
-          at: this.now(),
-        });
-      }
-    } finally {
-      this.retrying.delete(id);
-    }
-  }
-
-  /** 额度重置到点、用户选了「切换账号执行」：切到剩余额度最多的账号并重跑原请求；失败时 stop 转为 stopped 并写明原因 */
-  private async executeResetSwitch(id: string, expected: StopInfo): Promise<void> {
-    if (this.retrying.has(id) || this.activeAccountSwitches.has(id) || !this.stops) return;
-    const latest = this.stops.get(id);
-    if (!latest || latest.state !== 'waiting' || latest.onReset !== 'switch') return;
-    const fromAccount = latest.account ?? expected.account ?? this.accounts?.resolve(id).id ?? 'default';
-    const markFailed = (error: string): void => {
-      const now = this.stops?.get(id) ?? latest;
-      this.stops?.set(id, {
-        kind: now.kind,
-        reason: `切换账号失败：${error}`,
-        ...(now.cwd ? { cwd: now.cwd } : {}),
-        ...(now.account ? { account: now.account } : {}),
-        ...(now.resetsAt !== undefined ? { resetsAt: now.resetsAt } : {}),
-        attempts: now.attempts,
-        state: 'stopped',
-        at: this.now(),
-      });
-    };
-    const pick = this.suggestAccount?.(fromAccount) ?? null;
-    if (!pick) {
-      markFailed('没有其它可用账号');
-      return;
-    }
-    let error: string | null = null;
-    try {
-      const conf = this.defaultConfigForAccount(id, pick.account);
-      const r = await this.switchSessionAccount(id, pick.account, {
-        model: conf.model,
-        effort: conf.effort,
-        run: true,
-      });
-      if (!r.ok) error = r.error;
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
-    }
-    if (error === null && !this.retrying.has(id) && this.stops.get(id)?.state === 'waiting') {
-      error = '会话当前无法立即执行';
-    }
-    if (error !== null) markFailed(error);
-  }
 
   isQuotaCompactActive(id: string): boolean {
     if (this.quotaCompacts.has(id)) return true;
@@ -7450,31 +7084,21 @@ export class Manager {
     }
   }
 
-  private async executeResetCompact(id: string, expected: StopInfo): Promise<void> {
-    const info = this.stops?.get(id);
-    if (!info || info.at !== expected.at || info.state !== 'waiting' || info.onReset !== 'compact') return;
-    if (!info.onResetCompact) {
-      this.stops!.set(id, { ...info, error: '缺少压缩账号或模型', at: this.now() });
-      return;
-    }
-    await this.executeQuotaCompact(id, info, info.onResetCompact);
-  }
-
   private async executeQuotaCompact(id: string, expected: StopInfo, target: CompactTarget): Promise<{ ok: boolean; error?: string }> {
     if (this.shuttingDown || this.coordinator.isDraining(id) || this.coordinator.isHolding(id) || this.activeAccountSwitches.has(id)
         || this.retrying.has(id) || this.replacingRunner.has(id) || this.coordinator.recovery.hasPendingResume(id)
-        || !this.isSessionIdleForRetry(id) || this.hasPendingPrompt(id)) {
+        || !this.coordinator.retry.idle(id) || this.hasPendingPrompt(id)) {
       return { ok: false, error: '会话正在执行中，无法压缩' };
     }
-    const stop = this.stops?.get(id);
-    if (!this.stops || !stop || stop.kind !== 'rate_limit' || stop.state !== 'waiting' || stop.at !== expected.at) {
+    const stop = expected;
+    if (!this.stops || !this.stops.isCurrent(id, stop) || stop.kind !== 'rate_limit' || stop.state !== 'waiting') {
       return { ok: false, error: '只有等待额度重置的会话可以压缩后继续执行' };
     }
     const invalid = this.checkCompactTarget(id, target);
     const config = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config;
     if (invalid || !config) {
       const error = invalid ?? '缺少原会话配置';
-      this.stops.set(id, { ...stop, error, at: this.now() });
+      this.stops.replaceIfCurrent(id, stop, { ...stop, error, at: this.now() });
       return { ok: false, error };
     }
     const binding = this.knownBinding(id);
@@ -7491,7 +7115,12 @@ export class Manager {
     this.quotaCompacts.set(id, runtime);
     this.coordinator.syncFlowHolds(id);
     const original: StopInfo = { ...stop, error: undefined };
-    this.stops.set(id, { ...original, state: 'compacting', quotaCompact: snapshot });
+    runtime.held = this.stops.replaceIfCurrent(id, stop, { ...original, state: 'compacting', quotaCompact: snapshot });
+    if (!runtime.held) {
+      this.quotaCompacts.delete(id);
+      this.coordinator.syncFlowHolds(id);
+      return { ok: false, error: '停止记录已变更' };
+    }
     let error: string | undefined;
     try {
       await this.stops.idle();
@@ -7511,7 +7140,8 @@ export class Manager {
       const selected = this.sessionStore.configOf(id);
       if (this.sessionAccount(id)?.id !== target.account || selected?.model !== target.model) throw new Error('压缩账号或模型不可用');
       snapshot.phase = 'compacting';
-      this.stops.set(id, { ...original, state: 'compacting', quotaCompact: snapshot });
+      runtime.held = this.stops.replaceIfCurrent(id, runtime.held, { ...original, state: 'compacting', quotaCompact: snapshot });
+      if (!runtime.held) throw new Error('停止记录已变更');
       const result = await new Promise<string | undefined>(resolve => {
         const timer = setTimeout(() => runtime.settle?.('压缩超时'), QUOTA_COMPACT_TIMEOUT_MS);
         timer.unref?.();
@@ -7574,27 +7204,28 @@ export class Manager {
   private async finishQuotaCompact(id: string, stop: StopInfo, runtime: QuotaCompactRuntime, error?: string) {
     const { snapshot } = runtime;
     snapshot.phase = 'switching-back';
-    this.stops!.set(id, { ...stop, state: 'compacting', quotaCompact: snapshot });
+    if (runtime.held) runtime.held = this.stops!.replaceIfCurrent(id, runtime.held, { ...stop, state: 'compacting', quotaCompact: snapshot });
     try {
       await this.restoreQuotaCompact(id, snapshot, !error);
       error = runtime.cancelled ?? error;
     } catch (e) {
       error = '切回原账号失败：' + (e instanceof Error ? e.message : String(e));
       console.warn('[manager] 额度压缩', id, error);
-      this.stops!.set(id, { ...stop, state: 'compacting', quotaCompact: snapshot, error, at: this.now() });
+      if (runtime.held) this.stops!.replaceIfCurrent(id, runtime.held, { ...stop, state: 'compacting', quotaCompact: snapshot, error, at: this.now() });
       return { ok: false, error };
     }
     // 先让原账号的重试系统头取得预留，普通消息仍受本次 compact 保护。
     try {
       const restored: StopInfo = { ...stop, state: 'waiting', quotaCompact: undefined, error, ...(error && { at: this.now() }) };
-      const saved = this.stops!.writeSnapshot(id, restored);
+      const saved = runtime.held && this.stops!.replaceIfCurrent(id, runtime.held, restored);
+      if (!saved) return { ok: false, error: '停止记录已变更' };
       if (error) return { ok: false, error };
       if (this.activeHandoffs.has(id)) return { ok: true };
       runtime.restored = true;
-      const result = await this.executeRetry(id, saved, runtime);
+      const result = await this.coordinator.retry.execute(id, saved, runtime);
       if (!result.ok && this.stops!.get(id)) this.quotaRetryPaused.add(id);
-      if (!result.ok && this.stops!.isCurrent(id, saved)) {
-        this.stops!.set(id, { ...restored, error: result.error || '续跑失败', at: this.now() });
+      if (!result.ok) {
+        this.stops!.replaceIfCurrent(id, saved, { ...restored, error: result.error || '续跑失败', at: this.now() });
       }
       return result;
     } finally {
@@ -7610,10 +7241,10 @@ export class Manager {
       // 代理就绪前 WS 可能已经接受了本次进程中的新操作。
       if (this.quotaCompacts.has(id) || (!info.quotaCompact && info.state !== 'compacting') || this.dual.local.mailbox.isIsolated(id)) continue;
       if (!info.quotaCompact) {
-        this.stops!.set(id, { ...info, state: 'waiting', error: '服务重启时缺少压缩快照，请检查账号', at: this.now() });
+        this.stops!.replaceIfCurrent(id, info, { ...info, state: 'waiting', error: '服务重启时缺少压缩快照，请检查账号', at: this.now() });
         continue;
       }
-      const runtime = { snapshot: info.quotaCompact };
+      const runtime = { snapshot: info.quotaCompact, held: info };
       this.quotaCompacts.set(id, runtime);
       this.coordinator.syncFlowHolds(id);
       if (info.cwd) this.cwdOf.set(id, info.cwd);
@@ -7636,9 +7267,9 @@ export class Manager {
       if (engine !== 'claude' && !this.modelLists.get(engine + ':' + compact.account)?.length) {
         return { ok: false, error: this.modelBlocks.get(engine + ':' + compact.account) ?? '压缩账号模型列表不可用', code: 400 };
       }
-      this.stops!.set(id, { ...rest, onReset: action, onResetCompact: compact });
+      this.stops!.replaceIfCurrent(id, info, { ...rest, onReset: action, onResetCompact: compact });
     } else if (action === 'retry' || action === 'handoff' || action === 'switch') {
-      this.stops!.set(id, action === 'retry' ? rest : { ...rest, onReset: action });
+      this.stops!.replaceIfCurrent(id, info, action === 'retry' ? rest : { ...rest, onReset: action });
     } else return { ok: false, error: 'action 不合法', code: 400 };
     return { ok: true };
   }
@@ -7907,10 +7538,9 @@ export class Manager {
       if (opts.model !== undefined) this.applyModelToSession(id, target, opts.model, opts.effort);
       else this.alignConfigToAccount(id, target);
     };
+    const runStop = opts.run ? this.stops?.get(id) : null;
     const maybeRun = (): void => {
-      if (opts.run !== true) return;
-      const stop = this.stops?.get(id);
-      if (stop && stop.state !== 'retrying') void this.executeRetry(id, stop).catch(() => {});
+      if (runStop && runStop.state !== 'retrying') void this.coordinator.retry.execute(id, runStop).catch(() => {});
     };
 
     let resolvePromise!: (res: SwitchAccountResult) => void;
