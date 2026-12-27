@@ -629,6 +629,7 @@ describe('POST /api/tool-profile', () => {
     for (const body of [
       { apply: 'bad', patch: {} }, { apply: 'session', patch: {} },
       { apply: 'session', sessionId: '../evil', patch: {} }, { apply: 'new', sessionId: 1, patch: {} },
+      { apply: 'live', cwd: {}, patch: {} }, { apply: 'live', cwd: 4, patch: {} },
     ]) expect((await post(body)).status).toBe(400);
     for (const patch of [
       null, [], { tools: null }, { tools: { 'a b': false } }, { tools: { mcp__bad: true } }, { tools: { LSP: 1 } },

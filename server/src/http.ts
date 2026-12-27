@@ -3730,7 +3730,8 @@ export function createHandler(deps: HttpDeps) {
       if (sessionId !== undefined && (typeof sessionId !== 'string' || !isSafe(sessionId))) {
         throw new HttpError(400, 'sessionId 不合法');
       }
-      const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd : undefined;
+      if (body.cwd != null && typeof body.cwd !== 'string') throw new HttpError(400, 'cwd 不合法');
+      const cwd = body.cwd?.trim() ? body.cwd : undefined;
       const result = await deps.manager.applyToolProfile(body.patch as ToolProfilePatch, body.apply, sessionId, cwd);
       return sendJson(res, 200, { ok: true, ...result, state: await withProbeStale(result.state) });
     }
