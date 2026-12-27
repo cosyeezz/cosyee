@@ -119,6 +119,20 @@ describe('摘要请求与本地写入', () => {
     expect(get().findSession(row.id)?.title).toBe('push');
   });
 
+  it('作废唯一在途的阶段单查立即释放推送暂存', async () => {
+    const { get } = mount();
+    vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
+    const request = get().loadStage(row.id);
+    const writes = vi.spyOn(Map.prototype, 'set');
+    get().receive({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [row], dirs: [], scopes: [] });
+    const buffer = writes.mock.contexts[writes.mock.calls.findIndex(([id, value]) => id === row.id && value?.summary === row)];
+    writes.mockRestore();
+    expect(buffer).toHaveProperty('size', 1);
+    get().cancelStage();
+    expect(buffer).toHaveProperty('size', 0);
+    expect(await request).toBeNull();
+  });
+
   it('推送完整行后乐观改名失败不能回退', async () => {
     const { get } = mount();
     vi.spyOn(api, 'sessions').mockResolvedValue([row]);
@@ -145,13 +159,14 @@ describe('摘要请求与本地写入', () => {
     expect(get().sessions).toEqual([row]);
   });
 
-  it('删除当前舞台作废在途单查，重新打开仍能加载', async () => {
+  it.each(['删除前', '删除后'])('%s发起的阶段单查在删除确认后失效，重新打开仍能加载', async order => {
     const { get, render } = mount();
     render(row.id);
     const result = { sessionId: row.id, cwd: row.cwd, summary: row };
     vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue(result);
+    const ticket = order === '删除后' ? get().beginDelete() : null;
     const old = get().loadStage(row.id);
-    act(() => { get().removeSessions([row.id], get().beginDelete()); });
+    act(() => { get().removeSessions([row.id], ticket ?? get().beginDelete()); });
     await act(async () => { expect(await old).toBeNull(); });
     expect(get().findSession(row.id)).toBeUndefined();
     await act(async () => { await get().loadStage(row.id); });

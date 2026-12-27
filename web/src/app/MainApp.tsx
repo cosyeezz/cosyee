@@ -1223,7 +1223,7 @@ export function MainApp() {
   const collabDirRef = useRef<string | null>(null);
   collabDirRef.current = collabDir;
   const { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, beginDelete, removeSessions } = useSessionSummaries(
+    receive, resetRequests, loadStageSessions, loadStage, cancelStage, findSession, readSummary, patchSummary, optimistic, beginDelete, removeSessions } = useSessionSummaries(
     cwd, wsState.list, collabDir, wsLoaded, wsConnected, flash, stageView?.sessionId,
   );
   const taskSessions = useMemo<TaskSessionOption[]>(
@@ -1355,8 +1355,10 @@ export function MainApp() {
       setWsLoaded(true);
     }, e => {
       if (ticket !== workspaceTicket.current || authLostRef.current) return;
-      if (startup) setFatal(errText(e));
-      else if (!isTransientDisconnectError(e, wsConnectedRef.current)) flash(`读取工作空间失败：${errText(e)}`);
+      // 首次请求仍直接报启动失败；补拉遇到断线则等重连。
+      if (!startup && isTransientDisconnectError(e, wsConnectedRef.current)) return;
+      if (!workspaceComplete.current) setFatal(errText(e));
+      else flash(`读取工作空间失败：${errText(e)}`);
     }).finally(() => {
       if (ticket === workspaceTicket.current) workspacePending.current = false;
     });
@@ -1643,6 +1645,7 @@ export function MainApp() {
     const draft = !!hit?.draft && !sentIds.current.has(id);
     if (id !== selIdRef.current && !draft) api.prefetchHistory(id, dir, getHistory(dir, id)?.version);
     // 阶段对话里切到别的会话（侧栏 / 会话坞等）：退出阶段视图，之后就是普通地打开那个会话
+    cancelStage();
     setStageView((cur) => (!cur || cur.sessionId === id ? cur : null));
     setSel({ id, cwd: dir, fresh: draft });
     selecting.current = true;
@@ -1657,7 +1660,7 @@ export function MainApp() {
     }
     const undo = hit?.dot === 'unread' ? optimistic(id, 'dot', null) : undefined;
     api.viewed(id, dir).catch(() => undo?.());
-  }, [cwd, boot, readSummary, optimistic]);
+  }, [cwd, boot, readSummary, optimistic, cancelStage]);
 
   const newSession = useCallback(() => {
     autoPick.current = false;
@@ -1738,6 +1741,7 @@ export function MainApp() {
    * reopen 记下「返回自我优化」时重开面板落在哪个 skill。dirHint 缺省时向服务端问会话所在目录。
    */
   const enterStage = useCallback((id: string, dirHint: string | null, mode: 'dock' | 'full', reopen?: string | null) => {
+    cancelStage();
     const apply = (dir: string, summary: SessionSummary | null) => {
       setStageView((prev) => {
         if (prev?.sessionId === id && prev.mode === mode) return prev;
@@ -1766,7 +1770,7 @@ export function MainApp() {
       (r) => { if (r?.cwd) apply(r.cwd, r.summary); },
       (e) => flash(`打不开阶段对话：${errText(e)}`),
     );
-  }, [stagePrev, readSummary, loadStage, boot, flash]);
+  }, [stagePrev, readSummary, loadStage, cancelStage, boot, flash]);
 
   /** 恢复进入阶段对话前的会话与配置；reopen=true 时连面板一起恢复（最大化后点「返回自我优化」） */
   const restoreStagePrev = useCallback((p: NonNullable<typeof stageView>['prev'], reopen: boolean) => {
@@ -1789,12 +1793,13 @@ export function MainApp() {
       enterStage(ref.sessionId, ref.cwd, 'dock');
       return;
     }
+    cancelStage();
     setStageView((cur) => {
       if (!cur || cur.mode !== 'dock') return cur; // 最大化时面板卸载也会走到这里，不能把刚打开的会话退掉
       restoreStagePrev(cur.prev, false);
       return null;
     });
-  }, [enterStage, restoreStagePrev]);
+  }, [enterStage, restoreStagePrev, cancelStage]);
 
   /** 最大化：关面板，主界面正常打开这个阶段会话（面板里的「最大化」与历史抽屉「展开」都走这里） */
   const openStageSession = useCallback((id: string, dirHint: string | null, target?: string | null) => {
@@ -1804,21 +1809,18 @@ export function MainApp() {
   /** 关面板：右栏嵌着阶段对话时，主界面退回进入前的会话 */
   const closeEvolve = useCallback(() => {
     setEvolveOpen(null);
-    setStageView((cur) => {
-      if (!cur || cur.mode !== 'dock') return cur;
-      restoreStagePrev(cur.prev, false);
-      return null;
-    });
-  }, [restoreStagePrev]);
+    dockStage(null);
+  }, [dockStage]);
 
   /** 退出最大化的阶段对话（顶栏「返回自我优化」）：恢复进入前的会话，并重开面板 */
   const closeStageSession = useCallback(() => {
+    cancelStage();
     setStageView((cur) => {
       if (!cur) return null;
       restoreStagePrev(cur.prev, true);
       return null;
     });
-  }, [restoreStagePrev]);
+  }, [restoreStagePrev, cancelStage]);
 
   // 记下打开的会话，刷新 / 重开页面后回到它（草稿只记工作空间）；阶段对话是隐藏会话，不记，免得重启后进来找不到
   useEffect(() => {

@@ -145,9 +145,9 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     // 只有删除后发起的列表确认了成员资格，才说明这条会话已恢复。
     const gone = new Set(ids.filter(id => (latest.current.entries.get(id)?.listed ?? 0) < ticket));
     if (!gone.size) return gone;
-    // 删除标记只挂在更早的请求上，随请求结束、被替换或作废一起释放。
-    for (const request of pending.current.values()) {
-      if (request.ticket >= ticket) continue;
+    // 单查不能确认成员资格，删除应答前发出的单查都要过滤。
+    for (const [key, request] of pending.current) {
+      if (key !== 'opened' && request.ticket >= ticket) continue;
       request.removed ??= new Set();
       for (const id of gone) request.removed.add(id);
     }
@@ -193,11 +193,15 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const loadPins = useCallback(() => load('pins', api.pins), [load]);
   const loadStageSessions = useCallback(() => { void load('stage', async () => (await api.evolveSkillOptSessions()).sessions); }, [load]);
   const cursor = useRef<{ epoch: string; seq: number } | null>(null);
+  const cancelStage = useCallback(() => {
+    pending.current.delete('opened');
+    if (!pending.current.size) buffered.current.clear();
+  }, []);
   const resetRequests = useCallback(() => {
     pending.current.clear();
     inflight.current.clear();
-    buffered.current.clear();
-  }, []);
+    cancelStage();
+  }, [cancelStage]);
   const receive = useCallback((frame: SessionsChanged) => {
     const last = cursor.current;
     if (last?.epoch === frame.epoch && last.seq >= frame.seq) return 'old';
@@ -248,15 +252,17 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
       if (result.summary) commit(replaceList(latest.current, 'opened', [result.summary], ticket, buffered.current));
       const summary = readSummary(id) ?? null;
       return { cwd: summary?.cwd ?? result.cwd, summary };
+    } catch (e) {
+      if (pending.current.get('opened') !== request || request.removed?.has(id)) return null;
+      throw e;
     } finally {
-      if (pending.current.get('opened') === request) pending.current.delete('opened');
-      if (!pending.current.size) buffered.current.clear();
+      if (pending.current.get('opened') === request) cancelStage();
     }
-  }, [commit, readSummary]);
+  }, [commit, readSummary, cancelStage]);
   const findSession = useCallback((id: string) => state.entries.get(id)?.summary, [state]);
   const sessions = useMemo(() => project(state, cwd ? [directory(cwd)] : []), [state, cwd]);
   const allSessions = useMemo(() => project(state, [...dirs, 'stage']), [state, dirs]);
   const pins = useMemo(() => project(state, ['pins']), [state]);
   return { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, beginDelete, removeSessions };
+    receive, resetRequests, loadStageSessions, loadStage, cancelStage, findSession, readSummary, patchSummary, optimistic, beginDelete, removeSessions };
 }

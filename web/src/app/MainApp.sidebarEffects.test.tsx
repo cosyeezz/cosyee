@@ -16,11 +16,16 @@ import { hasOpenLayer } from '../ui/sidebar/useDismiss';
 import { mockQuota } from '../dev/accountSnapshotMock';
 import { engineApi } from '../engine/client';
 import * as data from './useEngineData';
+import * as summaries from './useSessionSummaries';
+import * as agents from './useSubagents';
+import { EvolvePanel, type EvolvePanelProps } from '../ui/evolve/EvolvePanel';
 import { Composer } from '../ui/composer/Composer';
 import * as flow from '../ui/flow/ConversationView';
 import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
 import { MainApp, useDelegateModels, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
+
+vi.mock('../ui/evolve/EvolvePanel', () => ({ EvolvePanel: vi.fn((_props: EvolvePanelProps) => null) }));
 
 // 只挂载主会话列，保留真实的 MainApp → Composer → UsageMeter 和账号快照订阅。
 vi.mock('../ui/layout/AppShell', () => ({ AppShell: vi.fn(({ main }: AppShellProps) => main) }));
@@ -332,6 +337,7 @@ describe('主会话轮末额度', () => {
 
   it.each(['在线', '断线', '重拉失败'])('首次列表在途打开文件夹保留全部工作空间：%s', async mode => {
     const link = network();
+    const startup = vi.spyOn(agents, 'useSubagents');
     const initial = [{ name: 'mock', path: '/mock' }, { name: 'second', path: '/second' }];
     const added = { name: 'added', path: '/added' };
     let finish!: (w: Awaited<ReturnType<typeof api.workspaces>>) => void;
@@ -347,11 +353,66 @@ describe('主会话轮末额度', () => {
     await flush();
     await act(async () => { finish({ current: '/mock', list: initial }); });
     expect.soft(read).toHaveBeenCalledTimes(2);
-    if (mode !== '在线') {
+    if (mode === '重拉失败') {
+      expect(host.querySelector('.cz-app__fatal')?.textContent).toContain('读取失败');
+      return;
+    }
+    if (mode === '断线') {
+      expect(host.querySelector('.cz-app__fatal')).toBeNull();
       expect(side().workspaces).toContainEqual(added);
-      await link(false); await link(true);
+      await link(true);
     }
     expect(side().workspaces).toEqual([...initial, added]);
+    expect(startup.mock.calls.at(-1)![3]?.enabled).toBe(true);
+  });
+
+  it('首次工作空间请求本身遇到网络错误仍显示启动失败页', async () => {
+    vi.spyOn(api, 'workspaces').mockRejectedValueOnce(new TypeError('首次读取失败'));
+    await mount([claude()], null, 'claude', false, true);
+    expect(host.querySelector('.cz-app__fatal')?.textContent).toContain('首次读取失败');
+  });
+
+  it('已完整加载后工作空间补拉失败只提示并保留列表', async () => {
+    await mount([claude()]); await tick(5000);
+    const before = side().workspaces;
+    vi.spyOn(api, 'workspaces').mockRejectedValueOnce(Error('读取失败'));
+    await emit({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [], dirs: [], scopes: ['workspaces'] });
+    expect(host.textContent).toContain('读取工作空间失败');
+    expect(host.querySelector('.cz-app__fatal')).toBeNull();
+    expect(side().workspaces).toEqual(before);
+  });
+
+  it.each(['删除', '关闭', '带提示', '无提示', '普通会话', '重置'])('阶段单查迟到不能接管页面：%s', async mode => {
+    const index = vi.spyOn(summaries, 'useSessionSummaries');
+    const link = network();
+    await mount([claude()]); await tick(5000);
+    const context = vi.mocked(AppShell).mock.calls.at(-1)![0].context as ReactElement<{ children: ReactElement<ContextPanelProps> }>;
+    await act(async () => { context.props.children.props.evolve!.onOpen!(); });
+    const panel = vi.mocked(EvolvePanel).mock.calls.at(-1)![0];
+    const a = mode === '删除' ? session : { ...session, id: 'a' };
+    const b = { ...session, id: 'b' };
+    let finish!: () => void, deleted!: () => void;
+    vi.spyOn(api, 'evolveSkillOptSession').mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ sessionId: a.id, cwd: a.cwd, summary: a });
+    })).mockResolvedValue({ sessionId: b.id, cwd: b.cwd, summary: b });
+    vi.spyOn(api, 'deleteSession').mockImplementation(() => new Promise(resolve => {
+      deleted = () => resolve({ ok: true, deletedIds: [a.id] });
+    }));
+    if (mode === '删除') act(() => side().onDeleteSession(a));
+    act(() => panel.onOpenStageSession!(a.id, null));
+    await act(async () => {
+      if (mode === '删除') deleted();
+      else if (mode === '关闭') panel.onClose();
+      else if (mode === '普通会话') side().onSelectSession('s2');
+      else if (mode !== '重置') panel.onOpenStageSession!(b.id, mode === '带提示' ? b.cwd : null);
+    });
+    if (mode === '重置') await link(true);
+    const expected = ['删除', '普通会话'].includes(mode) ? 's2' : mode.endsWith('提示') ? b.id : session.id;
+    expect(side().currentSessionId).toBe(expected);
+    await act(async () => { finish(); });
+    expect.soft(side().currentSessionId).toBe(expected);
+    expect.soft(side().evolveFocusId).toBe(expected === b.id ? b.id : null);
+    expect(index.mock.results.at(-1)!.value.readSummary(a.id)).toBeUndefined();
   });
 
   it.each(['单条', '批量', '断线', '目录失败'])('删除期间普通推送不能保留已删行和选中项：%s', async mode => {
