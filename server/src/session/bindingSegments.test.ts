@@ -102,6 +102,15 @@ it('仅在调用方事务给活动段补一次正式编号，拒绝旧段编号�
   expect(store.active('s')?.native).toBe('n1');
 });
 
+it('空编号段关闭后拒绝迟到的正式编号，旧段保持空值', () => {
+  const { db, store, apply } = setup();
+  apply({ ...change, target: { ...next, native: null } });
+  db.exec(`BEGIN; UPDATE binding_segments SET ended_at=20 WHERE s='s' AND seq=1`);
+  expect(() => store.bindNative('s', 1, 'late')).toThrow(/活动段/);
+  db.exec('COMMIT');
+  expect(store.list(['s'])[1]).toMatchObject({ seq: 1, endedAt: 20, native: null });
+});
+
 it('旧快照不能重复关段；批查不串会话，永久删除只清本会话', () => {
   const { db, store, apply } = setup();
   apply(change);

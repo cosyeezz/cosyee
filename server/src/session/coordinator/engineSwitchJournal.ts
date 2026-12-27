@@ -14,7 +14,7 @@ interface Request {
   sessionId: string;
   requestId: string;
   nativeMode: 'new';
-  from: Choice & { native: string };
+  from: Choice;
   target: Choice;
   epoch: string;
   seq: number | null;
@@ -27,6 +27,7 @@ interface Evidence {
   proof?: Choice & { native: string };
 }
 export interface SwitchIntent extends Request, Evidence {
+  from: Choice & { native: string };
   phase: Phase;
   version: number;
   error?: string;
@@ -70,6 +71,7 @@ export class EngineSwitchJournal {
   }
 
   begin(request: Request, at: number): SwitchIntent {
+    if (!request.from.native?.trim()) throw new Error('当前引擎还没打开完成');
     const { sessionId, requestId, epoch, seq, createdAt, organizingAccountId } = request;
     const data = { epoch, seq, createdAt, organizingAccountId, nativeMode: request.nativeMode,
       from: choice(request.from), target: choice(request.target), version: 0 };

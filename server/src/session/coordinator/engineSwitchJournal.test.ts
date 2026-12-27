@@ -147,6 +147,53 @@ it('试开不提供正式编号：提交后重启等待正式打开，补号后�
   db.exec('COMMIT');
 });
 
+function configuringSwitch(native: string | null) {
+  const { db, journal, segments, ready } = setup(native);
+  db.exec('BEGIN');
+  const result = journal.commit(ready, { epoch: 'e', lastTurnId: 't', deliveries: [] }, 7)!;
+  segments.apply(result.plan);
+  db.exec('COMMIT');
+  const configuring = journal.advance(result.intent, 'success', 8);
+  return { db, journal, segments, configuring };
+}
+
+it('正式打开未完成时再次切换在登记前给出明确错误', () => {
+  const { journal, segments, configuring } = configuringSwitch(null);
+  const current = segments.active('s')!;
+  expect(() => journal.begin({ ...request, requestId: 'again', seq: current.seq,
+    from: { ...target, native: current.native }, target: { ...from, native: null } }, 9))
+    .toThrow(/^当前引擎还没打开完成$/);
+  expect(journal.unfinished()).toEqual([configuring]);
+});
+
+it('补写的正式编号与试开编号相同时拒绝收尾', () => {
+  const { db, journal, segments, configuring } = configuringSwitch(null);
+  db.exec('BEGIN');
+  segments.bindNative('s', 1, proof.native);
+  db.exec('COMMIT');
+  expect(() => journal.advance(configuring, 'success', 9)).toThrow(/正式/);
+  expect(journal.unfinished()).toEqual([configuring]);
+});
+
+it('活动段编号偏离意图中已知的目标正式编号时拒绝收尾', () => {
+  const { db, journal, configuring } = configuringSwitch(target.native);
+  db.exec(`UPDATE binding_segments SET native='unexpected' WHERE s='s' AND seq=1`);
+  expect(() => journal.advance(configuring, 'success', 9)).toThrow(/正式/);
+  expect(journal.unfinished()).toEqual([configuring]);
+});
+
+it('同阶段旧版本不能收尾，保留新版本错误、时间和说明状态', () => {
+  const { db, journal, configuring } = configuringSwitch(target.native);
+  const retry = journal.advance(configuring, 'failure', 9);
+  expect(retry.phase).toBe('configuring');
+  expect(retry.version).toBeGreaterThan(configuring.version);
+  const read = () => db.prepare(`SELECT * FROM operations WHERE s='s' AND kind='switch-engine'`).get();
+  const saved = read();
+  expect(() => journal.advance(configuring, 'success', 10)).toThrow(/意图已变化/);
+  expect(read()).toEqual(saved);
+  expect(journal.advance(retry, 'success', 11).phase).toBe('done');
+});
+
 it('两个 SQLite 连接同时争用同一会话，仅一条切换意图能落库', async () => {
   const path = join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const db = new DatabaseSync(path);
