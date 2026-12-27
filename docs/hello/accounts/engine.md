@@ -33,7 +33,7 @@ paths:
 - 非 Claude 的 `POST /api/defaults` 调 `rememberEngineChoice`，Bootstrap 返回 `engineConfigs`。换号框按目标会话的引擎取[共享快照](account-snapshot.md)中的账号，展开模型下拉才加载目标账号的模型，优先读 engineConfigs 中的账号偏好，再用引擎默认值。服务端换号排空并等待退出，写新绑定后创建引擎并 loadSession。
 - Agy 先复制 `conversations/<nativeId>.db` 和存在的 -wal、-shm，源目录缺失的边文件从目标删除。新账号用原 id 调 session/load（`copyAgyConversation`、`engine/adapters/agy/`）。Pi 改 `PI_CODING_AGENT_DIR`，沿用原生文件。主会话启动前 `ensurePiCustomCapabilities`，用账号 models.json 的 sha256 指纹在空闲发送前经 `/cosyee-reload-models` 热重载模型配置，不重启进程，失败时要求重新打开会话（`engine/adapters/pi/`、`engine/adapters/pi/levels.ts`）。
 
-- Pi 虚拟机账号的模型预览、自动保存与能力刷新经 `vmRead` 在已运行的客体中完成，`models.json`、能力及压缩配置只写账号隔离目录。停机预览读旧清单，自动保存明确拒绝，后台跳过同步。手动测试连接按登记位置运行，无额度接口。
+- Pi 虚拟机账号的模型预览、自动保存与能力刷新经 `placement.vmFetch` 在已运行的客体中完成，`models.json`、能力及压缩配置只写账号隔离目录。停机预览读旧清单，自动保存明确拒绝，后台跳过同步。手动测试连接按登记位置运行，无额度接口。
 
 ### Codex
 

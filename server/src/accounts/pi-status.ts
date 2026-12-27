@@ -913,8 +913,9 @@ async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: str
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   timer.unref?.();
+  let res: Response | undefined;
   try {
-    const res = await request(endpoint, {
+    res = await request(endpoint, {
       method: 'GET',
       headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
       credentials: 'omit',
@@ -942,6 +943,7 @@ async function fetchPiJson(baseUrl: string, endpoint: string | null, apiKey: str
     throw new PiModelsFetchError('network', undefined, e instanceof Error ? e.message : String(e));
   } finally {
     clearTimeout(timer);
+    if (res?.body && !res.bodyUsed) await res.body.cancel().catch(() => {});
   }
 }
 

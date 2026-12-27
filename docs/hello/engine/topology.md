@@ -44,7 +44,7 @@ paths:
 - 虚拟机的启动、关闭与 7 类占用（`session`/`delegate`/`background`/`login`/`browser`/`node-test`/`account-test`）全部经 `VmLifecycle` 统一接线（旧 `borrow()` 已移除），业务代码不再直接调用 `vm.ensure()` 或 `vm.stop()`：`start: true` 占用按需启动并刷新空闲计时起点；`start: false` 后台读取（如额度、模型列表）全程经 `Placement.withDriver({ startVm: false })` → `NamespaceNetworks.ensure` → `vmGateways.create` → `openSandbox` 透传，不启动虚拟机也不重置空闲起点（读取建沙箱期间若有真实发送加入则补一次活动占用，以发送释放时刻重置空闲）；`NamespaceNetworks` 的定时核验、失败重试和切换节点后的恢复同样按 `startVm: false` 执行；出口处于 `applying` 时 `prepare()` 会加入正在进行的建立并等同一次结果（正在切换节点则照旧阻断），真实使用加入后台建立时先经 `GatewayDriver.hold()` 占住虚拟机再等（没运行就启动，等待期间空闲到点不停机），那次因虚拟机没运行而没建成就再建一次；只有取占用能启动虚拟机，重建按 `startVm: false` 执行，所以等待期间手动停机后真实使用直接报错，不会把虚拟机重新拉起；`publishStatus` 遇到 `fault`（如探测失败）保留活跃占用不清空，仅 `stopped`/`missing`/`unsupported` 清空；服务退出由 `processPlacement.ts` 的 `closePlacement()` 以单份 20 秒总时限统一收尾拓扑与虚拟机，收尾伊始调用 `VmLifecycle.beginShutdown()` 取消在途按需启动，超时或出错只记日志并照常释放锁。
 
 ## 出口规则
-- `RuntimePlacement.withDriver` 的非活动占用在虚拟机内提供 `vmFetch`，通过当前沙箱转发并受账号闸门控制；调用方要在回调里消费响应体。没有客体网络时不得改用本机请求。
+- `RuntimePlacement.withDriver` 只提供驱动、账号和路径。虚拟机后台请求走 [vmFetch / vmProbe](vm-delegates.md)，不借用可按需启动的会话请求。
 
 - 本机账号走本机网络，虚拟机账号没有绑定时不能联网。绑定后没有节点、网关故障或配置读不出来时一律断网，不回落直连。
 - 主动停止虚拟机时（`TopologyService` 主动停机或 `beginIntentionalStop()`），`NamespaceNetworks.reset('idle')` 作废旧 netns、网关和浏览器租约并让出口回到 `idle`，下次 `prepare`/`ensure` 重新建立并核验，核验失败照旧阻断；`missing` 和未经过主动停机的异常 `stopped` 仍标 `fault`。

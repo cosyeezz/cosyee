@@ -164,6 +164,28 @@ function nextData(socket: Socket) {
 }
 
 describe('账号放置', () => {
+  it('后台占用期间更换出口即拒绝，释放占用且不访问新旧网络', async () => {
+    const f = setup();
+    const release = vi.fn();
+    f.registry.options.sandbox!.vmUse.acquire = async () => {
+      f.change('ok', 'other');
+      return { release };
+    };
+    await expect(f.p.vmFetch(ref, 'https://example.invalid/')).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+    expect(release).toHaveBeenCalledOnce();
+    expect(f.vmFetch).not.toHaveBeenCalled();
+    expect(f.hostFetch).not.toHaveBeenCalled();
+  });
+
+  it('后台沙箱缺少网络时不借用本机请求', async () => {
+    const f = setup();
+    const sandbox = f.registry.options.sandbox!;
+    const connect = sandbox.connect!;
+    sandbox.connect = async (...args) => ({ ...await connect(...args), fetch: undefined });
+    await expect(f.p.vmFetch(ref, 'https://example.invalid/')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+    expect(f.hostFetch).not.toHaveBeenCalled();
+  });
+
   it.each(['blocked', 'fault', 'applying'] as const)('%s 拒绝全部出口并且不启动直连', async (state) => {
     const f = setup();
     const port = await freePort();

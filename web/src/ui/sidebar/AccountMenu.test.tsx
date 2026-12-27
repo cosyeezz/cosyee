@@ -809,6 +809,18 @@ describe('账号悬浮详情卡', () => {
     expect(card()).toBeNull();
   });
 
+  it('未安装本机 DeepSeek 时仍展示虚拟机账号', () => {
+    const snap = accountStore.getSnapshot()!;
+    const guest = withMockQuota({ family: 'dsh', id: 'guest', label: '客体余额账号', place: 'vm', active: false,
+      isDefault: false, login: snap.rows[0].login, plan: null, email: null, authMode: 'apiKey', origin: null,
+      disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12, displayGroupId: null,
+      unifiedQuota: { family: 'dsh', windows: [], sampledAt: null, unavailableReason: 'no_data' },
+      quota: { status: 'unknown', value: null, checkedAt: null, fetchedAt: null } });
+    act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [],
+      families: { dsh: { ...snap.families.dsh, installed: false } }, upserts: [guest] }));
+    expect(rowOf('客体余额账号')).toBeDefined();
+  });
+
   it.each(['host', 'vm'] as const)('CodeBuddy %s 观测不使用积分的重置点，虚拟机不要求本机安装', async place => {
     const snap = accountStore.getSnapshot()!;
     const first = snap.rows[0];

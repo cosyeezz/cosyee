@@ -5,6 +5,7 @@ import { DSH_PACKAGE } from '../../delegate/dsh.js';
 import { NODE_RANGE } from '../adapters/dsh/profile.js';
 import { checkInstall } from '../../vm/install.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
+import type { LocalDualRuntime } from './localTypes.js';
 import { vmRuntimeBridge } from '../../vm/runtimeBridge.js';
 import { createVmHost } from '../../vm/vm.js';
 import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall, type RouteResolver, type VmHost } from '../contract.js';
@@ -49,6 +50,26 @@ export function routeBindings(
     namespaceOf,
     info,
     onChange: route.onChange,
+  };
+}
+
+export function accountVmIO(lifecycle: Pick<VmLifecycle, 'status' | 'onStatus'> | undefined,
+    placement: () => Pick<LocalDualRuntime['registry']['placement'], 'vmFetch' | 'vmProbe'>) {
+  const vmRunning = () => lifecycle?.status().state === 'running';
+  const ref = (type: 'pi' | 'dsh' | 'codebuddy', accountId: string): AccountRef => ({ machine: 'local', type, accountId });
+  const requests = (type: Parameters<typeof ref>[0]) => ({
+    vmRunning,
+    vmFetch: (id: string, url: string, init?: RequestInit) => placement().vmFetch(ref(type, id), url, init),
+  });
+  return {
+    vmRunning,
+    pi: requests('pi'),
+    dsh: requests('dsh'),
+    codebuddy: {
+      vmRunning,
+      vmProbe: (id: string, signal?: AbortSignal) => placement().vmProbe(ref('codebuddy', id), 'codebuddy', ['--acp'], signal),
+    },
+    checkin: { ...requests('codebuddy'), onVmChange: (cb: () => void) => lifecycle?.onStatus(cb) },
   };
 }
 

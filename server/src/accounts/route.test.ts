@@ -75,6 +75,7 @@ describe('createRouteResolver', () => {
     });
 
     expect(resolver.routeOf(ref('codex', 'a1'))).toEqual({ place: 'vm', via: 'direct' });
+    expect(() => resolver.routeOf(ref('unknown', 'a2'))).toThrow('未登记的引擎类型');
     for (const type of MAIN_ENGINE_IDS) {
       const id = 'a2';
       if (supportsVm(type)) {
@@ -205,7 +206,7 @@ describe('createRouteResolver', () => {
     });
 
     // 8a. hostOnly 与 networkProblem 同时命中 -> hostOnly 的 UNSUPPORTED 优先于 EGRESS_BLOCKED
-    for (const type of MAIN_ENGINE_IDS.filter(t => !supportsVm(t))) try {
+    for (const type of [...MAIN_ENGINE_IDS.filter(t => !supportsVm(t)), 'unknown']) try {
       resolver.routeOf(ref(type, 'c1'));
       expect.unreachable();
     } catch (e) {

@@ -92,7 +92,7 @@ export interface PiAccountsDeps {
   /** 该账号运行在虚拟机里（走新引擎，不受 hostBlocked 与本机 CLI 缺失阻断） */
   isVmAccount?: (accountId: string) => boolean;
   vmRunning?: () => boolean;
-  vmRead?<T>(id: string, read: (fetcher: PiFetch) => Promise<T>): Promise<T>;
+  vmFetch?(id: string, url: string, init: RequestInit): Promise<Response>;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
   vmLogin?: Pick<VmLogin, 'page'> & {
@@ -708,19 +708,17 @@ export class PiAccounts implements PiAccountSource {
     return this.db.placeOf({ family: 'pi', id }) === 'vm' || !!this.deps.isVmAccount?.(id);
   }
 
-  private guestRead<T>(id: string, read: (fetcher: PiFetch) => Promise<T>): Promise<T> {
-    if (!this.deps.vmRead || !this.deps.vmRunning) throw new PiModelManagementError('虚拟机模型读取不可用');
-    return this.deps.vmRead(id, fetcher => {
-      if (!fetcher) throw new PiModelManagementError('虚拟机模型读取不可用');
-      return read(fetcher);
-    });
+  private modelRequest(id: string): PiFetch {
+    const { vmFetch, vmRunning } = this.deps;
+    if (!vmFetch || !vmRunning?.()) throw new PiModelManagementError('虚拟机模型读取不可用');
+    return (url, init) => vmFetch(id, url, init);
   }
 
   async prepareGuestModels(id: string, dir: string, refresh: boolean) {
     const account = this.accountFor(id);
     if (account?.dir !== dir || this.db.placeOf({ family: 'pi', id }) !== 'vm') throw new PiModelManagementError('虚拟机账号不可用');
     if (account.provider !== PI_CUSTOM_PROVIDER || this.deps.vmRunning?.() === false) return;
-    await this.guestRead(id, fetcher => ensurePiCustomCapabilities(dir, refresh, vmAccountRoot('pi'), fetcher));
+    await ensurePiCustomCapabilities(dir, refresh, vmAccountRoot('pi'), this.modelRequest(id));
   }
 
   async manageModels(id: string, request: Parameters<typeof managePiCustomModels>[1]) {
@@ -738,9 +736,7 @@ export class PiAccounts implements PiAccountSource {
         if (request.action === 'save') throw new PiModelManagementError('虚拟机未运行，无法同步模型');
         return await managePiCustomModels(account.dir, { action: 'read' }, root);
       }
-      const result = vm && network
-        ? await this.guestRead(id, fetcher => managePiCustomModels(account.dir, request, root, fetcher))
-        : await managePiCustomModels(account.dir, request, root);
+      const result = await managePiCustomModels(account.dir, request, root, vm && network ? this.modelRequest(id) : undefined);
       if (request.action === 'save') this.deps.resetAccount?.(id);
       return result;
     } catch (error) {

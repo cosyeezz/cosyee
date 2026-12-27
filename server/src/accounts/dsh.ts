@@ -43,7 +43,7 @@ import {
 } from './dsh-status.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
-import { fault } from '../engine/contract.js';
+import { EngineFault, fault } from '../engine/contract.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
 import { guestLogin, type DshVmLogin } from './dsh-vm-login.js';
@@ -125,7 +125,7 @@ interface LoginJob {
 export interface DshAccountsDeps {
   vmLogin?: DshVmLogin;
   vmRunning?(): boolean;
-  withVmFetch?(id: string, read: (fetch: DshFetch) => Promise<DshProbeResult>): Promise<DshProbeResult>;
+  vmFetch?(id: string, url: string, init: RequestInit): Promise<Response>;
   store: StateStore;
   activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
@@ -567,7 +567,7 @@ export class DshAccounts {
     if (!row?.dir || row.generation !== generation || row.disabled || row.hiddenIdentity || row.removedAt !== null) return false;
     const dir = row.dir;
     const vm = row.place === 'vm';
-    if (vm && (!this.deps.vmRunning?.() || !this.deps.withVmFetch || !ownsVmDirectory('dsh', dir))) return false;
+    if (vm && (!this.deps.vmRunning?.() || !this.deps.vmFetch || !ownsVmDirectory('dsh', dir))) return false;
     const creds = readDshCredentials(dir);
     const meta = readDshAccountMeta(dir);
     const credKey = this.credKey(dir, creds, meta);
@@ -585,14 +585,12 @@ export class DshAccounts {
     const use = acquireAccountUse(this.db, key, 'collection');
     if (!use) return false;
     const result = (async () => {
-      const res = vm
-        ? await this.deps.withVmFetch!(id, fetch => this.probeDir(dir, signal, at, credKey, fetch))
-        : await this.probeDir(dir, signal, at, credKey);
+      const res = await this.probeDir(dir, signal, at, credKey, vm ? id : undefined);
       if (vm && !this.deps.vmRunning?.()) return false;
       if (this.disposed || signal.aborted || this.isLoggingIn(id) || credKey !== this.credKey(dir)) return false;
       const revision = this.db.revision;
       const current = this.db.get(key);
-      if (!current || current.generation !== generation || current.disabled || current.removedAt !== null
+      if (!current || current.generation !== generation || current.place !== row.place || current.disabled || current.removedAt !== null
         || current.hiddenIdentity || current.dir !== dir || current.identityHash !== row.identityHash
         || (current.observation?.login.checkedAt ?? -1) > at
         || (current.observation?.quota.checkedAt ?? -1) > at) return false;
@@ -655,12 +653,14 @@ export class DshAccounts {
   }
 
   /** 发请求读 JSON（限长、不跟随跳转）；401 → unauthorized */
-  private async requestJson(url: string, init: RequestInit, signal?: AbortSignal, fetch = this.fetchFn): Promise<unknown> {
+  private async requestJson(url: string, init: RequestInit, signal?: AbortSignal, vmId?: string): Promise<unknown> {
     const timeout = AbortSignal.timeout(this.requestTimeoutMs);
     let res: Response;
     try {
-      res = await fetch(url, { ...init, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    } catch {
+      const options: RequestInit = { ...init, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
+      res = vmId === undefined ? await this.fetchFn(url, options) : await this.deps.vmFetch!(vmId, url, options);
+    } catch (e) {
+      if (vmId !== undefined && e instanceof EngineFault) throw e;
       throw new DshPlatformError('network');
     }
     if (res.status === 401) {
@@ -674,7 +674,8 @@ export class DshAccounts {
     let text: string;
     try {
       text = await res.text();
-    } catch {
+    } catch (e) {
+      if (vmId !== undefined && e instanceof EngineFault) throw e;
       throw new DshPlatformError('network');
     }
     if (text.length > BODY_MAX) throw new DshPlatformError('protocol');
@@ -686,14 +687,14 @@ export class DshAccounts {
   }
 
   /** 开放平台请求：解外壳；40003 = 令牌失效 */
-  private async platformCall(pathname: string, init: { method: 'GET' | 'POST'; token?: string; body?: unknown }, signal?: AbortSignal, guestFetch?: DshFetch): Promise<unknown> {
-    const headers: Record<string, string> = guestFetch ? platformClientHeaders(null) : { ...this.clientHeaders() };
+  private async platformCall(pathname: string, init: { method: 'GET' | 'POST'; token?: string; body?: unknown }, signal?: AbortSignal, vmId?: string): Promise<unknown> {
+    const headers: Record<string, string> = vmId !== undefined ? platformClientHeaders(null) : { ...this.clientHeaders() };
     if (init.token) headers['x-dsh-auth-token'] = init.token;
     if (init.body !== undefined) headers['content-type'] = 'application/json';
     const raw = await this.requestJson(
       `${this.platform}${pathname}`,
       { method: init.method, headers, ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}) },
-      signal, guestFetch,
+      signal, vmId,
     );
     const r = unwrapPlatform(raw);
     if (r.ok) return r.data;
@@ -701,14 +702,14 @@ export class DshAccounts {
     throw new DshPlatformError('protocol', r.message ? `平台返回：${r.message.slice(0, 120)}` : undefined);
   }
 
-  private async apiBalance(apiKey: string, signal?: AbortSignal, at = this.now(), guestFetch?: DshFetch): Promise<DshQuota | null> {
-    const raw = await this.requestJson(`${this.api}/user/balance`, { method: 'GET', headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' } }, signal, guestFetch);
+  private async apiBalance(apiKey: string, signal?: AbortSignal, at = this.now(), vmId?: string): Promise<DshQuota | null> {
+    const raw = await this.requestJson(`${this.api}/user/balance`, { method: 'GET', headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' } }, signal, vmId);
     return parseApiBalance(raw, at);
   }
 
   /** 探测一个账号目录：不调用模型 */
-  async probeDir(dir: string, signal?: AbortSignal, at = this.now(), expectedKey?: string, guestFetch?: DshFetch): Promise<DshProbeResult> {
-    if (!guestFetch && ownsVmDirectory('dsh', dir)) return { kind: 'error' };
+  async probeDir(dir: string, signal?: AbortSignal, at = this.now(), expectedKey?: string, vmId?: string): Promise<DshProbeResult> {
+    if (vmId === undefined && ownsVmDirectory('dsh', dir)) return { kind: 'error' };
     const creds = readDshCredentials(dir);
     const meta = readDshAccountMeta(dir);
     if (expectedKey && this.credKey(dir, creds, meta) !== expectedKey) return { kind: 'error' };
@@ -717,15 +718,17 @@ export class DshAccounts {
       if (creds.authMode === 'account' && creds.token) {
         const token = creds.token;
         const [profileRes, summaryRes] = await Promise.allSettled([
-          this.platformCall('/auth-api/v0/users/current', { method: 'GET', token }, signal, guestFetch),
-          this.platformCall('/api/v0/users/get_user_summary', { method: 'GET', token }, signal, guestFetch),
+          this.platformCall('/auth-api/v0/users/current', { method: 'GET', token }, signal, vmId),
+          this.platformCall('/api/v0/users/get_user_summary', { method: 'GET', token }, signal, vmId),
         ]);
         const profile = profileRes.status === 'fulfilled' ? parseAccountProfile(profileRes.value) : null;
         const identityHash = profile?.userId ? computeDshIdentityHash({ authMode: 'account', userId: profile.userId }) : null;
-        for (const r of [profileRes, summaryRes]) {
-          if (r.status === 'rejected' && r.reason instanceof DshPlatformError && r.reason.kind === 'unauthorized') {
-            return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash };
-          }
+        const results = [profileRes, summaryRes];
+        for (const r of results) {
+          if (r.status === 'rejected' && r.reason instanceof EngineFault) throw r.reason;
+        }
+        if (results.some(r => r.status === 'rejected' && r.reason instanceof DshPlatformError && r.reason.kind === 'unauthorized')) {
+          return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash };
         }
         if (profileRes.status === 'rejected' && summaryRes.status === 'rejected') return { kind: 'error' };
         const quota = summaryRes.status === 'fulfilled' ? parseAccountSummary(summaryRes.value, at) : null;
@@ -740,11 +743,12 @@ export class DshAccounts {
       if (creds.authMode === 'apiKey' && creds.apiKey) {
         // 自定义 Base URL：中转没有统一的余额接口，只看凭据
         if (meta?.baseUrl) return { kind: 'ok', loggedIn: true, contact: null, quota: null, identityHash: null };
-        const quota = await this.apiBalance(creds.apiKey, signal, at, guestFetch);
+        const quota = await this.apiBalance(creds.apiKey, signal, at, vmId);
         return { kind: 'ok', loggedIn: true, contact: null, quota, identityHash: null };
       }
       return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash: null };
     } catch (e) {
+      if (e instanceof EngineFault) throw e;
       if (e instanceof DshPlatformError && e.kind === 'unauthorized') {
         return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash: null };
       }

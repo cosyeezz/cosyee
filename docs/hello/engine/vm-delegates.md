@@ -9,7 +9,7 @@ paths:
 # V2 委派和 VM 放置
 
 - 仅声明 `skillLoopback` 的 Claude 适配器获技能端口。CodeBuddy 分别挂载 auth 和 `.codebuddy`，`assemble.directory` 复核 `site.isolatedRoot` 后以隔离账号根定位原生记录，不拿子挂载当 HOME。
-- `placement.vmFetch` / `vmProbe` 只接受客体路由，后台租约禁止启动，建沙箱传 `startVm: false`，占用保持到响应体结束或进程退出；`withSandboxIO` 的后台 spawn 也不得申请启动。
+- `virtualPlacement.accountVmIO` 为 Pi 模型、DeepSeek 余额和 CodeBuddy 签到装配 `placement.vmFetch`，为 CodeBuddy 探测装配 `vmProbe`，与 Codex 共用运行状态。`backgroundGate` 取得账号和后台占用，`backgroundClient` 复核客体位置和出口；缺少客体网络或位置变化即拒绝，不回落本机。建沙箱传 `startVm: false`，占用保持到响应体读完、取消或进程退出；`withSandboxIO` 的后台 spawn 也不得申请启动。
 - 虚拟机技能接口：`runtime/sandbox.ts` 仅为带技能的持久会话接受 `host.api`，经宿主归属校验后按会话授权。`vm/sandbox.ts` 启动时预留宿主指定端口的 uid 规则，授权后才让 `engine-host/ports.ts` 监听，客体访问 127.0.0.1 经 DNAT 和 `vm.loopback` 到宿主；最后一个授权释放时断流并撤监听。指定非回环网卡时提示原因，不发地址或令牌。目前仅 Claude 驱动请求这对环境变量。
 - `engine/resources/external.ts` 对客体外部 MCP 逐项检查，回环地址、Windows 可执行文件和挂载外的完整 Windows 路径在清单显示失败原因，不影响其他服务。项目和常驻技能目录内的路径转换为客体路径，裸命令由客体查找，不替换正文。
 
@@ -39,7 +39,6 @@ V2 委派停止时，stopped 表示宿主停止等待。当前任务列表的 st
 - 本机账号忽略残留节点绑定。委派目录先换算到本机路径，目标账号在虚拟机时校验可映射性，实际启动再按最终账号转为客体路径。浏览器按请求身份分派：登录身份和绑定分组的身份走虚拟机，本机入口再经门禁复核，不能靠伪造提示绕过绑定。
 - `virtualPlacement.ts` 的 `codebuddyGuest` 声明客体 npm 包 `@tencent-ai/codebuddy-code`、命令 `codebuddy` 与固定版本，复用 `checkInstall` 和 `CliManager`；安装描述不解锁账号，也不触发首次下载。
 - 虚拟机（`processPlacement.ts` 的 `VM_SETTING` 固定 CLI 版本）使用当前服务根下的 `cosyee-engine-v2` 专用发行版，需要已构建的 `engine-host`。未安装也能启动服务。首次安装命令行只由虚拟机页发起。沙箱入口检查 `/opt/engine/cli-*/bin/<命令>`；未装报 `VM_CLI_REQUIRED` 并引导到虚拟机页，已有旧版则走沙箱网络更新，失败沿用旧版，同一目标版本暂停自动重试 10 分钟。后台读取（模型、额度）遇到待更新的旧版不下载，会话正在更新时也不跟着等，保留旧值，等打开会话时再更新；虚拟机登录与打开会话一样会更新。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。
-- `RuntimePlacement.withVmFetch` 只提供当前账号沙箱的网络请求，复用 `withDriver(startVm:false)`，后台占用覆盖打开沙箱和读取响应体；缺少沙箱网络或占用服务时拒绝，不回退本机。
 - DeepSeek 的 `dshGuest` 在 `virtualPlacement.ts` 复用本机包名和驱动 Node 范围，固定为驱动已核对的 0.3.0-rc.3。`engine/spec.ts` 的 DeepSeek 主会话与委派都允许沙箱资源，客体在 `/home/engine/.dsh` 读写会话与用量，主会话不新增技能接口身份。本机和客体 ACP 启动均由 `dsh/profile.ts` 的 `patchArgs` 生成停用插件列表。
 - `/api/vm-cli` 仅界面会话可用。GET 不启动虚拟机，POST 只按需启动已启用的虚拟机，使用虚拟机自身网络和空白环境，DELETE 取消。每个虚拟机的 `CliManager` 统一管理手动安装和自动更新，停机先取消任务再释放虚拟机。
 - `server/src/engine/host/processPlacement.ts` 使用 `TopologyStore` 的读校验与写锁，`virtualPlacement.ts` 复用现有网关和运行桥。停止先释放会话、网络及自有 VM 再释放锁。配置损坏时拓扑接口返回 503，浏览器打开请求由门禁说明恢复原因。

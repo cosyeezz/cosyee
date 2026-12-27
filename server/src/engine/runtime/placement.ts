@@ -302,7 +302,7 @@ export class RuntimePlacement implements Placement {
   async withDriver<T>(
     ref: AccountRef,
     options: { startVm?: boolean },
-    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap; vmFetch?: (input: string, init: RequestInit) => Promise<Response> }, guestFetch?: typeof globalThis.fetch) => Promise<T>,
+    fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap }) => Promise<T>,
   ): Promise<T> {
     if (options.startVm === false) {
       const target = this.resolve(ref);
@@ -314,14 +314,8 @@ export class RuntimePlacement implements Placement {
         );
         try {
           const readOpts = { startVm: false as const };
-          const { driver, account, paths, client } = await this.site(ref, await this.prepare(ref, readOpts), true, readOpts);
-          // 后台读取在本次占用和沙箱内消费响应体，不能经普通 fetch 重新拉起虚拟机。
-          const vmFetch = (input: string, init: RequestInit) => forwardFetch(this.forwarding, ref, init?.signal, async signal => {
-            this.check(ref, target);
-            if (!client?.fetch) throw blocked();
-            return client.fetch(input, { ...init, signal });
-          });
-          return await fn({ driver, account, paths, vmFetch }, client?.fetch);
+          const { driver, account, paths } = await this.site(ref, await this.prepare(ref, readOpts), true, readOpts);
+          return await fn({ driver, account, paths });
         } finally {
           lease.release();
         }
@@ -329,19 +323,6 @@ export class RuntimePlacement implements Placement {
     }
     const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
     return await fn({ driver, account, paths });
-  }
-
-  /** 账号后台请求：租约覆盖响应体读取，只允许已运行的虚拟机，不借用本机网络。 */
-  async withVmFetch<T>(ref: AccountRef, read: (fetch: typeof globalThis.fetch) => Promise<T>): Promise<T> {
-    const target = this.resolve(ref);
-    if (target.mode !== 'vm' || !this.options.sandbox?.vmUse) throw blocked();
-    return this.withDriver(ref, { startVm: false }, async (_, fetch) => {
-      if (!fetch) throw blocked();
-      return read((input, init) => {
-        this.check(ref, target);
-        return fetch(input, init);
-      });
-    });
   }
 
   /** 已建好驱动（含正在建）的账号 */
@@ -394,11 +375,11 @@ export class RuntimePlacement implements Placement {
   }
 
   // 只用于已登记的客体账号。占用随响应体或进程释放，不能因等待排空或位置变更回落到本机。
-  private backgroundGate(): Pick<AccountGate, 'enter'> {
+  private backgroundGate(target: PlacementTarget): Pick<AccountGate, 'enter'> {
     return { enter: async (ref, holder, signal) => {
+      if (!this.options.sandbox?.vmUse || target.mode !== 'vm') throw blocked();
       const leave = await this.forwarding.enter(ref, holder, signal);
       try {
-        if (!this.options.sandbox || this.resolve(ref).mode !== 'vm') throw blocked();
         const lease = await this.options.sandbox.vmUse.acquire(
           { kind: 'background', id: `io:${accountKey(ref)}` }, { start: false, signal });
         return () => { lease.release(); leave(); };
@@ -406,10 +387,11 @@ export class RuntimePlacement implements Placement {
     } };
   }
 
-  private async backgroundClient(ref: AccountRef, signal: AbortSignal) {
+  private async backgroundClient(ref: AccountRef, expected: PlacementTarget, signal: AbortSignal) {
     const opts = { startVm: false };
+    if (!same(expected, this.resolve(ref))) throw blocked();
     const target = await this.prepare(ref, opts);
-    if (target.mode !== 'vm') throw blocked();
+    if (target.mode !== 'vm' || !same(expected, target)) throw blocked();
     const { client } = await this.site(ref, target, true, opts);
     this.check(ref, target);
     if (signal.aborted) throw fault('CANCELLED', '账号操作已取消');
@@ -417,16 +399,18 @@ export class RuntimePlacement implements Placement {
   }
 
   async vmFetch(ref: AccountRef, url: string, init?: RequestInit) {
-    return forwardFetch(this.backgroundGate(), ref, init?.signal, async signal => {
-      const fetch = (await this.backgroundClient(ref, signal))?.fetch;
+    const target = this.resolve(ref);
+    return forwardFetch(this.backgroundGate(target), ref, init?.signal, async signal => {
+      const fetch = (await this.backgroundClient(ref, target, signal))?.fetch;
       if (!fetch) throw fault('UNSUPPORTED', '虚拟机请求不可用');
       return fetch(url, { ...init, signal });
     });
   }
 
   async vmProbe(ref: AccountRef, command: string, args: readonly string[], input?: AbortSignal) {
-    return forwardSpawn(this.backgroundGate(), ref, input, async signal => {
-      const spawn = (await this.backgroundClient(ref, signal))?.backgroundSpawn;
+    const target = this.resolve(ref);
+    return forwardSpawn(this.backgroundGate(target), ref, input, async signal => {
+      const spawn = (await this.backgroundClient(ref, target, signal))?.backgroundSpawn;
       if (!spawn) throw fault('UNSUPPORTED', '虚拟机账号探测不可用');
       return spawn(command, args, { signal });
     });

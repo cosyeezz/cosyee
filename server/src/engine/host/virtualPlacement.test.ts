@@ -24,9 +24,31 @@ vi.mock('../../vm/runtimeBridge.js', async importOriginal => {
     return real.vmRuntimeBridge(...args);
   } };
 });
-const { CLAUDE_GUEST_INSTALL, placementVm, virtualPlacement } = await import('./virtualPlacement.js');
+const { accountVmIO, CLAUDE_GUEST_INSTALL, placementVm, virtualPlacement } = await import('./virtualPlacement.js');
 
 afterEach(() => { vi.unstubAllEnvs(); created.length = 0; bridgeOpts.length = 0; });
+
+it('三类后台装配按账号类型转发，和 Codex、签到共用运行状态', async () => {
+  let running = false;
+  const onStatus = vi.fn(() => vi.fn());
+  const vmFetch = vi.fn(async () => new Response(null));
+  const vmProbe = vi.fn(async () => { throw Error('模拟结束'); });
+  const io = accountVmIO({ status: () => ({ kind: 'wsl2', state: running ? 'running' : 'stopped' }), onStatus }, () => ({ vmFetch, vmProbe }));
+  for (running of [false, true, false]) {
+    for (const service of [io, io.pi, io.dsh, io.checkin, io.codebuddy]) expect(service.vmRunning()).toBe(running);
+  }
+  const notify = vi.fn();
+  io.checkin.onVmChange(notify);
+  expect(onStatus).toHaveBeenCalledWith(notify);
+  running = true;
+  const signal = new AbortController().signal;
+  for (const [service, type] of [[io.pi, 'pi'], [io.dsh, 'dsh'], [io.checkin, 'codebuddy']] as const) {
+    await service.vmFetch('one', 'test', { signal });
+    expect(vmFetch).toHaveBeenLastCalledWith({ machine: 'local', type, accountId: 'one' }, 'test', { signal });
+  }
+  await expect(io.codebuddy.vmProbe('two', signal)).rejects.toThrow('模拟结束');
+  expect(vmProbe).toHaveBeenCalledWith({ machine: 'local', type: 'codebuddy', accountId: 'two' }, 'codebuddy', ['--acp'], signal);
+});
 
 it('默认用固定名，设了 COSYEE_ENGINE_VM_NAME 就换名和磁盘目录', () => {
   vi.stubEnv('COSYEE_ENGINE_VM_NAME', '');

@@ -453,20 +453,22 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const bindings = { namespaceOf: (r: { accountId: string }) => vm(r.accountId) ? 'direct' : null,
       info: () => ({ mode: 'direct', placement: 'vm', state: 'ok' } as const), onChange: () => () => {} };
     const starts: DriverStart[] = [];
-    let running = true, leases = 0;
+    let running = true, leases = 0, moved = false, moveOnAcquire = false, requests = 0;
     const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: {} as never, ...placed,
       createAppTools: o => ({ ...createAppTools(o), resources: createTestResources({ skills: [], mcp: [] }) }),
       installed: () => ({ available: true }),
       routing: { machine: 'local', gate: new RuntimeGate(), bindings,
-        route: createRouteResolver({ placeOf: r => vm(r.accountId) ? 'vm' : 'host', bindings }),
+        route: createRouteResolver({ placeOf: r => !moved && vm(r.accountId) ? 'vm' : 'host', bindings }),
         sandbox: { paths: { toGuest: () => '/project', toHost: () => tmp },
           vmUse: { async acquire(_, o) {
+            if (moveOnAcquire) moved = true;
             if (!running && !o.start) throw fault('vm_not_running', '已停止');
             running = true; leases++; return { release() { leases--; } };
           } }, network: { async ensure() { return { netns: 'test' }; } },
           async connect(...args) {
             return { ...await connectSandbox(...args), fetch: async () => {
               expect(leases).toBeGreaterThan(0);
+              requests++;
               return new Response('guest');
             } };
           },
@@ -512,9 +514,19 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       }
       const models = await engine.models({ account });
       expect(models.length).toBeGreaterThan(0);
-      const read = () => runtime.registry.placement.withDriver(account, { startVm: false }, async ({ vmFetch }) =>
-        (await vmFetch!('https://example.invalid/models', {})).text());
-      expect(await read()).toBe('guest');
+      const read = () => runtime.registry.placement.vmFetch(account, 'https://example.invalid/models');
+      const response = await read();
+      expect(leases).toBe(1);
+      expect(await response.text()).toBe('guest');
+      expect(leases).toBe(0);
+      const cancelled = await read();
+      expect(leases).toBe(1);
+      await cancelled.body!.cancel();
+      expect(leases).toBe(0);
+      moveOnAcquire = true;
+      await expect(read()).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+      moveOnAcquire = moved = false;
+      expect(requests).toBe(2);
       expect(leases).toBe(0);
       expect(host.children).toHaveLength(0);
       running = false;

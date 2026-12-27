@@ -98,7 +98,7 @@ export function AccountMenu({ account, initialOpen = false }: AccountMenuProps) 
     agy: lists.agy.installed ? lists.agy.list : null,
     codex: lists.codex.installed || lists.codex.list.length ? lists.codex.list : null,
     codebuddy: lists.codebuddy.installed || lists.codebuddy.list.length ? lists.codebuddy.list : null,
-    dsh: lists.dsh.installed ? lists.dsh.list : null,
+    dsh: lists.dsh.installed || lists.dsh.list.length ? lists.dsh.list : null,
   }), [mounted, lists, display, now]);
   const vaultRow = vaultStatus ? vaultTone(vaultStatus) : null;
   const showManager = () => {

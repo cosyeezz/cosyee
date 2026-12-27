@@ -427,11 +427,11 @@ function guestSetup(timeout = 5000, missing = false) {
   const modelCalls: string[] = [];
   const manager = new PiAccounts({ ...s.deps, resolvePi: () => null, spawnHelper: host, fetchModels: host, loginBlocked: host,
     vmRunning: () => running, hostBlocked: host,
-    vmRead: (_, read) => read(async (url, init) => {
+    vmFetch: async (_, url, init) => {
       modelCalls.push(new URL(url).search);
       expect(new Headers(init.headers).has('authorization')).toBe(true);
       return Response.json({ data: [{ id: 'next' }] });
-    }),
+    },
     baseEnv: { HTTPS_PROXY: 'discard', OPENAI_API_KEY: 'discard' },
     vmLogin: { start: (id, signal, argv) => sandbox.start(family, id, signal, argv),
       fetch: (id, url, init) => sandbox.fetch(family, id, url, init),

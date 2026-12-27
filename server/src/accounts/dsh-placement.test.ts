@@ -84,10 +84,10 @@ it('余额请求期间换用目标位置已有账号，旧账号的结果不能�
   const target = { family: 'dsh', id: 'local001' } as const;
   const writes = vi.spyOn(store.accountDb, 'write');
   onTestFinished(() => { writes.mockRestore(); });
-  const acc = new DshAccounts({ store, vmRunning: () => true, withVmFetch: (_, read) => read(async () => {
+  const acc = new DshAccounts({ store, vmRunning: () => true, vmFetch: async () => {
     store.accountDb.write([{ op: 'replaceMoved', from: key, to: target, at: Date.now() }]);
     return Response.json({ is_available: true, balance_infos: [] });
-  }) });
+  } });
   onTestFinished(() => acc.dispose());
   expect(await acc.refreshSnapshot(key.id, 1, new AbortController().signal)).toBe(false);
   expect(store.accountDb.placeOf(key)).toBeUndefined();
@@ -137,10 +137,11 @@ it('网页账号身份与钱包共用客体读取，宿主没有命令行或网�
   store.accountDb.write([{ op: 'patch', key, patch: { identityHash } }]);
   const resolveDsh = vi.fn(() => null), fetch = vi.fn<DshFetch>();
   const calls: string[] = [];
-  const acc = new DshAccounts({ store, resolveDsh, fetch, vmRunning: () => true, withVmFetch: (_, read) => read(async url => {
+  const acc = new DshAccounts({ store, resolveDsh, fetch, vmRunning: () => true, vmFetch: async (id, url) => {
+    expect(id).toBe(key.id);
     calls.push(new URL(url).pathname);
     return Response.json({ code: 0, data: { biz_data: url.endsWith('/current') ? { id: 'one' } : { normal_wallets: [{ currency: 'CNY', balance: '12' }] } } });
-  }) });
+  } });
   onTestFinished(() => acc.dispose());
   await acc.triggerRefresh(key.id);
   expect(calls.sort()).toEqual(['/api/v0/users/get_user_summary', '/auth-api/v0/users/current']);
@@ -157,7 +158,7 @@ it.each([true, false])('本机安装=%s：跨位置同身份分别展示，停�
   const runTest = vi.fn(async () => ({ ok: true, model: 'base', ms: 1 }));
   const resolveDsh = vi.fn(() => installed ? 'fake' : null);
   const acc = new DshAccounts({ store, resolveDsh, fetch: host, runTest, vmRunning: () => running,
-    hostBlocked: () => '禁止本机请求', withVmFetch: async (_id, read) => read(guest) });
+    hostBlocked: () => '禁止本机请求', vmFetch: guest });
   onTestFinished(() => acc.dispose());
   expect(acc.list({ probe: false }).list.map(a => a.id)).toEqual(installed ? ['local001', key.id] : [key.id]);
   expect(acc.activeId()).toBe(installed ? 'local001' : key.id);
@@ -178,6 +179,10 @@ it.each([true, false])('本机安装=%s：跨位置同身份分别展示，停�
   expect(restarted.quotaSnapshots()[0]?.quota.wallets[0].total).toBe(8);
   expect(restarted.list({ probe: false }).list.find(a => a.id === key.id)?.quota?.wallets[0].total).toBe(8);
   running = true;
+  const beforeProbe = store.accountDb.get(key)?.observation;
+  guest.mockImplementationOnce(async () => { throw fault('vm_not_running', '未就绪'); });
+  expect(await refresh()).toBe(false);
+  expect(store.accountDb.get(key)?.observation).toEqual(beforeProbe);
   guest.mockImplementationOnce(async () => { running = false; throw Error('停机'); });
   expect(await refresh()).toBe(false);
   expect(store.accountDb.get(key)?.observation?.quota).toEqual(old?.quota);
@@ -199,7 +204,7 @@ it.each([[true, true], [true, false], [false, false]])('真实装配跨位置：
     info: () => ({ mode: 'direct', placement: 'vm', state: blocked ? 'fault' : 'ok' } as const), onChange: () => () => {} };
   const starts: DriverStart[] = [];
   const acc = new DshAccounts({ store, resolveDsh: () => 'fake', vmRunning: () => running,
-    withVmFetch: (_, read) => runtime.registry.placement.withVmFetch(ref(true), read) });
+    vmFetch: (accountId, url, init) => runtime.registry.placement.vmFetch({ ...ref(true), accountId }, url, init) });
   const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: {} as never,
     dsh: { accounts: acc, install: guest.options.install }, installed: () => ({ available: true }),
     createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
@@ -292,7 +297,7 @@ it.each([[true, true], [true, false], [false, false]])('真实装配跨位置：
 it('自定义接口不请求官方余额', async () => {
   const { store, key, dir } = fixture('https://custom.invalid');
   const fetch = vi.fn<DshFetch>();
-  const acc = new DshAccounts({ store, fetch, vmRunning: () => true, withVmFetch: async (_id, read) => read(fetch) });
+  const acc = new DshAccounts({ store, fetch, vmRunning: () => true, vmFetch: (_, url, init) => fetch(url, init) });
   onTestFinished(() => acc.dispose());
   await acc.triggerRefresh(key.id);
   expect(acc.accountFor(key.id)).not.toBeNull();
