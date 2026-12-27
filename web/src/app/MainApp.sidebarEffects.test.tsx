@@ -407,12 +407,17 @@ describe('主会话轮末额度', () => {
     expect(host.querySelector('.cz-app__fatal')?.textContent).toContain('首次读取失败');
   });
 
-  it('已完整加载后工作空间补拉失败只提示并保留列表', async () => {
+  it.each(['普通错误', '在线 502', '在线 503', '在线 504', '在线 TypeError', '断开 503', '断开 TypeError'])('完整工作空间补拉失败保留列表，仅在线提示：%s', async mode => {
+    const link = network();
     await mount([claude()]); await tick(5000);
+    const offline = mode.startsWith('断开');
+    if (offline) await link(false);
     const before = side().workspaces;
-    vi.spyOn(api, 'workspaces').mockRejectedValueOnce(Error('读取失败'));
+    const error = mode.endsWith('TypeError') ? new TypeError('读取失败') : Error('读取失败');
+    if (/\d$/.test(mode)) Object.assign(error, { status: Number(mode.slice(-3)) });
+    vi.spyOn(api, 'workspaces').mockRejectedValueOnce(error);
     await emit({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [], dirs: [], scopes: ['workspaces'] });
-    expect(host.textContent).toContain('读取工作空间失败');
+    expect(host.textContent?.includes('读取工作空间失败')).toBe(!offline);
     expect(host.querySelector('.cz-app__fatal')).toBeNull();
     expect(side().workspaces).toEqual(before);
   });

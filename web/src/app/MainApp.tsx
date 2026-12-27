@@ -1355,10 +1355,10 @@ export function MainApp() {
       setWsLoaded(true);
     }, e => {
       if (ticket !== workspaceTicket.current || authLostRef.current) return;
-      if (!workspaceComplete.current) {
-        // HTTP 暂时错误不代表 WebSocket 会重连。
-        if (startup || wsConnectedRef.current) setFatal(errText(e));
-      } else if (!isTransientDisconnectError(e, wsConnectedRef.current)) flash(`读取工作空间失败：${errText(e)}`);
+      // 只有实际断线才会在重连时补拉，HTTP 错误类型不能代替连接状态。
+      if (!startup && !wsConnectedRef.current) return;
+      if (!workspaceComplete.current) setFatal(errText(e));
+      else flash(`读取工作空间失败：${errText(e)}`);
     }).finally(() => {
       if (ticket === workspaceTicket.current) workspacePending.current = false;
     });
