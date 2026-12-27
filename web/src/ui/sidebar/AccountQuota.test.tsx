@@ -2,7 +2,8 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
-import { accountAvail } from '../header/accountAvail';
+import { accountAvail, recommendAccount } from '../header/accountAvail';
+import { remainPct } from '../header/SwitchAccountDialog';
 import { snapshotUsageForMeter, UsageMeter } from '../usage/UsageMeter';
 import { AccountAvailRow } from '../header/AccountAvailRow';
 import { QuotaBoard } from './QuotaBoard';
@@ -27,6 +28,36 @@ function renderText(el: React.ReactElement): string {
   act(() => root.unmount());
   return text;
 }
+
+it('未知窗口保留在详情与看板，混合已知值也不排序、推荐或触发低余量警告；真实零仍可推荐', async () => {
+  const now = Date.now();
+  const mock = createAccountSnapshotMock(new URLSearchParams('quota=ok'), now);
+  const snapshot: AccountSnapshot = await (await mock.fetch('/api/accounts/snapshot')).json();
+  const row = snapshot.rows.find(r => r.unifiedQuota.family === 'claude')!;
+  const q = row.unifiedQuota;
+  const unknown = { kind: 'session' as const, key: 'session', label: '5h', resetsAt: null, sampledAt: now,
+    severity: 'normal' as const, unavailableReason: null, usedPercent: null, rejected: false };
+  q.windows = [unknown];
+  const state = { status: 'ok' as const, info: meterInfo(q) };
+  const detail = renderText(<CardQuota.Provider value={q}><AccountQuota state={state} /></CardQuota.Provider>);
+  expect(detail).toContain('未知');
+  expect(detail).not.toContain('%');
+  expect(state.info.limits).toEqual([]);
+  q.windows.push({ ...unknown, key: 'weekly', kind: 'weekly', label: '本周', usedPercent: 99 });
+  const quota = displayWindows(q);
+  expect(tightestWindow(quota)).toBeNull();
+  expect(accountAvail({ quota }, now).state).toBe('unknown');
+  expect(remainPct(quota, now)).toBeNull();
+  expect(recommendAccount([{ id: 'a', quota }], null, now)).toBeNull();
+  const groups = buildBoard({ ...snapshotDisplay([row]), now, claude: [{ id: row.id, loggedIn: true } as AccountEntry],
+    agy: null, codex: null, codebuddy: null, dsh: null });
+  expect(groups[0].rows[0].left).toBeNull();
+  expect(renderText(<QuotaBoard groups={groups} loading={false} updatedAt={now} now={now} card={() => ({})} onRefresh={() => {}} empty={null} footer={null} />)).toContain('未知');
+  q.windows = [{ ...unknown, usedPercent: 0 }, { ...unknown, key: 'old', resetsAt: now }];
+  const zero = displayWindows(q);
+  expect(remainPct(zero, now)).toBe(100);
+  expect(recommendAccount([{ id: 'a', quota: zero }], null, now)).toBe('a');
+});
 
 it('显示对照：订阅显示剩余，月额度显示已用和上限', () => {
   const info = { at: 1, limits: [{ kind: 'session' as const, percent: 42, severity: 'critical' as const, resetsAt: null }] };

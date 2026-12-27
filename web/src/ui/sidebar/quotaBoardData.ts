@@ -20,7 +20,7 @@ export interface BoardLine {
   /** 短名：5h / 7d / 本月 / 积分 / 今日 */
   label: string;
   /** 剩余百分比 */
-  left: number;
+  left: number | null;
   /** 紧凑重置倒计时 */
   reset?: string;
 }
@@ -68,7 +68,7 @@ export const shortWin = shortQuotaWindowLabel;
 function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity'> {
   if (!ws.length) return { left: null, fail: true };
   const lines = ws.map((w): BoardLine => ({ key: w.key, severity: w.severity, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
-  const { left } = lines.reduce((a, b) => b.left < a.left ? b : a);
+  const { left } = lines.reduce((a, b) => b.left === null || (a.left !== null && b.left < a.left) ? b : a);
   return { left, lines };
 }
 
@@ -238,7 +238,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (!source) continue;
       row.source = source;
       if (row.left != null) {
-        const live = source.unifiedQuota.windows.filter(w => !w.unavailableReason && (w.resetsAt === null || w.resetsAt > now));
+        const live = source.unifiedQuota.windows.filter(w => w.usedPercent != null && !w.unavailableReason && (w.resetsAt === null || w.resetsAt > now));
         row.severity = worstQuotaSeverity(live);
       }
       row.at = now;
@@ -246,7 +246,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       const q = 'credits' in source && !row.lines?.[0]?.key.startsWith('cb:')
         ? source.credits : source.quota;
       // 登录检查与额度采样独立。未呈现数值的行不参与面板更新时间。
-      row.fetchedAt = row.left == null ? null : q.fetchedAt;
+      row.fetchedAt = row.left != null || row.lines?.some(line => line.left != null) ? q.fetchedAt : null;
       const problem = loginIssue(source, now);
       const issue = quotaIssue(q);
       row.issue = problem && row.fetchedAt != null ? `${problem} · 上次有效值`

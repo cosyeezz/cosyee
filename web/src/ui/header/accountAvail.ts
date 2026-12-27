@@ -1,7 +1,7 @@
 // 账号可用性：把一个账号的额度窗口（5h / 本周 / 模型专属）归成「能不能用」的结论，供切换框 / 交接框的账号行使用。
 // 任一窗口用尽即「已用尽」（例：5h 剩 100% 但本周用完，照样不能用），恢复时间取用尽窗口里最晚重置的那个。
 import { dropExpiredQuotaWindows, type UsageInfo } from '@cosyee/shared';
-import { claudeWindows, type QuotaWindow } from '../sidebar/AccountQuota';
+import { claudeWindows, knownWindow, type KnownWindow, type QuotaWindow } from '../sidebar/AccountQuota';
 import { resetShort } from '../usage/format';
 
 /** ok 可用；low 可用但瓶颈窗口剩余不足 LOW_REMAIN；out 有窗口用尽；unknown 无额度信息；loading 还在读；disabled 不可选（未登录等） */
@@ -43,9 +43,10 @@ export interface AvailInput {
 const clamp = (n: number) => Math.max(0, Math.min(100, Math.round(n)));
 
 /** 统一成还没到重置时间的窗口（已过重置时间的窗口数据已失效，那个窗口已经恢复，不计入） */
-export function liveWindows(q: AvailQuota, now = Date.now()): QuotaWindow[] {
-  const ws = Array.isArray(q) ? q : claudeWindows(q);
-  return dropExpiredQuotaWindows(ws, now);
+export function liveWindows(q: AvailQuota, now = Date.now()): KnownWindow[] {
+  const ws = dropExpiredQuotaWindows(Array.isArray(q) ? q : claudeWindows(q), now);
+  // 任一有效窗口未知，就不能用其他窗口推断整个账号的余量。
+  return ws.every(knownWindow) ? ws : [];
 }
 
 export function accountAvail(a: AvailInput, now = Date.now()): AccountAvail {

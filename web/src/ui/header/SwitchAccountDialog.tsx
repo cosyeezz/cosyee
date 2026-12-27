@@ -128,10 +128,10 @@ export function lowText(label: string, win: (Pick<QuotaWindow, 'label' | 'resets
 }
 
 /** 额度窗口里用量最高的那个（低额度提示里点名的窗口）；没有窗口返回 null */
-export function lowestWindow(quota: AvailQuota | null | undefined, now = Date.now()): QuotaWindow | null {
+export function lowestWindow(quota: AvailQuota | null | undefined, now = Date.now()) {
   if (!quota) return null;
   const ws = liveWindows(quota, now);
-  return ws.reduce<QuotaWindow | null>((a, w) => (!a || w.percent > a.percent ? w : a), null);
+  return ws.reduce<(typeof ws)[number] | null>((a, w) => (!a || w.percent > a.percent ? w : a), null);
 }
 
 export function SwitchAccountDialog({

@@ -11,7 +11,10 @@ import type { UnifiedQuotaSnapshot } from '@cosyee/shared';
 export const CardQuota = createContext<UnifiedQuotaSnapshot | undefined>(undefined);
 
 export function displayWindows(q: UnifiedQuotaSnapshot) {
-  return q.windows.flatMap(w => w.usedPercent == null ? [] : [{ ...w, percent: w.usedPercent }]);
+  return q.windows.flatMap(w => {
+    if (w.kind === 'balance' || (w.usedPercent == null && w.unavailableReason)) return [];
+    return [{ ...w, percent: Number.isFinite(w.usedPercent) ? w.usedPercent : null }];
+  });
 }
 
 const meterTitles: Partial<Record<UnifiedQuotaSnapshot['family'], 'standard' | 'model'>> = {
@@ -20,7 +23,7 @@ const meterTitles: Partial<Record<UnifiedQuotaSnapshot['family'], 'standard' | '
 
 export function meterInfo(q: UnifiedQuotaSnapshot): UsageInfo {
   return { at: q.sampledAt ?? 0, limits: q.windows.flatMap(w => {
-    if (w.usedPercent == null || w.unavailableReason) return [];
+    if (w.usedPercent == null || !Number.isFinite(w.usedPercent) || w.unavailableReason) return [];
     const kind = meterTitles[q.family] === 'standard' && (w.kind === 'session' || w.kind === 'weekly') ? w.kind : 'scoped';
     return [{ kind, percent: w.usedPercent, ...(w.rejected && { rejected: true }), severity: w.severity, resetsAt: w.resetsAt,
       ...(kind === 'scoped' ? { model: w.group ? `${w.group} · ${w.label}` : w.label } : {}),
@@ -44,7 +47,7 @@ export interface QuotaWindow {
   key: string;
   /** 进度条左边的短名：5h / 本周 / 本月 / 模型名 */
   label: string;
-  percent: number;
+  percent: number | null;
   severity: UsageSeverity;
   rejected?: boolean;
   resetsAt: number | null;
@@ -64,7 +67,7 @@ export function claudeWindows(info: UsageInfo): QuotaWindow[] {
   return info.limits.map((l, i) => ({
     key: `${l.kind}:${l.model ?? ''}:${i}`,
     label: l.kind === 'session' ? '5h' : limitShortTitle(l),
-    percent: l.percent,
+    percent: Number.isFinite(l.percent) ? l.percent : null,
     ...(l.rejected && { rejected: true }),
     severity: quotaSeverity(l.percent, l.severity),
     resetsAt: l.resetsAt,
@@ -240,7 +243,13 @@ export function kiroWindow(info: KiroBalance): QuotaWindow {
 }
 
 /** 剩余百分比（窗口里存的都是已用百分比） */
-export const remainingOf = (w: QuotaWindow): number => Math.max(0, Math.min(100, 100 - w.percent));
+export type KnownWindow = QuotaWindow & { percent: number };
+export const knownWindow = (w: QuotaWindow): w is KnownWindow => Number.isFinite(w.percent);
+export function remainingOf(w: KnownWindow): number;
+export function remainingOf(w: QuotaWindow): number | null;
+export function remainingOf(w: QuotaWindow) {
+  return knownWindow(w) ? Math.max(0, Math.min(100, 100 - w.percent)) : null;
+}
 
 /** 额度看板的颜色档：复用共享严重度（已用 ≥90% / 剩余 ≤10% 为 danger，已用 ≥75% / 剩余 ≤25% 为 warn） */
 export function windowTone(w: QuotaWindow) {
@@ -248,9 +257,10 @@ export function windowTone(w: QuotaWindow) {
 }
 
 /** 剩余最少的窗口（额度看板一行只看最紧张的那个）；剩余相同取先重置的 */
-export function tightestWindow(ws: QuotaWindow[]): QuotaWindow | null {
-  let best: QuotaWindow | null = null;
+export function tightestWindow(ws: QuotaWindow[]): KnownWindow | null {
+  let best: KnownWindow | null = null;
   for (const w of ws) {
+    if (!knownWindow(w)) return null;
     if (!best) best = w;
     else if (!!w.rejected !== !!best.rejected) { if (w.rejected) best = w; }
     else if (w.percent > best.percent) best = w;
@@ -286,6 +296,10 @@ function Bar({ percent, label, text }: { percent: number; label: string; text?: 
 function Line({ w, now }: { w: QuotaWindow; now?: number }) {
   const reset = windowTime(w, now);
   const left = remainingOf(w);
+  if (left === null) return <span className="cz-acctq__line">
+    <span className="cz-acctq__name">{w.label}</span><span />
+    <span className="cz-acctq__pct">未知</span><span className="cz-acctq__reset">{reset}</span>
+  </span>;
   return (
     <span className={`cz-acctq__line is-${w.severity}${w.value ? ' is-value' : ''}`}>
       <span className="cz-acctq__name" title={w.label}>{w.label}</span>
