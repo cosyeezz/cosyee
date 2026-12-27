@@ -1,7 +1,7 @@
 // agy 的模型 id 是「基础模型-强度」拼起来的（gemini-4-neon-high），个别模型不分强度。
 // 这里负责拆分、归组成界面用的列表，以及把「基础模型 + 强度」解析回 agy 认的完整 id。
 import { DELEGATE_EFFORTS, type DelegateEffort, type DelegateModel, type DelegateModelList } from '@cosyee/shared';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 
 export interface AvailableModel {
   id: string;

@@ -10,7 +10,7 @@ import { createHandler, type HttpDeps } from '../http.js';
 import { projectsDir } from '../paths.js';
 import { encodeCwd } from '../engine/shared/pathIds.js';
 import { Pins } from '../pins.js';
-import { Sessions, type SessionFlags } from '../sessions.js';
+import { Transcripts, type SessionFlags } from './transcripts.js';
 import { DotState } from '../state.js';
 import { Trash } from '../trash.js';
 import { StateStore } from '../workspaces.js';
@@ -25,7 +25,7 @@ export function stop(state: StopInfo['state']): StopInfo {
 export function directoryFixture() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-directory-'));
   const stores = new TestStores();
-  const opened = new Set<Sessions>();
+  const opened = new Set<Transcripts>();
   let clock = epoch;
   stubFixtureHome(tmp);
   const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
@@ -53,7 +53,7 @@ export function directoryFixture() {
     return file;
   }
   function open(extra: Partial<SessionFlags> = {}) {
-    const sessions = new Sessions(dots, {
+    const sessions = new Transcripts(dots, {
       isDeleted: id => trash.isDeleted(id), pinKind: id => pins.kind(id),
       ...extra,
     });

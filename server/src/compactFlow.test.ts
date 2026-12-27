@@ -8,7 +8,7 @@ import { expect, it, vi } from 'vitest';
 import { TestStores } from '../test-setup/state-stores.js';
 import { Manager } from './claude/manager.js';
 import { fakeMainHost } from './engine/testing/fakeMain.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 
@@ -19,7 +19,7 @@ it('忘记会话、停止账号、全部重置时，清掉对应会话的提醒�
   const host = fakeMainHost();
   const stores = new TestStores();
   const dots = new DotState(stores.track(new StateStore(join(cwd, 'state.json'))));
-  const manager = new Manager({ sessionStore: testSessionStore(), dots, sessions: new Sessions(dots), dual: host.dual });
+  const manager = new Manager({ sessionStore: testSessionStore(), dots, sessions: new Transcripts(dots), dual: host.dual });
   try {
     const client = { id: 'c1', send: vi.fn() };
     manager.addClient(client);

@@ -6,8 +6,8 @@ import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type Pe
 import { Manager, type PlanStore } from './claude/manager.js';
 import { Pins } from './pins.js';
 import { SessionStore } from './session/store.js';
-import { Sessions } from './sessions.js';
-import { stripAdded } from './transcript.js';
+import { Transcripts } from './session/transcripts.js';
+import { stripAdded } from './engine/shared/history.js';
 import { DotState } from './state.js';
 import { StateStore, type PlanOrigin, type PlanRecord } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
@@ -439,10 +439,10 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     pins.dispose();
   });
 
-  it('Sessions.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
+  it('Transcripts.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
     const stateStore = stores.track(new StateStore(path.join(dir, 'state-sess.json')));
     const dots = new DotState(stateStore);
-    const sessions = new Sessions(dots, {
+    const sessions = new Transcripts(dots, {
       isDeleted: () => false,
       pinKind: () => null,
       planOf: (id) =>

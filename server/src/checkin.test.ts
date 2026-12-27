@@ -33,7 +33,7 @@ import { Manager } from './claude/manager.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { HttpError, StateStore, Workspaces } from './workspaces.js';
@@ -1071,7 +1071,7 @@ describe('HTTP 路由 /api/checkin*', () => {
     const pins = new Pins(store);
     const dots = new DotState(store);
     const trash = new Trash(store, dots, pins);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     onTestFinished(() => sessions.titles.close());
     const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins });
     const previews = new Previews();

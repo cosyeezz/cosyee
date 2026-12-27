@@ -8,7 +8,7 @@ import type { GitRunner } from './context.js';
 import { DelegateJobs, type DelegateJobsOptions } from './jobs.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { WorkspaceLimiter } from './limiter.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 
 const noGit: GitRunner = async () => {
   throw new Error('no git');

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DELEGATE_ROUTE_SUBTYPE, type DelegateNotification } from '@cosyee/shared';
 import type { RunnerInit } from '../claude/runnerTypes.js';
 import { appDelegateContext } from '../engine/host/appToolsDelegate.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import { type DelegateAgent, setRemoteAgentsProvider } from './agents.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';

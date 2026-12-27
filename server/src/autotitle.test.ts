@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SubagentRoute } from '@cosyee/shared';
 import { TitleStore } from './claude/titleStore.js';
 import { AutoTitle, cleanSessionTitle, titleMaterial, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { claudeEnv } from './claude/bin.js';
 import { mainCaps } from './engine/types.js';
 import { runAuxiliaryText } from './translate/auxiliaryText.js';
@@ -138,7 +138,7 @@ describe('host titles', () => {
 
   it('skips peer notifications and imports only the handoff body once', async () => {
     const file = path.join(tmpDir(), 'history.jsonl');
-    const sessions = new Sessions({} as never);
+    const sessions = new Transcripts({} as never);
     vi.spyOn(sessions, 'locate').mockResolvedValue({ file } as never);
     const origin = { title: '', machine: 'local', sessionId: 'abc' };
     const user = (content: string) => JSON.stringify({ type: 'user', message: { content } });
@@ -157,7 +157,7 @@ describe('host titles', () => {
     const file = path.join(tmpDir(), 'history.jsonl');
     const line = JSON.stringify({ type: 'user', message: { content: 'x'.repeat(80000) } });
     fs.writeFileSync(file, [line, '{"type":"custom-title","customTitle":"历史标题"}', line].join('\n'));
-    const sessions = new Sessions({} as never);
+    const sessions = new Transcripts({} as never);
     vi.spyOn(sessions, 'locate').mockResolvedValue({ file } as never);
     await sessions.importTitle('a', '.');
     expect((await sessions.scan('a', '.'))?.userTitle).toBe('历史标题');

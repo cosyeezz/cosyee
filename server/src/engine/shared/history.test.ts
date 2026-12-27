@@ -2,27 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import {
-  DETAIL_TEXT_MAX,
-  EventNameIndex,
-  LineSplitter,
-  dropImages,
-  filterHistory,
-  filterHistoryPage,
-  keepsImages,
-  mergeScans,
-  newScan,
-  parseLine,
-  pickLastActive,
-  pickTitle,
-  realUserText,
-  scanDetail,
-  scanLines,
-  splitLines,
-  stripEventImages,
-} from './transcript.js';
+import { DETAIL_TEXT_MAX, EventNameIndex, dropImages, filterHistory, filterHistoryPage, keepsImages, mergeScans, newScan, pickLastActive, pickTitle, realUserText, scanDetail, scanLines, stripEventImages } from './history.js';
+import { LineSplitter, parseLine, splitLines } from './jsonLines.js';
 
-const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/fixtures');
+const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../shared/fixtures');
 const sampleLines = fs.readFileSync(path.join(FIX, 'transcript-sample.jsonl'), 'utf8').split('\n').filter(Boolean);
 
 describe('LineSplitter', () => {

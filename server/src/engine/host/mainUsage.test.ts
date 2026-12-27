@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { EngineUsage } from '@cosyee/shared';
 import { ClaudeSessionCollector } from '../../ledger/collect/claudeSession.js';
-import { Sessions } from '../../sessions.js';
+import { Transcripts } from '../../session/transcripts.js';
 import { SessionActivityService } from '../../activity.js';
 import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
@@ -55,7 +55,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       codexAccounts: { list: () => ({ list: [{ ...account, label: 'test', loggedIn: true, active: true }] }), accountFor: () => account },
       piAdapter, piLaunch: () => ({ ...cli, dir }) } as unknown as LocalDualOptions));
     const dots = new DotState(new StateStore(join(dir, 'state.json')));
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     sessions.setFlags({ isDeleted: () => false, pinKind: () => null, engineUsage: id => dual.mainUsage(id) });
     const manager = new Manager({ sessionStore: testSessionStore(), dual, dots, sessions, deferRecover: true, retryPollMs: 0,
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });

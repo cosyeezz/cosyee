@@ -156,7 +156,7 @@ describe('架构边界与依赖方向检查', () => {
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
   });
 
-  it('R3: http/ws/路由入口不得直接引用 sessions.ts 或引擎存储', () => {
+  it('R3: http/ws/路由入口不得直接引用 session/transcripts.ts 或引擎存储', () => {
     const diff = compareRuleR3(scan, exceptions);
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
   });
@@ -285,7 +285,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
 
   it('R3: 显式存储文件清单命中全部目标，非存储与非入口文件不误报', () => {
     for (const target of [
-      'server/src/sessions.ts',
+      'server/src/session/transcripts.ts',
       'server/src/engine/runtime/store.ts',
       'server/src/engine/runtime/storeV2.ts',
       'server/src/engine/runtime/deliveryReceipts.ts',

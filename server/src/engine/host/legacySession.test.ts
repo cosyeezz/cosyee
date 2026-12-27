@@ -9,7 +9,7 @@ import { emptyFields } from '../../accounts/account-migration.js';
 import { accountUseCount, acquireAccountUse } from '../../accounts/account-purge.js';
 import { AccountDatabase } from '../../accounts/database.js';
 import { Manager } from '../../claude/manager.js';
-import { Sessions } from '../../sessions.js';
+import { Transcripts } from '../../session/transcripts.js';
 import { SessionStore, CORRUPT_BINDING_ERROR, UNREADABLE_BINDING_ERROR } from '../../session/store.js';
 import { DotState } from '../../state.js';
 import { StateStore } from '../../workspaces.js';
@@ -187,7 +187,7 @@ it('Claude：真实 Manager 归还定时占用后，运行器退出前账号仍�
   // 只截住运行器打开底层会话的边界，投递、运行器和两份租约均走真实实现。
   let stop!: () => void;
   const open = vi.fn(() => new Promise<never>((_, reject) => { stop = () => reject(new Error('测试结束')); }));
-  const manager = new Manager({ sessionStore: testSessionStore(), dual, dots, sessions: new Sessions(dots), deferRecover: true, retryPollMs: 0,
+  const manager = new Manager({ sessionStore: testSessionStore(), dual, dots, sessions: new Transcripts(dots), deferRecover: true, retryPollMs: 0,
     accounts: { resolve: () => account, prepare: vi.fn(), boundAccount: () => key.id },
     useAccount: k => acquireAccountUse(db, k) });
   manager['cwdOf'].set(sessionId, dir);
@@ -378,7 +378,7 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
     sessionStore,
     dual,
     dots,
-    sessions: new Sessions(dots),
+    sessions: new Transcripts(dots),
     deferRecover: true,
     retryPollMs: 0,
     accounts: { resolve: () => ({ id: 'acc', dir }), prepare: vi.fn(), boundAccount: () => 'acc' },
@@ -423,7 +423,7 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
       sessionStore: sessionStore2,
       dual: dual2,
       dots,
-      sessions: new Sessions(dots),
+      sessions: new Transcripts(dots),
       deferRecover: true,
       retryPollMs: 0,
       accounts: { resolve: () => ({ id: 'acc', dir }), prepare: vi.fn(), boundAccount: () => 'acc' },

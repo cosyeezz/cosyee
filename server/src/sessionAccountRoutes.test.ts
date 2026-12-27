@@ -26,7 +26,7 @@ import { Pins } from './pins.js';
 import { Previews } from './preview.js';
 import { suggestAccountFromQuota } from './server.js';
 import { SessionStore } from './session/store.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { Trash } from './trash.js';
@@ -36,7 +36,7 @@ import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
 const stores: StateStore[] = [];
-const sessionStores: Sessions[] = [];
+const sessionStores: Transcripts[] = [];
 const disposables: (Pins | Accounts)[] = [];
 let snapshots: AccountService | undefined;
 let scheduler: Scheduler | undefined;
@@ -85,7 +85,7 @@ async function fixture(prefix: string) {
   const store = await openStore(tmp);
   const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
   const dots = new DotState(store);
-  const sessions = new Sessions(dots);
+  const sessions = new Transcripts(dots);
   sessionStores.push(sessions);
   return { tmp, claudeDir, store, sessionStore, dots, sessions };
 }

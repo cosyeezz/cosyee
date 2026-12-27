@@ -125,3 +125,6 @@ export interface HostMessaging {
   send(m: IncomingMessage): Promise<Accepted>;
   onMessage(cb: (m: IncomingMessage) => void): () => void;
 }
+
+export type SessionQueries = Pick<import('./transcripts.js').Transcripts,
+  'list' | 'get' | 'placeholder' | 'findCwd' | 'locate' | 'parsedHistory' | 'detail' | 'historyVersioned' | 'usage' | 'subagent' | 'subagentCosts'>;

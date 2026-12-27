@@ -33,7 +33,7 @@ import { withGatewayDomainEnv } from '../proxy/env.js';
 import { codebuddySpawnSpec, resolveCodeBuddy } from '../delegate/codebuddy.js';
 import type { CodeBuddyQuota } from '../engine/adapters/codebuddy/requestUsage.js';
 import { codebuddyAccountsRoot, pathKey } from '../paths.js';
-import { type Json, LineSplitter } from '../transcript.js';
+import { type Json, LineSplitter } from '../engine/shared/jsonLines.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import {
   CODEBUDDY_CRED_FILE,

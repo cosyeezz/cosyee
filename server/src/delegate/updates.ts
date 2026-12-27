@@ -3,7 +3,7 @@ import { delegateCompactTokens } from '../engine/shared/compact.js';
 import type { Monitor } from '../evolve/monitor.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegatePromptEvent } from '../systemPrompt/delegate.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import type { RunAttempt } from './attempt.js';
 import type { BackendRunOptions } from './backend.js';
 import type { DelegateJobsOptions, DelegateProgressNotice } from './jobs.js';

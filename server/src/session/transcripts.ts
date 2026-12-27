@@ -9,16 +9,15 @@ import {
   type SessionConfig, type SessionDetail, type SessionSummary, type SessionUsage, type SubagentCost, type TokenTotals, type TokenUsageSide,
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
-import type { DelegateUsageRecord } from './delegate/record.js';
-import { cosyeeHome, projectsDir } from './paths.js';
-import { encodeCwdCandidates, isSafeId, isSessionUuid } from './engine/shared/pathIds.js';
-import type { DotState } from './state.js';
-import {
-  DetailScan, HistoryFilter, LineSplitter, type HistoryPageMeta, type HistoryRange, type Json, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, parseLine, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage, splitLines,
-} from './transcript.js';
-import { TitleStore } from './claude/titleStore.js';
-import { invalidTitle, titleSeedText } from './claude/autotitle.js';
-import { HttpError } from './workspaces.js';
+import type { DelegateUsageRecord } from '../delegate/record.js';
+import { cosyeeHome, projectsDir } from '../paths.js';
+import { encodeCwdCandidates, isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
+import type { DotState } from '../state.js';
+import { DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
+import { LineSplitter, type Json, parseLine, splitLines } from '../engine/shared/jsonLines.js';
+import { TitleStore } from '../claude/titleStore.js';
+import { invalidTitle, titleSeedText } from '../claude/autotitle.js';
+import { HttpError } from '../workspaces.js';
 
 const WINDOW = 64 * 1024;
 const CONCURRENCY = 16;
@@ -506,7 +505,7 @@ function sha1Hex(buf: Buffer): string {
   return createHash('sha1').update(buf).digest('hex');
 }
 
-export class Sessions {
+export class Transcripts {
   readonly titles: TitleStore;
 
   titleVisible(id: string) {
@@ -559,13 +558,13 @@ export class Sessions {
       agentName: undefined, aiTitle: undefined };
   }
 
-  // 引擎只有文件路径，不持有 Sessions；弱引用避免缓存实例被全局注册表保活。
-  private static readonly instances = new Set<WeakRef<Sessions>>();
+  // 引擎只有文件路径，不持有 Transcripts；弱引用避免缓存实例被全局注册表保活。
+  private static readonly instances = new Set<WeakRef<Transcripts>>();
 
   static invalidateHistory(file: string): void {
-    for (const ref of Sessions.instances) {
+    for (const ref of Transcripts.instances) {
       const sessions = ref.deref();
-      if (!sessions) Sessions.instances.delete(ref);
+      if (!sessions) Transcripts.instances.delete(ref);
       else {
         sessions.deletePagedHistoryCache(file);
         sessions.pagedHistoryInflight.delete(file);
@@ -598,7 +597,7 @@ export class Sessions {
     opts?: { pagedHistoryCacheMaxBytes?: number; titleFile?: string },
   ) {
     this.titles = new TitleStore(opts?.titleFile);
-    Sessions.instances.add(new WeakRef(this));
+    Transcripts.instances.add(new WeakRef(this));
     this.pagedHistoryCacheMaxBytes = opts?.pagedHistoryCacheMaxBytes ?? PAGED_HISTORY_CACHE_MAX_BYTES;
   }
 

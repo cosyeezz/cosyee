@@ -21,11 +21,12 @@ import {
 } from '@cosyee/shared';
 import type { DelegateIndexEntry, DelegateRecorder } from './delegate/record.js';
 import { isSafeId } from './engine/shared/pathIds.js';
-import type { LocatedSession, Sessions } from './sessions.js';
-import { HistoryFilter, type Json, type ParsedHistory, parseLine } from './transcript.js';
+import type { LocatedSession, Transcripts } from './session/transcripts.js';
+import { HistoryFilter, type ParsedHistory } from './engine/shared/history.js';
+import { type Json, parseLine } from './engine/shared/jsonLines.js';
 import { HttpError } from './workspaces.js';
 
-/** 与 sessions.ts HISTORY_FORMAT 保持一致 */
+/** 与 session/transcripts.ts HISTORY_FORMAT 保持一致 */
 const HISTORY_FORMAT = 5;
 const FORK_CHAIN_MAX = 20;
 const CONCURRENCY = 16;
@@ -792,7 +793,7 @@ async function collectNativeSubagents(loc: LocatedSession, chain: readonly strin
 }
 
 export interface SessionActivityDeps {
-  sessions: Pick<Sessions, 'locate'> & Partial<Pick<Sessions, 'parsedHistory'>>;
+  sessions: Pick<Transcripts, 'locate'> & Partial<Pick<Transcripts, 'parsedHistory'>>;
   forkSrcOf?: (id: string) => string | null;
   delegateRecord?: Pick<DelegateRecorder, 'readIndex' | 'indexMtime'>;
   liveDelegateIndex?: (id: string) => DelegateIndexEntry[];

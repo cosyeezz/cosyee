@@ -21,7 +21,7 @@ paths:
   - server/src/engine/resources/
   - server/src/claude/manager.ts
   - server/src/server.ts
-  - server/src/sessions.ts
+  - server/src/session/transcripts.ts
   - server/src/cliModels.ts
   - server/src/trash.ts
   - server/src/evolve/userAssets.ts

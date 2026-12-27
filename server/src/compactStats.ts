@@ -9,7 +9,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import type { CompactBucketStats, CompactStats, ContextBucketStats, TokenBucket } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from './paths.js';
-import { parseLine } from './transcript.js';
+import { parseLine } from './engine/shared/jsonLines.js';
 
 type Json = Record<string, any>;
 

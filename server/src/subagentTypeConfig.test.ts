@@ -17,9 +17,9 @@ import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './engine/host/claudeDelegatePr
 import { DelegateJobs } from './delegate/jobs.js';
 import { DELEGATE_TOOL_NAME, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { DotState } from './state.js';
-import type { Json } from './transcript.js';
+import type { Json } from './engine/shared/jsonLines.js';
 import { parseSubagents, sanitizeSubagents, StateStore, Workspaces } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
@@ -161,7 +161,7 @@ describe('GET /api/subagents?cwd= 与 POST /api/tool-profile 的代理类型列�
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     onTestFinished(() => sessions.titles.close());
     const fakeBackend = (id: 'claude' | 'agy'): DelegateBackend => ({
       id,
@@ -512,7 +512,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
 
     // 单份角色名单
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const sessions = new Sessions(new DotState(store));
+    const sessions = new Transcripts(new DotState(store));
     onTestFinished(() => sessions.titles.close());
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
@@ -541,7 +541,7 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     const dir = mkTmp();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     onTestFinished(() => sessions.titles.close());
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: testDual(),
@@ -643,7 +643,7 @@ describe('routeStatus 原因', () => {
     const dir = mkTmp();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     onTestFinished(() => sessions.titles.close());
 
     let claudeBin: string | null = 'fake-claude';

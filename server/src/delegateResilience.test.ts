@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type DelegateAccountGroup, type SubagentAvailability } from '@cosyee/shared';
-import type { Json } from './transcript.js';
+import type { Json } from './engine/shared/jsonLines.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { isErrorReply } from './delegate/replyCheck.js';
 import { SETUP_NEEDS } from '@cosyee/shared';

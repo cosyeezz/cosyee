@@ -155,7 +155,7 @@ import { DelegateRecorder } from './delegate/record.js';
 import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/agentResolution.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { createEngineTextFactory } from './translate/engineText.js';
 import { createAuxiliaryUsageRecorder, runAuxiliaryText } from './translate/auxiliaryText.js';
 import { cleanSessionTitle, TITLE_SYSTEM_PROMPT } from './claude/autotitle.js';
@@ -289,7 +289,7 @@ export interface RunningServer {
   /** 本次启动生成的 2FA Agent 令牌（仅限 /api/2fa/agent/*） */
   agentToken: string;
   manager: Manager;
-  sessions: Sessions;
+  sessions: Transcripts;
   workspaces: Workspaces;
   store: StateStore;
   pins: Pins;
@@ -428,7 +428,7 @@ async function assembleServer(
     state: store,
     engineDbFile: path.join(sessionHome, 'engine-v2.sqlite'),
   });
-  const sessions = new Sessions(dots, null, path.join(sessionHome, 'session-scans.json'), {
+  const sessions = new Transcripts(dots, null, path.join(sessionHome, 'session-scans.json'), {
     titleFile: path.join(sessionHome, 'session-titles.sqlite'),
   });
   sessionStore.setClaudeTranscriptChecker((id, cwd) => {

@@ -22,7 +22,7 @@ import * as codexLedger from './ledger/collect/codex.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
@@ -2145,7 +2145,7 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
     const baseHome = path.join(tmp, 'def');

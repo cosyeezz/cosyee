@@ -12,7 +12,7 @@ import { recordTranslateUsage, translateRequestId } from './ledger/collect/trans
 import { buildAccountUsageSegments } from './ledger/service.js';
 import { setLedgerSink, type LedgerRequest } from './ledger/sink.js';
 import { encodeCwd } from './engine/shared/pathIds.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { DotState } from './state.js';
 import type { TranslateRun, TranslateUsageMeta } from './translate/engine.js';
 import { createEngineTextFactory } from './translate/engineText.js';
@@ -382,13 +382,13 @@ describe('sessions 汇总翻译用量', () => {
     ]) vi.stubEnv(key, path.join(tmp, key));
     vi.stubEnv('CLAUDE_CONFIG_DIR', tmp);
     const store = new StateStore(path.join(tmp, 'state.json'));
-    let sessions: Sessions | undefined;
+    let sessions: Transcripts | undefined;
     try {
       const dir = path.join(tmp, 'projects', encodeCwd(CWD));
       fs.mkdirSync(dir, { recursive: true });
       for (const id of [SID, FORK]) fs.writeFileSync(path.join(dir, `${id}.jsonl`), `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } })}\n`);
       await store.load();
-      sessions = new Sessions(new DotState(store));
+      sessions = new Transcripts(new DotState(store));
       const usages: Record<string, CachePoint[]> = {
         [SID]: [pt('t1', { input: 1000, read: 2000, output: 500 })],
         [FORK]: [pt('t2', { input: 10, read: 0, output: 5, model: 'some-unknown-model' })],

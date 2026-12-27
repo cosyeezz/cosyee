@@ -1,7 +1,7 @@
 // 把 agy ACP 的 session/update 翻译成 claude CLI 形状的子代理事件（parent_tool_use_id = delegate 调用的 tool_use id），
 // 让前端沿用子代理那套展示：文字流式写进子代理的回答，agy 的工具调用显示为子代理的工具步骤。
 // 只用于实时展示，不落盘；历史里 delegate 只有最终结果。
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 
 /** 单个工具输出推给前端的上限（agy 的工具输出可能很大，界面只需要看个大概） */
 const OUTPUT_MAX = 16 * 1024;

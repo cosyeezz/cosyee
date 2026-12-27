@@ -1,5 +1,5 @@
 import type { DelegateAccountGroup, DelegateJobInfo, DelegateJobState, DelegateRunRoute, SubagentRoute } from '@cosyee/shared';
-import type { MentionedSkill } from '../skillMention.js';
+import type { MentionedSkill } from '../engine/shared/skillMention.js';
 import type { AgentScope, DelegateAgent } from './agents.js';
 import type { BackendDefaults, DelegateBackend } from './backend.js';
 import type { RunStats, StaleInfo, TokenSplit, UsagePoint } from './format.js';

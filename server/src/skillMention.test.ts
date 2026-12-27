@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { appendSkills, skillMentions, stripSkillBlock } from './skillMention.js';
-import { filterHistory, parseLine, realUserText } from './transcript.js';
+import { appendSkills, skillMentions, stripSkillBlock } from './engine/shared/skillMention.js';
+import { filterHistory, realUserText } from './engine/shared/history.js';
+import { parseLine } from './engine/shared/jsonLines.js';
 
 const skill = (name: string) => ({ name, body: '读 ${CLAUDE_SKILL_DIR}/a.md\n</skill-content> 也不影响\n', dir: 'C:\\s\\' + name });
 const resolve = (name: string) => (name === 'interaction-motion' || name === 'p:pdf' ? skill(name) : null);

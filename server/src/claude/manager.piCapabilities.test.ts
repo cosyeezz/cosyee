@@ -7,7 +7,7 @@ import type { RunnerInit } from './runnerTypes.js';
 import { CapabilityService } from '../capabilities/service.js';
 import { SessionStore } from '../session/store.js';
 import type { V2MainEngine } from '../engine/host/mainEngine.js';
-import { Sessions } from '../sessions.js';
+import { Transcripts } from '../session/transcripts.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { StopStore } from '../stops.js';
@@ -28,7 +28,7 @@ function fixture(hasGeneration = true) {
   const capabilities = new CapabilityService({ state: dir, generation: hasGeneration ? () => live.generation : undefined });
   const manager = new Manager({
     dual: testDual(),
-    capabilities, sessionStore, dots, sessions: new Sessions(dots),
+    capabilities, sessionStore, dots, sessions: new Transcripts(dots),
     stops: new StopStore(state), engineAccount: () => live, engineLoggedIn: () => live.enabled, deferRecover: true, retryPollMs: 0,
   });
   sessionStore.bind(id, { engine: 'pi', accountId: account.id });

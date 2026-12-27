@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
-import { Sessions } from '../../sessions.js';
+import { Transcripts } from '../../session/transcripts.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
@@ -50,7 +50,7 @@ async function setup(engineAccount?: (engine: unknown, account?: string) => { id
   const sessionStore = new SessionStore({ state, enginesFile: join(dir, 'bindings.json') });
   const { dual, store, options } = setupDual(dir);
   const discard = vi.spyOn(dual, 'discard');
-  const sessions = new Sessions(dots);
+  const sessions = new Transcripts(dots);
   const manager = new Manager({
     dual, sessionStore, dots, stops, sessions,
     engineAccount: engineAccount ?? ((_: unknown, account = 'dev') => ({ id: account, dir })), deferRecover: true, retryPollMs: 0,

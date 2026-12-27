@@ -1,21 +1,7 @@
 {
-  "R1": [
-    {
-      "from": "server/src/engine/adapters/claude/history.ts",
-      "to": "server/src/transcript.ts",
-      "kind": "value",
-      "reason": "历史分页与转录解析仍由会话层提供，等 2b"
-    }
-  ],
+  "R1": [],
   "R2": [],
-  "R3": [
-    {
-      "from": "server/src/http.ts",
-      "to": "server/src/sessions.ts",
-      "kind": "type",
-      "reason": "HTTP 入口引用转录模块类型，改由会话查询服务导出类型后清除"
-    }
-  ],
+  "R3": [],
   "R4": [
     {
       "file": "server/src/accounts/account-migration.ts",

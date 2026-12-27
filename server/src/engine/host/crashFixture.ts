@@ -13,7 +13,7 @@ import { SessionMessenger } from '../../collab/sessionMsg.js';
 import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../shared/pathIds.js';
-import { Sessions } from '../../sessions.js';
+import { Transcripts } from '../../session/transcripts.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
@@ -512,7 +512,7 @@ export function crashFixture(
     const boundTo = (id: string) => sessionStore.boundClaudeAccount(id) ?? defaultAccountId;
     const dots = new DotState(state);
     const stops = new StopStore(state);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     const accounts = {
       listAsync: async () => ({ list: accountIds.map(({ id, label }) => ({ id, label, loggedIn: true, active: id === defaultAccountId })) }),
       dirFor: dirOf, activeId: () => defaultAccountId, subagentClaudeId: () => defaultAccountId,

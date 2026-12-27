@@ -9,7 +9,7 @@ import { WebSocket } from 'ws';
 import { encodeCwd } from './engine/shared/pathIds.js';
 import { type RunningServer, startServer } from './server.js';
 import { SessionStore } from './session/store.js';
-import { scanLines } from './transcript.js';
+import { scanLines } from './engine/shared/history.js';
 import { StateStore } from './workspaces.js';
 
 const A = '356bef19-b6ff-4428-a37c-12134e4e2bfd';

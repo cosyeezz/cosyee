@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
 import { seedLegacyQueue } from '../testing/legacyQueue.js';
-import { Sessions } from '../../sessions.js';
+import { Transcripts } from '../../session/transcripts.js';
 import { scheduler } from '../../scheduler/index.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
@@ -39,7 +39,7 @@ function fixture(withConfig = false, openMailbox = false) {
   const database = join(dir, 'saved.sqlite');
   const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
   const manager = new Manager({
-    dual, sessionStore, dots, stops, sessions: new Sessions(dots),
+    dual, sessionStore, dots, stops, sessions: new Transcripts(dots),
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });

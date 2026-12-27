@@ -53,7 +53,7 @@ import { delegateResourcePolicy } from './delegatePolicy.js';
 import { redactSecrets } from '../../delegate/jsonRpc.js';
 import { captureClaudeGeneration, recordClaudeRateLimitEvent } from '../../ledger/collect/claudeSnapshots.js';
 import { scheduler } from '../../scheduler/index.js';
-import type { Json } from '../../transcript.js';
+import type { Json } from '../shared/jsonLines.js';
 import {
   BackendError,
   type BackendCompactOptions,

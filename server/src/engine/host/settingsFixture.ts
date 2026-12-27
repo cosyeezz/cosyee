@@ -13,7 +13,7 @@ import type { SessionConfig, SkillMode } from '@cosyee/shared';
 import { Manager } from '../../claude/manager.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../shared/pathIds.js';
-import { Sessions } from '../../sessions.js';
+import { Transcripts } from '../../session/transcripts.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
@@ -432,7 +432,7 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     });
     const dots = new DotState(state);
     const stops = new StopStore(state);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     const prompts = new PromptStore(stateDir);
     const accounts = {
       listAsync: async () => ({ list: [{ id: 'a', label: 'A', loggedIn: true, active: true }] }),

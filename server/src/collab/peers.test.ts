@@ -13,7 +13,7 @@ import { StateStore, Workspaces } from '../workspaces.js';
 import { TestStores } from '../../test-setup/state-stores.js';
 import { DotState } from '../state.js';
 import { defaultCollabWorkspace } from '../paths.js';
-import { Sessions } from '../sessions.js';
+import { Transcripts } from '../session/transcripts.js';
 import { Pins } from '../pins.js';
 import { Trash } from '../trash.js';
 import { Previews } from '../preview.js';
@@ -281,7 +281,7 @@ describe('/api/collab HTTP 接口', () => {
     fs.mkdirSync(wsDir);
     const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
     const workspaces = new Workspaces(store);
@@ -396,7 +396,7 @@ describe('/api/collab HTTP 接口', () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-collab-mail-http-'));
     const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
     const workspaces = new Workspaces(store);

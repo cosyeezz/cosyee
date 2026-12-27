@@ -4,21 +4,21 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BUILTIN_PRICES, requestCost, uncachedCost, addCost, ZERO_COST } from '@cosyee/shared';
-import { stubFixtureHome } from '../test-setup/fixture-home.js';
-import { TestStores } from '../test-setup/state-stores.js';
-import { cosyeeHome } from './paths.js';
-import { encodeCwd, encodeCwdCandidates, isSafeId } from './engine/shared/pathIds.js';
-import { Sessions } from './sessions.js';
-import { DotState } from './state.js';
-import { StateStore } from './workspaces.js';
-import { planLabel, nameFromOauth } from './account.js';
+import { stubFixtureHome } from '../../test-setup/fixture-home.js';
+import { TestStores } from '../../test-setup/state-stores.js';
+import { cosyeeHome } from '../paths.js';
+import { encodeCwd, encodeCwdCandidates, isSafeId } from '../engine/shared/pathIds.js';
+import { Transcripts } from './transcripts.js';
+import { DotState } from '../state.js';
+import { StateStore } from '../workspaces.js';
+import { planLabel, nameFromOauth } from '../account.js';
 
-const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/fixtures');
+const FIX = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../shared/fixtures');
 const SID = '356bef19-b6ff-4428-a37c-12134e4e2bfd';
 const CWD = 'F:\\Cosyee\\spike\\fake-ws';
 
 let tmp: string;
-let sessions: Sessions;
+let sessions: Transcripts;
 let dots: DotState;
 const stores = new TestStores();
 
@@ -41,7 +41,7 @@ beforeAll(() => {
   // 一个没有消息的空会话，应被跳过
   fs.writeFileSync(path.join(dir, '99999999-0000-4000-8000-000000000000.jsonl'), '{"type":"mode","mode":"normal"}\n');
   dots = newDots('shared');
-  sessions = new Sessions(dots);
+  sessions = new Transcripts(dots);
 });
 
 it('locate 合并扫描、校验命中，按 cwd 和根优先级查找且删除后回退', async () => {
@@ -193,7 +193,7 @@ describe('cwd 编码', () => {
   });
 });
 
-describe('Sessions', () => {
+describe('Transcripts', () => {
   it('list：跳过 0 消息会话，标题与时间正确', async () => {
     const rows = await sessions.list(CWD);
     expect(rows).toHaveLength(1);
@@ -283,19 +283,19 @@ describe('Sessions', () => {
       { type: 'user', uuid: 'u', message: { role: 'user', content: 'p'.repeat(5500) } },
       { type: 'assistant', uuid: 'a', parentUuid: 'u', message: { id: 'm', role: 'assistant', content: [{ type: 'text', text }] } },
     ].map(row => JSON.stringify(row)).join('\n') + '\n');
-    const read = async (s: Sessions) => (await s.historyVersioned(id, CWD, null, { turns: 1 })).entries;
+    const read = async (s: Transcripts) => (await s.historyVersioned(id, CWD, null, { turns: 1 })).entries;
     try {
       write('old');
       await read(sessions);
       write('new-longer-answer');
-      expect(await read(sessions)).toEqual(await read(new Sessions(dots)));
+      expect(await read(sessions)).toEqual(await read(new Transcripts(dots)));
       const stamp = new Date(1_700_000_000_000);
       fs.utimesSync(file, stamp, stamp);
       await read(sessions);
       write('same-size-rewrite');
       fs.utimesSync(file, stamp, stamp);
-      Sessions.invalidateHistory(file);
-      expect(await read(sessions)).toEqual(await read(new Sessions(dots)));
+      Transcripts.invalidateHistory(file);
+      expect(await read(sessions)).toEqual(await read(new Transcripts(dots)));
     } finally {
       fs.unlinkSync(file);
     }
@@ -370,7 +370,7 @@ describe('Sessions', () => {
 
   it('subagent：委派的过程记录优先；没有记录照旧找 claude 的子代理', async () => {
     const own = [{ type: 'assistant', message: { content: [] } }];
-    const s = new Sessions(dots, {
+    const s = new Transcripts(dots, {
       isDeleted: () => false,
       pinKind: () => null,
       delegateEntries: async (id, tid) => (id === SID && tid === 'toolu_agy' ? own : null),
@@ -693,7 +693,7 @@ describe('fork', () => {
     // 分支自己没有 subagents 目录
     await expect(sessions.subagent(sessionId, 'toolu_01Lv5LVynpaCKUoaWAvGFGoP', CWD)).rejects.toMatchObject({ status: 404 });
     // 记上「分支 ← 来源」后，能找到来源会话里的子代理记录
-    const withFork = new Sessions(dots, {
+    const withFork = new Transcripts(dots, {
       isDeleted: () => false,
       pinKind: () => null,
       forkSrcOf: (id) => (id === sessionId ? SID : null),
@@ -851,14 +851,14 @@ describe('detail', () => {
     await expect(sessions.detail('00000000-0000-4000-8000-0000000000ff', CWD)).rejects.toMatchObject({ status: 404 });
     await expect(sessions.detail('../../x', CWD)).rejects.toMatchObject({ status: 404 });
 
-    const withDeleted = new Sessions(dots, { isDeleted: () => true, pinKind: () => null });
+    const withDeleted = new Transcripts(dots, { isDeleted: () => true, pinKind: () => null });
     const d = await withDeleted.detail(SID, CWD);
     expect(d.userMessages).toBe(1);
     expect(d.firstPrompt).toBe('只回复 ok');
   });
 
   it('summarize 与 placeholder 透传会话引擎', async () => {
-    const sessions = new Sessions(dots, {
+    const sessions = new Transcripts(dots, {
       isDeleted: () => false,
       pinKind: () => null,
       engineOf: (id) => id === SID ? 'pi' : 'agy',
@@ -868,14 +868,14 @@ describe('detail', () => {
   });
 
   it('placeholder 标出退回草稿的会话，其他会话不带该键', () => {
-    const sessions = new Sessions(dots, { isDeleted: () => false, pinKind: () => null, isDraft: (id) => id === 'draft' });
+    const sessions = new Transcripts(dots, { isDeleted: () => false, pinKind: () => null, isDraft: (id) => id === 'draft' });
     expect(sessions.placeholder('draft', CWD)?.draft).toBe(true);
     expect(sessions.placeholder(SID, CWD)).not.toHaveProperty('draft');
   });
 
   it('summarize 与 placeholder 透传 peer 字段（无 peer 时不带该键）', async () => {
     const peer = { machine: 'mac-mini', sessionId: 'src-session-1', title: '来源会话' };
-    const withPeer = new Sessions(dots, {
+    const withPeer = new Transcripts(dots, {
       isDeleted: () => false,
       pinKind: () => null,
       peerOf: (id) => (id === SID ? peer : undefined),
@@ -926,7 +926,7 @@ describe('detail', () => {
   });
 
   it('hiddenOf 标记的阶段会话：从 list() 排除，get() 摘要带 hidden:true 与 skillOpt', async () => {
-    const withHidden = new Sessions(newDots('hidden'), {
+    const withHidden = new Transcripts(newDots('hidden'), {
       isDeleted: () => false,
       pinKind: () => null,
       hiddenOf: (id) => (id === SID ? { target: 'skill:cosyee:browser', stage: 'struct' } : undefined),
@@ -992,7 +992,7 @@ describe('detail', () => {
     );
 
     const cacheFile = path.join(tmp, 'scan-cache-talk.json');
-    const sess = new Sessions(
+    const sess = new Transcripts(
       newDots('talk'),
       {
         isDeleted: () => false,
@@ -1021,7 +1021,7 @@ describe('detail', () => {
 
     // 落盘缓存后重载应直接命中 talk: true
     await sess.flushScanCache();
-    const reloaded = new Sessions(newDots('talk2'), null, cacheFile);
+    const reloaded = new Transcripts(newDots('talk2'), null, cacheFile);
     expect((await reloaded.get(bigId, CWD))?.talk).toBe(true);
     expect((await reloaded.get(plainId, CWD))?.talk).toBeUndefined();
   });
@@ -1063,9 +1063,9 @@ describe('detail', () => {
       };
     };
 
-    const sess = new Sessions(newDots('inc'));
+    const sess = new Transcripts(newDots('inc'));
     const freshCheck = async () => {
-      const fresh = new Sessions(newDots('inc-fresh'));
+      const fresh = new Transcripts(newDots('inc-fresh'));
       const [got, expected] = await Promise.all([
         sess.historyVersioned(sid, CWD, null, { turns: 'all' }),
         fresh.historyVersioned(sid, CWD, null, { turns: 'all' }),
@@ -1127,7 +1127,7 @@ describe('detail', () => {
     expect(rTrunc.entries).toHaveLength(2);
 
     // 5) 单会话超过字节上限时照常返回（不缓存、不报错）
-    const tinySess = new Sessions(newDots('tiny'), null, null, {
+    const tinySess = new Transcripts(newDots('tiny'), null, null, {
       pagedHistoryCacheMaxBytes: 1,
     });
     const rTiny = await tinySess.historyVersioned(sid, CWD, null, { turns: 'all' });
@@ -1170,7 +1170,7 @@ describe('detail', () => {
     });
     fs.writeFileSync(file, [lineU0, lineA0].join('\n') + '\n');
 
-    const sess = new Sessions(newDots('race'));
+    const sess = new Transcripts(newDots('race'));
 
     // 拦截第一次 open：在 fh.stat() 捕获旧 size 后的首次 read 处暂停，制造「解析进行中文件又追加」窗口
     let signalFirstRead!: () => void;
@@ -1305,7 +1305,7 @@ describe('detail', () => {
         }),
       );
 
-      const sess = new Sessions(newDots('long'), null, cacheFile);
+      const sess = new Transcripts(newDots('long'), null, cacheFile);
 
       // 正常大文件直接命中 v2 缓存，不重新打开 jsonl
       const v2OpenSpy = vi.spyOn(fs.promises, 'open');
@@ -1350,7 +1350,7 @@ describe('detail', () => {
 
       const openSpy = vi.spyOn(fs.promises, 'open');
       try {
-        const reloaded = new Sessions(newDots('long2'), null, cacheFile);
+        const reloaded = new Transcripts(newDots('long2'), null, cacheFile);
         const reloadedRow = await reloaded.get(longId, CWD);
         expect(reloadedRow?.title).toBe('中间自定义标题');
         expect(openSpy).not.toHaveBeenCalled();

@@ -13,7 +13,7 @@ import {
   type TurnState,
 } from '../collab/db.js';
 import { MAIL_OLD_VERSION_ERROR, type Mailbox } from '../collab/mailbox.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import { ClaudeStreamTranslator } from '../engine/host/claudeDelegateProtocol.js';
 import { ClaudeUsageAdapter } from './usage/claudeUsage.js';

@@ -2,7 +2,7 @@
 // 子 skill 不在 skills/ 下，模型和 / 菜单都看不到；句中写 /offices:xlsx 或委派时点名才把正文附上。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { MentionedSkill } from '../skillMention.js';
+import type { MentionedSkill } from '../engine/shared/skillMention.js';
 import { splitFrontmatter } from '../skillsDisk.js';
 
 export const PACK_IDS = ['offices', 'toolkit'] as const;

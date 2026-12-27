@@ -55,7 +55,7 @@ import { androidRoutes } from './android/routes.js';
 import type { AndroidService } from './android/service.js';
 import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
 import { SessionActivityService } from './activity.js';
-import type { Sessions } from './sessions.js';
+import type { SessionQueries } from './session/types.js';
 import { delegateSystemPromptView } from './systemPrompt/delegate.js';
 import { mainSystemPromptView } from './systemPrompt/main.js';
 import { PromptPreviewError, delegatePromptPreview, globalPreview, mainPromptPreview } from './systemPrompt/preview.js';
@@ -125,7 +125,7 @@ export interface HttpDeps {
   version: string;
   webDist: string | null;
   workspaces: Workspaces;
-  sessions: Sessions;
+  sessions: SessionQueries;
   sessionStore?: SessionStore;
   /** 会话级活动汇总服务（不传则自动用 sessions + manager 兜底构建） */
   sessionActivity?: SessionActivityService;

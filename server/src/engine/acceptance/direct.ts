@@ -7,7 +7,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { startServer, type RunningServer } from '../../server.js';
-import type { Json } from '../../transcript.js';
+import type { Json } from '../shared/jsonLines.js';
 import { install, type Engine } from './cli.js';
 
 const reachable = (file: string) => new Promise<boolean>((resolve, reject) => {

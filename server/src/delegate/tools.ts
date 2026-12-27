@@ -1,7 +1,7 @@
 import { DELEGATE_BG_MARKER, type DelegateSendMode, familyForGroup } from '@cosyee/shared';
 import { isExistingDir, normalizeDir, pathKey } from '../paths.js';
-import type { MentionedSkill } from '../skillMention.js';
-import type { Json } from '../transcript.js';
+import type { MentionedSkill } from '../engine/shared/skillMention.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import { DEFAULT_AGENT, resolveRecordedAgent, resolveSkills, type SkillOptions } from './agentResolution.js';
 import { allowedInPlanMode, type DelegateAgent, formatAgentList, listAgents, resolveAgent } from './agents.js';
 import {

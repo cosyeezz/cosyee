@@ -6,7 +6,7 @@ paths:
   - server/src/claude/manager.ts
   - server/src/engine/host/appResources.ts
   - server/src/engine/adapters/claude/session.ts
-  - server/src/sessions.ts
+  - server/src/session/transcripts.ts
   - server/src/pins.ts
   - server/src/http.ts
   - shared/src/peerHeader.ts

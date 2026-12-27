@@ -1,5 +1,5 @@
 // 委派子代理工具调用事件的入参解析、摘要、后台标志与错误提取。
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 
 /** 进度提醒与工具摘要里当前命令最多显示多少字 */
 export const CURRENT_SUMMARY_MAX = 300;

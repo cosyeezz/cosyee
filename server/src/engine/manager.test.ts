@@ -8,7 +8,7 @@ import { Manager } from '../claude/manager.js';
 import { StopStore } from '../stops.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
-import { Sessions } from '../sessions.js';
+import { Transcripts } from '../session/transcripts.js';
 import { parseAgyUsage, parseCodexUsage } from '../usage.js';
 import { TranscriptStore } from './kit/transcript.js';
 import { SessionStore } from '../session/store.js';
@@ -72,7 +72,7 @@ beforeEach(() => {
     dual: host.dual,
     browserCardDir: root,
     agyModels, codexModels,
-    sessionStore, dots, sessions: new Sessions(dots),
+    sessionStore, dots, sessions: new Transcripts(dots),
     engineAccount: (_engine: string, account = 'a') => ({ id: account, dir: path.join(root, account) }),
     piModels,
   } as never);

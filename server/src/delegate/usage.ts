@@ -1,6 +1,6 @@
 import { cosyeeUsageEvent, type CachePoint, type LedgerBackend, type LedgerAccountKind } from '@cosyee/shared';
 import { isLedgerBackend, recordDelegateUsage } from '../ledger/collect/delegate.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import { contextTokensOf } from './format.js';
 import { addUsage } from './job.js';
 import type { Gen, Job } from './jobTypes.js';

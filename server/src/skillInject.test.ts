@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { expandBangLines, injectSkills, missingMcp, resolveDelegateSkills, syncedMcpNames } from './delegate/skillInject.js';
 import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
-import { stripSkillBlock, TASK_SKILL_NOTE } from './skillMention.js';
+import { stripSkillBlock, TASK_SKILL_NOTE } from './engine/shared/skillMention.js';
 import { evolveFooter } from './evolve/skill.js';
 
 let tmp: string;

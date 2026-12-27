@@ -12,7 +12,7 @@ import { encodeCwd, isSessionUuid } from './engine/shared/pathIds.js';
 import { AUTO_PIN_IDLE_MS, Pins } from './pins.js';
 import { revealCommand, revealFolder } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
-import { Sessions } from './sessions.js';
+import { Transcripts } from './session/transcripts.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
@@ -361,7 +361,7 @@ describe('Trash：软删除 / 恢复', () => {
     const dots = new DotState(store);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins, () => 5000);
-    const sessions = new Sessions(dots, { isDeleted: (id) => trash.isDeleted(id), pinKind: (id) => pins.kind(id) });
+    const sessions = new Transcripts(dots, { isDeleted: (id) => trash.isDeleted(id), pinKind: (id) => pins.kind(id) });
 
     pins.pin(A, CWD);
     expect((await sessions.list(CWD)).map((s) => [s.id, s.pinned])).toEqual([[A, 'manual']]);
@@ -418,7 +418,7 @@ describe('Trash：永久删除的路径校验', () => {
     const dots = new DotState(store);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
-    const sessions = new Sessions(dots);
+    const sessions = new Transcripts(dots);
     const locate = (id: string, cwd: string) => sessions.locate(id, cwd);
     return { store, dots, pins, trash, locate };
   }
