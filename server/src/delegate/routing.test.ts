@@ -8,6 +8,7 @@ import type { DelegateCtx } from './jobTypes.js';
 import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
 import { QuotaMemory } from './quota.js';
 import type { DelegateIdRecord } from './record.js';
+import { runDefaults } from './routing.js';
 
 let cwd: string;
 const managers: DelegateJobs[] = [];
@@ -271,4 +272,12 @@ it('两个满额账号互换不等待，运行时只计新名额', async () => {
   }
   for (const result of await results) expect(result.isError).toBeUndefined();
   await Promise.all([a.clear(), b.clear()]);
+});
+
+it('智能体自带强度只作兜底，不接受强度的 Kiro 不传', () => {
+  const agent = { name: 'custom', effort: 'high' } as Parameters<typeof runDefaults>[0];
+  for (const id of ['codex', 'agy', 'pi']) expect(runDefaults(agent, id, null, false).fallbackEffort).toBe('high');
+  expect(runDefaults(agent, 'kirocli', { model: 'm', effort: null }, false)).toEqual({
+    resolvedDefaults: { model: 'm', effort: null }, fallbackEffort: undefined,
+  });
 });

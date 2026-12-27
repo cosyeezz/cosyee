@@ -9,7 +9,7 @@ import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
   kirocliHomeRoot, normalizeDir, pathKey, subagentAccountDir,
 } from '../paths.js';
-import { AccountCollector, type AccountCollectorDeps, type QuotaRunner } from './account-collector.js';
+import { AccountCollector, type AccountCollectorDeps, type ClaudeQuotaRunner, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
 import { familyHasVmDirectory, ownsVmDirectory, vmAccountRoot } from './isolated.js';
@@ -20,6 +20,7 @@ import type { KiroRuntime } from './subagent-accounts.js';
 import type { AccountCommit, AccountDatabase, AccountRecord } from './database.js';
 
 interface RefreshSource {
+  walletVisible?(row: AccountRecord, dir: string): boolean;
   bindQuotaRunner?(run: QuotaRunner): void;
   captureAccount?(id: string): () => boolean;
   observeLocalLogin?(id: string, generation: number, signal: AbortSignal): Promise<void>;
@@ -46,6 +47,7 @@ interface AccountServiceDeps {
   kiroRuntime?(id: string, generation: number): KiroRuntime;
   sources: Record<Exclude<AccountFamily, 'claude'>, RefreshSource> & {
     claude: {
+      bindQuotaRunner?(run: ClaudeQuotaRunner, available: () => boolean): void;
       currentUsageGeneration?(id: string): number | undefined;
       isLoggingIn(id: string): boolean;
       observeStatus(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
@@ -116,10 +118,6 @@ export class AccountService implements AccountSnapshots {
       supportsRefresh: ({ family }) => family !== 'pi' || !!deps.sources.pi.observeLocalLogin,
       refresh: (key, generation, signal, manual) => this.collect(key, generation, signal, manual),
     });
-    for (const family of ['agy', 'codex'] as const) {
-      deps.sources[family].bindQuotaRunner?.((id, generation, manual, run) =>
-        this.collector.immediate({ family, id }, generation, manual, run));
-    }
     const purge = createAccountPurge(deps.db, {
       inspect: row => this.protection(row),
       cleanupExternal: async (row, recheck) => {
@@ -131,6 +129,20 @@ export class AccountService implements AccountSnapshots {
     this.purge = async raw => { this.ready(); await purge(raw); };
     this.rebuild(true);
     this.unsubscribe = deps.db.subscribe(event => this.commit(event));
+    // 绑定时会立即恢复重置探测，先装好目标表和写库监听。
+    for (const family of ['agy', 'codex', 'dsh'] as const) {
+      deps.sources[family].bindQuotaRunner?.((id, generation, manual, run, caller) =>
+        this.collector.immediate({ family, id }, generation, manual, run, caller));
+    }
+    deps.sources.claude.bindQuotaRunner?.((id, generation, caller) => {
+      const row = this.current(id, generation);
+      if (!row || row.api || familyHasVmDirectory('claude', row.dir) || caller?.aborted) return Promise.resolve(false);
+      return this.collector.subscriptionProbe(id, generation, signal => {
+        const current = this.current(id, generation);
+        if (!current || current.api || familyHasVmDirectory('claude', current.dir)) return Promise.resolve(false);
+        return this.collect({ family: 'claude', id }, generation, signal, false, true);
+      }, caller);
+    }, () => this.available());
   }
 
   start(): void {
@@ -427,7 +439,8 @@ export class AccountService implements AccountSnapshots {
 
   private rebuild(initial = false) {
     const data = this.deps.db.snapshot(true);
-    const index = new AccountSnapshotIndex(data, this.deps);
+    const { dsh } = this.deps.sources;
+    const index = new AccountSnapshotIndex(data, { ...this.deps, walletVisible: dsh.walletVisible?.bind(dsh) });
     const previous = new Set(this.targets.keys());
     const prevClaude = initial ? null : new Map(this.claudeSigs);
     this.claudeSigs.clear();

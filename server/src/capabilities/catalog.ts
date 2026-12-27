@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  canonicalCosyeeToolName, isLockedTool, isMainEngineId,
+  canonicalCosyeeToolName, engineTools, isLockedTool, isMainEngineId,
   type CapabilityDefinition, type CapabilityDriver, type CapabilityItem, type CapabilityLimit,
   type CapabilityMode, type CapabilityRoute, type EngineToolSnapshot, type SkillMode,
 } from '@cosyee/shared';
+import { adapterPolicy } from '../engine/adapters/declarations.js';
 import { buildToolCatalog, eagerBridgeTool, hostBridgeTools } from '../engine/kit/catalog.js';
 import { hostedName, hostedPermission } from '../engine/tools/hosted.js';
 import { builtinSkills } from '../skillsDisk.js';
@@ -73,20 +74,20 @@ export function tool(scope: Binding, spec: Offered): Definition | undefined {
   const permission = hostedPermission(name) ?? 'read';
   const description = spec.description.slice(0, 2048);
   const version = digest([name, description, spec.inputSchema, permission]);
-  const route = scope.engine === 'claude' ? 'sdk' : scope.engine === 'pi' ? 'native' : 'host';
+  const route = engineTools(scope.engine).route;
   // A frozen SDK directory is not a native deferred registry. Do not advertise unsupported modes.
-  const supported: CapabilityMode[] = locked ? [] : scope.engine === 'pi' ? [...modes] :
+  const supported: CapabilityMode[] = locked ? [] : route === 'native' ? [...modes] :
     ['resident', 'disabled'];
   return {id, origin, range, kind, name, provider, description, version, route, permission, locked,
     reference: canonicalCosyeeToolName(spec.name), category: category(name, description), supported,
-    defaultMode: scope.engine !== 'pi' || eagerBridgeTool(name) || name === 'CapabilitySearch' ? 'resident' : 'deferred'};
+    defaultMode: route !== 'native' || eagerBridgeTool(name) || name === 'CapabilitySearch' ? 'resident' : 'deferred'};
 }
 /** Static host declarations for the management page. Never handed to a dispatcher or registered as live tools. */
 export function idleDeclarations(scope: Binding, vaultEnabled: boolean) {
   const engine = scope.engine;
-  if (!isMainEngineId(engine) || engine === 'agy') return [];
+  if (!isMainEngineId(engine) || adapterPolicy(engine)?.hideIdleTools) return [];
   const names = [...new Set(['mcp__cosyee__CapabilitySearch',...hostBridgeTools(engine, {vaultEnabled})])]
-    .filter(id => engine !== 'claude' || id.startsWith('mcp__'));
+    .filter(id => engineTools(engine).route !== 'sdk' || id.startsWith('mcp__'));
   const meta = buildToolCatalog({engine,tools:names});
   return names.flatMap(name=>{
     const def=tool(scope,{name,description:meta[name]?.description ?? name,inputSchema:null});
@@ -153,7 +154,7 @@ function skill(scope: Binding, row: SharedSkill | {name: string; version: string
     return {name, body: latest.body, root: latest.root};
   };
   return {id, name, description, kind, range, origin, provider, version, permission: 'read',
-    route: 'document', supported: scope.engine === 'claude' ? ['resident','manual','disabled'] : [...modes],
+    route: 'document', supported: adapterPolicy(scope.engine)?.startupSkills === 'fixed' ? ['resident','manual','disabled'] : [...modes],
     defaultMode: compatibilityMode(mode),
     ...('range' in row && {installation:row.installation}),
     category: category(name, description), document};
@@ -215,7 +216,7 @@ export function facts(scope: Binding, def: Definition, status: EngineToolSnapsho
   if (route === 'unmanaged') return {...base, callable:null, reason:'uncontrolled'};
   if (reason || blocked) return {...base, callable:false, reason:reason ?? (live?.blockedByPlan ? 'plan' : 'restart')};
   base.searchable = rule.mode !== 'manual' && name !== 'CapabilitySearch' && name !== 'Skill';
-  if (doc) return {...base, callable:scope.engine === 'claude' ? null : true};
+  if (doc) return {...base, callable:adapterPolicy(scope.engine)?.startupSkills === 'fixed' ? null : true};
   return {...base, callable:registered === true && live?.enabled && (route !== 'native' || visible === true) ? true : null,
     ...(registered !== true || visible === null ? {reason:'unconfirmed' as const} : {})};
 }

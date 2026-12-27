@@ -1,4 +1,5 @@
 import { familyForBackend, isDelegateBackendId, type DelegateBackendId } from '@cosyee/shared';
+import { singleUseText } from '../engine/adapters/declarations.js';
 import { createEngineRunnerFactory, type EngineRunnerFactoryOptions } from '../engine/host/oneshotRunner.js';
 import { StaleTranslateAccountError, type TextRouteStep, type TranslateRunner, type TranslateRunnerFactory } from './engine.js';
 
@@ -55,7 +56,7 @@ export function createEngineTextFactory(deps: EngineTextOptions, pin?: string): 
       },
     });
     const first = factory.create(route, options);
-    if (route.backend === 'claude' || route.backend === 'pi') return first;
+    if (singleUseText(route.backend)) return first;
     selected = first.accountId;
     return reusableSlot(first, route.backend, () => {
       if (deps.registry() !== registry) throw new Error('文本引擎已更换');

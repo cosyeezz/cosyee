@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import {
-  backendForGroup,
+  backendForGroup, delegatePolicy,
   type ApiModelMap,
   type CliModel,
   type DelegateAccountGroup,
@@ -80,7 +80,7 @@ export function ModelRoutePicker({
   };
   // Codex 路线：模型列表刷新 / 换默认账号后，不再被模型支持的强度回默认 null
   useEffect(() => {
-    if (allowFallbacks || !route || route.backend !== 'codex' || route.effort === null) return;
+    if (allowFallbacks || !route || delegatePolicy(route.backend).effort !== 'extended' || route.effort === null) return;
     const effort = normalizeRouteStepEffort(route, accounts, defaultAccounts, delegateModels);
     if (effort !== route.effort) emit({ ...route, effort });
     // eslint-disable-next-line react-hooks/exhaustive-deps

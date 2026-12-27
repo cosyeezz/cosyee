@@ -17,6 +17,8 @@ paths:
 
 ## 概要
 
+- `KIND_UI.board` 控制看板资格，不授予查询能力；`hasQuotaData` 仍检查认证方式、地址和虚拟机位置。账号快照有 `credits` 时单独老化和展示积分与观测通道，按 `familyOfKind` 回到原账号族取样本。
+
 - 账户弹层（`AccountMenu`）= 只读额度看板 `QuotaBoard`：标题栏「额度 · N 分钟前更新 · 刷新」→ 按服务商分组（组标题右侧写一次口径：「剩余」，DeepSeek「余额」）→ 每账号第一行名字 + 套餐 + 异常标签，下面每个窗口一条「短名 · 细条 · 紧凑倒计时 · **剩余**百分比」（Claude / Codex 取 5h + 7d 两条，Claude 模型专属周额度不进看板；Antigravity 只看 Gemini 组的 5h + 7d；Kiro 本月、CodeBuddy 积分各一条）；读取中 / 失败 / DeepSeek 金额仍是「细条 + 右侧大号数字」。侧栏弹层只有约 300px，名字独占第一行，底部只有「管理账号 ›」。刷新只取当前看板有目标的行。`refreshBoard` 最多三个前端请求并行，同键复用，失败标在该行并继续其它行，关菜单不再派下一项。服务端[采集并发](quota.md)另算。弹层里不能换号、没有模式切换和外观。
 - 数据整理在 `quotaBoardData.ts`（纯函数）：剩余 = 100 − 已用（`remainingOf`），每个窗口一条 `BoardLine`（委托 `@cosyee/shared` 的 `pickSessionAndWeekWindows` / `selectAgyBoardWindows` / `selectCodexBoardWindows` 挑窗口），`row.left` 取各条最小剩余用于排序；倒计时 `fmtCountdown`（`4h09m` / `2d03h`，在 `usage/format.ts`）。阈值统一来自 `@cosyee/shared`（`quotaSeverity` / `quotaRemainTone`）：已用 ≥75%（剩余 ≤25%）warn、已用 ≥90%（剩余 ≤10%）danger。不写「额度用完」（红色 0% 已表达）。DeepSeek 大数字位置显示金额，余额 < ¥5 标红。组内按剩余升序。`snapshotDisplay` 按族和 id 取[快照](account-snapshot.md)来源。「N 分钟前更新」取实际显示数值中最早的 `fetchedAt`，不用检查时间。登录未知、未登录、失效分开提示。额度失败、过期、重置待确认时旧数标「上次有效值」。
 - 显示名单：只显示 `showInQuota !== false` 且未停用的账号；无额度数据的账号（API Key、Pi、Codex / DeepSeek 的 API Key 账号，`hasQuotaData`）不进看板。SQLite 区分没初始化和显式空名单。前者默认全选，首次 `POST /api/manage/accounts/:kind/:id/shown {shown}` 按当时账号初始化再改，之后新增默认不显示。`quotaPanelAccounts` 是兼容投影，不再写回状态文件。

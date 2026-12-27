@@ -1,4 +1,4 @@
-- 主会话引擎接入、引擎名单、MainEngine、EngineCaps、kit、Agy 路径、TodoWrite、MCP 命名、并行工具补参、命令/续读摘要与历史 → kit.md
+- 主会话引擎接入、引擎名单、MainEngine、EngineCaps、kit、原生目录与工具过滤、Agy 路径、TodoWrite、MCP 命名、并行工具补参、命令/续读摘要与历史 → kit.md
 - 引擎绑定、交接记录与重试、草稿改绑与已结束回合保护、nativeId、未知引擎配置旁路、session-engines.json、配置校验与恢复 → binding.md
 - Agy 四档强度、ACP、工具管理与封禁、hook fail-closed、模型未就绪重试、计划权限与压缩、engine-v2 自定义 Agent 白名单、自动压缩观测、回退检测、elicitation 映射 → agy.md
 - Pi、RPC、开轮压缩超时与交接、上下文用量、动态思考强度与 RPC 回读、管理模型与能力快照、扩展、WS 代理、分支与压缩 → pi.md
@@ -9,7 +9,7 @@
 - 网络出口、登录浏览器身份、Codex 虚拟机出口与授权回传、DeepSeek 登录端口 1455 与占用提示、directOnly、Namespace 绑定、拓扑预览与应用、只读降级与残留绑定、解绑排空、订阅节点、虚拟机停机确认（会话数未知）与空闲策略、后台沙箱 vmFetch、VmPolicyForm、kiro.rs 手动启停 → topology.md
 - 虚拟机技能接口授权与回环、外部 MCP 可达性诊断、虚拟机命令行安装、DeepSeek dshGuest 与主会话沙箱资源、CodeBuddy 客体安装描述与多挂载隔离根、accountVmIO 统一后台 vmFetch 与 vmProbe、旧版更新与回退、MAIN_ENGINES.vm、supportsVm、Codex、CodeBuddy 与 Pi 跨位置委派、Pi 原生会话头、客体分支来源与隔离出口（开发副本） → vm-delegates.md
 - 压缩窗口与设置回读、模型别名、同毫秒配置与受理顺序、Claude 超强模式 ultracode、主会话监控与暂停、换号加载与排空许可、七引擎委派与 Pi 取消关闭、分支续接来源身份、Agy 压缩恢复、宿主工具与旧卡重启答复、信箱暂扣与立即发送、断电补绑定、委派通知受理、纪要消费、只读订阅与一次性冷恢复许可、断电后流程扣核对与无会话行首条恢复、重启与环境双扣、结清后由宿主决定续投、旧队列与中断续接顺序、首条工具配置、绑定冲突原件重发、引擎 HTTP、功能开关、账号占用与进程退出、一次性调用选号与命令行位置检查、合成虚拟机夹具、实际模型与代次缓存、自动化归属与通知 → local-dual.md
-- 能力目录、四态、搜索与授权 → capabilities.md
+- 能力目录、注册通道、启动技能、隔离关键词、四态、搜索与授权 → capabilities.md
 - Skill 加载、同步与项目移除 → skills.md
 - Usage 计量、Pi 用量去重、旧账后台自动迁入、防重索引、组提交、汇总水位、月归档与冷批端口、源终局对账、健康快照 → usage-service.md
 - 决策 API、关键词 → decision-engine.md

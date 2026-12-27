@@ -1,5 +1,5 @@
 import { delegateEfforts } from '../workspaces.js';
-import { EFFORTS, isDelegateBackendId, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
+import { EFFORTS, isDelegateBackendId, scheduledViaSession, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
 import { isSafeId } from '../engine/shared/pathIds.js';
 import { nextCronTime } from './cron.js';
 
@@ -104,7 +104,7 @@ export function parsePayload(raw: unknown): ScheduleTaskPayload {
   if (!efforts.length && p.effort !== undefined && p.effort !== '') badSpec('该后端不支持思考强度');
   const effort = p.effort === undefined || p.effort === '' ? undefined : oneOf(p.effort, efforts, '思考强度');
   // Claude 执行器没有只读模式；放行会让任务以 auto 权限写文件。
-  if (backend === 'claude' && p.readOnly === true) badSpec('Claude 后端不支持只读运行');
+  if (scheduledViaSession(backend) && p.readOnly === true) badSpec('Claude 后端不支持只读运行');
   return {
     kind, prompt: requiredText(p.prompt, '提示词'), cwd: requiredText(p.cwd, '工作目录'),
     backend, account: optionalId(p.account, '账号 ID'), model: optionalText(p.model, '模型'), effort,

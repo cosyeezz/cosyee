@@ -360,7 +360,7 @@ function accountTimeView(snapshot: AccountSnapshot, now: number) {
   for (const [index, row] of snapshot.rows.entries()) {
     const quota = age(row.quota);
     let next = row;
-    if (row.family === 'codebuddy') {
+    if ('credits' in row) {
       const credits = age(row.credits);
       if (credits !== row.credits) next = { ...row, credits };
     }

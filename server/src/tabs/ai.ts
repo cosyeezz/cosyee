@@ -1,4 +1,5 @@
-import { BOOKMARK_CATEGORY_LIMIT, EFFORTS, type Effort, type TabsArchiveRequest,
+import { shortTextOptions } from '../translate/shortText.js';
+import { BOOKMARK_CATEGORY_LIMIT, type TabsArchiveRequest,
   type TabsClassifyBookmarksRequest, type VaultAiRoute as Route } from '@cosyee/shared';
 import { createClaudeOneShot } from '../evolve/triggerEval.js';
 import { accountCurrent, NoTranslateAccountError, StaleTranslateAccountError, type TranslateRunner } from '../translate/engine.js';
@@ -73,9 +74,7 @@ export class TabsAi {
       return createClaudeOneShot(claudeDeps, 'haiku', 60_000)(systemPrompt, userPrompt, signal);
     }
     if (!factory) throw new Error('未配置标签模型依赖');
-    const effort = route.backend !== 'claude' ? route.effort
-      : EFFORTS.some(e => e.id === route.effort) ? route.effort as Effort : null;
-    const timeoutMs = route.backend === 'claude' && (!effort || effort === 'low') ? 60_000 : 120_000;
+    const { effort, timeoutMs } = shortTextOptions(route);
     const exclude: string[] = [];
     let lastError: unknown;
     for (;;) {

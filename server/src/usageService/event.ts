@@ -1,3 +1,4 @@
+import { ledgerPolicy } from '../../../shared/src/protocol.ts';
 import type { LedgerRequest, UnknownAmount } from '../ledger/sink.js';
 import { hash } from 'node:crypto';
 import { encode } from './encode.ts';
@@ -35,9 +36,9 @@ export function keepUnknown(r: Pick<LedgerRequest, 'input' | 'create5m' | 'creat
 
 /** 这些后端不报的量，旧采集一律写 0。 */
 function unreported(r: Fact): UnknownAmount[] {
-  if (r.backend === 'codex') return ['write'];
-  if (r.backend === 'pi') return ['reasoning'];
-  if (r.backend === 'kirocli' && r.credits && !(r.input || r.create5m || r.create1h || r.read || r.output || r.reasoning)) return unknownNames;
+  const missing = ledgerPolicy(r.backend)?.missing;
+  if (missing === 'write' || missing === 'reasoning') return [missing];
+  if (missing === 'creditsOnly' && r.credits && !(r.input || r.create5m || r.create1h || r.read || r.output || r.reasoning)) return unknownNames;
   return [];
 }
 

@@ -101,6 +101,15 @@ class FakeClock {
 }
 
 describe('ResetProbeScheduler 与窗口适配器', () => {
+  it('Claude 窗口真实 0 有效，未知不当成 0', () => {
+    const usage = (percent: number) => claudeUsageToSnapshot({ at: 1, limits: [
+      { kind: 'session', percent, severity: 'normal', resetsAt: 50 },
+    ] });
+    expect(usage(0)).toMatchObject({ hasBucket: true, resetsAt: 50 });
+    expect(usage(NaN)).toBeNull();
+    expect(usage(null as unknown as number)).toBeNull();
+  });
+
   it('claudeUsageToSnapshot：session resetsAt 为 null 视为未固定，weekly >= 100 标记 blocked', () => {
     const now = 1_700_000_000_000;
     const u1: UsageInfo = {
@@ -625,7 +634,6 @@ describe('多账号 testAccount / resetProbe', () => {
         error: '上游拒绝请求（HTTP 401 authentication_failed）',
       }),
       fetchCliModels: async () => ({ cli: '1', models: [{ value: 'claude-haiku-4-5', displayName: 'Haiku 4.5', description: '' }] }),
-      fetchUsage: async () => null,
     });
     try {
       const r = await accounts.testAccount('default');

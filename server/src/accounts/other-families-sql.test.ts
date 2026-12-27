@@ -56,6 +56,7 @@ function dshAccounts(fetch: DshFetch, running = () => 0) {
     store, fetch, running, now: () => now, resolveDsh: () => path.join(tmp, 'bin', 'mock.js'),
     platformOrigin: 'https://mock.invalid', apiOrigin: 'https://mock.invalid',
   });
+  acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
   dispose.push(() => acc.dispose());
   return acc;
 }

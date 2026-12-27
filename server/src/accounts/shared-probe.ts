@@ -15,7 +15,7 @@ export function waitForProbe<T>(work: Promise<T>, signal?: AbortSignal, onAbort?
 /** 无信号的后台任务会一直等待。最后一个请求断开才中止底层诊断，租约仍由诊断结束时释放。 */
 export class SharedProbe<T> {
   private waiters = 0;
-  private constructor(readonly work: Promise<T>, private readonly controller?: AbortController) {}
+  constructor(readonly work: Promise<T>, private readonly controller?: AbortController) {}
 
   /** 登记一次新诊断，并作为第一位等待者等结果。 */
   static start<T>(slots: Map<string, SharedProbe<T>>, id: string, work: Promise<T>, controller?: AbortController, signal?: AbortSignal): Promise<T> {
@@ -24,7 +24,7 @@ export class SharedProbe<T> {
     return probe.wait(signal);
   }
 
-  private wait(signal?: AbortSignal): Promise<T> {
+  wait(signal?: AbortSignal): Promise<T> {
     this.waiters++;
     return waitForProbe(this.work, signal, () => {
       if (--this.waiters === 0) this.controller?.abort();
