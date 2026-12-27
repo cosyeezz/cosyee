@@ -22,7 +22,7 @@ import {
 import type { DelegateIndexEntry, DelegateRecorder } from './delegate/record.js';
 import { isSafeId } from './engine/shared/pathIds.js';
 import type { Sessions } from './session/index.js';
-import type { LocatedSession } from './session/transcripts.js';
+import type { LocatedSession } from './session/types.js';
 import { HistoryFilter, type ParsedHistory } from './engine/shared/history.js';
 import { type Json, parseLine } from './engine/shared/jsonLines.js';
 import { HttpError } from './workspaces.js';

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import type { Pins } from '../pins.js';
 import type { Trash } from '../trash.js';
-
+import { SessionActivityService, type SessionActivityDeps } from '../activity.js';
 import path from 'node:path';
 import type { CachePoint, PeerOrigin, PinKind, PlanBrief, PriceTable, ReplyMap, TranslationMap,
   SessionPhase, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SubagentCost } from '@cosyee/shared';
@@ -23,6 +23,8 @@ export interface SessionDeps {
   dots: DotState;
   pins: Pick<Pins, 'list' | 'isRunning'>;
   trash: Pick<Trash, 'list'>;
+  hasLiveRunner?(id: string): boolean;
+  activity?: Pick<SessionActivityDeps, 'delegateRecord' | 'liveDelegateIndex'>;
   phase(id: string): SessionPhase;
   directoryState(): (id: string) => SessionPhase;
   engineOf?(id: string): SessionSummary['engine'];
@@ -74,7 +76,10 @@ export function createSessions(deps: SessionDeps) {
 export type Sessions = ReturnType<typeof createSessions>;
 
 class SessionReader {
-  constructor(private readonly deps: SessionDeps) {}
+  private readonly stats: SessionActivityService;
+  constructor(private readonly deps: SessionDeps) {
+    this.stats = new SessionActivityService({ sessions: this, forkSrcOf: deps.forkSrcOf, ...deps.activity });
+  }
 
   async pins() {
     const rows = await Promise.all(this.deps.pins.list().map(async ({ id, cwd }) =>
@@ -83,6 +88,10 @@ class SessionReader {
   }
 
   deleted() { return this.deps.trash.list(); }
+  activity(id: string, cwd: string) { return this.stats.get(id, cwd); }
+  skillContent(id: string, cwd: string, name: string, historyId: string) {
+    return this.stats.skillContent(id, cwd, name, historyId);
+  }
 
   locate = (id: string, cwd?: string) => this.deps.transcripts.locate(id, cwd);
   locateSync = (id: string, cwd?: string, accountDir?: string | null) => this.deps.transcripts.locateSync(id, cwd, accountDir);
@@ -211,6 +220,15 @@ class SessionReader {
     const detail = await this.deps.transcripts.detail(id, cwd, opts);
     const sw = this.deps.accountSwitchingOf?.(id);
     return sw !== undefined ? { ...detail, accountSwitching: sw } : detail;
+  }
+
+  async history(id: string, cwd: string, since?: string | null, opts?: HistoryPageOptions) {
+    try { return await this.historyVersioned(id, cwd, since, opts); }
+    catch (e) {
+      // 首轮已启动但尚未写出转录，内容随实时事件到达。
+      if (e instanceof HttpError && e.status === 404 && this.deps.hasLiveRunner?.(id)) return { entries: [] };
+      throw e;
+    }
   }
 
   async historyVersioned(id: string, cwd: string, since?: string | null, opts?: HistoryPageOptions): Promise<HistoryVersionedResult> {

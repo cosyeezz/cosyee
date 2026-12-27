@@ -118,7 +118,6 @@ import { ensureOfficesPlugin } from './offices/skill.js';
 import { createCtx7PartLogin } from './toolkit/ctx7Part.js';
 import { toolkitPack } from './toolkit/pack.js';
 import { ensureToolkitPlugin } from './toolkit/skill.js';
-import { SessionActivityService } from './activity.js';
 import { beginSpan, openObservability, type ObservabilityHost } from './observability/host.js';
 import { createHandler, fromLocal, hostAllowed } from './http.js';
 import { CapabilityService } from './capabilities/service.js';
@@ -626,6 +625,8 @@ async function assembleServer(
   const translationStore = new TranslationStore(dots.stateDir);
   const sessions = createSessions({
     transcripts, dots, pins, trash,
+    hasLiveRunner: id => manager.hasLiveRunner(id),
+    activity: { delegateRecord, liveDelegateIndex: id => manager.liveDelegateIndex(id) },
     phase: id => manager.coordinator.state(id),
     directoryState: () => manager.coordinator.directoryState(),
     engineOf: (id) => sessionStore.knownEngineId(id),
@@ -2669,12 +2670,6 @@ async function assembleServer(
     vault,
   });
   const terminals = new TerminalManager({ workspaces, dataDir: dataHome });
-  const sessionActivity = new SessionActivityService({
-    sessions,
-    forkSrcOf: (id) => sessionStore.forkOf(id)?.src ?? null,
-    delegateRecord,
-    liveDelegateIndex: (id) => manager.liveDelegateIndex(id),
-  });
   let observability: ObservabilityHost | undefined;
   // 不在共享 HttpDeps 上切换状态。请求头只用于选择入口；两个入口仍各自校验实际身份的绑定。
   const browserRequest = new AsyncLocalStorage<boolean>();
@@ -2728,7 +2723,6 @@ async function assembleServer(
     },
     get observability() { return observability; },
     scheduler: scheduleService,
-    sessionActivity,
     browserCards: manager.browserCards,
     toolResults,
     delegatePromptOf: (id, toolUseId) => delegateRecord.readPrompt(id, toolUseId),

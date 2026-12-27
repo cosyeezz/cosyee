@@ -2,6 +2,7 @@
 // 写入只有两处：改名往末尾追加两行；分支写出一份新的 <新id>.jsonl（源记录始终只读）。
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import type { LocatedSession } from './types.js';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
@@ -345,10 +346,7 @@ function forkTitle(src: string): string {
   return (FORK_PREFIX + base).slice(0, 200);
 }
 
-export interface LocatedSession {
-  file: string;
-  dir: string;
-}
+
 
 const LOCATE_CACHE_MAX = 300;
 const LOCATE_SCAN_TTL_MS = 5000;
@@ -520,7 +518,7 @@ export class Transcripts {
   // 引擎只有文件路径，不持有 Transcripts；弱引用避免缓存实例被全局注册表保活。
   private static readonly instances = new Set<WeakRef<Transcripts>>();
 
-  static invalidateHistory(file: string): void {
+  invalidateHistory(file: string): void {
     for (const ref of Transcripts.instances) {
       const sessions = ref.deref();
       if (!sessions) Transcripts.instances.delete(ref);

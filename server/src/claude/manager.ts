@@ -98,7 +98,7 @@ import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
 import type { Sessions } from '../session/index.js';
-import { Transcripts } from '../session/transcripts.js';
+import type { TranscriptWrites } from '../session/types.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
 import { type MentionedSkill, appendSkills } from '../engine/shared/skillMention.js';
@@ -228,7 +228,7 @@ export interface ManagerOptions {
   browserCardDir?: string;
   dots: DotState;
   sessions: Sessions;
-  transcriptWrites?: Pick<Transcripts, 'titles' | 'fork' | 'importTitle' | 'appendTitle'>;
+  transcriptWrites?: TranscriptWrites;
   /** 持久化状态存储（用于彻底清理会话记录与启动对账）；不传则只清理内存与各子存储（旧测试） */
   store?: StateStore;
   /** 置顶：会话开始 / 停止执行时自动置顶、顺延到期时间；不传则不做自动置顶（旧测试） */
@@ -738,7 +738,7 @@ export class Manager {
   private ctxLive = new Map<string, { timer: NodeJS.Timeout | null; last: number; busy: boolean }>();
   private readonly dots: DotState;
   private readonly sessions: Sessions;
-  private readonly transcriptWrites: Pick<Transcripts, 'titles' | 'fork' | 'importTitle' | 'appendTitle'>;
+  private readonly transcriptWrites: TranscriptWrites;
   private readonly store?: StateStore;
   private readonly pins?: Pins;
   private readonly stops?: StopStore;
@@ -2874,7 +2874,7 @@ export class Manager {
 
   private historyRewound(id: string, cwd: string) {
     const loc = this.sessions.locateSync(id, cwd, this.sessionAccount(id)?.dir);
-    if (loc) Transcripts.invalidateHistory(loc.file);
+    if (loc) this.transcriptWrites.invalidateHistory(loc.file);
     this.stops?.clear(id);
   }
 

@@ -54,7 +54,6 @@ import { type AssocProbe, type Spawner, defaultAssocProbe, defaultSpawner, openP
 import { androidRoutes } from './android/routes.js';
 import type { AndroidService } from './android/service.js';
 import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
-import { SessionActivityService } from './activity.js';
 import type { SessionQueries } from './session/types.js';
 import { delegateSystemPromptView } from './systemPrompt/delegate.js';
 import { mainSystemPromptView } from './systemPrompt/main.js';
@@ -128,7 +127,6 @@ export interface HttpDeps {
   sessions: SessionQueries;
   sessionStore?: SessionStore;
   /** 会话级活动汇总服务（不传则自动用 sessions + manager 兜底构建） */
-  sessionActivity?: SessionActivityService;
   /** 委派首轮存档的系统提示事件（过程记录）；不传则委派的系统提示接口返回 none */
   browserCards?: import('./browser/cards.js').BrowserCardStore;
   /** 不传时接口回 404，界面不显示 */
@@ -464,12 +462,6 @@ function browserHandoffResponse(result: BrowserHandoffResult): BrowserHandoffRes
 }
 
 export function createHandler(deps: HttpDeps) {
-  const sessionActivity =
-    deps.sessionActivity ??
-    new SessionActivityService({
-      sessions: deps.sessions,
-      liveDelegateIndex: (id) => deps.manager.liveDelegateIndex?.(id) ?? [],
-    });
   const lock = new PickLock();
 
   /** 子代理状态带上「CLI 版本自上次探测后变了」的后端；读版本失败不影响主体 */
@@ -3155,13 +3147,7 @@ export function createHandler(deps: HttpDeps) {
       const locate = q.get('locate') || undefined;
       const pageOpts = turns !== undefined || limit !== undefined || before !== undefined || locate ? { turns, limit, before, locate } : undefined;
       const id = decodeURIComponent(m[1]!);
-      try {
-        return sendJsonMaybeGzip(req, res, 200, await deps.sessions.historyVersioned(id, needCwd(q.get('cwd')), q.get('since'), pageOpts));
-      } catch (e) {
-        // 刚新建的会话（如 Skill 阶段会话直接接进右栏）进程已起但会话文件还没写出来：按空历史返回，内容随实时事件到达
-        if (e instanceof HttpError && e.status === 404 && deps.manager.hasLiveRunner?.(id)) return sendJson(res, 200, { entries: [] });
-        throw e;
-      }
+      return sendJsonMaybeGzip(req, res, 200, await deps.sessions.history(id, needCwd(q.get('cwd')), q.get('since'), pageOpts));
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/detail$/.exec(p))) {
@@ -3196,7 +3182,7 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/activity$/.exec(p))) {
-      return sendJsonMaybeGzip(req, res, 200, await sessionActivity.get(decodeURIComponent(m[1]!), needCwd(q.get('cwd'))));
+      return sendJsonMaybeGzip(req, res, 200, await deps.sessions.activity(decodeURIComponent(m[1]!), needCwd(q.get('cwd'))));
     }
 
     if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/usage\/by-account$/.exec(p))) {
@@ -3789,7 +3775,7 @@ export function createHandler(deps: HttpDeps) {
       const cwd = await skillProject(session,rawCwd);
       const historyId = q.get('historyId');
       if (historyId && cwd && isSafeId(session)) {
-        const original = await sessionActivity.skillContent(session, cwd, name, historyId);
+        const original = await deps.sessions.skillContent(session, cwd, name, historyId);
         if (original) return sendJsonMaybeGzip(req, res, 200, original);
       }
       const content = readBuiltinSkillContent(name) ?? readSkillContent(name, baseClaudeHome(), cwd);

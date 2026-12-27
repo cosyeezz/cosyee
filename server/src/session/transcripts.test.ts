@@ -10,7 +10,6 @@ import { TestStores } from '../../test-setup/state-stores.js';
 import { cosyeeHome } from '../paths.js';
 import { encodeCwd, encodeCwdCandidates, isSafeId } from '../engine/shared/pathIds.js';
 import { testSessions, type TestSessions } from './sessionFixture.js';
-import { Transcripts } from './transcripts.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { planLabel, nameFromOauth } from '../account.js';
@@ -296,7 +295,7 @@ describe('Transcripts', () => {
       await read(sessions);
       write('same-size-rewrite');
       fs.utimesSync(file, stamp, stamp);
-      Transcripts.invalidateHistory(file);
+      sessions.transcripts.invalidateHistory(file);
       expect(await read(sessions)).toEqual(await read(testSessions(dots)));
     } finally {
       fs.unlinkSync(file);

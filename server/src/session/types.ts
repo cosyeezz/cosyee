@@ -122,5 +122,13 @@ export interface HostMessaging {
   onMessage(cb: (m: IncomingMessage) => void): () => void;
 }
 
+export interface LocatedSession {
+  file: string;
+  dir: string;
+}
+
+export type TranscriptWrites = Pick<import('./transcripts.js').Transcripts,
+  'titles' | 'fork' | 'importTitle' | 'appendTitle' | 'invalidateHistory'>;
+
 export type SessionQueries = Pick<import('./index.js').Sessions,
-  'list' | 'get' | 'pins' | 'deleted' | 'findCwd' | 'locate' | 'parsedHistory' | 'detail' | 'historyVersioned' | 'usage' | 'subagent' | 'subagentCosts'>;
+  'list' | 'get' | 'pins' | 'deleted' | 'activity' | 'skillContent' | 'findCwd' | 'locate' | 'parsedHistory' | 'detail' | 'history' | 'usage' | 'subagent' | 'subagentCosts'>;
