@@ -9,7 +9,7 @@ import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
   kirocliHomeRoot, normalizeDir, pathKey, subagentAccountDir,
 } from '../paths.js';
-import { AccountCollector, type AccountCollectorDeps, type QuotaRunner } from './account-collector.js';
+import { AccountCollector, type AccountCollectorDeps, type ClaudeQuotaRunner, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
 import { familyHasVmDirectory, ownsVmDirectory, vmAccountRoot } from './isolated.js';
@@ -46,6 +46,7 @@ interface AccountServiceDeps {
   kiroRuntime?(id: string, generation: number): KiroRuntime;
   sources: Record<Exclude<AccountFamily, 'claude'>, RefreshSource> & {
     claude: {
+      bindQuotaRunner?(run: ClaudeQuotaRunner, available: () => boolean): void;
       currentUsageGeneration?(id: string): number | undefined;
       isLoggingIn(id: string): boolean;
       observeStatus(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
@@ -131,6 +132,15 @@ export class AccountService implements AccountSnapshots {
     this.purge = async raw => { this.ready(); await purge(raw); };
     this.rebuild(true);
     this.unsubscribe = deps.db.subscribe(event => this.commit(event));
+    deps.sources.claude.bindQuotaRunner?.((id, generation, caller) => {
+      const row = this.current(id, generation);
+      if (!row || row.api || familyHasVmDirectory('claude', row.dir) || caller?.aborted) return Promise.resolve(false);
+      return this.collector.subscriptionProbe(id, generation, signal => {
+        const current = this.current(id, generation);
+        if (!current || current.api || familyHasVmDirectory('claude', current.dir)) return Promise.resolve(false);
+        return this.collect({ family: 'claude', id }, generation, caller ? AbortSignal.any([signal, caller]) : signal, false, true);
+      });
+    }, () => this.available());
   }
 
   start(): void {

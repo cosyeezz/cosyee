@@ -23,12 +23,16 @@ export interface AccountCollectorDeps {
 export type QuotaRunner = (id: string, generation: number, manual: boolean,
   run: (signal: AbortSignal) => Promise<boolean>) => Promise<boolean>;
 
+export type ClaudeQuotaRunner = (id: string, generation: number, signal?: AbortSignal) => Promise<boolean>;
+
 interface Work {
   controller: AbortController;
   scheduled: boolean;
   immediate?: (signal: AbortSignal) => Promise<boolean>;
   followup?: Work;
   manual: boolean;
+  /** 本机订阅探测已经发起完整查询，列表手动刷新可以直接加入。 */
+  fullProbe?: boolean;
   result: Promise<boolean>;
   resolve: (ok: boolean) => void;
 }
@@ -90,6 +94,12 @@ export class AccountCollector {
     const entry = this.sync(key, true);
     if (entry?.generation !== generation) return Promise.resolve(false);
     return this.request(entry, manual, run)?.result ?? Promise.resolve(false);
+  }
+
+  subscriptionProbe(id: string, generation: number, run: NonNullable<Work['immediate']>): Promise<boolean> {
+    const entry = this.sync({ family: 'claude', id }, true);
+    if (entry?.generation !== generation) return Promise.resolve(false);
+    return this.request(entry, false, run, true)?.result ?? Promise.resolve(false);
   }
 
   invalidate(key: AccountKey): void {
@@ -186,9 +196,9 @@ export class AccountCollector {
     } catch { /* 资格未知时不发请求，也不把底层异常传给调度面板。 */ }
   }
 
-  private request(entry: Entry, manual = false, immediate?: Work['immediate']): Work | undefined {
+  private request(entry: Entry, manual = false, immediate?: Work['immediate'], fullProbe = false): Work | undefined {
     const active = entry.work;
-    if (active && (!manual || active.manual)) return active;
+    if (active && (!manual || active.manual || active.fullProbe)) return active;
     if (active?.followup) return active.followup;
     // 暂停和退避只管周期采集，点刷新、轮末补采等即时查询照常执行。
     if (!manual && !immediate && (entry.paused !== false || (entry.delay > INTERVAL && this.now() < (entry.nextAt ?? 0)))) return;
@@ -199,7 +209,7 @@ export class AccountCollector {
     }
     let resolve!: Work['resolve'];
     const result = new Promise<boolean>(done => { resolve = done; });
-    const work: Work = { controller: new AbortController(), scheduled: false, manual, immediate, result, resolve };
+    const work: Work = { controller: new AbortController(), scheduled: false, manual, immediate, fullProbe, result, resolve };
     if (active) {
       active.followup = work;
       return work;

@@ -9,7 +9,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { KiroAttempt } from './kiro/loginAttempt.js';
 import { discardStagingDirSync } from './accounts/loginStaging.js';
-import type { ApiModelMap } from '@cosyee/shared';
+import type { ApiModelMap, UsageInfo } from '@cosyee/shared';
+import { AccountService } from './accounts/account-service.js';
+import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
+import { Scheduler } from './scheduler/engine.js';
 import { Accounts, DEFAULT_ID, findLoginUrl, stripAnsi, type AccountsDeps } from './accounts/index.js';
 import { readApiConfig, writeApiConfig } from './accounts/api-config.js';
 import { accountUseCount, acquireAccountUse, purgeAccount } from './accounts/account-purge.js';
@@ -197,7 +200,9 @@ class FakeProc extends EventEmitter {
   }
 }
 
-function makeAccounts(opts: { running?: number | Record<string, number>; extraDeps?: Partial<AccountsDeps> } = {}) {
+type UsageReader = (dir?: string | null, signal?: AbortSignal) => Promise<UsageInfo | null>;
+function makeAccounts(opts: { running?: number | Record<string, number>; extraDeps?: Partial<AccountsDeps> & { fetchUsage?: UsageReader } } = {}) {
+  const { fetchUsage, ...deps } = opts.extraDeps ?? {};
   const store = openStore(path.join(tmp, 'state.json'));
   store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
   const sessionStore = new SessionStore({ state: store, enginesFile: path.join(tmp, 'session-engines.json') });
@@ -224,7 +229,6 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
       if (e.notify) events.push(e.notify);
     },
     resolveClaude: () => 'fake-claude',
-    fetchUsage: async () => null,
     fetchCliModels: async () => null,
     runTest: async () => { throw new Error('未注入诊断模拟进程'); },
     spawnLogin: (e) => {
@@ -234,12 +238,21 @@ function makeAccounts(opts: { running?: number | Record<string, number>; extraDe
     },
     boundAccount: (id) => sessionStore.boundClaudeAccount(id),
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
-    ...opts.extraDeps,
+    ...deps,
   });
   sessionStore.setClaudeAccountChecker((id) => accounts.isAccountAvailable(id));
   instances.push(accounts);
   setClaudeApiResolver((id, dir) => accounts.resolveApi(id, dir));
   accounts.init();
+  accounts.bindQuotaRunner(async (id, generation, signal) => {
+    const key = { family: 'claude', id } as const;
+    const row = store.accountDb.get(key);
+    if (!fetchUsage || !row || row.generation !== generation) return false;
+    const info = await fetchUsage(id === DEFAULT_ID ? null : row.dir, signal);
+    if (!info || signal?.aborted || accounts.currentUsageGeneration(id) !== generation) return false;
+    store.accountDb.write([{ op: 'observe', key, generation, value: { at: info.at, quota: { kind: 'claude', info } } }]);
+    return true;
+  });
   const h = loginFacade('claude', accounts, store.accountDb);
   logins.push(h);
   const launch = async (accountId?: string, label?: string) => {
@@ -338,7 +351,130 @@ async function addAccount(a: ReturnType<typeof makeAccounts>, uuid: string, name
   return { id: (await a.h.wait(login, 'done')).accountId!, dir };
 }
 
+function subscriptionService(a: ReturnType<typeof makeAccounts>, usage: ConstructorParameters<typeof AccountService>[0]['usage']) {
+  const db = a.store.accountDb;
+  const scheduler = new Scheduler({ now: Date.now });
+  const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
+  const record = vi.fn();
+  const service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
+    families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+    sources: { claude: a.accounts, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
+    usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
+  service.start();
+  return { service, record, close: async () => { service.stop(); await scheduler.shutdown(); } };
+}
+
+function sessionWindow(at: number): UsageInfo {
+  return { at, limits: [{ kind: 'session', percent: 0, severity: 'normal', resetsAt: at + 100_000 }] };
+}
+
 describe('Accounts', () => {
+  it.each(['列表', '重置', '测试'])('%s先发时，列表、重置回读和测试补采共用一次完整查询', async first => {
+    const runTest = vi.fn(async () => ({ ok: true, model: 'test', ms: 1 }));
+    const a = makeAccounts({ extraDeps: { runTest, setTimer: vi.fn() } });
+    const { id } = await addAccount(a, 'probe', 'Probe');
+    const key = { family: 'claude', id } as const;
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const usage = vi.fn(async () => { await gate; return sessionWindow(Date.now()); });
+    const { service, record, close } = subscriptionService(a, usage);
+    try {
+      const list = first === '列表' ? service.refresh(key) : undefined;
+      const test = first === '测试' ? a.accounts.testAccount(id) : undefined;
+      if (first === '重置') a.accounts.setResetProbe(id, true);
+      await vi.waitFor(() => expect(usage).toHaveBeenCalledTimes(1));
+      if (first !== '重置') a.accounts.setResetProbe(id, true);
+      const all = Promise.all([list ?? service.refresh(key), test ?? a.accounts.testAccount(id)]);
+      await vi.waitFor(() => expect(runTest).toHaveBeenCalledTimes(1));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      finish();
+      expect(await all).toMatchObject([true, { ok: true }]);
+      expect(usage).toHaveBeenCalledTimes(1);
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(a.store.accountDb.get(key)?.observation?.quota.value).toMatchObject({ info: { limits: [{ percent: 0 }] } });
+    } finally { finish(); await close(); }
+  });
+
+  it('订阅采集入口拒绝同族 Kiro、API 和停用账号，不发官方请求', async () => {
+    const a = makeAccounts();
+    const { id } = await addAccount(a, 'probe', 'Probe');
+    a.store.setAccountDisabled('claude', id, true);
+    const api = await a.accounts.saveApi({ baseUrl: '', apiKey: 'mock' });
+    const kiro = a.accounts.allocateKiroDir();
+    writeApiConfig(kiro.dir, { baseUrl: '', authType: 'apiKey', apiKey: 'mock', kiro: { method: 'builderId', legacyPort: 3002 } });
+    a.accounts.commitNewKiro(kiro.id, kiro.dir, 'Legacy');
+    const bind = vi.spyOn(a.accounts, 'bindQuotaRunner');
+    const usage = vi.fn(async () => null);
+    const { close } = subscriptionService(a, usage);
+    try {
+      const [run] = bind.mock.calls[0];
+      for (const target of [id, api, kiro.id]) {
+        const row = a.store.accountDb.get({ family: 'claude', id: target })!;
+        expect(await run(target, row.generation)).toBe(false);
+      }
+      expect(usage).not.toHaveBeenCalled();
+    } finally { await close(); }
+  });
+
+  it.each(['换代', '停用', '删除', '关停', '失败'])('重置回读途中%s不提交迟到额度', async mode => {
+    const runTest = vi.fn(async () => ({ ok: false, model: 'test', ms: 1 }));
+    const a = makeAccounts({ extraDeps: { setTimer: vi.fn(), runTest } });
+    const { id } = await addAccount(a, 'probe', 'Probe');
+    const key = { family: 'claude', id } as const;
+    const db = a.store.accountDb;
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const usage = vi.fn(async () => { await gate; return mode === '失败' ? null : sessionWindow(Date.now()); });
+    const { service, record, close } = subscriptionService(a, usage);
+    try {
+      a.accounts.setResetProbe(id, true);
+      await vi.waitFor(() => expect(usage).toHaveBeenCalledTimes(1));
+      if (mode === '换代') db.write([{ op: 'invalidate', key }, { op: 'observe', key, generation: 2,
+        value: { at: Date.now(), login: { status: 'loggedIn' } } }]);
+      if (mode === '停用') a.store.setAccountDisabled('claude', id, true);
+      if (mode === '删除') await a.accounts.remove(id);
+      if (mode === '关停') service.stop();
+      const before = db.get(key)?.observation?.quota;
+      finish();
+      await vi.waitFor(() => expect(accountUseCount(db, key, 'collection')).toBe(0));
+      expect(record).not.toHaveBeenCalled();
+      if (mode === '失败') expect(db.get(key)?.observation?.quota).toMatchObject({ status: 'failed', value: null });
+      else {
+        expect(db.get(key)?.observation?.quota).toEqual(before);
+        expect(runTest).not.toHaveBeenCalled();
+      }
+    } finally { finish(); await close(); }
+  });
+
+  it('重启从数据库恢复真实零窗口，不主动取数；只有局部更新不能冒充重置回读', async () => {
+    const a = makeAccounts();
+    const { id, dir } = await addAccount(a, 'probe', 'Probe');
+    const key = { family: 'claude', id } as const;
+    const db = a.store.accountDb;
+    const at = Date.now();
+    db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' },
+      quota: { kind: 'claude', info: sessionWindow(at) } } }]);
+    writeJson(path.join(dir, 'cosyee-reset-probe.json'), { enabled: true });
+    a.accounts.dispose();
+    const fetchUsage = vi.fn(async () => null);
+    const runTest = vi.fn(async () => ({ ok: true, model: 'test', ms: 1 }));
+    const setTimer = vi.fn();
+    const b = makeAccounts({ extraDeps: { fetchUsage, runTest, setTimer, clearTimer: vi.fn() } });
+    expect(setTimer).toHaveBeenCalledOnce();
+    expect(fetchUsage).not.toHaveBeenCalled();
+    expect(runTest).not.toHaveBeenCalled();
+    const runner = vi.fn(async () => {
+      db.write([{ op: 'observe', key, generation: 1, value: { at: at + 1, partialQuota: true,
+        quota: { kind: 'claude', info: sessionWindow(at + 1) } } }]);
+      return true;
+    });
+    b.accounts.bindQuotaRunner(runner);
+    const probe = vi.spyOn(b.accounts['resetProbe'], 'noteManualTest');
+    expect((await b.accounts.testAccount(id)).ok).toBe(true);
+    expect(runner).toHaveBeenCalledOnce();
+    expect(probe).toHaveBeenCalledWith(id, expect.objectContaining({ usage: null }));
+    expect(db.get(key)?.observation?.quota.fullAt).toBe(at);
+  });
   it('续接只返回进行中的独立登录状态，写入回执按需读取旧列表', async () => {
     const a = makeAccounts();
     const { accounts, store } = a;

@@ -655,7 +655,8 @@ export function claudeUsageToSnapshot(
   if (!usage) return null;
   const session = usage.limits.find((l) => l.kind === 'session') ?? null;
   const weekly = usage.limits.find((l) => l.kind === 'weekly') ?? null;
-  const blocked = weekly && weekly.percent >= 100 ? { resetsAt: weekly.resetsAt } : undefined;
+  const blocked = weekly && Number.isFinite(weekly.percent) && weekly.percent >= 100 ? { resetsAt: weekly.resetsAt } : undefined;
+  if (!blocked && session && !Number.isFinite(session.percent)) return null;
   return {
     window: '5h',
     hasBucket: session !== null,
