@@ -46,6 +46,26 @@ describe('AccountSnapshotIndex', () => {
     expect(new AccountSnapshotIndex(changed).snapshot().removed).toEqual(expect.arrayContaining(expected));
   });
 
+  it('Codex 两处同身份各占一行；本机没装命令行时默认落到虚拟机账号，装好后换回', () => {
+    const records = ['host', 'vm'].map((place, i) => account('codex', place, i + 1, { place: place as 'host' | 'vm', identityHash: 'same' }));
+    records.push(account('codex', 'again', 3, { place: 'vm', identityHash: 'same' }));
+    const families = { codex: { installed: false, duplicates: 0 } } as Partial<AccountFamilyStates>;
+    const initial = state(records);
+    initial.active.codex = 'host';
+    const index = new AccountSnapshotIndex(initial, { families: () => families });
+    expect(index.snapshot().rows.map(a => a.id).sort()).toEqual(['host', 'vm']);
+    expect(index.snapshot().families.codex.duplicates).toBe(1);
+    expect(index.activeId('codex')).toBe('vm');
+    expect(index.accountUsage({ family: 'codex', id: 'host' })).toMatchObject({ isDefault: false, delegateDefault: [] });
+    families.codex!.installed = true;
+    const next = { ...initial, revision: 2 };
+    index.apply(event(next, { keys: [], projectionFamilies: ['codex'] }), next);
+    expect(index.activeId('codex')).toBe('host');
+    // 没有虚拟机账号时，没装也维持原有选择。
+    families.codex!.installed = false;
+    expect(new AccountSnapshotIndex(state(records.slice(0, 1)), { families: () => families }).activeId('codex')).toBe('host');
+  });
+
   it('同一快照七类账号：两处同列，留空不做默认、换号或子代理候选', () => {
     const families = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh'] as const;
     const records = families.flatMap(family => [

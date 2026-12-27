@@ -36,9 +36,12 @@ export function groupOf(a: AccountRecord): DelegateAccountGroup {
 function tagOf(api: AccountApi) {
   return api.tag ?? (api.kind === 'kiro' ? 'kiro' : api.kind === 'codebuddy' ? 'wb' : '');
 }
+/** 本机和虚拟机分开登录、同一身份在两处各算一个账号的类型。 */
+const PER_PLACE: ReadonlySet<AccountFamily> = new Set(['codex']);
 function identity(a: AccountRecord) {
   const ref = a.api?.codebuddyAccountId ?? a.api?.kiroEmail?.toLowerCase() ?? a.identityHash;
-  return ref ? `${a.family}:${a.api?.kind ?? 'native'}:${ref}` : keyOf(a);
+  const place = PER_PLACE.has(a.family) ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';
+  return ref ? `${a.family}:${a.api?.kind ?? 'native'}:${ref}${place}` : keyOf(a);
 }
 function present(a: AccountRecord) {
   if (a.removedAt !== null) return false;
@@ -301,6 +304,8 @@ export class AccountSnapshotIndex {
   private delegates = new Map<DelegateAccountGroup, string | undefined>();
   private configured: AccountSnapshot['delegateDefaults'] = {};
   private families: AccountFamilyStates;
+  /** 有虚拟机账号而本机没装命令行的类型：本机账号不参与默认选择，与账号管理器一致。 */
+  private readonly hostOff = new Set<AccountFamily>();
   private rows = new Map<string, AccountRow>();
   private kiroStates = new Map<string, KiroProjection>();
   private subagents = new Map<string, SubagentEntry>();
@@ -392,21 +397,34 @@ export class AccountSnapshotIndex {
     return o?.login.status === 'loggedIn';
   }
 
+  private usable(a: AccountRecord) {
+    return !!a.place && !a.disabled && (a.place === 'vm' || !this.hostOff.has(a.family));
+  }
+
   private select(state: StoredSnapshot, dirty: Set<string>, buckets: Set<string>) {
+    const installed = this.options.families?.();
+    for (const family of PER_PLACE) {
+      const list = [...this.records.values()].filter(a => a.family === family && a.removedAt === null);
+      const off = installed?.[family]?.installed === false && list.some(a => a.place === 'vm');
+      if (off === this.hostOff.has(family)) continue;
+      if (off) this.hostOff.add(family);
+      else this.hostOff.delete(family);
+      for (const a of list) dirty.add(keyOf(a));
+    }
     // 先在去重前的列表中选当前账号，当前账号再优先赢得同身份的展示位。
     for (const key of dirty) {
       const a = this.records.get(key);
       if (!a || !present(a)) continue;
       const local = a.family === 'claude' || a.family === 'codex';
       const logged = this.loggedIn(a);
-      const priority = !a.place || a.disabled || (local && !logged) ? undefined
+      const priority = !this.usable(a) || (local && !logged) ? undefined
         : a.id === 'default' ? -1 : a.family === 'pi' && !logged ? 1 : 0;
       this.activePool.get(a.family)!.set(key, a.position, priority);
     }
     for (const family of ACCOUNT_FAMILIES) {
       const id = state.active[family];
       const a = validId(id) && this.records.get(family + ':' + id);
-      const next = a && present(a) && a.place && !a.disabled ? keyOf(a) : this.activePool.get(family)!.first();
+      const next = a && present(a) && this.usable(a) ? keyOf(a) : this.activePool.get(family)!.first();
       const old = this.active.get(family);
       if (next === old) continue;
       this.active.set(family, next);
@@ -441,7 +459,7 @@ export class AccountSnapshotIndex {
       if (!a || !present(a)) continue;
       const visible = this.winners.get(identity(a)) === key;
       this.delegatePool.get(groupOf(a))!.set(key, a.position,
-        visible && a.place && !a.disabled ? (this.loggedIn(a) ? 0 : 1) : undefined);
+        visible && this.usable(a) ? (this.loggedIn(a) ? 0 : 1) : undefined);
     }
     for (const group of DELEGATE_ACCOUNT_GROUPS) {
       const id = state.delegateDefaults[group];

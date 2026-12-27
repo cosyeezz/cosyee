@@ -97,11 +97,11 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     running = false;
     // 缓存已过期，停机时仍不读。
     skew += 2 * 3600_000;
-    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(false);
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
     expect(resolveCodex).not.toHaveBeenCalled();
     acc.list(); // 列表本身要看本机装没装
     resolveCodex.mockClear();
-    await acc.observeLocalLogin(key.id, 1, signal);
+    await acc.observeLocalLogin(key.id, store.accountDb.get(key)!.generation, signal);
     expect(guestReads()).toBe(1);
     expect(runTest).not.toHaveBeenCalled();
     expect(store.accountDb.get(key)?.observation).toEqual(old);
@@ -157,9 +157,9 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     // 客体没给结果，或读到一半停机，都不算一次采集。
     skew += 3600_000;
     readRateLimits.mockResolvedValueOnce(null);
-    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(false);
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
     readRateLimits.mockImplementationOnce(async () => { running = false; throw Error('已停止'); });
-    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(false);
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
     expect(store.accountDb.get(key)?.observation).toEqual(old);
     acc.dispose();
 
