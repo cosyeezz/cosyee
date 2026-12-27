@@ -242,18 +242,20 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
       if (latest.current.entries.get(id)?.fields?.get(key) === ticket) patchSummary(id, { [key]: previous });
     };
   }, [patchSummary]);
-  const loadStage = useCallback(async (id: string) => {
+  const loadStage = useCallback(async (id: string, apply: (cwd: string, summary: SessionSummary | null) => void) => {
     const ticket = ++seq.current;
     const request: { ticket: number; removed?: Set<string> } = { ticket };
     pending.current.set('opened', request);
     try {
       const result = await api.evolveSkillOptSession(id);
-      if (!result?.cwd || pending.current.get('opened') !== request || request.removed?.has(id)) return null;
+      if (!result?.cwd || pending.current.get('opened') !== request || request.removed?.has(id)) return;
       if (result.summary) commit(replaceList(latest.current, 'opened', [result.summary], ticket, buffered.current));
       const summary = readSummary(id) ?? null;
-      return { cwd: summary?.cwd ?? result.cwd, summary };
+      const cwd = summary?.cwd ?? result.cwd;
+      // 核验和落地之间不能再让出微任务，否则删除确认会插入两者之间。
+      apply(cwd, summary);
     } catch (e) {
-      if (pending.current.get('opened') !== request || request.removed?.has(id)) return null;
+      if (pending.current.get('opened') !== request || request.removed?.has(id)) return;
       throw e;
     } finally {
       if (pending.current.get('opened') === request) cancelStage();

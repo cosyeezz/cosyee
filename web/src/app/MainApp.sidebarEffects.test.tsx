@@ -4,6 +4,7 @@ import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountRow, AccountSnapshot, ServerMsg, SessionActivity, SessionSummary, SessionUsage, SubagentCost, UsageInfo } from '@cosyee/shared';
 import { api, socket } from '../core/api';
+import { readLastSession, saveLastSession, type LastSession } from '../core/lastSession';
 import { AppShell, type AppShellProps } from '../ui/layout/AppShell';
 import type { ContextPanelProps } from '../ui/context/ContextPanel';
 import * as draft from '../ui/composer/DraftAccountPicker';
@@ -116,9 +117,10 @@ describe('主会话轮末额度', () => {
     const baseRevision = accountStore.getSnapshot()!.revision;
     return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [{ ...row, unifiedQuota: mockQuota(row) }], removals: [] } });
   };
-  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false, pendingWorkspaces = false) {
+  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false, pendingWorkspaces = false, last?: LastSession) {
     vi.setSystemTime(now);
     localStorage.clear();
+    if (last) saveLastSession(last);
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
     vi.stubGlobal('WebSocket', vi.fn(() => { throw new Error('禁止连接'); }));
@@ -427,6 +429,113 @@ describe('主会话轮末额度', () => {
     await act(async () => { context.props.children.props.evolve!.onOpen!(); });
     return vi.mocked(EvolvePanel).mock.calls.at(-1)![0];
   }
+
+  const modes = ['dock', 'full'];
+  const headerBack = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].header as ReactElement<{ back?: { onClick(): void } }>).props.back;
+  async function pendingStage(mode: string, id: string) {
+    const panel = await openPanel();
+    let finish!: () => void;
+    vi.spyOn(api, 'evolveSkillOptSession').mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ sessionId: id, cwd: session.cwd, summary: { ...session, id } });
+    }));
+    act(() => {
+      if (mode === 'dock') panel.onStageDock!({ sessionId: id, cwd: null });
+      else panel.onOpenStageSession!(id, null);
+    });
+    return { finish, async exit(open: boolean) {
+      if (open) expect(side().currentSessionId).toBe(id);
+      expect(side().evolveFocusId).toBe(open && mode === 'full' ? id : null);
+      expect(!!headerBack()).toBe(open && mode === 'full');
+      if (mode === 'dock') {
+        expect(vi.mocked(EvolvePanel).mock.calls.at(-1)![0].stageDock?.sessionId).toBe(open ? id : undefined);
+        await act(async () => { panel.onClose(); });
+      } else if (open) await act(async () => { headerBack()!.onClick(); });
+      expect(side().evolveFocusId).toBeNull();
+      expect(headerBack()).toBeUndefined();
+    } };
+  }
+
+  async function settle(order: string, stage: () => void, other: () => void) {
+    const [first, second] = order.endsWith('阶段先') ? [stage, other] : [other, stage];
+    if (order.startsWith('同批')) await act(async () => { first(); second(); });
+    else {
+      await act(async () => { first(); });
+      await act(async () => { second(); });
+    }
+  }
+
+  it.each(modes.flatMap(mode => ['阶段先', '删除先', '同批阶段先', '同批删除先'].flatMap(order =>
+    ['外层', '阶段', '两者', '无剩余'].map(target => ({ mode, order, target })))))('阶段与删除 $mode $order 删$target', async ({ mode, order, target }) => {
+    await mount([claude()]); await tick(5000);
+    const id = target === '阶段' ? 's2' : 'a';
+    const deletedIds = target === '阶段' ? [id] : target === '两者' ? ['s1', id] : target === '无剩余' ? ['s1', 's2'] : ['s1'];
+    let remove!: () => void;
+    if (deletedIds.length > 1) {
+      vi.spyOn(api, 'deleteSessions').mockImplementationOnce(() => new Promise(resolve => {
+        remove = () => resolve({ deleted: deletedIds.length, skipped: 0, deletedIds });
+      }));
+      act(() => side().onDeleteSessions(session.cwd, deletedIds));
+    } else {
+      vi.spyOn(api, 'deleteSession').mockImplementationOnce(() => new Promise(resolve => {
+        remove = () => resolve({ ok: true, deletedIds });
+      }));
+      act(() => side().onDeleteSession({ ...session, id: deletedIds[0] }));
+    }
+    const stage = await pendingStage(mode, id);
+    await settle(order, stage.finish, remove);
+    await stage.exit(!deletedIds.includes(id));
+    expect(deletedIds).not.toContain(side().currentSessionId);
+    if (target === '无剩余') expect(readLastSession()).toEqual({ id: side().currentSessionId, cwd: session.cwd, draft: true });
+    else expect(side().currentSessionId).toBe(target === '阶段' ? 's1' : 's2');
+  });
+
+  const startupPaths = ['同目录置顶', '跨目录置顶', '恢复置顶', '上次草稿', '上次普通', '第一行', '空目录'];
+  it.each(modes.flatMap(mode => ['阶段先', '启动先', '同批阶段先'].flatMap(order =>
+    startupPaths.map(path => ({ mode, order, path })))))('阶段与启动 $mode $order $path', async ({ mode, order, path }) => {
+    const last = path.startsWith('上次') || path === '恢复置顶' ? { id: 's2', cwd: session.cwd, draft: path === '上次草稿' } : undefined;
+    const pinned = { ...session, id: 'pin', pinned: 'manual' as const, cwd: path === '跨目录置顶' ? '/other' : session.cwd };
+    const pins = path === '恢复置顶' ? [pinned, { ...pinned, id: 's2' }] : path.endsWith('置顶') ? [pinned] : [];
+    let start!: () => void;
+    vi.spyOn(api, 'pins').mockImplementationOnce(() => new Promise(resolve => { start = () => resolve(pins); }));
+    vi.spyOn(api, 'setCurrentWorkspace').mockResolvedValue({ ok: true });
+    await mount([claude()], path === '空目录' ? null : {}, 'claude', false, true, last);
+    await tick(5000);
+    const stage = await pendingStage(mode, 'a');
+    await settle(order, stage.finish, start);
+    await stage.exit(true);
+    if (path === '上次草稿' || path === '空目录') {
+      expect(side().currentSessionId).toBeTruthy();
+      expect(readLastSession()).toEqual({ id: side().currentSessionId, cwd: session.cwd, draft: true });
+    } else {
+      expect(side().currentSessionId).toBe(last?.id ?? pins[0]?.id ?? 's1');
+      expect(readLastSession()?.cwd).toBe(path === '跨目录置顶' ? '/other' : session.cwd);
+    }
+  });
+
+  it.each(['session.focus', '主动选择'])('%s 离开已打开的阶段，关闭面板不恢复旧选择', async source => {
+    await mount([claude()]); await tick(5000);
+    const stage = await pendingStage('dock', 'a');
+    await act(async () => { stage.finish(); });
+    expect(side().currentSessionId).toBe('a');
+    if (source === 'session.focus') await emit({ t: 'session.focus', sessionId: 's2', cwd: session.cwd });
+    else await act(async () => { side().onSelectSession('s2'); });
+    await stage.exit(false);
+    expect(side().currentSessionId).toBe('s2');
+  });
+
+  it.each(['置顶读取中', '跨目录切换中'])('用户已选普通会话后启动不能覆盖：%s', async path => {
+    const pin = { ...session, id: 'pin', cwd: '/other', pinned: 'manual' as const };
+    let finish!: () => void;
+    if (path === '置顶读取中') vi.spyOn(api, 'pins').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([pin]); }));
+    else {
+      vi.spyOn(api, 'pins').mockResolvedValue([pin]);
+      vi.spyOn(api, 'setCurrentWorkspace').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true }); }));
+    }
+    await mount([claude()], {}, 'claude', false, true); await tick(5000);
+    await act(async () => { side().onSelectSession('s2'); });
+    await act(async () => { finish(); });
+    expect(side().currentSessionId).toBe('s2');
+  });
 
   it.each(['第一行', '置顶', '删除切走'])('自动选中%s不作废在途阶段，退出阶段返回自动选中项', async mode => {
     let ready!: () => void, finish!: () => void;
