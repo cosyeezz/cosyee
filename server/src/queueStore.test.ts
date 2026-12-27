@@ -180,8 +180,13 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     store1.save();
     await store1.idle();
 
+    // 独立会话占用立即恢复的名额，才能观察目标会话的错峰前快照。
+    store1.state.sessionConfigs[SID2] = CFG;
+    store1.save();
     const dots1 = new DotState(store1);
+    dots1.markInflight(SID2, cwd, 'generating');
     dots1.markInflight(SID1, cwd, 'tool-running', 'tu_1');
+    await store1.idle();
 
     const qs1 = new QueueStore(dir);
     qs1.write(SID1, [
@@ -226,7 +231,9 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     ]);
 
     // 推进定时器触发续接：续接文案先单独开一轮（source:system），用户消息原文按原顺序随后逐条送出
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    await host.dual.local.mailbox.whenIdle(SID1);
+    expect(host.dual.local.mailbox.entries(SID1).map(q => [q.text, q.heldReasons])).toEqual([]);
     const { sends, cwd: runCwd, sessionId } = host.last(SID1);
     expect([sessionId, runCwd]).toEqual([SID1, cwd]);
     expect(sends.map((s) => ({ text: s.text, source: s.source }))).toEqual([

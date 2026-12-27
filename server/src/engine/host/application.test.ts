@@ -111,8 +111,9 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     expect(store.receipts.reserve(reserved, 'uncertain', [item])).toBeTruthy();
     queueStore.upsert(ids[3]!, { ...msg, heldReason: 'compact' });
     await Promise.all([manager.startRecovery(), manager.startRecovery()]);
-    // 第一个名额立即放行，其余会话才有错峰定时器。
-    expect(resume.mock.calls.map(([sid]) => sid)).toEqual([id]);
+    // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
+    expect(resume).not.toHaveBeenCalled();
+    expect(manager.hasPendingResume(id)).toBe(true);
     expect(manager.hasPendingResume(ids[1]!)).toBe(true);
     expect(manager.hasPendingResume(reserved)).toBe(false);
     expect(manager.hasPendingResume(ids[3]!)).toBe(false);

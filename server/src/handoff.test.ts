@@ -23,7 +23,7 @@ import { SessionStore } from './session/store.js';
 import type { BackendResult, BackendRunOptions } from './delegate/backend.js';
 import { StateStore, sanitizeHandoffPrefs } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
-import { FakeMain, fakeMainHost } from './engine/testing/fakeMain.js';
+import { FakeMain, fakeMainAccounts, fakeMainHost } from './engine/testing/fakeMain.js';
 
 type Json = Record<string, any>;
 
@@ -100,7 +100,7 @@ function makeHarness(opts: {
     set: (id: string, c: SessionConfig) => sessionStore.setConfig(id, c),
   };
   const sessions = { findCwd: async (id: string) => (id === SID ? dir : null), locate: async () => null, scan: async () => null } as any;
-  const host = fakeMainHost();
+  const host = fakeMainHost({ accounts: fakeMainAccounts(accounts.valid, dir) });
   const started: Array<{ from: string; pref: HandoffPref }> = [];
   const handoffOrigins: Record<string, string> = {};
   const sendOrigins: Record<string, string> = {};
@@ -412,10 +412,11 @@ describe('交接安全点与委派等待', () => {
     r.finish();
     await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
     expect(send.mock.calls[0]![0]).toContain(HANDOFF_INSTRUCTION);
-    expect(h.mailbox.entries(SID).find(m => m.id === MSG)?.text).toBe('仍在排队');
+    expect(h.mailbox.entries(SID)).toMatchObject([{ id: MSG, text: '仍在排队', heldReasons: ['handoff'] }]);
     const handoff = h.manager.takePendingHandoff(SID)!;
     await h.manager.deliverSessionMessage({ toId: NEW_SID, text: '交接说明', msgId: MSG, mode: 'next', createCwd: dir, handoff, handoffFrom: SID });
     r.finish();
+    await h.mailbox.whenIdle(SID);
     expect(send.mock.calls.slice(1).map(c => c[0])).toEqual(['仍在排队']);
     await h.store.idle();
   });
@@ -443,7 +444,7 @@ describe('交接安全点与委派等待', () => {
     const r = h.startSession(SID);
     const begin = vi.spyOn(r, 'begin');
     h.manager.handle(h.client, { t: 'send', sessionId: SID, cwd: dir, isNew: false, config: CFG, id: MSG, text: '/compact 保留当前进度' });
-    expect(r.queue.map(q => q.id)).toEqual([MSG]);
+    expect(r.pendingManualCompact).toMatchObject({ id: MSG, text: '/compact 保留当前进度' });
     expect(await h.manager.startHandoff(SID, SAME_ACCOUNT)).toEqual({ ok: true, wrapping: 0 });
     r.finish();
     await vi.waitFor(() => expect(h.started).toHaveLength(1));
@@ -452,6 +453,7 @@ describe('交接安全点与委派等待', () => {
     await h.manager.deliverSessionMessage({ toId: NEW_SID, text: '说明', msgId: MSG, mode: 'next', createCwd: dir, handoff, handoffFrom: SID });
     r.finish();
     await vi.waitFor(() => expect(begin.mock.calls.slice(1).map(c => c[1])).toEqual(['/compact 保留当前进度']));
+    expect(r.pendingManualCompact).toBeUndefined();
     expect(h.mailbox.entries(SID).some(m => m.id === MSG)).toBe(false);
   });
 
@@ -615,6 +617,7 @@ describe('交接安全点与委派等待', () => {
       expect(h.states().at(-1)).toMatchObject({ state: 'failed' });
       expect(h.jobs.wrapping).toBe(false);
       expect(h.host.runners.some(r => r.sessionId === sent.sessionId)).toBe(false);
+      for (const item of h.mailbox.queue(SID)) expect(await h.mailbox.cancel(SID, item.id)).toMatchObject({ ok: true });
     } finally {
       mailbox.stop();
       db.close();
@@ -699,7 +702,7 @@ describe('交接安全点与委派等待', () => {
     await h.store.idle();
   });
 
-  it('交接队列快照只标记本次暂存，订阅、广播和立即发送回包一致，仍可撤回', async () => {
+  it('交接期间快照优先显示交接并保留其他暂扣，订阅、广播和立即发送回包一致，仍可撤回', async () => {
     const h = wrapHarness();
     const r = h.startSession(SID);
     const a = await h.child('待收尾');
@@ -707,7 +710,7 @@ describe('交接安全点与委派等待', () => {
     store.enqueue(SID, { messageId: MSG, at: Date.now(), mode: 'queue', content: [{ type: 'text', text: '压缩原文' }], state: 'held', heldReason: 'compact' });
     const flow = h.manager.handoffSession(SID, SAME_ACCOUNT);
     expect(h.jobs.wrapping).toBe(true);
-    // 三条都不属于本次交接，其中一条与交接暂存使用同一磁盘标记。
+    // 用户继续发送时解除旧文件的 restart，compact 仍须保留，交接优先显示。
     store.enqueue(SID, { messageId: 'restart', content: [{ type: 'text', text: '重启暂存' }], mode: 'queue', at: 1, state: 'held', heldReason: 'restart' });
     store.enqueue(SID, { messageId: 'pending', content: [{ type: 'text', text: '普通排队' }], mode: 'steer', at: 2, state: 'pending' });
     const messages: Json[] = [];
@@ -717,18 +720,24 @@ describe('交接安全点与委派等待', () => {
     subscribe();
     messages.length = 0;
     h.manager.handle(client, { t: 'send', sessionId: SID, cwd: dir, config: CFG, isNew: false, text: '交接暂存', id: NEW_SID });
-    const expected = [[MSG, 'compact'], ['restart', 'restart'], ['pending', undefined], [NEW_SID, 'handoff']];
+    const expected = [MSG, 'restart', 'pending', NEW_SID].map(id => [id, 'handoff']);
+    expect(h.mailbox.entries(SID).map(q => q.heldReasons)).toEqual([
+      ['compact', 'handoff'], ['handoff'], ['handoff'], ['compact', 'handoff'],
+    ]);
     expect(snapshot()).toEqual(expected);
-    expect(store.pending(SID, true).find(q => q.messageId === NEW_SID)).toMatchObject({ state: 'held', heldReason: 'restart' });
+    expect(store.pending(SID, true).find(q => q.messageId === NEW_SID)).toMatchObject({
+      state: 'held', heldReason: 'restart', meta: { holdReasons: ['compact', 'handoff'] },
+    });
     messages.length = 0;
     subscribe();
     expect(snapshot()).toEqual(expected);
     const sendNow = vi.spyOn(r, 'sendNow');
     messages.length = 0;
-    h.manager.handle(client, { t: 'queue.sendNow', sessionId: SID, id: NEW_SID });
+    await h.manager['queueSendNow'](client, SID, NEW_SID);
     expect(snapshot()).toEqual(expected);
     expect(sendNow).not.toHaveBeenCalled();
     h.manager.handle(client, { t: 'queue.cancel', sessionId: SID, id: NEW_SID });
+    await vi.waitFor(() => expect(messages.at(-1)?.t).toBe('queue.cancelled'));
     expect(snapshot()).toEqual(expected.slice(0, -1));
     expect(messages.at(-1)).toMatchObject({ t: 'queue.cancelled', id: NEW_SID, ok: true, text: '交接暂存' });
     expect(h.mailbox.entries(SID).some(q => q.id === NEW_SID)).toBe(false);
@@ -757,6 +766,10 @@ describe('交接安全点与委派等待', () => {
     expect(h.manager.cancelHandoff(SID)).toBe(true);
     expect(h.manager.cancelHandoff(SID)).toBe(false);
     expect(h.states().at(-1)).toEqual({ state: 'cancelled' });
+    expect(h.mailbox.entries(SID)).toMatchObject([{ id: MSG, heldReasons: [] }]);
+    r.finish();
+    await h.mailbox.whenIdle(SID);
+    expect(h.mailbox.entries(SID)).toEqual([]);
     expect(send.mock.calls.map(c => c[0])).toEqual(['保留的用户消息']);
     expect(inject).toHaveBeenCalledTimes(1);
     expect(h.jobs.wrapping).toBe(false);
@@ -882,6 +895,8 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(out).toBe('ok');
     expect(h.accounts.boundAccount(NEW_SID)).toBe('acc-c');
     expect(h.configs.get(NEW_SID)).toMatchObject({ model: 'opus', effort: 'low' });
+    await h.manager.startRecovery();
+    await h.mailbox.whenIdle(NEW_SID);
     const r = h.host.last(NEW_SID);
     expect(r.accountId).toBe('acc-c');
   });
@@ -1092,6 +1107,8 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
     expect(decisions.list(NEW_SID).map(d => d.text)).toEqual(['必须用 npm，不用 pnpm。', '统一叫纪要。']);
     expect(received.some((m) => m.t === 'decisions' && m.sessionId === NEW_SID && m.items?.length)).toBe(true);
 
+    await h.manager.startRecovery();
+    await h.mailbox.whenIdle(NEW_SID);
     expect(h.host.last(NEW_SID).sends.map(s => s.text)).toEqual(['交接说明']);
     const promptStore = (h.manager as any).promptStore as { read(sid: string): { notes: string[] } };
     const notes = promptStore.read(NEW_SID).notes;
@@ -1328,6 +1345,9 @@ describe('额度压缩与原账号续跑', () => {
 
   it.each([null, 'acc-c'])('直接压缩并按原配置重试，恢复绑定 %s，隔离并发请求和用户消息', async bound => {
     const h = setup(bound);
+    await h.manager.startRecovery();
+    h.host.dual.local.store.save({ sessionId: SID, kind: 'chat', cwd: dir, model: original.model,
+      account: { type: 'claude', accountId: bound ?? 'default', machine: 'local' }, createdAt: 1, lastActiveAt: 1, revision: 0 });
     const resume = vi.spyOn(h.manager, 'resumeSession');
     const restored = vi.fn();
     h.stops.onChange((_, info) => { if (info?.state === 'waiting') restored(info); });
@@ -1341,8 +1361,10 @@ describe('额度压缩与原账号续跑', () => {
     expect(h.stops.get(SID)?.quotaCompact).toMatchObject({
       originalConfig: original, originalAccount: bound ?? 'default', originalBinding: { kind: 'claude', boundAccount: bound },
     });
-    h.manager.handle(h.client, { t: 'send', sessionId: SID, text: '第二条', cwd: dir, config: CFG, id: NEW_SID, isNew: false });
-    expect(h.mailbox.entries(SID).map(q => q.text)).toEqual(['第一条', '第二条']);
+    await h.manager['send'](h.client, { t: 'send', sessionId: SID, text: '第二条', cwd: dir, config: CFG, id: NEW_SID, isNew: false });
+    await vi.waitFor(() => expect(h.mailbox.entries(SID)).toMatchObject([
+      { text: '第一条', heldReasons: ['compact', 'restart'] }, { text: '第二条', heldReasons: ['compact', 'restart'] },
+    ]));
     expect(h.configs.get(SID)?.model).toBe('haiku');
     h.start();
     h.manager.handle(h.client, { t: 'retry.now', sessionId: SID });
@@ -1361,6 +1383,12 @@ describe('额度压缩与原账号续跑', () => {
     expect(h.accounts.boundAccount(SID)).toBe(bound);
     expect(h.configs.get(SID)).toEqual(original);
     expect(h.host.last(SID).accountId).toBe(bound ?? 'default');
+    expect(h.mailbox.holdReasons(SID)).toEqual([]);
+    for (const text of [retryPromptText('rate_limit'), '第一条']) {
+      expect(h.sent().at(-1)?.text).toBe(text);
+      h.host.last(SID).finish();
+      await h.mailbox.whenIdle(SID);
+    }
     expect(h.sent().map(s => s.text)).toEqual([retryPromptText('rate_limit'), '第一条', '第二条']);
     expect(h.sent().every(({ config }) => config.model === 'opus' && config.effort === 'high')).toBe(true);
     expect(resume).not.toHaveBeenCalled();

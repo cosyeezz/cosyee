@@ -415,7 +415,7 @@ it('替换先解绑，旧进程关闭前两连接仍拒绝移除和清理，随�
   expect(first.exited).toBe(false);
   await assertBusy('original');
   children[0].exit();
-  await manager['replacingRunner'].get('session');
+  await host.dual.local.mailbox.whenIdle('session');
   expect(prepared).toEqual([1, 1]);
   expect(h.idle).toHaveBeenCalledWith('original');
   expect(manager.runnerAccount('session')).toBe('next');
@@ -453,10 +453,22 @@ it.each(['stopAccounts', 'awaitRunnerExit', 'shutdown'] as const)('%s 强杀后�
   expect(h.idle.mock.calls).toEqual(action === 'shutdown' ? [] : [['original']]);
 });
 
+async function expectUnsent(h: ReturnType<typeof mainSession>, reason: string) {
+  const send = vi.fn();
+  manager['subs'].set('session', new Set([{ send }]));
+  const before = host.runners.flatMap(r => r.sends);
+  await h.send();
+  const { mailbox } = host.dual.local;
+  await mailbox.whenIdle('session');
+  expect(host.runners.flatMap(r => r.sends)).toEqual(before);
+  expect(mailbox.queue('session')).toEqual([expect.objectContaining({ text: 'hello' })]);
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message: expect.stringContaining(reason) }));
+}
+
 it.each(['send', 'probe', 'rewind'])('%s 同步启动失败立即释放未产生进程的占用', async action => {
   const h = mainSession();
   spawn.mockImplementationOnce(() => { throw new Error('fake spawn failed'); });
-  if (action === 'send') await expect(h.send()).rejects.toThrow('fake spawn failed');
+  if (action === 'send') await expectUnsent(h, 'fake spawn failed');
   if (action === 'probe') await expect(h.probe()).rejects.toThrow('fake spawn failed');
   if (action === 'rewind') await expect(manager.rewindSession('session', dir, 'target', config)).rejects.toThrow('fake spawn failed');
   expect(count('original')).toBe(0);
@@ -508,6 +520,12 @@ it('重启暂存时占用跟随主会话，退出后不遗留', async () => {
   manager.setHoldForRestart(true);
   await h.send();
   expect(spawn).not.toHaveBeenCalled();
+  expect(host.dual.local.mailbox.queue('session')).toEqual([expect.objectContaining({ text: 'hello', held: 'restart' })]);
+  expect(count('original')).toBe(0);
+  manager.setHoldForRestart(false);
+  manager.releaseHeldRestartQueues();
+  await host.dual.local.mailbox.whenIdle('session');
+  expect(host.last().sends.map(s => s.text)).toEqual(['hello']);
   expect(count('original')).toBe(1);
   host.last().exit();
   expect(count('original')).toBe(0);
@@ -525,7 +543,7 @@ it('准备后构造失败立即释放', async () => {
 it('spawn 成功后的初始化异常必须等真实退出，即使收尾钩子也失败', async () => {
   const h = mainSession();
   vi.mocked(manager['dots'].markInflight).mockImplementationOnce(() => { throw new Error('fake init failed'); });
-  await expect(h.send()).rejects.toThrow('fake init failed');
+  await expectUnsent(h, 'fake init failed');
   expect(children).toHaveLength(1);
   expect(count('original')).toBe(1);
   await assertBusy('original');
@@ -583,7 +601,7 @@ it.each(['停用', '移除', '拒绝', '异常'])('%s 时禁止准备、发送�
   } });
   if (mode === '停用') db.write([{ op: 'patch', key: key('original'), patch: { disabled: true } }]);
   if (mode === '移除') db.write([{ op: 'remove', key: key('original'), at: 2 }]);
-  await expect(h.send()).rejects.toThrow('会话账号不可用');
+  await expectUnsent(h, '会话账号不可用');
   await expect(h.probe()).rejects.toThrow('会话账号不可用');
   await expect(manager.rewindSession('session', dir, 'target', config)).rejects.toThrow('会话账号不可用');
   expect(h.accounts.prepare).not.toHaveBeenCalled();
@@ -600,7 +618,8 @@ it('探测转正复用同一占用，停止事件不释放，换代后禁止复�
   manager['onRunnerStopped']('session', { kind: 'rate_limit', reason: 'limit' }, r);
   expect(count('original')).toBe(1);
   other.write([{ op: 'invalidate', key: key('original') }]);
-  await expect(h.send()).rejects.toThrow('会话账号不可用');
+  host.last().finish();
+  await expectUnsent(h, '会话账号不可用');
   expect(count('original')).toBe(1);
   children[0].exit();
   expect(count('original')).toBe(0);
@@ -661,7 +680,7 @@ it.each(nativeFamilies)('%s 空闲替换时旧实例脱离映射仍持有，退�
   expect(host.runners).toEqual([old]);
   expect(old.sends).toEqual([]);
   old.exit();
-  await manager['replacingRunner'].get('session');
+  await host.dual.local.mailbox.whenIdle('session');
   const next = host.last('session');
   expect(manager['runners'].get('session')).toBe(next);
   expect(next.sends.map(s => s.text)).toEqual(['hello']);

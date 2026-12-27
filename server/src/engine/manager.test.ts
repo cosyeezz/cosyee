@@ -557,14 +557,18 @@ it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复�
   vi.spyOn(m as any, 'createEngine').mockImplementation((...args: unknown[]) => {
     const accountId = engines.get(id).accountId!;
     const runner = {
-      accountId, engine, config: args[3], status: 'idle', alive: true, exited: true, cwd: root,
+      accountId, engine, config: args[3], status: 'idle', alive: true, exited: false, cwd: root,
       setDraining() {}, setHoldForRestart() {}, queueItems: () => [], promptItems: () => [],
-      shutdown() { events.push('stop ' + accountId); },
+      shutdown() { this.exited = true; events.push('stop ' + accountId); },
       async loadSession() {
         events.push('load ' + accountId + ' ' + fs.readFileSync(file(accountId), 'utf8'));
         if (engine === 'pi') engines.set(id, { engine, accountId, nativeId: 'updated' });
       },
-      send(text: string, cfg: SessionConfig) { events.push([accountId, cfg.model, text].join(' ')); },
+      async retryHead(text: string, cfg: SessionConfig, ready: () => boolean) {
+        if (!ready()) return false;
+        events.push([accountId, cfg.model, text].join(' '));
+        return true;
+      },
       async startQuotaCompact() {
         events.push([accountId, (args[3] as SessionConfig).model, '压缩'].join(' '));
         fs.writeFileSync(file(accountId), 'compacted');

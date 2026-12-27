@@ -444,7 +444,7 @@ describe('生产装配：混合位置与等待虚拟机', () => {
     await settled(h, SID_VM);
     expect(f.vm.startCount).toBe(2);
     expect(f.vmSpawns()).toBe(1);
-    expect(f.received()).toEqual(['重试启动成功']);
+    expect(f.received()).toEqual(['首次启动失败', '重试启动成功']);
     expect(f.starts().map(s => s.account)).toEqual(['claude-vm-vm-a']);
   });
 
@@ -629,9 +629,7 @@ describe('生产装配：三时点崩溃恢复、用户停止、恢复中关闭'
     expect(next.store.receipts.blocked(SID).map(r => r.item.messageId)).toEqual([M(2)]);
     expect(next.store.hasAnyInflight(SID)).toBe(false);
     await next.mainMailbox.start();
-    expect(next.stop).toMatchObject({ state: 'stopped', undelivered: M(2) });
-    expect(f.received()).toEqual([]);
-    await next.manager['resolveDelivery'](SID, M(2), 'resend');
+    // 历史可证尚未开轮，恢复流程自动重发，无需人工选择。
     await until(() => f.received().length === 2);
     await settled(next);
     const delivered = next.raw().filter(t => t.user !== undefined);

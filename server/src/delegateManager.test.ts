@@ -152,7 +152,9 @@ describe('Manager 的委派任务表', () => {
       cwd: dir,
       alive: true,
       status: 'idle',
-      accountId: null,
+      accountId: 'default',
+      engine: 'claude',
+      promptItems: () => [],
       send: () => {},
       inject: (text: string) => {
         if (failInject) throw new Error('pipe closed');
@@ -179,7 +181,7 @@ describe('Manager 的委派任务表', () => {
 
     // 下次用户 send：inject 成功，通知被补发并移出 pending
     failInject = false;
-    m.send({ send: () => {} }, { t: 'send', sessionId: SID, cwd: dir, text: 'hi', config: { model: 'sonnet', effort: 'medium' } });
+    await m.send({ send: () => {} }, { t: 'send', id: '00000000-0000-4000-8000-000000000001', sessionId: SID, cwd: dir, text: 'hi', config: { model: 'sonnet', effort: 'medium' } });
     await new Promise((r) => setTimeout(r, 20));
     expect(injected).toHaveLength(1);
     expect(injected[0]).toContain(n.resultId);
