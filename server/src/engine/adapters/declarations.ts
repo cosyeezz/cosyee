@@ -104,6 +104,7 @@ interface Declaration {
   };
   optional: readonly OptionalCap[];
   rewindMode?: 'native' | 'fork';
+  forkScope?: 'message' | 'whole';
   compact: 'native' | 'host';
   controls: readonly string[];
   control?(session: { live?: DriverSession; start(): Promise<DriverSession> } | undefined,
@@ -134,7 +135,7 @@ const declarations = {
       limitation: '设置和旧配置由宿主规范化桥名，SDK 清单仍须按完整 MCP 编号登记',
     },
     optional: ['steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login', 'subagents'],
-    rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, control: claudeMainControl, triggerWindowSources: standardWindows,
+    forkScope: 'message', rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, control: claudeMainControl, triggerWindowSources: standardWindows,
   },
   agy: {
     cli: { bin: 'agy', files: (s, env) => single(s.resolveAgy(env)), executable: true, wrapper: 'native-sibling',
@@ -157,7 +158,7 @@ const declarations = {
       },
       taskActive: ['read_file', 'write_file', 'edit_file', 'run_command', 'search_web'],
     },
-    optional: common, compact: 'host', controls: standardControls, triggerWindowSources: ['measured', 'catalog', 'inferred'],
+    forkScope: 'whole', optional: common, compact: 'host', controls: standardControls, triggerWindowSources: ['measured', 'catalog', 'inferred'],
   },
   codex: {
     cli: { bin: 'codex', executable: true,
@@ -181,7 +182,7 @@ const declarations = {
       },
       agentGroup: ['spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent'],
     },
-    optional: [...common, 'rewind'], rewindMode: 'native', compact: 'host', controls: standardControls, triggerWindowSources: ['measured'],
+    forkScope: 'message', optional: [...common, 'rewind'], rewindMode: 'native', compact: 'host', controls: standardControls, triggerWindowSources: ['measured'],
   },
   pi: {
     cli: { bin: 'pi', executable: true,
@@ -199,7 +200,7 @@ const declarations = {
       mainActive: ['read', 'bash', 'edit', 'write'],
     },
     optional: ['compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', 'login'],
-    rewindMode: 'fork', compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
+    forkScope: 'message', rewindMode: 'fork', compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   codebuddy: {
     cli: { bin: 'codebuddy', executable: true, gatewayDomain: true,

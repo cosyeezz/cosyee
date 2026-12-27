@@ -261,6 +261,14 @@
       "reason": "Windows 进程托管，去留待定"
     },
     {
+      "file": "server/src/session/bindingSegments.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/coordinator/engineSwitchJournal.ts",
+      "reason": "等块 14 接线"
+    },
+    {
       "file": "server/src/session/coordinator/handoffNote.ts",
       "reason": "等块 4 接线"
     },
@@ -269,8 +277,44 @@
       "reason": "等块 4 接线"
     },
     {
+      "file": "server/src/session/coordinator/idlePrep.ts",
+      "reason": "等块 6A 接入"
+    },
+    {
       "file": "server/src/session/coordinator/occupancy.ts",
       "reason": "等块 4 接线"
+    },
+    {
+      "file": "server/src/session/forkScope.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/forwarding.ts",
+      "reason": "等块 6A 接入"
+    },
+    {
+      "file": "server/src/session/segmentAnchors.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/segmentHistory.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/segmentSources.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/segmentUsage.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/switchDelivery.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/switchTarget.ts",
+      "reason": "等块 14 接线"
     }
   ]
 }
