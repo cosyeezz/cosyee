@@ -533,6 +533,20 @@ describe('RemoteBackend (mailbox)', () => {
     expect(res.response).toBe('断网后依然通过信箱拿到结果');
   });
 
+  it.each(['task.status', 'task.result'] as const)('%s 带不认识的状态时忽略并确认，不反复重试', async type => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+    h.dbA.insertTask({ task_id: 'task', role: 'out', peer: 'mac-mini', session_id: null, origin: null, state: 'sent', created_at: 1, updated_at: 1 });
+    h.dbA.upsertTurn({ task_id: 'task', turn: 1, state: 'sent', updated_at: 1 });
+    const task = h.dbA.getTask('task');
+    h.mbA.receive({ id: 'odd', from: 'mac-mini', taskId: 'task', turn: 1, type, createdAt: 1,
+      payload: { state: 'later', status: 'later', sessionId: 'sid', msgId: 'msg' } });
+    await h.mbA.drainDispatch();
+    expect(h.dbA.getMailIn('odd')).toMatchObject({ processed_at: expect.any(Number), error: null });
+    expect(h.dbA.getTask('task')).toEqual(task);
+    expect(h.dbA.getTurn('task', 1)?.state).toBe('sent');
+  });
+
   it.each(['task.status', 'task.result'] as const)('%s 拒绝非目标机器的回执', async type => {
     const h = createTwoNodeHarness();
     cleanups.push(() => h.close());

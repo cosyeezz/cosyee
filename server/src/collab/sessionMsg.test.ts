@@ -678,6 +678,31 @@ describe('跨机 session.msg', () => {
     mailbox.stop(); db.close();
   });
 
+  it('格式无效的来信记明原因后结束，不反复重试', async () => {
+    const { mailbox, db, manager } = setup({ peers: new Map([['mac-b', peer('mac-b')]]) });
+    mailbox.receive({ id: 'bad', from: 'mac-b', type: 'session.msg', taskId: 'bad', turn: 1, createdAt: 1,
+      payload: { msgId: 'bad', toSession: TO, fromSession: FROM, text: '正文' } });
+    await mailbox.drainDispatch();
+    expect(manager.delivered).toHaveLength(0);
+    expect(db.getMailIn('bad')).toMatchObject({ processed_at: expect.any(Number), error: '消息格式无效' });
+    mailbox.stop(); db.close();
+  });
+
+  it('交接被明确拒绝后记明原因并通知来源，不再重试', async () => {
+    const { mailbox, db, manager, messenger } = setup();
+    manager.pending.set(FROM, { account: 'acc-b', model: 'opus', effort: 'high' });
+    const reject = vi.fn(() => true);
+    Object.assign(manager, { rejectHandoffDelivery: reject });
+    manager.state.failNext = 1;
+    const res = await messenger.send(FROM, { message: '交接' });
+    const msgId = res.ok ? res.msgId : '';
+    await waitUntil(() => db.getMailIn(msgId)?.processed_at != null);
+    expect(reject).toHaveBeenCalledTimes(1);
+    expect(db.getMailIn(msgId)).toMatchObject({ processed_at: expect.any(Number), error: 'stdin 写入失败' });
+    expect(manager.delivered.filter(p => p.source === 'system').map(p => p.toId)).toEqual([FROM]);
+    mailbox.stop(); db.close();
+  });
+
   it('来源机器收到 session.msg.failed → 给发送方会话插入失败通知', async () => {
     const { mailbox, db, manager } = setup({ peers: new Map([['mac-b', peer('mac-b')]]) });
     const id = '22222222-0000-4000-8000-000000000008';

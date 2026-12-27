@@ -431,6 +431,8 @@ describe('CollabExecutor', () => {
     try {
       await send(h, { id: 'cancel', type: 'task.cancel', turn: 2 });
       await send(h, { id: 'append', type: 'task.append', turn: 2 });
+      await send(h, { id: 'replay', type: 'task.append', turn: 2 });
+      expect(h.db.getMailIn('replay')?.processed_at).not.toBeNull();
       expect(h.db.getTask('task')).toBeNull();
       expect(h.sentToA).toMatchObject([{ type: 'task.result', turn: 2, payload: { status: 'cancelled' } }]);
       await send(h, {});
@@ -927,6 +929,7 @@ describe('CollabExecutor', () => {
     const res = h.sentToA.find((m) => m.type === 'task.result')!;
     expect(res.payload).toMatchObject({ status: 'error' });
     expect(String(res.payload.text)).toContain('工作目录不可用');
+    expect(h.db.getMailIn('m-cwd-bad')).toMatchObject({ processed_at: expect.any(Number), error: null });
     h.executor.stop();
     h.mailbox.stop();
     h.db.close();
