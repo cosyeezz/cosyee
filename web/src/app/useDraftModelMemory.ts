@@ -7,10 +7,7 @@
 // - 已开始的会话不经过这里，仍按会话配置。
 import { useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
 import {
-  clampEffort,
-  effortsFor,
   findModel,
-  fitEffortForModel,
   hasModelMapping,
   isMainEngineId,
   menuModels,
@@ -20,7 +17,7 @@ import {
   type ModelListItem,
   type SessionConfig,
 } from '@cosyee/shared';
-import { codexModelEfforts, fitCodexEffort, followsModelEffort, initialEffort } from '../core/effort';
+import { fitMainEffort, followsModelEffort, initialEffort, usesAccountCatalog, usesDynamicCatalog } from '../core/effort';
 
 export type DraftEngineId = NonNullable<SessionConfig['engine']>;
 
@@ -105,7 +102,7 @@ export function draftModelAccount(
  * 空数组表示已加载但没有模型，按「不可用」处理；缺失/未加载才返回 null。
  */
 export function modelAvailable(model: string, src: ModelSource, engine?: DraftEngineId): boolean | null {
-  const dynamic = engine === 'pi';
+  const dynamic = usesDynamicCatalog(engine);
   const list = src.list;
   if (!Array.isArray(list) || !list.length) {
     if (!hasModelMapping(src.map)) {
@@ -128,7 +125,7 @@ export function modelAvailable(model: string, src: ModelSource, engine?: DraftEn
 }
 
 function firstModelFor(src: ModelSource, engine?: DraftEngineId): { id: string; item?: ModelListItem } | undefined {
-  const dynamic = engine === 'pi';
+  const dynamic = usesDynamicCatalog(engine);
   const list = src.list;
   if (Array.isArray(list) && !list.length && !hasModelMapping(src.map)) return undefined;
   if (dynamic) {
@@ -143,18 +140,6 @@ function firstModelFor(src: ModelSource, engine?: DraftEngineId): { id: string; 
 }
 
 /**
- * 强度按模型收敛：Codex、CodeBuddy、DeepSeek Harness、Kiro 按真实档位（不支持回 default），Pi 按模型动态元数据，其余沿用旧 clampEffort
- */
-function fitEffortForConfig(effort: SessionConfig['effort'], model: string, src: ModelSource, engine?: DraftEngineId): SessionConfig['effort'] {
-  if (followsModelEffort(engine)) return fitCodexEffort(effort, codexModelEfforts(model, src.list));
-  if (engine !== 'pi') return clampEffort(effort, effortsFor(model, src.list));
-  if (!Array.isArray(src.list)) return effort;
-  const item = src.list.find((m) => m.value === model);
-  if (!item) return effort;
-  return (fitEffortForModel(effort, item, undefined, 'none') ?? effort) as SessionConfig['effort'];
-}
-
-/**
  * 当前模型不在可选模型里：先换成全局 defaults 的模型与强度（该账号可用时），再不行换成可选列表的第一项；
  * 强度按新模型收敛。当前模型可用或判断不了时原样返回同一个对象
  */
@@ -162,15 +147,15 @@ export function fitConfigToModels(config: SessionConfig, src: ModelSource, fallb
   const activeEngine = engine ?? config.engine;
   if (modelAvailable(config.model, src, activeEngine) !== false) {
     if (!followsModelEffort(activeEngine)) return config;
-    const effort = fitCodexEffort(config.effort, codexModelEfforts(config.model, src.list));
+    const effort = fitMainEffort(activeEngine, config.effort, config.model, src.list);
     return effort === config.effort ? config : { ...config, effort };
   }
   if (fallback && fallback.model !== config.model && modelAvailable(fallback.model, src, activeEngine)) {
-    return { ...config, model: fallback.model, effort: fitEffortForConfig(fallback.effort, fallback.model, src, activeEngine) };
+    return { ...config, model: fallback.model, effort: fitMainEffort(activeEngine, fallback.effort, fallback.model, src.list) };
   }
   const first = firstModelFor(src, activeEngine);
   if (!first || first.id === config.model) return config;
-  return { ...config, model: first.id, effort: fitEffortForConfig(config.effort, first.id, src, activeEngine) };
+  return { ...config, model: first.id, effort: fitMainEffort(activeEngine, config.effort, first.id, src.list) };
 }
 
 /** 切到某账号时的配置：有记忆选回记忆的模型与强度（权限模式、Ultracode 等保持），再按可选模型兜底（同 fitConfigToModels） */
@@ -186,8 +171,8 @@ export function configForAccount(
     : config;
   const fit = fitConfigToModels(base, src, fallback, engine);
   const activeEngine = engine ?? config.engine;
-  if (activeEngine !== 'pi') return fit;
-  const effort = fitEffortForConfig(fit.effort, fit.model, src, activeEngine);
+  if (!usesDynamicCatalog(activeEngine)) return fit;
+  const effort = fitMainEffort(activeEngine, fit.effort, fit.model, src.list);
   return effort === fit.effort ? fit : { ...fit, effort };
 }
 
@@ -224,14 +209,16 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
     }
     if (!memory || superseded?.()) return;
     const key = [epoch, draftId, engine, account].join(':');
-    if (engine !== 'claude') {
+    if (!usesAccountCatalog(engine)) {
+      const dynamic = usesDynamicCatalog(engine);
+      const follows = followsModelEffort(engine);
       const first = list?.[0];
       if (!first) {
         // Codex 等加载中（或切账号等新列表）不覆盖当前选择；等列表到了再按模型能力收敛
-        if (followsModelEffort(engine) && loading) return;
+        if (follows && loading) return;
         // Pi 切账号等待新列表时不能继续提交上个账号的模型。
         setConfig((c) => {
-          if (engine === 'pi' && c.model && c.engine === engine) {
+          if (dynamic && c.model && c.engine === engine) {
             pending.current = { engine, model: c.model, effort: c.effort };
           }
           return c.model || c.engine !== engine
@@ -244,26 +231,12 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
       const reset = applied.current !== key;
       applied.current = key;
       const remembered = memory[engine + ':' + (account ?? '')] ?? memory[engine + ':'];
-      const pendingPref = engine === 'pi' && reset ? pending.current : null;
+      const pendingPref = dynamic && reset ? pending.current : null;
       if (reset) pending.current = null;
       setConfig((c) => {
         const pref = reset || c.engine !== engine
-          ? (engine === 'pi' ? (remembered?.model ? remembered : c) : remembered)
+          ? (dynamic && !remembered?.model ? c : remembered)
           : c;
-        if (followsModelEffort(engine)) {
-          const match = list.find((m) => m.value === pref?.model);
-          const model = match ?? list.find((m) => m.isDefault) ?? first;
-          const effort = match && pref ? fitCodexEffort(pref.effort, match.efforts) : 'default';
-          if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
-          return { engine, model: model.value, effort, permissionMode: c.permissionMode };
-        }
-        if (engine !== 'pi') {
-          const match = list.find((m) => m.value === pref?.model);
-          const model = match ?? first;
-          const effort = clampEffort(match && pref ? pref.effort : 'medium', model.efforts ?? null);
-          if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
-          return { engine, model: model.value, effort, permissionMode: c.permissionMode };
-        }
         let match = pref?.model ? list.find((m) => m.value === pref.model) : undefined;
         let preferredEffort: string | undefined = pref?.effort;
         if (!match && pendingPref && !remembered?.model) {
@@ -273,19 +246,17 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
             preferredEffort = pendingPref.effort;
           }
         }
-        if (!match && fallback) {
+        if (dynamic && !match && fallback) {
           const fb = list.find((m) => m.value === fallback.model);
           if (fb) {
             match = fb;
             preferredEffort = fallback.effort;
           }
         }
-        const model = match ?? first;
-        const effort = preferredEffort
-          ? (fitEffortForModel(preferredEffort, model, undefined, 'none') ?? preferredEffort)
-          : (fitEffortForModel(undefined, model, undefined, 'none') ?? 'medium');
+        const model = match ?? (follows ? list.find(m => m.isDefault) : undefined) ?? first;
+        const effort = fitMainEffort(engine, dynamic || match ? preferredEffort : undefined, model.value, list);
         if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
-        return { engine, model: model.value, effort: effort as SessionConfig['effort'], permissionMode: c.permissionMode };
+        return { engine, model: model.value, effort, permissionMode: c.permissionMode };
       });
       return;
     }

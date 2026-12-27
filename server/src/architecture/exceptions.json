@@ -248,11 +248,6 @@
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
-      "file": "server/src/engine/validate.ts",
-      "count": 4,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/http.ts",
       "count": 14,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
@@ -364,7 +359,7 @@
     },
     {
       "file": "shared/src/protocol.ts",
-      "count": 10,
+      "count": 2,
       "reason": "前后端共享常量与类型按引擎名映射，统一到引擎元数据表后清除"
     },
     {
@@ -374,17 +369,17 @@
     },
     {
       "file": "web/src/app/useDraftModelMemory.ts",
-      "count": 12,
+      "count": 3,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
       "file": "web/src/app/useEngineData.ts",
-      "count": 7,
+      "count": 3,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
       "file": "web/src/app/useSessionAccount.tsx",
-      "count": 17,
+      "count": 2,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
@@ -399,11 +394,6 @@
     },
     {
       "file": "web/src/core/api.ts",
-      "count": 1,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/core/effort.ts",
       "count": 1,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
@@ -438,22 +428,7 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/ui/header/HandoffDialog.tsx",
-      "count": 6,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/ui/header/SwitchAccountDialog.tsx",
-      "count": 8,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/header/handoffDefaults.ts",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/header/modelPick.ts",
       "count": 1,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
@@ -480,16 +455,6 @@
     {
       "file": "web/src/ui/ledger/overviewModel.ts",
       "count": 4,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/menus/ModelMenu.tsx",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/menus/modelMenuItems.ts",
-      "count": 10,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {

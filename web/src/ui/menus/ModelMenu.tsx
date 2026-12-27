@@ -1,10 +1,9 @@
 // 模型菜单：触发按钮（模型名 · 强度）+ 弹出菜单。内容见 SPEC §5 与 shared/models.ts。
 import { memo, useRef, useState } from 'react';
 import type { ApiModelMap, ModelListItem, SessionConfig } from '@cosyee/shared';
-import { menuModelLabel } from '@cosyee/shared';
 import { Menu } from './Menu';
 import { useHeldValue } from './useHeldValue';
-import { type ModelMenuCtx, buildModelMenu, effortSummary, modelHotkeys, modelSummary } from './modelMenuItems';
+import { type ModelMenuCtx, buildModelMenu, effortSummary, modelHotkeys, modelSummary, modelTitle } from './modelMenuItems';
 import './ModelMenu.css';
 
 export interface ModelMenuProps {
@@ -38,15 +37,7 @@ export const ModelMenu = memo(function ModelMenu({ config, onChange, disabled, u
         }
       : undefined,
   };
-  const matched = config.engine && config.engine !== 'claude' && Array.isArray(modelList)
-    ? modelList.find((m) => m.value === config.model)
-    : undefined;
-  const liveModel = matched
-    ? matched.displayName || matched.value
-    : menuModelLabel(config.model, modelList, modelMap) || config.model;
-  const shownModel = config.engine === 'pi' && Array.isArray(modelList) && config.model && !matched
-    ? `${liveModel}（不可用）`
-    : liveModel;
+  const shownModel = modelTitle(config, ctx);
   // 新会话切换引擎时模型先被清空、隔一两帧才由记忆补上：期间沿用上一份显示，不闪「选择模型」
   const shown = useHeldValue(shownModel ? { model: shownModel, effort: effortSummary(config, ctx) } : null);
   const effort = shown ? shown.effort : effortSummary(config, ctx);

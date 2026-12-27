@@ -1,7 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { isMainEffort, type Effort, type PermissionMode, type SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runnerTypes.js';
-import { effortAllowedForEngine, isPiModelEffortAllowed, validateEngineConfig } from './validate.js';
+import { effortAllowedForEngine, isPiModelEffortAllowed, pickPiEffort, validateEngineConfig } from './validate.js';
+
+it.each([
+  { id: 'invalid', efforts: ['vendor/custom'] },
+  { id: 'empty', efforts: [], unsupportedEfforts: ['none'] },
+  { id: 'blocked', efforts: ['low'], unsupportedEfforts: ['low', 'none'] },
+])('Pi $id 无可用档位：只接受 none，拟合结果能通过校验', meta => {
+  expect(isPiModelEffortAllowed(meta, 'none')).toBe(true);
+  const effort = pickPiEffort(meta, 'high');
+  expect(effort).toBe('none');
+  expect(() => validateEngineConfig('pi', { model: meta.id, effort }, [meta])).not.toThrow();
+  expect(isPiModelEffortAllowed(meta, 'high')).toBe(false);
+  expect(isPiModelEffortAllowed(meta, 'low')).toBe(false);
+  expect(isPiModelEffortAllowed(meta, 'vendor/custom')).toBe(false);
+});
 
 describe('validateConfig 与 validateEngineConfig 逐项校验', () => {
   it('共享校验与运行时都只给 Claude 开放第五档', () => {

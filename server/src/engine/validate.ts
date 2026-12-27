@@ -1,4 +1,4 @@
-import { isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
+import { mainModelPolicy, isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runnerTypes.js';
 import type { EngineId } from './types.js';
 
@@ -41,17 +41,14 @@ export function supportedModelEfforts(meta: EngineConfigModel | undefined): stri
 
 /**
  * 某个 Pi 档位是否被模型支持。
- * - 未声明 efforts：只查语法安全（模型表不可用 / 旧模型没有档位元数据时不假造四档）
- * - efforts 为空：模型不支持可选强度，只接受 off 对应的 none（不把四档当默认）
- * - efforts 非空：必须命中声明顺序中的某个值，且不在 unsupportedEfforts
+ * - 未声明 efforts：只查语法与明确禁用项。
+ * - 已声明但无可用档位：none 是无档占位，即使列在禁用项里也只接受它。
  */
 export function isPiModelEffortAllowed(meta: EngineConfigModel | undefined, effort: string): boolean {
   if (!isSafeEffortValue(effort)) return false;
-  if (!meta) return true;
-  if (meta.unsupportedEfforts?.includes(effort)) return false;
-  if (!Array.isArray(meta.efforts)) return true;
-  if (meta.efforts.length === 0) return effort === 'none';
-  return meta.efforts.includes(effort);
+  const supported = supportedModelEfforts(meta);
+  if (supported === null) return !meta?.unsupportedEfforts?.includes(effort);
+  return supported.length ? supported.includes(effort) : effort === 'none';
 }
 
 function nearestSupportedEffort(efforts: readonly string[], want: string): string {
@@ -75,8 +72,8 @@ export function pickPiEffort(meta: EngineConfigModel | undefined, want?: string)
   const unsupported = new Set(meta.unsupportedEfforts ?? []);
   const allowed = (e: unknown): e is string => isSafeEffortValue(e) && !unsupported.has(e);
   const supported = supportedModelEfforts(meta);
-  if (Array.isArray(meta.efforts) && meta.efforts.length === 0) return asEffort('none');
-  if (supported && supported.length > 0) {
+  if (supported !== null) {
+    if (!supported.length) return 'none';
     if (want && allowed(want) && supported.includes(want)) return asEffort(want);
     if (meta.defaultEffort && allowed(meta.defaultEffort) && supported.includes(meta.defaultEffort)) return asEffort(meta.defaultEffort);
     return asEffort(nearestSupportedEffort(supported, want && allowed(want) ? want : 'medium'));
@@ -91,9 +88,10 @@ export const effortAllowedForEngine = isMainEffort;
 
 /** 按引擎校验会话配置：claude 沿用 validateConfig；Codex 固定真实档位 + default；Pi 动态档位并做语法安全限制；Agy 固定四档；CodeBuddy、DSH 按模型返回的档位；Kiro 没有档位 */
 export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?: EngineConfigModels): void {
-  if (engine === 'claude') return validateConfig(c);
+  const { mode } = mainModelPolicy(engine);
+  if (mode === 'account') return validateConfig(c);
   if (!c || typeof c.model !== 'string' || !c.model.trim()) throw new Error('model 不合法');
-  if (engine === 'pi') {
+  if (mode === 'dynamic') {
     if (!isSafeEffortValue(c.effort)) throw new Error('effort 不合法');
     if (models?.length) {
       const meta = findEngineConfigModel(models, c.model);
@@ -103,7 +101,7 @@ export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?
   } else {
     if (models?.length && !models.some((m) => modelId(m) === c.model)) throw new Error('model 不合法');
     if (!effortAllowedForEngine(engine, c.effort)) throw new Error('effort 不合法');
-    if ((engine === 'codebuddy' || engine === 'dsh') && c.effort !== 'default') {
+    if (mode === 'declared' && c.effort !== 'default') {
       const efforts = findEngineConfigModel(models, c.model)?.efforts;
       if (efforts && !efforts.includes(c.effort)) throw new Error('effort 不合法');
     }
