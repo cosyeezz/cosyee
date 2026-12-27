@@ -1,0 +1,89 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { CachePoint, PriceTable } from '@cosyee/shared';
+import { Sessions } from '../sessions.js';
+import { segmentUsage } from './segmentUsage.js';
+import { segmentSources, type Segment } from './segmentSources.js';
+
+function point(id: string, model?: string): CachePoint {
+  return { id, model, input: 1_000_000, create: 0, read: 0, turn: 0, rate: 0 };
+}
+function table(input: number): PriceTable {
+  return { source: 'builtin', fetchedAt: null, models: [{ id: 'gpt-5', label: 'shared', input,
+    write5m: 0, write1h: 0, read: 0, output: 0 }] };
+}
+function fixture() {
+  const engines: Segment['engine'][] = ['claude', 'codex', 'claude'];
+  const segments: Segment[] = engines.map((engine, seq) => ({ seq, engine, sessionId: 's', native: `n${seq}`,
+    firstTurn: seq ? `t${seq}` : null, requestId: `r${seq}` }));
+  const readJsonlPoints = vi.fn(async (file: string, opts?: { skipProjection?: boolean }) => {
+    if (file === '1') return opts?.skipProjection ? [point('legacy', 'gpt-5')] : [point('projected', 'gpt-5')];
+    return [point('same', file === '0' ? undefined : 'gpt-5')];
+  });
+  const ports = {
+    readJsonlPoints, pricePoints: Sessions.prototype['pricePoints'],
+    prices: (engine: Segment['engine']) => table(engine === 'codex' ? 5 : 2),
+  };
+  const missing = new Set<string>();
+  const locate = async (id: string) => missing.has(id) ? null : { file: id === 's' ? '0' : id.slice(-1), dir: '' };
+  const sources = () => segmentSources(segments, '', {
+    native: locate, runtime: locate, adapter: engine => ({ history: engine === 'claude' ? 'native' : 'runtime' }),
+    stat: async () => ({ size: 1, mtimeMs: 1, dev: 0, ino: 0 }),
+    parsedHistory: async () => { throw new Error('用量不应解析历史'); },
+  });
+  const data = { turns: ['t0', 't1', 'later', 't2'], runtime: [{ turnId: 'later', point: point('db', 'gpt-5') }],
+    delegates: [{ points: [point('d')] }], translations: [point('tr')], nativeSubs: [point('sub')],
+    context: { seq: 0, used: 20, window: 100 } };
+  return { segments, ports, data, missing, run: () => segmentUsage(sources(), data, ports) };
+}
+
+describe('段用量', () => {
+  it('切回原引擎仍按回合保留中段费用，同名模型用各自价格表，旧段无模型不套新模型', async () => {
+    const { run, ports } = fixture();
+    const result = await run();
+    expect(result.segments.map(s => s.cost.input)).toEqual([0, 10, 2]);
+    expect(result.segments[0]?.unpriced).toBe(1);
+    expect(result.segments[0]?.usage.models[0]?.model).toBe('unknown');
+    expect(result.main.total.requests).toBe(4);
+    expect(ports.readJsonlPoints).toHaveBeenCalledWith('1', { skipSidechain: true, skipProjection: true });
+  });
+  it('三种引擎各自按实际模型计价，投影丢失仍有库用量', async () => {
+    const { run, ports, segments, data, missing } = fixture();
+    missing.add('s-1');
+    segments[0]!.engine = 'codex';
+    segments[1]!.engine = 'pi';
+    segments[2]!.engine = 'agy';
+    ports.prices = engine => {
+      const price = table(engine === 'codex' ? 5 : engine === 'pi' ? 7 : 9);
+      price.models[0]!.id = engine === 'codex' ? 'gpt-5' : engine === 'pi' ? 'gpt-5.1' : 'gpt-5.2';
+      return price;
+    };
+    ports.readJsonlPoints.mockResolvedValueOnce([point('a', 'gpt-5')])
+      .mockResolvedValueOnce([point('c', 'gpt-5.2')]);
+    data.runtime = [{ turnId: 'later', point: point('b', 'gpt-5.1') }];
+    expect((await run()).segments.map(s => s.cost.input)).toEqual([5, 7, 9]);
+  });
+  it('原生段只读原始用量，投影段相同请求以库为准', async () => {
+    const { run, data } = fixture();
+    data.runtime.push({ turnId: 't0', point: point('native-copy') }, { turnId: 't1', point: point('legacy', 'gpt-5') });
+    expect((await run()).main.total.requests).toBe(4);
+  });
+  it('委派、翻译、原生子代理在会话层合并一次', async () => {
+    expect((await fixture().run()).subs.total.requests).toBe(3);
+  });
+  it('无引擎库记录保留投影，积分不算未知价，查不到价格保持未知', async () => {
+    const { run, ports, data } = fixture();
+    data.runtime = [];
+    ports.readJsonlPoints.mockResolvedValueOnce([{ ...point('cr'), input: 0, credits: 3 }, point('x', 'no-price')]);
+    const result = await run();
+    expect(result.segments[0]).toMatchObject({ credits: 3, unpriced: 1 });
+    expect(ports.readJsonlPoints).toHaveBeenCalledWith('1', { skipSidechain: true, skipProjection: false });
+  });
+  it('同引擎也不能复用旧段上下文', async () => {
+    const { segments, run, data } = fixture();
+    expect((await run()).context).toBeUndefined();
+    data.context.seq = 2;
+    expect((await run()).context?.used).toBe(20);
+    segments[2]!.native = null;
+    expect((await run()).context).toBeUndefined();
+  });
+});

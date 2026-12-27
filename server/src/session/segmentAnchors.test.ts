@@ -1,0 +1,34 @@
+import { describe, expect, it } from 'vitest';
+import { checkSegmentAnchor } from './segmentAnchors.js';
+import type { Segment } from './segmentSources.js';
+
+const current: Segment = { seq: 2, engine: 'codex', native: 'n', sessionId: 's', requestId: 'r', firstTurn: 't' };
+const target = { messageId: 'm', turnId: 't', seq: 2 };
+
+describe('原生操作前的段检查', () => {
+  it.each(['fork', 'rewind'] as const)('%s 即使同引擎也拒绝旧段', action => {
+    expect(checkSegmentAnchor(current, action, { ...target, seq: 0 })).toEqual({ ok: false, reason: 'cross-segment' });
+  });
+  it('当前段回退不复制，分叉保留所有旧段只读副本', () => {
+    expect(checkSegmentAnchor(current, 'rewind', target)).toEqual({ ok: true });
+    expect(checkSegmentAnchor(current, 'fork', target)).toEqual({ ok: true, copyReadOnlyBefore: 2 });
+  });
+  it('缺失目标不能降级成整段分叉，回退必须有目标', () => {
+    expect(checkSegmentAnchor(current, 'fork', null)).toEqual({ ok: false, reason: 'missing-anchor' });
+    expect(checkSegmentAnchor(current, 'rewind')).toEqual({ ok: false, reason: 'missing-anchor' });
+    expect(checkSegmentAnchor(current, 'fork', { ...target, turnId: '' }).ok).toBe(false);
+  });
+  it('未打开或尚未开轮不能分叉，第零段无首轮标记不代表空段', () => {
+    expect(checkSegmentAnchor({ ...current, native: null }, 'fork').ok).toBe(false);
+    expect(checkSegmentAnchor({ ...current, firstTurn: null }, 'fork').ok).toBe(false);
+    expect(checkSegmentAnchor({ ...current, seq: 0, firstTurn: null }, 'fork').ok).toBe(true);
+  });
+  it('按声明区分 ACP、仅整段分叉和可按消息分叉', () => {
+    expect(checkSegmentAnchor({ ...current, engine: 'dsh' }, 'fork').ok).toBe(false);
+    const agy = { ...current, engine: 'agy' } as const;
+    expect(checkSegmentAnchor(agy, 'fork').ok).toBe(true);
+    expect(checkSegmentAnchor(agy, 'fork', target)).toEqual({ ok: false, reason: 'whole-only' });
+    expect(checkSegmentAnchor(agy, 'rewind', target).ok).toBe(false);
+    expect(checkSegmentAnchor({ ...current, engine: 'pi' }, 'fork', target).ok).toBe(true);
+  });
+});

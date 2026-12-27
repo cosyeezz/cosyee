@@ -856,11 +856,19 @@
       "reason": "等块 4 交接搬迁接入"
     },
     {
+      "file": "server/src/session/segmentAnchors.ts",
+      "reason": "等块 14 接线"
+    },
+    {
       "file": "server/src/session/segmentHistory.ts",
       "reason": "等块 14 接线"
     },
     {
       "file": "server/src/session/segmentSources.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/segmentUsage.ts",
       "reason": "等块 14 接线"
     },
     {
