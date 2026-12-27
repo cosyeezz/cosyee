@@ -525,7 +525,8 @@ describe('Manager 错误停止与自动重试', () => {
 
     stops.set(SID, { kind: 'rate_limit', reason: 'limit', attempts: 0, state: 'waiting', retryAt: now + 1000, cwd: dir, at: now });
     expect(dots.dot(SID)).toBe('retry');
-    expect(changed).toContainEqual({ t: 'sessions.changed', cwd: dir });
+    m.changes.flush();
+    expect(changed).toContainEqual(expect.objectContaining({ t: 'sessions.changed', dirs: [dir] }));
 
     // 执行中优先显示绿点；重试那一轮停下后仍是 retry
     setTestRunning(dots, SID, true);

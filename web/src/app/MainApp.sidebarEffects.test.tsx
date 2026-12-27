@@ -317,30 +317,25 @@ describe('主会话轮末额度', () => {
     expect(catalog.mock.calls).toEqual([['default', true, engine], ['default', false, engine]]);
   });
 
-  it('单工作空间：目录通知延后重拉两项，侧栏通知立即重拉五项，两个队列独立', async () => {
+  it('完整摘要不重拉，目录和集合独立，忽略旧帧和跳号，进程变化全量校正', async () => {
     await mount([claude()]);
     await tick(5000);
     const fetches = vi.mocked(fetch);
     const paths = ['/api/deleted', '/api/evolve/skill-opt/sessions', '/api/pins', '/api/sessions', '/api/workspaces'];
     const requests = () => fetches.mock.calls.map(([url]) => String(url).split('?')[0]!).filter(p => paths.includes(p)).sort();
-    const change = { t: 'sessions.changed', cwd: session.cwd } as const;
+    const change: ServerMsg = { t: 'sessions.changed', epoch: 'a', seq: 5, items: [session], dirs: [], scopes: [] };
     fetches.mockClear();
-    await emit(change);
-    await tick(149);
+    await emit(change, { ...change, seq: 2, scopes: ['pins'] });
+    await tick(300);
     expect(requests()).toEqual([]);
-    await tick(1);
-    expect(requests()).toEqual(['/api/pins', '/api/sessions']);
-
+    await emit({ ...change, seq: 8, dirs: [session.cwd, session.cwd] });
+    expect(requests()).toEqual(['/api/sessions']);
     fetches.mockClear();
-    await emit({ t: 'sidebar.changed' });
-    expect(requests()).toEqual(paths);
-    await tick(150);
-    expect(requests()).toEqual(paths);
-
+    await emit({ ...change, seq: 9, scopes: ['deleted', 'pins'] });
+    expect(requests()).toEqual(['/api/deleted', '/api/pins']);
     fetches.mockClear();
-    await emit(change, change, { t: 'sidebar.changed' });
-    await tick(150);
-    expect(requests()).toEqual([...paths, '/api/pins', '/api/sessions'].sort());
+    await emit({ ...change, epoch: 'b', seq: 1 });
+    expect(requests()).toEqual(paths);
   });
 
   it('未显式绑定时使用合法默认订阅；轮末不等旧响应，迟到高值不覆盖新快照', async () => {

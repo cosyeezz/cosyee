@@ -38,18 +38,38 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
     return this.source.runners.get(id)?.status;
   }
 
+  private readonly queues = new Map<string, PhaseFacts>();
+
+  cachedState(id: string) {
+    const queue = this.queues.get(id);
+    return queue && this.project(id, queue);
+  }
+
   state(id: string, candidates?: ReadonlySet<string>) {
     if (this.closed) return 'closed';
     const box = this.source.mailbox();
     const pending = (!candidates || candidates.has(id) || box?.isIsolated?.(id)) && box?.hasPending(id);
     const holds = pending ? box?.holdReasons(id) : undefined;
+    return this.project(id, this.recordQueue(id, pending, holds));
+  }
+
+  recordQueue(id: string, pending: boolean | undefined, holds?: PhaseFacts['holds']) {
+    const queue = { pending, holds, waitingEnv: holds?.includes('env') };
+    this.queues.delete(id);
+    this.queues.set(id, queue);
+    if (this.queues.size > 2000) this.queues.delete(this.queues.keys().next().value!);
+    return queue;
+  }
+
+  private project(id: string, queue: PhaseFacts) {
     const flow = this.source.flow(id);
-    return sessionPhase({ ...this.source.facts(id), engine: this.engineStatus(id),
-      pending, holds, waitingEnv: holds?.includes('env'), compacting: flow.compact || flow.quota,
+    return sessionPhase({ ...this.source.facts(id), ...queue, closed: this.closed, engine: this.engineStatus(id),
+      compacting: flow.compact || flow.quota,
       switching: flow.switching, handingOff: flow.handoff, draining: this.isDraining(id) });
   }
 
   override forget(id: string) {
+    this.queues.delete(id);
     this.recovery.forget(id);
     super.forget(id);
   }

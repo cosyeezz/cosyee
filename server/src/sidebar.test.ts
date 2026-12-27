@@ -791,20 +791,24 @@ describe('HTTP 接口', () => {
     srv.manager.addClient(client);
     try {
       dots.setAttention(a, true);
+      srv.manager.changes.flush();
       notifications.length = 0;
       dots.setBackground(a, 1, 'delegate');
       expect(dots.dot(a)).toBe('attention');
-      expect(notifications).toContain('sidebar.changed');
+      srv.manager.changes.flush();
+      expect(notifications).toContain('sessions.changed');
       expect((await get(`/api/sessions?cwd=${encodeURIComponent(otherDir)}`))[0])
         .toMatchObject({ id: a, dot: 'attention', running: true });
       expect((await post(`/api/sessions/${c}/delete`, { cwd: wsDir })).status).toBe(409);
       expect(await (await batch([b, c])).json()).toEqual({ deleted: 1, skipped: 1, deletedIds: [b] });
       expect(await get('/api/deleted')).toMatchObject([{ id: b, origin: { sessionId: a, kind: 'send' } }]);
       expect((await post(`/api/sessions/${b}/restore`)).status).toBe(200);
+      srv.manager.changes.flush();
       notifications.length = 0;
       dots.setBackground(a, 0, 'delegate');
       expect(dots.dot(a)).toBe('attention');
-      expect(notifications).toContain('sidebar.changed');
+      srv.manager.changes.flush();
+      expect(notifications).toContain('sessions.changed');
     } finally {
       srv.manager.removeClient(client);
     }

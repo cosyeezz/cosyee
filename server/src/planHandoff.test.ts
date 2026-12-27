@@ -348,8 +348,10 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     expect(dots.getInflight(SID)).toBeNull();
     expect(pins.kind(SID)).toBeNull();
     expect(pins.kind(newId)).toBe('auto');
-    expect(broadcasts.some((b) => b.t === 'sidebar.changed')).toBe(true);
-    expect(broadcasts.some((b) => b.t === 'sessions.changed')).toBe(true);
+    m.changes.flush();
+    expect(broadcasts.filter(b => b.t === 'sessions.changed')).toMatchObject([
+      { dirs: [dir], scopes: ['pins'] },
+    ]);
 
     // 模拟原会话中断后的回合结束（无订阅者）：不出现蓝点，也不重新自动置顶
     setTestRunning(dots, SID, false);

@@ -98,6 +98,7 @@ import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
 import type { Sessions } from '../session/index.js';
+import { SessionChanges } from '../session/changes.js';
 import type { TranscriptWrites } from '../session/types.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
@@ -1058,7 +1059,7 @@ export class Manager {
         poll: () => this.coordinator.retry.start(),
         protectedGhost: id => this.drafts.has(id) || this.protectedGhost(id) || this.missingClaudeBinding(id),
         accountDir: id => this.sessionAccount(id)?.dir ?? null,
-        forgetGhost: id => this.forgetSession(id, { notify: false, ghost: true }), sidebar: () => this.notifySidebar(),
+        forgetGhost: (id, cwd) => this.forgetSession(id, { ghost: true, cwd }),
       },
       runners: this.runners,
       mailbox: () => this.dual.opened?.mailbox,
@@ -1092,6 +1093,7 @@ export class Manager {
       },
       onQueueChange: id => {
         this.emitQueue(id);
+        this.changed(id);
         this.activeHandoffs.get(id)?.wake?.();
       },
       onQueueEmpty: id => {
@@ -1159,10 +1161,7 @@ export class Manager {
         await this.transcriptWrites.appendTitle(id, cwd, title);
         return;
       },
-      onTitled: (_id, cwd) => {
-        this.changed(cwd);
-        setTimeout(() => this.changed(cwd), 800).unref();
-      },
+      onTitled: (id, cwd) => this.changed(id, cwd),
     });
     if (opts.autoTitle) this.autoTitle?.start();
     if (this.stops) {
@@ -1171,11 +1170,8 @@ export class Manager {
         if (!info && this.quotaRetryPaused.delete(id)) this.coordinator.syncFlowHolds(id);
         this.emit(id, { t: 'stop', sessionId: id, info });
         // 出错 / 等重试的状态点：侧栏标题前标记，查看不清除，记录清除后才消失
-        if (this.dots.setStop?.(id, info)) {
-          const cwd = info?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
-          if (cwd) this.changed(cwd);
-          else this.notifySidebar();
-        }
+        this.dots.setStop?.(id, info);
+        this.changed(id, info?.cwd);
       });
     }
     if (!opts.deferRecover) this.coordinator.recovery.startRecovery();
@@ -1203,13 +1199,13 @@ export class Manager {
     if (pins || this.evolve) {
       this.dots.onRunningChange = (id) => {
         const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dots.getInflight?.(id)?.cwd;
-        if (cwd) this.changed(cwd);
-        else this.notifySidebar();
+        this.changed(id, cwd);
       };
       this.dots.onChange = (id, before, after) => {
         if (pins) {
           const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dots.getInflight?.(id)?.cwd;
-          if (pins.onStatus(id, cwd, after !== null)) this.notifySidebar();
+          this.changed(id, cwd);
+          if (pins.onStatus(id, cwd, after !== null)) this.changes.scope('pins');
         }
         if (
           this.evolve &&
@@ -1492,18 +1488,17 @@ export class Manager {
     this.afterSend(c, before);
   }
 
-  private changed(cwd: string): void {
-    this.broadcast({ t: 'sessions.changed', cwd });
+  readonly changes = new SessionChanges((id, cwd) => this.sessions?.cachedSummary?.(id, cwd) ?? null,
+    frame => this.broadcast(frame), undefined, id => this.sessions?.cachedCwd?.(id));
+
+  private changed(id: string, cwd?: string): void {
+    this.changes.session(id, cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ??
+      this.store?.state?.pinned?.[id]?.cwd ?? this.store?.state?.autoPinned?.[id]?.cwd);
   }
 
   /** 视频任务进度：推给所有前端（前端按会话过滤） */
   notifyVideoJob(job: VideoJobView): void {
     this.broadcast({ t: 'video.job', job });
-  }
-
-  /** 置顶 / 已删除集合变了（手动置顶、删除、恢复、自动置顶到期）：通知所有前端重取侧栏数据 */
-  notifySidebar(): void {
-    this.broadcast({ t: 'sidebar.changed' });
   }
 
   hasSubscribers(sessionId: string): boolean {
@@ -1697,7 +1692,7 @@ export class Manager {
     const dotChanged = this.dots.setAttention?.(id, items.length > 0) ?? false;
     if (dotChanged || planChanged) {
       const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
-      if (cwd) this.changed(cwd);
+      this.changed(id, cwd);
     }
   }
 
@@ -1753,7 +1748,7 @@ export class Manager {
         at: this.now(),
       });
       const cwd = this.cwdOf.get(msg.sessionId) ?? this.runners.get(msg.sessionId)?.cwd;
-      if (cwd) this.changed(cwd);
+      this.changed(msg.sessionId, cwd);
     }
     const persisted = this.promptStore?.read(msg.sessionId).prompts.find((p) => p.id === msg.id);
     const isStalePersisted = !!persisted && !!planTarget && 'stale' in planTarget && planTarget.stale === true;
@@ -1869,10 +1864,7 @@ export class Manager {
 
     // 已查看：清除蓝点；置顶顺延 15 分钟
     this.pins?.touch(id);
-    if (this.dots.viewed(id)) {
-      const cwd = this.cwdOf.get(id) ?? (await this.sessions.findCwd(id));
-      if (cwd) this.changed(cwd);
-    }
+    if (this.dots.viewed(id)) this.changed(id);
 
     const r = this.runners.get(id);
     const mailbox = this.dual.opened?.mailbox;
@@ -2419,7 +2411,7 @@ export class Manager {
       mode: 'later',
       source: 'peer', machine: params.peer.machine, external: 'peer',
     });
-    if (peerChanged) this.changed(cwd);
+    if (peerChanged) this.changed(params.sessionId, cwd);
   }
 
   /** B 侧执行器入口：取消排队中或正在执行的跨机任务轮 */
@@ -2547,7 +2539,7 @@ export class Manager {
     this.stops?.clear(id);
     this.dual.discard(id);
     const cwd = this.cwdOf.get(id);
-    if (cwd) this.changed(cwd);
+    if (cwd) this.changes.structure(cwd);
   }
 
   private send(client: Client, msg: Extract<ClientMsg, { t: 'send' }>): Promise<void> {
@@ -2600,7 +2592,7 @@ export class Manager {
           if (clean.length > 0) this.replies?.record(id, msg.id, clean);
         }
         this.coordinator.recovery.releaseRecovery(id);
-        if (peerChanged) this.changed(cwd);
+        if (peerChanged) this.changed(id, cwd);
         this.dots.viewed(id);
       }, error => {
         if (messageId && this.dual.local.mailbox.messageState(id, messageId) === 'absent') this.capabilities?.ingress.revoke(id, messageId);
@@ -2762,7 +2754,10 @@ export class Manager {
       if (opts.external === 'peer' && !this.isQuotaCompactActive(id) && !this.undelivered(id)) this.stops?.clear(id);
       this.coordinator.recovery.resumeExternal(id);
     }
-    this.changed(cwd);
+    if (isNew) {
+      this.changes.structure(cwd);
+      if (this.store?.getSkillOptSession?.(id)) this.changes.scope('stage');
+    } else this.changed(id, cwd);
     void this.flushPending(id, { allowSpawn: false });
     return accepted;
   }
@@ -2770,7 +2765,8 @@ export class Manager {
   // ───────────── 排队消息 / 回退 ─────────────
 
   private emitQueue(id: string): void {
-    this.emit(id, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id), items: this.dual.local.mailbox.queue(id) });
+    this.emit(id, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id),
+      items: this.dual.local.mailbox.queue(id, (pending, holds) => this.coordinator.recordQueue(id, pending, holds)) });
   }
 
   /** 撤回成功后把信箱原文填回输入框。 */
@@ -2876,7 +2872,7 @@ export class Manager {
     if (res.rewound === true) {
       this.historyRewound(id, r.cwd);
       reply?.(true, { prefillText: typeof res.prefillText === 'string' ? stripAdded(res.prefillText) : '' });
-      this.changed(r.cwd);
+      this.changes.structure(r.cwd);
     } else {
       reply?.(false, { error: String(res.error ?? res.reason ?? '回退失败') });
     }
@@ -2990,7 +2986,7 @@ export class Manager {
     if (this.handoffQuiet.delete(id)) this.dots.viewed(id);
     else this.dots.turnFinished(id, this.hasSubscribers(id));
     this.pins?.touch(id);
-    this.changed(cwd);
+    this.changed(id, cwd);
     this.notifyPeerTurnEnd(id, info);
     this.notifyTurnEnd(id, runner, info);
     if (this.coordinator.isDraining(id)) return;
@@ -3105,7 +3101,7 @@ export class Manager {
             dotChanged = true;
           }
           const cwd = this.cwdOf.get(id);
-          if (dotChanged && cwd) this.changed(cwd);
+          if (dotChanged && cwd) this.changed(id, cwd);
         },
         onFinish: (n, opts) => void this.notifyDelegate(id, n, opts),
         onProgress: (n) => this.notifyDelegateProgress(id, n.text),
@@ -3314,7 +3310,7 @@ export class Manager {
       this.cwdOf.set(id, r.cwd);
       if (created) {
         this.bindRunnerAccount(id, r);
-        this.changed(r.cwd);
+        this.changed(id, r.cwd);
       }
       if (accepted) {
         await accepted;
@@ -3838,7 +3834,7 @@ export class Manager {
       },
       onRewound: () => {
         this.historyRewound(id, init.cwd);
-        this.changed(init.cwd);
+        this.changes.structure(init.cwd);
       },
       onConfigured: (info, result) => this.syncEngineConfigured(info, result),
       onContext: ({ usedTokens, windowTokens }) => {
@@ -4107,7 +4103,7 @@ export class Manager {
           previousStatus = status;
           this.emit(id, error ? { t: 'status', sessionId: id, status, error } : { t: 'status', sessionId: id, status });
           if (!running) this.activeHandoffs.get(id)?.wake?.();
-          if (wasDot) this.changed(cwd);
+          if (wasDot) this.changed(id, cwd);
         },
         onPhase: (phase, toolUseId) => {
           const other = this.runners.get(id);
@@ -4135,7 +4131,7 @@ export class Manager {
           this.emit(id, { t: 'mode', sessionId: id, permissionMode });
           // 会话列表 / 阶段会话摘要里的 config 同步刷新
           const cwdOfSession = this.cwdOf.get(id) ?? runner.cwd;
-          if (cwdOfSession) this.changed(cwdOfSession);
+          if (cwdOfSession) this.changed(id, cwdOfSession);
         },
         onTemporaryMode: (permissionMode) => {
           const other = this.runners.get(id);
@@ -4152,7 +4148,7 @@ export class Manager {
           if (wasRunning && !this.dots.isRunning(id) && this.dots.turnFinished(id, this.hasSubscribers(id))) {
             dotChanged = true;
           }
-          if (dotChanged) this.changed(cwd);
+          if (dotChanged) this.changed(id, cwd);
         },
         onPersistentTasks: (count) => {
           const other = this.runners.get(id);
@@ -4161,7 +4157,7 @@ export class Manager {
           if (count === prev) return;
           if (count > 0) this.persistentOf.set(id, count);
           else this.persistentOf.delete(id);
-          this.changed(cwd);
+          this.changed(id, cwd);
         },
         onWaiting: (waiting) => {
           const other = this.runners.get(id);
@@ -4170,7 +4166,7 @@ export class Manager {
           else this.waitingOf.delete(id);
           const dotChanged = this.dots.setWaiting?.(id, !!waiting) ?? false;
           this.emit(id, { t: 'waiting', sessionId: id, waiting });
-          if (dotChanged) this.changed(cwd);
+          if (dotChanged) this.changed(id, cwd);
         },
         onTasksEmpty: () => {
           this.maybeResetRunner(id, runner, cwd);
@@ -4240,7 +4236,7 @@ export class Manager {
           const d2 = this.dots.setBackground(id, 0, 'claude');
           const d3 = this.dots.setWaiting?.(id, false) ?? false;
           if (hadWaiting) this.emit(id, { t: 'waiting', sessionId: id, waiting: null });
-          if (d1 || d2 || d3 || hadPersistent) this.changed(cwd);
+          if (d1 || d2 || d3 || hadPersistent) this.changed(id, cwd);
           // 关闭期间到达的委派完成通知（含服务重启续跑完成的通知）：允许重新拉起进程投递
           void this.flushPending(id, { allowSpawn: true });
         },
@@ -5835,14 +5831,14 @@ export class Manager {
         try { await this.transcriptWrites.importTitle(id, cwd, sid => this.sessions.titleVisible(sid)); }
         catch { console.warn('[title] migration failed', id); }
       }
-      this.changed(cwd);
+      this.changes.structure(cwd);
     }
   }
 
   viewed(id: string, cwd: string): void {
     // 点击查看：置顶顺延 15 分钟
     this.pins?.touch(id);
-    if (this.dots.viewed(id)) this.changed(normalizeDir(cwd));
+    if (this.dots.viewed(id)) this.changed(id, normalizeDir(cwd));
   }
 
   /** 源会话是自我优化 Skill 阶段会话时，让派生会话继承隐藏标记；movePointer=true 时把阶段指针与活跃跟踪切到新会话 */
@@ -5966,8 +5962,8 @@ export class Manager {
     // 新开的分支会话自动置顶
     this.cwdOf.set(child, dir);
     this.copyNotes(from, child, dir);
-    if (this.pins?.autoPin(child, dir)) this.notifySidebar();
-    this.changed(dir);
+    if (this.pins?.autoPin(child, dir)) this.changes.scope('pins');
+    this.changes.structure(dir);
   }
 
   private finishForkIntent(child: string) {
@@ -6102,8 +6098,8 @@ export class Manager {
     await this.sendInternal(newId, cwd, text, config, { isNew: true, msgId: randomUUID() });
     this.cwdOf.set(newId, cwd);
     const autoPinned = this.pins?.autoPin(newId, cwd) ?? false;
-    if (autoPinned || unpinned) this.notifySidebar();
-    this.changed(cwd);
+    if (autoPinned || unpinned) this.changes.scope('pins');
+    this.changed(id, cwd);
     return { sessionId: newId, cwd };
   }
 
@@ -6213,7 +6209,8 @@ export class Manager {
   }
 
   /** 永久删除 / 清理幽灵会话时清掉该会话的全部内存、sidecar 与 state.json 状态记录；软删除不调用 */
-  forgetSession(id: string, opts?: { notify?: boolean; ghost?: boolean }): void {
+  forgetSession(id: string, opts?: { notify?: boolean; ghost?: boolean; cwd?: string }): void {
+    const removedDir = opts?.cwd ?? this.cwdOf.get(id) ?? this.sessions?.cachedCwd?.(id);
     // A ghost check can race a send while awaiting the filesystem. Recheck
     // before any destructive side effects (including releasing browser tabs).
     if (this.replacingRunner.has(id)) throw new HttpError(409, '会话正在更换进程，无法清理');
@@ -6268,7 +6265,10 @@ export class Manager {
     abortSessionSecretWaiters(id);
     void this.delegateRecord?.deleteSession(id);
     this.store?.clearSessionState(id);
-    if (opts?.notify !== false) this.notifySidebar();
+    if (opts?.notify !== false) {
+      this.changes.structure(removedDir);
+      this.changes.scope('pins', 'deleted');
+    }
   }
 
   // ───────────── 错误停止与自动重试 ─────────────
@@ -6445,7 +6445,7 @@ export class Manager {
       at: this.now(),
     });
     const cwdOfSession = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
-    if (cwdOfSession) this.changed(cwdOfSession);
+    if (cwdOfSession) this.changed(id, cwdOfSession);
   }
 
   // ───────────── 关闭 ─────────────
@@ -6454,6 +6454,7 @@ export class Manager {
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
+    this.changes.dispose();
     void this.coordinator.dispose();
     this.shutdownEpoch++;
     this.dual.stopDelivery();
@@ -6516,6 +6517,7 @@ export class Manager {
       ...(ev.forced !== undefined ? { forced: ev.forced } : {}),
     };
     this.emit(ev.sessionId, msg);
+    if (ev.sessionId !== '*') this.changed(ev.sessionId);
     try {
       this.onAccountSwitch?.(ev);
     } catch {
@@ -7139,7 +7141,7 @@ export class Manager {
       } finally {
         this.sessionStore.setConfig(id, originalConfig);
         this.broadcast({ t: 'session.config', sessionId: id, config: originalConfig, account: originalAccount });
-        this.notifySidebar();
+        this.changed(id);
       }
     }
     if (this.sessionAccount(id)?.id !== originalAccount) throw new Error('原账号已不可用或默认账号已改变');
@@ -7576,7 +7578,7 @@ export class Manager {
           bindWritten = true;
           checkUse();
           applyConfig();
-          this.notifySidebar();
+          this.changed(id, cwd);
           maybeRun();
           return { ok: true };
         }
@@ -7727,7 +7729,7 @@ export class Manager {
           forced,
         });
         // 账号变了：侧栏摘要里的 account / 配置要刷新（不依赖 HTTP 路由的同步 / 异步分支）
-        this.notifySidebar();
+        this.changed(id, cwd);
         // 只有显式 run:true 才对停止记录里的原消息立即重试（空闲且没给 run 只改绑定）
         if (outcome === 'idle' && !hasPrompt) maybeRun();
         return { ok: true };

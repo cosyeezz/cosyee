@@ -1223,7 +1223,7 @@ export function MainApp() {
   const collabDirRef = useRef<string | null>(null);
   collabDirRef.current = collabDir;
   const { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions } = useSessionSummaries(
+    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions } = useSessionSummaries(
     cwd, wsState.list, collabDir, wsLoaded, wsConnected, flash, stageView?.sessionId,
   );
   const taskSessions = useMemo<TaskSessionOption[]>(
@@ -1342,6 +1342,15 @@ export function MainApp() {
   }, [flash]);
 
   const startupSeq = useRef(0);
+  const workspaceTicket = useRef(0);
+  const loadWorkspaces = useCallback(() => {
+    const ticket = ++workspaceTicket.current;
+    api.workspaces().then(w => {
+      if (ticket === workspaceTicket.current) setWsState(w);
+    }).catch(() => {}).finally(() => {
+      if (ticket === workspaceTicket.current) setWsLoaded(true);
+    });
+  }, []);
   // 首屏并发启动：bootstrap / workspaces / pins / deleted / WebSocket 同时发起；
   // 若本地记着上次会话，同时预拉该会话的列表与 history，消除串行等待链
   useEffect(() => {
@@ -1372,11 +1381,12 @@ export function MainApp() {
         if (cancelled || seq !== startupSeq.current || authLostRef.current) return;
         setFatal(errText(e));
       });
+    const ticket = ++workspaceTicket.current;
     api.workspaces()
-      .then((w) => { if (!cancelled && seq === startupSeq.current) setWsState(w); }, (e) => {
-        if (!cancelled && seq === startupSeq.current && !authLostRef.current) setFatal(errText(e));
+      .then((w) => { if (!cancelled && ticket === workspaceTicket.current) setWsState(w); }, (e) => {
+        if (!cancelled && ticket === workspaceTicket.current && !authLostRef.current) setFatal(errText(e));
       })
-      .finally(() => { if (!cancelled && seq === startupSeq.current) setWsLoaded(true); });
+      .finally(() => { if (!cancelled && ticket === workspaceTicket.current) setWsLoaded(true); });
     loadPins();
     loadDeleted();
     return () => {
@@ -1404,7 +1414,7 @@ export function MainApp() {
         preloadedCwdRef.current = null;
         if (preloaded(w.path)) continue;
       }
-      void loadSessions(w.path);
+      if (!preloaded(w.path)) void loadSessions(w.path);
     }
   }, [wsPaths, loadSessions, preloaded]);
 
@@ -1419,8 +1429,8 @@ export function MainApp() {
   }, [boot]);
   useEffect(() => {
     if (!collabDir || samePath(collabDir, cwdRef.current) || wsListRef.current.some((w) => samePath(w.path, collabDir))) return;
-    void loadSessions(collabDir);
-  }, [collabDir, wsPaths, loadSessions]);
+    if (!preloaded(collabDir)) void loadSessions(collabDir);
+  }, [collabDir, wsPaths, loadSessions, preloaded]);
 
   // Skill 优化阶段会话：启动空闲后读一次，之后随阶段目录的会话变化与侧栏刷新重读（老版本服务端没有这个接口，静默）
   useEffect(() => {
@@ -1434,9 +1444,9 @@ export function MainApp() {
     if (selCwd) api.git(selCwd).then((r) => setBranch(r.branch)).catch(() => setBranch(null));
   }, [selCwd]);
 
-  /** 置顶 / 删除 / 恢复之类的操作之后：三块数据一起重读；工作空间列表也重取（会话间消息新建会话会自动加入） */
   const refreshSidebar = useCallback(() => {
-    api.workspaces().then(setWsState).catch(() => {});
+    resetRequests();
+    loadWorkspaces();
     loadSessions(cwdRef.current);
     for (const w of wsListRef.current) if (!samePath(w.path, cwdRef.current)) loadSessions(w.path);
     const cd = collabDirRef.current;
@@ -1444,21 +1454,8 @@ export function MainApp() {
     loadStageSessions();
     loadPins();
     loadDeleted();
-  }, [loadSessions, loadPins, loadDeleted, loadStageSessions]);
+  }, [resetRequests, loadWorkspaces, loadSessions, loadPins, loadDeleted, loadStageSessions]);
 
-  // sessions.changed 尾部防抖（150ms）：同一批实时更新里按 cwd 合并 loadSessions，并合并 loadPins
-  const sessionsChangedCwdsRef = useRef<Map<string, string>>(new Map());
-  const sessionsChangedPinsRef = useRef(false);
-  const sessionsChangedStageRef = useRef(false);
-  const sessionsChangedTimerRef = useRef<number | null>(null);
-  const sessionsChangedLoadersRef = useRef({ loadSessions, loadPins, loadStageSessions });
-  sessionsChangedLoadersRef.current = { loadSessions, loadPins, loadStageSessions };
-  useEffect(() => () => {
-    if (sessionsChangedTimerRef.current !== null) {
-      window.clearTimeout(sessionsChangedTimerRef.current);
-      sessionsChangedTimerRef.current = null;
-    }
-  }, []);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
 
   // 全局消息：会话列表刷新（任何工作空间的变化都可能影响置顶里的行）、侧栏整体刷新、账号切换、错误提示
@@ -1469,30 +1466,22 @@ export function MainApp() {
       return;
     }
     if (m.t === 'sessions.changed') {
-      // 侧栏显示所有工作空间的会话：列表里任何一个工作空间有变化都要重读（150ms 尾部防抖合并）
-      if (samePath(m.cwd, cwd) || wsListRef.current.some((w) => samePath(w.path, m.cwd)) || (collabDirRef.current && samePath(m.cwd, collabDirRef.current))) {
-        sessionsChangedCwdsRef.current.set(pathKey(m.cwd), m.cwd);
+      const result = receive(m);
+      if (result === 'old') return;
+      if (result === 'reset') return refreshSidebar();
+      const scopes = new Set(m.scopes);
+      for (const dir of new Map(m.dirs.map(d => [pathKey(d), d])).values()) {
+        if (samePath(dir, cwd) || wsListRef.current.some(w => samePath(w.path, dir)) || samePath(dir, collabDirRef.current)) {
+          void loadSessions(dir);
+        } else if (pins.some(p => samePath(p.cwd, dir))) scopes.add('pins');
+        if (isStageDir(dir)) scopes.add('stage');
       }
-      if (isStageDir(m.cwd)) sessionsChangedStageRef.current = true;
-      sessionsChangedPinsRef.current = true;
-      if (sessionsChangedTimerRef.current !== null) window.clearTimeout(sessionsChangedTimerRef.current);
-      sessionsChangedTimerRef.current = window.setTimeout(() => {
-        sessionsChangedTimerRef.current = null;
-        const cwds = [...sessionsChangedCwdsRef.current.values()];
-        sessionsChangedCwdsRef.current.clear();
-        const doPins = sessionsChangedPinsRef.current;
-        sessionsChangedPinsRef.current = false;
-        const doStage = sessionsChangedStageRef.current;
-        sessionsChangedStageRef.current = false;
-        const loaders = sessionsChangedLoadersRef.current;
-        for (const dir of cwds) void loaders.loadSessions(dir);
-        if (doStage) loaders.loadStageSessions();
-        if (doPins) loaders.loadPins();
-      }, 150);
-    } else if (m.t === 'sidebar.changed') {
-      refreshSidebar();
+      if (scopes.has('pins')) void loadPins();
+      if (scopes.has('stage')) loadStageSessions();
+      if (scopes.has('deleted')) loadDeleted();
+      if (scopes.has('workspaces')) loadWorkspaces();
     } else if (m.t === 'account-switch') {
-      // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的 sidebar.changed 再从服务端对齐
+      // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的完整摘要 再从服务端对齐
       if (m.state === 'done' && m.sessionId !== '*' && m.to) {
         patchSummary(m.sessionId, { account: m.to, accountMissing: false, accountSwitching: null });
       }
@@ -1511,7 +1500,7 @@ export function MainApp() {
     } else if (m.t === 'drain.state') {
       setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
-  }), [cwd, loadSessions, loadPins, loadStageSessions, refreshSidebar, flash, patchSummary]);
+  }), [cwd, pins, receive, loadSessions, loadPins, loadStageSessions, loadDeleted, loadWorkspaces, refreshSidebar, flash, patchSummary]);
 
   // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读；
   // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
@@ -2321,7 +2310,6 @@ export function MainApp() {
     const undo = optimistic(sel.id, 'title', title);
     const reload = () => { loadSessions(sel.cwd); loadPins(); };
     api.rename(sel.id, sel.cwd, title)
-      .then(reload)
       .catch((e) => { undo?.(); flash(`改名失败：${errText(e)}`); reload(); });
   }, [sel, current, flash, loadSessions, loadPins, optimistic]);
 
@@ -3162,9 +3150,8 @@ export function MainApp() {
 
   const togglePin = useCallback((s: SessionSummary) => {
     (s.pinned ? api.unpinSession(s.id) : api.pinSession(s.id, s.cwd))
-      .then(refreshSidebar)
-      .catch((e) => flash(`${s.pinned ? '取消置顶' : '置顶'}失败：${errText(e)}`));
-  }, [refreshSidebar, flash]);
+      .catch((e) => { void loadPins(); flash(`${s.pinned ? '取消置顶' : '置顶'}失败：${errText(e)}`); });
+  }, [loadPins, flash]);
 
   const selectAfterDelete = useCallback((ids: string[]) => {
     removeSessions(ids);
@@ -3177,38 +3164,36 @@ export function MainApp() {
 
   const deleteSession = useCallback((s: SessionSummary) => {
     api.deleteSession(s.id, s.cwd)
-      .then((r) => { selectAfterDelete(r.deletedIds ?? [s.id]); refreshSidebar(); })
-      .catch((e) => { flash(`删除失败：${errText(e)}`); refreshSidebar(); });
-  }, [selectAfterDelete, refreshSidebar, flash]);
+      .then((r) => selectAfterDelete(r.deletedIds ?? [s.id]))
+      .catch((e) => { flash(`删除失败：${errText(e)}`); void loadSessions(s.cwd); loadDeleted(); void loadPins(); });
+  }, [selectAfterDelete, loadSessions, loadPins, loadDeleted, flash]);
 
   const restoreSession = useCallback((id: string) => {
-    api.restoreSession(id).then(refreshSidebar).catch((e) => flash(`恢复失败：${errText(e)}`));
-  }, [refreshSidebar, flash]);
+    api.restoreSession(id).catch((e) => { loadDeleted(); flash(`恢复失败：${errText(e)}`); });
+  }, [loadDeleted, flash]);
 
   const purgeSession = useCallback((id: string) => {
-    api.purgeSession(id).then(refreshSidebar).catch((e) => { flash(`永久删除失败：${errText(e)}`); refreshSidebar(); });
-  }, [refreshSidebar, flash]);
+    api.purgeSession(id).catch((e) => { flash(`永久删除失败：${errText(e)}`); loadDeleted(); });
+  }, [loadDeleted, flash]);
 
   const deleteSessions = useCallback((dir: string, ids: string[], excludeOrigins?: string[]) => {
     api.deleteSessions(dir, ids, excludeOrigins)
       .then((r) => {
         selectAfterDelete(r.deletedIds ?? (r.skipped ? [] : ids));
         if (r.skipped > 0) flash(`已删除 ${r.deleted} 个会话，${r.skipped} 组因会话正在执行而跳过`);
-        refreshSidebar();
       })
-      .catch((e) => { flash(`删除失败：${errText(e)}`); refreshSidebar(); });
-  }, [selectAfterDelete, refreshSidebar, flash]);
+      .catch((e) => { flash(`删除失败：${errText(e)}`); void loadSessions(dir); loadDeleted(); void loadPins(); });
+  }, [selectAfterDelete, loadSessions, loadDeleted, loadPins, flash]);
 
   const restoreSessions = useCallback((ids: string[]) => {
-    api.restoreDeleted(ids).then(refreshSidebar).catch((e) => flash(`恢复失败：${errText(e)}`));
-  }, [refreshSidebar, flash]);
+    api.restoreDeleted(ids).catch((e) => { loadDeleted(); flash(`恢复失败：${errText(e)}`); });
+  }, [loadDeleted, flash]);
 
   const purgeSessions = useCallback((ids: string[]) => {
     api.purgeDeleted(ids)
       .then((r) => { if (r.failed > 0) flash(`${r.failed} 个会话永久删除失败：${r.error ?? '未知原因'}`); })
-      .catch((e) => flash(`永久删除失败：${errText(e)}`))
-      .finally(refreshSidebar);
-  }, [refreshSidebar, flash]);
+      .catch((e) => { loadDeleted(); flash(`永久删除失败：${errText(e)}`); });
+  }, [loadDeleted, flash]);
 
   // 侧栏回调稳定化：通过 ref 读取最新闭包，避免 MainApp 随 WS 流重渲染时破坏 Sidebar / SessionRow 的 memo
   const sidebarActionsRef = useRef({

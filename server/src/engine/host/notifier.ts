@@ -5,6 +5,7 @@ export interface GlobalNotifierOptions {
   /** 只需要 machine 与 watch；RuntimeRegistry / 模拟注册中心结构上满足。 */
   registry: Pick<EngineRegistry, 'machine' | 'watch'>;
   broadcast: (msg: ServerMsg) => void;
+  session?: (id: string, cwd: string) => void;
   /**
    * 只接收返回 true 的变化，缺省全收。旧广播按类别逐步移除，还没移除的类别在这里挡掉，避免同一变化发两遍。
    * engineUpdated 由宿主主动调用，不经过这里。
@@ -56,11 +57,8 @@ export function engineUpdatedFrames(type: string): ServerMsg[] {
 export function changeFrames(change: RegistryChange): ServerMsg[] {
   switch (change.kind) {
     case 'session':
-      // 旧 manager.ts:1634-1636 changed(cwd)
-      return [{ t: 'sessions.changed', cwd: change.info.cwd }];
     case 'session.removed':
-      // 旧 manager.ts:5969 forgetSession → notifySidebar
-      return [{ t: 'sidebar.changed' }];
+      return [];
     case 'engines':
       // 旧 server.ts:1900-1901 组件装上/卸载只刷新后端可用性（subagents.changed）
       return [{ t: 'subagents.changed' }];
@@ -97,7 +95,8 @@ export function createGlobalNotifier(options: GlobalNotifierOptions): GlobalNoti
       if (disposed) return;
       try {
         if (options.accept && !options.accept(change)) return;
-        emit(changeFrames(change));
+        if (change.kind === 'session') options.session?.(change.info.sessionId, change.info.cwd);
+        else emit(changeFrames(change));
       } catch (error) {
         report('registry', error);
       }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SessionSummary, Workspace } from '@cosyee/shared';
+import type { SessionsChanged, SessionSummary, Workspace } from '@cosyee/shared';
 import { api, isTransientDisconnectError } from '../core/api';
 import { samePath } from '../ui/sidebar/sidebarUtil';
 
@@ -51,6 +51,17 @@ export function updateSummary(state: Index, id: string, patch: Patch, seq: numbe
   }
   if (!fields) return state;
   return { ...state, entries: new Map(state.entries).set(id, { ...prev, summary, fields }) };
+}
+
+export function applyItems(state: Index, items: SessionSummary[], ticket: number): Index {
+  let entries: Index['entries'] | undefined;
+  for (const row of items) {
+    const prev = state.entries.get(row.id);
+    if (!prev) continue;
+    entries ??= new Map(state.entries);
+    entries.set(row.id, newer(prev, row, ticket));
+  }
+  return entries ? { ...state, entries } : state;
 }
 
 export function replaceList(state: Index, key: string, rows: SessionSummary[] | null, seq: number): Index {
@@ -127,19 +138,19 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     const opened = latest.current.lists.get('opened')?.[0];
     if (opened && opened !== stageId) commit(replaceList(latest.current, 'opened', null, ++seq.current));
   }, [stageId, commit]);
+  const removed = useRef(new Map<string, number>());
   const removeSessions = useCallback((ids: string[]) => {
     if (!ids.length) return;
-    // 删除成功后紧接着刷新全侧栏，旧请求不能在刷新前复活已删行。
-    pending.current.clear();
-    inflight.current.clear();
-    stageRequest.current = ++seq.current;
+    // 不作废无关列表的在途请求，只过滤删除之前发出的请求中的旧行。
+    if (pending.current.size) for (const id of ids) removed.current.set(id, ++seq.current);
+    if (stageId && ids.includes(stageId)) stageRequest.current = ++seq.current;
     const gone = new Set(ids);
     const entries = new Map(latest.current.entries);
     for (const id of gone) entries.delete(id);
     const lists = new Map(latest.current.lists);
     for (const [key, list] of lists) lists.set(key, list.filter(id => !gone.has(id)));
     commit({ entries, lists });
-  }, [commit]);
+  }, [commit, stageId]);
 
   const load = useCallback(async (key: string, read: () => Promise<SessionSummary[]>, dir?: string) => {
     const ticket = ++seq.current;
@@ -148,7 +159,8 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
       const rows = await read();
       if (pending.current.get(key) !== ticket) return;
       if (dir && samePath(env.current.cwd, dir)) sessionsFor.current = dir;
-      commit(replaceList(latest.current, key, rows, ticket));
+      const filtered = removed.current.size ? rows.filter(r => (removed.current.get(r.id) ?? 0) < ticket) : rows;
+      commit(replaceList(latest.current, key, filtered, ticket));
     } catch (e) {
       if (pending.current.get(key) !== ticket || isTransientDisconnectError(e, env.current.connected)) return;
       const error = e instanceof Error ? e.message : String(e);
@@ -157,6 +169,7 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     } finally {
       if (pending.current.get(key) === ticket) {
         pending.current.delete(key);
+        if (!pending.current.size) removed.current.clear();
         inflight.current.delete(key);
         if (key === 'pins') setPinsLoaded(true);
       }
@@ -171,6 +184,21 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   }, [load]);
   const loadPins = useCallback(() => load('pins', api.pins), [load]);
   const loadStageSessions = useCallback(() => { void load('stage', async () => (await api.evolveSkillOptSessions()).sessions); }, [load]);
+  const cursor = useRef<{ epoch: string; seq: number } | null>(null);
+  const resetRequests = useCallback(() => {
+    pending.current.clear();
+    inflight.current.clear();
+    removed.current.clear();
+    stageRequest.current = ++seq.current;
+  }, []);
+  const receive = useCallback((frame: SessionsChanged) => {
+    const last = cursor.current;
+    if (last?.epoch === frame.epoch && last.seq >= frame.seq) return 'old';
+    cursor.current = { epoch: frame.epoch, seq: frame.seq };
+    if (last && last.epoch !== frame.epoch) return 'reset';
+    commit(applyItems(latest.current, frame.items, ++seq.current));
+    return 'accepted';
+  }, [commit]);
   const preloaded = useCallback((dir: string) => {
     const key = directory(dir);
     if (latest.current.lists.has(key) && samePath(env.current.cwd, dir)) sessionsFor.current = dir;
@@ -212,5 +240,5 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const allSessions = useMemo(() => project(state, [...dirs, 'stage']), [state, dirs]);
   const pins = useMemo(() => project(state, ['pins']), [state]);
   return { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions };
+    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions };
 }

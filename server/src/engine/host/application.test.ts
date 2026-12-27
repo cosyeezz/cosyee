@@ -70,6 +70,25 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
+it('仅队列暂扣改变 phase，状态点不变也发布', async () => {
+  const { manager, dual, dir, dots } = fixture(false, true);
+  const { mailbox, store } = dual.local;
+  const send = vi.fn();
+  try {
+    manager['cwdOf'].set(id, dir);
+    store.enqueue(id, { messageId: 'pending', content: [], mode: 'queue', at: 1 });
+    expect(manager.coordinator.state(id)).toBe('running');
+    manager.changes.flush();
+    manager.addClient({ send });
+    const dot = dots.dot(id);
+    await mailbox.hold(id, 'compact');
+    expect(dots.dot(id)).toBe(dot);
+    expect(manager.coordinator.cachedState(id)).toBe('compacting');
+    manager.changes.flush();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'sessions.changed', dirs: [dir] }));
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
 it('hands restart messages to the runtime during an active compact, and refuses account switches', async () => {
   const { manager, dir, dual } = fixture(false, true);
   const { mailbox } = dual.local;

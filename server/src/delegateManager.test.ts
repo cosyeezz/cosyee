@@ -67,11 +67,13 @@ describe('Manager 的委派任务表', () => {
     // 主进程已 idle，后台委派开始运行 → 绿点并通知侧栏
     onChange([jobInfo('running')]);
     expect(dots.dot(SID)).toBe('running');
+    m.changes.flush();
     expect(broadcast.filter((x) => x.t === 'sessions.changed')).toHaveLength(1);
 
     // 委派全部结束且无订阅者 → 变为 unread 蓝点并通知侧栏
     onChange([jobInfo('done')]);
     expect(dots.dot(SID)).toBe('unread');
+    m.changes.flush();
     expect(broadcast.filter((x) => x.t === 'sessions.changed')).toHaveLength(2);
 
     // 查看清除蓝点；有订阅者时委派结束后变为 null
