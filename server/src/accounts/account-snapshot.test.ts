@@ -63,7 +63,7 @@ describe('AccountSnapshotIndex', () => {
     expect(index.activeId('codex')).toBe('host');
     // 没有指定当前账号时，按候选次序选出的默认账号同样要跟着变。
     families.codex!.installed = false;
-    const unset = { ...initial, active: { ...initial.active, codex: undefined } } as typeof initial;
+    const unset = { ...initial, active: { ...initial.active, codex: null } };
     const auto = new AccountSnapshotIndex(unset, { families: () => families });
     expect(auto.activeId('codex')).toBe('vm');
     families.codex!.installed = true;
