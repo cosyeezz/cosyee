@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CodexAccounts } from '../../accounts/codex.js';
 import { PiAccounts } from '../../accounts/pi.js';
-import { MAIN_ENGINES, supportsVm } from '@cosyee/shared';
+import { supportsVm } from '@cosyee/shared';
 import { vmAccountRoot } from '../../accounts/isolated.js';
 import { StateStore } from '../../workspaces.js';
 import { piPlacement } from './piPlacement.js';
@@ -66,8 +66,6 @@ function makeTempStore(prefix: string) {
 describe('在虚拟机里恢复 Codex / Pi', () => {
   it.each([false, true])('本机安装=%s：按位置发现、选默认、停机不刷新、开机恢复', async installed => {
     const { store, tmp, cleanup } = makeTempStore('cosyee-codex-placement-');
-    const previous = MAIN_ENGINES.codex.vm;
-    Object.assign(MAIN_ENGINES.codex, { vm: true });
     const key = { family: 'codex', id: 'guest001' } as const;
     const dir = path.join(vmAccountRoot('codex'), key.id);
     const local = path.join(tmp, 'host0001');
@@ -84,7 +82,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const runTest = vi.fn(async (_o: { startVm?: boolean; account: { id: string } }) => ({ ok: true, model: 'base', ms: 1 }));
     const acc = new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
       isVmAccount: id => id === key.id, vmRunning: () => running, readRateLimits, runTest });
-    onTestFinished(async () => { Object.assign(MAIN_ENGINES.codex, { vm: previous }); acc.dispose(); await cleanup(); });
+    onTestFinished(async () => { acc.dispose(); await cleanup(); });
     expect(acc.activeId()).toBe(key.id);
     expect(acc.activeLoggedIn()).toBe(true);
     expect(acc.list({ probe: false }).list.map(a => a.id)).toEqual(installed ? ['host0001', key.id] : [key.id]);
@@ -120,8 +118,6 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
 
   it.each([[false, false], [true, false], [true, true]])('真实装配、内存链路：主会话在虚拟机=%s，委派走另一位置，客体过旧=%s', async (parentVm, outdated) => {
     const { tmp, store, cleanup } = makeTempStore('cosyee-codex-wire-');
-    const previous = MAIN_ENGINES.codex.vm;
-    Object.assign(MAIN_ENGINES.codex, { vm: true });
     const guard = await syntheticVm('codex');
     const guest = await scriptedCli('codex', path.join(tmp, 'guest'));
     const host = await scriptedCli('codex', path.join(tmp, 'host'));
@@ -177,7 +173,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     runtime.registry.options.spawnFor = () => host.spawn;
     onTestFinished(async () => {
       try { await runtime.dispose(); } finally {
-        acc.dispose(); await guard.dispose(); vi.restoreAllMocks(); Object.assign(MAIN_ENGINES.codex, { vm: previous }); await cleanup();
+        acc.dispose(); await guard.dispose(); vi.restoreAllMocks(); await cleanup();
       }
     });
     const engine = await runtime.registry.get('codex');
@@ -355,8 +351,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(accounts.map((a) => a.ref.accountId)).toEqual(['abcd4001']);
   });
 
-  it('保留客体装配但生产路由不放行 codex 与 pi', () => {
-    expect(supportsVm('codex')).toBe(false);
+  it('生产路由开放 Codex，Pi 仍仅支持本机', () => {
+    expect(supportsVm('codex')).toBe(true);
     expect(supportsVm('pi')).toBe(false);
   });
 });

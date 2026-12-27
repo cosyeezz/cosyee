@@ -96,7 +96,7 @@ export function AccountMenu({ account, initialOpen = false }: AccountMenuProps) 
   const board = useMemo(() => !mounted || !lists ? [] : buildBoard({
     claude: lists.claude.list, ...display, now,
     agy: lists.agy.installed ? lists.agy.list : null,
-    codex: lists.codex.installed ? lists.codex.list : null,
+    codex: lists.codex.installed || lists.codex.list.length ? lists.codex.list : null,
     codebuddy: lists.codebuddy.installed ? lists.codebuddy.list : null,
     dsh: lists.dsh.installed ? lists.dsh.list : null,
   }), [mounted, lists, display, now]);

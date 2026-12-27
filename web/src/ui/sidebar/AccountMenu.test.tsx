@@ -465,21 +465,21 @@ describe('统一管理入口', () => {
       const box = () => manager()!.querySelector<HTMLElement>('.cz-am-install')!;
       const go = async () => { click(box().querySelector('button')!); await flush(); };
       const poll = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(1000); }); await flush(); };
-      expect(box().textContent).toBe('没有安装 Codex CLI安装');
+      expect(box().textContent).toBe('没有安装本机 Codex CLI安装');
       await go();
       expect(box().querySelector('[role="alert"]')?.textContent).toBe('远程连接时不能安装，请在运行 Cosyee 的电脑上操作。');
       status = 200;
       await go();
-      expect(box().textContent).toBe('正在安装 Codex CLI…安装中…');
+      expect(box().textContent).toBe('正在安装本机 Codex CLI…安装中…');
       expect(box().querySelector('button')!.disabled).toBe(true);
       now = codex({ job: { state: 'failed', error: '下载超时' } });
       await poll();
-      expect(box().querySelector('[role="alert"]')?.textContent).toBe('Codex CLI 安装失败：下载超时');
+      expect(box().querySelector('[role="alert"]')?.textContent).toBe('本机 Codex CLI 安装失败：下载超时');
       now = codex({ job: { state: 'running' } });
       await go();
       now = codex({ installed: true });
       await poll();
-      expect(box().textContent).toBe('Codex CLI 已安装');
+      expect(box().textContent).toBe('本机 Codex CLI 已安装');
     } finally { vi.useRealTimers(); }
   });
 

@@ -57,7 +57,7 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
 export const MAIN_ENGINES = {
   claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true },
   agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true },
-  codex:     { label: 'Codex',            family: 'codex',     vm: false, acp: false, tunable: true,  delegate: 3, usage: 2 },
+  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2 },
   pi:        { label: 'Pi',               family: 'pi',        vm: false, acp: false, tunable: false, delegate: 6, usage: 6 },
   codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: false, acp: true,  tunable: true,  delegate: 4, usage: 4 },
   dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: false, acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH' },
@@ -1752,7 +1752,7 @@ export interface CodexAccountEntry {
 }
 
 export interface CodexAccountList {
-  /** 本机装了 codex；没装时 list 为空，不能添加 */
+  /** 本机是否安装 Codex；不影响虚拟机账号的列出与添加 */
   installed: boolean;
   list: CodexAccountEntry[];
   /** list() 去重时隐藏的重复条目数（同一个真实账号添加了多次）；没有时省略或为 0 */

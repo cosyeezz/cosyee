@@ -43,7 +43,7 @@ afterEach(() => {
 
 const engines = [
   ['claude', 'claude', true], ['agy', 'agy', true], ['kiro', 'kirocli', true],
-  ['codex', 'codex', false], ['pi', 'pi', false], ['dsh', 'dsh', false], ['codebuddy', 'codebuddy', false],
+  ['codex', 'codex', true], ['pi', 'pi', false], ['dsh', 'dsh', false], ['codebuddy', 'codebuddy', false],
 ] as const;
 
 it.each(engines)('%s：能力、目录、新增位置、登录身份与拓扑一致', (kind, type, enabled) => {
@@ -154,7 +154,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     setBinding('agy', 'agdirect', DIRECT_NAMESPACE_ID);
     setBinding('agy', 'agnode', 'ns-proxy');
 
-    // 4-7. 只能本机的四类（codex / pi / dsh / codebuddy）各 4 种来源，绝不填 vm
+    // 4-7. Codex 和三类本机引擎，各 4 种来源
     for (const fam of ['codex', 'pi', 'dsh', 'codebuddy'] as const) {
       const extra = fam === 'pi' ? { provider: 'openai', authType: 'apiKey' as const } : {};
       db.write([
@@ -184,16 +184,16 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     // 默认 Claude 账号始终为 host
     expect(db.placeOf({ family: 'claude', id: 'default' })).toBe('host');
 
-    // Claude / Kiro / Agy：隔离目录 → vm；直连 → host；节点 → null；无绑定按 oldPlacement
-    for (const [family, prefix] of [['claude', 'cl'], ['claude', 'kr'], ['agy', 'ag']] as const) {
+    // Claude / Kiro / Agy / Codex：隔离目录 → vm；直连 → host；节点 → null；无绑定按 oldPlacement
+    for (const [family, prefix] of [['claude', 'cl'], ['claude', 'kr'], ['agy', 'ag'], ['codex', 'codex']] as const) {
       expect(db.placeOf({ family, id: `${prefix}iso` })).toBe('vm');
       expect(db.placeOf({ family, id: `${prefix}direct` })).toBe('host');
       expect(db.placeOf({ family, id: `${prefix}node` })).toBeNull();
       expect(db.placeOf({ family, id: `${prefix}none` })).toBe(expectUnbound);
     }
 
-    // Codex / Pi / DSH / CodeBuddy：绝不填 vm；直连 → host；节点 → null；无绑定按 oldPlacement
-    for (const fam of ['codex', 'pi', 'dsh', 'codebuddy'] as const) {
+    // Pi / DSH / CodeBuddy：绝不填 vm；直连 → host；节点 → null；无绑定按 oldPlacement
+    for (const fam of ['pi', 'dsh', 'codebuddy'] as const) {
       expect(db.placeOf({ family: fam, id: `${fam}iso` })).toBe(expectUnbound);
       expect(db.placeOf({ family: fam, id: `${fam}direct` })).toBe('host');
       expect(db.placeOf({ family: fam, id: `${fam}node` })).toBeNull();

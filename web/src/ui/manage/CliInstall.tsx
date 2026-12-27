@@ -55,7 +55,7 @@ export const CLI_OF: Record<Exclude<AccountKind, 'kiro'>, { id: ComponentId; lab
   claude: { id: 'claude', label: 'Claude CLI' },
   api: { id: 'claude', label: 'Claude CLI' },
   agy: { id: 'agy', label: 'Antigravity CLI' },
-  codex: { id: 'codex', label: 'Codex CLI' },
+  codex: { id: 'codex', label: '本机 Codex CLI' },
   codebuddy: { id: 'codebuddy', label: 'CodeBuddy Code' },
   dsh: { id: 'dsh', label: 'DeepSeek Harness' },
   pi: { id: 'pi', label: 'Pi' },

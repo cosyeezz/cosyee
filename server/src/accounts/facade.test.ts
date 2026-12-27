@@ -537,13 +537,13 @@ it('七类引擎均声明登录环境，能否启动只由登记表决定', () =
       expect(spec.args).toBeTypeOf('function');
       expect(['vm', 'host', 'none']).toContain(spec.browser);
       expect(spec.port).toBeDefined();
-      if (supportsVm(type)) expect(spec).toMatchObject({ browser: 'vm', port: null });
+      if (supportsVm(type) && kind !== 'codex') expect(spec).toMatchObject({ browser: 'vm', port: null });
     }
   }
   expect(types).toEqual(new Set(MAIN_ENGINE_IDS));
   expect(adapters.codex.vmLogin('chatgpt')).toMatchObject({ port: 1455, browser: 'host' });
-  expect(adapters.codex.vmLogin('deviceAuth')?.port).toBeNull();
-  expect(adapters.codex.vmLogin('apiKey')?.port).toBeNull();
+  expect(adapters.codex.vmLogin('deviceAuth')).toMatchObject({ browser: 'vm', port: null });
+  expect(adapters.codex.vmLogin('apiKey')).toMatchObject({ browser: 'none', port: null });
 });
 
 it('跨族同 ID 不共享委派默认和当前账号', () => {
@@ -941,12 +941,12 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
 
     const caps = facade.capabilities();
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
-    for (const hostOnlyKind of ['codex', 'pi', 'dsh', 'codebuddy'] as const) {
+    for (const hostOnlyKind of ['pi', 'dsh', 'codebuddy'] as const) {
       expect(supportsVm(hostOnlyKind)).toBe(false);
       expect(caps[hostOnlyKind].places).toEqual(['host']);
       expect(caps[hostOnlyKind].vmUnavailableReason).toBeTruthy();
     }
-    for (const dualKind of ['claude', 'api', 'kiro', 'agy'] as const) {
+    for (const dualKind of ['claude', 'api', 'kiro', 'agy', 'codex'] as const) {
       expect(caps[dualKind].places).toEqual(['host', 'vm']);
       expect(caps[dualKind].vmUnavailableReason).toBeUndefined();
     }
@@ -4485,7 +4485,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       },
       codex: {
         family: 'codex',
-        places: ['host'],
+        places: ['host', 'vm'],
         canMoveLocalDefault: true,
         supportsQuota: true,
         supportsRelogin: true,
@@ -4493,11 +4493,11 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsModels: true,
         actions: ['reset-probe', 'reset-probe-enabled'],
         loginMethods: [
-          { id: 'chatgpt', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
-          { id: 'deviceAuth', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'chatgpt', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'deviceAuth', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
           {
             id: 'apiKey',
-            places: ['host'],
+            places: ['host', 'vm'],
             needsApiKey: true,
             fields: [
               { name: 'apiKey', type: 'secret', required: true },

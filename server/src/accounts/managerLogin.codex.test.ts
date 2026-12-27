@@ -2,7 +2,7 @@ import { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import { Server } from 'node:net';
-import { MAIN_ENGINES, VM_CLI_REQUIRED_MESSAGE } from '@cosyee/shared';
+import { VM_CLI_REQUIRED_MESSAGE } from '@cosyee/shared';
 import { fault } from '../engine/contract.js';
 import { NamespaceNetworks } from '../egress/network.js';
 import { memoryLink, syntheticVm } from '../vm/testkit.js';
@@ -148,10 +148,7 @@ async function vmSetup(timeout: number, missingCli = false) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-vm-'));
   vi.stubEnv('COSYEE_HOME', tmp);
   vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', path.join(tmp, 'host'));
-  const previous = MAIN_ENGINES.codex.vm;
-  Object.assign(MAIN_ENGINES.codex, { vm: true });
   cleanup.push(async () => {
-    Object.assign(MAIN_ENGINES.codex, { vm: previous });
     if (path.dirname(tmp) === path.resolve(os.tmpdir()) && path.basename(tmp).startsWith('cosyee-codex-vm-'))
       fs.rmSync(tmp, { recursive: true, force: true });
   });
