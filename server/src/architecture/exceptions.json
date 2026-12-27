@@ -278,6 +278,14 @@
       "reason": "等块 4 交接搬迁接入"
     },
     {
+      "file": "server/src/session/coordinator/idlePrep.ts",
+      "reason": "等块 6A 接入"
+    },
+    {
+      "file": "server/src/session/forwarding.ts",
+      "reason": "等块 6A 接入"
+    },
+    {
       "file": "server/src/session/segmentAnchors.ts",
       "reason": "等块 14 接线"
     },
