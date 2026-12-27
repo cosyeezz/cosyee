@@ -1,8 +1,28 @@
 import type { AskQuestion, EngineReply } from '@cosyee/shared';
-import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
-import { sanitizeQuestions } from '../../claude/promptStore.js';
 
-export { PLAN_APPROVED_NOTE };
+export const PLAN_APPROVED_NOTE = 'The plan was approved. Permission mode is now auto: you can edit files and run commands.';
+
+/** AskUserQuestion 的 questions 输入清洗：只留字符串 / 布尔字段，丢弃畸形项 */
+export function sanitizeQuestions(raw: unknown[]): AskQuestion[] {
+  const out: AskQuestion[] = [];
+  for (const q of raw) {
+    if (!q || typeof q !== 'object') continue;
+    const o = q as Record<string, unknown>;
+    if (typeof o.question !== 'string' || !Array.isArray(o.options)) continue;
+    const options: AskQuestion['options'] = [];
+    for (const op of o.options) {
+      if (!op || typeof op !== 'object') continue;
+      const opObj = op as Record<string, unknown>;
+      if (typeof opObj.label !== 'string') continue;
+      options.push(typeof opObj.description === 'string' ? { label: opObj.label, description: opObj.description } : { label: opObj.label });
+    }
+    const item: AskQuestion = { question: o.question, options };
+    if (typeof o.header === 'string') item.header = o.header;
+    if (typeof o.multiSelect === 'boolean') item.multiSelect = o.multiSelect;
+    out.push(item);
+  }
+  return out;
+}
 
 export const QUESTION_SKIP_DEFAULT = 'The user chose not to answer these questions. Continue with your best judgment.';
 export const PLAN_REVISE_EMPTY = 'The user did not approve the plan. Revise the plan, or ask the user what to change.';

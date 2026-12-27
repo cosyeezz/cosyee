@@ -1,6 +1,5 @@
 // DeepSeek Harness 的宿主投影：账号、定位和余额都读旧服务的本地状态，不另存一份，不触发联网刷新。
-import type { AccountRef, EngineAccountInfo, QuotaWindow } from '@cosyee/shared';
-import type { DshAccounts } from '../../../accounts/dsh.js';
+import type { AccountRef, DshAccountList, DshQuota, EngineAccountInfo, QuotaWindow } from '@cosyee/shared';
 import { readDshVersion, resolveDshInfo, resolveDshNodeDetailed } from '../../../delegate/dsh.js';
 import { fault, type GuestInstall } from '../../contract.js';
 import type { Account, AdapterOptions } from '../acp/adapter.js';
@@ -8,7 +7,11 @@ import type { Cli } from '../acp/rpc.js';
 
 export interface DshHostOptions {
   machine: string;
-  accounts: Pick<DshAccounts, 'list' | 'accountFor' | 'quotaSnapshots'>;
+  accounts: {
+    list(opts: { probe: false }): DshAccountList;
+    accountFor(id: string): { dir: string } | null;
+    quotaSnapshots(): { id: string; quota: DshQuota }[];
+  };
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
   watch?(cb: () => void): () => void;
   /** 沙箱安装信息；没有来源时不传 */

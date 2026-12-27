@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
+import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import type { EngineMessage, EngineReply } from '@cosyee/shared';
 import type { DriverEvent } from '../contract.js';
 import { fixture } from './fake-adapter.js';

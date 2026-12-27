@@ -9,8 +9,6 @@ export interface Announced {
   disabledAgents: string[];
 }
 
-export const PLAN_APPROVED_NOTE = 'The plan was approved. Permission mode is now auto: you can edit files and run commands.';
-
 const SUBAGENT_MANAGED_TOOLS = new Set<string>([...NATIVE_SUBAGENT_TOOLS, ...DELEGATE_TOOL_NAMES]);
 
 function unique(list: readonly string[]): string[] {

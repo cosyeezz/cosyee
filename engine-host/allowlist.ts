@@ -29,37 +29,17 @@ export const HOST_BUNDLE_ALLOWED_ENGINE_FILES = [
   'server/src/engine/spec.ts',
   'server/src/engine/runtime/nodeBin.ts',
   'server/src/engine/runtime/startAttempt.ts',
-  'server/src/engine/tools/registry.ts',
 ] as const;
 
 /** `server/src/` 下、且位于 `server/src/engine/` 以外允许打进宿主包的文件（相对仓库根，正斜杠） */
 export const HOST_BUNDLE_ALLOWED_SERVER_FILES = [
-  'server/src/accounts/agy-prompt.ts',
   'server/src/browser/caller.ts',
   'server/src/browser/vm/guest.ts',
   'server/src/browser/vm/pipe.ts',
   'server/src/browser/vm/protocol.ts',
   'server/src/browser/vm/window.ts',
-  'server/src/capabilities/access.ts',
-  'server/src/capabilities/files.ts',
-  'server/src/capabilities/frontmatter.ts',
-  'server/src/capabilities/skills.ts',
-  'server/src/claude/notices.ts',
-  'server/src/claude/promptStore.ts',
   'server/src/codebuddy/native/codebuddy/models.ts',
-  'server/src/delegate/agents.ts',
-  'server/src/delegate/mcp.ts',
-  'server/src/delegate/schemaOverride.ts',
-  'server/src/delegate/texts.ts',
   'server/src/egress/entry/protocol.ts',
-  'server/src/evolve/userAssets.ts',
-  'server/src/hello/global.ts',
-  'server/src/paths.ts',
-  'server/src/skillAssets.ts',
-  'server/src/skillsDisk.ts',
-  'server/src/state.ts',
-  'server/src/systemPrompt/assemble.ts',
-  'server/src/toolkit/caveman.ts',
 ] as const;
 
 /** 允许的 Node 内置模块（不含 `node:` 前缀；刻意排除 `sqlite`） */

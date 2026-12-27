@@ -1,5 +1,5 @@
 // Antigravity 的宿主投影：账号和定位读旧服务的本地状态，不另存一份，不触发后台探测。额度由驱动自己读。
-import type { AgyAccounts } from '../../../accounts/agy.js';
+import type { AgyAccountList } from '@cosyee/shared';
 import { isFile } from '../../../cli/process.js';
 import { resolveAgy } from '../../../delegate/agy.js';
 import { isTesting } from '../../runtime/diagnostic.js';
@@ -9,7 +9,10 @@ import type { Cli } from '../codex/common/rpc.js';
 /** guest、placement、takeReminders、onProcReady 原样交给公共适配器；不传 placement 时不能登录 */
 export interface AgyHostOptions extends Pick<HostOptions, 'guest' | 'placement' | 'takeReminders' | 'onProcReady'> {
   machine: string;
-  accounts: Pick<AgyAccounts, 'list' | 'accountFor'>;
+  accounts: {
+    list(opts: { probe: false }): AgyAccountList;
+    accountFor(id: string): { dir: string } | null;
+  };
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
   watch?(cb: () => void): () => void;
   /** 旧委派会话的绑定，没有记录返回空 */

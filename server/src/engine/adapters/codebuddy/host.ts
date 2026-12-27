@@ -1,6 +1,5 @@
 // CodeBuddy 的宿主投影：账号、定位和额度都读旧服务的本地状态，不另存一份，不触发联网刷新。
-import type { AccountRef, EngineAccountInfo, QuotaWindow } from '@cosyee/shared';
-import type { CodeBuddyAccounts } from '../../../accounts/codebuddy.js';
+import type { AccountRef, CodeBuddyAccountList, EngineAccountInfo, QuotaWindow } from '@cosyee/shared';
 import type { CodeBuddyQuota } from './requestUsage.js';
 import { codebuddySpawnSpec, isNodeScript, resolveCodeBuddyInfo } from '../../../delegate/codebuddy.js';
 import { fault, type GuestInstall } from '../../contract.js';
@@ -9,7 +8,11 @@ import type { Cli } from '../acp/rpc.js';
 
 export interface CodeBuddyHostOptions {
   machine: string;
-  accounts: Pick<CodeBuddyAccounts, 'list' | 'accountFor' | 'noteQuota'>;
+  accounts: {
+    list(opts: { probe: false }): CodeBuddyAccountList;
+    accountFor(id: string): { dir: string; generation?: number } | null;
+    noteQuota(id: string, quota: CodeBuddyQuota, generation: number): void;
+  };
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
   watch?(cb: () => void): () => void;
   /** 沙箱安装信息；没有来源时不传 */

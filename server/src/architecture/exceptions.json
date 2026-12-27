@@ -2,12 +2,6 @@
   "R1": [
     {
       "from": "server/src/engine/adapters/agy/host.ts",
-      "to": "server/src/accounts/agy.ts",
-      "kind": "type",
-      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/host.ts",
       "to": "server/src/cli/process.ts",
       "kind": "value",
       "reason": "Agy 定位需 isFile；等 7b 收口进程工具"
@@ -67,30 +61,6 @@
       "reason": "历史分页与转录解析仍由会话层提供，等 2b"
     },
     {
-      "from": "server/src/engine/adapters/claude/session.ts",
-      "to": "server/src/claude/notices.ts",
-      "kind": "value",
-      "reason": "计划批准通知文本仍由 Claude 会话层提供，等 2b"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/session.ts",
-      "to": "server/src/claude/promptStore.ts",
-      "kind": "value",
-      "reason": "交互提问需 sanitizeQuestions，等 2b 会话层收口"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/session.ts",
-      "to": "server/src/scheduler/index.ts",
-      "kind": "type",
-      "reason": "空闲回收只用 Scheduler 的 upsertKeyed 和 unregister 类型，直引 scheduler/engine 仍越界"
-    },
-    {
-      "from": "server/src/engine/adapters/codebuddy/host.ts",
-      "to": "server/src/accounts/codebuddy.ts",
-      "kind": "type",
-      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
-    },
-    {
       "from": "server/src/engine/adapters/codebuddy/host.ts",
       "to": "server/src/delegate/codebuddy.ts",
       "kind": "value",
@@ -113,12 +83,6 @@
       "to": "server/src/paths.ts",
       "kind": "value",
       "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
-      "from": "server/src/engine/adapters/dsh/host.ts",
-      "to": "server/src/accounts/dsh.ts",
-      "kind": "type",
-      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
     },
     {
       "from": "server/src/engine/adapters/dsh/host.ts",
