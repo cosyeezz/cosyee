@@ -5,13 +5,27 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CodexAccounts } from '../../accounts/codex.js';
 import { PiAccounts } from '../../accounts/pi.js';
 import { supportsVm } from '@cosyee/shared';
+import { vmAccountRoot } from '../../accounts/isolated.js';
+import { allocateStagingDir } from '../../accounts/loginStaging.js';
+import { writeResetProbeEnabled } from '../../accounts/reset-probe.js';
 import { StateStore } from '../../workspaces.js';
 import { piPlacement } from './piPlacement.js';
+import { createLocalDualRuntime } from './assemble.js';
+import { createAppTools } from './appTools.js';
+import { RuntimeGate } from '../runtime/gate.js';
+import { createTestResources } from '../runtime/testing.js';
+import { createRouteResolver } from '../../accounts/route.js';
+import { memoryLink, syntheticVm, waitFor } from '../../vm/testkit.js';
+import { bindDriver } from '../../../../engine-host/host.js';
+import { scriptedCli } from '../adapters/codex/common/conformance.js';
+import { Bridge } from '../adapters/codex/common/resources.js';
+import { fault, type DriverStart, type EngineSession } from '../contract.js';
+import * as localCli from '../../delegate/codex.js';
 
 function makeJwt(email: string, accountId: string, planType = 'plus'): string {
   const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
   const payload = Buffer.from(JSON.stringify({
-    email,
+    email, exp: 1,
     'https://api.openai.com/auth': { chatgpt_account_id: accountId, chatgpt_plan_type: planType },
   })).toString('base64url');
   return `${header}.${payload}.sig`;
@@ -20,7 +34,7 @@ function makeJwt(email: string, accountId: string, planType = 'plus'): string {
 function writeCodexChatgptAuth(dir: string, email: string, accountId: string) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
-    tokens: { id_token: makeJwt(email, accountId), access_token: 'tok', refresh_token: 'ref', account_id: accountId },
+    tokens: { id_token: makeJwt(email, accountId), access_token: makeJwt(email, accountId), refresh_token: 'ref', account_id: accountId },
   }));
 }
 
@@ -52,6 +66,235 @@ function makeTempStore(prefix: string) {
 }
 
 describe('在虚拟机里恢复 Codex / Pi', () => {
+  it.each([false, true])('本机安装=%s：按位置发现、选默认、停机不刷新、开机恢复', async installed => {
+    const { store, tmp, cleanup } = makeTempStore('cosyee-codex-placement-');
+    const key = { family: 'codex', id: 'guest001' } as const;
+    const dir = path.join(vmAccountRoot('codex'), key.id);
+    const local = path.join(tmp, 'host0001');
+    writeCodexChatgptAuth(dir, 'same@invalid.test', 'one');
+    writeCodexChatgptAuth(local, 'same@invalid.test', 'one');
+    store.accountDb.write([
+      { op: 'add', family: key.family, place: 'host', account: { id: 'host0001', dir: local, label: 'host', createdAt: 1 } },
+      { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 2 } },
+      { op: 'active', family: key.family, id: key.id },
+    ]);
+    let running = true, skew = 0;
+    const resolveCodex = vi.fn(() => installed ? { execPath: 'host-only' } as never : null);
+    const readRateLimits = vi.fn(async (_o: { account: { id: string } }) => ({ rateLimits: { primary: { usedPercent: 35 } } }));
+    const guestReads = () => readRateLimits.mock.calls.filter(([o]) => o.account.id === key.id).length;
+    const runTest = vi.fn(async (_o: { startVm?: boolean; account: { id: string } }) => ({ ok: true, model: 'base', ms: 1 }));
+    const acc = new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
+      isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readRateLimits, runTest });
+    onTestFinished(async () => { acc.dispose(); await cleanup(); });
+    expect(acc.activeId()).toBe(key.id);
+    expect(acc.activeLoggedIn()).toBe(true);
+    expect(acc.list({ probe: false }).list.map(a => a.id)).toEqual(installed ? ['host0001', key.id] : [key.id]);
+    expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 0 });
+    resolveCodex.mockClear();
+    const signal = new AbortController().signal;
+    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
+    const old = store.accountDb.get(key)?.observation;
+    running = false;
+    // 缓存已过期，停机时仍不读。
+    skew += 2 * 3600_000;
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
+    expect(resolveCodex).not.toHaveBeenCalled();
+    acc.list(); // 列表本身要看本机装没装
+    resolveCodex.mockClear();
+    await acc.observeLocalLogin(key.id, store.accountDb.get(key)!.generation, signal);
+    expect(guestReads()).toBe(1);
+    expect(runTest).not.toHaveBeenCalled();
+    expect(store.accountDb.get(key)?.observation).toEqual(old);
+    acc.setResetProbe(key.id, true);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(runTest).not.toHaveBeenCalled();
+    expect(guestReads()).toBe(1);
+    acc.setResetProbe(key.id, false);
+    expect((await acc.testAccount(key.id)).ok).toBe(true);
+    expect(guestReads()).toBe(2); // 用户主动测试成功后顺带刷新一次额度
+    // 界面“测试连接”对订阅账号走手动探测，停机时也由用户这一下申请启动。
+    expect(acc.runResetProbe(key.id).state).toBe('sending');
+    await waitFor(() => runTest.mock.calls.length === 2);
+    for (const [o] of runTest.mock.calls) expect(o).toMatchObject({ startVm: true });
+    acc.setResetProbe(key.id, false);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(guestReads()).toBe(2);
+    expect(resolveCodex).not.toHaveBeenCalled();
+    // 开机后列表照常触发过期账号的后台采集，本机没装命令行也一样。
+    running = true;
+    skew += 2 * 3600_000;
+    acc.list();
+    await waitFor(() => guestReads() === 3);
+    await acc.switchTo('host0001');
+    expect(acc.activeId()).toBe(installed ? 'host0001' : key.id);
+    await acc.remove('host0001');
+    expect(acc.activeId()).toBe(key.id);
+  });
+
+  it('本机没装：重启后显示已存额度、清理残留登录目录、恢复自动探测；读取中途停机不留记录', async () => {
+    const { store, tmp, cleanup } = makeTempStore('cosyee-codex-restart-');
+    const key = { family: 'codex', id: 'guest001' } as const;
+    const dir = path.join(vmAccountRoot('codex'), key.id);
+    writeCodexChatgptAuth(dir, 'same@invalid.test', 'one');
+    store.accountDb.write([
+      { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 1 } },
+      { op: 'active', family: key.family, id: key.id },
+    ]);
+    let running = true, skew = 0;
+    const timers: (() => void)[] = [];
+    const resolveCodex = vi.fn(() => null);
+    const readRateLimits = vi.fn(async (): Promise<unknown> => ({ rateLimits: { primary: { usedPercent: 35 } } }));
+    const runTest = vi.fn(async (_o: { startVm?: boolean }) => ({ ok: true, model: 'base', ms: 1 }));
+    const create = () => new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
+      isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readRateLimits, runTest,
+      setTimer: fn => timers.push(fn), clearTimer: () => {} });
+    let acc = create();
+    onTestFinished(async () => { acc.dispose(); await cleanup(); });
+    const signal = new AbortController().signal;
+    expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
+    const old = store.accountDb.get(key)?.observation;
+
+    // 客体没给结果，或读到一半停机，都不算一次采集。
+    skew += 3600_000;
+    readRateLimits.mockResolvedValueOnce(null);
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
+    readRateLimits.mockImplementationOnce(async () => { running = false; throw Error('已停止'); });
+    expect(await acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal)).toBe(false);
+    expect(store.accountDb.get(key)?.observation).toEqual(old);
+    acc.dispose();
+
+    running = true;
+    writeResetProbeEnabled(dir, true);
+    const left = allocateStagingDir({ root: vmAccountRoot('codex'), family: 'codex', db: store.accountDb });
+    acc = create();
+    expect(acc.list({ probe: false }).list[0].quota).toEqual(old?.quota.value);
+    resolveCodex.mockClear();
+    readRateLimits.mockClear();
+    acc.init();
+    expect(fs.existsSync(left.dir)).toBe(false);
+    expect(fs.existsSync(dir)).toBe(true);
+    await waitFor(() => timers.length === 1);
+    expect(runTest).toHaveBeenCalledOnce();
+    expect(runTest.mock.calls[0][0]).not.toHaveProperty('startVm');
+    const reads = readRateLimits.mock.calls.length;
+    timers[0](); // 一分钟后的复核
+    await waitFor(() => timers.length === 2);
+    expect(readRateLimits).toHaveBeenCalledTimes(reads + 1);
+    expect(resolveCodex).not.toHaveBeenCalled();
+  });
+
+  it.each([[false, false], [true, false], [true, true]])('真实装配、内存链路：主会话在虚拟机=%s，委派走另一位置，客体过旧=%s', async (parentVm, outdated) => {
+    const { tmp, store, cleanup } = makeTempStore('cosyee-codex-wire-');
+    const guard = await syntheticVm('codex');
+    const guest = await scriptedCli('codex', path.join(tmp, 'guest'));
+    const host = await scriptedCli('codex', path.join(tmp, 'host'));
+    const dir = path.join(vmAccountRoot('codex'), 'guest001');
+    writeCodexChatgptAuth(dir, 'guest@invalid.test', 'one');
+    writeCodexChatgptAuth(host.home, 'local@invalid.test', 'two');
+    const vm = (id: string) => id === 'guest001';
+    const key = (guest: boolean) => ({ machine: 'local', type: 'codex', accountId: guest ? 'guest001' : 'local001' });
+    store.accountDb.write([
+      { op: 'add', family: 'codex', place: 'host', account: { id: 'local001', dir: host.home, label: 'local', createdAt: 1 } },
+      { op: 'add', family: 'codex', place: 'vm', account: { id: 'guest001', dir, label: 'guest', createdAt: 2 } },
+    ]);
+    const info = { execPath: 'fake-host', rawPath: 'fake-host', installKind: 'npm' } as const;
+    vi.spyOn(localCli, 'resolveCodexInfo').mockReturnValue(info);
+    vi.spyOn(localCli, 'readCodexVersion').mockResolvedValue('0.177.1');
+    vi.spyOn(Bridge.prototype, 'listen').mockResolvedValue();
+    let running = true, blocked = false;
+    const starts: DriverStart[] = [];
+    const unexpected = (): never => { throw Error('禁止真实请求'); };
+    const bindings = { namespaceOf: (r: { accountId: string }) => vm(r.accountId) ? 'direct' : null,
+      info: () => ({ mode: 'direct', placement: 'vm', state: blocked ? 'fault' : 'ok' } as const), onChange: () => () => {} };
+    const acc = new CodexAccounts({ store, resolveCodex: () => info, baseHome: () => path.join(tmp, 'default'), isVmAccount: vm,
+      vmRunning: () => running, readRateLimits: o => runtime.codexRateLimits(o.account.id) });
+    const spawn = vi.fn(guest.spawn);
+    const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: acc,
+      createAppTools: o => ({ ...createAppTools(o), resources: createTestResources({ skills: [], mcp: [] }) }),
+      codexGuest: { kind: 'npm', package: '@openai/codex', bin: 'codex', version: '0.177.1' },
+      installed: () => ({ available: true }),
+      routing: { machine: 'local', gate: new RuntimeGate(), bindings,
+        route: createRouteResolver({ placeOf: r => vm(r.accountId) ? 'vm' : 'host', bindings }),
+        sandbox: { paths: { toGuest: () => '/project', toHost: () => tmp },
+          vmUse: { async acquire(_, o) {
+            if (!running && !o.start) throw fault('vm_not_running', '已停止');
+            running = true;
+            return { release() {} };
+          } }, network: { async ensure() { if (blocked) throw fault('ENGINE_UNAVAILABLE', '出口断开'); return { netns: 'test' }; } },
+          host: { async open(o) {
+            expect(o.site.mounts).toEqual([{ host: dir, guest: '/home/engine/.codex-accounts/guest001', mode: 'rw' }]);
+            const { a, b } = memoryLink();
+            const driver = await guest.adapter.createDriver({ machine: 'local', platform: 'linux', workDir: '/work',
+              host: { api: unexpected, call: async () => null as never, callTool: unexpected }, log() {}, spawn,
+              cli: { command: 'guest-cli', version: outdated ? '0.100.0' : '0.177.1' }, fetch: unexpected });
+            const start = driver.start.bind(driver);
+            driver.start = (spec, emit) => { starts.push(spec); return start(spec, emit); };
+            const dispose = await bindDriver(b, driver);
+            b.handle('driver.init', async () => {});
+            b.handle('driver.dispose', dispose);
+            return { link: a, mount: async () => {}, close: async () => a.close() };
+          } },
+        },
+      },
+    });
+    runtime.registry.options.spawnFor = () => host.spawn;
+    onTestFinished(async () => {
+      try { await runtime.dispose(); } finally {
+        acc.dispose(); await guard.dispose(); vi.restoreAllMocks(); await cleanup();
+      }
+    });
+    const engine = await runtime.registry.get('codex');
+    const account = key(true);
+    if (outdated) {
+      await expect(engine.models({ account })).rejects.toThrow('版本过低');
+      expect(runtime.codexProtocolIncompatible()).toBeNull();
+      expect(host.wire).toHaveLength(0);
+      expect(guard.hostIO).toEqual([]);
+      return;
+    }
+    const models = await engine.models({ account });
+    expect(models.map(m => m.id)).toContain('base');
+    const quota = await engine.quota(account);
+    expect(quota).toBeTruthy();
+    expect(await acc.refreshSnapshot(account.accountId, 1, new AbortController().signal)).toBe(true);
+    expect(guest.wire.some(r => r.method === 'account/rateLimits/read')).toBe(true);
+    running = false;
+    expect(await engine.models({ account, fresh: true })).toEqual(models);
+    expect(await engine.quota(account, { fresh: true })).toEqual(quota);
+    expect(await runtime.codexRateLimits(account.accountId)).toBeNull();
+    expect(running).toBe(false);
+    expect(host.wire).toHaveLength(0);
+    const send = (s: EngineSession, messageId: string) => s.send({ messageId, content: [{ type: 'text', text: 'test' }] });
+    const parent = await engine.open({ account: key(parentVm), cwd: tmp, model: 'base' });
+    await send(parent, 'first');
+    const child = await engine.open({ account: key(!parentVm), cwd: tmp, model: 'base', kind: 'delegate', parent: { sessionId: parent.sessionId } });
+    await send(child, 'child');
+    await waitFor(() => guest.requests.length === 1 && host.requests.length === 1);
+    const session = parentVm ? parent : child;
+    expect(starts[0].cwd).toBe('/project');
+    expect(starts[0].account.home).toBe('/home/engine/.codex-accounts/guest001');
+    for (const [command, , opts] of spawn.mock.calls) {
+      expect(command).toBe('guest-cli');
+      expect(opts?.env?.CODEX_HOME).toBe(starts[0].account.home);
+      for (const k of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY']) expect(opts?.env?.[k]).toBeUndefined();
+    }
+    await session.close({ drain: true });
+    guest.scripts.push([{ kind: 'gate', id: 'hold' }]);
+    await send(session, 'resume');
+    await waitFor(() => guest.requests.length === 2);
+    expect(guest.wire.some(r => r.method === 'thread/resume')).toBe(true);
+    expect(await session.interrupt()).toBe(true);
+    await session.close({ drain: true });
+    await send(session, 'after-idle');
+    await waitFor(() => guest.requests.length === 3);
+    await session.close({ drain: true });
+    expect(starts).toHaveLength(3);
+    blocked = true;
+    await expect(engine.models({ account, fresh: true })).rejects.toThrow();
+    expect(host.requests).toHaveLength(1);
+    expect(guard.hostIO).toEqual([]);
+  });
+
   it('虚拟机 Codex 订阅账号在本机未装 CLI 时可自动采集额度与手动测试，API Key 额度保持 null', async () => {
     const { tmp, store, cleanup } = makeTempStore('cosyee-vm-codex-');
     const root = path.join(tmp, 'codex-accounts');
@@ -175,8 +418,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(accounts.map((a) => a.ref.accountId)).toEqual(['abcd4001']);
   });
 
-  it('保留客体装配但生产路由不放行 codex 与 pi', () => {
-    expect(supportsVm('codex')).toBe(false);
+  it('生产路由开放 Codex，Pi 仍仅支持本机', () => {
+    expect(supportsVm('codex')).toBe(true);
     expect(supportsVm('pi')).toBe(false);
   });
 });

@@ -40,9 +40,11 @@ export function CliInstall({ id, label }: { id: ComponentId; label: string }) {
       setErr(e instanceof ApiError && e.status === 403 ? '远程连接时不能安装，请在运行 Cosyee 的电脑上操作。' : `${label} 安装失败，请稍后重试。`);
     }
   };
+  // 中文开头的名称前不加空格
+  const name = /^[A-Za-z]/.test(label) ? ` ${label}` : label;
   return (
     <div className="cz-am-install">
-      <span role="status">{state === 'done' ? `${label} 已安装` : busy ? `正在安装 ${label}…` : `没有安装 ${label}`}</span>
+      <span role="status">{state === 'done' ? `${label} 已安装` : busy ? `正在安装${name}…` : `没有安装${name}`}</span>
       {state !== 'done' && (
         <Button size="sm" disabled={busy} onClick={() => void install()}>{busy ? '安装中…' : state === 'failed' ? '重试' : '安装'}</Button>
       )}
@@ -55,7 +57,7 @@ export const CLI_OF: Record<Exclude<AccountKind, 'kiro'>, { id: ComponentId; lab
   claude: { id: 'claude', label: 'Claude CLI' },
   api: { id: 'claude', label: 'Claude CLI' },
   agy: { id: 'agy', label: 'Antigravity CLI' },
-  codex: { id: 'codex', label: 'Codex CLI' },
+  codex: { id: 'codex', label: '本机 Codex CLI' },
   codebuddy: { id: 'codebuddy', label: 'CodeBuddy Code' },
   dsh: { id: 'dsh', label: 'DeepSeek Harness' },
   pi: { id: 'pi', label: 'Pi' },

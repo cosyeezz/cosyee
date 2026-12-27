@@ -878,7 +878,15 @@ export class LoginFlowManager {
         }
       }
 
-      // 3. 准备账号目录：新账号/换位置分配带暂存标记的最终目录，不写账号表；同处重登沿用原目录
+      // 重登可单独挂载暂存目录，正式目录只在提交时换入凭据。
+      const execution = flow.route.place === 'vm' ? flow.adapter.vmLogin(flow.input.method) : null;
+      if ((flow.mode !== 'relogin' || execution?.stageRelogin) && !flow.stagedDir) {
+        const root = flow.adapter.rootDir(flow.route.place);
+        const allocated = allocateStagingDir({ root, family: flow.adapter.family, db: this.deps.db, mark: true, flowId: flow.flowId });
+        flow.stagedDir = allocated.dir;
+        flow.stagedRoot = root;
+        flow.stagedAccountId = allocated.id;
+      }
       let dir: string;
       let accountId: string;
       if (flow.mode === 'relogin') {
@@ -889,29 +897,16 @@ export class LoginFlowManager {
         dir = flow.existingDir;
         accountId = flow.targetAccountId;
       } else {
-        if (!flow.stagedDir || !flow.stagedAccountId) {
-          const root = flow.adapter.rootDir(flow.route.place);
-          const allocated = allocateStagingDir({
-            root,
-            family: flow.adapter.family,
-            db: this.deps.db,
-            mark: true,
-            flowId: flow.flowId,
-          });
-          flow.stagedDir = allocated.dir;
-          flow.stagedRoot = root;
-          flow.stagedAccountId = allocated.id;
-        }
-        dir = flow.stagedDir;
-        accountId = flow.stagedAccountId;
+        dir = flow.stagedDir!;
+        accountId = flow.stagedAccountId!;
       }
 
       const row = flow.mode === 'relogin' ? this.deps.db.get({ family: flow.adapter.family, id: accountId }) : null;
       if (flow.mode === 'relogin' && !row) throw fault('ACCOUNT_NOT_FOUND', '重登账号不存在');
-      const execution = flow.route.place === 'vm' ? flow.adapter.vmLogin(flow.input.method) : null;
+      const loginDir = flow.stagedDir ?? dir;
       releaseTarget = this.deps.loginTargets.register({
         execution,
-        machine: this.deps.machineId, type: ACCOUNT_KIND_ENGINE[flow.kind], accountId, dir,
+        machine: this.deps.machineId, type: ACCOUNT_KIND_ENGINE[flow.kind], accountId, dir: loginDir,
         generation: row?.generation ?? 1, flowId: flow.flowId, attempt: token, route: flow.route, signal: abort.signal,
       });
 
@@ -930,6 +925,7 @@ export class LoginFlowManager {
         mode: flow.mode,
         originAccountId: flow.mode === 'relocate' ? flow.targetAccountId ?? undefined : undefined,
         dir,
+        ...(execution && { vmLogin: { dir: loginDir, browser: execution.browser } }),
         accountId,
         label: flow.input.label,
         method: flow.input.method,
@@ -1239,7 +1235,8 @@ export class LoginFlowManager {
           warnings.push(flow.pendingWarning);
           flow.pendingWarning = null;
         }
-        if (flow.stagedDir) {
+        if (flow.stagedDir && flow.mode === 'relogin') await this.discardStaged(flow);
+        else if (flow.stagedDir) {
           const stagedDir = flow.stagedDir;
           flow.stagedDir = null;
           flow.stagedRoot = null;

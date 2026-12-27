@@ -46,6 +46,44 @@ describe('AccountSnapshotIndex', () => {
     expect(new AccountSnapshotIndex(changed).snapshot().removed).toEqual(expect.arrayContaining(expected));
   });
 
+  it('Codex 两处同身份各占一行；本机没装命令行时默认落到虚拟机账号，装好后换回', () => {
+    const records = ['host', 'vm'].map((place, i) => account('codex', place, i + 1, { place: place as 'host' | 'vm', identityHash: 'same' }));
+    records.push(account('codex', 'again', 3, { place: 'vm', identityHash: 'same' }));
+    const families = { codex: { installed: false, duplicates: 0 } } as Partial<AccountFamilyStates>;
+    const initial = state(records);
+    initial.active.codex = 'host';
+    const index = new AccountSnapshotIndex(initial, { families: () => families });
+    expect(index.snapshot().rows.map(a => a.id).sort()).toEqual(['host', 'vm']);
+    expect(index.snapshot().families.codex.duplicates).toBe(1);
+    expect(index.activeId('codex')).toBe('vm');
+    expect(index.accountUsage({ family: 'codex', id: 'host' })).toMatchObject({ isDefault: false, delegateDefault: [] });
+    families.codex!.installed = true;
+    const next = { ...initial, revision: 2 };
+    index.apply(event(next, { keys: [], projectionFamilies: ['codex'] }), next);
+    expect(index.activeId('codex')).toBe('host');
+    // 没有指定当前账号时，按候选次序选出的默认账号同样要跟着变。
+    families.codex!.installed = false;
+    const unset = { ...initial, active: { ...initial.active, codex: null } };
+    const auto = new AccountSnapshotIndex(unset, { families: () => families });
+    expect(auto.activeId('codex')).toBe('vm');
+    families.codex!.installed = true;
+    const later = { ...unset, revision: 2 };
+    auto.apply(event(later, { keys: [], projectionFamilies: ['codex'] }), later);
+    expect(auto.activeId('codex')).toBe('host');
+    // 虚拟机账号还没读到登录状态时照样可以做默认；明确未登录的不行。
+    families.codex!.installed = false;
+    const pick = (observation: AccountRecord['observation']) => {
+      const rows = records.slice(0, 2).map(a => a.place === 'vm' ? { ...a, observation } : a);
+      return new AccountSnapshotIndex({ ...state(rows), active: unset.active }, { families: () => families }).activeId('codex');
+    };
+    expect(pick(undefined)).toBe('vm');
+    expect(pick(mergeObservation('codex', undefined, { at: 10 }))).toBe('vm');
+    expect(pick(mergeObservation('codex', undefined, { at: 10, login: { status: 'loggedOut' } }))).not.toBe('vm');
+    // 没有虚拟机账号时，没装也维持原有选择。
+    families.codex!.installed = false;
+    expect(new AccountSnapshotIndex(state(records.slice(0, 1)), { families: () => families }).activeId('codex')).toBe('host');
+  });
+
   it('同一快照七类账号：两处同列，留空不做默认、换号或子代理候选', () => {
     const families = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh'] as const;
     const records = families.flatMap(family => [

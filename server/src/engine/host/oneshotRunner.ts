@@ -687,6 +687,8 @@ export interface AccountTestDeps {
 }
 
 export interface RunAccountTestOptions {
+  /** 只有用户主动测试可申请启动。 */
+  startVm?: boolean;
   type: DelegateBackendId;
   id: string;
   model?: string | null;
@@ -762,7 +764,7 @@ export async function runAccountTest(
     try {
       vmLease = await deps.vmUse.acquire(
         { kind: 'account-test', id: `account-test:${opts.type}:${opts.id}:${randomUUID()}` },
-        { start: false, signal: opts.signal },
+        { start: opts.startVm === true, signal: opts.signal },
       );
     } catch (e) {
       if (opts.signal?.aborted) {

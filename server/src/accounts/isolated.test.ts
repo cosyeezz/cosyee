@@ -14,7 +14,7 @@ import { fault } from '../engine/contract.js';
 import { StateStore } from '../workspaces.js';
 import { AccountService } from './account-service.js';
 import { Accounts, type VmLogin } from './index.js';
-import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
+import { isIsolatedDir, isolatedAccountsRoot, vmAccountRoot } from './isolated.js';
 import { discardStagingDirSync } from './loginStaging.js';
 
 function snapshotTree(root: string): Map<string, Buffer | string> {
@@ -705,6 +705,46 @@ describe('独立账号目录（isolated）', () => {
       expect(balanceSpy).not.toHaveBeenCalled();
       const row = store.accountDb.get({ family: 'claude', id: isoId });
       expect(row?.observation?.quota.status).not.toBe('failed');
+    });
+
+    it.each([
+      [true, 3, { login: { status: 'loggedIn' } }], [false, 2, { login: { status: 'loggedIn' } }],
+      [true, 3, { login: { status: 'loggedOut' } }], [false, 2, { login: { status: 'loggedOut' } }],
+      [true, 3, { login: { status: 'loggedIn' }, authMode: 'apiKey' }],
+    ] as const)('停机读不到登录不算失败：虚拟机账号=%s 时，后台采集 12 分钟内跑 %i 次（%j）', async (guest, times, sample) => {
+      const store = new StateStore(path.join(tmp, 'cosyee', 'state.json'));
+      cleanup.push(() => store.closeAccounts());
+      await store.load();
+      vi.useFakeTimers();
+      cleanup.push(() => { vi.useRealTimers(); });
+      const db = store.accountDb;
+      const key = { family: 'codex', id: 'guest001' } as const;
+      const dir = guest ? path.join(vmAccountRoot('codex'), key.id) : path.join(tmp, key.id);
+      db.write([{ op: 'add', family: 'codex', place: guest ? 'vm' : 'host', account: { id: key.id, dir, label: 'cx', createdAt: 1 } }]);
+      db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: { at: Date.now(), ...sample } }]);
+      const other = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
+      // 停机时适配器不读登录、不写观测。
+      const codex = { ...other, supportsSnapshotRefresh: () => true, refreshSnapshot: vi.fn(async () => false), observeLocalLogin: vi.fn(async (_id: string) => {}) };
+      const state = { installed: false, duplicates: 0 };
+      const scheduler = new Scheduler();
+      const svc = new AccountService({
+        db, scheduler, broadcast: () => {}, running: () => 0, occupied: () => false,
+        families: () => ({ claude: state, agy: state, codex: state, dsh: state, pi: state,
+          codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } }),
+        sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, codex, agy: other, codebuddy: other, dsh: other, pi: other },
+        usage: async () => null, balance: async () => null, record: () => {}, cleanupKiro: async () => 'clean',
+      });
+      cleanup.push(async () => { svc.stop(); await scheduler.shutdown(); });
+      await vi.advanceTimersByTimeAsync(10); // 启动时的首次身份核对不计入
+      codex.observeLocalLogin.mockClear();
+      svc.start();
+      scheduler.start();
+      await vi.advanceTimersByTimeAsync(12 * 60_000);
+      expect(codex.observeLocalLogin.mock.calls.filter(([id]) => id === key.id)).toHaveLength(times);
+      expect(codex.refreshSnapshot).not.toHaveBeenCalled();
+      const manual = svc.refresh(key);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await manual).toBe(false);
     });
 
     it('AccountService.onClaudeAccountsChanged 只在增删/登录态/启停变化时触发，额度采样与改名不触发', async () => {

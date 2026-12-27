@@ -10,7 +10,7 @@ import { createCodexDriver, type CodexOptions } from './driver.js';
 export function createCodexAdapter(options: HostOptions & CodexOptions) {
   const codex = createAdapter('codex', options, async ctx => createCodexDriver(ctx, options), codexAccountsRoot, migrateSession);
   codex.compactedAfter = async ({ native, accountId, since }) => {
-    const root = path.join((await codex.site(accountId, 'host')).home, 'sessions');
+    const root = path.join(await codex.directory(accountId), 'sessions');
     const files = await readdir(root, { recursive: true }).catch(() => []);
     const file = files.find(name => name.endsWith(`${native.id}.jsonl`));
     if (!native.id || !file) throw fault('SESSION_NOT_FOUND', '未找到 Codex 会话记录');

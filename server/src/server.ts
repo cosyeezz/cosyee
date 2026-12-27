@@ -40,7 +40,7 @@ import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
 import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTestModel, TEST_PROMPT, TEST_TIMEOUT_MS } from './accounts/reset-probe.js';
-import { type LoginProfileType } from './egress/loginProfile.js';
+import { loginProfileType, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { filterRunnableAccounts } from './accounts/subagent-accounts.js';
 import { resolveLocalKiroEndpoint } from './engine/host/kiro.js';
@@ -1962,7 +1962,16 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codex'),
     isVmAccount: isVmAccount('codex'),
+    vmRunning: () => owned?.vmLifecycle.status().state === 'running',
     loginBlocked: loginBlocked('codex'),
+    vmLogin: {
+      start: (id, signal) => dual.local.vmLogin.start('codex', id, signal),
+      page: login => {
+        const type = 'codex';
+        if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
+        return vmLoginPage(type)(login);
+      },
+    },
     running: (id) => running({ family: 'codex', id }),
     ...externalOccupancy('codex'),
     stopAccount: (id, force) => dualStop('codex', id, force),
@@ -1972,7 +1981,7 @@ async function assembleServer(
     readAccount: (o) => dual.local.codexAccount(o.account.id, o.signal),
     readRateLimits: (o) => dual.local.codexRateLimits(o.account.id, o.signal),
     runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'codex', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      type: 'codex', id: o.account.id, startVm: o.startVm, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
       pickModel: list => {
         const def = list.find(m => m.isDefault)?.id;
         return pickCodexTestModel({

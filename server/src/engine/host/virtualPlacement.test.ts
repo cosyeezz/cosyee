@@ -101,6 +101,7 @@ function bindings(bound: Record<string, string>, places?: Record<string, 'host' 
   const route = createRouteResolver({
     placeOf: ref => places ? (places[ref.type] ?? null) : (isMainEngineId(ref.type) && !supportsVm(ref.type) ? 'host' : 'vm'),
     bindings: topology.bindings,
+    nodeIdOfNamespace: id => id === 'ns1' ? 'node1' : null,
   });
   const { routing } = virtualPlacement(vm, topology, {} as AccountGate, { codex: '1.2.3', pi: '4.5.6' }, topology.lifecycle as VmLifecycle, route);
   return (type: string) => {
@@ -111,28 +112,29 @@ function bindings(bound: Record<string, string>, places?: Record<string, 'host' 
 const blocked = ['', { mode: 'proxy', state: 'blocked', reason: '请先为账号选择网络', need: 'network' }];
 const hostOk = [null, { mode: 'direct', placement: 'host', label: '直连', state: 'ok' }];
 
-it('虚拟机账号没配置网络时阻断，四类本机引擎始终走本机直连', () => {
+it('虚拟机账号没配置网络时阻断，三类本机引擎始终走本机直连', () => {
   const at = bindings({});
-  for (const type of ['claude', 'agy', 'kirocli']) expect(at(type)).toEqual(blocked);
+  for (const type of ['claude', 'agy', 'kirocli', 'codex']) expect(at(type)).toEqual(blocked);
   expect(at('unknown')[1]).toMatchObject({ state: 'blocked', reason: '未登记的引擎类型' });
-  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) expect(at(type)).toEqual(hostOk);
+  for (const type of ['pi', 'codebuddy', 'dsh']) expect(at(type)).toEqual(hostOk);
 });
 
-it('四类本机引擎（codex/pi/codebuddy/dsh）在本机运行，其余类型的直连仍在虚拟机', () => {
+it('三类本机引擎（pi/codebuddy/dsh）在本机运行，其余类型的直连仍在虚拟机', () => {
   const at = bindings(Object.fromEntries(['claude', 'agy', 'kirocli', 'codex', 'pi', 'codebuddy', 'dsh', 'unknown'].map(t => [t, DIRECT_NAMESPACE_ID])));
-  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) {
+  for (const type of ['pi', 'codebuddy', 'dsh']) {
     // 虚拟机直连的故障状态不影响在本机运行的账号。
     expect(at(type)).toEqual(hostOk);
   }
   expect(at('unknown')[1]).toMatchObject({ state: 'blocked', reason: '未登记的引擎类型' });
-  for (const type of ['claude', 'agy', 'kirocli']) {
+  for (const type of ['claude', 'agy', 'kirocli', 'codex']) {
     expect(at(type)).toEqual([DIRECT_NAMESPACE_ID, { mode: 'direct', placement: 'vm', state: 'fault' }]);
   }
 });
 
-it('配置文件被手工改成 vm 时，四类本机引擎按 RouteResolver 拒绝', () => {
+it('配置文件被手工改成 vm 时，三类本机引擎按 RouteResolver 拒绝', () => {
   const at = bindings({ codex: 'ns1', pi: 'ns1', codebuddy: 'ns1', dsh: 'ns1' }, { codex: 'vm', pi: 'vm', codebuddy: 'vm', dsh: 'vm' });
-  for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) {
+  expect(at('codex')[0]).toBe('ns1');
+  for (const type of ['pi', 'codebuddy', 'dsh']) {
     expect(at(type)[0]).toBe('');
     expect(at(type)[1]).toMatchObject({ mode: 'proxy', state: 'blocked' });
   }

@@ -352,11 +352,13 @@ export class AccountService implements AccountSnapshots {
       const o = row.observation;
       const wallet = family === 'dsh';
       const observed = (o?.login.checkedAt ?? -1) > (before.observation?.login.checkedAt ?? -1);
+      // 虚拟机停机时不读登录，与下面取不到额度一样不算失败，否则开机后还要等完退避才更新。
+      const offline = () => !manual && ownsVmDirectory(kindOfRecord(row), row.dir);
       if (o?.login.status !== 'loggedIn' || family === 'pi' || (row.api && row.api.kind !== 'kiro')
-          || (o.authMode === 'apiKey' && (!wallet || o.origin))) return observed;
+          || (o.authMode === 'apiKey' && (!wallet || o.origin))) return observed || offline();
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。
       // DSH 仅首次播种登录；钱包请求自身核对凭据和身份哈希。
-      if (!observed && !wallet && (family !== 'claude' || seed)) return false;
+      if (!observed && !wallet && (family !== 'claude' || seed)) return offline();
       const { sample, at: fullAt } = fullSample(o);
       if (!immediate && !manual && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
         return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
@@ -375,7 +377,7 @@ export class AccountService implements AccountSnapshots {
       if (!current()) return false;
       if (!await source.refreshSnapshot(id, generation, signal, manual)) {
         // 与上面的 Claude 一致：没配置网络或虚拟机没运行时取不到，不算失败
-        return !manual && ownsVmDirectory(kindOfRecord(row), row.dir);
+        return offline();
       }
       const saved = current()?.observation;
       return !!saved && (observed || saved.login.checkedAt !== o.login.checkedAt || saved.quota.checkedAt !== o.quota.checkedAt

@@ -45,6 +45,8 @@ export interface AdapterLoginContext {
   originAccountId?: string;
   /** 新账号或换位置时，门面已分配好带暂存标记的最终目录 */
   dir: string;
+  /** 门面登记的客体写入目录；暂存重登时 dir 仍是原账号目录。 */
+  vmLogin?: { dir: string; browser: VmLoginExecution['browser'] };
   /** 新账号时门面分配的账号 ID；重登时为原账号 ID */
   accountId: string;
   label?: string;
@@ -117,6 +119,7 @@ export interface LoginSiteServices {
 }
 
 export interface VmLoginExecution {
+  readonly stageRelogin?: boolean;
   readonly browser: 'vm' | 'host' | 'none';
   readonly command: string;
   readonly port: number | null | 'dynamic';

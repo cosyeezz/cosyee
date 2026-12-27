@@ -1,7 +1,8 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { vmAccountRoot } from '../../accounts/isolated.js';
 import { encodeCwd } from '../../paths.js';
 import type { EngineAdapter } from '../contract.js';
 import { createClaudeAdapter, type ClaudeOptions } from './claude/index.js';
@@ -38,4 +39,15 @@ it.each(engines)('%s：只认 since 之后的压缩记录，读不出来就抛�
   expect(await query(at + 1)).toBe(false);
   writeFileSync(path, [quoted, line.slice(0, -5)].join('\n'));
   await expect(query(0)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+});
+
+it('虚拟机里的 Codex 会话从本机挂载目录读压缩记录', async () => {
+  vi.stubEnv('COSYEE_HOME', mkdtempSync(join(tmpdir(), 'cosyee-compacted-')));
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const [kind, mark, nativeId, file, create] = engines[1];
+  const home = join(vmAccountRoot('codex'), 'a');
+  const path = join(home, file);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({ ...mark, timestamp: '2026-12-01T00:00:00.000Z' }) + '\n');
+  expect(await create(home).compactedAfter!({ native: { kind, id: nativeId }, accountId: 'a', cwd, since: 0 })).toBe(true);
 });
