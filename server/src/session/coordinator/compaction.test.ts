@@ -146,6 +146,42 @@ describe('写库故障', () => {
     counts(t, 0, 0, [], 0);
   });
 
+  it('native 插话失败只记日志，留给下一条消息带回，不再报一次完成', async () => {
+    const t = setup();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.io.steerContext.mockRejectedValueOnce(Error('投递不明'));
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, Date.now());
+    await flush();
+    expect(console.warn).toHaveBeenCalledWith('压缩后插话失败', '投递不明');
+    expect(t.phases()).toEqual(['done']);
+    expect(t.flow.injecting?.origin).toBe('native');
+    counts(t, 0, 0, [], 0);
+  });
+
+  it.each(['publish', 'release', 'settled'])('收尾时 %s 抛错，其余两步照常各做一次', async point => {
+    const t = setup();
+    t.io.write = () => { throw Error('保存失败'); };
+    const publish = t.io.publish;
+    if (point === 'publish') t.io.publish = p => { publish(p); throw Error(point); };
+    else if (point === 'release') t.io.release.mockRejectedValueOnce(Error(point));
+    else t.io.settled.mockImplementationOnce(() => { throw Error(point); });
+    t.flow.start('manual');
+    await flush();
+    counts(t, 1, 1, [false], 0);
+    expect(vi.mocked(console.warn).mock.calls.flat()).toContain(point);
+  });
+
+  it('完成通知抛错也只报一次完成，并结束等待', async () => {
+    const t = setup();
+    t.flow.request('重点');
+    await t.end();
+    const publish = t.io.publish;
+    t.io.publish = p => { publish(p); if (p.phase === 'done') throw Error('通知'); };
+    await t.end(packed);
+    expect(t.phases().filter(p => p === 'done')).toHaveLength(1);
+    counts(t, 0, 0, [true], 1);
+  });
+
   it.each([false, true])('清除失败只重试清库，不重做；新记录覆盖 %s', async replace => {
     const t = setup();
     t.flow.request('旧');

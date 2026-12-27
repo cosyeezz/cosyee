@@ -180,7 +180,11 @@ export class Compaction {
       after: data.afterTokens ?? undefined });
     if (handled) return;
     const next = this.open('native', { stage: 'inject', after: data.afterTokens ?? undefined }, false);
-    if (next && this.io.running() && this.io.steerable()) this.advance(() => this.io.steerContext(next));
+    if (next && this.io.running() && this.io.steerable()) this.advance(async () => {
+      // 压缩已报完成，插话失败就留给下一条消息带回，不能再收尾一次。
+      try { await this.io.steerContext(next); }
+      catch (error) { console.warn('压缩后插话失败', message(error)); }
+    });
   }
 
   /** 返回真表示这是流程内的回合，不对外报告 */
@@ -429,21 +433,35 @@ export class Compaction {
 
   private done(more: boolean, record = this.record!): void {
     const { origin, startedAt, before, after } = record;
-    this.io.publish({ origin, phase: 'done', startedAt, before, after });
-    if (!more) this.io.settled(true);
+    this.conclude({ origin, phase: 'done', startedAt, before, after });
+    if (!more) this.settled(true);
+  }
+
+  /** 收尾的几步互不相挡：通知界面失败，仍要放行消息并结束等待。 */
+  private conclude(progress: CompressionProgress): void {
+    try { this.io.publish(progress); }
+    catch (error) { console.warn('通知压缩结果失败', message(error)); }
+  }
+
+  private settled(ok: boolean): void {
+    try { this.io.settled(ok); }
+    catch (error) { console.warn('结束压缩等待失败', message(error)); }
   }
 
   /** 放弃这次压缩，暂存消息原样放行 */
   private abandon(error: string): void {
     const quota = this.record?.origin === 'quota';
     this.finish(error);
-    if (quota) { this.io.settled(false); return; }
-    void this.io.release().then(more => { if (!more) this.io.settled(false); }, () => this.io.settled(false));
+    if (quota) { this.settled(false); return; }
+    void this.io.release().catch(error => {
+      console.warn('压缩失败后放行消息失败', message(error));
+      return false;
+    }).then(more => { if (!more) this.settled(false); });
   }
 
   private finish(error: string): void {
     const { origin, attempt, startedAt, before } = this.record!;
     this.clear();
-    this.io.publish({ origin, phase: 'failed', startedAt, before, error, ...(attempt > 1 ? { attempt } : {}) });
+    this.conclude({ origin, phase: 'failed', startedAt, before, error, ...(attempt > 1 ? { attempt } : {}) });
   }
 }
