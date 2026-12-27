@@ -638,7 +638,7 @@ export interface SubagentAccountOption {
   label: string;
   /** 分组：Claude 订阅 / API / Kiro / Antigravity / Codex / CodeBuddy / DeepSeek / Pi / Kiro CLI */
   group: DelegateAccountGroup;
-  /** 是否按订阅计费（目前只有 Pi 给：订阅登录 = true，API Key / 自定义接口 = false） */
+  /** 账号是否按订阅计费；未提供时不能仅凭后端判断。 */
   subscription?: boolean;
   /** 是否为本账号类型（group）的默认委派账号 */
   delegateDefault?: boolean;

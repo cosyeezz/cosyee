@@ -167,9 +167,9 @@ export function requiresReview(changes: TopologyChange[], impact: Omit<TopologyI
 
 const vmMoving = (view?: TopologyView) => view?.vm.state === 'installing' || view?.vm.state === 'starting';
 
-/** 正在虚拟机里跑的会话数：关掉虚拟机时会断开 */
-export function vmSessions(view: TopologyView) {
-  return view.vmSessions ?? 0;
+export function vmStopWarning(sessions?: number) {
+  if (sessions === 0) return '';
+  return sessions === undefined ? '关闭后，正在使用虚拟机的会话可能会断开。' : `关闭后，${sessions} 个正在用的会话会断开。`;
 }
 
 export class TopologyModel {

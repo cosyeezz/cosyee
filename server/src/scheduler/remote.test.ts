@@ -71,6 +71,17 @@ describe('RemoteSchedule', () => {
     }));
   });
 
+  it('exec 处理：旧设备发来的 Kiro 任务去掉强度再接受', () => {
+    const { mailbox, handlers, enqueued } = fakeMailbox();
+    const accept = vi.fn();
+    new RemoteSchedule(mailbox).start(accept, vi.fn());
+    const payload = { kind: 'agent', backend: 'kirocli', session: 'new', prompt: '检查', cwd: '/work', effort: 'high' };
+    handlers.get('schedule.exec')!(mail('p', 'run1'), { ...request, payload });
+    expect(accept).toHaveBeenCalledOnce();
+    expect(accept.mock.calls[0]![1].payload).toMatchObject({ backend: 'kirocli', effort: undefined });
+    expect(enqueued).toEqual([]);
+  });
+
   it('exec 处理：runId 与信封 task_id 不一致时忽略', () => {
     const { mailbox, handlers, enqueued } = fakeMailbox();
     const accept = vi.fn();

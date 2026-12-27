@@ -64,6 +64,11 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const MAX_TIMEOUT_MS = 0x7fffffff - 300_000;
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 
+/** 旧任务可能带有后端不支持的强度；新建和编辑仍严格校验。 */
+export function normalizeStoredPayload(p: Record<string, unknown>): void {
+  if (p.kind === 'agent' && p.effort !== undefined && isDelegateBackendId(p.backend) && !delegateEfforts(p.backend, 'task').length) delete p.effort;
+}
+
 export function parsePayload(raw: unknown): ScheduleTaskPayload {
   const p = object(raw, 'payload');
   const kind = oneOf(p.kind, ['script', 'remind', 'agent'], 'payload.kind');

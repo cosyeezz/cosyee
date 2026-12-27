@@ -6,7 +6,7 @@ import { cosyeeHome, isSafeId } from '../paths.js';
 import type { Workspaces } from '../workspaces.js';
 import { outputTail } from './db.js';
 import type { ExecutionResult } from './judge.js';
-import { MAX_TIMEOUT_MS, parseJudge, parsePayload, requiredText } from './spec.js';
+import { MAX_TIMEOUT_MS, normalizeStoredPayload, object, parseJudge, parsePayload, requiredText } from './spec.js';
 
 export const REMOTE_GRACE_MS = 5 * 60_000;
 
@@ -64,8 +64,10 @@ export class RemoteSchedule {
           || typeof deadline !== 'number' || !Number.isSafeInteger(deadline)) {
           throw new Error('跨机定时任务的超时、序号或截止时间不合法');
         }
+        const payload = { ...object(p.payload, 'payload') };
+        normalizeStoredPayload(payload);
         accept(mail.peer, {
-          runId: p.runId, taskName: requiredText(p.taskName, '任务名称'), payload: parsePayload(p.payload),
+          runId: p.runId, taskName: requiredText(p.taskName, '任务名称'), payload: parsePayload(payload),
           timeoutMs, judge: parseJudge(p.judge), number, deadline,
           backendAccount: isSafeId(p.backendAccount) ? p.backendAccount : undefined,
         });
