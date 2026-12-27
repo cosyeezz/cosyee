@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | `web/src/engine/client.ts` | `engineApi`（43-70）、`EngineHttpError`（7-12） | 按 `ENGINE_ROUTES` 访问全部 HTTP 接口；保留结构化 `EngineError`，非 JSON 网关错误不回显正文。 |
 | `web/src/engine/queries.ts` | `useEngineQuery`、`useEngineCatalog`、`useEngineAccounts`、`useEngineModels`、`useEngineSession` | 请求随参数 memo、中止旧请求、切换参数不显示旧数据；`reload` 对 models 带 `fresh=true`。 |
-| `web/src/engine/mirror.ts` | `createEngineMirror`（22-88）、`SubscribeEngine`（14-16） | 每个打开会话一份状态镜像；空游标等初始快照，按 `epoch/seq` 续传，缺号从最后连续位置重订，换代强制取快照，过期订阅回调不能写入。`message/notice` 与契约外未知 `kind` 只更新游标并转交 `onEvent`，不折叠状态、不通知状态订阅者；`EngineUsage.turnId` 优先于事件外壳回合号折叠，避免旧回合迟到用量混入当前回合。 |
+| `web/src/core/api.ts`、`web/src/app/useSessionStream.ts` | `Socket`、`useSessionStream` | 会话订阅与历史重放，见第 7 节。 |
 | `web/src/engine/EngineDisplay.tsx` | `EngineIcon`、`EngineIdentity`、`canUse`、`EngineCapabilities`、`EgressStatus` | 名称和图标只取自描述符；`canUse` 判断未声明/停用/模型级能力；出口状态只读展示五种状态与原因。 |
 | `web/src/engine/EnginePickers.tsx` | `EnginePicker`、`EngineAccountPicker`、`accountKey`、`EngineModelPicker`、`EngineSetup`、`LoadFailure`、`selectedModel` | 引擎选择保留不可用项及原因且不自动替换；账号默认项不固化成显式选择，按 machine+type+accountId 三元匹配，不存在/不匹配的失效值显示「原账号不可用」，存在但停用或需登录的账号显示标签加状态且禁用；模型/思考强度切换，新模型支持旧强度则保留，不支持则清除本地强度；`EngineSetup` 统一新建/交接选择，账号就绪按 machine+type+accountId 三元匹配，切引擎/账号清下级。 |
 | `web/src/engine/EngineSessionControls.tsx` | `EngineSessionControls`（19-75） | 会话头部模型与思考强度编辑；PATCH `configure`，强度单选只发 `effort`，切模型在同一次 PATCH 携带保留的 `effort` 或清除用的 `effort:null`；反馈实际采用值、生效时机和错误；能力按会话声明且没有声明可选入口时不显示。 |
@@ -67,15 +67,9 @@
 - 出口状态用 `EgressStatus`（只读，不提供选择出口的入口）；来源为 `state?.egress ?? view.info.egress`。代理绑定由拓扑页配置，会话页不保存出口。
 - 只读/受限智能体：若上层知道会话是只读，传 `EngineResourcePanel` 的 `readOnly`；资源面板把「禁用 edit 类」也视为只读（判定在 `EngineResourcePanel.tsx:85`，只读警告在 `ResourceLists.tsx:43-50` 展示），并在 shell 工具仍启用或模型可见时显示「只读智能体仍可执行命令，可能通过命令写入文件」。不要只隐藏编辑工具而不加提示。
 
-### 7. 会话镜像与 WebSocket 订阅
+### 7. WebSocket 订阅
 
-- 每个打开会话持有一份 `createEngineMirror(sessionId, onEvent)`，不要随 WebSocket 重连重建。用 `useSyncExternalStore(mirror.subscribe, mirror.getSnapshot)` 读状态；`mirror.connect(subscribe)` 在页面打开/连接建立时调用一次，断开或用完调用返回的停止函数；重连时对同一个 mirror 再 `connect`，自动沿用最后连续游标。
-- `SubscribeEngine` 适配器由服务端/现有 WS 桥实现（当前缺契约字段，见「契约问题清单」）：
-  - `subscribe(sessionId, after, receive)` 发送订阅请求并带上 `after`（首次为空，服务端先发快照）；返回注销函数，注销后旧订阅的迟到帧不得再调用 `receive`（可用订阅代际或服务端确认保证）。
-  - 收到服务端帧后转成完整 `EngineEvent` 交给 `receive`；`mirror` 会过滤其他会话、非 v1、重复序号和过期快照，并在缺号/换代时自行重订。
-- 首份快照前只显示 HTTP 视图的 `view.info`/`view.capabilities`，不要把 `createEngineSessionState()` 的默认 `egress: { mode: 'direct', state: 'idle' }` 传给界面（否则快照未到会误显示直连）。用 `mirror.getCursor() && state` 或额外就绪标记。
-- `onEvent` 处理高频帧：`message` 的 `event.data` 是现有渲染形状，直接送旧消息 reducer/渲染器；`notice` 走现有提醒/提示；不要把它们塞进 `applyEngineEvent`。状态镜像已由共享折叠逻辑更新 `status/turn/queue/request/settings/context/compaction/egress/usage/closed` 等；未知事件类型忽略，不崩界面。
-- 已有 WebSocket 消息帧（`event/replay/status/queue/prompts` 等）在接线期间可继续服务旧页面；新会话视图和 `EngineEvent` 通路接好后按主代理计划统一替换，避免同一会话双份状态源。
+- 网页使用 `Socket` 按会话编号重订，丢弃旧连接迟到帧；`useSessionStream` 在历史返回前暂存 `event/replay/status`，载入后按顺序应用，重连清旧队列、补拉历史。未接入的独立游标镜像已移除。
 
 ### 8. 工具 / Skill / 默认资源面板
 
@@ -107,12 +101,12 @@
 
 | 文件 | 目录外 import |
 | --- | --- |
-| `client.ts`、`queries.ts`、`mirror.ts`、`EngineDisplay.tsx`、`EnginePickers.tsx`、`EngineSessionControls.tsx`、`EngineResourcePanel.tsx`、`ResourceLists.tsx`、`configuration.tsx` | `@cosyee/shared` |
+| `client.ts`、`queries.ts`、`EngineDisplay.tsx`、`EnginePickers.tsx`、`EngineSessionControls.tsx`、`EngineResourcePanel.tsx`、`ResourceLists.tsx`、`configuration.tsx` | `@cosyee/shared` |
 | `EngineDisplay.tsx`、`EnginePickers.tsx`、`EngineSessionControls.tsx`、`EngineResourcePanel.tsx`、`ResourceLists.tsx`、`configuration.tsx` | `../ui/kit` |
 | `EngineDisplay.tsx` | `../ui/icons/BrandIcon`、`../ui/icons/Icon` |
 | `EngineSessionControls.tsx` | `../ui/icons/Icon` |
 | `queries.ts`、`configuration.tsx`、`EngineResourcePanel.tsx`、`ResourceLists.tsx` | `react`（生产依赖：hooks 与 `ReactNode` 类型） |
-| `mirror.test.ts`、`EngineControls.test.tsx`、`EngineResourcePanel.test.tsx` | `@cosyee/shared` |
+| `EngineControls.test.tsx`、`EngineResourcePanel.test.tsx` | `@cosyee/shared` |
 | `EngineControls.test.tsx` | `../ui/kit/selectTestUtils` |
 | 4 个测试文件 | `vitest`；`EngineControls.test.tsx`、`EngineResourcePanel.test.tsx` 另用 `react`/`react-dom/client` |
 
@@ -126,22 +120,21 @@
 2. **现有 WebSocket 没有定义 `epoch/seq` 游标与引擎事件订阅帧**
    - 现状：`shared/src/protocol.ts:2880` 的 `ClientMsg` 只有 `{ t: 'subscribe'; sessionId }`，没有 `after` 游标；`:3413` 的 `ServerMsg` 只有 `{ t: 'event'; sessionId; e: unknown }`，没有 `epoch/seq/kind`。`contract-notes.md` 只写了“事件推送沿用现有 WebSocket 消息，只加 seq/epoch 游标”。
    - F 组 `server/src/engine/consumers/bridge.ts` 已有局部 `BridgeSubscribe`（20-22，含可选 `after`）和 `BridgeMsg`（12，含 `epoch/seq`），`:163-182` 的 `EngineSocketBridge.subscribe(sessionId, after, receive, machine?)` 已直接转发完整 `EngineEvent`，`:421-433` 解析游标；这些仍是 bridge 局部类型和回调接口，未进入 shared 的 WS 协议。
-   - 实现 `SubscribeEngine` 所需的最小字段：
-     - 订阅请求：`sessionId` + 可选 `after: EventCursor`（`{ epoch, seq }`）；缺省要求先发 `snapshot`。最好有订阅 ID 或等价代际机制，确保 `unsubscribe` 后不能再收到旧订阅的迟到帧（`mirror.ts:13-16` 的接口约定）。
+   - 以下是历史游标方案，非当前网页订阅协议：
+     - 订阅请求：`sessionId` + 可选 `after: EventCursor`（`{ epoch, seq }`）；缺省要求先发 `snapshot`。最好有订阅 ID 或等价代际机制，确保 `unsubscribe` 后不能再收到旧订阅的迟到帧。
      - 推送帧：携带完整 `EngineEvent`（`v/sessionId/epoch/seq/ts/turnId?/kind/data`）或与现有 `{t:'event'}` 区分的引擎帧；游标失效或换代先发 `snapshot`。`message` 的 `data` 保持现有 `ServerMsg.event.e` 形状，`notice` 单独提醒。
      - 重连：客户端可以再次订阅并传最后连续游标；若服务端补发窗口已过期，按契约发快照而不是跳号事件。
-   - 不改契约的最小改法是给 shared 的 `subscribe` 增加可选 `after`，并给服务端事件帧增加可选完整 `EngineEvent` 字段或新增声明式 `{t:'engine'}` 帧；首份快照前的界面出口继续用 `mirror.getCursor() && state` 规避默认直连态，不新增契约。在此字段定稿前，本组 `mirror.ts` 的 `SubscribeEngine` 接口只要求 `receive` 收到完整 `EngineEvent`，WebSocket 适配层用局部类型顶上即可，不改契约文件。
 
 3. **接入注意（已在组件内遵守）**
    - `createEngineSessionState` 默认 `egress` 是直连 idle（`shared/src/engine/state.ts:23`），父组件在首份快照前不得把默认 state 传给 `EngineSessionControls`/`EgressStatus`，否则短暂显示错误的直连状态；当前 `EngineSessionControls` 的 `state` 注释已说明。
-   - `EngineEventMap.message/notice` 是保留帧（`contract.ts`），不使用 `applyEngineEvent` 折叠；`mirror.ts` 只把它们交给 `onEvent`，契约外未知 kind 同样不折叠、不通知；接线时送入旧渲染 reducer，不要再生成一份消息状态。契约新增的 `EngineUsage.turnId` 由本组 mirror 在折叠前优先于事件外壳回合号使用；shared 的 `state.ts` 折叠目前仍只检查事件外壳 `event.turnId`（`shared/src/engine/state.ts:66`）。服务端运行时已经消费 `EngineUsage.turnId`：`server/src/engine/runtime/session.ts:211-223` 校验本会话已知回合（`knownTurn`，`:60-63`）后按目标回合写历史（`store.usage`），并在 `server/src/engine/runtime/events.ts:56-65` 将其作为事件信封 `turnId` 发布。
+   - `EngineEventMap.message/notice` 是保留帧（`contract.ts`），不使用 `applyEngineEvent` 折叠；不要再生成一份消息状态。shared 的 `state.ts` 折叠目前仍只检查事件外壳 `event.turnId`（`shared/src/engine/state.ts:66`）。服务端运行时已经消费 `EngineUsage.turnId`：`server/src/engine/runtime/session.ts:211-223` 校验本会话已知回合（`knownTurn`，`:60-63`）后按目标回合写历史（`store.usage`），并在 `server/src/engine/runtime/events.ts:56-65` 将其作为事件信封 `turnId` 发布。
    - 能力表 `capabilities.md` 与本组一致：未声明或 `disabledReason` 的可选能力不显示入口，只读提示按禁用 edit 类或上层 `readOnly` 触发；MCP 管理面板未在本组实现（只保留 `policy.mcp` 不丢）。
 
 ## 验证与未测项
 
-- 本组测试：`npx vitest run src/engine --root web`（工作目录 `<仓库根>`）→ 4 文件 35 例通过。
+- 当时的测试记录（含已删除的镜像用例）：`npx vitest run src/engine --root web`（工作目录 `<仓库根>`）→ 4 文件 35 例通过。
   - `client.test.ts`（4）：契约路径/编码/跨机查询与显式 false；策略 PUT、会话 PATCH、能力 POST；结构化错误与非 JSON 网关错误；未知额度和上下文保持 null。
-  - `mirror.test.ts`（8）：空游标快照与帧/重复/过期过滤；断线续传与快照覆盖；缺号重订与旧回调失效；换代强制快照；停止后取消失效；契约外未知事件不改状态引用、不通知、只转交并推进游标；共享折叠含出口、回合收尾与迟到用量修正；按 `EngineUsage.turnId` 归原回合且不混入新回合。
+  - 原镜像测试（8）：空游标快照与帧/重复/过期过滤；断线续传与快照覆盖；缺号重订与旧回调失效；换代强制快照；停止后取消失效；契约外未知事件不改状态引用、不通知、只转交并推进游标；共享折叠含出口、回合收尾与迟到用量修正；按 `EngineUsage.turnId` 归原回合且不混入新回合。
   - `EngineControls.test.tsx`（17）：描述符名称/图标与未知资源；不可用项与旧选择保留；账号/模型请求与换模型清掉不支持的强度；受控模型选择保留或清除本地强度；账号三元匹配、失效提示、停用状态；需登录账号显示状态且不可选；EngineSetup 就绪判断按三元组匹配；切账号中止旧请求；未声明能力无入口与停用原因；会话 PATCH/恢复 null/字段反馈；会话头部切模型保留或同次 PATCH 清除强度；HTTP 视图与镜像更新不重拉模型；镜像驱动出口和模型更新。
   - `EngineResourcePanel.test.tsx`（6）：会话工具列举/锁定/分类/可见性/只读警告；已知白名单保留不在页规则；未知会话策略只读且 Skill 单 id 三态；默认 PUT 保留 Skill 与 MCP；拒绝配置保留状态可重试；未声明面板不请求、90 项分页 30。
 - 类型检查：`npx tsc -p web/tsconfig.json --noEmit` 无错误（全量 web）。
