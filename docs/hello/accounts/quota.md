@@ -24,6 +24,7 @@ paths:
   - server/src/accounts/account-service.ts
   - server/src/accounts/agy.ts
   - server/src/accounts/codex.ts
+  - server/src/accounts/dsh.ts
   - web/src/ui/composer/Composer.tsx
   - web/src/ui/usage/UsageMeter.tsx
   - server/src/http.ts
@@ -33,9 +34,9 @@ paths:
 ## 概要
 
 - 统一额度窗口类型与唯一严重度规则在 `shared/src/quota.ts`：`UnifiedQuotaWindow` / `UnifiedQuotaSnapshot` 统一承载 `kind`、`label`、`usedPercent`、`resetsAt`、`sampledAt`、`severity`、`rejected`、`unavailableReason`；严重度全仓库只算一处（`quotaSeverity` / `quotaRemainTone`：`usedPercent >= 75` 为 `warning`/黄、`>= 90` 为 `critical`/红，即剩余 `<= 25%` 黄、`<= 10%` 红），同时集中提供 Codex/Agy 窗口分类、过期过滤与看板窗口筛选。七类账号（Claude、Kiro、Antigravity、Codex、CodeBuddy、DeepSeek、Pi）原始额度转统一窗口的纯函数在 `server/src/accounts/quota.ts`（`usage.ts`、`agy-status.ts`、账本采集与前端展示均共用此口径）。 上游明确给出的状态（`rejected`、`allowed_warning`、限额自带的 `severity`）作为 `quotaSeverity` 第二个参数传入，只加重颜色、不减轻。已到重置时间的窗口保留并在该窗口标 `expired`，隐藏还是提示「重置待确认」由使用方决定。上游明确拒绝另用 `rejected` 标出，不能由红色反推；任一有效窗口被拒绝，换号就显示「上游拒绝」且不推荐。
-- `AccountSnapshotIndex` 在整帧和增量行上投影 `unifiedQuota`。圆环、换号、看板和菜单详情共用窗口；Kiro 原始计数、CodeBuddy 积分与 DeepSeek 钱包明细放在 `detail`。旧管理页仍需要 `quota` 和 `credits`。换号和圆环过滤到点窗口，看板保留并显示「待确认」。整行和圆环颜色由 `worstQuotaSeverity` 取有效窗口中最严重的，数字仍取剩余最少的，两者可以来自不同窗口。换号只用采集成功的额度：`failed`、`expired` 不参与，`resetPending` 只排除已到点的窗口。
+- `AccountSnapshotIndex` 在整帧和增量行上投影 `unifiedQuota`。圆环、换号、看板和菜单详情共用窗口；Kiro 原始计数、CodeBuddy 积分与 DeepSeek 钱包明细放在 `detail`。管理页采集状态、侧栏卡片和 `accountView` 仍依赖 `quota` 或 `credits`。换号和圆环过滤到点窗口，看板保留并显示「待确认」。整行和圆环颜色由 `worstQuotaSeverity` 取有效窗口中最严重的，数字仍取剩余最少的，两者可以来自不同窗口。换号只用采集成功的额度：`failed`、`expired` 不参与，`resetPending` 只排除已到点的窗口。
 - `QuotaService` 尚未装配到 HTTP。`peek` 只读内存投影；`get` 在 60 秒后先给旧值并后台取新，失败退避 30 秒，轮末按完整采集时间节流 180 秒，请求取消只结束自身等待。成败以采集返回值为准，时效一律由 `fullSample` 判断：看 `fullAt`，CodeBuddy 只看积分的抓取时间，从未取到积分就算没采集过。采集走 `AccountService.collectQuota`，不复制当前额度、不重复写账本。Claude 流事件和 Codex 额度推送只改对应窗口（`partialQuota`），`fullAt` 保留最近一次完整采集时间。
-- `fetchVmQuota` 状态检查与额度请求共用 20 秒期限，不启动虚拟机。取消或超时返回空结果，迟到响应不写回。虚拟机 Kiro 不支持余额读取。
+- `fetchVmQuota` 状态检查与额度请求共用 20 秒期限，不启动虚拟机。取消或超时桥接层返回空结果，迟到响应不经此处写回；生产桥未向驱动传递取消，Codex 的两次 RPC 也未共用此期限。虚拟机 Kiro 不支持余额读取。
 - 网页额度圆环只读[共享快照](account-snapshot.md)。`MainApp` 按引擎和账号 ID 取未停用、已登录的 Claude 订阅、Codex ChatGPT 或 Agy 行。`snapshotUsageForMeter` 只接收 `ok` 和 `resetPending`，排除百分比无效或已到重置点的窗口。没有有效窗口就不显示，不拿 Kiro 或 CodeBuddy 余额当订阅额度。
 - `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `GET /api/usage?turn=1` 采集通知。响应不回填圆环。切草稿、切会话不发额度查询，换目标后丢弃迟到结果。`UsageProvider.afterTurn` 距上次真正抓取成功不足 3 分钟用缓存。Claude `rate_limit_event` 合并 5h / weekly，保留 shares 和模型窗口，不推进 provider 的抓取时钟，符合当前身份与代次的事件可更新快照。
 - Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。新引擎 Agy 适配器在进程就绪（`onProcReady`）或一轮结束（`turn.end`）时调用 `agyAccounts.refreshFromLiveProc`从存活进程读取语言服务（LSP）补采额度，并按账号身份和代次校验。主会话和其他文本任务不保证轮末即时刷新，另靠常规采集或按项刷新。
@@ -46,9 +47,10 @@ paths:
 
 - 启动和重新启用先限并发补本地身份，不靠打开管理页触发。`AccountCollector` 按键登记，默认并发 2，正常间隔 5 分钟，暂停会推迟采集，失败翻倍退避至 60 分钟。暂停和退避只管周期采集，手动刷新照常执行，失败也不改还没到点的周期计划；暂停只撤下在途的周期采集，排在后面的手动请求接着执行。`POST /api/accounts/refresh` 只刷新一项。收到 `refreshed: false` 先应用回执中的观测，再提示未能刷新。
 - [按位置去重与默认选择](account-snapshot.md)以快照为准。侧栏 DeepSeek、CodeBuddy 已安装或有账号就展示，`installed` 只代表本机。
+- DeepSeek 列表和账本从同一账号库观测读取钱包，按目录、身份、登录和凭据变化过滤。管理器只缓存探测状态和联系信息，不保存钱包。列表补采和轮末刷新通过 `bindQuotaRunner` 进入 `AccountCollector`。
 - DeepSeek 虚拟机账号通过 `placement.vmFetch` 在账号沙箱并行读取平台身份和钱包，官方密钥只查余额，自定义接口不查官方余额。运行中超时、断网或读正文失败只更新失败检查时间，保留上次余额和采样时间，普通列表 60 秒后才重试；重启后也可展示数据库的原采样。停机（含请求返回 `vm_not_running` 后已重启）、主动取消、账号移除、换代或换位置不记失败，不延迟下次重试。只有主动测试连接申请启动，模型和会话沿用 ACP 的位置路由。
 - Codex 列表的 `installed` 只表示本机安装；虚拟机账号独立参与默认选择和同位置去重。模型、账号、额度经账号位置读取，续期交给对应位置的 CLI。停机不更新登录或额度检查时间，保留已有快照；API Key 没有订阅额度。自动重置探测在停机时延后，不申请开机；用户点“测试连接”（订阅账号走手动探测）和发送消息可按需启动。
-- 每个账号只有一份在途采集：周期、手动、轮末和 Agy/Codex 管理器的后台补采都排在 `AccountCollector`。非手动请求共用在途结果；手动请求遇到未出队的就地升级，遇到已发出的非手动采集则等它结束再追加一次，多个手动只追加一次。`immediate` 是即时查询入口，不受暂停和退避限制，但仍查资格和代次，也不改周期节奏。单次采集最长 30 秒。取消可先应答，底层请求真正退出才释放名额和采集租约。
+- 周期、手动和 Agy/Codex/DeepSeek 管理器的后台补采在 `AccountCollector` 内按账号合并；旧 `directUsage`、部分重置和测试后查询仍独立。非手动请求共用在途结果；手动请求遇到未出队的就地升级，遇到已发出的非手动采集则等它结束再追加一次，多个手动只追加一次。`immediate` 是即时查询入口，不受暂停和退避限制，但仍查资格和代次，也不改周期节奏。出队后计时 30 秒。取消可先应答，采集回调退出才释放名额和采集租约，不代表桥接后的驱动已退出。
 - 先核登记、原址、代次与登录。隐藏的本机默认只核身份，Pi、API Key 等只更新适用的本地观测。后台可跳过 3 分钟内的新鲜额度，手动不走此捷径。Claude 订阅、Agy、Codex 直读要防等待期间身份变化或更新的事件被旧请求覆盖。账本记录与当前观测分开，不能用旧账本反推当前可用。
 - `checkedAt` 是检查时间，`fetchedAt` 是有效样本时间。登录、资料各字段、额度、积分、测试与探测分开比较时间，同一通道同刻先到者保留。CodeBuddy 按模型自己的 `at` 合并。新检查带回旧缓存不能续时或清除失败。失败保留旧值和抓取时间，没有成功样本就没有数值。时效投影保留失败，成功样本满 15 分钟或积分组到期标 `expired`，未过期但窗口到点标 `resetPending`，不自行恢复到满额。短令牌到期不代替登录检查。
 - CodeBuddy 快照和默认选择按位置区分身份；本机没有 CLI 且存在虚拟机账号时只在虚拟机中选默认，未知登录仍可候选。主账号的绑定登录观测只来自本机。

@@ -116,7 +116,7 @@ export class AccountService implements AccountSnapshots {
       supportsRefresh: ({ family }) => family !== 'pi' || !!deps.sources.pi.observeLocalLogin,
       refresh: (key, generation, signal, manual) => this.collect(key, generation, signal, manual),
     });
-    for (const family of ['agy', 'codex'] as const) {
+    for (const family of ['agy', 'codex', 'dsh'] as const) {
       deps.sources[family].bindQuotaRunner?.((id, generation, manual, run) =>
         this.collector.immediate({ family, id }, generation, manual, run));
     }

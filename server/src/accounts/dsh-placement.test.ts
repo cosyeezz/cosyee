@@ -105,6 +105,30 @@ it('直接探测有官方密钥的虚拟机目录，缺少客体请求时不调�
   expect(result).toEqual({ kind: 'error' });
 });
 
+it.each(['guest001', 'local001'])('列表与账本只读账号库，列表和轮末共用采集入口：%s', async id => {
+  const { store } = fixture();
+  const key = { family: 'dsh', id } as const;
+  const fetch = vi.fn(async () => Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '8' }] }));
+  const acc = new DshAccounts({ store, resolveDsh: () => 'mock', vmRunning: () => true, vmFetch: fetch, fetch, now: () => 100 });
+  onTestFinished(() => acc.dispose());
+  const queued: string[] = [];
+  acc.bindQuotaRunner(async (target, generation, manual, run) => {
+    queued.push(target);
+    expect([generation, manual]).toEqual([1, false]);
+    return run(new AbortController().signal);
+  });
+  await acc.triggerRefresh(id);
+  const list = () => acc.list({ probe: false }).list.find(a => a.id === id)?.quota;
+  expect(list()?.wallets[0].total).toBe(8);
+  const quota = { available: true, fetchedAt: 110, wallets: [{ currency: 'CNY', total: 4, granted: 0, toppedUp: 4 }] };
+  store.accountDb.write([{ op: 'observe', key, generation: 1, value: { at: 110, quota } }]);
+  expect(list()).toEqual(quota);
+  expect(acc.quotaSnapshots().find(a => a.id === id)?.quota).toEqual(quota);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  acc.refreshAfterRun(id);
+  expect(queued).toEqual([id, id]);
+});
+
 it.each(['loggedOut', 'changedDir'])('虚拟机停机时不展示不再匹配的数据库余额：%s', reason => {
   const { store, key, dir } = fixture();
   const quota = { available: true, fetchedAt: 10, wallets: [{ currency: 'CNY', total: 8, granted: 0, toppedUp: 8 }] };
