@@ -5,7 +5,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { HANDOFF_BLOCK } from '@cosyee/shared';
 import { Scheduler } from '../../../scheduler/index.js';
-import { MainSessions } from '../../consumers/main.js';
+import type { RunnerInit } from '../../../claude/runnerTypes.js';
+import { classifyStop } from '../../../stops.js';
+import { createV2MainEngine } from '../../host/mainEngine.js';
 import type { DriverContext, DriverEvent, DriverMessage, DriverStart } from '../../contract.js';
 import { testDriverStart } from '../../testing/specFixture.js';
 import { createHostTestRegistry } from '../../runtime/testing.js';
@@ -144,7 +146,26 @@ it('后台委派和 CLI 常驻任务在截止点重新排期，清空后按同�
   expect(clock.snapshot()).toEqual([]);
 });
 
-it('Claude 回收经运行时进入 MainSession，关闭不产生停止记录', async () => {
+async function openMain(adapter: ReturnType<typeof createClaudeAdapter>) {
+  const closed = vi.fn(), stopped = vi.fn();
+  const registry = createHostTestRegistry([adapter], { machine: 'local', workRoot: root, spawn: cli.spawn,
+    onEvent(_, event) { if (event.kind === 'closed') closed(event.data); } });
+  const config = { model: 'sonnet', effort: 'default' } as const;
+  const { sessionId } = spec;
+  await (await registry.get(adapter.type)).open({ sessionId, cwd: root, kind: 'chat', model: config.model });
+  const session = await registry.session(sessionId);
+  const main = createV2MainEngine({
+    engine: 'claude', accountId: 'one', nativeId: () => undefined, open: async () => session,
+    init: { sessionId, cwd: root, config, hooks: { onStopped: stopped, onStatus() {}, onExit() {},
+      onSettings() {}, onTurnEnd() {}, onEvent() {} } } as unknown as RunnerInit,
+  });
+  return { closed, stopped, session, send: () => main.send('开始', config), async dispose() {
+    main.shutdown();
+    try { await main.whenClosed(); } finally { await registry.dispose(); }
+  } };
+}
+
+it('Claude 回收经运行时进入主会话，关闭不产生停止记录', async () => {
   vi.stubEnv('COSYEE_CLAUDE', 'fake-claude');
   scheduler = new Scheduler();
   scheduler.startForTest();
@@ -157,25 +178,18 @@ it('Claude 回收经运行时进入 MainSession，关闭不产生停止记录', 
       sessionAccountState: () => ({ id: 'one', missing: false }),
     },
   });
-  const registry = createHostTestRegistry([adapter], { machine: 'local', workRoot: root, spawn: cli.spawn });
-  const saveStop = vi.fn(), closed = vi.fn();
-  const sessions = new MainSessions(registry, () => ({
-    saveStop, onEvent: e => { if (e.kind === 'closed') closed(e.data); },
-  }));
+  const { session, stopped, closed, send, dispose } = await openMain(adapter);
   try {
-    const main = await sessions.open({ type: adapter.type, cwd: root, sessionId: spec.sessionId });
     cli.scripts.push([{ kind: 'text', text: '完成' }]);
-    await main.send(message('开始'));
-    await vi.waitFor(() => expect(main.state.lastTurn?.outcome).toBe('ok'));
-    saveStop.mockClear();
+    send();
+    await vi.waitFor(() => expect(session.state().lastTurn?.outcome).toBe('ok'));
     await scheduler.runNow(scheduler.snapshot()[0].id);
     await vi.waitFor(() => expect(closed).toHaveBeenCalled());
     expect(cli.processes.at(-1)?.stopped).toBe(true);
-    expect(main.stop).toBeNull();
-    expect(saveStop).not.toHaveBeenCalled();
+    expect(session.state().error).toBeFalsy();
+    expect(stopped).not.toHaveBeenCalled();
   } finally {
-    await sessions.dispose();
-    await registry.dispose();
+    await dispose();
   }
 });
 
@@ -190,24 +204,24 @@ it('限流帧后跟错误结果：主会话停下并带重置时间，不算完�
       sessionAccountState: () => ({ id: 'one', missing: false }),
     },
   });
-  const registry = createHostTestRegistry([adapter], { machine: 'local', workRoot: root, spawn: cli.spawn });
-  const sessions = new MainSessions(registry, () => ({}));
+  const { session, stopped, send, dispose } = await openMain(adapter);
   try {
-    const main = await sessions.open({ type: adapter.type, cwd: root, sessionId: spec.sessionId });
     const resetsAt = Math.floor(Date.now() / 1000) + 3600;
     cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
-    await main.send(message('开始'));
+    send();
     await vi.waitFor(() => expect(cli.requests).toHaveLength(1));
     cli.processes.at(-1)!.send({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt } });
     cli.processes.at(-1)!.send({ type: 'result', subtype: 'error_during_execution', is_error: true,
       result: "You've hit your 5-hour limit · resets 9pm" });
-    await vi.waitFor(() => expect(main.stop).toBeTruthy());
-    expect(main.stop).toMatchObject({ kind: 'rate_limit', state: 'waiting', resetsAt });
-    expect(main.state.lastTurn?.outcome).toBe('error');
+    await vi.waitFor(() => expect(stopped).toHaveBeenCalledOnce());
+    const [stop] = stopped.mock.calls[0];
+    expect(stop).toMatchObject({ kind: 'rate_limit', resetsAt });
+    expect(classifyStop(stop.reason, { status: 'rejected', resetsAt: stop.resetsAt }))
+      .toMatchObject({ kind: 'rate_limit', state: 'waiting', retryAt: resetsAt * 1000 + 60_000 });
+    expect(session.state().lastTurn?.outcome).toBe('error');
   } finally {
     cli.wait('hold').release();
-    await sessions.dispose();
-    await registry.dispose();
+    await dispose();
   }
 });
 

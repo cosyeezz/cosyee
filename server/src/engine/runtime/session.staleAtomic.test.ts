@@ -6,7 +6,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { EngineEvent, EngineMessage } from '@cosyee/shared';
 import type { DriverEvent } from '../contract.js';
-import { MainSessions } from '../consumers/main.js';
+import { observeCards } from './sessionCardsFixture.js';
 import { fixture } from './fake-adapter.js';
 
 const msg = (messageId: string): EngineMessage => ({ messageId, content: [{ type: 'text', text: messageId }] });
@@ -56,13 +56,10 @@ async function observe(mode: string) {
   const registryEvents: EngineEvent[] = [];
   const observed: EngineEvent[] = [];
   const f = fixture(true, { database, onEvent: (_, event) => registryEvents.push(event) });
-  const mains = new MainSessions(f.registry, () => ({
-    onEvent: event => observed.push(event), onError: error => errors.push(String(error)),
-  }));
+  const session = await f.registry.session('s');
+  const main = observeCards(session, observed, error => errors.push(String(error)));
   const db = new DatabaseSync(database);
   try {
-    const main = await mains.resume('s');
-    const session = await f.registry.session('s');
     await nextTurn();
     const cursor = { epoch: session.stream.epoch, seq: session.stream.seq };
     const closed = (events: EngineEvent[]) => events.flatMap(e => e.kind === 'request.closed' ? [e.data] : []);
@@ -116,7 +113,7 @@ async function observe(mode: string) {
     return { before, result, after, reported, failures, second, repeated, final, unhandled };
   } finally {
     db.close();
-    await mains.dispose();
+    await main.dispose();
     await f.dispose();
     await nextTurn();
   }

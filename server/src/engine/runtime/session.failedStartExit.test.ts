@@ -5,9 +5,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { applyEngineEvent, type EngineEvent, type EngineMessage } from '@cosyee/shared';
 import type { DriverEvent } from '../contract.js';
-import { MainSessions } from '../consumers/main.js';
-import { Recovery } from '../consumers/recovery.js';
-import { StopStore } from '../consumers/stops.js';
+import { observeCards } from './sessionCardsFixture.js';
 import { fixture } from './fake-adapter.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
@@ -50,9 +48,8 @@ async function setup(active = false, onNext?: (port: Port) => void, onFirst?: (p
   const events: EngineEvent[] = [];
   const observed: EngineEvent[] = [];
   const f = fixture(true, { database, onEvent(_, event) { events.push(event); } });
-  const mains = new MainSessions(f.registry, () => ({ onEvent: event => observed.push(event) }));
-  const main = await mains.resume('s');
   const s = await f.registry.session('s');
+  const main = observeCards(s, observed);
   const initial = s.state();
   const plan = initial.requests[0].requestId;
   const prior = [...s.store.inflight()];
@@ -121,7 +118,7 @@ async function setup(active = false, onNext?: (port: Port) => void, onFirst?: (p
   };
   const dispose = async () => {
     db.close();
-    await mains.dispose();
+    await main.dispose();
     await f.dispose();
     f.release('failed');
     f.release('next');
@@ -381,21 +378,15 @@ it.each(['可写', '退出持续拒写'])('关库时%s，重开待答阻断旧�
     const f = fixture(true, { database: x.database });
     const { registry } = f;
     const { store } = registry;
-    const stops = new StopStore(store);
-    const mains = new MainSessions(registry, undefined, stops);
-    const jobs: (() => Promise<void>)[] = [];
-    const recovery = new Recovery({
-      store, stops, canResume: () => true, markUnread: vi.fn(),
-      async resume(id) { await mains.resume(id); return registry.session(id); },
-      schedule(_key, _delay, run) { jobs.push(run); return () => {}; },
-    });
+    const session = await registry.session('s');
+    const main = observeCards(session);
     try {
-      const main = await mains.resume('s');
       await nextTurn();
-      recovery.start();
-      expect(jobs).toHaveLength(phase === '新轮后' ? 1 : 0);
+      expect(f.requests).toEqual([]);
       expect(await main.send(msg('new-1'))).toEqual({ state: 'duplicate' });
       if (phase === '故障后') {
+        for (const old of x.prior) await session.resumeInterrupted(old.turnId, '禁止旧续接', () => true);
+        expect(f.requests).toHaveLength(0);
         expect([...store.inflight()]).toEqual(x.prior);
         expect(main.cards.list()).toMatchObject([{ id: x.plan, stale: true }, { id: 'live', stale: true }]);
         expect(!!store.get('s')!.requests![1].stale).toBe(mode === '可写');
@@ -410,10 +401,12 @@ it.each(['可写', '退出持续拒写'])('关库时%s，重开待答阻断旧�
         expect(f.requests.map(r => r.messages[0].messageId)).toEqual(['new-2']);
       } else if (phase === '新轮后') {
         expect([...store.inflight()]).toEqual([{ sessionId: 's', turnId, tool: false }]);
-        await jobs[0]();
+        await session.resumeInterrupted(turnId!, '续接', () => true);
+        expect(f.requests).toHaveLength(1);
         expect(f.requests).toMatchObject([{ messages: [{ source: 'system' }] }]);
         expect([...store.inflight()]).toEqual([]);
       } else {
+        await session.resumeInterrupted(turnId!, '禁止重复续接', () => true);
         expect(f.requests).toEqual([]);
         expect([...store.inflight()]).toEqual([]);
         expect((await main.session.history({ turns: 'all' })).entries).toMatchObject([
@@ -424,7 +417,7 @@ it.each(['可写', '退出持续拒写'])('关库时%s，重开待答阻断旧�
       expect(store.pending('s')).toEqual([]);
       expect(store.get('s')?.requests).toEqual([]);
       expect(main.cards.list()).toEqual([]);
-    } finally { await recovery.dispose(); await mains.dispose(); await f.dispose(); f.release('next'); }
+    } finally { await main.dispose(); await f.dispose(); f.release('next'); }
   }
 });
 
@@ -688,10 +681,9 @@ it.each([
   const db = new DatabaseSync(database);
   const events: EngineEvent[] = [];
   const f = fixture(true, { database, onEvent(_, event) { events.push(event); } });
-  const mains = new MainSessions(f.registry);
+  const s = await f.registry.session('s');
+  const main = observeCards(s);
   try {
-    const main = await mains.resume('s');
-    const s = await f.registry.session('s');
     const initial = s.state();
     const plan = initial.requests[0].requestId;
     const prior = [...s.store.inflight()];
@@ -826,7 +818,7 @@ it.each([
     expect([...s.store.inflight()]).toEqual([]);
   } finally {
     db.close();
-    await mains.dispose();
+    await main.dispose();
     await f.dispose();
     f.release('failed');
     f.release('next');
@@ -838,10 +830,9 @@ it.each(['冷启动', '自主轮'])('集成：普通%s 的实时同号提问立�
   const db = new DatabaseSync(database);
   const events: EngineEvent[] = [];
   const f = fixture(true, { database, onEvent(_, e) { events.push(e); } });
-  const mains = new MainSessions(f.registry);
+  const s = await f.registry.session('s');
+  const main = observeCards(s);
   try {
-    const main = await mains.resume('s');
-    const s = await f.registry.session('s');
     const id = s.current.requests[0].requestId;
     const { driver } = await f.registry.placement.driver(s.record.account);
     const start = driver.start;
@@ -874,7 +865,7 @@ it.each(['冷启动', '自主轮'])('集成：普通%s 的实时同号提问立�
       .toEqual([{ requestId: id, reason: 'answered' }]);
     expect(read()).toEqual([]);
     expect(main.cards.list()).toEqual([]);
-  } finally { db.close(); await mains.dispose(); await f.dispose(); }
+  } finally { db.close(); await main.dispose(); await f.dispose(); }
 });
 
 it.each(['新开轮', '故障关闭', '退出标旧'])('集成：%s 的请求保存影响零行，不能提前撤卡或标旧', async phase => {

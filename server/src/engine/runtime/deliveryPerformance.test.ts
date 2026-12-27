@@ -5,7 +5,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import { setImmediate as drain } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import type { DriverEvent, DriverSession, EngineAdapter } from '../contract.js';
-import type { BridgeClient } from '../consumers/bridge.js';
 import { assistantText } from '../consumers/turn.js';
 import { databaseFile, deliveryFixture, delta, percentiles, workload } from './deliveryPerformanceFixture.js';
 import { fakeAdapter } from './fake-adapter.js';
@@ -87,12 +86,10 @@ async function latencyArm(direct: boolean, restart: boolean) {
       if (event.kind === 'message') probe.receive(event.data);
     });
   }
-  const client: BridgeClient = { send(msg) { if (msg.t === 'event') probe.receive(msg.e); } };
   if (direct) live = await launch();
   else {
     await session.warm();
-    await f.bridge.handle(client, { t: 'subscribe', sessionId: session.sessionId,
-      after: { epoch: session.stream.epoch, seq: session.stream.seq } });
+    f.subscribe(session, event => { if (event.kind === 'message') probe.receive(event.data); });
   }
   return {
     async measure(id: string) {
@@ -103,14 +100,13 @@ async function latencyArm(direct: boolean, restart: boolean) {
       }
       const turn = { turnId: randomUUID(), messages: [{ messageId: id, source: 'user' as const,
         content: [{ type: 'text' as const, text: 'test' }] }] };
-      const send = { t: 'send', sessionId: session.sessionId, cwd: f.cwd, id, text: 'test', isNew: false };
       probe = firstDelta();
       published = firstDelta();
       const begin = performance.now();
       if (live) {
         if (restart) live = await launch();
         await live.prompt(turn);
-      } else await f.bridge.handle(client, send);
+      } else await session.send(turn.messages[0]);
       expect(starts).toBe(previousStarts + Number(restart));
       expect(probe.parts, '首增量丢失或次序错误').toEqual([id + '首', '尾']);
       if (!direct) expect(published.parts).toEqual(probe.parts);
@@ -120,7 +116,7 @@ async function latencyArm(direct: boolean, restart: boolean) {
   };
 }
 
-workload('同脚本直调与持久会话经 bridge 的热启动、重启首增量', async (large) => {
+workload('同脚本直调与持久会话经事件订阅 的热启动、重启首增量', async (large) => {
   const warmup = large ? 10 : 2, n = large ? 100 : 5;
   const results = [];
   for (const restart of [false, true]) {
@@ -192,20 +188,19 @@ async function batch(concurrency: number, total: number) {
     const { session } = await f.open('batch-' + i);
     await session.warm();
     const parts: string[] = [];
-    const client: BridgeClient = { send(msg) {
-      if (msg.t !== 'event') return;
-      const part = assistantText(msg.e);
-      if (part?.text) parts.push(msg.sessionId + '/' + part.text);
-    } };
-    const sessionId = session.sessionId;
-    await f.bridge.handle(client, { t: 'subscribe', sessionId, after: { epoch: session.stream.epoch, seq: session.stream.seq } });
+    f.subscribe(session, event => {
+      if (event.kind !== 'message') return;
+      const part = assistantText(event.data);
+      if (part?.text) parts.push(event.sessionId + '/' + part.text);
+    });
     const ids = Array.from({ length: perSession }, (_, j) => 'm' + (j * concurrency + i));
-    const messages = ids.map((id) => ({ t: 'send', id, sessionId, cwd: f.cwd, isNew: false, text: id.padEnd(1024, '.') }));
-    return { client, session, ids, messages, parts };
+    const messages = ids.map(messageId => ({ messageId, source: 'user' as const,
+      content: [{ type: 'text' as const, text: messageId.padEnd(1024, '.') }] }));
+    return { session, ids, messages, parts };
   }));
   const begin = performance.now();
   for (let i = 0; i < perSession; i += 4) {
-    await Promise.all(lanes.flatMap((lane) => lane.messages.slice(i, i + 4).map((msg) => f.bridge.handle(lane.client, msg))));
+    await Promise.all(lanes.flatMap((lane) => lane.messages.slice(i, i + 4).map((msg) => lane.session.send(msg))));
   }
   await drain();
   const ms = performance.now() - begin;
