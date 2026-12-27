@@ -1524,7 +1524,9 @@ async function assembleServer(
     },
   });
   manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
-  manager.setHandoffMail(msgId => sessionMessenger.mailState(msgId));
+  manager.handoffs.mail = id => sessionMessenger.mailState(id);
+  manager.handoffs.format = (...params) => sessionMessenger.handoffText(...params);
+  sessionMessenger.legacyFailure = (...params) => manager.legacyHandoffFailure(...params);
   const drain = new DrainController({
     manager: manager.coordinator,
     delegates: {

@@ -92,12 +92,11 @@ it('关库重开后说明与编号完整；准备和投递失败均可改选重�
   expect(() => store.advance(done, 'failed')).toThrow();
 });
 
-it('新回合作废说明，删除目标不删来源，清理来源不影响其他记录', () => {
+it('新回合作废说明，清理来源不影响其他记录', () => {
   const { store } = open();
   const start = store.begin('s', 'r');
   expect(store.reusable('s', 'turn')).toBeNull();
   const saved = store.prepare(start, description, target, 'turn')!;
-  store.purge(saved.targetS!);
   expect(store.reusable('s', 'turn')).toEqual(saved);
   expect(store.reusable('s', 'next')).toBeNull();
   expect(store.begin('s', 'r').state).toBe('interrupted');

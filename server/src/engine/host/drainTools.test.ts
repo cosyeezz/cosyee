@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { HandoffPref } from '@cosyee/shared';
-import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
+import { HANDOFF_INSTRUCTION } from '../../session/coordinator/handoffInstruction.js';
 import { DRAIN_STOP_REASONS } from '../../claude/runnerTypes.js';
 import { crashFixture, SID, until } from './crashFixture.js';
 

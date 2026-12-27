@@ -50,7 +50,7 @@ export const SESSION_SEND_TOOL = {
 export type SessionMsgMode = 'steer' | 'queue';
 
 export type SessionSendResult =
-  | { ok: true; msgId: string; sessionId: string; created?: boolean; remoteHandoff?: boolean }
+  | { ok: true; msgId: string; sessionId: string; created?: boolean }
   | { ok: false; error: string };
 
 /** 工具成功返回的文本：已有会话只给消息 id；新建时一并给出新会话 id */
@@ -76,7 +76,7 @@ export interface SessionMsgPayload {
   create?: boolean;
   /** 新建会话的目录；缺省时本机目标用发送方会话目录、跨机目标用对端协作工作空间（发送方解析后写入） */
   cwd?: string;
-  /** 交接任务（仅本机新建会话时由发送方消费 pendingHandoff 后带上）：新会话用的账号 / 模型 / 思考程度 */
+  /** 旧版本机交接信件携带的新会话设置 */
   handoff?: HandoffChoice;
   text: string;
   notesBundle?: NoteFile[];
@@ -116,11 +116,6 @@ export interface SessionMsgManager {
   sessionExists(id: string): Promise<boolean>;
   /** 本机会话的工作目录（内存或磁盘记录；找不到返回 null） */
   cwdOfSession(id: string): Promise<string | null>;
-  /** 一次性取走发送方本轮整理的目标设置。 */
-  takePendingHandoff?(sessionId: string, sent: { msgId: string; toId: string }): HandoffChoice | null;
-  takeRemoteHandoff?(sessionId: string, sent: { msgId: string; toId: string }): { files: NoteFile[]; fallback: string } | undefined;
-  /** 返回 true 表示本机交接设置已失效，结束这次投递并解除原会话的委派冻结。 */
-  rejectHandoffDelivery?(fromId: string, msgId: string, toId: string, error: unknown): boolean;
 }
 
 export interface SessionMsgPeers {
@@ -196,7 +191,15 @@ export class SessionMessenger {
     this.unsubFailed();
   }
 
-  /** 一封信走到哪了。没有记录 = 没写进信箱。跨机以写入发件箱为准，之后失败另有通知 */
+  /** 只处理升级前已入箱的交接。 */
+  legacyFailure?: (id: string, msgId: string, toId: string, error: unknown) => boolean;
+
+  handoffText(id: string, text: string, toId: string, msgId: string) {
+    const origin = { title: sanitizeSessionMsgTitle(this.titleOf(id) ?? ''), machine: this.peers.selfName(), sessionId: id };
+    this.db.insertLocalTurn({ msg_id: msgId, session_id: toId, origin: JSON.stringify(origin), created_at: Date.now() });
+    return appendSessionMsgFooter(text, origin, { handoff: true });
+  }
+
   mailState(msgId: string): 'pending' | 'done' | { error: string } | undefined {
     if (this.db.getMailOut(msgId)) return 'done';
     const mail = this.db.getMailIn(msgId);
@@ -245,12 +248,8 @@ export class SessionMessenger {
       if (creating) cwd = cwdRaw || undefined;
     }
 
-    // 账号和模型只在本机套用。跨机只从整理轮取文件，旧端仍可读消息正文。
     const msgId = randomUUID();
     const newSessionId = creating ? randomUUID() : toSession;
-    const sent = { msgId, toId: newSessionId };
-    const remote = creating && target ? this.manager.takeRemoteHandoff?.(fromSessionId, sent) : undefined;
-    const handoff = creating && !machineRaw ? (this.manager.takePendingHandoff?.(fromSessionId, sent) ?? null) : null;
     const payload: SessionMsgPayload = {
       msgId,
       fromSession: fromSessionId,
@@ -259,9 +258,7 @@ export class SessionMessenger {
       toSession: newSessionId,
       ...(creating ? { create: true } : {}),
       ...(cwd ? { cwd } : {}),
-      ...(handoff ? { handoff } : {}),
-      ...(remote ? { notesBundle: remote.files } : {}),
-      text: remote?.fallback ? `${message}\n\n${remote.fallback}` : message,
+      text: message,
       mode,
     };
     try {
@@ -271,7 +268,7 @@ export class SessionMessenger {
       return fail(`消息写入信箱失败：${errMsg(e)}`);
     }
     return creating
-      ? { ok: true, msgId, sessionId: newSessionId, created: true, ...(remote ? { remoteHandoff: true } : {}) }
+      ? { ok: true, msgId, sessionId: newSessionId, created: true }
       : { ok: true, msgId, sessionId: toSession };
   }
 
@@ -323,7 +320,7 @@ export class SessionMessenger {
           : {}),
       });
     } catch (e) {
-      if (handoff && this.manager.rejectHandoffDelivery?.(fromSession, msgId, toSession, e)) {
+      if (handoff && this.legacyFailure?.(fromSession, msgId, toSession, e)) {
         await this.reportFailure(mail, { msgId, toSession, reason: errMsg(e), fromSession });
         return { error: errMsg(e) };
       }

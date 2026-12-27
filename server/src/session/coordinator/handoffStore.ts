@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import type { DelegateNotification, HandoffChoice } from '@cosyee/shared';
 
 type Kind = 'handoff' | 'idle' | 'engine-switch';
 const states = ['writing', 'prepared', 'delivering', 'delivered', 'done', 'failed', 'cancelled', 'interrupted'] as const;
 type State = typeof states[number];
-type Target = Required<HandoffChoice>;
+type Target = HandoffChoice & { engine: NonNullable<HandoffChoice['engine']> };
 type Notice = Pick<DelegateNotification, 'conversationId' | 'toolUseId' | 'resultId'>;
 type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; error?: string };
 type Mail = 'pending' | 'done' | { error: string } | undefined;
@@ -54,13 +56,34 @@ function settings({ engine, account, model, effort }: Target): Target {
   return { engine, account, model, effort };
 }
 
+function occupied(db: DatabaseSync) {
+  const rows = db.prepare(`SELECT s FROM handoffs WHERE ${unfinished} AND kind='handoff'
+    AND json_extract(data,'$.error') IS NULL`).all();
+  return new Set(rows.map(row => String(row.s)));
+}
+
+/** 启动前整批只读，缺库、旧库无表与读取失败分开处理。 */
+export function readOccupied(file: string) {
+  if (!statSync(file, { throwIfNoEntry: false })) return new Set<string>();
+  const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+  const db = new sqlite.DatabaseSync(file, { readOnly: true });
+  try {
+    return db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoffs'").get() ? occupied(db) : new Set<string>();
+  } finally { db.close(); }
+}
+
 export class HandoffStore {
+  occupied() { return occupied(this.db); }
+
   private readonly db: DatabaseSync;
 
-  constructor(db: DatabaseSync) {
+  private readonly durable: <T>(work: () => T) => T;
+
+  constructor(db: DatabaseSync, durable?: <T>(work: () => T) => T) {
     this.db = db;
+    this.durable = durable ?? (work => work());
     // 两个连接同时推进时，短等先写方提交后再判断版本，保留调用方已有的等待设置。
-    if (!db.prepare('PRAGMA busy_timeout').get()?.timeout) db.exec('PRAGMA busy_timeout=100');
+    if (!durable && !db.prepare('PRAGMA busy_timeout').get()?.timeout) db.exec('PRAGMA busy_timeout=100');
     db.exec(`CREATE TABLE IF NOT EXISTS handoffs (
       id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, s TEXT NOT NULL, request_id TEXT NOT NULL,
       state TEXT NOT NULL, version INTEGER NOT NULL, target_s TEXT UNIQUE, message_id TEXT UNIQUE,
@@ -69,12 +92,29 @@ export class HandoffStore {
     CREATE UNIQUE INDEX IF NOT EXISTS handoffs_active ON handoffs(s) WHERE ${unfinished};`);
   }
 
+  lastTurn(s: string): string | undefined {
+    return this.db.prepare('SELECT id FROM turns WHERE s=? ORDER BY rowid DESC LIMIT 1').get(s)?.id as string | undefined;
+  }
+
   begin(s: string, requestId: string, writer?: string): HandoffRecord {
     const now = Date.now();
-    this.db.prepare(`INSERT INTO handoffs(id, kind, s, request_id, state, version, created_at, updated_at, data)
+    this.durable(() => this.db.prepare(`INSERT INTO handoffs(id, kind, s, request_id, state, version, created_at, updated_at, data)
       VALUES (?, 'handoff', ?, ?, 'writing', 0, ?, ?, ?) ON CONFLICT(s, request_id) DO NOTHING`)
-      .run(randomUUID(), s, requestId, now, now, JSON.stringify({ writer }));
+      .run(randomUUID(), s, requestId, now, now, JSON.stringify({ writer })));
     return decode(this.db.prepare('SELECT * FROM handoffs WHERE s=? AND request_id=?').get(s, requestId)!);
+  }
+
+  writer(expected: Expected, writer: string) {
+    if (expected.state !== 'writing') throw new Error('整理已结束');
+    return this.update(expected, 'writing', { writer });
+  }
+
+  interrupted() {
+    return this.db.prepare("SELECT DISTINCT s FROM handoffs WHERE state='interrupted' AND kind='handoff' AND json_valid(data) AND json_extract(data,'$.error') IS NOT NULL").all().map(row => String(row.s));
+  }
+
+  dismiss(s: string) {
+    this.db.prepare("UPDATE handoffs SET state='cancelled' WHERE s=? AND kind='handoff' AND state='interrupted'").run(s);
   }
 
   prepare(expected: Expected, description: string, target: Target, lastTurnId: string, notifications: readonly Notice[] = []) {
@@ -111,15 +151,15 @@ export class HandoffStore {
   // 单条 UPDATE 即一个原子事务。只在首次保存正文时分配两个编号，后续不从调用方快照回写。
   private update(expected: Expected, state: State, patch: Partial<Record<keyof Data, unknown>>): HandoffRecord | null {
     const preparing = expected.state === 'writing' && state === 'prepared';
-    const row = this.db.prepare(`UPDATE handoffs SET state=?, version=version+1, updated_at=?,
+    const row = this.durable(() => this.db.prepare(`UPDATE handoffs SET state=?, version=version+1, updated_at=?,
       target_s=coalesce(target_s, ?), message_id=coalesce(message_id, ?), data=json_patch(data, ?)
       WHERE id=? AND version=? AND state=? RETURNING *`).get(state, Date.now(), preparing ? randomUUID() : null,
-      preparing ? randomUUID() : null, JSON.stringify(patch), expected.id, expected.version, expected.state);
+      preparing ? randomUUID() : null, JSON.stringify(patch), expected.id, expected.version, expected.state));
     return row ? decode(row) : null;
   }
 
   reusable(s: string, lastTurnId: string): HandoffRecord | null {
-    const row = this.db.prepare(`SELECT * FROM handoffs WHERE s=? AND ${unfinished} AND state IN ('prepared','delivering')`).get(s);
+    const row = this.db.prepare(`SELECT * FROM handoffs WHERE s=? AND ${unfinished} AND kind='handoff' AND state IN ('prepared','delivering')`).get(s);
     if (!row) return null;
     const record = decode(row);
     // 投递中必须先核对信箱，不能作废后另建目标。
@@ -130,10 +170,10 @@ export class HandoffStore {
 
   /** 启动时先清理整理轮原件，再释放来源；投递不明时保留原编号等信箱裁定。 */
   recover(dropWriter: (s: string, writer: string) => void, delivery: (record: HandoffRecord) => 'sent' | 'unsent' | 'unknown',
-    latestTurnId: (s: string) => string | undefined | null) {
+    latestTurnId: (s: string) => string | undefined | null, active?: ReadonlyMap<string, unknown>) {
     const actions: { action: 'interrupt' | 'deliver' | 'confirm' | 'waitMailbox' | 'waitUser'; record: HandoffRecord }[] = [];
     for (const record of this.unfinished()) {
-      if (record.kind !== 'handoff') continue;
+      if (record.kind !== 'handoff' || active?.has(record.s)) continue;
       if (record.state === 'writing') {
         if (record.writer) dropWriter(record.s, record.writer);
         const stopped = this.failWriting(record, 'interrupted');
@@ -172,6 +212,6 @@ export class HandoffStore {
   }
 
   purge(s: string): void {
-    this.db.prepare('DELETE FROM handoffs WHERE s=?').run(s);
+    this.db.prepare('DELETE FROM handoffs WHERE s=? OR target_s=?').run(s, s);
   }
 }

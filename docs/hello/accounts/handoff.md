@@ -3,7 +3,8 @@ paths:
   - server/src/session/coordinator/handoff.ts
   - server/src/session/coordinator/handoffNote.ts
   - server/src/claude/runnerTypes.ts
-  - server/src/claude/handoff.ts
+  - server/src/session/coordinator/handoffInstruction.ts
+  - server/src/session/coordinator/handoffStore.ts
   - server/src/engine/host/mainEngine.ts
   - server/src/engine/runtime/session.ts
   - server/src/engine/adapters/
@@ -35,9 +36,9 @@ paths:
 
 ## 概要
 
-七引擎的 `TurnEndInfo` 携带 `turn.end.text`。待接线的 `saveHandoffNote` 只取最后一次工具之后的末条助手正文，排除思考和子代理；轮末全文须以当前正文为严格前缀，且去掉空白后不含本轮任何已识别的旧消息正文或工具前正文（同样去空白），才补尾。带新原生消息编号的思考也会切换消息，只有思考时不沿用上一条正文。空正文、中断、报错分开存原因，不生成目标。Claude 用消息编号；Pi 按原生消息起止归组；CodeBuddy、DSH、Kiro 用 ACP 消息编号；Codex 用 item 编号。实时增量和投影行的 `assistant_id` 与显示编号分离，合并块的 `assistant_start` 标记末条起点。Agy 及缺少原生编号的 ACP 分块仍按显示编号和工具边界判断；它们和 Codex 的思考没有原生消息编号，不据此切换。Codex 的 agentMessage、plan 和 Pi 的正文、思考在条目完成时只补发已流出文字之后的尾巴，全文相同或前缀不一致时不再发。当前生产仍走以下流程。
+七引擎的 `TurnEndInfo` 携带 `turn.end.text`。`saveHandoffNote` 只取最后一次工具之后的末条助手正文，排除思考和子代理；轮末全文须以当前正文为严格前缀，且去掉空白后不含本轮任何已识别的旧消息正文或工具前正文（同样去空白），才补尾。带新原生消息编号的思考也会切换消息，只有思考时不沿用上一条正文。空正文、中断、报错分开存原因，不生成目标。Claude 用消息编号；Pi 按原生消息起止归组；CodeBuddy、DSH、Kiro 用 ACP 消息编号；Codex 用 item 编号。实时增量和投影行的 `assistant_id` 与显示编号分离，合并块的 `assistant_start` 标记末条起点。Agy 及缺少原生编号的 ACP 分块仍按显示编号和工具边界判断；它们和 Codex 的思考没有原生消息编号，不据此切换。Codex 的 agentMessage、plan 和 Pi 的正文、思考在条目完成时只补发已流出文字之后的尾巴，全文相同或前缀不一致时不再发。
 
-「整理后交给新会话」：原会话先用「整理用」的账号 / 模型把未完成的工作写成交接说明，再用 `session_send`（不传 `session_id`）新建会话，新会话首轮就用「新会话用」的账号 / 模型继续。
+「整理后交给新会话」：原会话先用「整理用」的账号 / 模型把未完成的工作写成交接说明，程序保存说明并新建会话，新会话首轮就用「新会话用」的账号 / 模型继续。
 
 - **入口**：标题下方操作行的「交给新会话」按钮（`SessionHeader` 的 `onHandoff`，在工作目录与终端按钮之后）；左侧会话行「⋯」菜单的「交给新会话…」（`RowAccountMenu.onHandoff`，在「切换账号」之后；只有一个账号时也有）；停止提示条下拉选「整理到新会话执行」后的「设置」（`StopNotice` 的 `onHandoff`，打开 settings 模式）。
 - **交接框** `web/src/ui/header/HandoffDialog.tsx`：两组「整理用 / 新会话用」，顶部「当前会话 {账号}」；每组有账号（项目 `Select`，选项用 `AccountAvailRow` 显示能不能用、标「当前」「推荐」，低于 5% 出警告）、模型、思考程度下拉（都不用原生 `<select>`）；初开、切账号或切类型都不预取模型，展开某组模型下拉才经 `onNeedModels` 加载该目标，关框或切换目标后旧回包不覆盖新选择。两组都须有模型，目录未加载时只沿用该账号已有的合法模型映射，不借用其他账号的选择；Pi 没有加载回调且缺表时仍阻止确认。非 Claude 目录已加载为空时不能提交；非空时按精确 ID 核对，已移除的模型回落到可用的账号默认，若仍不在目录则取目录默认项或首项。显示和提交都用 `resolveGroup`。模型选项在 `modelPick.ts`，强度选项在 `core/effort.ts`。Codex 强度下拉只列实际档位，默认项标模型实际默认，未知不补档；换号框同规则。主轮执行中也能确认。提示按当前委派数区分等待子代理和等待主会话安全点，重连时不拿旧快照阻止提交。提交失败错误显示在框内、不关框。按钮 [取消][交给新会话]。**跨引擎类型**：给了 `targets`（`useSessionAccount` 总会给）时「新会话用」组顶部有「类型」下拉控件（`DraftEnginePicker` 遍历 `MAIN_ENGINE_IDS` 中的全部主会话引擎），「整理用」始终是原会话类型（`sourceEngine`，原会话要 resume 写交接说明）。切类型后账号换成该类型的（原类型优先原账号，其它类型取 `recommendAccount` 额度最多的），模型 / 思考程度取该类型的默认；账号列表没读到显示「正在读取账号…」，没有可用账号显示警告并禁用主按钮；只有同类型才把原账号标「当前」（各引擎账号 id 可能重名）。提交的 `target` 带 `engine`。`mode='settings'`（提示条「设置」打开）：标题「整理到新会话执行 · 设置」，按钮 [取消][保存]，只保存不执行、不受执行中限制，调 `api.saveHandoffPref` → `PUT /api/handoff-prefs/:account`（账号须为 `default` 或已登记账号）。
@@ -49,8 +50,8 @@ paths:
 - **等待与取消**　`Manager.startHandoff` 等待时返回 202 和 `{ok:true,wrapping:数量}`。按 `DelegateJobs.list()` 统计运行、恢复、暂停待恢复的前后台委派，已接收的任务自然执行。主轮和委派同时就绪就整理，无空闲时长要求和交接超时。WS `handoff` 在订阅和重连时补发，`wrapping.remaining=0` 表示只等主会话安全点。同路径 DELETE 只在等待时取消，解除冻结，已有委派照常执行。
 - **交接暂存**　交接前已排队和后来新增的用户消息留在原会话，结束后放行。信箱持久记录 `handoff`，叠加的原因保存在 `meta.holdReasons`。交接结束只解除交接扣，其他原因仍阻止投递；未预留的暂存消息可以撤回。
 - **断电恢复**　原会话未完成的整理不能重发：在旧发送意图迁移前，按整理消息编号在同一事务清掉对应的未决回执、旧发送意图与中断回合。目标会话的首条如果已受理但还没建会话行，按信箱中的开场绑定恢复，不把状态点当作已经执行的回合。取消后返回的旧整理任务不能覆盖接替者。
-- **整理与投递**　复核配置后进入 `preparing`，取消原请求自动重试。同账号用 `applyModelToSession`，换号走 `performAccountSwitch`。由 `handoffDigest` 汇总去重的结果，与纪要复制标记一起传给 `buildHandoffInstruction`，以 system 来源发送。目标设置随本次交接保留，不按时间失效。写信箱失败可在本轮内重试。本机实际创建后确认结果并推送 `done` 和 `newSessionId`。取消或失败会补投待送达通知。目标信箱已受理同编号时，只补恢复资格和原会话的送达确认，不重写目标配置。整理指令等系统头受理后才返回。目标受理后即开始保存委派结果确认；确认落盘、整理轮结束两件事都完成后才结束交接意图、放行原会话。
-- **新会话套用与纪要提示**：原会话调 `session_send` 不带 `session_id` 也不带 `machine` 时，`SessionMessenger.send` 调 `Manager.takePendingHandoff` 取出 target 放进 `session.msg` 的 `handoff` 字段；接收方只信本机发来的 `handoff`（跨机消息不能指定本机新会话的账号 / 模型），`deliverSessionMessage` 新建会话时按 `handoff.engine ?? 原会话引擎` 建：Claude 走 `applyHandoffTarget` 绑定账号并写模型配置，带交接来源、已接入账号服务或指定 `strictAccount` 时目标复核失败即拒绝，不能改派默认账号；Agy / Codex / Pi 独立构造 `{engine, model, effort}` 后 `validateSessionConfig` 绑定账号：Codex 接受 `CODEX_EFFORTS` 或 `'default'`（缺省/非法落 `'default'`），Agy 仍限 low..xhigh（缺省/非法落 `medium`），Pi 按目标模型元数据保留动态 effort（安全语法；缺省用模型 defaultEffort/声明顺序首选，efforts 为空时用 none，不补四档）并按模型表再校验。来源行后的说明行换成交接文案（`appendSessionMsgFooter(..., {handoff:true})`）。有纪要时整理指令设 `notesCopied`，不列全文；`deliverSessionMessage` 新建时复制整个目录并通过 `queueInitNote` 注入 `HANDOFF_NOTES_COPIED_NOTE`。空目录或复制失败用 `HANDOFF_DECISIONS_NOTE`，晚到的复制失败另补原纪要。普通新建不复制。`handleMsg` 把 `fromSession` 作为 `handoffFrom` 传入，`deliverSessionMessage` 经 `PlanStore.setHandoffOrigin` 写持久化 `handoffOrigins[新会话id]={sessionId:原会话id}`（清洗、条数上限同 `planOrigins`，`forget` 时清理）；普通本机新建另写 `sendOrigins`。会话摘要 `SessionSummary.origin` 按 plan、handoff、send 的优先顺序下发，侧栏据此把原会话收在新会话下。
+- **整理与投递**　复核配置后进入 `preparing`，取消原请求自动重试。同账号用 `applyModelToSession`，换号走 `performAccountSwitch`。由 `handoffDigest` 汇总去重的结果，与纪要复制标记一起传给 `buildHandoffInstruction`，以 system 来源发送。目标设置随本次交接保留，不按时间失效。`HandoffStore` 共享引擎库连接，外部动作前以 FULL 同步提交。一次保存说明、最后回合、目标设置、两个编号和委派通知引用，再按固定编号投递。失败后用户再次发起可改选目标并复用说明，有新回合则重写。重启后先核对目标信箱；已受理只补确认，尚未受理且原会话没新回合、没有报告过失败才续投。删除来源或目标时清除关联记录。本机实际创建后确认结果并推送 `done` 和 `newSessionId`。取消或失败会补投待送达通知。目标信箱已受理同编号时，只补恢复资格和原会话的送达确认，不重写目标配置。整理指令等系统头受理后才返回。目标受理后即开始保存委派结果确认；确认落盘、整理轮结束两件事都完成后才结束交接意图、放行原会话。
+- **新会话套用与纪要提示**：`Handoff.deliverSaved` 将目标设置和带来源的说明交给新会话信箱；接收方只信本机发来的 `handoff`（跨机消息不能指定本机新会话的账号 / 模型），`deliverSessionMessage` 新建会话时按 `handoff.engine ?? 原会话引擎` 建：Claude 走 `applyHandoffTarget` 绑定账号并写模型配置，带交接来源、已接入账号服务或指定 `strictAccount` 时目标复核失败即拒绝，不能改派默认账号；Agy / Codex / Pi 独立构造 `{engine, model, effort}` 后 `validateSessionConfig` 绑定账号：Codex 接受 `CODEX_EFFORTS` 或 `'default'`（缺省/非法落 `'default'`），Agy 仍限 low..xhigh（缺省/非法落 `medium`），Pi 按目标模型元数据保留动态 effort（安全语法；缺省用模型 defaultEffort/声明顺序首选，efforts 为空时用 none，不补四档）并按模型表再校验。来源行后的说明行换成交接文案（`appendSessionMsgFooter(..., {handoff:true})`）。有纪要时整理指令设 `notesCopied`，不列全文；`deliverSessionMessage` 新建时复制整个目录并通过 `queueInitNote` 注入 `HANDOFF_NOTES_COPIED_NOTE`。空目录或复制失败用 `HANDOFF_DECISIONS_NOTE`，晚到的复制失败另补原纪要。普通新建不复制。程序传入 `handoffFrom`，`deliverSessionMessage` 经 `SessionStore.setOrigin` 写持久化 `handoffOrigins[新会话id]={sessionId:原会话id}`（清洗、条数上限同 `planOrigins`，`forget` 时清理）；普通本机新建另写 `sendOrigins`。会话摘要 `SessionSummary.origin` 按 plan、handoff、send 的优先顺序下发，侧栏据此把原会话收在新会话下。
 - **额度到点自动动作**。只有 `rate_limit` 且 `waiting` 时才能通过 `POST /api/sessions/:id/retry-action` 设置 `retry / handoff / switch / compact`，服务端广播并落盘。选择 `retry` 清除 `onReset`。
   - `compact` 需同时传 `compact: {account, model}`，保存为 `onResetCompact`。取消或改选其它动作清除目标。立即执行用 WS `retry.compact`，与到点执行共用[额度压缩流程](quota.md)。
   - `onReset==='handoff'` 到点即登记，不要求原会话空闲。`Retry.reset` 调用 Manager 提供的 `handoff` 动作，按 `resetHandoffRequest` 选取配置（两组都取原账号交接记忆，target 按其 `engine` 校验，账号失效时整理 = 原账号 + 会话当前模型、新会话 = 原账号 + 该账号默认模型），失败时 stop 转 `stopped`，原因「交接失败：…」。
@@ -70,7 +71,7 @@ paths:
 
 - 到点交接与「立即执行」都按交接设置（记忆）的两组执行，「设置」只保存；服务端 `resetHandoffRequest` 与前端 `resetHandoffChoices` 必须同规则，否则小字和实际执行不一致。
 - 交接框默认值只在挂载时算：prefs 没读到就挂载会用错默认值，所以 `useSessionAccount` 等 `handoffPrefs` 返回后才渲染框。
-- `handoff` 字段只在本机新建时生效：带 `session_id` 的 `session_send` 不消费待交接记录；整理轮跨机新建只传纪要包和兼容正文，不传目标设置，以写入发件箱为准；接收方对跨机来的 `handoff` 直接忽略。
+- `handoff` 字段只在本机新建时生效：整理轮禁止用 `session_send` 新建本机或跨机会话，仍可发给已有会话；旧端 `notesBundle` 仍可接收；接收方对跨机来的 `handoff` 直接忽略。
 
 ## 关键变更
 

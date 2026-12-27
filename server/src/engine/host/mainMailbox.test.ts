@@ -526,7 +526,7 @@ for (const reason of ['handoff', 'switch'] as const) {
     f.clear();
     const n = f.boot(copy, { manualMailbox: true });
     const lane = n.dual.local.mailbox;
-    n.manager.setHandoffMail(() => 'pending');
+    n.manager.handoffs.mail = () => 'pending';
     await n.manager.coordinator.recovery.openMailbox();
     if (action === '用户发送') await n.manager['sendInternal'](SID, n.cwd, '新消息', CONFIG, { msgId: third });
     else if (action === '跨会话发送') await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
@@ -566,7 +566,7 @@ it.each(['handoff', 'switch'] as const)('断电时队列为空，%s 未接管前
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
   const lane = n.dual.local.mailbox;
-  n.manager.setHandoffMail(() => 'pending');
+  n.manager.handoffs.mail = () => 'pending';
   await n.manager.coordinator.recovery.openMailbox();
   await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
   await lane.whenIdle(SID);
@@ -616,7 +616,7 @@ it.each(['排空', '交接'])('普通压缩恢复遇到%s，结束后接着压�
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
   const lane = n.dual.local.mailbox;
-  n.manager.setHandoffMail(() => 'pending');
+  n.manager.handoffs.mail = () => 'pending';
   await n.manager.coordinator.recovery.openMailbox();
   if (flow === '排空') n.manager.coordinator.setHoldForRestart(true);
   await n.mainMailbox.start();
@@ -661,7 +661,7 @@ it('交接说明投递失败后重启：接管当场收尾并放行队尾', asyn
   await h.close();
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
-  n.manager.setHandoffMail(() => ({ error: '目标会话创建失败' }));
+  n.manager.handoffs.mail = () => ({ error: '目标会话创建失败' });
   await n.manager.coordinator.recovery.openMailbox();
   expect(n.dual.local.mailbox.holdReasons(SID)).toContain('handoff');
   await n.mainMailbox.start();

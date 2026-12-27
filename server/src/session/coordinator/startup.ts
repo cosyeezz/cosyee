@@ -78,8 +78,19 @@ export class Startup extends Recovery {
     if (this.closed) return;
     const { mailbox, store } = this.p.dual.local;
     const routes = this.startupRoutes, permits = this.startupPermits;
+    const savedHandoffs = new Set<string>();
     // 旧整理指令不能被普通发送意图迁移抢先变成待投正文。
     if (mailbox.gateClosed) {
+      for (const record of this.p.dual.local.handoffs.unfinished()) {
+        if (record.kind !== 'handoff' || this.host.flow(record.s).handoff) continue;
+        try {
+          if (record.state === 'writing' && record.writer) this.p.dropWriter(record.s, record.writer);
+          if (!record.error) savedHandoffs.add(record.s);
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          mailbox.isolate(record.s);
+        }
+      }
       for (const { session, data } of this.recoveryIntents<{ writer?: string }>('handoff')) {
         if (!data.writer || this.host.flow(session).handoff) continue;
         try { this.p.dropWriter(session, data.writer); }
@@ -94,6 +105,7 @@ export class Startup extends Recovery {
       routes.clear();
       permits.clear();
       this.drains.pendingFlows.clear();
+      for (const id of savedHandoffs) this.drains.pendingFlows.set(id, new Set(['handoff']));
       const planSession = (id: string) => {
         const row = store.get(id);
         const first = mailbox.opening(id);

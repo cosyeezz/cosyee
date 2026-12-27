@@ -44,7 +44,7 @@ export interface DrainPorts {
   mailbox(): Pick<SessionMailbox, 'holdReasons' | 'setFlowHolds' | 'pendingSessions' | 'hasPending' | 'directoryPending'> | undefined;
   dots(): Pick<DotState, 'markInflight' | 'clearInflight' | 'getInflight'>;
   flow(id: string): { switching: boolean; handoff: boolean; quota: boolean; paused: boolean; compact: boolean;
-    purge?: boolean; exclusive?: string; replacing?: Promise<void>; internalSwitch?: boolean; nativeCompact?: boolean; unknown?(): boolean };
+    purge?: boolean; exclusive?: string; replacing?: Promise<void>; internalSwitch?: boolean; nativeCompact?: boolean; coldHandoff?(): boolean; unknown?(): boolean };
   abort(id: string): void;
   wake(id?: string): void;
   drop(id: string): void;
@@ -91,7 +91,7 @@ export class Drains {
     if (f.purge) held.push('purge');
     if (f.exclusive) held.push({ exclusive: f.exclusive });
     if (f.quota) held.push('quota-compact');
-    if (f.handoff) held.push('handoff');
+    if (f.handoff || f.coldHandoff?.()) held.push('handoff');
     if (f.switching && !f.internalSwitch) held.push('switch-account');
     if (f.replacing && !f.switching) held.push('replace');
     const local = this.gates.get(id)?.local;

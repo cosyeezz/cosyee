@@ -9,6 +9,7 @@ import { setupFault } from '../runtime/ready.js';
 import type { ForkIntent } from '../runtime/operations.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime, MainMailboxHost } from './localTypes.js';
 import { readHasAnyTurn, readRecord } from '../runtime/store.js';
+import { readOccupied } from '../../session/coordinator/handoffStore.js';
 import { createV2MainEngine, type LocalMainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
 import { startInputs } from './appResources.js';
 
@@ -130,6 +131,19 @@ export class DualApplication {
 
   /** 只查已打开的库，不为此启动引擎服务 */
   record(id: string) { return this.disposed ? undefined : this.runtime?.store.get(id); }
+
+  private coldHandoffs?: Set<string>;
+
+  /** 只在启动接管前使用，目录整批复用同一份来源清单。 */
+  pendingHandoff(id: string) {
+    if (this.disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎服务已关闭');
+    try {
+      this.coldHandoffs ??= this.runtime?.handoffs.occupied() ?? (this.database ? readOccupied(this.database) : new Set<string>());
+      return this.coldHandoffs.has(id);
+    } catch {
+      throw fault('ENGINE_UNAVAILABLE', '暂时无法确认会话交接记录');
+    }
+  }
 
   /** 判定草稿是否还有任意回合，包括已结束回合。不启动引擎服务。 */
   hasAnyTurn(id: string): boolean {

@@ -202,6 +202,11 @@ export class Store {
     }
   }
 
+  /** 装配同库组件，外部动作前的写入沿用投递预留的持久性。 */
+  attach<T>(create: (db: DatabaseSync, durable: <R>(work: () => R) => R) => T): T {
+    return create(this.db, work => this.reserveTransaction(work));
+  }
+
   private sql(query: string, fresh = false) {
     if (fresh) return this.db.prepare(query);
     let statement = this.statements.get(query);

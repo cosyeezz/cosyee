@@ -22,7 +22,7 @@ import {
   UNUSABLE_CLOUD_SKILL_NAMES,
 } from '../capabilities/skillMode.js';
 import type { ConfigureResult, EngineSessionInfo, SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
-import { Handoff, activeDelegates, type ActiveHandoff, type HandoffOptions, type HandoffMail, type HandoffPorts } from '../session/coordinator/handoff.js';
+import { Handoff, activeDelegates, type ActiveHandoff, type HandoffOptions, type HandoffPorts } from '../session/coordinator/handoff.js';
 import { isMainEngineId, setupIssueOf, type SetupIssue } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
@@ -113,7 +113,7 @@ import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosy
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
-import { HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE } from './handoff.js';
+import { HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE } from '../session/coordinator/handoffInstruction.js';
 import { AutoTitle, titleSeedText, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
@@ -763,6 +763,7 @@ export class Manager {
       defaultFallbackConfig: (...params) => this.defaultFallbackConfig(...params),
       defaultConfigForAccount: (...params) => this.defaultConfigForAccount(...params),
       decisionsOf: (...params) => this.decisionsOf(...params),
+      deliver: params => this.deliverSessionMessage(params),
       sendInternal: (...params) => this.sendInternal(...params),
       get accounts() { return !!host.accounts; },
       needsModels: (engine, account) => engine !== 'claude' && this.engineAccount?.(engine, account)?.id === account && this.hasModelLoader(engine),
@@ -1086,7 +1087,8 @@ export class Manager {
       facts: id => ({ prompt: this.dots.hasAttention(id), stop: this.stops?.get(id)?.state }),
       flow: id => {
         const change = this.activeAccountSwitches.get(id);
-        return { switching: !!change && !change.committed, internalSwitch: change?.internal, handoff: this.activeHandoffs.has(id),
+        return { switching: !!change && !change.committed, internalSwitch: change?.internal,
+          handoff: this.activeHandoffs.has(id), coldHandoff: () => !this.coordinator.recovery.recoveryStarted && this.dual.pendingHandoff(id),
           purge: this.purging.has(id), exclusive: this.exclusiveOps.get(id), replacing: this.replacingRunner.get(id),
           unknown: () => {
             const box = this.dual.opened?.mailbox;
@@ -2042,42 +2044,15 @@ export class Manager {
     return ['pending', 'held', 'unknown', 'delivering'].includes(this.dual.local.mailbox.messageState(sessionId, msgId));
   }
 
-  /** 查交接说明有没有写进信箱、投递结果如何。没写进去返回 undefined */
-  setHandoffMail(fn: (msgId: string) => HandoffMail): void {
-    this.handoffs.mail = fn;
+  setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null): void {
+    this.sessionSender = fn;
   }
 
-  /** 注入会话间消息发送入口（session_send 工具） */
-  setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null): void {
-    this.sessionSender = fn && (async (id, args) => {
-      const active = this.activeHandoffs.get(id);
-      // 发往已有会话或整理轮开始前的跨机消息，不是交接。
-      if (!active || (typeof args.session_id === 'string' && args.session_id.trim()) ||
-          (!active.writer && typeof args.machine === 'string' && args.machine.trim())) return fn(id, args);
-      const pending = active.pending;
-      if (!active.writer) return { ok: false, error: '尚未开始整理交接说明' };
-      if (active.sending || !pending) return { ok: false, error: '交接说明已发送或正在发送，请勿重复新建会话' };
-      active.sending = true;
-      let result: SessionSendResult | undefined;
-      try {
-        result = await fn(id, args);
-        if (result.ok) {
-          active.msgId = result.msgId;
-          // 跨机没有本地投递回调，以持久化入箱为准，失败仍走信箱通知。
-          if (result.remoteHandoff) this.handoffs.handoffDelivery(id, result.msgId, result.sessionId);
-        }
-        return result;
-      } finally {
-        active.sending = false;
-        // session_send 先取走设置再写信箱，写失败后本轮仍可重试。
-        if (!result?.ok && this.activeHandoffs.get(id) === active) {
-          active.pending = pending;
-          active.msgId = active.toId = undefined;
-          this.handoffs.saveHandoff(id, active, 'writing');
-          if (active.writerEnded) this.handoffs.failHandoff(id, active, '交接说明发送失败');
-        }
-      }
-    });
+  sendSessionMessage(id: string, args: Record<string, unknown>): Promise<SessionSendResult> {
+    if (this.activeHandoffs.get(id)?.writer && !(typeof args.session_id === 'string' && args.session_id.trim())) {
+      return Promise.resolve({ ok: false, error: '交接说明由程序发送，请直接作为最后一条回复输出' });
+    }
+    return this.sessionSender?.(id, args) ?? Promise.resolve({ ok: false, error: '会话间消息暂不可用' });
   }
 
   /** 本机是否有这个会话（内存里有 cwd 或磁盘记录找得到） */
@@ -2322,32 +2297,6 @@ export class Manager {
       console.warn('[notes] 读取交接纪要失败', id, error);
       return '';
     }
-  }
-
-  /** 跨机只消费正在整理的交接，不把本机账号设置发往对端。 */
-  takeRemoteHandoff(id: string, sent?: { msgId: string; toId: string }) {
-    if (!this.activeHandoffs.get(id)?.sending || !this.takePendingHandoff(id, sent)) return;
-    const fallback = this.handoffNotesText(id);
-    try {
-      return { files: this.decisionStore?.notes.exportBundle(id) ?? [], fallback };
-    } catch (error) {
-      console.warn('[notes] 导出纪要失败', id, error);
-      return { files: [], fallback };
-    }
-  }
-
-  /** 一次性消费本次交接的目标。长时间整理不会让设置失效。 */
-  takePendingHandoff(id: string, sent?: { msgId: string; toId: string }): HandoffChoice | null {
-    const active = this.activeHandoffs.get(id);
-    if (!active?.pending) return null;
-    const target = active.pending;
-    if (sent) {
-      // 先记下信的编号再写信箱，断电后凭它查有没有写进去。
-      this.handoffs.saveHandoff(id, { ...active, ...sent }, 'sending');
-      Object.assign(active, sent);
-    }
-    active.pending = undefined;
-    return target;
   }
 
   /** 某账号下的默认模型 / 思考程度：accountConfigs[账号] → defaults → 第一个可用模型（与 alignConfigToAccount 同一套） */
@@ -2727,7 +2676,7 @@ export class Manager {
         this.checkRunnerAccount(id, runner);
         active.writer = runner;
         active.writerMessageId = messageId;
-        this.handoffs.saveHandoff(id, active, 'writing');
+        this.handoffs.beginWriting(id, active, messageId);
       }
       await runner.send(compact ? text.trim() : text, config, messageId, opts.mode, compact ? 'compact-request' : opts.origin, opts.source);
       return;
@@ -4040,7 +3989,7 @@ export class Manager {
         vault: this.vault, cards: this.vaultCards, currentTurnUserId: () => this.currentTurnUserId(id),
       } : undefined,
       sessionSend: (fromId, args) =>
-        this.sessionSender ? this.sessionSender(fromId, args) : Promise.resolve({ ok: false as const, error: '会话间消息暂不可用' }),
+        this.sendSessionMessage(fromId, args),
       ...(this.evolve ? { evolve: this.evolve } : {}),
       ...(this.promptStore ? { promptStore: this.promptStore } : {}),
       ...(this.decisionStore ? { decisionStore: this.decisionStore } : {}),
@@ -6207,7 +6156,11 @@ export class Manager {
         remove: (id: string, cwd?: string) => {
           if (locked.has(id) && this.purging.has(id)) {
             this.coordinator.pendingFlows.delete(id);
-            this.dual.local.mailbox.forget(id);
+            const { store, mailbox, handoffs } = this.dual.local;
+            store.transaction(() => {
+              handoffs.purge(id);
+              mailbox.forget(id);
+            });
           }
           // 冷会话也要保留位置到 forgetSession 清完纪要之后。
           if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
@@ -6382,6 +6335,7 @@ export class Manager {
         this.dots.markUnread(id);
       }
     }
+    this.handoffs.recoverSaved();
     for (const { session: id } of recovery.recoveryIntents('handoff')) {
       try {
         this.handoffs.recoverHandoff(id);
@@ -6622,7 +6576,7 @@ export class Manager {
   }
 
   /** 本机信箱投递时目标已失效，重复分发同一个目标无法恢复。临时故障仍由信箱重试。 */
-  rejectHandoffDelivery(id: string, msgId: string, toId: string, error: unknown): boolean {
+  legacyHandoffFailure(id: string, msgId: string, toId: string, error: unknown): boolean {
     const invalidTarget = error instanceof EngineUnavailableError || (error instanceof HttpError &&
       ([400, 404, 410].includes(error.status) || (error.status === 409 && error.message === ACCOUNT_UNAVAILABLE)));
     if (!invalidTarget) return false;

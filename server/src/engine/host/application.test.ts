@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { HandoffStore } from '../../session/coordinator/handoffStore.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -816,6 +817,65 @@ it.each(['idle', 'replaced', 'running', 'queued', 'other-work'] as const)(
     }
   },
 );
+
+it.each(['缺库', '整理中', '损坏'])('冷目录和占用查询不启动引擎：%s', async scenario => {
+  const { manager, dual, database } = fixture();
+  if (scenario === '整理中') {
+    const store = new Store(database);
+    try { store.attach((db, durable) => new HandoffStore(db, durable)).begin(id, 'request'); }
+    finally { store.close(); }
+  } else if (scenario === '损坏') writeFileSync(database, 'invalid');
+  const query = () => manager.coordinator.occupants(id);
+  if (scenario === '损坏') expect(query).toThrow('暂时无法确认会话交接记录');
+  else {
+    expect(query().includes('handoff')).toBe(scenario === '整理中');
+    expect(manager.coordinator.directoryState()(id) === 'handing-off').toBe(scenario === '整理中');
+  }
+  expect(dual.opened).toBeUndefined();
+  expect(existsSync(database)).toBe(scenario !== '缺库');
+  await manager.shutdown();
+  await dual.dispose();
+});
+
+it('交接准备与投递前的持久化独占 FULL 根事务，提交后恢复 NORMAL', async () => {
+  const { manager, dual } = fixture(false, true);
+  const { store, handoffs } = dual.local;
+  const db = store['db'];
+  const sync = () => db.prepare('PRAGMA synchronous').get()?.synchronous;
+  const levels: unknown[] = [];
+  db.function('observe_handoff', () => { levels.push(sync()); return 1; });
+  db.exec(`CREATE TEMP TRIGGER observe_handoff AFTER UPDATE ON handoffs BEGIN SELECT observe_handoff(); END`);
+  try {
+    const writing = handoffs.begin(id, 'req');
+    expect(() => store.transaction(() => handoffs.writer(writing, 'wrong'))).toThrow();
+    const saved = handoffs.prepare(writing, '说明', { engine: 'claude', account: 'a', model: 'sonnet', effort: 'medium' }, 'turn')!;
+    expect(handoffs.advance(saved, 'delivering')?.state).toBe('delivering');
+    expect(levels).toEqual([2, 2]);
+    expect(sync()).toBe(1);
+  } finally {
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it.each(['来源', '目标'])('永久删除交接%s同时清理待重试记录，关闭引擎库后不能再写', async side => {
+  const { manager, dual } = fixture(false, true);
+  const { handoffs } = dual.local;
+  try {
+    const saved = handoffs.prepare(handoffs.begin(id, 'req'), '说明', {
+      engine: 'claude', account: 'a', model: 'sonnet', effort: 'medium',
+    }, 'turn')!;
+    handoffs.advance(saved, 'failed');
+    const removed = side === '来源' ? id : saved.targetS!;
+    const guard = await manager.preparePurge([removed]);
+    try { guard.remove(removed); } finally { guard.release(); }
+    expect(handoffs.unfinished()).toEqual([]);
+  } finally {
+    await manager.shutdown();
+    await dual.dispose();
+  }
+  expect(() => handoffs.begin(id, 'closed')).toThrow();
+});
 
 it('keeps the store available until an admitted permanent deletion has released its group', async () => {
   const { manager, dir, dual } = fixture(false, true);
