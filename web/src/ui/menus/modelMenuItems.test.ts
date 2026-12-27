@@ -37,7 +37,23 @@ describe('buildModelMenu', () => {
     expect(find(itemsQ, 'effort').submenu!.map((e) => e.key)).toEqual(['hint', 'e:low', 'e:max']);
   });
 
-  it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s：列表没到时写加载中；模型没有档位就不显示强度，有档位时多一项默认', (engine) => {
+  it('Kiro 不显示服务端拒绝的强度', () => {
+    const own = { ...cfg, engine: 'kirocli' as const, model: 'a', effort: 'default' };
+    const list = [{ value: 'a', displayName: 'A', efforts: ['high'] }];
+    expect(buildModelMenu(own, vi.fn())[0]?.key).toBe('loading');
+    expect(find(buildModelMenu(own, vi.fn(), true, { list }), 'effort')).toBeUndefined();
+    expect(modelSummary(own, { list })).toBe('A');
+  });
+
+  it.each(['codebuddy', 'dsh'] as const)('%s 保留安全的模型自定义档位，过滤重复和非法值', engine => {
+    const list = engineModels({ models: [{ id: 'a', name: 'A', efforts: ['custom', 'low', 'custom', 'bad value', 'default'] }] }, engine)!;
+    expect(list[0]?.efforts).toEqual(['low', 'custom']);
+    const items = buildModelMenu({ engine, model: 'a', effort: 'custom' }, vi.fn(), false, { list });
+    expect(find(items, 'effort').submenu!.map(e => e.key)).toEqual(['hint', 'e:default', 'e:low', 'e:custom']);
+    expect(find(find(items, 'effort').submenu!, 'e:custom').checked).toBe(true);
+  });
+
+  it.each(['codebuddy', 'dsh'] as const)('%s：列表没到时写加载中；模型没有档位就不显示强度，有档位时多一项默认', (engine) => {
     const own = { ...cfg, engine, model: 'a', effort: 'default' as const };
     expect(buildModelMenu(own, vi.fn(), true, {})).toEqual([expect.objectContaining({ kind: 'text', text: '正在加载模型…' })]);
     const list = engineModels({ models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B', efforts: ['low', 'high'] }] }, engine)!;
@@ -154,6 +170,8 @@ describe('buildModelMenu', () => {
       ['e:none', '关闭'],
       ['e:vendor/custom', 'vendor/custom'],
     ]);
+    expect(sub.at(-1)?.disabled).toBe(true);
+    expect(sub.at(-1)?.onSelect).toBeUndefined();
   });
 
   it('Pi 列表缺失显示加载中、空列表显示暂无模型；模型被移除时不伪装支持；非 Pi 保持旧行为', () => {

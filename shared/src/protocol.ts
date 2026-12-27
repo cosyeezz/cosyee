@@ -21,7 +21,7 @@ export { makeSubagentAccountPatch, applySubagentAccountPatch } from './subagentA
 // ───────────── 基础数据 ─────────────
 
 /**
- * 思考强度：Claude 仍只用 low..max；Codex 另支持 none..persistent；'default' 仅主会话 Codex 的「跟随模型默认」占位。
+ * 思考强度：Claude 仍只用 low..max；Codex 另支持 none..persistent；'default' 是主会话 Codex 等的「跟随模型默认」占位。
  * 保留已知档位的自动补全；Pi 等引擎可按模型返回声明顺序的动态档位
  */
 export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'none' | 'minimal' | 'ultra' | 'persistent' | 'default' | (string & {});
@@ -55,13 +55,13 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
 
 /** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
 export const MAIN_ENGINES = {
-  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true },
-  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true },
-  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2 },
-  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6 },
-  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4 },
-  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH' },
-  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro' },
+  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
+  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2, model: { mode: 'extended' } },
+  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6, model: { mode: 'dynamic' } },
+  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4, model: { mode: 'declared' } },
+  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH', model: { mode: 'declared' } },
+  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', model: { mode: 'defaultOnly' } },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
 export interface VmCliStatus {
@@ -92,29 +92,34 @@ export function isMainEngineId(v: unknown): v is MainEngineId {
   return typeof v === 'string' && (MAIN_ENGINE_IDS as readonly string[]).includes(v);
 }
 
-const FIXED_MAIN_EFFORTS: Partial<Record<MainEngineId, readonly string[]>> = {
-  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
-  agy: ['low', 'medium', 'high', 'xhigh'],
-};
+/** 旧会话没有 engine 时使用账号目录（含映射和内置模型）。 */
+export function mainModelPolicy(engine?: MainEngineId) {
+  return MAIN_ENGINES[engine ?? 'claude'].model;
+}
 
 /** 主会话配置里的思考强度是否合法，不核对具体模型。'default' 表示跟随模型默认，不发给引擎；Kiro 没有思考强度，只有它 */
 export function isMainEffort(engine: MainEngineId, v: unknown): v is Effort {
-  if (typeof v !== 'string') return false;
-  if (engine === 'kirocli') return v === 'default';
-  if (engine === 'pi' || engine === 'codebuddy' || engine === 'dsh') return isSafeEffortValue(v);
-  if (engine === 'codex') return v === 'default' || (CODEX_EFFORTS as readonly string[]).includes(v);
-  return FIXED_MAIN_EFFORTS[engine]?.includes(v) ?? false;
+  if (typeof v !== 'string' || !isMainEngineId(engine)) return false;
+  const policy = mainModelPolicy(engine);
+  switch (policy.mode) {
+    case 'defaultOnly': return v === 'default';
+    case 'dynamic':
+    case 'declared': return isSafeEffortValue(v);
+    case 'extended': return v === 'default' || (CODEX_EFFORTS as readonly string[]).includes(v);
+    default: return (policy.levels as readonly string[]).includes(v);
+  }
 }
 
 /** 旧版固定档误收了 max；只在读必填配置时补默认档，其余非法值仍拒绝。 */
 export function storedMainEffort(engine: MainEngineId, value: unknown): Effort | undefined {
   if (isMainEffort(engine, value)) return value;
-  return value === 'max' && FIXED_MAIN_EFFORTS[engine] ? defaultMainEffort(engine) : undefined;
+  return value === 'max' && isMainEngineId(engine) && mainModelPolicy(engine).mode === 'fixed' ? defaultMainEffort(engine) : undefined;
 }
 
 /** 没有选过思考强度时的取值 */
 export function defaultMainEffort(engine: MainEngineId): Effort {
-  return engine === 'codebuddy' || engine === 'dsh' || engine === 'kirocli' ? 'default' : 'medium';
+  const { mode } = mainModelPolicy(engine);
+  return mode === 'declared' || mode === 'defaultOnly' ? 'default' : 'medium';
 }
 
 export interface Workspace {

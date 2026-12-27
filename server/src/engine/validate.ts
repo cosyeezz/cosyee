@@ -1,4 +1,4 @@
-import { isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
+import { mainModelPolicy, isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runnerTypes.js';
 import type { EngineId } from './types.js';
 
@@ -91,9 +91,10 @@ export const effortAllowedForEngine = isMainEffort;
 
 /** 按引擎校验会话配置：claude 沿用 validateConfig；Codex 固定真实档位 + default；Pi 动态档位并做语法安全限制；Agy 固定四档；CodeBuddy、DSH 按模型返回的档位；Kiro 没有档位 */
 export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?: EngineConfigModels): void {
-  if (engine === 'claude') return validateConfig(c);
+  const { mode } = mainModelPolicy(engine);
+  if (mode === 'account') return validateConfig(c);
   if (!c || typeof c.model !== 'string' || !c.model.trim()) throw new Error('model 不合法');
-  if (engine === 'pi') {
+  if (mode === 'dynamic') {
     if (!isSafeEffortValue(c.effort)) throw new Error('effort 不合法');
     if (models?.length) {
       const meta = findEngineConfigModel(models, c.model);
@@ -103,7 +104,7 @@ export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?
   } else {
     if (models?.length && !models.some((m) => modelId(m) === c.model)) throw new Error('model 不合法');
     if (!effortAllowedForEngine(engine, c.effort)) throw new Error('effort 不合法');
-    if ((engine === 'codebuddy' || engine === 'dsh') && c.effort !== 'default') {
+    if (mode === 'declared' && c.effort !== 'default') {
       const efforts = findEngineConfigModel(models, c.model)?.efforts;
       if (efforts && !efforts.includes(c.effort)) throw new Error('effort 不合法');
     }

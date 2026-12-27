@@ -114,12 +114,24 @@ describe('useEngineAccountLists', () => {
 });
 
 describe('engineModels', () => {
-  it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 保留真实档位和默认模型，没给档位就是没有强度', (engine) => {
+  it.each(['codebuddy', 'dsh'] as const)('%s 保留真实档位和默认模型，没给档位就是没有强度', (engine) => {
     const models = [{ id: 'a', name: 'A' }, { id: 'b', name: 'B', efforts: ['high', 'low'], isDefault: true }];
     expect(engineModels({ models }, engine)).toEqual([
       { value: 'a', displayName: 'A', efforts: [] },
       { value: 'b', displayName: 'B', efforts: ['low', 'high'], isDefault: true },
     ]);
+  });
+
+  it('Pi 不提供服务端校验会拒绝的动态档位和默认值', () => {
+    const models = [{ id: 'a', name: 'A', efforts: ['high', 'bad value', 'off'], defaultEffort: 'bad value' }];
+    expect(engineModels({ models }, 'pi')).toEqual([{
+      value: 'a', displayName: 'A', efforts: ['high', 'bad value', 'none'], unsupportedEfforts: ['bad value'],
+    }]);
+  });
+
+  it('Kiro 即使目录误报也没有可选档位', () => {
+    expect(engineModels({ models: [{ id: 'a', name: 'A', efforts: ['high'], isDefault: true }] }, 'kirocli'))
+      .toEqual([{ value: 'a', displayName: 'A', efforts: [], isDefault: true }]);
   });
 
   it('Codex 没给档位表示能力未知', () => {
