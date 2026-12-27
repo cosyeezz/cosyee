@@ -18,6 +18,7 @@ import {
 import type { HoldReason, IncomingMessage } from './types.js';
 
 const opening = { cwd: '/work/demo', engine: 'claude', accountId: 'acc-1', machine: 'local', isNew: true } as const;
+const noOpening = () => undefined;
 class SessionMailbox extends RealMailbox {
   override accept(m: IncomingMessage) { return super.accept({ opening, ...m }); }
 }
@@ -490,6 +491,38 @@ describe('SessionMailbox', () => {
     expect(batch('flow')).toEqual(['switch']);
   });
 
+  it.each([['全是本机会话，一直不探测', undefined, false], ['环境启动中', 'starting', true]] as const)(
+    '目录判断环境等待时启动信息整批只读一次，会话再多也不加查询，结果与逐条一致（%s）', (_name, state, waiting) => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    let emit!: (status: VmStatus) => void;
+    const env = mailboxVmEnv({ usesVm: (id, openingOf) => openingOf(id)?.accountId === 'vm',
+      host: { status: () => new Promise(() => {}), onState(cb) { emit = cb; return () => {}; } } });
+    const box = new RealMailbox({ store, env, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+    if (state) emit({ kind: 'wsl2', state });
+    let next = 0;
+    const add = (until: number) => {
+      for (; next < until; next++) {
+        store.enqueue(`s${next}`, { messageId: 'm', at: 1, content: [], mode: 'queue' });
+        store.insertOpening(`s${next}`, { ...opening, accountId: waiting && next % 2 ? 'vm' : 'host', at: 1 });
+      }
+    };
+    const queries: string[] = [];
+    const sql = store['sql'].bind(store);
+    store['sql'] = query => { queries.push(query); return sql(query); };
+    const counts = [10, 200].map(until => {
+      add(until);
+      queries.length = 0;
+      const batch = box.directoryPending();
+      const holds = Array.from({ length: until }, (_, i) => batch(`s${i}`));
+      const selects = queries.filter(query => /SELECT/.test(query)).length;
+      expect(queries.filter(query => /FROM openings/.test(query))).toHaveLength(1);
+      expect(holds).toEqual(Array.from({ length: until }, (_, i) => waiting && i % 2 ? ['env'] : []));
+      expect(holds).toEqual(Array.from({ length: until }, (_, i) => box.holdReasons(`s${i}`)));
+      return selects;
+    });
+    expect(counts[1]).toBe(counts[0]);
+  });
+
   it.each(['准备', '投递'])('forget 同号重建后，旧%s迟到失败不复活原件、通知、错误或暂扣', async stage => {
     const store = openStore(path.join(createTempDir(), 'engine.db'));
     const gate = deferred<void>(), entered = deferred<void>();
@@ -938,16 +971,16 @@ describe('SessionMailbox', () => {
     const env = mailboxVmEnv({ usesVm: id => id !== 'host', host: { status, onState(cb) { emit = cb; return vi.fn(); } } });
     const waiting = vi.fn();
     const off = env.onReady!(vi.fn(), waiting);
-    expect(env.needsWait('host')).toBe(false);
+    expect(env.needsWait('host', noOpening)).toBe(false);
     expect(status).not.toHaveBeenCalled();
-    expect(env.needsWait('vm-a')).toBe(false);
-    expect(env.needsWait('vm-b')).toBe(false);
+    expect(env.needsWait('vm-a', noOpening)).toBe(false);
+    expect(env.needsWait('vm-b', noOpening)).toBe(false);
     expect(status).toHaveBeenCalledTimes(1);
     if (pushed) emit({ kind: 'wsl2', state: 'running' });
     probe.resolve({ kind: 'wsl2', state: 'starting' });
     await probe.promise;
-    expect(env.needsWait('vm-a')).toBe(!pushed);
-    expect(env.needsWait('host')).toBe(false);
+    expect(env.needsWait('vm-a', noOpening)).toBe(!pushed);
+    expect(env.needsWait('host', noOpening)).toBe(false);
     expect(waiting).toHaveBeenCalledTimes(pushed ? 0 : 1);
     expect(status).toHaveBeenCalledTimes(1);
     off();
@@ -981,7 +1014,7 @@ describe('SessionMailbox', () => {
     await box.accept({ sessionId: 'vm', messageId: 'a', text: '撤回我', mode: 'later' });
     await started.promise;
     expect(pushed).toContainEqual(['a']);
-    expect(env.needsWait('host')).toBe(false);
+    expect(env.needsWait('host', noOpening)).toBe(false);
     await box.accept({ sessionId: 'vm', messageId: 'b', text: '发我', mode: 'later' });
     expect(await box.cancel('vm', 'a')).toEqual({ ok: true, text: '撤回我' });
     expect(sent).toEqual([]);
