@@ -13,4 +13,4 @@ function uiId() {
 export const uiClientHeader = () => ({ 'x-cosyee-ui-client': uiId() });
 
 /** 服务端给出的账号登录页地址；在内置浏览器里打开它同样要核对发起界面。 */
-export const isLoginPage = (url: string) => /^(?:https?:\/\/[^/]+)?\/api\/manage\/logins\//.test(url);
+export const isLoginPage = (url: string) => /^(?:https?:\/\/[^/?#]+)?\/api\/manage\/logins\//.test(url);
