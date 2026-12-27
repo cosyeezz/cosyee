@@ -1,7 +1,37 @@
 import { describe, expect, it } from 'vitest';
-import { isMainEffort, type Effort, type PermissionMode, type SessionConfig } from '@cosyee/shared';
+import { MAIN_ENGINES, defaultMainEffort, mainModelPolicy, isSafeEffortValue, type MainEngineId, isMainEffort, type Effort, type PermissionMode, type SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runnerTypes.js';
 import { effortAllowedForEngine, isPiModelEffortAllowed, pickPiEffort, validateEngineConfig } from './validate.js';
+
+// a877c2fb 的完整配置校验顺序；不调用拆分后的单字段校验。
+function original(engine: MainEngineId, c: SessionConfig, models?: { id: string; efforts: string[] }[]) {
+  const { mode } = mainModelPolicy(engine);
+  if (mode === 'account') return validateConfig(c);
+  if (!c || typeof c.model !== 'string' || !c.model.trim()) throw new Error('model 不合法');
+  const meta = models?.find(m => m.id === c.model);
+  if (mode === 'dynamic') {
+    if (!isSafeEffortValue(c.effort)) throw new Error('effort 不合法');
+    if (models?.length) {
+      if (!meta) throw new Error('model 不合法');
+      if (!isPiModelEffortAllowed(meta, c.effort)) throw new Error('effort 不合法');
+    }
+  } else {
+    if (models?.length && !meta) throw new Error('model 不合法');
+    if (!isMainEffort(engine, c.effort)) throw new Error('effort 不合法');
+    if (mode === 'declared' && c.effort !== 'default' && meta && !meta.efforts.includes(c.effort)) throw new Error('effort 不合法');
+  }
+  if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
+}
+
+const outcome = (run: () => void) => { try { run(); return 'ok'; } catch (e) { return String(e); } };
+it.each((Object.keys(MAIN_ENGINES) as MainEngineId[]).flatMap(engine => {
+  const valid = defaultMainEffort(engine);
+  return [undefined, [], [{ id: 'sonnet', efforts: [valid] }]].flatMap(models =>
+    [null, ...[valid, 'custom', 'bad/effort', 1, null].flatMap(effort => ['sonnet', 'missing'].map(model => ({ model, effort })))].map(value =>
+      ({ engine, models, value: value as SessionConfig })));
+}))('完整配置拆分前后相同 $engine $models $value', ({ engine, models, value }) => {
+  expect(outcome(() => validateEngineConfig(engine, value, models))).toBe(outcome(() => original(engine, value, models)));
+});
 
 it.each([
   { id: 'invalid', efforts: ['vendor/custom'] },

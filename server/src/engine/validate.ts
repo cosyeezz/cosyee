@@ -99,7 +99,10 @@ export function validateEffortChange(engine: EngineId, model: string, effort: st
 export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?: EngineConfigModels): void {
   const { mode } = mainModelPolicy(engine);
   if (mode === 'account') return validateConfig(c);
-  validateModelChange(engine, c?.model, models);
+  if (!c || typeof c.model !== 'string' || !c.model.trim()) throw new Error('model 不合法');
+  // Pi 原协议先报档位语法错误，再核对模型目录。
+  if (mode === 'dynamic' && !isSafeEffortValue(c.effort)) throw new Error('effort 不合法');
+  validateModelChange(engine, c.model, models);
   validateEffortChange(engine, c.model, c.effort, models);
   if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
 }

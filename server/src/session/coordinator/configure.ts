@@ -7,7 +7,8 @@ export interface ConfigPorts {
   read(id: string): SessionConfig | null;
   engine(id: string): MainEngineId;
   models(id: string, engine: MainEngineId): EngineConfigModels | undefined;
-  live(id: string, patch: Settings): Promise<{ revision: number; fields: ConfigureResult['fields'] & { permissionMode?: ConfigFieldResult } }> | undefined;
+  guard(id: string): () => boolean;
+  live(id: string, patch: Settings, current: () => boolean): Promise<{ revision: number; fields: ConfigureResult['fields'] & { permissionMode?: ConfigFieldResult } }> | undefined;
   save(id: string, config: SessionConfig): void;
   tools(id: string, changes: Record<string, boolean>): Promise<ConfigFieldResult>;
 }
@@ -69,7 +70,9 @@ export class Configuration {
       else fields.permissionMode = bad('permissionMode 不合法');
     }
     if (Object.keys(valid).length) {
-      const result = await this.p.live(id, valid);
+      const owns = this.p.guard(id);
+      const result = await this.p.live(id, valid, owns);
+      if (!owns()) return { status: 'failed', code: 409, error: '会话已关闭或绑定已变更，配置未保存' };
       const current = this.p.read(id);
       if (!current) return { status: 'failed', code: 404, error: '会话不存在' };
       const next = { ...current };

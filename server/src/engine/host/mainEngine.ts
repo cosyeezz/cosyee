@@ -70,7 +70,7 @@ export interface V2MainOptions {
 export interface V2MainEngine extends MainEngine {
   readonly turnId?: string;
   readonly configPending?: boolean;
-  configureLive(patch: Parameters<ConfigPorts['live']>[1]): ReturnType<ConfigPorts['live']>;
+  configureLive(patch: Parameters<ConfigPorts['live']>[1], current: () => boolean): ReturnType<ConfigPorts['live']>;
   promptPermissionMode?: string;
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
@@ -757,6 +757,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   function shutdown() {
     if (closing || exited) return;
     closing = true;
+    pendingConfig = undefined;
     evolveMonitor.cancelOpen();
     cancelled++;
     clearTimeout(idle);
@@ -1187,18 +1188,24 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     canReset,
     markInputsChanged: checkInputs,
     get configPending() { return pendingConfig !== undefined; },
-    configureLive({ permissionMode, ...patch }) {
+    configureLive({ permissionMode, ...patch }, current) {
+      const check = () => {
+        if (closing || exited || session?.state().status === 'exited' || !current()) throw fault('CONFLICT', '会话已关闭或绑定已变更，配置未保存');
+      };
+      check();
       settingsOrder = configOrder.next();
       const seq = ++desiredSeq;
-      if (!session || closing) {
+      if (!session) {
         config = { ...config, ...patch, effort: patch.effort === null ? 'default' : patch.effort ?? config.effort,
           permissionMode: permissionMode ?? config.permissionMode };
         return;
       }
       pendingConfig = seq;
       return run('配置', async s => {
+        check();
         const result: Awaited<ReturnType<ConfigPorts['live']>> = Object.keys(patch).length
           ? await s.configure(patch) : { revision: 0, fields: {} };
+        check();
         const fields = result.fields;
         if (permissionMode !== undefined) {
           try {
@@ -1214,6 +1221,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (fields.effort && !fields.effort.error) next.effort = fields.effort.actual ?? 'default';
         if (fields.ultracode && !fields.ultracode.error) next.ultracode = patch.ultracode;
         if (fields.permissionMode && !fields.permissionMode.error) next.permissionMode = permissionMode;
+        check();
+        if (Object.keys(patch).length && result.revision < settingsRevision) throw fault('CONFLICT', '配置回执已过期');
         applied = next;
         if (desiredSeq === seq) config = next;
         return result;

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { Session } from '../../engine/runtime/session.js';
 import { DrainController } from './drain.js';
 import { crashFixture, SID, until } from '../../engine/host/crashFixture.js';
 
@@ -36,6 +37,30 @@ it('协调器运行时配置不另开轮', async () => {
   expect(result).toMatchObject({ status: 'done', configured: { fields: { model: { ok: true, actual: 'opus' } } } });
   expect(h.sessionStore.configOf(SID)?.model).toBe('opus');
   expect(f.received()).toEqual(['HOLD']);
+});
+
+it.each(['关闭', '换号', '删除'])('配置中途%s：不保存迟到回执，释放 pendingConfig', async reason => {
+  const h = await accounts();
+  const c = h.manager.coordinator;
+  const r = h.manager['runners'].get(SID)!;
+  const before = h.sessionStore.configOf(SID);
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const apply = vi.spyOn(Session.prototype, 'configure').mockImplementationOnce(async () => {
+    await wait;
+    return { revision: 100, fields: { effort: { effective: 'now', actual: 'high' } } };
+  });
+  const task = c.run({ type: 'configure', sessionId: SID, config: { effort: 'high' } }, { by: 'user' });
+  try {
+    await until(() => apply.mock.calls.length);
+    expect(r.configPending).toBe(true);
+    if (reason === '关闭') r.shutdown();
+    if (reason === '换号') h.bindAccount(SID, 'accb');
+    if (reason === '删除') h.manager['purging'].add(SID);
+  } finally { release(); }
+  expect(await task).toMatchObject({ status: 'failed', code: 409 });
+  expect(h.sessionStore.configOf(SID)).toEqual(before);
+  expect(r.configPending).toBe(false);
 });
 
 it('错轮回调不能结算；取消全局不放开换号，最后一次取消只投递一次', async () => {

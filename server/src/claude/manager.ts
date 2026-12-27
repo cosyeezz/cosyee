@@ -1040,7 +1040,15 @@ export class Manager {
           const account = this.knownBinding(id)?.accountId;
           return account ? this.modelLists.get(engine + ':' + account) : undefined;
         },
-        live: (id, patch) => this.runners.get(id)?.configureLive(patch),
+        guard: id => {
+          const owner = this.runners.get(id);
+          const switching = this.activeAccountSwitches.get(id);
+          const account = this.knownBinding(id)?.accountId;
+          return () => !this.shuttingDown && !this.purging.has(id) && !this.store?.state.deleted[id] &&
+            this.runners.get(id) === owner && !owner?.exited && this.activeAccountSwitches.get(id) === switching &&
+            this.knownBinding(id)?.accountId === account;
+        },
+        live: (id, patch, current) => this.runners.get(id)?.configureLive(patch, current),
         save: (id, config) => {
           this.switches.notePicked(id, config);
           this.sessionStore.setConfig(id, config);
