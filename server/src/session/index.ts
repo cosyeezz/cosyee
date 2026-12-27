@@ -172,11 +172,15 @@ class SessionReader {
 
   cachedSummary(id: string, cwd: string) {
     const facts = this.facts.get(id);
-    const phase = this.deps.cachedPhase?.(id);
-    if (!facts || !phase || this.deps.isDeleted?.(id) || this.deps.isDraft?.(id) ||
-        this.deps.bindingAccount?.(id) !== facts.binding) return null;
-    return this.deps.transcripts.cachedSummary(id, cwd, (sid, dir, title, at, scan) =>
-      this.summary(sid, dir, title, at, scan, phase, facts));
+    if (!facts) return null;
+    const validPhase = () => this.facts.get(id) === facts && !this.deps.isDeleted?.(id) && !this.deps.isDraft?.(id) &&
+      this.deps.bindingAccount?.(id) === facts.binding ? this.deps.cachedPhase?.(id) : undefined;
+    const result = this.deps.transcripts.cachedSummary(id, cwd, (sid, dir, title, at, scan) => {
+      const phase = validPhase();
+      return phase ? this.summary(sid, dir, title, at, scan, phase, facts) : null;
+    });
+    // 已知事实失效就不排队读文件；读完还要重新检查一次。
+    return typeof result === 'function' && !validPhase() ? null : result;
   }
 
   /** 单个会话的摘要（置顶区用）；文件不存在 / 没有消息 / 已删除返回 null。 */

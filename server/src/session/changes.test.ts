@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
 import type { SessionsChanged, SessionSummary } from '@cosyee/shared';
 import { SessionChanges } from './changes.js';
-import { cwd, directoryFixture, question, stop } from './directoryFixture.js';
+import { cwd, directoryFixture, epoch, question, stop } from './directoryFixture.js';
 import { Store } from '../engine/runtime/store.js';
 import { SessionMailbox } from './mailbox.js';
 import { createCoordinator } from './coordinator/index.js';
@@ -113,6 +113,130 @@ it('发布完整行与下一次目录查询逐字段一致，损坏和隔离不�
     expect(await check()).toEqual({ ...expected, isolated: 'idle', queue: 'idle', held: 'idle' });
   } finally { changes.dispose(); store.close(); }
 });
+
+async function watched(count = 2) {
+  const { open, write, dots } = directoryFixture();
+  const { sessions } = open({ cachedPhase: id => dots.isRunning(id) ? 'running' : 'idle' });
+  const file = write('a', 0, [question('a')]);
+  for (let i = 1; i < count; i++) write(String(i), 0, [question(String(i))]);
+  expect(await sessions.list(cwd)).toHaveLength(count);
+  const read = () => sessions.cachedSummary('a', cwd);
+  const frames: SessionsChanged[] = [];
+  const changes = new SessionChanges(read, f => frames.push(f));
+  const stale = async () => {
+    await vi.waitFor(() => expect(typeof read()).toBe('function'), { interval: 2 });
+    changes.session('a', cwd);
+  };
+  const append = async (n: number) => {
+    await fs.promises.appendFile(file, [question(String(n), epoch + n), { type: 'custom-title', customTitle: `新标题${n}` }]
+      .map(e => JSON.stringify(e)).join('\n') + '\n');
+    await stale();
+  };
+  return { file, sessions, dots, changes, frames, append, stale };
+}
+
+it('真实监听失效后只核验写过的 JSONL，发布最新标题、时间和状态', async () => {
+  const { file, changes, frames, dots, append } = await watched();
+  await append(1);
+  setTestRunning(dots, 'a', true);
+  const open = vi.spyOn(fs.promises, 'open'), stat = vi.spyOn(fs.promises, 'stat');
+  const list = vi.spyOn(fs.promises, 'readdir');
+  await changes.flush();
+  expect(frames).toMatchObject([{ dirs: [], items: [{ title: '新标题1', lastActiveAt: epoch + 1, phase: 'running', running: true }] }]);
+  expect(open.mock.calls.map(([path]) => path)).toEqual([file]);
+  expect([...new Set(stat.mock.calls.map(([path]) => path))]).toEqual([file]);
+  expect(list).not.toHaveBeenCalled();
+});
+
+it.each(['删除', '读取失败', '目录失效', '关闭'])('核验时%s', async mode => {
+  const { file, changes, frames, append, stale } = await watched();
+  if (mode === '删除') { await fs.promises.unlink(file); await stale(); }
+  else await append(1);
+  const open = vi.spyOn(fs.promises, 'open');
+  if (mode === '读取失败') open.mockRejectedValueOnce(Error('denied'));
+  if (mode === '目录失效') changes.structure(cwd);
+  const batch = changes.flush();
+  if (mode === '关闭') changes.dispose();
+  await batch;
+  if (mode === '目录失效') expect(open).not.toHaveBeenCalled();
+  if (mode === '读取失败') expect(open).toHaveBeenCalledOnce();
+  expect(frames).toMatchObject(mode === '关闭' ? [] : [{ items: [], dirs: [cwd] }]);
+});
+
+it('同目录另一条缺缓存时不启动单文件核验', async () => {
+  const verify = vi.fn(async () => row('a'));
+  const frames: SessionsChanged[] = [];
+  const changes = new SessionChanges(id => id === 'a' ? verify : null, f => frames.push(f));
+  changes.session('a', cwd);
+  changes.session('cold', cwd);
+  await changes.flush();
+  expect(verify).not.toHaveBeenCalled();
+  expect(frames).toMatchObject([{ items: [], dirs: [cwd] }]);
+});
+
+it('读期间再次标脏进入下一批，按实际发布顺序发序', async () => {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const frames: SessionsChanged[] = [];
+  let value = 0;
+  const changes = new SessionChanges(id => {
+    const title = String(++value);
+    return async () => { if (title === '1') await wait; return { ...row(id), title }; };
+  }, f => frames.push(f));
+  changes.session('a', cwd);
+  const first = changes.flush();
+  changes.session('a', cwd);
+  const second = changes.flush();
+  expect(value).toBe(1);
+  expect(frames).toHaveLength(0);
+  release();
+  await Promise.all([first, second]);
+  expect(frames.map(f => f.items[0]?.title)).toEqual(['1', '2']);
+  expect(frames[1]!.seq).toBe(frames[0]!.seq + 1);
+});
+
+it('慢文件超时只校正相关目录，跨批未完成核验不超过四个', async () => {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const frames: SessionsChanged[] = [];
+  let running = 0, peak = 0;
+  const changes = new SessionChanges((id, dir) => async () => {
+    peak = Math.max(peak, ++running);
+    if (id !== 'fast') await wait;
+    running--;
+    return row(id, dir);
+  }, f => frames.push(f));
+  for (const id of ['1', '2', '3', 'fast', '4', '5']) changes.session(id, id === 'fast' ? '1' : id);
+  await changes.flush();
+  changes.session('6', '6');
+  await changes.flush();
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(peak).toBe(4);
+  expect(frames).toMatchObject([{ items: [{ id: 'fast' }], dirs: ['1', '2', '3', '4', '5'] }, { items: [], dirs: ['6'] }]);
+});
+
+it('1000 行目录刚写过：交替测单行发布和目录查询，含 JSON 序列化', async () => {
+  const { sessions, changes, frames, append } = await watched(1000);
+  const samples = [[], []] as [number[], number[]];
+  const bytes = [[], []] as [number[], number[]];
+  for (let n = 1; n <= 100; n++) {
+    await append(n);
+    const mode = n % 2 as 0 | 1;
+    if (mode) changes.structure(cwd);
+    const start = performance.now();
+    await changes.flush();
+    const frame = frames.pop()!;
+    const list = mode ? await sessions.list(cwd) : undefined;
+    const size = Buffer.byteLength(JSON.stringify(frame)) + (list ? Buffer.byteLength(JSON.stringify(list)) : 0);
+    samples[mode].push(performance.now() - start);
+    bytes[mode].push(size);
+    expect(frame.dirs).toEqual(mode ? [cwd] : []);
+    expect((list ?? frame.items).find(r => r.id === 'a')?.title).toBe(`新标题${n}`);
+  }
+  const percentiles = (a: number[]) => { a.sort((x, y) => x - y); return [a[24], a[47]]; };
+  console.log('刚写过 单行/目录 p50,p95', JSON.stringify({ ms: samples.map(percentiles), bytes: bytes.map(percentiles) }));
+}, 60000);
 
 it('热目录 20 条一批发布计时（包含序列化）', async () => {
   const { open, write } = directoryFixture();
