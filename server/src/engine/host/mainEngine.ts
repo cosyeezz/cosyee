@@ -84,6 +84,7 @@ export interface V2MainEngine extends MainEngine {
   dropTurn(): void;
   /** 结清最早一组未决投递，只改队列，不开轮 */
   settleUnknown(messageId: string, choice: DeliveryChoice): Promise<boolean>;
+  retryHead(text: string, next: SessionConfig, allowed: () => boolean): Promise<boolean>;
   /** 额度换号前的压缩。压完停住，内容随切换后的第一条消息带回 */
   startQuotaCompact(): Promise<void>;
   /** 交接：排队消息暂扣，未答复的旧卡片撤掉。messageId 是整理指令，发送时不排在暂扣消息后面 */
@@ -1015,6 +1016,17 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (compaction.active) { afterCompact ??= resume; return; }
         await resume(local(s));
       });
+    },
+    retryHead(text, next, allowed) {
+      const ready = guard(() => !compaction.active && allowed());
+      const seq = ++desiredSeq;
+      return run('重试', async s => {
+        if (!ready()) return false;
+        await apply(s, next, seq);
+        if (!ready()) return false;
+        const input: EngineMessage = { messageId: randomUUID(), source: 'system', content: [{ type: 'text', text }] };
+        return !!await local(s).send(input, ready);
+      }, true);
     },
     settleUnknown: (messageId, choice) => run('核对投递', async s => {
       const target = local(s);

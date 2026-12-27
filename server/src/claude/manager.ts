@@ -1199,7 +1199,7 @@ export class Manager {
       const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dual.record(id)?.cwd ?? this.dual.local.mailbox.opening(id)?.cwd;
       if (!cwd || cwd !== target.cwd || this.knownBinding(id, cwd).engine !== target.engine) return false;
       this.requireSessionBinding(id);
-      return (this.sessionAccount(id)?.id ?? (target.engine === 'claude' ? DEFAULT_ID : undefined)) === target.accountId;
+      return this.deliveryAccount(id, target.engine) === target.accountId;
     } catch { return false; }
   }
 
@@ -1229,20 +1229,28 @@ export class Manager {
     if (this.shuttingDown) return;
     const { mailbox, store } = this.dual.local;
     const routes = this.startupRoutes, permits = this.startupPermits;
+    // 旧整理指令不能被普通发送意图迁移抢先变成待投正文。
+    if (mailbox.gateClosed) {
+      for (const { session, data } of store.intents<HandoffIntent>('handoff')) {
+        if (data.writer && !this.activeHandoffs.has(session)) this.dropHandoffTurn(session, data.writer);
+      }
+    }
     // 开闸后的恢复失败只能重试业务收尾，不能重复启动信箱或重签原批次许可。
     const report = mailbox.gateClosed ? await mailbox.startup(path.join(this.dots.stateDir, 'queues'), () => {
       routes.clear();
       permits.clear();
       for (const id of mailbox.pendingSessions()) {
         const row = store.get(id);
-        const cwd = row?.cwd ?? mailbox.opening(id)?.cwd;
+        const first = !row ? mailbox.opening(id) : undefined;
+        const cwd = row?.cwd ?? first?.cwd;
+        if (this.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
         if (this.isQuotaCompactActive(id)) mailbox.applyHoldSync(id, 'compact');
         if (this.activeHandoffs.has(id) || store.intents('handoff', id).length) mailbox.applyHoldSync(id, 'handoff');
         const reasons = mailbox.holdReasons(id);
         const dot = this.dots.getInflight(id);
         const recovering = store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
-          this.hasPendingPrompt(id) || (dot && (!row || dot.phase === 'waiting-user')) || this.stops?.get(id) || this.store?.state.deleted[id];
+          this.hasPendingPrompt(id) || (dot && ((!row && !first) || dot.phase === 'waiting-user')) || this.stops?.get(id) || this.store?.state.deleted[id];
         if (!recovering && reasons.length === 1 && reasons[0] === 'restart' && this.sessionStore.configOf(id)) {
           const permit = mailbox.recoveryPermit(id, () => this.runners.get(id) ?? this);
           if (permit) permits.set(id, permit);
@@ -1261,6 +1269,14 @@ export class Manager {
     }
     if (this.shuttingDown) return;
     this.recoveryStarted = true;
+    // 首条受理与 state.json 落盘之间断电：只补缺失的本机新会话绑定，不覆盖换号。
+    for (const id of routes.keys()) {
+      const first = mailbox.opening(id);
+      if (!first?.isNew || first.machine !== 'local' || store.get(id) || this.store?.state.deleted[id] ||
+          this.sessionStore.hasEngineBinding(id) || this.sessionStore.boundClaudeAccount(id) || !this.sessionStore.knownEngineId(id)) continue;
+      try { this.sessionStore.bind(id, { engine: first.engine, accountId: first.accountId }); }
+      catch (e) { this.emit(id, { t: 'error', message: e instanceof Error ? e.message : ACCOUNT_UNAVAILABLE }); }
+    }
     this.recoverOperations();
     this.recoverQuotaCompacts();
     for (const active of this.activeHandoffs.values()) active.wake?.();
@@ -3081,6 +3097,7 @@ export class Manager {
       }
       const accepted = this.sendInternal(id, cwd, msg.text, config, { isNew: !!msg.isNew, msgId: messageId, mode: msg.mode });
       return Promise.resolve(accepted).then(result => {
+        if (result?.duplicate || this.dual.local.mailbox.sessionError(id)) this.foreground.end(id);
         if (result?.duplicate) return;
         if (!this.isQuotaCompactActive(id) && !this.undelivered(id)) this.stops?.clear(id);
         if (msg.id && Array.isArray(msg.replyTo) && msg.replyTo.length > 0) {
@@ -3150,7 +3167,7 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; afterQuotaCompact?: boolean; handoff?: ActiveHandoff; auto?: boolean; preserveBinding?: boolean; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; auto?: boolean; preserveBinding?: boolean; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
   ) {
     this.checkNotPurging(id);
     if (this.shuttingDown) throw new Error('服务正在关闭');
@@ -3179,7 +3196,7 @@ export class Manager {
         this.checkHandoffWriter(id, opts.handoff, epoch);
       }
     }
-    const accountId = this.sessionAccount(id)?.id ?? (engine === 'claude' ? DEFAULT_ID : undefined);
+    const accountId = this.deliveryAccount(id, engine);
     if (!accountId) throw new Error(ACCOUNT_UNAVAILABLE);
     if (!quota) config = this.alignedForSend(id, config);
     const isNew = mailbox.opening(id)?.isNew ?? (!!opts.isNew || this.drafts.has(id));
@@ -3217,7 +3234,7 @@ export class Manager {
     if (this.isHolding(id) || this.isDraining(id)) mailbox.applyHoldSync(id, 'restart');
     const accepted = await mailbox.accept({ sessionId: id, messageId, text, mode: opts.mode ?? 'next',
       opening: { engine, accountId, cwd, machine: 'local', isNew }, config, origin: opts.origin, source: opts.source,
-      ...(opts.auto && { auto: true }) });
+      ...(opts.auto && { auto: true }), ...(opts.external && { external: true }) });
     if (accepted.duplicate) return accepted;
     this.cwdOf.set(id, cwd);
     if (!opts.origin) this.compression.dismiss(id);
@@ -3242,9 +3259,7 @@ export class Manager {
     if (!quota && !handoff) {
       this.notePicked(id, config);
       this.sessionStore.setConfig(id, config);
-      if (!opts.preserveBinding && engine === 'claude' && this.accounts && !this.accounts.boundAccount?.(id)) {
-        this.sessionStore.bind(id, { engine, accountId });
-      }
+      if (!opts.preserveBinding) this.bindDeliveryAccount(id, engine, accountId);
     }
     if (opts.external) {
       if (opts.external === 'peer' && !this.isQuotaCompactActive(id) && !this.undelivered(id)) this.stops?.clear(id);
@@ -3913,10 +3928,17 @@ export class Manager {
   }
 
   private bindRunnerAccount(id: string, runner: V2MainEngine) {
-    if (this.engineIdOf(id) !== 'claude' || !this.accounts || !runner.accountId) return;
+    if (runner.accountId) this.bindDeliveryAccount(id, this.engineIdOf(id), runner.accountId);
+  }
+
+  private deliveryAccount(id: string, engine: EngineId) {
+    return this.sessionAccount(id)?.id ?? (engine === 'claude' ? DEFAULT_ID : undefined);
+  }
+
+  private bindDeliveryAccount(id: string, engine: EngineId, accountId: string) {
     // 发送回调可能已切换绑定，旧实例不能覆盖新选择。
-    if (this.accounts.boundAccount?.(id)) return;
-    this.sessionStore.bind(id, { engine: 'claude', accountId: runner.accountId });
+    if (engine !== 'claude' || !this.accounts || this.accounts.boundAccount?.(id)) return;
+    this.sessionStore.bind(id, { engine, accountId });
   }
 
   // 只在运行入口拦截。摘要、历史和手动换号仍可使用原绑定。
@@ -6938,6 +6960,15 @@ export class Manager {
     const busy = (r?: V2MainEngine) => !!r && r.status !== 'idle' && !this.compactFlows.has(id);
     const existing = this.runners.get(id);
     if (busy(existing)) return;
+    const dual = this.dual;
+    if (dual.local.mailbox.hasBlockedDelivery(id)) {
+      if (this.retrying.has(id) || !this.isDeliveryIdle(id)) return;
+      this.retrying.add(id);
+      try {
+        if (!await this.settleDelivery(id)) return;
+      } finally { this.retrying.delete(id); }
+      phase = dual.local.store.inflightTurnId(id) ? 'generating' : 'deliver-only';
+    }
 
     let cwd = opts?.cwd ?? this.cwdOf.get(id) ?? existing?.cwd;
     if (!cwd && this.sessions?.findCwd) {
@@ -6968,11 +6999,6 @@ export class Manager {
       return;
     }
 
-    const dual = this.dual;
-    if (dual.local.mailbox.hasBlockedDelivery(id)) {
-      this.stopUndelivered(id);
-      return;
-    }
     // A V2 interrupted turn is recovered using its original durable id. Old
     // queue files are handed off individually, never pasted into a new prompt.
     const turnId = dual.local.store.inflightTurnId(id);
@@ -7118,12 +7144,17 @@ export class Manager {
       const first = blocked[0];
       if (!first) break;
       const { messageId } = first.item;
+      if (dual.local.mailbox.isDelivering(first.attempt)) return false;
+      const epoch = this.shutdownEpoch;
+      const binding = dual.local.store.bindingEpoch(id);
       const found = choice === 'discard' ? 'unknown' : await dual.local.evidence(id,
         blocked.filter(row => row.attempt === first.attempt).map(row => row.item.messageId));
       const action = found === 'present' ? 'confirm' : found === 'absent' ? 'resend' : choice;
       choice = undefined;
       const cwd = this.cwdOf.get(id) ?? dual.local.store.get(id)?.cwd;
-      if (!cwd || this.shuttingDown || this.isHolding(id) || this.isDraining(id)) return false;
+      if (!cwd || this.shuttingDown || epoch !== this.shutdownEpoch || !this.isDeliveryIdle(id) || this.purging.has(id) ||
+          binding !== dual.local.store.bindingEpoch(id) || dual.local.store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
+      this.cwdOf.set(id, cwd);
       if (!action) { this.stopUndelivered(id); return false; }
       const runner = this.recoveryRunner(id, cwd, this.sessionStore.configOf(id) ?? this.defaultFallbackConfig(id));
       if (!this.canRecover(id, runner)) return false;
@@ -7159,11 +7190,20 @@ export class Manager {
 
   private recoverInterrupted(): number {
     const { store, mailbox } = this.dual.local;
-    for (const { sessionId } of store.receipts.pendingSessions()) {
-      if (mailbox.hasBlockedDelivery(sessionId)) this.stopUndelivered(sessionId);
+    let delayIndex = this.pendingResume.size;
+    for (const { sessionId: id } of store.receipts.pendingSessions()) {
+      if (!mailbox.hasBlockedDelivery(id) || this.store?.state.deleted[id]) continue;
+      this.deferResume(id, delayIndex++, async () => {
+        try { await this.resumeSession(id, 'deliver-only', 'restart'); }
+        finally {
+          if (!this.shuttingDown && mailbox.hasBlockedDelivery(id) && !this.undelivered(id) &&
+              mailbox.messageState(id, store.receipts.blocked(id)[0]!.item.messageId) === 'unknown') this.stopUndelivered(id);
+        }
+      });
     }
+    // 已受理但连会话行都没有的首条消息尚未开轮，不能凭旧状态点虚构中断回合。
     const entries = this.dots.takeInflight((rec) => rec.phase !== 'waiting-user')
-      .filter(({ id }) => !store.get(id));
+      .filter(({ id }) => !store.get(id) && !mailbox.opening(id));
     for (const item of store.inflight() ?? []) {
       const id = item.sessionId;
       const row = store.get(id);
@@ -7177,7 +7217,6 @@ export class Manager {
         if (rec.phase === 'waiting-user' && rec.cwd) this.cwdOf.set(id, rec.cwd);
       }
     }
-    let delayIndex = this.pendingResume.size;
     for (const { id, cwd, phase } of entries) {
       this.cwdOf.set(id, cwd);
       if (this.isQuotaCompactActive(id)) {
@@ -7396,7 +7435,7 @@ export class Manager {
       await this.foreground.beforeRetry();
       if (epoch !== this.shutdownEpoch || this.shuttingDown || this._draining || this._holdForRestart) return;
       const current = this.stops.get(sessionId);
-      if (!isDeepStrictEqual(current, info) || info.retryAt > this.now()) continue;
+      if (!this.stops.isCurrent(sessionId, info) || !isDeepStrictEqual(current, info) || info.retryAt > this.now()) continue;
       if (this.activeHandoffs.has(sessionId)) continue;
       if (this.retrying.has(sessionId)) continue;
       if (info.kind === 'rate_limit' && info.onReset === 'handoff') {
@@ -7459,13 +7498,18 @@ export class Manager {
     if (this.shuttingDown || this.isDraining(id) || this.isHolding(id) || !this.stops) return { ok: false, error: '服务正在关闭' };
     if (this.retrying.has(id)) return { ok: false, error: '正在重试中' };
     const dual = this.dual;
+    if (!this.stops.isCurrent(id, expected)) return { ok: false, error: '停止记录已变更' };
     if (dual.local.mailbox.hasBlockedDelivery(id)) {
-      this.stopUndelivered(id);
-      return { ok: false, error: '上一条消息可能没有送达，请选择重新发送或放弃' };
+      await this.resumeSession(id, 'deliver-only', 'restart');
+      return dual.local.mailbox.hasBlockedDelivery(id)
+        ? { ok: false, error: '上一条消息可能没有送达，请选择重新发送或放弃' } : { ok: true };
     }
     if (!this.isSessionIdleForRetry(id)) return { ok: false, error: '会话正在执行中，无法重试' };
     this.retrying.add(id);
+    let written: StopInfo | undefined;
     try {
+      const account = this.sessionAccount(id);
+      const current = this.runners.get(id);
       let cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? expected.cwd ?? this.stops.get(id)?.cwd;
       if (!cwd && this.sessions?.findCwd) {
         try {
@@ -7475,6 +7519,8 @@ export class Manager {
       if (epoch !== this.shutdownEpoch || this.shuttingDown || this.isDraining(id) || this.isHolding(id)) {
         return { ok: false, error: '服务正在关闭或会话正在排空' };
       }
+      if (!this.stops.isCurrent(id, expected) || current !== this.runners.get(id) ||
+          (this.cwdOf.has(id) && this.cwdOf.get(id) !== cwd)) return { ok: false, error: '会话状态已变更' };
       if (cwd) this.cwdOf.set(id, cwd);
       if (!cwd) {
         if (!this.shuttingDown) {
@@ -7506,15 +7552,26 @@ export class Manager {
         state: 'retrying',
         at: this.now(),
       };
-      // 切回后引擎可能在 send 内立即报告新限额，不能覆盖新记录或提前释放暂存消息。
-      if (afterQuotaCompact) this.stops.set(id, retrying);
-      await this.sendInternal(id, cwd, retryPromptText(latest.kind), config, {
-        source: 'system', ...(afterQuotaCompact && { afterQuotaCompact }),
-      });
-      if (!afterQuotaCompact) this.stops.set(id, retrying);
+      const aligned = this.alignedForSend(id, config);
+      const runner = this.recoveryRunner(id, cwd, aligned);
+      const ready = () => {
+        const bound = this.sessionAccount(id);
+        return bound?.id === account?.id && bound?.dir === account?.dir && runner.cwd === cwd &&
+          runner.accountId === (account?.id ?? DEFAULT_ID) && this.cwdOf.get(id) === cwd && this.runners.get(id) === runner &&
+          !runner.exited && epoch === this.shutdownEpoch && !this.shuttingDown && !this.purging.has(id) &&
+          !this.isHolding(id) && !this.isDraining(id) && !this.activeHandoffs.has(id) && !this.isQuotaCompactActive(id) &&
+          !!written && this.stops!.isCurrent(id, written) && this.stops!.get(id)?.state === 'retrying';
+      };
+      if (!this.stops.isCurrent(id, expected)) return { ok: false, error: '停止记录已变更' };
+      written = this.stops.writeSnapshot(id, retrying);
+      if (!ready() || !await runner.retryHead(retryPromptText(latest.kind), aligned, ready)) throw new Error('会话状态已变更，重试未发送');
       return { ok: true };
     } catch (e) {
-      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      const error = e instanceof Error ? e.message : String(e);
+      if (written && this.stops.isCurrent(id, written) && !dual.local.mailbox.hasBlockedDelivery(id)) {
+        this.stops.set(id, afterQuotaCompact ? { ...expected, error, at: this.now() } : expected);
+      }
+      return { ok: false, error };
     } finally {
       this.retrying.delete(id);
     }
@@ -7776,6 +7833,11 @@ export class Manager {
   private dropHandoffTurn(id: string, writer: string) {
     const store = this.dual.local.store;
     store.transaction(() => {
+      const pending = store.receipts.blocked(id).find(row => row.item.messageId === writer);
+      if (pending && !this.dual.local.mailbox.settleAttempt(id, pending.attempt, 'discard', () => {})) {
+        throw new Error('交接整理投递尚未结束');
+      }
+      store.finishIntent(id, 'send', writer);
       const turns = [...store.inflight()].filter(item => item.sessionId === id && store.turnInput(id, item.turnId).some(input => input.id === writer));
       for (const { turnId } of turns) store.finishInflight(id, turnId);
     });
@@ -8011,6 +8073,7 @@ export class Manager {
         if (!result.ok) this.failHandoff(id, active, result.error);
         return result;
       } catch (e) {
+        if (this.activeHandoffs.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
         const error = e instanceof Error ? e.message : String(e);
         this.failHandoff(id, active, error);
         return { ok: false, error, code: 409 };
@@ -8317,15 +8380,12 @@ export class Manager {
       this.activeHandoffs.get(id)?.wake?.();
     }
     const restored: StopInfo = { ...stop, state: 'waiting', quotaCompact: undefined, error, ...(error && { at: this.now() }) };
-    this.stops!.set(id, restored);
+    const saved = this.stops!.writeSnapshot(id, restored);
     if (error) return { ok: false, error };
     if (this.activeHandoffs.has(id)) return { ok: true };
-    const result = await this.executeRetry(id, restored, true);
-    if (!result.ok) {
-      const current = this.stops!.get(id);
-      if (current?.state === 'retrying' || (current?.state === 'waiting' && current.at === restored.at)) {
-        this.stops!.set(id, { ...restored, error: result.error || '续跑失败', at: this.now() });
-      }
+    const result = await this.executeRetry(id, saved, true);
+    if (!result.ok && this.stops!.isCurrent(id, saved)) {
+      this.stops!.set(id, { ...restored, error: result.error || '续跑失败', at: this.now() });
     }
     return result;
   }

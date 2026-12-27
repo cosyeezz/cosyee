@@ -75,7 +75,13 @@ it.each(['resend', 'discard'] as const)('历史压缩过，查不清：停下等
   expect(h.stop).toMatchObject({ state: 'stopped', undelivered: M(5) });
   h.send('后来一', M(6));
   h.send('后来二', M(7));
-  await until(() => !h.dual.local.mailbox.hasPending(SID) && h.manager['runners'].get(SID)?.status === 'idle');
+  // 未决和后项都由信箱持有，不再从暂存区搬进空闲实例。
+  await until(() => h.dual.local.mailbox.messageState(SID, M(7)) === 'pending');
+  await h.dual.local.mailbox.whenIdle(SID);
+  expect(h.dual.local.mailbox.messageState(SID, M(5))).toBe('unknown');
+  expect(h.dual.local.mailbox.messageState(SID, M(6))).toBe('pending');
+  expect(h.dual.hasOwner(SID)).toBe(false);
+  expect(h.manager['runners'].has(SID)).toBe(false);
   expect(h.stop?.undelivered).toBe(M(5));
   expect(f.received()).toEqual([]);
   await expect(choose(h, action, M(6))).rejects.toThrow('已处理');
@@ -182,11 +188,11 @@ it('卡片答复后补发暂存消息', async () => {
   h.send('第1', M(1), true);
   await until(() => f.received().length === 1);
   await settled(h);
-  const restore = vi.spyOn(h.manager as never, 'restoreStaged');
+  const release = vi.spyOn(h.dual.local.mailbox, 'allowSession');
   const runner = h.manager['runners'].get(SID)!;
   vi.spyOn(runner, 'reply').mockReturnValue(true);
   const sent: { t: string }[] = [];
   await h.manager['promptReply']?.({ send: (m: { t: string }) => sent.push(m) } as never,
     { t: 'prompt.reply', sessionId: SID, id: 'card', reply: { kind: 'skip' } } as never);
-  expect(restore).toHaveBeenCalledWith(SID);
+  expect(release).toHaveBeenCalledWith(SID, 'recovery');
 });
