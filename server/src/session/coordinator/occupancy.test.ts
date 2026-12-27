@@ -50,16 +50,16 @@ const fork = '会话正在分支';
 const unknown = '有投递或绑定尚未确认';
 const cases = [
   ['turn', 'allow', 'allow', busy, 'allow', 'wait', 'wait', 'allow', pending],
-  ['compact', 'wait', 'allow', busy, '已有压缩进行中', 'wait', '请先处理当前压缩请求，再切换账号', '已有压缩进行中', pending],
+  ['compact', 'wait', 'allow', busy, '已有压缩进行中', 'wait', '请先处理当前压缩请求，再切换账号', 'allow', pending],
   ['quota-compact', 'wait', 'allow', busy, '正在额度压缩，暂时无法手动压缩', 'wait', quota, quota, pending],
-  ['handoff', 'wait', 'allow', busy, '会话正在交接，暂时无法压缩', 'join', '会话正在交接', '会话正在交接', pending],
+  ['handoff', 'wait', 'allow', busy, '会话正在交接，暂时无法压缩', 'join', '会话正在交接', 'allow', pending],
   ['switch-account', 'wait', 'allow', '会话正在切换账号', '会话正在换号，暂时无法压缩', 'wait', '该会话正在切换账号', 'allow', pending],
-  ['drain', 'wait', 'allow', '服务正在关闭', '会话正在排空，暂时无法压缩', 'wait', '会话正在等待重启', '会话正在等待重启', pending],
-  ['replace', 'wait', 'allow', 'wait', 'wait', 'wait', '会话正在更换进程，暂时无法切换账号', 'wait', pending],
+  ['drain', 'wait', 'allow', '服务正在关闭', '会话正在排空，暂时无法压缩', 'wait', '会话正在等待重启', 'allow', pending],
+  ['replace', 'wait', 'allow', 'wait', 'wait', 'wait', '会话正在更换进程，暂时无法切换账号', 'allow', pending],
   ['purge', purge, 'allow', purge, purge, purge, purge, purge, purge],
-  [{ exclusive: '分支' }, 'wait', 'allow', fork, fork, fork, fork, fork, pending],
+  [{ exclusive: '分支' }, 'wait', 'allow', fork, fork, fork, fork, 'allow', pending],
   ['unknown', 'wait', 'allow', '上一条消息可能没有送达，请选择重新发送或放弃', unknown, '上次投递尚未确认，暂时无法交接',
-    '上次投递尚未确认，暂时无法切换账号', unknown, pending],
+    '上次投递尚未确认，暂时无法切换账号', 'allow', pending],
 ] as const;
 
 for (const [held, ...row] of cases) {
@@ -70,8 +70,16 @@ for (const [held, ...row] of cases) {
     });
 }
 
+it.each([
+  ['turn', 'allow'], ['compact', '已有压缩进行中'], ['quota-compact', quota], ['handoff', '会话正在交接'],
+  ['switch-account', '会话正在切换账号'], ['drain', '会话正在等待重启'], ['replace', 'wait'],
+  ['purge', purge], [{ exclusive: '分支' }, fork], ['unknown', unknown],
+] as const)('独占操作保留原准入：%j → %s', (held, expected) => {
+  expect(occupancy(held, 'configure', { exclusiveOperation: true })).toEqual(expected === 'allow' || expected === 'wait'
+    ? { action: expected } : { action: 'reject', error: expected });
+});
+
 it('同目标换号共用结果', () => {
-  expect(occupancy('switch-account', 'configure', { exclusiveOperation: true })).toEqual({ action: 'reject', error: '会话正在切换账号' });
   expect(occupancy('switch-account', 'switch-account', { sameTarget: true })).toEqual({ action: 'join' });
 });
 

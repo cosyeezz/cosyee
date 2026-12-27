@@ -1554,8 +1554,7 @@ export class Manager {
         }
         case 'config': {
           this.requireId(msg.sessionId);
-          const wait = this.checkConfiguration(msg.sessionId);
-          if (wait) { void wait.then(() => this.handle(client, msg)); break; }
+          this.checkConfiguration(msg.sessionId);
           this.validateSessionConfig(msg.sessionId, msg.config, true);
           this.notePicked(msg.sessionId, msg.config);
           this.sessionStore.setConfig(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
@@ -2842,15 +2841,15 @@ export class Manager {
 
   /** 会话正被哪项操作占着，空表示可以开始回退或分支。换号、交接等自己会等前一项做完，不查这里。 */
   private checkConfiguration(id: string, exclusiveOperation = false) {
-    if (this.shuttingDown) throw new HttpError(409, '服务正在关闭');
+    if (exclusiveOperation && this.shuttingDown) throw new HttpError(409, '服务正在关闭');
     const decision = this.coordinator.admit(id, 'configure', { exclusiveOperation });
     if (decision.action === 'reject') throw new HttpError(409, decision.error);
-    return decision.action === 'wait' ? this.coordinator.replacement(id) : undefined;
+    if (decision.action === 'wait') throw new HttpError(409, '会话正在更换进程');
   }
 
   /** 回退和分支期间，别的操作不能插进来 */
   private async exclusive<T>(id: string, name: string, work: () => Promise<T>): Promise<T> {
-    if (this.checkConfiguration(id, true)) throw new HttpError(409, '会话正在更换进程');
+    this.checkConfiguration(id, true);
     const done = this.trackSessionWork(id);
     this.exclusiveOps.set(id, name);
     try { this.coordinator.syncFlowHolds(id); return await work(); }

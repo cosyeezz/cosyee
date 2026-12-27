@@ -486,6 +486,60 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
+it.each(['turn', 'compact', 'handoff', 'switch-account', 'drain', 'replace', '回退', '分支', 'unknown', 'quota-compact', 'purge'])(
+  'WS config 在 %s 占用时当场更新存储和进程，只有借号压缩和永久删除拒绝', async held => {
+    const { manager, sessionStore, stops, dual } = fixture(true, true);
+    const setConfig = vi.fn();
+    const send = vi.fn();
+    const next = { ...config, model: 'opus', effort: 'high' } as const;
+    manager['runners'].set(id, { alive: true, status: held === 'turn' ? 'running' : 'idle', setConfig } as never);
+    try {
+      switch (held) {
+        case 'compact': manager['compactFlows'].add(id); break;
+        case 'handoff': manager['activeHandoffs'].set(id, {} as never); break;
+        case 'switch-account': manager['activeAccountSwitches'].set(id, { stage: 'validating' } as never); break;
+        case 'drain': manager.coordinator.retainSwitch(id); break;
+        case 'replace': manager['replacingRunner'].set(id, new Promise<void>(() => {})); break;
+        case '回退': case '分支': manager['exclusiveOps'].set(id, held); break;
+        case 'unknown': {
+          const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
+          dual.local.store.enqueue(id, item);
+          expect(dual.local.store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
+          stops.set(id, { kind: 'fatal', reason: '未确认', attempts: 0, state: 'stopped', at: 1, undelivered: item.messageId });
+          break;
+        }
+        case 'quota-compact': manager['quotaCompacts'].set(id, {} as never); break;
+        case 'purge': manager['purging'].add(id); break;
+      }
+      expect(manager.coordinator.occupants(id)).toEqual([held === '回退' || held === '分支' ? { exclusive: held } : held]);
+      const validate = vi.spyOn(manager, 'validateSessionConfig');
+      manager.handle({ send } as never, { t: 'config', sessionId: id, config: next });
+      if (held === 'quota-compact' || held === 'purge') {
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message:
+          held === 'purge' ? '会话正在永久删除' : '会话正在压缩并切回原账号' }));
+        expect(validate).not.toHaveBeenCalled();
+        expect(sessionStore.configOf(id)).toEqual(config);
+        expect(setConfig).not.toHaveBeenCalled();
+      } else {
+        expect(send).not.toHaveBeenCalled();
+        expect(sessionStore.configOf(id)).toEqual(next);
+        expect(setConfig).toHaveBeenCalledOnce();
+        expect(setConfig).toHaveBeenCalledWith(next);
+      }
+    } finally {
+      manager['runners'].delete(id);
+      manager['activeHandoffs'].delete(id);
+      manager['activeAccountSwitches'].delete(id);
+      manager['replacingRunner'].delete(id);
+      manager['quotaCompacts'].delete(id);
+      manager['compactFlows'].delete(id);
+      manager['exclusiveOps'].delete(id);
+      manager['purging'].delete(id);
+      await manager.shutdown();
+      await dual.dispose();
+    }
+  });
+
 it.each(['独占', '换进程'])('%s期间先受理暂扣，放行前不进入 prepare', async kind => {
   const { manager, dir, dual } = fixture(false, true);
   const { mailbox } = dual.local;
