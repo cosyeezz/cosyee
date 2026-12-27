@@ -77,7 +77,7 @@ describe('计划标记四态与等待后台点', () => {
   it('SessionRow 等待后台状态（data-state=waiting）禁用删除，persistent>0 显示常驻任务图标', () => {
     const el = mount(
       <SessionRow
-        session={mkSession('w1', { dot: 'waiting', persistent: 2 })}
+        session={mkSession('w1', { dot: 'waiting', running: true, persistent: 2 })}
         active={false}
         now={Date.now()}
         onSelect={() => {}}

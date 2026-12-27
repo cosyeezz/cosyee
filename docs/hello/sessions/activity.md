@@ -26,7 +26,10 @@
 ## 前端会话列表摘要
 - 与 `/activity` 统计分开：`web/src/app/useSessionSummaries.ts` 按会话编号保存 `SessionSummary`。目录（含协作）、置顶、阶段列表和单独打开的阶段只存编号；最后一个引用消失才回收。换号与交接框也按编号取最新摘要。
 - `replaceList` 按列表替换顺序，同列表只接受最后发出的请求。完整快照和 `updateSummary` 共用本地发起序号。每个会话记录快照序号和局部写入的字段序号；不比快照新的整行忽略，否则只保留晚于该请求写入的字段，清掉其余字段序号。内容相同沿用原对象。单条更新不创建成员，移动、置顶和恢复仍由列表校准。改名、清未读失败时，仅当字段序号仍属于该次乐观写入才回退。
-- `MainApp.tsx` 对 `sessions.changed` 保留 150ms 尾部防抖；`sidebar.changed` 和重连立即刷新。
+- 会话通知只用 `sessions.changed`。`server/src/session/changes.ts` 在首次标脏后固定 150ms 发一批，按编号去重，进程共用随机 `epoch` 和递增 `seq`。核验期间的新变化进入下一批，串行发布，发出时才取序号。
+- 单行还是目录：已列出且事实齐全时，`Sessions.cachedSummary` 复用 `summary`。监听版本一致直接读内存；刚写过 JSONL 时只按缓存路径异步 `stat`，复用 `Transcripts.scanFile` 核验这一个文件，不重新定位、枚举目录或查库。每批最多 20 条，跨批最多 4 个核验，整批最多等 100ms。慢文件退到 `dirs`，已就绪的行仍随本帧发出；未结束的读取继续占名额，不再补发。未列出、文件缺失、读取失败、事实不确定或超过 20 条均按目录校正。已确定要重拉的目录不再单独核验。
+- 新建、删除、恢复和移动按目录失效，移动含两端；受影响集合列入 `scopes`（pins、stage、deleted、workspaces）。找不到目录且无可靠摘要时四项一起失效，网页整体校正，包括所有已加载目录。
+- `useSessionSummaries` 按服务端序号丢旧批，不因跳号重拉。`items` 用新的本地票覆盖已有完整行（省略字段清除），不增删成员。`MainApp.tsx` 按批立即重拉指定目录和集合；断线重连或进程变化时作废旧请求，整体刷新。改名、置顶、删除和恢复成功不再额外刷新。
 
 ## 前端
 - 汇总放在 `web/src/core/activitySummary.ts`：按 sessionId 的 12 条 LRU + `activeId` 指针（`setActiveActivitySession` / `keepActivitySummaryFor` 只切指针，不清其他会话），切回立即显示缓存再后台刷新；比较用 `version + delegateOverlayKey`，没变化不替换引用。`web/src/app/MainApp.tsx` 只在首载 / 切会话、轮结束（running true→false，轮开始不拉）、委派快照变化、重连（`reconnectEpoch`）时拉取（搜 `sessionActivity`）。

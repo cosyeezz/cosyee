@@ -124,6 +124,31 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('千行：相同改名分别经目录和置顶重拉、按条推送，比较请求和实际行渲染', async () => {
+  showSidebar = true;
+  sessions = [session, other, ...Array.from({ length: 998 }, (_, i) => ({ ...other, id: `row-${i}` }))];
+  const render = vi.spyOn(rowMenu, 'rowAccountText');
+  await open('pin');
+  const requests = vi.mocked(fetch);
+  const count = () => requests.mock.calls.filter(([url]) => /^\/api\/(sessions\?|pins$)/.test(String(url))).length;
+  render.mockClear(); requests.mockClear();
+  sessions[1] = { ...other, title: '标题甲' };
+  const common = { t: 'sessions.changed' as const, epoch: '00000000-0000-4000-8000-000000000000' };
+  await emit({ ...common, seq: 1, items: [], dirs: [session.cwd], scopes: ['pins'] });
+  await flush();
+  expect(count()).toBe(2);
+  expect(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
+  render.mockClear(); requests.mockClear();
+  const next = { ...common, seq: 2, items: [{ ...other, title: '标题乙' }], dirs: [], scopes: [] };
+  await emit(next);
+  await flush();
+  expect(count()).toBe(0);
+  expect(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
+  const bytes = (obj: unknown) => new TextEncoder().encode(JSON.stringify(obj)).length;
+  const old = bytes({ t: common.t, cwd: session.cwd });
+  console.log('1000 summaries: old frame / old with lists / new frame', old, old + bytes(sessions) + bytes([pinned]), bytes(next));
+}, 30000);
+
 it('侧栏单条更新只重绘对应行', async () => {
   showSidebar = true;
   sessions = [session, other, { ...other, id: 's3' }];
@@ -136,7 +161,7 @@ it('侧栏单条更新只重绘对应行', async () => {
   expect.soft(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
   render.mockClear();
   sessions[1] = { ...other, title: '自动生成', config: { ...other.config!, model: 'changed' } };
-  await emit({ t: 'sidebar.changed' });
+  await emit({ t: 'sessions.changed', epoch: 'test', seq: 1, items: [sessions[1]!], dirs: [], scopes: [] });
   await flush();
   expect(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
 });

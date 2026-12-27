@@ -93,6 +93,42 @@ function deferred() {
 }
 
 describe('摘要请求与本地写入', () => {
+  it('仅 phase 改变也替换对应行，不请求目录', async () => {
+    const { get } = mount();
+    const read = vi.spyOn(api, 'sessions').mockResolvedValueOnce([row]);
+    await act(async () => { await get().loadSessions('/a'); });
+    const before = get().readSummary(row.id);
+    act(() => { get().receive({ t: 'sessions.changed', epoch: 'first', seq: 1,
+      items: [{ ...row, phase: 'handing-off' }], dirs: [], scopes: [] }); });
+    expect(get().readSummary(row.id)).not.toBe(before);
+    expect(get().readSummary(row.id)).toEqual({ ...row, phase: 'handing-off' });
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it('批次与本地请求票独立，完整行清字段，不新增成员，重连作废请求', async () => {
+    const { get } = mount();
+    const rows = Array.from({ length: 1000 }, (_, i) => ({ ...row, id: String(i), accountMissing: true }));
+    const old = deferred(), disconnected = deferred();
+    const read = vi.spyOn(api, 'sessions').mockResolvedValueOnce(rows).mockReturnValueOnce(old.promise).mockReturnValueOnce(disconnected.promise);
+    await act(async () => { await get().loadSessions('/a'); });
+    const before = get().sessions;
+    const request = get().loadSessions('/a');
+    const frame = { t: 'sessions.changed' as const, epoch: 'first', seq: 1, items: [row, { ...row, id: '3', title: '新' }], dirs: [], scopes: [] };
+    act(() => { expect(get().receive(frame)).toBe('accepted'); });
+    expect(get().receive(frame)).toBe('old');
+    expect(get().readSummary('a')).toBeUndefined();
+    expect(get().readSummary('3')).not.toHaveProperty('accountMissing');
+    expect(get().sessions.filter((s, i) => s !== before[i]).map(s => s.id)).toEqual(['3']);
+    expect(read).toHaveBeenCalledTimes(2);
+    await act(async () => { old.resolve(rows); await request; });
+    expect(get().readSummary('3')?.title).toBe('新');
+    const late = get().loadSessions('/a');
+    get().resetRequests();
+    await act(async () => { disconnected.resolve([]); await late; });
+    expect(get().sessions).toHaveLength(1000);
+    expect(get().receive({ ...frame, epoch: 'next' })).toBe('reset');
+  });
+
   it('同目录并发只认最后发出的请求，恢复选择复用在途请求', async () => {
     const { get } = mount();
     const old = deferred();

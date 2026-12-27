@@ -239,7 +239,21 @@ export type SessionPhase =
   | 'idle' | 'waiting-env' | 'running' | 'waiting-user' | 'waiting-retry'
   | 'compacting' | 'handing-off' | 'switching' | 'draining' | 'closed';
 
+export type SessionScope = 'pins' | 'stage' | 'deleted' | 'workspaces';
+export interface SessionsChanged {
+  t: 'sessions.changed';
+  epoch: string;
+  seq: number;
+  /** 完整摘要，缺省字段表示已清除；集合成员只由重拉决定。 */
+  items: SessionSummary[];
+  dirs: string[];
+  /** 四项同时失效表示整体校正，含已加载目录。 */
+  scopes: SessionScope[];
+}
+
 export interface SessionSummary {
+  /** 有可操作的停止记录（非 retrying、compacting）；缺省为否，待答点可能遮住停止点。 */
+  actionableStop?: boolean;
   /** 服务端协调阶段；与运行点区分，排队不等于正在执行。 */
   phase: SessionPhase;
   engine?: MainEngineId;
@@ -3619,10 +3633,7 @@ export type ServerMsg =
       t: 'prompt.reply.result'; sessionId: string; id: string; reqId?: string; ok: false;
       reason: 'stale'; epoch?: string; seq?: number;
     }
-  /** 会话列表需要刷新（新会话、状态点变化、改名） */
-  | { t: 'sessions.changed'; cwd: string }
-  /** 置顶 / 已删除集合变化（手动置顶、删除、恢复、自动置顶到期）：前端重取置顶、已删除与当前工作空间的会话列表 */
-  | { t: 'sidebar.changed' }
+  | SessionsChanged
   /** 服务排空状态（编译重启前）：active 时前端显示「即将重启」横幅；连接建立时补发一次当前状态 */
   | { t: 'drain.state'; state: DrainStateView }
   /** 账号变了。reload = true：前端整页刷新（已不再发出，保留兼容）；false：只重取账号列表 / 会话列表 / 额度 */

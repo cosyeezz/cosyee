@@ -67,6 +67,7 @@ export interface SessionCardTarget {
   /** 正常会话是 lastActiveAt；已删除会话是 deletedAt */
   lastActiveAt: number;
   dot: SessionDot;
+  running?: boolean;
   pinned: PinKind | null;
   account?: string | null;
   config?: SessionConfig;
@@ -487,7 +488,7 @@ function SessionCardLayer({
 
   useEffect(() => {
     if (!snap.open || !activeTarget) return;
-    const running = activeTarget.kind === 'session' && (activeTarget.dot === 'running' || activeTarget.dot === 'waiting' || activeTarget.dot === 'attention');
+    const running = activeTarget.kind === 'session' && !!activeTarget.running;
     const key = activeKey;
     const who = targetWho(activeTarget);
     const cached = peekSessionDetail(loader, key, running);
@@ -510,7 +511,7 @@ function SessionCardLayer({
       },
     );
     return () => { alive = false; };
-  }, [snap.open, activeKey, activeTarget?.id, activeTarget?.cwd, activeTarget?.kind, activeTarget?.dot, loader]);
+  }, [snap.open, activeKey, activeTarget?.id, activeTarget?.cwd, activeTarget?.kind, activeTarget?.running, loader]);
 
   // 关闭触发：触发元素所在的容器滚动（会话流自己滚、卡片内部滚动都不算）、窗口 resize / blur、侧栏收起
   useEffect(() => {

@@ -303,7 +303,6 @@ export class Startup extends Recovery {
     if (!p.store || typeof p.sessions?.locateSync !== 'function') return;
     const st = p.store.state;
     const candidates = new Set([...Object.keys(st.stops), ...Object.keys(st.autoPinned)]);
-    let cleaned = false;
     for (const id of candidates) {
       if (this.closed || st.deleted[id] || this.busy(id) || this.host.flow(id).quota || !p.sessionStore.knownEngineId(id) || p.protectedGhost(id)) continue;
       const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
@@ -311,9 +310,7 @@ export class Startup extends Recovery {
       let accountDir: string | null;
       try { accountDir = p.accountDir(id); } catch { continue; }
       if (p.sessions.locateSync(id, cwd, accountDir)) continue;
-      p.forgetGhost(id);
-      cleaned = true;
+      p.forgetGhost(id, cwd);
     }
-    if (cleaned) p.sidebar();
   }
 }

@@ -41,8 +41,25 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
       let holds: PhaseFacts['holds'];
       try { holds = pending?.(id); }
       catch (error) { warn(error); }
+      this.recordQueue(id, holds !== undefined, holds);
       return this.phase(id, holds);
     };
+  }
+
+  private readonly queues = new Map<string, PhaseFacts['holds']>();
+
+  cachedState(id: string) {
+    return this.queues.has(id) ? this.phase(id, this.queues.get(id)) : undefined;
+  }
+
+  invalidateQueue(id: string) {
+    this.queues.delete(id);
+  }
+
+  recordQueue(id: string, pending: boolean, holds: PhaseFacts['holds']) {
+    this.queues.delete(id);
+    this.queues.set(id, pending ? holds : undefined);
+    if (this.queues.size > 2000) this.queues.delete(this.queues.keys().next().value!);
   }
 
   state(id: string) {
@@ -61,6 +78,7 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
   }
 
   override forget(id: string) {
+    this.queues.delete(id);
     this.recovery.forget(id);
     super.forget(id);
   }

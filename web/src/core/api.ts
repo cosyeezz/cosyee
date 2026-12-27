@@ -1417,7 +1417,7 @@ export class Socket {
       this.retry = 0;
       for (const s of this.subs) ws.send(JSON.stringify({ t: 'subscribe', sessionId: s } satisfies ClientMsg));
       for (const m of this.queue.splice(0)) ws.send(JSON.stringify(m));
-      // 断线期间的广播（sessions.changed / sidebar.changed）都丢了：重连后通知上层重新拉取
+      // 断线期间的广播（sessions.changed）都丢了：重连后通知上层重新拉取
       if (this.opened) for (const l of this.openListeners) l();
       this.opened = true;
       for (const l of this.connListeners) l(true);

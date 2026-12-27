@@ -440,10 +440,12 @@ async function assembleServer(
     forkSrcOf: id => sessionStore.forkOf(id)?.src ?? null,
   });
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
-  let notifySidebar: () => void = () => {};
   // 有状态点（橙 / 绿 / 蓝）的会话自动置顶一直保留，状态消失后空闲 15 分钟才回到工作空间；跨机会话跳过自动置顶
   const pins = new Pins(store, {
-    onExpire: () => notifySidebar(),
+    onExpire: (id, cwd) => {
+      manager.changes.session(id, cwd);
+      manager.changes.scope('pins');
+    },
     hasStatus: (id) => dots.dot(id) !== null,
     isPeer: (id) => !!sessionStore.peer(id) || !!store.getSkillOptSession(id),
   });
@@ -628,6 +630,12 @@ async function assembleServer(
     hasLiveRunner: id => manager.hasLiveRunner(id),
     activity: { delegateRecord, liveDelegateIndex: id => manager.liveDelegateIndex(id) },
     phase: id => manager.coordinator.state(id),
+    cachedPhase: id => manager.coordinator.cachedState(id),
+    bindingAccount: id => sessionStore.binding(id).accountId,
+    actionableStop: id => {
+      const stop = stops.get(id);
+      return !!stop && stop.state !== 'retrying' && stop.state !== 'compacting';
+    },
     directoryState: () => manager.coordinator.directoryState(),
     engineOf: (id) => sessionStore.knownEngineId(id),
     engineUsage: (id) => dual.mainUsage(id),
@@ -1057,9 +1065,13 @@ async function assembleServer(
   // 会话间消息 / 跨机委派指定目录新建的会话：非协作工作空间时自动加入工作空间并刷新侧栏（不切换用户当前所在的工作空间）；
   // 协作工作空间不进工作空间列表（否则新建会话默认会落到协作目录），Skill 优化隐藏会话不处理
   const onSessionCreated = (id: string, cwd: string): void => {
-    if (store.getSkillOptSession(id)) return;
-    if (pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(store.collabWorkspace()))) workspaces.add(cwd);
-    notifySidebar();
+    manager.changes.structure(cwd);
+    if (store.getSkillOptSession(id)) return manager.changes.scope('stage');
+    if (pathKey(normalizeDir(cwd)) !== pathKey(normalizeDir(store.collabWorkspace()))) {
+      const count = store.state.workspaces.length;
+      workspaces.add(cwd);
+      if (count !== store.state.workspaces.length) manager.changes.scope('workspaces');
+    }
   };
   const mapEngineModels = (list: readonly import('@cosyee/shared').EngineModel[]) => list.map(m => ({
     id: m.id, name: m.label || m.id,
@@ -1508,7 +1520,7 @@ async function assembleServer(
     titleOf: (id) => sessions.cachedTitle(id),
     collabWorkspace: () => store.collabWorkspace(),
     onRemoteSessionCreated: (id, machine) => {
-      if (sessionStore.setCreatedBy(id, machine)) notifySidebar();
+      if (sessionStore.setCreatedBy(id, machine)) manager.changes.session(id, manager.knownCwd(id));
     },
   });
   manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
@@ -1529,7 +1541,6 @@ async function assembleServer(
     ...(st.deadlineAt ? { deadlineAt: st.deadlineAt } : {}),
   }));
   registerPackRebuild(toolkitPackManager, (input) => rebuild.handle(input));
-  notifySidebar = () => manager.notifySidebar();
   // 同一变更可能同时触发 SQL 发布和旧经理事件。离开提交栈后只通知一次。
   let notifyProjection: AccountService['notifyProjection'] | undefined;
   let accountsQueued = false;
@@ -3024,6 +3035,7 @@ async function assembleServer(
     let bound: Promise<void> | undefined;
     dual.whenReady(({ registry }) => {
       automationFrames = createGlobalNotifier({ registry, broadcast: broadcastGlobal,
+        session: (id, cwd) => manager.changes.session(id, cwd),
         accept: change => change.kind === 'session' && change.info.kind === 'automation' });
       bound = bindLocalDelegates(registry, delegateBackends, {
         hostDirectory: (type, id, cwd) => {

@@ -465,6 +465,11 @@ export class Transcripts {
     opts?: { pagedHistoryCacheMaxBytes?: number; titleFile?: string },
   ) {
     this.titles = new TitleStore(opts?.titleFile);
+    this.titles.onTitle = (id, cwd, title) => {
+      const hit = this.scanned.get(id);
+      if (hit?.cwd === cwd) hit.title = title;
+      else this.scanned.delete(id);
+    };
     Transcripts.instances.add(new WeakRef(this));
     this.pagedHistoryCacheMaxBytes = opts?.pagedHistoryCacheMaxBytes ?? PAGED_HISTORY_CACHE_MAX_BYTES;
   }
@@ -508,8 +513,7 @@ export class Transcripts {
     }
   }
 
-  private withTitle(scan: Scan, id: string, cwd: string, titles?: ReadonlyMap<string, string>): Scan {
-    const title = titles ? titles.get(id) : this.titles.lookup(id, cwd);
+  private withTitle(scan: Scan, id: string, cwd: string, title = this.titles.lookup(id, cwd)): Scan {
     if (title === undefined) return scan;
     return { ...scan, userTitle: title || undefined, customTitle: title || undefined,
       agentName: undefined, aiTitle: undefined };
@@ -530,6 +534,44 @@ export class Transcripts {
   }
 
   private cache = new Map<string, CacheEntry>();
+  private scanned = new Map<string, { file: string; cwd: string; title?: string }>();
+
+  cachedCwd(id: string) { return this.scanned.get(id)?.cwd; }
+
+  cachedSummary<T>(id: string, cwd: string, project: Project<T>): T | null | ((signal: AbortSignal) => Promise<T | null>) {
+    const hit = this.scanned.get(id);
+    if (!hit || (cwd && hit.cwd !== cwd)) return null;
+    const entry = this.cache.get(hit.file);
+    if (!entry?.scan.hasMessages) return null;
+    const checked = this.verified.get(entry.scan);
+    const watch = checked?.watch;
+    if (!watch || watch.lifetime.signal.aborted) return null;
+    const revision = () => watch.changed.get(`${id.toLowerCase()}.jsonl`) ?? watch.all;
+    const render = (value: CacheEntry) => {
+      if (!value.scan.hasMessages) return null;
+      const scan = hit.title === undefined ? value.scan : this.withTitle(value.scan, id, hit.cwd, hit.title);
+      const at = pickLastActive(scan.lastTs, value.mtimeMs);
+      const title = pickTitle(scan, id);
+      return title && Number.isFinite(at) ? project(id, hit.cwd, title, at, scan) : null;
+    };
+    if (revision() === checked.revision) return render(entry);
+    // 延迟到发布器分配名额后再读，只用已列出的文件，不定位或扫描目录。
+    return async signal => {
+      const version = revision();
+      const current = () => !signal.aborted && !watch.lifetime.signal.aborted && this.scanned.get(id) === hit;
+      const st = await fs.promises.stat(hit.file);
+      if (!current() || this.cache.get(hit.file) !== entry) return null;
+      const value = await this.scanFile(hit.file, st, watch, version,
+        () => current() && this.cache.get(hit.file) === entry && this.verified.get(entry.scan) === checked, signal);
+      if (!current() || this.cache.get(hit.file) !== value) return null;
+      if (version !== revision()) {
+        // Windows 读取本身也可能触发 change，核对身份和大小，不盲目吞掉并发写入。
+        const end = await fs.promises.stat(hit.file);
+        if (!current() || end.ino !== st.ino || end.size !== st.size || end.ctimeMs !== st.ctimeMs || end.mtimeMs !== st.mtimeMs) return null;
+      }
+      return render(value);
+    };
+  }
   // 只信任本进程在同一监听期间核验过的扫描，不改变落盘格式。
   private verified = new WeakMap<Scan, { watch?: DirectoryWatch; revision: number; until: number; ctimeMs: number; ino: number }>();
   private readonly rechecks = new Map<DirectoryWatch, string[]>();
@@ -801,8 +843,12 @@ export class Transcripts {
         const st = await fs.promises.stat(file);
         entry = await this.scanFile(file, st, watch, revision);
       }
-      const scan = this.withTitle(entry.scan, id, cwd, titles);
+      const title = titles ? titles.get(id) : this.titles.lookup(id, cwd);
+      const scan = title === undefined ? entry.scan : this.withTitle(entry.scan, id, cwd, title);
       if (!scan.hasMessages) return null;
+      this.scanned.delete(id);
+      this.scanned.set(id, { file, cwd, title });
+      if (this.scanned.size > SCAN_CACHE_MAX) this.scanned.delete(this.scanned.keys().next().value!);
       return project(id, cwd, pickTitle(scan, id), pickLastActive(scan.lastTs, entry.mtimeMs), scan);
     } catch {
       return null;
@@ -849,10 +895,10 @@ export class Transcripts {
     return out;
   }
 
-  private async scanFile(file: string, st: fs.Stats, watch?: DirectoryWatch, revision = 0, current?: () => boolean): Promise<CacheEntry> {
+  private async scanFile(file: string, st: fs.Stats, watch?: DirectoryWatch, revision = 0, current?: () => boolean, request?: AbortSignal): Promise<CacheEntry> {
     // 后台只处理已加载的条目，核对身份后到命中写回之间不能让出事件循环。
     if (!current) await this.ensureScanCacheLoaded();
-    const signal = current ? watch?.lifetime.signal : undefined;
+    const signal = request && watch ? AbortSignal.any([request, watch.lifetime.signal]) : current ? watch?.lifetime.signal : undefined;
     let hit = this.cache.get(file);
     const prior = hit && this.verified.get(hit.scan);
     const checked = { watch, revision, until: performance.now() + STAT_TTL_MS, ctimeMs: st.ctimeMs, ino: st.ino };

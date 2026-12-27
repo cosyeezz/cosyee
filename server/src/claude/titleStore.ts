@@ -58,9 +58,12 @@ export class TitleStore {
     return row?.title as string | undefined;
   }
 
+  onTitle?: (id: string, cwd: string, title: string) => void;
+
   seed(id: string, cwd: string, prompt: string, state: TitleState = 'pending', title = '') {
-    this.db.prepare('INSERT OR IGNORE INTO titles(workspace,id,cwd,state,title,prompt,sync) VALUES(?,?,?,?,?,?,0)')
+    const result = this.db.prepare('INSERT OR IGNORE INTO titles(workspace,id,cwd,state,title,prompt,sync) VALUES(?,?,?,?,?,?,0)')
       .run(pathKey(cwd), id, cwd, state, title, state === 'pending' ? prompt : '');
+    if (result.changes) this.onTitle?.(id, cwd, title);
   }
 
   save(id: string, cwd: string, title: string, state: 'manual' | 'generated'): boolean {
@@ -68,6 +71,7 @@ export class TitleStore {
       VALUES(?,?,?,?,?,'',1) ON CONFLICT(workspace,id) DO UPDATE SET
       state=excluded.state,title=excluded.title,prompt='',sync=1,attempts=0,due=0
       WHERE excluded.state='manual' OR titles.state='pending'`).run(pathKey(cwd), id, cwd, state, title);
+    if (result.changes) this.onTitle?.(id, cwd, title);
     return !!result.changes;
   }
 
