@@ -23,7 +23,7 @@ function fixture() {
     firstTurn: seq ? `t${seq}` : null, requestId: `r${seq}` }));
   const readJsonlPoints = vi.fn(async (file: string, opts?: { skipProjection?: boolean }) => {
     if (file === '1') return result(opts?.skipProjection ? [point('legacy', 'gpt-5')] : [point('projected', 'gpt-5')]);
-    return result([point('same', file === '0' ? undefined : 'gpt-5')]);
+    return result([point(`native-${file}`, file === '0' ? undefined : 'gpt-5')]);
   });
   const ports = {
     readJsonlPoints, aggregatePoints, pricePoints: Transcripts.prototype['pricePoints'],
@@ -103,6 +103,31 @@ describe('段用量', () => {
     expect(usage.main.total).toEqual(old.total);
     expect(usage.unassigned.total).toEqual(old.total);
     expect(usage.segments[0]?.status).toBe('missing');
+  });
+  it.each(['removed', 't0', 't1'])('Claude 原生文件与运行库同号只计一次，不遗留未归段或降级：%s', async turnId => {
+    const { data, segments, run, ports } = fixture();
+    segments.splice(2);
+    const file = join(process.env.COSYEE_HOME!, `native-${turnId}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: 'assistant', sessionId: 's',
+      message: { id: 'same', model: 'm', usage: { input_tokens: 33, output_tokens: 5 } } }) + '\n');
+    data.runtime = [{ turnId, point: { ...point('same'), input: 33, output: 5 } }];
+    ports.readJsonlPoints.mockImplementation(async (name, opts) => result(name === '0' ? await readJsonlPoints(file, opts) : []));
+    const usage = await run();
+    expect(usage.main.total).toMatchObject({ requests: 1, input: 33, output: 5 });
+    expect(usage.unassigned.total.requests).toBe(0);
+    expect(usage.segments.map(r => r.status)).toEqual(['complete', 'complete']);
+  });
+  it('跨文件相同主请求只计一次，不同编号即使数值相同也分别计入', async () => {
+    const { run, data, ports } = fixture();
+    data.runtime = [];
+    ports.readJsonlPoints.mockImplementation(async name => result([point('same'), point(`request-${name}`)]));
+    expect((await run()).main.total.requests).toBe(4);
+  });
+  it('不同文件的匿名占位编号不能证明是同一请求', async () => {
+    const { run, data, ports } = fixture();
+    data.runtime = [];
+    ports.readJsonlPoints.mockResolvedValue(result([point('#0')]));
+    expect((await run()).main.total.requests).toBe(3);
   });
   it('独立投影 110、运行库 10 与未归段 3 共存，同请求只计一次', async () => {
     const { run, data, segments, ports } = fixture();
