@@ -559,6 +559,109 @@ it.each(['turn', 'compact', 'native-compact', 'handoff', 'switch-account', 'drai
     }
   });
 
+it('批量目录投影不逐行核对未决回执，借号和交接即使空队列也按流程显示', async () => {
+  const { manager, dual } = fixture(true, true);
+  const c = manager.coordinator;
+  try {
+    const blocked = vi.spyOn(dual.local.mailbox, 'hasBlockedDelivery').mockImplementation(() => { throw Error('逐行查回执'); });
+    const phase = c.directoryState();
+    manager['quotaCompacts'].set(id, {} as never);
+    expect(phase(id)).toBe('compacting');
+    manager['quotaCompacts'].delete(id);
+    c.pendingFlows.set(id, new Set(['handoff']));
+    expect(phase(id)).toBe('handing-off');
+    blocked.mockRestore();
+  } finally {
+    manager['quotaCompacts'].delete(id);
+    c.pendingFlows.delete(id);
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it('活进程尚可补报开轮，有未送达停止记录才按人工未决禁止压缩', async () => {
+  const { manager, dual, stops } = fixture(true, true);
+  const { store } = dual.local;
+  const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
+  store.enqueue(id, item);
+  expect(store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
+  manager['runners'].set(id, { status: 'idle', alive: true } as never);
+  try {
+    expect(dual.local.mailbox.entries(id)).toMatchObject([{ state: 'unknown' }]);
+    expect(manager.coordinator.admit(id, 'compact')).toEqual({ action: 'allow' });
+    stops.set(id, { kind: 'fatal', reason: '未确认', attempts: 0, state: 'stopped', at: 1, undelivered: item.messageId });
+    expect(manager.coordinator.admit(id, 'compact')).toEqual({ action: 'reject', error: '有投递或绑定尚未确认' });
+  } finally {
+    manager['runners'].delete(id);
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it('永久删除锁拒绝重复删除；空信箱有待接管交接也不能按幽灵清理', async () => {
+  const { manager, dual, sessionStore } = fixture(true, true);
+  try {
+    manager['purging'].add(id);
+    await expect(manager.preparePurge([id])).rejects.toMatchObject({ status: 409, message: '会话正在永久删除' });
+    manager['purging'].delete(id);
+    manager.coordinator.pendingFlows.set(id, new Set(['handoff']));
+    expect(() => manager.forgetSession(id, { ghost: true })).toThrow('会话仍有原生记录');
+    expect(sessionStore.configOf(id)).toEqual(config);
+  } finally {
+    manager['purging'].delete(id);
+    manager.coordinator.pendingFlows.delete(id);
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it('换进程时分支立即拒绝，手动压缩等退出并在关闭后放弃', async () => {
+  const { manager, dual, sessionStore, dir } = fixture(true, true);
+  let release!: () => void;
+  sessionStore.bind(id, { engine: 'pi', accountId: 'a' });
+  sessionStore.setConfig(id, { ...config, engine: 'pi' });
+  manager['cwdOf'].set(id, dir);
+  manager['replacingRunner'].set(id, new Promise<void>(resolve => { release = resolve; }));
+  try {
+    await expect(manager.fork(id, dir)).rejects.toMatchObject({ status: 409, message: '会话正在更换进程' });
+    const task = manager.coordinator.run({ type: 'compact', sessionId: id }, { by: 'user' });
+    const outcome = vi.fn();
+    void task.then(outcome);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(outcome).not.toHaveBeenCalled();
+    manager['shuttingDown'] = true;
+    manager['replacingRunner'].delete(id);
+    release();
+    expect(await task).toMatchObject({ status: 'failed', error: '服务正在关闭' });
+    expect(dual.hasOwner(id)).toBe(false);
+  } finally {
+    manager['shuttingDown'] = false;
+    manager['replacingRunner'].delete(id);
+    release();
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it('分支开始时已受理原件挂重启扣，失败退出也解除', async () => {
+  const { manager, dual, sessionStore, dir } = fixture(true, true);
+  const { mailbox } = dual.local;
+  sessionStore.bind(id, { engine: 'pi', accountId: 'a' });
+  try {
+    await mailbox.accept({ sessionId: id, messageId: 'held', mode: 'later', text: '原件', config,
+      opening: { engine: 'pi', machine: 'local', accountId: 'a', cwd: dir, isNew: true } });
+    let held: string[] = [];
+    vi.spyOn(manager, 'forkSession' as never).mockImplementationOnce(async () => {
+      held = [...mailbox.holdReasons(id)];
+      throw Error('模拟分支失败');
+    });
+    await expect(manager.fork(id, dir)).rejects.toThrow('模拟分支失败');
+    expect(held).toEqual(['restart']);
+    expect(mailbox.holdReasons(id)).toEqual([]);
+    expect(mailbox.messageState(id, 'held')).toBe('pending');
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
 it.each(['独占', '换进程'])('%s期间先受理暂扣，放行前不进入 prepare', async kind => {
   const { manager, dir, dual } = fixture(false, true);
   const { mailbox } = dual.local;

@@ -67,7 +67,6 @@ export function decide(facts: Held[], request: Request, opts?: Options): Decisio
   let result: Decision = allow;
   for (const fact of facts) {
     const next = occupancy(fact, request, opts);
-    if (next.action === 'reject') return next;
     if (rank[next.action] > rank[result.action]) result = next;
   }
   return result;
