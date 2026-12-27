@@ -105,7 +105,7 @@
 
 ## 契约问题 / 缺口清单
 
-1. **WebSocket 游标已入契约**：`shared/src/protocol.ts` 的 `ClientMsg subscribe` 已带可选 `after?: { epoch: string; seq: number }`，会话事件/快照帧已带可选 `epoch?/seq?`；`bridge.ts` 的 `BridgeMsg = ServerMsg`，仅保留 subscribe 顶层 `epoch`/`seq` 兼容旧前端。`ServerMsg` 也已包含 `engine.topology` 等新增帧。G 组 `mirror.ts` 的 `SubscribeEngine` 目前由 `EngineSocketBridge.subscribe` 适配。
+1. **WebSocket 游标已入契约**：`shared/src/protocol.ts` 的 `ClientMsg subscribe` 已带可选 `after?: { epoch: string; seq: number }`，会话事件/快照帧已带可选 `epoch?/seq?`；`bridge.ts` 的 `BridgeMsg = ServerMsg`，仅保留 subscribe 顶层 `epoch`/`seq` 兼容旧前端。`ServerMsg` 也已包含 `engine.topology` 等新增帧。网页实际由 `Socket` 按会话编号重订，未使用独立游标镜像。
 2. **`EngineQueueItem` 与旧 `QueueItem` 差异**：字段名/内容形态/mode 枚举不同；桥映射 `queue→later`、`steer/now→next`，`now` 无法在旧队列 UI 区分，`source/meta` 丢失；旧 `QueueItem.held`（compact/restart 暂存）在引擎新模型中无对应。若第 2 步新 UI 直接读 `EngineEvent` 可保留完整语义。
 3. **`EngineSettings` 与旧 `AppliedSettings` 差异**：新 `effort: string | null`，旧为 `Effort` 联合；`ultracode/ultracodeAvailable` 新模型无字段。桥只映射字符串 effort 与 model，其余字段丢弃。
 4. **`EngineContextUsage` 与旧 `ContextUsage` 差异**：旧 `context` 帧需要完整 `ContextUsage`，新结构只在 `detail?: ContextUsage` 存在时可无损映射；无 detail 时桥不发 `context`（旧 UI 会退回 HTTP context 读取）。live context 事件同理。

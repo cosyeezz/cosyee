@@ -117,9 +117,8 @@
    - 建议：在 `EngineSessionView`（或 `EngineSessionInfo`）增加可选 `resources?: ResourcePolicy`。语义必须区分：字段存在表示服务端已知的会话覆盖策略（空对象 `{}` = 无覆盖/沿用默认；字段内的 `tools` 必须包含完整的 `only/disable/disableCategories`，`skills` 为该会话的覆盖映射，`mcp` 为接入/移除覆盖）；字段缺省表示未知/旧会话。页面原样传给 `EngineResourcePanel.sessionPolicy`，保存后通过 `onSessionPolicyChange` 或重新 GET 同步。
    - 同时确认单会话 PATCH `{resources: {skills: {[id]: mode}}}` 的合并语义是按指定键更新会话覆盖而不是替换整份 `ResourcePolicy`（组件故意只发变更的 Skill 键以防未知工具策略被覆盖）；`ConfigureResult.fields` 在改 `resources.tools/skills/mcp` 时分别返回对应字段（`tools` / `skills` / `mcp`），`fieldStatus` 依赖该键判断错误与生效时机。
 
-2. **现有 WebSocket 没有定义 `epoch/seq` 游标与引擎事件订阅帧**
-   - 现状：`shared/src/protocol.ts:2880` 的 `ClientMsg` 只有 `{ t: 'subscribe'; sessionId }`，没有 `after` 游标；`:3413` 的 `ServerMsg` 只有 `{ t: 'event'; sessionId; e: unknown }`，没有 `epoch/seq/kind`。`contract-notes.md` 只写了“事件推送沿用现有 WebSocket 消息，只加 seq/epoch 游标”。
-   - F 组 `server/src/engine/consumers/bridge.ts` 已有局部 `BridgeSubscribe`（20-22，含可选 `after`）和 `BridgeMsg`（12，含 `epoch/seq`），`:163-182` 的 `EngineSocketBridge.subscribe(sessionId, after, receive, machine?)` 已直接转发完整 `EngineEvent`，`:421-433` 解析游标；这些仍是 bridge 局部类型和回调接口，未进入 shared 的 WS 协议。
+2. **WebSocket 可选游标与网页实际订阅**
+   - `shared/src/protocol.ts` 的 `subscribe` 已有可选 `after`，`event/replay` 已有可选 `epoch/seq`。网页 `Socket` 重订不传游标，不能把服务端桥的 `EngineEvent` 回调当成网页的状态源。
    - 以下是历史游标方案，非当前网页订阅协议：
      - 订阅请求：`sessionId` + 可选 `after: EventCursor`（`{ epoch, seq }`）；缺省要求先发 `snapshot`。最好有订阅 ID 或等价代际机制，确保 `unsubscribe` 后不能再收到旧订阅的迟到帧。
      - 推送帧：携带完整 `EngineEvent`（`v/sessionId/epoch/seq/ts/turnId?/kind/data`）或与现有 `{t:'event'}` 区分的引擎帧；游标失效或换代先发 `snapshot`。`message` 的 `data` 保持现有 `ServerMsg.event.e` 形状，`notice` 单独提醒。
