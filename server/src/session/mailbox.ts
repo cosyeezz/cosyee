@@ -1210,12 +1210,18 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   // 宿主流程跨实例。实例自身结束压缩或排空时，不能撤掉仍由宿主持有的同名扣。
   private readonly flowHolds = new Map<string, Set<HoldReason>>();
 
-  setFlowHolds(id: string, next: Set<HoldReason>, wake = true) {
+  setFlowHolds(id: string, next: Set<HoldReason>, wake = true, rewinding = false) {
     if (this.disposed || this.isIsolated(id)) return;
     const previous = this.flowHolds.get(id);
     if (next.size) this.flowHolds.set(id, next);
     else this.flowHolds.delete(id);
-    for (const reason of next) if (!previous?.has(reason)) this.applyHoldSync(id, reason);
+    for (const reason of next) if (!previous?.has(reason)) {
+      // 回退前的旧队列应随回退作废；新受理的原件才继承 restart 并保留。
+      if (rewinding && reason === 'restart') {
+        this.invalidateRecovery(id);
+        this.addSessionHold(id, reason);
+      } else this.applyHoldSync(id, reason);
+    }
     if (!previous) return;
     for (const reason of previous) if (!next.has(reason)) {
       if (wake) this.releaseSync(id, reason);

@@ -166,7 +166,7 @@ export class Drains {
     if (flow.quota) reasons.add('compact');
     if (reasons.size) this.flows.add(id);
     else if (!this.flows.delete(id)) return;
-    this.ports.mailbox()?.setFlowHolds(id, reasons, wake);
+    this.ports.mailbox()?.setFlowHolds(id, reasons, wake, flow.exclusive === '回退');
     if (!reasons.size) this.onReleased(id);
   }
   private ids() {

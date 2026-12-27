@@ -79,6 +79,22 @@ it('运行中回退：先停下当前回合，排队的消息一起作废', asyn
   expect(f.received()).toEqual(['第2 HOLD', '继续']);
 });
 
+it('回退开始后新受理的消息保留，解扣后只发送一次', async () => {
+  const h = await talk();
+  const runner = h.manager['runners'].get(SID)!;
+  const apply = runner.rewind.bind(runner);
+  runner.rewind = async target => {
+    h.send('回退后继续', M(4));
+    await until(() => h.dual.local.mailbox.messageState(SID, M(4)) === 'held');
+    return apply(target);
+  };
+  expect(await rewind(h, 2)).toMatchObject({ rewound: true });
+  await until(() => f.received().includes('回退后继续'));
+  await idle(h);
+  expect(users(h)).toEqual([M(1), M(4)]);
+  expect(f.received()).toEqual(['回退后继续']);
+});
+
 it('目标无效时不打断正在跑的回合', async () => {
   const h = await talk(1);
   h.send('第2 HOLD', M(2));
