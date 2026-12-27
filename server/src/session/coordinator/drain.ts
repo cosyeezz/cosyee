@@ -40,7 +40,7 @@ type Runner = Pick<MainEngine, 'alive' | 'cwd' | 'status' | 'phase' | 'phaseTool
   'promptItems' | 'interrupt'> & { readonly turnId?: string; suspendTurn(): void };
 export interface DrainPorts {
   runners: ReadonlyMap<string, Runner>;
-  mailbox(): Pick<SessionMailbox, 'holdReasons' | 'setFlowHolds' | 'pendingSessions' | 'hasPending'> | undefined;
+  mailbox(): Pick<SessionMailbox, 'holdReasons' | 'setFlowHolds' | 'pendingSessions' | 'hasPending'> & Partial<Pick<SessionMailbox, 'isIsolated'>> | undefined;
   dots(): Pick<DotState, 'markInflight' | 'clearInflight' | 'getInflight'>;
   flow(id: string): { switching: boolean; handoff: boolean; quota: boolean; paused: boolean; compact: boolean };
   abort(id: string): void;

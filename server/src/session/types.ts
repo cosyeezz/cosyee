@@ -1,5 +1,5 @@
 import type {
-  MainEngineId, CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
+  SessionPhase, MainEngineId, CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
 } from '@cosyee/shared';
 import type { DrainReason } from '../claude/runnerTypes.js';
 import type { SessionSpec } from '../engine/spec.js';
@@ -78,10 +78,6 @@ export type CommandResult =
   | { status: 'done'; newSessionId?: string }
   | { status: 'failed'; error: string; code: 400 | 404 | 409 | 410 | 500 }
   | { status: 'cancelled' };
-
-export type SessionPhase =
-  | 'idle' | 'waiting-env' | 'running' | 'waiting-user' | 'waiting-retry'
-  | 'compacting' | 'handing-off' | 'switching' | 'draining' | 'closed';
 
 export interface DrainOutcome {
   sessions: Record<string, 'drained' | 'forced' | 'cancelled'>;

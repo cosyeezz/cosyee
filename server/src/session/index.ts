@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CachePoint, PeerOrigin, PinKind, PlanBrief, PriceTable, ReplyMap, TranslationMap,
-  SessionConfig, SessionDetail, SessionSummary, SessionUsage, SubagentCost } from '@cosyee/shared';
+  SessionPhase, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SubagentCost } from '@cosyee/shared';
 import type { DelegateUsageRecord } from '../delegate/record.js';
 import { isSafeId } from '../engine/shared/pathIds.js';
 import type { DotState } from '../state.js';
@@ -18,6 +18,8 @@ const FORK_CHAIN_MAX = 20;
 export interface SessionDeps {
   transcripts: Transcripts;
   dots: DotState;
+  phase(id: string): SessionPhase;
+  directoryState(): (id: string) => SessionPhase;
   engineOf?(id: string): SessionSummary['engine'];
   engineUsage?(id: string): { version?: string; points: Iterable<CachePoint> } | undefined;
   isDeleted?(id: string): boolean;
@@ -101,7 +103,11 @@ class SessionReader {
 
 
   list(cwd: string) {
-    return this.deps.transcripts.list(cwd, id => this.titleVisible(id), this.summary);
+    let state: ((id: string) => SessionPhase) | undefined;
+    return this.deps.transcripts.list(cwd, id => this.titleVisible(id), (id, cwd, title, at, scan) => {
+      state ??= this.deps.directoryState();
+      return this.summary(id, cwd, title, at, scan, state(id));
+    });
   }
 
   /** 单个会话的摘要（置顶区用）；文件不存在 / 没有消息 / 已删除返回 null。 */
@@ -123,8 +129,7 @@ class SessionReader {
       cwd,
       title: '',
       lastActiveAt: Date.now(),
-      dot: this.deps.dots.dot(id),
-      running: this.deps.dots.isRunning(id),
+      ...this.deps.dots.indicators(id, this.deps.phase(id)),
       ...(this.deps.isDraft?.(id) ? { draft: true as const } : {}),
       pinned: this.deps.pinKind?.(id) ?? null,
       ...this.accountField(id),
@@ -174,10 +179,9 @@ class SessionReader {
   }
 
 
-  private summary = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan): SessionSummary => ({
+  private summary = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan, phase = this.deps.phase(id)): SessionSummary => ({
     id, cwd, title, lastActiveAt,
-    dot: this.deps.dots.dot(id),
-    running: this.deps.dots.isRunning(id),
+    ...this.deps.dots.indicators(id, phase),
     pinned: this.deps.pinKind?.(id) ?? null,
     ...this.accountField(id),
     engine: this.deps.engineOf?.(id),

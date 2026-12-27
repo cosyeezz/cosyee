@@ -1,3 +1,4 @@
+import { setTestRunning } from './session/sessionFixture.js';
 // 侧栏相关：置顶（含自动置顶到期）、软删除 / 恢复 / 永久删除（路径校验）、工作空间排序与移除、HTTP 接口。
 // 全部用临时目录（CLAUDE_CONFIG_DIR / COSYEE_HOME 指向 os.tmpdir() 下的 mkdtemp），不碰真实的 ~/.claude。
 import fs from 'node:fs';
@@ -254,13 +255,13 @@ describe('DotState：状态点优先级与变化回调', () => {
     const dots = new DotState(newStore());
     const seen: Array<[string | null, string | null]> = [];
     dots.onChange = (_id, before, after) => seen.push([before, after]);
-    dots.setRunning('a', true);
+    setTestRunning(dots, 'a', true);
     expect(dots.dot('a')).toBe('running');
     dots.setAttention('a', true);
     expect(dots.dot('a')).toBe('attention');
     dots.setAttention('a', false);
     dots.turnFinished('a', false);
-    dots.setRunning('a', false);
+    setTestRunning(dots, 'a', false);
     expect(dots.dot('a')).toBe('unread');
     // 查看不会清橙点
     dots.setAttention('a', true);
@@ -292,7 +293,7 @@ describe('DotState：状态点优先级与变化回调', () => {
     dots.viewed('a');
 
     // running → waiting → attention → waiting → running
-    expect(dots.setRunning('a', true)).toBe(true);
+    expect(setTestRunning(dots, 'a', true)).toBe(true);
     expect(dots.dot('a')).toBe('running');
     expect(dots.setWaiting('a', true)).toBe(true);
     expect(dots.dot('a')).toBe('waiting');
@@ -302,9 +303,9 @@ describe('DotState：状态点优先级与变化回调', () => {
     expect(dots.dot('a')).toBe('waiting');
 
     // setRunning(false) 顺带清 waiting；下次再 setRunning(true) 是 running 而非残留 waiting
-    expect(dots.setRunning('a', false)).toBe(true);
+    expect(setTestRunning(dots, 'a', false)).toBe(true);
     expect(dots.dot('a')).toBeNull();
-    expect(dots.setRunning('a', true)).toBe(true);
+    expect(setTestRunning(dots, 'a', true)).toBe(true);
     expect(dots.dot('a')).toBe('running');
 
     expect(seen).toEqual([
@@ -387,7 +388,7 @@ describe('Trash：软删除 / 恢复', () => {
     const dots = new DotState(store);
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins);
-    dots.setRunning(A, true);
+    setTestRunning(dots, A, true);
     expect(() => trash.softDelete(A, CWD, 't')).toThrow(/正在执行/);
     expect(store.state.deleted[A]).toBeUndefined();
     expect(() => trash.restore(B)).toThrow(/不在已删除列表/);
@@ -400,7 +401,7 @@ describe('Trash：软删除 / 恢复', () => {
     const pins = new Pins(store);
     const trash = new Trash(store, dots, pins, () => 7000);
     pins.pin(A, CWD);
-    dots.setRunning(B, true);
+    setTestRunning(dots, B, true);
     const r = trash.softDeleteMany([{ id: A, cwd: CWD, title: 'a' }, { id: B, cwd: CWD, title: 'b' }]);
     expect(r).toEqual({ deleted: [A], skipped: [B] });
     expect(store.state.deleted[A]).toEqual({ cwd: CWD, title: 'a', deletedAt: 7000 });
@@ -473,10 +474,10 @@ describe('Trash：永久删除的路径校验', () => {
     const a = putSession(A, CWD);
     const { store, dots, trash, pins, locate } = setup();
     store.state.deleted[A] = { cwd: CWD, title: 't', deletedAt: 1 };
-    dots.setRunning(A, true);
+    setTestRunning(dots, A, true);
     await expect(trash.purge(A, locate)).rejects.toMatchObject({ status: 409 });
     expect(fs.existsSync(a.file)).toBe(true);
-    dots.setRunning(A, false);
+    setTestRunning(dots, A, false);
     fs.rmSync(a.file);
     fs.rmSync(a.side, { recursive: true });
     await trash.purge(A, locate);

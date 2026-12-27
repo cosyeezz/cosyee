@@ -1,3 +1,4 @@
+import { setTestRunning } from './sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -119,13 +120,13 @@ export function mixedDirectory() {
   store.state.deleted.gone = { cwd, title: '文件已丢失', deletedAt: 3 };
   query.sessions.transcripts.titles.save('claude', cwd, '手工', 'manual');
   query.sessions.transcripts.titles.seed('agy', cwd, '待生成');
-  dots.setRunning('claude', true);
+  setTestRunning(dots, 'claude', true);
   dots.setWaiting('agy', true);
   dots.setBackground('agy', 1);
   dots.setStop('codex', stop('stopped'));
   dots.setStop('kirocli', stop('compacting'));
   dots.setBackground('codebuddy', 1, 'delegate');
-  dots.setRunning('new', true);
+  setTestRunning(dots, 'new', true);
   dots.setAttention('draft', true);
   for (const id of ['new', 'draft', 'stage', 'peer']) pins.onStatus(id, cwd, true);
   for (const id of ['agy', 'missing', 'claude']) pins.pin(id, cwd);

@@ -3,7 +3,7 @@
 // unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。状态点变化通过 onChange 通知（置顶据此保持 / 开始计时）。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SessionDot, StopInfo } from '@cosyee/shared';
+import type { RunStatus, SessionPhase, SessionDot, StopInfo } from '@cosyee/shared';
 import { isSafeId } from './engine/shared/pathIds.js';
 import type { StateStore } from './workspaces.js';
 
@@ -84,8 +84,19 @@ function stopMark(info: StopInfo | null | undefined): 'error' | 'retry' | null {
 /** 状态点变化回调：before / after 为变化前后的状态点 */
 export type DotChangeListener = (id: string, before: SessionDot, after: SessionDot) => void;
 
+// phase 表示流程，不等于引擎正在执行：排队、重试也可为 running，交接和待答可遮住执行。
+export function sessionIndicators(f: {
+  phase: SessionPhase; engine?: RunStatus; background: boolean; attention: boolean;
+  waiting: boolean; unread: boolean; stop?: 'retry' | 'error';
+}): { phase: SessionPhase; running: boolean; dot: SessionDot } {
+  const running = f.background || f.engine === 'starting' || f.engine === 'running';
+  const dot = f.attention ? 'attention' : running ? (f.waiting ? 'waiting' : 'running') :
+    f.stop ?? (f.unread ? 'unread' : null);
+  return { phase: f.phase, running, dot };
+}
+
 export class DotState {
-  private running = new Set<string>();
+  engineStatus: (id: string) => RunStatus | undefined = () => undefined;
   /** 有待用户回应请求（提问 / 计划审阅）的会话 */
   private attention = new Set<string>();
   /** 本轮模型已答完、在等后台（委派 / 子代理 / 排队）的会话 */
@@ -173,16 +184,11 @@ export class DotState {
     return changed;
   }
 
-  /** manager 在会话状态变化时调用：running / starting 为 true。返回 dot 是否有变化。 */
-  setRunning(id: string, running: boolean): boolean {
-    const before = this.dot(id);
-    const wasRunning = this.isRunning(id);
-    if (running) this.running.add(id);
-    else {
-      this.running.delete(id);
-      this.waiting.delete(id);
-    }
-    return this.settleRunning(id, before, wasRunning);
+  /** 引擎先更改 status 再通知。旧值只用于比较事件边沿，不作为查询来源。 */
+  setRunning(id: string, running: boolean, previous: RunStatus | undefined): boolean {
+    const before = this.indicators(id, 'idle', previous ?? 'idle');
+    if (!running) this.waiting.delete(id);
+    return this.settleRunning(id, before.dot, before.running);
   }
 
   /** 本轮模型已答完、正在等后台（limbo）。返回 dot 是否有变化。 */
@@ -305,7 +311,7 @@ export class DotState {
   }
 
   isRunning(id: string): boolean {
-    return this.running.has(id) || this.hasBackground(id);
+    return this.indicators(id).running;
   }
 
   /**
@@ -320,13 +326,13 @@ export class DotState {
     return this.settle(id, before);
   }
 
+  indicators(id: string, phase: SessionPhase = 'idle', engine = this.engineStatus(id)) {
+    return sessionIndicators({ phase, engine, background: this.hasBackground(id),
+      attention: this.attention.has(id), waiting: this.waiting.has(id),
+      stop: this.stopMarks.get(id), unread: !!this.store.state.unread[id] });
+  }
+
   dot(id: string): SessionDot {
-    if (this.attention.has(id)) return 'attention';
-    if (this.waiting.has(id) && this.isRunning(id)) return 'waiting';
-    if (this.isRunning(id)) return 'running';
-    const stop = this.stopMarks.get(id);
-    if (stop) return stop;
-    if (this.store.state.unread[id]) return 'unread';
-    return null;
+    return this.indicators(id).dot;
   }
 }

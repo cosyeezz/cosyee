@@ -27,13 +27,24 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | '
     return super.dispose();
   }
 
-  state(id: string) {
+  // 目录一批只取一次候选集。pendingSessions 还包含 opening / inflight，命中后仍须精查。
+  directoryState() {
+    const box = this.source.mailbox();
+    const candidates = new Set(box?.pendingSessions());
+    return (id: string) => this.state(id, candidates);
+  }
+
+  engineStatus(id: string) {
+    return this.source.runners.get(id)?.status;
+  }
+
+  state(id: string, candidates?: ReadonlySet<string>) {
     if (this.closed) return 'closed';
     const box = this.source.mailbox();
-    const pending = box?.hasPending(id);
+    const pending = (!candidates || candidates.has(id) || box?.isIsolated?.(id)) && box?.hasPending(id);
     const holds = pending ? box?.holdReasons(id) : undefined;
     const flow = this.source.flow(id);
-    return sessionPhase({ ...this.source.facts(id), engine: this.source.runners.get(id)?.status,
+    return sessionPhase({ ...this.source.facts(id), engine: this.engineStatus(id),
       pending, holds, waitingEnv: holds?.includes('env'), compacting: flow.compact || flow.quota,
       switching: flow.switching, handingOff: flow.handoff, draining: this.isDraining(id) });
   }

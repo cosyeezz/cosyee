@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import type { SessionPhase } from '../types.js';
+import type { SessionPhase } from '@cosyee/shared';
 import { sessionPhase, type PhaseFacts } from './phase.js';
 
 // 从上到下首个命中者胜出；每一层同时覆盖与下一层重叠的情形。

@@ -1,3 +1,4 @@
+import { setTestRunning } from './sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import { expect, it, vi } from 'vitest';
@@ -26,7 +27,7 @@ function workload() {
     const turns = histories[i];
     files.push(write(id, i, turns ? history(turns) : [question(id, epoch + i)]));
     if (i % 100 === 0) pins.pin(id, cwd);
-    if (i % 25 === 0) dots.setRunning(id, true);
+    if (i % 25 === 0) setTestRunning(dots, id, true);
   }
   write('removed', 0, [question('removed')]);
   store.state.deleted.removed = { cwd, title: '删除', deletedAt: epoch };

@@ -1,3 +1,4 @@
+import { setTestRunning } from './sessionFixture.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -200,8 +201,8 @@ it('几百个目录只保留有限监听，关闭时全部释放', async () => {
 it('双根按活动时间交错排序，标题区分覆盖、空记录和未导入；单查和集合的可见性不同', async () => {
   const { get, sessions, write, dots, pins } = mixedDirectory();
   vi.spyOn(Date, 'now').mockReturnValue(epoch);
-  const base = { cwd, dot: null, running: false, pinned: null };
-  const claude = { ...base, id: 'claude', engine: 'claude', lastActiveAt: epoch + 1100, title: '手工', lastModel: 'synthetic', dot: 'running', running: true, pinned: 'manual' };
+  const base = { cwd, phase: 'idle', dot: null, running: false, pinned: null };
+  const claude = { ...base, phase: 'running', id: 'claude', engine: 'claude', lastActiveAt: epoch + 1100, title: '手工', lastModel: 'synthetic', dot: 'running', running: true, pinned: 'manual' };
   const agy = { ...base, id: 'agy', engine: 'agy', lastActiveAt: epoch + 2000, title: '问题 agy', accountMissing: true, dot: 'waiting', running: true, pinned: 'manual' };
   const rows = [
     { ...base, id: 'dsh', engine: 'dsh', lastActiveAt: epoch + 7000, title: '旧 dsh', origin: { kind: 'handoff', sessionId: 'claude' } },
@@ -223,10 +224,10 @@ it('双根按活动时间交错排序，标题区分覆盖、空记录和未导�
   ]);
   expect(pins.list().map(p => p.id)).toEqual(['agy', 'missing', 'claude', 'new', 'draft']);
   const placeholder = { ...base, pinned: 'auto', title: '', lastActiveAt: epoch, engine: 'claude' };
-  const draft = { ...placeholder, id: 'draft', draft: true, dot: 'attention' };
-  expect(await get('pins')).toStrictEqual([agy, claude, { ...placeholder, id: 'new', dot: 'running', running: true }, draft]);
+  const draft = { ...placeholder, phase: 'waiting-user', id: 'draft', draft: true, dot: 'attention' };
+  expect(await get('pins')).toStrictEqual([agy, claude, { ...placeholder, phase: 'running', id: 'new', dot: 'running', running: true }, draft]);
   expect(await get('sessions/new/history')).toStrictEqual({ entries: [] });
-  dots.setRunning('new', false);
+  setTestRunning(dots, 'new', false);
   pins.onStatus('new', cwd, false);
   expect(await get('pins')).toStrictEqual([agy, claude, draft]);
   write('new', 1, [question('落盘')]);

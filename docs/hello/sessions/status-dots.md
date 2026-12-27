@@ -18,6 +18,8 @@ paths:
 
 ## 概要
 
+- `SessionSummary.phase` 来自协调器 `state`；列表按批筛选待投递候选，待答读已恢复的内存标记，不逐行读 prompt 文件。`sessionIndicators` 统一派生 `running` 和 `dot`。流程阶段与执行事实不能互推：仅排队或重试可能没有进程，待答、交接、压缩可能仍在执行。主执行读协调器的引擎状态，另计原生与委派活跃后台，不计常驻。
+
 - 类型：`SessionDot`（shared/src/protocol.ts），服务端 `DotState.dot(id)`（server/src/state.ts）计算，随 `SessionSummary.dot` 下发。
 - 优先级：attention（待回应提问 / 计划审阅）> waiting（等后台）> running（执行中）> error（出错停下）/ retry（等待自动重试）> unread（已完成未查看）；null 为空闲。
 - error / retry 来自停止记录 `StopStore`（state.json 的 stops）。waiting、retrying、compacting 显示 retry，运行中优先显示 running。gave_up、stopped 显示 error。

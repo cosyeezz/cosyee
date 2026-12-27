@@ -1,3 +1,4 @@
+import { setTestRunning } from './sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -208,9 +209,9 @@ describe('Transcripts', () => {
   });
 
   it('dot 随 DotState 变化', async () => {
-    dots.setRunning(SID, true);
+    setTestRunning(dots, SID, true);
     expect((await sessions.list(CWD))[0]!.dot).toBe('running');
-    dots.setRunning(SID, false);
+    setTestRunning(dots, SID, false);
     dots.turnFinished(SID, false);
     expect((await sessions.list(CWD))[0]!.dot).toBe('unread');
     expect(dots.viewed(SID)).toBe(true);
@@ -219,10 +220,10 @@ describe('Transcripts', () => {
 
   it('dot：主进程 idle 但有后台任务时仍为 running，全部结束后无订阅者呈 unread', async () => {
     // 主轮次结束时仍有后台委派任务在跑（无订阅者）
-    dots.setRunning(SID, true);
+    setTestRunning(dots, SID, true);
     dots.setBackground(SID, 1, 'delegate');
     dots.setBackground(SID, 1, 'claude');
-    expect(dots.setRunning(SID, false)).toBe(false);
+    expect(setTestRunning(dots, SID, false)).toBe(false);
     dots.turnFinished(SID, false);
     expect(dots.isRunning(SID)).toBe(true);
     expect((await sessions.list(CWD))[0]!.dot).toBe('running');

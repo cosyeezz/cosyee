@@ -1,5 +1,5 @@
-import type { RunStatus, StopState } from '@cosyee/shared';
-import type { HoldReason, SessionPhase } from '../types.js';
+import type { RunStatus, StopState, SessionPhase } from '@cosyee/shared';
+import type { HoldReason } from '../types.js';
 
 export interface PhaseFacts {
   engine?: RunStatus;

@@ -1073,13 +1073,14 @@ export class Manager {
         if (id) this.activeHandoffs.get(id)?.wake?.();
         else for (const active of this.activeHandoffs.values()) active.wake?.();
       },
-      facts: id => ({ prompt: this.hasPendingPrompt(id), stop: this.stops?.get(id)?.state }),
+      facts: id => ({ prompt: this.dots.hasAttention(id), stop: this.stops?.get(id)?.state }),
       flow: id => {
         const change = this.activeAccountSwitches.get(id);
         return { switching: !!change && !change.committed, handoff: this.activeHandoffs.has(id),
           quota: this.isQuotaCompactActive(id), paused: this.quotaRetryPaused.has(id), compact: this.compactFlows.has(id) };
       },
     });
+    if (this.dots) this.dots.engineStatus = id => this.coordinator.engineStatus(id);
     this.dual.connectMailbox({
       matches: (id, target) => this.matchesMailbox(id, target),
       create: (id, target, config) => {
@@ -4002,6 +4003,7 @@ export class Manager {
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
     const turn = turnObserver();
+    let previousStatus: V2MainEngine['status'] = 'idle';
     let turnStop: StopInfo | null | undefined;
     const holder: { owner?: V2MainEngine } = {};
     const capabilities = this.openCapabilities(id, cwd, account, () => holder.owner);
@@ -4117,7 +4119,8 @@ export class Manager {
           }
           if (running) this.cwdOf.set(id, cwd);
           // 状态点变化经 DotState.onChange 同步置顶（开始执行 → 自动置顶；状态消失 → 从此刻起计 15 分钟）
-          const wasDot = this.dots.setRunning(id, running);
+          const wasDot = this.dots.setRunning(id, running, previousStatus);
+          previousStatus = status;
           this.emit(id, error ? { t: 'status', sessionId: id, status, error } : { t: 'status', sessionId: id, status });
           if (!running) this.activeHandoffs.get(id)?.wake?.();
           if (wasDot) this.changed(cwd);
@@ -4249,7 +4252,7 @@ export class Manager {
           // 进程退出后 Claude 后台子代理不再存活，清掉；delegate 由 Cosyee 托管，保留其状态
           const hadWaiting = this.waitingOf.delete(id);
           const hadPersistent = this.persistentOf.delete(id);
-          const d1 = this.dots.setRunning(id, false);
+          const d1 = this.dots.setRunning(id, false, previousStatus);
           const d2 = this.dots.setBackground(id, 0, 'claude');
           const d3 = this.dots.setWaiting?.(id, false) ?? false;
           if (hadWaiting) this.emit(id, { t: 'waiting', sessionId: id, waiting: null });

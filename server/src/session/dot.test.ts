@@ -1,3 +1,4 @@
+import { setTestRunning } from './sessionFixture.js';
 import type { SessionDot, StopInfo } from '@cosyee/shared';
 import { expect, it, vi } from 'vitest';
 import { cwd, directoryFixture, stop } from './directoryFixture.js';
@@ -35,7 +36,7 @@ it('状态真值表：状态点和运行标志相互独立，常驻数只进摘�
     const id = String(i);
     if (facts.unread) store.state.unread[id] = true;
     if (facts.stopped) dots.setStop(id, stop(facts.stopped));
-    dots.setRunning(id, !!facts.main);
+    setTestRunning(dots, id, !!facts.main);
     dots.setBackground(id, facts.awaited ?? 0);
     dots.setBackground(id, facts.delegates ?? 0, 'delegate');
     dots.setWaiting(id, !!facts.waiting);
@@ -66,10 +67,10 @@ it('待答遮住运行切换，最后一个后台退出才空闲；压缩中断�
   dots.setStop(id, stop('stopped'));
   expect(dots.viewed(id)).toBe(true);
   expect(dots.dot(id)).toBe('error');
-  dots.setRunning(id, true);
+  setTestRunning(dots, id, true);
   expect(dots.dot(id)).toBe('running');
   dots.setStop(id, null);
-  dots.setRunning(id, false);
+  setTestRunning(dots, id, false);
   dots.turnFinished(id, true);
   expect(dots.dot(id)).toBeNull();
 });

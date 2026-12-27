@@ -626,6 +626,8 @@ async function assembleServer(
   const translationStore = new TranslationStore(dots.stateDir);
   const sessions = createSessions({
     transcripts, dots,
+    phase: id => manager.coordinator.state(id),
+    directoryState: () => manager.coordinator.directoryState(),
     engineOf: (id) => sessionStore.knownEngineId(id),
     engineUsage: (id) => dual.mainUsage(id),
     translationsOf: (id) => translationStore.read(id),

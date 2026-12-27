@@ -1,3 +1,4 @@
+import { setTestRunning } from './session/sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -323,7 +324,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     const { m, anyM, fake, dots, pins, planMem, broadcasts } = setupFull([planPrompt]);
 
     // 原会话执行中 + 橙点 → 自动置顶，且有 inflight
-    dots.setRunning(SID, true);
+    setTestRunning(dots, SID, true);
     dots.markInflight(SID, dir, 'waiting-user');
     anyM.emitPrompts(SID, [planPrompt]);
     expect(dots.dot(SID)).toBe('attention');
@@ -349,7 +350,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     expect(broadcasts.some((b) => b.t === 'sessions.changed')).toBe(true);
 
     // 模拟原会话中断后的回合结束（无订阅者）：不出现蓝点，也不重新自动置顶
-    dots.setRunning(SID, false);
+    setTestRunning(dots, SID, false);
     anyM.onRunnerTurnEnd(SID, fake, dir, { ok: false, interrupted: true, compactedInTurn: false, compactRequestedInTurn: false });
     expect(dots.dot(SID)).toBeNull();
     expect(pins.kind(SID)).toBeNull();
@@ -360,7 +361,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     const planPrompt: PendingPrompt = { kind: 'plan', id: 'req_m', toolUseId: 'tu_m', at: 1, plan: '# 计划' };
     const { m, anyM, dots, pins } = setupFull([planPrompt]);
     pins.pin(SID, dir);
-    dots.setRunning(SID, true);
+    setTestRunning(dots, SID, true);
     anyM.emitPrompts(SID, [planPrompt]);
     expect(pins.kind(SID)).toBe('manual');
 

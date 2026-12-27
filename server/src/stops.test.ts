@@ -1,3 +1,4 @@
+import { setTestRunning } from './session/sessionFixture.js';
 import { testSessionStore } from './engine/testing/testDual.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -526,9 +527,9 @@ describe('Manager 错误停止与自动重试', () => {
     expect(changed).toContainEqual({ t: 'sessions.changed', cwd: dir });
 
     // 执行中优先显示绿点；重试那一轮停下后仍是 retry
-    dots.setRunning(SID, true);
+    setTestRunning(dots, SID, true);
     expect(dots.dot(SID)).toBe('running');
-    dots.setRunning(SID, false);
+    setTestRunning(dots, SID, false);
     stops.set(SID, { kind: 'transient', reason: '529', attempts: 3, state: 'gave_up', cwd: dir, at: now });
     expect(dots.dot(SID)).toBe('error');
 
