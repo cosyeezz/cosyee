@@ -68,23 +68,8 @@
       "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
     },
     {
-      "file": "server/src/capabilities/catalog.ts",
-      "count": 8,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
       "file": "server/src/capabilities/generator.ts",
       "count": 4,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/capabilities/local.ts",
-      "count": 3,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/capabilities/session.ts",
-      "count": 10,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
@@ -95,11 +80,6 @@
     {
       "file": "server/src/components/updater.ts",
       "count": 1,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/context.ts",
-      "count": 2,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
@@ -123,21 +103,6 @@
       "reason": "委派层按引擎名分派，改查后端能力表后清除"
     },
     {
-      "file": "server/src/engine/defaultInventory.ts",
-      "count": 1,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/host/appResources.ts",
-      "count": 2,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/host/appTools.ts",
-      "count": 5,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/host/application.ts",
       "count": 2,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
@@ -150,11 +115,6 @@
     {
       "file": "server/src/engine/host/cliFiles.ts",
       "count": 7,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/host/defaultInventory.ts",
-      "count": 1,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -213,21 +173,6 @@
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
-      "file": "server/src/engine/kit/catalog.ts",
-      "count": 10,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/resources/catalog.ts",
-      "count": 3,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/resources/external.ts",
-      "count": 2,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/runtime/nativeEvidence.ts",
       "count": 4,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
@@ -240,11 +185,6 @@
     {
       "file": "server/src/engine/runtime/session.ts",
       "count": 2,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/tools/session.ts",
-      "count": 1,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -298,16 +238,6 @@
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
-      "file": "server/src/systemPrompt/assemble.ts",
-      "count": 6,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/systemPrompt/runtime.ts",
-      "count": 3,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
       "file": "server/src/tabs/ai.ts",
       "count": 2,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
@@ -351,11 +281,6 @@
       "file": "server/src/workspaces.ts",
       "count": 18,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "shared/src/lockedTools.ts",
-      "count": 8,
-      "reason": "前后端共享常量与类型按引擎名映射，统一到引擎元数据表后清除"
     },
     {
       "file": "shared/src/protocol.ts",
@@ -508,11 +433,6 @@
       "file": "server/src/accounts/account-observation.ts",
       "count": 1,
       "reason": "按账号族筛选重置探测，待收口到账号观测通道"
-    },
-    {
-      "file": "server/src/engine/tools/session.ts",
-      "count": 1,
-      "reason": "会话工具按引擎名单校验入口，待改查能力声明"
     }
   ],
   "R5": [

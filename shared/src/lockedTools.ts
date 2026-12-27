@@ -1,4 +1,6 @@
-// 四引擎工具锁定、固定内置、宿主永久封禁、名称归一化与引擎适用性表。
+import { engineTools } from './protocol.ts';
+
+// 工具锁定、固定内置、宿主永久封禁、名称归一化与引擎适用性表。
 // 锁定工具在界面上不能停用，服务端拒绝停用并在读取旧配置时清掉。
 
 /** Cosyee 宿主桥裸名工具（统一归一化为裸名） */
@@ -164,7 +166,7 @@ for (const [eng, list] of Object.entries(LOCKED_TOOLS_BY_ENGINE)) {
   LOCKED_SETS_BY_ENGINE.set(eng, s);
   for (const n of s) {
     ALL_LOCKED_SET.add(n);
-    if (eng !== 'claude') NON_CLAUDE_NATIVE_SET.add(n);
+    if (engineTools(eng).route !== 'sdk') NON_CLAUDE_NATIVE_SET.add(n);
   }
 }
 
@@ -174,7 +176,7 @@ for (const [eng, list] of Object.entries(FIXED_BUILTIN_TOOLS_BY_ENGINE)) {
   for (const n of s) {
     ALL_FIXED_SET.add(n);
     ALL_LOCKED_SET.add(n);
-    if (eng !== 'claude') NON_CLAUDE_NATIVE_SET.add(n);
+    if (engineTools(eng).route !== 'sdk') NON_CLAUDE_NATIVE_SET.add(n);
   }
 }
 
@@ -183,7 +185,7 @@ for (const [eng, list] of Object.entries(HOST_BLOCKED_TOOLS_BY_ENGINE)) {
   BLOCKED_SETS_BY_ENGINE.set(eng, s);
   for (const n of s) {
     ALL_BLOCKED_SET.add(n);
-    if (eng !== 'claude') NON_CLAUDE_NATIVE_SET.add(n);
+    if (engineTools(eng).route !== 'sdk') NON_CLAUDE_NATIVE_SET.add(n);
   }
 }
 
@@ -230,19 +232,19 @@ export function isToolApplicableToEngine(
   const canon = canonicalCosyeeToolName(name);
   if (isLockedTool(canon, engine) || isHostBlockedTool(canon, engine)) return false;
   if (UNIVERSAL_OPTIONAL_BRIDGE_TOOLS.has(canon)) return true;
-  if (canon === 'AskUserQuestion') return engine !== 'agy';
-  if (canon === 'ls') return engine === 'pi';
+  if (canon === 'AskUserQuestion') return !FIXED_SETS_BY_ENGINE.get(engine)?.has('ask_question');
+  if (canon === 'ls') return engineTools(engine).optionalLs;
 
   if (canon.startsWith('mcp__cosyee__')) return true;
 
   if (canon.startsWith('mcp__')) {
     if (knownTools) return knownTools.has(canon) || knownTools.has(name);
-    return engine === 'claude' || engine === 'codex';
+    return engineTools(engine).unknownMcp;
   }
 
   if (knownTools && (knownTools.has(canon) || knownTools.has(name))) return true;
   if (NON_CLAUDE_NATIVE_SET.has(canon)) return false;
-  return engine === 'claude';
+  return engineTools(engine).route === 'sdk';
 }
 
 /**

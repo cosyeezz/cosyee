@@ -53,15 +53,17 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
   return typeof v === 'string' && (DELEGATE_EFFORTS as readonly string[]).includes(v);
 }
 
+const hostedTools = { route: 'host', privateMcp: false, unknownMcp: false, optionalLs: false } as const;
+
 /** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
 export const MAIN_ENGINES = {
-  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
-  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
-  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2, model: { mode: 'extended' } },
-  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6, model: { mode: 'dynamic' } },
-  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4, model: { mode: 'declared' } },
-  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH', model: { mode: 'declared' } },
-  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', model: { mode: 'defaultOnly' } },
+  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true, tools: { ...hostedTools, route: 'sdk', privateMcp: true, unknownMcp: true }, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true, tools: hostedTools, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
+  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2, tools: { ...hostedTools, unknownMcp: true }, model: { mode: 'extended' } },
+  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6, tools: { ...hostedTools, route: 'native', optionalLs: true }, model: { mode: 'dynamic' } },
+  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4, tools: hostedTools, model: { mode: 'declared' } },
+  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH', tools: hostedTools, model: { mode: 'declared' } },
+  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', tools: hostedTools, model: { mode: 'defaultOnly' } },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
 export interface VmCliStatus {
@@ -90,6 +92,10 @@ export const ENGINE_LABELS = Object.fromEntries(MAIN_ENGINE_IDS.map(id => [id, M
 
 export function isMainEngineId(v: unknown): v is MainEngineId {
   return typeof v === 'string' && (MAIN_ENGINE_IDS as readonly string[]).includes(v);
+}
+
+export function engineTools(engine: string) {
+  return isMainEngineId(engine) ? MAIN_ENGINES[engine].tools : hostedTools;
 }
 
 /** 旧会话没有 engine 时使用账号目录（含映射和内置模型）。 */

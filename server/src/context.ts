@@ -7,7 +7,7 @@ import { engineToolLoad, type EngineExposure } from './engine/kit/catalog.js';
 import { PREVIEW_MAIN_HOST_TOOLS, selectByRegistry } from './engine/tools/registry.js';
 import type { EngineId } from './engine/types.js';
 import { allocateLargestRemainder, classifyTools, STATIC_DEFERRED_TOOLS, type TranscriptToolState, weightOfTool } from './toolLoad.js';
-import { compareSkills, correctAgentTokens, isCosyeeSkill, resolveContextWindow, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
+import { engineTools, compareSkills, correctAgentTokens, isCosyeeSkill, resolveContextWindow, skillBase, type ContextMcpServer, type ContextSkill, type ContextUsage, type SkillMode, type ToolLoadEntry, type ToolLoadSource, type ToolTokenEntry } from '@cosyee/shared';
 
 type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -342,7 +342,7 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
   const reportedMcpNames = new Set(mcpTools.map((t) => t.name));
   const cachedDefSet = new Set(extra.cachedDeferredTools ?? []);
   const isDeferredMcp = (name: string): boolean => {
-    if (extra.engine && extra.engine !== 'claude')
+    if (extra.engine && engineTools(extra.engine).route !== 'sdk')
       return engineToolLoad(extra.engine, [name], extra.exposure)[name]?.load === 'deferred';
     if (extra.sessionToolLoad?.seenDelta) {
       return extra.sessionToolLoad.deferred.has(name) && !extra.sessionToolLoad.loaded.has(name);
@@ -441,7 +441,7 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     const cosyeeLoadedMap = new Map<string, boolean>();
     for (const [k, v] of cosyeeMcpTokens) cosyeeLoadedMap.set(k, v.isLoaded);
     for (const t of addedBackMcp) if (t.isCosyee && !cosyeeLoadedMap.has(t.name)) cosyeeLoadedMap.set(t.name, true);
-    const classified = extra.engine && extra.engine !== 'claude' ? {
+    const classified = extra.engine && engineTools(extra.engine).route !== 'sdk' ? {
       toolLoad: engineToolLoad(extra.engine, [...onWireTools, ...trulyDisabled], extra.exposure),
       source: 'static' as const,
     } : classifyTools({

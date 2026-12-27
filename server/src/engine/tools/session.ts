@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { beginSpan } from '../../observability/host.js';
 import {
-  canonicalCosyeeToolName, isHostBlockedTool, isLockedTool,
+  canonicalCosyeeToolName, engineTools, isHostBlockedTool, isLockedTool,
   type EngineToolActivity, type EngineToolMode, type EngineToolPermission,
   type EngineToolStatus, type PermissionMode, type ToolDriverCapabilities,
 } from '@cosyee/shared';
@@ -93,7 +93,7 @@ export class EngineTools {
     this.scope = { ...options.scope };
     if (options.driver) this.driver = this.validateDriver(options.driver);
     const { engine, sessionId, accountId, cwd } = this.scope;
-    if (!['claude', 'pi'].includes(engine) || ![sessionId, accountId, cwd].every(x => typeof x === 'string' && x.trim())) {
+    if (engineTools(engine).route === 'host' || ![sessionId, accountId, cwd].every(x => typeof x === 'string' && x.trim())) {
       throw fault('INVALID_ARGUMENT', '工具归属不完整');
     }
     this.items = this.index(definitions);
@@ -127,7 +127,7 @@ export class EngineTools {
   }
 
   private validateDriver(driver: ToolDriverCapabilities) {
-    if (driver.registration !== (this.scope.engine === 'claude' ? 'sdk-mcp' : 'native')
+    if (driver.registration !== (engineTools(this.scope.engine).route === 'sdk' ? 'sdk-mcp' : 'native')
         || !['native', 'driver', 'none'].includes(driver.discovery)
         || !['active-set', 'next-start'].includes(driver.update)
         || !['reported', 'unknown'].includes(driver.visibility)

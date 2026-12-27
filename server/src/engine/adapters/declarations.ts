@@ -1,4 +1,12 @@
-import type { ContextWindowSource, MainEngineId, OptionalCap } from '@cosyee/shared';
+import { isMainEngineId, type ContextWindowSource, type MainEngineId, type OptionalCap, type PromptSegment, type ToolLoadEntry } from '@cosyee/shared';
+import { agyCatalog, agyPrompt } from './agy/catalog.js';
+import { codexCatalog } from './codex/catalog.js';
+import { piCatalog } from './pi/catalog.js';
+
+export interface StaticToolMeta {
+  description: string;
+  source: string;
+}
 
 export const CLAUDE_CONTROL_REQUESTS = [
   'apply_flag_settings', 'get_context_usage', 'get_settings', 'mcp_status', 'mcp_toggle', 'rename_session',
@@ -11,6 +19,25 @@ const acp = ['compact', 'ask', 'plan', 'effort', 'login', 'background'] as const
 interface Declaration {
   policy: {
     differences: Record<string, string>;
+    catalog?: {
+      meta: Record<string, StaticToolMeta>;
+      visible(model?: string): string[];
+      candidates?: readonly string[];
+      resident?: readonly string[];
+      bridgeLoad?(name: string, bridge: boolean, state: { codexMcp?: 'resident' | 'deferred' }): ToolLoadEntry['load'];
+    };
+    prompt?: {
+      prefix?: string;
+      injectMemory?: boolean;
+      planByPermission?: boolean;
+      omitSkills?: boolean;
+      agentRestriction?: string;
+      delegatePreview?(text: string): PromptSegment;
+    };
+    skillDirectory?: string;
+    startupSkills?: 'fixed' | 'slash';
+    hideIdleTools?: boolean;
+    capabilityNote?: string;
     mainActive?: string[];
     taskActive?: readonly string[];
     excluded?: readonly string[];
@@ -29,6 +56,8 @@ interface Declaration {
 const declarations = {
   claude: {
     policy: {
+      startupSkills: 'fixed',
+      capabilityNote: 'Claude 在启动时固定 SDK 清单，外部 MCP 和原生加载由 CLI 控制。',
       differences: {
         'chat-appResources-disables-native-agent': '主会话委派由宿主接管，禁用原生子代理',
         'delegate-policy-disables-native-and-disallowed': '委派禁止再委派，并默认停用 Skill、Workflow 等',
@@ -43,6 +72,7 @@ const declarations = {
   },
   agy: {
     policy: {
+      catalog: agyCatalog, prompt: agyPrompt, hideIdleTools: true,
       differences: {
         'host-blocked-native': '宿主接管子代理和计划控制，不交给原生命令',
         'delegate-baseline-subset': '委派 Agent 仅显式配置五项，任务管理由 CLI 补入',
@@ -53,6 +83,8 @@ const declarations = {
   },
   codex: {
     policy: {
+      catalog: codexCatalog, prompt: { injectMemory: true }, skillDirectory: 'Codex', startupSkills: 'slash',
+      capabilityNote: 'Codex 只使用已有的宿主工具接口。启动清单中以斜杠点名的技能可能保留文档头和目录占位符。',
       differences: {
         'apply-patch-unhideable': '没有隐藏开关，纯文本靠沙箱和审批拒绝写入',
         'pool-disables-native-subagent': '进程池整组关闭原生子代理，没有单项开关',
@@ -63,6 +95,7 @@ const declarations = {
   },
   pi: {
     policy: {
+      catalog: piCatalog, prompt: { prefix: '', injectMemory: true }, skillDirectory: 'Pi',
       differences: { 'chat-boot-active-native-subset': '主会话只激活四项，其余按需加载' },
       mainActive: ['read', 'bash', 'edit', 'write'],
     },
@@ -93,6 +126,7 @@ const declarations = {
   },
   kirocli: {
     policy: {
+      prompt: { omitSkills: true },
       differences: { 'static-excluded-list': '自定义 Agent 排除原生委派、工作流、交互和技能' },
       excluded: ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
         'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill'],
@@ -105,3 +139,7 @@ const declarations = {
 export const ADAPTER_DECLARATIONS: {
   [K in MainEngineId]: Declaration & { policy: typeof declarations[K]['policy'] }
 } = declarations;
+
+export function adapterPolicy(engine: string | undefined): Declaration['policy'] | undefined {
+  return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].policy : undefined;
+}
