@@ -15,7 +15,7 @@ import { enabledDelegateCoreAgents } from '../../systemPrompt/assemble.js';
 import { changeNotice, stateNote, type Announced } from '../../claude/notices.js';
 import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
-import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
+import { Compaction, type CompactionRecord } from '../../session/coordinator/compaction.js';
 import { Session } from '../runtime/session.js';
 import { configOrder } from '../../session/mailbox.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
