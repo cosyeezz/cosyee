@@ -1271,5 +1271,3 @@ export const PI_OAUTH_MODULES: Readonly<Record<string, { file: string; exportNam
   'kimi-coding': { file: 'kimi-coding.js', exportName: 'kimiCodingProvider' },
   meta: { file: 'meta.js', exportName: 'metaProvider' },
 };
-
-export { isPiAuthError } from '../engine/adapters/pi/levels.js';

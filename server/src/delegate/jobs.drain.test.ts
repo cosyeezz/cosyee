@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateJobInfo, DelegateNotification } from '@cosyee/shared';
 import { pathKey } from '../paths.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { createCodexAdapter } from '../engine/adapters/codex/index.js';
+import { createCodexAdapter } from '../engine/host/codexFamily.js';
 import type { DriverProcess } from '../engine/contract.js';
 import { createDelegateBackend } from '../engine/host/delegateBackend.js';
 import { createHostTestRegistry } from '../engine/runtime/testing.js';

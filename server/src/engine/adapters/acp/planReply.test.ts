@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PLAN_APPROVED_NOTE } from '../../../claude/notices.js';
+import { PLAN_APPROVED_NOTE } from '../../shared/planReply.js';
 import type { DriverEvent, EngineDriver } from '../../contract.js';
 import { cosyeeTools, FakeCli, turn } from './fake.js';
 

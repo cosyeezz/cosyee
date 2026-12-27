@@ -10,12 +10,13 @@ import { DshAccounts } from '../../accounts/dsh.js';
 import { DSH_ACCOUNT_META_FILE, DSH_CRED_FILE } from '../../accounts/dsh-status.js';
 import { PiAccounts } from '../../accounts/pi.js';
 import { StateStore } from '../../workspaces.js';
+import { locateAgy, locateCodeBuddy, locateDsh } from './cliFiles.js';
 import { createAgyHost } from '../adapters/agy/host.js';
-import { createAgyAdapter } from '../adapters/agy/index.js';
+import { createAgyAdapter } from './codexFamily.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
 import { createCodeBuddyHost } from '../adapters/codebuddy/host.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
-import { createCodexAdapter } from '../adapters/codex/index.js';
+import { createCodexAdapter } from './codexFamily.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
 import { fault, type DriverContext, type DriverEvent, type DriverStart } from '../contract.js';
@@ -383,7 +384,7 @@ describe('F3 五家真实 host/placement 工厂：停用已登录仅测试链放
 
     const agy = new AgyAccounts({ store });
     onTestFinished(async () => { agy.dispose(); await agy.waitCleanups().catch(() => {}); await cleanup(); });
-    const adapter = createAgyAdapter(createAgyHost({ machine: 'local', accounts: agy }));
+    const adapter = createAgyAdapter(createAgyHost({ locate: locateAgy, machine: 'local', accounts: agy }));
 
     await expect(adapter.site('abcd6001', 'host')).rejects.toThrow();
     await testingAccount({ type: 'agy', accountId: 'abcd6001' }, async () => {
@@ -455,7 +456,7 @@ describe('F3 五家真实 host/placement 工厂：停用已登录仅测试链放
       resolveCodeBuddy: () => '/fake/codebuddy',
     });
     onTestFinished(async () => { cb.dispose(); await cleanup(); });
-    const adapter = createCodeBuddyAdapter(createCodeBuddyHost({ machine: 'local', accounts: cb }));
+    const adapter = createCodeBuddyAdapter(createCodeBuddyHost({ locate: locateCodeBuddy, machine: 'local', accounts: cb }));
 
     await expect(adapter.site('abcd6005', 'host')).rejects.toThrow(/已停用/);
     await testingAccount({ type: 'codebuddy', accountId: 'abcd6005' }, async () => {
@@ -487,7 +488,7 @@ describe('F3 五家真实 host/placement 工厂：停用已登录仅测试链放
       resolveDsh: () => '/fake/dsh',
     });
     onTestFinished(async () => { dsh.dispose(); await cleanup(); });
-    const adapter = createDshAdapter(createDshHost({ machine: 'local', accounts: dsh }));
+    const adapter = createDshAdapter(createDshHost({ locate: locateDsh, machine: 'local', accounts: dsh }));
 
     await expect(adapter.site('abcd6007', 'host')).rejects.toThrow(/已停用/);
     await testingAccount({ type: 'dsh', accountId: 'abcd6007' }, async () => {

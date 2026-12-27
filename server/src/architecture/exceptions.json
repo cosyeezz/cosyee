@@ -1,145 +1,13 @@
 {
   "R1": [
     {
-      "from": "server/src/engine/adapters/agy/host.ts",
-      "to": "server/src/accounts/agy.ts",
-      "kind": "type",
-      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/host.ts",
-      "to": "server/src/cli/process.ts",
-      "kind": "value",
-      "reason": "Agy 定位需 isFile；等 7b 收口进程工具"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/host.ts",
-      "to": "server/src/delegate/agy.ts",
-      "kind": "value",
-      "reason": "Agy 定位依赖 cli/process 的查找缓存与文件检测，等 7b"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/index.ts",
-      "to": "server/src/accounts/isolated.ts",
-      "kind": "value",
-      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/index.ts",
-      "to": "server/src/delegate/migrate/agy.ts",
-      "kind": "value",
-      "reason": "迁移依赖 paths 的 Agy 账号根目录，等 8a/7b"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/index.ts",
-      "to": "server/src/paths.ts",
-      "kind": "value",
-      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/accounts.ts",
-      "to": "server/src/accounts/api-config.ts",
-      "kind": "value",
-      "reason": "Claude 启动需要读取 API 设置与模型映射，等 8a 账号门面"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/accounts.ts",
-      "to": "server/src/accounts/isolated.ts",
-      "kind": "value",
-      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/accounts.ts",
-      "to": "server/src/paths.ts",
-      "kind": "value",
-      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/history.ts",
-      "to": "server/src/paths.ts",
-      "kind": "value",
-      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
       "from": "server/src/engine/adapters/claude/history.ts",
       "to": "server/src/transcript.ts",
       "kind": "value",
       "reason": "历史分页与转录解析仍由会话层提供，等 2b"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/session.ts",
-      "to": "server/src/claude/notices.ts",
-      "kind": "value",
-      "reason": "计划批准通知文本仍由 Claude 会话层提供，等 2b"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/session.ts",
-      "to": "server/src/claude/promptStore.ts",
-      "kind": "value",
-      "reason": "交互提问需 sanitizeQuestions，等 2b 会话层收口"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/session.ts",
-      "to": "server/src/scheduler/index.ts",
-      "kind": "type",
-      "reason": "空闲回收只用 Scheduler 的 upsertKeyed 和 unregister 类型，直引 scheduler/engine 仍越界"
-    },
-    {
-      "from": "server/src/engine/adapters/codebuddy/host.ts",
-      "to": "server/src/accounts/codebuddy.ts",
-      "kind": "type",
-      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
-    },
-    {
-      "from": "server/src/engine/adapters/codebuddy/host.ts",
-      "to": "server/src/delegate/codebuddy.ts",
-      "kind": "value",
-      "reason": "CodeBuddy 定位依赖 cli/process 与代理环境，等 7b"
-    },
-    {
-      "from": "server/src/engine/adapters/codex/common/host.ts",
-      "to": "server/src/accounts/isolated.ts",
-      "kind": "value",
-      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
-    },
-    {
-      "from": "server/src/engine/adapters/codex/index.ts",
-      "to": "server/src/delegate/migrate/codex.ts",
-      "kind": "value",
-      "reason": "迁移依赖 paths 的 Codex 账号根目录与标识校验，等 8a/7b"
-    },
-    {
-      "from": "server/src/engine/adapters/codex/index.ts",
-      "to": "server/src/paths.ts",
-      "kind": "value",
-      "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
-      "from": "server/src/engine/adapters/dsh/host.ts",
-      "to": "server/src/accounts/dsh.ts",
-      "kind": "type",
-      "reason": "宿主投影仅引用账号服务类型，等 8a 账号门面"
-    },
-    {
-      "from": "server/src/engine/adapters/dsh/host.ts",
-      "to": "server/src/delegate/dsh.ts",
-      "kind": "value",
-      "reason": "dsh 定位及 Node 探测依赖 cli/process 与 paths，等 7b"
-    },
-    {
-      "from": "server/src/engine/adapters/dsh/profile.ts",
-      "to": "server/src/codebuddy/native/codebuddy/models.ts",
-      "kind": "value",
-      "reason": "dsh 网关复用带思考档位和输入能力转换的原生模型目录函数，非纯常量"
     }
   ],
-  "R2": [
-    {
-      "file": "server/src/engine/adapters/claude/history.ts",
-      "count": 1,
-      "reason": "Claude 适配器按会话身份控制 CLI 参数/历史/资源，改用会话属性后清除"
-    }
-  ],
+  "R2": [],
   "R3": [
     {
       "from": "server/src/http.ts",
@@ -251,38 +119,8 @@
     },
     {
       "file": "server/src/delegate/routes.ts",
-      "count": 4,
+      "count": 3,
       "reason": "委派层按引擎名分派，改查后端能力表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/acp/adapter.ts",
-      "count": 5,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/acp/driver.ts",
-      "count": 57,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/acp/migrate.ts",
-      "count": 8,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/acp/session.ts",
-      "count": 4,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/codex/common/host.ts",
-      "count": 1,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
-      "file": "server/src/engine/adapters/codex/common/resources.ts",
-      "count": 5,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
       "file": "server/src/engine/defaultInventory.ts",
@@ -410,11 +248,6 @@
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
-      "file": "server/src/engine/validate.ts",
-      "count": 6,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/http.ts",
       "count": 14,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
@@ -451,7 +284,7 @@
     },
     {
       "file": "server/src/scheduler/spec.ts",
-      "count": 2,
+      "count": 1,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
@@ -526,7 +359,7 @@
     },
     {
       "file": "shared/src/protocol.ts",
-      "count": 10,
+      "count": 2,
       "reason": "前后端共享常量与类型按引擎名映射，统一到引擎元数据表后清除"
     },
     {
@@ -536,17 +369,17 @@
     },
     {
       "file": "web/src/app/useDraftModelMemory.ts",
-      "count": 12,
+      "count": 3,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
       "file": "web/src/app/useEngineData.ts",
-      "count": 7,
+      "count": 3,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
       "file": "web/src/app/useSessionAccount.tsx",
-      "count": 17,
+      "count": 2,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
@@ -565,38 +398,13 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/core/effort.ts",
-      "count": 1,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/dev/accountSnapshotMock.ts",
-      "count": 27,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/dev/ledger-summary-mock.ts",
-      "count": 1,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/dev/ledger.tsx",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/dev/shell.tsx",
-      "count": 4,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/ui/context/ModelRoutePicker.tsx",
       "count": 1,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
       "file": "web/src/ui/context/cost.ts",
-      "count": 13,
+      "count": 5,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
@@ -620,32 +428,7 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
-      "file": "web/src/ui/evolve/topology/topology.ts",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/flow/SubagentStatsDock.tsx",
-      "count": 8,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/header/HandoffDialog.tsx",
-      "count": 6,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
       "file": "web/src/ui/header/SwitchAccountDialog.tsx",
-      "count": 8,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/header/handoffDefaults.ts",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/header/modelPick.ts",
       "count": 1,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
@@ -672,16 +455,6 @@
     {
       "file": "web/src/ui/ledger/overviewModel.ts",
       "count": 4,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/menus/ModelMenu.tsx",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/menus/modelMenuItems.ts",
-      "count": 10,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
@@ -730,36 +503,36 @@
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     }
   ],
+  "R4L": [
+    {
+      "file": "server/src/accounts/account-observation.ts",
+      "count": 1,
+      "reason": "按账号族筛选重置探测，待收口到账号观测通道"
+    },
+    {
+      "file": "server/src/engine/tools/session.ts",
+      "count": 1,
+      "reason": "会话工具按引擎名单校验入口，待改查能力声明"
+    }
+  ],
   "R5": [
-    {
-      "fact": "account-placement",
-      "file": "server/src/features.ts",
-      "count": 2,
-      "reason": "特性开关接口写入 features 容器，已不保存账号位置"
-    },
-    {
-      "fact": "account-placement",
-      "file": "server/src/workspaces.ts",
-      "count": 2,
-      "reason": "state.json 反序列化写入功能开关容器，已不保存账号位置"
-    },
     {
       "fact": "session-binding",
       "file": "server/src/delegate/store.ts",
       "count": 1,
-      "reason": "委派存储直接写 sessions 表，会话存储模块接管后清除"
+      "reason": "委派库里与引擎库同名的两列索引表 sessions(owner,stamp)，不含账号绑定"
     },
     {
       "fact": "session-binding",
       "file": "server/src/engine/runtime/store.ts",
       "count": 7,
-      "reason": "引擎存储直接写 SQLite sessions 表，会话存储模块接管后清除"
+      "reason": "引擎 sessions 表切换 account、整行保存和删除可改绑定；另四处不是独立的活绑定写入口：收尾补丁只写 requests、lastActiveAt、lastContext，三处更新只写 version 和 lastActiveAt"
     },
     {
       "fact": "session-binding",
       "file": "server/src/workspaces.ts",
       "count": 13,
-      "reason": "state.json 读写与清理直接操作会话绑定/配置/来源字段，会话存储模块接管后清除"
+      "reason": "11 处反序列化构造新状态，2 处落盘副本转换，都不是另一个活绑定写入口"
     }
   ],
   "R6": [
@@ -812,20 +585,12 @@
       "reason": "Windows 进程托管，去留待定"
     },
     {
-      "file": "server/src/picker/try.ts",
-      "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
-    },
-    {
       "file": "server/src/session/coordinator/handoffStore.ts",
       "reason": "等块 4 交接搬迁接入"
     },
     {
       "file": "server/src/session/coordinator/retryPolicy.ts",
       "reason": "等块 3 接入协调器"
-    },
-    {
-      "file": "server/src/vm/searchTiming.ts",
-      "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
     }
   ]
 }

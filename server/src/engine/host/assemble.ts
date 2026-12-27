@@ -8,14 +8,17 @@ import { isBackendDirect } from '../../proxy/env.js';
 import { onProxyRuntimeChange, proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
-import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
+import { baseClaudeHome, cosyeeHome, subagentAccountDir } from '../../paths.js';
+import { encodeCwdCandidates, isSafeId, isSessionUuid } from '../shared/pathIds.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
+import { locateAgy, locateCodeBuddy, locateDsh } from './cliFiles.js';
 import { createAgyHost } from '../adapters/agy/host.js';
-import { createAgyAdapter } from '../adapters/agy/index.js';
-import { createCodeBuddyHost } from '../adapters/codebuddy/host.js';
+import { createAgyAdapter } from './codexFamily.js';
+import { createCodeBuddyHost as projectCodeBuddy, type CodeBuddyHostOptions } from '../adapters/codebuddy/host.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
+import { claudeDirectories, fileAccountSites, managedApi } from './claudeAccounts.js';
 import { AccountSites } from '../adapters/claude/accounts.js';
 import { isIsolatedDir } from '../../accounts/isolated.js';
 import { loginSandbox } from '../../accounts/loginSandbox.js';
@@ -25,7 +28,7 @@ import { CLOSE_WAIT_MS } from './delegateBackend.js';
 import { createKiroHost } from './kiro.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { createClaudeAdapter } from '../adapters/claude/index.js';
-import { createCodexAdapter } from '../adapters/codex/index.js';
+import { createCodexAdapter } from './codexFamily.js';
 import type { CodexPool } from '../adapters/codex/pool.js';
 import { isMainEngineId, type AccountRef, type EngineQueueItem, type SessionConfig } from '@cosyee/shared';
 import { EngineFault, fault, type EngineAdapter, type EngineSession } from '../contract.js';
@@ -101,6 +104,10 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapte
 }
 
 type Owner = { context: LocalDualContext; session: Session; unregister(): void; reported?: string };
+
+export function createCodeBuddyHost(o: Omit<CodeBuddyHostOptions, 'locate'>) {
+  return projectCodeBuddy({ ...o, locate: locateCodeBuddy });
+}
 
 // 仅在宿主已经开始准备环境时暂扣。停止、故障和缺安装仍走原启动/报错路径。
 export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mailboxVm']>): MailboxEnvPort {
@@ -288,11 +295,13 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   const { accounts, codexAccounts } = o;
   const claude = createClaudeAdapter({ machine, accounts, guest: o.claudeGuest,
     watchAccounts: o.watchClaudeAccounts,
-    resolveApi: (id, dir) => accounts.resolveApi(id, dir),
+    ...claudeDirectories(), resolveApi: managedApi((id, dir) => accounts.resolveApi(id, dir)),
     async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
     legacy: id => {
       const c = claims.get(id);
-      return c?.engine === 'claude' ? { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' } : legacyDelegate('claude', id);
+      if (c?.engine === 'claude') return { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' };
+      const old = legacyDelegate('claude', id);
+      return old && { ...old, fallbackRoot: () => path.join(subagentAccountDir(old.accountId), 'projects') };
     },
     placement: () => registry.placement,
     // 到线整理由压缩流程发起，压缩前不再拦截。
@@ -345,7 +354,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   if (o.piAdapter) registry.register(o.piAdapter);
   // 四家各自定位 CLI，不能经过只区分 Claude 与 Codex 的 localAdapter。
   const agyProcReady = o.agy?.onProcReady;
-  const agy = o.agy && createAgyHost({ ...o.agy, machine, placement: () => registry.placement,
+  const agy = o.agy && createAgyHost({ locate: locateAgy, ...o.agy, machine, placement: () => registry.placement,
     onProcReady: agyProcReady && ((id, pid) => {
       if (!disposed && registry.placement.resolve(refOf('agy', id)).mode === 'host') agyProcReady(id, pid);
     }),
@@ -368,7 +377,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   if (agyAdapter) registry.register(agyAdapter);
   if (o.codebuddy) registry.register(createCodeBuddyAdapter(createCodeBuddyHost({ ...o.codebuddy, machine,
     legacy: id => legacyDelegate('codebuddy', id) })));
-  if (o.dsh) registry.register(createDshAdapter(createDshHost({ ...o.dsh, machine,
+  if (o.dsh) registry.register(createDshAdapter(createDshHost({ locate: locateDsh, ...o.dsh, machine,
     legacy: id => legacyDelegate('dsh', id) })));
   const kiroAdapter = o.kirocli && createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
     vm: !!routing?.sandbox, legacy: id => legacyDelegate('kirocli', id) }) });
@@ -619,7 +628,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     });
   }
   return { registry, store, mailbox, nativeId, evidence,
-    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts }), async type => (await registry.get(type)).adapter),
+    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts, ...fileAccountSites() }), async type => (await registry.get(type)).adapter),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, async () => {

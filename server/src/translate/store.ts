@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isTranslateLang, pushCachePoint, type CachePoint, type ReplySource, type TranslateLang, type TranslationEntry, type TranslationMap } from '@cosyee/shared';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { writeJsonAtomicSync } from '../state.js';
 
 /** 每个会话最多保留的译文条数（超出时删最旧的） */

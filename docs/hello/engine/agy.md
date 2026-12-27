@@ -9,6 +9,8 @@ paths:
 ---
 
 ## 概要
+
+- 主会话 `isMainEffort` 只认 low/medium/high/xhigh；Claude 另有 max。旧 Agy max 在引擎配置、会话配置和额度压缩快照读取时由 `storedMainEffort` 回落 medium，交接可选档则省略。
 - 主会话与委派统一走 `server/src/engine/adapters/agy/`（方案见 [C.md](../../engine-v2/wiring/C.md)）。ACP 不再传 eagerMcpServers，`tools/list` 仅给核心桥工具附加 `antigravity/alwaysLoad`，其余走 `call_mcp_tool`，调用时解包内层名称检查实时权限。
 - 启动 `agy acp` 传账号目录参数和环境，new/load 后登记 `config/cosyee-main-hooks/<UUID>.json`，断连或关闭按 URL 注销。受管主会话的 `PreToolUse` 采取 fail-closed（网关未达、转发失败或结果缺 `decision` 时返回 `deny`），非受管会话或其他事件回 `{}`（`accounts/agy-env.ts`、`adapters/agy/hooks.ts`）。
 - 桥以 bare 列名并固定排除 `AskUserQuestion`（agy 走内置 `ask_question`），CLI 拼 `mcp_cosyee_工具名`，提示词同步使用该前缀；拼接后限 128 字符和 `[A-Za-z0-9_-]`。

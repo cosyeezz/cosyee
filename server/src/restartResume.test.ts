@@ -6,7 +6,7 @@ import type { SessionConfig } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
 import { resumePromptText } from './session/coordinator/recovery.js';
 const RESUME_STAGGER_MS = 1_000;
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { SessionStore } from './session/store.js';
 import { seedLegacyQueue } from './engine/testing/legacyQueue.js';
 import { Pins } from './pins.js';

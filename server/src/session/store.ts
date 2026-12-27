@@ -6,7 +6,8 @@ import { createRequire } from 'node:module';
 import type { DatabaseSync } from 'node:sqlite';
 import { isMainEngineId, type PeerOrigin, type SessionConfig, type SessionEngineBinding, type SessionOrigin } from '@cosyee/shared';
 import type { EngineId } from '../engine/types.js';
-import { cosyeeHome, isSafeId } from '../paths.js';
+import { cosyeeHome } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { writeJsonAtomicSync } from '../state.js';
 import {
   HttpError,

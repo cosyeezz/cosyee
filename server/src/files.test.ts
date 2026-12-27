@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { decodeFileText, hasReservedName, isInside, lexicalTarget, previewFile, resolveTarget, sniffMedia, TEXT_LIMIT } from './files.js';
 import { attachmentDisposition } from './http.js';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { isRunnableFile, openFileCommand, openPath, openTerminal, revealCommand, revealFileCommand, revealPath, terminalCommands } from './reveal.js';
 import { type RunningServer, startServer } from './server.js';
 

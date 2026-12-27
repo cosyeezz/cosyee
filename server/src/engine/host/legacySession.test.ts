@@ -548,6 +548,12 @@ it('委派：用 runId 作消息编号续接原会话，带旧会话接管信息
   expect(t.backend.run).toHaveBeenCalledTimes(1);
 });
 
+it('委派：续接旧 Kiro 会话不补 none 强度', async () => {
+  const t = setup();
+  await expect(t.port.run(t.request({ engine: 'kirocli', model: 'auto' }))).resolves.toMatchObject({ state: 'done' });
+  expect(t.runs[0]).toMatchObject({ resume: { model: 'auto', effort: null }, defaults: { effort: null } });
+});
+
 it('委派：没投出去的报错返回不可用并删标记；投出去后的报错算失败', async () => {
   const t = setup();
   t.setRun(async () => { throw new Error('委派账号不可用'); });

@@ -11,7 +11,7 @@ import { createKit, type PromptContext } from './engine/host/oneshotTestKit.js';
 import { recordTranslateUsage, translateRequestId } from './ledger/collect/translate.js';
 import { buildAccountUsageSegments } from './ledger/service.js';
 import { setLedgerSink, type LedgerRequest } from './ledger/sink.js';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import type { TranslateRun, TranslateUsageMeta } from './translate/engine.js';

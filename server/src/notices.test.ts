@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DELEGATE_TOOL_NAME } from './delegate/mcp.js';
-import { changeNotice, PLAN_APPROVED_NOTE, stateNote, type Announced } from './claude/notices.js';
+import { changeNotice, stateNote, type Announced } from './claude/notices.js';
+import { PLAN_APPROVED_NOTE } from './engine/shared/planReply.js';
 
 const base = (over: Partial<Announced> = {}): Announced => ({
   deny: [],

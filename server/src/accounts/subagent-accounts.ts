@@ -15,10 +15,13 @@ export function subagentOption(row: AccountRow): SubagentAccountOption | undefin
         backend: family, id, label: label || row.name || fallback,
         group: row.kiro ? 'kiro' : row.api ? 'api' : 'claude',
       };
-    case 'agy': case 'codex':
-      return { backend: family, id, label: label || row.email || fallback, group: family };
+    case 'agy':
+      return { backend: family, id, label: label || row.email || fallback, group: family, subscription: true };
+    case 'codex':
+      return { backend: family, id, label: label || row.email || fallback, group: family,
+        ...(row.authMode ? { subscription: row.authMode === 'chatgpt' } : {}) };
     case 'codebuddy':
-      return { backend: family, id, label: label || row.nickname || id, group: family };
+      return { backend: family, id, label: label || row.nickname || id, group: family, subscription: true };
     case 'dsh': {
       const custom = label.trim() && !unsafeSubagentText.test(label) ? label : undefined;
       let name = custom || (row.email && !unsafeSubagentText.test(row.email) ? row.email : null);
@@ -26,7 +29,7 @@ export function subagentOption(row: AccountRow): SubagentAccountOption | undefin
         const url = row.origin && URL.canParse(row.origin) ? new URL(row.origin) : null;
         name = url && /^https?:$/.test(url.protocol) && url.origin === row.origin ? `API Key · ${url.host}` : 'API Key';
       }
-      return { backend: family, id, label: name || id, group: family };
+      return { backend: family, id, label: name || id, group: family, subscription: false };
     }
     case 'pi':
       return {

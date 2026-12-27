@@ -9,7 +9,7 @@ import { groupKeyOf, groupLabelOf, nodePlaceText } from './layout';
 import { api, ApiError } from '../../../core/api';
 import { Button, Switch, TextField } from '../../kit';
 import { NodePicker } from './NodePicker';
-import { namespaceName, plainText, type Review, type VmAction } from './topology';
+import { namespaceName, plainText, vmStopWarning, type Review, type VmAction } from './topology';
 
 export function namespaceStateLabel(ns: TopologyNamespace) {
   switch (ns.state) {
@@ -398,7 +398,7 @@ export function VmPolicyForm({ service = api }: { service?: Pick<typeof api, 'vm
   </form>;
 }
 
-export function VmContent({ vm, sessions = 0, hostName, readOnly, busy, error, onAction, onClose }: VmProps) {
+export function VmContent({ vm, sessions, hostName, readOnly, busy, error, onAction, onClose }: VmProps) {
   const unavailable = vmUnavailable(vm);
   const reason = vmUnavailableReason(vm);
   let action: { run: VmAction; label: string } | undefined;
@@ -415,7 +415,7 @@ export function VmContent({ vm, sessions = 0, hostName, readOnly, busy, error, o
     : action?.run === 'install' ? `会在 ${host} 上下载并安装一个专用的 Linux 虚拟机，不影响已有的 WSL 系统，也不改变账号现在的联网方式。${
       vm.needs === 'wsl' ? `Windows 会在 ${host} 上弹出管理员确认，请到那台电脑上点“是”；装完可能需要重启电脑。` : ''}`
     : vm.state === 'installing' ? '可以关掉这个窗口，安装会继续。'
-    : action?.run === 'stop' && sessions ? `关闭后，${sessions} 个正在用的会话会断开。`
+    : action?.run === 'stop' ? vmStopWarning(sessions)
     : readOnly ? `${vm.state === 'stopped' ? '已经装好。' : ''}虚拟机执行环境不可用，网络配置只读。请检查虚拟机状态后重启 Cosyee。` : '';
   const kindLabel = vm.kind === 'wsl2' ? 'WSL2' : vm.kind === 'macos' ? 'macOS 虚拟机' : '当前平台';
   const progress = vm.progress != null ? Math.round(Math.max(0, Math.min(1, vm.progress)) * 100) : null;

@@ -20,7 +20,7 @@ import {
   splitSessionMsgs,
 } from '@cosyee/shared';
 import type { DelegateIndexEntry, DelegateRecorder } from './delegate/record.js';
-import { isSafeId } from './paths.js';
+import { isSafeId } from './engine/shared/pathIds.js';
 import type { LocatedSession, Sessions } from './sessions.js';
 import { HistoryFilter, type Json, type ParsedHistory, parseLine } from './transcript.js';
 import { HttpError } from './workspaces.js';

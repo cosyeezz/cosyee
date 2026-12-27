@@ -212,6 +212,9 @@ describe('StopStore 持久化与重启恢复', () => {
       const stops = new StopStore(stores.track(new StateStore(file)));
       stops.set(SID, stopWith(engine, effort));
       expect(Boolean(stops.get(SID)?.quotaCompact), `${engine}:${effort}`).toBe(kept);
+      if (engine === 'agy' && effort === 'max') {
+        expect(stops.get(SID)?.quotaCompact?.originalConfig).toEqual({ engine, model: 'provider/original', effort: 'medium', permissionMode: 'plan' });
+      }
       await stores.close();
     }
   });

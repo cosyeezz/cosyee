@@ -124,6 +124,7 @@ describe('打包依赖清单与宿主打包', () => {
   it('按白名单拒绝越界依赖并标注引入方，拒绝外部非允许依赖并规范化排序清单', () => {
     for (const bad of [
       'server/src/claude/manager.ts',
+      'server/src/paths.ts',
       'server/src/delegate/jobs.ts',
       'server/src/workspaces.ts',
       'server/src/sessions/index.ts',
@@ -143,12 +144,12 @@ describe('打包依赖清单与宿主打包', () => {
     }
     expect(() => dependencies(meta([], [{ path: 'ws', external: true }]))).toThrowError(/缺少依赖/);
     expect(() => dependencies(meta([], [{ path: 'node:sqlite', external: true }]))).toThrowError(/越界依赖/);
-    expect(dependencies(meta(['engine-host/b.ts', 'server/src/paths.ts'], [
+    expect(dependencies(meta(['engine-host/b.ts', 'server/src/browser/caller.ts'], [
       { path: 'node:fs', external: true }, { path: 'bufferutil', external: true },
       { path: 'utf-8-validate', external: true }, { path: 'server/src/engine/contract.ts' },
     ]))).toEqual([
       'bufferutil', 'engine-host/b.ts', 'engine-host/entry.ts', 'node:fs',
-      'server/src/engine/contract.ts', 'server/src/paths.ts', 'utf-8-validate',
+      'server/src/browser/caller.ts', 'server/src/engine/contract.ts', 'utf-8-validate',
     ]);
   });
 

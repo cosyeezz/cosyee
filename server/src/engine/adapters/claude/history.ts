@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { HistoryPage, HistoryQuery, SessionKind } from '@cosyee/shared';
-import { encodeCwd, encodeCwdCandidates, isSafeId, isSessionUuid, subagentAccountDir } from '../../../paths.js';
+import { encodeCwd, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../shared/pathIds.js';
 import { HistoryFilter, newScan, parseLine, pickTitle, scanLines, sliceHistoryPage, type ParsedHistory } from '../../../transcript.js';
 import { EngineFault, fault, type AdoptedSession, type NativeHistory, type NativeSessionRef } from '../../contract.js';
 import { compactedIn } from '../compacted.js';
@@ -21,6 +21,8 @@ export interface LegacySession {
   model?: string;
   effort?: string;
   title?: string;
+  /** 主目录找不到记录时再查的项目根目录 */
+  fallbackRoot?(): string;
 }
 
 const invalid = () => fault('INVALID_ARGUMENT', '无效的 Claude 历史定位');
@@ -238,9 +240,8 @@ export class ClaudeHistory implements NativeHistory {
     const legacy = this.legacy(id);
     let file = await this.locate(id, legacy.cwd);
     let isolated = false;
-    if (!file && legacy.kind === 'delegate' && legacy.accountId) {
-      const root = path.join(subagentAccountDir(legacy.accountId), 'projects');
-      file = await this.locate(id, legacy.cwd, root);
+    if (!file && legacy.fallbackRoot) {
+      file = await this.locate(id, legacy.cwd, legacy.fallbackRoot());
       isolated = !!file;
     }
     if (!file) return null;

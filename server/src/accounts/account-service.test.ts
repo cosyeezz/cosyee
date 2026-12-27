@@ -1717,7 +1717,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     capturedLocalDual = createDual(opts);
     return capturedLocalDual;
   });
-  const { createCodeBuddyHost } = await import('../engine/adapters/codebuddy/host.js');
+  const { createCodeBuddyHost } = await import('../engine/host/assemble.js');
   const { accountCandidates } = await import('../delegate/routes.js');
   const gateway = await import('../codebuddy/gateway.js');
   const checkin = await import('../checkin/service.js');

@@ -20,7 +20,7 @@ import type { GatewayKeyStore } from './keys.js';
 import { fetchCodeBuddyCatalog } from './native/codebuddy/catalog.js';
 import { createCodeBuddyClient } from './native/codebuddy/client.js';
 import { createCodeBuddyIdentityScope } from './native/codebuddy/ids.js';
-import { codeBuddyBuiltinModels } from './native/codebuddy/models.js';
+import { codeBuddyBuiltinModels } from '../engine/shared/gatewayModels.js';
 import type { NativeModel, NativeStreamEvent } from './native/contracts.js';
 
 export const GATEWAY_PREFIX = '/codebuddy';

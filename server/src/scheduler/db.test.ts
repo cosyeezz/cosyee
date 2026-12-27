@@ -33,6 +33,16 @@ function tmpFile(): string {
 const sqlite = () => createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 
 describe('SqliteSchedulerPersist', () => {
+  it('旧 Kiro 任务读出后不带强度，可再次校验并派发', () => {
+    const db = open();
+    const old = task('kiro');
+    const payload = { kind: 'agent', prompt: 'p', cwd: '/w', backend: 'kirocli', session: 'reuse', sessionId: 's' } as const;
+    old.spec.payload = { ...payload, effort: 'high' };
+    db.saveTask(old);
+    expect(db.task('kiro')?.spec.payload).toEqual(payload);
+    expect(db.tasks()[0].spec.payload).toEqual(payload);
+  });
+
   it('建表：三张表与索引存在', () => {
     const file = tmpFile();
     open(file).close();

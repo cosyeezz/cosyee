@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isRealDir, isRealFile, tmpSuffix } from '../notes/files.js';
-import { isSafeId } from '../paths.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 
 const RESULT_ID = /^[0-9a-f]{10}$/;
 const FILE = /^([0-9a-f]{10})\.txt$/;

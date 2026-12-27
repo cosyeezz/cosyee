@@ -12,7 +12,7 @@ import { Mailbox } from '../../collab/mailbox.js';
 import { SessionMessenger } from '../../collab/sessionMsg.js';
 import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
 import { PromptStore } from '../../claude/promptStore.js';
-import { encodeCwd } from '../../paths.js';
+import { encodeCwd } from '../shared/pathIds.js';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';

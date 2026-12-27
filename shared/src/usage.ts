@@ -92,8 +92,8 @@ export interface UsageTrack {
   breakdown?: ContextUsage | null;
   /** 会话压缩记录（仅主会话有） */
   compactions?: readonly CompactMark[];
-  /** 计费方式 */
-  billing: UsageBilling;
+  /** 委派账号不可核实时不标计费方式 */
+  billing: UsageBilling | undefined;
 }
 
 /** 委派后端上报单次请求用量的 CLI 形状事件 subtype */

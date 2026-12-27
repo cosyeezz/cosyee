@@ -238,11 +238,6 @@ export function withEffectiveModels(cfg: ApiConfig | null, groups?: ApiGroupMaps
   return models ? { ...rest, models } : rest;
 }
 
-/** 仅保留旧调用方的凭据读取，生效映射须由 Accounts.resolveApi 提供。 */
-export function readEffectiveApiConfig(dir: string | null | undefined): ApiConfig | null {
-  return readApiConfig(dir);
-}
-
 /** 采集时仅 ENOENT 表示确实缺失。暂时无法读取或解析时保留原观测。 */
 export async function readApiConfigAsync(dir: string | null | undefined, strict = false): Promise<ApiConfig | null> {
   if (!dir) return null;
