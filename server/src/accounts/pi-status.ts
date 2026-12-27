@@ -1059,9 +1059,9 @@ function managementError(error: unknown, fallback: string): PiModelManagementErr
   return new PiModelManagementError(fallback);
 }
 
-async function upstreamIds(acc: CustomAuth, signal?: AbortSignal): Promise<string[]> {
+async function upstreamIds(acc: CustomAuth, signal?: AbortSignal, fetcher?: PiFetch): Promise<string[]> {
   // 列表入口统一过滤回显，登录拉取与此处的预览、自动保存都不能绕过。
-  const ids = await fetchPiModelsList(acc.baseUrl, acc.apiKey, PI_FETCH_TIMEOUT_MS, signal);
+  const ids = await fetchPiModelsList(acc.baseUrl, acc.apiKey, PI_FETCH_TIMEOUT_MS, signal, fetcher);
   if (!ids.length) throw new PiModelManagementError('自定义接口未返回有效模型');
   return ids;
 }
@@ -1075,6 +1075,7 @@ export async function managePiCustomModels(
   dir: string,
   request: { action: 'read' | 'preview' | 'save'; range?: PiCustomRange; models?: string[]; signal?: AbortSignal },
   root?: string,
+  fetcher?: PiFetch,
 ): Promise<{ range: PiCustomRange; models: string[] }> {
   try {
     const resolved = plainPiAccountDir(dir, root);
@@ -1086,7 +1087,7 @@ export async function managePiCustomModels(
       return { range: customRange(resolved, acc), models };
     }
     if (request.action === 'preview') {
-      const models = await upstreamIds(acc, request.signal);
+      const models = await upstreamIds(acc, request.signal, fetcher);
       plainPiAccountDir(resolved, root);
       requireCurrent(resolved, acc);
       return { range: 'auto', models };
@@ -1105,7 +1106,7 @@ export async function managePiCustomModels(
     const key = accountKey(resolved, acc);
     pendingWrites.set(slot, { token, key, kind: 'save' });
     try {
-      const models = range === 'auto' ? await upstreamIds(acc) : specified;
+      const models = range === 'auto' ? await upstreamIds(acc, undefined, fetcher) : specified;
       plainPiAccountDir(resolved, root);
       requireCurrent(resolved, acc, token);
       preparePiCustomModels({ dir: resolved, sourceDir: resolved, baseUrl: acc.baseUrl, ids: models, range });
@@ -1125,7 +1126,7 @@ function noteEnsureFailure(key: string): void {
 }
 
 /** 能力补全失败静默回退；强刷绕过 TTL，只有自动范围同步普通列表失败才抛安全错误。 */
-export async function ensurePiCustomCapabilities(dir: string, refresh = false, root?: string): Promise<void> {
+export async function ensurePiCustomCapabilities(dir: string, refresh = false, root?: string, fetcher?: PiFetch): Promise<void> {
   let sync = false;
   try {
     const resolved = plainPiAccountDir(dir, root);
@@ -1146,7 +1147,7 @@ export async function ensurePiCustomCapabilities(dir: string, refresh = false, r
       if (!sync || running.kind === 'sync') return await running.task;
     }
     const token = Symbol();
-    const task = runEnsurePiCustomCapabilities(resolved, acc, token, sync, root).then(() => {
+    const task = runEnsurePiCustomCapabilities(resolved, acc, token, sync, root, fetcher).then(() => {
       ensureFailures.delete(key);
     }).catch((error) => {
       if (pendingWrites.get(slot)?.token === token && currentCustomView(plainPiAccountDir(resolved, root), acc)) noteEnsureFailure(key);
@@ -1163,10 +1164,10 @@ export async function ensurePiCustomCapabilities(dir: string, refresh = false, r
   }
 }
 
-async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean, accountsRoot?: string): Promise<void> {
+async function runEnsurePiCustomCapabilities(dir: string, acc: CustomAuth, token: symbol, sync: boolean, accountsRoot?: string, fetcher?: PiFetch): Promise<void> {
   const [catalog, ids] = await Promise.all([
-    fetchPiModelsCatalog(acc.baseUrl, acc.apiKey).catch(() => []),
-    sync ? upstreamIds(acc) : undefined,
+    fetchPiModelsCatalog(acc.baseUrl, acc.apiKey, undefined, undefined, fetcher).catch(() => []),
+    sync ? upstreamIds(acc, undefined, fetcher) : undefined,
   ]);
   plainPiAccountDir(dir, accountsRoot);
   const freshView = requireCurrent(dir, acc, token);

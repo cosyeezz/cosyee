@@ -13,6 +13,7 @@ import { loginSandbox } from './loginSandbox.js';
 import { vmAccountRoot } from './isolated.js';
 import { fault } from '../engine/contract.js';
 import { PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelper.js';
+import { piPlacement } from '../engine/host/piPlacement.js';
 import { piAccountEnv } from './pi-env.js';
 import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
@@ -344,7 +345,15 @@ function guestSetup(timeout = 5000, missing = false) {
         return { child: job.proc as unknown as ChildProcess, pid: 0, exited: job.exited, stop: async () => { job.close(1); await job.exited; } };
       } }),
   }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
+  let running = true;
+  const modelCalls: string[] = [];
   const manager = new PiAccounts({ ...s.deps, resolvePi: () => null, spawnHelper: host, fetchModels: host, loginBlocked: host,
+    vmRunning: () => running, hostBlocked: host,
+    vmRead: (_, read) => read(async (url, init) => {
+      modelCalls.push(new URL(url).search);
+      expect(new Headers(init.headers).has('authorization')).toBe(true);
+      return Response.json({ data: [{ id: 'next' }] });
+    }),
     baseEnv: { HTTPS_PROXY: 'discard', OPENAI_API_KEY: 'discard' },
     vmLogin: { start: (id, signal, argv) => sandbox.start(family, id, signal, argv),
       fetch: (id, url, init) => sandbox.fetch(family, id, url, init),
@@ -380,7 +389,7 @@ function guestSetup(timeout = 5000, missing = false) {
     };
     return { ...job, flow, wait, shutdown };
   };
-  return { ...h, start, begin, requests, stall: () => { stall = true; }, stopped: () => stopped, deny: () => { deny = true; }, db: s.db, manager };
+  return { ...h, start, begin, requests, host, modelCalls, stop: () => { running = false; }, stall: () => { stall = true; }, stopped: () => stopped, deny: () => { deny = true; }, db: s.db, manager };
 }
 
 describe.each(['oauth', 'apiKey', 'custom'])('Pi 虚拟机 %s', method => {
@@ -436,6 +445,25 @@ it.each(['取消', '断线'])('自定义接口拉取中%s，不回落本机或�
   await job.wait('failed');
   expect(r.stopped()).toBe(true);
   expect(r.db.snapshot()).toEqual(before);
+});
+
+it('Pi 未装本机：虚拟机账号可用，模型预览、保存和启动强刷仅走客体，停机保留旧值', async () => {
+  const r = guestSetup();
+  const job = await r.start('custom'); job.complete();
+  const id = await job.wait('done');
+  expect(r.manager.activeId()).toBe(id);
+  expect(r.manager.list().list.map(a => a.id)).toEqual([id]);
+  expect((await r.manager.manageModels(id, { action: 'preview' })).models).toEqual(['next']);
+  expect((await r.manager.manageModels(id, { action: 'save', range: 'auto' })).models).toEqual(['next']);
+  const { piAdapter } = piPlacement('local', () => r.manager, r.host, r.host, () => true);
+  const refresh = () => piAdapter.hostCall!('prepare', { refresh: true }, { accountId: id } as never);
+  await refresh();
+  expect(r.modelCalls.sort()).toEqual(['', '', '', '?client_version=1']);
+  r.stop();
+  await refresh();
+  expect((await r.manager.manageModels(id, { action: 'preview' })).models).toEqual(['next']);
+  expect(r.modelCalls.length).toBe(4);
+  expect(readCustomModels(job.dir)?.models).toEqual(['next']);
 });
 
 it('客体凭据不是普通文件时拒绝提交', async () => {

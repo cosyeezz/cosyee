@@ -1,5 +1,5 @@
 - 换号绑定 → session-switch.md
-- 引擎/强度/Pi 自定义接口客体验证、管理模型与强刷门禁 → engine.md
+- 引擎/强度/Pi 自定义接口客体验证、按位置管理模型与停机保留、强刷门禁 → engine.md
 - 额度压缩/单账号 usage 查询/Codex 分位置采集与停机保留 → quota.md
 - 交接/纪要复制与回退/安全点/到点 → handoff.md
 - MCP → mcp-sync.md
