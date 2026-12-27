@@ -757,9 +757,15 @@
     },
     {
       "fact": "session-binding",
+      "file": "server/src/delegate/store.ts",
+      "count": 1,
+      "reason": "委派库里与引擎库同名的两列索引表 sessions(owner,stamp)，不含账号绑定"
+    },
+    {
+      "fact": "session-binding",
       "file": "server/src/engine/runtime/store.ts",
-      "count": 5,
-      "reason": "引擎 sessions 表切换 account、整行保存和删除可改绑定；另两处不是独立的活绑定写入口：收尾补丁只写 requests、lastActiveAt、lastContext，带插值条件的更新只写 version 和 lastActiveAt"
+      "count": 7,
+      "reason": "引擎 sessions 表切换 account、整行保存和删除可改绑定；另四处不是独立的活绑定写入口：收尾补丁只写 requests、lastActiveAt、lastContext，三处更新只写 version 和 lastActiveAt"
     },
     {
       "fact": "session-binding",

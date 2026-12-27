@@ -752,21 +752,6 @@ function hasFileWriteCall(sf: ts.SourceFile): boolean {
   return found;
 }
 
-// 只放行直接写出的完整语句；变量、插值、拼接和字符串方法均不推断最终 SQL。
-function isNonBindingLiteral(node: ts.Node, text: string): boolean {
-  if (!ts.isStringLiteralLike(node)) return false;
-  const p = node.parent;
-  if (!p || !(ts.isExpressionStatement(p) || (ts.isCallExpression(p) && p.arguments[0] === node
-    && ts.isPropertyAccessExpression(p.expression) && p.expression.expression.kind === ts.SyntaxKind.ThisKeyword
-    && p.expression.name.text === 'sql'))) return false;
-  const sql = text.trim().replace(/\s+/g, ' ');
-  // 委派库的双列 sessions(owner, stamp) 与引擎库的三列表同名。
-  if (/^INSERT OR REPLACE INTO sessions ?(?:\(owner, ?stamp\) )?VALUES ?\(\?, ?\?\);?$/i.test(sql)) return true;
-  const set = /^UPDATE sessions SET (.+) WHERE id ?= ?\?;?$/i.exec(sql)?.[1];
-  return set === 'version=?' || set === "data=json_set(data,'$.lastActiveAt',json(?))"
-    || set === "version=?, data=json_set(data,'$.lastActiveAt',json(?))";
-}
-
 function writesAccountPlace(sql: string): boolean {
   if (!/\baccounts\b/i.test(sql)) return false;
   if (/\b(?:INSERT(?: OR \w+)?|REPLACE) INTO accounts\s*\([^)]*\bplace\b/i.test(sql)) return true;
@@ -789,7 +774,7 @@ function checkR5StaticStringNode(
   if (writesAccountPlace(sql)) {
     recordFact('account-placement', n, text.trim(), 'sql:accounts.place');
   }
-  if (SQL_SESSIONS_WRITE_RE.test(sql) && !isNonBindingLiteral(n, text)) {
+  if (SQL_SESSIONS_WRITE_RE.test(sql)) {
     recordFact('session-binding', n, text.trim(), 'sql:sessions');
   }
   if (SQL_INPUTS_WRITE_RE.test(sql)) {

@@ -303,26 +303,21 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     return hits.map(h => h.field);
   }
 
-  it('R5: 委派索引、版本和活动时间不改绑定，同条更新改账号仍报', () => {
-    expect(scanWrites(`
-      'INSERT OR REPLACE INTO sessions VALUES(?,?)';
-      'UPDATE sessions SET version=? WHERE id=?';
-      "UPDATE sessions SET version=?, data=json_set(data,'$.lastActiveAt',json(?)) WHERE id=?";
-      "UPDATE sessions SET version=?, data=json_set(data,'$.account',json(?)) WHERE id=?";
-      'INSERT OR REPLACE INTO sessions VALUES(?,?,?)';
-      'DELETE FROM sessions WHERE id=?';
-    `)).toEqual(['sql:sessions', 'sql:sessions', 'sql:sessions']);
-  });
-
-  it('R5: 委派索引和元数据只放行完整字面量，不推断改写、别名或插值', () => {
-    for (const sql of ['INSERT OR REPLACE INTO sessions VALUES(?,?)', 'UPDATE sessions SET version=? WHERE id=?']) {
-      expect(scanWrites(`this.sql('${sql}').run();`)).toEqual([]);
+  it('R5: 写 sessions 表的语句一律命中，不按语句内容或调用形状放行', () => {
+    for (const sql of [
+      'INSERT OR REPLACE INTO sessions VALUES(?,?)',
+      'INSERT OR REPLACE INTO sessions VALUES(?,?,?)',
+      'UPDATE sessions SET version=? WHERE id=?',
+      "UPDATE sessions SET version=?, data=json_set(data,'$.account',json(?)) WHERE id=?",
+      'DELETE FROM sessions WHERE id=?',
+    ]) {
+      const text = JSON.stringify(sql);
       for (const code of [
-        `this.sql('${sql}'.replace(/.*/, next));`,
-        `this.sql('${sql}' + suffix);`,
-        `this.sql('${sql}' + '');`,
-        `const q = '${sql}'; const a = q; this.sql(a.replace(pattern, next));`,
-        `let q = '${sql}'; q = q.replace(pattern, next); this.sql(q);`,
+        `${text};`,
+        `this.sql(${text}).run();`,
+        `this.sql(${text}.replace(/.*/, next));`,
+        `this.sql(${text} + suffix);`,
+        `const q = ${text}; const a = q; this.sql(a.replace(pattern, next));`,
       ]) expect(scanWrites(code), code).toEqual(['sql:sessions']);
     }
     expect(scanWrites('this.sql(`UPDATE sessions SET version=? WHERE ${sameBinding}`)')).toEqual(['sql:sessions']);
