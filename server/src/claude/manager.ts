@@ -3811,6 +3811,12 @@ export class Manager {
         this.coordinator.recovery.releaseRecovery(id);
       },
       compactAllowed: () => !this.shuttingDown && this.coordinator.admit(id, 'compact').action === 'allow',
+      manualCompactError: () => {
+        if (this.shuttingDown) return '服务正在关闭';
+        const decision = this.coordinator.admit(id, 'compact');
+        if (decision.action === 'reject') return decision.error;
+        if (decision.action === 'wait') return '会话正在更换进程';
+      },
       onDelivery: messageId => {
         this.unstarted.delete(id);
         this.sendOrigins.delete(id + '\0' + messageId);

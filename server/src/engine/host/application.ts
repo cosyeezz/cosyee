@@ -24,6 +24,7 @@ export type ApplicationContext = LocalDualContext & {
   onConfigured?: V2MainOptions['onConfigured'];
   onCompression?: V2MainOptions['onCompression'];
   compactAllowed?: V2MainOptions['compactAllowed'];
+  manualCompactError?: V2MainOptions['manualCompactError'];
 };
 
 /** One owner per startServer. The two account services are constructed after
@@ -192,6 +193,7 @@ export class DualApplication {
       onCompression: context.onCompression,
       onRewound: context.onRewound,
       compactAllowed: context.compactAllowed,
+      manualCompactError: context.manualCompactError,
       inputs: () => startInputs({ engine, init, deny: context.deny }),
       nativeId: sessionId => local.nativeId(sessionId),
       open: async () => {

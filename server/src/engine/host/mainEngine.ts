@@ -58,6 +58,7 @@ export interface V2MainOptions {
   onCompression?(progress: CompressionProgress): void;
   /** 到线或模型请求时能否开始压缩（交接、换号期间不能） */
   compactAllowed?(): boolean;
+  manualCompactError?(): string | undefined;
   /** 临时权限模式变化（仅同步界面展示，不改写会话保存配置） */
   onTemporaryMode?(permissionMode: PermissionMode): void;
   /** 只在启动时读一次的内容。运行中改了再改回来，压缩后就不必重建 */
@@ -940,6 +941,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         const blocked = compactBlocked();
         if (blocked) throw fault('CONFLICT', blocked);
         if (!suspended()) await apply(s, next, seq);
+        const denied = options.manualCompactError?.();
+        if (denied) throw fault('CONFLICT', denied);
+        if (closing || cancelled !== token) throw fault('CANCELLED', '发送已中断');
         compaction.start('manual', compact[1]);
         return;
       }
@@ -957,7 +961,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!result) throw fault('CONFLICT', '会话正忙，未发送');
       // 前一条还没结清时只排队不开轮，不会再有状态事件。
       if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
-    }, false, () => delivery?.bind(main)).catch(error => {
+    }, origin === 'compact-request', () => delivery?.bind(main)).catch(error => {
+      if (origin === 'compact-request') throw error;
       if (carrier === id) carrier = undefined;
       if (delivery === undefined) options.onSendFailed?.(id, error);
       else options.onSendFailed?.(id, error, delivery);
@@ -1019,7 +1024,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     send(...args) {
       if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
       // 整理指令必须等系统头预留完成，调用方才能结束交接准备阶段。
-      if (headId && args[2] === headId) return submit(...args);
+      if (args[4] === 'compact-request' || (headId && args[2] === headId)) return submit(...args);
       void submit(...args).catch(() => {});
     },
     inject: (text, cfg, messageId) => {

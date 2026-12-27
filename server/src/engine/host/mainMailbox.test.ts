@@ -1575,6 +1575,55 @@ it('重试发送中停止直达驱动，不等发送返回', async () => {
   } finally { release(); await task; }
 });
 
+for (const stage of ['取目录', '预留前']) {
+  it.each(['换号', '回退', '更换进程'])(`重试${stage}出现%s：重新准入，不投递且保留原停止记录`, async kind => {
+    const { h, f, start, box } = setup();
+    await start();
+    const { manager, stops } = h;
+    const c = manager.coordinator;
+    manager['cwdOf'].delete(SID);
+    h.sessionStore.setConfig(SID, CONFIG);
+    stops.set(SID, dueStop);
+    let release!: () => void;
+    const replacement = new Promise<void>(resolve => { release = resolve; });
+    const block = () => {
+      if (kind === '换号') c.pendingFlows.set(SID, new Set(['switch']));
+      else if (kind === '回退') manager['exclusiveOps'].set(SID, '回退');
+      else manager['replacingRunner'].set(SID, replacement);
+    };
+    vi.spyOn(c.retry['p'].sessions, 'findCwd').mockImplementationOnce(async () => {
+      if (stage === '取目录') block();
+      return h.cwd;
+    });
+    if (stage === '预留前') {
+      const deliver = box.deliverSystemHead.bind(box);
+      vi.spyOn(box, 'deliverSystemHead').mockImplementationOnce((id, item, options) => deliver(id, item, {
+        ...options, prepare: async () => { const prepared = await options.prepare(); block(); return prepared; },
+      }));
+    }
+    try {
+      const task = c.retry.now(SID);
+      if (kind === '更换进程') {
+        await until(() => manager['replacingRunner'].has(SID));
+        await new Promise(resolve => setImmediate(resolve));
+        expect(f.received()).toEqual([]);
+        manager['exclusiveOps'].set(SID, '回退');
+        manager['replacingRunner'].delete(SID);
+        release();
+      }
+      expect(await task).toEqual({ ok: false, error: kind === '换号' ? '会话正在切换账号' : '会话正在回退' });
+      expect(h.stop).toEqual(dueStop);
+      expect(f.received()).toEqual([]);
+      expect(h.store.receipts.blocked(SID)).toEqual([]);
+    } finally {
+      manager['exclusiveOps'].delete(SID);
+      manager['replacingRunner'].delete(SID);
+      c.pendingFlows.delete(SID);
+      release();
+    }
+  });
+}
+
 it('确认缺目录期间同值重排，不由旧结果收尾', async () => {
   const { h, start } = setup();
   await start();
@@ -1779,6 +1828,24 @@ it.each(['排空', '压缩', '交接', '换号', '额度压缩', '关闭'])('%s�
     m['activeAccountSwitches'].delete(SID);
     m['quotaCompacts'].delete(SID);
   }
+});
+
+it('手动压缩应用配置期间开始回退：返回入口原拒绝原因，不留下压缩和暂扣', async () => {
+  const { h, manager, f, box } = await idleHost();
+  const session = h.dual.local.registry.peekLocal(SID)!;
+  const info = session.info.bind(session);
+  vi.spyOn(session, 'info').mockImplementationOnce(async () => {
+    const result = await info();
+    manager['exclusiveOps'].set(SID, '回退');
+    return result;
+  });
+  try {
+    expect(await manager.coordinator.run({ type: 'compact', sessionId: SID, focus: '进度' }, { by: 'user' }))
+      .toEqual({ status: 'failed', code: 409, error: '会话正在回退' });
+    expect(session.compactionRecord).toBeFalsy();
+    expect(box.holdReasons(SID)).toEqual([]);
+    expect(f.received()).toEqual(['首条']);
+  } finally { manager['exclusiveOps'].delete(SID); }
 });
 
 it('/compact 替换账号已不符的空闲进程，不写入信箱', async () => {

@@ -23,7 +23,7 @@ paths:
 
 # 主会话压缩与闲置预整理
 
-`SessionCoordinator.run` 接收 `compact`。手动 `/compact` 保留原消息编号、配置和重点；有 `target` 时执行借号压缩，到点触发还须核对触发时的停止记录。
+`SessionCoordinator.run` 接收 `compact`。手动 `/compact` 保留原消息编号、配置和重点，入口和应用配置后、启动前都检查占用；已有压缩时拒绝外部重复请求，不追加重点；有 `target` 时执行借号压缩，到点触发还须核对触发时的停止记录。
 
 ## 概要
 - 主会话压缩由 `CompressionHost`（`claude/compressionHost.ts`）、`session/coordinator/compaction.ts` 与 `engine/host/mainEngine.ts` 协同管理，内置委派子代理另走自己的压缩机制。
@@ -37,7 +37,7 @@ paths:
   - 首次 `request_compaction` 返回 `PRECOMPACT_PROMPT`，`appTools.ts` 同次就登记压缩请求并提交 focus；流程中再次调用可更新非空重点。宿主手动整理通过 `compactContext(before)` 登记清单。
   - 压缩后 `mainEngine.ts` 的 `contextText` 汇总引擎后台任务和运行中、恢复中的委派。七种引擎都只列本会话未读结果编号，同行正文或队列已有的编号不再列出，不改变已读状态。
   - 运行时 `CompactionWatchdog` 收到原生 running 后默认保护 10 分钟；协调器独立整理轮超时 10 分钟，每次压缩命令上限 11 分钟。未收到完成信号先核对完成证据，最多尝试 3 次。
-  - 手动 `/compact [focus]` 由 `session/coordinator/compaction.ts` 的 `Compaction` 持久记录推进（`manual`，`waiting → check → compact → inject`）。运行中可插话就插入整理提示，否则等待轮末。流程中再发手动压缩只追加用户重点；整理期间引擎已压缩则直接进入带回阶段。
+  - 手动 `/compact [focus]` 由 `session/coordinator/compaction.ts` 的 `Compaction` 持久记录推进（`manual`，`waiting → check → compact → inject`）。运行中可插话就插入整理提示，否则等待轮末。流程中再发外部手动压缩直接拒绝，不追加重点；整理期间引擎已压缩则直接进入带回阶段。
   - 每次发原生压缩命令前，同一次 `compactions.data` 阶段写入保存 `snapshot`（引擎、账号编号、模型、强度、原生编号、队列/后台/委派/未读编号、纪要路径）。旧记录可以没有快照；重启和注入不从中恢复已读结果或结束任务。首次恢复核对引擎、普通压缩账号及双方都有的原生编号；不符时停止重压和注入，原样放行。借号切回允许账号不同；轮换引擎按原摘要证据核对，缺 previousNativeId 时取快照编号。
   - 额度压缩（见 [额度压缩](../accounts/quota.md)）经 `startQuotaCompact` 跳过清单轮，由 `quotaCompacts` 单独收尾，不走普通压缩的自动续接和队列投递。
   - `cleanCompactFocus` 在 `decisions.ts` 折叠空白。压缩后仅用 `renderNotes` 给非空纪要原文加上【纪要】标题，不追加旧归档路径；旧归档只读，见 [plan/intent-and-decisions](../plan/intent-and-decisions.md)。
