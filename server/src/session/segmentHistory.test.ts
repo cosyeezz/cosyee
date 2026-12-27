@@ -75,11 +75,29 @@ describe('跨段历史', () => {
     expect(ids(await read({ turns: 'all', since: page.version }))).toHaveLength(12);
   });
   it('连续空段只保留一次切换，未打开的尾段也显示最终目标', async () => {
-    const { read, segments } = fixture();
-    segments[1]!.native = segments[2]!.native = null;
+    const { read, segments, files } = fixture();
+    segments[2]!.native = null;
+    segments[2]!.firstTurn = segments[1]!.firstTurn = null;
+    files.get('s-1')!.active = [];
     const page = await read({ turns: 'all' });
     expect(page.records.map(r => r.type)).toEqual(['page', 'switch']);
     expect(page.records[1]).toMatchObject({ seq: 2, descriptionId: 'd2' });
+  });
+  it('未打开的活动段不占分页预算，前两段逐轮读完且游标终止', async () => {
+    const { read, segments, locate } = fixture();
+    segments[2]!.native = segments[2]!.firstTurn = null;
+    let before: string | undefined;
+    const cursors = new Set<string>();
+    for (const expected of [['1:3', '1:4'], ['1:1', '1:2'], ['0:3', '0:4'], ['0:1', '0:2']]) {
+      const page = await read({ turns: 1, before });
+      expect(ids(page)).toEqual(expected);
+      expect(page.records.some(r => r.type === 'unavailable')).toBe(false);
+      before = page.before;
+      if (before) cursors.add(before);
+    }
+    expect(before).toBeUndefined();
+    expect(cursors.size).toBe(3);
+    expect(locate.mock.calls.map(c => c[0])).not.toContain('s-2');
   });
   it('旧数字、破损游标及段目录变化显式失效', async () => {
     const { read, segments } = fixture();

@@ -10,8 +10,8 @@ type Decision = { ok: true; copyReadOnlyBefore?: number } | {
 // 目标由服务端用消息和回合定位。undefined 是未指定目标，null 是指定了但找不到。
 export function checkSegmentAnchor(current: Segment, action: 'rewind' | 'fork', target?: Anchor | null,
   caps: Pick<EngineCaps, 'fork' | 'rewind'> = mainCaps(current.engine)): Decision {
-  if (target && target.seq !== current.seq) return { ok: false, reason: 'cross-segment' };
   if (!current.native || (current.seq > 0 && !current.firstTurn)) return { ok: false, reason: 'empty-segment' };
+  if (target && target.seq !== current.seq) return { ok: false, reason: 'cross-segment' };
   if (target === null || (action === 'rewind' && !target) || (target && (!target.messageId || !target.turnId))) {
     return { ok: false, reason: 'missing-anchor' };
   }

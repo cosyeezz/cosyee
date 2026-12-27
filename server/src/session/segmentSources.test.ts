@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { segmentSources, type Segment } from './segmentSources.js';
+import { segmentPurgeTargets, segmentSources, type Segment } from './segmentSources.js';
 import type { ParsedHistory } from '../transcript.js';
 
 function segment(seq: number, engine: Segment['engine'], native: string | null = `n${seq}`): Segment {
@@ -34,11 +34,19 @@ describe('独立段文件', () => {
       ['engine-projects/s.jsonl', 'engine-projects/s-1.jsonl', 'engine-projects/s-2.jsonl']);
     expect(ports.native).not.toHaveBeenCalled();
   });
-  it('连续未正式打开不查文件', async () => {
+  it.each(['claude', 'agy'] as const)('永久删除只列出已打开段的文件身份，跳过未打开的 %s', async engine => {
     const ports = fixture();
-    const rows = segmentSources([segment(0, 'pi', null), segment(1, 'agy', null)], '', ports);
-    expect((await Promise.all(rows.map(s => s.read()))).map(r => r.status)).toEqual(['unopened', 'unopened']);
+    const rows = segmentSources([segment(0, 'codex'), segment(1, 'pi'), segment(2, 'claude'), segment(3, engine, null)], '', ports);
+    expect(segmentPurgeTargets(rows)).toEqual([
+      { root: 'runtime', id: 's' }, { root: 'runtime', id: 's-1' }, { root: 'native', id: 'n2' },
+    ]);
+    expect((await rows[3]!.read()).status).toBe('unopened');
     expect(ports.runtime).not.toHaveBeenCalled();
+    expect(ports.native).not.toHaveBeenCalled();
+  });
+  it('删除计划遇到非法原生文件身份时整体拒绝', () => {
+    const rows = segmentSources([segment(0, 'pi'), segment(1, 'claude', '../other')], '', fixture());
+    expect(() => segmentPurgeTargets(rows)).toThrow('文件编号不合法');
   });
   it('空文件、找不到和解析失败分开表示', async () => {
     const ports = fixture();

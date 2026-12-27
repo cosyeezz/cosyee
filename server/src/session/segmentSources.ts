@@ -8,8 +8,8 @@ import type { ParsedHistory } from '../transcript.js';
 import type { BindingSegment } from './bindingSegments.js';
 import type { SwitchIntent } from './coordinator/engineSwitchJournal.js';
 
-export type Segment = Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'firstTurn' | 'requestId'> &
-  Pick<SwitchIntent, 'descriptionId'> & { native: BindingSegment['native'] | null };
+export type Segment = Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'firstTurn' | 'requestId' | 'native'> &
+  Pick<SwitchIntent, 'descriptionId'>;
 
 interface Ports {
   adapter(engine: Segment['engine']): Pick<EngineAdapter, 'history'>;
@@ -40,13 +40,13 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
     if (seq !== index || sessionId !== segments[0]?.sessionId) throw new Error('分段目录不连续');
     const root = ports.adapter(engine).history;
     // 第零段沿用原宿主编号。非原生投影按宿主编号和段号命名，不信任原生路径。
-    const id = seq === 0 ? sessionId : root === 'native' ? native : `${sessionId}-${seq}`;
+    const id = native === null ? null : seq === 0 ? sessionId : root === 'native' ? native : `${sessionId}-${seq}`;
     const identity = digest([root, cwd, id, engine, native, sessionId, seq, segment.firstTurn, segment.requestId, segment.descriptionId]);
     function absent(status: Absent['status'], file?: string, stamp?: string): Absent {
       return { status, file, range: null, version: digest([identity, file, status, stamp]) };
     }
     async function inspect(): Promise<Located | Absent> {
-      if (native == null) return absent('unopened');
+      if (id === null) return absent('unopened');
       if (!isSafeId(id)) return absent('corrupt');
       let file: string | undefined;
       try {
@@ -80,6 +80,15 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
         return absent(failure(error), file, version);
       }
     }
-    return { segment, root, identity, locate, read };
+    return { segment, root, id, identity, locate, read };
+  });
+}
+
+// 只交付文件身份；回收站仍须在删除前核对根、文件及附属目录，不能用原生引用拼路径。
+export function segmentPurgeTargets(sources: ReturnType<typeof segmentSources>) {
+  return sources.flatMap(({ root, id }) => {
+    if (id === null) return [];
+    if (!isSafeId(id)) throw new Error('转录文件编号不合法');
+    return [{ root, id }];
   });
 }

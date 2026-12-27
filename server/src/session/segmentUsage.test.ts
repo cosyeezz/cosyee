@@ -78,6 +78,19 @@ describe('段用量', () => {
     expect(result.segments[0]).toMatchObject({ credits: 3, unpriced: 1 });
     expect(ports.readJsonlPoints).toHaveBeenCalledWith('1', { skipSidechain: true, skipProjection: false });
   });
+  it('未打开的活动段不读文件、不计费、不继承旧段上下文', async () => {
+    const { segments, run, ports, data } = fixture();
+    segments[2]!.native = segments[2]!.firstTurn = null;
+    data.turns.pop();
+    data.context.seq = 1;
+    const result = await run();
+    expect(result.segments[2]).toMatchObject({ usage: { total: { requests: 0, input: 0 } }, cost: { input: 0 }, credits: 0 });
+    expect(result.main.total.requests).toBe(3);
+    expect(result.context).toBeUndefined();
+    expect(ports.readJsonlPoints.mock.calls.map(c => c[0])).toEqual(['0', '1']);
+    data.context.seq = 2;
+    expect((await run()).context).toBeUndefined();
+  });
   it('同引擎也不能复用旧段上下文', async () => {
     const { segments, run, data } = fixture();
     expect((await run()).context).toBeUndefined();

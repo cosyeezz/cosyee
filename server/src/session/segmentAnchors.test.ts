@@ -18,6 +18,12 @@ describe('原生操作前的段检查', () => {
     expect(checkSegmentAnchor(current, 'rewind')).toEqual({ ok: false, reason: 'missing-anchor' });
     expect(checkSegmentAnchor(current, 'fork', { ...target, turnId: '' }).ok).toBe(false);
   });
+  it.each(['fork', 'rewind'] as const)('活动段未打开时 %s 报没有可用回合，不回落到上一段', action => {
+    const pending = { ...current, native: null, firstTurn: null };
+    for (const anchor of [undefined, null, { ...target, seq: 1 }]) {
+      expect(checkSegmentAnchor(pending, action, anchor)).toEqual({ ok: false, reason: 'empty-segment' });
+    }
+  });
   it('未打开或尚未开轮不能分叉，第零段无首轮标记不代表空段', () => {
     expect(checkSegmentAnchor({ ...current, native: null }, 'fork').ok).toBe(false);
     expect(checkSegmentAnchor({ ...current, firstTurn: null }, 'fork').ok).toBe(false);
