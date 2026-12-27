@@ -405,6 +405,54 @@ describe('CodeBuddyAccounts', () => {
     expect(acc.verifySource('guest001')).toBe(false);
   });
 
+  it.each(['超时', '启动失败'])('虚拟机探测%s保留旧值并限频，途中停机不计失败', async failure => {
+    vi.stubEnv('COSYEE_HOME', tmp);
+    cleanups.push(() => { vi.unstubAllEnvs(); });
+    let now = Date.now(), running = true, stopDuringProbe = false, success = true;
+    const guest = vi.fn(async () => {
+      if (stopDuringProbe) running = false;
+      if (!success && failure === '启动失败') throw new Error('启动失败');
+      const child = success ? userInfoAcp([])('', {}) : fakeAcp(() => 'none');
+      const exited = new Promise<{ code: number; signal: null }>(resolve => child.once('close', () => resolve({ code: 0, signal: null })));
+      return { child, exited, pid: 0, async stop() { child.kill(); } };
+    });
+    const { store, acc, envs } = await setup({ now: () => now, vmRunning: () => running, vmProbe: guest, probeTimeoutMs: 15 });
+    const id = 'guest001', dir = path.join(isolatedAccountsRoot('codebuddy'), id);
+    writeCred(credFileIn(dir), { nickname: '' });
+    const key = { family: 'codebuddy', id } as const;
+    store.accountDb.write([{ op: 'add', family: key.family, place: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    await acc.triggerRefresh(id);
+    const old = store.accountDb.get(key)?.observation;
+    expect(old?.login.status).toBe('loggedIn');
+    success = false;
+    guest.mockClear();
+    now += 30 * 60_000;
+    const refresh = vi.spyOn(acc, 'triggerRefresh');
+    const list = async () => {
+      refresh.mockClear();
+      expect(acc.list().list[0]).toMatchObject({ id, loggedIn: true, nickname: '小明' });
+      // 等本轮结束，避免在途合并掩盖失败缓存缺失。
+      await Promise.all(refresh.mock.results.map(r => r.value));
+    };
+    await list();
+    now += 59_999;
+    await list();
+    await list();
+    expect(guest).toHaveBeenCalledOnce();
+    now++;
+    stopDuringProbe = true;
+    await list();
+    await list();
+    expect(guest).toHaveBeenCalledTimes(2);
+    running = true;
+    stopDuringProbe = false;
+    await list();
+    await list();
+    expect(guest).toHaveBeenCalledTimes(3);
+    expect(store.accountDb.get(key)?.observation).toEqual(old);
+    expect(envs).toHaveLength(0);
+  });
+
   it('没装 CLI：列表为空，不能登录', async () => {
     const { acc } = await setup({ resolveCodeBuddy: () => null });
     expect(acc.list()).toMatchObject({ installed: false, list: [] });
