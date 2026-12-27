@@ -1093,9 +1093,13 @@ export class Manager {
         this.coordinator.recovery.externalRecovery.delete(id);
         this.draftQueueEmpty(id);
       },
-      onDeliveryDeferred: (id, _key, error, cause) => {
+      deliveryGuard: id => {
+        const held = this.stops?.get(id) ?? null;
+        return () => this.sendFailureOwner(id, held) !== undefined;
+      },
+      onDeliveryDeferred: (id, _key, error, cause, current) => {
         this.foreground.end(id);
-        if (this.shuttingDown || !error) return;
+        if (this.shuttingDown || !error || (current && !current())) return;
         const runner = this.runners.get(id);
         if (runner && this.useAccount) {
           try { this.checkRunnerAccount(id, runner); }
@@ -1104,9 +1108,9 @@ export class Manager {
         const setup = setupIssueOf(cause);
         if (!setup || !this.stopForSetup(id, error, setup)) this.emit(id, { t: 'error', message: error });
       },
-      onDeliveryUnknown: id => {
+      onDeliveryUnknown: (id, _key, _error, current) => {
         this.foreground.end(id);
-        if (!this.shuttingDown) this.coordinator.retry.undelivered(id);
+        if (!this.shuttingDown && (!current || current())) this.coordinator.retry.undelivered(id);
       },
     });
     this.capabilities = opts.capabilities;
@@ -2475,6 +2479,12 @@ export class Manager {
       ...(this.profiles.isBound(id) ? {} : { retryNew: true }) });
   }
 
+  /** 受理可能清掉旧停止；空位仍归本次失败收尾，只有另一条记录（包括同值重写）才让位。 */
+  private sendFailureOwner(id: string, held: StopInfo | null): StopInfo | null | undefined {
+    if (!this.stops || this.stops.isCurrent(id, null)) return null;
+    return this.stops.isCurrent(id, held) ? held : undefined;
+  }
+
   /** 账号缺配置时写成停止提示，界面给出跳转。返回 false 表示不是这类错误，由调用方照常报错。 */
   private explainSend(id: string, error: unknown, client?: Client): boolean {
     const held = this.stops?.get(id) ?? null;
@@ -2488,7 +2498,10 @@ export class Manager {
     if (!this.stops) return false;
     // 宿主只知道账号不能用；问引擎的统一检查，才分得清没登录还是停用。
     void this.accountIssue(id).then(found => {
-      if (this.shuttingDown || !this.stops?.isCurrent(id, held) || (found && this.stopForSetup(id, found.message, found.setup, held))) return;
+      if (this.shuttingDown) return;
+      const owner = this.sendFailureOwner(id, held);
+      if (owner === undefined) { this.emitQueue(id); return; }
+      if (found && this.stopForSetup(id, found.message, found.setup, owner)) return;
       this.emit(id, { t: 'error', message });
     });
     return true;
@@ -3809,11 +3822,12 @@ export class Manager {
           this.failHandoff(id, active, cancelled && !uncertain ? '交接整理已取消' : reason);
         }
         if (this.coordinator.isDraining(id) || (cancelled && !uncertain)) return;
-        if (this.stops && !this.stops.isCurrent(id, held)) return;
-        if (uncertain) { this.coordinator.retry.undelivered(id, held); this.emitQueue(id); return; }
+        const owner = this.sendFailureOwner(id, held);
+        if (owner === undefined) { this.emitQueue(id); return; }
+        if (uncertain) { this.coordinator.retry.undelivered(id, owner); this.emitQueue(id); return; }
         const setup = setupIssueOf(error);
-        if (setup && this.stopForSetup(id, reason, setup, held)) { this.emitQueue(id); return; }
-        if (held?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason }, undefined, held);
+        if (setup && this.stopForSetup(id, reason, setup, owner)) { this.emitQueue(id); return; }
+        if (owner?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason }, undefined, owner);
         this.emit(id, { t: 'error', message: reason });
         this.emitQueue(id);
       },

@@ -383,26 +383,39 @@ it('refreshes permissions immediately for mode changes from the owning V2 Claude
   }
 });
 
-it.each(['setup', 'retrying', '未确认'])('旧发送失败回调不覆盖后来重写的记录：%s', async mode => {
+it.each(['setup', 'retrying', '未确认', '清空后setup', '清空后retrying', '清空后未确认'])('旧发送失败回调不覆盖后来重写的记录：%s', async mode => {
   const { manager, dual, stops, dots } = fixture(true, true);
   const create = vi.spyOn(dual, 'create').mockReturnValue({ clearHeldForRestart: vi.fn(), queueItems: () => [] } as never);
   try {
     manager['buildDual']({ sessionId: id, config } as never, 'claude', 'a', undefined, vi.fn());
     const { sendStop, onSendFailed } = create.mock.calls[0]![0];
+    const cleared = mode.startsWith('清空后');
+    const retrying = { kind: 'transient', state: 'retrying', attempts: 1, at: 1, reason: '重试' } as const;
+    if (cleared) stops.set(id, retrying);
     const held = sendStop!();
-    expect(held).toBeNull();
-    stops.set(id, { kind: 'transient', state: 'retrying', attempts: 1, at: 1, reason: '后来的重试' });
+    if (cleared) { expect(held).toMatchObject(retrying); stops.clear(id); }
+    else { expect(held).toBeNull(); stops.set(id, retrying); }
     const current = stops.get(id);
-    if (mode === '未确认') {
+    if (mode.endsWith('未确认')) {
       const item = { messageId: 'old', content: [{ type: 'text' as const, text: 'old' }], mode: 'queue' as const, at: 2 };
       dual.local.store.enqueue(id, item);
       expect(dual.local.store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
       expect(dual.local.mailbox.hasBlockedDelivery(id)).toBe(true);
     }
     const unread = vi.spyOn(dots, 'markUnread');
-    onSendFailed('old', mode === 'setup' ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } }) : fault('TRANSPORT_LOST', '断开'), held);
-    expect(stops.isCurrent(id, current)).toBe(true);
-    expect(unread).not.toHaveBeenCalled();
+    const send = vi.fn();
+    manager['subs'].set(id, new Set([{ send }]));
+    onSendFailed('old', mode.endsWith('setup') ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } }) : fault('TRANSPORT_LOST', '断开'), held);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', sessionId: id }));
+    if (!cleared) {
+      expect(stops.isCurrent(id, current)).toBe(true);
+      expect(unread).not.toHaveBeenCalled();
+    } else if (mode === '清空后setup') expect(stops.get(id)).toMatchObject({ setup: { need: 'login' } });
+    else if (mode === '清空后未确认') expect(stops.get(id)).toMatchObject({ undelivered: 'old' });
+    else {
+      expect(stops.get(id)).toBeNull();
+      expect(send).toHaveBeenCalledWith({ t: 'error', message: '断开' });
+    }
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 

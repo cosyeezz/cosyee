@@ -133,8 +133,9 @@ export function createLocalMailbox(store: RuntimeRegistry['store'], registry: ()
     ...(main && {
       onQueueChange: id => main.host().onQueueChange(id),
       onQueueEmpty: id => main.host().onQueueEmpty(id),
-      onDeliveryDeferred: (id, key, error, cause) => main.host().onDeliveryDeferred(id, key, error, cause),
-      onDeliveryUnknown: (id, key, error) => main.host().onDeliveryUnknown(id, key, error),
+      deliveryGuard: id => main.host().deliveryGuard?.(id),
+      onDeliveryDeferred: (id, key, error, cause, current) => main.host().onDeliveryDeferred(id, key, error, cause, current),
+      onDeliveryUnknown: (id, key, error, current) => main.host().onDeliveryUnknown(id, key, error, current),
     }),
     delivery: {
       async prepare(id, item, opts) {

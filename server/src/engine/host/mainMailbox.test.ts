@@ -1062,7 +1062,57 @@ it.each(['待答卡片', '错峰恢复', '执行前转忙'])('到点压缩遇%s�
   expect(dispatch).toHaveBeenCalledOnce();
 });
 
-it.each(['新建记录', '改期', '同值重写', '无变化'])('发送失败诊断期间%s：只收尾原记录', async mode => {
+it.each(['明确拒绝', '结果不明', '缺配置'])('用户发送清掉停止记录后驱动%s：保留失败提示和队列', async mode => {
+  const { h, manager, box, runner, host } = await idleHost();
+  const live = h.dual.local.registry.peekLocal(SID)!.live!;
+  const direct = vi.spyOn(runner, 'send');
+  const send = vi.fn();
+  h.stops.set(SID, { ...dueStop, kind: 'fatal', state: 'stopped' });
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('unknown');
+  const prompt = vi.spyOn(live, 'prompt').mockRejectedValueOnce(mode === '结果不明' ? fault('TRANSPORT_LOST', '回执丢失')
+    : mode === '缺配置' ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } })
+    : fault('CONFLICT', '明确拒绝'));
+  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户新消息', id: second, config: CONFIG, mode: 'later', isNew: false });
+  expect(h.stop).toBeNull();
+  send.mockClear();
+  await box.whenIdle(SID);
+  expect(prompt).toHaveBeenCalledOnce();
+  expect(direct).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', items: box.queue(SID) }));
+  if (mode === '结果不明') {
+    // 活驱动仍可能补报，在途预留不进可重发队列，但必须有对应的停止提示。
+    expect(box.hasBlockedDelivery(SID)).toBe(true);
+    expect(box.messageState(SID, second)).toBe('delivering');
+    expect(host.onDeliveryUnknown).toHaveBeenCalledOnce();
+    expect(h.stop).toMatchObject({ undelivered: second, reason: expect.stringContaining('可能没有送达') });
+  } else {
+    expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
+    expect(box.queue(SID)).toMatchObject([{ text: '用户新消息' }]);
+    if (mode === '缺配置') expect(h.stop).toMatchObject({ kind: 'fatal', setup: { need: 'login' } });
+    else expect(send).toHaveBeenCalledWith({ t: 'error', message: '明确拒绝' });
+  }
+});
+
+it.each(['缺配置', '结果不明'])('用户消息驱动返回%s前重写停止记录，不覆盖且刷新队列', async mode => {
+  const { h, manager, box } = await idleHost();
+  const send = vi.fn();
+  let held: typeof h.stop = null;
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('unknown');
+  vi.spyOn(h.dual.local.registry.peekLocal(SID)!.live!, 'prompt').mockImplementationOnce(async () => {
+    h.stops.set(SID, dueStop);
+    held = h.stop;
+    send.mockClear();
+    if (mode === '缺配置') throw fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } });
+    throw fault('TRANSPORT_LOST', '回执丢失');
+  });
+  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '新消息', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await box.whenIdle(SID);
+  expect(held).not.toBeNull();
+  expect(h.stops.isCurrent(SID, held)).toBe(true);
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', items: box.queue(SID) }));
+});
+
+it.each(['新建记录', '改期', '同值重写', '无变化', '清空后缺配置', '清空后普通错误'])('发送失败诊断期间%s：只收尾原记录', async mode => {
   const { h, start } = setup();
   await start();
   if (mode !== '新建记录') h.stops.set(SID, dueStop);
@@ -1070,16 +1120,23 @@ it.each(['新建记录', '改期', '同值重写', '无变化'])('发送失败�
   const gate = new Promise<void>(resolve => { finish = resolve; });
   const check = vi.spyOn(h.dual.local.registry, 'checkAccount').mockImplementationOnce(async () => {
     await gate;
+    if (mode === '清空后普通错误') throw fault('CONFLICT', '已停用');
     throw fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } });
   });
-  expect(h.manager['explainSend'](SID, new HttpError(409, '会话账号不可用，请重新选择账号'))).toBe(true);
+  const send = vi.fn();
+  expect(h.manager['explainSend'](SID, new HttpError(409, '会话账号不可用，请重新选择账号'), { send })).toBe(true);
   expect(check).toHaveBeenCalledOnce();
-  if (mode !== '无变化') h.stops.set(SID, mode === '改期' ? { ...dueStop, retryAt: 999 } : dueStop);
+  if (mode.startsWith('清空')) h.stops.clear(SID);
+  else if (mode !== '无变化') h.stops.set(SID, mode === '改期' ? { ...dueStop, retryAt: 999 } : dueStop);
   const held = h.stop;
   finish();
   await new Promise(resolve => setImmediate(resolve));
-  if (mode === '无变化') expect(h.stop).toMatchObject({ kind: 'fatal', setup: { need: 'login' } });
-  else expect(h.stops.isCurrent(SID, held)).toBe(true);
+  if (mode === '清空后普通错误') expect(send).toHaveBeenCalledWith({ t: 'error', message: '会话账号不可用，请重新选择账号' });
+  else if (mode === '无变化' || mode === '清空后缺配置') expect(h.stop).toMatchObject({ kind: 'fatal', setup: { need: 'login' } });
+  else {
+    expect(h.stops.isCurrent(SID, held)).toBe(true);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', sessionId: SID }));
+  }
 });
 
 it.each(['改期', '手动重试'])('到点换号选配置期间%s：只执行用户动作', async mode => {

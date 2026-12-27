@@ -96,10 +96,12 @@ export interface MailboxDeps {
   onQueueChange?: (sessionId: string) => void;
   /** 撤回最后一条消息导致会话队列清空且无未决投递时触发 */
   onQueueEmpty?: (sessionId: string) => void;
+  /** 准备前捕获本次失败通知的归属，不影响受理、预留、队列更新和回执结清。 */
+  deliveryGuard?: (sessionId: string) => (() => boolean) | undefined;
   /** 投递明确延迟/启动失败时通知上层记录停止原因 */
-  onDeliveryDeferred?: (sessionId: string, messageId: string, error?: string, cause?: unknown) => void;
+  onDeliveryDeferred?: (sessionId: string, messageId: string, error?: string, cause?: unknown, current?: () => boolean) => void;
   /** 投递结果不明时通知上层展示未决确认 */
-  onDeliveryUnknown?: (sessionId: string, messageId: string, error?: string) => void;
+  onDeliveryUnknown?: (sessionId: string, messageId: string, error?: string, current?: () => boolean) => void;
 }
 
 export interface MailboxEntry {
@@ -234,7 +236,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly onQueueChange?: (sessionId: string) => void;
   private readonly onQueueEmpty?: (sessionId: string) => void;
   private readonly onDeliveryDeferred?: MailboxDeps['onDeliveryDeferred'];
-  private readonly onDeliveryUnknown?: (sessionId: string, messageId: string, error?: string) => void;
+  private readonly onDeliveryUnknown?: MailboxDeps['onDeliveryUnknown'];
+  private readonly deliveryGuard?: MailboxDeps['deliveryGuard'];
 
   /** 会话级已记录暂扣（内存态，重启后由持久化项与只读环境端口重新推导） */
   private readonly sessionHolds = new Map<string, Set<HoldReason>>();
@@ -267,6 +270,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     super(deps.store, deps.env && (id => deps.env!.needsWait(id)));
     this.closed = !!deps.startClosed;
     this.delivery = deps.delivery;
+    this.deliveryGuard = deps.deliveryGuard;
     this.env = deps.env;
     this.now = deps.now ?? (() => Date.now());
     this.logger = deps.logger ?? console;
@@ -1528,6 +1532,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     let prepared: DeliveryPrepared;
     if (this.systemHeads.has(sessionId)) return 'blocked';
     const token = this.generations.get(sessionId);
+    const guard = this.deliveryGuard?.(sessionId);
     const preparation = Symbol();
     this.preparing.set(sessionId, preparation);
     try {
@@ -1552,7 +1557,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return 'busy';
     }
     if (prepared.status === 'deferred') {
-      const applied = this.applyDeferredState(sessionId, item.messageId, prepared.error, prepared.holdReason, prepared.cause);
+      const applied = this.applyDeferredState(sessionId, item.messageId, prepared.error, prepared.holdReason, prepared.cause, guard);
       return applied ? 'deferred' : 'changed';
     }
 
@@ -1650,7 +1655,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       // 驱动退出可能早于异步返回，不能等待已经发生过的 finishAttempt。
       this.onQueueChange?.(sessionId);
       if (this.store.receipts.settledBy(sessionId, item.messageId, claim.attempt)) return 'confirmed';
-      this.onDeliveryUnknown?.(sessionId, item.messageId);
+      this.onDeliveryUnknown?.(sessionId, item.messageId, undefined, guard);
       return 'unknown';
     }
     if (outcome.status === 'confirmed') {
@@ -1686,14 +1691,14 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       } finally {
         this.activeDeliveries.delete(claim.attempt);
       }
-      this.applyDeferredState(sessionId, item.messageId, outcome.error, outcome.holdReason, outcome.cause);
+      this.applyDeferredState(sessionId, item.messageId, outcome.error, outcome.holdReason, outcome.cause, guard);
       return 'deferred';
     }
 
     // status === 'unknown'：移出 activeDeliveries 后再通知上层，此时允许用户 resolve
     this.activeDeliveries.delete(claim.attempt);
     this.onQueueChange?.(sessionId);
-    this.onDeliveryUnknown?.(sessionId, item.messageId, outcome.error);
+    this.onDeliveryUnknown?.(sessionId, item.messageId, outcome.error, guard);
     return 'unknown';
   }
 
@@ -1716,6 +1721,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     rawError?: string,
     rawHold?: HoldReason,
     cause?: unknown,
+    current?: () => boolean,
   ): boolean {
     if (!this.isStillPending(sessionId, messageId)) return false;
 
@@ -1740,7 +1746,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     } else {
       this.onQueueChange?.(sessionId);
     }
-    this.onDeliveryDeferred?.(sessionId, messageId, error, cause);
+    this.onDeliveryDeferred?.(sessionId, messageId, error, cause, current);
     return true;
   }
 
