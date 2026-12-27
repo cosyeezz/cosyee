@@ -1105,6 +1105,7 @@ async function assembleServer(
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     const guests = 'claudeGuest' in placement ? placement : undefined;
     const kiroGuest = guests?.kiroGuest;
+    const codebuddyGuest = guests?.codebuddyGuest;
     return { accounts, codexAccounts, toolResults,
       onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
       acquireSessionUse: ref => {
@@ -1145,6 +1146,7 @@ async function assembleServer(
       } : undefined,
       codebuddy: codebuddyAccounts ? {
         accounts: codebuddyAccounts,
+        ...(codebuddyGuest && { install: async () => codebuddyGuest }),
         recordQuotaHistory: (id, q) => { if (accountsOpen()) recordCodeBuddyQuotaSnapshot(id, q); },
         watch: watchAdapter('codebuddy'),
       } : undefined,
@@ -1998,6 +2000,14 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codebuddy'),
     loginBlocked: loginBlocked('codebuddy'),
+    vmLogin: {
+      start: (id, signal) => dual.local.vmLogin.start('codebuddy', id, signal),
+      page: login => {
+        const type = 'codebuddy';
+        if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
+        return vmLoginPage(type)(login);
+      },
+    },
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
     stopAccount: (id, force) => dualStop('codebuddy', id, force),
