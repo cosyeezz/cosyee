@@ -93,6 +93,43 @@ function deferred() {
 }
 
 describe('摘要请求与本地写入', () => {
+  it('目录 A 在途，置顶 B 接收后 C 移除，A 返回仍合并第二次推送', async () => {
+    const { get } = mount();
+    const a = deferred(), b = deferred();
+    vi.spyOn(api, 'sessions').mockReturnValueOnce(a.promise);
+    vi.spyOn(api, 'pins').mockReturnValueOnce(b.promise).mockResolvedValueOnce([]);
+    const dir = get().loadSessions('/a'), pins = get().loadPins();
+    const push = (seq: number) => act(() => { get().receive({ t: 'sessions.changed', epoch: 'e', seq, items: [{ ...row, title: `push${seq}` }], dirs: [], scopes: [] }); });
+    push(1);
+    await act(async () => { b.resolve([row]); await pins; });
+    push(2);
+    await act(async () => { await get().loadPins(); });
+    await act(async () => { a.resolve([row]); await dir; });
+    expect(get().sessions[0].title).toBe('push2');
+  });
+
+  it('首次阶段单查期间合并推送，阶段列表为空仍保留打开行', async () => {
+    const { get, render } = mount();
+    render(row.id);
+    vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
+    vi.spyOn(api, 'evolveSkillOptSessions').mockResolvedValue({ sessions: [] });
+    const first = get().loadStage(row.id);
+    act(() => { get().receive({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [{ ...row, title: 'push' }], dirs: [], scopes: [] }); });
+    await act(async () => { await first; get().loadStageSessions(); });
+    expect(get().findSession(row.id)?.title).toBe('push');
+  });
+
+  it('推送完整行后乐观改名失败不能回退', async () => {
+    const { get } = mount();
+    vi.spyOn(api, 'sessions').mockResolvedValue([row]);
+    await act(async () => { await get().loadSessions('/a'); });
+    let undo!: () => void;
+    act(() => { undo = get().optimistic(row.id, 'title', '本地')!; });
+    act(() => { get().receive({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [{ ...row, title: '确认' }], dirs: [], scopes: [] }); });
+    act(undo);
+    expect(get().sessions[0].title).toBe('确认');
+  });
+
   it('首次加载在途推送只合并确认的成员，后发列表不吃旧推送', async () => {
     const { get } = mount();
     const first = deferred();

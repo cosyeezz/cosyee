@@ -1343,19 +1343,30 @@ export function MainApp() {
 
   const startupSeq = useRef(0);
   const workspaceTicket = useRef(0);
-  const writeWorkspace = useCallback((next: Parameters<typeof setWsState>[0]) => {
-    ++workspaceTicket.current;
-    setWsState(next);
-    setWsLoaded(true);
-  }, []);
-  const loadWorkspaces = useCallback(() => {
+  const workspacePending = useRef(false);
+  const workspaceComplete = useRef(false);
+  const loadWorkspaces = useCallback((startup = false) => {
     const ticket = ++workspaceTicket.current;
+    workspacePending.current = true;
     api.workspaces().then(w => {
-      if (ticket === workspaceTicket.current) setWsState(w);
-    }).catch(() => {}).finally(() => {
-      if (ticket === workspaceTicket.current) setWsLoaded(true);
+      if (ticket !== workspaceTicket.current) return;
+      workspaceComplete.current = true;
+      setWsState(w);
+      setWsLoaded(true);
+    }, e => {
+      if (ticket !== workspaceTicket.current || authLostRef.current) return;
+      if (startup) setFatal(errText(e));
+      else if (!isTransientDisconnectError(e, wsConnectedRef.current)) flash(`读取工作空间失败：${errText(e)}`);
+    }).finally(() => {
+      if (ticket === workspaceTicket.current) workspacePending.current = false;
     });
-  }, []);
+  }, [flash]);
+  const writeWorkspace = useCallback((next: Parameters<typeof setWsState>[0]) => {
+    setWsState(next);
+    // 局部写入不能代替首份完整列表，也不能丢掉在途刷新中的其他目录。
+    if (!workspaceComplete.current || workspacePending.current) loadWorkspaces();
+    else ++workspaceTicket.current;
+  }, [loadWorkspaces]);
   // 首屏并发启动：bootstrap / workspaces / pins / deleted / WebSocket 同时发起；
   // 若本地记着上次会话，同时预拉该会话的列表与 history，消除串行等待链
   useEffect(() => {
@@ -1386,20 +1397,16 @@ export function MainApp() {
         if (cancelled || seq !== startupSeq.current || authLostRef.current) return;
         setFatal(errText(e));
       });
-    const ticket = ++workspaceTicket.current;
-    api.workspaces()
-      .then((w) => { if (!cancelled && ticket === workspaceTicket.current) setWsState(w); }, (e) => {
-        if (!cancelled && ticket === workspaceTicket.current && !authLostRef.current) setFatal(errText(e));
-      })
-      .finally(() => { if (!cancelled && ticket === workspaceTicket.current) setWsLoaded(true); });
+    loadWorkspaces(true);
     loadPins();
     loadDeleted();
     return () => {
       cancelled = true;
+      ++workspaceTicket.current;
       accountStore.clear();
       releaseSocket();
     };
-  }, [loadSessions, loadPins, loadDeleted]);
+  }, [loadSessions, loadPins, loadDeleted, loadWorkspaces]);
 
   useEffect(() => {
     if (!cwd) return;
@@ -3160,7 +3167,8 @@ export function MainApp() {
   }, [loadPins, flash]);
 
   const selectAfterDelete = useCallback((ids: string[], ticket: number) => {
-    const gone = removeSessions(ids, ticket);
+    removeSessions(ids, ticket);
+    const gone = new Set(ids);
     if (!selRef.current || !gone.has(selRef.current.id)) return;
     const next = listed.find((x) => !gone.has(x.id)) ?? pins.find((x) => !gone.has(x.id));
     if (next) selectSession(next.id);

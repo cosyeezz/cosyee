@@ -111,7 +111,7 @@ describe('主会话轮末额度', () => {
     const baseRevision = accountStore.getSnapshot()!.revision;
     return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [{ ...row, unifiedQuota: mockQuota(row) }], removals: [] } });
   };
-  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false) {
+  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false, pendingWorkspaces = false) {
     vi.setSystemTime(now);
     localStorage.clear();
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
@@ -148,7 +148,7 @@ describe('主会话轮末额度', () => {
     const rendered = vi.spyOn(meter, 'UsageMeter');
     await act(async () => root!.render(<MainApp />));
     await flush();
-    expect(rendered).toHaveBeenCalled();
+    if (!pendingWorkspaces) expect(rendered).toHaveBeenCalled();
     expect(usage).not.toHaveBeenCalled();
     return { usage, props: () => rendered.mock.calls.at(-1)![0] };
   }
@@ -319,6 +319,64 @@ describe('主会话轮末额度', () => {
     expect(catalog.mock.calls).toEqual([['default', true, engine], ['default', false, engine]]);
   });
 
+  const side = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].sidebar as ReactElement<SidebarProps>).props;
+  function network() {
+    const reconnect = new Set<() => void>(), connection = new Set<(v: boolean) => void>();
+    vi.spyOn(socket, 'onReconnect').mockImplementation(f => { reconnect.add(f); return () => reconnect.delete(f); });
+    vi.spyOn(socket, 'onConnChange').mockImplementation(f => { connection.add(f); return () => connection.delete(f); });
+    return async (v: boolean) => {
+      await act(async () => { for (const f of connection) f(v); if (v) for (const f of reconnect) f(); });
+      await flush();
+    };
+  }
+
+  it.each(['在线', '断线', '重拉失败'])('首次列表在途打开文件夹保留全部工作空间：%s', async mode => {
+    const link = network();
+    const initial = [{ name: 'mock', path: '/mock' }, { name: 'second', path: '/second' }];
+    const added = { name: 'added', path: '/added' };
+    let finish!: (w: Awaited<ReturnType<typeof api.workspaces>>) => void;
+    const read = vi.spyOn(api, 'workspaces').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    if (mode !== '在线') read.mockRejectedValueOnce(Error('读取失败'));
+    read.mockResolvedValue({ current: added.path, list: [...initial, added] });
+    vi.spyOn(api, 'pickWorkspace').mockResolvedValue({ workspace: added });
+    vi.spyOn(api, 'pins').mockResolvedValue([]);
+    await mount([claude()], null, 'claude', false, true);
+    await tick(1000);
+    if (mode === '断线') await link(false);
+    await act(async () => { host.querySelector<HTMLButtonElement>('.cz-app__empty button')!.click(); });
+    await flush();
+    await act(async () => { finish({ current: '/mock', list: initial }); });
+    expect.soft(read).toHaveBeenCalledTimes(2);
+    if (mode !== '在线') {
+      expect(side().workspaces).toContainEqual(added);
+      await link(false); await link(true);
+    }
+    expect(side().workspaces).toEqual([...initial, added]);
+  });
+
+  it.each(['单条', '批量', '断线', '目录失败'])('删除期间普通推送不能保留已删行和选中项：%s', async mode => {
+    const link = network();
+    await mount([claude()]); await tick(5000);
+    expect(side().currentSessionId).toBe(session.id);
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    vi.spyOn(api, 'deleteSession').mockImplementation(async () => { await done; return { ok: true, deletedIds: [session.id] }; });
+    vi.spyOn(api, 'deleteSessions').mockImplementation(async () => { await done; return { deleted: 1, skipped: 0, deletedIds: [session.id] }; });
+    act(() => {
+      if (mode === '批量') side().onDeleteSessions(session.cwd, [session.id]);
+      else side().onDeleteSession(session);
+    });
+    await emit({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [{ ...session, title: '更新' }], dirs: [], scopes: [] });
+    if (mode === '断线') await link(false);
+    if (mode === '目录失败') {
+      vi.spyOn(api, 'sessions').mockRejectedValueOnce(Error('读取失败'));
+      await emit({ t: 'sessions.changed', epoch: 'e', seq: 2, items: [], dirs: [session.cwd], scopes: [] });
+    }
+    await act(async () => { finish(); });
+    expect.soft(side().sessions.map(s => s.id)).toEqual(['s2']);
+    expect(side().currentSessionId).toBe('s2');
+  });
+
   it.each(['单条', '批量'])('侧栏%s删除应答晚于恢复重拉，不移除已恢复的行', async action => {
     await mount([claude()]);
     await tick(5000);
@@ -335,6 +393,7 @@ describe('主会话轮末额度', () => {
     await emit({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [], dirs: [session.cwd], scopes: [] });
     await act(async () => { finish(); });
     expect(sidebar().sessions).toMatchObject([{ id: session.id, title: '已恢复' }]);
+    expect(sidebar().currentSessionId).not.toBe(session.id);
   });
 
   it('完整帧缺省可选字段时清掉侧栏旧值', async () => {
@@ -374,6 +433,7 @@ describe('主会话轮末额度', () => {
     const original = { name: 'mock', path: session.cwd };
     const added = { name: '新目录', path: '/new' };
     const list = action === '移除' ? [] : action === '打开' ? [original, added] : [added, original];
+    read.mockResolvedValue({ current: action === '移除' ? null : session.cwd, list });
     vi.spyOn(api, 'moveWorkspaceTop').mockResolvedValue({ current: session.cwd, list });
     vi.spyOn(api, 'removeWorkspace').mockResolvedValue({ current: null, list });
     vi.spyOn(api, 'pickWorkspace').mockResolvedValue({ workspace: added });
