@@ -289,14 +289,6 @@ export interface AccountRemovalCheck {
   usage: AccountUsage;
 }
 
-/** 8c 额度服务的原始数据入口，不定义颜色与窗口分类 */
-export interface RawQuotaResult {
-  kind: AccountKind;
-  accountId: string;
-  sampledAt: number;
-  raw: unknown;
-}
-
 export type RouteChangeResult =
   | { status: 'updated'; accountId: string; route: Route }
   | { status: 'restored'; accountId: string; previousAccountId: string; route: Route }

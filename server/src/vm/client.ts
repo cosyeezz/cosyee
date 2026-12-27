@@ -89,12 +89,12 @@ export function sandboxFetch(link: Link): typeof globalThis.fetch {
 
 type Exit = Awaited<DriverProcess['exited']>;
 
-export function sandboxSpawn(link: Link, vmUse: VmUseTracker) {
+export function sandboxSpawn(link: Link, vmUse: VmUseTracker, background = false) {
   return async (command: string, args: readonly string[], options: Parameters<DriverContext['spawn']>[2] = {})
     : Promise<DriverProcess> => {
     const { signal, ...params } = options;
     const id = randomUUID();
-    const vmLease: VmUseLease = await vmUse.acquire({ kind: 'login', id: 'spawn:' + id }, { start: true, signal });
+    const vmLease: VmUseLease = await vmUse.acquire({ kind: background ? 'background' : 'login', id: 'spawn:' + id }, { start: !background, signal });
     const releaseVmLease = () => { vmLease.release(); };
     const io = channels(link, id, ['stdin', 'stdout', 'stderr']);
     const child = new EventEmitter() as ChildProcess;
@@ -170,5 +170,6 @@ export function withSandboxIO(connectDriver: ConnectDriver, vmUse: VmUseTracker)
     ...await connectDriver(link, host, ref, install, tracker, grant),
     fetch: sandboxFetch(link),
     spawn: sandboxSpawn(link, tracker),
+    backgroundSpawn: sandboxSpawn(link, tracker, true),
   });
 }

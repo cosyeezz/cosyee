@@ -10,7 +10,6 @@ import {
   type AccountTestResult,
   type CliModel,
   type LoginWaitingPayload,
-  type RawQuotaResult,
   type Route,
 } from '@cosyee/shared';
 import { EngineFault, type AccountSite, type Placement } from '../engine/contract.js';
@@ -155,8 +154,6 @@ export interface AccountAdapter {
   setLabel(accountId: string, label: string): Promise<void> | void;
   /** 连通性测试 */
   test(accountId: string, opts?: { signal?: AbortSignal }): Promise<AccountTestResult>;
-  /** 留给 8c 的原始额度入口，不定义颜色和窗口分类（supportsQuota 为 false 的类型不提供） */
-  fetchRawQuota?(accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
   /** 拉取或列出模型 */
   models(accountId: string, opts?: { fresh?: boolean; signal?: AbortSignal }): Promise<CliModel[]>;
   /** 类型特有动作（只接受 capabilities().actions 里声明过的名字） */

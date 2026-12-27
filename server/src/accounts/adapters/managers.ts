@@ -1,9 +1,8 @@
-import { ACCOUNT_KIND_FAMILY, type AccountKind, type CliModel, type CliModelList } from '@cosyee/shared';
+import type { AccountKind, CliModel, CliModelList } from '@cosyee/shared';
 import { DEFAULT_CODEBUDDY_MODEL_MAP } from '../../codebuddy/anthropic.js';
 import { newGatewayKey } from '../../codebuddy/keys.js';
 import { fault } from '../../engine/contract.js';
 import type { KiroService } from '../../kiro/index.js';
-import type { AccountService } from '../account-service.js';
 import type { AgyAccounts } from '../agy.js';
 import type { CodeBuddyAccounts } from '../codebuddy.js';
 import type { CodexAccounts } from '../codex.js';
@@ -24,8 +23,7 @@ interface ManagerSources {
   pi: PiAccounts;
   codebuddy: CodeBuddyAccounts;
   dsh: DshAccounts;
-  accountDb: Pick<AccountDatabase, 'get' | 'snapshot'>;
-  accountSnapshots: Pick<AccountService, 'refresh'>;
+  accountDb: Pick<AccountDatabase, 'snapshot'>;
   cliModels: { get(refresh: boolean, session: null, accountId: string): Promise<CliModelList | null> };
   engineModels(type: string, accountId: string, refresh?: boolean, signal?: AbortSignal): Promise<readonly ({ id: string; name: string } & Omit<CliModel, 'value' | 'displayName'>)[]>;
 }
@@ -58,16 +56,7 @@ export function createManagementSources(sources: ManagerSources): ManagementSour
 
 /** 只连接现有管理器和查询入口，不在适配器里重做登录、额度采集或模型探测。 */
 export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdaptersDeps {
-  const { accounts, kiro, agy, codex, pi, codebuddy, dsh, accountDb, accountSnapshots, cliModels, engineModels } = sources;
-  const quota = (kind: AccountKind): DefaultAdaptersDeps['codex']['fetchRawQuota'] => async (accountId, opts) => {
-    const key = { family: ACCOUNT_KIND_FAMILY[kind], id: accountId };
-    opts.signal?.throwIfAborted();
-    if (opts.refresh) await accountSnapshots.refresh(key);
-    opts.signal?.throwIfAborted();
-    const sample = accountDb.get(key)?.observation?.quota;
-    if (!sample || sample.fetchedAt === null) throw fault('UNSUPPORTED', '这个账号还没有额度数据');
-    return { kind, accountId, sampledAt: sample.fetchedAt, raw: sample.value };
-  };
+  const { accounts, kiro, agy, codex, pi, codebuddy, dsh, cliModels, engineModels } = sources;
   const main = {
     remove: (id: string) => accounts.remove(id),
     setActive: (id: string | null) => accounts.setDefaultAccount(id ?? 'default'),
@@ -94,7 +83,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
   }
   return {
     claude: {
-      ...main, fetchRawQuota: quota('claude'),
+      ...main,
       beginLogin: ctx => accounts.beginClaudeLogin(ctx),
       inspectDir: (dir, place) => accounts.inspectClaudeDir(dir, place),
       isDirProtected: id => accounts.isDirProtected(id),
@@ -112,7 +101,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       updateModelMap: (id, { models }) => accounts.saveModelMap(id, models),
     },
     kiro: {
-      ...main, fetchRawQuota: quota('kiro'),
+      ...main,
       beginLogin: ctx => kiro.beginAccountLogin(ctx),
       inspectDir: (dir, place) => kiro.inspectAccountDir(dir, place),
       isDirProtected: id => accounts.isDirProtected(id),
@@ -123,7 +112,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       serviceStop: () => kiro.stopService(false),
     },
     agy: {
-      ...delegate('agy', () => agy.clearActive()), fetchRawQuota: quota('agy'),
+      ...delegate('agy', () => agy.clearActive()),
       beginLogin: ctx => agy.beginAccountLogin(ctx),
       inspectDir: (dir, place) => agy.inspectAccountDir(dir, place),
       isDirProtected: id => agy.isDirProtected(id),
@@ -132,7 +121,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       setResetProbe: (id, enabled) => { agy.setResetProbe(id, enabled); },
     },
     codex: {
-      ...delegate('codex', () => codex.switchTo('default')), fetchRawQuota: quota('codex'),
+      ...delegate('codex', () => codex.switchTo('default')),
       defaultAccountDir: () => codex.accountFor('default')!.dir!,
       beginLogin: ctx => codex.beginAccountLogin(ctx),
       inspectDir: (dir, place) => codex.inspectAccountDir(dir, place),
@@ -152,7 +141,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
         ? { action: 'save', range: 'auto' } : { action: 'save', range: 'specified', models: input.models }),
     },
     codebuddy: {
-      ...delegate('codebuddy', () => codebuddy.clearActive()), fetchRawQuota: quota('codebuddy'),
+      ...delegate('codebuddy', () => codebuddy.clearActive()),
       beginLogin: ctx => codebuddy.beginAccountLogin(ctx),
       inspectDir: (dir, place) => codebuddy.inspectAccountDir(dir, place),
       isDirProtected: id => codebuddy.isDirProtected(id),
@@ -160,7 +149,7 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
       createMain: (id, payload) => accounts.addCodeBuddyMain(id, payload.label ?? '', newGatewayKey(), DEFAULT_CODEBUDDY_MODEL_MAP),
     },
     dsh: {
-      ...delegate('dsh', () => dsh.clearActive()), fetchRawQuota: quota('dsh'),
+      ...delegate('dsh', () => dsh.clearActive()),
       beginLogin: ctx => dsh.beginAccountLogin(ctx),
       inspectDir: (dir, place) => dsh.inspectAccountDir(dir, place),
       isDirProtected: id => dsh.isDirProtected(id),

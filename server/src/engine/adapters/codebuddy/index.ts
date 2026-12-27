@@ -11,6 +11,7 @@ export function codeBuddySite(a: Account, sandbox: boolean): import('../../contr
   const home = sandbox ? '/home/engine' : a.home;
   const config = sandbox ? home + '/.codebuddy' : path.join(home, '.codebuddy');
   return {
+    ...(sandbox && { isolatedRoot: a.home }),
     home, env: { [!sandbox && process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: home, CODEBUDDY_CONFIG_DIR: config },
     // CLI 与网关共用目录中的 .<文件名>.workbuddy.lock 和原子 rename，绝不单挂凭据文件。
     mounts: sandbox ? [

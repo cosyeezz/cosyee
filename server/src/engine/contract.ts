@@ -234,6 +234,8 @@ export interface SandboxMount {
 
 /** 账号在某个位置上的样子。宿主机上 mounts、loopback 为空 */
 export interface AccountSite {
+  /** 多个子目录分别挂载时，原生记录所在的宿主隔离账号根。 */
+  isolatedRoot?: string;
   /** 登录目录在该位置的绝对路径 */
   home: string;
   env: Record<string, string>;
@@ -293,6 +295,8 @@ export interface EngineAdapter {
   readonly capabilities: readonly CapabilityDecl[];
   /** native：引擎自己的记录；runtime：由运行时写宿主机转录 */
   readonly history: 'native' | 'runtime';
+  /** 只有实现技能回环协议的驱动才能请求端口。 */
+  readonly skillLoopback?: true;
   accounts(): Promise<EngineAccountInfo[]>;
   /** 没传账号时的默认规则，与改造前一致；没有可用账号返回 null */
   defaultAccount(o: { cwd?: string; preferDelegate?: boolean }): Promise<string | null>;

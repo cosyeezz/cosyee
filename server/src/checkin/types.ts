@@ -56,6 +56,7 @@ export interface CheckinOverview {
 /** 上游 CodeBuddy 账号列表的精简只读视图 */
 export interface CheckinAccountSource {
   id: string;
+  place?: 'host' | 'vm';
   dir: string;
   label?: string;
   nickname?: string | null;
@@ -66,6 +67,11 @@ export interface CheckinServiceDeps {
   listAccounts: () => CheckinAccountSource[];
   /** 不能从本机替这个账号联网的原因；没给就不限制。有原因时不查询也不签到 */
   hostBlocked?(id: string): string | undefined;
+  /** 按 ID 复核请求发起时的位置，避免重新枚举全部账号。 */
+  placeOf?(id: string): CheckinAccountSource['place'] | null;
+  vmRunning?(): boolean;
+  vmFetch?(id: string, url: string, init?: RequestInit): Promise<Response>;
+  onVmChange?(cb: () => void): (() => void) | undefined;
   /** 当前可用账号的代次；返回 undefined 时不读写余额。未注入时保持独立模式。 */
   balanceGeneration?(id: string): number | undefined;
   /** 持久化文件路径，默认 ~/.cosyee/checkin.json */

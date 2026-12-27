@@ -8,8 +8,11 @@ paths:
   - server/src/accounts/manageRoutes.ts
   - server/src/accounts/types.ts
   - server/src/accounts/codex.ts
+  - server/src/accounts/pi.ts
+  - server/src/delegate/piLoginHelper.ts
   - server/src/accounts/facade.ts
   - server/src/accounts/dsh.ts
+  - server/src/accounts/dsh-vm-login.ts
   - server/src/accounts/loginFlow.ts
   - server/src/accounts/loginTargets.ts
   - server/src/accounts/loginSandbox.ts
@@ -21,14 +24,15 @@ paths:
 # 账号门面、登录流程与暂存清理
 
 - `server.ts` 通过 `assembleAccountManagement` 建一份门面和一套管理路由。没有拓扑时仍能管理本机账号；`accountNetwork` 拒绝虚拟机登录目标和绑定写入，绑定读取返回不可读，不自动改成本机或直连。正常启动时门面必传同一 `TopologyService` 的 `loginTargets`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding` 和 `clearNetworkBinding`。本机只登记，不核验虚拟机。虚拟机在已有登录占用下核验出口；分配目录后登记，协议完成或终止立即释放，重复确认不保留沙箱。仅登录启动器和登录浏览器读临时映射，普通位置解析与账号列表不读。原账号的会话、网络分组不随尝试变化。
-- 七类账号适配器必填 `vmLogin(method)`，声明命令和参数、目录挂载与环境、回传端口、登录页位置；只写配置的 API 子账号返回 `null`。声明不代表开放：`supportsVm` 仍挡住 Pi、CodeBuddy、DeepSeek。门面只在虚拟机尝试登记 `execution`，仅 `browser: 'vm'` 设置 `openIn`。`loginSandbox.start(type,id,signal,args?)` 按本次登记复用专用 Link，`profile` 也在同一沙箱读取；撤销登记即停止回传，不代表进程已经退出，原占用和 `stopping` 仍等进程收尾。
+- 七类账号适配器必填 `vmLogin(method)`，声明命令和参数、目录挂载与环境、回传端口、登录页位置；只写配置的 API 子账号返回 `null`。是否开放以 `supportsVm` 登记为准。门面只在虚拟机尝试登记 `execution`，仅 `browser: 'vm'` 设置 `openIn`。`loginSandbox.start(type,id,signal,args?)` 按本次登记复用专用 Link，`profile` 和 `fetch` 也在同一沙箱读取，登录请求同时受调用者和登记生命周期约束，缺少客体网络不回落本机；撤销登记即停止回传，不代表进程已经退出，原占用和 `stopping` 仍等进程收尾。
 - Claude、Agy、Kiro 的虚拟机登录使用登录专用沙箱，挂载登记目录。登录页必须在登记后调用 `beginLogin`，身份绑定本次临时出口，不能跨重试复用。未登记拒绝启动。Claude 和 Kiro 不再先建待登录账号。Kiro 虚拟机登录只保留执行中的进程和取消句柄，`KiroAttempt` 用门面流程编号回报等待状态，重登前核对运行位置与目录，失败等进程退出后恢复凭据。
 - 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），写库失败按旧分组补偿；并发变化则拒绝覆盖并报警。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
 
 ## 概要
 
-- Pi 只由门面经适配器调用 `beginAccountLogin`。助手问题由句柄回答，取消时终止助手并等进程退出；自定义接口通过 `extra.models` 传模型，重登失败恢复凭据、模型和能力目录。
-- CodeBuddy 本机导入与网页登录都经门面调用 `beginAccountLogin`。网页进程退出后才交付；重登换入期间保护目标并复核主账号引用，失败恢复凭据与登出标记。重复身份由门面判定，桥接主账号仍归 `api`，需到来源账号重新登录。
+- Pi 只由门面经适配器调用 `beginAccountLogin`。助手问题由句柄回答，取消时终止助手并等进程退出；自定义接口通过 `extra.models` 传模型，重登失败恢复凭据、模型和能力目录。虚拟机路径三种方式都由登录沙箱启动客体 Node，OAuth 从 `/cli` 加载提供方并用虚拟机登录页，不回传端口；密钥仅经标准输入交给助手。自定义接口验证和拉取模型复用该沙箱的 `fetch`。`stageRelogin` 只挂隔离暂存目录，提交前检查普通文件，等 `DriverProcess.exited` 和登录页收尾后交回门面。
+- CodeBuddy 本机导入与网页登录都经门面调用 `beginAccountLogin`。虚拟机账号已开放，侧边栏不要求本机安装 CLI；只允许网页登录，管理器独立拒绝本机导入。`stageRelogin` 让新增和重登都在隔离暂存目录运行 `codebuddy --acp`，分别挂载整个 auth 和 `.codebuddy`，避免 `authenticate` 先登出原身份。授权地址只交虚拟机登录页，无回传端口。网页进程退出后才交付；重登换入期间保护目标并复核主账号引用，失败恢复凭据与登出标记。重复身份由门面判定，桥接主账号仍归 `api`，需到来源账号重新登录。`addCodeBuddyMain` 和 `commitNewKiro` 都拒绝把虚拟机来源绑定到本机桥接主账号。
+- DeepSeek 网页和接口密钥均可选本机或虚拟机。`dsh-vm-login.ts` 经登录沙箱在客体执行 PKCE 回调、换取凭据、身份读取和官方密钥验证，敏感参数只走私有管道。自定义接口只校验沙箱可用性，不向官方发送密钥。管理器等待 `exited` 后使用登记的隔离暂存目录，重登由 `stageRelogin` 分配独立目录，门面负责提交和清理。
 - DeepSeek 只由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
 
 - Codex 三种登录方式均可选本机或虚拟机，虚拟机登录与运行不要求本机安装 CLI。`stageRelogin` 让门面先分配隔离暂存目录，再用同一目录登记目标并传给管理器；重登保留正式账号编号和 `ctx.dir`，不把正式目录挂给登录进程。客体退出以 `DriverProcess.exited` 为准，不能拿客体进程号在本机结束进程。门面在换入或失败后清理暂存。
@@ -45,8 +49,8 @@ paths:
 
 - **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 定义服务端适配器契约（含 `defaultAccountDir()`）、`AccountBusyFault` 与 `resolveSupportedPlaces`（经 `ACCOUNT_KIND_ENGINE` 查 `MAIN_ENGINES` 的 `vm` 声明，未开放时返回本机限制原因；适配器不接收额外名单），无转出、无两份定义。
 - **备注清洗**：`accounts/label.ts` 的 `cleanLabel` 是唯一规则（压成一行、去首尾空白、最多 40 字），各管理器和门面提交都用它，与账号库校验上限一致。
-- **管理器装配**：`adapters/managers.ts` 的 `createManagerAdapterDeps` 连接现有管理器、`cliModels`、`engineModels` 和账号观测。额度按需调用 `AccountService.refresh` 后读取已有观测及采样时间，不自行采集。清空显式默认走管理器串行写入及通知，Codex 切回本机默认。Kiro 必传 `accounts.accountDb`、`accounts.loginCommitted(id, relogin)`。新增后重置提供方；重登由账号代次变化作废令牌和提供方，提交回调重置两个引擎并刷新投影、登录缓存和账号通知。混合位置下的旧服务级 `isolated` 判断仍待 7b 按账号位置替换。
-- **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调及有额度类型的 `fetchRawQuota`），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。
+- **管理器装配**：`adapters/managers.ts` 的 `createManagerAdapterDeps` 连接现有管理器、`cliModels` 和 `engineModels`。`supportsQuota` 只声明展示能力，单项刷新仍走 `/api/accounts/refresh`，管理门面不提供原始额度查询。清空显式默认走管理器串行写入及通知，Codex 切回本机默认。Kiro 必传 `accounts.accountDb`、`accounts.loginCommitted(id, relogin)`。新增后重置提供方；重登由账号代次变化作废令牌和提供方，提交回调重置两个引擎并刷新投影、登录缓存和账号通知。混合位置下的旧服务级 `isolated` 判断仍待 7b 按账号位置替换。
+- **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。
 - **管理 HTTP**：`server/src/accounts/manageRoutes.ts` 的 `createManageRoutes({ facade, beginAccountMutation })` 每个门面只创建一次，传入请求、响应、URL 和认证类型。仅允许无代理令牌的界面会话；登录发起者以请求头的 SHA-256 摘要识别，其他窗口只能看摘要、取消。`loginPush` 生成的 `accounts.login` 不发给代理。`GET /api/manage/logins/:flowId/open` 与通用浏览器打开登录页都要复核发起者。写入共用 `accountMutation.ts` 增量回执，登录和换位置不因请求断开而取消。关停先等待门面释放活动流程，再关管理器和库；六族启动清理跳过门面活跃暂存目录。流程丢弃和启动清理都通过 `isDirProtected` 核对外部占用（Claude、API、Kiro 还查历史绑定），读取抛错记日志并保留目录；登录流程本身不计作外部占用。
 - `accountUsage.ts` 取快照、运行池和操作租约最大值；可见行缺计数或读取失败时拒绝变更。更新并发上限先提交，再改委派名额并通知。
 - **共用校验与来源**：`server/src/accounts/manageMutations.ts` 负责展示组、显示、并发上限校验。门面必传 `updateLimit`（更新委派名额）和 `management`（由 `adapters/managers.ts` 的 `createManagementSources` 连接去重、导入状态、模型映射和预览）。

@@ -1,8 +1,8 @@
 // 定位 Codex CLI 可执行文件：COSYEE_CODEX > PATH > 默认安装目录。
 // Windows 的 npm 安装只放一个 codex.cmd / codex.ps1 / 无扩展名 sh 垫片（实际是 node 跑 codex.js 再拉起原生 exe），
 // 直接 spawn 垫片既慢又杀不干净进程树，所以这里解析到真正的 codex.exe；解析不到才退回垫片本身。
-import { assertProxyReady, waitProxyReady } from '../proxy/runtime.js';
-import { execFile, spawnSync } from 'node:child_process';
+import { waitProxyReady } from '../proxy/runtime.js';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,10 +10,7 @@ import { promisify } from 'node:util';
 import { cachedBinLookup, isFile, spawnSpec } from '../cli/process.js';
 import { parseCodexVersion } from '../engine/adapters/codex/protocol.js';
 
-/** 未登录 Codex 时给用户 / 模型看的提示 */
-export const CODEX_NOT_LOGGED_IN = 'Codex 尚未登录：请先在设置里登录 Codex 账号，再重试。';
-
-export type CodexInstallKind = 'npm' | 'standalone' | 'custom';
+type CodexInstallKind = 'npm' | 'standalone' | 'custom';
 
 export interface CodexInfo {
   /** 实际 spawn 的路径（npm 垫片已解析到原生 exe；解析不到则是垫片本身） */
@@ -23,7 +20,7 @@ export interface CodexInfo {
   installKind: CodexInstallKind;
 }
 
-export interface ResolveOptions {
+interface ResolveOptions {
   /** 测试用：覆盖平台 / 架构 / home 目录 */
   platform?: NodeJS.Platform;
   arch?: string;
@@ -176,26 +173,7 @@ export function resolveCodexInfo(env: NodeJS.ProcessEnv = process.env, o: Resolv
   });
 }
 
-/** 运行 `codex --version` 取版本号；失败 / 超时返回 null（同步，调用方自行缓存） */
-export function probeCodexVersion(execPath: string, env: NodeJS.ProcessEnv, timeoutMs = 8000): string | null {
-  try {
-    const spec = spawnSpec(execPath, ['--version']);
-    assertProxyReady();
-    const r = spawnSync(spec.command, spec.args, {
-      env,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      windowsHide: true,
-      windowsVerbatimArguments: spec.verbatim,
-    });
-    if (r.error || r.status !== 0) return null;
-    return parseCodexVersion(String(r.stdout ?? ''));
-  } catch {
-    return null;
-  }
-}
-
-/** 同上，但不阻塞事件循环 */
+/** 异步运行 `codex --version` 取版本号；失败 / 超时返回 null */
 export async function readCodexVersion(execPath: string, env: NodeJS.ProcessEnv, timeoutMs = 8000): Promise<string | null> {
   try {
     await waitProxyReady();

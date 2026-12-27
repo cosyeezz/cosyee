@@ -1570,6 +1570,7 @@ export class Accounts {
   codebuddyMainAccounts(): Array<{ id: string; dir: string }> {
     const out: Array<{ id: string; dir: string; position: number }> = [];
     for (const source of this.deps.store.state.codebuddyAccounts.list) {
+      if (this.db.placeOf({ family: 'codebuddy', id: source.id }) === 'vm') continue;
       for (const { id } of this.db.byCodeBuddyReference(source.id)) {
         const a = this.record(id);
         if (a?.dir && a.api?.codebuddyAccountId === source.id && joinApiConfig(readApiConfig(a.dir), a.api)) {
@@ -1611,7 +1612,7 @@ export class Accounts {
     const key = { family: 'codebuddy' as const, id };
     try { assertAccountAvailable(this.db, key); } catch { return; }
     const source = this.db.get(key);
-    return source && source.removedAt === null && !source.disabled && !source.hiddenIdentity ? source : undefined;
+    return source && source.place !== 'vm' && source.removedAt === null && !source.disabled && !source.hiddenIdentity ? source : undefined;
   }
 
   /** 启动前只同步已登记的 CodeBuddy 主账号，来源失效时不写入。 */

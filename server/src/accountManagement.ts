@@ -11,7 +11,7 @@ import type { TopologyService } from './egress/topology.js';
 
 type Sources = Parameters<typeof createManagerAdapterDeps>[0] & {
   accountDb: AccountFacadeBaseDeps['db'];
-  accountSnapshots: Pick<AccountService, 'refresh' | 'revision' | 'result' | 'accountUsage' | 'purge'>;
+  accountSnapshots: Pick<AccountService, 'revision' | 'result' | 'accountUsage' | 'purge'>;
 };
 
 export function assembleAccountManagement(o: Pick<AccountFacadeBaseDeps, 'routeResolver' | 'vmLifecycle' | 'onDelegateDefaultChanged'> & {

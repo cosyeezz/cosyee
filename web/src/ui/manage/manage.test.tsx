@@ -181,7 +181,7 @@ describe('虚拟机命令行', () => {
     await flush(8);
     await clickButton('查看虚拟机');
     expect(bodyText()).toContain('虚拟机命令行');
-    expect(bodyText()).toContain('仅可在本机使用');
+    expect(queryAll('.cz-mg-page .cz-am-install')).toHaveLength(MAIN_ENGINE_IDS.length);
   });
 });
 
