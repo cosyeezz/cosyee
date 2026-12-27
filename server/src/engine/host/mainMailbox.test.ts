@@ -1450,6 +1450,29 @@ it.each(['next', 'later'] as const)('轮内原生压缩时 WS %s 消息不加宿
   expect(f.received()).toEqual(['HOLD', text]);
 });
 
+it.each(['同账号', '目录缺失', '取消'])('查目录时强制换号：%s不提前排空，结束后放行原件', async mode => {
+  const { h, f, start, box, accept } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }] });
+  await start();
+  h.manager['cwdOf'].delete(SID);
+  h.sessionStore.setConfig(SID, CONFIG);
+  let release!: (cwd: string | null) => void;
+  const lookup = new Promise<string | null>(resolve => { release = resolve; });
+  const find = vi.spyOn(h.manager.coordinator.retry['p'].sessions, 'findCwd').mockReturnValueOnce(lookup);
+  const switching = h.manager.switchSessionAccount(SID, 'a');
+  await until(() => find.mock.calls.length);
+  if (mode === '同账号') expect(h.manager.switchSessionAccount(SID, 'a', { force: true })).toBe(switching);
+  else h.manager.forceSessionSwitch(SID);
+  const drained = h.manager.coordinator.isDraining(SID);
+  await accept('继续');
+  if (mode === '取消') h.manager.cancelSessionSwitch(SID);
+  release(mode === '目录缺失' ? null : h.cwd);
+  expect((await switching).ok).toBe(mode === '同账号');
+  expect(box.holdReasons(SID)).toEqual([]);
+  expect(drained).toBe(false);
+  await untilTurn(h, 'idle', key, '换号结束未唤醒原件');
+  expect(f.received()).toEqual(['继续']);
+});
+
 it('同账号提交即放行 validating 期间受理的消息，无需再发一条，按序各送一次', async () => {
   const { h, f, start, box, accept } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }] });
   await start();

@@ -88,6 +88,7 @@ export class SwitchAccount {
       to: string;
       since: number;
       stage: 'validating' | 'waiting' | 'switching';
+      draining: boolean;
       cancelled: boolean;
       forced: boolean;
       committed: boolean;
@@ -158,8 +159,7 @@ export class SwitchAccount {
     if (existing) {
       if (existing.to === target) {
         if (opts.force) {
-          existing.forced = true;
-          void this.p.coordinator.drainSession(id, { force: true, reason: 'account' });
+          this.forceSessionSwitch(id);
         }
         return existing.promise;
       }
@@ -175,6 +175,7 @@ export class SwitchAccount {
       to: target,
       since: this.p.now(),
       stage: 'validating' as 'validating' | 'waiting' | 'switching',
+      draining: false,
       cancelled: false,
       forced: opts.force === true,
       committed: false,
@@ -230,6 +231,11 @@ export class SwitchAccount {
       };
 
       let drainStarted = false;
+      const releaseDrain = (release: boolean) => {
+        if (!entry.draining) return;
+        entry.draining = false;
+        this.p.coordinator.cancelSessionDrain(id, { release });
+      };
       let bindWritten = false;
       let runtimeMoved = false;
       /** 换号前的会话记录，失败时按它还原模型和强度 */
@@ -323,11 +329,10 @@ export class SwitchAccount {
 
         const journal = this.p.dual.local.store;
         if (journal.get(id)) journal.intent(id, 'switch', 'drain', { from, target, model: opts.model, effort: opts.effort, quota });
-        drainStarted = true;
+        drainStarted = entry.draining = true;
         const outcome = await this.p.coordinator.drainSession(id, { reason: 'account', force: opts.force || entry.forced });
 
         if (outcome === 'cancelled' || entry.cancelled || this.p.shuttingDown) {
-          this.p.coordinator.cancelSessionDrain(id, { release: false });
           return { ok: false, error: '已取消切换', code: 409 };
         }
 
@@ -337,7 +342,6 @@ export class SwitchAccount {
           : native || quota ? validate() : this.p.accounts!.validateTarget?.(target);
         if (recheck && !recheck.ok) {
           const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;
-          this.p.coordinator.cancelSessionDrain(id, { release: !quota && !rebindOnly });
           drainStarted = false;
           return { ok: false, error: recheck.error, code };
         }
@@ -417,7 +421,7 @@ export class SwitchAccount {
           });
         } catch { /* ignore */ }
 
-        this.p.coordinator.cancelSessionDrain(id, { release: false });
+        releaseDrain(false);
         drainStarted = false;
 
         // 换号成功：结束加载期，按最终值写一次宿主配置、广播一次
@@ -458,6 +462,7 @@ export class SwitchAccount {
             restored = true;
           } catch {
             // 回滚也可能发生在排空已取消之后，重新持有直到核对绑定。
+            entry.draining = false;
             this.p.coordinator.retainSwitch(id);
             failure = '账号切换未能安全还原，已暂停会话，请核对绑定';
             return { ok: false, error: failure, code: 409 };
@@ -489,6 +494,7 @@ export class SwitchAccount {
             }
           } catch {
             restored = false;
+            entry.draining = false;
             this.p.coordinator.retainSwitch(id);
             failure = '账号切换未能安全还原，已暂停会话，请核对绑定';
             return { ok: false, error: failure, code: 409 };
@@ -496,9 +502,7 @@ export class SwitchAccount {
         }
         // 退回已完成：结束加载期，之后的交接兜底按正常路径同步配置
         this.loading.delete(id);
-        if (drainStarted) {
-          this.p.coordinator.cancelSessionDrain(id, { release: !quota && !rebindOnly });
-        }
+        releaseDrain(!quota && !rebindOnly);
         if (!quota && canHandoff && native && storageFor(native.engine)?.kind === 'session' && previous && drainStarted && entry.stage === 'switching') {
           try {
             checkUse();
@@ -520,6 +524,7 @@ export class SwitchAccount {
         }
         return { ok: false, error: failure, code: 409 };
       } finally {
+        releaseDrain(!quota && !rebindOnly);
         // 失败退回：暂存的目标值丢弃，不写不广播
         this.loading.delete(id);
         sourceUse?.release();
@@ -559,7 +564,10 @@ export class SwitchAccount {
     const entry = this.active.get(id);
     if (!entry || entry.cancelled || entry.stage === 'switching') return false;
     entry.cancelled = true;
-    this.p.coordinator.cancelSessionDrain(id, { release: true });
+    if (entry.draining) {
+      entry.draining = false;
+      this.p.coordinator.cancelSessionDrain(id, { release: true });
+    }
     return true;
   }
 
@@ -569,7 +577,7 @@ export class SwitchAccount {
     const entry = this.active.get(id);
     if (entry && !entry.cancelled) {
       entry.forced = true;
-      void this.p.coordinator.drainSession(id, { force: true, reason: 'account' });
+      if (entry.draining) void this.p.coordinator.drainSession(id, { force: true, reason: 'account' });
       return true;
     }
     if (this.p.coordinator.switching(id)) {
