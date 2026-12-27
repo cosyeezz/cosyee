@@ -1086,7 +1086,8 @@ export class Manager {
             return !!box?.hasBlockedDelivery(id) && (!!this.stops?.get(id)?.undelivered ||
               (!this.runners.get(id)?.alive && box.entries(id).some(item => item.state === 'unknown')));
           },
-          quota: this.isQuotaCompactActive(id), paused: this.quotaRetryPaused.has(id), compact: this.compactFlows.has(id) || this.compression.snapshot(id)?.phase === 'compact' };
+          quota: this.isQuotaCompactActive(id), paused: this.quotaRetryPaused.has(id), compact: this.compactFlows.has(id),
+          nativeCompact: this.compression.snapshot(id)?.phase === 'compact' };
       },
     });
     if (this.dots) this.dots.engineStatus = id => this.runners.get(id)?.reportedStatus;

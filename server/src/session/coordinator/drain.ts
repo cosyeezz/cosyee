@@ -44,7 +44,7 @@ export interface DrainPorts {
   mailbox(): Pick<SessionMailbox, 'holdReasons' | 'setFlowHolds' | 'pendingSessions' | 'hasPending' | 'directoryPending'> | undefined;
   dots(): Pick<DotState, 'markInflight' | 'clearInflight' | 'getInflight'>;
   flow(id: string): { switching: boolean; handoff: boolean; quota: boolean; paused: boolean; compact: boolean;
-    purge?: boolean; exclusive?: string; replacing?: Promise<void>; internalSwitch?: boolean; unknown?(): boolean };
+    purge?: boolean; exclusive?: string; replacing?: Promise<void>; internalSwitch?: boolean; nativeCompact?: boolean; unknown?(): boolean };
   abort(id: string): void;
   wake(id?: string): void;
   drop(id: string): void;
@@ -96,7 +96,7 @@ export class Drains {
     if (f.replacing && !f.switching) held.push('replace');
     const local = this.gates.get(id)?.local;
     if (this.draining || this.holdingForRestart || (local && !(local === 'account' && f.switching))) held.push('drain');
-    if (f.compact && !f.quota) held.push('compact');
+    if (!f.quota && (f.compact || f.nativeCompact)) held.push(f.compact ? 'compact' : 'native-compact');
     const status = this.ports.runners.get(id)?.status;
     if (status === 'running' || status === 'starting') held.push('turn');
     if (pending && f.unknown?.()) held.push('unknown');

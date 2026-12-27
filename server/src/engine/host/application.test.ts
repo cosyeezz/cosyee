@@ -486,7 +486,24 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
-it.each(['turn', 'compact', 'handoff', 'switch-account', 'drain', 'replace', '回退', '分支', 'unknown', 'quota-compact', 'purge'])(
+it('轮内原生压缩不独占换号：按整轮等排空，仍阻止重复压缩和交接抢跑', async () => {
+  const { manager, dual } = fixture(true, true);
+  manager['runners'].set(id, { alive: true, status: 'running' } as never);
+  try {
+    manager['compression'].apply(id, { phase: 'compact', origin: 'native', startedAt: 1 });
+    expect(manager.coordinator.admit(id, 'switch-account')).toEqual({ action: 'wait' });
+    expect(manager.coordinator.admit(id, 'switch-account', { run: true })).toEqual({ action: 'reject', error: '会话正在执行中，无法直接执行' });
+    expect(manager.coordinator.admit(id, 'compact')).toEqual({ action: 'reject', error: '已有压缩进行中' });
+    expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'wait' });
+    expect(manager.coordinator.state(id)).toBe('running');
+  } finally {
+    manager['runners'].delete(id);
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it.each(['turn', 'compact', 'native-compact', 'handoff', 'switch-account', 'drain', 'replace', '回退', '分支', 'unknown', 'quota-compact', 'purge'])(
   'WS config 在 %s 占用时当场更新存储和进程，只有借号压缩和永久删除拒绝', async held => {
     const { manager, sessionStore, stops, dual } = fixture(true, true);
     const setConfig = vi.fn();
@@ -496,6 +513,7 @@ it.each(['turn', 'compact', 'handoff', 'switch-account', 'drain', 'replace', '�
     try {
       switch (held) {
         case 'compact': manager['compactFlows'].add(id); break;
+        case 'native-compact': manager['compression'].apply(id, { phase: 'compact', origin: 'native', startedAt: 1 }); break;
         case 'handoff': manager['activeHandoffs'].set(id, {} as never); break;
         case 'switch-account': manager['activeAccountSwitches'].set(id, { stage: 'validating' } as never); break;
         case 'drain': manager.coordinator.retainSwitch(id); break;

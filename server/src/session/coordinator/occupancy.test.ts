@@ -50,6 +50,7 @@ const fork = '会话正在分支';
 const unknown = '有投递或绑定尚未确认';
 const cases = [
   ['turn', 'allow', 'allow', busy, 'allow', 'wait', 'wait', 'allow', pending],
+  ['native-compact', 'allow', 'allow', 'allow', '已有压缩进行中', 'wait', 'allow', 'allow', pending],
   ['compact', 'wait', 'allow', busy, '已有压缩进行中', 'wait', '请先处理当前压缩请求，再切换账号', 'allow', pending],
   ['quota-compact', 'wait', 'allow', busy, '正在额度压缩，暂时无法手动压缩', 'wait', quota, quota, pending],
   ['handoff', 'wait', 'allow', busy, '会话正在交接，暂时无法压缩', 'join', '会话正在交接', 'allow', pending],
@@ -71,7 +72,7 @@ for (const [held, ...row] of cases) {
 }
 
 it.each([
-  ['turn', 'allow'], ['compact', '已有压缩进行中'], ['quota-compact', quota], ['handoff', '会话正在交接'],
+  ['turn', 'allow'], ['compact', '已有压缩进行中'], ['native-compact', '已有压缩进行中'], ['quota-compact', quota], ['handoff', '会话正在交接'],
   ['switch-account', '会话正在切换账号'], ['drain', '会话正在等待重启'], ['replace', 'wait'],
   ['purge', purge], [{ exclusive: '分支' }, fork], ['unknown', unknown],
 ] as const)('独占操作保留原准入：%j → %s', (held, expected) => {

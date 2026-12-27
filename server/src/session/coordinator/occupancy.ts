@@ -1,4 +1,4 @@
-type Occupant = 'turn' | 'compact' | 'quota-compact' | 'handoff' | 'switch-account' | 'drain' | 'replace' | 'purge' | 'exclusive' | 'unknown';
+type Occupant = 'turn' | 'compact' | 'native-compact' | 'quota-compact' | 'handoff' | 'switch-account' | 'drain' | 'replace' | 'purge' | 'exclusive' | 'unknown';
 export type Held = Exclude<Occupant, 'exclusive'> | { exclusive: string };
 export type Request = 'send' | 'stop' | 'retry' | 'compact' | 'handoff' | 'switch-account' | 'configure' | 'delete';
 type Decision = { action: 'allow' | 'wait' | 'join' } | { action: 'reject'; error: string };
@@ -28,6 +28,9 @@ const rules = {
   // retry.compact 另受 executeQuotaCompact 的空闲限制；run 另受 checkAccountSwitch 限制。
   turn: { send: allow, stop: allow, retry: busy, compact: manual(allow), handoff: wait,
     'switch-account': (opts: Options) => opts.run ? reject('会话正在执行中，无法直接执行') : wait, configure: allow, delete: pending },
+  // 引擎轮内自压缩只有进度，不占宿主压缩流程；换号和重试按所在整轮判断。
+  'native-compact': { send: allow, stop: allow, retry: allow, compact: manual(compacting), handoff: wait,
+    'switch-account': allow, configure: onlyExclusive(compacting), delete: pending },
   // sendInternal 比 Compaction.start 的合并严格；换号沿用 switchConflict。
   compact: { send: wait, stop: allow, retry: busy, compact: manual(compacting), handoff: wait,
     'switch-account': reject('请先处理当前压缩请求，再切换账号'), configure: onlyExclusive(compacting), delete: pending },
