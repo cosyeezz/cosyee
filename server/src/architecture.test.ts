@@ -314,15 +314,52 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     `)).toEqual(['sql:sessions', 'sql:sessions', 'sql:sessions']);
   });
 
-  it('R5: 收尾补丁按字段判定，混入账号或无法解析仍报', () => {
-    const patch = (value: string) => scanWrites(`
-      const save = \`INSERT INTO sessions (id,data,version) SELECT id,json_patch(data,?),version FROM sessions WHERE \${sameBinding} ON CONFLICT(id) DO UPDATE SET data=excluded.data\`.replace(/\\s+/g, ' ');
+  it('R5: 委派索引和元数据只放行完整字面量，不推断改写、别名或插值', () => {
+    for (const sql of ['INSERT OR REPLACE INTO sessions VALUES(?,?)', 'UPDATE sessions SET version=? WHERE id=?']) {
+      expect(scanWrites(`this.sql('${sql}').run();`)).toEqual([]);
+      for (const code of [
+        `this.sql('${sql}'.replace(/.*/, next));`,
+        `this.sql('${sql}' + suffix);`,
+        `this.sql('${sql}' + '');`,
+        `const q = '${sql}'; const a = q; this.sql(a.replace(pattern, next));`,
+        `let q = '${sql}'; q = q.replace(pattern, next); this.sql(q);`,
+      ]) expect(scanWrites(code), code).toEqual(['sql:sessions']);
+    }
+    expect(scanWrites('this.sql(`UPDATE sessions SET version=? WHERE ${sameBinding}`)')).toEqual(['sql:sessions']);
+  });
+
+  it('R5: 收尾补丁始终命中，不根据 stringify 或 run 调用形状放行', () => {
+    const sql = 'INSERT INTO sessions (id,data,version) SELECT id,json_patch(data,?),version FROM sessions WHERE ${sameBinding} ON CONFLICT(id) DO UPDATE SET data=excluded.data';
+    const patch = (value: string, run = 'db.sql(save).run(data)', replace = "/\\s+/g, ' '") => scanWrites(`
+      const save = \`${sql}\`.replace(${replace});
       const data = JSON.stringify(${value});
-      db.sql(save).run(data);
+      ${run};
     `);
-    expect(patch('{ requests: [], lastActiveAt: 1, lastContext: null }')).toEqual([]);
+    const fields = '{ requests: [], lastActiveAt: 1, lastContext: null }';
+    expect(patch(fields)).toEqual(['sql:sessions']);
     expect(patch('{ requests: [], account: next }')).toEqual(['sql:sessions']);
     expect(patch('unknown')).toEqual(['sql:sessions']);
+    expect(patch(`${fields}, (k,v) => k ? v : {account:next}`)).toEqual(['sql:sessions']);
+    expect(patch(fields, `function exec(q:string) { return {run(p:string) { db.sql(q).run(JSON.stringify({account:next})) }} }
+      exec(save).run(data)`)).toEqual(['sql:sessions']);
+    expect(patch(fields, undefined, `'json_patch(data,?)', "json_set(data,'$.account',?)"`)).toEqual(['sql:sessions']);
+    expect(patch(fields, `db.sql(save).run(data); const obj={save}; db.sql(obj.save).run(JSON.stringify({account:next}))`)).toEqual(['sql:sessions']);
+  });
+
+  it('R5: 引号、方括号、两段字面量和冲突更新不隐藏 SQL 写入', () => {
+    for (const query of ['UPDATE "sessions" SET data=?', 'DELETE FROM [sessions]', 'UPDATE\nsessions\nSET data=?']) {
+      expect(scanWrites(JSON.stringify(query))).toEqual(['sql:sessions']);
+    }
+    for (const query of [
+      'UPDATE "accounts" SET place=?', 'UPDATE accounts SET "place"=?', 'UPDATE [accounts] SET [place]=?',
+      'INSERT INTO `accounts` (`id`, `place`) VALUES(?,?)',
+      'INSERT INTO accounts(id) VALUES(?) ON CONFLICT(id) DO UPDATE SET place=?',
+      'INSERT INTO [accounts](id) VALUES(?) ON CONFLICT(id) DO UPDATE SET label=?, [place]=?',
+    ]) expect(scanWrites(JSON.stringify(query)), query).toEqual(['sql:accounts.place']);
+    expect(scanWrites('"UPDATE accounts SET label=? WHERE place=?"')).toEqual([]);
+    expect(scanWrites('"UPDATE " + "sessions SET data=?"')).toEqual(['sql:sessions']);
+    expect(scanWrites('"UPDATE sessions SET " + "data=?"')).toEqual(['sql:sessions']);
+    expect(scanWrites('"UPDATE accounts SET " + "place=?"')).toEqual(['sql:accounts.place']);
   });
 
   it('R5: 账号记录与库表位置写入，非位置列不报', () => {
@@ -336,7 +373,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     `)).toEqual(['AccountRecord.place', 'sql:accounts.place', 'sql:accounts.place']);
   });
 
-  it('R5: 新状态反序列化与落盘副本不是活绑定，原对象和共享字典仍报', () => {
+  it('R5: 反序列化和落盘副本也登记写入，不能靠函数名判定是否共享', () => {
     expect(scanWrites(`
       interface PersistedState { sessionConfigs: Record<string,string>; forks: Record<string,string>; unknownSessionConfigs?: Record<string,string> }
       declare const live: PersistedState;
@@ -355,7 +392,47 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         delete live.unknownSessionConfigs;
         const json = JSON.stringify(stateForDisk(copy));
       }
-    `)).toEqual(['sessionConfigs', 'forks', 'unknownSessionConfigs']);
+    `)).toEqual(['sessionConfigs', 'sessionConfigs', 'sessionConfigs', 'unknownSessionConfigs', 'forks', 'unknownSessionConfigs']);
+  });
+
+  it('R5: 功能开关不算位置，账号别名和同名局部变量写 place 仍报', () => {
+    expect(scanWrites(`
+      interface PersistedState { features: { enabled: boolean } }
+      interface AccountRecord { place: string }
+      declare const s: PersistedState, row: AccountRecord;
+      s.features = {enabled:true};
+      const features = s.features;
+      features.enabled = false;
+      function move() {
+        let features = row;
+        features = row;
+        features.place = 'vm';
+      }
+    `)).toEqual(['AccountRecord.place']);
+  });
+
+  it('R5: 新状态发布、接入活字典和浅复制后修改或删除嵌套记录仍报', () => {
+    const state = `
+      interface PersistedState { sessionConfigs: Record<string,{model:string}> }
+      let live: PersistedState;
+      function emptyState(): PersistedState { return {sessionConfigs:{}}; }
+    `;
+    const sanitize = (code: string) => scanWrites(`${state} function sanitize() {
+      const s = emptyState();
+      ${code};
+      return s;
+    }`);
+    expect(sanitize('live=s;\ns.sessionConfigs.x={model:"x"}')).toEqual(['sessionConfigs']);
+    expect(sanitize('s.sessionConfigs=live.sessionConfigs;\ndelete s.sessionConfigs.x')).toEqual(['sessionConfigs', 'sessionConfigs']);
+    const flush = (code: string) => scanWrites(`${state} function flush() {
+      const s = {...live, sessionConfigs:{...live.sessionConfigs}} as PersistedState;
+      ${code};
+      const json = JSON.stringify(stateForDisk(s));
+    }`);
+    expect(flush('s.sessionConfigs.x.model="x"')).toEqual(['sessionConfigs']);
+    expect(flush('delete s.sessionConfigs.x.model')).toEqual(['sessionConfigs']);
+    // 发布副本整体替换字典，随后又写入该字典，两处都要登记。
+    expect(flush('live=s;\ns.sessionConfigs.x={model:"x"}')).toEqual(['sessionConfigs', 'sessionConfigs']);
   });
 
   it('R5: 真写会话状态不能被当成初始化', () => {

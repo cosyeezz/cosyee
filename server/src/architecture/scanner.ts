@@ -752,70 +752,53 @@ function hasFileWriteCall(sf: ts.SourceFile): boolean {
   return found;
 }
 
-/** 仅当收尾 SQL 的所有引用都能核实为非绑定补丁时才忽略；未知参数仍按整行写入处理。 */
-function isTurnMetadataPatch(node: ts.Node, checker: ts.TypeChecker): boolean {
-  const decl = node.parent;
-  if (!ts.isPropertyAccessExpression(decl) || decl.name.text !== 'replace' || !ts.isCallExpression(decl.parent)) return false;
-  const sql = decl.parent.parent;
-  if (!ts.isVariableDeclaration(sql) || !ts.isIdentifier(sql.name)) return false;
-  const symbol = checker.getSymbolAtLocation(sql.name);
-  if (!symbol || !(ts.isVariableDeclarationList(sql.parent) && sql.parent.flags & ts.NodeFlags.Const)) return false;
-  const safeKeys = new Set(['requests', 'lastActiveAt', 'lastContext']);
-  let uses = 0;
-  let safe = true;
-  const visit = (n: ts.Node) => {
-    if (!safe) return;
-    if (ts.isIdentifier(n) && n !== sql.name && n.text === symbol.name && checker.getSymbolAtLocation(n) === symbol) {
-      uses++;
-      const call = n.parent;
-      const method = call.parent;
-      const run = method.parent;
-      const arg = ts.isCallExpression(call) && ts.isPropertyAccessExpression(method) && method.name.text === 'run' && ts.isCallExpression(run) && run.arguments[0];
-      const patch = arg && ts.isIdentifier(arg) && checker.getSymbolAtLocation(arg)?.valueDeclaration;
-      const init = patch && ts.isVariableDeclaration(patch) && ts.isVariableDeclarationList(patch.parent)
-        && (patch.parent.flags & ts.NodeFlags.Const) !== 0 && patch.initializer;
-      const obj = init && ts.isCallExpression(init) && init.expression.getText() === 'JSON.stringify' && init.arguments[0];
-      safe = !!obj && ts.isObjectLiteralExpression(obj) && obj.properties.every(p =>
-        ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && safeKeys.has(p.name.text));
-    }
-    ts.forEachChild(n, visit);
-  };
-  visit(node.getSourceFile());
-  return uses > 0 && safe;
+// 只放行直接写出的完整语句；变量、插值、拼接和字符串方法均不推断最终 SQL。
+function isNonBindingLiteral(node: ts.Node, text: string): boolean {
+  if (!ts.isStringLiteralLike(node)) return false;
+  const p = node.parent;
+  if (!p || !(ts.isExpressionStatement(p) || (ts.isCallExpression(p) && p.arguments[0] === node
+    && ts.isPropertyAccessExpression(p.expression) && p.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+    && p.expression.name.text === 'sql'))) return false;
+  const sql = text.trim().replace(/\s+/g, ' ');
+  // 委派库的双列 sessions(owner, stamp) 与引擎库的三列表同名。
+  if (/^INSERT OR REPLACE INTO sessions ?(?:\(owner, ?stamp\) )?VALUES ?\(\?, ?\?\);?$/i.test(sql)) return true;
+  const set = /^UPDATE sessions SET (.+) WHERE id ?= ?\?;?$/i.exec(sql)?.[1];
+  return set === 'version=?' || set === "data=json_set(data,'$.lastActiveAt',json(?))"
+    || set === "version=?, data=json_set(data,'$.lastActiveAt',json(?))";
 }
 
-function writesSessionBinding(text: string, node: ts.Node, checker?: ts.TypeChecker): boolean {
-  if (!SQL_SESSIONS_WRITE_RE.test(text)) return false;
-  const sql = text.trim().replace(/\s+/g, ' ');
-  // 委派库的双列表与引擎库的三列表同名，不按文件路径放行。
-  if (/^INSERT OR REPLACE INTO sessions ?(?:\(owner, ?stamp\) )?VALUES ?\(\?, ?\?\);?$/i.test(sql)) return false;
-  if (/^UPDATE sessions SET (?:version ?= ?\?(?:, )?)?(?:data ?= ?json_set\(data, ?'\$\.lastActiveAt', ?json\(\?\)\))? WHERE [^;]+;?$/i.test(sql)) return false;
-  if (checker && /^INSERT INTO sessions ?\(id,data,version\) SELECT id,json_patch\(data,\?\),version FROM sessions WHERE \$\{\.\.\.\} ON CONFLICT\(id\) DO UPDATE SET data=excluded\.data$/i.test(sql)) {
-    return !isTurnMetadataPatch(node, checker);
-  }
-  return true;
+function writesAccountPlace(sql: string): boolean {
+  if (!/\baccounts\b/i.test(sql)) return false;
+  if (/\b(?:INSERT(?: OR \w+)?|REPLACE) INTO accounts\s*\([^)]*\bplace\b/i.test(sql)) return true;
+  // 将账号表的冲突更新与普通 UPDATE 按同一 SET 规则处理，不把 WHERE 条件算成写入。
+  const updates = sql.replace(/\b(?:INSERT(?: OR \w+)?|REPLACE) INTO accounts\b[^;]*?\bON CONFLICT\b[^;]*?\bDO UPDATE SET /gi, 'UPDATE accounts SET ');
+  return /\bUPDATE accounts SET (?:(?!\bWHERE\b)[^;])*?\bplace\s*=/i.test(updates);
 }
 
 function checkR5StaticStringNode(
   n: ts.Node,
   fileHasWriteCall: boolean,
   recordFact: (fact: R5FactId, node: ts.Node, snippet: string, field?: string, fieldAllowed?: ReadonlySet<string>) => void,
-  checker?: ts.TypeChecker,
 ): boolean {
-  const text = extractStaticTemplateOrString(n);
+  const pair = ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.PlusToken
+    && ts.isStringLiteralLike(n.left) && ts.isStringLiteralLike(n.right);
+  const text = pair ? n.left.text + n.right.text : extractStaticTemplateOrString(n);
   if (text === null) return false;
-  if (/\baccounts\b/i.test(text) && /\b(?:UPDATE accounts SET (?:(?!\bWHERE\b)[^;])*?\bplace\s*=|(?:INSERT(?: OR \w+)?|REPLACE) INTO accounts\s*\([^)]*\bplace\b)/i.test(text.replace(/\s+/g, ' '))) {
+  // 仅为匹配写入统一简单标识符的引号，不用归一化后的文本判定放行。
+  const sql = text.replace(/"(\w+)"|`(\w+)`|\[(\w+)\]|'(\w+)'/g, '$1$2$3$4').replace(/\s+/g, ' ');
+  if (writesAccountPlace(sql)) {
     recordFact('account-placement', n, text.trim(), 'sql:accounts.place');
   }
-  if (writesSessionBinding(text, n, checker)) {
+  if (SQL_SESSIONS_WRITE_RE.test(sql) && !isNonBindingLiteral(n, text)) {
     recordFact('session-binding', n, text.trim(), 'sql:sessions');
   }
-  if (SQL_INPUTS_WRITE_RE.test(text)) {
+  if (SQL_INPUTS_WRITE_RE.test(sql)) {
     recordFact('message-queue', n, text.trim(), 'sql:inputs');
   }
   if (fileHasWriteCall && text.includes('session-engines.json')) {
     recordFact('session-binding', n, text.trim(), 'file:session-engines.json', SESSION_ENGINES_ALLOWED);
   }
+  // 拼接只补充识别，仍扫描两个原始片段，避免合并后丢掉原本命中的写入。
   return ts.isTemplateExpression(n);
 }
 
@@ -1084,43 +1067,10 @@ export function scanR5InSourceFile(
     return decls.some(d => d.getSourceFile().fileName.replaceAll('\\', '/').endsWith('/session/store.ts'));
   };
 
-  // 只排除反序列化构造的新状态和落盘副本自己的字段，浅拷贝共享的字典仍是活状态。
-  function isDetachedBinding(target: ts.Expression, field: TrackedField): boolean {
-    if (field.fact !== 'session-binding') return false;
-    let root = unwrapExpr(target);
-    while (!ts.isIdentifier(root)) {
-      if (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = unwrapExpr(root.expression);
-      else if (ts.isBinaryExpression(root) && root.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) root = unwrapExpr(root.left);
-      else return false;
-    }
-    const rootSymbol = checker.getSymbolAtLocation(root);
-    const decl = rootSymbol?.valueDeclaration;
-    if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isVariableDeclarationList(decl.parent)
-      || !(decl.parent.flags & ts.NodeFlags.Const)) return false;
-    const init = unwrapExpr(decl.initializer);
-    const block = decl.parent.parent.parent;
-    if (!ts.isBlock(block)) return false;
-    const fn = block.parent;
-    if (ts.isFunctionDeclaration(fn) && fn.name?.text === 'sanitize' && ts.isCallExpression(init)
-      && ts.isIdentifier(init.expression) && init.expression.text === 'emptyState' && init.arguments.length === 0) {
-      const last = block.statements.at(-1);
-      return !!last && ts.isReturnStatement(last) && !!last.expression && checker.getSymbolAtLocation(last.expression) === rootSymbol;
-    }
-    if (!ts.isObjectLiteralExpression(init) || !block.statements.some(st => ts.isVariableStatement(st) && st.declarationList.declarations.some(d => {
-      const call = d.initializer;
-      const disk = call && ts.isCallExpression(call) && call.arguments[0];
-      return call && ts.isCallExpression(call) && call.expression.getText(sf) === 'JSON.stringify'
-        && disk && ts.isCallExpression(disk) && disk.expression.getText(sf) === 'stateForDisk' && disk.arguments[0]
-        && checker.getSymbolAtLocation(disk.arguments[0]) === rootSymbol;
-    }))) return false;
-    if (ts.isDeleteExpression(target.parent) && ts.isPropertyAccessExpression(target) && target.expression === root) return true;
-    return init.properties.some(p => ts.isPropertyAssignment(p) && p.name.getText(sf) === field.property && ts.isObjectLiteralExpression(p.initializer));
-  }
-
   // 第二遍：扫描全部写入点
   function visit(n: ts.Node) {
     // 1. SQL 写 sessions / inputs 表 & 任意文件写入 session-engines.json
-    if (checkR5StaticStringNode(n, fileHasWriteCall, recordFact, checker)) return;
+    if (checkR5StaticStringNode(n, fileHasWriteCall, recordFact)) return;
 
     // 1b. 非属主文件引用 session/store.ts 导出的路径函数 defaultSessionEnginesFile
     if (ts.isIdentifier(n) && n.text === 'defaultSessionEnginesFile' && isSessionEnginesPathHelper(n)) {
@@ -1131,7 +1081,6 @@ export function scanR5InSourceFile(
     if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
       const fields = resolveTrackedFields(n.left, true);
       for (const f of fields) {
-        if (isDetachedBinding(n.left, f)) continue;
         recordFact(f.fact, n, n.getText(sf), f.path, f.allowedWriters);
       }
       // 根状态或 Pick 派生状态整体替换（如 `this.data = { ...this.data, sessionConfigs: {...} }` / `tp = { ...tp, sessionProfiles: {} }`）
@@ -1144,7 +1093,6 @@ export function scanR5InSourceFile(
     if (ts.isDeleteExpression(n)) {
       const fields = resolveTrackedFields(n.expression, true);
       for (const f of fields) {
-        if (isDetachedBinding(n.expression, f)) continue;
         recordFact(f.fact, n, n.getText(sf), f.path, f.allowedWriters);
       }
     }

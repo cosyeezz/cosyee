@@ -758,8 +758,14 @@
     {
       "fact": "session-binding",
       "file": "server/src/engine/runtime/store.ts",
-      "count": 3,
-      "reason": "引擎 sessions 表局部更新可切换 account、整行保存可改绑定、删除会话移除绑定，待收口至会话存储"
+      "count": 5,
+      "reason": "引擎 sessions 表切换 account、整行保存和删除可改绑定；另两处不是独立的活绑定写入口：收尾补丁只写 requests、lastActiveAt、lastContext，带插值条件的更新只写 version 和 lastActiveAt"
+    },
+    {
+      "fact": "session-binding",
+      "file": "server/src/workspaces.ts",
+      "count": 13,
+      "reason": "11 处反序列化构造新状态，2 处落盘副本转换，都不是另一个活绑定写入口"
     }
   ],
   "R6": [
