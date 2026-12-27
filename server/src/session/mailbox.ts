@@ -789,9 +789,16 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   directoryPending() {
     const { pending, held, corrupt } = this.store.directoryInputs();
     const batch = { pending, receipts: new Set(this.store.receipts.pendingSessions().map(row => row.sessionId)) };
-    // 只有判断环境等待时才用得到，用到才读，整批只读一次。
-    let openings: ReturnType<Store['openings']> | undefined;
-    const openingOf: OpeningLookup = id => (openings ??= this.store.openings()).get(id);
+    // 只有判断环境等待时才用得到，用到才读，整批只读一次；读失败也记住，不逐会话重试。
+    let openings: { rows: ReturnType<Store['openings']> } | { error: unknown } | undefined;
+    const openingOf: OpeningLookup = id => {
+      if (!openings) {
+        try { openings = { rows: this.store.openings() }; }
+        catch (error) { openings = { error }; }
+      }
+      if ('error' in openings) throw openings.error;
+      return openings.rows.get(id);
+    };
     return (id: string) => {
       if (corrupt.has(id)) throw new SyntaxError(`会话 ${id} 的待投递消息损坏`);
       if (!this.pendingFrom(id, batch)) return undefined;
