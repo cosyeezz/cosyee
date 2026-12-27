@@ -19,9 +19,9 @@ import { CodexAccounts } from './codex.js';
 import { AccountDatabase, accountFields } from './database.js';
 import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacade } from './facade.js';
-import { cleanupStagingDirs, hasStagingMarker } from './loginStaging.js';
+import { allocateStagingDir, cleanupStagingDirs, hasStagingMarker, writeStagingMarker } from './loginStaging.js';
 import { createRouteResolver } from './route.js';
-import type { AdapterLoginOutcome } from './types.js';
+import type { AdapterLoginContext, AdapterLoginOutcome } from './types.js';
 
 function fakeProcess(dir: string, args: string[]) {
   const proc = new ChildProcess();
@@ -143,6 +143,166 @@ function setup(timeout = 5000) {
   };
   return { facade, manager, db, root, onChanged, jobs, start, resume, prepared: () => prepared };
 }
+
+// 绕过门面的登记和清理，分别控制代理关闭与客体退出，直接观察管理器的提交边界。
+function directLogin(place: 'host' | 'vm' = 'vm', outside = false) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-direct-'));
+  vi.stubEnv('COSYEE_HOME', tmp);
+  const root = vmAccountRoot(family);
+  const hostRoot = path.join(tmp, 'host');
+  const db = new AccountDatabase({ file: ':memory:' });
+  const store = Object.create(StateStore.prototype, {
+    accountDb: { value: db }, state: { get: () => accountFields(db.snapshot()) },
+  }) as StateStore;
+  const key = { family, id: 'original' };
+  const dir = path.join(place === 'host' || outside ? hostRoot : root, key.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const auth = path.join(dir, 'auth.json');
+  const old = Buffer.from(JSON.stringify({ tokens: { account_id: 'one', access_token: 'synthetic-old' } }));
+  fs.writeFileSync(auth, old);
+  db.write([{ op: 'add', family, place, account: { id: key.id, dir, label: '原账号', createdAt: 1 } }]);
+  const flowId = 'direct-flow';
+  const stage = (base = root, mark = true, flow = flowId) => allocateStagingDir({ root: base, family, db, flowId: flow, mark });
+  const staged = stage();
+  const ctx: AdapterLoginContext = {
+    flowId, kind: family, accountId: key.id, dir, mode: 'relogin', method: 'deviceAuth',
+    route: { place: 'vm', via: 'direct' }, vmLogin: { dir: staged.dir, browser: 'vm' },
+    signal: new AbortController().signal, onWaiting: vi.fn(),
+  };
+  const job = fakeProcess(staged.dir, ['app-server']);
+  let exit!: () => void, disconnect!: () => void;
+  const exited = new Promise<{ code: number; signal: null }>((resolve, reject) => {
+    exit = () => resolve({ code: 0, signal: null });
+    disconnect = () => reject(new Error('断开'));
+  });
+  const stop = vi.fn(async () => {});
+  const start = vi.fn(async () => ({ child: job.proc, pid: 0, exited, stop }));
+  const page = vi.fn(() => ({ url: 'local-page', end: async () => {} }));
+  const host = vi.fn(unused);
+  const manager = new CodexAccounts({ store, accountsRoot: () => hostRoot,
+    resolveCodex: () => ({ execPath: 'fake', rawPath: 'fake', installKind: 'npm' }),
+    spawnLogin: host, vmLogin: { start, page } });
+  const begin = () => manager.beginAccountLogin(ctx);
+  const expectConflict = async (message: string) => {
+    start.mockRejectedValueOnce(new Error('不应启动客体'));
+    await expect(begin()).rejects.toMatchObject({ status: 409, message });
+    expect(start).not.toHaveBeenCalled();
+    expect(old.equals(fs.readFileSync(auth))).toBe(true);
+  };
+  cleanup.push(async () => {
+    job.close(1); exit();
+    await new Promise(resolve => setImmediate(resolve));
+    manager.dispose(); db.close();
+    if (path.dirname(tmp) === path.resolve(os.tmpdir()) && path.basename(tmp).startsWith('cosyee-codex-direct-'))
+      fs.rmSync(tmp, { recursive: true, force: true });
+    expect(host).not.toHaveBeenCalled();
+  });
+  return { manager, ctx, begin, stage, staged, hostRoot, start, stop, page, job, exit, disconnect, expectConflict,
+    unchanged: () => old.equals(fs.readFileSync(auth)), uses: () => accountUseCount(db, key) };
+}
+
+describe('Codex 管理器直接登录边界', () => {
+  it.each(['非隔离目录', '没有标记', '其他流程标记', '重登登记正式目录', '新增登记不同目录'])('%s：409 且不启动客体', async reason => {
+    const r = directLogin();
+    const ctx = r.ctx;
+    if (reason === '重登登记正式目录') {
+      writeStagingMarker(ctx.dir, family, { flowId: ctx.flowId });
+      ctx.vmLogin!.dir = ctx.dir;
+    } else {
+      const target = reason === '非隔离目录' ? r.stage(r.hostRoot) : reason === '没有标记' ? r.stage(undefined, false)
+        : reason === '其他流程标记' ? r.stage(undefined, true, 'another-flow') : r.staged;
+      ctx.mode = 'add'; ctx.accountId = target.id; ctx.dir = target.dir;
+      ctx.vmLogin!.dir = reason === '新增登记不同目录' ? r.stage().dir : target.dir;
+    }
+    await r.expectConflict('虚拟机登录目录不可用');
+  });
+
+  it.each(['host', 'vm'] as const)('%s 账号跨位置重登：409 且两边都不启动', async place => {
+    const r = directLogin(place);
+    if (place === 'vm') { r.ctx.route = { place: 'host' }; delete r.ctx.vmLogin; }
+    await r.expectConflict('账号位置已变化');
+  });
+
+  it('虚拟机正式目录越界：说明原因并拒绝重登', async () => {
+    const r = directLogin('vm', true);
+    const message = '账号目录不在虚拟机隔离区';
+    expect(r.manager.reloginProblem(r.ctx.accountId)).toBe(message);
+    await r.expectConflict(message);
+  });
+
+  it('ChatGPT 完成通知后等客体退出才读凭据、交付结果和换入', async () => {
+    const r = directLogin();
+    r.ctx.method = 'chatgpt'; r.ctx.vmLogin!.browser = 'host';
+    const handle = await r.begin();
+    const settled = vi.fn();
+    void handle.done.then(settled, settled);
+    await vi.waitFor(() => expect(r.ctx.onWaiting).toHaveBeenCalledTimes(1));
+    expect(r.page).not.toHaveBeenCalled();
+    const reads = vi.spyOn(fs, 'readFileSync');
+    r.job.complete('one', 2);
+    await vi.waitFor(() => expect(r.stop).toHaveBeenCalledTimes(1));
+    r.job.close();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(reads.mock.calls.some(([file]) => file === r.job.auth || file === path.join(r.ctx.dir, 'auth.json'))).toBe(false);
+    reads.mockRestore();
+    expect(settled).not.toHaveBeenCalled();
+    expect(r.uses()).toBe(1);
+    expect(r.unchanged()).toBe(true);
+    await expect(r.begin()).rejects.toMatchObject({ code: 'CONFLICT' });
+    r.exit();
+    const outcome = await handle.done;
+    expect(r.unchanged()).toBe(true);
+    await outcome.swapCredentials!(() => {});
+    expect(r.unchanged()).toBe(false);
+    expect(r.uses()).toBe(0);
+  });
+
+  it('登录页启动失败：停客体并等退出才报错、释放和允许重试', async () => {
+    const r = directLogin();
+    r.page.mockImplementationOnce(() => { throw new Error('模拟页面启动失败'); });
+    const settled = vi.fn();
+    const pending = r.begin();
+    void pending.then(settled, settled);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(r.stop).toHaveBeenCalledTimes(1);
+    expect(settled).not.toHaveBeenCalled();
+    expect(r.uses()).toBe(1);
+    await expect(r.begin()).rejects.toMatchObject({ code: 'CONFLICT' });
+    r.job.close(1); r.exit();
+    await expect(pending).rejects.toMatchObject({ status: 500, message: '无法启动 Codex 登录进程' });
+    expect(r.uses()).toBe(0);
+    expect(r.unchanged()).toBe(true);
+    const next = fakeProcess(r.staged.dir, ['login', '--device-auth']);
+    const exited = new Promise<{ code: number; signal: null }>(resolve => {
+      next.proc.once('close', code => resolve({ code: code ?? -1, signal: null }));
+    });
+    r.start.mockResolvedValueOnce({ child: next.proc, pid: 0, exited, stop: vi.fn(async () => next.close(1)) });
+    const retry = await r.begin();
+    expect(r.start).toHaveBeenCalledTimes(2);
+    expect(r.uses()).toBe(1);
+    next.complete('one', 2);
+    await (await retry.done).swapCredentials!(() => {});
+    expect(r.unchanged()).toBe(false);
+    expect(r.uses()).toBe(0);
+  });
+
+  it('客体断开：等代理 close 才报错和释放占用', async () => {
+    const r = directLogin();
+    const handle = await r.begin();
+    const settled = vi.fn();
+    void handle.done.then(settled, settled);
+    r.disconnect();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(r.stop).toHaveBeenCalledTimes(1);
+    expect(settled).not.toHaveBeenCalled();
+    expect(r.uses()).toBe(1);
+    await expect(r.begin()).rejects.toMatchObject({ code: 'CONFLICT' });
+    r.job.close(1);
+    await expect(handle.done).rejects.toThrow(/^虚拟机登录进程已断开$/);
+    expect(r.uses()).toBe(0);
+    expect(r.unchanged()).toBe(true);
+  });
+});
 
 async function vmSetup(timeout: number, missingCli = false) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-vm-'));

@@ -1432,7 +1432,7 @@ export class CodexAccounts implements CodexAccountSource {
         if (!authUrl) throw new Error('Codex 未返回登录链接');
         job.rpcLoginId = rpcId;
         job.url = authUrl;
-        job.adapter.ctx.onWaiting({ authCode: 'none', method: job.method, url: job.vm?.page?.url ?? authUrl });
+        job.adapter.ctx.onWaiting({ authCode: 'none', method: job.method, url: authUrl });
       } catch (e) {
         if (job.finishing || job.abortReason || this.disposed) return;
         const msg = e instanceof Error ? e.message : String(e);
