@@ -47,7 +47,7 @@ export interface EngineRunnerFactoryOptions {
   /** 固定空工作目录（通常 translate/）；字符串或延迟取值的函数 */
   cwd: string | (() => string);
   machine?: string;
-  /** 接线时可注入旧 runner 的前置检查。无默认账号时，describe 无法探测 CLI。 */
+  /** 只在选定本机账号后调用；客体安装由沙箱判断。 */
   cliInstalled?: (backend: DelegateBackendId) => boolean | undefined;
   order?: EngineAccountOrder;
   /**
@@ -307,13 +307,6 @@ function missingCli(backend: DelegateBackendId): Error {
   return new Error(`没有安装 ${groupLabel(backend)} CLI`);
 }
 
-export function checkRunnerCli(backend: string, installed: EngineRunnerFactoryOptions['cliInstalled']): boolean {
-  if (!installed || !isDelegateBackendId(backend)) return false;
-  const present = installed(backend);
-  if (present === false) throw missingCli(backend);
-  return present === true;
-}
-
 /** 只转换适配器明确报告的 CLI 缺失。账号、出口、版本、注册中心等错误保留原样。 */
 function cliProbeError(backend: string, reason?: string): Error | undefined {
   if (!isDelegateBackendId(backend) || !reason) return;
@@ -331,18 +324,8 @@ export function runnerError(backend: string, error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-export async function noAccountError(engine: Engine, cliChecked: boolean): Promise<Error> {
-  // open 会自行 probe。只在没候选且未做前置检查时补查，避免重复启动 CLI。
-  const descriptor = cliChecked ? undefined : await engine.describe().catch(() => undefined);
-  if (descriptor && !descriptor.available) {
-    const error = cliProbeError(engine.type, descriptor.reason);
-    if (error) return error;
-  }
-  return missingAccount(engine.type, descriptor?.label);
-}
-
-function missingAccount(backend: string, fallback?: string): Error {
-  const label = isDelegateBackendId(backend) ? groupLabel(backend) : fallback || backend;
+function missingAccount(backend: string): Error {
+  const label = isDelegateBackendId(backend) ? groupLabel(backend) : backend;
   return new NoTranslateAccountError(`没有可用的 ${label} 账号（未登录或已停用）`);
 }
 
@@ -393,7 +376,6 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
       const { candidates, executionGeneration } = deps;
       let picked: ReturnType<typeof pickTranslateAccount>;
       if (candidates) {
-        checkRunnerCli(route.backend, deps.cliInstalled);
         picked = pickTranslateAccount(candidates(route), exclude, executionGeneration
           ? { executionGeneration: (id) => executionGeneration(route.backend, id) } : {});
         if (!picked) throw missingAccount(route.backend);
@@ -485,7 +467,6 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           if (picked && proxyPending()) await waitProxyReady({ signal: waiting.signal });
           if (disposed) return;
           checkAccount();
-          const cliChecked = checkRunnerCli(route.backend, deps.cliInstalled);
           const engine = await deps.registry.get(route.backend, deps.machine);
           engineRef = engine;
           if (disposed) return;
@@ -507,11 +488,16 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
             if (disposed) return;
             const id = pickAccount(ids, exclude);
             chosen = id ? accounts.find((a) => a.ref.accountId === id) : undefined;
-            if (!chosen) throw await noAccountError(engine, cliChecked);
+            if (!chosen) throw missingAccount(engine.type);
             accountId = chosen.ref.accountId;
           }
           if (!accountId) throw missingAccount(route.backend);
           selectedAccount = chosen;
+          // 先绑定账号，让失败留在该账号的 ready 上，自动路线仍能排除它继续选号。
+          if (deps.cliInstalled && isDelegateBackendId(route.backend) && engine instanceof LocalEngine &&
+              engine.registry.placement.resolve(chosen.ref).mode === 'host' && deps.cliInstalled(route.backend) === false) {
+            throw missingCli(route.backend);
+          }
 
           const cwd = resolveCwd(deps.cwd);
           const systemPrompt = opts?.systemPrompt ?? translateSystemPromptHot();

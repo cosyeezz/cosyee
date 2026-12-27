@@ -20,10 +20,7 @@ import {
 import { appResources } from '../host/appResources.js';
 import { createAppTools } from '../host/appTools.js';
 import { GenericDelegateBackend } from '../host/delegateBackend.js';
-import { bindDriver } from '../../../../engine-host/host.js';
-import { memoryLink } from '../../vm/testkit.js';
-import { fakeAdapter } from '../runtime/fake-adapter.js';
-import { createEngineRegistry } from '../runtime/index.js';
+import { syntheticVm } from '../../vm/testkit.js';
 import { accountKey } from '../runtime/common.js';
 import { configure } from '../runtime/operations.js';
 import type { Session as RuntimeSession } from '../runtime/session.js';
@@ -99,35 +96,17 @@ describe('虚拟机里的主会话资源', () => {
     for (const host of local) expect(list.find(s => s.name === host)?.error).toBe('该 MCP 只在本机可用，虚拟机会话连不上');
     for (const s of list.filter(s => s.state === 'failed')) expect(s.error).toMatch(/虚拟机/);
 
-    const { a, b } = memoryLink();
-    const f = fakeAdapter();
-    const mount = vi.fn(async () => {});
-    const registry = createEngineRegistry({ machine: 'local', database: ':memory:', resources: service,
-      bindings: { namespaceOf: () => 'direct', info: () => ({ mode: 'direct', placement: 'vm', state: 'ok' }), onChange: () => () => {} },
-      route: { routeOf: () => ({ place: 'vm', via: 'direct' }), onChange: () => () => {} },
-      sandbox: { paths, vmUse: { acquire: async () => ({ release() {} }) },
-        network: { ensure: async () => ({ netns: 'test' }) },
-        host: { open: async () => ({ link: a, mount, close: async () => a.close() }) } },
-    });
-    const guest = await f.adapter.createDriver({ machine: 'local', platform: 'linux', workDir: '/work',
-      host: { api: vi.fn(), call: vi.fn(), callTool: vi.fn() }, log() {}, spawn: vi.fn(), fetch: vi.fn() });
-    const start = vi.spyOn(guest, 'start');
-    const dispose = await bindDriver(b, guest);
-    b.handle('driver.init', async () => {});
-    b.handle('driver.dispose', dispose);
-    registry.register({ ...f.adapter, type,
-      accounts: async () => [{ ref: { machine: 'local', type, accountId: 'a' }, label: 'a', state: 'ready', isDefault: true }],
-      guestInstall: async () => ({ kind: 'npm', package: 'fake', version: '1', bin: 'fake' }),
-    });
+    const f = await syntheticVm(type, { paths, resources: service });
     try {
-      const session = await (await registry.get(type)).open({ cwd });
+      const session = await (await f.registry.get(type)).open({ cwd });
       await session.send({ messageId: 'mixed', content: [{ type: 'file', path: script }, { type: 'image', path: path.join(cwd, 'x.png') }] });
-      expect(start.mock.calls[0]?.[0].resources.mcp).toEqual(resources.mcp);
-      expect(start.mock.calls[0]?.[0].resources.skills[0]?.dir).toBe(paths.toGuest(dir));
-      expect(mount).toHaveBeenCalledWith(expect.arrayContaining([{ host: dir, guest: paths.toGuest(dir), mode: 'ro' }]));
-      expect(f.lastRequest()?.messages[0]?.content).toEqual([{ type: 'file', path: paths.toGuest(script) },
+      expect(f.starts[0]?.resources.mcp).toEqual(resources.mcp);
+      expect(f.starts[0]?.resources.skills[0]?.dir).toBe(paths.toGuest(dir));
+      expect(f.mounts).toContainEqual({ host: dir, guest: paths.toGuest(dir), mode: 'ro' });
+      expect(f.cli.lastRequest()?.messages[0]?.content).toEqual([{ type: 'file', path: paths.toGuest(script) },
         { type: 'image', path: paths.toGuest(path.join(cwd, 'x.png')) }]);
-    } finally { await registry.dispose(); }
+      expect(f.hostIO).toEqual([]);
+    } finally { await f.dispose(); }
   });
 
   it('本机会话仍读账号自己的目录', async () => {

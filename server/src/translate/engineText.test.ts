@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { connect } from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -6,10 +8,34 @@ import { isolatedAccountsRoot } from '../accounts/isolated.js';
 import { AccountSites } from '../engine/adapters/claude/accounts.js';
 import { EngineFault, fault } from '../engine/contract.js';
 import { createEngineRunnerFactory, runAccountTest } from '../engine/host/oneshotRunner.js';
+import { syntheticVm } from '../vm/testkit.js';
 import { createKit } from '../engine/host/oneshotTestKit.js';
 import { runAuxiliaryText } from './auxiliaryText.js';
 import { NoTranslateAccountError, StaleTranslateAccountError } from './engine.js';
 import { createEngineTextFactory } from './engineText.js';
+
+describe.each(['claude', 'agy', 'kirocli'] as const)('%s 一次性虚拟机链路', backend => {
+  it.each([true, false])('本机未装也选客体，客体缺失=%s', async missingCli => {
+    const f = await syntheticVm(backend, { missingCli });
+    onTestFinished(() => f.dispose());
+    const cliInstalled = vi.fn(() => false);
+    const factory = createEngineTextFactory({ registry: () => f.registry, cwd: tmpdir(), candidates: () => ['a'],
+      cliInstalled, executionGeneration: () => 1, accountKind: () => undefined });
+    const runner = factory.create({ backend, group: backend, model: 'one', effort: null });
+    try {
+      if (missingCli) await expect(runner.ready).rejects.toMatchObject({ code: 'VM_CLI_REQUIRED' });
+      else await runner.ready;
+      expect(f.starts).toHaveLength(missingCli ? 0 : 1);
+      expect(cliInstalled).not.toHaveBeenCalled();
+      expect(f.hostIO).toEqual([]);
+      await expect(f.registry.options.fetch!('https://example.invalid')).rejects.toThrow('误用本机网络');
+      expect(() => f.registry.options.spawn!('fake', [], { cwd: tmpdir() })).toThrow('误用本机进程');
+      expect(() => connect(1, '127.0.0.1')).toThrow('误用本机连接');
+      expect(() => spawn('synthetic-only')).toThrow('误用本机进程');
+      expect(f.hostIO).toEqual(['fetch', 'spawn', 'connect', 'spawn']);
+    } finally { runner.dispose(); }
+  });
+});
 
 // 独立列出旧四入口的对外字段和错误文案，不从被测工厂推导期望值。
 const cases = [
@@ -38,15 +64,18 @@ describe.each(cases)('%s 文本工厂', (backend, label, oneShot, family, missin
     return { kit, state, factory, candidates };
   }
 
-  it('延迟取注册中心，缺 CLI 在选号前同步报错，固定账号被排除不换号', () => {
+  it('先取注册中心和账号，固定账号被排除不换号，选中本机后才检查 CLI', async () => {
     const { kit, state, factory, candidates } = setup();
     state.ready = false;
     expect(() => factory.create(route)).toThrow('文本引擎尚未就绪');
     state.ready = true;
     state.installed = false;
     const create = () => factory.create(route, { exclude: ['target'] });
-    expect(create).toThrow(new Error(missingCli));
-    expect(candidates).not.toHaveBeenCalled();
+    expect(create).toThrow(NoTranslateAccountError);
+    expect(candidates).toHaveBeenCalledOnce();
+    const runner = factory.create(route);
+    await expect(runner.ready).rejects.toThrow(new Error(missingCli));
+    runner.dispose();
     state.installed = true;
     expect(create).toThrow(NoTranslateAccountError);
     expect(create).toThrow(new NoTranslateAccountError(`没有可用的 ${label} 账号（未登录或已停用）`));

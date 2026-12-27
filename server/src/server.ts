@@ -1761,14 +1761,12 @@ async function assembleServer(
     models: async (type, id) => (await dual.local.registry.get(type)).models({
       account: { machine: 'local', type, accountId: id },
     }),
-    factory: (accountId, o) => createEngineRunnerFactory({
+    factory: accountId => createEngineRunnerFactory({
       registry: dual.local.registry,
       cwd: translateCwd,
       candidates: () => [accountId],
       executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
-      cliInstalled: o?.vm
-        ? b => b === 'claude' || b === 'agy' || b === 'kirocli' ? true : undefined
-        : b => b === 'claude' ? !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
+      cliInstalled: b => b === 'claude' ? !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
           : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
       accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
     }),
