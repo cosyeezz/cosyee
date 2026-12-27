@@ -513,6 +513,25 @@ for (const reason of ['handoff', 'switch'] as const) {
   });
 }
 
+it('交接说明投递失败后重启：接管当场收尾并放行队尾', async () => {
+  const { h, f, box } = await idleHost();
+  box.applyHoldSync(SID, 'handoff');
+  await box.accept({ sessionId: SID, messageId: second, text: '旧队尾', mode: 'later', config: CONFIG });
+  h.store.intent(SID, 'handoff', 'sending', { cwd: h.cwd, msgId: key, toId: '99999999-9999-4999-8999-999999999999' });
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  n.manager.setHandoffMail(() => ({ error: '目标会话创建失败' }));
+  await n.manager.openMailbox();
+  expect(n.dual.local.mailbox.holdReasons(SID)).toContain('handoff');
+  await n.mainMailbox.start();
+  await untilTurn(n, 'idle', second, '接管失败未放行');
+  expect(n.dual.local.mailbox.holdReasons(SID)).toEqual([]);
+  expect(f.received()).toEqual(['旧队尾']);
+});
+
 it('换号恢复失败保留意图，不留下待接管标记阻挡后续同步', async () => {
   const { h, f, box } = await idleHost();
   box.applyHoldSync(SID, 'switch');

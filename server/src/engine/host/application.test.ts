@@ -96,8 +96,8 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
   const { store } = dual.local;
   const { mailbox } = dual.local;
   const resume = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
-  const ids = [id, ...['3', '4', '5', '6', '7', '8'].map(c => c + id.slice(1))];
-  const remote = ids[5]!, compacting = ids[6]!;
+  const ids = [id, ...['3', '4', '5', '6', '7', '8', '9', 'a'].map(c => c + id.slice(1))];
+  const remote = ids[5]!, compacting = ids[6]!, stopped = ids[7]!, asking = ids[8]!;
   const msg = { id: 'held', text: 'text', createdAt: 42, mode: 'later', state: 'held', heldReason: 'restart' } as const;
   try {
     for (const sid of ids) {
@@ -110,12 +110,14 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     const item = { messageId: msg.id, content: [{ type: 'text' as const, text: msg.text }], mode: 'queue' as const, at: 42 };
     store.enqueue(reserved, item);
     expect(store.receipts.reserve(reserved, 'uncertain', [item])).toBeTruthy();
-    for (const sid of [ids[3]!, compacting]) seedLegacyQueue(dir, sid, [{ ...msg, heldReason: 'compact' }]);
-    store.writeCompaction(compacting, { id: 'manual', origin: 'manual', stage: 'compact', attempt: 1, resume: false, startedAt: 1 });
+    for (const sid of [ids[3]!, compacting, stopped, asking]) seedLegacyQueue(dir, sid, [{ ...msg, heldReason: 'compact' }]);
+    for (const sid of [compacting, stopped, asking]) {
+      store.writeCompaction(sid, { id: 'manual', origin: 'manual', stage: 'compact', attempt: 1, resume: false, startedAt: 1 });
+    }
     const start = vi.fn();
     const runner = manager['recoveryRunner'].bind(manager);
     vi.spyOn(manager as never, 'recoveryRunner').mockImplementation(((...args: Parameters<typeof runner>) =>
-      args[0] === compacting ? { start } : runner(...args)) as never);
+      [compacting, stopped, asking].includes(args[0]) ? { start: () => start(args[0]) } : runner(...args)) as never);
     await Promise.all([manager.startRecovery(), manager.startRecovery()]);
     // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
     expect(resume).not.toHaveBeenCalled();
@@ -124,7 +126,7 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     expect(manager.hasPendingResume(reserved)).toBe(false);
     expect(manager.hasPendingResume(ids[3]!)).toBe(true);
     // 压缩记录已落盘但没开轮：错峰打开会话接着压，暂扣留到压缩结束。
-    expect(manager.hasPendingResume(compacting)).toBe(true);
+    for (const sid of [compacting, stopped, asking]) expect(manager.hasPendingResume(sid)).toBe(true);
     expect(mailbox.holdReasons(compacting)).toEqual(['compact']);
     const scheduledRemote = manager.hasPendingResume(remote);
     expect(() => manager.forgetSession(ids[1]!)).toThrow(/未完成/);
@@ -132,9 +134,12 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     manager.forgetSession(ids[1]!);
     expect(manager.hasPendingResume(ids[1]!)).toBe(false);
     expect(await mailbox.cancel(ids[4]!, msg.id)).toMatchObject({ ok: true });
-    await vi.advanceTimersByTimeAsync(6000);
+    // 错峰等待期间用户停止或出现待回应，到点不能再打开会话。
+    vi.spyOn(manager as never, 'hasPendingPrompt').mockImplementation(((sid: string) => sid === asking) as never);
+    manager['stops']!.set(stopped, { kind: 'interrupted', reason: '用户停止', attempts: 0, state: 'stopped', at: 1 });
+    await vi.advanceTimersByTimeAsync(9000);
     expect(scheduledRemote).toBe(false);
-    expect(start).toHaveBeenCalledOnce();
+    expect(start.mock.calls).toEqual([[compacting]]);
     expect(mailbox.holdReasons(compacting)).toEqual(['compact']);
     expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id], [ids[3], msg.id]]);
     expect(store.receipts.hasPending(reserved)).toBe(true);
