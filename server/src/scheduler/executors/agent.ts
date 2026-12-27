@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { isDelegateBackendId, isDelegateEffort, type DelegateBackendId, type ScheduleTaskPayload } from '@cosyee/shared';
+import { delegatePolicy, scheduledViaSession, isDelegateBackendId, isDelegateEffort, type DelegateBackendId, type ScheduleTaskPayload } from '@cosyee/shared';
 import type { Manager } from '../../claude/manager.js';
 import type { DelegateBackend } from '../../delegate/backend.js';
 import { BackendError } from '../../delegate/backend.js';
@@ -34,7 +34,7 @@ export async function executeAgent(payload: Agent, run: AgentRun, deps: AgentDep
     ' 次运行（runId=' + id + '）。完成后执行 ' + deps.toolkitCommand +
     ' schedule report --run ' + id + ' --status ok|fail|attention --summary "<一句话结果>" 汇报。';
   const sessionId = payload.session === 'reuse' ? payload.sessionId : undefined;
-  if (payload.backend === 'claude') {
+  if (scheduledViaSession(payload.backend)) {
     const toId = sessionId ?? randomUUID();
     const { manager } = deps;
     const use = manager.acquireAgentAccount?.('claude', payload.account, toId);
@@ -84,8 +84,9 @@ export async function executeAgent(payload: Agent, run: AgentRun, deps: AgentDep
   const accountId = sessionId ? (run.backendAccount || payload.account) : payload.account;
   const use = accountId ? deps.manager.acquireAgentAccount?.(payload.backend, accountId) : undefined;
   if (use === null) return unavailable();
-  const fallbackEffort = payload.backend === 'codex' ? null : 'none';
-  const defaults = { model: payload.model || null, effort: isDelegateEffort(payload.effort) ? payload.effort : fallbackEffort } as const;
+  const mode = delegatePolicy(payload.backend).effort;
+  const effort = mode === 'absent' ? null : isDelegateEffort(payload.effort) ? payload.effort : mode === 'extended' ? null : 'none';
+  const defaults = { model: payload.model || null, effort } as const;
   try {
     const backend = deps.backendFor(payload.backend);
     const result = await backend.run({

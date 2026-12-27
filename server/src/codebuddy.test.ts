@@ -18,7 +18,6 @@ import { accountUseCount, createAccountPurge } from './accounts/account-purge.js
 import * as quotaIO from './accounts/codebuddy-quota.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './delegate/codebuddy.js';
-import { parseCodeBuddyModels } from './delegate/parse/codebuddy.js';
 import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './engine/adapters/codebuddy/requestUsage.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
 import { GatewayKeyStore } from './codebuddy/keys.js';
@@ -172,28 +171,6 @@ describe('账号隔离环境', () => {
     expect(cleanAuthUrl('https://evil.com/codebuddy.ai')).toBeNull();
     expect(cleanAuthUrl('https://codebuddy.ai.evil.com/')).toBeNull();
     expect(cleanAuthUrl(42)).toBeNull();
-  });
-});
-
-// ───────────── ACP flavor ─────────────
-
-describe('parseCodeBuddyModels', () => {
-  const MODELS = {
-    currentModelId: 'hy4flash-free',
-    availableModels: [
-      { modelId: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', _meta: { maxInputTokens: 960000, effortOptions: [{ value: 'enabled' }] } },
-      { modelId: 'hy4flash', name: 'Hy4 flash', description: 'x0.29 credits', _meta: { effortOptions: [{ value: 'high' }, { value: 'low' }, { value: 'medium' }, { value: 'bogus' }] } },
-      { modelId: '', name: 'bad' },
-      null,
-    ],
-  };
-
-  it('parseModels：解析模型与档位，同名模型带积分倍率区分', () => {
-    const raw = parseCodeBuddyModels(MODELS);
-    expect(raw.map((m) => m.id)).toEqual(['hy4flash-free', 'hy4flash']);
-    expect(raw[0]!.efforts).toEqual([]);
-    expect(raw[0]!.maxInputTokens).toBe(960000);
-    expect(raw[1]!.efforts).toEqual(['low', 'medium', 'high']);
   });
 });
 

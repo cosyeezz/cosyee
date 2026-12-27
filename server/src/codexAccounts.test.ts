@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { CodexAccounts, findCodexDeviceAuth } from './accounts/codex.js';
 import { ensureCodexHome } from './accounts/codex-env.js';
+import { AccountService } from './accounts/account-service.js';
+import { Scheduler } from './scheduler/engine.js';
 import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
 import * as purge from './accounts/account-purge.js';
 import * as codexStatus from './accounts/codex-status.js';
@@ -200,7 +202,7 @@ Welcome to Codex [v0.144.6]
 });
 
 describe('CodexAccounts 管理、缓存与三种登录', () => {
-  function setup(opts: Partial<ConstructorParameters<typeof CodexAccounts>[0]> = {}) {
+  function setup(opts: Partial<ConstructorParameters<typeof CodexAccounts>[0]> = {}, unbound = false) {
     const baseHome = path.join(tmp, 'default-codex');
     const root = path.join(tmp, 'codex-accounts');
     const home = 'baseHome' in opts ? opts.baseHome?.() ?? path.join(root, 'default') : baseHome;
@@ -219,6 +221,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       ...opts,
     });
     vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', root);
+    if (!unbound) acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
     flows = loginFacade('codex', acc, store.accountDb);
     return { acc, store, baseHome, root, advance: (ms: number) => (clock += ms) };
   }
@@ -541,7 +544,184 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     }
   });
 
-  it('探测缓存 TTL（成功 30min、失败 60s、额度 90s）与 noteRateLimits', async () => {
+  it.each(['关停', '换代', '关闭开关'])('重启登记后%s，绑定时不得恢复旧计划', async mode => {
+    const readRateLimits = vi.fn(async () => null);
+    const { acc, store, baseHome } = setup({ readRateLimits, setTimer: vi.fn() }, true);
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    fs.writeFileSync(path.join(baseHome, 'cosyee-reset-probe.json'), JSON.stringify({ enabled: true }));
+    try {
+      acc.init();
+      if (mode === '关停') acc.dispose();
+      if (mode === '换代') store.accountDb.write([{ op: 'invalidate', key: { family: 'codex', id: 'default' } }]);
+      if (mode === '关闭开关') acc.setResetProbe('default', false);
+      const run = vi.fn(async () => false);
+      acc.bindQuotaRunner(run);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(run).not.toHaveBeenCalled();
+      expect(readRateLimits).not.toHaveBeenCalled();
+    } finally { acc.dispose(); }
+  });
+
+  function bindService(acc: CodexAccounts) {
+    const db = store.accountDb;
+    const scheduler = new Scheduler();
+    const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
+    const service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
+      families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: acc, pi: source, codebuddy: source, dsh: source },
+      usage: async () => null, record: vi.fn(), balance: async () => null, cleanupKiro: async () => 'retry' });
+    return { service, scheduler };
+  }
+
+  it.each(['仅推送', '旧完整后推送', '仅登录检查'])('回拨越过%s：单调限流且完整结果可入库', async mode => {
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    const readRateLimits = vi.fn(async () => limits(43));
+    const readAccount = vi.fn(async () => ({ account: { type: 'chatgpt' as const, email: 'def@example.com', planType: 'plus' }, requiresOpenaiAuth: true }));
+    const { acc, baseHome, advance, store } = setup({ readRateLimits, readAccount }, true);
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    const { service, scheduler } = bindService(acc);
+    const key = { family: 'codex', id: 'default' } as const;
+    const list = async () => { acc.list(); await acc.waitForProbes(); await new Promise<void>(r => setImmediate(r)); };
+    if (mode === '旧完整后推送') await list();
+    readRateLimits.mockClear();
+    readAccount.mockClear();
+    const at = advance(600_000);
+    if (mode === '仅登录检查') await acc.observeLocalLogin(key.id, 1, new AbortController().signal);
+    else acc.noteRateLimits(key.id, limits(11));
+    advance(-300_000);
+    const tick = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      await list(); await list();
+      tick.mockReturnValue(59_999);
+      await list();
+      expect(readRateLimits).not.toHaveBeenCalled();
+      expect(readAccount).not.toHaveBeenCalled();
+      tick.mockReturnValue(60_000);
+      await list(); await list();
+      expect(readRateLimits).toHaveBeenCalledOnce();
+      const quota = store.accountDb.get(key)?.observation?.quota;
+      expect(quota?.fullAt).toBeGreaterThan(at);
+      expect(quota?.value).toMatchObject({ groups: [{ primary: { usedPercent: 43 } }] });
+      tick.mockReturnValue(120_000);
+      await list();
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+    } finally { tick.mockRestore(); acc.dispose(); service.stop(); await scheduler.shutdown(); }
+  });
+
+  it('取消最后一人后立即重试不复用中止中的底层查询', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const readRateLimits = vi.fn(async () => { await gate; return { rateLimits: { primary: { usedPercent: 42 } } }; });
+    const { acc, baseHome } = setup({ readRateLimits }, true);
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    const { service, scheduler } = bindService(acc);
+    const caller = new AbortController();
+    try {
+      const first = acc['refreshQuotaNow']('default', true, caller.signal);
+      expect(readRateLimits).toHaveBeenCalledOnce();
+      caller.abort();
+      const next = acc['refreshQuotaNow']('default', true);
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+      await new Promise<void>(r => setImmediate(r));
+      release();
+      expect(await next).toMatchObject({ groups: [{ primary: { usedPercent: 42 } }] });
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+    } finally { release(); acc.dispose(); service.stop(); await scheduler.shutdown(); }
+  });
+
+  it('恢复计划写库失败不阻断服务和其他账号，失败账号自动重试', async () => {
+    const timers: (() => void)[] = [];
+    const readRateLimits = vi.fn(async () => ({ rateLimits: { primary: { usedPercent: 42 } } }));
+    const { acc, baseHome, store, root } = setup({ readRateLimits, setTimer: fn => timers.push(fn), clearTimer: () => {},
+      runTest: async () => ({ ok: true, model: 'mock', ms: 1 }) }, true);
+    const dir = path.join(root, 'extra001');
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    writeChatgptAuth(dir, 'extra@example.com', 'ws-extra');
+    const db = store.accountDb;
+    db.write([{ op: 'add', family: 'codex', account: { id: 'extra001', dir, label: '', createdAt: 1 } }]);
+    for (const home of [baseHome, dir]) fs.writeFileSync(path.join(home, 'cosyee-reset-probe.json'), JSON.stringify({ enabled: true }));
+    acc.init();
+    const write = db.write.bind(db);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const spy = vi.spyOn(db, 'write').mockImplementation((changes, ...rest) => {
+      if (changes.some(c => c.op === 'observe' && c.key.id === 'default' && c.value.resetProbe)) throw Error('private-detail');
+      return write(changes, ...rest);
+    });
+    try {
+      const { service, scheduler } = bindService(acc);
+      try {
+        expect(warn).toHaveBeenCalled();
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('private-detail');
+        expect(db.get({ family: 'codex', id: 'extra001' })?.observation?.resetProbe?.enabled).toBe(true);
+        spy.mockRestore();
+        timers[0]();
+        expect(db.get({ family: 'codex', id: 'default' })?.observation?.resetProbe?.enabled).toBe(true);
+        await acc.waitForProbes();
+      } finally { service.stop(); await scheduler.shutdown(); }
+    } finally { spy.mockRestore(); warn.mockRestore(); acc.dispose(); }
+  });
+
+  it('重启恢复等服务绑定后只执行一次完整回读', async () => {
+    const readRateLimits = vi.fn(async () => ({ rateLimits: { limitId: 'codex', primary: { usedPercent: 23 } } }));
+    const { acc, store, baseHome } = setup({ readRateLimits, setTimer: vi.fn() }, true);
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    fs.writeFileSync(path.join(baseHome, 'cosyee-reset-probe.json'), JSON.stringify({ enabled: true }));
+    const enabled = vi.spyOn(acc['resetProbe'], 'setEnabled');
+    acc.init();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(enabled).not.toHaveBeenCalled();
+    expect(readRateLimits).not.toHaveBeenCalled();
+    const { service, scheduler } = bindService(acc);
+    try {
+      await vi.waitFor(() => expect(acc.list({ probe: false }).list[0]?.quota)
+        .toMatchObject({ groups: [{ primary: { usedPercent: 23 } }] }));
+      expect(readRateLimits).toHaveBeenCalledOnce();
+      expect(enabled).toHaveBeenCalledOnce();
+    } finally { acc.dispose(); service.stop(); await scheduler.shutdown(); }
+  });
+
+  it('回拨未追平时按单调时间恢复，不因列表重入多发', async () => {
+    const readRateLimits = vi.fn(async () => ({ rateLimits: { limitId: 'codex', primary: { usedPercent: 15 } } }));
+    const { acc, advance, baseHome } = setup({ readRateLimits });
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    const list = async () => { acc.list(); await acc.waitForProbes(); };
+    await list();
+    advance(-3600_000);
+    const tick = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      await list();
+      tick.mockReturnValue(59_999);
+      await list();
+      expect(readRateLimits).toHaveBeenCalledOnce();
+      tick.mockReturnValue(60_000);
+      await list();
+      await list();
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+    } finally { tick.mockRestore(); }
+  });
+
+  it.each(['成功', '失败', '失败后推送', '回拨'])('完整查询边界：%s', async mode => {
+    const limits = { rateLimits: { limitId: 'codex', primary: { usedPercent: 12 } } };
+    const failed = mode.startsWith('失败');
+    const readRateLimits = vi.fn(async () => failed ? null : limits);
+    const { acc, advance, baseHome } = setup({ readRateLimits });
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    const list = async () => { acc.list(); await acc.waitForProbes(); };
+    await list();
+    const delta = mode === '回拨' ? -1000 : 1;
+    advance(delta);
+    if (mode === '失败后推送') acc.noteRateLimits('default', limits);
+    await list();
+    expect(readRateLimits).toHaveBeenCalledOnce();
+    advance((failed ? 30_000 : 60_000) - delta - 1);
+    await list();
+    expect(readRateLimits).toHaveBeenCalledOnce();
+    advance(1);
+    await list();
+    expect(readRateLimits).toHaveBeenCalledTimes(2);
+  });
+
+  it('探测缓存 TTL（成功 30min、失败 60s、完整额度 60s）与 noteRateLimits', async () => {
     let accountCalls = 0;
     let limitCalls = 0;
     const { acc, baseHome, advance } = setup({
@@ -568,14 +748,14 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(accountCalls).toBe(1);
     expect(limitCalls).toBe(1);
 
-    // 超过 90 秒：只刷额度，不重查 account/read
+    // 超过 60 秒：只刷额度，不重查 account/read
     advance(70_000);
     acc.list();
     await acc.waitForProbes();
     expect(accountCalls).toBe(1);
     expect(limitCalls).toBe(2);
 
-    // 同刻首个观测保留，下一次较新的推送同时更新数据库和缓存。
+    // 同刻首个观测保留，列表直接读下一次较新的推送。
     acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 60 } } });
     expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(12);
     advance(1);
@@ -633,7 +813,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     acc.list();
     await acc.waitForProbes();
     expect(limitCalls).toBe(1);
-    advance(85_000);
+    advance(55_000);
     acc.noteRateLimits('default', limits(30));
     acc.list();
     await acc.waitForProbes();
@@ -663,6 +843,15 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     await acc.waitForProbes();
     expect(accountCalls).toBe(1);
     expect(limitCalls).toBe(0);
+  });
+
+  it('账号引用与登录状态区分账号不存在、未登录、凭据状态未知', () => {
+    const { acc, baseHome } = setup({ resolveCodex: () => null });
+    expect(acc.accountFor('missing')).toBeNull();
+    expect(acc.loggedIn('missing')).toBeNull();
+    expect(acc.loggedIn('default')).toBe(false);
+    fs.writeFileSync(path.join(baseHome, 'auth.json'), '{}');
+    expect(acc.loggedIn('default')).toBe('unknown');
   });
 
   it('默认账号用账号根目录下的 default，不碰 ~/.codex；未登录也不被当孤儿清理；重登写进该目录', async () => {
@@ -1360,8 +1549,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       const same = acc.captureAccount(key.id);
       expect(same()).toBe(true);
       const entry = acc.list({ probe: false }).list.find(r => r.id === key.id);
-      if (cached) expect(entry?.quota?.groups[0]?.primary?.usedPercent).toBe(25);
-      else expect(entry?.quota).toBeNull();
+      // 换回原身份后，只要库中仍有同身份观测，重启后也应可见。
+      expect(entry?.quota?.groups[0]?.primary?.usedPercent).toBe(25);
       advance(10);
       acc.noteRateLimits(key.id, update, 1);
       expect(record).toHaveBeenCalledTimes(1);
@@ -1491,7 +1680,9 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(stopped.resetProbe).toMatchObject({ enabled: false, state: 'idle' });
       resume();
       await vi.waitFor(() => expect(purge.accountUseCount(db, key)).toBe(0));
-      expect(db.get(key)?.observation).toEqual(stopped);
+      // 关闭计划不撤销已发出的共享查询；失败只记入额度，不能重启计划。
+      expect(db.get(key)?.observation?.resetProbe).toEqual(stopped.resetProbe);
+      expect(db.get(key)?.observation?.quota.status).toBe('failed');
       expect(setTimer).not.toHaveBeenCalled();
       expect(runTest).not.toHaveBeenCalled();
     } finally { resume(); acc.dispose(); }
@@ -1563,6 +1754,39 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(runTest).toHaveBeenCalledTimes(1);
       expect(setTimer).not.toHaveBeenCalled();
     } finally { resume(); acc.dispose(); }
+  });
+
+  it('重置评估与手动测试后补采走同一入口；外部额度更新直接反映在列表', async () => {
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    const readRateLimits = vi.fn(async () => limits(30));
+    const { acc, store, baseHome, advance } = setup({ readRateLimits, setTimer: vi.fn(),
+      runTest: async () => ({ ok: true, model: 'test', ms: 1 }) });
+    const key = { family: 'codex', id: 'default' } as const;
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    const calls: boolean[] = [];
+    acc.bindQuotaRunner((id, generation, manual, run) => {
+      expect(id).toBe(key.id);
+      expect(generation).toBe(store.accountDb.get(key)!.generation);
+      calls.push(manual);
+      return run(new AbortController().signal);
+    });
+    try {
+      acc.setResetProbe(key.id, true);
+      await acc.waitForProbes();
+      acc.setResetProbe(key.id, false);
+      advance(10);
+      expect((await acc.testAccount(key.id)).ok).toBe(true);
+      expect(calls).toEqual([false, true]);
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+      advance(10);
+      expect(await acc['refreshQuotaNow'](key.id)).toMatchObject({ groups: [{ primary: { usedPercent: 30 } }] });
+      const row = store.accountDb.get(key)!;
+      const at = row.observation!.quota.checkedAt! + 1;
+      store.accountDb.write([{ op: 'observe', key, generation: row.generation,
+        value: { at, quota: parseCodexRateLimits(limits(77), at) } }]);
+      expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(77);
+      expect(readRateLimits).toHaveBeenCalledTimes(3);
+    } finally { acc.dispose(); }
   });
 
   it('Codex 重置检测回读额度时本地换号，不提交迟到窗口', async () => {

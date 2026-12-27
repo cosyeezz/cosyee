@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateJobInfo, MainEngineId, PendingPrompt, QueueItem, ServerMsg, StopInfo } from '@cosyee/shared';
+import { DEFAULT_ID } from './accounts/index.js';
 import { Manager, retryPromptText } from './claude/manager.js';
 import { Pins } from './pins.js';
 import { scheduler } from './scheduler/index.js';
@@ -355,6 +356,7 @@ interface FakeRunner {
   queue: QueueItem[];
   prompts: PendingPrompt[];
   send: (text: string, config: any) => void;
+  retryHead: import('./engine/host/mainEngine.js').V2MainEngine['retryHead'];
   queueItems: () => QueueItem[];
   promptItems: () => PendingPrompt[];
   snapshot: () => { status: 'idle' | 'starting' | 'running' | 'exited'; events: unknown[] };
@@ -368,8 +370,13 @@ function makeFakeRunner(id: string, cwd: string): FakeRunner {
     cwd,
     alive: true,
     status: 'idle',
-    accountId: null,
+    accountId: DEFAULT_ID,
     sent: [],
+    async retryHead(text, config, ready) {
+      if (!ready()) return false;
+      r.send(text, config);
+      return true;
+    },
     queue: [],
     prompts: [],
     send(text, config) {
@@ -500,7 +507,7 @@ describe('Manager 错误停止与自动重试', () => {
     // 用户手动 send 清除记录
     fake.status = 'idle';
     stops.set(SID, { kind: 'fatal', reason: 'safeguards', attempts: 0, state: 'stopped', at: now });
-    m.handle(client, { t: 'send', sessionId: SID, cwd: dir, isNew: false, text: 'hello', config: cfg, id: MSG_ID });
+    await m['send'](client, { t: 'send', sessionId: SID, cwd: dir, isNew: false, text: 'hello', config: cfg, id: MSG_ID });
     expect(stops.get(SID)).toBeNull();
 
     await m.shutdown(100);
@@ -664,6 +671,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
+    await m2.startRecovery();
 
     expect(stops2.get(SID)).toEqual({
       kind: 'interrupted',
@@ -695,6 +703,7 @@ describe('Manager 错误停止与自动重试', () => {
     const dots2 = new DotState(store2);
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions: { findCwd: async () => null } as any, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
+    await m2.startRecovery();
 
     expect(stops2.get(SID)).toEqual({
       kind: 'transient',
@@ -776,7 +785,8 @@ describe('Manager 错误停止与自动重试', () => {
     const dots = new DotState(store);
     const stops = new StopStore(store, { now: () => now });
     const sessions = { findCwd: async () => null } as any;
-    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, sessions, stops, retryPollMs: 60_000, now: () => now });
+    const host = fakeMainHost();
+    const m = new Manager({ sessionStore: testSessionStore(), dual: host.dual, dots, sessions, stops, retryPollMs: 60_000, now: () => now });
     const anyM = m as any;
 
     const clientMsgs: ServerMsg[] = [];
@@ -786,12 +796,6 @@ describe('Manager 错误停止与自动重试', () => {
     anyM.subs.set(SID2, new Set([client]));
 
     // 1) stop 里带有 cwd，即使 cwdOf 和 sessions.findCwd 都没有，也能正常重试
-    const fake = makeFakeRunner(SID, dir);
-    const sendCalls: { id: string; cwd: string; text: string; opts?: Record<string, unknown> }[] = [];
-    anyM.sendInternal = (id: string, cwd: string, text: string, _cfg: unknown, opts?: Record<string, unknown>) => {
-      sendCalls.push({ id, cwd, text, opts });
-      fake.status = 'running';
-    };
     stops.set(SID, {
       kind: 'rate_limit',
       reason: 'limit',
@@ -803,8 +807,12 @@ describe('Manager 错误停止与自动重试', () => {
       at: now - 5000,
     });
     await m.pollRetries();
-    expect(sendCalls).toHaveLength(1);
-    expect(sendCalls[0]).toEqual({ id: SID, cwd: dir, text: retryPromptText('rate_limit'), opts: { source: 'system' } });
+    expect(host.runners).toHaveLength(1);
+    const runner = host.last(SID);
+    expect(runner.sessionId).toBe(SID);
+    expect(runner.cwd).toBe(dir);
+    expect(runner.sends).toHaveLength(1);
+    expect(runner.sends[0]).toMatchObject({ text: retryPromptText('rate_limit'), source: 'system' });
     expect(m.knownCwd(SID)).toBe(dir);
     expect(stops.get(SID)).toEqual({
       kind: 'rate_limit',
@@ -852,7 +860,8 @@ describe('Manager 错误停止与自动重试', () => {
     clientMsgs.length = 0;
     await m.pollRetries();
     expect(clientMsgs).toHaveLength(0);
-    expect(sendCalls).toHaveLength(1);
+    expect(host.runners).toHaveLength(1);
+    expect(runner.sends).toHaveLength(1);
 
     await m.shutdown(100);
   });

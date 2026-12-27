@@ -9,6 +9,7 @@ import type {
   ScheduleTaskSpec,
   ScheduleVaultRef,
 } from '@cosyee/shared';
+import { scheduledViaSession } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { Button, Chip, Dialog, IconButton, SegmentedControl, Select, Switch, TextField } from '../kit';
 import type { ModelSources } from '../context/ModelRoutePicker';
@@ -236,7 +237,7 @@ export function TaskForm({ initial, editing, modelSources, sessions, machines, p
                   <TextField id="cz-task-acwd" value={p.cwd} invalid={!!errors.cwd} placeholder="F:/projects/app" onChange={(e) => setPayload({ ...p, cwd: e.target.value })} />
                 </Field>
               )}
-              {p.backend !== 'claude' && (
+              {!scheduledViaSession(p.backend) && (
                 <label className="cz-tasks-form__switch">
                   <Switch size="sm" checked={!!p.readOnly} onCheckedChange={(v) => setPayload({ ...p, readOnly: v || undefined })} />
                   <span>只读运行（尽力拦写入，不保证拦住）</span>

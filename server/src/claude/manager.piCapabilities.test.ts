@@ -11,7 +11,6 @@ import { Sessions } from '../sessions.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { StopStore } from '../stops.js';
-import { QueueStore } from './queueStore.js';
 import { testDual } from '../engine/testing/testDual.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
@@ -29,7 +28,7 @@ function fixture(hasGeneration = true) {
   const capabilities = new CapabilityService({ state: dir, generation: hasGeneration ? () => live.generation : undefined });
   const manager = new Manager({
     dual: testDual(),
-    capabilities, sessionStore, dots, sessions: new Sessions(dots), queues: new QueueStore(dir),
+    capabilities, sessionStore, dots, sessions: new Sessions(dots),
     stops: new StopStore(state), engineAccount: () => live, engineLoggedIn: () => live.enabled, deferRecover: true, retryPollMs: 0,
   });
   sessionStore.bind(id, { engine: 'pi', accountId: account.id });

@@ -918,7 +918,7 @@ describe('SessionStore', () => {
 
     // Seed engine DB with a non-Claude fork intent + a normal handoff intent
     const seedDual = testDual({ database: dbFile });
-    const seedStore = seedDual.queue.store;
+    const seedStore = seedDual.local.store;
     seedStore.save({
       sessionId: childId,
       kind: 'chat',
@@ -962,10 +962,10 @@ describe('SessionStore', () => {
     });
     expect(() => manager1['recoverOperations']()).not.toThrow();
     // Fork intent preserved and marked unread
-    expect(dual1.queue.store.intents('fork', childId)).toHaveLength(1);
+    expect(dual1.local.store.intents('fork', childId)).toHaveLength(1);
     expect(state1.state.unread[childId]).toBe(true);
     // Handoff intent still recovered (moved to lost + marked unread)
-    expect(dual1.queue.store.intents('handoff', handoffId)[0]?.step).toBe('lost');
+    expect(dual1.local.store.intents('handoff', handoffId)[0]?.step).toBe('lost');
     await manager1.shutdown();
     await dual1.dispose();
 
@@ -1002,7 +1002,7 @@ describe('SessionStore', () => {
     const state = openState(path.join(dir, 'state.json'));
     const dots = new DotState(state);
     const dual = testDual({ database: path.join(dir, 'engine.db') });
-    const db = dual.queue.store;
+    const db = dual.local.store;
     db.intent(broken, kind, 'copied', { from: 'a', target: 'b', cwd: dir, nativeId: 'n' });
     db.intent(handoffId, 'handoff', 'writing', { cwd: dir });
     const manager = new Manager({
@@ -1034,7 +1034,7 @@ describe('SessionStore', () => {
     const state = openState(path.join(dir, 'state.json'));
     const sessionStore = new SessionStore({ state, enginesFile: path.join(dir, 'session-engines.json'), log: () => {} });
     const dual = testDual({ database: path.join(dir, 'engine.db') });
-    const db = dual.queue.store;
+    const db = dual.local.store;
     for (const id of [same, stale, child]) {
       db.save({
         sessionId: id, kind: 'chat', cwd: dir, model: 'gpt-5',

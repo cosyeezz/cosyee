@@ -3,11 +3,11 @@ import {
   effortToPiLevel,
   effortsForLevels,
   fitPiLevel,
+  parsePiModelList,
   parsePiThinkingLevels,
   piLevelToEffort,
   supportedPiLevels,
 } from '../engine/adapters/pi/levels.js';
-import { parsePiModels } from './parse/pi.js';
 
 const MODELS = {
   models: [
@@ -29,8 +29,8 @@ describe('思考强度与模型列表', () => {
     expect(supportedPiLevels({ reasoning: true, thinkingLevelMap: { xhigh: 'x', minimal: null } })).toEqual(['off', 'low', 'medium', 'high', 'xhigh']);
   });
 
-  it('parsePiModels 只取账号提供方的模型，effortsForLevels 给出可选强度', () => {
-    const ms = parsePiModels(MODELS, 'prov');
+  it('parsePiModelList 只取账号提供方的模型，effortsForLevels 给出可选强度', () => {
+    const ms = parsePiModelList(MODELS, 'prov');
     expect(ms.map((m) => m.id)).toEqual(['m-think', 'm-plain']);
     expect(ms[0]).toMatchObject({ id: 'm-think', name: 'Think' });
     expect(effortsForLevels(ms[0]!.levels)).toContain('xhigh');
@@ -38,7 +38,7 @@ describe('思考强度与模型列表', () => {
   });
 
   it('fitPiLevel 落到最近的支持档；不支持强度返回 null', () => {
-    const [think, plain] = parsePiModels(MODELS, 'prov');
+    const [think, plain] = parsePiModelList(MODELS, 'prov');
     expect(fitPiLevel(think, 'xhigh')).toBe('xhigh');
     expect(fitPiLevel(think, 'max')).toBe('xhigh');
     expect(fitPiLevel(plain, 'high')).toBeNull();
@@ -55,7 +55,7 @@ describe('思考强度与模型列表', () => {
         effortDescriptions: { off: '关闭', high: '高强度' },
       },
     };
-    const ms = parsePiModels(MODELS, 'prov', caps);
+    const ms = parsePiModelList(MODELS, 'prov', { capabilities: caps });
     expect(ms[0]).toMatchObject({
       id: 'm-think',
       levels: ['high', 'off'],
@@ -65,19 +65,19 @@ describe('思考强度与模型列表', () => {
     });
     expect(effortsForLevels(ms[0]!.levels)).toEqual(['high', 'none']);
     // 默认档不在交集内时不冒充支持
-    const bad = parsePiModels(MODELS, 'prov', { 'm-think': { levels: ['low', 'high'], defaultEffort: 'max' } })[0]!;
+    const bad = parsePiModelList(MODELS, 'prov', { capabilities: { 'm-think': { levels: ['low', 'high'], defaultEffort: 'max' } } })[0]!;
     expect(bad.defaultEffort).toBeUndefined();
-    const plainCaps = parsePiModels(MODELS, 'prov', { 'm-plain': { levels: ['high'], defaultEffort: 'high' } })
+    const plainCaps = parsePiModelList(MODELS, 'prov', { capabilities: { 'm-plain': { levels: ['high'], defaultEffort: 'high' } } })
       .find((m) => m.id === 'm-plain')!;
     expect(plainCaps.defaultEffort).toBeUndefined();
     expect(effortsForLevels(plainCaps.levels)).toEqual([]);
   });
 
   it('当前模型 RPC 空级别不回填默认档；单个非 off 支持档不丢；非推理仅 off', () => {
-    const empty = parsePiModels(MODELS, 'prov', undefined, { model: 'm-think', levels: [] })[0]!;
+    const empty = parsePiModelList(MODELS, 'prov', { current: { model: 'm-think', levels: [] } })[0]!;
     expect(empty.levels).toEqual([]);
     expect(effortsForLevels(empty.levels)).toEqual([]);
-    const single = parsePiModels({
+    const single = parsePiModelList({
       models: [{
         id: 's', provider: 'prov', reasoning: true,
         thinkingLevelMap: { off: null, minimal: null, low: null, medium: null },
@@ -86,7 +86,7 @@ describe('思考强度与模型列表', () => {
     expect(single.levels).toEqual(['high']);
     expect(effortsForLevels(single.levels)).toEqual(['high']);
     expect(fitPiLevel(single, 'high')).toBe('high');
-    const nonReasoning = parsePiModels(MODELS, 'prov', undefined, { model: 'm-think', levels: ['off'] })[0]!;
+    const nonReasoning = parsePiModelList(MODELS, 'prov', { current: { model: 'm-think', levels: ['off'] } })[0]!;
     expect(nonReasoning.levels).toEqual(['off']);
     expect(effortsForLevels(nonReasoning.levels)).toEqual([]);
   });
@@ -94,10 +94,10 @@ describe('思考强度与模型列表', () => {
   it('动态新原生档位不受固定常量白名单限制；非当前模型优先使用 thinkingLevelMap 动态键', () => {
     expect(effortToPiLevel('turbo' as any)).toBe('turbo');
     expect(parsePiThinkingLevels({ levels: ['off', 'low', 'turbo'] })).toEqual(['off', 'low', 'turbo']);
-    const current = parsePiModels(MODELS, 'prov', undefined, { model: 'm-think', levels: ['off', 'low', 'turbo'] })[0]!;
+    const current = parsePiModelList(MODELS, 'prov', { current: { model: 'm-think', levels: ['off', 'low', 'turbo'] } })[0]!;
     expect(current.levels).toEqual(['off', 'low', 'turbo']);
     expect(effortsForLevels(current.levels)).toEqual(['none', 'low', 'turbo']);
-    const metadata = parsePiModels({
+    const metadata = parsePiModelList({
       models: [{
         id: 'future', provider: 'prov', reasoning: true,
         thinkingLevelMap: { off: 'off', minimal: null, low: 'low', medium: null, high: 'high', turbo: 'turbo' },

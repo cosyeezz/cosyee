@@ -10,7 +10,7 @@ import { CodexSession, codexAutoCompactLimit, configFor } from './codex/driver.j
 import { AgySession } from './agy/driver.js';
 import { PiSession } from './pi/driver.js';
 import { AcpSession } from './acp/driver.js';
-import { AgyUsageAdapter } from './agy/usage.js';
+import { AgyUsage } from './agy/usage.js';
 import { pluginEntries } from './dsh/plugin.js';
 
 function fakeCtx(): DriverContext {
@@ -195,7 +195,7 @@ describe('ClaudeSession：实测窗口不被 result/assistant 的目录或推断
 
 describe('CodexSession：compactAt 与命令行参数一致且实测窗口不被后续缺失覆盖', () => {
   it('目录窗口与模型推断不同时，命令行 model_auto_compact_token_limit 等于上报的 compactAt', () => {
-    const spec = fakeSpec('codex', 'gpt-5.4'); // contextWindowOf('gpt-5.4') = 272_000
+    const spec = fakeSpec('codex', 'gpt-5.4');
     const catalog: EngineModel[] = [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: [], contextWindow: 400_000 }];
     const cfg = configFor(spec, '');
     const events: DriverEvent[] = [];
@@ -281,19 +281,19 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
     const priv = s as unknown as {
       native: { kind: string; id: string };
       turn: { turnId: string; messages: unknown[] };
-      meter: AgyUsageAdapter;
+      meter: AgyUsage;
       watch(): void;
       settle(): void;
     };
     priv.native = { kind: 'session', id: 's1' };
     priv.turn = { turnId: 't1', messages: [] };
-    priv.meter = new AgyUsageAdapter({ sessionId: 'acc-1:s1', model: 'claude-opus-4-6' });
+    priv.meter = new AgyUsage({ sessionId: 'acc-1:s1', model: 'claude-opus-4-6' });
     priv.watch = () => {};
     priv.settle = () => {};
 
     s.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 40_000, size: 200_000 } });
     // 新一轮 meter 重置，且后续 usage_update 缺 size
-    priv.meter = new AgyUsageAdapter({ sessionId: 'acc-1:s1', model: 'claude-opus-4-6' });
+    priv.meter = new AgyUsage({ sessionId: 'acc-1:s1', model: 'claude-opus-4-6' });
     s.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 50_000, size: 0 } });
 
     const ctxEvents = events.filter(e => e.kind === 'context').map(e => e.data as EngineContextUsage);
@@ -301,6 +301,23 @@ describe('AgySession / PiSession / AcpSession：低优先级不覆盖已有实�
     expect(ctxEvents[0]!.windowTokens).toBe(200_000);
     expect(ctxEvents[1]!.windowTokens).toBe(200_000);
     expect(ctxEvents[1]!.windowSource).toBe('measured');
+  });
+
+  it('PiSession：目录未知时按模型推算窗口，实测优先', async () => {
+    const spec = fakeSpec('pi', 'claude-sonnet-4-5');
+    const events: DriverEvent[] = [];
+    const s = new PiSession(fakeCtx(), { command: 'pi' }, spec, e => events.push(e), '/tmp');
+    const priv = s as unknown as {
+      rpc: { request(): Promise<Record<string, unknown>> };
+      record(u: Record<string, unknown>): void;
+    };
+    priv.record({ input: 100, output: 50, cacheRead: 300, cacheWrite: 100, reasoning: 20 });
+    const ctx = events.find(e => e.kind === 'context')?.data as EngineContextUsage;
+    expect(ctx.windowTokens).toBe(200_000);
+    expect(ctx.usedTokens).toBe(550);
+    expect(events.find(e => e.kind === 'usage')?.data).toMatchObject({ model: 'claude-sonnet-4-5' });
+    priv.rpc = { request: async () => ({ contextUsage: { tokens: 550, contextWindow: 64_000 } }) };
+    expect((await s.context())?.windowTokens).toBe(64_000);
   });
 
   it('PiSession：context() 拿到实测窗口后，record() 不以目录/推断窗口覆盖', async () => {

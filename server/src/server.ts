@@ -57,7 +57,7 @@ import { Manager, RESUME_STAGGER_MS } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
 import { SessionStore } from './session/store.js';
 import { isAcpEngine, type EngineId } from './engine/types.js';
-import { cachedMappedDelegateModels } from './delegate/parse/claude.js';
+import { cachedMappedDelegateModels } from './engine/host/claudeDelegateProtocol.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { KiroCli } from './delegate/kirocliCli.js';
 import { KirocliAccountSource } from './accounts/kirocli-env.js';
@@ -1171,6 +1171,13 @@ async function assembleServer(
       piLaunch: localPi?.piLaunch ?? placement.piLaunch,
       codexGuest: placement.codexGuest,
       claudeGuest: guests?.claudeGuest,
+      ...(owned && { mailboxVm: { host: owned.vm, usesVm: (id: string) => {
+        const { engine, accountId } = sessionStore.binding(id);
+        // 首条消息已受理、绑定还没落盘时按受理时记下的账号判断。
+        const first = accountId ? undefined : dual.opened?.mailbox.opening(id);
+        const account = accountId ?? first?.accountId;
+        return !!account && accountsOpen() && isVmAccount(first?.engine ?? engine)(account);
+      } } }),
       database: engineDatabase };
   }, () => mainPlugins.directory(), engineDatabase);
   engineRuntime = () => dual.opened;
@@ -3069,19 +3076,31 @@ async function assembleServer(
   }
   collabPeers.start();
   collabMailbox.start();
+  // 恢复失败不能让待发消息停到下次重启，间隔加倍重试；服务关闭后不再继续。
+  async function untilDone(run: () => Promise<void>): Promise<boolean> {
+    for (let wait = 1000; !stopping && accountsOpen(); wait = Math.min(wait * 2, 60_000)) {
+      try { await run(); return !stopping && accountsOpen(); }
+      catch (error) { console.error('[server] 会话恢复未完成，稍后重试', error); }
+      await new Promise<void>(resolve => { setTimeout(resolve, wait).unref(); });
+    }
+    return false;
+  }
+  dual.whenReady(() => { void untilDone(() => manager.openMailbox()); });
   const ready = waitProxyReady({ timeoutMs: Infinity });
   // 本机密钥可解开内核订阅，只有远端探测与同步等待网关。
   void vault.start(ready);
   function startAutoWork(): void {
     if (stopping || !accountsOpen()) return;
     evolve.startUpstreamCheck();
-    const recover = () => {
-      if (stopping || !accountsOpen()) return;
-      manager.startRecovery();
+    const recover = async () => {
+      if (!await untilDone(() => manager.startRecovery())) return;
       manager.recoverInterruptedDelegates();
+      // 两者都要看哪些会话正在续跑，须等恢复安排完。
+      void collabExecutor.scanOnStartup().catch(() => {});
+      void rebuild.deliverStartupNoticeIfNotResuming();
     };
     // 引擎打不开时先不恢复旧会话，等它可用后补上。
-    dual.whenReady(() => queueMicrotask(recover));
+    dual.whenReady(() => { void recover(); });
     pricing.start?.();
     components.start();
     vaultSnapshots.start();
@@ -3099,8 +3118,6 @@ async function assembleServer(
     scheduleService.start();
     accountSnapshots.start();
     scheduler.start();
-    void collabExecutor.scanOnStartup().catch(() => {});
-    void rebuild.deliverStartupNoticeIfNotResuming();
   }
   void ready.then(startAutoWork);
 

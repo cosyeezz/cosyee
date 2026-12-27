@@ -17,8 +17,8 @@ import {
 } from '@cosyee/shared';
 import { type ApiConfig } from '../../accounts/api-config.js';
 import { type Json } from '../../transcript.js';
-import { type BackendRunOptions } from '../backend.js';
-import { nativeCompactTokens } from '../../engine/shared/compact.js';
+import { type BackendRunOptions } from '../../delegate/backend.js';
+import { nativeCompactTokens } from '../shared/compact.js';
 
 const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 

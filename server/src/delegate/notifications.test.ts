@@ -74,10 +74,8 @@ it('投递未受理时保留通知；补投确认只写一次，读完仍可再�
   expect(jobs.pendingNotifications()).toEqual([]);
   expect(jobs.unreadResultIds(source)).toEqual([n.resultId]);
   expect(jobs.unreadResultIds(target)).toEqual([]);
-  expect(jobs.compactNote()).toContain(n.resultId);
   const first = read(n);
   expect(jobs.unreadResultIds(source)).toEqual([]);
-  expect(jobs.compactNote()).toBeNull();
   expect((await first).content[0].text).toContain('完整正文');
   expect((await read(n)).content[0].text).toContain('完整正文');
   await jobs.flushPersist();

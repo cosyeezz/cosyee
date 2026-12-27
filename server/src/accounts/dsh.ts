@@ -95,7 +95,6 @@ interface StatusCache {
   /** 探测结论：false = 服务端说凭据失效；null = 没法确认（自定义 Base URL） */
   valid: boolean | null;
   contact: string | null;
-  quota: DshQuota | null;
   at: number;
   ok: boolean;
   /** 探测时凭据文件的指纹：文件变了（重新登录）就作废结论 */
@@ -197,6 +196,8 @@ export class DshAccounts {
   private pendingLogin?: LoginTarget | null;
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
+  private quotaRunner?: import('./account-collector.js').QuotaRunner;
+  bindQuotaRunner(run: import('./account-collector.js').QuotaRunner) { this.quotaRunner = run; }
   private readonly probing = new Map<string, { generation: number; credKey: string; result: Promise<boolean> }>();
   private readonly testing = new Map<string, SharedProbe<AccountTestResult>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
@@ -289,12 +290,10 @@ export class DshAccounts {
     return readDshCredentials(a.dir);
   }
 
-  // 仅在本进程比较请求所用凭据，随机密钥使摘要不能跨进程关联或用于账号判重。
-  private readonly evidenceKey = crypto.randomBytes(32);
-
+  // 平台钱包要在重启后复核同一份凭据；仅比较证据，不用它判重。
   private evidence(dir: string, creds = readDshCredentials(dir), meta = readDshAccountMeta(dir)): string {
     if (!creds?.authMode) return '';
-    return crypto.createHmac('sha256', this.evidenceKey)
+    return crypto.createHash('sha256')
       .update(JSON.stringify([creds.authMode, creds.authMode === 'account' ? creds.token : creds.apiKey,
         creds.deviceId, meta?.method, meta?.baseUrl])).digest('hex');
   }
@@ -304,6 +303,10 @@ export class DshAccounts {
     const st = lstat(path.join(dir, DSH_CRED_FILE));
     const config = lstat(path.join(dir, DSH_ACCOUNT_META_FILE));
     return evidence && st ? `${st.mtimeMs}:${st.size}:${config?.mtimeMs ?? 0}:${evidence}` : '';
+  }
+
+  private walletCredential(key: string): string {
+    return crypto.createHash('sha256').update(key).digest('hex');
   }
 
   /** 进程创建时捕获。短令牌变化只令旧进程失去回写资格，不改变账号身份。 */
@@ -427,20 +430,36 @@ export class DshAccounts {
     return run;
   }
 
-  /** 重启后虚拟机可能还没开，只展示数据库里同一行的旧余额，不当成新采样。 */
-  private savedQuota(a: StoredAccount): DshQuota | null {
-    if (this.place(a.id) !== 'vm' || this.cache.has(a.id) || !a.identityHash) return null;
+  private walletState(dir: string, row?: AccountRecord) {
+    const creds = readDshCredentials(dir);
+    const meta = readDshAccountMeta(dir);
+    const cached = row && this.cache.get(row.id);
+    const digest = row?.observation?.walletCredential;
+    const key = cached || digest ? this.credKey(dir, creds, meta) : '';
+    const c = cached && cached.generation === row?.generation && key && cached.credKey === key ? cached : undefined;
+    const loggedIn = !!creds?.authMode && c?.valid !== false;
+    const matches = creds?.authMode === 'account' ? key && digest === this.walletCredential(key)
+      : creds?.apiKey && !meta?.baseUrl && hashDshApiKey(creds.apiKey) === row?.identityHash;
+    const quota = row && loggedIn && matches ? observedQuota(row) : null;
+    return { creds, meta, c, loggedIn, quota };
+  }
+
+  walletVisible(row: AccountRecord, dir: string): boolean {
+    return !!this.walletState(dir, row).quota;
+  }
+
+  private listState(a: StoredAccount) {
     const row = this.db.get({ family: 'dsh', id: a.id });
-    return row?.dir === a.dir ? observedQuota(row) : null;
+    const current = row?.dir === a.dir && row.removedAt === null && row.identityHash === a.identityHash;
+    return this.walletState(a.dir, current ? row : undefined);
   }
 
   /** 余额快照（账本采集用）：只给已登录、读到过余额的账号 */
   quotaSnapshots(): { id: string; label: string; quota: DshQuota }[] {
     const out: { id: string; label: string; quota: DshQuota }[] = [];
     for (const a of this.s.list) {
-      const c = this.currentCache(a);
-      const quota = c?.quota ?? this.savedQuota(a);
-      if (!quota || !this.isLoggedIn(a)) continue;
+      const { c, quota } = this.listState(a);
+      if (!quota) continue;
       out.push({ id: a.id, label: a.label || c?.contact || a.id, quota });
     }
     return out;
@@ -454,7 +473,7 @@ export class DshAccounts {
 
   /** 委派跑完一轮：余额标记过期；距上次轮末查询满 3 分钟才后台重读 */
   refreshAfterRun(id: string): void {
-    if (!this.supportsSnapshotRefresh(id) || this.isLoggingIn(id)) return;
+    if (!this.quotaRunner || !this.supportsSnapshotRefresh(id) || this.isLoggingIn(id)) return;
     const row = this.db.get({ family: 'dsh', id });
     if (!row?.dir || row.disabled || row.hiddenIdentity || row.removedAt !== null) return;
     this.noteRun(id);
@@ -462,18 +481,15 @@ export class DshAccounts {
     const prev = this.lastRunRefresh.get(id);
     if (prev?.generation === row.generation && now - prev.at < RUN_REFRESH_GAP_MS) return;
     this.lastRunRefresh.set(id, { generation: row.generation, at: now });
-    void this.refreshSnapshot(id, row.generation, new AbortController().signal);
+    void this.scheduleRefresh(id, row.generation);
   }
 
   private partition(installed: boolean, opts: { probe?: boolean } = {}): { kept: DshAccountEntry[]; hiddenIds: string[] } {
     const active = this.activeId(installed);
     const rows = this.s.list.filter(a => installed || this.place(a.id) === 'vm').map((a, idx) => {
-      const creds = this.creds(a);
-      const meta = readDshAccountMeta(a.dir);
-      const c = this.currentCache(a);
+      const { creds, meta, c, loggedIn, quota } = this.listState(a);
       if (opts.probe && creds?.authMode && this.shouldProbe(c, a.dir, creds)) void this.triggerRefresh(a.id);
       const authMode = creds?.authMode ?? meta?.method ?? null;
-      const loggedIn = this.isLoggedIn(a);
       return {
         idx,
         createdAt: a.createdAt,
@@ -489,7 +505,7 @@ export class DshAccounts {
           email: authMode === 'account' ? (c?.contact ?? null) : null,
           authMode,
           baseUrl: authMode === 'apiKey' ? baseUrlDisplay(meta?.baseUrl ?? null) : null,
-          quota: loggedIn ? (c?.quota ?? this.savedQuota(a)) : null,
+          quota,
         } satisfies DshAccountEntry,
       };
     });
@@ -562,7 +578,12 @@ export class DshAccounts {
   async triggerRefresh(id: string): Promise<void> {
     if (this.disposed || !ACCOUNT_ID_RE.test(id)) return;
     const row = this.db.get({ family: 'dsh', id });
-    if (row && row.removedAt === null && !row.disabled) await this.refreshSnapshot(id, row.generation, new AbortController().signal);
+    if (row && row.removedAt === null && !row.disabled) await this.scheduleRefresh(id, row.generation);
+  }
+
+  private scheduleRefresh(id: string, generation: number) {
+    const run = (signal: AbortSignal) => this.refreshSnapshot(id, generation, signal);
+    return this.quotaRunner?.(id, generation, false, run);
   }
 
   async refreshSnapshot(id: string, generation: number, signal: AbortSignal): Promise<boolean> {
@@ -596,12 +617,19 @@ export class DshAccounts {
       const revision = this.db.revision;
       const current = this.db.get(key);
       if (!current || current.generation !== generation || current.place !== row.place || current.disabled || current.removedAt !== null
-        || current.hiddenIdentity || current.dir !== dir || current.identityHash !== row.identityHash
-        || (current.observation?.login.checkedAt ?? -1) > at
-        || (current.observation?.quota.checkedAt ?? -1) > at) return false;
+        || current.hiddenIdentity || current.dir !== dir || current.identityHash !== row.identityHash) return false;
       const ok = res.kind === 'ok';
       const confirmed = ok ? apiHash ?? res.identityHash : null;
-      if (confirmed && ((row.identityHash && confirmed !== row.identityHash) || this.db.byIdentity('dsh', confirmed).some(a => a.id !== id && this.place(a.id) === row.place))) return false;
+      if (confirmed && row.identityHash && confirmed !== row.identityHash) {
+        if (current.observation?.walletCredential === this.walletCredential(credKey)) {
+          this.db.write([{ op: 'observe', key, generation, value: { at, walletCredential: null } }], revision);
+          this.cache.delete(id);
+          this.deps.onChanged?.();
+        }
+        return false;
+      }
+      if ((current.observation?.login.checkedAt ?? -1) > at || (current.observation?.quota.checkedAt ?? -1) > at) return false;
+      if (confirmed && this.db.byIdentity('dsh', confirmed).some(a => a.id !== id && this.place(a.id) === row.place)) return false;
       if (ok && res.loggedIn && !confirmed) return false;
       // 平台未确认身份时不写新余额；已登记的客体账号仍记录失败时间。
       if (!ok && authMode === 'account' && (!vm || !row.identityHash)) return false;
@@ -613,7 +641,8 @@ export class DshAccounts {
         at, authMode, origin: baseUrl ? new URL(baseUrl).origin : undefined,
         login: ok ? { status: res.loggedIn ? 'loggedIn' as const : 'invalid' as const } : undefined,
         email: ok ? res.contact ?? undefined : undefined,
-        ...(ok && res.quota ? { quota: res.quota } : { quotaFailed: quotaCapable }),
+        ...(ok && res.quota ? { quota: res.quota,
+          walletCredential: authMode === 'account' ? this.walletCredential(credKey) : undefined } : { quotaFailed: quotaCapable }),
       };
       this.db.write([
         ...(register ? [{ op: 'patch' as const, key, patch: { identityHash: confirmed } }] : []),
@@ -621,26 +650,27 @@ export class DshAccounts {
       ], revision);
       const cached = this.cache.get(id);
       const prev = cached?.generation === nextGeneration && cached.credKey === credKey ? cached : undefined;
-      const oldQuota = prev?.quota ?? (vm && !cached ? observedQuota(current) : null);
+      const oldQuota = observedQuota(current);
       const next: StatusCache =
         res.kind === 'ok'
           ? {
               generation: nextGeneration,
               valid: res.loggedIn,
               contact: res.contact ?? prev?.contact ?? null,
-              quota: res.quota ?? oldQuota,
               at: this.now(),
               ok: !vm || !quotaCapable || !res.loggedIn || !!res.quota,
               credKey,
             }
-          : { generation: nextGeneration, valid: prev?.valid ?? null, contact: prev?.contact ?? null, quota: oldQuota, at: this.now(), ok: false, credKey };
+          : { generation: nextGeneration, valid: prev?.valid ?? null, contact: prev?.contact ?? null, at: this.now(), ok: false, credKey };
       this.cache.set(id, next);
+      const saved = this.db.get(key);
+      const quota = saved && observedQuota(saved);
       const changed =
         !prev ||
         prev.valid !== next.valid ||
         prev.contact !== next.contact ||
-        JSON.stringify(prev.quota?.wallets ?? null) !== JSON.stringify(next.quota?.wallets ?? null) ||
-        (prev.quota?.available ?? null) !== (next.quota?.available ?? null);
+        JSON.stringify(oldQuota?.wallets ?? null) !== JSON.stringify(quota?.wallets ?? null) ||
+        (oldQuota?.available ?? null) !== (quota?.available ?? null);
       if (changed) this.deps.onChanged?.();
       return res.kind === 'ok' && (!quotaCapable || !res.loggedIn || !!res.quota);
     })().catch(() => false).finally(() => {
@@ -1038,7 +1068,7 @@ export class DshAccounts {
           this.lastTests.delete(id);
           this.lastRunRefresh.delete(id);
         }
-        this.cache.set(id, { generation, valid: true, contact, quota, at: quota ? at : 0, ok: true, credKey: this.credKey(dir) });
+        this.cache.set(id, { generation, valid: true, contact, at: quota ? at : 0, ok: true, credKey: this.credKey(dir) });
         this.deps.onChanged?.();
       },
     };

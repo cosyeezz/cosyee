@@ -1,6 +1,6 @@
 import type { AccountKey, UnifiedQuotaSnapshot } from '@cosyee/shared';
 import { mergeClaudeEvent } from '../usage.js';
-import { fullSample } from './account-observation.js';
+import { freshFullQuota, fullSample, QUOTA_RETRY_MS } from './account-observation.js';
 import type { AccountService } from './account-service.js';
 
 type Result = UnifiedQuotaSnapshot & { stale: boolean };
@@ -15,8 +15,6 @@ function waitFor(result: Promise<Result>, signal: AbortSignal | undefined, old: 
   });
 }
 type Options = { refresh?: boolean; turn?: boolean; signal?: AbortSignal };
-const TTL = 60_000;
-const RETRY = 30_000;
 const TURN = 180_000;
 
 /** epoch 随账号换代销毁；请求结束只保留失败时间，不缓存额度。 */
@@ -31,7 +29,7 @@ export class QuotaService {
     const now = this.now();
     const snapshot = row.unifiedQuota;
     const { at, sample } = fullSample(row);
-    const stale = at === null || sample.status !== 'ok' || now - at >= TTL || (this.failed.get(epoch) ?? -1) >= at;
+    const stale = at === null || sample.status !== 'ok' || !freshFullQuota(at, now) || (this.failed.get(epoch) ?? -1) >= at;
     return { ...snapshot, stale };
   }
 
@@ -46,7 +44,7 @@ export class QuotaService {
     const { at: full, sample } = fullSample(source.row);
     if (!refresh) {
       const failed = this.failed.get(epoch) ?? (sample.status === 'failed' ? sample.checkedAt : null);
-      if (failed != null && now - failed < RETRY) return old;
+      if (failed != null && now - failed < QUOTA_RETRY_MS) return old;
       if (turn ? full !== null && now - full < TURN : !old.stale) return old;
     }
     const work = this.accounts.collectQuota(key, generation, refresh).then(ok => {

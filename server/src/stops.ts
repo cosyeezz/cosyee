@@ -224,16 +224,36 @@ export class StopStore {
     }
   }
 
+  // 对外仍只给副本。即使内容相同，清除再写也不是发起重试时的那条记录。
+  private readonly originals = new WeakMap<StopInfo, StopInfo>();
+
+  private snapshot(info: StopInfo): StopInfo {
+    const copy = cloneStop(info);
+    this.originals.set(copy, info);
+    return copy;
+  }
+
+  isCurrent(sessionId: string, snapshot: StopInfo): boolean {
+    const current = this.store.state.stops[sessionId];
+    return !!current && this.originals.get(snapshot) === current;
+  }
+
   get(sessionId: string): StopInfo | null {
     const info = this.store.state.stops[sessionId];
-    return info ? cloneStop(info) : null;
+    return info ? this.snapshot(info) : null;
   }
 
   set(sessionId: string, info: StopInfo): void {
+    this.writeSnapshot(sessionId, info);
+  }
+
+  /** 先捕获写入对象，再通知；监听器同步重排时返回的副本会立即失效。 */
+  writeSnapshot(sessionId: string, info: StopInfo): StopInfo {
     const next = cloneStop(info);
     this.store.state.stops[sessionId] = next;
     this.store.save();
     this.notify(sessionId, next);
+    return this.snapshot(next);
   }
 
   clear(sessionId: string): boolean {
@@ -247,7 +267,7 @@ export class StopStore {
   list(): StopEntry[] {
     return Object.entries(this.store.state.stops).map(([sessionId, info]) => ({
       sessionId,
-      info: cloneStop(info),
+      info: this.snapshot(info),
     }));
   }
 }

@@ -77,7 +77,7 @@ export interface UseSessionAccountArgs {
 }
 
 interface DialogState {
-  session: SessionSummary;
+  sessionId: string;
   initial: string | null;
 }
 
@@ -122,7 +122,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
 
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const openDialog = useCallback((s: SessionSummary, initial: string | null) => {
-    setDialog({ session: s, initial });
+    setDialog({ sessionId: s.id, initial });
   }, []);
 
   // 打开绑定了已移除账号的会话时自动弹一次切换框（每次打开该会话最多一次）
@@ -154,12 +154,13 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     }).catch(() => ({} as HandoffPrefs));
   }, []);
   // 交接框：prefs 读到后才渲染（框内默认值只在打开时算一次）
-  const [handoff, setHandoff] = useState<{ session: SessionSummary; pref: HandoffPrefs | null; mode: 'run' | 'settings' } | null>(null);
+  const [handoff, setHandoff] = useState<{ sessionId: string; pref: HandoffPrefs | null; mode: 'run' | 'settings' } | null>(null);
   const openHandoff = useCallback((s: SessionSummary, mode: 'run' | 'settings' = 'run') => {
     const epoch = identityEpoch.current;
-    setHandoff({ session: s, pref: null, mode });
+    const sessionId = s.id;
+    setHandoff({ sessionId, pref: null, mode });
     void loadPrefs().then((p) => {
-      if (epoch === identityEpoch.current) setHandoff((h) => (h && h.session.id === s.id ? { ...h, pref: p } : h));
+      if (epoch === identityEpoch.current) setHandoff((h) => (h && h.sessionId === sessionId ? { ...h, pref: p } : h));
     });
   }, [loadPrefs]);
   const multi = !!list && selectable.length >= 2;
@@ -529,7 +530,14 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
   );
 
   // 侧栏也能打开其他引擎会话的换号框，以目标会话为准。
-  const dialogEngine = dialog?.session.engine ?? dialog?.session.config?.engine ?? 'claude';
+  const lookup = (id: string) => current?.id === id ? current : findSession(id);
+  const dialogSession = dialog && lookup(dialog.sessionId);
+  const handoffSession = handoff && lookup(handoff.sessionId);
+  useEffect(() => {
+    if (dialog && !dialogSession) setDialog(null);
+    if (handoff && !handoffSession) setHandoff(null);
+  }, [dialog, dialogSession, handoff, handoffSession]);
+  const dialogEngine = dialogSession ? sessionEngine(dialogSession) : 'claude';
   const foreign = !usesAccountCatalog(dialogEngine);
   const dialogAccounts = lists[dialogEngine];
   useLayoutEffect(() => {
@@ -559,8 +567,8 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
   };
 
   let dialogNode: ReactNode = null;
-  if (dialog) {
-    const s = findSession(dialog.session.id) ?? dialog.session;
+  if (dialog && dialogSession) {
+    const s = dialogSession;
     const isCurrent = s.id === curId;
     const candidates = dialogAccounts?.list ?? [];
     const from = s.account ?? candidates.find((a) => a.active)?.id ?? null;
@@ -602,7 +610,7 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
     );
   }
 
-  const handoffEngine = handoff?.session.engine ?? handoff?.session.config?.engine ?? 'claude';
+  const handoffEngine = handoffSession ? sessionEngine(handoffSession) : 'claude';
   const handoffAccounts = lists[handoffEngine];
   // 各引擎共用快照，停用的不列出；能不能用仍按账号自身的登录状态。
   const handoffOptions = (e: EngineId, data: EngineAccountList | null, from?: string): HandoffAccountOption[] | null => {
@@ -629,8 +637,8 @@ export function useSessionAccount({ engine = 'claude', accounts, engineAccounts,
   };
 
   let handoffNode: ReactNode = null;
-  if (handoff && handoff.pref) {
-    const s = findSession(handoff.session.id) ?? handoff.session;
+  if (handoff?.pref && handoffSession) {
+    const s = handoffSession;
     const isCurrent = s.id === curId;
     const choices = handoffAccounts?.list.filter(a => !a.disabled) ?? [];
     const from = s.account ?? choices.find(a => a.active)?.id ?? choices[0]?.id ?? null;

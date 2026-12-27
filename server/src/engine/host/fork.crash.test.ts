@@ -8,7 +8,7 @@ beforeEach(() => { f = crashFixture('codex'); });
 afterEach(async c => { if (c.task.result?.state === 'fail') console.log(JSON.stringify(f.dump(), null, 1)); await f.dispose(); });
 
 const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
-const idle = (h: Host) => until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID)
+const idle = (h: Host) => until(() => !h.dual.local.mailbox.hasOutstanding(SID)
   && h.manager['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
 const texts = (h: Host, id: string) => fs.readFileSync(h.history(id), 'utf8');
 const children = (h: Host) => [...h.store.records()].map(r => r.sessionId).filter(id => id !== SID);
@@ -34,7 +34,7 @@ async function complete(h: Host, child: string) {
   // 补完后的分支能直接接着聊，来源会话不受影响。
   h.manager['sendInternal'](child, f.cwd, '分支里继续', CONFIG, { msgId: M(4), mode: 'later', isNew: false });
   await until(() => f.received().includes('分支里继续'));
-  await until(() => !h.dual.queue.outstanding(child));
+  await until(() => !h.dual.local.mailbox.hasOutstanding(child));
   expect(f.starts().at(-1)).toMatchObject({ start: f.forks()[0], resume: true });
   expect(texts(h, SID)).not.toContain('分支里继续');
 }
@@ -57,7 +57,7 @@ it.each([
   await h.close();
   const next = f.boot(home);
   expect(next.store.intents('fork').map(i => i.session)).toEqual([sessionId]);
-  next.manager.startRecovery();
+  await next.manager.startRecovery();
   expect(next.sessionStore.binding(sessionId).engine).toBe('codex');
   await complete(next, sessionId);
 });

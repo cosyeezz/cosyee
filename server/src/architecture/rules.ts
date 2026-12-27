@@ -15,7 +15,6 @@ export const R3_FORBIDDEN_TARGETS: Readonly<Record<string, string>> = {
   'server/src/engine/runtime/deliveryReceipts.ts': '直接操作引擎 SQLite 库 inputs/delivery_receipts 表的回执存储',
   'server/src/engine/runtime/operations.ts': '引擎运行操作日志存储，属于引擎持久化内部实现',
   'server/src/engine/sessionEngines.ts': 'session-engines.json 会话引擎绑定文件存储，入口层不得直接读写',
-  'server/src/claude/queueStore.ts': 'queues/<id>.json 消息队列文件存储，入口层不得直接操作',
 };
 
 /** R4 需要统计字面量分支判断的七个主引擎名 */
@@ -227,7 +226,7 @@ export const R5_STATE_SESSION_FIELDS: readonly R5StateSessionFieldSpec[] = [
 export const R5_FACTS: readonly R5FactSpec[] = [
   { id: 'session-binding', allowedWriters: ['server/src/session/store.ts'] },
   { id: 'session-state', allowedWriters: [] },
-  { id: 'message-queue', allowedWriters: ['server/src/session/mailbox.ts'] },
+  { id: 'message-queue', allowedWriters: ['server/src/engine/runtime/store.ts', 'server/src/engine/runtime/deliveryReceipts.ts'] },
   { id: 'account-placement', allowedWriters: ['server/src/accounts/facade.ts', 'server/src/accounts/database.ts'] },
 ];
 

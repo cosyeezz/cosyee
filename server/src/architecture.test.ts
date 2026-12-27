@@ -291,7 +291,6 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       'server/src/engine/runtime/deliveryReceipts.ts',
       'server/src/engine/runtime/operations.ts',
       'server/src/engine/sessionEngines.ts',
-      'server/src/claude/queueStore.ts',
     ]) {
       expect(isR3ForbiddenTarget(target), target).toBe(true);
     }
@@ -523,7 +522,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     `)).toEqual(['unread']);
   });
 
-  it('R5: 识别括号访问、??=、delete、Object.assign、别名解构、集合变更、SQL REPLACE/INSERT OR、QueueStore 类型与任意文件写 session-engines.json', () => {
+  it('R5: 识别括号访问、??=、delete、Object.assign、别名解构、集合变更、SQL REPLACE/INSERT OR、DELETE 与任意文件写 session-engines.json', () => {
     const typesDef = `
       export interface PersistedState {
         sessionConfigs: Record<string, { model: string }>;
@@ -552,19 +551,13 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       export interface FeatureSettings {
         placement: PlacementState;
       }
-      export class QueueStore {
-        write(id: string, items: unknown[]): void {}
-        upsert(id: string, item: unknown): void {}
-        remove(id: string, msgId: string): void {}
-        delete(id: string): void {}
-      }
     `;
 
     const positiveCode = `
-      import type { PersistedState, FeatureSettings, QueueStore } from './types';
+      import type { PersistedState, FeatureSettings } from './types';
       declare const fs: { writeFileSync(p: string, d: string): void };
 
-      export function positive(s: PersistedState, settings: FeatureSettings, myQ: QueueStore, key: 'handoffOrigins' | 'sendOrigins', id: string) {
+      export function positive(s: PersistedState, settings: FeatureSettings, key: 'handoffOrigins' | 'sendOrigins', id: string) {
         // 1. 括号访问与联合字面量下标
         s['sessionConfigs'][id] = { model: 'm' };
         s[key][id] = { sessionId: 'a' };
@@ -582,14 +575,19 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         s.plans[id].push({ id: 'p1' });
         // 6. 显式位置字段
         settings.placement.saved = 'wsl2';
-        // 7. QueueStore 不依赖变量名，按类型识别
-        myQ.upsert(id, {});
+        // 7. 旧消息表删除和普通插入也计为写入
+        const del = 'DELETE FROM inputs WHERE s=?';
+        const insert = 'INSERT INTO inputs(s,id,item) VALUES(?,?,?)';
         // 8. SQL REPLACE INTO 与 INSERT OR ...
         const sql1 = 'REPLACE INTO inputs(s,id,item) VALUES(?,?,?)';
         const sql2 = 'INSERT OR IGNORE INTO sessions(id) VALUES(?)';
         // 9. 任意文件写入 session-engines.json
         fs.writeFileSync('session-engines.json', '{}');
-        return [sql1, sql2];
+        fs.writeFileSync('data/queues/' + id + '.json', '[]');
+        fs.writeFileSync(['data', 'queues', id].join('/'), '[]');
+        fs.writeFileSync('logs.json', 'queues');
+        const sql3 = 'UPDATE OR ABORT main."inputs" SET item=?';
+        return [sql1, sql2, sql3];
       }
     `;
 
@@ -615,14 +613,15 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         // 2. 纯读取 PersistedState 不应误报
         const x = s.sessionConfigs[id];
         const keys = Object.keys(s.plans);
-        // 3. 同名变量 queueStore 但类型是 Map，不是 QueueStore，不应误报
-        const queueStore = new Map<string, number>();
-        queueStore.set('a', 1);
-        queueStore.delete('a');
+        // 3. 内存映射不是数据库写入
+        const inputs = new Map<string, number>();
+        inputs.set('a', 1);
+        inputs.delete('a');
         // 4. SQL SELECT 不应误报
         const q1 = 'SELECT * FROM inputs WHERE s=?';
         const q2 = 'SELECT * FROM sessions WHERE id=?';
         // 5. 纯读取 session-engines.json（文件无写操作）不应误报
+        fs.readFileSync('queues/legacy.json');
         const raw = fs.readFileSync('session-engines.json');
         return [x, keys, q1, q2, raw];
       }
@@ -648,13 +647,16 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       'session-binding:planOrigins',
       'session-state:plans',
       'account-placement:FeatureSettings.placement.saved',
-      'message-queue:QueueStore.upsert',
       'message-queue:sql:inputs',
       'session-binding:sql:sessions',
       'session-binding:file:session-engines.json',
+      'message-queue:file:queues/',
     ]) {
       expect(posFields.has(expected), `应命中 ${expected}，实际命中：${[...posFields].join(', ')}`).toBe(true);
     }
+
+    expect(posHits.filter(h => h.field === 'sql:inputs')).toHaveLength(4);
+    expect(posHits.filter(h => h.field === 'file:queues/')).toHaveLength(2);
 
     // 同一文件若作为 plans 的登记负责模块（server/src/server.ts），写 plans 不算越界
     const ownerHits: R5Hit[] = [];

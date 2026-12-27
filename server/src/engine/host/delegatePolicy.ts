@@ -6,7 +6,7 @@ import {
   type ResourcePolicy,
 } from '@cosyee/shared';
 import { NATIVE_SUBAGENT_TOOLS } from '../../delegate/mcp.js';
-import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from '../../delegate/parse/claude.js';
+import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './claudeDelegateProtocol.js';
 import { claudeDelegateTools, normalizeTuning } from '../resources/tools.js';
 import { restrictedResources } from '../consumers/session.js';
 

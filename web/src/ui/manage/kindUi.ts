@@ -4,6 +4,7 @@ import { kindTitle } from './logic';
 
 interface KindUi {
   renameDefault: boolean;
+  board?: 'none' | 'hostBalance' | 'chatgpt' | 'directBalance';
   blockExpiredTest?: boolean;
   showRenew?: boolean;
   resetProbe?: 'any' | 'hostOnly' | 'chatgpt';
@@ -23,20 +24,20 @@ export const KIND_UI: Record<AccountKind, KindUi> = {
     renameDefault: false, install: CLI_OF.claude,
     blockExpiredTest: true, showRenew: true, resetProbe: 'any',
   },
-  api: { renameDefault: false, install: CLI_OF.api },
+  api: { board: 'none', renameDefault: false, install: CLI_OF.api },
   kiro: {
-    renameDefault: false, install: 'enginePanel', hostOnlyModelMap: true,
+    board: 'hostBalance', renameDefault: false, install: 'enginePanel', hostOnlyModelMap: true,
     showHostCredential: true, hostOnlyDelegate: true, cliDelegate: 'kirocli', showLoginBalance: true,
   },
   agy: { renameDefault: true, install: CLI_OF.agy, resetProbe: 'hostOnly' },
   codex: {
-    renameDefault: false, install: CLI_OF.codex, resetProbe: 'chatgpt',
+    board: 'chatgpt', renameDefault: false, install: CLI_OF.codex, resetProbe: 'chatgpt',
     remoteLogin: { preferred: 'deviceAuth', warnOn: 'chatgpt', warning: '远程访问时浏览器回调可能无法到达本机，建议使用设备码登录。' },
   },
-  pi: { renameDefault: true, install: CLI_OF.pi, reloginProviders: PI_PROVIDERS },
+  pi: { board: 'none', renameDefault: true, install: CLI_OF.pi, reloginProviders: PI_PROVIDERS },
   codebuddy: { renameDefault: true, install: CLI_OF.codebuddy },
   dsh: {
-    renameDefault: true, install: CLI_OF.dsh,
+    board: 'directBalance', renameDefault: true, install: CLI_OF.dsh,
     remoteLogin: { preferred: 'apiKey', warnOn: 'account', warning: '远程访问时浏览器回调可能无法到达本机，建议使用 API Key。' },
   },
 };

@@ -1,6 +1,7 @@
 // 把主代理已配置的 MCP server 同步给委派子代理。
 // 来源：主会话账号 .claude.json 的顶层与当前项目 mcpServers、项目 .mcp.json（去掉项目里停用的）；插件与云端连接器提供的不在内。
 // Claude 委派的配置空间本来就同步 .claude.json 的 MCP 字段（accounts/subagent-space.ts），这里只给其他后端用。
+import { delegatePolicy, isDelegateBackendId } from '@cosyee/shared';
 import fs from 'node:fs';
 import path from 'node:path';
 import { claudeJsonPath, pathKey } from '../paths.js';
@@ -94,18 +95,7 @@ export function readMainMcpServers(o: { cwd: string; accountDir: string | null; 
  * 'native' = 后端自己从同步过去的配置读（Claude）；空 = 不支持（agy 的 ACP 不接收 mcpServers，pi 没有 MCP）
  */
 export function backendMcpTransports(backendId: string): 'native' | readonly McpTransport[] {
-  switch (backendId) {
-    case 'claude':
-      return 'native';
-    case 'codex':
-      return ['stdio', 'http'];
-    case 'codebuddy':
-    case 'dsh':
-    case 'kirocli':
-      return ['stdio', 'http', 'sse'];
-    default:
-      return [];
-  }
+  return isDelegateBackendId(backendId) ? delegatePolicy(backendId).mcp : [];
 }
 
 /** 本次委派要显式传给后端的 MCP；Claude（native）与不支持的后端返回空 */

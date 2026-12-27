@@ -3,7 +3,8 @@
 // Kiro 本月、CodeBuddy 积分各一条），row.left 取各条里剩余最少的，用来排序。
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
-import { worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
+import { KIND_UI } from '../manage/kindUi';
+import { familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
@@ -138,12 +139,14 @@ export interface BoardInput {
 }
 
 /** 这个账号有没有额度数据可以进看板（管理账号里眼睛按钮据此置灰） */
-export function hasQuotaData(kind: 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi', a?: { authMode?: string | null; baseUrl?: string | null; kiro?: { vm?: true } }): boolean {
-  if (kind === 'api' || kind === 'pi') return false;
-  if (kind === 'kiro') return !a?.kiro?.vm;
-  if (kind === 'codex') return a?.authMode === 'chatgpt';
-  if (kind === 'dsh') return !a?.baseUrl && (a?.authMode === 'account' || a?.authMode === 'apiKey');
-  return true;
+export function hasQuotaData(kind: AccountKind, a?: { authMode?: string | null; baseUrl?: string | null; kiro?: { vm?: true } }): boolean {
+  switch (KIND_UI[kind].board) {
+    case 'none': return false;
+    case 'hostBalance': return !a?.kiro?.vm;
+    case 'chatgpt': return a?.authMode === 'chatgpt';
+    case 'directBalance': return !a?.baseUrl && (a?.authMode === 'account' || a?.authMode === 'apiKey');
+    default: return true;
+  }
 }
 
 export function buildBoard(i: BoardInput): BoardGroup[] {
@@ -229,7 +232,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
   if (dshRows.length) groups.push({ kind: 'dsh', title: 'DeepSeek', unit: '余额', rows: dshRows });
 
   for (const group of groups) {
-    const family = group.kind === 'kiro' ? 'claude' : group.kind;
+    const family = familyOfKind(group.kind);
     for (const row of group.rows) {
       const source = i.sources?.get(`${family}:${row.key.slice(2)}`);
       if (!source) continue;
@@ -240,7 +243,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       }
       row.at = now;
       row.target = { family: source.family, id: source.id };
-      const q = source.family === 'codebuddy' && !row.lines?.[0]?.key.startsWith('cb:')
+      const q = 'credits' in source && !row.lines?.[0]?.key.startsWith('cb:')
         ? source.credits : source.quota;
       // 登录检查与额度采样独立。未呈现数值的行不参与面板更新时间。
       row.fetchedAt = row.left == null ? null : q.fetchedAt;

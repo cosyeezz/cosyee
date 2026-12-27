@@ -57,13 +57,34 @@ const hostedTools = { route: 'host', privateMcp: false, unknownMcp: false, optio
 
 /** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
 export const MAIN_ENGINES = {
-  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true, tools: { ...hostedTools, route: 'sdk', privateMcp: true, unknownMcp: true }, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
-  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true, tools: hostedTools, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
-  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2, tools: { ...hostedTools, unknownMcp: true }, model: { mode: 'extended' } },
-  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6, vaultImageRoute: true, tools: { ...hostedTools, route: 'native', optionalLs: true }, model: { mode: 'dynamic' } },
-  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4, tools: hostedTools, model: { mode: 'declared' } },
-  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH', tools: hostedTools, model: { mode: 'declared' } },
-  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', tools: hostedTools, model: { mode: 'defaultOnly' } },
+  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1,
+    ledger: { billing: 'directory', missing: null, pointScope: 'global', credits: 'standard' },
+    tools: { ...hostedTools, route: 'sdk', privateMcp: true, unknownMcp: true },
+    routing: { effort: 'standard', task: 'session', mcp: 'native', inheritParent: true }, implicitHostDefault: true, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3,
+    ledger: { billing: 'subscription', missing: null, pointScope: 'session', credits: 'standard' },
+    tools: hostedTools,
+    routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, topologyLabel: 'Agy', topologyCheckPlace: true, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
+  codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2,
+    ledger: { billing: 'account', missing: 'write', pointScope: 'session', credits: 'standard' },
+    tools: { ...hostedTools, unknownMcp: true },
+    routing: { effort: 'extended', task: 'delegate', mcp: ['stdio', 'http'], inheritParent: false }, model: { mode: 'extended' } },
+  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6,
+    ledger: { billing: 'account', missing: 'reasoning', pointScope: 'session', credits: 'standard' },
+    vaultImageRoute: true, tools: { ...hostedTools, route: 'native', optionalLs: true },
+    routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, model: { mode: 'dynamic' } },
+  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4,
+    ledger: { billing: 'subscription', missing: null, pointScope: 'session', credits: 'points' },
+    tools: hostedTools,
+    routing: { effort: 'legacy', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, model: { mode: 'declared' } },
+  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5,
+    ledger: { billing: 'api', missing: null, pointScope: 'session', credits: 'standard' },
+    tools: hostedTools,
+    routing: { effort: 'legacy', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'DSH', model: { mode: 'declared' } },
+  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7,
+    ledger: { billing: 'kiro', missing: 'creditsOnly', pointScope: 'session', credits: 'standard' },
+    tools: hostedTools,
+    routing: { effort: 'absent', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', model: { mode: 'defaultOnly' } },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
 export interface VmCliStatus {
@@ -103,6 +124,11 @@ export function supportsVaultImageRoute(engine: unknown): boolean {
 
 export function engineTools(engine: string) {
   return isMainEngineId(engine) ? MAIN_ENGINES[engine].tools : hostedTools;
+}
+
+/** 原始事件和旧账本也可能带有非引擎来源，不能猜测其缺失量或计费方式。 */
+export function ledgerPolicy(source: string | null | undefined) {
+  return isMainEngineId(source) ? MAIN_ENGINES[source].ledger : undefined;
 }
 
 /** 旧会话没有 engine 时使用账号目录（含映射和内置模型）。 */
@@ -489,6 +515,16 @@ export const DELEGATE_LABELS = {
 } as Readonly<Record<DelegateBackendId, string>>;
 export function isDelegateBackendId(v: unknown): v is DelegateBackendId {
   return typeof v === 'string' && (DELEGATE_BACKEND_IDS as readonly string[]).includes(v);
+}
+
+/** 委派持久化档位与主会话不同；真实可发档位还需核对目标账号模型。 */
+export function delegatePolicy(backend: DelegateBackendId) {
+  return MAIN_ENGINES[backend].routing;
+}
+
+/** 只有委派执行器落实只读；旧表单可能还携带已移除的后端。 */
+export function scheduledViaSession(backend: string): boolean {
+  return isDelegateBackendId(backend) && delegatePolicy(backend).task === 'session';
 }
 
 /** 委派账号类型（group 唯一决定 backend） */
@@ -3117,8 +3153,8 @@ export interface QueueItem {
   mode: QueueMode;
   /** 入队时间，毫秒时间戳 */
   at: number;
-  /** 暂存消息均可撤回。compact 等压缩完成，restart 等服务重启，handoff 仅用于快照，交接结束后发到原会话。 */
-  held?: 'compact' | 'restart' | 'handoff';
+  /** 暂存消息均可撤回。交接后发到原会话，环境就绪或换号完成后按顺序继续。 */
+  held?: 'compact' | 'restart' | 'handoff' | 'env' | 'switch' | 'binding';
 }
 
 // ───────────── 委派任务（cosyee MCP 的 delegate 系列工具） ─────────────

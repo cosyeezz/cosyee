@@ -966,8 +966,9 @@ describe('交接等待安全点和子代理完成', () => {
   ] as const)('侧栏其他会话状态点为 %s 时由服务端校验，不继承当前会话进度', async (dot, wrapping, message) => {
     const flash = vi.fn();
     const selectSession = vi.fn();
-    render({ ...base, flash, selectSession, view: { ...view, handoff: { state: 'wrapping', remaining: 2 } } });
     const other = { ...session, id: 'other', dot };
+    render({ ...base, flash, selectSession, findSession: id => id === other.id ? other : undefined,
+      view: { ...view, handoff: { state: 'wrapping', remaining: 2 } } });
     act(() => latestApi!.rowAccountOf(other)!.onHandoff!(other));
     await flush();
     expect(submit().disabled).toBe(false);
@@ -995,7 +996,7 @@ describe('侧栏按会话引擎解析账号', () => {
     render({
       accounts, engineConfigs, engineAccounts: { claude: accounts, agy: target },
       current: sampleSession({ account: 'shared' }), view: null, running: false,
-      pricing: emptyPricing, findSession: () => undefined,
+      pricing: emptyPricing, findSession: id => id === agy.id ? agy : undefined,
     });
     return latestApi!.rowAccountOf(agy);
   }
