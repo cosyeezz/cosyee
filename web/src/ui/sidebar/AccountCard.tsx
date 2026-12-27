@@ -12,6 +12,7 @@ import { BrandIcon, type BrandKind } from '../icons/BrandIcon';
 import { viewportBounds } from '../layout/viewport';
 import { reducedMotion } from '../motion/reduced';
 import { leavingProps, usePresence } from '../motion/usePresence';
+import { kindTitle } from '../manage/logic';
 import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import { AccountQuota, AgyQuotaView, CodeBuddyQuotaView, CodexQuotaView, DshQuotaView, CardQuota, KiroQuotaView, type KiroBalanceState, type QuotaState } from './AccountQuota';
 import { agyTitle, claudeKind, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, piPlan, piTitle, PlanChip, planChip } from './accountParts';
@@ -365,7 +366,7 @@ export function ClaudeCardBody({
   return (
     <Body
       brand={kind}
-      group={kind === 'claude' ? 'Claude 订阅' : kind === 'kiro' ? 'Kiro' : 'API'}
+      group={kindTitle(kind)}
       title={title}
       plan={kind === 'kiro' && planChip(a.plan)?.toLowerCase() === 'kiro' ? null : a.plan}
       active={a.active}

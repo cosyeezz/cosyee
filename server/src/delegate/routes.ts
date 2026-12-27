@@ -2,7 +2,7 @@
 // 这里只做纯计算：给定配置与后端集合，算出候选账号顺序、某个类型实际走哪条路线、委派整体能不能生效。
 import { backendMcpTransports } from './mcpSync.js';
 import {
-  backendForGroup,
+  backendForGroup, delegatePolicy, isDelegateBackendId,
   DELEGATE_LABELS,
   type DelegateAccountGroup,
   type DelegateBackendId,
@@ -519,12 +519,11 @@ export function routeDefaults(
   parent: { model?: string | null; effort?: Effort | null },
   deps?: RouteDeps,
 ): BackendDefaults {
-  const claude = r.backend.id === 'claude';
   const model = modelForAccount(r.route, r.accountId, deps);
   const out: BackendDefaults = r.own
     ? { model: null, effort: null, agents: { [agentName]: { model, effort: r.route.effort } } }
     : { model, effort: r.route.effort };
-  if (claude) {
+  if (isDelegateBackendId(r.backend.id) && delegatePolicy(r.backend.id).inheritParent) {
     out.parentModel = parent.model ?? null;
     out.parentEffort = parent.effort ?? null;
   }

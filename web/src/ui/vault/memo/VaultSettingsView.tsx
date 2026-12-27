@@ -1,5 +1,6 @@
 import { SnapshotSettings } from './SnapshotSettings';
 // 保险箱设置：整理模型、搜索模型（照邮件的开关 + 路由）、主密码、同步入口
+import { supportsVaultImageRoute } from '@cosyee/shared';
 import { useState } from 'react';
 import { Button, SettingRow, Switch, TextField } from '../../kit';
 import { Icon } from '../../icons/Icon';
@@ -118,7 +119,7 @@ export function VaultSettingsView({ gate, client, settings, onSettings, onBack, 
                   route={cfg.imageRoute ?? null}
                   disabled={!cfg.enabled || busy === 'organize-image-route'}
                   {...sources}
-                  filterBackend={(backend) => backend === 'pi'}
+                  filterBackend={supportsVaultImageRoute}
                   autoLabel="自动（Pi 默认账号）"
                   onChange={(route) => void save('organize-image-route', { ai: { organize: { imageRoute: route } } })}
                 />

@@ -17,7 +17,7 @@ paths:
 
 ## 概要
 
-- 智能体任务按委派档位声明校验，扩展档仍仅 Codex 可选。Kiro CLI 无强度，新建或编辑时拒绝指定；读取 SQLite 旧任务和接收旧设备的 `schedule.exec` 时都去掉强度，续接旧委派会话也不补 `none`。
+- 智能体任务按 `delegatePolicy` 的任务执行方式与委派档位校验，走会话的执行器不支持只读，服务端也拒绝，扩展档仍仅 Codex 可选。Kiro CLI 无强度，新建或编辑时拒绝指定；读取 SQLite 旧任务和接收旧设备的 `schedule.exec` 时都去掉强度，普通任务新建、复用和续接旧委派会话都不补 `none`。
 
 - `ScheduleService` 将启用任务注册为 `user:<id>`，cron、interval、once 映射到引擎触发器。window 使用本地时区，支持跨午夜，星期按窗口起始日计算。跳过的运行不占执行次数。重启按 missed 补一次或跳过，连续失败默认 5 次暂停，开启 backoff 后等待 30 秒起、翻倍到 30 分钟。智能体每日配额随任务状态持久化。
 - `scheduler.sqlite` 使用 WAL、busy_timeout 与版本化补列。`schedule_task` 保存 spec、状态、下次时间及创建/更新时间，`schedule_run` 保存状态、摘要、输出、会话、机器、指纹及跨机元数据，按任务保留最近 50 条。`schedule_internal` 保存内部任务暂停态和可选下次时间。

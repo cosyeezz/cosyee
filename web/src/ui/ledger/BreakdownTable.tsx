@@ -1,7 +1,7 @@
 // 窗口明细表：按 模型 × 层级 × agent 展示 token（输入 / 缓存写 5m / 缓存写 1h / 缓存读 / 输出（含推理））、请求数与等效花费。
 // 点击任意 token 表头或数值可在 自动 → M → B → 完整 间循环切换；悬停始终显示完整千分位 token 数。
 // 窄容器（@container max-width: 580px）自动折叠为紧凑卡片结构，避免横向滚动与截断。
-import type { LedgerBackend, LedgerBreakdownRow } from '@cosyee/shared';
+import { ledgerPolicy, type LedgerBackend, type LedgerBreakdownRow } from '@cosyee/shared';
 import { formatCredits, formatUsd } from '../context/cost';
 import {
   CODEBUDDY_CNY_HINT,
@@ -167,7 +167,7 @@ export function BreakdownTable({ rows, backend, tokenUnit, onCycleTokenUnit }: B
                 <td className="cz-ledger-tbl__num cz-ledger-tbl__cost" data-label="花费">
                   {allUnpriced ? (
                     <span className="is-zero" title={unpricedHint(r)}>—</span>
-                  ) : credits > 0 && backend === 'codebuddy' ? (
+                  ) : credits > 0 && ledgerPolicy(backend)?.credits === 'points' ? (
                     <span title={`CodeBuddy 按积分计费：${formatCodeBuddyCredits(credits)}（${CODEBUDDY_CNY_HINT}）`}>
                       {formatCodeBuddyCredits(credits)}
                       <span className="cz-ledger-tbl__sub">{formatCodeBuddyCny(credits)}</span>

@@ -2,7 +2,7 @@
 // 账号选项和目录都来自主窗口；表单只在展开模型 / 强度菜单时请求相应账号。
 import { useEffect } from 'react';
 import {
-  backendForGroup,
+  backendForGroup, delegatePolicy, scheduledViaSession,
   isDelegateBackendId,
   type DelegateAccountGroup,
   type DelegateBackendId,
@@ -50,8 +50,8 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
   const route: SubagentRoute = { backend, group, model: value.model ?? null, effort: (value.effort ?? null) as DelegateEffort | null };
   // Codex：只按本任务目标账号的实际能力校正，不能拿其它默认账号的目录覆盖绑定值。
   useEffect(() => {
-    if (backend !== 'codex' || !target || !value.effort || (newTask && !value.account)) return;
-    const effort = normalizeRouteStepEffort(route, accounts, { codex: target.id }, delegateModels);
+    if (delegatePolicy(backend).effort !== 'extended' || !target || !value.effort || (newTask && !value.account)) return;
+    const effort = normalizeRouteStepEffort(route, accounts, { [group]: target.id }, delegateModels);
     if (effort !== value.effort) onChange({ ...value, effort: effort ?? undefined });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backend, value, accounts, target, delegateModels, newTask, onChange]);
@@ -66,7 +66,7 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
       if (!acc) return;
       onChange({
         ...value, backend: acc.backend, account: acc.id, model: undefined, effort: undefined,
-        readOnly: acc.backend === 'claude' ? undefined : value.readOnly,
+        readOnly: scheduledViaSession(acc.backend) ? undefined : value.readOnly,
       });
     },
   });
@@ -87,7 +87,7 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
   const effortItems = controls.effortItems.map((m) => {
     if (!('key' in m)) return m;
     if (m.key === 'ce:follow') return { ...m, label: '不思考', note: '关闭思考，最快、省额度' };
-    if (m.key === 'default' && backend !== 'codex') return { ...m, label: '最低', note: '用该类型最低的思考强度' };
+    if (m.key === 'default' && delegatePolicy(backend).effort !== 'extended') return { ...m, label: '最低', note: '用该类型最低的思考强度' };
     return m;
   });
 
@@ -146,7 +146,7 @@ export function AgentRoutePicker({ value, onChange, modelSources, newTask }: Age
           <RoutePick
             key={target && controls.showEffort ? 'available' : 'unavailable'}
             name="思考等级"
-            label={value.effort ? controls.effortText : backend === 'claude' ? '不思考' : backend === 'codex' ? '默认' : '最低'}
+            label={value.effort ? controls.effortText : scheduledViaSession(backend) ? '不思考' : delegatePolicy(backend).effort === 'extended' ? '默认' : '最低'}
             items={effortItems}
             onOpen={controls.onOpenEffort}
             disabled={!target || !controls.showEffort}

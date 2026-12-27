@@ -1,9 +1,10 @@
 // 仅宿主使用。kit/catalog 只含静态元数据，工具的实际 handler 由 HostServices 持有。
 import {
-  canonicalCosyeeToolName, isFixedBuiltinTool, isHostBlockedTool, isLockedTool, isMainEngineId,
+  canonicalCosyeeToolName, engineTools, isFixedBuiltinTool, isHostBlockedTool, isLockedTool, isMainEngineId,
   type EngineToolInfo, type ToolPolicy,
 } from '@cosyee/shared';
 import type { CosyeeToolSpec, DriverInventory, ResourceRequest } from '../contract.js';
+import { adapterPolicy } from '../adapters/declarations.js';
 import { buildToolCatalog, hostBridgeTools, staticEngineTools } from '../kit/catalog.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/recall.js';
 import { toolAllowed, toolCategory } from './tools.js';
@@ -56,7 +57,7 @@ export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {
   if (!r.spec.policy.hostTools) return [];
   const engine = legacyEngine(r.type) ?? 'pi';
   const tools = hostBridgeTools(engine, { vaultEnabled: false })
-    .filter(id => r.type !== 'claude' || id.startsWith('mcp__'));
+    .filter(id => engineTools(r.type).route !== 'sdk' || id.startsWith('mcp__'));
   const meta = buildToolCatalog({ engine, tools });
   return tools.map(id => {
     const name = id.replace(/^mcp__cosyee__/, '');
@@ -73,9 +74,9 @@ const claude = [
 function staticTools(type: string) {
   const engine = legacyEngine(type);
   if (!engine) return [];
-  const tools = engine === 'claude' ? claude : staticEngineTools(engine);
-  // ResourceRequest 没有 model，apply_patch 作为候选，实际可见性由 inventory 决定。
-  if (engine === 'codex') tools.push('apply_patch');
+  const tools = engineTools(engine).route === 'sdk' ? claude : staticEngineTools(engine);
+  const candidates = adapterPolicy(engine)?.catalog?.candidates;
+  if (candidates) tools.push(...candidates);
   const meta = buildToolCatalog({ engine, tools });
   return Object.keys(meta).map(id => ({ id, description: meta[id].description }));
 }

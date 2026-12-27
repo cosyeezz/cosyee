@@ -4,6 +4,7 @@ import { readdir } from 'node:fs/promises';
 import { checked, descendant, guardedBytes, safeSegment } from '../capabilities/files.js';
 import { frontmatterDescription, splitFrontmatter } from '../capabilities/frontmatter.js';
 import { sharedRoot } from '../capabilities/skills.js';
+import { engineTools } from '@cosyee/shared';
 import type { EngineMcpInfo, EngineSkillInfo, EngineToolInfo, EngineType, ResourcePolicy } from '@cosyee/shared';
 import { fault, type CosyeeToolSpec, type ResourceRequest } from './contract.js';
 import { buildSessionSpec } from './spec.js';
@@ -99,7 +100,7 @@ export async function resolveDefaultInventory(kind: keyof Inventory, scope: Defa
   const request: ResourceRequest = { type, cwd, accountId, policy, spec };
   if (kind === 'skills') return scopedSkills(request, pluginDir);
   const file = defaultAccount?.claudeJsonPath;
-  if (kind !== 'mcp' || type !== 'claude' || !accountId || !file || !path.isAbsolute(file)) return [];
+  if (kind !== 'mcp' || !engineTools(type).privateMcp || !accountId || !file || !path.isAbsolute(file)) return [];
   // Project .mcp.json entries also require approval in this specific account.
   // Names and sources only: commands are never resolved, so PATH is not probed.
   const external = mergeServers(request, guardedJson(file), guardedJson(path.join(cwd, '.mcp.json')), { remove: policy.mcp?.remove }, {});

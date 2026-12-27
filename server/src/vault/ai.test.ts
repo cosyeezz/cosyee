@@ -116,6 +116,14 @@ it.each([new NoTranslateAccountError('未登录'), new Error('未安装 Pi')])('
   });
 });
 
+it('自动选出的图片路线不能收图时拒绝，不调用模型', async () => {
+  const runModel = vi.fn(async () => '{"title":"photo"}');
+  const route = { backend: 'codex', group: 'codex', model: null, effort: null } as const;
+  const { ai } = setup({ imageRoute: () => ({ route }), runModel });
+  await expect(ai.organize({ image, source: 'photo' })).rejects.toMatchObject({ code: 'image_route_unsupported' });
+  expect(runModel).not.toHaveBeenCalled();
+});
+
 it('图片仅走 Pi，预览去除重复出现的图片秘密', async () => {
   const photo = { image, source: 'photo' } as const;
   await expect(setup().ai.organize(photo)).rejects.toMatchObject({ code: 'image_route_unsupported' });

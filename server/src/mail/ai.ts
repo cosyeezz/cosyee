@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { EFFORTS, MAIL_CODE_TTL_MS } from '@cosyee/shared';
+import { shortTextOptions } from '../translate/shortText.js';
+import { MAIL_CODE_TTL_MS } from '@cosyee/shared';
 import type { CachePoint, DelegateEffort, LedgerAccountKind, LedgerBackend, MailAiRoute } from '@cosyee/shared';
 import { createClaudeOneShot, runWithConcurrency, type ClaudeOneShotDeps } from '../evolve/triggerEval.js';
 import { cachePointToRequest, emitLedgerRequest } from '../ledger/collect/common.js';
@@ -27,12 +28,8 @@ export const MAIL_AI_CONCURRENCY = 2;
 export const MAIL_AI_BODY_MAX_CHARS = 1500;
 export const MAIL_NOTICE_MAX_AGE_MS = 24 * 60 * 60_000;
 const MAIL_AI_TIMEOUT_MS = 60_000;
-const MAIL_AI_THINKING_TIMEOUT_MS = 120_000;
 const PROMPT_CACHE_TTL_MS = 30_000;
 class MailAiTimeout extends Error {}
-
-const asClaudeEffort = (e: DelegateEffort | null | undefined): DelegateEffort | null =>
-  e && EFFORTS.some((x) => x.id === e) ? e : null;
 
 const VALID_CATEGORIES = new Set<MailCategory>([
   'important',
@@ -504,8 +501,7 @@ export class MailAi {
 
     const factory = this.factory;
     if (!factory) throw new Error('未配置邮件整理模型依赖');
-    const effort = route.backend === 'claude' ? asClaudeEffort(route.effort) : route.effort;
-    const timeoutMs = route.backend === 'claude' && (!effort || effort === 'low') ? MAIL_AI_TIMEOUT_MS : MAIL_AI_THINKING_TIMEOUT_MS;
+    const { effort, timeoutMs } = shortTextOptions(route);
     const exclude: string[] = [];
     let lastError: unknown;
     for (;;) {

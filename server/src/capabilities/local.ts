@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
-import { canonicalCosyeeToolName, type ContextUsage } from '@cosyee/shared';
+import { adapterPolicy } from '../engine/adapters/declarations.js';
+import { engineTools, canonicalCosyeeToolName, type ContextUsage } from '@cosyee/shared';
 import { baseClaudeHome, baseCodexHome, claudeJsonPath } from '../paths.js';
 import { syncedSkillRoot } from '../skillsDisk.js';
 import { guardedBytes, within } from './files.js';
@@ -24,8 +25,8 @@ export function configuredSources(engine: string, directory?: string | null) {
   add('OpenCode',process.env.XDG_CONFIG_HOME,'opencode/skills');
   add('OpenCode',process.env.OPENCODE_CONFIG_DIR);
   add('Gemini',process.env.GEMINI_CLI_HOME,'.gemini/skills');
-  if (directory) add(engine === 'pi' ? 'Pi' : engine === 'codex' ? 'Codex' : 'Claude',directory);
-  const config = engine === 'claude' && directory ? directory : baseClaudeHome();
+  if (directory) add(adapterPolicy(engine)?.skillDirectory ?? 'Claude',directory);
+  const config = engineTools(engine).route === 'sdk' && directory ? directory : baseClaudeHome();
   const synced = syncedSkillRoot(config,claudeJsonPath(config === baseClaudeHome() ? null : config));
   if (synced) items.push({agent:'Claude 云端',range:'global',root:synced});
   // An installed project plugin must never be promoted to global. Only explicitly user-scoped
