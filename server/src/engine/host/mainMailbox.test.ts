@@ -978,6 +978,28 @@ it.each(['工具结束', '工具执行中'])('待答故障、新轮、续接三�
   expect(counts).toEqual([0, 1, 0]);
 });
 
+it.each(['拒绝', '抛错'])('系统头未预留即%s，恢复原排期，下次轮询只投一次', async mode => {
+  const { h, f, manager, runner } = await idleHost();
+  const original = { kind: 'transient', state: 'waiting', reason: '中断', attempts: 1, at: 1, retryAt: 2 } as const;
+  h.stops.set(SID, original);
+  const send = vi.spyOn(runner, 'retryHead').mockImplementationOnce(async () => {
+    expect(h.stop).toMatchObject({ state: 'retrying', attempts: 2 });
+    if (mode === '抛错') throw new Error('未预留');
+    return false;
+  });
+  const reserve = vi.spyOn(h.store.receipts, 'reserve');
+  await manager.coordinator.retry.poll();
+  expect(send).toHaveBeenCalledOnce();
+  expect(reserve).not.toHaveBeenCalled();
+  expect(h.stop).toEqual(original);
+  expect(manager.coordinator.retry['p'].retrying.has(SID)).toBe(false);
+  await manager.coordinator.retry.poll();
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(reserve).toHaveBeenCalledOnce();
+  await until(() => f.received().length === 2 && !h.stop);
+  expect(f.received()).toEqual(['首条', expect.stringContaining('自动重试')]);
+});
+
 const retryChanges = ['取消', '改期', '同值重写', '换号', '删除重建', '关停'];
 for (const stage of ['取目录', '核对账号', '启动引擎', '发送前', '发送后', '拒绝回写']) {
   it.each(retryChanges)(`重试归属 ${stage}：%s`, async change => {

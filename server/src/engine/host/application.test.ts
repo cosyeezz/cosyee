@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
 import { seedLegacyQueue } from '../testing/legacyQueue.js';
 import { Sessions } from '../../sessions.js';
+import { scheduler } from '../../scheduler/index.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { Trash } from '../../trash.js';
@@ -708,6 +709,91 @@ it.each(['关停', '删除', '启动失败'])('错峰任务清理：%s', async m
     await vi.advanceTimersByTimeAsync(2000);
     expect(run).not.toHaveBeenCalled();
   } finally { vi.useRealTimers(); await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each([undefined, 25, 0, -1])('重试周期 %s：只登记一次，注销后的旧任务不再扫描', async interval => {
+  const { manager, dual, stops } = fixture(true, true);
+  const retry = manager.coordinator.retry;
+  retry['actions'].interval = interval;
+  const register = vi.spyOn(scheduler, 'register').mockImplementation(() => {});
+  const unregister = vi.spyOn(scheduler, 'unregister').mockReturnValue(true);
+  const scan = vi.spyOn(stops, 'matching');
+  try {
+    retry.start(); retry.start();
+    const enabled = interval === undefined || interval > 0;
+    expect(register).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    const job = register.mock.calls[0]?.[0];
+    if (job) {
+      expect(job).toMatchObject({ id: 'claude.retryPoll', schedule: { kind: 'interval', everyMs: interval ?? 60_000 } });
+      await job.run({} as never);
+      expect(scan).toHaveBeenCalledOnce();
+    }
+    retry.dispose(); retry.dispose();
+    expect(unregister).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    if (job) {
+      expect(unregister).toHaveBeenCalledWith(job.id);
+      await job.run({} as never);
+      expect(scan).toHaveBeenCalledOnce();
+    }
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['retry', 'switch', 'handoff'] as const)('设置 %s 保留原排期且精确清理旧目标，取消幂等', async action => {
+  const { manager, dual, stops } = fixture(true, true);
+  const base = { kind: 'rate_limit', state: 'waiting', reason: '额度', attempts: 2, at: 13, retryAt: 5000, resetsAt: 4 } as const;
+  try {
+    stops.set(id, { ...base, onReset: 'compact', onResetCompact: { account: 'b', model: 'sonnet' }, error: '旧错误' });
+    const notify = vi.fn();
+    stops.onChange(notify);
+    expect(manager.setStopOnReset(id, action)).toEqual({ ok: true });
+    expect(stops.get(id)).toEqual(action === 'retry' ? base : { ...base, onReset: action });
+    manager.coordinator.retry.cancel(id);
+    const held = stops.get(id)!;
+    manager.coordinator.retry.cancel(id);
+    expect(stops.isCurrent(id, held)).toBe(true);
+    expect(notify).toHaveBeenCalledTimes(2);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['stopped', 'retrying', 'gave_up', 'compacting', '非额度', '无记录'] as const)('非等待额度 %s 不写动作', async mode => {
+  const { manager, dual, stops } = fixture(true, true);
+  try {
+    if (mode !== '无记录') stops.set(id, { kind: mode === '非额度' ? 'transient' : 'rate_limit',
+      state: mode === '非额度' ? 'waiting' : mode, reason: '', attempts: 0, at: 1 });
+    const held = stops.get(id);
+    const notify = vi.fn();
+    stops.onChange(notify);
+    expect(manager.setStopOnReset(id, 'switch')).toMatchObject({ ok: false, code: 400 });
+    expect(stops.isCurrent(id, held)).toBe(true);
+    expect(notify).not.toHaveBeenCalled();
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['同值改写尾项', '慢压缩'])('批量到期：%s，旧轮不倒灌、下一轮重新扫描', async mode => {
+  const { manager, dual, stops } = fixture(true, true);
+  const retry = manager.coordinator.retry;
+  const tail = '3' + id.slice(1);
+  const base = { kind: 'rate_limit', state: 'waiting', reason: '额度', attempts: 0, at: 1, retryAt: 2 } as const;
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const seen: string[] = [];
+  try {
+    stops.set(id, { ...base, onReset: 'compact', onResetCompact: { account: 'b', model: 'sonnet' } });
+    stops.set(tail, { ...base, onReset: 'handoff' });
+    retry['actions'].compact = async sid => {
+      seen.push(sid);
+      if (mode === '同值改写尾项') stops.set(tail, stops.get(tail)!);
+      stops.clear(sid);
+      await gate;
+      return { ok: true };
+    };
+    retry['actions'].handoff = async sid => { seen.push(sid); return { ok: true }; };
+    await retry.poll();
+    expect(seen).toEqual(mode === '慢压缩' ? [id, tail] : [id]);
+    finish();
+    await retry.poll();
+    expect(seen).toEqual([id, tail]);
+  } finally { finish(); await manager.shutdown(); await dual.dispose(); }
 });
 
 it('coalesces overlapping V2 retry polls and skips cancelled work across an I/O yield', async () => {
