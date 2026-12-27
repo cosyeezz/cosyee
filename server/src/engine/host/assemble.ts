@@ -81,9 +81,9 @@ export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mai
   let probed = false;
   let probe: (() => void) | undefined;
   return {
-    needsWait(id) {
+    needsWait(id, openingOf) {
       if (!waiting && probed) return false;
-      if (!usesVm(id)) return false;
+      if (!usesVm(id, openingOf)) return false;
       if (!probed && probe) {
         probed = true;
         probe();

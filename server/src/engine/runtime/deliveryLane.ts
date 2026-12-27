@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { CosyeeUserEvent, EngineQueueItem, QueueItem, QueueMode, SendResult, SessionConfig } from '@cosyee/shared';
 import type { DeliveryChoice, DeliveryClaim, DeliveryOrigin } from './deliveryReceipts.js';
-import type { Store } from './store.js';
+import type { OpeningLookup, Store } from './store.js';
 import { fault } from '../contract.js';
 
 /** 引擎命令已持有串行权，不能再次排入同一条串行链。 */
@@ -26,7 +26,7 @@ export abstract class DeliveryLane {
   protected readonly preparing = new Map<string, symbol>();
   protected disposed = false;
 
-  constructor(protected readonly store: Store, private readonly wait?: (id: string) => boolean) {}
+  constructor(protected readonly store: Store, private readonly wait?: (id: string, openingOf: OpeningLookup) => boolean) {}
 
   dispose() { this.disposed = true; }
 
@@ -78,7 +78,9 @@ export abstract class DeliveryLane {
     DeliveryLane.liveAttempts.delete(attempt);
   }
 
-  protected liveEnvNeedsWait(id: string) { return this.wait?.(id) ?? false; }
+  protected liveEnvNeedsWait(id: string, openingOf: OpeningLookup = s => this.store.opening(s)) {
+    return this.wait?.(id, openingOf) ?? false;
+  }
 
   protected canPump(_id: string): boolean { return true; }
   protected canStartSystem(): boolean { return true; }
