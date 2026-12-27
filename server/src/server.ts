@@ -1962,6 +1962,7 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codex'),
     isVmAccount: isVmAccount('codex'),
+    vmRunning: () => owned?.vmLifecycle.status().state === 'running',
     loginBlocked: loginBlocked('codex'),
     vmLogin: {
       start: (id, signal) => dual.local.vmLogin.start('codex', id, signal),
@@ -1980,7 +1981,7 @@ async function assembleServer(
     readAccount: (o) => dual.local.codexAccount(o.account.id, o.signal),
     readRateLimits: (o) => dual.local.codexRateLimits(o.account.id, o.signal),
     runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'codex', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
+      type: 'codex', id: o.account.id, startVm: o.startVm, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
       pickModel: list => {
         const def = list.find(m => m.isDefault)?.id;
         return pickCodexTestModel({

@@ -63,6 +63,8 @@ export function codexLogin(mode: string) {
 export type LoginPlacement = Pick<Placement, 'resolve' | 'spawn' | 'forwardLogin'>;
 
 export interface CliAdapter extends EngineAdapter {
+  /** 只读原生历史用的登记目录，不代表可在本机启动。 */
+  directory(id: string): Promise<string>;
   // 保留账号服务现有的流式交互与登录状态机。登录数据只走 stdin/stdout。
   spawnLogin(placement: LoginPlacement, id: string, mode: LoginMode, signal?: AbortSignal): Promise<DriverProcess>;
 }
@@ -109,8 +111,8 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       throw fault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发');
     }
     const local = await directory(accountId);
-    // Codex 在本机和虚拟机共用账号目录；Antigravity 分开登录，凭据不能带到另一边
-    if (!codex && isIsolatedDir(local, 'agy') !== (where === 'sandbox')) {
+    // 两个位置分开登录，不能通过错误的账号登记把凭据带到另一边。
+    if (isIsolatedDir(local, type) !== (where === 'sandbox')) {
       throw fault('ACCOUNT_UNAVAILABLE', where === 'sandbox' ? '请重新添加账号，在虚拟机里登录' : '这个账号只能在虚拟机里使用');
     }
     const home = where === 'host' ? local : '/home/engine/.' + type + '-accounts/' + accountId;
@@ -141,7 +143,7 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
   }
 
   return {
-    type, label, icon: type, history: 'runtime', accounts, site, createDriver, watchAccounts: options.watchAccounts,
+    type, label, icon: type, history: 'runtime', accounts, directory, site, createDriver, watchAccounts: options.watchAccounts,
     capabilities: [...REQUIRED_CAPS, ...ADAPTER_DECLARATIONS[type].optional].map(id => ({ id, version: 1 })),
     async defaultAccount({ preferDelegate }) {
       const entries = list();

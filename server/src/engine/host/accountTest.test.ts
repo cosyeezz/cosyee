@@ -232,6 +232,17 @@ describe('runAccountTest 统一账号测试', () => {
     });
   });
 
+  it.each([true, false])('只有显式手测可启动虚拟机：startVm=%s', async manual => {
+    const acquire = vi.fn(async () => { throw Error('unavailable'); });
+    const factory = vi.fn();
+    const result = await runAccountTest({ namespaceOf: () => 'direct', vmUse: { acquire }, factory }, {
+      type: 'codex', id: 'guest001', prompt: 'test', timeoutMs: 5000, ...(manual && { startVm: true }),
+    });
+    expect(result.ok).toBe(false);
+    expect(acquire).toHaveBeenCalledWith(expect.objectContaining({ kind: 'account-test' }), expect.objectContaining({ start: manual }));
+    expect(factory).not.toHaveBeenCalled();
+  });
+
   it('hostBlocked（namespaceOf 返回空串）返回明确提示且 0 次本机启动', async () => {
     const factory = vi.fn();
     const res = await runAccountTest(

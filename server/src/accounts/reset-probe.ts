@@ -139,6 +139,8 @@ export function isWindowFixedPair(prev: ResetReading, curr: ResetReading): boole
 export interface ResetProbeSchedulerDeps<TResult extends AccountTestResult = AccountTestResult> {
   testAccount: (id: string) => Promise<TResult>;
   readWindow: (id: string) => Promise<ProbeWindowSnapshot | null>;
+  /** 运行位置不可读时只延后，不记作检测或失败。 */
+  paused?: (id: string) => boolean;
   getCachedWindow?: (id: string) => ProbeWindowSnapshot | null;
   /** 从 testAccount 返回值提取窗口快照（若 testAccount 顺带回读了额度） */
   extractWindow?: (res: TResult, now: number) => ProbeWindowSnapshot | null;
@@ -397,6 +399,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   private async evaluate(id: string, e: AccountProbeEntry, runId: number): Promise<void> {
     if (!this.isRunAlive(e, runId, false)) return;
 
+    if (this.deps.paused?.(id)) return this.scheduleAt(id, e, runId, this.now() + CHECK_INTERVAL_MS, () => this.evaluate(id, e, runId));
     let snap = this.deps.getCachedWindow?.(id) ?? null;
     if (!snap) {
       try {
@@ -446,6 +449,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   private async sendAndCheck(id: string, e: AccountProbeEntry, runId: number, manual = false): Promise<void> {
     if (!this.isRunAlive(e, runId, manual)) return;
 
+    if (this.deps.paused?.(id)) return this.scheduleAt(id, e, runId, this.now() + CHECK_INTERVAL_MS, () => this.sendAndCheck(id, e, runId, manual), manual);
     if (!manual) {
       // 计划到点前再次检查缓存里的长窗口是否用尽
       const cached = this.deps.getCachedWindow?.(id) ?? null;
@@ -540,6 +544,8 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   ): Promise<void> {
     if (!this.isRunAlive(e, runId, manual)) return;
 
+    if (this.deps.paused?.(id)) return this.scheduleAt(id, e, runId, this.now() + CHECK_INTERVAL_MS,
+      () => this.runCheck(id, e, runId, checkNum, prev, manual), manual);
     let snap: ProbeWindowSnapshot | null = null;
     try {
       snap = await this.deps.readWindow(id);
