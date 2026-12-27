@@ -44,6 +44,10 @@ function Big({ row }: { row: BoardRow }) {
 
 /** 一个窗口一条：短名 · 细条 · 倒计时 · 剩余百分比 */
 function Line({ row, line }: { row: BoardRow; line: BoardLine }) {
+  if (line.left === null) return <div className="cz-qb-line" data-win={line.label}>
+    <span className="cz-qb-line__win">{line.label}</span><span />
+    <span className="cz-qb-reset">{line.reset}</span><span className="cz-qb-pct is-line">未知</span>
+  </div>;
   const tone = tones[line.severity];
   return (
     <div className="cz-qb-line" data-win={line.label}>

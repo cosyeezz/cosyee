@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ACCOUNT_FAMILIES, ACCOUNT_KIND_FAMILY, familyForGroup, isAccountFamily, isDelegateAccountGroup,
@@ -497,6 +497,11 @@ export class AccountDatabase {
     const args = key ? [key.family, key.id] : [];
     const filter = key ? ' WHERE a.family=? AND a.id=?' : includeRemoved ? '' : ' WHERE a.removed IS NULL';
     return this.all(SELECT_ACCOUNT + filter + ' ORDER BY a.family,a.position,a.id', ...args).map(rowAccount);
+  }
+  private familyRows?: StatementSync;
+  listFamily(family: AccountFamily): AccountRecord[] {
+    this.familyRows ??= this.db.prepare(SELECT_ACCOUNT + ' WHERE a.family=? AND a.removed IS NULL ORDER BY a.position,a.id');
+    return (this.familyRows.all(family) as Row[]).map(rowAccount);
   }
   /** 按键读取包含墓碑。列表默认只包含未移除行（隐藏的本机 default 保留 hiddenIdentity）。 */
   get(key: AccountKey): AccountRecord | undefined {

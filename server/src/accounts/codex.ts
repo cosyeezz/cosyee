@@ -42,6 +42,7 @@ import {
   ResetProbeScheduler,
   TEST_TIMEOUT_MS,
   codexQuotaToSnapshot,
+  readResetSample,
   readResetProbeEnabled,
   toLastTest,
   writeResetProbeEnabled,
@@ -282,8 +283,8 @@ export class CodexAccounts implements CodexAccountSource {
     this.resetProbe = new ResetProbeScheduler<AccountTestResult & { quota?: CodexQuota | null }>({
       testAccount: (id, manual) => this.runTestAccount(id, false, undefined, manual),
       paused: id => this.vmStopped(id),
-      readWindow: async (id) => {
-        const q = await this.refreshQuotaNow(id);
+      readWindow: async (id, alive) => {
+        const q = await this.refreshQuotaNow(id, false, undefined, alive);
         return codexQuotaToSnapshot(q, this.now());
       },
       getCachedWindow: (id) => codexQuotaToSnapshot(this.observedQuota(id), this.now()),
@@ -1698,18 +1699,27 @@ export class CodexAccounts implements CodexAccountSource {
 
   // ───────────── 连通性测试与重置探测 ─────────────
 
-  private async refreshQuotaNow(id: string, manual = false, caller?: AbortSignal): Promise<CodexQuota | null> {
+  private async refreshQuotaNow(id: string, manual = false, caller?: AbortSignal, alive?: () => boolean): Promise<CodexQuota | null> {
     const target = this.snapshotTarget(id);
     if (!target || !this.deps.readRateLimits || this.vmStopped(id)) return null;
     const current = this.captureAccount(id);
     if (!current()) return null;
     const { generation } = target;
     const before = this.available(id, generation)?.observation?.quota.fullAt ?? -1;
-    const run = (signal: AbortSignal) => current() ? this.refreshSnapshot(id, generation, signal) : Promise.resolve(false);
-    const ok = await this.quotaRunner?.(id, generation, manual, run, caller);
-    if (!ok || !current() || this.vmStopped(id)) return null;
-    const saved = this.available(id, generation)?.observation?.quota;
-    return saved?.status === 'ok' && (saved.fullAt ?? -1) > before ? this.observedQuota(id) : null;
+    const runner = this.quotaRunner;
+    if (!runner) return null;
+    const valid = () => !caller?.aborted && (!alive || alive()) && current() && !this.vmStopped(id);
+    const request = (started?: () => void) => runner(id, generation, manual, async signal => {
+      started?.();
+      return valid() && this.refreshSnapshot(id, generation, signal);
+    }, caller);
+    const sample = () => {
+      const saved = this.available(id, generation)?.observation?.quota;
+      if ((saved?.fullAt ?? -1) <= before) return undefined;
+      return saved?.status === 'ok' ? this.observedQuota(id) : null;
+    };
+    if (alive) return readResetSample(request, valid, sample);
+    return await request() && valid() ? sample() ?? null : null;
   }
 
   /** 一次性连通性测试（支持订阅与 API Key，disabled 允许，同账号并发去重） */
