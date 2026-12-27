@@ -2,6 +2,8 @@
 paths:
   - server/src/session/mailbox.ts
   - web/src/ui/composer/Composer.tsx
+  - server/src/engine/adapters/declarations.ts
+  - server/src/engine/adapters/pi/storage.ts
   - server/src/engine/adapters/claude/control.ts
   - server/src/engine/spec.ts
   - server/src/engine/host/
@@ -29,6 +31,7 @@ paths:
 
 - `engine/host/claudeAccounts.ts` 提供 Claude 账号目录、隔离判断与 API 环境写入。主运行时使用账号服务合并后的配置，返回空时不回读文件。`engine/host/codexFamily.ts` 为 Agy 和 Codex 注入隔离判断与迁移根目录。
 
+- `adapters/declarations.ts` 的 `host.spawn` 区分本机启动协议：Agy 与 CodeBuddy、DeepSeek、Kiro CLI 都走 ACP，但 Agy 的原生编号仍是 session，不是 acp。`cli` 声明监听文件、Windows 安装布局和虚拟机命令名，`directory` 选择账号来源。`storage` 连接各家 `storage.ts`，分别处理 Claude 历史发布与投递证据、Codex 线程定位、Pi 文件校验和旧记录认领。
 - `engine/host/assemble.ts` 从 `engine/host/cliFiles.ts` 为 Agy、CodeBuddy、DeepSeek 注入 `locate`，各适配器仍按需取 CLI，不在装配时缓存结果。
 
 服务只保留新引擎（`server/src/engine/`），旧主会话引擎与旧委派后端类已移除。下文路径相对 `server/src`。

@@ -1,3 +1,5 @@
+import { engineTools } from '@cosyee/shared';
+import { storageFor } from '../adapters/declarations.js';
 import type { MainEngine } from '../types.js';
 import { cachePointFromEngineUsage } from './oneshotRunner.js';
 import { EngineFault, fault, type EngineSession } from '../contract.js';
@@ -113,7 +115,9 @@ export class DualApplication {
   mainUsage(id: string) {
     const { store } = this.local;
     const row = store.get(id);
-    if (row?.kind !== 'chat' || row.ephemeral || row.account.type === 'claude') return;
+    if (row?.kind !== 'chat' || row.ephemeral) return;
+    const storage = storageFor(row.account.type);
+    if (storage && 'transcript' in storage) return;
     function* points() {
       for (const usage of store.usages(id)) {
         const point = cachePointFromEngineUsage(usage);
@@ -191,7 +195,7 @@ export class DualApplication {
           onPromptMode: (mode: string | undefined) => { runner.promptPermissionMode = mode; },
         };
         const opened = await local.open(registration);
-        if (engine === 'claude') this.toolOwners.set(runner, registration);
+        if (engineTools(engine).route === 'sdk') this.toolOwners.set(runner, registration);
         session = opened;
         return opened;
       },

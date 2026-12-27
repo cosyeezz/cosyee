@@ -633,13 +633,8 @@ export function normalizeFailureMessage(
   if (setupIssueOf(error)) return raw || '执行失败';
 
   if (code === 'QUOTA_EXCEEDED') {
-    if (backend === 'claude') {
-      return withSuffix(retryAt !== null ? `usage limit reached|${Math.round(retryAt)}` : 'usage limit reached');
-    }
-    if (backend === 'agy') {
-      const reset = retryAt !== null ? `，约 ${formatHms(retryAt - now)} 后重置` : '';
-      return withSuffix(`额度已用完${reset}`);
-    }
+    const suffix = hostPolicy(backend).quotaSuffix;
+    if (suffix) return withSuffix(suffix(retryAt, now, formatHms));
     const reset = retryAt !== null ? ` try again in ${seconds} seconds` : '';
     return withSuffix(`quota exceeded${reset}`);
   }
@@ -988,7 +983,7 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   private defaultAccountId(): string | undefined {
-    if (this.id === 'claude' && this.options.claude?.subagentAccountId) return this.options.claude.subagentAccountId();
+    if (this.host.spawn === 'sdk' && this.options.claude?.subagentAccountId) return this.options.claude.subagentAccountId();
     const list = [...this.accounts.values()];
     return (list.find((a) => a.isDefault) ?? list.find((a) => a.state === 'ready') ?? list[0])?.ref.accountId;
   }
@@ -997,7 +992,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     const generation = this.requireAvailable();
     const targetId = o.accountId ?? this.defaultAccountId();
     const hooks = this.options.claude;
-    if (this.id === 'claude' && hooks && targetId) {
+    if (this.host.spawn === 'sdk' && hooks && targetId) {
       const cli = await hooks.cliModelList?.(targetId, !!o.refresh).catch(() => null);
       this.requireAvailable(generation);
       const cfg = hooks.apiConfigFor?.(targetId);
@@ -1049,7 +1044,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   cachedModels(accountId?: string): DelegateModelList | null {
     const key = accountId ?? this.defaultAccountId() ?? '';
-    if (this.id === 'claude' && this.options.claude) {
+    if (this.host.spawn === 'sdk' && this.options.claude) {
       try {
         const cfg = this.options.claude.apiConfigFor?.(key);
         return cachedMappedDelegateModels(cfg?.models, !!cfg?.kiro);
@@ -1085,7 +1080,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   migrate(o: MigrateOptions): Promise<MigrateResult> {
     // 换号会用新账号拉起进程，Claude 须带上委派身份和账号占用。
-    return this.withDirect(() => this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o))
+    return this.withDirect(() => this.host.spawn === 'sdk' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o))
       : this.migrateSession(o));
   }
 
@@ -1107,7 +1102,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       session = binding.session;
       if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
       this.requireAvailable(generation);
-      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
       if (scope) scope.model = info.model;
       if (info.account.accountId !== toAccountId) await configure(session, { account: { ...info.account, accountId: toAccountId } });
       return { ok: true, sessionId };
@@ -1167,7 +1162,7 @@ export class GenericDelegateBackend implements DelegateBackend {
    */
   async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
     return this.withDirect(async () => {
-      if (this.id !== 'claude') return this.compactSession(o);
+      if (this.host.spawn !== 'sdk') return this.compactSession(o);
       const scope = this.claudeScope(o, o.accountId);
       const result = await delegateLaunch.run(scope, () => this.compactSession(o));
       if (!result.ok) result.detail = (scope.error ?? result.detail ?? '压缩失败') + (scope.diagnostic ?? '');
@@ -1232,7 +1227,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         timedOut = true;
         ac.abort();
       }, this.host.compactTimeoutMs);
-      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
       if (scope) scope.activity = () => { if (!timedOut) timer?.refresh(); };
       timer.unref?.();
       const invP = session.invoke('compact', 'start', {
@@ -1449,7 +1444,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   async run(o: BackendRunOptions): Promise<BackendResult> {
     return this.withDirect(async () => {
-      if (this.id !== 'claude') return this.runSession(o);
+      if (this.host.spawn !== 'sdk') return this.runSession(o);
       if (o.signal.aborted) throw new BackendError('已取消');
       const id = o.accountId ?? o.routeAccountId ?? o.account?.id ?? this.defaultAccountId() ?? 'default';
       const scope = this.claudeScope(o, id);
@@ -1543,7 +1538,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           const saved = await raceAbort(session.syncParent({ taskId: o.taskId }, { taskId: o.taskId }), o.signal, cancelled);
           if (saved) info = await raceAbort(session.info(), o.signal, cancelled);
         }
-        const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+        const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
         if (scope) scope.model ??= info.model;
         wasReadOnly = info.resources?.readOnly === true;
         prevReadOnly = info.resources?.readOnly;
@@ -1579,7 +1574,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       const sid = info.sessionId;
       const aid = info.account.accountId;
       this.requireAvailable(generation);
-      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
       if (scope) { scope.sessionId = sid; scope.activity = () => watchdog?.activity(); }
       activeId = sid;
       this.busy.set(sid, aid);

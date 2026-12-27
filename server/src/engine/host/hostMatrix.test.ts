@@ -1,6 +1,21 @@
 import { expect, it } from 'vitest';
 import { engineTools, MAIN_ENGINE_IDS, scheduledViaSession } from '@cosyee/shared';
-import { hostPolicy } from '../adapters/declarations.js';
+import { ADAPTER_DECLARATIONS, hostPolicy } from '../adapters/declarations.js';
+
+it.each([
+  ['claude', 'sdk', 'claude', 'bound'],
+  ['agy', 'acp', 'session', 'site'],
+  ['codex', 'app-server', 'thread', 'directory'],
+  ['pi', 'rpc', 'file', 'site'],
+  ['codebuddy', 'acp', 'acp', 'site'],
+  ['dsh', 'acp', 'acp', 'site'],
+  ['kirocli', 'acp', 'acp', 'site'],
+] as const)('%s 本机启动、原生存储与账号来源', (type, spawn, kind, source) => {
+  const adapter = ADAPTER_DECLARATIONS[type];
+  expect(adapter.host.spawn).toBe(spawn);
+  expect(adapter.storage.kind).toBe(kind);
+  expect(adapter.directory).toBe(source);
+});
 
 // 初值不是总时限；开始输出、工具调用和暂停仍由运行看门狗处理。
 const matrix = [
@@ -25,4 +40,5 @@ it.each(matrix)('%s 委派生命周期与任务执行路径', (type, cancel, wat
   expect(host.compactTimeoutMs).toBe(timeout);
   expect(engineTools(type).route === 'sdk').toBe(sdk);
   expect(scheduledViaSession(type)).toBe(session);
+  expect(!!host.autoTurnExitPlan).toBe(session);
 });

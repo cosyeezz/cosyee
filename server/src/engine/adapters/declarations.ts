@@ -1,6 +1,10 @@
+import path from 'node:path';
 import { isMainEngineId, type ContextWindowSource, type LedgerAccountKind, type MainEngineId, type OptionalCap, type PromptSegment, type ToolLoadEntry } from '@cosyee/shared';
 import { agyCatalog, agyPrompt } from './agy/catalog.js';
 import { codexCatalog } from './codex/catalog.js';
+import { claudeStorage } from './claude/storage.js';
+import { codexStorage } from './codex/storage.js';
+import { piStorage } from './pi/storage.js';
 import { piCatalog } from './pi/catalog.js';
 
 export interface StaticToolMeta {
@@ -17,6 +21,9 @@ const common = ['steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', '
 const acp = ['compact', 'ask', 'plan', 'effort', 'login', 'background'] as const;
 
 interface HostPolicy {
+  spawn?: 'sdk' | 'app-server' | 'rpc' | 'acp';
+  autoTurnExitPlan?: boolean;
+  quotaSuffix?(retryAt: number | null, now: number, duration: (ms: number) => string): string;
   // 共享池只允许查询当前租约，取消也必须交给持有该租约的驱动。
   cancel: 'normal' | 'pool' | 'fast';
   watchdog: 'first' | 'progress' | 'quiet';
@@ -24,8 +31,31 @@ interface HostPolicy {
 }
 const ordinary: HostPolicy = { cancel: 'normal', watchdog: 'first', compactTimeoutMs: 300_000 };
 
+interface FileSources {
+  findClaude(env: NodeJS.ProcessEnv): string | null;
+  resolveAgy(env: NodeJS.ProcessEnv): string | null;
+  resolveKiroCli(env: NodeJS.ProcessEnv): string | null;
+  resolveCodexInfo(env: NodeJS.ProcessEnv): { execPath: string; rawPath: string } | null;
+  resolveCodeBuddyInfo(env: NodeJS.ProcessEnv): { execPath: string; rawPath: string } | null;
+  resolveDshInfo(env: NodeJS.ProcessEnv): { binJs: string } | null;
+  resolvePiInfo(env: NodeJS.ProcessEnv): { cliJs?: string | null; rawPath: string; pkgRoot?: string | null } | null;
+}
+const single = (file: string | null) => file ? [file] : [];
+const manifest = (entry: string) => path.join(entry, '..', '..', 'package.json');
+
 interface Declaration {
+  cli: {
+    bin: string;
+    files(sources: FileSources, env: NodeJS.ProcessEnv): string[];
+    windows?: { entry: string; name: string; alias?: string; stringBin?: boolean; codexNative?: boolean };
+    executable?: boolean;
+    wrapper?: 'native-sibling';
+    isolatedHome?(args: string[], env?: NodeJS.ProcessEnv): string | undefined;
+    gatewayDomain?: boolean;
+  };
   host: HostPolicy;
+  directory: 'bound' | 'directory' | 'site';
+  storage: typeof claudeStorage | typeof codexStorage | typeof piStorage | { kind: 'session' | 'acp' };
   text: {
     slot: 'single' | 'reusable';
     lowest?: 'low' | 'none';
@@ -72,7 +102,11 @@ interface Declaration {
 // 只放静态声明。登录、额度和禁用原因仍由适配器按实际注入的服务决定。
 const declarations = {
   claude: {
-    host: { ...ordinary, watchdog: 'progress', compactTimeoutMs: 600_000 },
+    cli: { bin: 'claude', files: (s, env) => single(s.findClaude(env)), executable: true,
+      windows: { name: '@anthropic-ai/claude-code', entry: 'cli.js' } },
+    directory: 'bound', storage: claudeStorage,
+    host: { ...ordinary, spawn: 'sdk', autoTurnExitPlan: true, watchdog: 'progress', compactTimeoutMs: 600_000,
+      quotaSuffix: retryAt => retryAt !== null ? `usage limit reached|${Math.round(retryAt)}` : 'usage limit reached' },
     text: { slot: 'single', lowest: 'low', fallbackKind: 'subscription', shortEffort: 'standard' },
     policy: {
       startupSkills: 'fixed',
@@ -90,7 +124,15 @@ const declarations = {
     rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, triggerWindowSources: standardWindows,
   },
   agy: {
-    host: ordinary,
+    cli: { bin: 'agy', files: (s, env) => single(s.resolveAgy(env)), executable: true, wrapper: 'native-sibling',
+      isolatedHome(args) {
+        const value = (name: string) => args[args.indexOf(name) + 1] ?? '';
+        return args.includes('--gemini-dir') ? path.join(value('--gemini-dir'), value('--app-data-dir')) : undefined;
+      } },
+    directory: 'site', storage: { kind: 'session' },
+    host: { ...ordinary, spawn: 'acp', quotaSuffix(retryAt, now, duration) {
+      return retryAt !== null ? `额度已用完，约 ${duration(retryAt - now)} 后重置` : '额度已用完';
+    } },
     text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription' },
     policy: {
       catalog: agyCatalog, prompt: agyPrompt, hideIdleTools: true,
@@ -103,7 +145,14 @@ const declarations = {
     optional: common, compact: 'host', controls: standardControls, triggerWindowSources: ['measured', 'catalog', 'inferred'],
   },
   codex: {
-    host: { ...ordinary, cancel: 'pool' },
+    cli: { bin: 'codex', executable: true,
+      windows: { name: '@openai/codex', entry: 'bin/codex.js', stringBin: true, codexNative: true },
+      files(s, env) {
+        const info = s.resolveCodexInfo(env);
+        return info ? [info.execPath, info.rawPath] : [];
+      } },
+    directory: 'directory', storage: codexStorage,
+    host: { ...ordinary, spawn: 'app-server', cancel: 'pool' },
     text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription', persistent: true },
     policy: {
       catalog: codexCatalog, prompt: { injectMemory: true }, skillDirectory: 'Codex', startupSkills: 'slash',
@@ -117,7 +166,14 @@ const declarations = {
     optional: [...common, 'rewind'], rewindMode: 'native', compact: 'host', controls: standardControls, triggerWindowSources: ['measured'],
   },
   pi: {
-    host: { ...ordinary, cancel: 'fast', watchdog: 'quiet' },
+    cli: { bin: 'pi', executable: true,
+      windows: { name: '@earendil-works/pi-coding-agent', entry: 'dist/bundle/cli.js', stringBin: true },
+      files(s, env) {
+        const info = s.resolvePiInfo(env);
+        return info ? [info.cliJs ?? info.rawPath, ...info.pkgRoot ? [path.join(info.pkgRoot, 'package.json')] : []] : [];
+      } },
+    directory: 'site', storage: piStorage,
+    host: { ...ordinary, spawn: 'rpc', cancel: 'fast', watchdog: 'quiet' },
     text: { slot: 'single', lowest: 'none', fallbackKind: 'api', warmSettingsModel: true },
     policy: {
       catalog: piCatalog, prompt: { prefix: '', injectMemory: true }, skillDirectory: 'Pi',
@@ -128,7 +184,14 @@ const declarations = {
     rewindMode: 'fork', compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   codebuddy: {
-    host: ordinary,
+    cli: { bin: 'codebuddy', executable: true, gatewayDomain: true,
+      windows: { name: '@tencent-ai/codebuddy-code', alias: 'cbc', entry: 'bin/codebuddy' },
+      files(s, env) {
+        const info = s.resolveCodeBuddyInfo(env);
+        return info ? [info.execPath, info.rawPath, manifest(info.execPath)] : [];
+      } },
+    directory: 'site', storage: { kind: 'acp' },
+    host: { ...ordinary, spawn: 'acp' },
     text: { slot: 'reusable', lowest: 'none', fallbackKind: 'subscription' },
     policy: {
       differences: { 'static-deny-list-not-full-catalog': 'CLI 只接受设置中的排除表，不提供完整目录' },
@@ -148,13 +211,22 @@ const declarations = {
     optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   dsh: {
-    host: ordinary,
+    cli: { bin: 'dsh', windows: { name: '@deepseek-ai/dsh', entry: 'lib/bin.js', stringBin: true },
+      files(s, env) {
+        const info = s.resolveDshInfo(env);
+        return info ? [info.binJs, manifest(info.binJs)] : [];
+      } },
+    directory: 'site', storage: { kind: 'acp' },
+    host: { ...ordinary, spawn: 'acp' },
     text: { slot: 'reusable', lowest: 'none', fallbackKind: 'api' },
     policy: { differences: {}, limitation: '只支持插件粒度，不把插件编号冒充工具名' },
     optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   kirocli: {
-    host: ordinary,
+    cli: { bin: 'kiro-cli', files: (s, env) => single(s.resolveKiroCli(env)), executable: true,
+      isolatedHome: (_, env) => env?.KIRO_HOME },
+    directory: 'site', storage: { kind: 'acp' },
+    host: { ...ordinary, spawn: 'acp' },
     text: { slot: 'reusable', fallbackKind: 'kiro' },
     policy: {
       prompt: { omitSkills: true },
@@ -170,6 +242,14 @@ const declarations = {
 export const ADAPTER_DECLARATIONS: {
   [K in MainEngineId]: Declaration & { policy: typeof declarations[K]['policy'] }
 } = declarations;
+
+export function cliFor(engine: string) {
+  return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].cli : undefined;
+}
+
+export function storageFor(engine: string) {
+  return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].storage : undefined;
+}
 
 export function hostPolicy(engine: string): HostPolicy {
   return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].host : ordinary;
