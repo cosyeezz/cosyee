@@ -262,6 +262,32 @@ describe('北京时间边界与调度间隔计算', () => {
 // ───────────── 2. 核心安全规则：已签跳过、1001 视为已签、失败不重试、token 不泄露 ─────────────
 
 describe('CheckinService 核心行为与安全规则', () => {
+  it('虚拟机停机跳过，状态、签到、余额和套餐只走客体，重启不重复签到', async () => {
+    const acc = { ...makeAccountDir('guest'), place: 'vm' as const };
+    let running = false;
+    const host = vi.fn(async () => { throw Error('不能从本机发出'); });
+    const guest = vi.fn(withBalance(async input => jsonResponse(String(input) === WORKBUDDY_STATUS_URL
+      ? statusPayload({ today_checked_in: false }) : claimPayload())));
+    const svc = track(new CheckinService({ listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'),
+      now: () => bjMs(2026, 12, 1, 9, 30, 0), hostBlocked: () => '本机出口不可用', fetch: host,
+      vmRunning: () => running, vmFetch: (id, url, init) => { expect(id).toBe(acc.id); return guest(url, init); } }));
+    await svc.overview({ refresh: true });
+    await expect(svc.claim(acc.id)).rejects.toThrow('虚拟机');
+    expect(await svc.refreshBalanceThrottled(acc.id)).toBe(false);
+    expect(guest).not.toHaveBeenCalled();
+    running = true;
+    expect((await svc.claim(acc.id)).state).toBe('checked');
+    expect(guest.mock.calls.map(([input]) => String(input))).toEqual([
+      WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL, WORKBUDDY_BALANCE_URL, expect.stringContaining(PACKAGES_URL_PART), expect.stringContaining(PACKAGES_URL_PART),
+    ]);
+    running = false;
+    expect((await svc.overview({ refresh: true })).accounts[0]).toMatchObject({ state: 'checked', balance: 1755.23 });
+    running = true;
+    await expect(svc.claim(acc.id)).rejects.toThrow('今日已签到');
+    expect(guest).toHaveBeenCalledTimes(5);
+    expect(host).not.toHaveBeenCalled();
+  });
+
   it('手动签到：请求头严格匹配，先查状态再立即签到，已签返回 409 且不发请求', async () => {
     const acc = makeAccountDir('a1', { nickname: '拾年' });
     const calls: Array<{ url: string; headers: Record<string, string>; body: string; redirect?: string }> = [];
@@ -642,6 +668,33 @@ describe('CheckinService 自动调度与重启安全', () => {
     ready.add('a1');
     expect((await svc.claim('a1')).state).toBe('checked');
     expect(uids).toContain('uid-a1');
+  });
+
+  it('虚拟机启动后重排自动签到，停机再启动不重复提交', async () => {
+    vi.useFakeTimers();
+    scheduler.startForTest();
+    vi.setSystemTime(bjMs(2026, 12, 1, 7, 30));
+    const acc = { ...makeAccountDir('a1'), place: 'vm' as const };
+    let running = false, change = () => {};
+    const off = vi.fn(), host = vi.fn();
+    const inner = vi.fn(async (url: string | URL | Request) => jsonResponse(String(url) === WORKBUDDY_STATUS_URL
+      ? statusPayload({ today_checked_in: false }) : claimPayload()));
+    const fetch = withBalance(inner);
+    const svc = track(new CheckinService({
+      listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'), fetch: host,
+      vmRunning: () => running, onVmChange: cb => { change = cb; return off; },
+      vmFetch: (_, url, init) => fetch(url, init), random: () => 0.99,
+    }));
+    svc.start();
+    expect(svc.nextRun()).toBeNull();
+    running = true; change();
+    await vi.advanceTimersByTimeAsync(svc.nextRun()!.at - Date.now() + 6_000);
+    running = false; change(); running = true; change();
+    expect(svc.nextRun()).toBeNull();
+    expect(inner.mock.calls.map(([url]) => String(url))).toEqual([WORKBUDDY_STATUS_URL, WORKBUDDY_CLAIM_URL]);
+    expect(host).not.toHaveBeenCalled();
+    svc.stop();
+    expect(off).toHaveBeenCalledOnce();
   });
 
   it.each([true, false])('自动流程（已签=%s）：状态查询期间换代不再附带查旧余额，同代正常更新', async (checked) => {

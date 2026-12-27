@@ -44,7 +44,7 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
   return {
     kind,
     vmLogin: () => ({
-      command: kind, browser: 'vm', port: null,
+      command: kind, browser: 'vm', port: null, stageRelogin: true,
       site: t => codeBuddySite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
       args: () => ['--acp'],
     }),
@@ -83,7 +83,7 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
         supportsTest: true,
         supportsModels: true,
         actions: [
-          { name: 'create-main', label: '绑定到主账号' },
+          { name: 'create-main', label: '绑定到主账号', places: ['host'] },
         ],
       };
     },

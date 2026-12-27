@@ -83,10 +83,11 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
   versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver) {
   const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
   const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
+  const codebuddyGuest: GuestInstall = { kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3' };
   const dshGuest: GuestInstall = { kind: 'npm', package: DSH_PACKAGE, bin: 'dsh', version: '0.3.0-rc.3', node: NODE_RANGE };
-  const guests = { dshGuest, claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
+  const guests = { codebuddyGuest, dshGuest, claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
   for (const spec of [pi, ...Object.values(guests)]) checkInstall(spec);
-  const npmGuests = new Map<string, GuestInstall>([[dshGuest.bin, dshGuest]]);
+  const npmGuests = new Map<string, GuestInstall>([[codebuddyGuest.bin, codebuddyGuest], [dshGuest.bin, dshGuest]]);
   const bindings = routeBindings(route, topology);
   const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, route, network: topology.network }, vm, {
     vmUse: vmLifecycle,

@@ -1,7 +1,6 @@
 import path from 'node:path';
-import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, MAIN_ENGINE_IDS, isMainEngineId, supportsVm } from '@cosyee/shared';
 import { afterEach, expect, it, vi } from 'vitest';
-import { MAIN_ENGINE_IDS, isMainEngineId, supportsVm } from '@cosyee/shared';
 import { createRouteResolver } from '../../accounts/route.js';
 import type { TopologyService } from '../../egress/topology.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
@@ -79,6 +78,9 @@ it('Claude 安装描述正确，Codex 和 Pi 安装描述不变', async () => {
   expect(result.agyGuest).toMatchObject({ version: '1.6.4', bin: 'agy', member: 'antigravity' });
   expect(result.kiroGuest).toMatchObject({ version: '3.14.0', bin: 'kiro-cli', preunpack: 'kiro-runtime' });
 
+  expect(result.codebuddyGuest).toEqual({ kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3' });
+  checkInstall(result.codebuddyGuest);
+  expect(await bridgeOpts[0].guestInstall('codebuddy')).toBe(result.codebuddyGuest);
   expect(bridgeOpts).toHaveLength(1);
   expect(await bridgeOpts[0].guestInstall('agy')).toBe(result.agyGuest);
   expect(await bridgeOpts[0].guestInstall('kirocli')).toBe(result.kiroGuest);

@@ -4550,7 +4550,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       },
       codebuddy: {
         family: 'codebuddy',
-        places: ['host'],
+        places: supportsVm('codebuddy') ? ['host', 'vm'] : ['host'],
         canMoveLocalDefault: false,
         supportsQuota: true,
         supportsRelogin: true,
@@ -4558,7 +4558,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsModels: true,
         actions: ['create-main'],
         loginMethods: [
-          { id: 'browser', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'browser', places: supportsVm('codebuddy') ? ['host', 'vm'] : ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           { id: 'importLocal', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
         ],
       },

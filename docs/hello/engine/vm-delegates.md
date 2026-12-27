@@ -8,12 +8,14 @@ paths:
 ---
 # V2 委派和 VM 放置
 
+- 仅声明 `skillLoopback` 的 Claude 适配器获技能端口。CodeBuddy 分别挂载 auth 和 `.codebuddy`，`assemble.directory` 复核 `site.isolatedRoot` 后以隔离账号根定位原生记录，不拿子挂载当 HOME。
+- `placement.vmFetch` / `vmProbe` 只接受客体路由，后台租约禁止启动，建沙箱传 `startVm: false`，占用保持到响应体结束或进程退出；`withSandboxIO` 的后台 spawn 也不得申请启动。
 - 虚拟机技能接口：`runtime/sandbox.ts` 仅为带技能的持久会话接受 `host.api`，经宿主归属校验后按会话授权。`vm/sandbox.ts` 启动时预留宿主指定端口的 uid 规则，授权后才让 `engine-host/ports.ts` 监听，客体访问 127.0.0.1 经 DNAT 和 `vm.loopback` 到宿主；最后一个授权释放时断流并撤监听。指定非回环网卡时提示原因，不发地址或令牌。目前仅 Claude 驱动请求这对环境变量。
 - `engine/resources/external.ts` 对客体外部 MCP 逐项检查，回环地址、Windows 可执行文件和挂载外的完整 Windows 路径在清单显示失败原因，不影响其他服务。项目和常驻技能目录内的路径转换为客体路径，裸命令由客体查找，不替换正文。
 
 服务始终运行新引擎（`server/src/engine/`），主会话与七种委派均走新引擎链路。
 
-- 账号能否使用虚拟机只看 `shared/src/protocol.ts` 中的 `MAIN_ENGINES.vm`（`supportsVm`），不看是否已有客体驱动或安装包。Pi 主会话与委派可跨位置，虚拟机挂载账号隔离目录为 `/home/engine/.pi/agent`，原生会话头使用客体工作目录，续聊仍用原账号的 sessions。DeepSeek 已开放双位置，主会话、委派和余额按账号选择出口。Codex 主会话与委派各自按账号选择位置，虚拟机使用客体 CLI、隔离的 CODEX_HOME 和换算后的工作目录，出口故障不改走本机。`RouteResolver` 先拒绝未登记引擎；未开放引擎被写成虚拟机时明确报错，不改走本机。不得从请求体或会话参数构造适配器。
+- 账号能否使用虚拟机只看 `shared/src/protocol.ts` 中的 `MAIN_ENGINES.vm`（`supportsVm`），不看是否已有客体驱动或安装包。Claude、Antigravity、Kiro 已开放。CodeBuddy 主会话与委派各自按账号位置运行，模型读取停机保留缓存，主动测试可启动虚拟机。Pi 主会话与委派可跨位置，虚拟机挂载账号隔离目录为 `/home/engine/.pi/agent`，原生会话头使用客体工作目录，续聊仍用原账号的 sessions。DeepSeek 已开放双位置，主会话、委派和余额按账号选择出口。Codex 主会话与委派各自按账号选择位置，虚拟机使用客体 CLI、隔离的 CODEX_HOME 和换算后的工作目录，出口故障不改走本机。`RouteResolver` 先拒绝未登记引擎；未开放引擎被写成虚拟机时明确报错，不改走本机。不得从请求体或会话参数构造适配器。
 - server/src/vm/runtimeBridge.ts 返回 machine、gate、bindings、sandbox、cliManager。server/src/engine/host/assemble.ts 只接受本机及同一账号闸门，经 RuntimeRegistry 的 placement 校验每个账号。direct 模式下无命名空间为宿主执行，不代表宿主绕开系统代理；虚拟机账号未选择出口则拒绝执行，不回落宿主。绑定代理时缺失沙箱或网关故障必须拒绝。
 - server/src/engine/host/bindLocalDelegates.ts 在监听与恢复前一起替换两项后端。登记时读取账号，不启动驱动探测。可用性缓存仅供路由参考，实际运行仍由 Runtime 复查。delegateBackend.ts 通过 consumers/session.ts 和 turn.ts 使用公开会话，恢复须核对用途、账号及目录。
 - engine/host/appTools.ts 处理无人值守委派的独立资源。首次 open 在分配会话编号前先解析策略。此时无主会话工具、技能目录或默认 MCP。未经授权的附加服务和技能拒绝。engine/resources/application.ts 将客体常驻技能目录映射到客体路径，项目内使用现有挂载，项目外申请只读挂载。按需正文完整目录交付仍须联验。
@@ -35,6 +37,7 @@ V2 委派停止时，stopped 表示宿主停止等待。当前任务列表的 st
 
 - **启动不校验**：虚拟机打不开、网络配置损坏、被另一个 Cosyee 占用都能正常启动进界面；发消息时只检查本次要用的账号，按「引擎 → 账号 → 登录 → 网络 → 虚拟机 → 安装」报第一项并给跳转按钮（`shared/src/engine/setup.ts`、`server/src/engine/runtime/ready.ts`、`engine/host/processPlacement.ts`）。配好后重发即可；占锁、网络配置损坏或虚拟机名写错处理后仍需重启。
 - 本机账号忽略残留节点绑定。委派目录先换算到本机路径，目标账号在虚拟机时校验可映射性，实际启动再按最终账号转为客体路径。浏览器按请求身份分派：登录身份和绑定分组的身份走虚拟机，本机入口再经门禁复核，不能靠伪造提示绕过绑定。
+- `virtualPlacement.ts` 的 `codebuddyGuest` 声明客体 npm 包 `@tencent-ai/codebuddy-code`、命令 `codebuddy` 与固定版本，复用 `checkInstall` 和 `CliManager`；安装描述不解锁账号，也不触发首次下载。
 - 虚拟机（`processPlacement.ts` 的 `VM_SETTING` 固定 CLI 版本）使用当前服务根下的 `cosyee-engine-v2` 专用发行版，需要已构建的 `engine-host`。未安装也能启动服务。首次安装命令行只由虚拟机页发起。沙箱入口检查 `/opt/engine/cli-*/bin/<命令>`；未装报 `VM_CLI_REQUIRED` 并引导到虚拟机页，已有旧版则走沙箱网络更新，失败沿用旧版，同一目标版本暂停自动重试 10 分钟。后台读取（模型、额度）遇到待更新的旧版不下载，会话正在更新时也不跟着等，保留旧值，等打开会话时再更新；虚拟机登录与打开会话一样会更新。依赖现有 VM 模块的客体安装、节点和出口校验，缺账号绑定不得退回直连。
 - `RuntimePlacement.withVmFetch` 只提供当前账号沙箱的网络请求，复用 `withDriver(startVm:false)`，后台占用覆盖打开沙箱和读取响应体；缺少沙箱网络或占用服务时拒绝，不回退本机。
 - DeepSeek 的 `dshGuest` 在 `virtualPlacement.ts` 复用本机包名和驱动 Node 范围，固定为驱动已核对的 0.3.0-rc.3。`engine/spec.ts` 的 DeepSeek 主会话与委派都允许沙箱资源，客体在 `/home/engine/.dsh` 读写会话与用量，主会话不新增技能接口身份。本机和客体 ACP 启动均由 `dsh/profile.ts` 的 `patchArgs` 生成停用插件列表。

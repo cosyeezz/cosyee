@@ -1,6 +1,6 @@
 - 换号绑定 → session-switch.md
 - 引擎/强度/Pi 自定义接口客体验证、按位置管理模型与停机保留、强刷门禁 → engine.md
-- 额度压缩/单账号 usage 查询/Codex 分位置采集与停机保留/DeepSeek 分位置去重、默认选择、客体余额与测试连接 → quota.md
+- 额度压缩/单账号 usage 查询/Codex 分位置采集与停机保留/DeepSeek 分位置去重、默认选择、客体余额与测试连接/CodeBuddy 分位置默认选择、客体探测与签到、本机网关限制 → quota.md
 - 交接/纪要复制与回退/安全点/到点 → handoff.md
 - MCP → mcp-sync.md
 - 授权、kiro.rs 手动安装和启停 → account-menu.md
@@ -11,4 +11,4 @@
 - 积分、用量账本切换 → ledger.md
 - 重置 → agy-reset-probe.md
 - SQLite/Kiro 重登原子换代/快照/按位置去重与默认选择/运行位置/AccountRow.place/隔离目录归属/位置回填/拓扑账号投影 → account-snapshot.md
-- 账号门面/resolveSupportedPlaces/旧 HTTP 入口移除/生产装配/无拓扑本机管理/占用校验/登录列表与推送/提示撤下/manage 路由/展示组与并发校验/本机导入状态/登录发起者/管理器装配/登录临时身份与沙箱 fetch/七类 vmLogin 执行声明与登录页位置/Codex 双位置登录与隔离重登 stageRelogin/Pi 双位置登录、客体登录助手与虚拟机登录页/DeepSeek 双位置登录与客体 PKCE 与密钥验证/出口核验与绑定回滚/登录流程与停止标记/七类账号登录句柄/重登换入与回滚/七类重登身份与当前凭据查重/确认替换复核/Kiro 导入状态与服务资源回收/Kiro 换位置登录参数/API 延迟提交/授权码/暂存清理与外部占用保护/换位置/moved_to → facade-login.md
+- 账号门面/resolveSupportedPlaces/旧 HTTP 入口移除/生产装配/无拓扑本机管理/占用校验/登录列表与推送/提示撤下/manage 路由/展示组与并发校验/本机导入状态/登录发起者/管理器装配/登录临时身份与沙箱 fetch/七类 vmLogin 执行声明与登录页位置/Codex 双位置登录与隔离重登 stageRelogin/Pi 双位置登录、客体登录助手与虚拟机登录页/DeepSeek 双位置登录与客体 PKCE 与密钥验证/CodeBuddy 虚拟机网页登录、侧边栏与导入限制/出口核验与绑定回滚/登录流程与停止标记/七类账号登录句柄/重登换入与回滚/七类重登身份与当前凭据查重/确认替换复核/Kiro 导入状态与服务资源回收/Kiro 换位置登录参数/API 延迟提交/授权码/暂存清理与外部占用保护/换位置/moved_to → facade-login.md

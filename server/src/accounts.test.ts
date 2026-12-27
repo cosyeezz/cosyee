@@ -1343,6 +1343,17 @@ describe('Accounts', () => {
     expect(store.accountDb.get({ family: 'claude', id })?.api?.codebuddyAccountId).toBe(source);
   });
 
+  it('虚拟机 CodeBuddy 来源不能绑定到本机桥接主账号', async () => {
+    const { accounts, store } = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy' } });
+    const id = seedBuddy(store);
+    store.accountDb.write([{ op: 'place', key: { family: 'codebuddy', id }, place: 'vm' }]);
+    await expect(accounts.addCodeBuddyMain(id, '', 'synthetic', DEFAULT_CODEBUDDY_MODEL_MAP)).rejects.toThrow('来源账号不可用');
+    const main = accounts.allocateKiroDir();
+    writeApiConfig(main.dir, { baseUrl: '', apiKey: 'synthetic', authType: 'apiKey', codebuddy: { accountId: id } });
+    expect(() => accounts.commitNewKiro(main.id, main.dir, 'direct')).toThrow('来源账号不可用');
+    expect(store.accountDb.hasCodeBuddyReference(id)).toBe(false);
+  });
+
   it('来源在排队和提交之间失效时拒绝登记，不能借同 ID 的其他族', async () => {
     const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy' } });
     const { store, accounts } = a;

@@ -17,6 +17,7 @@ import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
 import { AccountSites } from '../adapters/claude/accounts.js';
+import { isIsolatedDir } from '../../accounts/isolated.js';
 import { loginSandbox } from '../../accounts/loginSandbox.js';
 import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
 import { drainCleanup } from '../runtime/cancellation.js';
@@ -326,8 +327,12 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
         : engine === 'agy' ? agyAdapter
         : (await registry.get(engine)).adapter;
       if (!adapter) throw unavailable();
-      const inVm = engine !== 'codebuddy' && registry.placement.resolve(refOf(engine, id)).mode === 'vm';
+      const inVm = registry.placement.resolve(refOf(engine, id)).mode === 'vm';
       const site = await adapter.site(id, inVm ? 'sandbox' : 'host');
+      if (inVm && site.isolatedRoot !== undefined) {
+        if (!isIsolatedDir(site.isolatedRoot, engine)) throw unavailable();
+        return site.isolatedRoot;
+      }
       const home = inVm ? site.mounts?.find(m => m.guest === site.home)?.host : site.home;
       if (!home || !path.isAbsolute(home)) throw unavailable();
       return home;

@@ -1105,6 +1105,7 @@ async function assembleServer(
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     const guests = 'claudeGuest' in placement ? placement : undefined;
     const kiroGuest = guests?.kiroGuest;
+    const codebuddyGuest = guests?.codebuddyGuest;
     const dshGuest = guests?.dshGuest;
     return { accounts, codexAccounts, toolResults,
       onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
@@ -1146,6 +1147,7 @@ async function assembleServer(
       } : undefined,
       codebuddy: codebuddyAccounts ? {
         accounts: codebuddyAccounts,
+        ...(codebuddyGuest && { install: async () => codebuddyGuest }),
         recordQuotaHistory: (id, q) => { if (accountsOpen()) recordCodeBuddyQuotaSnapshot(id, q); },
         watch: watchAdapter('codebuddy'),
       } : undefined,
@@ -1816,6 +1818,7 @@ async function assembleServer(
     kiroLoggingIn: id => kiro?.isLoggingIn(id) ?? false,
     removeKiroAccount: (id, dir) => kiro?.removeAccount(id, dir) ?? Promise.resolve(),
     codebuddyInfo: (id) => {
+      if (accountDb.placeOf({ family: 'codebuddy', id }) === 'vm') return null;
       const a = codebuddyAccounts?.accountFor(id);
       if (!a || store.isAccountDisabled('codebuddy', id)) return null;
       return { name: a.label || id, loggedIn: codebuddyAccounts?.loggedIn(id) === true };
@@ -1997,10 +2000,22 @@ async function assembleServer(
     onChanged: () => { notifyProjection?.(['codex']); notifyCodexChanged(); },
   });
   codexAccounts.init();
+  const buddyRef = (accountId: string) => ({ machine: 'local', type: 'codebuddy', accountId });
+  const buddyVmRunning = () => owned?.vmLifecycle.status().state === 'running';
   codebuddyAccounts = new CodeBuddyAccounts({
+    vmRunning: buddyVmRunning,
+    vmProbe: (id, signal) => dual.local.registry.placement.vmProbe(buddyRef(id), 'codebuddy', ['--acp'], signal),
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codebuddy'),
     loginBlocked: loginBlocked('codebuddy'),
+    vmLogin: {
+      start: (id, signal) => dual.local.vmLogin.start('codebuddy', id, signal),
+      page: login => {
+        const type = 'codebuddy';
+        if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
+        return vmLoginPage(type)(login);
+      },
+    },
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
     stopAccount: (id, force) => dualStop('codebuddy', id, force),
@@ -2026,7 +2041,7 @@ async function assembleServer(
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({
     verifySource: (id, uid) => codebuddyAccounts?.verifySource(id, uid) ?? false,
-    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).map((a) => ({ id: a.id, dir: a.dir, label: a.label || a.nickname || undefined })),
+    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).map((a) => ({ id: a.id, dir: a.dir, place: a.place, label: a.label || a.nickname || undefined })),
     loggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
     resolveMainKey: (key) => {
       if (!key.startsWith('cbk_')) return null;
@@ -2037,7 +2052,7 @@ async function assembleServer(
         if (!c?.codebuddy || !c.apiKey || !keyEquals(key, c.apiKey)) continue;
         const id = c.codebuddy.accountId;
         const source = accountDb.get({ family: 'codebuddy', id });
-        return source && source.removedAt === null && !source.disabled && !source.hiddenIdentity
+        return source && source.place === 'host' && source.removedAt === null && !source.disabled && !source.hiddenIdentity
           && codebuddyAccounts && !codebuddyAccounts.isLoggingIn(id) ? id : null;
       }
       return null;
@@ -2053,6 +2068,9 @@ async function assembleServer(
     restore: (id) => accounts!.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
   });
   checkin = new CheckinService({
+    vmRunning: buddyVmRunning,
+    onVmChange: cb => owned?.vmLifecycle.onStatus(cb),
+    vmFetch: (id, url, init) => dual.local.registry.placement.vmFetch(buddyRef(id), url, init),
     balanceGeneration: id => {
       try {
         if (!accountsOpen() || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;

@@ -19,6 +19,9 @@ import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './delegate/codebuddy.js';
 import { parseCodeBuddyModels } from './delegate/parse/codebuddy.js';
 import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './engine/adapters/codebuddy/requestUsage.js';
+import { CodeBuddyGateway } from './codebuddy/gateway.js';
+import { GatewayKeyStore } from './codebuddy/keys.js';
+import { isolatedAccountsRoot } from './accounts/isolated.js';
 import { StateStore } from './workspaces.js';
 import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { testDual } from './engine/testing/testDual.js';
@@ -357,6 +360,51 @@ const until = async (fn: () => boolean, ms = 3000) => {
 };
 
 describe('CodeBuddyAccounts', () => {
+  it('按位置选默认、去重、探测与测试；虚拟机不进网关，停机不探测', async () => {
+    vi.stubEnv('COSYEE_HOME', tmp);
+    cleanups.push(() => { vi.unstubAllEnvs(); });
+    let installed = false, running = false;
+    const guest = vi.fn(async () => {
+      const child = userInfoAcp([])('', {});
+      const exited = new Promise<{ code: number; signal: null }>(resolve => child.once('close', () => resolve({ code: 0, signal: null })));
+      return { child, exited, pid: 0, async stop() { child.kill(); } };
+    });
+    const runTest = vi.fn(async () => ({ ok: true, model: 'one', ms: 1 }));
+    const { store, acc, envs, local } = await setup({ resolveCodeBuddy: () => installed ? 'fake' : null,
+      vmRunning: () => running, vmProbe: guest, runTest });
+    const dir = path.join(isolatedAccountsRoot('codebuddy'), 'guest001');
+    const host = path.join(tmp, 'local001');
+    for (const file of [credFileIn(dir), credFileIn(host), local]) writeCred(file);
+    store.accountDb.write([
+      { op: 'add', family: 'codebuddy', place: 'host', account: { id: 'local001', dir: host, createdAt: 1, label: '' } },
+      { op: 'add', family: 'codebuddy', place: 'vm', account: { id: 'guest001', dir, createdAt: 2, label: '' } },
+      { op: 'active', family: 'codebuddy', id: 'local001' },
+    ]);
+    expect(acc.activeId()).toBe('guest001');
+    expect(acc.activeLoggedIn()).toBe(true);
+    expect(acc.list()).toMatchObject({ installed: false, list: [{ id: 'guest001', active: true }] });
+    await acc.triggerRefresh('guest001');
+    expect(guest).not.toHaveBeenCalled();
+    expect(acc.verifySource('guest001')).toBe(false);
+    expect(acc.listRaw().find(a => a.id === 'guest001')?.place).toBe('vm');
+    const gateway = new CodeBuddyGateway({ listAccounts: () => acc.listRaw(), loggedIn: () => true,
+      resolveMainKey: () => 'guest001', shareKey: new GatewayKeyStore(() => tmp) });
+    expect(gateway.candidates({ kind: 'share' }).map(a => a.id)).toEqual(['local001']);
+    expect(gateway.candidates({ kind: 'main', accountId: 'guest001' })).toEqual([]);
+    expect(await acc.testAccount('guest001')).toMatchObject({ ok: true });
+    expect(runTest).toHaveBeenCalledOnce();
+    running = true;
+    await acc.triggerRefresh('guest001');
+    expect(guest).toHaveBeenCalledOnce();
+    expect(store.accountDb.get({ family: 'codebuddy', id: 'guest001' })?.observation?.login.status).toBe('loggedIn');
+    expect(envs).toHaveLength(0);
+    installed = true;
+    expect(acc.activeId()).toBe('local001');
+    expect(acc.list({ probe: false }).list).toHaveLength(2);
+    expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 0 });
+    expect(acc.verifySource('guest001')).toBe(false);
+  });
+
   it('没装 CLI：列表为空，不能登录', async () => {
     const { acc } = await setup({ resolveCodeBuddy: () => null });
     expect(acc.list()).toMatchObject({ installed: false, list: [] });
