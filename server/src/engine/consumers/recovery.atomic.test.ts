@@ -8,9 +8,10 @@ import type { EngineMessage, EngineQueueItem, StopInfo } from '@cosyee/shared';
 import type { DriverSession } from '../contract.js';
 import type { MainRetryActions } from '../host/engineAvailability.js';
 import { MainRuntime } from '../host/mainRuntime.js';
-import { RecoveredQueue } from '../host/recoveredQueue.js';
 import { Store } from '../runtime/store.js';
 import { fixture } from '../runtime/fake-adapter.js';
+import type { InternalJob, JobCtx } from '../../scheduler/index.js';
+import { EngineSocketBridge, type BridgeMsg } from './bridge.js';
 import { MainSessions } from './main.js';
 import { Recovery } from './recovery.js';
 import { StopStore } from './stops.js';
@@ -440,6 +441,96 @@ it('停卡和日志同值换代后旧重试不得发出；受理开轮后清卡�
   } finally { await cold.runtime.dispose(); }
 });
 
+it.each(['先订阅', '先轮询', '首轮挂起再轮询', '普通中断', '暂存中断'])('重开文件库，订阅与轮询不抢恢复：%s', async order => {
+  const database = file();
+  const interrupted = order.endsWith('中断');
+  const messages: EngineMessage[] = [{ ...msg('old-1'), source: 'user' }, { ...msg('old-2'), source: 'user',
+    content: [{ type: 'text', text: '第二条' }, { type: 'file', path: '/work/a.txt' }] }];
+  const items: EngineQueueItem[] = messages.map((m, i) => ({ ...m, mode: 'queue', at: i + 1,
+    ...(order === '暂存中断' && !i && { state: 'held', heldReason: 'restart' }) }));
+  const old = fixture(true, { database });
+  try {
+    seed(old);
+    const { store } = old.registry;
+    store.start('s', { turnId: 'old', startedBy: 'message', startedAt: 1, messageIds: ['m'] });
+    for (const q of items) store.enqueue('s', q);
+    if (!interrupted) new StopStore(store).set('s', waiting);
+  } finally { await old.dispose(); }
+  const f = fixture(true, { database });
+  const { registry } = f;
+  const { store } = registry;
+  const markUnread = vi.fn(), onChange = vi.fn(), onError = vi.fn();
+  let release!: () => void, resume!: () => Promise<void>;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const canResume = vi.fn(async () => { await gate; return true; });
+  const jobs = new Map<string, InternalJob>();
+  const poll = () => jobs.get('engine.retryPoll')!.run({} as JobCtx);
+  const runtime = new MainRuntime({ registry, canResume, now: () => now, markUnread, onChange, onError,
+    scheduler: { register(job) { jobs.set(job.id, job); }, unregister: vi.fn(), upsertKeyed: vi.fn() },
+    schedule: (_, __, run) => { resume = async () => { await run(); }; return () => {}; }, stopDelivery: vi.fn(),
+    shuttingDown: () => false, draining: () => false, holding: () => false, hasBackground: () => false,
+    hasRunningDelegateJobs: () => false, isQuotaCompactActive: () => false, isHostCompacting: () => false });
+  const bridge = new EngineSocketBridge(runtime.mains);
+  const frames: BridgeMsg[] = [];
+  const page = { send(frame: BridgeMsg) { frames.push(frame); } };
+  const subscribe = (client = page) => bridge.handle(client, { t: 'subscribe', sessionId: 's' });
+  try {
+    await runtime.start();
+    if (!interrupted) {
+      expect(markUnread).toHaveBeenCalledWith('s');
+      expect(resume).toBeUndefined();
+      expect([...store.inflight()]).toEqual([]);
+    }
+    if (order === '先轮询') {
+      for (let n = 0; n < 3; n++) await poll();
+      expect(runtime.mains.peek('s')).toBeUndefined();
+    }
+    await Promise.all([subscribe(), subscribe(), subscribe({ ...page })]);
+    await nextTurn();
+    expect(canResume).not.toHaveBeenCalled();
+    expect(f.requests).toEqual([]);
+    expect(store.pending('s')).toEqual(items);
+    if (interrupted) {
+      const work = resume();
+      try {
+        await subscribe(); await poll(); await nextTurn();
+        expect(canResume).toHaveBeenCalledOnce();
+        expect(f.requests).toEqual([]);
+      } finally { release(); await work; }
+    } else {
+      if (order === '首轮挂起再轮询') f.script([{ kind: 'gate', id: 'first' }]);
+      await poll();
+      expect(f.requests).toEqual([]);
+      const session = await registry.session('s');
+      await session.resumeQueue(() => registry.isCurrent(session));
+      if (order === '首轮挂起再轮询') {
+        await poll(); await subscribe(); await nextTurn();
+        expect(f.requests.map(r => r.messages)).toEqual([[messages[0]]]);
+        expect(store.pending('s').map(q => q.messageId)).toEqual(['old-2']);
+        expect([...store.inflight()]).toHaveLength(1);
+        expect(runtime.stops.get('s')).toBeNull();
+        f.release('first');
+      }
+    }
+    await nextTurn();
+    for (let n = 0; n < 3; n++) await poll();
+    await subscribe(); await nextTurn();
+    if (interrupted) {
+      expect(f.requests).toHaveLength(1);
+      expect(f.lastRequest()?.messages).toMatchObject([
+        { source: 'system', content: [{ text: expect.stringContaining('服务已重启') }] }, ...messages]);
+    } else {
+      expect(f.requests.map(r => r.messages)).toEqual(messages.map(m => [m]));
+      expect(onChange.mock.calls).toEqual([['s', null]]);
+      expect(frames.filter(frame => frame.t === 'queue').map(frame => frame.items.map(q => q.id)))
+        .toEqual(expect.arrayContaining([['old-1', 'old-2'], ['old-2'], []]));
+    }
+    expect(store.pending('s')).toEqual([]);
+    expect([...store.inflight()]).toEqual([]);
+    expect(onError).not.toHaveBeenCalled();
+  } finally { release(); f.release('first'); bridge.dispose(); await runtime.dispose(); }
+});
+
 it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，启动后不得跨身份发送', async () => {
   for (const change of ['account', 'cwd', 'token', 'unchanged']) {
     const database = file();
@@ -449,9 +540,7 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
     const peer = new Store(database);
     const stops = new StopStore(store);
     const mains = new MainSessions(registry, undefined, stops);
-    const onError = vi.fn();
-    const queue = new RecoveredQueue(mains, { registry, canResume: () => true, onError,
-      shuttingDown: () => false, draining: () => false, holding: () => false });
+
     try {
       const item: EngineQueueItem = { ...msg('old-queue'), at: now, mode: 'queue' };
       try {
@@ -473,10 +562,11 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
           return live;
         });
         driver.start = started;
-        await queue.onSubscribe(main, new AbortController().signal);
+        const session = await registry.session('s');
+        expect(main.session).toBe(session);
+        await session.resumeQueue(() => true);
         await nextTurn();
         expect(started).toHaveBeenCalledOnce();
-        expect(onError).not.toHaveBeenCalled();
         if (change === 'unchanged') {
           expect(f.requests).toMatchObject([{ messages: [msg('old-queue')] }]);
           expect(peer.pending('s')).toEqual([]);
@@ -493,7 +583,7 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
           expect(peer.receipts.blocked('s')).toEqual([]);
         }
       } finally {
-        try { await queue.dispose(); } finally { await mains.dispose(); }
+        await mains.dispose();
       }
       if (change !== 'unchanged') {
         expect(f.requests).toEqual([]);
@@ -511,8 +601,6 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
       const cold = fixture(true, { database });
       const coldStore = cold.registry.store;
       const coldMains = new MainSessions(cold.registry, undefined, new StopStore(coldStore));
-      const coldQueue = new RecoveredQueue(coldMains, { registry: cold.registry, canResume: () => true, onError,
-        shuttingDown: () => false, draining: () => false, holding: () => false });
       try {
         const main = await coldMains.resume('s');
         const session = await cold.registry.session('s');
@@ -528,15 +616,12 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
         expect(coldStore.receipts.blocked('s')).toEqual([]);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);
 
-        const subscribed = coldQueue.onSubscribe(main, new AbortController().signal);
-        await subscribed;
-        expect(subscribed).toBeDefined();
+        await session.resumeQueue(() => true);
         await nextTurn();
         expect(cold.requests).toHaveLength(0);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);
         await session.resumeQueue(() => true);
         await nextTurn();
-        expect(onError).not.toHaveBeenCalled();
         expect(cold.requests).toHaveLength(0);
         expect(session.current.queue).toMatchObject([msg('old-queue')]);
         const copied = structuredClone(session.current.queue[0]!.content);
@@ -546,9 +631,7 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
         expect(coldStore.pending('s')).toEqual([item]);
         expect(coldStore.receipts.blocked('s')).toEqual([]);
       } finally {
-        try { await coldQueue.dispose(); } finally {
-          try { await coldMains.dispose(); } finally { await cold.dispose(); }
-        }
+        try { await coldMains.dispose(); } finally { await cold.dispose(); }
       }
     }
   }

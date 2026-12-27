@@ -2077,10 +2077,11 @@ export class Session implements EngineSession {
     }
   }
 
-  /** 本机订阅恢复冷队列。只尝试调用时的队首，仍由匹配的 turn.start 确认出队。 */
+  /** 显式恢复冷队列。前一条串行配置命令可原地修改 record，旧许可不能沿用新模型。 */
   resumeQueue(allowed: () => boolean): Promise<void> {
     if (!this.activeQueue.length) return Promise.resolve();
-    const cold = this.recoveryGuard(allowed);
+    const { model } = this.record;
+    const cold = this.recoveryGuard(() => allowed() && this.record.model === model);
     return this.serial(async () => {
       try { await this.registry.mailbox.resumeQueue(this.sessionId, this.enginePort(cold), true); }
       finally { await this.finishRecovery(); }

@@ -15,7 +15,6 @@ import type { DriverContext } from '../contract.js';
 import { currentStartSignal, START_TIMEOUT_MS } from '../runtime/startAttempt.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { MainRuntime, type MainRuntimeOptions } from './mainRuntime.js';
-import { RecoveredQueue } from './recoveredQueue.js';
 
 // 不带 type 的回执只供测试观察；有 type 的行原样交给 ClaudeCli。
 const script = String.raw`
@@ -259,7 +258,8 @@ function harness(cwd: string) {
       async fetch() { throw new Error('禁止联网'); },
       onEvent(key, event) { if (key === id) { events.push(event); changed(); } },
     });
-    let runtime: MainRuntime | undefined, queue: RecoveredQueue | undefined, bridge: EngineSocketBridge | undefined;
+    let runtime: MainRuntime | undefined, bridge: EngineSocketBridge | undefined;
+    let recovery: Promise<void> | undefined;
     let closing: Promise<void> | undefined;
     const close = () => closing ??= (async () => {
       if (runtime) await runtime.dispose();
@@ -270,7 +270,6 @@ function harness(cwd: string) {
     current = close;
     if (mode === 'open') await (await registry.get('claude', account.machine)).open({ sessionId: id, cwd, account });
     const session = await registry.session(id);
-    const subscriptions: Promise<unknown>[] = [];
     if (mode === 'main') {
       const options: MainRuntimeOptions = {
         registry, now: () => Date.now(), onError: fail, onChange() {}, markUnread() {}, canResume: () => true,
@@ -279,22 +278,18 @@ function harness(cwd: string) {
         schedule: () => () => {}, shuttingDown: () => !!closing, draining: () => false, holding: () => false,
         hasBackground: () => false, hasRunningDelegateJobs: () => false, isQuotaCompactActive: () => false,
         isHostCompacting: () => false, driverOf: () => undefined,
-        stopDelivery() { bridge?.dispose(); return queue?.dispose(); },
+        stopDelivery() { bridge?.dispose(); return recovery; },
       };
       runtime = new MainRuntime(options);
       await runtime.start();
-      queue = new RecoveredQueue(runtime.mains, { ...options, shutdownGraceMs: 0 });
-      const onSubscribe = queue.onSubscribe;
-      bridge = new EngineSocketBridge(runtime.mains, { onSubscribe(...params) {
-        const result = onSubscribe(...params);
-        subscriptions.push(Promise.resolve(result));
-        return result;
-      } });
+      bridge = new EngineSocketBridge(runtime.mains);
     }
     async function subscribe() {
       if (!bridge) throw new Error('未启动主会话');
       await bridge.handle({ send() {} }, { t: 'subscribe', sessionId: id });
-      await Promise.all(subscriptions);
+    }
+    function recover() {
+      return recovery = session.resumeQueue(() => !closing && registry.isCurrent(session));
     }
     const child = () => children.slice(first).find(p => p.target && !p.state.exited);
     const holders = () => registry.gate.holders(account).map(h => h.sessionId);
@@ -329,7 +324,7 @@ function harness(cwd: string) {
       await bounded(Promise.all(children.map(p => p.closed)), '读完全部子进程回执');
       expect(received).toEqual(expected);
     }
-    return { session, registry, pending, child, holders, subscribe, close, delta, finish, delivered, targetStarts: () => targetStarts };
+    return { session, registry, pending, child, holders, subscribe, recover, close, delta, finish, delivered, targetStarts: () => targetStarts };
   }
 
   async function seed(items: Input[]) {
@@ -466,11 +461,13 @@ scenario('冷队列启动超时，释放启动占用再重开文件库，原输�
   expect(old.targetStarts()).toBe(0);
 });
 
-scenario('订阅恢复卡在初始化时关停，未发送的队列由下一代订阅接管', async h => {
+scenario('订阅只读，冷恢复卡在初始化时关停，未发送的队列由下一代接管', async h => {
   const items = [message('恢复甲'), message('恢复乙')];
   await h.seed(items);
   const old = await h.boot('main', true);
-  const subscribing = old.subscribe().then(() => null, e => e);
+  await old.subscribe();
+  expect(old.targetStarts()).toBe(0);
+  const recovering = old.recover().then(() => null, e => e);
   await h.until('恢复进入 initialize', () => !!old.child()?.state.initializing);
   const p = old.child()!;
   expect(old.pending()).toMatchObject(items);
@@ -490,13 +487,16 @@ scenario('订阅恢复卡在初始化时关停，未发送的队列由下一代�
   expect(h.received).toEqual([]);
   p.release();
   await bounded(shutdown, '主会话关停');
-  const result = await bounded(subscribing, '旧订阅结束');
+  const result = await bounded(recovering, '旧恢复结束');
   if (result !== null) expect(result).toMatchObject({ code: 'CANCELLED' });
   const fresh = await h.boot('main');
   expect(fresh.pending()).toMatchObject(items);
-  await bounded(fresh.subscribe(), '新订阅接管');
+  await bounded(fresh.subscribe(), '新订阅只读');
+  expect(fresh.targetStarts()).toBe(0);
+  await bounded(fresh.recover(), '新实例恢复');
   for (const m of items) await fresh.finish(m);
   await bounded(fresh.subscribe(), '重复订阅');
+  await bounded(fresh.recover(), '重复恢复');
   await fresh.delivered(items);
 });
 

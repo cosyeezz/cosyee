@@ -1279,7 +1279,8 @@ export class Manager {
         const dot = this.dots.getInflight(id);
         const recovering = store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
           this.hasPendingPrompt(id) || (dot && ((!row && !first) || dot.phase === 'waiting-user')) || this.stops?.get(id) || this.store?.state.deleted[id];
-        if (!recovering && reasons.length === 1 && reasons[0] === 'restart' && this.sessionStore.configOf(id)) {
+        if (!recovering && row?.account?.machine === 'local' && isMainEngineId(row.account.type)
+            && reasons.length === 1 && reasons[0] === 'restart' && this.sessionStore.configOf(id)) {
           const permit = mailbox.recoveryPermit(id, () => this.runners.get(id) ?? this);
           if (permit) permits.set(id, permit);
         }

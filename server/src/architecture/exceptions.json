@@ -796,10 +796,6 @@
       "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
     },
     {
-      "file": "server/src/engine/host/recoveredQueue.ts",
-      "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
-    },
-    {
       "file": "server/src/engine/runtime/windowsCommand.ts",
       "reason": "Windows 进程托管，去留待定"
     },

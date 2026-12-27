@@ -344,6 +344,8 @@ describe('SessionMailbox', () => {
   it.each([
     { state: 'held' }, { state: 'started' }, { state: 'started', heldReason: 'restart' },
     { state: 'unknown' }, { state: 'held', heldReason: 'other' },
+    { state: 'started', heldReason: 'compact' }, { state: 'unknown', heldReason: 'restart' },
+    { state: 'pending', heldReason: 'unknown' },
     { state: 'held', heldReason: 'restart', meta: { holdReasons: ['imported'] } },
     { state: 'held', heldReason: 'restart', meta: { holdReasons: ['binding'] } },
   ])('冷恢复整批检查，尾项异常或须用户授权时不发凭据：%j', async tail => {
@@ -619,6 +621,98 @@ describe('SessionMailbox', () => {
     expect(box.queue('s').every(q => q.held === 'restart')).toBe(true);
     if (action === '成功') expect(box.queue('s').map(q => q.id)).toEqual(['later']);
   });
+  it.each(['换目录', '目录换回', '改模型', '新增待答', '换用途', '新增停止', '换令牌', '改期', '撤回队尾', '换实例', '关闭', '重签', '无变化'])(
+    '冷恢复检查迟到：%s，旧许可不能解扣或清除新许可', async change => {
+      const db = path.join(createTempDir(), 'engine.db');
+      const store = openStore(db), peer = openStore(db);
+      const record = saveSessionRecord(peer, 's');
+      const originals = ['a', 'b'].map(messageId => ({ messageId, at: 1, mode: 'queue' as const,
+        content: [{ type: 'text' as const, text: messageId }], state: 'held' as const, heldReason: 'restart' as const }));
+      for (const item of originals) peer.enqueue('s', item);
+      const waiting = { kind: 'transient', reason: '等待', state: 'waiting', at: 1, retryAt: 2, attempts: 1 };
+      if (change === '换令牌' || change === '改期') peer.writeStop('s', waiting, 1);
+      const old = peer.readStopRow('s');
+      const sent: string[] = [];
+      const box = new RealMailbox({ store, startClosed: true, delivery: { prepare: defaultPrepare(store),
+        async deliver(_, q) { sent.push(q.messageId); return { status: 'confirmed' }; } } });
+      let owner = {};
+      const issue = () => box.recoveryPermit('s', () => owner)!;
+      let permit!: () => boolean;
+      await box.startup(createTempDir(), () => { permit = issue(); return new Map([['s', 'recovery']]); });
+      expect(permit).toBeTypeOf('function');
+      const gate = deferred<void>();
+      const late = gate.promise.then(permit);
+      if (change === '换目录' || change === '目录换回') peer.save({ ...record, cwd: '/other' });
+      if (change === '目录换回') peer.save(record);
+      if (change === '改模型') peer.save({ ...record, model: 'other' });
+      if (change === '新增待答') peer.save({ ...record, requests: [{ kind: 'question', requestId: 'q', questions: [], at: 1 }] });
+      if (change === '换用途') peer.save({ ...record, kind: 'delegate' });
+      if (change === '新增停止' || change === '换令牌') peer.writeStop('s', waiting, 2);
+      if (change === '改期') peer.writeStop('s', { ...waiting, retryAt: 3 }, 2);
+      if (change === '撤回队尾') await box.cancel('s', 'b');
+      if (change === '换实例') owner = {};
+      if (change === '关闭') box.dispose();
+      const next = change === '重签' ? issue() : undefined;
+      const stop = peer.readStopRow('s');
+      if (old) expect(stop?.identity).not.toEqual(old.identity);
+      gate.resolve();
+      expect(await late).toBe(change === '无变化');
+      expect(permit()).toBe(false);
+      await box.whenIdle('s');
+      if (change !== '无变化') {
+        expect(sent).toEqual([]);
+        expect(peer.pending('s', true)).toEqual(change === '撤回队尾' ? originals.slice(0, 1) : originals);
+        expect(peer.receipts.blocked('s')).toEqual([]);
+      }
+      if (change === '重签') {
+        expect(next!()).toBe(true);
+        expect(next!()).toBe(false);
+        await box.whenIdle('s');
+      }
+      if (change === '重签' || change === '无变化') {
+        expect(sent).toEqual(['a', 'b']);
+        expect(peer.pending('s', true)).toEqual([]);
+      }
+      expect(peer.readStopRow('s')).toEqual(stop);
+      box.dispose();
+    });
+
+  it.each([
+    { kind: 'delegate' }, { cwd: ' ' }, { model: ' ' }, { model: undefined },
+    { requests: [{ kind: 'question', requestId: 'q', questions: [], at: 1 }] },
+    { account: { type: 'claude', machine: 'local', accountId: '' } },
+  ] satisfies Partial<RecordData>[])('不为损坏、非主会话或待答记录签出恢复许可：%j', (patch: Partial<RecordData>) => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    store.save({ ...saveSessionRecord(store, 's'), ...patch });
+    const item = { messageId: 'a', at: 1, content: [], mode: 'queue' as const, state: 'held' as const, heldReason: 'restart' as const };
+    store.enqueue('s', item);
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new RealMailbox({ store, delivery: { prepare, async deliver() { throw Error(); } } });
+    expect(box.recoveryPermit('s', () => store)).toBeUndefined();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(store.pending('s', true)).toEqual([item]);
+    box.dispose();
+  });
+
+  it.each([{ state: 'retrying' }, { state: 'compacting' }, { error: '失败' }, { quotaCompact: {} },
+    { account: 'other' }, { cwd: '/other' }])('停止记录不允许恢复：%j，保留原件和停卡', async patch => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    saveSessionRecord(store, 's');
+    const item = { messageId: 'a', at: 1, content: [], mode: 'queue' as const, state: 'held' as const, heldReason: 'restart' as const };
+    store.enqueue('s', item);
+    store.writeStop('s', { kind: 'transient', state: 'waiting', attempts: 1, reason: '暂停', at: 1, ...patch }, 1);
+    const stop = store.readStopRow('s');
+    const prepare = vi.fn(defaultPrepare(store));
+    const box = new RealMailbox({ store, delivery: { prepare, async deliver() { throw Error(); } } });
+    expect(box.recoveryPermit('s', () => store)).toBeUndefined();
+    await box.pump('s');
+    expect(prepare).not.toHaveBeenCalled();
+    expect(store.pending('s', true)).toEqual([item]);
+    expect(store.readStopRow('s')).toEqual(stop);
+    expect(store.receipts.blocked('s')).toEqual([]);
+    box.dispose();
+  });
+
   it('旧意图逐条提交：第二条结清前断电，重开原库只补一次，坏数据隔离，同号不覆盖', async () => {
     const db = path.join(createTempDir(), 'engine.db');
     const warn = vi.fn();

@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { EngineMessage, EngineQueueItem } from '@cosyee/shared';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { fixture } from './fake-adapter.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
@@ -410,7 +410,111 @@ it.each(['未准入', '启动时拒绝'])('%s再预热也不能投递加载的�
   expect(notifications).toEqual([]);
 });
 
-it('订阅准入后加载的两类暂扣和中间普通消息按原序逐轮单投', async () => {
+it.each(['disabled', 'missing', 'blocked'])('冷恢复账号或出口不可用 %s，不启动、不丢原件', async state => {
+  const { f } = host();
+  const { store, machine } = f.registry;
+  const account = { type: f.type, machine, accountId: state === 'blocked' ? 'a' : state };
+  store.save({ sessionId: 's', kind: 'chat', account, cwd: f.cwd, model: 'one', revision: 0, createdAt: 1, lastActiveAt: 1 });
+  const items = [restart('a'), restart('b')];
+  for (const q of items) store.enqueue('s', q);
+  const s = await f.registry.session('s');
+  if (state === 'blocked') await f.setEgress('blocked');
+  store.writeStop('s', { kind: 'transient', state: 'waiting', at: 1, attempts: 1, reason: '暂停' }, 1);
+  const stop = store.readStopRow('s');
+  await expect(s.resumeQueue(() => true)).rejects.toMatchObject({ code: state === 'blocked' ? 'EGRESS_BLOCKED'
+    : state === 'missing' ? 'ACCOUNT_NOT_FOUND' : 'ACCOUNT_UNAVAILABLE' });
+  expect(s.live).toBeUndefined();
+  expect(store.readStopRow('s')).toEqual(stop);
+  expect(store.pending('s', true)).toEqual(items);
+  expect(store.receipts.blocked('s')).toEqual([]);
+  expect(f.requests).toEqual([]);
+});
+
+it.each(['正常', '启动暂停', '切显式模型'])('缺省模型的冷恢复也要复核许可：%s', async change => {
+  const { f, database } = host();
+  const account = { type: f.type, machine: f.registry.machine, accountId: 'a' };
+  const items = [restart('a'), restart('b')];
+  f.registry.store.save({ sessionId: 's', kind: 'chat', account, cwd: f.cwd, model: '', native: { kind: 'fake', id: 's' },
+    revision: 0, createdAt: 1, lastActiveAt: 1 });
+  for (const q of items) f.registry.store.enqueue('s', q);
+  await f.dispose();
+  const cold = host(database).f;
+  const s = await cold.registry.session('s');
+  const { store } = cold.registry;
+  const { driver } = await cold.registry.placement.driver(account);
+  const start = driver.start.bind(driver);
+  let allowed = true;
+  const starts = vi.spyOn(driver, 'start').mockImplementationOnce(async (spec, emit) => {
+    const live = await start(spec, emit);
+    if (change === '启动暂停') allowed = false;
+    return live;
+  });
+  if (change === '切显式模型') {
+    const configuring = s.configure({ model: 'two' });
+    const stale = s.resumeQueue(() => true);
+    await configuring;
+    await stale;
+    expect(cold.requests).toEqual([]);
+    expect(store.pending('s', true)).toEqual(items);
+  }
+  await s.resumeQueue(() => false);
+  expect(starts).not.toHaveBeenCalled();
+  await s.resumeQueue(() => allowed);
+  if (change === '启动暂停') {
+    expect(cold.requests).toEqual([]);
+    expect(store.pending('s', true)).toEqual(items);
+    allowed = true;
+    await s.resumeQueue(() => allowed);
+  }
+  await nextTurn();
+  expect(starts).toHaveBeenCalledOnce();
+  expect(starts.mock.calls[0][0].model).toBe(change === '切显式模型' ? 'two' : undefined);
+  expect(store.get('s')?.model).toBe(change === '切显式模型' ? 'two' : '');
+  expect(cold.requests.map(r => r.messages.map(q => q.messageId))).toEqual([['a'], ['b']]);
+  expect(store.pending('s', true)).toEqual([]);
+});
+
+it.each(['driver.start', 'prompt 未开轮', 'prompt 已开轮'])('冷恢复 %s 关停等待串行交付才关库', async phase => {
+  const items = [restart('a')];
+  const { f, s, store, sent } = await setup(items);
+  const { driver } = await f.registry.placement.driver(s.record.account);
+  const start = driver.start.bind(driver);
+  let unblock!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const close = vi.spyOn(store, 'close');
+  const prompt = vi.fn();
+  vi.spyOn(driver, 'start').mockImplementationOnce(async (spec, emit) => {
+    if (phase === 'driver.start') { entered(); await gate; }
+    const live = await start(spec, emit);
+    const send = live.prompt.bind(live);
+    live.prompt = async request => {
+      prompt();
+      if (phase === 'prompt 已开轮') await send(request);
+      entered(); await gate;
+    };
+    return live;
+  });
+  const work = s.resumeQueue(() => true);
+  await Promise.race([ready, work]);
+  const stopped = vi.fn();
+  // 注销引擎通过 shutdown 串行清退会话；普通 close 在注销后不再接受新命令。
+  const closing = s.shutdown().then(stopped);
+  const shutdown = f.dispose();
+  try {
+    await nextTurn();
+    expect(stopped).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(store.pending('s', true)).toEqual(phase === 'prompt 已开轮' ? [] : items);
+    expect(prompt).toHaveBeenCalledTimes(phase === 'driver.start' ? 0 : 1);
+  } finally { unblock(); await Promise.all([work, closing, shutdown]); }
+  expect(close).toHaveBeenCalledOnce();
+  expect(stopped).toHaveBeenCalledOnce();
+  expect(sent()).toEqual(phase === 'prompt 已开轮' ? [['a']] : []);
+  expect(prompt).toHaveBeenCalledTimes(phase === 'driver.start' ? 0 : 1);
+});
+
+it('冷恢复准入后加载的两类暂扣和中间普通消息按原序逐轮单投', async () => {
   const { s, queued, sent, notifications } = await setup([compact, pending('b'), restart('c')]);
   await s.resumeQueue(() => true);
   await nextTurn();

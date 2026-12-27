@@ -96,11 +96,13 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
   const { store } = dual.local;
   const { mailbox } = dual.local;
   const resume = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
-  const ids = [id, ...['3', '4', '5', '6'].map(c => c + id.slice(1))];
+  const ids = [id, ...['3', '4', '5', '6', '7'].map(c => c + id.slice(1))];
+  const remote = ids[5]!;
   const msg = { id: 'held', text: 'text', createdAt: 42, mode: 'later', state: 'held', heldReason: 'restart' } as const;
   try {
     for (const sid of ids) {
-      store.save({ sessionId: sid, engine: 'claude', cwd: dir, account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
+      store.save({ sessionId: sid, kind: 'chat', model: config.model, cwd: dir, createdAt: 1, lastActiveAt: 1, revision: 0,
+        account: { machine: sid === remote ? 'other' : 'local', type: 'claude', accountId: 'default' } });
       seedLegacyQueue(dir, sid, [msg]);
       sessionStore.setConfig(sid, { ...config });
     }
@@ -116,14 +118,17 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     expect(manager.hasPendingResume(ids[1]!)).toBe(true);
     expect(manager.hasPendingResume(reserved)).toBe(false);
     expect(manager.hasPendingResume(ids[3]!)).toBe(false);
+    const scheduledRemote = manager.hasPendingResume(remote);
     expect(() => manager.forgetSession(ids[1]!)).toThrow(/未完成/);
     expect(await mailbox.cancel(ids[1]!, msg.id)).toMatchObject({ ok: true });
     manager.forgetSession(ids[1]!);
     expect(manager.hasPendingResume(ids[1]!)).toBe(false);
     expect(await mailbox.cancel(ids[4]!, msg.id)).toMatchObject({ ok: true });
     await vi.advanceTimersByTimeAsync(6000);
+    expect(scheduledRemote).toBe(false);
     expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id]]);
     expect(store.receipts.hasPending(reserved)).toBe(true);
+    expect(mailbox.queue(remote)).toMatchObject([{ id: msg.id, text: msg.text, held: 'restart' }]);
     expect(mailbox.entries(reserved)).toMatchObject([{ id: msg.id, text: msg.text, mode: msg.mode, at: msg.createdAt, state: 'unknown' }]);
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
