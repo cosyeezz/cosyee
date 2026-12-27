@@ -296,6 +296,10 @@
     {
       "file": "server/src/session/switchDelivery.ts",
       "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/switchTarget.ts",
+      "reason": "等块 14 接线"
     }
   ]
 }
