@@ -7,7 +7,7 @@ import { onTestFinished, test, vi } from "vitest";
 import { codeBuddyNativeFetch, codeBuddyNativeHttp, codeBuddyProxy } from "./codebuddy/http.js";
 import { codeBuddyHeaders } from "./codebuddy/identity.js";
 import { createCodeBuddyClient } from "./codebuddy/client.js";
-import { codeBuddyBuiltinModels } from "./codebuddy/models.js";
+import { codeBuddyBuiltinModels } from "../../engine/shared/gatewayModels.js";
 import type { NativeContext, NativeTool, NativeToolCall } from "./contracts.js";
 
 vi.mock("node:https", async importOriginal => ({

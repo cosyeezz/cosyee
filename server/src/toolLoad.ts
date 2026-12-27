@@ -6,7 +6,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ToolLoadEntry, ToolLoadSource } from '@cosyee/shared';
-import { encodeCwdCandidates, isSafeId, projectsDir } from './paths.js';
+import { projectsDir } from './paths.js';
+import { encodeCwdCandidates, isSafeId } from './engine/shared/pathIds.js';
 import { MEDIAN_TOOL_WEIGHT, STATIC_TOOL_WEIGHTS } from './toolWeights.js';
 
 /** CLI 2.1.332 静态默认懒加载表（含实验性条件懒加载工具） */

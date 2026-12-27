@@ -1,6 +1,6 @@
 import { delegateEfforts } from '../workspaces.js';
-import { isDelegateBackendId, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
-import { isSafeId } from '../paths.js';
+import { EFFORTS, isDelegateBackendId, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { nextCronTime } from './cron.js';
 
 export class ScheduleError extends Error {
@@ -63,6 +63,11 @@ function list<T>(value: unknown, field: string, parse: (item: unknown) => T): T[
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const MAX_TIMEOUT_MS = 0x7fffffff - 300_000;
 export const DEFAULT_TIMEOUT_MS = 30 * 60_000;
+
+/** 旧任务可能带有当时合法、现在后端不支持的强度；从来不合法的值留给 parsePayload 拒绝。 */
+export function normalizeStoredPayload(p: Record<string, unknown>): void {
+  if (p.kind === 'agent' && EFFORTS.some(e => e.id === p.effort) && isDelegateBackendId(p.backend) && !delegateEfforts(p.backend, 'task').length) delete p.effort;
+}
 
 export function parsePayload(raw: unknown): ScheduleTaskPayload {
   const p = object(raw, 'payload');

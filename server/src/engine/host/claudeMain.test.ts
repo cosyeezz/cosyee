@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -22,7 +23,7 @@ async function open() {
   const dir = await createConformanceDir();
   cleanups.push(() => dir.cleanup());
   const cli = new FakeClaude(dir.cwd);
-  const registry = createHostTestRegistry([createClaudeAdapter({
+  const registry = createHostTestRegistry([createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local', baseHome: dir.cwd, version: async () => '2.1.351',
     accounts: {
       listAsync: async () => ({ list: [{ id: 'default', label: 'default', name: null, plan: null, loggedIn: true,

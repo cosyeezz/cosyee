@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { Pins } from './pins.js';
 import { SessionStore, UNREADABLE_BINDING_ERROR } from './session/store.js';
 import { DotState, writeJsonAtomicSync } from './state.js';

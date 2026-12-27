@@ -9,7 +9,8 @@ import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT
 import { readApiConfig } from './accounts/api-config.js';
 import type { AccountDatabase, AccountFields } from './accounts/database.js';
 import { installFields, openAccountState, stateForDisk, subscribeAccounts, type AccountStateOptions } from './accounts/account-state.js';
-import { cosyeeHome, defaultCollabWorkspace, isSafeId, normalizeDir, pathKey } from './paths.js';
+import { cosyeeHome, defaultCollabWorkspace, normalizeDir, pathKey } from './paths.js';
+import { isSafeId } from './engine/shared/pathIds.js';
 import { sanitizeReplies } from './replies.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
 

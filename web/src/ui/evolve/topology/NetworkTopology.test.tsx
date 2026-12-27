@@ -944,7 +944,7 @@ describe('虚拟机策略', () => {
 describe('虚拟机弹窗与只读配置', () => {
   it('顶栏显示状态与进度，弹窗里能关闭和启动', async () => {
     const actions: any[] = [];
-    const base = makeView({ vm: { kind: 'wsl2', state: 'running' } });
+    const base = makeView({ vm: { kind: 'wsl2', state: 'running' }, vmSessions: 0 });
     base.members = base.members.map(m => ({ ...m, active: 0 }));
     const { state } = await mount(true, base, (url, body, state) => {
       if (url === TOPOLOGY_ROUTES.view) return reply(200, state.view);
@@ -977,6 +977,12 @@ describe('虚拟机弹窗与只读配置', () => {
       });
     });
     expect(q('.ntc-vm').textContent).toBe('Linux VM · 安装中 42%');
+  });
+
+  it('旧拓扑没有会话数时，关闭前提示可能断开', async () => {
+    await mount(true, makeView());
+    click(q('.ntc-vm'));
+    expect(q('#dialog').textContent).toContain('关闭后，正在使用虚拟机的会话可能会断开。');
   });
 
   it('有会话在用时，关闭前写明会断开几个', async () => {

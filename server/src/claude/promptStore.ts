@@ -3,8 +3,9 @@
 // 使用 writeJsonAtomicSync 同步原子落盘，prompts 与 notes 均为空时删除文件，确保服务重启后待确认的计划 / 问答与待附送提示不丢。
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AskQuestion, PendingPrompt } from '@cosyee/shared';
-import { isSafeId } from '../paths.js';
+import type { PendingPrompt } from '@cosyee/shared';
+import { sanitizeQuestions } from '../engine/shared/planReply.js';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import { writeJsonAtomicSync } from '../state.js';
 
 export type PersistedPromptKind = 'plan' | 'question';
@@ -24,28 +25,6 @@ export interface PersistedPromptState {
 }
 
 const VALID_KINDS: readonly PersistedPromptKind[] = ['plan', 'question'];
-
-/** AskUserQuestion 的 questions 输入清洗：只留字符串 / 布尔字段，丢弃畸形项 */
-export function sanitizeQuestions(raw: unknown[]): AskQuestion[] {
-  const out: AskQuestion[] = [];
-  for (const q of raw) {
-    if (!q || typeof q !== 'object') continue;
-    const o = q as Record<string, unknown>;
-    if (typeof o.question !== 'string' || !Array.isArray(o.options)) continue;
-    const options: AskQuestion['options'] = [];
-    for (const op of o.options) {
-      if (!op || typeof op !== 'object') continue;
-      const opObj = op as Record<string, unknown>;
-      if (typeof opObj.label !== 'string') continue;
-      options.push(typeof opObj.description === 'string' ? { label: opObj.label, description: opObj.description } : { label: opObj.label });
-    }
-    const item: AskQuestion = { question: o.question, options };
-    if (typeof o.header === 'string') item.header = o.header;
-    if (typeof o.multiSelect === 'boolean') item.multiSelect = o.multiSelect;
-    out.push(item);
-  }
-  return out;
-}
 
 function sanitizePrompt(raw: unknown): PersistedPrompt | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;

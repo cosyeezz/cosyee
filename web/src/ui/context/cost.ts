@@ -4,7 +4,7 @@
 import {
   DELEGATE_LABELS, USAGE_ENGINE_IDS, type MainEngineId,
   ZERO_COST, addCost, costTotal, findPrice, requestCost, uncachedCost,
-  type AccountEntry, type CachePoint, type DelegateRunRoute, type CostParts, type PriceTable,
+  type AccountEntry, type CachePoint, type DelegateRunRoute, type CostParts, type PriceTable, type SessionActivity,
   type SubagentAccountOption, type SubagentConfig, type SubagentCost, type SubagentRun, type Turn, type UsageBilling,
 } from '@cosyee/shared';
 
@@ -122,6 +122,7 @@ export interface CostInput {
   /** 服务端算好的子代理花费；还没取到为 null / undefined */
   subs?: readonly SubagentCost[] | null;
   turns?: readonly Turn[];
+  activity?: SessionActivity | null;
   table: PriceTable;
   /** 点里没有模型时用的模型（会话的模型） */
   fallbackModel?: string;
@@ -164,7 +165,7 @@ const creditsOf = (p: CachePoint): number => (typeof p.credits === 'number' && p
  * 服务端上报的实际路线 → 带 credits 的点（只有 Kiro CLI / CodeBuddy 有）→ 模型名 → claude。
  * 不读当前子代理设置（设置可能在运行后改过）。
  */
-export function inferRunSource(run: SubagentRun, _cfg?: SubagentConfig | null): RunCostSource {
+export function inferRunSource(run: Omit<SubagentRun, 'turn'>, _cfg?: SubagentConfig | null): RunCostSource {
   if (run.delegate !== true) return 'native';
   if (run.route?.backend) return run.route.backend === 'remote' ? 'claude' : run.route.backend;
   // 按 credits 计量的只有 Kiro CLI 和 CodeBuddy；CodeBuddy 的用量点 id 固定以 codebuddy: 开头
@@ -264,15 +265,22 @@ export function sessionCost(inp: CostInput): SessionCost {
 
   // 子代理 → 所属轮（同一 toolUseId 跨轮复制时以最新一轮为准，其 cache 最全）
   interface RunLoc {
-    turnIdx: number;
-    turnId: string;
-    run: SubagentRun;
+    turnIdx?: number;
+    turnId?: string;
+    run: Omit<SubagentRun, 'turn'>;
   }
   const byTool = new Map<string, RunLoc>();
   const byTask = new Map<string, RunLoc>();
+  for (const run of inp.activity?.subagents ?? []) {
+    if (!run.route) continue;
+    const loc = { run };
+    byTool.set(run.toolUseId, loc);
+    if (run.taskId) byTask.set(run.taskId, loc);
+  }
   turnList.forEach((t, i) => {
     for (const r of t.subagents) {
-      const loc: RunLoc = { turnIdx: i, turnId: t.id, run: r };
+      const route = byTool.get(r.toolUseId)?.run.route;
+      const loc: RunLoc = { turnIdx: i, turnId: t.id, run: !r.route && route ? { ...r, route } : r };
       byTool.set(r.toolUseId, loc);
       if (r.taskId) byTask.set(r.taskId, loc);
     }
@@ -355,7 +363,7 @@ export function sessionCost(inp: CostInput): SessionCost {
     }
     if (sCredits > 0 && !creditsByPoint) addModel('sub', s.models[0], 0, sCredits);
 
-    const t = hit !== undefined ? turns[hit.turnIdx] : undefined;
+    const t = hit?.turnIdx !== undefined ? turns[hit.turnIdx] : undefined;
     if (priced > 0) {
       if (t) {
         t.sub = addCost(t.sub, s.cost);
@@ -379,7 +387,7 @@ export function sessionCost(inp: CostInput): SessionCost {
 
   // 2) 运行中或 subCosts 尚未覆盖的子代理：用实时 run.cache 补算，按 toolUseId 去重
   for (const [toolUseId, loc] of byTool) {
-    if (seenToolIds.has(toolUseId)) continue;
+    if (loc.turnIdx === undefined || seenToolIds.has(toolUseId)) continue;
     if (loc.run.taskId && seenTaskIds.has(loc.run.taskId)) continue;
     const runPts = loc.run.cache;
     if (!runPts?.length) continue;

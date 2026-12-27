@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { codeBuddyBuiltinModels, parseCodeBuddyConfiguration } from "./codebuddy/models.js";
+import { codeBuddyBuiltinModels } from "../../engine/shared/gatewayModels.js";
+import { parseCodeBuddyConfiguration } from "./codebuddy/models.js";
 import { createCodeBuddyCatalog, fetchCodeBuddyCatalog } from "./codebuddy/catalog.js";
 import { createCodeBuddyJsonRequest } from "./codebuddy/json.js";
 const signal = () => new AbortController().signal;

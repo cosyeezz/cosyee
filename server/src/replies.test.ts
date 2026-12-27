@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReplySource } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
-import { encodeCwd } from './paths.js';
+import { encodeCwd } from './engine/shared/pathIds.js';
 import { Pins } from './pins.js';
 import {
   Replies,

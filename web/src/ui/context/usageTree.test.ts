@@ -278,6 +278,17 @@ describe('computeUsageTree 合并服务端活动汇总', () => {
     version: 'v1', subagents, skills: [], mcp: [], toolCalls: {}, skillCalls: {},
   });
 
+  it('加载历史轮次前后，落盘的委派都按活动摘要中的实际账号标等价', () => {
+    const base = fixture();
+    const activity = summaryOf([{ toolUseId: 'tu-c1', title: '小改动', delegate: true, status: 'done', turn: 0,
+      route: { backend: 'codex', accountId: 'c' } }]);
+    for (const turns of [[], base.turns.slice(0, 1)]) {
+      const r = computeUsageTree({ ...base, turns, activity, billing: 'api',
+        subagentAccounts: [{ backend: 'codex', group: 'codex', id: 'c', label: 'C', subscription: true }] });
+      expect(r.subs.children.find(n => n.source === 'codex')?.equivalent).toBe(true);
+    }
+  });
+
   it('没有用量的子代理（未加载的轮 / 刚派发）也列出来，标 noUsage，不改变合计，turnIdx 用全量序号', () => {
     const base = fixture();
     const before = computeUsageTree(base);

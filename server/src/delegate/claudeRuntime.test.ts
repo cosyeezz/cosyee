@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { withEffectiveModels, type ApiConfig } from '../accounts/api-config.js';
-import { AccountSites, type ClaudeAccountEntry } from '../engine/adapters/claude/accounts.js';
+import { AccountSites } from '../engine/host/claudeAccounts.js';
+import type { ClaudeAccountEntry } from '../engine/adapters/claude/accounts.js';
 import { EngineFault } from '../engine/contract.js';
 
 const kiro: ApiConfig = {

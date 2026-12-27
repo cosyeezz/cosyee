@@ -1,7 +1,7 @@
 // 发给命令行的文字与界面上看到的不一样时：展开、系统通知、重启后待附送的提示
 import fs from 'node:fs';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { PLAN_APPROVED_NOTE } from '../../claude/notices.js';
+import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { crashFixture, SID, until, type Host } from './crashFixture.js';
 
 let f: ReturnType<typeof crashFixture>;

@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { encodeCwd } from '../paths.js';
+import { encodeCwd } from '../engine/shared/pathIds.js';
 
 /** 与 hello CLI 的 normalizeDir 一致：绝对路径、去尾部分隔符、Windows 盘符大写 */
 function normalizeDir(p: string): string {
