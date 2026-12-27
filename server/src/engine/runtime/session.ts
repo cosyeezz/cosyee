@@ -201,6 +201,10 @@ export class Session implements EngineSession {
   get store() { return this.registry.store; }
   get current() { return this.stream.state; }
   get busy() { return !!this.current.turn || !!this.pending; }
+  get awaitingTurnStart() {
+    const claim = this.pending?.claim;
+    return !!claim && this.prompting?.delivery === this.pending && this.registry.mailbox.isDelivering(claim.attempt);
+  }
   refreshSpec(overrides?: { cwd?: string; parent?: SessionParent }): SessionSpec {
     return this.spec = this.engine.specFor({
       ...this.record,

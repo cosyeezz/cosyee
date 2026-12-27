@@ -344,6 +344,30 @@ async function idleHost() {
   return { ...state, manager, runner };
 }
 
+it('热会话已经调用驱动、尚未收到开轮回执时，换号排空等待这一轮', async () => {
+  const { h, box, manager, runner } = await idleHost();
+  const live = h.dual.local.registry.peekLocal(SID)!.live!;
+  const prompt = live.prompt.bind(live);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(live, 'prompt').mockImplementationOnce(async turn => { await gate; await prompt(turn); });
+  await manager['sendInternal'](SID, h.cwd, '等待开轮', CONFIG, { msgId: second });
+  try {
+    await until(() => vi.mocked(live.prompt).mock.calls.length === 1);
+    expect(box.messageState(SID, second)).toBe('delivering');
+    expect(manager['switchConflict'](SID)).toBeUndefined();
+    expect(runner.status).not.toBe('idle');
+    const drained = manager.drainSession(SID, { reason: 'account' });
+    expect(manager['drainWaiters'].has(SID)).toBe(true);
+    release();
+    expect(await drained).toBe('text-done');
+    expect(box.hasBlockedDelivery(SID)).toBe(false);
+  } finally {
+    release();
+    manager.cancelSessionDrain(SID);
+  }
+});
+
 it.each([true, false])('额度压缩切回成功=%s：临时实例结束压缩也不能提前投递', async ok => {
   const { h, f, box, manager } = await idleHost();
   const stop = { kind: 'rate_limit' as const, reason: '额度不足', cwd: h.cwd, attempts: 0, state: 'waiting' as const, at: Date.now() };
