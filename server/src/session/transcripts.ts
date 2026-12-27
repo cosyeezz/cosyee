@@ -86,6 +86,10 @@ interface JsonlPointsCacheEntry {
 const jsonlPointsCache = new Map<string, JsonlPointsCacheEntry>();
 const jsonlPointsInflight = new Map<string, Promise<CachePoint[]>>();
 
+// 内存缓存保留点对象；匿名身份不写入 CachePoint、协议或持久化数据。
+const anonymousPoints = new WeakSet<CachePoint>();
+export function isAnonymousPoint(point: CachePoint) { return anonymousPoints.has(point); }
+
 interface PointOptions { skipSidechain?: boolean; skipProjection?: boolean }
 async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
   const points: CachePoint[] = [];
@@ -111,7 +115,13 @@ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): P
         const target = rawId ? msg : { ...msg, id: `#${anon++}` };
         const pt = cachePointOf(target, 0, at);
         if (pt) {
-          const extra = rawId ? pendingTools.get(rawId) : undefined;
+          if (!rawId) {
+            // 占位名可能与真实消息号相同，不参与编号合并和工具关联。
+            anonymousPoints.add(pt);
+            points.push(pt);
+            continue;
+          }
+          const extra = pendingTools.get(rawId);
           if (extra) {
             const merged = mergeTools(extra, pt.tools);
             if (merged) pt.tools = merged;

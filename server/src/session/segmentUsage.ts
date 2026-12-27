@@ -1,7 +1,7 @@
 import type { CachePoint, EngineUsage, PriceTable } from '@cosyee/shared';
 import type { DelegateUsageRecord } from '../delegate/record.js';
 import type { DualApplication } from '../engine/host/application.js';
-import type { aggregatePoints, readJsonlPoints, Transcripts } from './transcripts.js';
+import { isAnonymousPoint, type aggregatePoints, type readJsonlPoints, type Transcripts } from './transcripts.js';
 import type { ReadDiagnostics, Segment, segmentSources } from './segmentSources.js';
 
 type TurnId = NonNullable<EngineUsage['turnId']>;
@@ -81,9 +81,8 @@ export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>
         if (read.identityMatches === true && claim(source.key)) {
           // 投影消息号可能是随机值。同轮、同 token 数都不证明是同一次请求。
           jsonl = read.points.filter(p => {
+            if (isAnonymousPoint(p)) return true;
             const mapped = root === 'runtime' ? read.projectionRequests?.get(p.id) : undefined;
-            // readJsonlPoints 为无编号消息生成文件内序号，不能跨文件比较。
-            if (!mapped && /^#\d+$/.test(p.id)) return true;
             const request = mapped ?? p.id;
             if (seen.has(request)) return false;
             // 运行投影只是库记录的副本；原生正文则可以证明迟到点的归属。

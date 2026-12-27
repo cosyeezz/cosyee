@@ -196,11 +196,45 @@ describe('段用量', () => {
     ports.readJsonlPoints.mockImplementation(async name => result([point('same'), point(`request-${name}`)]));
     expect((await run()).main.total.requests).toBe(4);
   });
-  it('不同文件的匿名占位编号不能证明是同一请求', async () => {
-    const { run, data, ports } = fixture();
-    data.runtime = [];
-    ports.readJsonlPoints.mockResolvedValue(result([point('#0')]));
-    expect((await run()).main.total.requests).toBe(3);
+  it.each(['claude', 'pi'] as const)('显式 #42 与运行库同号只计一次：%s', async engine => {
+    const f = stored(engine);
+    try {
+      f.start();
+      f.bind();
+      f.usage('#42', engine === 'claude' ? 'removed' : 't1');
+      f.write(1, ['#42']);
+      const value = await f.query();
+      expect(value.main.total).toMatchObject({ requests: 1, input: 33 });
+      expect(value.unassigned.total.requests).toBe(0);
+      expect(value.segments[1]?.status).toBe('complete');
+    } finally { f.store.close(); }
+  });
+  it('不同文件的无编号记录分别计入，同文件显式 #0 不与匿名占位合并，缓存命中仍保留区别', async () => {
+    const f = stored('claude');
+    try {
+      f.start();
+      f.bind();
+      f.write(0, [undefined, '#0']);
+      f.write(1, ['#0', undefined]);
+      for (let i = 0; i < 2; i++) {
+        const value = await f.query();
+        expect(value.segments.map(r => r.usage.total.requests)).toEqual([1, 2]);
+        expect(value.main.total.requests).toBe(3);
+      }
+    } finally { f.store.close(); }
+  });
+  it('跨文件显式同号归最新匹配段，只按该段价表计费', async () => {
+    const f = stored('claude');
+    try {
+      f.start();
+      f.bind();
+      f.write(0, ['#42']);
+      f.write(1, ['#42']);
+      const value = await f.query();
+      expect(value.segments.map(r => r.usage.total.requests)).toEqual([0, 1]);
+      expect(value.segments[0]?.cost.input).toBe(0);
+      expect(value.segments[1]!.cost.input).toBeCloseTo(0.000066, 8);
+    } finally { f.store.close(); }
   });
   it('独立投影 110、运行库 10 与未归段 3 共存，同请求只计一次', async () => {
     const { run, data, segments, ports } = fixture();
