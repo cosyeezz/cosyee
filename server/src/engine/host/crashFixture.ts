@@ -26,7 +26,7 @@ import { SessionStore } from '../../session/store.js';
 import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { memoryLink } from '../../vm/testkit.js';
 import { DualApplication } from './application.js';
-import { registerTestMailbox } from '../testing/mainMailbox.js';
+import type { MainMailboxHost } from './localTypes.js';
 import type { LocalDualOptions } from './assemble.js';
 import { CLAUDE_GUEST_INSTALL } from './virtualPlacement.js';
 
@@ -254,7 +254,7 @@ export interface Host {
   sessionStore: SessionStore; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
-  mainMailbox: ReturnType<typeof registerTestMailbox>;
+  mainMailbox: { host: MainMailboxHost; start(): Promise<void> };
   readonly stop: StopInfo | null;
   stopOf(sessionId: string): StopInfo | null;
   errorsOf(sessionId: string): string[];
@@ -659,10 +659,15 @@ export function crashFixture(
     if (engine === 'codex' && !from) sessionStore.bind(SID, { engine, accountId: 'a' });
     if (!from && !sessionStore.configOf(SID)) sessionStore.setConfig(SID, CONFIG);
     const promptStore = new PromptStore(dir);
-    const manager = new Manager({ dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
+    const connect = vi.spyOn(dual, 'connectMailbox');
+    const manager = new Manager({ dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
       ...(opts?.cavemanLevel ? { cavemanLevel: opts.cavemanLevel } : {}),
       ...(opts?.rtkBin ? { rtkBin: opts.rtkBin } : {}),
       accounts: accounts as never, sessionStore });
+    const registered = connect.mock.calls[0]![0];
+    for (const name of ['onQueueChange', 'onQueueEmpty', 'onDeliveryDeferred', 'onDeliveryUnknown'] as const) vi.spyOn(registered, name);
+    const start = () => manager.startRecovery();
+    if (!opts?.manualMailbox) dual.whenReady(() => { void start(); });
     manager['cwdOf'].set(SID, cwd);
     const mail = new CollabDb(path.join(dir, 'collab.db'));
     const peers = { selfName: () => 'local', resolve: () => undefined, refresh: async () => [] };
@@ -684,7 +689,7 @@ export function crashFixture(
     const errors = ensureSub(SID);
     let closed: Promise<void> | undefined;
     const host: Host = { manager, dual, stops, queues, dots, sessionStore, state, mail, mailbox, promptStore, home, cwd, errors,
-      mainMailbox: registerTestMailbox(dual, dir, manager, opts?.manualMailbox),
+      mainMailbox: { host: registered, start },
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },
       stopOf: (sessionId: string) => stops.get(sessionId),
