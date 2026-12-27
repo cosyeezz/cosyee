@@ -127,7 +127,7 @@ function queueItem(item: EngineQueueItem): QueueItem {
 export interface LocalMainEngine extends V2MainEngine {
   readonly closing: boolean;
   prepareMainDelivery(item: EngineQueueItem, next: SessionConfig | undefined, urgent: boolean,
-    current: () => boolean): ReturnType<Session['prepareDelivery']>;
+    current: () => boolean, begin?: () => void): ReturnType<Session['prepareDelivery']>;
 }
 
 export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
@@ -722,11 +722,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     }
     return opening;
   }
-  /** quiet：失败由调用方处理，不在会话状态里报错 */
-  function run<T>(action: string, fn: (s: EngineSession) => Promise<T>, quiet = false): Promise<T> {
+  /** quiet：失败由调用方处理，不在会话状态里报错；begin：轮到执行时先调用，早于可能失败的启动 */
+  function run<T>(action: string, fn: (s: EngineSession) => Promise<T>, quiet = false, begin?: () => void): Promise<T> {
     pending++;
     const task = chain.then(async () => {
       if (closing) throw startupError ?? fault('SESSION_CLOSED', '会话正在关闭');
+      begin?.();
       const s = await open();
       if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
       await settleRewind(s);
@@ -925,7 +926,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const token = cancelled;
     const delivery = options.sendStop?.();
     return run('发送', async s => {
-      delivery?.bind(main);
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
@@ -949,7 +949,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!result) throw fault('CONFLICT', '会话正忙，未发送');
       // 前一条还没结清时只排队不开轮，不会再有状态事件。
       if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
-    }).catch(error => {
+    }, false, () => delivery?.bind(main)).catch(error => {
       if (carrier === id) carrier = undefined;
       if (delivery === undefined) options.onSendFailed?.(id, error);
       else options.onSendFailed?.(id, error, delivery);
@@ -965,7 +965,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       return status === 'idle' && session instanceof Session && session.awaitingTurnStart ? 'starting' : status;
     },
     get config() { return config; },
-    prepareMainDelivery(item, next, urgent, current) {
+    prepareMainDelivery(item, next, urgent, current, begin) {
       const valid = guard(current);
       const seq = desiredSeq;
       return run('准备投递', async s => {
@@ -978,7 +978,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         await apply(s, config, seq);
         if (!valid()) return { status: 'busy' as const };
         return target.prepareDelivery(item, urgent, 'main');
-      }, true);
+      }, true, begin);
     },
     get phase() {
       const p = state.phase;
