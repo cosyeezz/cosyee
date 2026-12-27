@@ -1,5 +1,7 @@
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, type AccountRef, type EgressInfo } from '@cosyee/shared';
+import { TEST_PROMPT, TEST_TIMEOUT_MS } from '../../accounts/reset-probe.js';
+import { runAccountTest, type AccountTestDeps, type RunAccountTestOptions } from './oneshotRunner.js';
 import type { TopologyService } from '../../egress/topology.js';
 import { DSH_PACKAGE } from '../../delegate/dsh.js';
 import { NODE_RANGE } from '../adapters/dsh/profile.js';
@@ -63,6 +65,12 @@ export function accountVmIO(lifecycle: Pick<VmLifecycle, 'status' | 'onStatus'> 
   });
   return {
     vmRunning,
+    manualTest(deps: AccountTestDeps, type: 'pi' | 'codebuddy', o: { account: { id: string }; signal: AbortSignal },
+        pickModel: RunAccountTestOptions['pickModel']) {
+      return runAccountTest(deps, {
+        type, id: o.account.id, startVm: true, signal: o.signal, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, pickModel,
+      });
+    },
     pi: requests('pi'),
     dsh: requests('dsh'),
     codebuddy: {

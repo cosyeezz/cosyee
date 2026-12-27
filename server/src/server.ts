@@ -2023,13 +2023,10 @@ async function assembleServer(
     resetAccount: (id) => {
       dual.opened?.reset('codebuddy', id);
     },
-    runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'codebuddy', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
-      pickModel: list => pickCodeBuddyTestModel(
-        list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
-        list.find(m => m.isDefault)?.id ?? null,
-      ),
-    }),
+    runTest: o => vmIO.manualTest(accountTestDeps, 'codebuddy', o, list => pickCodeBuddyTestModel(
+      list.map(m => ({ id: m.id, name: m.label, credits: m.note ?? '', efforts: (m.efforts ?? []) as DelegateEffort[], maxInputTokens: m.contextWindow ?? null })),
+      list.find(m => m.isDefault)?.id ?? null,
+    )),
     onChanged: () => {
       codebuddyAccounts?.localImportStatus();
       notifyProjection?.(['codebuddy']);
@@ -2225,16 +2222,13 @@ async function assembleServer(
     stopAccount: (id) => {
       dual.opened?.stop('pi', id);
     },
-    runTest: (o) => runAccountTest(accountTestDeps, {
-      type: 'pi', id: o.account.id, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, signal: o.signal,
-      pickModel: list => ({
-        model: pickPiTestModel(
-          list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
-          list.find(m => m.isDefault)?.id ?? null,
-        ),
-        effort: null,
-      }),
-    }),
+    runTest: o => vmIO.manualTest(accountTestDeps, 'pi', o, list => ({
+      model: pickPiTestModel(
+        list.map(m => ({ id: m.id, name: m.label, provider: o.account.provider, levels: [], contextWindow: m.contextWindow ?? null })),
+        list.find(m => m.isDefault)?.id ?? null,
+      ),
+      effort: null,
+    })),
     onChanged: () => {
       notifyProjection?.(['pi']);
       notifyPiChanged();
