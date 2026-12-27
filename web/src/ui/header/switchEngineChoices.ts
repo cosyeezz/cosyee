@@ -30,6 +30,11 @@ export interface SwitchEngineChoice extends Pick<SessionConfig, 'model' | 'effor
 
 const same = (a: Account, b: Account) => a.id === b.id && a.place === b.place;
 
+export function sameSwitchChoice(a: SwitchEngineChoice, b: SwitchEngineChoice) {
+  return a.engine === b.engine && same(a.account, b.account) && same(a.organize, b.organize)
+    && a.model === b.model && a.effort === b.effort;
+}
+
 function accountOptions(engine: MainEngineId, input: SwitchEngineInput, organize = false) {
   return (input.accounts[engine] ?? []).map(a => {
     const avail = accountAvail(a, input.now);

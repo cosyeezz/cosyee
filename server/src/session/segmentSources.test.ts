@@ -41,16 +41,41 @@ describe('独立段文件', () => {
   it.each(['claude', 'agy'] as const)('永久删除只列出已打开段的文件身份，跳过未打开的 %s', async engine => {
     const ports = fixture();
     const rows = segmentSources([segment(0, 'codex'), segment(1, 'pi'), segment(2, 'claude'), segment(3, engine, null)], '', ports);
-    expect(segmentPurgeTargets(rows)).toEqual([
+    expect(await segmentPurgeTargets(rows, { sharedNative: () => false })).toEqual({ targets: [
       { root: 'runtime', id: 's' }, { root: 'runtime', id: 's-1' }, { root: 'native', id: 'n2' },
-    ]);
+    ], skipped: [] });
     expect((await rows[3]!.read()).status).toBe('unopened');
-    expect(ports.runtime).not.toHaveBeenCalled();
-    expect(ports.native).not.toHaveBeenCalled();
+    expect(ports.runtime).toHaveBeenCalledTimes(2);
+    expect(ports.native).toHaveBeenCalledOnce();
   });
-  it('删除计划遇到非法原生文件身份时整体拒绝', () => {
+  it('删除跳过两根错属、身份不明和共享原生，缺失不报错，坏行有身份证明可删', async () => {
+    const ports = fixture();
+    const rows = segmentSources([0,1,2,3,4,5,6].map(i => segment(i, i === 1 ? 'pi' : 'claude')), '', {
+      ...ports, parsedHistory: async (file, s) => {
+        if (s.seq === 3) throw new Error('无法读取');
+        if (s.seq === 4) throw Object.assign(new Error(), { code: 'ENOENT' });
+        return { ...await ports.parsedHistory(), identityMatches: s.seq === 2 ? null : s.seq > 2, badLines: true };
+      },
+    });
+    const sharedNative = vi.fn((_session: string, native: string) => native === 'n5');
+    const plan = await segmentPurgeTargets(rows, { sharedNative });
+    expect(plan.targets).toEqual([{ root: 'native', id: 'n6' }]);
+    expect(plan.skipped.map(s => [s.id, s.reason])).toEqual([
+      ['s', 'mismatch'], ['s-1', 'mismatch'], ['n2', 'unknown'], ['n3', 'unknown'], ['n5', 'shared'],
+    ]);
+    expect(sharedNative).toHaveBeenCalledWith('s', 'n5');
+  });
+  it('身份不符不抢占同一文件', async () => {
+    const ports = fixture();
+    ports.stat.mockResolvedValue({ size: 42, mtimeMs: 1, dev: 1, ino: 123 });
+    ports.parsedHistory.mockResolvedValueOnce({ ...await ports.parsedHistory(), identityMatches: false });
+    const rows = segmentSources([0, 1].map(i => segment(i, 'pi')), '', ports);
+    expect((await rows[1]!.read()).status).toBe('mismatch');
+    expect((await rows[0]!.read()).status).toBe('ready');
+  });
+  it('删除计划遇到非法原生文件身份时整体拒绝', async () => {
     const rows = segmentSources([segment(0, 'pi'), segment(1, 'claude', '../other')], '', fixture());
-    expect(() => segmentPurgeTargets(rows)).toThrow('文件编号不合法');
+    await expect(segmentPurgeTargets(rows, { sharedNative: () => false })).rejects.toThrow('文件编号不合法');
   });
   it('空文件、找不到和解析失败分开表示', async () => {
     const ports = fixture();

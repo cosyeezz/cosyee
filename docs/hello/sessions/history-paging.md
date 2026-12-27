@@ -17,7 +17,9 @@ paths:
 
 ## 概要
 
-- 未接生产：`segmentSources` 按根惰性定位，投影编号与文件名取 `segmentProjectionFile`。`segmentHistory` 和 `segmentUsage` 无段直接调旧查询，有段的解析端口须返回坏行、身份校验结果；损坏显示占位，用量区分完整、部分和缺失。`segmentCaps` 从适配器声明投影 `forkScope`，`checkSegmentAnchor` 只准操作当前段，不能从回退能力推断按消息分叉。
+- 未接生产：`segmentSources` 按根惰性定位，投影编号与文件名取 `segmentProjectionFile`。`segmentHistory` 和 `segmentUsage` 无段直接调旧查询，有段的解析端口须返回坏行、身份校验结果；损坏显示占位。两种查询均由最新通过身份核对的段认领物理文件；消息与轮数定位共用 `locateHistoryTurns`。运行库仅传 main 点，找不到回合的点计入主合计并单列 `unassigned`，此时运行段只能是部分或缺失。
+- `segmentPurgeTargets(sources, bindings)` 异步交付 `targets` 和 `skipped`。两根都须明确匹配身份，读不出身份传 null；坏行不影响已确认身份。原生文件另以 `BindingSegments.sharedNative` 排除其他会话引用。删除执行时仍须复核文件与引用。
+- `segmentCaps` 从适配器声明投影 `forkScope`，`checkSegmentAnchor` 只准操作当前段，非零段首轮拒绝分叉（`first-turn`），不能从回退能力推断按消息分叉。
 
 - 会话历史按轮分页：首页 `HISTORY_PAGE_TURNS` 轮，向上翻页 `useSessionStream.fetchOlder` → `prependHistory`（`reducer/history.ts` 的 `prependFromHistory`）把更早一页拼到前面。
 - 按目标定位：`api.history(..., { locate })` 带上 msgId 或 toolUseId，服务端 `Sessions` 分页会返回从目标所在提问轮到当前页的连续区间，不留轮次空洞。`ensureLoaded(predicate, locate?)` 先翻一页，没命中再用 locate 拉一次；引用回跳和回复跳转都会传目标 id。

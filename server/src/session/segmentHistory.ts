@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { HistoryPageOptions, Transcripts } from './transcripts.js';
-import type { Json } from '../engine/shared/jsonLines.js';
-import { sliceHistoryPage, type HistoryPage, type ParsedHistory } from '../engine/shared/history.js';
+import { locateHistoryTurns, sliceHistoryPage, type HistoryPage, type ParsedHistory } from '../engine/shared/history.js';
 import type { Segment, segmentSources } from './segmentSources.js';
 
 export type SegmentQuery = Omit<HistoryPageOptions, 'before'> & { before?: number | string; since?: string | null };
@@ -33,26 +32,6 @@ function decode(value: SegmentQuery['before'], directory: string, length: number
   if (seq >= length || !Number.isSafeInteger(line) || !line || keys.length > length - seq - 1) return;
   if (keys.some(key => !/^[\w-]{43}$/.test(key))) return;
   return { seq, line, keys: new Set(keys), valid: (version: string) => signature === hash([directory, seq, line, version, keys]) };
-}
-
-function matches(entry: Json, target: string) {
-  const content = entry.message?.content;
-  return entry.uuid === target || entry.message?.id === target || entry.attachment?.source_uuid === target ||
-    Array.isArray(content) && content.some(block => block?.type === 'tool_use' && block.id === target);
-}
-
-// 定位命中时补到所在提问轮，没命中时整段暂存，直到更早段命中才返回。
-function locateTurns(parsed: ParsedHistory, target: string, before?: number) {
-  const { active, realTurnOpeners } = parsed;
-  const index = active.findIndex(({ line, entry }) => (before === undefined || line < before) && matches(entry, target));
-  if (index < 0) return;
-  let count = 1;
-  for (let i = realTurnOpeners.length - 1; i >= 0; i--) {
-    const opener = realTurnOpeners[i]!;
-    if (opener <= index) break;
-    if (before === undefined || active[opener]!.line < before) count++;
-  }
-  return count;
 }
 
 function turnsBefore(parsed: ParsedHistory, line?: number) {
@@ -116,7 +95,7 @@ async function readSegments(sources: Sources, query: SegmentQuery): Promise<Resu
         seen.add(location.key);
         continue;
       }
-      const count = locate ? locateTurns(parsed, locate, line) : undefined;
+      const count = locate ? locateHistoryTurns(parsed, locate, line) : undefined;
       found = count !== undefined;
       const page = sliceHistoryPage(parsed, { before: line, limit: left,
         turns: count ?? (locate || all ? 'all' : turns === undefined ? undefined : left) });
@@ -133,13 +112,13 @@ async function readSegments(sources: Sources, query: SegmentQuery): Promise<Resu
         }
         break;
       }
-      seen.add(location.key);
     } else if (source.status === 'empty' || source.status === 'unopened') {
       if (!records.length && !cursor && seq > 0) records.push({ type: 'switch', seq, engine, descriptionId });
     } else {
       records.push({ type: 'unavailable', seq, engine, reason: source.status });
       if (seq > 0) records.push({ type: 'switch', seq, engine, descriptionId });
     }
+    if (location.status === 'located' && sources[i]!.owns(location.key)) seen.add(location.key);
   }
   const version = `v1.${scope}.${oldest}.${hash(versions)}`;
   if (!cursor && !locate && query.since === version) return { version, unchanged: true, records: [] };

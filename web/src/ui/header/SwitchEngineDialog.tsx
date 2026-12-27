@@ -3,7 +3,7 @@ import type { OptionalCap } from '@cosyee/shared';
 import { ENGINE_NAME } from '../../core/engineNames';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
-import { switchEngineChoices, type SwitchEngineChoice, type SwitchEngineInput } from './switchEngineChoices';
+import { sameSwitchChoice, switchEngineChoices, type SwitchEngineChoice, type SwitchEngineInput } from './switchEngineChoices';
 import './SwitchAccountDialog.css';
 import './HandoffDialog.css';
 import './SwitchEngineDialog.css';
@@ -23,9 +23,9 @@ const capabilityText: Record<OptionalCap, string> = {
   effort: '思考强度', quota: '额度', login: '登录', subagents: '子代理', background: '后台任务',
 };
 
-export type SwitchEnginePreflight =
+export type SwitchEnginePreflight = { target: SwitchEngineChoice } & (
   | { ok: false; reason: keyof typeof failureText }
-  | { ok: true; losses: readonly { capability: OptionalCap }[] };
+  | { ok: true; losses: readonly { capability: OptionalCap }[] });
 
 const progress = {
   waiting: '等待当前回合结束…',
@@ -36,13 +36,13 @@ const progress = {
 
 export type SwitchEngineState =
   | { phase: 'ready' | keyof typeof progress }
-  | { phase: 'failed'; reason: string; attempt?: number }
+  | { phase: 'failed'; reason: string; attempt: number }
   | { phase: 'done'; summary: string };
 
 export interface SwitchEngineDialogProps extends SwitchEngineInput {
   value: Partial<SwitchEngineChoice>;
   state: SwitchEngineState;
-  /** 与当前目标对应的预检结果；目标变化后，结果返回前传 null。 */
+  /** 携带请求发出时的完整选择，不能用响应到达时的选择补填。 */
   preflight: SwitchEnginePreflight | null;
   onChange(value: Partial<SwitchEngineChoice>): void;
   /** 上层接收后回传进行中或失败状态；关闭窗口不取消操作。 */
@@ -76,7 +76,7 @@ function AccountField({ label, options, selected, onPick }: {
 }
 
 export function SwitchEngineDialog(props: SwitchEngineDialogProps) {
-  const { from, value, state, preflight, onChange, onConfirm, onCancel, onClose } = props;
+  const { from, value, state, preflight: result, onChange, onConfirm, onCancel, onClose } = props;
   const dialog = useRef<DialogHandle>(null);
   const sent = useRef(false);
   const [pending, setPending] = useState(false);
@@ -90,6 +90,7 @@ export function SwitchEngineDialog(props: SwitchEngineDialogProps) {
   }, [phase, complete, failedAttempt]);
 
   const c = switchEngineChoices(props, value);
+  const preflight = result?.target && c.choice && sameSwitchChoice(result.target, c.choice) ? result : null;
   const reason = c.reason ?? (!preflight ? '正在检查目标账号…' : !preflight.ok ? failureText[preflight.reason] : undefined);
   const failure = state.phase === 'failed' && Object.hasOwn(failureText, state.reason)
     ? failureText[state.reason as keyof typeof failureText] : state.phase === 'failed' ? state.reason : '';
@@ -98,6 +99,12 @@ export function SwitchEngineDialog(props: SwitchEngineDialogProps) {
   const change = (next: Partial<SwitchEngineChoice>) => {
     const resolved = switchEngineChoices(props, next);
     onChange(resolved.choice ?? next);
+  };
+  const cancel = () => {
+    if (sent.current || !cancelable) return;
+    sent.current = true;
+    setPending(true);
+    onCancel();
   };
   const confirm = () => {
     if (sent.current || !editing || !preflight?.ok || !c.choice) return;
@@ -114,7 +121,7 @@ export function SwitchEngineDialog(props: SwitchEngineDialogProps) {
           {phase === 'failed' ? '重试' : '确认更换'}
         </Button>
       </> : <>
-        {phase !== 'done' && <Button disabled={!cancelable} onClick={onCancel}>取消切换</Button>}
+        {phase !== 'done' && <Button disabled={!cancelable || pending} onClick={cancel}>取消切换</Button>}
         <Button onClick={close}>关闭</Button>
       </>}>
       <div className="cz-swacct__route">

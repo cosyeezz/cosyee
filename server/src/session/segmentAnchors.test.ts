@@ -4,7 +4,14 @@ import { segmentCaps } from './forkScope.js';
 import type { Segment } from './segmentSources.js';
 
 const current: Segment = { seq: 2, engine: 'codex', native: 'n', sessionId: 's', requestId: 'r', firstTurn: 't' };
-const target = { messageId: 'm', turnId: 't', seq: 2 };
+const target = { messageId: 'm', turnId: 'later', seq: 2 };
+
+it('非零段首轮允许回退但不允许分叉，零段由驱动判断', () => {
+  const first = { ...target, turnId: 't' };
+  expect(checkSegmentAnchor(current, 'fork', first)).toEqual({ ok: false, reason: 'first-turn' });
+  expect(checkSegmentAnchor(current, 'rewind', first)).toEqual({ ok: true });
+  expect(checkSegmentAnchor({ ...current, seq: 0 }, 'fork', { ...first, seq: 0 }).ok).toBe(true);
+});
 
 describe('原生操作前的段检查', () => {
   it.each(['fork', 'rewind'] as const)('%s 即使同引擎也拒绝旧段', action => {

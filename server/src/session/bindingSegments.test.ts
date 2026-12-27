@@ -1,16 +1,16 @@
-import { createRequire } from 'node:module';
+import { Store } from '../engine/runtime/store.js';
 import { afterEach, expect, it } from 'vitest';
 import { BindingSegments, planBindingChange, type SegmentBinding } from './bindingSegments.js';
 
 const old: SegmentBinding = { engine: 'claude', accountId: 'a', place: 'host', native: 'n0' };
 const next: SegmentBinding = { ...old, engine: 'pi', native: 'n1' };
 const change = { nativeMode: 'new' as const, sessionId: 's', from: old, target: next, seq: null, epoch: 'e', createdAt: 1, at: 10, requestId: 'r' };
-const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
-const dbs: InstanceType<typeof DatabaseSync>[] = [];
+const dbs: Store[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
 function setup() {
-  const db = new DatabaseSync(':memory:');
-  dbs.push(db);
+  const runtime = new Store(':memory:');
+  dbs.push(runtime);
+  const db = runtime['db'];
   const store = new BindingSegments(db);
   function apply(input: Parameters<typeof planBindingChange>[0]) {
     db.exec('BEGIN');
@@ -20,8 +20,58 @@ function setup() {
       return result;
     } catch (e) { db.exec('ROLLBACK'); throw e; }
   }
-  return { db, store, apply };
+  return { db, store, apply, runtime };
 }
+
+it('真实回退删首轮后活动段读空并可重记，已关闭段保留边界', () => {
+  const { db, store, apply, runtime } = setup();
+  apply(change);
+  function start(id: string) {
+    runtime.transaction(() => {
+      db.prepare('INSERT INTO turns(s,id) VALUES (?,?)').run('s', id);
+      store.firstTurn('s', 1, id);
+    });
+  }
+  start('first');
+  db.exec(`INSERT INTO turns(s,id) VALUES ('other','first')`);
+  runtime.branch('s', 1);
+  expect(store.active('s')?.firstTurn).toBeNull();
+  expect(store.list(['s'])[1]?.firstTurn).toBeNull();
+  start('again');
+  start('later');
+  expect(store.active('s')?.firstTurn).toBe('again');
+  apply({ ...change, seq: 1, requestId: 'r2', from: next, target: { ...old, native: 'n2' } });
+  runtime.branch('s', 1);
+  expect(store.list(['s'])[1]?.firstTurn).toBe('again');
+});
+
+it('零段不登记首轮', () => {
+  const { db, store, apply, runtime } = setup();
+  const reuse = { ...change, nativeMode: 'reuse' as const, target: old };
+  apply(reuse);
+  runtime.transaction(() => {
+    db.exec(`INSERT INTO turns(s,id) VALUES ('s','t')`);
+    store.firstTurn('s', 0, 't');
+  });
+  expect(store.active('s')?.firstTurn).toBeNull();
+});
+
+it('沿用原生换账号或位置均换代', () => {
+  const reuse = { ...change, nativeMode: 'reuse' as const, target: old };
+  expect(planBindingChange(reuse).rotateEpoch).toBe(false);
+  expect(planBindingChange({ ...reuse, target: { ...old, place: 'vm' } }).rotateEpoch).toBe(true);
+  const update = { ...reuse, seq: 0, requestId: 'account', target: { ...old, accountId: 'b' } };
+  expect(planBindingChange(update).rotateEpoch).toBe(true);
+});
+
+it('沿用原生换号非首请求按 lastUpdate 判重', () => {
+  const { apply } = setup();
+  const reuse = { ...change, nativeMode: 'reuse' as const, target: old };
+  apply(reuse);
+  const update = { ...reuse, seq: 0, requestId: 'account', target: { ...old, accountId: 'b' } };
+  expect(apply(update)).toBe(true);
+  expect(apply(update)).toBe(false);
+});
 
 it('不回填，首切补零；连续切三次保留空段且首轮只记一次', () => {
   const { db, store, apply } = setup();
@@ -32,6 +82,7 @@ it('不回填，首切补零；连续切三次保留空段且首轮只记一次'
   apply({ ...change, seq: 1, from: next, target: third, requestId: 'r2', at: 20 });
   db.exec('BEGIN');
   store.firstTurn('s', 1, 'late');
+  db.exec(`INSERT INTO turns(s,id) VALUES ('s','t'),('s','t2')`);
   store.firstTurn('s', 2, 't');
   store.firstTurn('s', 2, 't2');
   db.exec('COMMIT');
@@ -116,7 +167,9 @@ it('旧快照不能重复关段；批查不串会话，永久删除只清本会�
   apply(change);
   expect(() => apply({ ...change, requestId: 'other' })).toThrow();
   expect(() => apply({ ...change, seq: 0, requestId: 'late' })).toThrow();
+  expect(store.sharedNative('s', 'n0')).toBe(false);
   apply({ ...change, sessionId: 'z' });
+  expect(store.sharedNative('s', 'n0')).toBe(true);
   expect(store.list(['s','z'])).toHaveLength(4);
   db.exec('BEGIN');
   store.purge('s');

@@ -26,6 +26,15 @@ describe('switchEngineChoices', () => {
     expect(c.efforts.map(e => e.id)).not.toContain('high');
   });
 
+  it('空档位不能补回目录明确禁止的占位强度', () => {
+    for (const [engine, blocked] of [['pi', 'none'], ['codex', 'default']] as const) {
+      const target = { ...account, models: { map: null, list: [{ value: 'm', displayName: '甲', efforts: [], unsupportedEfforts: [blocked] }] } };
+      const c = switchEngineChoices({ ...input, from: { ...input.from, engine: 'claude' },
+        accounts: { claude: [account], [engine]: [target] } }, { engine });
+      expect(c.efforts).toEqual([]);
+      expect(c.choice).toBeUndefined();
+    }
+  });
   it('空目录档位、缺少档位、明确关闭和默认不互换', () => {
     const pick = (engine: 'pi' | 'codex', efforts?: string[], effort?: string) => {
       const target = { ...account, models: { map: null, list: [{ value: 'm', displayName: '甲', efforts }] } };

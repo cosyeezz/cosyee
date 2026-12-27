@@ -1,3 +1,5 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { CachePoint, PriceTable } from '@cosyee/shared';
 import { aggregatePoints, Transcripts } from './transcripts.js';
@@ -50,8 +52,8 @@ describe('段用量', () => {
   });
   it('坏行仅计可读点，身份不符仅计库记录，全坏不作零用量', async () => {
     const { run, ports } = fixture();
-    ports.readJsonlPoints.mockResolvedValueOnce(result([point('ok')], true))
-      .mockResolvedValueOnce(result([point('wrong')], false, false)).mockResolvedValueOnce(result([], true));
+    ports.readJsonlPoints.mockResolvedValueOnce(result([], true))
+      .mockResolvedValueOnce(result([point('wrong')], false, false)).mockResolvedValueOnce(result([point('ok')], true));
     const rows = (await run()).segments;
     expect(rows.map(r => r.status)).toEqual(['partial', 'partial', 'missing']);
     expect(rows.map(r => r.usage.total.requests)).toEqual([1, 1, 0]);
@@ -60,7 +62,7 @@ describe('段用量', () => {
     const { run, missing, ports } = fixture();
     missing.add('s-1');
     ports.readJsonlPoints.mockRejectedValueOnce(new Error());
-    expect((await run()).segments.map(r => r.status)).toEqual(['missing', 'partial', 'complete']);
+    expect((await run()).segments.map(r => r.status)).toEqual(['complete', 'partial', 'missing']);
   });
   it('切回原引擎仍按回合保留中段费用，同名模型用各自价格表，旧段无模型不套新模型', async () => {
     const { run, ports } = fixture();
@@ -82,17 +84,45 @@ describe('段用量', () => {
       price.models[0]!.id = engine === 'codex' ? 'gpt-5' : engine === 'pi' ? 'gpt-5.1' : 'gpt-5.2';
       return price;
     };
-    ports.readJsonlPoints.mockResolvedValueOnce(result([point('a', 'gpt-5')]))
-      .mockResolvedValueOnce(result([point('c', 'gpt-5.2')]));
+    ports.readJsonlPoints.mockResolvedValueOnce(result([point('c', 'gpt-5.2')]))
+      .mockResolvedValueOnce(result([point('a', 'gpt-5')]));
     data.runtime = [{ turnId: 'later', point: point('b', 'gpt-5.1') }];
     expect((await run()).segments.map(s => s.cost.input)).toEqual([5, 7, 9]);
   });
-  it('重复文件没有其他来源时标缺失，不重复计费', async () => {
+  it('回退后只剩迟到主用量时总数与 Transcripts.mainUsage 一致', async () => {
+    const { segments, ports, data, run } = fixture();
+    segments.splice(1);
+    segments[0]!.engine = 'codex';
+    data.turns = [];
+    const file = join(process.env.COSYEE_HOME!, 'late-main.jsonl');
+    writeFileSync(file, '{"type":"user","uuid":"m"}\n');
+    const old = await new Transcripts().mainUsage(file, () => ({ points: data.runtime.map(r => r.point) }));
+    ports.readJsonlPoints.mockResolvedValue(result([]));
+    const usage = await run();
+    expect(usage.main.total).toEqual(old.total);
+    expect(usage.unassigned.total).toEqual(old.total);
+    expect(usage.segments[0]?.status).toBe('missing');
+  });
+  it('迟到主用量计入合计并单列，运行段按剩余点降级', async () => {
+    const { run, data, segments, ports } = fixture();
+    segments[2]!.engine = 'pi';
+    data.runtime.push({ turnId: 'removed', point: point('late') });
+    ports.readJsonlPoints.mockImplementation(async file => result(file === '0' ? [point('native')] : []));
+    const usage = await run();
+    expect(usage.main.total).toEqual(aggregatePoints([point('native'), point('db'), point('late')]).total);
+    expect(usage.unassigned.total.requests).toBe(1);
+    expect(usage.segments.map(r => r.status)).toEqual(['complete', 'partial', 'missing']);
+    expect(ports.readJsonlPoints).toHaveBeenCalledWith('2', { skipSidechain: true, skipProjection: true }, expect.anything());
+  });
+  it('重复文件与历史一致归最新匹配段，错属新段不抢占', async () => {
     const { run, segments, ports } = fixture();
     segments[2]!.native = 's';
     const rows = (await run()).segments;
-    expect(rows[2]).toMatchObject({ status: 'missing', usage: { total: { requests: 0 } } });
+    expect(rows[0]).toMatchObject({ status: 'missing', usage: { total: { requests: 0 } } });
+    expect(rows[2]?.status).toBe('complete');
     expect(ports.readJsonlPoints).toHaveBeenCalledTimes(2);
+    ports.readJsonlPoints.mockResolvedValueOnce(result([], false, false));
+    expect((await run()).segments.map(r => r.status)).toEqual(['complete', 'complete', 'missing']);
   });
   it('原生段只读原始用量，投影段相同请求以库为准', async () => {
     const { run, data } = fixture();
@@ -107,7 +137,7 @@ describe('段用量', () => {
     data.runtime = [];
     ports.readJsonlPoints.mockResolvedValueOnce({ points: [{ ...point('cr'), input: 0, credits: 3 }, point('x', 'no-price')], badLines: false, identityMatches: true });
     const result = await run();
-    expect(result.segments[0]).toMatchObject({ credits: 3, unpriced: 1 });
+    expect(result.segments[2]).toMatchObject({ credits: 3, unpriced: 1 });
     expect(ports.readJsonlPoints).toHaveBeenCalledWith('1', { skipSidechain: true, skipProjection: false }, expect.objectContaining({ seq: 1 }));
   });
   it('未打开的活动段不读文件、不计费、不继承旧段上下文', async () => {
@@ -119,7 +149,7 @@ describe('段用量', () => {
     expect(result.segments[2]).toMatchObject({ usage: { total: { requests: 0, input: 0 } }, cost: { input: 0 }, credits: 0 });
     expect(result.main.total.requests).toBe(3);
     expect(result.context).toBeUndefined();
-    expect(ports.readJsonlPoints.mock.calls.map(c => c[0])).toEqual(['0', '1']);
+    expect(ports.readJsonlPoints.mock.calls.map(c => c[0])).toEqual(['1', '0']);
     data.context.seq = 2;
     expect((await run()).context).toBeUndefined();
   });

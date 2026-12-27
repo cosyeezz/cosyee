@@ -60,11 +60,16 @@ export function planBindingChange(change: Change) {
   };
 }
 
+// 回退会物理删除首轮。只把活动非零段的悬空引用视为空，已封存的边界不再追溯。
+const staleFirst = `ended_at IS NULL AND seq>0 AND first_turn IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM turns WHERE turns.s=binding_segments.s AND turns.id=binding_segments.first_turn)`;
+const selectSegments = `SELECT *, CASE WHEN ${staleFirst} THEN NULL ELSE first_turn END AS effective_first FROM binding_segments`;
+
 function decode(row: Record<string, unknown>): BindingSegment {
   return {
     sessionId: String(row.s), seq: Number(row.seq), engine: row.engine as MainEngineId,
     accountId: String(row.account_id), place: row.place as AccountPlace, native: row.native as string | null,
-    startedAt: Number(row.started_at), endedAt: row.ended_at as number | null, firstTurn: row.first_turn as string | null,
+    startedAt: Number(row.started_at), endedAt: row.ended_at as number | null, firstTurn: row.effective_first as string | null,
     reason: row.reason as BindingSegment['reason'], requestId: JSON.parse(String(row.data)).requestId,
   };
 }
@@ -79,17 +84,22 @@ export class BindingSegments {
       PRIMARY KEY(s,seq), UNIQUE(s,native)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS binding_active ON binding_segments(s) WHERE ended_at IS NULL;
+    CREATE INDEX IF NOT EXISTS binding_native ON binding_segments(native,s);
     CREATE INDEX IF NOT EXISTS binding_request ON binding_segments(s,json_extract(data,'$.requestId'));`);
   }
 
+  sharedNative(sessionId: string, native: string) {
+    return !!this.db.prepare('SELECT 1 FROM binding_segments WHERE native=? AND s<>? LIMIT 1').get(native, sessionId);
+  }
+
   active(sessionId: string): BindingSegment | null {
-    const row = this.db.prepare('SELECT * FROM binding_segments WHERE s=? AND ended_at IS NULL').get(sessionId);
+    const row = this.db.prepare(`${selectSegments} WHERE s=? AND ended_at IS NULL`).get(sessionId);
     return row ? decode(row) : null;
   }
 
   list(sessionIds: readonly string[]): BindingSegment[] {
     if (!sessionIds.length) return [];
-    return this.db.prepare(`SELECT * FROM binding_segments WHERE s IN (SELECT value FROM json_each(?))
+    return this.db.prepare(`${selectSegments} WHERE s IN (SELECT value FROM json_each(?))
       ORDER BY s,seq`).all(JSON.stringify(sessionIds)).map(decode);
   }
 
@@ -131,6 +141,8 @@ export class BindingSegments {
   bindNative(sessionId: string, seq: number, native: string): boolean {
     this.writing();
     if (!native.trim()) throw new Error('正式原生编号不能为空白');
+    if (this.db.prepare(`SELECT 1 FROM operations WHERE s=? AND kind='switch-engine'
+      AND json_extract(data,'$.proof.native')=? LIMIT 1`).get(sessionId, native)) throw new Error('试开编号不能作为正式原生编号');
     const result = this.db.prepare(`UPDATE binding_segments SET native=? WHERE s=? AND seq=?
       AND ended_at IS NULL AND native IS NULL`).run(native, sessionId, seq);
     if (result.changes) return true;
@@ -144,7 +156,7 @@ export class BindingSegments {
     this.writing();
     // 第 0 段的空边界表示从头读，不能用上线后的第一次开轮覆盖。
     this.db.prepare(`UPDATE binding_segments SET first_turn=? WHERE s=? AND seq=? AND seq>0
-      AND first_turn IS NULL AND ended_at IS NULL`).run(turnId, sessionId, seq);
+      AND ended_at IS NULL AND (first_turn IS NULL OR (${staleFirst}))`).run(turnId, sessionId, seq);
   }
 
   purge(sessionId: string) {

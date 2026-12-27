@@ -10,6 +10,15 @@ const message: Parameters<typeof carryQueue>[0][number] = {
     holdReasons: ['switch','env'], auto: true, external: true, machine: 'local', origin: 'source',
   },
 };
+it('无消息配置继续跟随会话，不补半份配置', () => {
+  for (const meta of [undefined, { readOnly: true }]) {
+    const [item] = carryQueue([{ ...message, meta }], 'old', 'new', target);
+    expect(item?.meta).toStrictEqual(meta);
+    expect(item).not.toHaveProperty('meta.config');
+    expect(item).toMatchObject({ epoch: 'new', accountId: 'b' });
+  }
+});
+
 const pending: Injection = { state: 'pending', descriptionId: 'd', seq: 1 };
 const reserve = { kind: 'reserve', messageId: 'm', epoch: 'e', seq: 1 } as const;
 

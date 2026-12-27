@@ -5,7 +5,7 @@ import type { EngineAdapter } from '../engine/contract.js';
 import { isSafeId } from '../engine/shared/pathIds.js';
 import type { Transcripts } from './transcripts.js';
 import type { ParsedHistory } from '../engine/shared/history.js';
-import type { BindingSegment } from './bindingSegments.js';
+import type { BindingSegment, BindingSegments } from './bindingSegments.js';
 import type { SwitchIntent } from './coordinator/engineSwitchJournal.js';
 
 export type Segment = Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'firstTurn' | 'requestId' | 'native'> &
@@ -13,7 +13,8 @@ export type Segment = Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'fir
 
 export interface ReadDiagnostics {
   badLines: boolean;
-  identityMatches: boolean;
+  /** null 表示没有可核验的身份。 */
+  identityMatches: boolean | null;
 }
 
 export function segmentProjectionFile(sessionId: string, seq: number) {
@@ -65,9 +66,6 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
         const { dev, ino, size, mtimeMs } = await ports.stat(file);
         const key = digest(ino ? [dev, ino] : [normalize(file)]);
         const version = digest([identity, file, key, size, mtimeMs]);
-        const owner = owners.get(key);
-        if (owner !== undefined && owner !== seq) return absent('duplicate', file, version);
-        owners.set(key, seq);
         if (!size) return absent('empty', file, version);
         return { status: 'located', file, key, version };
       } catch (error) {
@@ -76,13 +74,23 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
     }
     let pending: ReturnType<typeof inspect> | undefined;
     const locate = () => pending ??= inspect();
+    // 历史和用量均从新到旧；定位和版本探测不能抢占文件。
+    const duplicate = (key: string) => owners.has(key) && owners.get(key) !== seq;
+    function claim(key: string) {
+      if (duplicate(key)) return false;
+      owners.set(key, seq);
+      return true;
+    }
+    const history = (file: string) => ports.parsedHistory(file, segment);
     async function read(): Promise<Source> {
       const location = await locate();
       if (location.status !== 'located') return location;
-      const { file, version } = location;
+      const { file, version, key } = location;
+      if (duplicate(key)) return absent('duplicate', file, version);
       try {
-        const { parsed, badLines, identityMatches } = await ports.parsedHistory(file, segment);
-        if (!identityMatches) return absent('mismatch', file, version);
+        const { parsed, badLines, identityMatches } = await history(file);
+        if (identityMatches !== true) return absent('mismatch', file, version);
+        if (!claim(key)) return absent('duplicate', file, version);
         if (badLines) return absent('corrupt', file, version);
         const { active } = parsed;
         if (!active.length) return absent('empty', file, version);
@@ -92,15 +100,28 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
         return absent(failure(error), file, version);
       }
     }
-    return { segment, root, id, identity, locate, read };
+    return { segment, root, id, identity, locate, read, history, duplicate, claim, owns: (key: string) => owners.get(key) === seq };
   });
 }
 
 // 只交付文件身份；回收站仍须在删除前核对根、文件及附属目录，不能用原生引用拼路径。
-export function segmentPurgeTargets(sources: ReturnType<typeof segmentSources>) {
-  return sources.flatMap(({ root, id }) => {
-    if (id === null) return [];
+export async function segmentPurgeTargets(sources: ReturnType<typeof segmentSources>, bindings: Pick<BindingSegments, 'sharedNative'>) {
+  type Target = { root: 'native' | 'runtime'; id: string };
+  const targets: Target[] = [];
+  const skipped: (Target & { reason: 'unknown' | 'mismatch' | 'shared' })[] = [];
+  for (const { root, id, segment, locate, history } of sources) {
+    if (id === null || segment.native === null) continue;
     if (!isSafeId(id)) throw new Error('转录文件编号不合法');
-    return [{ root, id }];
-  });
+    const location = await locate();
+    if (location.status === 'missing') continue;
+    let match: boolean | null = null;
+    if (location.status === 'located') {
+      try { match = (await history(location.file)).identityMatches; }
+      catch (error) { if (failure(error) === 'missing') continue; }
+    }
+    if (match !== true) skipped.push({ root, id, reason: match === false ? 'mismatch' : 'unknown' });
+    else if (root === 'native' && bindings.sharedNative(segment.sessionId, segment.native)) skipped.push({ root, id, reason: 'shared' });
+    else targets.push({ root, id });
+  }
+  return { targets, skipped };
 }

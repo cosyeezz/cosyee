@@ -33,8 +33,8 @@ export function shouldPrepareIdle(now: number, facts: IdleFacts): boolean {
   if (facts.queued || facts.waitingUser || facts.runningDelegates || facts.runningCommands || facts.pendingDelivery || facts.occupied) return false;
   if (facts.environment === 'vm-stopped' || facts.accountDisabled || facts.loginRequired) return false;
   // 自动整理会消耗额度，未知时不能当作零用量。
-  return quotaUsedPercent !== null && Number.isFinite(quotaUsedPercent) && quotaUsedPercent >= 0
-    && quotaSeverity(quotaUsedPercent) === 'normal';
+  const used = quotaUsedPercent ?? NaN;
+  return Number.isFinite(used) && used >= 0 && quotaSeverity(used) === 'normal';
 }
 
 interface ReminderFacts {

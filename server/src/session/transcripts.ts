@@ -12,7 +12,7 @@ import {
 } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from '../paths.js';
 import { encodeCwdCandidates, isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
-import { DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
+import { DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, locateHistoryTurns, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
 import { LineSplitter, type Json, parseLine, splitLines } from '../engine/shared/jsonLines.js';
 import { TitleStore } from '../claude/titleStore.js';
 import { invalidTitle, titleSeedText } from '../claude/autotitle.js';
@@ -1285,24 +1285,8 @@ export class Transcripts {
     }
     const before = opts.before !== undefined && Number.isFinite(opts.before) && opts.before > 0 ? Math.floor(opts.before) : undefined;
     const parsed = await this.getParsedHistory(loc.file, st);
-    // 从目标所在的真实提问轮补到当前页，保证 prepend 后没有轮次空洞。
-    const target = opts.locate;
-    let locateTurns: number | undefined;
-    if (target) {
-      const { active, realTurnOpeners } = parsed;
-      const index = active.findIndex(({ entry, line }) =>
-        (before === undefined || line < before) && (
-          entry.uuid === target || entry.message?.id === target || entry.attachment?.source_uuid === target ||
-          (Array.isArray(entry.message?.content) && entry.message.content.some((block: Json) =>
-            block?.type === 'tool_use' && block.id === target))
-        ));
-      if (index < 0) return { version, entries: [], replies, translations };
-      locateTurns = 1;
-      for (const opener of realTurnOpeners) {
-        if (before !== undefined && active[opener]!.line >= before) break;
-        if (opener > index) locateTurns++;
-      }
-    }
+    const locateTurns = opts.locate ? locateHistoryTurns(parsed, opts.locate, before) : undefined;
+    if (opts.locate && locateTurns === undefined) return { version, entries: [], replies, translations };
     const page =
       locateTurns !== undefined ? sliceHistoryPage(parsed, { turns: locateTurns, before }) :
       opts.turns !== undefined

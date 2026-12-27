@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { segmentHistory, type SegmentQuery } from './segmentHistory.js';
 import { segmentSources, type Segment } from './segmentSources.js';
-import type { ParsedHistory } from '../engine/shared/history.js';
+import { locateHistoryTurns, type ParsedHistory } from '../engine/shared/history.js';
 
 function fixture() {
   const segments: Segment[] = ['a', 'b', 'c'].map((native, seq) => ({ sessionId: 's', seq, engine: 'pi',
@@ -68,6 +68,15 @@ describe('跨段历史', () => {
     expect(parsedHistory).toHaveBeenCalledTimes(1);
     expect(ids(await read({ turns: 2, since: page.version }))).toHaveLength(4);
     expect(ids(await read({ turns: 1, before: page.before, since: page.version }))).toEqual(['2:1', '2:2']);
+  });
+  it('共享定位按消息、附件、工具和 uuid 命中，排除 before 及其后开轮', () => {
+    const parsed = fixture().files.get('s')!;
+    parsed.active[0]!.entry = { uuid: 'u', attachment: { source_uuid: 'a' }, message: { id: 'm', content: [null, { type: 'tool_use', id: 'tool' }] } };
+    for (const id of ['u', 'a', 'm', 'tool']) {
+      expect(locateHistoryTurns(parsed, id)).toBe(2);
+      expect(locateHistoryTurns(parsed, id, 3)).toBe(1);
+      expect(locateHistoryTurns(parsed, id, 1)).toBeUndefined();
+    }
   });
   it('定位工具从所在真实轮连续补到 before，不混淆相同行号', async () => {
     const { read } = fixture();

@@ -23,9 +23,9 @@ export function carryQueue(queue: readonly Queued[], sourceEpoch: string, target
     if (item.epoch === targetEpoch) return item;
     if (item.epoch !== sourceEpoch) throw new Error('消息绑定已变化');
     const { accountId, engine, model, effort, ultracode } = target;
-    const config = { engine, model, effort, ultracode, permissionMode: item.meta?.config?.permissionMode } satisfies AllFields<SessionConfig>;
     const { messageId, content, mode, at, source, heldReason, state, meta } = item;
-    return { messageId, content, mode, at, source, heldReason, state, meta: { ...meta, config },
+    const config = meta?.config && ({ engine, model, effort, ultracode, permissionMode: meta.config.permissionMode } satisfies AllFields<SessionConfig>);
+    return { messageId, content, mode, at, source, heldReason, state, meta: config ? { ...meta, config } : meta,
       epoch: targetEpoch, accountId } satisfies AllFields<Queued>;
   });
 }

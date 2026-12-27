@@ -35,7 +35,7 @@ afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
 function setup(native: string | null = target.native) {
   const db = new DatabaseSync(':memory:');
   dbs.push(db);
-  db.exec('CREATE TABLE operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id))');
+  db.exec('CREATE TABLE turns(s TEXT,id TEXT,PRIMARY KEY(s,id)); CREATE TABLE operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id))');
   const journal = new EngineSwitchJournal(db);
   const segments = new BindingSegments(db);
   const waiting = journal.begin({ ...request, target: { ...target, native } }, 2);
@@ -60,6 +60,25 @@ it('并发请求互斥，重复编号读取原进度，过期版本不能推进�
   expect(reusableDescription(interrupted, 's', 1, 't')).toBeUndefined();
   expect(other.begin({ ...request, requestId: 'other' }, 12).phase).toBe('waiting');
   expect(other.begin(request, 13)).toEqual(interrupted);
+});
+
+it('同阶段未来版本不能推进', () => {
+  const { journal, ready } = setup();
+  expect(() => journal.advance({ ...ready, version: ready.version + 1 }, 'cancel', 7)).toThrow(/已变化/);
+  expect(journal.unfinished()).toEqual([ready]);
+});
+
+it('试开核对强度与 ultracode，缺省等于默认值，忽略权限', () => {
+  const { journal, ready } = setup();
+  journal.advance(ready, 'cancel', 7);
+  const waiting = journal.begin({ ...request, requestId: 'new', target: { ...target, effort: 'default' } }, 8);
+  const writing = journal.advance(waiting, 'success', 9);
+  const probing = journal.advance(writing, 'success', 10, { descriptionId: 'd', lastTurnId: 't' });
+  for (const patch of [{ effort: 'low' }, { effort: 'default', ultracode: true }]) {
+    expect(() => journal.advance(probing, 'success', 11, { proof: { ...proof, ...patch } })).toThrow(/试开/);
+  }
+  const stopping = journal.advance(probing, 'success', 12, { proof: { ...proof, effort: undefined!, ultracode: false, permissionMode: 'plan' } });
+  expect(journal.advance(stopping, 'success', 13).phase).toBe('ready');
 });
 
 it('无说明、错误试开凭据、绕过提交事务均拒绝；不记驱动输出', () => {
@@ -109,7 +128,10 @@ it('提交事务包含意图和段，未决或过期拒绝；重启从绑定、�
   expect(recovered.inject(current, reserve, 14)).toBeUndefined();
   db.exec('COMMIT');
   db.exec('BEGIN');
-  journal.inject(current, { ...reserve, kind: 'confirm' }, 15);
+  expect(journal.inject(current, { ...reserve, kind: 'unsent' }, 14)).toBeUndefined();
+  expect(journal.inject(current, reserve, 14)).toBe('d');
+  expect(journal.inject(current, { ...reserve, kind: 'unknown' }, 14)).toBeUndefined();
+  expect(journal.inject(current, { ...reserve, kind: 'confirm' }, 15)).toBeUndefined();
   db.exec('COMMIT');
   db.exec('BEGIN');
   expect(new EngineSwitchJournal(db).inject(current, reserve, 16)).toBeUndefined();
@@ -133,7 +155,9 @@ it('试开不提供正式编号：提交后重启等待正式打开，补号后�
   const reserve = { kind: 'reserve', messageId: 'm', seq: 1, epoch: 'new' } as const;
   db.exec('BEGIN');
   expect(recovered.inject(current, reserve, 11)).toBeUndefined();
-  segments.bindNative('s', 1, 'assigned');
+  expect(() => segments.bindNative('s', 1, proof.native)).toThrow(/试开/);
+  expect(segments.active('s')?.native).toBeNull();
+  expect(segments.bindNative('s', 1, 'assigned')).toBe(true);
   db.exec('COMMIT');
   const reopened = new EngineSwitchJournal(db);
   const pending = reopened.advance(reopened.unfinished()[0], 'restart', 12);
@@ -169,7 +193,7 @@ it('正式打开未完成时再次切换在登记前给出明确错误', () => {
 it('补写的正式编号与试开编号相同时拒绝收尾', () => {
   const { db, journal, segments, configuring } = configuringSwitch(null);
   db.exec('BEGIN');
-  segments.bindNative('s', 1, proof.native);
+  db.prepare('UPDATE binding_segments SET native=? WHERE s=? AND seq=1').run(proof.native, 's');
   db.exec('COMMIT');
   expect(() => journal.advance(configuring, 'success', 9)).toThrow(/正式/);
   expect(journal.unfinished()).toEqual([configuring]);

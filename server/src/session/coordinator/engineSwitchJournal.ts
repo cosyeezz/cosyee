@@ -113,6 +113,7 @@ export class EngineSwitchJournal {
       const { target } = intent;
       if (!proof?.native?.trim() || (target.native !== null && proof.native === target.native) || proof.native === intent.from.native ||
           proof.engine !== target.engine || proof.accountId !== target.accountId || proof.model !== target.model ||
+          (proof.effort ?? 'default') !== (target.effort ?? 'default') || !!proof.ultracode !== !!target.ultracode ||
           proof.place !== target.place) throw new Error('试开结果与目标不符');
       return this.update(intent, phase, at, { proof: { ...choice(proof), native: proof.native } });
     }
