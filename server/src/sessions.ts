@@ -364,25 +364,53 @@ interface LocateCacheEntry {
 }
 const locateCache = new Map<string, LocateCacheEntry>();
 const locateInflight = new Map<string, Promise<LocatedSession | null>>();
-const locateWatchers = new Map<string, fs.FSWatcher>();
-
-/** 根目录/子目录有变更时立即作废可能受影响的缓存（跨根与扫描顺序优先级可能变化，整体作废简单可靠）。 */
-function invalidateLocate(_dir: string): void {
-  locateCache.clear();
+const WATCH_MAX = 64;
+const STAT_TTL_MS = 1000;
+interface DirectoryWatch {
+  watcher: fs.FSWatcher;
+  revision: number;
+  all: number;
+  changed: Map<string, number>;
 }
-function watchLocateDir(dir: string): void {
+const watches = new Map<string, DirectoryWatch>();
+
+function releaseWatch(key: string, state: DirectoryWatch) {
+  if (watches.get(key) !== state) return;
+  watches.delete(key);
+  locateCache.clear();
+  state.all = ++state.revision;
+  state.changed.clear();
+  state.watcher.close();
+}
+
+function watchLocateDir(dir: string): DirectoryWatch | undefined {
   const key = path.resolve(dir);
-  if (locateWatchers.has(key)) return;
+  const prior = watches.get(key);
+  if (prior) {
+    watches.delete(key);
+    watches.set(key, prior);
+    return prior;
+  }
   try {
-    const watcher = fs.watch(key, { persistent: false }, () => invalidateLocate(key));
-    watcher.on('error', () => {
-      watcher.close();
-      if (locateWatchers.get(key) === watcher) locateWatchers.delete(key);
+    const watcher = fs.watch(key, { persistent: false }, (_, name) => {
+      locateCache.clear();
+      // 事件可能在读文件期间到达；记录代次而非可被旧请求清除的脏标记。
+      if (!name || state.changed.size >= SCAN_CACHE_MAX) {
+        state.all = ++state.revision;
+        state.changed.clear();
+      } else {
+        state.changed.set(name.toLowerCase(), ++state.revision);
+      }
     });
-    watcher.unref?.();
-    locateWatchers.set(key, watcher);
+    const state: DirectoryWatch = { watcher, revision: 0, all: 0, changed: new Map() };
+    watcher.on('error', () => releaseWatch(key, state));
+    watcher.on('close', () => releaseWatch(key, state));
+    watches.set(key, state);
+    if (watches.size > WATCH_MAX) releaseWatch(...watches.entries().next().value!);
+    return state;
   } catch {
-    // 目录不存在或平台不支持 watch：由 5 秒 TTL 兜底
+    // 不支持监听时列表逐文件核验，定位仍有 5 秒 TTL。
+    return undefined;
   }
 }
 /** 让出一次事件循环，派发已排队但尚未送达的 fs.watch 事件（Windows 上写文件后立即查询时尤其需要）。 */
@@ -542,6 +570,8 @@ export class Sessions {
   }
 
   private cache = new Map<string, CacheEntry>();
+  // 只信任本进程在同一监听期间核验过的扫描，不改变落盘格式。
+  private verified = new WeakMap<Scan, { watch?: DirectoryWatch; revision: number; until: number; ctimeMs: number; ino: number }>();
   private scanCacheLoaded: Promise<void> | null = null;
   private scanCacheDirty = false;
   private scanCacheTimer: ReturnType<typeof setTimeout> | null = null;
@@ -599,13 +629,18 @@ export class Sessions {
     if (this.scanCacheTimer) return;
     this.scanCacheTimer = setTimeout(() => {
       this.scanCacheTimer = null;
-      void this.flushScanCache();
+      void this.saveScanCache();
     }, SCAN_CACHE_SAVE_DELAY_MS);
     this.scanCacheTimer.unref?.();
   }
 
-  /** 将内存中的会话摘要缓存落盘（供退出前或测试调用） */
+  /** 退出前释放共享目录监听并落盘；定时保存不能打断监听。 */
   flushScanCache(): Promise<void> {
+    for (const [key, state] of watches) releaseWatch(key, state);
+    return this.saveScanCache();
+  }
+
+  private saveScanCache(): Promise<void> {
     if (this.scanCacheTimer) {
       clearTimeout(this.scanCacheTimer);
       this.scanCacheTimer = null;
@@ -762,6 +797,7 @@ export class Sessions {
   private async listRoot(cwd: string, root: string): Promise<SessionSummary[]> {
     const dir = await this.projectDir(cwd, root);
     if (!dir) return [];
+    const watch = dir.startsWith('\\\\') ? undefined : watchLocateDir(dir);
     let names: string[];
     try {
       names = await fs.promises.readdir(dir);
@@ -776,8 +812,10 @@ export class Sessions {
       .map((n) => n.slice(0, -'.jsonl'.length))
       .filter((id) => isSafeId(id) && !released.has(id) && !this.flags?.isDeleted(id) && !this.flags?.hiddenOf?.(id));
 
-    const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, path.join(dir, `${id}.jsonl`)));
-    return rows.filter((r): r is SessionSummary => r !== null).sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+    const now = performance.now();
+    const prefix = path.join(dir, path.sep);
+    const rows = await mapLimit(ids, CONCURRENCY, (id) => this.summarize(id, cwd, `${prefix}${id}.jsonl`, watch, now));
+    return rows.filter((r): r is SessionSummary => r !== null);
   }
 
   /** 单个会话的摘要（置顶区用）；文件不存在 / 没有消息 / 已删除返回 null。 */
@@ -849,16 +887,27 @@ export class Sessions {
     return opt ? { hidden: true, skillOpt: { ...opt } } : {};
   }
 
-  private async summarize(id: string, cwd: string, file: string): Promise<SessionSummary | null> {
+  private async summarize(id: string, cwd: string, file: string, watch?: DirectoryWatch, now = performance.now()): Promise<SessionSummary | null> {
     try {
-      const st = await fs.promises.stat(file);
-      const scan = this.withTitle(await this.scanFile(file, st), id, cwd);
+      const hit = this.cache.get(file);
+      const checked = hit && this.verified.get(hit.scan);
+      const revision = watch ? watch.changed.get(`${id.toLowerCase()}.jsonl`) ?? watch.all : 0;
+      let entry: CacheEntry;
+      if (watch && hit && checked?.watch === watch && checked.revision === revision && now < checked.until) {
+        this.cache.delete(file);
+        this.cache.set(file, hit);
+        entry = hit;
+      } else {
+        const st = await fs.promises.stat(file);
+        entry = await this.scanFile(file, st, watch, revision);
+      }
+      const scan = this.withTitle(entry.scan, id, cwd);
       if (!scan.hasMessages) return null;
       return {
         id,
         cwd,
         title: pickTitle(scan, id),
-        lastActiveAt: pickLastActive(scan.lastTs, st.mtimeMs),
+        lastActiveAt: pickLastActive(scan.lastTs, entry.mtimeMs),
         dot: this.dots.dot(id),
         running: this.dots.isRunning(id),
         pinned: this.flags?.pinKind(id) ?? null,
@@ -882,7 +931,7 @@ export class Sessions {
     try {
       const loc = await this.locate(id, cwd);
       if (!loc) return null;
-      return this.withTitle(await this.scanFile(loc.file, await fs.promises.stat(loc.file)), id, cwd);
+      return this.withTitle((await this.scanFile(loc.file, await fs.promises.stat(loc.file))).scan, id, cwd);
     } catch {
       return null;
     }
@@ -917,14 +966,19 @@ export class Sessions {
     return out;
   }
 
-  private async scanFile(file: string, st: fs.Stats): Promise<Scan> {
+  private async scanFile(file: string, st: fs.Stats, watch?: DirectoryWatch, revision = 0): Promise<CacheEntry> {
     await this.ensureScanCacheLoaded();
-    const hit = this.cache.get(file);
+    let hit = this.cache.get(file);
+    const prior = hit && this.verified.get(hit.scan);
+    const checked = { watch, revision, until: performance.now() + STAT_TTL_MS, ctimeMs: st.ctimeMs, ino: st.ino };
+    // Windows 读取也可能触发 change。用文件身份和变更时间识别保留 mtime 的覆盖，不能每次通知都重读。
+    if (prior && (prior.ino !== st.ino || (hit?.size === st.size && prior.ctimeMs !== st.ctimeMs))) hit = undefined;
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
       // 命中则移到末尾，保持最近使用
       this.cache.delete(file);
       this.cache.set(file, hit);
-      return hit.scan;
+      if (watch || !prior) this.verified.set(hit.scan, checked);
+      return hit;
     }
     let scan: Scan;
     if (st.size <= WINDOW * 2) {
@@ -958,13 +1012,15 @@ export class Sessions {
       }
     }
     this.cache.delete(file);
-    this.cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, scan });
+    const entry = { mtimeMs: st.mtimeMs, size: st.size, scan };
+    this.verified.set(scan, checked);
+    this.cache.set(file, entry);
     if (this.cache.size > SCAN_CACHE_MAX) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
     }
     this.scheduleSaveScanCache();
-    return scan;
+    return entry;
   }
 
   /**

@@ -63,9 +63,13 @@ it('千行列表读盘：三份大文件各读头尾并补扫，热查不打开�
     return { dirs: readdir.mock.calls.length, stat: transcripts(stat.mock.calls), open: transcripts(open.mock.calls), stream: transcripts(stream.mock.calls) };
   }
   expect(await measure()).toEqual({ dirs: 2, stat: 1000, open: 1003, stream: 3 });
-  expect(await measure()).toEqual({ dirs: 2, stat: 1000, open: 0, stream: 0 });
+  // Windows 首次读取本身可能触发访问时间通知，先单列这一轮核验。
+  const first = await measure();
+  console.log('directory-first-hot', first);
+  expect(first).toMatchObject({ dirs: 2, open: 0, stream: 0 });
+  expect(await measure()).toEqual({ dirs: 2, stat: 0, open: 0, stream: 0 });
   fs.appendFileSync(files[5]!, JSON.stringify(question('追加')) + '\n');
-  expect(await measure()).toEqual({ dirs: 2, stat: 1000, open: 1, stream: 0 });
+  expect(await measure()).toEqual({ dirs: 2, stat: 1, open: 1, stream: 0 });
 }, 30_000);
 
 function percentiles(times: number[]) {
