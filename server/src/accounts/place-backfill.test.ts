@@ -80,6 +80,22 @@ it.each(engines)('%s：能力、目录、新增位置、登录身份与拓扑一
   expect(JSON.stringify(entry)).not.toContain(dir);
 });
 
+it('拓扑账号按用户的位置排列，移除后恢复不会排到末尾', () => {
+  const db = openDb();
+  const home = makeTempHome();
+  const dirs = ['first1', 'second', 'third3'].map(id => path.join(home, id));
+  for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
+  db.write(dirs.map((dir, i) => ({ op: 'add' as const, family: 'codex' as const,
+    account: { id: path.basename(dir), dir, label: '', createdAt: i + 1 } })));
+  const index = new AccountSnapshotIndex(db.snapshot(), { kiroRuntime: () => ({ proxy: 'stopped', credential: 'unknown', kirocliInstalled: false }) });
+  const key = { family: 'codex' as const, id: 'first1' };
+  db.subscribe(event => { index.apply(event, db.readCommit(event)); });
+  db.write([{ op: 'remove', key, at: 5 }]);
+  expect(index.topologyAccounts().map(a => a.ref.accountId)).toEqual(['second', 'third3']);
+  db.write([{ op: 'restore', key }]);
+  expect(index.topologyAccounts().map(a => a.ref.accountId)).toEqual(['first1', 'second', 'third3']);
+});
+
 it('未登记的引擎不能解析成本机、虚拟机或隔离目录', () => {
   for (const type of ['unknown', 'constructor']) {
     expect(() => isolatedAccountsRoot(type)).toThrow();

@@ -771,11 +771,15 @@ export class AccountSnapshotIndex {
     return extra.length ? out.concat(extra) : out;
   }
 
+  /** 索引按写入先后存放，展示一律按用户排好的位置。 */
+  private readonly byPosition = (a: AccountKey, b: AccountKey) => order(this.records.get(keyOf(a))!, this.records.get(keyOf(b))!);
+  private ordered(): AccountRow[] { return [...this.rows.values()].sort(this.byPosition); }
+
   /** 只投影可见账号，不触发管理器探测，也不把目录传给拓扑。 */
   topologyAccounts(): TopologyAccount[] {
     const result: TopologyAccount[] = [];
-    for (const [key, row] of this.rows) {
-      const record = this.records.get(key)!;
+    for (const row of this.ordered()) {
+      const record = this.records.get(keyOf(row))!;
       const kind = kindOfRecord(record);
       const bridge = ('codebuddy' in row && !!row.codebuddy) || ('kiro' in row && !!row.kiro && !row.kiro.vm);
       const type = bridge ? row.family : ACCOUNT_KIND_ENGINE[kind];
@@ -802,10 +806,9 @@ export class AccountSnapshotIndex {
 
   snapshot(): AccountSnapshot {
     const now = this.time();
-    const byPosition = (a: AccountKey, b: AccountKey) => order(this.records.get(keyOf(a))!, this.records.get(keyOf(b))!);
-    const rows = [...this.rows.values()].sort(byPosition).map(row => this.current(row, now));
+    const rows = this.ordered().map(row => this.current(row, now));
     return structuredClone({
-      revision: this.revision, rows, removed: [...this.removed.values()].sort(byPosition),
+      revision: this.revision, rows, removed: [...this.removed.values()].sort(this.byPosition),
       families: this.familyStates(), displayGroups: [...this.groups.values()].sort(order).map(groupView),
       apiGroups: Object.fromEntries([...this.models].map(([tag, models]) => [tag, { models }])),
       delegateDefaults: this.configured,
