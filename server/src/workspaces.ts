@@ -537,6 +537,12 @@ export function sanitizeHiddenLocalAccounts(v: unknown): Partial<Record<'claude'
   return Object.keys(out).length ? out : undefined;
 }
 
+export function delegateEfforts(backend: DelegateBackendId, scope: 'route' | 'task'): readonly Effort[] {
+  if (backend === 'kirocli') return [];
+  if (backend === 'codex') return DELEGATE_EFFORTS;
+  return backend === 'claude' || scope === 'task' ? EFFORT_IDS : LEGACY_DELEGATE_EFFORTS;
+}
+
 /** 一条委派路线：类型（group）不合法返回 null；模型、强度不合法落回 null（= 默认）。claude 仅允许 Effort，kirocli 不支持强度 */
 export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): SubagentRoute | null {
   if (!isPlainObj(v)) return null;
@@ -552,8 +558,7 @@ export function sanitizeRoute(v: unknown, opts?: RouteSanitizeOptions): Subagent
     return null;
   }
   const backend = backendForGroup(group);
-  // Kiro CLI 没有思考强度参数
-  const allowedEfforts: readonly string[] = backend === 'claude' ? EFFORT_IDS : backend === 'kirocli' ? [] : backend === 'codex' ? DELEGATE_EFFORTS : LEGACY_DELEGATE_EFFORTS;
+  const allowedEfforts: readonly string[] = delegateEfforts(backend, 'route');
   const pinAccount = typeof v.pinAccount === 'string' && ROUTE_ACCOUNT_RE.test(v.pinAccount) ? v.pinAccount : undefined;
   const fallbacks = opts?.noFallbacks ? [] : sanitizeRouteSteps(v.fallbacks, group);
   return {

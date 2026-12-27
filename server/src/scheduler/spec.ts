@@ -1,4 +1,5 @@
-import { CODEX_EFFORTS, EFFORTS, isDelegateBackendId, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
+import { delegateEfforts } from '../workspaces.js';
+import { isDelegateBackendId, type ScheduleJudge, type ScheduleTaskPayload, type ScheduleTaskSpec } from '@cosyee/shared';
 import { isSafeId } from '../paths.js';
 import { nextCronTime } from './cron.js';
 
@@ -94,7 +95,8 @@ export function parsePayload(raw: unknown): ScheduleTaskPayload {
   }
   const backend = p.backend;
   if (!isDelegateBackendId(backend)) badSpec('智能体后端不合法');
-  const efforts = backend === 'codex' ? CODEX_EFFORTS : EFFORTS.map((e) => e.id);
+  const efforts = delegateEfforts(backend, 'task');
+  if (!efforts.length && p.effort !== undefined && p.effort !== '') badSpec('该后端不支持思考强度');
   const effort = p.effort === undefined || p.effort === '' ? undefined : oneOf(p.effort, efforts, '思考强度');
   // Claude 执行器没有只读模式；放行会让任务以 auto 权限写文件。
   if (backend === 'claude' && p.readOnly === true) badSpec('Claude 后端不支持只读运行');
