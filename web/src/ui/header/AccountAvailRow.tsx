@@ -22,7 +22,7 @@ const toneClass = { critical: 'out', warning: 'low', normal: 'ok' };
 
 export function AccountAvailRow({ label, avail, note, current, recommended, compact, now = Date.now() }: AccountAvailRowProps) {
   const text = availText(avail, note, now);
-  const severity = avail.windows.length ? worstQuotaSeverity(avail.windows) : null;
+  const severity = avail.state === 'out' ? 'critical' : avail.windows.length ? worstQuotaSeverity(avail.windows) : null;
   return (
     <span className={`cz-avail is-${severity ? toneClass[severity] : avail.state}${compact ? ' cz-avail--compact' : ''}`}>
       <span className="cz-avail__top">

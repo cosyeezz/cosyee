@@ -2,7 +2,8 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
-import { accountAvail } from '../header/accountAvail';
+import { accountAvail, availText, recommendAccount } from '../header/accountAvail';
+import { remainPct } from '../header/SwitchAccountDialog';
 import { snapshotUsageForMeter, UsageMeter } from '../usage/UsageMeter';
 import { AccountAvailRow } from '../header/AccountAvailRow';
 import { QuotaBoard } from './QuotaBoard';
@@ -27,6 +28,133 @@ function renderText(el: React.ReactElement): string {
   act(() => root.unmount());
   return text;
 }
+
+it.each([
+  [0, undefined, false, 300, 'ok', 100, null, 'a'],
+  [42, undefined, false, 300, 'ok', 58, null, 'a'],
+  [79.5, undefined, false, 300, 'ok', 21, null, 'a'],
+  [80, undefined, false, 300, 'ok', 20, null, 'a'],
+  [98, undefined, false, 300, 'low', 2, null, 'a'],
+  [99.4, undefined, false, 300, 'low', 1, null, 'a'],
+  [99.5, undefined, false, 300, 'low', 1, null, 'a'],
+  [99.8, undefined, false, 300, 'out', 0, 300, null],
+  [100, undefined, false, 300, 'out', 0, 300, null],
+  [99.8, 20, false, 300, 'out', 0, 300, null],
+  [80, 80, false, 300, 'ok', 20, null, 'a'],
+  [80, 80, false, 100, 'ok', 20, null, 'a'],
+  [42, 20, true, 300, 'out', 58, 300, null],
+] as const)('全已知窗口 %s / %s，拒绝 %s，重置 %s', (percent, second, rejected, resetsAt, state, remain, until, recommended) => {
+  const quota: QuotaWindow[] = [{ key: 'session', label: '5h', percent, rejected, resetsAt, severity: 'normal' }];
+  if (second !== undefined) quota.push({ key: 'weekly', label: '7d', percent: second, resetsAt: 200, severity: 'normal' });
+  expect(accountAvail({ quota }, 10)).toMatchObject({ state, remain, until, bottleneck: { key: 'session' } });
+  expect(recommendAccount([{ id: 'a', quota }], null, 10)).toBe(recommended);
+});
+
+it.each(['不可用', '未展示预警', '未展示拒绝'] as const)('看板主窗口余量和全局风险：%s', async mode => {
+  const now = Date.now();
+  const mock = createAccountSnapshotMock(new URLSearchParams('quota=ok'), now);
+  const snapshot: AccountSnapshot = await (await mock.fetch('/api/accounts/snapshot')).json();
+  const row = snapshot.rows.find(r => r.unifiedQuota.family === 'claude')!;
+  const base = { sampledAt: now, resetsAt: null, unavailableReason: null, rejected: false };
+  row.unifiedQuota.windows = [
+    { ...base, kind: 'session', key: 'session', label: '5h', usedPercent: 20, severity: 'normal' },
+    { ...base, kind: 'scoped', key: 'model', label: '模型专属', usedPercent: 90, severity: 'warning',
+      rejected: mode !== '未展示预警', unavailableReason: mode === '不可用' ? 'no_data' : null },
+  ];
+  const board = buildBoard({ ...snapshotDisplay([row]), now, claude: [{ id: row.id, loggedIn: true } as AccountEntry],
+    agy: null, codex: null, codebuddy: null, dsh: null })[0].rows[0];
+  expect(board.lines?.map(line => line.key)).toEqual(['session']);
+  expect(board.left).toBe(80);
+  expect(board.issue).toBe(mode === '未展示拒绝' ? '上游拒绝' : undefined);
+  expect(board.severity).toBe(mode === '不可用' ? 'normal' : mode === '未展示预警' ? 'warning' : 'critical');
+});
+
+it.each([null, 100])('过期窗口 %s 不影响余量和阻断', async usedPercent => {
+  const now = Date.now();
+  const mock = createAccountSnapshotMock(new URLSearchParams('quota=ok'), now);
+  const snapshot: AccountSnapshot = await (await mock.fetch('/api/accounts/snapshot')).json();
+  const row = snapshot.rows.find(r => r.unifiedQuota.family === 'claude')!;
+  const base = { sampledAt: now, severity: 'normal' as const, unavailableReason: null };
+  row.unifiedQuota.windows = [
+    { ...base, kind: 'session', key: 'session', label: '5h', resetsAt: now, usedPercent, rejected: usedPercent !== null },
+    { ...base, kind: 'weekly', key: 'weekly', label: '7d', resetsAt: null, usedPercent: 20, rejected: false },
+  ];
+  const board = buildBoard({ ...snapshotDisplay([row]), now, claude: [{ id: row.id, loggedIn: true } as AccountEntry],
+    agy: null, codex: null, codebuddy: null, dsh: null })[0].rows[0];
+  expect(board.left).toBe(80);
+  expect(board.issue).toBeUndefined();
+  expect(tightestWindow(displayWindows(row.unifiedQuota), now)?.key).toBe('weekly');
+});
+
+it('未知窗口保留在详情与看板，混合已知值也不排序、推荐或触发低余量警告；真实零仍可推荐', async () => {
+  const now = Date.now();
+  const mock = createAccountSnapshotMock(new URLSearchParams('quota=ok'), now);
+  const snapshot: AccountSnapshot = await (await mock.fetch('/api/accounts/snapshot')).json();
+  const row = snapshot.rows.find(r => r.unifiedQuota.family === 'claude')!;
+  const q = row.unifiedQuota;
+  const unknown = { kind: 'session' as const, key: 'session', label: '5h', resetsAt: null, sampledAt: now,
+    severity: 'normal' as const, unavailableReason: null, usedPercent: null, rejected: false };
+  q.windows = [unknown];
+  const state = { status: 'ok' as const, info: meterInfo(q) };
+  const detail = renderText(<CardQuota.Provider value={q}><AccountQuota state={state} /></CardQuota.Provider>);
+  expect(detail).toContain('未知');
+  expect(detail).not.toContain('%');
+  expect(state.info.limits).toEqual([]);
+  q.windows.push({ ...unknown, key: 'weekly', kind: 'weekly', label: '本周', usedPercent: 99 });
+  const quota = displayWindows(q);
+  expect(tightestWindow(quota, now)).toBeNull();
+  expect(accountAvail({ quota }, now).state).toBe('unknown');
+  expect(remainPct(quota, now)).toBeNull();
+  expect(recommendAccount([{ id: 'a', quota }], null, now)).toBeNull();
+  const groups = buildBoard({ ...snapshotDisplay([row]), now, claude: [{ id: row.id, loggedIn: true } as AccountEntry],
+    agy: null, codex: null, codebuddy: null, dsh: null });
+  expect(groups[0].rows[0].left).toBeNull();
+  expect(renderText(<QuotaBoard groups={groups} loading={false} updatedAt={now} now={now} card={() => ({})} onRefresh={() => {}} empty={null} footer={null} />)).toContain('未知');
+  q.windows = [{ ...unknown, usedPercent: 0 }, { ...unknown, key: 'old', resetsAt: now }];
+  const zero = displayWindows(q);
+  expect(remainPct(zero, now)).toBe(100);
+  expect(recommendAccount([{ id: 'a', quota: zero }], null, now)).toBe('a');
+});
+
+it.each([
+  ['已用尽＋未知', 100, false, null, false, 'out', '已用尽', 'session'],
+  ['拒绝＋未知', 42, true, null, false, 'out', '上游拒绝', 'session'],
+  ['未知且拒绝', null, true, 20, false, 'out', '上游拒绝', 'session'],
+  ['仅未知且拒绝', null, true, undefined, false, 'out', '上游拒绝', 'session'],
+  ['用尽＋未知且拒绝', 100, false, null, true, 'out', '上游拒绝', 'weekly'],
+  ['正常＋未知', 20, false, null, false, 'unknown', '无额度信息', undefined],
+  ['全部已知', 20, false, 40, false, 'ok', '可用', 'weekly'],
+] as const)('%s：换号、紧凑条和看板共用阻断结论，缺值不推算余量', (name, first, denied, second, otherDenied, state, reason, tight) => {
+  const now = 1000;
+  const reset = now + 3600000;
+  const q: UnifiedQuotaSnapshot = { family: 'claude', sampledAt: now, unavailableReason: null, windows: [
+    { key: 'session', kind: 'session', label: '5h', usedPercent: first, rejected: denied, resetsAt: reset, sampledAt: now, severity: 'normal', unavailableReason: null },
+  ] };
+  if (second !== undefined) q.windows.push({ key: 'weekly', kind: 'weekly', label: '本周', usedPercent: second,
+    rejected: otherDenied, resetsAt: null, sampledAt: now, severity: 'normal', unavailableReason: null });
+  const quota = displayWindows(q);
+  const avail = accountAvail({ quota }, now);
+  const until = state === 'out' && !otherDenied ? reset : null;
+  expect(avail).toMatchObject({ state, until, remain: state === 'ok' ? 60 : null });
+  expect(availText(avail, undefined, now)).toContain(reason);
+  expect(availText(avail, undefined, now).includes('恢复')).toBe(until !== null);
+  expect(renderText(<AccountAvailRow compact label={name} avail={avail} now={now} />)).toContain(reason);
+  expect(tightestWindow(quota, now)?.key).toBe(tight);
+  expect(tightestWindow([...quota].reverse(), now)?.key).toBe(tight);
+  expect(remainPct(quota, now)).toBe(state === 'ok' ? 60 : null);
+  expect(recommendAccount([{ id: 'a', quota }], null, now)).toBe(state === 'ok' ? 'a' : null);
+  const row: AccountRow = { id: 'a', family: 'claude', name: null, label: '', plan: null, active: true, disabled: false,
+    isDefault: true, maxRuns: 1, delegateDefault: false, displayGroupId: null, showInQuota: true,
+    login: { status: 'loggedIn', checkedAt: now, expiresAt: null, lastLoginAt: null }, place: 'host', unifiedQuota: q,
+    quota: { status: 'ok', checkedAt: now, fetchedAt: now, value: { kind: 'claude', info: { at: now, limits: [] } } } };
+  const board = buildBoard({ ...snapshotDisplay([row]), now, claude: [{ id: 'a', loggedIn: true } as AccountEntry],
+    agy: null, codex: null, codebuddy: null, dsh: null })[0].rows[0];
+  expect(board.left).toBe(state === 'ok' ? 60 : null);
+  if (state === 'out') {
+    expect(board).toMatchObject({ issue: reason, severity: 'critical' });
+    if (!otherDenied) expect(accountAvail({ quota }, reset).state).not.toBe('out');
+  }
+});
 
 it('显示对照：订阅显示剩余，月额度显示已用和上限', () => {
   const info = { at: 1, limits: [{ kind: 'session' as const, percent: 42, severity: 'critical' as const, resetsAt: null }] };
@@ -210,7 +338,7 @@ describe('剩余口径', () => {
   });
   it('折叠时优先 42% rejected；allowed_warning 不按剩余重算', () => {
     const rejected = { ...w('a', 42, null), rejected: true };
-    expect(windowTone(tightestWindow([w('b', 95, null), rejected])!)).toBe('danger');
+    expect(windowTone(tightestWindow([w('b', 95, null), rejected], 0)!)).toBe('danger');
     expect(windowTone({ ...w('a', 42, null), severity: 'warning' })).toBe('warn');
   });
   it('kiroWindows 使用统一 75/90 阈值而非旧 80/100', () => {
@@ -221,8 +349,8 @@ describe('剩余口径', () => {
     expect(kiroWindows({ subscription: 'Pro', used: 100, limit: 100, resetsAt: null })[0]?.severity).toBe('critical');
   });
   it('tightestWindow 取剩余最少的窗口，剩余相同取先重置的', () => {
-    expect(tightestWindow([])).toBeNull();
-    expect(tightestWindow([w('5h', 6, 100), w('7d', 82, 900)])?.key).toBe('7d');
-    expect(tightestWindow([w('a', 50, 900), w('b', 50, 100)])?.key).toBe('b');
+    expect(tightestWindow([], 0)).toBeNull();
+    expect(tightestWindow([w('5h', 6, 100), w('7d', 82, 900)], 0)?.key).toBe('7d');
+    expect(tightestWindow([w('a', 50, 900), w('b', 50, 100)], 0)?.key).toBe('b');
   });
 });

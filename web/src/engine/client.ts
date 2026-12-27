@@ -49,8 +49,6 @@ export const engineApi = {
     request<Result['accounts']>(routes.accounts(type), q, signal),
   models: (type: EngineType, q: EngineAccountQuery = {}, signal?: AbortSignal) =>
     request<Result['models']>(routes.models(type), q, signal),
-  quota: (type: EngineType, q: EngineAccountQuery = {}, signal?: AbortSignal) =>
-    request<Result['quota']>(routes.quota(type), q, signal),
   tools: (type: EngineType, q: EngineScopeQuery = {}, signal?: AbortSignal) =>
     request<Result['tools']>(routes.tools(type), q, signal),
   skills: (type: EngineType, q: EngineScopeQuery = {}, signal?: AbortSignal) =>

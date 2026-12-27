@@ -24,7 +24,7 @@ export interface AccountCollectorDeps {
 export type QuotaRunner = (id: string, generation: number, manual: boolean,
   run: (signal: AbortSignal) => Promise<boolean>, caller?: AbortSignal) => Promise<boolean>;
 
-export type ClaudeQuotaRunner = (id: string, generation: number, signal?: AbortSignal) => Promise<boolean>;
+export type ClaudeQuotaRunner = (id: string, generation: number, signal?: AbortSignal, started?: () => void) => Promise<boolean>;
 
 interface Work {
   controller: AbortController;

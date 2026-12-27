@@ -14,7 +14,7 @@ import { formatTokens } from '../context/formatTokens';
 import { formatUsd } from '../context/cost';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, Select, type DialogHandle } from '../kit';
-import { accountAvail, liveWindows, recommendAccount, type AvailQuota } from './accountAvail';
+import { accountAvail, availabilityDecision, recommendAccount, type AvailQuota } from './accountAvail';
 import { AccountAvailRow } from './AccountAvailRow';
 import './SwitchAccountDialog.css';
 
@@ -95,7 +95,10 @@ export function useLiveQuota(onRefresh?: () => void): number {
 
 /** 额度剩余（%）：取用量最高的那个窗口（忽略已过重置时间的窗口）；没有数据返回 null */
 export function remainPct(info: AvailQuota | null | undefined, now = Date.now()): number | null {
-  const window = lowestWindow(info, now);
+  return roundedRemain(lowestWindow(info, now));
+}
+
+function roundedRemain(window: ReturnType<typeof lowestWindow>) {
   return window ? Math.max(0, Math.min(100, Math.round(100 - window.percent))) : null;
 }
 
@@ -128,10 +131,9 @@ export function lowText(label: string, win: (Pick<QuotaWindow, 'label' | 'resets
 }
 
 /** 额度窗口里用量最高的那个（低额度提示里点名的窗口）；没有窗口返回 null */
-export function lowestWindow(quota: AvailQuota | null | undefined, now = Date.now()): QuotaWindow | null {
+export function lowestWindow(quota: AvailQuota | null | undefined, now = Date.now()) {
   if (!quota) return null;
-  const ws = liveWindows(quota, now);
-  return ws.reduce<QuotaWindow | null>((a, w) => (!a || w.percent > a.percent ? w : a), null);
+  return availabilityDecision(quota, now).lowest;
 }
 
 export function SwitchAccountDialog({
@@ -170,9 +172,9 @@ export function SwitchAccountDialog({
   const [error, setError] = useState<string | null>(null);
 
   const target = useMemo(() => targets.find((t) => t.id === pick) ?? null, [targets, pick]);
-  const targetRemain = remainPct(target?.quota, now);
-  const low = targetRemain !== null && targetRemain < LOW_PCT;
   const lowWindow = useMemo(() => lowestWindow(target?.quota, now), [target, now]);
+  const targetRemain = roundedRemain(lowWindow);
+  const low = targetRemain !== null && targetRemain < LOW_PCT;
   const recommended = useMemo(() => recommendAccount(targets, from?.id, now), [targets, from, now]);
 
   // 模型 / 思考程度：按选中账号取可选模型；默认值见 defaultModelConfig
