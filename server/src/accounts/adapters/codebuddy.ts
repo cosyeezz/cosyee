@@ -83,7 +83,7 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
         supportsTest: true,
         supportsModels: true,
         actions: [
-          { name: 'create-main', label: '绑定到主账号' },
+          { name: 'create-main', label: '绑定到主账号', places: ['host'] },
         ],
       };
     },

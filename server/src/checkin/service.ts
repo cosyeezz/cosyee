@@ -391,8 +391,21 @@ export class CheckinService {
     }
   }
 
-  private networkReady(id: string): boolean {
-    return this.deps.hostBlocked?.(id) === undefined;
+  private offVm(acc: CheckinAccountSource): boolean {
+    return acc.place === 'vm' && (!this.deps.vmRunning?.() || !this.deps.vmFetch);
+  }
+
+  private blocked(acc: CheckinAccountSource) {
+    if (acc.place !== 'vm') return this.deps.hostBlocked?.(acc.id);
+    return this.offVm(acc) ? '虚拟机未运行或签到服务不可用' : undefined;
+  }
+
+  private fetchFor(acc: CheckinAccountSource): typeof fetch {
+    if (acc.place !== 'vm') return this.fetchFn;
+    return async (url, init) => {
+      if (typeof url !== 'string' || this.offVm(acc)) throw new Error('虚拟机签到不可用');
+      return this.deps.vmFetch!(acc.id, url, init);
+    };
   }
 
   private findSource(id: string): CheckinAccountSource | undefined {
@@ -505,14 +518,15 @@ export class CheckinService {
 
   /** 在账号锁内查询剩余积分并写入缓存；任何失败都只吞掉，不影响账号状态 */
   private async refreshBalance(
-    id: string,
+    acc: CheckinAccountSource,
     cred: CheckinCredentialOk,
     expected: number | undefined | null,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    if (this.disposed || expected === null || this.balanceGeneration(id) !== expected) return false;
+    const { id } = acc;
+    if (this.disposed || this.offVm(acc) || expected === null || this.balanceGeneration(id) !== expected) return false;
     try {
-      const reqOpts = { fetch: this.fetchFn, timeoutMs: this.requestTimeoutMs, signal };
+      const reqOpts = { fetch: this.fetchFor(acc), timeoutMs: this.requestTimeoutMs, signal };
       const [r, pk] = await Promise.all([
         fetchWorkbuddyBalance(cred, reqOpts),
         // 包列表失败不影响余额：两个接口各自失败时保留对应旧数据
@@ -550,6 +564,7 @@ export class CheckinService {
       rec.balanceDays = Object.fromEntries(keep.map((k) => [k, days[k]]));
       return true;
     } catch (e) {
+      if (this.offVm(acc)) return false;
       const why = e instanceof CheckinApiError ? e.message : '未知错误';
       console.warn(`[checkin] 查询额度失败（${id}）：${why}`);
       return false;
@@ -591,9 +606,9 @@ export class CheckinService {
    * 失败只吞掉，不改签到状态、不触发签到。有更新时返回 true。
    */
   async refreshBalanceThrottled(id: string): Promise<boolean> {
-    if (this.disposed || !this.networkReady(id)) return false;
+    if (this.disposed) return false;
     const acc = this.findSource(id);
-    if (!acc) return false;
+    if (!acc || this.blocked(acc)) return false;
     const expected = this.balanceGeneration(id);
     if (expected === null) return false;
     const ts = this.now();
@@ -608,10 +623,10 @@ export class CheckinService {
     return this.withAccountLock(id, async () => {
       try {
         // 排队期间签到可能已刷新同代余额。
-        if (this.disposed || fresh(this.now())) return false;
+        if (this.disposed || fresh(this.now()) || this.offVm(acc) || this.balanceGeneration(id) !== expected) return false;
         const cred = readCheckinCredential(acc.dir, this.now());
         if (cred.kind !== 'ok') return false;
-        if (!(await this.refreshBalance(id, cred, expected))) return false;
+        if (!(await this.refreshBalance(acc, cred, expected))) return false;
         if (this.disposed || this.balanceGeneration(id) !== expected) return false;
         this.save();
         return true;
@@ -749,6 +764,7 @@ export class CheckinService {
       for (const acc of list) {
         if (this.disposed) break;
         const ts = this.now();
+        if (this.offVm(acc)) continue;
         const preCred = readCheckinCredential(acc.dir, ts);
         if (preCred.kind === 'unavailable') {
           this.markUnavailable(acc.id, ts);
@@ -810,9 +826,9 @@ export class CheckinService {
   private refreshAccountLocked(id: string): Promise<boolean> {
     const expected = this.balanceGeneration(id);
     return this.withAccountLock(id, async () => {
-      if (this.disposed || !this.networkReady(id)) return false;
+      if (this.disposed) return false;
       const acc = this.findSource(id);
-      if (!acc) return false;
+      if (!acc || this.blocked(acc)) return false;
       const ts = this.now();
       if (this.isStatusThrottled(id, ts)) return false;
 
@@ -828,13 +844,14 @@ export class CheckinService {
 
       try {
         const status = await fetchWorkbuddyStatus(cred, {
-          fetch: this.fetchFn,
+          fetch: this.fetchFor(acc),
           timeoutMs: this.requestTimeoutMs,
           signal: this.sleepAbort?.signal,
         });
         this.applyStatusToCache(id, status, this.now(), { preserveTodayFailed: true });
-        await this.refreshBalance(id, cred, expected, this.sleepAbort?.signal);
+        await this.refreshBalance(acc, cred, expected, this.sleepAbort?.signal);
       } catch (e) {
+        if (this.offVm(acc)) return false;
         const errTs = this.now();
         this.lastStatusAt.set(id, errTs);
         this.lastStatusDate.set(id, beijingDateKey(errTs));
@@ -854,8 +871,9 @@ export class CheckinService {
    * 已签返回 409「今日已签到」；失败返回 502 带中文原因。
    */
   async claim(id: string): Promise<CheckinAccountEntry> {
-    if (!this.findSource(id)) throw new HttpError(404, '账号不存在');
-    const blocked = this.deps.hostBlocked?.(id);
+    const source = this.findSource(id);
+    if (!source) throw new HttpError(404, '账号不存在');
+    const blocked = this.blocked(source);
     if (blocked) throw new HttpError(409, blocked);
     const expected = this.balanceGeneration(id);
 
@@ -864,6 +882,7 @@ export class CheckinService {
       if (!acc) throw new HttpError(404, '账号不存在');
       const ts = this.now();
 
+      if (this.offVm(acc)) throw new HttpError(409, '虚拟机签到不可用');
       // 当天已签直接返回 409，绝不再发请求
       if (this.isCheckedToday(id, ts)) {
         throw new HttpError(409, '今日已签到');
@@ -889,10 +908,11 @@ export class CheckinService {
         let status: WorkbuddyStatusData;
         try {
           status = await fetchWorkbuddyStatus(cred, {
-            fetch: this.fetchFn,
+            fetch: this.fetchFor(acc),
             timeoutMs: this.requestTimeoutMs,
           });
         } catch (e) {
+          if (this.offVm(acc)) throw new HttpError(409, '虚拟机签到不可用');
           const errTs = this.now();
           if (e instanceof CheckinApiError && e.kind === 'expired') {
             this.markExpired(id, errTs);
@@ -925,10 +945,11 @@ export class CheckinService {
         let result: WorkbuddyClaimResult;
         try {
           result = await fetchWorkbuddyClaim(cred, {
-            fetch: this.fetchFn,
+            fetch: this.fetchFor(acc),
             timeoutMs: this.requestTimeoutMs,
           });
         } catch (e) {
+          if (this.offVm(acc)) throw new HttpError(409, '虚拟机签到不可用');
           const errTs = this.now();
           if (e instanceof CheckinApiError && e.kind === 'expired') {
             this.markExpired(id, errTs);
@@ -948,7 +969,7 @@ export class CheckinService {
 
         const doneTs = this.now();
         this.applyClaimToCache(id, status, result, doneTs);
-        await this.refreshBalance(id, cred, expected);
+        await this.refreshBalance(acc, cred, expected);
         this.save();
         this.reconcileSchedule();
         this.signingIds.delete(id);
@@ -1002,13 +1023,18 @@ export class CheckinService {
       schedule: { kind: 'nextAt', nextAt: () => this.nextAutoAt },
       run: () => this.onTimerFire(),
     });
+    this.offVmChange = this.deps.onVmChange?.(() => this.reconcileSchedule());
     this.planSchedule('start');
   }
+
+  private offVmChange?: () => void;
 
   /** 停止自动调度器（取消定时器与进行中的等待） */
   stop(): void {
     this.disposed = true;
     this.started = false;
+    this.offVmChange?.();
+    this.offVmChange = undefined;
     this.scheduledRun = null;
     this.queue = [];
     scheduler.unregister(this.scheduleId);
@@ -1025,7 +1051,7 @@ export class CheckinService {
 
   /** 账号是否满足今天自动签到的条件 */
   private isEligibleForAuto(acc: CheckinAccountSource, ts: number): boolean {
-    if (!this.networkReady(acc.id)) return false;
+    if (this.blocked(acc)) return false;
     const today = beijingDateKey(ts);
     const rec = this.data.accounts[acc.id];
     const auto = rec?.auto ?? true;
@@ -1193,12 +1219,12 @@ export class CheckinService {
         let status: WorkbuddyStatusData;
         try {
           status = await fetchWorkbuddyStatus(cred, {
-            fetch: this.fetchFn,
+            fetch: this.fetchFor(acc),
             timeoutMs: this.requestTimeoutMs,
             signal: this.sleepAbort?.signal,
           });
         } catch (e) {
-          if (this.disposed) return true;
+          if (this.disposed || this.offVm(acc)) return true;
           const errTs = this.now();
           if (e instanceof CheckinApiError && e.kind === 'expired') {
             this.markExpired(id, errTs);
@@ -1213,7 +1239,7 @@ export class CheckinService {
         this.applyStatusToCache(id, status, this.now());
 
         if (status.today_checked_in) {
-          await this.refreshBalance(id, cred, expected, this.sleepAbort?.signal);
+          await this.refreshBalance(acc, cred, expected, this.sleepAbort?.signal);
           this.save();
           return true;
         }
@@ -1229,19 +1255,19 @@ export class CheckinService {
         } catch {
           return true;
         }
-        if (this.disposed || !this.started) return true;
+        if (this.disposed || !this.started || this.offVm(acc) || (acc.place === 'vm' && this.balanceGeneration(id) !== expected)) return true;
 
         // 3) 执行签到（绝不自动重试）
         this.data.lastAutoAt = this.now();
         let result: WorkbuddyClaimResult;
         try {
           result = await fetchWorkbuddyClaim(cred, {
-            fetch: this.fetchFn,
+            fetch: this.fetchFor(acc),
             timeoutMs: this.requestTimeoutMs,
             signal: this.sleepAbort?.signal,
           });
         } catch (e) {
-          if (this.disposed) return true;
+          if (this.disposed || this.offVm(acc)) return true;
           const errTs = this.now();
           if (e instanceof CheckinApiError && e.kind === 'expired') {
             this.markExpired(id, errTs);
@@ -1257,7 +1283,7 @@ export class CheckinService {
         }
 
         this.applyClaimToCache(id, status, result, this.now());
-        await this.refreshBalance(id, cred, expected, this.sleepAbort?.signal);
+        await this.refreshBalance(acc, cred, expected, this.sleepAbort?.signal);
         this.save();
         return true;
       } finally {
