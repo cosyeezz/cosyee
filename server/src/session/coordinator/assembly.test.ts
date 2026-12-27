@@ -10,13 +10,33 @@ afterEach(async () => {
   await f.dispose();
 });
 
-async function working(text = 'HOLD') {
-  f = crashFixture();
+async function working(text = 'HOLD', controls?: 'normal') {
+  f = crashFixture('claude', controls);
   const h = f.boot();
   h.send(text, undefined, true);
   await until(() => f.received().length && h.manager['runners'].get(SID)?.turnId);
   return { h, c: h.manager.coordinator, r: h.manager['runners'].get(SID)!, box: h.dual.local.mailbox };
 }
+
+it('协调器配置冷会话不启动、不移除停止记录', async () => {
+  f = crashFixture();
+  const h = f.boot();
+  const stop = { kind: 'rate_limit' as const, reason: '额度不足', cwd: h.cwd, attempts: 0, state: 'waiting' as const, at: Date.now() };
+  h.stops.set(SID, stop);
+  const configure = (model: string) => h.manager.coordinator.run({ type: 'configure', sessionId: SID, config: { model } }, { by: 'user' });
+  expect(await configure('opus')).toMatchObject({ status: 'done', configured: { fields: { model: { effective: 'next-start' } } } });
+  expect(h.manager['runners'].has(SID)).toBe(false);
+  expect(h.stop).toMatchObject(stop);
+  expect(f.received()).toEqual([]);
+});
+
+it('协调器运行时配置不另开轮', async () => {
+  const { h, c } = await working('HOLD', 'normal');
+  const result = await c.run({ type: 'configure', sessionId: SID, config: { model: 'opus' } }, { by: 'user' });
+  expect(result).toMatchObject({ status: 'done', configured: { fields: { model: { ok: true, actual: 'opus' } } } });
+  expect(h.sessionStore.configOf(SID)?.model).toBe('opus');
+  expect(f.received()).toEqual(['HOLD']);
+});
 
 it('错轮回调不能结算；取消全局不放开换号，最后一次取消只投递一次', async () => {
   const { h, c, r, box } = await working();

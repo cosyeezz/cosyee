@@ -1,4 +1,4 @@
-import { mainModelPolicy, isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
+import { defaultMainEffort, mainModelPolicy, isMainEffort, isSafeEffortValue, type Effort, type ModelEffortMeta, type SessionConfig } from '@cosyee/shared';
 import { validateConfig } from '../claude/runnerTypes.js';
 import type { EngineId } from './types.js';
 
@@ -14,10 +14,6 @@ export interface EngineConfigModel extends ModelEffortMeta {
 }
 
 export type EngineConfigModels = readonly (string | EngineConfigModel)[];
-
-function modelId(m: string | EngineConfigModel): string {
-  return typeof m === 'string' ? m : m.id;
-}
 
 /** 在模型表中查找模型元数据；string 条目只表示有序 id（无档位信息） */
 export function findEngineConfigModel(models: EngineConfigModels | undefined, id: string): EngineConfigModel | undefined {
@@ -86,25 +82,24 @@ export function pickPiEffort(meta: EngineConfigModel | undefined, want?: string)
 
 export const effortAllowedForEngine = isMainEffort;
 
+export function validateModelChange(engine: EngineId, model: string, models?: EngineConfigModels) {
+  if (mainModelPolicy(engine).mode === 'account') return validateConfig({ model, effort: defaultMainEffort(engine) });
+  if (typeof model !== 'string' || !model.trim() || (models?.length && !findEngineConfigModel(models, model))) throw new Error('model 不合法');
+}
+
+export function validateEffortChange(engine: EngineId, model: string, effort: string, models?: EngineConfigModels) {
+  if (!isMainEffort(engine, effort)) throw new Error('effort 不合法');
+  const meta = findEngineConfigModel(models, model);
+  const { mode } = mainModelPolicy(engine);
+  if (mode === 'dynamic' && !isPiModelEffortAllowed(meta, effort)) throw new Error('effort 不合法');
+  if (mode === 'declared' && effort !== 'default' && meta?.efforts && !meta.efforts.includes(effort)) throw new Error('effort 不合法');
+}
+
 /** 按引擎校验会话配置：claude 沿用 validateConfig；Codex 固定真实档位 + default；Pi 动态档位并做语法安全限制；Agy 固定四档；CodeBuddy、DSH 按模型返回的档位；Kiro 没有档位 */
 export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?: EngineConfigModels): void {
   const { mode } = mainModelPolicy(engine);
   if (mode === 'account') return validateConfig(c);
-  if (!c || typeof c.model !== 'string' || !c.model.trim()) throw new Error('model 不合法');
-  if (mode === 'dynamic') {
-    if (!isSafeEffortValue(c.effort)) throw new Error('effort 不合法');
-    if (models?.length) {
-      const meta = findEngineConfigModel(models, c.model);
-      if (!meta) throw new Error('model 不合法');
-      if (!isPiModelEffortAllowed(meta, c.effort)) throw new Error('effort 不合法');
-    }
-  } else {
-    if (models?.length && !models.some((m) => modelId(m) === c.model)) throw new Error('model 不合法');
-    if (!effortAllowedForEngine(engine, c.effort)) throw new Error('effort 不合法');
-    if (mode === 'declared' && c.effort !== 'default') {
-      const efforts = findEngineConfigModel(models, c.model)?.efforts;
-      if (efforts && !efforts.includes(c.effort)) throw new Error('effort 不合法');
-    }
-  }
+  validateModelChange(engine, c?.model, models);
+  validateEffortChange(engine, c.model, c.effort, models);
   if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
 }

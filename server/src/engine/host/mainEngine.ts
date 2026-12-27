@@ -1,3 +1,4 @@
+import type { ConfigPorts } from '../../session/coordinator/configure.js';
 import { classifyEngineStop } from '../../session/coordinator/retryPolicy.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -69,6 +70,7 @@ export interface V2MainOptions {
 export interface V2MainEngine extends MainEngine {
   readonly turnId?: string;
   readonly configPending?: boolean;
+  configureLive(patch: Parameters<ConfigPorts['live']>[1]): ReturnType<ConfigPorts['live']>;
   promptPermissionMode?: string;
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
@@ -1185,6 +1187,38 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     canReset,
     markInputsChanged: checkInputs,
     get configPending() { return pendingConfig !== undefined; },
+    configureLive({ permissionMode, ...patch }) {
+      settingsOrder = configOrder.next();
+      const seq = ++desiredSeq;
+      if (!session || closing) {
+        config = { ...config, ...patch, effort: patch.effort === null ? 'default' : patch.effort ?? config.effort,
+          permissionMode: permissionMode ?? config.permissionMode };
+        return;
+      }
+      pendingConfig = seq;
+      return run('配置', async s => {
+        const result: Awaited<ReturnType<ConfigPorts['live']>> = Object.keys(patch).length
+          ? await s.configure(patch) : { revision: 0, fields: {} };
+        const fields = result.fields;
+        if (permissionMode !== undefined) {
+          try {
+            await s.invoke('plan', 'set', { on: permissionMode === 'plan' });
+            fields.permissionMode = { effective: 'now', actual: permissionMode };
+          } catch (e) {
+            fields.permissionMode = { effective: 'now', error: e instanceof EngineFault ? e.error :
+              { code: 'CONFLICT', retryable: false, message: '权限模式设置失败' } };
+          }
+        }
+        const next = { ...config };
+        if (fields.model && !fields.model.error) next.model = fields.model.actual ??= (await s.info()).model;
+        if (fields.effort && !fields.effort.error) next.effort = fields.effort.actual ?? 'default';
+        if (fields.ultracode && !fields.ultracode.error) next.ultracode = patch.ultracode;
+        if (fields.permissionMode && !fields.permissionMode.error) next.permissionMode = permissionMode;
+        applied = next;
+        if (desiredSeq === seq) config = next;
+        return result;
+      }, true).finally(() => { if (pendingConfig === seq) pendingConfig = undefined; });
+    },
     setConfig(next) {
       settingsOrder = configOrder.next();
       config = { ...next };
@@ -1192,9 +1226,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       const done = () => { if (pendingConfig === seq) pendingConfig = undefined; };
       void run('配置', s => apply(s, next, seq)).then(done, done);
     },
-    liveApply: (deny, profileId) => run('工具配置', async s => {
+    liveApply: (deny, profileId, receipt) => run('工具配置', async s => {
       const result = await configure(s, { resources: { tools: { disable: deny } } });
       if (!result.fields.tools?.enforced && result.fields.tools?.effective !== 'now') throw fault('CONFLICT', '工具权限尚未生效');
+      if (result.fields.tools) receipt?.(result.fields.tools);
       main.profileId = profileId;
       liveDisabled = deny.filter(name => !startInputs?.deny.includes(canonicalCosyeeToolName(name)));
       checkInputs();

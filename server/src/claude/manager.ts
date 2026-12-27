@@ -1,6 +1,7 @@
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import { EngineFault } from '../engine/contract.js';
 import type { MainBinding } from '../engine/host/localTypes.js';
+import { hasAccountCatalog } from '@cosyee/shared';
 import { createCoordinator } from '../session/coordinator/index.js';
 import { ACCOUNT_UNAVAILABLE, SwitchAccount, type SwitchPorts, type AccountSwitchEvent, type SwitchAccountResult } from '../session/coordinator/switchAccount.js';
 export type { AccountSwitchEvent, SwitchAccountResult } from '../session/coordinator/switchAccount.js';
@@ -1031,6 +1032,28 @@ export class Manager {
     this.dual = opts.dual;
     this.coordinator = createCoordinator({
       switches: this.switches, handoffs: this.handoffs,
+      config: {
+        read: id => this.sessionConfigOf(id),
+        engine: id => this.engineIdOf(id),
+        models: (id, engine) => {
+          if (hasAccountCatalog(engine)) return;
+          const account = this.knownBinding(id)?.accountId;
+          return account ? this.modelLists.get(engine + ':' + account) : undefined;
+        },
+        live: (id, patch) => this.runners.get(id)?.configureLive(patch),
+        save: (id, config) => {
+          this.switches.notePicked(id, config);
+          this.sessionStore.setConfig(id, config);
+          const runner = this.runners.get(id);
+          if (runner && hasAccountCatalog(runner.engine)) this.dual.refreshToolPermissions(runner);
+          this.broadcast({ t: 'session.config', sessionId: id, config, account: runner?.accountId ?? undefined });
+        },
+        tools: async (id, tools) => {
+          let field: import('@cosyee/shared').ConfigFieldResult = { effective: 'next-start', enforced: false };
+          await this.applyToolProfile({ tools }, 'session', id, undefined, result => { field = result; });
+          return field;
+        },
+      },
       plan: (...params) => this.executePlanHandoff(...params),
       manual: async (id, focus, context) => {
         const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
@@ -5384,6 +5407,7 @@ export class Manager {
     apply: ToolProfileApply,
     sessionId?: string,
     cwd?: string,
+    receipt?: (field: import('@cosyee/shared').ConfigFieldResult) => void,
   ): Promise<{ state: SubagentState; disabledTools: string[]; disabledAgents: string[] }> {
     if (apply !== 'new' && apply !== 'live' && apply !== 'session') {
       throw new HttpError(400, 'apply 只能是 new、live 或 session');
@@ -5440,7 +5464,7 @@ export class Manager {
           // 配置快照已提交。在等待驱动确认前通知原调用，恢复开关不能让旧结果重新获准。
           this.capabilities?.get(r.sessionId)?.refresh();
           if (r.engine === 'claude') this.dual.refreshToolPermissions(r);
-          await r.liveApply(nextDeny, newId);
+          await r.liveApply(nextDeny, newId, receipt);
         }));
       }
 

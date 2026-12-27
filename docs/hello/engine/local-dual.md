@@ -30,7 +30,7 @@ paths:
 
 ## 概要
 
-`SessionCoordinator.run` 分发 `compact`、`handoff`、`switch-account`。HTTP 换号仍先同步校验，同账号或明确等待时返回结果，其余返回 202；额度借号、切回和整理内部换号传入各自的执行上下文，同目标等待复用同一个 Promise。
+`SessionCoordinator.run` 分发 `compact`、`handoff`、`switch-account`、`configure`。`session/coordinator/configure.ts` 按会话串行提交改动项，按字段实际值和生效时机返回回执。冷会话只保存配置，不为设置启动引擎；活会话通过 `mainEngine.configureLive` 加入原命令队列。HTTP 换号仍先同步校验，同账号或明确等待时返回结果，其余返回 202；额度借号、切回和整理内部换号传入各自的执行上下文，同目标等待复用同一个 Promise。
 - `session/coordinator/drain.ts` 的 `occupants` 给状态和准入提供占用事实，`occupancy.ts` 按拒绝、并入、等待、允许取最严。换号由 `session/coordinator/switchAccount.ts` 从 validating 起暂扣发送，同目标共享一次结果，换号终态只发布一次。同账号成功只写绑定和配置，通知目录并解扣，不发换号事件。原生会话成功时有请求模型按请求应用，否则沿用换号前模型与用户新选强度；`notePicked` 只为失败回滚保留选择，原账号不支持时退回原值并提示。WS `config` 只在借号压缩和永久删除时拒绝，其余占用均立即写配置、下发当前进程，更换进程也不延期重放；回退、分支和恢复回退仍按独占规则准入。独占与更换进程复用信箱暂扣，永久删除拒绝受理。轮内原生压缩只有进度，不算宿主压缩流程；仍挡重复压缩、让交接等待，但换号照常等整轮排空。
 
 - `engine/host/claudeAccounts.ts` 提供 Claude 账号目录、隔离判断与 API 环境写入。主运行时使用账号服务合并后的配置，返回空时不回读文件。`engine/host/codexFamily.ts` 为 Agy 和 Codex 注入隔离判断与迁移根目录。

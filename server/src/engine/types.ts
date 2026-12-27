@@ -151,7 +151,7 @@ export interface MainEngine {
   readonly toolExposure?: import('./kit/catalog.js').EngineExposure;
   readonly runningTools?: string[];
   readonly toolState?: import('@cosyee/shared').EngineToolSnapshot;
-  liveApply(baseDeny: string[], profileId: string): Promise<void>;
+  liveApply(baseDeny: string[], profileId: string, receipt?: (field: import('@cosyee/shared').ConfigFieldResult) => void): Promise<void>;
 
   // 观察
   snapshot(): { status: RunStatus; events: unknown[] };

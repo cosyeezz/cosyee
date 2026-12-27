@@ -2,6 +2,7 @@ import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, Queu
 import type { CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
 import type { Handoff, HandoffOptions } from './handoff.js';
 import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
+import { Configuration, type ConfigPorts } from './configure.js';
 import { Drains, type DrainPorts } from './drain.js';
 import { sessionPhase, type PhaseFacts } from './phase.js';
 import { Retry, type RetryPorts } from './retry.js';
@@ -18,6 +19,7 @@ interface ManualContext {
 }
 
 interface Ports extends DrainPorts {
+  config: ConfigPorts;
   switches: Pick<SwitchAccount, 'start'>;
   handoffs: Pick<Handoff, 'handoffSession'>;
   plan(id: string, promptId: string, options: { account?: string }): Promise<{ sessionId: string; cwd: string }>;
@@ -30,9 +32,14 @@ interface Ports extends DrainPorts {
 
 class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'state' | 'dispose'> {
   readonly recovery: Startup;
+  private readonly configuration: Configuration;
   readonly retry: Retry;
   constructor(private readonly source: Ports) {
     super(source, id => this.recovery.deferCompaction(id));
+    this.configuration = new Configuration(source.config, id => {
+      const decision = this.admit(id, 'configure');
+      return this.closed ? '会话已关闭' : decision.action === 'reject' ? decision.error : undefined;
+    });
     this.recovery = new Startup(source.recovery, this, source);
     this.retry = new Retry(source.recovery, source.retry, this, source, this.recovery);
   }
@@ -49,6 +56,7 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
     if (cmd.type === 'handoff' && 'promptId' in cmd) return this.source.plan(id, cmd.promptId, { account: cmd.account });
     let task: Promise<SwitchAccountResult | CompactResult | void>;
     switch (cmd.type) {
+      case 'configure': return this.configuration.run(id, cmd.config);
       case 'switch-account': {
         const { account, model, effort, force, run } = cmd;
         task = this.source.switches.start(id, account, { model, effort, force, run }, context?.quota,

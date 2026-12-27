@@ -1,5 +1,5 @@
 import type {
-  SessionPhase, MainEngineId, CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
+  ConfigFieldResult, SessionPhase, MainEngineId, CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
 } from '@cosyee/shared';
 import type { DrainReason } from '../claude/runnerTypes.js';
 import type { SessionSpec } from '../engine/spec.js';
@@ -58,24 +58,37 @@ export interface Mailbox {
 export type Trigger =
   | { by: 'user' }
   | { by: 'tool'; sessionId: string }
-  | { by: 'schedule'; jobId: string }
+  | { by: 'schedule'; jobId: string; machine?: string }
   | { by: 'peer'; machine: string }
-  | { by: 'system'; reason: 'recovery' | 'retry' | 'idle' | 'quota' | 'shutdown' };
+  | { by: 'system'; reason: 'recovery' | 'retry' | 'idle' | 'quota' | 'shutdown' | 'notification' | 'delegate-result' | 'evolve' | 'tab-search' | 'browser' | 'restart' };
+
+export interface SessionPatch extends Pick<Partial<SessionConfig>, 'model' | 'permissionMode' | 'ultracode'> {
+  effort?: Effort | null;
+  tools?: Record<string, boolean>;
+}
+
+export interface ConfigReceipt {
+  revision: number;
+  fields: Partial<{ [K in keyof SessionPatch]: Omit<ConfigFieldResult, 'actual'> & { ok: boolean; actual?: SessionPatch[K] } }>;
+}
+
+export type StopDisposition = 'session' | 'unqueued' | 'interrupted' | 'ended' | 'other-turn' | 'unknown';
+export type TurnOutcome = { status: 'success'; lastText?: string } | { status: 'failed' | 'unknown'; error: string } | { status: 'cancelled' };
 
 export type SessionCommand = { sessionId: string } & (
   | { type: 'send'; message: Omit<IncomingMessage, 'sessionId'> }
-  | { type: 'stop' }
+  | { type: 'stop'; messageId?: string }
   | { type: 'compact'; focus?: string; target?: CompactTarget }
   | { type: 'handoff'; choice: HandoffPref }
   | { type: 'switch-account'; account: string; model?: string; effort?: Effort; force?: boolean; run?: boolean }
-  | { type: 'configure'; config: Partial<SessionConfig> }
+  | { type: 'configure'; config: SessionPatch }
   | { type: 'retry'; action: StopResetAction | 'now' | 'cancel'; target?: CompactTarget }
   | { type: 'resume' }
 );
 
 /** 每次受理有且只有一个结束结果，异步命令也一样 */
 export type CommandResult =
-  | { status: 'done'; newSessionId?: string }
+  | { status: 'done'; newSessionId?: string; accepted?: Accepted; configured?: ConfigReceipt; stopped?: StopDisposition }
   | { status: 'failed'; error: string; code: 400 | 404 | 409 | 410 | 500 }
   | { status: 'cancelled' };
 
@@ -106,9 +119,10 @@ export interface HostSession {
 /** 由程序发起的会话。内部走 Coordinator，不另开执行通道 */
 export interface HostSessions {
   /** 不带 sessionId 时新建 */
-  run(spec: SessionSpec, text: string, o?: { signal?: AbortSignal }): Promise<{ sessionId: string; result: CommandResult; lastText?: string }>;
+  run(spec: SessionSpec, text: string, o: { trigger: Trigger; messageId: string; signal?: AbortSignal;
+    onSession?: (sessionId: string) => void | Promise<void> }): Promise<{ sessionId: string; result: TurnOutcome }>;
   tell(sessionId: string, text: string, messageId: string): Promise<Accepted>;
-  stop(sessionId: string): Promise<CommandResult>;
+  stop(sessionId: string, messageId?: string): Promise<CommandResult>;
   /** 结束占用，保留会话和历史 */
   release(sessionId: string): Promise<void>;
   busy(sessionId: string): boolean;
