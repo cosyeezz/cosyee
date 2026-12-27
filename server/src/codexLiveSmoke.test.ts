@@ -38,6 +38,7 @@ describe.skipIf(!live)('Codex 真实本机冒烟', () => {
       codexAccounts: accounts,
       createAppTools: (o) => createAppTools(o),
     });
+    accounts.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
     try {
       const cliStatus = await cli.status();
       expect(cliStatus.installed).toBe(true);

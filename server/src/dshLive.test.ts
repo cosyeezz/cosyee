@@ -44,6 +44,7 @@ describe.skipIf(!live)('DeepSeek Harness 真机冒烟（COSYEE_DSH_LIVE=1）', (
     codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
     codexAccounts.init();
     acc = new DshAccounts({ store });
+    acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
     const login = loginFacade('dsh', acc, store.accountDb);
     try {
       accountId = await login.add({ method: 'apiKey', apiKey: KEY, ...(BASE ? { baseUrl: BASE } : {}) });
