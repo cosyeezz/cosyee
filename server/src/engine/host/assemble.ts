@@ -110,7 +110,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const database = o.database ?? path.join(cosyeeHome(), 'engine-local-dual.sqlite');
   if (!path.isAbsolute(database)) throw fault('INVALID_ARGUMENT', '需要独立引擎数据库绝对路径');
   mkdirSync(path.dirname(database), { recursive: true, mode: 0o700 });
-  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, recall: o.toolResults?.recall, ...(o.agentTools ? { agentTools: o.agentTools } : {}) });
+  const tools = o.createAppTools({ gate: routing?.gate ?? o.gate, recall: o.toolResults?.recall });
   const piHomes = new Map<string, string>();
   const owners = new Map<string, Owner>();
   const pending = new Map<string, Promise<void>>();

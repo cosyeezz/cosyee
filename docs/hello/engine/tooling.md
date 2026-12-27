@@ -46,4 +46,4 @@ Codex 的 MCP delegate 未提供有效 toolUseId 时，宿主为每次委派生�
 
 ## 可选的 Agent 工具
 
-五项 Agent 工具的裸名与 Cosyee 前缀名共用禁用规则。外部 MCP 同名项保留服务身份。仅会话的可信工厂（`LocalDualOptions.agentTools`）可以提供定义；静态名称和常驻分类不表示已登记或模型可见。
+五项 Agent 工具的裸名与 Cosyee 前缀名共用禁用规则。外部 MCP 同名项保留服务身份。宿主只保留静态名称和常驻分类，不提供这五项的执行器；实际委派使用 `delegate` 系列工具。

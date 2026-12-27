@@ -13,7 +13,6 @@ paths:
   - server/src/engine/host/appTools.ts
   - server/src/engine/host/appToolsDelegate.ts
   - server/src/engine/host/appResources.ts
-  - server/src/delegate/toolSpecs.ts
   - server/src/engine/tools/
   - shared/src/engine/tooling.ts
   - shared/src/engine/capabilities.ts
@@ -121,7 +120,7 @@ paths:
 - 默认清单的宿主组装在 `host/defaultInventory.ts`，`consumers/routes.ts` 在取惰性 registry 之前分流，查看清单不会启动引擎。只接受无 `sessionId` 的 GET，带 `accountId`、缺少或重复 `cwd` 返回 400，不在工作空间列表返回 403，工作空间目录缺失返回 400，非本机或非四种主引擎返回 422。工作空间路径经过目录链接时，工具清单照常返回（不读该目录），技能和 MCP 返回 400 并说明原因，不跟随链接。
 - 默认清单的 Claude 账号只读原始的 `accounts.active`，空值表示内置默认账号。不能用会回退的 `activeId()`；账号不存在、停用、隐藏或目录缺失时 MCP 为空，不换账号，因此可能与新会话实际回退到的账号短暂不一致。
 - 默认清单只反映全局停用项。不读按账号和项目保存的能力服务技能设置，不列隐私库工具，也不判断 CodeBuddy 网关账号的网页搜索限制。核心锁定工具和委派不受停用设置影响。MCP 只合并名称和来源，配置文件经 `guardedBytes` 读取，不查 PATH。
-- 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。五项 Agent 工具默认未注入，宿主须同时提供可信作用域、原生禁用证明和旧入口权限检查。当前模块不接管持久队列。
+- 应用资源解析器在 resources/application.ts，Codex 和 Pi 不读取 Claude 账号或项目 MCP。宿主不注入五项 Agent 工具，委派由 `delegate` 系列工具交给 `DelegateJobs`。当前模块不接管持久队列。
 
 - 能力目录先授权再发现，点名只认可信本机用户当轮输入。关键词生成与决策分别授权，关键词运行器缺账号类型、代次或当前性证明时禁止发送元数据。本批仅提供底层服务，旧入口尚未切换。外部技能由能力服务从用户和项目的 .agents/skills 读取，原生目录仅供主动扫描与同步。
 
