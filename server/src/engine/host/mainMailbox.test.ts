@@ -514,6 +514,102 @@ for (const reason of ['handoff', 'switch'] as const) {
   });
 }
 
+it.each(['handoff', 'switch'] as const)('断电时队列为空，%s 未接管前的首条新消息也要等收尾', async reason => {
+  const { h, f } = await idleHost();
+  const third = '99999999-9999-4999-8999-999999999999';
+  if (reason === 'handoff') h.store.intent(SID, reason, 'sending', { cwd: h.cwd, msgId: key, toId: third });
+  else h.store.intent(SID, reason, 'preparing', { from: 'a', target: 'b' });
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  const lane = n.dual.local.mailbox;
+  n.manager.setHandoffMail(() => 'pending');
+  await n.manager.coordinator.recovery.openMailbox();
+  await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+  await lane.whenIdle(SID);
+  expect(lane.holdReasons(SID)).toEqual([reason]);
+  expect(f.received()).toEqual([]);
+  await n.mainMailbox.start();
+  if (reason === 'handoff') {
+    await lane.whenIdle(SID);
+    expect(f.received()).toEqual([]);
+    await n.manager['handoffDelivery'](SID, key, third);
+  }
+  await untilTurn(n, 'idle', third, '收尾后未放行');
+  expect(f.received()).toEqual(['新消息']);
+  expect(lane.holdReasons(SID)).toEqual([]);
+});
+
+it('换号意图与现在的账号都对不上时，不再扣住消息', async () => {
+  const { h, f, box } = await idleHost();
+  await box.accept({ sessionId: SID, messageId: second, text: '旧队尾', mode: 'later', config: CONFIG, external: true });
+  await until(() => f.received().length === 1);
+  await box.whenIdle(SID);
+  h.store.intent(SID, 'switch', 'preparing', { from: 'x', target: 'y' });
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  await n.manager.coordinator.recovery.openMailbox();
+  expect(n.dual.local.mailbox.holdReasons(SID)).toEqual(['switch']);
+  await n.mainMailbox.start();
+  expect(n.dual.local.mailbox.holdReasons(SID)).toEqual([]);
+});
+
+it.each(['排空', '交接'])('普通压缩恢复遇到%s，结束后接着压并放行队尾', async flow => {
+  const { h, f, box } = await idleHost();
+  const third = '99999999-9999-4999-8999-999999999999';
+  box.applyHoldSync(SID, 'compact');
+  await box.accept({ sessionId: SID, messageId: second, text: '压缩队尾', mode: 'later', config: CONFIG });
+  h.store.writeCompaction(SID, { id: key, stage: 'compact', origin: 'manual', attempt: 1, resume: false, startedAt: 1 });
+  if (flow === '交接') {
+    box.applyHoldSync(SID, 'handoff');
+    h.store.intent(SID, 'handoff', 'sending', { cwd: h.cwd, msgId: key, toId: third });
+  }
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  const lane = n.dual.local.mailbox;
+  n.manager.setHandoffMail(() => 'pending');
+  await n.manager.coordinator.recovery.openMailbox();
+  if (flow === '排空') n.manager.coordinator.setHoldForRestart(true);
+  await n.mainMailbox.start();
+  await lane.whenIdle(SID);
+  expect(n.manager['runners'].has(SID)).toBe(false);
+  expect(f.received()).toEqual([]);
+  if (flow === '排空') n.manager.coordinator.setHoldForRestart(false);
+  else await n.manager['handoffDelivery'](SID, key, third);
+  await until(() => f.received().includes('/compact'), '流程结束后没有接着压缩');
+  f.release();
+  await untilTurn(n, 'idle', second, '压缩完成未恢复队尾');
+  expect(f.received()).toEqual(['/compact', '压缩队尾']);
+  expect(lane.holdReasons(SID)).toEqual([]);
+});
+
+it.each(['恢复之后', '恢复之前'])('普通压缩断电时没有队尾，新消息在%s打开会话，压缩完成后发出', async when => {
+  const { h, f } = await idleHost();
+  const third = '99999999-9999-4999-8999-999999999999';
+  h.store.writeCompaction(SID, { id: key, stage: 'compact', origin: 'manual', attempt: 1, resume: false, startedAt: 1 });
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  await n.manager.coordinator.recovery.openMailbox();
+  await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+  if (when === '恢复之前') await until(() => f.received().includes('/compact'));
+  await n.mainMailbox.start();
+  await until(() => f.received().includes('/compact'));
+  f.release();
+  await untilTurn(n, 'idle', third, '压缩完成后没有唤醒新消息');
+  expect(f.received()).toEqual(['/compact', '新消息']);
+});
+
 it('交接说明投递失败后重启：接管当场收尾并放行队尾', async () => {
   const { h, f, box } = await idleHost();
   box.applyHoldSync(SID, 'handoff');

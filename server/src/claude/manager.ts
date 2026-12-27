@@ -6382,7 +6382,11 @@ export class Manager {
         const row = store.get(id);
         if (!row) continue;
         const { type, accountId } = row.account;
-        if (accountId !== data.from && accountId !== data.target) continue;
+        if (accountId !== data.from && accountId !== data.target) {
+          // 会话早已换到别的账号，这次换号不再有效，不能继续扣住消息。
+          this.coordinator.takeFlow(id, 'switch');
+          continue;
+        }
         if (type === 'claude') this.sessionStore.bind(id, { engine: 'claude', accountId });
         else if (type === 'codex' || type === 'pi' || isAcpEngine(type)) this.sessionStore.bind(id, { ...this.knownBinding(id), engine: type, accountId });
         else continue;

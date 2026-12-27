@@ -13,7 +13,7 @@ interface Ports extends DrainPorts {
 class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | 'dispose'> {
   readonly recovery: Startup;
   constructor(private readonly source: Ports) {
-    super(source);
+    super(source, id => this.recovery.deferCompaction(id));
     this.recovery = new Startup(source.recovery, this, source);
   }
 

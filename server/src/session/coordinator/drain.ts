@@ -72,7 +72,7 @@ export class Drains {
   private singles = new Map<string, Promise<DrainOutcome>>();
   private all?: Promise<DrainSessionsResult>;
   protected closed = false;
-  constructor(protected readonly ports: DrainPorts) {}
+  constructor(protected readonly ports: DrainPorts, private readonly onReleased: (id: string) => void) {}
   private readonly closing = new Set<() => void>();
   onDispose(listener: () => void) {
     if (this.closed) listener();
@@ -132,6 +132,7 @@ export class Drains {
     if (reasons.size) this.flows.add(id);
     else if (!this.flows.delete(id)) return;
     this.ports.mailbox()?.setFlowHolds(id, reasons, wake);
+    if (!reasons.size) this.onReleased(id);
   }
   private ids() {
     return new Set([...this.ports.runners.keys(), ...this.flows, ...this.gates.keys(), ...(this.ports.mailbox()?.pendingSessions() ?? [])]);

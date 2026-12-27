@@ -25,7 +25,13 @@ export class Startup extends Recovery {
   override dispose() {
     super.dispose();
     this.startupPermits.clear();
+    this.interruptedCompactions.clear();
     for (const finish of this.sleepers) finish();
+  }
+
+  override forget(id: string) {
+    this.interruptedCompactions.delete(id);
+    super.forget(id);
   }
 
   override cancelResume(id: string) {
@@ -100,9 +106,7 @@ export class Startup extends Recovery {
         const cwd = row?.cwd ?? first?.cwd;
         if (this.p.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.p.cwdOf.has(id)) this.p.cwdOf.set(id, cwd);
-        const flows = (['handoff', 'switch'] as const).filter(kind => store.intents(kind, id).length);
-        if (flows.length) this.drains.pendingFlows.set(id, new Set(flows));
-        this.drains.syncFlowHolds(id, false);
+        if (!this.drains.pendingFlows.has(id)) this.drains.syncFlowHolds(id, false);
         // 流程扣可能先于意图落库；仍在接管的扣由信箱的 flowHolds 保护。
         const held = mailbox.holdReasons(id);
         const reconcile = held.filter(reason => reason === 'switch' || reason === 'handoff' ||
@@ -130,6 +134,14 @@ export class Startup extends Recovery {
           routes.set(id, head && mailbox.messageState(id, head.messageId) === 'held' ? 'ready' : 'staggered');
         }
       };
+      // 断电时队列可能为空，开闸后的首条新消息也要等意图被接管。
+      for (const kind of ['handoff', 'switch'] as const) {
+        for (const { session } of this.recoveryIntents(kind)) {
+          const flows = this.drains.pendingFlows.get(session) ?? new Set<'handoff' | 'switch'>();
+          this.drains.pendingFlows.set(session, flows.add(kind));
+        }
+      }
+      for (const id of this.drains.pendingFlows.keys()) this.drains.syncFlowHolds(id, false);
       for (const id of mailbox.pendingSessions()) {
         routes.set(id, 'recovery');
         if (mailbox.isIsolated(id)) continue;
@@ -222,21 +234,38 @@ export class Startup extends Recovery {
     // 普通压缩已落盘但尚未开轮，没有中断回合或纯重启许可负责加载会话。
     for (const [id, route] of this.startupRoutes) {
       if (route !== 'ready' || !mailbox.holdReasons(id).includes('compact') || this.busy(id)) continue;
-      const record = store.readCompaction(id) as CompactionRecord | undefined;
-      if (!record || record.origin === 'quota' || this.host.flow(id).quota) continue;
-      index = this.deferResume(id, index, () => {
-        const row = store.get(id);
-        if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
-            p.runners.has(id) || !this.isDeliveryIdle(id) || p.stops?.get(id) || p.prompt(id) || row.requests?.length ||
-            store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || p.store?.state.deleted[id] ||
-            (store.readCompaction(id) as CompactionRecord | undefined)?.id !== record.id || p.unavailable(id)) return;
-        const config = p.sessionStore.configOf(id);
-        if (config && p.dirExists(row.cwd) && p.matches(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
-          p.acquire(id, row.cwd, config).start();
-        }
-      });
+      this.interruptedCompactions.add(id);
+      index = this.deferCompaction(id, index);
     }
     return index;
+  }
+
+  private readonly interruptedCompactions = new Set<string>();
+
+  deferCompaction(id: string, index = this.pendingResume.size + 1) {
+    if (!this.interruptedCompactions.has(id) || this.closed || this.busy(id) || !this.isDeliveryIdle(id)) return index;
+    const p = this.p;
+    const { store, mailbox } = p.dual.local;
+    const pending = () => {
+      const record = store.readCompaction(id) as CompactionRecord | undefined;
+      return record && record.origin !== 'quota' && mailbox.holdReasons(id).includes('compact') ? record : undefined;
+    };
+    const record = pending();
+    if (!record) { this.interruptedCompactions.delete(id); return index; }
+    return this.deferResume(id, index, () => {
+      // 错峰期间也可能开始排空、交接或换号。留到最后一个流程解扣后重新排期。
+      if (!this.isDeliveryIdle(id)) return;
+      this.interruptedCompactions.delete(id);
+      const row = store.get(id);
+      if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
+          p.runners.has(id) || p.stops?.get(id) || p.prompt(id) || row.requests?.length ||
+          store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || p.store?.state.deleted[id] ||
+          pending()?.id !== record.id || p.unavailable(id)) return;
+      const config = p.sessionStore.configOf(id);
+      if (config && p.dirExists(row.cwd) && p.matches(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
+        p.acquire(id, row.cwd, config).start();
+      }
+    });
   }
 
   private deferResume(id: string, index: number, resume: () => void | Promise<void>) {
