@@ -12,7 +12,7 @@ import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestIns
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
 import type { MailboxDeps } from '../../session/mailbox.js';
 import type { LocalMainEngine, V2MainEngine } from './mainEngine.js';
-import type { Opening, RecordData, Store } from '../runtime/store.js';
+import type { Opening, OpeningLookup, RecordData, Store } from '../runtime/store.js';
 import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools } from './appTools.js';
 
@@ -68,7 +68,7 @@ export interface LocalDualOptions {
   codexGuest?: GuestInstall;
   claudeGuest?: GuestInstall;
   /** 只订阅已有虚拟机，不获得启动权限。包含尚未建会话行的绑定。 */
-  mailboxVm?: { host: Pick<VmHost, 'status' | 'onState'>; usesVm(sessionId: string): boolean };
+  mailboxVm?: { host: Pick<VmHost, 'status' | 'onState'>; usesVm(sessionId: string, openingOf: OpeningLookup): boolean };
   routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'route' | 'sandbox'> & { gate: AccountGate };
   /** 引擎事件的旁路，用来记账。不影响事件交付 */
   onEvent?: RegistryOptions['onEvent'];
