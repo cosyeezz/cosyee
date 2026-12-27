@@ -111,7 +111,7 @@ const SQL_INPUTS_WRITE_RE = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|U
 
 interface TrackedField {
   path: string;
-  ownerType: 'PersistedState' | 'AccountsState' | 'FeatureSettings' | 'PlacementState';
+  ownerType: 'PersistedState' | 'AccountsState' | 'FeatureSettings' | 'PlacementState' | 'AccountRecord';
   property: string;
   fact: R5FactId;
   allowedWriters: ReadonlySet<string>;
@@ -131,9 +131,9 @@ const TRACKED_FIELDS: readonly TrackedField[] = [
     allowedWriters: new Set(f.allowedWriters),
   })),
   {
-    path: 'features',
-    ownerType: 'PersistedState',
-    property: 'features',
+    path: 'AccountRecord.place',
+    ownerType: 'AccountRecord',
+    property: 'place',
     fact: 'account-placement',
     allowedWriters: ACCOUNT_PLACEMENT_ALLOWED,
   },
@@ -175,7 +175,7 @@ for (const f of TRACKED_FIELDS) {
 /** R5 类型检查预筛词表：文件文本出现任一受追踪字段名或路径函数名即进入类型检查，不跳过任何依赖边 */
 const R5_PREFILTER_WORDS = [
   ...R5_STATE_SESSION_FIELDS.map(f => f.property),
-  'features',
+  'place',
   'placement',
   'PlacementState',
   'defaultSessionEnginesFile',
@@ -752,22 +752,38 @@ function hasFileWriteCall(sf: ts.SourceFile): boolean {
   return found;
 }
 
+function writesAccountPlace(sql: string): boolean {
+  if (!/\baccounts\b/i.test(sql)) return false;
+  if (/\b(?:INSERT(?: OR \w+)?|REPLACE) INTO accounts\s*\([^)]*\bplace\b/i.test(sql)) return true;
+  // 将账号表的冲突更新与普通 UPDATE 按同一 SET 规则处理，不把 WHERE 条件算成写入。
+  const updates = sql.replace(/\b(?:INSERT(?: OR \w+)?|REPLACE) INTO accounts\b[^;]*?\bON CONFLICT\b[^;]*?\bDO UPDATE SET /gi, 'UPDATE accounts SET ');
+  return /\bUPDATE accounts SET (?:(?!\bWHERE\b)[^;])*?\bplace\s*=/i.test(updates);
+}
+
 function checkR5StaticStringNode(
   n: ts.Node,
   fileHasWriteCall: boolean,
   recordFact: (fact: R5FactId, node: ts.Node, snippet: string, field?: string, fieldAllowed?: ReadonlySet<string>) => void,
 ): boolean {
-  const text = extractStaticTemplateOrString(n);
+  const pair = ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.PlusToken
+    && ts.isStringLiteralLike(n.left) && ts.isStringLiteralLike(n.right);
+  const text = pair ? n.left.text + n.right.text : extractStaticTemplateOrString(n);
   if (text === null) return false;
-  if (SQL_SESSIONS_WRITE_RE.test(text)) {
+  // 仅为匹配写入统一简单标识符的引号，不用归一化后的文本判定放行。
+  const sql = text.replace(/"(\w+)"|`(\w+)`|\[(\w+)\]|'(\w+)'/g, '$1$2$3$4').replace(/\s+/g, ' ');
+  if (writesAccountPlace(sql)) {
+    recordFact('account-placement', n, text.trim(), 'sql:accounts.place');
+  }
+  if (SQL_SESSIONS_WRITE_RE.test(sql)) {
     recordFact('session-binding', n, text.trim(), 'sql:sessions');
   }
-  if (SQL_INPUTS_WRITE_RE.test(text)) {
+  if (SQL_INPUTS_WRITE_RE.test(sql)) {
     recordFact('message-queue', n, text.trim(), 'sql:inputs');
   }
   if (fileHasWriteCall && text.includes('session-engines.json')) {
     recordFact('session-binding', n, text.trim(), 'file:session-engines.json', SESSION_ENGINES_ALLOWED);
   }
+  // 拼接只补充识别，仍扫描两个原始片段，避免合并后丢掉原本命中的写入。
   return ts.isTemplateExpression(n);
 }
 
@@ -850,7 +866,7 @@ export function scanR5InSourceFile(
         if (viaObj) return [viaObj];
       }
 
-      // 嵌套访问（例如 s.features.observability）：向上追溯接收者；
+      // 嵌套访问向上追溯接收者；
       // FeatureSettings.placement 的子属性仅显式追踪 PlacementState.saved / active，不把 problem 算作位置写入
       return resolveTrackedFields(expr.expression, inWriteContext).filter(
         f => f.path !== 'FeatureSettings.placement',

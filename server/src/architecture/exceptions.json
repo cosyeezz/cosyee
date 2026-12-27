@@ -600,18 +600,6 @@
   ],
   "R5": [
     {
-      "fact": "account-placement",
-      "file": "server/src/features.ts",
-      "count": 2,
-      "reason": "特性开关接口写入 features 容器，已不保存账号位置"
-    },
-    {
-      "fact": "account-placement",
-      "file": "server/src/workspaces.ts",
-      "count": 2,
-      "reason": "state.json 反序列化写入功能开关容器，已不保存账号位置"
-    },
-    {
       "fact": "message-queue",
       "file": "server/src/claude/manager.ts",
       "count": 8,
@@ -639,19 +627,19 @@
       "fact": "session-binding",
       "file": "server/src/delegate/store.ts",
       "count": 1,
-      "reason": "委派存储直接写 sessions 表，会话存储模块接管后清除"
+      "reason": "委派库里与引擎库同名的两列索引表 sessions(owner,stamp)，不含账号绑定"
     },
     {
       "fact": "session-binding",
       "file": "server/src/engine/runtime/store.ts",
       "count": 7,
-      "reason": "引擎存储直接写 SQLite sessions 表，会话存储模块接管后清除"
+      "reason": "引擎 sessions 表切换 account、整行保存和删除可改绑定；另四处不是独立的活绑定写入口：收尾补丁只写 requests、lastActiveAt、lastContext，三处更新只写 version 和 lastActiveAt"
     },
     {
       "fact": "session-binding",
       "file": "server/src/workspaces.ts",
       "count": 13,
-      "reason": "state.json 读写与清理直接操作会话绑定/配置/来源字段，会话存储模块接管后清除"
+      "reason": "11 处反序列化构造新状态，2 处落盘副本转换，都不是另一个活绑定写入口"
     }
   ],
   "R6": [
@@ -708,20 +696,12 @@
       "reason": "Windows 进程托管，去留待定"
     },
     {
-      "file": "server/src/picker/try.ts",
-      "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
-    },
-    {
       "file": "server/src/session/coordinator/handoffStore.ts",
       "reason": "等块 4 交接搬迁接入"
     },
     {
       "file": "server/src/session/types.ts",
       "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
-    },
-    {
-      "file": "server/src/vm/searchTiming.ts",
-      "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
     }
   ]
 }

@@ -28,7 +28,7 @@ export const QUESTION_SKIP_DEFAULT = 'The user chose not to answer these questio
 export const PLAN_REVISE_EMPTY = 'The user did not approve the plan. Revise the plan, or ask the user what to change.';
 export const PLAN_REVISE_FILES_NOTE = '\n\nFiles referenced as @"path" (including pasted images) were attached by the user; read them with the Read tool.';
 
-/** 复用 promptStore.sanitizeQuestions 清洗提问列表，非数组返回空数组。 */
+/** 用 sanitizeQuestions 清洗提问列表，非数组返回空数组。 */
 export function cleanQuestions(raw: unknown): AskQuestion[] {
   return Array.isArray(raw) ? sanitizeQuestions(raw) : [];
 }

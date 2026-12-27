@@ -53,13 +53,13 @@ export interface R5StateSessionFieldSpec {
 /**
  * state.json（`PersistedState` 及 `AccountsState`）中全部按会话编号索引的字段清单。
  * - 绑定、Claude 账号绑定、sessionConfigs、unknownSessionConfigs、forks、三种 origins、sessionPeers、sessionCreatedBy
- *   归将来的 `server/src/session/store.ts`（fact: `session-binding`），现状写入点均登记为例外。
+ *   归 `server/src/session/store.ts`（fact: `session-binding`），反序列化新对象和落盘副本不改变活绑定。
  * - plans、replies、inflight、skillOptSessions、unread、pinned、autoPinned、deleted、sessionProfiles、stops
  *   目前各只有一个业务写入模块（加 workspaces.ts 的 state.json 反序列化/清理），按现有负责模块登记（fact: `session-state`），
  *   其他模块若新增写入会立刻报错。
  */
 export const R5_STATE_SESSION_FIELDS: readonly R5StateSessionFieldSpec[] = [
-  // ---- 归将来的 server/src/session/store.ts（session-binding）----
+  // ---- 归 server/src/session/store.ts（session-binding）----
   {
     path: 'accounts.sessions',
     ownerType: 'AccountsState',
