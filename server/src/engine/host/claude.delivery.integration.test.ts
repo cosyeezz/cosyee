@@ -291,8 +291,11 @@ function harness(cwd: string) {
       await bridge.handle({ send() {} }, { t: 'subscribe', sessionId: id });
     }
     function recover() {
-      return recovery = blocked ? session.resolveUnknown(blocked, 'discard', () => !closing && registry.isCurrent(session)).then(() => {})
-        : session.warm().then(() => {});
+      return recovery = (async () => {
+        if (!blocked) return session.warm();
+        expect(await registry.mailbox.resolve(id, blocked, 'confirm')).toEqual({ ok: true });
+        await session.resumeInterrupted(registry.store.inflightTurnId(id)!, '续接', () => !closing && registry.isCurrent(session));
+      })();
     }
     const child = () => children.slice(first).find(p => p.target && !p.state.exited);
     const holders = () => registry.gate.holders(account).map(h => h.sessionId);

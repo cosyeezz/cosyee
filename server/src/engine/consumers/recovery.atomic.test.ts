@@ -532,7 +532,7 @@ it.each(['先订阅', '先轮询', '首轮挂起再轮询', '普通中断', '暂
   } finally { release(); f.release('first'); bridge.dispose(); await runtime.dispose(); }
 });
 
-it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，启动后不得跨身份发送', async () => {
+it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，兑现前失效不得跨身份发送', async () => {
   for (const change of ['account', 'cwd', 'token', 'unchanged']) {
     const database = file();
     const f = fixture(true, { database });
@@ -553,22 +553,21 @@ it('领用旧队列后另一连接换号、改目录或同值换停卡令牌，�
         const main = await mains.resume('s');
         const record = peer.get('s')!;
         const { driver } = await registry.placement.driver(record.account);
-        const start = driver.start.bind(driver);
-        let saved: ReturnType<typeof peer.get>;
-        const started = vi.fn(async (...params: Parameters<typeof start>) => {
-          const live = await start(...params);
-          if (change === 'account') peer.save({ ...record, account: { ...record.account, accountId: 'b' } });
-          if (change === 'cwd') peer.save({ ...record, cwd: '/other' });
-          if (change === 'account' || change === 'cwd') saved = peer.get('s');
-          if (change === 'token') peer.writeStop('s', waiting, now, old.identity);
-          return live;
-        });
-        driver.start = started;
+        const started = vi.spyOn(driver, 'start');
         const session = await registry.session('s');
         expect(main.session).toBe(session);
-        expect(await session.resolveUnknown(blocked, 'discard')).toBe(true);
+        expect(await registry.mailbox.resolve('s', blocked, 'discard')).toEqual({ ok: true });
         await nextTurn();
-        expect(started).toHaveBeenCalledOnce();
+        expect(started).not.toHaveBeenCalled();
+        const permit = registry.mailbox.recoveryPermit('s', () => registry.isCurrent(session) ? session : undefined)!;
+        if (change === 'account') peer.save({ ...record, account: { ...record.account, accountId: 'b' } });
+        if (change === 'cwd') peer.save({ ...record, cwd: '/other' });
+        const saved = peer.get('s');
+        if (change === 'token') peer.writeStop('s', waiting, now, old.identity);
+        expect(permit()).toBe(change === 'unchanged');
+        if (change === 'unchanged') await session.warm();
+        await nextTurn();
+        expect(started).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
         if (change === 'unchanged') {
           expect(f.requests).toMatchObject([{ messages: [msg('old-queue')] }]);
           expect(peer.pending('s')).toEqual([]);

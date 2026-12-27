@@ -240,6 +240,7 @@ export interface FakeVmController {
   readonly startCount: number;
   readonly openCount: number;
   readonly state: VmStatus['state'];
+  setState(state: VmStatus['state']): void;
   readonly lifecycle: VmLifecycle;
   block(): FakeVmGate;
   failNext(err?: Error): void;
@@ -409,6 +410,7 @@ export function crashFixture(
     get startCount() { return vmStartCount; },
     get openCount() { return vmOpenCount; },
     get state() { return vmState; },
+    setState: setVmState,
     lifecycle: vmLifecycle,
     block() {
       let resolve!: () => void;

@@ -178,37 +178,6 @@ describe('端口代次与队首复查', () => {
     expect(store.pending('s')).toEqual([]);
   });
 
-  it('冷授权后另加 0、99、999 条，准备完成至确认只复查原批次', async () => {
-    const counts: number[] = [];
-    for (const size of [1, 100, 1000]) {
-      const { store, box, item, port } = fixture();
-      store.enqueue('s', item);
-      const prefix = vi.spyOn(store, 'deliveryPrefix');
-      const pending = vi.spyOn(store, 'pending');
-      const sql = vi.spyOn(store as unknown as { sql(query: string): unknown }, 'sql');
-      const exec = vi.spyOn(store['db'], 'exec');
-      let start = 0;
-      await box.wakeHead('s', { batch: [item], epoch: store.bindingEpoch('s'), port: { ...port, async prepare(...args) {
-        const prepared = await port.prepare(...args);
-        store.transaction(() => {
-          for (let i = 1; i < size; i++) store.enqueue('s', { ...item, messageId: String(i) });
-        });
-        sql.mockClear(); exec.mockClear(); pending.mockClear();
-        start = performance.now();
-        return prepared;
-      } } });
-      const ms = performance.now() - start;
-      const count = sql.mock.calls.length + exec.mock.calls.length;
-      counts.push(count);
-      console.log(`冷批次 size=${size} sql=${count} prepared=${sql.mock.calls.length} exec=${exec.mock.calls.length} ms=${ms.toFixed(3)}`);
-      expect(pending).not.toHaveBeenCalled();
-      expect(prefix.mock.calls).toEqual([['s', 1]]);
-      expect(store.pending('s')).toHaveLength(size - 1);
-      expect(store.receipts.stateOf('s', 'a')?.state).toBe('confirmed');
-    }
-    expect(new Set(counts).size).toBe(1);
-  });
-
   it('队长 1、100、1000：一次热队首投递只复查一条，SQL 数量不随队长增长', async () => {
     const counts: number[] = [];
     for (const size of [1, 100, 1000]) {

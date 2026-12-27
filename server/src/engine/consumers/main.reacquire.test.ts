@@ -89,7 +89,8 @@ function host(database: string, pendingExits?: Promise<void>[]) {
         peer.save({ ...row, account: b, model: 'two', native: { kind: 'fake', id: 'native-b' } });
         return live;
       };
-      expect(await old.resolveUnknown(blocked, 'discard')).toBe(true);
+      expect(await registry.mailbox.resolve('s', blocked, 'confirm')).toEqual({ ok: true });
+      await old.resumeInterrupted(store.inflightTurnId('s')!, '续接', () => true);
       await old.close();
       expect(exits.length).toBeGreaterThan(0);
       expect(peer.get('s')).toMatchObject({ account: b, model: 'two', native: { id: 'native-b' } });

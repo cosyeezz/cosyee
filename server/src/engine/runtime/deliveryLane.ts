@@ -11,7 +11,7 @@ export interface EnginePort {
   serial(work: () => Promise<void>): Promise<void>;
   valid(): boolean;
   warn(error: unknown): void;
-  prepare(item: EngineQueueItem, urgent: boolean, recovering: boolean): Promise<{
+  prepare(item: EngineQueueItem, urgent: boolean): Promise<{
     ready(): boolean;
     steer?: { steerOwner: string; steerTurnId: string };
     deliver(claim: DeliveryClaim, direct: boolean): Promise<SendResult>;
@@ -30,9 +30,7 @@ export abstract class DeliveryLane {
 
   dispose() { this.disposed = true; }
 
-  abstract wakeHead(sessionId: string, recovery?: {
-    port: EnginePort; batch: readonly EngineQueueItem[]; epoch: string;
-  }): void | Promise<void>;
+  abstract wakeHead(sessionId: string): void;
   abstract accept(message: { sessionId: string; messageId: string; text: string; mode: QueueMode;
     config?: SessionConfig; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; auto?: true; external?: boolean
   }): Promise<{ duplicate: boolean }>;
@@ -54,7 +52,6 @@ export abstract class DeliveryLane {
   abstract clearHoldSync(id: string, reason: 'compact'): void;
   abstract finishCompact(id: string): void;
   protected abstract releaseResumeTail(id: string): boolean;
-  abstract carryRecovery(id: string): () => void;
   abstract recoveryPermit(id: string, instance: () => unknown): (() => boolean) | undefined;
   abstract detach(id: string): void;
   abstract holdReasons(id: string): readonly string[];

@@ -1292,11 +1292,13 @@ export class Manager {
         const dot = this.dots.getInflight(id);
         const recovering = store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
           this.hasPendingPrompt(id) || (dot && ((!row && !first) || dot.phase === 'waiting-user')) || this.stops?.get(id) || this.store?.state.deleted[id];
-        const localMain = row ? row.account?.machine === 'local' && isMainEngineId(row.account.type)
-          : first?.machine === 'local' && isMainEngineId(first.engine);
-        if (!recovering && localMain && reasons.length === 1 && reasons[0] === 'restart' && this.sessionStore.configOf(id)) {
+        const target = row ? (row.account?.machine === 'local' && isMainEngineId(row.account.type)
+          ? { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false } : undefined)
+          : first?.machine === 'local' && isMainEngineId(first.engine) ? first : undefined;
+        const flow = reasons.filter(reason => reason !== 'env');
+        if (!recovering && target && flow.length === 1 && flow[0] === 'restart' && this.sessionStore.configOf(id)) {
           const permit = mailbox.recoveryPermit(id, () => {
-            if (!row && (!first || !this.matchesMailbox(id, first))) return;
+            if (!this.matchesMailbox(id, target)) return;
             return this.runners.get(id) ?? this;
           });
           if (permit) permits.set(id, permit);
@@ -1577,7 +1579,8 @@ export class Manager {
     if (this.isHolding(id) || this.isDraining(id)) reasons.add('restart');
     const change = this.activeAccountSwitches.get(id);
     if (drain === 'account' || (change && !change.committed) || recovering?.switch) reasons.add('switch');
-    if (recovering?.switch && this.dual.local.mailbox.holdReasons(id).includes('restart')) reasons.add('restart');
+    // 断电时已有的排空扣随恢复中的流程一起收尾，不能留给普通启动许可。
+    if ((recovering?.switch || recovering?.handoff) && this.dual.local.mailbox.holdReasons(id).includes('restart')) reasons.add('restart');
     if (drain === 'handoff' || this.activeHandoffs.has(id) || recovering?.handoff) reasons.add('handoff');
     if (this.isQuotaCompactActive(id)) {
       reasons.add('compact');

@@ -522,7 +522,10 @@ it.each(['driver.start', 'prompt 未开轮', 'prompt 已开轮'])('冷恢复 %s 
     };
     return live;
   });
-  const work = s.resolveUnknown(blocked!, 'discard');
+  const interrupted = phase === 'driver.start';
+  expect(await f.registry.mailbox.resolve('s', blocked!, interrupted ? 'confirm' : 'discard')).toEqual({ ok: true });
+  expect(prompt).not.toHaveBeenCalled();
+  const work = interrupted ? s.resumeInterrupted(store.inflightTurnId('s')!, '续接', () => f.registry.isCurrent(s)) : s.warm();
   await Promise.race([ready, work]);
   const stopped = vi.fn();
   // 注销引擎通过 shutdown 串行清退会话；普通 close 在注销后不再接受新命令。
