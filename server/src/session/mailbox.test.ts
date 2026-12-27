@@ -592,6 +592,24 @@ describe('SessionMailbox', () => {
     expect(sent).toEqual(['a1', 'b1', 'b2', 'c1', 'c2', 'd1', 'e1']);
   });
 
+  it.each(['engine', 'accountId', 'machine', 'cwd', 'isNew'] as const)('首条重启许可签发后 opening 的 %s 改变，不得放行', async field => {
+    const db = path.join(createTempDir(), 'engine.db');
+    const store = openStore(db), other = openStore(db);
+    store.insertOpening('s', { ...opening, at: 1 });
+    store.enqueue('s', { messageId: 'first', content: [{ type: 'text', text: '首条' }], at: 1, mode: 'queue', state: 'held', heldReason: 'restart' });
+    const deliver = vi.fn(async () => ({ status: 'confirmed' as const }));
+    const box = new SessionMailbox({ store, startClosed: true, delivery: { prepare: defaultPrepare(store), deliver } });
+    await box.startup(createTempDir(), () => new Map([['s', 'recovery']]));
+    const permit = box.recoveryPermit('s', () => store);
+    expect(permit).toBeDefined();
+    const changed = { engine: 'pi', accountId: 'acc-2', machine: 'remote', cwd: '/other', isNew: 0 };
+    other['db'].prepare(`UPDATE openings SET ${field}=? WHERE s=?`).run(changed[field], 's');
+    expect(permit!()).toBe(false);
+    expect(box.holdReasons('s')).toEqual(['restart']);
+    expect(store.receipts.hasPending('s')).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it.each(['撤回', '换号', '删除重建', '暂停', '新增暂扣', '实例变化', '正文变化', '成功'])('冷恢复凭据限原批次且一次有效：%s', async action => {
     const db = path.join(createTempDir(), 'engine.db');
     const store = openStore(db);

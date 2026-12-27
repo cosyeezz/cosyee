@@ -604,26 +604,32 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   // 只在冷恢复签出与兑现时读。会话版本不随模型、待答或同值重写停止记录而变化。
-  private recoveryKey(id: string) {
+  private recoveryKey(id: string, permit = false) {
     const row = this.store.get(id);
-    if (!row || row.kind !== 'chat' || row.ephemeral || row.requests?.length || !row.cwd?.trim()
-        || !row.account?.machine || !row.account.type || !row.account.accountId
-        || typeof row.model !== 'string' || (row.model !== '' && !row.model.trim())) return;
+    // 仅启动许可可依据首条 opening；已有行损坏时不能退回 opening，结清批次也必须有行。
+    const first = row === undefined && permit ? this.opening(id) : undefined;
+    const version = row && permit ? this.store.usageVersion(id) : undefined;
+    if (row) {
+      if (row.kind !== 'chat' || row.ephemeral || row.requests?.length || !row.cwd?.trim()
+          || !row.account?.machine || !row.account.type || !row.account.accountId || (permit && !version)
+          || typeof row.model !== 'string' || (row.model !== '' && !row.model.trim())) return;
+    } else if (!first || first.machine !== 'local' || !isMainEngineId(first.engine) || !first.cwd.trim() || !first.accountId.trim()) return;
     const saved = this.store.readStopRow(id);
     const stop = saved?.data as StopInfo | undefined;
     if (stop?.error || stop?.quotaCompact || stop?.state === 'compacting' || stop?.state === 'retrying'
-        || (stop?.account && stop.account !== row.account.accountId) || (stop?.cwd && stop.cwd !== row.cwd)) return;
-    return JSON.stringify([row.account.machine, row.account.type, row.account.accountId, row.cwd, row.model, saved?.identity]);
+        || (stop?.account && stop.account !== (row?.account.accountId ?? first?.accountId))
+        || (stop?.cwd && stop.cwd !== (row?.cwd ?? first?.cwd))) return;
+    return row ? JSON.stringify([row.account.machine, row.account.type, row.account.accountId, row.cwd, row.model, saved?.identity, version])
+      : JSON.stringify(['opening', first, saved?.identity]);
   }
 
   recoveryPermit(id: string, instance: () => unknown) {
     this.invalidateRecovery(id);
-    const binding = this.recoveryKey(id);
-    const version = this.store.usageVersion(id);
+    const binding = this.recoveryKey(id, true);
     const owner = instance();
     const items = this.store.pending(id, true);
     const holds = this.holdReasons(id);
-    if (this.disposed || !binding || !version || owner == null || !items.length || this.store.receipts.hasPending(id)
+    if (this.disposed || !binding || owner == null || !items.length || this.store.receipts.hasPending(id)
         || this.store.hasAnyInflight(id)
         || this.sessionHolds.get(id)?.size || holds.some(r => r !== 'restart')
         || items.some(q => (q.state !== undefined && q.state !== 'pending' && q.state !== 'held')
@@ -635,7 +641,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       this.invalidateRecovery(id);
       if (this.closed || this.disposed || instance() !== owner || this.routes.get(id) === 'staggered') return false;
       const valid = this.store.transaction(() => {
-        if (this.store.usageVersion(id) !== version || this.recoveryKey(id) !== binding || this.store.hasAnyInflight(id)
+        if (this.recoveryKey(id, true) !== binding || this.store.hasAnyInflight(id)
             || this.store.receipts.hasPending(id) || this.sessionHolds.get(id)?.size
             || JSON.stringify(this.holdReasons(id)) !== JSON.stringify(holds)) return false;
         const current = this.store.pending(id, true);

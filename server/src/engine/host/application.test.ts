@@ -96,8 +96,8 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
   const { store } = dual.local;
   const { mailbox } = dual.local;
   const resume = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
-  const ids = [id, ...['3', '4', '5', '6', '7'].map(c => c + id.slice(1))];
-  const remote = ids[5]!;
+  const ids = [id, ...['3', '4', '5', '6', '7', '8'].map(c => c + id.slice(1))];
+  const remote = ids[5]!, compacting = ids[6]!;
   const msg = { id: 'held', text: 'text', createdAt: 42, mode: 'later', state: 'held', heldReason: 'restart' } as const;
   try {
     for (const sid of ids) {
@@ -110,14 +110,17 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     const item = { messageId: msg.id, content: [{ type: 'text' as const, text: msg.text }], mode: 'queue' as const, at: 42 };
     store.enqueue(reserved, item);
     expect(store.receipts.reserve(reserved, 'uncertain', [item])).toBeTruthy();
-    seedLegacyQueue(dir, ids[3]!, [{ ...msg, heldReason: 'compact' }]);
+    for (const sid of [ids[3]!, compacting]) seedLegacyQueue(dir, sid, [{ ...msg, heldReason: 'compact' }]);
+    store.writeCompaction(compacting, { id: 'manual', origin: 'manual', stage: 'compact', attempt: 1, resume: false, startedAt: 1 });
     await Promise.all([manager.startRecovery(), manager.startRecovery()]);
     // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
     expect(resume).not.toHaveBeenCalled();
     expect(manager.hasPendingResume(id)).toBe(true);
     expect(manager.hasPendingResume(ids[1]!)).toBe(true);
     expect(manager.hasPendingResume(reserved)).toBe(false);
-    expect(manager.hasPendingResume(ids[3]!)).toBe(false);
+    expect(manager.hasPendingResume(ids[3]!)).toBe(true);
+    expect(manager.hasPendingResume(compacting)).toBe(false);
+    expect(mailbox.holdReasons(compacting)).toEqual(['compact']);
     const scheduledRemote = manager.hasPendingResume(remote);
     expect(() => manager.forgetSession(ids[1]!)).toThrow(/未完成/);
     expect(await mailbox.cancel(ids[1]!, msg.id)).toMatchObject({ ok: true });
@@ -126,7 +129,7 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
     expect(await mailbox.cancel(ids[4]!, msg.id)).toMatchObject({ ok: true });
     await vi.advanceTimersByTimeAsync(6000);
     expect(scheduledRemote).toBe(false);
-    expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id]]);
+    expect(resume.mock.calls.map(([sid, q]) => [sid, q.messageId])).toEqual([[id, msg.id], [ids[3], msg.id]]);
     expect(store.receipts.hasPending(reserved)).toBe(true);
     expect(mailbox.queue(remote)).toMatchObject([{ id: msg.id, text: msg.text, held: 'restart' }]);
     expect(mailbox.entries(reserved)).toMatchObject([{ id: msg.id, text: msg.text, mode: msg.mode, at: msg.createdAt, state: 'unknown' }]);

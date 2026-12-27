@@ -1283,13 +1283,22 @@ export class Manager {
         if (this.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
         this.syncFlowHolds(id, false, { handoff: !!store.intents('handoff', id).length, switch: !!store.intents('switch', id).length });
-        const reasons = mailbox.holdReasons(id);
+        // 流程扣可能先于意图落库。已恢复的流程由 flowHolds 保护；普通压缩另有独立记录。
+        const held = mailbox.holdReasons(id);
+        const reconcile = held.filter(reason => reason === 'switch' || reason === 'handoff' ||
+          (reason === 'compact' && store.readCompaction(id) === undefined));
+        for (const reason of reconcile) mailbox.clearHoldSync(id, reason);
+        const reasons = reconcile.length ? mailbox.holdReasons(id) : held;
         const dot = this.dots.getInflight(id);
         const recovering = store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
           this.hasPendingPrompt(id) || (dot && ((!row && !first) || dot.phase === 'waiting-user')) || this.stops?.get(id) || this.store?.state.deleted[id];
-        if (!recovering && row?.account?.machine === 'local' && isMainEngineId(row.account.type)
-            && reasons.length === 1 && reasons[0] === 'restart' && this.sessionStore.configOf(id)) {
-          const permit = mailbox.recoveryPermit(id, () => this.runners.get(id) ?? this);
+        const localMain = row ? row.account?.machine === 'local' && isMainEngineId(row.account.type)
+          : first?.machine === 'local' && isMainEngineId(first.engine);
+        if (!recovering && localMain && reasons.length === 1 && reasons[0] === 'restart' && this.sessionStore.configOf(id)) {
+          const permit = mailbox.recoveryPermit(id, () => {
+            if (!row && (!first || !this.matchesMailbox(id, first))) return;
+            return this.runners.get(id) ?? this;
+          });
           if (permit) permits.set(id, permit);
         }
         if (recovering || permits.has(id)) routes.set(id, 'recovery');

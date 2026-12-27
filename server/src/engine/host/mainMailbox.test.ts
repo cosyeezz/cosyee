@@ -347,6 +347,74 @@ async function idleHost() {
   return { ...state, manager, runner };
 }
 
+it.each(['switch', 'handoff', 'compact', 'switch+imported'] as const)('流程扣 %s 已落库、意图未写时断电，只撤无主的流程扣', async mode => {
+  const { h, f, box } = await idleHost();
+  const reason = mode === 'switch+imported' ? 'switch' : mode;
+  box.applyHoldSync(SID, reason);
+  await box.accept({ sessionId: SID, messageId: second, text: '旧消息', mode: 'later', config: CONFIG });
+  if (mode === 'switch+imported') {
+    const item = h.store.pending(SID, true)[0]!;
+    h.store.updatePending(SID, item, { ...item, meta: { ...item.meta, holdReasons: ['switch', 'restart', 'imported'] } });
+  }
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  f.clear();
+  const n = f.boot(copy, { manualMailbox: true });
+  const next = n.dual.local.mailbox;
+  expect(n.store.intents(reason, SID)).toEqual([]);
+  expect(n.stop?.quotaCompact).toBeUndefined();
+  expect(next.holdReasons(SID)).toContain(reason);
+  await n.manager.openMailbox();
+  expect(next.holdReasons(SID)).toEqual(mode === 'switch+imported' ? ['restart', 'imported'] : []);
+  await n.mainMailbox.start();
+  if (mode === 'switch+imported') {
+    await next.whenIdle(SID);
+    expect(next.messageState(SID, second)).toBe('held');
+    expect(f.received()).toEqual([]);
+  } else await untilTurn(n, 'idle', second, '旧消息未自动投递');
+  const third = n.send('新消息');
+  await untilTurn(n, 'idle', third, '新消息未投递');
+  expect(f.received()).toEqual(['旧消息', '新消息']);
+  expect(next.queue(SID)).toEqual([]);
+});
+
+it.each(['原绑定', '换绑'] as const)('排空时受理的新会话只有 opening，重启许可限原绑定：%s', async action => {
+  const { h, f, start, box } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }, { id: 'b', label: 'B', placement: 'host' }] });
+  await start();
+  h.manager.setHoldForRestart(true);
+  await h.manager['sendInternal'](SID, h.cwd, '重启首条', CONFIG, { msgId: key, isNew: true });
+  expect(box.holdReasons(SID)).toEqual(['restart']);
+  expect(h.store.get(SID)).toBeUndefined();
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  const n = f.boot(copy, { manualMailbox: true });
+  const next = n.dual.local.mailbox;
+  const create = vi.spyOn(n.mainMailbox.host, 'create');
+  await n.manager.openMailbox();
+  expect(n.store.get(SID)).toBeUndefined();
+  expect(next.opening(SID)).toMatchObject({ accountId: 'a', isNew: true });
+  expect(n.manager['startupPermits'].has(SID)).toBe(true);
+  if (action === '换绑') n.bindAccount(SID, 'b');
+  await n.mainMailbox.start();
+  await until(() => !n.manager['pendingResume'].has(SID));
+  await next.whenIdle(SID);
+  if (action === '换绑') {
+    expect(next.holdReasons(SID)).toEqual(['restart']);
+    expect(next.messageState(SID, key)).toBe('held');
+    expect(create).not.toHaveBeenCalled();
+    expect(f.received()).toEqual([]);
+    return;
+  }
+  await untilTurn(n, 'idle', key, '排空首条未自动投递');
+  expect(create).toHaveBeenCalledOnce();
+  expect(create.mock.calls[0]![1]).toMatchObject({ isNew: true, accountId: 'a' });
+  expect(f.received()).toEqual(['重启首条']);
+  expect(next.messageState(SID, key)).toBe('confirmed');
+  expect(next.opening(SID)).toBeUndefined();
+});
+
 it('热会话已经调用驱动、尚未收到开轮回执时，换号排空等待这一轮', async () => {
   const { h, box, manager, runner } = await idleHost();
   const live = h.dual.local.registry.peekLocal(SID)!.live!;
