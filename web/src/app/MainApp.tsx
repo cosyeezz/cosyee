@@ -3,7 +3,7 @@ import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { lazyRetry } from '../core/lazyRetry';
 import { freezeShell } from './freezeShell';
 import {
-  BUILTIN_PRICES, hasModelMapping, normalizeDisabledAgents,
+  ACCOUNT_KIND_ENGINE, BUILTIN_PRICES, DEFAULT_MAIN_ENGINE, hasModelMapping, MAIN_ENGINES, normalizeDisabledAgents,
   type Account, type AccountRow, type Attachment, type Bootstrap, type BrowserPickResult, type CachePoint, type CliModelList, type DelegateBackendId, type DelegateJobInfo, type DelegateRunRoute, type DeletedSession, type DrainStateView, type ModelListItem, type PendingPrompt, type PriceTable, type PromptReply, type QueueMode, type ReplySource,
   type EvolveTarget, type SessionConfig, type SessionSummary, type SessionUsage, type SkillMode, type SubagentCost, type SubagentRun, type ToolStats, type Workspace, type Turn,
 } from '@cosyee/shared';
@@ -29,7 +29,7 @@ import * as call from '../core/speech/call';
 import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
 import { applyServerMode, resolveSessionConfig } from '../core/sessionConfig';
-import { fitCodexEffort, followsModelEffort, initialEffort } from '../core/effort';
+import { fitCodexEffort, followsModelEffort, initialEffort, usesAccountCatalog } from '../core/effort';
 import { createPromptReplyTracker } from '../core/promptReply';
 import { type InlinePrompt, wantPromptAutoHold } from '../ui/prompt/PromptBar';
 import { addQuote, type QuoteReply } from '../core/quote';
@@ -426,9 +426,10 @@ export function useDelegateModels(identity: string | undefined, rows: readonly A
   const sources = useMemo(() => {
     const keys = new Map<string, string>();
     for (const row of rows ?? []) {
-      if (row.family === 'claude' && !row.kiro) continue;
+      const backend = row.family === 'claude' ? (row.kiro ? ACCOUNT_KIND_ENGINE.kiro : null) : row.family;
+      if (!backend) continue;
       const source = routeModelSourceKey(row, versions);
-      if (source !== undefined) keys.set(`${row.family === 'claude' ? 'kirocli' : row.family}:${row.id}`, source);
+      if (source !== undefined) keys.set(`${backend}:${row.id}`, source);
     }
     return keys;
   }, [rows, versions]);
@@ -600,7 +601,7 @@ export function MainApp() {
     window.addEventListener('cosyee:back', onBack);
     return () => window.removeEventListener('cosyee:back', onBack);
   }, [termPrefs.open, closeTerminal]);
-  const [draftEngine, setDraftEngine] = useState<EngineId>('claude');
+  const [draftEngine, setDraftEngine] = useState<EngineId>(DEFAULT_MAIN_ENGINE);
   const [config, setConfig] = useState<SessionConfig>(FALLBACK_CONFIG);
   const [drainState, setDrainState] = useState<DrainStateView>(IDLE_DRAIN_STATE);
   const [openSub, setOpenSub] = useState<{ turnId: string; toolUseId: string } | null>(null);
@@ -1364,7 +1365,7 @@ export function MainApp() {
         setBoot(b);
         setAuthCycle((n) => n + 1);
         if (!selRef.current) {
-          setConfig(savedEngine === 'claude' ? b.defaults : engineDraftConfig(savedEngine));
+          setConfig(usesAccountCatalog(savedEngine) ? b.defaults : engineDraftConfig(savedEngine));
         }
       })
       .catch((e) => {
@@ -1570,8 +1571,11 @@ export function MainApp() {
   const current = sel ? findSession(sel.id) ?? null : null;
   const draftId = sel && isDraft(sel) ? sel.id : null;
   const engine = !sel || draftId ? draftEngine
-    : current?.engine ?? current?.config?.engine ?? configs.current.get(sel.id)?.engine ?? 'claude';
-  const claude = engine === 'claude';
+    : current?.engine ?? current?.config?.engine ?? configs.current.get(sel.id)?.engine ?? DEFAULT_MAIN_ENGINE;
+  const engineInfo = MAIN_ENGINES[engine];
+  const accountCatalog = engineInfo.model.mode === 'account';
+  const implicitAccount = 'implicitHostDefault' in engineInfo;
+  const { bindDraft } = engineInfo.ui;
   const featureControl = useFeatures(!!boot);
   const engineCatalog = useEngineCatalog(!!boot).data;
   const engineSession = useEngineSession(boot ? activeSessionId ?? undefined : undefined);
@@ -1647,7 +1651,7 @@ export function MainApp() {
     if (draft && !returnedDrafts.current.has(id)) {
       // 刷新页面后内存里没有当时的选择，用服务端记下的
       configs.current.set(id, nextConfig);
-      returnedDrafts.current.set(id, { engine: hit?.engine ?? 'claude', ...(hit?.account ? { account: hit.account } : {}) });
+      returnedDrafts.current.set(id, { engine: hit?.engine ?? DEFAULT_MAIN_ENGINE, ...(hit?.account ? { account: hit.account } : {}) });
     }
     const undo = hit?.dot === 'unread' ? optimistic(id, 'dot', null) : undefined;
     api.viewed(id, dir).catch(() => undo?.());
@@ -1671,7 +1675,7 @@ export function MainApp() {
       draftInitRef.current = null;
     }
     setConfig((c) => (
-      nextEngine === 'claude'
+      usesAccountCatalog(nextEngine)
         ? (boot?.defaults ?? FALLBACK_CONFIG)
         : (c.engine === nextEngine ? c : engineDraftConfig(nextEngine))
     ));
@@ -1976,11 +1980,11 @@ export function MainApp() {
    */
   const startInNewSession = useCallback((text: string, dir?: string) => {
     if (authLostRef.current) return;
-    if (!claude && !modelAccountRef.current) {
+    if (!implicitAccount && !modelAccountRef.current) {
       flash('请先选择可用的执行账号');
       return;
     }
-    if (!claude && (!config.model || (modelListRef.current && !modelListRef.current.some(m => m.value === config.model)))) {
+    if (!accountCatalog && (!config.model || (modelListRef.current && !modelListRef.current.some(m => m.value === config.model)))) {
       flash(!modelListRef.current ? '请先刷新模型列表' : modelListRef.current.length ? '请选择可用模型' : '该账号暂无可用模型');
       return;
     }
@@ -1990,16 +1994,16 @@ export function MainApp() {
       workspaces: wsListRef.current,
       isDraft,
       newId: uuid,
-      defaultConfig: claude ? { ...(boot?.defaults ?? FALLBACK_CONFIG), engine }
+      defaultConfig: accountCatalog ? { ...(boot?.defaults ?? FALLBACK_CONFIG), engine }
         : { engine, model: config.model, effort: config.effort },
       setAutoPick: (v) => { autoPick.current = v; },
       setSel,
       setOpenSub,
       setConfig,
       closeDrawer: narrow ? closeDrawer : undefined,
-      send: (target, body) => { dispatchSend({ ...target, account: claude ? undefined : modelAccountRef.current ?? undefined }, rewriteEvolve(body), undefined, undefined, body); },
+      send: (target, body) => { dispatchSend({ ...target, account: implicitAccount ? undefined : modelAccountRef.current ?? undefined }, rewriteEvolve(body), undefined, undefined, body); },
     }, text, dir);
-  }, [boot, narrow, closeDrawer, dispatchSend, engine, claude, config.model, config.effort, flash]);
+  }, [boot, narrow, closeDrawer, dispatchSend, engine, implicitAccount, accountCatalog, config.model, config.effort, flash]);
 
 
   const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
@@ -2105,7 +2109,7 @@ export function MainApp() {
         sentIds.current.delete(sessionId);
         const draft = newDraftId(dir, () => sessionId);
         const selected = selIdRef.current === sessionId;
-        if (selected || draft === sessionId) returnedDrafts.current.set(sessionId, { engine: cfg?.engine ?? 'claude', ...(account ? { account } : {}) });
+        if (selected || draft === sessionId) returnedDrafts.current.set(sessionId, { engine: cfg?.engine ?? DEFAULT_MAIN_ENGINE, ...(account ? { account } : {}) });
         if (selected) {
           saveLastSession({ id: sessionId, cwd: dir, draft: true });
           setSel((cur) => cur?.id === sessionId && !cur.fresh ? { ...cur, fresh: true } : cur);
@@ -2244,7 +2248,7 @@ export function MainApp() {
     const acct = modelAccountRef.current;
     const remember = ({ permissionMode: _pm, ...persistent }: SessionConfig) => {
       api.saveDefaults(persistent, acct).catch(() => { /* 记忆失败不影响使用 */ });
-      if (!claude) {
+      if (!accountCatalog) {
         const key = engine + ':' + (acct ?? '');
         setBoot((b) => b && { ...b, engineConfigs: { ...b.engineConfigs, [key]: persistent } });
       } else setBoot((b) => (b
@@ -2275,12 +2279,12 @@ export function MainApp() {
     remember(c);
     if (draftId && returnedDrafts.current.has(draftId)) configs.current.set(draftId, c);
     // 服务端收到非 Claude 的 config 就会绑定引擎，草稿等首条消息再提交。
-    if (!claude && draftId) return;
+    if (!bindDraft && draftId) return;
     if (!sel) return;
     configs.current.set(sel.id, c);
     // 进程在就立即下发（下一轮生效）；不在则服务端只记下，随下一次 send 带上。无论哪种都要发，服务端据此持久化这个会话的配置
     sendConfig(sel.id, c);
-  }, [sel, view, engine, claude, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
+  }, [sel, view, engine, accountCatalog, bindDraft, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
 
   promptReplyConfigRef.current = { config, onConfigChange };
 
@@ -2384,13 +2388,13 @@ export function MainApp() {
   // 新会话底栏选 / 清执行账号：服务端立即固定并用该账号重新预热（首条消息直接复用预热进程），顺带刷新上下文面板；
   // 失败时退回原来的选择。首条消息仍带上账号，作为兜底
   // 底栏手动选账号与新草稿预选记忆账号共用这一条路径
-  const applyDraftAccount = useCallback((id: string, dir: string, account: string | null) => {
+  const applyDraftAccount = useCallback((id: string, dir: string, draftEngine: EngineId, account: string | null) => {
     const prev = draftAcctRef.current;
     setDraftAcct(account ? { id, account } : null);
     api.setDraftAccount(id, dir, account)
       .then((u) => {
         // 服务端已记为上次新会话账号；值没变时不换 boot 对象，免得白白重渲染
-        setBoot((b) => (b ? withRememberedDraftAccount(b, 'claude', account) : b));
+        setBoot((b) => (b ? withRememberedDraftAccount(b, draftEngine, account) : b));
         if (u) patch((v) => { if (v.id === id) v.context = u; });
       })
       .catch((e) => {
@@ -2401,14 +2405,14 @@ export function MainApp() {
   const pickDraftAccount = useCallback((account: string | null) => {
     if (!sel) return;
     returnedDrafts.current.delete(sel.id);
-    if (claude) {
-      applyDraftAccount(sel.id, sel.cwd, account);
+    if (bindDraft) {
+      applyDraftAccount(sel.id, sel.cwd, engine, account);
       return;
     }
     setDraftAcct(account ? { id: sel.id, account } : null);
     setBoot((b) => (b ? withRememberedDraftAccount(b, engine, account) : b));
     api.saveDraftPrefs({ account: { engine, id: account } }).catch(() => {});
-  }, [sel, claude, engine, applyDraftAccount]);
+  }, [sel, bindDraft, engine, applyDraftAccount]);
 
   // ───────────── 上下文面板 ─────────────
 
@@ -2497,7 +2501,7 @@ export function MainApp() {
   const boundAccount = draftId ? draftPick : current?.account;
   const missingAccount = !draftId && current?.accountMissing;
   const capabilityScope = !authLost && selId && !draftId && selCwd && !missingAccount && !isRemoteHost()
-    && engine !== 'agy'
+    && engineInfo.ui.capabilityPanel
     ? JSON.stringify([selId,selCwd,engine,boundAccount,authCycle]) : null;
   const [managing, setManaging] = useState<string|null>(null);
   const openCapabilities = useCallback(()=>setManaging(capabilityScope),[capabilityScope]);
@@ -2512,12 +2516,12 @@ export function MainApp() {
   }, [modelSource]);
   // 圆环只读目标样本，轮末仍保留由服务端节流的单账号采集。
   const usageId = modelSource?.id;
-  const usageRow = useMemo(() => accountSnapshot?.rows.find(a => a.family === (engine === 'kirocli' ? 'claude' : engine) && a.id === usageId),
-    [accountSnapshot?.rows, engine, usageId]);
+  const usageRow = useMemo(() => accountSnapshot?.rows.find(a => a.family === engineInfo.family && a.id === usageId),
+    [accountSnapshot?.rows, engineInfo.family, usageId]);
   const usageKind = !accountIdentity || authLost || !usageRow || usageRow.disabled || usageRow.login.status !== 'loggedIn' ? null
-    : usageRow.family === 'claude' && !usageRow.api && !usageRow.kiro && !usageRow.codebuddy ? 'claude'
-    : usageRow.family === 'codex' && usageRow.authMode === 'chatgpt' ? 'codex'
-    : usageRow.family === 'agy' ? 'agy' : null;
+    : usageRow.family === 'claude' && (usageRow.api || usageRow.kiro || usageRow.codebuddy) ? null
+    : usageRow.family === 'codex' && usageRow.authMode !== 'chatgpt' ? null
+    : MAIN_ENGINES[usageRow.family].ui.meter === 'none' ? null : usageRow.family;
   const turnSession = activeSessionId && current?.id === activeSessionId && view?.id === activeSessionId
     ? activeSessionId : null;
   // 只传不含身份内容的引用；同一目标的额度更新不能打断正在观察的一轮。
@@ -2540,7 +2544,7 @@ export function MainApp() {
   }, [usageSnapshot]);
   const loadUsage = useCallback(async (refresh: boolean | 'turn') => {
     if (!usageId || !usageKind || !usageRow || authLostRef.current || liveUsageTarget.current !== usageTarget) return null;
-    if (refresh === 'turn' && turnSession && (usageKind === 'claude' || usageKind === 'codex')) {
+    if (refresh === 'turn' && turnSession && MAIN_ENGINES[usageKind].ui.meter === 'turn') {
       // 旧接口只有采集时间，不能区分失败保留值。只通知采集，结果由账号快照下发。
       void api.usage(false, turnSession, usageId, 'turn', usageKind).catch(() => {});
     }
@@ -2564,11 +2568,11 @@ export function MainApp() {
   const modelSourceKey = useCallback((row: AccountRow | undefined) => JSON.stringify([row?.login.status, row?.login.lastLoginAt,
     row?.family === 'claude' ? [row.api, row.kiro?.models, row.codebuddy?.accountId]
       : row?.family === 'pi' ? row.provider : null]), []);
-  const piModelKey = engine === 'pi' && modelAccount ? engineAccounts.pi?.modelKeys?.get(modelAccount) : undefined;
-  const modelKey = useMemo(() => piModelKey ?? modelSourceKey(usageRow), [piModelKey, usageRow, modelSourceKey]);
+  const dynamicKey = engineInfo.model.mode === 'dynamic' && modelAccount ? sessionAccounts?.modelKeys?.get(modelAccount) : undefined;
+  const modelKey = useMemo(() => dynamicKey ?? modelSourceKey(usageRow), [dynamicKey, usageRow, modelSourceKey]);
   const engineData = useEngineData(engine, modelAccount, modelKey, accountIdentity);
-  const rewindEnabled = engineView ? canUse(engineView.capabilities, 'rewind') : engineData.caps ? engineData.caps.rewind !== false : claude || engine === 'pi';
-  const canForkMessage = engineView ? canUse(engineView.capabilities, 'fork') : engine !== 'agy' && (engineData.caps?.fork ?? (claude || engine === 'pi'));
+  const rewindEnabled = engineView ? canUse(engineView.capabilities, 'rewind') : engineData.caps ? engineData.caps.rewind !== false : engineInfo.ui.rewind;
+  const canForkMessage = engineView ? canUse(engineView.capabilities, 'fork') : engineInfo.ui.acceptCatalogFork && (engineData.caps?.fork ?? engineInfo.ui.messageFork);
   modelAccountRef.current = modelAccount;
   const modelLists = useMemo(() => new Map<string, CliModelList & { key: string }>(), [accountIdentity]);
   const [modelListTick, setModelListTick] = useState(0);
@@ -2577,16 +2581,16 @@ export function MainApp() {
     setModelListTick((n) => n + 1);
   }, [modelLists]);
   const modelList = useMemo<readonly ModelListItem[] | null | undefined>(() => {
-    if (!claude) return engineData.models;
+    if (!accountCatalog) return engineData.models;
     const cached = modelAccount ? modelLists.get(modelAccount) : undefined;
     return cached?.key === modelKey ? cached.models : null;
-  }, [claude, engineData.models, modelAccount, modelKey, modelLists, modelListTick]);
+  }, [accountCatalog, engineData.models, modelAccount, modelKey, modelLists, modelListTick]);
   modelListRef.current = modelList;
   // 退回来的草稿按发送时的模型和强度恢复，压过账号记忆
   const returned = draftId && modelAccount && returnedDrafts.current.get(draftId)?.engine === engine
     ? configs.current.get(draftId) : undefined;
   // 记忆仅展示；仍需按主线规则用已加载的可用列表校验草稿。
-  const rememberedModel = !claude && modelAccount && !modelList && (!sel || draftId)
+  const rememberedModel = !accountCatalog && modelAccount && !modelList && (!sel || draftId)
     ? returned ?? boot?.engineConfigs?.[`${engine}:${modelAccount}`] ?? boot?.engineConfigs?.[`${engine}:`] : undefined;
   // 新会话默认按当前主代理类型恢复上次用的账号（已删除 / 停用 / 未登录则安全回退到默认账号）；
   // 每个「草稿:主代理类型」只初始化一次（draftInitRef 防止重复请求），用户清掉后不再填回。
@@ -2622,9 +2626,9 @@ export function MainApp() {
     }
     const pre = draftPreselect(rememberedDraftAccountForEngine(boot, engine), sessionAccounts.list);
     if (!pre) return;
-    if (claude && pre.sync) applyDraftAccount(draftId, sel.cwd, pre.account);
+    if (bindDraft && pre.sync) applyDraftAccount(draftId, sel.cwd, engine, pre.account);
     else setDraftAcct({ id: draftId, account: pre.account });
-  }, [claude, engine, draftId, sel, boot, sessionAccounts, applyDraftAccount]);
+  }, [bindDraft, engine, draftId, sel, boot, sessionAccounts, applyDraftAccount]);
   const changeDraftEngine = (next: EngineId) => {
     if (next === engine) return;
     if (draftId) returnedDrafts.current.delete(draftId);
@@ -2633,25 +2637,25 @@ export function MainApp() {
     draftInitRef.current = null;
     setDraftEpoch((n) => n + 1);
     setConfig((c) => ({
-      ...(next === 'claude' ? boot?.defaults ?? FALLBACK_CONFIG : engineDraftConfig(next)),
+      ...(usesAccountCatalog(next) ? boot?.defaults ?? FALLBACK_CONFIG : engineDraftConfig(next)),
       engine: next, permissionMode: c.permissionMode,
     }));
     setBoot((b) => (b ? withRememberedDraftEngine(b, next) : b));
     api.saveDraftPrefs({ lastDraftEngine: next }).catch(() => {});
   };
-  const accountConfigs = boot ? (claude ? boot.accountConfigs : boot.engineConfigs) ?? NO_ACCOUNT_CONFIGS : undefined;
+  const accountConfigs = boot ? (accountCatalog ? boot.accountConfigs : boot.engineConfigs) ?? NO_ACCOUNT_CONFIGS : undefined;
   const draftConfigs = useMemo(() => accountConfigs && returned
-    ? { ...accountConfigs, [claude ? modelAccount! : `${engine}:${modelAccount}`]: returned }
-    : accountConfigs, [accountConfigs, returned, claude, engine, modelAccount]);
+    ? { ...accountConfigs, [accountCatalog ? modelAccount! : `${engine}:${modelAccount}`]: returned }
+    : accountConfigs, [accountConfigs, returned, accountCatalog, engine, modelAccount]);
   // 草稿的有效账号变了：选回该账号记忆的模型，没有记忆时按该账号可选模型兜底
   useDraftModelMemory({
     engine,
-    draftId: !sel && !claude ? 'unsaved' : draftId,
+    draftId: !sel && !accountCatalog ? 'unsaved' : draftId,
     account: modelAccount,
     memory: draftConfigs,
     list: modelList,
     map: modelMap,
-    loading: !claude && engineData.loading,
+    loading: !accountCatalog && engineData.loading,
     epoch: draftEpoch,
     fallback: boot?.defaults ?? null,
     setConfig,
@@ -2690,23 +2694,29 @@ export function MainApp() {
     key: string; refresh: boolean; request: Promise<boolean>; accepts: Set<() => boolean>;
   }>(), [modelLists]);
   const claudeRequestsLive = useRef(claudeRequests);
-  const accountRowsRef = useRef(accountSnapshot?.rows);
+  const catalogRows = useMemo(() => {
+    const rows = new Map<string, AccountRow>();
+    for (const row of accountSnapshot?.rows ?? []) {
+      if (row.family === 'claude' && !row.disabled && row.login.status === 'loggedIn') rows.set(row.id, row);
+    }
+    return rows;
+  }, [accountSnapshot?.rows]);
+  const accountRowsRef = useRef<typeof catalogRows | undefined>(catalogRows);
   useLayoutEffect(() => {
     claudeRequestsLive.current = claudeRequests;
     return () => { claudeRequests.clear(); accountRowsRef.current = undefined; };
   }, [claudeRequests]);
   useLayoutEffect(() => {
-    accountRowsRef.current = accountSnapshot?.rows;
+    accountRowsRef.current = catalogRows;
     if (!modelLists.size && !claudeRequests.size) return;
-    const rows = new Map(accountSnapshot?.rows.filter(row => row.family === 'claude' && !row.disabled && row.login.status === 'loggedIn').map(row => [row.id, row]));
-    for (const [id, item] of modelLists) if (modelSourceKey(rows.get(id)) !== item.key) modelLists.delete(id);
-    for (const [id, item] of claudeRequests) if (modelSourceKey(rows.get(id)) !== item.key) claudeRequests.delete(id);
-  }, [accountSnapshot?.rows, claudeRequests, modelLists, modelSourceKey]);
+    for (const [id, item] of modelLists) if (modelSourceKey(catalogRows.get(id)) !== item.key) modelLists.delete(id);
+    for (const [id, item] of claudeRequests) if (modelSourceKey(catalogRows.get(id)) !== item.key) claudeRequests.delete(id);
+  }, [catalogRows, claudeRequests, modelLists, modelSourceKey]);
   const alwaysAccept = () => true;
   const requestClaudeModels = useCallback((accountId: string, refresh = false, accept?: () => boolean) => {
     if (authLostRef.current || claudeRequestsLive.current !== claudeRequests) return Promise.resolve(false);
-    const row = accountRowsRef.current?.find(a => a.family === 'claude' && a.id === accountId);
-    if (row?.family !== 'claude' || row.disabled || row.login.status !== 'loggedIn') return Promise.resolve(false);
+    const row = accountRowsRef.current?.get(accountId);
+    if (!row) return Promise.resolve(false);
     const key = modelSourceKey(row);
     if (!refresh && modelLists.get(accountId)?.key === key) return Promise.resolve(true);
     const pending = claudeRequests.get(accountId);
@@ -2719,9 +2729,9 @@ export function MainApp() {
     const request = api.cliModels({ account: accountId, refresh })
       .then((r) => {
         const active = claudeRequests.get(accountId);
-        const currentRow = accountRowsRef.current?.find(a => a.family === 'claude' && a.id === accountId);
+        const currentRow = accountRowsRef.current?.get(accountId);
         if (authLostRef.current || claudeRequestsLive.current !== claudeRequests || active?.request !== request || active.key !== key ||
-            !currentRow || currentRow.disabled || currentRow.login.status !== 'loggedIn' || modelSourceKey(currentRow) !== key ||
+            !currentRow || modelSourceKey(currentRow) !== key ||
             !hasLiveConsumer(active.accepts) || !Array.isArray(r?.models)) return false;
         storeModels(accountId, key, r);
         return true;
@@ -2746,17 +2756,16 @@ export function MainApp() {
   }, [modelAccount, loadClaudeModels]);
   const openModels = useCallback(() => {
     if (!modelAccount) return;
-    if (claude) void loadClaudeModels(modelAccount);
+    if (accountCatalog) void loadClaudeModels(modelAccount);
     else void engineData.refresh(false);
-  }, [claude, modelAccount, loadClaudeModels, engineData.refresh]);
+  }, [accountCatalog, modelAccount, loadClaudeModels, engineData.refresh]);
   const claudeSubagentModels = useMemo(() => {
     const out: Record<string, ClaudeAccountModels> = {};
-    const rows = new Map(accountSnapshot?.rows.filter(row => row.family === 'claude' && !row.disabled && row.login.status === 'loggedIn').map(row => [row.id, row]));
     for (const acc of accounts?.list ?? []) {
       const m = acc.api?.models ?? acc.kiro?.models;
       const cached = modelLists.get(acc.id);
       const pending = claudeRequests.get(acc.id);
-      const key = cached || pending ? modelSourceKey(rows.get(acc.id)) : undefined;
+      const key = cached || pending ? modelSourceKey(catalogRows.get(acc.id)) : undefined;
       out[acc.id] = {
         list: cached && cached.key === key ? cached.models : null,
         map: hasModelMapping(m) ? m! : null,
@@ -2765,7 +2774,7 @@ export function MainApp() {
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accounts, accountSnapshot?.rows, modelLists, modelSourceKey, modelListTick, claudeLoadingTick, claudeRequests]);
+  }, [accounts, catalogRows, modelLists, modelSourceKey, modelListTick, claudeLoadingTick, claudeRequests]);
   const { delegateEpoch, setDelegateModels, delegateModels, loadDelegateModels } = useDelegateModels(accountIdentity, accountSnapshot?.rows, authLostRef);
   const taskAccounts = subagents?.accounts;
   const taskDefaults = subagents?.defaultAccounts;
@@ -2995,11 +3004,11 @@ export function MainApp() {
       flash(proxyLockRef.current);
       return false;
     }
-    if ((!claude || draftPick) && (!sel || draftId) && !modelAccount) {
+    if ((!implicitAccount || draftPick) && (!sel || draftId) && !modelAccount) {
       flash('请先选择可用的执行账号');
       return false;
     }
-    if (!claude && (!sel || draftId)) {
+    if (!accountCatalog && (!sel || draftId)) {
       if (!Array.isArray(modelList)) {
         void engineData.refresh(false);
         if (composerRef.current?.hasContent() || quotes.length) sendWhenReady(rememberedModel?.model || config.model);
@@ -3024,7 +3033,7 @@ export function MainApp() {
       return false;
     }
     return true;
-  }, [activeSessionId, current, acctUi.openDialog, claude, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
+  }, [activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
     quotes.length, rememberedModel, sendWhenReady, reviewPlanId, intentId]);
   const toolDraft = useToolDraft(
     {
@@ -3916,7 +3925,7 @@ export function MainApp() {
           previewRawUrl={api.previewRawUrl}
           slashCommands={slashCommands}
           skills={skills}
-          config={claude ? config : { ...config, engine, ultracode: false,
+          config={engineInfo.ui.ultracode ? config : { ...config, engine, ultracode: false,
             ...(rememberedModel && { model: rememberedModel.model, effort: rememberedModel.effort }) }}
           onConfigChange={onConfigChange}
           loadUsage={loadUsage}
@@ -3924,10 +3933,10 @@ export function MainApp() {
           usageSnapshot={usageSnapshot}
           disabled={!!view?.loading}
           lock={proxyLock}
-          ultracodeAvailable={claude ? view?.applied?.ultracodeAvailable : false}
+          ultracodeAvailable={engineInfo.ui.ultracode ? view?.applied?.ultracodeAvailable : false}
           modelMap={modelMap}
           modelList={modelList}
-          onRefreshModels={claude ? refreshModels : engineData.refresh}
+          onRefreshModels={accountCatalog ? refreshModels : engineData.refresh}
           footLeft={showWorkspacePicker ? (
             // 只在新会话（还没发出第一条消息）时显示；会话开始后工作空间与账号就固定了
             narrow ? (
@@ -4351,7 +4360,7 @@ export function MainApp() {
           <Suspense fallback={<ContextSkeleton />}>
             <ContextPanel
               onCapabilities={capabilityScope ? openCapabilities : undefined}
-              showClaudeControls={claude}
+              showClaudeControls={engineInfo.tools.route === 'sdk'}
               hidden={!ctxVisible}
               sessionId={sel?.id ?? null}
               usage={overlayUsage}

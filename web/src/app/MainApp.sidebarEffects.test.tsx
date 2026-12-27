@@ -7,6 +7,10 @@ import { api, socket } from '../core/api';
 import { accountStore } from '../core/accounts';
 import { hasOpenLayer } from '../ui/sidebar/useDismiss';
 import { mockQuota } from '../dev/accountSnapshotMock';
+import { engineApi } from '../engine/client';
+import * as data from './useEngineData';
+import { Composer } from '../ui/composer/Composer';
+import * as flow from '../ui/flow/ConversationView';
 import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
 import { MainApp, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
@@ -147,6 +151,32 @@ describe('主会话轮末额度', () => {
     const connections = WebSocket;
     vi.unstubAllGlobals();
     expect(connections).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['claude', 'none', true, true], ['agy', 'none', false, false], ['codex', 'none', false, false], ['pi', 'none', true, true],
+    ['codebuddy', 'none', false, false], ['dsh', 'none', false, false], ['kirocli', 'none', false, false],
+    ['agy', 'catalog', true, false], ['codex', 'catalog', true, true], ['pi', 'disabled', false, false],
+    ['agy', 'session', false, true], ['claude', 'session', false, true],
+  ] as const)('%s 能力来源 %s 时的回退与消息分叉', async (engine, source, rewind, fork) => {
+    if (source !== 'none') {
+      const enabled = source !== 'disabled';
+      vi.spyOn(data, 'useEngineData').mockReturnValue({ models: undefined, loading: false, error: false, refresh: async () => {},
+        caps: { rewind: enabled ? 'native' : false, fork: enabled, compact: 'host', steer: false, images: false, controlRequests: [] } });
+    }
+    if (source === 'session') {
+      vi.spyOn(engineApi, 'session').mockResolvedValue({
+        info: { account: { machine: 'local', type: engine, accountId: 'default' } }, capabilities: [{ id: 'fork', version: 1 }],
+      } as Awaited<ReturnType<typeof engineApi.session>>);
+    }
+    const composer = vi.spyOn(Composer as typeof Composer & { render: typeof Composer }, 'render');
+    const conversation = vi.spyOn(flow, 'ConversationView');
+    await mount([claude()], { engine });
+    expect(composer.mock.calls.at(-1)![0].rewindEnabled).toBe(rewind);
+    await emit({ t: 'stop', sessionId: session.id, info: { kind: 'rate_limit', reason: 'mock', attempts: 0, state: 'stopped', at, undelivered: 'm1' } });
+    const props = conversation.mock.calls.at(-1)![0];
+    expect(!!props.onFork).toBe(fork);
+    expect(!!props.onForkAfter).toBe(fork);
   });
 
   it('单工作空间：目录通知延后重拉两项，侧栏通知立即重拉五项，两个队列独立', async () => {

@@ -214,8 +214,8 @@
     },
     {
       "file": "web/src/app/MainApp.tsx",
-      "count": 24,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
+      "count": 6,
+      "reason": "账号快照联合类型判别：Claude 族拆 Kiro 委派、过滤 CLI 目录、读取映射，Pi 读取提供商，Claude 与 Codex 分别核对订阅认证"
     },
     {
       "file": "web/src/app/useDraftModelMemory.ts",
@@ -226,11 +226,6 @@
       "file": "web/src/app/useEngineData.ts",
       "count": 3,
       "reason": "Pi 模型缓存含提供商与版本；Claude 行还要投影共享的 Kiro 账号"
-    },
-    {
-      "file": "web/src/app/useSessionAccount.tsx",
-      "count": 2,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     },
     {
       "file": "web/src/core/accountView.ts",

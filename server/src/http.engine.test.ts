@@ -4,17 +4,24 @@ import { expect, it } from 'vitest';
 import { DELEGATE_ACCOUNT_GROUPS, backendForGroup, handoffPrefKey } from '@cosyee/shared';
 import { createHandler, type HttpDeps } from './http.js';
 
-function fixture() {
+function fixture(sessionEngine?: string) {
   const calls: unknown[] = [];
   const handler = createHandler({
     port: () => 12345, agentToken: 'mock',
+    accounts: {},
     store: {
+      setLastDraftAccount: (account: string) => calls.push(`remember:${account}`),
       state: { defaults: { model: 'sonnet' }, accounts: { list: [{ id: 'shared01' }] }, kirocliAccounts: { list: [] } },
       rememberModelChoice: () => calls.push('account'),
       rememberEngineChoice: (engine: string) => calls.push(engine),
       setHandoffPref: (key: string) => calls.push(key),
     },
     manager: {
+      engineIdOf: () => sessionEngine,
+      sessionConfigOf: () => ({}),
+      isQuotaCompactActive: () => true,
+      setDraftAccount: () => ({}),
+      setStopOnReset: () => { calls.push('compact'); return { ok: true }; },
       validateEngineModels: (engine: string) => { calls.push(`validate:${engine}`); },
       engineList: (_account: string, _refresh: boolean, engine: string) => { calls.push(`load:${engine}`); return []; },
       createDraft: (_id: string, _cwd: string, config: unknown) => { calls.push(config); },
@@ -41,11 +48,19 @@ it.each([
   ['dsh', ['validate:dsh'], 'dsh', 'default', 200, 'dsh:default'],
   ['kirocli', ['validate:kirocli'], 'kirocli', 'default', 200, 'kirocli:default'],
 ] as const)('%s 草稿准备、默认配置、交接键和刷新权限', async (engine, prep, owner, effort, refresh, key) => {
-  const { request, calls } = fixture();
+  const { request, calls } = fixture(engine);
   expect((await request('/api/sessions', { engine, cwd: '/mock' })).status).toBe(200);
   expect(calls.splice(0)).toEqual([...prep, owner === 'account' ? { engine, model: 'sonnet' } : { engine }]);
   expect((await request('/api/defaults', { engine, model: 'sonnet', effort })).status).toBe(200);
-  expect(calls).toEqual(owner === 'account' ? ['account'] : [`validate:${engine}`, owner]);
+  const validation = owner === 'account' ? [] : [`validate:${engine}`];
+  expect(calls.splice(0)).toEqual([...validation, owner]);
+  const compact = { account: 'default', model: 'sonnet' };
+  expect((await request('/api/sessions/s1/retry-action', { action: 'compact', compact })).status).toBe(200);
+  expect(calls.splice(0)).toEqual([...validation, 'compact']);
+  expect(await request('/api/sessions/s1/account', { ...compact, effort })).toEqual({ status: 409, result: { error: '会话正在压缩并切回原账号' } });
+  expect(calls.splice(0)).toEqual(validation);
+  expect((await request('/api/sessions/s1/draft-account', { cwd: '/mock', account: 'default' })).status).toBe(200);
+  expect(calls.splice(0)).toEqual(owner === 'account' ? ['remember:default'] : []);
   expect(handoffPrefKey(engine, 'default')).toBe(key);
   for (const url of [`/api/engines?engine=${engine}`, `/api/delegate/models?backend=${engine}`]) {
     expect((await request(`${url}&refresh=1`)).status).toBe(refresh);
