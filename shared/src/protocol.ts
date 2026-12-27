@@ -58,6 +58,7 @@ const hostedTools = { route: 'host', privateMcp: false, unknownMcp: false, optio
 /** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
 export const MAIN_ENGINES = {
   claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1,
+    extraGroups: ['api', 'kiro'],
     ledger: { billing: 'directory', missing: null, pointScope: 'global', credits: 'standard' },
     tools: { ...hostedTools, route: 'sdk', privateMcp: true, unknownMcp: true },
     routing: { effort: 'standard', task: 'session', mcp: 'native', inheritParent: true }, implicitHostDefault: true, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
@@ -71,7 +72,7 @@ export const MAIN_ENGINES = {
     routing: { effort: 'extended', task: 'delegate', mcp: ['stdio', 'http'], inheritParent: false }, model: { mode: 'extended' } },
   pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6,
     ledger: { billing: 'account', missing: 'reasoning', pointScope: 'session', credits: 'standard' },
-    vaultImageRoute: true, tools: { ...hostedTools, route: 'native', optionalLs: true },
+    sessionOnlyModelRefresh: true, vaultImageRoute: true, tools: { ...hostedTools, route: 'native', optionalLs: true },
     routing: { effort: 'legacy', task: 'delegate', mcp: [], inheritParent: false }, model: { mode: 'dynamic' } },
   codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4,
     ledger: { billing: 'subscription', missing: null, pointScope: 'session', credits: 'points' },
@@ -87,6 +88,7 @@ export const MAIN_ENGINES = {
     routing: { effort: 'absent', task: 'delegate', mcp: ['stdio', 'http', 'sse'], inheritParent: false }, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', model: { mode: 'defaultOnly' } },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
+export const DEFAULT_MAIN_ENGINE = 'claude' satisfies MainEngineId;
 export interface VmCliStatus {
   state: 'unknown' | 'missing' | 'installing' | 'failed' | 'current' | 'old' | 'fallback';
   version?: string;
@@ -133,7 +135,12 @@ export function ledgerPolicy(source: string | null | undefined) {
 
 /** 旧会话没有 engine 时使用账号目录（含映射和内置模型）。 */
 export function mainModelPolicy(engine?: MainEngineId) {
-  return MAIN_ENGINES[engine ?? 'claude'].model;
+  return MAIN_ENGINES[engine ?? DEFAULT_MAIN_ENGINE].model;
+}
+
+type AccountCatalogEngine = { [K in MainEngineId]: (typeof MAIN_ENGINES)[K]['model']['mode'] extends 'account' ? K : never }[MainEngineId];
+export function hasAccountCatalog(engine: MainEngineId): engine is AccountCatalogEngine {
+  return mainModelPolicy(engine).mode === 'account';
 }
 
 /** 主会话配置里的思考强度是否合法，不核对具体模型。'default' 表示跟随模型默认，不发给引擎；Kiro 没有思考强度，只有它 */
@@ -529,12 +536,12 @@ export function scheduledViaSession(backend: string): boolean {
 
 /** 委派账号类型（group 唯一决定 backend） */
 export type DelegateAccountGroup = DelegateBackendId | 'api' | 'kiro';
-export const DELEGATE_ACCOUNT_GROUPS: readonly DelegateAccountGroup[] = DELEGATE_BACKEND_IDS.flatMap<DelegateAccountGroup>(
-  id => id === 'claude' ? [id, 'api', 'kiro'] : [id],
-);
-export const DELEGATE_GROUP_BACKEND = Object.fromEntries(DELEGATE_ACCOUNT_GROUPS.map(group =>
-  [group, group === 'api' || group === 'kiro' ? 'claude' : group],
-)) as Readonly<Record<DelegateAccountGroup, DelegateBackendId>>;
+const delegateGroups = DELEGATE_BACKEND_IDS.flatMap(id => {
+  const entry = MAIN_ENGINES[id];
+  return [id, ...('extraGroups' in entry ? entry.extraGroups : [])].map(group => [group, id] as const);
+});
+export const DELEGATE_ACCOUNT_GROUPS: readonly DelegateAccountGroup[] = delegateGroups.map(([group]) => group);
+export const DELEGATE_GROUP_BACKEND = Object.fromEntries(delegateGroups) as Readonly<Record<DelegateAccountGroup, DelegateBackendId>>;
 export function isDelegateAccountGroup(v: unknown): v is DelegateAccountGroup {
   return typeof v === 'string' && (DELEGATE_ACCOUNT_GROUPS as readonly string[]).includes(v);
 }
@@ -3093,7 +3100,7 @@ export interface HandoffProgress {
 }
 
 export function handoffPrefKey(engine: SessionConfig['engine'], account: string) {
-  return !engine || engine === 'claude' ? account : engine + ':' + account;
+  return !engine || (isMainEngineId(engine) && hasAccountCatalog(engine)) ? account : engine + ':' + account;
 }
 
 /**

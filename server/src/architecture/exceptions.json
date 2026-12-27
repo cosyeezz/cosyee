@@ -174,8 +174,8 @@
     },
     {
       "file": "server/src/http.ts",
-      "count": 14,
-      "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
+      "count": 1,
+      "reason": "交接偏好按账号族查库，Claude 族（含 Kiro CLI）的旧字段名是 accounts 而非 claudeAccounts"
     },
     {
       "file": "server/src/ledger/collect/codex.ts",
@@ -211,11 +211,6 @@
       "file": "server/src/workspaces.ts",
       "count": 14,
       "reason": "旧路线迁移、草稿和账号配置分库存储及默认字段省略；图片整理准入归隔离文本批次"
-    },
-    {
-      "file": "shared/src/protocol.ts",
-      "count": 2,
-      "reason": "前后端共享常量与类型按引擎名映射，统一到引擎元数据表后清除"
     },
     {
       "file": "web/src/app/MainApp.tsx",
