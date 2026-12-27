@@ -79,6 +79,24 @@ it('停机时即使隔离目录有凭据也不播种登录观测，启动后才�
   expect(store.accountDb.get(key)?.observation?.login.status).toBe('loggedIn');
 });
 
+it.each(['成功', '失败'])('余额请求期间只换位置，迟到的%s不回写', async result => {
+  const { store, key } = fixture();
+  const db = store.accountDb;
+  db.write([{ op: 'patch', key: { family: 'dsh', id: 'local001' }, patch: { identityHash: hashDshApiKey('other') } }]);
+  const before = db.get(key)!;
+  const guest = vi.fn(async () => {
+    db.setPlace(key, 'host');
+    if (result === '失败') throw fault('INTERNAL', '断网');
+    return Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '8' }] });
+  });
+  const acc = new DshAccounts({ store, vmRunning: () => true, vmFetch: guest });
+  onTestFinished(() => acc.dispose());
+  const refreshed = await acc.refreshSnapshot(key.id, before.generation, new AbortController().signal);
+  expect(guest).toHaveBeenCalledOnce();
+  expect(db.get(key)).toEqual({ ...before, place: 'host' });
+  expect(refreshed).toBe(false);
+});
+
 it('余额请求期间换用目标位置已有账号，旧账号的结果不能写回', async () => {
   const { store, key } = fixture();
   const target = { family: 'dsh', id: 'local001' } as const;

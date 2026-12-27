@@ -8,6 +8,7 @@ import {
   fault, type DriverContext, type DriverStart, type EgressBindings, type EngineDriver, type Link,
   type SandboxHost,
 } from '../contract.js';
+import { forwardFetch } from './forward.js';
 import { createEngineRegistry, type RuntimeRegistry, type SandboxClient } from './index.js';
 import { fakeAdapter } from './fake-adapter.js';
 import { memoryPair } from './fake-link.js';
@@ -164,6 +165,19 @@ function nextData(socket: Socket) {
 }
 
 describe('账号放置', () => {
+  it('响应体读取出错与取消同时发生只释放一次', async () => {
+    const release = vi.fn();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(c) { source = c; } });
+    const response = await forwardFetch({ enter: async () => release }, ref, undefined, async () => new Response(body));
+    const reader = response.body!.getReader();
+    const pending = reader.read();
+    source.error(new Error('断流'));
+    await expect(reader.cancel()).rejects.toThrow('断流');
+    expect((await pending).done).toBe(true);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
   it.each(['read', 'cancel'])('后台响应体 %s 前保持租约，结束后只释放一次', async action => {
     const f = setup();
     const release = vi.fn();

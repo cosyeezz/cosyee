@@ -73,6 +73,11 @@ export class EngineFault extends Error {
   }
 }
 
+// 请求失败后虚拟机可能已经重启；超时也会报 CANCELLED，不能据此判断停机。
+export function vmStopped(error: unknown) {
+  return error instanceof EngineFault && error.code === 'vm_not_running';
+}
+
 export function fault(
   code: EngineErrorCode,
   message: string,
