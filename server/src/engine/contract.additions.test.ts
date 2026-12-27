@@ -9,7 +9,6 @@ import type {
 import type { EngineSession, ResourceRequest } from './contract.js';
 import type { RegistryOptions } from './runtime/index.js';
 import type { Session } from './runtime/session.js';
-import type { QueuedMessageHeldReason, QueuedMessageState } from '../claude/queueStore.js';
 import { fixture } from './runtime/fake-adapter.js';
 import { testResourceRequest } from './testing/specFixture.js';
 
@@ -28,9 +27,9 @@ type _Checks = [
   // 快照展示真实原因，旧版可读的 heldReason 只存 compact / restart。
   Expect<Equal<NonNullable<QueueItem['held']>, 'compact' | 'restart' | 'handoff' | 'env' | 'switch' | 'binding'>>,
   Expect<Equal<EngineQueueItem['heldReason'], Exclude<QueueItem['held'], 'handoff' | 'env' | 'switch' | 'binding'>>>,
-  Expect<Equal<NonNullable<EngineQueueItem['heldReason']>, QueuedMessageHeldReason>>,
-  Expect<Equal<EngineQueueItem['state'], QueuedMessageState | undefined>>,
-  Expect<Equal<NonNullable<EngineQueueItem['state']>, QueuedMessageState>>,
+  Expect<Equal<NonNullable<EngineQueueItem['heldReason']>, 'compact' | 'restart'>>,
+  Expect<Equal<EngineQueueItem['state'], 'pending' | 'started' | 'held' | undefined>>,
+  Expect<Equal<NonNullable<EngineQueueItem['state']>, 'pending' | 'started' | 'held'>>,
   Expect<Equal<EngineQueueItem['source'], EngineMessage['source']>>,
   Expect<CosyeeUserEvent['source'] extends EngineQueueItem['source'] ? true : false>,
   Expect<Equal<ResourceRequest['permissionMode'], EngineSettings['permissionMode']>>,
@@ -107,7 +106,7 @@ describe('契约只增类型', () => {
       .toEqualTypeOf<'waiting' | 'check' | 'compact' | 'restore' | 'inject' | undefined>();
     expectTypeOf<EngineCompaction['phase']>().toEqualTypeOf<'running' | 'done' | 'failed'>();
     expectTypeOf<EngineQueueItem['heldReason']>().toEqualTypeOf<Exclude<QueueItem['held'], 'handoff' | 'env' | 'switch' | 'binding'>>();
-    expectTypeOf<NonNullable<EngineQueueItem['state']>>().toEqualTypeOf<QueuedMessageState>();
+    expectTypeOf<NonNullable<EngineQueueItem['state']>>().toEqualTypeOf<'pending' | 'started' | 'held'>();
     expectTypeOf<ResourceRequest['permissionMode']>().toEqualTypeOf<EngineSettings['permissionMode']>();
     expectTypeOf<RegistryOptions['onEvent']>()
       .toEqualTypeOf<((sessionId: string, event: EngineEvent) => void) | undefined>();
@@ -122,7 +121,7 @@ describe('契约只增类型', () => {
     const badOrigin: EngineCompaction = { phase: 'running', trigger: 'auto', origin: 'auto' };
     // @ts-expect-error stage 不能取新 phase 的值
     const badStage: EngineCompaction = { phase: 'running', trigger: 'auto', stage: 'done' };
-    // @ts-expect-error state 取值对齐 queueStore
+    // @ts-expect-error state 只接受运行库定义的状态
     const badState: EngineQueueItem = { messageId: 'm', content: [], mode: 'queue', at: 1, state: 'running' };
     // @ts-expect-error status.code 必须是错误码
     const badCode: ServerMsg = { t: 'status', sessionId: 's', status: 'idle', code: 42 };

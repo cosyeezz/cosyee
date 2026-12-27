@@ -60,7 +60,7 @@ paths:
 
 ## 踩坑
 
-- 业务幂等靠三层：`mail_in` 主键去重网络/本机重复入箱；`Manager.deliveredSessionMsgs`（进程内）加 queueStore / runner 排队项按 msgId 查重，防临时失败重试与重分发产生重复轮次。进程在 `sendInternal` 之后、`markMailInProcessed` 之前被杀的窄窗口里，重启后若该消息已离开 queueStore，仍可能重投一次。
+- `mail_in` 主键去重网络和本机重复入箱，主会话信箱按会话和固定消息编号持久去重。受理后、`markMailInProcessed` 前断电，重启重放仍用原编号，只补登记，不重复开轮。跨机任务另在消息元数据中保留来源机器。
 - 发给有信箱但没有 session.msg 的旧版对端：对端信封校验返回 400，原先只有 404 算永久失败，400 被当临时错误无限重试，发送方永远收不到失败通知 → 发件箱把 400 也标永久失败（`MAIL_REJECTED_ERROR`）。
 
 ## 关键变更

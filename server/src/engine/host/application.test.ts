@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
-import { QueueStore } from '../../claude/queueStore.js';
+import { seedLegacyQueue } from '../testing/legacyQueue.js';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
@@ -34,7 +34,6 @@ function fixture(withConfig = false, openMailbox = false) {
   };
   const dots = new DotState(store);
   const stops = new StopStore(store);
-  const queueStore = new QueueStore(dir);
   const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
   const database = join(dir, 'saved.sqlite');
   const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
@@ -43,18 +42,18 @@ function fixture(withConfig = false, openMailbox = false) {
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });
-  return { manager, dir, dual, database, engines, sessionStore, options, stops, queueStore, dots, state: store };
+  return { manager, dir, dual, database, engines, sessionStore, options, stops, dots, state: store };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue without starting a sender', async engine => {
-  const { manager, dir, dual, engines, queueStore } = fixture(false, true);
+  const { manager, dir, dual, engines } = fixture(false, true);
   const { store } = dual.local;
   const send = vi.fn();
   const deliver = vi.spyOn(dual.local.mailbox['delivery'], 'prepare');
   try {
     if (engine === 'codex') engines.set(id, { engine, accountId: 'dev' });
-    queueStore.upsert(id, { id: 'old', text: 'old', createdAt: 1, state: 'held', heldReason: 'restart', mode: 'later' });
+    seedLegacyQueue(dir, id, [{ id: 'old', text: 'old', createdAt: 1, state: 'held', heldReason: 'restart', mode: 'later' }]);
     await manager.startRecovery();
     await manager['subscribe']({ send }, id);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', items: [expect.objectContaining({ id: 'old' })] }));
@@ -93,7 +92,7 @@ it('hands restart messages to the runtime during an active compact, and refuses 
 
 it('recovers only an idle restart queue on boot and cancels a forgotten session before its timer fires', async () => {
   vi.useFakeTimers();
-  const { manager, dir, dual, queueStore, sessionStore } = fixture(true, true);
+  const { manager, dir, dual, sessionStore } = fixture(true, true);
   const { store } = dual.local;
   const { mailbox } = dual.local;
   const resume = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
@@ -102,14 +101,14 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
   try {
     for (const sid of ids) {
       store.save({ sessionId: sid, engine: 'claude', cwd: dir, account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
-      queueStore.upsert(sid, msg);
+      seedLegacyQueue(dir, sid, [msg]);
       sessionStore.setConfig(sid, { ...config });
     }
     const reserved = ids[2]!;
     const item = { messageId: msg.id, content: [{ type: 'text' as const, text: msg.text }], mode: 'queue' as const, at: 42 };
     store.enqueue(reserved, item);
     expect(store.receipts.reserve(reserved, 'uncertain', [item])).toBeTruthy();
-    queueStore.upsert(ids[3]!, { ...msg, heldReason: 'compact' });
+    seedLegacyQueue(dir, ids[3]!, [{ ...msg, heldReason: 'compact' }]);
     await Promise.all([manager.startRecovery(), manager.startRecovery()]);
     // 未决回执优先占用首个恢复名额，普通 restart 队列随后错峰。
     expect(resume).not.toHaveBeenCalled();

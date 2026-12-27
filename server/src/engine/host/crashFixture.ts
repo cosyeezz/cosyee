@@ -11,7 +11,6 @@ import { CollabDb } from '../../collab/db.js';
 import { Mailbox } from '../../collab/mailbox.js';
 import { SessionMessenger } from '../../collab/sessionMsg.js';
 import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
-import { QueueStore } from '../../claude/queueStore.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../../paths.js';
 import { Sessions } from '../../sessions.js';
@@ -250,7 +249,7 @@ export interface FakeVmController {
   readonly vm: VmHost;
 }
 export interface Host {
-  manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
+  manager: Manager; dual: DualApplication; stops: StopStore; dots: DotState;
   sessionStore: SessionStore; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
@@ -511,7 +510,6 @@ export function crashFixture(
     const boundTo = (id: string) => sessionStore.boundClaudeAccount(id) ?? defaultAccountId;
     const dots = new DotState(state);
     const stops = new StopStore(state);
-    const queues = new QueueStore(dir);
     const sessions = new Sessions(dots);
     const accounts = {
       listAsync: async () => ({ list: accountIds.map(({ id, label }) => ({ id, label, loggedIn: true, active: id === defaultAccountId })) }),
@@ -688,7 +686,7 @@ export function crashFixture(
     };
     const errors = ensureSub(SID);
     let closed: Promise<void> | undefined;
-    const host: Host = { manager, dual, stops, queues, dots, sessionStore, state, mail, mailbox, promptStore, home, cwd, errors,
+    const host: Host = { manager, dual, stops, dots, sessionStore, state, mail, mailbox, promptStore, home, cwd, errors,
       mainMailbox: { host: registered, start },
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },

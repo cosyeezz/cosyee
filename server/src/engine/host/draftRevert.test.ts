@@ -4,15 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
-import { QueueStore } from '../../claude/queueStore.js';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
 import { SessionStore } from '../../session/store.js';
 import { fault } from '../contract.js';
-import { Store, type RecordData } from '../runtime/store.js';
-import { DualApplication } from './application.js';
+import type { RecordData } from '../runtime/store.js';
+import { testDual } from '../testing/testDual.js';
+import type { DualApplication } from './application.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const msgId = (n: number) => `0000000${n}-0000-4000-8000-000000000000`;
@@ -26,11 +26,10 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 function setupDual(dir: string) {
   const database = join(dir, 'engine.sqlite');
-  const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
-  const dual = new DualApplication(options, undefined, database);
-  const store = new Store(database);
-  const forget = vi.fn();
-  dual['runtime'] = { store, registry: { peekLocal: () => ({}), forget }, dispose: async () => store.close() } as never;
+  const dual = testDual({ database });
+  const { store, mailbox } = dual.local;
+  const forget = vi.spyOn(mailbox, 'forget');
+  const options = vi.spyOn(dual, 'local', 'get');
   return { dual, store, forget, options };
 }
 
@@ -49,7 +48,7 @@ function setup(engineAccount?: (engine: unknown, account?: string) => { id: stri
   const discard = vi.spyOn(dual, 'discard');
   const saved = { get: (s: string) => sessionStore.configOf(s) ?? undefined };
   const manager = new Manager({
-    dual, sessionStore, dots, stops, queues: new QueueStore(dir), sessions: new Sessions(dots),
+    dual, sessionStore, dots, stops, sessions: new Sessions(dots),
     engineAccount: engineAccount ?? ((_: unknown, account = 'dev') => ({ id: account, dir })), deferRecover: true, retryPollMs: 0,
   } as never);
   type Made = { context: Parameters<DualApplication['create']>[0]; runner: { shutdown: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn> } };
@@ -128,7 +127,7 @@ describe('新会话首条消息打开失败', () => {
   it('宿主认定账号不可用时再问一次引擎，按没登录、停用或不存在说明', async () => {
     const f = setup(() => null);
     const checkAccount = vi.fn(async () => { throw fault('ACCOUNT_UNAVAILABLE', '这个账号已停用，请启用后重发', { detail: { setup: { need: 'account', type: 'codex', accountId: 'dev' } } }); });
-    f.dual['runtime'] = { store: f.store, registry: { peekLocal: () => ({}), forget: vi.fn(), checkAccount }, dispose: async () => f.store.close() } as never;
+    vi.spyOn(f.dual.local.registry, 'checkAccount').mockImplementation(checkAccount);
     try {
       f.post(1, true, 'codex', 'dev');
       await vi.waitFor(() => expect(f.stops.get(id)?.setup).toMatchObject({ need: 'account', type: 'codex' }));
@@ -268,6 +267,7 @@ describe('新会话首条消息打开失败', () => {
       f.store.save({ ...draftRecord(f.dir), account: { machine: 'local', type: 'claude', accountId: 'dev' } });
       f.store.start(id, oldTurn);
       f.store.end(id, oldTurn, { outcome: 'ok' }, 2);
+      f.options.mockClear();
       f.dual['runtime'] = undefined;
       expect(() => f.manager.validateSessionConfig(id, { engine: 'codex', model: 'm1', effort: 'high' }, true))
         .toThrow('不能更换已有会话引擎');
@@ -342,10 +342,15 @@ it.each(['空草稿', '只有待发消息', '回合进行中', '回合已结束'
       expect(store.firstTurn(id)).toBe(false);
     }
     expect(store.hasTurn(id, oldTurn.turnId)).toBe(turn);
+    const { registry } = dual.local;
+    const session = await registry.session(id);
+    const release = vi.spyOn(registry, 'forget');
     dual.discard(id);
     await Promise.resolve();
     expect(!!store.get(id)).toBe(kept);
     expect(store.hasTurn(id, oldTurn.turnId)).toBe(turn);
     expect(forget).toHaveBeenCalledTimes(kept ? 0 : 1);
+    expect(release).toHaveBeenCalledTimes(kept ? 0 : 1);
+    expect(registry.isCurrent(session)).toBe(kept);
   } finally { await dual.dispose(); }
 });

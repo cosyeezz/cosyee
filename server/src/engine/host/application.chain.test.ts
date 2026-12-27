@@ -9,6 +9,7 @@ import type { TopologyService } from '../../egress/topology.js';
 import type { EngineAdapter } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { Store } from '../runtime/store.js';
+import { seedLegacyQueue } from '../testing/legacyQueue.js';
 import { RuntimePlacement } from '../runtime/placement.js';
 import { CONFIG, crashFixture, SID, until, untilTurn, type Host } from './crashFixture.js';
 
@@ -99,7 +100,7 @@ describe('生产装配：旧队列与热会话', () => {
     const h = f.boot();
     h.send('首轮', M(1), true);
     await untilTurn(h, 'idle', M(1), '首轮没有结束');
-    h.queues.write(SID, [
+    seedLegacyQueue(h.dots.stateDir, SID, [
       { id: M(1), text: '首轮', createdAt: 1, state: 'started', mode: 'later' },
       { id: M(2), text: '旧消息', createdAt: 2, state, mode: 'later', ...(state === 'held' && { heldReason: 'restart' as const }) },
     ]);
@@ -122,7 +123,7 @@ describe('生产装配：旧队列与热会话', () => {
     const h = f.boot();
     h.send('首轮', M(1), true);
     await untilTurn(h, 'idle', M(1), '首轮没有结束');
-    h.queues.write(SID, [
+    seedLegacyQueue(h.dots.stateDir, SID, [
       { id: M(2), text: '前', createdAt: 2, state: 'pending', mode: 'later' },
       { id: M(3), text: '后', createdAt: 3, state: 'held', heldReason: 'restart', mode: 'later' },
     ]);
@@ -205,7 +206,7 @@ describe('生产装配：升级前后恢复资格', () => {
 
   it('只订阅残留队列：完整快照可撤回，不启动命令行', async () => {
     const { f, h } = await seed();
-    h.queues.write(SID, [
+    seedLegacyQueue(h.dots.stateDir, SID, [
       { id: M(2), text: '前\n原文', createdAt: 2, state: 'pending', mode: 'next' },
       { id: M(3), text: '后', createdAt: 3, state: 'held', heldReason: 'restart', mode: 'later' },
     ]);
@@ -230,7 +231,7 @@ describe('生产装配：升级前后恢复资格', () => {
   for (const state of ['pending', 'mixed', 'restart'] as const) {
     it(`决策67 导入 ${state} 后连续两次重启不改变资格`, async () => {
       const { f, h } = await seed();
-      h.queues.write(SID, [
+      seedLegacyQueue(h.dots.stateDir, SID, [
         { id: M(2), text: '前', createdAt: 2, mode: 'later', ...(state === 'restart'
           ? { state: 'held' as const, heldReason: 'restart' as const } : { state: 'pending' as const }) },
         { id: M(3), text: '后', createdAt: 3, mode: 'later', ...(state !== 'pending'
@@ -835,7 +836,7 @@ describe('虚拟机准备、撤回与关闭', () => {
     expect(f.received()).not.toContain('等虚拟机撤回测试');
   });
 
-  it.fails('目标：决策49、66 等虚拟机期间崩溃重启消息不丢，就绪后只发一次', async () => {
+  it('决策49、66 等虚拟机期间崩溃重启消息不丢，就绪后只发一次', async () => {
     const f = activeFixture = mixedFixture();
     const h = f.boot();
     h.bindAccount(SID_VM, 'vm-a');
@@ -855,6 +856,7 @@ describe('虚拟机准备、撤回与关闭', () => {
     const next = f.boot(home);
     next.recover();
     await until(() => f.received().includes('等虚拟机重启不丢'));
+    expect(next.sessionStore.boundClaudeAccount(SID_VM)).toBe('vm-a');
     await settled(next, SID_VM);
     expect(f.received()).toEqual(['等虚拟机重启不丢']);
   });

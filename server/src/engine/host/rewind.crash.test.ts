@@ -72,7 +72,7 @@ it('运行中回退：先停下当前回合，排队的消息一起作废', asyn
   await idle(h);
   expect(users(h)).toEqual([M(1)]);
   expect(h.dual.local.mailbox.queue(SID)).toEqual([]);
-  expect(h.queues.read(SID)).toEqual([]);
+  expect(h.dual.local.store.pending(SID, true)).toEqual([]);
   h.send('继续', M(4));
   await until(() => f.received().includes('继续'));
   await idle(h);

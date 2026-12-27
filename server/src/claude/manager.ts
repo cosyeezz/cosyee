@@ -1262,7 +1262,15 @@ export class Manager {
       permits.clear();
       const planSession = (id: string) => {
         const row = store.get(id);
-        const first = !row ? mailbox.opening(id) : undefined;
+        const first = mailbox.opening(id);
+        // 等环境时可能已登记空壳。同步环境可能直接放行，须在开闸前补齐首条新会话的绑定。
+        if (first?.isNew && first.machine === 'local' && !this.store?.state.deleted[id] &&
+            !this.sessionStore.hasEngineBinding(id) && !this.sessionStore.boundClaudeAccount(id) && this.sessionStore.knownEngineId(id) &&
+            (!row || (row.kind === 'chat' && !row.ephemeral && !row.native && !store.hasAnyTurn(id) && row.cwd === first.cwd &&
+              row.account.machine === first.machine && row.account.type === first.engine && row.account.accountId === first.accountId))) {
+          try { this.sessionStore.bind(id, { engine: first.engine, accountId: first.accountId }); }
+          catch (e) { this.emit(id, { t: 'error', message: e instanceof Error ? e.message : ACCOUNT_UNAVAILABLE }); }
+        }
         const cwd = row?.cwd ?? first?.cwd;
         if (this.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.cwdOf.has(id)) this.cwdOf.set(id, cwd);
@@ -1299,15 +1307,6 @@ export class Manager {
     }
     if (this.shuttingDown) return;
     this.recoveryStarted = true;
-    // 首条受理与 state.json 落盘之间断电：只补缺失的本机新会话绑定，不覆盖换号。
-    for (const id of routes.keys()) {
-      if (mailbox.isIsolated(id)) continue;
-      const first = mailbox.opening(id);
-      if (!first?.isNew || first.machine !== 'local' || store.get(id) || this.store?.state.deleted[id] ||
-          this.sessionStore.hasEngineBinding(id) || this.sessionStore.boundClaudeAccount(id) || !this.sessionStore.knownEngineId(id)) continue;
-      try { this.sessionStore.bind(id, { engine: first.engine, accountId: first.accountId }); }
-      catch (e) { this.emit(id, { t: 'error', message: e instanceof Error ? e.message : ACCOUNT_UNAVAILABLE }); }
-    }
     this.recoverOperations();
     this.recoverQuotaCompacts();
     for (const active of this.activeHandoffs.values()) active.wake?.();
@@ -2600,7 +2599,7 @@ export class Manager {
     return { state: 'sent', accountId: use?.accountId, release: () => use?.release() };
   }
 
-  /** 定时任务消息还在宿主手里：暂扣在旧队列文件，或正在交给引擎 */
+  /** 按本次运行编号判断定时任务消息是否仍在信箱中 */
   scheduledTurnHeld(sessionId: string, msgId: string): boolean {
     if (!isSafeId(sessionId)) return false;
     return ['pending', 'held', 'unknown', 'delivering'].includes(this.dual.local.mailbox.messageState(sessionId, msgId));
@@ -2988,7 +2987,7 @@ export class Manager {
       isNew: params.isNew,
       msgId: params.msgId,
       mode: 'later',
-      source: 'peer', external: 'peer',
+      source: 'peer', machine: params.peer.machine, external: 'peer',
     });
     if (peerChanged) this.changed(cwd);
   }
@@ -3217,7 +3216,7 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; resume?: boolean; auto?: boolean; preserveBinding?: boolean; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; resume?: boolean; auto?: boolean; preserveBinding?: boolean; machine?: string; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
   ) {
     this.checkNotPurging(id);
     if (this.shuttingDown) throw new Error('服务正在关闭');
@@ -3283,7 +3282,7 @@ export class Manager {
     this.syncFlowHolds(id);
     const accepted = await mailbox.accept({ sessionId: id, messageId, text, mode: opts.mode ?? 'next',
       opening: { engine, accountId, cwd, machine: 'local', isNew }, config, origin: opts.origin, source: opts.source,
-      ...(opts.auto && { auto: true }), ...(opts.external && { external: true }) }, opts.resume ? 'resume' : 'message');
+      ...(opts.auto && { auto: true }), ...(opts.external && { external: true }), ...(opts.machine && { machine: opts.machine }) }, opts.resume ? 'resume' : 'message');
     if (accepted.duplicate) {
       if (opts.external) this.resumeExternal(id);
       return accepted;
@@ -3808,7 +3807,7 @@ export class Manager {
 
   /**
    * 后台委派任务结束：把结果作为一条用户消息注入 CLI，模型据此收到通知。
-   * 只有 r.inject() 成功后才算送达并移出 pending；任何失败（缺 cwd、进程正在关闭、inject 抛错）都保留在 pending（随 jobs.json 落盘）待重发。
+   * 只有固定结果编号经 r.inject() 持久受理后才移出 pending；任何失败（缺 cwd、进程正在关闭、inject 抛错）都保留在 pending（随 jobs.json 落盘）待重发。
    * 服务重启后续跑完成的任务也允许自动拉起主会话进程并投递通知（allowSpawn: true）。
    */
   private async notifyDelegate(id: string, n: DelegateNotification, _opts?: { fromRestart?: boolean }): Promise<void> {
@@ -3834,7 +3833,8 @@ export class Manager {
     const blocked = () => this.activeHandoffs.has(id) || this.shuttingDown || this.isDraining(id) ||
       this.isHolding(id) || this.isQuotaCompactActive(id);
     if (blocked()) return false;
-    const key = `${id}:${n.resultId ?? n.conversationId}`;
+    const messageId = n.resultId ?? `delegate:${n.conversationId}:${n.toolUseId}`;
+    const key = `${id}:${messageId}`;
     let mine = false;
     try {
       let cwd = this.cwdOf.get(id);
@@ -3869,7 +3869,7 @@ export class Manager {
       mine = true;
       let accepted: void | Promise<void>;
       try {
-        accepted = r.inject(text, config, n.resultId);
+        accepted = r.inject(text, config, messageId);
       } catch (e) {
         if (created) this.failedStart(r);
         throw e;

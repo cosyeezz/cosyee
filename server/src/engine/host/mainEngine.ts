@@ -543,8 +543,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       case 'queue':
         // 用户说了新话就重新计数，不等它投递：排队期间再提醒会和新要求冲突。
         if (state.queue.some(q => !prior.queue.some(p => p.messageId === q.messageId))) streak.reset();
-        // 带回纪要的那条已投递或已撤走；没投成的让下一条接着带。
-        if (prior.queue.some(q => q.messageId === carrier) && !state.queue.some(q => q.messageId === carrier)) carrier = undefined;
+        // 预留后也会离开可见队列；未收到消费事件前仍由这一条带回纪要。
+        if (carrier && prior.queue.some(q => q.messageId === carrier) && !state.queue.some(q => q.messageId === carrier) &&
+            session instanceof Session) {
+          const receipt = session.registry.store.receipts.stateOf(sessionId, carrier);
+          if (receipt?.state !== 'reserved' && receipt?.state !== 'confirmed') carrier = undefined;
+        }
         break;
       case 'settings': case 'phase': case 'status': break;
       case 'background': case 'context': case 'compaction': break;
@@ -999,7 +1003,14 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (headId && args[2] === headId) return submit(...args);
       void submit(...args).catch(() => {});
     },
-    inject: (text, cfg, messageId) => submit(text, cfg, messageId, 'next', undefined, 'system'),
+    inject: (text, cfg, messageId) => {
+      if (!messageId) return submit(text, cfg, messageId, 'next', undefined, 'system');
+      // 委派结果由上层按固定编号重放；受理后即归信箱，启动失败也不能丢件。
+      return run('委派通知', async s => {
+        await local(s).registry.mailbox.accept({ sessionId, messageId, text, config: cfg,
+          mode: acp ? 'later' : 'next', source: 'system', external: true });
+      });
+    },
     pushExternal(e) { if (!closing) frame(e); },
     interrupt(accepted) {
       cancelled++;

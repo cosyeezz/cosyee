@@ -87,7 +87,7 @@ interface ParsedRef {
 
 const SESSION_KIND_LITERALS = new Set(['chat', 'delegate', 'automation', 'oneshot']);
 const ENGINE_NAME_SET = new Set<string>(R4_ENGINE_NAMES);
-const R5_QUEUE_WRITE_METHODS = new Set(['write', 'upsert', 'remove', 'delete']);
+const NO_QUEUE_FILE_WRITERS = new Set<string>();
 const R5_COLLECTION_MUTATORS = new Set([
   'push',
   'pop',
@@ -484,7 +484,7 @@ export function scanR2InSourceFile(
 }
 
 // ============================================================================
-// R5: 同一事实写入口（基于类型检查器解析属性符号、别名、QueueStore 类型与 SQL/文件写）
+// R5: 同一事实写入口（基于类型检查器解析属性符号、别名与 SQL/文件写）
 // ============================================================================
 
 function extractStaticTemplateOrString(node: ts.Node): string | null {
@@ -635,14 +635,6 @@ function extractStringLiteralUnion(checker: ts.TypeChecker, expr: ts.Expression)
   return [];
 }
 
-function isQueueStoreType(checker: ts.TypeChecker, rawType: ts.Type): boolean {
-  const t = checker.getNonNullableType(rawType);
-  const name = t.symbol?.name ?? t.aliasSymbol?.name;
-  if (name === 'QueueStore') return true;
-  if (t.isUnion()) return t.types.some(m => isQueueStoreType(checker, m));
-  return false;
-}
-
 /** 判定单个函数体（含同文件或跨文件导入函数）直接修改了哪些形参下标（只追一层，结果按函数节点缓存） */
 function getMutatedParamIndices(
   fn: ts.FunctionLikeDeclaration,
@@ -774,7 +766,7 @@ function checkR5StaticStringNode(
       const fn = call.expression;
       const name = ts.isPropertyAccessExpression(fn) ? fn.name.text : ts.isIdentifier(fn) ? fn.text : '';
       if (FILE_WRITE_CALLS.has(name)) {
-        recordFact('message-queue', call, call.getText(), 'file:queues/');
+        recordFact('message-queue', call, call.getText(), 'file:queues/', NO_QUEUE_FILE_WRITERS);
         break;
       }
     }
@@ -788,8 +780,6 @@ function checkR5StaticStringNode(
 export interface ScanR5Options {
   /** 为 true 时不过滤 allowedWriters（供单测与复核核对每个写入点是否均被识别） */
   includeAllowedOwners?: boolean;
-  /** 为 false 时跳过 QueueStore 类型检查（由调用方按依赖图确认文件不可能持有 QueueStore） */
-  mayUseQueueStore?: boolean;
   /** 跨文件共享的「函数 -> 修改形参下标」缓存 */
   mutatingFnCache?: WeakMap<ts.Node, Set<number>>;
 }
@@ -802,7 +792,6 @@ export function scanR5InSourceFile(
   options?: ScanR5Options,
 ): void {
   const includeAllowed = options?.includeAllowedOwners === true;
-  const mayUseQueueStore = options?.mayUseQueueStore !== false;
   const mutatingFnCache = options?.mutatingFnCache ?? new WeakMap<ts.Node, Set<number>>();
   const allowedByFact = new Map<R5FactId, ReadonlySet<string>>(
     R5_FACTS.map(f => [f.id, new Set(f.allowedWriters)]),
@@ -820,28 +809,10 @@ export function scanR5InSourceFile(
     out.push({ fact, file: repoRel, line, snippet: snippet.slice(0, 100), ...(field ? { field } : {}) });
   };
 
-  const isQueueStoreImpl = repoRel === 'server/src/claude/queueStore.ts';
   const fileHasWriteCall = hasFileWriteCall(sf);
 
   // 局部别名映射：symbol -> 所指向的追踪字段列表（支持 const map = (s.x ??= {}), 解构, for..of 等）
   const aliasMap = new Map<ts.Symbol, TrackedField[]>();
-  const queueStoreSymCache = new Map<ts.Symbol, boolean>();
-
-  const isCachedQueueStore = (rawExpr: ts.Expression): boolean => {
-    const expr = unwrapExpr(rawExpr);
-    let sym: ts.Symbol | undefined;
-    if (ts.isIdentifier(expr)) sym = checker.getSymbolAtLocation(expr);
-    else if (ts.isPropertyAccessExpression(expr)) sym = checker.getSymbolAtLocation(expr.name);
-    if (sym) {
-      if (queueStoreSymCache.has(sym)) return queueStoreSymCache.get(sym)!;
-      const decl = sym.valueDeclaration ?? sym.declarations?.[0];
-      const t = decl ? checker.getTypeOfSymbolAtLocation(sym, decl) : checker.getTypeAtLocation(expr);
-      const res = isQueueStoreType(checker, t);
-      queueStoreSymCache.set(sym, res);
-      return res;
-    }
-    return isQueueStoreType(checker, checker.getTypeAtLocation(expr));
-  };
 
   function resolveTrackedFields(rawExpr: ts.Expression, inWriteContext = false): TrackedField[] {
     const expr = unwrapExpr(rawExpr);
@@ -1080,7 +1051,7 @@ export function scanR5InSourceFile(
       }
     }
 
-    // 4. 方法与函数调用：Object.assign / 数组与 Map 变更 / 同文件或跨文件变更辅助函数 / QueueStore
+    // 4. 方法与函数调用：Object.assign / 数组与 Map 变更 / 同文件或跨文件变更辅助函数
     if (ts.isCallExpression(n)) {
       // 4a. Object.assign(target, ...sources)
       if (
@@ -1112,18 +1083,9 @@ export function scanR5InSourceFile(
             recordFact(f.fact, n, n.getText(sf), f.path, f.allowedWriters);
           }
         }
-        // 4c. QueueStore 写方法（按类型检查器识别接收者为 QueueStore，不依赖变量名）
-        if (mayUseQueueStore && R5_QUEUE_WRITE_METHODS.has(method) && isCachedQueueStore(n.expression.expression)) {
-          recordFact('message-queue', n, n.getText(sf), `QueueStore.${method}`);
-        }
-        if (isQueueStoreImpl && method === 'writeFileSync') {
-          recordFact('message-queue', n, n.getText(sf), 'QueueStore.writeFileSync');
-        }
-      } else if (isQueueStoreImpl && ts.isIdentifier(n.expression) && n.expression.text === 'writeJsonAtomicSync') {
-        recordFact('message-queue', n, n.getText(sf), 'QueueStore.writeJsonAtomicSync');
       }
 
-      // 4d. 同文件或跨文件（一层）会修改入参的辅助函数调用（如 setMessageOrigin(store.state.handoffOrigins, ...)）
+      // 4c. 同文件或跨文件（一层）会修改入参的辅助函数调用（如 setMessageOrigin(store.state.handoffOrigins, ...)）
       if (n.arguments.length > 0) {
         let trackedArgs: Array<{ idx: number; fields: TrackedField[] }> | null = null;
         for (let idx = 0; idx < n.arguments.length; idx++) {
@@ -1223,7 +1185,6 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
   const r5ShadowInterfaces: R5ShadowInterfaceHit[] = [];
 
   const r2TargetFiles: string[] = [];
-  const importersByTarget = new Map<string, Set<string>>();
 
   for (const abs of serverProdFiles) {
     const repoRel = toRepoRel(repoRoot, abs);
@@ -1236,12 +1197,6 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
       if (ref.kind === 'url' || !ref.spec.startsWith('.')) continue;
       const resolved = resolveRelative(abs, ref.spec);
       if (!resolved) continue;
-      let set = importersByTarget.get(resolved);
-      if (!set) {
-        set = new Set();
-        importersByTarget.set(resolved, set);
-      }
-      set.add(abs);
 
       const targetRel = toRepoRel(repoRoot, resolved);
       if (inAdaptersOrRuntime) {
@@ -1283,27 +1238,11 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
     .map(f => toRepoRel(repoRoot, f))
     .sort();
 
-  // 计算可能持有 QueueStore 的文件闭包（只对这些文件检查 QueueStore 写方法）
-  const queueStoreSeed = path.resolve(repoRoot, 'server/src/claude/queueStore.ts');
-  const queueStoreSet = new Set<string>();
-  const qQueue = [queueStoreSeed];
-  while (qQueue.length > 0) {
-    const cur = qQueue.pop()!;
-    if (queueStoreSet.has(cur)) continue;
-    queueStoreSet.add(cur);
-    const importers = importersByTarget.get(cur);
-    if (importers) {
-      for (const imp of importers) {
-        if (!queueStoreSet.has(imp)) qQueue.push(imp);
-      }
-    }
-  }
-
-  // R5 类型检查预筛：文件文本出现任一受追踪字段名/路径函数名，或位于 QueueStore 闭包内，均进入类型检查；其余走纯 AST 检查
+  // R5 类型检查预筛：出现任一受追踪字段名或路径函数名才需类型检查，其余仍用 AST 检查 SQL 和文件写。
   const r5TypeCheckSet = new Set<string>();
   for (const abs of serverProdFiles) {
     const { sf } = getSourceAndRefs(abs);
-    if (queueStoreSet.has(abs) || R5_PREFILTER_RE.test(sf.text)) {
+    if (R5_PREFILTER_RE.test(sf.text)) {
       r5TypeCheckSet.add(abs);
     } else {
       scanR5AstOnlyInSourceFile(sf, toRepoRel(repoRoot, abs), r5);
@@ -1334,13 +1273,11 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
     if (r2Set.has(abs)) scanR2InSourceFile(sf, repoRel, checker, r2);
     if (r5TypeCheckSet.has(abs)) {
       scanR5InSourceFile(sf, repoRel, checker, r5, {
-        mayUseQueueStore: queueStoreSet.has(abs),
         mutatingFnCache,
       });
       if (collectAllowedSet?.has(repoRel) && r5WithAllowedOwners) {
         scanR5InSourceFile(sf, repoRel, checker, r5WithAllowedOwners, {
           includeAllowedOwners: true,
-          mayUseQueueStore: queueStoreSet.has(abs),
           mutatingFnCache,
         });
       }

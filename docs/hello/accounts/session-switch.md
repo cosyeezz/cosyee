@@ -32,12 +32,12 @@ paths:
 
 ## 概要
 
-- [Agy / Pi / Codex 主会话账号](engine.md)由 SessionEngines 绑定，模型偏好按引擎和账号读取。[草稿选择](../engine/frontend.md)由 `rememberedDraftEngine` 恢复上次的引擎，没有有效记忆时回落 Claude。
+- [Agy / Pi / Codex 主会话账号](engine.md)统一由 `SessionStore.bind/unbind` 写入和解除绑定，模型偏好按引擎和账号读取。[草稿选择](../engine/frontend.md)由 `rememberedDraftEngine` 恢复上次的引擎，没有有效记忆时回落 Claude。
 - 投递准备和写入前都复核运行器持有的账号代次，同编号换代也不复用。热进程已调用驱动但还在等开轮时，换号按启动中等待排空；已停止交付但结果未知的回执仍阻止换号。换号排空中断了回合时，先单独投递续接说明，再按原序逐条投递暂存消息；不能只看引擎库是否还留着 inflight。
-- 信箱按会话合并排空、换号和交接暂扣，不依赖旧进程存活。全局与单会话排空全部撤销后才解除重启暂扣。迁移转交接先加交接扣，再撤换号扣；不能安全回滚时保持暂停。关停取消投递准备和未兑现的恢复许可，旧进程退出不清接替者的运行标记。
+- 消息由 `SessionMailbox.accept` 受理，投递准备时核对账号和代次。信箱按会话合并排空、换号和交接暂扣，不依赖旧进程存活。全局与单会话排空全部撤销后才解除重启暂扣。迁移转交接先加交接扣，再撤换号扣；不能安全回滚时保持暂停。关停取消投递准备和未兑现的恢复许可，旧进程退出不清接替者的运行标记。
 - [额度压缩](quota.md)复用 `performAccountSwitch`，切出和切回都禁止自动续跑、投递暂存消息和 Agy 迁移失败转交接。Agy 加载后还要核对实际模型，避免 `set_model` 被拒绝后沿用旧模型。Claude 原来跟随默认账号时切回后 `unbind`，续跑和释放暂存消息也保持隐式绑定。若默认账号在此期间改变则报错，避免用错账号。
 
-- Claude 会话绑定留在 `state.accounts.sessions[sid]`，由 `Accounts.bind / unbind / boundAccount` 管。`Accounts.resolve(sid)` **仅未绑定时**跟随生效 `active`。已绑定账号移除、隐藏、停用、失证或目录不符时保留原 id，解析失败报 409，须明确换号，不借默认账号发消息。仅在 Claude 本机历史分支（`Manager.fork`）中，来源会话无绑定、无 runner 且 `Accounts.resolveForFork` 找不到可用默认账号时，才可只复制历史，不绑账号、不启动进程。显式绑定失效仍报 409，拒绝复制。摘要用 `accountMissing` 提示原绑定不可用。草稿、重试、恢复和热进程下一次投递也要核实目标。
+- Claude 会话绑定留在 `state.accounts.sessions[sid]`，同样由 `SessionStore.bind/unbind` 写入和解除绑定，`Accounts.boundAccount` 读取。`Accounts.resolve(sid)` **仅未绑定时**跟随生效 `active`。已绑定账号移除、隐藏、停用、失证或目录不符时保留原 id，解析失败报 409，须明确换号，不借默认账号发消息。仅在 Claude 本机历史分支（`Manager.fork`）中，来源会话无绑定、无 runner 且 `Accounts.resolveForFork` 找不到可用默认账号时，才可只复制历史，不绑账号、不启动进程。显式绑定失效仍报 409，拒绝复制。摘要用 `accountMissing` 提示原绑定不可用。草稿、重试、恢复和热进程下一次投递也要核实目标。
 - 计划任务的 `payload.account` 是执行约束。Claude 投递前须核对会话原绑定、请求账号、运行器和代次，不符就拒绝。其它后端续接优先用记录的 `backendAccount`，委派默认只管新选择，不能把失效的续接改派。翻译待命进程失效后丢弃，预热后、发请求前再核代次。已发出的工作要等实际结束才释放[占用](account-snapshot.md)。
 - `Accounts.setDefaultAccount(id)`（原 switchTo）更新库中 `active` 和活动配置目录，通知刷新，不停进程、不打断会话、不整页刷新。已是新会话默认账号时不重复写，停用 / 未登录 / 目录没了抛 400 / 410。
 - 新会话首条消息（`Manager.send` 的 isNew → `noteNewSessionStart`）：先 `alignedForSend` 解析账号并对齐模型，再把实际账号设为新会话默认账号，并经 `onNewSessionStart`（server.ts）调 `StateStore.rememberModelChoice(config, account)`（写 `accountConfigs[account]` 与 `defaults` 的 model / effort）和 `setLastDraftAccount(account)`；与 `/api/defaults`、`/api/sessions/:id/draft-account` 共用同两个方法。记录失败只 warn，不影响发送。草稿选号仍走 `setDraftAccount`，先 `validateTarget`，校验不过回 error 不发消息。

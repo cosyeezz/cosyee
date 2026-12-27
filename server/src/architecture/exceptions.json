@@ -744,30 +744,6 @@
       "reason": "state.json 反序列化写入功能开关容器，已不保存账号位置"
     },
     {
-      "fact": "message-queue",
-      "file": "server/src/claude/manager.ts",
-      "count": 8,
-      "reason": "旧 Claude 管理器直接写 QueueStore，信箱模块接管后清除"
-    },
-    {
-      "fact": "message-queue",
-      "file": "server/src/claude/queueStore.ts",
-      "count": 6,
-      "reason": "旧文件队列落盘实现，信箱模块接管消息队列后清除"
-    },
-    {
-      "fact": "message-queue",
-      "file": "server/src/engine/runtime/deliveryReceipts.ts",
-      "count": 5,
-      "reason": "引擎回执直接读写 SQLite inputs 表，信箱模块接管后清除"
-    },
-    {
-      "fact": "message-queue",
-      "file": "server/src/engine/runtime/store.ts",
-      "count": 4,
-      "reason": "引擎存储直接读写 SQLite inputs 表，信箱模块接管后清除"
-    },
-    {
       "fact": "session-binding",
       "file": "server/src/delegate/store.ts",
       "count": 1,

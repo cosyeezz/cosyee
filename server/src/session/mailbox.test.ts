@@ -1047,6 +1047,21 @@ describe('SessionMailbox', () => {
     expect(delivered).toEqual(['m-dup']);
   });
 
+  it('换流程时每次发布的原件都有扣，先叠加交接再撤掉换号', async () => {
+    const store = openStore(path.join(createTempDir(), 'engine.db'));
+    const snapshots: unknown[] = [];
+    const box = new SessionMailbox({ store, onQueueChange: id => {
+      snapshots.push(store.pending(id, true)[0]?.meta?.holdReasons);
+    }, delivery: { prepare: defaultPrepare(store), async deliver() { throw Error('不应投递'); } } });
+    box.setFlowHolds('s', new Set(['switch']));
+    await box.accept({ sessionId: 's', messageId: 'm', text: '保留', mode: 'later' });
+    snapshots.length = 0;
+    box.setFlowHolds('s', new Set(['handoff']));
+    expect(snapshots).toEqual([expect.arrayContaining(['switch', 'handoff']), ['handoff']]);
+    expect(store.receipts.hasPending('s')).toBe(false);
+    box.dispose();
+  });
+
   it('五种暂扣单独和叠加生效，全部解除才按原顺序放行；落盘 heldReason 兼容退回旧版本', async () => {
     const dir = createTempDir();
     const store = openStore(path.join(dir, 'engine.db'));
@@ -2081,7 +2096,30 @@ describe('SessionMailbox', () => {
     expect(fs.readFileSync(path.join(queuesDir, 's-bak.json.imported.1'), 'utf8')).toBe(currContent);
   });
 
-  it('[返工1-8] 旧文件导入默认值与旧 QueueStore 一致：不合法或缺失 mode 按 next，缺失 createdAt 用当前时间', () => {
+  it('非法文件名不越界，旧消息的来源和无人值守标记在解除暂扣后仍正确', async () => {
+    const dir = createTempDir();
+    const store = openStore(path.join(dir, 'engine.db'));
+    saveSessionRecord(store, 's');
+    const rows = JSON.stringify([
+      { id: 'timer', text: '内部通知', source: 'system', auto: true, state: 'held', heldReason: 'restart' },
+      { id: 'peer', text: '跨机任务', source: 'peer', auto: 'yes', state: 'held', heldReason: 'restart' },
+    ]);
+    for (const name of ['s.json', '..bad.json']) fs.writeFileSync(path.join(dir, name), rows);
+    const delivered: unknown[] = [];
+    const box = new SessionMailbox({ store, delivery: { prepare: defaultPrepare(store),
+      async deliver(_, item) { delivered.push([item.messageId, item.source, item.meta?.auto]); return { status: 'confirmed' }; } } });
+    expect(box.importLegacyQueues(dir)).toMatchObject({ importedMessages: 2, corruptFiles: ['..bad.json'] });
+    expect(fs.readFileSync(path.join(dir, '..bad.json'), 'utf8')).toBe(rows);
+    expect(store.pending('s')).toMatchObject([{ source: 'system', meta: { auto: true } }, { source: 'peer' }]);
+    expect(store.pending('s')[1]?.meta).not.toHaveProperty('auto');
+    box.continueSession('s');
+    await box.whenIdle('s');
+    expect(delivered).toEqual([['timer', 'system', true], ['peer', 'peer', undefined]]);
+    expect(store.pending('s')).toEqual([]);
+    box.dispose();
+  });
+
+  it('[返工1-8] 旧文件导入默认值与旧格式一致：不合法或缺失 mode 按 next，缺失 createdAt 用当前时间', () => {
     const dir = createTempDir();
     const queuesDir = path.join(dir, 'queues');
     fs.mkdirSync(queuesDir, { recursive: true });
@@ -2272,8 +2310,10 @@ describe('SessionMailbox', () => {
     const deliverGate = deferred<DeliveryOutcome>();
     let deliverCount = 0;
 
+    const pushes: string[][] = [];
     const mb1 = new SessionMailbox({
       store: store1,
+      onQueueChange: id => { pushes.push(mb1.queue(id).map(q => q.id)); },
       delivery: {
         prepare: defaultPrepare(store1),
         deliver: async () => {
@@ -2292,6 +2332,7 @@ describe('SessionMailbox', () => {
     ]);
     expect(mb1.queue('s-deliv')).toEqual([]);
 
+    expect(pushes).toEqual([['d1'], []]);
     // 投递在途期间：resolve 返回 409 提示稍后，cancel 同样返回 409，不会重发同一正文
     const resDuring = await mb1.resolve('s-deliv', 'd1', 'resend');
     expect(resDuring).toEqual({ ok: false, code: 409, error: '正在投递，请稍后' });

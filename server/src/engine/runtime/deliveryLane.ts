@@ -34,7 +34,7 @@ export abstract class DeliveryLane {
     port: EnginePort; batch: readonly EngineQueueItem[]; epoch: string;
   }): void | Promise<void>;
   abstract accept(message: { sessionId: string; messageId: string; text: string; mode: QueueMode;
-    config?: SessionConfig; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; auto?: true
+    config?: SessionConfig; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; auto?: true; external?: boolean
   }): Promise<{ duplicate: boolean }>;
   abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult>;
   abstract sendQueued(id: string, messageId: string, port: EnginePort): Promise<SendResult>;

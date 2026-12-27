@@ -33,6 +33,7 @@ it('关闸时首条已落库，开闸后走正常登记、配置和同一批次�
   expect(h.store.get(SID)).toBeUndefined();
   expect(h.dual.hasOwner(SID)).toBe(false);
   const reserve = vi.spyOn(h.store.receipts, 'reserve');
+  const confirm = vi.spyOn(h.store.receipts, 'confirm');
   await start();
   await box.whenIdle(SID);
   expect(host.onDeliveryDeferred).not.toHaveBeenCalled();
@@ -40,6 +41,8 @@ it('关闸时首条已落库，开闸后走正常登记、配置和同一批次�
   expect(f.received()).toEqual(['首条']);
   expect(f.starts()).toMatchObject([{ resume: false, model: CONFIG.model }]);
   expect(reserve).toHaveBeenCalledTimes(1);
+  await untilTurn(h, 'idle', key, '未结清');
+  expect(confirm).toHaveBeenCalledTimes(1);
   expect(h.store.receipts.settledBy(SID, key, reserve.mock.calls[0]![1])).toBe(true);
   expect(box.opening(SID)).toBeUndefined();
   expect(box.queue(SID)).toEqual([]);
@@ -412,6 +415,42 @@ it('关停废止已签出的原批次许可', async () => {
   await manager.shutdown();
   expect(permit!()).toBe(false);
   expect(box.queue(SID)).toMatchObject([{ id: second }]);
+});
+
+it.each(['定时', '跨机', '委派'])('%s受理后、调用方记账前断电，同号重放只开一轮', async kind => {
+  const { h, f, box } = await idleHost();
+  const id = kind === '委派' ? `res_${'a'.repeat(32)}` : second;
+  const send = async (host: typeof h) => {
+    const { manager, cwd } = host;
+    if (kind === '跨机') return manager.startPeerTurn({ sessionId: SID, cwd, config: CONFIG, text: kind, msgId: id,
+      peer: { machine: 'remote', sessionId: key, title: '来源' }, isNew: false });
+    if (kind === '委派') {
+      const n = { conversationId: 'dlg_a', toolUseId: 'tool_a', status: 'done' as const, description: kind, resultId: id, result: 'ok' };
+      const jobs = manager['jobsFor'](SID);
+      jobs['notifications'].enqueue(n, false);
+      expect(await manager['deliverNotification'](SID, n, { allowSpawn: true })).toBe(true);
+      expect(jobs.pendingNotifications()).toEqual([]);
+      return;
+    }
+    const result = await manager.deliverScheduledTurn({ sessionId: SID, text: kind, runId: id, signal: new AbortController().signal });
+    expect(result.state).toBe('sent');
+    if (result.state === 'sent') result.release();
+  };
+  const copy = f.crashAt(box, 'accept');
+  await send(h);
+  const home = await copy;
+  await h.close();
+  f.clear();
+  const next = f.boot(home, { manualMailbox: true });
+  expect(next.store.pending(SID, true)).toMatchObject([{ messageId: id, source: kind === '跨机' ? 'peer' : 'system',
+    meta: { external: true, ...(kind === '跨机' && { machine: 'remote' }), ...(kind === '定时' && { auto: true }) } }]);
+  await send(next);
+  expect(next.store.pending(SID, true).map(item => item.messageId)).toEqual([id]);
+  await next.mainMailbox.start();
+  await untilTurn(next, 'idle', id, '重放未开轮');
+  await next.dual.local.mailbox.whenIdle(SID);
+  expect(next.store.pending(SID, true)).toEqual([]);
+  expect(f.received()).toEqual([expect.stringContaining(kind)]);
 });
 
 it.each(['会话间', '定时', '内部通知'])('有停止记录时%s受理后再断电，仍能投递', async kind => {
