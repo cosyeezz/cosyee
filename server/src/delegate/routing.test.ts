@@ -102,6 +102,36 @@ it.each(['停止', '排空'])('刚排到名额就%s：归还名额，不启动�
   await h.clear();
 });
 
+it('还没去取名额就排空：不拖住排空，恢复后才启动', async () => {
+  let drained: ReturnType<DelegateJobs['drain']> | undefined;
+  const h = fixture('a', 'a', { onChange: () => {
+    if (h.jobs.list()[0]?.state === 'running') drained ??= h.jobs.drain({ timeoutMs: 300 });
+  } });
+  const result = h.resume();
+  await vi.waitFor(() => expect(drained).toBeDefined(), { interval: 5 });
+  expect(await drained).toEqual({ paused: [], finished: [], forced: [] });
+  expect(h.jobs.list()[0]?.state).toBe('running');
+  expect(h.run).not.toHaveBeenCalled();
+  h.jobs.cancelDrain();
+  await result;
+  expect(h.run).toHaveBeenCalledOnce();
+  await h.clear();
+});
+
+it('排队时开始关闭：拿到名额后立即归还并结束等待，不启动后端，保留运行状态供下次续跑', async () => {
+  const h = fixture();
+  const release = h.limiter.tryAcquire(h.key('a'))!;
+  const settled = vi.fn();
+  void h.resume().then(settled);
+  await vi.waitFor(() => expect(h.limiter.waitingCount(h.key('a'))).toBe(1), { interval: 5 });
+  h.jobs.beginClosing();
+  release();
+  await vi.waitFor(() => expect(settled).toHaveBeenCalledOnce());
+  expect(h.run).not.toHaveBeenCalled();
+  expect(h.jobs.list()[0]?.state).toBe('running');
+  await h.clear();
+});
+
 it('激活占用抛错时归还已登记名额', async () => {
   const useAccount = vi.fn(() => { throw new Error('failed'); });
   const h = fixture('a', 'a', { useAccount });

@@ -1,5 +1,5 @@
 import { type DelegateJobState, type DelegateNotification, isUnfinishedDelegate } from '@cosyee/shared';
-import { HANDBACK_HEADER, handbackFooter, MAX_JOBS, RESTART_NOTIFY_TEXT, RESULT_RE } from './format.js';
+import { HANDBACK_HEADER, handbackFooter, MAX_JOBS, RESTART_NOTIFY_TEXT, RESULT_RE, unsentMessages } from './format.js';
 import type { DelegatePersistence } from './persistence.js';
 import type { PersistedJob, PersistedJobs } from './record.js';
 
@@ -72,8 +72,8 @@ export class DelegateNotifications {
   restartInterrupted(pj: PersistedJob, wasForeground: boolean, reason?: string): void {
     const notice = reason ?? RESTART_NOTIFY_TEXT;
     const wasFg = wasForeground || !pj.background || pj.wasForeground === true;
-    const foot = handbackFooter(pj.conversationId);
-    const baseText = foot ? `${notice}\n${foot}` : notice;
+    const unsent = pj.followUps?.length ? unsentMessages(pj.followUps.map(item => item.text)) : '';
+    const baseText = [notice, handbackFooter(pj.conversationId), unsent].filter(Boolean).join('\n');
     const resultText = wasFg
       ? `[原前台委派中断] 对应调用：${pj.description || '(无描述)'} (tool_use_id: ${pj.toolUseId})\n\n${baseText}`
       : baseText;

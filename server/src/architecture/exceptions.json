@@ -240,11 +240,6 @@
       "reason": "委派层按引擎名分派，改查后端能力表后清除"
     },
     {
-      "file": "server/src/delegate/jobs.ts",
-      "count": 3,
-      "reason": "委派层按引擎名分派，改查后端能力表后清除"
-    },
-    {
       "file": "server/src/delegate/mcpSync.ts",
       "count": 5,
       "reason": "委派层按引擎名分派，改查后端能力表后清除"
@@ -351,7 +346,7 @@
     },
     {
       "file": "server/src/engine/host/mainEngine.ts",
-      "count": 21,
+      "count": 20,
       "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
     },
     {
@@ -852,6 +847,10 @@
       "reason": "等块 8a 第二段装配"
     },
     {
+      "file": "server/src/accounts/quotaAdvice.ts",
+      "reason": "等块 8c 第二段（二）B1 接入停止时的换号建议"
+    },
+    {
       "file": "server/src/accounts/quotaService.ts",
       "reason": "等块 8c 第二段（二）接入服务端额度路由"
     },
@@ -902,6 +901,10 @@
     {
       "file": "server/src/picker/try.ts",
       "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
+    },
+    {
+      "file": "server/src/session/coordinator/handoffStore.ts",
+      "reason": "等块 4 交接搬迁接入"
     },
     {
       "file": "server/src/vm/searchTiming.ts",

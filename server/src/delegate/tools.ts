@@ -35,7 +35,6 @@ interface ToolHost {
   noteStart(job: Job, gen: Gen, prompt: string): void;
   changed(): void;
   stopJob(job: Job, by: 'model' | 'signal'): void;
-  waitGen(gen: Gen, signal: AbortSignal): Promise<WaitResult>;
   format(outcome: Outcome): Json;
   append(job: Job, text: string, mode: DelegateSendMode): DelegateSendMode;
   fullPartial(job: Job): string;
@@ -61,6 +60,21 @@ export class DelegateTools {
         return this.toolAgents(a, ctx);
       default:
         return toolError(`未知工具: ${name}`);
+    }
+  }
+
+  private async waitGen(gen: Gen, signal: AbortSignal): Promise<WaitResult> {
+    let off = () => {};
+    const ab = new Promise<'abort'>((r) => {
+      if (signal.aborted) return r('abort');
+      const f = () => r('abort');
+      signal.addEventListener('abort', f, { once: true });
+      off = () => signal.removeEventListener('abort', f);
+    });
+    try {
+      return await Promise.race([gen.done, ab]);
+    } finally {
+      off();
     }
   }
 
@@ -296,7 +310,7 @@ export class DelegateTools {
     };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
-      const r = await this.host.waitGen(gen, signal);
+      const r = await this.waitGen(gen, signal);
       if (this.host.closing() || (r !== 'abort' && r.state === 'paused')) return toolText(FG_RESTART_PAUSE_TEXT);
       if (r === 'abort') return job.background ? toolText('交接期间前台调用已结束，原委派仍在后台执行。') : toolError('已取消');
       return this.host.format(r);

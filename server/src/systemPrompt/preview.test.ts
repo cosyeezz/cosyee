@@ -73,7 +73,7 @@ describe('mainPromptPreview', () => {
       engine, accountId: 'a', onNativeId() {}, intent: async () => ({ outcome: 'confirmed' }),
       init: {
         sessionId: 'test', cwd, isNew: true, config, hooks: {}, evolve, delegateBackends, decisionStore,
-        decisions: createDecisionHost({ store: decisionStore, notesPrompts: true }),
+        decisions: createDecisionHost({ store: decisionStore }),
         delegateJobs: {}, subagents: () => subagents, disabledAgents: () => disabledAgents,
         flagSettings: () => ({ ...manager['toolFlagSettings']('test'), skillOverrides }),
       } as unknown as RunnerInit,

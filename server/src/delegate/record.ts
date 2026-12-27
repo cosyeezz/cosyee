@@ -122,6 +122,8 @@ export interface PersistedJob {
   toolCalls?: number;
   /** 原为前台委派，因服务重启转为后台续跑 */
   wasForeground?: boolean;
+  /** 尚未取出的追加消息，不含启动提示和内部压缩轮。 */
+  followUps?: { text: string; steer: boolean; visible?: boolean }[];
   /** 最近一次宿主自动压缩的交接笔记（随任务持久化，不写入项目目录） */
   compactNote?: string;
 }

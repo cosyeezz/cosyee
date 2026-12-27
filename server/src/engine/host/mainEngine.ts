@@ -329,9 +329,13 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       new Set(added)) ?? '';
   }
   /** 压缩后要带回的内容：纪要原文、接力重点、仍在跑的后台任务、启动后的工具限制 */
-  function contextText(record?: CompactionRecord): string {
+  function contextText(record?: CompactionRecord, body = ''): string {
     const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
-    const unread = engine === 'claude' ? init.delegateJobs?.unreadResultIds(sessionId) : undefined;
+    const unread = init.delegateJobs?.unreadResultIds(sessionId).filter(id => {
+      // 只认完整编号，前后多出字符的不算已经写过。
+      const whole = new RegExp(`(?<!\\w)${id}(?!\\w)`);
+      return !whole.test(body) && !state.queue.some(item => item.content.some(part => part.type === 'text' && whole.test(part.text)));
+    });
     return [
       init.decisions?.compactContext({ sessionId, phase: 'after' }) ?? '',
       focus && `【接力重点】\n${focus}`,
@@ -344,10 +348,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       limitNote(),
     ].filter(Boolean).join('\n\n');
   }
-  /** 把内容拼在正文前面。界面仍显示原文 */
+  /** 把内容拼在正文前面，界面仍显示原文。没有要补的内容也要标记，这条送达后压缩才算收尾 */
   function carry(message: EngineMessage, record: CompactionRecord, text: string, shown: string): EngineMessage {
     carrier = message.messageId;
-    return { ...message, content: [{ type: 'text', text: `${text}\n\n` }, ...message.content],
+    return { ...message, content: text ? [{ type: 'text', text: `${text}\n\n` }, ...message.content] : message.content,
       meta: { ...message.meta, compactInject: record.id, displayText: shown } };
   }
   const carried = (record: CompactionRecord) => !!carrier || state.queue.some(item => item.meta?.compactInject === record.id);
@@ -377,9 +381,15 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const next: EngineMessage = { messageId: randomUUID(), mode: 'queue', meta: { origin: 'continue' },
       content: [{ type: 'text', text: AUTO_CONTINUE_TEXT }] };
     continuationId = next.messageId;
+    let sent = false;
     try {
-      return !!await local(s).send(next, guard(() => !parked && !compaction.active && !local(s).registry.mailbox.hasPending(sessionId)));
-    } finally { continuationId = undefined; }
+      const result = await local(s).send(next, guard(() => !parked && !compaction.active && !local(s).registry.mailbox.hasPending(sessionId)));
+      return sent = !!result && result.state !== 'duplicate';
+    } finally {
+      continuationId = undefined;
+      // 没发出去就让下一条消息带回；投递不明的仍在队列里，不会重复带。
+      if (!sent && carrier === next.messageId) carrier = undefined;
+    }
   }
   function endTurn(info: TurnEndInfo) {
     if (info.ok) hooks.onTurnOk?.();
@@ -434,8 +444,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!text) { compaction.delivered(record.id); return; }
       if (!local(s).steerable || carried(record)) return;
       const messageId = randomUUID();
-      try { await local(s).sendSteer({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system' }); }
-      catch (error) {
+      try {
+        const result = await local(s).sendSteer({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system' });
+        if (result.state === 'duplicate' && carrier === messageId) carrier = undefined;
+      } catch (error) {
         // 没插进去就等下一条消息带回；投递不明的仍留在队列里，不会重复带。
         if (carrier === messageId) carrier = undefined;
         if (!isNotSent(error)) throw error;
@@ -539,6 +551,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       case 'queue':
         // 用户说了新话就重新计数，不等它投递：排队期间再提醒会和新要求冲突。
         if (state.queue.some(q => !prior.queue.some(p => p.messageId === q.messageId))) streak.reset();
+        // 带回纪要的那条已投递或已撤走；没投成的让下一条接着带。
+        if (prior.queue.some(q => q.messageId === carrier) && !state.queue.some(q => q.messageId === carrier)) carrier = undefined;
         hooks.onQueue?.(queue());
         break;
       case 'settings': case 'phase': case 'status': break;
@@ -892,8 +906,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     }
     let body = { ...item, content, meta: { ...item.meta, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
     const record = compaction.injecting;
-    const extra = record && !text.startsWith('/') && !carried(record) && contextText(record);
-    if (extra && record) body = { ...body, ...carry(body, record, extra, text) };
+    // 上次没投成又轮到同一条时仍由它带回。
+    if (record && !text.startsWith('/') && (carrier === item.messageId || !carried(record))) {
+      body = { ...body, ...carry(body, record, contextText(record, expanded), text) };
+    }
     return { body, committed() {
       streak.reset();
       if (now) init.announced?.set(now);
