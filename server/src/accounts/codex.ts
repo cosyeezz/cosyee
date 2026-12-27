@@ -1651,7 +1651,6 @@ export class CodexAccounts implements CodexAccountSource {
   private async refreshQuotaNow(id: string): Promise<CodexQuota | null> {
     const vm = this.isVmAccount(id);
     if (this.disposed || (!vm && this.deps.hostBlocked?.(id))) return null;
-    if (vm && this.deps.vmRunning?.() === false) return this.cached(id)?.quota ?? null;
     const info = vm ? null : this.resolveFn();
     const row = this.available(id);
     if ((!info && !vm) || !row) return null;

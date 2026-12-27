@@ -310,6 +310,26 @@ describe('ResetProbeScheduler 与窗口适配器', () => {
     s.dispose();
   });
 
+  it('窗口已固定、到点时停机：不发请求，开机后下一分钟补发', async () => {
+    const clock = new FakeClock();
+    let paused = false;
+    const testAccount = vi.fn(async (_id: string, _manual: boolean) => ({ ok: true, model: 'm', ms: 1 }));
+    const resetsAt = clock.nowMs + 3600_000;
+    const s = new ResetProbeScheduler({ testAccount, paused: () => paused,
+      readWindow: async () => ({ window: '5h' as const, hasBucket: true, resetsAt, at: clock.nowMs }),
+      now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    s.setEnabled('a', true);
+    await clock.flush();
+    expect(s.statusOf('a').state).toBe('waiting');
+    paused = true;
+    await clock.advance(3600_000 + CHECK_INTERVAL_MS * 3);
+    expect(testAccount).not.toHaveBeenCalled();
+    paused = false;
+    await clock.advance(CHECK_INTERVAL_MS);
+    expect(testAccount.mock.calls).toEqual([['a', false]]);
+    s.dispose();
+  });
+
   it('统一调度器按账号登记，检查态每 60 秒读取，关闭开关后注销', async () => {
     const now = 1_700_000_000_000;
     const resetsAt = now + FIVE_HOURS_MS;
