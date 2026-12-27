@@ -95,15 +95,27 @@ describe('端口代次与队首复查', () => {
     const item: EngineQueueItem = { messageId: 'a', content: [], at: 1, mode: 'queue' };
     const deliver = vi.fn<MailboxDeliveryPort['deliver']>(async () => ({ status: 'confirmed' }));
     const prepare = vi.fn(defaultPrepare(store));
-    const unknown = vi.fn();
-    const box = new SessionMailbox({ store, delivery: { prepare, deliver }, onDeliveryUnknown: unknown });
+    const unknown = vi.fn(), release = vi.fn();
+    const box = new SessionMailbox({ store, delivery: { prepare, deliver }, onDeliveryUnknown: unknown,
+      deliveryGuard: () => ({ current: () => true, bind() {}, release }) });
     const port: EnginePort = { binding, valid: () => true, warn: vi.fn(), write: f => store.transaction(f), serial: f => f(),
       prepare: async () => ({ ready: () => true, async deliver(claim) {
         expect(store.receipts.confirm(claim)).toBe(true);
         return { state: 'started', turnId: 't' };
       } }) };
-    return { store, box, item, port, prepare, deliver, unknown };
+    return { store, box, item, port, prepare, deliver, unknown, release };
   }
+
+  it.each(['确认', '延后', '准备抛错', '投递抛错'])('每次投递%s后都释放停止归属', async kind => {
+    const { store, box, item, prepare, deliver, release } = fixture();
+    store.enqueue('s', item);
+    if (kind === '延后') deliver.mockResolvedValueOnce({ status: 'deferred' } as never);
+    if (kind === '准备抛错') prepare.mockRejectedValueOnce(new Error('失败'));
+    if (kind === '投递抛错') deliver.mockRejectedValueOnce(new Error('失败'));
+    await box.pump('s');
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+  });
 
   it.each(['引擎', '宿主'])('%s准备中 detach，换另一端口后迟到结果不能投递或结清新预留', async kind => {
     const { store, box, item, port, prepare, deliver } = fixture();

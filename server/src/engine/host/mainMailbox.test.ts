@@ -1260,6 +1260,25 @@ it('队首绑定暂扣时立即发送失败，再发新消息仍保留原因，�
   expect(h.stop?.setup?.need).toBe('login');
 });
 
+it('投递排队等引擎时不登记停止归属，轮到执行才登记，结束后释放', async () => {
+  const { h, start, box, accept } = setup();
+  await start();
+  const main = h.manager['recoveryRunner'](SID, h.cwd, CONFIG, true) as LocalMainEngine;
+  const owners = () => h.manager.coordinator.retry['deliveries'].get(main)?.length ?? 0;
+  const seen: number[] = [];
+  const prepare = vi.spyOn(main, 'prepareMainDelivery').mockImplementation(async (_item, _next, _urgent, _current, begin) => {
+    seen.push(owners());
+    begin!();
+    seen.push(owners());
+    return { status: 'deferred', error: '启动失败' };
+  });
+  await accept();
+  await box.whenIdle(SID);
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(seen).toEqual([0, 1]);
+  expect(owners()).toBe(0);
+});
+
 it.each(['自动投递时立即发送', '引擎直接发送'])('冷启动等待期间另有新停止记录：%s，启动失败不覆盖它', async mode => {
   const { h, start, box, accept } = setup();
   await start();

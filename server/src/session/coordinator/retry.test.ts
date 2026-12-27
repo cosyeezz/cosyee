@@ -30,6 +30,20 @@ it('同一引擎上两次投递重叠时按先登记的一次判断，前一次�
   second.release();
 });
 
+it('投递途中原停止记录被清掉，本次失败仍写入，换成别的记录则不覆盖', () => {
+  const { stops, retry } = setup();
+  const runner = {} as LocalMainEngine;
+  stops.set(id, other);
+  const owner = retry.delivery(id);
+  owner.bind(runner);
+  stops.clear(id);
+  expect(retry.stopped(id, failed, undefined, runner)).toMatchObject({ reason: '本次失败' });
+  stops.set(id, other);
+  expect(retry.stopped(id, failed, undefined, runner)).toBeUndefined();
+  expect(stops.get(id)).toMatchObject({ reason: '另一条记录' });
+  owner.release();
+});
+
 it('释放只移除自己，没登记过的释放不影响别人', () => {
   const { stops, retry } = setup();
   const runner = {} as LocalMainEngine;
