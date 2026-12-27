@@ -12,4 +12,3 @@ export { recordCodexRateLimits } from './codex.js';
 export { recordAgyQuotaSnapshot } from './agy.js';
 export { recordCodeBuddyQuotaSnapshot } from './codebuddy.js';
 export { KiroBalanceCollector, recordKiroBalanceSnapshot, type KiroBalanceCollectorOptions } from './kiro.js';
-export { wrapClaudeUsageFetch } from './probes.js';

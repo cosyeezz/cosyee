@@ -15,7 +15,6 @@ import { recordClaudeRateLimitEvent, recordClaudeUsageSnapshot, setClaudeRateLim
 import { delegateQuota } from '../../delegate/quota.js';
 import { clearActivityForTest } from './common.js';
 import { KiroBalanceCollector, recordKiroBalanceSnapshot } from './kiro.js';
-import { wrapClaudeUsageFetch } from './probes.js';
 
 /** 内存账本 sink：模拟账本核心的按 backend+id upsert（token 取较大值） */
 class MemoryLedgerSink implements LedgerSink {
@@ -658,13 +657,13 @@ describe('DelegateJobs 无 progress 时也入账且不破坏前端事件行为',
 });
 
 describe('Claude usage 包装与采集异常隔离', () => {
-  it('wrapClaudeUsageFetch 透传结果并写入快照', async () => {
+  it('订阅采集只写入已知百分比的快照', () => {
     const info: UsageInfo = {
       at: 1_700_000_000_000,
       limits: [{ kind: 'session', percent: 55, severity: 'normal', resetsAt: 1_700_018_000_000 }],
     };
-    const out = await wrapClaudeUsageFetch('default', 'subscription', Promise.resolve(info));
-    expect(out).toBe(info);
+    info.limits.push({ kind: 'weekly', percent: null, severity: 'normal', resetsAt: null });
+    recordClaudeUsageSnapshot(info, 'default', 'subscription');
     expect(sink.snapshots).toHaveLength(1);
     expect(sink.snapshots[0]).toMatchObject({ backend: 'claude', account: 'default', kind: 'session', percent: 55, source: 'probe' });
   });

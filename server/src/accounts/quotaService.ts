@@ -1,9 +1,12 @@
 import type { AccountKey, UnifiedQuotaSnapshot } from '@cosyee/shared';
+import { setClaudeRateLimitListener } from '../ledger/collect/claudeSnapshots.js';
 import { mergeClaudeEvent } from '../usage.js';
 import { freshFullQuota, fullSample, QUOTA_RETRY_MS } from './account-observation.js';
+import { claude } from './sources/claude.js';
+import { codex } from './sources/codex.js';
 import type { AccountService } from './account-service.js';
 
-type Result = UnifiedQuotaSnapshot & { stale: boolean };
+type Result = UnifiedQuotaSnapshot & { stale: boolean; querySucceeded: boolean };
 
 function waitFor(result: Promise<Result>, signal: AbortSignal | undefined, old: Result): Promise<Result> {
   if (!signal) return result;
@@ -17,6 +20,19 @@ function waitFor(result: Promise<Result>, signal: AbortSignal | undefined, old: 
 type Options = { refresh?: boolean; turn?: boolean; signal?: AbortSignal };
 const TURN = 180_000;
 
+export function wireQuota(accounts: AccountService, open: () => boolean,
+  generation: (id: string) => number | undefined, binding: (session: string) => { engine: string; accountId?: string }) {
+  const quotaService = new QuotaService(accounts);
+  setClaudeRateLimitListener((ev, id, at) => {
+    if (!open()) return;
+    const current = generation(id);
+    if (current !== undefined) quotaService.noteClaudeEvent(id, ev, at, current);
+  });
+  return { quotaService, turnEnd(session: string) {
+    if (open()) quotaService.turnEnd(binding(session));
+  } };
+}
+
 /** epoch 随账号换代销毁；请求结束只保留失败时间，不缓存额度。 */
 export class QuotaService {
   private readonly failed = new WeakMap<object, number>();
@@ -24,13 +40,15 @@ export class QuotaService {
   constructor(private readonly accounts: AccountService, private readonly now = Date.now) {}
 
   private read(key: AccountKey, source = this.accounts.quotaSource(key)): Result {
-    if (!source) return { family: key.family, windows: [], sampledAt: null, unavailableReason: 'no_data', stale: true };
+    if (!source) return { family: key.family, windows: [], sampledAt: null, unavailableReason: 'no_data', stale: true, querySucceeded: false };
     const { row, epoch } = source;
     const now = this.now();
     const snapshot = row.unifiedQuota;
     const { at, sample } = fullSample(row);
-    const stale = at === null || sample.status !== 'ok' || !freshFullQuota(at, now) || (this.failed.get(epoch) ?? -1) >= at;
-    return { ...snapshot, stale };
+    const failure = Math.max(this.failed.get(epoch) ?? -1, 'credits' in row ? -1 : source.fullFailureAt ?? -1);
+    const querySucceeded = at !== null && sample.status !== 'failed' && failure < at;
+    const stale = !querySucceeded || sample.status !== 'ok' || !freshFullQuota(at, now);
+    return { ...snapshot, stale, querySucceeded };
   }
 
   peek(key: AccountKey): Result { return this.read(key); }
@@ -43,7 +61,8 @@ export class QuotaService {
     const now = this.now();
     const { at: full, sample } = fullSample(source.row);
     if (!refresh) {
-      const failed = this.failed.get(epoch) ?? (sample.status === 'failed' ? sample.checkedAt : null);
+      const failed = this.failed.get(epoch) ?? (sample.status === 'failed' ? sample.checkedAt :
+        'credits' in source.row ? null : source.fullFailureAt);
       if (failed != null && now - failed < QUOTA_RETRY_MS) return old;
       if (turn ? full !== null && now - full < TURN : !old.stale) return old;
     }
@@ -63,6 +82,15 @@ export class QuotaService {
       return old;
     }
     return waitFor(work, signal, old);
+  }
+
+  turnEnd({ engine, accountId }: { engine: string; accountId?: string }): void {
+    if (!accountId || (engine !== claude.family && engine !== codex.family)) return;
+    const key = { family: engine, id: accountId } as const;
+    const row = this.accounts.quotaSource(key)?.row;
+    if (!row || row.disabled || row.login.status !== 'loggedIn') return;
+    if (row.family === claude.family ? row.api || row.kiro || row.codebuddy : row.family !== codex.family || row.authMode !== 'chatgpt') return;
+    void this.get(key, { turn: true }).catch(() => {});
   }
 
   noteClaudeEvent(id: string, ev: unknown, at: number, generation: number): void {

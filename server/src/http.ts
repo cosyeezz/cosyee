@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, snippetShell, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, snippetShell, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type Effort, type HandoffChoice, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { CheckinService } from './checkin/index.js';
 import { mailAttachmentDisposition, type MailRouting, type MailService } from './mail/index.js';
 import type { AddressService } from './address/index.js';
@@ -153,7 +153,7 @@ export interface HttpDeps {
   /** CodeBuddy 网关的共享 key 与内网开关 */
   codebuddyKeys?: GatewayKeyStore;
   /** 额度：传 session 时取该会话所用账号的额度，否则取当前账号的；传 engine 时优先按指定引擎解析（用于未落盘草稿） */
-  usage: { get(mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, account?: string | null, engine?: EngineId | null): Promise<UsageInfo | null> };
+  turnEnd?(session: string): void;
   /** CLI 报告的可用模型（模型菜单用）；账号解析同 usage。不传 = 返回 null（旧测试） */
   cliModels?: { get(refresh: boolean, session?: string | null, account?: string | null): Promise<CliModelList | null> };
   /** 委派后端的可用模型；不传则 GET /api/delegate/models 返回 404（旧测试） */
@@ -3398,6 +3398,16 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && p === '/api/git') return sendJson(res, 200, { branch: await gitBranch(needCwd(q.get('cwd'))) });
 
+    if (method === 'POST' && p === '/api/accounts/turn-end') {
+      if (!fromLocal(req) || (req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '仅允许本机界面会话通知轮末');
+      }
+      const body = await readJson(req, 4096, true);
+      if (q.size || Object.keys(body).length !== 1 || !isSafeId(body.session)) throw new HttpError(400, '只接受会话编号');
+      if (!deps.turnEnd) throw new HttpError(503, '账号快照暂不可用');
+      deps.turnEnd(body.session);
+      return sendJson(res, 202, {});
+    }
     if ((method === 'GET' && p === '/api/accounts/snapshot') ||
         (method === 'POST' && p === '/api/accounts/refresh')) {
       const service = deps.accountSnapshots;
@@ -3461,12 +3471,6 @@ export function createHandler(deps: HttpDeps) {
     if (p === '/api/mail' || p.startsWith('/api/mail/')) return mailRoutes(req, res, method, p, q);
     if (p === '/api/address' || p.startsWith('/api/address/')) return addressRoutes(req, res, method, p, q);
 
-    if (method === 'GET' && p === '/api/usage') {
-      const mode = q.get('cached') === '1' ? 'cached' : q.get('turn') === '1' ? 'turn' : q.get('refresh') === '1' ? 'refresh' : 'normal';
-      const rawEngine = q.get('engine');
-      const engine: EngineId | undefined = isMainEngineId(rawEngine) ? rawEngine : undefined;
-      return sendJson(res, 200, await deps.usage.get(mode, q.get('session'), q.get('account'), engine));
-    }
     if (method === 'GET' && p === '/api/models') {
       return sendJson(res, 200, (await deps.cliModels?.get(q.get('refresh') === '1', q.get('session'), q.get('account'))) ?? null);
     }

@@ -13,7 +13,7 @@ function usage(item: UsageLimit): UsageLimit {
   const result: UsageLimit = {
     kind: choice(item.kind, ['session', 'weekly', 'scoped']),
     ...(item.rejected === true && { rejected: true }),
-    severity: severity(item.severity), percent: percent(item.percent), resetsAt: nullable(item.resetsAt, time),
+    severity: severity(item.severity), percent: nullable(item.percent, percent), resetsAt: nullable(item.resetsAt, time),
   };
   if (item.model !== undefined) result.model = text(item.model);
   if (item.allowance !== undefined) result.allowance = nullable(item.allowance, percent);

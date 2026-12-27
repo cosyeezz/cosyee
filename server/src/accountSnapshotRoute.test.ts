@@ -9,6 +9,11 @@ import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
 import { AccountDatabase } from './accounts/database.js';
 import { createHandler, type HttpDeps } from './http.js';
 
+import { AccountService } from './accounts/account-service.js';
+import { wireQuota } from './accounts/quotaService.js';
+import { Scheduler } from './scheduler/engine.js';
+import { captureClaudeGeneration, recordClaudeRateLimitEvent, setClaudeRateLimitListener } from './ledger/collect/claudeSnapshots.js';
+
 const key = { family: 'claude', id: 'work001' } as const;
 const other = { family: 'codex', id: key.id } as const;
 const token = 'test-only';
@@ -63,6 +68,52 @@ async function serve() {
   return { request, service, list, fullRead, deps, frames };
 }
 
+it('轮末按会话绑定分账号、分引擎采集；拒绝未知、未登录和 API，旧代事件不污染新代', async () => {
+  const { request, deps, fullRead } = await serve();
+  fullRead.mockRestore();
+  const scheduler = new Scheduler();
+  const local = { ...key, id: 'default' };
+  const at = Date.now() - 5000;
+  for (const k of [key, local, other]) db.write([{ op: 'observe', key: k, generation: 1,
+    value: { at, login: { status: 'loggedIn' }, ...(k === other && { authMode: 'chatgpt' as const }) } }]);
+  const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => true,
+    observeLocalLogin: async () => { db.write([{ op: 'observe', key: other, generation: 1,
+      value: { at: Date.now(), login: { status: 'loggedIn' }, authMode: 'chatgpt' } }]); },
+    refreshSnapshot: vi.fn(async () => false) };
+  const usage = vi.fn(async (id: string) => ({ at: Date.now(), limits: [{ kind: 'session' as const,
+    percent: id === local.id ? 7 : 42, severity: 'normal' as const, resetsAt: null }] }));
+  const record = vi.fn();
+  const accounts = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
+    families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+    sources: { claude: { isLoggingIn: () => false, observeStatus: async () => true }, agy: source, codex: source,
+      pi: source, codebuddy: source, dsh: source }, usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
+  const generation = (id: string) => db.get({ ...key, id })?.generation;
+  const wire = wireQuota(accounts, () => true, generation, session => ({ engine: session === 'local' ? 'claude' : session,
+    accountId: session === 'local' ? local.id : key.id }));
+  deps.turnEnd = wire.turnEnd;
+  const notify = (session: string) => request('/api/accounts/turn-end', { session });
+  try {
+    const current = captureClaudeGeneration(key.id, generation);
+    const event = { type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.31 } };
+    recordClaudeRateLimitEvent(event, key.id, 'subscription', at + 1, current);
+    expect(wire.quotaService.peek(key)).toMatchObject({ sampledAt: at + 1, querySucceeded: false });
+    for (const session of ['pi', 'agy', 'unknown', 'claude', 'local', 'claude', 'codex']) expect((await notify(session)).status).toBe(202);
+    await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(2));
+    expect(usage.mock.calls.map(([id]) => id)).toEqual([key.id, local.id]);
+    expect(source.refreshSnapshot).toHaveBeenCalledOnce();
+    expect(wire.quotaService.peek(key).windows[0].usedPercent).toBe(42);
+    expect(wire.quotaService.peek(local).windows[0].usedPercent).toBe(7);
+    db.write([{ op: 'invalidate', key }]);
+    recordClaudeRateLimitEvent(event, key.id, 'subscription', Date.now() + 10, current);
+    expect(wire.quotaService.peek(key).windows).toEqual([]);
+    db.write([{ op: 'observe', key: other, generation: 1, value: { at: Date.now() + 20, login: { status: 'loggedIn' }, authMode: 'apiKey' } }]);
+    const get = vi.spyOn(wire.quotaService, 'get');
+    for (const session of ['claude', 'codex']) await notify(session);
+    wire.quotaService.turnEnd({ engine: 'claude', accountId: 'missing' });
+    expect(get).not.toHaveBeenCalled();
+  } finally { setClaudeRateLimitListener(null); accounts.stop(); await scheduler.shutdown(); }
+});
+
 afterEach(async () => {
   if (server?.listening) {
     server.closeAllConnections();
@@ -70,6 +121,24 @@ afterEach(async () => {
   }
   db?.close();
   vi.restoreAllMocks();
+});
+
+it('轮末仅接受本机界面的单个会话编号，不接受指定账号或强刷，旧接口已移除', async () => {
+  const { request, deps } = await serve();
+  const turnEnd = vi.fn();
+  Object.assign(deps, { turnEnd });
+  const url = '/api/accounts/turn-end';
+  const body = { session: 's1' };
+  expect((await request(url, body, { 'x-cosyee-agent-token': 'agent' })).status).toBe(403);
+  expect((await request(url, body, { 'x-forwarded-for': '192.0.2.1' })).status).toBe(403);
+  for (const extra of [{ account: 'a' }, { engine: 'claude' }, { refresh: true }, { machine: 'other' }, { session: '../' }]) {
+    expect((await request(url, { ...body, ...extra })).status).toBe(400);
+  }
+  expect((await request(url + '?refresh=1', body)).status).toBe(400);
+  expect(turnEnd).not.toHaveBeenCalled();
+  expect(await request(url, body)).toEqual({ status: 202, json: {} });
+  expect(turnEnd.mock.calls).toEqual([['s1']]);
+  expect((await request('/api/usage?session=s1')).status).toBe(404);
 });
 
 it('已移除的 90 个方法和地址均返回 404，不转发给管理门面', async () => {

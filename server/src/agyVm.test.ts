@@ -11,7 +11,7 @@ import { AgyAccounts, type AgyAccountsDeps } from './accounts/agy.js';
 import { agyAccountArgs, agyAccountEnv } from './accounts/agy-env.js';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
 import { fault } from './engine/contract.js';
-import { fetchAgyUsage, quotaInfoToAgy } from './usage.js';
+import { quotaInfoToAgy } from './usage.js';
 import { StateStore } from './workspaces.js';
 
 const TOKEN = 'antigravity-oauth-token';
@@ -314,7 +314,6 @@ describe('虚拟机账号不启动本机 agy', () => {
     fs.mkdirSync(dir, { recursive: true });
     expect(() => agyAccountEnv(dir)).toThrow('只能在虚拟机里使用');
     expect(() => agyAccountArgs(dir)).toThrow('只能在虚拟机里使用');
-    expect(await fetchAgyUsage(dir)).toBeNull();
   });
 });
 

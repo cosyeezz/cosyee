@@ -2599,8 +2599,8 @@ export interface UsageLimit {
   rejected?: boolean;
   /** session=当前 5 小时会话窗口；weekly=每周总额；scoped=某个模型单独的每周额度 */
   kind: 'session' | 'weekly' | 'scoped';
-  /** 0–100 */
-  percent: number;
+  /** 0–100；未知不能当作未使用。 */
+  percent: number | null;
   severity: UsageSeverity;
   /** 重置时间，毫秒时间戳 */
   resetsAt: number | null;
@@ -2680,8 +2680,7 @@ export interface UsageInfo {
 // GET  /api/preview/:token/raw              → 文件原始内容（仅图片）
 // POST /api/defaults {model,effort,account?} → { ok: true }   记住模型与思考强度（全局，下次启动沿用）；带 account 时同时记为该账号的
 //                                             最后一次配置（Bootstrap.accountConfigs，新会话草稿切到该账号时选回）
-// GET  /api/usage?refresh=1&session=&account= → UsageInfo | null   订阅额度（refresh=1 跳过缓存）；带 session 时取该会话所用账号的额度（并行模式），
-//                                             否则取当前账号的；带 account=<账号 id> 时取指定账号的（各账号各自缓存，账号菜单逐个账号显示额度用），优先于 session；账号不存在 404
+// POST /api/accounts/turn-end {session} → 202 {}   本机界面通知轮末；服务端按当前会话绑定补采，额度只从账号快照读取
 // POST /api/skills {name, mode}             → { ok: true }   设置一个 skill 的状态（全局，存 ~/.cosyee/state.json，不改 ~/.claude 配置）；
 //                                             立即下发给所有运行中的会话，订阅者随后收到新的 context
 // POST /api/skills {modes: {名字: mode}}    → { ok: true }   批量设置（勾选批量操作与撤销用），只落盘 / 下发 / 采集一次

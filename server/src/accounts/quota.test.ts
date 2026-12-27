@@ -11,7 +11,7 @@ import {
   piQuotaToUnified,
 } from './quota.js';
 import { parseQuota as parseAgyRaw } from './agy-status.js';
-import { agyQuotaToUsage, parseUsage, parseCodexUsage } from '../usage.js';
+import { parseUsage } from '../usage.js';
 
 const NOW = 1_760_000_000_000;
 const H = 3_600_000;
@@ -133,7 +133,6 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     const bucket = (window: string, percent: number) => ({ window, percent, severity: 'normal' as const, resetsAt: null });
     const kept: AgyQuota = { at: NOW, groups: [{ name: 'G', buckets: [bucket('weekly', 22.5), bucket('5h', 12), bucket('rolling_week', 1)] }] };
     expect(agyQuotaToUnified(kept, NOW).windows.map((w) => [w.label, w.usedPercent])).toEqual([['本周', 22.5], ['5h', 12], ['本周', 1]]);
-    expect(agyQuotaToUsage(kept).limits.map((l) => l.kind)).toEqual(['weekly', 'session', 'weekly']);
   });
 
   it('Agy 和 Codex 夹取越界百分比，忽略非有限数', () => {
@@ -162,13 +161,6 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
         },
       },
     };
-    const usage = parseCodexUsage(raw, NOW);
-    expect(usage?.limits.map((l) => [l.kind, l.percent, l.severity])).toEqual([
-      ['session', 75, 'warning'],
-      ['weekly', 90, 'critical'],
-      ['scoped', 74, 'normal'],
-    ]);
-
     const merged = mergeCodexQuotaByTime(null, raw, NOW);
     expect(merged).not.toBeNull();
     // 更早的推送不覆盖已有快照

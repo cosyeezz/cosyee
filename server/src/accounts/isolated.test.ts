@@ -700,8 +700,12 @@ describe('独立账号目录（isolated）', () => {
       });
       cleanup.push(() => svc.stop());
 
-      // 手动触发 usage：传入 manual=true，返回 null 且不写 quotaFailed
-      expect(await svc.usage(isoId)).toBeNull();
+      // 手动采集未执行，不写 quotaFailed。
+      const key = { family: 'claude', id: isoId } as const;
+      const before = store.accountDb.get(key)!.observation!.quota;
+      for (const manual of [true, false]) expect(await svc.collectQuota(key, rec.generation, manual)).toBe(true);
+      expect(usageSpy).toHaveBeenCalledTimes(2);
+      expect(store.accountDb.get(key)!.observation!.quota).toEqual(before);
       expect(usageSpy).toHaveBeenCalledWith(isoId, isoDir, expect.any(AbortSignal), true);
       expect(balanceSpy).not.toHaveBeenCalled();
       const row = store.accountDb.get({ family: 'claude', id: isoId });

@@ -742,7 +742,6 @@ describe('Pi 模型强刷权限', () => {
       sessions,
       manager,
       delegateModels: async () => { throw new Error('拒绝的强刷不得调用后端'); },
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,

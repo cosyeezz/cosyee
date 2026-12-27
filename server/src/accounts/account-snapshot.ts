@@ -92,6 +92,7 @@ function cleanObservation(family: AccountFamily, o: AccountObservation): Account
     expiresAt: natural(o.login?.expiresAt) ?? null,
   };
   clean.origin = origin(o.origin);
+  if (natural(o.fullFailureAt) !== undefined) clean.fullFailureAt = o.fullFailureAt;
   if (o.walletCredential) clean.walletCredential = o.walletCredential;
   if (accountSource(family).parseQuota) {
     type Value = NonNullable<AccountRow['quota']['value']>;
@@ -566,6 +567,10 @@ export class AccountSnapshotIndex {
     if (running !== undefined) updated.running = running;
     else delete updated.running;
     return updated;
+  }
+
+  fullFailureAt(key: AccountKey) {
+    return this.records.get(keyOf(key))?.observation?.fullFailureAt;
   }
 
   /** 单行展示，隐藏、重复和已移除的账号均不可见。 */

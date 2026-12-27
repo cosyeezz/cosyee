@@ -49,6 +49,14 @@ function fixture(vm = false) {
   return { db, scheduler, source, accounts, service: new QuotaService(accounts), usage, record, claude, at };
 }
 
+it('完整成功超时仍可推荐，完整失败后收到局部事件仍不可推荐', () => {
+  const { db, service, at } = fixture();
+  expect(service.peek(key)).toMatchObject({ stale: true, querySucceeded: true });
+  db.write([{ op: 'observe', key, generation: 1, value: { at: at + 1, quotaFailed: true } }]);
+  service.noteClaudeEvent(key.id, event, at + 2, 1);
+  expect(service.peek(key)).toMatchObject({ sampledAt: at + 2, querySucceeded: false });
+});
+
 it.each([-1, 0, 1])('普通读取按完整采样后 60 秒刷新，偏移 %i 毫秒', async offset => {
   vi.useFakeTimers();
   const { service, accounts, at } = fixture();

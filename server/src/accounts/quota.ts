@@ -56,9 +56,9 @@ export function claudeQuotaToUnified(info: UsageInfo | null | undefined, now = D
   const sampledAt = Number.isFinite(info.at) ? info.at : null;
   const windows: UnifiedQuotaWindow[] = [];
   info.limits.forEach((l, i) => {
-    if (!l || typeof l.percent !== 'number' || !Number.isFinite(l.percent)) return;
+    if (!l) return;
     const resetsAt = typeof l.resetsAt === 'number' && Number.isFinite(l.resetsAt) ? l.resetsAt : null;
-    const usedPercent = limitPercent(l.percent);
+    const usedPercent = l.percent !== null && Number.isFinite(l.percent) ? limitPercent(l.percent) : null;
     const label = l.kind === 'session' ? '5h' : l.kind === 'weekly' ? '本周' : (l.model ?? '模型');
     windows.push({
       key: `${l.kind}:${l.model ?? ''}:${i}`,

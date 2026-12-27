@@ -18,7 +18,7 @@ import type { KiroRuntime } from './subagent-accounts.js';
 import { emptyFields } from './account-migration.js';
 import { accountUseCount, acquireAccountUse, purgeAccount } from './account-purge.js';
 import { credFileIn, localCredFile } from './codebuddy-env.js';
-import { fetchAgyUsage, fetchUsage, UsageProvider } from '../usage.js';
+import { fetchUsage } from '../usage.js';
 import { AccountDatabase, type AccountKey } from './database.js';
 import { Accounts } from './index.js';
 import { AgyAccounts } from './agy.js';
@@ -677,41 +677,26 @@ it('Claude 订阅：SQL 尚未换代时换号、失证及恢复均不能接收�
     return ok ? sample(now) : null;
   });
   for (const ok of [true, false]) {
+    now += 10;
+    const late = service.collectQuota(key, 2, true);
+    await vi.waitFor(() => expect(waiting.length).toBeGreaterThan(0));
+    const pending = waiting.shift()!;
     const revision = db.revision;
     const before = messages.length;
-    now += 10;
-    const late = service.usage(key.id);
-    const pending = waiting.at(-1)!;
     subscription(dir, 'second');
     expect(db.get(key)?.generation).toBe(2);
-    pending.finish(ok);
-    expect(await late).toBeNull();
-    expect(await service.usage(key.id)).toBeNull();
     service.noteUsage(key.id, sample(++now), 2);
-    service.noteUsage(key.id, sample(++now));
+    expect(pending.signal.aborted).toBe(true);
+    subscription(dir, 'first');
+    pending.finish(ok);
+    expect(await late).toBe(false);
+    await tick();
     expect(db.get(key)?.observation?.quota).toEqual(saved);
     expect(db.revision).toBe(revision);
     expect(messages).toHaveLength(before);
     expect(deps.record).not.toHaveBeenCalled();
-    subscription(dir, 'first');
+    expect(accountUseCount(db, key)).toBe(0);
   }
-  const old = service.usage(key.id);
-  put(dir, '.claude.json', { oauthAccount: {} });
-  expect(await service.usage(key.id)).toBeNull();
-  expect(waiting[2].signal.aborted).toBe(true);
-  subscription(dir, 'first');
-  const fresh = service.usage(key.id);
-  expect(accountUseCount(db, key, 'collection')).toBe(2);
-  waiting[2].finish(true);
-  expect(await old).toBeNull();
-  await tick(); // 取消先应答，底层请求退出后才归还占用。
-  expect(accountUseCount(db, key, 'collection')).toBe(1);
-  expect(db.get(key)?.observation?.quota).toEqual(saved);
-  waiting[3].finish(true);
-  expect(await fresh).toEqual(sample(now));
-  expect(deps.record).toHaveBeenCalledOnce();
-  expect(deps.record).toHaveBeenCalledWith(key.id, { kind: 'claude', info: sample(now) }, now);
-  expect(accountUseCount(db, key)).toBe(0);
   subscription(dir, 'second');
   service.noteUsage(claude.id, sample(++now), 2);
   expect(db.get(claude)?.observation?.quota.fetchedAt).toBe(now);
@@ -722,23 +707,24 @@ it('Claude 订阅：SQL 尚未换代时换号、失证及恢复均不能接收�
   expect(db.revision).toBe(revision);
   service.noteUsage(key.id, sample(++now), 3);
   expect(db.get(key)?.observation?.quota.fetchedAt).toBe(now);
-  expect(deps.usage).toHaveBeenCalledTimes(4);
+  expect(deps.usage).toHaveBeenCalledTimes(2);
   now += 10;
-  const duringLogin = service.usage(key.id);
-  vi.spyOn(main, 'isLoggingIn').mockReturnValueOnce(true);
-  expect(await service.usage(key.id)).toBeNull();
-  expect(waiting[4].signal.aborted).toBe(true);
-  waiting[4].finish(true);
-  expect(await duringLogin).toBeNull();
+  const duringLogin = service.collectQuota(key, 3, true);
+  await vi.waitFor(() => expect(waiting.length).toBe(1));
+  const logging = vi.spyOn(main, 'isLoggingIn').mockReturnValue(true);
+  waiting.shift()!.finish(true);
+  expect(await duringLogin).toBe(false);
+  logging.mockRestore();
   const prior = db.get(key)!.observation!.quota;
-  const failed = service.usage(key.id);
-  waiting[5].finish(false);
-  expect(await failed).toBeNull();
+  now += 10;
+  const failed = service.collectQuota(key, 3, true);
+  await vi.waitFor(() => expect(waiting.length).toBe(1));
+  waiting.shift()!.finish(false);
+  expect(await failed).toBe(false);
   expect(db.get(key)?.observation?.quota).toEqual({ ...prior, status: 'failed', checkedAt: now });
-  expect(deps.record).toHaveBeenCalledOnce();
+  expect(deps.record).not.toHaveBeenCalled();
   service.stop();
   check.mockClear();
-  expect(await service.usage(key.id)).toBeNull();
   service.noteUsage(key.id, sample(++now), 3);
   expect(check).not.toHaveBeenCalled();
 });
@@ -799,17 +785,24 @@ it('旧代未退、新代先结束：同库跨连接仍阻止清理，迟到不�
     await new Promise<void>(finish => waiting.push({ signal, finish }));
     return sample(Date.now());
   };
+  deps.sources.claude.observeStatus = async () => true;
+  const login = () => db.write([{ op: 'observe', key: key, generation: db.get(key)!.generation,
+    value: { at: Date.now() - 1, login: { status: 'loggedIn' } } }]);
+  login();
   const service = open();
   await tick();
-  const old = service.usage(key.id);
+  const old = service.collectQuota(key, db.get(key)!.generation, true);
+  await tick();
   expect(accountUseCount(peer, key, 'collection')).toBe(1);
   expect(accountUseCount(peer, key, 'operation')).toBe(0);
   db.write([{ op: 'invalidate', key }]);
   expect(waiting[0].signal.aborted).toBe(true);
-  const next = service.usage(key.id);
+  login();
+  const next = service.collectQuota(key, db.get(key)!.generation, true);
+  await tick();
   expect(accountUseCount(peer, key)).toBe(2);
   waiting[1].finish();
-  expect(await next).not.toBeNull();
+  expect(await next).toBe(true);
   await tick();
   expect(accountUseCount(peer, key)).toBe(1);
   const op = acquireAccountUse(peer, key)!;
@@ -822,7 +815,7 @@ it('旧代未退、新代先结束：同库跨连接仍阻止清理，迟到不�
   await expect(purge()).rejects.toThrow('占用');
   const before = db.revision;
   waiting[0].finish();
-  expect(await old).toBeNull();
+  expect(await old).toBe(false);
   await tick(); // 取消先应答，底层请求退出后才归还占用。
   expect(db.revision).toBe(before);
   expect(deps.record).toHaveBeenCalledOnce();
@@ -842,347 +835,36 @@ it('真实 get_usage 协议模拟：收到回复、abort、kill 都不提前归�
   const spawn = vi.mocked(childProcess.spawn);
   for (const child of children) spawn.mockReturnValueOnce(child as unknown as ReturnType<typeof childProcess.spawn>);
   deps.usage = (_id, dir, signal) => fetchUsage(dir, signal);
+  deps.sources.claude.observeStatus = async () => true;
+  const login = () => db.write([{ op: 'observe', key: claude, generation: db.get(claude)!.generation,
+    value: { at: Date.now() - 1, login: { status: 'loggedIn' } } }]);
+  login();
   const service = open();
   await tick();
   const answer = JSON.stringify({ type: 'control_response', response: { request_id: 'usage', subtype: 'success',
     response: { rate_limits: { five_hour: { utilization: 30 } } } } }) + '\n';
-  const first = service.usage(claude.id);
+  const first = service.collectQuota(claude, db.get(claude)!.generation, true);
+  await tick();
   children[0].stdout.write(answer);
   await tick();
   expect(children[0].stdin.writableEnded).toBe(true);
   expect(accountUseCount(db, claude, 'collection')).toBe(1);
   children[0].emit('close', 0);
-  expect((await first)?.limits[0].percent).toBe(30);
+  expect(await first).toBe(true);
+  expect(db.get(claude)?.observation?.quota.value).toMatchObject({ info: { limits: [{ percent: 30 }] } });
   expect(accountUseCount(db, claude)).toBe(0);
-  const last = service.usage(claude.id);
+  const last = service.collectQuota(claude, db.get(claude)!.generation, true);
+  await tick();
   children[1].stdout.write(answer);
   const revision = db.revision;
   service.stop();
   expect(children[1].kill).toHaveBeenCalledWith('SIGKILL');
   expect(accountUseCount(db, claude)).toBe(1);
   children[1].emit('close', null, 'SIGKILL');
-  expect(await last).toBeNull();
+  expect(await last).toBe(false);
   expect(accountUseCount(db, claude)).toBe(0);
   expect(db.revision).toBe(revision);
   expect(deps.record).toHaveBeenCalledOnce();
-});
-
-it('Agy direct 取消强杀后仍等 close 才释放临时目录和 collection，错误回调不算退出', async () => {
-  const db = memory();
-  const key = { family: 'agy', id: 'test' } as const;
-  const dir = path.join(home, key.id);
-  put(dir, 'antigravity-oauth-token', { access_token: fake });
-  db.write([{ op: 'add', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
-  vi.stubEnv('COSYEE_AGY', path.join(home, 'simulated'));
-  const child = Object.assign(new childProcess.ChildProcess(), { kill: vi.fn(() => true) });
-  const launch = vi.mocked(childProcess.execFile).mockReturnValueOnce(child);
-  const service = fixture(db).open();
-  await tick();
-  const accept = vi.fn(() => null);
-  const pending = service.directUsage(key, dir, signal => fetchAgyUsage(dir, signal), accept);
-  await vi.waitFor(() => expect(launch).toHaveBeenCalledOnce());
-  const args: unknown[] = launch.mock.calls[0];
-  expect(args[2]).toMatchObject({ timeout: 25_000, killSignal: 'SIGKILL' });
-  const options = args[2];
-  if (!options || typeof options !== 'object' || !('cwd' in options) || typeof options.cwd !== 'string') throw new Error('临时目录缺失');
-  const done = args[3];
-  if (typeof done !== 'function') throw new Error('回调缺失');
-  service.stop();
-  expect(child.kill).toHaveBeenCalledWith('SIGKILL');
-  done(new Error(fake), '');
-  await tick();
-  expect(accountUseCount(db, key, 'collection')).toBe(1);
-  expect(fs.existsSync(options.cwd)).toBe(true);
-  child.emit('close', null, 'SIGKILL');
-  expect(await pending).toBeNull();
-  expect(accountUseCount(db, key)).toBe(0);
-  expect(fs.existsSync(options.cwd)).toBe(false);
-  expect(accept).not.toHaveBeenCalled();
-});
-
-it('Codex direct 按代次和请求起点验收，旧代晚到不复用，新观测优先；展示设置不重置', async () => {
-  const db = memory();
-  const { deps, open } = fixture(db);
-  const reset = vi.fn();
-  deps.onGenerationChange = reset;
-  const service = open();
-  await tick();
-  const at = Date.now();
-  vi.spyOn(Date, 'now').mockReturnValue(at);
-  const accept = vi.fn((_raw: string, _generation: number, started: number) => sample(started));
-  let finish!: (raw: string) => void;
-  const late = () => service.directUsage(codex, null, () => new Promise<string>(resolve => { finish = resolve; }), accept);
-  const old = late();
-  db.write([{ op: 'shown', key: codex, shown: false }]);
-  expect(reset).not.toHaveBeenCalled();
-  db.write([{ op: 'invalidate', key: codex }]);
-  const next = service.directUsage(codex, null, async () => 'new', accept);
-  expect(accountUseCount(db, codex, 'collection')).toBe(2);
-  expect(await next).toEqual(sample(at));
-  expect(accept).toHaveBeenCalledWith('new', 2, at);
-  finish('old');
-  expect(await old).toBeNull();
-  const behind = late();
-  db.write([{ op: 'observe', key: codex, generation: 2, value: { at: at + 1, quotaFailed: true } }]);
-  finish('behind');
-  expect(await behind).toBeNull();
-  expect(accept).toHaveBeenCalledOnce();
-  expect(reset.mock.calls).toEqual([[codex, true, false]]);
-  for (const disabled of [true, false]) db.write([{ op: 'patch', key: codex, patch: { disabled } }]);
-  expect(reset.mock.calls.slice(1)).toEqual([[codex, false, false], [codex, false, false]]);
-  expect(accountUseCount(db, codex)).toBe(0);
-});
-
-it('Agy、Codex 直读期间原址发生变化，数据库尚未换代也拒绝旧回包和再次发起', async () => {
-  const store = new StateStore(path.join(home, 'state.json'));
-  await store.load();
-  cleanup.push(() => store.closeAccounts());
-  const db = store.accountDb;
-  const { deps, open } = fixture(db);
-  const agy = new AgyAccounts({ store });
-  const cx = new CodexAccounts({ store, resolveCodex: () => null });
-  cleanup.push(() => { agy.dispose(); cx.dispose(); });
-  Object.assign(deps.sources, { agy, codex: cx });
-  const service = open();
-  for (const family of ['agy', 'codex'] as const) {
-    const key = { family, id: 'same' };
-    const dir = path.join(home, family, key.id);
-    const change = (id: string) => family === 'agy'
-      ? put(dir, 'antigravity-oauth-token', { refresh_token: fake, id_token_email: `${id}@example.invalid` })
-      : put(dir, 'auth.json', { tokens: { account_id: id, access_token: fake } });
-    change('first');
-    db.write([{ op: 'add', family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
-    await vi.waitFor(() => expect(db.get(key)?.observation?.login.status).toBe('loggedIn'));
-    const generation = db.get(key)!.generation;
-    const read = vi.fn(async () => { change('second'); return sample(Date.now()); });
-    const accept = vi.fn((info: ReturnType<typeof sample>) => info);
-    expect(await service.directUsage(key, dir, read, accept)).toBeNull();
-    expect(await service.directUsage(key, dir, read, accept)).toBeNull();
-    expect(read).toHaveBeenCalledOnce();
-    expect(accept).not.toHaveBeenCalled();
-    expect(db.get(key)?.generation).toBe(generation);
-    expect(accountUseCount(db, key)).toBe(0);
-  }
-});
-
-it('direct 失证通知只属于仍有效的直读：旧代、停用、登录、新观测和关停先于身份复核', async () => {
-  const db = memory();
-  const { deps, open } = fixture(db);
-  const invalid = vi.fn();
-  const accept = vi.fn(() => null);
-  const check = vi.fn(() => true);
-  const capture = vi.fn(() => check);
-  deps.sources.codex.captureAccount = capture;
-  let loggingIn = false;
-  deps.sources.codex.isLoggingIn = () => loggingIn;
-  const service = open();
-  await tick();
-  let at = Date.now();
-  vi.spyOn(Date, 'now').mockImplementation(() => at);
-  const read = vi.fn(async () => 93);
-  expect(await service.directUsage(codex, 'wrong', read, accept, invalid)).toBeNull();
-  expect(capture).not.toHaveBeenCalled();
-  check.mockReturnValue(false);
-  db.write([{ op: 'observe', key: codex, generation: 1, value: { at, quotaFailed: true } }]);
-  expect(await service.directUsage(codex, null, read, accept, invalid)).toBeNull();
-  expect(invalid).not.toHaveBeenCalled();
-  at++;
-  expect(await service.directUsage(codex, null, read, accept, invalid)).toBeNull();
-  expect(invalid).toHaveBeenCalledOnce();
-  expect(read).not.toHaveBeenCalled();
-  expect(accountUseCount(db, codex)).toBe(0);
-  invalid.mockClear();
-  for (const reason of ['clock', 'login', 'generation', 'disabled', 'stop']) {
-    at++;
-    check.mockClear().mockReturnValueOnce(true);
-    let release!: () => void;
-    let signal!: AbortSignal;
-    const task = service.directUsage(codex, null, s => {
-      signal = s;
-      return new Promise<void>(resolve => { release = resolve; });
-    }, accept, invalid);
-    if (reason === 'clock') db.write([{ op: 'observe', key: codex, generation: 1, value: { at: at + 1, quotaFailed: true } }]);
-    if (reason === 'login') loggingIn = true;
-    if (reason === 'generation') db.write([{ op: 'invalidate', key: codex }]);
-    if (reason === 'disabled') for (const disabled of [true, false]) db.write([{ op: 'patch', key: codex, patch: { disabled } }]);
-    if (reason === 'stop') service.stop();
-    expect(signal.aborted).toBe(['generation', 'disabled', 'stop'].includes(reason));
-    expect(accountUseCount(db, codex, 'collection')).toBe(1);
-    release();
-    expect(await task).toBeNull();
-    expect(check).toHaveBeenCalledOnce();
-    expect(invalid).not.toHaveBeenCalled();
-    expect(accept).not.toHaveBeenCalled();
-    loggingIn = false;
-    await tick();
-    expect(accountUseCount(db, codex)).toBe(0);
-  }
-});
-
-it('即时额度回环：同名 Codex/Agy 失证只作废本次缓存，普通失败保留原样本，新合并不受影响', async () => {
-  await mockAutoWork();
-  const runtime = await import('../proxy/runtime.js');
-  const proxy = (await import('../proxy/service.js')).ProxyService.prototype;
-  vi.spyOn(proxy, 'start').mockResolvedValue(undefined);
-  vi.spyOn(proxy, 'stop').mockResolvedValue(undefined);
-  vi.spyOn(runtime, 'waitProxyReady').mockReturnValue(new Promise<void>(() => {}));
-  vi.spyOn((await import('../vault/index.js')).VaultService.prototype, 'start').mockResolvedValue(undefined);
-  vi.spyOn((await import('../tailnet/watch.js')).NetworkService.prototype, 'start').mockImplementation(() => {});
-  vi.spyOn((await import('../tailnet/transfer.js')).TransferService.prototype, 'start').mockImplementation(() => {});
-  vi.spyOn((await import('../collab/peers.js')).CollabPeers.prototype, 'start').mockImplementation(() => {});
-  vi.spyOn((await import('../collab/mailbox.js')).Mailbox.prototype, 'start').mockImplementation(() => {});
-  vi.spyOn((await import('../delegate/codexCli.js')).CodexCli.prototype, 'prefetchVersion').mockImplementation(() => {});
-  vi.spyOn((await import('../delegate/kirocliCli.js')).KiroCli.prototype, 'prefetchVersion').mockImplementation(() => {});
-  vi.spyOn((await import('../kiro/index.js')).KiroService.prototype, 'init').mockImplementation(() => {});
-  const assemble = await import('../engine/host/assemble.js');
-  const createDual = assemble.createLocalDualRuntime;
-  const raw = (usedPercent: number) => ({ rateLimits: { primary: { usedPercent, windowDurationMins: 300 } } });
-  const cx = vi.fn<(accountId: string, signal?: AbortSignal) => Promise<unknown>>().mockResolvedValue(raw(88));
-  vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation(opts => {
-    const local = createDual(opts);
-    return { ...local, codexRateLimits: (id, signal) => cx(id, signal) };
-  });
-  const { startServer } = await import('../server.js');
-  const server = await startServer({ host: '127.0.0.1', port: 0, stateFile: path.join(home, 'state.json'), webDist: null,
-    claudePath: path.join(home, 'absent'), cliModels: false, fetchCliModels: async () => null });
-  cleanup.push(() => server.stop());
-  port = server.port;
-  const db = server.store.accountDb;
-  const families = ['codex', 'agy'] as const;
-  type Family = typeof families[number];
-  const key = (family: Family) => ({ family, id: 'same' });
-  const dir = (family: Family) => path.join(process.env[`COSYEE_${family.toUpperCase()}_ACCOUNTS_DIR`]!, 'same');
-  const change = (family: Family, id: string) => family === 'agy'
-    ? put(dir(family), 'antigravity-oauth-token', { refresh_token: fake, id_token_email: `${id}@example.invalid` })
-    : put(dir(family), 'auth.json', { tokens: { account_id: id, access_token: fake } });
-  for (const family of families) {
-    change(family, 'first');
-    db.write([{ op: 'add', family, account: { id: 'same', label: '', dir: dir(family), createdAt: 1 } }]);
-  }
-  await vi.waitFor(() => {
-    for (const family of families) {
-      expect(db.get(key(family))?.observation?.login.status).toBe('loggedIn');
-      expect(accountUseCount(db, key(family))).toBe(0);
-    }
-  });
-  const cli = await import('../delegate/codex.js');
-  vi.spyOn(cli, 'resolveCodexInfo').mockReturnValue({ execPath: 'mock', rawPath: 'mock', installKind: 'npm' });
-  const info = (percent: number) => ({ at: Date.now(), limits: [{ ...sample(0).limits[0], percent }] });
-  const agy = vi.spyOn(await import('../usage.js'), 'fetchAgyUsage').mockImplementation(async () => info(88));
-  const note = vi.spyOn(CodexAccounts.prototype, 'noteRateLimits');
-  const get = vi.spyOn(UsageProvider.prototype, 'get');
-  const reset = vi.spyOn(UsageProvider.prototype, 'reset');
-  const captures = [vi.spyOn(CodexAccounts.prototype, 'captureAccount'), vi.spyOn(AgyAccounts.prototype, 'captureAccount')];
-  const files = vi.spyOn(fs, 'readFileSync');
-  const usage = async (family: Family, mode: 'refresh' | 'cached', explicit = true) => {
-    const response = await fetch(`http://127.0.0.1:${port}/api/usage?engine=${family}&${mode}=1${explicit ? '&account=same' : ''}`);
-    expect(response.status).toBe(200);
-    return response.json();
-  };
-  const cached = (family: Family) => usage(family, 'cached');
-  const refresh = (family: Family) => usage(family, 'refresh');
-  const percent = (n: number) => ({ limits: [{ percent: n }] });
-  for (const family of families) {
-    expect(await cached(family)).toBeNull();
-    expect(await usage(family, 'cached', false)).toBeNull();
-  }
-  for (const spy of [...captures, cx, agy]) expect(spy).not.toHaveBeenCalled();
-  const privateReads = () => files.mock.calls.filter(([f]) => /auth\.json|antigravity-oauth-token/.test(String(f))).length;
-  expect(privateReads()).toBe(0);
-  for (const family of families) expect(await refresh(family)).toMatchObject(percent(88));
-  for (const family of families) {
-    const other = family === 'agy' ? 'codex' : 'agy';
-    const untouched = await cached(other);
-    const initial = await cached(family);
-    const generation = db.get(key(family))!.generation;
-    const read = family === 'agy' ? agy : cx;
-    read.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('模拟失败'));
-    for (let i = 0; i < 2; i++) expect(await refresh(family)).toEqual(initial);
-    expect(await cached(family)).toEqual(initial);
-    for (const stage of ['during', 'before', 'error']) {
-      const checked = db.get(key(family))?.observation?.quota;
-      const count = read.mock.calls.length;
-      const writes = note.mock.calls.length;
-      reset.mockClear();
-      let release!: () => void;
-      const wait = new Promise<void>(resolve => { release = resolve; });
-      const late = async () => {
-        await wait;
-        if (stage === 'error') throw new Error('模拟失败');
-      };
-      if (stage === 'before') change(family, 'second');
-      else if (family === 'agy') agy.mockImplementationOnce(async () => { await late(); return info(93); });
-      else cx.mockImplementationOnce(async () => { await late(); return raw(93); });
-      const pending = refresh(family);
-      try {
-        if (stage !== 'before') {
-          await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(count + 1));
-          expect(accountUseCount(db, key(family), 'collection')).toBe(1);
-          expect(await cached(family)).toMatchObject(percent(88));
-          change(family, 'second');
-        }
-      } finally { release(); }
-      expect(await pending).toBeNull();
-      expect(read).toHaveBeenCalledTimes(count + (stage === 'before' ? 0 : 1));
-      expect(note).toHaveBeenCalledTimes(writes);
-      expect(reset).toHaveBeenCalledOnce();
-      expect(accountUseCount(db, key(family))).toBe(0);
-      expect(db.get(key(family))!.generation).toBe(generation);
-      expect(db.get(key(family))?.observation?.quota).toEqual(checked);
-      const before = privateReads();
-      for (const spy of captures) spy.mockClear();
-      expect(await cached(family)).toBeNull();
-      change(family, 'first');
-      await tick();
-      expect(await cached(family)).toBeNull();
-      expect(await usage(family, 'cached', false)).toBeNull();
-      expect(await cached(other)).toEqual(untouched);
-      expect(privateReads()).toBe(before);
-      for (const spy of captures) expect(spy).not.toHaveBeenCalled();
-      if (stage !== 'error') expect(await refresh(family)).toMatchObject(percent(88));
-    }
-    if (family === 'agy') agy.mockResolvedValueOnce(info(94));
-    else cx.mockResolvedValueOnce(raw(94));
-    expect(await refresh(family)).toMatchObject(percent(94));
-    expect(await cached(family)).toMatchObject(percent(94));
-    expect(await cached(other)).toEqual(untouched);
-  }
-  const provider = get.mock.contexts.at(-1);
-  if (!(provider instanceof UsageProvider)) throw new Error('缺少 Agy 即时来源');
-  reset.mockClear();
-  agy.mockImplementationOnce(async () => {
-    provider.mergeEvent({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'five_hour', utilization: 0.42 } }, Date.now() + 1);
-    change('agy', 'second');
-    return info(93);
-  });
-  expect(await refresh('agy')).toMatchObject(percent(42));
-  expect(await cached('agy')).toMatchObject(percent(42));
-  expect(reset).not.toHaveBeenCalled();
-  expect(accountUseCount(db, key('agy'))).toBe(0);
-
-  // 本实例已开始下一次拉取，旧失证不能打断新 pending，或让第三次拉取越过单飞。
-  change('agy', 'first');
-  let stale!: () => void;
-  let fresh!: () => void;
-  agy.mockClear().mockImplementationOnce(() => new Promise(resolve => { stale = () => resolve(info(93)); }))
-    .mockImplementationOnce(() => new Promise(resolve => { fresh = () => resolve(info(94)); }));
-  const old = provider.get(true);
-  provider.reset();
-  reset.mockClear();
-  const next = provider.get(true);
-  expect(accountUseCount(db, key('agy'), 'collection')).toBe(2);
-  change('agy', 'second');
-  stale();
-  expect(await old).toBeNull();
-  expect(accountUseCount(db, key('agy'), 'collection')).toBe(1);
-  change('agy', 'first');
-  const joined = provider.get(true);
-  fresh();
-  expect(await next).toMatchObject(percent(94));
-  expect(await joined).toBe(await next);
-  expect(agy).toHaveBeenCalledTimes(2);
-  expect(reset).not.toHaveBeenCalled();
-  expect(accountUseCount(db, key('agy'))).toBe(0);
 });
 
 it('实际 Codex 经理拒绝 operation 下的普通移除；collection 不挡软移除但挡清理，跨库同名隔离', async () => {
@@ -1205,16 +887,12 @@ it('实际 Codex 经理拒绝 operation 下的普通移除；collection 不挡�
   await expect(manager.remove(key.id, { force: true })).rejects.toThrow('任务');
   expect(db.get(key)?.removedAt).toBeNull();
   use.release();
-  let finish!: () => void;
-  const accept = vi.fn(() => null);
-  const task = service.directUsage(key, dir, () => new Promise<void>(resolve => { finish = resolve; }), accept);
+  const collection = acquireAccountUse(db, key, 'collection')!;
   expect(accountUseCount(db, key, 'collection')).toBe(1);
   await manager.remove(key.id);
   expect(db.get(key)?.removedAt).toBeGreaterThan(0);
   await expect(service.purge({ ...key, confirm: 'purge' })).rejects.toThrow('占用');
-  finish();
-  expect(await task).toBeNull();
-  expect(accept).not.toHaveBeenCalled();
+  collection.release();
   expect(accountUseCount(db, key)).toBe(0);
   await service.purge({ ...key, confirm: 'purge' });
   expect(fs.existsSync(dir)).toBe(false);
@@ -1350,9 +1028,14 @@ it('StateStore 同步失败在提交栈内取消慢请求，退出前仍持有�
     await new Promise<void>(resolve => { finish = resolve; });
     return sample(Date.now());
   };
+  deps.sources.claude.observeStatus = async () => true;
+  const login = () => db.write([{ op: 'observe', key: claude, generation: db.get(claude)!.generation,
+    value: { at: Date.now() - 1, login: { status: 'loggedIn' } } }]);
+  login();
   const service = open();
   await tick();
-  const task = service.usage(claude.id);
+  const task = service.collectQuota(claude, db.get(claude)!.generation, true);
+  await tick();
   vi.spyOn(db, 'readCommit').mockImplementationOnce(() => { throw new Error(fake); });
   const before = service.revision();
   db.write([{ op: 'invalidate', key: claude }]);
@@ -1363,7 +1046,7 @@ it('StateStore 同步失败在提交栈内取消慢请求，退出前仍持有�
   expect(() => service.snapshot()).toThrow('暂不可用');
   expect(accountUseCount(db, claude)).toBe(1);
   finish();
-  expect(await task).toBeNull();
+  expect(await task).toBe(false);
   await tick(); // 取消先应答，底层请求退出后才归还占用。
   expect(accountUseCount(db, claude)).toBe(0);
   expect(deps.record).not.toHaveBeenCalled();
@@ -1433,20 +1116,20 @@ it('Claude 订阅：显式身份检查失败不探额度、不复用新鲜成功
   await tick();
   await tick();
   for (const k of [claude, api, kiro, buddy]) {
-    expect(await service.usage(k.id)).toBeNull();
+    expect(await service.collectQuota(k, db.get(k)!.generation, true)).toBe(false);
     service.noteUsage(k.id, sample(at));
     expect(db.get(k)?.observation?.quota.fetchedAt ?? null).toBeNull();
   }
   expect(check).not.toHaveBeenCalled();
   db.write([{ op: 'observe', key: claude, generation: 1, value: { at, login: { status: 'loggedOut' } } }]);
-  expect(await service.usage(claude.id)).toBeNull();
+  expect(await service.collectQuota(claude, db.get(claude)!.generation, true)).toBe(false);
   service.noteUsage(claude.id, sample(at + 1));
   expect(db.get(claude)?.observation?.quota.fetchedAt).toBeNull();
   db.write([{ op: 'observe', key: claude, generation: 1, value: { at: at + 2, login: { status: 'loggedIn' },
     quota: { kind: 'claude', info: sample(at + 2) } } }]);
   const revision = db.revision;
   check.mockReturnValueOnce(2).mockImplementationOnce(() => { throw new Error(fake); }).mockReturnValue(undefined);
-  expect(await service.usage(claude.id)).toBeNull();
+  expect(await service.collectQuota(claude, db.get(claude)!.generation, true)).toBe(false);
   service.noteUsage(claude.id, sample(at + 3), 1);
   service.start();
   scheduler.start();
@@ -1472,6 +1155,10 @@ it('Claude 与 Kiro 失败保留成功值和抓取时间，真实事件优先；
   const amount = { used: 2, limit: 8, subscription: null, resetsAt: null };
   deps.balance = vi.fn(async () => amount);
   deps.usage = vi.fn(async () => sample(at));
+  deps.sources.claude.observeStatus = async () => true;
+  const login = () => db.write([{ op: 'observe', key: claude, generation: db.get(claude)!.generation,
+    value: { at: Date.now() - 1, login: { status: 'loggedIn' } } }]);
+  login();
   const service = open();
   await tick();
   const a = service.balance(key.id);
@@ -1479,25 +1166,27 @@ it('Claude 与 Kiro 失败保留成功值和抓取时间，真实事件优先；
   expect(accountUseCount(db, key)).toBe(1);
   expect(await Promise.all([a, b])).toEqual([amount, amount]);
   expect(deps.balance).toHaveBeenCalledOnce();
-  await service.usage(claude.id);
+  await service.collectQuota(claude, db.get(claude)!.generation, true);
   const ok = [key, claude].map(k => db.get(k)?.observation?.quota);
   expect(ok.map(q => q?.status)).toEqual(['ok', 'ok']);
   at += 10;
   deps.balance = async () => { throw new Error(fake); };
   deps.usage = async () => null;
   await service.balance(key.id);
-  await service.usage(claude.id);
+  await service.collectQuota(claude, db.get(claude)!.generation, true);
   for (const [i, k] of [key, claude].entries()) {
     expect(db.get(k)?.observation?.quota).toEqual({ ...ok[i], status: 'failed', checkedAt: at });
   }
   at += 10;
-  deps.usage = async () => sample(at + 5);
-  const late = service.usage(claude.id);
+  let finish!: () => void;
+  deps.usage = async () => { await new Promise<void>(resolve => { finish = resolve; }); return sample(at + 5); };
+  const late = service.collectQuota(claude, db.get(claude)!.generation, true);
+  await tick();
   service.noteUsage(claude.id, sample(++at));
-  expect(await late).toBeNull();
+  finish();
+  expect(await late).toBe(false);
   expect(db.get(claude)?.observation?.quota.fetchedAt).toBe(at);
-  const accept = vi.fn(() => null);
-  const cx = service.directUsage(codex, null, async () => true, accept);
+  const cx = service.collectQuota(codex, db.get(codex)!.generation, true);
   expect(accountUseCount(db, codex, 'collection')).toBe(1);
   const before = service.revision();
   db.write([{ op: 'patch', key, patch: { label: '改名' } }]);
@@ -1507,8 +1196,7 @@ it('Claude 与 Kiro 失败保留成功值和抓取时间，真实事件优先；
   expect(service.result(before)).toEqual({ revision, delta: null });
   expect(() => service.snapshot()).toThrow('暂不可用');
   await expect(service.purge({ ...key, confirm: 'purge' })).rejects.toThrow('暂不可用');
-  expect(await cx).toBeNull();
-  expect(accept).not.toHaveBeenCalled();
+  expect(await cx).toBe(false);
   expect(accountUseCount(db, codex)).toBe(0);
   service.noteUsage(claude.id, sample(++at));
   expect(db.revision).toBe(revision);
@@ -1734,7 +1422,6 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
   const agyCtor = vi.spyOn(agy, 'AgyAccounts').mockImplementation(opts => new Agy(opts));
   const gatewayCtor = vi.spyOn(gateway, 'CodeBuddyGateway').mockImplementation(opts => new CodeBuddyGateway(opts));
   const checkinCtor = vi.spyOn(checkin, 'CheckinService').mockImplementation(opts => new CheckinService(opts));
-  const codexCli = await import('../delegate/codex.js');
   const { delegateQuota } = await import('../delegate/quota.js');
   const history = await import('../ledger/collect/codebuddy.js');
   const record = vi.spyOn(history, 'recordCodeBuddyQuotaSnapshot');
@@ -2192,7 +1879,10 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     const snapshots = vi.spyOn(ledger, 'snapshot');
     const rate = vi.spyOn(delegateQuota, 'noteClaudeRateLimitEvent');
     const noteUsage = vi.spyOn(Service.prototype, 'noteUsage');
-    const cached = async () => (await fetch(`http://127.0.0.1:${port}/api/usage?account=${sub.id}&cached=1`)).json();
+    const cached = () => {
+      const value = db.get(sub)?.observation?.quota.value;
+      return value && 'kind' in value && value.kind === 'claude' ? value.info : null;
+    };
     recordClaudeRateLimitEvent(event(0.31), sub.id, 'subscription', at, originalSub);
     expect(noteUsage).toHaveBeenCalledWith(sub.id, expect.objectContaining({ at }), 2);
     expect(await cached()).toMatchObject({ limits: [{ percent: 31 }] });
@@ -2201,7 +1891,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     expect(db.get(sub)?.generation).toBe(2);
     recordClaudeRateLimitEvent(event(1), sub.id, 'subscription', at + 1, originalSub);
     expect(generation?.(sub.id)).toBeUndefined();
-    expect(await cached()).toBeNull();
+    expect(cached()).toMatchObject({ limits: [{ percent: 31 }] });
     expect(db.revision).toBe(revisionBefore);
     expect(noteUsage).toHaveBeenCalledOnce();
     expect(rate).toHaveBeenCalledOnce();
@@ -2214,42 +1904,6 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     recordClaudeRateLimitEvent(event(0.42), sub.id, 'subscription', at + 2, captureClaudeGeneration(sub.id, generation));
     expect(await cached()).toMatchObject({ limits: [{ percent: 42 }] });
     expect(noteUsage).toHaveBeenLastCalledWith(sub.id, expect.objectContaining({ at: at + 2 }), 3);
-    // 这次先从 HTTP 创建 provider，旧进程发现失证后即使文件恢复，旧请求也不得续期。
-    const fetchKey = addMain(db, 'sub2');
-    const fetchDir = db.get(fetchKey)!.dir!;
-    subscription(fetchDir, 'third');
-    await vi.waitFor(() => expect(db.get(fetchKey)?.generation).toBe(2));
-    const isCurrent = captureClaudeGeneration(fetchKey.id, generation);
-    const getUsage = vi.spyOn(serviceCtor.mock.calls[0][0], 'usage');
-    let complete!: () => void;
-    getUsage.mockImplementationOnce(async () => {
-      await new Promise<void>(resolve => { complete = resolve; });
-      return sample(Date.now());
-    });
-    const readUsage = async (mode: 'refresh' | 'cached') =>
-      (await fetch(`http://127.0.0.1:${port}/api/usage?account=${fetchKey.id}&${mode}=1`)).json();
-    const pending = readUsage('refresh');
-    try {
-      await vi.waitFor(() => expect(getUsage).toHaveBeenCalledOnce());
-      subscription(fetchDir, 'fourth');
-      expect(isCurrent?.()).toBe(false);
-      expect(getUsage.mock.calls[0][2].aborted).toBe(true);
-      expect(accountUseCount(db, fetchKey, 'collection')).toBe(1);
-      subscription(fetchDir, 'third');
-    } finally { complete?.(); }
-    expect(await pending).toBeNull();
-    expect(accountUseCount(db, fetchKey)).toBe(0);
-    expect(db.get(fetchKey)?.observation?.quota.checkedAt).toBeNull();
-    expect(await readUsage('cached')).toBeNull();
-    getUsage.mockImplementationOnce(async () => sample(Date.now()));
-    expect(await readUsage('refresh')).toMatchObject({ limits: [{ percent: 20 }] });
-    expect(snapshots).toHaveBeenCalledWith(expect.objectContaining({ account: fetchKey.id, source: 'probe', percent: 20 }));
-    subscription(fetchDir, 'fourth');
-    expect(await readUsage('cached')).toBeNull();
-    expect(await readUsage('refresh')).toBeNull();
-    expect(getUsage).toHaveBeenCalledTimes(2);
-    expect(await cached()).toMatchObject({ limits: [{ percent: 42 }] });
-    getUsage.mockRestore();
     snapshots.mockRestore();
     rate.mockRestore();
     noteUsage.mockRestore();
@@ -2369,37 +2023,6 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     expect(tokenDeps.accountDir(kiro.id)).toBe(beforeKiro.dir);
     expect(tokenDeps.generation!(kiro.id)).toBe(2);
     expect(restricted()).toEqual(['agy']);
-
-    // 真实 UsageProvider + 新引擎 codexRateLimits：新代不能拿旧 pending、旧 peek 或旧回包。
-    const cx = { family: 'codex', id: buddy.id } as const;
-    const cxDir = path.join(process.env.COSYEE_CODEX_ACCOUNTS_DIR!, cx.id);
-    const observe = vi.spyOn(CodexAccounts.prototype, 'observeLocalLogin');
-    put(cxDir, 'auth.json', { tokens: { account_id: 'first', access_token: fake } });
-    db.write([{ op: 'add', family: cx.family, account: { id: cx.id, dir: cxDir, label: '', createdAt: 1 } }]);
-    await vi.waitFor(() => expect(db.get(cx)?.observation?.login.status).toBe('loggedIn'));
-    vi.spyOn(codexCli, 'resolveCodexInfo').mockReturnValue({ execPath: 'mock', rawPath: 'mock', installKind: 'npm' });
-    const raw = (usedPercent: number) => ({ rateLimits: { primary: { usedPercent, windowDurationMins: 300 } } });
-    let release!: (value: unknown) => void;
-    const read = vi.spyOn(localDual, 'codexRateLimits').mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
-      .mockResolvedValue(raw(26));
-    const limits = vi.spyOn(CodexAccounts.prototype, 'noteRateLimits');
-    const usage = async (mode: 'cached' | 'refresh') => (await fetch(`http://127.0.0.1:${port}/api/usage?engine=codex&account=same&${mode}=1`)).json();
-    const late = usage('refresh');
-    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
-    try {
-      put(cxDir, 'auth.json', { tokens: { account_id: 'second', access_token: fake } });
-      const host = observe.mock.contexts.find(ctx => ctx instanceof CodexAccounts);
-      if (!(host instanceof CodexAccounts)) throw new Error('未播种 Codex');
-      await host.observeLocalLogin(cx.id, db.get(cx)!.generation, new AbortController().signal);
-      expect(await usage('cached')).toBeNull();
-      expect(await usage('refresh')).toMatchObject({ limits: [{ percent: 26 }] });
-      expect(limits).toHaveBeenCalledWith(cx.id, raw(26), db.get(cx)!.generation, expect.any(Number));
-    } finally { release(raw(98)); }
-    expect(await late).toBeNull();
-    expect(limits).toHaveBeenCalledOnce();
-    expect(await usage('cached')).toMatchObject({ limits: [{ percent: 26 }] });
-    db.write([{ op: 'invalidate', key: cx }]);
-    expect(await usage('cached')).toBeNull();
 
     // 新引擎按 id 统计占用；alpha 有运行进程被保护，不得阻塞同族 beta 清理。
     const purgeRunning = vi.spyOn(localDual, 'running');

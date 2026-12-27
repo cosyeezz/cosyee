@@ -72,7 +72,6 @@ async function start(opts: Opts = {}) {
     workspaces,
     sessions,
     manager,
-    usage: { get: async () => null },
     store,
     previews: new Previews(),
     pins,

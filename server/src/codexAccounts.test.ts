@@ -2223,7 +2223,6 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
         if (backend === 'codex') return fakeCodexBackend.models({ cwd: _cwd });
         throw new Error('not configured');
       },
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,

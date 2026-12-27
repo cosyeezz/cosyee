@@ -2973,7 +2973,6 @@ describe('HTTP Kiro 桌面管理与 /api/components/kiro 路由（含 HTTP/1.0 �
       accounts: h.accounts,
       kiro: h.kiro,
       components: new ComponentUpdater({ adapters: [createKiroAdapter(h.kiro)], home: () => home }),
-      usage: { get: async () => null },
       store: h.store,
       previews: {} as never,
       pins: {} as never,

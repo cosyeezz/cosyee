@@ -467,7 +467,6 @@ describe('Tailnet HTTP 路由', () => {
       workspaces: {} as never,
       sessions: {} as never,
       manager: {} as never,
-      usage: { get: async () => null },
       store: {} as never,
       previews: {} as never,
       pins: {} as never,

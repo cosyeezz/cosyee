@@ -109,7 +109,7 @@ beforeEach(() => {
   vi.spyOn(socket, 'send').mockImplementation(() => {});
   vi.spyOn(socket, 'on').mockImplementation((fn) => { listeners.add(fn); return () => { listeners.delete(fn); }; });
   vi.spyOn(api, 'accountSnapshot').mockResolvedValue(snapshot([codex]));
-  vi.spyOn(api, 'usage').mockResolvedValue(null);
+  vi.spyOn(api, 'turnEnd').mockResolvedValue(undefined);
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);

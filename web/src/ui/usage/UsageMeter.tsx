@@ -23,6 +23,7 @@ const RING_R = 6.5;
 const RING_C = 2 * Math.PI * RING_R;
 
 function Bar({ l }: { l: UsageLimit }) {
+  if (l.percent === null) return null;
   const segs = l.kind === 'weekly' ? l.shares ?? [] : [];
   const segTotal = Math.min(l.percent, segs.reduce((a, s) => a + s.percent, 0));
   const note = l.kind === 'scoped' && l.allowance != null ? `最多可使用您每周限额的 ${l.allowance}%` : null;
@@ -43,7 +44,7 @@ function Bar({ l }: { l: UsageLimit }) {
   );
 }
 
-const validPercent = (n: number) => Number.isFinite(n) && n >= 0 && n <= 100;
+const validPercent = (n: number | null) => n !== null && Number.isFinite(n) && n >= 0 && n <= 100;
 
 /** 旧快照可能只有采集时间 at；按原重置时间排除已过期窗口。 */
 export function usageForMeter(info: UsageInfo, now?: number): UsageInfo {

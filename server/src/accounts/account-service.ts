@@ -24,7 +24,6 @@ import type { AccountCommit, AccountDatabase, AccountRecord } from './database.j
 interface RefreshSource {
   walletVisible?(row: AccountRecord, dir: string): boolean;
   bindQuotaRunner?(run: QuotaRunner): void;
-  captureAccount?(id: string): () => boolean;
   observeLocalLogin?(id: string, generation: number, signal: AbortSignal): Promise<void>;
   supportsSnapshotRefresh(id: string): boolean;
   refreshSnapshot(id: string, generation: number, signal: AbortSignal, manual?: boolean): Promise<boolean>;
@@ -36,7 +35,6 @@ interface AccountServiceDeps {
   /** 只查宿主内存中的库引用；状态订阅失败时宿主会清掉它。 */
   isOpen?(): boolean;
   onUnavailable?(): void;
-  onUsageInvalid?(id: string): void;
   onGenerationChange?(key: AccountKey, identityChanged: boolean, kiro: boolean): void;
   scheduler: AccountCollectorDeps['scheduler'];
   broadcast(message: AccountDeltaMessage): void;
@@ -105,7 +103,6 @@ export class AccountService implements AccountSnapshots {
   private projecting = false;
   private readonly seeds = new Map<string, Target>();
   private readonly seeding = new Map<string, { controller: AbortController; result: Promise<void> }>();
-  private readonly direct = new Map<string, Set<AbortController>>();
   private readonly receipts = new WeakMap<Promise<boolean>, Promise<boolean>>();
   private seedTask?: NodeJS.Immediate;
   private readonly removedNames = new Map<string, string>();
@@ -172,7 +169,6 @@ export class AccountService implements AccountSnapshots {
     this.seeds.clear();
     this.placeListeners.clear();
     for (const { controller } of this.seeding.values()) controller.abort();
-    for (const tasks of this.direct.values()) for (const controller of tasks) controller.abort();
   }
 
   private open(): boolean {
@@ -321,7 +317,6 @@ export class AccountService implements AccountSnapshots {
     this.seeds.delete(tag);
     this.seeding.get(tag)?.controller.abort();
     this.collector.invalidate(key);
-    for (const task of this.direct.get(tag) ?? []) task.abort();
     this.deps.onGenerationChange?.(key, identityChanged, kiro);
   }
 
@@ -329,7 +324,8 @@ export class AccountService implements AccountSnapshots {
     if (!this.available()) return;
     const target = this.targets.get(token(key));
     const row = this.ready().view(key);
-    if (target && row) return { row, generation: target.generation, epoch: target as object };
+    if (target && row) return { row, generation: target.generation, epoch: target as object,
+      fullFailureAt: this.ready().fullFailureAt(key) };
   }
 
   /** 即时读取复用采集的租约与身份检查，独立于周期任务的三分钟捷径。 */
@@ -570,68 +566,10 @@ export class AccountService implements AccountSnapshots {
         (generation === undefined || row.generation === generation)) return row;
   }
 
-  /** 用量面板直读不经过 collector，也要等底层 RPC / 临时 CLI 真正返回。 */
-  async directUsage<T>(key: AccountKey & { family: 'agy' | 'codex' }, dir: string | null,
-    read: (signal: AbortSignal) => Promise<T>, accept: (value: T, generation: number, at: number) => UsageInfo | null,
-    onIdentityInvalid?: () => void,
-  ): Promise<UsageInfo | null> {
-    const { db, sources } = this.deps;
-    const current = () => {
-      if (!this.available() || sources[key.family].isLoggingIn(key.id)) return;
-      const row = db.get(key);
-      if (row?.family === key.family && row.id === key.id && row.removedAt === null && row.disabled === false
-        && row.hiddenIdentity === undefined && row.dir === dir) return row;
-    };
-    const row = current();
-    if (!row) return null;
-    const lease = acquireAccountUse(db, key, 'collection');
-    if (!lease) return null;
-    const tag = token(key);
-    const tasks = this.direct.get(tag) ?? new Set<AbortController>();
-    const controller = new AbortController();
-    tasks.add(controller);
-    this.direct.set(tag, tasks);
-    const at = Date.now();
-    try {
-      if (lease.generation !== row.generation) return null;
-      const stillCurrent = () => {
-        if (controller.signal.aborted) return false;
-        const now = current();
-        return now?.generation === row.generation && (now.observation?.quota.checkedAt ?? -1) < at;
-      };
-      const sameIdentity = sources[key.family].captureAccount?.(key.id);
-      if (sameIdentity && sameIdentity() === false) {
-        if (onIdentityInvalid && stillCurrent()) onIdentityInvalid();
-        return null;
-      }
-      // 外部失败也要复核原身份；换代、取消或已有更新观测时，不再读证据或清缓存。
-      const valid = () => {
-        if (!stillCurrent()) return false;
-        if (!sameIdentity || sameIdentity() !== false) return true;
-        onIdentityInvalid?.();
-        return false;
-      };
-      let result: T;
-      try { result = await read(controller.signal); }
-      catch (error) {
-        if (sameIdentity && onIdentityInvalid) valid();
-        throw error;
-      }
-      if (!valid()) return null;
-      const usage = accept(result, row.generation, at);
-      return !controller.signal.aborted && this.available() ? usage : null;
-    } finally {
-      tasks.delete(controller);
-      if (!tasks.size) this.direct.delete(tag);
-      lease.release();
-    }
-  }
-
   /** 失证后即使原身份在请求返回前恢复，也不能再认领跨过失效期的结果。 */
   cancelUsage(id: string): void {
     if (this.targets.get(`claude:${id}`)?.kiro) return;
     this.collector.invalidate({ family: 'claude', id });
-    this.deps.onUsageInvalid?.(id);
   }
 
   private subscriptionCurrent(row: AccountRecord): boolean {
@@ -643,16 +581,6 @@ export class AccountService implements AccountSnapshots {
     } catch { /* 不能核实身份不是一次额度失败。 */ }
     if (this.targets.get(token(row))?.generation === row.generation) this.cancelUsage(row.id);
     return false;
-  }
-
-  /** 真实用量调用与采集器共享底层请求；不把 UsageProvider 失败时保留的缓存当成新采样。 */
-  async usage(id: string): Promise<UsageInfo | null> {
-    const row = this.current(id);
-    if (!row || row.api) return null;
-    const result = await this.sample(row, true);
-    if (result?.kind !== 'claude') return null;
-    const current = this.current(id, row.generation);
-    return current && this.subscriptionCurrent(current) ? result.info : null;
   }
 
   async balance(id: string): Promise<KiroBalance | null> {

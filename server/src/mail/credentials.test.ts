@@ -423,7 +423,6 @@ describe('HTTP 路由：reveal / fill / 2fa code 鉴权与 agent accounts 脱敏
       store,
       sessions: {} as HttpDeps['sessions'],
       manager: { runningCount: () => 0 } as unknown as HttpDeps['manager'],
-      usage: { get: async () => null },
       previews: {} as HttpDeps['previews'],
       pins: {} as HttpDeps['pins'],
       trash: {} as HttpDeps['trash'],

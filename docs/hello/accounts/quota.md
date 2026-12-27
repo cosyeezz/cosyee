@@ -38,12 +38,12 @@ paths:
 
 - 统一额度窗口类型与唯一严重度规则在 `shared/src/quota.ts`：`UnifiedQuotaWindow` / `UnifiedQuotaSnapshot` 统一承载 `kind`、`label`、`usedPercent`、`resetsAt`、`sampledAt`、`severity`、`rejected`、`unavailableReason`；严重度全仓库只算一处（`quotaSeverity` / `quotaRemainTone`：`usedPercent >= 75` 为 `warning`/黄、`>= 90` 为 `critical`/红，即剩余 `<= 25%` 黄、`<= 10%` 红），同时集中提供 Codex/Agy 窗口分类、过期过滤与看板窗口筛选。七类账号（Claude、Kiro、Antigravity、Codex、CodeBuddy、DeepSeek、Pi）原始额度转统一窗口的纯函数在 `server/src/accounts/quota.ts`（`usage.ts`、`agy-status.ts`、账本采集与前端展示均共用此口径）。 上游明确给出的状态（`rejected`、`allowed_warning`、限额自带的 `severity`）作为 `quotaSeverity` 第二个参数传入，只加重颜色、不减轻。已到重置时间的窗口保留并在该窗口标 `expired`，隐藏还是提示「重置待确认」由使用方决定。上游明确拒绝另用 `rejected` 标出，不能由红色反推；任一有效窗口被拒绝，换号就显示「上游拒绝」且不推荐。
 - `AccountSnapshotIndex` 在整帧和增量行上投影 `unifiedQuota`。圆环、换号、看板和菜单详情共用窗口；Kiro 原始计数、CodeBuddy 积分与 DeepSeek 钱包明细放在 `detail`。管理页采集状态、侧栏卡片和 `accountView` 仍依赖 `quota` 或 `credits`。换号和圆环过滤到点窗口，看板保留并显示「待确认」。整行和圆环颜色由 `worstQuotaSeverity` 取有效窗口中最严重的，数字仍取剩余最少的，两者可以来自不同窗口。换号只用采集成功的额度：`failed`、`expired` 不参与，`resetPending` 只排除已到点的窗口。
-- `QuotaService` 尚未装配到 HTTP。`peek` 只读内存投影；`get` 在 60 秒后先给旧值并后台取新，失败退避 30 秒，轮末按完整采集时间节流 180 秒，请求取消只结束自身等待。成败以采集返回值为准，时效一律由 `fullSample` 判断：看 `fullAt`，CodeBuddy 只看积分的抓取时间，从未取到积分就算没采集过。采集走 `AccountService.collectQuota`，不复制当前额度、不重复写账本。Claude 流事件和 Codex 额度推送只改对应窗口（`partialQuota`），`fullAt` 保留最近一次完整采集时间。
-- 引擎 HTTP 接口不提供额度直读；网页从账号快照取值。VM 桥和 Agy 连通性测试仍通过 `LocalEngine.quota` 读取。Claude、Agy 的 VM 账号采集由 `AccountCollector` 按账号合并；Agy 会话额度由 `UsageProvider` 合并在途请求，成功缓存 60 秒、失败退避 30 秒、轮末间隔 180 秒。Agy 本机连通性测试按账号合并，成功后独立回读一次，不复用周期额度。
+- 轮末通知、Claude 限额事件与停止换号建议使用同一个 `QuotaService`。`peek` 只读内存投影；`get` 在 60 秒后先给旧值并后台取新，失败退避 30 秒，轮末按完整采集时间节流 180 秒，请求取消只结束自身等待。成败以采集返回值为准，时效一律由 `fullSample` 判断：看 `fullAt`，CodeBuddy 只看积分的抓取时间，从未取到积分就算没采集过。采集走 `AccountService.collectQuota`，不复制当前额度、不重复写账本。Claude 流事件和 Codex 额度推送只改对应窗口（`partialQuota`），`fullAt` 保留最近一次完整采集时间。
+- 引擎 HTTP 接口不提供额度直读；网页从账号快照取值。VM 桥和 Agy 连通性测试仍通过 `LocalEngine.quota` 读取。Claude、Agy 的 VM 账号采集由 `AccountCollector` 按账号合并，Agy 会话不另起额度查询。Agy 本机连通性测试按账号合并，成功后独立回读一次，不复用周期额度。
 - `fetchVmQuota` 状态检查与额度请求共用 20 秒期限，不启动虚拟机。取消或超时桥接层返回空结果，迟到响应不经此处写回；生产桥未向驱动传递取消。Codex 账号采集的两次 RPC 共用采集期限。Agy、Codex 驱动不再缓存额度，每次实际调用都读上游；Codex 的限额推送仍转交账号侧，不替代查询。LocalEngine 的停机回退仍在。虚拟机 Kiro 不支持余额读取。
 - 网页对统一快照中未知的百分比按[看板规则](quota-panel.md)展示、筛选，不当作已用零；旧 `usage.ts` 解析仍可能先把缺失值转成零，待与旧换号入口一起切换。
 - 网页额度圆环只读[共享快照](account-snapshot.md)。`MainApp` 按引擎的 `family` 和账号 ID 取未停用、已登录的行，以行上的认证字段排除非订阅账号。`MAIN_ENGINES` 的 `ui.meter` 区分轮末通知采集（Claude 订阅、Codex ChatGPT）、只展示快照（Agy）与不展示。`snapshotUsageForMeter` 只接收 `ok` 和 `resetPending`，排除百分比无效或已到重置点的窗口。没有有效窗口就不显示，不拿 Kiro 或 CodeBuddy 余额当订阅额度。
-- `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `GET /api/usage?turn=1` 采集通知。响应不回填圆环。切草稿、切会话不发额度查询，换目标后丢弃迟到结果。`UsageProvider.afterTurn` 距上次真正抓取成功不足 3 分钟用缓存。Claude `rate_limit_event` 合并 5h / weekly，保留 shares 和模型窗口，不推进 provider 的抓取时钟，符合当前身份与代次的事件可更新快照。
+- `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `POST /api/accounts/turn-end`。只收本机界面会话的 `{ session }`，拒绝代理令牌和远端请求。服务端按当前绑定复核引擎、账号和登录状态，返回 202，不回额度。切草稿、切会话不查询。Claude `rate_limit_event` 只更新当代账号的 5h / weekly，保留 shares 和模型窗口，不推进完整采集时钟。
 - Agy 管理器不存额度副本。列表和重置窗口从账号库读，核对原址身份；检测复查走 `AccountCollector.immediate`，必须有新的完整成功样本。停用诊断的回读只随本次结果返回，不成为重新启用后的当前额度。
 - Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。新引擎 Agy 适配器在进程就绪（`onProcReady`）或一轮结束（`turn.end`）时调用 `agyAccounts.refreshFromLiveProc`从存活进程读取语言服务（LSP）补采额度，并按账号身份和代次校验。主会话和其他文本任务不保证轮末即时刷新，另靠常规采集或按项刷新。
 - Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长且未达自动重试上限时，按 `RATE_LIMIT_FALLBACK_MS` 兜底等 5 分钟。
@@ -65,12 +65,10 @@ paths:
 - CodeBuddy 的模型额度和签到积分分开。管理器在客体用 `vmProbe` 探测，签到服务按来源位置经 `vmFetch` 查询状态、提交签到、查余额和积分包。停机时总览跳过客体凭据预检，自动调度只排可用账号；开机按当天记录重排，不重复提交。单独换位置不一定换代，自动签到等待后、状态和签到返回时复核位置及客体代次，余额写入前也核位置，丢弃旧请求结果。网关候选、主账号绑定和密钥解析仅接受本机来源。`checkin` 按 `balanceGeneration` 核来源，无归属、旧代或迟到的余额不显示、不挡新代首次刷新。新代首次成功不继承旧代日期基线、分组或失败侧的积分包，同代失败保留旧值和时间。签到历史和开关不随余额清空。Claude 主代理关联源账号，不复制积分。
 - Kiro 只认当代原目录、同一代理周期里核实的凭据。确认值失去时效后当前状态是 `unknown`。只有代理就绪、仍已登录、非旧版配置核验有效时才可能展示 `lastCredential`，不从上一行、登录或余额补造。余额刷新后重验目标与采样时间，过期、到重置点或未更新的历史余额不能充作本次成功。同一凭据及分组核实后只校正邮箱不换代，真实重登换代。
 
-### 兼容查询
+### 停止换号建议
 
-- `GET /api/usage?session=&account=&engine=` 保留旧客户端的单账号查询，优先按 `engine`，未传时按会话绑定分发。Agy 直读仍可由 `fetchAgyUsage` 在临时 HOME 执行 `agy usage --json`，解析各 bucket 的 `remaining_fraction` 和 `reset_time`。取消也等进程退出，先清令牌再重试清理目录。Codex 和 Agy 的 `cached=1` 只读即时缓存，未命中也不补读凭据，不能据此发现尚未观测到的私下换号。
-- Codex 和 Agy 的 `directUsage` 发起前核实身份。返回或报错时先排除已取消、已换代或已有更新观测的请求，再复核原身份。确认失证时旧结果不入库，只作废该请求原有的即时缓存，不清等待期间合入的新值或其它账号的缓存。没有新观测就不写失败，也不推进检查或采样时间。身份仍有效但网络查询失败时保留旧值和原采样时间。
-- `GET /api/usage` 调 `deps.usage.get(mode, session, account, engine)`，依次优先 `cached=1`、`turn=1`、`refresh=1`，默认 `normal`。旧账号批量额度路由和专用窗口转换已删除，账号页从快照读取统一额度，不经登录状态查询。
-- 手动建议账号 `suggestAccountFromQuota`（stop 记录的 `suggest`）保留，换号弹框默认选中它；rate_limit 仍记 `delegateQuota.noteFailure`（委派路线用），下一轮成功 `noteSuccess`。
+- 百分比缺失或不是有限数字时按未知保存，不当作已用 0%。事件没有百分比时可沿用同周期已有数字。未知不参与账本数值采样和重置比较，真实已用 0% 仍有 100% 余量。
+- `suggestAccountByQuota` 只比较可运行且最近完整查询成功的订阅账号。超过 60 秒并不代表失败；排除到点或不可用的窗口后，任一窗口被拒绝、百分比未知或无余量，都不推荐该账号。换号弹框默认选中停止记录的 `suggest`；rate_limit 仍记 `delegateQuota.noteFailure`（委派路线用），下一轮成功 `noteSuccess`。
 - `suggestAccount` 在 `rate_limit` 停止时从可用目标和已有额度提出建议，用户选了[到点切换](handoff.md)才在执行时重选。观测变化不触发切号。
 
 ### 额度停止后压缩再继续

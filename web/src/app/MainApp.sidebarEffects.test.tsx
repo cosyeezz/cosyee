@@ -142,7 +142,7 @@ describe('主会话轮末额度', () => {
       if (url === '/api/evolve/skill-opt/sessions') return Response.json({ sessions: [] });
       return Response.json(null);
     }));
-    const usage = vi.spyOn(api, 'usage').mockResolvedValue(null);
+    const usage = vi.spyOn(api, 'turnEnd').mockResolvedValue(undefined);
     const rendered = vi.spyOn(meter, 'UsageMeter');
     await act(async () => root!.render(<MainApp />));
     await flush();
@@ -357,15 +357,15 @@ describe('主会话轮末额度', () => {
     expect(target).toBeDefined();
     await update(claude(43));
     expect(props().usageTarget).toBe(target);
-    let finish!: (result: UsageInfo) => void;
+    let finish!: () => void;
     usage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     await status('idle');
-    expect(usage.mock.calls).toEqual([[false, 's1', 'default', 'turn', 'claude']]);
+    expect(usage.mock.calls).toEqual([['s1']]);
     expect(ring()?.title).toContain('43%');
     await update(claude(51));
     await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [{ ...claude(97), unifiedQuota: mockQuota(claude(97)) }], removals: [] } });
     expect(ring()?.title).toContain('51%');
-    await act(async () => finish({ ...info(99), at: now - 16 * 60_000 }));
+    await act(async () => finish());
     expect(ring()?.title).toContain('51%');
     expect(ring()?.getAttribute('aria-expanded')).toBe('true');
     expect(usage).toHaveBeenCalledTimes(1);
@@ -407,7 +407,7 @@ describe('主会话轮末额度', () => {
     const { usage, props } = await mount([claude(), codex], { engine: 'codex', account: 'default' });
     await status('running');
     await status('idle');
-    expect(usage.mock.calls).toEqual([[false, 's1', 'default', 'turn', 'codex']]);
+    expect(usage.mock.calls).toEqual([['s1']]);
     expect(ring()).toBeNull();
     const target = props().usageTarget;
     await update({ ...codex, quota: { status: 'ok', fetchedAt: at, checkedAt: now, value: {
@@ -419,14 +419,13 @@ describe('主会话轮末额度', () => {
     expect(ring()?.title).toContain('46%');
     await act(async () => ring()!.click());
     expect(usage).toHaveBeenCalledTimes(1);
-    usage.mockRejectedValueOnce(new Error('mock')).mockResolvedValueOnce(null).mockResolvedValueOnce({ at, limits: [] })
-      .mockResolvedValueOnce({ at, limits: [{ ...info(99).limits[0], resetsAt: now }] });
+    usage.mockRejectedValueOnce(new Error('mock'));
     for (let i = 2; i <= 5; i++) {
       await status('running');
       await status('idle');
       await status('idle');
       expect(usage).toHaveBeenCalledTimes(i);
-      expect(usage).toHaveBeenLastCalledWith(false, 's1', 'default', 'turn', 'codex');
+      expect(usage).toHaveBeenLastCalledWith('s1');
       expect(ring()?.title).toContain('46%');
       expect(ring()?.getAttribute('aria-expanded')).toBe('true');
     }
@@ -434,7 +433,6 @@ describe('主会话轮末额度', () => {
 
   it('同一订阅的采集时间、版本和状态变化不换目标；非 ok、过期及到点样本不显示，但轮末仍通知', async () => {
     const { usage, props } = await mount([claude()]);
-    usage.mockResolvedValue(info(88));
     await status('running');
     await tick(1500);
     await act(async () => ring()!.click());
@@ -537,7 +535,7 @@ describe('主会话轮末额度', () => {
     expect(usage).not.toHaveBeenCalled();
     await status('running');
     await status('idle');
-    expect(usage.mock.calls).toEqual([[false, 's1', 'other', 'turn', 'claude']]);
+    expect(usage.mock.calls).toEqual([['s1']]);
     usage.mockClear();
     await status('running');
     const second = props();
@@ -553,7 +551,7 @@ describe('主会话轮末额度', () => {
     expect(usage).not.toHaveBeenCalled();
     await emit({ t: 'status', sessionId: 's2', status: 'starting' });
     await emit({ t: 'status', sessionId: 's2', status: 'exited' });
-    expect(usage.mock.calls).toEqual([[false, 's2', 'default', 'turn', 'claude']]);
+    expect(usage.mock.calls).toEqual([['s2']]);
   });
 
   it.each(['换号', '换号再切回', '失去登录再重登'])('运行中%s 后才收到 idle，旧轮不通知，只有下一轮通知一次', async scenario => {
@@ -579,7 +577,7 @@ describe('主会话轮末额度', () => {
     expect(usage).not.toHaveBeenCalled();
     await status('running');
     await status('idle');
-    expect(usage.mock.calls).toEqual([[false, 's1', scenario === '换号' ? 'other' : 'default', 'turn', 'claude']]);
+    expect(usage.mock.calls).toEqual([['s1']]);
     expect(api.accountSnapshot).toHaveBeenCalledTimes(1);
   });
 
