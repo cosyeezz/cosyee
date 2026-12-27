@@ -42,6 +42,7 @@ paths:
 - `fetchVmQuota` 状态检查与额度请求共用 20 秒期限，不启动虚拟机。取消或超时桥接层返回空结果，迟到响应不经此处写回；生产桥未向驱动传递取消。Codex 账号采集的两次 RPC 共用采集期限。Agy、Codex 驱动不再缓存额度，每次实际调用都读上游；Codex 的限额推送仍转交账号侧，不替代查询。LocalEngine 的停机回退仍在。虚拟机 Kiro 不支持余额读取。
 - 网页额度圆环只读[共享快照](account-snapshot.md)。`MainApp` 按引擎的 `family` 和账号 ID 取未停用、已登录的行，以行上的认证字段排除非订阅账号。`MAIN_ENGINES` 的 `ui.meter` 区分轮末通知采集（Claude 订阅、Codex ChatGPT）、只展示快照（Agy）与不展示。`snapshotUsageForMeter` 只接收 `ok` 和 `resetPending`，排除百分比无效或已到重置点的窗口。没有有效窗口就不显示，不拿 Kiro 或 CodeBuddy 余额当订阅额度。
 - `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `GET /api/usage?turn=1` 采集通知。响应不回填圆环。切草稿、切会话不发额度查询，换目标后丢弃迟到结果。`UsageProvider.afterTurn` 距上次真正抓取成功不足 3 分钟用缓存。Claude `rate_limit_event` 合并 5h / weekly，保留 shares 和模型窗口，不推进 provider 的抓取时钟，符合当前身份与代次的事件可更新快照。
+- Agy 管理器不存额度副本。列表和重置窗口从账号库读，核对原址身份；检测复查走 `AccountCollector.immediate`，必须有新的完整成功样本。停用诊断的回读只随本次结果返回，不成为重新启用后的当前额度。
 - Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。新引擎 Agy 适配器在进程就绪（`onProcReady`）或一轮结束（`turn.end`）时调用 `agyAccounts.refreshFromLiveProc`从存活进程读取语言服务（LSP）补采额度，并按账号身份和代次校验。主会话和其他文本任务不保证轮末即时刷新，另靠常规采集或按项刷新。
 - Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长且未达自动重试上限时，按 `RATE_LIMIT_FALLBACK_MS` 兜底等 5 分钟。
 - Pi 无额度查询接口。快照额度状态是 `unavailable`，兼容列表的 `quota` 与会话 usage 为 null，不表示已耗尽。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（`server/src/engine/adapters/pi/`、`server/src/accounts/pi.ts`）。

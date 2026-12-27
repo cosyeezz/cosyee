@@ -119,7 +119,6 @@ interface StatusCache {
   identityHash: string | null;
   plan: string | null;
   email: string | null;
-  quota: AgyQuota | null;
   at: number;
   /** true = 成功拿到信息（TTL 30 分钟）；false = 读取失败（TTL 1 分钟） */
   ok: boolean;
@@ -374,7 +373,16 @@ async function safeCleanupProbeSession(accountDir: string, sid: string): Promise
 
 export class AgyAccounts {
   private quotaRunner?: import('./account-collector.js').QuotaRunner;
-  bindQuotaRunner(run: import('./account-collector.js').QuotaRunner) { this.quotaRunner = run; }
+  private readonly pendingProbes = new Map<string, () => boolean>();
+  bindQuotaRunner(run: import('./account-collector.js').QuotaRunner) {
+    if (this.disposed) return;
+    this.quotaRunner = run;
+    for (const [id, current] of this.pendingProbes) {
+      const dir = this.available(id)?.dir;
+      if (dir && current() && this.probeSwitch(dir)) this.setResetProbe(id, true);
+    }
+    this.pendingProbes.clear();
+  }
 
   private login: LoginJob | null = null;
   private switching: Promise<void> = Promise.resolve();
@@ -405,10 +413,7 @@ export class AgyAccounts {
     this.resetProbe = new ResetProbeScheduler<AgyTestResult>({
       testAccount: (id) => this.runTestAccount(id, false),
       readWindow: async id => agyQuotaToSnapshot(await this.refreshQuotaNow(id), this.now()),
-      getCachedWindow: id => {
-        const hit = this.cache.get(id);
-        return hit && this.available(id, hit.generation) ? agyQuotaToSnapshot(hit.quota, this.now()) : null;
-      },
+      getCachedWindow: id => agyQuotaToSnapshot(this.observedQuota(id), this.now()),
       extractWindow: (res, at) => agyQuotaToSnapshot(res.quota, at),
       backend: 'agy',
       defaultWindow: '5h',
@@ -523,8 +528,10 @@ export class AgyAccounts {
       const dir = row.dir;
       if (!dir || !lstat(dir)?.isDirectory()) continue;
       const enabled = this.probeSwitch(dir) ?? false;
-      if (enabled && this.hostBin(dir) && hasTokenFile(dir) && this.captureAccount(id)()) {
-        this.setResetProbe(id, true);
+      const current = enabled && this.hostBin(dir) && hasTokenFile(dir) && this.captureAccount(id);
+      if (current && current()) {
+        if (this.quotaRunner) this.setResetProbe(id, true);
+        else this.pendingProbes.set(id, current);
       } else if (enabled || row.observation?.resetProbe) {
         const change = this.probeChange(id, row.generation, row.observation,
           this.resetProbe.statusOf(id, enabled), this.now());
@@ -590,7 +597,7 @@ export class AgyAccounts {
           isDefault: false,
           running: this.deps.running?.(a.id) ?? 0,
           email: usable && !isIsolatedDir(a.dir, 'agy') ? readTokenEmail(a.dir) ?? c?.email ?? null : c?.email ?? null,
-          quota: c?.quota ?? null,
+          quota: loggedIn ? this.observedQuota(a.id) : null,
         } satisfies AgyAccountEntry,
       };
     });
@@ -823,7 +830,8 @@ export class AgyAccounts {
     const prior = hashEmail(row.observation?.email ?? prev?.email);
     if (!tokenEmail && prior && res.email && hashEmail(res.email) !== prior) return false;
     const prevEmail = tokenEmail ?? prev?.email ?? null;
-    const prevQuotaGroups = prev?.quota?.groups ?? null;
+    const previous = row.observation?.quota.value;
+    const prevQuotaGroups = previous && 'groups' in previous ? previous.groups : null;
     const now = this.now();
     if (!row.disabled) {
       const key = { family: 'agy', id } as const;
@@ -852,7 +860,6 @@ export class AgyAccounts {
           generation: g, identityHash: hash,
           plan: res.plan !== undefined ? (res.plan ?? prevPlan) : prevPlan,
           email: tokenEmail ?? res.email ?? prev?.email ?? null,
-          quota: res.quota ?? prev?.quota ?? null,
           at: now,
           ok: true,
         }
@@ -860,7 +867,6 @@ export class AgyAccounts {
           generation: g, identityHash: hash,
           plan: prevPlan,
           email: prev?.email ?? null,
-          quota: prev?.quota ?? null,
           at: now,
           ok: false,
         };
@@ -877,7 +883,7 @@ export class AgyAccounts {
     const nextEmail = tokenEmail ?? next.email ?? null;
     const changed = prevPlan !== next.plan
       || prevEmail !== nextEmail
-      || JSON.stringify(prevQuotaGroups) !== JSON.stringify(next.quota?.groups ?? null);
+      || (res.quota && !row.disabled && JSON.stringify(prevQuotaGroups) !== JSON.stringify(res.quota.groups));
     if (changed) this.deps.onChanged?.();
     return res.ok && !!res.quota;
   }
@@ -1196,31 +1202,24 @@ export class AgyAccounts {
     return fetchAgyStatus(port, STATUS_TIMEOUT_MS, this.now()).catch(() => null);
   }
 
-  /** 立即读取某账号最新额度（不走 TTL，优先存活委派进程，否则起一次性 probeDir），同时更新缓存 */
+  private observedQuota(id: string): AgyQuota | null {
+    const row = this.available(id);
+    const value = row?.observation?.quota.value;
+    if (!value || !('groups' in value) || !('at' in value) || this.taskIdentity(id, false)?.generation !== row?.generation) return null;
+    return value;
+  }
+
+  /** 重置复查与常规采集合并，只有新入库的完整样本才能证明窗口已固定。 */
   private async refreshQuotaNow(id: string): Promise<AgyQuota | null> {
-    if (this.disposed) return null;
-    const acc = this.available(id);
-    if (!acc?.dir || !hasTokenFile(acc.dir) || !this.hostBin(acc.dir)) return null;
-    const g = acc.generation;
-    const at = this.now();
+    const row = this.available(id);
+    if (!row || this.vm(id)) return null;
     const current = this.captureAccount(id);
-    if (!current()) return null;
-    const pids = this.deps.livePids?.(id) ?? [];
-    if (pids.length > 0) {
-      const st = await this.readLiveStatus(id, g, acc.dir, pids, current);
-      if (st) {
-        if (!current()) return null;
-        return this.applyStatus(id, acc.dir, g, at, current, { ok: true, email: st.email, quota: st.quota })
-          ? st.quota ?? null : null;
-      }
-    }
-    if (!current()) return null;
-    const res = await this.runProbe(acc.dir, undefined, { id, generation: g, current });
-    if (res.kind === 'ok' && current()) {
-      return this.applyStatus(id, acc.dir, g, at, current, { ok: true, plan: res.plan, email: res.email, quota: res.quota })
-        ? res.quota ?? null : null;
-    }
-    return null;
+    const before = row.observation?.quota.fullAt ?? -1;
+    const run = (signal: AbortSignal) => current() ? this.refreshSnapshot(id, row.generation, signal) : Promise.resolve(false);
+    const ok = await this.quotaRunner?.(id, row.generation, false, run);
+    if (!ok || !current()) return null;
+    const saved = this.available(id, row.generation)?.observation?.quota;
+    return saved?.status === 'ok' && (saved.fullAt ?? -1) > before ? this.observedQuota(id) : null;
   }
 
   /**
@@ -1294,16 +1293,15 @@ export class AgyAccounts {
       if (!testFn) {
         return {
           ok: false, model: '', ms: Math.max(0, this.now() - startMs),
-          error: 'Antigravity 连通性测试不可用', quota: this.cache.get(id)?.quota ?? null,
+          error: 'Antigravity 连通性测试不可用', quota: null,
         };
       }
       const res = await testFn(id, this.testTimeoutMs);
-      let quota: AgyQuota | null = this.cache.get(id)?.quota ?? null;
+      let quota: AgyQuota | null = this.vm(id) && manual ? this.observedQuota(id) : null;
       if (res.ok && !this.vm(id) && this.deps.readTestQuota && current()) {
         const freshQuota = await this.deps.readTestQuota(id).catch(() => null);
         if (freshQuota && current()) {
-          this.applyStatus(id, dir, gen, startMs, current, { ok: true, quota: freshQuota }, 'test');
-          quota = freshQuota;
+          if (this.applyStatus(id, dir, gen, startMs, current, { ok: true, quota: freshQuota }, 'test')) quota = freshQuota;
         }
       }
       return { ...res, quota };
@@ -1893,6 +1891,7 @@ export class AgyAccounts {
   /** 服务关闭时：结束进行中的登录与探测进程，停止重置探测调度，并触发探测残留清理 */
   dispose(): void {
     this.disposed = true;
+    this.pendingProbes.clear();
     this.resetProbe.dispose();
     this.probeOwners.clear();
     for (const cancel of [...this.liveRetryCancels]) cancel();

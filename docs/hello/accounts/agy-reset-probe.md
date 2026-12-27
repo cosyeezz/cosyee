@@ -32,6 +32,7 @@ paths:
 - **通用窗口重置探测调度器（`ResetProbeScheduler`）**：
   - 适用范围：**Antigravity**（Gemini 组 5h 优先，无 5h 用 weekly；检测中 5h 出现即切换）、**Claude 订阅**（`claudeUsageToSnapshot`：`session` 5h，`resetsAt === null` 视为未固定）、**Codex 订阅**（`codexQuotaToSnapshot`：`primary` 5h，无 `primary` 用 `secondary` weekly，优先用 API 的 `windowMins`）。API Key / Kiro / CodeBuddy / DeepSeek / Pi 不支持探测（调用返回 400）。
   - 调度器按后端和账号登记额度重置探测。等待重置按窗口到期时间排程，检查态每 60 秒执行下一次读取。发起和回写复核账号可用性、原址身份与代次。停用、隐藏、移除或关库后旧定时器不能继续发任务，旧结果不能算到新账号。
+  - Agy 启动恢复等待绑定采集器，绑定时复核开关、代次和原身份。重置复查走共享采集，不能用留存旧值确认固定；测试后的 `readTestQuota` 仍单独回读。
   - Agy 的 `resetProbeAt` 独立于额度和 `lastTest.at`。同毫秒阶段变化也能顺序记录，只比较白名单字段，状态变化且成功提交才通知[账号快照](account-snapshot.md)。单次测试成功不等于窗口已固定。
   - 固定判定：两次读取间隔 ≥ 50s 且 `resetsAt` 差 ≤ 30s；首次单读 `resetsAt ≤ readAt + 窗口长度 − 2min`。自动探测开关默认关，持久化在 `<accountDir>/cosyee-reset-probe.json`（Claude 默认账号在 `baseClaudeHome()`），`init()` 启动恢复；外层周窗口 ≥ 100% 时跳过发送等到重置。手动探测 `runNow` 不依赖开关，进行中切开关不打断本轮。
 - **路由**：`POST /api/accounts/{test,reset-probe,reset-probe/run}`、`POST /api/agy-accounts/{test,reset-probe,reset-probe/run}`、`POST /api/codex-accounts/{test,reset-probe,reset-probe/run}`、`POST /api/codebuddy-accounts/test`、`POST /api/dsh-accounts/test`、`POST /api/pi-accounts/test`。

@@ -996,6 +996,11 @@ describe('AgyAccounts.testAccount', () => {
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
       probeStatus: async () => ({ email: null, quota: makeQuota({ at: clock.nowMs, h5ResetsAt: at + FIVE_HOURS_MS }) }),
     });
+    const collected = vi.fn();
+    agy.bindQuotaRunner((id, generation, manual, run) => {
+      collected(id, generation, manual);
+      return run(new AbortController().signal);
+    });
     const list = vi.spyOn(agy, 'list');
     const snapshot = vi.spyOn(db, 'snapshot');
     try {
@@ -1028,7 +1033,8 @@ describe('AgyAccounts.testAccount', () => {
       await vi.waitFor(() => expect(db.get(key)?.observation?.resetProbe).toMatchObject({
         state: 'idle', lastRun: { ok: true },
       }));
-      // 只有随后的一分钟额度复查还走独立 ACP 探测。
+      expect(collected.mock.calls).toEqual([[key.id, db.get(key)!.generation, false]]);
+      expect(db.get(key)?.observation?.quota.fullAt).toBe(clock.nowMs);
       expect(spawnProbe).toHaveBeenCalledTimes(1);
       expect(proc.killed).toBe(true);
       await agy.waitCleanups();
@@ -1040,7 +1046,8 @@ describe('AgyAccounts.testAccount', () => {
   it('Agy 重复开启不重发，关闭后同代迟到的窗口不改写探测状态', async () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const key = { family: 'agy', id: 'reset04' } as const;
-    createAcc(store, key.id);
+    const dir = createAcc(store, key.id);
+    fs.writeFileSync(path.join(dir, 'cosyee-reset-probe.json'), '{"enabled":true}');
     const db = store.accountDb;
     const clock = new FakeClock();
     let resume!: () => void;
@@ -1052,7 +1059,10 @@ describe('AgyAccounts.testAccount', () => {
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
     try {
-      agy.setResetProbe(key.id, true);
+      agy.init();
+      expect(probeStatus).not.toHaveBeenCalled();
+      agy.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
+      expect(probeStatus).toHaveBeenCalledTimes(1);
       const revision = db.revision;
       agy.setResetProbe(key.id, true);
       expect(db.revision).toBe(revision);
@@ -1170,6 +1180,7 @@ describe('AgyAccounts.testAccount', () => {
       store, resolveAgy: () => '/fake/agy', runTest, readTestQuota, spawnProbe, probeStatus, livePids: () => [42],
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
+    agy.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
     try {
       agy.runResetProbe(key.id);
       await vi.waitFor(() => expect(agy.list({ probe: false }).list[0]?.resetProbe?.state).toBe('checking'));
@@ -1290,7 +1301,7 @@ describe('AgyAccounts.testAccount', () => {
     agy.dispose();
   });
 
-  it('testAccount：选最便宜低强度模型、发固定问候、截断回复、回读额度更新缓存、释放运行器、允许 disabled 与并发去重', async () => {
+  it('testAccount：选最便宜低强度模型、发固定问候、截断回复、回读额度只随诊断返回、释放运行器、允许 disabled 与并发去重', async () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     createAcc(store, 'acc001');
     store.setAccountDisabled('agy', 'acc001', true);
@@ -1314,8 +1325,9 @@ describe('AgyAccounts.testAccount', () => {
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ text: AGY_TEST_PROMPT }));
     expect(dispose).toHaveBeenCalledTimes(1);
 
-    // 缓存已更新
-    expect(agy.list({ probe: false }).list[0]?.quota?.groups[0]?.buckets[0]?.percent).toBe(12);
+    // 停用诊断不写当前值，重新启用也不能从管理器复活它。
+    store.setAccountDisabled('agy', 'acc001', false);
+    expect(agy.list({ probe: false }).list[0]?.quota).toBeNull();
 
     expect(accountUseCount(store.accountDb, { family: 'agy', id: 'acc001' })).toBe(0);
     agy.dispose();

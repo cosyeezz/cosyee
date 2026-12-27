@@ -1748,6 +1748,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
       at: now, login: { status: 'loggedIn' }, email: 'first@example.com', quota: sampleQuota(10, now),
     } }]);
     const before = db.get(key);
+    expect(h.accounts.list({ probe: false }).list[0]?.quota).toEqual(before?.observation?.quota.value);
     const revision = db.revision;
     const current = h.accounts.captureAccount(key.id);
     const record = vi.spyOn(agyLedger, 'recordAgyQuotaSnapshot');
