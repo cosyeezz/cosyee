@@ -6,12 +6,12 @@
 // 列表与日志绝不下发 / 记录令牌、授权码；判重只存邮箱的 sha256 哈希。
 import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
-import crypto from 'node:crypto';
+import { SharedProbe } from './shared-probe.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { AccountDedupeResult, AccountLogin, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
+import type { AccountDedupeResult, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../cli/process.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { agyAccountsRoot, isSessionUuid, pathKey } from '../paths.js';
@@ -35,9 +35,6 @@ import { recordAgyQuotaSnapshot } from '../ledger/collect/agy.js';
 import { delegateQuota } from '../delegate/quota.js';
 import { cleanLabel } from './label.js';
 
-const LOGIN_TIMEOUT_MS = 10 * 60_000;
-/** 虚拟机里首次登录可能要先装好 Antigravity */
-const VM_START_TIMEOUT_MS = 15 * 60_000;
 const PROBE_TIMEOUT_MS = 15_000;
 const TEST_TIMEOUT_MS = 60_000;
 const PROBE_OK_TTL_MS = 30 * 60_000;
@@ -71,6 +68,7 @@ export interface AgyAccountRef {
 
 export interface AgyAccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
   /** 某账号正在执行的委派任务数 */
@@ -88,9 +86,9 @@ export interface AgyAccountsDeps {
   vmLogin?: Omit<VmLogin, 'profile'>;
   vmQuota?: (id: string, signal: AbortSignal, manual: boolean) => Promise<AgyQuota | null>;
   /** 供测试注入虚拟机连通性检查。 */
-  vmTest?: (id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>;
+  vmTest?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<Omit<AgyTestResult, 'quota'>>;
   /** 统一连通性测试入口（走新引擎一次性会话） */
-  runTest?: (id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>;
+  runTest?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<Omit<AgyTestResult, 'quota'>>;
   /** 测试成功后实时回读最新额度（跳过 60 秒缓存，读失败不影响测试结果） */
   readTestQuota?: (id: string) => Promise<AgyQuota | null>;
   /** 测试替换：解析 agy 路径 */
@@ -103,8 +101,6 @@ export interface AgyAccountsDeps {
   probeStatus?: (logDir: string, pid: number | undefined) => Promise<AgyStatus | null>;
   /** 测试替换：时间源 */
   now?: () => number;
-  /** 测试替换：登录超时 */
-  loginTimeoutMs?: number;
   /** 测试替换：后台探测超时 */
   probeTimeoutMs?: number;
   /** 测试替换：连通性测试超时 */
@@ -138,9 +134,8 @@ interface AgyAttempt {
 }
 
 interface LoginJob {
-  attempt?: AgyAttempt;
-  closing?: boolean;
-  state: AccountLogin;
+  attempt: AgyAttempt;
+  waiting: boolean;
   proc: ChildProcess | null;
   /** 本次登录实际写入的目录：添加账号是新账号目录，重新登录是临时目录 <root>/<临时id> */
   loginDir: string;
@@ -154,12 +149,11 @@ interface LoginJob {
   identityHash: string | null;
   /** submitCode 只允许调用一次 */
   codeSubmitted: boolean;
-  timer: ReturnType<typeof setTimeout> | null;
   cancelTimer: ReturnType<typeof setTimeout> | null;
   finishing: boolean;
   abortReason: string | null;
   /** 虚拟机登录：直接写账号目录，进程退出并恢复或登记后才算收尾 */
-  vm?: { settled: boolean; stashed?: boolean; stop(): void };
+  vm?: { stashed?: boolean; stop(): void };
 }
 
 /** 从 agy acp --login 的输出里找 Google OAuth 登录页地址 */
@@ -292,10 +286,6 @@ export function readTokenEmail(dir: string): string | null {
   return email;
 }
 
-function newId(): string {
-  return crypto.randomBytes(5).toString('hex');
-}
-
 function killProc(proc: ChildProcess): void {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
   if (proc.pid) {
@@ -389,7 +379,7 @@ export class AgyAccounts {
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
   private readonly probing = new Map<string, { generation: number; promise: Promise<boolean> }>();
-  private readonly testing = new Map<string, Promise<AgyTestResult>>();
+  private readonly testing = new Map<string, SharedProbe<AgyTestResult>>();
   private readonly drainingTests = new Set<string>();
   /** 正在运行或挂起的探测清理任务（用于 dispose 与删目录前避让，不阻塞结果返回） */
   private readonly pendingCleanups = new Set<Promise<void>>();
@@ -401,7 +391,6 @@ export class AgyAccounts {
   private disposed = false;
   private readonly now: () => number;
   private readonly resolveFn: () => string | null;
-  private readonly loginTimeoutMs: number;
   private readonly probeTimeoutMs: number;
   private readonly testTimeoutMs: number;
   private readonly liveRetryDelaysMs: readonly number[];
@@ -409,7 +398,6 @@ export class AgyAccounts {
   constructor(private readonly deps: AgyAccountsDeps) {
     this.now = deps.now ?? Date.now;
     this.resolveFn = deps.resolveAgy ?? resolveAgy;
-    this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.probeTimeoutMs = deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS;
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.liveRetryDelaysMs = deps.liveRetryDelaysMs ?? DEFAULT_LIVE_RETRY_DELAYS_MS;
@@ -513,12 +501,14 @@ export class AgyAccounts {
   init(): void {
     const id = this.activeId();
     if (this.s.active !== id) this.deps.store.accountDb.write([{ op: 'active', family: 'agy', id }]);
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.loginDir));
     cleanupStagingDirs({
       roots: [agyAccountsRoot(), isolatedAccountsRoot('agy')],
       family: 'agy',
       db: this.deps.store.accountDb,
       activeDirs: activeLoginDirs,
+      isProtected: id => this.isDirProtected(id),
     });
     this.cleanupOrphanDirs();
     for (const { dir, id } of this.s.list) {
@@ -540,6 +530,10 @@ export class AgyAccounts {
         if (change) this.deps.store.accountDb.write([change]);
       }
     }
+  }
+
+  isDirProtected(id: string): boolean {
+    return this.runningCount(id) > 0 || !!this.deps.occupied?.(id);
   }
 
   /**
@@ -565,7 +559,7 @@ export class AgyAccounts {
   }
 
   /** 账号的身份哈希：已存哈希优先，其次令牌文件里的邮箱，最后探测缓存里的邮箱 */
-  private identityHashOf(a: StoredAccount): string | null {
+  private identityHashOf(a: Pick<StoredAccount, 'id' | 'dir' | 'identityHash'>): string | null {
     return a.identityHash ?? (isIsolatedDir(a.dir, 'agy') ? null : hashEmail(readTokenEmail(a.dir))) ?? hashEmail(this.cache.get(a.id)?.email);
   }
 
@@ -619,7 +613,7 @@ export class AgyAccounts {
 
   list(opts: { refresh?: boolean; probe?: boolean } = {}): AgyAccountList {
     if (!this.installed()) {
-      return { installed: false, list: [], login: null };
+      return { installed: false, list: [] };
     }
     const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false, refresh: opts.refresh });
     for (const e of kept) if (this.deps.store.isAccountDisabled('agy', e.id)) e.disabled = true;
@@ -637,7 +631,6 @@ export class AgyAccounts {
     return {
       installed: true,
       list: kept,
-      login: this.login ? { ...this.login.state } : null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length } : {}),
     };
   }
@@ -1234,11 +1227,11 @@ export class AgyAccounts {
    * 起 agy acp → initialize → session/new → 挑最便宜的 Gemini 组低强度模型 → session/set_model →
    * 发固定英文短问候 → 收集回复并回读最新额度 → 杀进程并清理 conversations/brain 垃圾。
    */
-  testAccount(id: string): Promise<AgyTestResult> {
-    return this.runTestAccount(id, true);
+  testAccount(id: string, signal?: AbortSignal): Promise<AgyTestResult> {
+    return this.runTestAccount(id, true, signal);
   }
 
-  private runTestAccount(id: string, manual: boolean): Promise<AgyTestResult> {
+  private runTestAccount(id: string, manual: boolean, caller?: AbortSignal): Promise<AgyTestResult> {
     if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
     const stored = this.find(id);
     if (stored && !this.usable(stored.dir)) return Promise.reject(this.wrongMode());
@@ -1253,14 +1246,18 @@ export class AgyAccounts {
     if (!this.vm(id) && !agyPath) return Promise.reject(new HttpError(503, '没有安装 Antigravity CLI（agy）'));
     if (!hasTokenFile(dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
 
+    if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.join(caller, () => this.runTestAccount(id, manual, caller));
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
 
     const key = { family: 'agy', id } as const;
     if (this.drainingTests.has(id)) return Promise.reject(new HttpError(409, '该账号暂不可用'));
     const g = row.generation;
-    const current = this.captureTask(id, manual);
-    const p = this.execEngineTest(id, dir, g, manual, current, testFn)
+    const valid = this.captureTask(id, manual);
+    const current = () => !signal?.aborted && valid();
+    const p = this.execEngineTest(id, dir, g, manual, current, testFn && ((accountId, timeout) => testFn(accountId, timeout, signal)))
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效', quota: null };
         if (this.available(id, g, true)) {
@@ -1274,10 +1271,9 @@ export class AgyAccounts {
         return res;
       })
       .finally(() => {
-        if (this.testing.get(id) === p) this.testing.delete(id);
+        if (this.testing.get(id)?.work === p) this.testing.delete(id);
       });
-    this.testing.set(id, p);
-    return p;
+    return SharedProbe.start(this.testing, id, p, controller, caller);
   }
 
   private async execEngineTest(
@@ -1389,7 +1385,6 @@ export class AgyAccounts {
     return {
       get installed() { return read().installed; },
       get list() { return read().list; },
-      get login() { return read().login; },
       get duplicates() { return read().duplicates; },
     };
   }
@@ -1517,23 +1512,8 @@ export class AgyAccounts {
     return new HttpError(400, '请先选择运行位置，并确认账号目录与运行位置一致');
   }
 
-  private active(): boolean {
-    const st = this.login?.state.status;
-    return st === 'starting' || st === 'waiting';
-  }
-
-  /** 虚拟机登录停止后对外立即结束，但进程退出、凭据恢复之前仍独占账号目录 */
   private busy(): boolean {
-    return this.active() || this.login?.vm?.settled === false;
-  }
-
-  currentLogin(): AccountLogin | null {
-    return this.login && this.active() ? { ...this.login.state } : null;
-  }
-
-  getLogin(loginId: string): AccountLogin {
-    if (!this.login || this.login.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
-    return { ...this.login.state };
+    return this.login !== null;
   }
 
   private reloginTarget(id: string, job?: LoginJob) {
@@ -1546,16 +1526,11 @@ export class AgyAccounts {
       || accountUseCount(this.deps.store.accountDb, { family: 'agy', id }, 'collection') > 0) {
       throw new HttpError(409, '该账号有任务正在执行，请稍后再登录');
     }
-    if (job && ((!job.attempt && this.login !== job) || this.disposed || job.abortReason || job.target !== id
+    if (job && (this.disposed || job.abortReason || job.target !== id
       || job.original?.generation !== row.generation || job.original.dir !== dir)) {
       throw new HttpError(409, '登录已失效');
     }
     return { dir, generation: row.generation, identityHash: row.identityHash };
-  }
-
-  /** 添加账号（不传 accountId）或重新登录：后台运行 agy acp --login，不弹浏览器，等待粘贴授权码 */
-  startLogin(opts: { place?: unknown; label?: unknown; accountId?: unknown }): AccountLogin {
-    return this.launchLogin(opts);
   }
 
   reloginProblem(id: string): string | null {
@@ -1576,53 +1551,44 @@ export class AgyAccounts {
     if (ctx.method && ctx.method !== 'oauth') throw new HttpError(400, '不支持的登录方式');
     let finish!: AgyAttempt['finish'];
     const result = new Promise<AdapterLoginOutcome | undefined>(resolve => { finish = resolve; });
-    const state = this.launchLogin({ label: ctx.label, accountId: ctx.mode === 'relogin' ? ctx.accountId : undefined }, { ctx, finish });
-    const job = this.login!;
-    const stop = () => this.cancelLogin(state.loginId);
+    const job = this.launchLogin({ ctx, finish });
+    const stop = () => this.stopLogin(job);
     ctx.signal.addEventListener('abort', stop, { once: true });
     if (ctx.signal.aborted) stop();
     const ended = result.then(() => { ctx.signal.removeEventListener('abort', stop); });
     const cancel = () => { stop(); return ended; };
     return { done: result.then(outcome => {
-      if (!outcome) throw new Error(job.state.error ?? '登录失败');
+      if (!outcome) throw new Error(job.abortReason ?? '登录失败');
       return outcome;
-    }), submitCode: code => this.submitCode(state.loginId, code), cancel, cleanup: cancel };
+    }), submitCode: code => this.submitCode(job, code), cancel, cleanup: cancel };
   }
 
-  private launchLogin(opts: { place?: unknown; label?: unknown; accountId?: unknown }, attempt?: AgyAttempt): AccountLogin {
-    const ctx = attempt?.ctx;
-    if ((this.busy() || this.login?.closing) && ctx) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
+  private launchLogin(attempt: AgyAttempt): LoginJob {
+    const { ctx } = attempt;
+    if (this.busy()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     if (this.disposed) throw new HttpError(409, '服务已关闭');
-    if (this.busy()) throw new HttpError(409, '已有一个登录正在进行');
-
-    let target: string | null = null;
-    if (opts.accountId !== undefined && opts.accountId !== null) {
-      if (typeof opts.accountId !== 'string') throw new HttpError(400, 'accountId 不合法');
-      target = opts.accountId;
-    }
-    const vm = ctx ? ctx.route.place === 'vm' : target !== null ? this.vm(target) : opts.place === 'vm';
-    if (vm) return this.startVmLogin(target, opts.label, attempt);
+    const target = ctx.mode === 'relogin' ? ctx.accountId : null;
+    if (target !== null && typeof target !== 'string') throw new HttpError(400, 'accountId 不合法');
+    if (target && this.deps.store.accountDb.placeOf({ family: 'agy', id: target }) !== ctx.route.place) throw this.wrongMode();
+    if (ctx.route.place === 'vm') return this.startVmLogin(target, attempt);
     const agyPath = this.resolveFn();
     if (!agyPath) throw new HttpError(503, '没有安装 Antigravity CLI（agy）');
     const blocked = target !== null ? this.blocked(target) : undefined;
     if (blocked) throw new HttpError(409, blocked);
     const original = target !== null ? this.reloginTarget(target) : null;
-    if (original && (ctx ? original.dir !== ctx.dir || isIsolatedDir(original.dir, 'agy') : !this.usable(original.dir))) throw this.wrongMode();
+    if (original && (original.dir !== ctx.dir || isIsolatedDir(original.dir, 'agy'))) throw this.wrongMode();
     // 重新登录也先登录到临时目录，成功后再只替换令牌文件，失败不破坏原登录与会话记录
-    const loginDir = ctx && !target ? ctx.dir : allocateStagingDir({ root: agyAccountsRoot(), family: 'agy', db: this.deps.store.accountDb, mark: !!ctx }).dir;
-
-    const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target, error: null };
+    const loginDir = !target ? ctx.dir : allocateStagingDir({ root: agyAccountsRoot(), family: 'agy', db: this.deps.store.accountDb, mark: true }).dir;
     const job: LoginJob = {
-      attempt, state,
+      attempt, waiting: false,
       proc: null,
       loginDir,
       target,
       original,
-      label: cleanLabel(opts.label),
+      label: cleanLabel(ctx.label),
       output: '',
       identityHash: null,
       codeSubmitted: false,
-      timer: null,
       cancelTimer: null,
       finishing: false,
       abortReason: null,
@@ -1640,7 +1606,7 @@ export class AgyAccounts {
       proc = (this.deps.spawnLogin ?? defaultSpawnLogin)(agyPath, args, env);
     } catch (e) {
       job.use?.release();
-      if (!ctx || target) void this.cleanupLoginDir(loginDir, agyAccountsRoot());
+      if (target) void this.cleanupLoginDir(loginDir, agyAccountsRoot());
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, '无法启动 agy 登录进程');
     }
@@ -1649,39 +1615,29 @@ export class AgyAccounts {
 
     this.watchLogin(job, proc, url => url);
     proc.on('error', () => {
-      if (ctx) { job.abortReason = '启动登录进程失败'; killProc(proc); }
-      else void this.finishLogin(job, null, '启动登录进程失败');
+      job.abortReason ??= '启动登录进程失败';
+      killProc(proc);
     });
     proc.once('close', (code) => {
-      job.closing = false;
       if (job.cancelTimer) clearTimeout(job.cancelTimer);
-      if (ctx) void this.finishAttempt(job, job.abortReason ?? this.loginFailure(job, code));
-      else void this.finishLogin(job, code, null);
+      void this.finishAttempt(job, job.abortReason ?? this.loginFailure(job, code));
     });
-    if (ctx) return { ...state };
-    job.timer = setTimeout(() => {
-      void this.finishLogin(job, null, '登录超时');
-      if (job.proc) killProc(job.proc);
-    }, this.loginTimeoutMs);
-    job.timer.unref?.();
-    return { ...state };
+    return job;
   }
 
   /** 从登录命令的输出里等登录地址，expose 决定界面拿到什么地址 */
   private watchLogin(job: LoginJob, proc: ChildProcess, expose: (url: string) => string): void {
-    const { state } = job;
     job.proc = proc;
     const onData = (d: Buffer | string) => {
       if (job.finishing || job.abortReason) return;
       const chunk = d.toString('utf8');
       if (job.output.length < OUTPUT_MAX) job.output += chunk;
       const cleanAll = stripAnsi(job.output);
-      if (!state.url) {
+      if (!job.waiting) {
         const url = findAgyLoginUrl(cleanAll) ?? findAgyLoginUrl(job.output);
         if (url) {
-          state.url = expose(url);
-          state.status = 'waiting';
-          job.attempt?.ctx.onWaiting({ url: state.url, authCode: 'required' });
+          job.waiting = true;
+          job.attempt.ctx.onWaiting({ url: expose(url), authCode: 'required' });
         }
       }
       if (!job.identityHash) {
@@ -1695,60 +1651,28 @@ export class AgyAccounts {
     proc.stdin?.on('error', () => {});
   }
 
-  /** 只登记独立目录，不启动进程、不发请求 */
-  private createPending(label: unknown): string {
-    const dir = allocateStagingDir({ root: isolatedAccountsRoot('agy'), family: 'agy', db: this.deps.store.accountDb, mark: false }).dir;
-    const id = path.basename(dir);
-    const at = this.now();
-    try {
-      if (!isIsolatedDir(dir, 'agy')) throw new Error('账号目录无效');
-      this.deps.store.accountDb.write([
-        { op: 'add', family: 'agy', account: { id, label: cleanLabel(label), dir, createdAt: at } },
-        { op: 'observe', key: { family: 'agy', id }, generation: 1, value: { at, login: { status: 'loggedOut' } } },
-      ]);
-    } catch {
-      void this.cleanupLoginDir(dir);
-      throw new HttpError(500, '无法创建待登录账号');
-    }
-    this.deps.onChanged?.();
-    return id;
-  }
-
-  private startVmLogin(target: string | null, label: unknown, attempt?: AgyAttempt): AccountLogin {
-    const ctx = attempt?.ctx;
-    if (target === null && !ctx) {
-      // 登录必须走账号自己的网络，新账号还没有选，所以先登记
-      return { loginId: newId(), status: 'failed', url: null, accountId: this.createPending(label),
-        error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录' };
-    }
-    const id = target ?? ctx!.accountId;
+  private startVmLogin(target: string | null, attempt: AgyAttempt): LoginJob {
+    const ctx = attempt.ctx;
+    const id = target ?? ctx.accountId;
     const original = target ? this.reloginTarget(target) : null;
-    if (original && (ctx ? original.dir !== ctx.dir || !isIsolatedDir(original.dir, 'agy') : !this.usable(original.dir))) throw this.wrongMode();
+    if (original && (original.dir !== ctx.dir || !isIsolatedDir(original.dir, 'agy'))) throw this.wrongMode();
     const vm = this.deps.vmLogin;
-    if (!vm || (!ctx && !vm.ready(id))) throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
+    if (!vm) throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
     const use = target ? acquireAccountUse(this.deps.store.accountDb, { family: 'agy', id }) : undefined;
     if (target && !use) throw new HttpError(409, '该账号暂不可用');
     const abort = new AbortController();
     const job: LoginJob = {
-      state: { loginId: newId(), status: 'starting', url: null, accountId: target, error: null },
-      attempt, proc: null, loginDir: ctx?.dir ?? original!.dir, target, original, use: use ?? undefined, label: cleanLabel(label), output: '', identityHash: null,
-      codeSubmitted: false, timer: null, cancelTimer: null, finishing: false, abortReason: null,
-      vm: { settled: false, stop: () => abort.abort() },
+      waiting: false, attempt, proc: null, loginDir: ctx.dir, target, original, use: use ?? undefined, label: cleanLabel(ctx.label), output: '', identityHash: null,
+      codeSubmitted: false, cancelTimer: null, finishing: false, abortReason: null,
+      vm: { stop: () => abort.abort() },
     };
     this.login = job;
-    void this.runVmLogin(job, id, vm, abort);
-    return { ...job.state };
+    void this.runVmLogin(job, id, vm, abort, ctx.flowId);
+    return job;
   }
 
-  private async runVmLogin(job: LoginJob, id: string, vm: NonNullable<AgyAccountsDeps['vmLogin']>, abort: AbortController): Promise<void> {
+  private async runVmLogin(job: LoginJob, id: string, vm: NonNullable<AgyAccountsDeps['vmLogin']>, abort: AbortController, flowId: string): Promise<void> {
     const { signal } = abort;
-    const limit = (ms: number) => {
-      if (job.attempt) return;
-      if (job.timer) clearTimeout(job.timer);
-      job.timer = setTimeout(() => this.stopVmLogin(job, '登录超时'), ms);
-      job.timer.unref?.();
-    };
-    limit(VM_START_TIMEOUT_MS);
     let failure: string | null = null;
     let endPage: (() => Promise<void>) | undefined;
     try {
@@ -1763,10 +1687,9 @@ export class AgyAccounts {
       else {
         let page: string | null = null;
         try {
-          const shown = vm.page({ accountId: id, label: job.label || this.find(id)?.label || id, loginId: job.state.loginId, page: () => page });
+          const shown = vm.page({ accountId: id, label: job.label || this.find(id)?.label || id, flowId, page: () => page });
           endPage = shown.end;
           this.watchLogin(job, proc.child, url => { page = url; return shown.url; });
-          limit(this.loginTimeoutMs);
         } catch {
           failure = '无法打开虚拟机登录页面';
           stop();
@@ -1782,48 +1705,13 @@ export class AgyAccounts {
     } catch (e) {
       failure = e instanceof EngineFault ? e.message : '无法在虚拟机里登录 Antigravity';
     }
-    if (job.timer) clearTimeout(job.timer);
-    job.timer = null;
-    if (job.attempt) {
-      await endPage?.().catch(() => {});
-      return this.finishAttempt(job, job.abortReason ?? failure);
-    }
-    failure = job.abortReason ?? failure;
-    if (failure === null) {
-      try {
-        const { email, hash, duplicate } = this.loginIdentity(job);
-        if (duplicate) failure = '这个账号已经添加过了';
-        else {
-          this.prepareLogin(job, hash, email).commitAccount();
-        }
-      } catch { failure = '更新登录凭据失败'; }
-    }
-    try {
-      if (failure !== null) {
-        if (job.vm!.stashed) restoreAuth(job.loginDir);
-      } else for (const name of AUTH_FILES) fs.rmSync(stashOf(job.loginDir, name), { force: true });
-    } catch {
-      if (failure !== null) failure = '登录失败，恢复原登录状态失败';
-    }
-    emailCache.delete(pathKey(path.join(job.loginDir, TOKEN_FILE)));
-    if (failure === null) this.cache.delete(id);
-    void endPage?.().catch(() => {});
-    job.output = '';
-    job.proc = null;
-    job.state.url = null;
-    job.state.status = failure === null ? 'done' : 'failed';
-    job.state.error = failure;
-    job.vm!.settled = true;
-    try { job.use?.release(); } catch { /* 关停时账号库可能已关闭 */ }
-    if (failure === null) this.deps.onChanged?.();
+    await endPage?.().catch(() => {});
+    return this.finishAttempt(job, job.abortReason ?? failure);
   }
 
   private stopVmLogin(job: LoginJob, reason: string): void {
-    if (!job.vm || job.vm.settled || job.abortReason) return;
+    if (!job.vm || job.finishing || job.abortReason) return;
     job.abortReason = reason;
-    job.state.status = 'failed';
-    job.state.url = null;
-    job.state.error = reason;
     job.vm.stop();
   }
 
@@ -1843,8 +1731,7 @@ export class AgyAccounts {
   private loginIdentity(job: LoginJob) {
     const email = readTokenEmail(job.loginDir);
     const hash = hashEmail(email) ?? job.identityHash;
-    const duplicate = !job.attempt && !!hash && this.s.list.some(a => a.id !== job.target && this.vm(a.id) === !!job.vm && this.usable(a.dir) && this.identityHashOf(a) === hash);
-    return { email, hash, duplicate };
+    return { email, hash };
   }
 
   private saveRelogin(id: string, job: LoginJob, hash: string | null, email: string | null): void {
@@ -1860,12 +1747,11 @@ export class AgyAccounts {
   }
 
   /** 把浏览器页面上的授权码或完整回调 URL 写入 stdin（每次登录只允许提交一次） */
-  submitCode(loginId: string, code: unknown): void {
-    const job = this.login;
-    if (!job || job.state.loginId !== loginId || !this.active() || job.finishing) {
+  private submitCode(job: LoginJob, code: unknown): void {
+    if (this.login !== job || job.abortReason || job.finishing) {
       throw new HttpError(404, '登录已结束或不存在');
     }
-    if (job.codeSubmitted) throw new HttpError(409, '已提交授权码，请等待登录完成');
+    if (job.codeSubmitted) throw fault('CONFLICT', '已提交授权码，请等待登录完成');
     const c = typeof code === 'string' ? code.trim() : '';
     if (!c || c.length > 2000 || /[\r\n\x00-\x1f]/.test(c)) throw new HttpError(400, '授权码不合法');
     const stdin = job.proc?.stdin;
@@ -1874,11 +1760,10 @@ export class AgyAccounts {
     stdin.write(c + '\n');
   }
 
-  cancelLogin(loginId: string): void {
-    const job = this.login;
-    if (!job || job.state.loginId !== loginId) return;
+  private stopLogin(job: LoginJob): void {
+    if (this.login !== job || job.finishing) return;
     if (job.vm) return this.stopVmLogin(job, '已取消');
-    if (this.busy() && !job.abortReason) {
+    if (!job.abortReason) {
       job.abortReason = '已取消';
       const proc = job.proc;
       if (proc && proc.exitCode === null && proc.signalCode === null) {
@@ -1889,105 +1774,11 @@ export class AgyAccounts {
         job.cancelTimer.unref?.();
         try { proc.stdin?.end(); } catch { /* 等待强制结束 */ }
       }
-      if (!job.attempt) void this.finishLogin(job, null, '已取消');
     }
-  }
-
-  private async finishLogin(job: LoginJob, code: number | null, error: string | null): Promise<void> {
-    const st = job.state;
-    const isTerminal = (): boolean => job.state.status === 'done' || job.state.status === 'failed';
-    if (isTerminal()) return;
-    // 换入期间只记录中断原因，原任务完成提交或回滚前不能放行下一次登录。
-    if (job.finishing) {
-      if (error !== null) job.abortReason ??= error;
-      return;
-    }
-    job.finishing = true;
-    const stopTimer = () => {
-      if (job.timer) clearTimeout(job.timer);
-      job.timer = null;
-    };
-    if (job.cancelTimer && (job.proc?.exitCode !== null || job.proc?.signalCode !== null)) {
-      clearTimeout(job.cancelTimer);
-      job.cancelTimer = null;
-    }
-
-    const cleanupTemp = () => {
-      const p = job.proc;
-      if (p && p.exitCode === null && p.signalCode === null) {
-        job.closing = true;
-        p.once('close', () => {
-          if (job.cancelTimer) {
-            clearTimeout(job.cancelTimer);
-            job.cancelTimer = null;
-          }
-          void this.cleanupLoginDir(job.loginDir);
-        });
-      } else {
-        void this.cleanupLoginDir(job.loginDir);
-      }
-    };
-
-    const fail = (msg: string) => {
-      if (isTerminal()) return;
-      stopTimer();
-      job.use?.release();
-      st.status = 'failed';
-      st.error = msg;
-      cleanupTemp();
-    };
-
-    const failure = job.abortReason ?? error;
-    if (failure !== null) return fail(failure);
-    const invalid = this.loginFailure(job, code);
-    if (invalid !== null) return fail(invalid);
-
-    const { email, hash, duplicate } = this.loginIdentity(job);
-    const prepared = this.prepareLogin(job, hash, email);
-    if (duplicate) {
-      return fail('这个账号已经添加过了');
-    }
-
-    if (job.target) {
-      const id = job.target;
-      try {
-        // 旧入口在 close 回调内同步报告失效，不能等异步换入拒绝后再更新状态。
-        this.reloginTarget(id, job);
-        await prepared.swapCredentials!(() => { prepared.commitAccount(); stopTimer(); });
-      } catch (e) {
-        return fail(e instanceof AuthFileRollbackError ? e.message : job.abortReason ?? '更新登录凭据失败');
-      }
-      this.cache.delete(id);
-      emailCache.delete(pathKey(path.join(job.original!.dir, TOKEN_FILE)));
-      void this.cleanupLoginDir(job.loginDir);
-      job.use?.release();
-      st.status = 'done';
-      st.error = null;
-      this.deps.onChanged?.();
-      return;
-    }
-
-    // 添加新账号
-    const db = this.deps.store.accountDb;
-    const dir = job.loginDir;
-    const id = path.basename(dir);
-    if (db.hasReservedId({ family: 'agy', id }) || db.hasReservedDir(dir)) {
-      return fail('账号目录冲突，请重试');
-    }
-    try {
-      prepared.commitAccount();
-    } catch {
-      return fail('保存登录状态失败');
-    }
-    stopTimer();
-    st.accountId = id;
-    st.status = 'done';
-    st.error = null;
-    this.deps.onChanged?.();
   }
 
   private async finishAttempt(job: LoginJob, failure: string | null): Promise<void> {
-    const { finish } = job.attempt!;
+    const { finish } = job.attempt;
     job.finishing = true;
     const root = job.vm ? isolatedAccountsRoot('agy') : agyAccountsRoot();
     let temp = job.target && !job.vm ? job.loginDir : undefined;
@@ -2020,8 +1811,7 @@ export class AgyAccounts {
     job.use = undefined;
     job.proc = null;
     job.output = '';
-    if (job.vm) job.vm.settled = true;
-    Object.assign(job.state, { status: failure ? 'failed' : 'done', error: failure, url: null });
+    job.abortReason = failure;
     try {
       if (temp && !outcome) await this.cleanupLoginDir(temp, root);
     } finally {
@@ -2030,42 +1820,62 @@ export class AgyAccounts {
     }
   }
 
-  private prepareLogin(job: LoginJob, hash: string | null, email: string | null) {
-    const ctx = job.attempt?.ctx;
+  private prepareLogin(job: LoginJob, hash: string, email: string | null) {
+    const ctx = job.attempt.ctx;
     const db = this.deps.store.accountDb;
     const dir = job.original?.dir ?? job.loginDir;
-    const id = job.target ?? ctx?.accountId ?? path.basename(dir);
-    const commitAccount = (commit?: LoginCommit) => {
-      if (this.disposed || ctx?.signal.aborted) throw new Error('登录已结束');
+    const id = ctx.accountId;
+    const commitAccount = (commit: LoginCommit) => {
+      if (this.disposed || ctx.signal.aborted) throw new Error('登录已结束');
       if (job.target) {
         this.reloginTarget(id, job);
         this.deps.resetAccount?.(id);
-        return this.saveRelogin(id, job, hash, email);
+        try { return this.saveRelogin(id, job, hash, email); }
+        catch { throw new Error('更新登录凭据失败'); }
       }
       const at = this.now();
       const changes: AccountChange[] = [{ op: 'observe', key: { family: 'agy', id }, generation: 1, value: {
         at, login: { status: 'loggedIn', lastLoginAt: at }, email,
       } }];
       if (!this.s.active) changes.push({ op: 'active', family: 'agy', id: this.activeId() ?? id });
-      commitStagedAccount(db, { op: 'add', family: 'agy', account: {
-        id, label: job.label, dir, createdAt: at, ...(hash ? { identityHash: hash } : {}),
-      } }, changes, commit);
+      try {
+        commitStagedAccount(db, { op: 'add', family: 'agy', account: {
+          id, label: job.label, dir, createdAt: at, identityHash: hash,
+        } }, changes, commit);
+      } catch { throw new Error('保存登录状态失败'); }
     };
     const discard = () => this.cleanupLoginDir(job.loginDir, job.vm ? isolatedAccountsRoot('agy') : agyAccountsRoot()).catch(() => {});
-    if (ctx && job.target) ctx.signal.addEventListener('abort', discard, { once: true });
+    if (job.target) ctx.signal.addEventListener('abort', discard, { once: true });
     const swapCredentials = job.target ? async (commit: () => void) => {
-      ctx?.signal.removeEventListener('abort', discard);
+      ctx.signal.removeEventListener('abort', discard);
       try {
+        // 进程已经退出，换入和回滚期间重新独占目录，避免并发登录读取半套凭据。
+        if (this.busy()) throw new HttpError(409, '已有一个登录正在进行');
         this.reloginTarget(id, job);
+        job.use = acquireAccountUse(db, { family: 'agy', id }) ?? undefined;
+        if (!job.use) throw new HttpError(409, '该账号暂不可用');
+        this.login = job;
         this.deps.resetAccount?.(id);
         // 部分版本只写令牌，不能沿用旧的认证状态。
         const hasState = lstat(path.join(job.loginDir, AUTH_STATE_FILE));
         const names = hasState ? AUTH_FILES : [TOKEN_FILE];
         this.reloginTarget(id, job);
         await replaceAuthFiles(job.loginDir, dir, names, names, commit, hasState ? [] : [AUTH_STATE_FILE]);
-      } finally { if (ctx) await discard(); }
+      } catch (error) {
+        if (error instanceof AuthFileRollbackError || error instanceof HttpError) throw error;
+        throw new Error('更新登录凭据失败');
+      } finally {
+        if (this.login === job) this.login = null;
+        job.use?.release();
+        job.use = undefined;
+        await discard();
+      }
     } : undefined;
     return { dir, label: job.label, identityHash: hash, canCompareIdentity: true, emailHint: email, commitAccount, swapCredentials,
+      sameIdentity: (id: string) => {
+        const row = db.get({ family: 'agy', id });
+        return !!hash && !!row?.dir && this.identityHashOf({ id, dir: row.dir, identityHash: row.identityHash }) === hash;
+      },
       afterCommit: () => {
         this.cache.delete(id);
         emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));
@@ -2076,7 +1886,7 @@ export class AgyAccounts {
   private async cleanupLoginDir(dir: string, root = this.isolated(dir) ? isolatedAccountsRoot('agy') : agyAccountsRoot()): Promise<void> {
     emailCache.delete(pathKey(path.join(dir, TOKEN_FILE)));
     await this.waitDirCleanups(dir);
-    await discardStagingDir({ dir, root, family: 'agy', db: () => this.deps.store.accountDb });
+    await discardStagingDir({ dir, root, family: 'agy', db: () => this.deps.store.accountDb, isProtected: id => this.isDirProtected(id) });
   }
 
   /** 服务关闭时：结束进行中的登录与探测进程，停止重置探测调度，并触发探测残留清理 */
@@ -2087,13 +1897,12 @@ export class AgyAccounts {
     for (const cancel of [...this.liveRetryCancels]) cancel();
     this.liveRetryCancels.clear();
     if (this.login?.vm) this.stopVmLogin(this.login, '服务已关闭');
-    else if (this.login && this.busy()) {
+    else if (this.login) {
       this.login.abortReason = '服务已关闭';
       if (this.login.cancelTimer) {
         clearTimeout(this.login.cancelTimer);
         this.login.cancelTimer = null;
       }
-      if (!this.login.attempt) void this.finishLogin(this.login, null, '服务已关闭');
       if (this.login.proc) killProc(this.login.proc);
     }
     for (const fn of [...this.probeCancels]) fn();

@@ -6,14 +6,16 @@ import { DEFAULT_SUBAGENTS, type AccountDelta, type AccountFamily, type AccountS
 import { MainApp, useSubagentEvents } from '../app/MainApp';
 import * as shell from '../ui/layout/AppShell';
 import { useSubagents } from '../app/useSubagents';
+import { createManageClient } from './manageClient';
 import { api, socket } from './api';
-import { accountStore, changeDisplayGroup, purgeAccount, refreshAccount, useAccountSnapshot, useAppAccountSnapshot } from './accounts';
+import { accountStore, refreshAccount, useAccountSnapshot, useAppAccountSnapshot } from './accounts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const client = createManageClient();
 const snapshotUrl = '/api/accounts/snapshot';
 const key = { family: 'claude', id: 'a' } as const;
 function snapshot(revision: number): AccountSnapshot {
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   return {
     revision, rows: [], removed: [], displayGroups: [], apiGroups: {}, delegateDefaults: {},
     families: {
@@ -91,7 +93,7 @@ it('授权前不读，首连与热开不重复，旧通知不重读，HTTP/WS �
 
   const pending = deferred();
   fetcher.mockReturnValueOnce(pending.promise);
-  const write = api.setAccountLabel('a', 'A');
+  const write = client.setLabel('claude', 'a', 'A');
   act(() => send({ t: 'accounts.delta', delta: frame(2) }));
   const first = accountStore.getSnapshot();
   pending.resolve(Response.json({ value: { ok: true }, revision: 2, delta: frame(2) }));
@@ -119,7 +121,7 @@ it('授权前不读，首连与热开不重复，旧通知不重读，HTTP/WS �
   expect(accountStore.getSnapshot()).toBeNull();
   open();
   send({ t: 'accounts.delta', delta: frame(7) });
-  expect(urls()).toEqual([snapshotUrl, '/api/accounts/label?accountDelta=1', '/api/accounts/refresh', snapshotUrl, snapshotUrl]);
+  expect(urls()).toEqual([snapshotUrl, '/api/manage/accounts/claude/a/label', '/api/accounts/refresh', snapshotUrl, snapshotUrl]);
 });
 
 it('引擎目录兼容无参及旧双参，指定引擎只发一个参数，空值被拒时不重试全量', async () => {
@@ -323,10 +325,10 @@ it('切身份后旧写入、专用动作及续接回执均不能交给新用户'
   await render('first');
   const tasks = [deferred(), deferred(), deferred()];
   for (const task of tasks) fetcher.mockReturnValueOnce(task.promise);
-  const waiting = Promise.allSettled([api.setAccountLabel('a', 'A'), refreshAccount(key), api.currentAccountLogin('pi')]);
+  const waiting = Promise.allSettled([client.setLabel('claude', 'a', 'A'), refreshAccount(key), client.getLogin('pi')]);
   reply(snapshot(1));
   await render('other');
-  tasks[0].resolve(Response.json({ ok: true }));
+  tasks[0].resolve(Response.json({ value: { ok: true }, revision: 2, delta: frame(2) }));
   tasks[1].resolve(Response.json({ revision: 2, delta: frame(2) }));
   tasks[2].resolve(Response.json(null));
   expect((await waiting).map(result => result.status)).toEqual(['rejected', 'rejected', 'rejected']);
@@ -340,7 +342,7 @@ it('连续回执无需 WS 或补读，跳过已交付前缀、重复版本和落
   const two = { ...frame(2), displayGroupUpserts: [{ family: 'pi', groupId: 'g', name: 'G' }] };
   const result = { revision: 3, delta: null, deltas: [two, frame(3)] };
   reply({ ...result, value: { ok: true } });
-  expect(await api.setAccountLabel('a', 'A')).toEqual({ ok: true });
+  expect(await client.setLabel('claude', 'a', 'A')).toEqual({ ok: true });
   const first = accountStore.getSnapshot();
   expect(first).toMatchObject({ revision: 3, displayGroups: two.displayGroupUpserts });
   reply(result);
@@ -421,71 +423,76 @@ it('无增量时只补领先版本和无包络旧写；旧整表不传给探测�
   reply(snapshot(1));
   await accountStore.ensure();
   reply({ value: { ok: true }, revision: 1, delta: null });
-  await api.setAccountDisabled('pi', 'a', true);
+  await client.setDisabled('pi', 'a', true);
   reply({ revision: 1, delta: null });
   await refreshAccount(key);
   expect(fetcher).toHaveBeenCalledTimes(3);
   reply({ value: { ok: true }, revision: 2, delta: null });
   reply(snapshot(2));
-  await api.setShownInQuota('agy', 'a', false);
+  await client.setShown('agy', 'a', false);
   expect((await accountStore.ensure()).revision).toBe(2);
   reply({ revision: 3, delta: null });
   reply(snapshot(3));
-  await changeDisplayGroup({ op: 'create', family: 'pi', name: 'Group' });
+  await client.changeGroup({ op: 'create', family: 'pi', name: 'Group' });
   expect((await accountStore.ensure()).revision).toBe(3);
   reply({ list: [] });
   reply(snapshot(4));
-  expect(await api.setAccountResetProbe('a', true)).toEqual({ ok: true });
+  expect(await client.runAction('claude', 'a', 'reset-probe-enabled', { enabled: true })).toEqual({ ok: true });
   expect((await accountStore.ensure()).revision).toBe(4);
   reply({ revision: 5, delta: frame(5) });
-  await purgeAccount(key);
-  expect(bodies().at(-1)).toEqual({ ...key, confirm: 'purge' });
-  expect(urls()).toEqual([snapshotUrl, '/api/account-disabled?accountDelta=1', '/api/accounts/refresh',
-    '/api/quota-panel-account?accountDelta=1', snapshotUrl, '/api/accounts/display-group', snapshotUrl,
-    '/api/accounts/reset-probe?accountDelta=1', snapshotUrl, '/api/accounts/purge']);
+  await client.purge(key.family, key.id);
+  expect(bodies().at(-1)).toEqual({ confirm: 'purge' });
+  expect(urls()).toEqual([snapshotUrl, '/api/manage/accounts/pi/a/disabled', '/api/accounts/refresh',
+    '/api/manage/accounts/agy/a/shown', snapshotUrl, '/api/manage/groups', snapshotUrl,
+    '/api/manage/accounts/claude/a/actions/reset-probe-enabled', snapshotUrl, '/api/manage/accounts/claude/a/purge']);
 });
 
-it('仅显式续接时按族取登录进度，结果不进入快照', async () => {
+it('仅显式续接时按流程 ID 取各族登录进度，结果不进入快照', async () => {
   reply(snapshot(1));
   await render('first');
   const before = accountStore.getSnapshot();
   const families: AccountFamily[] = ['claude', 'agy', 'codex', 'pi', 'dsh', 'codebuddy'];
   for (const family of families) {
-    const result = family === 'pi' ? { loginId: 'mock', status: 'waiting', url: null, error: null } : null;
+    const flowId = `flow-${family}`;
+    const result = family === 'pi' ? { flowId, family, kind: family, status: 'waiting', waiting: { input: 'none' } } : null;
     reply(result);
-    expect(await api.currentAccountLogin(family)).toEqual(result);
+    expect(await client.getLogin(flowId)).toEqual(result);
     expect(fetcher.mock.calls.at(-1)?.[1]?.method).toBe('GET');
   }
   expect(accountStore.getSnapshot()).toBe(before);
-  expect(urls()).toEqual([snapshotUrl, ...families.map(f => `/api/accounts/current-login?family=${f}`)]);
+  expect(urls()).toEqual([snapshotUrl, ...families.map(f => `/api/manage/logins/flow-${f}`)]);
 });
 
 it('普通移除拒绝 force，保留冲突计数但不回显响应和网络原错', async () => {
-  await expect(api.removeAccount('a', true)).rejects.toThrow('不支持强制移除');
+  // @ts-expect-error 管理协议不支持强制移除
+  await expect(client.removeAccount('claude', 'a', true)).rejects.toThrow('不支持强制移除');
   expect(fetcher).not.toHaveBeenCalled();
-  fetcher.mockResolvedValueOnce(Response.json({ error: 'mock-private', running: 2, loginId: 'mock' }, { status: 409 }));
-  const error = await api.removeAccount('a').catch(e => e);
+  fetcher.mockResolvedValueOnce(Response.json({ error: 'mock-private', running: 2, code: 'mock-private', flowId: 'mock' }, { status: 409 }));
+  const error = await client.removeAccount('claude', 'a').catch(e => e);
   expect(error.status).toBe(409);
   expect(error.data).toEqual({ running: 2 });
+  expect(error.code).toBeUndefined();
   expect(error.message).not.toContain('mock-private');
   fetcher.mockRejectedValueOnce(new Error('mock-private'));
-  await expect(api.currentAccountLogin('pi')).rejects.toThrow('账号请求失败');
-  expect(bodies()[0]).toEqual({ id: 'a' });
+  await expect(client.getLogin('pi')).rejects.toThrow('账号管理请求失败');
+  expect(bodies()[0]).toEqual({});
+  expect(urls()[0]).toBe('/api/manage/accounts/claude/a/remove');
 });
 
 it('编辑保存和拉模型省略原地址，新建缺少地址在发请求前拒绝；显式空串仍保留', async () => {
   const edit = { id: 'a', authType: 'apiKey' } as const;
+  const login = { kind: 'api', route: { place: 'host' }, extra: { authType: 'apiKey' } } as const;
   const invalid = { id: undefined, authType: 'apiKey' } as const;
-  await expect(api.saveApiAccount(invalid)).rejects.toThrow('Base URL');
-  await expect(api.apiModelList(invalid)).rejects.toThrow('Base URL');
+  await expect(client.startLogin(login)).rejects.toThrow('Base URL');
+  await expect(client.previewApiModels(invalid)).rejects.toThrow('Base URL');
   expect(fetcher).not.toHaveBeenCalled();
   const result = { value: { ok: true, id: 'a' }, revision: 0, delta: null };
   reply(result);
-  expect(await api.saveApiAccount(edit)).toEqual(result.value);
+  expect(await client.startLogin({ ...login, accountId: edit.id })).toEqual(result.value);
   reply({ models: [] });
-  await api.apiModelList({ ...edit, baseUrl: undefined });
+  await client.previewApiModels({ ...edit, baseUrl: undefined });
   reply(result);
-  await api.saveApiAccount({ authType: 'apiKey', baseUrl: '' });
-  expect(bodies()).toEqual([edit, edit, { authType: 'apiKey', baseUrl: '' }]);
-  expect(urls()).toEqual(['/api/accounts/api?accountDelta=1', '/api/accounts/api/models', '/api/accounts/api?accountDelta=1']);
+  await client.startLogin({ ...login, baseUrl: '' });
+  expect(bodies()).toEqual([{ ...login, accountId: edit.id }, edit, { ...login, baseUrl: '' }]);
+  expect(urls()).toEqual(['/api/manage/logins', '/api/manage/api-models', '/api/manage/logins']);
 });

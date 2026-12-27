@@ -32,7 +32,7 @@ const codex = {
   family: 'codex', authMode: 'chatgpt', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
 } satisfies AccountRow;
 
-const state = { installed: true, duplicates: 0, login: null };
+const state = { installed: true, duplicates: 0 };
 const snapshot = (rows: AccountRow[]): AccountSnapshot => ({
   revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
   families: { claude: state, agy: state, codex: state, dsh: state, pi: state,

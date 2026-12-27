@@ -11,7 +11,6 @@ import type {
   UnifiedQuotaSnapshot,
   UnifiedQuotaWindow,
   UsageInfo,
-  UsageLimit,
 } from '@cosyee/shared';
 import {
   clampQuotaPercent,
@@ -366,21 +365,4 @@ export function buddyQuota(entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota
     }
   }
   return result;
-}
-
-/** 将统一快照转为 UsageInfo（供 /api/accounts/quota 使用）；到点的窗口由调用方用 dropExpiredWindows 去掉 */
-export function unifiedToUsageInfo(snapshot: UnifiedQuotaSnapshot, at: number): UsageInfo | null {
-  const limits: UsageLimit[] = [];
-  for (const w of snapshot.windows) {
-    if (w.usedPercent === null) continue;
-    const base = { percent: w.usedPercent, severity: w.severity, resetsAt: w.resetsAt, ...(w.rejected && { rejected: true }) };
-    if (w.kind === 'session') {
-      limits.push({ kind: 'session', ...base });
-    } else if (w.kind === 'weekly') {
-      limits.push({ kind: 'weekly', ...base, ...(w.shares !== undefined ? { shares: w.shares } : {}) });
-    } else {
-      limits.push({ kind: 'scoped', model: w.label, ...base, ...(w.allowance !== undefined ? { allowance: w.allowance } : {}) });
-    }
-  }
-  return limits.length ? { limits, at } : null;
 }

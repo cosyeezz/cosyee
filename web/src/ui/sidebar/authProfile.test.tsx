@@ -2,17 +2,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountLogin, CodexAccountEntry } from '@cosyee/shared';
+import { createMockManageClient } from '../../dev/manage/mock';
 import { BROWSER_OPEN_EVENT, type BrowserOpenDetail } from '../browser/links';
-import { AccountMenu } from './AccountMenu';
-import { accountStore } from '../../core/accounts';
-import { fixtureDelta, menuFetch } from './accountMenuFixture';
+import { socket } from '../../core/api';
+import { ManageHost } from './ManageHost.testUtils';
+import type { AccountRow } from '@cosyee/shared';
+import { rowAct } from './managerTestUtils';
+import { openManage } from '../manage/open';
 import {
   ACCOUNT_AUTH_CHANNEL,
   ACCOUNT_AUTH_EVENT,
   AUTH_PROFILES_STORAGE_KEY,
   DEFAULT_ACCOUNT_AUTH_KIND,
   authProfileFamily,
+  markProfileOpened,
+  finishProfileBinding,
+  clearPendingProfiles,
   clearAccountAuthProfile,
   getAccountAuthProfile,
   listenAccountAuthChannel,
@@ -23,7 +28,8 @@ import {
   type AccountAuthDetail,
   type AccountAuthKind,
 } from './authProfile';
-import { managerRowOf, managerSection, rowAct } from './managerTestUtils';
+let client: ReturnType<typeof createMockManageClient>;
+vi.mock('../../core/manageClient', () => ({ createManageClient: () => client }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -89,47 +95,6 @@ const PROFILES = [
   { id: 'personal', name: '个人号', running: false, display: 'closed', owner: 'ai', url: null, title: null, viewers: 0 },
 ];
 
-const codexEntry = (over: Partial<CodexAccountEntry> = {}): CodexAccountEntry => ({
-  id: 'cx-1',
-  label: '工作 Codex',
-  plan: 'plus',
-  planType: 'plus',
-  authMode: 'chatgpt',
-  email: 'work@openai.com',
-  loggedIn: true,
-  active: false,
-  isDefault: false,
-  running: 0,
-  quota: null,
-  ...over,
-});
-
-function stubApi(routes: Record<string, unknown | (() => unknown)>) {
-  const entries = Object.fromEntries(Object.keys(routes).map(key => [key, () => {
-    const entry = routes[key];
-    return { body: typeof entry === 'function' ? entry() : entry };
-  }]));
-  const fn = vi.fn(menuFetch(() => entries, []));
-  vi.stubGlobal('fetch', fn);
-  return {
-    push: () => act(() => accountStore.apply(fixtureDelta(entries))),
-    urls: () => fn.mock.calls.map(([url]) => url),
-  };
-}
-
-function baseRoutes(extra: Record<string, unknown | (() => unknown)> = {}) {
-  return {
-    'GET /api/browser': { profiles: PROFILES },
-    'GET /api/accounts': { active: null, list: [], login: null },
-    'GET /api/agy-accounts': { installed: true, active: null, list: [], login: null },
-    'GET /api/codex-accounts': { installed: true, active: null, list: [], login: null },
-    'GET /api/codebuddy-accounts': { installed: true, active: null, list: [], login: null, localImport: { available: false, added: false } },
-    'GET /api/dsh-accounts': { installed: true, active: null, list: [], login: null },
-    'GET /api/pi-accounts': { installed: true, active: null, list: [], login: null },
-    ...extra,
-  };
-}
-
 function findButton(label: string): HTMLButtonElement | undefined {
   const btns = Array.from(document.querySelectorAll<HTMLButtonElement>('button'));
   return btns.find((b) => b.textContent?.trim() === label)
@@ -144,6 +109,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root?.unmount());
+  clearPendingProfiles();
   host?.remove();
   root = host = null;
   document.body.innerHTML = '';
@@ -252,250 +218,159 @@ describe('authProfile 单元逻辑', () => {
   });
 });
 
-describe('AccountMenu 授权身份上下文接线', () => {
-  it('从保险箱发起授权 -> 切目标沿用 profile -> 一键授权成功后记住绑定 -> 重登预选', async () => {
-    vi.useFakeTimers();
-    let pollCount = 0;
-    const codexList: CodexAccountEntry[] = [];
-    const waiting: AccountLogin = {
-      loginId: 'l-codex-1',
-      status: 'waiting',
-      method: 'chatgpt',
-      url: 'https://auth.openai.com/authorize?state=1',
-      accountId: null,
-      error: null,
-    };
-    const done: AccountLogin = {
-      ...waiting,
-      status: 'done',
-      accountId: 'cx-new',
-    };
+describe('统一管理授权身份上下文接线', () => {
+  const opened: BrowserOpenDetail[] = [];
+  function receive(event: Event) {
+    event.preventDefault();
+    opened.push((event as CustomEvent<BrowserOpenDetail>).detail);
+  }
+  beforeEach(() => {
+    client = createMockManageClient('default');
+    vi.spyOn(socket, 'on');
+    vi.spyOn(socket, 'onReconnect');
+    opened.length = 0;
+    window.addEventListener(BROWSER_OPEN_EVENT, receive);
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => Response.json(path === '/api/browser' ? { profiles: PROFILES } : {})));
+    mount(<ManageHost />);
+  });
+  afterEach(() => window.removeEventListener(BROWSER_OPEN_EVENT, receive));
+  const begin = async (kind: AccountAuthKind) => {
+    act(() => startAccountAuth('work', kind));
+    await flush();
+  };
+  const press = async (label: string) => {
+    const button = findButton(label);
+    expect(button, label).toBeDefined();
+    await act(async () => button!.click());
+    await flush();
+  };
+  const title = () => document.querySelector('.ui-dialog__title')?.textContent;
+  const finish = async () => {
+    const flow = client.getSnapshot().flows.at(-1)!;
+    await act(async () => { client.simulateAuthorize(flow.flowId); });
+    await flush();
+    return client.getSnapshot().flows.at(-1)!.accountId!;
+  };
 
-    let current = waiting;
-    const mock = stubApi(baseRoutes({
-      'GET /api/codex-accounts': () => ({ installed: true, active: codexList[0]?.id ?? null, list: codexList, login: null }),
-      'POST /api/codex-accounts/login': () => current,
-      'GET /api/codex-accounts/login/l-codex-relogin': () => current,
-      'POST /api/codex-accounts/login/l-codex-relogin/cancel': { ok: true },
-      'GET /api/codex-accounts/login/l-codex-1': () => {
-        pollCount++;
-        if (pollCount >= 1) {
-          if (!codexList.some((a) => a.id === 'cx-new')) codexList.push(codexEntry({ id: 'cx-new' }));
-          return done;
-        }
-        return waiting;
-      },
-      'POST /api/codex-accounts/login/l-codex-1/cancel': { ok: true },
-    }));
+  it('从保险箱发起授权 → 切目标沿用身份 → 成功记住绑定 → 重登预选', async () => {
+    const start = vi.spyOn(client, 'startLogin');
+    await begin('login');
+    expect(title()).toBe('添加 Claude 订阅 账号');
+    Element.prototype.scrollIntoView = vi.fn();
+    Element.prototype.hasPointerCapture = vi.fn(() => false);
+    const type = document.querySelector<HTMLElement>('.cz-mg-login [role="combobox"][aria-label="账号类型"]')!;
+    act(() => { type.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
+    await flush();
+    const option = document.querySelector<HTMLElement>('[role="option"][data-value="codex"]')!;
+    act(() => { option.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    await flush();
+    expect(title()).toBe('添加 Codex 账号');
+    await press('开始登录');
+    await press('一键授权');
+    expect(opened).toEqual([{ url: client.getSnapshot().flows[0].waiting?.url, profile: 'work' }]);
+    const id = await finish();
+    expect(getAccountAuthProfile('codex', id)).toBe('work');
+    await press('完成');
+    await act(async () => { openManage({ initialKind: 'codex' }); });
+    await flush();
+    await rowAct(document.querySelector(`[data-row="${id}"]`)!, '重新登录');
+    await press('开始登录');
+    await press('一键授权');
+    expect(opened.slice(1)).toEqual([{ url: client.getSnapshot().flows.at(-1)?.waiting?.url, profile: 'work' }]);
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(start.mock.calls[1][0]).toMatchObject({ kind: 'codex', accountId: id });
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(['/api/browser', '/api/browser']);
+  });
 
-    const openedLinks: BrowserOpenDetail[] = [];
-    const onBrowserOpen = (e: Event) => {
-      e.preventDefault();
-      openedLinks.push((e as CustomEvent<BrowserOpenDetail>).detail);
-    };
-    window.addEventListener(BROWSER_OPEN_EVENT, onBrowserOpen);
+  it.each(['广播', '重连'])('关窗后通过%s补齐成功绑定', async source => {
+    await begin('codex');
+    await press('开始登录');
+    await press('一键授权');
+    const flow = client.getSnapshot().flows.at(-1)!;
+    await act(async () => { root!.render(<ManageHost hidden />); });
+    expect(document.querySelector('.cz-am')).toBeNull();
+    const done = client.simulateAuthorize(flow.flowId)!;
+    expect(getAccountAuthProfile('codex', done.accountId!)).toBeNull();
+    if (source === '广播') {
+      vi.mocked(socket.on).mock.calls[0][0]({ t: 'accounts.login', event: { ...done, hasWaitingPrompt: false, hasDuplicate: false } });
+    } else {
+      const read = vi.spyOn(client, 'getLogin');
+      vi.mocked(socket.onReconnect).mock.calls[0][0]();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith(flow.flowId));
+    }
+    expect(getAccountAuthProfile('codex', done.accountId!)).toBe('work');
+  });
 
-    try {
-      mount(<AccountMenu account={{ name: 'Alice', plan: 'Pro' }} />);
-      await flush();
+  it.each([true, false])('移除成功才清除账号绑定：成功=%s', async success => {
+    const id = 'acc-claude-relogin';
+    saveAccountAuthProfile('claude', id, 'work');
+    // 没有账号行时状态不明，界面不允许移除
+    const meta = client.getAccountDisplayMeta!;
+    client.getAccountDisplayMeta = (kind, target) => target === id
+      ? { ...meta(kind, target), row: { family: 'claude', id, isDefault: false, login: { status: 'loggedOut' }, running: 0 } as AccountRow }
+      : meta(kind, target);
+    const remove = vi.spyOn(client, 'removeAccount');
+    if (!success) remove.mockRejectedValueOnce(new Error('移除失败'));
+    await act(async () => { openManage({ initialKind: 'claude' }); });
+    await flush();
+    await rowAct(document.querySelector(`[data-row="${id}"]`)!, '移除');
+    await press('移除账号');
+    expect(remove).toHaveBeenCalledWith('claude', id);
+    expect(getAccountAuthProfile('claude', id)).toBe(success ? null : 'work');
+  });
 
-      // 1. 保险箱条目发起授权（指定 work profile 和 login 目标）
-      act(() => startAccountAuth('work', 'login'));
-      await flush();
-      expect(document.querySelector('.ui-dialog__title')?.textContent).toBe('添加账号');
+  it.each(['失败', '虚拟机成功'])('%s 不绑定本机，迟到的成功不能复活', flowId => {
+    const done = { flowId, family: 'codex', accountId: flowId, status: 'done', route: { place: 'host' } } as const;
+    markProfileOpened(flowId, 'work');
+    finishProfileBinding(flowId === '失败' ? { ...done, status: 'failed' } : { ...done, route: { place: 'vm', via: 'direct' } });
+    finishProfileBinding(done);
+    expect(getAccountAuthProfile('codex', flowId)).toBeNull();
+  });
 
-      // 2. 切到 Codex 目标，profile 应沿用 work
-      const codexTab = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
-        .find((b) => b.textContent?.includes('Codex'))!;
-      click(codexTab);
-      await flush();
-      expect(document.querySelector('.ui-dialog__title')?.textContent).toBe('添加 Codex 账号');
-
-      // 3. 点击「打开浏览器登录」进入 waiting 态，显示 LoginLinkActions
-      click(findButton('打开浏览器登录')!);
-      await flush();
-
-      // 4. 点击「一键授权」应带着 profile: 'work' 打开内置浏览器
-      click(findButton('一键授权')!);
-      await flush();
-      expect(openedLinks).toEqual([{ url: waiting.url, profile: 'work' }]);
-
-      // 5. 轮询完成登录 -> 记住绑定 codex:cx-new -> work
-      await act(async () => { vi.advanceTimersByTime(1100); });
-      await flush();
-      expect(getAccountAuthProfile('codex', 'cx-new')).toBe('work');
-      mock.push();
-
-      // 关闭完成对话框（Dialog.leave 退场动画依赖定时器）
-      click(findButton('完成')!);
-      await act(async () => { vi.advanceTimersByTime(500); });
-      await flush();
-
-      // 6. 账号登录失效后，打开管理账号 -> 对 cx-new 点「重新登录」-> 预选 work
-      codexList[0] = { ...codexList[0]!, loggedIn: false };
-      mock.push();
-      click(host!.querySelector('button[aria-label="账户菜单"]')!);
-      await flush();
-      click(findButton('管理账号')!);
-      await flush();
-      const row = managerRowOf('Codex', '工作 Codex')!;
-      const reloginBtn = Array.from(row.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent?.includes('重新登录'));
-      if (reloginBtn) {
-        click(reloginBtn);
-        await flush();
-      } else {
-        await rowAct(row, '重新登录');
-        await flush();
-      }
-
-      // 开始重新登录，点击一键授权验证预选的身份仍是 work
-      pollCount = 0;
-      const reloginWaiting: AccountLogin = {
-        loginId: 'l-codex-relogin',
-        status: 'waiting',
-        method: 'chatgpt',
-        url: 'https://auth.openai.com/authorize?state=2',
-        accountId: 'cx-new',
-        error: null,
-      };
-      current = reloginWaiting;
-
-      click(findButton('打开浏览器登录')!);
-      await flush();
-      openedLinks.length = 0;
-      click(findButton('一键授权')!);
-      await flush();
-      expect(openedLinks).toEqual([{ url: reloginWaiting.url, profile: 'work' }]);
-      expect(mock.urls().filter(url => url === '/api/accounts/snapshot')).toHaveLength(1);
-      expect(mock.urls().filter(url => url === '/api/codex-accounts/login?accountDelta=1')).toHaveLength(2);
-      expect(mock.urls()).not.toContain('/api/codex-accounts');
-    } finally {
-      window.removeEventListener(BROWSER_OPEN_EVENT, onBrowserOpen);
+  it('第 65 条暂存只淘汰最早的一条', () => {
+    for (let i = 0; i <= 64; i++) markProfileOpened(String(i), 'work');
+    for (const flowId of ['0', '1', '64']) {
+      finishProfileBinding({ flowId, family: 'codex', accountId: flowId, status: 'done', route: { place: 'host' } });
+      expect(getAccountAuthProfile('codex', flowId)).toBe(flowId === '0' ? null : 'work');
     }
   });
 
   it('取消授权不记忆新绑定，也不覆盖原有绑定', async () => {
-    // 预设旧绑定 claude:acc-1 -> work
     saveAccountAuthProfile('claude', 'acc-1', 'work');
-
-    const waiting: AccountLogin = {
-      loginId: 'l-claude-1',
-      status: 'waiting',
-      url: 'https://claude.ai/oauth/authorize?state=1',
-      accountId: null,
-      error: null,
-    };
-
-    stubApi(baseRoutes({
-      'POST /api/accounts/login': waiting,
-      'GET /api/accounts/login/l-claude-1': waiting,
-      'POST /api/accounts/login/l-claude-1/cancel': { ok: true },
-    }));
-
-    const onBrowserOpen = (e: Event) => e.preventDefault();
-    window.addEventListener(BROWSER_OPEN_EVENT, onBrowserOpen);
-
-    try {
-      mount(<AccountMenu account={{ name: 'Alice', plan: 'Pro' }} />);
-      await flush();
-
-      // 新账号授权：点了「一键授权」但取消登录 -> 不应写入任何新绑定
-      act(() => startAccountAuth('personal', 'login'));
-      await flush();
-      const startBtn = findButton('打开浏览器登录');
-      expect(startBtn).toBeDefined();
-      click(startBtn!);
-      await flush();
-      const authBtn = findButton('一键授权');
-      expect(authBtn, `dialog: ${document.querySelector('.ui-dialog')?.textContent}`).toBeDefined();
-      click(authBtn!);
-      await flush();
-
-      // 点击「取消登录」并在确认框中放弃登录
-      click(findButton('取消登录')!);
-      await flush();
-      const abandon = findButton('放弃登录') ?? findButton('确认放弃');
-      if (abandon) {
-        click(abandon);
-        await flush();
-      }
-
-      // 存储中只有原本的 claude:acc-1 -> work，没有多出任何新记录
-      const raw = JSON.parse(localStorage.getItem(AUTH_PROFILES_STORAGE_KEY) || '{}') as Record<string, string>;
-      expect(raw).toEqual({ 'claude:acc-1': 'work' });
-    } finally {
-      window.removeEventListener(BROWSER_OPEN_EVENT, onBrowserOpen);
-    }
+    await begin('codex');
+    await press('开始登录');
+    await press('一键授权');
+    const flow = client.getSnapshot().flows.at(-1)!;
+    await press('取消登录');
+    finishProfileBinding({ ...flow, status: 'done', accountId: 'late' });
+    expect(JSON.parse(localStorage.getItem(AUTH_PROFILES_STORAGE_KEY)!)).toEqual({ 'claude:acc-1': 'work' });
   });
 
   it('未通过内置浏览器打开（仅系统浏览器/API Key 完成）时不写入绑定', async () => {
-    vi.useFakeTimers();
-    const waiting: AccountLogin = {
-      loginId: 'l-claude-ext',
-      status: 'waiting',
-      url: 'https://claude.ai/oauth/authorize?state=ext',
-      accountId: null,
-      error: null,
-    };
-    const done: AccountLogin = {
-      ...waiting,
-      status: 'done',
-      accountId: 'acc-ext',
-    };
-
-    stubApi(baseRoutes({
-      'POST /api/accounts/login': waiting,
-      'GET /api/accounts/login/l-claude-ext': done,
-    }));
-
-    mount(<AccountMenu account={{ name: 'Alice', plan: 'Pro' }} />);
-    await flush();
-
-    act(() => startAccountAuth('work', 'login'));
-    await flush();
-    click(findButton('打开浏览器登录')!);
-    await flush();
-
-    // 不点「一键授权」，直接等轮询完成
-    await act(async () => { vi.advanceTimersByTime(1100); });
-    await flush();
-    expect(getAccountAuthProfile('claude', 'acc-ext')).toBeNull();
+    await begin('login');
+    await press('开始登录');
+    expect(getAccountAuthProfile('claude', await finish())).toBeNull();
   });
 
   it('startAccountAuth 支持路由到全部 7 个官方授权入口', async () => {
-    const mock = stubApi(baseRoutes({
-      'GET /api/kiro?loginOnly=1': { enabled: true, installed: true, job: null, imports: { kiroIde: false, kiroCli: false }, login: null },
-    }));
-    mount(<AccountMenu account={{ name: 'Alice', plan: 'Pro' }} />);
-    await flush();
-
-    const cases: [AccountAuthKind, string][] = [
-      ['login', '添加账号'],
-      ['agy', '添加 Antigravity 账号'],
-      ['codex', '添加 Codex 账号'],
-      ['codebuddy', '添加 CodeBuddy 账号'],
-      ['kiro', '添加 Kiro 账号'],
-      ['pi', '添加 Pi 账号'],
-      ['dsh', '添加 DeepSeek 账号'],
-    ];
-    for (const [kind, expectedTitle] of cases) {
-      const before = mock.urls().length;
-      act(() => startAccountAuth('work', kind));
-      await flush();
-      expect(document.querySelector('.ui-dialog__title')?.textContent).toBe(expectedTitle);
-      if (kind === 'kiro') {
-        expect(document.querySelector('[aria-label="Kiro 登录方式"]')).not.toBeNull();
-        expect(mock.urls().slice(before)).toEqual(['/api/kiro?loginOnly=1']);
-      } else {
-        expect(mock.urls().slice(before).filter(url => /^\/api\/(kiro|components)/.test(url))).toEqual([]);
-      }
+    const cases = [['login', 'Claude 订阅'], ['agy', 'Antigravity'], ['codex', 'Codex'], ['codebuddy', 'CodeBuddy'], ['kiro', 'Kiro'], ['pi', 'Pi'], ['dsh', 'DeepSeek']] as const;
+    const local = vi.spyOn(client, 'localImports');
+    for (const [kind, label] of cases) {
+      local.mockClear();
+      await begin(kind);
+      expect(title()).toBe(`添加 ${label} 账号`);
+      if (kind === 'kiro') expect(document.querySelector('[aria-label="登录方式"]')).not.toBeNull();
+      // 只有这两类能从本机导入，其他类型不发请求。
+      expect(local.mock.calls).toEqual(kind === 'kiro' || kind === 'codebuddy' ? [[kind]] : []);
+      expect(fetch).not.toHaveBeenCalled();
     }
   });
 
-  it('authRequest prop 驱动懒加载首帧挂载后直接打开指定 kind 和 profile 授权弹窗', async () => {
-    stubApi(baseRoutes());
-    mount(<AccountMenu account={{ name: 'Alice', plan: 'Pro' }} authRequest={{ profile: 'work', kind: 'codex', seq: 1 }} />);
-    await flush();
-    expect(document.querySelector('.ui-dialog__title')?.textContent).toBe('添加 Codex 账号');
+  it('主窗口接收保险箱请求后首帧打开指定 kind 和 profile', async () => {
+    await begin('codex');
+    expect(title()).toBe('添加 Codex 账号');
+    await press('开始登录');
+    await press('一键授权');
+    expect(opened[0].profile).toBe('work');
   });
 });

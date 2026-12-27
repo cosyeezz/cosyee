@@ -7,8 +7,6 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { AccountDatabase } from './accounts/database.js';
-import { isolatedAccountsRoot } from './accounts/isolated.js';
 import { BrowserFacade } from './browser/facade.js';
 import { ChromeProcess } from './browser/chrome.js';
 import { BrowserManager } from './browser/manager.js';
@@ -146,47 +144,6 @@ it('策略持久化失败后 GET 仍是旧值，可重试', async () => {
   expect(log).toHaveBeenCalledWith(expect.any(String), cause);
   expect(await get()).toEqual(old);
   expect(await put(next)).toEqual({ status: 200, body: { ...next, activeUses: 0 } });
-});
-
-const key = { family: 'claude', id: 'acc1' } as const;
-function accountFixture(isolated = false) {
-  const db = new AccountDatabase({ file: ':memory:' });
-  cleanup.push(() => db.close());
-  db.setNodeBindingCheck(() => 'node');
-  const dir = join(isolated ? isolatedAccountsRoot() : root, key.id);
-  db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: 'A', createdAt: 1 } }]);
-  // 新增隔离目录会自动选 vm，模拟历史行尚未回填。
-  if (isolated) db['db'].exec('UPDATE accounts SET place=NULL');
-  expect(db.placeOf(key)).toBeNull();
-  const handler = createHandler({ port: () => 12345, store: { accountDb: db } } as HttpDeps);
-  return { db, post: (place: unknown, overrides = {}) => request(handler, 'POST', '/api/account-place')({ ...key, place, ...overrides }) };
-}
-
-it.each(['host', 'vm'])('位置 %s 只允许与目录相符的首次选择，拒绝未知账号和错误类型', async place => {
-  const { db, post } = accountFixture(place === 'vm');
-  expect(await post(place, { id: 'missing' })).toEqual({ status: 404, body: { error: '账号不存在' } });
-  for (const bad of [{ id: 1 }, { family: 'unknown' }, { place: false }, { place: null }, { place: 'cloud' }, { place: place === 'host' ? 'vm' : 'host' }]) {
-    expect(await post(place, bad)).toMatchObject({ status: 400, body: { error: expect.any(String) } });
-    expect(db.placeOf(key)).toBeNull();
-  }
-  expect(await post(place)).toEqual({ status: 200, body: { ok: true } });
-  expect(db.placeOf(key)).toBe(place);
-  expect(await post(place)).toMatchObject({ status: 409 });
-});
-
-it('位置更新后 SQLite 抛错回滚，解除故障后能重新选择', async () => {
-  const { db, post } = accountFixture();
-  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-  db['db'].exec("CREATE TEMP TRIGGER reject_place AFTER UPDATE OF place ON accounts BEGIN SELECT RAISE(FAIL, 'write failed /private/test/accounts.db'); END");
-  expect(await post('host')).toEqual({ status: 500, body: { error: '保存账号运行位置失败' } });
-  expect(log).toHaveBeenCalledWith('[http] /api/account-place', expect.any(Error));
-  expect(db.placeOf(key)).toBeNull();
-  db['db'].exec('DROP TRIGGER reject_place');
-  const cause = Error('write failed /private/test/accounts.db');
-  vi.spyOn(db, 'setPlace').mockImplementationOnce(() => { throw cause; });
-  expect(await post('host')).toEqual({ status: 500, body: { error: '保存账号运行位置失败' } });
-  expect(log).toHaveBeenCalledWith('[http] /api/account-place', cause);
-  expect(await post('host')).toEqual({ status: 200, body: { ok: true } });
 });
 
 // 入口闭包没有独立导出。只执行生产请求回调和 getter，不执行外围服务初始化或监听。

@@ -1,3 +1,4 @@
+import { kindOfRecord } from '../record-kind.js';
 import {
   ACCOUNT_KIND_ENGINE,
   familyOfKind,
@@ -24,6 +25,7 @@ import {
 export interface KiroAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  isDirProtected: AccountAdapter['isDirProtected'];
   reloginProblem: AccountAdapter['reloginProblem'];
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
@@ -32,6 +34,7 @@ export interface KiroAdapterDeps {
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  updateModelMap: (id: string, payload: AccountActionPayloadMap['model-map']) => Promise<void>;
   serviceStatus: (accountId: string) => Promise<unknown> | unknown;
   serviceStart: (accountId: string) => Promise<unknown> | unknown;
   serviceStop: (accountId: string) => Promise<unknown> | unknown;
@@ -130,6 +133,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
         supportsTest: true,
         supportsModels: true,
         actions: [
+          { name: 'model-map', label: '模型映射配置' },
           { name: 'service-status', label: '查看代理服务状态' },
           { name: 'service-start', label: '启动代理服务' },
           { name: 'service-stop', label: '停止代理服务' },
@@ -144,10 +148,11 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
       throw fault('UNSUPPORTED', 'Kiro 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
-      return record.family === family && record.api?.kind === 'kiro';
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
+    isDirProtected: deps.isDirProtected,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
@@ -156,6 +161,7 @@ export function createKiroAdapter(deps: KiroAdapterDeps): AccountAdapter {
     fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
+      if (action === 'model-map') return deps.updateModelMap(accountId, _payload as AccountActionPayloadMap['model-map']);
       if (action === 'service-status') {
         return deps.serviceStatus(accountId);
       }

@@ -15,7 +15,7 @@ import type { AccountSnapshot } from '@cosyee/shared';
 import { buildBoard, snapshotDisplay } from './quotaBoardData';
 import { displayWindows, meterInfo } from './AccountQuota';
 import type { AccountEntry, AccountRow, UnifiedQuotaSnapshot, CodeBuddyCredits } from '@cosyee/shared';
-import { AccountQuota, CodeBuddyQuotaView, creditBriefWindow, creditWindows, KiroQuotaView, kiroWindows, remainTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
+import { AccountQuota, CodeBuddyQuotaView, creditBriefWindow, creditWindows, KiroQuotaView, kiroWindows, windowTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -204,15 +204,14 @@ describe('Kiro 月度窗口', () => {
 
 describe('剩余口径', () => {
   const w = (key: string, percent: number, resetsAt: number | null): QuotaWindow => ({ key, label: key, percent, severity: 'normal', resetsAt });
-  it('remainingOf / remainTone：剩余 = 100 - 已用，统一 75/90 阈值（剩余 ≤25 warn，≤10 danger）', () => {
+  it('remainingOf：剩余 = 100 - 已用', () => {
     expect(remainingOf(w('a', 6, null))).toBe(94);
     expect(remainingOf(w('a', 120, null))).toBe(0);
-    expect(remainTone(94)).toBe('ok');
-    expect(remainTone(26)).toBe('ok');
-    expect(remainTone(25)).toBe('warn');
-    expect(remainTone(11)).toBe('warn');
-    expect(remainTone(10)).toBe('danger');
-    expect(remainTone(0)).toBe('danger');
+  });
+  it('折叠时优先 42% rejected；allowed_warning 不按剩余重算', () => {
+    const rejected = { ...w('a', 42, null), rejected: true };
+    expect(windowTone(tightestWindow([w('b', 95, null), rejected])!)).toBe('danger');
+    expect(windowTone({ ...w('a', 42, null), severity: 'warning' })).toBe('warn');
   });
   it('kiroWindows 使用统一 75/90 阈值而非旧 80/100', () => {
     expect(kiroWindows({ subscription: 'Pro', used: 74, limit: 100, resetsAt: null })[0]?.severity).toBe('normal');

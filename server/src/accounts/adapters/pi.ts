@@ -8,6 +8,7 @@ import {
   type AccountTestResult,
   type CliModel,
 } from '@cosyee/shared';
+import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { piAccountsRoot } from '../../paths.js';
 import { isolatedAccountsRoot } from '../isolated.js';
@@ -22,6 +23,7 @@ import {
 export interface PiAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  isDirProtected: AccountAdapter['isDirProtected'];
   reloginProblem: AccountAdapter['reloginProblem'];
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
@@ -29,6 +31,7 @@ export interface PiAdapterDeps {
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  modelsView: (id: string, preview: boolean, signal?: AbortSignal) => Promise<unknown>;
   manageModels: (accountId: string, payload: AccountActionPayloadMap['manage-models']) => Promise<unknown> | unknown;
 }
 
@@ -91,6 +94,7 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
         supportsModels: true,
         actions: [
           { name: 'manage-models', label: '管理模型列表' },
+          { name: 'models-view', label: '查看模型列表' },
         ],
       };
     },
@@ -102,17 +106,19 @@ export function createPiAdapter(deps: PiAdapterDeps): AccountAdapter {
       throw fault('UNSUPPORTED', 'Pi 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
-      return record.family === family;
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
+    isDirProtected: deps.isDirProtected,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
     setLabel: deps.setLabel,
     test: deps.test,
     models: deps.models,
-    async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A]) {
+    async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A], signal?: AbortSignal) {
+      if (action === 'models-view') return deps.modelsView(accountId, !!(payload as AccountActionPayloadMap['models-view']).preview, signal);
       if (action === 'manage-models') {
         return deps.manageModels(accountId, payload as AccountActionPayloadMap['manage-models']);
       }

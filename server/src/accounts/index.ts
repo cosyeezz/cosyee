@@ -4,22 +4,25 @@
 // active 只决定无绑定的新会话用哪个账号，已有绑定不可静默换号。
 // 列表只下发显示名 / 套餐 / 是否已登录，绝不下发邮箱、uuid、令牌。
 // 账号有两种来源：claude.ai 登录（claude auth login），或 API 账号（API Key + 可选的自定义 Base URL，见 api-config.ts）。
-import { proxyPending, waitProxyReady, assertProxyReady } from '../proxy/runtime.js';
+import { assertProxyReady } from '../proxy/runtime.js';
 import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountLastTest, AccountList, AccountLogin, AccountModelMapInfo, AccountTestResult, ApiModelListing, ApiModelMap, ModelMapOptions, ResetProbeStatus, UsageInfo } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountLastTest, AccountList, AccountModelMapInfo, AccountTestResult, ApiModelListing, ApiModelMap, ModelMapOptions, ResetProbeStatus, UsageInfo } from '@cosyee/shared';
 import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
 import { claudeEnv, findClaude, resolveClaude } from '../claude/bin.js';
 import { spawnSpec, watchProxyChild } from '../cli/process.js';
 import { fetchCliModels, type FetchedModels } from '../cliModels.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
+import { AccountRefusal } from './refusal.js';
+import { SharedProbe } from './shared-probe.js';
+import { safeModelId } from './model-id.js';
 import { fetchUsage } from '../usage.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
-import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, type KiroVmMeta, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
+import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
 import { apiProjection } from './account-migration.js';
 import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from './account-observation.js';
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
@@ -95,9 +98,6 @@ function projectApi(cfg: ApiConfig): AccountApi {
   }
 }
 
-const LOGIN_TIMEOUT_MS = 10 * 60_000;
-/** 虚拟机里首次登录可能要先装好 Claude */
-const VM_START_TIMEOUT_MS = 15 * 60_000;
 const OUTPUT_MAX = 16 * 1024;
 /** 会话绑定账号的「文件层可用性」（目录在 + 已登录）缓存时长：会话列表每行都要解析一次账号，不能每次读凭据文件 */
 const USABLE_TTL_MS = 2_000;
@@ -106,17 +106,16 @@ const VM_KIRO_ONLY = '这个账号只能用于 Kiro';
 
 /** 在虚拟机里登录独立目录的账号，命令和登录页都走该账号的节点 */
 export interface VmLogin {
-  /** 账号是否已选节点 */
-  ready(accountId: string): boolean;
   start(accountId: string, signal: AbortSignal): Promise<DriverProcess>;
   /** 登录后的账号展示信息（oauthAccount），取不到为 null */
   profile(accountId: string): Promise<Record<string, unknown> | null>;
   /** 登记登录页。真实地址只经 page 读取，返回给界面的是 url */
-  page(login: { accountId: string; label: string; loginId: string; page(): string | null }): { url: string; end(): Promise<void> };
+  page(login: { accountId: string; label: string; flowId: string; page(): string | null }): { url: string; end(): Promise<void> };
 }
 
 export interface AccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 只读查询会话绑定的 Claude 账号（由 SessionStore 注入） */
   boundAccount?: (sessionId: string) => string | null;
   /** 只读查询已被会话占用的 Claude 账号 ID 集合（由 SessionStore 注入） */
@@ -139,7 +138,7 @@ export interface AccountsDeps {
   /** 测试替换：启动登录进程 */
   spawnLogin?: (env: NodeJS.ProcessEnv) => ChildProcess;
   /** 虚拟机里登录的 Kiro 账号的连通性测试 */
-  vmTestKiro?: (id: string, timeoutMs: number) => Promise<AccountTestResult>;
+  vmTestKiro?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<AccountTestResult>;
   /** Kiro 账号的服务与凭据状态（供 list() 下发 AccountKiroInfo） */
   kiroState?: (id: string, dir: string) => Pick<AccountKiroInfo, 'proxy' | 'error' | 'credential' | 'credentialReason' | 'kirocli' | 'kirocliReason'>;
   /** 单账号本地观测。已确认缺失或来源不匹配时传 undefined，临时读错不通知。 */
@@ -156,18 +155,18 @@ export interface AccountsDeps {
   /** 测试替换：解析 claude 可执行文件路径（未安装返回 null） */
   resolveClaude?: () => string | null;
   /** 连通性测试入口（统一走新引擎一次性会话） */
-  runTest?: (opts: { id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
+  runTest?: (opts: { signal?: AbortSignal; id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
   /** 测试替换：读取订阅额度 */
-  fetchUsage?: (dir?: string | null) => Promise<UsageInfo | null>;
+  fetchUsage?: (dir?: string | null, signal?: AbortSignal) => Promise<UsageInfo | null>;
   /** 测试替换：读取 CLI 模型列表 */
-  fetchCliModels?: (dir?: string | null) => Promise<FetchedModels | null>;
+  fetchCliModels?: (dir?: string | null, signal?: AbortSignal) => Promise<FetchedModels | null>;
   /** 测试替换：时间源 */
   now?: () => number;
   /** 测试替换：连通性测试超时 */
   testTimeoutMs?: number;
   vmLogin?: VmLogin;
   /** 虚拟机独立账号的连通性测试入口（在虚拟机内执行一次最小对话，绝不回落本机） */
-  vmTestAccount?: (opts: { id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
+  vmTestAccount?: (opts: { signal?: AbortSignal; id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
   /** 测试替换：重置探测调度定时器 */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -206,8 +205,9 @@ interface ClaudeAttempt {
 }
 
 interface LoginJob {
-  attempt?: ClaudeAttempt;
-  state: AccountLogin;
+  attempt: ClaudeAttempt;
+  error: string | null;
+  waiting: boolean;
   proc: ChildProcess | null;
   dir: string;
   /** 给已有账号重新登录时是它的 id；添加新账号时为 null */
@@ -215,7 +215,6 @@ interface LoginJob {
   generation?: number;
   label: string;
   output: string;
-  timer: NodeJS.Timeout | null;
   backup: LoginBackup | null;
   lease?: AccountUseLease;
   owner: string;
@@ -442,20 +441,20 @@ export function localInfo(dir: string | null): LocalInfo {
 }
 
 /** 按文件 stat（mtimeNs/ctimeNs/size/ino）复用的本地登录信息，供高频只读可见性检查使用；文件变化立即失效 */
-function cachedLocalInfo(dir: string | null): LocalInfo {
+function cachedLocalInfo(dir: string | null, cache = localInfoCache): LocalInfo {
   const baseDir = dir ?? baseClaudeHome();
   const apiFile = path.join(baseDir, API_FILE);
   const cjFile = claudeJsonPath(dir);
   const credsFile = path.join(baseDir, '.credentials.json');
   const key = `${baseDir}\0${cjFile}`;
   const stamp = `${fileStatStamp(apiFile)}|${fileStatStamp(cjFile)}|${fileStatStamp(credsFile)}`;
-  const cached = localInfoCache.get(key);
+  const cached = cache.get(key);
   if (cached && cached.stamp === stamp) return { ...cached.value };
   const value = localInfo(dir);
   // 文件被短暂占用时读取会失败并得到“未登录”或缺身份的结果，文件却不会再变化，因此只缓存完整结果
   if (!stamp.includes('ERR:') && value.loggedIn && (value.uuid || value.emailHash)) {
-    if (localInfoCache.size >= LOCAL_INFO_CACHE_MAX) localInfoCache.clear();
-    localInfoCache.set(key, { stamp, value });
+    if (cache.size >= LOCAL_INFO_CACHE_MAX) cache.clear();
+    cache.set(key, { stamp, value });
   }
   return { ...value };
 }
@@ -544,13 +543,13 @@ export class Accounts {
   /** 最近一次子代理（claude）复制 / 同步登录态失败的原因；正常时为 null */
   private subagentClaudeError: string | null = null;
   private disposed = false;
-  private readonly testing = new Map<string, Promise<AccountTestResult & { usage?: UsageInfo | null }>>();
+  private readonly testing = new Map<string, SharedProbe<AccountTestResult & { usage?: UsageInfo | null }>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly usageCache = new Map<string, UsageInfo>();
   private readonly now: () => number;
   private readonly resolveClaudeFn: () => string | null;
-  private readonly fetchUsageFn: (dir?: string | null) => Promise<UsageInfo | null>;
-  private readonly fetchCliModelsFn: (dir?: string | null) => Promise<FetchedModels | null>;
+  private readonly fetchUsageFn: NonNullable<AccountsDeps['fetchUsage']>;
+  private readonly fetchCliModelsFn: NonNullable<AccountsDeps['fetchCliModels']>;
   private readonly testTimeoutMs: number;
   private readonly resetProbe: ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>;
 
@@ -558,7 +557,7 @@ export class Accounts {
     this.now = deps.now ?? Date.now;
     this.resolveClaudeFn = deps.resolveClaude ?? (() => findClaude());
     this.fetchUsageFn = deps.fetchUsage ?? fetchUsage;
-    this.fetchCliModelsFn = deps.fetchCliModels ?? fetchCliModels;
+    this.fetchCliModelsFn = deps.fetchCliModels ?? ((dir, signal) => fetchCliModels(dir, undefined, signal));
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
     this.resetProbe = new ResetProbeScheduler<AccountTestResult & { usage?: UsageInfo | null }>({
       testAccount: (id) => this.runTestAccount(id, false),
@@ -1049,12 +1048,14 @@ export class Accounts {
       }
     }
     if (changes.length) this.db.write(changes);
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.dir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.dir));
     cleanupStagingDirs({
       roots: [accountsRoot(), isolatedAccountsRoot('claude'), isolatedAccountsRoot('kirocli')],
       family: 'claude',
       db: this.db,
       activeDirs: activeLoginDirs,
+      isProtected: id => this.isDirProtected(id),
     });
     setActiveConfigDir(this.activeDir());
     // 启动时所有账号都还没有进程：逐个补链接并同步 MCP（不只当前账号，并行运行的账号早就可能与主文件漂移）
@@ -1344,17 +1345,6 @@ export class Accounts {
     return { kept: kept.map((r) => r.entry), hiddenIds, byKind, groups };
   }
 
-  /** 已有的 Kiro 账号里有没有这个登录邮箱（except 是自己，重新登录时排除） */
-  kiroEmailTaken(email: string, except?: string): boolean {
-    const want = email.trim().toLowerCase();
-    if (!want) return false;
-    return this.db.byClaudeKind('kiro').some(({ id }) => {
-      if (id === except) return false;
-      const k = readApiConfig(this.record(id)?.dir)?.kiro;
-      return !!k && isVmKiro(k) === (!!except && this.isVmKiroAccount(except)) && kiroEmail(k)?.trim().toLowerCase() === want;
-    });
-  }
-
   private formatList({ kept, hiddenIds, byKind, groups }: ReturnType<Accounts['partition']>): AccountList {
     for (const e of kept) if (this.deps.store.isAccountDisabled('claude', e.id)) e.disabled = true;
     for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('claude', e.id);
@@ -1392,7 +1382,6 @@ export class Accounts {
     }
     return {
       list: kept,
-      login: this.login ? { ...this.login.state } : null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length, duplicateKinds: byKind } : {}),
       ...(Object.keys(groups).length ? { apiGroups: groups } : {}),
       subagent: {
@@ -1412,7 +1401,6 @@ export class Accounts {
     const read = () => value ??= this.list();
     return {
       get list() { return read().list; },
-      get login() { return read().login; },
       get duplicates() { return read().duplicates; },
       get duplicateKinds() { return read().duplicateKinds; },
       get apiGroups() { return read().apiGroups; },
@@ -1510,19 +1498,20 @@ export class Accounts {
   }
 
   /** 组映射编辑用：当前组映射、成员数、可选模型（成员各自来源 / 服务商的模型列表合并，拉不到的忽略） */
-  async apiGroupModelMap(tagRaw: unknown): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }> {
+  async apiGroupModelMap(tagRaw: unknown, signal?: AbortSignal): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }> {
     const tag = normalizeApiTag(tagRaw);
     if (!tag) throw new HttpError(400, '类型不合法');
     const members = this.apiGroupMembers(tag);
     const options = new Set<string>();
     await mapLimited(members, 4, async (m) => {
-      if (this.noHost(m.dir)) return;
+      if (signal?.aborted || this.noHost(m.dir)) return;
       try {
         const src = this.modelMapSourceOf(m.cfg);
-        const list = src ? await src.list(m.id) : (await this.modelList({ id: m.id })).models;
+        const list = src ? await src.list(m.id, signal) : (await this.modelList({ id: m.id }, signal)).models;
         for (const x of list) options.add(x);
       } catch { /* 拉不到就少一些候选 */ }
     });
+    signal?.throwIfAborted();
     return { tag, models: this.db.groupModels(tag) ?? null, members: members.length, options: [...options] };
   }
 
@@ -1575,26 +1564,6 @@ export class Accounts {
     }
     this.sync(dir);
     return { id, dir };
-  }
-
-  /** 虚拟机 Kiro 账号只登记独立目录，不启动进程、不发请求；选好网络后再登录 */
-  createPendingKiro(method: KiroVmMeta['method'], label?: unknown): string {
-    if (this.disposed) throw new HttpError(409, '服务已关闭');
-
-    const root = isolatedAccountsRoot('kirocli');
-    const id = this.newAccountId(root);
-    const dir = path.join(root, id);
-    try {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeApiConfig(dir, { baseUrl: '', apiKey: '', authType: 'apiKey', kiro: { method, cli: true } });
-      this.commitNewKiro(id, dir, typeof label === 'string' ? label : '');
-    } catch (e) {
-      this.pendingSync.delete(dir);
-      discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
-      if (e instanceof HttpError) throw e;
-      throw new HttpError(500, '无法创建待登录账号');
-    }
-    return id;
   }
 
   /** CodeBuddy 主代理账号（网关按内部 key 找绑定的 CodeBuddy 账号用） */
@@ -1700,33 +1669,6 @@ export class Accounts {
     this.notifyChange({ notify: 'refresh' });
   }
 
-  /** Kiro 重新登录成功后更新备注并重置缓存 */
-  commitReloginKiro(id: string, label?: string, models?: ApiModelMap, generation?: number): void {
-    const row = this.record(id);
-    if (!row?.dir || row.api?.kind !== 'kiro') throw new HttpError(404, 'Kiro 账号不存在');
-    if (generation !== undefined && row.generation !== generation) throw new HttpError(409, '账号状态已变化');
-    const cfg = readApiConfig(row.dir);
-    if (!cfg?.kiro) throw new HttpError(400, 'Kiro 账号配置不完整');
-    const key = claudeKey(id);
-    const api = projectApi({ ...cfg, tag: row.api.tag, modelsCustom: row.api.modelsCustom,
-      models: row.api.modelsCustom ? row.api.models : models ?? row.api.models });
-    const changes: AccountChange[] = [{ op: 'api', key, config: api }];
-    if (api.kiroMethod === row.api.kiroMethod && api.kiroEmail === row.api.kiroEmail &&
-      api.origin === row.api.origin && api.authType === row.api.authType) changes.push({ op: 'invalidate', key });
-    if (label !== undefined) changes.push({ op: 'patch', key, patch: { label: cleanLabel(label) } });
-    if (isVmKiro(cfg.kiro)) {
-      const at = this.now();
-      const loggedIn = this.kiroLoggedIn(row.dir, cfg.kiro);
-      changes.push({ op: 'observe', key, generation: row.generation + 1, value: {
-        at, name: 'Kiro', plan: 'Kiro', login: { status: loggedIn ? 'loggedIn' : 'loggedOut', ...(loggedIn && { lastLoginAt: at }) },
-      } });
-    }
-    this.db.write(changes);
-    this.clearStatus(id);
-    this.names = null;
-    this.notifyChange({ reset: id, notify: 'refresh' });
-  }
-
   /** Kiro 模型映射重新拉取后变了：作废该账号的模型缓存并通知前端刷新 */
   kiroModelsChanged(id: string, models?: ApiModelMap, generation?: number): void {
     const row = this.record(id);
@@ -1765,10 +1707,13 @@ export class Accounts {
   }
 
   /** 映射表下拉用：来源信息 + 可选模型 id */
-  async modelMapOptions(id: string): Promise<ModelMapOptions> {
+  async modelMapOptions(id: string, signal?: AbortSignal): Promise<ModelMapOptions> {
+    if (this.record(id)?.api?.kind === 'api') {
+      return { source: { label: 'API', autoUpdates: false }, models: (await this.modelList({ id }, signal)).models };
+    }
     const { dir, source } = this.modelMapTarget(id);
-    if (this.noHost(dir)) throw new HttpError(400, '这个账号在虚拟机里运行，请手动填写模型');
-    return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id) };
+    if (this.noHost(dir)) throw new AccountRefusal('这个账号在虚拟机里运行，请手动填写模型');
+    return { source: { label: source.label, autoUpdates: source.autoUpdates }, models: await source.list(id, signal) };
   }
 
   /**
@@ -1777,6 +1722,11 @@ export class Accounts {
    * 有执行中的会话就拒绝；空闲的进程先停掉（环境变量还是旧映射）。
    */
   async saveModelMap(id: string, models: unknown): Promise<void> {
+    if (this.record(id)?.api?.kind === 'api') {
+      if (models !== null && !normalizeModelMap(models)) throw new HttpError(400, '模型映射是空的');
+      await this.saveApi({ id, models });
+      return;
+    }
     const { dir, source } = await this.serial(async () => {
       const { dir, source } = this.modelMapTarget(id);
       const map = models === null ? null : normalizeModelMap(models);
@@ -1829,13 +1779,6 @@ export class Accounts {
     this.notifyChange({ notify: 'refresh' });
   }
 
-  /** Kiro 登录失败时清理未登记的新目录 */
-  discardKiroDir(dir: string): void {
-    this.pendingSync.delete(dir);
-    const root = isIsolatedDir(dir, 'kirocli') ? isolatedAccountsRoot('kirocli') : accountsRoot();
-    discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
-  }
-
   /** origin 仅限定候选。完整路径与凭据在原目录比较，空地址不等同于显式官方域名。 */
   private assertApiUnique(cfg: ApiConfig, api: AccountApi, except?: string): void {
     for (const { id } of this.db.byApiOrigin(api.origin ?? null)) {
@@ -1855,9 +1798,9 @@ export class Accounts {
     if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不能改成 API 账号');
     const row = this.record(id);
     if (!row?.dir) throw new HttpError(404, '账号不存在');
-    if (row.api?.kind === 'kiro') throw new HttpError(400, 'Kiro 账号不能通过 API 账号接口修改');
-    if (row.api?.kind === 'codebuddy') throw new HttpError(400, 'CodeBuddy 主代理账号不能通过 API 账号接口修改');
-    if (!row.api) throw new HttpError(400, '该账号不是 API 账号');
+    if (row.api?.kind === 'kiro') throw new AccountRefusal('Kiro 账号不能通过 API 账号接口修改');
+    if (row.api?.kind === 'codebuddy') throw new AccountRefusal('CodeBuddy 主代理账号不能通过 API 账号接口修改');
+    if (!row.api) throw new AccountRefusal('该账号不是 API 账号');
     assertAccountAvailable(this.db, claudeKey(id));
     const old = joinApiConfig(readApiConfig(row.dir), row.api);
     if (!old) throw new HttpError(400, '账号配置不可用');
@@ -1865,10 +1808,10 @@ export class Accounts {
   }
 
   /** 兼容端点的每次尝试都检查原代次，不允许携带认证头跟随重定向。 */
-  async modelList(opts: ApiTargetInput & { id?: unknown; place?: unknown }): Promise<ApiModelListing> {
+  async modelList(opts: ApiTargetInput & { id?: unknown; place?: unknown }, signal?: AbortSignal): Promise<ApiModelListing> {
     const account = opts.id == null ? undefined : this.editableApi(opts.id);
     if (opts.place === 'vm' || this.noHost(account?.dir)) {
-      throw new HttpError(400, '这个账号在虚拟机里运行，请手动填写模型');
+      throw new AccountRefusal('这个账号在虚拟机里运行，请手动填写模型');
     }
     const blocked = account && this.deps.hostBlocked?.(account.id);
     if (blocked) throw new HttpError(409, blocked);
@@ -1877,11 +1820,11 @@ export class Accounts {
     try {
       const { url, models } = await fetchModelList(cfg, (input, init) => {
         if (!valid()) throw new HttpError(409, '账号状态已变化');
-        return fetch(input, { ...init, redirect: 'error' });
+        return fetch(input, { ...init, signal: signal && init?.signal ? AbortSignal.any([signal, init.signal]) : signal ?? init?.signal, redirect: 'error' });
       });
       if (valid()) {
         // 上游返回的模型 id 也可能回显请求地址或认证值。
-        return { url: new URL(url).origin, models: models.filter(id => !id.includes('://') && !id.includes(cfg.apiKey)) };
+        return { url: new URL(url).origin, models: models.filter(id => safeModelId(id, cfg.apiKey)) };
       }
     } catch {
       if (valid()) throw new HttpError(502, '拉取模型列表失败');
@@ -1986,7 +1929,7 @@ export class Accounts {
         return a.id;
         };
         return {
-          dir: a.dir, identityHash: null, canCompareIdentity: false, commitAccount,
+          dir: a.dir, identityHash: null, canCompareIdentity: false, sameIdentity: () => false, commitAccount,
           afterCommit: () => {
             if (credentialsChanged) this.clearStatus(a.id);
             this.names = null;
@@ -2021,7 +1964,7 @@ export class Accounts {
         throw new HttpError(500, '无法添加 API 账号');
       }
       return {
-        dir, identityHash: null, canCompareIdentity: false,
+        dir, identityHash: null, canCompareIdentity: false, sameIdentity: () => false,
         commitAccount: (commit?: LoginCommit) => {
           ctx?.signal.throwIfAborted();
           const current = this.db.revision;
@@ -2114,33 +2057,6 @@ export class Accounts {
     });
   }
 
-  /** 虚拟机账号先登记独立目录，选好网络再登录。 */
-  createPending(opts: { label?: unknown } = {}): string {
-    if (this.disposed) throw new HttpError(409, '服务已关闭');
-
-    const revision = this.db.revision;
-    const root = isolatedAccountsRoot('claude');
-    const id = this.newAccountId(root);
-    const dir = path.join(root, id);
-    const at = this.now();
-    try {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const committed = this.db.write([
-        { op: 'add', family: 'claude', account: { id, label: cleanLabel(opts.label), dir, createdAt: at } },
-        { op: 'observe', key: claudeKey(id), generation: 1, value: { at, login: { status: 'loggedOut' } } },
-      ], revision);
-      if (!committed) throw new Error('账号库版本已变化');
-    } catch (e) {
-      this.pendingSync.delete(dir);
-      discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
-      if (e instanceof HttpError) throw e;
-      throw new HttpError(500, '无法创建待登录账号');
-    }
-    this.names = null;
-    this.notifyChange({ notify: 'refresh' });
-    return id;
-  }
-
   // ───────────── 登录 ─────────────
 
   private busy(): boolean {
@@ -2148,25 +2064,9 @@ export class Accounts {
     return !!this.login && loginOwners.get(this.login.owner) === this.login;
   }
 
-  /** 用户主动续接本族登录时读取，完成或失败的任务仍可按 loginId 查询。 */
-  currentLogin(): AccountLogin | null {
-    const state = this.login?.state;
-    return state && (state.status === 'starting' || state.status === 'waiting') ? { ...state } : null;
-  }
-
-  getLogin(loginId: string): AccountLogin {
-    if (!this.login || this.login.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
-    return { ...this.login.state };
-  }
-
-  /** 添加账号（target 不传）或给已有账号重新登录：后台跑 claude auth login，CLI 会自己打开浏览器 */
-  startLogin(opts: { place?: unknown; label?: unknown; accountId?: unknown }): AccountLogin {
-    return this.launchLogin(opts);
-  }
-
   private claudeLoginTypeProblem(api: AccountRecord['api']): string | null {
     if (api?.kind === 'kiro') return 'Kiro 账号请通过 Kiro 登录';
-    if (api?.kind === 'codebuddy') return 'CodeBuddy 主代理账号不需要登录，它用的是已登录的 CodeBuddy 账号';
+    if (api?.kind === 'codebuddy') return '由 CodeBuddy 账号生成，请到来源账号重新登录';
     return null;
   }
 
@@ -2193,39 +2093,32 @@ export class Accounts {
     if (ctx.method && ctx.method !== 'oauth') throw new HttpError(400, '不支持的登录方式');
     let finish!: ClaudeAttempt['finish'];
     const result = new Promise<AdapterLoginOutcome | undefined>(resolve => { finish = resolve; });
-    const state = this.launchLogin({ label: ctx.label, accountId: ctx.mode === 'relogin' ? ctx.accountId : undefined }, { ctx, finish });
-    const job = this.login!;
+    const job = this.launchLogin({ ctx, finish });
     const stop = () => this.stopLogin(job, '已取消');
     ctx.signal.addEventListener('abort', stop, { once: true });
     if (ctx.signal.aborted) stop();
     const ended = result.then(() => {
       ctx.signal.removeEventListener('abort', stop);
-      job.attempt = undefined;
     });
     const cancel = () => { stop(); return ended; };
     return {
       done: result.then(outcome => {
-        if (!outcome) throw new Error(job.state.error ?? '登录失败');
+        if (!outcome) throw new Error(job.error ?? '登录失败');
         return outcome;
       }),
-      submitCode: code => this.submitCode(state.loginId, code), cancel, cleanup: cancel,
+      submitCode: code => this.submitCode(job, code), cancel, cleanup: cancel,
     };
   }
 
-  private launchLogin(opts: { place?: unknown; label?: unknown; accountId?: unknown }, attempt?: ClaudeAttempt): AccountLogin {
-    const ctx = attempt?.ctx;
-    let vm = (ctx ? ctx.route.place : opts.place) === 'vm';
+  private launchLogin(attempt: ClaudeAttempt): LoginJob {
+    const { ctx } = attempt;
+    const vm = ctx.route.place === 'vm';
     if (this.disposed) throw new HttpError(409, '服务已关闭');
-    if (this.busy()) {
-      if (ctx) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
-      throw new HttpError(409, '已有一个登录正在进行');
-    }
-    if (vm && ctx && !this.deps.vmLogin) throw new HttpError(409, '虚拟机不可用');
-    let target: string | null = null;
-    let dir: string;
-    if (opts.accountId !== undefined && opts.accountId !== null) {
-      if (typeof opts.accountId !== 'string') throw new HttpError(400, 'accountId 不合法');
-      target = opts.accountId;
+    if (this.busy()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
+    if (vm && !this.deps.vmLogin) throw new HttpError(409, '虚拟机不可用');
+    const target = ctx.mode === 'relogin' ? ctx.accountId : null;
+    const dir = ctx.dir;
+    if (target) {
       const row = this.record(target);
       if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
       const d = target === DEFAULT_ID ? null : row.dir;
@@ -2239,25 +2132,11 @@ export class Accounts {
       const problem = this.claudeLoginTypeProblem(row.api);
       if (problem) throw new HttpError(400, problem);
       if (row.api || readApiConfig(d)) throw new HttpError(400, 'API 账号不需要登录，请直接修改它的 API Key');
-      dir = d ?? baseClaudeHome();
-      if (ctx && pathKey(ctx.dir) !== pathKey(dir)) throw new HttpError(409, '账号目录已变化');
+      if (pathKey(dir) !== pathKey(d ?? baseClaudeHome())) throw new HttpError(409, '账号目录已变化');
       if (!row.place) throw new HttpError(409, '请先选择运行位置');
-      if (!ctx) vm = row.place === 'vm';
-      if (this.isolated(d) !== vm) throw new HttpError(409, '账号目录与运行位置不符');
+      if (row.place !== ctx.route.place || this.isolated(d) !== vm) throw new HttpError(409, '账号目录与运行位置不符');
       const blocked = vm ? undefined : this.deps.hostBlocked?.(target);
       if (blocked) throw new HttpError(409, blocked);
-      if (!ctx && vm && !this.deps.vmLogin?.ready(target)) {
-        throw new HttpError(409, '请先到「虚拟机与网络」给这个账号选择网络，再重新登录');
-      }
-    } else if (ctx) {
-      dir = ctx.dir;
-    } else if (vm) {
-      // 登录必须走账号自己的节点，新账号还没有节点，所以先登记
-      return { loginId: newId(), status: 'failed', url: null, accountId: this.createPending({ label: opts.label }),
-        error: '账号已添加，还没有登录。请到「虚拟机与网络」给它选择网络，再点重新登录' };
-    } else {
-      const id = this.newAccountId();
-      dir = path.join(accountsRoot(), id);
     }
     const backup = target ? captureLoginBackup(target === DEFAULT_ID ? null : dir, this.deps.subagentSpace ?? {}) : null;
     if (target !== DEFAULT_ID) {
@@ -2269,21 +2148,20 @@ export class Accounts {
       }
     }
 
-    const id = ctx?.accountId ?? target ?? path.basename(dir);
+    const id = ctx.accountId;
     const row = target ? this.record(id) : undefined;
-    const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target, error: null };
     const lease = target ? acquireAccountUse(this.db, claudeKey(id)) : null;
     if (target && (!lease || !row || this.isLoggingIn(id))) {
       lease?.release();
       throw new HttpError(409, '账号状态已变化');
     }
-    const job: LoginJob = { attempt, state, proc: null, dir, target, label: cleanLabel(opts.label), output: '', timer: null, backup,
+    const job: LoginJob = { attempt, error: null, waiting: false, proc: null, dir, target, label: cleanLabel(ctx.label), output: '', backup,
       owner: this.loginKey(id), generation: row?.generation, previousLoginAt: row?.observation?.login.lastLoginAt, lease: lease ?? undefined };
     this.login = job;
     loginOwners.set(job.owner, job);
     if (vm) {
-      void this.runVmLogin(job, id, this.deps.vmLogin!);
-      return { ...state };
+      void this.runVmLogin(job, id, this.deps.vmLogin!, ctx.flowId);
+      return job;
     }
     let proc: ChildProcess;
     try {
@@ -2291,31 +2169,26 @@ export class Accounts {
       proc = (this.deps.spawnLogin ?? defaultSpawnLogin)(env);
     } catch {
       this.finishLogin(job, null, '无法启动 Claude 登录');
-      throw new HttpError(500, state.error ?? '无法启动 Claude 登录');
+      throw new HttpError(500, job.error ?? '无法启动 Claude 登录');
     }
     watchProxyChild(proc);
     this.watchLogin(job, proc, url => url);
     proc.on('error', () => this.stopLogin(job, '登录进程异常'));
-    proc.once('close', (code) => this.finishLogin(job, code, state.error));
-    if (ctx) return { ...state };
-    job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), LOGIN_TIMEOUT_MS);
-    job.timer.unref?.();
-    return { ...state };
+    proc.once('close', code => this.finishLogin(job, code, job.error));
+    return job;
   }
 
   /** 从登录命令的输出里等登录地址，expose 决定界面拿到什么地址 */
   private watchLogin(job: LoginJob, proc: ChildProcess, expose: (url: string) => string): void {
-    const { state } = job;
     job.proc = proc;
     const onData = (d: Buffer) => {
-      if (job !== this.login || !this.busy() || state.status === 'failed') return;
+      if (job !== this.login || job.error) return;
       if (job.output.length < OUTPUT_MAX) job.output += d.toString('utf8').slice(0, OUTPUT_MAX - job.output.length);
-      if (!state.url) {
+      if (!job.waiting) {
         const url = findLoginUrl(stripAnsi(job.output)) ?? findLoginUrl(job.output);
         if (url) {
-          state.url = expose(url);
-          state.status = 'waiting';
-          job.attempt?.ctx.onWaiting({ url: state.url, authCode: 'optional' });
+          job.waiting = true;
+          job.attempt.ctx.onWaiting({ url: expose(url), authCode: 'optional' });
         }
       }
     };
@@ -2324,18 +2197,10 @@ export class Accounts {
     proc.stdin?.on('error', () => {});
   }
 
-  private async runVmLogin(job: LoginJob, id: string, vm: VmLogin): Promise<void> {
-    const { state } = job;
+  private async runVmLogin(job: LoginJob, id: string, vm: VmLogin, flowId: string): Promise<void> {
     const abort = new AbortController();
     const { signal } = abort;
     job.stop = () => abort.abort();
-    const limit = (ms: number) => {
-      if (job.attempt) return;
-      if (job.timer) clearTimeout(job.timer);
-      job.timer = setTimeout(() => this.stopLogin(job, '登录超时'), ms);
-      job.timer.unref?.();
-    };
-    limit(VM_START_TIMEOUT_MS);
     let code: number | null = null;
     let error: string | null = null;
     try {
@@ -2346,10 +2211,9 @@ export class Accounts {
       else {
         let page: string | null = null;
         try {
-          const shown = vm.page({ accountId: id, label: job.label || this.displayName(id) || id, loginId: state.loginId, page: () => page });
+          const shown = vm.page({ accountId: id, label: job.label || this.displayName(id) || id, flowId, page: () => page });
           job.endPage = shown.end;
           this.watchLogin(job, proc.child, url => { page = url; return shown.url; });
-          limit(LOGIN_TIMEOUT_MS);
         } catch {
           error = '无法打开虚拟机登录页面';
           stop();
@@ -2372,17 +2236,13 @@ export class Accounts {
     } catch (e) {
       error = e instanceof EngineFault ? e.message : '无法在虚拟机里登录 Claude';
     }
-    if (job.attempt) {
-      await job.endPage?.().catch(() => {});
-      job.endPage = undefined;
-    }
-    this.finishLogin(job, code, state.error ?? error);
+    await job.endPage?.().catch(() => {});
+    this.finishLogin(job, code, job.error ?? error);
   }
 
   /** 把浏览器页面上显示的授权码交给 CLI */
-  submitCode(loginId: string, code: unknown): void {
-    const job = this.login;
-    if (!job || job.state.loginId !== loginId || !this.busy() || job.state.status === 'failed') throw new HttpError(404, '登录已结束或不存在');
+  private submitCode(job: LoginJob, code: unknown): void {
+    if (this.login !== job || job.error) throw new HttpError(404, '登录已结束或不存在');
     const c = typeof code === 'string' ? code.trim() : '';
     if (!c || c.length > 2000 || /[\r\n\x00-\x1f]/.test(c)) throw new HttpError(400, '授权码不合法');
     const stdin = job.proc?.stdin;
@@ -2390,38 +2250,24 @@ export class Accounts {
     stdin.write(c + '\n');
   }
 
-  cancelLogin(loginId: string): void {
-    const job = this.login;
-    if (!job || job.state.loginId !== loginId) return;
-    this.stopLogin(job, '已取消');
-  }
-
   private stopLogin(job: LoginJob, reason: string): void {
-    if (this.login !== job || !this.busy() || job.state.status === 'failed') return;
-    job.state.status = 'failed';
-    job.state.url = null;
-    job.state.error = reason;
+    if (this.login !== job || job.error) return;
+    job.error = reason;
     job.output = '';
-    if (job.timer) clearTimeout(job.timer);
-    job.timer = null;
     if (job.stop) job.stop();
     else if (job.proc) killTree(job.proc);
   }
 
   /** close 之前仍可能有末次文件写入，始终持有目录占用直到完成回滚或登记。 */
   private finishLogin(job: LoginJob, code: number | null, error: string | null): void {
-    const st = job.state;
     if (loginOwners.get(job.owner) !== job) return;
-    if (job.timer) clearTimeout(job.timer);
-    job.timer = null;
-    const ctx = job.attempt?.ctx;
-    const id = ctx?.accountId ?? job.target ?? path.basename(job.dir);
+    const { ctx } = job.attempt;
+    const id = ctx.accountId;
     let outcome: AdapterLoginOutcome | undefined;
     const { owner } = job;
     const isDefault = job.target === DEFAULT_ID;
     const fail = (msg: string) => {
-      st.status = 'failed';
-      st.error = msg;
+      job.error = msg;
       if (!job.backup || this.login !== job || loginOwners.get(owner) !== job) return;
       // 停用/再启用保留登录观测。新一代已经登记成功时绝不能用旧备份覆盖。
       try {
@@ -2433,18 +2279,17 @@ export class Accounts {
       } catch {
         // 关停时数据库可能已先关闭。仍持有独占登录归属的任务负责恢复。
         if (!this.disposed) {
-          st.error = '登录失败，无法确认原登录状态';
+          job.error = '登录失败，无法确认原登录状态';
           return;
         }
       }
-      if (!restoreLoginBackup(job.backup)) st.error = '登录失败，恢复原登录状态失败';
+      if (!restoreLoginBackup(job.backup)) job.error = '登录失败，恢复原登录状态失败';
       this.invalidateLoginCache(id);
     };
     try {
       if (error !== null) return fail(error);
       if (this.login !== job || this.disposed) return fail('登录已结束');
       if (code !== 0) return fail('登录失败');
-      const revision = this.db.revision;
       const row = this.record(id);
       if (job.target) {
         if (!row || row.disabled || row.hiddenIdentity || row.generation !== job.generation
@@ -2459,66 +2304,60 @@ export class Accounts {
       const [creds, profile] = captureLoginBackup(dir);
       const info = buildLocalInfo(null, profile.data, creds.raw ? creds.data : null);
       if (!info.loggedIn || readApiConfig(dir)) return fail('登录没有完成');
-      if (!ctx && (info.uuid || info.emailHash)) {
-        // 显式登录才复核同类目录。旧行可能无哈希，外部换号也会使旧值过时。
-        const duplicate = this.db.byClaudeKind(null).some(candidate => {
-          if (candidate.id === id) return false;
-          // 虚拟机账号和本机账号各用各的登录，只跟同一种比
-          const other = this.record(candidate.id);
-          if (isIsolatedDir(other?.dir, 'claude') !== isIsolatedDir(dir, 'claude')) return false;
-          if (candidate.id === DEFAULT_ID) {
-            const local = localInfo(null);
-            return this.isDefaultVisible(local) && sameClaudeIdentity(local, info);
-          }
-          return !!other?.dir && !other.api && sameClaudeIdentity(localInfo(other.dir), info);
-        });
-        if (duplicate) return fail('该账号已经添加过了');
-      }
       const key = claudeKey(id);
       const at = this.now();
       const hash = localHash(info);
-      if (ctx && !hash) return fail('登录没有完成（无法确认账号身份）');
+      if (!hash) return fail('登录没有完成（无法确认账号身份）');
       const observation: AccountChange = { op: 'observe', key, generation: (job.generation ?? 0) + 1, value: {
         at, login: { status: 'loggedIn', lastLoginAt: at, expiresAt: info.loginExpiresAt }, name: info.name, plan: info.plan,
       } };
-      const commitAccount = (commit?: LoginCommit) => {
-        if (this.disposed || ctx?.signal.aborted) throw new Error('登录已结束');
+      const commitAccount = (commit: LoginCommit) => {
+        if (this.disposed || ctx.signal.aborted) throw new Error('登录已结束');
         assertAccountAvailable(this.db, key);
-        if (!job.target) {
-          commitStagedAccount(this.db, { op: 'add', family: 'claude', account: {
-            id, label: job.label, dir: job.dir, createdAt: at, ...(hash && { identityHash: hash }),
-          } }, [observation], commit, ctx ? undefined : revision);
-          return;
+        if (job.target && this.record(id)?.generation !== job.generation) throw new Error('账号状态已变化');
+        try {
+          if (!job.target) {
+            commitStagedAccount(this.db, { op: 'add', family: 'claude', account: {
+              id, label: job.label, dir: job.dir, createdAt: at, identityHash: hash,
+            } }, [observation], commit);
+          } else {
+            this.db.write([hash !== (row?.identityHash ?? null) ? { op: 'patch', key, patch: { identityHash: hash } }
+              : { op: 'invalidate', key }, observation]);
+          }
+        } catch {
+          throw new Error('账号登记失败');
         }
-        if (this.record(id)?.generation !== job.generation) throw new Error('账号状态已变化');
-        this.db.write([hash !== (row?.identityHash ?? null) ? { op: 'patch', key, patch: { identityHash: hash } }
-          : { op: 'invalidate', key }, observation], ctx ? undefined : revision);
       };
-      if (!ctx) commitAccount();
-      else {
-        let swapCredentials: AdapterLoginOutcome['swapCredentials'];
-        let previousIdentityHash = row?.identityHash ?? null;
-        if (job.backup) {
-          const before = job.backup;
-          previousIdentityHash ??= localHash(oauthIdentity(before[1].data.oauthAccount));
-          // 门面在协议结束后还要核对占用和网络；此窗口先恢复原登录，提交时再同步换入。
-          const next = captureLoginBackup(dir, this.deps.subagentSpace ?? {});
-          if (!restoreLoginBackup(before)) return fail('恢复原登录状态失败');
-          swapCredentials = async commit => {
-            if (this.record(id)?.generation !== job.generation || this.isLoggingIn(id)) throw new Error('账号状态已变化');
-            try {
-              if (!restoreLoginBackup(next)) throw new Error('更新登录凭据失败');
-              commit();
-            } catch (e) {
-              if (!restoreLoginBackup(before)) throw new Error('恢复原登录状态失败');
-              throw e;
-            }
-          };
-        }
-        outcome = { dir: job.dir, identityHash: hash, canCompareIdentity: true, previousIdentityHash,
-          label: job.label, commitAccount, swapCredentials,
-          afterCommit: () => this.afterClaudeLogin(job, id, true) };
+      let swapCredentials: AdapterLoginOutcome['swapCredentials'];
+      let previousIdentityHash = row?.identityHash ?? null;
+      if (job.backup) {
+        const before = job.backup;
+        previousIdentityHash ??= localHash(oauthIdentity(before[1].data.oauthAccount));
+        // 门面在协议结束后还要核对占用和网络；此窗口先恢复原登录，提交时再同步换入。
+        const next = captureLoginBackup(dir, this.deps.subagentSpace ?? {});
+        if (!restoreLoginBackup(before)) return fail('恢复原登录状态失败');
+        swapCredentials = async commit => {
+          if (this.record(id)?.generation !== job.generation || this.isLoggingIn(id)) throw new Error('账号状态已变化');
+          try {
+            if (!restoreLoginBackup(next)) throw new Error('更新登录凭据失败');
+            commit();
+          } catch (e) {
+            if (!restoreLoginBackup(before)) throw new Error('恢复原登录状态失败');
+            throw e;
+          }
+        };
       }
+      // 首次查重不借用列表缓存；提交复核只复用本次流程内文件未变的身份。
+      const identities = new Map<string, LocalInfoCacheEntry>();
+      outcome = { dir: job.dir, identityHash: hash, canCompareIdentity: true, previousIdentityHash,
+        sameIdentity: candidate => {
+          const other = this.record(candidate);
+          if (!other || other.api || (candidate !== DEFAULT_ID && !other.dir)) return false;
+          const current = cachedLocalInfo(candidate === DEFAULT_ID ? null : other.dir!, identities);
+          return (candidate !== DEFAULT_ID || this.isDefaultVisible(current)) && sameClaudeIdentity(current, info);
+        },
+        label: job.label, commitAccount, swapCredentials,
+        afterCommit: () => this.afterClaudeLogin(job, id) };
     } catch {
       return fail('账号登记失败');
     } finally {
@@ -2527,25 +2366,16 @@ export class Accounts {
       job.backup = null;
       job.output = '';
       job.proc = null;
-      void job.endPage?.().catch(() => {});
-      st.url = null;
-      job.attempt?.finish(outcome);
-      if (ctx && !job.target) this.pendingSync.delete(job.dir);
-      if (!ctx && st.error && !job.target) {
-        this.pendingSync.delete(job.dir);
-        const root = isIsolatedDir(job.dir, 'claude') ? isolatedAccountsRoot('claude') : accountsRoot();
-        discardStagingDirSync({ dir: job.dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
-      }
+      if (this.login === job) this.login = null;
+      if (!job.target) this.pendingSync.delete(job.dir);
+      job.attempt.finish(outcome);
     }
-    st.accountId = id;
-    st.status = 'done';
-    if (!ctx) this.afterClaudeLogin(job, id, false);
   }
 
-  private afterClaudeLogin(job: LoginJob, id: string, staged: boolean): void {
+  private afterClaudeLogin(job: LoginJob, id: string): void {
     const isDefault = job.target === DEFAULT_ID;
     this.names = null;
-    if (staged && !job.target) this.notifyChange({ notify: 'refresh' });
+    if (!job.target) this.notifyChange({ notify: 'refresh' });
     // 账号目录此时可能有进程在跑（并行模式下重新登录），只在没有进程时同步
     if (!isDefault && !this.isolated(job.dir)
       && !(job.target && (this.deps.processes?.(job.target) ?? 0) > 0)) this.sync(job.dir);
@@ -2558,9 +2388,8 @@ export class Accounts {
     }
   }
 
-  private isDirProtected(id: string): boolean {
-    return this.boundClaudeIds().has(id) || this.isLoggingIn(id)
-      || this.deps.running(id) > 0 || (this.deps.processes?.(id) ?? 0) > 0;
+  isDirProtected(id: string): boolean {
+    return this.boundClaudeIds().has(id) || this.deps.running(id) > 0 || (this.deps.processes?.(id) ?? 0) > 0;
   }
 
   /** 服务关闭时：结束进行中的登录进程，停止重置探测调度 */
@@ -2592,11 +2421,11 @@ export class Accounts {
   }
 
   /** 一次性连通性测试（支持订阅 / API Key / Kiro / CodeBuddy 主代理，disabled 允许，同账号并发去重） */
-  testAccount(id: string): Promise<AccountTestResult> {
-    return this.runTestAccount(id, true).then(({ usage: _u, ...res }) => res);
+  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
+    return this.runTestAccount(id, true, signal).then(({ usage: _u, ...res }) => res);
   }
 
-  private async runTestAccount(id: string, manual: boolean): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
+  private async runTestAccount(id: string, manual: boolean, caller?: AbortSignal): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
     const key = claudeKey(id);
     const row = this.record(id);
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
@@ -2605,8 +2434,11 @@ export class Accounts {
     if ((row.place === 'vm') !== (isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli'))) throw new HttpError(409, '账号目录与运行位置不符');
     const blocked = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli') ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) throw new HttpError(409, blocked);
+    caller?.throwIfAborted();
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.join(caller, () => this.runTestAccount(id, manual, caller));
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
     const lease = manual ? acquireAccountDiagnosticUse(this.db, key) : acquireAccountUse(this.db, key);
     if (!lease) throw new HttpError(409, '账号状态已变化');
 
@@ -2628,18 +2460,19 @@ export class Accounts {
       let res: AccountTestResult & { usage?: UsageInfo | null };
       if (apiCfg?.kiro && isVmKiro(apiCfg.kiro)) {
         res = this.deps.vmTestKiro
-          ? await this.deps.vmTestKiro(id, this.testTimeoutMs)
+          ? await this.deps.vmTestKiro(id, this.testTimeoutMs, signal)
           : { ok: false, model: '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
       } else if (isIsolatedDir(dir, 'claude')) {
         const chosenModel = pickClaudeTestModel({ cliModels: null, apiMap: apiCfg?.models ?? null, isSubscription: !apiCfg });
         const testFn = this.deps.vmTestAccount ?? this.deps.runTest;
         res = testFn
-          ? await testFn({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
+          ? await testFn({ id, signal, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
           : { ok: false, model: chosenModel ?? '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
       } else {
         if (!this.resolveClaudeFn()) throw new HttpError(503, '没有安装 Claude CLI');
-        res = await this.execTestAccount(id, dir, apiCfg, row.generation);
+        res = await this.execTestAccount(id, dir, apiCfg, row.generation, signal);
       }
+      signal?.throwIfAborted();
       if (this.current(id, row.generation)) {
         const at = this.now();
         const lastTest = toLastTest(res, at);
@@ -2658,11 +2491,10 @@ export class Accounts {
       if (e instanceof HttpError) throw e;
       throw new HttpError(500, 'Claude 连通性测试失败');
     }).finally(() => {
-      if (this.testing.get(id) === p) this.testing.delete(id);
+      if (this.testing.get(id)?.work === p) this.testing.delete(id);
       lease.release();
     });
-    this.testing.set(id, p);
-    return p;
+    return SharedProbe.start(this.testing, id, p, controller, caller);
   }
 
   private async execTestAccount(
@@ -2670,6 +2502,7 @@ export class Accounts {
     dir: string | null,
     apiCfg: ApiConfig | null,
     generation: number,
+    signal?: AbortSignal,
   ): Promise<AccountTestResult & { usage?: UsageInfo | null }> {
     const startMs = this.now();
     const isSub = !apiCfg;
@@ -2677,23 +2510,25 @@ export class Accounts {
     let cliModels = null;
     if (!apiMap) {
       try {
-        cliModels = (await this.fetchCliModelsFn(dir))?.models ?? null;
+        cliModels = (await this.fetchCliModelsFn(dir, signal))?.models ?? null;
       } catch {
         cliModels = null;
       }
     }
     const chosenModel = pickClaudeTestModel({ cliModels, apiMap, isSubscription: isSub });
     if (!this.current(id, generation)) throw new HttpError(409, '账号状态已变化');
+    signal?.throwIfAborted();
     const res: AccountTestResult = this.deps.runTest
-      ? await this.deps.runTest({ id, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
+      ? await this.deps.runTest({ id, signal, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
           .catch(() => ({ ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error: 'Claude 连通性测试失败' }))
       : { ok: false, model: chosenModel ?? '', ms: Math.max(0, this.now() - startMs), error: 'Claude 连通性测试失败' };
 
+    signal?.throwIfAborted();
     if (res.ok && isSub && this.current(id, generation)) {
       let usage: UsageInfo | null = null;
       try {
-        usage = await this.fetchUsageFn(dir);
-        if (usage && this.current(id, generation)) this.usageCache.set(id, usage);
+        usage = await this.fetchUsageFn(dir, signal);
+        if (!signal?.aborted && usage && this.current(id, generation)) this.usageCache.set(id, usage);
       } catch {
         usage = null;
       }

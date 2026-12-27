@@ -1,7 +1,7 @@
 // 统一配置页（账号 / 代理节点 / 虚拟机）的界面辅助类型；领域类型全部来自 @cosyee/shared。
 import type { ReactNode } from 'react';
 import type {
-  EngineVmStatus,
+  AccountRow, EngineVmStatus,
   LoginFlowView,
   TopologyNode,
   TopologySubscription,
@@ -19,11 +19,13 @@ export interface AccountQuotaItem {
   usedPercent: number;
   /** 上游明确上报的严重度（如 'critical' 表示上游拒绝请求），只会加重颜色 */
   reported?: UsageSeverity;
+  rejected?: boolean;
   resetsAt?: number | null;
 }
 
 /** 账号在列表行里的可选展示补充（额度/套餐等由 8c 额度服务提供） */
 export interface AccountDisplayMeta {
+  row?: AccountRow;
   title?: string;
   plan?: string | null;
   note?: string;
@@ -36,6 +38,9 @@ export interface AccountDisplayMeta {
 
 /** 代理节点与虚拟机环境快照 */
 export interface ManageEnvironment {
+  version?: number;
+  blocked?: string;
+  readOnly?: boolean;
   nodes: TopologyNode[];
   subscriptions: TopologySubscription[];
   vm: EngineVmStatus;

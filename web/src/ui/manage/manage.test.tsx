@@ -6,6 +6,7 @@ import {
   ACCOUNT_KIND_CONTINUITY,
   ACCOUNT_KINDS,
   type AccountKind,
+  type AccountRow,
   type LoginFlowView,
   type ManagedAccountView,
   type StartLoginInput,
@@ -21,6 +22,13 @@ import {
 import { sanitizeErrorText } from './useLoginFlow';
 import { kindTitle } from './logic';
 import { ManageDialog } from './ManageDialog';
+import { TopologyModel } from '../evolve/topology/topology';
+import { createManageClient } from '../../core/manageClient';
+import * as browserApi from '../../core/api';
+import { HubShell } from '../hub/HubShell';
+import { MANAGE_OPEN_EVENT, openManage } from './open';
+import { openNetworkPanel } from '../network/open';
+import { BROWSER_OPEN_EVENT } from '../browser/links';
 import type { ManageTab } from './types';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -44,6 +52,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const flush = async (ticks = 5) => {
@@ -144,6 +153,36 @@ async function mountDialog(
   return client;
 }
 
+describe('统一管理入口', () => {
+  it('管家入口可选，打开账号页，关闭后回到设置按钮', async () => {
+    const label = '管理账号、代理节点和虚拟机';
+    await renderNode(<HubShell showModeSwitch={false} />);
+    expect(document.querySelector(`[aria-label="${label}"]`)).toBeNull();
+    const shell = <HubShell showModeSwitch={false} onOpenSettings={() => openManage()} />;
+    await renderNode(shell);
+    const trigger = findButton(label);
+    trigger.focus();
+    const opened = vi.fn();
+    window.addEventListener(MANAGE_OPEN_EVENT, opened, { once: true });
+    await clickButton(label);
+    const target = opened.mock.calls[0][0].detail;
+    expect(target).toEqual({ initialTab: 'accounts' });
+    const close = vi.fn();
+    await renderNode(<>{shell}<ManageDialog {...target} client={createMockManageClient()} onClose={close} /></>);
+    expect(document.getElementById('cz-mg-accounts')).not.toBeNull();
+    await clickButton('关闭');
+    expect(close).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('没有指定账号的选择网络入口打开代理节点页', () => {
+    const opened = vi.fn();
+    window.addEventListener(MANAGE_OPEN_EVENT, opened, { once: true });
+    openNetworkPanel();
+    expect(opened.mock.calls[0][0].detail).toEqual({ initialTab: 'nodes' });
+  });
+});
+
 describe('全部 10 种登录流程状态', () => {
   it('need-vm：展示管理员确认说明，点安装后进入 installing', async () => {
     const client = await mountDialog('need-vm');
@@ -243,6 +282,24 @@ describe('全部 10 种登录流程状态', () => {
 });
 
 describe('登录流程生命周期与防错', () => {
+  it('重连补拉一次，卸载解绑，重新打开管理仍能找回登录', async () => {
+    const client = createMockManageClient('waiting');
+    const list = vi.spyOn(client, 'listLogins');
+    let reconnect!: () => void;
+    const off = vi.fn();
+    const connected = { ...client, onReconnect(fn: () => void) { reconnect = fn; return off; } };
+    const dialog = <ManageDialog client={connected} onClose={() => {}} />;
+    await renderNode(dialog);
+    list.mockClear();
+    await act(async () => reconnect());
+    expect(list).toHaveBeenCalledOnce();
+    await renderNode(<div />);
+    expect(off).toHaveBeenCalledOnce();
+    await renderNode(dialog);
+    expect(document.querySelector('.cz-am-nav')?.textContent).toContain('登录中');
+    await clickButton('继续登录');
+    expect(bodyText()).toContain('请在浏览器中确认授权');
+  });
   it('关窗不中断流程，再从横幅接回原流程；点取消才结束且不留空账号', async () => {
     const client = await mountDialog('waiting');
     const beforeCount = client.getSnapshot().accounts.length;
@@ -304,7 +361,7 @@ describe('登录流程生命周期与防错', () => {
 
     await act(async () => {
       resolveStart({
-        flowId: 'flow-manual',
+        flowId: 'flow-manual', stopping: false,
         kind: 'api',
         family: 'claude',
         route: { place: 'host' },
@@ -484,7 +541,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     // 先前的 submitLoginCode 晚到返回 done，不得再改界面或重新弹出登录窗口
     await act(async () => {
       pendingSubmit.resolve({
-        flowId: client.initialFlowId!,
+        flowId: client.initialFlowId!, stopping: false,
         kind: 'codex',
         family: 'codex',
         route: { place: 'host' },
@@ -547,7 +604,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     // 此时较早发出的 getLogin 晚到返回旧状态 node-down，以及较早发出的 listLogins 返回空列表
     await act(async () => {
       slowOldGet.resolve({
-        flowId,
+        flowId, stopping: false,
         kind: 'claude',
         family: 'claude',
         route: { place: 'vm', via: 'node', nodeId: 'node-sg' },
@@ -605,10 +662,10 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     await act(async () => {
       const flow = await client.pushFlowUpdate('flow-1', {
         status: 'waiting',
-        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', progress: '后台等待授权' },
+        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', input: 'none', openIn: null, progress: '后台等待授权' },
       });
       pendingStart.resolve(flow ?? {
-        flowId: 'flow-bg',
+        flowId: 'flow-bg', stopping: false,
         kind: 'api',
         family: 'claude',
         route: { place: 'host' },
@@ -616,7 +673,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
         targetAccountId: null,
         accountId: null,
         status: 'waiting',
-        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', progress: '后台等待授权' },
+        waiting: { authCode: 'none', url: 'https://auth.example.test/bg', input: 'none', openIn: null, progress: '后台等待授权' },
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
@@ -695,6 +752,9 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     expect(rowRej.textContent).toContain('剩余80%');
     expect(rowRej.textContent).toContain('上游已拒绝请求');
     expect(rowRej.querySelector('.cz-acctq__line.is-critical')).toBeTruthy();
+    await act(async () => rowRej.querySelector<HTMLElement>('.cz-am-row__head')!.click());
+    expect(rowRej.querySelector('.cz-am-pct')?.getAttribute('data-tone')).toBe('danger');
+    expect(rowRej.querySelector('.cz-am-bar')?.getAttribute('data-tone')).toBe('danger');
   });
 });
 
@@ -716,10 +776,965 @@ const mountWithClient = async (
   );
 };
 
+describe('统一管理的旧行为', () => {
+  const menu = async (item: string, id = 'default') => {
+    const trigger = document.querySelector<HTMLButtonElement>(`[data-row="${id}"] button[title="更多操作"]`)!;
+    await openMenu(trigger.getAttribute('aria-label')!);
+    await pickMenuItem(item);
+    return trigger;
+  };
+  const input = (name: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`)!;
+  const key = async (el: Element, key: string, isComposing = false) => {
+    await act(async () => { el.dispatchEvent(new KeyboardEvent('keydown', { key, isComposing, bubbles: true })); });
+  };
+
+  it.each([true, false])('快照预览改名同步标题、备注和再次编辑的行值，有邮箱：%s', async hasEmail => {
+    const row = { family: 'codex', id: 'one', label: '旧备注', email: hasEmail ? '登录身份' : null, login: { status: 'loggedIn' } };
+    const client = createMockManageClient('default', { snapshot: { rows: [row] } as never });
+    await client.setLabel('codex', row.id, '新备注');
+    expect(client.getAccountDisplayMeta!('codex', row.id)).toMatchObject({
+      row: { label: '新备注' }, title: row.email ?? '新备注', note: hasEmail ? '新备注' : undefined,
+    });
+    expect(row.label).toBe('旧备注');
+  });
+
+  it('预览改名后保留账号标题并立即更新备注', async () => {
+    await mountDialog();
+    const row = () => document.querySelector('[data-row="acc-claude-vm"]')!;
+    const title = row().querySelector('.cz-am-name')!.textContent;
+    await menu('改名', 'acc-claude-vm');
+    await setInputValue(input('修改备注名'), '更新后的备注');
+    await key(input('修改备注名'), 'Enter');
+    expect(row().querySelector('.cz-am-name')!.textContent === title).toBe(true);
+    expect(row().querySelector('.cz-am-sub')?.textContent?.includes('更新后的备注')).toBe(true);
+  });
+
+  it('菜单改名全选，组合输入不提交，Esc 只退出编辑并还焦', async () => {
+    const client = await mountDialog();
+    const save = vi.spyOn(client, 'setLabel');
+    const trigger = await menu('改名');
+    const field = input('修改备注名');
+    await vi.waitFor(() => expect(document.activeElement === field).toBe(true));
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length]);
+    await key(field, 'Enter', true);
+    expect(save).not.toHaveBeenCalled();
+    await key(field, 'Escape');
+    expect(input('修改备注名')).toBeNull();
+    expect(document.activeElement === trigger).toBe(true);
+    expect(bodyText()).toContain('新增账号');
+  });
+
+  it('保存中再改保留新输入，失败可修正并重试，旧保存不关闭重开的编辑器', async () => {
+    const client = await mountDialog();
+    const first = deferred<void>();
+    const last = deferred<void>();
+    const save = vi.spyOn(client, 'setLabel').mockReturnValueOnce(first.promise).mockRejectedValueOnce(new Error()).mockReturnValueOnce(last.promise);
+    await menu('改名');
+    const field = input('修改备注名');
+    await setInputValue(field, ' 第一版 ');
+    await key(field, 'Enter');
+    expect(save).toHaveBeenCalledWith('claude', 'default', '第一版');
+    await setInputValue(field, '第二版');
+    await act(async () => first.resolve());
+    expect(input('修改备注名').value).toBe('第二版');
+    await clickButton('保存备注名');
+    expect(bodyText()).toContain('备注名保存失败');
+    expect(input('修改备注名').value).toBe('第二版');
+    await setInputValue(field, '第三版');
+    await key(field, 'Enter');
+    await clickButton('取消修改');
+    await menu('改名');
+    await setInputValue(input('修改备注名'), '重开');
+    await act(async () => last.resolve());
+    expect(input('修改备注名').value).toBe('重开');
+    expect(save).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([['1', 1], ['13', 13], ['64', 64], ['', null]])('并发只写一次：%s；拒绝负数、零、小数、指数及越界值', async (text, value) => {
+    const client = await mountDialog();
+    const save = vi.spyOn(client, 'setMaxRuns');
+    await menu('账号设置');
+    for (const invalid of ['0', '-1', '1.5', '1e1', '65']) {
+      await setInputValue(input('并发上限'), invalid);
+      expect(findButton('保存并发上限').disabled).toBe(true);
+    }
+    await setInputValue(input('并发上限'), text);
+    await clickButton('保存并发上限');
+    expect(save.mock.calls).toEqual([['claude', 'default', value]]);
+  });
+
+  const removable = () => {
+    const client = createMockManageClient();
+    const source = client.getSnapshot().accounts.find(a => a.id === 'acc-claude-vm')!;
+    const id = source.id;
+    let row = { family: 'claude', id, isDefault: false, login: { status: 'loggedIn' }, running: 0 } as AccountRow;
+    const meta = client.getAccountDisplayMeta!;
+    client.getAccountDisplayMeta = (kind, target) => target === id ? { ...meta(kind, target), row } : meta(kind, target);
+    let update!: () => void;
+    client.subscribeState = listener => { update = () => listener(); return () => {}; };
+    const patch = async (change: Partial<AccountRow>) => {
+      row = { ...row, ...change } as AccountRow;
+      await act(async () => update());
+    };
+    return { client, id, patch, update: () => update() };
+  };
+
+  it.each([0, 1])('移除展示绑定、回落账号和委派组，执行数 %i 决定是否允许确认', async running => {
+    const { client, id } = removable();
+    await mountWithClient(client);
+    vi.spyOn(client, 'previewRemove').mockResolvedValue({ canRemove: !running, reasons: [], usage: {
+      running, boundSessions: 7, isDefault: true, nextDefault: 'default', delegateDefault: ['kirocli'],
+    } });
+    const remove = vi.spyOn(client, 'removeAccount').mockResolvedValue();
+    await menu('移除', id);
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain('7');
+    expect(dialog.textContent).toContain('Kiro CLI');
+    expect(dialog.textContent).toContain(`改用「${client.getAccountDisplayMeta?.('claude', 'default')?.title}」`);
+    expect(findButton('移除账号').disabled).toBe(!!running);
+    expect(remove).not.toHaveBeenCalled();
+    await clickButton('移除账号');
+    expect(remove.mock.calls).toEqual(running ? [] : [['claude', id]]);
+  });
+
+  const tab = (name: string) => queryAll('[aria-label="账号类型"] [role="tab"]').find(el => el.textContent?.startsWith(name)) as HTMLButtonElement;
+  const rowMenu = async (id: string) => openMenu(document.querySelector(`[data-row="${id}"] button[title="更多操作"]`)!.getAttribute('aria-label')!);
+  const item = (label: string) => queryAll('[role="menuitem"]').find(el => el.textContent?.startsWith(label));
+
+  it('停止登录可关窗，账号仍占用且不能接回、重登或续期', async () => {
+    const client = await mountDialog('login-stopping');
+    const dialog = document.querySelector('.cz-mg-login')!;
+    expect(dialog.textContent).toContain('正在停止登录…');
+    expect(dialog.querySelector('[role="progressbar"]')?.hasAttribute('aria-valuenow')).toBe(false);
+    await act(async () => (Array.from(dialog.querySelectorAll('button')).find(b => b.textContent === '关闭')!).click());
+    await flush(4);
+    expect(document.querySelector('.cz-mg-login')).toBeNull();
+    expect(tab('Claude').textContent).toContain('登录中');
+    expect(document.querySelector('.cz-mg-pending')?.textContent).toContain('正在停止登录');
+    expect(document.querySelector('.cz-mg-pending button')).toBeNull();
+    await rowMenu('acc-claude-vm');
+    expect(item('重新登录')?.getAttribute('aria-disabled')).toBe('true');
+    expect(item('续期')).toBeUndefined();
+    expect((await client.listLogins())[0]?.stopping).toBe(true);
+  });
+
+  it.each(['waiting-code', 'duplicate', 'installing'] as const)('停止登录事件立即遮掉 %s 的旧内容，不等待回读', async scene => {
+    const client = await mountDialog(scene);
+    vi.spyOn(client, 'getLogin').mockImplementation(() => new Promise(() => {}));
+    vi.spyOn(client, 'listLogins').mockImplementation(() => new Promise(() => {}));
+    await act(async () => { client.pushFlowUpdate(client.initialFlowId!, { stopping: true }); });
+    const dialog = document.querySelector('.cz-mg-login')!;
+    expect(dialog.textContent).toContain('正在停止登录…');
+    expect(dialog.textContent).not.toMatch(/请按下方|随时|取消登录|放弃|改用|设备码|安装虚拟机/);
+    expect(dialog.querySelector('input, textarea, a, code')).toBeNull();
+  });
+
+  it.each(['列表', '详情'])('waiting 暂无提示不是停止登录，重连从%s回读停止标记，结束后显示失败', async source => {
+    const client = createMockManageClient('waiting');
+    const id = client.initialFlowId!;
+    client.pushFlowUpdate(id, { waiting: undefined });
+    let reconnect!: () => void;
+    const connected = { ...client, subscribeLoginEvents: () => () => {}, onReconnect(fn: () => void) { reconnect = fn; return () => {}; } };
+    await renderNode(<ManageDialog client={connected} initialFlowId={id} onClose={() => {}} />);
+    expect(bodyText()).toContain('请按下方提示完成登录');
+    expect(findButton('取消登录').disabled).toBe(false);
+    client.pushFlowUpdate(id, { stopping: true });
+    if (source === '列表') vi.spyOn(connected, 'getLogin').mockImplementationOnce(() => new Promise(() => {}));
+    else vi.spyOn(connected, 'listLogins').mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => reconnect());
+    expect(bodyText()).toContain('正在停止登录…');
+    client.pushFlowUpdate(id, { stopping: false, status: 'failed', error: '登录已超时' });
+    await act(async () => reconnect());
+    expect(bodyText()).toContain('登录已超时');
+    expect(bodyText()).not.toContain('正在停止登录');
+  });
+
+  it('账号类型单一 Tab 停靠点，方向键循环、首尾跳转并同步焦点与面板', async () => {
+    await mountDialog();
+    const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.cz-am-nav [role="tab"]'));
+    const stop = () => tabs.filter(t => t.tabIndex === 0).map(t => tabs.indexOf(t));
+    expect(stop()).toEqual([0]);
+    tabs[0]!.focus();
+    for (const [arrow, index] of [['ArrowUp', 7], ['ArrowRight', 0], ['ArrowDown', 1], ['End', 7], ['Home', 0], ['ArrowLeft', 7]] as const) {
+      await key(document.activeElement!, arrow);
+      expect(stop()).toEqual([index]);
+      expect(document.activeElement === tabs[index]).toBe(true);
+      expect(tabs[index]!.getAttribute('aria-selected')).toBe('true');
+      expect(document.querySelector('#cz-mg-accounts')?.getAttribute('aria-label')).toBe(tabs[index]!.querySelector('.cz-am-nav__name')?.textContent);
+    }
+  });
+
+  it('行菜单打开时方向键不能切换账号类型', async () => {
+    await mountDialog();
+    await rowMenu('default');
+    await key(tab('Claude'), 'End');
+    expect(tab('Claude').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('管理弹窗 Tab 和 Shift+Tab 仅在可停靠的控件之间循环', async () => {
+    await mountDialog();
+    const panel = document.querySelector('.cz-mg')!;
+    const stops = Array.from(panel.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, [tabindex]'))
+      .filter(el => el.tabIndex >= 0 && !el.matches(':disabled'));
+    const rects = vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList);
+    try {
+      const first = stops[0]!;
+      const last = stops.at(-1)!;
+      last.focus();
+      await key(last, 'Tab');
+      // 顶部 Radix 分段控件会把入口焦点交给当前选项。
+      expect(first.contains(document.activeElement)).toBe(true);
+      await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true })); });
+      expect(document.activeElement === last).toBe(true);
+    } finally { rects.mockRestore(); }
+  });
+
+  it.each([{}, { running: 0, boundSessions: 0, isDefault: true, nextDefault: ' ', delegateDefault: [] },
+    { running: 0, boundSessions: 0, isDefault: false, delegateDefault: ['unknown'] }])('占用字段不完整时结束检查，说明原因且禁止确认 %j', async usage => {
+    const { client, id } = removable();
+    vi.spyOn(client, 'previewRemove').mockResolvedValue({ canRemove: true, reasons: [], usage: usage as never });
+    const remove = vi.spyOn(client, 'removeAccount');
+    await mountWithClient(client);
+    await menu('移除', id);
+    expect(bodyText()).toContain('无法确认账号占用');
+    expect(bodyText()).not.toContain('正在检查占用');
+    expect(findButton('移除账号').disabled).toBe(true);
+    await clickButton('移除账号');
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it('本机默认、登录状态未知和读取登录列表期间均不能移除', async () => {
+    const { client, id, patch } = removable();
+    const ready = deferred<Awaited<ReturnType<ManageClient['listLogins']>>>();
+    client.listLogins = () => ready.promise;
+    await mountWithClient(client);
+    await rowMenu(id);
+    expect(item('移除')?.getAttribute('aria-disabled')).toBe('true');
+    await key(item('移除')!, 'Escape');
+    await act(async () => ready.resolve([]));
+    await patch({ isDefault: true });
+    await rowMenu(id);
+    expect(item('改名')).toBeUndefined();
+    expect(item('移除')?.getAttribute('aria-disabled')).toBe('true');
+    await key(item('移除')!, 'Escape');
+    await patch({ isDefault: false, login: { status: 'unknown' } as AccountRow['login'] });
+    await rowMenu(id);
+    expect(item('移除')?.getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it.each([{ running: 1 }, { active: true }, { isDefault: true }, { delegateDefault: true }])('无关行更新与整份重拉保留确认，本行变化 %j 阻止移除', async change => {
+    const { client, id, patch } = removable();
+    const check = vi.spyOn(client, 'previewRemove');
+    const remove = vi.spyOn(client, 'removeAccount');
+    await mountWithClient(client);
+    await menu('移除', id);
+    const accounts = await client.listAccounts();
+    client.listAccounts = async () => accounts.map(a => a.id === id ? { ...a } : { ...a, label: '其他行更新' });
+    await patch({ label: '备注变化' });
+    expect(bodyText()).not.toContain('账号状态已变化');
+    expect(findButton('移除账号').disabled).toBe(false);
+    expect(check).toHaveBeenCalledTimes(1);
+    await patch(change);
+    expect(findButton('移除账号').disabled).toBe(true);
+    await clickButton('移除账号');
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it('缓存运行可复核，当前空闲仍需确认；新运行状态使旧确认失效', async () => {
+    const { client, id, patch } = removable();
+    const check = vi.spyOn(client, 'previewRemove');
+    const remove = vi.spyOn(client, 'removeAccount');
+    await mountWithClient(client);
+    await patch({ running: 1 });
+    await menu('重新检查占用', id);
+    expect(check).toHaveBeenCalledWith('claude', id);
+    expect(findButton('移除账号').disabled).toBe(false);
+    await patch({ running: 2 });
+    expect(findButton('移除账号').disabled).toBe(true);
+    expect(bodyText()).toContain('账号状态已变化');
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it('复核失败、取消重开后的迟到空闲和新增登录都不能放行', async () => {
+    const { client, id } = removable();
+    const valid = await client.previewRemove('claude', id);
+    const late = deferred<typeof valid>();
+    const last = deferred<typeof valid>();
+    vi.spyOn(client, 'previewRemove').mockRejectedValueOnce(new Error('无法确认占用'))
+      .mockReturnValueOnce(late.promise).mockReturnValueOnce(last.promise);
+    let reconnect!: () => void;
+    client.onReconnect = listener => { reconnect = listener; return () => {}; };
+    const remove = vi.spyOn(client, 'removeAccount');
+    await mountWithClient(client);
+    await menu('移除', id);
+    expect(findButton('移除账号').disabled).toBe(true);
+    await clickButton('取消');
+    await menu('移除', id);
+    await clickButton('取消');
+    await menu('移除', id);
+    await act(async () => late.resolve(valid));
+    expect(findButton('移除账号').disabled).toBe(true);
+    client.listLogins = async () => [{ flowId: 'other', family: 'claude', kind: 'claude', targetAccountId: id,
+      status: 'waiting', stopping: false, mine: false, route: { place: 'host' }, accountId: null, mode: 'relogin', hasWaitingPrompt: false } as never];
+    await act(async () => reconnect());
+    await act(async () => last.resolve(valid));
+    expect(bodyText()).toContain('正在登录或换位置');
+    expect(findButton('移除账号').disabled).toBe(true);
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it('预检时锁住分类，目标移走解除锁定，迟到占用不能重开确认', async () => {
+    const { client, id, update } = removable();
+    const late = deferred<Awaited<ReturnType<ManageClient['previewRemove']>>>();
+    const old = await client.previewRemove('claude', id);
+    client.previewRemove = () => late.promise;
+    await mountWithClient(client);
+    await menu('移除', id);
+    expect(tab('Codex').disabled).toBe(true);
+    await key(tab('Claude'), 'End');
+    expect(tab('Claude').getAttribute('aria-selected')).toBe('true');
+    const accounts = await client.listAccounts();
+    client.listAccounts = async () => accounts.filter(a => a.id !== id);
+    await act(async () => update());
+    expect(tab('Codex').disabled).toBe(false);
+    await act(async () => tab('Codex').click());
+    await act(async () => late.resolve(old));
+    expect(tab('Codex').getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
+  it.each([true, false])('改名中分组变化保留输入，主动转焦后保存 %s 不抢焦点', async ok => {
+    const { client, id, update } = removable();
+    const save = deferred<void>();
+    client.setLabel = () => save.promise;
+    await mountWithClient(client);
+    await menu('改名', id);
+    const field = input('修改备注名');
+    await setInputValue(field, '分组中');
+    await key(field, 'Enter');
+    const target = findButton('分组与清理');
+    target.focus();
+    const accounts = await client.listAccounts();
+    client.listAccounts = async () => accounts.map(a => a.id === id ? { ...a, displayGroup: '新组' } : a);
+    await act(async () => update());
+    expect(input('修改备注名').value).toBe('分组中');
+    await act(async () => ok ? save.resolve() : save.reject());
+    expect(document.activeElement === target).toBe(true);
+    if (!ok) expect(input('修改备注名').value).toBe('分组中');
+  });
+
+  it.each(['保存备注名', '取消修改'])('改名时 Tab 可转到%s，组合 Esc 不退出，普通 Esc 只退出编辑', async label => {
+    const { client, id } = removable();
+    await mountWithClient(client);
+    const trigger = await menu('改名', id);
+    const field = input('修改备注名');
+    await key(field, 'Escape', true);
+    expect(input('修改备注名') === field).toBe(true);
+    const dest = findButton(label);
+    dest.focus();
+    await key(dest, 'Escape');
+    expect(input('修改备注名')).toBeNull();
+    expect(document.activeElement === trigger).toBe(true);
+  });
+
+  it.each([true, false])('改名外点后重开同一行 %s，旧提交不能关闭新草稿或拿回焦点', async same => {
+    const { client, id } = removable();
+    const late = deferred<void>();
+    client.setLabel = () => late.promise;
+    await mountWithClient(client);
+    await menu('改名', id);
+    const field = input('修改备注名');
+    await act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true })); });
+    expect(findButton('保存备注名').getAttribute('aria-disabled')).toBe('false');
+    await key(field, 'Enter');
+    const outside = findButton('分组与清理');
+    await act(async () => {
+      outside.focus();
+      outside.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      outside.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(input('修改备注名')).toBeNull();
+    expect(document.activeElement === outside).toBe(true);
+    await menu('改名', same ? id : 'default');
+    const next = input('修改备注名');
+    await setInputValue(next, '新草稿');
+    await act(async () => late.resolve());
+    expect(document.activeElement === next).toBe(true);
+    expect(next.value).toBe('新草稿');
+    await clickButton('取消修改');
+    expect(document.activeElement?.closest('[data-row]')?.getAttribute('data-row')).toBe(same ? id : 'default');
+  });
+
+  it('切类后旧改名成功不能收起或夺取新分类的草稿', async () => {
+    const client = await mountDialog();
+    const late = deferred<void>();
+    client.setLabel = () => late.promise;
+    await menu('改名');
+    await key(input('修改备注名'), 'Enter');
+    await act(async () => tab('Codex').click());
+    await menu('改名', 'acc-codex-1');
+    const next = input('修改备注名');
+    await setInputValue(next, '新分类');
+    await act(async () => late.resolve());
+    expect(input('修改备注名').value).toBe('新分类');
+    expect(document.activeElement === next).toBe(true);
+  });
+
+  it('停用的已登录订阅仍可测试，未登录和已过期不发起探测', async () => {
+    const { client, id, patch } = removable();
+    const list = await client.listAccounts();
+    client.listAccounts = async () => list.map(a => ({ ...a, disabled: true }));
+    const probe = vi.spyOn(client, 'runAction');
+    await mountWithClient(client);
+    await menu('测试连接');
+    expect(probe).toHaveBeenCalledWith('claude', 'default', 'reset-probe', undefined);
+    await rowMenu('acc-claude-relogin');
+    expect(item('测试连接')).toBeUndefined();
+    await key(item('改名')!, 'Escape');
+    await patch({ login: { status: 'loggedIn', expiresAt: 1 } as AccountRow['login'] });
+    await rowMenu(id);
+    expect(item('测试连接')).toBeUndefined();
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('订阅显示临期、推算说明、采样和探测；续期只对当前行发起', async () => {
+    const client = createMockManageClient();
+    const now = Date.now();
+    client.getAccountDisplayMeta = () => ({ row: { family: 'claude', plan: 'pro', subscribedAt: now - 86400000,
+      login: { status: 'loggedIn', expiresAt: now + 3600000 }, quota: { status: 'failed', fetchedAt: now },
+      resetProbe: { enabled: true, state: 'checking', checks: 2, window: 'weekly' },
+    } as AccountRow });
+    const start = vi.spyOn(client, 'startLogin');
+    await mountWithClient(client, { initialAccount: 'default' });
+    expect(bodyText()).toContain('登录 1 天后失效');
+    expect(bodyText()).toContain('订阅约');
+    expect(bodyText()).toContain('上次有效值');
+    expect(bodyText()).toContain('检测周窗口 2/3');
+    await menu('续期');
+    if (!start.mock.calls.length) await clickButton('开始登录');
+    expect(start.mock.calls[0]?.[0]).toMatchObject({ kind: 'claude', accountId: 'default' });
+  });
+
+  it.each([['claude', true], ['codex', true], ['agy', false]] as const)('虚拟机 %s 按原族限制分流重置探测 %s', async (kind, shouldProbe) => {
+    const client = createMockManageClient();
+    const source = client.getSnapshot().accounts.find(a => a.id === 'acc-claude-vm')!;
+    client.listAccounts = async () => [{ ...source, family: kind, kind, capabilities: DEFAULT_CAPABILITIES[kind] }];
+    client.getAccountDisplayMeta = () => ({ row: { family: kind, authMode: 'chatgpt' } as AccountRow });
+    const probe = vi.spyOn(client, 'runAction');
+    const test = vi.spyOn(client, 'testAccount');
+    await mountWithClient(client, { initialKind: kind });
+    await menu('测试连接', source.id);
+    expect(probe.mock.calls).toEqual(shouldProbe ? [[kind, source.id, 'reset-probe', undefined]] : []);
+    expect(test.mock.calls).toEqual(shouldProbe ? [] : [[kind, source.id]]);
+  });
+
+  it('订阅测试走重置探测，能力限定本机时虚拟机仅测试连通性', async () => {
+    const client = await mountDialog('default', { capabilitiesOverride: { claude: {
+      actions: [{ name: 'reset-probe', label: '仅本机探测', places: ['host'] }],
+    } } });
+    const probe = vi.spyOn(client, 'runAction');
+    const test = vi.spyOn(client, 'testAccount');
+    await menu('测试连接');
+    expect(probe).toHaveBeenCalledWith('claude', 'default', 'reset-probe', undefined);
+    await menu('测试连接', 'acc-claude-vm');
+    expect(test).toHaveBeenCalledWith('claude', 'acc-claude-vm');
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('虚拟机 Kiro 不显示额度、模型映射或通用委派默认', async () => {
+    const client = createMockManageClient('default', { capabilitiesOverride: { kiro: { actions: [{ name: 'model-map', label: '模型映射' }] } } });
+    const list = await client.listAccounts();
+    client.listAccounts = async () => list.map(a => a.kind === 'kiro' ? { ...a, delegateDefaults: [], place: 'vm', route: { place: 'vm', via: 'direct' } } : a);
+    await mountWithClient(client, { initialKind: 'kiro' });
+    const row = document.querySelector('[data-row="acc-kiro-1"]')!;
+    expect(row.querySelector('button[aria-label="在额度面板显示"]')?.hasAttribute('disabled') ?? true).toBe(true);
+    await openMenu(row.querySelector('button[title="更多操作"]')!.getAttribute('aria-label')!);
+    expect(bodyText()).not.toContain('设为委派默认');
+    await pickMenuItem('账号设置');
+    expect(bodyText()).not.toContain('账号模型映射');
+  });
+
+  it('类型非法时保留草稿，修正后只写标签；清除个人映射跟随分组', async () => {
+    const client = createMockManageClient('default', { capabilitiesOverride: { api: { actions: [
+      { name: 'api-tag', label: '类型' }, { name: 'model-map', label: '映射' },
+    ] } } });
+    client.getAccountDisplayMeta = () => ({ row: { family: 'claude', apiTag: 'team', api: { followsGroup: true } } as AccountRow });
+    const action = vi.spyOn(client, 'runAction').mockResolvedValue(undefined);
+    await mountWithClient(client, { initialKind: 'api' });
+    await menu('类型', 'acc-api-1');
+    await setInputValue(input('修改类型'), 'bad type');
+    await clickButton('保存类型');
+    expect(input('修改类型').value).toBe('bad type');
+    expect(bodyText()).toContain('类型限');
+    expect(action).not.toHaveBeenCalled();
+    await setInputValue(input('修改类型'), 'team');
+    await clickButton('保存类型');
+    expect(action).toHaveBeenCalledWith('api', 'acc-api-1', 'api-tag', { tag: 'team' });
+    await menu('账号设置', 'acc-api-1');
+    expect(bodyText()).toContain('跟随分组 · team');
+    await clickButton('账号模型映射');
+    await clickButton('跟随分组');
+    expect(action).toHaveBeenLastCalledWith('api', 'acc-api-1', 'model-map', { models: null });
+  });
+
+  it('CodeBuddy 创建主账号先确认，取消不写入，确认使用当前备注', async () => {
+    const client = createMockManageClient();
+    const source = (await client.listAccounts())[0]!;
+    client.listAccounts = async () => [{ ...source, id: 'buddy', kind: 'codebuddy', family: 'codebuddy', capabilities: DEFAULT_CAPABILITIES.codebuddy }];
+    const action = vi.spyOn(client, 'runAction').mockResolvedValue(undefined);
+    await mountWithClient(client, { initialKind: 'codebuddy' });
+    await menu('账号设置', 'buddy');
+    await setInputValue(input('备注'), '主代理');
+    await clickButton('按此备注创建主账号');
+    await clickButton('取消');
+    expect(action).not.toHaveBeenCalled();
+    await clickButton('按此备注创建主账号');
+    await clickButton('确认');
+    expect(action.mock.calls).toEqual([['codebuddy', 'buddy', 'create-main', { label: '主代理' }]]);
+    expect(bodyText()).toContain('已创建主账号');
+  });
+
+  it.each([[false, 101, '探测失败：测试请求未成功'], [true, 99, '周窗口未固定'], [false, 100, '探测告警']] as const)('告警仅按同轮观测判读：%s / %i', async (ok, at, expected) => {
+    const client = createMockManageClient();
+    client.getAccountDisplayMeta = () => ({ row: { family: 'claude', login: {}, quota: {}, resetProbe: {
+      state: 'warn', enabled: true, window: 'weekly', checks: 3, lastRun: { ok: false, window: 'weekly', at: 100 },
+      lastTest: { ok, at, ms: 100, model: 'demo' },
+    } } as AccountRow });
+    await mountWithClient(client, { initialAccount: 'default' });
+    const alert = document.querySelector('[data-row="default"] [role="alert"]')!;
+    expect(alert.textContent).toContain(expected);
+    expect(alert.textContent).not.toContain('连通 ·');
+  });
+
+  const piClient = (row?: Partial<AccountRow>) => {
+    const client = createMockManageClient('default');
+    const source = client.getSnapshot().accounts[0]!;
+    client.listAccounts = async () => [{ ...source, id: 'pi-row', kind: 'pi', family: 'pi', capabilities: {
+      ...DEFAULT_CAPABILITIES.pi, actions: [{ name: 'models-view', label: '查看模型' }, { name: 'manage-models', label: '管理模型' }],
+    } }];
+    client.getAccountDisplayMeta = () => row ? { row: { family: 'pi', ...row } as AccountRow } : undefined;
+    return client;
+  };
+
+  it.each([undefined, { authType: 'apiKey' }, { provider: 'custom' }] as const)('Pi 重登缺少原认证信息 %j 不提供任选方式或提交', async row => {
+    const client = piClient(row);
+    const start = vi.spyOn(client, 'startLogin');
+    await mountWithClient(client, { initialKind: 'pi' });
+    await menu('重新登录', 'pi-row');
+    expect(bodyText()).toContain('无法确认原登录方式，请刷新后重试');
+    expect(document.querySelector('[aria-label="登录方式"]')).toBeNull();
+    expect(findButton('开始登录').disabled).toBe(true);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('普通接口在行菜单和账号设置均可改名，本机默认均不可改名', async () => {
+    const client = createMockManageClient();
+    const id = 'acc-api-1';
+    client.getAccountDisplayMeta = (_, target) => ({ row: {
+      id: target, family: 'claude', isDefault: target === 'default', api: target === id ? {} : undefined,
+    } as AccountRow });
+    const save = vi.spyOn(client, 'setLabel').mockResolvedValue();
+    await mountWithClient(client, { initialKind: 'api' });
+    await menu('改名', id);
+    await setInputValue(input('修改备注名'), '新名');
+    await clickButton('保存备注名');
+    expect(save.mock.calls).toEqual([['api', id, '新名']]);
+    await menu('账号设置', id);
+    await setInputValue(input('备注'), '另一个名字');
+    await clickButton('保存备注');
+    expect(save.mock.calls[1]).toEqual(['api', id, '另一个名字']);
+    await act(async () => tab('Claude').click());
+    await rowMenu('default');
+    expect(item('改名')).toBeUndefined();
+    await pickMenuItem('账号设置');
+    expect(input('备注')).toBeNull();
+    expect(bodyText()).not.toContain('保存备注');
+  });
+
+  it('Pi 重登只可使用原服务商和认证方式，不提交备注', async () => {
+    const client = piClient({ provider: 'openai-codex', authType: 'oauth' });
+    const start = vi.spyOn(client, 'startLogin');
+    await mountWithClient(client, { initialKind: 'pi' });
+    await menu('重新登录', 'pi-row');
+    expect(bodyText()).toContain('重新登录时不可更改');
+    expect(document.querySelector('[aria-label="登录方式"]')).toBeNull();
+    expect(document.querySelector('.cz-mg-form')!.textContent).not.toContain('备注名');
+    await clickButton('开始登录');
+    const sent = start.mock.calls[0]?.[0];
+    expect(sent).toMatchObject({ method: 'oauth', provider: 'openai-codex', accountId: 'pi-row' });
+    expect(sent?.label).toBeUndefined();
+  });
+
+  it.each(['codex', 'kiro', 'pi'] as const)('%s 密钥输入用密码框，提交期间立即清空且禁止重复提交', async kind => {
+    const client = await mountDialog('default', {}, { initialKind: kind });
+    const pending = deferred<Awaited<ReturnType<ManageClient['startLogin']>>>();
+    const start = vi.spyOn(client, 'startLogin').mockReturnValue(pending.promise);
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    await clickButton(kind === 'pi' ? '接口密钥' : 'API Key');
+    const field = document.querySelector<HTMLInputElement>('.cz-mg-form input[type="password"]')!;
+    await setInputValue(field, 'demo');
+    await clickButton('验证并添加');
+    expect(start.mock.calls[0]?.[0].method).toBe('apiKey');
+    expect(field.value).toBe('');
+    expect(field.disabled).toBe(true);
+    expect(start).toHaveBeenCalledTimes(1);
+    await act(async () => pending.reject());
+    expect(field.value).toBe('');
+  });
+
+  it('远程 DSH 默认使用密钥，切到浏览器登录提示回调限制', async () => {
+    vi.spyOn(browserApi, 'isRemoteHost').mockReturnValue(true);
+    await mountDialog('default', {}, { initialKind: 'dsh' });
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    expect(document.querySelector('[aria-label="登录方式"] [aria-checked="true"]')?.textContent).toContain('API Key');
+    await clickButton('浏览器登录');
+    expect(bodyText()).toContain('建议使用 API Key');
+  });
+
+  it('Pi 自定义模型从账号设置读取、重试、预览和手填后仅保存指定项', async () => {
+    const client = piClient({ authType: 'custom', provider: 'custom' });
+    const run = vi.spyOn(client, 'runAction').mockRejectedValueOnce(new Error('暂不可用'))
+      .mockResolvedValueOnce({ range: 'specified', models: [] }).mockResolvedValueOnce({ range: 'auto', models: ['trial'] });
+    await mountWithClient(client, { initialKind: 'pi' });
+    await menu('账号设置', 'pi-row');
+    await clickButton('管理模型');
+    expect(bodyText()).toContain('读取失败');
+    await clickButton('重试');
+    expect(findButton('保存').disabled).toBe(true);
+    await clickButton('重新拉取');
+    expect(run).toHaveBeenLastCalledWith('pi', 'pi-row', 'models-view', { preview: true });
+    expect(bodyText()).toContain('trial');
+    await setInputValue(input('搜索模型'), 'manual');
+    await clickButton('添加');
+    await clickButton('保存');
+    expect(run).toHaveBeenLastCalledWith('pi', 'pi-row', 'manage-models', { mode: 'list', models: ['manual'] });
+  });
+
+  it('Kiro 引擎查询与安装失败可显式重试，不泄露原错', async () => {
+    const component = { id: 'kiro', installed: false } as const;
+    const check = vi.spyOn(browserApi.api, 'kiroComponents').mockRejectedValueOnce(new Error('private-detail'))
+      .mockResolvedValue({ list: [component, { id: 'kirocli', installed: true }] } as never);
+    const install = vi.spyOn(browserApi.api, 'updateComponent').mockRejectedValueOnce(new Error('private-detail'))
+      .mockResolvedValue({ ...component, installed: true, service: { state: 'stopped', enabled: false } } as never);
+    await mountDialog('default', {}, { initialKind: 'kiro' });
+    await clickButton('查看 kiro.rs / Kiro CLI 状态');
+    expect(check).toHaveBeenCalledTimes(1);
+    await clickButton('读取失败，重试');
+    expect(check).toHaveBeenCalledTimes(2);
+    await clickButton('安装');
+    expect(bodyText()).toContain('安装失败');
+    expect(bodyText()).not.toContain('private-detail');
+    await clickButton('安装');
+    expect(install.mock.calls).toEqual([['kiro'], ['kiro']]);
+    expect(bodyText()).toContain('已手动停止');
+  });
+
+  it.each(['kiro', 'codebuddy'] as const)('%s 本机导入失败阻止提交，显式重试确认可用后恢复', async kind => {
+    const client = await mountDialog('default', {}, { initialKind: kind });
+    const method = kind === 'kiro' ? 'kiroIde' : 'importLocal';
+    const check = vi.spyOn(client, 'localImports').mockRejectedValueOnce(new Error('private-detail'))
+      .mockResolvedValue([{ method, available: true, added: false }]);
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    await clickButton(kind === 'kiro' ? '导入 Kiro IDE 本机登录' : '导入本机登录');
+    expect(findButton('开始登录').disabled).toBe(true);
+    expect(bodyText()).not.toContain('private-detail');
+    await clickButton('重新检查本机导入');
+    expect(check.mock.calls).toEqual([[kind], [kind]]);
+    expect(findButton('开始登录').disabled).toBe(false);
+    expect(bodyText()).toContain('不会自动同步');
+  });
+
+  it.each([true, false])('Codex 远程 %s 对应默认方式、回调提醒和设备码进度', async remote => {
+    vi.spyOn(browserApi, 'isRemoteHost').mockReturnValue(remote);
+    const client = await mountDialog('default', {}, { initialKind: 'codex' });
+    const start = vi.spyOn(client, 'startLogin');
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    expect(document.querySelector('[aria-label="登录方式"] [aria-checked="true"]')?.textContent).toContain(remote ? '设备码登录' : '浏览器登录');
+    await clickButton('ChatGPT 浏览器登录');
+    expect(bodyText().includes('远程访问时浏览器回调')).toBe(remote);
+    await clickButton('设备码登录');
+    const hints = queryAll('.cz-mg-login p').filter(p => p.textContent?.includes('设备码登录'));
+    expect(hints).toHaveLength(1);
+    expect(hints[0]?.textContent).toBe('若未开启设备码登录，请在 ChatGPT 设置 → 安全 中开启。');
+    await clickButton('开始登录');
+    expect(start.mock.calls[0]?.[0].method).toBe('deviceAuth');
+    expect(bodyText().includes('DEMO-')).toBe(true);
+  });
+
+  it('节点页打开时焦点在管理弹窗，关闭后归还入口', async () => {
+    const client = createMockManageClient();
+    const trigger = document.createElement('button');
+    document.body.appendChild(trigger);
+    try {
+      trigger.focus();
+      await mountWithClient(client, { initialTab: 'nodes' });
+      const panel = document.querySelector('[role="dialog"][aria-label="管理账号、代理节点和虚拟机"]')!;
+      expect(panel.contains(document.activeElement)).toBe(true);
+      expect(panel.querySelector('[role="tabpanel"][aria-label="代理节点"]')).not.toBeNull();
+      await clickButton('关闭');
+      await vi.waitFor(() => expect(document.activeElement === trigger).toBe(true));
+    } finally { trigger.remove(); }
+  });
+
+  it('节点页内层 Esc 只关添加弹窗，管理面板保留并还焦', async () => {
+    await mountDialog('default', {}, { initialTab: 'nodes' });
+    const add = findButton('添加节点');
+    add.focus();
+    await clickButton('添加节点');
+    expect(queryAll('[role="dialog"]')).toHaveLength(2);
+    await key(document.activeElement!, 'Escape');
+    await vi.waitFor(() => expect(queryAll('[role="dialog"]')).toHaveLength(1));
+    expect(document.activeElement === add).toBe(true);
+  });
+
+  it('Pi 新增按认证筛选服务商，方向键循环且切换清空密钥', async () => {
+    await mountDialog('default', {}, { initialKind: 'pi' });
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    const selected = () => document.querySelector('[aria-label="登录方式"] [role="radio"][aria-checked="true"]')!;
+    expect(bodyText()).toContain('Claude Pro');
+    await key(selected(), 'ArrowRight');
+    expect(bodyText()).not.toContain('Claude Pro');
+    await setInputValue(document.querySelector<HTMLInputElement>('input[type="password"]')!, 'demo');
+    await key(selected(), 'ArrowRight');
+    expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.value).toBe('');
+    await key(selected(), 'ArrowRight');
+    expect(bodyText()).toContain('Claude Pro');
+  });
+});
+
+describe('管理操作接线', () => {
+  it('登录完成后将返回的账号设为默认', async () => {
+    const client = await mountDialog('done');
+    const set = vi.spyOn(client, 'setActive');
+    await clickButton('设为默认账号');
+    await vi.waitFor(() => expect(set).toHaveBeenCalledWith('claude', 'acc-claude-vm'));
+  });
+
+  it('额度眼睛与委派默认独立写入，委派徽标随刷新更新', async () => {
+    const client = await mountDialog();
+    const shown = vi.spyOn(client, 'setShown');
+    const delegate = vi.spyOn(client, 'setDelegateDefault');
+    const row = () => document.querySelector<HTMLElement>('[data-row="acc-claude-vm"]')!;
+    await act(async () => row().querySelector<HTMLElement>('.cz-am-eye')!.click());
+    expect(shown).toHaveBeenCalledWith('claude', 'acc-claude-vm', false);
+    await openMenu('「demo-work@example.test」更多操作');
+    await pickMenuItem('设为委派默认');
+    expect(delegate).toHaveBeenCalledWith('claude', 'acc-claude-vm');
+    expect(row().textContent).toContain('委派默认');
+  });
+
+  it('分组改名、重复清理和跨页签彻底清理使用正确的族和种类', async () => {
+    const client = createMockManageClient();
+    client.groups = async () => [{ groupId: 'g', family: 'claude', name: '原组' }];
+    client.removed = () => [{ id: 'gone', family: 'claude', kind: 'kiro', label: '旧号', removedAt: 1 }];
+    const change = vi.spyOn(client, 'changeGroup');
+    const dedupe = vi.spyOn(client, 'dedupe');
+    const purge = vi.spyOn(client, 'purge');
+    await mountWithClient(client, { initialKind: 'api' });
+    await clickButton('分组与清理');
+    await setInputValue(document.querySelector<HTMLInputElement>('[aria-label="组名"]')!, '新组');
+    await clickButton('改为新组名');
+    expect(change).toHaveBeenCalledWith({ op: 'rename', family: 'claude', groupId: 'g', name: '新组' });
+    await clickButton('分组与清理');
+    await clickButton('清理重复账号');
+    expect(dedupe).not.toHaveBeenCalled();
+    await clickButton('确认');
+    expect(dedupe).toHaveBeenCalledWith('claude');
+    await clickButton('彻底清理 · 旧号');
+    expect(purge).not.toHaveBeenCalled();
+    await clickButton('确认');
+    expect(purge).toHaveBeenCalledWith('kiro', 'gone');
+  });
+
+  it('运行中的虚拟机在真实客户端能力下没有打开内部按钮', async () => {
+    const real = createManageClient();
+    expect(real.openVm).toBeUndefined();
+    await mountWithClient({ ...createMockManageClient(), openVm: real.openVm }, { initialTab: 'vm' });
+    expect(bodyText()).toContain('运行中');
+    expect(bodyText()).not.toContain('打开虚拟机内部');
+  });
+
+  it('代理节点进入高级网络设置复用已连接模型，返回后不重复连接', async () => {
+    const topology = new TopologyModel();
+    const connect = vi.spyOn(topology, 'connect').mockReturnValue(() => {});
+    await mountWithClient({ ...createMockManageClient(), topology }, { initialTab: 'nodes' });
+    await act(async () => {
+      findButton('高级网络设置').click();
+      await import('../evolve/topology/NetworkTopology');
+    });
+    expect(document.querySelector('.cz-mg-advanced .ntc')).not.toBeNull();
+    await clickButton('返回代理节点');
+    expect(document.querySelector('.cz-mg-advanced')).toBeNull();
+    expect(connect).not.toHaveBeenCalled();
+  });
+});
+
+describe('接口账号编辑', () => {
+  const unchanged = { kind: 'api', accountId: 'acc-api-1', method: 'apiKey', route: { place: 'host' } };
+  async function editApi(knownAuth = false) {
+    const base = createMockManageClient('default');
+    if (knownAuth) base.getAccountDisplayMeta = () => ({ row: { api: { authType: 'authToken' } } as AccountRow });
+    const startLogin = vi.fn(base.startLogin);
+    const previewApiModels = vi.fn(base.previewApiModels);
+    await mountWithClient({ ...base, startLogin, previewApiModels }, { initialKind: 'api' });
+    const more = document.querySelector<HTMLButtonElement>('[data-row="acc-api-1"] [aria-haspopup="menu"]')!;
+    await act(async () => { more.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    await flush(5);
+    await pickMenuItem('重新登录');
+    const field = (type: string) => document.querySelector<HTMLInputElement>(`.cz-mg-login input[type="${type}"]`)!;
+    return { startLogin, previewApiModels, address: field('url'), secret: field('password') };
+  }
+  it('沿用原设置时预览带编号，提交省略密钥、地址和认证方式', async () => {
+    const { startLogin, previewApiModels, secret } = await editApi();
+    expect(secret.placeholder).toBe('留空则沿用原密钥');
+    expect(bodyText()).toContain('沿用原设置');
+    await clickButton('Bearer（多数兼容服务）');
+    await clickButton('沿用原设置');
+    await clickButton('改用官方地址');
+    await clickButton('沿用原地址');
+    await clickButton('预览模型');
+    expect(previewApiModels.mock.calls).toStrictEqual([[{ id: unchanged.accountId, place: 'host' }]]);
+    await clickButton('验证并保存');
+    expect(startLogin.mock.calls).toStrictEqual([[unchanged]]);
+  });
+  it('已有认证方式按快照选中，只改密钥时不提交认证方式', async () => {
+    const { startLogin, secret } = await editApi(true);
+    expect(findButton('Bearer（多数兼容服务）').getAttribute('aria-checked')).toBe('true');
+    await setInputValue(secret, 'demo');
+    await clickButton('验证并保存');
+    expect(startLogin.mock.calls).toStrictEqual([[{ ...unchanged, apiKey: 'demo' }]]);
+  });
+  it('新建仍要求密钥并提交声明的默认认证方式', async () => {
+    const base = createMockManageClient('default');
+    const startLogin = vi.fn(base.startLogin);
+    await mountWithClient({ ...base, startLogin }, { initialKind: 'api' });
+    await openMenu('新增账号');
+    await pickMenuItem('本机');
+    expect(findButton('验证并添加').disabled).toBe(true);
+    await setInputValue(document.querySelector<HTMLInputElement>('.cz-mg-login input[type="password"]')!, 'demo');
+    await clickButton('验证并添加');
+    expect(startLogin.mock.calls).toStrictEqual([[{ kind: 'api', route: { place: 'host' }, method: 'apiKey', apiKey: 'demo', extra: { authType: 'apiKey' } }]]);
+  });
+  it('换地址未填密钥时提示并阻止预览和提交，清空后传空字符串', async () => {
+    const { startLogin, previewApiModels, address, secret } = await editApi();
+    await setInputValue(address, 'https://new.example.test');
+    expect(bodyText()).toContain('更改接口地址后，请重新填写密钥');
+    expect(findButton('预览模型').disabled).toBe(true);
+    expect(findButton('验证并保存').disabled).toBe(true);
+    await setInputValue(address, '');
+    await setInputValue(secret, 'demo');
+    await clickButton('预览模型');
+    expect(previewApiModels.mock.calls).toStrictEqual([[{ id: unchanged.accountId, place: 'host', baseUrl: '', apiKey: 'demo' }]]);
+    await clickButton('验证并保存');
+    expect(startLogin.mock.calls).toStrictEqual([[{ ...unchanged, baseUrl: '', apiKey: 'demo' }]]);
+  });
+  it('改了表单后不再显示旧的预览结果，迟到的结果也不显示', async () => {
+    const { previewApiModels, address, secret } = await editApi();
+    previewApiModels.mockResolvedValueOnce({ models: ['old-model'] } as never);
+    await clickButton('预览模型');
+    expect(bodyText()).toContain('old-model');
+    await setInputValue(secret, 'demo');
+    expect(bodyText()).not.toContain('old-model');
+    let done!: (value: never) => void;
+    previewApiModels.mockReturnValueOnce(new Promise<never>(resolve => { done = resolve; }));
+    await clickButton('预览模型');
+    await setInputValue(address, 'https://new.example.test');
+    await act(async () => { done({ models: ['late-model'] } as never); });
+    await flush(5);
+    expect(bodyText()).not.toContain('late-model');
+    expect(findButton('预览模型').disabled).toBe(false);
+  });
+  it('虚拟机账号不提供模型预览', async () => {
+    await mountWithClient(createMockManageClient('default'), { initialKind: 'api' });
+    await openMenu('新增账号');
+    await pickMenuItem('直连');
+    expect(bodyText()).toContain('虚拟机账号不支持预览模型');
+    expect([...document.querySelectorAll('button')].some(b => b.textContent?.includes('预览模型'))).toBe(false);
+  });
+  it('提交新地址、密钥和选定的认证方式', async () => {
+    const { startLogin, address, secret } = await editApi();
+    await setInputValue(address, 'https://new.example.test');
+    await setInputValue(secret, 'demo');
+    await clickButton('Bearer（多数兼容服务）');
+    await clickButton('验证并保存');
+    expect(startLogin.mock.calls).toStrictEqual([[{ ...unchanged, baseUrl: 'https://new.example.test', apiKey: 'demo', extra: { authType: 'authToken' } }]]);
+  });
+});
+
+describe('登录归属与输入契约', () => {
+  it('其他界面只能查看摘要或放弃，不能拉取详情', async () => {
+    const base = createMockManageClient('resume');
+    const getLogin = vi.fn(base.getLogin);
+    const cancelLogin = vi.fn(async (id: string) => ({ status: (await base.cancelLogin(id)).status }));
+    await mountWithClient({ ...base, getLogin, cancelLogin, listLogins: async () => (await base.listLogins()).map(f => ({ ...f, mine: false })) });
+    expect(bodyText()).toContain('在其他界面登录');
+    expect(bodyText()).not.toContain('继续登录');
+    expect(getLogin).not.toHaveBeenCalled();
+    await clickButton('放弃');
+    expect(cancelLogin).toHaveBeenCalledOnce();
+    expect(await base.listLogins()).toEqual([]);
+    expect(bodyText()).not.toContain('在其他界面登录');
+  });
+  it('刷新后按 input 显示回调地址，不看 authCode；指定身份不能跳外部链接', async () => {
+    const base = createMockManageClient('resume');
+    const flow = (await base.getLogin((await base.listLogins())[0]!.flowId))!;
+    await mountWithClient({ ...base, getLogin: async () => ({ ...flow, waiting: { ...flow.waiting, authCode: 'none', input: 'callback', openIn: { profile: 'demo' } } }) });
+    await clickButton('继续登录');
+    expect(bodyText()).toContain('回调地址');
+    expect(document.querySelector('a.cz-mg-link__open')).toBeNull();
+  });
+  it('虚拟机登录给的是本服务相对地址，仍能用登录身份在内置浏览器里打开', async () => {
+    const base = createMockManageClient('resume');
+    const flow = (await base.getLogin((await base.listLogins())[0]!.flowId))!;
+    const url = `/api/manage/logins/${flow.flowId}/open`;
+    await mountWithClient({ ...base, getLogin: async () => ({ ...flow, waiting: { ...flow.waiting, authCode: 'none', input: 'none', url, openIn: { profile: 'login-agy-g1' } } }) });
+    await clickButton('继续登录');
+    const opened = vi.fn((e: Event) => e.preventDefault());
+    window.addEventListener(BROWSER_OPEN_EVENT, opened);
+    try { await clickButton('在虚拟机浏览器里打开'); } finally { window.removeEventListener(BROWSER_OPEN_EVENT, opened); }
+    expect((opened.mock.calls[0]![0] as CustomEvent).detail).toEqual({ url: window.location.origin + url, profile: 'login-agy-g1' });
+  });
+  it('网络配置读不到时本机账号照常显示，只锁住代理节点页', async () => {
+    const base = createMockManageClient('default');
+    await mountWithClient({ ...base, getEnvironment: async () => { throw new Error('虚拟机与网络不可用'); } });
+    expect(document.querySelector('[data-row="default"]')).not.toBeNull();
+    expect(bodyText()).not.toContain('读取账号列表失败');
+    await clickButton('代理节点');
+    expect(bodyText()).toContain('虚拟机与网络不可用');
+  });
+  it('网络配置先读失败、账号还没读完时收到恢复推送，不被旧的失败结果盖掉', async () => {
+    const base = createMockManageClient('default');
+    const view = await base.getEnvironment();
+    let push!: Parameters<ManageClient['subscribeState']>[0];
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    await mountWithClient({ ...base, subscribeState: l => { push = l; return () => {}; },
+      getEnvironment: async () => { throw new Error('虚拟机与网络不可用'); },
+      listAccounts: async () => { await gate; return base.listAccounts(); } });
+    await act(async () => { push(view as never); });
+    await act(async () => { release(); await gate; });
+    await clickButton('代理节点');
+    expect(document.querySelector('[data-row="default"]')).toBeNull();
+    expect(bodyText()).not.toContain('虚拟机与网络不可用');
+    expect(bodyText()).toContain(view.nodes[0]!.name);
+  });
+  it.each([['critical', 'danger'], ['warning', 'warn']] as const)('42%% %s 折叠数字与条颜色一致', async (reported, tone) => {
+    const base = createMockManageClient('default');
+    await mountWithClient({ ...base, getAccountDisplayMeta: () => ({ quotaWindows: [{ key: '5h', label: '5h', usedPercent: 42, reported, rejected: reported === 'critical', resetsAt: null }] }) });
+    await act(async () => document.querySelector<HTMLElement>('[data-row="default"] .cz-am-row__head')!.click());
+    for (const el of ['.cz-am-pct', '.cz-am-bar']) expect(document.querySelector(`[data-row="default"] ${el}`)?.getAttribute('data-tone')).toBe(tone);
+  });
+});
+
 describe('返工 2：失败恢复、并发保护与字段边界', () => {
   it('1. 取消失败后撤销取消中标记、账号页提示原因、取消期间禁止继续登录，失败后可重新打开且旧请求不覆写', async () => {
     const base = createMockManageClient('resume');
-    const pendingCancel = deferred<LoginFlowView | null>();
+    const pendingCancel = deferred<LoginFlowView>();
     const staleGet = deferred<LoginFlowView | null>();
     let getCount = 0;
 
@@ -768,7 +1783,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 取消前发出的旧 getLogin 晚到，不得自动弹窗或覆盖状态
     await act(async () => {
       staleGet.resolve({
-        flowId: 'flow-resume',
+        flowId: 'flow-resume', stopping: false,
         kind: 'claude',
         family: 'claude',
         mode: 'relogin',
@@ -858,10 +1873,10 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
 
     const client: ManageClient = {
       ...base,
-      setRoute: async (id, route, opts) => {
+      setRoute: async (kind, id, route, opts) => {
         if (setRouteShouldFail) throw new Error('节点配置写入失败');
         listShouldFail = true;
-        return base.setRoute(id, route, opts);
+        return base.setRoute(kind, id, route, opts);
       },
       listAccounts: async () => {
         if (listShouldFail) throw new Error('刷新快照超时');
@@ -1001,7 +2016,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 此时草稿 A 的 startLogin 晚到返回
     await act(async () => {
       firstStart.resolve({
-        flowId: 'flow-draft-a',
+        flowId: 'flow-draft-a', stopping: false,
         kind: 'api',
         family: 'claude',
         mode: 'add',
@@ -1044,7 +2059,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 旧重登 start 晚到返回
     await act(async () => {
       reloginStart.resolve({
-        flowId: 'flow-relogin-late',
+        flowId: 'flow-relogin-late', stopping: false,
         kind: 'claude',
         family: 'claude',
         mode: 'relogin',
@@ -1052,7 +2067,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
         targetAccountId: 'acc-claude-relogin',
         accountId: null,
         status: 'waiting',
-        waiting: { authCode: 'none', progress: '不应抢占窗口的旧重登' },
+        waiting: { authCode: 'none', input: 'none', openIn: null, progress: '不应抢占窗口的旧重登' },
         createdAt: 1,
         updatedAt: 1,
       });
@@ -1161,7 +2176,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
       startLogin: async (input) => {
         startedInputs.push(input);
         return {
-          flowId: 'flow-api-relogin',
+          flowId: 'flow-api-relogin', stopping: false,
           kind: input.kind,
           family: 'claude',
           mode: 'relogin',
@@ -1224,7 +2239,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     await act(async () => {
       setInputValue(secretAAfter, 'sk-secret-final');
     });
-    const submitBtn = findButton('验证并添加')!;
+    const submitBtn = findButton('验证并保存')!;
     expect(submitBtn.disabled).toBe(false);
     await act(async () => {
       submitBtn.click();
@@ -1243,7 +2258,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     const client: ManageClient = {
       ...base,
       getLogin: async () => ({
-        flowId: 'flow-code-check',
+        flowId: 'flow-code-check', stopping: false,
         kind: 'claude',
         family: 'claude',
         mode: 'add',
@@ -1252,10 +2267,10 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
         accountId: null,
         status: 'waiting',
         waiting: mode === 'false'
-          ? { progress: '仅浏览器完成', url: 'https://auth.example.test/no-code', authCode: 'none' }
+          ? { input: 'none', openIn: null, progress: '仅浏览器完成', url: 'https://auth.example.test/no-code', authCode: 'none' }
           : {
             progress: '请输入回调授权码',
-            authCode: 'required',
+            input: 'code', openIn: null, authCode: 'required',
             prompt: { id: 'p-code', kind: 'code', message: '粘贴回调里的授权码' },
           },
         createdAt: 1,
@@ -1298,7 +2313,7 @@ describe('慢请求与刷新穿插', () => {
         for (const fn of listeners) {
           fn({
             flowId: cur.flowId, kind: cur.kind, family: cur.family, route: cur.route, mode: cur.mode,
-            accountId: cur.accountId, status: cur.status, hasWaitingPrompt: false, hasDuplicate: false,
+            accountId: cur.accountId, status: cur.status, stopping: cur.stopping, hasWaitingPrompt: false, hasDuplicate: false,
             error: null, warning: null, updatedAt: cur.updatedAt,
           });
         }
@@ -1360,7 +2375,7 @@ describe('慢请求与刷新穿插', () => {
     const cur = (await base.getLogin(base.initialFlowId!))!;
     const ask = (prompt: NonNullable<NonNullable<LoginFlowView['waiting']>['prompt']>): LoginFlowView => ({
       ...cur, status: 'waiting', error: null, warning: null,
-      waiting: { url: `https://example.test/?s=${secret}`, userCode: secret, authCode: 'none', prompt },
+      waiting: { url: `https://example.test/?s=${secret}`, userCode: secret, input: 'none', openIn: null, authCode: 'none', prompt },
     });
     const select = ask({
       id: 'q1', kind: 'select', message: `请选择 ${secret}`,
@@ -1450,7 +2465,7 @@ describe('慢请求与刷新穿插', () => {
   });
 
   it('取消失败的原因不混进当时打开的新增窗口，关窗后在账号页显示', async () => {
-    const pendingCancel = deferred<LoginFlowView | null>();
+    const pendingCancel = deferred<LoginFlowView>();
     const client: ManageClient = { ...createMockManageClient('resume'), cancelLogin: () => pendingCancel.promise };
     await mountWithClient(client);
     await clickButton('放弃');
@@ -1471,7 +2486,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const base = createMockManageClient('default');
     const pendingRelogin = deferred<LoginFlowView>();
     const lateFlow: LoginFlowView = {
-      flowId: 'flow-late-relogin',
+      flowId: 'flow-late-relogin', stopping: false,
       kind: 'claude',
       family: 'claude',
       mode: 'relogin',
@@ -1479,7 +2494,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
       targetAccountId: 'acc-claude-relogin',
       accountId: null,
       status: 'waiting',
-      waiting: { authCode: 'none', progress: 'LATE_RELOGIN_PROGRESS', url: 'https://auth.example.test/late' },
+      waiting: { authCode: 'none', input: 'none', openIn: null, progress: 'LATE_RELOGIN_PROGRESS', url: 'https://auth.example.test/late' },
       createdAt: 1,
       updatedAt: 1,
     };
@@ -1496,8 +2511,8 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
         targetAccountId: f.targetAccountId,
         accountId: f.accountId,
         status: f.status,
-        hasWaitingPrompt: false,
-        hasDuplicate: false,
+        stopping: f.stopping, hasWaitingPrompt: false,
+        hasDuplicate: false, mine: true,
         createdAt: f.createdAt,
         updatedAt: f.updatedAt,
       })),
@@ -1558,7 +2573,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const pOk = deferred<LoginFlowView>();
     const latestServerView: LoginFlowView = {
       ...(await codeClient2.getLogin(codeFlowId2))!,
-      waiting: { progress: 'SERVER_LATEST_PROGRESS', authCode: 'required' },
+      waiting: { input: 'code', openIn: null, progress: 'SERVER_LATEST_PROGRESS', authCode: 'required' },
     };
     let reads = 0;
     codeClient2.getLogin = async () => {
@@ -1579,7 +2594,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     await act(async () => {
       pOk.resolve({
         ...latestServerView,
-        waiting: { progress: 'STALE_OP_RESULT', authCode: 'required' },
+        waiting: { input: 'code', openIn: null, progress: 'STALE_OP_RESULT', authCode: 'required' },
       });
     });
     await flush(6);
@@ -1615,7 +2630,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
       // 上一个操作结束后，忙碌提示必须消失
       await act(async () => {
         p.resolve({
-          flowId: `flow-busy-${fromDraft ? 'draft' : 'direct'}`,
+          flowId: `flow-busy-${fromDraft ? 'draft' : 'direct'}`, stopping: false,
           kind: 'claude',
           family: 'claude',
           mode: fromDraft ? 'add' : 'relogin',
@@ -1623,7 +2638,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
           targetAccountId: fromDraft ? null : 'acc-claude-relogin',
           accountId: null,
           status: 'waiting',
-          waiting: { authCode: 'none', progress: '等待中' },
+          waiting: { input: 'none', openIn: null, authCode: 'none', progress: '等待中' },
           createdAt: 1,
           updatedAt: 1,
         });
@@ -1636,7 +2651,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
 
   it('r3-5. 取消流程 A 时，流程 B 的取消按钮不受影响保持可用', async () => {
     const client = await mountDialog('default');
-    const pendingCancelA = deferred<LoginFlowView | null>();
+    const pendingCancelA = deferred<Pick<LoginFlowView, 'status'>>();
     let flowA!: LoginFlowView;
     await act(async () => {
       flowA = await client.startLogin({ kind: 'claude', route: { place: 'host' } });
@@ -1662,7 +2677,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const cancelBtnB = findButton('取消登录');
     expect(cancelBtnB.disabled).toBe(false);
 
-    await act(async () => { pendingCancelA.resolve(null); });
+    await act(async () => { pendingCancelA.resolve({ status: 'failed' }); });
     await flush(4);
   });
 
@@ -1790,7 +2805,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
 
     // 2) 失败：原账号不变
     const cFail = createMockManageClient('default');
-    const resFail = await cFail.setRoute('default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
+    const resFail = await cFail.setRoute('claude', 'default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
     expect(resFail.status).toBe('login-started');
     if (resFail.status === 'login-started') {
       cFail.simulateAuthorize(resFail.flow.flowId, { fail: '授权被拒' });
@@ -1799,7 +2814,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
 
     // 3) 取消：原账号不变
     const cCancel = createMockManageClient('default');
-    const resCancel = await cCancel.setRoute('default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
+    const resCancel = await cCancel.setRoute('claude', 'default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
     expect(resCancel.status).toBe('login-started');
     if (resCancel.status === 'login-started') {
       await cCancel.cancelLogin(resCancel.flow.flowId);
@@ -1812,7 +2827,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
         default: { existingAccountId: 'acc-claude-vm', existingPlace: 'vm', emailHint: 'd***@example.test' },
       },
     });
-    const resDup = await cDup.setRoute('default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
+    const resDup = await cDup.setRoute('claude', 'default', { place: 'vm', via: 'node', nodeId: 'node-jp' });
     expect(resDup.status).toBe('login-started');
     if (resDup.status === 'login-started') {
       const afterAuth = cDup.simulateAuthorize(resDup.flow.flowId);

@@ -83,6 +83,7 @@ export interface CleanupStagingDirsOptions {
   family: AccountFamily;
   db: Pick<AccountDatabase, 'hasReservedId' | 'hasReservedDir'>;
   activeDirs?: ReadonlySet<string>;
+  isProtected?: (id: string, dir: string) => boolean;
   /** 跳过日志回调（不输出敏感信息，只给原因与目录名） */
   onSkip?: (reason: string, name: string) => void;
   onCleaned?: (name: string) => void;
@@ -356,7 +357,12 @@ function verifyStagingForRemoval(opts: {
     return { ok: false, reason: 'db-check-failed' };
   }
   if (reserved) return { ok: false, reason: 'registered-or-tombstone' };
-  if (opts.isProtected?.(id, absDir)) return { ok: false, reason: 'protected' };
+  try {
+    if (opts.isProtected?.(id, absDir)) return { ok: false, reason: 'protected' };
+  } catch {
+    console.warn(`[login-staging] ${opts.family} 读取目录占用失败，保留暂存目录`);
+    return { ok: false, reason: 'protection-check-failed' };
+  }
 
   // 紧挨删除前二次核对，防止检查期间目录被替换、重新挂链或篡改标记
   const recheckedRoot = verifiedRoot(rootInfo.base);
@@ -521,6 +527,7 @@ export function cleanupStagingDirs(opts: CleanupStagingDirsOptions): CleanupStag
         family,
         db,
         activeKeys,
+        isProtected: opts.isProtected,
         requireMarker: true,
         rootInfo,
       });

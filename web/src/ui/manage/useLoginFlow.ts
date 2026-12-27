@@ -4,6 +4,7 @@
 // 敏感信息（登录地址、授权码、设备码、密钥、邮箱提示）仅存在组件内存，绝不写入日志、本地存储或错误回显。
 // 脱敏规则：本页打开期间提交过的敏感值都登记在 secretsRef（只在内存，卸载即清）；
 // 服务端返回的任何文字（流程视图、列表摘要、各类错误）进入状态或返回给调用方之前，一律经 cleanText / cleanView / cleanSummary。
+import { discardProfileBinding } from '../sidebar/authProfile';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   LoginFlowSummary,
@@ -72,6 +73,11 @@ function cleanFields<T>(value: T, cleanText: (text: string) => string): T {
   ) as T;
 }
 
+function markStopping(view: LoginFlowView | null, update: Pick<LoginFlowView, 'flowId' | 'updatedAt'>) {
+  return view?.flowId === update.flowId && view.updatedAt <= update.updatedAt
+    ? { ...view, stopping: true, updatedAt: update.updatedAt, waiting: undefined, duplicate: undefined } : view;
+}
+
 export interface StartLoginOptions {
   /** 来自草稿弹窗时传入其占有的窗口编号；未传时（如直接重登）自动推进新窗口编号 */
   windowGen?: number;
@@ -85,6 +91,7 @@ export interface UseLoginFlowResult {
   flows: LoginFlowSummary[];
   /** 登录列表读取失败原因（首次失败或刷新失败时在账号页展示，保留旧列表） */
   listError: string | null;
+  listReady: boolean;
   /** 当前弹窗展示的 flowId；null 表示窗口关闭 */
   openFlowId: string | null;
   /** 当前弹窗展示的完整流程视图（仅存组件内存） */
@@ -133,6 +140,7 @@ export interface UseLoginFlowResult {
 
 export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const [flows, setFlows] = useState<LoginFlowSummary[]>([]);
+  const [listReady, setListReady] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [openFlowId, setOpenFlowId] = useState<string | null>(null);
   const [activeFlow, setActiveFlow] = useState<LoginFlowView | null>(null);
@@ -146,6 +154,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
+  const foreign = useRef(new Set<string>());
   const openFlowIdRef = useRef<string | null>(null);
   openFlowIdRef.current = openFlowId;
 
@@ -183,6 +192,8 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     setCancellingIds(new Set(cancellingFlowsRef.current));
   }, []);
 
+  // 重登可接回同一账号正在进行的换位置登录，只核对账号与类型，不要求模式相同。
+  const displayedFlow = useRef<Pick<LoginFlowView, 'flowId' | 'targetAccountId' | 'kind'> | null>(null);
   const adoptFlowView = useCallback((
     flowId: string,
     seq: number,
@@ -196,6 +207,13 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     if (seq < lastApplied) return false;
     appliedFlowSeqRef.current.set(flowId, seq);
 
+    const previous = displayedFlow.current;
+    if (view && (view.flowId !== flowId || (previous?.flowId === flowId
+      && (view.mode === 'add' || previous.targetAccountId !== view.targetAccountId || previous.kind !== view.kind)))) {
+      setLoadingFlow(false);
+      setError('登录进度与当前账号不符，请刷新后重试');
+      return false;
+    }
     if (reopenWindow) {
       openFlowIdRef.current = flowId;
       setOpenFlowId(flowId);
@@ -203,6 +221,8 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
     if (openFlowIdRef.current === flowId) {
       setLoadingFlow(false);
+      displayedFlow.current = view && view.mode !== 'add'
+        ? { flowId, kind: view.kind, targetAccountId: view.targetAccountId } : null;
       setActiveFlow(view);
       if (!view) {
         openFlowIdRef.current = null;
@@ -220,7 +240,17 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       if (!mountedRef.current) return;
       if (seq < appliedListSeqRef.current) return;
       appliedListSeqRef.current = seq;
+      foreign.current = new Set(list.filter(f => f.mine === false).map(f => f.flowId));
+      if (openFlowIdRef.current && foreign.current.has(openFlowIdRef.current)) {
+        ++windowGenRef.current;
+        openFlowIdRef.current = null;
+        setOpenFlowId(null); setLoadingFlow(false); setActiveFlow(null);
+        setNotice('请在发起登录的界面继续');
+      }
       setFlows(list.map(cleanSummary));
+      const stopping = list.find(f => f.flowId === openFlowIdRef.current && f.stopping);
+      if (stopping) setActiveFlow(view => markStopping(view, stopping));
+      setListReady(true);
       setListError(null);
     } catch (e) {
       if (!mountedRef.current) return;
@@ -235,12 +265,21 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     flowId: string,
     isPoll = false,
     expectedGen = windowGenRef.current,
+    expectedAccount?: StartLoginInput,
   ): Promise<LoginFlowView | null> => {
     const seq = ++nextReqSeqRef.current;
     try {
       const view = cleanView(await client.getLogin(flowId));
       if (!mountedRef.current) return null;
       if (windowGenRef.current !== expectedGen) return null;
+      if (seq < (appliedFlowSeqRef.current.get(flowId) ?? 0)) return null;
+      if (expectedAccount?.accountId && view && (view.mode === 'add' || view.targetAccountId !== expectedAccount.accountId || view.kind !== expectedAccount.kind || view.flowId !== flowId)) {
+        openFlowIdRef.current = null;
+        setOpenFlowId(null);
+        setActiveFlow(null);
+        setError('登录进度与当前账号不符，请刷新后重试');
+        return null;
+      }
       const adopted = adoptFlowView(flowId, seq, view, expectedGen);
       if (adopted && isPoll) setPollError(null);
       return view;
@@ -250,6 +289,13 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       const lastApplied = appliedFlowSeqRef.current.get(flowId) ?? 0;
       if (seq < lastApplied) return null;
       if (openFlowIdRef.current === flowId) {
+        if (e && typeof e === 'object' && 'code' in e && e.code === 'login-owned-elsewhere') {
+          ++windowGenRef.current;
+          openFlowIdRef.current = null;
+          setOpenFlowId(null); setActiveFlow(null); setLoadingFlow(false);
+          setNotice('请在发起登录的界面继续');
+          return null;
+        }
         if (!isPoll) setLoadingFlow(false);
         const message = cleanText(errorMessage(e));
         if (isPoll) setPollError(message);
@@ -261,15 +307,34 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
 
   useEffect(() => {
     mountedRef.current = true;
-    void refreshList();
+    // 等同一轮的状态订阅重建客户端生命周期，避免 StrictMode 重挂时沿用已取消的信号。
+    let disposed = false;
+    void Promise.resolve().then(() => { if (!disposed) void refreshList(); });
     const unsub = client.subscribeLoginEvents((event) => {
+      // 停止后不能再提交旧提示。先封住交互，不等列表和详情回读。
+      if (event.stopping) {
+        appliedListSeqRef.current = ++nextListSeqRef.current;
+        setFlows(list => list.map(f => f.flowId === event.flowId && f.updatedAt <= event.updatedAt
+          ? { ...f, stopping: true, updatedAt: event.updatedAt } : f));
+        if (openFlowIdRef.current === event.flowId) {
+          appliedFlowSeqRef.current.set(event.flowId, ++nextReqSeqRef.current);
+          setActiveFlow(view => markStopping(view, event));
+        }
+      }
       void refreshList();
       if (openFlowIdRef.current === event.flowId && !cancellingFlowsRef.current.has(event.flowId)) {
         void fetchFlow(event.flowId, true, windowGenRef.current);
       }
     });
+    const offReconnect = client.onReconnect(() => {
+      void refreshList();
+      const id = openFlowIdRef.current;
+      if (id && !cancellingFlowsRef.current.has(id)) void fetchFlow(id, true);
+    });
     return () => {
+      disposed = true;
       mountedRef.current = false;
+      offReconnect();
       unsub();
     };
   }, [client, refreshList, fetchFlow]);
@@ -278,7 +343,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const shouldPoll = !!openFlowId
     && !!activeFlow
     && activeFlow.flowId === openFlowId
-    && (activeFlow.status === 'installing' || activeFlow.status === 'preparing' || activeFlow.status === 'waiting');
+    && (activeFlow.stopping || activeFlow.status === 'installing' || activeFlow.status === 'preparing' || activeFlow.status === 'waiting');
 
   useEffect(() => {
     if (!shouldPoll || !openFlowId) return;
@@ -360,6 +425,10 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   }, []);
 
   const open = useCallback(async (flowId: string): Promise<LoginFlowView | null> => {
+    if (foreign.current.has(flowId)) {
+      setNotice('请在发起登录的界面继续');
+      return null;
+    }
     // 取消进行中禁止重新打开该流程
     if (cancellingFlowsRef.current.has(flowId)) return null;
     setError(null);
@@ -409,6 +478,10 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     try {
       const view = cleanView(await client.startLogin(input))!;
       if (!mountedRef.current) return null;
+      if (input.accountId && (view.mode !== 'relogin' || view.kind !== input.kind || view.targetAccountId !== input.accountId)) {
+        if (windowGenRef.current === gen) setError('登录进度与当前账号不符，请刷新后重试');
+        return null;
+      }
       // 仅当窗口编号仍属于本次启动时才弹出并展示，否则只刷新列表让用户在后台看到
       adoptFlowView(view.flowId, seq, view, gen, true);
       void refreshList();
@@ -420,6 +493,8 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
           void refreshList();
           return null;
         }
+        // 接回请求返回前广播也可能触发读取，先登记预期目标，避免旁路接管。
+        if (input.accountId) displayedFlow.current = { flowId: inProgress.flowId, kind: input.kind, targetAccountId: input.accountId };
         setActiveFlow((prev) => (prev?.flowId === inProgress.flowId ? prev : null));
         setLoadingFlow(true);
         openFlowIdRef.current = inProgress.flowId;
@@ -427,7 +502,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
           setOpenFlowId(inProgress.flowId);
           setError(null);
         }
-        const existing = await fetchFlow(inProgress.flowId, false, gen);
+        const existing = await fetchFlow(inProgress.flowId, false, gen, input);
         if (mountedRef.current && windowGenRef.current === gen) {
           setLoadingFlow(false);
         }
@@ -477,6 +552,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     }
     try {
       await client.cancelLogin(flowId);
+      discardProfileBinding(flowId);
     } catch (e) {
       if (mountedRef.current) setCancelError(cleanText(errorMessage(e)));
     } finally {
@@ -518,6 +594,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     cleanText,
     flows,
     listError,
+    listReady,
     openFlowId,
     activeFlow,
     loadingFlow,

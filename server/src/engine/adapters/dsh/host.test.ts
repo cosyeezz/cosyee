@@ -14,7 +14,7 @@ const entry = (id: string, o: Partial<DshAccountEntry> = {}): DshAccountEntry =>
   ({ id, label: '', plan: null, loggedIn: true, active: false, isDefault: false, running: 0, ...o });
 
 function setup(rows: DshAccountEntry[], o: Partial<DshHostOptions> = {}, wallets: DshWallet[] = []) {
-  const list = vi.fn(() => ({ installed: true, list: rows, login: null }) as never);
+  const list = vi.fn(() => ({ installed: true, list: rows }) as never);
   const host = createDshHost({ machine: 'local', accounts: { list, accountFor: id => ({ id, dir }),
     quotaSnapshots: () => [{ id: 'a', label: 'a', quota: { wallets, available: true, fetchedAt: 1 } }] }, ...o });
   return { host, list };

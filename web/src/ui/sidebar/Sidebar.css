@@ -699,8 +699,6 @@
 .cz-sidebar__acct-tag { flex: none; font-size: var(--fs-xs); color: var(--text-3); }
 .cz-sidebar__acct-note { padding: 6px var(--sp-2); font-size: var(--fs-xs); line-height: 1.5; color: var(--text-3); }
 .cz-sidebar__acct-note--error { color: var(--danger); }
-.cz-acct-dup { display: flex; flex-direction: column; gap: 2px; }
-.cz-acct-dup__line { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; }
 .cz-sidebar__acct-confirm {
   margin: var(--sp-1) 0 0;
   padding: var(--sp-2);
@@ -1382,7 +1380,6 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
   color: var(--text-2);
 }
 .cz-acct-mgr__note.cz-kiro-eng { border-top: 0; padding-top: 4px; gap: 2px; }
-.cz-acct-dup__line > span:first-child { flex: 1; min-width: 0; }
 .cz-kiro-eng__note { color: var(--text-3); }
 
 /* 账号卡片：名字 + 套餐 / 副标题 | 状态标签，下面依次是日期、全部额度、操作按钮 */

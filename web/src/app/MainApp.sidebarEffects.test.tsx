@@ -108,7 +108,7 @@ describe('主会话轮末额度', () => {
     vi.spyOn(socket, 'acquire').mockReturnValue(() => {});
     vi.spyOn(socket, 'send').mockImplementation(() => {});
     vi.spyOn(socket, 'on').mockImplementation(fn => { listeners.add(fn); return () => { listeners.delete(fn); }; });
-    const state = { installed: true, duplicates: 0, login: null };
+    const state = { installed: true, duplicates: 0 };
     const snapshot: AccountSnapshot = {
       revision: 1, rows: rows.map(row => ({ ...row, unifiedQuota: row.unifiedQuota.windows.length ? row.unifiedQuota : mockQuota(row) })), removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
       families: { claude: state, agy: state, codex: state, dsh: state, pi: state,

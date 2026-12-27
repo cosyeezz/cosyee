@@ -11,6 +11,7 @@ import { AccountDatabase } from './database.js';
 import { AgyAccounts } from './agy.js';
 import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createAgyAdapter } from './adapters/index.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade } from './facade.js';
 import { createRouteResolver } from './route.js';
 import { isolatedAccountsRoot } from './isolated.js';
@@ -47,7 +48,7 @@ function setup(timeout = 5000) {
   const changed = vi.fn();
   const manager = new AgyAccounts({ store, onChanged: changed, resolveAgy: () => 'fake',
     spawnLogin: (_, args) => spawn(path.join(args[args.indexOf('--gemini-dir') + 1]!, args[args.indexOf('--app-data-dir') + 1]!)),
-    vmLogin: { ready: () => false, start: async id => {
+    vmLogin: { start: async id => {
       const child = spawn(path.join(isolatedAccountsRoot('agy'), id));
       return { child, stop: async () => { child.kill(); }, exited: new Promise(resolve => child.once('close', code => resolve({ code, signal: null }))) } as never;
     }, page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; } } });
@@ -55,11 +56,11 @@ function setup(timeout = 5000) {
   const mapped = loginDeps('agy', manager, db);
   const adapter = createAgyAdapter({ ...mapped, rootDir,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
-  const facade = createAccountFacade({ db, loginTimeoutMs: timeout, adapters: { agy: adapter } as Record<AccountKind, AccountAdapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { agy: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'agy', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
-    onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
+    management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
     readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
   close = async () => {
     await facade.dispose(); manager.dispose(); db.close();
@@ -85,7 +86,7 @@ it.each(['失败', '取消', '超时', '重启'])('agy 新增%s不改默认账�
   await h.wait(flowId, 'waiting');
   expect(hasStagingMarker(h.dir)).toBe(true);
   expect(h.db.snapshot()).toEqual(before);
-  expect(() => h.manager.startLogin({})).toThrow(/已有/);
+  await expect(h.manager.beginAccountLogin(h.ctx)).rejects.toThrow(/已有/);
   if (mode === '失败') h.finish(1);
   if (mode === '取消') await h.facade.cancelLogin(flowId);
   if (mode === '重启') {
@@ -100,6 +101,19 @@ it.each(['失败', '取消', '超时', '重启'])('agy 新增%s不改默认账�
   expect(h.db.snapshot()).toEqual(before);
   expect(h.changed).not.toHaveBeenCalled();
   expect(h.facade.activeStagingDirs().size).toBe(0);
+});
+
+it('agy 登记身份缺失时仍按当前令牌拒绝重复添加', async () => {
+  const h = setup();
+  const first = h.start();
+  await h.wait(first.flowId, 'waiting'); h.finish();
+  const id = await h.wait(first.flowId, 'done');
+  h.db.write([{ op: 'patch', key: { family: 'agy', id }, patch: { identityHash: null } }]);
+  const next = h.start();
+  await h.wait(next.flowId, 'waiting'); h.finish();
+  await h.wait(next.flowId, 'failed');
+  expect(h.facade.getLogin(next.flowId)?.error).toContain('已经添加');
+  expect(fs.existsSync(h.dir)).toBe(false);
 });
 
 it('agy 只在提交后设为默认，重登换入失败恢复文件', async () => {
@@ -184,17 +198,22 @@ it('agy 虚拟机备份第二个文件失败时，两个原件均保留', async 
   expect(h.changed).toHaveBeenCalledTimes(1);
 });
 
-it('agy 旧入口对照并阻止新入口', async () => {
+it('agy 取消后可再登录，新句柄仍拒绝并发启动', async () => {
   const h = setup();
   const first = h.start();
   await h.wait(first.flowId, 'waiting');
+  expect(h.facade.listLogins()).toMatchObject([{ flowId: first.flowId, status: 'waiting' }]);
   await h.facade.cancelLogin(first.flowId);
-  const old = h.manager.startLogin({ label: 'note' });
-  expect(old.status).toBe('starting');
+  expect(h.facade.listLogins()).toEqual([]);
+  const next = h.start();
+  expect(next.status).toBe('preparing');
+  expect(h.facade.listLogins()).toMatchObject([{ flowId: next.flowId, status: 'preparing' }]);
+  await h.wait(next.flowId, 'waiting');
   await expect(h.manager.beginAccountLogin({ ...h.ctx, signal: new AbortController().signal })).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
   h.finish();
   const id = path.basename(h.dir);
-  expect(h.manager.getLogin(old.loginId)).toMatchObject({ status: 'done', accountId: id });
+  expect(await h.wait(next.flowId, 'done')).toBe(id);
+  expect(h.facade.listLogins()).toEqual([]);
   expect(h.db.get({ family: 'agy', id })).toMatchObject({ label: 'note', dir: h.dir });
   expect(h.changed).toHaveBeenCalledTimes(1);
 });
@@ -219,8 +238,9 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   h.finish();
   if (mode !== '空') {
     await h.wait(flowId, 'duplicate');
-    const other = h.manager.startLogin({});
-    h.manager.cancelLogin(other.loginId);
+    const other = h.start();
+    await h.wait(other.flowId, 'waiting');
+    await h.facade.cancelLogin(other.flowId);
     await new Promise(resolve => setImmediate(resolve));
     if (mode === '回滚') {
       const write = h.db.write.bind(h.db);

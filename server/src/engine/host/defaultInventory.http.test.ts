@@ -111,7 +111,7 @@ async function setup() {
   let port = 0;
   const handler = createHandler({
     port: () => port, version: 'test', webDist: null, store, workspaces, accounts, authToken: token, agentToken,
-    sessions: {}, manager: {}, sessionActivity: {}, account: { get: async () => null }, usage: { get: async () => null },
+    sessions: {}, manager: {}, sessionActivity: {}, usage: { get: async () => null },
     engineApi: { get registry() { return registry(); }, ownsChat: (id: string) => id === 'live', defaultInventory: inventory },
   } as unknown as HttpDeps);
   const server = http.createServer((req, res) => void handler(req, res));

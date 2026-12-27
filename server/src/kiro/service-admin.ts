@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ApiModelListing, ApiModelMap, KiroBalance, KiroLoginMethod } from '@cosyee/shared';
 import { API_FILE, type ApiConfig, type KiroAccountMeta, cleanKiroEmail, hasKiroCredential, isLegacyKiro, isVmKiro, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
+import { waitForProbe } from '../accounts/shared-probe.js';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
 import { recordKiroBalanceSnapshot } from '../ledger/collect/kiro.js';
 import { delegateQuota } from '../delegate/quota.js';
@@ -28,20 +29,22 @@ export interface KiroAccountAdminOptions {
   onInfoChanged?: (accountId: string, generation?: number) => void;
 }
 
-export interface AddAccountParams {
+interface CredentialParams {
   accountId: string;
   dir: string;
   method: KiroLoginMethod;
   enterprise?: { startUrl: string; region: string };
   cred: KiroCredentialEntry;
-  signal?: AbortSignal;
-  emailTaken?: (email: string) => boolean;
-  beforeCommit?(meta: KiroAccountMeta): Promise<void>;
-  staged?(meta: KiroAccountMeta, models?: ApiModelMap): Promise<void>;
-  commit: (models?: ApiModelMap) => void;
+  signal: AbortSignal;
 }
 
-export interface ReloginParams extends AddAccountParams {
+interface AddAccountParams extends CredentialParams {
+  staged(meta: KiroAccountMeta, models?: ApiModelMap): Promise<void>;
+}
+
+interface ReloginParams extends CredentialParams {
+  beforeCommit(meta: KiroAccountMeta): Promise<void>;
+  commit(models?: ApiModelMap): void;
   recheck: () => void;
 }
 
@@ -265,27 +268,24 @@ export class KiroAccountAdmin {
   }
 
   /** 同步提交窗口内才换私有文件；SQL 抛错恢复原字节，恢复失败时不能删除可能仍被引用的新凭据。 */
-  private commit(p: AddAccountParams, next: ApiConfig, models: ApiModelMap | undefined, original?: ApiConfig): void {
+  private commit(p: ReloginParams, next: ApiConfig, models: ApiModelMap | undefined, original: ApiConfig): void {
     const file = path.join(p.dir, API_FILE);
-    const before = original ? fs.readFileSync(file) : undefined;
-    if (original) requireOwnership(sameBinding(original, readApiConfig(p.dir)));
-    else requireOwnership(!fs.lstatSync(file, { throwIfNoEntry: false }));
+    const before = fs.readFileSync(file);
+    requireOwnership(sameBinding(original, readApiConfig(p.dir)));
     try {
       writeApiConfig(p.dir, next);
       p.commit(models);
     } catch {
-      if (before) {
-        try { writeFileAtomic(file, before, 0o600); } catch { throw new Error('恢复 Kiro 原配置失败，需人工核对'); }
-      }
+      try { writeFileAtomic(file, before, 0o600); } catch { throw new Error('恢复 Kiro 原配置失败，需人工核对'); }
       throw new Error('Kiro 账号登记失败');
     }
   }
 
   /** 新建、旧格式迁移只接管本次新建的组；409 不能证明既有资源属于本次登录。 */
-  async addAccount(p: AddAccountParams, legacy?: ApiConfig, recheck?: () => void): Promise<KiroAccountMeta> {
+  async addAccount(p: AddAccountParams | ReloginParams, legacy?: ApiConfig): Promise<KiroAccountMeta> {
     const id = p.accountId;
     const created: Owned = { group: false };
-    const check = () => { p.signal?.throwIfAborted(); recheck?.(); };
+    const check = () => { p.signal.throwIfAborted(); if ('recheck' in p) p.recheck(); };
     try {
       check();
       requireOwnership(ACCOUNT_ID_RE.test(id) && id !== 'default' && id !== 'tailnet');
@@ -305,17 +305,20 @@ export class KiroAccountAdmin {
       created.key = kj.id;
       const email = await this.credentialEmail(credentialId, id);
       check();
-      if (email && p.emailTaken?.(email)) throw new Error(KIRO_DUP_MESSAGE);
       const meta: KiroAccountMeta = { method: p.method, ...p.enterprise, credentialId, keyId: kj.id, ...(email ? { email } : {}) };
       const models = await this.fetchMap(kj.key);
       check();
-      if (p.beforeCommit) { await p.beforeCommit(meta); check(); }
       const next = { baseUrl: this.proxy.baseUrl(), apiKey: kj.key, authType: 'apiKey' as const, kiro: meta };
-      if (p.staged && !legacy) {
+      if ('staged' in p) {
         requireOwnership(!fs.lstatSync(path.join(p.dir, API_FILE), { throwIfNoEntry: false }));
         writeApiConfig(p.dir, next);
         await p.staged(meta, models);
-      } else this.commit(p, next, models, legacy);
+      } else {
+        if (!legacy) throw new Error('账号状态已变化');
+        await p.beforeCommit(meta);
+        check();
+        this.commit(p, next, models, legacy);
+      }
       return meta;
     } catch (e) {
       if (created.group && await this.reclaim(id, created, () => {
@@ -338,7 +341,7 @@ export class KiroAccountAdmin {
     if (!api?.kiro) throw new HttpError(400, '不是 Kiro 账号');
     if (isVmKiro(api.kiro)) throw new HttpError(409, VM_KIRO);
     if (isLegacyKiro(api.kiro)) {
-      const meta = await this.addAccount(p, api, p.recheck);
+      const meta = await this.addAccount(p, api);
       this.archiveLegacy(p.dir);
       return meta;
     }
@@ -358,8 +361,7 @@ export class KiroAccountAdmin {
         check();
         await this.verifyBalance(added, p.method);
         check();
-        const email = await this.credentialEmail(added, id) ?? (p.beforeCommit ? undefined : old.email);
-        if (email && p.emailTaken?.(email)) throw new Error(`${KIRO_DUP_MESSAGE}，原登录状态未改变`);
+        const email = await this.credentialEmail(added, id);
         meta = { method: p.method, ...p.enterprise, credentialId: added, keyId: old.keyId, ...(email ? { email } : {}) };
       }
       check();
@@ -367,7 +369,8 @@ export class KiroAccountAdmin {
       const state = await this.inspect(id, { ...owned, keepCredential: added ?? undefined }, check);
       requireOwnership(state.key && state.credential && (added === null || state.kept));
       check();
-      if (p.beforeCommit) { await p.beforeCommit(meta); check(); }
+      await p.beforeCommit(meta);
+      check();
       if (added === null) {
         // 复用原凭据时无需替换私有文件，保留原始字节和登录方式。
         try { p.commit(models); } catch { throw new Error('Kiro 账号登记失败'); }
@@ -462,16 +465,18 @@ export class KiroAccountAdmin {
   }
 
   /** 账号可用的模型 id（映射表下拉用，Claude 模型已换成官方 id）；拉不到抛 HttpError */
-  async listModels(dir: string): Promise<ApiModelListing> {
+  async listModels(dir: string, signal?: AbortSignal): Promise<ApiModelListing> {
+    signal?.throwIfAborted();
     const api = readApiConfig(dir);
     if (!api?.kiro) throw new HttpError(400, '不是 Kiro 账号');
     if (isVmKiro(api.kiro)) throw new HttpError(409, VM_KIRO);
     if (isLegacyKiro(api.kiro)) throw new HttpError(409, '这是旧版的 Kiro 账号，请重新登录');
-    await this.proxy.ready();
+    await waitForProbe(this.proxy.ready(), signal);
+    signal?.throwIfAborted();
     const port = this.proxy.port();
     if (!port) throw new HttpError(503, 'kiro.rs 服务没有在运行');
     try {
-      const ids = await fetchKiroModels(port, api.apiKey, this.opts.fetch ?? this.proxy.fetchFn());
+      const ids = await fetchKiroModels(port, api.apiKey, this.opts.fetch ?? this.proxy.fetchFn(), signal);
       return { url: `http://127.0.0.1:${port}/v1/models`, models: [...new Set(ids.map(officialModelId))] };
     } catch (e) {
       throw new HttpError(502, sanitizeKiroError(e));

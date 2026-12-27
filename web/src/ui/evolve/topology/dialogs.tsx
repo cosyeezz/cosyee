@@ -342,7 +342,7 @@ export interface VmProps {
   onClose: () => void;
 }
 
-function VmPolicyForm() {
+export function VmPolicyForm({ service = api }: { service?: Pick<typeof api, 'vmPolicy' | 'saveVmPolicy'> }) {
   const [policy, setPolicy] = useState<VmPolicyView>();
   const [minutes, setMinutes] = useState('');
   const [resident, setResident] = useState(false);
@@ -359,7 +359,7 @@ function VmPolicyForm() {
   }
   useEffect(() => {
     const controller = new AbortController();
-    api.vmPolicy(controller.signal).then(data => {
+    service.vmPolicy(controller.signal).then(data => {
       if (!controller.signal.aborted) accept(data);
     }).catch(e => {
       if (controller.signal.aborted) return;
@@ -381,7 +381,7 @@ function VmPolicyForm() {
     setBusy(true);
     setError('');
     try {
-      accept(await api.saveVmPolicy({ idleMinutes, resident }));
+      accept(await service.saveVmPolicy({ idleMinutes, resident }));
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存失败，请重试');
     } finally { setBusy(false); }

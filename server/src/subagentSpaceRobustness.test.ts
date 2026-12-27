@@ -143,13 +143,18 @@ function makeAccounts(store?: StateStore) {
   return { store: st, accounts, events, proc: () => proc!, env: () => env! };
 }
 
-function addClaudeAccount(a: ReturnType<typeof makeAccounts>, uuid: string, name: string, expiresAt = 2000) {
-  const login = a.accounts.startLogin({ label: name });
+async function addClaudeAccount(a: ReturnType<typeof makeAccounts>, uuid: string, name: string, expiresAt = 2000) {
+  const { loginFacade } = await import('./accounts/managerLoginTestHelper.js');
+  const h = loginFacade('claude', a.accounts, a.store.accountDb);
+  const login = h.start({ label: name });
+  await vi.waitFor(() => expect(a.env()).toBeTruthy());
   const dir = a.env().CLAUDE_CONFIG_DIR!;
   writeCreds(dir, { accessToken: `acc-${name}`, refreshToken: `ref-${name}`, expiresAt });
   writeClaudeJson(dir, { accountUuid: uuid, displayName: name, emailAddress: `${name}@x.test` });
   a.proc().exit(0);
-  return { id: a.accounts.getLogin(login.loginId).accountId!, dir };
+  const id = (await h.wait(login, 'done')).accountId!;
+  await h.facade.dispose();
+  return { id, dir };
 }
 
 describe('1. 双向令牌同步健壮性', () => {
@@ -412,7 +417,7 @@ describe('3. 账号选择与 Claude / Antigravity 互不干扰', () => {
     const store = stores.track(new StateStore(path.join(tmp, 'shared-state.json')));
     store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
     const a = makeAccounts(store);
-    const work = addClaudeAccount(a, 'u-work', 'Work', 2000);
+    const work = await addClaudeAccount(a, 'u-work', 'Work', 2000);
 
     // 构造一个 Agy 账号
     const agyDir = path.join(agyRoot, 'agy001');

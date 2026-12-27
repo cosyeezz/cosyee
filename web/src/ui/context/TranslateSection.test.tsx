@@ -401,7 +401,7 @@ describe('TranslateSection（辅助模型统一配置）', () => {
       login: { status: 'loggedIn', lastLoginAt: 1, checkedAt: null, expiresAt: null },
       quota: { status: 'unavailable', value: null, fetchedAt: null, checkedAt: null },
     };
-    const family = { installed: true, duplicates: 0, login: null };
+    const family = { installed: true, duplicates: 0 };
     const snapshot = vi.spyOn(api, 'accountSnapshot').mockResolvedValue({
       revision: 1, rows: [row], removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
       families: { claude: family, agy: family, codex: family, dsh: family, pi: family,

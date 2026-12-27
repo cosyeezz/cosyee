@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { Accounts } from './accounts/index.js';
 import { CodexCli } from './delegate/codexCli.js';
@@ -29,6 +30,8 @@ describe.skipIf(!live)('Codex 真实本机冒烟', () => {
       readRateLimits: (o) => runtime!.codexRateLimits(o.account.id, o.signal),
     });
     accounts.init();
+    vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', path.join(tmp, 'codex-accounts'));
+    const { start, facade } = loginFacade('codex', accounts, store.accountDb);
     runtime = createLocalDualRuntime({
       database: path.join(tmp, 'engine.sqlite'),
       accounts: claudeAccounts,
@@ -49,20 +52,22 @@ describe.skipIf(!live)('Codex 真实本机冒烟', () => {
       expect(def?.loggedIn).toBe(true);
 
       // deviceAuth 临时目录登录，拿到链接与 userCode 后立刻取消
-      const login = accounts.startLogin({ method: 'deviceAuth' });
+      const login = start({ method: 'deviceAuth' });
       const deadline = Date.now() + 15_000;
-      let cur = accounts.getLogin(login.loginId);
-      while (cur.status === 'starting' && Date.now() < deadline) {
+      let cur = facade.getLogin(login)!;
+      while (!cur.waiting?.userCode && cur.status !== 'failed' && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 200));
-        cur = accounts.getLogin(login.loginId);
+        cur = facade.getLogin(login)!;
       }
-      accounts.cancelLogin(login.loginId);
+      await facade.cancelLogin(login);
       expect(cur.status).toBe('waiting');
-      expect(cur.url).toMatch(/^https:\/\//);
-      expect(cur.userCode).toMatch(/^[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$/);
+      expect(cur.waiting?.url).toMatch(/^https:\/\//);
+      expect(cur.waiting?.userCode).toMatch(/^[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$/);
     } finally {
       await runtime?.dispose();
+      await facade.dispose();
       accounts.dispose();
+      vi.unstubAllEnvs();
       claudeAccounts.dispose();
       cli.dispose();
       store.closeAccounts();

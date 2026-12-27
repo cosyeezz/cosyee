@@ -110,7 +110,7 @@ export type AccountChange =
   | { op: 'displayGroup'; value: DisplayGroup }
   | { op: 'deleteGroup'; family: AccountFamily; id: string }
   | { op: 'shown'; key: AccountKey; shown: boolean; allKeys?: readonly string[] }
-  | { op: 'api'; key: AccountKey; config: AccountApi | null }
+  | { op: 'api'; key: AccountKey; config: AccountApi | null; identityHash?: string | null }
   /** 仅供余额查询复核原代次、凭据和分组绑定后校正展示邮箱；重登仍走 api / invalidate。 */
   | { op: 'kiroEmail'; key: AccountKey; generation: number; email: string }
   | { op: 'groupModels'; tag: string; models: ApiModelMap | null }
@@ -1136,13 +1136,19 @@ export class AccountDatabase {
         check(key.family === 'claude' && key.id !== 'default');
         const cfg = change.config === null ? null : apiProjection(change.config);
         const kind = cfg?.kind ?? null;
-        const identityChanged = kind !== row.kind || row.api_auth !== (cfg?.authType ?? null) || row.api_origin !== (cfg?.origin ?? null)
+        // Kiro 重登同时更换配置与身份时只换一代，保证同批登录观察仍有效。
+        const identity = change.identityHash;
+        if (identity !== undefined) check(kind === 'kiro');
+        const nextHash = identity == null ? identity : hash(identity);
+        const hashChanged = nextHash !== undefined && nextHash !== row.identity_hash;
+        const identityChanged = hashChanged || kind !== row.kind || row.api_auth !== (cfg?.authType ?? null) || row.api_origin !== (cfg?.origin ?? null)
           || row.kiro_method !== (cfg?.kiroMethod ?? null) || row.kiro_email !== (cfg?.kiroEmail ?? null)
           || row.codebuddy_id !== (cfg?.codebuddyAccountId ?? null);
         if (!identityChanged && row.tag === (cfg?.tag ?? null) && row.models === (cfg?.models ? JSON.stringify(cfg.models) : null)
           && row.custom === (cfg?.modelsCustom === undefined ? null : Number(cfg.modelsCustom))) return;
         if (kind !== row.kind) this.clearDefaults(key, affected, false);
         if (identityChanged) this.invalidate(key);
+        if (hashChanged) this.run('UPDATE accounts SET identity_hash=? WHERE family=? AND id=?', nextHash, ...args);
         this.setApi(key.id, cfg);
         if (row.effective_tag) affected.tags.add(String(row.effective_tag));
         const after = this.one('SELECT effective_tag FROM accounts WHERE family=? AND id=?', ...args);

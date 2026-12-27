@@ -1,8 +1,10 @@
+import { groupOf } from '../accountSnapshotMock';
 // 统一配置页假实现：实现 ManageClient 接口，覆盖全部登录流程状态、换位置遇重复、已有流程、节点不通与各种失败。
 // 仅用于本地预览与单元测试；不包含任何真实邮箱、密钥或真实账号，也不做按引擎名的分支判断。
 import {
   ACCOUNT_KIND_FAMILY,
   ACCOUNT_KINDS,
+  type AccountSnapshot,
   type AccountActionName,
   type AccountActionPayloadMap,
   type AccountCapabilities,
@@ -25,7 +27,7 @@ import {
   type TopologyNode,
   type TopologySubscription,
 } from '@cosyee/shared';
-import { LoginInProgressError, type ManageClient } from '../../ui/manage/client';
+import { accountDisplayName, LoginInProgressError, type ManageClient } from '../../ui/manage/client';
 import { effectiveRoute, kindTitle } from '../../ui/manage/logic';
 import type { AccountDisplayMeta, ManageEnvironment } from '../../ui/manage/types';
 
@@ -47,6 +49,7 @@ export type MockScene =
   | 'preparing'
   | 'node-down'
   | 'waiting'
+  | 'login-stopping'
   | 'waiting-code'
   | 'waiting-prompt'
   | 'duplicate'
@@ -55,6 +58,7 @@ export type MockScene =
   | 'failed';
 
 export interface MockManageOptions {
+  snapshot?: AccountSnapshot;
   /** 覆盖部分类型的能力声明（用于测试只支持一处、不可重登、不可挪默认账号等） */
   capabilitiesOverride?: Partial<Record<AccountKind, Partial<AccountCapabilities>>>;
   /** 是否返回空能力列表 */
@@ -576,7 +580,7 @@ function makeInitialAccounts(
     default: {
       title: 'demo-main@example.test',
       plan: 'Max',
-      summary: { kind: 'pct', left: 74, reset: '3h 后重置' },
+      summary: { kind: 'pct', tone: 'ok', left: 74, reset: '3h 后重置' },
       quotaWindows: [
         { key: '5h', label: '5h', usedPercent: 26, resetsAt: now + 3 * 3600_000 },
         { key: '7d', label: '本周', usedPercent: 18, resetsAt: now + 4 * 86400_000 },
@@ -585,7 +589,7 @@ function makeInitialAccounts(
     'acc-claude-vm': {
       title: 'demo-work@example.test',
       plan: 'Pro',
-      summary: { kind: 'pct', left: 91, reset: '4h 后重置' },
+      summary: { kind: 'pct', tone: 'ok', left: 91, reset: '4h 后重置' },
       quotaWindows: [
         { key: '5h', label: '5h', usedPercent: 9, resetsAt: now + 4 * 3600_000 },
         { key: '7d', label: '本周', usedPercent: 35, resetsAt: now + 5 * 86400_000 },
@@ -597,13 +601,13 @@ function makeInitialAccounts(
     'acc-kiro-1': {
       title: 'demo-kiro@example.test',
       plan: 'Free',
-      summary: { kind: 'pct', left: 84 },
+      summary: { kind: 'pct', tone: 'ok', left: 84 },
       quotaWindows: [{ key: 'month', label: '本月', usedPercent: 16, resetsAt: now + 12 * 86400_000 }],
     },
     'acc-codex-1': {
       title: 'demo-codex@example.test',
       plan: 'Plus',
-      summary: { kind: 'pct', left: 66 },
+      summary: { kind: 'pct', tone: 'ok', left: 66 },
       quotaWindows: [{ key: '5h', label: '5h', usedPercent: 34, resetsAt: now + 2 * 3600_000 }],
     },
     'acc-dsh-1': { title: 'demo-dsh@example.test', plan: 'Standard', summary: { kind: 'money', text: '¥42.50' } },
@@ -617,12 +621,14 @@ function isTerminal(status: LoginFlowStatus): boolean {
 
 function makeFlowSummary(flow: LoginFlowView): LoginFlowSummary {
   return {
+    mine: true,
     flowId: flow.flowId,
     kind: flow.kind,
     family: flow.family,
     route: flow.route,
     mode: flow.mode,
     targetAccountId: flow.targetAccountId,
+    stopping: flow.stopping,
     accountId: flow.accountId,
     status: flow.status,
     hasWaitingPrompt: Boolean(flow.waiting?.prompt),
@@ -636,6 +642,7 @@ function makeFlowSummary(flow: LoginFlowView): LoginFlowSummary {
 
 function makeFlowEvent(flow: LoginFlowView): LoginFlowEvent {
   return {
+    stopping: flow.stopping,
     flowId: flow.flowId,
     kind: flow.kind,
     family: flow.family,
@@ -655,6 +662,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
   const now = Date.now();
   const base = {
     flowId: `flow-preset-${scene}`,
+    stopping: false,
     kind: 'claude' as AccountKind,
     family: 'claude' as const,
     route: { place: 'vm', via: 'node', nodeId: 'node-jp' } as Route,
@@ -672,7 +680,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         status: 'waiting',
         waiting: {
           authCode: 'optional',
-          url: 'https://auth.example.test/oauth/authorize?session=demo-resume',
+          input: 'code', openIn: null, url: 'https://auth.example.test/oauth/authorize?session=demo-resume',
           progress: '等待浏览器完成授权',
         },
       };
@@ -680,7 +688,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
       return {
         ...base,
         status: 'need-vm',
-        waiting: { authCode: 'none', progress: '需要先安装虚拟机才能在该位置独立运行账号。' },
+        waiting: { authCode: 'none', input: 'none', openIn: null, progress: '需要先安装虚拟机才能在该位置独立运行账号。' },
       };
     case 'installing':
       return {
@@ -698,13 +706,13 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
       return {
         ...base,
         status: 'restart',
-        waiting: { authCode: 'none', progress: '虚拟机组件已安装完成，需要重启电脑后继续。' },
+        waiting: { authCode: 'none', input: 'none', openIn: null, progress: '虚拟机组件已安装完成，需要重启电脑后继续。' },
       };
     case 'preparing':
       return {
         ...base,
         status: 'preparing',
-        waiting: { authCode: 'none', progress: '正在启动隔离环境并检查线路连接…' },
+        waiting: { authCode: 'none', input: 'none', openIn: null, progress: '正在启动隔离环境并检查线路连接…' },
       };
     case 'node-down':
       return {
@@ -719,10 +727,12 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         status: 'waiting',
         waiting: {
           authCode: 'optional',
-          url: 'https://auth.example.test/oauth/authorize?session=demo-waiting',
+          input: 'code', openIn: null, url: 'https://auth.example.test/oauth/authorize?session=demo-waiting',
           progress: '请在浏览器中确认授权',
         },
       };
+    case 'login-stopping':
+      return { ...base, mode: 'relogin', targetAccountId: 'acc-claude-vm', status: 'waiting', stopping: true };
     case 'waiting-code':
       return {
         ...base,
@@ -732,7 +742,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         status: 'waiting',
         waiting: {
           url: 'https://auth.example.test/device',
-          userCode: 'DEMO-4829',
+          input: 'code', openIn: null, userCode: 'DEMO-4829',
           authCode: 'required',
           progress: '打开授权页输入上方设备码，或把授权码粘贴到下面',
         },
@@ -745,7 +755,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         route: { place: 'host' },
         status: 'waiting',
         waiting: {
-          authCode: 'none',
+          input: 'none', openIn: null, authCode: 'none',
           prompt: {
             id: 'prompt-region',
             kind: 'select',
@@ -790,7 +800,7 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
         status: 'waiting',
         waiting: {
           authCode: 'optional',
-          url: 'https://auth.example.test/relocate/demo-session',
+          input: 'code', openIn: null, url: 'https://auth.example.test/relocate/demo-session',
           progress: '正在目标位置重新登录以完成换位置，原账号暂不变更',
         },
       };
@@ -829,13 +839,24 @@ export function createMockManageClient(
     return override ? { ...base, ...override } : base;
   };
 
-  const isEmpty = scene === 'empty';
+  const isEmpty = !!options.snapshot || scene === 'empty';
   const init = isEmpty ? { accounts: [], meta: {} } : makeInitialAccounts(getCapFor);
   let accounts: ManagedAccountView[] = init.accounts.map((a) => ({
     ...a,
     route: a.route ? { ...a.route } : null,
   }));
   const metaMap: Record<string, AccountDisplayMeta> = { ...init.meta };
+  if (options.snapshot) {
+    for (const row of options.snapshot.rows) {
+      const kind = groupOf(row);
+      accounts.push({ kind, family: row.family, id: row.id, label: row.label, place: row.place,
+        route: row.place === 'vm' ? { place: 'vm', via: 'unset' } : row.place ? { place: 'host' } : null,
+        disabled: row.disabled, loggedIn: row.login.status === 'loggedIn', isDefault: row.active,
+        delegateDefaults: row.delegateDefault ? [kind] : [], displayGroup: row.displayGroupId,
+        maxRuns: row.maxRuns, shown: row.showInQuota, movedTo: null, capabilities: getCapFor(kind), reloginProblem: null });
+      metaMap[`${row.family}:${row.id}`] = { row, ...accountDisplayName(row), plan: row.plan };
+    }
+  }
   const nowTs = Date.now();
   if (scene === 'stress') {
     accounts = Array.from({ length: 26 }, (_, idx) => {
@@ -847,7 +868,7 @@ export function createMockManageClient(
       metaMap[id] = {
         title: `very-long-demo-account-organization-workspace-member-${String(idx + 1).padStart(2, '0')}@subdomain.example.test`,
         plan: idx % 3 === 0 ? 'Max' : 'Pro',
-        summary: isRouteErr ? { kind: 'fail' } : { kind: 'pct', left: (idx * 17) % 100 },
+        summary: isRouteErr ? { kind: 'fail' } : { kind: 'pct', tone: 'ok', left: (idx * 17) % 100 },
       };
       return {
         id,
@@ -873,7 +894,7 @@ export function createMockManageClient(
     metaMap.default = {
       title: 'demo-warn75@example.test',
       plan: 'Pro',
-      summary: { kind: 'pct', left: 25, reset: '2h 后重置' },
+      summary: { kind: 'pct', tone: 'warn', left: 25, reset: '2h 后重置' },
       quotaWindows: [
         { key: '5h', label: '5h', usedPercent: 75, resetsAt: nowTs + 2 * 3600_000 },
         { key: '7d', label: '本周', usedPercent: 40, resetsAt: nowTs + 4 * 86400_000 },
@@ -883,7 +904,7 @@ export function createMockManageClient(
     metaMap.default = {
       title: 'demo-crit90@example.test',
       plan: 'Pro',
-      summary: { kind: 'pct', left: 10, reset: '1h 后重置' },
+      summary: { kind: 'pct', tone: 'danger', left: 10, reset: '1h 后重置' },
       quotaWindows: [
         { key: '5h', label: '5h', usedPercent: 90, resetsAt: nowTs + 3600_000 },
         { key: '7d', label: '本周', usedPercent: 78, resetsAt: nowTs + 3 * 86400_000 },
@@ -893,10 +914,10 @@ export function createMockManageClient(
     metaMap.default = {
       title: 'demo-rejected@example.test',
       plan: 'Max',
-      summary: { kind: 'pct', left: 80, reset: '3h 后重置' },
+      summary: { kind: 'pct', tone: 'danger', left: 80, reset: '3h 后重置' },
       flag: { text: '上游已拒绝请求', tone: 'danger' },
       quotaWindows: [
-        { key: '5h', label: '5h', usedPercent: 20, reported: 'critical', resetsAt: nowTs + 3 * 3600_000 },
+        { key: '5h', label: '5h', usedPercent: 20, reported: 'critical', rejected: true, resetsAt: nowTs + 3 * 3600_000 },
         { key: '7d', label: '本周', usedPercent: 30, resetsAt: nowTs + 4 * 86400_000 },
       ],
     };
@@ -1009,8 +1030,25 @@ export function createMockManageClient(
       return ACCOUNT_KINDS.map((k) => getCapFor(k));
     },
 
-    getAccountDisplayMeta(accountId: string): AccountDisplayMeta | undefined {
-      return metaMap[accountId];
+    removed: () => options.snapshot?.removed ?? [],
+    async refresh() {},
+    async localImports() { return []; },
+    async setShown() {},
+    async setMaxRuns() {},
+    async confirmInitialPlace() {},
+    async purge() {},
+    async dedupe() { return { removed: 0, skipped: 0 }; },
+    async groups() { return options.snapshot?.displayGroups ?? []; },
+    async changeGroup() {},
+    async models() { return []; },
+    async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: [] }; },
+    async groupModelMap(tag) { return { tag, models: null, members: 0, options: [] }; },
+    async saveGroupModelMap() {},
+    async previewApiModels() { return { url: '', models: ['demo-model'] }; },
+    async vmPolicy() { return { resident: false, idleMinutes: 10, activeUses: 0 }; },
+    async saveVmPolicy(policy) { return { ...policy, activeUses: 0 }; },
+    getAccountDisplayMeta(_kind: AccountKind, accountId: string): AccountDisplayMeta | undefined {
+      return metaMap[`${ACCOUNT_KIND_FAMILY[_kind]}:${accountId}`] ?? metaMap[accountId];
     },
 
     async startLogin(input: StartLoginInput): Promise<LoginFlowView> {
@@ -1039,6 +1077,7 @@ export function createMockManageClient(
 
       if (options.forceStartStatus) {
         const forced: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1048,7 +1087,7 @@ export function createMockManageClient(
           accountId: null,
           status: options.forceStartStatus,
           waiting: options.forceStartStatus === 'waiting'
-            ? { authCode: methodSpec?.authCode ?? 'none', url: `https://auth.example.test/${input.kind}/${flowId}`, progress: '等待浏览器完成授权' }
+            ? { input: 'none', openIn: null, authCode: methodSpec?.authCode ?? 'none', url: `https://auth.example.test/${input.kind}/${flowId}`, progress: '等待浏览器完成授权' }
             : undefined,
           install: options.forceStartStatus === 'installing' ? { percent: 35 } : undefined,
           error: (options.forceStartStatus === 'node-down' || options.forceStartStatus === 'failed' || options.forceStartStatus === 'install-failed')
@@ -1072,6 +1111,7 @@ export function createMockManageClient(
 
       if (route.place === 'vm' && vm.state === 'missing') {
         const needVm: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1080,7 +1120,7 @@ export function createMockManageClient(
           targetAccountId: input.accountId ?? null,
           accountId: null,
           status: 'need-vm',
-          waiting: { authCode: 'none', progress: '该位置需要先安装虚拟机。' },
+          waiting: { authCode: 'none', input: 'none', openIn: null, progress: '该位置需要先安装虚拟机。' },
           createdAt: now,
           updatedAt: now,
         };
@@ -1093,6 +1133,7 @@ export function createMockManageClient(
       if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
         const node = nodes.find((n) => n.id === route.nodeId);
         const downFlow: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1115,6 +1156,7 @@ export function createMockManageClient(
       const isDirectImport = input.method === 'importLocal';
       if (hasSecretField || isDirectImport) {
         const doneFlow: LoginFlowView = {
+          stopping: false,
           flowId,
           kind: input.kind,
           family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1136,6 +1178,7 @@ export function createMockManageClient(
 
       const isDevice = input.method === 'deviceAuth';
       const waitingFlow: LoginFlowView = {
+        stopping: false,
         flowId,
         kind: input.kind,
         family: ACCOUNT_KIND_FAMILY[input.kind],
@@ -1146,7 +1189,7 @@ export function createMockManageClient(
         status: 'waiting',
         waiting: {
           url: `https://auth.example.test/login/${flowId}`,
-          userCode: isDevice ? `DEMO-${1000 + seq}` : null,
+          input: 'none', openIn: null, userCode: isDevice ? `DEMO-${1000 + seq}` : null,
           authCode: methodSpec?.authCode ?? 'none',
           method: input.method ?? null,
           progress: isDevice ? '打开授权页输入设备码，或粘贴授权码完成登录' : '请在打开的网页中完成授权',
@@ -1167,7 +1210,7 @@ export function createMockManageClient(
 
     async getLogin(flowId: string): Promise<LoginFlowView | null> {
       const f = flows.get(flowId);
-      return f ? { ...f, route: { ...f.route } } : null;
+      return f ? { ...f, route: { ...f.route }, waiting: f.waiting && { ...f.waiting } } : null;
     },
 
     async submitLoginCode(flowId: string, code: string): Promise<LoginFlowView> {
@@ -1231,7 +1274,7 @@ export function createMockManageClient(
         error: null,
         waiting: {
           authCode: 'none',
-          url: `https://auth.example.test/retry/${flowId}`,
+          input: 'none', openIn: null, url: `https://auth.example.test/retry/${flowId}`,
           progress: '已重新发起登录，请在浏览器中确认',
         },
       })!;
@@ -1253,7 +1296,7 @@ export function createMockManageClient(
         error: null,
         waiting: {
           authCode: 'none',
-          url: `https://auth.example.test/route/${flowId}`,
+          input: 'none', openIn: null, url: `https://auth.example.test/route/${flowId}`,
           progress: '已切换到新线路，请在浏览器中完成授权',
         },
       })!;
@@ -1310,9 +1353,9 @@ export function createMockManageClient(
       })!;
     },
 
-    async cancelLogin(flowId: string): Promise<LoginFlowView | null> {
+    async cancelLogin(flowId: string): Promise<LoginFlowView> {
       const cur = flows.get(flowId);
-      if (!cur) return null;
+      if (!cur) throw new Error('登录流程已结束');
       const cancelled: LoginFlowView = {
         ...cur,
         status: 'failed',
@@ -1325,6 +1368,7 @@ export function createMockManageClient(
       return cancelled;
     },
 
+    onReconnect: () => () => {},
     subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void {
       flowListeners.add(listener);
       return () => {
@@ -1333,7 +1377,7 @@ export function createMockManageClient(
     },
 
     async setRoute(
-      accountId: string,
+      _kind: AccountKind, accountId: string,
       route: Route,
       routeOptions?: RouteChangeOptions,
     ): Promise<RouteChangeResult> {
@@ -1436,6 +1480,7 @@ export function createMockManageClient(
       let status: LoginFlowStatus = 'waiting';
       let error: string | null = null;
       let waiting: LoginFlowView['waiting'] = {
+        input: 'code', openIn: null,
         authCode: 'optional',
         url: `https://auth.example.test/relocate/${flowId}`,
         progress: '请在目标位置完成登录，完成后原账号将切换到新位置',
@@ -1449,6 +1494,7 @@ export function createMockManageClient(
         error = '所选代理节点暂时连不上，请重试、换节点或改用直连。';
       }
       const relocateFlow: LoginFlowView = {
+        stopping: false,
         flowId,
         kind: target.kind,
         family: ACCOUNT_KIND_FAMILY[target.kind],
@@ -1468,7 +1514,7 @@ export function createMockManageClient(
       return { status: 'login-started', flow: { ...relocateFlow, route: { ...relocateFlow.route } } };
     },
 
-    async previewRemove(accountId: string): Promise<AccountRemovalCheck> {
+    async previewRemove(_kind: AccountKind, accountId: string): Promise<AccountRemovalCheck> {
       const target = accounts.find((a) => a.id === accountId);
       const emptyUsage = {
         running: runningSet.has(accountId) ? 1 : 0,
@@ -1484,24 +1530,33 @@ export function createMockManageClient(
       return { canRemove: true, reasons: [], usage: emptyUsage };
     },
 
-    async removeAccount(accountId: string): Promise<void> {
+    async removeAccount(_kind: AccountKind, accountId: string): Promise<void> {
       if (options.forceRemoveError) throw new Error(options.forceRemoveError);
       if (runningSet.has(accountId)) throw new Error('这个账号正在执行任务，暂时不能删除');
       accounts = accounts.filter((a) => a.id !== accountId);
       emitState();
     },
 
-    async setDisabled(accountId: string, disabled: boolean): Promise<void> {
+    async setDisabled(_kind: AccountKind, accountId: string, disabled: boolean): Promise<void> {
       accounts = accounts.map((a) => (a.id === accountId ? { ...a, disabled } : a));
       emitState();
     },
 
-    async setLabel(accountId: string, label: string): Promise<void> {
-      accounts = accounts.map((a) => (a.id === accountId ? { ...a, label } : a));
+    async setLabel(kind: AccountKind, accountId: string, label: string): Promise<void> {
+      accounts = accounts.map(a => a.kind === kind && a.id === accountId ? { ...a, label } : a);
+      const key = `${ACCOUNT_KIND_FAMILY[kind]}:${accountId}`;
+      const meta = metaMap[key] ?? metaMap[accountId];
+      if (meta?.row) {
+        const row = { ...meta.row, label };
+        metaMap[key] = { ...meta, row, ...accountDisplayName(row) };
+      } else if (meta?.title) {
+        // 无快照的演示场景用固定标题模拟登录身份。
+        metaMap[accountId] = { ...meta, ...accountDisplayName({ id: accountId, name: meta.title, label }) };
+      }
       emitState();
     },
 
-    async setDisplayGroup(accountId: string, group: string | null): Promise<void> {
+    async setDisplayGroup(_kind: AccountKind, accountId: string, group: string | null): Promise<void> {
       accounts = accounts.map((a) => (a.id === accountId ? { ...a, displayGroup: group } : a));
       emitState();
     },
@@ -1520,7 +1575,7 @@ export function createMockManageClient(
       emitState();
     },
 
-    async testAccount(accountId: string): Promise<AccountTestResult> {
+    async testAccount(_kind: AccountKind, accountId: string): Promise<AccountTestResult> {
       const target = accounts.find((a) => a.id === accountId);
       if (!target) return { ok: false, model: '', ms: 0, error: '找不到账号' };
       const r = effectiveRoute(target);
@@ -1531,7 +1586,7 @@ export function createMockManageClient(
     },
 
     async runAction<A extends AccountActionName>(
-      _accountId: string,
+      _kind: AccountKind, _accountId: string,
       _action: A,
       _payload: AccountActionPayloadMap[A],
     ): Promise<unknown> {
@@ -1695,12 +1750,12 @@ export function createMockManageClient(
       }
       if (result === 'restart') {
         vm = { kind: 'wsl2', state: 'missing', needs: 'restart' };
-        return updateFlow(flowId, { status: 'restart', waiting: { authCode: 'none', progress: '安装完成，需要重启电脑后继续。' } });
+        return updateFlow(flowId, { status: 'restart', waiting: { authCode: 'none', input: 'none', openIn: null, progress: '安装完成，需要重启电脑后继续。' } });
       }
       vm = { kind: 'wsl2', state: 'running', version: '1.0.0' };
       return updateFlow(flowId, {
         status: 'waiting',
-        waiting: { authCode: 'optional', url: `https://auth.example.test/vm-ready/${flowId}`, progress: '虚拟机已就绪，请在浏览器完成授权' },
+        waiting: { authCode: 'optional', input: 'code', openIn: null, url: `https://auth.example.test/vm-ready/${flowId}`, progress: '虚拟机已就绪，请在浏览器完成授权' },
       });
     },
 

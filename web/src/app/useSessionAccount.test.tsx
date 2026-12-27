@@ -22,7 +22,6 @@ let latestApi: ReturnType<typeof useSessionAccount> | null = null;
 const emptyPricing: PriceTable = { source: 'builtin', fetchedAt: 0, models: [] };
 
 const sampleAccounts = (ids: { id: string; name: string; active?: boolean }[]): AccountList => ({
-  login: null,
   list: ids.map((x, i) => ({
     id: x.id,
     label: '',
@@ -55,7 +54,7 @@ import { mockQuota } from '../dev/accountSnapshotMock';
 
 function snapshot(rows: AccountRow[]): AccountSnapshot {
   rows = rows.map(row => ({ ...row, unifiedQuota: mockQuota(row) }));
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   return {
     revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
     families: {
@@ -356,6 +355,14 @@ describe('额度卡压缩模型', () => {
     running: false, pricing: emptyPricing, findSession: () => undefined,
   };
   const choices = () => latestApi!.stopHandoff?.compactChoices;
+
+  it('选择网络定位会话实际使用的账号', () => {
+    const opened = vi.fn();
+    window.addEventListener('cosyee:manage-open', opened, { once: true });
+    render({ ...props, engine: 'codex', current: sampleSession({ engine: 'codex', account: 'other' }) });
+    latestApi!.chooseNetwork();
+    expect(opened.mock.calls[0][0].detail).toEqual({ initialTab: 'accounts', initialKind: 'codex', initialAccount: 'other' });
+  });
 
   it('Pi 额度等待按同账号记忆交接，不借用同名 Claude 的模型，不预取', async () => {
     render({

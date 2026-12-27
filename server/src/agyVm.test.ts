@@ -52,7 +52,7 @@ async function until(cond: () => boolean, ms = 2000) {
   }
 }
 const loginOpen = (accounts: AgyAccounts) =>
-  (accounts as unknown as { login: { vm?: { settled: boolean } } | null }).login?.vm?.settled === false;
+  accounts.list({ probe: false }).list.some(row => accounts.isLoggingIn(row.id));
 
 class FakeProc extends EventEmitter {
   stdin = new PassThrough();
@@ -69,8 +69,8 @@ const token = (email: string, mark = 'new') =>
   JSON.stringify({ token: { access_token: mark, refresh_token: 'r' }, auth_method: 'oauth', id_token_email: email });
 const quota: AgyQuota = { groups: [{ name: 'Gemini', buckets: [{ window: '5h', percent: 40, severity: 'normal', resetsAt: null }] }], at: 5 };
 
-function harness(o: Partial<AgyAccountsDeps> & { ready?: boolean } = {}) {
-  const { ready = true, ...deps } = o;
+function harness(o: Partial<AgyAccountsDeps> = {}) {
+  const deps = o;
   const store = new StateStore(path.join(tmp, 'state.json'));
   const procs: FakeProc[] = [];
   const pages: Array<() => string | null> = [];
@@ -89,7 +89,7 @@ function harness(o: Partial<AgyAccountsDeps> & { ready?: boolean } = {}) {
     store, resetAccount,
     livePids: () => [123],
     resolveAgy: host.resolve, spawnLogin: host.login, spawnProbe: host.probe, probeStatus: host.status,
-    vmLogin: { ready: () => ready, start, page: l => { pages.push(l.page); return { url: PUBLIC_URL, end }; } },
+    vmLogin: { start, page: l => { pages.push(l.page); return { url: PUBLIC_URL, end }; } },
     vmQuota, vmTest, ...deps,
   });
   open.push({ store, accounts });
@@ -113,12 +113,19 @@ function add(h: H, id: string, o: { email?: string; host?: boolean } = {}): stri
   return dir;
 }
 
+async function begin(h: H, id: string, onWaiting: (prompt: unknown) => void = () => {}, host = false) {
+  const handle = await h.accounts.beginAccountLogin({ flowId: 'agy-flow', kind: 'agy', mode: 'relogin', accountId: id,
+    dir: h.store.accountDb.get({ family: 'agy', id })!.dir!, route: host ? { place: 'host' } : { place: 'vm', via: 'direct' }, signal: new AbortController().signal, onWaiting });
+  void handle.done.catch(() => {});
+  return handle;
+}
 async function openPage(h: H, id: string) {
-  const login = h.accounts.startLogin({ accountId: id });
+  let prompt: unknown;
+  const handle = await begin(h, id, value => { prompt = value; });
   await until(() => h.procs.length > 0);
   h.procs.at(-1)!.stdout.write(`Open this link in a browser to log in with Google:\n\n  ${REAL_URL}\n\nThen paste the authorization code:\n`);
-  await until(() => h.accounts.getLogin(login.loginId).status === 'waiting');
-  return { login, proc: h.procs.at(-1)! };
+  await until(() => !!prompt);
+  return { prompt, handle, proc: h.procs.at(-1)! };
 }
 const files = (dir: string) => fs.readdirSync(dir).filter(n => n.startsWith(TOKEN) || n.startsWith(STATE)).sort();
 const keepsOld = (dir: string) => {
@@ -128,21 +135,10 @@ const keepsOld = (dir: string) => {
 };
 
 describe('虚拟机里的登录', () => {
-  it('新账号只登记独立目录，不启动任何进程', () => {
+  it('虚拟机账号拒绝本机登录，也不动原凭据', async () => {
     const h = harness();
-    const login = h.accounts.startLogin({ place: 'vm', label: '工作' });
-    expect(login).toMatchObject({ status: 'failed', url: null, error: expect.stringContaining('选择网络') });
-    const row = h.store.accountDb.get({ family: 'agy', id: login.accountId! })!;
-    expect(path.dirname(row.dir!)).toBe(isolatedAccountsRoot('agy'));
-    expect(h.accounts.list().list).toEqual([expect.objectContaining({ id: login.accountId, label: '工作', loggedIn: false })]);
-    expect(h.start).not.toHaveBeenCalled();
-    h.noHost();
-  });
-
-  it.each([['没配置网络', { ready: false }], ['虚拟机引擎不可用', { vmLogin: undefined }]])('%s时不启动，也不动原凭据', (_, o) => {
-    const h = harness(o);
     const dir = add(h, 'aaaa1111', { email: 'a@x.io' });
-    expect(() => h.accounts.startLogin({ accountId: 'aaaa1111' })).toThrow(/选择网络/);
+    await expect(begin(h, 'aaaa1111', undefined, true)).rejects.toThrow(/账号目录/);
     expect(h.start).not.toHaveBeenCalled();
     keepsOld(dir);
     h.noHost();
@@ -151,17 +147,19 @@ describe('虚拟机里的登录', () => {
   it('登录成功：真实地址只给虚拟机浏览器，凭据写进独立目录并清掉备份', async () => {
     const h = harness();
     const dir = add(h, 'aaaa1111', { email: 'a@x.io' });
-    const { login, proc } = await openPage(h, 'aaaa1111');
-    const seen = JSON.stringify([h.accounts.getLogin(login.loginId), h.accounts.currentLogin(), h.accounts.list()]);
+    const { prompt, proc, handle } = await openPage(h, 'aaaa1111');
+    const seen = JSON.stringify([prompt, h.accounts.list()]);
     expect(seen).toContain(PUBLIC_URL);
     expect(seen).not.toContain('google.com');
     expect(h.pages[0]!()).toBe(REAL_URL);
 
-    h.accounts.submitCode(login.loginId, '4/code');
+    await handle.submitCode!('4/code');
     fs.writeFileSync(path.join(dir, TOKEN), token('a@x.io'));
     proc.finish(0);
     await until(() => !loginOpen(h.accounts));
-    expect(h.accounts.getLogin(login.loginId)).toMatchObject({ status: 'done', error: null });
+    const outcome = await handle.done;
+    await outcome.swapCredentials!(() => { outcome.commitAccount({ id: 'aaaa1111', dir, place: 'vm', label: '', identityHash: outcome.identityHash, replaces: [] }); });
+    outcome.afterCommit?.();
     expect(files(dir)).toEqual([TOKEN]);
     expect(h.accounts.loggedIn('aaaa1111')).toBe(true);
     expect(h.resetAccount).toHaveBeenCalledWith('aaaa1111');
@@ -170,23 +168,22 @@ describe('虚拟机里的登录', () => {
   });
 
   it.each([
-    ['取消', async (h: H, id: string) => h.accounts.cancelLogin(id), '已取消'],
+    ['取消', async (_h: H, handle: Awaited<ReturnType<typeof begin>>) => handle.cancel(), '已取消'],
     ['命令失败', async (h: H) => h.procs[0]!.finish(1), '登录进程异常退出'],
     ['没写出凭据', async (h: H) => h.procs[0]!.finish(0), '登录没有完成'],
-    ['超时', async () => {}, '登录超时'],
   ] as const)('%s后恢复登录前的凭据，并能再次登录', async (name, act, error) => {
-    const h = harness(name === '超时' ? { loginTimeoutMs: 60 } : {});
+    const h = harness();
     const dir = add(h, 'aaaa1111', { email: 'a@x.io' });
-    const { login } = await openPage(h, 'aaaa1111');
+    const { handle } = await openPage(h, 'aaaa1111');
     expect(files(dir).every(n => n.endsWith('.cosyee-prev'))).toBe(true);
     // 半途写出的凭据不能留下
     if (name === '取消') fs.writeFileSync(path.join(dir, TOKEN), token('b@x.io'));
-    await act(h, login.loginId);
+    await act(h, handle);
     await until(() => !loginOpen(h.accounts));
-    expect(h.accounts.getLogin(login.loginId)).toMatchObject({ status: 'failed', url: null, error });
+    await expect(handle.done).rejects.toThrow(error);
     keepsOld(dir);
     expect(h.end).toHaveBeenCalledTimes(1);
-    expect(h.accounts.startLogin({ accountId: 'aaaa1111' }).status).toBe('starting');
+    await (await begin(h, 'aaaa1111')).cancel();
     h.noHost();
   });
 
@@ -195,12 +192,12 @@ describe('虚拟机里的登录', () => {
       [fault('ACCOUNT_UNAVAILABLE', '网络没有启动'), '网络没有启动'],
       [new Error(`spawn ${REAL_URL}`), '无法在虚拟机里登录 Antigravity'],
     ] as const) {
-      const h = harness({ vmLogin: { ready: () => true, start: async () => { throw thrown; }, page: () => ({ url: '', end: async () => {} }) } });
+      const h = harness({ vmLogin: { start: async () => { throw thrown; }, page: () => ({ url: '', end: async () => {} }) } });
       const id = 'aaaa00' + String(error.length).padStart(2, '0');
       const dir = add(h, id, { email: 'a@x.io' });
-      const login = h.accounts.startLogin({ accountId: id });
+      const handle = await begin(h, id);
       await until(() => !loginOpen(h.accounts));
-      expect(h.accounts.getLogin(login.loginId)).toMatchObject({ status: 'failed', error });
+      await expect(handle.done).rejects.toThrow(error);
       keepsOld(dir);
     }
   });
@@ -214,26 +211,6 @@ describe('虚拟机里的登录', () => {
     keepsOld(dir);
   });
 
-  it('同一身份的虚拟机账号算重复，本机账号不算', async () => {
-    const h = harness();
-    add(h, 'cccc3333', { email: 'a@x.io', host: true });
-    const one = add(h, 'dddd4444');
-    const first = await openPage(h, 'dddd4444');
-    fs.writeFileSync(path.join(one, TOKEN), token('a@x.io'));
-    first.proc.finish(0);
-    await until(() => !loginOpen(h.accounts));
-    expect(h.accounts.getLogin(first.login.loginId).status).toBe('done');
-
-    const two = add(h, 'eeee5555');
-    const count = h.procs.length;
-    const login = h.accounts.startLogin({ accountId: 'eeee5555' });
-    await until(() => h.procs.length > count);
-    fs.writeFileSync(path.join(two, TOKEN), token('a@x.io'));
-    h.procs.at(-1)!.finish(0);
-    await until(() => !loginOpen(h.accounts));
-    expect(h.accounts.getLogin(login.loginId)).toMatchObject({ status: 'failed', error: '这个账号已经添加过了' });
-    expect(files(two)).toEqual([]);
-  });
 });
 
 describe('虚拟机账号不启动本机 agy', () => {
@@ -289,7 +266,7 @@ describe('虚拟机账号不启动本机 agy', () => {
     expect(h.accounts.supportsSnapshotRefresh('bbbb2222')).toBe(false);
     await h.accounts.triggerRefresh('bbbb2222', iso);
     await expect(h.accounts.testAccount('bbbb2222')).rejects.toThrow('账号目录');
-    expect(() => h.accounts.startLogin({ accountId: 'bbbb2222' })).toThrow('账号目录');
+    await expect(begin(h, 'bbbb2222', undefined, true)).rejects.toThrow('账号目录');
     h.noHost();
 
     expect(h.accounts.accountFor('cccc3333')).toMatchObject({ id: 'cccc3333' });
@@ -307,7 +284,7 @@ describe('虚拟机账号不启动本机 agy', () => {
     expect(h.accounts.accountFor('aaaa1111')).toBeNull();
     expect(h.accounts.list({ probe: false }).list).toEqual([expect.objectContaining({ id: 'aaaa1111', loggedIn: false, active: false })]);
     await expect(h.accounts.testAccount('aaaa1111')).rejects.toThrow('请先选择运行位置');
-    expect(() => h.accounts.startLogin({ accountId: 'aaaa1111' })).toThrow('请先选择运行位置');
+    await expect(begin(h, 'aaaa1111', undefined, true)).rejects.toThrow('请先选择运行位置');
     // 后面有能用的账号时跳过它
     add(h, 'bbbb2222', { email: 'b@x.io' });
     expect(h.accounts.activeId()).toBe('bbbb2222');
@@ -319,7 +296,7 @@ describe('虚拟机账号不启动本机 agy', () => {
     add(h, 'aaaa1111', { email: 'a@x.io', host: true });
     add(h, 'bbbb2222', { email: 'b@x.io' });
     await expect(h.accounts.testAccount('aaaa1111')).rejects.toThrow('本机网络不可用');
-    expect(() => h.accounts.startLogin({ accountId: 'aaaa1111' })).toThrow('本机网络不可用');
+    await expect(begin(h, 'aaaa1111', undefined, true)).rejects.toThrow('本机网络不可用');
     expect(await h.accounts.testAccount('bbbb2222')).toMatchObject({ ok: true });
     await openPage(h, 'bbbb2222');
     h.noHost();

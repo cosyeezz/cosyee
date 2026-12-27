@@ -6,6 +6,7 @@ import {
   type DelegateAccountGroup, type RemovedAccount, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
 import type { AccountApi, AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
+import { kindOfRecord } from './record-kind.js';
 import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
 import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, type KiroRuntime } from './subagent-accounts.js';
@@ -26,8 +27,8 @@ const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 function order(a: DisplayGroup | AccountRecord, b: DisplayGroup | AccountRecord) {
   return compare(a.family, b.family) || a.position - b.position || compare(a.id, b.id);
 }
-function groupOf(a: AccountRecord): DelegateAccountGroup {
-  return a.api ? a.api.kind === 'kiro' ? 'kiro' : 'api' : a.family;
+export function groupOf(a: AccountRecord): DelegateAccountGroup {
+  return kindOfRecord(a);
 }
 function tagOf(api: AccountApi) {
   return api.tag ?? (api.kind === 'kiro' ? 'kiro' : api.kind === 'codebuddy' ? 'wb' : '');
@@ -459,17 +460,9 @@ export class AccountSnapshotIndex {
     const result = {} as AccountFamilyStates;
     for (const family of ACCOUNT_FAMILIES) {
       const source = given?.[family];
-      const login = source?.login;
-      const status = choice(login?.status, 'starting', 'waiting', 'done', 'failed');
-      const method = choice(login?.method, 'chatgpt', 'deviceAuth', 'apiKey', 'account');
-      const provider = text(login?.provider, 64);
       const count = this.duplicates.get(family) ?? 0;
       const state: AccountFamilyStates[AccountFamily] = {
         installed: source?.installed === true, duplicates: count,
-        login: login && status ? {
-          status, accountId: validId(login.accountId) ? login.accountId : null,
-          ...(method && { method }), ...(provider && { provider }),
-        } : null,
       };
       Object.assign(result, { [family]: state });
     }
@@ -644,7 +637,7 @@ export class AccountSnapshotIndex {
       delta?.removals.push(keyOnly(old));
     }
     if (a && a.removedAt !== null) {
-      const removed = { ...keyOnly(a), label: a.label, removedAt: a.removedAt };
+      const removed = { ...keyOnly(a), kind: kindOfRecord(a), label: a.label, removedAt: a.removedAt };
       if (!isDeepStrictEqual(removed, tomb)) {
         this.removed.set(key, removed);
         if (delta) (delta.removedUpserts ??= []).push(removed);

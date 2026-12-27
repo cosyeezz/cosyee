@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 import { setImmediate as tick } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { DELEGATE_BACKEND_IDS, type AccountDeltaMessage, type AccountFamilyStates, type AccountLogin, type AccountSnapshot,
+import { DELEGATE_BACKEND_IDS, type AccountDeltaMessage, type AccountFamilyStates, type AccountSnapshot,
   type ServerMsg, type SubagentState } from '@cosyee/shared';
 import { isolatedAccountsRoot } from './isolated.js';
 import { AccountService } from './account-service.js';
@@ -103,7 +103,7 @@ function fixture(db: AccountDatabase) {
     refreshSnapshot: vi.fn(async (_id: string, _generation: number, _signal: AbortSignal) => false), isLoggingIn: () => false,
     observeLocalLogin: vi.fn(async (_id: string, _generation: number, _signal: AbortSignal) => {}),
   });
-  const state = { installed: false, duplicates: 0, login: null };
+  const state = { installed: false, duplicates: 0 };
   const families: AccountFamilyStates = { claude: state, agy: state, codex: state, dsh: state, pi: state,
     codebuddy: { ...state, localImport: { available: false, added: false, nickname: null } } };
   const messages: AccountDeltaMessage[] = [];
@@ -1673,7 +1673,7 @@ async function mockAutoWork() {
   };
 }
 
-it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致，解析器拒绝失效或错目录，关停释放库', async () => {
+it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致，解析器拒绝失效或错目录，关停释放库', async () => {
   const { ProxyService } = await import('../proxy/service.js');
   const runtime = await import('../proxy/runtime.js');
   const { VaultService } = await import('../vault/index.js');
@@ -1844,16 +1844,13 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     const managerOptions = managerCtor.mock.calls[0][0];
     const engineAccount = managerOptions.engineAccount!;
     const cachedModels = managerOptions.subagentCachedModels!;
-    const list = vi.spyOn(CodeBuddyAccounts.prototype, 'list').mockReturnValueOnce({ installed: false, list: [], login: null,
+    const list = vi.spyOn(CodeBuddyAccounts.prototype, 'list').mockReturnValueOnce({ installed: false, list: [],
       localImport: { available: false, nickname: null, added: false } });
     accountCandidates('codebuddy');
     expect(list).toHaveBeenCalledWith({ probe: false });
     list.mockRestore();
     const base = `http://127.0.0.1:${port}/api/accounts`;
-    const login: AccountLogin = { status: 'waiting', accountId: 'same', loginId: fake, url: fake, userCode: fake, error: fake };
     const prototypes = [Main, CodexAccounts, execution.Pi, CodeBuddyAccounts, Agy, DshAccounts];
-    for (const clazz of prototypes) vi.spyOn(clazz.prototype, 'currentLogin').mockReturnValue(login);
-    const agyLogin = vi.mocked(Agy.prototype.currentLogin);
     const sourceAccounts = managerCtor.mock.calls[0][0].subagentStateAccounts!;
     const { onUpdated: updateHook, onProbed, adapters } = updater.mock.calls[0][0];
     const update = updateHook!;
@@ -1983,15 +1980,15 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     expect(patchFrames).toHaveLength(1);
     expect(patchFrames[0].accountPatch).toMatchObject({ baseRevision: 0, revision: 1, removals: [],
       upserts: [{ account: { group: 'agy', id: target.id, label: '新标签' } }] });
-    await post('delegate-default-account', { group: 'agy', accountId: target.id });
+    await post('manage/delegate-default', { group: 'agy', accountId: target.id });
     expect(patchFrames[1]?.accountPatch?.routes?.defaultAccounts?.agy).toBe(target.id);
-    await post('account-disabled', { ...target, disabled: true });
+    await post(`manage/accounts/agy/${target.id}/disabled`, { disabled: true });
     expect(patchFrames[2]?.accountPatch?.removals).toEqual([{ group: 'agy', id: target.id }]);
     agyCachedSpy.mockClear();
     expect(cachedModels('agy', target.id)).toBeNull();
     expect(agyCachedSpy).not.toHaveBeenCalled();
     expect(engineAccount('agy', target.id)).toBeNull();
-    await post('account-disabled', { ...target, disabled: false });
+    await post(`manage/accounts/agy/${target.id}/disabled`, { disabled: false });
     expect(patchFrames[3]?.accountPatch?.upserts).toMatchObject([{ account: { group: 'agy', id: target.id } }]);
     expect(cachedModels('agy', target.id)).toBeNull();
     expect(agyCachedSpy).toHaveBeenLastCalledWith(target.id);
@@ -2014,21 +2011,18 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     const snapshot = async () => (await (await fetch(`${base}/snapshot`)).json()) as AccountSnapshot;
     const families = (await snapshot()).families;
     expect(Object.keys(families)).toHaveLength(6);
-    for (const state of Object.values(families)) expect(state.login).toEqual({ status: 'waiting', accountId: null });
-    login.status = 'done';
-    for (const state of Object.values((await snapshot()).families)) expect(state.login).toBeNull();
-    login.status = 'starting';
+    for (const state of Object.values(families)) expect(state).not.toHaveProperty('login');
     const frames: AccountDeltaMessage[] = [];
     ws.on('message', raw => {
       const message = JSON.parse(raw.toString());
       if (message.t === 'accounts.delta') frames.push(message);
     });
-    const response = await fetch(`${base}/display-group`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const response = await fetch(`http://127.0.0.1:${port}/api/manage/groups`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ op: 'create', family: 'codex', name: '测试组' }) });
     expect(response.status).toBe(200);
     const result = await response.json();
     await vi.waitFor(() => expect(frames).toContainEqual({ t: 'accounts.delta', delta: result.delta }));
-    expect(result.delta.families.claude.login).toEqual({ status: 'starting', accountId: null });
+    expect(result.delta.families).toBeUndefined();
     expect(JSON.stringify([frames, families])).not.toMatch(/synthetic-only|userCode|loginId|keyHint/);
     const dir = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'test');
     put(dir, 'cosyee-api.json', { apiKey: fake });
@@ -2409,8 +2403,8 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
 
     // 新引擎按 id 统计占用；alpha 有运行进程被保护，不得阻塞同族 beta 清理。
     const purgeRunning = vi.spyOn(localDual, 'running');
-    const purge = async (id: string) => fetch(`${base}/purge`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ family: 'codex', id, confirm: 'purge' }) });
+    const purge = async (id: string) => fetch(`http://127.0.0.1:${port}/api/manage/accounts/codex/${id}/purge`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: 'purge' }) });
     for (const id of ['alpha', 'beta']) {
       const dir = path.join(process.env.COSYEE_CODEX_ACCOUNTS_DIR!, id);
       put(dir, 'marker', {});
@@ -2511,15 +2505,9 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     await tick();
     expect(lastDelta()?.upserts).toEqual([]);
     expect(lastDelta()?.families).toEqual({ dsh: expect.objectContaining({ installed: false }) });
-    agyLogin.mockReturnValue({ ...login, status: 'waiting' });
     agyCtor.mock.calls[0][0].onChanged?.();
     await tick();
-    expect(lastDelta()?.families).toEqual({ agy: expect.objectContaining({ login: { status: 'waiting', accountId: null } }) });
-    agyLogin.mockReturnValue(null);
-    agyCtor.mock.calls[0][0].onChanged?.();
-    await tick();
-    expect(lastDelta()?.families).toEqual({ agy: expect.objectContaining({ login: null }) });
-    expect(published).toHaveBeenCalledTimes(6);
+    expect(published).toHaveBeenCalledTimes(4);
     expect(JSON.stringify(published.mock.calls)).not.toMatch(/synthetic-only|userCode|loginId|keyHint/);
     for (const spy of unsafe) { expect(spy).not.toHaveBeenCalled(); spy.mockRestore(); }
     const beforeClose = await versions();
@@ -2542,7 +2530,7 @@ it('仅临时回环：六族登录只发瞬时阶段，HTTP 变更与 WS 一致�
     expect(sourceAccounts().accounts).toEqual([]);
     await tick();
     expect(partial).not.toHaveBeenCalled();
-    expect(published).toHaveBeenCalledTimes(6);
+    expect(published).toHaveBeenCalledTimes(4);
     expect(balanceGeneration(buddy.id)).toBeUndefined();
     expect(execution.pi.mock.calls[0][0].snapshotActiveId!()).toBeNull();
     expect(engineAccount('codex')).toBeNull();

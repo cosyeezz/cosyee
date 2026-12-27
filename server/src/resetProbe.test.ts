@@ -3,26 +3,15 @@
 // - Claude / Codex 窗口适配器（claudeUsageToSnapshot / codexQuotaToSnapshot）
 // - 各后端模型选择纯函数（pickClaudeTestModel / pickCodexTestModel / pickCodeBuddyTestModel / pickDshTestModel / pickPiTestModel）
 // - 会话文件安全清理与路径校验（isPathInsideDir / safeDeleteInAccountDir / cleanup*SessionFile）
-// - 各账号模块 testAccount / setResetProbe / runResetProbe 与 HTTP 路由（404 / 503 / 400 / 200）
-import type { ChildProcess } from 'node:child_process';
+// - 各账号模块 testAccount / setResetProbe / runResetProbe
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AccountTestResult, CodexQuota, PriceTable, UsageInfo } from '@cosyee/shared';
 import { Accounts } from './accounts/index.js';
-import { CodexAccounts } from './accounts/codex.js';
-import { CodeBuddyAccounts } from './accounts/codebuddy.js';
-import { DshAccounts } from './accounts/dsh.js';
-import { PiAccounts } from './accounts/pi.js';
-import { writeApiConfig } from './accounts/api-config.js';
-import { credFileIn } from './accounts/codebuddy-env.js';
-import { DSH_CRED_FILE, renderApiKeyCredentials } from './accounts/dsh-status.js';
-import { writePiCredential } from './accounts/pi-status.js';
 import {
   AFTER_RESET_DELAY_MS,
   CHECK_INTERVAL_MS,
@@ -48,13 +37,12 @@ import {
   writeResetProbeEnabled,
   type ProbeWindowSnapshot,
 } from './accounts/reset-probe.js';
-import { createHandler } from './http.js';
 import { scheduler as sharedScheduler } from './scheduler/index.js';
-import { StateStore, Workspaces } from './workspaces.js';
+import { StateStore } from './workspaces.js';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
 
-// 路由夹具仅通过本机 http.request 通信，所有 CLI 与服务商均须使用注入的模拟实现。
+// 所有 CLI 与服务商均须使用注入的模拟实现。
 vi.mock('node:child_process', async importOriginal => {
   const original = await importOriginal<typeof import('node:child_process')>();
   const reject = () => { throw new Error('单测禁止启动真实命令'); };
@@ -522,7 +510,7 @@ class FakeClaudeProc extends EventEmitter {
   }
 }
 
-describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
+describe('多账号 testAccount / resetProbe', () => {
   let tmp: string;
   const stores = new TestStores();
 
@@ -549,211 +537,6 @@ describe('多账号 testAccount / resetProbe 与 HTTP 路由', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  async function req(server: http.Server, method: string, urlPath: string, body?: unknown): Promise<{ status: number; body: any }> {
-    const port = (server.address() as AddressInfo).port;
-    return new Promise((resolve, reject) => {
-      const r = http.request(
-        {
-          host: '127.0.0.1',
-          port,
-          method,
-          path: urlPath,
-          headers: { 'content-type': 'application/json', origin: `http://127.0.0.1:${port}` },
-        },
-        (res) => {
-          let raw = '';
-          res.on('data', (c) => (raw += c));
-          res.on('end', () => {
-            try {
-              resolve({ status: res.statusCode ?? 0, body: raw ? JSON.parse(raw) : null });
-            } catch {
-              resolve({ status: res.statusCode ?? 0, body: raw });
-            }
-          });
-        },
-      );
-      r.on('error', reject);
-      if (body !== undefined) r.write(JSON.stringify(body));
-      r.end();
-    });
-  }
-
-  it('HTTP 路由覆盖 Claude / Codex / CodeBuddy / DeepSeek / Pi 的测试与探测接口及错误码', async () => {
-    const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
-    await store.load();
-    store.accountDb.seedPlaces([{ key: { family: 'claude', id: 'default' }, place: 'host' }]);
-
-    // 1. Claude：默认订阅账号 + API Key 账号
-    const apiDir = path.join(tmp, 'claude-accounts', 'api1');
-    fs.mkdirSync(apiDir, { recursive: true });
-    writeApiConfig(apiDir, { apiKey: 'sk-test', baseUrl: 'https://api.example.com', authType: 'apiKey' });
-
-    // 2. Codex：订阅账号 + API Key 账号
-    const codexRoot = path.join(tmp, 'codex-accounts');
-    const codexSubDir = path.join(codexRoot, 'default');
-    const codexApiDir = path.join(codexRoot, 'xapi');
-    fs.mkdirSync(codexSubDir, { recursive: true });
-    fs.mkdirSync(codexApiDir, { recursive: true });
-    fs.writeFileSync(path.join(codexSubDir, 'auth.json'), JSON.stringify({
-      auth_mode: 'chatgpt', tokens: { access_token: 'x', account_id: 'mock-subscription' },
-    }));
-    fs.writeFileSync(path.join(codexApiDir, 'auth.json'), JSON.stringify({ auth_mode: 'api_key', OPENAI_API_KEY: 'sk-x' }));
-
-    // 3. CodeBuddy
-    const cbDir = path.join(tmp, 'cb-accounts', 'cb01');
-    const cbCred = credFileIn(cbDir);
-    fs.mkdirSync(path.dirname(cbCred), { recursive: true });
-    fs.writeFileSync(cbCred, JSON.stringify({ auth: { accessToken: 'tok' }, account: { uid: 'cb-u1', nickname: 'CBUser' } }));
-
-    // 4. DeepSeek
-    const dshDir = path.join(tmp, 'dsh-accounts', 'dsh1');
-    fs.mkdirSync(dshDir, { recursive: true });
-    fs.writeFileSync(path.join(dshDir, DSH_CRED_FILE), renderApiKeyCredentials('sk-dsh'));
-
-    // 5. Pi
-    const piRoot = path.join(tmp, 'pi-accounts');
-    const piDir = path.join(piRoot, 'pi01');
-    fs.mkdirSync(piDir, { recursive: true });
-    writePiCredential(piDir, 'openai', { type: 'api_key', key: 'sk-pi' });
-    store.accountDb.write([
-      { op: 'add', family: 'claude', account: { id: 'api1', label: 'MyAPI', dir: apiDir, createdAt: 1 },
-        api: { kind: 'api', authType: 'apiKey', origin: 'https://api.example.com' } },
-      { op: 'add', family: 'codex', account: { id: 'xapi', label: 'CodexAPI', dir: codexApiDir, createdAt: 1 } },
-      { op: 'add', family: 'codebuddy', account: { id: 'cb01', label: 'CB1', dir: cbDir, createdAt: 1 } },
-      { op: 'add', family: 'dsh', account: { id: 'dsh1', label: 'DSH1', dir: dshDir, createdAt: 1 } },
-      { op: 'add', family: 'pi', account: { id: 'pi01', label: 'Pi1', dir: piDir, provider: 'openai', authType: 'apiKey', createdAt: 1 } },
-    ]);
-
-    const accounts = new Accounts({
-      store,
-      running: () => 0,
-      stop: async () => {},
-      onChanged: () => {},
-      resolveClaude: () => '/fake/claude',
-      runTest: async () => ({ ok: true, model: 'claude-haiku-4-5', ms: 120, reply: ('OK ' + 'a'.repeat(260)).slice(0, 200) }),
-      fetchCliModels: async () => ({ cli: '1', models: [{ value: 'claude-haiku-4-5', displayName: 'Haiku 4.5', description: '' }] }),
-      fetchUsage: async () => ({ at: Date.now(), limits: [{ kind: 'session', percent: 1, severity: 'normal', resetsAt: Date.now() + FIVE_HOURS_MS - 600_000 }] }),
-    });
-    const codex = new CodexAccounts({
-      store,
-      accountsRoot: () => codexRoot,
-      resolveCodex: () => ({ execPath: '/fake/codex', rawPath: '/fake/codex', installKind: 'npm', version: '1.0.0' }),
-      readRateLimits: async () => ({ rateLimits: { primary: { usedPercent: 1, windowDurationMins: 300, resetsAt: Math.floor((Date.now() + 3600_000) / 1000) } } }),
-      runTest: async () => ({ ok: true, model: 'gpt-5.4-mini', ms: 300, reply: 'OK' }),
-    });
-    const codebuddy = new CodeBuddyAccounts({
-      store,
-      resolveCodeBuddy: () => '/fake/codebuddy',
-      runTest: async ({ account }) => {
-        const pdir = path.join(account.dir!, '.codebuddy', 'projects', 'p1');
-        fs.mkdirSync(pdir, { recursive: true });
-        fs.writeFileSync(path.join(pdir, 'cbsid1.jsonl'), '{}');
-        return { ok: true, model: 'hy4-flash-free', ms: 200, reply: 'OK', sessionId: 'cbsid1' };
-      },
-    });
-    const dsh = new DshAccounts({
-      store,
-      resolveDsh: () => '/fake/dsh',
-      runTest: async ({ account }) => {
-        const sdir = path.join(account.dir!, 'sessions');
-        fs.mkdirSync(sdir, { recursive: true });
-        fs.writeFileSync(path.join(sdir, 'dshsid1.jsonl'), '{}');
-        return { ok: true, model: 'deepseek-flash', ms: 250, reply: 'OK', sessionId: 'dshsid1' };
-      },
-    });
-    const pi = new PiAccounts({
-      store,
-      accountsRoot: () => piRoot,
-      resolvePi: () => ({ rawPath: '/fake/pi', cliJs: '/fake/pi.js', pkgRoot: '/fake', installKind: 'npm' }),
-      runTest: async () => ({ ok: true, model: 'gpt-5.4-mini', ms: 180, reply: 'OK' }),
-    });
-
-    const workspaces = new Workspaces(store);
-    let listenPort = 0;
-    const handler = createHandler({
-      port: () => listenPort,
-      version: 'test',
-      webDist: null,
-      workspaces,
-      sessions: {} as any,
-      manager: {} as any,
-      account: { get: async () => null },
-      accounts,
-      codexAccounts: codex,
-      codebuddyAccounts: codebuddy,
-      dshAccounts: dsh,
-      piAccounts: pi,
-      usage: { get: async () => null },
-      store,
-      previews: {} as any,
-      pins: {} as any,
-      trash: {} as any,
-      pricing: { table: () => ({ source: 'builtin', fetchedAt: null, models: [] }) },
-    });
-    const server = http.createServer(handler);
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-    listenPort = (server.address() as AddressInfo).port;
-
-    try {
-      // Claude 订阅测试 + 截断 200 字
-      const rClaude = await req(server, 'POST', '/api/accounts/test', { id: 'default' });
-      expect(rClaude.status).toBe(200);
-      expect(rClaude.body.ok).toBe(true);
-      expect(rClaude.body.model).toBe('claude-haiku-4-5');
-      expect(rClaude.body.reply.length).toBe(200);
-
-      // Claude 订阅自动探测 + 手动探测；API 账号拒绝探测 (400)
-      const revision = store.accountDb.revision;
-      const rClaudeProbe = await req(server, 'POST', '/api/accounts/reset-probe', { id: 'default', enabled: true });
-      expect(rClaudeProbe.status).toBe(200);
-      expect(readResetProbeEnabled(process.env.CLAUDE_CONFIG_DIR!)).toBe(true);
-      expect(store.accountDb.revision).toBeGreaterThan(revision);
-      expect(store.accountDb.get({ family: 'claude', id: 'default' })?.observation?.resetProbe)
-        .toMatchObject({ enabled: true, state: 'waiting' });
-      const rClaudeRun = await req(server, 'POST', '/api/accounts/reset-probe/run', { id: 'default' });
-      expect(rClaudeRun.status).toBe(200);
-      expect(rClaudeRun.body.state).toBe('sending');
-      const rApiProbe = await req(server, 'POST', '/api/accounts/reset-probe', { id: 'api1', enabled: true });
-      expect(rApiProbe.status).toBe(400);
-      const rClaudeMissing = await req(server, 'POST', '/api/accounts/test', { id: 'nope' });
-      expect(rClaudeMissing.status).toBe(404);
-
-      // Codex 订阅测试 + 会话清理 + 探测；API Key 拒绝探测 (400)
-      const rCodex = await req(server, 'POST', '/api/codex-accounts/test', { id: 'default' });
-      expect(rCodex.status).toBe(200);
-      expect(rCodex.body.ok).toBe(true);
-      const rCodexProbe = await req(server, 'POST', '/api/codex-accounts/reset-probe', { id: 'default', enabled: true });
-      expect(rCodexProbe.status).toBe(200);
-      const rCodexApiProbe = await req(server, 'POST', '/api/codex-accounts/reset-probe', { id: 'xapi', enabled: true });
-      expect(rCodexApiProbe.status).toBe(400);
-
-      // CodeBuddy 测试 + 会话清理
-      const rCb = await req(server, 'POST', '/api/codebuddy-accounts/test', { id: 'cb01' });
-      expect(rCb.status).toBe(200);
-      expect(rCb.body.model).toBe('hy4-flash-free');
-      expect(fs.existsSync(path.join(cbDir, '.codebuddy', 'projects', 'p1', 'cbsid1.jsonl'))).toBe(false);
-
-      // DeepSeek 测试 + 会话清理
-      const rDsh = await req(server, 'POST', '/api/dsh-accounts/test', { id: 'dsh1' });
-      expect(rDsh.status).toBe(200);
-      expect(rDsh.body.model).toBe('deepseek-flash');
-      expect(fs.existsSync(path.join(dshDir, 'sessions', 'dshsid1.jsonl'))).toBe(false);
-
-      // Pi 测试 + 404
-      const rPi = await req(server, 'POST', '/api/pi-accounts/test', { id: 'pi01' });
-      expect(rPi.status).toBe(200);
-      expect(rPi.body.model).toBe('gpt-5.4-mini');
-      const rPi404 = await req(server, 'POST', '/api/pi-accounts/test', { id: 'missing' });
-      expect(rPi404.status).toBe(404);
-    } finally {
-      accounts.dispose();
-      codex.dispose();
-      codebuddy.dispose();
-      dsh.dispose();
-      pi.dispose();
-      await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
-    }
-  });
   it('Claude 测试：透传引擎返回的上游 4xx 失败信息', async () => {
     const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
     await store.load();

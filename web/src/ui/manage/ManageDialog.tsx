@@ -1,6 +1,10 @@
 // 统一配置页外框：账号 / 代理节点 / 虚拟机。所有数据经 ManageClient 访问，登录流程经 useLoginFlow 统一管理。
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { AuthProfileProvider, clearAccountAuthProfile, finishProfileBinding, getAccountAuthProfile, markProfileOpened } from '../sidebar/authProfile';
+import { isFlowActive } from './logic';
+import { KIND_UI } from './kindUi';
+import { ACCOUNT_KIND_ENGINE, familyOfKind } from '@cosyee/shared';
 import type {
   AccountCapabilities,
   AccountKind,
@@ -10,6 +14,7 @@ import type {
   StartLoginInput,
 } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
+import { NetworkReview } from './NetworkReview';
 import { Button, Dialog, SegmentedControl } from '../kit';
 import { useMorph } from '../motion/morph';
 import { DialogError } from '../sidebar/accountDialogParts';
@@ -40,7 +45,7 @@ import type {
 import { useLoginFlow } from './useLoginFlow';
 import { VmPage } from './VmPage';
 import '../sidebar/Sidebar.css';
-import '../sidebar/AccountManager.css';
+import '../sidebar/AccountRows.css';
 import '../sidebar/accountDialogParts.css';
 import '../evolve/topology/config-page.css';
 import './manage.css';
@@ -65,6 +70,8 @@ function errorText(error: unknown, fallback = '操作失败，请重试'): strin
 const LOGIN_BUSY_TEXT = '上一个登录操作还没完成，请稍后再试';
 
 /** 去代理节点页之前在做什么 */
+const AdvancedNetwork = lazy(async () => ({ default: (await import('../evolve/topology/NetworkTopology')).NetworkTopology }));
+
 type Origin = { kind: AccountKind; accountId?: string; flowId?: string };
 
 /** 换位置遇重复时的等待确认态 */
@@ -82,6 +89,8 @@ export interface ManageDialogProps {
   onClose: () => void;
   initialTab?: ManageTab;
   initialKind?: AccountKind;
+  initialLogin?: { profile?: string };
+  install?: boolean;
   /** 打开时直接展开这个账号的线路 */
   initialAccount?: string;
   /** 打开时直接接回某个进行中的登录流程 */
@@ -94,9 +103,12 @@ export function ManageDialog({
   onClose,
   initialTab = 'accounts',
   initialKind,
+  initialLogin,
+  install,
   initialAccount,
   initialFlowId,
 }: ManageDialogProps) {
+  const [advanced, setAdvanced] = useState(false);
   const [tab, setTab] = useState<ManageTab>(initialTab);
   const [kind, setKind] = useState<AccountKind>(initialKind ?? 'claude');
   const [mapId, setMapId] = useState<string | null>(initialAccount ?? null);
@@ -121,6 +133,7 @@ export function ManageDialog({
   const hasLoadedRef = useRef(false);
   const snapshotSeqRef = useRef(0);
   const appliedSnapshotSeqRef = useRef(0);
+  const pushedEnvRef = useRef(0);
   const busyKeysRef = useRef<Set<string>>(new Set());
 
   const loginFlow = useLoginFlow(client);
@@ -139,6 +152,7 @@ export function ManageDialog({
 
   const loadSnapshot = useCallback(async (opts?: { retryInitial?: boolean }) => {
     const seq = ++snapshotSeqRef.current;
+    const pushedEnv = pushedEnvRef.current;
     if (!hasLoadedRef.current && opts?.retryInitial && mountedRef.current) {
       setSnapshotState('loading');
       setSnapshotError(null);
@@ -147,7 +161,8 @@ export function ManageDialog({
       const [nextAccounts, nextCaps, nextEnv] = await Promise.all([
         client.listAccounts(),
         client.getCapabilities(),
-        client.getEnvironment(),
+        // 网络配置损坏时本机账号照常管理，只锁住节点和虚拟机
+        client.getEnvironment().catch((e: unknown) => ({ ...EMPTY_ENV, blocked: errorText(e, '网络配置不可用') })),
       ]);
       if (!mountedRef.current) return false;
       if (seq < appliedSnapshotSeqRef.current) return false;
@@ -171,12 +186,13 @@ export function ManageDialog({
           })),
         })),
       })));
-      setEnv(nextEnv);
+      // 读取期间已收到更新的网络配置时以推送为准
+      if (pushedEnv === pushedEnvRef.current) setEnv(nextEnv);
       setSnapshotState('ready');
       setSnapshotError(null);
       // 只在首次读到列表时定位，之后的刷新不得把用户切走的类型拉回来
-      if (first && initialAccount && !initialKind) {
-        const hit = nextAccounts.find((a) => a.id === initialAccount);
+      if (first && initialAccount) {
+        const hit = nextAccounts.find(a => a.id === initialAccount && (!initialKind || a.kind === initialKind || a.family === initialKind));
         if (hit) setKind(hit.kind);
       }
       return true;
@@ -197,10 +213,15 @@ export function ManageDialog({
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadSnapshot();
-    const unsub = client.subscribeState(() => {
-      void loadSnapshot();
+    const unsub = client.subscribeState((view, displayOnly) => {
+      if (view) { pushedEnvRef.current++; setEnv(view); }
+      else if (displayOnly) setAccounts(current => current.map(a => {
+        const row = client.getAccountDisplayMeta?.(a.kind, a.id)?.row;
+        return row && row.label !== a.label ? { ...a, label: row.label } : a;
+      }));
+      else void loadSnapshot();
     });
+    void loadSnapshot();
     return () => {
       mountedRef.current = false;
       unsub();
@@ -305,11 +326,11 @@ export function ManageDialog({
   }, []);
 
   const getMeta = useCallback(
-    (id: string) => client.getAccountDisplayMeta?.(id),
+    (a: ManagedAccountView) => client.getAccountDisplayMeta?.(a.kind, a.id),
     [client],
   );
   const titleOf = useCallback(
-    (a: ManagedAccountView) => getMeta(a.id)?.title || a.label || a.id,
+    (a: ManagedAccountView) => getMeta(a)?.title || a.label || a.id,
     [getMeta],
   );
 
@@ -319,6 +340,18 @@ export function ManageDialog({
     const windowGen = loginFlow.claimWindow();
     setDraft({ draftId: windowGen, kind: targetKind, route });
   }, [loginFlow]);
+
+  const [selection, setSelection] = useState<{ flowId: string; profile: string }>();
+  const initialLoginOpened = useRef(false);
+  const entryProfile = useRef(initialLogin?.profile);
+  useEffect(() => {
+    if (!initialLogin || !initialKind || initialLoginOpened.current || !capabilitiesMap[initialKind] || !loginFlow.listReady) return;
+    initialLoginOpened.current = true;
+    const pending = loginFlow.flows.find(f => f.mine && f.kind === initialKind && isFlowActive(f.status));
+    if (pending?.stopping) return;
+    if (pending) void loginFlow.open(pending.flowId);
+    else startAdd(initialKind, { place: 'host' });
+  }, [initialLogin, initialKind, capabilitiesMap, loginFlow, startAdd]);
 
   const startRelogin = useCallback((account: ManagedAccountView) => {
     const route = effectiveRoute(account);
@@ -331,7 +364,7 @@ export function ManageDialog({
     const singleVisible = single
       ? single.fields.filter((f) => f.name !== 'label')
       : [];
-    if (single && !single.disabledReason?.relogin && singleVisible.every((f) => !f.required && f.defaultValue === undefined)) {
+    if (!KIND_UI[account.kind].reloginProviders && single && !single.disabledReason?.relogin && singleVisible.every((f) => !f.required && f.defaultValue === undefined)) {
       if (loginFlow.busy) {
         setLoginBusyNotice(true);
         return;
@@ -347,14 +380,17 @@ export function ManageDialog({
     }
     setLoginBusyNotice(false);
     const windowGen = loginFlow.claimWindow();
+    const row = getMeta(account)?.row;
     setDraft({
       draftId: windowGen,
+      authType: row && 'api' in row ? row.api?.authType : undefined,
+      pi: row && 'provider' in row && row.provider?.trim() && row.authType ? { method: row.authType, provider: row.provider } : undefined,
       kind: account.kind,
       route,
       accountId: account.id,
       accountTitle: titleOf(account),
     });
-  }, [loginFlow, titleOf]);
+  }, [getMeta, loginFlow, titleOf]);
 
   const executeRouteChange = useCallback(async (
     account: ManagedAccountView,
@@ -369,7 +405,7 @@ export function ManageDialog({
     let res;
     try {
       res = await client.setRoute(
-        account.id,
+        account.kind, account.id,
         route,
         opts?.onDuplicate ? { onDuplicate: opts.onDuplicate } : undefined,
       );
@@ -451,7 +487,7 @@ export function ManageDialog({
 
   const originFlow = loginFlow.flows.find((f) => f.flowId === origin?.flowId);
   const originAccount = accounts.find((a) => a.id === origin?.accountId);
-  const back: NodeReturn | null = origin && {
+  const back: NodeReturn | null = origin && !originFlow?.stopping ? {
     text: originFlow
       ? `正在登录 ${originAccount ? titleOf(originAccount) : kindTitle(origin.kind)}`
       : originAccount
@@ -477,9 +513,25 @@ export function ManageDialog({
       setOrigin(null);
       if (originFlow) void loginFlow.open(originFlow.flowId);
     },
-  };
+  } : null;
 
   const activeFlow = loginFlow.activeFlow;
+  useEffect(() => {
+    if (activeFlow) finishProfileBinding(activeFlow);
+  }, [activeFlow]);
+  const browserProfile = useMemo(() => {
+    const flowId = activeFlow?.flowId ?? '';
+    const remembered = activeFlow?.targetAccountId && getAccountAuthProfile(activeFlow.family, activeFlow.targetAccountId);
+    const select = (profile: string) => setSelection({ flowId, profile });
+    return {
+      profile: selection?.flowId === flowId ? selection.profile : entryProfile.current || remembered || 'default',
+      select,
+      opened(profile: string) {
+        select(profile);
+        markProfileOpened(flowId, profile);
+      },
+    };
+  }, [activeFlow, selection]);
   const loginDialogOpen = Boolean(activeFlow || loginFlow.openFlowId || draft);
   const subDialogOpen = Boolean(loginDialogOpen || moving || relocateDup);
   const prevSubDialogOpenRef = useRef(false);
@@ -566,6 +618,7 @@ export function ManageDialog({
                 items={TABS}
                 value={tab}
                 onChange={(next) => {
+                  setAdvanced(false);
                   setTab(next);
                   if (next !== 'nodes') setOrigin(null);
                 }}
@@ -582,6 +635,9 @@ export function ManageDialog({
             </div>
             {tab === 'accounts' && (
               <AccountsPage
+                client={client}
+                install={install && !!initialKind && ACCOUNT_KIND_ENGINE[kind] === ACCOUNT_KIND_ENGINE[initialKind]}
+                reload={() => void loadSnapshot()}
                 accounts={accounts}
                 capabilitiesMap={capabilitiesMap}
                 flows={loginFlow.flows}
@@ -595,6 +651,7 @@ export function ManageDialog({
                 statusNotice={accountNotice}
                 cancellingFlowIds={loginFlow.cancellingIds}
                 flowListError={loginFlow.listError}
+                flowListReady={loginFlow.listReady}
                 onRetryFlowList={() => void loginFlow.retryList()}
                 snapshotState={snapshotState}
                 snapshotError={snapshotError}
@@ -610,7 +667,7 @@ export function ManageDialog({
                       if (r.place === 'vm' && r.via === 'node') {
                         await client.testNodes([r.nodeId]);
                       }
-                      return client.testAccount(a.id);
+                      return client.testAccount(a.kind, a.id);
                     },
                     {
                       pending: `正在重试「${titleOf(a)}」的节点连接…`,
@@ -624,9 +681,12 @@ export function ManageDialog({
                 onResumeFlow={(id) => void loginFlow.open(id)}
                 onCancelFlow={(id) => void loginFlow.cancel(id)}
                 onChangeRoute={handleChangeRoute}
-                onPreviewRemove={(id) => client.previewRemove(id)}
+                onPreviewRemove={(id) => client.previewRemove(kind, id)}
                 onRemoveAccount={async (id) => {
-                  await runTask(`remove-account-${id}`, () => client.removeAccount(id), {
+                  await runTask(`remove-account-${id}`, async () => {
+                    await client.removeAccount(kind, id);
+                    clearAccountAuthProfile(familyOfKind(kind), id);
+                  }, {
                     success: '已移除账号',
                     refresh: true,
                   });
@@ -637,8 +697,10 @@ export function ManageDialog({
                     }
                   });
                 }}
+                onDelegate={(group, id) => void runTask(`delegate-${group}`, () => client.setDelegateDefault(group, id), { success: '已设为委派默认' })}
+                onShown={(a, shown) => void runTask(`shown-${a.kind}-${a.id}`, () => client.setShown(a.kind, a.id, shown), { refresh: true })}
                 onToggleDisabled={(a) => {
-                  void runTask(`disable-${a.id}`, () => client.setDisabled(a.id, !a.disabled), {
+                  void runTask(`disable-${a.id}`, () => client.setDisabled(a.kind, a.id, !a.disabled), {
                     success: a.disabled ? `已启用「${titleOf(a)}」` : `已停用「${titleOf(a)}」`,
                     refresh: true,
                   });
@@ -650,7 +712,7 @@ export function ManageDialog({
                   });
                 }}
                 onTestAccount={(a) => {
-                  void runTask(`test-${a.id}`, () => client.testAccount(a.id), {
+                  void runTask(`test-${a.id}`, () => client.testAccount(a.kind, a.id), {
                     pending: `正在测试「${titleOf(a)}」…`,
                     success: (res) => (res.ok
                       ? `「${titleOf(a)}」测试通过（${res.ms}ms）`
@@ -660,7 +722,7 @@ export function ManageDialog({
                 }}
                 onRunAction={(a, actionName: VoidAccountActionName) => {
                   const spec = a.capabilities.actions.find((x) => x.name === actionName);
-                  void runTask(`action-${a.id}-${actionName}`, () => client.runAction(a.id, actionName, undefined), {
+                  void runTask(`action-${a.id}-${actionName}`, () => client.runAction(a.kind, a.id, actionName, undefined), {
                     success: `已执行「${spec?.label ?? actionName}」`,
                     refresh: true,
                   });
@@ -668,8 +730,17 @@ export function ManageDialog({
                 onAddNode={(a) => goNodes({ kind: a?.kind ?? kind, accountId: a?.id })}
               />
             )}
-            {tab === 'nodes' && (
+            {tab === 'nodes' && advanced && client.topology && (
+              <section className="cz-mg-advanced" role="tabpanel" aria-label="高级网络设置">
+                <Button size="sm" onClick={() => setAdvanced(false)}>返回代理节点</Button>
+                <Suspense fallback={<span>正在加载网络设置…</span>}>
+                  <AdvancedNetwork active connectedModel={client.topology} />
+                </Suspense>
+              </section>
+            )}
+            {tab === 'nodes' && !advanced && (
               <NodesPage
+                onAdvanced={() => setAdvanced(true)}
                 accounts={accounts}
                 env={env}
                 client={client}
@@ -703,12 +774,19 @@ export function ManageDialog({
         document.body,
       )}
 
+      {!advanced && client.topology && <NetworkReview model={client.topology} />}
       {loginDialogOpen && (
+        <AuthProfileProvider value={browserProfile}>
         <LoginDialog
+          client={client}
           key={activeFlow ? activeFlow.flowId : loginFlow.openFlowId ? `loading-${loginFlow.openFlowId}` : `draft-${draft?.draftId}`}
           flow={activeFlow}
           openFlowId={loginFlow.openFlowId}
           loading={loginFlow.loadingFlow}
+          switchKind={entryProfile.current && draft && !draft.accountId ? next => {
+            setKind(next);
+            startAdd(next, draft.route);
+          } : undefined}
           draft={loginFlow.openFlowId ? null : draft}
           capabilities={capabilitiesMap[activeFlow?.kind ?? draft?.kind ?? kind]}
           env={env}
@@ -729,11 +807,18 @@ export function ManageDialog({
             await loginFlow.resolveDuplicate(id, decision);
             await loadSnapshot();
           }}
+          onSetDefault={activeFlow?.status === 'done' && activeFlow.accountId && !activeAccount?.isDefault && !activeAccount?.disabled ? () => {
+            setDraft(null);
+            loginFlow.hide();
+            void runTask(`default-${activeFlow.accountId}`, () => client.setActive(activeFlow.kind, activeFlow.accountId), { success: '已设为默认账号' });
+          } : undefined}
           onHide={() => {
+            entryProfile.current = undefined;
             setDraft(null);
             loginFlow.hide();
           }}
           onCancel={async (id) => {
+            entryProfile.current = undefined;
             await loginFlow.cancel(id);
             await loadSnapshot();
           }}
@@ -747,6 +832,7 @@ export function ManageDialog({
             });
           }}
         />
+        </AuthProfileProvider>
       )}
 
       {moving && (

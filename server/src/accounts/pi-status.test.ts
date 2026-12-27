@@ -4,7 +4,7 @@ import path from 'node:path';
 import { PI_CUSTOM_PROVIDER } from '@cosyee/shared';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
-  ensurePiCustomCapabilities, managePiCustomModels, normalizePiFetchResult, PI_CAPABILITIES_FILE,
+  ensurePiCustomCapabilities, fetchPiModelsCatalog, fetchPiModelsList, managePiCustomModels, normalizePiFetchResult, PI_CAPABILITIES_FILE,
   PiModelManagementError, readPiCapabilities, readPiCustomModelEntries,
   writeCustomModels, writePiCredential,
 } from './pi-status.js';
@@ -23,6 +23,34 @@ beforeEach(() => {
   writePiCredential(dir, PI_CUSTOM_PROVIDER, { type: 'api_key', key: 'mock-secret' });
   writeCustomModels(dir, 'https://gateway.invalid/v1', [{ id: 'm80', name: 'Keep', contextWindow: 88888 }]);
   vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('unexpected request'); }));
+});
+
+it('短占位密钥只过滤与它完全相同的模型，不误删正常模型', async () => {
+  vi.stubGlobal('fetch', async () => list(['g', 'gpt-4o', 'gpt-5']));
+  expect(await fetchPiModelsList('https://gateway.invalid/v1', 'g')).toEqual(['gpt-4o', 'gpt-5']);
+});
+
+it('成功响应回显认证值或地址时，预览、自动保存、读取和能力目录只保留有效模型', async () => {
+  const bad = ['prefix-mock-secret', 'https://test.invalid/path'];
+  const base = 'https://gateway.invalid/v1';
+  let models = [...bad, 'safe'];
+  vi.stubGlobal('fetch', async (url: string) => url.includes('?')
+    ? Response.json({ models: models.map(slug => ({ slug, supported_reasoning_levels: ['high'] })) }) : list(models));
+  expect(await fetchPiModelsList(base, 'mock-secret')).toEqual(['safe']);
+  expect((await fetchPiModelsCatalog(base, 'mock-secret')).map(m => m.id)).toEqual(['safe']);
+  expect((await managePiCustomModels(dir, { action: 'preview' })).models).toEqual(['safe']);
+  expect((await saveAuto()).models).toEqual(['safe']);
+  expect((await read()).models).toEqual(['safe']);
+  for (const id of bad) expect(files().some(([, text]) => text.includes(id))).toBe(false);
+  models = bad;
+  const before = files();
+  await expect(saveAuto()).rejects.toThrow('未返回有效模型');
+  await expect(managePiCustomModels(dir, { action: 'preview' })).rejects.toThrow('未返回有效模型');
+  expect(files()).toEqual(before);
+  writeCustomModels(dir, base, [...bad, 'safe'].map(id => ({ id })));
+  expect((await read()).models).toEqual(['safe']);
+  writeCustomModels(dir, base, bad.map(id => ({ id })));
+  await expect(read()).rejects.toThrow('未返回有效模型');
 });
 
 afterEach(() => {

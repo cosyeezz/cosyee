@@ -57,10 +57,12 @@ export interface AdapterLoginContext {
   extra?: Record<string, unknown>;
   signal: AbortSignal;
   /** 更新 waiting 展示（如网址、设备码、问题） */
-  onWaiting(payload: LoginWaitingPayload): void;
+  onWaiting(payload: Omit<LoginWaitingPayload, 'openIn' | 'input'> & { input?: LoginWaitingPayload['input'] }): void;
 }
 
 export interface AdapterLoginOutcome {
+  /** 只读同类候选自己的登记值或凭据，不联网、不读快照、不写库。 */
+  sameIdentity(accountId: string): boolean;
   /** 登录成功后的最终目录（新账号通常与 ctx.dir 相同） */
   dir: string;
   /** 用于跨位置查重的身份哈希；部分自定义接口取不到时返回 null */
@@ -124,6 +126,8 @@ export interface AccountAdapter {
   /** 读取目录登录有效性与身份（不写库、不弹窗口） */
   inspectDir(dir: string, place: AccountPlace, accountId?: string): Promise<AdapterInspection>;
   reloginProblem(accountId: string): string | null;
+  /** 只检查流程之外的目录引用和占用，不能把登录自身算进去。 */
+  isDirProtected(accountId: string): boolean;
   /** 启动登录协议（新账号已在 ctx.dir 建好带标记目录） */
   beginLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle>;
   /** 委托原管理器执行移除（软移除、清理缓存、隐藏本机默认账号等） */
@@ -137,11 +141,12 @@ export interface AccountAdapter {
   /** 留给 8c 的原始额度入口，不定义颜色和窗口分类（supportsQuota 为 false 的类型不提供） */
   fetchRawQuota?(accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }): Promise<RawQuotaResult>;
   /** 拉取或列出模型 */
-  models(accountId: string, opts?: { fresh?: boolean }): Promise<CliModel[]>;
+  models(accountId: string, opts?: { fresh?: boolean; signal?: AbortSignal }): Promise<CliModel[]>;
   /** 类型特有动作（只接受 capabilities().actions 里声明过的名字） */
   runAction<A extends AccountActionName>(
     accountId: string,
     action: A,
     payload: AccountActionPayloadMap[A],
+    signal?: AbortSignal,
   ): Promise<unknown>;
 }

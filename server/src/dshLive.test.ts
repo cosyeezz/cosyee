@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CodexAccounts } from './accounts/codex.js';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { DshAccounts } from './accounts/dsh.js';
 import { Accounts } from './accounts/index.js';
 import type { DelegateBackend } from './delegate/backend.js';
@@ -43,8 +44,10 @@ describe.skipIf(!live)('DeepSeek Harness 真机冒烟（COSYEE_DSH_LIVE=1）', (
     codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
     codexAccounts.init();
     acc = new DshAccounts({ store });
-    const l = await acc.startLogin({ method: 'apiKey', apiKey: KEY, ...(BASE ? { baseUrl: BASE } : {}) });
-    accountId = l.accountId!;
+    const login = loginFacade('dsh', acc, store.accountDb);
+    try {
+      accountId = await login.add({ method: 'apiKey', apiKey: KEY, ...(BASE ? { baseUrl: BASE } : {}) });
+    } finally { await login.facade.dispose(); }
     runtime = createLocalDualRuntime({
       accounts: claudeAccounts,
       codexAccounts,

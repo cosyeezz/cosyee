@@ -126,7 +126,6 @@ function engineList<K extends NativeEngine>(
       id: a.id, label: a.label, name: a.label || ('email' in a ? a.email : null) || ('nickname' in a ? a.nickname : null) || ('providerName' in a ? a.providerName : a.id),
       active: a.active, disabled: a.disabled, loggedIn: !!a.loggedIn, plan: a.plan, isDefault: false,
     })),
-    login: null,
     quotas,
     unknownLogin, modelKeys,
   };
@@ -170,7 +169,7 @@ function kiroList(snapshot: AccountSnapshot): EngineAccountList {
       active: row === active?.row, disabled: row.disabled, loggedIn: kiro.kirocli === true, isDefault: false,
     };
   });
-  return { list, login: null, quotas, unknownLogin, modelKeys };
+  return { list, quotas, unknownLogin, modelKeys };
 }
 
 export type EngineAccountLists = Partial<Record<EngineId, EngineAccountList | null>>;

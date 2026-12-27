@@ -10,6 +10,7 @@ import { accountUseCount } from './account-purge.js';
 import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createPiAdapter } from './adapters/pi.js';
 import { AccountDatabase } from './database.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
 import { hasStagingMarker } from './loginStaging.js';
 import { PiAccounts } from './pi.js';
@@ -68,11 +69,11 @@ function setup(timeout = 5000) {
       return { ...h, done: h.done.then(async result => { prepared = result; await gate; return result; }) };
     } });
   const acquire = vi.fn();
-  const facade = createAccountFacade({ db, adapters: { pi: adapter } as Record<import('@cosyee/shared').AccountKind, typeof adapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), adapters: { pi: adapter } as Record<import('@cosyee/shared').AccountKind, typeof adapter>,
     routeResolver: createRouteResolver({ placeOf: () => 'host', nodeIdOfNamespace: () => null }),
     vmLifecycle: { acquire } as unknown as AccountFacadeDeps['vmLifecycle'], loginTimeoutMs: timeout,
     checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
-    onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: vi.fn(), readNetworkBinding: vi.fn(), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
+    management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: vi.fn(), readNetworkBinding: vi.fn(), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
   teardown = async () => {
     release(); await facade.dispose(); manager.dispose(); db.close();
     expect(acquire).not.toHaveBeenCalled();
@@ -89,7 +90,7 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
   const { start, manager, db, changed, facade, wait, children } = s;
   const flow = start();
   await wait(flow, 'waiting');
-  expect(() => manager.startLogin(options)).toThrow(/已有一个登录/);
+  await expect(manager.beginAccountLogin(s.context())).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
   const c = children[0]!;
   c.proc.stdout.write(JSON.stringify({ t: 'prompt', id: 'q', kind: 'secret', message: '回答' }) + '\n');
   expect(facade.getLogin(flow)?.waiting?.prompt?.id).toBe('q');
@@ -102,7 +103,8 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
   expect(db.snapshot().active.pi).toBeNull();
   expect(changed).not.toHaveBeenCalled();
   s.release(); await wait(flow, 'done');
-  expect(manager.list().login === null).toBe(true);
+  expect(manager.list()).not.toHaveProperty('login');
+  expect(facade.listLogins()).toEqual([]);
   const id = facade.getLogin(flow)!.accountId!;
   const key = { family, id } as const;
   expect(manager.reloginProblem(id)).toBeNull();
@@ -119,13 +121,23 @@ it('OAuth 提问、双向占位、提交前无副作用，重登失败原样恢�
     expect(old.equals(fs.readFileSync(file))).toBe(true);
     const spy = vi.spyOn(db, 'write');
     if (mode === 'write') spy.mockImplementationOnce(() => { throw new Error('写入失败'); });
+    // 换入凭据到写库期间账号必须算登录占用，否则引擎会读到半套凭据。
+    const held: unknown[] = [];
+    const real = AccountDatabase.prototype.write.bind(db);
+    if (mode === 'success') spy.mockImplementation(changes => {
+      held.push([manager.isLoggingIn(id), accountUseCount(db, key)]);
+      return real(changes);
+    });
     if (mode === 'cancel') await facade.cancelLogin(retry);
     else if (mode === 'failure') child.close(1);
     else child.finish(mode === 'identity' ? 'other' : 'one');
     await wait(retry, mode === 'success' ? 'done' : 'failed');
-    expect(manager.list().login === null).toBe(true);
+    expect(manager.list()).not.toHaveProperty('login');
+    expect(facade.listLogins()).toEqual([]);
     spy.mockRestore();
     release?.();
+    if (mode === 'success') expect(held[0]).toEqual([true, 1]);
+    expect(manager.isLoggingIn(id)).toBe(false);
     expect(old.equals(fs.readFileSync(file))).toBe(mode !== 'success');
     expect(accountUseCount(db, key)).toBe(0);
     expect(fs.existsSync(child.dir)).toBe(false);
@@ -148,7 +160,7 @@ it.each(['failure', 'cancel', 'timeout', 'restart'])('新增 %s 清理目录和�
     const cancelled = s.facade.cancelLogin(flow);
     await vi.waitFor(() => expect(c.proc.kill).toHaveBeenCalled());
     expect(fs.existsSync(c.dir)).toBe(true);
-    expect(() => s.manager.startLogin(options)).toThrow(/已有一个登录/);
+    await expect(s.manager.beginAccountLogin({ ...s.context(), signal: new AbortController().signal })).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
     c.close(1);
     await cancelled;
   }
@@ -158,23 +170,24 @@ it.each(['failure', 'cancel', 'timeout', 'restart'])('新增 %s 清理目录和�
   expect(s.db.snapshot().accounts).toHaveLength(s.initial);
   expect(s.db.snapshot().active.pi).toBeNull();
   expect(s.changed).not.toHaveBeenCalled();
-  expect(s.manager.currentLogin()).toBeNull();
+  expect(s.facade.listLogins()).toHaveLength(0);
 });
 
-it('旧入口返回终态、通知两次；重复待确认不占登录位；迁移按原账号优先且整批回滚', async () => {
-  const s = setup();
-  const old = s.manager.startLogin(options);
-  expect(old).toMatchObject({ status: 'done', provider: 'anthropic', error: null });
-  expect(s.changed).toHaveBeenCalledTimes(2);
-  const key = { family, id: old.accountId! } as const;
+it('提交后通知一次；重复待确认不占登录位；迁移按原账号优先且整批回滚', async () => {
+  const s = setup(); s.release();
+  const first = s.facade.startLogin({ ...options, kind: family, route }).flowId;
+  await s.wait(first, 'done');
+  expect(s.changed).toHaveBeenCalledTimes(1);
+  const key = { family, id: s.facade.getLogin(first)!.accountId! } as const;
   expect(s.db.get(key)).toMatchObject({ label: 'A', provider: 'anthropic', authType: 'apiKey' });
   s.db.write([{ op: 'place', key, place: 'vm' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
-  s.release(); await s.wait(flow, 'duplicate');
-  const legacy = s.manager.startLogin({ method: 'oauth', provider: 'anthropic' });
+  await s.wait(flow, 'duplicate');
+  const another = s.start();
+  await s.wait(another, 'waiting');
   await expect(s.manager.beginAccountLogin(s.context())).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
   s.children[0]!.close(1);
-  await vi.waitFor(() => expect(s.manager.getLogin(legacy.loginId).status).toBe('failed'));
+  await s.wait(another, 'failed');
   const result = s.prepared()!;
   const id = path.basename(result.dir);
   const commit = (second: string) => result.commitAccount({ id, dir: result.dir, place: 'host', label: 'B', identityHash: result.identityHash,

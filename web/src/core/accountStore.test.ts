@@ -19,7 +19,7 @@ function claude(id: string): Extract<AccountRow, { family: 'claude' }> {
 }
 
 function snapshot(revision: number, rows: AccountRow[] = []): AccountSnapshot {
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   return {
     revision, rows, removed: [], displayGroups: [], apiGroups: {}, delegateDefaults: {},
     families: {
@@ -86,7 +86,7 @@ describe('createAccountStore', () => {
 
   it('快照三类集合分别拒绝同键重复，重连失败不覆盖旧值', async () => {
     const row = claude('a');
-    const removed = { ...row, removedAt: 1 };
+    const removed = { ...row, kind: 'claude' as const, removedAt: 1 };
     const group = { family: row.family, groupId: 'a', name: 'g' };
     const fetch = vi.fn(async () => snapshot(1, [row]));
     const store = createAccountStore(fetch);
@@ -108,7 +108,7 @@ describe('createAccountStore', () => {
 
   it('同一集合重复增、重复删、增删交叉均整帧拒绝，合法后续帧可在补取后回放', async () => {
     const row = claude('a');
-    const removed = { ...row, removedAt: 1 };
+    const removed = { ...row, kind: 'claude' as const, removedAt: 1 };
     const group = { family: row.family, groupId: 'a', name: 'g' };
     const conflicts: Partial<AccountDelta>[] = [
       { upserts: [row, { ...row }] }, { removals: [row, { ...row }] }, { upserts: [row], removals: [row] },
@@ -333,9 +333,9 @@ describe('createAccountStore', () => {
     await store.ensure();
     const seen: (AccountSnapshot | null)[] = [];
     store.subscribe(() => seen.push(store.getSnapshot()));
-    const removed = { family: 'claude', id: a.id, label: a.label, removedAt: 123 } as const;
+    const removed = { family: 'claude', kind: 'api', id: a.id, label: a.label, removedAt: 123 } as const;
     const models = { alias: { opus: { id: 'test', m1: true } } };
-    const codex = { installed: false, duplicates: 2, login: null };
+    const codex = { installed: false, duplicates: 2 };
     store.apply({
       ...frame(5, 6, [claude('new')]), removals: [a], removedUpserts: [removed],
       families: { codex }, displayGroupUpserts: [{ ...group, name: '新组' }],
@@ -354,9 +354,9 @@ describe('createAccountStore', () => {
     expect(Object.keys(next.apiGroups)).toEqual(['__proto__']);
     expect(accountLists(next).claude.apiGroups?.['__proto__'].models).toEqual(models);
     expect(initial.apiGroups.old).toBeDefined();
-    store.apply({ ...frame(6, 7), removedUpserts: [{ ...removed, family: 'codex' }] });
+    store.apply({ ...frame(6, 7), removedUpserts: [{ ...removed, family: 'codex', kind: 'codex' }] });
     store.apply({ ...frame(7, 8), removedRemovals: [a] });
-    expect(store.getSnapshot()!.removed).toEqual([{ ...removed, family: 'codex' }]);
+    expect(store.getSnapshot()!.removed).toEqual([{ ...removed, family: 'codex', kind: 'codex' }]);
   });
 
   it.for([true, false])('0 基线空跳帧只补取一次，不合成空快照（首次 GET 在途 %s）', async (cold) => {
@@ -398,10 +398,10 @@ describe('createAccountStore', () => {
   it('0 到 1 的空帧、含实际变更的 0 基线跳帧和非零空跳帧仍原子应用', async () => {
     const changes: Partial<AccountDelta>[] = [
       { upserts: [claude('a')] }, { removals: [claude('a')] },
-      { removedUpserts: [{ ...claude('a'), removedAt: 1 }] }, { removedRemovals: [claude('a')] },
+      { removedUpserts: [{ ...claude('a'), kind: 'claude', removedAt: 1 }] }, { removedRemovals: [claude('a')] },
       { displayGroupUpserts: [{ family: 'pi', groupId: 'g', name: 'g' }] },
       { displayGroupRemovals: [{ family: 'pi', groupId: 'g' }] },
-      { families: { pi: { installed: false, duplicates: 0, login: null } } },
+      { families: { pi: { installed: false, duplicates: 0 } } },
       { apiGroups: { x: null } }, { delegateDefaults: { codex: null } },
     ];
     for (const change of [null, ...changes]) {
@@ -927,7 +927,7 @@ describe('accountLists', () => {
     store.apply({
       ...frame(1, 2), delegateDefaults: { claude: 'b' },
       apiGroups: { g: { models: { alias: { opus: { id: 'new' } } } } },
-      families: { codex: { installed: false, duplicates: 1, login: null } },
+      families: { codex: { installed: false, duplicates: 1 } },
     });
     const after = accountLists(store.getSnapshot()!);
     expect(after.claude).not.toBe(before.claude);
@@ -953,13 +953,12 @@ describe('accountLists', () => {
       { ...row, family: 'dsh', origin: null, quota: unknown, login: { ...row.login, status: 'invalid' } },
       { ...row, family: 'pi', provider: 'test', providerName: 'Test', authType: 'apiKey', quota: { ...unknown, status: 'unavailable' } },
     ]);
-    input.families.claude.login = { status: 'waiting', accountId: 'default' };
     input.families.claude.subagent = { claude: 'k' };
-    input.removed.push({ family: 'pi', id: 'gone', label: '', removedAt: 1 });
+    input.removed.push({ family: 'pi', kind: 'pi', id: 'gone', label: '', removedAt: 1 });
     const before = structuredClone(input);
     const lists = accountLists(input);
     expect(input).toEqual(before);
-    expect(lists.claude.login).toBeNull();
+    expect(lists.claude).not.toHaveProperty('login');
     expect(lists.claude.subagent).toEqual({ claude: 'k' });
     expect(lists.claude.list[0]).toMatchObject({
       loggedIn: true, loginExpiresAt: 33, api: { baseUrl: '', keyHint: '', models },

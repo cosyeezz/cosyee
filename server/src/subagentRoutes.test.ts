@@ -899,7 +899,6 @@ describe('HTTP GET /api/delegate/models 参数透传与校验', () => {
       workspaces,
       sessions: {} as HttpDeps['sessions'],
       manager: {} as HttpDeps['manager'],
-      account: { get: async () => null },
       usage: { get: async () => null },
       store,
       previews: {} as HttpDeps['previews'],
@@ -1368,142 +1367,7 @@ describe('公共委派账号视图', () => {
   });
 });
 
-describe('POST /api/delegate-default-account 与默认账号删除回落', () => {
-  it.each([false, true])('POST 设置默认账号：校验 group/accountId/存在性、落盘、广播、反映在 GET /api/subagents 与账号列表（内存视图 %s）', async cached => {
-    const dir = mkTmp('cosyee-def-acc-');
-    const store = await openStore(path.join(dir, 'state.json'));
-    const workspaces = new Workspaces(store);
-    const agyBackend = makeFakeBackend('agy');
-    const agyList = [
-      { id: 'agy1', label: 'A1', plan: null, loggedIn: true, active: true, isDefault: false, running: 0 },
-      { id: 'agy2', label: 'A2', plan: null, loggedIn: true, active: false, isDefault: false, running: 0 },
-    ];
-    store.accountDb.write(agyList.map(({ id, label }, i) => ({
-      op: 'add', family: 'agy', account: { id, label, dir: path.join(dir, id), createdAt: i + 1 },
-    })));
-    const options = () => agyList.map((a) => ({ backend: 'agy' as const, id: a.id, label: a.label, group: 'agy' as const }));
-    const live = vi.fn(options);
-    const probe = vi.fn(agyBackend.accountAvailability!);
-    agyBackend.accountAvailability = probe;
-    const snapshot = vi.spyOn(store.accountDb, 'snapshot');
-    const dots = new DotState(store);
-    const manager = new Manager({ sessionStore: testSessionStore(),
-      dual: testDual(),
-      dots, sessions: new Sessions(dots), deferRecover: true,
-      delegateBackends: { agy: agyBackend },
-      delegateAccounts: live,
-      ...(cached ? { subagentStateAccounts: () => ({ accounts: options(), unavailableReason: () => undefined }) } : {}),
-      delegateDefaultAccounts: () => store.state.delegateDefaultAccounts,
-      subagents: {
-        get: () => store.state.subagents,
-        set: (c) => {
-          store.state.subagents = structuredClone(c);
-          store.save();
-        },
-      },
-    });
-    const broadcasts: DelegateAccountGroup[] = [];
-    const revisions: (number | undefined)[] = [];
-    manager.addClient({ send: msg => {
-      if (msg.t === 'subagents.changed') revisions.push(msg.accountPatch?.revision);
-    } });
-    let port = 0;
-    const handler = createHandler({
-      port: () => port,
-      version: '0.0.0-test',
-      webDist: null,
-      workspaces,
-      sessions: {} as HttpDeps['sessions'],
-      manager,
-      account: { get: async () => null },
-      agyAccounts: { list: () => ({ installed: true, list: agyList, login: null }) } as unknown as HttpDeps['agyAccounts'],
-      usage: { get: async () => null },
-      store,
-      previews: {} as HttpDeps['previews'],
-      pins: {} as HttpDeps['pins'],
-      trash: {} as HttpDeps['trash'],
-      pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
-      onDelegateDefaultChanged: (g) => {
-        broadcasts.push(g);
-        manager.notifySubagentAccounts();
-      },
-    });
-
-    const server = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    port = (server.address() as AddressInfo).port;
-    const base = `http://127.0.0.1:${port}`;
-    const post = (body: unknown) =>
-      fetch(`${base}/api/delegate-default-account`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', origin: base },
-        body: JSON.stringify(body),
-      });
-
-    try {
-      // 1. 未设置默认时，GET /api/subagents 列表第一个为默认
-      const st0 = (await (await fetch(`${base}/api/subagents`)).json()) as {
-        accountOptionsRevision?: number;
-        defaultAccounts?: Record<string, string>;
-        accounts: { id: string; delegateDefault?: boolean }[];
-      };
-      expect(st0.accountOptionsRevision).toBe(cached ? 0 : undefined);
-      if (cached) {
-        for (const read of [live, probe, snapshot]) expect(read).not.toHaveBeenCalled();
-      } else {
-        expect(live).toHaveBeenCalled();
-        expect(probe).toHaveBeenCalled();
-      }
-      expect(st0.defaultAccounts).toEqual({ agy: 'agy1' });
-      expect(st0.accounts.find((a) => a.id === 'agy1')?.delegateDefault).toBe(true);
-      expect(st0.accounts.find((a) => a.id === 'agy2')?.delegateDefault).toBeUndefined();
-
-      // 2. 设置 agy2 为默认 -> 200，落盘，广播，GET /api/subagents 反映新默认
-      const ok = await post({ group: 'agy', accountId: 'agy2' });
-      expect(ok.status).toBe(200);
-      expect(await ok.json()).toEqual({ ok: true, group: 'agy', accountId: 'agy2', defaultAccounts: { agy: 'agy2' } });
-      expect(store.state.delegateDefaultAccounts.agy).toBe('agy2');
-      expect(broadcasts).toEqual(['agy']);
-      expect(revisions).toEqual([cached ? 1 : undefined]);
-
-      const st1 = (await (await fetch(`${base}/api/subagents`)).json()) as {
-        defaultAccounts?: Record<string, string>;
-        accounts: { id: string; delegateDefault?: boolean }[];
-      };
-      expect(st1.defaultAccounts).toEqual({ agy: 'agy2' });
-      expect(st1.accounts.find((a) => a.id === 'agy2')?.delegateDefault).toBe(true);
-      expect(st1.accounts.find((a) => a.id === 'agy1')?.delegateDefault).toBeUndefined();
-
-      // 3. 删除默认账号 agy2 后清掉默认 -> 回落为列表第一个 agy1
-      agyList.splice(1, 1);
-      expect(store.clearDelegateDefaultAccount('agy', 'agy2')).toBe(true);
-      store.accountDb.write([{ op: 'remove', key: { family: 'agy', id: 'agy2' }, at: Date.now() }]);
-      expect((await post({ group: 'agy', accountId: 'agy2' })).status).toBe(404);
-      expect(store.state.delegateDefaultAccounts.agy).toBeUndefined();
-      const st2 = (await (await fetch(`${base}/api/subagents`)).json()) as {
-        defaultAccounts?: Record<string, string>;
-        accounts: { id: string; delegateDefault?: boolean }[];
-      };
-      expect(st2.defaultAccounts).toEqual({ agy: 'agy1' });
-      expect(st2.accounts.find((a) => a.id === 'agy1')?.delegateDefault).toBe(true);
-      if (cached) {
-        expect(revisions).toEqual([1, 2]);
-        expect(live).not.toHaveBeenCalled();
-        expect(probe).not.toHaveBeenCalled();
-      }
-
-      // 4. 非法参数 -> 400；不存在账号 -> 404
-      expect((await post({ group: 'invalid', accountId: 'agy1' })).status).toBe(400);
-      expect((await post({ group: 'agy', accountId: 'bad id!' })).status).toBe(400);
-      expect((await post({ group: 'agy', accountId: 'missing99' })).status).toBe(404);
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await manager.shutdown();
-      snapshot.mockRestore();
-      await store.idle();
-    }
-  });
-
+describe('代理提示词', () => {
   it('GET /api/subagents/agent-prompt：返回内置代理与磁盘自定义代理正文，无正文代理返回 404', async () => {
     const dir = mkTmp('cosyee-agent-prompt-');
     const projDir = path.join(dir, 'project');
@@ -1538,7 +1402,6 @@ describe('POST /api/delegate-default-account 与默认账号删除回落', () =>
       workspaces,
       sessions: {} as HttpDeps['sessions'],
       manager,
-      account: { get: async () => null },
       usage: { get: async () => null },
       store,
       previews: {} as HttpDeps['previews'],

@@ -129,12 +129,13 @@ function boxStyle(x: number, y: number, w?: number, h?: number): CSSProperties {
 const hits = (b: DOMRect, x: number, y: number, slack = 0) =>
   x >= b.left - slack && x <= b.right + slack && y >= b.top - slack && y <= b.bottom + slack;
 
-export function NetworkTopology({ active, focusMember }: {
+export function NetworkTopology({ active, focusMember, connectedModel }: {
   active: boolean;
+  connectedModel?: TopologyModel;
   /** 直接打开配置页并定位到这个账号（topologyMemberKey） */
   focusMember?: string;
 }) {
-  const [model] = useState(() => new TopologyModel());
+  const [model] = useState(() => connectedModel ?? new TopologyModel());
   const snapshot = useSyncExternalStore(model.subscribe, model.snapshot);
   const { view, review, busy, error } = snapshot;
 
@@ -159,9 +160,9 @@ export function NetworkTopology({ active, focusMember }: {
     if (active && !activated) setActivated(true);
   }, [active, activated]);
   useEffect(() => {
-    if (!activated) return;
+    if (!activated || connectedModel) return;
     return model.connect();
-  }, [activated, model]);
+  }, [activated, model, connectedModel]);
 
   const mountedRef = useRef(true);
   useEffect(() => {

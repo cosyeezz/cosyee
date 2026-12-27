@@ -81,12 +81,12 @@ export function NodesPage({
   snapshotState = 'ready',
   snapshotError,
   onRetrySnapshot,
-  onShowAccount,
+  onShowAccount, onAdvanced,
 }: {
   accounts: readonly ManagedAccountView[];
   env: ManageEnvironment;
   client: ManageClient;
-  getMeta?: (id: string) => AccountDisplayMeta | undefined;
+  getMeta?: (a: ManagedAccountView) => AccountDisplayMeta | undefined;
   back: NodeReturn | null;
   notice?: PageNotice | null;
   busyKeys: ReadonlySet<string>;
@@ -95,10 +95,12 @@ export function NodesPage({
   snapshotError?: string | null;
   onRetrySnapshot?: () => void;
   onShowAccount: (a: ManagedAccountView) => void;
+  onAdvanced: () => void;
 }) {
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Removing | null>(null);
   const { nodes, subscriptions, vm } = env;
+  const locked = env.blocked || (env.readOnly ? '网络配置只读' : '');
   // 测速在虚拟机里跑，没装时测不了
   const noTest = vmUnavailable(vm)
     ? vmUnavailableReason(vm)
@@ -107,7 +109,7 @@ export function NodesPage({
       : '装好虚拟机后才能测速';
   const manual = nodes.filter((n) => !subscriptions.some((s) => s.id === n.subscriptionId));
 
-  const titleOf = (a: ManagedAccountView) => getMeta?.(a.id)?.title || a.label || a.id;
+  const titleOf = (a: ManagedAccountView) => getMeta?.(a)?.title || a.label || a.id;
 
   const row = (n: TopologyNode) => {
     const users = usersOf(accounts, n.id);
@@ -134,7 +136,7 @@ export function NodesPage({
         )}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <IconButton size="sm" aria-label={`「${n.name}」更多操作`}>
+            <IconButton disabled={!!locked} size="sm" aria-label={`「${n.name}」更多操作`}>
               <Icon name="more" size={15} />
             </IconButton>
           </DropdownMenuTrigger>
@@ -167,6 +169,7 @@ export function NodesPage({
 
   return (
     <section className="cz-mg-page" role="tabpanel" aria-label="代理节点">
+      {locked && <DialogError>{locked}</DialogError>}
       {back && (
         <div className="cz-mg-back" role="status">
           <span>{back.text}</span>
@@ -174,6 +177,7 @@ export function NodesPage({
         </div>
       )}
       <div className="cz-am-main__head">
+        {client.topology && <Button size="sm" onClick={onAdvanced}>高级网络设置</Button>}
         <h3 className="cz-am-main__title">代理节点</h3>
         <span className="cz-am-main__count">{nodes.length} 个</span>
         {nodes.length > 0 && (
@@ -181,7 +185,7 @@ export function NodesPage({
             <Button
               size="sm"
               variant="ghost"
-              disabled={!!noTest || busyKeys.has('node-test-all')}
+              disabled={!!locked || !!noTest || busyKeys.has('node-test-all')}
               loading={busyKeys.has('node-test-all')}
               onClick={() => void runTask('node-test-all', () => client.testNodes(nodes.map((n) => n.id)), {
                 pending: '正在测试全部节点…',
@@ -191,7 +195,7 @@ export function NodesPage({
             >
               全部测速
             </Button>
-            <Button size="sm" onClick={() => setAdding(true)}>
+            <Button disabled={!!locked} size="sm" onClick={() => setAdding(true)}>
               <Icon name="plus" size={13} />
               添加节点
             </Button>
@@ -219,7 +223,7 @@ export function NodesPage({
         </div>
       ) : nodes.length === 0 ? (
         <div className="cz-mg-first">
-          <AddNodes onAdd={(c) => client.addNodes(c)} />
+          {!locked && <AddNodes onAdd={(c) => client.addNodes(c)} />}
         </div>
       ) : (
         <div className="cz-mg-scroll">
@@ -236,7 +240,7 @@ export function NodesPage({
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={busyKeys.has(refreshKey)}
+                    disabled={!!locked || busyKeys.has(refreshKey)}
                     loading={busyKeys.has(refreshKey)}
                     onClick={() => void runTask(refreshKey, () => client.refreshSubscription(s.id), {
                       pending: `正在更新订阅「${s.name}」…`,
@@ -249,6 +253,7 @@ export function NodesPage({
                   <Button
                     size="sm"
                     variant="ghost"
+                    disabled={!!locked}
                     onClick={() => setRemoving({
                       kind: 'sub',
                       id: s.id,
@@ -277,12 +282,12 @@ export function NodesPage({
           )}
         </div>
       )}
-      {adding && (
+      {!locked && adding && (
         <Dialog title="添加节点" dismiss="form" size="lg" onClose={() => setAdding(false)}>
           <AddNodes onAdd={(c) => client.addNodes(c)} onDone={() => setAdding(false)} />
         </Dialog>
       )}
-      {removing && (
+      {!locked && removing && (
         <Dialog
           key={removing.id}
           title={removing.users.length ? `「${removing.name}」还在使用` : `删除「${removing.name}」？`}

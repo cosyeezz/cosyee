@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { loginFacade } from '../../../accounts/managerLoginTestHelper.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CodeBuddyAccountEntry } from '@cosyee/shared';
 import { CodeBuddyAccounts } from '../../../accounts/codebuddy.js';
@@ -18,7 +19,7 @@ const entry = (id: string, o: Partial<CodeBuddyAccountEntry> = {}): CodeBuddyAcc
   ({ id, label: '', plan: null, loggedIn: true, active: false, isDefault: false, running: 0, ...o });
 
 function setup(rows: CodeBuddyAccountEntry[], o: Partial<CodeBuddyHostOptions> = {}, missing: string[] = []) {
-  const list = vi.fn(() => ({ installed: true, list: rows, login: null }) as never);
+  const list = vi.fn(() => ({ installed: true, list: rows }) as never);
   const noteQuota = vi.fn();
   const accountFor = vi.fn((id: string) => missing.includes(id) ? null : { id, generation: 1, dir });
   const host = createCodeBuddyHost({ machine: 'local', accounts: { list, noteQuota, accountFor }, ...o });
@@ -120,6 +121,7 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
       now: () => ++now,
     });
     const fake = new FakeCli('codebuddy');
+    const login = loginFacade('codebuddy', acc, store.accountDb);
     try {
       const writeLocal = (uid: string) => {
         mkdirSync(path.dirname(localCred), { recursive: true });
@@ -129,9 +131,9 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
         }));
       };
       writeLocal('uid-1');
-      const id = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+      const id = await login.add({ method: 'importLocal' });
       writeLocal('uid-2');
-      const other = (await acc.startLogin({ method: 'importLocal' })).accountId!;
+      const other = await login.add({ method: 'importLocal' });
       const db = store.accountDb;
       const key = { family: 'codebuddy' as const, id };
 
@@ -205,7 +207,7 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
 
       // 2. 重登换代（generation = 2）：旧进程迟到帧不污染 SQL/文件/列表/通知，但历史账本照记
       writeLocal('uid-1');
-      await acc.startLogin({ method: 'importLocal', accountId: id });
+      expect(await login.add({ method: 'importLocal', accountId: id })).toBe(id);
       expect(db.get(key)?.generation).toBe(2);
       await assertStale(old, 91);
 
@@ -244,6 +246,7 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
       await independent.driver.dispose();
     } finally {
       fake.cleanup();
+      await login.facade.dispose();
       acc.dispose();
       store.closeAccounts();
       vi.unstubAllEnvs();

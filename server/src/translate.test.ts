@@ -727,7 +727,6 @@ describe('HTTP /api/auxiliary/config（删除旧 /api/translate/config）', () =
       workspaces: {} as never,
       sessions: {} as never,
       manager: {} as never,
-      account: {} as never,
       usage: {} as never,
       previews: {} as never,
       pins: {} as never,

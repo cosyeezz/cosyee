@@ -35,6 +35,17 @@ function event(s: AccountSnapshot, patch: Partial<AccountCommit> = {}): AccountC
 }
 
 describe('AccountSnapshotIndex', () => {
+  it('Claude 族墓碑的快照及增量保留清理需要的对外类型', () => {
+    const records = (['api', 'kiro', 'codebuddy'] as const).map((kind, i) =>
+      account('claude', kind, i + 1, { api: { kind }, removedAt: 10 }));
+    const index = new AccountSnapshotIndex(state([]));
+    const changed = state(records, 2);
+    const delta = index.apply(event(changed), changed);
+    const expected = records.map(({ id }) => ({ family: 'claude', id, kind: id === 'kiro' ? 'kiro' : 'api', label: '', removedAt: 10 }));
+    expect(delta.removedUpserts).toEqual(expect.arrayContaining(expected));
+    expect(new AccountSnapshotIndex(changed).snapshot().removed).toEqual(expect.arrayContaining(expected));
+  });
+
   it('同一快照七类账号：两处同列，留空不做默认、换号或子代理候选', () => {
     const families = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh'] as const;
     const records = families.flatMap(family => [
@@ -108,22 +119,23 @@ describe('AccountSnapshotIndex', () => {
   it('运行时仅提供部分族时补齐默认值，逐字段校验回调值', () => {
     const bad = { token: secret };
     const row = account('codex', 'safe');
-    let families = { codex: { installed: true, duplicates: 0, login: null } } as Partial<AccountFamilyStates>;
+    let families = { codex: { installed: true, duplicates: 0 } } as Partial<AccountFamilyStates>;
     const index = new AccountSnapshotIndex(state([row]), {
       families: () => families, running: () => bad as unknown as number,
     });
     const snapshot = index.snapshot();
-    expect(snapshot.families.claude).toEqual({ installed: false, duplicates: 0, login: null });
+    expect(snapshot.families.claude).toEqual({ installed: false, duplicates: 0 });
     expect(snapshot.families.codebuddy.localImport).toEqual({ available: false, nickname: null, added: false });
     expect(snapshot.rows[0]).not.toHaveProperty('running');
     families = {
-      claude: { installed: bad, subagent: { claude: bad }, login: { status: bad } },
+      claude: { installed: bad, subagent: { claude: bad } },
       codebuddy: { localImport: { available: true, nickname: bad, added: bad } },
-      codex: { installed: true, login: { status: 'waiting', method: 'deviceAuth', accountId: bad, provider: bad } },
+      codex: { installed: true, login: bad },
     } as unknown as AccountFamilyStates;
     const next = state([], 2);
     const delta = index.apply(event(next), next);
-    expect(delta.families?.codex?.login).toEqual({ status: 'waiting', accountId: null, method: 'deviceAuth' });
+    expect(delta.families).not.toHaveProperty('codex');
+    expect(index.snapshot().families.codex).not.toHaveProperty('login');
     expect(delta.families?.codebuddy?.localImport).toEqual({ available: true, nickname: null, added: false });
     expect(JSON.stringify([snapshot, index.snapshot(), delta, index.view(row)])).not.toContain(secret);
   });
@@ -152,7 +164,7 @@ describe('AccountSnapshotIndex', () => {
       other: { models: { fallback: 'fallback' } },
     });
     expect(delta.delegateDefaults).toEqual({ kiro: 'kiro' });
-    expect(delta.removedUpserts).toEqual([{ family: 'pi', id: 'removed', label: '', removedAt: 40 }]);
+    expect(delta.removedUpserts).toEqual([{ family: 'pi', kind: 'pi', id: 'removed', label: '', removedAt: 40 }]);
     expect(index.view(a)).toMatchObject({ displayGroupId: null, api: { authType: 'authToken', models: delta.apiGroups!.team!.models } });
     expect(index.snapshot()).toEqual(new AccountSnapshotIndex(changed).snapshot());
     expect(JSON.stringify([delta, index.snapshot()])).not.toContain(secret);
@@ -251,7 +263,7 @@ describe('AccountSnapshotIndex', () => {
     const s = state([codex, dsh, pi, api]);
     const target = { id: 'model', label: 'Model', m1: true, ...extra };
     s.groups.team = { models: { alias: { opus: target }, extra: [target], ...extra } };
-    const plain = { installed: true, duplicates: 100, login: { status: 'waiting', accountId: null, ...extra }, ...extra } as const;
+    const plain = { installed: true, duplicates: 100, ...extra } as const;
     const families: AccountFamilyStates = {
       claude: { ...plain, subagent: { claude: 'a', ...extra } }, codex: plain, agy: plain, pi: plain, dsh: plain,
       codebuddy: { ...plain, localImport: { available: true, added: true, nickname: 'Nick', ...extra } },
@@ -655,31 +667,30 @@ describe('AccountSnapshotIndex', () => {
     expect(kiroRuntime.mock.calls).toEqual([['a', 1]]);
   });
 
-  it('空族安装和卸载仅提交变化族；对比清洗后的登录信息并保留去重计数', () => {
-    const families: Partial<AccountFamilyStates> = { pi: { installed: false, duplicates: 99, login: null } };
+  it('空族安装和卸载仅提交变化族；对比清洗后的族信息并保留去重计数', () => {
+    const families: Partial<AccountFamilyStates> = { pi: { installed: false, duplicates: 99 } };
     const a = account('claude', 'a', 1, { identityHash: 'same' });
     const index = new AccountSnapshotIndex(state([a, { ...a, id: 'dup' }]), { families: () => families });
     const before = index['rows'].get('claude:a');
-    families.claude = { installed: false, duplicates: 99, login: null };
+    families.claude = { installed: false, duplicates: 99 };
     expect(index.projectionChanges(['claude', 'pi'])).toEqual([]);
-    const pi = { installed: true, duplicates: 100, login: null, ...extra };
+    const pi = { installed: true, duplicates: 100, ...extra };
     families.pi = pi;
     expect(index.projectionChanges(['claude'])).toEqual([]);
     expect(index.projectionChanges(['pi', 'pi', 'claude'])).toStrictEqual([{ op: 'invalidateProjection', families: ['pi'] }]);
     const installed = state([], 2);
     expect(index.apply(event(installed, { projectionFamilies: ['pi'] }), installed)).toStrictEqual({
-      baseRevision: 1, revision: 2, upserts: [], removals: [], families: { pi: { installed: true, duplicates: 0, login: null } },
+      baseRevision: 1, revision: 2, upserts: [], removals: [], families: { pi: { installed: true, duplicates: 0 } },
     });
     expect(index.projectionChanges(['claude', 'pi'])).toEqual([]);
     pi.installed = false;
-    const login = { status: 'waiting', accountId: 'a', ...extra } as const;
-    families.claude.login = login;
+    families.claude.installed = true;
     expect(index.projectionChanges(['pi', 'claude'])).toStrictEqual([{ op: 'invalidateProjection', families: ['claude', 'pi'] }]);
     const removed = state([], 3);
     const delta = index.apply(event(removed, { projectionFamilies: ['pi', 'claude'] }), removed);
     expect(delta.families).toStrictEqual({
-      pi: { installed: false, duplicates: 0, login: null },
-      claude: { installed: false, duplicates: 1, duplicateKinds: { claude: 1 }, login: { status: 'waiting', accountId: 'a' } },
+      pi: { installed: false, duplicates: 0 },
+      claude: { installed: true, duplicates: 1, duplicateKinds: { claude: 1 } },
     });
     expect(index['rows'].get('claude:a')).toBe(before);
     expect(index.projectionChanges(['claude', 'pi'])).toEqual([]);
@@ -825,7 +836,7 @@ describe('AccountSnapshotIndex', () => {
     expect(index.accountUsage(b)).toBeUndefined();
     expect(index.accountUsage(a)?.nextDefault).toBeNull();
     expect(delta.removals).toEqual([{ family: 'claude', id: 'b' }]);
-    expect(delta.removedUpserts).toEqual([{ family: 'claude', id: 'b', label: '', removedAt: 45 }]);
+    expect(delta.removedUpserts).toEqual([{ family: 'claude', kind: 'claude', id: 'b', label: '', removedAt: 45 }]);
     expect(index.snapshot()).toEqual(new AccountSnapshotIndex(state([...removed.accounts, a], 3)).snapshot());
     const purge = state([], 4);
     expect(index.apply(event(purge, { keys: delta.removals }), purge)).toEqual({

@@ -28,7 +28,14 @@ import {
 } from './facade.js';
 import { AccountDatabase, type AccountChange } from './database.js';
 import { Accounts } from './index.js';
+import { DshAccounts } from './dsh.js';
+import { createAccountPurge } from './account-purge.js';
+import { createManagementSources, createManagerAdapterDeps } from './adapters/managers.js';
+import { DEFAULT_CODEBUDDY_MODEL_MAP } from '../codebuddy/anthropic.js';
 import { StateStore } from '../workspaces.js';
+import { setActiveConfigDir } from '../paths.js';
+import { createServer } from 'node:http';
+import { createManageRoutes, loginPush } from './manageRoutes.js';
 import { API_FILE } from './api-config.js';
 import { replaceAuthFiles } from './fs.js';
 import { sanitizeLoginMessage } from './loginFlow.js';
@@ -147,14 +154,14 @@ function createFakeVmHost(initialState: VmStatus['state'] = 'stopped'): FakeVmCo
 
 interface DeferredLogin {
   ctx: AdapterLoginContext;
-  resolve(outcome: Omit<AdapterLoginOutcome, 'canCompareIdentity'>): void;
+  resolve(outcome: Omit<AdapterLoginOutcome, 'canCompareIdentity' | 'sameIdentity'>): void;
   reject(err: unknown): void;
   submittedCodes: string[];
   cancelled: boolean;
   cleanedUp: boolean;
 }
 
-function createDeferredDriver(opts?: { hangCancel?: boolean; hangCleanup?: boolean }) {
+function createDeferredDriver(db: AccountDatabase, opts?: { hangCancel?: boolean; hangCleanup?: boolean }) {
   const logins: DeferredLogin[] = [];
   const beginLogin = async (ctx: AdapterLoginContext): Promise<AdapterLoginHandle> => {
     let res!: (v: AdapterLoginOutcome) => void;
@@ -165,7 +172,10 @@ function createDeferredDriver(opts?: { hangCancel?: boolean; hangCleanup?: boole
     });
     const entry: DeferredLogin = {
       ctx,
-      resolve: outcome => res(Object.assign(outcome, { canCompareIdentity: ctx.kind !== 'api' })),
+      resolve: outcome => res(Object.assign(outcome, {
+        canCompareIdentity: ctx.kind !== 'api',
+        sameIdentity: (id: string) => !!outcome.identityHash && db.get({ family: ACCOUNT_KIND_FAMILY[ctx.kind], id })?.identityHash === outcome.identityHash,
+      })),
       reject: rej,
       submittedCodes: [],
       cancelled: false,
@@ -346,6 +356,8 @@ function rawBindingReader(bindingsMap: Map<string, Route>): (ref: AccountRef) =>
   };
 }
 
+import { LoginTargets } from './loginTargets.js';
+
 function createBaseFacadeDeps(
   db: AccountDatabase,
   overrides: Partial<AccountFacadeBaseDeps> = {},
@@ -354,6 +366,15 @@ function createBaseFacadeDeps(
   const defaultVm = createTrackedVmLifecycle(vmCtrl.host);
   return {
     db,
+    loginTargets: overrides.loginTargets ?? new LoginTargets(() => {}),
+    management: {
+      dedupe: async () => ({ removed: 0, skipped: 0 }),
+      modelMapOptions: async () => ({ source: { label: 'test', autoUpdates: false }, models: [] }),
+      saveGroupModelMap: async () => {},
+      previewApiModels: async () => ({ url: '', models: [] }),
+      localImports: () => [],
+    },
+    updateLimit: () => {},
     routeResolver: overrides.routeResolver ?? createDefaultRouteResolver(db),
     vmLifecycle: overrides.vmLifecycle ?? defaultVm,
     checkUsage: overrides.checkUsage ?? makeDefaultUsage,
@@ -383,6 +404,7 @@ function createFullAdapterDeps(
     const family = ACCOUNT_KIND_FAMILY[kind];
     return {
       rootDir: (place: AccountPlace) => path.join(root, kind, place),
+      isDirProtected: () => false,
       reloginProblem: () => null,
       inspectDir: async () => ({ loggedIn: false, identityHash: null }),
       beginLogin: async () => {
@@ -399,6 +421,7 @@ function createFullAdapterDeps(
       },
       test: async () => ({ ok: true, model: 'test-model', ms: 10 }),
       models: async () => [],
+      setResetProbe: () => {},
     };
   };
 
@@ -415,6 +438,7 @@ function createFullAdapterDeps(
     api: mergeDefined(
       {
         ...baseFor('api'),
+        setApiTag: () => {},
         updateModelMap: () => ({ ok: true }),
       },
       overrides.api,
@@ -423,6 +447,7 @@ function createFullAdapterDeps(
       {
         ...baseFor('kiro'),
         fetchRawQuota: async accountId => ({ kind: 'kiro', accountId, sampledAt: Date.now(), raw: {} }),
+        updateModelMap: async () => {},
         serviceStatus: () => ({ running: false }),
         serviceStart: () => ({ running: true }),
         serviceStop: () => ({ running: false }),
@@ -449,6 +474,7 @@ function createFullAdapterDeps(
     pi: mergeDefined(
       {
         ...baseFor('pi'),
+        modelsView: async () => ({ range: 'auto', models: [] }),
         manageModels: () => ({ ok: true }),
       },
       overrides.pi,
@@ -487,6 +513,255 @@ afterEach(async () => {
     if (dir.startsWith(os.tmpdir()) && path.basename(dir).startsWith('cosyee-')) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+it('跨族同 ID 不共享委派默认和当前账号', () => {
+  const root = createTempDir(), db = createMemoryDb();
+  tempRoots.push(root); openDbs.push(db);
+  const id = 'same0001';
+  for (const family of ['claude', 'dsh'] as const) db.write([{ op: 'add', family, place: 'host',
+    account: { id, dir: path.join(root, family), createdAt: 1, label: '' } }]);
+  db.write([{ op: 'delegate', group: 'dsh', id }, { op: 'active', family: 'dsh', id }]);
+  const facade = createAccountFacade({ ...createBaseFacadeDeps(db), adapterDeps: createFullAdapterDeps(root, db) });
+  activeFacades.push(facade);
+  expect(facade.list('dsh').find(a => a.id === id)).toMatchObject({ isDefault: true, delegateDefaults: ['dsh'] });
+  expect(facade.list('claude').find(a => a.id === id)).toMatchObject({ isDefault: false, delegateDefaults: [] });
+});
+
+it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', async () => {
+  const root = createTempDir(), dirs = path.join(root, 'accounts');
+  tempRoots.push(root);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', dirs);
+  vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'base'));
+  fs.mkdirSync(path.join(root, 'base'));
+  fs.writeFileSync(path.join(root, 'base', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'mock', refreshToken: 'mock' } }));
+  fs.writeFileSync(path.join(root, 'base', '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'local' } }));
+  const file = path.join(root, 'state.json');
+  fs.writeFileSync(file, JSON.stringify({ accounts: { list: [], active: null, sessions: {} } }));
+  const store = new StateStore(file, { file: file + '.sqlite' });
+  const db = store.accountDb;
+  const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {},
+    codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy', codebuddyInfo: () => ({ name: 'source', loggedIn: true }),
+    resolveClaude: () => 'fake', runTest: async () => ({ ok: true, ms: 1, model: 'm' }), fetchCliModels: async () => null });
+  const dsh = new DshAccounts({ store, running: () => 0 });
+  const sources = { accounts, dsh, accountDb: db } as unknown as Parameters<typeof createManagementSources>[0];
+  const { api, claude } = createManagerAdapterDeps(sources);
+  const facade = createAccountFacade({ ...createBaseFacadeDeps(db), management: createManagementSources(sources),
+    adapterDeps: createFullAdapterDeps(root, db, { api, claude }), purgeAccount: createAccountPurge(db, { inspect: () => ({
+      root: dirs, protectedDirs: [], running: false, loggingIn: false, shared: false, sourceBound: false,
+      ownsDirectory: true, external: 'localOnly',
+    }) }) });
+  const handle = createManageRoutes({ facade, beginAccountMutation: () => (res, { value }) => res.end(JSON.stringify({ value })) });
+  const server = createServer((req, res) => { void handle(req, res, new URL(req.url!, 'http://localhost'), 'session'); });
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('未监听');
+    const call = async (url: string, body?: object, status = 200) => {
+      const res = await fetch(`http://127.0.0.1:${addr.port}/api/manage/${url}`, {
+        method: body ? 'POST' : 'GET', body: JSON.stringify(body), headers: { 'x-cosyee-ui-client': sha('owner') },
+      });
+      expect(res.status, url).toBe(status);
+      return res.json();
+    };
+    const source = 'buddy001';
+    db.write([{ op: 'add', family: 'codebuddy', place: 'host', account: {
+      id: source, label: '', dir: path.join(root, source), createdAt: 1, source: 'browser',
+    } }]);
+    accounts.registerModelMapSource({ id: 'codebuddy', label: 'CodeBuddy', autoUpdates: false,
+      match: c => !!c.codebuddy, list: async () => ['m'], restore: id => accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP) });
+    const id = await accounts.addCodeBuddyMain(source, '', SYNTH_API_KEY, DEFAULT_CODEBUDDY_MODEL_MAP);
+    const key = { family: 'claude', id } as const, prefix = `accounts/api/${id}/`;
+    expect(await call('accounts')).toContainEqual(expect.objectContaining({ id, kind: 'api', reloginProblem: '由 CodeBuddy 账号生成，请到来源账号重新登录' }));
+    expect(await call('api-models', { id }, 400)).toEqual({ error: 'CodeBuddy 主代理账号不能通过 API 账号接口修改' });
+    expect(await call('logins', { kind: 'api', accountId: id, route: { place: 'host' }, method: 'apiKey' }, 400))
+      .toEqual({ error: '由 CodeBuddy 账号生成，请到来源账号重新登录' });
+    expect(await call('logins', { kind: 'api', accountId: 'default', route: { place: 'host' }, method: 'apiKey' }, 400)).toEqual({ error: '账号请求参数不合法' });
+    expect(await call(`model-map?kind=api&id=${id}`)).toMatchObject({ models: ['m'] });
+    await call(prefix + 'actions/model-map', { models: { fallback: 'm' } });
+    await call(prefix + 'actions/api-tag', { tag: 'team' });
+    await call(prefix + 'label', { label: 'bridge' });
+    await call(prefix + 'max-runs', { maxRuns: 3 });
+    await call(prefix + 'shown', { shown: false });
+    expect(db.get(key)?.shown).toBe(false);
+    await call(prefix + 'shown', { shown: true });
+    await call('active', { kind: 'api', accountId: id });
+    await call('delegate-default', { group: 'api', accountId: id });
+    expect(await call('accounts?kind=api')).toContainEqual(expect.objectContaining({ id, isDefault: true, delegateDefaults: ['api'] }));
+    await call('delegate-default', { group: 'api', accountId: null });
+    await call('active', { kind: 'api', accountId: null });
+    await call(prefix + 'disabled', { disabled: true });
+    expect(await call(prefix + 'test', {})).toMatchObject({ ok: true });
+    expect(db.get(key)).toMatchObject({ label: 'bridge', disabled: true, maxRuns: 3, api: { tag: 'team', models: { fallback: 'm' } } });
+    await call(prefix + 'remove', {});
+    expect(db.get(key)?.removedAt).toEqual(expect.any(Number));
+    await call(prefix + 'purge', { confirm: 'purge' });
+    expect(db.hasReservedId(key)).toBe(true);
+    expect(db.get({ family: 'codebuddy', id: source })?.removedAt).toBeNull();
+    for (const family of ['claude', 'dsh'] as const) {
+      const add = (id: string, createdAt: number) => {
+        const dir = path.join(root, family, id);
+        fs.mkdirSync(dir, { recursive: true });
+        if (family === 'claude') {
+          fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'mock', refreshToken: 'mock' } }));
+          fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same' } }));
+        }
+        db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '', createdAt, identityHash: sha('same') } }]);
+      };
+      add('keep0001', 1); add('old00001', 2);
+      const old = await (family === 'claude' ? accounts : dsh).dedupe();
+      expect(old).toEqual({ removed: 1, skipped: 0 });
+      expect(db.get({ family, id: 'old00001' })?.removedAt).toEqual(expect.any(Number));
+      add('new00001', 3);
+      expect((await call('dedupe', { family })).value).toEqual(old);
+      expect(db.get({ family, id: 'new00001' })?.removedAt).toEqual(expect.any(Number));
+      expect(db.get({ family, id: 'keep0001' })?.removedAt).toBeNull();
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await facade.dispose(); accounts.dispose(); dsh.dispose(); await store.idle(); store.closeAccounts();
+    setActiveConfigDir(null); vi.unstubAllEnvs();
+  }
+});
+
+it('登录广播不带错误和提示正文', () => {
+  const event = { flowId: 'flow', error: SYNTH_EMAIL, warning: SYNTH_URL } as unknown as Parameters<typeof loginPush>[0];
+  expect(loginPush(event)).toEqual({ t: 'accounts.login', event: { flowId: 'flow' } });
+});
+
+it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及登录发起者', async () => {
+  const root = createTempDir();
+  tempRoots.push(root);
+  const db = createFileDb(path.join(root, 'accounts.sqlite'));
+  openDbs.push(db);
+  const key = { family: 'claude' as const, id: 'acc1' };
+  const dir = path.join(root, 'account');
+  fs.mkdirSync(dir);
+  db.setNodeBindingCheck(() => 'unreadable');
+  db.write([{ op: 'add', family: 'claude', account: { id: key.id, dir, label: 'test', createdAt: 1 } }]);
+  const driver = createDeferredDriver(db), updateLimit = vi.fn(), notify = vi.fn(), purge = vi.fn();
+  const seen: string[] = [];
+  let busy = false, unknown = false;
+  const facade = createAccountFacade({
+    ...createBaseFacadeDeps(db, {
+      updateLimit, purgeAccount: purge, onDelegateDefaultChanged: notify,
+      checkUsage: () => { if (unknown) throw new Error(SYNTH_EMAIL); return { ...makeDefaultUsage(), running: +busy }; },
+      onLoginEvent: e => seen.push(JSON.stringify(loginPush(e))), log: s => seen.push(s),
+    }),
+    adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }),
+  });
+  activeFacades.push(facade);
+  const handle = createManageRoutes({ facade, beginAccountMutation: () => (res, { value }) => {
+    res.end(JSON.stringify({ value, delta: null, revision: db.revision }));
+  } });
+  const server = createServer((req, res) => { void handle(req, res, new URL(req.url!, 'http://localhost'), 'session'); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('未监听');
+  const owner = sha('owner'), other = sha('other');
+  const base = `http://127.0.0.1:${addr.port}/api/manage/`;
+  async function call(url: string, body?: object, status = 200, ui = owner, agent = false) {
+    const res = await fetch(base + url, { method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+      headers: { ...(ui && { 'x-cosyee-ui-client': ui }), ...(agent && { 'x-cosyee-agent-token': 'test' }) } });
+    const raw = await res.text();
+    expect(res.status, url).toBe(status);
+    const result = JSON.parse(raw);
+    if (!(ui === owner && status === 200 && result?.flowId)) seen.push(raw);
+    return result;
+  }
+  async function check(url: string, body?: object) {
+    await call(url, body, 403, owner, true);
+    await call(body ? url : url + (url.includes('?') ? '&' : '?') + 'unexpected=1', body && { ...body, unexpected: 1 }, 400);
+    return call(url, body);
+  }
+  const prefix = 'accounts/claude/acc1/';
+  try {
+    expect(await check('capabilities')).toHaveLength(8);
+    await check('accounts?kind=claude'); await call('accounts?kind=invalid', undefined, 400);
+    await call('accounts/claude/missing/removal', undefined, 404);
+    await check('imports?kind=kiro');
+    await call(prefix + 'place', { place: 'vm' }, 400);
+    await check(prefix + 'place', { place: 'host' });
+    await call(prefix + 'place', { place: 'host' }, 409);
+    await check(prefix + 'route', { route: { place: 'host' } });
+    await call(prefix + 'route', { route: { place: 'vm', via: 'direct' } }, 400, '');
+    await check(prefix + 'label', { label: 'new' });
+    await call(prefix + 'label', { label: 'x'.repeat(4096) }, 413);
+    await check(prefix + 'shown', { shown: false });
+    await call(prefix + 'max-runs', { maxRuns: 65 }, 400);
+    expect(await check(prefix + 'max-runs', { maxRuns: 64 })).toMatchObject({ revision: db.revision, delta: null });
+    expect(updateLimit).toHaveBeenCalledWith(key, 64);
+    await check('groups', { op: 'create', family: key.family, name: 'A' });
+    const [{ groupId }] = await check('groups');
+    await check(prefix + 'group', { groupId });
+    await check('groups', { op: 'rename', groupId, family: key.family, name: 'B' });
+    await check('groups', { op: 'delete', groupId, family: key.family });
+    await call('groups', { op: 'delete', groupId, family: key.family }, 404);
+    await check('active', { kind: key.family, accountId: null });
+    busy = true; await call(prefix + 'disabled', { disabled: true }, 409); busy = false;
+    unknown = true; await call(prefix + 'disabled', { disabled: true }, 409); unknown = false;
+    await check(prefix + 'disabled', { disabled: true });
+    const delegate = { group: key.family, accountId: key.id };
+    await call('delegate-default', delegate, 400);
+    await check(prefix + 'disabled', { disabled: false });
+    await call('delegate-default', { ...delegate, group: 'api' }, 404);
+    notify.mockClear(); await check('delegate-default', delegate); expect(notify).toHaveBeenCalledWith('claude');
+    await check('delegate-default', { ...delegate, accountId: null });
+    for (const family of new Set(Object.values(ACCOUNT_KIND_FAMILY))) await check('dedupe', { family });
+    await check(prefix + 'test', {}); await check(prefix + 'models?refresh=1');
+    for (const op of ['test', 'models'] as const) {
+      let pending: AbortSignal | undefined;
+      const waitForAbort = (_id: string, opts?: { signal?: AbortSignal }) => new Promise<never>((_, reject) => {
+        pending = opts?.signal;
+        pending?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+      const spy = op === 'test' ? vi.spyOn(facade, 'test').mockImplementation(waitForAbort)
+        : vi.spyOn(facade, 'models').mockImplementation(waitForAbort);
+      const ac = new AbortController();
+      const request = fetch(base + prefix + op, { signal: ac.signal, method: op === 'test' ? 'POST' : 'GET' }).catch(() => null);
+      await waitFor(() => pending);
+      ac.abort(); await request; await waitFor(() => pending?.aborted);
+      spy.mockRestore();
+    }
+    await check(prefix + 'actions/reset-probe-enabled', { enabled: true });
+    await call(prefix + 'actions/service-stop', {}, 400);
+    await check('model-map?tag=team'); await check('model-map', { tag: 'team', models: { fallback: 'm' } });
+    await check('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY });
+    await call('api-models', { apiKey: 'x'.repeat(1024 * 1024) }, 413);
+    const login = { kind: 'claude', route: { place: 'host' } };
+    await call('logins', login, 400, '');
+    const { flowId } = await check('logins', login);
+    const path = `logins/${flowId}`;
+    await waitFor(() => driver.logins[0]);
+    expect((await check(path)).waiting.url === SYNTH_URL).toBe(true);
+    expect((await check('logins'))[0].mine).toBe(true);
+    expect((await call('logins', undefined, 200, other))[0].mine).toBe(false);
+    expect((await call(path, undefined, 403, other)).code).toBe('login-owned-elsewhere');
+    await call(path + '/code', { code: SYNTH_CODE }, 403, other);
+    await check(path + '/code', { code: SYNTH_CODE });
+    expect(driver.logins[0].submittedCodes).toHaveLength(1);
+    await call(path + '/answer', { promptId: 'old', value: SYNTH_CODE }, 409);
+    // 登录状态机各分支由下方门面用例覆盖，这里隔离 HTTP 分派与字段校验。
+    const view = facade.getLogin(flowId)!;
+    vi.spyOn(facade, 'getLogin').mockReturnValue({ ...view, waiting: { ...view.waiting!, prompt: { id: 'p', kind: 'text', message: '?' } } });
+    for (const method of ['submitLoginAnswer', 'retryLogin', 'confirmInstallVm', 'updateLoginRoute', 'resolveDuplicate'] as const) {
+      vi.spyOn(facade, method).mockResolvedValue(view);
+    }
+    await check(path + '/answer', { promptId: 'p', value: SYNTH_CODE });
+    await check(path + '/install', {}); await check(path + '/retry', {});
+    await check(path + '/route', { route: { place: 'host' } }); await check(path + '/duplicate', { decision: 'discard' });
+    vi.restoreAllMocks();
+    await call(path + '/cancel', { unknown: true }, 400); await call(path + '/cancel', {}, 200, other);
+    expect(driver.logins[0].cancelled).toBe(true);
+    await check(prefix + 'removal'); await check(prefix + 'remove', {});
+    await check(prefix + 'purge', { confirm: 'purge' }); expect(purge).toHaveBeenCalledTimes(1);
+    for (const secret of [SYNTH_URL, SYNTH_EMAIL, SYNTH_CODE, SYNTH_API_KEY, owner, other]) expect(seen.some(s => s.includes(secret))).toBe(false);
+  } finally {
+    vi.restoreAllMocks();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 
@@ -566,6 +841,16 @@ describe('真实管理器延迟提交', () => {
       await waitFor(() => facade.getLogin(success.flowId)?.status === 'done');
       expect(original.equals(fs.readFileSync(file))).toBe(false);
       expect(onChanged).toHaveBeenCalledTimes(2);
+      const edit = async (patch: { baseUrl?: string; apiKey?: string }) => {
+        const flow = facade.startLogin({ kind: 'api', route: { place: 'host' }, accountId: id, ...patch });
+        await waitFor(() => facade.getLogin(flow.flowId)?.status === 'done');
+        return JSON.parse(fs.readFileSync(file, 'utf8'));
+      };
+      const custom = { baseUrl: 'https://api.example.invalid', apiKey: 'synthetic-custom' };
+      expect(await edit(custom)).toMatchObject(custom);
+      expect(await edit({})).toMatchObject(custom);
+      expect(await edit({ baseUrl: '', apiKey: 'synthetic-official' })).toMatchObject({ baseUrl: '' });
+      expect(() => facade.startLogin({ kind: 'api', route: { place: 'host' }, accountId: 'default' })).toThrow();
     } finally {
       gate.resolve();
       await facade.dispose();
@@ -672,9 +957,9 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     await expect(facade.runAction('acc1', 'reset-probe', { kind: 'claude' })).resolves.toEqual({ cleared: true });
     expect(resetSpy).toHaveBeenCalledWith('acc1');
     await expect(
-      facade.runAction('api1', 'model-map', { kind: 'api', payload: { models: { fallback: 'm1' }, tag: 'team' } }),
+      facade.runAction('api1', 'model-map', { kind: 'api', payload: { models: { fallback: 'm1' } } }),
     ).resolves.toEqual({ updated: true });
-    expect(modelMapSpy).toHaveBeenCalledWith('api1', { models: { fallback: 'm1' }, tag: 'team' });
+    expect(modelMapSpy).toHaveBeenCalledWith('api1', { models: { fallback: 'm1' } });
     await expect(
       facade.runAction('acc1', 'service-status', { kind: 'claude' }),
     ).rejects.toThrow(/未声明动作/);
@@ -739,7 +1024,7 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     const setLabelSpy = vi.fn((id: string, label: string) => {
       db.write([{ op: 'patch', key: { family: 'claude', id }, patch: { label } }]);
     });
-    const delegateChanged: AccountFamily[] = [];
+    const delegateChanged: string[] = [];
     let isDefaultAcc = true;
 
     const facade = createAccountFacade({
@@ -792,7 +1077,7 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       openDbs.push(db);
       const vmCtrl = createFakeVmHost('stopped');
       const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-      const driver = createDeferredDriver();
+      const driver = createDeferredDriver(db);
       const family = ACCOUNT_KIND_FAMILY[kind];
       const hostRoot = path.join(root, kind, 'host');
 
@@ -834,13 +1119,18 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
       // 2. 失败
       const fFail = facade.startLogin({ kind, route: { place: 'host' }, label: `${kind}-fail` });
       const dFail = await waitFor(() => driver.logins[1]);
-      dFail.reject(new Error(`auth failed for ${SYNTH_EMAIL} at ${SYNTH_URL}`));
+      const upstream = 'synthetic-upstream-diagnostic';
+      dFail.reject(new Error(`auth failed for ${SYNTH_EMAIL} at ${SYNTH_URL} Bearer ${SYNTH_API_KEY} ${dFail.ctx.dir} ${upstream}`));
       const failView = await waitFor(() => {
         const v = facade.getLogin(fFail.flowId);
         return v && v.status === 'failed' ? v : null;
       });
-      expect(failView.error).not.toContain(SYNTH_EMAIL);
-      expect(failView.error).not.toContain(SYNTH_URL);
+      expect(failView.error).toBeTruthy();
+      const views = [facade.list(kind), facade.listLogins(), okDone, failView];
+      for (const value of [SYNTH_EMAIL, SYNTH_URL, SYNTH_API_KEY, dFail.ctx.dir, dOk.ctx.dir, upstream]) {
+        const encoded = JSON.stringify(value).slice(1, -1);
+        expect(JSON.stringify(views).includes(encoded), kind).toBe(false);
+      }
       expect(db.snapshot().accounts.length).toBe(initialCount + 1);
       expect(fs.existsSync(dFail.ctx.dir)).toBe(false);
       expect(vmLifecycle.activeLeases()).toBe(0);
@@ -892,8 +1182,8 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
 
     const logs: string[] = [];
     const events: LoginFlowEvent[] = [];
-    const claudeDriver = createDeferredDriver();
-    const agyDriver = createDeferredDriver();
+    const claudeDriver = createDeferredDriver(db);
+    const agyDriver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -966,7 +1256,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const sameHash = sha('local-default-identity');
 
     // 给 claude 本机默认账号补上 identityHash 与 displayGroup
@@ -1056,7 +1346,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let nodeOnline = false;
 
     const facade = createAccountFacade({
@@ -1106,7 +1396,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const order: string[] = [];
     let failBinding = true;
 
@@ -1177,7 +1467,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const events: LoginFlowEvent[] = [];
     let releaseBinding!: () => void;
     let bindingCalls = 0;
@@ -1243,6 +1533,133 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     await vmLifecycle.shutdown();
   });
 
+  it.each([['另一位置在前', ['vm', 'host']], ['同位置在前', ['host', 'vm']]] as const)('两处都有同一身份时按同位置的账号拒绝新增：%s', async (_name, places) => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const hash = sha('both-places');
+    places.forEach((place, i) => {
+      const dir = path.join(root, 'claude', place, `dup${place}`);
+      fs.mkdirSync(dir, { recursive: true });
+      db.write([{ op: 'add', family: 'claude', place, account: { id: `dup${place}`, dir, label: place, createdAt: i + 1, identityHash: hash } }]);
+    });
+    const driver = createDeferredDriver(db);
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }),
+    });
+    activeFacades.push(facade);
+    const { flowId } = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
+    const d = await waitFor(() => driver.logins[0]);
+    d.resolve({ dir: d.ctx.dir, identityHash: hash, commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => ['failed', 'duplicate'].includes(facade.getLogin(flowId)?.status ?? ''));
+    expect(facade.getLogin(flowId)).toMatchObject({ status: 'failed', error: '这个账号已经添加过了' });
+  });
+
+  it('句柄已返回但尚无提示时仍在正常等待，成功后也不标记正在停止', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const events: LoginFlowEvent[] = [];
+    const driver = createDeferredDriver(db);
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, { onLoginEvent: event => events.push(event) }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: ctx => driver.beginLogin({ ...ctx, onWaiting() {} }) },
+      }),
+    });
+    activeFacades.push(facade);
+    const { flowId } = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
+    await waitFor(() => facade.getLogin(flowId)?.status === 'waiting');
+    expect(facade.getLogin(flowId)?.waiting).toBeUndefined();
+    expect(facade.getLogin(flowId)?.stopping).toBe(false);
+    expect(facade.listLogins()).toMatchObject([{ stopping: false, hasWaitingPrompt: false }]);
+    expect(events.at(-1)).toMatchObject({ status: 'waiting', stopping: false, hasWaitingPrompt: false });
+    const d = driver.logins[0]!;
+    d.resolve({ dir: d.ctx.dir, identityHash: sha('normal'), commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => facade.getLogin(flowId)?.status === 'done');
+    expect(facade.getLogin(flowId)?.stopping).toBe(false);
+    expect(events.at(-1)).toMatchObject({ status: 'done', stopping: false });
+  });
+
+  it.each(['取消', '超时', '放弃重复'])('结束阶段立即撤掉提示但保留账号锁：%s', async mode => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const events: LoginFlowEvent[] = [];
+    const driver = createDeferredDriver(db);
+    let release!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    const duplicate = mode === '放弃重复';
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, {
+        loginTimeoutMs: mode === '超时' ? 200 : 5000,
+        cleanupTimeoutMs: duplicate ? 300 : 2000,
+        onLoginEvent: event => events.push(event),
+      }),
+      adapterDeps: createFullAdapterDeps(root, db, {
+        claude: { beginLogin: async ctx => ({ ...await driver.beginLogin(ctx), cleanup: () => cleanup }) },
+      }),
+    });
+    activeFacades.push(facade);
+    const id = 'pending1';
+    const identityHash = sha(id);
+    const seed = (accountId: string, place: 'host' | 'vm') => {
+      const dir = path.join(root, 'claude', place, accountId);
+      fs.mkdirSync(dir, { recursive: true });
+      db.write([{ op: 'add', family: 'claude', place, account: { id: accountId, dir, label: '', createdAt: 1, identityHash } }]);
+    };
+    seed(id, 'host');
+    const relogin = () => facade.startLogin({ kind: 'claude', accountId: id, route: { place: 'host' } });
+    const start = duplicate ? await facade.setRoute(id, { place: 'vm', via: 'direct' }, 'claude') : null;
+    if (start && start.status !== 'login-started') throw new Error('应启动换位置登录');
+    const { flowId } = start ? start.flow : relogin();
+    const d = await waitFor(() => driver.logins[0]);
+    if (duplicate) {
+      seed('pending2', 'vm');
+      d.resolve({ dir: d.ctx.dir, identityHash, commitAccount: makeCommitAccount(db, 'claude') });
+    }
+    const status = duplicate ? 'duplicate' : 'waiting';
+    await waitFor(() => facade.getLogin(flowId)?.status === status);
+    expect(events.at(-1)).toMatchObject({ status, stopping: false, hasWaitingPrompt: !duplicate, hasDuplicate: duplicate });
+    expect(facade.getLogin(flowId)?.stopping).toBe(false);
+    expect(facade.listLogins()).toMatchObject([{ stopping: false }]);
+    const before = events.length;
+    const finish = duplicate ? facade.resolveDuplicate(flowId, 'discard')
+      : mode === '取消' ? facade.cancelLogin(flowId) : undefined;
+    try {
+      if (!finish) await waitFor(() => events.length > before);
+      d.ctx.onWaiting({ authCode: 'optional', url: SYNTH_URL });
+      const view = facade.getLogin(flowId)!;
+      expect(view.status).toBe(status);
+      expect(view.waiting).toBeUndefined();
+      expect(view.duplicate).toBeUndefined();
+      expect(view.error ?? null).toBeNull();
+      expect(view.stopping).toBe(true);
+      const cleared = { status, stopping: true, hasWaitingPrompt: false, hasDuplicate: false, updatedAt: view.updatedAt };
+      expect(facade.listLogins()).toMatchObject([cleared]);
+      expect(events.slice(before)).toMatchObject([{ ...cleared, error: null }]);
+      expect(relogin).toThrow();
+      await expect(facade.submitLoginCode(flowId, 'late')).rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(facade.submitLoginAnswer(flowId, 'late')).rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(facade.resolveDuplicate(flowId, 'use-new')).rejects.toMatchObject({ code: 'CONFLICT' });
+    } finally {
+      release();
+      await finish;
+    }
+    await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
+    const error = duplicate ? '已放弃本次新登录，保留原有账号' : mode === '取消' ? '用户已取消登录' : '登录超时，已自动取消';
+    expect(events.slice(before)).toMatchObject([
+      { status, stopping: true, hasWaitingPrompt: false, hasDuplicate: false, error: null },
+      { status: 'failed', stopping: false, hasWaitingPrompt: false, hasDuplicate: false, error },
+    ]);
+    expect(facade.getLogin(flowId)).toMatchObject({ stopping: false, error });
+    expect(facade.listLogins()).toEqual([]);
+  });
+
   it('A9：cancel/cleanup 超时不卡死，释放 VM 占用并保留带标记暂存目录留待启动清理', async () => {
     const db = createMemoryDb();
     openDbs.push(db);
@@ -1251,7 +1668,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
-    const hangDriver = createDeferredDriver({ hangCancel: true });
+    const hangDriver = createDeferredDriver(db, { hangCancel: true });
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -1292,7 +1709,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const vmCtrl = createFakeVmHost('missing');
     vmCtrl.setInstallFail(true);
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host, { kind: 'wsl2', state: 'missing', needs: 'wsl' });
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let nodeOnline = false;
 
     const facade = createAccountFacade({
@@ -1434,7 +1851,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
 
     const stagedDir = [...facade.activeStagingDirs()][0]!;
     doneGate.resolve({
-      canCompareIdentity: true,
+      canCompareIdentity: true, sameIdentity: () => false,
       dir: stagedDir,
       identityHash: sha('item1'),
       commitAccount: makeCommitAccount(db, 'claude', { onBeforeWrite: () => { commitCount += 1; } }),
@@ -1442,6 +1859,8 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
 
     // 等 runAttempt 进入登录后 cleanup 挂起点
     await cleanupEntered.promise;
+    expect(facade.getLogin(flow.flowId)?.waiting).toBeUndefined();
+    expect(facade.listLogins()).toMatchObject([{ flowId: flow.flowId, hasWaitingPrompt: false }]);
     const cancelP = facade.cancelLogin(flow.flowId, '取消于清理阶段');
     cleanupGate.resolve();
     const res = await cancelP;
@@ -1464,7 +1883,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const sameHash = sha('item2-dup');
     db.write([{ op: 'add', family: 'claude', place: 'host', account: { id: 'dup2orig', dir: hostDir, label: 'Orig', createdAt: 1, identityHash: sameHash } }]);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let commitCount = 0;
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
@@ -1486,10 +1905,9 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     // 同 tick 发起 cancel 与 resolveDuplicate('use-new')
     const pCancel = facade.cancelLogin(flow.flowId, '同时取消');
     const pConfirm = facade.resolveDuplicate(flow.flowId, 'use-new');
-    const [rCancel, rConfirm] = await Promise.all([pCancel, pConfirm]);
-
-    expect(rCancel.status).toBe('failed');
-    expect(rConfirm.status).toBe('failed');
+    await expect(pConfirm).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect((await pCancel).status).toBe('failed');
+    expect(facade.getLogin(flow.flowId)?.status).toBe('failed');
     expect(commitCount).toBe(0);
     expect(db.get({ family: 'claude', id: 'dup2orig' })?.removedAt).toBeNull();
   });
@@ -1528,7 +1946,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const flow = facade.startLogin({ kind: 'claude', route: { place: 'host' }, label: 'Item3' });
     await waitFor(() => facade.getLogin(flow.flowId)?.status === 'waiting');
     doneGate.resolve({
-      canCompareIdentity: true,
+      canCompareIdentity: true, sameIdentity: () => false,
       dir: capturedDir,
       identityHash: sha('item3'),
       commitAccount: makeCommitAccount(db, 'claude'),
@@ -1621,7 +2039,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     tempRoots.push(root);
 
     // 5a：并发两次 updateLoginRoute
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const facadeA = createAccountFacade({
       ...createBaseFacadeDeps(db, {
         checkRoute: route =>
@@ -1687,7 +2105,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const root = createTempDir();
     tempRoots.push(root);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
@@ -1734,7 +2152,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     tempRoots.push(root);
 
     const logs: string[] = [];
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const bindingEntered = createManualDeferred<void>();
 
     const facade = createAccountFacade({
@@ -1769,7 +2187,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const root = createTempDir();
     tempRoots.push(root);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
@@ -1894,7 +2312,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const root = createTempDir();
     tempRoots.push(root);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
       adapterDeps: createFullAdapterDeps(root, db, {
@@ -1940,7 +2358,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const root = createTempDir();
     tempRoots.push(root);
 
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
     const facade = createAccountFacade({
@@ -1992,7 +2410,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const defaultHome = path.join(root, 'claude-real-default');
     fs.mkdirSync(defaultHome, { recursive: true });
     const inspectedDirs: string[] = [];
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
@@ -2058,7 +2476,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
 
     const bindings = new Map<string, Route>();
     const cleared: AccountRef[] = [];
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const routeResolver = createDefaultRouteResolver(db, bindings);
 
     const facade = createAccountFacade({
@@ -2118,7 +2536,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
 
     const bindings = new Map<string, Route>();
     const runningMap = new Map<string, number>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -2298,7 +2716,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
 
     const bindings = new Map<string, Route>();
     const runningMap = new Map<string, number>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
 
     let inspectGate: { promise: Promise<void>; release: () => void } | null = null;
     let inspectEntered = 0;
@@ -2455,7 +2873,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     openDbs.push(db);
 
     const bindings = new Map<string, Route>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let routeOk = false;
 
     const facade = createAccountFacade({
@@ -2617,7 +3035,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     openDbs.push(db);
 
     const bindings = new Map<string, Route>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -2766,6 +3184,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
             queueMicrotask(() => {
               res({
                 canCompareIdentity: true,
+                sameIdentity: id => db.get({ family: 'claude', id })?.identityHash === sha('id-5'),
                 dir: ctx.dir,
                 identityHash: sha('id-5'),
                 commitAccount: makeCommitAccount(db, 'claude'),
@@ -2824,7 +3243,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     const vmCtrl = createFakeVmHost('stopped');
     const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host);
     const bindings = new Map<string, Route>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let releaseBinding!: () => void;
     let bindingEntered = false;
     const bindingGate = new Promise<void>(r => { releaseBinding = r; });
@@ -2970,7 +3389,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
 
     const bindings = new Map<string, Route>();
     const runningMap = new Map<string, number>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     let bindGate: { promise: Promise<void>; release: () => void } | null = null;
     let bindEntered = 0;
 
@@ -3041,7 +3460,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     openDbs.push(db);
     const bindings = new Map<string, Route>();
     const running = new Map<string, number>();
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const gate = { read: null as Promise<void> | null, write: null as Promise<void> | null, reads: 0, writes: 0 };
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
@@ -3208,7 +3627,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     openDbs.push(db);
 
     const seenApiBaseUrls: Array<string | undefined> = [];
-    const claudeDriver = createDeferredDriver();
+    const claudeDriver = createDeferredDriver(db);
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db),
@@ -3221,7 +3640,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
               done: Promise.resolve({
                 dir: ctx.dir,
                 identityHash: null,
-                canCompareIdentity: false,
+                canCompareIdentity: false, sameIdentity: () => false,
                 commitAccount: makeCommitAccount(db, 'api'),
               }),
               cancel() {},
@@ -3323,7 +3742,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       const disposeMidway = rng() < 0.2;
       const candValid = rng() < 0.5;
 
-      const driver = createDeferredDriver({ hangCleanup });
+      const driver = createDeferredDriver(db, { hangCleanup });
       const facade = createAccountFacade({
         ...createBaseFacadeDeps(db, {
           vmLifecycle,
@@ -3461,7 +3880,7 @@ describe('返工 5：独立复核必修项与补测', () => {
     openDbs.push(db);
     const bindings = new Map<string, Route>();
     const events: LoginFlowEvent[] = [];
-    const driver = createDeferredDriver();
+    const driver = createDeferredDriver(db);
     const ctrl: {
       busy: string;
       expired: boolean;
@@ -3945,7 +4364,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['reset-probe'],
+        actions: ['reset-probe', 'reset-probe-enabled'],
         loginMethods: [
           { id: 'oauth', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
         ],
@@ -3958,7 +4377,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['model-map'],
+        actions: ['model-map', 'api-tag'],
         loginMethods: [
           {
             id: 'apiKey',
@@ -3983,7 +4402,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['service-status', 'service-start', 'service-stop'],
+        actions: ['model-map', 'service-status', 'service-start', 'service-stop'],
         loginMethods: [
           { id: 'google', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
           { id: 'github', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
@@ -4025,7 +4444,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['reset-probe'],
+        actions: ['reset-probe', 'reset-probe-enabled'],
         loginMethods: [
           {
             id: 'oauth',
@@ -4042,7 +4461,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['reset-probe'],
+        actions: ['reset-probe', 'reset-probe-enabled'],
         loginMethods: [
           { id: 'chatgpt', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           { id: 'deviceAuth', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
@@ -4065,7 +4484,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsRelogin: true,
         supportsTest: true,
         supportsModels: true,
-        actions: ['manage-models'],
+        actions: ['manage-models', 'models-view'],
         loginMethods: [
           {
             id: 'oauth',
@@ -4190,7 +4609,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       const events: LoginFlowEvent[] = [];
       const vmCtrl = createFakeVmHost('running');
       const vmLifecycle = createTrackedVmLifecycle(vmCtrl.host, { kind: 'wsl2', state: 'running' });
-      const driver = createDeferredDriver();
+      const driver = createDeferredDriver(db);
       const hash = sha(`r5-seed-${seed}`);
 
       let disposedDone = false;

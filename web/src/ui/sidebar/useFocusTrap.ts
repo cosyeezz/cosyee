@@ -20,7 +20,7 @@ export function useFocusTrap(ref: RefObject<HTMLElement>, enabled = true): void 
     const onKey = (e: KeyboardEvent) => {
       const box = ref.current;
       if (e.key !== 'Tab' || !box || order !== Math.max(...active)) return;
-      const els = Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.getClientRects().length > 0);
+      const els = Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length > 0);
       const first = els[0];
       const last = els.at(-1);
       if (!first || !last) return;
@@ -28,7 +28,9 @@ export function useFocusTrap(ref: RefObject<HTMLElement>, enabled = true): void 
       const inside = box.contains(at);
       // 焦点在内置浏览器面板里（对话框开着时从登录链接打开的，层级在遮罩之上）：Tab 留给面板，不拽回对话框
       if (!inside && at instanceof Element && at.closest('.cz-br')) return;
-      if (e.shiftKey ? at === first || !inside : at === last || !inside) {
+      // 分段控件把入口焦点交给子选项，Shift+Tab 会跳过外层停靠点。
+      const atStart = at === first || (first.matches('[role="radiogroup"]') && first.contains(at));
+      if (e.shiftKey ? atStart || !inside : at === last || !inside) {
         e.preventDefault();
         (e.shiftKey ? last : first).focus();
       }

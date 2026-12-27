@@ -16,11 +16,10 @@ import { AccountService } from './accounts/account-service.js';
 import { Scheduler } from './scheduler/engine.js';
 import { setActiveConfigDir } from './paths.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
-import { writeApiConfig } from './accounts/api-config.js';
 import { AccountSwitchLog } from './accounts/switchLog.js';
 import { Manager, type AccountSwitchEvent, type Client } from './claude/manager.js';
 import type { RunnerStopInfo } from './claude/runnerTypes.js';
-import { createHandler, type HttpDeps, type KiroBalanceSource } from './http.js';
+import { createHandler, type HttpDeps } from './http.js';
 import { buildAccountUsageSegments } from './ledger/service.js';
 import type { LedgerRequest } from './ledger/sink.js';
 import { createReferenceLedger } from './usageService/reference.fixture.ts';
@@ -32,8 +31,7 @@ import { Sessions } from './sessions.js';
 import { DotState } from './state.js';
 import { StopStore } from './stops.js';
 import { Trash } from './trash.js';
-import { UsageProvider } from './usage.js';
-import { HttpError, StateStore, Workspaces } from './workspaces.js';
+import { StateStore, Workspaces } from './workspaces.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
@@ -46,7 +44,7 @@ let scheduler: Scheduler | undefined;
 function makeSnapshots(store: StateStore) {
   scheduler = new Scheduler(); // 只用提交订阅与真实索引，不启动采集或调度。
   const source = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   snapshots = new AccountService({
     db: store.accountDb, scheduler,
     sources: {
@@ -256,7 +254,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       sessions,
       manager,
       accountSnapshots,
-      account: { get: async () => null },
       accounts,
       usage: { get: async () => null },
       store,
@@ -354,47 +351,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       });
       expect(accounts.boundAccount(sid)).toBe('acca');
 
-      // GET /api/account-usage：返回 running / boundSessions / isDefault / nextDefault / delegateDefault
-      store.accountDb.write([{ op: 'delegate', group: 'claude', id: DEFAULT_ID }]);
-      const usageRes = await fetch(`${base}/api/account-usage?family=claude&id=${DEFAULT_ID}`);
-      expect(usageRes.status).toBe(200);
-      expect(await usageRes.json()).toEqual({
-        running: 0,
-        boundSessions: 0,
-        isDefault: true,
-        nextDefault: 'acca',
-        delegateDefault: ['claude'],
-      });
-      const accaUsage = await (await fetch(`${base}/api/account-usage?family=claude&id=acca`)).json();
-      expect(accaUsage).toEqual({
-        running: 0,
-        boundSessions: 1,
-        isDefault: false,
-        delegateDefault: [],
-      });
-      // 软删除账号不应抹掉显式绑定，回收站只影响计数，恢复后重新计入。
-      const usageOf = async (family: string) => {
-        const response = await fetch(`${base}/api/account-usage?family=${family}&id=acca`);
-        expect(response.status).toBe(200);
-        return response.json();
-      };
-      expect(accountSnapshots.ledgerName({ family: 'claude', id: 'acca' })).toBe('A');
-      expect(accountSnapshots.ledgerName({ family: 'codex', id: 'acca' })).toBe('Codex A');
-      expect((await usageOf('codex')).boundSessions).toBe(0);
-      await accounts.remove('acca');
-      expect(store.accountDb.get({ family: 'claude', id: 'acca' })?.removedAt).toBeGreaterThan(0);
-      expect(accountSnapshots.ledgerName({ family: 'claude', id: 'acca' })).toBe('A');
-      expect(accountSnapshots.ledgerName({ family: 'codex', id: 'acca' })).toBe('Codex A');
-      expect(await usageOf('claude')).toEqual(accaUsage);
-      expect(trash.softDelete(sid, cwd, 'test')).toEqual([sid]);
-      expect(accounts.boundAccount(sid)).toBe('acca');
-      expect((await usageOf('claude')).boundSessions).toBe(0);
-      trash.restore(sid);
-      expect(accounts.boundAccount(sid)).toBe('acca');
-      expect(await usageOf('claude')).toEqual(accaUsage);
-      // 非法 family / 缺参数 400
-      expect((await fetch(`${base}/api/account-usage?family=bad&id=acca`)).status).toBe(400);
-      expect((await fetch(`${base}/api/account-usage?family=claude`)).status).toBe(400);
     } finally {
       await close();
     }
@@ -436,7 +392,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       workspaces: new Workspaces(store),
       sessions,
       manager,
-      account: { get: async () => null },
       accounts,
       usage: { get: async () => null },
       store,
@@ -470,84 +425,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       const fail = await failP;
       expect(fail.status).toBe(409);
       expect(await fail.json()).toEqual({ error: '已取消' });
-    } finally {
-      await close();
-    }
-  });
-
-  it('GET /api/accounts/quota：汇总各账号额度、命中缓存且 API/未登录账号为 null', async () => {
-    const { tmp, claudeDir, store, dots, sessions } = await fixture('cosyee-quota-http-');
-    const accSub = path.join(tmp, 'accounts', 'sub1');
-    const accApi = path.join(tmp, 'accounts', 'api1');
-    const accOff = path.join(tmp, 'accounts', 'off1');
-    writeCreds(claudeDir, 'tok-def');
-    writeCreds(accSub, 'tok-sub');
-    fs.mkdirSync(accApi, { recursive: true });
-    writeApiConfig(accApi, { baseUrl: 'https://api.example.com', apiKey: 'sk-test', authType: 'apiKey' });
-    fs.mkdirSync(accOff, { recursive: true });
-    store.accountDb.write([
-      { op: 'add', family: 'claude', account: { id: 'sub1', label: 'Sub', dir: accSub, createdAt: 1 } },
-      { op: 'add', family: 'claude', account: { id: 'api1', label: 'Api', dir: accApi, createdAt: 2 },
-        api: { kind: 'api', authType: 'apiKey', origin: 'https://api.example.com' } },
-      { op: 'add', family: 'claude', account: { id: 'off1', label: 'Off', dir: accOff, createdAt: 3 } },
-    ]);
-    const workspaces = new Workspaces(store);
-    const pins = makePins(store);
-    const trash = new Trash(store, dots, pins);
-    const previews = new Previews();
-    const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins });
-    const accounts = makeAccounts(store);
-
-    const fetchCount: Record<string, number> = {};
-    const providers = new Map<string, UsageProvider>();
-    const usage = {
-      get: (refresh: boolean, _session?: string | null, accountId?: string | null) => {
-        const id = accountId ?? DEFAULT_ID;
-        let p = providers.get(id);
-        if (!p) {
-          p = new UsageProvider(async () => {
-            fetchCount[id] = (fetchCount[id] ?? 0) + 1;
-            const pct = id === 'sub1' ? 25 : 60;
-            return { limits: [{ kind: 'session', percent: pct, severity: 'normal', resetsAt: 2_000_000_000_000 }], at: 1000 };
-          });
-          providers.set(id, p);
-        }
-        return p.get(refresh);
-      },
-    };
-
-    const { base, close } = await startTestHttp({
-      port: () => 0,
-      version: '0.1.0-test',
-      webDist: null,
-      workspaces,
-      sessions,
-      manager,
-      account: { get: async () => null },
-      accounts,
-      usage,
-      store,
-      previews,
-      pins,
-      trash,
-      pricing: { table: () => BUILTIN_PRICES },
-    });
-
-    try {
-      const r1 = await fetch(`${base}/api/accounts/quota`);
-      expect(r1.status).toBe(200);
-      const q1 = (await r1.json()) as Record<string, UsageInfo | null>;
-      expect(q1[DEFAULT_ID]?.limits[0]?.percent).toBe(60);
-      expect(q1.sub1?.limits[0]?.percent).toBe(25);
-      expect(q1.api1).toBeNull();
-      expect(q1.off1).toBeNull();
-
-      // 二次请求命中 UsageProvider 缓存，不再重复拉远端
-      const r2 = await fetch(`${base}/api/accounts/quota`);
-      expect(r2.status).toBe(200);
-      const q2 = (await r2.json()) as Record<string, UsageInfo | null>;
-      expect(q2).toEqual(q1);
-      expect(fetchCount).toEqual({ [DEFAULT_ID]: 1, sub1: 1 });
     } finally {
       await close();
     }
@@ -608,7 +485,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       workspaces,
       sessions,
       manager,
-      account: { get: async () => null },
       usage: { get: async () => null },
       ledger: {
         list: async filter => ledger.list(filter),
@@ -681,274 +557,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
   });
 });
 
-describe('GET /api/accounts/quota：Kiro / CodeBuddy / 订阅 / API 各类账号的换算', () => {
-  type StubAcc = { id: string; loggedIn: boolean; api?: object; kiro?: object; codebuddy?: { accountId: string; loggedIn: boolean } };
-
-  async function startQuota(opts: {
-    list: StubAcc[];
-    apiIds?: string[];
-    kiro?: KiroBalanceSource;
-    codebuddyList?: (o: { refresh?: boolean }) => { list: unknown[] };
-    usageGet?: (refresh: boolean, session: string | null, accountId: string | null) => Promise<UsageInfo | null>;
-  }) {
-    const { store, dots, sessions } = await fixture('cosyee-quota-kinds-');
-    const pins = makePins(store);
-    const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins });
-    const accounts = {
-      list: () => ({ list: opts.list }),
-      isApi: (id: string) => (opts.apiIds ?? []).includes(id),
-      isVmKiroAccount: () => false,
-    };
-    const srv = await startTestHttp({
-      port: () => 0,
-      version: '0.1.0-test',
-      webDist: null,
-      workspaces: new Workspaces(store),
-      sessions,
-      manager,
-      account: { get: async () => null },
-      accounts: accounts as unknown as Accounts,
-      usage: { get: opts.usageGet ?? (async () => null) },
-      ...(opts.kiro ? { kiro: opts.kiro as unknown as NonNullable<HttpDeps['kiro']> } : {}),
-      ...(opts.codebuddyList ? { codebuddyAccounts: { list: opts.codebuddyList } as unknown as NonNullable<HttpDeps['codebuddyAccounts']> } : {}),
-      store,
-      previews: new Previews(),
-      pins,
-      trash: new Trash(store, dots, pins),
-      pricing: { table: () => BUILTIN_PRICES },
-    });
-    return srv;
-  }
-
-  const FUTURE = Date.now() + 3_600_000 * 24 * 365;
-  const getQuota = async (base: string, refresh = false) =>
-    (await (await fetch(`${base}/api/accounts/quota${refresh ? '?refresh=1' : ''}`)).json()) as Record<string, UsageInfo | null>;
-
-  it('Kiro：有缓存用缓存、无缓存走 balance、balance 抛错为 null、refresh=1 调 balance', async () => {
-    const bal = { subscription: 'Pro', used: 25, limit: 100, resetsAt: FUTURE };
-    const cached = vi.fn((id: string) => (id === 'k-cached' ? bal : null));
-    const balance = vi.fn(async (id: string) => {
-      if (id === 'k-err') throw new Error('boom');
-      return { subscription: 'Pro', used: 150, limit: 100, resetsAt: FUTURE };
-    });
-    const { base, close } = await startQuota({
-      list: [
-        { id: 'k-cached', loggedIn: true, kiro: {} },
-        { id: 'k-fresh', loggedIn: true, kiro: {} },
-        { id: 'k-err', loggedIn: true, kiro: {} },
-      ],
-      kiro: { cachedBalance: cached, balance },
-    });
-    try {
-      const q = await getQuota(base);
-      expect(q['k-cached']?.limits).toEqual([{ kind: 'scoped', model: '本月', percent: 25, severity: 'normal', resetsAt: FUTURE }]);
-      // 无缓存走 balance；用量超限额夹到 100
-      expect(q['k-fresh']?.limits[0]).toMatchObject({ kind: 'scoped', model: '本月', percent: 100, resetsAt: FUTURE });
-      expect(q['k-err']).toBeNull();
-      expect(balance).toHaveBeenCalledTimes(2);
-      expect(balance).not.toHaveBeenCalledWith('k-cached');
-
-      balance.mockClear();
-      const q2 = await getQuota(base, true);
-      expect(balance).toHaveBeenCalledWith('k-cached');
-      expect(q2['k-cached']?.limits[0]).toMatchObject({ percent: 100 });
-      // refresh 时 balance 失败回落缓存（k-err 无缓存仍为 null）
-      expect(q2['k-err']).toBeNull();
-    } finally {
-      await close();
-    }
-  });
-
-  it('Kiro：额度沿用当前记录的采集时间，缓存未命中或强刷后再核实，失败不回读历史', async () => {
-    const id = 'kiro-current';
-    const old = { subscription: 'Pro', used: 12, limit: 100, resetsAt: FUTURE };
-    const fresh = { ...old, used: 40 };
-    const fetchedAt = Date.now() - 120_000;
-    const cachedBalance = vi.fn(() => old);
-    let current: { value: typeof old; fetchedAt: number } | null = { value: old, fetchedAt };
-    const currentBalance = vi.fn((_id: string) => current);
-    const balance = vi.fn(async (_id: string) => {
-      current = { value: fresh, fetchedAt: fetchedAt + 1000 };
-      return fresh;
-    });
-    const { base, close } = await startQuota({
-      list: [{ id, loggedIn: true, kiro: {} }, { id: 'other', loggedIn: false, kiro: {} }],
-      kiro: { currentBalance, cachedBalance, balance },
-    });
-    try {
-      expect((await getQuota(base))[id]).toMatchObject({ at: fetchedAt, limits: [{ percent: 12 }] });
-      expect(balance).not.toHaveBeenCalled();
-      current = null;
-      expect((await getQuota(base))[id]).toMatchObject({ at: fetchedAt + 1000, limits: [{ percent: 40 }] });
-      expect(balance.mock.calls).toEqual([[id]]);
-      balance.mockRejectedValueOnce(new HttpError(502, 'synthetic-upstream'));
-      expect((await getQuota(base, true))[id]).toBeNull();
-      balance.mockImplementationOnce(async () => {
-        current = null; // 请求完成前代理已停，查询返回值不能代替当前记录。
-        return fresh;
-      });
-      expect((await getQuota(base, true))[id]).toBeNull();
-      expect(balance.mock.calls).toEqual([[id], [id], [id]]);
-      expect(currentBalance.mock.calls).toEqual([[id], [id], [id], [id]]);
-      expect(cachedBalance).not.toHaveBeenCalled();
-    } finally {
-      await close();
-    }
-  });
-
-  it('Kiro：cached=1 仅返回同代同轮有效余额，停机、失败、超时和已重置都返回 null', async () => {
-    const id = 'kiro-current';
-    const value: KiroBalance = { subscription: 'Pro', used: 10, limit: 100, resetsAt: null };
-    const cachedBalance = vi.fn(() => value);
-    const balance = vi.fn(async (_id: string) => value);
-    const now = Date.now();
-    const state = { ready: true, generation: 1, epoch: 1, failed: false };
-    const currentBalance = vi.fn((target: string) => target === id && state.ready && state.generation === 1
-      && state.epoch === 1 && !state.failed ? { value: { ...value, internal: 'synthetic' }, fetchedAt: now } : null);
-    const { base, close } = await startQuota({ list: [], kiro: { currentBalance, cachedBalance, balance } });
-    const url = base + '/api/kiro/balance?account=' + id;
-    const cached = async () => {
-      const response = await fetch(url + '&cached=1');
-      expect(response.status).toBe(200);
-      return response.json();
-    };
-    try {
-      expect(await cached()).toEqual(value);
-      for (const change of [{ ready: false }, { generation: 2 }, { epoch: 2 }, { failed: true }]) {
-        const previous = { ...state };
-        Object.assign(state, change);
-        expect(await cached()).toBeNull();
-        Object.assign(state, previous);
-      }
-      for (const fetchedAt of [now - 900_000, now + 60_000, 0]) {
-        currentBalance.mockReturnValueOnce({ value: { ...value, internal: 'synthetic' }, fetchedAt });
-        expect(await cached()).toBeNull();
-      }
-      currentBalance.mockReturnValueOnce({ value: { ...value, internal: 'synthetic', resetsAt: now }, fetchedAt: now });
-      expect(await cached()).toBeNull();
-      expect(balance).not.toHaveBeenCalled();
-      expect(cachedBalance).not.toHaveBeenCalled();
-      expect(await (await fetch(url)).json()).toEqual(value);
-      state.ready = false;
-      expect((await fetch(url)).status).toBe(503);
-      expect(balance.mock.calls).toEqual([[id], [id]]);
-      expect(currentBalance.mock.calls.every(([target]) => target === id)).toBe(true);
-      expect(cachedBalance).not.toHaveBeenCalled();
-    } finally {
-      await close();
-    }
-  });
-
-  it('Kiro：余额接口保留失效与重新登录提示，代理及上游异常仅保留状态码', async () => {
-    const id = 'kiro-errors';
-    const cachedBalance = vi.fn(() => null);
-    const currentBalance = vi.fn(() => null);
-    const balance = vi.fn<KiroBalanceSource['balance']>();
-    const { base, close } = await startQuota({ list: [], kiro: { currentBalance, cachedBalance, balance } });
-    const url = base + '/api/kiro/balance?account=' + id;
-    const marker = 'synthetic-private-detail';
-    try {
-      for (const message of ['这是旧版的 Kiro 账号，请重新登录', '服务里没有该账号对应的凭据，请重新登录', '登录已失效，请重新登录']) {
-        balance.mockRejectedValueOnce(new HttpError(409, message));
-        const response = await fetch(url);
-        expect(response.status).toBe(409);
-        expect(await response.json()).toEqual({ error: message });
-      }
-      for (const status of [409, 500, 502, 504]) {
-        const message = '登录已失效，请重新登录' + marker;
-        balance.mockRejectedValueOnce(status === 500 ? new Error(message) : new HttpError(status, message));
-        const response = await fetch(url);
-        expect(response.status).toBe(status);
-        expect(await response.json()).toEqual({ error: 'Kiro 额度查询失败' });
-      }
-      expect(currentBalance).not.toHaveBeenCalled();
-      expect(cachedBalance).not.toHaveBeenCalled();
-    } finally {
-      await close();
-    }
-  });
-
-  it('CodeBuddy：积分窗口（今日切片优先 / 否则积分）+ 未过期的按模型额度，过期窗口被去掉', async () => {
-    const list = vi.fn((_o: { refresh?: boolean }) => ({
-      list: [
-        {
-          id: 'cb-acc-1',
-          credits: {
-            credits: 50,
-            total: 100,
-            used: 50,
-            at: 1,
-            groups: [
-              { kind: 'base', name: '基础', total: 100, used: 50, remain: 50 },
-              { kind: 'slice-today', name: '今日', total: 20, used: 5, remain: 15, resetsAt: FUTURE },
-            ],
-          },
-          quota: [
-            { model: 'glm-live', percent: 30, resetAt: FUTURE },
-            { model: 'glm-old', percent: 90, resetAt: 1 },
-          ],
-        },
-        { id: 'cb-acc-2', credits: { credits: 60, total: 100, used: 40, at: 1, groups: [] } },
-      ],
-    }));
-    const { base, close } = await startQuota({
-      list: [
-        { id: 'cb1', loggedIn: true, codebuddy: { accountId: 'cb-acc-1', loggedIn: true } },
-        { id: 'cb2', loggedIn: true, codebuddy: { accountId: 'cb-acc-2', loggedIn: true } },
-      ],
-      codebuddyList: list,
-    });
-    try {
-      const q = await getQuota(base);
-      expect(q.cb1?.limits).toEqual([
-        { kind: 'scoped', model: '今日', percent: 25, severity: 'normal', resetsAt: FUTURE },
-        { kind: 'scoped', model: 'glm-live', percent: 30, severity: 'normal', resetsAt: FUTURE },
-      ]);
-      expect(q.cb2?.limits).toEqual([{ kind: 'scoped', model: '积分', percent: 40, severity: 'normal', resetsAt: null }]);
-      expect(list).toHaveBeenLastCalledWith({ refresh: false });
-      await getQuota(base, true);
-      expect(list).toHaveBeenLastCalledWith({ refresh: true });
-    } finally {
-      await close();
-    }
-  });
-
-  it('订阅账号：refresh=1 时 usage.get 第一个参数为 true，过期窗口被去掉；API 账号与未登录为 null', async () => {
-    const usageGet = vi.fn(async (_refresh: boolean, _session: string | null, _acc: string | null): Promise<UsageInfo | null> => ({
-      limits: [
-        { kind: 'session', percent: 10, severity: 'normal', resetsAt: 1 },
-        { kind: 'weekly', percent: 20, severity: 'normal', resetsAt: FUTURE },
-      ],
-      at: 1,
-    }));
-    const { base, close } = await startQuota({
-      list: [
-        { id: 'sub1', loggedIn: true },
-        { id: 'api1', loggedIn: true, api: {} },
-        { id: 'api2', loggedIn: true },
-        { id: 'off1', loggedIn: false },
-      ],
-      apiIds: ['api2'],
-      usageGet,
-    });
-    try {
-      const q = await getQuota(base);
-      expect(usageGet).toHaveBeenCalledTimes(1);
-      expect(usageGet.mock.calls[0]).toEqual([false, null, 'sub1']);
-      expect(q.sub1?.limits).toEqual([{ kind: 'weekly', percent: 20, severity: 'normal', resetsAt: FUTURE }]);
-      expect(q.api1).toBeNull();
-      expect(q.api2).toBeNull();
-      expect(q.off1).toBeNull();
-
-      usageGet.mockClear();
-      await getQuota(base, true);
-      expect(usageGet.mock.calls[0]![0]).toBe(true);
-    } finally {
-      await close();
-    }
-  });
-});
-
 describe('HTTP 换号：model / effort / run 校验与执行', () => {
   const sid = '11111111-1111-4111-8111-111111111111';
 
@@ -995,7 +603,6 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
       workspaces: new Workspaces(store),
       sessions,
       manager,
-      account: { get: async () => null },
       accounts,
       usage: { get: async () => null },
       store,

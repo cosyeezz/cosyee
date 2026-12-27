@@ -6,7 +6,8 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { CodexAccounts } from './accounts/codex.js';
 import { Accounts } from './accounts/index.js';
 import { PiAccounts } from './accounts/pi.js';
@@ -95,6 +96,8 @@ describe.skipIf(!live)('Pi 真实本机冒烟', () => {
     const codexAccounts = new CodexAccounts({ store, resolveCodex: () => null });
     codexAccounts.init();
     const accounts = new PiAccounts({ store, accountsRoot: () => path.join(tmp, 'pi-accounts') });
+    vi.stubEnv('COSYEE_PI_ACCOUNTS_DIR', path.join(tmp, 'pi-accounts'));
+    const { start, facade } = loginFacade('pi', accounts, store.accountDb);
     const placed = piPlacement('local', () => accounts, async () => { throw Error('no guest'); });
     const runtime = createLocalDualRuntime({
       accounts: claudeAccounts,
@@ -117,9 +120,9 @@ describe.skipIf(!live)('Pi 真实本机冒烟', () => {
       expect(backend.available()).toBe(false);
       expect(accounts.list().list).toEqual([]);
 
-      const login = accounts.startLogin({ method: 'custom', baseUrl: mock.url, apiKey: 'sk-live-mock', label: 'mock' });
-      await until(() => accounts.getLogin(login.loginId).status !== 'starting', 15_000);
-      expect(accounts.getLogin(login.loginId)).toMatchObject({ status: 'done', error: null });
+      const login = start({ method: 'custom', baseUrl: mock.url, apiKey: 'sk-live-mock', label: 'mock' });
+      await until(() => facade.getLogin(login)?.status === 'done', 15_000);
+      expect(facade.getLogin(login)).toMatchObject({ status: 'done', error: null });
       placed.changed();
       await until(() => backend.available(), 5_000);
       expect(backend.available()).toBe(true);
@@ -161,22 +164,24 @@ describe.skipIf(!live)('Pi 真实本机冒烟', () => {
       expect(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8')).toBe('the secret fruit is banana');
 
       // 订阅登录：真实助手进程，拿到链接或第一个问题后取消
-      const o = accounts.startLogin({ method: 'oauth', provider: 'anthropic' });
+      const o = start({ method: 'oauth', provider: 'anthropic' });
       await until(() => {
-        const s = accounts.getLogin(o.loginId);
-        return s.status !== 'starting' || s.url !== null || s.prompt !== null;
+        const s = facade.getLogin(o)?.waiting;
+        return !!(s?.url || s?.prompt);
       }, 20_000);
-      const cur = accounts.getLogin(o.loginId);
-      expect(cur.status).toBe('waiting');
+      expect(facade.getLogin(o)?.status).toBe('waiting');
+      const cur = facade.getLogin(o)!.waiting!;
       expect(cur.url !== null || cur.prompt !== null).toBe(true);
       if (cur.url) expect(cur.url).toMatch(/^https:\/\//);
-      accounts.cancelLogin(o.loginId);
-      await until(() => accounts.getLogin(o.loginId).status === 'failed', 10_000);
+      await facade.cancelLogin(o);
+      await until(() => facade.getLogin(o)?.status === 'failed', 10_000);
       expect(accounts.list().list).toHaveLength(1);
     } finally {
       unbind();
       await runtime.dispose();
+      await facade.dispose();
       accounts.dispose();
+      vi.unstubAllEnvs();
       claudeAccounts.dispose();
       codexAccounts.dispose();
       await mock.close();
