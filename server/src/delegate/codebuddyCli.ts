@@ -5,8 +5,6 @@ import type { CodeBuddyCliStatus } from '@cosyee/shared';
 import { withGatewayDomainEnv } from '../proxy/env.js';
 import { fetchJsonLimited, pickString } from '../components/common.js';
 import {
-  type CliCommandOpts,
-  type CliCommandResult,
   type CliCommandRunner,
   type CliFileStat,
   defaultFindNpm,
@@ -24,18 +22,16 @@ import {
 import { CODEBUDDY_PKG, type CodeBuddyInfo, codebuddyNpmPrefix, codebuddySpawnSpec, parseCodeBuddyVersion, resolveCodeBuddyInfo } from './codebuddy.js';
 
 /** npm 官方 latest tag（稳定版） */
-export const CODEBUDDY_NPM_LATEST_URL = 'https://registry.npmjs.org/@tencent-ai/codebuddy-code/latest';
+const CODEBUDDY_NPM_LATEST_URL = 'https://registry.npmjs.org/@tencent-ai/codebuddy-code/latest';
 
 const VERSION_TIMEOUT_MS = 8_000;
 const CHECK_TIMEOUT_MS = 15_000;
 const MANIFEST_MAX_BYTES = 256 * 1024;
 
-export type CodeBuddyCommandOpts = CliCommandOpts;
-export type CodeBuddyCommandResult = CliCommandResult;
-export type CodeBuddyCommandRunner = CliCommandRunner;
-export type CodeBuddyCliPool = CliPool;
+type CodeBuddyCommandRunner = CliCommandRunner;
+type CodeBuddyCliPool = CliPool;
 
-export interface CodeBuddyCliOptions {
+interface CodeBuddyCliOptions {
   /** 常驻 codebuddy --acp 进程池；不传则视为无常驻进程 */
   pool?: CodeBuddyCliPool;
   /** 定位 codebuddy；默认 resolveCodeBuddyInfo */

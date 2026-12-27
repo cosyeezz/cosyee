@@ -3,9 +3,9 @@
 import { type Json, LineSplitter } from '../transcript.js';
 import { RpcError } from '../engine/adapters/codex/protocol.js';
 
-export type RequestId = number | string;
+type RequestId = number | string;
 
-export interface JsonRpcOptions {
+interface JsonRpcOptions {
   /** 写一行（已含换行）到对端 stdin；返回 false 表示写失败（连接不再可用） */
   write: (line: string) => boolean | void;
   /** 请求默认超时（毫秒）；0 / 不传 = 不超时 */
