@@ -22,12 +22,13 @@ import { createPiAdapter } from './adapters/pi.js';
 import { AccountDatabase } from './database.js';
 import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
-import { hasStagingMarker } from './loginStaging.js';
+import * as staging from './loginStaging.js';
 import { PiAccounts } from './pi.js';
 import { readCustomModels, readPiCustomRange } from './pi-status.js';
 import { createRouteResolver } from './route.js';
 import type { AdapterLoginContext, AdapterLoginOutcome } from './types.js';
 
+const { hasStagingMarker } = staging;
 const family = 'pi';
 const route = { place: 'host' } as const;
 const options = { method: 'apiKey', provider: 'anthropic', apiKey: 'synthetic', label: 'A' };
@@ -284,6 +285,7 @@ function guestSetup(timeout = 5000, missing = false) {
   let leases = 0, pages = 0, live = 0, boxes = 0;
   let dir = '', shutdown = () => {}, page: () => string | null = () => null;
   const requests: string[] = [];
+  const pendingSignals: (AbortSignal | null | undefined)[] = [];
   let deny = false, stall = false, stopped = false;
   const vmUse = { acquire: async () => { leases++; return { release() { leases--; } }; } };
   const jobs: ReturnType<typeof child>[] = [];
@@ -326,6 +328,7 @@ function guestSetup(timeout = 5000, missing = false) {
         if (deny) return new Response(null, { status: 401 });
         if (stall) return new Promise<Response>((_, reject) => {
           const stop = () => { stopped = true; reject(new Error('断开')); };
+          pendingSignals.push(init?.signal);
           link.onState(stop);
           init?.signal?.addEventListener('abort', stop, { once: true });
         });
@@ -341,6 +344,7 @@ function guestSetup(timeout = 5000, missing = false) {
         expect(JSON.stringify(opts?.env) === JSON.stringify({ PI_CODING_AGENT_DIR: '/home/engine/.pi/agent', PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0' })).toBe(true);
         const job = child(dir); jobs.push(job);
         link.onState(() => job.close(-1));
+        opts?.signal?.addEventListener('abort', () => job.close(1), { once: true });
         return { child: job.proc as unknown as ChildProcess, pid: 0, exited: job.exited, stop: async () => { job.close(1); await job.exited; } };
       } }),
   }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
@@ -388,8 +392,57 @@ function guestSetup(timeout = 5000, missing = false) {
     };
     return { ...job, flow, wait, shutdown };
   };
-  return { ...h, start, begin, requests, host, modelCalls, stop: () => { running = false; }, stall: () => { stall = true; }, stopped: () => stopped, deny: () => { deny = true; }, db: s.db, manager };
+  return { ...h, start, begin, sandbox, pendingSignals, requests, host, modelCalls, stop: () => { running = false; }, stall: () => { stall = true; }, stopped: () => stopped, deny: () => { deny = true; }, db: s.db, manager };
 }
+
+it('登录结束撤销沙箱在途请求，不依赖调用方取消；结束后不再发送', async () => {
+  const r = guestSetup();
+  const first = await r.start('apiKey'); first.complete();
+  const id = await first.wait('done');
+  const job = await r.start('apiKey', id);
+  r.stall();
+  const caller = new AbortController();
+  const send = (signal?: AbortSignal) => r.sandbox.fetch(family, id, 'https://example.invalid/models', {
+    signal, redirect: 'error', headers: { authorization: 'synthetic' },
+  });
+  const pending = Promise.allSettled([send(caller.signal), send()]);
+  await vi.waitFor(() => expect(r.pendingSignals).toHaveLength(2));
+  expect(r.pendingSignals.map(s => s?.aborted)).toEqual([false, false]);
+  job.complete();
+  await job.wait('done');
+  expect(caller.signal.aborted).toBe(false);
+  // 断开 Link 也能使请求失败，因此单独核对传给客体的信号。
+  expect(r.pendingSignals.map(s => s?.aborted)).toEqual([true, true]);
+  expect((await pending).map(p => p.status)).toEqual(['rejected', 'rejected']);
+  await expect(send(caller.signal)).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+  expect(r.requests).toHaveLength(2);
+});
+
+it('客体重登写库失败，凭据回滚后仅门面按流程标记清理暂存目录', async () => {
+  const r = guestSetup();
+  const first = await r.start('apiKey'); first.complete();
+  const id = await first.wait('done');
+  const file = path.join(first.dir, 'auth.json');
+  const old = fs.readFileSync(file);
+  const job = await r.start('apiKey', id);
+  const calls: [string | undefined, boolean, boolean][] = [];
+  const discard = staging.discardStagingDir;
+  vi.spyOn(staging, 'discardStagingDir').mockImplementation(opts => {
+    if (opts.dir === job.dir) calls.push([opts.requireFlowId, hasStagingMarker(opts.dir), old.equals(fs.readFileSync(file))]);
+    return discard(opts);
+  });
+  let swapped = false;
+  vi.spyOn(r.db, 'write').mockImplementationOnce(() => {
+    swapped = !old.equals(fs.readFileSync(file)) && hasStagingMarker(job.dir);
+    throw new Error('写入失败');
+  });
+  job.complete();
+  await job.wait('failed');
+  expect(swapped).toBe(true);
+  expect(calls).toEqual([[job.flow, true, true]]);
+  expect(fs.existsSync(job.dir)).toBe(false);
+  expect(old.equals(fs.readFileSync(file))).toBe(true);
+});
 
 describe.each(['oauth', 'apiKey', 'custom'])('Pi 虚拟机 %s', method => {
   it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '应用退出'])('%s 等客体退出，失败不改旧登录', async reason => {

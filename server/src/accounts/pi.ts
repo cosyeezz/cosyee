@@ -141,7 +141,7 @@ interface AdapterAttempt {
 interface LoginJob {
   adapter: AdapterAttempt;
   closed?: Promise<void>;
-  vm?: { abort: AbortController; process?: DriverProcess; page?: ReturnType<VmLogin['page']> };
+  vm?: { abort: AbortController; page?: ReturnType<VmLogin['page']> };
   state: { url: string | null; userCode: string | null; prompt: AccountLoginPrompt | null; progress: string | null };
   method: PiLoginMethod;
   provider: string;
@@ -1052,7 +1052,7 @@ export class PiAccounts implements PiAccountSource {
     const ctx = job.adapter.ctx;
     const signal = AbortSignal.any([ctx.signal, state.abort.signal]);
     const argv = piGuestLoginArgs(job.provider, job.method === 'oauth' ? PI_OAUTH_MODULES[job.provider] : undefined);
-    const proc = state.process = await vm.start(ctx.accountId, signal, argv);
+    const proc = await vm.start(ctx.accountId, signal, argv);
     job.proc = proc.child;
     const closed = new Promise<void>(resolve => proc.child.once('close', () => resolve()));
     try {
@@ -1184,8 +1184,8 @@ export class PiAccounts implements PiAccountSource {
 
   private terminateJobProc(job: LoginJob): void {
     if (job.vm) {
+      // sandboxSpawn 将取消转为 vm.stop；runVmHelper 仍等 proc.exited。
       job.vm.abort.abort();
-      void job.vm.process?.stop().catch(() => {});
       return;
     }
     const proc = job.proc;
