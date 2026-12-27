@@ -22,6 +22,8 @@ import { isR3EntryFile, isR3ForbiddenTarget } from './architecture/rules.ts';
 import {
   scanArchitecture,
   scanR2InSourceFile,
+  scanR4InFile,
+  type R4Hit,
   scanR5InSourceFile,
   scanR5ShadowInterfacesInSourceFile,
   type ArchitectureScanResult,
@@ -164,6 +166,15 @@ describe('架构边界与依赖方向检查', () => {
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
   });
 
+  it('R4L: 直接用引擎名数组或 Set 判断的次数独立缩减', () => {
+    const diff = compareRuleR4(scan, exceptions, 'R4L');
+    expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
+    const hit = { file: 'web/src/extra.ts', line: 1, engine: 'agy', snippet: "['agy'].includes(id)" };
+    expect(shrinkExceptions({ ...scan, r4l: [...scan.r4l, hit] }, exceptions).ok).toBe(false);
+    const shrunk = shrinkExceptions({ ...scan, r4l: [] }, exceptions);
+    expect(shrunk).toMatchObject({ ok: true, next: { R4: exceptions.R4, R4L: [] } });
+  });
+
   it('R5: 同一事实的写入口只许收口、不许新增', () => {
     const diff = compareRuleR5(scan, exceptions);
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
@@ -189,12 +200,13 @@ describe('架构边界与依赖方向检查', () => {
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
   });
 
-  it('exceptions.json 按规则与文件排序，且六条规则原因均非空', () => {
+  it('exceptions.json 按规则与文件排序，且各规则原因均非空', () => {
     expect(exceptions).toEqual(sortExceptions(exceptions));
     for (const e of exceptions.R1) expect(e.reason.trim().length, `R1 ${e.from} -> ${e.to}`).toBeGreaterThan(0);
     for (const e of exceptions.R2) expect(e.reason.trim().length, `R2 ${e.file}`).toBeGreaterThan(0);
     for (const e of exceptions.R3) expect(e.reason.trim().length, `R3 ${e.from} -> ${e.to}`).toBeGreaterThan(0);
     for (const e of exceptions.R4) expect(e.reason.trim().length, `R4 ${e.file}`).toBeGreaterThan(0);
+    for (const e of exceptions.R4L) expect(e.reason.trim().length, `R4L ${e.file}`).toBeGreaterThan(0);
     for (const e of exceptions.R5) expect(e.reason.trim().length, `R5 ${e.fact} ${e.file}`).toBeGreaterThan(0);
     for (const e of exceptions.R6) expect(e.reason.trim().length, `R6 ${e.file}`).toBeGreaterThan(0);
   });
@@ -294,6 +306,68 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     expect(isR3EntryFile('server/src/http.ts')).toBe(true);
     expect(isR3EntryFile('server/src/fooRoutes.ts')).toBe(true);
     expect(isR3EntryFile('server/src/accounts/route.ts')).toBe(false);
+  });
+
+  function scanEngines(file: string, code: string) {
+    const hits: R4Hit[] = [], lists: R4Hit[] = [];
+    scanR4InFile(ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true), file, hits, lists);
+    return { r4: hits.map(h => h.engine), r4l: lists.map(h => h.engine) };
+  }
+
+  it('R4: 登记只认精确路径与该文件的引擎名，复制、改大小写和同目录新文件均不继承', () => {
+    const driver = 'server/src/engine/adapters/acp/driver.ts';
+    const code = "type === 'dsh'; 'pi' !== type; switch(type) { case 'claude': break }";
+    expect(scanEngines(driver, code).r4).toEqual(['pi', 'claude']);
+    for (const file of [driver.replace('driver', 'Driver'), driver.replace('driver', 'copy'), 'web/src/dev/new.ts']) {
+      expect(scanEngines(file, code).r4).toEqual(['dsh', 'pi', 'claude']);
+    }
+    expect(scanEngines('web/src/dev/ledger.tsx', "id === 'agy'; id === ('pi' as const)").r4).toEqual(['pi']);
+    expect(scanEngines('server/src/engine/adapters/acp/session.ts', code).r4).toEqual(['dsh', 'claude']);
+  });
+
+  it('R4L: 比较改为直接 includes 或 Set.has 仍报，声明和混合列表不计', () => {
+    const code = `
+      ['pi'].includes(id);
+      (new Set(['agy', 'codex'] as const)).has(id);
+      const names = ['agy']; const ids = new Set(['pi']);
+      ['claude', 'api'].includes(group); names.includes(id); ids.has(id);
+    `;
+    expect(scanEngines('web/src/core/example.ts', code)).toEqual({ r4: [], r4l: ['pi', 'agy,codex'] });
+    expect(scanEngines('web/src/dev/ledger.tsx', code).r4l).toEqual(['pi']);
+  });
+
+  it('R4: 开发夹具只允许 App 入口、开发页内部和测试引用，违规不能靠缩表放行', () => {
+    const base = os.tmpdir();
+    const root = fs.mkdtempSync(path.join(base, 'cosyee-r4-dev-'));
+    try {
+      const write = (file: string, text: string) => {
+        const full = path.join(root, file);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, text);
+      };
+      write('server/tsconfig.json', '{"compilerOptions":{"noLib":true}}');
+      write('web/src/dev/page.tsx', "import './mock';");
+      write('web/src/dev/mock.ts', 'export const mock = 1;');
+      const glob = "import.meta.glob(['./**/*.tsx', '!./dev/other.tsx']);";
+      write('web/src/App.tsx', glob);
+      write('web/src/page.test.ts', "import './dev/mock';");
+      write('web/src/other.ts', [
+        "import './dev/mock';", "import('./dev/page.tsx');", "export * from './dev/mock.js';",
+        "require('./sub/../dev/mock');", glob, "import.meta.glob('/src/dev/*.ts');",
+        "import.meta.glob(['./**/*.tsx', '!./dev/**']);",
+      ].join('\n'));
+      write('shared/src/other.ts', "import '../../web/src/dev/mock';");
+      const result = scanArchitecture(root);
+      expect(result.r4DevImports.map(s => s.split(' 不得')[0]).sort()).toEqual([
+        '[R4] shared/src/other.ts:1', ...[1, 2, 3, 4, 5, 6].map(i => `[R4] web/src/other.ts:${i}`),
+      ]);
+      expect(shrinkExceptions(result, loadExceptions(exceptionsPath)).ok).toBe(false);
+    } finally {
+      const rel = path.relative(base, root);
+      if (rel.startsWith('cosyee-r4-dev-') && !path.isAbsolute(rel) && !rel.includes(path.sep)) {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
   });
 
   function scanWrites(code: string) {

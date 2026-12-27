@@ -6,7 +6,9 @@ import {
   isR3ForbiddenTarget,
   isTestOrFixtureFile,
   R1_ALLOWED_COMMON,
+  R4_DEV_ENTRY,
   R4_ENGINE_NAMES,
+  R4_OWNERS,
   R5_FACTS,
   R5_SESSION_ENGINES_OWNERS,
   R5_STATE_SESSION_FIELDS,
@@ -65,6 +67,8 @@ export interface ArchitectureScanResult {
   r2: R2Hit[];
   r3: R3Hit[];
   r4: R4Hit[];
+  r4l: R4Hit[];
+  r4DevImports: string[];
   r5: R5Hit[];
   r5ShadowInterfaces: R5ShadowInterfaceHit[];
   r6: string[];
@@ -186,13 +190,13 @@ function toRepoRel(repoRoot: string, absPath: string): string {
   return path.relative(repoRoot, absPath).replaceAll('\\', '/');
 }
 
-function walkTsFiles(dir: string, out: string[] = []): string[] {
-  if (!fs.existsSync(dir)) return out;
+function walkSourceFiles(dir: string, out: string[] = []): string[] {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name === 'node_modules' || ent.name === 'dist' || ent.name === '.tmp' || ent.name === 'tmp') continue;
+    if (['node_modules', 'dist', '.tmp', 'tmp', '.git', 'coverage'].includes(ent.name)) continue;
+    if (ent.name === 'target' && path.basename(dir) === 'src-tauri') continue;
     const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) walkTsFiles(full, out);
-    else if (/\.(ts|tsx)$/.test(ent.name) && !ent.name.endsWith('.d.ts')) out.push(path.resolve(full));
+    if (ent.isDirectory()) walkSourceFiles(full, out);
+    else if (ent.isFile() && /\.[cm]?[jt]sx?$/.test(ent.name)) out.push(path.resolve(full));
   }
   return out;
 }
@@ -251,7 +255,7 @@ function isTypeOnlyExport(st: ts.ExportDeclaration): boolean {
   return false;
 }
 
-function extractRefs(sf: ts.SourceFile): ParsedRef[] {
+function extractRefs(sf: ts.SourceFile, checkDev?: (spec: string | string[], line: number) => void): ParsedRef[] {
   const refs: ParsedRef[] = [];
   function visit(n: ts.Node) {
     if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
@@ -290,9 +294,27 @@ function extractRefs(sf: ts.SourceFile): ParsedRef[] {
     ) {
       refs.push({ spec: n.arguments[0].text, kind: 'url', line: lineOf(sf, n) });
     }
+    if (checkDev && ts.isCallExpression(n) && n.arguments[0]) {
+      const callee = n.expression;
+      const arg = unwrapExpr(n.arguments[0]);
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'glob' &&
+        ts.isMetaProperty(callee.expression) && callee.expression.keywordToken === ts.SyntaxKind.ImportKeyword) {
+        const items: readonly ts.Expression[] = ts.isArrayLiteralExpression(arg) ? arg.elements : [arg];
+        checkDev(items.filter(ts.isStringLiteralLike).map(item => item.text), lineOf(sf, n));
+      } else if ((ts.isIdentifier(callee) && callee.text === 'require') ||
+        (callee.kind === ts.SyntaxKind.ImportKeyword && !ts.isStringLiteralLike(n.arguments[0]))) {
+        if (ts.isStringLiteralLike(arg)) checkDev(arg.text, lineOf(sf, n));
+        if (ts.isTemplateExpression(arg)) {
+          checkDev([arg.head.text + arg.templateSpans.map(span => '*' + span.literal.text).join('')], lineOf(sf, n));
+        }
+      }
+    } else if (checkDev && ts.isExternalModuleReference(n) && ts.isStringLiteralLike(n.expression)) {
+      checkDev(n.expression.text, lineOf(sf, n));
+    }
     ts.forEachChild(n, visit);
   }
   visit(sf);
+  if (checkDev) for (const ref of refs) checkDev(ref.spec, ref.line);
   return refs;
 }
 
@@ -303,7 +325,6 @@ function parseSourceFile(file: string): ts.SourceFile {
     text,
     ts.ScriptTarget.Latest,
     true,
-    file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
   );
 }
 
@@ -340,26 +361,44 @@ function unwrapExpr(expr: ts.Expression): ts.Expression {
   return cur;
 }
 
-function scanR4InFile(sf: ts.SourceFile, repoRel: string, out: R4Hit[]) {
-  const adapterMatch = repoRel.match(/^server\/src\/engine\/adapters\/([^/]+)\//);
-  const selfAdapter = adapterMatch ? adapterMatch[1] : null;
+export function scanR4InFile(sf: ts.SourceFile, repoRel: string, out: R4Hit[], lists: R4Hit[]) {
+  const selfAdapter = repoRel.match(/^server\/src\/engine\/adapters\/([^/]+)\//)?.[1];
+  const allowed: readonly string[] = R4_OWNERS[repoRel] ?? (selfAdapter ? [selfAdapter] : []);
+
+  // R4L 只看直接参与判断的纯引擎名集合，每次调用计一次，不追踪变量。
+  function checkList(call: ts.CallExpression) {
+    const method = call.expression;
+    if (!ts.isPropertyAccessExpression(method) || !call.arguments.length) return;
+    let list = unwrapExpr(method.expression);
+    if (method.name.text === 'has') {
+      if (!ts.isNewExpression(list) || !ts.isIdentifier(list.expression) ||
+        list.expression.text !== 'Set' || !list.arguments?.[0]) return;
+      list = unwrapExpr(list.arguments[0]);
+    } else if (method.name.text !== 'includes') return;
+    if (!ts.isArrayLiteralExpression(list)) return;
+    const names: string[] = [];
+    for (const element of list.elements) {
+      const lit = unwrapExpr(element);
+      if (!ts.isStringLiteralLike(lit) || !ENGINE_NAME_SET.has(lit.text)) return;
+      if (!allowed.includes(lit.text)) names.push(lit.text);
+    }
+    if (names.length) lists.push({ file: repoRel, line: lineOf(sf, call), engine: names.join(','), snippet: call.getText(sf).slice(0, 80) });
+  }
 
   function visit(n: ts.Node) {
     if (ts.isBinaryExpression(n) && isEqualityOp(n.operatorToken.kind)) {
-      const lit = ts.isStringLiteral(n.right)
-        ? n.right.text
-        : ts.isStringLiteral(n.left)
-          ? n.left.text
-          : null;
-      if (lit && ENGINE_NAME_SET.has(lit) && lit !== selfAdapter) {
-        out.push({ file: repoRel, line: lineOf(sf, n), engine: lit, snippet: n.getText(sf).slice(0, 80) });
+      for (const side of [n.left, n.right]) {
+        const lit = unwrapExpr(side);
+        if (ts.isStringLiteralLike(lit) && ENGINE_NAME_SET.has(lit.text) && !allowed.includes(lit.text)) {
+          out.push({ file: repoRel, line: lineOf(sf, n), engine: lit.text, snippet: n.getText(sf).slice(0, 80) });
+        }
       }
-    } else if (ts.isCaseClause(n) && ts.isStringLiteral(n.expression)) {
-      const lit = n.expression.text;
-      if (ENGINE_NAME_SET.has(lit) && lit !== selfAdapter) {
-        out.push({ file: repoRel, line: lineOf(sf, n), engine: lit, snippet: `case '${lit}':` });
+    } else if (ts.isCaseClause(n)) {
+      const lit = unwrapExpr(n.expression);
+      if (ts.isStringLiteralLike(lit) && ENGINE_NAME_SET.has(lit.text) && !allowed.includes(lit.text)) {
+        out.push({ file: repoRel, line: lineOf(sf, n), engine: lit.text, snippet: `case '${lit.text}':` });
       }
-    }
+    } else if (ts.isCallExpression(n)) checkList(n);
     ts.forEachChild(n, visit);
   }
   visit(sf);
@@ -1189,16 +1228,24 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
   const tStart = Date.now();
   const resolveRelative = createResolver();
 
-  const serverProdFiles = walkTsFiles(path.join(repoRoot, 'server/src')).filter(
-    f => !isTestOrFixtureFile(toRepoRel(repoRoot, f)),
-  );
-  const webProdFiles = walkTsFiles(path.join(repoRoot, 'web/src')).filter(
-    f => !isTestOrFixtureFile(toRepoRel(repoRoot, f)),
-  );
-  const sharedProdFiles = walkTsFiles(path.join(repoRoot, 'shared/src')).filter(
-    f => !isTestOrFixtureFile(toRepoRel(repoRoot, f)),
-  );
+  const serverProdFiles: string[] = [], webProdFiles: string[] = [], sharedProdFiles: string[] = [];
+  const devBoundaryOnly: string[] = [];
+  for (const file of walkSourceFiles(repoRoot)) {
+    const rel = toRepoRel(repoRoot, file);
+    if (isTestOrFixtureFile(rel) || /\.test\.[cm]?[jt]sx?$/.test(rel)) continue;
+    // 其他源码也检查开发夹具引用，但不扩大原有六条规则的统计范围。
+    const source = /\.tsx?$/.test(rel) && !rel.endsWith('.d.ts');
+    if (source && rel.startsWith('server/src/')) serverProdFiles.push(file);
+    else if (source && rel.startsWith('web/src/')) webProdFiles.push(file);
+    else if (source && rel.startsWith('shared/src/')) sharedProdFiles.push(file);
+    else devBoundaryOnly.push(file);
+  }
 
+  const r4DevImports: string[] = [];
+  const devRoot = path.join(repoRoot, 'web/src/dev');
+  const devFiles = fs.existsSync(devRoot)
+    ? fs.readdirSync(devRoot, { recursive: true, encoding: 'utf8' }).map(f => toRepoRel(repoRoot, path.join(devRoot, f)))
+    : [];
   const sfCache = new Map<string, ts.SourceFile>();
   const refsCache = new Map<string, ParsedRef[]>();
   const getSourceAndRefs = (abs: string): { sf: ts.SourceFile; refs: ParsedRef[] } => {
@@ -1210,7 +1257,17 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
     }
     let refs = refsCache.get(key);
     if (!refs) {
-      refs = extractRefs(sf);
+      const from = toRepoRel(repoRoot, key);
+      const skipDev = from === R4_DEV_ENTRY || from.startsWith('web/src/dev/') || isTestOrFixtureFile(from);
+      const target = (spec: string) => path.posix.join(spec.startsWith('/') ? 'web' : path.posix.dirname(from), spec);
+      refs = extractRefs(sf, skipDev ? undefined : (spec, line) => {
+        if (Array.isArray(spec)) {
+          const include = spec.filter(s => !s.startsWith('!')).map(target);
+          const exclude = spec.filter(s => s.startsWith('!')).map(s => target(s.slice(1)));
+          if (!devFiles.some(file => include.some(p => path.matchesGlob(file, p)) && !exclude.some(p => path.matchesGlob(file, p)))) return;
+        } else if (!/^[./]/.test(spec) || !/^web\/src\/dev(\/|$)/i.test(target(spec.split(/[?#]/)[0]))) return;
+        r4DevImports.push(`[R4] ${from}:${line} 不得引入开发夹具 ${spec}`);
+      });
       refsCache.set(key, refs);
     }
     return { sf, refs };
@@ -1221,6 +1278,7 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
   const r2: R2Hit[] = [];
   const r3: R3Hit[] = [];
   const r4: R4Hit[] = [];
+  const r4l: R4Hit[] = [];
   const r5: R5Hit[] = [];
   const r5ShadowInterfaces: R5ShadowInterfaceHit[] = [];
 
@@ -1256,15 +1314,17 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
       }
     }
 
-    scanR4InFile(sf, repoRel, r4);
+    scanR4InFile(sf, repoRel, r4, r4l);
     scanR5ShadowInterfacesInSourceFile(sf, repoRel, r5ShadowInterfaces);
   }
 
   for (const abs of [...webProdFiles, ...sharedProdFiles]) {
     const repoRel = toRepoRel(repoRoot, abs);
     const { sf } = getSourceAndRefs(abs);
-    scanR4InFile(sf, repoRel, r4);
+    scanR4InFile(sf, repoRel, r4, r4l);
   }
+
+  for (const abs of devBoundaryOnly) getSourceAndRefs(abs);
 
   // R6: 从真实入口按值引用、类型引用和 new URL() 计算可达文件
   const seen = new Set<string>();
@@ -1356,6 +1416,8 @@ export function scanArchitecture(repoRoot: string, options?: ScanArchitectureOpt
     r2,
     r3,
     r4,
+    r4l,
+    r4DevImports,
     r5,
     r5ShadowInterfaces,
     r6,

@@ -29,6 +29,33 @@ export const R4_ENGINE_NAMES = [
   'kirocli',
 ] as const;
 
+/** 只登记各文件实际判断的名字，不把整个共用驱动目录视作单家适配器。 */
+export const R4_OWNERS: Readonly<Record<string, readonly (typeof R4_ENGINE_NAMES)[number][]>> = {
+  // CodeBuddy、DSH、Kiro CLI、Pi 共用账号适配，只有 Kiro 身份和 DSH 标签需要分支。
+  'server/src/engine/adapters/acp/adapter.ts': ['kirocli', 'dsh'],
+  // 三家共用 ACP 驱动，认证、工具和会话协议不同。
+  'server/src/engine/adapters/acp/driver.ts': ['codebuddy', 'dsh', 'kirocli'],
+  // 三家 ACP 驱动和 Pi 共用原生历史迁移，文件布局各异。
+  'server/src/engine/adapters/acp/migrate.ts': ['codebuddy', 'dsh', 'kirocli', 'pi'],
+  // 三家 ACP 驱动和 Pi 共用会话实现，Pi 用文件路径标识会话。
+  'server/src/engine/adapters/acp/session.ts': ['pi'],
+  // Codex、Agy 共用登录入口，校验各自的登录方式。
+  'server/src/engine/adapters/codex/common/host.ts': ['codex', 'agy'],
+  // Codex、Agy 共用资源桥，工具锁定、传输和加载协议不同。
+  'server/src/engine/adapters/codex/common/resources.ts': ['codex', 'agy'],
+  // 模拟六种账号族的登录、额度和积分响应。
+  'web/src/dev/accountSnapshotMock.ts': ['claude', 'codex', 'agy', 'pi', 'codebuddy', 'dsh'],
+  // 生成 Kiro 积分账本样本。
+  'web/src/dev/ledger-summary-mock.ts': ['kirocli'],
+  // 预览 Agy、Codex 账本场景。
+  'web/src/dev/ledger.tsx': ['agy', 'codex'],
+  // 开发壳模拟三家会话与交接场景。
+  'web/src/dev/shell.tsx': ['claude', 'agy', 'codex'],
+};
+
+// 现有开发页面加载入口，生产包仍可通过 ?dev= 打开。
+export const R4_DEV_ENTRY = 'web/src/App.tsx';
+
 export type R5FactId = 'session-binding' | 'session-state' | 'message-queue' | 'account-placement';
 
 export interface R5FactSpec {
