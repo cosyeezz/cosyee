@@ -72,6 +72,8 @@ interface DeliveryCheck {
   timer?: NodeJS.Timeout;
   waiting?: boolean;
   attempt?: string;
+  settling?: boolean;
+  stopped?: boolean;
   resume?: ResumeReason;
 }
 
@@ -140,7 +142,11 @@ export class Recovery {
   cancel(id: string) {
     const cancelled = this.cancelResume(id);
     const check = this.checks.get(id);
-    if (check) this.finishCheck(id, check, 'stop');
+    if (check) {
+      check.stopped = true;
+      // 正在写结清结果时仍由 runCheck 收尾，提前移除会没人放行队尾。
+      if (!check.settling && this.finishCheck(id, check)) void this.resumeReady(id, 'deliver-only', 'restart');
+    }
     return cancelled;
   }
 
@@ -340,7 +346,7 @@ export class Recovery {
     } catch (error) {
       if (check.current()) p.error(id, error instanceof Error ? error.message : '恢复会话失败');
     }
-    if (this.finishCheck(id, check, 'complete')) {
+    if (this.finishCheck(id, check)) {
       // 结清后授权才失效（新消息、停止、换绑）也要放行队尾；中途新出现的停止记录只挡续跑。
       const resume = check.resume && (settled || !p.stops?.get(id)) && p.dual.local.store.inflightTurnId(id);
       const phase = resume ? 'generating' : 'deliver-only';
@@ -354,7 +360,7 @@ export class Recovery {
   }
 
   // 排空解除由 releaseRecovery 唤醒；其余占用没有统一结束通知，定时只看占用。
-  private finishCheck(id: string, check: DeliveryCheck, result: 'complete' | 'stop'): boolean {
+  private finishCheck(id: string, check: DeliveryCheck): boolean {
     if (this.checks.get(id) !== check) {
       this.retire(id);
       return false;
@@ -362,7 +368,9 @@ export class Recovery {
     clearTimeout(check.timer);
     const p = this.p;
     const live = !this.closed && !p.purging(id) && !p.store?.state.deleted[id];
-    if (live && (result !== 'stop' || this.host.flow(id).quota) && this.occupied(id, check)) {
+    const blocked = p.dual.local.mailbox.hasBlockedDelivery(id);
+    // 停止后仍有未决就立即交给用户；已经结清的继续等占用结束再放行。
+    if (live && (!check.stopped || !blocked || this.host.flow(id).quota) && this.occupied(id, check)) {
       check.waiting = true;
       this.scheduleCheck(id, check, 1000);
       return false;
@@ -372,13 +380,13 @@ export class Recovery {
     if (!live) return false;
     // 先撤销旧授权。只按当前队首登记选择入口，不用旧查询结果，也不查新账号历史。
     const undelivered = p.stops?.get(id)?.undelivered;
-    if (p.dual.local.mailbox.hasBlockedDelivery(id)) {
+    if (blocked) {
       if (!undelivered || undelivered !== p.dual.local.store.receipts.blocked(id)[0]?.item.messageId) p.undelivered(id);
       return false;
     }
     if (undelivered) p.stops?.clear(id);
     p.queue(id);
-    return result === 'complete';
+    return true;
   }
 
   private async settleDelivery(id: string, check: DeliveryCheck, choice?: 'resend' | 'discard'): Promise<boolean> {
@@ -389,6 +397,7 @@ export class Recovery {
       const blocked = store.receipts.blocked(id);
       const first = blocked[0];
       if (!first) break;
+      if (check.stopped) return false;
       const { messageId } = first.item;
       check.attempt = first.attempt;
       if (mailbox.isDelivering(first.attempt)) return false;
@@ -408,7 +417,8 @@ export class Recovery {
       p.cwdOf.set(id, cwd);
       const runner = p.acquire(id, cwd, p.sessionStore.configOf(id) ?? p.fallback(id));
       if (!this.canRecover(id, runner)) return false;
-      const settled = await runner.settleUnknown(messageId, action);
+      check.settling = true;
+      const settled = await runner.settleUnknown(messageId, action).finally(() => { check.settling = false; });
       if (!settled || !same(runner)) return false;
     }
     return true;

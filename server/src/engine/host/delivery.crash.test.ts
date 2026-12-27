@@ -282,6 +282,40 @@ it.each([
   expect(f.received()).toEqual(['断电', '后来6']);
 });
 
+it.each(['写入前', '写入后', '写入后又排空'] as const)('结清%s用户点停止：不留失效的选择入口，队尾按序放行', async when => {
+  const { h, finish } = await checking();
+  await userSend(h, 6);
+  const { mailbox } = h.dual.local;
+  const resolve = mailbox.resolve.bind(mailbox);
+  let release!: () => void;
+  const gate = new Promise<void>(done => { release = done; });
+  let reached = false;
+  const hold = () => { reached = true; return gate; };
+  vi.spyOn(mailbox, 'resolve').mockImplementationOnce(async (...args) => {
+    if (when === '写入前') await hold();
+    const result = await resolve(...args);
+    if (when !== '写入前') await hold();
+    return result;
+  });
+  finish('absent');
+  await until(() => reached);
+  if (when === '写入后又排空') h.manager.coordinator.setHoldForRestart(true);
+  const stop = () => h.manager.handle({ send() {} } as never, { t: 'interrupt', sessionId: SID });
+  stop();
+  release();
+  await until(() => !h.manager['retrying'].has(SID));
+  if (when === '写入后又排空') {
+    // 已结清但被占用时再停一次，仍须有人等占用结束。
+    stop();
+    expect(f.received()).toEqual([]);
+    h.manager.coordinator.cancelDrainSessions();
+  }
+  await until(() => f.received().length === 2, '队尾没有放行');
+  await settled(h);
+  expect(f.received()).toEqual(['断电', '后来6']);
+  expect(h.stop).toBeNull();
+});
+
 it('证据查询异常不丢失选择入口', async () => {
   const h = f.boot(await crashOnSend(1));
   vi.spyOn(h.dual.local, 'evidence').mockRejectedValueOnce(new Error('历史读取失败'));
