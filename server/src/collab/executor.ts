@@ -273,6 +273,17 @@ export class CollabExecutor {
     return this.acceptTurn(mail, taskId, mail.peer, { sessionId, cwd, config, text, msgId, peer: origin, isNew: true });
   }
 
+  private appendCwd(mail: MailInRow, task: CollabTaskRow, raw: unknown, replay: boolean): string | null {
+    // 来信指定的目录优先；仅默认协作工作空间交给启动阶段检查。
+    const requested = specifiedCwd(raw) ?? (task.cwd && task.cwd !== this.collabWorkspace() ? task.cwd : null);
+    if (!requested) return this.collabWorkspace();
+    if (this.checkCwd(requested)) return requested;
+    const text = `工作目录不可用：${requested}`;
+    if (replay) this.finishTurn(task.task_id, mail.turn, task.peer, task.session_id, 'error', text);
+    else this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, { status: 'error', text });
+    return null;
+  }
+
   private async handleTaskAppend(mail: MailInRow, payload: Record<string, unknown>): Promise<void | 'retry'> {
     const taskId = this.inIdOf(mail);
     const task = this.db.getTask(taskId);
@@ -280,7 +291,9 @@ export class CollabExecutor {
     const rawText = asStr(payload.text) || asStr(payload.prompt);
     if (!rawText.trim()) return;
     const turn = this.db.getTurn(taskId, mail.turn);
-    if (turn) return this.resumeQueued(mail, task, rawText, false, turn);
+    if (turn) return this.resumeQueued(mail, task, rawText, false, turn, payload.cwd);
+    const cwd = this.appendCwd(mail, task, payload.cwd, false);
+    if (cwd === null) return;
 
     const storedOrigin = parseStoredOrigin(task.origin, task.peer);
     const nextOrigin: PeerOrigin = isObj(payload.origin)
@@ -293,17 +306,6 @@ export class CollabExecutor {
 
     const sessionId = task.session_id;
     const msgId = randomUUID();
-    // 后续轮沿用任务建立时的目录（payload 不再给也算数）：显式目录被删时按本轮失败回执；
-    // 任务原本用的就是协作工作空间（默认）时不预检，目录缺了让启动阶段报真实错误
-    const requested = specifiedCwd(payload.cwd) ?? (task.cwd && task.cwd !== this.collabWorkspace() ? task.cwd : null);
-    if (requested && !this.checkCwd(requested)) {
-      this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, {
-        status: 'error',
-        text: `工作目录不可用：${requested}`,
-      });
-      return;
-    }
-    const cwd = requested ?? this.collabWorkspace();
     const config = this.defaultConfig();
     const text = rawText;
     const now = this.now();
@@ -326,12 +328,14 @@ export class CollabExecutor {
   }
 
   private async resumeQueued(mail: MailInRow, task: CollabTaskRow, text: string, isNew: boolean,
-    turn = this.db.getTurn(task.task_id, mail.turn)): Promise<void | 'retry'> {
+    turn = this.db.getTurn(task.task_id, mail.turn), appendDir?: unknown): Promise<void | 'retry'> {
     if (task.role !== 'in' || !task.session_id || turn?.state !== 'queued' || !turn.msg_id) return;
     // 以原消息号写排队回执；回执已入发件箱说明受理和工作空间登记都已完成。
     if (this.db.getMailOut(turn.msg_id)) return;
+    const cwd = isNew ? task.cwd || this.collabWorkspace() : this.appendCwd(mail, task, appendDir, true);
+    if (cwd === null) return;
     return this.acceptTurn(mail, task.task_id, task.peer, {
-      sessionId: task.session_id, msgId: turn.msg_id, cwd: task.cwd || this.collabWorkspace(),
+      sessionId: task.session_id, msgId: turn.msg_id, cwd,
       config: this.defaultConfig(), peer: parseStoredOrigin(task.origin, task.peer), text, isNew,
     });
   }

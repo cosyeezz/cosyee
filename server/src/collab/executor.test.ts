@@ -122,6 +122,31 @@ describe('CollabExecutor', () => {
     h.executor.stop(); h.mailbox.stop(); h.db.close();
   });
 
+  it.each(['可用', '已删除'])('追加轮写库后受理前断电：重放时来信另指定的目录%s', async state => {
+    const h = makeHarness();
+    const taskDir = process.cwd();
+    const cwd = state === '可用' ? path.dirname(taskDir) : path.join(taskDir, 'missing-append-dir');
+    h.db.insertTask({ task_id: 'task', role: 'in', peer: 'win-a', session_id: 'sid', origin: '{}', cwd: taskDir, state: 'queued', created_at: 1, updated_at: 1 });
+    h.db.upsertTurn({ task_id: 'task', turn: 2, msg_id: 'original', state: 'queued', updated_at: 1 });
+    try {
+      h.mailbox.receive({ ...first, turn: 2, type: 'task.append', payload: { text: '追加', cwd } });
+      await h.mailbox.drainDispatch();
+      if (state === '可用') {
+        expect(h.fakeMgr.started).toEqual([expect.objectContaining({ sessionId: 'sid', msgId: 'original', isNew: false, cwd })]);
+        expect(h.db.getMailOut('original')?.type).toBe('task.status');
+      } else {
+        expect(h.fakeMgr.started).toEqual([]);
+        expect(h.db.getTurn('task', 2)?.state).toBe('error');
+        expect(h.db.getMailOut('original')).toBeNull();
+        await waitUntil(() => h.sentToA.length > 0);
+        expect(h.sentToA).toMatchObject([{ type: 'task.result', taskId: 'task', turn: 2, payload: { status: 'error', text: `工作目录不可用：${cwd}` } }]);
+      }
+      expect(h.db.getTask('task')?.cwd).toBe(taskDir);
+    } finally {
+      h.executor.stop(); h.mailbox.stop(); h.db.close();
+    }
+  });
+
   it.each(['running', 'done'] as const)('已 %s 的重复来信不再受理或回执', async state => {
     const h = makeHarness();
     h.db.insertTask({ task_id: 'task', role: 'in', peer: 'win-a', session_id: 'sid', origin: '{}', state, created_at: 1, updated_at: 1 });
