@@ -200,6 +200,28 @@ it('等工具做完时断电：恢复成普通会话，旧消息照常发，可�
   await finished(next, sessionId!);
 });
 
+it.each(['旧发送意图', '已预留'])('整理指令%s时断电，恢复时一并清掉，不重新整理', async kind => {
+  const h = await hello();
+  const copy = kind === '已预留' ? f.crashAt(h.store.receipts, 'reserve') : undefined;
+  await start(h);
+  const writer = h.manager['activeHandoffs'].get(SID)!.writerMessageId!;
+  if (!copy) h.store.intent(SID, 'send', 'pending', { engine: 'claude', accountId: 'a', isNew: false, cwd: h.cwd,
+    args: [HANDOFF_INSTRUCTION, h.sessionStore.configOf(SID), writer, 'next', null, 'system'] }, writer);
+  const home = copy ? await copy : f.crash();
+  await h.close();
+  f.clear();
+  const next = f.boot(home, { manualMailbox: true });
+  if (copy) expect(next.store.receipts.blocked(SID)[0]?.item.messageId).toBe(writer);
+  else expect(next.store.intents('send', SID)).toHaveLength(1);
+  await next.mainMailbox.start();
+  await next.dual.local.mailbox.whenIdle(SID);
+  await lost(next);
+  expect(next.store.intents('send', SID)).toEqual([]);
+  expect(next.store.pending(SID).map(item => item.messageId)).not.toContain(writer);
+  expect(next.store.receipts.blocked(SID)).toEqual([]);
+  expect(log()).not.toContain('整理');
+});
+
 it.each([
   ['整理指令刚记下、还没发出', async (h: Host) => { const at = f.crashAt(h.manager as never, 'saveHandoff' as never, { nth: 2 }); void start(h); return at; }],
   ['整理到一半', async (h: Host) => { await start(h); await wrapping(h); return f.crash(); }],

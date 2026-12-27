@@ -23,6 +23,8 @@ export interface IncomingMessage {
   config?: SessionConfig;
   origin?: CosyeeUserEvent['origin'];
   source?: CosyeeUserEvent['source'];
+  /** 本机受理的外部业务输入，重启后仍可在普通停止记录下投递。 */
+  external?: boolean;
   /** 无人值守消息：计划模式会话只在这一轮用自动权限 */
   auto?: true;
   /** 跨机消息的来源机器，本机不填 */

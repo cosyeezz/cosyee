@@ -346,6 +346,12 @@ export class Store {
   clearEmptyOpening(s: string) {
     this.sql('DELETE FROM openings WHERE s=? AND NOT EXISTS(SELECT 1 FROM inputs WHERE s=? AND item IS NOT NULL)').run(s, s);
   }
+  /** 停止记录与后续外部输入可共存；启动只取是否存在，不加载整队正文。 */
+  hasExternalInput(s: string) {
+    return !!this.sql(`SELECT 1 FROM inputs WHERE s=? AND item IS NOT NULL
+      AND (json_extract(item,'$.meta.external')=1 OR json_extract(item,'$.source')='peer'
+        OR (json_extract(item,'$.source')='system' AND json_extract(item,'$.meta.auto')=1)) LIMIT 1`).get(s);
+  }
   pendingSessions() {
     return this.sql('SELECT s FROM inputs WHERE item IS NOT NULL UNION SELECT s FROM openings').all().map(row => String(row.s));
   }

@@ -237,6 +237,61 @@ async function idleHost() {
   return { ...state, manager, runner };
 }
 
+it.each(['会话间', '定时', '内部通知'])('有停止记录时%s受理后再断电，仍能投递', async kind => {
+  const { h, f, box } = await idleHost();
+  h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
+  await h.state.idle();
+  const copy = f.crashAt(box, 'accept');
+  if (kind === '会话间') await h.manager.deliverSessionMessage({ toId: SID, text: kind, msgId: second, mode: 'later' });
+  if (kind === '定时') {
+    const sent = await h.manager.deliverScheduledTurn({ sessionId: SID, text: kind, runId: second, signal: new AbortController().signal });
+    if (sent.state === 'sent') sent.release();
+  }
+  if (kind === '内部通知') await h.manager.sendNotice(SID, kind);
+  const home = await copy;
+  await h.close();
+  f.clear();
+  const next = f.boot(home, { manualMailbox: true });
+  expect(next.stop?.state).toBe('stopped');
+  await next.mainMailbox.start();
+  await next.dual.local.mailbox.whenIdle(SID);
+  expect(next.dual.hasOwner(SID)).toBe(true);
+  await until(() => f.received().includes(kind));
+});
+
+it.each(['正常', '同值重写停止记录', '账号', '目录', '实例', '关停代次'])('重试只用系统头，预留前复核：%s', async change => {
+  const { manager, h, f, box, runner } = await idleHost();
+  const rewrite = change !== '正常';
+  const reserve = vi.spyOn(h.store.receipts, 'reserve');
+  const accept = vi.spyOn(box, 'accept');
+  const head = box.deliverSystemHead.bind(box);
+  if (rewrite) vi.spyOn(box, 'deliverSystemHead').mockImplementation((id, item, options) => head(id, item, {
+    ...options, prepare: async () => {
+      const prepared = await options.prepare();
+      expect(h.stop?.state).toBe('retrying');
+      if (change === '同值重写停止记录') h.stops.set(SID, h.stop!);
+      if (change === '账号') h.bindAccount(SID, 'b');
+      if (change === '目录') manager['cwdOf'].set(SID, h.cwd + '-new');
+      if (change === '实例') manager['runners'].delete(SID);
+      if (change === '关停代次') manager['shutdownEpoch']++;
+      return prepared;
+    },
+  }));
+  h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
+  const result = await manager['executeRetry'](SID, h.stop!);
+  if (change === '实例') manager['runners'].set(SID, runner);
+  expect(result.ok).toBe(!rewrite);
+  expect(accept).not.toHaveBeenCalled();
+  expect(reserve).toHaveBeenCalledTimes(rewrite ? 0 : 1);
+  if (rewrite) {
+    expect(h.stop?.state).toBe(change === '同值重写停止记录' ? 'retrying' : 'stopped');
+    expect(f.received()).toEqual(['首条']);
+  } else {
+    expect(reserve.mock.calls[0]![4]?.origin).toEqual({ kind: 'system' });
+    await until(() => f.received().length === 2);
+  }
+});
+
 it('暂扣消息替换旧实例而没有接替者时仍清理退出状态', async () => {
   const { h, manager, runner, box } = await idleHost();
   manager.setHoldForRestart(true);
@@ -341,6 +396,24 @@ it('停止记录同时有待答卡片，外部通知不能提前放行', async (
   expect(h.stop?.state).toBe('stopped');
 });
 
+it('整理指令等待期间交接被取消，调用方不报告失败或覆盖接替者', async () => {
+  const { h, manager, runner } = await idleHost();
+  const fail = vi.spyOn(manager, 'failHandoff' as never);
+  const hold = runner.holdForHandoff.bind(runner);
+  const next = { info: { state: 'wrapping' as const }, jobs: manager['jobsFor'](SID), cwd: h.cwd };
+  vi.spyOn(runner, 'holdForHandoff').mockImplementation(async id => {
+    await hold(id);
+    if (!id) return;
+    manager['endHandoff'](SID, manager['activeHandoffs'].get(SID)!, { state: 'cancelled' });
+    manager['activeHandoffs'].set(SID, next);
+  });
+  const result = await manager.startHandoff(SID, { organize: { account: 'a', model: 'sonnet' }, target: { account: 'b', model: 'sonnet' } });
+  expect(result).toMatchObject({ ok: false, code: 409, error: '交接已取消' });
+  expect(fail).not.toHaveBeenCalled();
+  expect(manager['activeHandoffs'].get(SID)).toBe(next);
+  manager['activeHandoffs'].delete(SID);
+});
+
 it('过期的交接整理指令不建实例', async () => {
   const { h, start } = setup();
   await start();
@@ -358,6 +431,23 @@ it('整理指令等待暂扣时交接已结束，不发给旧实例', async () =
   manager['endHandoff'](SID, active, { state: 'cancelled' });
   await expect(pending).rejects.toThrow(/交接/);
   expect(send).not.toHaveBeenCalled();
+});
+
+it('队首反复延后时再发送也结束前台等待，立即发送有结果', async () => {
+  const { h, box, accept, host, start } = setup();
+  await start();
+  vi.spyOn(host, 'create').mockImplementation(() => { throw new Error('准备失败'); });
+  await accept();
+  await box.whenIdle(SID);
+  const end = vi.spyOn(h.manager['foreground'], 'end');
+  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await box.whenIdle(SID);
+  expect(end).toHaveBeenCalledWith(SID);
+  const send = vi.fn();
+  await h.manager['queueSendNow']({ send }, SID, key);
+  expect(send).toHaveBeenCalledWith({ t: 'error', message: '准备失败' });
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', sessionId: SID }));
+  expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
 });
 
 it('虚拟机启动失败不遗留占用，不吞掉原件', async () => {

@@ -204,6 +204,11 @@ export class FakeMain implements V2MainEngine {
     this.calls.push('resumeInterrupted:' + turnId);
     if (allowed()) this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);
   }
+  async retryHead(text: string, config: SessionConfig, ready: () => boolean) {
+    if (this.exited || this.holdingForRestart || this.draining || this.status !== 'idle' || !ready()) return false;
+    this.send(text, config, randomUUID(), 'next', undefined, 'system');
+    return true;
+  }
   async settleUnknown() { return true; }
   /** 推进压缩进度 */
   compress(phase: CompressionProgress['phase'], error?: string) {

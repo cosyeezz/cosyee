@@ -816,6 +816,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
     if (m.origin !== undefined) meta.origin = m.origin;
     if (m.auto === true) meta.auto = true;
+    if (m.external === true) meta.external = true;
     if (m.machine !== undefined) meta.machine = m.machine;
 
     const baseItem: EngineQueueItem = {
