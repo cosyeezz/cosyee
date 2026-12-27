@@ -169,10 +169,6 @@ describe('SessionSpec mapping (7 engines × 4 modes)', () => {
     expect(makeSpec('claude', 'chat').policy.lockCoreTools).toBe(true);
     expect(makeSpec('claude', 'delegate').policy.hostReadOnlyGuard).toBe(false);
     expect(makeSpec('codex', 'delegate').policy.hostReadOnlyGuard).toBe(true);
-    expect(makeSpec('codebuddy', 'chat').policy.sandboxResources).toBe(false);
-    expect(makeSpec('dsh', 'chat').policy.sandboxResources).toBe(true);
-    expect(makeSpec('codex', 'chat').policy.sandboxResources).toBe(true);
-    expect(makeSpec('codebuddy', 'delegate').policy.sandboxResources).toBe(true);
     for (const engine of ENGINES) {
       expect(makeSpec(engine, 'chat').policy.hostReminders).toBe(true);
       expect(makeSpec(engine, 'delegate').policy.hostReminders).toBe(false);
