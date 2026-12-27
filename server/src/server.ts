@@ -1591,7 +1591,7 @@ async function assembleServer(
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
     vmRunning: async () => vmIO.vmRunning(),
-    quota: async ref => (await dual.local.registry.get(ref.type)).quota(ref),
+    quota: async (ref, signal) => (await dual.local.registry.get(ref.type)).quota(ref, { signal }),
     models: async (ref, fresh) => (await dual.local.registry.get(ref.type)).models({
       account: ref, ...(fresh ? { fresh: true } : {}),
     }),
@@ -1863,7 +1863,7 @@ async function assembleServer(
       }),
     }),
     readTestQuota: id => testingAccount({ type: 'agy', accountId: id }, async () =>
-      quotaInfoToAgy(await (await dual.local.registry.get('agy')).quota({ machine: 'local', type: 'agy', accountId: id }, { fresh: true }))),
+      quotaInfoToAgy(await (await dual.local.registry.get('agy')).quota({ machine: 'local', type: 'agy', accountId: id }))),
     running: (id) => running({ family: 'agy', id }),
     ...externalOccupancy('agy'),
     livePids: (id) => id ? (dual.opened?.pids('agy', id) ?? []) : [],

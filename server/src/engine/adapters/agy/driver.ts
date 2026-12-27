@@ -883,16 +883,20 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
   let modelTicket = 0;
   const latestModelTicket = new Map<string, number>();
 
-  async function probe<T>(a: DriverAccount, fn: (rpc: Rpc, info: Json) => Promise<T>) {
+  async function probe<T>(a: DriverAccount, fn: (rpc: Rpc, info: Json) => Promise<T>, signal?: AbortSignal) {
     const rpc = await spawnAgy(ctx, opts.cli, a, undefined, undefined, undefined, opts.autoCompactThreshold);
     probes.set(rpc, a.accountId);
+    const abort = () => { void rpc.stop().catch(() => {}); };
+    signal?.addEventListener('abort', abort, { once: true });
     try {
+      signal?.throwIfAborted();
       const info = await initialize(rpc, ctx.workDir);
       try { return await fn(rpc, info); }
       finally {
         if (info.sessionId && !rpc.closed) await rpc.call('session/close', { sessionId: info.sessionId }, 2000).catch(() => {});
       }
     } finally {
+      signal?.removeEventListener('abort', abort);
       await rpc.stop();
       await cleanupAgyLog(rpc);
       probes.delete(rpc);
@@ -909,14 +913,16 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
     else { modelTicket++; latestModelTicket.clear(); models.clear(); }
   }
 
-  async function readQuota(a: DriverAccount) {
+  async function readQuota(a: DriverAccount, { signal }: { signal?: AbortSignal } = {}) {
+    signal?.throwIfAborted();
     for (const [s, id] of live) {
       if (a.accountId !== id || !s.rpc || s.rpc.closed) continue;
-      const result = await quota(ctx, a, s.rpc);
+      const result = await quota(ctx, a, s.rpc, signal);
       if (result) return result;
       break;
     }
-    return probe(a, rpc => quota(ctx, a, rpc));
+    signal?.throwIfAborted();
+    return probe(a, rpc => quota(ctx, a, rpc, signal), signal);
   }
 
   return {

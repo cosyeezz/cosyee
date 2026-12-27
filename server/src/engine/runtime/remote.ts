@@ -10,7 +10,7 @@ import { asFault } from './common.js';
 type Address = { id: string; generation: string };
 type Snapshot = { address: Address; state: EngineSessionState; cursor: EventCursor };
 
-const engineMethods = ['describe', 'accounts', 'quota', 'models', 'tools', 'skills', 'mcp', 'policy', 'setPolicy', 'open'];
+const engineMethods = ['describe', 'accounts', 'models', 'tools', 'skills', 'mcp', 'policy', 'setPolicy', 'open'];
 const sessionMethods = ['info', 'warm', 'send', 'unqueue', 'sendNow', 'interrupt', 'configure', 'reply',
   'history', 'toolDetail', 'context', 'invoke', 'close', 'remove'];
 const reads = ['info', 'history', 'toolDetail', 'context'];
@@ -174,7 +174,7 @@ export class RemoteRegistry {
     return {
       machine: this.machine, type,
       describe: () => invoke('describe'), accounts: () => invoke('accounts'),
-      quota: (a, o) => invoke('quota', a, o), models: (o) => invoke('models', o),
+      models: (o) => invoke('models', o),
       tools: (o) => invoke('tools', o), skills: (o) => invoke('skills', o), mcp: (o) => invoke('mcp', o),
       policy: () => invoke('policy'), setPolicy: (p) => invoke('setPolicy', p),
       open: async (o) => this.handle(await invoke('open', o)),

@@ -69,7 +69,9 @@ export class QuotaService {
     const work = this.accounts.collectQuota(key, generation, refresh).then(ok => {
       const next = this.accounts.quotaSource(key);
       if (next?.epoch !== epoch) return this.read(key, next);
-      const { at } = fullSample(next.row);
+      const { at, sample: after } = fullSample(next.row);
+      // 采集器确认没有执行查询（如停机、出口未放行），不能凭旧值制造一次失败。
+      if (ok && at === full && after.checkedAt === sample.checkedAt) return this.read(key, next);
       if (!ok || at === null || at <= (full ?? -1)) {
         this.failed.set(epoch, this.now());
         return { ...this.read(key, next), stale: true };

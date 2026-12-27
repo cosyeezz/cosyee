@@ -189,6 +189,17 @@ it('只收到过限额事件、从没完整查过时算过期，轮末照样查�
   expect(usage).toHaveBeenCalledOnce();
 });
 
+it('虚拟机未执行不推进检查时间，不阻止开机立即轮末采集', async () => {
+  const { service, usage, db } = fixture(true);
+  const before = db.get(key)!.observation!.quota;
+  usage.mockResolvedValueOnce(null);
+  await service.get(key, { turn: true });
+  expect(db.get(key)!.observation!.quota).toEqual(before);
+  expect(service.peek(key).querySucceeded).toBe(true);
+  await service.get(key, { turn: true });
+  expect(usage).toHaveBeenCalledTimes(2);
+});
+
 it('采集返回 false 时即使并发写入新样本也不能清掉退避', async () => {
   const { service, accounts, db } = fixture();
   const collect = vi.spyOn(accounts, 'collectQuota').mockImplementation(async () => {

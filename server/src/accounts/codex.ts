@@ -805,6 +805,7 @@ export class CodexAccounts implements CodexAccountSource {
   ): Promise<boolean> {
     if (this.disposed || (!this.deps.readAccount && !this.deps.readRateLimits)) return Promise.resolve(false);
     const vm = this.isVmAccount(acc.id);
+    const started = Date.now();
     if (vm ? this.deps.vmRunning?.() === false : this.deps.hostBlocked?.(acc.id)) return Promise.resolve(false);
     const row = target ?? this.available(acc.id);
     if (!row || signal?.aborted) return Promise.resolve(false);
@@ -824,9 +825,14 @@ export class CodexAccounts implements CodexAccountSource {
     if ((!info && !vm) || !this.available(acc.id, row.generation)) return Promise.resolve(false);
     const use = acquireAccountUse(this.deps.store.accountDb, { family: 'codex', id: acc.id }, 'collection');
     if (!use) return Promise.resolve(false);
+    // 从检查虚拟机状态起只给一次预算，账号、额度和客体内的 RPC 共用取消信号。
+    const deadline = vm && needQuota ? new AbortController() : undefined;
+    const timer = deadline && setTimeout(() => deadline.abort(), Math.max(0, 20_000 - (Date.now() - started)));
+    if (deadline) signal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
     const p = this.doProbe(info?.execPath ?? '', acc, needAccount, needQuota, row.generation, signal, target?.meta)
       .catch(() => false)
       .finally(() => {
+        clearTimeout(timer);
         use.release();
         if (this.probing.get(acc.id)?.promise === p) this.probing.delete(acc.id);
       });

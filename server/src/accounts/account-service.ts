@@ -370,7 +370,7 @@ export class AccountService implements AccountSnapshots {
       const { wallet, parseQuota } = accountSource(family);
       const observed = (o?.login.checkedAt ?? -1) > (before.observation?.login.checkedAt ?? -1);
       // 虚拟机停机时不读登录，与下面取不到额度一样不算失败，否则开机后还要等完退避才更新。
-      const offline = () => !manual && ownsVmDirectory(kindOfRecord(row), row.dir);
+      const offline = () => (!manual || immediate) && ownsVmDirectory(kindOfRecord(row), row.dir);
       if (o?.login.status !== 'loggedIn' || !parseQuota || (row.api && row.api.kind !== 'kiro')
           || (o.authMode === 'apiKey' && !wallet?.accepts(o))) return observed || offline();
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。

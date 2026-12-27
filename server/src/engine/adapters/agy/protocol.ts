@@ -283,7 +283,8 @@ export async function blocks(spec: DriverStart, messages: DriverMessage[]) {
   return prompt;
 }
 
-export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc): Promise<QuotaWindow[] | null> {
+export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc, signal?: AbortSignal): Promise<QuotaWindow[] | null> {
+  signal?.throwIfAborted();
   const dir = path.join(a.home, 'log');
   try {
     let name = '';
@@ -300,7 +301,7 @@ export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc): Pro
     const res = await ctx.fetch('http://127.0.0.1:' + port + '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' },
       body: JSON.stringify({ metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' } }),
-      signal: AbortSignal.timeout(4000), redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000), redirect: 'error',
     });
     if (!res.ok || rpc.closed) return null;
     const windows: QuotaWindow[] = [];

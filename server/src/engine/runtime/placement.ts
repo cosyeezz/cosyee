@@ -301,27 +301,36 @@ export class RuntimePlacement implements Placement {
 
   async withDriver<T>(
     ref: AccountRef,
-    options: { startVm?: boolean },
+    options: { startVm?: boolean; signal?: AbortSignal },
     fn: (site: { driver: EngineDriver; account: DriverAccount; paths?: PathMap }) => Promise<T>,
   ): Promise<T> {
+    const { signal } = options;
+    signal?.throwIfAborted();
     if (options.startVm === false) {
       const target = this.resolve(ref);
       if (target.mode === 'vm' && this.options.sandbox?.vmUse) {
         // 非活动占用必须覆盖整个读取过程（含内层网络与沙箱建立），避免读取重置空闲计时或途中被空闲停机。
         const lease = await this.options.sandbox.vmUse.acquire(
           { kind: 'background', id: `read:${accountKey(ref)}` },
-          { start: false },
+          { start: false, signal },
         );
         try {
+          signal?.throwIfAborted();
           const readOpts = { startVm: false as const };
-          const { driver, account, paths } = await this.site(ref, await this.prepare(ref, readOpts), true, readOpts);
+          const prepared = await this.prepare(ref, readOpts);
+          signal?.throwIfAborted();
+          const { driver, account, paths } = await this.site(ref, prepared, true, readOpts);
+          signal?.throwIfAborted();
           return await fn({ driver, account, paths });
         } finally {
           lease.release();
         }
       }
     }
-    const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
+    const prepared = await this.prepare(ref, options);
+    signal?.throwIfAborted();
+    const { driver, account, paths } = await this.site(ref, prepared, true, options);
+    signal?.throwIfAborted();
     return await fn({ driver, account, paths });
   }
 

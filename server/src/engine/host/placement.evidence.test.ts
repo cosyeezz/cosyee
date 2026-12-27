@@ -166,7 +166,11 @@ it('纯本机启动、拓扑推送、账号列表、额度、委派目录、退�
   await vi.waitFor(() => expect(push).toHaveBeenCalledWith(expect.objectContaining({ t: 'engine.topology',
     view: expect.objectContaining({ members: [expect.objectContaining({ label: host.accountId })] }) })));
   expect(await engine.accounts()).toEqual(rows);
-  expect(await engine.quota(host, { fresh: true })).toMatchObject({ account: host, windows: [{ usedPercent: 42 }] });
+  const controller = new AbortController();
+  expect(await engine.quota(host, { signal: controller.signal })).toMatchObject({ account: host, windows: [{ usedPercent: 42 }] });
+  expect(local.quota).toHaveBeenCalledWith(expect.anything(), { signal: controller.signal });
+  controller.abort();
+  await expect(engine.quota(host, { signal: controller.signal })).rejects.toThrow();
   expect(local.quota).toHaveBeenCalledOnce();
   const directory = createDelegateBackends(registry);
   try { expect((await directory.list()).map(b => b.id)).toContain('claude'); }
