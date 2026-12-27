@@ -1,5 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createServer, type AddressInfo } from 'node:net';
+import { memoryLink } from '../vm/testkit.js';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -10,6 +12,16 @@ import {
   EngineFault, fault, type AccountGate, type BrowserProfileLookup, type EngineAdapter, type EngineSessionLookup,
   type HostServices, type VmHost,
 } from '../engine/contract.js';
+import { createAccountFacade } from '../accounts/facade.js';
+import { createClaudeAdapter, createAgyAdapter, createKiroAdapter, type ClaudeAdapterDeps } from '../accounts/adapters/index.js';
+import type { AdapterLoginContext, AdapterLoginOutcome } from '../accounts/types.js';
+import { AccountSites } from '../engine/adapters/claude/accounts.js';
+import { loginSandbox } from '../accounts/loginSandbox.js';
+import { isolatedAccountsRoot } from '../accounts/isolated.js';
+import { AccountDatabase } from '../accounts/database.js';
+import { createRouteResolver } from '../accounts/route.js';
+import { withNetworkBindingRollback } from '../accounts/loginFlow.js';
+import { sanitize } from '../workspaces.js';
 import { RuntimeGate } from '../engine/runtime/gate.js';
 import { RuntimePlacement } from '../engine/runtime/placement.js';
 import type { SandboxOptions } from '../engine/runtime/sandbox.js';
@@ -190,7 +202,7 @@ describe('TopologyService', () => {
   });
 
   async function tempHome() {
-    const home = await mkdtemp(path.join(tmpdir(), 'ce-egress-topo-'));
+    const home = await mkdtemp(path.join(tmpdir(), 'cosyee-egress-topo-'));
     homes.push(home);
     return home;
   }
@@ -238,6 +250,342 @@ describe('TopologyService', () => {
     const view = await service.apply({ version, changes, token: impact.token });
     return { impact, view };
   }
+
+  const direct = { place: 'vm', via: 'direct' } as const;
+  const node = { place: 'vm', via: 'node', nodeId: 'n1' } as const;
+  const ref = refOf('claude', 'pending');
+  const member = { kind: 'account', type: ref.type, accountId: ref.accountId } as const;
+  const fileDb = (home: string) => new AccountDatabase({ file: path.join(home, 'accounts.sqlite'),
+    legacy: { raw: {}, sanitized: sanitize({}), groupsFile: path.join(home, 'groups.json') } });
+
+  it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '关停', '端口占用'])('临时登录回传：%s，撤销监听并可立即复用端口', async mode => {
+    const { service: s, home } = await setup();
+    const db = fileDb(home);
+    const probe = createServer();
+    const listen = (port: number) => new Promise<void>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(port, '127.0.0.1', () => { probe.off('error', reject); resolve(); });
+    });
+    const closeProbe = () => new Promise<void>(resolve => probe.close(() => resolve()));
+    await listen(0);
+    const port = (probe.address() as AddressInfo).port;
+    if (mode !== '端口占用') await closeProbe();
+    vi.stubEnv('COSYEE_HOME', home);
+    const links = memoryLink();
+    const off = vi.fn();
+    const watch = links.a.onState.bind(links.a);
+    links.a.onState = cb => { const remove = watch(cb); return () => { off(); remove(); }; };
+    const close = vi.fn(async () => { links.a.close(); });
+    let exit!: () => void;
+    const exited = new Promise<void>(resolve => { exit = resolve; });
+    const spawn = vi.fn(async () => ({ exited }));
+    const login = loginSandbox('local', { network: s.network, host: { open: async () => ({ link: links.a, close }) },
+      connect: async () => ({ spawn }) } as unknown as SandboxOptions,
+      new AccountSites({ machine: 'local', accounts: {} as never }), async () => ({ guestInstall: async () => ({}) }) as EngineAdapter);
+    let finish!: (result: AdapterLoginOutcome) => void;
+    let fail!: (error: Error) => void;
+    const done = new Promise<AdapterLoginOutcome>((resolve, reject) => { finish = resolve; fail = reject; });
+    let ctx!: AdapterLoginContext;
+    const adapter = createClaudeAdapter({ isDirProtected: () => false,
+      async beginLogin(input: AdapterLoginContext) {
+        ctx = input;
+        await login.start('claude', ctx.accountId, ctx.signal);
+        return { done, cancel() { fail(new Error('取消')); } };
+      } } as unknown as ClaudeAdapterDeps);
+    const execution = adapter.vmLogin('oauth')!;
+    adapter.vmLogin = () => ({ ...execution, port });
+    const release = vi.fn();
+    const facade = createAccountFacade({ db, adapters: { claude: adapter } as never, loginTargets: s.loginTargets, management: {} as never, updateLimit: vi.fn(),
+      vmLifecycle: { acquire: async () => ({ release }) } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
+      checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
+      onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: s.checkRoute, readNetworkBinding: s.readNetworkBinding,
+      setNetworkBinding: s.setNetworkBinding, clearNetworkBinding: s.clearNetworkBinding, loginTimeoutMs: mode === '超时' ? 500 : 5000 });
+    try {
+      const { flowId } = facade.startLogin({ kind: 'claude', label: 'Test', route: direct });
+      const status = () => facade.getLogin(flowId)?.status;
+      if (mode === '端口占用') {
+        await vi.waitFor(() => expect(status()).toBe('failed'));
+        expect(facade.getLogin(flowId)?.error).toContain('端口已被占用');
+        expect(spawn).not.toHaveBeenCalled();
+        await closeProbe();
+      } else {
+        await vi.waitFor(() => expect(status()).toBe('waiting'));
+        await expect(listen(port)).rejects.toMatchObject({ code: 'EADDRINUSE' });
+        if (mode === '虚拟机停止') {
+          links.b.close();
+          expect(off).toHaveBeenCalledOnce();
+          await listen(port);
+          await closeProbe();
+          fail(new Error('停止'));
+        } else if (mode === '成功') {
+          finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place }) {
+            db.write([{ op: 'add', family: 'claude', place, account: { id, dir, label, createdAt: 1 } }]);
+          } });
+        } else if (mode === '失败') fail(new Error('失败'));
+        else if (mode === '关停') await facade.dispose();
+        else if (mode === '取消') await facade.cancelLogin(flowId);
+        if (mode !== '关停') await vi.waitFor(() => expect(status()).toBe(mode === '成功' ? 'done' : 'failed'));
+      }
+      await listen(port);
+      exit();
+      await facade.dispose();
+      expect(close).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+      expect(off).toHaveBeenCalledTimes(mode === '端口占用' ? 0 : 1);
+    } finally {
+      exit(); links.a.close();
+      if (probe.listening) await closeProbe();
+      await facade.dispose(); vi.unstubAllEnvs(); db.close();
+    }
+  });
+
+  it.each(['成功', '失败', '取消', '超时', '重试', '关停', '启动取消', '本机'])('真实门面在%s后撤销登录能力', async mode => {
+    const { service: s, home, gatewayFake } = await setup();
+    const db = fileDb(home);
+    const release = vi.fn();
+    const acquire = vi.fn(async () => ({ release }));
+    let ctx!: AdapterLoginContext;
+    let finish!: (result: AdapterLoginOutcome) => void;
+    let fail!: (error: Error) => void;
+    const done = new Promise<AdapterLoginOutcome>((resolve, reject) => { finish = resolve; fail = reject; });
+    const adapter = createClaudeAdapter({ isDirProtected: () => false, rootDir: () => path.join(home, 'stage'),
+      async beginLogin(input: AdapterLoginContext) {
+        ctx = input;
+        if (mode === '启动取消') await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true }));
+        return { done, cancel() { fail(new Error('取消')); } };
+      } } as unknown as ClaudeAdapterDeps);
+    const facade = createAccountFacade({ db, adapters: { claude: adapter } as never, loginTargets: s.loginTargets, management: {} as never, updateLimit: vi.fn(),
+      vmLifecycle: { acquire } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
+      checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
+      onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: s.checkRoute, readNetworkBinding: s.readNetworkBinding,
+      setNetworkBinding: s.setNetworkBinding, clearNetworkBinding: s.clearNetworkBinding, loginTimeoutMs: mode === '超时' ? 250 : 5000 });
+    try {
+      const host = mode === '本机';
+      if (mode === '重试') gatewayFake.setFailure('verify');
+      const { flowId } = facade.startLogin({ kind: 'claude', label: 'Test', route: host ? { place: 'host' } : direct });
+      if (mode === '重试') {
+        await vi.waitFor(() => expect(facade.getLogin(flowId)?.status).toBe('node-down'));
+        expect(release).toHaveBeenCalledOnce();
+        gatewayFake.setFailure(null);
+        await facade.retryLogin(flowId);
+      }
+      await vi.waitFor(() => expect(ctx).toBeDefined(), { interval: 5 });
+      const key = refOf('claude', ctx.accountId);
+      const profile = `login-claude-${ctx.accountId}`;
+      const active = s.loginTargets.lookup(key)!;
+      expect(active.dir).toBe(ctx.dir);
+      expect(active.signal).toBe(ctx.signal);
+      if (!host) expect(s.browserEgress.namespaceOf(profile)).toBe(active.namespaceId);
+      if (mode === '关停') await facade.dispose();
+      else if (mode === '成功') {
+        finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place }) {
+          if (!s.bindings.namespaceOf(key) || s.loginTargets.lookup(key)) throw new Error('转正顺序错误');
+          db.write([{ op: 'add', family: 'claude', place, account: { id, dir, label, createdAt: 1 } }]);
+        } });
+        await vi.waitFor(() => expect(facade.getLogin(flowId)?.status).toBe('done'));
+      } else if (mode === '失败' || mode === '超时') {
+        if (mode === '失败') fail(new Error('失败'));
+        await vi.waitFor(() => expect(facade.getLogin(flowId)?.status).toBe('failed'));
+      } else await facade.cancelLogin(flowId);
+      expect(s.loginTargets.lookup(key)).toBeUndefined();
+      expect(s.browserEgress.namespaceOf(profile)).toBeNull();
+      expect(active.lifetime.aborted).toBe(true);
+      expect(release).toHaveBeenCalledTimes(host ? 0 : mode === '重试' ? 2 : 1);
+      if (host) { expect(acquire).not.toHaveBeenCalled(); expect(gatewayFake.starts).toHaveLength(0); }
+    } finally { await facade.dispose(); db.close(); }
+  });
+
+  it.each([
+    ['claude', createClaudeAdapter, '/cli/bin/claude', 'CLAUDE_CONFIG_DIR'],
+    ['agy', createAgyAdapter, 'agy', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'],
+    ['kirocli', createKiroAdapter, '/cli/bin/kiro-cli', 'KIRO_HOME'],
+  ] as const)('%s 暂存登录只挂目标目录，浏览器与进程共享隔离出口', async (type, create, command, variable) => {
+    const { service: s, home, gatewayFake } = await setup();
+    const db = fileDb(home);
+    vi.stubEnv('COSYEE_HOME', home);
+    try {
+      await applyChanges(s, 0, baselineV0);
+      const id = 'pending';
+      const target = refOf(type, id);
+      const dir = path.join(isolatedAccountsRoot(type), id);
+      await mkdir(dir, { recursive: true });
+      const signal = new AbortController().signal;
+      const close = vi.fn(async () => {});
+      const open = vi.fn(async () => ({ close }));
+      const spawn = vi.fn(async () => ({}));
+      const adapter = { guestInstall: async () => ({}) } as EngineAdapter;
+      const login = loginSandbox('local', { network: s.network, host: { open }, connect: async () => ({ spawn }) } as unknown as SandboxOptions,
+        new AccountSites({ machine: 'local', accounts: {} as never }), async () => adapter);
+      const start = () => login.start(type, id, signal);
+      await expect(start()).rejects.toThrow();
+      const execution = create({} as never).vmLogin(undefined)!;
+      const read = new AbortController();
+      execution.profile = async (_, __, place) => {
+        await place.spawn(target, 'read-profile', [], { signal: read.signal });
+        return null;
+      };
+      const input = { ...target, execution, dir, generation: 1, flowId: 'f', attempt: 1, route: node, signal };
+      const release = s.loginTargets.register(input);
+      const profile = `login-${type}-${id}`;
+      const ns = s.browserEgress.namespaceOf(profile)!;
+      await s.network.ensure(ns);
+      await start();
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ namespaceId: ns, key: `${type}:${id}:1:1`, startVm: false, updateCli: true,
+        site: expect.objectContaining({ mounts: [expect.objectContaining({ host: dir })] }) }));
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(spawn).toHaveBeenCalledWith(command, expect.any(Array), expect.objectContaining({
+        env: expect.objectContaining({ [variable]: expect.any(String) }),
+      }));
+      expect(s.bindings.namespaceOf(target)).toBeNull();
+      expect(() => createRouteResolver({ placeOf: () => db.placeOf({ family: 'claude', id }), bindings: s.bindings }).routeOf(target)).toThrow();
+      await expect(s.preview({ version: 1, changes: [{ op: 'assign', member: { ...member, type }, direct: true }] })).rejects.toThrow();
+      expect((await new TopologyStore(home).read()).bindings).toEqual([]);
+      await login.profile(type, id);
+      const reading = (spawn.mock.lastCall as unknown as [string, string[], { signal: AbortSignal }])[2].signal;
+      expect(reading.aborted).toBe(false);
+      release();
+      expect(reading.aborted).toBe(true);
+      expect(read.signal.aborted).toBe(false);
+      expect(close).toHaveBeenCalledOnce();
+      await expect(start()).rejects.toThrow();
+      expect(s.browserEgress.namespaceOf(profile)).toBeNull();
+      const abort = new AbortController();
+      s.loginTargets.register({ ...input, attempt: 2, signal: abort.signal });
+      release();
+      expect(s.loginTargets.lookup(target)?.attempt).toBe(2);
+      abort.abort();
+      expect(s.loginTargets.lookup(target)).toBeUndefined();
+      await vi.waitFor(() => expect(gatewayFake.removed).toHaveLength(1));
+    } finally { vi.unstubAllEnvs(); db.close(); }
+  });
+
+  it('仅提交许可可写暂存成员；崩溃重开后孤儿绑定不可运行，可核对解除', async () => {
+    const { service: s, home } = await setup();
+    const expected = await s.readNetworkBinding(ref);
+    expect(expected).toEqual({ status: 'none' });
+    await s.clearNetworkBinding(ref, { expected });
+    await expect(s.setNetworkBinding(ref, direct, { expected: await s.readNetworkBinding(ref) })).rejects.toThrow();
+    fileDb(home).close();
+    await s.loginTargets.committing(ref, async permit => s.setNetworkBinding(ref, direct, { expected: await s.readNetworkBinding(ref), permit }));
+    await s.close();
+    const db = fileDb(home);
+    try {
+      const reopened = await TopologyService.open({ machine: 'local', home, accounts: async () => [], sessions: makeSessions([]).api,
+        subscriptionFetch: async () => { throw new Error('不应联网'); },
+        browsers: makeBrowsers([], []).browsers, gate: makeGate().gate, vm: makeVm().vm, gateways: makeGatewayDriver().driver });
+      services.push(reopened);
+      const route = createRouteResolver({ placeOf: r => db.placeOf({ family: 'claude', id: r.accountId }), bindings: reopened.bindings });
+      expect(() => route.routeOf(ref)).toThrow();
+      const orphan = await reopened.readNetworkBinding(ref);
+      expect(orphan).toEqual({ status: 'bound', route: direct });
+      await reopened.clearNetworkBinding(ref, { expected: orphan });
+      expect(await reopened.readNetworkBinding(ref)).toEqual({ status: 'none' });
+    } finally { db.close(); }
+  });
+
+  it('同节点多组写库失败后还原原组，拒绝过时清除和覆盖', async () => {
+    const { service: s, home } = await setup({ accounts: [account('claude', 'pending'), account('claude', 'other')] });
+    await applyChanges(s, 0, [...baselineV0, { op: 'namespace.create', id: 'same', name: '原分组', nodeId: 'n1' },
+      { op: 'bind', member, namespaceId: 'same' }, { op: 'bind', member: { ...member, accountId: 'other' }, namespaceId: 'same' }]);
+    const stale = await s.readNetworkBinding(ref);
+    expect(stale).toEqual({ status: 'bound', route: node });
+    const db = fileDb(home);
+    try {
+      await expect(withNetworkBindingRollback(s, ref, direct, () => {}, () => {
+        expect(s.bindings.namespaceOf(ref)).not.toBe('same');
+        db.write([{ op: 'place', key: { family: 'claude', id: 'pending' }, place: 'vm' }]);
+        throw new Error('模拟写库失败');
+      })).rejects.toThrow();
+    } finally { db.close(); }
+    expect(s.bindings.namespaceOf(ref)).toBe('same');
+    expect(s.bindings.namespaceOf(refOf('claude', 'other'))).toBe('same');
+    await expect(s.clearNetworkBinding(ref, { expected: stale })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await writeFile(path.join(home, 'network-topology.json'), '{');
+    expect(await s.readNetworkBinding(ref)).toMatchObject({ status: 'unreadable' });
+  });
+
+  it('落盘失败不污染旧值，补偿冲突不覆盖并明确报警', async () => {
+    const { service: s } = await setup({ accounts: [account('claude', 'pending')] });
+    await applyChanges(s, 0, baselineV0);
+    const log = vi.fn();
+    const ops = { ...s, log };
+    const fail = vi.spyOn(TopologyStore.prototype, 'write').mockRejectedValueOnce(new Error('写入失败'));
+    try {
+      await expect(withNetworkBindingRollback(ops, ref, direct, () => {}, () => {})).rejects.toThrow('保存失败');
+      expect(await s.readNetworkBinding(ref)).toEqual({ status: 'none' });
+    } finally { fail.mockRestore(); }
+    await expect(withNetworkBindingRollback(ops, ref, direct, () => {}, async () => {
+      await s.setNetworkBinding(ref, node, { expected: await s.readNetworkBinding(ref) });
+      throw new Error('写库失败');
+    })).rejects.toThrow('未能恢复');
+    expect(log.mock.calls).toEqual([['[network-binding] rollback-failed']]);
+    expect(await s.readNetworkBinding(ref)).toEqual({ status: 'bound', route: node });
+  });
+
+  it('落盘准备期间才开始的会话不会被停掉，改绑报冲突且原出口不变', async () => {
+    const gate = new RuntimeGate();
+    const { service: s } = await setup({ accounts: [account('claude', 'pending')], gate });
+    await applyChanges(s, 0, [...baselineV0, { op: 'assign', member, nodeId: 'n1' }]);
+    const stop = vi.fn(async () => {});
+    const write = TopologyStore.prototype.write;
+    const late = vi.spyOn(TopologyStore.prototype, 'write').mockImplementationOnce(function (this: TopologyStore, next, around) {
+      return write.call(this, next, async commit => {
+        await gate.enter(ref, { label: '新会话', sessionId: 's1', stop });
+        await around!(commit);
+      });
+    });
+    try {
+      await expect(s.setNetworkBinding(ref, direct, { expected: await s.readNetworkBinding(ref) })).rejects.toMatchObject({ code: 'CONFLICT' });
+    } finally { late.mockRestore(); }
+    expect(stop).not.toHaveBeenCalled();
+    expect(gate.holders(ref)).toHaveLength(1);
+    expect(await s.readNetworkBinding(ref)).toEqual({ status: 'bound', route: node });
+  });
+
+  it.each(['create', 'start'] as const)('核验卡在 %s 时取消，返回后网关和临时出口各回收一次', async step => {
+    const { service: s, gatewayFake } = await setup();
+    await applyChanges(s, 0, baselineV0);
+    let resume!: () => void;
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    const real = gatewayFake.driver[step].bind(gatewayFake.driver) as (...a: unknown[]) => Promise<unknown>;
+    const entered = vi.fn();
+    vi.spyOn(gatewayFake.driver, step).mockImplementationOnce((async (...a: unknown[]) => {
+      entered();
+      await blocked;
+      return real(...a);
+    }) as never);
+    const abort = new AbortController();
+    const pending = s.checkRoute(node, abort.signal);
+    await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce(), { interval: 5 });
+    abort.abort();
+    resume();
+    expect(await pending).toMatchObject({ ok: false, reason: '已取消核验' });
+    expect(gatewayFake.removed).toHaveLength(1);
+    expect(gatewayFake.gateways).toHaveLength(step === 'start' ? 1 : 0);
+    for (const gw of gatewayFake.gateways) {
+      expect(gw.stop).toHaveBeenCalledOnce();
+      expect(gw.verify).not.toHaveBeenCalled();
+    }
+  });
+
+  it('出口核验不启动虚拟机、不自动直连，失败与取消均清理', async () => {
+    const { service: s, gatewayFake, vmFake } = await setup();
+    const abort = new AbortController();
+    const check = (r: Parameters<typeof s.checkRoute>[0]) => s.checkRoute(r, abort.signal);
+    expect(await check({ place: 'host' })).toEqual({ ok: true });
+    expect(await check(node)).toMatchObject({ ok: false, code: 'config-broken' });
+    expect(await check({ place: 'vm', via: 'unset' })).toMatchObject({ ok: false, code: 'unset' });
+    expect(gatewayFake.starts).toHaveLength(0);
+    await applyChanges(s, 0, baselineV0);
+    expect(await check(direct)).toEqual({ ok: true });
+    gatewayFake.setFailure('verify');
+    expect(await check(node)).toMatchObject({ ok: false, code: 'node-down' });
+    const pending = check(node);
+    abort.abort();
+    expect(await pending).toMatchObject({ ok: false, reason: '已取消核验' });
+    expect(gatewayFake.removed).toHaveLength(3);
+    expect(vmFake.ensure).not.toHaveBeenCalled();
+  });
 
   it('视图与公开数据不含节点密钥、订阅地址，旧代理只读导入', async () => {
     const env = await setup({
@@ -471,7 +819,7 @@ describe('TopologyService', () => {
       refOf('claude', 'a1'), refOf('kiro-cli', 'a2'), refOf('claude', 'b1'),
     ]));
     // 登录用的浏览器跟着 Claude 账号一起收到变化
-    expect(browserEvents.at(-1)!.sort()).toEqual(['login-claude-a1', 'login-claude-b1', 'p1']);
+    expect(browserEvents.at(-1)).toEqual(['p1']); // 正式绑定不再通知独立的登录身份
 
     const moveB1: TopologyChange[] = [
       { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'b1' }, namespaceId: 'ns2' },
@@ -488,7 +836,15 @@ describe('TopologyService', () => {
     expect(gateFake.calls.at(-1)).toEqual({ ref: refOf('claude', 'b1'), reason: '网络出口变更' });
     expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns2');
 
-    expect(service.browserEgress.namespaceOf('login-claude-b1')).toBe('ns2');
+    expect(service.browserEgress.namespaceOf('login-claude-b1')).toBeNull();
+    const release = service.loginTargets.register({ ...refOf('claude', 'b1'), execution: createClaudeAdapter({} as never).vmLogin('oauth'), flowId: 'f', attempt: 1, generation: 2,
+      dir: 'test', signal: new AbortController().signal, route: { place: 'vm', via: 'node', nodeId: 'n1' } });
+    const loginId = service.browserEgress.namespaceOf('login-claude-b1')!;
+    expect(service.network.view(loginId).nodeId).toBe('n1');
+    expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns2');
+    release();
+    expect(service.browserEgress.info('login-claude-b1').state).toBe('blocked');
+    expect(service.browserEgress.namespaceOf('login-claude-b1')).toBeNull();
     expect(service.browserEgress.namespaceOf('login-claude-none')).toBeNull();
     expect(browserEvents.at(-1)).toEqual(['login-claude-b1']);
     // 同编号的其他类型不会借用 Claude 的出口

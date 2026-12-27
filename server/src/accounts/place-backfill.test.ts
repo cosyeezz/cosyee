@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DIRECT_NAMESPACE_ID, type AccountRef } from '@cosyee/shared';
+import { ACCOUNT_KIND_ENGINE, ACCOUNT_KIND_FAMILY, MAIN_ENGINE_IDS, supportsVm, DIRECT_NAMESPACE_ID, type AccountRef } from '@cosyee/shared';
 import { EngineFault } from '../engine/contract.js';
 import { AccountDatabase } from './database.js';
-import { isolatedAccountsRoot } from './isolated.js';
+import { loginProfileId, loginProfileType } from '../egress/loginProfile.js';
+import { AccountSnapshotIndex } from './account-snapshot.js';
+import { resolveSupportedPlaces } from './types.js';
+import { isolatedAccountsRoot, ownsVmDirectory, vmAccountRoot } from './isolated.js';
 import { accountPlacesSource, backfillAccountPlaces, createNodeBindingChecker } from './place-backfill.js';
 import { createRouteResolver } from './route.js';
 
@@ -35,6 +38,71 @@ afterEach(() => {
   vi.unstubAllEnvs();
   for (const dir of temps.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const engines = [
+  ['claude', 'claude', true], ['agy', 'agy', true], ['kiro', 'kirocli', true],
+  ['codex', 'codex', true], ['pi', 'pi', false], ['dsh', 'dsh', false], ['codebuddy', 'codebuddy', false],
+] as const;
+
+it.each(engines)('%s：能力、目录、新增位置、登录身份与拓扑一致', (kind, type, enabled) => {
+  makeTempHome();
+  expect(engines.map(e => e[1]).sort()).toEqual([...MAIN_ENGINE_IDS].sort());
+  expect(ACCOUNT_KIND_ENGINE[kind]).toBe(type);
+  expect(supportsVm(type)).toBe(enabled);
+  const caps = resolveSupportedPlaces(kind);
+  expect(caps.places.includes('vm')).toBe(enabled);
+  const id = 'sample';
+  const dir = path.join(isolatedAccountsRoot(type), id);
+  expect(ownsVmDirectory(kind, dir)).toBe(enabled);
+  expect(ownsVmDirectory(kind, path.join(isolatedAccountsRoot(type === 'claude' ? 'agy' : 'claude'), id))).toBe(false);
+  expect(loginProfileType(type)).toBe(enabled);
+  if (enabled) {
+    expect(vmAccountRoot(kind)).toBe(path.dirname(dir));
+    expect(loginProfileId(type, id)).toBe(`login-${type}-${id}`);
+  } else {
+    expect(caps.vmUnavailableReason).toBeTruthy();
+    expect(() => vmAccountRoot(kind)).toThrow();
+    expect(() => loginProfileId(type, id)).toThrow();
+  }
+  const db = openDb();
+  const family = ACCOUNT_KIND_FAMILY[kind];
+  db.write([{ op: 'add', family, account: { id, dir, label: '', createdAt: 1,
+    ...(kind === 'pi' && { provider: 'openai', authType: 'apiKey' as const }) },
+    ...(kind === 'kiro' && { api: { kind: 'kiro' as const } }) }]);
+  expect(db.placeOf({ family, id })).toBe(enabled ? 'vm' : 'host');
+  const index = new AccountSnapshotIndex(db.snapshot(), { kiroRuntime: () => ({ proxy: 'stopped', credential: 'unknown', kirocliInstalled: true, vm: { loggedIn: true } }) });
+  const entry = index.topologyAccounts().find(a => a.ref.accountId === id)!;
+  expect(entry.ref.type).toBe(type);
+  expect(entry.unsupported).toBeUndefined();
+  expect(!!entry.directOnly).toBe(!enabled);
+  expect(JSON.stringify(entry)).not.toContain(dir);
+});
+
+it('拓扑账号按用户的位置排列，移除后恢复不会排到末尾', () => {
+  const db = openDb();
+  const home = makeTempHome();
+  const dirs = ['first1', 'second', 'third3'].map(id => path.join(home, id));
+  for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
+  db.write(dirs.map((dir, i) => ({ op: 'add' as const, family: 'codex' as const,
+    account: { id: path.basename(dir), dir, label: '', createdAt: i + 1 } })));
+  const index = new AccountSnapshotIndex(db.snapshot(), { kiroRuntime: () => ({ proxy: 'stopped', credential: 'unknown', kirocliInstalled: false }) });
+  const key = { family: 'codex' as const, id: 'first1' };
+  db.subscribe(event => { index.apply(event, db.readCommit(event)); });
+  db.write([{ op: 'remove', key, at: 5 }]);
+  expect(index.topologyAccounts().map(a => a.ref.accountId)).toEqual(['second', 'third3']);
+  db.write([{ op: 'restore', key }]);
+  expect(index.topologyAccounts().map(a => a.ref.accountId)).toEqual(['first1', 'second', 'third3']);
+});
+
+it('未登记的引擎不能解析成本机、虚拟机或隔离目录', () => {
+  for (const type of ['unknown', 'constructor']) {
+    expect(() => isolatedAccountsRoot(type)).toThrow();
+    expect(loginProfileType(type)).toBe(false);
+    for (const place of ['host', 'vm'] as const) {
+      expect(() => createRouteResolver({ placeOf: () => place }).routeOf({ machine: 'local', type, accountId: 'default' })).toThrow(/未登记/);
+    }
   }
 });
 
@@ -86,7 +154,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     setBinding('agy', 'agdirect', DIRECT_NAMESPACE_ID);
     setBinding('agy', 'agnode', 'ns-proxy');
 
-    // 4-7. 只能本机的四类（codex / pi / dsh / codebuddy）各 4 种来源，绝不填 vm
+    // 4-7. Codex 和三类本机引擎，各 4 种来源
     for (const fam of ['codex', 'pi', 'dsh', 'codebuddy'] as const) {
       const extra = fam === 'pi' ? { provider: 'openai', authType: 'apiKey' as const } : {};
       db.write([
@@ -116,16 +184,16 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     // 默认 Claude 账号始终为 host
     expect(db.placeOf({ family: 'claude', id: 'default' })).toBe('host');
 
-    // Claude / Kiro / Agy：隔离目录 → vm；直连 → host；节点 → null；无绑定按 oldPlacement
-    for (const [family, prefix] of [['claude', 'cl'], ['claude', 'kr'], ['agy', 'ag']] as const) {
+    // Claude / Kiro / Agy / Codex：隔离目录 → vm；直连 → host；节点 → null；无绑定按 oldPlacement
+    for (const [family, prefix] of [['claude', 'cl'], ['claude', 'kr'], ['agy', 'ag'], ['codex', 'codex']] as const) {
       expect(db.placeOf({ family, id: `${prefix}iso` })).toBe('vm');
       expect(db.placeOf({ family, id: `${prefix}direct` })).toBe('host');
       expect(db.placeOf({ family, id: `${prefix}node` })).toBeNull();
       expect(db.placeOf({ family, id: `${prefix}none` })).toBe(expectUnbound);
     }
 
-    // Codex / Pi / DSH / CodeBuddy：绝不填 vm；直连 → host；节点 → null；无绑定按 oldPlacement
-    for (const fam of ['codex', 'pi', 'dsh', 'codebuddy'] as const) {
+    // Pi / DSH / CodeBuddy：绝不填 vm；直连 → host；节点 → null；无绑定按 oldPlacement
+    for (const fam of ['pi', 'dsh', 'codebuddy'] as const) {
       expect(db.placeOf({ family: fam, id: `${fam}iso` })).toBe(expectUnbound);
       expect(db.placeOf({ family: fam, id: `${fam}direct` })).toBe('host');
       expect(db.placeOf({ family: fam, id: `${fam}node` })).toBeNull();

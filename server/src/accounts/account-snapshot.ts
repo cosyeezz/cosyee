@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { ACCOUNT_KIND_ENGINE, MAIN_ENGINES, supportsVm } from '@cosyee/shared';
 import {
   ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DELEGATE_ACCOUNT_GROUPS, MODEL_ALIASES, familyForGroup,
   type AccountDelta, type AccountDisplayGroup, type AccountFamily, type AccountFamilyStates,
@@ -6,6 +7,9 @@ import {
   type DelegateAccountGroup, type RemovedAccount, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
 import type { AccountApi, AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
+import { kindOfRecord } from './record-kind.js';
+import type { TopologyAccount } from '../egress/topology.js';
+import { ownsVmDirectory } from './isolated.js';
 import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
 import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, type KiroRuntime } from './subagent-accounts.js';
@@ -26,15 +30,18 @@ const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 function order(a: DisplayGroup | AccountRecord, b: DisplayGroup | AccountRecord) {
   return compare(a.family, b.family) || a.position - b.position || compare(a.id, b.id);
 }
-function groupOf(a: AccountRecord): DelegateAccountGroup {
-  return a.api ? a.api.kind === 'kiro' ? 'kiro' : 'api' : a.family;
+export function groupOf(a: AccountRecord): DelegateAccountGroup {
+  return kindOfRecord(a);
 }
 function tagOf(api: AccountApi) {
   return api.tag ?? (api.kind === 'kiro' ? 'kiro' : api.kind === 'codebuddy' ? 'wb' : '');
 }
+/** 本机和虚拟机分开登录、同一身份在两处各算一个账号的类型。 */
+const PER_PLACE: ReadonlySet<AccountFamily> = new Set(['codex']);
 function identity(a: AccountRecord) {
   const ref = a.api?.codebuddyAccountId ?? a.api?.kiroEmail?.toLowerCase() ?? a.identityHash;
-  return ref ? `${a.family}:${a.api?.kind ?? 'native'}:${ref}` : keyOf(a);
+  const place = PER_PLACE.has(a.family) ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';
+  return ref ? `${a.family}:${a.api?.kind ?? 'native'}:${ref}${place}` : keyOf(a);
 }
 function present(a: AccountRecord) {
   if (a.removedAt !== null) return false;
@@ -297,6 +304,8 @@ export class AccountSnapshotIndex {
   private delegates = new Map<DelegateAccountGroup, string | undefined>();
   private configured: AccountSnapshot['delegateDefaults'] = {};
   private families: AccountFamilyStates;
+  /** 有虚拟机账号而本机没装命令行的类型：本机账号不参与默认选择，与账号管理器一致。 */
+  private readonly hostOff = new Set<AccountFamily>();
   private rows = new Map<string, AccountRow>();
   private kiroStates = new Map<string, KiroProjection>();
   private subagents = new Map<string, SubagentEntry>();
@@ -348,10 +357,10 @@ export class AccountSnapshotIndex {
     const unchanged = old && a && isDeepStrictEqual(old, a);
     const record = unchanged ? old : a;
     if (old && !unchanged) this.#privateDirs.delete(old);
-    if (record?.family === 'claude' && record.id !== 'default') {
+    if (record && record.id !== 'default' && supportsVm(ACCOUNT_KIND_ENGINE[kindOfRecord(record)])) {
       // 仅目录变化时也要替换或清除旧绑定，不重投等价行。
       this.#privateDirs.delete(record);
-      if (input?.disabled === false && input.removedAt === null && input.hiddenIdentity === undefined && input.dir) {
+      if (input && input.removedAt === null && input.hiddenIdentity === undefined && input.dir) {
         try { this.#privateDirs.set(record, directory(input.dir)); } catch { /* 无效目录不参与发现 */ }
       }
     }
@@ -388,21 +397,36 @@ export class AccountSnapshotIndex {
     return o?.login.status === 'loggedIn';
   }
 
+  private usable(a: AccountRecord) {
+    return !!a.place && !a.disabled && (a.place === 'vm' || !this.hostOff.has(a.family));
+  }
+
   private select(state: StoredSnapshot, dirty: Set<string>, buckets: Set<string>) {
+    const installed = this.options.families?.();
+    for (const family of PER_PLACE) {
+      const list = [...this.records.values()].filter(a => a.family === family && a.removedAt === null);
+      const off = installed?.[family]?.installed === false && list.some(a => a.place === 'vm');
+      if (off === this.hostOff.has(family)) continue;
+      if (off) this.hostOff.add(family);
+      else this.hostOff.delete(family);
+      for (const a of list) dirty.add(keyOf(a));
+    }
     // 先在去重前的列表中选当前账号，当前账号再优先赢得同身份的展示位。
     for (const key of dirty) {
       const a = this.records.get(key);
       if (!a || !present(a)) continue;
       const local = a.family === 'claude' || a.family === 'codex';
-      const logged = this.loggedIn(a);
-      const priority = !a.place || a.disabled || (local && !logged) ? undefined
+      // 虚拟机停机时补不了登录观测，没读到不等于没登录，与账号管理器一致。
+      const logged = this.loggedIn(a) || (PER_PLACE.has(a.family) && a.place === 'vm'
+        && (a.observation?.login.status ?? 'unknown') === 'unknown');
+      const priority = !this.usable(a) || (local && !logged) ? undefined
         : a.id === 'default' ? -1 : a.family === 'pi' && !logged ? 1 : 0;
       this.activePool.get(a.family)!.set(key, a.position, priority);
     }
     for (const family of ACCOUNT_FAMILIES) {
       const id = state.active[family];
       const a = validId(id) && this.records.get(family + ':' + id);
-      const next = a && present(a) && a.place && !a.disabled ? keyOf(a) : this.activePool.get(family)!.first();
+      const next = a && present(a) && this.usable(a) ? keyOf(a) : this.activePool.get(family)!.first();
       const old = this.active.get(family);
       if (next === old) continue;
       this.active.set(family, next);
@@ -437,7 +461,7 @@ export class AccountSnapshotIndex {
       if (!a || !present(a)) continue;
       const visible = this.winners.get(identity(a)) === key;
       this.delegatePool.get(groupOf(a))!.set(key, a.position,
-        visible && a.place && !a.disabled ? (this.loggedIn(a) ? 0 : 1) : undefined);
+        visible && this.usable(a) ? (this.loggedIn(a) ? 0 : 1) : undefined);
     }
     for (const group of DELEGATE_ACCOUNT_GROUPS) {
       const id = state.delegateDefaults[group];
@@ -459,17 +483,9 @@ export class AccountSnapshotIndex {
     const result = {} as AccountFamilyStates;
     for (const family of ACCOUNT_FAMILIES) {
       const source = given?.[family];
-      const login = source?.login;
-      const status = choice(login?.status, 'starting', 'waiting', 'done', 'failed');
-      const method = choice(login?.method, 'chatgpt', 'deviceAuth', 'apiKey', 'account');
-      const provider = text(login?.provider, 64);
       const count = this.duplicates.get(family) ?? 0;
       const state: AccountFamilyStates[AccountFamily] = {
         installed: source?.installed === true, duplicates: count,
-        login: login && status ? {
-          status, accountId: validId(login.accountId) ? login.accountId : null,
-          ...(method && { method }), ...(provider && { provider }),
-        } : null,
       };
       Object.assign(result, { [family]: state });
     }
@@ -644,7 +660,7 @@ export class AccountSnapshotIndex {
       delta?.removals.push(keyOnly(old));
     }
     if (a && a.removedAt !== null) {
-      const removed = { ...keyOnly(a), label: a.label, removedAt: a.removedAt };
+      const removed = { ...keyOnly(a), kind: kindOfRecord(a), label: a.label, removedAt: a.removedAt };
       if (!isDeepStrictEqual(removed, tomb)) {
         this.removed.set(key, removed);
         if (delta) (delta.removedUpserts ??= []).push(removed);
@@ -708,7 +724,7 @@ export class AccountSnapshotIndex {
   activeClaudeDir(): string | null {
     const key = this.active.get('claude');
     const row = key && this.records.get(key);
-    return row ? this.#privateDirs.get(row) ?? null : null;
+    return row && !row.disabled ? this.#privateDirs.get(row) ?? null : null;
   }
 
   /** 移除预览用生效默认，而非展示行上标记本机账号的 isDefault。 */
@@ -775,12 +791,44 @@ export class AccountSnapshotIndex {
     return extra.length ? out.concat(extra) : out;
   }
 
+  /** 索引按写入先后存放，展示一律按用户排好的位置。 */
+  private readonly byPosition = (a: AccountKey, b: AccountKey) => order(this.records.get(keyOf(a))!, this.records.get(keyOf(b))!);
+  private ordered(): AccountRow[] { return [...this.rows.values()].sort(this.byPosition); }
+
+  /** 只投影可见账号，不触发管理器探测，也不把目录传给拓扑。 */
+  topologyAccounts(): TopologyAccount[] {
+    const result: TopologyAccount[] = [];
+    for (const row of this.ordered()) {
+      const record = this.records.get(keyOf(row))!;
+      const kind = kindOfRecord(record);
+      const bridge = ('codebuddy' in row && !!row.codebuddy) || ('kiro' in row && !!row.kiro && !row.kiro.vm);
+      const type = bridge ? row.family : ACCOUNT_KIND_ENGINE[kind];
+      const engine = MAIN_ENGINES[type];
+      const name = 'kiro' in row && row.kiro?.vm ? row.kiro.email : 'name' in row ? row.name
+        : 'nickname' in row ? row.nickname : ('email' in row && row.email) || ('providerName' in row && row.providerName);
+      const entry: TopologyAccount = {
+        ref: { machine: 'local', type, accountId: row.id }, state: 'unknown', isDefault: row.isDefault,
+        label: row.label || name || (row.isDefault ? '默认账号' : row.id), icon: 'icon' in engine ? engine.icon : type,
+        groupLabel: 'topologyLabel' in engine ? engine.topologyLabel : engine.label,
+      };
+      if (bridge) entry.unsupported = '桥接账号不能在虚拟机里使用';
+      else if (!supportsVm(type)) entry.directOnly = '还不能在虚拟机里运行，只能直连';
+      else {
+        const isolated = ownsVmDirectory(kind, this.#privateDirs.get(record));
+        if ('topologyCheckPlace' in engine ? !row.place || isolated !== (row.place === 'vm') : !isolated) {
+          entry.unsupported = '请重新添加账号，在虚拟机里登录';
+        }
+      }
+      result.push(entry);
+    }
+    return result;
+  }
+
   snapshot(): AccountSnapshot {
     const now = this.time();
-    const byPosition = (a: AccountKey, b: AccountKey) => order(this.records.get(keyOf(a))!, this.records.get(keyOf(b))!);
-    const rows = [...this.rows.values()].sort(byPosition).map(row => this.current(row, now));
+    const rows = this.ordered().map(row => this.current(row, now));
     return structuredClone({
-      revision: this.revision, rows, removed: [...this.removed.values()].sort(byPosition),
+      revision: this.revision, rows, removed: [...this.removed.values()].sort(this.byPosition),
       families: this.familyStates(), displayGroups: [...this.groups.values()].sort(order).map(groupView),
       apiGroups: Object.fromEntries([...this.models].map(([tag, models]) => [tag, { models }])),
       delegateDefaults: this.configured,

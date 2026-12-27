@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef } from '@cosyee/shared';
+import { MAIN_ENGINE_IDS, supportsVm, DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
 import {
   createRouteResolver,
   nodeIdFromTopologyConfig,
-  ROUTE_HOST_ONLY_ENGINES,
 } from './route.js';
 
 const ref = (type: string, accountId: string): AccountRef => ({ machine: 'local', type, accountId });
@@ -60,8 +59,8 @@ describe('createRouteResolver', () => {
     expect(resolver.routeOf(ref('claude', 'vm-deleted-node'))).toEqual({ place: 'vm', via: 'unset' });
   });
 
-  it('规则 4：只能本机的四类引擎（codex/pi/dsh/codebuddy）填 vm 时明确报错，不悄悄改到本机', () => {
-    expect([...ROUTE_HOST_ONLY_ENGINES].sort()).toEqual(['codebuddy', 'codex', 'dsh', 'pi']);
+  it('规则 4：只能本机的三类引擎（pi/dsh/codebuddy）填 vm 时明确报错，不悄悄改到本机', () => {
+    expect(MAIN_ENGINE_IDS.filter(type => !supportsVm(type)).sort()).toEqual(['codebuddy', 'dsh', 'pi']);
 
     const places = new Map<string, AccountPlace>([
       ['codex:a1', 'vm'],
@@ -78,7 +77,8 @@ describe('createRouteResolver', () => {
       },
     });
 
-    for (const [type, id] of [['codex', 'a1'], ['pi', 'a2'], ['dsh', 'a3'], ['codebuddy', 'a4']] as const) {
+    expect(resolver.routeOf(ref('codex', 'a1'))).toEqual({ place: 'vm', via: 'direct' });
+    for (const [type, id] of [['pi', 'a2'], ['dsh', 'a3'], ['codebuddy', 'a4']] as const) {
       let err: unknown;
       try {
         resolver.routeOf(ref(type, id));
@@ -193,7 +193,7 @@ describe('createRouteResolver', () => {
     let placeSubCount = 0;
     let emitPlace!: (refs: AccountRef[]) => void;
     const resolver = createRouteResolver({
-      placeOf: a => (a.type === 'codex' ? 'vm' : 'vm'),
+      placeOf: () => 'vm',
       onPlaceChange: cb => {
         placeSubCount += 1;
         emitPlace = cb;
@@ -204,7 +204,7 @@ describe('createRouteResolver', () => {
 
     // 8a. hostOnly 与 networkProblem 同时命中 -> hostOnly 的 UNSUPPORTED 优先于 EGRESS_BLOCKED
     try {
-      resolver.routeOf(ref('codex', 'c1'));
+      resolver.routeOf(ref('pi', 'c1'));
       expect.unreachable();
     } catch (e) {
       expect(e).toBeInstanceOf(EngineFault);

@@ -87,10 +87,11 @@ export async function fetchKiroModels(
   port: number,
   clientKey: string,
   fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+  signal?: AbortSignal,
 ): Promise<string[]> {
   const res = await fetchImpl(`http://127.0.0.1:${port}/v1/models`, {
     headers: { 'x-api-key': clientKey, accept: 'application/json', 'anthropic-version': '2023-06-01' },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]) : AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`拉取 Kiro 模型列表失败（HTTP ${res.status}）`);
   const buf = await res.arrayBuffer();

@@ -16,7 +16,9 @@ import { createCodeBuddyHost } from '../adapters/codebuddy/host.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
-import { createKiroCliAdapter, spawnKiroLogin } from '../adapters/kirocli/index.js';
+import { AccountSites } from '../adapters/claude/accounts.js';
+import { loginSandbox } from '../../accounts/loginSandbox.js';
+import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
 import { drainCleanup } from '../runtime/cancellation.js';
 import { CLOSE_WAIT_MS } from './delegateBackend.js';
 import { createKiroHost } from './kiro.js';
@@ -612,10 +614,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     });
   }
   return { registry, store, mailbox, nativeId, evidence,
-    claudeLogin: { start: (id, signal) => claude.login!(id, { signal }), profile: id => claude.loginProfile(id) },
-    ...(agyAdapter && { agyLogin: (id: string, signal: AbortSignal) => agyAdapter.login!(id, { signal }) }),
-    ...(kiroAdapter && { kiroLogin: (id: string, args: readonly string[], signal: AbortSignal) =>
-      spawnKiroLogin(kiroAdapter, registry.placement, { machine, type: 'kirocli', accountId: id }, args, signal) }),
+    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts }), async type => (await registry.get(type)).adapter),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, async () => {

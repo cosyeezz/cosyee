@@ -3,12 +3,9 @@
 // - AgyResetProbeScheduler 假时钟调度（到点发送、每分钟检测、首次固定排下一轮、3 次未固定告警、失败告警、weekly 用尽不发、手动测试恢复）
 // - AgyAccounts.testAccount（假引擎：成功/截断/缓存更新/清理、disabled 允许、并发去重、上游报错、超时）
 // - 重置探测开关持久化与重启恢复
-// - HTTP 路由 POST /api/agy-accounts/test 与 POST /api/agy-accounts/reset-probe
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -32,8 +29,7 @@ import type { AgyStatus } from './accounts/agy-status.js';
 import { responseError } from './engine/adapters/agy/protocol.js';
 import { runAccountTest } from './engine/host/oneshotRunner.js';
 import type { TranslateRun } from './translate/engine.js';
-import { createHandler } from './http.js';
-import { StateStore, Workspaces } from './workspaces.js';
+import { StateStore } from './workspaces.js';
 
 function makeQuota(opts: {
   at: number;
@@ -723,7 +719,7 @@ describe('AgyResetProbeScheduler', () => {
   });
 });
 
-// ───────────── AgyAccounts.testAccount & HTTP 路由 ─────────────
+// ───────────── AgyAccounts.testAccount ─────────────
 
 async function successfulTest() {
   return { ok: true, model: 'gemini-4-hydrogen-low', reply: 'OK', ms: 10 };
@@ -807,7 +803,7 @@ class FakeAcpProc extends EventEmitter {
   }
 }
 
-describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
+describe('AgyAccounts.testAccount', () => {
   let tmp: string;
   let agyRoot: string;
   let store: StateStore;
@@ -858,10 +854,18 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
       proc.exitCode = 0;
       proc.emit('close', 0);
     };
-    const added = agy.startLogin({});
+    const { loginFacade } = await import('./accounts/managerLoginTestHelper.js');
+    const h = loginFacade('agy', agy, db);
+    const launch = async (accountId?: string) => {
+      const previous = proc;
+      const flow = h.start({ accountId });
+      await vi.waitFor(() => expect(proc).not.toBe(previous));
+      return flow;
+    };
+    const added = await launch();
     expect(store.state.agyAccounts.list).toEqual([]);
     finish();
-    const id = agy.getLogin(added.loginId).accountId!;
+    const id = (await h.wait(added, 'done')).accountId!;
     const key = { family: 'agy', id } as const;
     const row = db.get(key)!;
     expect(row.observation?.login.status).toBe('loggedIn');
@@ -869,23 +873,24 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
     expect(JSON.stringify(row.observation)).not.toContain('test-secret');
     const history = path.join(row.dir!, 'history');
     fs.writeFileSync(history, 'keep');
-    const again = agy.startLogin({ accountId: id });
+    const again = await launch(id);
     expect(agy.isLoggingIn(id)).toBe(true);
     await expect(agy.remove(id, { force: true })).rejects.toMatchObject({ status: 409 });
     finish('changed-secret');
-    await vi.waitFor(() => expect(agy.getLogin(again.loginId).status).toBe('done'));
+    expect((await h.wait(again, 'done')).accountId).toBe(id);
     expect(db.get(key)?.generation).toBe(row.generation + 1);
     expect(store.state.agyAccounts.active).toBe(id);
     expect(fs.readFileSync(history, 'utf8')).toBe('keep');
     expect(db.write([{ op: 'observe', key, generation: row.generation, value: { at: Date.now() + 1, plan: 'late' } }])).toBeNull();
-    const duplicate = agy.startLogin({});
+    const duplicate = await launch();
     finish();
-    expect(agy.getLogin(duplicate.loginId).error).toContain('已经添加过');
+    expect((await h.wait(duplicate, 'failed')).error).toContain('已经添加过');
     expect(store.state.agyAccounts.list).toHaveLength(1);
-    const cancelled = agy.startLogin({ accountId: id });
-    agy.cancelLogin(cancelled.loginId);
+    const cancelled = await launch(id);
+    const closing = h.facade.cancelLogin(cancelled);
     proc!.kill();
-    expect(agy.getLogin(cancelled.loginId).status).toBe('failed');
+    expect((await closing).status).toBe('failed');
+    await h.facade.dispose();
     expect(db.get(key)?.generation).toBe(row.generation + 1);
     agy.dispose();
   });
@@ -907,7 +912,7 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
     try {
       if (disabled) expect(acquireAccountUse(peerStore.accountDb, key, 'collection')).toBeNull();
       const pending = agy.testAccount(key.id);
-      expect(runTest).toHaveBeenCalledWith(key.id, 60_000);
+      expect(runTest).toHaveBeenCalledWith(key.id, 60_000, undefined);
       expect(readTestQuota).not.toHaveBeenCalled();
       expect(accountUseCount(store.accountDb, key, 'operation')).toBe(1);
       expect(accountUseCount(peerStore.accountDb, key, 'operation')).toBe(1);
@@ -1298,7 +1303,7 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
     const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', runTest, readTestQuota });
 
     const [r1, r2] = await Promise.all([agy.testAccount('acc001'), agy.testAccount('acc001')]);
-    expect(runTest.mock.calls).toEqual([['acc001', 60_000]]);
+    expect(runTest.mock.calls).toEqual([['acc001', 60_000, undefined]]);
     expect(readTestQuota.mock.calls).toEqual([['acc001']]);
     expect(r1).toEqual(r2);
     expect(r1.ok).toBe(true);
@@ -1337,141 +1342,11 @@ describe('AgyAccounts.testAccount 与 HTTP 路由', () => {
     expect(await agy.testAccount('acc002')).toMatchObject({ ok: false, error: '账号连通性测试失败' });
     expect(dispose).toHaveBeenCalledTimes(2);
     expect(await agy.testAccount('acc002')).toMatchObject({ ok: false, error: '连通性测试超时' });
-    expect(runTest).toHaveBeenLastCalledWith('acc002', 60);
+    expect(runTest).toHaveBeenLastCalledWith('acc002', 60, undefined);
     expect(dispose).toHaveBeenCalledTimes(3);
     expect(readTestQuota).not.toHaveBeenCalled();
     expect(accountUseCount(store.accountDb, { family: 'agy', id: 'acc002' })).toBe(0);
     await agy.waitCleanups();
     agy.dispose();
-  });
-
-  it('HTTP 路由：POST /api/agy-accounts/test 与 /api/agy-accounts/reset-probe 正常与错误校验、开关持久化', async () => {
-    store = new StateStore(path.join(tmp, 'state.json'));
-    const dir = createAcc(store, 'acc003');
-    const clock = new FakeClock(5_000_000_000);
-    const fixedReset = clock.nowMs + FIVE_HOURS_MS - 10 * 60_000;
-    const currentQuota = () => makeQuota({ at: clock.nowMs, h5ResetsAt: fixedReset, h5Percent: 5 });
-
-    const agy = new AgyAccounts({
-      store,
-      resolveAgy: () => '/fake/agy',
-      now: clock.now,
-      setTimer: clock.setTimer,
-      clearTimer: clock.clearTimer,
-      probeStatus: async () => ({ email: 'acc003@example.com', quota: currentQuota() }),
-      runTest: successfulTest, readTestQuota: async () => currentQuota(), livePids: () => [42],
-    });
-
-    let port = 0;
-    const handler = createHandler({
-      port: () => port,
-      version: '0.0.0',
-      webDist: null,
-      workspaces: new Workspaces(store),
-      sessions: {} as never,
-      manager: { runningCount: () => 0 } as never,
-      account: { get: async () => null },
-      usage: { get: async () => null },
-      store,
-      previews: {} as never,
-      pins: {} as never,
-      trash: {} as never,
-      pricing: { table: () => ({}) as never },
-      agyAccounts: agy,
-      authToken: 'tok-test',
-    });
-    const server = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => {
-      port = (server.address() as AddressInfo).port;
-      r();
-    }));
-
-    const reqJson = (method: string, urlPath: string, body?: unknown) =>
-      new Promise<{ status: number; json: Record<string, unknown> }>((resolve, reject) => {
-        const payload = body !== undefined ? JSON.stringify(body) : undefined;
-        const r = http.request(
-          {
-            host: '127.0.0.1',
-            port,
-            path: urlPath,
-            method,
-            headers: {
-              'x-cosyee-token': 'tok-test',
-              ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
-            },
-          },
-          (res) => {
-            let raw = '';
-            res.on('data', (c) => (raw += c));
-            res.on('end', () => resolve({ status: res.statusCode ?? 0, json: JSON.parse(raw || '{}') }));
-          },
-        );
-        r.on('error', reject);
-        if (payload) r.write(payload);
-        r.end();
-      });
-
-    try {
-      // 400 / 404 参数校验
-      expect((await reqJson('POST', '/api/agy-accounts/test', {})).status).toBe(400);
-      expect((await reqJson('POST', '/api/agy-accounts/test', { id: 'nope' })).status).toBe(404);
-      expect((await reqJson('POST', '/api/agy-accounts/reset-probe', { id: 'acc003', enabled: 'yes' })).status).toBe(400);
-      expect((await reqJson('POST', '/api/agy-accounts/reset-probe', { id: 'nope', enabled: true })).status).toBe(404);
-      expect((await reqJson('POST', '/api/agy-accounts/reset-probe/run', {})).status).toBe(400);
-      expect((await reqJson('POST', '/api/agy-accounts/reset-probe/run', { id: 'nope' })).status).toBe(404);
-
-      // 立即手动探测：不依赖开关、不等 3 分钟检测完，立刻返回 sending 状态
-      const runRes = await reqJson('POST', '/api/agy-accounts/reset-probe/run', { id: 'acc003' });
-      expect(runRes.status).toBe(200);
-      expect(runRes.json.enabled).toBe(false);
-      expect(runRes.json.state).toBe('sending');
-      // 等待引擎测试和额度回读完成，进入 checking
-      for (let i = 0; i < 20 && agy.list({ probe: false }).list[0]?.resetProbe?.state === 'sending'; i++) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      expect(agy.list({ probe: false }).list[0]?.resetProbe?.state).toBe('checking');
-      await clock.advance(CHECK_INTERVAL_MS);
-      for (let i = 0; i < 20 && agy.list({ probe: false }).list[0]?.resetProbe?.state === 'checking'; i++) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      expect(agy.list({ probe: false }).list[0]?.resetProbe?.state).toBe('idle');
-      expect(agy.list({ probe: false }).list[0]?.resetProbe?.lastRun?.ok).toBe(true);
-
-      // 正常测试连通性
-      const testRes = await reqJson('POST', '/api/agy-accounts/test', { id: 'acc003' });
-      expect(testRes.status).toBe(200);
-      expect(testRes.json.ok).toBe(true);
-      expect(testRes.json.model).toBe('gemini-4-hydrogen-low');
-      expect(testRes.json.reply).toBe('OK');
-      expect(testRes.json.quota).toEqual(currentQuota());
-
-      // 开启重置探测并验证持久化文件与返回列表
-      const rpRes = await reqJson('POST', '/api/agy-accounts/reset-probe', { id: 'acc003', enabled: true });
-      expect(rpRes.status).toBe(200);
-      await clock.flushMicrotasks();
-      expect(fs.existsSync(path.join(dir, 'cosyee-reset-probe.json'))).toBe(true);
-      const listAfter = agy.list({ probe: false });
-      expect(listAfter.list[0]?.resetProbe?.enabled).toBe(true);
-      expect(listAfter.list[0]?.resetProbe?.state).toBe('waiting');
-
-      // 模拟进程重启：新实例 init() 自动恢复重置探测调度
-      agy.dispose();
-      const agy2 = new AgyAccounts({
-        store,
-        resolveAgy: () => '/fake/agy',
-        now: clock.now,
-        setTimer: clock.setTimer,
-        clearTimer: clock.clearTimer,
-        probeStatus: async () => ({ email: 'acc003@example.com', quota: currentQuota() }),
-        runTest: successfulTest, readTestQuota: async () => currentQuota(), livePids: () => [42],
-      });
-      agy2.init();
-      await clock.flushMicrotasks();
-      expect(agy2.list({ probe: false }).list[0]?.resetProbe?.enabled).toBe(true);
-      agy2.dispose();
-    } finally {
-      await agy.waitCleanups();
-      await new Promise<void>((r) => server.close(() => r()));
-    }
   });
 });

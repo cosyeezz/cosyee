@@ -9,6 +9,7 @@ import type { AccountKind, AccountPlace, Route } from '@cosyee/shared';
 import { StateStore } from '../workspaces.js';
 import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
 import { createClaudeAdapter } from './adapters/index.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade } from './facade.js';
 import { createRouteResolver } from './route.js';
 import { AccountDatabase } from './database.js';
@@ -47,22 +48,22 @@ function setup(timeout = 5000) {
   };
   const manager = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged,
     spawnLogin: env => spawn(env.CLAUDE_CONFIG_DIR!), vmLogin: {
-      ready: () => false, profile: async () => ({ accountUuid: 'one' }),
+      profile: async () => ({ accountUuid: 'one' }),
       start: async id => {
-        const child = spawn(path.join(isolatedAccountsRoot(), id));
+        const child = spawn(path.join(isolatedAccountsRoot('claude'), id));
         return { child, stop: async () => { child.kill(); }, exited: new Promise(resolve => child.once('close', code => resolve({ code, signal: null }))) } as never;
       },
       page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; },
     } });
-  const rootDir = (place: AccountPlace) => place === 'host' ? host : isolatedAccountsRoot();
+  const rootDir = (place: AccountPlace) => place === 'host' ? host : isolatedAccountsRoot('claude');
   const mapped = loginDeps('claude', manager, db);
   const adapter = createClaudeAdapter({ ...mapped, rootDir,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
-  const facade = createAccountFacade({ db, loginTimeoutMs: timeout, adapters: { claude: adapter } as Record<AccountKind, AccountAdapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { claude: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
-    onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
+    management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
     readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
   close = async () => {
     await facade.dispose(); manager.dispose(); db.close();
@@ -70,9 +71,9 @@ function setup(timeout = 5000) {
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-')) fs.rmSync(tmp, { recursive: true, force: true });
   };
   const start = (accountId?: string, route: Route = { place: 'host' }) => facade.startLogin({ kind: 'claude', method: 'oauth', label: 'note', accountId, route });
-  const finish = (code = 0, accountUuid = 'one') => {
+  const finish = (code = 0, accountUuid = 'one', emailAddress?: string) => {
     fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { refreshToken: `fake${++count}` } }));
-    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid } }));
+    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid, emailAddress } }));
     proc.emit('close', code);
   };
   const wait = async (flowId: string, status: string) => {
@@ -82,6 +83,64 @@ function setup(timeout = 5000) {
   return { start, finish, wait, db, facade, manager, onChanged, host, get ctx() { return ctx; }, get dir() { return dir; }, get proc() { return proc; } };
 }
 
+function subscription(dir: string, accountUuid?: string, emailAddress?: string) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { refreshToken: 'synthetic' } }));
+  fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid, emailAddress } }));
+}
+
+it.each(['缺失', '过期', '缺编号'])('Claude 登记身份%s时复核当前凭据', async mode => {
+  const h = setup();
+  const list = vi.spyOn(h.manager, 'list');
+  const first = h.start();
+  await h.wait(first.flowId, 'waiting'); h.finish();
+  const id = await h.wait(first.flowId, 'done');
+  const dir = h.dir;
+  const email = 'synthetic' + '@example.invalid';
+  if (mode === '过期') {
+    subscription(dir, 'two');
+    const add = h.start();
+    await h.wait(add.flowId, 'waiting'); h.finish();
+    await h.wait(add.flowId, 'done');
+  } else {
+    h.db.write([{ op: 'patch', key: { family: 'claude', id }, patch: { identityHash: null } }]);
+    if (mode === '缺编号') subscription(dir, undefined, email);
+  }
+  const next = h.start();
+  await h.wait(next.flowId, 'waiting'); h.finish(0, mode === '过期' ? 'two' : 'one', email.toUpperCase());
+  await h.wait(next.flowId, 'failed');
+  expect(h.facade.getLogin(next.flowId)?.error).toContain('已经添加');
+  expect(JSON.stringify(h.facade.getLogin(next.flowId)).toLowerCase()).not.toContain(email);
+  expect(fs.existsSync(h.dir)).toBe(false);
+  expect(list).not.toHaveBeenCalled();
+});
+
+it.each(['缺失', '过期', '确认前登记变化', '确认前凭据变化'])('Claude 跨位置替换本机默认账号：%s', async mode => {
+  const h = setup();
+  const key = { family: 'claude', id: 'default' } as const;
+  const base = process.env.CLAUDE_CONFIG_DIR!;
+  subscription(base, 'one');
+  h.db.seedPlaces([{ key, place: 'host' }]);
+  if (mode === '过期') h.db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
+  const { flowId } = h.start(undefined, { place: 'vm', via: 'direct' });
+  await h.wait(flowId, 'waiting'); h.finish();
+  await h.wait(flowId, 'duplicate');
+  if (mode === '确认前登记变化') h.db.write([{ op: 'patch', key, patch: { identityHash: 'b'.repeat(64) } }]);
+  if (mode === '确认前凭据变化') subscription(base, 'two');
+  if (mode.startsWith('确认前')) {
+    await expect(h.facade.resolveDuplicate(flowId, 'use-new')).rejects.toThrow(/身份已变更/);
+    await h.wait(flowId, 'failed');
+    expect(h.db.get(key)?.hiddenIdentity).toBeUndefined();
+    expect(fs.existsSync(h.dir)).toBe(false);
+    return;
+  }
+  await h.facade.resolveDuplicate(flowId, 'use-new');
+  const id = await h.wait(flowId, 'done');
+  expect(h.db.get(key)?.hiddenIdentity).toBe(h.db.get({ ...key, id })!.identityHash);
+  expect(h.manager.isDefaultVisible()).toBe(false);
+  expect(h.facade.list('claude').some(row => row.id === 'default')).toBe(false);
+});
+
 it.each(['失败', '取消', '超时', '重启'])('Claude 新增%s不留账号和占用', async mode => {
   const h = setup(mode === '超时' ? 120 : 5000);
   const before = h.db.snapshot();
@@ -89,7 +148,7 @@ it.each(['失败', '取消', '超时', '重启'])('Claude 新增%s不留账号�
   await h.wait(flowId, 'waiting');
   expect(hasStagingMarker(h.dir)).toBe(true);
   expect(h.db.snapshot()).toEqual(before);
-  expect(() => h.manager.startLogin({})).toThrow(/已有/);
+  await expect(h.manager.beginClaudeLogin(h.ctx)).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
   if (mode === '失败') h.finish(1);
   if (mode === '取消') await h.facade.cancelLogin(flowId);
   if (mode === '重启') {
@@ -129,6 +188,7 @@ it('Claude 重登退出后才恢复；写库失败、身份变化与取消不覆
   const key = { family: 'claude', id } as const;
   for (const mode of ['失败', '取消', '占用', '身份不可读', '异号', '写库', '成功']) {
     const release = mode === '占用' ? occupyIdentity(h.db, key) : undefined;
+    if (release) subscription(h.db.get({ ...key, id: 'occupied1' })!.dir!, 'one');
     if (mode === '异号') h.db.write([{ op: 'patch', key, patch: { identityHash: null } }]);
     const { flowId } = h.start(id);
     await h.wait(flowId, 'waiting');
@@ -164,19 +224,19 @@ it('Claude 虚拟机重登取消和写库失败都恢复原件', async () => {
   }
 });
 
-it('Claude 旧入口对照并阻止新入口', async () => {
+it('Claude 取消后可再登录，执行中阻止并发句柄' , async () => {
   const h = setup();
   const first = h.start();
   await h.wait(first.flowId, 'waiting');
   await h.facade.cancelLogin(first.flowId);
-  const old = h.manager.startLogin({ label: 'note' });
-  expect(old.status).toBe('starting');
+  const next = h.start();
+  await h.wait(next.flowId, 'waiting');
   await expect(h.manager.beginClaudeLogin({ ...h.ctx, signal: new AbortController().signal })).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
   h.finish();
   const id = path.basename(h.dir);
-  expect(h.manager.getLogin(old.loginId)).toMatchObject({ status: 'done', accountId: id });
+  expect(await h.wait(next.flowId, 'done')).toBe(id);
   expect(h.db.get({ family: 'claude', id })).toMatchObject({ label: 'note', dir: h.dir });
-  expect(h.onChanged).not.toHaveBeenCalled();
+  expect(h.onChanged).toHaveBeenCalledWith({ notify: 'refresh' });
 });
 
 for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚'])('Claude 从 ' + place + ' 换位置：%s', async mode => {
@@ -193,14 +253,18 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   const { flowId } = result.flow;
   await h.wait(flowId, 'waiting');
   expect((await h.manager.inspectClaudeDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
-  if (mode !== '空') h.db.write([{ op: 'add', place: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
-    label: 'other', createdAt: 1, identityHash: h.db.get(key)!.identityHash } }]);
+  if (mode !== '空') {
+    subscription(h.dir + 'other', 'one');
+    h.db.write([{ op: 'add', place: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
+      label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
+  }
   const before = h.db.snapshot();
   h.finish();
   if (mode !== '空') {
     await h.wait(flowId, 'duplicate');
-    const other = h.manager.startLogin({});
-    h.manager.cancelLogin(other.loginId);
+    const other = h.start();
+    await h.wait(other.flowId, 'waiting');
+    await h.facade.cancelLogin(other.flowId);
     if (mode === '回滚') {
       const write = h.db.write.bind(h.db);
       vi.spyOn(h.db, 'write').mockImplementationOnce(changes => write([...changes, { op: 'invalidate', key: { ...key, id: 'missing1' } }]));

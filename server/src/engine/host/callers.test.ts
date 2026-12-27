@@ -478,9 +478,11 @@ describe('新工厂顶替旧工厂', () => {
     first.dispose();
   });
 
-  it('没装命令行时先报未安装，不报没有账号', () => {
-    const { factory } = newLink({}, { cliInstalled: () => false });
-    expect(() => factory.create(route('claude'))).toThrow('未安装 Claude CLI');
+  it('没有候选时不查本机命令行', () => {
+    const cliInstalled = vi.fn(() => false);
+    const { factory } = newLink({}, { cliInstalled });
+    expect(() => factory.create(route('claude'))).toThrow(NoTranslateAccountError);
+    expect(cliInstalled).not.toHaveBeenCalled();
   });
 
   it('打开前账号重新登录：不建会话', async () => {

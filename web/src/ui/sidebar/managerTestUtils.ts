@@ -7,7 +7,7 @@ const flush = async () => {
   for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
 };
 
-export const managerDialog = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理账号"]');
+export const managerDialog = () => document.querySelector<HTMLElement>('[role="dialog"].cz-am');
 
 /** 右侧一次只渲染选中的服务商：取某个服务商的面板，没选中就先点它的导航标签 */
 export function managerSection(title: string): HTMLElement | null {

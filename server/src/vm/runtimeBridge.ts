@@ -34,5 +34,5 @@ export function vmRuntimeBridge(routing: Routing, vm: VmHost, options: {
     host, network, paths: vm.paths, vmUse: options.vmUse,
     connect: withSandboxIO(connectSandbox, options.vmUse),
   };
-  return { machine, bindings, route, gate, sandbox };
+  return { machine, bindings, route, gate, sandbox, cliManager: host.cliManager };
 }

@@ -1,14 +1,18 @@
-/** 账号登录用的虚拟机浏览器身份：出口始终跟随账号自己的分组，不能单独绑定。 */
-const LABELS = { claude: 'Claude', agy: 'Antigravity', kirocli: 'Kiro' };
-export type LoginProfileType = keyof typeof LABELS;
+import { MAIN_ENGINES, isMainEngineId, supportsVm, type MainEngineId, type VmEngineId } from '@cosyee/shared';
 
-export const loginProfileType = (type: string): type is LoginProfileType => Object.hasOwn(LABELS, type);
+/** 登录身份的出口跟随账号，不能单独绑定。 */
+export type LoginProfileType = VmEngineId;
+export const loginProfileType = (type: string): type is LoginProfileType => isMainEngineId(type) && supportsVm(type);
 
-export function loginProfileId(type: LoginProfileType, accountId: string): string {
+export function loginProfileId(type: MainEngineId, accountId: string): string {
+  if (!loginProfileType(type)) throw new Error('该引擎不支持虚拟机登录');
   return `login-${type}-${accountId}`;
 }
 
-export const loginProfileName = (type: LoginProfileType, label: string) => `${LABELS[type]} 登录 · ${label}`;
+export function loginProfileName(type: LoginProfileType, label: string): string {
+  const engine = MAIN_ENGINES[type];
+  return `${'loginLabel' in engine ? engine.loginLabel : engine.label} 登录 · ${label}`;
+}
 
 /** 不是登录身份时返回 null。 */
 export function loginProfileAccount(profileId: string): { type: LoginProfileType; accountId: string } | null {

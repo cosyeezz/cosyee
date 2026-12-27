@@ -1,6 +1,6 @@
 // 菜单集成测试的合成数据。复用各用例的分族样本构造器，不注册分族读取路由。
 import type {
-  AccountDelta, AccountEntry, AccountFamily, AccountList, AccountLogin, AccountQuota, AccountRow, AccountSnapshot,
+  AccountDelta, AccountEntry, AccountFamily, AccountList, AccountQuota, AccountRow, AccountSnapshot,
   AgyAccountList, CodexAccountList, DshAccountList, KiroBalance, PiAccountList, UsageInfo,
 } from '@cosyee/shared';
 import { mockQuota } from '../../dev/accountSnapshotMock';
@@ -15,15 +15,13 @@ const sample = <T>(value: T | null | undefined, at?: number): AccountQuota<T> =>
 
 function seed(routes: Routes, revision: number): AccountSnapshot {
   const read = <T>(name: string) => routes[name]?.(undefined).body as T | undefined;
-  const claude = read<AccountList>('GET /api/accounts');
-  const agy = read<AgyAccountList>('GET /api/agy-accounts');
-  const codex = read<CodexAccountList>('GET /api/codex-accounts');
-  const dsh = read<DshAccountList>('GET /api/dsh-accounts');
-  const pi = read<PiAccountList>('GET /api/pi-accounts');
-  function family(data?: { installed?: boolean; duplicates?: number; login: AccountLogin | null }) {
-    const l = data?.login;
-    return { installed: data?.installed ?? !!data, duplicates: data?.duplicates ?? 0,
-      login: l ? { status: l.status, accountId: l.accountId, method: l.method, provider: l.provider } : null };
+  const claude = read<AccountList>('seed:claude');
+  const agy = read<AgyAccountList>('seed:agy');
+  const codex = read<CodexAccountList>('seed:codex');
+  const dsh = read<DshAccountList>('seed:dsh');
+  const pi = read<PiAccountList>('seed:pi');
+  function family(data?: { installed?: boolean; duplicates?: number }) {
+    return { installed: data?.installed ?? !!data, duplicates: data?.duplicates ?? 0 };
   }
   function common(a: Pick<AccountEntry, 'id' | 'label' | 'active' | 'plan' | 'disabled' | 'maxRuns' | 'delegateDefault' | 'showInQuota'> & {
     place?: AccountRow['place']; loggedIn: boolean | null; isDefault?: boolean; running?: number; loginExpiresAt?: number | null;
@@ -37,7 +35,7 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
   const rows: AccountRow[] = [];
   for (const a of claude?.list ?? []) {
     const { api, kiro, name, subscribedAt, apiTag, resetProbe, modelMap, codebuddy } = a;
-    const usage = routes[`GET /api/${kiro ? 'kiro/balance' : 'usage'}?account=${a.id}`]?.(undefined);
+    const usage = routes[`seed:quota:${a.id}`]?.(undefined);
     const info = usage?.body as UsageInfo | undefined;
     rows.push({ family: 'claude', ...common(a), ...(kiro?.vm && { place: 'vm' as const }), name, subscribedAt, apiTag, resetProbe, modelMap, codebuddy,
       api: api && { origin: api.baseUrl ? new URL(api.baseUrl).origin : null, authType: api.authType, followsGroup: api.followsGroup, models: api.models },
@@ -61,7 +59,7 @@ function seed(routes: Routes, revision: number): AccountSnapshot {
 }
 
 /** 仅发送变化行。写操作通过 HTTP 回执，后台登录和探测通过单独推送。 */
-export function fixtureDelta(routes: Routes): AccountDelta {
+function fixtureDelta(routes: Routes): AccountDelta {
   const before = accountStore.getSnapshot()!;
   const after = seed(routes, before.revision + 1);
   const key = (row: AccountRow) => `${row.family}:${row.id}`;
@@ -75,7 +73,8 @@ export function fixtureDelta(routes: Routes): AccountDelta {
   const families = Object.fromEntries((Object.keys(after.families) as AccountFamily[])
     .filter(k => JSON.stringify(before.families[k]) !== JSON.stringify(after.families[k])).map(k => [k, after.families[k]]));
   return { baseRevision: before.revision, revision: after.revision, upserts, removals, families,
-    removedUpserts: [...old.values()].map(({ family, id, label }) => ({ family, id, label, removedAt: Date.now() })) };
+    removedUpserts: [...old.values()].map(row => ({ family: row.family, id: row.id, label: row.label, removedAt: Date.now(),
+      kind: row.family !== 'claude' ? row.family : row.kiro ? 'kiro' : row.api ? 'api' : 'claude' })) };
 }
 
 export function menuFetch(routesOf: () => Routes, calls: Call[]) {
@@ -83,16 +82,14 @@ export function menuFetch(routesOf: () => Routes, calls: Call[]) {
   return async (raw: string, init?: RequestInit) => {
     const routes = routesOf();
     const method = init?.method ?? 'GET';
-    const url = raw.replace(/\?accountDelta=1$/, '');
+    const url = raw;
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ method, url, body });
     const key = `${method} ${url}`;
-    const blocked = /^GET \/api\/(?:(?:agy-|codex-|pi-|dsh-|codebuddy-)?accounts|usage|kiro\/balance)(?:\?|$)/.test(key);
-    let reply = blocked ? undefined : routes[key]?.(body);
+    let reply = routes[key]?.(body);
     if (!reply && key === 'GET /api/accounts/snapshot') reply = { body: seed(routes, 1) };
-    if (!reply && key.startsWith('GET /api/accounts/current-login?family=')) reply = { body: null };
     if (!reply) return new Response('{}', { status: 404 });
-    if (raw !== url && (reply.status ?? 200) < 400) {
+    if (method === 'POST' && url.startsWith('/api/manage/') && (reply.status ?? 200) < 400) {
       const frame = fixtureDelta(routes);
       const changed = frame.upserts.length || frame.removals.length || Object.keys(frame.families ?? {}).length;
       const delta = changed ? frame : null;

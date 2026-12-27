@@ -1,7 +1,8 @@
 import type { EgressInfo, TopologyExit, TopologyNamespace } from '@cosyee/shared';
 import { fault, type NamespaceNetwork } from '../engine/contract.js';
 import { browserBlocked, type Gateway, type GatewayDriver, type Outbound } from './gateway.js';
-import type { Configuration } from './store.js';
+import type { Configuration, Namespace } from './store.js';
+import { LoginTargets, type ActiveLogin } from '../accounts/loginTargets.js';
 
 type State = EgressInfo['state'];
 interface Space {
@@ -53,11 +54,40 @@ export class NamespaceNetworks implements NamespaceNetwork {
   private closed = false;
   private generation = 0;
 
-  constructor(private driver: GatewayDriver, private config: () => Configuration) {}
+  readonly loginTargets = new LoginTargets((target, opening) => {
+    const { namespaceId: id, route } = target;
+    if (opening) {
+      if (this.closed || route.place !== 'vm' || (route.via !== 'direct' && route.via !== 'node')) throw blocked();
+      const proxy = route.via === 'direct' ? 'direct' : this.config().nodes.find(n => n.id === route.nodeId)?.proxy;
+      if (!proxy) throw blocked();
+      this.temporary.set(id, { target, proxy, space: { id, name: '登录出口', kind: route.via,
+        nodeId: route.via === 'node' ? route.nodeId : null } });
+    } else {
+      this.temporary.delete(id);
+      this.faults.delete(id);
+      const cleanup = this.switch(new Set([id]), async () => {});
+      this.retiring.add(cleanup);
+      void cleanup.catch(() => console.error('[login-network] cleanup-failed')).finally(() => this.retiring.delete(cleanup));
+    }
+    this.loginChanged(target);
+  });
+  private readonly temporary = new Map<string, { target: ActiveLogin; proxy: Outbound; space: Namespace }>();
+  private readonly retiring = new Set<Promise<void>>();
+
+  constructor(private driver: GatewayDriver, private config: () => Configuration,
+    private loginChanged: (target: ActiveLogin) => void = () => {}) {}
+
+  loginTarget(id: string) { return this.temporary.get(id)?.target; }
+
+  private namespace(id: string) {
+    return this.temporary.get(id)?.space ?? this.config().namespaces.find(n => n.id === id);
+  }
 
   /** 没有出口时返回空值；只有内置直连分组才会得到直连，节点缺失不会。 */
   private proxy(id: string): Outbound | null | undefined | '' {
     const c = this.config();
+    const login = this.temporary.get(id);
+    if (login) return login.proxy;
     const space = c.namespaces.find(n => n.id === id);
     if (space?.kind === 'direct') return 'direct';
     const nodeId = space?.nodeId;
@@ -128,7 +158,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
   }
 
   view(id: string): TopologyNamespace {
-    const { name, nodeId, kind } = this.config().namespaces.find(n => n.id === id)!;
+    const { name, nodeId, kind } = this.namespace(id)!;
     const state = this.state(id);
     const reason = state === 'blocked' ? '没有可用节点，已断网'
       : state === 'fault' ? kind === 'direct' ? '本机网络不通，已断网' : '网关或节点故障，已断网' : undefined;
@@ -353,16 +383,23 @@ export class NamespaceNetworks implements NamespaceNetwork {
   }
 
   /** 测速独占临时 netns，绝不改动业务中的网关。 */
-  async test(proxy: Outbound) {
-    if (this.closed) throw blocked();
-    const netns = await this.driver.create();
+  async test(proxy: Outbound, signal?: AbortSignal) {
+    if (this.closed || signal?.aborted) throw blocked();
+    const netns = await this.driver.create(signal ? { startVm: false } : undefined);
     try {
+      signal?.throwIfAborted();
       const gateway = await this.driver.start(netns, proxy);
+      let abort: (() => void) | undefined;
       try {
+        signal?.throwIfAborted();
         const start = Date.now();
-        const exit = await gateway.verify();
+        const exit = await (signal ? Promise.race([gateway.verify(), new Promise<never>((_, reject) => {
+          abort = () => reject(blocked());
+          signal.addEventListener('abort', abort, { once: true });
+        })]) : gateway.verify());
         return { exit, latencyMs: Date.now() - start };
       } finally {
+        if (abort) signal?.removeEventListener('abort', abort);
         await gateway.stop();
       }
     } finally {
@@ -400,7 +437,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
     }
     this.spaces.clear();
     for (const binding of this.config().bindings) affected.add(binding.namespaceId);
-    const namespaces = new Set(this.config().namespaces.map(n => n.id));
+    const namespaces = new Set([...this.temporary.keys(), ...this.config().namespaces.map(n => n.id)]);
     for (const id of affected) {
       if (!namespaces.has(id)) continue;
       if (mode === 'idle') this.faults.delete(id);
@@ -411,6 +448,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
 
   async close() {
     this.closed = true;
+    await Promise.allSettled(this.retiring);
     this.generation++;
     const spaces = [...this.spaces.entries()];
     const ids = new Set(spaces.map(([id]) => id));

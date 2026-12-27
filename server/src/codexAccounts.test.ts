@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { CodexAccounts, findCodexDeviceAuth } from './accounts/codex.js';
 import { ensureCodexHome } from './accounts/codex-env.js';
 import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
@@ -85,10 +86,19 @@ function makeFakeProc() {
 
 let tmp: string;
 let store: StateStore;
+let flows: ReturnType<typeof loginFacade> | undefined;
+async function begin(input: Parameters<NonNullable<typeof flows>['start']>[0]) {
+  const id = flows!.start(input);
+  await flows!.wait(id, 'waiting');
+  return id;
+}
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-acc-'));
 });
-afterEach(() => {
+afterEach(async () => {
+  await flows?.facade.dispose();
+  flows = undefined;
+  vi.unstubAllEnvs();
   store?.closeAccounts();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -208,6 +218,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       baseEnv: { PATH: process.env.PATH ?? '', OPENAI_API_KEY: 'sk-host-leak', CODEX_API_KEY: 'sk-codex-leak' },
       ...opts,
     });
+    vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', root);
+    flows = loginFacade('codex', acc, store.accountDb);
     return { acc, store, baseHome, root, advance: (ms: number) => (clock += ms) };
   }
 
@@ -250,34 +262,33 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
         return procRef.proc;
       },
     });
-    const st = acc.startLogin({ method: 'deviceAuth', label: '工作号' });
-    expect(st.method).toBe('deviceAuth');
+    const st = await begin({ method: 'deviceAuth', label: '工作号' });
     expect(capturedArgs).toEqual(['-c', 'cli_auth_credentials_store="file"', 'login', '--device-auth']);
     expect(capturedEnv.OPENAI_API_KEY).toBeUndefined();
     expect(capturedEnv.CODEX_API_KEY).toBeUndefined();
     expect(capturedEnv.CODEX_HOME).toBeTruthy();
 
     procRef.emitOut('1. Open:\n   https://auth.openai.com/codex/device\n2. Enter this one-time code\n   ABCD-12345\n');
-    const mid = acc.getLogin(st.loginId);
-    expect(mid.status).toBe('waiting');
+    const mid = (await flows!.wait(st, 'waiting')).waiting!;
+    expect(mid.method).toBe('deviceAuth');
     expect(mid.url).toBe('https://auth.openai.com/codex/device');
     expect(mid.userCode).toBe('ABCD-12345');
 
     writeChatgptAuth(capturedEnv.CODEX_HOME!, 'work@example.com', 'ws-work', 'team');
     procRef.close(0);
     await new Promise((r) => setTimeout(r, 20));
-    const done = acc.getLogin(st.loginId);
+    const done = await flows!.wait(st, 'done');
     expect(done.status).toBe('done');
     expect(done.accountId).toBeTruthy();
     const list = acc.list();
     expect(list.list.some((a) => a.id === done.accountId && a.email === 'work@example.com' && a.label === '工作号')).toBe(true);
 
     // 设备码未开启错误提示
-    const st2 = acc.startLogin({ method: 'deviceAuth' });
+    const st2 = await begin({ method: 'deviceAuth' });
     procRef.emitErr('Error: device code login is not enabled for this workspace\n');
     procRef.close(1);
     await new Promise((r) => setTimeout(r, 20));
-    expect(acc.getLogin(st2.loginId).error).toContain('未开启设备码登录');
+    expect((await flows!.wait(st2, 'failed')).error).toContain('未开启设备码登录');
   });
 
   it('chatgpt 登录：通过 app-server 拿 authUrl，completed 落盘；取消发 account/login/cancel；1455 端口占用中文提示', async () => {
@@ -305,30 +316,28 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       },
     });
 
-    const st = acc.startLogin({ method: 'chatgpt', label: '浏览器号' });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(acc.getLogin(st.loginId)).toMatchObject({ status: 'waiting', url: 'https://auth.openai.com/oauth/authorize?x=1' });
+    const st = await begin({ method: 'chatgpt', label: '浏览器号' });
+    await vi.waitFor(() => expect(flows!.facade.getLogin(st)?.waiting?.url).toBe('https://auth.openai.com/oauth/authorize?x=1'));
 
     // 取消登录：发 account/login/cancel
-    acc.cancelLogin(st.loginId);
-    await new Promise((r) => setTimeout(r, 20));
+    await flows!.facade.cancelLogin(st);
     expect(rpcMsgs.some((m) => m.method === 'account/login/cancel' && m.params?.loginId === 'rpc-1')).toBe(true);
-    expect(acc.getLogin(st.loginId).status).toBe('failed');
+    await flows!.wait(st, 'failed');
 
     // 再次登录并完成
-    const st2 = acc.startLogin({ method: 'chatgpt' });
+    const st2 = await begin({ method: 'chatgpt' });
     await new Promise((r) => setTimeout(r, 20));
     writeChatgptAuth(lastHome, 'oauth@example.com', 'ws-oauth', 'plus');
     lastProc.emitOut(JSON.stringify({ method: 'account/login/completed', params: { loginId: 'rpc-1', success: true, error: null } }) + '\n');
     await new Promise((r) => setTimeout(r, 30));
-    expect(acc.getLogin(st2.loginId).status).toBe('done');
+    await flows!.wait(st2, 'done');
 
     // 1455 端口占用
-    const st3 = acc.startLogin({ method: 'chatgpt' });
+    const st3 = await begin({ method: 'chatgpt' });
     await new Promise((r) => setTimeout(r, 20));
     lastProc.emitOut(JSON.stringify({ method: 'account/login/completed', params: { loginId: 'rpc-1', success: false, error: 'bind 127.0.0.1:1455 EADDRINUSE' } }) + '\n');
     await new Promise((r) => setTimeout(r, 20));
-    expect(acc.getLogin(st3.loginId).error).toContain('1455');
+    expect((await flows!.wait(st3, 'failed')).error).toContain('1455');
   });
 
   it('apiKey 登录：key 只进 stdin，不进命令行与状态；判重生效', async () => {
@@ -344,22 +353,21 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       },
     });
     const secret = 'sk-proj-myverysecretkey1234567890';
-    const st = acc.startLogin({ method: 'apiKey', apiKey: secret, label: 'API 号' });
+    const st = await begin({ method: 'apiKey', apiKey: secret, label: 'API 号' });
     expect(capturedArgs.join(' ')).not.toContain(secret);
     expect(procRef.getStdin()).toContain(secret);
     writeApiKeyAuth(lastHome, secret);
     procRef.close(0);
     await new Promise((r) => setTimeout(r, 20));
-    expect(acc.getLogin(st.loginId).status).toBe('done');
+    await flows!.wait(st, 'done');
     expect(JSON.stringify(store.state.codexAccounts)).not.toContain(secret);
 
     // 相同 API Key 判重拒绝
-    const st2 = acc.startLogin({ method: 'apiKey', apiKey: secret });
+    const st2 = await begin({ method: 'apiKey', apiKey: secret });
     writeApiKeyAuth(lastHome, secret);
     procRef.close(0);
     await new Promise((r) => setTimeout(r, 20));
-    expect(acc.getLogin(st2.loginId).status).toBe('failed');
-    expect(acc.getLogin(st2.loginId).error).toContain('已经添加过');
+    expect((await flows!.wait(st2, 'failed')).error).toContain('已经添加过');
   });
 
   it('重登原子替换 auth.json（保留 sessions 等文件），并在前后调用 resetAccount', async () => {
@@ -384,13 +392,13 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     } }]);
     const generation = store.accountDb.get(key)!.generation;
 
-    const st = acc.startLogin({ method: 'deviceAuth', accountId: 'aaaa1111' });
+    const st = await begin({ method: 'deviceAuth', accountId: 'aaaa1111' });
     expect(acc.isLoggingIn(key.id)).toBe(true);
     expect(purge.accountUseCount(store.accountDb, key, 'operation')).toBe(1);
     await expect(acc.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
     writeChatgptAuth(lastHome, 'old@example.com', 'ws-1', 'pro');
     procRef.close(0);
-    await vi.waitFor(() => expect(acc.getLogin(st.loginId).status).toBe('done'));
+    expect((await flows!.wait(st, 'done')).accountId).toBe(key.id);
     expect(acc.isLoggingIn(key.id)).toBe(false);
     expect(purge.accountUseCount(store.accountDb, key)).toBe(0);
     expect(store.accountDb.get(key)).toMatchObject({ generation: generation + 1, observation: { planType: 'pro' } });
@@ -399,7 +407,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(readAuthJsonMeta(existingDir)?.planType).toBe('pro');
   });
 
-  it.each(['停用再启用', '移除', '运行中', '常驻池占用', '取消', '进程报错', 'SQL 失败', '提交前换代', '回滚失败'])('重登换入后%s，回滚凭据且迟到事件不能提交', async (mode) => {
+  it.each(['停用再启用', '移除', '运行中', '常驻池占用', '取消', '进程报错', 'SQL 失败', '提交前换代', '回滚失败'])('重登换入后%s，原子提交或回滚且迟到事件不能重复提交', async (mode) => {
     const proc = makeFakeProc();
     let temp = '';
     let running = 0;
@@ -416,8 +424,9 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const file = path.join(dir, 'auth.json');
     const original = fs.readFileSync(file);
     db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
-    const job = acc.startLogin({ method: 'deviceAuth', accountId: key.id });
-    writeChatgptAuth(temp, 'after@example.com', 'second');
+    const job = await begin({ method: 'deviceAuth', accountId: key.id });
+    writeChatgptAuth(temp, 'before@example.com', 'first', 'pro');
+    let cancelled: ReturnType<NonNullable<typeof flows>['facade']['cancelLogin']> | undefined;
     let revision = db.revision;
     let locked = false;
     const rename = fs.promises.rename;
@@ -434,7 +443,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       } else if (mode === '运行中') {
         running = 1;
       } else if (mode === '取消') {
-        acc.cancelLogin(job.loginId);
+        cancelled = flows!.facade.cancelLogin(job);
       } else if (mode === '进程报错') {
         proc.proc.emit('error', new Error('private-failure'));
       }
@@ -457,11 +466,19 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     }
     try {
       proc.close(0);
-      await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe('failed'));
+      const result = await flows!.wait(job, mode === '取消' ? 'done' : 'failed');
       proc.proc.emit('close', 0);
       expect(switched).toBe(true);
       expect(locked).toBe(true);
       expect(purge.accountUseCount(db, key)).toBe(0);
+      if (mode === '取消') {
+        // 已进入原子提交，门面等待提交完成，不在凭据换入中途撤销。
+        expect((await cancelled)?.status).toBe('done');
+        expect(db.get(key)?.generation).toBe(2);
+        expect(readAuthJsonMeta(dir)?.planType).toBe('pro');
+        expect(fs.readdirSync(dir).filter(name => name.startsWith('.login-'))).toEqual([]);
+        return;
+      }
       if (mode === '运行中' || mode === '常驻池占用') expect(resetAccount).toHaveBeenCalledTimes(1);
       if (['SQL 失败', '提交前换代', '回滚失败'].includes(mode)) {
         expect(write).toHaveBeenCalledTimes(1);
@@ -470,7 +487,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(db.revision).toBe(revision);
       expect(db.get(key)?.observation).toBeUndefined();
       const backups = fs.readdirSync(dir).filter(name => name.startsWith('.login-'));
-      const error = acc.getLogin(job.loginId).error;
+      const error = result.error;
       if (mode === '回滚失败') {
         expect(error).toBe('更新登录失败，无法确认原凭据已完整恢复，请检查账号目录');
         expect(backups).toHaveLength(1);
@@ -478,10 +495,9 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       } else {
         expect(backups).toEqual([]);
         expect(fs.readFileSync(file).equals(original)).toBe(true);
-        expect(error).toBe(mode === '取消' ? '已取消'
-          : mode === '进程报错' ? '启动登录进程失败' : '更新登录凭据失败');
+        expect(error).toBe(mode === '进程报错' ? '启动登录进程失败' : '更新登录凭据失败');
       }
-      expect(acc.currentLogin()).toBeNull();
+      expect(flows!.facade.listLogins()).toEqual([]);
     } finally {
       write.mockRestore();
       spy.mockRestore();
@@ -502,21 +518,21 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const dir = path.join(root, key.id);
     writeChatgptAuth(dir, 'before@example.com', 'first');
     store.accountDb.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
-    const start = () => acc.startLogin({ method: 'deviceAuth', accountId: key.id });
-    expect(start).toThrow(expect.objectContaining({ status: 409 }));
+    const input = { method: 'deviceAuth', accountId: key.id };
+    expect((await flows!.wait(flows!.start(input), 'failed')).error).toContain('任务正在执行');
     running = 0;
     store.setAccountDisabled('codex', key.id, true);
-    expect(start).toThrow(expect.objectContaining({ status: 409 }));
+    expect((await flows!.wait(flows!.start(input), 'failed')).error).toContain('停用');
     expect(spawnLogin).not.toHaveBeenCalled();
     store.setAccountDisabled('codex', key.id, false);
-    const job = start();
-    writeChatgptAuth(temp, 'after@example.com', 'second');
+    const job = await begin(input);
+    writeChatgptAuth(temp, 'before@example.com', 'first', 'pro');
     store.setAccountDisabled('codex', key.id, true);
     store.setAccountDisabled('codex', key.id, false);
     const rename = vi.spyOn(fs.promises, 'rename');
     try {
       proc.close(0);
-      expect(acc.getLogin(job.loginId).status).toBe('failed');
+      await flows!.wait(job, 'failed');
       expect(rename).not.toHaveBeenCalled();
       expect(readAuthJsonMeta(dir)?.email).toBe('before@example.com');
     } finally {
@@ -675,11 +691,11 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
 
     // 默认目录还不存在时登录：先建目录和最小配置，再放入凭据
     fs.rmSync(defaultHome, { recursive: true, force: true });
-    const st = acc.startLogin({ method: 'deviceAuth', accountId: 'default' });
+    const st = await begin({ method: 'deviceAuth', accountId: 'default' });
     expect(lastHome).not.toBe(defaultHome);
     writeChatgptAuth(lastHome, 'main@example.com', 'ws-main');
     procRef.close(0);
-    await vi.waitFor(() => expect(acc.getLogin(st.loginId).status).toBe('done'));
+    expect((await flows!.wait(st, 'done')).accountId).toBe('default');
     expect(readAuthJsonMeta(defaultHome)?.email).toBe('main@example.com');
     expect(fs.existsSync(path.join(defaultHome, 'config.toml'))).toBe(true);
     expect(acc.loggedIn('default')).toBe(true);
@@ -700,17 +716,27 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const before = db.get(key)!;
     const revision = db.revision;
     const at = advance(10);
+    if (mode === '隐藏后换号') {
+      expect(() => flows!.start({ method: 'deviceAuth', accountId: key.id })).toThrow('账号不存在');
+      expect(db.get(key)).toEqual(before);
+      expect(db.revision).toBe(revision);
+      expect(readAuthJsonMeta(baseHome)?.accountId).toBe('ws-first');
+      expect(home).toBe('');
+      return;
+    }
     const job = mode === 'API Key'
-      ? acc.startLogin({ method: 'apiKey', accountId: key.id, apiKey: 'synthetic-private-key' })
-      : acc.startLogin({ method: 'deviceAuth', accountId: key.id });
+      ? await begin({ method: 'apiKey', accountId: key.id, apiKey: 'synthetic-private-key' })
+      : await begin({ method: 'deviceAuth', accountId: key.id });
     await expect(acc.switchTo(key.id)).rejects.toThrow('正在登录');
     if (mode === '无效凭据') fs.writeFileSync(path.join(home, 'auth.json'), '{');
     else if (mode === 'API Key') writeApiKeyAuth(home, 'synthetic-private-key');
     else if (mode === '同号') writeChatgptAuth(home, 'first@example.com', 'ws-first', 'pro');
     else writeChatgptAuth(home, 'second@example.com', 'ws-second', 'pro');
     proc.close(0);
-    await vi.waitFor(() => expect(acc.getLogin(job.loginId).status).toBe(mode === '无效凭据' ? 'failed' : 'done'));
-    if (mode === '无效凭据') {
+    const rejected = mode === '无效凭据' || mode === '换号';
+    const result = await flows!.wait(job, rejected ? 'failed' : 'done');
+    if (rejected) {
+      if (mode !== '无效凭据') expect(result.error).toBe('登录的不是同一个账号');
       expect(db.revision).toBe(revision);
       expect(db.get(key)).toEqual(before);
       expect(computeCodexIdentityHash(readAuthJsonMeta(baseHome)!) === before.identityHash).toBe(true);
@@ -1266,7 +1292,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       if (mode === '更新观测') db.write([{ op: 'observe', key, generation: 1, value: {
         at: 1_700_000_000_001, login: { status: 'loggedOut' }, authMode: 'chatgpt',
       } }]);
-      if (mode === '重登') acc.startLogin({ method: 'deviceAuth', accountId: key.id });
+      if (mode === '重登') await begin({ method: 'deviceAuth', accountId: key.id });
       if (mode === '关闭') acc.dispose();
       const revision = db.revision;
       await pending;
@@ -1618,10 +1644,10 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     await expect(acc.testAccount('default')).rejects.toMatchObject(denied);
     expect(() => acc.runResetProbe('default')).toThrow(blocked);
     expect(() => acc.setResetProbe('default', true)).toThrow(blocked);
-    expect(() => acc.startLogin({ method: 'deviceAuth', accountId: 'codex001' })).toThrow(blocked);
+    expect((await flows!.wait(flows!.start({ method: 'deviceAuth', accountId: 'codex001' }), 'failed')).error).toBe(blocked);
     expect([readRateLimits, runTest, spawnLogin].map(f => f.mock.calls.length)).toEqual([0, 0, 0]);
 
-    acc.cancelLogin(acc.startLogin({ method: 'deviceAuth' }).loginId);
+    await flows!.facade.cancelLogin(await begin({ method: 'deviceAuth' }));
     expect(spawnLogin).toHaveBeenCalledTimes(1);
     blocked = undefined;
     expect(await acc.refreshSnapshot('default', 1, signal)).toBe(true);
@@ -1725,7 +1751,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const other = purge.acquireAccountUse(peer.accountDb, { family: 'agy', id: key.id });
     const check = async () => {
       await expect(acc.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
-      expect(() => acc.startLogin({ method: 'deviceAuth', accountId: key.id })).toThrow(/正在执行/);
+      expect((await flows!.wait(flows!.start({ method: 'deviceAuth', accountId: key.id }), 'failed')).error).toMatch(/正在执行/);
       expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 1 });
       expect(db.get(key)?.removedAt).toBeNull();
       expect(stopAccount).not.toHaveBeenCalled();
@@ -1881,11 +1907,17 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(acc.list().list.map((x) => x.id)).toEqual(['bbbb2222']);
     writeChatgptAuth(baseHome, 'newlocal@example.com', 'ws-new', 'plus');
     expect(acc.list().list.map((x) => x.id)).toEqual(['default', 'bbbb2222']);
+
+    // 没指定当前账号时默认落到本机账号；它被停用后改用下一个可用的。
+    store.state.codexAccounts.active = null;
+    expect(acc.activeId()).toBe('default');
+    store.setAccountDisabled('codex', 'default', true);
+    expect(acc.activeId()).toBe('bbbb2222');
   });
 });
 
 describe('HTTP 路由与 Manager codex 路线选择', () => {
-  it('/api/codex-accounts* 与 /api/delegate/models?backend=codex 路由及 Manager routeStatus', async () => {
+  it('/api/delegate/models?backend=codex 路由及 Manager routeStatus', async () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const workspaces = new Workspaces(store);
     const dots = new DotState(store);
@@ -1943,8 +1975,6 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
       workspaces,
       sessions,
       manager,
-      account: { get: async () => null },
-      codexAccounts,
       delegateModels: async (_cwd, _refresh, backend) => {
         if (backend === 'codex') return fakeCodexBackend.models({ cwd: _cwd });
         throw new Error('not configured');
@@ -1962,10 +1992,6 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
     port = (srv.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
     try {
-      const accList = (await (await fetch(`${base}/api/codex-accounts`)).json()) as any;
-      expect(accList.installed).toBe(true);
-      expect(accList.list[0].id).toBe('default');
-
       const models = (await (await fetch(`${base}/api/delegate/models?backend=codex`)).json()) as any;
       expect(models.models[0].efforts).toContain('ultra');
 

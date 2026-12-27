@@ -1,4 +1,4 @@
-import { DIRECT_NAMESPACE_ID, type AccountPlace, type AccountRef, type Route } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, hasImplicitHostDefault, isMainEngineId, supportsVm, type AccountPlace, type AccountRef, type Route } from '@cosyee/shared';
 import {
   EngineFault, fault, type EgressBindings, type RouteResolver,
 } from '../engine/contract.js';
@@ -6,10 +6,6 @@ import type { Configuration } from '../egress/store.js';
 
 export type { AccountPlace, Route } from '@cosyee/shared';
 export type { RouteResolver } from '../engine/contract.js';
-
-/** 暂不支持在虚拟机里运行的引擎名单；名单切换生效在 7b，此处仅供新位置解析器使用 */
-export const ROUTE_HOST_ONLY_ENGINES: ReadonlySet<string> = new Set(['codex', 'pi', 'dsh', 'codebuddy']);
-const DEFAULT_HOST_ENGINES: ReadonlySet<string> = new Set(['claude']);
 
 export interface RouteResolverDeps {
   /**
@@ -30,8 +26,6 @@ export interface RouteResolverDeps {
   nodeIdOfNamespace?(namespaceId: string): string | null | undefined;
   /** 网络配置损坏或不可用时返回原因；有值时只影响虚拟机账号，本机账号照常解析 */
   networkProblem?(): string | null | undefined;
-  /** 只能本机运行的引擎名单，默认 ROUTE_HOST_ONLY_ENGINES */
-  hostOnlyEngines?: ReadonlySet<string>;
 }
 
 /** 从拓扑配置中解析分组对应的真实节点编号；分组无节点或节点已删时返回 null */
@@ -49,7 +43,6 @@ function refKey(ref: AccountRef): string {
 }
 
 export function createRouteResolver(deps: RouteResolverDeps): RouteResolver {
-  const hostOnly = deps.hostOnlyEngines ?? ROUTE_HOST_ONLY_ENGINES;
   const listeners = new Set<(refs: AccountRef[]) => void>();
   const pending = new Map<string, AccountRef>();
   let scheduled = false;
@@ -101,10 +94,11 @@ export function createRouteResolver(deps: RouteResolverDeps): RouteResolver {
 
   return {
     routeOf(ref: AccountRef): Route {
+      if (!isMainEngineId(ref.type)) throw fault('UNSUPPORTED', '未登记的引擎类型');
       const place = deps.placeOf(ref);
       if (place === undefined) {
         // 默认 Claude 账号（没有目录行的本机登录）按本机处理，不报“账号不存在”。
-        if (ref.accountId === 'default' && DEFAULT_HOST_ENGINES.has(ref.type)) return { place: 'host' };
+        if (ref.accountId === 'default' && hasImplicitHostDefault(ref.type)) return { place: 'host' };
         throw fault('ACCOUNT_NOT_FOUND', '账号不存在');
       }
       if (place === null) {
@@ -114,7 +108,7 @@ export function createRouteResolver(deps: RouteResolverDeps): RouteResolver {
         // 本机账号一律走本机；旧节点绑定或网络配置损坏均不影响本机账号解析。
         return { place: 'host' };
       }
-      if (hostOnly.has(ref.type)) {
+      if (!supportsVm(ref.type)) {
         throw fault('UNSUPPORTED', `引擎 ${ref.type} 暂不支持在虚拟机中运行`);
       }
 

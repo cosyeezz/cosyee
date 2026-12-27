@@ -1,42 +1,14 @@
 import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
-import type { AccountDisplayGroupRequest, AccountKey, AccountMutationResult, AccountSnapshot } from '@cosyee/shared';
+import type { AccountKey, AccountMutationResult, AccountSnapshot } from '@cosyee/shared';
 import { isAccountDeltaChain } from '@cosyee/shared';
-import { advanceAuthEpoch, api, setAccountReplyHandler, socket } from './api';
+import { advanceAuthEpoch, api, socket } from './api';
 import { createAccountStore } from './accountStore';
 
 const store = createAccountStore(() => api.accountSnapshot());
 
-function bindReplies() {
-  const receive = (result: AccountMutationResult | null) => {
-    // 旧回执没有版本。reconnect 跳过未启用的缓存并合并在途补读。
-    if (!result || !Number.isSafeInteger(result.revision) || result.revision < 0) return store.reconnect();
-    const current = store.getSnapshot()?.revision;
-    if (current !== undefined && current >= result.revision) return;
-    const { delta, deltas, revision } = result;
-    if (deltas === undefined) {
-      if (delta?.revision === revision) store.apply(delta);
-      else store.reconnect();
-      return;
-    }
-    // 先校验整条版本链，不接受乱序、截断或只覆盖末尾的序列。WS 可能已经交付前缀。
-    if (delta !== null || !isAccountDeltaChain(deltas, revision)) return store.reconnect();
-    const start = current === undefined ? -1 : deltas.findIndex(frame => frame.baseRevision === current);
-    if (start < 0) return store.reconnect();
-    for (let i = start; i < deltas.length && receive === activeReply; i++) {
-      store.apply(deltas[i]);
-      // store 对集合键无效的帧已触发补读，不继续提交尾帧。
-      if ((store.getSnapshot()?.revision ?? -1) < deltas[i].revision) break;
-    }
-  };
-  setAccountReplyHandler(receive);
-  return receive;
-}
-
-let activeReply = bindReplies();
 export const accountStore = {
   ...store,
   clear() {
-    activeReply = bindReplies();
     store.clear();
     advanceAuthEpoch();
   },
@@ -88,15 +60,32 @@ export function useAppAccountSnapshot(home: string | undefined, authCycle = 0) {
   return useAccountSnapshot(key !== undefined && key === accountKey);
 }
 
-async function applyReply(request: Promise<AccountMutationResult>, refresh = false): Promise<void> {
-  const handler = activeReply;
-  const result = await request;
-  if (handler !== activeReply) throw new Error('账号缓存已清空');
-  handler(result);
-  if (handler !== activeReply) throw new Error('账号缓存已清空');
-  if (refresh && result.refreshed === false) throw new Error('本次未能刷新，请稍后重试');
+// 管理写入和额度刷新共用一份增量校验。WS 可能已交付前缀，订阅通知也可能清掉当前身份。
+export function mergeAccountReceipt(result: AccountMutationResult, generation: number, cache = accountStore) {
+  const revision = cache.getSnapshot()?.revision;
+  if (revision === undefined) return;
+  if (!Number.isSafeInteger(result.revision) || result.revision < 0) return cache.reconnect();
+  if (revision >= result.revision) return;
+  const { delta, deltas } = result;
+  if (deltas === undefined) {
+    if (delta?.revision === result.revision) cache.apply(delta);
+    else cache.reconnect();
+  } else {
+    if (delta !== null || !isAccountDeltaChain(deltas, result.revision)) return cache.reconnect();
+    const start = deltas.findIndex(frame => frame.baseRevision === revision);
+    if (start < 0) return cache.reconnect();
+    for (let i = start; i < deltas.length; i++) {
+      cache.apply(deltas[i]);
+      if (generation !== cache.getGeneration() || (cache.getSnapshot()?.revision ?? -1) < deltas[i].revision) break;
+    }
+  }
+  if (generation !== cache.getGeneration()) throw new Error('账号缓存已清空');
 }
 
-export const refreshAccount = ({ family, id }: AccountKey): Promise<void> => applyReply(api.refreshAccount({ family, id }), true);
-export const changeDisplayGroup = (body: AccountDisplayGroupRequest): Promise<void> => applyReply(api.changeDisplayGroup(body));
-export const purgeAccount = ({ family, id }: AccountKey): Promise<void> => applyReply(api.purgeAccount({ family, id, confirm: 'purge' }));
+export async function refreshAccount({ family, id }: AccountKey): Promise<void> {
+  const generation = accountStore.getGeneration();
+  const result = await api.refreshAccount({ family, id });
+  if (generation !== accountStore.getGeneration()) throw new Error('账号缓存已清空');
+  mergeAccountReceipt(result, generation);
+  if (result.refreshed === false) throw new Error('本次未能刷新，请稍后重试');
+}

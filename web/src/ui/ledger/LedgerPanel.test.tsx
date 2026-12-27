@@ -3,15 +3,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
-  AccountList,
-  AgyAccountList,
-  CodexAccountList,
   LedgerWindowDetail,
   LedgerWindowList,
   LedgerWindowSummary,
 } from '@cosyee/shared';
 import { api } from '../../core/api';
-import { AccountManager } from '../sidebar/AccountManager';
+import { ManageDialog } from '../manage/ManageDialog';
+import { createMockManageClient } from '../../dev/manage/mock';
 import { managerRowOf, menuItem, openRowMenu, rowAct } from '../sidebar/managerTestUtils';
 import {
   availableKinds,
@@ -246,67 +244,24 @@ describe('LedgerPanel', () => {
     expect(document.body.textContent).toContain('400K');
   });
 
-  it('AccountManager 的各类账号卡片均提供用量入口，点开总用量并预选该账号', async () => {
+  it('统一管理的各类账号卡片均提供用量入口，点开总用量并预选该账号', async () => {
     const listSpy = vi.spyOn(api, 'ledgerWindows').mockResolvedValue({ enabled: true, windows: [] });
     const summarySpy = vi.spyOn(api, 'ledgerSummary').mockImplementation((range) => Promise.resolve(mockLedgerSummary(range, NOW, true)));
     vi.spyOn(api, 'components').mockResolvedValue({ list: [] });
 
-    const data: AccountList = {
-      login: null,
-      list: [
-        { id: 'c1', label: '', name: 'ClaudeUser', plan: 'Pro', loggedIn: true, active: true, isDefault: true },
-        { id: 'k1', label: 'KiroUser', name: 'KiroUser', plan: null, loggedIn: true, active: false, isDefault: false, kiro: { method: 'builderId', proxy: 'ready', error: null, credential: 'ok' } },
-      ],
-    };
-    const agyData: AgyAccountList = {
-      installed: true,
-      login: null,
-      list: [{ id: 'g1', label: 'AgyUser', email: 'a@b.com', quota: null, plan: 'Pro', loggedIn: true, active: true, isDefault: false, running: 0 }],
-    };
-    const codexData: CodexAccountList = {
-      installed: true,
-      login: null,
-      list: [{ id: 'x1', label: 'CodexUser', email: 'c@d.com', plan: 'plus', planType: 'plus', authMode: 'chatgpt', loggedIn: true, active: true, isDefault: false, running: 0, quota: null }],
-    };
-
-    mount(
-      <AccountManager
-        data={data}
-        agyData={agyData}
-        codexData={codexData}
-        error={null}
-        quotas={{ c1: { status: 'none' } }}
-        kiroBalances={{ k1: { status: 'fail' } }}
-        now={NOW}
-        version={1}
-        agySwitching={null}
-        codexSwitching={null}
-        covered={false}
-        onClose={() => {}}
-        onAdd={() => {}}
-        onRelogin={() => {}}
-        onEditApi={() => {}}
-        onRename={async () => true}
-        onRemove={() => {}}
-        onDedupe={async () => ({ removed: 0, skipped: 0 })}
-        onSwitchAgy={() => {}}
-        onReloginAgy={() => {}}
-        onRenameAgy={async () => true}
-        onRemoveAgy={() => {}}
-        onDedupeAgy={async () => ({ removed: 0, skipped: 0 })}
-        onSwitchCodex={() => {}}
-        onReloginCodex={() => {}}
-        onRenameCodex={async () => true}
-        onRemoveCodex={() => {}}
-        onDedupeCodex={async () => ({ removed: 0, skipped: 0 })}
-      />,
-    );
+    const client = createMockManageClient();
+    const names = { claude: 'ClaudeUser', kiro: 'KiroUser', agy: 'AgyUser', codex: 'CodexUser' };
+    const accounts = await client.listAccounts();
+    const codex = accounts.find(a => a.kind === 'codex')!;
+    client.listAccounts = async () => [...accounts, { ...codex, kind: 'agy', family: 'agy', id: 'g1' }];
+    client.getAccountDisplayMeta = kind => ({ title: names[kind as keyof typeof names] ?? kind });
+    mount(<ManageDialog client={client} onClose={() => {}} />);
     await flush();
 
     // 用量入口在每个账号行「⋯」菜单的「用量」项里（各服务商在左侧导航里切换）
     const usageTitle = async (provider: string, name: string) => {
       await openRowMenu(managerRowOf(provider, name)!);
-      const title = menuItem('用量')?.title;
+      const title = menuItem('查看用量')?.title;
       act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
       await flush();
       return title;
@@ -316,13 +271,13 @@ describe('LedgerPanel', () => {
     expect(await usageTitle('Antigravity', 'AgyUser')).toBe('查看「AgyUser」用量');
     expect(await usageTitle('Codex', 'CodexUser')).toBe('查看「CodexUser」用量');
 
-    await rowAct(managerRowOf('Codex', 'CodexUser')!, '用量');
+    await rowAct(managerRowOf('Codex', 'CodexUser')!, '查看用量');
 
     expect(summarySpy).toHaveBeenCalledWith('7d');
     expect(document.querySelector('.cz-uov')).not.toBeNull();
     // 预选账号本期没有请求：仍选中它并嵌入它的额度窗口
     expect(document.querySelector('.cz-uov__title')?.textContent).toBe('CodexUser');
-    expect(listSpy).toHaveBeenCalledWith({ backend: 'codex', account: 'x1' });
+    expect(listSpy).toHaveBeenCalledWith({ backend: 'codex', account: 'acc-codex-1' });
     expect(document.querySelector('.cz-ledger.is-bare')).not.toBeNull();
   });
 });

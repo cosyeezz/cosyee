@@ -146,11 +146,8 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     const dir = await mkdtemp(join(tmpdir(), 'cosyee-rp-reads-'));
     temps.push(dir);
 
-    const route = createRouteResolver({
-      placeOf: () => 'vm',
-      hostOnlyEngines: new Set(), // 本测试专门验证任意 7 类若在 VM 中走 driver({ startVm: false }) 都不会拉起 VM
-      bindings: { namespaceOf: () => DIRECT_NAMESPACE_ID, onChange: () => () => {} },
-    });
+    // 假路由仅验证七类驱动后台读取都不会拉起 VM。
+    const route = { routeOf: () => ({ place: 'vm', via: 'direct' } as const), onChange: () => () => {} };
 
     const sampleModels = (type: string): EngineModel[] => [{ id: `${type}-model-1`, label: `${type} Model`, efforts: ['medium'] }];
     const makeDriver = (type: string): EngineDriver => ({

@@ -9,7 +9,7 @@ import {
 } from '../server/src/engine/contract.ts';
 import { StartAttempt, trackStartSpawn } from '../server/src/engine/runtime/startAttempt.ts';
 import { processes } from './process.ts';
-import { listenLoopback, serveLogin, serveWrappers } from './ports.ts';
+import { listenLoopback, serveLogin, serveWrappers, skillListener } from './ports.ts';
 import { serveNamespaceTunnel } from './egress-guest.ts';
 import type { MihomoUpstream } from '../server/src/egress/entry/protocol.ts';
 
@@ -19,6 +19,7 @@ export interface Launch {
   machine: string;
   cli: NonNullable<DriverContext['cli']>;
   ports: number[];
+  skillPort?: number;
   uid: number;
   gid: number;
   loopbackAddress: string;
@@ -157,7 +158,8 @@ export async function start(link: Link, spec: Launch, createDriver: Factory) {
       }
       cleanups.push(serveNamespaceTunnel(link, { namespaces }));
     }
-    for (const port of spec.ports) cleanups.push(await listenLoopback(link, port, spec.loopbackAddress));
+    for (const port of spec.ports) cleanups.push(port === spec.skillPort
+      ? skillListener(link, port, spec.loopbackAddress) : await listenLoopback(link, port, spec.loopbackAddress));
     cleanups.push(serveLogin(link));
     if (spec.accelerate) cleanups.push(await serveWrappers(link));
     cleanups.push(await bindDriver(link, createDriver, {

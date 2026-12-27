@@ -607,7 +607,6 @@ export async function createMatrixHarness(waitForEnv = false) {
   const piAccountsStub = {
     list: () => ({
       installed: true,
-      login: null,
       list: [
         { id: 'acc-first', label: 'First', loggedIn: true, disabled: false, delegateDefault: false },
         { id: 'acc-main', label: 'Main', loggedIn: true, disabled: false, delegateDefault: true },
@@ -615,6 +614,7 @@ export async function createMatrixHarness(waitForEnv = false) {
       ],
     }),
     loggedIn: (id: string) => ['acc-first', 'acc-main', 'acc-delegate'].includes(id),
+    isLoggingIn: () => false,
     accountFor: (id: string) => {
       if (id === 'acc-first') return { id, dir: dirs.pi.first };
       if (id === 'acc-main') return { id, dir: dirs.pi.main };

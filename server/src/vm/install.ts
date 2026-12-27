@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { satisfies, valid } from 'semver';
@@ -47,6 +47,11 @@ function parseNet(net: string): { mode: 'netns' | 'nsenter'; target: string } {
 // No account mounts or login environment during installation. Never run package scripts as root.
 const install = String.raw`
 set -euo pipefail
+stage=/opt/engine/stage.$0
+mkdir -m 700 "$stage"
+trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 130' TERM INT HUP
+echo $$ > "$stage/pid"
 prefix=$1
 bin=$2
 kind=$3
@@ -55,8 +60,6 @@ net_target=$5
 exec 9>/opt/engine/install.lock
 flock 9
 test ! -x "$prefix/bin/$bin" || exit 0
-stage=$(mktemp -d /opt/engine/stage.XXXXXXXX)
-trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/cli" "$stage/home"
 chown 65534:65534 "$stage/cli" "$stage/home"
 chmod 711 "$stage"
@@ -64,7 +67,9 @@ as_user() {
   setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env -i HOME="$stage/home" PATH=/usr/local/bin:/usr/bin:/bin "$@"
 }
 as_net_user() {
-  if test "$net_mode" = netns; then
+  if test "$net_mode" = vm; then
+    as_user "$@"
+  elif test "$net_mode" = netns; then
     ip netns exec "$net_target" setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env -i HOME="$stage/home" PATH=/usr/local/bin:/usr/bin:/bin "$@"
   elif test "$net_mode" = nsenter; then
     nsenter --net="$net_target" -- setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env -i HOME="$stage/home" PATH=/usr/local/bin:/usr/bin:/bin "$@"
@@ -74,13 +79,13 @@ as_net_user() {
 }
 if test "$kind" = npm; then
   preunpack=""
-  as_net_user npm install --prefix "$stage/cli" --global --ignore-scripts --no-audit --no-fund -- "$6"
+  as_net_user npm install --prefix "$stage/cli" --global --ignore-scripts --no-audit --no-fund -- "$6" || exit 41
 else
-  as_net_user curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 536870912 --speed-limit 1024 --speed-time 60 --max-time 720 -o "$stage/home/archive" -- "$6"
+  as_net_user curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 536870912 --speed-limit 1024 --speed-time 60 --max-time 720 -o "$stage/home/archive" -- "$6" || exit 41
   if test "$7" = sha512; then
-    echo "$8  $stage/home/archive" | sha512sum -c --status
+    echo "$8  $stage/home/archive" | sha512sum -c --status || exit 42
   elif test "$7" = sha256; then
-    echo "$8  $stage/home/archive" | sha256sum -c --status
+    echo "$8  $stage/home/archive" | sha256sum -c --status || exit 42
   else
     exit 1
   fi
@@ -157,27 +162,62 @@ PY
   chmod -R a+rX,go-w "$stage/cli/runtime"
 fi
 mv -T "$stage/cli" "$prefix"
-if test "$preunpack" = kiro-runtime; then
-  for old in /opt/engine/cli-*; do
-    test -d "$old" && test "$old" != "$prefix" && test -x "$old/bin/$bin" && rm -rf -- "$old" || true
-  done
-fi
 `;
 
-export async function installCli(vm: VmHost, spec: GuestInstall, net: string) {
+export function cliRoot(spec: GuestInstall) {
   checkInstall(spec);
-  const parsedNet = parseNet(net);
-  const root = '/opt/engine/cli-' + digest(JSON.stringify(spec));
+  return '/opt/engine/cli-' + digest(JSON.stringify(spec));
+}
+
+export async function checkCli(vm: VmHost, spec: GuestInstall, signal?: AbortSignal) {
+  const target = cliRoot(spec);
+  const result = await vm.exec(['bash', '-ec', `
+if test -x "$1/bin/$2"; then echo "$1"; exit; fi
+best=''
+for dir in /opt/engine/cli-*; do
+  [[ $dir =~ ^/opt/engine/cli-[a-f0-9]{64}$ ]] || continue
+  if test -x "$dir/bin/$2" && { test -z "$best" || test "$dir" -nt "$best"; }; then best=$dir; fi
+done
+echo "$best"`, 'check-cli', target, spec.bin], { signal, timeoutMs: 10000 });
+  const root = result.stdout.trim();
+  if (result.code || (root && !/^\/opt\/engine\/cli-[a-f0-9]{64}$/.test(root))) throw fault('ENGINE_UNAVAILABLE', '检查命令行失败');
+  return { state: !root ? 'missing' : root === target ? 'current' : 'old', root } as const;
+}
+
+export class CliInstallError extends Error {
+  constructor(readonly phase: 'download' | 'verify') {
+    super(phase === 'download' ? '命令行下载失败，请检查网络后重试' : '安装包校验失败，请重试');
+  }
+}
+
+export async function installCli(vm: VmHost, spec: GuestInstall, net: string | null, signal?: AbortSignal) {
+  const root = cliRoot(spec);
+  const parsedNet = net === null ? { mode: 'vm', target: '-' } : parseNet(net);
   const args = spec.kind === 'npm'
     ? [spec.package + '@' + spec.version]
     : [spec.url, spec.sha512 ? 'sha512' : 'sha256', spec.sha512 ?? spec.sha256!,
       ...(spec.preunpack ? [spec.member ?? '', spec.preunpack] : spec.member ? [spec.member] : [])];
-  const result = await vm.exec(
-    ['bash', '-c', install, 'install', root, spec.bin, spec.kind, parsedNet.mode, parsedNet.target, ...args],
-    // 归档较大；留在整次启动的 15 分钟之内
-    { timeoutMs: spec.kind === 'archive' ? 840_000 : 600_000 },
-  );
-  if (result.code) throw fault('ENGINE_UNAVAILABLE', '虚拟机 CLI 安装或校验失败');
+  const id = randomUUID();
+  signal?.throwIfAborted();
+  try {
+    const result = await vm.exec(
+      ['setsid', '--wait', 'bash', '-c', install, id, root, spec.bin, spec.kind, parsedNet.mode, parsedNet.target, ...args],
+      { signal, timeoutMs: spec.kind === 'archive' ? 840_000 : 600_000 },
+    );
+    if (result.code === 41) throw new CliInstallError('download');
+    if (result.code === 42) throw new CliInstallError('verify');
+    if (result.code) throw fault('ENGINE_UNAVAILABLE', '虚拟机 CLI 安装或校验失败');
+  } catch (err) {
+    // wsl.exe 退出不保证客体进程退出；只收掉本次独立进程组和暂存目录。
+    await vm.exec(['bash', '-c', `
+if read -r pid < "$1/pid" && [[ $pid =~ ^[0-9]+$ ]] && grep -Fq -- "$2" /proc/"$pid"/cmdline; then
+  kill -TERM -- -"$pid" || :
+  sleep .2
+  kill -KILL -- -"$pid" || :
+fi
+rm -rf -- "$1"`, 'cleanup-cli', '/opt/engine/stage.' + id, id], { timeoutMs: 5000 }).catch(() => {});
+    throw err;
+  }
   return { root, command: '/cli/bin/' + spec.bin, version: spec.version };
 }
 

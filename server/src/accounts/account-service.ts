@@ -12,7 +12,8 @@ import {
 import { AccountCollector, type AccountCollectorDeps, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
-import { isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
+import { familyHasVmDirectory, ownsVmDirectory, vmAccountRoot } from './isolated.js';
+import { kindOfRecord } from './record-kind.js';
 import { fullSample } from './account-observation.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import type { KiroRuntime } from './subagent-accounts.js';
@@ -205,6 +206,7 @@ export class AccountService implements AccountSnapshots {
   }
 
   snapshot(): AccountSnapshot { return this.ready().snapshot(); }
+  topologyAccounts() { return this.ready().topologyAccounts(); }
   activeId(family: AccountFamily): string | null { return this.ready().activeId(family); }
   activeClaudeDir(): string | null { return this.ready().activeClaudeDir(); }
   subagentModelSource(key: AccountKey) { return this.ready().subagentModelSource(key); }
@@ -350,17 +352,19 @@ export class AccountService implements AccountSnapshots {
       const o = row.observation;
       const wallet = family === 'dsh';
       const observed = (o?.login.checkedAt ?? -1) > (before.observation?.login.checkedAt ?? -1);
+      // 虚拟机停机时不读登录，与下面取不到额度一样不算失败，否则开机后还要等完退避才更新。
+      const offline = () => !manual && ownsVmDirectory(kindOfRecord(row), row.dir);
       if (o?.login.status !== 'loggedIn' || family === 'pi' || (row.api && row.api.kind !== 'kiro')
-          || (o.authMode === 'apiKey' && (!wallet || o.origin))) return observed;
+          || (o.authMode === 'apiKey' && (!wallet || o.origin))) return observed || offline();
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。
       // DSH 仅首次播种登录；钱包请求自身核对凭据和身份哈希。
-      if (!observed && !wallet && (family !== 'claude' || seed)) return false;
+      if (!observed && !wallet && (family !== 'claude' || seed)) return offline();
       const { sample, at: fullAt } = fullSample(o);
       if (!immediate && !manual && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
         return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
       }
       if (family === 'claude') {
-        const isolated = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli');
+        const isolated = familyHasVmDirectory(family, row.dir);
         // 没发请求不是失败，返回 true 避免采集器进入失败退避，放开后才能马上再查。
         if (!isolated && this.deps.hostBlocked?.(id)) return true;
         if (!row.api && !this.subscriptionCurrent(row)) return false;
@@ -373,7 +377,7 @@ export class AccountService implements AccountSnapshots {
       if (!current()) return false;
       if (!await source.refreshSnapshot(id, generation, signal, manual)) {
         // 与上面的 Claude 一致：没配置网络或虚拟机没运行时取不到，不算失败
-        return !manual && family === 'agy' && isIsolatedDir(row.dir, 'agy');
+        return offline();
       }
       const saved = current()?.observation;
       return !!saved && (observed || saved.login.checkedAt !== o.login.checkedAt || saved.quota.checkedAt !== o.quota.checkedAt
@@ -662,7 +666,7 @@ export class AccountService implements AccountSnapshots {
   private async fetch(row: AccountRecord, signal: AbortSignal, manual: boolean): Promise<Sample | null> {
     const { id, generation } = row;
     const started = Date.now();
-    const isolated = isIsolatedDir(row.dir, 'claude') || isIsolatedDir(row.dir, 'kirocli');
+    const isolated = familyHasVmDirectory(row.family, row.dir);
     // 没有发出请求，不记成失败，保留原来的额度
     if (!isolated && this.deps.hostBlocked?.(id)) return null;
     let quota: Sample | undefined;
@@ -696,9 +700,9 @@ export class AccountService implements AccountSnapshots {
   private protection(row: Readonly<AccountRecord>): PurgeProtection {
     const { family, id, dir } = row;
     const key = { family, id };
-    const type = family === 'claude' && row.api?.kind === 'kiro' ? 'kirocli' : family;
-    const isolated = (type === 'claude' || type === 'agy' || type === 'kirocli') && isIsolatedDir(dir, type);
-    const root = isolated ? isolatedAccountsRoot(type) : roots[family]();
+    const kind = kindOfRecord(row);
+    const isolated = ownsVmDirectory(kind, dir);
+    const root = isolated ? vmAccountRoot(kind) : roots[family]();
     const ownsDirectory = !!dir && pathKey(normalizeDir(dir)) === pathKey(normalizeDir(path.join(root, id)));
     const kiro = family === 'claude' && row.api?.kind === 'kiro';
     const buddy = family === 'codebuddy' || row.api?.kind === 'codebuddy';

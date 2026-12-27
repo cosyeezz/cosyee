@@ -1,3 +1,4 @@
+import { kindOfRecord } from '../record-kind.js';
 import {
   familyOfKind,
   type AccountActionName,
@@ -11,7 +12,7 @@ import {
 } from '@cosyee/shared';
 import { fault } from '../../engine/contract.js';
 import { accountsRoot, baseClaudeHome } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -21,6 +22,7 @@ import {
 } from '../types.js';
 
 export interface ClaudeAdapterDeps {
+  isDirProtected: AccountAdapter['isDirProtected'];
   reloginProblem: AccountAdapter['reloginProblem'];
   rootDir?: (place: AccountPlace) => string;
   defaultAccountDir?: () => string;
@@ -32,10 +34,12 @@ export interface ClaudeAdapterDeps {
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  setResetProbe: (id: string, enabled: boolean) => void;
   resetProbe: (accountId: string) => Promise<unknown> | unknown;
 }
 
 export interface ApiAdapterDeps {
+  isDirProtected: AccountAdapter['isDirProtected'];
   reloginProblem: AccountAdapter['reloginProblem'];
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
@@ -45,6 +49,7 @@ export interface ApiAdapterDeps {
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  setApiTag: (id: string, tag: string | null) => void;
   updateModelMap: (accountId: string, payload: AccountActionPayloadMap['model-map']) => Promise<unknown> | unknown;
 }
 
@@ -54,9 +59,15 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: () => ({
+      command: '/cli/bin/claude', browser: 'vm', port: null,
+      site: (t, sites) => sites.loginSite(t.accountId, t.dir),
+      args: () => ['auth', 'login', '--claudeai'],
+      profile: (id, sites, place) => sites.loginProfile(id, place),
+    }),
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -79,22 +90,24 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
         supportsTest: true,
         supportsModels: true,
         actions: [
-          { name: 'reset-probe', label: '重置探测缓存' },
+          { name: 'reset-probe', label: '立即探测' },
+          { name: 'reset-probe-enabled', label: '开关探测' },
         ],
       };
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : accountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : accountsRoot();
     },
     defaultAccountDir() {
       return deps.defaultAccountDir ? deps.defaultAccountDir() : baseClaudeHome();
     },
     ownsRecord(record) {
-      return record.family === family && !record.api;
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
+    isDirProtected: deps.isDirProtected,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
@@ -103,6 +116,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps): AccountAdapter {
     fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
+      if (action === 'reset-probe-enabled') return deps.setResetProbe(accountId, (_payload as AccountActionPayloadMap['reset-probe-enabled']).enabled);
       if (action === 'reset-probe') {
         return deps.resetProbe(accountId);
       }
@@ -117,9 +131,10 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: () => null,
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -152,23 +167,25 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
         supportsModels: true,
         actions: [
           { name: 'model-map', label: '模型映射配置' },
+          { name: 'api-tag', label: '设置类型' },
         ],
       };
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : accountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : accountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'API 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
-      return record.family === family && record.api?.kind === 'api';
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
+    isDirProtected: deps.isDirProtected,
     beginLogin(ctx) {
-      const normalized = ctx.baseUrl === undefined ? { ...ctx, baseUrl: '' } : ctx;
+      const normalized = ctx.mode !== 'relogin' && ctx.baseUrl === undefined ? { ...ctx, baseUrl: '' } : ctx;
       return deps.beginLogin(normalized);
     },
     remove: deps.remove,
@@ -177,6 +194,7 @@ export function createApiAdapter(deps: ApiAdapterDeps): AccountAdapter {
     test: deps.test,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, payload: AccountActionPayloadMap[A]) {
+      if (action === 'api-tag') return deps.setApiTag(accountId, (payload as AccountActionPayloadMap['api-tag']).tag);
       if (action === 'model-map') {
         return deps.updateModelMap(accountId, payload as AccountActionPayloadMap['model-map']);
       }

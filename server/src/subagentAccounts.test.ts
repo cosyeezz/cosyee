@@ -1,18 +1,13 @@
-// 子代理账号（服务端）：持久化迁移与 sanitize、HTTP 接口、子代理配置空间隔离与共享链接、
+// 子代理账号（服务端）：持久化迁移与 sanitize、子代理配置空间隔离与共享链接、
 // 双向较新者胜凭据同步（含主空间登录中保护与 macOS 钥匙串 mock）、账号移除清理。
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AccountDelta } from '@cosyee/shared';
-import type { AccountSnapshots } from './accountSnapshotRoute.js';
-import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
 import { writeApiConfig } from './accounts/api-config.js';
 import { Accounts, DEFAULT_ID, type AccountsDeps } from './accounts/index.js';
 import { SUBAGENT_SHARED_DIRS, SUBAGENT_SHARED_FILES } from './accounts/links.js';
@@ -26,9 +21,8 @@ import {
   type KeychainAdapter,
 } from './accounts/subagent-space.js';
 import { claudeEnv, credStorageDirFor, setBeforeClaudeEnv } from './claude/bin.js';
-import { createHandler } from './http.js';
 import { setActiveConfigDir, subagentAccountDir } from './paths.js';
-import { StateStore, Workspaces } from './workspaces.js';
+import { StateStore } from './workspaces.js';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
 
@@ -149,17 +143,22 @@ function makeAccounts(opts: Pick<AccountsDeps, 'subagentSpace' | 'codebuddyInfo'
   return { store, accounts, events, proc: () => proc!, env: () => env! };
 }
 
-function addClaudeAccount(
+async function addClaudeAccount(
   a: ReturnType<typeof makeAccounts>,
   uuid: string,
   name: string,
   opts: { label?: string; expiresAt?: number; refreshToken?: string } = {},
 ) {
-  const login = a.accounts.startLogin({ label: opts.label ?? '' });
+  const { loginFacade } = await import('./accounts/managerLoginTestHelper.js');
+  const h = loginFacade('claude', a.accounts, a.store.accountDb);
+  const login = h.start({ label: opts.label ?? '' });
+  await vi.waitFor(() => expect(a.env()).toBeTruthy());
   const dir = a.env().CLAUDE_CONFIG_DIR!;
   writeLoginFiles(dir, uuid, name, { expiresAt: opts.expiresAt, refreshToken: opts.refreshToken });
   a.proc().exit(0);
-  return { id: a.accounts.getLogin(login.loginId).accountId!, dir };
+  const id = (await h.wait(login, 'done')).accountId!;
+  await h.facade.dispose();
+  return { id, dir };
 }
 
 describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
@@ -234,206 +233,6 @@ describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
     const bytes = fs.readFileSync(file);
     await expect(openStore(file).load()).rejects.toThrow('账号库未成功加载');
     expect(fs.readFileSync(file)).toEqual(bytes);
-  });
-});
-
-describe('POST /api/accounts/subagent', () => {
-  beforeEach(loadAccounts);
-  async function serve(a: ReturnType<typeof makeAccounts>, accountSnapshots?: AccountSnapshots) {
-    let port = 0;
-    const handler = createHandler({
-      port: () => port,
-      version: '0.0.0',
-      webDist: null,
-      workspaces: new Workspaces(a.store),
-      sessions: {} as never,
-      manager: {} as never,
-      account: { get: async () => null },
-      accounts: a.accounts,
-      accountSnapshots,
-      agentToken: 'agent',
-      usage: { get: async () => null },
-      store: a.store,
-      previews: {} as never,
-      pins: {} as never,
-      trash: {} as never,
-      pricing: { table: () => ({ source: 'builtin', fetchedAt: null, models: [] }) },
-    });
-    const srv = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    port = (srv.address() as AddressInfo).port;
-    const req = async (method: string, urlPath: string, body?: unknown, headers?: Record<string, string>) => {
-      const res = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
-        method,
-        headers: { 'content-type': 'application/json', origin: `http://127.0.0.1:${port}`, ...headers },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-      return { status: res.status, json: await res.json() };
-    };
-    return { srv, req };
-  }
-
-  it('成功设置并返回 AccountList + 广播 refresh；未知 id 404；未登录 400', async () => {
-    writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 5000 });
-    const a = makeAccounts();
-    const work = addClaudeAccount(a, 'u-work', 'Work', { label: '工作', expiresAt: 5000 });
-    // 添加一个未登录的账号（手动插入并建空目录）
-    const unloggedDir = path.join(root, 'unlog1');
-    fs.mkdirSync(unloggedDir, { recursive: true });
-    a.store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'unlog1', label: '未登录', dir: unloggedDir, createdAt: Date.now() } }]);
-    const { srv, req } = await serve(a);
-    try {
-      a.events.length = 0;
-      const ok = await req('POST', '/api/accounts/subagent', { id: work.id });
-      expect(ok.status).toBe(200);
-      expect(ok.json.subagent).toEqual({ claude: work.id });
-      expect(a.store.state.delegateDefaultAccounts.claude).toBe(work.id);
-      expect(a.events).toEqual(['refresh']);
-
-      const missing = await req('POST', '/api/accounts/subagent', { id: 'nope99' });
-      expect(missing.status).toBe(404);
-
-      const bad = await req('POST', '/api/accounts/subagent', {});
-      expect(bad.status).toBe(400);
-
-      const unlogged = await req('POST', '/api/accounts/subagent', { id: 'unlog1' });
-      expect(unlogged.status).toBe(400);
-      expect(unlogged.json.error).toContain('还没有登录');
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
-  });
-
-  it('旧 HTTP 为普通 API 单独设置默认，保留订阅和显式错组校验', async () => {
-    const a = makeAccounts();
-    const work = addClaudeAccount(a, 'u-work', 'Work');
-    const id = await a.accounts.saveApi({ baseUrl: 'https://example.invalid/private-path', apiKey: 'synthetic-secret' });
-    const db = a.store.accountDb;
-    const { srv, req } = await serve(a);
-    try {
-      const url = '/api/accounts/subagent';
-      expect((await req('POST', url, { id: work.id })).status).toBe(200);
-      const before = db.revision;
-      expect(() => a.accounts.setSubagentClaude(id)).toThrow('请选择 Claude 订阅账号');
-      expect((await req('POST', '/api/delegate-default-account', { group: 'claude', accountId: id })).status).toBe(404);
-      expect(db.revision).toBe(before);
-      a.events.length = 0;
-      const saved = await req('POST', url, { id });
-      expect(saved.status).toBe(200);
-      expect(saved.json).toMatchObject({
-        subagent: { claude: work.id },
-        list: expect.arrayContaining([
-          expect.objectContaining({ id, delegateDefault: true, loggedIn: true }),
-          expect.objectContaining({ id: work.id, delegateDefault: true }),
-        ]),
-      });
-      expect(JSON.stringify(saved.json)).not.toMatch(/private-path|synthetic-secret/);
-      expect(db.snapshot().delegateDefaults).toEqual({ claude: work.id, api: id });
-      expect(a.events).toEqual(['refresh']);
-      expect((await req('POST', url, { id, group: 'claude' })).status).toBe(400);
-      expect((await req('POST', url + '?group=api', { id })).status).toBe(400);
-      expect(db.revision).toBe(before + 1);
-      a.store.setAccountDisabled('claude', id, true);
-      const disabled = db.revision;
-      expect((await req('POST', url, { id })).status).toBe(400);
-      expect(db.revision).toBe(disabled);
-      expect(db.snapshot().delegateDefaults.claude).toBe(work.id);
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
-  });
-
-  it('旧 HTTP 只接受来源仍有效的 CodeBuddy 主账号，按 API 组登记', async () => {
-    const source = 'buddy001';
-    const a = makeAccounts({ codebuddyInfo: id => id === source ? { name: 'Buddy', loggedIn: true } : null });
-    const db = a.store.accountDb;
-    db.write([{ op: 'add', family: 'codebuddy', account: {
-      id: source, label: '', dir: path.join(tmp, source), createdAt: 1, source: 'browser',
-    } }]);
-    const { id, dir } = a.accounts.allocateKiroDir();
-    writeApiConfig(dir, {
-      baseUrl: 'http://127.0.0.1:1', apiKey: 'synthetic-buddy', authType: 'apiKey', codebuddy: { accountId: source },
-    });
-    a.accounts.commitNewKiro(id, dir, 'Buddy');
-    const { srv, req } = await serve(a);
-    try {
-      const url = '/api/accounts/subagent';
-      expect((await req('POST', url, { id })).status).toBe(200);
-      expect(db.snapshot().delegateDefaults).toEqual({ api: id });
-      a.store.setDelegateDefaultAccount('api', null);
-      a.store.setAccountDisabled('codebuddy', source, true);
-      const before = db.revision;
-      expect((await req('POST', url, { id })).status).toBe(400);
-      expect(db.revision).toBe(before);
-      expect(db.snapshot().delegateDefaults).toEqual({});
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
-  });
-
-  it('旧 HTTP 为 Kiro 设置默认时不改变独立的 Kiro CLI 默认', async () => {
-    const a = makeAccounts();
-    function addKiro(n: number) {
-      const { id, dir } = a.accounts.allocateKiroDir();
-      writeApiConfig(dir, {
-        baseUrl: 'http://127.0.0.1:1', apiKey: 'synthetic-' + n, authType: 'authToken',
-        kiro: { method: 'apiKey', credentialId: n, keyId: n },
-      });
-      a.accounts.commitNewKiro(id, dir, 'Kiro ' + n);
-      return id;
-    }
-    const cli = addKiro(1);
-    const id = addKiro(2);
-    a.store.setDelegateDefaultAccount('kirocli', cli);
-    const { srv, req } = await serve(a);
-    try {
-      const saved = await req('POST', '/api/accounts/subagent', { id });
-      expect(saved.status).toBe(200);
-      expect(a.store.accountDb.snapshot().delegateDefaults).toEqual({ kiro: id, kirocli: cli });
-      expect(saved.json.list).toEqual(expect.arrayContaining([
-        expect.objectContaining({ id, delegateDefault: true }),
-        expect.objectContaining({ id: cli, kiro: expect.objectContaining({ kirocliDelegateDefault: true }) }),
-      ]));
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
-  });
-
-  it('旧 HTTP 增量只提交目标组，不读列表或全库，拒绝代理令牌', async () => {
-    const a = makeAccounts();
-    const id = await a.accounts.saveApi({ baseUrl: '', apiKey: 'synthetic-delta' });
-    const db = a.store.accountDb;
-    const index = new AccountSnapshotIndex(db.snapshot());
-    let last: AccountDelta | undefined;
-    const unsubscribe = db.subscribe(event => { last = index.apply(event, db.readCommit(event)); });
-    const { srv, req } = await serve(a, {
-      snapshot: () => index.snapshot(), revision: () => db.revision, refresh: vi.fn(), purge: vi.fn(),
-      result: since => ({ revision: db.revision, delta: last?.baseRevision === since ? last : null }),
-    });
-    const full = vi.spyOn(db, 'snapshot');
-    const list = vi.spyOn(a.accounts, 'list');
-    const asyncList = vi.spyOn(a.accounts, 'listAsync');
-    try {
-      const url = '/api/accounts/subagent?accountDelta=1';
-      const before = db.revision;
-      expect((await req('POST', url, { id }, { 'x-cosyee-agent-token': 'agent' })).status).toBe(403);
-      expect(db.revision).toBe(before);
-      const saved = await req('POST', url, { id });
-      expect(saved.status).toBe(200);
-      expect(last).toMatchObject({ baseRevision: before, revision: before + 1, delegateDefaults: { api: id } });
-      expect(saved.json).toEqual({ value: { ok: true }, revision: before + 1, delta: last });
-      expect(JSON.stringify(saved.json)).not.toMatch(/synthetic-delta|keyHint/);
-      expect(a.store.getDelegateDefaultAccounts()).toEqual({ api: id });
-      expect(full).not.toHaveBeenCalled();
-      expect(list).not.toHaveBeenCalled();
-      expect(asyncList).not.toHaveBeenCalled();
-    } finally {
-      full.mockRestore();
-      list.mockRestore();
-      asyncList.mockRestore();
-      unsubscribe();
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
   });
 });
 
@@ -575,13 +374,16 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
     expect(isNewerCred(sOld, sNew)).toBe(false);
   });
 
-  it('主代理空间正在重新登录时禁止子→主回写', () => {
+  it('主代理空间正在重新登录时禁止子→主回写', async () => {
     writeLoginFiles(base, 'u-def', 'Main', { expiresAt: 1000, refreshToken: 'r1' });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
     const prepDir = prepareSubagentSpace(DEFAULT_ID, null, { platform: 'linux' });
 
     // 开始给默认账号重新登录
-    const login = a.accounts.startLogin({ accountId: DEFAULT_ID });
+    const { loginFacade } = await import('./accounts/managerLoginTestHelper.js');
+    const h = loginFacade('claude', a.accounts, a.store.accountDb);
+    const login = h.start({ accountId: DEFAULT_ID });
+    await vi.waitFor(() => expect(a.env()).toBeTruthy());
     expect(a.accounts.isLoggingIn(DEFAULT_ID)).toBe(true);
 
     // 此时子空间即便有更新的 token，也不得写回主空间
@@ -590,7 +392,8 @@ describe('双向较新者胜凭据同步（三个时机 + 主空间登录中保�
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r1');
 
     // 取消登录后恢复允许回写
-    a.accounts.cancelLogin(login.loginId);
+    await h.facade.cancelLogin(login);
+    await h.facade.dispose();
     expect(a.accounts.syncSubagentBack(DEFAULT_ID)).toBe(true);
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.refreshToken).toBe('r-sub-new');
   });
@@ -613,7 +416,7 @@ describe('账号移除清理与主代理模式隔离', () => {
     fs.writeFileSync(path.join(base, 'settings.json'), '{"keep":true}');
     writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 1000 });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
-    const work = addClaudeAccount(a, 'u-work', 'Work', { label: '工作', expiresAt: 2000 });
+    const work = await addClaudeAccount(a, 'u-work', 'Work', { label: '工作', expiresAt: 2000 });
 
     a.accounts.setSubagentClaude(work.id);
     const prepDir = prepareSubagentSpace(work.id, work.dir, { platform: 'linux' });
@@ -637,7 +440,7 @@ describe('账号移除清理与主代理模式隔离', () => {
   it('setDefaultAccount 切换默认账号不改变子代理账号', async () => {
     writeLoginFiles(base, 'u-def', 'Default', { expiresAt: 1000 });
     const a = makeAccounts({ subagentSpace: { platform: 'linux' } });
-    const work = addClaudeAccount(a, 'u-work', 'Work', { expiresAt: 2000 });
+    const work = await addClaudeAccount(a, 'u-work', 'Work', { expiresAt: 2000 });
 
     a.accounts.setSubagentClaude(work.id);
     expect(a.accounts.subagentClaudeId()).toBe(work.id);

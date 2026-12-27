@@ -164,7 +164,16 @@ export class AccountSites {
   async site(id: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
     const sandbox = where === 'sandbox';
     if (sandbox) this.checkSandbox();
-    const { home, dir, api } = await this.resolve(id);
+    return this.buildSite(id, sandbox, await this.resolve(id));
+  }
+
+  async loginSite(id: string, dir: string) {
+    this.checkSandbox();
+    if (!isSafeId(id)) throw fault('ACCOUNT_NOT_FOUND', '登录目标不可用');
+    return this.buildSite(id, true, { dir, home: dir, api: null });
+  }
+
+  private async buildSite(id: string, sandbox: boolean, { home, dir, api }: Awaited<ReturnType<AccountSites['resolve']>>): Promise<AccountSite> {
     const isolated = this.isIsolated(dir);
     if (sandbox && !isolated) {
       throw fault('ACCOUNT_UNAVAILABLE', '请重新添加账号，在虚拟机里登录');
@@ -212,8 +221,8 @@ export class AccountSites {
   }
 
   /** 沙箱里登录后的账号展示信息。只取 oauthAccount，不含凭据 */
-  async loginProfile(id: string): Promise<Record<string, unknown> | null> {
-    const p = await this.o.placement!().spawn(this.ref(id), '/bin/cat', [config + '/.claude.json']);
+  async loginProfile(id: string, placement: Pick<Placement, 'spawn'> = this.o.placement!()): Promise<Record<string, unknown> | null> {
+    const p = await placement.spawn(this.ref(id), '/bin/cat', [config + '/.claude.json']);
     let text = '';
     p.child.stdout?.on('data', (d: Buffer) => { if (text.length < 1 << 20) text += d.toString('utf8'); });
     const { code } = await p.exited;

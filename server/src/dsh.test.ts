@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -23,7 +22,7 @@ import {
   unwrapPlatform,
 } from './accounts/dsh-status.js';
 import { DshAccounts, platformBrowserUrl } from './accounts/dsh.js';
-import { Manager } from './claude/manager.js';
+import { loginFacade } from './accounts/managerLoginTestHelper.js';
 import { compareDshVersion, DshCli, isDshVersion } from './delegate/dshCli.js';
 import { dshNodeError, dshNodeProbeStats, nodeVersionOk, parseNodeVersion, readDshVersion, resetDshNodeCache, resolveDshInfo, resolveDshNode, resolveDshNodeDetailed } from './delegate/dsh.js';
 import { DELEGATE_AUTO_COMPACT_TOKENS, DELEGATE_NATIVE_COMPACT_RATIO } from './engine/shared/compact.js';
@@ -43,19 +42,13 @@ import {
   patchArgs,
 } from './engine/adapters/dsh/profile.js';
 import { bareModel, decodeZstdFrames, DshUsageAdapter, findDshSessionLog, parseDshTurnUsage, readDshSessionLog } from './delegate/usage/dshUsage.js';
-import { createHandler } from './http.js';
-import { Pins } from './pins.js';
-import { Previews } from './preview.js';
-import { Sessions } from './sessions.js';
-import { DotState } from './state.js';
-import { Trash } from './trash.js';
-import { sanitize, StateStore, Workspaces } from './workspaces.js';
-import { testDual, testSessionStore } from './engine/testing/testDual.js';
+import { sanitize, StateStore } from './workspaces.js';
+import { testDual } from './engine/testing/testDual.js';
 
 let tmp: string;
 /** 本用例里建的 StateStore：删临时目录前先等它们落盘完，免得删完又写出 state.json */
 const stores: StateStore[] = [];
-const instances: DshAccounts[] = [];
+const instances: { dispose(): unknown }[] = [];
 const trackServers = () => vi.spyOn(http, 'createServer');
 let servers: ReturnType<typeof trackServers> | undefined;
 beforeEach(() => {
@@ -72,7 +65,8 @@ beforeEach(() => {
   vi.stubEnv('COSYEE_DSH_ACCOUNTS_DIR', path.join(tmp, 'accs'));
 });
 afterEach(async () => {
-  for (const acc of instances.splice(0)) acc.dispose();
+  // 先关门面等登录清理完，再关管理器。
+  for (const item of instances.splice(0).reverse()) await item.dispose();
   // OAuth 回调在响应发完后才延迟关停；不等定时器，直接关闭本测试尚在监听的回环服务。
   if (servers) {
     const opened = servers.mock.results;
@@ -755,7 +749,9 @@ async function setup(over: Partial<ConstructorParameters<typeof DshAccounts>[0]>
     ...over,
   });
   instances.push(acc);
-  return { store, acc, plat, changed, setRunning: (n: number) => { running = n; } };
+  const login = loginFacade('dsh', acc, store.accountDb);
+  instances.push(login.facade);
+  return { store, acc, login, plat, changed, setRunning: (n: number) => { running = n; } };
 }
 
 const until = async (fn: () => boolean, ms = 3000) => {
@@ -768,18 +764,18 @@ const until = async (fn: () => boolean, ms = 3000) => {
 
 describe('DshAccounts', () => {
   it('没装 dsh：列表为空，不能登录；method 不对 400', async () => {
-    const { acc } = await setup({ resolveDsh: () => null });
-    expect(acc.list()).toEqual({ installed: false, list: [], login: null });
-    expect(() => acc.startLogin({ method: 'apiKey', apiKey: API_KEY })).toThrow(/没有安装/);
+    const { acc, login } = await setup({ resolveDsh: () => null });
+    expect(acc.list()).toEqual({ installed: false, list: [] });
+    expect((await login.wait(login.start({ method: 'apiKey', apiKey: API_KEY }), 'failed')).error).toMatch(/没有安装/);
     const installed = await setup();
-    expect(() => installed.acc.startLogin({ method: 'oauth' })).toThrow(/method/);
+    expect((await installed.login.wait(installed.login.start({ method: 'oauth' }), 'failed')).error).toMatch(/method/);
   });
 
   it('账号没选直连：能登录，但不查余额、不测试；选了以后照常', async () => {
     let ready = false;
     const runTest = vi.fn(async () => ({ ok: true, model: 'm', ms: 1 }));
-    const { acc, store, plat } = await setup({ hostBlocked: () => ready ? undefined : '请先到「虚拟机与网络」给这个账号选择直连', runTest });
-    const id = (await acc.startLogin({ method: 'apiKey', apiKey: API_KEY })).accountId!;
+    const { acc, login, store, plat } = await setup({ hostBlocked: () => ready ? undefined : '请先到「虚拟机与网络」给这个账号选择直连', runTest });
+    const id = await login.add({ method: 'apiKey', apiKey: API_KEY });
     const { generation } = store.accountDb.get({ family: 'dsh', id })!;
     const before = plat.calls.length;
     acc.list({ refresh: true });
@@ -797,29 +793,31 @@ describe('DshAccounts', () => {
   });
 
   it('留着节点的账号不能在本机重新登录，新增不受影响', async () => {
-    const { acc, plat } = await setup({ loginBlocked: () => '这个账号选了节点' });
-    const id = (await acc.startLogin({ method: 'apiKey', apiKey: API_KEY })).accountId!;
+    const { login, plat } = await setup({ loginBlocked: () => '这个账号选了节点' });
+    const id = await login.add({ method: 'apiKey', apiKey: API_KEY });
     const before = plat.calls.length;
-    await expect((async () => acc.startLogin({ method: 'apiKey', apiKey: API_KEY, accountId: id }))()).rejects.toMatchObject({ status: 409, message: '这个账号选了节点' });
+    expect((await login.wait(login.start({ method: 'apiKey', apiKey: API_KEY, accountId: id }), 'failed')).error).toBe('这个账号选了节点');
     expect(plat.calls.length).toBe(before);
   });
 
-  it('API Key：校验、写凭据和元信息、余额、判重、不泄露 key；无效 key 400，网络失败 502', async () => {
-    const { acc, store, plat } = await setup();
-    await expect(Promise.resolve().then(() => acc.startLogin({ method: 'apiKey', apiKey: '  ' }))).rejects.toMatchObject({ status: 400 });
-    await expect(Promise.resolve().then(() => acc.startLogin({ method: 'apiKey', apiKey: 'a b' }))).rejects.toMatchObject({ status: 400 });
-    await expect(Promise.resolve().then(() => acc.startLogin({ method: 'apiKey', apiKey: API_KEY, baseUrl: 'ftp://x' }))).rejects.toMatchObject({ status: 400 });
+  it('API Key：校验、写凭据和元信息、余额、判重、不泄露 key；区分无效 key 和网络失败', async () => {
+    const { acc, login, store, plat } = await setup();
+    const failure = async (apiKey: string, baseUrl?: string) =>
+      (await login.wait(login.start({ method: 'apiKey', apiKey, baseUrl }), 'failed')).error;
+    expect(await failure('  ')).toMatch(/缺少 API Key/);
+    expect(await failure('a b')).toMatch(/API Key 格式/);
+    expect(await failure(API_KEY, 'ftp://x')).toMatch(/Base URL/);
 
     plat.keys.set('sk-bad', 'bad');
-    await expect(acc.startLogin({ method: 'apiKey', apiKey: 'sk-bad' })).rejects.toMatchObject({ status: 400 });
+    expect(await failure('sk-bad')).toMatch(/无效或已被删除/);
     plat.extra.push((u) => (u.origin === API && (plat.calls.at(-1)?.init.headers as any)?.authorization === 'Bearer sk-net' ? Promise.reject(new Error('ECONNRESET')) : undefined));
-    await expect(acc.startLogin({ method: 'apiKey', apiKey: 'sk-net' })).rejects.toMatchObject({ status: 502 });
+    expect(await failure('sk-net')).toMatch(/无法连接 DeepSeek/);
     expect(store.state.dshAccounts.list).toHaveLength(0);
     const accs = path.join(tmp, 'accs');
     expect(fs.existsSync(accs) ? fs.readdirSync(accs) : []).toEqual([]);
 
-    const l = await acc.startLogin({ method: 'apiKey', apiKey: ` ${API_KEY} `, label: ' 主力 ' });
-    expect(l).toMatchObject({ status: 'done', method: 'apiKey', error: null });
+    const l = await login.wait(login.start({ method: 'apiKey', apiKey: ` ${API_KEY} `, label: ' 主力 ' }), 'done');
+    expect(l.error).toBeNull();
     const id = l.accountId!;
     const a = store.state.dshAccounts.list[0]!;
     expect(a).toMatchObject({ id, label: '主力', identityHash: hashDshApiKey(API_KEY) });
@@ -838,19 +836,19 @@ describe('DshAccounts', () => {
     expect(acc.activeLoggedIn()).toBe(true);
     expect(acc.kindOf(id)).toBe('api');
 
-    await expect(acc.startLogin({ method: 'apiKey', apiKey: API_KEY })).rejects.toMatchObject({ status: 409 });
+    expect(await failure(API_KEY)).toMatch(/已经添加过/);
     // 重新登录（换 key）保留账号
     plat.keys.set('sk-new-key', 'ok');
-    const r = await acc.startLogin({ method: 'apiKey', apiKey: 'sk-new-key', accountId: id });
-    expect(r).toMatchObject({ status: 'done', accountId: id });
+    expect(await login.add({ method: 'apiKey', apiKey: 'sk-new-key', accountId: id })).toBe(id);
     expect(store.state.dshAccounts.list).toHaveLength(1);
     expect(fs.readFileSync(path.join(a.dir, DSH_CRED_FILE), 'utf8')).toContain('sk-new-key');
   });
 
   it('自定义 Base URL：不查余额，列表显示 host，覆盖层带地址', async () => {
-    const { acc, store, plat } = await setup();
-    const l = await acc.startLogin({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay.example.com/v1/' });
-    expect(l.status).toBe('done');
+    const { acc, login, store, plat } = await setup();
+    await login.add({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay.example.com/v1/' });
+    // 没填备注就留空，由界面显示邮箱或地址，不能拿账号编号当备注
+    expect(store.state.dshAccounts.list[0]!.label).toBe('');
     expect(plat.calls.filter((c) => c.url.includes('/user/balance'))).toHaveLength(0);
     const a = store.state.dshAccounts.list[0]!;
     expect(readDshAccountMeta(a.dir)).toEqual({ method: 'apiKey', baseUrl: 'https://relay.example.com/v1' });
@@ -860,18 +858,17 @@ describe('DshAccounts', () => {
     fs.mkdirSync(sess);
     expect(fs.readFileSync((await patchArgs(a.dir, sess, {}, ''))[3]!, 'utf8')).toContain('https://relay.example.com/v1');
     // 同一个 key 换个地址算不同账号
-    const l2 = await acc.startLogin({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay2.example.com' });
-    expect(l2.status).toBe('done');
+    await login.add({ method: 'apiKey', apiKey: 'sk-relay', baseUrl: 'https://relay2.example.com' });
+    expect(store.state.dshAccounts.list).toHaveLength(2);
   });
 
   it('开放平台账号：auth_init → 浏览器回调（校验 state）→ auth_exchange → 302 到已授权页；身份只存哈希', async () => {
-    const { acc, store, plat } = await setup();
-    const l0 = acc.startLogin({ method: 'account', label: 'DS' }) as ReturnType<typeof acc.getLogin>;
-    expect(l0.status).toBe('starting');
-    await until(() => acc.getLogin(l0.loginId).status === 'waiting');
-    const st = acc.getLogin(l0.loginId);
-    expect(st.url).toBe(`${PLATFORM}/dsh/authorize?authorize_id=az1`);
-    expect(() => acc.startLogin({ method: 'account' })).toThrow(/已有一个登录/);
+    const { acc, login, store, plat } = await setup();
+    const flow = login.start({ method: 'account', label: 'DS' });
+    expect(login.facade.getLogin(flow)?.status).toBe('preparing');
+    const st = await login.wait(flow, 'waiting');
+    expect(st.waiting).toMatchObject({ method: 'account', url: `${PLATFORM}/dsh/authorize?authorize_id=az1` });
+    expect((await login.wait(login.start({ method: 'account' }), 'failed')).error).toMatch(/已有一个登录/);
 
     const init = plat.calls.find((c) => c.url.endsWith('/auth-api/v0/dsh/auth_init'))!.body;
     expect(init).toMatchObject({ code_challenge_method: 'S256' });
@@ -889,8 +886,8 @@ describe('DshAccounts', () => {
     expect(ex).toMatchObject({ code: 'c1', redirect_uri: init.redirect_uri });
     expect(ex.code_verifier).toMatch(/^[\w-]{43}$/);
 
-    const done = acc.getLogin(l0.loginId);
-    expect(done).toMatchObject({ status: 'done', error: null, method: 'account' });
+    const done = await login.wait(flow, 'done');
+    expect(done.error).toBeNull();
     const a = store.state.dshAccounts.list[0]!;
     expect(a).toMatchObject({ id: done.accountId, label: 'DS', identityHash: computeDshIdentityHash({ authMode: 'account', userId: 'user-1' }) });
     expect(fs.readFileSync(path.join(a.dir, DSH_CRED_FILE), 'utf8')).toContain(TOKEN);
@@ -907,33 +904,28 @@ describe('DshAccounts', () => {
     expect(acc.quotaSnapshots()).toEqual([{ id: a.id, label: 'DS', quota: e.quota }]);
 
     // 同一身份再登录：失败且不加账号
-    const l2 = acc.startLogin({ method: 'account' }) as ReturnType<typeof acc.getLogin>;
-    await until(() => acc.getLogin(l2.loginId).status === 'waiting');
+    const l2 = login.start({ method: 'account' });
+    await login.wait(l2, 'waiting');
     const init2 = plat.calls.filter((c) => c.url.endsWith('/auth_init')).at(-1)!.body;
     await fetch(`${init2.redirect_uri}?code=c2&state=${encodeURIComponent(init2.state)}`, { redirect: 'manual' });
-    await until(() => acc.getLogin(l2.loginId).status === 'failed');
-    expect(acc.getLogin(l2.loginId).error).toMatch(/已经添加过/);
+    expect((await login.wait(l2, 'failed')).error).toMatch(/已经添加过/);
     expect(store.state.dshAccounts.list).toHaveLength(1);
-    acc.dispose();
   });
 
   it('登录取消：作废授权、删临时目录；平台返回外域链接直接失败', async () => {
-    const { acc, store, plat } = await setup();
-    const l = acc.startLogin({ method: 'account' }) as ReturnType<typeof acc.getLogin>;
-    await until(() => acc.getLogin(l.loginId).status === 'waiting');
-    acc.cancelLogin(l.loginId);
-    await until(() => acc.getLogin(l.loginId).status === 'failed');
-    expect(acc.getLogin(l.loginId).error).toBe('已取消');
+    const { login, store, plat } = await setup();
+    const l = login.start({ method: 'account' });
+    await login.wait(l, 'waiting');
+    await login.facade.cancelLogin(l);
+    expect((await login.wait(l, 'failed')).error).toMatch(/已取消/);
     await until(() => plat.calls.some((c) => c.url.endsWith('/auth_cancel')));
     expect(plat.calls.find((c) => c.url.endsWith('/auth_cancel'))!.body).toMatchObject({ authorize_id: 'az1' });
     await until(() => fs.readdirSync(path.join(tmp, 'accs')).length === 0);
     expect(store.state.dshAccounts.list).toHaveLength(0);
 
     plat.extra.push((u) => (u.pathname.endsWith('/auth_init') ? ok({ authorize_url: 'https://evil.test/dsh/authorize', authorize_id: 'az2' }) : undefined));
-    const l2 = acc.startLogin({ method: 'account' }) as ReturnType<typeof acc.getLogin>;
-    await until(() => acc.getLogin(l2.loginId).status === 'failed');
-    expect(acc.getLogin(l2.loginId).url).toBeNull();
-    acc.dispose();
+    const l2 = login.start({ method: 'account' });
+    expect((await login.wait(l2, 'failed')).waiting).toBeUndefined();
   });
 
   it('平台身份冲突拒绝整次刷新，同号轮换后仍可采集', async () => {
@@ -1014,12 +1006,12 @@ describe('DshAccounts', () => {
   });
 
   it('探测：令牌失效（40003 / 401）显示未登录，凭据换了以后作废结论；网络失败不改登录态', async () => {
-    const { acc, store, plat } = await setup();
-    const l = acc.startLogin({ method: 'account' }) as ReturnType<typeof acc.getLogin>;
-    await until(() => acc.getLogin(l.loginId).status === 'waiting');
+    const { acc, login, store, plat } = await setup();
+    const l = login.start({ method: 'account' });
+    await login.wait(l, 'waiting');
     const init = plat.calls.find((c) => c.url.endsWith('/auth_init'))!.body;
     await fetch(`${init.redirect_uri}?code=c&state=${encodeURIComponent(init.state)}`, { redirect: 'manual' });
-    await until(() => acc.getLogin(l.loginId).status === 'done');
+    await login.wait(l, 'done');
     const id = store.state.dshAccounts.list[0]!.id;
     const dir = store.state.dshAccounts.list[0]!.dir;
 
@@ -1040,18 +1032,17 @@ describe('DshAccounts', () => {
     plat.extra.length = 0;
 
     // API Key 401 → 未登录
-    const k = await acc.startLogin({ method: 'apiKey', apiKey: API_KEY });
-    const kd = store.state.dshAccounts.list.find((x) => x.id === k.accountId)!.dir;
+    const k = await login.add({ method: 'apiKey', apiKey: API_KEY });
+    const kd = store.state.dshAccounts.list.find((x) => x.id === k)!.dir;
     plat.keys.set(API_KEY, 'bad');
     expect(await acc.probeDir(kd)).toMatchObject({ kind: 'ok', loggedIn: false });
-    acc.dispose();
   });
 
   it('切换、改名、执行中不能移除；移除和去重保留墓碑与凭据，不通知平台登出', async () => {
-    const { acc, store, plat, setRunning } = await setup();
-    const a1 = (await acc.startLogin({ method: 'apiKey', apiKey: API_KEY })).accountId!;
+    const { acc, login, store, plat, setRunning } = await setup();
+    const a1 = await login.add({ method: 'apiKey', apiKey: API_KEY });
     plat.keys.set('sk-two', 'ok');
-    const a2 = (await acc.startLogin({ method: 'apiKey', apiKey: 'sk-two' })).accountId!;
+    const a2 = await login.add({ method: 'apiKey', apiKey: 'sk-two' });
     expect(acc.activeId()).toBe(a1);
     await acc.switchTo(a2);
     expect(acc.activeId()).toBe(a2);
@@ -1069,12 +1060,11 @@ describe('DshAccounts', () => {
     expect(acc.activeId()).toBe(a1);
 
     // 普通移除不撤销平台登录，凭据留给后续独立清理。
-    const l = acc.startLogin({ method: 'account' }) as ReturnType<typeof acc.getLogin>;
-    await until(() => acc.getLogin(l.loginId).status === 'waiting');
+    const l = login.start({ method: 'account' });
+    await login.wait(l, 'waiting');
     const init = plat.calls.filter((c) => c.url.endsWith('/auth_init')).at(-1)!.body;
     await fetch(`${init.redirect_uri}?code=c&state=${encodeURIComponent(init.state)}`, { redirect: 'manual' });
-    await until(() => acc.getLogin(l.loginId).status === 'done');
-    const acctId = acc.getLogin(l.loginId).accountId!;
+    const acctId = (await login.wait(l, 'done')).accountId!;
     const platformDir = store.state.dshAccounts.list.find(a => a.id === acctId)!.dir;
     const platformCredential = fs.readFileSync(path.join(platformDir, DSH_CRED_FILE));
     await acc.remove(acctId);
@@ -1096,7 +1086,6 @@ describe('DshAccounts', () => {
     expect(store.accountDb.get({ family: 'dsh', id: a1 })?.removedAt).toBeNull();
     expect(fs.readFileSync(path.join(src.dir, DSH_CRED_FILE)).equals(original)).toBe(true);
     expect(plat.calls.some(c => c.url.endsWith('/users/logout'))).toBe(false);
-    acc.dispose();
   });
 
   it('state.json 清洗：丢掉不合法的账号条目和哈希', () => {
@@ -1137,9 +1126,8 @@ describe('DshAccounts', () => {
 
   it('list({ probe: false }) 不触发探测；list({ refresh: true }) 强制重读；refreshAfterRun 3 分钟节流', async () => {
     let clock = 5_000_000;
-    const { acc, plat } = await setup({ now: () => clock });
-    const l = await acc.startLogin({ method: 'apiKey', apiKey: API_KEY, label: '主力' });
-    const id = l.accountId!;
+    const { acc, login, plat } = await setup({ now: () => clock });
+    const id = await login.add({ method: 'apiKey', apiKey: API_KEY, label: '主力' });
 
     // 首次 list 触发探测
     acc.list();
@@ -1176,83 +1164,8 @@ describe('DshAccounts', () => {
     clock += 1_000;
     acc.refreshAfterRun(id);
     await until(() => balCount() === beforeRun + 2);
-    acc.dispose();
   });
 });
-
-// ───────────── HTTP ─────────────
-
-describe('HTTP /api/dsh-accounts*', () => {
-  it('列表、API Key 登录、OAuth 轮询与取消、切换、改名、移除；不返回密钥', async () => {
-    const { acc, store } = await setup();
-    const workspaces = new Workspaces(store);
-    const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    const pins = new Pins(store);
-    const trash = new Trash(store, dots, pins);
-    const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins, subagents: { get: () => store.state.subagents, set: () => {} } });
-    let port = 0;
-    const handler = createHandler({
-      port: () => port,
-      version: '0.0.0',
-      webDist: null,
-      workspaces,
-      sessions,
-      manager,
-      account: { get: async () => null },
-      dshAccounts: acc,
-      usage: { get: async () => null },
-      store,
-      previews: new Previews(),
-      pins,
-      trash,
-      pricing: { table: () => ({ source: 'builtin', fetchedAt: 0, models: [] }) },
-    } as any);
-    const srv = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    port = (srv.address() as AddressInfo).port;
-    const base = `http://127.0.0.1:${port}`;
-    const post = (p: string, body: unknown) =>
-      fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-    try {
-      expect(await (await fetch(`${base}/api/dsh-accounts`)).json()).toEqual({ installed: true, list: [], login: null });
-      const r1 = await post('/api/dsh-accounts/login', { method: 'apiKey', apiKey: API_KEY, label: 'K' });
-      expect(r1.status).toBe(200);
-      const login = (await r1.json()) as any;
-      expect(login).toMatchObject({ status: 'done', method: 'apiKey' });
-      expect(JSON.stringify(login)).not.toContain(API_KEY);
-      const id = login.accountId;
-      expect((await post('/api/dsh-accounts/login', { method: 'apiKey', apiKey: API_KEY })).status).toBe(409);
-      expect((await post('/api/dsh-accounts/login', { method: 'nope' })).status).toBe(400);
-      expect((await post('/api/dsh-accounts/login', { method: 'apiKey', apiKey: 'sk-unknown' })).status).toBe(400);
-
-      const l1 = (await (await fetch(`${base}/api/dsh-accounts?refresh=1`)).json()) as any;
-      expect(l1.list[0]).toMatchObject({ id, label: 'K', loggedIn: true, active: true, authMode: 'apiKey' });
-      expect(JSON.stringify(l1)).not.toContain(API_KEY);
-
-      const r2 = (await (await post('/api/dsh-accounts/login', { method: 'account' })).json()) as any;
-      expect(r2.status).toBe('starting');
-      await until(() => acc.getLogin(r2.loginId).status === 'waiting');
-      const polled = (await (await fetch(`${base}/api/dsh-accounts/login/${r2.loginId}`)).json()) as any;
-      expect(polled).toMatchObject({ status: 'waiting', url: `${PLATFORM}/dsh/authorize?authorize_id=az1` });
-      expect((await post(`/api/dsh-accounts/login/${r2.loginId}/cancel`, {})).status).toBe(200);
-      await until(() => acc.getLogin(r2.loginId).status === 'failed');
-
-      expect((await post('/api/dsh-accounts/label', { id, label: 'X' })).status).toBe(200);
-      expect((await post('/api/dsh-accounts/switch', { id })).status).toBe(200);
-      expect((await post('/api/dsh-accounts/switch', { id: 'zzzzzz' })).status).toBe(404);
-      expect((await fetch(`${base}/api/dsh-accounts/login/abcdef`)).status).toBe(404);
-      expect((await post('/api/dsh-accounts/dedupe', {})).status).toBe(200);
-      expect((await post('/api/dsh-accounts/remove', { id })).status).toBe(200);
-      expect(((await (await fetch(`${base}/api/dsh-accounts`)).json()) as any).list).toEqual([]);
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
-      pins.dispose();
-      sessions.titles.close();
-    }
-  });
-});
-
 // ───────────── 组件：版本 / 升级 ─────────────
 
 describe('DshCli', () => {

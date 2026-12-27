@@ -10,7 +10,10 @@ import {
   type RawQuotaResult,
 } from '@cosyee/shared';
 import { baseCodexHome, codexAccountsRoot } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { createCodexAdapter as createEngineAdapter } from '../../engine/adapters/codex/index.js';
+import { codexLogin } from '../../engine/adapters/codex/common/host.js';
+import { kindOfRecord } from '../record-kind.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -23,6 +26,7 @@ export interface CodexAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
   defaultAccountDir?: () => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  isDirProtected: AccountAdapter['isDirProtected'];
   reloginProblem: AccountAdapter['reloginProblem'];
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
@@ -31,6 +35,7 @@ export interface CodexAdapterDeps {
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
   fetchRawQuota: (accountId: string, opts: { refresh?: boolean; signal?: AbortSignal }) => Promise<RawQuotaResult>;
   models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  setResetProbe: (id: string, enabled: boolean) => void;
   resetProbe: (accountId: string) => Promise<unknown> | unknown;
 }
 
@@ -40,9 +45,21 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin(method = 'chatgpt') {
+      const { args, port } = codexLogin(method);
+      return {
+        stageRelogin: true, command: kind, browser: port ? 'host' : method === 'apiKey' ? 'none' : 'vm', port,
+        site(t) {
+          const engine = createEngineAdapter({ machine: t.machine, accounts: { list: () => ({ list: [] }),
+            accountFor: id => id === t.accountId ? { dir: t.dir, generation: t.generation } : null } });
+          return engine.site(t.accountId, 'sandbox');
+        },
+        args: () => args,
+      };
+    },
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -87,22 +104,24 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
         supportsTest: true,
         supportsModels: true,
         actions: [
-          { name: 'reset-probe', label: '重置探测缓存' },
+          { name: 'reset-probe', label: '立即探测' },
+          { name: 'reset-probe-enabled', label: '开关探测' },
         ],
       };
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : codexAccountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : codexAccountsRoot();
     },
     defaultAccountDir() {
       return deps.defaultAccountDir ? deps.defaultAccountDir() : baseCodexHome();
     },
     ownsRecord(record) {
-      return record.family === family;
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
+    isDirProtected: deps.isDirProtected,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,
@@ -111,6 +130,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
     fetchRawQuota: deps.fetchRawQuota,
     models: deps.models,
     async runAction<A extends AccountActionName>(accountId: string, action: A, _payload: AccountActionPayloadMap[A]) {
+      if (action === 'reset-probe-enabled') return deps.setResetProbe(accountId, (_payload as AccountActionPayloadMap['reset-probe-enabled']).enabled);
       if (action === 'reset-probe') {
         return deps.resetProbe(accountId);
       }

@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../../core/api';
 import { notifyPiModelsSaved } from '../../core/piModelVersions';
 import { Button, Dialog, SegmentedControl, TextField, type DialogHandle } from '../kit';
 import { DialogError } from './accountDialogParts';
 
-type Catalog = Awaited<ReturnType<typeof api.piModels>>;
+type Catalog = { range: 'auto' | 'specified'; models: string[] };
+type Load = (input: { id: string; action: 'read' | 'preview' | 'save'; range?: Catalog['range']; models?: string[] }) => Promise<Catalog>;
 const modes = [{ value: 'auto', label: '自动获取' }, { value: 'specified', label: '指定模型' }] as const;
 const pageSize = 100;
 
-export function PiModelsDialog({ id, title, onClose }: { id: string; title: string; onClose: () => void }) {
+export function PiModelsDialog({ id, title, onClose, load }: { id: string; title: string; onClose: () => void; load: Load }) {
   const dialog = useRef<DialogHandle>(null);
   const [range, setRange] = useState<Catalog['range']>();
   const [catalog, setCatalog] = useState<string[]>();
@@ -21,11 +21,11 @@ export function PiModelsDialog({ id, title, onClose }: { id: string; title: stri
   const specified = range === 'specified';
   const saving = pending === 'save';
 
-  const request = useCallback(async (body: Parameters<typeof api.piModels>[0]) => {
+  const request = useCallback(async (body: Parameters<Load>[0]) => {
     setPending(body.action);
     setError('');
     try {
-      const result = await api.piModels(body);
+      const result = await load(body);
       if (!['auto', 'specified'].includes(result.range) || !Array.isArray(result.models)
         || !result.models.every(m => typeof m === 'string' && m.trim())) throw new Error('模型列表无效');
       if (body.action === 'save') {
@@ -46,7 +46,7 @@ export function PiModelsDialog({ id, title, onClose }: { id: string; title: stri
     } finally {
       setPending(null);
     }
-  }, [id]);
+  }, [id, load]);
   const readId = useRef<string>();
   useEffect(() => {
     if (readId.current === id) return;

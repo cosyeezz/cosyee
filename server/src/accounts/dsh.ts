@@ -10,12 +10,13 @@
 // 确认有效并读余额（都不调用模型），仅持久化白名单观测。401 / 40003 = 凭据失效。
 // 判重：开放平台账号用平台用户 id 的哈希，API Key 用 key（+ Base URL）的哈希；账号库里只存哈希。
 import crypto from 'node:crypto';
+import { SharedProbe } from './shared-probe.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import type { AccountDedupeResult, AccountLastTest, AccountLogin, AccountTestResult, DshAccountEntry, DshAccountList, DshLoginMethod, DshQuota } from '@cosyee/shared';
+import type { AccountDedupeResult, AccountLastTest, AccountTestResult, DshAccountEntry, DshAccountList, DshLoginMethod, DshQuota } from '@cosyee/shared';
 import { readDshVersion, resolveDsh } from '../delegate/dsh.js';
 import { dshAccountsRoot, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
@@ -54,7 +55,6 @@ import {
 import { cleanLabel } from './label.js';
 
 /** 平台授权链接 10 分钟有效，这里取同样的上限 */
-const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 const PROBE_OK_TTL_MS = 30 * 60_000;
 const PROBE_FAIL_TTL_MS = 60_000;
@@ -99,7 +99,6 @@ export type DshProbeResult =
   | { kind: 'error' };
 
 interface LoginTarget {
-  adapter?: boolean;
   use?: AccountUseLease;
   id: string;
   dir: string;
@@ -108,13 +107,11 @@ interface LoginTarget {
 }
 
 interface LoginJob {
-  adapter?: { ctx: AdapterLoginContext; resolve(result: AdapterLoginOutcome): void; reject(error: Error): void };
-  state: AccountLogin;
-  method: DshLoginMethod;
+  adapter: { ctx: AdapterLoginContext; resolve(result: AdapterLoginOutcome): void; reject(error: Error): void };
+  authorized: boolean;
   loginDir: string;
   target: LoginTarget | null;
   label: string;
-  timer: ReturnType<typeof setTimeout> | null;
   server: http.Server | null;
   authorizeId: string | null;
   verifier: string;
@@ -125,6 +122,7 @@ interface LoginJob {
 
 export interface DshAccountsDeps {
   store: StateStore;
+  activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
   hostBlocked?: (accountId: string) => string | undefined;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
@@ -140,15 +138,10 @@ export interface DshAccountsDeps {
   platformOrigin?: string;
   apiOrigin?: string;
   now?: () => number;
-  loginTimeoutMs?: number;
   requestTimeoutMs?: number;
   /** 测试替换：执行一次性连通性测试 */
   runTest?: (o: { binPath: string; account: DshAccountRef; signal: AbortSignal }) => Promise<AccountTestResult & { sessionId?: string }>;
   testTimeoutMs?: number;
-}
-
-function newId(): string {
-  return crypto.randomBytes(5).toString('hex');
 }
 
 function cleanText(v: string | null, max: number): string | null {
@@ -193,7 +186,7 @@ export class DshAccounts {
   private switching: Promise<void> = Promise.resolve();
   private readonly cache = new Map<string, StatusCache>();
   private readonly probing = new Map<string, { generation: number; credKey: string; result: Promise<boolean> }>();
-  private readonly testing = new Map<string, Promise<AccountTestResult>>();
+  private readonly testing = new Map<string, SharedProbe<AccountTestResult>>();
   private readonly lastTests = new Map<string, AccountLastTest>();
   private readonly lastRunRefresh = new Map<string, { generation: number; at: number }>();
   private disposed = false;
@@ -202,7 +195,6 @@ export class DshAccounts {
   private readonly fetchFn: DshFetch;
   private readonly platform: string;
   private readonly api: string;
-  private readonly loginTimeoutMs: number;
   private readonly requestTimeoutMs: number;
   private readonly testTimeoutMs: number;
 
@@ -212,7 +204,6 @@ export class DshAccounts {
     this.fetchFn = deps.fetch ?? ((url, init) => fetch(url, init));
     this.platform = deps.platformOrigin ?? DSH_PLATFORM_ORIGIN;
     this.api = deps.apiOrigin ?? DSH_API_ORIGIN;
-    this.loginTimeoutMs = deps.loginTimeoutMs ?? LOGIN_TIMEOUT_MS;
     this.requestTimeoutMs = deps.requestTimeoutMs ?? REQUEST_TIMEOUT_MS;
     this.testTimeoutMs = deps.testTimeoutMs ?? TEST_TIMEOUT_MS;
   }
@@ -222,7 +213,7 @@ export class DshAccounts {
   }
 
   isLoggingIn(id: string): boolean {
-    return this.pendingLogin?.id === id || (this.login?.target?.id === id && this.busy());
+    return this.pendingLogin?.id === id;
   }
 
   private get s() {
@@ -373,14 +364,20 @@ export class DshAccounts {
   init(): void {
     const id = this.activeId();
     if (id !== this.s.active) this.db.write([{ op: 'active', family: 'dsh', id }]);
-    const activeLoginDirs = this.login ? new Set([pathKey(this.login.loginDir)]) : undefined;
+    const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
+    if (this.login) activeLoginDirs.add(pathKey(this.login.loginDir));
     cleanupStagingDirs({
       roots: [dshAccountsRoot()],
       family: 'dsh',
       db: this.db,
       activeDirs: activeLoginDirs,
+      isProtected: id => this.isDirProtected(id),
     });
     this.cleanupOrphanDirs();
+  }
+
+  isDirProtected(id: string): boolean {
+    return this.runningCount(id) > 0 || !!this.deps.occupied?.(id);
   }
 
   private cleanupOrphanDirs(): void {
@@ -476,7 +473,7 @@ export class DshAccounts {
   }
 
   list(opts: { refresh?: boolean; probe?: boolean } = {}): DshAccountList {
-    if (!this.installed()) return { installed: false, list: [], login: null };
+    if (!this.installed()) return { installed: false, list: [] };
     if (opts.refresh && opts.probe !== false) {
       for (const a of this.s.list) {
         const c = this.cache.get(a.id);
@@ -499,7 +496,6 @@ export class DshAccounts {
     return {
       installed: true,
       list: kept,
-      login: this.login ? { ...this.login.state } : null,
       ...(hiddenIds.length > 0 ? { duplicates: hiddenIds.length } : {}),
     };
   }
@@ -561,7 +557,7 @@ export class DshAccounts {
         || (current.observation?.quota.checkedAt ?? -1) > at) return false;
       const ok = res.kind === 'ok';
       const confirmed = ok ? apiHash ?? res.identityHash : null;
-      if (confirmed && ((row.identityHash && confirmed !== row.identityHash) || this.duplicateOf(confirmed, id))) return false;
+      if (confirmed && ((row.identityHash && confirmed !== row.identityHash) || this.db.byIdentity('dsh', confirmed).some(a => a.id !== id))) return false;
       if (ok && res.loggedIn && !confirmed) return false;
       // 平台未确认身份时，不把余额或新的采样时间拼给上次的账号。
       if (!ok && authMode === 'account') return false;
@@ -808,26 +804,12 @@ export class DshAccounts {
 
   // ───────────── 登录 ─────────────
 
-  private busy(): boolean {
-    const st = this.login?.state.status;
-    return st === 'starting' || st === 'waiting';
-  }
-
-  currentLogin(): AccountLogin | null {
-    return this.login && this.busy() ? structuredClone(this.login.state) : null;
-  }
-
-  getLogin(loginId: string): AccountLogin {
-    if (!this.login || this.login.state.loginId !== loginId) throw new HttpError(404, '登录已结束或不存在');
-    return { ...this.login.state };
-  }
-
   reloginProblem(id: string): string | null {
     const row = this.db.get({ family: 'dsh', id });
     if (id === 'default' || !row || row.removedAt !== null || row.hiddenIdentity) return '这个账号不支持重新登录';
     if (row.place === 'vm') return 'DeepSeek 账号只能在本机登录';
     if (!row.dir || !fs.statSync(row.dir, { throwIfNoEntry: false })?.isDirectory()) return '账号目录不存在，请重新添加';
-    return null;
+    return this.deps.loginBlocked?.(id) ?? null;
   }
 
   async inspectAccountDir(dir: string, place: AccountPlace): Promise<AdapterInspection> {
@@ -838,7 +820,7 @@ export class DshAccounts {
     return { loggedIn: !!creds.apiKey, identityHash: creds.apiKey ? hashDshApiKey(base ? `${creds.apiKey}@${base}` : creds.apiKey) : null };
   }
 
-  private loginTarget(id: string, expected?: LoginTarget, job?: LoginJob): LoginTarget {
+  private loginTarget(id: string, expected?: LoginTarget): LoginTarget {
     if (id === 'default' || !ACCOUNT_ID_RE.test(id)) throw new HttpError(404, '账号不存在');
     const key = { family: 'dsh' as const, id };
     try { assertAccountAvailable(this.db, key); }
@@ -847,9 +829,7 @@ export class DshAccounts {
     const row = this.db.get(key);
     if (!row?.dir || row.removedAt !== null || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (this.disposed || row.disabled || row.family !== key.family || row.id !== id ||
-        (expected && (expected.id !== id || expected.generation !== row.generation || expected.dir !== row.dir)) ||
-        (job && (this.login !== job || job.cancelled || job.target !== expected)) ||
-        (expected && !expected.adapter && !job && this.pendingLogin !== expected)) {
+        (expected && (expected.id !== id || expected.generation !== row.generation || expected.dir !== row.dir))) {
       throw new HttpError(409, '账号状态已变化，请重新登录');
     }
     return { id, dir: row.dir, generation: row.generation, identityHash: row.identityHash };
@@ -867,13 +847,12 @@ export class DshAccounts {
 
   async beginAccountLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle> {
     ctx.signal.throwIfAborted();
-    if (this.pendingLogin !== undefined || this.busy()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
+    if (this.pendingLogin !== undefined) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     if (ctx.method !== 'account' && ctx.method !== 'apiKey') throw new HttpError(400, 'method 只能是 account 或 apiKey');
     if (!this.resolveFn()) throw new HttpError(503, '没有安装 DeepSeek Harness（npm i -g @deepseek-ai/dsh）');
     const problem = ctx.mode === 'relogin' && this.reloginProblem(ctx.accountId);
     if (problem) throw new HttpError(409, problem);
     const target = this.parseTarget(ctx.mode === 'relogin' ? ctx.accountId : undefined);
-    if (target) target.adapter = true;
     const label = cleanLabel(ctx.label);
     const abort = new AbortController();
     let job: LoginJob | undefined;
@@ -902,43 +881,7 @@ export class DshAccounts {
     return { done, cancel, cleanup: async () => { cancel(); await done.catch(() => {}); } };
   }
 
-  /** 添加账号（不传 accountId）或给已有账号重新登录 */
-  startLogin(opts: { method?: unknown; label?: unknown; accountId?: unknown; apiKey?: unknown; baseUrl?: unknown }): AccountLogin | Promise<AccountLogin> {
-    if (opts.method !== undefined && opts.method !== 'account' && opts.method !== 'apiKey') {
-      throw new HttpError(400, 'method 只能是 account 或 apiKey');
-    }
-    const method: DshLoginMethod = opts.method === 'apiKey' ? 'apiKey' : 'account';
-    if (!this.resolveFn()) throw new HttpError(503, '没有安装 DeepSeek Harness（npm i -g @deepseek-ai/dsh）');
-    if (this.pendingLogin !== undefined || this.busy()) throw new HttpError(409, '已有一个登录正在进行');
-    const label = cleanLabel(opts.label);
-    const blocked = typeof opts.accountId === 'string' ? this.deps.loginBlocked?.(opts.accountId) : undefined;
-    if (blocked) throw new HttpError(409, blocked);
-    const target = this.parseTarget(opts.accountId);
-    try {
-      if (method === 'apiKey') {
-        const result = this.apiKeyLogin(target, label, opts.apiKey, opts.baseUrl);
-        this.pendingLogin = target;
-        return result.finally(() => {
-          this.pendingLogin = undefined;
-          target?.use?.release();
-        });
-      }
-      return { ...this.startAccountLogin(target, label).state };
-    } catch (e) {
-      target?.use?.release();
-      throw e;
-    }
-  }
-
-  /** 已有账号用了同一个身份：返回冲突的账号 id */
-  private duplicateOf(hash: string | null, except: string | null): boolean {
-    return !!hash && this.db.byIdentity('dsh', hash).some((a) => a.id !== except);
-  }
-
-  /** API Key 登录：立即完成（成功返回终态，失败抛错） */
-  private apiKeyLogin(target: LoginTarget | null, label: string, rawKey: unknown, rawBase: unknown): Promise<AccountLogin>;
-  private apiKeyLogin(target: LoginTarget | null, label: string, rawKey: unknown, rawBase: unknown, ctx: AdapterLoginContext, signal: AbortSignal): Promise<AdapterLoginOutcome>;
-  private apiKeyLogin(target: LoginTarget | null, label: string, rawKey: unknown, rawBase: unknown, ctx?: AdapterLoginContext, signal?: AbortSignal): Promise<AccountLogin | AdapterLoginOutcome> {
+  private apiKeyLogin(target: LoginTarget | null, label: string, rawKey: unknown, rawBase: unknown, ctx: AdapterLoginContext, signal: AbortSignal): Promise<AdapterLoginOutcome> {
     if (typeof rawKey !== 'string' || !rawKey.trim()) throw new HttpError(400, '缺少 API Key');
     const apiKey = rawKey.trim();
     if (apiKey.length > API_KEY_MAX || /[\s\x00-\x1f\x7f]/.test(apiKey)) throw new HttpError(400, 'API Key 格式不对');
@@ -948,8 +891,7 @@ export class DshAccounts {
     const hash = hashDshApiKey(baseUrl ? `${apiKey}@${baseUrl}` : apiKey);
     return this.serial(async () => {
       if (target) this.loginTarget(target.id, target);
-      signal?.throwIfAborted();
-      if (!ctx && this.duplicateOf(hash, target?.id ?? null)) throw new HttpError(409, '这个 API Key 已经添加过了');
+      signal.throwIfAborted();
       let quota: DshQuota | null = null;
       if (!baseUrl) {
         try {
@@ -960,45 +902,27 @@ export class DshAccounts {
         }
       }
       if (this.disposed) throw new HttpError(503, '服务已关闭');
-      signal?.throwIfAborted();
-      const tmp = ctx && !target ? ctx.dir : allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: !!ctx, prepare: ensureDshHome }).dir;
+      signal.throwIfAborted();
+      const tmp = !target ? ctx.dir : allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: true, prepare: ensureDshHome }).dir;
       try {
-        if (ctx && !target) ensureDshHome(tmp);
+        if (!target) ensureDshHome(tmp);
         fs.writeFileSync(path.join(tmp, DSH_CRED_FILE), renderApiKeyCredentials(apiKey), { mode: 0o600 });
         writeDshAccountMeta(tmp, { method: 'apiKey', baseUrl });
-        const outcome = this.prepareLogin(tmp, target, label, hash, 'apiKey', null, quota, ctx);
-        if (ctx) return outcome;
-        const id = await this.commitLegacy(outcome, target);
-        const state: AccountLogin = { loginId: newId(), status: 'done', url: null, accountId: id, error: null, method: 'apiKey' };
-        this.login = this.idleJob(state, 'apiKey', target, label);
-        return { ...state };
+        return this.prepareLogin(tmp, target, label, hash, 'apiKey', null, quota, ctx);
       } catch (e) {
-        if (!ctx || target) await this.discardLogin(tmp);
+        if (target) await this.discardLogin(tmp);
         throw e instanceof HttpError ? e : new HttpError(500, e instanceof AuthFileRollbackError ? e.message : '保存 API Key 失败');
       }
     });
-  }
-
-  private idleJob(state: AccountLogin, method: DshLoginMethod, target: LoginTarget | null, label: string): LoginJob {
-    return { state, method, loginDir: '', target, label, timer: null, server: null, authorizeId: null, verifier: '', abort: new AbortController(), finishing: false, cancelled: false };
   }
 
   private discardLogin(dir: string) {
     return discardStagingDir({ dir, root: dshAccountsRoot(), family: 'dsh', db: () => this.db });
   }
 
-  private async commitLegacy(outcome: AdapterLoginOutcome, target: LoginTarget | null): Promise<string> {
-    const id = target?.id ?? path.basename(outcome.dir);
-    const commit = () => { outcome.commitAccount({ id, dir: outcome.dir, place: 'host', label: outcome.label ?? '', identityHash: outcome.identityHash, replaces: [] }); };
-    if (outcome.swapCredentials) await outcome.swapCredentials(commit);
-    else commit();
-    outcome.afterCommit?.();
-    return id;
-  }
-
   private prepareLogin(
     tmp: string, target: LoginTarget | null, label: string, hash: string | null, method: DshLoginMethod,
-    contact: string | null, quota: DshQuota | null, ctx?: AdapterLoginContext, job?: LoginJob,
+    contact: string | null, quota: DshQuota | null, ctx: AdapterLoginContext,
   ): AdapterLoginOutcome {
     const family = 'dsh' as const;
     const id = target?.id ?? path.basename(tmp);
@@ -1015,6 +939,7 @@ export class DshAccounts {
       canCompareIdentity: method === 'account' && (!target || (readDshCredentials(target.dir)?.authMode
         ?? this.db.get({ family: 'dsh', id: target.id })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: contact?.includes('@') ? contact : null, label,
+      sameIdentity: (id: string) => !!hash && this.db.get({ family: 'dsh', id })?.identityHash === hash,
       afterCommit: () => {
         if (target) {
           this.probing.delete(id);
@@ -1028,60 +953,75 @@ export class DshAccounts {
     if (!target) return {
       ...result,
       commitAccount: commit => {
-        ctx?.signal.throwIfAborted();
-        const account = { id, label: commit.label, dir, createdAt: at, ...(hash && { identityHash: hash }) };
-        commitStagedAccount(this.db, { op: 'add', family, account }, [
-          { op: 'observe', key, generation, value },
-          ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
-        ], ctx ? commit : undefined);
+        ctx.signal.throwIfAborted();
+        const account = { id, label, dir, createdAt: at, ...(hash && { identityHash: hash }) };
+        try {
+          commitStagedAccount(this.db, { op: 'add', family, account }, [
+            { op: 'observe', key, generation, value },
+            ...(!this.s.active ? [{ op: 'active' as const, family, id }] : []),
+          ], commit);
+        } catch (e) {
+          throw e instanceof HttpError ? e : new HttpError(500, '保存登录失败');
+        }
       },
     };
     const discard = () => { void this.discardLogin(tmp); };
-    ctx?.signal.addEventListener('abort', discard, { once: true });
+    ctx.signal.addEventListener('abort', discard, { once: true });
     const check = () => {
-      ctx?.signal.throwIfAborted();
-      this.loginTarget(id, target, ctx ? undefined : job);
+      ctx.signal.throwIfAborted();
+      this.loginTarget(id, target);
     };
     return {
       ...result,
       swapCredentials: async commit => {
-        ctx?.signal.removeEventListener('abort', discard);
+        ctx.signal.removeEventListener('abort', discard);
         try {
+          // 句柄交付时已释放登录占用，异步换入期间重新独占目标，避免引擎读到半套凭据。
+          if (this.pendingLogin !== undefined) throw new HttpError(409, '已有一个登录正在进行');
+          target.use = acquireAccountUse(this.db, key) ?? undefined;
+          if (!target.use) throw new HttpError(409, '该账号暂不可用');
+          this.pendingLogin = target;
           check();
           this.deps.resetAccount?.(id);
           check();
           ensureDshHome(dir);
           const names = [DSH_CRED_FILE, DSH_ACCOUNT_META_FILE];
           await replaceAuthFiles(tmp, dir, names, names, commit);
-        } finally { await this.discardLogin(tmp); }
+        } finally {
+          if (this.pendingLogin === target) this.pendingLogin = undefined;
+          target.use?.release();
+          delete target.use;
+          await this.discardLogin(tmp);
+        }
       },
       commitAccount: () => {
         this.deps.resetAccount?.(id);
         check();
-        this.db.write([
-          (target.identityHash ?? null) === hash
-            ? { op: 'invalidate', key }
-            : { op: 'patch', key, patch: { identityHash: hash } },
-          { op: 'observe', key, generation, value },
-        ]);
+        try {
+          this.db.write([
+            (target.identityHash ?? null) === hash
+              ? { op: 'invalidate', key }
+              : { op: 'patch', key, patch: { identityHash: hash } },
+            { op: 'observe', key, generation, value },
+          ]);
+        } catch (e) {
+          throw e instanceof HttpError ? e : new HttpError(500, '更新登录凭据失败');
+        }
       },
     };
   }
 
-  private startAccountLogin(target: LoginTarget | null, label: string, adapter?: LoginJob['adapter']): LoginJob {
-    const loginDir = adapter && !target ? adapter.ctx.dir : allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: !!adapter, prepare: ensureDshHome }).dir;
-    if (adapter && !target) ensureDshHome(loginDir);
+  private startAccountLogin(target: LoginTarget | null, label: string, adapter: LoginJob['adapter']): LoginJob {
+    const loginDir = !target ? adapter.ctx.dir : allocateStagingDir({ root: dshAccountsRoot(), family: 'dsh', db: this.db, mark: true, prepare: ensureDshHome }).dir;
+    if (!target) ensureDshHome(loginDir);
     const verifier = b64url(crypto.randomBytes(32));
     const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
     const oauthState = b64url(crypto.randomBytes(24));
-    const state: AccountLogin = { loginId: newId(), status: 'starting', url: null, accountId: target?.id ?? null, error: null, method: 'account' };
     const job: LoginJob = {
-      adapter, state,
-      method: 'account',
+      adapter, authorized: false,
       loginDir,
       target,
       label,
-      timer: null,
       server: null,
       authorizeId: null,
       verifier,
@@ -1090,10 +1030,6 @@ export class DshAccounts {
       cancelled: false,
     };
     this.login = job;
-    if (!adapter) {
-      job.timer = setTimeout(() => void this.finishLogin(job, '登录超时'), this.loginTimeoutMs);
-      job.timer.unref?.();
-    }
 
     let redirectUri = '';
     let callbackTaken = false;
@@ -1110,7 +1046,7 @@ export class DshAccounts {
         res.writeHead(400, { 'cache-control': 'no-store' }).end();
         return;
       }
-      if (callbackTaken || state.status !== 'waiting') {
+      if (callbackTaken || !job.authorizeId || job.finishing) {
         res.writeHead(410, { 'cache-control': 'no-store' }).end();
         return;
       }
@@ -1118,7 +1054,7 @@ export class DshAccounts {
       void this.exchange(job, code, redirectUri).then(
         (completion) => {
           if (completion) res.writeHead(302, { location: completion, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' }).end();
-          else res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(resultPage(state.status === 'done'));
+          else res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(resultPage(job.authorized));
         },
         () => res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(resultPage(false)),
       );
@@ -1149,16 +1085,7 @@ export class DshAccounts {
           this.cancelAuthorize(job);
           return;
         }
-        const expiresIn = typeof init.expires_in === 'number' && init.expires_in > 0 ? init.expires_in * 1000 : this.loginTimeoutMs;
-        if (expiresIn < this.loginTimeoutMs && job.timer) {
-          clearTimeout(job.timer);
-          job.timer = setTimeout(() => void this.finishLogin(job, '登录超时'), expiresIn);
-          job.timer.unref?.();
-        }
-        state.url = authUrl;
-        state.status = 'waiting';
-        if (adapter) adapter.ctx.onWaiting({ authCode: 'none', url: authUrl, method: job.method });
-        else this.deps.onChanged?.();
+        adapter.ctx.onWaiting({ authCode: 'none', url: authUrl, method: 'account' });
       } catch (e) {
         if (this.isTerminal(job)) return;
         await this.finishLogin(job, e instanceof DshPlatformError && e.kind !== 'network' ? '登录失败' : '无法连接 DeepSeek 开放平台，请检查网络后重试');
@@ -1168,7 +1095,7 @@ export class DshAccounts {
   }
 
   private isTerminal(job: LoginJob): boolean {
-    return job.finishing || job.state.status === 'done' || job.state.status === 'failed';
+    return job.finishing;
   }
 
   /** 回调到了：换令牌、读身份、落盘。返回浏览器要跳转的「已授权」页（拿不到就返回 null） */
@@ -1217,14 +1144,7 @@ export class DshAccounts {
     } catch {
       await this.finishLogin(job, '登录失败');
     }
-    return job.state.status === 'done' ? completion : null;
-  }
-
-  cancelLogin(loginId: string): void {
-    const job = this.login;
-    if (!job || job.state.loginId !== loginId || !this.busy()) return;
-    job.cancelled = true;
-    void this.finishLogin(job, '已取消');
+    return job.authorized ? completion : null;
   }
 
   /** 作废还没用掉的授权（取消 / 超时 / 失败时），尽力而为 */
@@ -1247,31 +1167,14 @@ export class DshAccounts {
   }
 
   private async finishLogin(job: LoginJob, error: string | null, got?: { hash: string | null; contact: string | null }): Promise<void> {
-    const st = job.state;
-    if (st.status === 'done' || st.status === 'failed' || job.finishing) return;
+    if (job.finishing) return;
     job.finishing = true;
-    try {
-      await this.completeLogin(job, error, got);
-    } finally {
-      if (!job.adapter) job.target?.use?.release();
-    }
-  }
-
-  private async completeLogin(job: LoginJob, error: string | null, got?: { hash: string | null; contact: string | null }): Promise<void> {
-    const st = job.state;
-    if (job.timer) {
-      clearTimeout(job.timer);
-      job.timer = null;
-    }
     const fail = async (msg: string) => {
       job.abort.abort();
       this.cancelAuthorize(job);
       this.closeServer(job);
-      st.status = 'failed';
-      st.error = msg;
-      if (!job.adapter || job.target) await this.discardLogin(job.loginDir);
-      if (job.adapter) job.adapter.reject(new Error(msg));
-      else this.deps.onChanged?.();
+      if (job.target) await this.discardLogin(job.loginDir);
+      job.adapter.reject(new Error(msg));
     };
     if (job.cancelled) return fail('已取消');
     if (error !== null) return fail(error);
@@ -1280,35 +1183,28 @@ export class DshAccounts {
     const creds = readDshCredentials(job.loginDir);
     if (creds?.authMode !== 'account') return fail('登录没有完成');
     const hash = got?.hash ?? null;
-    if (!job.adapter && this.duplicateOf(hash, job.target?.id ?? null)) return fail('这个账号已经添加过了');
-    let id: string;
     try {
-      const outcome = this.prepareLogin(job.loginDir, job.target, job.label, hash, 'account', got?.contact ?? null, null, job.adapter?.ctx, job);
-      if (job.adapter) {
-        st.status = 'done';
-        job.adapter.resolve(outcome);
-        return;
-      }
-      id = await this.commitLegacy(outcome, job.target);
+      const outcome = this.prepareLogin(job.loginDir, job.target, job.label, hash, 'account', got?.contact ?? null, null, job.adapter.ctx);
+      job.authorized = true;
+      job.adapter.resolve(outcome);
     } catch (e) {
       return fail(e instanceof HttpError || e instanceof AuthFileRollbackError ? e.message : '更新登录凭据失败');
     }
-    st.accountId = id;
-    st.status = 'done';
-    st.error = null;
-    this.deps.onChanged?.();
   }
 
   /** 一次性连通性测试（disabled 允许，同账号并发去重；测完清理本次会话文件） */
-  testAccount(id: string): Promise<AccountTestResult> {
+  testAccount(id: string, caller?: AbortSignal): Promise<AccountTestResult> {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
     const blocked = this.deps.hostBlocked?.(id);
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const binPath = this.resolveFn();
     if (!binPath) return Promise.reject(new HttpError(503, '没有安装 DeepSeek Harness（dsh）'));
+    if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
-    if (existing) return existing;
+    if (existing) return existing.join(caller, () => this.testAccount(id, caller));
+    const controller = caller && new AbortController();
+    const signal = controller?.signal;
 
     const key = { family: 'dsh' as const, id };
     const row = this.db.get(key);
@@ -1324,10 +1220,11 @@ export class DshAccounts {
     const p = (async () => {
       if (!this.isLoggedIn(a)) throw new HttpError(400, '该账号还没有登录');
       const ref: DshAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cache.get(a.id)?.contact || undefined };
-      return this.execTestAccount(binPath, ref);
+      return this.execTestAccount(binPath, ref, signal);
     })()
       .then((res) => {
         if (!this.disposed && this.db.get(key)?.generation === generation) {
+          signal?.throwIfAborted();
           const lastTest = toLastTest(res, this.now());
           this.db.write([{ op: 'observe', key, generation, value: { at: lastTest.at, lastTest } }]);
           this.lastTests.set(id, lastTest);
@@ -1336,14 +1233,13 @@ export class DshAccounts {
         return res;
       })
       .finally(() => {
-        if (this.testing.get(id) === p) this.testing.delete(id);
+        if (this.testing.get(id)?.work === p) this.testing.delete(id);
         use.release();
       });
-    this.testing.set(id, p);
-    return p;
+    return SharedProbe.start(this.testing, id, p, controller, caller);
   }
 
-  private async execTestAccount(binPath: string, ref: DshAccountRef): Promise<AccountTestResult> {
+  private async execTestAccount(binPath: string, ref: DshAccountRef, signal?: AbortSignal): Promise<AccountTestResult> {
     const startMs = this.now();
     if (!this.deps.runTest) {
       return { ok: false, model: '', ms: Math.max(0, this.now() - startMs), error: '账号连通性测试不可用' };
@@ -1352,7 +1248,7 @@ export class DshAccounts {
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
     try {
-      const res = await this.deps.runTest({ binPath, account: ref, signal: ac.signal });
+      const res = await this.deps.runTest({ binPath, account: ref, signal: signal ? AbortSignal.any([ac.signal, signal]) : ac.signal });
       if (res.sessionId && ref.dir) cleanupDshSessionFile(ref.dir, res.sessionId);
       const { sessionId: _s, ...out } = res;
       if (ac.signal.aborted) {
@@ -1380,7 +1276,7 @@ export class DshAccounts {
 
   dispose(): void {
     this.disposed = true;
-    if (this.login && this.busy()) {
+    if (this.login && !this.login.finishing) {
       this.login.cancelled = true;
       void this.finishLogin(this.login, '服务已关闭');
     }

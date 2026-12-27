@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { AccountRef } from '@cosyee/shared';
 import {
   EngineFault, fault, type DriverContext, type DriverEvent, type DriverSession, type EngineDriver, type EngineToolOutput,
-  type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHost,
+  type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHandle, type SandboxHost,
   type VmUseKind, type VmUseLease, type VmUseTracker,
 } from '../contract.js';
 import { currentStartSignal, StartAttempt } from './startAttempt.js';
@@ -19,7 +19,8 @@ export interface SandboxOptions {
   paths: PathMap;
   network?: Pick<NamespaceNetwork, 'ensure'>;
   vmUse: VmUseTracker;
-  connect?: (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, vmUse: VmUseTracker) => Promise<SandboxClient>;
+  skillApi?: () => string;
+  connect?: typeof connectSandbox;
 }
 
 /** 在独占的账号 Link 上安装反向调用。驱动只能访问已绑定账号的服务。 */
@@ -52,14 +53,42 @@ function checkStartData(value: unknown, seen = new Set<object>()) {
   for (const key in value) checkStartData((value as Record<string, unknown>)[key], seen);
 }
 
+// vm.loopback 的宿主端只拨 127.0.0.1，不把指定网卡地址当成可达的回环。
+export function skillPort(raw?: string) {
+  if (!raw) return;
+  const url = URL.parse(raw);
+  if (url?.protocol === 'http:' && url.hostname === '127.0.0.1' && !url.username && !url.password) return Number(url.port || 80) || undefined;
+}
+
 export async function connectSandbox(
   link: Link,
   host: HostServices,
   ref: AccountRef,
   install: GuestInstall,
   vmUse: VmUseTracker,
+  grant?: SandboxHandle['grantSkillPort'],
 ): Promise<SandboxClient> {
-  const unexpose = exposeHost(link, host);
+  const skills = new Map<string, { id: string; release?: () => void; ready?: Promise<unknown> }>();
+  const sessions = new Map<string, (event: DriverEvent) => void>();
+  const unexpose = exposeHost(link, { ...host, async api(sessionId) {
+    const entry = skills.get(sessionId);
+    if (!entry) throw fault('UNSUPPORTED', '会话未启用技能接口');
+    const access = await host.api(sessionId);
+    if (skills.get(sessionId) !== entry) throw fault('UNSUPPORTED', '会话已关闭');
+    const port = skillPort(access.url);
+    try {
+      if (!port || !grant || !access.token) throw fault('UNSUPPORTED', '技能接口不可用');
+      entry.release ??= grant(port);
+      await (entry.ready ??= link.call('vm.skillListener', true));
+    } catch {
+      entry.release?.();
+      const message = !port ? '应用未监听本机回环地址，虚拟机会话无法使用技能接口' : '虚拟机会话无法开启技能接口转发';
+      sessions.get(entry.id)?.({ kind: 'notice', data: { level: 'warn', code: 'SKILL_API_UNAVAILABLE', message } });
+      throw fault('UNSUPPORTED', message);
+    }
+    if (skills.get(sessionId) !== entry) throw fault('UNSUPPORTED', '会话已关闭');
+    return { url: `http://127.0.0.1:${port}`, token: access.token };
+  } });
   try {
     await link.call('driver.init', { ref, install });
   } catch (e) {
@@ -67,18 +96,21 @@ export async function connectSandbox(
     throw e;
   }
   const call = <T>(method: string, ...args: unknown[]) => link.call<T>('driver.' + method, { args });
-  const sessions = new Map<string, (event: DriverEvent) => void>();
   const pending = new Map<string, StartAttempt>();
-  const leases = new Map<string, VmUseLease>();
+  const leases = new Map<string, { lease: VmUseLease; sessionId: string }>();
   const releaseLease = (id: string) => {
-    const lease = leases.get(id);
-    if (!lease) return;
+    const held = leases.get(id);
+    if (!held) return;
     leases.delete(id);
-    lease.release();
+    const entry = skills.get(held.sessionId);
+    if (entry?.id === id) {
+      skills.delete(held.sessionId);
+      entry.release?.();
+    }
+    held.lease.release();
   };
   const releaseAllLeases = () => {
-    for (const lease of leases.values()) lease.release();
-    leases.clear();
+    for (const id of leases.keys()) releaseLease(id);
   };
   let disposed = false;
   const events = link.on('driver.event', (input) => {
@@ -142,8 +174,12 @@ export async function connectSandbox(
               : disposed ? fault('CANCELLED', '沙箱驱动已释放')
               : fault('TRANSPORT_LOST', '沙箱连接中断');
           }
-          leases.set(id, lease);
+          leases.set(id, { lease, sessionId: spec.sessionId });
           sessions.set(id, forward);
+          if (spec.spec.persistence === 'durable' && spec.resources.skills.length) {
+            if (skills.has(spec.sessionId)) throw fault('CONFLICT', '技能会话已启动');
+            skills.set(spec.sessionId, { id });
+          }
           const { native } = await link.call<Pick<DriverSession, 'native'>>('driver.start', { id, spec }, {
             signal: attempt.signal,
           }).catch(e => {

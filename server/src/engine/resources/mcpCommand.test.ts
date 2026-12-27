@@ -148,7 +148,7 @@ describe('外部 MCP 配置与宿主路径', () => {
       .toThrow(expect.objectContaining({ code: 'INVALID_ARGUMENT' }));
   });
 
-  it('Guest 不读取宿主 PATH，保留裸名，保留绝对命令、参数和环境值', async () => {
+  it('Guest 不读取宿主 PATH，保留裸名，拒绝 Windows 可执行文件', async () => {
     const { request, json } = sources({
       toGuest: host => '/guest/' + path.relative(cwd, host).replaceAll('\\', '/'),
       toHost: () => null,
@@ -160,13 +160,13 @@ describe('外部 MCP 配置与宿主路径', () => {
     };
     const policy = { add: [session, absolute], remove: ['removed'] };
     const result = await externalServers(request, json, policy, env, new ResourceWatch(), pathEnv, 'legacy');
-    expect(result.specs).toHaveLength(5);
+    expect(result.specs).toHaveLength(4);
     for (const name of ['user', 'file', 'project', 'session']) {
       expect(result.specs.find(s => s.name === name)).toMatchObject({ transport: 'stdio', command: tool });
     }
-    expect(result.specs.find(s => s.name === 'absolute')).toEqual({
-      name: 'absolute', transport: 'stdio', command: path.join(bin, 'direct.exe'),
-      args: ['--dir', bin], env: { MixedKey: bin },
+    expect(result.specs.find(s => s.name === 'absolute')).toBeUndefined();
+    expect(mcpInventory(result, [], null).find(s => s.name === 'absolute')).toMatchObject({
+      state: 'failed', error: expect.stringContaining('Windows'),
     });
   });
 });

@@ -13,6 +13,7 @@ import { createCodebuddyAdapter } from './adapters/codebuddy.js';
 import { CodeBuddyAccounts } from './codebuddy.js';
 import { credFileIn } from './codebuddy-env.js';
 import { AccountDatabase } from './database.js';
+import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
 import { hasStagingMarker } from './loginStaging.js';
 import { createRouteResolver } from './route.js';
@@ -78,11 +79,11 @@ function setup(timeout = 5000) {
       return { ...h, done: h.done.then(async result => { prepared = result; await gate; return result; }) };
     } });
   const acquire = vi.fn();
-  const facade = createAccountFacade({ db, adapters: { codebuddy: adapter } as Record<AccountKind, typeof adapter>,
+  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), adapters: { codebuddy: adapter } as Record<AccountKind, typeof adapter>,
     routeResolver: createRouteResolver({ placeOf: () => 'host', nodeIdOfNamespace: () => null }),
     vmLifecycle: { acquire } as unknown as AccountFacadeDeps['vmLifecycle'], loginTimeoutMs: timeout,
     checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
-    onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: vi.fn(), readNetworkBinding: vi.fn(), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
+    management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: vi.fn(), readNetworkBinding: vi.fn(), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
   teardown = async () => {
     release(); await facade.dispose(); manager.dispose(); db.close();
     expect(acquire).not.toHaveBeenCalled();
@@ -102,12 +103,17 @@ it('网页协议关闭进程后才交付；重登失败不改变原文件和账�
   const s = setup();
   const { start, manager, db, changed, facade, wait, children } = s;
   const flow = await start();
-  expect(() => manager.startLogin(options)).toThrow(/已有一个登录/);
+  const busy = async () => {
+    const blocked = facade.startLogin({ ...options, kind: family, route }).flowId;
+    await wait(blocked, 'failed');
+    expect(facade.getLogin(blocked)?.error).toMatch(/已有一个登录/);
+  };
+  await busy();
   const c = children[0]!;
   c.proc.kill.mockImplementationOnce(() => {});
   c.finish(); await vi.waitFor(() => expect(c.proc.kill).toHaveBeenCalled());
   expect(s.prepared()).toBeUndefined();
-  expect(() => manager.startLogin(options)).toThrow(/已有一个登录/);
+  await busy();
   c.proc.kill(); await vi.waitFor(() => expect(s.prepared()).toBeDefined());
   expect(c.proc.exitCode).not.toBeNull();
   expect(hasStagingMarker(c.dir)).toBe(true);
@@ -164,23 +170,27 @@ it.each(['failure', 'cancel', 'timeout', 'restart'])('新增 %s 清理目录和�
   expect(fs.existsSync(c.dir)).toBe(false);
   expect(s.db.snapshot()).toEqual(s.before);
   expect(s.changed).not.toHaveBeenCalled();
-  expect(s.manager.currentLogin()).toBeNull();
+  expect(s.facade.listLogins()).toEqual([]);
 });
 
-it('旧入口导入一次通知；重复待确认不占位；原账号优先且整批回滚', async () => {
+it('门面导入一次通知；重复待确认不占位；原账号优先且整批回滚', async () => {
   const s = setup();
-  const old = await s.manager.startLogin(options);
-  expect(old).toMatchObject({ status: 'done', url: null, error: null });
+  s.release();
+  const first = s.facade.startLogin({ ...options, kind: family, route }).flowId;
+  await s.wait(first, 'done');
+  const old = s.facade.getLogin(first)!;
+  expect(old).toMatchObject({ status: 'done', error: null });
+  expect(old.waiting).toBeUndefined();
   expect(s.changed).toHaveBeenCalledTimes(1);
   const key = { family, id: old.accountId! } as const;
   expect(s.db.get(key)).toMatchObject({ label: 'A', source: 'importLocal' });
   s.db.write([{ op: 'place', key, place: 'vm' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
-  s.release(); await s.wait(flow, 'duplicate');
-  const legacy = await s.manager.startLogin({ method: 'browser' });
+  await s.wait(flow, 'duplicate');
+  const next = await s.start();
   await expect(s.manager.beginAccountLogin(s.context())).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
-  s.manager.cancelLogin(legacy.loginId);
-  await vi.waitFor(() => expect(s.manager.getLogin(legacy.loginId).status).toBe('failed'));
+  await s.facade.cancelLogin(next);
+  await s.wait(next, 'failed');
   const result = s.prepared()!;
   expect(result.label).toBe('A');
   const id = path.basename(result.dir);

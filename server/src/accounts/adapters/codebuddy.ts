@@ -9,9 +9,11 @@ import {
   type CliModel,
   type RawQuotaResult,
 } from '@cosyee/shared';
+import { codeBuddySite } from '../../engine/adapters/codebuddy/index.js';
+import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { codebuddyAccountsRoot } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -23,6 +25,7 @@ import {
 export interface CodebuddyAdapterDeps {
   rootDir?: (place: AccountPlace) => string;
   inspectDir: (dir: string, place: AccountPlace, accountId?: string) => Promise<AdapterInspection>;
+  isDirProtected: AccountAdapter['isDirProtected'];
   reloginProblem: AccountAdapter['reloginProblem'];
   beginLogin: (ctx: AdapterLoginContext) => Promise<AdapterLoginHandle>;
   remove: (accountId: string) => Promise<void> | void;
@@ -40,9 +43,14 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
 
   return {
     kind,
+    vmLogin: () => ({
+      command: kind, browser: 'vm', port: null,
+      site: t => codeBuddySite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
+      args: () => ['--acp'],
+    }),
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -81,16 +89,17 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : codebuddyAccountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : codebuddyAccountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'CodeBuddy 账号不支持本机默认账号目录');
     },
     ownsRecord(record) {
-      return record.family === family;
+      return kindOfRecord(record) === kind;
     },
     inspectDir: deps.inspectDir,
     reloginProblem: deps.reloginProblem,
+    isDirProtected: deps.isDirProtected,
     beginLogin: deps.beginLogin,
     remove: deps.remove,
     setActive: deps.setActive,

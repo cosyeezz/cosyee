@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AgyQuota, CodeBuddyAccountEntry, CodexQuota, DshQuota, KiroBalance, UsageInfo } from '@cosyee/shared';
+import type { AgyQuota, CodeBuddyAccountEntry, DshQuota, KiroBalance, UsageInfo } from '@cosyee/shared';
 import {
   agyQuotaToUnified,
   claudeQuotaToUnified,
@@ -9,9 +9,7 @@ import {
   kiroQuotaToUnified,
   mergeCodexQuotaByTime,
   piQuotaToUnified,
-  unifiedToUsageInfo,
 } from './quota.js';
-import { codebuddyUsage, dropExpiredWindows, kiroUsage } from './quotaWindows.js';
 import { parseQuota as parseAgyRaw } from './agy-status.js';
 import { agyQuotaToUsage, parseUsage, parseCodexUsage } from '../usage.js';
 
@@ -78,12 +76,6 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       resetsAt: NOW + 10 * D,
       value: '75 / 100',
     }]);
-
-    // 兼容 quotaWindows.kiroUsage 数字/名称/严重度一致
-    expect(kiroUsage(bal, NOW)).toEqual({
-      at: NOW,
-      limits: [{ kind: 'scoped', model: '本月', percent: 75, severity: 'warning', resetsAt: NOW + 10 * D }],
-    });
 
     // 边界：89 warning, 90 critical, 100 critical
     expect(kiroQuotaToUnified({ ...bal, used: 89 }, NOW).windows[0]?.severity).toBe('warning');
@@ -236,24 +228,6 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       ['scoped', 'frac', 74.5, 'normal'],
     ]);
     expect(detail.windows.map((w) => w.unavailableReason)).toEqual([null, null, null, 'expired', null]);
-    expect(codebuddyUsage({ quota: [entry.quota![1]!] }, NOW)).toBeNull();
-
-    const briefUsage = codebuddyUsage(entry, NOW);
-    expect(briefUsage?.limits.map((l) => [l.model, l.percent, l.severity])).toEqual([
-      ['今日', 90, 'critical'],
-      ['glm-5', 75, 'warning'],
-      ['frac', 75, 'warning'],
-    ]);
-  });
-
-  it('账号额度接口：返回时间是读取时刻，今日切片到点后先保留、再由 dropExpiredWindows 去掉', () => {
-    const sliced: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> = { credits: { credits: 1, total: 2, used: 1, at: NOW - 300,
-      groups: [{ kind: 'slice:daily', name: '今日切片额度', total: 2, used: 1, remain: 1, resetsAt: NOW }] }, quota: [] };
-    const usage = codebuddyUsage(sliced, NOW);
-    expect(usage).toEqual({ at: NOW, limits: [{ kind: 'scoped', model: '今日', percent: 50, severity: 'normal', resetsAt: NOW }] });
-    expect(dropExpiredWindows(usage, NOW)).toEqual({ at: NOW, limits: [] });
-    expect(codebuddyQuotaToUnified(sliced, NOW).unavailableReason).toBe('expired');
-    expect(codebuddyUsage({ quota: [{ model: 'M', percent: 0, resetAt: null, at: NOW - 200 }] }, NOW)?.at).toBe(NOW);
   });
 
   it('6. DeepSeek：按量钱包余额、耗尽告急与自定义地址', () => {
@@ -297,14 +271,5 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     expect(codexQuotaToUnified(null, NOW).unavailableReason).toBe('no_data');
     expect(codebuddyQuotaToUnified(null, NOW).unavailableReason).toBe('no_data');
 
-    const dropped = dropExpiredWindows({
-      at: NOW,
-      limits: [
-        { kind: 'session', percent: 80, severity: 'warning', resetsAt: NOW },
-        { kind: 'weekly', percent: 50, severity: 'normal', resetsAt: null },
-      ],
-    }, NOW);
-    expect(dropped?.limits.map((l) => l.kind)).toEqual(['weekly']);
-    expect(unifiedToUsageInfo(piQuotaToUnified(), NOW)).toBeNull();
   });
 });

@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
 import net, { type AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { kiroLoginError } from '../accountProbeOutput.js';
-import { KIRO_SOCIAL_ERRORS, type SocialAuth, type SocialAuthOptions, startSocialAuth } from './social.js';
+import { type SocialAuth, type SocialAuthOptions, startSocialAuth } from './social.js';
 
 const NOW = Date.parse('2026-12-01T00:00:00.000Z');
 const opened: SocialAuth[] = [];
@@ -122,7 +121,6 @@ describe('Kiro 官方登录页授权', () => {
     fetchFn.mockResolvedValueOnce(new Response('code_secret', { status: 400 }));
     const http = await auth.exchange(grant).catch((e: Error) => e.message);
     expect(http).toBe('换取 Kiro 登录令牌失败（HTTP 400）');
-    expect(kiroLoginError(http)).toBe(http);
     for (const body of ['not json', 'null', '{"accessToken":"a"}', '{"refreshToken":"r"}']) {
       fetchFn.mockResolvedValueOnce(new Response(body));
       await expect(auth.exchange(grant)).rejects.toThrow(/^Kiro 登录响应缺少必要字段$/);
@@ -138,9 +136,5 @@ describe('Kiro 官方登录页授权', () => {
     const again = await start({ ports: [Number(new URL(base).port)] });
     expect(again.base).toBe(base);
     await expect(start({ signal: ac.signal })).rejects.toThrow('已取消');
-  });
-
-  it('所有文案都能原样显示在界面上', () => {
-    for (const text of KIRO_SOCIAL_ERRORS) expect(kiroLoginError(text)).toBe(text);
   });
 });

@@ -1,6 +1,7 @@
+import { familyOfKind, isAccountKind, type AccountKind } from './manage.ts';
 import type {
   AccountApiInfo, AccountEntry, AccountFamily, AccountKiroInfo, AccountLastTest, AccountList,
-  AccountLogin, AccountModelMapInfo, AgyAccountEntry, AgyQuota, ApiModelMap, CodeBuddyAccountEntry,
+  AccountModelMapInfo, AgyAccountEntry, AgyQuota, ApiModelMap, CodeBuddyAccountEntry,
   CodeBuddyAccountList, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexAccountEntry, CodexQuota,
   DelegateAccountGroup, DshAccountEntry, DshQuota, KIROCLI_NOT_INSTALLED, KiroBalance, PiAccountEntry, ResetProbeLastRun,
   ResetProbeStatus, UsageInfo,
@@ -99,15 +100,15 @@ export type AccountRow = AccountKey & {
 
 /** 只供清理面板，不参与任何选择、默认值、额度或分组。 */
 export interface RemovedAccount extends AccountKey {
+  kind: AccountKind;
   label: string;
   removedAt: number;
 }
 
-/** 族级信息不含账号列表。登录详情继续走原登录流程，不在快照里传授权参数。 */
+/** 族级信息不含账号列表和登录进度。 */
 export type AccountFamilyStates = Record<AccountFamily, {
   installed: boolean;
   duplicates: number;
-  login: Pick<AccountLogin, 'status' | 'accountId' | 'method' | 'provider'> | null;
 }> & {
   claude: Pick<AccountList, 'duplicateKinds'> & { subagent?: { claude: string } };
   codebuddy: Pick<CodeBuddyAccountList, 'localImport'>;
@@ -165,7 +166,11 @@ function isDenseArray(value: unknown): value is unknown[] {
   return true;
 }
 
-/** 仅校验帧外层，行和元信息仍由各自的严格投影生成。兼容跨多个版本的单帧。 */
+export function hasRemovedAccountKind(row: unknown): boolean {
+  return isRecord(row) && isAccountKind(row.kind) && familyOfKind(row.kind) === row.family;
+}
+
+/** 校验帧外层和清理所需的账号类型，其余字段由各自的严格投影生成。兼容跨多个版本的单帧。 */
 export function isAccountDeltaEnvelope(raw: unknown): raw is AccountDelta {
   if (!isRecord(raw)) return false;
   for (const key of Reflect.ownKeys(raw)) {
@@ -178,6 +183,7 @@ export function isAccountDeltaEnvelope(raw: unknown): raw is AccountDelta {
       case 'upserts': case 'removals': case 'removedUpserts': case 'removedRemovals':
       case 'displayGroupUpserts': case 'displayGroupRemovals':
         if (!isDenseArray(field.value)) return false;
+        if (key === 'removedUpserts' && !field.value.every(hasRemovedAccountKind)) return false;
         break;
       case 'families': case 'apiGroups': case 'delegateDefaults':
         if (!isRecord(field.value)) return false;

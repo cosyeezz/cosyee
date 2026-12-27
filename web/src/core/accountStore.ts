@@ -1,4 +1,4 @@
-import type { AccountDelta, AccountDisplayGroup, AccountKey, AccountSnapshot } from '@cosyee/shared';
+import { hasRemovedAccountKind, type AccountDelta, type AccountDisplayGroup, type AccountKey, type AccountSnapshot } from '@cosyee/shared';
 
 const accountKey = ({ family, id }: AccountKey) => `${family}:${id}`;
 const groupKey = ({ family, groupId }: Pick<AccountDisplayGroup, 'family' | 'groupId'>) => `${family}:${groupId}`;
@@ -24,7 +24,7 @@ function uniqueKeys<K>(key: (item: K) => string, upserts: K[], removals: K[] = [
 function validSnapshot(snapshot: AccountSnapshot): boolean {
   return validRevision(snapshot?.revision)
     && uniqueKeys(accountKey, snapshot.rows)
-    && uniqueKeys(accountKey, snapshot.removed)
+    && uniqueKeys(accountKey, snapshot.removed) && snapshot.removed.every(hasRemovedAccountKind)
     && uniqueKeys(groupKey, snapshot.displayGroups);
 }
 
@@ -32,7 +32,7 @@ function validDelta(delta: AccountDelta): boolean {
   if (!validRevision(delta?.revision) || !validRevision(delta.baseRevision) || delta.revision <= delta.baseRevision) return false;
   const { removedUpserts = [], displayGroupUpserts = [] } = delta;
   return Array.isArray(delta.removals) && uniqueKeys(accountKey, delta.upserts, delta.removals)
-    && uniqueKeys(accountKey, removedUpserts, delta.removedRemovals)
+    && uniqueKeys(accountKey, removedUpserts, delta.removedRemovals) && removedUpserts.every(hasRemovedAccountKind)
     && uniqueKeys(groupKey, displayGroupUpserts, delta.displayGroupRemovals);
 }
 
@@ -265,6 +265,7 @@ export function createAccountStore(fetchSnapshot: () => Promise<AccountSnapshot>
   }
 
   return {
+    getGeneration: () => generation,
     getSnapshot,
     subscribe(listener: () => void) {
       listeners.add(listener);

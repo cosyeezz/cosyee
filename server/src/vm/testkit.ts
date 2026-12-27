@@ -1,8 +1,10 @@
+import { ChildProcess } from 'node:child_process';
+import { Socket } from 'node:net';
 import { mkdtemp, rm, rmdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { duplexPair, type Duplex } from 'node:stream';
-import { fault, type Link } from '../engine/contract.ts';
+import { fault, type DriverContext, type DriverStart, type EngineDriver, type Link, type PathMap, type ResourceResolver, type SandboxMount } from '../engine/contract.ts';
 import { createLink } from '../engine/transport/index.ts';
 
 export async function tempDir(prefix: string) {
@@ -109,6 +111,68 @@ export function memoryLink() {
   a.peer = b;
   b.peer = a;
   return { a: a.link, b: b.link };
+}
+
+/** 真实注册中心和跨端驱动协议。拦截进程级 I/O，限串行测试，结束必须 dispose。 */
+export async function syntheticVm(type: string, options: {
+  paths?: PathMap; resources?: ResourceResolver; missingCli?: boolean;
+  guest?: EngineDriver;
+} = {}) {
+  const [{ bindDriver }, { createEngineRegistry }, { fakeAdapter }, { createTestResources }, { testMailbox }] = await Promise.all([
+    import('../../../engine-host/host.js'), import('../engine/runtime/index.js'),
+    import('../engine/runtime/fake-adapter.js'), import('../engine/runtime/testing.js'),
+    import('../engine/testing/mailbox.js'),
+  ]);
+  const { a, b } = memoryLink();
+  const cli = fakeAdapter();
+  const mounts: SandboxMount[] = [];
+  const starts: DriverStart[] = [];
+  const hostIO: ('fetch' | 'connect' | 'spawn')[] = [];
+  const fetch: DriverContext['fetch'] = async () => { hostIO.push('fetch'); throw fault('INTERNAL', '误用本机网络'); };
+  const spawn: DriverContext['spawn'] = () => { hostIO.push('spawn'); throw fault('INTERNAL', '误用本机进程'); };
+  const registry: ReturnType<typeof createEngineRegistry> = createEngineRegistry({ machine: 'local', database: ':memory:', resources: options.resources ?? createTestResources(),
+    createMailbox: testMailbox(() => registry),
+    fetch, spawn,
+    bindings: { namespaceOf: () => 'direct', info: () => ({ mode: 'direct', placement: 'vm', state: 'ok' }), onChange: () => () => {} },
+    route: { routeOf: () => ({ place: 'vm', via: 'direct' }), onChange: () => () => {} },
+    sandbox: { paths: options.paths ?? { toGuest: () => '/project', toHost: () => null },
+      vmUse: { acquire: async () => ({ release() {} }) }, network: { ensure: async () => ({ netns: 'test' }) },
+      host: { open: async () => {
+        if (options.missingCli) throw fault('VM_CLI_REQUIRED', '需要安装虚拟机命令行');
+        return { link: a, mount: async batch => { mounts.push(...batch); }, close: async () => a.close() };
+      } },
+    },
+  });
+  const unexpected = (): never => { throw fault('INTERNAL', '合成驱动不应调用外部服务'); };
+  const guest = options.guest ?? await cli.adapter.createDriver({ machine: 'local', platform: 'linux', workDir: '/work',
+    host: { api: unexpected, call: unexpected, callTool: unexpected }, log() {}, spawn: unexpected, fetch: unexpected });
+  const start = guest.start.bind(guest);
+  guest.start = (spec, emit) => { starts.push(spec); return start(spec, emit); };
+  const dispose = await bindDriver(b, guest);
+  b.handle('driver.init', async () => {});
+  b.handle('driver.dispose', dispose);
+  registry.register({ ...cli.adapter, type,
+    accounts: async () => [{ ref: { machine: 'local', type, accountId: 'a' }, label: 'a', state: 'ready', isDefault: true }],
+    guestInstall: async () => ({ kind: 'npm', package: 'fake', version: '1', bin: 'fake' }),
+  });
+  // 捕获绕过注册中心注入点的直接调用。只记录操作类型，不保留参数、地址或凭据。
+  const { vi } = await import('vitest');
+  const network = vi.spyOn(Socket.prototype, 'connect').mockImplementation(() => {
+    hostIO.push('connect'); throw fault('INTERNAL', '误用本机连接');
+  });
+  // Node 的 spawn / execFile 都经过这个未暴露于类型声明的实例方法。
+  const child = ChildProcess.prototype as ChildProcess & { spawn(options: unknown): void };
+  const processStart = vi.spyOn(child, 'spawn').mockImplementation(() => {
+    hostIO.push('spawn'); throw fault('INTERNAL', '误用本机进程');
+  });
+  const request = vi.spyOn(globalThis, 'fetch').mockImplementation(fetch);
+  return { registry, cli, starts, mounts, hostIO, async dispose() {
+    try { await registry.dispose(); }
+    finally {
+      a.close();
+      request.mockRestore(); processStart.mockRestore(); network.mockRestore();
+    }
+  } };
 }
 
 /** Real A2 transport over an in-memory carrier, including handshake and flow control. */

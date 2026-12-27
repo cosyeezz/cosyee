@@ -24,7 +24,7 @@ const kiro = (id: string, extra: object, row: object = {}): AccountRow => ({
 } as AccountRow);
 
 function lists(rows: AccountRow[]): EngineAccountLists {
-  const state = { installed: true, duplicates: 0, login: null };
+  const state = { installed: true, duplicates: 0 };
   const snapshot: AccountSnapshot = {
     revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
     families: {

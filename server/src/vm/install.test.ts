@@ -23,6 +23,10 @@ function fakeVm(handler: (argv: readonly string[], input?: string | Uint8Array) 
     async status() { return { kind: 'wsl2', state: 'running' }; },
     async ensure() {},
     async exec(argv, o) {
+      if (argv[0] === 'setsid') {
+        expect(argv[1]).toBe('--wait');
+        argv = argv.slice(2);
+      }
       calls.push({ argv, input: o?.input, timeoutMs: o?.timeoutMs });
       const result = handler(argv, o?.input);
       return { stdout: result.stdout ?? '', stderr: result.stderr ?? '', code: result.code };
@@ -91,7 +95,7 @@ describe('虚拟机 CLI 与宿主部署', () => {
     expect(result).toEqual({ root, command: '/cli/bin/cli', version: '2.0.0' });
     expect(vm.calls).toHaveLength(1);
     expect(vm.calls[0].timeoutMs).toBe(600_000);
-    expect(vm.calls[0].argv.slice(0, 5)).toEqual(['bash', '-c', expect.stringContaining('flock 9'), 'install', root]);
+    expect(vm.calls[0].argv.slice(0, 5)).toEqual(['bash', '-c', expect.stringContaining('flock 9'), expect.stringMatching(/^[a-f0-9-]{36}$/), root]);
     expect(vm.calls[0].argv.slice(5)).toEqual(['cli', 'npm', 'netns', 'acct-1', '@scope/cli@2.0.0']);
     const script = vm.calls[0].argv[2];
     expect(script).toContain('ip netns exec "$net_target" setpriv --reuid=65534');
@@ -138,7 +142,7 @@ describe('虚拟机 CLI 与宿主部署', () => {
     expect(script).toContain('KIRO_RUNTIME_DIR="$stage/cli/runtime"');
     expect(script).toContain('unshare -n -- setpriv --reuid=65534');
     expect(script).toContain('chmod -R a+rX,go-w "$stage/cli/runtime"');
-    expect(script).toContain('for old in /opt/engine/cli-*');
+    expect(script).not.toContain('/opt/engine/cli-*');
   });
 
   it('installCli 拒绝不合法描述、非法网络名、上传失败和返回非零', async () => {
@@ -156,6 +160,15 @@ describe('虚拟机 CLI 与宿主部署', () => {
     expect(vm.calls).toHaveLength(0);
     await expect(installCli(vm, { kind: 'npm', package: 'pkg', version: '1.0.0', bin: 'x' }, '/run/netns/ok'))
       .rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+  });
+
+  it.each([[41, '命令行下载失败'], [42, '安装包校验失败'], [1, '安装或校验失败']] as const)('installCli 退出码 %i 给出对应原因，并只删除本次暂存目录', async (code, reason) => {
+    const vm = fakeVm(argv => ({ code: argv[3] === 'cleanup-cli' ? 0 : code }));
+    await expect(installCli(vm, { kind: 'npm', package: 'pkg', version: '1.0.0', bin: 'x' }, null)).rejects.toThrow(reason);
+    expect(vm.calls).toHaveLength(2);
+    const [run, clean] = vm.calls;
+    expect(clean.argv.slice(3)).toEqual(['cleanup-cli', '/opt/engine/stage.' + run.argv[3], run.argv[3]]);
+    expect(clean.argv[2]).toMatch(/\nrm -rf -- "\$1"$/);
   });
 
   it('deployHost 计算部署目录、逐文件传输并校验哈希，最后清理临时目录', async () => {

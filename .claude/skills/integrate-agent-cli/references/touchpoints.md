@@ -56,7 +56,7 @@
 - `ui/sidebar/AccountManager.tsx`（`AddDialogKind`、`SECTIONS`、`REMOVE_NOTE`）、`AccountMenu.tsx`、`AddTargetSeg.tsx`（`AddTarget`、`TARGETS`）、`AccountCard.tsx`、`AccountQuota.tsx`、`accountParts.tsx`，并新建 `<Id>AccountDialog.tsx`
 - `app/useSubagents.ts`、`app/MainApp.tsx`：按 `backend:account` 缓存模型列表，响应 WS 推送
 - `ui/ledger/LedgerPanel.tsx`、`ui/context/usageStats.ts`、`UsageBoard.tsx`
-- dev mock：`dev/shell.tsx`、`dev/account.tsx`、`dev/account-mock-data.ts`、`dev/ledger.tsx`
+- dev mock：`dev/shell.tsx`、`dev/manage.tsx`、`dev/manage/mock.ts`、`dev/accountSnapshotMock.ts`、`dev/ledger.tsx`
 
 ## client/
 

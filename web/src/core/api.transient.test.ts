@@ -87,6 +87,6 @@ describe('api.req 暴露 HTTP 状态码', () => {
       status: 200,
       json: async () => null,
     }));
-    expect(await api.account()).toBeNull();
+    expect(await api.pins()).toBeNull();
   });
 });

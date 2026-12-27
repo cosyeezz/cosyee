@@ -7,7 +7,7 @@ import { cleanLabel } from '../accounts/label.js';
 import { commitStagedAccount, type LoginCommit } from '../accounts/loginStaging.js';
 import type { AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from '../accounts/types.js';
 
-/** 协议完成就释放登录占位，但服务分组与新凭据仍由原任务持有，直到门面提交或取消。 */
+/** 新增可在等待重复确认时让出登录入口；重登必须独占到换入或回滚完成。 */
 export class KiroAttempt {
   private resolve!: (outcome: AdapterLoginOutcome) => void;
   private reject!: (error: Error) => void;
@@ -59,8 +59,14 @@ export class KiroAttempt {
     const canCompareIdentity = !!identityHash && meta.method !== 'apiKey' && this.previous?.api?.kiroMethod !== 'apiKey';
     const wait = new Promise<void>(resolve => { this.resume = resolve; });
     this.prepared = true;
-    release();
+    if (!this.previous) release();
     this.resolve({ dir, label, emailHint, identityHash, previousIdentityHash, canCompareIdentity,
+      sameIdentity: id => {
+        const other = this.db.get({ family: 'claude', id });
+        if (other?.api?.kind !== 'kiro') return false;
+        const config = other.dir && readApiConfig(other.dir)?.kiro;
+        return !!identityHash && !!config && hashEmail(kiroEmail(config)) === identityHash;
+      },
       swapCredentials: !this.previous ? undefined : async commit => {
         this.write = commit;
         this.resume!();
@@ -106,18 +112,20 @@ export class KiroAttempt {
     } };
     const label = this.ctx.label === undefined ? undefined : cleanLabel(this.ctx.label);
     if (!previous) {
-      commitStagedAccount(this.db, { op: 'add', family: key.family, api, account: {
-        id, dir, label: label ?? '', createdAt: at, ...(identityHash && { identityHash }),
-      } }, [observation], commit);
+      try {
+        commitStagedAccount(this.db, { op: 'add', family: key.family, api, account: {
+          id, dir, label: label ?? '', createdAt: at, ...(identityHash && { identityHash }),
+        } }, [observation], commit);
+      } catch { throw new Error('Kiro 账号登记失败'); }
       return;
     }
     if (this.db.get(key)?.generation !== previous.generation) throw new Error('账号状态已变化');
-    const changes: AccountChange[] = [{ op: 'api', key, config: api }];
-    if (identityHash !== (previous.identityHash ?? null)) changes.push({ op: 'patch', key, patch: { identityHash } });
-    else if (api.kiroMethod === old?.kiroMethod && api.kiroEmail === old?.kiroEmail && api.origin === old?.origin && api.authType === old?.authType) {
+    const changes: AccountChange[] = [{ op: 'api', key, config: api, identityHash }];
+    if (identityHash === (previous.identityHash ?? null) && api.kiroMethod === old?.kiroMethod && api.kiroEmail === old?.kiroEmail && api.origin === old?.origin && api.authType === old?.authType) {
       changes.push({ op: 'invalidate', key });
     }
     if (label !== undefined) changes.push({ op: 'patch', key, patch: { label } });
-    this.db.write([...changes, observation]);
+    try { this.db.write([...changes, observation]); }
+    catch { throw new Error('Kiro 账号登记失败'); }
   }
 }

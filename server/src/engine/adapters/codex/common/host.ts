@@ -6,6 +6,7 @@ import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type 
   type GuestInstall, type Placement } from '../../../contract.js';
 import { isIsolatedDir } from '../../../../accounts/isolated.js';
 import { isTesting } from '../../../runtime/diagnostic.js';
+import { withLoginForward } from '../../../runtime/loginForward.js';
 import { childEnv, siteEnv, type Cli } from './rpc.js';
 import type { Family } from './resources.js';
 
@@ -46,9 +47,24 @@ export interface HostOptions {
 }
 
 type LoginMode = 'chatgpt' | 'apiKey' | 'deviceAuth' | 'agy';
+
+export function agyLoginArgs(home: string) {
+  return ['acp', '--login', '--gemini-dir', path.posix.dirname(home.replaceAll('\\', '/')), '--app-data-dir', path.basename(home)];
+}
+
+export const agyLoginEnv = { SSH_CONNECTION: '127.0.0.1 54321 127.0.0.1 22' };
+
+export function codexLogin(mode: string) {
+  if (!['chatgpt', 'apiKey', 'deviceAuth'].includes(mode)) throw fault('UNSUPPORTED', '不支持该登录方式');
+  return { port: mode === 'chatgpt' ? 1455 : null,
+    args: ['-c', 'cli_auth_credentials_store="file"', ...mode === 'chatgpt' ?
+      ['app-server', '--listen', 'stdio://'] : ['login', mode === 'apiKey' ? '--with-api-key' : '--device-auth']] };
+}
 export type LoginPlacement = Pick<Placement, 'resolve' | 'spawn' | 'forwardLogin'>;
 
 export interface CliAdapter extends EngineAdapter {
+  /** 只读原生历史用的登记目录，不代表可在本机启动。 */
+  directory(id: string): Promise<string>;
   // 保留账号服务现有的流式交互与登录状态机。登录数据只走 stdin/stdout。
   spawnLogin(placement: LoginPlacement, id: string, mode: LoginMode, signal?: AbortSignal): Promise<DriverProcess>;
 }
@@ -95,8 +111,8 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       throw fault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发');
     }
     const local = await directory(accountId);
-    // Codex 在本机和虚拟机共用账号目录；Antigravity 分开登录，凭据不能带到另一边
-    if (!codex && isIsolatedDir(local, 'agy') !== (where === 'sandbox')) {
+    // 两个位置分开登录，不能通过错误的账号登记把凭据带到另一边。
+    if (isIsolatedDir(local, type) !== (where === 'sandbox')) {
       throw fault('ACCOUNT_UNAVAILABLE', where === 'sandbox' ? '请重新添加账号，在虚拟机里登录' : '这个账号只能在虚拟机里使用');
     }
     const home = where === 'host' ? local : '/home/engine/.' + type + '-accounts/' + accountId;
@@ -116,26 +132,18 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
     const vm = placement.resolve(account).mode === 'vm';
     const { home, env, unset } = await site(id, vm ? 'sandbox' : 'host');
     const cli = vm ? { command: type } : options.cli ?? { command: type };
-    const args = codex ? ['-c', 'cli_auth_credentials_store="file"', ...mode === 'chatgpt' ?
-      ['app-server', '--listen', 'stdio://'] : ['login', mode === 'apiKey' ? '--with-api-key' : '--device-auth']] :
-      ['acp', '--login', '--gemini-dir', path.posix.dirname(home.replaceAll('\\', '/')), '--app-data-dir', path.basename(home)];
-    if (!codex) env.SSH_CONNECTION = '127.0.0.1 54321 127.0.0.1 22';
-    let stop: (() => Promise<void>) | undefined;
-    if (vm && mode === 'chatgpt') {
-      if (!placement.forwardLogin) throw fault('UNSUPPORTED', '沙箱浏览器登录需要宿主回环端口 1455 转发');
-      stop = await placement.forwardLogin(account, 1455);
-    }
-    try {
-      const driver = { accountId: id, home, env, unset };
-      const proc = await placement.spawn(account, cli.command, [...cli.args ?? [], ...args],
-        { env: vm ? siteEnv(driver) : childEnv(driver), signal });
-      if (stop) void proc.exited.then(stop, stop).catch(() => {});
-      return proc;
-    } catch (e) { await stop?.(); throw e; }
+    const { args, port } = codex ? codexLogin(mode) : { args: agyLoginArgs(home), port: null };
+    if (!codex) Object.assign(env, agyLoginEnv);
+    const driver = { accountId: id, home, env, unset };
+    const spawn = () => placement.spawn(account, cli.command, [...cli.args ?? [], ...args],
+      { env: vm ? siteEnv(driver) : childEnv(driver), signal });
+    if (!vm || port === null) return spawn();
+    if (!placement.forwardLogin) throw fault('UNSUPPORTED', '沙箱浏览器登录需要宿主回环端口转发');
+    return withLoginForward(() => placement.forwardLogin!(account, port), signal, spawn);
   }
 
   return {
-    type, label, icon: type, history: 'runtime', accounts, site, createDriver, watchAccounts: options.watchAccounts,
+    type, label, icon: type, history: 'runtime', accounts, directory, site, createDriver, watchAccounts: options.watchAccounts,
     capabilities: [...REQUIRED_CAPS, ...ADAPTER_DECLARATIONS[type].optional].map(id => ({ id, version: 1 })),
     async defaultAccount({ preferDelegate }) {
       const entries = list();

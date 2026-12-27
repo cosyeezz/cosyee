@@ -14,7 +14,7 @@ const entry = (id: string, o: Partial<AgyAccountEntry> = {}): AgyAccountEntry =>
   ({ id, label: id, plan: null, loggedIn: true, active: false, isDefault: false, running: 0, ...o });
 
 function setup(rows: AgyAccountEntry[], o: Partial<AgyHostOptions> = {}) {
-  const list = vi.fn((_?: { probe?: boolean }) => ({ installed: true, list: rows, login: null }) as never);
+  const list = vi.fn((_?: { probe?: boolean }) => ({ installed: true, list: rows }) as never);
   const accountFor = (id: string) => rows.some(a => a.id === id) ? { id, dir, label: id } : null;
   return { host: createAgyHost({ machine: 'local', accounts: { list, accountFor }, ...o }), list };
 }

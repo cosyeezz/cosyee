@@ -48,9 +48,9 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
       const disk = await scanSkills(request, roots, json, changes);
       return resolveSkills(disk, { seen: [] }, undefined, request);
     };
-    const external = (json: Awaited<ReturnType<typeof readJson>>) => !discovery.externalMcp
+    const external = (json: Awaited<ReturnType<typeof readJson>>, mounted?: string[]) => !discovery.externalMcp
       ? Promise.resolve({ servers: new Map(), specs: [], disabled: new Set<string>() }) : externalServers(
-      request, json, local.policy.mcp ?? {}, {}, changes);
+      request, json, local.policy.mcp ?? {}, {}, changes, process.env, 'application', mounted);
     return { spec, local, tools, bridge, cosyeeTools, removed, account, discover, external };
   }
   return {
@@ -87,12 +87,15 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
     },
     async mcp(r, seen = null) {
       const c = context(r);
-      return mcpInventory(await c.external(await c.account()), c.cosyeeTools.map(t => bridgeId(t.name)), seen);
+      const json = await c.account();
+      const mounted = r.paths && c.local.policy.mcp?.add?.some(s => s.transport === 'stdio')
+        ? (await c.discover(json)).filter(s => s.info.mode === 'on').map(s => r.paths!.toGuest(s.dir)) : [];
+      return mcpInventory(await c.external(json, mounted), c.cosyeeTools.map(t => bridgeId(t.name)), seen);
     },
     async resolve(r) {
       const c = context(r);
       const json = await c.account();
-      const [disk, external] = await Promise.all([c.discover(json), c.external(json)]);
+      const [disk, localExternal] = await Promise.all([c.discover(json), r.paths ? undefined : c.external(json)]);
       const mounts: SandboxMount[] = [];
       if (r.paths && c.local.policy.readOnly) mounts.push({ host: r.cwd, guest: r.paths.toGuest(r.cwd), mode: 'ro' });
       const skills: ResolvedResources['skills'] = [];
@@ -106,6 +109,7 @@ export function createResourceResolver(bind: (r: ResourceRequest) => LocalResour
           skills.push({ ...info, mode: info.mode, dir:guest });
         } else skills.push({ ...info, mode: info.mode, dir });
       }
+      const external = localExternal ?? await c.external(json, mounts.map(m => m.guest));
       const disabledSkills = Array.from(disabled, name => ({ id: name, name }));
       const systemPrompt = [c.local.prompt(), r.systemPrompt].filter(Boolean).join('\n\n');
       const tuning = c.spec.launch.tuning ? normalizeTuning(c.local.policy.tuning) : undefined;

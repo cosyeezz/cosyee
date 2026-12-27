@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Duplex } from 'node:stream';
+import { checkLoginPort, forwardLogin } from './loginForward.js';
 import { DIRECT_NAMESPACE_ID, setupIssueOf, type AccountRef, type EgressInfo } from '@cosyee/shared';
 import {
   EngineFault, fault, vmEgress, type AccountGate, type DriverAccount, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineDriver, type EngineLog,
@@ -11,7 +10,7 @@ import {
 } from '../contract.js';
 import { accountKey, asFault } from './common.js';
 import { egressFault, setupFault } from './ready.js';
-import { connectSandbox, type SandboxClient, type SandboxOptions } from './sandbox.js';
+import { connectSandbox, skillPort, type SandboxClient, type SandboxOptions } from './sandbox.js';
 import { forwardFetch, forwardSpawn } from './forward.js';
 import { RuntimeGate } from './gate.js';
 import { trackStartSpawn } from './startAttempt.js';
@@ -45,6 +44,11 @@ type Site = Awaited<ReturnType<Placement['driver']>> & {
 };
 
 function blocked(cause?: unknown, ref?: AccountRef) {
+  // 后台读取暂时读不到，原样交给调用方保留旧值，不算出口故障。
+  if (cause instanceof EngineFault && cause.code === 'vm_not_running') return cause;
+  if (ref && cause instanceof EngineFault && cause.code === 'VM_CLI_REQUIRED') {
+    return setupFault(cause.code, cause.message, 'vm', ref, cause);
+  }
   // 带上引擎错误的文字，才能区分安装失败和断网；普通异常可能含路径或地址，只留在 cause。
   const detail = cause instanceof EngineFault && cause.code !== 'EGRESS_BLOCKED' ? `：${cause.message}` : '';
   const message = `沙箱或网络出口不可用${detail}`;
@@ -66,6 +70,8 @@ interface Cached {
   ready: Promise<Site>;
   opening: boolean;
   startVm: boolean;
+  /** 建沙箱时开始等待命令行更新 */
+  updating: Promise<void>;
   closing?: Promise<void>;
 }
 
@@ -153,7 +159,7 @@ export class RuntimePlacement implements Placement {
     return this.options.route.onChange(notify);
   }
 
-  private async create(ref: AccountRef, target: PlacementTarget, o?: { startVm?: boolean }): Promise<Site> {
+  private async create(ref: AccountRef, target: PlacementTarget, o?: { startVm?: boolean }, onCliUpdate?: () => void): Promise<Site> {
     const adapter = this.adapter(ref.type);
     const site = await adapter.site(ref.accountId, target.mode === 'host' ? 'host' : 'sandbox');
     const account = { accountId: ref.accountId, home: site.home, env: site.env, unset: site.unset, ...(site.auth && { auth: site.auth }) };
@@ -168,11 +174,11 @@ export class RuntimePlacement implements Placement {
           key,
           namespaceId: target.namespaceId,
           type: ref.type,
-          site,
-          ...(o?.startVm === false ? { startVm: false } : {}),
+          site, skillPort: skillPort(sandbox.skillApi?.()),
+          ...(o?.startVm === false ? { startVm: false } : {}), onCliUpdate,
         });
         this.check(ref, target);
-        const client = await (sandbox.connect ?? connectSandbox)(handle.link, this.services(ref), ref, install, sandbox.vmUse);
+        const client = await (sandbox.connect ?? connectSandbox)(handle.link, this.services(ref), ref, install, sandbox.vmUse, handle.grantSkillPort);
         const { driver } = client;
         return { account, driver, handle, client, paths: sandbox.paths, dispose: async () => {
           try {
@@ -224,14 +230,17 @@ export class RuntimePlacement implements Placement {
     if (item?.closing || (item && !same(item.target, target))) throw blocked();
     let joinedReadOpen = false;
     if (!item) {
+      let onCliUpdate!: () => void;
+      const updating = new Promise<void>(done => { onCliUpdate = done; });
       const created: Cached = {
         ref,
         target,
         opening: true,
         startVm: wantStart,
+        updating,
         ready: Promise.resolve() as unknown as Promise<Site>,
       };
-      created.ready = this.create(ref, target, o).then(
+      created.ready = this.create(ref, target, o, onCliUpdate).then(
         res => { created.opening = false; return res; },
         err => {
           created.opening = false;
@@ -254,9 +263,18 @@ export class RuntimePlacement implements Placement {
       );
       try {
         result = await item.ready;
+      } catch (e) {
+        // 读取不更新旧版命令行；真实发送不能跟着失败，改由自己打开并更新。
+        if (!(e instanceof EngineFault) || e.code !== 'vm_not_running') throw e;
+        return await this.site(ref, target, retryClosed, o);
       } finally {
         joinLease.release();
       }
+    } else if (!wantStart && item.opening) {
+      // 真实发送正在更新命令行时读取不跟着等，按读不到处理。
+      result = await Promise.race([item.ready, item.updating.then((): never => {
+        throw fault('vm_not_running', '虚拟机命令行正在更新');
+      })]);
     } else {
       result = await item.ready;
     }
@@ -380,9 +398,7 @@ export class RuntimePlacement implements Placement {
   }
 
   async forwardLogin(ref: AccountRef, port: number) {
-    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-      throw fault('INVALID_ARGUMENT', '登录回调端口无效');
-    }
+    checkLoginPort(port);
     const target = await this.prepare(ref);
     if (target.mode === 'host') return async () => {};
     const loginLease = await this.options.sandbox?.vmUse?.acquire(
@@ -400,82 +416,16 @@ export class RuntimePlacement implements Placement {
       loginLease?.release();
       throw blocked();
     }
-    const link = handle.link;
-    const linkClosed = () => link.state === 'closed';
-    if (linkClosed()) {
-      loginLease?.release();
-      throw blocked();
-    }
-
-    const sockets = new Set<Socket>();
-    const streams = new Set<Duplex>();
-    let stopping = false;
-    const server = createServer({ allowHalfOpen: true }, (socket) => {
-      sockets.add(socket);
-      socket.on('error', () => socket.destroy());
-      socket.once('close', () => sockets.delete(socket));
-      void (async () => {
-        let stream: Duplex;
-        try {
-          if (stopping || linkClosed()) { socket.destroy(); return; }
-          stream = await link.openStream('vm.login', port);
-        } catch {
-          socket.destroy();
-          return;
-        }
-        if (stopping || socket.destroyed) { stream.destroy(); return; }
-        streams.add(stream);
-        stream.once('close', () => {
-          streams.delete(stream);
-          socket.destroy();
-        });
-        stream.on('error', () => socket.destroy());
-        socket.once('close', () => stream.destroy());
-        socket.pipe(stream).pipe(socket);
-      })();
-    });
-    const closeAll = async () => {
-      stopping = true;
-      loginLease?.release();
-      const closed = server.listening
-        ? new Promise<void>((resolve) => server.close(() => resolve())) : undefined;
-      for (const stream of [...streams]) stream.destroy();
-      streams.clear();
-      for (const socket of [...sockets]) socket.destroy();
-      sockets.clear();
-      await closed;
-    };
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const fail = (err: Error) => reject(err);
-        server.once('error', fail);
-        server.listen({ host: '127.0.0.1', port }, () => {
-          server.off('error', fail);
-          resolve();
-        });
-      });
-    } catch (e) {
-      await closeAll();
-      if ((e as NodeJS.ErrnoException).code === 'EADDRINUSE') {
-        throw fault('CONFLICT', '本机登录回调端口已被占用', { cause: e });
-      }
-      throw asFault(e);
-    }
-    const key = accountKey(ref);
-    if (this.sites.get(key)?.closing || linkClosed()) {
-      await closeAll();
-      throw blocked();
-    }
-    try { this.check(ref, target); }
-    catch (e) { await closeAll(); throw e; }
+    const site = this.sites.get(accountKey(ref));
     let entry: { ref: AccountRef; stop: () => Promise<void> } | undefined;
-    let closing: Promise<void> | undefined;
-    const stop = () => {
-      if (closing) return closing;
+    const stop = await forwardLogin(handle.link, port, () => {
       if (entry) this.logins.delete(entry);
-      return closing = closeAll();
-    };
-    server.on('error', () => { void stop(); });
+      loginLease?.release();
+    });
+    try {
+      if (!site || site.closing || this.sites.get(accountKey(ref)) !== site || handle.link.state === 'closed') throw blocked();
+      this.check(ref, target);
+    } catch (e) { await stop(); throw e; }
     entry = { ref, stop };
     this.logins.add(entry);
     return stop;

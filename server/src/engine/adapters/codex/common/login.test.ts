@@ -30,11 +30,13 @@ let base: string;
 let dir: string;
 beforeEach(async () => {
   base = await mkdtemp(path.join(tmpdir(), 'codex-login-'));
-  dir = path.join(base, 'acc');
-  await mkdir(dir);
+  vi.stubEnv('COSYEE_HOME', path.join(base, 'real-home'));
+  dir = path.join(base, 'real-home', 'engine-isolated', 'accounts', 'codex', 'acc');
+  await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, 'auth.json'), '{}');
 });
 afterEach(async () => {
+  vi.unstubAllEnvs();
   vi.clearAllMocks();
   await rm(base, { recursive: true, force: true });
 });
@@ -58,6 +60,13 @@ function codexHarness() {
 }
 
 const account = { machine: 'local', type: 'codex', accountId: 'acc' };
+
+it('Codex 不允许把本机目录挂入虚拟机或由本机使用隔离目录', async () => {
+  const { adapter } = codexHarness();
+  await expect(adapter.site('acc', 'host')).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+  dir = base;
+  await expect(adapter.site('acc', 'sandbox')).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+});
 
 it('Codex login 成功后随进程退出释放回环转发句柄', async () => {
   const h = codexHarness();

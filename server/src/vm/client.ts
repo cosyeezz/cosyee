@@ -6,10 +6,11 @@ import { Readable, type Duplex } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
   EngineFault, fault, type DriverContext, type DriverProcess, type EngineDriver, type GuestInstall, type HostServices,
-  type Link, type VmUseLease, type VmUseTracker,
+  type Link, type SandboxHandle, type VmUseLease, type VmUseTracker,
 } from '../engine/contract.ts';
 
-type ConnectDriver = (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, vmUse: VmUseTracker) =>
+type ConnectDriver = (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, vmUse: VmUseTracker,
+  grant?: SandboxHandle['grantSkillPort']) =>
   Promise<{ driver: EngineDriver }>;
 const lost = () => fault('TRANSPORT_LOST', '沙箱字节流已断开');
 const missing = (message: string, cause: unknown) =>
@@ -164,8 +165,9 @@ export function sandboxSpawn(link: Link, vmUse: VmUseTracker) {
 
 /** Supply A1's connectSandbox to share its driver protocol and host authorization. */
 export function withSandboxIO(connectDriver: ConnectDriver, vmUse: VmUseTracker) {
-  return async (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, tracker: VmUseTracker = vmUse) => ({
-    ...await connectDriver(link, host, ref, install, tracker),
+  return async (link: Link, host: HostServices, ref: AccountRef, install: GuestInstall, tracker: VmUseTracker = vmUse,
+    grant?: SandboxHandle['grantSkillPort']) => ({
+    ...await connectDriver(link, host, ref, install, tracker, grant),
     fetch: sandboxFetch(link),
     spawn: sandboxSpawn(link, tracker),
   });

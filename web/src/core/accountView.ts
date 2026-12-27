@@ -14,7 +14,7 @@ type AccountLists = {
 };
 
 function familyState({ installed, duplicates }: AccountFamilyStates['agy']) {
-  return { installed, duplicates, login: null };
+  return { installed, duplicates };
 }
 
 // active 和 delegateDefault 为服务端下发的生效标记，切换时同帧替换新旧两行。
@@ -107,7 +107,7 @@ function createProjection(forDisplay: boolean) {
     const { families, apiGroups } = snapshot;
     const { duplicates, duplicateKinds, subagent } = families.claude;
     const lists: AccountLists = {
-      claude: { list: [], login: null, duplicates, duplicateKinds, subagent, apiGroups },
+      claude: { list: [], duplicates, duplicateKinds, subagent, apiGroups },
       agy: { list: [], ...familyState(families.agy) },
       codex: { list: [], ...familyState(families.codex) },
       codebuddy: { list: [], ...familyState(families.codebuddy), localImport: families.codebuddy.localImport },
@@ -140,7 +140,7 @@ const displayLists = createProjection(true);
 
 /** 只读投影，输入快照及行需不可变。默认只返回 ok 额度；forDisplay 保留最近样本，
  * UI 需从同一快照的 quota / credits 读取 status、fetchedAt，不能用展示值做运行判断。
- * Claude 用量和 Kiro 余额直接读行的 quota。缺流程 id，login 为 null，unknown 在布尔字段降为 false，
+ * Claude 用量和 Kiro 余额直接读行的 quota。unknown 在布尔字段降为 false，
  * running 缺省为 0。地址仅有 origin，不能回填编辑表单。 */
 export function accountLists(
   snapshot: AccountSnapshot, options?: { forDisplay?: boolean },

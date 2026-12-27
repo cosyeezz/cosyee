@@ -78,7 +78,7 @@ import { isHiddenTurn } from '../ui/flow/format';
 import { scrollBehavior } from '../ui/flow/motion';
 import { ConversationView } from '../ui/flow/ConversationView';
 import type { DeliveryAction } from '../ui/flow/StopNotice';
-import { NETWORK_OPEN_EVENT, type NetworkOpenDetail } from '../ui/network/open';
+import { openManage, useManageRequest } from '../ui/manage/open';
 import { PLACEMENT_OPEN_EVENT } from '../ui/setup/open';
 import type { SelectionSource } from '../ui/flow/SelectionToolbar';
 import { useTranslations } from '../ui/flow/translate/useTranslations';
@@ -132,7 +132,7 @@ const BrowserPanel = lazyRetry(() => import('../ui/browser/BrowserPanel').then((
 const TerminalPanel = lazyRetry(() => import('../ui/terminal/TerminalPanel').then((m) => ({ default: m.TerminalPanel })), 'terminal-panel');
 const PickerDialog = lazyRetry(() => import('../ui/files/PickerDialog').then((m) => ({ default: m.PickerDialog })), 'picker-dialog');
 const EvolvePanel = lazyRetry(() => import('../ui/evolve/EvolvePanel').then((m) => ({ default: m.EvolvePanel })), 'evolve-panel');
-const NetworkPanel = lazyRetry(() => import('../ui/network/NetworkPanel').then((m) => ({ default: m.NetworkPanel })), 'network-panel');
+const ManagePanel = lazyRetry(() => import('../ui/manage/ManagePanel'), 'manage-panel');
 const PromptPanel = lazyRetry(() => import('../ui/prompt/PromptPanel').then((m) => ({ default: m.PromptPanel })), 'prompt-panel');
 const PromptBar = lazyRetry(() => import('../ui/prompt/PromptBar').then((m) => ({ default: m.PromptBar })), 'prompt-bar');
 const CheckinPanel = lazyRetry(() => import('../ui/checkin/CheckinPanel'), 'checkin-panel');
@@ -1766,15 +1766,8 @@ export function MainApp() {
   const openEvolve = useCallback((target: string | null = null, tab?: import('../ui/evolve/model').EvolveTab) => {
     setEvolveOpen((prev) => ({ target, tab, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
-  const [networkOpen, setNetworkOpen] = useState<NetworkOpenDetail | null>(null);
-  const openNetwork = useCallback(() => setNetworkOpen({}), []);
-  const closeNetwork = useCallback(() => setNetworkOpen(null), []);
-  // 登录框、停止提示里的「去选择网络」
-  useEffect(() => {
-    const open = (e: Event) => setNetworkOpen((e as CustomEvent<NetworkOpenDetail | null>).detail ?? {});
-    window.addEventListener(NETWORK_OPEN_EVENT, open);
-    return () => window.removeEventListener(NETWORK_OPEN_EVENT, open);
-  }, []);
+  const [manage, closeManage] = useManageRequest(accountIdentity);
+  const openNetwork = useCallback(() => openManage({ initialTab: 'vm' }), []);
   // 引擎打不开时的「查看运行位置」：露出右侧栏，再由「运行设置」小节自己展开并滚到位
   const [placementLocate, setPlacementLocate] = useState(false);
   const placementLocated = useCallback(() => setPlacementLocate(false), []);
@@ -4127,7 +4120,7 @@ export function MainApp() {
     <FlowMetaContext.Provider value={flowMeta}>
     <DelegateContext.Provider value={delegateActions}>
       {mode === 'hub' ? (
-        <HubShell showModeSwitch={!hasTitlebar} />
+        <HubShell showModeSwitch={!hasTitlebar} onOpenSettings={() => openManage()} />
       ) : (
       <AppShell
         lead={!hasTitlebar ? <>
@@ -4408,7 +4401,6 @@ export function MainApp() {
             deleted={deleted}
             currentSessionId={sel?.id ?? null}
             account={account}
-            remote={boot?.remote ?? false}
             collabDir={collabDir}
             evolveFocusId={evolveFocusId}
             onNewSession={onSidebarNewSession}
@@ -4621,9 +4613,9 @@ export function MainApp() {
           />
         </Suspense>
       )}
-      {networkOpen && (
+      {manage && (
         <Suspense fallback={null}>
-          <NetworkPanel onClose={closeNetwork} member={networkOpen.member} />
+          <ManagePanel key={manage.seq} {...manage.target} onClose={closeManage} />
         </Suspense>
       )}
       {serverAnchor && (

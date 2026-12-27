@@ -20,6 +20,7 @@ import {
 import { appResources } from '../host/appResources.js';
 import { createAppTools } from '../host/appTools.js';
 import { GenericDelegateBackend } from '../host/delegateBackend.js';
+import { syntheticVm } from '../../vm/testkit.js';
 import { accountKey } from '../runtime/common.js';
 import { configure } from '../runtime/operations.js';
 import type { Session as RuntimeSession } from '../runtime/session.js';
@@ -68,6 +69,44 @@ describe('虚拟机里的主会话资源', () => {
     expect(resources.skills).toEqual([expect.objectContaining({ id: 'cosyee:mine', dir: paths.toGuest(dir) })]);
     expect(mounts).toEqual([{ host: dir, guest: paths.toGuest(dir), mode: 'ro' }]);
     expect(resources.mcp).toEqual([]);
+  });
+
+  it.each(['claude', 'agy', 'kirocli'])('%s 仅交付客体可用的 MCP，拒绝项在清单说明原因', async type => {
+    const dir = path.join(pluginDir, 'skills', 'mine');
+    const script = path.join(dir, 'tool.js');
+    const local = ['localhost.', '127.25.3.4', '0.0.0.0', '[::]', '[::1]', '[::ffff:127.0.0.1]'];
+    const stdio = (name: string, command = 'node') => ({ name, command, transport: 'stdio' as const });
+    const other = path.join(root, 'project-other', 'bad');
+    const remote = { name: 'remote', transport: 'sse' as const, url: 'https://example.invalid/mcp' };
+    const add = [remote, ...local.map(host => ({ name: host, transport: 'http' as const, url: `http://${host}/mcp` })),
+      ...['exe', 'CMD', 'bat', 'ps1'].map(ext => stdio(ext, 'run.' + ext)), stdio('unc', '\\\\server\\share\\run'),
+      stdio('outside', other), { ...stdio('badArg'), args: [other] }, { ...stdio('badEnv'), env: { FILE: other } },
+      stdio('python', 'python'), stdio('npx', 'npx'),
+      { ...stdio('tool', path.join(cwd, 'run')), args: [script, '--file=' + other], env: { FILE: script } }];
+    const service = createResourceResolver(() => ({ configDir: accountDir, pluginDir, definitions: [], prompt: () => '',
+      policy: { skills: { 'cosyee:mine': 'on' }, mcp: { add } } }));
+    const r = request({ type });
+    const { resources } = await service.resolve(r);
+    expect(resources.mcp).toEqual([remote, stdio('python', 'python'), stdio('npx', 'npx'), {
+      ...stdio('tool', paths.toGuest(path.join(cwd, 'run'))),
+      args: [paths.toGuest(script), '--file=' + other], env: { FILE: paths.toGuest(script) },
+    }]);
+    const list = await service.mcp!(r);
+    expect(list.filter(s => s.state === 'failed')).toHaveLength(add.length - 4);
+    for (const host of local) expect(list.find(s => s.name === host)?.error).toBe('该 MCP 只在本机可用，虚拟机会话连不上');
+    for (const s of list.filter(s => s.state === 'failed')) expect(s.error).toMatch(/虚拟机/);
+
+    const f = await syntheticVm(type, { paths, resources: service });
+    try {
+      const session = await (await f.registry.get(type)).open({ cwd });
+      await session.send({ messageId: 'mixed', content: [{ type: 'file', path: script }, { type: 'image', path: path.join(cwd, 'x.png') }] });
+      expect(f.starts[0]?.resources.mcp).toEqual(resources.mcp);
+      expect(f.starts[0]?.resources.skills[0]?.dir).toBe(paths.toGuest(dir));
+      expect(f.mounts).toContainEqual({ host: dir, guest: paths.toGuest(dir), mode: 'ro' });
+      expect(f.cli.lastRequest()?.messages[0]?.content).toEqual([{ type: 'file', path: paths.toGuest(script) },
+        { type: 'image', path: paths.toGuest(path.join(cwd, 'x.png')) }]);
+      expect(f.hostIO).toEqual([]);
+    } finally { await f.dispose(); }
   });
 
   it('本机会话仍读账号自己的目录', async () => {

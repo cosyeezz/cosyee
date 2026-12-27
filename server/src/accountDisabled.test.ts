@@ -1,18 +1,11 @@
 // 账号停用：存储清洗与读写、effectiveDefaultAccount 跳过停用、Claude 账号 list / validateTarget / switchTo / resolve 闸门、
-// POST /api/account-disabled 与 /api/delegate-default-account 拒绝停用账号、委派候选池（/api/subagents）不含停用账号。
 // 全部用临时目录与假 claude 路径，不碰真实的 ~/.claude。
 import fs from 'node:fs';
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DelegateAccountGroup } from '@cosyee/shared';
 import { CodexAccounts } from './accounts/codex.js';
-import { AccountService } from './accounts/account-service.js';
-import { Scheduler } from './scheduler/engine.js';
 import { Accounts, DEFAULT_ID } from './accounts/index.js';
-import { createHandler, type HttpDeps } from './http.js';
 import { setActiveConfigDir } from './paths.js';
 import { Mailbox } from './collab/mailbox.js';
 import { CollabPeers } from './collab/peers.js';
@@ -26,35 +19,13 @@ import { startServer } from './server.js';
 import { TransferService } from './tailnet/transfer.js';
 import { NetworkService } from './tailnet/watch.js';
 import { VaultService } from './vault/index.js';
-import { effectiveDefaultAccount, sanitize, sanitizeDisabledAccounts, StateStore, Workspaces } from './workspaces.js';
+import { effectiveDefaultAccount, sanitize, sanitizeDisabledAccounts, StateStore } from './workspaces.js';
 
 let tmp: string;
 let base: string;
 let root: string;
 const stores: StateStore[] = [];
 let instance: Accounts | undefined;
-let codex: CodexAccounts | undefined;
-let snapshots: AccountService | undefined;
-let scheduler: Scheduler | undefined;
-
-function makeSnapshots(store: StateStore) {
-  scheduler = new Scheduler(); // 不启动调度器或采集任务，只订阅本地 SQL 提交。
-  const source = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
-  const state = { installed: true, duplicates: 0, login: null };
-  snapshots = new AccountService({
-    db: store.accountDb, scheduler,
-    sources: {
-      claude: { isLoggingIn: () => false, observeStatus: async () => false },
-      agy: source, codex: source, pi: source, dsh: source, codebuddy: source,
-    },
-    families: () => ({ claude: state, agy: state, codex: state, pi: state, dsh: state,
-      codebuddy: { ...state, localImport: { available: false, added: false, nickname: null } } }),
-    running: () => 0, occupied: () => false, broadcast: () => {},
-    usage: async () => null, balance: async () => null, record: () => {}, cleanupKiro: async () => 'retry',
-  });
-  return snapshots;
-}
-
 async function openStore() {
   const store = new StateStore(path.join(tmp, 'state.json'));
   stores.push(store);
@@ -81,12 +52,6 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  snapshots?.stop();
-  snapshots = undefined;
-  await scheduler?.shutdown();
-  scheduler = undefined;
-  codex?.dispose();
-  codex = undefined;
   instance?.dispose();
   instance = undefined;
   for (const store of stores.splice(0)) {
@@ -239,130 +204,7 @@ describe('Claude 账号：停用闸门', () => {
   });
 });
 
-describe('HTTP /api/account-disabled', () => {
-  async function serve(deps: Partial<HttpDeps> & { store: StateStore }) {
-    const token = 'test-token-disabled';
-    let port = 0;
-    const handler = createHandler({
-      port: () => port,
-      version: '0.0.0',
-      webDist: null,
-      workspaces: new Workspaces(deps.store),
-      sessions: {} as HttpDeps['sessions'],
-      manager: { runningCount: () => 0, notifySubagents: () => {} } as unknown as HttpDeps['manager'],
-      account: { get: async () => null },
-      usage: { get: async () => null },
-      previews: {} as HttpDeps['previews'],
-      pins: {} as HttpDeps['pins'],
-      trash: {} as HttpDeps['trash'],
-      pricing: { table: () => ({ source: 'builtin', updatedAt: '', fetchedAt: 0, models: [] }) },
-      authToken: token,
-      accountSnapshots: makeSnapshots(deps.store),
-      ...deps,
-    });
-    const srv = http.createServer((req, res) => void handler(req, res));
-    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
-    port = (srv.address() as AddressInfo).port;
-    const req = async (method: string, urlPath: string, body?: unknown) => {
-      const r = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
-        method,
-        headers: { 'x-cosyee-token': token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
-      return { status: r.status, json: (await r.json()) as Record<string, unknown> };
-    };
-    return { req, close: () => new Promise<void>((r) => srv.close(() => r())) };
-  }
-
-  it('校验参数、404、当前账号 409；停用清掉委派默认并广播；委派默认 / setDefaultAccount 拒绝停用账号；可再启用', async () => {
-    const { store, accounts } = await makeAccounts();
-    store.accountDb.write([
-      { op: 'delegate', group: 'claude', id: 'work0001' },
-      { op: 'add', family: 'agy', account: { id: 'agy00001', label: 'A1', dir: path.join(tmp, 'agy00001'), createdAt: 1 } },
-      { op: 'active', family: 'agy', id: 'agy00001' },
-    ]);
-    const key = { family: 'agy' as const, id: 'agy00001' };
-    store.accountDb.write([{ op: 'observe', key, generation: store.accountDb.get(key)!.generation,
-      value: { at: Date.now(), login: { status: 'loggedIn' } } }]);
-    const broadcasts: DelegateAccountGroup[] = [];
-    const { req, close } = await serve({
-      store,
-      accounts,
-      onDelegateDefaultChanged: (g) => broadcasts.push(g),
-    });
-    const post = (body: unknown) => req('POST', '/api/account-disabled', body);
-    try {
-      expect((await post({ family: 'nope', id: 'work0001', disabled: true })).status).toBe(400);
-      expect((await post({ family: 'claude', id: 'BAD!', disabled: true })).status).toBe(400);
-      expect((await post({ family: 'claude', id: 'work0001', disabled: 'yes' })).status).toBe(400);
-      expect((await post({ family: 'claude', id: 'gone0001', disabled: true })).status).toBe(404);
-      expect((await post({ family: 'codex', id: 'work0001', disabled: true })).status).toBe(404);
-
-      const cur = await post({ family: 'claude', id: DEFAULT_ID, disabled: true });
-      expect(cur.status).toBe(409);
-      expect(cur.json.error).toBe('这是当前账号，先切换到其他账号再停用');
-      const agy = await post({ family: 'agy', id: 'agy00001', disabled: true });
-      expect(agy.status).toBe(409);
-      expect(agy.json.error).toBe(cur.json.error);
-      expect(store.accountDb.legacyFields().disabledAccounts).toEqual({});
-      expect(store.accountDb.snapshot().delegateDefaults.claude).toBe('work0001');
-
-      const ok = await post({ family: 'claude', id: 'work0001', disabled: true });
-      expect(ok.status).toBe(200);
-      expect(ok.json).toEqual({ ok: true });
-      expect(store.isAccountDisabled('claude', 'work0001')).toBe(true);
-      expect(store.accountDb.snapshot().delegateDefaults.claude).toBeUndefined();
-      expect(broadcasts).toEqual(['claude']);
-
-      const l = await req('GET', '/api/accounts');
-      const rows = l.json.list as { id: string; disabled?: boolean; delegateDefault?: boolean }[];
-      expect(rows.find((a) => a.id === 'work0001')).toMatchObject({ disabled: true });
-      expect(rows.find((a) => a.id === 'work0001')!.delegateDefault).toBeUndefined();
-
-      const def = await req('POST', '/api/delegate-default-account', { group: 'claude', accountId: 'work0001' });
-      expect(def.status).toBe(400);
-      expect(def.json.error).toBe('账号已停用');
-      expect(store.accountDb.snapshot().delegateDefaults.claude).toBeUndefined();
-
-      expect(() => accounts.setDefaultAccount('work0001')).toThrow('该账号已停用');
-      expect(accounts.activeId()).toBe(DEFAULT_ID);
-
-      const on = await post({ family: 'claude', id: 'work0001', disabled: false });
-      expect(on.status).toBe(200);
-      expect(store.isAccountDisabled('claude', 'work0001')).toBe(false);
-      expect((await req('POST', '/api/delegate-default-account', { group: 'claude', accountId: 'work0001' })).status).toBe(200);
-    } finally {
-      await close();
-    }
-  });
-
-  it('GET /api/account-usage：Codex 从快照取当前账号和委派默认，下一候选跳过未登录账号', async () => {
-    const { store } = await makeAccounts();
-    const db = store.accountDb;
-    for (const id of ['cdx00001', 'cdx00002', 'cdx00003']) {
-      const key = { family: 'codex' as const, id };
-      db.write([{ op: 'add', family: 'codex', account: { id, label: '', dir: path.join(tmp, 'codex', id), createdAt: 1 } }]);
-      db.write([{ op: 'observe', key, generation: db.get(key)!.generation,
-        value: { at: Date.now(), login: { status: id === 'cdx00002' ? 'loggedOut' : 'loggedIn' } } }]);
-    }
-    db.write([{ op: 'active', family: 'codex', id: 'cdx00001' }, { op: 'delegate', group: 'codex', id: 'cdx00001' }]);
-    codex = new CodexAccounts({ store, running: () => 2, resolveCodex: () => null });
-    const { req, close } = await serve({ store, codexAccounts: codex });
-    try {
-      // 显式默认和清除后的生效回落都指向第一个已登录账号。
-      const me = await req('GET', '/api/account-usage?family=codex&id=cdx00001');
-      expect(me.json).toEqual({ running: 2, boundSessions: 0, isDefault: true, nextDefault: 'cdx00003', delegateDefault: ['codex'] });
-      const other = await req('GET', '/api/account-usage?family=codex&id=cdx00003');
-      expect(other.json).toEqual({ running: 2, boundSessions: 0, isDefault: false, delegateDefault: [] });
-      db.write([{ op: 'delegate', group: 'codex', id: null }]);
-      expect((await req('GET', '/api/account-usage?family=codex&id=cdx00001')).json).toEqual(me.json);
-    } finally {
-      await close();
-    }
-  });
-});
-
-describe('委派候选池不含停用账号', () => {
+describe('停用账号的委派候选池', () => {
   it('GET /api/subagents 的 accounts 里没有停用的 Claude 账号', async () => {
     const store = await seedAccounts();
     store.accountDb.write([{ op: 'patch', key: { family: 'claude', id: 'work0001' }, patch: { disabled: true } }]);

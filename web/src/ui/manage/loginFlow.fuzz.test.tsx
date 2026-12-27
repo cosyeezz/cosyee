@@ -73,7 +73,8 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
       const failedCancelIds = new Set<string>();
 
       const summaryOf = (f: LoginFlowView): LoginFlowSummary => ({
-        flowId: f.flowId,
+        mine: true,
+        flowId: f.flowId, stopping: f.stopping,
         kind: f.kind,
         family: f.family,
         mode: f.mode,
@@ -130,7 +131,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
           const id = `f-${seed}-${nextId++}`;
           const now = Date.now();
           const view: LoginFlowView = {
-            flowId: id,
+            flowId: id, stopping: false,
             kind: input.kind,
             family: 'claude',
             mode: input.accountId ? 'relogin' : 'add',
@@ -138,7 +139,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
             targetAccountId: input.accountId ?? null,
             accountId: null,
             status: 'waiting',
-            waiting: { authCode: 'none', progress: `等待中-${nextId}` },
+            waiting: { authCode: 'none', input: 'none', openIn: null, progress: `等待中-${nextId}` },
             createdAt: now,
             updatedAt: now,
           };
@@ -160,7 +161,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
         retryLogin: (flowId) => {
           const cur = serverFlows.get(flowId);
           const next: LoginFlowView | null = cur
-            ? { ...cur, status: 'waiting', waiting: { authCode: 'none', progress: `重试-${Math.floor(rand() * 100)}` } }
+            ? { ...cur, status: 'waiting', waiting: { authCode: 'none', input: 'none', openIn: null, progress: `重试-${Math.floor(rand() * 100)}` } }
             : null;
           if (next) serverFlows.set(flowId, next);
           return enqueue('retry', flowId, () => (
@@ -177,14 +178,14 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
           } else {
             failedCancelIds.add(flowId);
           }
-          return new Promise<LoginFlowView | null>((resolve, reject) => {
+          return new Promise<Pick<LoginFlowView, 'status'>>((resolve, reject) => {
             queue.push({
               kind: 'cancel',
               flowId,
               finish: () => {
                 inFlightCancel.set(flowId, Math.max(0, (inFlightCancel.get(flowId) ?? 1) - 1));
                 if (willFail) reject(new Error(`cancel-${flowId}-failed`));
-                else resolve(null);
+                else resolve({ status: 'failed' });
               },
             });
           });
@@ -258,7 +259,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
             if (f) {
               for (const fn of listeners) {
                 fn({
-                  flowId: pickId,
+                  flowId: pickId, stopping: f.stopping,
                   kind: f.kind,
                   family: f.family,
                   route: f.route,
