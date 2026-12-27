@@ -19,6 +19,10 @@ async function switchAccount(s: Session, ref: AccountRef) {
       to: account.accountId, cwd: previous.cwd })) : undefined;
   await s.startSwitch(previous, { ...previous, account, native });
   s.egress(s.registry.placement.egress(account));
+  if (!previous.ephemeral) {
+    s.registry.mailbox.detach(s.sessionId);
+    s.registry.mailbox.wakeHead(s.sessionId);
+  }
 }
 
 interface ResourceFlagPatch {
@@ -222,7 +226,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   const revision = r.revision;
   if (s.restart && !s.busy) {
     try {
-      await s.reload(true);
+      await s.reload();
     } catch (error) {
       if ((hasReadOnly || hasTuning) && !fields.tools?.error) {
         const revert: ResourceFlagPatch = { hasReadOnly, readOnly: prevReadOnly, hasTuning, tuning: prevTuning };
@@ -273,7 +277,7 @@ function finishRewind(s: Session, messageId: string, native: NativeSessionRef | 
   let settle = () => {};
   s.saveConfiguration(r, saved => {
     s.store.branch(s.sessionId, row);
-    settle = s.discardInputs();
+    settle = s.registry.mailbox.discardInputs(s.sessionId);
     s.saveCompaction(null);
     // 展示历史由宿主另行截断，留个标记，截完再删。
     if (s.engine.adapter.history === 'native') s.store.finishIntent(s.sessionId, 'rewind');
@@ -286,6 +290,7 @@ function finishRewind(s: Session, messageId: string, native: NativeSessionRef | 
   s.resetContext();
   delete r.lastContext;
   s.unsettledRewind = false;
+  s.refreshQueue();
   settle();
   return { prefill };
 }

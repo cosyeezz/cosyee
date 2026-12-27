@@ -1,5 +1,5 @@
 import type {
-  CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
+  MainEngineId, CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
 } from '@cosyee/shared';
 import type { DrainReason } from '../claude/runnerTypes.js';
 import type { SessionSpec } from '../engine/spec.js';
@@ -10,7 +10,7 @@ export type Result<T = object> = ({ ok: true } & T) | { ok: false; error: string
 // ── 消息 ──
 
 /** 暂扣原因。同一会话可同时有多个，全部解除才放行。env：等虚拟机环境 */
-export type HoldReason = 'compact' | 'restart' | 'handoff' | 'switch' | 'env';
+export type HoldReason = 'compact' | 'restart' | 'handoff' | 'switch' | 'env' | 'imported' | 'binding';
 
 export interface IncomingMessage {
   /** 幂等键：同一编号重复受理只算一次，重启后仍有效 */
@@ -18,10 +18,13 @@ export interface IncomingMessage {
   sessionId: string;
   text: string;
   mode: QueueMode;
+  opening?: { cwd: string; engine: MainEngineId; machine: string; accountId: string; isNew: boolean };
   /** 发送时的会话配置 */
   config?: SessionConfig;
   origin?: CosyeeUserEvent['origin'];
   source?: CosyeeUserEvent['source'];
+  /** 本机受理的外部业务输入，重启后仍可在普通停止记录下投递。 */
+  external?: boolean;
   /** 无人值守消息：计划模式会话只在这一轮用自动权限 */
   auto?: true;
   /** 跨机消息的来源机器，本机不填 */

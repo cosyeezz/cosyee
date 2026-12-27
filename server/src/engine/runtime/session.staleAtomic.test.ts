@@ -324,7 +324,7 @@ if (process.argv[2] === '--stale-probe') {
       await expect(s.sendNow('q1')).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
       expect(await s.send(msg('q1'))).toEqual({ state: 'duplicate' });
       await expect(s.send(msg('auto'), () => true)).resolves.toBeUndefined();
-      await s.resumeQueue(() => true);
+      await s.registry.mailbox.wakeHead('s');
       await expect(s.send(msg('new-2'))).rejects.toMatchObject({
         code: 'INTERNAL', message: expect.stringContaining('修复存储'),
       });
@@ -443,7 +443,8 @@ if (process.argv[2] === '--stale-probe') {
     const f = fixture(true, { database });
     try {
       const s = await f.registry.session('s');
-      db.exec(`CREATE TRIGGER reject_system BEFORE INSERT ON inputs WHEN NEW.id='retry'
+      db.exec(`CREATE TRIGGER reject_system BEFORE UPDATE OF state ON delivery_receipts
+        WHEN NEW.id='retry' AND NEW.state='confirmed'
         BEGIN SELECT RAISE(ABORT, '拒绝登记'); END;`);
       await expect(s.send(msg('retry'), () => true)).resolves.toMatchObject({ state: 'started' });
       expect(s.store.seen('s', 'retry')).toBe(false);
@@ -452,6 +453,7 @@ if (process.argv[2] === '--stale-probe') {
       db.exec('DROP TRIGGER reject_system');
       await s.close();
       expect(s.store.seen('s', 'retry')).toBe(true);
+      expect(db.prepare("SELECT id FROM inputs WHERE s='s' AND id='retry'").get()).toBeUndefined();
       expect(s.store.pending('s')).toEqual([]);
       expect(f.requests).toHaveLength(1);
     } finally { db.close(); await f.dispose(); }

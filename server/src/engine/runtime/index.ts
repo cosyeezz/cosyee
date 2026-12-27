@@ -11,6 +11,7 @@ import { LocalEngine } from './engine.js';
 import { accountReady } from './ready.js';
 import { RemoteRegistry } from './remote.js';
 import { Session } from './session.js';
+import type { DeliveryLane } from './deliveryLane.js';
 import { Store, type RecordData } from './store.js';
 import type { ReplayOptions } from './events.js';
 
@@ -19,6 +20,7 @@ export { exposeRegistry } from './remote.js';
 export { spawnHost } from './process.js';
 export { exposeHost, connectSandbox, type SandboxClient, type SandboxOptions } from './sandbox.js';
 export interface RegistryOptions extends ReplayOptions, PlacementOptions {
+  createMailbox: (store: Store) => DeliveryLane;
   machine: string;
   database: string;
   resources: ResourceResolver;
@@ -57,6 +59,7 @@ function matches(info: EngineSessionInfo, f: SessionFilter) {
 export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
   readonly machine: string;
   readonly store: Store;
+  readonly mailbox: DeliveryLane;
   readonly placement: RuntimePlacement;
   readonly gate: AccountGate;
   readonly resources: ResourceResolver;
@@ -71,6 +74,12 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
   constructor(readonly options: RegistryOptions) {
     this.machine = options.machine;
     this.store = new Store(options.database);
+    this.mailbox = options.createMailbox(this.store);
+    this.mailbox.runtime = {
+      refresh: id => this.handles.get(id)?.refreshQueue(),
+      // 只让已登记的当前实例接管。恢复负责人在结清后决定是否继续，不能在这里启动驱动。
+      resolve: async (id, key, choice) => this.handles.get(id)?.resolveUnknown(key, choice) ?? false,
+    };
     const bound = bindGate(options.gate ?? new RuntimeGate(), (account) => this.placement.releaseAccount(account));
     this.gate = options.onProcessesIdle || options.acquireSessionUse ? this.watchProcesses(bound.gate) : bound.gate;
     this.resources = options.resources;
@@ -393,6 +402,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
 
   dispose() {
     return this.disposed ??= Promise.resolve().then(async () => {
+      this.mailbox.dispose();
       for (const remote of this.peers.values()) remote.dispose();
       for (const off of this.unwatch) off();
       await Promise.all([...this.engines.values()].map((e) => e.unregister()));

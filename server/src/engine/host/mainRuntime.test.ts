@@ -216,7 +216,10 @@ it('驱动已接收用户消息但还没发 turn.start，手动和轮询都不�
   expect(await main.retry()).toBe(false);
   await h.poll();
   expect(prompt).toHaveBeenCalledOnce();
-  expect(session.state().queue).toEqual([]);
+  const queue = session.state().queue;
+  expect(queue.map(item => item.messageId)).toEqual(['first']);
+  expect(queue[0]!.source).not.toBe('system');
+  expect(h.registry.mailbox.queue('s')).toEqual([]);
   expect(h.stops.get('s')).toEqual(waiting);
 });
 

@@ -811,11 +811,11 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
     }
   });
 
-  it('第1项：保存失败留 restart 后，send(ready)/resumeQueue/resumeInterrupted/resendUnsent 均经 startFor 重建驱动并只投递一次（主会话与委派各一）', async () => {
+  it('第1项：保存失败留 restart 后，send(ready)/sendNow/resumeInterrupted/resendUnsent 均经 startFor 重建驱动并只投递一次（主会话与委派各一）', async () => {
     const waitIdle = async (s: RuntimeSession) => {
       for (let i = 0; i < 80 && s.busy; i++) await new Promise(r => setTimeout(r, 10));
     };
-    const paths = ['sendReady', 'resumeQueue', 'resumeInterrupted', 'resendUnsent'] as const;
+    const paths = ['sendReady', 'sendNow', 'resumeInterrupted', 'resendUnsent'] as const;
     for (const kind of ['chat', 'delegate'] as const) {
       for (const pathName of paths) {
         const fake = createFakeCodexDriver(root);
@@ -852,7 +852,7 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
             createdAt: 1,
             lastActiveAt: 1,
           });
-          if (pathName === 'resumeQueue') {
+          if (pathName === 'sendNow') {
             registry.store.enqueue(sid, queuedItem);
           } else if (pathName === 'resumeInterrupted') {
             registry.store.start(sid, { turnId: 'old-turn', startedBy: 'message', startedAt: 1, messageIds: ['old-m'] });
@@ -883,8 +883,8 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
               () => true,
             );
             expect(res?.state).toBe('started');
-          } else if (pathName === 'resumeQueue') {
-            await s.resumeQueue(() => true);
+          } else if (pathName === 'sendNow') {
+            expect((await s.sendNow(queuedItem.messageId)).state).toBe('started');
           } else if (pathName === 'resumeInterrupted') {
             await s.resumeInterrupted('old-turn', 'continue-interrupted', () => true);
           } else {
@@ -1207,6 +1207,13 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
     }
   });
 
+  async function releaseRestart(s: RuntimeSession) {
+    const { mailbox } = s.registry;
+    const permit = mailbox.recoveryPermit(s.sessionId, () => s.registry.isCurrent(s) ? s : undefined);
+    expect(permit?.()).toBe(true);
+    await s.warm();
+  }
+
   it('返工7：回合中改设置后换进程，受信暂扣的下一条仍自动续发且只发一次', async () => {
     const fake = createFakeCodexDriver(root);
     let startCount = 0;
@@ -1226,7 +1233,7 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       registry.store.enqueue(sid, item('first'));
       registry.store.enqueue(sid, { ...item('second'), state: 'held', heldReason: 'restart' });
       const s = (await registry.session(sid)) as unknown as RuntimeSession;
-      await s.resumeQueue(() => true);
+      await releaseRestart(s);
       await vi.waitFor(() => expect(texts()).toEqual(['first']), { interval: 5 });
       await s.configure({ resources: { tuning: { allow: ['goals'] } } });
       expect(s.restart).toBe(true);
@@ -1267,11 +1274,13 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       registry.store.enqueue(sid, item('first'));
       registry.store.enqueue(sid, { ...item('second'), state: 'held', heldReason: 'restart' });
       const s = (await registry.session(sid)) as unknown as RuntimeSession;
-      await s.resumeQueue(() => true);
+      await releaseRestart(s);
       await s.configure({ resources: { tuning: { allow: ['goals'] } } });
       fake.releaseTurns();
       await vi.waitFor(() => expect(startCount).toBe(2), { interval: 5 });
       const before = texts();
+      // 和主会话排空一样，先登记流程扣，再暂停或换号；已兑现的 restart 不再保护这批消息。
+      if (action === '暂停' || action === '换号') registry.mailbox.applyHoldSync(sid, action === '暂停' ? 'restart' : 'switch');
       const done: Promise<unknown> = action === '新发' ? s.send(item('third')) : action === '撤回' ? s.unqueue('second')
         : action === '暂停' ? s.suspend() : s.configure({ account: { ...account, accountId: 'b' } });
       open();
@@ -1319,7 +1328,7 @@ describe('生产解析器传递 delegateTuning 与五家真实驱动生效', () 
       registry.store.enqueue(sid, { ...item('second'), state: 'held', heldReason: 'restart' });
       if (action === '撤回后一条') registry.store.enqueue(sid, item('third'));
       const s = (await registry.session(sid)) as unknown as RuntimeSession;
-      await s.resumeQueue(() => true);
+      await releaseRestart(s);
       await s.configure({ resources: { tuning: { allow: ['goals'] } } });
       fake.releaseTurns();
       await vi.waitFor(() => expect(startCount).toBe(2), { interval: 5 });

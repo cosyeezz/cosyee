@@ -5,10 +5,9 @@ import { createLocalDualRuntime } from './assemble.js';
 import { createAppTools, type AppToolContext } from './appTools.js';
 import { setupFault } from '../runtime/ready.js';
 import type { ForkIntent } from '../runtime/operations.js';
-import type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
+import type { LocalDualContext, LocalDualOptions, LocalDualRuntime, MainMailboxHost } from './localTypes.js';
 import { readHasAnyTurn, readRecord } from '../runtime/store.js';
-import { createV2MainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
-import { ApplicationQueue } from './applicationQueue.js';
+import { createV2MainEngine, type LocalMainEngine, type V2MainEngine, type V2MainOptions } from './mainEngine.js';
 import { startInputs } from './appResources.js';
 
 export type ApplicationContext = LocalDualContext & {
@@ -27,10 +26,9 @@ export type ApplicationContext = LocalDualContext & {
  * Manager, so resolve them once, just before recovery or the first request. */
 export class DualApplication {
   private runtime?: LocalDualRuntime;
-  private queues?: ApplicationQueue;
   private disposed = false;
   private disposal?: Promise<void>;
-  private readonly owners = new Map<string, V2MainEngine>();
+  private readonly owners = new Map<string, LocalMainEngine>();
   // A replacement may itself close without ever opening the old session.
   // Keep every outstanding close visible until its own promise succeeds.
   private readonly retiring = new Map<string, Set<V2MainEngine>>();
@@ -45,6 +43,14 @@ export class DualApplication {
   ) {}
 
   private readonly unused = new Set<string>();
+  private readonly shutdown = new AbortController();
+  private host?: MainMailboxHost;
+
+  /** Manager 构造后登记，不在此处打开引擎库或放行恢复。 */
+  connectMailbox(host: MainMailboxHost) {
+    if (this.host || this.disposed) throw fault('CONFLICT', '信箱宿主已登记或已关闭');
+    this.host = host;
+  }
 
   get local(): LocalDualRuntime {
     if (this.disposed) throw fault('ENGINE_UNAVAILABLE', '本机引擎服务已关闭');
@@ -55,7 +61,15 @@ export class DualApplication {
         const tools = createAppTools(options);
         this.tools = tools;
         return tools;
-      } });
+      } }, {
+        signal: this.shutdown.signal,
+        host: () => {
+          if (!this.host || this.disposed) throw fault('ENGINE_UNAVAILABLE', '信箱宿主尚未登记或已关闭');
+          return this.host;
+        },
+        owner: id => this.owners.get(id),
+        retiring: id => Array.from(this.retiring.get(id) ?? [], owner => owner.whenClosed()),
+      });
     } catch (error) {
       this.tools = undefined;
       if (error instanceof EngineFault) throw error;
@@ -109,8 +123,6 @@ export class DualApplication {
     return { version: store.usageVersion(id), points: points() };
   }
 
-  get queue() { return this.queues ??= new ApplicationQueue(this.local.store); }
-
   /** 只查已打开的库，不为此启动引擎服务 */
   record(id: string) { return this.disposed ? undefined : this.runtime?.store.get(id); }
 
@@ -142,6 +154,7 @@ export class DualApplication {
     const local = this.local;
     const prior = this.owners.get(id);
     if (prior?.alive) throw fault('CONFLICT', '同一会话仍有运行中的实例');
+    if (prior) local.mailbox.detach(id);
     if (prior && !prior.exited) {
       const pending = this.retiring.get(id) ?? new Set<V2MainEngine>();
       this.retiring.set(id, pending);
@@ -153,17 +166,10 @@ export class DualApplication {
       prior.shutdown();
     }
     let session: EngineSession | undefined;
-    const runner: V2MainEngine = createV2MainEngine({
+    const runner = createV2MainEngine({
       init, engine, accountId, onContext, onConfigured: context.onConfigured,
-      stage: (messageId, send) => local.store.stage(id, messageId, send),
-      onDelivery: messageId => {
-        this.queues?.release(id, runner, messageId);
-        onDelivery(messageId);
-      },
-      onSendFailed: (messageId, error) => {
-        this.queues?.release(id, runner, messageId);
-        context.onSendFailed(messageId, error);
-      },
+      onDelivery,
+      onSendFailed: context.onSendFailed,
       onCompression: context.onCompression,
       onRewound: context.onRewound,
       compactAllowed: context.compactAllowed,
@@ -192,10 +198,10 @@ export class DualApplication {
       release: async () => {
         this.toolOwners.delete(runner);
         if (session) await local.release(id, session);
-        this.queues?.release(id, runner);
       },
     });
     this.owners.set(id, runner);
+    if (prior) local.mailbox.wakeHead(id);
     // A failed close must remain visible to switch/dispose callers. Observe the
     // promise even when the idle timer initiates shutdown without a waiter.
     void runner.whenClosed().then(() => {
@@ -221,9 +227,9 @@ export class DualApplication {
 
   /** 分支没建成，撤掉子会话登记。引擎里的原生线程保留 */
   dropFork(id: string) {
-    const { registry, store } = this.local;
+    const { registry, mailbox } = this.local;
     const session = registry.peekLocal(id);
-    store.remove(id);
+    mailbox.forget(id);
     if (session) registry.forget(session);
   }
 
@@ -238,12 +244,12 @@ export class DualApplication {
 
   private dropUnused(id: string) {
     if (!this.unused.delete(id) || this.disposed || !this.runtime) return;
-    const { registry, store } = this.runtime;
+    const { registry, store, mailbox } = this.runtime;
     // 等旧实例关闭后，在删除事务里复核，不能把已结束回合当成空草稿。
     const session = store.transaction(() => {
-      if (!store.get(id) || store.hasAnyTurn(id) || this.queue.outstanding(id)) return;
+      if (!store.get(id) || store.hasAnyTurn(id) || mailbox.hasOutstanding(id)) return;
       const handle = registry.peekLocal(id);
-      store.remove(id);
+      mailbox.forget(id);
       return handle;
     });
     if (session) registry.forget(session);
@@ -252,12 +258,19 @@ export class DualApplication {
   async switchAccount(...[id, from, to, restore]: Parameters<LocalDualRuntime['switchAccount']>) {
     if (from === to || !this.local.store.get(id)) return;
     if (this.hasOwner(id)) throw fault('CONFLICT', '会话尚未退出，暂时无法换号');
-    if (this.queue.unsettled(id)) throw fault('CONFLICT', '有消息还没确认是否送达，暂时无法换号');
+    if (this.local.mailbox.hasBlockedDelivery(id)) throw fault('CONFLICT', '有消息还没确认是否送达，暂时无法换号');
     await this.local.switchAccount(id, from, to, restore);
+  }
+
+  /** 停止新投递，保留存储供在途回执和换号回滚收尾。 */
+  stopDelivery(): void {
+    this.shutdown.abort();
+    this.runtime?.mailbox.dispose();
   }
 
   dispose(): Promise<void> {
     this.disposed = true;
+    this.stopDelivery();
     return this.disposal ??= this.closeOwners();
   }
 

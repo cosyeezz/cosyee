@@ -81,9 +81,13 @@ it('withdrawal and later untrusted delivery cannot consume a saved local mention
     const session=f.open(),client={send:vi.fn()};
     const held=randomUUID();
     f.service.accept(f.session,held,message);
-    let saved=[{id:held,text:message,state:'held'},{id:'remaining',text:'normal',state:'held'}];
-    f.manager.queueStore={read:()=>saved,remove:(_:string,id:string)=>{saved=saved.filter(m=>m.id!==id)}};
+    const box=f.manager.dual.local.mailbox;
+    await box.hold(f.session,'restart');
+    await box.accept({sessionId:f.session,messageId:held,text:message,mode:'later',
+      opening:{engine:'pi',accountId:'one',cwd:f.project,machine:'local',isNew:true}});
+    await box.accept({sessionId:f.session,messageId:'remaining',text:'normal',mode:'later'});
     await f.manager.queueCancel(client,f.session,held);
+    expect(box.queue(f.session)).toMatchObject([{id:'remaining'}]);
     expect(session.expand(message,held)).toBe(message);
     f.manager.validateSessionConfig=vi.fn();
     f.manager.requireSessionBinding=vi.fn();

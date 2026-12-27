@@ -18,7 +18,7 @@ it.each((['写绑定', '续跑前'] as const).flatMap(at => [[at, '已指定'], 
       m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
       await until(() => h.errors.length || f!.received().some(t => t.includes(text)), text);
       expect(h.errors).toEqual([]);
-      await until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
+      await until(() => !h.dual.local.mailbox.hasOutstanding(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
     };
     const pick = () => { const r = h.store.get(SID)!; return structuredClone({ account: r.account, native: r.native, model: r.model, effort: r.effort,
       bound: m['accounts']!.boundAccount!(SID) ?? 'a', config: h.sessionStore.configOf(SID) }); };
@@ -58,7 +58,7 @@ it.each(['等待排空', '续跑前'] as const)('S22: Claude 换号中（%s）�
     m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
     await until(() => h.errors.length || f!.received().some(t => t.includes(text)), text);
     expect(h.errors).toEqual([]);
-    await until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
+    await until(() => !h.dual.local.mailbox.hasOutstanding(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
   };
   await chat('你好', true);
   const picked = { ...h.sessionStore.configOf(SID)!, model: 'opus', effort: 'medium' as const };
@@ -98,7 +98,7 @@ it('S23: Claude 换号中用户选了原账号不支持的模型，退回后保�
   const chat = async (text: string, isNew = false) => {
     m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
     await until(() => f!.received().some(t => t.includes(text)), text);
-    await until(() => !h.dual.queue.outstanding(SID) && !h.store.hasStaged(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
+    await until(() => !h.dual.local.mailbox.hasOutstanding(SID) && m['runners'].get(SID)?.status === 'idle', '会话没有回到空闲');
   };
   await chat('你好', true);
   const available = m.modelAvailableOnAccount.bind(m);
@@ -122,7 +122,7 @@ it('Claude 换号写入目标模型后用户只切换计划模式，退回后恢
   const m = h.manager;
   h.send('你好', undefined, true);
   await until(() => f!.received().includes('你好'));
-  await until(() => !h.dual.queue.outstanding(SID) && m['runners'].get(SID)?.status === 'idle');
+  await until(() => !h.dual.local.mailbox.hasOutstanding(SID) && m['runners'].get(SID)?.status === 'idle');
   vi.spyOn(m, 'resumeSession').mockImplementationOnce(async () => {
     const shown = h.sessionStore.configOf(SID)!;
     expect(shown).toMatchObject({ model: 'haiku', effort: 'high' });

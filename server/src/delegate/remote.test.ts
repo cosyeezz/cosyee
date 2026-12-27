@@ -114,7 +114,7 @@ function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?
   const bCancelled: { sessionId: string; msgId: string }[] = [];
   let bListener: PeerTurnListener | null = null;
   const fakeMgrB: PeerSessionManager = {
-    startPeerTurn: (p) => {
+    startPeerTurn: async (p) => {
       bStarted.push(p);
     },
     cancelPeerTurn: async (sessionId, msgId) => {

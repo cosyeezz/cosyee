@@ -12,6 +12,7 @@ import { forwardFetch } from './forward.js';
 import { createEngineRegistry, type RuntimeRegistry, type SandboxClient } from './index.js';
 import { fakeAdapter } from './fake-adapter.js';
 import { memoryPair } from './fake-link.js';
+import { testMailbox } from '../testing/mailbox.js';
 import { createTestResources } from './testing.js';
 import { NamespaceNetworks } from '../../egress/network.js';
 import { memoryLink, waitFor } from '../../vm/testkit.js';
@@ -69,7 +70,8 @@ function setup(pair: readonly Link[] = memoryPair()) {
   resources.resolve = async (o) => ({ ...await resolve(o), mounts: [resource] });
   const starts: DriverStart[] = [];
   const release = vi.fn<EngineDriver['release']>(async () => {});
-  const registry = createEngineRegistry({ machine, bindings, database: ':memory:', resources,
+  const registry: RuntimeRegistry = createEngineRegistry({ machine, bindings, database: ':memory:', resources,
+    createMailbox: testMailbox(() => registry),
     route: {
       routeOf: () => namespaceId === null
         ? { place: 'host' }

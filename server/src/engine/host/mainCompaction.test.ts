@@ -5,12 +5,13 @@ import { AUTO_CONTINUE_TEXT, formatDelegateNotification, MAIN_ENGINE_IDS, type M
 import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
 import { DelegateJobs } from '../../delegate/jobs.js';
 import { PromptStore } from '../../claude/promptStore.js';
-import type { DriverEvent } from '../contract.js';
+import { notSent, type DriverEvent } from '../contract.js';
 import { fixture } from '../runtime/fake-adapter.js';
 import { createV2MainEngine, type StartInputs } from './mainEngine.js';
 
 type Emit = (event: DriverEvent) => void;
 type Compact = (emit: Emit) => Promise<void> | void;
+type Prompt = (deliver: () => Promise<void>) => Promise<void>;
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
@@ -20,7 +21,7 @@ const done: Compact = emit => { emit(event('running')); emit(event('done')); };
 const failed: Compact = emit => { emit(event('running')); emit(event('failed')); };
 
 /** 真运行时加模拟驱动。同一个 database 再开一次就是重启 */
-async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boolean; jobs?: DelegateJobs; database?: string; compact?: Compact; compacted?: boolean; notes?: string; agy?: boolean; promptStore?: PromptStore; inputs?: () => StartInputs } = {}) {
+async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boolean; jobs?: DelegateJobs; database?: string; compact?: Compact; prompt?: Prompt; compacted?: boolean; notes?: string; agy?: boolean; promptStore?: PromptStore; inputs?: () => StartInputs } = {}) {
   const database = o.database ?? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const f = fixture(true, { database });
   const { store } = f.registry;
@@ -39,7 +40,9 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
     const { start } = driver;
     driver.start = async (spec, emit) => {
       notify = emit;
-      return { ...await start(spec, emit), async compact(options) { focuses.push(options?.focus); await compact(emit); } };
+      const live = await start(spec, emit);
+      return { ...live, async compact(options) { focuses.push(options?.focus); await compact(emit); },
+        prompt: input => o.prompt ? o.prompt(() => live.prompt(input)) : live.prompt(input) };
     };
     return driver;
   };
@@ -99,6 +102,27 @@ it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑
   expect(again.asked()).toEqual([]);
 });
 
+it.each(['设置先', '受理先'] as const)('同毫秒两次改配置与信箱受理并发，按调用次序准备：%s', async order => {
+  const { main, f, sessionId } = await open();
+  const { mailbox, store } = f.registry;
+  mailbox.applyHoldSync(sessionId, 'restart');
+  const arrival = () => mailbox.accept({ sessionId, messageId: 'msg', text: '原文', mode: 'later', config });
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  let accepted;
+  try {
+    main.setConfig(config);
+    if (order === '受理先') accepted = arrival();
+    main.setConfig({ ...config, model: 'two' });
+    if (order === '设置先') accepted = arrival();
+  } finally { clock.mockRestore(); }
+  await accepted;
+  const item = store.inputState(sessionId, 'msg').item!;
+  await main.prepareMainDelivery(item, config, false, () => true);
+  const expected = order === '设置先' ? 'one' : 'two';
+  expect(main.config.model).toBe(expected);
+  expect((await (await f.registry.session(sessionId)).info()).model).toBe(expected);
+});
+
 type Harness = Awaited<ReturnType<typeof open>>;
 async function sendAndWait(h: Harness, text: string) {
   const count = h.f.requests.length;
@@ -154,6 +178,44 @@ it.each(MAIN_ENGINE_IDS)('%s 不回注其他会话的结果', async engine => {
   await finishCompact(h);
   expect(await sendAndWait(h, '继续')).not.toContain(id);
   expect(h.main.compactContext() ?? '').not.toContain(id);
+});
+
+it('主会话有运行库中断回合和旧队列时，单独预留续接头并按序放行旧消息', async () => {
+  const h = await open();
+  const { store } = h.f.registry;
+  store.start(h.sessionId, { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
+  for (const messageId of ['imported', 'restart']) {
+    store.enqueue(h.sessionId, { messageId, content: [{ type: 'text', text: messageId }], mode: 'queue', at: 1,
+      state: 'held', heldReason: 'restart', meta: { holdReasons: [messageId] } });
+  }
+  await h.main.resumeInterrupted('old', '先续接', () => true, true);
+  await expect.poll(h.asked).toEqual(['先续接', 'imported', 'restart']);
+  expect(store.hasInflight(h.sessionId, 'old')).toBe(false);
+  expect(store.pending(h.sessionId)).toEqual([]);
+});
+
+it('换号转重启先加后解，交接仍阻止投递，最后解扣才交付一次', async () => {
+  const h = await open();
+  await h.main.loadSession!();
+  const lane = h.f.registry.mailbox;
+  h.main.setDraining(true, 'account');
+  h.main.send('保留原件', config, 'pending', 'later');
+  await expect.poll(() => h.main.queueItems()).toMatchObject([{ id: 'pending', held: 'switch' }]);
+  const seen: string[][] = [];
+  const refresh = lane.runtime!.refresh;
+  vi.spyOn(lane.runtime!, 'refresh').mockImplementation(id => {
+    seen.push([...lane.holdReasons(id)].sort());
+    refresh(id);
+  });
+  h.main.setDraining(true, 'restart');
+  expect(seen).toEqual([['restart', 'switch'], ['restart']]);
+  await h.main.holdForHandoff();
+  h.main.setDraining(false);
+  expect(lane.holdReasons(h.sessionId)).toEqual(['handoff']);
+  expect(h.asked()).toEqual([]);
+  h.main.clearHeldForRestart();
+  await expect.poll(h.asked).toEqual(['保留原件']);
+  expect(h.main.queueItems()).toEqual([]);
 });
 
 it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重复投递不占下一条载体', async engine => {
@@ -246,14 +308,15 @@ it.each(['', '【纪要】选甲'])('恢复中断回合时原文已有的编号�
   h.main.send('/compact', config);
   await expect.poll(() => h.progress.at(-1)?.phase, { timeout: 3000 }).toBe('done');
   expect(h.record()).toMatchObject({ stage: 'inject' });
-  const session = await h.f.registry.session(sessionId);
-  const busy = vi.spyOn(session, 'busy', 'get').mockReturnValue(true);
-  const resume = vi.spyOn(session, 'resumeInterrupted').mockResolvedValue(undefined);
-  try {
-    await h.main.resumeInterrupted('old', `原文 ${id}`, () => true);
-    expect(resume.mock.calls.map(([, text]) => text)).toEqual([notes ? `${notes}\n\n原文 ${id}` : `原文 ${id}`]);
-    expect(h.record()).toBeUndefined();
-  } finally { resume.mockRestore(); busy.mockRestore(); }
+  const { store } = h.f.registry;
+  store.start(sessionId, { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
+  const count = h.f.requests.length;
+  await h.main.resumeInterrupted('old', `原文 ${id}`, () => true);
+  await expect.poll(() => h.f.requests.length > count && h.main.status === 'idle', { interval: 10 }).toBe(true);
+  expect(h.asked().slice(count)).toEqual([notes ? `${notes}\n\n原文 ${id}` : `原文 ${id}`]);
+  expect(store.hasInflight(sessionId, 'old')).toBe(false);
+  expect(h.record()).toBeUndefined();
+  expect(await sendAndWait(h, '下一条')).toBe('下一条');
 });
 
 it('压缩后自动续接发送失败时，下一条消息仍带回纪要', async () => {
@@ -267,9 +330,10 @@ it('压缩后自动续接发送失败时，下一条消息仍带回纪要', asyn
     h.main.requestCompaction('重点');
     h.f.release('turn');
     await expect.poll(() => send.mock.calls.length === 1 && h.main.status === 'idle', { interval: 10 }).toBe(true);
-    expect(send.mock.calls[0]![0].meta?.compactInject).toBeTruthy();
   } finally { send.mockRestore(); }
+  expect(h.record()).toMatchObject({ stage: 'inject' });
   expect(await sendAndWait(h, '继续')).toContain('【纪要】选甲');
+  expect(h.record()).toBeUndefined();
 });
 
 it.each(['send', 'sendSteer'] as const)('压缩后 %s 返回 duplicate 时下一条消息仍带回纪要', async method => {
@@ -286,23 +350,74 @@ it.each(['send', 'sendSteer'] as const)('压缩后 %s 返回 duplicate 时下一
     } else h.main.requestCompaction('重点');
     h.f.release('turn');
     await expect.poll(() => send.mock.calls.length === 1 && h.main.status === 'idle', { interval: 10 }).toBe(true);
-    expect(send.mock.calls[0]![0].meta?.compactInject).toBeTruthy();
+    // 插话在交给会话前就带上纪要，普通发送到投递时才带。
+    if (method === 'sendSteer') expect(send.mock.calls[0]![0].meta?.compactInject).toBeTruthy();
   } finally { send.mockRestore(); }
+  expect(h.record()).toMatchObject({ stage: 'inject' });
   expect(await sendAndWait(h, '继续')).toContain('【纪要】选甲');
+  expect(h.record()).toBeUndefined();
 });
 
 it('同号重投不得释放先前已受理但尚无消费事件的载体', async () => {
-  const h = await open({ claude: true });
+  let deliver: (() => Promise<void>) | undefined;
+  let wait = false;
+  // 已交给驱动但还没开轮，此时没有消费事件。
+  const h = await open({ claude: true, prompt: async run => { if (wait) deliver = run; else await run(); } });
   await finishCompact(h);
-  const session = await h.f.registry.session(h.sessionId);
-  const send = vi.spyOn(session, 'send').mockResolvedValueOnce({ state: 'queued' })
-    .mockResolvedValueOnce({ state: 'duplicate' }).mockResolvedValueOnce({ state: 'queued' });
-  try {
-    await h.main.inject('先投', config, 'first');
-    await h.main.inject('重投', config, 'first');
-    await h.main.inject('随后', config, 'second');
-    expect(send.mock.calls.map(([m]) => !!m.meta?.compactInject)).toEqual([true, false, false]);
-  } finally { send.mockRestore(); }
+  const count = h.f.requests.length;
+  wait = true;
+  await h.main.inject('先投', config, 'first');
+  await expect.poll(() => !!deliver, { interval: 10 }).toBe(true);
+  await h.main.inject('重投', config, 'first');
+  await h.main.inject('随后', config, 'second');
+  expect(h.asked().slice(count)).toEqual([]);
+  wait = false;
+  await deliver!();
+  await expect.poll(() => h.asked().slice(count).join('|').includes('随后') && h.main.status === 'idle', { interval: 10 }).toBe(true);
+  const text = h.asked().slice(count).join('|');
+  expect(text.match(/【纪要】/g)).toHaveLength(1);
+  expect(text.indexOf('【纪要】')).toBeLessThan(text.indexOf('先投'));
+  expect(text.indexOf('先投')).toBeLessThan(text.indexOf('随后'));
+  expect(text).not.toContain('重投');
+  expect(h.record()).toBeUndefined();
+});
+
+/** 压缩期间排进 m1，压完后它第一次投递确定没发出，仍留在队列 */
+async function unsentCarrier() {
+  let fails = 0;
+  const h = await open({ prompt: async run => {
+    if (fails) { fails--; throw notSent(new Error('没有发出')); }
+    await run();
+  } });
+  h.f.script([{ kind: 'gate', id: 'tidy' }]);
+  h.main.send('/compact', config);
+  await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
+  h.main.send('原文', config, 'm1', 'later');
+  await expect.poll(() => h.main.queueItems()).toMatchObject([{ id: 'm1', held: 'compact' }]);
+  fails = 1;
+  h.f.release('tidy');
+  await expect.poll(() => fails === 0 && h.main.status === 'idle', { interval: 10, timeout: 3000 }).toBe(true);
+  expect(h.f.requests).toHaveLength(1);
+  expect(h.record()).toMatchObject({ stage: 'inject' });
+  expect(h.main.queueItems()).toMatchObject([{ id: 'm1' }]);
+  return h;
+}
+
+it('载体确定没发出后重投同一条，仍只由它带回一次纪要', async () => {
+  const h = await unsentCarrier();
+  await h.main.sendNow('m1');
+  await expect.poll(() => h.f.requests.length > 1 && h.main.status === 'idle', { interval: 10 }).toBe(true);
+  expect(h.asked().slice(1)).toEqual(['【纪要】选甲\n\n原文']);
+  expect(h.record()).toBeUndefined();
+  expect(await sendAndWait(h, '下一条')).toBe('下一条');
+});
+
+it('没发出的载体被撤回后，改由下一条消息带回纪要', async () => {
+  const h = await unsentCarrier();
+  expect(await h.main.cancelQueued('m1')).toMatchObject({ ok: true });
+  expect(h.record()).toMatchObject({ stage: 'inject' });
+  expect(await sendAndWait(h, '下一条')).toBe('【纪要】选甲\n\n下一条');
+  expect(h.record()).toBeUndefined();
 });
 
 it('Claude 流程压缩时 SessionStart(compact) 不与消息载体重复注入未读编号', async () => {

@@ -57,8 +57,8 @@ export function acpMainFixture(engine: AcpEngineId) {
       };
     },
   });
-  vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation(o => {
-    const local = create({ ...o, [engine]: host } as never);
+  vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation((o, main) => {
+    const local = create({ ...o, [engine]: host } as never, main);
     Object.assign(local.registry['local'](engine).adapter, driver());
     return local;
   });

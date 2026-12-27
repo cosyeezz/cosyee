@@ -411,9 +411,9 @@ export interface EngineQueueItem {
   at: number;
   source?: EngineMessage['source'];
   meta?: Record<string, unknown>;
-  /** 暂存原因；对齐旧 QueueItem.held 与 queueStore 的 heldReason */
+  /** 暂扣的兼容投影；信箱将叠加原因保存在 meta.holdReasons。 */
   heldReason?: 'compact' | 'restart';
-  /** 队列条目状态；对齐旧 queueStore 的 QueuedMessage.state */
+  /** 持久化原件状态；投递在途和结果未明由信箱根据回执判定。 */
   state?: 'pending' | 'started' | 'held';
 }
 

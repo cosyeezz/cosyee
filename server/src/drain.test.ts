@@ -6,14 +6,13 @@ import type { PendingPrompt, SessionConfig, WaitingDetail } from '@cosyee/shared
 import { AccountSwitchLog } from './accounts/switchLog.js';
 import { type AccountSwitchEvent, DRAIN_GENERATING_GRACE_MS, Manager, type SessionAccounts, resumePhaseOf, resumePromptText } from './claude/manager.js';
 import { DRAIN_STOP_REASONS } from './claude/runnerTypes.js';
-import { QueueStore } from './claude/queueStore.js';
 import { DrainController, type DrainDelegates, type DrainState } from './drain.js';
 import { DotState } from './state.js';
 import { SessionStore } from './session/store.js';
 import { StopStore } from './stops.js';
 import { StateStore } from './workspaces.js';
 import { TestStores } from '../test-setup/state-stores.js';
-import { type FakeMain, fakeMainHost } from './engine/testing/fakeMain.js';
+import { type FakeMain, fakeMainAccounts, fakeMainHost } from './engine/testing/fakeMain.js';
 
 const stores = new TestStores();
 
@@ -47,14 +46,13 @@ function makeFakeHarness(
   opts?: {
     withStops?: boolean;
     now?: () => number;
-    accounts?: SessionAccounts;
+    accounts?: SessionAccounts & { valid: Set<string> };
     onAccountSwitch?: (ev: AccountSwitchEvent) => void;
     findCwd?: (id: string) => Promise<string | null>;
   },
 ) {
   const store = stores.track(new StateStore(path.join(dir, 'state.json')));
   const dots = new DotState(store);
-  const queues = new QueueStore(dir);
   const stops = opts?.withStops ? new StopStore(store, opts.now ? { now: opts.now } : undefined) : undefined;
   const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
   if (opts?.accounts && 'bindings' in opts.accounts) {
@@ -76,14 +74,13 @@ function makeFakeHarness(
     scan: async () => null,
   } as any;
 
-  const host = fakeMainHost();
+  const host = fakeMainHost(opts?.accounts ? { accounts: fakeMainAccounts(opts.accounts.valid, dir) } : {});
 
   const manager = new Manager({
     dual: host.dual,
     dots,
     sessions,
     sessionStore,
-    queues,
     ...(opts?.accounts ? { accounts: opts.accounts } : {}),
     ...(opts?.onAccountSwitch ? { onAccountSwitch: opts.onAccountSwitch } : {}),
     ...(stops ? { stops } : {}),
@@ -94,8 +91,17 @@ function makeFakeHarness(
   const client = makeClient();
   manager.addClient(client);
 
-  const startSession = (sid: string, text = 'hello') => {
-    manager.handle(client, { t: 'send', sessionId: sid, cwd: dir, text, config: CFG, id: '00000000-0000-4000-8000-000000000001', isNew: true });
+  const startSession = (sid: string, text = 'hello', persisted = false) => {
+    // 排空用例从已开轮的宿主开始，不把异步受理当成同步开轮。
+    if (opts?.accounts && !opts.accounts.boundAccount?.(sid)) {
+      sessionStore.bind(sid, { engine: 'claude', accountId: opts.accounts.resolve(sid).id });
+    }
+    if (persisted) host.dual.local.store.save({ sessionId: sid, kind: 'chat', cwd: dir, model: CFG.model,
+      account: { type: 'claude', accountId: opts?.accounts?.resolve(sid).id ?? 'default', machine: 'local' },
+      createdAt: 1, lastActiveAt: 1, revision: 0 });
+    sessionStore.setConfig(sid, CFG);
+    manager['cwdOf'].set(sid, dir);
+    manager['recoveryRunner'](sid, dir, CFG, true).send(text, CFG, '00000000-0000-4000-8000-000000000001');
     return { r: host.last(sid) };
   };
 
@@ -104,7 +110,7 @@ function makeFakeHarness(
     set: (id: string, c: SessionConfig) => sessionStore.setConfig(id, c),
   };
   const started = (sid: string) => host.runners.some((r) => r.sessionId === sid);
-  return { store, dots, queues, stops, configs, sessionStore, manager, client, last: host.last, started, startSession };
+  return { store, dots, mailbox: host.dual.local.mailbox, stops, configs, sessionStore, manager, client, last: host.last, started, startSession };
 }
 
 describe('DrainController 与主会话排空', () => {
@@ -160,6 +166,7 @@ describe('DrainController 与主会话排空', () => {
 
   it('工具执行中：等工具跑完在边界停下，本轮结束后记 drained 且结果 tool-boundary', async () => {
     const h = makeFakeHarness(dir);
+    await h.manager.startRecovery();
     const { r } = h.startSession(SID1, 'run tool');
     r.toPhase('tool-running', 'tu-bash-1');
     expect(r.phase).toBe('tool-running');
@@ -182,6 +189,7 @@ describe('DrainController 与主会话排空', () => {
 
   it('生成中纯文本回复：不打断，等 result 自然结束，结果 text-done 并记 drained', async () => {
     const h = makeFakeHarness(dir);
+    await h.manager.startRecovery();
     const { r } = h.startSession(SID1, 'explain');
 
     const ctrl = new DrainController({ manager: h.manager });
@@ -215,7 +223,7 @@ describe('DrainController 与主会话排空', () => {
     // 排空期间对全新会话 SID4 发消息：不启动进程，落盘为 held(restart)
     h.manager.handle(h.client, { t: 'send', sessionId: SID4, cwd: dir, text: 'new-session-msg', config: CFG, id: MSG2, isNew: true });
     expect(h.started(SID4)).toBe(false);
-    expect(h.queues.read(SID4)).toMatchObject([{ id: MSG2, text: 'new-session-msg', state: 'held', heldReason: 'restart' }]);
+    expect(h.mailbox.entries(SID4)).toMatchObject([{ id: MSG2, text: 'new-session-msg', state: 'held', heldReasons: ['restart'] }]);
 
     s1.r.finish();
     s2.r.finish();
@@ -292,6 +300,7 @@ describe('DrainController 与主会话排空', () => {
   it('生成中宽限期：tool-running 会话在宽限期不被强停；宽限期后转为 generating 时被强停', async () => {
     vi.useFakeTimers();
     const h = makeFakeHarness(dir);
+    await h.manager.startRecovery();
     const { r } = h.startSession(SID1, 'long-tool');
     r.toPhase('tool-running', 'tu-long-1');
     expect(r.phase).toBe('tool-running');
@@ -360,6 +369,7 @@ describe('DrainController 与主会话排空', () => {
 
   it('drained 记录在 manager.shutdown() 与进程退出后仍保留在磁盘上', async () => {
     const h = makeFakeHarness(dir);
+    await h.manager.startRecovery();
     const { r } = h.startSession(SID1, 'work');
     const ctrl = new DrainController({ manager: h.manager });
     const drainP = ctrl.begin('rebuild', { timeoutMs: 5000 });
@@ -396,7 +406,7 @@ describe('DrainController 与主会话排空', () => {
 
     // 排空期间 SID1 收到一条用户消息 → 暂存为 held(restart)
     h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'after-cancel', config: CFG, id: MSG3, isNew: false });
-    expect(h.queues.read(SID1)).toMatchObject([{ id: MSG3, text: 'after-cancel', state: 'held', heldReason: 'restart' }]);
+    expect(h.mailbox.entries(SID1)).toMatchObject([{ id: MSG3, text: 'after-cancel', state: 'held', heldReasons: ['restart'] }]);
 
     // SID1 本轮结束写入 drained，此时委派仍在排空中
     r.finish();
@@ -519,19 +529,21 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
 
     // 排空期间发给 SID1 的消息被暂存为 held(restart)，不开轮
     h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'held-for-s1', config: CFG, id: MSG1, isNew: false });
-    expect(h.queues.read(SID1)).toMatchObject([{ id: MSG1, text: 'held-for-s1', state: 'held', heldReason: 'restart' }]);
+    expect(h.mailbox.entries(SID1)).toMatchObject([{ id: MSG1, text: 'held-for-s1', state: 'held', heldReasons: ['switch', 'restart'] }]);
     expect(begun(s1.r).map((e) => e.id)).not.toContain(MSG1);
 
     // 发给 SID2 的消息照常排队，不暂存
     h.manager.handle(h.client, { t: 'send', sessionId: SID2, cwd: dir, text: 'live-for-s2', config: CFG, id: MSG2, isNew: false });
     await tick();
-    expect(s2.r.sends.map((e) => e.id)).toContain(MSG2);
-    expect(h.queues.read(SID2).some((m) => m.id === MSG2 && m.state === 'held')).toBe(false);
+    if (s2.r.status !== 'idle') s2.r.finish();
+    await h.mailbox.whenIdle(SID2);
+    expect(s2.r.sends.filter(e => e.id === MSG2)).toHaveLength(1);
+    expect(h.mailbox.entries(SID2).some((m) => m.id === MSG2 && m.state === 'held')).toBe(false);
 
     // 全新会话 SID3 照常启动
     h.manager.handle(h.client, { t: 'send', sessionId: SID3, cwd: dir, text: 'live-for-s3', config: CFG, id: MSG3, isNew: true });
-    expect(begun(h.last(SID3)).map((e) => e.id)).toEqual([MSG3]);
-    expect(h.queues.read(SID3)).toEqual([]);
+    await vi.waitFor(() => expect(begun(h.last(SID3)).map((e) => e.id)).toEqual([MSG3]));
+    expect(h.mailbox.entries(SID3)).toEqual([]);
 
     // SID1 自然结束本轮
     s1.r.finish();
@@ -544,7 +556,7 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     expect(s1.r.holdingForRestart).toBe(false);
     await tick();
     expect(begun(s1.r).map((e) => e.id)).toContain(MSG1);
-    expect(h.queues.read(SID1)).toEqual([]);
+    expect(h.mailbox.entries(SID1)).toEqual([]);
   });
 
   it('各 outcome：idle / waiting-user / text-done / forced（force:true 与超时）', async () => {
@@ -588,7 +600,8 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
 
   it('排空一开始就暂存排队消息和新消息；停下并退出旧进程后取消排空，暂存的新消息在新进程上送出', async () => {
     const h = makeFakeHarness(dir);
-    const { r } = h.startSession(SID1, 'turn-tool');
+    await h.manager.startRecovery();
+    const { r } = h.startSession(SID1, 'turn-tool', true);
     const s2 = h.startSession(SID2, 'other');
     r.toPhase('tool-running', 'tu-drain-1');
 
@@ -599,14 +612,17 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     // 工具还没结束，两条消息已经扣住
     const drainP = h.manager.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
     expect(r.holdingForRestart).toBe(true);
-    expect(r.queueItems()).toMatchObject([{ id: MSG1, mode: 'next', held: 'restart' }, { id: MSG2, mode: 'later', held: 'restart' }]);
+    expect(r.queueItems()).toMatchObject([{ id: MSG1, mode: 'next', held: 'switch' }, { id: MSG2, mode: 'later', held: 'switch' }]);
 
     // 排空期间的新消息同样扣住
     h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'during-drain', config: CFG, id: MSG3, isNew: false, mode: 'next' });
     r.finish({ drainStopped: true });
     expect(await drainP).toBe('tool-boundary');
     expect(begun(r)).toHaveLength(1);
-    expect(h.queues.read(SID1)).toMatchObject([{ id: MSG3, text: 'during-drain', state: 'held', heldReason: 'restart' }]);
+    expect(h.mailbox.entries(SID1)).toMatchObject([
+      { id: MSG1, heldReasons: ['switch', 'restart'] }, { id: MSG2, heldReasons: ['switch', 'restart'] },
+      { id: MSG3, text: 'during-drain', state: 'held', heldReasons: ['switch', 'restart'] },
+    ]);
 
     // 只退出目标会话的进程
     await h.manager.awaitRunnerExit(SID1, 1000);
@@ -617,9 +633,15 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     h.manager.cancelSessionDrain(SID1);
     await tick();
     const next = h.last(SID1);
+    expect(h.mailbox.holdReasons(SID1)).toEqual([]);
     expect(next).not.toBe(r);
-    expect(begun(next).map((e) => e.id)).toEqual([MSG3]);
-    expect(h.queues.read(SID1)).toEqual([]);
+    for (const id of [MSG1, MSG2]) {
+      expect(begun(next).at(-1)?.id).toBe(id);
+      next.finish();
+      await h.mailbox.whenIdle(SID1);
+    }
+    expect(begun(next).map((e) => e.id)).toEqual([MSG1, MSG2, MSG3]);
+    expect(h.mailbox.entries(SID1)).toEqual([]);
   });
 
   it('全局 drainSessions 与单会话排空共存回归：全局取消不误伤独立进行中的单会话排空', async () => {
@@ -708,16 +730,26 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     h.configs.set(SID1, CFG);
     h.configs.set(SID2, CFG);
 
-    // SID1 无暂存消息 → 不拉起进程
+    // 等待用户时重启，两条已受理消息进入恢复分流，而非另加一个独立的 restart 暂扣。
+    h.dots.markInflight(SID2, dir, 'waiting-user');
+    const opening = { engine: 'claude', accountId: 'default', cwd: dir, machine: 'local', isNew: false } as const;
+    await Promise.all([
+      h.mailbox.accept({ sessionId: SID2, messageId: MSG1, text: '用户暂存一', config: CFG, opening, mode: 'next' }),
+      h.mailbox.accept({ sessionId: SID2, messageId: MSG2, text: '用户暂存二', config: CFG, opening, mode: 'later' }),
+    ]);
+    await h.manager.startRecovery();
     await h.manager.resumeSession(SID1, 'deliver-only', 'account', { cwd: dir });
     expect(h.started(SID1)).toBe(false);
-
-    // SID2 有两条暂存消息 → 仅投递暂存原文，不附带续接说明
-    h.queues.upsert(SID2, { id: MSG1, text: '用户暂存一', mode: 'next', createdAt: 1, state: 'held', heldReason: 'restart' });
-    h.queues.upsert(SID2, { id: MSG2, text: '用户暂存二', mode: 'later', createdAt: 2, state: 'held', heldReason: 'restart' });
+    expect(h.started(SID2)).toBe(false);
+    expect(h.mailbox.queue(SID2).map(m => m.id)).toEqual([MSG1, MSG2]);
+    h.dots.clearInflight(SID2);
 
     await h.manager.resumeSession(SID2, 'deliver-only', 'account', { cwd: dir });
     await tick();
+    expect(h.mailbox.holdReasons(SID2)).toEqual([]);
+    expect(h.last(SID2).sends.map(m => m.id)).toEqual([MSG1]);
+    h.last(SID2).finish();
+    await h.mailbox.whenIdle(SID2);
     expect(h.last(SID2).sends.map((m) => ({ id: m.id, text: m.text }))).toEqual([
       { id: MSG1, text: '用户暂存一' },
       { id: MSG2, text: '用户暂存二' },
@@ -726,7 +758,8 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
 
   it('账号切换完整链路：drainSession → awaitRunnerExit → cancelSessionDrain({ release: false }) → resumeSession 先发续接说明，再逐条送出暂存消息且不重复', async () => {
     const h = makeFakeHarness(dir);
-    const { r } = h.startSession(SID1, 'initial-turn');
+    await h.manager.startRecovery();
+    const { r } = h.startSession(SID1, 'initial-turn', true);
     r.toPhase('tool-running', 'tu-acc-1');
 
     // 发起账号切换排空，期间来两条消息
@@ -741,7 +774,7 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
 
     // 旧进程退出
     await h.manager.awaitRunnerExit(SID1, 1000);
-    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1, MSG2]);
+    expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1, MSG2]);
 
     // 仍处于排空/暂存状态时调用 resumeSession 应直接忽略
     await h.manager.resumeSession(SID1, resumePhaseOf(outcome), 'account', { cwd: dir });
@@ -750,12 +783,18 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     // 解除排空（release: false 不提前释放队列），由 resumeSession 统一投递
     h.manager.cancelSessionDrain(SID1, { release: false });
     expect((h.manager as any).runners.has(SID1)).toBe(false);
-    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1, MSG2]);
+    expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1, MSG2]);
 
     await h.manager.resumeSession(SID1, resumePhaseOf(outcome), 'account', { cwd: dir });
     await tick();
     const next = h.last(SID1);
+    expect(h.mailbox.holdReasons(SID1)).toEqual([]);
     expect(next).not.toBe(r);
+    for (const text of ['执行账号已切换，从中断处继续。', '排空期间消息一']) {
+      expect(next.sends.at(-1)?.text).toBe(text);
+      next.finish();
+      await h.mailbox.whenIdle(SID1);
+    }
     expect(next.sends.map((m) => m.text)).toEqual(['执行账号已切换，从中断处继续。', '排空期间消息一', '排空期间消息二']);
     expect(next.sends.slice(1).map((m) => m.id)).toEqual([MSG1, MSG2]);
   });
@@ -836,7 +875,8 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       now: () => T_NOW,
     });
 
-    const { r } = h.startSession(SID1, '干活');
+    await h.manager.startRecovery();
+    const { r } = h.startSession(SID1, '干活', true);
     // 进入 tool-running
     r.toPhase('tool-running', 'tu-1');
 
@@ -848,9 +888,9 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       { sessionId: SID1, state: 'waiting', from: 'default', to: 'acc-b', phase: 'tool-running' },
     ]);
 
-    // 排空期间来一条新消息应进 queueStore 暂存
+    // 排空期间来一条新消息应进信箱暂存
     h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '补充要求', config: CFG, id: MSG1 });
-    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1]);
+    expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1]);
 
     // 工具完成触发 PostToolUse → tool-boundary
     r.finish({ drainStopped: true });
@@ -863,8 +903,12 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     // 新会话进程用 acc-b 启动，先发续接说明，再送出暂存消息
     await tick();
     const next = h.last(SID1);
+    expect(h.mailbox.holdReasons(SID1)).toEqual([]);
     expect(next).not.toBe(r);
     expect(next.accountId).toBe('acc-b');
+    expect(next.sends.map(m => m.text)).toEqual(['执行账号已切换，从中断处继续。']);
+    next.finish();
+    await h.mailbox.whenIdle(SID1);
     expect(next.sends.map((m) => m.text)).toEqual(['执行账号已切换，从中断处继续。', '补充要求']);
 
     // 事件与落盘日志
@@ -891,7 +935,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
 
     // 排空期间发消息进暂存
     h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '取消后应放行', config: CFG, id: MSG1 });
-    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1]);
+    expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1]);
 
     // 取消切换
     expect(h.manager.cancelSessionSwitch(SID1)).toBe(true);
@@ -902,7 +946,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
 
     // 原进程仍存活，本轮结束后暂存消息放行到原账号
     r.finish();
-    r.next();
+    await h.mailbox.whenIdle(SID1);
     await tick();
     expect(h.last(SID1)).toBe(r);
     expect(begun(r).map((e) => e.text)).toContain('取消后应放行');
@@ -918,7 +962,8 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
       now: () => T_NOW,
     });
 
-    const { r } = h.startSession(SID1, '干活');
+    await h.manager.startRecovery();
+    const { r } = h.startSession(SID1, '干活', true);
     r.toPhase('tool-running', 'tu-f1');
 
     const switchP = h.manager.switchSessionAccount(SID1, 'acc-b');
@@ -930,6 +975,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(events.at(-1)).toMatchObject({ state: 'done', forced: true });
 
     await tick();
+    expect(h.mailbox.holdReasons(SID1)).toEqual([]);
     expect(h.last(SID1).sends.map((m) => m.text)).toEqual([
       '执行账号已切换，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。',
     ]);
@@ -1158,17 +1204,19 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     const { r: r1 } = h.startSession(SID1, 's1');
     acc.bindings.set(SID2, 'acc-b');
     const { r: r2 } = h.startSession(SID2, 's2');
-    // 在 queueStore 写入压缩暂存消息，两个会话都在压缩中
-    h.queues.write(SID1, [{ id: MSG1, text: '压缩暂存1', mode: 'next', state: 'held', heldReason: 'compact', createdAt: 1 }]);
-    h.queues.write(SID2, [{ id: MSG2, text: '压缩暂存2', mode: 'next', state: 'held', heldReason: 'compact', createdAt: 2 }]);
+    // 在信箱写入压缩暂存消息，两个会话都在压缩中
+    await h.mailbox.hold(SID1, 'compact');
+    await h.mailbox.hold(SID2, 'compact');
+    await h.manager['sendInternal'](SID1, dir, '压缩暂存1', CFG, { msgId: MSG1, mode: 'next' });
+    await h.manager['sendInternal'](SID2, dir, '压缩暂存2', CFG, { msgId: MSG2, mode: 'next' });
     r1.compress('compact');
     r2.compress('compact');
 
     await h.manager.stopAccounts((a) => a === r1.accountId, 1000);
-    expect(h.queues.read(SID1).map((m) => m.id)).toEqual([MSG1]);
+    expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1]);
 
     expect(r2.alive).toBe(true);
     await h.manager.resetAll(1000);
-    expect(h.queues.read(SID2).map((m) => m.id)).toEqual([MSG2]);
+    expect(h.mailbox.entries(SID2).map((m) => m.id)).toEqual([MSG2]);
   });
 });

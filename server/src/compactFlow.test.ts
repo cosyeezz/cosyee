@@ -29,10 +29,12 @@ it('忘记会话、停止账号、全部重置时，清掉对应会话的提醒�
     const has = (id: string) => [advisors, announced, compactFlows].map(map => map.has(id));
     for (const id of [sid1, sid2]) {
       manager.handle(client, { t: 'send', sessionId: id, cwd, isNew: true, text: '你好', config: CFG, id: randomUUID() });
-      await vi.waitFor(() => host.last(id));
+      await vi.waitFor(() => expect(host.last(id).sends).toHaveLength(1));
+      await host.dual.local.mailbox.whenIdle(id);
       manager['advisorFor'](id);
       announced.set(id, { deny: [], disabledAgents: [] });
       const runner = host.last(id);
+      runner.finish();
       runner.progress = { origin: 'manual', phase: 'check', startedAt: 1 };
       runner.compress('compact');
       expect(has(id)).toEqual([true, true, true]);

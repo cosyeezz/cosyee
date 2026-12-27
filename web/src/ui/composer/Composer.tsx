@@ -1225,21 +1225,23 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     <div className="cz-composer">
       {queueItems.length > 0 && (
         <ul className="cz-queue" aria-label="排队中的消息">
-          {queueItems.map((q) => (
-            <li key={q.id} className={`cz-queue__item${q.held ? ' is-held' : ''}`}>
-              <span className={`cz-queue__tag cz-queue__tag--${q.held ?? q.mode}`}>
-                {q.held === 'compact' ? '压缩后发送'
-                  : q.held === 'restart' ? '重启后发送'
-                  : q.held === 'handoff' ? '交接结束后发到原会话'
-                  : q.mode === 'next' ? '插话' : '排队'}
+          {queueItems.map((q) => {
+            const label = q.held === 'compact' ? '压缩后发送'
+              : q.held === 'restart' ? '重启后发送'
+              : q.held === 'handoff' ? '交接结束后发到原会话'
+              : q.held === 'env' ? '虚拟机环境准备中'
+              : q.held === 'switch' ? '正在切换账号' : undefined;
+            return <li key={q.id} className={`cz-queue__item${label ? ' is-held' : ''}`}>
+              <span className={`cz-queue__tag cz-queue__tag--${label ? q.held : q.mode}`}>
+                {label ?? (q.mode === 'next' ? '插话' : '排队')}
               </span>
               <QueueText text={q.text} />
-              {!q.held && (
+              {!label && (
                 <button type="button" className="cz-queue__btn" title="中断当前任务，立即执行这条" disabled={!!lock} onMouseDown={keepFocus} onClick={() => props.onQueueSendNow?.(q.id)}>立即发送</button>
               )}
               <button type="button" className="cz-queue__btn" title="撤回这条并放回输入框编辑" disabled={!!lock} onMouseDown={keepFocus} onClick={() => props.onQueueCancel?.(q.id)}>撤回编辑</button>
-            </li>
-          ))}
+            </li>;
+          })}
         </ul>
       )}
       <div className="cz-composer__boxwrap">

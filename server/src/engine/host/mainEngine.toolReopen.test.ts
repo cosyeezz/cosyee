@@ -106,14 +106,14 @@ function boot(engine: Family) {
     if (engine === 'agy') vi.spyOn(agyHost, 'createAgyHost').mockImplementation(o =>
       Object.defineProperty(createAgy(o), 'cli', { value: cli }));
     const create = assemble.createLocalDualRuntime;
-    vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation(o => {
+    vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation((o, main) => {
       const home = o.codexAccounts.accountFor('a')!.dir!;
       return create({ ...o, ...(engine === 'agy' ? { agy: { accounts: o.codexAccounts as never } } : {
         piLaunch: () => ({ ...cli, dir: home }),
         piAdapter: createPiAdapter({ machine: 'local', locate: async () => cli,
           accounts: async () => [{ id: 'a', label: 'A', home, state: 'ready', isDefault: true }],
           install: async () => ({ kind: 'npm', package: 'fake', version: '0.55.0', bin: 'fake' }) }),
-      }) });
+      }) }, main);
     });
   }
   const h = f.boot();

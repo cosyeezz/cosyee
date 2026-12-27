@@ -4,12 +4,16 @@ import { existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
-  AccountRef, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
+  AccountRef, MainEngineId, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
   EngineContextUsage, EngineUsage, HistoryPage, HistoryQuery, OpenSession,
 } from '@cosyee/shared';
 import { fault, type NativeSessionRef, type SessionParent } from '../contract.js';
 import { userFrame } from './common.js';
-import { DeliveryReceipts } from './deliveryReceipts.js';
+import { DeliveryReceipts, deliveryRows } from './deliveryReceipts.js';
+
+export interface Opening {
+  cwd: string; engine: MainEngineId; machine: string; accountId: string; isNew: boolean; at: number;
+}
 
 export interface RecordData extends Omit<OpenSession, 'parent'> {
   sessionId: string;
@@ -138,11 +142,26 @@ export class Store {
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, version TEXT NOT NULL);
+      -- 回合、帧都会更新 usage version；续发只跟随绑定的代次，换回原值也不能复用。
+      CREATE TABLE IF NOT EXISTS binding_epochs(s TEXT PRIMARY KEY, token TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS binding_insert AFTER INSERT ON sessions BEGIN
+        INSERT OR REPLACE INTO binding_epochs VALUES(NEW.id,lower(hex(randomblob(16)))); END;
+      CREATE TRIGGER IF NOT EXISTS binding_change AFTER UPDATE OF data ON sessions
+        WHEN json_extract(OLD.data,'$.createdAt','$.cwd','$.account') IS NOT json_extract(NEW.data,'$.createdAt','$.cwd','$.account')
+        BEGIN INSERT INTO binding_epochs VALUES(NEW.id,lower(hex(randomblob(16))))
+          ON CONFLICT(s) DO UPDATE SET token=excluded.token; END;
+      CREATE TRIGGER IF NOT EXISTS binding_remove AFTER DELETE ON sessions BEGIN
+        DELETE FROM binding_epochs WHERE s=OLD.id; END;
       CREATE TABLE IF NOT EXISTS stops(session_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS quota_journals(
         s TEXT PRIMARY KEY NOT NULL, data TEXT, quarantine TEXT, CHECK(data IS NOT NULL OR quarantine IS NOT NULL)
       );
+      CREATE TABLE IF NOT EXISTS openings(s TEXT PRIMARY KEY, cwd TEXT NOT NULL, engine TEXT NOT NULL,
+        machine TEXT NOT NULL, accountId TEXT NOT NULL, isNew INTEGER NOT NULL, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS inputs(s TEXT, id TEXT, item TEXT, PRIMARY KEY(s,id));
+      CREATE INDEX IF NOT EXISTS held_order ON inputs(s) WHERE item IS NOT NULL
+        AND CASE WHEN json_valid(item) THEN json_extract(item,'$.heldReason') IS NOT NULL
+          OR json_array_length(item,'$.meta.holdReasons')>0 ELSE 1 END;
       CREATE TABLE IF NOT EXISTS operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id));
       CREATE TRIGGER IF NOT EXISTS accept_input AFTER INSERT ON inputs BEGIN
         DELETE FROM operations WHERE s=NEW.s AND kind='send' AND id=NEW.id;
@@ -264,12 +283,16 @@ export class Store {
       }
       const result = this.sql(`INSERT INTO sessions(id,data,version)
         SELECT id,${data},version FROM sessions WHERE ${sameBinding}
-        ON CONFLICT(id) DO UPDATE SET data=excluded.data`)
+        ON CONFLICT(id) DO UPDATE SET data=excluded.data${part === 'switch' ? ',version=lower(hex(randomblob(16)))' : ''}`)
         .run(...values, ...bindingValues(expected));
       if (result.changes > 0) return true;
       return;
     }
-    const result = this.sql('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
+    // 绑定改回原值也不能继承原实例的恢复授权。与账号、目录无关的保存不刷新版本。
+    const result = this.sql(`INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,
+      version=CASE WHEN json_extract(sessions.data,'$.cwd','$.account.machine','$.account.type','$.account.accountId')
+        IS NOT json_extract(excluded.data,'$.cwd','$.account.machine','$.account.type','$.account.accountId')
+        THEN excluded.version ELSE sessions.version END`)
       .run(record.sessionId, JSON.stringify(record), randomUUID());
     if (result.changes > 0) return true;
   }
@@ -296,23 +319,61 @@ export class Store {
       : this.sql('SELECT * FROM operations WHERE s=? AND kind=? ORDER BY rowid').all(session, kind);
     return rows.map(r => ({ session: String(r.s), id: String(r.id), step: String(r.step), data: JSON.parse(String(r.data)) as T }));
   }
-  stage(s: string, id: string, data: unknown) {
-    return this.sql(`INSERT OR IGNORE INTO operations SELECT ?,'send',?,'waiting',?,?
-      WHERE NOT EXISTS(SELECT 1 FROM inputs WHERE s=? AND id=?)`)
-      .run(s, id, JSON.stringify(data), Date.now(), s, id).changes === 1;
+  // 启动批量恢复不能让一条坏意图阻断其他会话；普通读写仍严格解析，禁止当作不存在。
+  recoveryIntents<T>(kind: string, isolate: (id: string) => void) {
+    const rows = this.sql('SELECT s,data FROM operations WHERE kind=? ORDER BY rowid').all(kind);
+    return rows.flatMap(row => {
+      const session = String(row.s);
+      try { return [{ session, data: JSON.parse(String(row.data)) as T }]; }
+      catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        isolate(session);
+        return [];
+      }
+    });
   }
-  hasStaged(s: string) {
-    return !!this.sql("SELECT 1 FROM operations WHERE s=? AND kind='send' LIMIT 1").get(s);
+  *rawSendIntents() {
+    // 分页读取，逐行解析，损坏的 JSON 不妨碍下一条。写事务开始前先结束 SELECT。
+    let cursor = 0;
+    for (;;) {
+      const rows = this.sql(`SELECT rowid,s,id,data FROM operations WHERE kind='send' AND rowid>? ORDER BY rowid LIMIT 128`).all(cursor);
+      if (!rows.length) return;
+      for (const row of rows) {
+        cursor = Number(row.rowid);
+        yield { session: String(row.s), id: String(row.id), raw: String(row.data) };
+      }
+    }
+  }
+  hasSendIntent(s: string, id: string, raw: string) {
+    return !!this.sql(`SELECT 1 FROM operations WHERE s=? AND kind='send' AND id=? AND data=?`).get(s, id, raw);
+  }
+  opening(s: string): Opening | undefined {
+    const row = this.sql('SELECT cwd,engine,machine,accountId,isNew,at FROM openings WHERE s=?').get(s);
+    return row && { cwd: String(row.cwd), engine: row.engine as MainEngineId, machine: String(row.machine),
+      accountId: String(row.accountId), isNew: !!row.isNew, at: Number(row.at) };
+  }
+  insertOpening(s: string, data: Opening) {
+    this.sql('INSERT INTO openings VALUES(?,?,?,?,?,?,?)')
+      .run(s, data.cwd, data.engine, data.machine, data.accountId, Number(data.isNew), data.at);
+  }
+  clearEmptyOpening(s: string) {
+    this.sql('DELETE FROM openings WHERE s=? AND NOT EXISTS(SELECT 1 FROM inputs WHERE s=? AND item IS NOT NULL)').run(s, s);
+  }
+  /** 停止记录与后续外部输入可共存；启动只取是否存在，不加载整队正文。 */
+  hasExternalInput(s: string) {
+    return !!this.sql(`SELECT 1 FROM inputs WHERE s=? AND item IS NOT NULL
+      AND CASE WHEN json_valid(item) THEN json_extract(item,'$.meta.external')=1 OR json_extract(item,'$.source')='peer'
+        OR (json_extract(item,'$.source')='system' AND json_extract(item,'$.meta.auto')=1) ELSE 0 END LIMIT 1`).get(s);
   }
   pendingSessions() {
-    return this.sql('SELECT DISTINCT s FROM inputs WHERE item IS NOT NULL').all().map(row => String(row.s));
+    return this.sql('SELECT s FROM inputs WHERE item IS NOT NULL UNION SELECT s FROM openings').all().map(row => String(row.s));
   }
 
   remove(id: string) {
     this.transaction(() => {
       this.receipts.remove(id);
       this.sql('DELETE FROM operations WHERE s=?').run(id);
-      for (const table of ['inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals', 'compactions']) {
+      for (const table of ['openings', 'inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals', 'compactions']) {
         this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
       }
       this.deleteStop(id);
@@ -498,6 +559,10 @@ export class Store {
   hasInflight(s: string, t: string) {
     return !!this.sql('SELECT 1 FROM inflight WHERE s=? AND t=?').get(s, t);
   }
+  inflightTurnId(s: string): string | undefined {
+    const row = this.sql('SELECT t FROM inflight WHERE s=?').get(s);
+    return row && String(row.t);
+  }
   hasAnyInflight(s: string): boolean {
     return !!this.sql('SELECT 1 FROM inflight WHERE s=?').get(s);
   }
@@ -508,23 +573,78 @@ export class Store {
     this.sql('UPDATE inflight SET tool=? WHERE s=? AND t=?').run(Number(running), s, t);
   }
 
-  seen(s: string, id: string) { return !!this.sql('SELECT 1 FROM inputs WHERE s=? AND id=?').get(s, id); }
-  pending(s: string, forDelivery?: boolean): EngineQueueItem[] {
+  seen(s: string, id: string) {
+    return !!this.sql(`SELECT 1 FROM inputs WHERE s=? AND id=? UNION ALL
+      SELECT 1 FROM delivery_receipts WHERE s=? AND id=? AND state='confirmed' LIMIT 1`).get(s, id, s, id);
+  }
+  inputState(s: string, id: string) {
+    const row = this.sql(`SELECT i.item,r.attempt,r.state FROM (SELECT ? AS s, ? AS id) q
+      LEFT JOIN inputs i USING(s,id) LEFT JOIN delivery_receipts r USING(s,id)`).get(s, id)!;
+    return { attempt: row.attempt, state: row.state,
+      item: typeof row.item === 'string' ? JSON.parse(row.item) as EngineQueueItem : undefined };
+  }
+  // 开轮提交后通常没有未决；单条查询同时验证这一点，否则由信箱读取完整回执。
+  confirmedQueue(s: string) {
+    const rows = this.sql(`SELECT i.item,u.digest,i.rowid AS pos FROM inputs i LEFT JOIN delivery_unsent u
+      ON u.s=i.s AND u.id=i.id AND json_extract(i.item,'$.messageId')=u.id
+        AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=u.s AND r.id=u.id)
+      WHERE i.s=? AND i.item IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM delivery_receipts r WHERE r.s=i.s AND r.id=i.id AND r.state='confirmed')
+      UNION ALL SELECT NULL,NULL,NULL WHERE EXISTS (
+        SELECT 1 FROM delivery_receipts INDEXED BY delivery_reserved WHERE s=? AND state='reserved') ORDER BY pos`).all(s, s);
+    if (rows.some(row => row.item === null)) return;
+    const unsent = new Map<string, string>();
+    const queue = rows.map(row => {
+      const item: EngineQueueItem = JSON.parse(String(row.item));
+      if (typeof row.digest === 'string') unsent.set(item.messageId, row.digest);
+      return item;
+    });
+    return { queue, unsent };
+  }
+  bindingEpoch(s: string) {
+    // 升级前已有的会话在首次换绑前没有代次行。
+    return String(this.sql('SELECT token FROM binding_epochs WHERE s=?').get(s)?.token ?? 'legacy');
+  }
+  // 仅取授权前缀。索引按 (s,rowid) 排序，不能用 IN 忽略插队或重排。
+  deliveryPrefix(s: string, count: number) {
+    return this.sql(`SELECT item ${deliveryRows} LIMIT ?`).all(s, count).map(row => JSON.parse(String(row.item)) as EngineQueueItem);
+  }
+  private readonly heldQuery = `SELECT item FROM inputs INDEXED BY held_order WHERE s=? AND item IS NOT NULL
+      AND CASE WHEN json_valid(item) THEN json_extract(item,'$.heldReason') IS NOT NULL
+        OR json_array_length(item,'$.meta.holdReasons')>0 ELSE 1 END
+      AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed')`;
+  hasHeldThrough(s: string, id?: string) {
+    return !!(id === undefined ? this.sql(this.heldQuery + ' LIMIT 1').get(s)
+      : this.sql(this.heldQuery + ' AND rowid<=(SELECT rowid FROM inputs WHERE s=? AND id=?) LIMIT 1').get(s, s, id));
+  }
+  heldItems(s: string, through?: string): EngineQueueItem[] {
+    const rows = through === undefined ? this.sql(this.heldQuery).all(s)
+      : this.sql(this.heldQuery + ' AND rowid<=(SELECT rowid FROM inputs WHERE s=? AND id=?)').all(s, s, through);
+    return rows.map(row => JSON.parse(String(row.item)));
+  }
+  // 仅用于已隔离会话的界面快照，不可据此投递或判断队列为空。
+  readableInputs(s: string): EngineQueueItem[] {
+    return this.sql(`SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND json_valid(item) AND NOT EXISTS (
+      SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state IN ('confirmed','reserved')
+    ) ORDER BY rowid`).all(s).map(row => JSON.parse(String(row.item)));
+  }
+  pending(s: string, forDelivery?: boolean, limit?: number): EngineQueueItem[] {
     const query = forDelivery
       ? `SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND NOT EXISTS (
           SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed'
         ) ORDER BY inputs.rowid`
       : 'SELECT item FROM inputs WHERE s=? AND item IS NOT NULL ORDER BY rowid';
-    return this.sql(query).all(s)
-      .map((row) => JSON.parse(String(row.item)));
+    const rows = limit === undefined ? this.sql(query).all(s) : this.sql(query + ' LIMIT ?').all(s, limit);
+    return rows.map((row) => JSON.parse(String(row.item)));
   }
-  enqueue(s: string, item: EngineQueueItem) {
-    this.sql('INSERT INTO inputs(s,id,item) VALUES(?,?,?)').run(s, item.messageId, JSON.stringify(item));
+  enqueue(s: string, item: EngineQueueItem, position: 'head' | 'tail' = 'tail') {
+    // 普通消息仍由 SQLite 分配 rowid；仅续接说明占用现有队首之前的位置。
+    this.sql(`INSERT INTO inputs(rowid,s,id,item) VALUES(
+      CASE WHEN ? THEN (SELECT coalesce(min(rowid),0)-1 FROM inputs) END,?,?,?)`)
+      .run(position === 'head' ? 1 : 0, s, item.messageId, JSON.stringify(item));
   }
-  enqueueBound(s: string, item: EngineQueueItem, expected: RecordData): boolean {
-    if (expected.ephemeral || s !== expected.sessionId) return false;
-    return this.sql(`INSERT INTO inputs(s,id,item) SELECT id,?,? FROM sessions WHERE ${sameBinding}`)
-      .run(item.messageId, JSON.stringify(item), ...bindingValues(expected)).changes > 0;
+  matchesSession(expected: RecordData): boolean {
+    return !expected.ephemeral && !!this.sql(`SELECT 1 FROM sessions WHERE ${sameBinding}`).get(...bindingValues(expected));
   }
   updatePending(s: string, expected: EngineQueueItem, next: EngineQueueItem): boolean {
     if (expected.messageId !== next.messageId) return false;
@@ -543,6 +663,7 @@ export class Store {
   }
   start(s: string, turn: EngineTurn, anchor?: string) {
     this.transaction(() => {
+      this.sql('DELETE FROM openings WHERE s=?').run(s);
       this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
       this.sql('INSERT OR REPLACE INTO inflight(s,t) VALUES(?,?)').run(s, turn.turnId);
       this.bump(s);
@@ -618,10 +739,10 @@ export class Store {
         && !(frame.type === 'system' && frame.subtype === 'compact_boundary'))) return;
     this.transaction(() => {
       const s = record.sessionId;
-      const n = Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=?').get(s)?.n ?? 0) + 1;
       const uuid = frame.uuid ?? randomUUID();
       const data = { sessionId: s, cwd: record.cwd, timestamp: new Date(ts).toISOString(), ...frame, uuid };
-      this.sql('INSERT INTO frames VALUES(?,?,?,?)').run(s, t, n, JSON.stringify(data));
+      const n = Number(this.sql(`INSERT INTO frames VALUES(?,?,
+        (SELECT coalesce(max(n),0)+1 FROM frames WHERE s=?),?) RETURNING n`).get(s, t, s, JSON.stringify(data))!.n);
       const ids = [uuid, frame.message?.id];
       if (Array.isArray(frame.message?.content)) {
         for (const block of frame.message.content) if (block?.type === 'tool_use') ids.push(block.id);
