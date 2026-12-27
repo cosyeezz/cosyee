@@ -848,6 +848,10 @@
       "reason": "等块 4 交接搬迁接入"
     },
     {
+      "file": "server/src/session/switchTarget.ts",
+      "reason": "等块 14 接线"
+    },
+    {
       "file": "server/src/session/types.ts",
       "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
     },
