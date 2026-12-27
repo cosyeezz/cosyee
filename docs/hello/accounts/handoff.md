@@ -1,5 +1,7 @@
 ---
 paths:
+  - server/src/session/coordinator/handoffNote.ts
+  - server/src/claude/runnerTypes.ts
   - server/src/claude/handoff.ts
   - server/src/engine/host/mainEngine.ts
   - server/src/engine/runtime/session.ts
@@ -31,6 +33,8 @@ paths:
 ---
 
 ## 概要
+
+七引擎的 `TurnEndInfo` 携带 `turn.end.text`。待接线的 `saveHandoffNote` 按工具边界和助手消息编号提取最后正文，用结束全文补缺；空正文、中断、报错分开存原因，不生成目标。当前生产仍走以下流程。
 
 「整理后交给新会话」：原会话先用「整理用」的账号 / 模型把未完成的工作写成交接说明，再用 `session_send`（不传 `session_id`）新建会话，新会话首轮就用「新会话用」的账号 / 模型继续。
 

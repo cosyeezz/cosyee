@@ -1,4 +1,17 @@
-type Turn = { ok: boolean; interrupted: boolean; turnEvents?: readonly unknown[]; text?: string };
+import type { TurnEndInfo } from '../../claude/runnerTypes.js';
+import type { HandoffRecord, HandoffStore } from './handoffStore.js';
+
+type Turn = Pick<TurnEndInfo, 'ok' | 'interrupted' | 'turnEvents' | 'text'>;
+
+/** 调用方先核对整理轮身份；版本不符时不能再投递。 */
+export function saveHandoffNote(store: HandoffStore, writing: HandoffRecord, turn: TurnEndInfo,
+  target: NonNullable<HandoffRecord['target']>, notifications: NonNullable<HandoffRecord['notifications']>) {
+  const note = handoffNote(turn);
+  if (!note.ok) return store.failWriting(writing, note.reason);
+  if (!turn.turnId) return store.failWriting(writing, 'error');
+  return store.prepare(writing, note.text, target, turn.turnId, notifications);
+}
+
 type Note = { ok: true; text: string } | { ok: false; reason: 'empty' | 'interrupted' | 'error' };
 type Block = { type?: string; text?: string };
 type Frame = {

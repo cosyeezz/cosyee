@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
+import { saveHandoffNote } from './handoffNote.js';
 import { HandoffStore, legacyHandoffRecovery, type HandoffRecord } from './handoffStore.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
@@ -115,6 +116,18 @@ it('整理失败与取消均可释放来源，恢复扫描只取未结束状态'
   expect(store.unfinished()).toEqual(expect.arrayContaining([writing, sending]));
   expect(store.unfinished()).toHaveLength(2);
   expect(store.advance(sending, 'cancelled')?.state).toBe('cancelled');
+});
+
+it('从整理轮结束事件直接保存，过期回调不可重写，失败不分配编号', () => {
+  const { store } = open();
+  const end = { ok: true, interrupted: false, turnId: 'turn', text: description, compactedInTurn: false, compactRequestedInTurn: false };
+  const writing = store.begin('s', 'r');
+  expect(saveHandoffNote(store, writing, end, target, [])).toMatchObject({ description, lastTurnId: 'turn', state: 'prepared' });
+  expect(saveHandoffNote(store, writing, end, target, [])).toBeNull();
+  for (const [session, info] of [['中断', { interrupted: true }], ['报错', { ok: false }], ['为空', { text: '' }]] as const) {
+    const failed = saveHandoffNote(store, store.begin(session, 'r'), { ...end, ...info }, target, []);
+    expect(failed).toMatchObject({ targetS: null, messageId: null, error: expect.stringContaining(session) });
+  }
 });
 
 it.each(['empty', 'interrupted', 'error'] as const)('整理失败只存安全原因：%s', reason => {

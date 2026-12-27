@@ -534,7 +534,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         turn = [];
         const { outcome, compacted } = event.data;
         const ok = outcome === 'ok', interrupted = outcome === 'interrupted';
-        const info: TurnEndInfo = { turnId: event.turnId, ok, interrupted, turnEvents: events,
+        const info: TurnEndInfo = { turnId: event.turnId, ok, interrupted, turnEvents: events, text: event.data.text,
           ...(outcome === 'error' && event.data.error && { failureReason: event.data.error.message }),
           compactedInTurn: !!compacted, compactRequestedInTurn: false };
         if (compaction.turnEnd({ ok, interrupted, compacted: !!compacted, code: event.data.error?.code })) {
