@@ -1,0 +1,75 @@
+import type { SessionDot, StopInfo } from '@cosyee/shared';
+import { expect, it, vi } from 'vitest';
+import { cwd, directoryFixture, stop } from './directoryFixture.js';
+
+type Facts = {
+  main?: boolean; awaited?: number; delegates?: number; persistent?: number;
+  waiting?: boolean; attention?: boolean; unread?: boolean; stopped?: StopInfo['state'];
+};
+const cases: [Facts, SessionDot, boolean][] = [
+  [{}, null, false],
+  [{ unread: true }, 'unread', false],
+  [{ persistent: 2 }, null, false],
+  [{ waiting: true, persistent: 1, unread: true }, 'unread', false],
+  [{ main: true }, 'running', true],
+  [{ awaited: 1 }, 'running', true],
+  [{ delegates: 2, unread: true }, 'running', true],
+  [{ main: true, waiting: true }, 'waiting', true],
+  [{ awaited: 1, waiting: true, stopped: 'gave_up' }, 'waiting', true],
+  [{ delegates: 1, waiting: true, persistent: 3 }, 'waiting', true],
+  [{ attention: true, stopped: 'waiting' }, 'attention', false],
+  [{ main: true, waiting: true, attention: true, unread: true }, 'attention', true],
+  [{ stopped: 'waiting', unread: true }, 'retry', false],
+  [{ stopped: 'retrying' }, 'retry', false],
+  [{ stopped: 'compacting' }, 'retry', false],
+  [{ stopped: 'gave_up', unread: true }, 'error', false],
+  [{ stopped: 'stopped', unread: true }, 'error', false],
+  [{ main: true, stopped: 'stopped' }, 'running', true],
+  [{ delegates: 1, stopped: 'compacting' }, 'running', true],
+];
+
+it('状态真值表：状态点和运行标志相互独立，常驻数只进摘要', () => {
+  const { dots, store, open } = directoryFixture();
+  const { sessions } = open({ persistentOf: id => cases[Number(id)]![0].persistent ?? 0 });
+  for (const [i, [facts, dot, running]] of cases.entries()) {
+    const id = String(i);
+    if (facts.unread) store.state.unread[id] = true;
+    if (facts.stopped) dots.setStop(id, stop(facts.stopped));
+    dots.setRunning(id, !!facts.main);
+    dots.setBackground(id, facts.awaited ?? 0);
+    dots.setBackground(id, facts.delegates ?? 0, 'delegate');
+    dots.setWaiting(id, !!facts.waiting);
+    dots.setAttention(id, !!facts.attention);
+    expect([dots.dot(id), dots.isRunning(id)], JSON.stringify(facts)).toEqual([dot, running]);
+    const summary = sessions.placeholder(id, cwd)!;
+    expect([summary.dot, summary.running, summary.persistent]).toEqual([dot, running, facts.persistent]);
+  }
+});
+
+it('待答遮住运行切换，最后一个后台退出才空闲；压缩中断后查看只清未读', () => {
+  const { dots } = directoryFixture();
+  const id = 'turn';
+  dots.setAttention(id, true);
+  const change = dots.onRunningChange = vi.fn();
+  dots.setBackground(id, 1);
+  dots.setBackground(id, 1, 'delegate');
+  dots.setBackground(id, 0);
+  expect(change).toHaveBeenCalledTimes(1);
+  expect(dots.isRunning(id)).toBe(true);
+  dots.setBackground(id, 0, 'delegate');
+  expect(change).toHaveBeenCalledTimes(2);
+  expect(dots.dot(id)).toBe('attention');
+  dots.setAttention(id, false);
+  dots.setStop(id, stop('compacting'));
+  dots.turnFinished(id, false);
+  expect(dots.dot(id)).toBe('retry');
+  dots.setStop(id, stop('stopped'));
+  expect(dots.viewed(id)).toBe(true);
+  expect(dots.dot(id)).toBe('error');
+  dots.setRunning(id, true);
+  expect(dots.dot(id)).toBe('running');
+  dots.setStop(id, null);
+  dots.setRunning(id, false);
+  dots.turnFinished(id, true);
+  expect(dots.dot(id)).toBeNull();
+});

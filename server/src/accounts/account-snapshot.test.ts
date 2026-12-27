@@ -46,6 +46,39 @@ describe('AccountSnapshotIndex', () => {
     expect(new AccountSnapshotIndex(changed).snapshot().removed).toEqual(expect.arrayContaining(expected));
   });
 
+  it('Pi 同身份按位置展示，本机未装时未知登录的虚拟机账号也可作默认', () => {
+    const rows = [account('pi', 'local', 1, { place: 'host', identityHash: 'same' }),
+      account('pi', 'guest', 2, { place: 'vm', identityHash: 'same', observation: undefined })];
+    const initial = state(rows);
+    initial.active.pi = 'local';
+    const index = new AccountSnapshotIndex(initial, { families: () => ({ pi: { installed: false, duplicates: 0 } }) });
+    expect(index.snapshot().rows.map(a => a.id).sort()).toEqual(['guest', 'local']);
+    expect(index.activeId('pi')).toBe('guest');
+  });
+
+  it('DeepSeek 同身份按位置计数，未安装时跳过本机，虚拟机未知登录也能成为默认', () => {
+    const rows = (['host', 'vm', 'vm'] as const).map((place, i) => account('dsh', 'row' + i, i + 1, { place, identityHash: 'same' }));
+    rows[1].observation = undefined;
+    const initial = state(rows);
+    initial.active.dsh = 'row0';
+    const index = new AccountSnapshotIndex(initial, { families: () => ({ dsh: { installed: false, duplicates: 0 } }) });
+    expect(index.activeId('dsh')).toBe('row1');
+    expect(index.snapshot().families.dsh.duplicates).toBe(1);
+  });
+
+  it('CodeBuddy 按位置去重，本机没装时保留未观测的虚拟机候选，桥接不采用客体登录', () => {
+    const host = account('codebuddy', 'host', 1, { place: 'host', identityHash: 'same' });
+    const guest = account('codebuddy', 'guest', 2, { place: 'vm', identityHash: 'same', observation: undefined });
+    const main = account('claude', 'main', 3, { api: { kind: 'codebuddy', codebuddyAccountId: 'guest' } });
+    const initial = state([host, guest, main]);
+    initial.active.codebuddy = 'host';
+    const index = new AccountSnapshotIndex(initial, { families: () => ({ codebuddy: { installed: false } } as Partial<AccountFamilyStates>) });
+    expect(index.snapshot().rows.map(a => a.id).sort()).toEqual(['guest', 'host', 'main']);
+    expect(index.activeId('codebuddy')).toBe('guest');
+    guest.observation = mergeObservation('codebuddy', undefined, { at: 10, login: { status: 'loggedIn' } });
+    expect(new AccountSnapshotIndex(initial).snapshot().rows.find(a => a.id === 'main')?.login.status).not.toBe('loggedIn');
+  });
+
   it('Codex 两处同身份各占一行；本机没装命令行时默认落到虚拟机账号，装好后换回', () => {
     const records = ['host', 'vm'].map((place, i) => account('codex', place, i + 1, { place: place as 'host' | 'vm', identityHash: 'same' }));
     records.push(account('codex', 'again', 3, { place: 'vm', identityHash: 'same' }));
