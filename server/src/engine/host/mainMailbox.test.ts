@@ -925,6 +925,136 @@ it.each([
   expect(f.received().filter(text => text.includes('自动重试'))).toHaveLength(choice === 'resend' ? 2 : 1);
 });
 
+it.each(['取消', '改期', '同值重写'])('旧轮成功不清新停：%s', async mode => {
+  const { h, f, start, accept } = setup();
+  await start();
+  await accept('HOLD');
+  await until(() => f.received().includes('HOLD'));
+  h.stops.set(SID, { kind: 'transient', reason: '新记录', attempts: 1, state: 'waiting', at: 1, retryAt: 2 });
+  if (mode === '取消') h.manager.coordinator.retry.cancel(SID);
+  else h.stops.set(SID, { ...h.stop!, retryAt: mode === '改期' ? 9 : 2 });
+  const held = h.stop!;
+  const changed = vi.fn();
+  h.stops.onChange(changed);
+  f.release();
+  await untilTurn(h, 'idle', key, '原回合没有结束');
+  expect(h.stops.isCurrent(SID, held)).toBe(true);
+  expect(changed).not.toHaveBeenCalled();
+});
+
+it.each(['工具结束', '工具执行中'])('待答故障、新轮、续接三次重开调度 0、1、0：%s', async phase => {
+  const { h, f } = await idleHost();
+  const row = h.store.get(SID)!;
+  const turn = { turnId: 'old', startedBy: 'engine' as const, startedAt: 1, messageIds: [] };
+  h.store.start(SID, turn);
+  h.store.save({ ...row, requests: [{ kind: 'question', requestId: 'live', stale: true, at: 1, questions: [] }] });
+  await h.state.idle();
+  let copy = f.crash();
+  await h.close();
+  const counts: number[] = [];
+  for (const stage of ['故障后', '新轮后', '续接后']) {
+    f.clear();
+    const n = f.boot(copy, { manualMailbox: true });
+    const schedule = vi.spyOn(n.manager.coordinator.recovery as never, 'deferResume');
+    await n.mainMailbox.start();
+    counts.push(schedule.mock.calls.length);
+    if (stage === '故障后') {
+      expect(n.store.get(SID)?.requests).toHaveLength(1);
+      n.store.save({ ...n.store.get(SID)!, requests: [] });
+      n.store.start(SID, { ...turn, turnId: 'new-2' });
+      n.store.toolRunning(SID, 'new-2', true);
+      if (phase === '工具结束') n.store.toolRunning(SID, 'new-2', false);
+    } else if (stage === '新轮后') {
+      await until(() => f.received().length === 1 && !n.store.hasAnyInflight(SID), '新轮未续接');
+      const [text] = f.received();
+      expect(text).toContain('服务已重启，从中断处继续。');
+      expect(text.includes('工具调用在执行中被中断')).toBe(phase === '工具执行中');
+    } else expect(n.store.hasAnyInflight(SID)).toBe(false);
+    if (stage !== '新轮后') expect(f.received()).toEqual([]);
+    await n.state.idle();
+    copy = f.crash();
+    await n.close();
+  }
+  expect(counts).toEqual([0, 1, 0]);
+});
+
+const retryChanges = ['取消', '改期', '同值重写', '换号', '删除重建', '关停'];
+for (const stage of ['取目录', '核对账号', '启动引擎', '发送前', '发送后', '拒绝回写']) {
+  it.each(retryChanges)(`重试归属 ${stage}：%s`, async change => {
+    const { h, box, start, f } = setup();
+    const { manager, stops, dots } = h;
+    const { retry } = manager.coordinator;
+    await start();
+    h.sessionStore.setConfig(SID, CONFIG);
+    const original = { kind: 'transient', state: 'waiting', attempts: 1, at: 1, retryAt: 2, reason: '旧记录' } as const;
+    stops.set(SID, original);
+    const reserve = vi.spyOn(h.store.receipts, 'reserve');
+    const unread = vi.spyOn(dots, 'markUnread');
+    const notify = vi.fn();
+    let held: typeof h.stop = null;
+    let closing: Promise<unknown> | undefined;
+    const changeOwner = vi.fn(() => {
+      if (change === '取消') retry.cancel(SID);
+      if (change === '改期') stops.set(SID, { ...original, retryAt: 9000 });
+      if (change === '同值重写') stops.set(SID, h.stop!);
+      if (change === '换号') h.bindAccount(SID, 'b');
+      if (change === '删除重建') { stops.clear(SID); stops.set(SID, original); }
+      if (change === '关停') closing = manager.shutdown();
+      held = h.stop;
+      stops.onChange(notify);
+      unread.mockClear();
+    });
+    const ports = retry['p'];
+    if (stage === '取目录') {
+      manager['cwdOf'].delete(SID);
+      vi.spyOn(ports.sessions, 'findCwd').mockImplementationOnce(async () => { changeOwner(); return h.cwd; });
+    }
+    const actions = retry['actions'];
+    const align = actions.align;
+    const aligned = vi.spyOn(actions, 'align');
+    if (stage === '核对账号') {
+      aligned.mockImplementationOnce((...args) => { const config = align(...args); changeOwner(); return config; });
+    }
+    const acquire = ports.acquire;
+    const started = vi.spyOn(ports, 'acquire').mockImplementationOnce((...args) => {
+      const owner = acquire(...args);
+      if (stage === '启动引擎') changeOwner();
+      if (stage === '发送后' || stage === '拒绝回写') {
+        const send = owner.retryHead.bind(owner);
+        vi.spyOn(owner, 'retryHead').mockImplementationOnce(async (...params) => {
+          if (stage === '拒绝回写') { changeOwner(); throw new Error('明确拒绝'); }
+          const sent = await send(...params);
+          changeOwner();
+          return sent;
+        });
+      }
+      return owner;
+    });
+    if (stage === '发送前') {
+      const deliver = box.deliverSystemHead.bind(box);
+      vi.spyOn(box, 'deliverSystemHead').mockImplementationOnce((id, item, options) => deliver(id, item, {
+        ...options, prepare: async () => { const prepared = await options.prepare(); changeOwner(); return prepared; },
+      }));
+    }
+    const result = await retry.execute(SID, h.stop!);
+    await closing;
+    expect(changeOwner).toHaveBeenCalledOnce();
+    expect(result.ok).toBe(false);
+    expect(aligned).toHaveBeenCalledTimes(stage === '取目录' ? 0 : 1);
+    expect(started).toHaveBeenCalledTimes(stage === '取目录' || stage === '核对账号' ? 0 : 1);
+    expect(reserve).toHaveBeenCalledTimes(stage === '发送后' ? 1 : 0);
+    if (stage !== '发送后') expect(f.received()).toEqual([]);
+    // 已换号但未送达：只能退回原排期，不能对新账号发出重试。
+    if (change === '换号' && (stage === '发送前' || stage === '拒绝回写')) expect(h.stop).toEqual(original);
+    else {
+      expect(stops.isCurrent(SID, held)).toBe(true);
+      expect(notify).not.toHaveBeenCalled();
+    }
+    expect(unread).not.toHaveBeenCalled();
+    expect(ports.retrying.has(SID)).toBe(false);
+  });
+}
+
 it.each(['正常', '同值重写停止记录', '账号', '目录', '实例', '关停代次'])('重试只用系统头，预留前复核：%s', async change => {
   const { manager, h, f, box, runner } = await idleHost();
   const rewrite = change !== '正常';
