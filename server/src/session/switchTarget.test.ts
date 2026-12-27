@@ -24,8 +24,8 @@ function fixture(engine: MainEngineId = 'codex', place: AccountPlace = 'host') {
   const routeOf = vi.fn((): Route => row.place === 'vm' ? { place: 'vm', via: 'direct' } : { place: 'host' });
   const models = vi.fn((): EngineConfigModels | undefined => [{ id: 'model1', efforts: ['medium'] }]);
   const ports: SwitchTargetPorts = {
-    accounts: { get: () => row, resolveMovedTo: () => row },
-    status: () => state, occupied: () => false, routeOf, vmStatus, models,
+    accounts: { resolveMovedToResult: () => ({ ok: true, record: row }) },
+    status: () => state, occupation: () => 'idle', routeOf, vmStatus, models,
   };
   const check = () => checkSwitchTarget(request, ports);
   const preview = () => {
@@ -41,8 +41,7 @@ type Fixture = ReturnType<typeof fixture>;
 describe('目标账号', () => {
   it.each<[string, (f: Fixture) => void]>([
     ['account-missing', f => {
-      f.ports.accounts.get = () => undefined;
-      f.ports.accounts.resolveMovedTo = () => { throw new Error('账号迁移目标不存在: codex:acct1'); };
+      f.ports.accounts.resolveMovedToResult = () => ({ ok: false, reason: 'account-missing', message: '账号迁移链成环:' });
     }],
     ['account-missing', f => { f.request.account.id = ''; }],
     ['account-disabled', f => { f.row.disabled = true; }],
@@ -50,16 +49,22 @@ describe('目标账号', () => {
     ['not-logged-in', f => { f.state.loggedIn = false; }],
     ['account-type', f => { f.request.account.family = 'pi'; }],
     ['account-unbindable', f => { f.state.bindable = false; }],
-    ['occupied', f => { f.ports.occupied = () => true; }],
+    ['occupied', f => { f.ports.occupation = () => 'exclusive'; }],
     ['place-missing', f => { delete f.row.place; }],
     ['route-changed', f => { f.routeOf.mockReturnValue({ place: 'vm', via: 'direct' }); }],
-    ['account-unavailable', f => { f.ports.accounts.resolveMovedTo = () => { throw new Error('busy'); }; }],
+    ['account-unavailable', f => { f.ports.accounts.resolveMovedToResult = () => { throw new Error('账号迁移链成环:'); }; }],
   ])('%s 不回落默认账号', (reason, change) => {
     const f = fixture();
     change(f);
     expect(f.check()).toEqual({ ok: false, reason });
     expect(f.models).not.toHaveBeenCalled();
     expect(f.vmStatus).not.toHaveBeenCalled();
+  });
+
+  it('普通会话使用不是独占操作', () => {
+    const f = fixture();
+    f.ports.occupation = () => 'session';
+    expect(f.check().ok).toBe(true);
   });
 
   it('桥接投影不按普通接口账号放行', () => {

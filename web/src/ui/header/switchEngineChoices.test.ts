@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAIN_ENGINE_IDS, supportsVm } from '@cosyee/shared';
+import { MAIN_ENGINE_IDS, mainModelPolicy, supportsVm } from '@cosyee/shared';
 import { switchEngineChoices, type SwitchEngineAccount, type SwitchEngineInput } from './switchEngineChoices';
 
 const account: SwitchEngineAccount = {
@@ -21,8 +21,23 @@ describe('switchEngineChoices', () => {
     const c = switchEngineChoices({ ...input, from, accounts: { [from.engine]: [account], [engine]: [account] } });
     expect(c.engines.map(e => e.id)).toEqual(MAIN_ENGINE_IDS);
     expect(c.choice).toMatchObject({ engine, model: 'first', account: { id: 'one', place: 'host' }, organize: { id: 'one' } });
-    expect(c.efforts.map(e => e.id)).toContain('low');
+    if (mainModelPolicy(engine).mode === 'defaultOnly') expect(c.efforts.map(e => e.id)).toEqual(['default']);
+    else expect(c.efforts.map(e => e.id)).toContain('low');
     expect(c.efforts.map(e => e.id)).not.toContain('high');
+  });
+
+  it('空目录档位、缺少档位、明确关闭和默认不互换', () => {
+    const pick = (engine: 'pi' | 'codex', efforts?: string[], effort?: string) => {
+      const target = { ...account, models: { map: null, list: [{ value: 'm', displayName: '甲', efforts }] } };
+      return switchEngineChoices({ ...input, from: { ...input.from, engine: 'claude' },
+        accounts: { claude: [account], [engine]: [target] } }, { engine, effort });
+    };
+    expect(pick('pi', []).choice?.effort).toBe('none');
+    expect(pick('pi').choice).toBeUndefined();
+    expect(pick('codex', []).choice?.effort).toBe('default');
+    expect(pick('codex', [], 'none')).toMatchObject({ effort: 'none', invalidEffort: true, choice: undefined });
+    expect(pick('pi', ['none'], 'none').choice?.effort).toBe('none');
+    expect(pick('pi', ['low'], 'high')).toMatchObject({ effort: 'high', invalidEffort: true, choice: undefined });
   });
 
   it('同引擎同账号必须换位置，不能靠改模型提交', () => {
@@ -51,5 +66,6 @@ describe('switchEngineChoices', () => {
     expect(c.choice?.model).toBe('second');
     expect(switchEngineChoices(input, { account: { id: 'gone', place: 'host' } }).choice).toBeUndefined();
     expect(switchEngineChoices(input, { model: 'gone' }).choice).toBeUndefined();
+    expect(switchEngineChoices(input, { engine: 'gone' as typeof source })).toMatchObject({ engine: 'gone', choice: undefined });
   });
 });

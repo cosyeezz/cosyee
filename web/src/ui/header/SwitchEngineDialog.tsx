@@ -60,10 +60,11 @@ function AccountField({ label, options, selected, onPick }: {
   selected: Choices['account'];
   onPick(account: SwitchEngineChoice['account']): void;
 }) {
+  const missing = selected && !options.some(o => keyOf(o.account) === keyOf(selected));
   return (
     <div className="cz-handoff__field">
       <span className="cz-handoff__label">{label}</span>
-      <Select aria-label={label} size="sm" value={keyOf(selected)} placeholder="选择账号" disabled={!options.length}
+      <Select aria-label={label} size="sm" value={keyOf(selected)} placeholder={missing ? `${selected.id}（已不可用）` : '选择账号'} disabled={!options.length}
         options={options.map(o => ({ value: keyOf(o.account), disabled: !!o.reason,
           label: o.reason ? `${o.label}（${o.reason}）` : o.label }))}
         onValueChange={key => {
@@ -119,14 +120,14 @@ export function SwitchEngineDialog(props: SwitchEngineDialogProps) {
       <div className="cz-swacct__route">
         <span className="cz-swacct__from">{ENGINE_NAME[from.engine]}</span>
         <Icon name="arrow-right" size={14} className="cz-swacct__arrow" />
-        <span className="cz-swacct__to">{ENGINE_NAME[c.engine]}</span>
+        <span className="cz-swacct__to">{ENGINE_NAME[c.engine] ?? c.engine}</span>
       </div>
       {editing ? <>
         <p className="cz-handoff__desc">会先整理一份说明，之前的细节会变少；会话编号和历史保留。</p>
         <div className="cz-handoff__cfg">
           <div className="cz-handoff__field">
             <span className="cz-handoff__label">目标引擎</span>
-            <Select aria-label="目标引擎" size="sm" value={c.engine}
+            <Select aria-label="目标引擎" size="sm" value={c.engine} placeholder={`${c.engine}（已不可用）`}
               options={c.engines.map(e => ({ value: e.id, disabled: !!e.reason,
                 label: e.reason ? `${e.label}（${e.reason}）` : e.label }))}
               onValueChange={engine => change({ engine, organize: c.organize })} />
@@ -135,13 +136,14 @@ export function SwitchEngineDialog(props: SwitchEngineDialogProps) {
             onPick={account => change({ engine: c.engine, account, organize: c.organize })} />
           <div className="cz-handoff__field">
             <span className="cz-handoff__label">模型</span>
-            <Select aria-label="模型" size="sm" value={c.model} disabled={!c.models.length} placeholder="选择模型"
+            <Select aria-label="模型" size="sm" value={c.model} disabled={!c.models.length} placeholder={c.model ? `${c.model}（已不可用）` : '选择模型'}
               options={c.models.map(m => ({ value: m.id, label: m.label, title: m.description }))}
-              onValueChange={model => change({ ...value, model, effort: c.effort })} />
+              onValueChange={model => change({ ...value, model })} />
           </div>
-          {!!c.efforts.length && <div className="cz-handoff__field">
+          {(!!c.efforts.length || c.invalidEffort) && <div className="cz-handoff__field">
             <span className="cz-handoff__label">思考程度</span>
-            <Select aria-label="思考程度" size="sm" value={c.effort}
+            <Select aria-label="思考程度" size="sm" value={c.effort} disabled={!c.efforts.length}
+              placeholder={`${c.effort || '空值'}（已不可用）`}
               options={c.efforts.map(e => ({ value: e.id, label: e.label }))}
               onValueChange={effort => change({ ...value, effort })} />
           </div>}

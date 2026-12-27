@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { segmentPurgeTargets, segmentSources, type Segment } from './segmentSources.js';
-import type { ParsedHistory } from '../transcript.js';
+import { segmentProjectionFile, segmentPurgeTargets, segmentSources, type Segment } from './segmentSources.js';
+import type { ParsedHistory } from '../engine/shared/history.js';
 
 function segment(seq: number, engine: Segment['engine'], native: string | null = `n${seq}`): Segment {
   return { sessionId: 's', seq, engine, native, firstTurn: null, requestId: `r${seq}` };
@@ -11,13 +11,17 @@ function fixture() {
   const runtime = root('engine-projects');
   const parsed: ParsedHistory = { active: [{ line: 4, entry: {} }, { line: 7, entry: {} }],
     realTurnOpeners: [0], turnOpeners: [0], totalTurns: 1, meta: {} };
-  const parsedHistory = vi.fn(async () => parsed);
+  const parsedHistory = vi.fn(async () => ({ parsed, badLines: false, identityMatches: true }));
   const stat = vi.fn(async () => ({ size: 42, mtimeMs: 1, dev: 1, ino: 0 }));
   const adapter = (engine: Segment['engine']) => ({ history: engine === 'claude' ? 'native' as const : 'runtime' as const });
   return { native, runtime, parsedHistory, stat, adapter };
 }
 
 describe('独立段文件', () => {
+  it('零段沿用宿主名，后续段共用文件名和定位编号', () => {
+    expect(segmentProjectionFile('s', 0)).toEqual({ id: 's', name: 's.jsonl' });
+    expect(segmentProjectionFile('s', 12)).toEqual({ id: 's-12', name: 's-12.jsonl' });
+  });
   it('Claude → Codex → Claude：原文件、按段投影、新原生文件互不覆盖', async () => {
     const ports = fixture();
     const sources = segmentSources([segment(0, 'claude'), segment(1, 'codex'), segment(2, 'claude')], 'cwd', ports);

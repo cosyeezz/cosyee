@@ -1,4 +1,4 @@
-import type { MainEngineId, SessionConfig } from '@cosyee/shared';
+import type { EngineQueueItem, MainEngineId, SessionConfig } from '@cosyee/shared';
 
 export type DeliveryState = 'pending' | 'held' | 'delivering' | 'unknown';
 
@@ -7,25 +7,26 @@ export function deliveryGate(states: readonly DeliveryState[]) {
   return states.includes('delivering') ? 'wait' : 'ready';
 }
 
-interface Queued {
-  messageId: string;
+interface Queued extends EngineQueueItem {
   state: 'pending' | 'held';
   epoch: string;
   accountId: string;
-  config?: SessionConfig;
+  meta?: Record<string, unknown> & { config?: SessionConfig };
 }
+type AllFields<T> = { [K in keyof Required<T>]: T[K] | undefined };
 type Target = Omit<SessionConfig, 'permissionMode'> & { engine: MainEngineId; accountId: string };
 
-// 信箱负责拆装 meta.config、暂扣和调度；这里只替换随绑定走的快照，不解除任何暂扣。
-export function carryQueue<T extends Queued>(queue: readonly T[], sourceEpoch: string, targetEpoch: string,
-    target: Target): (Omit<T, 'epoch' | 'accountId' | 'config'> & Queued)[] {
+// 只重建随绑定走的快照。配置顺序、暂扣及开放的消息元数据原样携带。
+export function carryQueue(queue: readonly Queued[], sourceEpoch: string, targetEpoch: string,
+    target: Target): Queued[] {
   return queue.map(item => {
     if (item.epoch === targetEpoch) return item;
     if (item.epoch !== sourceEpoch) throw new Error('消息绑定已变化');
     const { accountId, engine, model, effort, ultracode } = target;
-    const config: SessionConfig = { engine, model, effort, permissionMode: item.config?.permissionMode };
-    if (ultracode !== undefined) config.ultracode = ultracode;
-    return { ...item, epoch: targetEpoch, accountId, config };
+    const config = { engine, model, effort, ultracode, permissionMode: item.meta?.config?.permissionMode } satisfies AllFields<SessionConfig>;
+    const { messageId, content, mode, at, source, heldReason, state, meta } = item;
+    return { messageId, content, mode, at, source, heldReason, state, meta: { ...meta, config },
+      epoch: targetEpoch, accountId } satisfies AllFields<Queued>;
   });
 }
 

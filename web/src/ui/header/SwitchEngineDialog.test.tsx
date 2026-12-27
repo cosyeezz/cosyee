@@ -43,6 +43,21 @@ const field = (name: string) => dlg().querySelector<HTMLElement>(`[aria-label="$
 const button = (text: string) => [...dlg().querySelectorAll('button')].find(b => b.textContent === text)!;
 const esc = () => act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
 
+it('失效强度保留可见，重新选择前不允许提交', async () => {
+  mount({ value: { engine, account, model: 'a1', effort: 'medium' } });
+  expect(field('思考程度').textContent).toContain('medium（已不可用）');
+  expect(button('确认更换').disabled).toBe(true);
+  await pickSelect(field('思考程度'), 'high');
+  expect(button('确认更换').disabled).toBe(false);
+});
+
+it('已消失的账号和模型仍显示原选项', () => {
+  mount({ value: { engine, account: { ...account, id: 'lost' }, model: 'gone' } });
+  expect(field('目标账号').textContent).toContain('lost（已不可用）');
+  expect(field('模型').textContent).toContain('gone（已不可用）');
+  expect(button('确认更换').disabled).toBe(true);
+});
+
 it('显示位置、损失和说明；切模型收敛强度，双击只交一次', async () => {
   const { onConfirm } = mount();
   expect(dlg().textContent).toContain('会先整理一份说明，之前的细节会变少；会话编号和历史保留');

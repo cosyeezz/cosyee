@@ -23,13 +23,13 @@ export interface SwitchTargetRequest extends Pick<SessionConfig, 'model' | 'effo
 
 /** 两次检查都只读快照；不能接会刷新目录的 models、探测虚拟机的 status 或申请占用的接口。 */
 export interface SwitchTargetPorts {
-  accounts: Pick<AccountDatabase, 'get' | 'resolveMovedTo'>;
+  accounts: Pick<AccountDatabase, 'resolveMovedToResult'>;
   status(row: Readonly<AccountRecord>): Pick<ManagedAccountView, 'loggedIn'> & {
     loggingIn: boolean;
     /** 由账号侧排除桥接等不可绑定的投影。 */
     bindable: boolean;
   };
-  occupied(key: AccountKey): boolean;
+  occupation(key: AccountKey): 'idle' | 'session' | 'exclusive';
   routeOf: RouteResolver['routeOf'];
   vmStatus: NonNullable<VmHost['knownStatus']>;
   models(engine: MainEngineId, accountId: string): CachedModels | undefined;
@@ -70,18 +70,8 @@ function fail(reason: Failure): Result {
 
 function resolveAccount(key: AccountKey, accounts: SwitchTargetPorts['accounts']): AccountRecord | Failure {
   if (!key.id.trim()) return 'account-missing';
-  try {
-    return accounts.resolveMovedTo(key);
-  } catch (error) {
-    // 数据库在同一个读事务中查完整条链，目前只抛普通 Error。
-    if (!(error instanceof Error)) return 'account-unavailable';
-    if (error.message.startsWith('账号迁移链成环:')) return 'migration-cycle';
-    if (error.message.startsWith('账号已移除或隐藏且无迁移目标:')) return 'migration-broken';
-    if (error.message.startsWith('账号迁移目标不存在:')) {
-      return accounts.get(key) ? 'migration-broken' : 'account-missing';
-    }
-    return 'account-unavailable';
-  }
+  const result = accounts.resolveMovedToResult(key);
+  return result.ok ? result.record : result.reason;
 }
 
 function resolveRoute(engine: MainEngineId, row: AccountRecord, ports: SwitchTargetPorts): Route | Failure {
@@ -130,7 +120,7 @@ export function checkSwitchTarget(request: SwitchTargetRequest, ports: SwitchTar
     const state = ports.status(row);
     if (!state.bindable) return fail('account-unbindable');
     if (state.loggingIn) return fail('login-in-progress');
-    if (ports.occupied({ family: row.family, id: row.id })) return fail('occupied');
+    if (ports.occupation({ family: row.family, id: row.id }) === 'exclusive') return fail('occupied');
     const route = resolveRoute(engine, row, ports);
     if (typeof route === 'string') return fail(route);
     if (!state.loggedIn) return fail('not-logged-in');

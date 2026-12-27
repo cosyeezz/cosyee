@@ -1,5 +1,7 @@
 ---
 paths:
+  - server/src/session/coordinator/idlePrep.ts
+  - server/src/session/forwarding.ts
   - server/src/claude/manager.ts
   - server/src/claude/compactAdvisor.ts
   - server/src/claude/compressionHost.ts
@@ -24,6 +26,7 @@ paths:
 # 主会话压缩与闲置预整理
 
 ## 概要
+- 未接生产：`shouldPrepareIdle` 要求一小时缓存证据、空闲满 50 分钟未满一小时和未尝试等条件；`shouldRemindExpired` 独立看缓存最后写入时间。`ForwardingStore.resolve` 用户解除转交，系统不转交，链成环、目标已删除或绑定打不开时留在原会话。接线时在同一写事务内先跨会话判重，再解析关系。
 - 主会话压缩由 `CompressionHost`（`claude/compressionHost.ts`）、`engine/consumers/compaction.ts` 与 `engine/host/mainEngine.ts` 协同管理，内置委派子代理另走自己的压缩机制。
 - 手动 `/compact`、模型调用 `request_compaction` 和上下文阈值入口共用清单和收尾。Claude 保留 `PreCompact`；Agy / Codex 在安全轮末触发；Pi 由原生决定自动压缩。仅确认压缩边界后才允许模型请求自动续跑。
 - Claude 有常驻后台命令时，手动、模型请求和到线压缩都会拒绝并说明原因（见 `engine/host/mainEngine.ts`、`engine/adapters/claude/session.ts`），靠 CLI 自动压缩兜底。

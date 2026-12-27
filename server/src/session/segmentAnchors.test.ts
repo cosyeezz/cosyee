@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { checkSegmentAnchor } from './segmentAnchors.js';
+import { segmentCaps } from './forkScope.js';
 import type { Segment } from './segmentSources.js';
 
 const current: Segment = { seq: 2, engine: 'codex', native: 'n', sessionId: 's', requestId: 'r', firstTurn: 't' };
@@ -28,6 +29,12 @@ describe('原生操作前的段检查', () => {
     expect(checkSegmentAnchor({ ...current, native: null }, 'fork').ok).toBe(false);
     expect(checkSegmentAnchor({ ...current, firstTurn: null }, 'fork').ok).toBe(false);
     expect(checkSegmentAnchor({ ...current, seq: 0, firstTurn: null }, 'fork').ok).toBe(true);
+  });
+  it('分叉范围独立于回退能力', () => {
+    for (const engine of ['claude', 'codex', 'pi'] as const) expect(segmentCaps(engine).forkScope).toBe('message');
+    for (const engine of ['codebuddy', 'dsh', 'kirocli'] as const) expect(segmentCaps(engine).forkScope).toBe(false);
+    expect(checkSegmentAnchor(current, 'fork', target, { forkScope: 'message', rewind: false }).ok).toBe(true);
+    expect(checkSegmentAnchor(current, 'fork', target, { forkScope: 'whole', rewind: 'native' }).ok).toBe(false);
   });
   it('按声明区分 ACP、仅整段分叉和可按消息分叉', () => {
     expect(checkSegmentAnchor({ ...current, engine: 'dsh' }, 'fork').ok).toBe(false);

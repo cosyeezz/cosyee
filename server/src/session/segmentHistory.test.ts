@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { segmentHistory, type SegmentQuery } from './segmentHistory.js';
 import { segmentSources, type Segment } from './segmentSources.js';
-import type { ParsedHistory } from '../transcript.js';
+import type { ParsedHistory } from '../engine/shared/history.js';
 
 function fixture() {
   const segments: Segment[] = ['a', 'b', 'c'].map((native, seq) => ({ sessionId: 's', seq, engine: 'pi',
@@ -13,7 +13,7 @@ function fixture() {
     files.set(seq ? `s-${seq}` : 's', { active, realTurnOpeners: [0, 2], turnOpeners: [0, 2], totalTurns: 2, meta: {} });
   }
   const locate = vi.fn(async (id: string) => files.has(id) ? { dir: '', file: id } : null);
-  const parsedHistory = vi.fn(async (file: string) => files.get(file)!);
+  const parsedHistory = vi.fn(async (file: string) => ({ parsed: files.get(file)!, badLines: false, identityMatches: true }));
   const stat = vi.fn(async (_file: string) => ({ size: 30, mtimeMs: 42, dev: 0, ino: 0 }));
   const read = async (query: SegmentQuery = {}) => {
     const result = await segmentHistory(segmentSources(segments, '', {
@@ -34,6 +34,17 @@ describe('跨段历史', () => {
     const legacy = vi.fn(async () => old);
     expect(await segmentHistory([], { before: 4 }, legacy)).toBe(old);
     expect(legacy).toHaveBeenCalledTimes(1);
+  });
+  it('全坏行和身份不符都显示占位，不吞掉其他段', async () => {
+    const { read, parsedHistory, files } = fixture();
+    const parsed = { ...files.get('s')!, active: [] };
+    parsedHistory.mockResolvedValueOnce({ parsed, badLines: true, identityMatches: true })
+      .mockResolvedValueOnce({ parsed, badLines: false, identityMatches: false });
+    const page = await read();
+    expect(page.records.filter(r => r.type === 'unavailable')).toMatchObject([
+      { seq: 1, reason: 'mismatch' }, { seq: 2, reason: 'corrupt' },
+    ]);
+    expect(ids(page)).toHaveLength(4);
   });
   it.each([{ turns: 1 }, { turns: 3 }, { limit: 2 }, { limit: 6 }])('三段正反分页不重不漏 %o', async query => {
     const { read } = fixture();

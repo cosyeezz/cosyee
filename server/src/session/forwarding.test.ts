@@ -56,7 +56,7 @@ it('环不必包含起点，回到原会话而非上一站，关系保留', () =
   expect(links.get('c')?.enabled).toBe(true);
 });
 
-it.each([['deleted', '删除'], ['archived', '归档'], ['unopenable', '无法打开'], ['throws', '无法打开']] as const)(
+it.each([['deleted', '删除'], ['unopenable', '无法打开'], ['throws', '无法打开']] as const)(
   '末站 %s 时原地提示，恢复后仍可转交', (status, reason) => {
     const { links } = open();
     links.establish('a', 'b', 1);

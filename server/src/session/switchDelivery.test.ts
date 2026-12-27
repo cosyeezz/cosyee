@@ -2,9 +2,14 @@ import { expect, it } from 'vitest';
 import { carryQueue, deliveryGate, nextInjection, type Injection } from './switchDelivery.js';
 
 const target = { engine: 'pi', model: 'new', effort: 'low', accountId: 'b' } as const;
-const message = { messageId: 'm', text: ' 原文 ', mode: 'queue', state: 'held', epoch: 'old',
-  config: { engine: 'claude', model: 'old', effort: 'high', permissionMode: 'plan', ultracode: true },
-  accountId: 'a', holds: ['switch','env'], auto: true } as const;
+const message: Parameters<typeof carryQueue>[0][number] = {
+  messageId: 'm', content: [{ type: 'text', text: ' 原文 ' }], at: 12, mode: 'queue', state: 'held', epoch: 'old',
+  accountId: 'a', heldReason: 'restart', source: 'system', meta: {
+    config: { engine: 'claude', model: 'old', effort: 'high', permissionMode: 'plan', ultracode: true },
+    readOnly: true, toolPolicy: ['read'], plan: true, configBoot: 'boot', configOrder: 3,
+    holdReasons: ['switch','env'], auto: true, external: true, machine: 'local', origin: 'source',
+  },
+};
 const pending: Injection = { state: 'pending', descriptionId: 'd', seq: 1 };
 const reserve = { kind: 'reserve', messageId: 'm', epoch: 'e', seq: 1 } as const;
 
@@ -12,9 +17,9 @@ it('切前与切中消息按原序改目标，保留原文、权限和叠加暂�
   const fresh = { ...message, epoch: 'new' };
   const queue = carryQueue([message, { ...message, messageId: 'm2', state: 'pending' }, fresh], 'old', 'new', target);
   const carried = { ...message, epoch: 'new', accountId: 'b',
-    config: { engine: 'pi', model: 'new', effort: 'low', permissionMode: 'plan' } };
+    meta: { ...message.meta, config: { engine: 'pi', model: 'new', effort: 'low', permissionMode: 'plan' } } };
   expect(queue).toEqual([carried, { ...carried, messageId: 'm2', state: 'pending' }, fresh]);
-  expect(message.config.model).toBe('old');
+  expect(message.meta?.config?.model).toBe('old');
   expect(() => carryQueue([message], 'other', 'new', target)).toThrow();
 });
 

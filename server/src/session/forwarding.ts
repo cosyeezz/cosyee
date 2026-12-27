@@ -2,10 +2,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Trigger } from './types.js';
 
 // 只查能否打开；忙、排空、等环境仍可受理。
-type Availability = 'available' | 'deleted' | 'archived' | 'unopenable';
+type Availability = 'available' | 'deleted' | 'unopenable';
 const warnings = {
   deleted: '转交目标已删除，消息留在原会话。',
-  archived: '转交目标已归档，消息留在原会话。',
   unopenable: '无法打开转交目标，消息留在原会话。',
   cycle: '转交关系成环，消息留在原会话。',
 };

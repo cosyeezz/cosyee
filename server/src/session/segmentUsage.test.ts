@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { CachePoint, PriceTable } from '@cosyee/shared';
-import { Sessions } from '../sessions.js';
+import { aggregatePoints, Transcripts } from './transcripts.js';
 import { segmentUsage } from './segmentUsage.js';
 import { segmentSources, type Segment } from './segmentSources.js';
 
@@ -11,16 +11,19 @@ function table(input: number): PriceTable {
   return { source: 'builtin', fetchedAt: null, models: [{ id: 'gpt-5', label: 'shared', input,
     write5m: 0, write1h: 0, read: 0, output: 0 }] };
 }
+function result(points: CachePoint[], badLines = false, identityMatches = true) {
+  return { points, badLines, identityMatches };
+}
 function fixture() {
   const engines: Segment['engine'][] = ['claude', 'codex', 'claude'];
   const segments: Segment[] = engines.map((engine, seq) => ({ seq, engine, sessionId: 's', native: `n${seq}`,
     firstTurn: seq ? `t${seq}` : null, requestId: `r${seq}` }));
   const readJsonlPoints = vi.fn(async (file: string, opts?: { skipProjection?: boolean }) => {
-    if (file === '1') return opts?.skipProjection ? [point('legacy', 'gpt-5')] : [point('projected', 'gpt-5')];
-    return [point('same', file === '0' ? undefined : 'gpt-5')];
+    if (file === '1') return result(opts?.skipProjection ? [point('legacy', 'gpt-5')] : [point('projected', 'gpt-5')]);
+    return result([point('same', file === '0' ? undefined : 'gpt-5')]);
   });
   const ports = {
-    readJsonlPoints, pricePoints: Sessions.prototype['pricePoints'],
+    readJsonlPoints, aggregatePoints, pricePoints: Transcripts.prototype['pricePoints'],
     prices: (engine: Segment['engine']) => table(engine === 'codex' ? 5 : 2),
   };
   const missing = new Set<string>();
@@ -33,10 +36,32 @@ function fixture() {
   const data = { turns: ['t0', 't1', 'later', 't2'], runtime: [{ turnId: 'later', point: point('db', 'gpt-5') }],
     delegates: [{ points: [point('d')] }], translations: [point('tr')], nativeSubs: [point('sub')],
     context: { seq: 0, used: 20, window: 100 } };
-  return { segments, ports, data, missing, run: () => segmentUsage(sources(), data, ports) };
+  return { segments, ports, data, missing, run: () => segmentUsage(sources(), () => data, ports, async () => { throw new Error('不应走旧路径'); }) };
 }
 
 describe('段用量', () => {
+  it('无段只调旧查询', async () => {
+    const { data, ports } = fixture();
+    const old = {};
+    const load = vi.fn(() => data);
+    expect(await segmentUsage([], load, ports, async () => old)).toBe(old);
+    expect(load).not.toHaveBeenCalled();
+    expect(ports.readJsonlPoints).not.toHaveBeenCalled();
+  });
+  it('坏行仅计可读点，身份不符仅计库记录，全坏不作零用量', async () => {
+    const { run, ports } = fixture();
+    ports.readJsonlPoints.mockResolvedValueOnce(result([point('ok')], true))
+      .mockResolvedValueOnce(result([point('wrong')], false, false)).mockResolvedValueOnce(result([], true));
+    const rows = (await run()).segments;
+    expect(rows.map(r => r.status)).toEqual(['partial', 'partial', 'missing']);
+    expect(rows.map(r => r.usage.total.requests)).toEqual([1, 1, 0]);
+  });
+  it('缺文件但有库记录标部分，读失败无记录标缺失', async () => {
+    const { run, missing, ports } = fixture();
+    missing.add('s-1');
+    ports.readJsonlPoints.mockRejectedValueOnce(new Error());
+    expect((await run()).segments.map(r => r.status)).toEqual(['missing', 'partial', 'complete']);
+  });
   it('切回原引擎仍按回合保留中段费用，同名模型用各自价格表，旧段无模型不套新模型', async () => {
     const { run, ports } = fixture();
     const result = await run();
@@ -44,7 +69,7 @@ describe('段用量', () => {
     expect(result.segments[0]?.unpriced).toBe(1);
     expect(result.segments[0]?.usage.models[0]?.model).toBe('unknown');
     expect(result.main.total.requests).toBe(4);
-    expect(ports.readJsonlPoints).toHaveBeenCalledWith('1', { skipSidechain: true, skipProjection: true });
+    expect(ports.readJsonlPoints).toHaveBeenCalledWith('1', { skipSidechain: true, skipProjection: true }, expect.objectContaining({ seq: 1 }));
   });
   it('三种引擎各自按实际模型计价，投影丢失仍有库用量', async () => {
     const { run, ports, segments, data, missing } = fixture();
@@ -57,10 +82,17 @@ describe('段用量', () => {
       price.models[0]!.id = engine === 'codex' ? 'gpt-5' : engine === 'pi' ? 'gpt-5.1' : 'gpt-5.2';
       return price;
     };
-    ports.readJsonlPoints.mockResolvedValueOnce([point('a', 'gpt-5')])
-      .mockResolvedValueOnce([point('c', 'gpt-5.2')]);
+    ports.readJsonlPoints.mockResolvedValueOnce(result([point('a', 'gpt-5')]))
+      .mockResolvedValueOnce(result([point('c', 'gpt-5.2')]));
     data.runtime = [{ turnId: 'later', point: point('b', 'gpt-5.1') }];
     expect((await run()).segments.map(s => s.cost.input)).toEqual([5, 7, 9]);
+  });
+  it('重复文件没有其他来源时标缺失，不重复计费', async () => {
+    const { run, segments, ports } = fixture();
+    segments[2]!.native = 's';
+    const rows = (await run()).segments;
+    expect(rows[2]).toMatchObject({ status: 'missing', usage: { total: { requests: 0 } } });
+    expect(ports.readJsonlPoints).toHaveBeenCalledTimes(2);
   });
   it('原生段只读原始用量，投影段相同请求以库为准', async () => {
     const { run, data } = fixture();
@@ -73,10 +105,10 @@ describe('段用量', () => {
   it('无引擎库记录保留投影，积分不算未知价，查不到价格保持未知', async () => {
     const { run, ports, data } = fixture();
     data.runtime = [];
-    ports.readJsonlPoints.mockResolvedValueOnce([{ ...point('cr'), input: 0, credits: 3 }, point('x', 'no-price')]);
+    ports.readJsonlPoints.mockResolvedValueOnce({ points: [{ ...point('cr'), input: 0, credits: 3 }, point('x', 'no-price')], badLines: false, identityMatches: true });
     const result = await run();
     expect(result.segments[0]).toMatchObject({ credits: 3, unpriced: 1 });
-    expect(ports.readJsonlPoints).toHaveBeenCalledWith('1', { skipSidechain: true, skipProjection: false });
+    expect(ports.readJsonlPoints).toHaveBeenCalledWith('1', { skipSidechain: true, skipProjection: false }, expect.objectContaining({ seq: 1 }));
   });
   it('未打开的活动段不读文件、不计费、不继承旧段上下文', async () => {
     const { segments, run, ports, data } = fixture();

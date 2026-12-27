@@ -2,11 +2,11 @@ import {
   MAIN_ENGINE_IDS, findModel, supportsVm, type AccountPlace, type MainEngineId, type SessionConfig,
 } from '@cosyee/shared';
 import type { ModelSource } from '../../app/useDraftModelMemory';
-import { initialEffort } from '../../core/effort';
+import { fitMainEffort, followsModelEffort, initialEffort, mainEffortOptions, usesDynamicCatalog } from '../../core/effort';
 import { ENGINE_NAME } from '../../core/engineNames';
 import { accountAvail, availText, type AvailInput } from './accountAvail';
 import { handoffDefaults } from './handoffDefaults';
-import { clampEffortFor, effortOptionList, modelOptionList } from './modelPick';
+import { modelOptionList } from './modelPick';
 
 type Account = { id: string; place: AccountPlace };
 export interface SwitchEngineAccount extends Account, AvailInput {
@@ -62,8 +62,9 @@ export function switchEngineChoices(input: SwitchEngineInput, value: Partial<Swi
     const reason = accounts.some(a => !a.reason) ? undefined : accounts[0]?.reason ?? '没有可用账号';
     return { id, label: ENGINE_NAME[id], accounts, reason };
   });
-  const target = engines.find(e => e.id === value.engine) ?? engines.find(e => !e.reason && e.id !== from.engine)
-    ?? engines.find(e => !e.reason) ?? engines[0]!;
+  const target = value.engine === undefined
+    ? engines.find(e => !e.reason && e.id !== from.engine) ?? engines.find(e => !e.reason) ?? engines[0]!
+    : engines.find(e => e.id === value.engine) ?? { id: value.engine, accounts: [], reason: '请选择可用引擎' };
   const { id: engine, accounts } = target;
   const organizers = accountOptions(from.engine, input, true);
   const organizer = pick(organizers, value.organize ?? from);
@@ -76,18 +77,23 @@ export function switchEngineChoices(input: SwitchEngineInput, value: Partial<Swi
   }).target : undefined;
   const model = value.model ?? models.find(m => m.id === defaults?.model)?.id ?? models[0]?.id ?? '';
   const meta = findModel(model, src?.list);
-  const efforts = src && meta ? effortOptionList(model, src, engine).filter(o => !o.disabled
+  const efforts = src && meta ? mainEffortOptions(engine, model, src.list, 'switch').filter(o => !o.disabled
     && !meta.unsupportedEfforts?.includes(o.id) && (o.id === 'default' || meta.efforts?.includes(o.id))) : [];
-  const fitted = src && meta ? clampEffortFor(value.effort ?? defaults?.effort ?? initialEffort(engine), model, src, engine) : '';
-  const placeholder = fitted === 'default' || (meta?.efforts?.length === 0 && fitted === 'none');
-  const effort = efforts.find(e => e.id === fitted)?.id ?? efforts[0]?.id
-    ?? (placeholder && !meta?.unsupportedEfforts?.includes(fitted) ? fitted : '');
+  const placeholder = followsModelEffort(engine) ? 'default'
+    : meta?.efforts?.length === 0 && usesDynamicCatalog(engine) ? 'none' : undefined;
+  if (meta && placeholder && !efforts.length && !meta.unsupportedEfforts?.includes(placeholder)) {
+    efforts.push({ id: placeholder, label: placeholder === 'default' ? '默认' : '无可选档位' });
+  }
+  const fitted = meta ? fitMainEffort(engine, defaults?.effort, model, src?.list) : undefined;
+  const effort = value.effort ?? efforts.find(e => e.id === fitted)?.id ?? efforts[0]?.id ?? '';
+  const invalidEffort = value.effort !== undefined && !efforts.some(e => e.id === effort);
   const reason = selected?.reason ?? target.reason ?? (!selected ? '请选择目标账号'
     : !models.some(m => m.id === model) || !meta ? '请选择可用模型'
+    : invalidEffort ? '请选择可用的思考程度'
     : !effort ? '没有可用的思考程度'
     : !organizer || organizer.reason ? '请选择可用的整理账号' : undefined);
   const choice: SwitchEngineChoice | undefined = !reason && selected && organizer
     ? { engine, account: selected.account, model, effort, organize: organizer.account } : undefined;
-  return { engines, engine, accounts, account: selected?.account, models, model, efforts, effort,
-    organizers, organize: organizer?.account, reason, choice };
+  return { engines, engine, accounts, account: selected?.account ?? value.account, models, model, efforts, effort, invalidEffort,
+    organizers, organize: organizer?.account ?? value.organize, reason, choice };
 }

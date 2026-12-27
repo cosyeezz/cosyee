@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { HistoryPageOptions, Sessions } from '../sessions.js';
-import { sliceHistoryPage, type HistoryPage, type Json, type ParsedHistory } from '../transcript.js';
+import type { HistoryPageOptions, Transcripts } from './transcripts.js';
+import type { Json } from '../engine/shared/jsonLines.js';
+import { sliceHistoryPage, type HistoryPage, type ParsedHistory } from '../engine/shared/history.js';
 import type { Segment, segmentSources } from './segmentSources.js';
 
 export type SegmentQuery = Omit<HistoryPageOptions, 'before'> & { before?: number | string; since?: string | null };
@@ -9,7 +10,7 @@ type Header = Pick<Segment, 'seq' | 'engine'>;
 type HistoryRecord = Header & (
   | ({ type: 'page' } & HistoryPage)
   | { type: 'switch'; descriptionId?: string }
-  | { type: 'unavailable'; reason: 'missing' | 'corrupt' | 'duplicate' }
+  | { type: 'unavailable'; reason: 'missing' | 'corrupt' | 'mismatch' | 'duplicate' }
 );
 interface Result {
   records: HistoryRecord[];
@@ -67,7 +68,7 @@ function turnsBefore(parsed: ParsedHistory, line?: number) {
 }
 
 // 旧会话在解码段游标之前分流，调用方闭包保留原 historyVersioned 的全部实参。
-export function segmentHistory(sources: Sources, query: SegmentQuery, legacy: () => ReturnType<Sessions['historyVersioned']>) {
+export function segmentHistory(sources: Sources, query: SegmentQuery, legacy: () => ReturnType<Transcripts['historyVersioned']>) {
   return sources.length ? readSegments(sources, query) : legacy();
 }
 

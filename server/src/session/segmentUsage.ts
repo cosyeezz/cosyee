@@ -1,8 +1,8 @@
 import type { CachePoint, EngineUsage, PriceTable } from '@cosyee/shared';
 import type { DelegateUsageRecord } from '../delegate/record.js';
 import type { DualApplication } from '../engine/host/application.js';
-import { aggregatePoints, type readJsonlPoints, type Sessions } from '../sessions.js';
-import type { Segment, segmentSources } from './segmentSources.js';
+import type { aggregatePoints, readJsonlPoints, Transcripts } from './transcripts.js';
+import type { ReadDiagnostics, Segment, segmentSources } from './segmentSources.js';
 
 type TurnId = NonNullable<EngineUsage['turnId']>;
 interface UsageData {
@@ -15,9 +15,11 @@ interface UsageData {
   context?: NonNullable<ReturnType<DualApplication['savedContext']>> & { seq: number };
 }
 interface Ports {
-  readJsonlPoints: typeof readJsonlPoints;
+  readJsonlPoints(file: string, opts: Parameters<typeof readJsonlPoints>[1], segment: Segment):
+    Promise<ReadDiagnostics & { points: CachePoint[] }>;
+  aggregatePoints: typeof aggregatePoints;
   prices(engine: Segment['engine']): PriceTable;
-  pricePoints: Sessions['pricePoints'];
+  pricePoints: Transcripts['pricePoints'];
 }
 
 function bySegment(segments: readonly Segment[], data: UsageData) {
@@ -39,7 +41,13 @@ function bySegment(segments: readonly Segment[], data: UsageData) {
   return result;
 }
 
-export async function segmentUsage(sources: ReturnType<typeof segmentSources>, data: UsageData, ports: Ports) {
+export type UsageStatus = 'complete' | 'partial' | 'missing';
+
+export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>, load: () => UsageData | Promise<UsageData>,
+    ports: Ports, legacy: () => Promise<T>) {
+  if (!sources.length) return legacy();
+  const data = await load();
+  const { aggregatePoints } = ports;
   const runtime = bySegment(sources.map(s => s.segment), data);
   const main: CachePoint[] = [];
   const rows = [];
@@ -47,11 +55,21 @@ export async function segmentUsage(sources: ReturnType<typeof segmentSources>, d
     const { seq, engine } = segment;
     const db = root === 'runtime' && segment.native != null ? runtime.get(seq) : undefined;
     const source = await locate();
-    const jsonl = source.status === 'located'
-      ? await ports.readJsonlPoints(source.file, { skipSidechain: true, skipProjection: !!db }) : [];
+    let jsonl: CachePoint[] = [];
+    let complete = source.status === 'unopened' || source.status === 'empty';
+    if (source.status === 'located') {
+      try {
+        const read = await ports.readJsonlPoints(source.file, { skipSidechain: true, skipProjection: !!db }, segment);
+        if (read.identityMatches) {
+          jsonl = read.points;
+          complete = !read.badLines;
+        }
+      } catch { /* 定位后消失或损坏，仍保留运行库记录。 */ }
+    }
     const points = db ? [...jsonl.filter(p => !db.has(p.id)), ...db.values()] : jsonl;
     for (const point of points) main.push(point);
-    rows.push({ seq, engine, usage: aggregatePoints(points), ...ports.pricePoints(points, ports.prices(engine)) });
+    const status: UsageStatus = complete ? 'complete' : points.length ? 'partial' : 'missing';
+    rows.push({ seq, engine, status, usage: aggregatePoints(points), ...ports.pricePoints(points, ports.prices(engine)) });
   }
   function* subs() {
     yield* data.nativeSubs;

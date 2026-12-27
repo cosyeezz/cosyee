@@ -1,5 +1,12 @@
 ---
 paths:
+  - server/src/session/bindingSegments.ts
+  - server/src/session/coordinator/engineSwitchJournal.ts
+  - server/src/session/switchDelivery.ts
+  - server/src/session/switchTarget.ts
+  - server/src/accounts/database.ts
+  - web/src/ui/header/switchEngineChoices.ts
+  - web/src/ui/header/SwitchEngineDialog.tsx
   - server/src/session/coordinator/handoffStore.ts
   - server/src/session/store.ts
   - server/src/session/store.test.ts
@@ -15,6 +22,8 @@ paths:
 ## 概要
 
 以下路径相对 server/src。
+
+- 同号换引擎尚未接入生产。`BindingSegments`、`EngineSwitchJournal` 应与正式绑定共用事务；`commit` 只给计划，不写绑定。`carryQueue` 重建 `meta.config` 的引擎字段，保留权限、顺序与暂扣，不替信箱改回执。`checkSwitchTarget` 用 `AccountDatabase.resolveMovedToResult` 的类型化结果、缓存目录和已知位置复检，仅独占操作阻塞。`SwitchEngineDialog` 保留失效的显式选择，重选前禁止确认。
 
 - `session/coordinator/handoffStore.ts`（`HandoffStore`，暂未接入生产）在传入的 SQLite 连接建 `handoffs` 表，按来源和确认编号判重。保存说明时固定目标会话号和消息号，之后失败退回 `prepared`，可改选目标重试；来源有新回合则作废，送达清正文，永久删除按来源清记录。不替代 `handoffOrigins`。
 
