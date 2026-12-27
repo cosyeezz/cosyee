@@ -2,12 +2,12 @@ import { setTestRunning } from './session/sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type PendingPrompt, type ServerMsg } from '@cosyee/shared';
 import { Manager, type PlanStore } from './claude/manager.js';
 import { Pins } from './pins.js';
 import { SessionStore } from './session/store.js';
-import { testSessions } from './session/sessionFixture.js';
+import { runningPins, testSessions } from './session/sessionFixture.js';
 import { stripAdded } from './engine/shared/history.js';
 import { DotState } from './state.js';
 import { StateStore, type PlanOrigin, type PlanRecord } from './workspaces.js';
@@ -446,10 +446,11 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     pins.dispose();
   });
 
-  it('Transcripts.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
+  it('置顶占位透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', async () => {
     const stateStore = stores.track(new StateStore(path.join(dir, 'state-sess.json')));
     const dots = new DotState(stateStore);
     const sessions = testSessions(dots, {
+      pins: runningPins(dir, SID, '22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333'),
       isDeleted: () => false,
       pinKind: () => null,
       planOf: (id) =>
@@ -465,19 +466,21 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     });
 
     onTestFinished(() => sessions.transcripts.titles.close());
-    const withPlan = sessions.placeholder(SID, dir)!;
+    vi.spyOn(sessions, 'locate').mockResolvedValue(null);
+    const rows = await sessions.pins();
+    const withPlan = rows[0]!;
     expect(withPlan.plan).toEqual({ status: 'handoff', toolUseId: 'tu_1', handoffTo: '22222222-2222-4222-8222-222222222222', at: 100 });
     expect(withPlan.planHandoffs).toEqual([{ toolUseId: 'tu_1', to: '22222222-2222-4222-8222-222222222222' }]);
     expect(withPlan.planFrom).toBeUndefined();
     expect(withPlan.persistent).toBe(2);
 
-    const other = sessions.placeholder('22222222-2222-4222-8222-222222222222', dir)!;
+    const other = rows[1]!;
     expect('plan' in other).toBe(false);
     expect('planHandoffs' in other).toBe(false);
     expect('planFrom' in other).toBe(false);
     expect('persistent' in other).toBe(false);
     expect(withPlan.origin).toBeUndefined();
-    expect(sessions.placeholder('33333333-3333-4333-8333-333333333333', dir)!.origin).toEqual({ sessionId: SID, kind: 'handoff' });
+    expect(rows[2]!.origin).toEqual({ sessionId: SID, kind: 'handoff' });
   });
 
   it('订阅快照在 waiting 有值时补发 t:"waiting"', async () => {

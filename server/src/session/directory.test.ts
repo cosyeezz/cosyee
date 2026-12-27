@@ -6,7 +6,7 @@ import { SessionChanges } from './changes.js';
 import { Store } from '../engine/runtime/store.js';
 import { SessionMailbox } from './mailbox.js';
 import { createCoordinator } from './coordinator/index.js';
-import { setTestRunning } from './sessionFixture.js';
+import { runningPins, setTestRunning } from './sessionFixture.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -437,7 +437,7 @@ it('几百个目录只保留有限监听，关闭时全部释放', async () => {
 });
 
 it('双根按活动时间交错排序，标题区分覆盖、空记录和未导入；单查和集合的可见性不同', async () => {
-  const { get, sessions, write, dots, pins } = mixedDirectory();
+  const { get, sessions, write, dots, pins, open } = mixedDirectory();
   vi.spyOn(Date, 'now').mockReturnValue(epoch);
   const base = { cwd, phase: 'idle', dot: null, running: false, pinned: null };
   const claude = { ...base, phase: 'running', id: 'claude', engine: 'claude', lastActiveAt: epoch + 1100, title: '手工', lastModel: 'synthetic', dot: 'running', running: true, pinned: 'manual' };
@@ -455,7 +455,7 @@ it('双根按活动时间交错排序，标题区分覆盖、空记录和未导�
   expect(await sessions.get('stage', cwd)).toEqual({ ...base, id: 'stage', engine: 'claude', lastActiveAt: epoch + 8000, title: '旧 stage', hidden: true, skillOpt: { target: 'skill:cosyee:browser', stage: 'struct' } });
   expect(await sessions.get('released', cwd)).toEqual({ ...base, id: 'released', engine: 'claude', lastActiveAt: epoch + 10000, title: '旧 released' });
   for (const id of ['removed', 'gone', 'new', 'missing']) expect(await sessions.get(id, cwd)).toBeNull();
-  expect(sessions.placeholder('removed', cwd)).toBeNull();
+  expect(await open({ pins: runningPins(cwd, 'removed') }).sessions.pins()).toEqual([]);
   expect(await get('deleted')).toStrictEqual([
     { id: 'gone', cwd, title: '文件已丢失', deletedAt: 3 },
     { id: 'removed', cwd, title: '删除时标题', deletedAt: 2 },

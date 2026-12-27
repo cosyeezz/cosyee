@@ -94,7 +94,7 @@ class SessionReader {
     const state = this.deps.directoryState();
     const titles = this.deps.transcripts.titles.pinTitles(pins);
     const rows = await mapLimit(pins, CONCURRENCY, async ({ id, cwd }) =>
-      (await this.get(id, cwd, state, titles)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd, state, true) : null));
+      (await this.get(id, cwd, state, titles)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd, state) : null));
     return this.finishBatch(rows.filter((row): row is SessionSummary => row !== null));
   }
 
@@ -216,7 +216,7 @@ class SessionReader {
    * 执行中、但记录文件还没写出第一条消息的会话（新会话刚发出第一条消息时）的占位摘要：
    * 置顶区先显示「新会话」，等这一轮结束（sessions.changed）后再换成真正的标题。已删除返回 null。
    */
-  placeholder(id: string, cwd: string, state = this.deps.phase, batch = false): SessionSummary | null {
+  private placeholder(id: string, cwd: string, state: SessionDeps['phase']): SessionSummary | null {
     if (!isSafeId(id) || this.deps.isDeleted?.(id)) return null;
     return {
       id,
@@ -227,14 +227,13 @@ class SessionReader {
       ...(this.deps.actionableStop?.(id) ? { actionableStop: true } : {}),
       ...(this.deps.isDraft?.(id) ? { draft: true as const } : {}),
       pinned: this.deps.pinKind?.(id) ?? null,
-      ...(!batch && this.accountField(id)),
       engine: this.deps.engineOf?.(id),
       ...this.configField(id),
       ...this.planField(id),
       ...this.persistentField(id),
       ...this.peerField(id),
       ...this.createdByField(id),
-      ...this.talkField(id, undefined, batch),
+      ...this.talkField(id, undefined, true),
     };
   }
 

@@ -112,7 +112,7 @@ it('对端来源仅移除自动置顶，退回草稿只刷新一次置顶占位'
     const send = vi.fn();
     manager.addClient({ send });
     vi.spyOn(manager['sessions'], 'cachedSummary').mockImplementation(() => ({ verify: undefined,
-      read: () => ({ ...manager['sessions'].placeholder(id, dir)!, peer: sessionStore.peer(id) ?? undefined }) }));
+      read: () => ({ id, cwd: dir, phase: 'idle', title: '', lastActiveAt: 0, dot: null, pinned: null, peer: sessionStore.peer(id) ?? undefined }) }));
     const scope = vi.spyOn(manager.changes, 'scope');
     pins!.autoPin(id, dir);
     const peer = { machine: 'remote', sessionId: id, title: 'origin' };

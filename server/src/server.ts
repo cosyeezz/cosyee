@@ -155,6 +155,7 @@ import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/agentResolution.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { createSessions, type Sessions } from './session/index.js';
+import { summaryAccounts } from './session/summaryAccounts.js';
 import { Transcripts } from './session/transcripts.js';
 import { createEngineTextFactory } from './translate/engineText.js';
 import { createAuxiliaryUsageRecorder, runAuxiliaryText } from './translate/auxiliaryText.js';
@@ -654,25 +655,15 @@ async function assembleServer(
     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
     delegateUsages: (id) => delegateRecord.listUsage(id),
     // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing；未知引擎不落回 Claude 账号）
-    accountBinding: id => sessionStore.binding(id),
-    accountOf: (id, batch) => {
-      const b = sessionStore.binding(id);
-      if (b.accountId || !isMainEngineId(b.engine)) return b.accountId ?? null;
-      if (!batch) return accounts?.activeId() ?? null;
-      if (batch.active === undefined) batch.active = accounts?.activeId() ?? null;
-      return batch.active;
-    },
-    accountMissingOf: (id) => {
-      const b = sessionStore.binding(id);
-      if (!isMainEngineId(b.engine)) return false;
-      if (b.engine === 'agy') return !b.accountId || !agyAccounts?.accountFor(b.accountId);
-      if (b.engine === 'codex') return !b.accountId || !codexAccounts?.accountFor(b.accountId);
-      if (b.engine === 'pi') return !b.accountId || !piAccounts?.accountFor(b.accountId);
-      if (b.engine === 'codebuddy') return !b.accountId || !codebuddyAccounts?.accountFor(b.accountId);
-      if (b.engine === 'dsh') return !b.accountId || !dshAccounts?.accountFor(b.accountId);
-      if (b.engine === 'kirocli') return !b.accountId || !kirocliAccounts.accountFor(b.accountId);
-      return b.accountId && accounts ? accounts.sessionAccountState(id).missing : false;
-    },
+    ...summaryAccounts(id => sessionStore.binding(id), {
+      get claude() { return accounts; },
+      get agy() { return agyAccounts; },
+      get codex() { return codexAccounts; },
+      get pi() { return piAccounts; },
+      get codebuddy() { return codebuddyAccounts; },
+      get dsh() { return dshAccounts; },
+      kirocli: kirocliAccounts,
+    }),
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
       const list = store.state.plans[id];

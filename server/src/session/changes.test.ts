@@ -7,7 +7,7 @@ import { cwd, directoryFixture, epoch, question, stop } from './directoryFixture
 import { Store } from '../engine/runtime/store.js';
 import { SessionMailbox } from './mailbox.js';
 import { createCoordinator } from './coordinator/index.js';
-import { setTestRunning } from './sessionFixture.js';
+import { runningPins, setTestRunning } from './sessionFixture.js';
 
 const row = (id: string, dir = cwd): SessionSummary => ({ id, cwd: dir, title: id, lastActiveAt: 123, phase: 'idle', dot: null, pinned: null });
 
@@ -406,7 +406,7 @@ it('热发布不读文件，按发出时的标题、账号、缺失和互动取�
   const { open, write } = directoryFixture();
   const accountOf = vi.fn(() => 'a'), hasTalk = vi.fn(() => false), accountMissingOf = vi.fn(() => false);
   const isDeleted = vi.fn(() => false), isDraft = vi.fn(() => false);
-  const { sessions } = open({ phase: () => 'waiting-env', accountOf, hasTalk, accountMissingOf, isDeleted, isDraft, actionableStop: () => true });
+  const { sessions } = open({ pins: runningPins(cwd, 'hot'), phase: () => 'waiting-env', accountOf, hasTalk, accountMissingOf, isDeleted, isDraft, actionableStop: () => true });
   write('hot', 0, [question('hot')]);
   expect(sessions.cachedSummary('hot', cwd)).toBeNull();
   // Windows 的读操作也可能报告 change；本例固定监听版本，单独验证发布路径。
@@ -425,7 +425,8 @@ it('热发布不读文件，按发出时的标题、账号、缺失和互动取�
   const counts = reads.map(r => r.mock.calls.length);
   expect(counts.every(n => !n)).toBe(true);
   expect(frames).toMatchObject([{ dirs: [], items: [{ id: 'hot', title: '手动标题', phase: 'waiting-env', talk: true, account: 'b', accountMissing: true, actionableStop: true }] }]);
-  expect(sessions.placeholder('hot', cwd)).toMatchObject({ actionableStop: true });
+  vi.spyOn(sessions, 'locate').mockResolvedValueOnce(null);
+  expect(await sessions.pins()).toMatchObject([{ id: 'hot', title: '', actionableStop: true, account: 'b', accountMissing: true }]);
   expect(sessions.cachedSummary('hot', 'other')).toBeNull();
   for (const hidden of [isDeleted, isDraft]) {
     hidden.mockReturnValue(true);
