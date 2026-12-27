@@ -22,7 +22,6 @@ const exclusive = (name: string) => reject(`会话正在${name}`);
 const onlyExclusive = (decision: Decision) => (opts: Options) => opts.exclusiveOperation ? decision : allow;
 
 // 只判外部请求。停止包含等待期取消；发送等待指入信箱暂扣，不阻塞受理。
-// 删除按 preparePurge；交接按 handoffTransition / waitForHandoff；配置按入口收口步骤 1。
 const rules = {
   // 插话能力由信箱和 Compaction.tidy 判断，不能在受理前等整轮结束。
   // retry.compact 另受 executeQuotaCompact 的空闲限制；run 另受 checkAccountSwitch 限制。
@@ -31,7 +30,7 @@ const rules = {
   // 引擎轮内自压缩只有进度，不占宿主压缩流程；换号和重试按所在整轮判断。
   'native-compact': { send: allow, stop: allow, retry: allow, compact: manual(compacting), handoff: wait,
     'switch-account': allow, configure: onlyExclusive(compacting), delete: pending },
-  // sendInternal 比 Compaction.start 的合并严格；换号沿用 switchConflict。
+  // 宿主压缩期间拒绝外部重复请求，不追加重点。
   compact: { send: wait, stop: allow, retry: busy, compact: manual(compacting), handoff: wait,
     'switch-account': reject('请先处理当前压缩请求，再切换账号'), configure: onlyExclusive(compacting), delete: pending },
   'quota-compact': { send: wait, stop: allow, retry: busy, compact: manual(reject('正在额度压缩，暂时无法手动压缩')),
@@ -42,10 +41,10 @@ const rules = {
   'switch-account': { send: wait, stop: allow, retry: reject('会话正在切换账号'), compact: manual(reject('会话正在换号，暂时无法压缩')),
     handoff: wait, 'switch-account': (opts: Options) => opts.sameTarget ? join : reject('该会话正在切换账号'),
     configure: onlyExclusive(reject('会话正在切换账号')), delete: pending },
-  // 独立排空按 sessionHold 取严，不让 performAccountSwitch 复用别人的 drainSession。
+  // 换号不能复用其他流程发起的排空。
   drain: { send: wait, stop: allow, retry: reject('服务正在关闭'), compact: manual(reject('会话正在排空，暂时无法压缩')),
     handoff: wait, 'switch-account': restart, configure: onlyExclusive(restart), delete: pending },
-  // sendInternal / executeRetry 没单独挡更换进程，按 awaitRunnerExit 和 sessionHold 等退出。
+  // 更换进程时发送先受理，压缩和重试等退出后复核。
   replace: { send: wait, stop: allow, retry: wait, compact: manual(wait), handoff: wait,
     'switch-account': reject('会话正在更换进程，暂时无法切换账号'), configure: onlyExclusive(wait), delete: pending },
   purge: { send: purging, stop: allow, retry: purging, compact: purging, handoff: purging,
@@ -54,7 +53,7 @@ const rules = {
   // 独占期间不允许启动第二个独占操作。
   exclusive: { send: wait, stop: allow, retry: exclusive, compact: exclusive, handoff: exclusive,
     'switch-account': exclusive, configure: (name: string, opts: Options) => opts.exclusiveOperation ? exclusive(name) : allow, delete: pending },
-  // 仅人工未决，不含正常等回执。dualHandoffConflict 比 switchConflict 的运行中豁免严格；
+  // 仅人工未决，不含正常等回执。
   // 压缩与独占操作按信箱绑定保护取严。
   unknown: { send: wait, stop: allow, retry: reject('上一条消息可能没有送达，请选择重新发送或放弃'), compact: unresolved,
     handoff: reject('上次投递尚未确认，暂时无法交接'), 'switch-account': reject('上次投递尚未确认，暂时无法切换账号'),

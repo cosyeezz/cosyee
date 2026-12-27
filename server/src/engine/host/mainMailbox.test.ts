@@ -778,10 +778,16 @@ it.each(['handoff', 'switch'] as const)('断电后 %s 意图收尾同时解除�
   const n = f.boot(copy, { manualMailbox: true });
   await n.manager.coordinator.recovery.openMailbox();
   expect(n.dual.local.mailbox.holdReasons(SID)).toEqual([reason, 'restart']);
+  const c = n.manager.coordinator;
+  expect(c.occupants(SID)).toEqual([reason === 'switch' ? 'switch-account' : 'handoff']);
+  expect(c.state(SID)).toBe(reason === 'switch' ? 'switching' : 'handing-off');
+  expect(c.admit(SID, 'delete').action).toBe('reject');
+  expect(c.admit(SID, 'compact').action).toBe('reject');
   expect(n.manager.coordinator.recovery['startupPermits'].has(SID)).toBe(false);
   expect(f.received()).toEqual([]);
   await n.mainMailbox.start();
   await untilTurn(n, 'idle', second, '流程恢复后未解除排空扣');
+  expect(c.occupants(SID)).toEqual([]);
   expect(f.received()).toEqual(['流程后投递']);
 });
 
@@ -1419,6 +1425,51 @@ it.each(['新建记录', '改期', '同值重写', '后来一轮引擎写停', '
     expect(h.stops.isCurrent(SID, held)).toBe(true);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', sessionId: SID }));
   }
+});
+
+it.each(['next', 'later'] as const)('轮内原生压缩时 WS %s 消息不加宿主扣，插话可在原轮结束前送达', async mode => {
+  const { h, f, box, start, accept } = setup();
+  await accept('HOLD');
+  await start();
+  await untilTurn(h, 'running', key, '首轮未启动');
+  await until(() => f.received().includes('HOLD'));
+  h.manager['compression'].apply(SID, { phase: 'compact', origin: 'native', startedAt: 1 });
+  expect(h.manager.coordinator.state(SID)).toBe('running');
+  expect(h.manager.coordinator.admit(SID, 'send').action).toBe('allow');
+  const text = `轮内消息-${mode}`;
+  const send = vi.fn();
+  h.manager.handle({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text, config: CONFIG, id: second, mode, isNew: false });
+  await until(() => box.messageState(SID, second) !== 'absent');
+  expect(box.holdReasons(SID)).toEqual([]);
+  expect(box.messageState(SID, second)).not.toBe('held');
+  if (mode === 'next') await until(() => f.received().includes(text), '插话被宿主暂扣');
+  else expect(f.received()).toEqual(['HOLD']);
+  f.release();
+  await until(() => f.received().includes(text));
+  expect(f.received()).toEqual(['HOLD', text]);
+});
+
+it('同账号提交即放行 validating 期间受理的消息，无需再发一条，按序各送一次', async () => {
+  const { h, f, start, box, accept } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }] });
+  await start();
+  h.manager['cwdOf'].delete(SID);
+  h.sessionStore.setConfig(SID, CONFIG);
+  let release!: (cwd: string) => void;
+  const lookup = new Promise<string>(resolve => { release = resolve; });
+  const find = vi.spyOn(h.manager.coordinator.retry['p'].sessions, 'findCwd').mockReturnValueOnce(lookup);
+  const switching = h.manager.switchSessionAccount(SID, 'a');
+  await until(() => find.mock.calls.length);
+  await accept('第一条');
+  await accept('第二条', second);
+  expect(box.messageState(SID, key)).toBe('held');
+  expect(f.received()).toEqual([]);
+  release(h.cwd);
+  // 目录查询的续体已提交绑定，异步收尾尚未执行。
+  await Promise.resolve();
+  expect(box.holdReasons(SID)).not.toContain('switch');
+  expect(await switching).toEqual({ ok: true });
+  await untilTurn(h, 'idle', second, '同账号提交未唤醒原件');
+  expect(f.received()).toEqual(['第一条', '第二条']);
 });
 
 it('会话正在切换账号时手动重试报错，不启动引擎也不改停止记录', async () => {

@@ -305,7 +305,8 @@ export class SwitchAccount {
           applyConfig();
           this.p.changed(id, cwd);
           entry.committed = true;
-          this.p.coordinator.syncFlowHolds(id, false);
+          // 同账号不排空，提交时就是最后一次解扣。
+          this.p.coordinator.syncFlowHolds(id, !quota);
           maybeRun();
           return { ok: true };
         }

@@ -91,11 +91,13 @@ export class Drains {
     if (f.purge) held.push('purge');
     if (f.exclusive) held.push({ exclusive: f.exclusive });
     if (f.quota) held.push('quota-compact');
-    if (f.handoff || f.coldHandoff?.()) held.push('handoff');
-    if (f.switching && !f.internalSwitch) held.push('switch-account');
-    if (f.replacing && !f.switching) held.push('replace');
+    const recovering = this.pendingFlows.get(id);
+    if (f.handoff || recovering?.has('handoff') || f.coldHandoff?.()) held.push('handoff');
+    const switching = f.switching || recovering?.has('switch');
+    if (switching && !f.internalSwitch) held.push('switch-account');
+    if (f.replacing && !switching) held.push('replace');
     const local = this.gates.get(id)?.local;
-    if (this.draining || this.holdingForRestart || (local && !(local === 'account' && f.switching))) held.push('drain');
+    if (this.draining || this.holdingForRestart || (local && !(local === 'account' && switching))) held.push('drain');
     if (!f.quota && (f.compact || f.nativeCompact)) held.push(f.compact ? 'compact' : 'native-compact');
     const status = this.ports.runners.get(id)?.status;
     if (status === 'running' || status === 'starting') held.push('turn');
