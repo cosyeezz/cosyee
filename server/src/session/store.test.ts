@@ -965,7 +965,8 @@ describe('SessionStore', () => {
     expect(dual1.local.store.intents('fork', childId)).toHaveLength(1);
     expect(state1.state.unread[childId]).toBe(true);
     // Handoff intent still recovered (moved to lost + marked unread)
-    expect(dual1.local.store.intents('handoff', handoffId)[0]?.step).toBe('lost');
+    expect(dual1.local.store.intents('handoff', handoffId)).toEqual([]);
+    expect(dual1.local.handoffs.interrupted()).toContain(handoffId);
     await manager1.shutdown();
     await dual1.dispose();
 
@@ -1022,7 +1023,8 @@ describe('SessionStore', () => {
     expect(read).toHaveBeenCalledWith(broken);
     expect(db.intents(kind, broken)).toHaveLength(1);
     expect(state.state.unread[broken]).toBe(true);
-    expect(db.intents('handoff', handoffId)[0]?.step).toBe('lost');
+    expect(db.intents('handoff', handoffId)).toEqual([]);
+    expect(dual.local.handoffs.interrupted()).toContain(handoffId);
     read.mockRestore();
     await manager.shutdown();
     await dual.dispose();
