@@ -141,16 +141,20 @@ export class Startup extends Recovery {
           this.drains.pendingFlows.set(session, flows.add(kind));
         }
       }
-      for (const id of this.drains.pendingFlows.keys()) this.drains.syncFlowHolds(id, false);
-      for (const id of mailbox.pendingSessions()) {
-        routes.set(id, 'recovery');
-        if (mailbox.isIsolated(id)) continue;
-        try { planSession(id); }
+      const isolating = (id: string, run: () => void) => {
+        if (mailbox.isIsolated(id)) return;
+        try { run(); }
         catch (error) {
           // JSON 损坏仅隔离本会话；数据库、环境等其他故障仍由启动方重试。
           if (!(error instanceof SyntaxError)) throw error;
+          this.drains.pendingFlows.delete(id);
           mailbox.isolate(id);
         }
+      };
+      for (const id of [...this.drains.pendingFlows.keys()]) isolating(id, () => this.drains.syncFlowHolds(id, false));
+      for (const id of mailbox.pendingSessions()) {
+        routes.set(id, 'recovery');
+        isolating(id, () => planSession(id));
       }
       return routes;
     }) : undefined;

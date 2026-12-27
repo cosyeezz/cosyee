@@ -139,7 +139,9 @@ it('主会话换目录后保留的原件只报一次，撤回前不投递后项'
 
 const second = '33333333-3333-4333-8333-333333333333';
 
-it.each(['inputs', 'sessions', 'operations'])('启动隔离 %s 损坏的会话，保留原记录，其他会话照常投递', async table => {
+it.each([
+  ['inputs'], ['sessions'], ['operations'], ['inputs', 'handoff'], ['inputs', 'switch'],
+] as const)('启动隔离 %s 损坏的会话（未完成流程 %s），保留原记录，其他会话照常投递', async (table, flow?: 'handoff' | 'switch') => {
   const { f, h, box, accept, start } = setup();
   await accept();
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
@@ -153,6 +155,7 @@ it.each(['inputs', 'sessions', 'operations'])('启动隔离 %s 损坏的会话�
   }
   if (table === 'sessions') db.prepare('INSERT INTO sessions(id,data,version) VALUES(?,?,1)').run(SID, '{broken');
   if (table === 'operations') db.prepare('INSERT INTO operations(s,kind,id,step,data) VALUES(?,?,?,?,?)').run(SID, 'handoff', key, 'writing', '{broken');
+  if (flow) h.store.intent(SID, flow, 'preparing', { from: 'a', target: 'b', cwd: h.cwd });
   await start();
   await until(() => f.received().includes('正常'));
   expect(f.received()).toEqual(['正常']);

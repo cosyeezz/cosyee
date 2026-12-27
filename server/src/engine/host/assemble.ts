@@ -105,10 +105,6 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapte
 
 type Owner = { context: LocalDualContext; session: Session; unregister(): void; reported?: string };
 
-export function createCodeBuddyHost(o: Omit<CodeBuddyHostOptions, 'locate'>) {
-  return projectCodeBuddy({ ...o, locate: locateCodeBuddy });
-}
-
 // 仅在宿主已经开始准备环境时暂扣。停止、故障和缺安装仍走原启动/报错路径。
 export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mailboxVm']>): MailboxEnvPort {
   let waiting = false;
@@ -234,6 +230,10 @@ export function createLocalMailbox(store: RuntimeRegistry['store'], registry: ()
       },
     },
   });
+}
+
+export function createCodeBuddyHost(o: Omit<CodeBuddyHostOptions, 'locate'>) {
+  return projectCodeBuddy({ ...o, locate: locateCodeBuddy });
 }
 
 export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOwners): LocalDualRuntime {
