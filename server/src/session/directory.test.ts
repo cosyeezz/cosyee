@@ -226,7 +226,8 @@ it('双根按活动时间交错排序，标题区分覆盖、空记录和未导�
   const placeholder = { ...base, pinned: 'auto', title: '', lastActiveAt: epoch, engine: 'claude' };
   const draft = { ...placeholder, phase: 'waiting-user', id: 'draft', draft: true, dot: 'attention' };
   expect(await get('pins')).toStrictEqual([agy, claude, { ...placeholder, phase: 'running', id: 'new', dot: 'running', running: true }, draft]);
-  expect(await get('sessions/new/history')).toStrictEqual({ entries: [] });
+  expect(await get('sessions/new/history?turns=20')).toStrictEqual({ entries: [] });
+  await get('sessions/gone/history?turns=20', 404);
   setTestRunning(dots, 'new', false);
   pins.onStatus('new', cwd, false);
   expect(await get('pins')).toStrictEqual([agy, claude, draft]);
