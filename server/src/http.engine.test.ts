@@ -4,14 +4,14 @@ import { expect, it } from 'vitest';
 import { DELEGATE_ACCOUNT_GROUPS, backendForGroup, handoffPrefKey } from '@cosyee/shared';
 import { createHandler, type HttpDeps } from './http.js';
 
-function fixture(sessionEngine?: string) {
+function fixture(sessionEngine?: string, engineConfigs = {}) {
   const calls: unknown[] = [];
   const handler = createHandler({
     port: () => 12345, agentToken: 'mock',
     accounts: {},
     store: {
       setLastDraftAccount: (account: string) => calls.push(`remember:${account}`),
-      state: { defaults: { model: 'sonnet' }, accounts: { list: [{ id: 'shared01' }] }, kirocliAccounts: { list: [] } },
+      state: { engineConfigs, defaults: { model: 'sonnet' }, accounts: { list: [{ id: 'shared01' }] }, kirocliAccounts: { list: [] } },
       rememberModelChoice: () => calls.push('account'),
       rememberEngineChoice: (engine: string) => calls.push(engine),
       setHandoffPref: (key: string) => calls.push(key),
@@ -64,6 +64,19 @@ it.each([
   expect(handoffPrefKey(engine, 'default')).toBe(key);
   for (const url of [`/api/engines?engine=${engine}`, `/api/delegate/models?backend=${engine}`]) {
     expect((await request(`${url}&refresh=1`)).status).toBe(refresh);
+  }
+});
+
+it('新草稿配置优先级：请求覆盖账号专属或引擎通用值，专属优先于通用', async () => {
+  const { request } = fixture('codex', {
+    'codex:': { model: 'generic', effort: 'low' },
+    'codex:work': { model: 'specific', effort: 'high' },
+  });
+  for (const [account, model, effort] of [['work', 'specific', 'high'], ['other', 'generic', 'low']]) {
+    const body = { cwd: '/mock', engine: 'codex', account };
+    expect(await request('/api/sessions', body)).toMatchObject({ status: 200, result: { config: { model, effort } } });
+    expect(await request('/api/sessions', { ...body, config: { model: 'explicit' } }))
+      .toMatchObject({ status: 200, result: { config: { model: 'explicit', effort } } });
   }
 });
 
