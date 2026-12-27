@@ -329,10 +329,6 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     onProcReady: agyProcReady && ((id, pid) => {
       if (!disposed && registry.placement.resolve(refOf('agy', id)).mode === 'host') agyProcReady(id, pid);
     }),
-    async takeReminders(accountId, sessionId) {
-      const c = owners.get(sessionId)?.context;
-      return c?.engine === 'agy' && c.accountId === accountId ? c.init.decisions?.takeReminders(accountId, sessionId) ?? [] : [];
-    },
     legacy: id => legacyDelegate('agy', id),
   });
   if (agy) {

@@ -157,7 +157,7 @@ export async function prepare(home: string) {
   const hooks = entry('cosyee-main');
   delete data.cosyeeMain;
   data['cosyee-delegate-tools'] = { enabled: true, PreToolUse: [{ matcher: '*', hooks: entry('cosyee-tool-guard') }] };
-  data.cosyeeMain = { enabled: true, PreInvocation: hooks, PreToolUse: [{ matcher: '.*', hooks }],
+  data.cosyeeMain = { enabled: true, PreToolUse: [{ matcher: '.*', hooks }],
     PostToolUse: [{ matcher: '.*', hooks }] };
   await install(path.join(dir, 'cosyee-tool-guard.mjs'), hookScript(true));
   await install(path.join(dir, 'cosyee-main.mjs'), hookScript(false));

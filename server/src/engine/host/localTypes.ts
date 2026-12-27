@@ -60,7 +60,7 @@ export interface LocalDualOptions {
   database?: string;
   gate?: AccountGate;
   piAdapter?: EngineAdapter;
-  agy?: Omit<AgyHostOptions, 'locate' | 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
+  agy?: Omit<AgyHostOptions, 'locate' | 'machine' | 'placement' | 'legacy'>;
   codebuddy?: Omit<CodeBuddyHostOptions, 'locate' | 'machine' | 'legacy'>;
   dsh?: Omit<DshHostOptions, 'locate' | 'machine' | 'legacy'>;
   kirocli?: Omit<KiroHostOptions, 'legacy'>;

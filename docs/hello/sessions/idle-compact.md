@@ -39,7 +39,7 @@ paths:
   - 每次发原生压缩命令前，同一次 `compactions.data` 阶段写入保存 `snapshot`（引擎、账号编号、模型、强度、原生编号、队列/后台/委派/未读编号、纪要路径）。旧记录可以没有快照；重启和注入不从中恢复已读结果或结束任务。
   - 额度压缩（见 [额度压缩](../accounts/quota.md)）经 `startQuotaCompact` 跳过清单轮，由 `quotaCompacts` 单独收尾，不走普通压缩的自动续接和队列投递。
   - `cleanCompactFocus` 在 `decisions.ts` 折叠空白。压缩后仅用 `renderNotes` 给非空纪要原文加上【纪要】标题，不追加旧归档路径；旧归档只读，见 [plan/intent-and-decisions](../plan/intent-and-decisions.md)。
-- Pi 和 Codex 不再每轮向宿主要旧纪要提醒，统一由消息载体带回。Agy 的 `takeReminders` 仍由 `assemble.ts` 接线，但没有生产写入方。
+- Pi、Codex、Agy 统一由压缩流程的消息载体带回纪要，不再每轮请求宿主提醒。Agy 不再注册用于拉取提醒的 PreInvocation。
 - **压缩后带回**：`compactContext(after)` 从 `notes.md` 取原文。Claude 自主压缩走 `SessionStart(compact)` 钩子；宿主流程进行中或待注入时该钩子的压缩上下文返回空，由暂扣消息、自动续接或下一条普通消息携带。重复投递只释放本次新占的载体标记。配置变更重建不补发。
 - **前端状态行与历史回放（`reducer/core.ts` / `live.ts` / `history.ts` / `format.ts` / `ConversationView.tsx`）**：`origin: 'compact-check'`（历史按 `COMPACT_CHECK_PREFIX` 识别）记 `note = 'compact-check'`，渲染成分隔线而不进用户消息气泡；进行中状态行显示「压缩 1/2：整理纪要」，随后的 `/compact` 显示「压缩 2/2：生成摘要」，未经清单的直接压缩仍显示「正在压缩上下文…」。历史里的旧 `idle-check` 轮仍按 `IDLE_CHECK_PREFIX` 渲染为分隔线。清单轮收到主线程边界后标记 `compacted`，即使压缩进度还在，也恢复展示步骤和普通状态行；历史带服务端元数据时也要标记。
 

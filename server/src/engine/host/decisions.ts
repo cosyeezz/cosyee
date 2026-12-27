@@ -22,7 +22,6 @@ export interface DecisionHost {
   takeCompactRequest(sessionId: string): string | null;
   compactContext(q: { sessionId: string; phase: 'before' | 'after' }): string | null;
   resetCycle(sessionId: string): void;
-  takeReminders(accountId: string, sessionId: string): string[];
   snapshot(sessionId: string): { items: Decision[]; archived: number };
 }
 
@@ -36,7 +35,6 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
   const { store, now = Date.now, onChange } = options;
   const compactRequests = new Map<string, string>();
   const checklistIssued = new Set<string>();
-  const pendingReminders = new Set<string>();
 
   const afterText = (sessionId: string) => renderNotes(store.notes.raw(sessionId));
 
@@ -88,11 +86,6 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
     },
     resetCycle(sessionId: string) {
       checklistIssued.delete(sessionId);
-    },
-    takeReminders(_accountId: string, sessionId: string) {
-      if (!pendingReminders.delete(sessionId)) return [];
-      const rendered = afterText(sessionId);
-      return rendered ? [rendered] : [];
     },
     snapshot(sessionId: string) {
       return { items: store.list(sessionId), archived: store.archivedCount(sessionId) };

@@ -197,7 +197,7 @@ it('桌面打包版 execPath 为 Cosyee.exe 时，prepare 写出 PATH 中的 nod
     await prepare(home);
     const hooks = JSON.parse(readFileSync(path.join(root, 'config', 'hooks.json'), 'utf8'));
     const guardCmd = hooks['cosyee-delegate-tools'].PreToolUse[0].hooks[0].command as string;
-    const mainCmd = hooks.cosyeeMain.PreInvocation[0].command as string;
+    const mainCmd = hooks.cosyeeMain.PreToolUse[0].hooks[0].command as string;
     expect(guardCmd).toBe(`"${fakeNode}" ./cosyee-tool-guard.mjs`);
     expect(mainCmd).toBe(`"${fakeNode}" ./cosyee-main.mjs`);
   } finally {

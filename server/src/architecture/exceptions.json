@@ -55,8 +55,8 @@
     },
     {
       "file": "server/src/engine/host/assemble.ts",
-      "count": 8,
-      "reason": "核验 Pi 注入和进程归属、Claude/Codex/Agy 旧记录认领与 Agy 提醒归属、CodeBuddy/Kiro 桥接凭据来源，不能按同类能力放宽身份"
+      "count": 7,
+      "reason": "核验 Pi 注入和进程归属、Claude/Codex/Agy 旧记录认领、CodeBuddy/Kiro 桥接凭据来源，不能按同类能力放宽身份"
     },
     {
       "file": "server/src/engine/host/delegateBackend.ts",
