@@ -17,6 +17,7 @@ import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, typ
 import { agyQuotaToUnified, buddyQuota, codexQuotaToUnified, dshQuotaToUnified, piQuotaToUnified, subscriptionQuota } from './quota.js';
 
 interface Options {
+  walletVisible?: (row: AccountRecord, dir: string) => boolean;
   now?: () => number;
   families?: () => Partial<AccountFamilyStates>;
   running?: (key: AccountKey) => number;
@@ -177,6 +178,7 @@ function cleanObservation(family: AccountFamily, o: AccountObservation): Account
     expiresAt: natural(o.login?.expiresAt) ?? null,
   };
   clean.origin = origin(o.origin);
+  if (o.walletCredential) clean.walletCredential = o.walletCredential;
   if (family !== 'pi') {
     type Value = NonNullable<AccountRow['quota']['value']>;
     clean.quota = quotaState<Value>(o.quota, clean.quota.value) as AccountRow['quota'];
@@ -549,7 +551,7 @@ export class AccountSnapshotIndex {
   private project(a: AccountRecord, now: number): AccountRow {
     const { family, id, label, disabled, shown, api } = a;
     const key = keyOf(a);
-    const o = observationView(family, a.observation, now);
+    const o = this.visibleObservation(a, now);
     const running = natural(this.options.running?.({ family, id }));
     const common = {
       id, label, place: a.place ?? null, disabled, showInQuota: shown, login: o.login, plan: o.plan ?? null,
@@ -688,8 +690,16 @@ export class AccountSnapshotIndex {
     delta.upserts.push(row);
   }
 
+  private visibleObservation(record: AccountRecord, now: number) {
+    const o = observationView(record.family, record.observation, now);
+    if (!o.quota.value || !('wallets' in o.quota.value)) return o;
+    const dir = this.#privateDirs.get(record);
+    const visible = this.options.walletVisible ? dir && this.options.walletVisible(record, dir) : o.authMode === 'apiKey';
+    return visible ? o : { ...o, quota: unavailableQuota };
+  }
+
   private current(row: AccountRow, now: number): AccountRow {
-    const o = observationView(row.family, this.records.get(keyOf(row))!.observation, now);
+    const o = this.visibleObservation(this.records.get(keyOf(row))!, now);
     const running = natural(this.options.running?.(keyOnly(row)));
     const quota = displayQuota(row.family, o);
     const expired = row.unifiedQuota.windows.some(w => !w.unavailableReason && w.resetsAt !== null && w.resetsAt <= now);
@@ -700,6 +710,9 @@ export class AccountSnapshotIndex {
         ? { ...w, unavailableReason: 'expired' as const } : w);
       updated.unifiedQuota = { ...row.unifiedQuota, windows,
         unavailableReason: windows.every(w => w.unavailableReason) ? 'expired' : null };
+    }
+    if (row.quota.value && 'wallets' in row.quota.value || quota.value && 'wallets' in quota.value) {
+      updated.unifiedQuota = dshQuotaToUnified({ quota: quota.value && 'wallets' in quota.value ? quota.value : null, baseUrl: o.origin });
     }
     updated.quota = quota;
     if (updated.family === 'codebuddy') updated.credits = o.credits!;

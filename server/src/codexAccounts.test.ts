@@ -562,6 +562,105 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     } finally { acc.dispose(); }
   });
 
+  function bindService(acc: CodexAccounts) {
+    const db = store.accountDb;
+    const scheduler = new Scheduler();
+    const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
+    const service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
+      families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: acc, pi: source, codebuddy: source, dsh: source },
+      usage: async () => null, record: vi.fn(), balance: async () => null, cleanupKiro: async () => 'retry' });
+    return { service, scheduler };
+  }
+
+  it.each(['仅推送', '旧完整后推送', '仅登录检查'])('回拨越过%s：单调限流且完整结果可入库', async mode => {
+    const limits = (usedPercent: number) => ({ rateLimits: { limitId: 'codex', primary: { usedPercent } } });
+    const readRateLimits = vi.fn(async () => limits(43));
+    const readAccount = vi.fn(async () => ({ account: { type: 'chatgpt' as const, email: 'def@example.com', planType: 'plus' }, requiresOpenaiAuth: true }));
+    const { acc, baseHome, advance, store } = setup({ readRateLimits, readAccount }, true);
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    const { service, scheduler } = bindService(acc);
+    const key = { family: 'codex', id: 'default' } as const;
+    const list = async () => { acc.list(); await acc.waitForProbes(); await new Promise<void>(r => setImmediate(r)); };
+    if (mode === '旧完整后推送') await list();
+    readRateLimits.mockClear();
+    readAccount.mockClear();
+    const at = advance(600_000);
+    if (mode === '仅登录检查') await acc.observeLocalLogin(key.id, 1, new AbortController().signal);
+    else acc.noteRateLimits(key.id, limits(11));
+    advance(-300_000);
+    const tick = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      await list(); await list();
+      tick.mockReturnValue(59_999);
+      await list();
+      expect(readRateLimits).not.toHaveBeenCalled();
+      expect(readAccount).not.toHaveBeenCalled();
+      tick.mockReturnValue(60_000);
+      await list(); await list();
+      expect(readRateLimits).toHaveBeenCalledOnce();
+      const quota = store.accountDb.get(key)?.observation?.quota;
+      expect(quota?.fullAt).toBeGreaterThan(at);
+      expect(quota?.value).toMatchObject({ groups: [{ primary: { usedPercent: 43 } }] });
+      tick.mockReturnValue(120_000);
+      await list();
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+    } finally { tick.mockRestore(); acc.dispose(); service.stop(); await scheduler.shutdown(); }
+  });
+
+  it('取消最后一人后立即重试不复用中止中的底层查询', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const readRateLimits = vi.fn(async () => { await gate; return { rateLimits: { primary: { usedPercent: 42 } } }; });
+    const { acc, baseHome } = setup({ readRateLimits }, true);
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    const { service, scheduler } = bindService(acc);
+    const caller = new AbortController();
+    try {
+      const first = acc['refreshQuotaNow']('default', true, caller.signal);
+      expect(readRateLimits).toHaveBeenCalledOnce();
+      caller.abort();
+      const next = acc['refreshQuotaNow']('default', true);
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+      await new Promise<void>(r => setImmediate(r));
+      release();
+      expect(await next).toMatchObject({ groups: [{ primary: { usedPercent: 42 } }] });
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+    } finally { release(); acc.dispose(); service.stop(); await scheduler.shutdown(); }
+  });
+
+  it('恢复计划写库失败不阻断服务和其他账号，失败账号自动重试', async () => {
+    const timers: (() => void)[] = [];
+    const readRateLimits = vi.fn(async () => ({ rateLimits: { primary: { usedPercent: 42 } } }));
+    const { acc, baseHome, store, root } = setup({ readRateLimits, setTimer: fn => timers.push(fn), clearTimer: () => {},
+      runTest: async () => ({ ok: true, model: 'mock', ms: 1 }) }, true);
+    const dir = path.join(root, 'extra001');
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    writeChatgptAuth(dir, 'extra@example.com', 'ws-extra');
+    const db = store.accountDb;
+    db.write([{ op: 'add', family: 'codex', account: { id: 'extra001', dir, label: '', createdAt: 1 } }]);
+    for (const home of [baseHome, dir]) fs.writeFileSync(path.join(home, 'cosyee-reset-probe.json'), JSON.stringify({ enabled: true }));
+    acc.init();
+    const write = db.write.bind(db);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const spy = vi.spyOn(db, 'write').mockImplementation((changes, ...rest) => {
+      if (changes.some(c => c.op === 'observe' && c.key.id === 'default' && c.value.resetProbe)) throw Error('private-detail');
+      return write(changes, ...rest);
+    });
+    try {
+      const { service, scheduler } = bindService(acc);
+      try {
+        expect(warn).toHaveBeenCalled();
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('private-detail');
+        expect(db.get({ family: 'codex', id: 'extra001' })?.observation?.resetProbe?.enabled).toBe(true);
+        spy.mockRestore();
+        timers[0]();
+        expect(db.get({ family: 'codex', id: 'default' })?.observation?.resetProbe?.enabled).toBe(true);
+        await acc.waitForProbes();
+      } finally { service.stop(); await scheduler.shutdown(); }
+    } finally { spy.mockRestore(); warn.mockRestore(); acc.dispose(); }
+  });
+
   it('重启恢复等服务绑定后只执行一次完整回读', async () => {
     const readRateLimits = vi.fn(async () => ({ rateLimits: { limitId: 'codex', primary: { usedPercent: 23 } } }));
     const { acc, store, baseHome } = setup({ readRateLimits, setTimer: vi.fn() }, true);
@@ -572,13 +671,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(enabled).not.toHaveBeenCalled();
     expect(readRateLimits).not.toHaveBeenCalled();
-    const db = store.accountDb;
-    const scheduler = new Scheduler();
-    const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
-    const service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
-      families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
-      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: acc, pi: source, codebuddy: source, dsh: source },
-      usage: async () => null, record: vi.fn(), balance: async () => null, cleanupKiro: async () => 'retry' });
+    const { service, scheduler } = bindService(acc);
     try {
       await vi.waitFor(() => expect(acc.list({ probe: false }).list[0]?.quota)
         .toMatchObject({ groups: [{ primary: { usedPercent: 23 } }] }));

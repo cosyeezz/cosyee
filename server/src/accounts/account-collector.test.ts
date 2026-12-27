@@ -377,6 +377,30 @@ describe('AccountCollector', () => {
     expect(refresh).toHaveBeenCalledTimes(kind === '账号刷新' ? 2 : 1);
   });
 
+  it.each([true, false])('周期暂停只退出自己的等待，即时先到 %s，不重触发或记失败', async immediateFirst => {
+    collector.start([a]);
+    scheduler.start();
+    const gate = deferred();
+    const run = vi.fn((_signal: AbortSignal) => gate.promise);
+    refresh.mockReturnValueOnce(gate.promise);
+    const join = () => collector.immediate(a, 1, false, run);
+    let joined = immediateFirst ? join() : undefined;
+    await vi.advanceTimersByTimeAsync(1000);
+    joined ??= join();
+    const signal = immediateFirst ? run.mock.calls[0][0] : refresh.mock.calls[0][2];
+    const id = scheduler.snapshot()[0].id;
+    scheduler.pause(id);
+    expect(signal.aborted).toBe(false);
+    gate.resolve(true);
+    expect(await joined).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    scheduler.resume(id);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(scheduler.snapshot()[0].nextAt).toBe(Date.now() - 1 + 5 * minute);
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(refresh.mock.calls.length + run.mock.calls.length).toBe(1);
+  });
+
   it('暂停只停周期采集，即时查询照常执行且不会被暂停打断', async () => {
     collector.start([a]);
     scheduler.start();

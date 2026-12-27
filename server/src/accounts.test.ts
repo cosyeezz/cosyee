@@ -361,7 +361,7 @@ function subscriptionService(a: ReturnType<typeof makeAccounts>, usage: Construc
     sources: { claude: a.accounts, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
     usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
   service.start();
-  return { service, record, close: async () => { service.stop(); await scheduler.shutdown(); } };
+  return { service, scheduler, record, close: async () => { service.stop(); await scheduler.shutdown(); } };
 }
 
 function sessionWindow(at: number): UsageInfo {
@@ -381,6 +381,56 @@ describe('Accounts', () => {
     a.accounts.bindQuotaRunner(runner);
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(runner).not.toHaveBeenCalled();
+  });
+
+  it('服务周期采集被暂停后，共享的即时查询仍完成写库', async () => {
+    const a = makeAccounts();
+    const { id } = await addAccount(a, 'shared', 'Shared');
+    const key = { family: 'claude', id } as const;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const usage = vi.fn(async () => { await gate; return sessionWindow(Date.now()); });
+    const { scheduler, service, close } = subscriptionService(a, usage);
+    scheduler.start();
+    try {
+      const jobs = scheduler.snapshot();
+      const running = jobs.map(job => scheduler.runNow(job.id));
+      await vi.waitFor(() => expect(usage).toHaveBeenCalledOnce());
+      const joined = service.collectQuota(key, a.store.accountDb.get(key)!.generation, false);
+      for (const job of jobs) scheduler.pause(job.id);
+      release();
+      expect(await joined).toBe(true);
+      await Promise.all(running);
+      expect(usage).toHaveBeenCalledOnce();
+      expect(a.store.accountDb.get(key)?.observation?.quota.status).toBe('ok');
+    } finally { release(); await close(); }
+  });
+
+  it('Claude 恢复写库失败只重试当前账号，不阻断其他计划', async () => {
+    const timers: (() => void)[] = [];
+    const a = makeAccounts({ unbound: true, extraDeps: { setTimer: fn => timers.push(fn), clearTimer: () => {} } });
+    const first = await addAccount(a, 'probe1', 'First');
+    const second = await addAccount(a, 'probe2', 'Second');
+    for (const account of [first, second]) a.accounts.setResetProbe(account.id, true);
+    const usage = vi.fn(async () => sessionWindow(Date.now()));
+    const db = a.store.accountDb;
+    const write = db.write.bind(db);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const spy = vi.spyOn(db, 'write').mockImplementation((changes, ...rest) => {
+      if (changes.some(c => c.op === 'observe' && c.key.id === first.id && c.value.resetProbe)) throw Error('private-detail');
+      return write(changes, ...rest);
+    });
+    try {
+      const { close } = subscriptionService(a, usage);
+      try {
+        expect(warn).toHaveBeenCalled();
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('private-detail');
+        await vi.waitFor(() => expect(usage).toHaveBeenCalledOnce());
+        spy.mockRestore();
+        timers[0]();
+        await vi.waitFor(() => expect(usage).toHaveBeenCalledTimes(2));
+      } finally { await close(); }
+    } finally { spy.mockRestore(); warn.mockRestore(); a.accounts.dispose(); }
   });
 
   it('绑定前开启只登记，绑定后恢复一次', async () => {

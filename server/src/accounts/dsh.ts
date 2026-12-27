@@ -435,20 +435,28 @@ export class DshAccounts {
     return run;
   }
 
-  private listState(a: StoredAccount) {
-    const creds = this.creds(a);
-    const meta = readDshAccountMeta(a.dir);
-    const row = this.db.get({ family: 'dsh', id: a.id });
-    const cached = this.cache.get(a.id);
-    const current = row?.dir === a.dir && row.removedAt === null && row.identityHash === a.identityHash;
-    const digest = current && row.observation?.walletCredential;
-    const key = cached || digest ? this.credKey(a.dir, creds, meta) : '';
-    const c = current && cached?.generation === row.generation && key && cached.credKey === key ? cached : undefined;
+  private walletState(dir: string, row?: AccountRecord) {
+    const creds = readDshCredentials(dir);
+    const meta = readDshAccountMeta(dir);
+    const cached = row && this.cache.get(row.id);
+    const digest = row?.observation?.walletCredential;
+    const key = cached || digest ? this.credKey(dir, creds, meta) : '';
+    const c = cached && cached.generation === row?.generation && key && cached.credKey === key ? cached : undefined;
     const loggedIn = !!creds?.authMode && c?.valid !== false;
     const matches = creds?.authMode === 'account' ? key && digest === this.walletCredential(key)
-      : creds?.apiKey && !meta?.baseUrl && hashDshApiKey(creds.apiKey) === a.identityHash;
-    const quota = current && loggedIn && matches && (!cached || c) ? observedQuota(row) : null;
+      : creds?.apiKey && !meta?.baseUrl && hashDshApiKey(creds.apiKey) === row?.identityHash;
+    const quota = row && loggedIn && matches ? observedQuota(row) : null;
     return { creds, meta, c, loggedIn, quota };
+  }
+
+  walletVisible(row: AccountRecord, dir: string): boolean {
+    return !!this.walletState(dir, row).quota;
+  }
+
+  private listState(a: StoredAccount) {
+    const row = this.db.get({ family: 'dsh', id: a.id });
+    const current = row?.dir === a.dir && row.removedAt === null && row.identityHash === a.identityHash;
+    return this.walletState(a.dir, current ? row : undefined);
   }
 
   /** 余额快照（账本采集用）：只给已登录、读到过余额的账号 */
@@ -614,9 +622,7 @@ export class DshAccounts {
       const revision = this.db.revision;
       const current = this.db.get(key);
       if (!current || current.generation !== generation || current.place !== row.place || current.disabled || current.removedAt !== null
-        || current.hiddenIdentity || current.dir !== dir || current.identityHash !== row.identityHash
-        || (current.observation?.login.checkedAt ?? -1) > at
-        || (current.observation?.quota.checkedAt ?? -1) > at) return false;
+        || current.hiddenIdentity || current.dir !== dir || current.identityHash !== row.identityHash) return false;
       const ok = res.kind === 'ok';
       const confirmed = ok ? apiHash ?? res.identityHash : null;
       if (confirmed && row.identityHash && confirmed !== row.identityHash) {
@@ -627,6 +633,7 @@ export class DshAccounts {
         }
         return false;
       }
+      if ((current.observation?.login.checkedAt ?? -1) > at || (current.observation?.quota.checkedAt ?? -1) > at) return false;
       if (confirmed && this.db.byIdentity('dsh', confirmed).some(a => a.id !== id && this.place(a.id) === row.place)) return false;
       if (ok && res.loggedIn && !confirmed) return false;
       // 平台未确认身份时不写新余额；已登记的客体账号仍记录失败时间。

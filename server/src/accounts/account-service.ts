@@ -20,6 +20,7 @@ import type { KiroRuntime } from './subagent-accounts.js';
 import type { AccountCommit, AccountDatabase, AccountRecord } from './database.js';
 
 interface RefreshSource {
+  walletVisible?(row: AccountRecord, dir: string): boolean;
   bindQuotaRunner?(run: QuotaRunner): void;
   captureAccount?(id: string): () => boolean;
   observeLocalLogin?(id: string, generation: number, signal: AbortSignal): Promise<void>;
@@ -438,7 +439,8 @@ export class AccountService implements AccountSnapshots {
 
   private rebuild(initial = false) {
     const data = this.deps.db.snapshot(true);
-    const index = new AccountSnapshotIndex(data, this.deps);
+    const { dsh } = this.deps.sources;
+    const index = new AccountSnapshotIndex(data, { ...this.deps, walletVisible: dsh.walletVisible?.bind(dsh) });
     const previous = new Set(this.targets.keys());
     const prevClaude = initial ? null : new Map(this.claudeSigs);
     this.claudeSigs.clear();

@@ -619,7 +619,7 @@ export class Accounts {
     this.quotaAvailable = available;
     // init 早于账号服务装配，不能把队列尚未就绪误判为窗口缺失并发出测试。
     for (const [id, generation] of this.pendingProbes) {
-      if (this.probeAccount(id)?.generation === generation) this.resetProbe.setEnabled(id, true);
+      this.resetProbe.restore(id, generation);
     }
     this.pendingProbes.clear();
   }

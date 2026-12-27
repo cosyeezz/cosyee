@@ -396,7 +396,8 @@ export function mergeObservation(
       sample.creditsFailed || sample.credits == null ? undefined : credits(sample.credits),
     );
   }
-  if (sample.walletCredential === null && at >= (old.quota.checkedAt ?? -1)) delete next.walletCredential;
+  // 调用方已复核当前凭据及代次，明确异身份的撤销不能被回拨前的时间戳挡住。
+  if (sample.walletCredential === null) delete next.walletCredential;
   return next.walletCredential === old.walletCredential && next.login === old.login && next.profileAt === old.profileAt && next.lastTest === old.lastTest
     && next.resetProbe === old.resetProbe && next.quota === old.quota && next.credits === old.credits ? old : next;
 }

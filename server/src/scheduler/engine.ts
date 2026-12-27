@@ -251,6 +251,7 @@ export class Scheduler {
   private persistedState: SchedulerPersistState | null = null;
   private started = false;
   private shuttingDown = false;
+  get isShuttingDown(): boolean { return this.shuttingDown; }
   private timer: ReturnType<typeof setTimeout> | null = null;
   private changeTimer: ReturnType<typeof setTimeout> | null = null;
   private lastChangeEmitAt = -Infinity;

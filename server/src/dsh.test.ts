@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AccountService } from './accounts/account-service.js';
+import { AccountSnapshotIndex } from './accounts/account-snapshot.js';
+import { Scheduler } from './scheduler/engine.js';
 import { dshAccountEnv } from './accounts/dsh-env.js';
 import {
   baseUrlDisplay,
@@ -929,6 +932,51 @@ describe('DshAccounts', () => {
     expect((await login.wait(l2, 'failed')).waiting).toBeUndefined();
   });
 
+  it.each(['轮换', '回拨异身份', '正常异身份'])('平台钱包证明%s：列表、账本、快照和广播一致', async mode => {
+    let now = Date.now();
+    const { store, acc, plat } = await setup({ now: () => ++now });
+    const db = store.accountDb;
+    const key = { family: 'dsh', id: 'wallet01' } as const;
+    const dir = path.join(tmp, key.id);
+    fs.mkdirSync(dir);
+    const write = (token: string) => fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials(token, 'dev', PLATFORM));
+    write(TOKEN);
+    const identityHash = computeDshIdentityHash({ authMode: 'account', userId: 'user-1' })!;
+    db.write([{ op: 'add', family: 'dsh', account: { id: key.id, dir, label: '', createdAt: now, identityHash } }]);
+    db.seedPlaces([{ key, place: 'host' }]);
+    const scheduler = new Scheduler();
+    const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
+    const broadcast = vi.fn();
+    const service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast,
+      families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: source, pi: source, codebuddy: source, dsh: acc },
+      usage: async () => null, record: vi.fn(), balance: async () => null, cleanupKiro: async () => 'retry' });
+    const refresh = () => acc.refreshSnapshot(key.id, db.get(key)!.generation, new AbortController().signal);
+    const view = () => service.snapshot().rows.find(r => r.id === key.id)!;
+    try {
+      expect(await refresh()).toBe(true);
+      expect(view().quota.value).not.toBeNull();
+      const proof = db.get(key)!.observation!.walletCredential!;
+      expect(JSON.stringify([service.snapshot(), broadcast.mock.calls]).includes(proof)).toBe(false);
+      broadcast.mockClear();
+      if (mode === '轮换') {
+        write('rotated');
+        expect.soft(view().quota.value).toBeNull();
+        db.write([{ op: 'patch', key, patch: { label: 'changed' } }]);
+      } else {
+        if (mode === '回拨异身份') now -= 3600_000;
+        plat.extra.push(url => url.pathname.endsWith('/current') ? ok({ id: 'other' }) : undefined);
+        expect(await refresh()).toBe(false);
+      }
+      expect(acc.list({ probe: false }).list[0].quota).toBeNull();
+      expect(acc.quotaSnapshots()).toEqual([]);
+      expect(view().quota.value).toBeNull();
+      expect(view().unifiedQuota.windows).toEqual([]);
+      expect(broadcast.mock.calls.at(-1)?.[0].delta.upserts).toContainEqual(expect.objectContaining({ id: key.id,
+        quota: expect.objectContaining({ value: null }), unifiedQuota: expect.objectContaining({ windows: [] }) }));
+    } finally { service.stop(); await scheduler.shutdown(); }
+  });
+
   it('平台钱包重启核对凭据，原凭据被明确判为另一身份也永久撤下旧余额', async () => {
     let now = Date.now();
     const { store, acc, plat } = await setup({ now: () => now });
@@ -952,12 +1000,20 @@ describe('DshAccounts', () => {
     expect.soft(restart().quotaSnapshots()).toEqual([]);
     expect(await acc.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
     expect(restart().quotaSnapshots()).toHaveLength(1);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    plat.extra.push(url => url.pathname.endsWith('/current') ? gate.then(() => ok({ id: 'other' })) : undefined);
+    const late = acc.refreshSnapshot(id, 1, new AbortController().signal);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    plat.extra.shift();
     write('rotated');
     const next = restart();
     expect.soft(next.list({ probe: false }).list[0]?.quota).toBeNull();
     expect.soft(next.quotaSnapshots()).toEqual([]);
     plat.extra.push(url => url.pathname.endsWith('/current') ? ok({ id: 'user-1' }) : ok({ normal_wallets: [{ currency: 'CNY', balance: '4' }] }));
     expect(await next.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
+    release();
+    expect(await late).toBe(false);
     expect(restart().quotaSnapshots()).toHaveLength(1);
     plat.extra[0] = url => url.pathname.endsWith('/current') ? ok({ id: 'other' }) : undefined;
     expect(await next.refreshSnapshot(id, 1, new AbortController().signal)).toBe(false);

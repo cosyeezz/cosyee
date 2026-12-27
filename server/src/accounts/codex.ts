@@ -234,7 +234,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (this.disposed) return;
     this.quotaRunner = run;
     for (const [id, generation] of this.pendingProbes) {
-      if (this.probeGeneration(id) === generation) this.resetProbe.setEnabled(id, true);
+      this.resetProbe.restore(id, generation);
     }
     this.pendingProbes.clear();
   }
@@ -243,7 +243,7 @@ export class CodexAccounts implements CodexAccountSource {
   private switching: Promise<void> = Promise.resolve();
   private disposed = false;
   private readonly cache = new Map<string, ProbeCache>();
-  private readonly probing = new Map<string, { generation: number; quota: boolean; promise: Promise<boolean> }>();
+  private readonly probing = new Map<string, { generation: number; quota: boolean; signal?: AbortSignal; promise: Promise<boolean> }>();
   private readonly testing = new Map<string, SharedProbe<AccountTestResult & { quota?: CodexQuota | null }>>();
   private readonly lastTests = new Map<string, { generation: number; value: AccountLastTest }>();
   private readonly now: () => number;
@@ -395,25 +395,31 @@ export class CodexAccounts implements CodexAccountSource {
     return value;
   }
 
-  private readonly rollback = new Map<string, { at: number; since: number }>();
+  private readonly rollback = new Map<string, { generation: number; since: number }>();
+
+  private probeFloor(o?: AccountObservation): number {
+    return Math.max(o?.quota.checkedAt ?? -1, o?.login.checkedAt ?? -1);
+  }
 
   private quotaValid(id: string, dispatch: boolean): boolean {
-    const observation = this.available(id)?.observation;
-    const failed = observation?.fullFailureAt;
-    const at = failed ?? observation?.quota.fullAt;
-    if (at == null) return false;
+    const row = this.available(id);
+    if (!row) return false;
+    const o = row.observation;
     const now = this.now();
-    const fresh = (start: number, end: number) => failed !== undefined ? end - start < QUOTA_RETRY_MS : freshFullQuota(start, end);
-    if (now >= at) {
+    if (this.probeFloor(o) <= now) {
       this.rollback.delete(id);
-      return fresh(at, now);
+      return o?.fullFailureAt !== undefined ? now - o.fullFailureAt < QUOTA_RETRY_MS : freshFullQuota(o?.quota.fullAt, now);
     }
-    // 回拨时旧观测可能长期在未来，改按单调时间限流。
+    // 回拨时按代次限流，不能因每次写入推进了逻辑时间而重新起算。
     const tick = performance.now();
     const last = this.rollback.get(id);
-    if (last?.at === at && fresh(last.since, tick)) return true;
-    if (last?.at !== at || dispatch) this.rollback.set(id, { at, since: tick });
-    return last?.at !== at;
+    if (last?.generation !== row.generation) {
+      this.rollback.set(id, { generation: row.generation, since: tick });
+      return true;
+    }
+    if (freshFullQuota(last.since, tick)) return true;
+    if (dispatch) last.since = tick;
+    return false;
   }
 
   /** 指定账号是否已登录（同步、不阻塞）：true / false / 'unknown'；账号不存在返回 null */
@@ -786,11 +792,12 @@ export class CodexAccounts implements CodexAccountSource {
     if (!row || signal?.aborted) return Promise.resolve(false);
     const existing = this.probing.get(acc.id);
     if (!signal && !this.quotaRunner) return Promise.resolve(false);
-    if (existing?.generation === row.generation && (!quota || (target && existing.quota))) return existing.promise;
+    if (existing?.generation === row.generation && !existing.signal?.aborted && (!quota || (target && existing.quota))) return existing.promise;
     const hit = this.cached(acc.id);
     const needAccount = force || !hit || !this.cacheValid(hit);
     const needQuota = quota && (force || ((!hit || (hit.loggedIn && hit.authMode !== 'apiKey')) && !this.quotaValid(acc.id, !!signal)));
-    if (!needAccount && !needQuota) return Promise.resolve(false);
+    // 冷启动没有登录缓存时也不能反复发起必被未来观测拒写的登录检查。
+    if (!needQuota && (!needAccount || (!force && 'observation' in row && this.probeFloor(row.observation) > this.now()))) return Promise.resolve(false);
     if (this.quotaRunner && needQuota && !signal) {
       return this.quotaRunner(acc.id, row.generation, force, lifetime =>
         this.available(acc.id, row.generation) ? this.triggerProbe(acc, force, quota, lifetime) : Promise.resolve(false));
@@ -805,7 +812,7 @@ export class CodexAccounts implements CodexAccountSource {
         use.release();
         if (this.probing.get(acc.id)?.promise === p) this.probing.delete(acc.id);
       });
-    this.probing.set(acc.id, { generation: row.generation, quota: needQuota, promise: p });
+    this.probing.set(acc.id, { generation: row.generation, quota: needQuota, signal, promise: p });
     return p;
   }
 
@@ -826,7 +833,10 @@ export class CodexAccounts implements CodexAccountSource {
     const hit = this.cached(acc.id);
     const prev = hit?.identityHash === identityHash && (acc.id === DEFAULT_ID || initial.identityHash === identityHash)
       ? hit : undefined;
-    const at = this.now();
+    // 只跨过发起时已知的未来观测，等待中到达的更新仍优先。
+    const now = this.now();
+    const floor = this.probeFloor(initial.observation);
+    const at = needQuota && floor > now ? floor + 1 : now;
     const current = () => !signal?.aborted && this.available(acc.id, generation);
     const sample: ObservationSample = { at };
     let loggedIn = prev?.loggedIn ?? Boolean(meta?.authMode);
@@ -895,7 +905,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (!row || (acc.id !== DEFAULT_ID && row.dir !== acc.dir)) return false;
     if (acc.id === DEFAULT_ID && row.identityHash && identityHash !== row.identityHash) return false;
     const old = row.observation;
-    if ((old?.quota.checkedAt ?? -1) >= at || (old?.login.checkedAt ?? -1) > at) return false;
+    if (this.probeFloor(old) > at || old?.quota.checkedAt === at) return false;
     if (!sample.login && !sample.quota && !sample.quotaFailed) return false;
     if (!sample.login && sample.quota && authMode) {
       sample.login = { status: 'loggedIn' };

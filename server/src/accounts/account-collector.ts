@@ -10,7 +10,7 @@ const MAX_DELAY = 60 * 60_000;
 const TIMEOUT = 30_000;
 
 export interface AccountCollectorDeps {
-  scheduler: Pick<Scheduler, 'upsertKeyed' | 'unregister' | 'wake' | 'disposeOwner'>;
+  scheduler: Pick<Scheduler, 'upsertKeyed' | 'unregister' | 'wake' | 'disposeOwner'> & Partial<Pick<Scheduler, 'isShuttingDown'>>;
   get(key: AccountKey): Pick<AccountRecord, 'generation' | 'disabled' | 'removedAt'> | null | undefined;
   supportsRefresh(key: AccountKey): boolean;
   /** 只调用单账号入口。投影前由调用方检查 signal、代次与观测时间。 */
@@ -28,7 +28,7 @@ export type ClaudeQuotaRunner = (id: string, generation: number, signal?: AbortS
 
 interface Work {
   controller: AbortController;
-  scheduled: boolean;
+  periodic?: AbortController;
   immediate?: (signal: AbortSignal) => Promise<boolean>;
   followup?: Work;
   manual: boolean;
@@ -160,7 +160,10 @@ export class AccountCollector {
       },
       onPauseChange: paused => {
         entry.paused = paused;
-        if (paused) this.cancelPeriodic(entry);
+        if (paused) {
+          entry.work?.periodic?.abort();
+          entry.work?.followup?.periodic?.abort();
+        }
       },
       run: async ({ signal, skip }) => {
         if (signal.aborted || this.entries.get(token) !== entry || this.sync(key) !== entry) {
@@ -172,18 +175,23 @@ export class AccountCollector {
           skip('采集已暂停或退避中');
           return;
         }
-        work.scheduled = true;
+        const periodic = work.periodic = new AbortController();
+        const cancel = () => {
+          if (entry.work === work || entry.work?.followup === work) entry.nextAt = this.now() + entry.delay;
+        };
+        periodic.signal.addEventListener('abort', cancel, { once: true });
         const abort = () => {
-          if (entry.work === work) this.cancel(entry);
+          if (this.deps.scheduler.isShuttingDown && entry.work === work) this.cancel(entry);
+          else periodic.abort();
         };
         signal.addEventListener('abort', abort, { once: true });
         try {
-          if (!await work.probe.wait()) {
-            if (work.controller.signal.aborted) skip('采集已取消');
-            else throw new Error('额度采集失败');
-          }
+          const ok = await work.probe.wait(periodic.signal).catch(() => false);
+          if (periodic.signal.aborted || work.controller.signal.aborted) skip('采集已取消');
+          else if (!ok) throw new Error('额度采集失败');
         } finally {
           signal.removeEventListener('abort', abort);
+          periodic.signal.removeEventListener('abort', cancel);
         }
       },
     }, digest);
@@ -218,7 +226,7 @@ export class AccountCollector {
     let resolve!: Work['resolve'];
     const result = new Promise<boolean>(done => { resolve = done; });
     const controller = new AbortController();
-    const work: Work = { controller, scheduled: false, manual, immediate, fullProbe, probe: new SharedProbe(result, controller), resolve };
+    const work: Work = { controller, manual, immediate, fullProbe, probe: new SharedProbe(result, controller), resolve };
     if (active) {
       active.followup = work;
       return work;
@@ -227,19 +235,6 @@ export class AccountCollector {
     this.pending.add(entry);
     this.drain();
     return work;
-  }
-
-  /** 暂停只撤下周期采集。排在它后面的手动请求接着执行。 */
-  private cancelPeriodic(entry: Entry): void {
-    const work = entry.work;
-    if (!work || work.manual || work.immediate) return;
-    const next = work.followup;
-    work.followup = undefined;
-    this.cancel(entry);
-    if (!next) return;
-    entry.work = next;
-    this.pending.add(entry);
-    this.drain();
   }
 
   private cancel(entry: Entry): void {
@@ -293,7 +288,7 @@ export class AccountCollector {
       } catch { /* 标记失败也保留退避。 */ }
       if (!current()) return;
     }
-    if (!work.immediate || work.scheduled) {
+    if (!work.periodic?.signal.aborted && (!work.immediate || work.periodic)) {
       if (ok) entry.delay = INTERVAL;
       else if (!work.manual) entry.delay = Math.min(MAX_DELAY, entry.delay * 2);
       // 手动失败不加重退避，也不动还没到点的周期计划，反复点刷新不会把它越推越远。
@@ -303,6 +298,6 @@ export class AccountCollector {
     if (entry.work) this.pending.add(entry);
     work.resolve(ok);
     // 定时执行返回后 Scheduler 自行读取 nextAt，只有独立手动请求需重排。
-    if (!work.scheduled && !work.immediate) this.deps.scheduler.wake(entry.jobId);
+    if (!work.periodic && !work.immediate) this.deps.scheduler.wake(entry.jobId);
   }
 }
