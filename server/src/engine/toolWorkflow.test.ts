@@ -1,7 +1,8 @@
 import { expect, it } from 'vitest';
-import { filterDisabledToolsForEngine, isToolApplicableToEngine } from '@cosyee/shared';
+import { filterDisabledToolsForEngine, isToolApplicableToEngine, supportsVaultImageRoute } from '@cosyee/shared';
 import { idleDeclarations, tool } from '../capabilities/catalog.js';
 import { KeywordRoutes } from '../capabilities/generator.js';
+import { shortTextOptions } from '../translate/shortText.js';
 import { fallbackKind } from '../translate/service.js';
 import { buildToolCatalog, engineToolLoad, staticEngineTools } from './kit/catalog.js';
 
@@ -30,6 +31,26 @@ for (const [engine, route, panel, optional, native, billing, isolated] of matrix
     expect(Boolean(routes.forScope(scope).auxiliary)).toBe(isolated);
   });
 }
+
+it.each([
+  ['claude', false, null, 60_000], ['agy', false, 'persistent', 120_000],
+  ['codex', false, 'persistent', 120_000], ['pi', true, 'persistent', 120_000],
+  ['codebuddy', false, 'persistent', 120_000], ['dsh', false, 'persistent', 120_000],
+  ['kirocli', false, 'persistent', 120_000],
+] as const)('%s：短文本与保险箱图片准入', (backend, image, effort, timeoutMs) => {
+  expect(supportsVaultImageRoute(backend)).toBe(image);
+  expect(shortTextOptions({backend,effort:'persistent'})).toEqual({effort,timeoutMs});
+  expect(shortTextOptions({backend,effort:'low'})).toEqual({effort:'low',timeoutMs});
+  expect(shortTextOptions({backend,effort:'high'})).toEqual({effort:'high',timeoutMs:120_000});
+});
+
+it.each([
+  ['claude','api',true], ['claude','kiro',true], ['claude','pi',false], ['pi','api',false], ['pi','kiro',false],
+] as const)('%s：关键词账号组 %s', (backend,group,allowed) => {
+  const routes = new KeywordRoutes({accounts:()=>[{backend,group,id:'a',label:'A'}],
+    auxiliary:()=>({backend,group,model:'m'}),generation:()=>1,factory:()=>{throw Error('不能启动');}});
+  expect(Boolean(routes.forScope({engine:backend,account:'a',environment:'local',project:'p',session:'s'}).auxiliary)).toBe(allowed);
+});
 
 it('原生回执、封禁优先级和对外说明', () => {
   expect(buildToolCatalog({engine:'agy',tools:['invoke_subagent']}).invoke_subagent).toEqual({

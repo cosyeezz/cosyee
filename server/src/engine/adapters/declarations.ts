@@ -1,4 +1,4 @@
-import { isMainEngineId, type ContextWindowSource, type MainEngineId, type OptionalCap, type PromptSegment, type ToolLoadEntry } from '@cosyee/shared';
+import { isMainEngineId, type ContextWindowSource, type LedgerAccountKind, type MainEngineId, type OptionalCap, type PromptSegment, type ToolLoadEntry } from '@cosyee/shared';
 import { agyCatalog, agyPrompt } from './agy/catalog.js';
 import { codexCatalog } from './codex/catalog.js';
 import { piCatalog } from './pi/catalog.js';
@@ -17,6 +17,14 @@ const common = ['steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', '
 const acp = ['compact', 'ask', 'plan', 'effort', 'login', 'background'] as const;
 
 interface Declaration {
+  text: {
+    slot: 'single' | 'reusable';
+    lowest?: 'low' | 'none';
+    fallbackKind: LedgerAccountKind;
+    shortEffort?: 'standard';
+    warmSettingsModel?: boolean;
+    persistent?: boolean;
+  };
   policy: {
     differences: Record<string, string>;
     catalog?: {
@@ -55,6 +63,7 @@ interface Declaration {
 // 只放静态声明。登录、额度和禁用原因仍由适配器按实际注入的服务决定。
 const declarations = {
   claude: {
+    text: { slot: 'single', lowest: 'low', fallbackKind: 'subscription', shortEffort: 'standard' },
     policy: {
       startupSkills: 'fixed',
       capabilityNote: 'Claude 在启动时固定 SDK 清单，外部 MCP 和原生加载由 CLI 控制。',
@@ -71,6 +80,7 @@ const declarations = {
     rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, triggerWindowSources: standardWindows,
   },
   agy: {
+    text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription' },
     policy: {
       catalog: agyCatalog, prompt: agyPrompt, hideIdleTools: true,
       differences: {
@@ -82,6 +92,7 @@ const declarations = {
     optional: common, compact: 'host', controls: standardControls, triggerWindowSources: ['measured', 'catalog', 'inferred'],
   },
   codex: {
+    text: { slot: 'reusable', lowest: 'low', fallbackKind: 'subscription', persistent: true },
     policy: {
       catalog: codexCatalog, prompt: { injectMemory: true }, skillDirectory: 'Codex', startupSkills: 'slash',
       capabilityNote: 'Codex 只使用已有的宿主工具接口。启动清单中以斜杠点名的技能可能保留文档头和目录占位符。',
@@ -94,6 +105,7 @@ const declarations = {
     optional: [...common, 'rewind'], rewindMode: 'native', compact: 'host', controls: standardControls, triggerWindowSources: ['measured'],
   },
   pi: {
+    text: { slot: 'single', lowest: 'none', fallbackKind: 'api', warmSettingsModel: true },
     policy: {
       catalog: piCatalog, prompt: { prefix: '', injectMemory: true }, skillDirectory: 'Pi',
       differences: { 'chat-boot-active-native-subset': '主会话只激活四项，其余按需加载' },
@@ -103,6 +115,7 @@ const declarations = {
     rewindMode: 'fork', compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   codebuddy: {
+    text: { slot: 'reusable', lowest: 'none', fallbackKind: 'subscription' },
     policy: {
       differences: { 'static-deny-list-not-full-catalog': 'CLI 只接受设置中的排除表，不提供完整目录' },
       excluded: [
@@ -121,10 +134,12 @@ const declarations = {
     optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   dsh: {
+    text: { slot: 'reusable', lowest: 'none', fallbackKind: 'api' },
     policy: { differences: {}, limitation: '只支持插件粒度，不把插件编号冒充工具名' },
     optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   kirocli: {
+    text: { slot: 'reusable', fallbackKind: 'kiro' },
     policy: {
       prompt: { omitSkills: true },
       differences: { 'static-excluded-list': '自定义 Agent 排除原生委派、工作流、交互和技能' },
@@ -139,6 +154,16 @@ const declarations = {
 export const ADAPTER_DECLARATIONS: {
   [K in MainEngineId]: Declaration & { policy: typeof declarations[K]['policy'] }
 } = declarations;
+
+export function textPolicy(engine: string): Declaration['text'] | undefined {
+  return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].text : undefined;
+}
+
+export type SingleUseEngine = { [K in MainEngineId]: typeof declarations[K]['text']['slot'] extends 'single' ? K : never }[MainEngineId];
+
+export function singleUseText(engine: string): engine is SingleUseEngine {
+  return textPolicy(engine)?.slot === 'single';
+}
 
 export function adapterPolicy(engine: string | undefined): Declaration['policy'] | undefined {
   return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].policy : undefined;

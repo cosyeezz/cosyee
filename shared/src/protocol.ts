@@ -60,7 +60,7 @@ export const MAIN_ENGINES = {
   claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true, tools: { ...hostedTools, route: 'sdk', privateMcp: true, unknownMcp: true }, model: { mode: 'account', levels: ['low', 'medium', 'high', 'xhigh', 'max'] } },
   agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true, tools: hostedTools, model: { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh'] } },
   codex:     { label: 'Codex',            family: 'codex',     vm: true, acp: false, tunable: true,  delegate: 3, usage: 2, tools: { ...hostedTools, unknownMcp: true }, model: { mode: 'extended' } },
-  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6, tools: { ...hostedTools, route: 'native', optionalLs: true }, model: { mode: 'dynamic' } },
+  pi:        { label: 'Pi',               family: 'pi',        vm: true,  acp: false, tunable: false, delegate: 6, usage: 6, vaultImageRoute: true, tools: { ...hostedTools, route: 'native', optionalLs: true }, model: { mode: 'dynamic' } },
   codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: true,  acp: true,  tunable: true,  delegate: 4, usage: 4, tools: hostedTools, model: { mode: 'declared' } },
   dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: true,  acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH', tools: hostedTools, model: { mode: 'declared' } },
   kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro', tools: hostedTools, model: { mode: 'defaultOnly' } },
@@ -92,6 +92,13 @@ export const ENGINE_LABELS = Object.fromEntries(MAIN_ENGINE_IDS.map(id => [id, M
 
 export function isMainEngineId(v: unknown): v is MainEngineId {
   return typeof v === 'string' && (MAIN_ENGINE_IDS as readonly string[]).includes(v);
+}
+
+/** 保险箱图片整理的产品准入，与普通会话的图片能力无关。 */
+export function supportsVaultImageRoute(engine: unknown): boolean {
+  if (!isMainEngineId(engine)) return false;
+  const entry = MAIN_ENGINES[engine];
+  return 'vaultImageRoute' in entry && entry.vaultImageRoute === true;
 }
 
 export function engineTools(engine: string) {

@@ -68,11 +68,6 @@
       "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
     },
     {
-      "file": "server/src/capabilities/generator.ts",
-      "count": 4,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
       "file": "server/src/claude/manager.ts",
       "count": 99,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
@@ -154,8 +149,8 @@
     },
     {
       "file": "server/src/engine/host/oneshotRunner.ts",
-      "count": 7,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
+      "count": 5,
+      "reason": "inferAccountKind 兼容旧账号组的订阅标记（3 处，非引擎选择）；missingCli 保留 Claude CLI 和 Pi 的原缺失提示（2 处）"
     },
     {
       "file": "server/src/engine/host/usageLedger.ts",
@@ -208,11 +203,6 @@
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
-      "file": "server/src/mail/ai.ts",
-      "count": 2,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
       "file": "server/src/scheduler/executors/agent.ts",
       "count": 2,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
@@ -238,21 +228,6 @@
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
-      "file": "server/src/tabs/ai.ts",
-      "count": 2,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/translate/engineText.ts",
-      "count": 2,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
-      "file": "server/src/translate/service.ts",
-      "count": 3,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
-    },
-    {
       "file": "server/src/usage.ts",
       "count": 1,
       "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
@@ -271,11 +246,6 @@
       "file": "server/src/usageService/pricing.ts",
       "count": 2,
       "reason": "用量统计按引擎名归类，改由引擎用量提供方登记后清除"
-    },
-    {
-      "file": "server/src/vault/ai.ts",
-      "count": 4,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
       "file": "server/src/workspaces.ts",
@@ -419,11 +389,6 @@
     },
     {
       "file": "web/src/ui/tasks/TaskForm.tsx",
-      "count": 1,
-      "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
-    },
-    {
-      "file": "web/src/ui/vault/memo/VaultSettingsView.tsx",
       "count": 1,
       "reason": "前端界面按引擎名分支，改由后端下发的引擎能力声明驱动后清除"
     }
