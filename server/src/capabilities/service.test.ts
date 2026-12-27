@@ -76,6 +76,18 @@ describe('session capability service',()=>{
     expect(()=>session.expand(t,'third')).toThrow();
   });
 
+  it.each([
+    ['codex', '/archive 整理', false], ['codex', '请用 /archive 整理', true],
+    ['claude', '请用 /archive 整理', false], ['pi', '/archive 整理', true],
+  ])('%s 启动时已带的技能被点名（%s）时，只在引擎自己不展开的情况下补正文', (engine, text, appended) => {
+    const { session, service } = prepare(engine);
+    session.boot([], ['archive']);
+    service.accept('room', 'named', text);
+    const sent = session.expand(text, 'named');
+    expect(sent.includes('internal-body')).toBe(appended);
+    if (!appended) expect(sent).toBe(text);
+  });
+
   it('retains only metadata and real tool receipt facts, revokes work, rejects stale versions',async()=>{
     const {session,change,readOnly}=prepare();
     const first=session.view();

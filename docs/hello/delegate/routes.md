@@ -30,7 +30,7 @@ paths:
 
 ## 概要
 
-委派路线 = 账号类型（group，唯一决定 backend）+ 模型 + 强度，配在 `SubagentConfig.delegate`：`default` 是默认路线，`agents[类型名]` 是代理类型自己的路线。生效优先级是代理类型自己的路线 > 默认路线；智能体定义只提供模型与强度兜底，不改变账号类型路线。
+委派路线 = 账号类型（group，唯一决定 backend）+ 模型 + 强度，配在 `SubagentConfig.delegate`：`default` 是默认路线，`agents[类型名]` 是代理类型自己的路线。生效优先级是代理类型自己的路线 > 默认路线；智能体定义只提供模型与强度兜底，不改变账号类型路线；后端不接受强度时（Kiro CLI）不传兜底强度。
 
 - 委派计费：总览和浮层共用 `resolveSubagentBilling`，按实际 backend + accountId 查账号。总览把活动摘要和已加载轮次的路线放进同一索引，不用等历史轮次加载。Agy、CodeBuddy、Codex 的 chatgpt、Pi 的 oauth 是订阅，API Key、Pi 自定义接口和 DSH 按量。账号或登录方式不明时不判订阅或混合，仍展示用量和估算金额。
 - `routeStatus` 按生效项查 `backendMcpTransports`，仅空列表（Agy、Pi）标 `mcp:false`；Claude 原生读取也算支持。传输声明不保证运行时协商成功。
