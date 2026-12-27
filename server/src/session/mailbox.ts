@@ -1499,9 +1499,6 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   ): Promise<DeliverResult> {
     if (this.disposed) return 'disposed';
 
-    // 重新尝试投递该消息时清除它先前的失败原因
-    this.clearItemError(sessionId, item.messageId);
-
     // 1. 准备会话与引擎（不发送、不占用消息）
     let prepared: DeliveryPrepared;
     if (this.systemHeads.has(sessionId)) return 'blocked';
@@ -1519,6 +1516,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
     if (this.generations.get(sessionId) !== token) return 'disposed';
 
+    // 队首原件可能被反复唤醒；相同原因沿用本次进程的快照，不重复推送。
+    if (prepared.status === 'deferred' && prepared.error && !prepared.holdReason &&
+        this.getItemError(sessionId, item.messageId) === prepared.error) {
+      return this.isStillPending(sessionId, item.messageId) ? 'deferred' : 'changed';
+    }
+    if (!urgent || prepared.status !== 'ready') this.clearItemError(sessionId, item.messageId);
     if (prepared.status === 'busy') {
       return 'busy';
     }
@@ -1588,6 +1591,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return 'reservation_error';
     }
     if (!claim) return 'skipped';
+    // 主动重发未通过绑定复核时保留原提示，避免下一次唤醒重复通知。
+    if (urgent) this.clearItemError(sessionId, item.messageId);
 
     // 4. 投递并结清回执（已在途投递即使期间 dispose 也要正常结清）
     this.activeDeliveries.add(claim.attempt);

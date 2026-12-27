@@ -98,6 +98,40 @@ it('撤回冷会话的暂扣队首，后面的普通消息不靠预热即可发�
   expect(f.received()).toEqual(['后续']);
 });
 
+it('主会话换目录后保留的原件只报一次，撤回前不投递后项', async () => {
+  const { f, h, box, host, start } = setup();
+  const account = { machine: 'local', type: 'claude', accountId: 'a' } as const;
+  const cwd = h.cwd + '-old';
+  h.store.save({ sessionId: SID, kind: 'chat', account, cwd, model: CONFIG.model,
+    revision: 0, createdAt: 1, lastActiveAt: 1 });
+  await box.accept({ sessionId: SID, messageId: key, text: '原件', mode: 'later', config: CONFIG });
+  h.store.receipts.retainUnsent(SID, h.store.pending(SID), JSON.stringify([JSON.stringify(['local', 'claude', 'a']), cwd]));
+  h.store.save({ ...h.store.get(SID)!, cwd: h.cwd, revision: 1 });
+  await box.accept({ sessionId: SID, messageId: '33333333-3333-4333-8333-333333333333', text: '后续', mode: 'later', config: CONFIG });
+  await start();
+  await box.whenIdle(SID);
+  expect(box.entries(SID)[0]?.error).toMatch(/变更/);
+  box.wakeHead(SID);
+  await box.whenIdle(SID);
+  expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
+  expect(box.entries(SID)[0]?.error).toMatch(/变更/);
+  expect(f.received()).toEqual([]);
+  const copy = f.crash();
+  await h.close();
+  const next = f.boot(copy, { manualMailbox: true });
+  next.bindAccount(SID, 'a');
+  const reopened = next.dual.local.mailbox;
+  await next.mainMailbox.start();
+  await reopened.whenIdle(SID);
+  expect(reopened.entries(SID)[0]?.error).toMatch(/变更/);
+  expect(next.mainMailbox.host.onDeliveryDeferred).toHaveBeenCalledOnce();
+  expect(f.received()).toEqual([]);
+  expect(await reopened.cancel(SID, key)).toMatchObject({ ok: true, text: '原件' });
+  await reopened.whenIdle(SID);
+  await until(() => f.received().length > 0);
+  expect(f.received()).toEqual(['后续']);
+});
+
 it('虚拟机启动失败不遗留占用，不吞掉原件', async () => {
   const { f, h, box, host, accept, start } = setup({ accounts: [{ id: 'vm-a', label: 'VM', placement: 'vm', namespaceId: 'ns-a' }] });
   f.vm!.failNext();

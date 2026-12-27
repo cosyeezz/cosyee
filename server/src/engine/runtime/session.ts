@@ -1714,14 +1714,21 @@ export class Session implements EngineSession {
     return this.steerOwner.token;
   }
 
-  prepareDelivery(item: EngineQueueItem, urgent = false, route: 'engine' | 'main' = 'engine') {
+  prepareDelivery(item: EngineQueueItem, urgent = false, route: 'engine' | 'main' = 'engine'): Promise<
+    { status: 'busy' } | { status: 'deferred'; error: string } | { status: 'ready'; reservation: { kind: 'prompt' }
+      | { kind: 'steer'; steerOwner: string; steerTurnId: string } }> {
+    // 原件不会随回合结束自动解锁；主会话需提示用户，显式重发仍由预留事务核对原绑定。
+    if (!urgent && this.unsent?.has(item.messageId)) {
+      return route === 'main'
+        ? Promise.resolve({ status: 'deferred', error: '账号或目录已变更，请切回原绑定后重新发送或撤回' } as const)
+        : Promise.resolve({ status: 'busy' } as const);
+    }
     // 无端口唤醒不授权裸引擎冷批次。串行前退让，不占用随后显式订阅的准备窗口。
     const head = this.activeQueue[0];
-    if (!urgent && (this.unsent?.has(item.messageId) || (route === 'engine' && head && this.loadedQueue.has(head)))) {
+    if (!urgent && route === 'engine' && head && this.loadedQueue.has(head)) {
       return Promise.resolve({ status: 'busy' } as const);
     }
-    return this.serial<{ status: 'busy' } | { status: 'ready'; reservation: { kind: 'prompt' }
-      | { kind: 'steer'; steerOwner: string; steerTurnId: string } }>(async () => {
+    return this.serial(async () => {
       if (this.suspended || this.failedStart || this.blockedDelivery()) return { status: 'busy' };
       if (this.busy) {
         if (!urgent && item.mode === 'steer' && this.steerable && !this.attemptedSteers.has(item.messageId)) {
