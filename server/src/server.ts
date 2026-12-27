@@ -2068,6 +2068,7 @@ async function assembleServer(
     vmRunning: buddyVmRunning,
     onVmChange: cb => owned?.vmLifecycle.onStatus(cb),
     vmFetch: (id, url, init) => dual.local.registry.placement.vmFetch(buddyRef(id), url, init),
+    placeOf: id => accountsOpen() ? accountDb.placeOf({ family: 'codebuddy', id }) : null,
     balanceGeneration: id => {
       try {
         if (!accountsOpen() || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;
