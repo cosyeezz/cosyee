@@ -1,0 +1,62 @@
+type Turn = { ok: boolean; interrupted: boolean; turnEvents?: readonly unknown[]; text?: string };
+type Note = { ok: true; text: string } | { ok: false; reason: 'empty' | 'interrupted' | 'error' };
+type Block = { type?: string; text?: string };
+type Frame = {
+  type?: string; parent_tool_use_id?: string; isApiErrorMessage?: boolean;
+  message?: { id?: string; content?: Block[] };
+  event?: { type?: string; message?: { id?: string }; delta?: Block; content_block?: Block };
+  api_message_id?: string; result?: string; is_error?: boolean; stop_reason?: string;
+};
+
+/** 只传整理轮的 message.data 或对应投影行；text 是可选的 turn.end 全文。 */
+export function handoffNote(turn: Turn): Note {
+  if (turn.interrupted) return { ok: false, reason: 'interrupted' };
+  if (!turn.ok) return { ok: false, reason: 'error' };
+  let id: string | undefined;
+  let body = '', delta = '', result = '';
+  let beforeTool = '', lastBlock = '';
+  let streamId: string | undefined;
+  function select(next?: string) {
+    if (next && next !== id) {
+      id = next;
+      body = delta = '';
+    }
+  }
+  function reset() {
+    if (body || delta) beforeTool = body + delta;
+    body = delta = result = '';
+  }
+  for (const value of turn.turnEvents ?? []) {
+    const frame = value as Frame | null;
+    if (!frame || frame.parent_tool_use_id) continue;
+    if (frame.type === 'result') {
+      if (frame.stop_reason === 'aborted' || frame.stop_reason === 'cancelled') return { ok: false, reason: 'interrupted' };
+      if (frame.is_error) return { ok: false, reason: 'error' };
+      if (typeof frame.result === 'string') result = frame.result;
+    } else if (frame.type === 'stream_event') {
+      const event = frame.event;
+      if (event?.type === 'message_start') streamId = event.message?.id;
+      if (event?.content_block?.type === 'tool_use') reset();
+      if (event?.delta?.type === 'text_delta' && typeof event.delta.text === 'string') {
+        select(frame.api_message_id ?? streamId);
+        delta += event.delta.text;
+      }
+    } else if (frame.type === 'assistant' || frame.type === 'user') {
+      if (frame.isApiErrorMessage) return { ok: false, reason: 'error' };
+      if (!Array.isArray(frame.message?.content)) continue;
+      for (const block of frame.message.content) {
+        if (block?.type === 'tool_use' || block?.type === 'tool_result') reset();
+        if (frame.type !== 'assistant' || block?.type !== 'text' || typeof block.text !== 'string') continue;
+        select(frame.message.id);
+        // 同一消息按块结算；assistant 是当前块的完整副本，不再加一次流式增量。
+        lastBlock = block.text;
+        body += block.text;
+        delta = '';
+      }
+    }
+  }
+  // 工具结束后有的驱动仍把过程话放进 result 和 turn.end，不能据此复活旧正文。
+  const end = result || turn.text;
+  const text = body + delta || (end !== beforeTool && end !== lastBlock && end);
+  return typeof text === 'string' && text.trim() ? { ok: true, text } : { ok: false, reason: 'empty' };
+}
