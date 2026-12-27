@@ -1,4 +1,4 @@
-// Antigravity ACP（agy acp）委派后端逐次请求用量适配器。
+// Antigravity ACP（agy acp）逐次请求用量解析。
 //
 // 口径（经实测日志 acp-trace.jsonl 验证）：
 // - session/update 的 { sessionUpdate: 'usage_update', used, size }：
@@ -96,7 +96,7 @@ function allocateCapped(total: number, weights: readonly number[], caps: readonl
   return out;
 }
 
-export interface AgyUsageAdapterOptions {
+export interface AgyUsageOptions {
   sessionId: string;
   /** 本次 prompt 的唯一标识；测试可传入固定值 */
   turnId?: string;
@@ -128,7 +128,7 @@ interface TurnEntry {
   point: CachePoint;
 }
 
-export class AgyUsageAdapter {
+export class AgyUsage {
   private readonly sessionId: string;
   private readonly turnId: string;
   private model: string | null;
@@ -148,7 +148,7 @@ export class AgyUsageAdapter {
   /** 本轮开始前会话里最后一次请求的总量：本轮第 1 次请求的缓存读先验（前缀可命中的上限） */
   private readonly prefixSeed: number;
 
-  constructor(opts: AgyUsageAdapterOptions) {
+  constructor(opts: AgyUsageOptions) {
     this.sessionId = opts.sessionId;
     this.turnId = opts.turnId ?? `${Date.now().toString(36)}-${(++turnSeq).toString(36)}`;
     this.model = opts.model && !opts.model.startsWith('<') ? opts.model : null;

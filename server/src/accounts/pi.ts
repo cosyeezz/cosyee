@@ -30,7 +30,6 @@ import { isTesting } from '../engine/runtime/diagnostic.js';
 import { resolveNodeBin } from '../engine/runtime/nodeBin.js';
 import { sanitizeLogLine } from '../cli/command.js';
 import { piAiProvidersDir, resolvePiInfo, type PiInfo } from '../delegate/pi.js';
-import { type PiAccountRef, type PiAccountSource } from '../delegate/parse/pi.js';
 import { parseHelperLine, piGuestLoginArgs, PI_LOGIN_HELPER_SOURCE } from '../delegate/piLoginHelper.js';
 import { piAccountsRoot, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, PI_PROVIDER_RE, effectiveDefaultAccount, type PiStoredAccount, type StateStore } from '../workspaces.js';
@@ -83,6 +82,30 @@ const ANSWER_MAX = 8192;
 const AUTH_ERROR_TTL = 15 * 60_000;
 const MODELS_FETCH_TIMEOUT_MS = 15_000;
 const METHODS: readonly PiLoginMethod[] = ['oauth', 'apiKey', 'custom'];
+
+interface PiAccountRef {
+  id: string;
+  generation?: number;
+  /** PI_CODING_AGENT_DIR */
+  dir: string;
+  /** auth.json 里的提供方 id；运行时只用这个提供方的模型 */
+  provider: string;
+  label?: string;
+}
+
+interface PiAccountSource {
+  active(): PiAccountRef | null;
+  accountFor(id: string): PiAccountRef | null;
+  /** 账号是否已登录（看凭据文件与最近的认证失败，不起进程不联网）；账号不存在为 null */
+  loggedIn(id: string): boolean | null;
+  /** 运行报认证失败：标记账号需要重新登录 */
+  noteAuthError?(id: string, message: string): void;
+  /** 运行成功（拿到过模型回复）：清除认证失败标记 */
+  noteAuthOk?(id: string): void;
+  /** 持有到进程真实关闭。模型查询只占用目录，不计入执行任务数。 */
+  track?(id: string, generation?: number, purpose?: 'run' | 'models'): () => void;
+  captureAccount?(id: string): () => boolean;
+}
 
 export interface PiAccountsDeps {
   store: StateStore;

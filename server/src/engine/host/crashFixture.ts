@@ -11,7 +11,6 @@ import { CollabDb } from '../../collab/db.js';
 import { Mailbox } from '../../collab/mailbox.js';
 import { SessionMessenger } from '../../collab/sessionMsg.js';
 import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
-import { QueueStore } from '../../claude/queueStore.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../shared/pathIds.js';
 import { Sessions } from '../../sessions.js';
@@ -26,6 +25,7 @@ import { SessionStore } from '../../session/store.js';
 import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { memoryLink } from '../../vm/testkit.js';
 import { DualApplication } from './application.js';
+import type { MainMailboxHost } from './localTypes.js';
 import type { LocalDualOptions } from './assemble.js';
 import { CLAUDE_GUEST_INSTALL } from './virtualPlacement.js';
 
@@ -100,7 +100,7 @@ process.stdin.on('data', d => {
     const m = JSON.parse(buffer.slice(0, i)); buffer = buffer.slice(i + 1);
     if (m.type === 'user') {
       const text = m.message.content.map(c => c.text || '').join('');
-      trace({ user: text, uuid: m.uuid });
+      trace({ user: text, uuid: m.uuid, receivedAt: performance.timeOrigin + performance.now() });
       if (held && m.priority === 'next') { send({ ...m, isReplay: true }); say('插话:' + text); done(); continue; }
       if (text.startsWith('/compact')) { held = compacting = true; continue; }
       save(m);
@@ -215,7 +215,7 @@ require('readline').createInterface({ input: process.stdin }).on('close', () => 
 });
 `;
 
-export interface Trace { flags?: { effortLevel?: string; ultracode?: boolean }; readFlags?: boolean; setModel?: string; fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
+export interface Trace { receivedAt?: number; flags?: { effortLevel?: string; ultracode?: boolean }; readFlags?: boolean; setModel?: string; fork?: string; start?: string; resume?: boolean; user?: string; uuid?: string; rewind?: string;
   account?: string; model?: string; sandbox?: string; interrupt?: string; answer?: string; mode?: string; setMode?: string; rename?: string;
   appendPrompt?: string; disallowedTools?: string; settingsDeny?: string[]; ultracode?: boolean; effort?: string; settings?: string; compactProc?: boolean;
   path?: string; rtkQuiet?: string; policy?: string | null; updatedInput?: Record<string, unknown>; carried?: string | null; reminded?: string | null }
@@ -240,6 +240,7 @@ export interface FakeVmController {
   readonly startCount: number;
   readonly openCount: number;
   readonly state: VmStatus['state'];
+  setState(state: VmStatus['state']): void;
   readonly lifecycle: VmLifecycle;
   block(): FakeVmGate;
   failNext(err?: Error): void;
@@ -249,10 +250,11 @@ export interface FakeVmController {
   readonly vm: VmHost;
 }
 export interface Host {
-  manager: Manager; dual: DualApplication; stops: StopStore; queues: QueueStore; dots: DotState;
+  manager: Manager; dual: DualApplication; stops: StopStore; dots: DotState;
   sessionStore: SessionStore; state: StateStore; mail: CollabDb; mailbox: Mailbox; promptStore: PromptStore;
   home: string; cwd: string; errors: string[];
   readonly store: DualApplication['local']['store'];
+  mainMailbox: { host: MainMailboxHost; start(): Promise<void> };
   readonly stop: StopInfo | null;
   stopOf(sessionId: string): StopInfo | null;
   errorsOf(sessionId: string): string[];
@@ -408,6 +410,7 @@ export function crashFixture(
     get startCount() { return vmStartCount; },
     get openCount() { return vmOpenCount; },
     get state() { return vmState; },
+    setState: setVmState,
     lifecycle: vmLifecycle,
     block() {
       let resolve!: () => void;
@@ -444,7 +447,7 @@ export function crashFixture(
   }
 
   /** 每次都用独立目录。from 省略时是全新环境 */
-  function boot(from?: string, opts?: { cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
+  function boot(from?: string, opts?: { manualMailbox?: boolean; cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
     const home = path.join(root, 'run' + ++generation);
     if (from) fs.cpSync(from, home, { recursive: true, filter: copyable });
     const base = path.join(home, 'claude');
@@ -509,7 +512,6 @@ export function crashFixture(
     const boundTo = (id: string) => sessionStore.boundClaudeAccount(id) ?? defaultAccountId;
     const dots = new DotState(state);
     const stops = new StopStore(state);
-    const queues = new QueueStore(dir);
     const sessions = new Sessions(dots);
     const accounts = {
       listAsync: async () => ({ list: accountIds.map(({ id, label }) => ({ id, label, loggedIn: true, active: id === defaultAccountId })) }),
@@ -648,17 +650,24 @@ export function crashFixture(
       };
     })() : undefined;
     const dual = new DualApplication(() => ({ accounts, database: path.join(dir, 'engine.db'),
-      ...(routing ? { routing, claudeGuest: CLAUDE_GUEST_INSTALL } : {}),
+      ...(routing ? { routing, claudeGuest: CLAUDE_GUEST_INSTALL,
+        mailboxVm: { host: vmHost, usesVm: (id: string) => configuredAccounts?.some(
+          account => account.id === boundTo(id) && account.placement === 'vm') === true } } : {}),
       codexAccounts: engine === 'claude' ? { list: () => ({ list: [] }), accountFor: () => null } : {
         list: () => ({ list: [{ id: 'a', label: 'A', loggedIn: true, active: true }] }),
         accountFor: (id: string) => id === 'a' ? { id, dir: codexHome } : null } }) as unknown as Omit<LocalDualOptions, 'createAppTools'>);
     if (engine === 'codex' && !from) sessionStore.bind(SID, { engine, accountId: 'a' });
     if (!from && !sessionStore.configOf(SID)) sessionStore.setConfig(SID, CONFIG);
     const promptStore = new PromptStore(dir);
-    const manager = new Manager({ dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, queues, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
+    const connect = vi.spyOn(dual, 'connectMailbox');
+    const manager = new Manager({ dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, sessions, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
       ...(opts?.cavemanLevel ? { cavemanLevel: opts.cavemanLevel } : {}),
       ...(opts?.rtkBin ? { rtkBin: opts.rtkBin } : {}),
       accounts: accounts as never, sessionStore });
+    const registered = connect.mock.calls[0]![0];
+    for (const name of ['onQueueChange', 'onQueueEmpty', 'onDeliveryDeferred', 'onDeliveryUnknown'] as const) vi.spyOn(registered, name);
+    const start = () => manager.startRecovery();
+    if (!opts?.manualMailbox) dual.whenReady(() => { void start(); });
     manager['cwdOf'].set(SID, cwd);
     const mail = new CollabDb(path.join(dir, 'collab.db'));
     const peers = { selfName: () => 'local', resolve: () => undefined, refresh: async () => [] };
@@ -679,7 +688,8 @@ export function crashFixture(
     };
     const errors = ensureSub(SID);
     let closed: Promise<void> | undefined;
-    const host: Host = { manager, dual, stops, queues, dots, sessionStore, state, mail, mailbox, promptStore, home, cwd, errors,
+    const host: Host = { manager, dual, stops, dots, sessionStore, state, mail, mailbox, promptStore, home, cwd, errors,
+      mainMailbox: { host: registered, start },
       get store() { return dual.local.store; },
       get stop(): StopInfo | null { return stops.get(SID); },
       stopOf: (sessionId: string) => stops.get(sessionId),
@@ -721,7 +731,25 @@ export function crashFixture(
     fs.cpSync(current, copy, { recursive: true, filter: copyable });
     return copy;
   }
-  /** 第 nth 次调用时断电；before=true 表示在调用发生前。旧实例继续跑完，不影响副本 */
+  /** 预留和开轮都必须等根事务提交；同步截取副本，避免等到下一微任务才观察。 */
+  function atCommit(store: Host['store'], sessionId: string, messageId: string, phase: 'reserved' | 'started',
+      stop: () => void) {
+    const original = store.transaction;
+    store.transaction = function<T>(work: () => T): T {
+      const value = original.call(store, work) as T;
+      if (!store['depth']) {
+        const hit = phase === 'reserved'
+          ? store.receipts.blocked(sessionId).some(r => r.item.messageId === messageId)
+          : [...store.inflight()].some(r => r.sessionId === sessionId && store.turnInput(sessionId, r.turnId).some(m => m.id === messageId));
+        if (hit) {
+          store.transaction = original;
+          stop();
+        }
+      }
+      return value;
+    };
+  }
+  /** 第 nth 次同步调用时断电；before=true 表示在调用发生前。不要用它判断异步完成或嵌套事务提交。 */
   function crashAt<T extends object>(target: T, method: keyof T & string, { before = false, nth = 1 } = {}): Promise<string> {
     const original = target[method] as (...args: unknown[]) => unknown;
     return new Promise(resolve => {
@@ -738,7 +766,7 @@ export function crashFixture(
   const read = (): Trace[] => fs.existsSync(trace)
     ? fs.readFileSync(trace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as Trace) : [];
   return {
-    root, cwd, boot, crash, crashAt,
+    root, cwd, boot, crash, crashAt, atCommit,
     vm: fakeVm,
     vmSpawns: () => vmSpawnCount,
     /** 副本里的历史文件 */
@@ -787,7 +815,7 @@ export function crashFixture(
       fs.writeFileSync(trace, rows.map(row => JSON.stringify(row) + '\n').join(''));
     },
     dump: () => ({ trace: read(), hosts: hosts.map(h => { try { return { errors: h.errors, stop: h.stop,
-      status: h.manager['runners'].get(SID)?.status, row: h.store.get(SID), pending: h.dual.queue.pending(SID),
+      status: h.manager['runners'].get(SID)?.status, row: h.store.get(SID), pending: h.dual.local.mailbox.queue(SID),
       inflight: [...h.store.inflight()], blocked: h.store.receipts.blocked(SID).map(r => r.item.messageId) }; } catch (e) { return String(e); } }) }),
     async dispose() {
       await Promise.allSettled(hosts.map(host => host.close()));

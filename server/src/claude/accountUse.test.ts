@@ -103,6 +103,7 @@ function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOp
     deferRecover: true, useAccount, engineAccount,
     sessionStore,
     dots: {
+      stateDir: dir, takeInflight: () => [], allInflight: () => ({}),
       getInflight: () => null, setBackground: vi.fn(), markInflight: vi.fn(), clearInflight: vi.fn(),
       setRunning: vi.fn(), setWaiting: vi.fn(), isRunning: () => false, turnFinished: vi.fn(),
     } as unknown as ManagerOptions['dots'],
@@ -221,7 +222,10 @@ function mainSession(extra: Partial<ManagerOptions> = {}) {
   return {
     ...h, accounts, idle,
     probe: () => manager['startProbe']('session', dir),
-    send: () => manager['sendToRunner']('session', dir, 'hello', config),
+    send: async () => {
+      await manager.startRecovery();
+      return manager['sendInternal']('session', dir, 'hello', config);
+    },
   };
 }
 
@@ -289,6 +293,7 @@ it.each(['原绑定缺失', '解析到别的号', '读取异常'])('计划任务
 
 it('计划任务拒绝冲突、失效原绑定，显式切换后允许复用', async () => {
   const h = scheduled('original', true);
+  await manager.startRecovery();
   expect(await h.execute('next')).toMatchObject({ status: 'fail', summary: expect.stringContaining('显式切换') });
   db.write([{ op: 'patch', key: key('original'), patch: { disabled: true } }]);
   expect((await h.execute()).status).toBe('fail');
@@ -309,6 +314,7 @@ it.each([
   [true, 'next', undefined, 'next'],
 ] as const)('计划任务 existing=%s 原绑定=%s 指定=%s，实际启动 %s', async (existing, bound, account, expected) => {
   const h = scheduled(bound, existing);
+  await manager.startRecovery();
   const result = await h.execute(account);
   expect(result.status).toBe('ok');
   expect(h.defaults).toHaveBeenCalledWith(result.sessionId, expected);
@@ -402,14 +408,14 @@ it('替换先解绑，旧进程关闭前两连接仍拒绝移除和清理，随�
   expect(count('original', 'codex')).toBe(0);
   expect(manager.processCount('original')).toBe(1);
   h.bind('session', 'next');
-  h.send();
+  await h.send();
   expect(manager.runnerCount).toBe(0);
   expect(manager.processCount('original')).toBe(1);
   expect(first.alive).toBe(false);
   expect(first.exited).toBe(false);
   await assertBusy('original');
   children[0].exit();
-  await manager['replacingRunner'].get('session');
+  await host.dual.local.mailbox.whenIdle('session');
   expect(prepared).toEqual([1, 1]);
   expect(h.idle).toHaveBeenCalledWith('original');
   expect(manager.runnerAccount('session')).toBe('next');
@@ -447,10 +453,22 @@ it.each(['stopAccounts', 'awaitRunnerExit', 'shutdown'] as const)('%s 强杀后�
   expect(h.idle.mock.calls).toEqual(action === 'shutdown' ? [] : [['original']]);
 });
 
+async function expectUnsent(h: ReturnType<typeof mainSession>, reason: string) {
+  const send = vi.fn();
+  manager['subs'].set('session', new Set([{ send }]));
+  const before = host.runners.flatMap(r => r.sends);
+  await h.send();
+  const { mailbox } = host.dual.local;
+  await mailbox.whenIdle('session');
+  expect(host.runners.flatMap(r => r.sends)).toEqual(before);
+  expect(mailbox.queue('session')).toEqual([expect.objectContaining({ text: 'hello' })]);
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message: expect.stringContaining(reason) }));
+}
+
 it.each(['send', 'probe', 'rewind'])('%s 同步启动失败立即释放未产生进程的占用', async action => {
   const h = mainSession();
   spawn.mockImplementationOnce(() => { throw new Error('fake spawn failed'); });
-  if (action === 'send') expect(h.send).toThrow('fake spawn failed');
+  if (action === 'send') await expectUnsent(h, 'fake spawn failed');
   if (action === 'probe') await expect(h.probe()).rejects.toThrow('fake spawn failed');
   if (action === 'rewind') await expect(manager.rewindSession('session', dir, 'target', config)).rejects.toThrow('fake spawn failed');
   expect(count('original')).toBe(0);
@@ -497,11 +515,17 @@ it('恢复通知启动失败不确认送达，下一次成功启动持有到退�
   expect(count('original')).toBe(0);
 });
 
-it('重启暂存时占用跟随主会话，退出后不遗留', () => {
+it('重启暂存时占用跟随主会话，退出后不遗留', async () => {
   const h = mainSession();
   manager.setHoldForRestart(true);
-  h.send();
+  await h.send();
   expect(spawn).not.toHaveBeenCalled();
+  expect(host.dual.local.mailbox.queue('session')).toEqual([expect.objectContaining({ text: 'hello', held: 'restart' })]);
+  expect(count('original')).toBe(0);
+  manager.setHoldForRestart(false);
+  manager.releaseHeldRestartQueues();
+  await host.dual.local.mailbox.whenIdle('session');
+  expect(host.last().sends.map(s => s.text)).toEqual(['hello']);
   expect(count('original')).toBe(1);
   host.last().exit();
   expect(count('original')).toBe(0);
@@ -519,7 +543,7 @@ it('准备后构造失败立即释放', async () => {
 it('spawn 成功后的初始化异常必须等真实退出，即使收尾钩子也失败', async () => {
   const h = mainSession();
   vi.mocked(manager['dots'].markInflight).mockImplementationOnce(() => { throw new Error('fake init failed'); });
-  expect(h.send).toThrow('fake init failed');
+  await expectUnsent(h, 'fake init failed');
   expect(children).toHaveLength(1);
   expect(count('original')).toBe(1);
   await assertBusy('original');
@@ -577,7 +601,7 @@ it.each(['停用', '移除', '拒绝', '异常'])('%s 时禁止准备、发送�
   } });
   if (mode === '停用') db.write([{ op: 'patch', key: key('original'), patch: { disabled: true } }]);
   if (mode === '移除') db.write([{ op: 'remove', key: key('original'), at: 2 }]);
-  expect(h.send).toThrow('会话账号不可用');
+  await expectUnsent(h, '会话账号不可用');
   await expect(h.probe()).rejects.toThrow('会话账号不可用');
   await expect(manager.rewindSession('session', dir, 'target', config)).rejects.toThrow('会话账号不可用');
   expect(h.accounts.prepare).not.toHaveBeenCalled();
@@ -589,12 +613,13 @@ it.each(['停用', '移除', '拒绝', '异常'])('%s 时禁止准备、发送�
 it('探测转正复用同一占用，停止事件不释放，换代后禁止复用', async () => {
   const h = mainSession();
   const r = await h.probe();
-  h.send();
+  await h.send();
   expect(spawn).toHaveBeenCalledTimes(1);
   manager['onRunnerStopped']('session', { kind: 'rate_limit', reason: 'limit' }, r);
   expect(count('original')).toBe(1);
   other.write([{ op: 'invalidate', key: key('original') }]);
-  expect(h.send).toThrow('会话账号不可用');
+  host.last().finish();
+  await expectUnsent(h, '会话账号不可用');
   expect(count('original')).toBe(1);
   children[0].exit();
   expect(count('original')).toBe(0);
@@ -648,13 +673,14 @@ it.each(nativeFamilies)('%s 空闲替换时旧实例脱离映射仍持有，退�
   const h = nativeSession(engine);
   const old = await h.probe();
   h.sessionStore.bind('session', { engine, accountId: 'next', nativeId: path.join(dir, 'target') });
-  manager['sendToRunner']('session', dir, 'hello', { ...config, model: 'provider/model' });
+  await manager.startRecovery();
+  await manager['sendInternal']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(manager.runnerCount).toBe(0);
   expect(ids.map(id => count(id, engine))).toEqual([1, 0]);
   expect(host.runners).toEqual([old]);
   expect(old.sends).toEqual([]);
   old.exit();
-  await manager['replacingRunner'].get('session');
+  await host.dual.local.mailbox.whenIdle('session');
   const next = host.last('session');
   expect(manager['runners'].get('session')).toBe(next);
   expect(next.sends.map(s => s.text)).toEqual(['hello']);
@@ -752,7 +778,8 @@ it.each(nativeFamilies)('%s 构造、启动失败及重启暂存不遗留未启�
   expect(during).toEqual([1, 1]);
   expect(count('original', engine)).toBe(0);
   manager.setHoldForRestart(true);
-  manager['sendToRunner']('session', dir, 'hello', { ...config, model: 'provider/model' });
+  await manager.startRecovery();
+  await manager['sendInternal']('session', dir, 'hello', { ...config, model: 'provider/model' });
   expect(spawn).toHaveBeenCalledTimes(1);
   host.last().exit();
   expect(manager.runnerCount).toBe(0);

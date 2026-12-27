@@ -15,7 +15,7 @@ const LETTER = '交接说明：继续剩余工作';
 const wrap = (text: string) => text.startsWith(HANDOFF_INSTRUCTION);
 /** 命令行收到的消息，整理指令和交接说明用短名代替 */
 const log = () => f.received().map(text => wrap(text) ? '整理' : text.startsWith('即将压缩') ? '压缩前补记' : text.includes(LETTER) ? '新会话' : text);
-const idle = (h: Host, id = SID) => until(() => !h.dual.queue.outstanding(id) && !h.store.hasStaged(id)
+const idle = (h: Host, id = SID) => until(() => !h.dual.local.mailbox.hasOutstanding(id)
   && h.manager['runners'].get(id)?.status === 'idle', '会话没有回到空闲');
 const children = () => [...new Set(f.starts().map(t => t.start!).filter(id => id !== SID))];
 const info = (h: Host) => h.manager['activeHandoffs'].get(SID)?.info.state;
@@ -198,6 +198,28 @@ it('等工具做完时断电：恢复成普通会话，旧消息照常发，可�
   const { sessionId } = await next.sessionSend(LETTER);
   f.release();
   await finished(next, sessionId!);
+});
+
+it.each(['旧发送意图', '已预留'])('整理指令%s时断电，恢复时一并清掉，不重新整理', async kind => {
+  const h = await hello();
+  const copy = kind === '已预留' ? f.crashAt(h.store.receipts, 'reserve') : undefined;
+  await start(h);
+  const writer = h.manager['activeHandoffs'].get(SID)!.writerMessageId!;
+  if (!copy) h.store.intent(SID, 'send', 'pending', { engine: 'claude', accountId: 'a', isNew: false, cwd: h.cwd,
+    args: [HANDOFF_INSTRUCTION, h.sessionStore.configOf(SID), writer, 'next', null, 'system'] }, writer);
+  const home = copy ? await copy : f.crash();
+  await h.close();
+  f.clear();
+  const next = f.boot(home, { manualMailbox: true });
+  if (copy) expect(next.store.receipts.blocked(SID)[0]?.item.messageId).toBe(writer);
+  else expect(next.store.intents('send', SID)).toHaveLength(1);
+  await next.mainMailbox.start();
+  await next.dual.local.mailbox.whenIdle(SID);
+  await lost(next);
+  expect(next.store.intents('send', SID)).toEqual([]);
+  expect(next.store.pending(SID).map(item => item.messageId)).not.toContain(writer);
+  expect(next.store.receipts.blocked(SID)).toEqual([]);
+  expect(log()).not.toContain('整理');
 });
 
 it.each([

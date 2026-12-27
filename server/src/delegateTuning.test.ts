@@ -12,7 +12,7 @@ import { KIROCLI_EXCLUDED_TOOLS, kiroMeta } from './engine/adapters/kirocli/prot
 import type { ResolvedResources } from './engine/contract.js';
 import { testDriverStart, testSessionSpec } from './engine/testing/specFixture.js';
 import { createDelegateBackend } from './engine/host/delegateBackend.js';
-import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './delegate/parse/claude.js';
+import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './engine/host/claudeDelegateProtocol.js';
 import { NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { getDelegateTuning, setDelegateTuning } from './delegate/tuning.js';
 import { delegateTuningView } from './delegate/tuningView.js';

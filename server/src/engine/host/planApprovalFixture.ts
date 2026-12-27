@@ -54,10 +54,10 @@ export function planApprovalFixture(engine: 'codex' | 'pi' | 'agy') {
       },
     };
   }
-  vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation(o => {
+  vi.spyOn(assemble, 'createLocalDualRuntime').mockImplementation((o, main) => {
     const a = adapter(o.codexAccounts.accountFor('a')!.dir!);
     const local = create({ ...o, piAdapter: engine === 'pi' ? a : undefined,
-      agy: engine === 'agy' ? { accounts: o.codexAccounts as never } : undefined });
+      agy: engine === 'agy' ? { accounts: o.codexAccounts as never } : undefined }, main);
     if (engine !== 'pi') Object.assign(local.registry['local'](engine).adapter, a);
     return local;
   });

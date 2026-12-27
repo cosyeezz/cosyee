@@ -22,8 +22,6 @@ import {
   type ResetProbeWindow,
   type UsageInfo,
 } from '@cosyee/shared';
-import type { CodeBuddyModel } from '../delegate/parse/codebuddy.js';
-import type { PiModelInfo } from '../delegate/parse/pi.js';
 import { scheduler } from '../scheduler/index.js';
 import { lstat } from './fs.js';
 import { writeFileAtomic } from './subagent-space.js';
@@ -304,6 +302,39 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     };
   }
 
+  /** 单个账号恢复失败不阻断服务装配。重试仍受开关、代次和关停约束。 */
+  restore(id: string, generation: number): void {
+    if (this.disposed) return;
+    try {
+      if (this.deps.generationOf?.(id) === generation) this.setEnabled(id, true);
+    } catch {
+      console.warn('[reset-probe] 恢复探测失败', this.deps.backend, id);
+      let e = this.entries.get(id);
+      if (!e) {
+        e = { id, generation, enabled: true, state: 'waiting', window: this.defaultWindow, runId: 0 };
+        this.entries.set(id, e);
+      }
+      if (e.generation === generation && e.enabled) this.retryRestore(e, e.runId);
+    }
+  }
+
+  private retryRestore(e: AccountProbeEntry, runId: number): void {
+    try {
+      this.scheduleAt(e.id, e, runId, this.now() + CHECK_INTERVAL_MS, async () => {
+        if (e.generation !== undefined) this.restore(e.id, e.generation);
+        else this.setEnabled(e.id, true);
+      });
+    } catch {
+      console.warn('[reset-probe] 恢复重试排程失败', this.deps.backend, e.id);
+      const handle = defaultSetTimer(() => {
+        if (this.disposed || this.entries.get(e.id) !== e || e.runId !== runId || !e.enabled) return;
+        e.cancelScheduled = undefined;
+        if (e.generation !== undefined) this.restore(e.id, e.generation);
+      }, CHECK_INTERVAL_MS);
+      e.cancelScheduled = () => defaultClearTimer(handle);
+    }
+  }
+
   /** 开关某账号的重置探测（重启恢复时也调 setEnabled(id, true)） */
   setEnabled(id: string, enabled: boolean): void {
     const e = this.getOrCreate(id);
@@ -331,7 +362,11 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     e.window = this.resolveCachedWindow(id);
     e.state = 'waiting';
     this.changed(e);
-    void this.evaluate(id, e, runId);
+    void this.evaluate(id, e, runId).catch(() => {
+      if (!this.isRunAlive(e, runId, false)) return;
+      console.warn('[reset-probe] 评估探测失败', this.deps.backend, id);
+      this.retryRestore(e, runId);
+    });
   }
 
   /** 手动立即执行一轮完整的重置探测（不依赖开关状态）；已在 sending/checking 时直接返回当前状态 */
@@ -655,7 +690,8 @@ export function claudeUsageToSnapshot(
   if (!usage) return null;
   const session = usage.limits.find((l) => l.kind === 'session') ?? null;
   const weekly = usage.limits.find((l) => l.kind === 'weekly') ?? null;
-  const blocked = weekly && weekly.percent >= 100 ? { resetsAt: weekly.resetsAt } : undefined;
+  const blocked = weekly && Number.isFinite(weekly.percent) && weekly.percent >= 100 ? { resetsAt: weekly.resetsAt } : undefined;
+  if (!blocked && session && !Number.isFinite(session.percent)) return null;
   return {
     window: '5h',
     hasBucket: session !== null,
@@ -807,6 +843,14 @@ export function parseCodeBuddyCreditMultiplier(credits: string): number | null {
   return null;
 }
 
+interface CodeBuddyModel {
+  id: string;
+  name: string;
+  credits: string;
+  efforts: DelegateEffort[];
+  maxInputTokens: number | null;
+}
+
 /** CodeBuddy 测试模型选择：按 credits 倍率取最小（免费模型 0 优先），不走 findPrice；最低 effort */
 export function pickCodeBuddyTestModel(
   models: readonly CodeBuddyModel[],
@@ -845,7 +889,18 @@ export function pickDshTestModel(
   return { model: chosen.value, effort: pickLowestEffort(chosen.efforts) ?? 'none' };
 }
 
-/** Pi 测试模型选择：parsePiModels + findPrice 最小；无价格时用 currentModelId，再不行用列表首项 */
+interface PiModelInfo {
+  id: string;
+  name: string;
+  provider: string;
+  levels: string[];
+  contextWindow: number | null;
+  defaultEffort?: string;
+  effortDescriptions?: Record<string, string>;
+  unsupportedEfforts?: string[];
+}
+
+/** Pi 测试模型选择：findPrice 最小；无价格时用 currentModelId，再不行用列表首项 */
 export function pickPiTestModel(
   models: readonly PiModelInfo[],
   currentModelId?: string | null,

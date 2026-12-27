@@ -59,6 +59,9 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
     sessions.setFlags({ isDeleted: () => false, pinKind: () => null, engineUsage: id => dual.mainUsage(id) });
     const manager = new Manager({ sessionStore: testSessionStore(), dual, dots, sessions, deferRecover: true, retryPollMs: 0,
       codexAccountKind: () => 'subscription', piAccountKind: () => 'api' });
+    manager['sessionStore'].bind(sessionId, { engine, accountId: account.id });
+    manager['cwdOf'].set(sessionId, cwd);
+    await manager.openMailbox();
     const end = vi.fn(), status = vi.fn();
     const init = { sessionId, account, cwd, isNew, config, hooks: { onStatus: status, onEvent() {}, onExit() {},
       onSettings() {}, onTurnEnd: end } } as unknown as RunnerInit;
@@ -96,7 +99,7 @@ it.each(['codex', 'pi'] as const)('%s direct 主会话按请求入账，重放�
       expect((await sessions.historyVersioned(sessionId, cwd)).entries?.length).toBeGreaterThan(1);
       const session = dual.local.registry.peekLocal(sessionId)!;
       const [usage] = ((await session.history()).turns![0] as unknown as { usage: EngineUsage[] }).usage;
-      expect(usage.requestId).toMatch(engine === 'pi' ? new RegExp(`^pi:${sessionId}:`) : /^codex:thread-test:turn-1:240$/);
+      expect(usage.requestId).toMatch(engine === 'pi' ? new RegExp(`^pi-anon:${sessionId}:`) : /^codex:thread-test:turn-1:240$/);
       const expected = { backend: engine, id: usage.requestId, account: 'worker', session: sessionId, at: usage.at,
         layer: 'main', agent: null, toolUseId: null, effort: 'low', create5m: 0, create1h: 0,
         ...(engine === 'pi' ? { model: 'one', accountKind: 'api', input: 8, output: 4, read: 0 }

@@ -8,7 +8,6 @@ import type { SessionConfig } from '@cosyee/shared';
 import { Manager } from '../../claude/manager.js';
 import * as bin from '../../cli/process.js';
 import type { RunnerTimings } from '../../claude/runnerTypes.js';
-import { QueueStore } from '../../claude/queueStore.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { Sessions } from '../../sessions.js';
 import { DotState } from '../../state.js';
@@ -605,7 +604,6 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
 
   const dots = new DotState(state);
   const stops = new StopStore(state);
-  const queues = new QueueStore(home);
   const sessions = new Sessions(dots);
   const sessionStore = new SessionStore({ state, enginesFile: path.join(home, 'bindings.json') });
   sessionStore.bind(SID, { engine, accountId: 'a' });
@@ -629,7 +627,6 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
     dual,
     dots,
     stops,
-    queues,
     sessions,
     prompts: promptStore,
     store: state,
@@ -642,6 +639,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
     engineLoggedIn: (eng, id) => eng === engine && (id === 'a' || id === 'b'),
   });
   manager['cwdOf'].set(SID, cwd);
+  dual.whenReady(() => { void manager.startRecovery(); });
 
   const errors: string[] = [];
   const shownConfigs: SessionConfig[] = [];
@@ -677,7 +675,7 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
   };
 
   const waitIdle = () => until(
-    () => !dual.queue.outstanding(SID) && !dual.local.store.hasStaged(SID) && manager['runners'].get(SID)?.status === 'idle',
+    () => !dual.local.mailbox.hasOutstanding(SID) && manager['runners'].get(SID)?.status === 'idle',
     `${engine} 会话未回到空闲`,
   );
 

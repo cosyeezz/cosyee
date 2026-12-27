@@ -118,9 +118,10 @@ export async function syntheticVm(type: string, options: {
   paths?: PathMap; resources?: ResourceResolver; missingCli?: boolean;
   guest?: EngineDriver;
 } = {}) {
-  const [{ bindDriver }, { createEngineRegistry }, { fakeAdapter }, { createTestResources }] = await Promise.all([
+  const [{ bindDriver }, { createEngineRegistry }, { fakeAdapter }, { createTestResources }, { testMailbox }] = await Promise.all([
     import('../../../engine-host/host.js'), import('../engine/runtime/index.js'),
     import('../engine/runtime/fake-adapter.js'), import('../engine/runtime/testing.js'),
+    import('../engine/testing/mailbox.js'),
   ]);
   const { a, b } = memoryLink();
   const cli = fakeAdapter();
@@ -129,7 +130,8 @@ export async function syntheticVm(type: string, options: {
   const hostIO: ('fetch' | 'connect' | 'spawn')[] = [];
   const fetch: DriverContext['fetch'] = async () => { hostIO.push('fetch'); throw fault('INTERNAL', '误用本机网络'); };
   const spawn: DriverContext['spawn'] = () => { hostIO.push('spawn'); throw fault('INTERNAL', '误用本机进程'); };
-  const registry = createEngineRegistry({ machine: 'local', database: ':memory:', resources: options.resources ?? createTestResources(),
+  const registry: ReturnType<typeof createEngineRegistry> = createEngineRegistry({ machine: 'local', database: ':memory:', resources: options.resources ?? createTestResources(),
+    createMailbox: testMailbox(() => registry),
     fetch, spawn,
     bindings: { namespaceOf: () => 'direct', info: () => ({ mode: 'direct', placement: 'vm', state: 'ok' }), onChange: () => () => {} },
     route: { routeOf: () => ({ place: 'vm', via: 'direct' }), onChange: () => () => {} },

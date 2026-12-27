@@ -752,6 +752,14 @@ describe('7 引擎 × 4 会话模式现状矩阵（11a 固定现状）', () => {
   // 外层环境已设超时时产品不会覆盖，先清掉，结果才不随运行环境变。
   beforeEach(() => { vi.stubEnv('MCP_TOOL_TIMEOUT', undefined); });
 
+  it.each(ENGINES)('%s：等环境可撤回，就绪后 CLI 只按入队顺序收到剩余两条', async engine => {
+    const harness = await createMatrixHarness(true);
+    cleanups.push(() => harness.dispose());
+    expect(await harness.runEnvQueue(engine)).toEqual({
+      held: ['env', 'env', 'env'], cancelled: true, before: [], after: ['first', 'second'], ends: 2, pending: false,
+    });
+  }, 15000);
+
   afterEach(async () => {
     vi.unstubAllEnvs();
     while (cleanups.length) await cleanups.pop()!();

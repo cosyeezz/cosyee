@@ -13,7 +13,7 @@ import { cleanEnv, killTree, spawnSpec, watchProxyChild } from '../../cli/proces
 import { taskIdentityEnv, stripInheritedIdentity } from '../../delegate/backend.js';
 import { browserCallerEnv } from '../../browser/caller.js';
 import { delegateEnv, PROXY_VARS, withGatewayDomainEnv } from '../../proxy/env.js';
-import { claudeNativeCompactWindow } from '../../delegate/parse/claude.js';
+import { claudeNativeCompactWindow } from './claudeDelegateProtocol.js';
 import { delegateLaunch } from '../adapters/claude/delegate.js';
 import { recordChild } from '../../childRegistry.js';
 import { assertProxyReady } from '../../proxy/runtime.js';

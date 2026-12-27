@@ -6,6 +6,8 @@ import { expect, it, vi } from 'vitest';
 import type { EngineEvent, EngineQueueItem } from '@cosyee/shared';
 import { fault, notSent, type DriverEvent, type DriverSession } from '../contract.js';
 import { fixture } from './fake-adapter.js';
+import { accountKey } from './common.js';
+import { seedBlockedHead } from '../testing/blockedHead.js';
 import { currentStartSignal, START_TIMEOUT_MS } from './startAttempt.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
@@ -48,7 +50,7 @@ async function open(file: string, seed?: EngineQueueItem[]) {
       } };
     };
     return {
-      s, db, driver, events, prompts, reservations, hooks, emit: (event: DriverEvent) => emit(event),
+      s, store, db, driver, events, prompts, reservations, hooks, emit: (event: DriverEvent) => emit(event),
       async dispose() {
         try { await f.dispose(); } finally { db.close(); }
       },
@@ -86,7 +88,7 @@ async function expectBlocked(h: Host, attempt: string) {
     expect(h.prompts).toEqual([]);
   };
   check();
-  await s.resumeQueue(() => true);
+  await s.registry.mailbox.wakeHead('s');
   await s.warm();
   expect(await s.unqueue('first')).toBe(false);
   await expect(s.sendNow('second')).rejects.toMatchObject({ code: 'CONFLICT' });
@@ -100,7 +102,7 @@ async function expectDelivered(h: Host, expected: ReturnType<typeof msg>[]) {
   expect(s.state().queue).toEqual([]);
   expect(s.store.pending('s')).toEqual([]);
   expect(s.store.receipts.blocked('s')).toEqual([]);
-  await s.resumeQueue(() => true);
+  await s.registry.mailbox.wakeHead('s');
   await nextTurn();
   expect(h.prompts).toMatchObject(expected.map(message => ({ messages: [message] })));
   expect(h.reservations).toMatchObject(expected.map(message => [message]));
@@ -139,8 +141,11 @@ it('持久直发已受理未开轮，重启只允许双击重发一次，换号�
   const h = await open(snapshot);
   try {
     await expectBlocked(h, attempt);
-    const resend = () => h.s.resolveUnknown('first', 'resend');
-    expect(await Promise.all([resend(), resend()])).toEqual([true, false]);
+    const resend = () => h.s.registry.mailbox.resolve('s', 'first', 'resend');
+    expect(await Promise.all([resend(), resend()])).toMatchObject([{ ok: true }, { ok: false, code: 409 }]);
+    await nextTurn();
+    expect(h.prompts).toEqual([]);
+    await h.s.warm();
     await nextTurn();
     expect(h.prompts).toHaveLength(3);
     const id = h.prompts[0]!.messages[0]!.messageId;
@@ -149,6 +154,66 @@ it('持久直发已受理未开轮，重启只允许双击重发一次，换号�
     expect(h.s.store.receipts.resolve('s', attempt, 'discard')).toBe(false);
     expect(await h.s.send(msg('first', '同文'))).toMatchObject({ state: 'duplicate' });
     await expectDelivered(h, [msg(id, '同文'), msg('second', '同文'), msg('third', '同文')]);
+  } finally { await h.dispose(); }
+});
+
+it.each(['撤回后一条', '本实例撤尾', '用户新发', '改设置', '准备中撤尾', '队首另加重启扣'] as const)('结清重发后%s，按现有顺序恰好单投且不越扣', async change => {
+  const file = database();
+  const first = queued('first');
+  const before = await open(file, [first, ...tail()]);
+  try {
+    const { account, cwd } = before.s.record;
+    expect(before.store.receipts.reserve('s', randomUUID(), [first], 'prompt', {
+      binding: JSON.stringify([accountKey(account), cwd]),
+    })).toBeTruthy();
+  } finally { await before.dispose(); }
+  const h = await open(file);
+  try {
+    const start = h.driver.start.bind(h.driver);
+    const starts = vi.spyOn(h.driver, 'start').mockImplementation(async (...args) => {
+      const live = await start(...args);
+      if (change === '改设置') live.configure = async () => ({ model: { effective: 'next-start' } });
+      return live;
+    });
+    const withdraw = () => expect(h.store.receipts.withdraw('s', 'third')).toBe(true);
+    if (change === '准备中撤尾') starts.mockImplementationOnce(async (...args) => {
+      const live = await start(...args); withdraw(); return live;
+    });
+    h.hooks.prompt = async request => { h.emit(startEvent(request)); };
+    expect(await h.s.registry.mailbox.resolve('s', 'first', 'resend')).toEqual({ ok: true });
+    await nextTurn();
+    expect(h.prompts).toEqual([]);
+    expect(starts).not.toHaveBeenCalled();
+    await h.s.warm();
+    await nextTurn();
+    expect(h.prompts).toHaveLength(1);
+    const id = h.prompts[0]!.messages[0]!.messageId;
+    expect(id).not.toBe('first');
+    if (change === '撤回后一条') withdraw(); // 另一写方已撤回，当前实例只能从预留复核发现变化。
+    if (change === '本实例撤尾') expect(await h.s.unqueue('third')).toBe(true);
+    if (change === '用户新发') expect(await h.s.send(msg('fourth'))).toEqual({ state: 'queued' });
+    if (change === '改设置') {
+      await h.s.configure({ model: 'two' });
+      expect(h.s.restart).toBe(true);
+    }
+    if (change === '队首另加重启扣') {
+      const second = tail()[0];
+      expect(h.store.updatePending('s', second, { ...second, state: 'held', heldReason: 'restart' })).toBe(true);
+    }
+    h.hooks.prompt = undefined;
+    h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+    await nextTurn();
+    if (change === '队首另加重启扣') {
+      expect(h.prompts).toHaveLength(1);
+      expect(h.store.pending('s')).toMatchObject([{ messageId: 'second', heldReason: 'restart' }, { messageId: 'third' }]);
+      expect(reserved(h)).toEqual([]);
+      return;
+    }
+    expect(starts).toHaveBeenCalledTimes(change === '改设置' ? 2 : 1);
+    const expected = [msg(id, 'first'), msg('second', '同文')];
+    if (change !== '撤回后一条' && change !== '本实例撤尾' && change !== '准备中撤尾') expected.push(msg('third', '同文'));
+    if (change === '用户新发') expected.push(msg('fourth'));
+    await expectDelivered(h, expected);
   } finally { await h.dispose(); }
 });
 
@@ -230,9 +295,24 @@ it('直发启动被拒可同 ID 重试；预留提交失败明确报错，未调
   const retry = await open(file);
   try {
     expect(retry.s.state().queue).toMatchObject([item]);
-    await retry.s.resumeQueue(() => true);
+    await retry.s.sendNow(item.messageId);
     await expectDelivered(retry, [item]);
   } finally { await retry.dispose(); }
+});
+
+it('已打开的空会话收到信箱预留后明确拒收：原件仍持久排队，不误报结果不明', async () => {
+  const h = await open(database(), []);
+  try {
+    const item = queued('first');
+    h.store.enqueue('s', item);
+    h.hooks.prompt = async () => { throw fault('INVALID_ARGUMENT', '明确拒收'); };
+    expect(await h.s.prepareDelivery(item)).toMatchObject({ status: 'ready' });
+    const claim = h.store.receipts.reserve('s', randomUUID(), [item], 'prompt');
+    if (!claim) throw new Error('未能预留');
+    expect(await h.s.deliverReserved(item, claim)).toEqual({ status: 'deferred', error: '明确拒收' });
+    expect(h.store.pending('s')).toEqual([item]);
+    expect(h.store.receipts.hasPending('s')).toBe(false);
+  } finally { await h.dispose(); }
 });
 
 it('驱动开轮后迟拒，不回滚已确认的消息，也不复投', async () => {
@@ -309,11 +389,60 @@ it('预留已提交但未调用驱动，重启原位阻断，双击放弃只处�
   const h = await open(file);
   try {
     await expectBlocked(h, attempt);
-    const discard = () => h.s.resolveUnknown('first', 'discard');
-    expect(await Promise.all([discard(), discard()])).toEqual([true, false]);
+    const discard = () => h.s.registry.mailbox.resolve('s', 'first', 'discard');
+    expect(await Promise.all([discard(), discard()])).toMatchObject([{ ok: true }, { ok: false, code: 409 }]);
+    await nextTurn();
+    expect(h.prompts).toEqual([]);
+    await h.s.warm();
     expect(h.s.store.receipts.resolve('s', attempt, 'resend')).toBe(false);
     expect(await h.s.send(msg('first', '同文'))).toMatchObject({ state: 'duplicate' });
     await expectDelivered(h, [msg('second', '同文'), msg('third', '同文')]);
+  } finally { await h.dispose(); }
+});
+
+it('宿主核对已收到：处置失配回滚补记的轮次、输入帧，重试只补一次且不发队尾', async () => {
+  const file = database();
+  const first = queued('first');
+  const before = await open(file, [first, ...tail()]);
+  const attempt = randomUUID();
+  try { expect(before.store.receipts.reserve('s', attempt, [first])).toBeTruthy(); }
+  finally { await before.dispose(); }
+  const h = await open(file);
+  try {
+    const resolve = () => h.s.registry.mailbox.resolve('s', 'first', 'confirm');
+    const write = vi.spyOn(h.store.receipts, 'resolve').mockReturnValueOnce(false);
+    await expect(resolve()).rejects.toMatchObject({ code: 'CONFLICT' });
+    expectNoStart(h);
+    expect(h.store.receipts.blocked('s')).toMatchObject([{ attempt }]);
+    expect(await resolve()).toEqual({ ok: true });
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(h.store.hasInflight('s', attempt)).toBe(true);
+    expect(h.store.pending('s')).toEqual(tail());
+    expect(h.s.state().queue).toEqual(tail());
+    await nextTurn();
+    expect(h.prompts).toEqual([]);
+  } finally { await h.dispose(); }
+});
+
+it.each(['confirm', 'discard'] as const)('未决处置 %s：确认接收交给中断续跑，放弃也不抢发队尾', async action => {
+  const file = database();
+  const first = queued('first');
+  const before = await open(file, [first, ...tail()]);
+  const attempt = randomUUID();
+  try {
+    expect(before.store.receipts.reserve('s', attempt, [first])).toBeTruthy();
+  } finally { await before.dispose(); }
+  const h = await open(file);
+  try {
+    const wake = vi.spyOn(h.s.registry.mailbox, 'wakeHead');
+    expect(await h.s.registry.mailbox.resolve('s', 'first', action)).toEqual({ ok: true });
+    expect(wake).not.toHaveBeenCalled();
+    expect(h.store.hasInflight('s', attempt)).toBe(action === 'confirm');
+    expect(h.s.busy).toBe(false);
+    await nextTurn();
+    expect(h.prompts).toEqual([]);
+    expect(h.store.pending('s')).toEqual(tail());
+    expect(reserved(h)).toEqual([]);
   } finally { await h.dispose(); }
 });
 
@@ -333,7 +462,7 @@ it('普通冷队列启动挂起到 900000ms 超时，关库重开后同文异 ID
     });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const work = h.s.resumeQueue(() => true);
+      const work = h.s.sendNow('first');
       const result = expect(work).rejects.toMatchObject({ code: 'TIMEOUT' });
       await Promise.race([starting, result]);
       expect(start).toHaveBeenCalledOnce();
@@ -355,7 +484,7 @@ it('普通冷队列启动挂起到 900000ms 超时，关库重开后同文异 ID
   try {
     expect(reopened.s.state().queue).toEqual(items);
     expect(reopened.s.store.pending('s')).toEqual(items);
-    await reopened.s.resumeQueue(() => true);
+    await reopened.s.sendNow('first');
     await expectDelivered(reopened, [msg('first', '同文'), msg('second', '同文'), msg('third', '同文'), msg('last', '末尾')]);
   } finally { await reopened.dispose(); }
 });
@@ -370,6 +499,27 @@ function interruptBatch(h: Host) {
   expect(h.s.store.hasInflight('s', 'old')).toBe(true);
   expect(h.s.state().queue).toEqual(tail());
 }
+
+it.each(['追加', '重排'])('中断准备期间另一连接%s队列，整批放弃，不占用原件或系统头', async change => {
+  const owner = await open(database(), tail());
+  try {
+    interruptBatch(owner);
+    const reserve = owner.store.receipts.reserve.bind(owner.store.receipts);
+    const spy = vi.spyOn(owner.store.receipts, 'reserve').mockImplementationOnce((...args) => {
+      const item = change === '追加' ? { ...tail()[0]!, messageId: 'outside' } : tail()[0]!;
+      if (change === '重排') owner.db.prepare('DELETE FROM inputs WHERE s=? AND id=?').run('s', item.messageId);
+      owner.db.prepare('INSERT INTO inputs(s,id,item) VALUES(?,?,?)').run('s', item.messageId, JSON.stringify(item));
+      return reserve(...args);
+    });
+    await owner.s.resumeInterrupted('old', '续接', () => true);
+    expect(spy).toHaveBeenCalledOnce();
+    expect(owner.prompts).toEqual([]);
+    expect(reserved(owner)).toEqual([]);
+    expect(owner.store.hasInflight('s', 'old')).toBe(true);
+    expect(owner.store.pending('s').map(item => item.messageId)).toEqual(change === '追加'
+      ? ['second', 'third', 'outside'] : ['third', 'second']);
+  } finally { await owner.dispose(); }
+});
 
 it('中断整批受理未开轮，同库活跃占用拒绝重发，冷开冻结系统头和同文两项且保留批外队尾', async () => {
   const file = database(), snapshot = database();
@@ -460,11 +610,11 @@ it('中断整批受理未开轮，同库活跃占用拒绝重发，冷开冻结�
     expect(cold.s.busy).toBe(false);
     frozen(cold);
     await cold.s.resumeInterrupted('old', '不得再次续接', () => true);
-    await cold.s.resumeQueue(() => true);
+    await cold.s.registry.mailbox.wakeHead('s');
     await nextTurn();
     frozen(cold);
     // 同一预留在原持有者退出后确实可处置。暂不放行新一轮，直接核对换号后的顺序。
-    expect(await cold.s.resolveUnknown(head, 'resend', () => false)).toBe(true);
+    expect(await cold.s.resolveUnknown(head, 'resend')).toBe(true);
     expect(await cold.s.resolveUnknown('second', 'resend')).toBe(false);
     const next = cold.s.state().queue;
     expect(next).toHaveLength(4);
@@ -555,7 +705,7 @@ it('中断续接与关停交叉，明确拒收可再续，失联保留整组且�
         expect(cold.s.store.pending('s')).toEqual([]);
         expect(reserved(cold)).toEqual([]);
       } else {
-        await cold.s.resumeQueue(() => true);
+        await cold.s.registry.mailbox.wakeHead('s');
         expect(cold.prompts).toEqual([]);
         expect(cold.s.state().queue).toMatchObject([msg(head, '续接'), ...tail()].map(item => ({ ...item, state: 'started' })));
         expect(cold.s.store.receipts.hasPending('s', attempt!, 'old')).toBe(true);
@@ -577,6 +727,34 @@ async function startForSteer(h: Host) {
   expect(h.prompts).toMatchObject([{ messages: [msg('base')] }]);
   return { live: h.s.live!, turn };
 }
+
+it.each([true, false])('信箱预留插话不再二次预留，同轮不反复投递（消费=%s）', async consumed => {
+  const h = await open(database(), []);
+  try {
+    const { live, turn } = await startForSteer(h);
+    const item = { ...queued('插话'), mode: 'steer' as const };
+    h.store.enqueue('s', queued('稍后'));
+    h.store.enqueue('s', item);
+    live.steer = vi.fn(async () => {
+      if (!consumed) throw notSent(fault('CONFLICT', '回合收尾'));
+      h.emit({ kind: 'steer.consumed', data: { messageId: item.messageId } });
+    });
+    const result = await h.s.prepareDelivery(item);
+    if (result.status !== 'ready' || result.reservation.kind !== 'steer') throw new Error('没有准备插话');
+    expect(result.reservation.steerTurnId).toBe(turn);
+    const reserve = vi.spyOn(h.store.receipts, 'reserve');
+    const claim = h.store.receipts.reserve('s', randomUUID(), [item], 'steer', result.reservation);
+    if (!claim) throw new Error('没有预留插话');
+    expect(await h.s.deliverReserved(item, claim)).toMatchObject({ status: consumed ? 'confirmed' : 'deferred' });
+    if (!consumed) {
+      expect(h.store.receipts.release(claim)).toBe(true);
+      expect(await h.s.prepareDelivery(item)).toEqual({ status: 'busy' });
+    }
+    expect(h.store.pending('s').map(q => q.messageId)).toEqual(consumed ? ['稍后'] : ['稍后', '插话']);
+    expect(reserve).toHaveBeenCalledOnce();
+    expect(live.steer).toHaveBeenCalledOnce();
+  } finally { await h.dispose(); }
+});
 
 it('插话同步消费，写帧及补存持续失败，重开只保留未确认原件不自动投递', async () => {
   const file = database();
@@ -624,7 +802,7 @@ it('插话同步消费，写帧及补存持续失败，重开只保留未确认�
     // 移去写故障，排除因数据库仍不可写而未重投的假阳性。
     cold.db.exec('DROP TRIGGER fail_steer');
     expect(cold.s.state().queue).toMatchObject([{ ...item, state: 'started' }]);
-    await cold.s.resumeQueue(() => true);
+    await cold.s.registry.mailbox.wakeHead('s');
     await cold.s.warm();
     await nextTurn();
     expect(cold.prompts).toEqual([]);
@@ -672,7 +850,7 @@ it.each([
     expect(cold.s.state().queue).toMatchObject([{ messageId: 'early' }]);
     expect(reserved(cold)).toEqual([]);
     cold.hooks.prompt = async request => { cold.emit(startEvent(request)); };
-    await cold.s.resumeQueue(() => true);
+    await cold.s.sendNow('early');
     await expect.poll(() => cold.prompts.map(p => p.messages.map(m => m.messageId))).toEqual([['early']]);
   } finally { await cold.dispose(); }
 });
@@ -711,6 +889,82 @@ it('立即发送会打断当前回合并优先投递这一条，其余排队消�
     await expect.poll(sent).toEqual(['base', 'now', 'first']);
     h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
     await expect.poll(sent).toEqual(['base', 'now', 'first', 'second']);
+  } finally { await h.dispose(); }
+});
+
+it.each(['回合结束', '进程退出'])('限本轮插话和预留同事务，未确认时%s不能续投', async end => {
+  const file = database();
+  const h = await open(file, []);
+  try {
+    const { live } = await startForSteer(h);
+    const enqueue = h.store.enqueue.bind(h.store);
+    let observed = false;
+    vi.spyOn(h.store, 'enqueue').mockImplementation((s, item) => {
+      enqueue(s, item);
+      if (item.messageId !== 'only') return;
+      observed = true;
+      expect(h.db.prepare("SELECT id FROM inputs WHERE s='s' AND id='only'").get()).toBeUndefined();
+    });
+    live.steer = vi.fn(async () => {
+      expect(reserved(h)).toMatchObject([{ id: 'only', kind: 'steer' }]);
+      expect(h.db.prepare("SELECT item FROM inputs WHERE s='s' AND id='only'").get()?.item).toBeTruthy();
+      if (end === '回合结束') h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+      else h.emit({ kind: 'exit', data: { reason: 'crashed' } });
+    });
+    const lane = h.s.registry.mailbox;
+    await lane.hold('s', 'compact');
+    await expect(h.s.sendSteer(msg('ordinary'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    await lane.hold('s', 'switch');
+    await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' })).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(h.store.pending('s')).toEqual([]);
+    await lane.release('s', 'switch');
+    await lane.release('s', 'compact');
+    expect(await h.s.sendSteer(msg('only'))).toMatchObject({ state: 'steered' });
+    expect(observed).toBe(true);
+    await nextTurn();
+    expect(live.steer).toHaveBeenCalledOnce();
+    expect(h.prompts).toHaveLength(1);
+    expect(h.s.state().queue).toMatchObject([{ messageId: 'only', state: 'started' }]);
+  } finally { await h.dispose(); }
+  const next = await open(file);
+  try {
+    await next.s.registry.mailbox.wakeHead('s');
+    expect(await next.s.send(msg('only'))).toEqual({ state: 'duplicate' });
+    expect(next.prompts).toEqual([]);
+    expect(reserved(next)).toMatchObject([{ id: 'only', kind: 'steer' }]);
+  } finally { await next.dispose(); }
+});
+
+it.each(['首轮前', '首轮后'])('结清后另一连接在%s换号再换回，旧许可不能续投', async phase => {
+  const file = database();
+  const previous = await open(file, tail());
+  const blocked = seedBlockedHead(previous.store, 's');
+  await previous.dispose();
+  const h = await open(file);
+  try {
+    const change = () => {
+      const set = h.db.prepare("UPDATE sessions SET data=json_set(data,'$.account.accountId',?) WHERE id='s'");
+      set.run('b'); set.run('a');
+    };
+    const box = h.s.registry.mailbox;
+    expect(await box.resolve('s', blocked, 'discard')).toEqual({ ok: true });
+    await nextTurn();
+    expect(h.prompts).toEqual([]);
+    if (phase === '首轮后') {
+      h.hooks.prompt = async request => { h.emit(startEvent(request)); };
+      await h.s.sendNow('second');
+      await box.hold('s', 'compact');
+      h.emit({ kind: 'turn.end', data: { outcome: 'ok' } });
+      await nextTurn();
+      box.clearHoldSync('s', 'compact');
+    }
+    const permit = box.recoveryPermit('s', () => h.s)!;
+    change();
+    expect(permit()).toBe(false);
+    await nextTurn();
+    expect(h.prompts).toHaveLength(phase === '首轮前' ? 0 : 1);
+    expect(h.store.pending('s')).toEqual(phase === '首轮前' ? tail() : tail().slice(1));
+    expect(reserved(h)).toEqual([]);
   } finally { await h.dispose(); }
 });
 
@@ -781,7 +1035,7 @@ it('同轮两次插话返回不等于消费，活跃占用不可重发，明确�
   } finally { await h.dispose(); }
 });
 
-it('临时会话的直发、插话和系统发送以及持久会话未受理暂扣票均不留投递凭证', async () => {
+it('临时会话直发、插话和系统发送以及持久会话受理前的暂扣均不留投递凭证', async () => {
   const file = database();
   const f = fixture(true, { database: file });
   const db = new DatabaseSync(file);
@@ -809,20 +1063,20 @@ it('临时会话的直发、插话和系统发送以及持久会话未受理暂�
     clean();
     await engine.open({ sessionId: 's', cwd: f.cwd });
     const s = await f.registry.session('s');
-    s.compactHeld.hold(msg('held'), undefined, 'ticket');
-    expect(s.compactHeld.any()).toBe(true);
+    await s.registry.mailbox.hold('s', 'compact');
+    expect(s.store.seen('s', 'held')).toBe(false);
     expect(s.state().queue).toEqual([]);
     clean();
     const cold = await open(file);
     try {
-      expect(cold.s.compactHeld.any()).toBe(false);
+      expect(cold.store.seen('s', 'held')).toBe(false);
       expect(cold.s.state().queue).toEqual([]);
-      await cold.s.resumeQueue(() => true);
+      await cold.s.registry.mailbox.wakeHead('s');
       expect(cold.prompts).toEqual([]);
     } finally { await cold.dispose(); }
-    s.compactHeld.settle('held', 'ticket', false);
-    s.compactHeld.settle('held', 'ticket', true);
-    expect(s.compactHeld.any()).toBe(false);
+    await s.registry.mailbox.release('s', 'compact');
+    await s.registry.mailbox.release('s', 'compact');
+    expect(s.store.seen('s', 'held')).toBe(false);
     expect(s.state().queue).toEqual([]);
     expect(f.requests).toHaveLength(2);
     clean();
@@ -866,7 +1120,7 @@ it('持久直发进入 prompt 后超时，原句柄显示未决队首但不能�
     expect(await h.s.resolveUnknown('first', 'resend')).toBe(false);
     expect(await h.s.resolveUnknown('first', 'discard')).toBe(false);
     expect(await h.s.send(second)).toEqual({ state: 'queued' });
-    await h.s.resumeQueue(() => true);
+    await h.s.registry.mailbox.wakeHead('s');
     await nextTurn();
     check([second]);
   } finally { await h.dispose(); }
@@ -887,7 +1141,7 @@ it('正常开轮结束后队首 prompt 超时，原位标未决且仅提示一�
     expect(h.reservations).toMatchObject([[msg('base')], [second]]);
     expect(h.s.store.hasInflight('s', turn)).toBe(false);
     expect(h.events.filter(e => e.kind === 'turn.end')).toMatchObject([{ data: { outcome: 'ok' } }]);
-    await h.s.resumeQueue(() => true);
+    await h.s.registry.mailbox.wakeHead('s');
     await nextTurn();
     expect(h.s.live).toBe(live);
     expect(h.prompts).toHaveLength(2);
@@ -911,7 +1165,7 @@ it('正常开轮结束后队首 prompt 超时，原位标未决且仅提示一�
     expect(batch.reservations).toMatchObject([group]);
     const extra = msg('outside', '批外');
     expect(await batch.s.send(extra)).toEqual({ state: 'queued' });
-    await batch.s.resumeQueue(() => true);
+    await batch.s.registry.mailbox.wakeHead('s');
     await nextTurn();
     expect(batch.s.live).toBeTruthy();
     expect(batch.prompts).toHaveLength(1);
@@ -996,7 +1250,7 @@ it('同轮错误消息 ID 的 start 后明确拒收仍保留预留，重开后�
   try {
     check(reopened, attempt, [second]);
     expect(reopened.prompts).toEqual([]);
-    await reopened.s.resumeQueue(() => true);
+    await reopened.s.registry.mailbox.wakeHead('s');
     await reopened.s.warm();
     await nextTurn();
     expect(reopened.prompts).toEqual([]);

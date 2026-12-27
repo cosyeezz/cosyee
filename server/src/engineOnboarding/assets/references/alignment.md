@@ -29,7 +29,7 @@
 | 换号 | copyAgyConversation 到目标目录 | 复用原生文件 | 复制 rollout 到目标账号后 thread/resume | 排空后改绑定并 loadSession，验失败回滚 |
 | 交接 | 新 sid 继承引擎，校验目标账号 | 同样建新绑定 | 交接键 codex:<accountId> | 核对交接内容、纪要、待发消息，不沿用旧 nativeId |
 | 额度 | 账号额度与 agyQuotaError | quota:null，按错误识别 | account/rateLimits/read | 两者都验 rate_limit 停止和队列保留，pi 无余额查询 |
-| 账本 | AgyUsageAdapter 读 prompt_response | PiUsageAdapter 读事件 | CodexUsageAdapter 读 tokenUsage | CachePoint 经 onUsage 写 main 层，核对账号、sid 和去重，缺失用量勿推算 |
+| 账本 | AgyUsage 读 prompt_response | PiSession 读事件 | CodexSession 读 tokenUsage | CachePoint 经 onUsage 写 main 层，核对账号、sid 和去重，缺失用量勿推算 |
 | 模型切换 | set_model、thought_level | set_model 分传 provider 与 modelId | 下一轮 turn/start 传 model 与 effort | 查实际生效值和下轮配置，跨账号刷新不能串表 |
 | 状态点 | 统一会话运行时驱动状态、阶段和等待 | 同一组 hooks | 同一组 hooks | 对照执行、待处理、出错、未读及清除时机 |
 | activity | 查宿主 jsonl | 查宿主 jsonl | 查宿主 jsonl | 核对委派、技能、工具次数，双前缀会影响统计 |

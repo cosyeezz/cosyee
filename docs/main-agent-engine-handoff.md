@@ -68,7 +68,7 @@
 | 扩展 | 部分 | mcpServers 支持 stdio 和 http（无 sse），但 **Cosyee 编排 MCP 是进程内 handler（`mcp.ts:315`），要写一个 stdio / Streamable HTTP 桥**——这是最大的工作量。agy 注入的 MCP 默认懒加载，要用 `_meta.antigravity.eagerMcpServers` 改成 eager。**系统提示只能 `_meta.antigravity.systemPrompt.append`，不能替换**。规则文件 GEMINI.md / AGENTS.md / CLAUDE.md 都会加载；skills 会扫 `.agents/skills`、`.claude/skills`、`.gemini/skills`。hooks：SessionStart / PreToolUse / PostToolUse / PreInvocation / PostInvocation / Stop（没有 UserPromptSubmit / PreCompact）；PreToolUse 可以返回 allow / deny / ask / **force_ask** / overwrite 参数；PreInvocation 的 `injectSteps` 可以注入 systemMessage，**但会写进历史，要去重**。 |
 | 计划 / 权限 | 部分 | 模式有 default / accept-edits / auto / plan（session/set_mode）；agy 的 plan 模式里 `exit_plan_mode` 会**直接进入执行，不等批准** → 用 PreToolUse 给 exit_plan_mode 返回 force_ask，转成 request_permission，渲染成方案卡。AskUserQuestion 对应原生的 `ask_question` → `session/questions`（多选 / 自由填写）。主会话要去掉 `--dangerously-skip-permissions`（`agyAcp.ts:78-81`）。都没实测。 |
 | 压缩 | 部分 | /compact 可用（`agyAcp.ts:156-184`）；没有 PreCompact，也没有压缩完成事件。用 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 调高原生阈值，由宿主按 usage 自己发 /compact；压缩前清单靠先发一轮提示，压缩后回注只能等下一轮（injectSteps 或 prompt 前缀）。 |
-| 模型 / 账号 | 支持 | session/set_model、thought_level（set_config_option）、多账号 `--gemini-dir --app-data-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`（`agy-env.ts:194-212`）；用量用 `AgyUsageAdapter`；额度不足是文本 `⚠ Individual quota reached…`（已有正则，`agyAcp.ts:26-62`）；`agy usage --json` 可以查额度；session/load 返回的模型列表不是全量。 |
+| 模型 / 账号 | 支持 | session/set_model、thought_level（set_config_option）、多账号 `--gemini-dir --app-data-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`（`agy-env.ts:194-212`）；用量用 `AgyUsage`；额度不足是文本 `⚠ Individual quota reached…`（已有正则，`agyAcp.ts:26-62`）；`agy usage --json` 可以查额度；session/load 返回的模型列表不是全量。 |
 | 进程 | 部分 | 单进程可以跑多会话，现有 flavor 是 `maxPromptsPerProc:1`（浏览器 caller 隔离，`agyAcp.ts:69`）；崩溃后用 load 重试（`acpPool.ts:1335-1410`）；Windows 下 hook 走 cmd /c，要注意引号。 |
 | 子代理 | 支持 | 原生 invoke_subagent / swarm 等；和 cosyee delegate 二选一（推荐禁用原生子代理，统一走 delegate，可以用 PreToolUse deny）；子代理的审批是否会透传给 ACP 根会话没实测。 |
 
@@ -81,12 +81,12 @@
 **推荐 RPC 长驻进程**：每个活跃主会话一个 `pi --mode rpc` 进程，加一个 cosyee pi 扩展（用 `-e` 加载）。不建议在 server 里内嵌 SDK，原因：
 - pi 是 ESM-only，要求 node >=22.19；dist 23MB、node_modules 127MB；靠 jiti 动态加载，还带原生 `.node`，和现在 esbuild 单文件发布（`server/scripts/bundle.mjs:30-40`）不兼容。
 - 内嵌后失去进程隔离。
-- RPC 可以复用现有的 `piRpc`、`piEvents`、`piUsage`、`pi.ts`（`process.execPath + cli.js` 已解决 Windows 启动）。
+- RPC 可以复用现有的 `piRpc`、`piEvents`、`engine/adapters/pi/driver.ts`、`pi.ts`（`process.execPath + cli.js` 已解决 Windows 启动）。
 
 | 类别 | 支持度 | 要点 / 补齐办法 |
 |---|---|---|
 | 会话 | 支持 / 部分 | 有 new_session / switch_session / fork（从某条 user 消息分叉出新文件）/ clone / get_entries（含压缩前和被放弃的分支）/ get_tree。落盘是 JSONL v3 的 id / parentId 树（`docs/session-format.md`）。**RPC 没有会话列表、也没有原地 branch / rewind**，只能自己扫目录、用 fork 新文件代替 rewind。主会话建议用 `--session-dir` 统一目录，放在账号目录外面。历史用 get_entries，不用 get_messages。 |
-| 流式 | 支持 | message_update（text / thinking / toolcall delta）、tool_execution_start / update / end、turn_end、agent_settled（真正结束）、auto_retry、compaction_start / end、queue_update；用量含 cacheRead / cacheWrite（复用 `PiUsageAdapter`）。现有 piEvents 丢掉了 tool_execution_update 和 toolcall_delta（`piEvents.ts:131,140`）。 |
+| 流式 | 支持 | message_update（text / thinking / toolcall delta）、tool_execution_start / update / end、turn_end、agent_settled（真正结束）、auto_retry、compaction_start / end、queue_update；用量含 cacheRead / cacheWrite（复用 `PiSession`）。现有 piEvents 丢掉了 tool_execution_update 和 toolcall_delta（`piEvents.ts:131,140`）。 |
 | 输入 | 支持 | prompt.images（base64）、steer（当前工具批结束后送达）、follow_up（本轮结束后送达）、abort + clear_queue。 |
 | 扩展 | 支持 | `pi.registerTool`，`execute(toolCallId, params, signal, onUpdate, ctx)`；工具阻塞等前端的方式是 `ctx.ui.select / confirm / input / editor`，会发出 `extension_ui_request`，现有 piRpc 一律自动回 cancelled（`piRpc.ts:133-135`），要改成转给前端。RPC 下 `ctx.ui.custom()` 不可用。有内置 MCP 扩展（`-e builtin:mcp`）；支持 `--append-system-prompt`。skills 用 SKILL.md 目录。轮间注入用扩展的 `pi.sendMessage(deliverAs: nextTurn / steer / followUp)` 和 `before_agent_start`；hooks 有 `tool_call`（可以拦截、改参数）、`tool_result`、`input`、`context`、`session_before_compact`。现有委派用的是 `--no-extensions --no-skills --no-mcp`（`piBackend.ts:162`）。 |
 | 计划 / 权限 | 不支持（要自建） | 没有内置 plan 模式，也没有工具审批（`docs/security.md:3`）。用扩展实现：EnterPlanMode / ExitPlanMode 工具 + `setActiveTools` + `tool_call` 拦截写操作，参考官方 `examples/extensions/plan-mode/index.ts`、`permission-gate.ts`。 |

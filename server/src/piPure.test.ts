@@ -15,7 +15,6 @@ import {
   writePiCredential, PI_CAPABILITIES_FAILURE_TTL_MS, PI_CAPABILITIES_FILE, PI_CAPABILITIES_TTL_MS,
   PI_MODELS_BACKUP_FILE, PI_OAUTH_MODULES, PiModelsFetchError,
 } from './accounts/pi-status.js';
-import { PiUsageAdapter } from './delegate/usage/piUsage.js';
 
 function fakeJwt(payload: Record<string, unknown>): string {
   const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
@@ -249,43 +248,6 @@ describe('pi-status：凭据解析与身份', () => {
       expect(p!.oauth, id).toBeTruthy();
     }
     for (const p of PI_PROVIDERS.filter((x) => x.oauth)) expect(PI_OAUTH_MODULES[p.id], p.id).toBeTruthy();
-  });
-});
-
-describe('PiUsageAdapter', () => {
-  const end = (usage: Record<string, number>, extra: Record<string, unknown> = {}) => ({
-    type: 'message_end',
-    message: { role: 'assistant', model: 'claude-sonnet-4-5', usage, ...extra },
-  });
-
-  it('每条助手消息一个用量点，id 带 pi: 前缀与会话 id', () => {
-    const a = new PiUsageAdapter({ sessionId: 's1', model: 'x', contextWindow: 200_000 });
-    const [p] = a.push(end({ input: 100, cacheRead: 300, cacheWrite: 100, output: 50, reasoning: 20 }, { responseId: 'resp1', content: [{ type: 'toolCall', id: 't1' }, { type: 'text' }] }));
-    expect(p).toMatchObject({ id: 'pi:s1:resp1', input: 100, read: 300, create: 100, output: 50, rate: 60, tools: ['t1'], model: 'claude-sonnet-4-5' });
-    expect(a.reasoningOf('pi:s1:resp1')).toBe(20);
-    expect(a.window()).toBe(200_000);
-    // 同一个 responseId 不重复记
-    expect(a.push(end({ input: 100 }, { responseId: 'resp1' }))).toEqual([]);
-  });
-
-  it('没有 responseId 时用 runKey:seq；没有输入的跳过；非助手消息跳过', () => {
-    const a = new PiUsageAdapter({ sessionId: 's2' });
-    const p1 = a.push(end({ input: 10, output: 1 }))[0]!;
-    const p2 = a.push(end({ input: 20, output: 1 }))[0]!;
-    expect(p1.id).toMatch(/^pi:s2:.+:1$/);
-    expect(p2.id).toMatch(/^pi:s2:.+:2$/);
-    expect(p1.tools).toBeUndefined();
-    expect(a.push(end({ input: 0, output: 5 }))).toEqual([]);
-    expect(a.push({ type: 'message_end', message: { role: 'user', usage: { input: 1 } } })).toEqual([]);
-    expect(a.push({ type: 'agent_settled' })).toEqual([]);
-  });
-
-  it('窗口：get_state 报的优先，否则按模型推算', () => {
-    const a = new PiUsageAdapter({ sessionId: 's3' });
-    a.setModel('claude-sonnet-4-5');
-    expect(a.window()).toBeGreaterThan(0);
-    a.setModel(null, 64_000);
-    expect(a.window()).toBe(64_000);
   });
 });
 

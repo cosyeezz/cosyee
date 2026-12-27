@@ -437,30 +437,6 @@
   ],
   "R5": [
     {
-      "fact": "message-queue",
-      "file": "server/src/claude/manager.ts",
-      "count": 8,
-      "reason": "旧 Claude 管理器直接写 QueueStore，信箱模块接管后清除"
-    },
-    {
-      "fact": "message-queue",
-      "file": "server/src/claude/queueStore.ts",
-      "count": 6,
-      "reason": "旧文件队列落盘实现，信箱模块接管消息队列后清除"
-    },
-    {
-      "fact": "message-queue",
-      "file": "server/src/engine/runtime/deliveryReceipts.ts",
-      "count": 5,
-      "reason": "引擎回执直接读写 SQLite inputs 表，信箱模块接管后清除"
-    },
-    {
-      "fact": "message-queue",
-      "file": "server/src/engine/runtime/store.ts",
-      "count": 5,
-      "reason": "引擎存储直接读写 SQLite inputs 表，信箱模块接管后清除"
-    },
-    {
       "fact": "session-binding",
       "file": "server/src/delegate/store.ts",
       "count": 1,
@@ -513,10 +489,6 @@
       "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
     },
     {
-      "file": "server/src/engine/host/recoveredQueue.ts",
-      "reason": "未接入的旧引擎宿主辅助模块，随协调器接管后清除"
-    },
-    {
       "file": "server/src/engine/runtime/windowsCommand.ts",
       "reason": "Windows 进程托管，去留待定"
     },
@@ -535,10 +507,6 @@
     {
       "file": "server/src/session/coordinator/handoffStore.ts",
       "reason": "等块 4 交接搬迁接入"
-    },
-    {
-      "file": "server/src/session/types.ts",
-      "reason": "未接入骨架接口定义，随对应实现模块落地后清除"
     }
   ]
 }

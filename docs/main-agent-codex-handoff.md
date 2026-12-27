@@ -147,7 +147,7 @@ codex 对齐时需要特别确认的几行：fork / rewind / 插话 / 压缩 / �
 
 ### 7.4 事件与用量
 
-`engine/codex/events.ts:18–23,65–89,104–106` 将工具、额度耗尽、文本与思考增量、用量和轮次终态转为 EngineEvent。账本另走 CodexUsageAdapter → onUsage → emitLedgerRequest（`engine/codex/index.ts:334,439–447`、`claude/manager.ts:3860–3865`）。账号、额度和换号见 [引擎账号](hello/accounts/engine.md)。
+`engine/codex/events.ts:18–23,65–89,104–106` 将工具、额度耗尽、文本与思考增量、用量和轮次终态转为 EngineEvent。账本另走 CodexSession → onUsage → emitLedgerRequest（`engine/codex/index.ts:334,439–447`、`claude/manager.ts:3860–3865`）。账号、额度和换号见 [引擎账号](hello/accounts/engine.md)。
 
 ## 八、同步入口
 

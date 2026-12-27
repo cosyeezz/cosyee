@@ -1154,11 +1154,14 @@ it('权威目录下旧轮开轮后写回相同 retrying，后续 64 帧无附加
     h.f.release('frames');
     await flush();
     expect(frames - initial).toBe(64);
-    // 每条消息已有帧序号、帧内容、位置索引和会话版本四条 SQL。
+    // 帧序号已并入 INSERT RETURNING；每帧严格三条：帧、位置索引、会话版本。
     const stopReads = sql.mock.calls.filter(([query]) => /\bstops\b/i.test(query));
     console.info('message frames', frames - initial, 'SQL', sql.mock.calls.length, 'stops', stopReads.length);
     expect(stopReads).toEqual([]);
-    expect(sql).toHaveBeenCalledTimes(64 * 4);
+    expect(sql).toHaveBeenCalledTimes(64 * 3);
+    for (const prefix of ['INSERT INTO frames', 'INSERT OR IGNORE INTO locations', 'UPDATE sessions']) {
+      expect(sql.mock.calls.filter(([query]) => query.trimStart().startsWith(prefix))).toHaveLength(64);
+    }
   } finally { h.f.release('frames'); h.f.release('finish'); }
   await flush();
   expect(h.mains.peek('s')?.state.turn).toBeNull();

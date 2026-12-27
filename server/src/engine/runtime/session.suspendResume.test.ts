@@ -54,7 +54,8 @@ it('suspended 期间中断退出且有压缩暂扣消息时，不触发 resuming
   await until(() => !!s.state().turn);
   expect(h.starts).toBe(1);
 
-  s.compactHeld.hold(msg('held-1'));
+  await s.registry.mailbox.hold(s.sessionId, 'compact');
+  expect(await s.send(msg('held-1'))).toEqual({ state: 'queued' });
   expect(s.state().queue[0]?.heldReason).toBe('compact');
 
   await s.suspend();
@@ -99,7 +100,8 @@ it('非 suspended 的普通中断退出且有压缩暂扣消息时，仍正常�
   await until(() => !!s.state().turn);
   expect(h.starts).toBe(1);
 
-  s.compactHeld.hold(msg('held-1'));
+  await s.registry.mailbox.hold(s.sessionId, 'compact');
+  expect(await s.send(msg('held-1'))).toEqual({ state: 'queued' });
   await s.interrupt();
   await until(() => h.starts === 2);
   expect(h.starts).toBe(2);

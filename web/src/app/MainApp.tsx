@@ -162,6 +162,7 @@ import { useEvolveFeed } from '../ui/evolve/useEvolveFeed';
 import { BootSkeleton, ContextSkeleton } from './BootSkeleton';
 import { draftDir, runStartInNewSession } from './startInNewSession';
 import { useSessionStream } from './useSessionStream';
+import { pathKey, useSessionSummaries } from './useSessionSummaries';
 import { useSubagents } from './useSubagents';
 import { useToolDraft } from './useToolDraft';
 import { motionOK } from '../ui/motion/reduced';
@@ -197,9 +198,6 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * 同一工作空间还没发出的新会话沿用同一个 id（见 newDraftId），切走再新建 / 刷新后输入框草稿还在。
  */
 const draftSel = (cwd: string) => ({ id: newDraftId(cwd, uuid), cwd, fresh: true });
-
-/** 会话列表按工作空间缓存时用的键（与 samePath 同一套规则：不区分大小写、忽略末尾分隔符） */
-const pathKey = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
 
 const SESSION_CACHE_MAX = 12;
 
@@ -527,7 +525,6 @@ export function MainApp() {
   const [stageView, setStageView] = useState<{
     sessionId: string;
     cwd: string;
-    summary: SessionSummary | null;
     mode: 'dock' | 'full';
     prev: {
       sel: { id: string; cwd: string; fresh: boolean } | null;
@@ -543,13 +540,7 @@ export function MainApp() {
   const wsConnectedRef = useRef(wsConnected);
   wsConnectedRef.current = wsConnected;
   const [wsState, setWsState] = useState<{ current: string | null; list: Workspace[] }>({ current: null, list: [] });
-  /** 各工作空间的会话（侧栏按工作空间分组显示，所以每个工作空间都要读）；键见 pathKey */
-  const [sessionMap, setSessionMap] = useState<Record<string, SessionSummary[]>>({});
-  /** 置顶（全局，可来自任何工作空间）与已删除（全局） */
-  const [pins, setPins] = useState<SessionSummary[]>([]);
   const [deleted, setDeleted] = useState<DeletedSession[]>([]);
-  /** 启动时置顶 / 工作空间是否已读完（决定「启动先打开哪个会话」要等什么） */
-  const [pinsLoaded, setPinsLoaded] = useState(false);
   const [wsLoaded, setWsLoaded] = useState(false);
   /** 启动时的选择（含异步核对上次会话是否还在）已做完：之后才允许「自动打开第一个」 */
   const [startupDone, setStartupDone] = useState(false);
@@ -1219,35 +1210,27 @@ export function MainApp() {
   /** 最近一次见到的 slash 命令与 skills（新会话还没有 init 时沿用） */
   const lastMeta = useRef<{ slash: string[]; skills: string[] }>({ slash: [], skills: [] });
 
+  const flash = useCallback((message: string, tone?: NoticeTone) => {
+    const next = { message, tone };
+    setNotice(next);
+    window.setTimeout(() => setNotice((n) => (n === next ? null : n)), 4000);
+  }, []);
+
   const cwd = wsState.current;
-  /** 当前工作空间的会话 */
-  const sessions = useMemo(() => (cwd ? sessionMap[pathKey(cwd)] ?? [] : []), [sessionMap, cwd]);
-  /** 所有工作空间的会话（侧栏分组用；当前工作空间不在列表里时也算上） */
   // 跨机协同：协作工作空间不进工作空间列表，但其中全部会话都读进来，归入侧栏「跨机协作」组
   const [collabDir, setCollabDir] = useState<string | null>(null);
   const collabDirRef = useRef<string | null>(null);
   collabDirRef.current = collabDir;
-  /** Skill 优化阶段会话（各 skill 各自的工作目录，不进工作空间列表）：侧栏「自我优化」组按 skill 分组 */
-  const [stageSessions, setStageSessions] = useState<SessionSummary[]>([]);
-  const allSessions = useMemo(() => {
-    const dirs = wsState.list.map((w) => w.path);
-    if (cwd && !dirs.some((d) => samePath(d, cwd))) dirs.push(cwd);
-    if (collabDir && !dirs.some((d) => samePath(d, collabDir))) dirs.push(collabDir);
-    const out = dirs.flatMap((d) => sessionMap[pathKey(d)] ?? []);
-    if (stageSessions.length === 0) return out;
-    const seen = new Set(out.map((s) => s.id));
-    return [...out, ...stageSessions.filter((s) => !seen.has(s.id))];
-  }, [sessionMap, wsState.list, cwd, collabDir, stageSessions]);
+  const { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
+    loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions } = useSessionSummaries(
+    cwd, wsState.list, collabDir, wsLoaded, wsConnected, flash, stageView?.sessionId,
+  );
   const taskSessions = useMemo<TaskSessionOption[]>(
     () => [...allSessions]
       .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
       .map(({ id, title, cwd, lastActiveAt }) => ({ id, title: displayTitle(title), cwd, updatedAt: lastActiveAt })),
     [allSessions],
   );
-  /** 对每个工作空间缓存的会话列表做同一个改动（比如清掉蓝点、改标题） */
-  const mapSessions = useCallback((fn: (l: SessionSummary[]) => SessionSummary[]) => {
-    setSessionMap((m) => Object.fromEntries(Object.entries(m).map(([k, l]) => [k, fn(l)])));
-  }, []);
   /** 当前打开的会话所属的目录（没有打开会话时就是当前工作空间） */
   const selCwd = sel?.cwd ?? cwd;
   const { view, patch, loadOlder, loadAllOlder, ensureLoaded } = useSessionStream(sel?.id ?? null, selCwd, sel?.fresh ?? false);
@@ -1293,12 +1276,6 @@ export function MainApp() {
   );
   const onClearQuotes = useCallback(() => setQuotes((q) => (q.length ? [] : q)), []);
   const onFocusDraftQuote = useCallback((index: number) => composerRef.current?.focusQuote(index), []);
-
-  const flash = useCallback((message: string, tone?: NoticeTone) => {
-    const next = { message, tone };
-    setNotice(next);
-    window.setTimeout(() => setNotice((n) => (n === next ? null : n)), 4000);
-  }, []);
 
   const scheduleNotificationPermission = useRef<Promise<NotificationPermission> | null>(null);
   useEffect(() => {
@@ -1349,52 +1326,11 @@ export function MainApp() {
   cwdRef.current = cwd;
   const wsListRef = useRef(wsState.list);
   wsListRef.current = wsState.list;
-  const sessionMapRef = useRef(sessionMap);
-  sessionMapRef.current = sessionMap;
-  /** 当前 sessions 列表属于哪个工作空间（用来判断列表是否已为当前工作空间加载完） */
-  const sessionsFor = useRef<string | null>(null);
   /** 启动 / 切换工作空间后还没有做过“自动打开第一个会话”；点“新会话”后置 false，避免覆盖用户的选择 */
   const autoPick = useRef(true);
-  /** 请求序号（每个工作空间各一个）：并发的重读只接受最后一次发出的结果，避免较早的旧结果后到把新数据覆盖掉 */
-  const sessionsSeq = useRef(new Map<string, number>());
-  /** 在途的 /api/sessions 请求（按 pathKey），供启动恢复上次会话直接复用，避免重复请求 */
-  const sessionsInflight = useRef(new Map<string, Promise<SessionSummary[] | null>>());
   /** 启动时为上次会话提前发起 loadSessions 的目录，用来避免 workspaces 回来后再重复请求一次 */
   const preloadedCwdRef = useRef<string | null>(null);
-  const pinsSeq = useRef(0);
   const deletedSeq = useRef(0);
-  const loadSessions = useCallback((dir: string | null): Promise<SessionSummary[] | null> => {
-    if (!dir) return Promise.resolve(null);
-    const key = pathKey(dir);
-    const seq = (sessionsSeq.current.get(key) ?? 0) + 1;
-    sessionsSeq.current.set(key, seq);
-    const p = api.sessions(dir).then((list) => {
-      if (sessionsSeq.current.get(key) !== seq) return list;
-      if (samePath(cwdRef.current, dir)) sessionsFor.current = dir;
-      setSessionMap((m) => ({ ...m, [key]: list }));
-      return list;
-    }).catch((e) => {
-      if (!isTransientDisconnectError(e, wsConnectedRef.current)) {
-        // 别的工作空间读不出来（比如文件夹已被删）不打扰用户，只在当前工作空间出错时提示
-        if (samePath(cwdRef.current, dir)) flash(`读取会话列表失败：${errText(e)}`);
-      }
-      return null;
-    }).finally(() => {
-      if (sessionsSeq.current.get(key) === seq) sessionsInflight.current.delete(key);
-    });
-    sessionsInflight.current.set(key, p);
-    return p;
-  }, [flash]);
-
-  const loadPins = useCallback(() => {
-    const seq = ++pinsSeq.current;
-    api.pins()
-      .then((list) => { if (seq === pinsSeq.current) setPins(list); })
-      .catch((e) => {
-        if (!isTransientDisconnectError(e, wsConnectedRef.current)) flash(`读取置顶失败：${errText(e)}`);
-      })
-      .finally(() => setPinsLoaded(true));
-  }, [flash]);
   const loadDeleted = useCallback(() => {
     const seq = ++deletedSeq.current;
     api.deleted()
@@ -1453,29 +1389,23 @@ export function MainApp() {
     if (!cwd) return;
     if (preloadedCwdRef.current && samePath(preloadedCwdRef.current, cwd)) {
       preloadedCwdRef.current = null;
-      const key = pathKey(cwd);
-      if (sessionMapRef.current[key]) {
-        sessionsFor.current = cwd;
-        return;
-      }
-      if (sessionsInflight.current.has(key)) return;
+      if (preloaded(cwd)) return;
     }
     void loadSessions(cwd);
-  }, [cwd, loadSessions]);
+  }, [cwd, loadSessions, preloaded]);
 
   // 工作空间列表变化（启动读完、新增）后，把其余工作空间的会话也读进来
   const wsPaths = wsState.list.map((w) => w.path).join('\n');
   useEffect(() => {
     for (const w of wsListRef.current) {
       if (samePath(w.path, cwdRef.current)) continue;
-      const key = pathKey(w.path);
       if (preloadedCwdRef.current && samePath(preloadedCwdRef.current, w.path)) {
         preloadedCwdRef.current = null;
-        if (sessionMapRef.current[key] || sessionsInflight.current.has(key)) continue;
+        if (preloaded(w.path)) continue;
       }
       void loadSessions(w.path);
     }
-  }, [wsPaths, loadSessions]);
+  }, [wsPaths, loadSessions, preloaded]);
 
   // 协同工作空间：启动空闲后问一次服务端（老版本服务端没有这个接口，静默）；不在列表里时单独读它的会话
   useEffect(() => {
@@ -1492,9 +1422,6 @@ export function MainApp() {
   }, [collabDir, wsPaths, loadSessions]);
 
   // Skill 优化阶段会话：启动空闲后读一次，之后随阶段目录的会话变化与侧栏刷新重读（老版本服务端没有这个接口，静默）
-  const loadStageSessions = useCallback(() => {
-    api.evolveSkillOptSessions().then((r) => setStageSessions(r.sessions), () => {});
-  }, []);
   useEffect(() => {
     if (!boot) return;
     return scheduleIdle(loadStageSessions, { delayMs: 900, timeoutMs: 3500 });
@@ -1566,19 +1493,13 @@ export function MainApp() {
     } else if (m.t === 'account-switch') {
       // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的 sidebar.changed 再从服务端对齐
       if (m.state === 'done' && m.sessionId !== '*' && m.to) {
-        const to = m.to;
-        const setAccount = (l: SessionSummary[]) => l.map((s) => (s.id === m.sessionId && (s.account !== to || s.accountMissing || s.accountSwitching)
-          ? { ...s, account: to, accountMissing: false, accountSwitching: null } : s));
-        mapSessions(setAccount);
-        setPins(setAccount);
+        patchSummary(m.sessionId, { account: m.to, accountMissing: false, accountSwitching: null });
       }
     } else if (m.t === 'session.config') {
       // 服务端因换账号把模型 / 强度对齐到了新账号：以它为准更新本页缓存与输入框，并同步会话行里记下的配置
       configs.current.set(m.sessionId, { ...m.config });
       if (m.sessionId === selIdRef.current) setConfig({ ...m.config });
-      const setCfg = (l: SessionSummary[]) => l.map((s) => (s.id === m.sessionId ? { ...s, config: { ...m.config } } : s));
-      mapSessions(setCfg);
-      setPins(setCfg);
+      patchSummary(m.sessionId, { config: { ...m.config } });
     } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed' || m.t === 'pi.changed' || m.t === 'kirocli.changed') {
       // 旧族级通知只作委派模型失效信号。账号由 accounts.delta 维护，委派路由由 subagents.changed 对齐。
       delegateEpoch.current += 1;
@@ -1589,7 +1510,7 @@ export function MainApp() {
     } else if (m.t === 'drain.state') {
       setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
-  }), [cwd, loadSessions, loadPins, loadStageSessions, refreshSidebar, flash]);
+  }), [cwd, loadSessions, loadPins, loadStageSessions, refreshSidebar, flash, patchSummary]);
 
   // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读；
   // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
@@ -1646,7 +1567,7 @@ export function MainApp() {
   const slashCommands = useMemo(() => withLocalCommands(rawSlashCommands), [rawSlashCommands]);
   if (skills.length) lastMeta.current.skills = skills;
   const running = view?.status === 'running' || view?.status === 'starting';
-  const current = sel ? allSessions.find((s) => s.id === sel.id) ?? pins.find((s) => s.id === sel.id) ?? null : null;
+  const current = sel ? findSession(sel.id) ?? null : null;
   const draftId = sel && isDraft(sel) ? sel.id : null;
   const engine = !sel || draftId ? draftEngine
     : current?.engine ?? current?.config?.engine ?? configs.current.get(sel.id)?.engine ?? 'claude';
@@ -1706,10 +1627,9 @@ export function MainApp() {
   }, [flash, remote, askPaths]);
 
   /** dirHint：列表里还没有这个会话时用它的工作目录（刚分支出来的会话，侧栏可能还没刷新到） */
-  /** found：调用方已经拿到的会话摘要（启动恢复时列表可能还没进 state） */
-  const selectSession = useCallback((id: string, dirHint?: string, found?: SessionSummary) => {
+  const selectSession = useCallback((id: string, dirHint?: string) => {
     // 会话可能来自当前工作空间的列表，也可能来自「置顶」（任何工作空间）
-    const hit = found ?? allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id);
+    const hit = readSummary(id);
     const dir = hit?.cwd ?? dirHint ?? cwd;
     if (!dir) return;
     // 切换会话：点击当下就发首页或增量校验请求，不等渲染提交 + useSessionStream 的 effect（useSessionStream 首次读取时复用）
@@ -1729,11 +1649,9 @@ export function MainApp() {
       configs.current.set(id, nextConfig);
       returnedDrafts.current.set(id, { engine: hit?.engine ?? 'claude', ...(hit?.account ? { account: hit.account } : {}) });
     }
-    const clearDot = (l: SessionSummary[]) => l.map((s) => (s.id === id && s.dot === 'unread' ? { ...s, dot: null } : s));
-    mapSessions(clearDot);
-    setPins(clearDot);
-    api.viewed(id, dir).catch(() => { /* 蓝点下次刷新再说 */ });
-  }, [cwd, boot, allSessions, pins, mapSessions]);
+    const undo = hit?.dot === 'unread' ? optimistic(id, 'dot', null) : undefined;
+    api.viewed(id, dir).catch(() => undo?.());
+  }, [cwd, boot, readSummary, optimistic]);
 
   const newSession = useCallback(() => {
     autoPick.current = false;
@@ -1788,12 +1706,12 @@ export function MainApp() {
     }
   }, [evolveFeed.setEnabled, flash]);
   const jumpToSession = useCallback((id: string): boolean => {
-    const hit = allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id);
+    const hit = readSummary(id);
     if (!hit) return false;
-    selectSession(id, undefined, hit);
+    selectSession(id);
     if (narrow) closeDrawer();
     return true;
-  }, [allSessions, pins, selectSession, narrow, closeDrawer]);
+  }, [readSummary, selectSession, narrow, closeDrawer]);
 
   /** 面板开着、右栏接上阶段会话期间盖在主界面上的静态背景副本；撤掉它的函数 */
   const unfreezeShell = useRef<(() => void) | null>(null);
@@ -1808,7 +1726,6 @@ export function MainApp() {
   const stagePrev = useCallback((cur: { prev: NonNullable<typeof stageView>['prev'] } | null) =>
     cur?.prev ?? { sel: selRef.current, collapsed, ctxCollapsed, config, evolveOpen },
   [collapsed, ctxCollapsed, config, evolveOpen]);
-  const findSummary = useCallback((id: string) => allSessions.find((x) => x.id === id) ?? pins.find((x) => x.id === id) ?? null, [allSessions, pins]);
 
   /**
    * 切到阶段会话。mode=dock：面板保持打开，会话列渲染进 Skill 页右栏；mode=full（最大化）：关面板，主界面正常打开，
@@ -1822,7 +1739,7 @@ export function MainApp() {
         const evo = mode === 'full' && reopen !== undefined
           ? { target: reopen, tab: 'skills' as const, nonce: (p.evolveOpen?.nonce ?? 0) + 1 }
           : p.evolveOpen;
-        return { sessionId: id, cwd: dir, summary, mode, prev: { ...p, evolveOpen: evo } };
+        return { sessionId: id, cwd: dir, mode, prev: { ...p, evolveOpen: evo } };
       });
       if (selRef.current?.id !== id) {
         setOpenSub(null);
@@ -1836,14 +1753,14 @@ export function MainApp() {
       }
     };
     if (dirHint) {
-      apply(dirHint, findSummary(id));
+      apply(dirHint, readSummary(id) ?? null);
       return;
     }
-    api.evolveSkillOptSession(id).then(
+    loadStage(id).then(
       (r) => { if (r?.cwd) apply(r.cwd, r.summary); },
       (e) => flash(`打不开阶段对话：${errText(e)}`),
     );
-  }, [stagePrev, findSummary, boot, flash]);
+  }, [stagePrev, readSummary, loadStage, boot, flash]);
 
   /** 恢复进入阶段对话前的会话与配置；reopen=true 时连面板一起恢复（最大化后点「返回自我优化」） */
   const restoreStagePrev = useCallback((p: NonNullable<typeof stageView>['prev'], reopen: boolean) => {
@@ -1853,10 +1770,10 @@ export function MainApp() {
     setOpenSub(null);
     setQuotes([]);
     if (p.sel) {
-      const hit = findSummary(p.sel.id);
+      const hit = readSummary(p.sel.id) ?? null;
       if (hit) setConfig(configs.current.get(hit.id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG));
     }
-  }, [findSummary, boot]);
+  }, [readSummary, boot]);
 
   /** Skill 页右栏要显示的阶段会话变了（换 skill / 换阶段 / 刚开始一个阶段）；null = 没有可显示的，退回原会话 */
   const dockStage = useCallback((ref: { sessionId: string; cwd: string | null } | null) => {
@@ -1933,7 +1850,7 @@ export function MainApp() {
     const pinned = pins.find((p) => p.id === last.id);
     if (pinned) {
       autoPick.current = false;
-      selectSessionRef.current(pinned.id, pinned.cwd, pinned);
+      selectSessionRef.current(pinned.id, pinned.cwd);
       return finish();
     }
     const knownDir = (cwd && samePath(last.cwd, cwd)) || wsState.list.some((w) => samePath(w.path, last.cwd));
@@ -1947,25 +1864,12 @@ export function MainApp() {
       if (selRef.current) return finish(); // 核对期间用户已经自己选了
       if (!hit) return openFirstPin();
       autoPick.current = false;
-      selectSessionRef.current(hit.id, hit.cwd ?? last.cwd, hit);
+      selectSessionRef.current(hit.id, hit.cwd ?? last.cwd);
       finish();
     };
     // 优先复用已加载或在途的会话列表核对上次会话是否存在，避免重复发一次 /api/sessions；找不到时再回退原请求
-    const key = pathKey(last.cwd);
-    const cachedHit = sessionMapRef.current[key]?.find((s) => s.id === last.id) ?? null;
-    if (cachedHit) {
-      selectHit(cachedHit);
-      return;
-    }
-    const inflight = sessionsInflight.current.get(key);
-    const verify = inflight
-      ? inflight.then((list) => {
-          const hit = list?.find((s) => s.id === last.id) ?? null;
-          return hit ?? api.sessions(last.cwd).then((l) => l.find((s) => s.id === last.id) ?? null, () => null);
-        })
-      : api.sessions(last.cwd).then((list) => list.find((s) => s.id === last.id) ?? null, () => null);
-    void verify.then(selectHit);
-  }, [boot, pins, pinsLoaded, wsLoaded, cwd, wsState.list]);
+    void verifySession(last.cwd, last.id).then(selectHit);
+  }, [boot, pins, pinsLoaded, wsLoaded, cwd, wsState.list, verifySession]);
 
   // 启动 / 切换工作空间后，列表加载完且没有选中会话时，自动打开列表（显示顺序）里的第一个
   useEffect(() => {
@@ -2410,14 +2314,12 @@ export function MainApp() {
   const onRename = useCallback((title: string) => {
     if (!sel) return;
     if (!current) { flash('会话还没有记录，发送第一条消息后才能改名'); return; }
-    const rename = (l: SessionSummary[]) => l.map((s) => (s.id === sel.id ? { ...s, title } : s));
-    mapSessions(rename);
-    setPins(rename);
+    const undo = optimistic(sel.id, 'title', title);
     const reload = () => { loadSessions(sel.cwd); loadPins(); };
     api.rename(sel.id, sel.cwd, title)
       .then(reload)
-      .catch((e) => { flash(`改名失败：${errText(e)}`); reload(); });
-  }, [sel, current, flash, loadSessions, loadPins, mapSessions]);
+      .catch((e) => { undo?.(); flash(`改名失败：${errText(e)}`); reload(); });
+  }, [sel, current, flash, loadSessions, loadPins, optimistic]);
 
   /**
    * 从某条用户消息之前分支出新会话：服务端把源记录里这条消息之前的内容写成一份新记录（源会话一字不改）。
@@ -2927,10 +2829,6 @@ export function MainApp() {
     pendingToolJumpRef.current = null;
     scrollAndFlashTool(pending.toolUseId);
   }, [view?.id, view?.loading, scrollAndFlashTool]);
-  const findSession = useCallback(
-    (id: string) => allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id),
-    [allSessions, pins],
-  );
   const jumpToTurn = useCallback((index: number) => {
     const offset = view?.conv.turnOffset ?? 0;
     const localIdx = index - offset;
@@ -3260,12 +3158,13 @@ export function MainApp() {
   }, [refreshSidebar, flash]);
 
   const selectAfterDelete = useCallback((ids: string[]) => {
+    removeSessions(ids);
     const gone = new Set(ids);
     if (!selRef.current || !gone.has(selRef.current.id)) return;
     const next = listed.find((x) => !gone.has(x.id)) ?? pins.find((x) => !gone.has(x.id));
     if (next) selectSession(next.id);
     else newSession();
-  }, [listed, pins, selectSession, newSession]);
+  }, [listed, pins, selectSession, newSession, removeSessions]);
 
   const deleteSession = useCallback((s: SessionSummary) => {
     api.deleteSession(s.id, s.cwd)
@@ -3551,8 +3450,8 @@ export function MainApp() {
   const onOpenSkill = useCallback((name: string, el?: HTMLElement | null) => openEntity({ kind: 'skill', name }, el), [openEntity]);
   const onOpenTool = useCallback((name: string, el?: HTMLElement | null) => openEntity({ kind: 'tool', name }, el), [openEntity]);
   const sessionTitle = useCallback(
-    (id: string) => (allSessions.find((s) => s.id === id) ?? pins.find((s) => s.id === id))?.title,
-    [allSessions, pins],
+    (id: string) => findSession(id)?.title,
+    [findSession],
   );
   const jumpEntitySession = useCallback((id: string) => {
     jumpToSession(id);
