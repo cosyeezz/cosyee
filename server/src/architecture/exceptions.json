@@ -266,8 +266,36 @@
       "reason": "Windows 进程托管，去留待定"
     },
     {
+      "file": "server/src/session/bindingSegments.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/coordinator/engineSwitchJournal.ts",
+      "reason": "等块 14 接线"
+    },
+    {
       "file": "server/src/session/coordinator/handoffStore.ts",
       "reason": "等块 4 交接搬迁接入"
+    },
+    {
+      "file": "server/src/session/segmentAnchors.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/segmentHistory.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/segmentSources.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/segmentUsage.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/switchDelivery.ts",
+      "reason": "等块 14 接线"
     }
   ]
 }
