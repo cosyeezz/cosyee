@@ -383,6 +383,29 @@ it('refreshes permissions immediately for mode changes from the owning V2 Claude
   }
 });
 
+it.each(['setup', 'retrying', '未确认'])('旧发送失败回调不覆盖后来重写的记录：%s', async mode => {
+  const { manager, dual, stops, dots } = fixture(true, true);
+  const create = vi.spyOn(dual, 'create').mockReturnValue({ clearHeldForRestart: vi.fn(), queueItems: () => [] } as never);
+  try {
+    manager['buildDual']({ sessionId: id, config } as never, 'claude', 'a', undefined, vi.fn());
+    const { sendStop, onSendFailed } = create.mock.calls[0]![0];
+    const held = sendStop!();
+    expect(held).toBeNull();
+    stops.set(id, { kind: 'transient', state: 'retrying', attempts: 1, at: 1, reason: '后来的重试' });
+    const current = stops.get(id);
+    if (mode === '未确认') {
+      const item = { messageId: 'old', content: [{ type: 'text' as const, text: 'old' }], mode: 'queue' as const, at: 2 };
+      dual.local.store.enqueue(id, item);
+      expect(dual.local.store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
+      expect(dual.local.mailbox.hasBlockedDelivery(id)).toBe(true);
+    }
+    const unread = vi.spyOn(dots, 'markUnread');
+    onSendFailed('old', mode === 'setup' ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } }) : fault('TRANSPORT_LOST', '断开'), held);
+    expect(stops.isCurrent(id, current)).toBe(true);
+    expect(unread).not.toHaveBeenCalled();
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
 it('ends only the matching handoff on asynchronous send failure, including cancellation', async () => {
   const { manager, dual, dir } = fixture(false, true);
   const { store } = dual.local;
@@ -766,6 +789,24 @@ it.each(['stopped', 'retrying', 'gave_up', 'compacting', '非额度', '无记录
     expect(manager.setStopOnReset(id, 'switch')).toMatchObject({ ok: false, code: 400 });
     expect(stops.isCurrent(id, held)).toBe(true);
     expect(notify).not.toHaveBeenCalled();
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it('批量到期首项执行中关停，剩余会话不再执行', async () => {
+  const { manager, dual, stops } = fixture(true, true);
+  const retry = manager.coordinator.retry;
+  const tail = '3' + id.slice(1);
+  try {
+    for (const sid of [id, tail]) stops.set(sid, { kind: 'rate_limit', state: 'waiting', reason: '额度', attempts: 0, at: 1, retryAt: 2, onReset: 'handoff' });
+    const held = stops.get(tail);
+    const action = vi.spyOn(retry['actions'], 'handoff').mockImplementation(async () => {
+      await manager.shutdown();
+      return { ok: true };
+    });
+    await retry.poll();
+    expect(action).toHaveBeenCalledOnce();
+    expect(action.mock.calls[0]![0]).toBe(id);
+    expect(stops.isCurrent(tail, held)).toBe(true);
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 

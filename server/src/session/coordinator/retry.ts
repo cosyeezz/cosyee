@@ -6,7 +6,7 @@ import type { DrainPorts, Drains } from './drain.js';
 import type { Recovery, RecoveryPorts } from './recovery.js';
 import { due, dueRetry, idleForRetry, retryAttempt, scheduleStop } from './retryPolicy.js';
 
-type Result = { ok: boolean; error?: string };
+type Result = { ok: boolean; error?: string; busy?: boolean };
 type Restored = { cancelled?: string };
 export interface RetryPorts {
   interval?: number;
@@ -104,8 +104,8 @@ export class Retry {
     return {
       handingOff: flow.handoff, compacting: flow.compact || (restored ? !this.actions.restored(id, restored) : flow.quota),
       engine: r && (r.alive ? r.status : 'exited' as const),
-      pending: this.p.dual.opened?.mailbox.isIsolated(id) || (!!r && !restored && !flow.paused && r.queueItems().length > 0),
-      prompt: !!r && r.promptItems().length > 0, delegate: this.actions.delegate(id), background: this.p.dots?.hasBackground(id),
+      pending: this.recovery.hasPendingResume(id) || this.p.dual.opened?.mailbox.isIsolated(id) || (!!r && !restored && !flow.paused && r.queueItems().length > 0),
+      prompt: this.p.prompt(id), delegate: this.actions.delegate(id), background: this.p.dots?.hasBackground(id),
     };
   }
 
@@ -151,6 +151,7 @@ export class Retry {
       const result = action !== 'compact' ? await this.actions[action](id, expected)
         : expected.onResetCompact ? await this.actions.compact(id, expected, expected.onResetCompact)
           : { ok: false, error: '缺少压缩账号或模型' };
+      if (result.busy) return;
       if (!result.ok) error = result.error ?? '执行失败';
       else if (action === 'switch' && !retrying.has(id)) error = '会话当前无法立即执行';
     } catch (e) {
@@ -170,6 +171,7 @@ export class Retry {
 
   async now(id: string): Promise<Result> {
     if (!this.p.stops) return { ok: false, error: '未启用重试记录' };
+    if (this.p.switching(id)) return { ok: false, error: '会话正在切换账号' };
     const info = this.p.stops.get(id);
     return info ? this.execute(id, info) : { ok: false, error: '该会话没有停止记录' };
   }
@@ -230,6 +232,8 @@ export class Retry {
         return bound() && owner.cwd === cwd && owner.accountId === (account?.id ?? this.actions.defaultAccount) &&
           cwdOf.get(id) === cwd && runners.get(id) === owner && !owner.exited && !paused() && !this.p.purging(id) &&
           !this.host.flow(id).handoff && (restored ? this.actions.restored(id, restored) && !restored.cancelled : !this.host.flow(id).quota) &&
+          !this.p.dots.hasBackground(id) && !this.actions.delegate(id) && !this.recovery.hasPendingResume(id) &&
+          !owner.promptItems().length && (owner.status === 'idle' || owner.status === 'starting') &&
           !!written && stops.isCurrent(id, written);
       };
       if (paused() || !bound()) return changed;

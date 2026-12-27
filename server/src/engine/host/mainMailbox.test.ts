@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { currentStartSignal } from '../runtime/startAttempt.js';
+import { HttpError } from '../../workspaces.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
 import { fault } from '../contract.js';
 import { getProxyReadiness, setProxyReadiness } from '../../proxy/runtime.js';
@@ -998,6 +1000,150 @@ it.each(['拒绝', '抛错'])('系统头未预留即%s，恢复原排期，下�
   expect(reserve).toHaveBeenCalledOnce();
   await until(() => f.received().length === 2 && !h.stop);
   expect(f.received()).toEqual(['首条', expect.stringContaining('自动重试')]);
+});
+
+const dueStop = { kind: 'rate_limit', state: 'waiting', reason: '额度', attempts: 0, at: 1, retryAt: 2 } as const;
+
+it.each(['待答卡片', '错峰恢复', '执行前转忙'])('到点压缩遇%s保留排期，解除后才执行并记录真失败', async mode => {
+  const { h, start } = setup();
+  await start();
+  const { retry, recovery } = h.manager.coordinator;
+  h.stops.set(SID, { ...dueStop, onReset: 'compact', onResetCompact: { account: 'a', model: 'sonnet' } });
+  const held = h.stop;
+  const dispatch = vi.spyOn(retry['actions'], 'compact');
+  if (mode === '待答卡片') h.promptStore.write(SID, { prompts: [{ id: key, kind: 'plan', createdAt: 1, input: { plan: '计划' } }], notes: [] });
+  if (mode === '错峰恢复') recovery['pendingResume'].set(SID, setTimeout(() => {}, 60_000));
+  if (mode === '执行前转忙') h.manager['replacingRunner'].set(SID, Promise.resolve());
+  await retry.poll();
+  expect(h.stops.isCurrent(SID, held)).toBe(true);
+  expect(dispatch).toHaveBeenCalledTimes(mode === '执行前转忙' ? 1 : 0);
+  h.promptStore.write(SID, { prompts: [], notes: [] });
+  recovery.cancelResume(SID);
+  h.manager['replacingRunner'].delete(SID);
+  dispatch.mockClear();
+  await retry.poll();
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(h.stop?.error).toBe('请选择其它账号进行压缩');
+  await retry.poll();
+  expect(dispatch).toHaveBeenCalledOnce();
+});
+
+it.each(['新建记录', '改期', '同值重写', '无变化'])('发送失败诊断期间%s：只收尾原记录', async mode => {
+  const { h, start } = setup();
+  await start();
+  if (mode !== '新建记录') h.stops.set(SID, dueStop);
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const check = vi.spyOn(h.dual.local.registry, 'checkAccount').mockImplementationOnce(async () => {
+    await gate;
+    throw fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } });
+  });
+  expect(h.manager['explainSend'](SID, new HttpError(409, '会话账号不可用，请重新选择账号'))).toBe(true);
+  expect(check).toHaveBeenCalledOnce();
+  if (mode !== '无变化') h.stops.set(SID, mode === '改期' ? { ...dueStop, retryAt: 999 } : dueStop);
+  const held = h.stop;
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  if (mode === '无变化') expect(h.stop).toMatchObject({ kind: 'fatal', setup: { need: 'login' } });
+  else expect(h.stops.isCurrent(SID, held)).toBe(true);
+});
+
+it.each(['改期', '手动重试'])('到点换号选配置期间%s：只执行用户动作', async mode => {
+  const { h, start } = setup();
+  await start();
+  const { manager } = h;
+  const retry = manager.coordinator.retry;
+  Object.assign(manager, { suggestAccount: () => ({ account: 'b', remainPct: 90 }) });
+  h.sessionStore.setConfig(SID, CONFIG);
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd, onReset: 'switch' });
+  const change = vi.spyOn(manager, 'switchSessionAccount');
+  let manual: ReturnType<typeof retry.now> | undefined;
+  const select = vi.spyOn(manager, 'defaultConfigForAccount').mockImplementationOnce(() => {
+    if (mode === '改期') h.stops.set(SID, { ...h.stop!, retryAt: 999 });
+    else manual = retry.now(SID);
+    return CONFIG;
+  });
+  await retry.poll();
+  expect(select).toHaveBeenCalledOnce();
+  const result = await manual;
+  expect(change).not.toHaveBeenCalled();
+  if (mode === '改期') expect(h.stop?.retryAt).toBe(999);
+  else expect(result?.ok).toBe(true);
+});
+
+it.each(['停止', '后台任务', '驱动转忙'])('重试驱动启动中出现%s：不预留、不发送', async mode => {
+  const { h, f, start } = setup();
+  await start();
+  h.sessionStore.setConfig(SID, CONFIG);
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+  const placement = h.dual.local.registry.placement;
+  const driver = placement.driver.bind(placement);
+  let signal: AbortSignal | undefined;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(placement, 'driver').mockImplementationOnce(async (...params) => {
+    const result = await driver(...params);
+    const launch = result.driver.start.bind(result.driver);
+    vi.spyOn(result.driver, 'start').mockImplementationOnce(async (...args) => {
+      signal = currentStartSignal();
+      await gate;
+      signal?.throwIfAborted();
+      return launch(...args);
+    });
+    return result;
+  });
+  const reserve = vi.spyOn(h.store.receipts, 'reserve');
+  const task = h.manager.coordinator.retry.now(SID);
+  try {
+    await until(() => !!signal);
+    if (mode === '停止') {
+      expect(h.manager.interruptSession(SID)).toBe(true);
+      expect(signal?.aborted).toBe(true);
+    } else if (mode === '后台任务') h.dots.setBackground(SID, 1);
+    else vi.spyOn(h.manager['runners'].get(SID)!, 'status', 'get').mockReturnValue('running');
+  } finally { release(); await task; }
+  expect((await task).ok).toBe(false);
+  expect(reserve).not.toHaveBeenCalled();
+  expect(f.received()).toEqual([]);
+});
+
+it('重试发送中停止直达驱动，不等发送返回', async () => {
+  const { manager, h } = await idleHost();
+  const live = h.dual.local.registry.peekLocal(SID)!.live!;
+  const prompt = live.prompt.bind(live);
+  const interrupt = vi.spyOn(live, 'interrupt');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(live, 'prompt').mockImplementationOnce(async turn => {
+    await prompt({ ...turn, messages: turn.messages.map(message => ({ ...message, content: [{ type: 'text', text: 'HOLD' }] })) });
+    await gate;
+  });
+  h.stops.set(SID, dueStop);
+  const task = manager.coordinator.retry.now(SID);
+  try {
+    await until(() => manager.isSessionRunning(SID) && !!h.dual.local.registry.peekLocal(SID)?.state().turn);
+    expect(manager.interruptSession(SID)).toBe(true);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(interrupt).toHaveBeenCalledOnce();
+  } finally { release(); await task; }
+});
+
+it('确认缺目录期间同值重排，不由旧结果收尾', async () => {
+  const { h, start } = setup();
+  await start();
+  const retry = h.manager.coordinator.retry;
+  h.manager['cwdOf'].delete(SID);
+  h.stops.set(SID, dueStop);
+  let held = h.stop;
+  vi.spyOn(retry['p'].sessions, 'findCwd').mockImplementationOnce(async () => {
+    h.stops.set(SID, dueStop);
+    held = h.stop;
+    return null;
+  });
+  const before = h.stop;
+  await retry.poll();
+  expect(h.stops.isCurrent(SID, before)).toBe(false);
+  expect(h.stops.isCurrent(SID, held)).toBe(true);
 });
 
 const retryChanges = ['取消', '改期', '同值重写', '换号', '删除重建', '关停'];

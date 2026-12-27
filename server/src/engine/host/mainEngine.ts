@@ -4,7 +4,7 @@ import {
   applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, type CompressionProgress, type ConfigureResult,
   type ConfigureSession, type Effort, type EngineContextUsage, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
   type EngineSessionInfo, type PermissionMode, type PromptReply, type QueueItem,
-  type MainEngineId, type RunStatus, type SessionConfig,
+  type MainEngineId, type RunStatus, type SessionConfig, type StopInfo,
 } from '@cosyee/shared';
 import { DRAIN_STOP_REASONS, type RunnerInit, type TurnEndInfo } from '../../claude/runnerTypes.js';
 import { toPendingPrompt } from '../../claude/promptStore.js';
@@ -56,7 +56,8 @@ export interface V2MainOptions {
   onDelivery?(messageId: string): void;
   /** 会话已回退（含重启后补完的回退） */
   onRewound?(): void;
-  onSendFailed?(messageId: string, error: unknown): void;
+  sendStop?(): StopInfo | null;
+  onSendFailed?(messageId: string, error: unknown, held?: StopInfo | null): void;
   onContext?(usage: NonNullable<ReturnType<EngineSession['state']>['context']>): void;
   /** 引擎确认配置变更（模型/强度）后通知宿主同步持久化配置 */
   onConfigured?(info: EngineSessionInfo, result: ConfigureResult): void;
@@ -215,6 +216,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const suspended = () => !!gate?.holding || !!gate?.reason || closing;
   /** 等着在安全点停下当前回合，交接用 */
   let interrupting = false;
+  let retryOwner: Session | undefined;
   /** 排空时在工具做完后停下的回合 */
   let drainStopped = false;
   /** 排空时已要求停下当前回合。中断可能还没送出就开始关闭 */
@@ -921,6 +923,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     config = { ...next };
     const seq = ++desiredSeq;
     const token = cancelled;
+    const held = options.sendStop?.();
     return run('发送', async s => {
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
@@ -947,7 +950,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
     }).catch(error => {
       if (carrier === id) carrier = undefined;
-      options.onSendFailed?.(id, error);
+      if (held === undefined) options.onSendFailed?.(id, error);
+      else options.onSendFailed?.(id, error, held);
       throw error;
     });
   }
@@ -1022,7 +1026,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       evolveMonitor.cancelOpen();
       cards?.cancel();
       if (closing) return;
-      void run('中断', s => s instanceof Session && accepted ? s.interrupt(undefined, accepted) : s.interrupt());
+      // 系统头投递占用 run 串行链，必须直接中断当前启动或已开轮的驱动。
+      if (retryOwner) void retryOwner.interrupt(undefined, accepted).catch(error => report('中断', error));
+      else void run('中断', s => s instanceof Session && accepted ? s.interrupt(undefined, accepted) : s.interrupt());
       // 先中断再放行，免得暂存消息被这次中断带走。
       if (compaction.cancel()) {
         swallowed = undefined;
@@ -1038,7 +1044,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         await apply(s, next, seq);
         if (!ready()) return false;
         const input: EngineMessage = { messageId: randomUUID(), source: 'system', content: [{ type: 'text', text }] };
-        return !!await local(s).send(input, ready);
+        retryOwner = local(s);
+        try { return !!await retryOwner.send(input, ready); }
+        finally { retryOwner = undefined; }
       }, true);
     },
     settleUnknown: (messageId, choice) => run('核对投递', async s => {

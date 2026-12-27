@@ -24,7 +24,8 @@ paths:
   - `DotState` 内部 `stopMarks` 镜像 stops：构造时从 state.json 载入，运行时由 manager 订阅 `stops.onChange` 调 `dots.setStop`，变化后发 `sessions.changed`。
   - 重试通过本机系统头发送，预留前复核同一条 `retrying` 记录、账号、目录、实例和关停代次。未决投递先查命令行历史：已收到则确认并续跑，明确没收到才按原批次重投，无法判定时停下让用户选。保留停止记录的外部通知可凭信箱来源恢复投递，仍受未决、待答卡和流程暂扣限制。
   - 重试系统头写出后失联，等原进程退出、确认仍未决后，停止记录按系统头编号提示重新发送或放弃。用户处置前不会自动再发；断电重启后仍先查历史。
-  - 协调器按 `retryPolicy` 分类、排期并在启动规划完成后注册轮询。交接先撤排期再校验，不等普通空闲；切号、借号压缩和普通重试先核对空闲与引擎可用性。停止命令直接打断引擎，不等轮询。
+  - 协调器按 `retryPolicy` 分类、排期并在启动规划完成后注册轮询。交接先撤排期再校验，不等普通空闲；切号、借号压缩和普通重试先核对空闲与引擎可用性。持久化待答卡和错峰恢复也算忙碌；到点压缩尚未开始就遇忙，原排期留到下一轮，只有真正失败才记错误。选完换号配置再核对排期，手动重试和换号不能同时占用。发送失败和账号诊断按开始时的停止快照收尾，包括当时没有记录的情况。
+  - 停止不排在重试发送后面：驱动启动中取消本次启动信号，已开轮但发送未返回时直接中断该轮；投递确认仍由信箱处理。
   - `StopStore` 每次写入都换记录身份，异步收尾通过 `replaceIfCurrent` 只改自己持有的快照，写后仍归属才标未读。取消、改期、同值重写都会使旧操作失效；回合成功不清除回合中另写的记录。
   - 查看会话（viewed / subscribe）只清 unread，不清 error / retry；停止记录被清除（用户发消息、回退、删除、重试成功）后才消失。
 - 前端主会话头像：侧栏行、置顶、搜索与收起置顶栏复用同一枚动漫头像，根节点是 `<span class="ui-avatar ui-session-avatar">`（`web/src/ui/kit/SessionAvatar.tsx`，七个引擎 × 七种状态的立绘在 `web/src/ui/kit/portraits/<引擎>/<状态>.svg`，共用角标在 `web/src/ui/kit/portraits/mark/`，按项目资产以 URL 引用并用 `<img>` 加载，不内联 SVG）。首个子元素是 `<img class="portrait" width={size} height={size}>`，非空闲态另叠一个 `<span class="corner">`（内含 `<img class="signal">`，running 时再加两个 `<img class="beat">`）；常规 28px、收起栏根加 `is-compact` 时为 22px。根节点 `role="img"`，带 `data-engine="claude|agy|pi|codex|kirocli|codebuddy|dsh"` 与 `data-state="idle|attention|waiting|running|error|retry|unread"`；可访问名格式为「引擎名，状态文案」，收起栏行按钮的可访问名同时保留行名称。引擎取有效值 `s.engine ?? s.config?.engine ?? 'claude'`（web/src/app/useSessionAccount.tsx:65-67），头像组件对缺失或未知引擎值回退 Claude；dot 为 null 时 `data-state="idle"`。旧状态点 `.cz-sidebar__dot--*` / `.cz-prail__dot--*` 与标题后的非 Claude 类型胶囊 `.cz-sidebar__engine` 已移除，跨机 / 互动 / 计划 / 常驻后台标记、时间与行菜单保持不变。

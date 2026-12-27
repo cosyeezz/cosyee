@@ -1031,6 +1031,7 @@ export class Manager {
           const pick = this.suggestAccount?.(stop.account ?? this.accounts?.resolve(id).id ?? DEFAULT_ID);
           if (!pick) return { ok: false, error: '没有其它可用账号' };
           const { model, effort } = this.defaultConfigForAccount(id, pick.account);
+          if (!this.stops?.isCurrent(id, stop) || this.retrying.has(id)) return { ok: false, busy: true };
           return this.switchSessionAccount(id, pick.account, { model, effort, run: true });
         },
         compact: (id, stop, target) => this.executeQuotaCompact(id, stop, target),
@@ -2476,17 +2477,18 @@ export class Manager {
 
   /** 账号缺配置时写成停止提示，界面给出跳转。返回 false 表示不是这类错误，由调用方照常报错。 */
   private explainSend(id: string, error: unknown, client?: Client): boolean {
+    const held = this.stops?.get(id) ?? null;
     const setup = setupIssueOf(error);
     const account = error instanceof EngineUnavailableError || (error instanceof HttpError && error.message === ACCOUNT_UNAVAILABLE);
     if (!setup && !account) return false;
     // 绑定检查早于自动订阅，发送者可能还收不到这个会话的消息。
     if (client) this.subs.set(id, (this.subs.get(id) ?? new Set()).add(client));
     const message = (error as Error).message;
-    if (setup) return this.stopForSetup(id, message, setup);
+    if (setup) return this.stopForSetup(id, message, setup, held);
     if (!this.stops) return false;
     // 宿主只知道账号不能用；问引擎的统一检查，才分得清没登录还是停用。
     void this.accountIssue(id).then(found => {
-      if (this.shuttingDown || (found && this.stopForSetup(id, found.message, found.setup))) return;
+      if (this.shuttingDown || !this.stops?.isCurrent(id, held) || (found && this.stopForSetup(id, found.message, found.setup, held))) return;
       this.emit(id, { t: 'error', message });
     });
     return true;
@@ -2503,9 +2505,9 @@ export class Manager {
     }
   }
 
-  private stopForSetup(id: string, reason: string, setup: SetupIssue): boolean {
+  private stopForSetup(id: string, reason: string, setup: SetupIssue, held = this.stops?.get(id)): boolean {
     if (!this.stops || this.quotaCompacts.has(id)) return false;
-    this.onRunnerStopped(id, { kind: 'fatal', reason, setup: { ...setup, type: setup.type || this.sessionStore.knownEngineId(id) || 'claude' } });
+    this.onRunnerStopped(id, { kind: 'fatal', reason, setup: { ...setup, type: setup.type || this.sessionStore.knownEngineId(id) || 'claude' } }, undefined, held);
     return true;
   }
 
@@ -3793,7 +3795,8 @@ export class Manager {
     return this.dual.create({
       engine, init: { ...init, decisions: this.decisions }, accountId, nativeId, onNativeId,
       deny: () => this.denyForSession(id, this.profileOf(id), engine),
-      onSendFailed: (messageId, error) => {
+      sendStop: () => this.stops?.get(id) ?? null,
+      onSendFailed: (messageId, error, held = this.stops?.get(id) ?? null) => {
         this.foreground.end(id);
         if (this.shuttingDown) return;
         const cancelled = error && typeof error === 'object' && 'code' in error && error.code === 'CANCELLED';
@@ -3806,10 +3809,11 @@ export class Manager {
           this.failHandoff(id, active, cancelled && !uncertain ? '交接整理已取消' : reason);
         }
         if (this.coordinator.isDraining(id) || (cancelled && !uncertain)) return;
-        if (uncertain) { this.coordinator.retry.undelivered(id); this.emitQueue(id); return; }
+        if (this.stops && !this.stops.isCurrent(id, held)) return;
+        if (uncertain) { this.coordinator.retry.undelivered(id, held); this.emitQueue(id); return; }
         const setup = setupIssueOf(error);
-        if (setup && this.stopForSetup(id, reason, setup)) { this.emitQueue(id); return; }
-        if (this.stops?.get(id)?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason });
+        if (setup && this.stopForSetup(id, reason, setup, held)) { this.emitQueue(id); return; }
+        if (held?.state === 'retrying') this.onRunnerStopped(id, { kind: 'fatal', reason }, undefined, held);
         this.emit(id, { t: 'error', message: reason });
         this.emitQueue(id);
       },
@@ -7084,11 +7088,10 @@ export class Manager {
     }
   }
 
-  private async executeQuotaCompact(id: string, expected: StopInfo, target: CompactTarget): Promise<{ ok: boolean; error?: string }> {
+  private async executeQuotaCompact(id: string, expected: StopInfo, target: CompactTarget): Promise<{ ok: boolean; error?: string; busy?: boolean }> {
     if (this.shuttingDown || this.coordinator.isDraining(id) || this.coordinator.isHolding(id) || this.activeAccountSwitches.has(id)
-        || this.retrying.has(id) || this.replacingRunner.has(id) || this.coordinator.recovery.hasPendingResume(id)
-        || !this.coordinator.retry.idle(id) || this.hasPendingPrompt(id)) {
-      return { ok: false, error: '会话正在执行中，无法压缩' };
+        || this.retrying.has(id) || this.replacingRunner.has(id) || !this.coordinator.retry.idle(id)) {
+      return { ok: false, busy: true, error: '会话正在执行中，无法压缩' };
     }
     const stop = expected;
     if (!this.stops || !this.stops.isCurrent(id, stop) || stop.kind !== 'rate_limit' || stop.state !== 'waiting') {

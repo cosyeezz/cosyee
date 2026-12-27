@@ -55,6 +55,7 @@ interface Delivery {
 interface Startup {
   attempt: StartAttempt;
   startingRecovery?: boolean;
+  retry?: boolean;
   cleanupError?: ReturnType<typeof asFault>;
   releasing?: Promise<void>;
 }
@@ -1423,7 +1424,7 @@ export class Session implements EngineSession {
     this.recoveryCheck = guard;
     const generation = ++this.generation;
     const attempt = new StartAttempt();
-    const startup: Startup = { attempt };
+    const startup: Startup = { attempt, retry: purpose === 'retry' };
     this.startup = startup;
     const isCurrent = () => this.generation === generation && this.startup === startup;
     const check = () => {
@@ -2289,6 +2290,10 @@ export class Session implements EngineSession {
   interrupt(o?: { turnId?: string; fastCancel?: boolean }, accepted?: ReturnType<NonNullable<typeof cancelRequest>>): Promise<boolean> {
     const turnId = o?.turnId ?? this.prompting?.delivery.turnId ?? this.current.turn?.turnId ?? this.pending?.turnId;
     const accept = accepted ?? cancelRequest?.(turnId ? { turnId } : undefined);
+    if (!turnId && !this.live && this.startup?.retry) {
+      this.startup.attempt.cancel();
+      return Promise.resolve(true);
+    }
     const driverOpts = o?.fastCancel ? { fastCancel: true } : undefined;
     const control = this.prompting;
     if (control) {
