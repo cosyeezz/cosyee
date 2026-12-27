@@ -2653,7 +2653,7 @@ export class Manager {
       const decision = this.coordinator.admit(id, compact ? 'compact' : 'send');
       if (decision.action === 'reject') throw new Error(decision.error);
       if (!compact || decision.action !== 'wait') break;
-      await this.coordinator.replacement(id);
+      if (!await this.coordinator.waitReplacement(id)) throw new HttpError(409, '会话状态已变更');
       if (this.shuttingDown) throw new Error('服务正在关闭');
     }
     const engine = this.engineIdOf(id, cwd);

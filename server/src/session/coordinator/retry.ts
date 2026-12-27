@@ -229,7 +229,10 @@ export class Retry {
     if (!stops || this.closed) return { ok: false, error: '服务正在关闭' };
     while (!restored) {
       const decision = this.drains.admit(id, 'retry');
-      if (decision.action === 'wait') { await this.drains.replacement(id); continue; }
+      if (decision.action === 'wait') {
+        if (!await this.drains.waitReplacement(id)) return changed;
+        continue;
+      }
       if (decision.action === 'reject' && !this.drains.occupants(id).includes('unknown')) return { ok: false, error: decision.error };
       break;
     }
@@ -265,7 +268,7 @@ export class Retry {
         const decision = check();
         if (decision.action === 'reject') return { ok: false, error: decision.error };
         if (decision.action !== 'wait') break;
-        await this.drains.replacement(id);
+        if (!await this.drains.waitReplacement(id)) return changed;
       }
       if (paused() || this.p.purging(id) || !stops.isCurrent(id, expected) || current !== runners.get(id) ||
           (cwdOf.has(id) && cwdOf.get(id) !== cwd) || !bound()) return changed;
@@ -304,7 +307,7 @@ export class Retry {
         if (ready() && await owner.retryHead(retryPromptText(expected.kind), aligned, ready)) break;
         if (rejection || !replacing || dual.local.mailbox.hasBlockedDelivery(id)) throw new Error(rejection ?? '会话状态已变更，重试未发送');
         // 不在引擎串行链中等待它退出。
-        await replacing;
+        if (!await this.drains.waitReplacement(id, replacing)) throw new Error('会话状态已变更，重试未发送');
       }
       if (paused() || !bound() || !stops.isCurrent(id, written)) return changed;
       this.actions.release(id);

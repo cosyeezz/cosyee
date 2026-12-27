@@ -111,6 +111,13 @@ export class Drains {
 
   replacement(id: string) { return this.ports.flow(id).replacing; }
 
+  // 正常替换先撤登记再唤醒；没有等待对象或旧登记未撤时，不在微任务里空转。
+  async waitReplacement(id: string, pending = this.replacement(id)) {
+    if (!pending) return false;
+    await pending;
+    return this.replacement(id) !== pending;
+  }
+
   waiting(id: string) { return this.waits.has(id); }
   switching(id: string) { return this.singles.has(id) && this.gates.get(id)?.local === 'account'; }
   protectedInflight(id: string) { return this.closed || this.isDraining(id) || this.records.has(id); }

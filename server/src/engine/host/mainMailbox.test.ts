@@ -1473,6 +1473,28 @@ it('同账号提交即放行 validating 期间受理的消息，无需再发一�
   expect(f.received()).toEqual(['第一条', '第二条']);
 });
 
+it.each(['重试', '压缩'])('%s遇到已完成但未撤登记的替换，不空转、不投递', async kind => {
+  const { manager, h, f } = await idleHost();
+  const c = manager.coordinator;
+  const pending = Promise.resolve();
+  manager['replacingRunner'].set(SID, pending);
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+  const stop = h.stop;
+  // 即使护栏被删除，也让错误循环在有限次内结束。
+  let remaining = 8;
+  const guard = vi.spyOn(c, 'replacement').mockImplementation(() => {
+    if (!remaining--) throw new Error('重复等待相同的替换');
+    return pending;
+  });
+  try {
+    if (kind === '重试') expect(await c.retry.now(SID)).toEqual({ ok: false, error: '会话状态已变更' });
+    else expect(await c.run({ type: 'compact', sessionId: SID }, { by: 'user' })).toEqual({ status: 'failed', code: 409, error: '会话状态已变更' });
+    expect(h.stop).toEqual(stop);
+    expect(h.store.readCompaction(SID)).toBeUndefined();
+    expect(f.received()).toEqual(['首条']);
+  } finally { guard.mockRestore(); manager['replacingRunner'].delete(SID); }
+});
+
 it('重试在入口等换进程，退出后重新检查分支占用，不提前消费停止记录', async () => {
   const { h, f, start } = setup();
   await start();
