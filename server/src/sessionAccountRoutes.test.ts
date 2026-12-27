@@ -385,7 +385,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     const switchSpy = vi.spyOn(manager, 'switchSessionAccount').mockImplementation(
       () => new Promise((resolve) => { release = resolve; }),
     );
-    const sidebarSpy = vi.spyOn(manager.changes, 'session');
     const { base, close } = await startTestHttp({
       port: () => 0,
       version: '0.1.0-test',
@@ -414,13 +413,10 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       expect(switchSpy).toHaveBeenCalledWith(sid, 'acca', { force: false });
       await new Promise((r) => setTimeout(r, 30));
       expect(done).toBe(false);
-      manager.emitAccountSwitch({ sessionId: sid, state: 'done', from: 'default', to: 'acca' });
       release({ ok: true });
       const res = await resP;
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ ok: true });
-      expect(sidebarSpy).toHaveBeenCalledTimes(1);
-      expect(sidebarSpy.mock.calls[0]?.[0]).toBe(sid);
 
       const failP = post({ account: 'acca', wait: true });
       await vi.waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(2));
@@ -679,7 +675,12 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
     const t = await setup();
     try {
       t.setStop();
+      const change = vi.spyOn(t.manager.changes, 'session');
+      const events = vi.spyOn(t.manager, 'emitAccountSwitch');
       const noRun = await t.post({ account: 'acca', wait: true });
+      const done = events.mock.calls.findIndex(([e]) => e.sessionId === sid && e.state === 'done');
+      expect(done).toBeGreaterThanOrEqual(0);
+      expect(change.mock.calls.some(([id], i) => id === sid && change.mock.invocationCallOrder[i]! > events.mock.invocationCallOrder[done]!)).toBe(true);
       expect(noRun.status).toBe(200);
       expect(t.accounts.boundAccount(sid)).toBe('acca');
       expect(t.retrySpy).not.toHaveBeenCalled();

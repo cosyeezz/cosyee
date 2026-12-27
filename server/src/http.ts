@@ -3000,13 +3000,13 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.store.hasSessionState(id) && !deps.sessionStore?.has(id)) return false;
       return !(await deps.sessions.locate(id, cwd));
     };
-    const membership = (id: string, cwd: string) => {
+    const membership = (id: string, cwd: string, stage = !!deps.store.getSkillOptSession(id)) => {
       deps.manager.changes.structure(cwd);
       deps.manager.changes.scope('deleted');
-      if (deps.store.getSkillOptSession(id)) deps.manager.changes.scope('stage');
+      if (stage) deps.manager.changes.scope('stage');
     };
-    const purged = (id: string, cwd: string) => {
-      membership(id, cwd);
+    const purged = (id: string, cwd: string, stage: boolean) => {
+      membership(id, cwd, stage);
       deps.manager.forgetSession?.(id, { notify: false });
     };
     const clearGhostSession = (id: string, cwd: string): void => {
