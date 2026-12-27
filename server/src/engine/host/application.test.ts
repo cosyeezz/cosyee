@@ -284,7 +284,7 @@ it('ends only the matching handoff on asynchronous send failure, including cance
     for (const code of ['CANCELLED', 'TRANSPORT_LOST']) {
       manager['activeHandoffs'].set(id, {
         info: { state: 'preparing' }, cwd: dir, writer: runner, writerMessageId: 'current',
-        jobs: { endWrapUp }, heldIds: new Set(),
+        jobs: { endWrapUp },
       } as never);
       onSendFailed('old', { code });
       expect(manager['activeHandoffs'].has(id)).toBe(true);
