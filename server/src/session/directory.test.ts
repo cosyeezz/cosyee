@@ -106,6 +106,38 @@ it('真实 SQLite：1/20/100/1000 行目录和置顶的标题、互动、信箱 
   } finally { changes.dispose(); store.close(); db.close(); accountDb.close(); }
 }, 240000);
 
+it('1/20/100 个执行中置顶占位只批查一次互动', async () => {
+  const { open } = directoryFixture();
+  const db = new CollabDb(':memory:');
+  let count = 1;
+  const { sessions } = open({ pins: { list: () => Array.from({ length: count }, (_, i) => ({ id: `p${i}`, cwd, kind: 'manual' as const })), isRunning: () => true },
+    hasTalk: id => db.hasLocalTurnForSession(id), talkSessions: ids => db.localTurnSessions(ids) });
+  vi.spyOn(sessions, 'locate').mockResolvedValue(null);
+  const { StatementSync } = process.getBuiltinModule('node:sqlite');
+  let selects = 0;
+  const spies = (['get', 'all', 'iterate'] as const).map(method => {
+    const original = StatementSync.prototype[method];
+    return vi.spyOn(StatementSync.prototype, method).mockImplementation(function(this: StatementSync, ...args: unknown[]) {
+      if (/SELECT/i.test(this.sourceSQL)) selects++;
+      return Reflect.apply(original, this, args);
+    });
+  });
+  try {
+    for (count of [1, 20, 100]) {
+      selects = 0;
+      expect(await sessions.pins()).toHaveLength(count);
+      expect.soft(selects).toBe(2); // 标题、互动各一次
+    }
+  } finally { spies.forEach(s => s.mockRestore()); db.close(); }
+});
+
+it('置顶标题按工作空间区分同一编号', () => {
+  const { sessions } = directoryFixture().open();
+  const titles = sessions.transcripts.titles;
+  for (const dir of [cwd, cwd + '-other']) titles.save('same', dir, dir, 'manual');
+  for (const dir of [cwd, cwd + '-other']) expect(titles.pinTitles([{ id: 'same', cwd: dir }]).get('same')).toBe(dir);
+});
+
 it('目录及置顶每批只读一次信箱，坏消息只降级本行，整库失败不吞行且流程判断仍抛错', async () => {
   const { open, write } = directoryFixture();
   const store = new Store(':memory:');

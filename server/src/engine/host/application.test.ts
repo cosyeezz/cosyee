@@ -90,13 +90,40 @@ it('全局排空开始、撤销各刷新一次已列目录，仅 hold 不刷新'
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
-it('对端来源仅移除自动置顶，退回草稿只刷新一次置顶占位', async () => {
-  const { manager, dir, dual, pins } = fixture(true, true, Date.now);
+it.each(['创建参数', '发送消息'])('对端来源从%s进入时通知自动置顶消失', async entry => {
+  const { manager, dir, dual, pins, sessionStore } = fixture(true, true, Date.now);
   try {
+    const peer = { machine: 'remote', sessionId: id, title: 'origin' };
+    const msgId = '11111111-1111-4111-8111-111111111111';
+    const params = { sessionId: id, cwd: dir, text: 'peer', config, isNew: true, peer };
+    pins!.autoPin(id, dir);
+    const scope = vi.spyOn(manager.changes, 'scope');
+    vi.spyOn(manager as any, 'sendInternal').mockResolvedValue(undefined);
+    if (entry === '创建参数') await manager.startPeerTurn({ ...params, msgId });
+    else await manager.handle({ send: vi.fn() }, { ...params, t: 'send', id: msgId });
+    expect(sessionStore.peer(id)).toMatchObject(peer);
+    expect(scope.mock.calls).toEqual([['pins']]);
+  } finally { pins!.dispose(); await manager.shutdown(); await dual.dispose(); }
+});
+
+it('对端来源仅移除自动置顶，退回草稿只刷新一次置顶占位', async () => {
+  const { manager, dir, dual, pins, sessionStore } = fixture(true, true, Date.now);
+  try {
+    const send = vi.fn();
+    manager.addClient({ send });
+    vi.spyOn(manager['sessions'], 'cachedSummary').mockImplementation(() => ({ verify: undefined,
+      read: () => ({ ...manager['sessions'].placeholder(id, dir)!, peer: sessionStore.peer(id) ?? undefined }) }));
     const scope = vi.spyOn(manager.changes, 'scope');
     pins!.autoPin(id, dir);
     const peer = { machine: 'remote', sessionId: id, title: 'origin' };
+    const changed = vi.spyOn(manager.changes, 'session');
     manager['recordPeer'](id, dir, peer);
+    await manager.changes.flush();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'sessions.changed', items: [expect.objectContaining({ id, peer })] }));
+    expect(changed.mock.calls).toEqual([[id, dir]]);
+    changed.mockClear();
+    manager['recordPeer'](id, dir, { ...peer });
+    expect(changed).not.toHaveBeenCalled();
     expect(scope.mock.calls).toEqual([['pins']]);
     pins!.pin(id, dir);
     manager['recordPeer'](id, dir, { ...peer, title: 'new' });

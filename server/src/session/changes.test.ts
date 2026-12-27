@@ -252,6 +252,7 @@ it.each(['重列', '扫描替换', '监听关闭', '核验又写入', '仅监听
     return;
   }
   dirty();
+  const scan = vi.spyOn(sessions.transcripts as any, 'scanFile');
   const stat = fs.promises.stat;
   vi.spyOn(fs.promises, 'stat').mockImplementationOnce(async path => {
     const result = await stat(path);
@@ -261,11 +262,52 @@ it.each(['重列', '扫描替换', '监听关闭', '核验又写入', '仅监听
     return result;
   });
   await changes.flush();
-  if (mode === '监听关闭') expect(read()).toBeNull();
+  if (mode === '监听关闭') {
+    expect(read()).toBeNull();
+    expect(scan).not.toHaveBeenCalled();
+  }
   expect(frames).toMatchObject(mode === '仅监听扰动' ? [{ dirs: [], items: [{ id: 'a' }] }] : [{ dirs: [cwd], items: [] }]);
 });
 
-it('同目录另一条缺缓存时不启动单文件核验', async () => {
+it.each(['又写入', '清空'])('核验完成到读取之间%s，不发布旧内容，下一批推出新内容', async mode => {
+  const { open, write } = directoryFixture();
+  const { sessions } = open();
+  const watchers: EventEmitter[] = [];
+  vi.spyOn(fs, 'watch').mockImplementation(((_dir: string, _opts: unknown, listener: (...args: unknown[]) => void) => {
+    const emitter = Object.assign(new EventEmitter(), { close() {} });
+    watchers.push(emitter.on('change', listener));
+    return emitter;
+  }) as typeof fs.watch);
+  const dirty = () => watchers.forEach(w => w.emit('change', 'change', 'a.jsonl'));
+  const file = write('a', 0, [question('a')]);
+  await sessions.list(cwd);
+  if (mode === '清空') write('a', 0, [{ type: 'custom-title', customTitle: '空标题' }]);
+  dirty();
+  const frames: SessionsChanged[] = [];
+  let once = true;
+  const changes = new SessionChanges(() => {
+    const prepared = sessions.cachedSummary('a', cwd)!;
+    if (!once) return prepared;
+    once = false;
+    return { read: prepared.read, verify: async signal => {
+      const ok = await prepared.verify!(signal);
+      if (mode === '又写入') {
+        await fs.promises.appendFile(file, JSON.stringify({ type: 'custom-title', customTitle: '新标题2' }) + '\n');
+        dirty();
+      }
+      return ok;
+    } };
+  }, f => frames.push(f));
+  changes.session('a', cwd);
+  await changes.flush();
+  expect(frames).toMatchObject([{ items: [], dirs: [cwd] }]);
+  if (mode === '清空') return;
+  changes.session('a', cwd);
+  await changes.flush();
+  expect(frames[1]).toMatchObject({ items: [{ title: '新标题2' }], dirs: [] });
+});
+
+it('同目录另一条缺缓存时不启动单文件核验', () => {
   const verify = vi.fn(async () => true);
   const frames: SessionsChanged[] = [];
   const changes = new SessionChanges(id => id === 'a' ? { verify, read: () => row(id) } : null, f => frames.push(f));
