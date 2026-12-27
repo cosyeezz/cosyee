@@ -1,6 +1,6 @@
 // 主会话模型目录和强度。委派只共用文案与 Codex 固定顺序，不使用主会话默认占位。
 import {
-  CODEX_EFFORTS, defaultMainEffort, EFFORTS, isMainEngineId, mainModelPolicy, isSafeEffortValue,
+  CODEX_EFFORTS, DEFAULT_MAIN_ENGINE, defaultMainEffort, EFFORTS, hasAccountCatalog, isMainEngineId, mainModelPolicy, isSafeEffortValue,
   clampEffort, effortsFor, findModel, fitEffortForModel, modelEffortOptions, normalizeEffortList,
   type DelegateEffort, type Effort, type MainEngineId, type ModelEffortOption, type ModelListItem,
 } from '@cosyee/shared';
@@ -8,7 +8,7 @@ import {
 type Engine = MainEngineId | undefined;
 type List = readonly ModelListItem[] | null | undefined;
 
-export const usesAccountCatalog = (engine: Engine) => mainModelPolicy(engine).mode === 'account';
+export const usesAccountCatalog = (engine: Engine) => hasAccountCatalog(engine ?? DEFAULT_MAIN_ENGINE);
 export const usesDynamicCatalog = (engine: Engine) => mainModelPolicy(engine).mode === 'dynamic';
 
 /** 仅控制无目录时的旧菜单文案；请求失败由加载状态单独表示。 */

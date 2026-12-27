@@ -1,18 +1,27 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, type ReactNode } from 'react';
+import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountRow, AccountSnapshot, ServerMsg, SessionActivity, SessionSummary, SessionUsage, SubagentCost, UsageInfo } from '@cosyee/shared';
 import { api, socket } from '../core/api';
+import { AppShell, type AppShellProps } from '../ui/layout/AppShell';
+import type { ContextPanelProps } from '../ui/context/ContextPanel';
+import * as draft from '../ui/composer/DraftAccountPicker';
+import * as proxy from '../ui/app/ProxyLeakNotice';
+import { notifyPiModelsSaved } from '../core/piModelVersions';
 import { accountStore } from '../core/accounts';
 import { hasOpenLayer } from '../ui/sidebar/useDismiss';
 import { mockQuota } from '../dev/accountSnapshotMock';
+import { engineApi } from '../engine/client';
+import * as data from './useEngineData';
+import { Composer } from '../ui/composer/Composer';
+import * as flow from '../ui/flow/ConversationView';
 import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
-import { MainApp, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
+import { MainApp, useDelegateModels, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
 
 // 只挂载主会话列，保留真实的 MainApp → Composer → UsageMeter 和账号快照订阅。
-vi.mock('../ui/layout/AppShell', () => ({ AppShell: ({ main }: { main: ReactNode }) => main }));
+vi.mock('../ui/layout/AppShell', () => ({ AppShell: vi.fn(({ main }: AppShellProps) => main) }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -64,6 +73,7 @@ afterEach(() => {
   act(() => root?.unmount());
   host.remove();
   vi.useRealTimers();
+  vi.mocked(AppShell).mockClear();
   vi.restoreAllMocks();
 });
 
@@ -99,7 +109,7 @@ describe('主会话轮末额度', () => {
     const baseRevision = accountStore.getSnapshot()!.revision;
     return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [{ ...row, unifiedQuota: mockQuota(row) }], removals: [] } });
   };
-  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}) {
+  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false) {
     vi.setSystemTime(now);
     localStorage.clear();
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
@@ -116,8 +126,9 @@ describe('主会话轮末额度', () => {
     };
     vi.spyOn(api, 'accountSnapshot').mockResolvedValue(snapshot);
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', defaults: { model: 'sonnet', effort: 'medium' } });
+      if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', lastDraftEngine, defaults: { model: 'sonnet', effort: 'medium' } });
       if (url === '/api/workspaces') return Response.json({ current: session.cwd, list: [{ path: session.cwd, name: 'mock' }] });
+      if (pendingSessions && url.startsWith('/api/sessions?')) return new Promise<Response>(() => {});
       if (url.startsWith('/api/sessions?')) return Response.json(overrides ? [
         { ...session, ...overrides }, { ...session, id: 's2', lastActiveAt: at - 1 },
       ] : []);
@@ -147,6 +158,163 @@ describe('主会话轮末额度', () => {
     const connections = WebSocket;
     vi.unstubAllGlobals();
     expect(connections).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['claude', 'none', true, true], ['agy', 'none', false, false], ['codex', 'none', false, false], ['pi', 'none', true, true],
+    ['codebuddy', 'none', false, false], ['dsh', 'none', false, false], ['kirocli', 'none', false, false],
+    ['agy', 'catalog', true, false], ['codex', 'catalog', true, true], ['pi', 'disabled', false, false],
+    ['agy', 'session', false, true], ['claude', 'session', false, true],
+  ] as const)('%s 能力来源 %s 时的回退与消息分叉', async (engine, source, rewind, fork) => {
+    if (source !== 'none') {
+      const enabled = source !== 'disabled';
+      vi.spyOn(data, 'useEngineData').mockReturnValue({ models: undefined, loading: false, error: false, refresh: async () => {},
+        caps: { rewind: enabled ? 'native' : false, fork: enabled, compact: 'host', steer: false, images: false, controlRequests: [] } });
+    }
+    if (source === 'session') {
+      vi.spyOn(engineApi, 'session').mockResolvedValue({
+        info: { account: { machine: 'local', type: engine, accountId: 'default' } }, capabilities: [{ id: 'fork', version: 1 }],
+      } as Awaited<ReturnType<typeof engineApi.session>>);
+    }
+    const composer = vi.spyOn(Composer as typeof Composer & { render: typeof Composer }, 'render');
+    const conversation = vi.spyOn(flow, 'ConversationView');
+    await mount([claude()], { engine });
+    expect(composer.mock.calls.at(-1)![0].rewindEnabled).toBe(rewind);
+    await emit({ t: 'stop', sessionId: session.id, info: { kind: 'rate_limit', reason: 'mock', attempts: 0, state: 'stopped', at, undelivered: 'm1' } });
+    const props = conversation.mock.calls.at(-1)![0];
+    expect(!!props.onFork).toBe(fork);
+    expect(!!props.onForkAfter).toBe(fork);
+  });
+
+  const kiro = { ...claude(), kiro: { method: 'apiKey', proxy: 'ready', credential: 'ok', kirocli: true } } satisfies AccountRow;
+  const pi = { ...common, family: 'pi', provider: 'mock', providerName: 'mock', authType: 'oauth', quota: empty } satisfies AccountRow;
+  const engines = [
+    // 引擎、账号、立即绑定、单账号菜单、能力入口、Claude 控件、持续模式、刷新来源、另开会话的账号
+    ['claude', claude(), true, false, true, true, true, 'cli', undefined],
+    ['agy', { ...common, family: 'agy', quota: empty }, false, true, false, false, false, 'engine', 'work'],
+    ['codex', codex, false, true, true, false, false, 'engine', 'work'],
+    ['pi', pi, false, true, true, false, false, 'engine', 'work'],
+    ['codebuddy', { ...common, family: 'codebuddy', quota: empty, credits: empty }, false, true, true, false, false, 'engine', 'work'],
+    ['dsh', { ...common, family: 'dsh', origin: null, quota: empty }, false, true, true, false, false, 'engine', 'work'],
+    ['kirocli', kiro, false, true, true, false, false, 'engine', 'work'],
+  ] as const;
+  const watchComposer = () => {
+    const spy = vi.spyOn(Composer as typeof Composer & { render: typeof Composer }, 'render');
+    return () => spy.mock.calls.at(-1)![0];
+  };
+  const modelApis = () => ({
+    cli: vi.spyOn(api, 'cliModels').mockResolvedValue({ at, models: [{ value: 'mock', displayName: 'Mock' }] }),
+    catalog: vi.spyOn(api, 'engines').mockImplementation(async (_account, _force, engine) => [{
+      id: engine!, name: 'Mock', models: [{ id: 'mock', name: 'Mock' }],
+      caps: { rewind: false, fork: false, compact: 'host', steer: false, images: false, controlRequests: [] },
+    }]),
+  });
+  const sends = () => vi.mocked(socket.send).mock.calls.map(([msg]) => msg).filter(msg => msg.t === 'send');
+
+  it.each(engines)('%s 单账号草稿菜单与选中后的绑定', async (engine, row, bind, single) => {
+    const picker = vi.spyOn(draft, 'DraftAccountPicker');
+    const set = vi.spyOn(api, 'setDraftAccount');
+    const save = vi.spyOn(api, 'saveDraftPrefs');
+    await mount([row], null, engine);
+    expect(!!picker.mock.calls.length).toBe(single);
+    await update({ ...row, id: 'work', active: false, isDefault: false });
+    set.mockClear();
+    save.mockClear();
+    await act(async () => picker.mock.calls.at(-1)![0].onChange('work'));
+    expect(picker.mock.calls.at(-1)![0].value).toBe('work');
+    expect(set.mock.calls).toEqual(bind ? [[expect.any(String), '/mock', 'work']] : []);
+    expect(save.mock.calls).toEqual(bind ? [] : [[{ account: { engine, id: 'work' } }]]);
+  });
+
+  it.each(engines)('%s 会话面板、持续模式、模型刷新和另开会话账号', async (engine, row, _bind, _single, panel, controls, ultra, refresh, account) => {
+    const composer = watchComposer();
+    const proxyNotice = vi.spyOn(proxy, 'ProxyLeakNotice');
+    const { cli, catalog } = modelApis();
+    await mount([row, { ...row, id: 'work', active: false, isDefault: false }], { engine, account: 'work' });
+    await emit({ t: 'session.config', sessionId: 's1', config: { engine, model: 'mock', effort: 'default', ultracode: true } },
+      { t: 'settings', sessionId: 's1', applied: { ultracodeAvailable: true } });
+    const shell = vi.mocked(AppShell).mock.calls.at(-1)![0];
+    const context = shell.context as ReactElement<{ children: ReactElement<ContextPanelProps> }>;
+    expect(!!context.props.children.props.onCapabilities).toBe(panel);
+    expect(context.props.children.props.showClaudeControls).toBe(controls);
+    expect(composer().config.ultracode).toBe(ultra);
+    expect(composer().ultracodeAvailable).toBe(ultra);
+    await act(async () => { await composer().onRefreshModels!(); });
+    expect(cli.mock.calls).toEqual(refresh === 'cli' ? [[{ account: 'work', refresh: true }]] : []);
+    expect(catalog.mock.calls).toEqual(refresh === 'engine' ? [['work', true, engine]] : []);
+    await act(async () => proxyNotice.mock.calls.at(-1)![0].onOptimize!('检查代理'));
+    expect(sends()).toMatchObject([{ text: '检查代理', isNew: true }]);
+    expect(sends()[0]!.account).toBe(account);
+  });
+
+  it('委派模型只把 Kiro 行作为 kirocli 来源，普通 Claude 行不提供委派目录', async () => {
+    vi.stubGlobal('WebSocket', vi.fn());
+    const load = vi.spyOn(api, 'delegateModels').mockResolvedValue({ models: [], current: null, at });
+    const rows = [kiro, { ...claude(), id: 'plain' }];
+    let models!: ReturnType<typeof useDelegateModels>;
+    function Harness() {
+      models = useDelegateModels('mock', rows, { current: false });
+      return null;
+    }
+    await act(async () => root!.render(<Harness />));
+    await act(async () => {
+      models.loadDelegateModels('claude', 'plain', false);
+      models.loadDelegateModels('kirocli', 'plain', false);
+      models.loadDelegateModels('kirocli', 'default', false);
+    });
+    expect(load.mock.calls).toEqual([[{ backend: 'kirocli', account: 'default', refresh: false }]]);
+    expect(models.delegateModels['kirocli:default']?.list?.models).toEqual([]);
+  });
+
+  it('Codex 无可用账号时拦截另开会话并提示选账号', async () => {
+    const notice = vi.spyOn(proxy, 'ProxyLeakNotice');
+    await mount([], { engine: 'codex', config: { engine: 'codex', model: 'mock', effort: 'high' } });
+    await act(async () => notice.mock.calls.at(-1)![0].onOptimize!('检查代理'));
+    expect(host.textContent).toContain('请先选择可用的执行账号');
+    expect(sends()).toEqual([]);
+  });
+
+  it('Codex 未保存草稿启动不借 Claude 默认模型，目录到达后选中可用模型', async () => {
+    modelApis();
+    const composer = vi.spyOn(Composer as typeof Composer & { render: typeof Composer }, 'render');
+    await mount([codex], null, 'codex', true);
+    const configs = () => composer.mock.calls.map(([props]) => props.config).filter(c => c.engine === 'codex');
+    expect(configs()[0]?.model).toBe('');
+    await act(async () => { await composer.mock.calls.at(-1)![0].onRefreshModels!(); });
+    expect(configs().at(-1)?.model).toBe('mock');
+  });
+
+  it.each(['停用', '退出登录'])('Claude %s 后旧刷新入口不能请求模型，恢复后不复用旧目录', async kind => {
+    const { cli } = modelApis();
+    const composer = watchComposer();
+    await mount([claude()]);
+    const refresh = composer().onRefreshModels!;
+    await act(async () => { await refresh(); });
+    expect(composer().modelList).toMatchObject([{ value: 'mock' }]);
+    await update(kind === '停用' ? { ...claude(), disabled: true } : { ...claude(), login: { ...common.login, status: 'loggedOut' } });
+    await act(async () => { await refresh(); });
+    expect(cli).toHaveBeenCalledTimes(1);
+    await update(claude());
+    expect(composer().modelList).toBeNull();
+  });
+
+  it.each([['kirocli', kiro], ['pi', pi]] as const)('%s 来源更新使旧模型失效，再打开菜单重取', async (engine, row) => {
+    const { catalog } = modelApis();
+    const composer = watchComposer();
+    await mount([row], { engine, account: 'default' });
+    // 自动选中会话前可能沿用 Claude 的同族行；先在当前引擎下重读一次快照。
+    await update({ ...row, label: '改名' });
+    await act(async () => { await composer().onRefreshModels!(); });
+    expect(composer().modelList).toMatchObject([{ value: 'mock' }]);
+    if (engine === 'pi') await act(async () => notifyPiModelsSaved('default'));
+    else {
+      const previous = composer().usageTarget;
+      await update({ ...kiro, login: { ...common.login, lastLoginAt: now } });
+      expect(composer().usageTarget).not.toBe(previous);
+    }
+    expect(composer().modelList).toBeUndefined();
+    await act(async () => host.querySelector<HTMLButtonElement>('button.cz-model__trigger')!.click());
+    expect(catalog.mock.calls).toEqual([['default', true, engine], ['default', false, engine]]);
   });
 
   it('单工作空间：目录通知延后重拉两项，侧栏通知立即重拉五项，两个队列独立', async () => {

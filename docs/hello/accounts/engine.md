@@ -13,6 +13,8 @@ paths:
   - server/src/accounts/pi-status.ts
   - server/src/engine/adapters/pi/levels.ts
   - shared/src/models.ts
+  - shared/src/protocol.ts
+  - server/src/http.ts
   - web/src/app/useEngineData.ts
   - web/src/ui/menus/modelMenuItems.ts
   - web/src/ui/header/modelPick.ts
@@ -20,6 +22,8 @@ paths:
 ---
 
 ## 概要
+
+- `DEFAULT_MAIN_ENGINE` 是旧会话缺字段时的默认引擎。`MAIN_ENGINES` 的 `family` 决定交接查哪张账号表，`extraGroups` 只扩展委派组，不改变交接键。账号目录用裸账号键，其余用 `引擎:账号`。新草稿按 `mainModelPolicy` 分流：扩展档、目录声明档和仅默认档先校验模型，动态档先预热，固定档与账号目录直接建草稿。主会话和委派模型强刷共用 `sessionOnlyModelRefresh` 门禁。
 
 以下路径相对 server/src，前端从仓库根目录起算。
 

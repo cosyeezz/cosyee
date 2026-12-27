@@ -5,7 +5,7 @@ import { validAction, validHistory, type ObservabilityHost } from './observabili
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
 import { cliRoute } from './vm/cliRoute.js';
-import { isMainEngineId, TOPOLOGY_ROUTES } from '@cosyee/shared';
+import { DEFAULT_MAIN_ENGINE, hasAccountCatalog, isMainEngineId, MAIN_ENGINES, mainModelPolicy, TOPOLOGY_ROUTES } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { defaultMainEffort, handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
@@ -802,6 +802,10 @@ export function createHandler(deps: HttpDeps) {
   }
 
   // 强刷自动范围也会写入账号目录，与显式保存使用同一个门禁。
+  function needsModelSession(engine: string): boolean {
+    return isMainEngineId(engine) && 'sessionOnlyModelRefresh' in MAIN_ENGINES[engine];
+  }
+
   function requirePiModelSession(req: IncomingMessage): void {
     if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
       throw new HttpError(403, '仅允许界面会话管理 Pi 模型');
@@ -2731,7 +2735,7 @@ export function createHandler(deps: HttpDeps) {
         defaults: deps.store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
         accountConfigs: deps.store.state.accountConfigs ?? {},
         engineConfigs: deps.store.state.engineConfigs ?? {},
-        lastDraftEngine: deps.store.state.lastDraftEngine ?? 'claude',
+        lastDraftEngine: deps.store.state.lastDraftEngine ?? DEFAULT_MAIN_ENGINE,
         lastDraftAccount: deps.store.state.lastDraftAccount ?? null,
         lastDraftAccounts: deps.store.state.lastDraftAccounts ?? {},
         remote: !fromLocal(req),
@@ -3116,7 +3120,7 @@ export function createHandler(deps: HttpDeps) {
       const account = q.get('account') ?? undefined;
       const refresh = q.get('refresh') === '1';
       const engines = q.getAll('engine');
-      if (refresh && (!engines.length || engines.includes('pi'))) requirePiModelSession(req);
+      if (refresh && (!engines.length || engines.some(needsModelSession))) requirePiModelSession(req);
       if (!engines.length) return sendJson(res, 200, await deps.manager.engineList(account, refresh));
       if (engines.length !== 1 || !isMainEngineId(engines[0])) throw new HttpError(400, 'engine 不合法');
       return sendJson(res, 200, await deps.manager.engineList(account, refresh, engines[0]));
@@ -3125,14 +3129,16 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       const cwd = needCwd(body.cwd);
       const sessionId = randomUUID();
-      const engine = body.engine ?? body.config?.engine ?? 'claude';
+      const engine = body.engine ?? body.config?.engine ?? DEFAULT_MAIN_ENGINE;
+      // 未登记值仍由 createDraft 拒绝，不能在这里提前改变错误顺序。
+      const mode = isMainEngineId(engine) ? mainModelPolicy(engine).mode : undefined;
       const defaults = deps.store.state.engineConfigs?.[engine + ':' + (body.account ?? '')] ?? deps.store.state.engineConfigs?.[engine + ':'];
-      const config = { ...(engine === 'claude' ? deps.store.state.defaults : defaults), ...(body.config ?? {}), engine };
+      const config = { ...(mode === 'account' ? deps.store.state.defaults : defaults), ...(body.config ?? {}), engine };
       try {
-        if (config.engine === 'codex' || config.engine === 'codebuddy' || config.engine === 'dsh' || config.engine === 'kirocli') {
+        if (mode === 'extended' || mode === 'declared' || mode === 'defaultOnly') {
           await deps.manager.validateEngineModels(config.engine, [{ account: body.account, model: config.model }]);
         }
-        if (config.engine === 'pi') await deps.manager.engineList(body.account, false, 'pi');
+        if (mode === 'dynamic') await deps.manager.engineList(body.account, false, engine);
         deps.manager.createDraft(sessionId, cwd, config, body.account);
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
@@ -3222,7 +3228,7 @@ export function createHandler(deps: HttpDeps) {
       if (account === undefined) throw new HttpError(400, 'account 不合法');
       const ctx = await deps.manager.setDraftAccount(id, body.cwd, account);
       // 记住上次新会话选的账号（清掉选择 = 下次回落新会话默认账号）
-      if ((deps.manager.engineIdOf?.(id) ?? 'claude') === 'claude') deps.store.setLastDraftAccount(account);
+      if (hasAccountCatalog(deps.manager.engineIdOf?.(id) ?? DEFAULT_MAIN_ENGINE)) deps.store.setLastDraftAccount(account);
       return sendJson(res, 200, ctx);
     }
 
@@ -3244,7 +3250,7 @@ export function createHandler(deps: HttpDeps) {
           const current = deps.manager.sessionConfigOf(id);
           const model = body.model ?? current?.model ?? 'sonnet';
           const effort = body.effort ?? current?.effort ?? defaultMainEffort(engine);
-          if (engine !== 'claude') {
+          if (!hasAccountCatalog(engine)) {
             await deps.manager.validateEngineModels(engine, [{
               account: body.account,
               model,
@@ -3312,13 +3318,14 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'PUT' && (m = /^\/api\/handoff-prefs\/([^/]+)$/.exec(p))) {
       const account = decodeURIComponent(m[1]!);
       const body = await readJson(req);
-      const engine = body.engine ?? 'claude';
+      const engine = body.engine ?? DEFAULT_MAIN_ENGINE;
       if (!isMainEngineId(engine)) throw new HttpError(400, 'engine 不合法');
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
       const known = (aid: string, e: typeof engine) => {
         // Kiro 账号记在 Claude 账号表里
-        const accounts = e === 'claude' || e === 'kirocli' ? deps.store.state.accounts : deps.store.state[`${e}Accounts` as const];
+        const family = MAIN_ENGINES[e].family;
+        const accounts = family === 'claude' ? deps.store.state.accounts : deps.store.state[`${family}Accounts` as const];
         return aid === 'default' || accounts.list.some(a => a.id === aid);
       };
       if (!known(account, engine) || !known(organize.account, engine) || !known(target.account, target.engine ?? engine)) {
@@ -3355,7 +3362,7 @@ export function createHandler(deps: HttpDeps) {
       if (body.action === 'compact') {
         if (!isCompactTarget(body.compact)) throw new HttpError(400, '请选择压缩账号和模型');
         const engine = deps.manager.engineIdOf(id);
-        if (engine !== 'claude') await deps.manager.validateEngineModels(engine, [body.compact]);
+        if (!hasAccountCatalog(engine)) await deps.manager.validateEngineModels(engine, [body.compact]);
       }
       const r = deps.manager.setStopOnReset(id, body.action, body.compact);
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
@@ -3597,7 +3604,7 @@ export function createHandler(deps: HttpDeps) {
       if (acctPatch) deps.store.setLastDraftAccount(acctPatch.id, acctPatch.engine);
       return sendJson(res, 200, {
         ok: true,
-        lastDraftEngine: deps.store.state.lastDraftEngine ?? 'claude',
+        lastDraftEngine: deps.store.state.lastDraftEngine ?? DEFAULT_MAIN_ENGINE,
         lastDraftAccounts: deps.store.state.lastDraftAccounts ?? {},
       });
     }
@@ -3605,11 +3612,11 @@ export function createHandler(deps: HttpDeps) {
     if (method === 'POST' && p === '/api/defaults') {
       const body = await readJson(req);
       const c = { model: body.model, effort: body.effort };
-      const engine = body.engine ?? 'claude';
+      const engine = body.engine ?? DEFAULT_MAIN_ENGINE;
       try {
         if (!isMainEngineId(engine)) throw new Error('engine 不合法');
         validateEngineConfig(engine, c);
-        if (engine !== 'claude') await deps.manager.validateEngineModels(engine, [{ account: body.account, model: c.model, effort: c.effort as Effort }]);
+        if (!hasAccountCatalog(engine)) await deps.manager.validateEngineModels(engine, [{ account: body.account, model: c.model, effort: c.effort as Effort }]);
       } catch (e) {
         throw new HttpError(400, e instanceof Error ? e.message : String(e));
       }
@@ -3618,7 +3625,7 @@ export function createHandler(deps: HttpDeps) {
       if (account !== undefined && account !== null && (typeof account !== 'string' || !(account === 'default' || ACCOUNT_ID_RE.test(account)))) {
         throw new HttpError(400, 'account 不合法');
       }
-      if (engine === 'claude') deps.store.rememberModelChoice(c, account || undefined);
+      if (hasAccountCatalog(engine)) deps.store.rememberModelChoice(c, account || undefined);
       else deps.store.rememberEngineChoice(engine, c, account || undefined);
       return sendJson(res, 200, { ok: true });
     }
@@ -3741,7 +3748,7 @@ export function createHandler(deps: HttpDeps) {
       const rawB = q.get('backend') ?? 'agy';
       if (!(DELEGATE_BACKEND_IDS as readonly string[]).includes(rawB)) throw new HttpError(400, `backend 只能是 ${DELEGATE_BACKEND_IDS.join('、')}`);
       const backend = rawB as DelegateBackendId;
-      if (backend === 'pi' && q.get('refresh') === '1') requirePiModelSession(req);
+      if (q.get('refresh') === '1' && needsModelSession(backend)) requirePiModelSession(req);
       const account = q.get('account');
       if (account !== null && !/^[A-Za-z0-9._-]{1,80}$/.test(account)) throw new HttpError(400, 'account 不合法');
       try {
