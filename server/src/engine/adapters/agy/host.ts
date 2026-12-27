@@ -1,7 +1,5 @@
 // Antigravity 的宿主投影：账号和定位读旧服务的本地状态，不另存一份，不触发后台探测。额度由驱动自己读。
 import type { AgyAccountList } from '@cosyee/shared';
-import { isFile } from '../../../cli/process.js';
-import { resolveAgy } from '../../../delegate/agy.js';
 import { isTesting } from '../../runtime/diagnostic.js';
 import type { HostOptions } from '../codex/common/host.js';
 import type { Cli } from '../codex/common/rpc.js';
@@ -11,19 +9,14 @@ export interface AgyHostOptions extends Pick<HostOptions, 'guest' | 'placement' 
   machine: string;
   accounts: {
     list(opts: { probe: false }): AgyAccountList;
-    accountFor(id: string): { dir: string } | null;
+    accountFor(id: string): { dir: string | null } | null;
   };
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
   watch?(cb: () => void): () => void;
   /** 旧委派会话的绑定，没有记录返回空 */
   legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
+  locate(env?: NodeJS.ProcessEnv): Pick<Cli, 'command'> | undefined;
   env?: NodeJS.ProcessEnv;
-}
-
-/** 只查文件，不起进程。COSYEE_AGY 指向的文件不存在时返回空 */
-export function locateAgy(env: NodeJS.ProcessEnv = process.env): Cli | undefined {
-  const bin = resolveAgy(env);
-  return bin && isFile(bin) ? { command: bin } : undefined;
 }
 
 /** cli 每次读取时重新定位，返回值要原样传给 createAgyAdapter，展开后就固定成当时的结果 */
@@ -44,7 +37,7 @@ export function createAgyHost(o: AgyHostOptions): HostOptions {
         return dir ? { dir } : null;
       },
     },
-    get cli() { return locateAgy(o.env); },
+    get cli() { return o.locate(o.env); },
     guest: o.guest,
     placement: o.placement,
     takeReminders: o.takeReminders,

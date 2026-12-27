@@ -1,7 +1,6 @@
 // CodeBuddy 的宿主投影：账号、定位和额度都读旧服务的本地状态，不另存一份，不触发联网刷新。
 import type { AccountRef, CodeBuddyAccountList, EngineAccountInfo, QuotaWindow } from '@cosyee/shared';
 import type { CodeBuddyQuota } from './requestUsage.js';
-import { codebuddySpawnSpec, isNodeScript, resolveCodeBuddyInfo } from '../../../delegate/codebuddy.js';
 import { fault, type GuestInstall } from '../../contract.js';
 import type { Account, AdapterOptions } from '../acp/adapter.js';
 import type { Cli } from '../acp/rpc.js';
@@ -10,7 +9,7 @@ export interface CodeBuddyHostOptions {
   machine: string;
   accounts: {
     list(opts: { probe: false }): CodeBuddyAccountList;
-    accountFor(id: string): { dir: string; generation?: number } | null;
+    accountFor(id: string): { dir: string | null; generation?: number } | null;
     noteQuota(id: string, quota: CodeBuddyQuota, generation: number): void;
   };
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
@@ -21,16 +20,8 @@ export interface CodeBuddyHostOptions {
   legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
   /** 额度快照写入历史账本（不受当前账号代次限制，缺失代次也照记） */
   recordQuotaHistory?(accountId: string, q: CodeBuddyQuota): void;
+  locate(env?: NodeJS.ProcessEnv): Pick<Cli, 'command' | 'args'> | undefined;
   env?: NodeJS.ProcessEnv;
-}
-
-/** 只查文件，不起进程。.cmd 交给宿主启动时包装，脚本用 Node 直接跑 */
-export function locateCodeBuddy(env: NodeJS.ProcessEnv = process.env): Cli | undefined {
-  const bin = resolveCodeBuddyInfo(env)?.execPath;
-  if (!bin) return;
-  if (!isNodeScript(bin)) return { command: bin };
-  const { command, args } = codebuddySpawnSpec(bin, []);
-  return { command, args };
 }
 
 export function createCodeBuddyHost(o: CodeBuddyHostOptions): AdapterOptions {
@@ -49,7 +40,7 @@ export function createCodeBuddyHost(o: CodeBuddyHostOptions): AdapterOptions {
       });
     },
     ...(o.watch && { watchAccounts: o.watch }),
-    async locate() { return locateCodeBuddy(o.env); },
+    async locate() { return o.locate(o.env); },
     async install() {
       if (!o.install) throw fault('ENGINE_UNAVAILABLE', '没有 CodeBuddy 的沙箱安装信息');
       return o.install();

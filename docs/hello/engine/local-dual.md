@@ -24,6 +24,8 @@ paths:
 
 ## 概要
 
+- `engine/host/assemble.ts` 从 `engine/host/cliFiles.ts` 为 Agy、CodeBuddy、DeepSeek 注入 `locate`，各适配器仍按需取 CLI，不在装配时缓存结果。
+
 服务只保留新引擎（`server/src/engine/`），旧主会话引擎与旧委派后端类已移除。下文路径相对 `server/src`。
 
 - `GET/PUT /api/features` 只管理观测开关 `observability`，旧 `COSYEE_USAGE_V2` 只提醒。运行位置按账号登记（`host` / `vm` / `null` 未选），`POST /api/account-place` 只允许首次选择且须与账号目录相符。`GET/PUT /api/vm-policy` 管理虚拟机空闲关闭与常驻策略。`engine-vm.json` 不存在才用整套默认值，单个字段非法只回落该字段。文件读不出时返回 503，暂停空闲关闭并拒绝写入；每次 GET 都重读，修复后恢复计时。

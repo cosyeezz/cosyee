@@ -10,9 +10,10 @@ import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
 import { baseClaudeHome, cosyeeHome, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../paths.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
+import { locateAgy, locateCodeBuddy, locateDsh } from './cliFiles.js';
 import { createAgyHost } from '../adapters/agy/host.js';
 import { createAgyAdapter } from '../adapters/agy/index.js';
-import { createCodeBuddyHost } from '../adapters/codebuddy/host.js';
+import { createCodeBuddyHost as projectCodeBuddy, type CodeBuddyHostOptions } from '../adapters/codebuddy/host.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
@@ -100,6 +101,10 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions): EngineAdapte
 }
 
 type Owner = { context: LocalDualContext; session: Session; unregister(): void; reported?: string };
+
+export function createCodeBuddyHost(o: Omit<CodeBuddyHostOptions, 'locate'>) {
+  return projectCodeBuddy({ ...o, locate: locateCodeBuddy });
+}
 
 export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   if (o.piAdapter && o.piAdapter.type !== 'pi') throw fault('INVALID_ARGUMENT', 'Pi 适配器类型不符');
@@ -215,7 +220,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   if (o.piAdapter) registry.register(o.piAdapter);
   // 四家各自定位 CLI，不能经过只区分 Claude 与 Codex 的 localAdapter。
   const agyProcReady = o.agy?.onProcReady;
-  const agy = o.agy && createAgyHost({ ...o.agy, machine, placement: () => registry.placement,
+  const agy = o.agy && createAgyHost({ locate: locateAgy, ...o.agy, machine, placement: () => registry.placement,
     onProcReady: agyProcReady && ((id, pid) => {
       if (!disposed && registry.placement.resolve(refOf('agy', id)).mode === 'host') agyProcReady(id, pid);
     }),
@@ -238,7 +243,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   if (agyAdapter) registry.register(agyAdapter);
   if (o.codebuddy) registry.register(createCodeBuddyAdapter(createCodeBuddyHost({ ...o.codebuddy, machine,
     legacy: id => legacyDelegate('codebuddy', id) })));
-  if (o.dsh) registry.register(createDshAdapter(createDshHost({ ...o.dsh, machine,
+  if (o.dsh) registry.register(createDshAdapter(createDshHost({ locate: locateDsh, ...o.dsh, machine,
     legacy: id => legacyDelegate('dsh', id) })));
   const kiroAdapter = o.kirocli && createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
     vm: !!routing?.sandbox, legacy: id => legacyDelegate('kirocli', id) }) });

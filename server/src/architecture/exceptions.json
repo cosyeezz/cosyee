@@ -1,18 +1,6 @@
 {
   "R1": [
     {
-      "from": "server/src/engine/adapters/agy/host.ts",
-      "to": "server/src/cli/process.ts",
-      "kind": "value",
-      "reason": "Agy 定位需 isFile；等 7b 收口进程工具"
-    },
-    {
-      "from": "server/src/engine/adapters/agy/host.ts",
-      "to": "server/src/delegate/agy.ts",
-      "kind": "value",
-      "reason": "Agy 定位依赖 cli/process 的查找缓存与文件检测，等 7b"
-    },
-    {
       "from": "server/src/engine/adapters/agy/index.ts",
       "to": "server/src/accounts/isolated.ts",
       "kind": "value",
@@ -61,12 +49,6 @@
       "reason": "历史分页与转录解析仍由会话层提供，等 2b"
     },
     {
-      "from": "server/src/engine/adapters/codebuddy/host.ts",
-      "to": "server/src/delegate/codebuddy.ts",
-      "kind": "value",
-      "reason": "CodeBuddy 定位依赖 cli/process 与代理环境，等 7b"
-    },
-    {
       "from": "server/src/engine/adapters/codex/common/host.ts",
       "to": "server/src/accounts/isolated.ts",
       "kind": "value",
@@ -83,12 +65,6 @@
       "to": "server/src/paths.ts",
       "kind": "value",
       "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
-    },
-    {
-      "from": "server/src/engine/adapters/dsh/host.ts",
-      "to": "server/src/delegate/dsh.ts",
-      "kind": "value",
-      "reason": "dsh 定位及 Node 探测依赖 cli/process 与 paths，等 7b"
     }
   ],
   "R2": [
