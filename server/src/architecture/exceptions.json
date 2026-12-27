@@ -844,8 +844,20 @@
       "reason": "独立命令行校验/基准脚本，非服务主入口加载，移出 src 或归档后清除"
     },
     {
+      "file": "server/src/session/bindingSegments.ts",
+      "reason": "等块 14 接线"
+    },
+    {
+      "file": "server/src/session/coordinator/engineSwitchJournal.ts",
+      "reason": "等块 14 接线"
+    },
+    {
       "file": "server/src/session/coordinator/handoffStore.ts",
       "reason": "等块 4 交接搬迁接入"
+    },
+    {
+      "file": "server/src/session/switchDelivery.ts",
+      "reason": "等块 14 接线"
     },
     {
       "file": "server/src/session/types.ts",

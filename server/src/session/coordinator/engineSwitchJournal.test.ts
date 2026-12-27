@@ -1,0 +1,153 @@
+import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
+import { afterEach, expect, it } from 'vitest';
+import { EngineSwitchJournal, nextPhase, reusableDescription } from './engineSwitchJournal.js';
+import { BindingSegments } from '../bindingSegments.js';
+
+const rows = [
+  ['waiting','writing','failed','cancelled','interrupted'],
+  ['writing','probing','failed','cancelled','interrupted'],
+  ['probing','stopping','failed','cancelled','interrupted'],
+  ['stopping','ready','failed','cancelled','interrupted'],
+  ['ready','committed','failed','cancelled','interrupted'],
+  ['committed','configuring','committed','committed','committed'],
+  ['configuring','done','configuring','configuring','configuring'],
+  ['done','done','done','done','done'],
+  ['failed','failed','failed','failed','failed'],
+  ['cancelled','cancelled','cancelled','cancelled','cancelled'],
+  ['interrupted','interrupted','interrupted','interrupted','interrupted'],
+] as const;
+for (const [phase, ...answers] of rows) {
+  (['success','failure','cancel','restart'] as const).forEach((event, i) => {
+    it(`${phase} × ${event}`, () => expect(nextPhase(phase, event)).toBe(answers[i]));
+  });
+}
+
+const from = { engine: 'claude', accountId: 'a', place: 'host', native: 'n0', model: 'm', effort: 'high' } as const;
+const target = { ...from, engine: 'pi', native: 'n1', accountId: 'b' } as const;
+const request = { sessionId: 's', requestId: 'r', from, target, epoch: 'e', seq: null, createdAt: 1 };
+const proof = { ...target, native: 'temporary' };
+const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+const dbs: InstanceType<typeof DatabaseSync>[] = [];
+afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
+function setup() {
+  const db = new DatabaseSync(':memory:');
+  dbs.push(db);
+  db.exec('CREATE TABLE operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id))');
+  const journal = new EngineSwitchJournal(db);
+  const segments = new BindingSegments(db);
+  const waiting = journal.begin(request, 2);
+  const writing = journal.advance(waiting, 'success', 3);
+  const probing = journal.advance(writing, 'success', 4, { descriptionId: 'd', lastTurnId: 't' });
+  const stopping = journal.advance(probing, 'success', 5, { proof });
+  const ready = journal.advance(stopping, 'success', 6);
+  return { db, journal, segments, waiting, writing, probing, ready };
+}
+
+it('并发请求互斥，重复编号读取原进度，过期版本不能推进，重启记中断并释放占用', () => {
+  const { db, journal, waiting, ready } = setup();
+  const other = new EngineSwitchJournal(db);
+  expect(other.begin(request, 9)).toEqual(ready);
+  expect(() => other.begin({ ...request, requestId: 'other' }, 9)).toThrow();
+  expect(() => journal.advance(waiting, 'cancel', 10)).toThrow();
+  expect(other.unfinished()).toEqual([ready]);
+  const interrupted = other.advance(ready, 'restart', 11);
+  expect(interrupted.phase).toBe('interrupted');
+  expect(reusableDescription(interrupted, 's', null, 't')).toBe('d');
+  expect(reusableDescription(interrupted, 's', null, 'later')).toBeUndefined();
+  expect(reusableDescription(interrupted, 's', 1, 't')).toBeUndefined();
+  expect(other.begin({ ...request, requestId: 'other' }, 12).phase).toBe('waiting');
+  expect(other.begin(request, 13)).toEqual(interrupted);
+});
+
+it('无说明、错误试开凭据、绕过提交事务均拒绝；不记驱动输出', () => {
+  const { journal, writing, probing, ready, db } = setup();
+  expect(() => journal.advance(writing, 'success', 4)).toThrow(/说明/);
+  for (const patch of [{ place: 'vm' as const }, { model: 'wrong' }, { native: target.native }]) {
+    expect(() => journal.advance(probing, 'success', 5, { proof: { ...proof, ...patch } })).toThrow(/试开/);
+  }
+  expect(() => journal.advance(ready, 'success', 7)).toThrow(/提交/);
+  const failure = journal.advance(ready, 'failure', 7, { raw: 'private' } as never);
+  expect(failure.error).toBeTruthy();
+  expect(db.prepare('SELECT data FROM operations').get()?.data).not.toContain('private');
+});
+
+it('提交事务包含意图和段，未决或过期拒绝；重启从绑定、配置收敛，空队列等待，确认后不再携带', () => {
+  const { journal, ready, db, segments } = setup();
+  const check = { epoch: 'e', lastTurnId: 't', deliveries: [] };
+  db.exec('BEGIN');
+  expect(() => journal.commit(ready, { ...check, deliveries: ['unknown'] }, 7)).toThrow();
+  expect(() => journal.commit(ready, { ...check, deliveries: ['delivering'] }, 7)).toThrow();
+  expect(() => journal.commit(ready, { ...check, epoch: 'stale' }, 7)).toThrow();
+  expect(() => journal.commit(ready, { ...check, lastTurnId: 'later' }, 7)).toThrow();
+  segments.apply(journal.commit(ready, check, 7)!.plan);
+  db.exec('ROLLBACK');
+  expect(journal.unfinished()).toEqual([ready]);
+  expect(segments.active('s')).toBeNull();
+  db.exec('BEGIN');
+  const result = journal.commit(ready, check, 8)!;
+  expect(result.intent.phase).toBe('committed');
+  segments.apply(result.plan);
+  expect(journal.commit(ready, { ...check, epoch: 'new' }, 9)).toBeNull();
+  db.exec('COMMIT');
+  const recovered = new EngineSwitchJournal(db);
+  const committed = recovered.advance(recovered.unfinished()[0], 'restart', 9);
+  expect(committed.phase).toBe('committed');
+  const configuring = recovered.advance(committed, 'success', 10);
+  expect(recovered.advance(configuring, 'cancel', 11).phase).toBe('configuring');
+  const done = recovered.advance(recovered.unfinished()[0], 'success', 12);
+  expect(recovered.unfinished()).toEqual([]);
+  expect(done.injection).toMatchObject({ state: 'pending', seq: 1 });
+  const reserve = { kind: 'reserve', messageId: 'm', seq: 1, epoch: 'new' } as const;
+  db.exec('BEGIN');
+  const current = { sessionId: 's', seq: 1, epoch: 'new' };
+  expect(recovered.inject({ ...current, seq: 2 }, reserve, 13)).toBeUndefined();
+  expect(recovered.inject({ ...current, epoch: 'later' }, reserve, 13)).toBeUndefined();
+  expect(recovered.inject(current, reserve, 13)).toBe('d');
+  expect(recovered.inject(current, reserve, 14)).toBeUndefined();
+  db.exec('COMMIT');
+  db.exec('BEGIN');
+  journal.inject(current, { ...reserve, kind: 'confirm' }, 15);
+  db.exec('COMMIT');
+  db.exec('BEGIN');
+  expect(new EngineSwitchJournal(db).inject(current, reserve, 16)).toBeUndefined();
+  db.exec('COMMIT');
+});
+
+it('两个 SQLite 连接同时争用同一会话，仅一条切换意图能落库', async () => {
+  const path = join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
+  const db = new DatabaseSync(path);
+  dbs.push(db);
+  db.exec(`PRAGMA busy_timeout=2000;
+    CREATE TABLE operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id))`);
+  const journal = new EngineSwitchJournal(db);
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  const worker = new Worker(`
+    const { parentPort, workerData: { path, gate } } = require('node:worker_threads');
+    const db = new (require('node:sqlite').DatabaseSync)(path);
+    try {
+      db.exec('PRAGMA busy_timeout=2000');
+      parentPort.postMessage('ready');
+      Atomics.wait(gate, 0, 0, 3000);
+      const result = db.prepare(\`INSERT OR IGNORE INTO operations VALUES ('s','switch-engine','other','waiting','{"version":0}',2)\`).run();
+      parentPort.postMessage(result.changes);
+    } finally { db.close(); }
+  `, { eval: true, execArgv: [], workerData: { path, gate } });
+  const receive = () => new Promise<unknown>((resolve, reject) => {
+    worker.once('error', reject);
+    worker.once('message', resolve);
+  });
+  try {
+    expect(await receive()).toBe('ready');
+    const pending = receive();
+    Atomics.store(gate, 0, 1);
+    Atomics.notify(gate, 0);
+    let won = false;
+    try { won = journal.begin(request, 2).requestId === 'r'; }
+    catch (e) { expect(String(e)).toContain('正在切换'); }
+    expect(await pending).toBe(won ? 0 : 1);
+    expect(journal.unfinished()).toHaveLength(1);
+  } finally { await worker.terminate(); }
+});
