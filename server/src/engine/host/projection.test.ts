@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { EngineSession } from '../contract.js';
+import { CcShaper } from '../adapters/codex/common/frames.js';
+import { handoffNote } from '../../session/coordinator/handoffNote.js';
 import { CodexProjection } from './projection.js';
 
 type Entry = { uuid: string; type: string };
@@ -38,6 +40,18 @@ beforeEach(async () => {
   await projection.sync();
 });
 afterEach(() => { vi.unstubAllEnvs(); });
+
+it('Codex 同一显示块的两条消息：投影不拆行，交接只取末条', async () => {
+  const shaper = new CcShaper({ source: 'codex', sessionId: session.sessionId, cwd: root, model: 'test' });
+  shaper.push({ type: 'turnStart' });
+  shaper.push({ type: 'textDelta', text: '先查', itemId: 'a' });
+  shaper.push({ type: 'textDelta', text: '说明', itemId: 'b' });
+  entries.push(...shaper.push({ type: 'turnEnd', stopReason: 'stop' }).filter(e => e.type === 'assistant') as Entry[]);
+  await projection.sync();
+  const projected = rows().slice(600);
+  expect(projected).toMatchObject([{ message: { content: [{ text: '先查说明' }] } }]);
+  expect(handoffNote({ ok: true, interrupted: false, turnEvents: projected })).toEqual({ ok: true, text: '说明' });
+});
 
 /** 行号、父子关系和引擎库完全一致 */
 function check() {

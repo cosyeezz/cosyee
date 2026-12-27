@@ -78,6 +78,8 @@ export class PiSession extends Session {
   private file = '';
   private seen?: DriverInventory;
   private streamed = new Set<number>();
+  // Pi 的 responseId 可能到 message_end 才有，按原生消息边界给整条流同一个身份。
+  private assistantId = randomUUID();
   /** 已换成截短版的工具结果原文，界面仍显示它 */
   private originals = new Map<string, string>();
   private error?: EngineError;
@@ -627,11 +629,11 @@ export class PiSession extends Session {
     const d = e.assistantMessageEvent;
     this.activity();
     switch (e.type) {
-      case 'message_start': this.streamed.clear(); break;
+      case 'message_start': this.streamed.clear(); this.assistantId = randomUUID(); break;
       case 'message_update':
         if (d?.type === 'text_delta' || d?.type === 'thinking_delta') {
           this.streamed.add(d.contentIndex ?? 0);
-          this.delta(d.delta, d.type === 'thinking_delta');
+          this.delta(d.delta, d.type === 'thinking_delta', this.assistantId);
         }
         break;
       case 'message_end':
@@ -642,8 +644,10 @@ export class PiSession extends Session {
             this.tool(b.id, tool.name, tool.rawInput, b.name);
           }
           if (this.streamed.has(i)) return;
-          if (b.type === 'text' || b.type === 'thinking') this.delta(b[b.type], b.type === 'thinking');
+          if (b.type === 'text' || b.type === 'thinking') this.delta(b[b.type], b.type === 'thinking', this.assistantId);
         });
+        this.streamed.clear();
+        this.assistantId = randomUUID();
         this.stopReason = m.stopReason ?? 'stop';
         if (m.errorMessage || this.stopReason === 'error') {
           const rawErr = String(m.errorMessage ?? this.text);

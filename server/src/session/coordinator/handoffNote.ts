@@ -18,6 +18,7 @@ type Frame = {
   type?: string; parent_tool_use_id?: string; isApiErrorMessage?: boolean;
   message?: { id?: string; content?: Block[] };
   event?: { type?: string; message?: { id?: string }; delta?: Block; content_block?: Block };
+  assistant_id?: string; assistant_start?: number;
   api_message_id?: string; result?: string; is_error?: boolean; stop_reason?: string;
 };
 
@@ -27,16 +28,25 @@ export function handoffNote(turn: Turn): Note {
   if (!turn.ok) return { ok: false, reason: 'error' };
   let id: string | undefined;
   let body = '', delta = '', result = '';
-  let beforeTool = '', lastBlock = '';
+  let beforeTool = '', lastBlock = '', first = '', previous = '';
+  function remember(text: string) {
+    if (!text) return;
+    first ||= text;
+    previous = text;
+  }
   let streamId: string | undefined;
   function select(next?: string) {
     if (next && next !== id) {
+      remember(body + delta);
       id = next;
       body = delta = '';
     }
   }
   function reset() {
-    if (body || delta) beforeTool = body + delta;
+    if (body || delta) {
+      beforeTool = body + delta;
+      remember(beforeTool);
+    }
     body = delta = result = '';
   }
   for (const value of turn.turnEvents ?? []) {
@@ -51,7 +61,7 @@ export function handoffNote(turn: Turn): Note {
       if (event?.type === 'message_start') streamId = event.message?.id;
       if (event?.content_block?.type === 'tool_use') reset();
       if (event?.delta?.type === 'text_delta' && typeof event.delta.text === 'string') {
-        select(frame.api_message_id ?? streamId);
+        select(frame.assistant_id ?? frame.api_message_id ?? streamId);
         delta += event.delta.text;
       }
     } else if (frame.type === 'assistant' || frame.type === 'user') {
@@ -60,16 +70,22 @@ export function handoffNote(turn: Turn): Note {
       for (const block of frame.message.content) {
         if (block?.type === 'tool_use' || block?.type === 'tool_result') reset();
         if (frame.type !== 'assistant' || block?.type !== 'text' || typeof block.text !== 'string') continue;
-        select(frame.message.id);
-        // 同一消息按块结算；assistant 是当前块的完整副本，不再加一次流式增量。
-        lastBlock = block.text;
-        body += block.text;
+        select(frame.assistant_id ?? frame.message.id);
+        // 投影块可能横跨原生消息；只结算末条的部分，不能再加流式副本。
+        if (frame.assistant_start) remember(block.text.slice(0, frame.assistant_start));
+        lastBlock = block.text.slice(frame.assistant_start);
+        body += lastBlock;
         delta = '';
       }
     }
   }
   // 工具结束后有的驱动仍把过程话放进 result 和 turn.end，不能据此复活旧正文。
-  const end = result || turn.text;
-  const text = body + delta || (end !== beforeTool && end !== lastBlock && end);
+  let text = body + delta;
+  for (const end of [turn.text, result]) {
+    if (!end || end.length <= text.length || !end.startsWith(text)) continue;
+    // 有些引擎的轮末全文是多条消息的拼接，即使首字相同也不能替换末条。
+    if (end === lastBlock || [first, previous, beforeTool].some(prefix => prefix && end.startsWith(prefix))) continue;
+    text = end;
+  }
   return typeof text === 'string' && text.trim() ? { ok: true, text } : { ok: false, reason: 'empty' };
 }

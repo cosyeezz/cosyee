@@ -63,6 +63,7 @@ async function mountThroughMainEngine(engine: MainEngineId, model: string) {
   const sessionId = `sess-7e-${engine}-${randomUUID()}`;
   let seq = 0;
   const queue: EngineEvent[] = [];
+  let ended: unknown[] = [];
   let wake: (() => void) | undefined;
   let closed = false;
   let compactCalls = 0;
@@ -133,7 +134,7 @@ async function mountThroughMainEngine(engine: MainEngineId, model: string) {
         onStatus: () => {},
         onEvent: () => {},
         onSettings: () => {},
-        onTurnEnd: () => {},
+        onTurnEnd: (info: { turnEvents: unknown[] }) => { ended = info.turnEvents; },
         onExit: () => {},
       },
     } as never,
@@ -150,10 +151,29 @@ async function mountThroughMainEngine(engine: MainEngineId, model: string) {
     emit,
     rawContexts,
     hostContexts,
+    push, ended: () => ended, snapshot: () => main.snapshot(),
     getCompactCalls: () => compactCalls,
     async flush() { await new Promise(r => setTimeout(r, 30)); },
   };
 }
+
+it('快照接实时事件越过十万条，快照和结束回调都只保留有序尾部', async () => {
+  const h = await mountThroughMainEngine('claude', MODEL);
+  const turn = { turnId: 'long', messageIds: ['m'], startedBy: 'message', startedAt: Date.now() };
+  const turnMessages = Array.from({ length: 100001 }, (_, n) => ({ type: 'stream_event', n }));
+  h.push({ kind: 'snapshot', data: { state: { ...createEngineSessionState(), turn }, turnMessages } } as never);
+  const last = { type: 'assistant', message: { id: 'last', content: [{ type: 'text', text: '正文' }] } };
+  h.push({ kind: 'message', turnId: 'long', data: last } as never);
+  await h.flush();
+  const events = h.snapshot().events;
+  h.push({ kind: 'turn.end', turnId: 'long', data: { outcome: 'ok' } } as never);
+  await h.flush();
+  for (const rows of [events, h.ended()]) {
+    expect(rows).toHaveLength(100000);
+    expect(rows[0]).toEqual(turnMessages[2]);
+    expect(rows.at(-1)).toEqual(last);
+  }
+});
 
 describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真实适配器 → mainEngine → Compaction）', () => {
   it('Claude：首次实测 / 实测后不带窗口 / 只有目录 / 换模型后', async () => {

@@ -59,6 +59,53 @@ it.each(['pi', 'kirocli', 'codebuddy', 'dsh'] as const)('%s：工具之后的分
   } finally { f.cleanup(); }
 });
 
+function checkPaths(info: Awaited<ReturnType<typeof completed>>, expected: string) {
+  for (const turnEvents of [info.turnEvents, ...['assistant', 'stream_event'].map(type =>
+    info.turnEvents.filter(m => (m as { type: string }).type === type))]) {
+    expect(handoffNote({ ...normal, turnEvents, text: turnEvents === info.turnEvents ? info.text : undefined })).toEqual({ ok: true, text: expected });
+  }
+}
+
+it.each(['pi', 'kirocli', 'codebuddy', 'dsh'] as const)('%s：真实消息跨思考块，不跨消息，显示仍按原块', async type => {
+  const f = new FakeCli(type);
+  try {
+    const driver = await f.adapter.createDriver(f.ctx);
+    try {
+      const session = await driver.start(await f.spec(), e => f.events.push(e));
+      f.scripts.push([{ kind: 'gate', id: 'wait' }]);
+      await session.prompt(turn());
+      await vi.waitFor(() => expect(f.requests).toHaveLength(1));
+      if (type === 'pi') {
+        const send = (content: object[]) => f.child.send({ type: 'message_end', message: { role: 'assistant', content } });
+        send([{ type: 'text', text: '过程话' }]);
+        send([{ type: 'text', text: '目标' }, { type: 'thinking', thinking: '私有' }, { type: 'text', text: '步骤' }]);
+      } else {
+        const send = (messageId: string, text: string, thinking = false) => f.child.update({ messageId,
+          sessionUpdate: thinking ? 'agent_thought_chunk' : 'agent_message_chunk', content: { type: 'text', text } });
+        send('a', '过程话'); send('b', '目标'); send('b', '私有', true); send('b', '步骤');
+      }
+      f.gate('wait').release();
+      const info = await completed(f.events);
+      expect(info.text).toBe('步骤');
+      checkPaths(info, '目标步骤');
+    } finally { await driver.dispose(); }
+  } finally { f.cleanup(); }
+});
+
+it('只用最后一条的更完整版本补尾，不能带回其他消息或工具前文字', () => {
+  const delta = (id: string, text: string) => ({ type: 'stream_event', api_message_id: id, event: { delta: { type: 'text_delta', text } } });
+  const last = delta('b', '完整');
+  const read = (turnEvents: unknown[], text: string) => handoffNote({ ...normal, turnEvents, text });
+  expect(read([last], '完整正文')).toEqual({ ok: true, text: '完整正文' });
+  const prior = delta('a', '完整过程话');
+  expect(read([prior, last], '完整过程话完整')).toEqual({ ok: true, text: '完整' });
+  const tool = { type: 'assistant', message: { content: [{ type: 'tool_use' }] } };
+  expect(read([prior, tool, last], '完整过程话')).toEqual({ ok: true, text: '完整' });
+  expect(read([prior, tool], '完整过程话')).toEqual(empty);
+  expect(read([delta('a', '先'), delta('b', '查'), delta('c', '证'), tool], '先查证')).toEqual(empty);
+  expect(read([delta('a', '说明'), delta('b', '细节'), delta('c', '说明')], '说明细节说明')).toEqual({ ok: true, text: '说明' });
+});
+
 it.each(['codex', 'agy'] as const)('%s：正式驱动接收假 CLI 分片', async type => {
   const dir = await createConformanceDir();
   // 本轮不调桥工具，不开本机监听。
@@ -77,6 +124,16 @@ it.each(['codex', 'agy'] as const)('%s：正式驱动接收假 CLI 分片', asyn
       cli.scripts.push([{ kind: 'text', text: text.slice(0, 3) }, { kind: 'text', text: text.slice(3) }]);
       await session.prompt(turn());
       expect(handoffNote(await completed(events))).toEqual(note);
+      if (type === 'codex') for (const stream of [true, false]) {
+        events.length = 0;
+        cli.scripts.push([{ kind: 'text', text: '过程话', agent: { id: 'a', phase: 'commentary', stream: true } },
+          { kind: 'text', text: '交接说明', agent: { id: 'b', phase: 'final_answer', stream } }]);
+        await session.prompt(turn());
+        const info = await completed(events);
+        expect(info.text).toBe('过程话交接说明');
+        expect(info.turnEvents.filter(m => (m as { type: string }).type === 'assistant')).toHaveLength(1);
+        checkPaths(info, '交接说明');
+      }
     } finally { await driver.dispose(); }
     cli.assertStopped();
   } finally { listen.mockRestore(); await dir.cleanup(); }

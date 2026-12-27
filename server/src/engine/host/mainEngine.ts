@@ -174,7 +174,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let liveDisabled: string[] = [];
   /** 主代理连续自己查找、没有委派的轮次 */
   const streak = new SearchStreak();
-  let turn: unknown[] = [];
+  const turnLimit = 100_000;
+  let turn: unknown[] = [], oldest = 0;
+  // 溢出后环形覆盖，避免每个增量搬移十万条；只在读取时恢复时间顺序。
+  function orderedTurn() {
+    return oldest ? turn.slice(oldest).concat(turn.slice(0, oldest)) : turn;
+  }
   let initFrame: Json | null = null;
   let chain = Promise.resolve();
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -251,7 +256,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   function toolRunning() {
     const seen = new Set<string>();
     const open = new Set<string>();
-    for (const data of turn) {
+    for (const data of orderedTurn()) {
       const msg = data as { type?: string; parent_tool_use_id?: unknown; message?: { content?: unknown } } | null;
       if (msg?.parent_tool_use_id || !Array.isArray(msg?.message?.content)) continue;
       for (const part of msg.message.content) {
@@ -502,7 +507,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (msg.source === 'system') return;
       if (typeof meta?.displayText === 'string') data = { ...msg, text: meta.displayText };
     }
-    if (turn.length < 100000) turn.push(data);
+    if (turn.length < turnLimit) turn.push(data);
+    else {
+      turn[oldest] = data;
+      oldest = (oldest + 1) % turnLimit;
+    }
     hooks.onEvent(data);
   }
   function syncCards() {
@@ -525,7 +534,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     state = applyEngineEvent(state, event);
     switch (event.kind) {
       case 'snapshot':
-        turn = event.data.turnMessages.slice(-100000).filter(data => {
+        oldest = 0;
+        turn = event.data.turnMessages.slice(-turnLimit).filter(data => {
           const msg = data as Json | null;
           return msg?.type !== 'cosyee_user' || msg.source !== 'system';
         });
@@ -537,14 +547,16 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         return;
       case 'turn.start':
         turn = [];
+        oldest = 0;
         ran = true;
         swallowed = compaction.active ? swallowed : undefined;
         if (legacy.length) { legacy = []; syncCards(); }
         break;
       case 'turn.end': {
         evolveMonitor.onEvent(event);
-        const events = turn;
+        const events = orderedTurn();
         turn = [];
+        oldest = 0;
         const { outcome, compacted } = event.data;
         const ok = outcome === 'ok', interrupted = outcome === 'interrupted';
         const info: TurnEndInfo = { turnId: event.turnId, ok, interrupted, turnEvents: events, text: event.data.text,
@@ -1197,7 +1209,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       liveDisabled = deny.filter(name => !startInputs?.deny.includes(canonicalCosyeeToolName(name)));
       checkInputs();
     }),
-    snapshot: () => ({ status, events: turn.slice() }),
+    snapshot: () => ({ status, events: oldest ? orderedTurn() : turn.slice() }),
     waitingDetail: include => include || main.awaitingBackground ? waiting() : null,
     settleWaiting: () => hooks.onWaiting?.(main.waitingDetail()),
     request: (subtype, extra = {}) => run('会话控制', async s => {

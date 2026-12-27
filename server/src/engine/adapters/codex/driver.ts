@@ -657,7 +657,7 @@ export class CodexSession extends Session {
       case N.agentMessageDelta:
       case N.planDelta:
         this.delta.add(p.itemId);
-        this.frame({ type: 'textDelta', text: p.delta });
+        this.frame({ type: 'textDelta', text: p.delta, itemId: p.itemId });
         break;
       case N.reasoningSummaryDelta:
       case N.reasoningTextDelta: this.frame({ type: 'thinkingDelta', text: p.delta }); break;
@@ -790,7 +790,7 @@ export class CodexSession extends Session {
         break;
       case 'agentMessage':
       case 'plan':
-        if (done && !this.delta.has(id) && item.text) this.frame({ type: 'textDelta', text: item.text });
+        if (done && !this.delta.has(id) && item.text) this.frame({ type: 'textDelta', text: item.text, itemId: id });
         break;
       case 'commandExecution': {
         const { name, command } = unwrapShellCommand(item.command ?? '');
