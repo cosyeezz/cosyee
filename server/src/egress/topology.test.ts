@@ -418,7 +418,12 @@ describe('TopologyService', () => {
         new AccountSites({ machine: 'local', accounts: {} as never }), async () => adapter);
       const start = () => login.start(type, id, signal);
       await expect(start()).rejects.toThrow();
-      const execution = create({} as never).vmLogin(undefined);
+      const execution = create({} as never).vmLogin(undefined)!;
+      const read = new AbortController();
+      execution.profile = async (_, __, place) => {
+        await place.spawn(target, 'read-profile', [], { signal: read.signal });
+        return null;
+      };
       const input = { ...target, execution, dir, generation: 1, flowId: 'f', attempt: 1, route: node, signal };
       const release = s.loginTargets.register(input);
       const profile = `login-${type}-${id}`;
@@ -435,7 +440,12 @@ describe('TopologyService', () => {
       expect(() => createRouteResolver({ placeOf: () => db.placeOf({ family: 'claude', id }), bindings: s.bindings }).routeOf(target)).toThrow();
       await expect(s.preview({ version: 1, changes: [{ op: 'assign', member: { ...member, type }, direct: true }] })).rejects.toThrow();
       expect((await new TopologyStore(home).read()).bindings).toEqual([]);
+      await login.profile(type, id);
+      const reading = (spawn.mock.lastCall as unknown as [string, string[], { signal: AbortSignal }])[2].signal;
+      expect(reading.aborted).toBe(false);
       release();
+      expect(reading.aborted).toBe(true);
+      expect(read.signal.aborted).toBe(false);
       expect(close).toHaveBeenCalledOnce();
       await expect(start()).rejects.toThrow();
       expect(s.browserEgress.namespaceOf(profile)).toBeNull();

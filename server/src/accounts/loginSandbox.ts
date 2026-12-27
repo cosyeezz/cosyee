@@ -57,7 +57,7 @@ export function loginSandbox(machine: string, sandbox: SandboxOptions | undefine
       resolve: () => ({ mode: 'vm', namespaceId }),
       async spawn(_, command, args, options) {
         check();
-        const signal = options?.signal ?? lifetime;
+        const signal = options?.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime;
         signal.throwIfAborted();
         if (!client.spawn) throw fault('UNSUPPORTED', '虚拟机登录不可用');
         return client.spawn(command, args, { ...options, signal });
