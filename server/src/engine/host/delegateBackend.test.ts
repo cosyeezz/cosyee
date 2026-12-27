@@ -640,6 +640,17 @@ describe('D5 事件形状与纯函数', () => {
     }]);
   });
 
+  it.each([
+    [6135, 15000, 0, 151, 15000 / 21135 * 100],
+    [100, 300, 100, 50, 60],
+    [100, 800, 0, 15, 800 / 900 * 100],
+    [50, 950, 0, 40, 95],
+    [30, 970, 0, 20, 97],
+  ])('逐请求缓存率包含读写与未缓存输入，不含输出：%i / %i / %i', (input, cacheRead, cacheWrite, output, rate) => {
+    expect(cachePointFromUsage({ requestId: 'r', scope: 'main', at: 1, model: 'm', input, cacheRead, cacheWrite, output }))
+      .toEqual({ id: 'r', turn: 0, at: 1, model: 'm', input, read: cacheRead, create: cacheWrite, output, rate });
+  });
+
   it('cachePointFromUsage：数值、rate、credits、model、estimated 与全空跳过', () => {
     expect(cachePointFromUsage({
       requestId: 'r1', scope: 'main', at: 123, model: 'small',

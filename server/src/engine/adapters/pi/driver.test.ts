@@ -19,6 +19,35 @@ let spawned: { args: readonly string[]; env: Record<string, string | undefined> 
 const children: ReturnType<typeof spawn>[] = [];
 const emit = (event: DriverEvent) => f.events.push(event);
 const ended = (n = 1) => vi.waitFor(() => expect(f.events.filter(e => e.kind === 'turn.end')).toHaveLength(n), { interval: 5 });
+it('助手消息按响应编号记账，推理已含在输出内，重放不重记', async () => {
+  const d = await f.adapter.createDriver(f.ctx);
+  try {
+    const spec = await f.spec();
+    const s = await d.start(spec, emit);
+    f.intercept = m => m.type === 'prompt';
+    const input = turn();
+    await s.prompt(input);
+    f.child.reply(f.child.input.at(-1)!);
+    const send = (usage: Record<string, number>, responseId?: string, role = 'assistant') =>
+      f.child.send({ type: 'message_end', message: { role, responseId, usage } });
+    send({ input: 100, cacheRead: 300, cacheWrite: 100, output: 50, reasoning: 20 }, 'resp1');
+    send({ input: 100 }, 'resp1');
+    send({ input: 10, output: 1 });
+    send({ input: 20, output: 1 });
+    send({ input: 1 }, 'user', 'user');
+    send({ input: 0, output: 5 }, 'output-only');
+    f.child.send({ type: 'agent_settled' });
+    await ended();
+    const prefix = `pi:${spec.sessionId}:`;
+    expect(f.events.filter(e => e.kind === 'usage').map(e => e.data)).toMatchObject([
+      { requestId: prefix + 'resp1', input: 100, cacheRead: 300, cacheWrite: 100, output: 50, reasoning: 20 },
+      { requestId: prefix + input.turnId + ':1', input: 10, output: 1, cacheRead: null, cacheWrite: null },
+      { requestId: prefix + input.turnId + ':2', input: 20, output: 1, cacheRead: null, cacheWrite: null },
+      { requestId: prefix + 'output-only', input: 0, output: 5, reasoning: null },
+    ]);
+  } finally { await d.dispose(); }
+});
+
 const trace = async () => (await readFile(path.join(f.root, 'rpc.jsonl'), 'utf8')).trim().split('\n').map(s => JSON.parse(s));
 
 beforeEach(() => {

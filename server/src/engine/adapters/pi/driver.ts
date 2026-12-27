@@ -88,6 +88,7 @@ export class PiSession extends Session {
   private compactBlocked = false;
   private provider?: string;
   private seq = 0;
+  private readonly recorded = new Set<string>();
 
   constructor(ctx: DriverContext, cli: Cli, spec: DriverStart, emit: Emit, dir: string) {
     super(ctx, cli, spec, emit, dir, 'pi');
@@ -620,11 +621,17 @@ export class PiSession extends Session {
   rewind(o: { dropTurns: number }) { return this.branch(o.dropTurns, false); }
   fork(o: { dropTurns: number }) { return this.branch(o.dropTurns, true); }
 
+  protected override begin(turn: Turn) {
+    this.recorded.clear();
+    super.begin(turn);
+  }
+
   private record(u: Json, mid?: string) {
-    if (!u) return;
+    if (!u || (mid && this.recorded.has(mid))) return;
+    if (mid) this.recorded.add(mid);
     const values = { input: number(u.input), output: number(u.output), cacheRead: number(u.cacheRead), cacheWrite: number(u.cacheWrite) };
     this.point('pi:' + this.spec.sessionId + ':' + (mid || (this.turn?.turnId ?? randomUUID()) + ':' + ++this.seq),
-      { ...values, final: true, ...(number(u.cost?.total) != null && { amounts: [{ unit: 'usd', value: u.cost.total }] }) });
+      { ...values, reasoning: number(u.reasoning), final: true, ...(number(u.cost?.total) != null && { amounts: [{ unit: 'usd', value: u.cost.total }] }) });
     if (!this.compacting && values.input != null) {
       const win = preferContextWindow(this.lastWindow, resolveContextWindow({ catalog: this.window(), model: this.model }));
       this.lastWindow = win;

@@ -7,6 +7,47 @@ import { scripted } from './common/conformance.js';
 if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('codex', () => scripted('codex'));
 import { fixture, message, mcp, prompt } from './common/fixture.js';
 import { Bridge } from './common/resources.js';
+import { N, parseTokenUsage } from './protocol.js';
+
+it('parseTokenUsage 保留窗口，缺失或非法时为 null', () => {
+  const total = { totalTokens: 21286, inputTokens: 21135, cachedInputTokens: 16000, outputTokens: 151, reasoningOutputTokens: 40 };
+  expect(parseTokenUsage({ total, last: total, modelContextWindow: 258400 })?.modelContextWindow).toBe(258400);
+  expect(parseTokenUsage({ total })?.modelContextWindow).toBeNull();
+  expect(parseTokenUsage({ total, modelContextWindow: 'bad' })?.modelContextWindow).toBeNull();
+});
+
+it('逐次扣除缓存，推理不重复计入输出，跨轮请求编号唯一', async () => {
+  const f = await fixture('codex');
+  const s = await f.start({ model: 'gpt-5.4' });
+  const session = s as unknown as { update(method: string, p: unknown): void; turnId: string };
+  const tokens = (totalTokens: number, inputTokens: number, cachedInputTokens: number, outputTokens: number, reasoningOutputTokens: number) =>
+    ({ totalTokens, inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens });
+  const send = (last: ReturnType<typeof tokens>, total = last) => session.update(N.threadTokenUsage, {
+    threadId: s.native!.id, turnId: session.turnId, tokenUsage: { last, total, modelContextWindow: 272000 },
+  });
+  await s.prompt(prompt('hold'));
+  await f.wait('turn.start');
+  const first = session.turnId;
+  send(tokens(21286, 21135, 15000, 151, 42));
+  send(tokens(21714, 20865, 20000, 849, 58), tokens(43000, 42000, 35000, 1000, 100));
+  expect(await s.context?.()).toMatchObject({ usedTokens: 21714, windowTokens: 272000 });
+  await s.interrupt();
+  await f.wait('turn.end');
+  await s.prompt({ ...prompt('hold'), turnId: 'next' });
+  await f.wait('turn.start', 2);
+  send(tokens(7000, 6000, 5000, 1000, 100), tokens(50000, 48000, 40000, 2000, 200));
+  const points = f.events.filter(e => e.kind === 'usage').map(e => e.data);
+  expect(points).toMatchObject([
+    { requestId: `codex:${s.native!.id}:${first}:21286`, input: 6135, cacheRead: 15000, output: 151, reasoning: 42, model: 'gpt-5.4' },
+    { requestId: `codex:${s.native!.id}:${first}:43000`, input: 865, cacheRead: 20000, output: 849, reasoning: 58 },
+    { requestId: `codex:${s.native!.id}:${session.turnId}:50000`, input: 1000, cacheRead: 5000, output: 1000, reasoning: 100 },
+  ]);
+  expect(session.turnId).not.toBe(first);
+  expect(new Set(points.map(p => p.requestId)).size).toBe(3);
+  await s.interrupt();
+  await f.wait('turn.end', 2);
+  await s.close();
+});
 
 it('分页列模型并复用探针，按真实帧收尾，读上下文和缓存分项', async () => {
   const f = await fixture('codex');

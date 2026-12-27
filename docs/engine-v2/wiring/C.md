@@ -89,8 +89,8 @@
 
 | 旧实现 | 新入口 | 保留行为与分工 |
 | --- | --- | --- |
-| `engine/codex/index.ts`、`engine/codex/events.ts`、`engine/codex/history.ts`、`delegate/codexAppServer.ts`、`delegate/usage/codexUsage.ts` | `adapters/codex/driver.ts`、`pool.ts`、`items.ts`、`common/{session,rpc,resources,frames}.ts`、`host.ts`、`index.ts` | 线程启动/续接、分页模型与缓存、进程/线程租约、steer、回退/分叉、压缩重点与边界、审批/提问/计划、MCP 桥与外部 MCP 配置、usage 差分、额度更新；宿主卡片、会话持久化、委派路由仍在上层。 |
-| `engine/agy/index.ts`、`engine/agy/acp.ts`、`engine/agy/turn.ts`、`engine/agy/hookCli.ts`、`delegate/agyAcp.ts`、`delegate/acpPool.ts`（Agy 部分）、`delegate/usage/agyUsage.ts` | `adapters/agy/{driver,protocol,agents,compact,hooks,usage,index}.ts`、`fake.mjs`，共用 `adapters/codex/common/` | 自定义 Agent 白名单、恢复迁移、宿主压缩与自动压缩观测、回退检测、ACP 启动与能力声明、`session/new|load` 提示追加、独立 hook 与提醒、并发 prompt/steer、模型档位变体、M437 重试与一次重载、委派白名单/12 槽、用量分摊、额度查询走在线/短探针日志端口（不再复制令牌临时目录）。 |
+| `engine/codex/index.ts`、`engine/codex/events.ts`、`engine/codex/history.ts`、`delegate/codexAppServer.ts`、旧委派用量解析 | `adapters/codex/driver.ts`、`pool.ts`、`items.ts`、`common/{session,rpc,resources,frames}.ts`、`host.ts`、`index.ts` | 线程启动/续接、分页模型与缓存、进程/线程租约、steer、回退/分叉、压缩重点与边界、审批/提问/计划、MCP 桥与外部 MCP 配置、usage 差分、额度更新；宿主卡片、会话持久化、委派路由仍在上层。 |
+| `engine/agy/index.ts`、`engine/agy/acp.ts`、`engine/agy/turn.ts`、`engine/agy/hookCli.ts`、`delegate/agyAcp.ts`、`delegate/acpPool.ts`（Agy 部分）、旧委派用量解析 | `adapters/agy/{driver,protocol,agents,compact,hooks,usage,index}.ts`、`fake.mjs`，共用 `adapters/codex/common/` | 自定义 Agent 白名单、恢复迁移、宿主压缩与自动压缩观测、回退检测、ACP 启动与能力声明、`session/new|load` 提示追加、独立 hook 与提醒、并发 prompt/steer、模型档位变体、M437 重试与一次重载、委派白名单/12 槽、用量分摊、额度查询走在线/短探针日志端口（不再复制令牌临时目录）。 |
 | `accounts/codex-env.ts`、`accounts/agy-env.ts`、`delegate/migrate/{codex,agy}.ts`、`paths.ts` 的账号根 | `common/host.ts`、`codex/index.ts`、`agy/index.ts` | 宿主只传账号引用、目录和 CLI 位置；账号环境、目录映射、旧会话采纳和原生迁移仍在宿主侧复用旧实现，等迁移完成后可替换为独立模块。 |
 | `shared/src/lockedTools.ts`（仓库根）、`engine/resources/tools.ts` 的 `toolAllowed` | `common/resources.ts`、`agy/agents.ts` 的共享锁定/策略调用 | 驱动统一使用共享 `isLockedTool/canonicalCosyeeToolName` 与 E 组 `toolAllowed`：顺序 `only → unattended → locked → disable/disableCategories`；Agy 依据白名单生成 agent 文件，非法的工具名/MCP 裁剪返回 `UNSUPPORTED` 或 `INVALID_ARGUMENT`。 |
 

@@ -152,6 +152,86 @@ it('dsh 只读取本轮增量，迟到的多帧 zstd 覆盖匿名与具名估算
     [next, expect.objectContaining({ output: 4, estimated: false })]]);
 });
 
+it('dsh 实时用量区分匿名与具名估算点，保留实测窗口', async () => {
+  const spec = await setup('dsh');
+  const s = await driver.start(spec, emit);
+  const input = turn();
+  f.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  await s.prompt(input);
+  const update = (used: number) => f.child.update({ sessionUpdate: 'usage_update', used, size: 1_000_000 });
+  update(900);
+  f.child.update({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'hi' } });
+  update(1000);
+  update(1000);
+  await vi.waitFor(() => expect(events('usage')).toHaveLength(2));
+  expect(events('usage')).toMatchObject([
+    { requestId: `dsh:${f.child.sid}:live:${input.turnId}:1`, input: 900, output: null, estimated: true, final: false },
+    { requestId: 'dsh:m1', input: 1000, output: null, estimated: true, final: false },
+  ]);
+  expect(events('context').at(-1)).toMatchObject({ usedTokens: 1000, windowTokens: 1_000_000 });
+  f.gate('hold').release();
+  await ended();
+});
+
+it('dsh 多帧日志尾部损坏仍结算完整轮，同一消息只保留最终用量', async () => {
+  await setup('dsh');
+  const dir = path.join(f.home, 'sessions/project/sid');
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'session.v4.jsonl.zstd');
+  const row = (type: string, data = {}) => JSON.stringify({ type, data: { turn: 2, ...data } }) + '\n';
+  const message = (inputTokens: number, outputTokens: number) => row('assistant/message', {
+    message: { id: 'm1', source: { model: 'deepseek-v4-flash' } },
+    usage: { inputTokens, outputTokens, cacheReadTokens: 900, cacheWriteTokens: 0, reasoningTokens: 0 },
+  });
+  const text = row('turn/start') + message(100, 20) + message(120, 30) + row('turn/end');
+  const half = Math.floor(text.length / 2);
+  writeFileSync(file, Buffer.concat([zstdCompressSync(text.slice(0, half)), zstdCompressSync(text.slice(half)), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 1, 2])]));
+  const point = vi.fn();
+  await new DshUsage(f.home, 'sid', 't').settle(point);
+  expect(point.mock.calls).toEqual([['dsh:m1', { input: 120, cacheRead: 900, cacheWrite: 0, output: 30, reasoning: 0,
+    model: 'deepseek-v4-flash', estimated: false, final: true }]]);
+});
+
+it.each([true, false])('dsh 匿名点按顺序覆盖，具名去重并补齐未预报的请求（混合=%s）', async mixed => {
+  await setup('dsh');
+  const u = new DshUsage(f.home, 's2', 't2');
+  await u.begin();
+  const live = (used: number) => u.live({ sessionUpdate: 'usage_update', used });
+  expect(live(mixed ? 900 : 500)).toBe('dsh:s2:live:t2:1');
+  if (mixed) u.live({ sessionUpdate: 'agent_message_chunk', messageId: 'm1' });
+  expect(live(mixed ? 1000 : 600)).toBe(mixed ? 'dsh:m1' : 'dsh:s2:live:t2:2');
+  if (mixed) expect(live(1000)).toBeUndefined();
+  const dir = path.join(f.home, 'sessions/project/s2');
+  mkdirSync(dir, { recursive: true });
+  const values = mixed ? [[100, 800, 15, 0], [50, 950, 40, 12], [30, 970, 20, 0]] : [[200, 300, 10, 0], [100, 500, 20, 0]];
+  const messages = values.map(([inputTokens, cacheReadTokens, outputTokens, reasoningTokens], i) => ({
+    type: 'assistant/message', data: { turn: 1, message: { id: 'm' + i, source: { model: 'deepseek-v4-flash' } },
+      usage: { inputTokens, cacheReadTokens, outputTokens, reasoningTokens, cacheWriteTokens: 0 } },
+  }));
+  writeFileSync(path.join(dir, 'session.v4.jsonl'), [{ type: 'turn/start', data: { turn: 1 } }, ...messages,
+    { type: 'turn/end', data: { turn: 1 } }].map(r => JSON.stringify(r)).join('\n'));
+  const point = vi.fn();
+  await u.settle(point);
+  const ids = mixed ? ['dsh:s2:live:t2:1', 'dsh:m1', 'dsh:m2'] : ['dsh:s2:live:t2:1', 'dsh:s2:live:t2:2'];
+  expect(point.mock.calls).toEqual(values.map(([input, cacheRead, output, reasoning], i) => [ids[i], {
+    input, cacheRead, output, reasoning, cacheWrite: 0, model: 'deepseek-v4-flash', estimated: false, final: true,
+  }]));
+});
+
+it('dsh 缺少日志时不覆盖估算点，也不接受跨目录会话号', async () => {
+  await setup('dsh');
+  const dir = path.join(f.home, 'sessions/project');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'session.v4.jsonl'), '{"type":"turn/start","data":{}}\n{"type":"assistant/message","data":{"message":{"id":"bad"},"usage":{}}}\n{"type":"turn/end","data":{}}');
+  const point = vi.fn();
+  await Promise.all(['missing', '../project'].map(async sid => {
+    const u = new DshUsage(f.home, sid, 't');
+    expect(u.live({ sessionUpdate: 'usage_update', used: 100 })).toBe(`dsh:${sid}:live:t:1`);
+    await u.settle(point);
+  }));
+  expect(point).not.toHaveBeenCalled();
+});
+
 it('dsh 先释放原写者，再用临时 patch 压缩并恢复普通进程', async () => {
   const spec = await setup('dsh');
   const s = await driver.start(spec, emit);
