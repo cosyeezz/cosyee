@@ -1717,7 +1717,7 @@ export class Session implements EngineSession {
   prepareDelivery(item: EngineQueueItem, urgent = false, route: 'engine' | 'main' = 'engine') {
     // 无端口唤醒不授权裸引擎冷批次。串行前退让，不占用随后显式订阅的准备窗口。
     const head = this.activeQueue[0];
-    if (route === 'engine' && !urgent && head && this.loadedQueue.has(head)) {
+    if (!urgent && (this.unsent?.has(item.messageId) || (route === 'engine' && head && this.loadedQueue.has(head)))) {
       return Promise.resolve({ status: 'busy' } as const);
     }
     return this.serial<{ status: 'busy' } | { status: 'ready'; reservation: { kind: 'prompt' }
