@@ -1,12 +1,19 @@
 import { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import { Server } from 'node:net';
+import { MAIN_ENGINES, VM_CLI_REQUIRED_MESSAGE } from '@cosyee/shared';
+import { fault } from '../engine/contract.js';
+import { NamespaceNetworks } from '../egress/network.js';
+import { memoryLink, syntheticVm } from '../vm/testkit.js';
+import { loginSandbox } from './loginSandbox.js';
+import { vmAccountRoot } from './isolated.js';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
-import { loginDeps } from './managerLoginTestHelper.js';
+import { loginDeps, loginFacade } from './managerLoginTestHelper.js';
 import { createCodexAdapter } from './adapters/codex.js';
 import { CodexAccounts } from './codex.js';
 import { AccountDatabase, accountFields } from './database.js';
@@ -55,8 +62,11 @@ const family = 'codex' as const;
 const unused = (): never => { throw new Error('本机登录不应调用此依赖'); };
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  vi.restoreAllMocks();
-  while (cleanup.length) await cleanup.pop()!();
+  try {
+    const errors: unknown[] = [];
+    while (cleanup.length) await cleanup.pop()!().catch(err => errors.push(err));
+    if (errors.length) throw errors[0];
+  } finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
 
 function setup(timeout = 5000) {
@@ -70,7 +80,10 @@ function setup(timeout = 5000) {
   const manager = new CodexAccounts({
     store, onChanged, accountsRoot: () => root, baseHome: () => path.join(root, 'default'),
     resolveCodex: () => ({ execPath: 'fake', rawPath: 'fake', installKind: 'npm' }),
-    spawnLogin: (_bin, args, env) => {
+    baseEnv: { LANG: 'C', CLAUDECODE: '1', OPENAI_API_KEY: 'discard' },
+    spawnLogin: (bin, args, env) => {
+      expect(bin).toBe('fake');
+      expect(JSON.stringify(env) === JSON.stringify({ LANG: 'C', CODEX_HOME: env.CODEX_HOME })).toBe(true);
       const job = fakeProcess(env.CODEX_HOME!, args);
       jobs.push(job);
       return job.proc;
@@ -131,6 +144,198 @@ function setup(timeout = 5000) {
   return { facade, manager, db, root, onChanged, jobs, start, resume, prepared: () => prepared };
 }
 
+async function vmSetup(timeout: number, missingCli = false) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-codex-vm-'));
+  vi.stubEnv('COSYEE_HOME', tmp);
+  vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', path.join(tmp, 'host'));
+  const previous = MAIN_ENGINES.codex.vm;
+  Object.assign(MAIN_ENGINES.codex, { vm: true });
+  cleanup.push(async () => {
+    Object.assign(MAIN_ENGINES.codex, { vm: previous });
+    if (path.dirname(tmp) === path.resolve(os.tmpdir()) && path.basename(tmp).startsWith('cosyee-codex-vm-'))
+      fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const vm = await syntheticVm(family);
+  cleanup.push(vm.dispose);
+  const db = new AccountDatabase({ file: ':memory:' });
+  const store = Object.create(StateStore.prototype, {
+    accountDb: { value: db }, state: { get: () => accountFields(db.snapshot()) },
+  }) as StateStore;
+  const network = new NamespaceNetworks({} as never, unused);
+  const jobs: ReturnType<typeof fakeProcess>[] = [];
+  let leases = 0, pages = 0, ports = 0, sandboxes = 0, live = 0;
+  let dir = '', guest = '', activeId = '';
+  let shutdown = () => {};
+  const vmUse = { acquire: async () => { leases++; return { release() { leases--; } }; } };
+  vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...params: unknown[]) {
+    expect(params[0]).toEqual({ host: '127.0.0.1', port: 1455 });
+    ports++;
+    (params[1] as () => void)();
+    return this;
+  });
+  vi.spyOn(Server.prototype, 'close').mockImplementation(function (this: Server, callback) {
+    ports--; callback?.(); return this;
+  });
+  const sandbox = loginSandbox('local', {
+    network, vmUse, paths: { toGuest: unused, toHost: unused },
+    host: { open: async ({ site, namespaceId }) => {
+      if (missingCli) throw fault('VM_CLI_REQUIRED', VM_CLI_REQUIRED_MESSAGE);
+      const target = network.loginTarget(namespaceId)!;
+      dir = target.dir; activeId = target.accountId; guest = site.home;
+      expect(site.mounts).toEqual([{ host: dir, guest, mode: 'rw' }]);
+      expect(guest).toBe(`/home/engine/.codex-accounts/${activeId}`);
+      const { a, b } = memoryLink();
+      shutdown = () => b.close();
+      sandboxes++;
+      return { link: a, mount: unused, close: async () => { sandboxes--; a.close(); } };
+    } },
+    connect: async link => ({ driver: {} as never, spawn: async (command, args, options) => {
+      expect(command).toBe('codex');
+      expect(Object.entries(options?.env ?? {}).filter(([, v]) => v !== undefined).every(([k, v]) => k === 'CODEX_HOME' && v === guest)).toBe(true);
+      expect(options?.env?.CODEX_HOME === guest).toBe(true);
+      expect(args.includes('synthetic-input')).toBe(false);
+      const job = fakeProcess(dir, [...args]);
+      jobs.push(job); live++;
+      link.onState(() => job.close(-1));
+      const exited = new Promise<{ code: number | null; signal: null }>(resolve => job.proc.once('close', code => {
+        setTimeout(() => { live--; resolve({ code, signal: null }); }, 15);
+      }));
+      return { child: job.proc, pid: 0, exited, stop: async () => { job.close(1); await exited; } };
+    } }),
+  }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
+  const host = vi.fn(unused);
+  const changed = vi.fn();
+  const manager = new CodexAccounts({ store, onChanged: changed, resolveCodex: () => null, spawnLogin: host,
+    loginBlocked: unused, baseEnv: { HTTPS_PROXY: 'discard', OPENAI_API_KEY: 'discard' },
+    vmLogin: { start: (id, signal) => sandbox.start(family, id, signal), page: () => {
+      pages++; return { url: 'local-page', end: async () => { pages--; } };
+    } },
+  });
+  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never });
+  cleanup.push(async () => {
+    for (const job of jobs) job.close(1);
+    await h.facade.dispose(); manager.dispose(); db.close();
+    expect(vm.hostIO).toEqual([]);
+    expect(host.mock.calls.length).toBe(0);
+  });
+  const start = async (method: string, accountId?: string, relocate = false) => {
+    const index = jobs.length;
+    const route = { place: 'vm', via: 'direct' } as const;
+    let flow: string;
+    if (relocate && accountId) {
+      const result = await h.facade.setRoute(accountId, route, family, { login: { method } });
+      if (result.status !== 'login-started') throw new Error('需要登录');
+      flow = result.flow.flowId;
+    } else {
+      flow = h.start({ route, method, accountId, label: '测试', ...(method === 'apiKey' && { apiKey: 'synthetic-input' }) });
+    }
+    const view = () => h.facade.getLogin(flow)!;
+    await vi.waitFor(() => { expect(view().status).not.toBe('failed'); expect(!!jobs[index]).toBe(true); }, { interval: 5 });
+    const job = jobs[index];
+    expect(path.dirname(job.dir)).toBe(vmAccountRoot(family));
+    expect(hasStagingMarker(job.dir)).toBe(true);
+    expect(ports).toBe(method === 'chatgpt' ? 1 : 0);
+    expect(pages).toBe(method === 'deviceAuth' ? 1 : 0);
+    if (method === 'deviceAuth') job.display();
+    if (method !== 'apiKey') {
+      await vi.waitFor(() => expect(!!view().waiting?.url).toBe(true));
+      const waiting = view().waiting!;
+      expect(!!waiting.userCode).toBe(method === 'deviceAuth');
+      expect(!!waiting.openIn).toBe(method === 'deviceAuth');
+      expect(waiting.url === 'local-page').toBe(method === 'deviceAuth');
+    }
+    const wait = async (status: string) => {
+      await vi.waitFor(() => expect(view().status).toBe(status), { interval: 5 });
+      expect([leases, pages, ports, sandboxes, live]).toEqual([0, 0, 0, 0, 0]);
+      expect(h.facade.activeStagingDirs().size).toBe(0);
+      return view().accountId!;
+    };
+    return { ...job, flow, wait, shutdown };
+  };
+  return { begin: h.start, facade: h.facade, start, changed, db, manager, tmp };
+}
+
+it('缺命令行时只提示当前位置的安装要求，既不安装也不换位置', async () => {
+  const r = await vmSetup(5000, true);
+  const before = r.db.snapshot();
+  for (const route of [{ place: 'host' }, { place: 'vm', via: 'direct' }] as const) {
+    const flow = r.begin({ route, method: 'chatgpt' });
+    await vi.waitFor(() => expect(r.facade.getLogin(flow)?.status).toBe('failed'));
+    const message = route.place === 'vm' ? VM_CLI_REQUIRED_MESSAGE : '没有安装 Codex CLI';
+    expect(r.facade.getLogin(flow)?.error === message).toBe(true);
+    expect(r.facade.activeStagingDirs().size).toBe(0);
+    expect(r.db.snapshot()).toEqual(before);
+  }
+});
+
+it.each(['one', 'other'])('本机换到虚拟机只用目标处新登录，提交前复核身份：%s', async identity => {
+  const r = await vmSetup(5000);
+  const id = 'original';
+  const dir = path.join(r.tmp, 'host', id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ tokens: { account_id: 'one', access_token: 'synthetic' } }));
+  const identityHash = (await r.manager.inspectAccountDir(dir, 'host')).identityHash!;
+  r.db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '原名', createdAt: 1, identityHash } }]);
+  const before = r.db.snapshot();
+  const job = await r.start('deviceAuth', id, true);
+  expect(fs.existsSync(job.auth)).toBe(false);
+  job.complete(identity);
+  if (identity === 'one') {
+    const next = await job.wait('done');
+    expect(next).not.toBe(id);
+    expect(r.db.get({ family, id })?.removedAt).not.toBeNull();
+    expect(r.db.get({ family, id: next })?.dir).toBe(job.dir);
+  } else {
+    await job.wait('failed');
+    expect(r.db.snapshot()).toEqual(before);
+    expect(fs.existsSync(job.dir)).toBe(false);
+  }
+});
+
+describe.each(['chatgpt', 'deviceAuth', 'apiKey'])('Codex 虚拟机 %s', method => {
+  it.each(['失败', '取消', '超时', '虚拟机停止'])('新增%s不留空账号', async reason => {
+    const r = await vmSetup(reason === '超时' ? 250 : 5000);
+    const before = r.db.snapshot();
+    const job = await r.start(method);
+    if (reason === '失败') job.close(1);
+    if (reason === '取消') await r.facade.cancelLogin(job.flow);
+    if (reason === '虚拟机停止') job.shutdown();
+    await job.wait('failed');
+    expect(fs.existsSync(job.dir)).toBe(false);
+    expect(r.db.snapshot()).toEqual(before);
+    expect(r.changed).not.toHaveBeenCalled();
+  });
+
+  it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '应用退出'])('%s 后释放进程、登录页、回传和暂存', async reason => {
+    const r = await vmSetup(reason === '超时' ? 250 : 5000);
+    const first = await r.start(method);
+    first.complete();
+    const id = await first.wait('done');
+    expect(r.db.get({ family, id })?.place).toBe('vm');
+    expect(r.manager.reloginProblem(id)).toBeNull();
+    const old = fs.readFileSync(first.auth);
+    const before = r.db.snapshot();
+    const job = await r.start(method, id);
+    expect(job.dir).not.toBe(first.dir);
+    if (reason === '成功') job.complete('one', 2);
+    if (reason === '失败') job.close(1);
+    if (reason === '虚拟机停止') job.shutdown();
+    if (reason === '取消') await r.facade.cancelLogin(job.flow);
+    if (reason === '应用退出') await r.facade.dispose();
+    await job.wait(reason === '成功' ? 'done' : 'failed');
+    expect(fs.existsSync(job.dir)).toBe(false);
+    expect(accountUseCount(r.db, { family, id })).toBe(0);
+    expect(r.changed).toHaveBeenCalledTimes(reason === '成功' ? 2 : 1);
+    if (reason === '成功') {
+      expect(r.db.get({ family, id })?.generation).toBe(2);
+      if (method !== 'apiKey') expect(old.equals(fs.readFileSync(first.auth))).toBe(false);
+    } else {
+      expect(old.equals(fs.readFileSync(first.auth))).toBe(true);
+      expect(r.db.snapshot()).toEqual(before);
+    }
+  });
+});
+
 describe('Codex 管理器与门面', () => {
   it('登记身份缺失时仍按当前凭据拒绝重复添加', async () => {
     const r = setup();
@@ -149,6 +354,8 @@ describe('Codex 管理器与门面', () => {
     const r = setup();
     const before = r.db.snapshot();
     const job = await r.start(method);
+    expect(job.args).toEqual(['-c', 'cli_auth_credentials_store="file"', ...method === 'chatgpt'
+      ? ['app-server', '--listen', 'stdio://'] : ['login', method === 'apiKey' ? '--with-api-key' : '--device-auth']]);
     if (method === 'deviceAuth') job.display();
     if (method !== 'apiKey') {
       await vi.waitFor(() => expect(!!job.view().waiting?.url).toBe(true));

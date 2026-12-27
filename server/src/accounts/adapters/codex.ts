@@ -48,7 +48,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
     vmLogin(method = 'chatgpt') {
       const { args, port } = codexLogin(method);
       return {
-        command: kind, browser: port ? 'host' : method === 'apiKey' ? 'none' : 'vm', port,
+        stageRelogin: true, command: kind, browser: port ? 'host' : method === 'apiKey' ? 'none' : 'vm', port,
         site(t) {
           const engine = createEngineAdapter({ machine: t.machine, accounts: { list: () => ({ list: [] }),
             accountFor: id => id === t.accountId ? { dir: t.dir, generation: t.generation } : null } });
