@@ -18,12 +18,12 @@ import { agyAccountsRoot, pathKey } from '../paths.js';
 import { isSessionUuid } from '../engine/shared/pathIds.js';
 import { type Json, LineSplitter } from '../transcript.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
-import type { AccountChange } from './database.js';
+import type { AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './agy-env.js';
 import { agyQuotaToSnapshot } from './agy-reset-probe.js';
-import { ResetProbeScheduler } from './reset-probe.js';
+import { readResetSample, ResetProbeScheduler } from './reset-probe.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
 import { hashEmail, lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, retrySilently, cleanupEmptyAccountDirs, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
 import { allocateStagingDir, cleanupStagingDirs, commitStagedAccount, discardStagingDir, hasStagingMarker, type LoginCommit } from './loginStaging.js';
@@ -111,6 +111,13 @@ export interface AgyAccountsDeps {
   /** 测试替换：重置探测调度定时器 */
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+}
+
+interface TaskIdentity {
+  generation: number;
+  dir: string;
+  registered?: string;
+  local: string | null;
 }
 
 interface StatusCache {
@@ -266,24 +273,48 @@ function formatRpcError(prefix: string, err: unknown): string {
   return s ? `${prefix}：${s.slice(0, 160)}` : prefix;
 }
 
-const emailCache = new Map<string, { mtimeMs: number; size: number; email: string | null }>();
+const emailCache = new Map<string, { stamp: string; email: string }>();
+
+function tokenIdentity(file: string): string | null | undefined {
+  const data: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  if (('logged_out' in data && data.logged_out === true) || ('logged_in' in data && data.logged_in === false)) return;
+  if (!('id_token_email' in data) || data.id_token_email == null) return null;
+  if (typeof data.id_token_email !== 'string') return;
+  const email = data.id_token_email.trim();
+  if (!email) return null;
+  if (email.length <= 320 && EMAIL_RE.test(email)) return email;
+}
+
+/** 只在列表复用身份；原址改写看变更时间，原子替换看文件号。任务边界始终重读。 */
+function listToken(dir: string) {
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return;
+    const file = path.join(dir, TOKEN_FILE);
+    const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!st?.isFile() || !st.size) return;
+    if (st.size > TOKEN_FILE_MAX) return { email: undefined };
+    const key = pathKey(file);
+    const stamp = `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
+    const hit = emailCache.get(key);
+    if (hit?.stamp === stamp) return hit;
+    emailCache.delete(key);
+    let email: string | null | undefined;
+    try { email = tokenIdentity(file); } catch { /* 格式未知仍保留文件存在的登录提示。 */ }
+    if (email && st.ino && st.ctimeNs) {
+      if (emailCache.size >= 1024) emailCache.clear();
+      emailCache.set(key, { stamp, email });
+    }
+    return { email };
+  } catch { return; }
+}
 
 /** 从令牌文件里只取登录邮箱（id_token_email）；读不到返回 null。不跟进链接，绝不记录文件内容 */
 export function readTokenEmail(dir: string): string | null {
   const file = path.join(dir, TOKEN_FILE);
   const st = lstat(file);
   if (!st || !st.isFile() || st.size > TOKEN_FILE_MAX) return null;
-  const key = pathKey(file);
-  const hit = emailCache.get(key);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.email;
-  let email: string | null = null;
-  try {
-    const j = JSON.parse(fs.readFileSync(file, 'utf8')) as { id_token_email?: unknown };
-    const v = typeof j?.id_token_email === 'string' ? j.id_token_email.trim() : '';
-    if (v.length <= 320 && EMAIL_RE.test(v)) email = v;
-  } catch { /* 格式不认识就当没有 */ }
-  emailCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, email });
-  return email;
+  try { return tokenIdentity(file) ?? null; } catch { return null; }
 }
 
 function killProc(proc: ChildProcess): void {
@@ -378,8 +409,16 @@ export class AgyAccounts {
     if (this.disposed) return;
     this.quotaRunner = run;
     for (const [id, current] of this.pendingProbes) {
-      const dir = this.available(id)?.dir;
-      if (dir && current() && this.probeSwitch(dir)) this.setResetProbe(id, true);
+      try {
+        const dir = this.available(id)?.dir;
+        if (dir && current() && this.probeSwitch(dir)) this.setResetProbe(id, true);
+      } catch {
+        console.warn('[agy] 恢复重置探测失败');
+        try {
+          const row = this.available(id);
+          if (row && current()) this.persistProbeStatus(row, true);
+        } catch { /* 单账号不可读不阻断装配。 */ }
+      }
     }
     this.pendingProbes.clear();
   }
@@ -395,7 +434,7 @@ export class AgyAccounts {
   private readonly dirCleanups = new Map<string, Set<Promise<void>>>();
   private readonly probeCancels = new Set<() => void>();
   private readonly liveRetryCancels = new Set<() => void>();
-  private readonly probeOwners = new Map<string, { generation: number; current: () => boolean }>();
+  private readonly probeOwners = new Map<string, { generation: number; current: (identity?: TaskIdentity) => boolean }>();
   private readonly resetProbe: ResetProbeScheduler<AgyTestResult>;
   private disposed = false;
   private readonly now: () => number;
@@ -412,7 +451,7 @@ export class AgyAccounts {
     this.liveRetryDelaysMs = deps.liveRetryDelaysMs ?? DEFAULT_LIVE_RETRY_DELAYS_MS;
     this.resetProbe = new ResetProbeScheduler<AgyTestResult>({
       testAccount: (id) => this.runTestAccount(id, false),
-      readWindow: async id => agyQuotaToSnapshot(await this.refreshQuotaNow(id), this.now()),
+      readWindow: async (id, alive) => agyQuotaToSnapshot(await this.refreshQuotaNow(id, alive), this.now()),
       getCachedWindow: id => agyQuotaToSnapshot(this.observedQuota(id), this.now()),
       extractWindow: (res, at) => agyQuotaToSnapshot(res.quota, at),
       backend: 'agy',
@@ -533,11 +572,15 @@ export class AgyAccounts {
         if (this.quotaRunner) this.setResetProbe(id, true);
         else this.pendingProbes.set(id, current);
       } else if (enabled || row.observation?.resetProbe) {
-        const change = this.probeChange(id, row.generation, row.observation,
-          this.resetProbe.statusOf(id, enabled), this.now());
-        if (change) this.deps.store.accountDb.write([change]);
+        this.persistProbeStatus(row, enabled);
       }
     }
+  }
+
+  private persistProbeStatus(row: AccountRecord, enabled: boolean) {
+    const change = this.probeChange(row.id, row.generation, row.observation,
+      this.resetProbe.statusOf(row.id, enabled), this.now());
+    if (change) this.deps.store.accountDb.write([change]);
   }
 
   isDirProtected(id: string): boolean {
@@ -572,35 +615,51 @@ export class AgyAccounts {
   }
 
   /** 把账号按身份哈希分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 最早添加；未知身份不去重 */
-  private partition(opts: { probe?: boolean; refresh?: boolean } = {}): { kept: AgyAccountEntry[]; hiddenIds: string[] } {
-    const active = this.activeId();
-    const rows = this.s.list.filter(a => a.id !== 'default').map((a, idx) => {
-      const usable = this.usable(a.dir);
-      const loggedIn = usable && hasTokenFile(a.dir);
+  private partition(opts: { probe?: boolean; refresh?: boolean } = {}, accounts = this.deps.store.accountDb.listFamily('agy')): { kept: AgyAccountEntry[]; hiddenIds: string[] } {
+    const selected = this.s.active;
+    let active: string | undefined;
+    const rows = accounts.filter(a => a.id !== 'default').map((a, idx) => {
+      const dir = a.dir!;
+      const vm = a.place === 'vm';
+      const usable = !!a.place && this.isolated(dir) === vm;
+      if (usable && !a.disabled && (!active || a.id === selected)) active = a.id;
+      const token = usable ? listToken(dir) : undefined;
+      const loggedIn = !!token;
+      const email = token?.email;
       const c = this.cache.get(a.id);
-      if (opts.probe && loggedIn && !this.vm(a.id)) {
+      const local = hashEmail(email);
+      const eligible = !this.disposed && !a.disabled && !this.isLoggingIn(a.id) && ACCOUNT_ID_RE.test(a.id)
+        && email !== undefined && this.matchesIdentity(a, local);
+      const quota = eligible ? this.rowQuota(a) : null;
+      const generation = eligible ? this.probeGeneration(a.id, a, { generation: a.generation, dir, registered: a.identityHash, local }) : undefined;
+      if (opts.probe && loggedIn && !vm) {
         const hasLive = (this.deps.livePids?.(a.id)?.length ?? 0) > 0;
         if (opts.refresh || this.shouldProbe(c) || (hasLive && this.quotaStale(c))) {
-          void this.triggerRefresh(a.id, a.dir);
+          void this.triggerRefresh(a.id, dir);
         }
       }
       return {
         idx,
         createdAt: a.createdAt,
-        hash: usable ? this.identityHashOf(a) : null,
+        hash: usable ? a.identityHash ?? (vm ? null : local) ?? hashEmail(c?.email) : null,
         entry: {
           id: a.id,
           label: a.label,
           plan: c?.plan ?? null,
           loggedIn,
-          active: a.id === active,
+          active: a.id === selected,
+          ...(a.disabled && { disabled: true }),
+          showInQuota: a.shown,
+          ...(a.maxRuns !== undefined && { maxRuns: a.maxRuns }),
+          resetProbe: this.resetProbe.statusOf(a.id, false, { generation, snapshot: agyQuotaToSnapshot(quota, this.now()) }),
           isDefault: false,
           running: this.deps.running?.(a.id) ?? 0,
-          email: usable && !isIsolatedDir(a.dir, 'agy') ? readTokenEmail(a.dir) ?? c?.email ?? null : c?.email ?? null,
-          quota: loggedIn ? this.observedQuota(a.id) : null,
+          email: !vm ? email ?? c?.email ?? null : c?.email ?? null,
+          quota,
         } satisfies AgyAccountEntry,
       };
     });
+    for (const r of rows) r.entry.active = r.entry.id === active;
     const ordered = [...rows].sort((a, b) => Number(b.entry.active) - Number(a.entry.active) || a.createdAt - b.createdAt || a.idx - b.idx);
     const seen = new Set<string>();
     const kept: typeof rows = [];
@@ -620,20 +679,11 @@ export class AgyAccounts {
   }
 
   list(opts: { refresh?: boolean; probe?: boolean } = {}): AgyAccountList {
-    if (!this.installed()) {
+    const accounts = this.deps.store.accountDb.listFamily('agy');
+    if (!accounts.some(a => a.id !== 'default' && a.place === 'vm') && this.resolveFn() === null) {
       return { installed: false, list: [] };
     }
-    const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false, refresh: opts.refresh });
-    for (const e of kept) if (this.deps.store.isAccountDisabled('agy', e.id)) e.disabled = true;
-    for (const e of kept) e.showInQuota = this.deps.store.isShownInQuota('agy', e.id);
-    for (const e of kept) {
-      const mr = this.deps.store.getAccountMaxRunsOverride('agy', e.id);
-      if (mr !== undefined) e.maxRuns = mr;
-    }
-    for (const e of kept) {
-      const rp = this.resetProbe.statusOf(e.id);
-      if (rp) e.resetProbe = rp;
-    }
+    const { kept, hiddenIds } = this.partition({ probe: opts.probe !== false, refresh: opts.refresh }, accounts);
     const defId = effectiveDefaultAccount(this.deps.store.state.delegateDefaultAccounts.agy, kept);
     for (const e of kept) if (e.id === defId) e.delegateDefault = true;
     return {
@@ -673,15 +723,17 @@ export class AgyAccounts {
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
       if (!stat) return null;
       if (!stat.isFile() || !stat.size || stat.size > TOKEN_FILE_MAX) return;
-      const data: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-      if (('logged_out' in data && data.logged_out === true) || ('logged_in' in data && data.logged_in === false)) return;
-      if (!('id_token_email' in data) || data.id_token_email == null) return null;
-      if (typeof data.id_token_email !== 'string') return;
-      const email = data.id_token_email.trim();
-      if (!email) return null;
-      if (email.length <= 320 && EMAIL_RE.test(email)) return email;
+      return tokenIdentity(file);
     } catch { return; }
+  }
+
+  private matchesIdentity(row: AccountRecord, local: string | null) {
+    if (row.hiddenIdentity || row.observation?.login.status === 'loggedOut') return false;
+    if (row.identityHash && row.identityHash !== local) return false;
+    const hit = this.cache.get(row.id);
+    if (hit?.generation === row.generation && hit.identityHash && hit.identityHash !== local) return false;
+    const observed = hashEmail(row.observation?.email);
+    return !local || !observed || observed === local;
   }
 
   private taskIdentity(id: string, manual: boolean) {
@@ -692,11 +744,7 @@ export class AgyAccounts {
       if (email === undefined) return;
       const local = hashEmail(email);
       const registered = row.identityHash;
-      if (registered && registered !== local) return;
-      const hit = this.cache.get(id);
-      if (hit?.generation === row.generation && hit.identityHash && hit.identityHash !== local) return;
-      const observed = hashEmail(row.observation?.email);
-      if (local && observed && observed !== local) return;
+      if (!this.matchesIdentity(row, local)) return;
       return { generation: row.generation, dir: row.dir, registered, local };
     } catch { return; }
   }
@@ -705,14 +753,14 @@ export class AgyAccounts {
     return this.captureTask(id, false);
   }
 
-  private captureTask(id: string, manual: boolean): () => boolean {
+  private captureTask(id: string, manual: boolean): (identity?: TaskIdentity) => boolean {
     const start = this.taskIdentity(id, manual);
     if (!start) return () => false;
     // 一旦失去原身份的证据，只有新任务可以重新捕获，旧进程的回调不能复活。
     let valid = true;
-    return () => {
+    return identity => {
       if (!valid) return false;
-      const now = this.taskIdentity(id, manual);
+      const now = identity ?? this.taskIdentity(id, manual);
       valid = !!now && now.generation === start.generation && now.dir === start.dir
         && now.registered === start.registered && now.local === start.local;
       return valid;
@@ -924,7 +972,7 @@ export class AgyAccounts {
     else await this.refresh(id, dir, row.generation);
   }
 
-  private refresh(id: string, dir: string, g: number, signal?: AbortSignal, source: 'snapshot' | 'probe' = signal ? 'snapshot' : 'probe'): Promise<boolean> {
+  private refresh(id: string, dir: string, g: number, signal?: AbortSignal, source: 'snapshot' | 'probe' = signal ? 'snapshot' : 'probe', resetAlive?: () => boolean): Promise<boolean> {
     const existing = this.probing.get(id);
     if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
@@ -933,8 +981,9 @@ export class AgyAccounts {
       const pids = this.deps.livePids?.(id) ?? [];
       if (pids.length > 0) {
         const st = await this.readLiveStatus(id, g, dir, pids, current, signal);
-        return !signal?.aborted && this.applyStatus(id, dir, g, at, current,
+        if (!resetAlive || st?.quota) return !signal?.aborted && this.applyStatus(id, dir, g, at, current,
           { ok: !!st, email: st?.email, quota: st?.quota }, source);
+        if (signal?.aborted || !resetAlive() || !current() || this.blocked(id)) return false;
       }
       const res = await this.runProbe(dir, signal, { id, generation: g, current });
       return !signal?.aborted && this.applyStatus(id, dir, g, at, current, res.kind === 'ok'
@@ -1202,24 +1251,34 @@ export class AgyAccounts {
     return fetchAgyStatus(port, STATUS_TIMEOUT_MS, this.now()).catch(() => null);
   }
 
+  private rowQuota(row: AccountRecord): AgyQuota | null {
+    const value = row.observation?.quota.value;
+    return value && 'groups' in value && 'at' in value ? value : null;
+  }
+
   private observedQuota(id: string): AgyQuota | null {
     const row = this.available(id);
-    const value = row?.observation?.quota.value;
-    if (!value || !('groups' in value) || !('at' in value) || this.taskIdentity(id, false)?.generation !== row?.generation) return null;
-    return value;
+    const quota = row && this.rowQuota(row);
+    return quota && this.taskIdentity(id, false)?.generation === row.generation ? quota : null;
   }
 
   /** 重置复查与常规采集合并，只有新入库的完整样本才能证明窗口已固定。 */
-  private async refreshQuotaNow(id: string): Promise<AgyQuota | null> {
+  private async refreshQuotaNow(id: string, alive: () => boolean): Promise<AgyQuota | null> {
     const row = this.available(id);
-    if (!row || this.vm(id)) return null;
-    const current = this.captureAccount(id);
+    const runner = this.quotaRunner;
+    if (!row?.dir || this.vm(id) || !runner) return null;
+    const { dir, generation } = row;
+    const valid = this.captureAccount(id);
+    const current = () => alive() && valid() && !this.vm(id) && !this.blocked(id) && !!this.hostBin(dir) && hasTokenFile(dir);
     const before = row.observation?.quota.fullAt ?? -1;
-    const run = (signal: AbortSignal) => current() ? this.refreshSnapshot(id, row.generation, signal) : Promise.resolve(false);
-    const ok = await this.quotaRunner?.(id, row.generation, false, run);
-    if (!ok || !current()) return null;
-    const saved = this.available(id, row.generation)?.observation?.quota;
-    return saved?.status === 'ok' && (saved.fullAt ?? -1) > before ? this.observedQuota(id) : null;
+    return readResetSample(started => runner(id, generation, false, async signal => {
+      started();
+      return !signal.aborted && current() && this.refresh(id, dir, generation, signal, 'snapshot', alive);
+    }), current, () => {
+      const saved = this.available(id, generation)?.observation?.quota;
+      if ((saved?.fullAt ?? -1) <= before) return undefined;
+      return saved?.status === 'ok' ? this.observedQuota(id) : null;
+    });
   }
 
   /**
@@ -1319,13 +1378,13 @@ export class AgyAccounts {
     } catch { return; }
   }
 
-  private probeGeneration(id: string): number | undefined {
+  private probeGeneration(id: string, listed?: AccountRecord, identity?: TaskIdentity): number | undefined {
     try {
-      const row = this.available(id);
+      const row = listed ?? this.available(id);
       if (!row || row.hiddenIdentity) return;
       assertAccountAvailable(this.deps.store.accountDb, { family: 'agy', id });
       const owner = this.probeOwners.get(id);
-      if (owner?.generation === row.generation && !owner.current()) return;
+      if (owner?.generation === row.generation && !owner.current(identity)) return;
       return row.generation;
     } catch { return; } // 关库后的定时器不能再发起任务。
   }
@@ -1370,7 +1429,7 @@ export class AgyAccounts {
       this.probeOwners.delete(id);
     }
     if (start && !this.probeOwners.has(id)) {
-      const current = this.captureAccount(id);
+      const current = this.captureTask(id, false);
       if (!current()) throw new HttpError(409, '该账号暂不可用');
       this.probeOwners.set(id, { generation: row.generation, current });
     }

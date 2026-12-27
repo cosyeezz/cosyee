@@ -975,6 +975,108 @@ describe('AgyAccounts.testAccount', () => {
     }
   });
 
+  it('列表每行只读一次凭据和账号，同大小同时间替换及退出都隐藏额度', () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'list001' } as const;
+    const file = path.join(createAcc(store, key.id), 'antigravity-oauth-token');
+    const db = store.accountDb;
+    db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: {
+      at: 100, login: { status: 'loggedIn' }, email: 'list001@example.com', quota: makeQuota({ at: 100 }),
+    } }]);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
+    const list = () => agy.list({ probe: false }).list[0];
+    fs.utimesSync(file, 100, 100);
+    const read = vi.spyOn(fs, 'readFileSync');
+    const get = vi.spyOn(db, 'get');
+    try {
+      expect(list().quota).toBeTruthy();
+      expect(read.mock.calls.filter(([p]) => p === file)).toHaveLength(1);
+      expect(get).not.toHaveBeenCalled();
+      fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list002@example.com' }));
+      fs.utimesSync(file, 100, 100);
+      expect(list().quota).toBeNull();
+      fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list001@example.com' }));
+      expect(list().quota).toBeTruthy();
+      fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list001@example.com', logged_out: true }));
+      expect(list().quota).toBeNull();
+      fs.unlinkSync(file);
+      expect(list().quota).toBeNull();
+    } finally { get.mockRestore(); read.mockRestore(); agy.dispose(); }
+  });
+
+  it('延后恢复时拒绝联网只跳过该账号，清空队列且不泄露原因', () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    for (const id of ['deny001', 'allow01']) {
+      fs.writeFileSync(path.join(createAcc(store, id), 'cosyee-reset-probe.json'), '{"enabled":true}');
+    }
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', hostBlocked: id => id === 'deny001' ? 'private' : undefined });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const runner = vi.fn(async () => false);
+    try {
+      agy.init();
+      expect(() => agy.bindQuotaRunner(runner)).not.toThrow();
+      expect(agy['pendingProbes'].size).toBe(0);
+      expect(store.accountDb.get({ family: 'agy', id: 'deny001' })?.observation?.resetProbe)
+        .toMatchObject({ enabled: true, state: 'idle' });
+      expect(runner.mock.calls).toHaveLength(1);
+      expect(warn.mock.calls).toEqual([['[agy] 恢复重置探测失败']]);
+      expect(store.accountDb.get({ family: 'agy', id: 'deny001' })?.observation?.resetProbe?.enabled).toBe(true);
+    } finally { warn.mockRestore(); agy.dispose(); }
+  });
+
+  it('周期采集读不到存活进程的额度不另起进程', async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'period01' } as const;
+    createAcc(store, key.id);
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('unexpected'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42],
+      probeStatus: async () => null, spawnProbe });
+    try {
+      expect(await agy.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, new AbortController().signal)).toBe(false);
+      expect(spawnProbe).not.toHaveBeenCalled();
+    } finally { agy.dispose(); }
+  });
+
+  it.each(['新鲜命中', '已写未结束', '等待时推进', '自己执行', '自己未推进', '再次合并', '取消', '停机', '换代'] as const)('重置合并：%s', async mode => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'join001' } as const;
+    createAcc(store, key.id);
+    const db = store.accountDb;
+    const generation = db.get(key)!.generation;
+    const save = (at: number) => db.write([{ op: 'observe', key, generation, value: { at, quota: makeQuota({ at }) } }]);
+    const now = Date.now();
+    save(now - 1);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', now: () => now + 1,
+      livePids: () => [42], probeStatus: async () => ({ email: null, quota: makeQuota({ at: now + 1 }) }) });
+    let calls = 0;
+    let finish!: () => void;
+    const waiting = new Promise<void>(resolve => { finish = resolve; });
+    let alive = true;
+    agy.bindQuotaRunner(async (_id, _generation, _manual, run) => {
+      calls++;
+      if (mode === '自己未推进') {
+        await run(AbortSignal.abort());
+        return true;
+      }
+      if (mode === '再次合并') return true;
+      if (calls > 1 || mode === '自己执行') return run(new AbortController().signal);
+      if (mode !== '新鲜命中') await waiting;
+      return true;
+    });
+    try {
+      if (mode === '已写未结束') save(now);
+      const result = agy['refreshQuotaNow'](key.id, () => alive);
+      if (mode === '等待时推进') save(now);
+      if (mode === '取消') alive = false;
+      if (mode === '停机') agy.dispose();
+      if (mode === '换代') db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
+      finish();
+      const expected = ['新鲜命中', '已写未结束', '自己执行'].includes(mode) ? now + 1 : mode === '等待时推进' ? now : undefined;
+      expect((await result)?.at).toBe(expected);
+      expect(calls).toBe(['新鲜命中', '已写未结束', '再次合并'].includes(mode) ? 2 : 1);
+    } finally { agy.dispose(); }
+  });
+
   it('Agy 重置回执按需读取一次，连续状态只推进重置时间，隔离同名 Codex', async () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const key = { family: 'agy', id: 'reset01' } as const;
@@ -992,9 +1094,9 @@ describe('AgyAccounts.testAccount', () => {
     const runTest = vi.fn(successfulTest);
     const readTestQuota = vi.fn(async () => makeQuota({ at, h5ResetsAt: at + FIVE_HOURS_MS }));
     const agy = new AgyAccounts({
-      store, resolveAgy: () => '/fake/agy', spawnProbe, runTest, readTestQuota,
+      store, resolveAgy: () => '/fake/agy', spawnProbe, runTest, readTestQuota, livePids: () => [42],
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
-      probeStatus: async () => ({ email: null, quota: makeQuota({ at: clock.nowMs, h5ResetsAt: at + FIVE_HOURS_MS }) }),
+      probeStatus: async (_dir, pid) => pid === 42 ? null : ({ email: null, quota: makeQuota({ at: clock.nowMs, h5ResetsAt: at + FIVE_HOURS_MS }) }),
     });
     const collected = vi.fn();
     agy.bindQuotaRunner((id, generation, manual, run) => {

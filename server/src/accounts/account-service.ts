@@ -141,10 +141,11 @@ export class AccountService implements AccountSnapshots {
       source.bindQuotaRunner?.((id, generation, manual, run, caller) =>
         this.collector.immediate({ family, id }, generation, manual, run, caller));
     }
-    deps.sources.claude.bindQuotaRunner?.((id, generation, caller) => {
+    deps.sources.claude.bindQuotaRunner?.((id, generation, caller, started) => {
       const row = this.current(id, generation);
       if (!row || row.api || familyHasVmDirectory('claude', row.dir) || caller?.aborted) return Promise.resolve(false);
       return this.collector.subscriptionProbe(id, generation, signal => {
+        started?.();
         const current = this.current(id, generation);
         if (!current || current.api || familyHasVmDirectory('claude', current.dir)) return Promise.resolve(false);
         return this.collect({ family: 'claude', id }, generation, signal, false, true);
