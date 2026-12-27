@@ -1,3 +1,4 @@
+import { fileAccountSites } from '../engine/host/claudeAccounts.js';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createServer, type AddressInfo } from 'node:net';
@@ -281,7 +282,7 @@ describe('TopologyService', () => {
     const spawn = vi.fn(async () => ({ exited }));
     const login = loginSandbox('local', { network: s.network, host: { open: async () => ({ link: links.a, close }) },
       connect: async () => ({ spawn }) } as unknown as SandboxOptions,
-      new AccountSites({ machine: 'local', accounts: {} as never }), async () => ({ guestInstall: async () => ({}) }) as EngineAdapter);
+      new AccountSites({ ...fileAccountSites(), machine: 'local', accounts: {} as never }), async () => ({ guestInstall: async () => ({}) }) as EngineAdapter);
     let finish!: (result: AdapterLoginOutcome) => void;
     let fail!: (error: Error) => void;
     const done = new Promise<AdapterLoginOutcome>((resolve, reject) => { finish = resolve; fail = reject; });
@@ -415,7 +416,7 @@ describe('TopologyService', () => {
       const spawn = vi.fn(async () => ({}));
       const adapter = { guestInstall: async () => ({}) } as EngineAdapter;
       const login = loginSandbox('local', { network: s.network, host: { open }, connect: async () => ({ spawn }) } as unknown as SandboxOptions,
-        new AccountSites({ machine: 'local', accounts: {} as never }), async () => adapter);
+        new AccountSites({ ...fileAccountSites(), machine: 'local', accounts: {} as never }), async () => adapter);
       const start = () => login.start(type, id, signal);
       await expect(start()).rejects.toThrow();
       const execution = create({} as never).vmLogin(undefined)!;

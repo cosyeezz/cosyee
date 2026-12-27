@@ -17,6 +17,7 @@ import { createCodeBuddyHost as projectCodeBuddy, type CodeBuddyHostOptions } fr
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
+import { claudeDirectories, fileAccountSites, managedApi } from './claudeAccounts.js';
 import { AccountSites } from '../adapters/claude/accounts.js';
 import { isIsolatedDir } from '../../accounts/isolated.js';
 import { loginSandbox } from '../../accounts/loginSandbox.js';
@@ -163,7 +164,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
   const { accounts, codexAccounts } = o;
   const claude = createClaudeAdapter({ machine, accounts, guest: o.claudeGuest,
     watchAccounts: o.watchClaudeAccounts,
-    resolveApi: (id, dir) => accounts.resolveApi(id, dir),
+    ...claudeDirectories(), resolveApi: managedApi((id, dir) => accounts.resolveApi(id, dir)),
     async version() { throw fault('UNSUPPORTED', '本机引擎不提供沙箱安装'); },
     legacy: id => {
       const c = claims.get(id);
@@ -494,7 +495,7 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
     });
   }
   return { registry, store, nativeId, evidence,
-    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts }), async type => (await registry.get(type)).adapter),
+    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts, ...fileAccountSites() }), async type => (await registry.get(type)).adapter),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),

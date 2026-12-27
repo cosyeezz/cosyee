@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -244,7 +245,7 @@ function createClaudeHarness(): Harness {
     return proc;
   };
 
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local',
     baseHome: home,
     version: async () => '2.1.351',

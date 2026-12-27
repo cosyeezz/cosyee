@@ -2,18 +2,6 @@
   "R1": [
     {
       "from": "server/src/engine/adapters/claude/accounts.ts",
-      "to": "server/src/accounts/api-config.ts",
-      "kind": "value",
-      "reason": "Claude 启动需要读取 API 设置与模型映射，等 8a 账号门面"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/accounts.ts",
-      "to": "server/src/accounts/isolated.ts",
-      "kind": "value",
-      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
-    },
-    {
-      "from": "server/src/engine/adapters/claude/accounts.ts",
       "to": "server/src/paths.ts",
       "kind": "value",
       "reason": "账号根目录、路径编码或标识校验，等 8a/7b 收口"
@@ -29,12 +17,6 @@
       "to": "server/src/transcript.ts",
       "kind": "value",
       "reason": "历史分页与转录解析仍由会话层提供，等 2b"
-    },
-    {
-      "from": "server/src/engine/adapters/codex/common/host.ts",
-      "to": "server/src/accounts/isolated.ts",
-      "kind": "value",
-      "reason": "识别隔离账号目录，等 8a 账号门面与 7b 位置解析"
     }
   ],
   "R2": [

@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,7 +40,7 @@ function realAdapters(): Array<{ adapter: EngineAdapter; images: boolean }> {
     machine: 'local',
     accounts: { list: () => ({ list: [] }), accountFor: () => null },
   };
-  const claude = createClaudeAdapter({
+  const claude = createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local',
     baseHome: path.join(os.tmpdir(), 'cosyee-images-fixture'),
     accounts: {

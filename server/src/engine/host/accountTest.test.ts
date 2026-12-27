@@ -1,3 +1,4 @@
+import { fileAccountSites } from './claudeAccounts.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -202,7 +203,7 @@ describe('runAccountTest 统一账号测试', () => {
     const baseHome = mkTempDir('cosyee-claude-sites-');
     fs.mkdirSync(path.join(baseHome, 'd-logged'), { recursive: true });
     fs.mkdirSync(path.join(baseHome, 'd-unlogged'), { recursive: true });
-    const sites = new AccountSites({
+    const sites = new AccountSites({ ...fileAccountSites(),
       machine: 'local',
       baseHome,
       accounts: {

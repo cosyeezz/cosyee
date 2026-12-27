@@ -1,3 +1,4 @@
+import { fileAccountSites } from '../host/claudeAccounts.js';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -16,7 +17,7 @@ type Options<T extends (o: never) => unknown> = Parameters<T>[0];
 
 const engines: [string, object, string, string, (home: string) => EngineAdapter][] = [
   ['claude', { type: 'system', subtype: 'compact_boundary' }, id, join('projects', encodeCwd(cwd), id + '.jsonl'),
-    home => createClaudeAdapter({ machine: 'local', baseHome: home, version: async () => '2.1.351', accounts: none } as unknown as ClaudeOptions)],
+    home => createClaudeAdapter({ ...fileAccountSites(), machine: 'local', baseHome: home, version: async () => '2.1.351', accounts: none } as unknown as ClaudeOptions)],
   ['thread', { type: 'compacted', payload: {} }, id, join('sessions', '2026', '12', '01', `rollout-2026-12-01T00-00-00-${id}.jsonl`),
     home => createCodexAdapter({ machine: 'local', accounts: { ...none, accountFor: () => ({ dir: home }) } } as Options<typeof createCodexAdapter>)],
   ['file', { type: 'compaction', summary: '略' }, 'one.jsonl', join('sessions', 'one.jsonl'),

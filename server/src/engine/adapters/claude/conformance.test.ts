@@ -1,3 +1,4 @@
+import { fileAccountSites } from '../../host/claudeAccounts.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,7 +23,7 @@ runEngineConformance('Claude stream-json', async () => {
   }));
   await fs.writeFile(path.join(root, 'SKILL.md'), '用模拟工具查询');
   let sessions: EngineRegistry;
-  const adapter = createClaudeAdapter({
+  const adapter = createClaudeAdapter({ ...fileAccountSites(),
     machine, baseHome: root, version: async () => '2.1.351',
     // 测试宿主用公开的用户帧作元数据源，不从脚本或模型请求推测。
     async messageMeta(native, ids) {

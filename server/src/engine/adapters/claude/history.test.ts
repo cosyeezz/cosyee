@@ -1,3 +1,4 @@
+import { fileAccountSites } from '../../host/claudeAccounts.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,7 +37,7 @@ beforeEach(async () => {
     user('second', 'result'),
     { type: 'custom-title', customTitle: '原题' },
   ]));
-  options = {
+  options = { ...fileAccountSites(),
     machine: 'local', version: async () => '2.1.351', baseHome: root,
     accounts: {
       listAsync: async () => ({ list: ['one', 'two'].map(id => ({ id, name: null, label: id, loggedIn: true,

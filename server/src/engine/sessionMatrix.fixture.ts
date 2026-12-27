@@ -1,3 +1,4 @@
+import { fileAccountSites } from './host/claudeAccounts.js';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -531,7 +532,7 @@ export async function createMatrixHarness() {
   });
 
   // 1. Claude（acc-first 首位可用非默认，acc-main 第二位为默认，acc-delegate 为委派默认）
-  registry.register(createClaudeAdapter({
+  registry.register(createClaudeAdapter({ ...fileAccountSites(),
     machine: 'local',
     baseHome: claudeBase,
     version: async () => '2.1.0',

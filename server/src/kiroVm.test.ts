@@ -1,4 +1,5 @@
 // 虚拟机 Kiro 账号：独立目录、已有账号重登、失败恢复原登录。
+import { fileAccountSites } from './engine/host/claudeAccounts.js';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
 import type { AdapterLoginContext } from './accounts/types.js';
 import childProcess, { type ChildProcess } from 'node:child_process';
@@ -409,7 +410,7 @@ describe('本机和虚拟机账号的登录互不通用', () => {
   it('不能用于 Claude 会话，本机环境变量也不接受独立目录', async () => {
     const h = await harness();
     const { id, dir } = h.add('a', 'old');
-    const sites = new AccountSites({ accounts: h.accounts } as never);
+    const sites = new AccountSites({ ...fileAccountSites(), accounts: h.accounts } as never);
     expect((await sites.list()).map(a => a.ref.accountId)).not.toContain(id);
     expect(() => claudeEnv(dir)).toThrow();
     expect(h.accounts.validateTarget(id)).toMatchObject({ ok: false, error: '这个账号只能用于 Kiro' });

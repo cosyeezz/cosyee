@@ -6,8 +6,9 @@ import { compactedIn } from '../compacted.js';
 import { createAdapter, type HostOptions } from './common/host.js';
 import { createCodexDriver, type CodexOptions } from './driver.js';
 
-export function createCodexAdapter(options: HostOptions & CodexOptions, root: (dir: string) => string, isSafeId: (id: string) => boolean) {
-  const codex = createAdapter('codex', options, async ctx => createCodexDriver(ctx, options), root, o => migrateSession(o, isSafeId));
+export function createCodexAdapter(options: HostOptions & CodexOptions, root: (dir: string) => string,
+  isIsolatedDir: Parameters<typeof createAdapter>[4], isSafeId: (id: string) => boolean) {
+  const codex = createAdapter('codex', options, async ctx => createCodexDriver(ctx, options), root, isIsolatedDir, o => migrateSession(o, isSafeId));
   codex.compactedAfter = async ({ native, accountId, since }) => {
     const root = path.join(await codex.directory(accountId), 'sessions');
     const files = await readdir(root, { recursive: true }).catch(() => []);
