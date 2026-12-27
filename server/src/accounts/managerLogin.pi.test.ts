@@ -271,8 +271,7 @@ function guestSetup(timeout = 5000, missing = false) {
   const s = setup();
   const cleanup = teardown;
   vi.stubEnv('COSYEE_HOME', s.tmp);
-  const supports = shared.supportsVm;
-  vi.spyOn(shared, 'supportsVm').mockImplementation((type): type is shared.VmEngineId => type === family || supports(type));
+  expect(shared.supportsVm(family)).toBe(true);
   const unexpected = (): never => { throw new Error('不应从本机执行'); };
   const host = vi.fn(unexpected);
   vi.spyOn(globalThis, 'fetch').mockImplementation(host);
@@ -453,6 +452,8 @@ it('Pi 未装本机：虚拟机账号可用，模型预览、保存和启动强�
   const id = await job.wait('done');
   expect(r.manager.activeId()).toBe(id);
   expect(r.manager.list().list.map(a => a.id)).toEqual([id]);
+  expect((await r.manager.manageModels(id, { action: 'save', range: 'specified', models: ['manual'] })).models).toEqual(['manual']);
+  expect(r.modelCalls).toEqual([]);
   expect((await r.manager.manageModels(id, { action: 'preview' })).models).toEqual(['next']);
   expect((await r.manager.manageModels(id, { action: 'save', range: 'auto' })).models).toEqual(['next']);
   const { piAdapter } = piPlacement('local', () => r.manager, r.host, r.host, () => true);
@@ -462,6 +463,7 @@ it('Pi 未装本机：虚拟机账号可用，模型预览、保存和启动强�
   r.stop();
   await refresh();
   expect((await r.manager.manageModels(id, { action: 'preview' })).models).toEqual(['next']);
+  await expect(r.manager.manageModels(id, { action: 'save', range: 'auto' })).rejects.toThrow('虚拟机未运行');
   expect(r.modelCalls.length).toBe(4);
   expect(readCustomModels(job.dir)?.models).toEqual(['next']);
 });

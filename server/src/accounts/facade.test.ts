@@ -537,7 +537,8 @@ it('七类引擎均声明登录环境，能否启动只由登记表决定', () =
       expect(spec.args).toBeTypeOf('function');
       expect(['vm', 'host', 'none']).toContain(spec.browser);
       expect(spec.port).toBeDefined();
-      if (supportsVm(type) && kind !== 'codex') expect(spec).toMatchObject({ browser: 'vm', port: null });
+      if (kind === 'pi') expect(spec).toMatchObject({ browser: method.id === 'oauth' ? 'vm' : 'none', port: null });
+      else if (supportsVm(type) && kind !== 'codex') expect(spec).toMatchObject({ browser: 'vm', port: null });
     }
   }
   expect(types).toEqual(new Set(MAIN_ENGINE_IDS));
@@ -941,14 +942,10 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
 
     const caps = facade.capabilities();
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
-    for (const hostOnlyKind of ['pi', 'dsh', 'codebuddy'] as const) {
-      expect(supportsVm(hostOnlyKind)).toBe(false);
-      expect(caps[hostOnlyKind].places).toEqual(['host']);
-      expect(caps[hostOnlyKind].vmUnavailableReason).toBeTruthy();
-    }
-    for (const dualKind of ['claude', 'api', 'kiro', 'agy', 'codex'] as const) {
-      expect(caps[dualKind].places).toEqual(['host', 'vm']);
-      expect(caps[dualKind].vmUnavailableReason).toBeUndefined();
+    for (const kind of ['claude', 'api', 'kiro', 'agy', 'codex', 'pi', 'dsh', 'codebuddy'] as const) {
+      const dual = supportsVm(ACCOUNT_KIND_ENGINE[kind]);
+      expect(caps[kind].places).toEqual(dual ? ['host', 'vm'] : ['host']);
+      expect(!!caps[kind].vmUnavailableReason).toBe(!dual);
     }
     // B1：各类型登录方式与结构化字段与七个管理器代码一致
     expect(caps.claude.loginMethods.map(m => m.id)).toEqual(['oauth']);
@@ -4508,7 +4505,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       },
       pi: {
         family: 'pi',
-        places: ['host'],
+        places: supportsVm('pi') ? ['host', 'vm'] : ['host'],
         canMoveLocalDefault: false,
         supportsQuota: false,
         supportsRelogin: true,
@@ -4518,7 +4515,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         loginMethods: [
           {
             id: 'oauth',
-            places: ['host'],
+            places: supportsVm('pi') ? ['host', 'vm'] : ['host'],
             fields: [
               { name: 'provider', type: 'text', required: true },
               { name: 'label', type: 'text', required: false },
@@ -4526,7 +4523,7 @@ describe('返工 5：独立复核必修项与补测', () => {
           },
           {
             id: 'apiKey',
-            places: ['host'],
+            places: supportsVm('pi') ? ['host', 'vm'] : ['host'],
             needsApiKey: true,
             fields: [
               { name: 'provider', type: 'text', required: true },
@@ -4536,7 +4533,7 @@ describe('返工 5：独立复核必修项与补测', () => {
           },
           {
             id: 'custom',
-            places: ['host'],
+            places: supportsVm('pi') ? ['host', 'vm'] : ['host'],
             needsApiKey: true,
             fields: [
               { name: 'baseUrl', type: 'url', required: true },

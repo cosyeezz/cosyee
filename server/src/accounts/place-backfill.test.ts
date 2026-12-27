@@ -42,15 +42,15 @@ afterEach(() => {
 });
 
 const engines = [
-  ['claude', 'claude', true], ['agy', 'agy', true], ['kiro', 'kirocli', true],
-  ['codex', 'codex', true], ['pi', 'pi', false], ['dsh', 'dsh', false], ['codebuddy', 'codebuddy', false],
+  ['claude', 'claude'], ['agy', 'agy'], ['kiro', 'kirocli'],
+  ['codex', 'codex'], ['pi', 'pi'], ['dsh', 'dsh'], ['codebuddy', 'codebuddy'],
 ] as const;
 
-it.each(engines)('%s：能力、目录、新增位置、登录身份与拓扑一致', (kind, type, enabled) => {
+it.each(engines)('%s：能力、目录、新增位置、登录身份与拓扑一致', (kind, type) => {
   makeTempHome();
   expect(engines.map(e => e[1]).sort()).toEqual([...MAIN_ENGINE_IDS].sort());
   expect(ACCOUNT_KIND_ENGINE[kind]).toBe(type);
-  expect(supportsVm(type)).toBe(enabled);
+  const enabled = supportsVm(type);
   const caps = resolveSupportedPlaces(kind);
   expect(caps.places.includes('vm')).toBe(enabled);
   const id = 'sample';
@@ -184,20 +184,14 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     // 默认 Claude 账号始终为 host
     expect(db.placeOf({ family: 'claude', id: 'default' })).toBe('host');
 
-    // Claude / Kiro / Agy / Codex：隔离目录 → vm；直连 → host；节点 → null；无绑定按 oldPlacement
-    for (const [family, prefix] of [['claude', 'cl'], ['claude', 'kr'], ['agy', 'ag'], ['codex', 'codex']] as const) {
-      expect(db.placeOf({ family, id: `${prefix}iso` })).toBe('vm');
+    // 只有登记支持虚拟机的引擎才把隔离目录回填为 vm。
+    for (const [kind, type] of engines) {
+      const family = ACCOUNT_KIND_FAMILY[kind];
+      const prefix = kind === 'claude' ? 'cl' : kind === 'kiro' ? 'kr' : kind === 'agy' ? 'ag' : kind;
+      expect(db.placeOf({ family, id: `${prefix}iso` })).toBe(supportsVm(type) ? 'vm' : expectUnbound);
       expect(db.placeOf({ family, id: `${prefix}direct` })).toBe('host');
       expect(db.placeOf({ family, id: `${prefix}node` })).toBeNull();
       expect(db.placeOf({ family, id: `${prefix}none` })).toBe(expectUnbound);
-    }
-
-    // Pi / DSH / CodeBuddy：绝不填 vm；直连 → host；节点 → null；无绑定按 oldPlacement
-    for (const fam of ['pi', 'dsh', 'codebuddy'] as const) {
-      expect(db.placeOf({ family: fam, id: `${fam}iso` })).toBe(expectUnbound);
-      expect(db.placeOf({ family: fam, id: `${fam}direct` })).toBe('host');
-      expect(db.placeOf({ family: fam, id: `${fam}node` })).toBeNull();
-      expect(db.placeOf({ family: fam, id: `${fam}none` })).toBe(expectUnbound);
     }
 
     // 绑着节点的账号经 RouteResolver 报“请先选择运行位置”，其他账号不受影响
