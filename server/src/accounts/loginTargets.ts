@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { AccountRef, Route } from '@cosyee/shared';
+import type { VmLoginExecution } from './types.js';
 import { fault } from '../engine/contract.js';
 
 export type NetworkRouteCheckResult =
@@ -17,6 +18,7 @@ export interface BindingWrite {
 }
 
 export interface LoginTarget extends AccountRef {
+  execution: VmLoginExecution | null;
   dir: string;
   generation: number;
   flowId: string;

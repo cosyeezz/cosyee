@@ -55,15 +55,35 @@ export function isDelegateEffort(v: unknown): v is DelegateEffort {
 
 /** 键顺序是主会话界面顺序；委派和费用各自保留原顺序。acp 指共用 ACP 适配器的三家。 */
 export const MAIN_ENGINES = {
-  claude:    { label: 'Claude',           family: 'claude',    acp: false, tunable: true,  delegate: 1, usage: 1 },
-  agy:       { label: 'Antigravity',      family: 'agy',       acp: false, tunable: true,  delegate: 2, usage: 3 },
-  codex:     { label: 'Codex',            family: 'codex',     acp: false, tunable: true,  delegate: 3, usage: 2 },
-  pi:        { label: 'Pi',               family: 'pi',        acp: false, tunable: false, delegate: 6, usage: 6 },
-  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', acp: true,  tunable: true,  delegate: 4, usage: 4 },
-  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       acp: true,  tunable: true,  delegate: 5, usage: 5 },
-  kirocli:   { label: 'Kiro CLI',         family: 'claude',    acp: true,  tunable: true,  delegate: 7, usage: 7 },
+  claude:    { label: 'Claude',           family: 'claude',    vm: true,  acp: false, tunable: true,  delegate: 1, usage: 1, implicitHostDefault: true },
+  agy:       { label: 'Antigravity',      family: 'agy',       vm: true,  acp: false, tunable: true,  delegate: 2, usage: 3, topologyLabel: 'Agy', topologyCheckPlace: true },
+  codex:     { label: 'Codex',            family: 'codex',     vm: false, acp: false, tunable: true,  delegate: 3, usage: 2 },
+  pi:        { label: 'Pi',               family: 'pi',        vm: false, acp: false, tunable: false, delegate: 6, usage: 6 },
+  codebuddy: { label: 'CodeBuddy',        family: 'codebuddy', vm: false, acp: true,  tunable: true,  delegate: 4, usage: 4 },
+  dsh:       { label: 'DeepSeek Harness', family: 'dsh',       vm: false, acp: true,  tunable: true,  delegate: 5, usage: 5, topologyLabel: 'DSH' },
+  kirocli:   { label: 'Kiro CLI',         family: 'claude',    vm: true,  acp: true,  tunable: true,  delegate: 7, usage: 7, topologyLabel: 'Kiro', icon: 'kiro', loginLabel: 'Kiro' },
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
+export interface VmCliStatus {
+  state: 'unknown' | 'missing' | 'installing' | 'failed' | 'current' | 'old' | 'fallback';
+  version?: string;
+  reason?: string;
+}
+export const VM_CLI_REQUIRED_MESSAGE = '虚拟机命令行需要安装，请前往虚拟机页安装';
+export type VmEngineId = { [K in MainEngineId]: (typeof MAIN_ENGINES)[K]['vm'] extends true ? K : never }[MainEngineId];
+
+/** vm 指账号全链路已开放，不是仅有客体驱动或安装包。 */
+export function supportsVm(type: MainEngineId): type is VmEngineId {
+  if (!isMainEngineId(type)) throw new Error('未登记的引擎类型');
+  return MAIN_ENGINES[type].vm;
+}
+
+/** 无登记行的本机默认登录不需要选位置。 */
+export function hasImplicitHostDefault(type: MainEngineId): boolean {
+  if (!isMainEngineId(type)) throw new Error('未登记的引擎类型');
+  return 'implicitHostDefault' in MAIN_ENGINES[type];
+}
+
 export const MAIN_ENGINE_IDS: readonly MainEngineId[] = Object.keys(MAIN_ENGINES) as MainEngineId[];
 export const USAGE_ENGINE_IDS: readonly MainEngineId[] = [...MAIN_ENGINE_IDS].sort((a, b) => MAIN_ENGINES[a].usage - MAIN_ENGINES[b].usage);
 export const ENGINE_LABELS = Object.fromEntries(MAIN_ENGINE_IDS.map(id => [id, MAIN_ENGINES[id].label])) as Record<MainEngineId, string>;

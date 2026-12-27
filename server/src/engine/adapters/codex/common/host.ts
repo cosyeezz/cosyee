@@ -6,6 +6,7 @@ import { fault, type AccountSite, type AdoptedSession, type DriverProcess, type 
   type GuestInstall, type Placement } from '../../../contract.js';
 import { isIsolatedDir } from '../../../../accounts/isolated.js';
 import { isTesting } from '../../../runtime/diagnostic.js';
+import { withLoginForward } from '../../../runtime/loginForward.js';
 import { childEnv, siteEnv, type Cli } from './rpc.js';
 import type { Family } from './resources.js';
 
@@ -46,6 +47,19 @@ export interface HostOptions {
 }
 
 type LoginMode = 'chatgpt' | 'apiKey' | 'deviceAuth' | 'agy';
+
+export function agyLoginArgs(home: string) {
+  return ['acp', '--login', '--gemini-dir', path.posix.dirname(home.replaceAll('\\', '/')), '--app-data-dir', path.basename(home)];
+}
+
+export const agyLoginEnv = { SSH_CONNECTION: '127.0.0.1 54321 127.0.0.1 22' };
+
+export function codexLogin(mode: string) {
+  if (!['chatgpt', 'apiKey', 'deviceAuth'].includes(mode)) throw fault('UNSUPPORTED', '不支持该登录方式');
+  return { port: mode === 'chatgpt' ? 1455 : null,
+    args: ['-c', 'cli_auth_credentials_store="file"', ...mode === 'chatgpt' ?
+      ['app-server', '--listen', 'stdio://'] : ['login', mode === 'apiKey' ? '--with-api-key' : '--device-auth']] };
+}
 export type LoginPlacement = Pick<Placement, 'resolve' | 'spawn' | 'forwardLogin'>;
 
 export interface CliAdapter extends EngineAdapter {
@@ -116,22 +130,14 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
     const vm = placement.resolve(account).mode === 'vm';
     const { home, env, unset } = await site(id, vm ? 'sandbox' : 'host');
     const cli = vm ? { command: type } : options.cli ?? { command: type };
-    const args = codex ? ['-c', 'cli_auth_credentials_store="file"', ...mode === 'chatgpt' ?
-      ['app-server', '--listen', 'stdio://'] : ['login', mode === 'apiKey' ? '--with-api-key' : '--device-auth']] :
-      ['acp', '--login', '--gemini-dir', path.posix.dirname(home.replaceAll('\\', '/')), '--app-data-dir', path.basename(home)];
-    if (!codex) env.SSH_CONNECTION = '127.0.0.1 54321 127.0.0.1 22';
-    let stop: (() => Promise<void>) | undefined;
-    if (vm && mode === 'chatgpt') {
-      if (!placement.forwardLogin) throw fault('UNSUPPORTED', '沙箱浏览器登录需要宿主回环端口 1455 转发');
-      stop = await placement.forwardLogin(account, 1455);
-    }
-    try {
-      const driver = { accountId: id, home, env, unset };
-      const proc = await placement.spawn(account, cli.command, [...cli.args ?? [], ...args],
-        { env: vm ? siteEnv(driver) : childEnv(driver), signal });
-      if (stop) void proc.exited.then(stop, stop).catch(() => {});
-      return proc;
-    } catch (e) { await stop?.(); throw e; }
+    const { args, port } = codex ? codexLogin(mode) : { args: agyLoginArgs(home), port: null };
+    if (!codex) Object.assign(env, agyLoginEnv);
+    const driver = { accountId: id, home, env, unset };
+    const spawn = () => placement.spawn(account, cli.command, [...cli.args ?? [], ...args],
+      { env: vm ? siteEnv(driver) : childEnv(driver), signal });
+    if (!vm || port === null) return spawn();
+    if (!placement.forwardLogin) throw fault('UNSUPPORTED', '沙箱浏览器登录需要宿主回环端口转发');
+    return withLoginForward(() => placement.forwardLogin!(account, port), signal, spawn);
   }
 
   return {

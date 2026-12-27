@@ -50,12 +50,12 @@ function setup(timeout = 5000) {
     spawnLogin: env => spawn(env.CLAUDE_CONFIG_DIR!), vmLogin: {
       profile: async () => ({ accountUuid: 'one' }),
       start: async id => {
-        const child = spawn(path.join(isolatedAccountsRoot(), id));
+        const child = spawn(path.join(isolatedAccountsRoot('claude'), id));
         return { child, stop: async () => { child.kill(); }, exited: new Promise(resolve => child.once('close', code => resolve({ code, signal: null }))) } as never;
       },
       page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; },
     } });
-  const rootDir = (place: AccountPlace) => place === 'host' ? host : isolatedAccountsRoot();
+  const rootDir = (place: AccountPlace) => place === 'host' ? host : isolatedAccountsRoot('claude');
   const mapped = loginDeps('claude', manager, db);
   const adapter = createClaudeAdapter({ ...mapped, rootDir,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });

@@ -769,8 +769,14 @@ export interface SandboxHost {
     namespaceId: string;
     type: EngineType;
     site: AccountSite;
+    /** 仅预留沙箱回环规则；宿主转发还须逐会话授权。 */
+    skillPort?: number;
     /** 仅用于只读查询时传 false，内层占位不拉起虚拟机也不重置空闲计时 */
     startVm?: boolean;
+    /** 能否更新旧版命令行，默认随 startVm；登录已自持虚拟机占用，单独传 true */
+    updateCli?: boolean;
+    /** 开始等待命令行安装或更新，可能长达数分钟 */
+    onCliUpdate?(): void;
   }): Promise<SandboxHandle>;
   /** 普通用户，私有 /tmp、IPC 和 PID；dataDir 只挂到 /home/browser，不挂项目或宿主套接字 */
   openBrowser?(spec: {
@@ -785,6 +791,7 @@ export interface SandboxHost {
 
 export interface SandboxHandle {
   readonly link: Link;
+  grantSkillPort?(port: number): () => void;
   mount(mounts: SandboxMount[]): Promise<void>;
   /** 结束沙箱内全部进程 */
   close(): Promise<void>;

@@ -837,6 +837,7 @@ async function assembleServer(
   const agentToken = opts.agentToken ?? crypto.randomBytes(32).toString('hex');
   // 监听 0.0.0.0 或 tailscale 时 127.0.0.1 可达且通过 hostAllowed；监听指定非回环 IPv4 时用该 IP
   const agentApiHost = bindHost === '0.0.0.0' || bindHost === TAILSCALE_MODE ? '127.0.0.1' : bindHost;
+  if (placement.routing.sandbox) placement.routing.sandbox.skillApi = () => `http://${agentApiHost}:${actualPort}`;
   const toolProfiles = new ToolProfiles(store.state, () => store.save());
   const tailnetNodes = new TailnetNodes();
   const rdpStats = new RdpStatsSampler();
@@ -1074,47 +1075,7 @@ async function assembleServer(
   topologySources.push = msg => broadcastGlobal(msg);
   topologySources.accounts = async () => {
     if (!accountsOpen()) return [];
-    const rows: import('./egress/topology.js').TopologyAccount[] = [];
-    for (const a of codexAccounts?.list({ probe: false }).list ?? []) {
-      rows.push({ ref: { machine: 'local', type: 'codex', accountId: a.id }, label: a.label || a.email || a.id,
-        groupLabel: 'Codex', icon: 'codex', state: 'unknown', isDefault: !!a.isDefault });
-    }
-    for (const a of piAccounts?.list().list ?? []) {
-      rows.push({ ref: { machine: 'local', type: 'pi', accountId: a.id }, label: a.label || a.email || a.providerName || a.id,
-        groupLabel: 'Pi', icon: 'pi', state: 'unknown', isDefault: false });
-    }
-    // 其余引擎还不能在虚拟机里运行，只列出来说明原因，不能选节点。
-    const waiting = (type: string, groupLabel: string, list: { id: string; label: string; isDefault?: boolean }[]) => {
-      for (const a of list) {
-        rows.push({ ref: { machine: 'local', type, accountId: a.id }, label: a.label, groupLabel, icon: type,
-          state: 'unknown', isDefault: !!a.isDefault, unsupported: '虚拟机里还不能运行' });
-      }
-    };
-    for (const a of accounts?.list().list ?? []) {
-      if (a.kiro?.vm) {
-        rows.push({ ref: { machine: 'local', type: 'kirocli', accountId: a.id }, label: a.label || a.kiro.email || a.id, groupLabel: 'Kiro',
-          icon: 'kiro', state: 'unknown', isDefault: false });
-        continue;
-      }
-      const unsupported = a.kiro || a.codebuddy ? '桥接账号不能在虚拟机里使用'
-        : isIsolatedDir(accounts?.dirFor(a.id)) ? undefined : '请重新添加账号，在虚拟机里登录';
-      rows.push({ ref: { machine: 'local', type: 'claude', accountId: a.id }, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id),
-        groupLabel: 'Claude', icon: 'claude', state: 'unknown', isDefault: a.isDefault, ...(unsupported && { unsupported }) });
-    }
-    for (const a of agyAccounts?.list({ probe: false }).list ?? []) {
-      rows.push({ ref: { machine: 'local', type: 'agy', accountId: a.id }, label: a.label || a.email || a.id, groupLabel: 'Agy', icon: 'agy',
-        state: 'unknown', isDefault: a.isDefault, ...(!agyAccounts?.accountFor(a.id) && { unsupported: '请重新添加账号，在虚拟机里登录' }) });
-    }
-    const hostOnly = (type: string, groupLabel: string, list: { id: string; label: string; isDefault?: boolean }[]) => {
-      for (const a of list) {
-        rows.push({ ref: { machine: 'local', type, accountId: a.id }, label: a.label, groupLabel, icon: type,
-          state: 'unknown', isDefault: !!a.isDefault, directOnly: '还不能在虚拟机里运行，只能直连' });
-      }
-    };
-    hostOnly('codebuddy', 'CodeBuddy', (codebuddyAccounts?.list({ probe: false }).list ?? []).map(a =>
-      ({ id: a.id, label: a.label || a.nickname || a.id })));
-    hostOnly('dsh', 'DSH', (dshAccounts?.list({ probe: false }).list ?? []).map(a => ({ id: a.id, label: a.label || a.email || a.id })));
-    return rows;
+    return accountSnapshots.topologyAccounts();
   };
   const claudeListeners = new Set<() => void>();
   const codexListeners = new Set<() => void>();
@@ -1800,14 +1761,12 @@ async function assembleServer(
     models: async (type, id) => (await dual.local.registry.get(type)).models({
       account: { machine: 'local', type, accountId: id },
     }),
-    factory: (accountId, o) => createEngineRunnerFactory({
+    factory: accountId => createEngineRunnerFactory({
       registry: dual.local.registry,
       cwd: translateCwd,
       candidates: () => [accountId],
       executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
-      cliInstalled: o?.vm
-        ? b => b === 'claude' || b === 'agy' || b === 'kirocli' ? true : undefined
-        : b => b === 'claude' ? !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
+      cliInstalled: b => b === 'claude' ? !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
           : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
       accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
     }),
@@ -1821,8 +1780,8 @@ async function assembleServer(
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
     vmLogin: {
-      start: (id, signal) => dual.local.claudeLogin.start(id, signal),
-      profile: id => dual.local.claudeLogin.profile(id),
+      start: (id, signal) => dual.local.vmLogin.start('claude', id, signal),
+      profile: id => dual.local.vmLogin.profile('claude', id),
       page: vmLoginPage('claude'),
     },
     runTest: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
@@ -1932,10 +1891,7 @@ async function assembleServer(
       runtimeChanged: targets => notifyProjection?.([], targets ?? 'all'),
     },
     vm: {
-      start: async (id, signal, args) => {
-        if (!dual.local.kiroLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
-        return dual.local.kiroLogin(id, args, signal);
-      },
+      start: (id, signal, args) => dual.local.vmLogin.start('kirocli', id, signal, args),
       page: vmLoginPage('kirocli'),
     },
   });
@@ -1975,10 +1931,7 @@ async function assembleServer(
     hostBlocked: hostBlocked('agy'),
     // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
     vmLogin: {
-      start: async (id, signal) => {
-        if (!dual.local.agyLogin) throw new HttpError(409, '虚拟机不可用，无法登录');
-        return dual.local.agyLogin(id, signal);
-      },
+      start: (id, signal) => dual.local.vmLogin.start('agy', id, signal),
       page: vmLoginPage('agy'),
     },
     vmQuota: vmAgyQuota,
@@ -2713,6 +2666,7 @@ async function assembleServer(
   const { facade: accountFacade, manageRoutes } = management;
   const handler = createHandler({
     manageRoutes,
+    cliManager: opened?.problem ? undefined : owned?.cliManager,
     vmPolicy: opened?.problem ? undefined : owned?.vmLifecycle,
     features: featureApi(store, settings),
     engineApi: {
@@ -3126,6 +3080,7 @@ async function assembleServer(
 
   function stop(): Promise<void> {
     stopping ??= (async () => {
+      await owned?.cliManager?.shutdown();
       await accountFacade.dispose();
       detachAccounts();
       for (const provider of usages.values()) provider.reset();

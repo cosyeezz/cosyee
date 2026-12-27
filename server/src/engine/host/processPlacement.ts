@@ -100,6 +100,7 @@ export interface ProcessPlacement {
   topology?: TopologyService;
   vm: VmHost;
   vmLifecycle: VmLifecycle;
+  cliManager?: import('../../vm/cliManager.js').CliManager;
   route: RouteResolver;
   /** 虚拟机浏览器与引擎共用网络和沙箱宿主 */
   browser?: VmBrowserServices;
@@ -199,7 +200,11 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
     const versions = choice.mode === 'wsl2' ? choice : VM_VERSIONS;
     const placement = virtualPlacement(vm, topology, gate, versions, vmLifecycle, route);
     const browser = { vm, vmUse: vmLifecycle, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
-    return { topology, vm, vmLifecycle, route, browser, ...placement, close };
+    const { cliManager } = placement.routing;
+    shutdown = async () => {
+      try { await cliManager.shutdown(); } finally { await closePlacement({ topology, vmLifecycle }); }
+    };
+    return { topology, vm, vmLifecycle, route, browser, cliManager, ...placement, close };
   } catch (error) {
     await close();
     throw error;

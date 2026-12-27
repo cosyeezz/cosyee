@@ -166,12 +166,12 @@
     },
     {
       "file": "server/src/accounts/account-service.ts",
-      "count": 32,
+      "count": 27,
       "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
     },
     {
       "file": "server/src/accounts/account-snapshot.ts",
-      "count": 25,
+      "count": 24,
       "reason": "账号层按引擎名分派，统一到账号门面与提供方注册表后清除"
     },
     {
@@ -456,7 +456,7 @@
     },
     {
       "file": "server/src/server.ts",
-      "count": 89,
+      "count": 86,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
     },
     {

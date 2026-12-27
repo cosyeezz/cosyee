@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { ACCOUNT_KIND_ENGINE, MAIN_ENGINES, supportsVm } from '@cosyee/shared';
 import {
   ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DELEGATE_ACCOUNT_GROUPS, MODEL_ALIASES, familyForGroup,
   type AccountDelta, type AccountDisplayGroup, type AccountFamily, type AccountFamilyStates,
@@ -7,6 +8,8 @@ import {
 } from '../../../shared/src/protocol.js';
 import type { AccountApi, AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
 import { kindOfRecord } from './record-kind.js';
+import type { TopologyAccount } from '../egress/topology.js';
+import { ownsVmDirectory } from './isolated.js';
 import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
 import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, type KiroRuntime } from './subagent-accounts.js';
@@ -349,10 +352,10 @@ export class AccountSnapshotIndex {
     const unchanged = old && a && isDeepStrictEqual(old, a);
     const record = unchanged ? old : a;
     if (old && !unchanged) this.#privateDirs.delete(old);
-    if (record?.family === 'claude' && record.id !== 'default') {
+    if (record && record.id !== 'default' && supportsVm(ACCOUNT_KIND_ENGINE[kindOfRecord(record)])) {
       // 仅目录变化时也要替换或清除旧绑定，不重投等价行。
       this.#privateDirs.delete(record);
-      if (input?.disabled === false && input.removedAt === null && input.hiddenIdentity === undefined && input.dir) {
+      if (input && input.removedAt === null && input.hiddenIdentity === undefined && input.dir) {
         try { this.#privateDirs.set(record, directory(input.dir)); } catch { /* 无效目录不参与发现 */ }
       }
     }
@@ -701,7 +704,7 @@ export class AccountSnapshotIndex {
   activeClaudeDir(): string | null {
     const key = this.active.get('claude');
     const row = key && this.records.get(key);
-    return row ? this.#privateDirs.get(row) ?? null : null;
+    return row && !row.disabled ? this.#privateDirs.get(row) ?? null : null;
   }
 
   /** 移除预览用生效默认，而非展示行上标记本机账号的 isDefault。 */
@@ -768,12 +771,44 @@ export class AccountSnapshotIndex {
     return extra.length ? out.concat(extra) : out;
   }
 
+  /** 索引按写入先后存放，展示一律按用户排好的位置。 */
+  private readonly byPosition = (a: AccountKey, b: AccountKey) => order(this.records.get(keyOf(a))!, this.records.get(keyOf(b))!);
+  private ordered(): AccountRow[] { return [...this.rows.values()].sort(this.byPosition); }
+
+  /** 只投影可见账号，不触发管理器探测，也不把目录传给拓扑。 */
+  topologyAccounts(): TopologyAccount[] {
+    const result: TopologyAccount[] = [];
+    for (const row of this.ordered()) {
+      const record = this.records.get(keyOf(row))!;
+      const kind = kindOfRecord(record);
+      const bridge = ('codebuddy' in row && !!row.codebuddy) || ('kiro' in row && !!row.kiro && !row.kiro.vm);
+      const type = bridge ? row.family : ACCOUNT_KIND_ENGINE[kind];
+      const engine = MAIN_ENGINES[type];
+      const name = 'kiro' in row && row.kiro?.vm ? row.kiro.email : 'name' in row ? row.name
+        : 'nickname' in row ? row.nickname : ('email' in row && row.email) || ('providerName' in row && row.providerName);
+      const entry: TopologyAccount = {
+        ref: { machine: 'local', type, accountId: row.id }, state: 'unknown', isDefault: row.isDefault,
+        label: row.label || name || (row.isDefault ? '默认账号' : row.id), icon: 'icon' in engine ? engine.icon : type,
+        groupLabel: 'topologyLabel' in engine ? engine.topologyLabel : engine.label,
+      };
+      if (bridge) entry.unsupported = '桥接账号不能在虚拟机里使用';
+      else if (!supportsVm(type)) entry.directOnly = '还不能在虚拟机里运行，只能直连';
+      else {
+        const isolated = ownsVmDirectory(kind, this.#privateDirs.get(record));
+        if ('topologyCheckPlace' in engine ? !row.place || isolated !== (row.place === 'vm') : !isolated) {
+          entry.unsupported = '请重新添加账号，在虚拟机里登录';
+        }
+      }
+      result.push(entry);
+    }
+    return result;
+  }
+
   snapshot(): AccountSnapshot {
     const now = this.time();
-    const byPosition = (a: AccountKey, b: AccountKey) => order(this.records.get(keyOf(a))!, this.records.get(keyOf(b))!);
-    const rows = [...this.rows.values()].sort(byPosition).map(row => this.current(row, now));
+    const rows = this.ordered().map(row => this.current(row, now));
     return structuredClone({
-      revision: this.revision, rows, removed: [...this.removed.values()].sort(byPosition),
+      revision: this.revision, rows, removed: [...this.removed.values()].sort(this.byPosition),
       families: this.familyStates(), displayGroups: [...this.groups.values()].sort(order).map(groupView),
       apiGroups: Object.fromEntries([...this.models].map(([tag, models]) => [tag, { models }])),
       delegateDefaults: this.configured,

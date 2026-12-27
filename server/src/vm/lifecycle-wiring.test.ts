@@ -714,6 +714,8 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     let pauseSandboxReady: (() => void) | null = null;
     let sandboxStartedResolve: (() => void) | null = null;
     const linksToClose: { close(): void }[] = [];
+    let oldCli = false;
+    const execs: (readonly string[])[] = [];
 
     const vm: VmHost = {
       paths: drvfs,
@@ -723,8 +725,10 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
       async drain() {},
       onState(cb) { listeners.add(cb); return () => { listeners.delete(cb); }; },
       async exec(argv) {
+        execs.push(argv);
         if (argv[0] === 'stat' && argv[1] === '-Lc') return { code: 0, stdout: '4026530001\n', stderr: '' };
         if (argv[0] === 'test') return { code: 1, stdout: '', stderr: '' };
+        if (argv[3] === 'check-cli') return { code: 0, stdout: oldCli ? '/opt/engine/cli-' + '0'.repeat(64) : argv[4], stderr: '' };
         if (argv[0] === 'mktemp') return { code: 0, stdout: '/opt/engine/host.read1234\n', stderr: '' };
         if (argv[0] === 'nsenter' && argv.some(a => a.includes('cdn-cgi/trace'))) {
           return { code: 0, stdout: 'ip=198.51.100.1\nloc=US\n', stderr: '' };
@@ -840,6 +844,22 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
 
       // 第 9 分钟：首次读取从未建过沙箱的 acc1（会真正走 network.ensure -> vmGateways.create -> openSandbox）
       await advance(9 * 60_000);
+      // 只有旧版命令行：后台读取不更新，按读不到处理
+      oldCli = true;
+      await expect(placement.withDriver(ref1, { startVm: false }, d => d.driver.quota!(d.account)))
+        .rejects.toMatchObject({ code: 'vm_not_running' });
+      expect(execs.some(argv => argv[3] === 'check-cli')).toBe(true);
+      expect(execs.filter(argv => argv[0] === 'setsid')).toEqual([]);
+      // 登录自持虚拟机占用，不记活动，但仍可更新旧版
+      const onCliUpdate = vi.fn();
+      const login = await sandboxHost.open({
+        key: 'login', namespaceId: DIRECT_NAMESPACE_ID, type: 'claude', startVm: false, updateCli: true, onCliUpdate,
+        site: { home: '/storage', env: {}, mounts: [{ host: accDir, guest: '/storage', mode: 'rw' }] },
+      });
+      await login.close();
+      expect(execs.filter(argv => argv[0] === 'setsid')).toHaveLength(1);
+      expect(onCliUpdate).toHaveBeenCalledOnce();
+      oldCli = false;
       const q = await placement.withDriver(ref1, { startVm: false }, d => d.driver.quota!(d.account));
       expect(q).toEqual({ status: 'ok' });
       expect(lc.activeUses()).toBe(0);

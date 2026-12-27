@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { MAIN_ENGINE_IDS, supportsVm } from '@cosyee/shared';
 import type { PersistedState, StoredAccount } from '../workspaces.js';
 import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot,
@@ -56,8 +57,9 @@ function emptyDirectory(dir: string) {
 // 仅在 state 缺失时判断新装。调度、恢复等模块可先落盘，不能把它们当作账号迁移证据。
 function checkNewInstall(stateFile: string, database: string, groupsFile: string | null) {
   check(groupsFile === null || !present(groupsFile));
+  const isolatedTypes = MAIN_ENGINE_IDS.filter(supportsVm);
   const roots = new Set([
-    accountsRoot(), isolatedAccountsRoot('claude'), isolatedAccountsRoot('agy'), agyAccountsRoot(), codexAccountsRoot(), codebuddyAccountsRoot(),
+    accountsRoot(), ...isolatedTypes.map(isolatedAccountsRoot), agyAccountsRoot(), codexAccountsRoot(), codebuddyAccountsRoot(),
     dshAccountsRoot(), piAccountsRoot(), subagentAccountsRoot(), kirocliHomeRoot(),
   ]);
   const dir = path.dirname(stateFile);
@@ -74,7 +76,7 @@ function checkNewInstall(stateFile: string, database: string, groupsFile: string
         const name = pathKey(entry.name);
         check(!names.some(base => name === base || name.startsWith(base + '.') || name.startsWith(base + '-') || name === base + '~'));
         if (localRoots.has(name)) roots.add(path.join(dir, entry.name));
-        else if (name === 'engine-isolated') for (const type of ['claude', 'agy']) roots.add(path.join(dir, entry.name, 'accounts', type));
+        else if (name === 'engine-isolated') for (const type of isolatedTypes) roots.add(path.join(dir, entry.name, 'accounts', type));
       }
     } finally {
       handle.closeSync();

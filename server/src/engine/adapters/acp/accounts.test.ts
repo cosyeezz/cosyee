@@ -4,7 +4,9 @@ import type { DriverProcess, GuestInstall } from '../../contract.js';
 import type { AdapterOptions, Account } from './adapter.js';
 import { createDshAdapter } from '../dsh/index.js';
 import { createPiAdapter } from '../pi/index.js';
-import { createKiroCliAdapter, spawnKiroLogin } from '../kirocli/index.js';
+import { createKiroCliAdapter } from '../kirocli/index.js';
+import { createKiroAdapter } from '../../../accounts/adapters/kiro.js';
+import { spawnVmLogin } from '../../../accounts/loginSandbox.js';
 
 const install: GuestInstall = { kind: 'npm', package: 'fixture', bin: 'fixture', version: '1' };
 
@@ -100,8 +102,9 @@ it('虚拟机里的 Kiro 账号只能放进沙箱，没登录时也能取到登�
   const proc = {} as DriverProcess;
   const spawn = vi.fn(async () => proc);
   const signal = new AbortController().signal;
+  const execution = createKiroAdapter({} as never).vmLogin('builderId')!;
   const start = (mode: 'vm' | 'local') =>
-    spawnKiroLogin(kiro, { resolve: () => ({ mode }), spawn } as never, ref, ['whoami'], signal);
+    spawnVmLogin({ resolve: () => ({ mode }), spawn } as never, ref, execution, site, ['whoami'], signal);
   await expect(start('local')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   expect(spawn).not.toHaveBeenCalled();
   expect(await start('vm')).toBe(proc);

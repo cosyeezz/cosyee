@@ -1,5 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createServer, type AddressInfo } from 'node:net';
+import { memoryLink } from '../vm/testkit.js';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -11,8 +13,9 @@ import {
   type HostServices, type VmHost,
 } from '../engine/contract.js';
 import { createAccountFacade } from '../accounts/facade.js';
-import { createClaudeAdapter, type ClaudeAdapterDeps } from '../accounts/adapters/claude.js';
+import { createClaudeAdapter, createAgyAdapter, createKiroAdapter, type ClaudeAdapterDeps } from '../accounts/adapters/index.js';
 import type { AdapterLoginContext, AdapterLoginOutcome } from '../accounts/types.js';
+import { AccountSites } from '../engine/adapters/claude/accounts.js';
 import { loginSandbox } from '../accounts/loginSandbox.js';
 import { isolatedAccountsRoot } from '../accounts/isolated.js';
 import { AccountDatabase } from '../accounts/database.js';
@@ -255,6 +258,87 @@ describe('TopologyService', () => {
   const fileDb = (home: string) => new AccountDatabase({ file: path.join(home, 'accounts.sqlite'),
     legacy: { raw: {}, sanitized: sanitize({}), groupsFile: path.join(home, 'groups.json') } });
 
+  it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '关停', '端口占用'])('临时登录回传：%s，撤销监听并可立即复用端口', async mode => {
+    const { service: s, home } = await setup();
+    const db = fileDb(home);
+    const probe = createServer();
+    const listen = (port: number) => new Promise<void>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(port, '127.0.0.1', () => { probe.off('error', reject); resolve(); });
+    });
+    const closeProbe = () => new Promise<void>(resolve => probe.close(() => resolve()));
+    await listen(0);
+    const port = (probe.address() as AddressInfo).port;
+    if (mode !== '端口占用') await closeProbe();
+    vi.stubEnv('COSYEE_HOME', home);
+    const links = memoryLink();
+    const off = vi.fn();
+    const watch = links.a.onState.bind(links.a);
+    links.a.onState = cb => { const remove = watch(cb); return () => { off(); remove(); }; };
+    const close = vi.fn(async () => { links.a.close(); });
+    let exit!: () => void;
+    const exited = new Promise<void>(resolve => { exit = resolve; });
+    const spawn = vi.fn(async () => ({ exited }));
+    const login = loginSandbox('local', { network: s.network, host: { open: async () => ({ link: links.a, close }) },
+      connect: async () => ({ spawn }) } as unknown as SandboxOptions,
+      new AccountSites({ machine: 'local', accounts: {} as never }), async () => ({ guestInstall: async () => ({}) }) as EngineAdapter);
+    let finish!: (result: AdapterLoginOutcome) => void;
+    let fail!: (error: Error) => void;
+    const done = new Promise<AdapterLoginOutcome>((resolve, reject) => { finish = resolve; fail = reject; });
+    let ctx!: AdapterLoginContext;
+    const adapter = createClaudeAdapter({ isDirProtected: () => false,
+      async beginLogin(input: AdapterLoginContext) {
+        ctx = input;
+        await login.start('claude', ctx.accountId, ctx.signal);
+        return { done, cancel() { fail(new Error('取消')); } };
+      } } as unknown as ClaudeAdapterDeps);
+    const execution = adapter.vmLogin('oauth')!;
+    adapter.vmLogin = () => ({ ...execution, port });
+    const release = vi.fn();
+    const facade = createAccountFacade({ db, adapters: { claude: adapter } as never, loginTargets: s.loginTargets, management: {} as never, updateLimit: vi.fn(),
+      vmLifecycle: { acquire: async () => ({ release }) } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
+      checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
+      onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: s.checkRoute, readNetworkBinding: s.readNetworkBinding,
+      setNetworkBinding: s.setNetworkBinding, clearNetworkBinding: s.clearNetworkBinding, loginTimeoutMs: mode === '超时' ? 500 : 5000 });
+    try {
+      const { flowId } = facade.startLogin({ kind: 'claude', label: 'Test', route: direct });
+      const status = () => facade.getLogin(flowId)?.status;
+      if (mode === '端口占用') {
+        await vi.waitFor(() => expect(status()).toBe('failed'));
+        expect(facade.getLogin(flowId)?.error).toContain('端口已被占用');
+        expect(spawn).not.toHaveBeenCalled();
+        await closeProbe();
+      } else {
+        await vi.waitFor(() => expect(status()).toBe('waiting'));
+        await expect(listen(port)).rejects.toMatchObject({ code: 'EADDRINUSE' });
+        if (mode === '虚拟机停止') {
+          links.b.close();
+          expect(off).toHaveBeenCalledOnce();
+          await listen(port);
+          await closeProbe();
+          fail(new Error('停止'));
+        } else if (mode === '成功') {
+          finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place }) {
+            db.write([{ op: 'add', family: 'claude', place, account: { id, dir, label, createdAt: 1 } }]);
+          } });
+        } else if (mode === '失败') fail(new Error('失败'));
+        else if (mode === '关停') await facade.dispose();
+        else if (mode === '取消') await facade.cancelLogin(flowId);
+        if (mode !== '关停') await vi.waitFor(() => expect(status()).toBe(mode === '成功' ? 'done' : 'failed'));
+      }
+      await listen(port);
+      exit();
+      await facade.dispose();
+      expect(close).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+      expect(off).toHaveBeenCalledTimes(mode === '端口占用' ? 0 : 1);
+    } finally {
+      exit(); links.a.close();
+      if (probe.listening) await closeProbe();
+      await facade.dispose(); vi.unstubAllEnvs(); db.close();
+    }
+  });
+
   it.each(['成功', '失败', '取消', '超时', '重试', '关停', '启动取消', '本机'])('真实门面在%s后撤销登录能力', async mode => {
     const { service: s, home, gatewayFake } = await setup();
     const db = fileDb(home);
@@ -311,7 +395,11 @@ describe('TopologyService', () => {
     } finally { await facade.dispose(); db.close(); }
   });
 
-  it.each(['claude', 'agy', 'kirocli'])('%s 暂存登录只挂目标目录，浏览器与进程共享隔离出口', async type => {
+  it.each([
+    ['claude', createClaudeAdapter, '/cli/bin/claude', 'CLAUDE_CONFIG_DIR'],
+    ['agy', createAgyAdapter, 'agy', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'],
+    ['kirocli', createKiroAdapter, '/cli/bin/kiro-cli', 'KIRO_HOME'],
+  ] as const)('%s 暂存登录只挂目标目录，浏览器与进程共享隔离出口', async (type, create, command, variable) => {
     const { service: s, home, gatewayFake } = await setup();
     const db = fileDb(home);
     vi.stubEnv('COSYEE_HOME', home);
@@ -325,24 +413,39 @@ describe('TopologyService', () => {
       const close = vi.fn(async () => {});
       const open = vi.fn(async () => ({ close }));
       const spawn = vi.fn(async () => ({}));
-      const login = loginSandbox('local', { network: s.network, host: { open }, connect: async () => ({ spawn }) } as unknown as SandboxOptions, {} as never);
       const adapter = { guestInstall: async () => ({}) } as EngineAdapter;
-      const start = () => type === 'claude' ? login.claude(adapter).start(id, signal) : type === 'agy' ? login.agy(adapter, id, signal) : login.kiro(adapter, id, [], signal);
+      const login = loginSandbox('local', { network: s.network, host: { open }, connect: async () => ({ spawn }) } as unknown as SandboxOptions,
+        new AccountSites({ machine: 'local', accounts: {} as never }), async () => adapter);
+      const start = () => login.start(type, id, signal);
       await expect(start()).rejects.toThrow();
-      const input = { ...target, dir, generation: 1, flowId: 'f', attempt: 1, route: node, signal };
+      const execution = create({} as never).vmLogin(undefined)!;
+      const read = new AbortController();
+      execution.profile = async (_, __, place) => {
+        await place.spawn(target, 'read-profile', [], { signal: read.signal });
+        return null;
+      };
+      const input = { ...target, execution, dir, generation: 1, flowId: 'f', attempt: 1, route: node, signal };
       const release = s.loginTargets.register(input);
       const profile = `login-${type}-${id}`;
       const ns = s.browserEgress.namespaceOf(profile)!;
       await s.network.ensure(ns);
       await start();
-      expect(open).toHaveBeenCalledWith(expect.objectContaining({ namespaceId: ns, key: `${type}:${id}:1:1`, startVm: false,
+      expect(open).toHaveBeenCalledWith(expect.objectContaining({ namespaceId: ns, key: `${type}:${id}:1:1`, startVm: false, updateCli: true,
         site: expect.objectContaining({ mounts: [expect.objectContaining({ host: dir })] }) }));
       expect(spawn).toHaveBeenCalledOnce();
+      expect(spawn).toHaveBeenCalledWith(command, expect.any(Array), expect.objectContaining({
+        env: expect.objectContaining({ [variable]: expect.any(String) }),
+      }));
       expect(s.bindings.namespaceOf(target)).toBeNull();
       expect(() => createRouteResolver({ placeOf: () => db.placeOf({ family: 'claude', id }), bindings: s.bindings }).routeOf(target)).toThrow();
       await expect(s.preview({ version: 1, changes: [{ op: 'assign', member: { ...member, type }, direct: true }] })).rejects.toThrow();
       expect((await new TopologyStore(home).read()).bindings).toEqual([]);
+      await login.profile(type, id);
+      const reading = (spawn.mock.lastCall as unknown as [string, string[], { signal: AbortSignal }])[2].signal;
+      expect(reading.aborted).toBe(false);
       release();
+      expect(reading.aborted).toBe(true);
+      expect(read.signal.aborted).toBe(false);
       expect(close).toHaveBeenCalledOnce();
       await expect(start()).rejects.toThrow();
       expect(s.browserEgress.namespaceOf(profile)).toBeNull();
@@ -734,7 +837,7 @@ describe('TopologyService', () => {
     expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns2');
 
     expect(service.browserEgress.namespaceOf('login-claude-b1')).toBeNull();
-    const release = service.loginTargets.register({ ...refOf('claude', 'b1'), flowId: 'f', attempt: 1, generation: 2,
+    const release = service.loginTargets.register({ ...refOf('claude', 'b1'), execution: createClaudeAdapter({} as never).vmLogin('oauth'), flowId: 'f', attempt: 1, generation: 2,
       dir: 'test', signal: new AbortController().signal, route: { place: 'vm', via: 'node', nodeId: 'n1' } });
     const loginId = service.browserEgress.namespaceOf('login-claude-b1')!;
     expect(service.network.view(loginId).nodeId).toBe('n1');

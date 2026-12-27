@@ -25,7 +25,7 @@ paths:
 - 虚拟机没运行时，代理里的连线不亮，也不写「正常」。
 - 批量测速走 `testNodes()`，同时最多 3 个，不占用 `busy`，期间仍能改配置。
 - 服务端不填 `node.region`，地区只来自测速后的 `exit.country`，没测过显示地球图标。
-- 还不能在虚拟机里运行的账号由 `server.ts` 的 `topologySources` 标 `unsupported`，两页都不能给它选节点。
+- `server.ts` 的 `topologySources.accounts` 只读账号索引的拓扑投影。未开放虚拟机的引擎标 `directOnly`，只能本机直连；桥接账号或不符合目录要求的账号标 `unsupported`，不能绑定。登录浏览器身份经 `egress/loginProfile.ts` 按 `MAIN_ENGINES.vm` 判断，不能独立绑定，出口跟随账号。
 - 预览用 `?dev=network&net=topology&topo=<状态>`，侧栏模块用 `net=section`；状态见 `web/src/dev/topologyMock.ts`。
 
 ## 安装虚拟机

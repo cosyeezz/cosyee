@@ -1,5 +1,5 @@
 import {
-  ACCOUNT_KIND_ENGINE,
+  ACCOUNT_KIND_ENGINE, supportsVm,
   type AccountActionName,
   type AccountActionPayloadMap,
   type AccountCapabilities,
@@ -13,8 +13,8 @@ import {
   type RawQuotaResult,
   type Route,
 } from '@cosyee/shared';
-import { ROUTE_HOST_ONLY_ENGINES } from './route.js';
-import { EngineFault } from '../engine/contract.js';
+import { EngineFault, type AccountSite, type Placement } from '../engine/contract.js';
+import type { ActiveLogin } from './loginTargets.js';
 
 /** 账号被占用的唯一错误，一律可稍后重试。 */
 export class AccountBusyFault extends EngineFault {
@@ -23,13 +23,11 @@ export class AccountBusyFault extends EngineFault {
   }
 }
 
-/** 从 7b 唯一常量 ROUTE_HOST_ONLY_ENGINES 推导该类型可用位置与不可用原因 */
 export function resolveSupportedPlaces(
   kind: AccountKind,
-  hostOnlyEngines: ReadonlySet<string> = ROUTE_HOST_ONLY_ENGINES,
 ): { places: readonly AccountPlace[]; vmUnavailableReason?: string } {
   const engine = ACCOUNT_KIND_ENGINE[kind];
-  if (hostOnlyEngines.has(engine)) {
+  if (!supportsVm(engine)) {
     return {
       places: ['host'],
       vmUnavailableReason: '该类型暂不支持在虚拟机中运行，目前只能在本机使用',
@@ -113,10 +111,26 @@ export interface AdapterInspection {
   emailHint?: string | null;
 }
 
+export interface LoginSiteServices {
+  loginSite(id: string, dir: string): Promise<AccountSite>;
+  loginProfile(id: string, placement: Pick<Placement, 'spawn'>): Promise<Record<string, unknown> | null>;
+}
+
+export interface VmLoginExecution {
+  readonly browser: 'vm' | 'host' | 'none';
+  readonly command: string;
+  readonly port: number | null | 'dynamic';
+  site(target: ActiveLogin, sites: LoginSiteServices): Promise<AccountSite> | AccountSite;
+  args(site: AccountSite, input: readonly string[]): readonly string[];
+  profile?(id: string, sites: LoginSiteServices, placement: Pick<Placement, 'spawn'>): Promise<Record<string, unknown> | null>;
+}
+
 export interface AccountAdapter {
   readonly kind: AccountKind;
+  /** 只写配置的子账号显式声明不启动命令。 */
+  vmLogin(method: string | undefined): VmLoginExecution | null;
   readonly family: AccountFamily;
-  capabilities(hostOnlyEngines?: ReadonlySet<string>): AccountCapabilities;
+  capabilities(): AccountCapabilities;
   /** 返回该类型在指定位置下的账号根目录 */
   rootDir(place: AccountPlace): string;
   /** 返回本机默认账号（id='default'）的真实目录；不支持本机默认账号的类型必须抛错 */

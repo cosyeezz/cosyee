@@ -32,6 +32,22 @@ export function listenLoopback(link: Link, port: number, host = '127.0.0.1') {
   }, host);
 }
 
+// 同一账号可并发启动多个驱动会话。只接受宿主的开关，不接受客体传入端口。
+export function skillListener(link: Link, port: number, host: string, listen = listenLoopback) {
+  let stop: (() => void) | undefined;
+  let tail = Promise.resolve();
+  function set(enabled: boolean) {
+    const next = tail.then(async () => {
+      if (enabled) stop ??= await listen(link, port, host);
+      else { stop?.(); stop = undefined; }
+    });
+    tail = next.catch(() => {});
+    return next;
+  }
+  const off = link.handle('vm.skillListener', async enabled => { await set(enabled === true); return null; });
+  return () => { off(); return set(false); };
+}
+
 export function serveLogin(link: Link, ports: readonly number[] = [1455]) {
   const allowed = new Set(ports);
   const sockets = new Set<Socket>();

@@ -18,6 +18,7 @@ import {
   type StartLoginInput,
 } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
+import { loginProfileId } from '../egress/loginProfile.js';
 import { pathKey } from '../paths.js';
 import type { VmLease, VmLifecycle } from '../vm/lifecycle.js';
 import { isInstallRequiredError } from '../vm/vm.js';
@@ -301,7 +302,6 @@ export interface LoginFlowManagerDeps extends NetworkBindingOps {
   loginTargets: LoginTargets;
   db: AccountDatabase;
   getAdapter: (kind: AccountKind) => AccountAdapter;
-  hostOnlyEngines: ReadonlySet<string>;
   vmLifecycle: Pick<VmLifecycle, 'acquire' | 'start' | 'status'>;
   checkRoute: (route: Route, signal: AbortSignal) => Promise<NetworkRouteCheckResult> | NetworkRouteCheckResult;
   findDuplicate: (kind: AccountKind, outcome: AdapterLoginOutcome, place: AccountPlace, exclude?: readonly string[]) => DuplicateMatch | null;
@@ -436,7 +436,7 @@ export class LoginFlowManager {
   ): LoginFlowView {
     this.assertNotDisposed();
     const adapter = this.deps.getAdapter(input.kind);
-    const caps = adapter.capabilities(this.deps.hostOnlyEngines);
+    const caps = adapter.capabilities();
     if (!caps.places.includes(input.route.place)) {
       throw fault('UNSUPPORTED', caps.vmUnavailableReason ?? `该账号类型不支持在 ${input.route.place} 运行`);
     }
@@ -628,7 +628,7 @@ export class LoginFlowManager {
         throw fault('CONFLICT', '换位置不能改回原账号所在位置，如需留在原位置请直接取消换位置');
       }
     }
-    const caps = flow.adapter.capabilities(this.deps.hostOnlyEngines);
+    const caps = flow.adapter.capabilities();
     if (!caps.places.includes(nextRoute.place)) {
       throw fault('UNSUPPORTED', caps.vmUnavailableReason ?? `不支持切换到位置 ${nextRoute.place}`);
     }
@@ -908,7 +908,9 @@ export class LoginFlowManager {
 
       const row = flow.mode === 'relogin' ? this.deps.db.get({ family: flow.adapter.family, id: accountId }) : null;
       if (flow.mode === 'relogin' && !row) throw fault('ACCOUNT_NOT_FOUND', '重登账号不存在');
+      const execution = flow.route.place === 'vm' ? flow.adapter.vmLogin(flow.input.method) : null;
       releaseTarget = this.deps.loginTargets.register({
+        execution,
         machine: this.deps.machineId, type: ACCOUNT_KIND_ENGINE[flow.kind], accountId, dir,
         generation: row?.generation ?? 1, flowId: flow.flowId, attempt: token, route: flow.route, signal: abort.signal,
       });
@@ -941,7 +943,7 @@ export class LoginFlowManager {
           this.transition(flow, 'waiting', { waiting: sanitizeWaitingPayload({
             ...payload,
             input: payload.input ?? (payload.authCode === 'none' ? 'none' : 'code'),
-            openIn: flow.route.place === 'vm' ? { profile: `login-${ACCOUNT_KIND_ENGINE[flow.kind]}-${accountId}` } : null,
+            openIn: execution?.browser === 'vm' ? { profile: loginProfileId(ACCOUNT_KIND_ENGINE[flow.kind], accountId) } : null,
           }), error: null });
         },
       });

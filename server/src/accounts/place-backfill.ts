@@ -1,12 +1,14 @@
 import {
-  DIRECT_NAMESPACE_ID, isAccountFamily, type AccountFamily, type AccountRef,
+  ACCOUNT_KIND_ENGINE, ACCOUNT_KINDS, DIRECT_NAMESPACE_ID, MAIN_ENGINE_IDS, familyForBackend, hasImplicitHostDefault,
+  type AccountFamily, type AccountKind, type AccountRef,
 } from '@cosyee/shared';
 import { fault, type EgressBindings } from '../engine/contract.js';
 import type { AccountDatabase, AccountKey, AccountRecord, NodeBindingStatus } from './database.js';
-import { isIsolatedDir } from './isolated.js';
-import { ROUTE_HOST_ONLY_ENGINES, type AccountPlace } from './route.js';
+import { ownsVmDirectory } from './isolated.js';
+import { kindOfRecord } from './record-kind.js';
+import type { AccountPlace } from './route.js';
 
-export type BackfillCategory = 'claude' | 'kiro' | 'agy' | 'codex' | 'pi' | 'dsh' | 'codebuddy';
+export type BackfillCategory = Exclude<AccountKind, 'api'>;
 
 export interface BackfillCounts {
   host: number;
@@ -31,31 +33,17 @@ export interface BackfillPlacesOptions {
   log?: (line: string) => void;
 }
 
-const CATEGORIES: readonly BackfillCategory[] = ['claude', 'kiro', 'agy', 'codex', 'pi', 'dsh', 'codebuddy'];
-const ISOLATED_DIR_TYPE: Partial<Record<BackfillCategory, string>> = {
-  claude: 'claude',
-  kiro: 'kirocli',
-  agy: 'agy',
-};
-const BINDING_TYPES_BY_CATEGORY: Partial<Record<BackfillCategory, readonly string[]>> = {
-  kiro: ['claude', 'kirocli'],
-};
-const DEFAULT_HOST_FAMILIES: ReadonlySet<AccountFamily> = new Set(['claude']);
-const REF_TYPE_ALIAS: Readonly<Record<string, AccountFamily>> = {
-  kirocli: 'claude',
-};
-const FAMILY_EXTRA_REF_TYPES: Partial<Record<AccountFamily, readonly string[]>> = {
-  claude: ['kirocli'],
-};
+const CATEGORIES = ACCOUNT_KINDS.filter(kind => kind !== 'api');
 
-function categoryOf(row: AccountRecord): BackfillCategory {
-  if (row.api?.kind === 'kiro') return 'kiro';
-  return row.family;
+function categoryOf(row: { family: AccountFamily; api?: { kind: string } }): BackfillCategory {
+  const kind = kindOfRecord(row);
+  return kind === 'api' ? row.family : kind;
 }
 
-function isIsolatedForCategory(row: AccountRecord, category: BackfillCategory): boolean {
-  const dirType = ISOLATED_DIR_TYPE[category];
-  return !!dirType && !!row.dir && isIsolatedDir(row.dir, dirType);
+// 同族的旧绑定和引擎自己的绑定都要检查。
+function bindingTypes(family: AccountFamily, category: BackfillCategory) {
+  const engine = ACCOUNT_KIND_ENGINE[category];
+  return engine === family ? [family] : [family, engine];
 }
 
 type BindingState = 'none' | 'direct' | 'node' | 'unreadable';
@@ -68,7 +56,7 @@ function bindingStateOf(
   log: (line: string) => void,
 ): BindingState {
   if (!bindings) return 'unreadable';
-  const types = BINDING_TYPES_BY_CATEGORY[category] ?? [row.family];
+  const types = bindingTypes(row.family, category);
   let sawDirect = false;
   for (const type of types) {
     let ns: string | null;
@@ -91,17 +79,14 @@ function decidePlace(
   oldPlacement: 'direct' | 'wsl2' | undefined,
   log: (line: string) => void,
 ): PlaceDecision {
-  // 1. 隔离目录（仅 Claude / Agy / Kiro）→ vm；登录态就在那里。
-  if (!ROUTE_HOST_ONLY_ENGINES.has(category) && isIsolatedForCategory(row, category)) {
-    return 'vm';
-  }
-  // 2. 其余目录（以及只能本机的四类引擎）绝不填 vm；检查是否绑了节点或读不出，避免暴露本机网络。
+  if (ownsVmDirectory(category, row.dir)) return 'vm';
+  // 其余目录检查是否绑了节点或读不出，避免暴露本机网络。
   const binding = bindingStateOf(row, category, bindings, log);
   if (binding === 'unreadable') return 'unreadable';
   if (binding === 'node') return 'unset';
   if (binding === 'direct') return 'host';
-  // 3. 无绑定：默认 Claude 账号按本机处理；原来 wsl2 模式下未选网络的账号本来就不能运行，留空。
-  if (row.id === 'default' && DEFAULT_HOST_FAMILIES.has(row.family)) return 'host';
+  // 无绑定：默认 Claude 账号按本机处理；原来 wsl2 模式下未选网络的账号本来就不能运行，留空。
+  if (row.id === 'default' && hasImplicitHostDefault(row.family)) return 'host';
   if (oldPlacement === 'wsl2') return 'unset';
   return 'host';
 }
@@ -117,7 +102,7 @@ export function createNodeBindingChecker(
 ): (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus {
   return (family, id, apiKind) => {
     if (!bindings) return 'unreadable';
-    const types = apiKind === 'kiro' ? [family, 'kirocli'] : [family];
+    const types = bindingTypes(family, categoryOf({ family, api: apiKind ? { kind: apiKind } : undefined }));
     for (const type of types) {
       try {
         const ns = bindings.namespaceOf({ machine: 'local', type, accountId: id });
@@ -184,9 +169,10 @@ export function backfillAccountPlaces(options: BackfillPlacesOptions): BackfillS
 }
 
 /** 将 AccountRef.type 映射到账号表 family（kirocli 共用 claude 表的 kiro 行）。 */
-export function accountFamilyOfRefType(type: string): AccountFamily | null {
-  if (Object.prototype.hasOwnProperty.call(REF_TYPE_ALIAS, type)) return REF_TYPE_ALIAS[type]!;
-  return isAccountFamily(type) ? type : null;
+export function accountFamilyOfRefType(type: string): AccountFamily {
+  const family = familyForBackend(type);
+  if (!family) throw fault('UNSUPPORTED', '未登记的引擎类型');
+  return family;
 }
 
 /**
@@ -224,9 +210,8 @@ export function accountPlacesSource(
       if (!commit.places?.length) return;
       const refs: AccountRef[] = [];
       for (const key of commit.places) {
-        refs.push({ machine, type: key.family, accountId: key.id });
-        for (const extraType of FAMILY_EXTRA_REF_TYPES[key.family] ?? []) {
-          refs.push({ machine, type: extraType, accountId: key.id });
+        for (const type of MAIN_ENGINE_IDS) {
+          if (familyForBackend(type) === key.family) refs.push({ machine, type, accountId: key.id });
         }
       }
       for (const cb of [...listeners]) {
@@ -239,7 +224,6 @@ export function accountPlacesSource(
     placeOf(ref) {
       if (ref.machine !== machine) return undefined;
       const family = accountFamilyOfRefType(ref.type);
-      if (!family) return undefined;
       let db: AccountDatabase | null | undefined;
       try {
         db = getDb();

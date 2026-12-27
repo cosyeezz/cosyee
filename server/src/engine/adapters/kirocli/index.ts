@@ -1,8 +1,7 @@
 import type { AccountRef, QuotaWindow } from '@cosyee/shared';
-import { fault, type DriverProcess, type EngineAdapter, type Placement } from '../../contract.js';
+import { fault } from '../../contract.js';
 import { adapter, homeSite, type AdapterOptions } from '../acp/adapter.js';
 import { createAcpDriver } from '../acp/driver.js';
-import { environment } from '../acp/session.js';
 
 export interface KiroAccess {
   url: string;
@@ -54,12 +53,4 @@ export function kiroSite(a: Parameters<typeof homeSite>[0], sandbox: boolean) {
     ...(sandbox ? { KIRO_RUNTIME_DIR: '/cli/runtime' } : {}),
   };
   return site;
-}
-
-/** 在账号的沙箱里运行一条 kiro-cli 登录相关命令，与会话用同一个目录和网络 */
-export async function spawnKiroLogin(adapter: Pick<EngineAdapter, 'site'>, placement: Pick<Placement, 'resolve' | 'spawn'>, ref: AccountRef,
-  args: readonly string[], signal: AbortSignal): Promise<DriverProcess> {
-  if (placement.resolve(ref).mode !== 'vm') throw fault('UNSUPPORTED', '只能在虚拟机里登录 Kiro 命令行');
-  const { home, env, unset } = await adapter.site(ref.accountId, 'sandbox');
-  return placement.spawn(ref, '/cli/bin/kiro-cli', args, { env: environment({ accountId: ref.accountId, home, env, unset }), signal });
 }

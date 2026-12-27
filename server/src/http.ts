@@ -4,6 +4,7 @@ import { VmPolicyReadError } from './egress/store.js';
 import { validAction, validHistory, type ObservabilityHost } from './observability/host.js';
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
+import { cliRoute } from './vm/cliRoute.js';
 import { isMainEngineId, TOPOLOGY_ROUTES } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { defaultMainEffort, handoffPrefKey } from '@cosyee/shared';
@@ -112,6 +113,7 @@ import { parseScheduleEnvelope, receiveScheduleEnvelope } from './scheduler/remo
 export const BODY_LIMIT = 1024 * 1024;
 
 export interface HttpDeps {
+  cliManager?: import('./vm/cliManager.js').CliManager;
   vmPolicy?: Pick<import('./vm/lifecycle.js').VmLifecycle, 'policy' | 'refreshPolicy' | 'setPolicy' | 'activeUses'>;
   features?: ReturnType<typeof import('./features.js').featureApi>;
   engineApi?: Parameters<typeof import('./engine/consumers/routes.js').engineRoute>[0];
@@ -2610,6 +2612,10 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.manageRoutes) throw new HttpError(404, '未找到');
       await deps.manageRoutes(req, res, url, (req as AuthedRequest).authKind);
       return;
+    }
+    if (p === '/api/vm-cli') {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) throw new HttpError(403, '虚拟机命令行仅限界面会话');
+      return sendJson(res, 200, await cliRoute(deps.cliManager, method, url.searchParams.get('type')));
     }
     if (p === '/api/vm-policy') {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) throw new HttpError(403, '虚拟机策略仅限界面会话');

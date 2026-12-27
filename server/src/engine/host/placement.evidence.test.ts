@@ -83,7 +83,9 @@ it('同一装配内五种引擎各自混跑，留空拒绝，停虚拟机后本�
     else expect(production.routeOf(vm)).toEqual({ place: 'vm', via: 'direct' });
   }
   // 生产暂未开放 Codex / Pi 客体；只在假驱动装配中放行，验证底层分流。
-  const route = createRouteResolver({ ...sources, hostOnlyEngines: new Set(['dsh', 'codebuddy']) });
+  const route = { ...production, routeOf: (ref: AccountRef) =>
+    (ref.type === 'codex' || ref.type === 'pi') && sources.placeOf(ref) === 'vm'
+      ? { place: 'vm', via: 'direct' } as const : production.routeOf(ref) };
   const open = vi.fn(async () => {
     const lease = await lifecycle.acquire({ kind: 'session', id: 'open' }, { start: true });
     lease.release();

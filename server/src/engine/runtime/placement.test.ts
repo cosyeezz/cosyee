@@ -183,6 +183,23 @@ describe('账号放置', () => {
     expect(f.registry.gate.holders(ref)).toEqual([]);
   });
 
+  it('未预热的虚拟机会话清单也按客体解析，文件和图片映射而正文不改写', async () => {
+    const f = setup();
+    const engine = await f.registry.get(ref.type);
+    const s = await engine.open({ cwd });
+    const mcp = vi.fn(async () => []);
+    Object.assign(f.registry.resources, { liveInventoryOnly: true, mcp });
+    await engine.mcp({ sessionId: s.sessionId });
+    expect(mcp).toHaveBeenCalledWith(expect.objectContaining({ paths }), null);
+    const file = join(cwd, 'file'), image = join(cwd, 'image.png');
+    await s.send({ messageId: 'mixed', content: [
+      { type: 'file', path: file }, { type: 'image', path: image }, { type: 'text', text: image },
+    ] });
+    expect(f.lastRequest()?.messages[0].content).toEqual([
+      { type: 'file', path: paths.toGuest(file) }, { type: 'image', path: paths.toGuest(image) }, { type: 'text', text: image },
+    ]);
+  });
+
   it('资源已声明只读挂载项目目录时，不再追加可写挂载', async () => {
     const f = setup();
     const readonly = { host: cwd, guest: paths.toGuest(cwd), mode: 'ro' as const };
@@ -264,6 +281,54 @@ describe('账号放置', () => {
     } finally { await networks.close(); }
   });
 
+  it('命令行待更新时后台读取保留旧值，同时加入的真实发送自己打开', async () => {
+    const f = setup();
+    const engine = await f.registry.get(ref.type);
+    const stale = fault('vm_not_running', '虚拟机命令行待更新');
+    f.open.mockRejectedValueOnce(stale);
+    expect(await engine.modelsIfAvailable()).toBeNull();
+    f.open.mockRejectedValueOnce(stale);
+    expect(await engine.quota()).toBeNull();
+    let reject!: (e: Error) => void;
+    f.open.mockImplementationOnce(() => new Promise((_, no) => { reject = no; }));
+    const read = engine.modelsIfAvailable();
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledTimes(3));
+    const acquire = vi.spyOn(f.registry.options.sandbox!.vmUse, 'acquire');
+    const sent = engine.open({ cwd }).then(s => s.send({ messageId: 'one', content: [{ type: 'text', text: 'x' }] }));
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledWith(expect.objectContaining({ id: expect.stringContaining('site-join:') }), { start: true }));
+    reject(stale);
+    expect(await read).toBeNull();
+    await sent;
+    expect(f.starts).toHaveLength(1);
+    expect(f.open.mock.calls.map(([o]) => o.startVm)).toEqual([false, false, false, undefined]);
+  });
+
+  it('真实发送正在更新命令行时，后台读取不等待；不更新时共用同一沙箱', async () => {
+    const f = setup();
+    const engine = await f.registry.get(ref.type);
+    const real = f.open.getMockImplementation()!;
+    let update!: () => void;
+    let ready!: () => void;
+    f.open.mockImplementationOnce(async spec => {
+      update = spec.onCliUpdate!;
+      await new Promise<void>(done => { ready = done; });
+      return real(spec);
+    });
+    const sent = engine.open({ cwd }).then(s => s.send({ messageId: 'one', content: [{ type: 'text', text: 'x' }] }));
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledOnce());
+    // 只是普通打开时读取照旧等同一沙箱，开始更新后立即按读不到返回。
+    const before = engine.modelsIfAvailable();
+    expect(await Promise.race([before.then(() => 'done'), new Promise(r => setTimeout(r, 30, 'waiting'))])).toBe('waiting');
+    update();
+    expect(await before).toBeNull();
+    expect(await engine.quota()).toBeNull();
+    ready();
+    await sent;
+    expect(f.starts).toHaveLength(1);
+    expect(await engine.modelsIfAvailable()).not.toBeNull();
+    expect(f.open).toHaveBeenCalledOnce();
+  });
+
   it('虚拟机直连进沙箱；本机目标不受残留虚拟机出口信息影响，未选网络阻断', async () => {
     const f = setup();
     const direct = { mode: 'direct', placement: 'vm', state: 'ok' } as const;
@@ -301,6 +366,10 @@ describe('账号放置', () => {
     const f = setup();
     f.open.mockRejectedValueOnce(new Error('offline'));
     await expect(f.p.driver(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED', message: '沙箱或网络出口不可用' });
+    f.open.mockRejectedValueOnce(fault('VM_CLI_REQUIRED', '虚拟机命令行需要安装'));
+    await expect(f.p.driver(ref)).rejects.toMatchObject({
+      code: 'VM_CLI_REQUIRED', error: { detail: { setup: { need: 'vm', type: ref.type } } },
+    });
     f.open.mockRejectedValueOnce(fault('ENGINE_UNAVAILABLE', '虚拟机 CLI 安装或校验失败'));
     await expect(f.p.driver(ref)).rejects.toMatchObject({
       code: 'EGRESS_BLOCKED', message: '沙箱或网络出口不可用：虚拟机 CLI 安装或校验失败',

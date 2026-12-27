@@ -33,7 +33,7 @@ import {
 import { EngineFault, fault } from '../engine/contract.js';
 import { HttpError, ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE } from '../workspaces.js';
 import { AccountRefusal } from './refusal.js';
-import { isIsolatedDir } from './isolated.js';
+import { ownsVmDirectory } from './isolated.js';
 import { requireAccount, writeGroup, writeMaxRuns, writeShown, type UpdateLimit } from './manageMutations.js';
 import { AccountBusyFault } from './types.js';
 import { groupOf } from './account-snapshot.js';
@@ -59,7 +59,7 @@ import {
   type ReplaceCheckTarget,
   type VmBoundRoute,
 } from './loginFlow.js';
-import { ROUTE_HOST_ONLY_ENGINES, type RouteResolver } from './route.js';
+import type { RouteResolver } from './route.js';
 import type { AccountAdapter, AdapterLoginOutcome } from './types.js';
 
 export { AccountBusyFault, getLoginInProgressInfo, LoginInProgressFault, withNetworkBindingRollback };
@@ -85,8 +85,6 @@ export interface AccountFacadeBaseDeps extends NetworkBindingOps {
   routeResolver: RouteResolver;
   /** 虚拟机生命周期（必填，用于登录、换位置时检查目标目录） */
   vmLifecycle: VmLifecycle | Pick<VmLifecycle, 'acquire' | 'start' | 'status'>;
-  /** 只能本机运行的引擎名单，默认取 7b 的 ROUTE_HOST_ONLY_ENGINES */
-  hostOnlyEngines?: ReadonlySet<string>;
   /** 检查账号当前占用情况（必填，用于停用、移除、重复替换与换位置前检查） */
   checkUsage: (key: AccountKey, record: AccountRecord) => AccountUsage;
   /** 停用/启用引起委派默认变更后的通知回调（必填，对应 http.ts 旧逻辑） */
@@ -214,7 +212,6 @@ function isVisibleActiveRow(row: AccountRecord): boolean {
 }
 
 export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
-  const hostOnly = deps.hostOnlyEngines ?? ROUTE_HOST_ONLY_ENGINES;
   const machineId = deps.machineId ?? DEFAULT_MACHINE;
   const cleanupTimeoutMs = deps.cleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS;
   const accountLocks = new AccountLockPool();
@@ -311,7 +308,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
   function toView(snap: ReturnType<AccountDatabase['snapshot']>, row: AccountRecord, kind: AccountKind): ManagedAccountView {
     const adapter = adapterOfKind(kind);
-    const caps = adapter.capabilities(hostOnly);
+    const caps = adapter.capabilities();
     const { route, problem } = resolveRouteForRow(row, kind);
     const delegateDefaults = delegateGroupsOf(snap, row);
     const reloginProblem = adapter.reloginProblem(row.id);
@@ -382,7 +379,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       }
     } else {
       const kind = spec.expectedKind ?? resolveKind(row);
-      const caps = adapterOfKind(kind).capabilities(hostOnly);
+      const caps = adapterOfKind(kind).capabilities();
       if (row.id === 'default') {
         if (!(caps.canMoveLocalDefault && row.removedAt === null && row.hiddenIdentity !== undefined)) {
           return { status: 'changed', reason: '目标位置的本机默认账号状态已变化，无法恢复' };
@@ -407,7 +404,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
 
     if (spec.requireMovableDefault && row.id === 'default') {
       const kind = spec.expectedKind ?? resolveKind(row);
-      if (!adapterOfKind(kind).capabilities(hostOnly).canMoveLocalDefault) {
+      if (!adapterOfKind(kind).capabilities().canMoveLocalDefault) {
         return { status: 'changed', reason: '该类型的本机默认账号不支持替换或换位置' };
       }
     }
@@ -441,11 +438,11 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   function capabilities(kind: AccountKind): AccountCapabilities;
   function capabilities(kind?: AccountKind): Record<AccountKind, AccountCapabilities> | AccountCapabilities {
     if (kind !== undefined) {
-      return adapterOfKind(kind).capabilities(hostOnly);
+      return adapterOfKind(kind).capabilities();
     }
     const all = {} as Record<AccountKind, AccountCapabilities>;
     for (const k of ACCOUNT_KINDS) {
-      all[k] = adapters[k].capabilities(hostOnly);
+      all[k] = adapters[k].capabilities();
     }
     return all;
   }
@@ -599,7 +596,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const opts = rest[0];
     const { row, kind } = findActiveRecord(accountId, opts?.kind);
     const adapter = adapterOfKind(kind);
-    const caps = adapter.capabilities(hostOnly);
+    const caps = adapter.capabilities();
     const declared = caps.actions.some(spec => spec.name === action);
     if (!declared) {
       throw fault('UNSUPPORTED', `账号类型 ${kind} 未声明动作 ${action}`);
@@ -649,7 +646,6 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   const loginManager = new LoginFlowManager({
     db: deps.db,
     getAdapter: adapterOfKind,
-    hostOnlyEngines: hostOnly,
     vmLifecycle: deps.vmLifecycle,
     loginTargets: deps.loginTargets,
     checkRoute: deps.checkRoute,
@@ -736,7 +732,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     assertNotDisposed();
     const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
     const adapter = adapterOfKind(resolvedKind);
-    const caps = adapter.capabilities(hostOnly);
+    const caps = adapter.capabilities();
     if (!caps.places.includes(targetRoute.place)) {
       throw fault('UNSUPPORTED', caps.vmUnavailableReason ?? `该账号类型不支持在 ${targetRoute.place} 运行`);
     }
@@ -1104,7 +1100,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     confirmInitialPlace(id, place, kind) {
       const { row } = findActiveRecord(id, kind);
       if (row.place) throw fault('CONFLICT', '账号已选择运行位置');
-      if (place !== (isIsolatedDir(row.dir, ACCOUNT_KIND_ENGINE[kind]) ? 'vm' : 'host')) throw new HttpError(400, '账号目录与运行位置不符');
+      if (place !== (ownsVmDirectory(kind, row.dir) ? 'vm' : 'host')) throw new HttpError(400, '账号目录与运行位置不符');
       if (!deps.db.seedPlaces([{ key: { family: row.family, id }, place }])) throw fault('CONFLICT', '账号位置已变化');
     },
     createDisplayGroup: (family, name) => writeGroup(deps.db, { op: 'create', family, name }),
@@ -1115,7 +1111,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     modelMapOptions(query, signal) {
       if ('kind' in query) {
         findActiveRecord(query.id, query.kind);
-        if (!adapters[query.kind].capabilities(hostOnly).actions.some(a => a.name === 'model-map')) throw fault('UNSUPPORTED', '不支持模型映射');
+        if (!adapters[query.kind].capabilities().actions.some(a => a.name === 'model-map')) throw fault('UNSUPPORTED', '不支持模型映射');
       }
       return deps.management.modelMapOptions(query, signal);
     },

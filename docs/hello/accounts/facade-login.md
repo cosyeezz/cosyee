@@ -21,6 +21,7 @@ paths:
 # 账号门面、登录流程与暂存清理
 
 - `server.ts` 通过 `assembleAccountManagement` 建一份门面和一套管理路由。没有拓扑时仍能管理本机账号；`accountNetwork` 拒绝虚拟机登录目标和绑定写入，绑定读取返回不可读，不自动改成本机或直连。正常启动时门面必传同一 `TopologyService` 的 `loginTargets`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding` 和 `clearNetworkBinding`。本机只登记，不核验虚拟机。虚拟机在已有登录占用下核验出口；分配目录后登记，协议完成或终止立即释放，重复确认不保留沙箱。仅登录启动器和登录浏览器读临时映射，普通位置解析与账号列表不读。原账号的会话、网络分组不随尝试变化。
+- 七类账号适配器必填 `vmLogin(method)`，声明命令和参数、目录挂载与环境、回传端口、登录页位置；只写配置的 API 子账号返回 `null`。声明不代表开放：`supportsVm` 仍挡住 Codex、Pi、CodeBuddy、DeepSeek。门面只在虚拟机尝试登记 `execution`，仅 `browser: 'vm'` 设置 `openIn`。`loginSandbox.start(type,id,signal,args?)` 按本次登记复用专用 Link，`profile` 也在同一沙箱读取；撤销登记即停止回传，不代表进程已经退出，原占用和 `stopping` 仍等进程收尾。
 - Claude、Agy、Kiro 的虚拟机登录使用登录专用沙箱，挂载登记目录。登录页必须在登记后调用 `beginLogin`，身份绑定本次临时出口，不能跨重试复用。未登记拒绝启动。Claude 和 Kiro 不再先建待登录账号。Kiro 虚拟机登录只保留执行中的进程和取消句柄，`KiroAttempt` 用门面流程编号回报等待状态，重登前核对运行位置与目录，失败等进程退出后恢复凭据。
 - 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），写库失败按旧分组补偿；并发变化则拒绝覆盖并报警。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
 
@@ -41,7 +42,7 @@ paths:
 
 - 登录方式逐项声明 `authCode`，Claude 可选、Agy 必填，其他方式无独立授权码框。设备码给用户查看，不是让用户填回。等待输入以 `waiting.input` 为准（Kiro 社交登录为 callback），`openIn` 指定虚拟机浏览器身份。`LoginFlowSummary.mine` 由 HTTP 层按发起者补充，门面不识别客户端。字段可限制位置、下发默认值、提示及折叠选项；是否允许重登看账号行 `reloginProblem`，由适配器按账号提供长期原因，门面脱敏后下发，不按类型推断，也不把临时占用当成长久限制。安装进度只读 `install.percent`，没有实测值时为 `null`。
 
-- **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 定义服务端适配器契约（含 `defaultAccountDir()`）、`AccountBusyFault` 与 `resolveSupportedPlaces`（唯一读取 7b `ROUTE_HOST_ONLY_ENGINES`），无转出、无两份定义。
+- **共用与服务端类型**：对外类型与无环境依赖常量统一位于 `shared/src/manage.ts`（经 `shared/src/index.ts` 导出），包含 8 种 `AccountKind`、`ACCOUNT_KIND_FAMILY`、`ACCOUNT_KIND_ENGINE`、`ACCOUNT_KIND_CONTINUITY`、`AccountPlace`、`Route`、`AccountCapabilities`、`AccountActionPayloadMap`、`LoginFlowStatus/View/Summary/Event`、`LoginInProgressInfo`、`RouteChangeResult`（含 `duplicate` 分支）、`RouteChangeOptions` 等；`server/src/accounts/types.ts` 定义服务端适配器契约（含 `defaultAccountDir()`）、`AccountBusyFault` 与 `resolveSupportedPlaces`（经 `ACCOUNT_KIND_ENGINE` 查 `MAIN_ENGINES` 的 `vm` 声明，未开放时返回本机限制原因；适配器不接收额外名单），无转出、无两份定义。
 - **备注清洗**：`accounts/label.ts` 的 `cleanLabel` 是唯一规则（压成一行、去首尾空白、最多 40 字），各管理器和门面提交都用它，与账号库校验上限一致。
 - **管理器装配**：`adapters/managers.ts` 的 `createManagerAdapterDeps` 连接现有管理器、`cliModels`、`engineModels` 和账号观测。额度按需调用 `AccountService.refresh` 后读取已有观测及采样时间，不自行采集。清空显式默认走管理器串行写入及通知，Codex 切回本机默认。Kiro 必传 `accounts.accountDb`、`accounts.loginCommitted(id, relogin)`。新增后重置提供方；重登由账号代次变化作废令牌和提供方，提交回调重置两个引擎并刷新投影、登录缓存和账号通知。混合位置下的旧服务级 `isolated` 判断仍待 7b 按账号位置替换。
 - **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调及有额度类型的 `fetchRawQuota`），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。

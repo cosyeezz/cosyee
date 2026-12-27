@@ -11,6 +11,13 @@ export interface PiCompactionModel {
   contextWindow: number | null;
 }
 
+export function piSite(a: Parameters<typeof homeSite>[0], sandbox: boolean) {
+  const site = homeSite(a, sandbox, '.pi/agent');
+  site.env = { PI_CODING_AGENT_DIR: site.home, PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0',
+    ...(a.provider && { COSYEE_PI_PROVIDER: a.provider }) };
+  return site;
+}
+
 export function createPiAdapter(o: AdapterOptions & {
   legacySessions?: string;
   takeReminders?(accountId: string, sessionId: string): Promise<string[]> | string[];
@@ -25,12 +32,7 @@ export function createPiAdapter(o: AdapterOptions & {
   noteAuth?(accountId: string, payload: { ok: true } | { ok: false; message: string }): Promise<void> | void;
 }) {
   const pi = adapter('pi',
-    { ...o, quota: undefined }, (a, sandbox) => {
-      const site = homeSite(a, sandbox, '.pi/agent');
-      site.env = { PI_CODING_AGENT_DIR: site.home, PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0',
-        ...(a.provider && { COSYEE_PI_PROVIDER: a.provider }) };
-      return site;
-    }, async (ctx, cli) => createPiDriver(ctx, cli));
+    { ...o, quota: undefined }, piSite, async (ctx, cli) => createPiDriver(ctx, cli));
   const hostCall = pi.hostCall;
   pi.hostCall = async (op, payload, ctx) => {
     if (op === 'prepare') {

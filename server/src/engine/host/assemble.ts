@@ -16,6 +16,7 @@ import { createCodeBuddyHost } from '../adapters/codebuddy/host.js';
 import { createCodeBuddyAdapter } from '../adapters/codebuddy/index.js';
 import { createDshHost } from '../adapters/dsh/host.js';
 import { createDshAdapter } from '../adapters/dsh/index.js';
+import { AccountSites } from '../adapters/claude/accounts.js';
 import { loginSandbox } from '../../accounts/loginSandbox.js';
 import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
 import { drainCleanup } from '../runtime/cancellation.js';
@@ -482,11 +483,8 @@ export function createLocalDualRuntime(o: LocalDualOptions): LocalDualRuntime {
       });
     });
   }
-  const login = loginSandbox(machine, routing?.sandbox, accounts);
   return { registry, store, nativeId, evidence,
-    claudeLogin: login.claude(claude),
-    ...(agyAdapter && { agyLogin: login.agy.bind(login, agyAdapter) }),
-    ...(kiroAdapter && { kiroLogin: login.kiro.bind(login, kiroAdapter) }),
+    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts }), async type => (await registry.get(type)).adapter),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, () => switchAccount(id, from, to, restore)),

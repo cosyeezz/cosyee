@@ -11,8 +11,10 @@ import {
 } from '@cosyee/shared';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
+import { createAgyAdapter as createEngineAdapter } from '../../engine/adapters/agy/index.js';
+import { agyLoginArgs, agyLoginEnv } from '../../engine/adapters/codex/common/host.js';
 import { agyAccountsRoot } from '../../paths.js';
-import { isolatedAccountsRoot } from '../isolated.js';
+import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
   type AccountAdapter,
@@ -43,9 +45,20 @@ export function createAgyAdapter(deps: AgyAdapterDeps): AccountAdapter {
 
   return {
     kind,
+    vmLogin: () => ({
+      command: kind, browser: 'vm', port: null,
+      async site(t) {
+        const engine = createEngineAdapter({ machine: t.machine, accounts: { list: () => ({ list: [] }),
+          accountFor: id => id === t.accountId ? { dir: t.dir, generation: t.generation } : null } });
+        const site = await engine.site(t.accountId, 'sandbox');
+        Object.assign(site.env, agyLoginEnv);
+        return site;
+      },
+      args: site => agyLoginArgs(site.home),
+    }),
     family,
-    capabilities(hostOnlyEngines): AccountCapabilities {
-      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind, hostOnlyEngines);
+    capabilities(): AccountCapabilities {
+      const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
       return {
         kind,
         family,
@@ -75,7 +88,7 @@ export function createAgyAdapter(deps: AgyAdapterDeps): AccountAdapter {
     },
     rootDir(place) {
       if (deps.rootDir) return deps.rootDir(place);
-      return place === 'vm' ? isolatedAccountsRoot(family) : agyAccountsRoot();
+      return place === 'vm' ? vmAccountRoot(kind) : agyAccountsRoot();
     },
     defaultAccountDir() {
       throw fault('UNSUPPORTED', 'Antigravity 账号不支持本机默认账号目录');

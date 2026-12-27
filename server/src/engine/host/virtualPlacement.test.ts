@@ -1,7 +1,8 @@
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from '../../accounts/route.js';
+import { isMainEngineId, supportsVm } from '@cosyee/shared';
+import { createRouteResolver } from '../../accounts/route.js';
 import type { TopologyService } from '../../egress/topology.js';
 import type { VmLifecycle } from '../../vm/lifecycle.js';
 import type { AccountGate, GuestInstall, VmHost } from '../contract.js';
@@ -98,7 +99,7 @@ function bindings(bound: Record<string, string>, places?: Record<string, 'host' 
   } as unknown as TopologyService;
   const vm = { paths: {}, onState: vi.fn(() => () => {}) } as unknown as VmHost;
   const route = createRouteResolver({
-    placeOf: ref => places ? (places[ref.type] ?? null) : (ROUTE_HOST_ONLY_ENGINES.has(ref.type) ? 'host' : 'vm'),
+    placeOf: ref => places ? (places[ref.type] ?? null) : (isMainEngineId(ref.type) && !supportsVm(ref.type) ? 'host' : 'vm'),
     bindings: topology.bindings,
   });
   const { routing } = virtualPlacement(vm, topology, {} as AccountGate, { codex: '1.2.3', pi: '4.5.6' }, topology.lifecycle as VmLifecycle, route);
@@ -112,7 +113,8 @@ const hostOk = [null, { mode: 'direct', placement: 'host', label: '直连', stat
 
 it('虚拟机账号没配置网络时阻断，四类本机引擎始终走本机直连', () => {
   const at = bindings({});
-  for (const type of ['claude', 'agy', 'kirocli', 'unknown']) expect(at(type)).toEqual(blocked);
+  for (const type of ['claude', 'agy', 'kirocli']) expect(at(type)).toEqual(blocked);
+  expect(at('unknown')[1]).toMatchObject({ state: 'blocked', reason: '未登记的引擎类型' });
   for (const type of ['codex', 'pi', 'codebuddy', 'dsh']) expect(at(type)).toEqual(hostOk);
 });
 
@@ -122,7 +124,8 @@ it('四类本机引擎（codex/pi/codebuddy/dsh）在本机运行，其余类型
     // 虚拟机直连的故障状态不影响在本机运行的账号。
     expect(at(type)).toEqual(hostOk);
   }
-  for (const type of ['claude', 'agy', 'kirocli', 'unknown']) {
+  expect(at('unknown')[1]).toMatchObject({ state: 'blocked', reason: '未登记的引擎类型' });
+  for (const type of ['claude', 'agy', 'kirocli']) {
     expect(at(type)).toEqual([DIRECT_NAMESPACE_ID, { mode: 'direct', placement: 'vm', state: 'fault' }]);
   }
 });

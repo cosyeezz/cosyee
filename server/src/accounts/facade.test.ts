@@ -5,6 +5,9 @@ import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ACCOUNT_KINDS,
+  ACCOUNT_KIND_ENGINE,
+  MAIN_ENGINE_IDS,
+  supportsVm,
   ACCOUNT_KIND_FAMILY,
   type AccountFamily,
   type AccountKind,
@@ -17,7 +20,7 @@ import {
 import { EngineFault, fault, type VmHost, type VmStatus } from '../engine/contract.js';
 import { sanitize } from '../workspaces.js';
 import { createVmLifecycle, type VmLease, type VmLifecycle } from '../vm/lifecycle.js';
-import type { DefaultAdaptersDeps } from './adapters/index.js';
+import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
 import {
   createAccountFacade,
   getLoginInProgressInfo,
@@ -40,7 +43,7 @@ import { API_FILE } from './api-config.js';
 import { replaceAuthFiles } from './fs.js';
 import { sanitizeLoginMessage } from './loginFlow.js';
 import { cleanupStagingDirs, commitStagedAccount, hasStagingMarker, LOGIN_STAGING_MARKER } from './loginStaging.js';
-import { createRouteResolver, ROUTE_HOST_ONLY_ENGINES } from './route.js';
+import { createRouteResolver } from './route.js';
 import type {
   AdapterLoginContext,
   AdapterLoginHandle,
@@ -516,6 +519,33 @@ afterEach(async () => {
   }
 });
 
+it('七类引擎均声明登录环境，能否启动只由登记表决定', () => {
+  const root = createTempDir(), db = createMemoryDb();
+  tempRoots.push(root); openDbs.push(db);
+  const adapters = createDefaultAdapters(createFullAdapterDeps(root, db));
+  const types = new Set<string>();
+  for (const kind of ACCOUNT_KINDS) {
+    const adapter = adapters[kind];
+    const type = ACCOUNT_KIND_ENGINE[kind];
+    expect(adapter.capabilities().places.includes('vm')).toBe(supportsVm(type));
+    if (kind === 'api') { expect(adapter.vmLogin('apiKey')).toBeNull(); continue; }
+    types.add(type);
+    for (const method of adapter.capabilities().loginMethods) {
+      const spec = adapter.vmLogin(method.id)!;
+      expect(spec.command).toBeTruthy();
+      expect(spec.site).toBeTypeOf('function');
+      expect(spec.args).toBeTypeOf('function');
+      expect(['vm', 'host', 'none']).toContain(spec.browser);
+      expect(spec.port).toBeDefined();
+      if (supportsVm(type)) expect(spec).toMatchObject({ browser: 'vm', port: null });
+    }
+  }
+  expect(types).toEqual(new Set(MAIN_ENGINE_IDS));
+  expect(adapters.codex.vmLogin('chatgpt')).toMatchObject({ port: 1455, browser: 'host' });
+  expect(adapters.codex.vmLogin('deviceAuth')?.port).toBeNull();
+  expect(adapters.codex.vmLogin('apiKey')?.port).toBeNull();
+});
+
 it('跨族同 ID 不共享委派默认和当前账号', () => {
   const root = createTempDir(), db = createMemoryDb();
   tempRoots.push(root); openDbs.push(db);
@@ -885,7 +915,7 @@ describe('真实管理器延迟提交', () => {
 });
 
 describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B1/B5）', () => {
-  it('B1/B5：capabilities 完整暴露各类型登录方式与字段、canMoveLocalDefault、ROUTE_HOST_ONLY_ENGINES 与强类型 runAction', async () => {
+  it('B1/B5：capabilities 完整暴露各类型登录方式与字段、canMoveLocalDefault、引擎位置与强类型 runAction', async () => {
     const db = createMemoryDb();
     openDbs.push(db);
     const root = createTempDir();
@@ -912,7 +942,7 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     const caps = facade.capabilities();
     expect(Object.keys(caps).sort()).toEqual([...ACCOUNT_KINDS].sort());
     for (const hostOnlyKind of ['codex', 'pi', 'dsh', 'codebuddy'] as const) {
-      expect(ROUTE_HOST_ONLY_ENGINES.has(hostOnlyKind)).toBe(true);
+      expect(supportsVm(hostOnlyKind)).toBe(false);
       expect(caps[hostOnlyKind].places).toEqual(['host']);
       expect(caps[hostOnlyKind].vmUnavailableReason).toBeTruthy();
     }

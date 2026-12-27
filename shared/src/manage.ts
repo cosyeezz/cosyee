@@ -1,6 +1,7 @@
 // 账号管理页与账号门面共享的纯类型与无环境依赖常量（不依赖 Node 或具体宿主实现）。
 import type {
   AccountFamily,
+  MainEngineId,
   AccountLoginPrompt,
   AccountUsage,
   ApiModelMap,
@@ -62,8 +63,8 @@ export const ACCOUNT_KIND_FAMILY: Readonly<Record<AccountKind, AccountFamily>> =
   dsh: 'dsh',
 };
 
-/** 对外类型 → 7b 引擎名映射，用于读取 ROUTE_HOST_ONLY_ENGINES */
-export const ACCOUNT_KIND_ENGINE: Readonly<Record<AccountKind, string>> = {
+/** 对外类型 → 引擎登记表键。 */
+export const ACCOUNT_KIND_ENGINE: Readonly<Record<AccountKind, MainEngineId>> = {
   claude: 'claude',
   api: 'claude',
   kiro: 'kirocli',

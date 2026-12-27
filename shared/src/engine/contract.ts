@@ -32,6 +32,7 @@ export type EngineErrorCode =
   | 'MODEL_UNAVAILABLE'
   /** CLI 没装、版本不符、启动失败 */
   | 'ENGINE_UNAVAILABLE'
+  | 'VM_CLI_REQUIRED'
   /** 绑定了 Namespace 但没有节点或出口故障；绝不改走直连 */
   | 'EGRESS_BLOCKED'
   | 'UNSUPPORTED'
