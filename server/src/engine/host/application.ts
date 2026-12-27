@@ -262,9 +262,15 @@ export class DualApplication {
     await this.local.switchAccount(id, from, to, restore);
   }
 
+  /** 停止新投递，保留存储供在途回执和换号回滚收尾。 */
+  stopDelivery(): void {
+    this.shutdown.abort();
+    this.runtime?.mailbox.dispose();
+  }
+
   dispose(): Promise<void> {
     this.disposed = true;
-    this.shutdown.abort();
+    this.stopDelivery();
     return this.disposal ??= this.closeOwners();
   }
 

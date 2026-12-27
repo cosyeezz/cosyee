@@ -805,6 +805,28 @@ describe('SessionMailbox', () => {
     await box.whenIdle('s');
     expect(sent).toEqual(['old', 'new']);
   });
+  it.each([false, true])('首次遇到虚拟机会话才探测一次，迟到的结果不覆盖推送（有推送=%s）', async pushed => {
+    const probe = deferred<VmStatus>();
+    const status = vi.fn(() => probe.promise);
+    let emit!: (status: VmStatus) => void;
+    const env = mailboxVmEnv({ usesVm: id => id !== 'host', host: { status, onState(cb) { emit = cb; return vi.fn(); } } });
+    const waiting = vi.fn();
+    const off = env.onReady!(vi.fn(), waiting);
+    expect(env.needsWait('host')).toBe(false);
+    expect(status).not.toHaveBeenCalled();
+    expect(env.needsWait('vm-a')).toBe(false);
+    expect(env.needsWait('vm-b')).toBe(false);
+    expect(status).toHaveBeenCalledTimes(1);
+    if (pushed) emit({ kind: 'wsl2', state: 'running' });
+    probe.resolve({ kind: 'wsl2', state: 'starting' });
+    await probe.promise;
+    expect(env.needsWait('vm-a')).toBe(!pushed);
+    expect(env.needsWait('host')).toBe(false);
+    expect(waiting).toHaveBeenCalledTimes(pushed ? 0 : 1);
+    expect(status).toHaveBeenCalledTimes(1);
+    off();
+  });
+
   it('停机时 prepare 触发按需启动，starting 推送等待且可撤回，running 只发剩余原件一次', async () => {
     const store = openStore(path.join(createTempDir(), 'engine.db'));
     saveSessionRecord(store, 'vm');

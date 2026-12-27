@@ -1150,7 +1150,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (enabled) lane.applyHoldSync(sessionId, 'restart');
         else if (!draining || drainReason !== 'restart') lane.releaseSync(sessionId, 'restart');
       }
-      if (compaction.active) compaction.recover();
+      if (previous && !enabled && !draining && (compaction.active || compaction.injecting)) compaction.recover();
     },
     setDraining(enabled, reason) {
       const previous = draining && drainHold(drainReason);
@@ -1163,7 +1163,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       }
       if (!enabled) forced = false;
       stopping = enabled && reason === 'handoff';
-      if (compaction.active) compaction.recover();
+      if (previous && !enabled && !holding && (compaction.active || compaction.injecting)) compaction.recover();
       if (stopping) void main.holdForHandoff().then(stopAtBoundary, error => report('交接', error));
     },
     clearHeldForRestart() {

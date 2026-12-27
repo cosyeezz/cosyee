@@ -301,7 +301,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   override dispose(): void {
+    if (this.disposed) return;
     super.dispose();
+    this.credentials.clear();
     this.pumpAgain.clear();
     this.unsubEnv?.();
   }
@@ -312,6 +314,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const targets = sessionId ? [sessionId] : this.collectTrackedSessions();
     for (const sid of targets) {
       if (this.disposed) return;
+      if (this.isIsolated(sid)) continue;
       try {
         const needs = this.liveEnvNeedsWait(sid);
         const hasRecordedEnv = this.recordedHoldReasons(sid).includes('env');
@@ -332,6 +335,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const targets = sessionId ? [sessionId] : this.collectTrackedSessions();
     for (const sid of targets) {
       if (this.disposed) return;
+      if (this.isIsolated(sid)) continue;
       try {
         if (this.liveEnvNeedsWait(sid)) continue;
       } catch (e) {
@@ -354,7 +358,17 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   get gateClosed() { return this.closed; }
   protected override canStartSystem() { return !this.closed; }
-  protected override canPump(id: string) { return !this.closed && !this.routes.has(id); }
+  protected override canPump(id: string) { return !this.closed && !this.routes.has(id) && !this.isIsolated(id); }
+
+  // 只隔离当前进程，保留原件，修复数据并重启后重新规划。
+  private readonly isolated = new Set<string>();
+  isIsolated(id: string) { return this.isolated.has(id); }
+  isolate(id: string) {
+    if (this.isolated.has(id)) return;
+    this.isolated.add(id);
+    this.invalidateRecovery(id);
+    this.logger.warn(`[mailbox] ${this.sessionError(id)} (${id})`);
+  }
 
   async startup(queuesDir: string, plan: () => ReadonlyMap<string, StartupRoute> | Promise<ReadonlyMap<string, StartupRoute>>) {
     if (!this.closed || this.starting || this.disposed) throw new Error('信箱已启动、正在启动或已关闭');
@@ -379,6 +393,11 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       for (const id of pending) this.wakeHead(id);
       return { files, sends };
     } finally { this.starting = false; }
+  }
+
+  /** 在线系统头失联后与断电恢复走同一放行点：先结清，再由主宿主按原绑定准备。 */
+  awaitSettlement(id: string) {
+    if (!this.disposed && !this.closed && !this.routes.has(id) && this.hasBlockedDelivery(id)) this.routes.set(id, 'recovery');
   }
 
   allowSession(id: string, route: 'staggered' | 'recovery'): boolean {
@@ -711,9 +730,11 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.systemHeads.delete(id);
     this.afterSystem.delete(id);
     this.routes.delete(id);
+    this.isolated.delete(id);
     this.earlyUsers.delete(id);
     this.invalidateRecovery(id);
     this.sessionHolds.delete(id);
+    this.flowHolds.delete(id);
     this.itemErrors.delete(id);
     for (const [attempt, session] of this.awaitingStart) if (session === id) this.awaitingStart.delete(attempt);
   }
@@ -766,11 +787,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   hasPending(sessionId: string): boolean {
-    return this.store.pending(sessionId, true, 1).length > 0 || this.store.receipts.hasPending(sessionId);
+    return this.isIsolated(sessionId) || this.store.pending(sessionId, true, 1).length > 0 || this.store.receipts.hasPending(sessionId);
   }
 
   /** 返回该会话当前第一条记录的错误原因（兼容上层汇总查询） */
   sessionError(sessionId: string): string | undefined {
+    if (this.isIsolated(sessionId)) return '会话数据损坏，已暂停投递，请修复后重启';
     const map = this.itemErrors.get(sessionId);
     if (!map || map.size === 0) return undefined;
     for (const err of map.values()) return err;
@@ -782,6 +804,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (!isNonEmptyString(m.sessionId)) throw new Error('sessionId 不能为空');
     if (!isNonEmptyString(m.messageId)) throw new Error('messageId 不能为空');
     if (typeof m.text !== 'string') throw new Error('消息正文必须是字符串');
+    if (this.isIsolated(m.sessionId)) throw new Error(this.sessionError(m.sessionId));
     const envWait = this.liveEnvNeedsWait(m.sessionId);
     const user = !m.source && !m.auto && !m.machine;
     let holds: HoldReason[] = [];
@@ -889,9 +912,16 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 返回包含完整暂扣原因、投递中/未决状态和逐条错误信息的队列明细。 */
   entries(sessionId: string): MailboxEntry[] {
-    const blocked = this.store.receipts.blocked(sessionId);
+    const isolated = this.isIsolated(sessionId);
     const blockedIds = new Set<string>();
     const out: MailboxEntry[] = [];
+    let blocked: Array<{ attempt: string; item: EngineQueueItem }>;
+    try { blocked = this.store.receipts.blocked(sessionId); }
+    catch (error) {
+      if (!isolated || !(error instanceof SyntaxError)) throw error;
+      // 未决组本身损坏时，不把组内其余原件误报为普通待投。
+      blocked = [];
+    }
 
     for (const { attempt, item } of blocked) {
       blockedIds.add(item.messageId);
@@ -906,10 +936,10 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       });
     }
 
-    const liveEnvWait = this.liveEnvNeedsWait(sessionId);
+    const liveEnvWait = !isolated && this.liveEnvNeedsWait(sessionId);
     const memHolds = this.sessionHolds.get(sessionId);
 
-    for (const item of this.store.pending(sessionId, true)) {
+    for (const item of isolated ? this.store.readableInputs(sessionId) : this.store.pending(sessionId, true)) {
       if (blockedIds.has(item.messageId)) continue;
       const reasons = new Set<HoldReason>(readItemHoldReasons(item));
       if (memHolds) {
@@ -1148,6 +1178,22 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.applyHoldSync(sessionId, reason);
   }
 
+  // 宿主流程跨实例。实例自身结束压缩或排空时，不能撤掉仍由宿主持有的同名扣。
+  private readonly flowHolds = new Map<string, Set<HoldReason>>();
+
+  setFlowHolds(id: string, next: Set<HoldReason>, wake = true) {
+    if (this.disposed || this.isIsolated(id)) return;
+    const previous = this.flowHolds.get(id);
+    if (next.size) this.flowHolds.set(id, next);
+    else this.flowHolds.delete(id);
+    for (const reason of next) if (!previous?.has(reason)) this.applyHoldSync(id, reason);
+    if (!previous) return;
+    for (const reason of previous) if (!next.has(reason)) {
+      if (wake) this.releaseSync(id, reason);
+      else this.clearHoldSync(id, reason);
+    }
+  }
+
   /** 同步写入暂扣（无 await），供 hold 与投递循环发现实时环境未就绪时原子登记 env 暂扣。 */
   applyHoldSync(sessionId: string, reason: HoldReason): void {
     if (this.disposed) return;
@@ -1199,6 +1245,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 只清掉一种暂扣记录，不安排投递 */
   clearHoldSync(sessionId: string, reason: HoldReason): void {
+    if (this.flowHolds.get(sessionId)?.has(reason)) return;
     const remainingSessionHolds = new Set(this.sessionHolds.get(sessionId));
     remainingSessionHolds.delete(reason);
     let changed = false;
@@ -1517,6 +1564,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
     if (this.generations.get(sessionId) !== token) return 'disposed';
 
+    if (this.disposed) return 'disposed';
     // 队首原件可能被反复唤醒；相同原因沿用本次进程的快照，不重复推送。
     if (prepared.status === 'deferred' && prepared.error && !prepared.holdReason &&
         this.getItemError(sessionId, item.messageId) === prepared.error) {

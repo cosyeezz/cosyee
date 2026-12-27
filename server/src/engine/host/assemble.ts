@@ -102,8 +102,18 @@ type Owner = { context: LocalDualContext; session: Session; unregister(): void; 
 // 仅在宿主已经开始准备环境时暂扣。停止、故障和缺安装仍走原启动/报错路径。
 export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mailboxVm']>): MailboxEnvPort {
   let waiting = false;
+  let probed = false;
+  let probe: (() => void) | undefined;
   return {
-    needsWait: id => waiting && usesVm(id),
+    needsWait(id) {
+      if (!waiting && probed) return false;
+      if (!usesVm(id)) return false;
+      if (!probed && probe) {
+        probed = true;
+        probe();
+      }
+      return waiting;
+    },
     onReady(notify, onWaiting) {
       let observed = false;
       const update = ({ state }: Awaited<ReturnType<typeof host.status>>) => {
@@ -115,8 +125,8 @@ export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mai
       };
       const off = host.onState(status => { observed = true; update(status); });
       // 探测可能晚于状态推送，不能用过期的 starting 覆盖 running。
-      void host.status().then(status => { if (!observed) update(status); }, () => {});
-      return () => { observed = true; off(); };
+      probe = () => { void host.status().then(status => { if (!observed) update(status); }, () => {}); };
+      return () => { observed = true; probe = undefined; off(); };
     },
   };
 }

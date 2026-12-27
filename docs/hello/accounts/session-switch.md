@@ -33,6 +33,7 @@ paths:
 ## 概要
 
 - [Agy / Pi / Codex 主会话账号](engine.md)由 SessionEngines 绑定，模型偏好按引擎和账号读取。[草稿选择](../engine/frontend.md)由 `rememberedDraftEngine` 恢复上次的引擎，没有有效记忆时回落 Claude。
+- 信箱按会话合并排空、换号和交接暂扣，不依赖旧进程存活。全局与单会话排空全部撤销后才解除重启暂扣。迁移转交接先加交接扣，再撤换号扣；不能安全回滚时保持暂停。关停取消投递准备和未兑现的恢复许可，旧进程退出不清接替者的运行标记。
 - [额度压缩](quota.md)复用 `performAccountSwitch`，切出和切回都禁止自动续跑、投递暂存消息和 Agy 迁移失败转交接。Agy 加载后还要核对实际模型，避免 `set_model` 被拒绝后沿用旧模型。Claude 原来跟随默认账号时切回后 `unbind`，续跑和释放暂存消息也保持隐式绑定。若默认账号在此期间改变则报错，避免用错账号。
 
 - Claude 会话绑定留在 `state.accounts.sessions[sid]`，由 `Accounts.bind / unbind / boundAccount` 管。`Accounts.resolve(sid)` **仅未绑定时**跟随生效 `active`。已绑定账号移除、隐藏、停用、失证或目录不符时保留原 id，解析失败报 409，须明确换号，不借默认账号发消息。仅在 Claude 本机历史分支（`Manager.fork`）中，来源会话无绑定、无 runner 且 `Accounts.resolveForFork` 找不到可用默认账号时，才可只复制历史，不绑账号、不启动进程。显式绑定失效仍报 409，拒绝复制。摘要用 `accountMissing` 提示原绑定不可用。草稿、重试、恢复和热进程下一次投递也要核实目标。

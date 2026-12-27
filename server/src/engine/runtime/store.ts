@@ -319,6 +319,19 @@ export class Store {
       : this.sql('SELECT * FROM operations WHERE s=? AND kind=? ORDER BY rowid').all(session, kind);
     return rows.map(r => ({ session: String(r.s), id: String(r.id), step: String(r.step), data: JSON.parse(String(r.data)) as T }));
   }
+  // 启动批量恢复不能让一条坏意图阻断其他会话；普通读写仍严格解析，禁止当作不存在。
+  recoveryIntents<T>(kind: string, isolate: (id: string) => void) {
+    const rows = this.sql('SELECT s,data FROM operations WHERE kind=? ORDER BY rowid').all(kind);
+    return rows.flatMap(row => {
+      const session = String(row.s);
+      try { return [{ session, data: JSON.parse(String(row.data)) as T }]; }
+      catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        isolate(session);
+        return [];
+      }
+    });
+  }
   *rawSendIntents() {
     // 分页读取，逐行解析，损坏的 JSON 不妨碍下一条。写事务开始前先结束 SELECT。
     let cursor = 0;
@@ -349,8 +362,8 @@ export class Store {
   /** 停止记录与后续外部输入可共存；启动只取是否存在，不加载整队正文。 */
   hasExternalInput(s: string) {
     return !!this.sql(`SELECT 1 FROM inputs WHERE s=? AND item IS NOT NULL
-      AND (json_extract(item,'$.meta.external')=1 OR json_extract(item,'$.source')='peer'
-        OR (json_extract(item,'$.source')='system' AND json_extract(item,'$.meta.auto')=1)) LIMIT 1`).get(s);
+      AND CASE WHEN json_valid(item) THEN json_extract(item,'$.meta.external')=1 OR json_extract(item,'$.source')='peer'
+        OR (json_extract(item,'$.source')='system' AND json_extract(item,'$.meta.auto')=1) ELSE 0 END LIMIT 1`).get(s);
   }
   pendingSessions() {
     return this.sql('SELECT s FROM inputs WHERE item IS NOT NULL UNION SELECT s FROM openings').all().map(row => String(row.s));
@@ -608,6 +621,12 @@ export class Store {
     const rows = through === undefined ? this.sql(this.heldQuery).all(s)
       : this.sql(this.heldQuery + ' AND rowid<=(SELECT rowid FROM inputs WHERE s=? AND id=?)').all(s, s, through);
     return rows.map(row => JSON.parse(String(row.item)));
+  }
+  // 仅用于已隔离会话的界面快照，不可据此投递或判断队列为空。
+  readableInputs(s: string): EngineQueueItem[] {
+    return this.sql(`SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND json_valid(item) AND NOT EXISTS (
+      SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state IN ('confirmed','reserved')
+    ) ORDER BY rowid`).all(s).map(row => JSON.parse(String(row.item)));
   }
   pending(s: string, forDelivery?: boolean, limit?: number): EngineQueueItem[] {
     const query = forDelivery

@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { ClaudeSession } from '../adapters/claude/session.js';
+import { fault } from '../contract.js';
 import { getProxyReadiness, setProxyReadiness } from '../../proxy/runtime.js';
 import { CONFIG, crashFixture, SID, until, untilTurn, type CrashFixtureOptions } from './crashFixture.js';
 
@@ -134,6 +136,33 @@ it('主会话换目录后保留的原件只报一次，撤回前不投递后项'
 
 const second = '33333333-3333-4333-8333-333333333333';
 
+it.each(['inputs', 'sessions', 'operations'])('启动隔离 %s 损坏的会话，保留原记录，其他会话照常投递', async table => {
+  const { f, h, box, accept, start } = setup();
+  await accept();
+  h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
+  h.bindAccount(second, 'a');
+  await box.accept({ sessionId: second, messageId: key, text: '正常', mode: 'later', config: CONFIG,
+    opening: { engine: 'claude', machine: 'local', accountId: 'a', cwd: h.cwd, isNew: true } });
+  const db = h.store['db'];
+  if (table === 'inputs') {
+    await accept('保留后项', second);
+    db.prepare('UPDATE inputs SET item=? WHERE s=? AND id=?').run('{broken', SID, key);
+  }
+  if (table === 'sessions') db.prepare('INSERT INTO sessions(id,data,version) VALUES(?,?,1)').run(SID, '{broken');
+  if (table === 'operations') db.prepare('INSERT INTO operations(s,kind,id,step,data) VALUES(?,?,?,?,?)').run(SID, 'handoff', key, 'writing', '{broken');
+  await start();
+  await until(() => f.received().includes('正常'));
+  expect(f.received()).toEqual(['正常']);
+  expect(h.stop?.state).toBe('stopped');
+  expect(box.sessionError(SID)).toMatch(/损坏/);
+  expect(box.hasOutstanding(SID)).toBe(true);
+  expect(box.queue(SID).map(item => item.text)).toEqual(table === 'inputs' ? ['保留后项'] : ['首条']);
+  expect(h.store.hasExternalInput(SID)).toBe(false);
+  const raw = table === 'inputs' ? 'SELECT item AS raw FROM inputs WHERE s=? ORDER BY rowid LIMIT 1' : table === 'sessions'
+    ? 'SELECT data AS raw FROM sessions WHERE id=?' : 'SELECT data AS raw FROM operations WHERE s=?';
+  expect(db.prepare(raw).get(SID)?.raw).toBe('{broken');
+});
+
 it('重启后普通消息错峰，只有导入暂扣的不占名额，用户可提前放行', async () => {
   const { h, box, start } = setup();
   const ids = [key, SID, second];
@@ -156,6 +185,84 @@ it('重启后普通消息错峰，只有导入暂扣的不占名额，用户可�
   expect(h.dual.hasOwner(id)).toBe(true);
   await until(() => allow.mock.calls.some(([sid, route]) => sid === id && route === 'staggered'));
 });
+
+it.each(['跨机', '会话间'])('%s重放先查永久受理记录，不校验新默认引擎或覆盖配置', async kind => {
+  const { h, f, accept } = setup();
+  await accept('原件');
+  h.sessionStore.setConfig(SID, CONFIG);
+  h.stops.set(SID, { kind: 'fatal', reason: '暂停', attempts: 0, state: 'stopped', at: Date.now() });
+  await h.state.idle();
+  const copy = f.crash();
+  await h.close();
+  const n = f.boot(copy, { manualMailbox: true });
+  n.bindAccount(SID, 'a');
+  await n.mainMailbox.start();
+  const changed = { ...CONFIG, engine: 'codex' as const };
+  const config = vi.spyOn(n.sessionStore, 'setConfig');
+  const replay = (msgId: string) => kind === '跨机'
+    ? n.manager.startPeerTurn({ sessionId: SID, text: '重放', msgId, cwd: n.cwd, config: changed, isNew: true,
+        peer: { machine: 'remote', sessionId: key, title: '来源' } })
+    : n.manager.deliverSessionMessage({ toId: SID, msgId, text: '重放', mode: 'later', createCwd: n.cwd,
+        handoffFrom: second, handoff: { engine: 'claude', account: '不存在', model: 'sonnet' } });
+  await replay(key);
+  expect(config).not.toHaveBeenCalled();
+  await until(() => f.received().length === 1);
+  await replay(key);
+  await n.dual.local.mailbox.whenIdle(SID);
+  expect(f.received()).toEqual(['原件']);
+  expect(n.sessionStore.configOf(SID)).toEqual(CONFIG);
+  if (kind === '跨机') await expect(replay(second)).rejects.toThrow();
+  await n.manager.shutdown();
+  await expect(replay(key)).rejects.toThrow('关闭');
+});
+
+it.each(['跨机', '会话间'])('%s重放时账号不可用，已受理的原件可见，新编号拒绝', async kind => {
+  const { h, f, box, accept, start } = setup();
+  await accept();
+  vi.spyOn(h.manager['accounts']!, 'resolve').mockImplementation(() => { throw new Error('账号不可用'); });
+  await start();
+  const replay = (msgId: string) => kind === '跨机'
+    ? h.manager.startPeerTurn({ sessionId: SID, text: '重放', msgId, cwd: h.cwd, config: CONFIG, isNew: true,
+        peer: { machine: 'remote', sessionId: key, title: '来源' } })
+    : h.manager.deliverSessionMessage({ toId: SID, msgId, text: '重放', mode: 'later' });
+  await replay(key);
+  await expect(replay(second)).rejects.toThrow();
+  await box.whenIdle(SID);
+  expect(box.queue(SID)).toMatchObject([{ id: key, text: '首条' }]);
+  expect(box.sessionError(SID)).toBeTruthy();
+  expect(f.received()).toEqual([]);
+});
+
+it.each([true, false])('无实例时全局和单会话排空不互解，先撤全局=%s', async globalFirst => {
+  const { h, box, start, accept, f } = setup();
+  await start();
+  await h.manager.drainSession(SID, { reason: 'account' });
+  h.manager.setHoldForRestart(true);
+  await accept();
+  expect(box.holdReasons(SID)).toEqual(expect.arrayContaining(['restart', 'switch']));
+  if (globalFirst) h.manager.setHoldForRestart(false);
+  else h.manager.cancelSessionDrain(SID);
+  await box.whenIdle(SID);
+  expect(box.holdReasons(SID)).toContain('restart');
+  expect(f.starts()).toEqual([]);
+  if (globalFirst) h.manager.cancelSessionDrain(SID);
+  else h.manager.setHoldForRestart(false);
+  await box.whenIdle(SID);
+  expect(box.holdReasons(SID)).toEqual([]);
+  await until(() => f.received().length === 1);
+});
+
+it('关停取消等待代理的准备，不等代理上线，不预留原件', async () => {
+  const { h, box, start, accept, f } = setup();
+  await start();
+  setProxyReadiness({ state: 'connecting', since: Date.now() });
+  await accept();
+  await h.manager.shutdown();
+  await box.whenIdle(SID);
+  expect(h.store.receipts.hasPending(SID)).toBe(false);
+  expect(box.queue(SID)).toHaveLength(1);
+  expect(f.starts()).toEqual([]);
+}, 4000);
 
 it.each(['跨机', '会话间', '定时', '内部通知'])('重启后有停止记录，%s受理后能继续投递', async kind => {
   const { f, h, accept } = setup();
@@ -237,6 +344,52 @@ async function idleHost() {
   return { ...state, manager, runner };
 }
 
+it.each([true, false])('额度压缩切回成功=%s：临时实例结束压缩也不能提前投递', async ok => {
+  const { h, f, box, manager } = await idleHost();
+  const stop = { kind: 'rate_limit' as const, reason: '额度不足', cwd: h.cwd, attempts: 0, state: 'waiting' as const, at: Date.now() };
+  h.stops.set(SID, stop);
+  const restore = manager['restoreQuotaCompact'].bind(manager);
+  const back = vi.spyOn(manager, 'restoreQuotaCompact' as never).mockImplementation(async () => {
+    expect(h.sessionStore.boundClaudeAccount(SID)).toBe('b');
+    await manager['sendInternal'](SID, h.cwd, '原账号消息', CONFIG, { msgId: second });
+    box.finishCompact(SID);
+    await box.whenIdle(SID);
+    expect(box.holdReasons(SID)).toContain('compact');
+    expect(f.received()).not.toContain('原账号消息');
+    if (!ok) throw new Error('模拟切回失败');
+    await restore(SID, h.stop!.quotaCompact!, true);
+  });
+  const task = manager['executeQuotaCompact'](SID, stop, { account: 'b', model: 'sonnet' });
+  await until(() => f.received().includes('/compact') || back.mock.calls.length, '临时账号没有开始压缩');
+  f.release();
+  const result = await task;
+  expect(back).toHaveBeenCalledOnce();
+  if (ok) {
+    expect(h.sessionStore.boundClaudeAccount(SID)).toBe('a');
+    expect(box.holdReasons(SID)).not.toContain('compact');
+    expect(result).toEqual({ ok: true });
+    await until(() => f.received().some(t => t.includes('原账号消息')));
+    expect(f.received().slice(-2)).toEqual([expect.stringContaining('自动重试'), '原账号消息']);
+  } else {
+    expect(result.error).toContain('模拟切回失败');
+    expect(h.stop?.quotaCompact?.phase).toBe('switching-back');
+    expect(box.holdReasons(SID)).toContain('compact');
+    expect(box.queue(SID)).toMatchObject([{ id: second }]);
+  }
+}, 35000);
+
+it('关停废止已签出的原批次许可', async () => {
+  const { h, box, manager } = await idleHost();
+  await manager.awaitRunnerExit(SID);
+  setProxyReadiness({ state: 'connecting', since: Date.now() });
+  await manager['sendInternal'](SID, h.cwd, '未投', CONFIG, { msgId: second });
+  const permit = box.recoveryPermit(SID, () => manager);
+  expect(permit).toBeDefined();
+  await manager.shutdown();
+  expect(permit!()).toBe(false);
+  expect(box.queue(SID)).toMatchObject([{ id: second }]);
+});
+
 it.each(['会话间', '定时', '内部通知'])('有停止记录时%s受理后再断电，仍能投递', async kind => {
   const { h, f, box } = await idleHost();
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
@@ -257,6 +410,56 @@ it.each(['会话间', '定时', '内部通知'])('有停止记录时%s受理后�
   await next.dual.local.mailbox.whenIdle(SID);
   expect(next.dual.hasOwner(SID)).toBe(true);
   await until(() => f.received().includes(kind));
+});
+
+it.each([
+  ['resend', false], ['discard', false], ['resend', true], ['discard', true],
+] as const)('重试系统头写出后回执丢失，按原编号处置：%s，断电=%s', async (choice, restart) => {
+  const { manager, h, f, box } = await idleHost();
+  const live = h.dual.local.registry.peekLocal(SID)!.live!;
+  let id = '', home = '';
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('unknown');
+  if (!(live instanceof ClaudeSession)) throw new Error('未使用 Claude 驱动');
+  const prompt = live.prompt.bind(live);
+  vi.spyOn(live, 'prompt').mockImplementationOnce(async turn => {
+    id = turn.messages[0]!.messageId;
+    expect(box.messageState(SID, id)).toBe('delivering');
+    if (restart) await h.state.idle();
+    const cli = live['cli'];
+    const write = cli.write.bind(cli);
+    vi.spyOn(cli, 'write').mockImplementationOnce(frame => {
+      write(frame);
+      if (restart) home = f.crash();
+      throw fault('TRANSPORT_LOST', '写出后回执丢失');
+    });
+    await prompt(turn);
+  });
+  h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
+  expect(await manager['executeRetry'](SID, h.stop!)).toMatchObject({ ok: false, error: '写出后回执丢失' });
+  let target = h;
+  if (restart) {
+    await h.close();
+    target = f.boot(home, { manualMailbox: true });
+    expect(target.stop?.state).toBe('waiting');
+    vi.spyOn(target.dual.local, 'evidence').mockResolvedValue('unknown');
+    await target.mainMailbox.start();
+    await until(() => target.stop?.undelivered === id);
+  }
+  expect(target.stop).toMatchObject({ state: 'stopped', reason: '上一条消息可能没有送达，请选择重新发送或放弃', undelivered: id });
+  const mailbox = target.dual.local.mailbox;
+  expect(mailbox.messageState(SID, id)).toBe('unknown');
+  expect(f.received()).toEqual(['首条', expect.stringContaining('自动重试')]);
+  await target.manager['resolveDelivery'](SID, id, choice);
+  expect(mailbox.hasBlockedDelivery(SID)).toBe(false);
+  expect(target.stop).toBeNull();
+  if (choice === 'resend') {
+    await mailbox.whenIdle(SID);
+    expect(mailbox.messageState(SID, id)).toBe('resent');
+    await until(() => f.received().length === 3, '用户要求重发的系统头没有送达');
+  } else expect(mailbox.messageState(SID, id)).toBe('discarded');
+  target.send('后续');
+  await until(() => f.received().includes('后续'));
+  expect(f.received().filter(text => text.includes('自动重试'))).toHaveLength(choice === 'resend' ? 2 : 1);
 });
 
 it.each(['正常', '同值重写停止记录', '账号', '目录', '实例', '关停代次'])('重试只用系统头，预留前复核：%s', async change => {
@@ -312,6 +515,19 @@ it('暂扣消息替换旧实例而没有接替者时仍清理退出状态', asyn
   expect(background).toHaveBeenCalledWith(SID, 0, 'claude');
   expect(waiting).toHaveBeenCalledWith(SID, false);
   expect(flush).toHaveBeenCalledWith(SID, { allowSpawn: true });
+});
+
+it('旧实例最后的状态和退出不能清除接替者的运行标记', async () => {
+  const { h, manager, runner } = await idleHost();
+  runner.shutdown();
+  manager['runners'].delete(SID);
+  const next = manager['recoveryRunner'](SID, h.cwd, CONFIG);
+  manager['persistentOf'].set(SID, 1);
+  const running = vi.spyOn(h.dots, 'setRunning');
+  await runner.whenClosed();
+  expect(manager['runners'].get(SID)).toBe(next);
+  expect(manager['persistentOf'].get(SID)).toBe(1);
+  expect(running).not.toHaveBeenCalledWith(SID, false);
 });
 
 it('替换工具快照时，真实旧进程关闭前新进程不会启动', async () => {
@@ -448,6 +664,19 @@ it('队首反复延后时再发送也结束前台等待，立即发送有结果'
   expect(send).toHaveBeenCalledWith({ t: 'error', message: '准备失败' });
   expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', sessionId: SID }));
   expect(host.onDeliveryDeferred).toHaveBeenCalledOnce();
+});
+
+it('纯本机账号从开库到发送完成不探测虚拟机', async () => {
+  const f = fixture = crashFixture('claude', undefined, {
+    accounts: [{ id: 'host-only', label: '仅本机', placement: 'host' }],
+  });
+  const status = vi.spyOn(f.vm!.vm, 'status');
+  const h = f.boot();
+  h.bindAccount(SID, 'host-only');
+  h.sendTo(SID, '纯本机', key, true);
+  await untilTurn(h, 'idle', key, '本机发送未完成');
+  expect(f.received()).toEqual(['纯本机']);
+  expect(status).not.toHaveBeenCalled();
 });
 
 it('虚拟机启动失败不遗留占用，不吞掉原件', async () => {
