@@ -1241,7 +1241,15 @@ export class Manager {
   private readonly startupRoutes = new Map<string, StartupRoute>();
   private readonly startupPermits = new Map<string, () => boolean>();
 
-  private async startMailbox() {
+  private gateOpening?: Promise<void>;
+
+  /** 只迁移旧消息并开闸，不续接旧会话。不等代理就绪，否则代理连不上时新消息会一直压在闸门后且没有原因。 */
+  openMailbox(): Promise<void> {
+    if (this.shuttingDown) return Promise.resolve();
+    return this.gateOpening ??= Promise.resolve().then(() => this.openGate()).finally(() => { this.gateOpening = undefined; });
+  }
+
+  private async openGate() {
     if (this.shuttingDown) return;
     const { mailbox, store } = this.dual.local;
     const routes = this.startupRoutes, permits = this.startupPermits;
@@ -1305,7 +1313,13 @@ export class Manager {
     if (report && (report.files.failedFiles.length || report.files.corruptFiles.length || report.sends.failed)) {
       console.warn('[manager] 部分旧消息未能迁移，保留原记录', report);
     }
+  }
+
+  private async startMailbox() {
+    await this.openMailbox();
     if (this.shuttingDown) return;
+    const { mailbox } = this.dual.local;
+    const routes = this.startupRoutes, permits = this.startupPermits;
     this.recoveryStarted = true;
     this.recoverOperations();
     this.recoverQuotaCompacts();

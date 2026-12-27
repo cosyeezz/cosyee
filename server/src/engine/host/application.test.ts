@@ -128,6 +128,29 @@ it('recovers only an idle restart queue on boot and cancels a forgotten session 
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
+it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排', async () => {
+  vi.useFakeTimers();
+  const { manager, dir, dual, sessionStore } = fixture(true, true);
+  const { mailbox, store } = dual.local;
+  const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
+  const fresh = '3' + id.slice(1);
+  try {
+    store.save({ sessionId: id, engine: 'claude', cwd: dir, account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
+    seedLegacyQueue(dir, id, [{ id: 'old', text: 'old', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
+    sessionStore.setConfig(fresh, { ...config });
+    await Promise.all([manager.openMailbox(), manager.openMailbox()]);
+    expect(mailbox.gateClosed).toBe(false);
+    await manager['sendInternal'](fresh, dir, 'new', config, { msgId: 'new', mode: 'next', isNew: true });
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(new Set(prepare.mock.calls.map(([sid]) => sid))).toEqual(new Set([fresh]));
+    expect(mailbox.queue(id)).toMatchObject([{ id: 'old', held: 'restart' }]);
+    prepare.mockClear();
+    await manager.startRecovery();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(prepare.mock.calls.filter(([sid]) => sid === id).map(([, q]) => q.messageId)).toEqual(['old']);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
 it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work delayed by old process exit: %s', async action => {
   const { manager, dir, dual } = fixture(false, true);
   const { mailbox } = dual.local;
