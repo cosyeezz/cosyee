@@ -64,15 +64,16 @@ export function applyItems(state: Index, items: SessionSummary[], ticket: number
   return entries ? { ...state, entries } : state;
 }
 
-export function replaceList(state: Index, key: string, rows: SessionSummary[] | null, seq: number): Index {
+export function replaceList(state: Index, key: string, rows: SessionSummary[] | null, seq: number, buffered?: ReadonlyMap<string, Entry>): Index {
   const lists = new Map(state.lists);
   const entries = new Map(state.entries);
   const ids = new Set<string>();
   const moved = new Set<string>();
   for (const row of rows ?? []) {
     const prev = entries.get(row.id);
-    const next = newer(prev, row, seq);
-    if (key.startsWith('dir:') && prev === next && directory(next.summary.cwd) !== key) continue;
+    const update = buffered?.get(row.id);
+    const next = update && update.snapshot > seq ? newer(prev, update.summary, update.snapshot) : newer(prev, row, seq);
+    if (key.startsWith('dir:') && next.snapshot > seq && directory(next.summary.cwd) !== key) continue;
     if (prev && !samePath(prev.summary.cwd, next.summary.cwd)) moved.add(directory(prev.summary.cwd));
     entries.set(row.id, next);
     ids.add(row.id);
@@ -109,7 +110,9 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     setState(next);
   }, []);
   const seq = useRef(0);
-  const pending = useRef(new Map<string, number>());
+  const pending = useRef(new Map<string, { ticket: number; removed?: Set<string> }>());
+  const buffered = useRef(new Map<string, Entry>());
+  const beginDelete = useCallback(() => ++seq.current, []);
   const inflight = useRef(new Map<string, Promise<void>>());
   const [pinsLoaded, setPinsLoaded] = useState(false);
   const sessionsFor = useRef<string | null>(null);
@@ -127,6 +130,7 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     for (const key of keys) {
       if (!key.startsWith('dir:') || dirs.has(key)) continue;
       pending.current.delete(key);
+      if (!pending.current.size) buffered.current.clear();
       inflight.current.delete(key);
       commit(replaceList(latest.current, key, null, ++seq.current));
     }
@@ -138,38 +142,44 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     const opened = latest.current.lists.get('opened')?.[0];
     if (opened && opened !== stageId) commit(replaceList(latest.current, 'opened', null, ++seq.current));
   }, [stageId, commit]);
-  const removed = useRef(new Map<string, number>());
-  const removeSessions = useCallback((ids: string[]) => {
-    if (!ids.length) return;
-    // 不作废无关列表的在途请求，只过滤删除之前发出的请求中的旧行。
-    if (pending.current.size) for (const id of ids) removed.current.set(id, ++seq.current);
-    if (stageId && ids.includes(stageId)) stageRequest.current = ++seq.current;
-    const gone = new Set(ids);
+  const removeSessions = useCallback((ids: string[], ticket: number) => {
+    // 删除应答可能晚于别处恢复，只移除没有被更新快照确认的行。
+    const gone = new Set(ids.filter(id => (latest.current.entries.get(id)?.snapshot ?? 0) < ticket));
+    if (!gone.size) return gone;
+    // 删除标记只挂在更早的请求上，随请求结束、被替换或作废一起释放。
+    for (const request of pending.current.values()) {
+      if (request.ticket >= ticket) continue;
+      request.removed ??= new Set();
+      for (const id of gone) request.removed.add(id);
+    }
+    if (stageId && gone.has(stageId) && stageRequest.current < ticket) stageRequest.current = ++seq.current;
     const entries = new Map(latest.current.entries);
     for (const id of gone) entries.delete(id);
     const lists = new Map(latest.current.lists);
     for (const [key, list] of lists) lists.set(key, list.filter(id => !gone.has(id)));
     commit({ entries, lists });
+    return gone;
   }, [commit, stageId]);
 
   const load = useCallback(async (key: string, read: () => Promise<SessionSummary[]>, dir?: string) => {
     const ticket = ++seq.current;
-    pending.current.set(key, ticket);
+    const request: { ticket: number; removed?: Set<string> } = { ticket };
+    pending.current.set(key, request);
     try {
       const rows = await read();
-      if (pending.current.get(key) !== ticket) return;
+      if (pending.current.get(key) !== request) return;
       if (dir && samePath(env.current.cwd, dir)) sessionsFor.current = dir;
-      const filtered = removed.current.size ? rows.filter(r => (removed.current.get(r.id) ?? 0) < ticket) : rows;
-      commit(replaceList(latest.current, key, filtered, ticket));
+      const filtered = request.removed ? rows.filter(r => !request.removed!.has(r.id)) : rows;
+      commit(replaceList(latest.current, key, filtered, ticket, buffered.current));
     } catch (e) {
-      if (pending.current.get(key) !== ticket || isTransientDisconnectError(e, env.current.connected)) return;
+      if (pending.current.get(key) !== request || isTransientDisconnectError(e, env.current.connected)) return;
       const error = e instanceof Error ? e.message : String(e);
       if (dir && samePath(env.current.cwd, dir)) env.current.flash(`读取会话列表失败：${error}`);
       if (key === 'pins') env.current.flash(`读取置顶失败：${error}`);
     } finally {
-      if (pending.current.get(key) === ticket) {
+      if (pending.current.get(key) === request) {
         pending.current.delete(key);
-        if (!pending.current.size) removed.current.clear();
+        if (!pending.current.size) buffered.current.clear();
         inflight.current.delete(key);
         if (key === 'pins') setPinsLoaded(true);
       }
@@ -188,7 +198,7 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const resetRequests = useCallback(() => {
     pending.current.clear();
     inflight.current.clear();
-    removed.current.clear();
+    buffered.current.clear();
     stageRequest.current = ++seq.current;
   }, []);
   const receive = useCallback((frame: SessionsChanged) => {
@@ -196,7 +206,12 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     if (last?.epoch === frame.epoch && last.seq >= frame.seq) return 'old';
     cursor.current = { epoch: frame.epoch, seq: frame.seq };
     if (last && last.epoch !== frame.epoch) return 'reset';
-    commit(applyItems(latest.current, frame.items, ++seq.current));
+    const ticket = ++seq.current;
+    // 仅在列表请求在途时暂存；列表响应确认成员后才能挂入索引。
+    if (pending.current.size) for (const row of frame.items) {
+      if (!latest.current.entries.has(row.id)) buffered.current.set(row.id, { summary: row, snapshot: ticket });
+    }
+    commit(applyItems(latest.current, frame.items, ticket));
     return 'accepted';
   }, [commit]);
   const preloaded = useCallback((dir: string) => {
@@ -240,5 +255,5 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const allSessions = useMemo(() => project(state, [...dirs, 'stage']), [state, dirs]);
   const pins = useMemo(() => project(state, ['pins']), [state]);
   return { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions };
+    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, beginDelete, removeSessions };
 }

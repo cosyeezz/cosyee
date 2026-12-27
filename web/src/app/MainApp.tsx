@@ -1223,7 +1223,7 @@ export function MainApp() {
   const collabDirRef = useRef<string | null>(null);
   collabDirRef.current = collabDir;
   const { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions } = useSessionSummaries(
+    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, beginDelete, removeSessions } = useSessionSummaries(
     cwd, wsState.list, collabDir, wsLoaded, wsConnected, flash, stageView?.sessionId,
   );
   const taskSessions = useMemo<TaskSessionOption[]>(
@@ -1343,6 +1343,11 @@ export function MainApp() {
 
   const startupSeq = useRef(0);
   const workspaceTicket = useRef(0);
+  const writeWorkspace = useCallback((next: Parameters<typeof setWsState>[0]) => {
+    ++workspaceTicket.current;
+    setWsState(next);
+    setWsLoaded(true);
+  }, []);
   const loadWorkspaces = useCallback(() => {
     const ticket = ++workspaceTicket.current;
     api.workspaces().then(w => {
@@ -1482,7 +1487,7 @@ export function MainApp() {
       if (scopes.has('deleted')) loadDeleted();
       if (scopes.has('workspaces')) loadWorkspaces();
     } else if (m.t === 'account-switch') {
-      // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的完整摘要 再从服务端对齐
+      // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的完整摘要再从服务端对齐
       if (m.state === 'done' && m.sessionId !== '*' && m.to) {
         patchSummary(m.sessionId, { account: m.to, accountMissing: false, accountSwitching: null });
       }
@@ -1591,7 +1596,7 @@ export function MainApp() {
     api.setCurrentWorkspace(path)
       .then(() => {
         autoPick.current = false;
-        setWsState((w) => ({ ...w, current: path }));
+        writeWorkspace((w) => ({ ...w, current: path }));
         setSel(draftSel(path));
         setOpenSub(null);
       })
@@ -1611,7 +1616,7 @@ export function MainApp() {
       .then(({ workspace }) => {
         if (!workspace) return;
         autoPick.current = false;
-        setWsState((w) => ({
+        writeWorkspace((w) => ({
           current: workspace.path,
           list: w.list.some((x) => samePath(x.path, workspace.path)) ? w.list : [...w.list, workspace],
         }));
@@ -1832,7 +1837,7 @@ export function MainApp() {
         return finish();
       }
       api.setCurrentWorkspace(first.cwd)
-        .then(() => setWsState((w) => ({
+        .then(() => writeWorkspace((w) => ({
           current: first.cwd,
           list: w.list.some((x) => samePath(x.path, first.cwd)) ? w.list : [...w.list, { path: first.cwd, name: first.cwd.split(/[\\/]/).filter(Boolean).pop() ?? first.cwd }],
         })))
@@ -3154,9 +3159,8 @@ export function MainApp() {
       .catch((e) => { void loadPins(); flash(`${s.pinned ? '取消置顶' : '置顶'}失败：${errText(e)}`); });
   }, [loadPins, flash]);
 
-  const selectAfterDelete = useCallback((ids: string[]) => {
-    removeSessions(ids);
-    const gone = new Set(ids);
+  const selectAfterDelete = useCallback((ids: string[], ticket: number) => {
+    const gone = removeSessions(ids, ticket);
     if (!selRef.current || !gone.has(selRef.current.id)) return;
     const next = listed.find((x) => !gone.has(x.id)) ?? pins.find((x) => !gone.has(x.id));
     if (next) selectSession(next.id);
@@ -3164,8 +3168,9 @@ export function MainApp() {
   }, [listed, pins, selectSession, newSession, removeSessions]);
 
   const deleteSession = useCallback((s: SessionSummary) => {
+    const ticket = beginDelete();
     api.deleteSession(s.id, s.cwd)
-      .then((r) => selectAfterDelete(r.deletedIds ?? [s.id]))
+      .then((r) => selectAfterDelete(r.deletedIds ?? [s.id], ticket))
       .catch((e) => { flash(`删除失败：${errText(e)}`); void loadSessions(s.cwd); loadDeleted(); void loadPins(); });
   }, [selectAfterDelete, loadSessions, loadPins, loadDeleted, flash]);
 
@@ -3178,9 +3183,10 @@ export function MainApp() {
   }, [loadDeleted, flash]);
 
   const deleteSessions = useCallback((dir: string, ids: string[], excludeOrigins?: string[]) => {
+    const ticket = beginDelete();
     api.deleteSessions(dir, ids, excludeOrigins)
       .then((r) => {
-        selectAfterDelete(r.deletedIds ?? (r.skipped ? [] : ids));
+        selectAfterDelete(r.deletedIds ?? (r.skipped ? [] : ids), ticket);
         if (r.skipped > 0) flash(`已删除 ${r.deleted} 个会话，${r.skipped} 组因会话正在执行而跳过`);
       })
       .catch((e) => { flash(`删除失败：${errText(e)}`); void loadSessions(dir); loadDeleted(); void loadPins(); });
@@ -3248,7 +3254,7 @@ export function MainApp() {
 
   const moveWorkspaceTop = useCallback((path: string) => {
     api.moveWorkspaceTop(path)
-      .then((r) => setWsState((w) => ({ ...w, list: r.list })))
+      .then((r) => writeWorkspace((w) => ({ ...w, list: r.list })))
       .catch((e) => flash(`置于顶部失败：${errText(e)}`));
   }, [flash]);
 
@@ -3264,7 +3270,7 @@ export function MainApp() {
           setSel(r.current ? draftSel(r.current) : null);
           setOpenSub(null);
         }
-        setWsState({ current: r.current, list: r.list });
+        writeWorkspace({ current: r.current, list: r.list });
       })
       .catch((e) => flash(`移除失败：${errText(e)}`));
   }, [cwd, sel, flash]);

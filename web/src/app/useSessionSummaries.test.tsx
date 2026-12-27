@@ -93,6 +93,44 @@ function deferred() {
 }
 
 describe('摘要请求与本地写入', () => {
+  it('首次加载在途推送只合并确认的成员，后发列表不吃旧推送', async () => {
+    const { get } = mount();
+    const first = deferred();
+    vi.spyOn(api, 'sessions').mockReturnValueOnce(first.promise).mockResolvedValueOnce([row]);
+    const load = get().loadSessions('/a');
+    for (const seq of [1, 2]) get().receive({ t: 'sessions.changed', epoch: 'e', seq,
+      items: [{ ...row, title: String(seq) }, { ...row, id: 'x' }], dirs: [], scopes: [] });
+    expect(get().readSummary('a')).toBeUndefined();
+    await act(async () => { first.resolve([row]); await load; });
+    expect(get().sessions).toEqual([{ ...row, title: '2' }]);
+    expect(get().readSummary('x')).toBeUndefined();
+    await act(async () => { await get().loadSessions('/a'); });
+    expect(get().sessions).toEqual([row]);
+  });
+
+  it('删除当前舞台作废在途单查，重新打开仍能加载', async () => {
+    const { get, render } = mount();
+    render(row.id);
+    const result = { sessionId: row.id, cwd: row.cwd, summary: row };
+    vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue(result);
+    const old = get().loadStage(row.id);
+    act(() => { get().removeSessions([row.id], get().beginDelete()); });
+    await act(async () => { expect(await old).toBeNull(); });
+    expect(get().findSession(row.id)).toBeUndefined();
+    await act(async () => { await get().loadStage(row.id); });
+    expect(get().findSession(row.id)).toEqual(row);
+  });
+
+  it('删除应答晚于恢复后的重拉，保留重新列出的行', async () => {
+    const { get } = mount();
+    vi.spyOn(api, 'sessions').mockResolvedValue([row]);
+    await act(async () => { await get().loadSessions('/a'); });
+    const ticket = get().beginDelete();
+    await act(async () => { await get().loadSessions('/a'); });
+    act(() => { expect([...get().removeSessions(['a', 'other'], ticket)]).toEqual(['other']); });
+    expect(get().sessions).toEqual([row]);
+  });
+
   it('仅 phase 改变也替换对应行，不请求目录', async () => {
     const { get } = mount();
     const read = vi.spyOn(api, 'sessions').mockResolvedValueOnce([row]);
@@ -152,7 +190,7 @@ describe('摘要请求与本地写入', () => {
     vi.spyOn(api, 'evolveSkillOptSessions').mockResolvedValue({ sessions: [row] });
     await act(async () => { await get().loadSessions('/a'); await get().loadPins(); get().loadStageSessions(); });
     const pending = get().loadPins();
-    act(() => get().removeSessions(['a']));
+    act(() => { get().removeSessions(['a'], get().beginDelete()); });
     await act(async () => { old.resolve([row]); await pending; });
     expect(get().allSessions).toEqual([]);
     expect(get().pins).toEqual([]);
@@ -204,7 +242,7 @@ describe('摘要请求与本地写入', () => {
     const before = get().sessions[0];
     act(() => { get().patchSummary('a', { title: '试改' }); undo(); });
     expect(get().sessions[0]).toBe(before);
-    act(() => { undo = get().optimistic('a', 'title', '恢复')!; get().removeSessions(['a']); });
+    act(() => { undo = get().optimistic('a', 'title', '恢复')!; get().removeSessions(['a'], get().beginDelete()); });
     await act(async () => { await get().loadSessions('/a'); });
     act(undo);
     expect(get().sessions[0].title).toBe('恢复');

@@ -10,6 +10,8 @@ import * as draft from '../ui/composer/DraftAccountPicker';
 import * as proxy from '../ui/app/ProxyLeakNotice';
 import { notifyPiModelsSaved } from '../core/piModelVersions';
 import { accountStore } from '../core/accounts';
+import type { SidebarProps } from '../ui/sidebar/Sidebar';
+import * as workspaceMenu from '../ui/sidebar/WorkspaceMenu';
 import { hasOpenLayer } from '../ui/sidebar/useDismiss';
 import { mockQuota } from '../dev/accountSnapshotMock';
 import { engineApi } from '../engine/client';
@@ -315,6 +317,63 @@ describe('主会话轮末额度', () => {
     expect(composer().modelList).toBeUndefined();
     await act(async () => host.querySelector<HTMLButtonElement>('button.cz-model__trigger')!.click());
     expect(catalog.mock.calls).toEqual([['default', true, engine], ['default', false, engine]]);
+  });
+
+  it.each(['单条', '批量'])('侧栏%s删除应答晚于恢复重拉，不移除已恢复的行', async action => {
+    await mount([claude()]);
+    await tick(5000);
+    const sidebar = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].sidebar as ReactElement<SidebarProps>).props;
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    vi.spyOn(api, 'deleteSession').mockImplementation(async () => { await done; return { ok: true, deletedIds: [session.id] }; });
+    vi.spyOn(api, 'deleteSessions').mockImplementation(async () => { await done; return { deleted: 1, skipped: 0, deletedIds: [session.id] }; });
+    act(() => {
+      if (action === '单条') sidebar().onDeleteSession(session);
+      else sidebar().onDeleteSessions(session.cwd, [session.id]);
+    });
+    vi.spyOn(api, 'sessions').mockResolvedValue([{ ...session, title: '已恢复' }]);
+    await emit({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [], dirs: [session.cwd], scopes: [] });
+    await act(async () => { finish(); });
+    expect(sidebar().sessions).toMatchObject([{ id: session.id, title: '已恢复' }]);
+  });
+
+  it('未展开目录按置顶和舞台归属重查，不加载目录', async () => {
+    const pin = { ...session, id: 'outside', cwd: '/outside', pinned: 'manual' as const };
+    await mount([claude()]);
+    await tick(5000);
+    const pins = vi.spyOn(api, 'pins').mockResolvedValue([pin]);
+    await emit({ t: 'sessions.changed', epoch: 'e', seq: 0, items: [], dirs: [], scopes: ['pins'] });
+    const stage = vi.spyOn(api, 'evolveSkillOptSessions');
+    const dirs = vi.spyOn(api, 'sessions');
+    pins.mockClear();
+    await emit({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [], dirs: [pin.cwd, '/data/evolve/skill-opt/hello/work'], scopes: [] });
+    expect(pins).toHaveBeenCalledTimes(1);
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(dirs).not.toHaveBeenCalled();
+  });
+
+  it.each(['置顶', '打开', '移除'])('工作空间失效重拉，旧应答不能覆盖后来操作：%s', async action => {
+    const menu = vi.spyOn(workspaceMenu, 'WorkspaceMenu');
+    await mount([claude()], null);
+    let finish!: (w: Awaited<ReturnType<typeof api.workspaces>>) => void;
+    const read = vi.spyOn(api, 'workspaces').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await emit({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [], dirs: [], scopes: ['workspaces'] });
+    expect(read).toHaveBeenCalledTimes(1);
+    const original = { name: 'mock', path: session.cwd };
+    const added = { name: '新目录', path: '/new' };
+    const list = action === '移除' ? [] : action === '打开' ? [original, added] : [added, original];
+    vi.spyOn(api, 'moveWorkspaceTop').mockResolvedValue({ current: session.cwd, list });
+    vi.spyOn(api, 'removeWorkspace').mockResolvedValue({ current: null, list });
+    vi.spyOn(api, 'pickWorkspace').mockResolvedValue({ workspace: added });
+    await act(async () => {
+      const actions = menu.mock.calls.at(-1)![0];
+      if (action === '移除') actions.onRemove!(session.cwd);
+      else if (action === '打开') actions.onOpenFolder();
+      else actions.onMoveToTop!(session.cwd);
+    });
+    await act(async () => { finish({ current: session.cwd, list: [{ name: '旧', path: session.cwd }] }); });
+    const sidebar = vi.mocked(AppShell).mock.calls.at(-1)![0].sidebar as ReactElement<{ workspaces: unknown[] }>;
+    expect(sidebar.props.workspaces).toEqual(list);
   });
 
   it('完整摘要不重拉，目录和集合独立，忽略旧帧和跳号，进程变化全量校正', async () => {
