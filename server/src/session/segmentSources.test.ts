@@ -132,6 +132,15 @@ describe('独立段文件', () => {
     ]);
     expect(otherBindings).toHaveBeenCalledWith('s');
   });
+  it('定位时文件不存在，删除计划既不列目标也不列跳过项', async () => {
+    const ports = fixture();
+    ports.stat.mockRejectedValueOnce(Object.assign(new Error(), { code: 'ENOENT' }));
+    const rows = segmentSources([segment(0, 'pi')], '', ports);
+    const readIdentity = vi.fn(purge.readIdentity);
+    expect(await segmentPurgeTargets(rows, { ...purge, readIdentity })).toEqual({ targets: [], skipped: [] });
+    expect(ports.stat).toHaveBeenCalledOnce();
+    expect(readIdentity).not.toHaveBeenCalled();
+  });
   it('身份不符不抢占同一文件', async () => {
     const ports = fixture();
     ports.stat.mockResolvedValue({ size: 42, mtimeMs: 1, dev: 1, ino: 123 });
@@ -151,6 +160,32 @@ describe('独立段文件', () => {
     ports.parsedHistory.mockRejectedValueOnce(new Error('损坏'));
     const rows = segmentSources([0, 1, 2].map(i => segment(i, 'codex')), '', ports);
     for (const [i, status] of ['empty', 'missing', 'corrupt'].entries()) expect((await rows[i]!.read()).status).toBe(status);
+  });
+  it('并发读取同一物理文件，后完成解析的段不能抢走所有权', async () => {
+    const ports = fixture();
+    ports.stat.mockResolvedValue({ size: 42, mtimeMs: 1, dev: 1, ino: 123 });
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const rows = segmentSources([segment(0, 'pi'), segment(1, 'pi')], '', {
+      ...ports, parsedHistory: async (_, s) => {
+        if (s.seq === 0) {
+          entered();
+          await gate;
+        }
+        return ports.parsedHistory();
+      },
+    });
+    const slow = rows[0]!.read();
+    await started;
+    const fast = await rows[1]!.read();
+    release();
+    expect(fast.status).toBe('ready');
+    expect((await slow).status).toBe('duplicate');
+    expect(ports.parsedHistory).toHaveBeenCalledTimes(2);
+    const location = await rows[0]!.locate();
+    if (location.status !== 'located') throw new Error('未定位同一物理文件');
+    expect(rows.map(row => row.owns(location.key))).toEqual([false, true]);
   });
   it('不同文件名指向同一物理文件不能拼两次', async () => {
     const ports = fixture();
