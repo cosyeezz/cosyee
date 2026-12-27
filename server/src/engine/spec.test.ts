@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { EngineType, SessionKind } from '@cosyee/shared';
 import { browserCallerOf, sessionCallerOf } from '../browser/caller.js';
 import { buildSessionSpec, ENGINE_SPEC_PROFILES } from './spec.js';
+import { installFixtureProfile } from './testing/specFixture.js';
 
 const ENGINES: readonly EngineType[] = ['claude', 'codex', 'agy', 'pi', 'codebuddy', 'dsh', 'kirocli'];
 const MODES: readonly SessionKind[] = ['chat', 'delegate', 'automation', 'oneshot'];
@@ -24,6 +25,24 @@ describe('SessionSpec mapping (7 engines × 4 modes)', () => {
     for (const engine of ENGINES) {
       expect(Object.keys(ENGINE_SPEC_PROFILES[engine]).sort()).toEqual([...MODES].sort());
     }
+  });
+
+  it('假引擎只能由夹具显式安装，不覆盖正式策略或扩充生产枚举', () => {
+    const engine = 'fixture-only' as EngineType;
+    expect(() => makeSpec(engine, 'chat')).toThrow('未知引擎类型');
+    const claude = ENGINE_SPEC_PROFILES.claude;
+    try {
+      installFixtureProfile('claude');
+      installFixtureProfile(engine);
+      expect(ENGINE_SPEC_PROFILES.claude).toBe(claude);
+      expect(ENGINE_SPEC_PROFILES[engine]).not.toBe(ENGINE_SPEC_PROFILES.codebuddy);
+      expect(Object.keys(ENGINE_SPEC_PROFILES).sort()).toEqual([...ENGINES].sort());
+      for (const mode of MODES) {
+        const account = { type: engine, machine: 'local', accountId: 'acc-1' };
+        expect(makeSpec(engine, mode)).toEqual({ ...makeSpec('codebuddy', mode), account });
+      }
+    } finally { Reflect.deleteProperty(ENGINE_SPEC_PROFILES, engine); }
+    expect(() => makeSpec(engine, 'chat')).toThrow('未知引擎类型');
   });
 
   it('未知引擎和未知会话模式直接报错，不按别的模式兜底', () => {

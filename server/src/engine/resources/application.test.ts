@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAIN_ENGINES, isMainEngineId, supportsVm } from '@cosyee/shared';
 import { fault, type DriverContext, type DriverEvent, type DriverSession, type DriverStart, type EngineAdapter, type ResourceRequest } from '../contract.js';
-import { testDriverStart, testSessionSpec, testResourceRequest, type LegacyResourceRequestInput } from '../testing/specFixture.js';
+import { installFixtureProfile, testDriverStart, testSessionSpec, testResourceRequest, type LegacyResourceRequestInput } from '../testing/specFixture.js';
 import { agyAgentForSpec } from '../adapters/agy/agents.js';
 import { codeBuddyArgs } from '../adapters/codebuddy/protocol.js';
 import { CodexPool } from '../adapters/codex/pool.js';
@@ -29,9 +29,8 @@ import { createHostTestRegistry, createTestResources } from '../runtime/testing.
 import { setDelegateTuning } from '../../delegate/tuning.js';
 import { createResourceResolver } from './application.js';
 import { configuredMode } from './applicationSkills.js';
-import { registerTestEngineProfile } from '../spec.js';
 
-registerTestEngineProfile('unknown');
+installFixtureProfile('unknown');
 const engines = Object.keys(MAIN_ENGINES).filter(isMainEngineId);
 const vmEngines = engines.filter(supportsVm);
 

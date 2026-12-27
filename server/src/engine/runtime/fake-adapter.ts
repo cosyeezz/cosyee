@@ -7,7 +7,7 @@ import {
 } from '../contract.js';
 import type { ConformanceFixture, ModelRequest, ScriptStep } from '../conformance/fixture.js';
 import { allowed } from './common.js';
-import { registerTestEngineProfile } from '../spec.js';
+import { installFixtureProfile } from '../testing/specFixture.js';
 import { createHostTestRegistry, type HostTestOptions } from './testing.js';
 
 function barrier() {
@@ -18,7 +18,7 @@ function barrier() {
 
 export function fakeAdapter(machine = 'local', optional = true) {
   const type = 'scripted';
-  registerTestEngineProfile(type);
+  installFixtureProfile(type);
   const refs = ['a', 'b', 'disabled'].map((accountId) => ({ type, machine, accountId }));
   const scripts: ScriptStep[][] = [];
   const holds = new Map<string, ReturnType<typeof barrier>>();
