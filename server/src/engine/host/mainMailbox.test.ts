@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { openObservability } from '../../observability/host.js';
 import { currentStartSignal } from '../runtime/startAttempt.js';
 import { HttpError } from '../../workspaces.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
@@ -26,6 +27,39 @@ function setup(options?: CrashFixtureOptions) {
     config: CONFIG, opening: { engine: 'claude', machine: 'local', accountId, cwd: h.cwd, isNew: true } });
   return { f, h, box, host, accept, start };
 }
+
+it('生产主会话按回合号串起受理、首输出、工具、停止与结束，不记录会话号', async () => {
+  const { h, f, start, accept } = setup();
+  const observation = await openObservability();
+  try {
+    const sink = vi.spyOn(observation.sink, 'tryRecord');
+    h.manager.createDraft('aaaaaaaa-1111-4111-8111-111111111111', h.cwd, CONFIG);
+    expect(sink.mock.calls.find(([r]) => r.name === 'session.create')?.[0].ids).toEqual({ operationId: expect.any(String) });
+    await accept('HOLD');
+    await start();
+    await until(() => f.received().length && h.manager.isSessionRunning(SID));
+    const session = h.dual.local.registry.peekLocal(SID)!;
+    const turnId = session.state().turn!.turnId;
+    const records = () => sink.mock.calls.map(([record]) => record).filter(record => record.ids?.turnId === turnId);
+    await h.manager['subscribe']({ send() {} }, SID);
+    const driver = session.live as ClaudeSession;
+    driver['reverse']('request1', { subtype: 'mcp_message', server_name: 'cosyee', tool_use_id: 'use1',
+      message: { id: 'rpc1', method: 'tools/call', params: { name: 'record_decision', arguments: { text: '测试' } } } });
+    await until(() => records().some(r => r.name === 'tool.execute'));
+    h.manager.interruptSession(SID);
+    await until(() => records().some(r => r.name === 'runtime.terminated'));
+    const rows = records();
+    expect(rows.map(r => r.name)).toEqual(expect.arrayContaining(['runtime.accept', 'experience.firstOutput',
+      'session.switch', 'tool.execute', 'runtime.cancelAccepted', 'runtime.terminated']));
+    const op = rows.find(r => r.name === 'runtime.accept')!.ids!.operationId;
+    expect(op).toBeTruthy();
+    for (const r of rows) {
+      expect(r.ids).toEqual({ operationId: expect.any(String), turnId });
+      expect(JSON.stringify(r)).not.toContain(SID);
+      if (r.name === 'experience.firstOutput' || r.name === 'runtime.terminated') expect(r.ids!.operationId).toBe(op);
+    }
+  } finally { await observation.close(); }
+});
 
 it('关闸时首条已落库，开闸后走正常登记、配置和同一批次的开轮确认', async () => {
   const { f, h, box, host, accept, start } = setup();

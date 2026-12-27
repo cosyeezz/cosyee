@@ -919,7 +919,7 @@ export class Manager {
     return !!runner?.alive && (runner.status === 'running' || runner.status === 'starting');
   }
 
-  interruptSession(id: string, accepted = cancelRequest?.()): boolean {
+  interruptSession(id: string, accepted = cancelRequest?.({ operationId: randomUUID(), turnId: this.runners.get(id)?.turnId })): boolean {
     const cancelled = this.coordinator.recovery.cancel(id);
     const quota = this.quotaCompacts.get(id);
     if (quota) {
@@ -1529,7 +1529,7 @@ export class Manager {
           }
           break;
         case 'interrupt': {
-          const accepted = cancelRequest?.();
+          const accepted = cancelRequest?.({ operationId: randomUUID(), turnId: this.runners.get(msg.sessionId)?.turnId });
           this.requireId(msg.sessionId);
           if (this.isQuotaCompactActive(msg.sessionId)) {
             this.interruptSession(msg.sessionId, accepted);
@@ -1852,7 +1852,7 @@ export class Manager {
   }
 
   private async subscribe(client: Client, id: string, omitImages = false): Promise<void> {
-    const switched = beginSpan('session.switch');
+    const switched = beginSpan('session.switch', { operationId: randomUUID(), turnId: this.runners.get(id)?.turnId });
     let set = this.subs.get(id);
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
@@ -2431,8 +2431,8 @@ export class Manager {
 
   /** B 侧执行器入口：取消排队中或正在执行的跨机任务轮 */
   async cancelPeerTurn(sessionId: string, msgId: string): Promise<'cancelled_queued' | 'interrupted' | 'noop'> {
-    const accepted = cancelRequest?.();
     const r = this.runners.get(sessionId);
+    const accepted = cancelRequest?.({ operationId: randomUUID(), turnId: r?.turnId });
     if ((await this.dual.local.mailbox.cancel(sessionId, msgId)).ok) return 'cancelled_queued';
     if (r?.alive) {
       if (r.status === 'running' || r.status === 'starting') {
@@ -3616,7 +3616,7 @@ export class Manager {
   }
 
   createDraft(id: string, cwd: string, config: SessionConfig, account?: string) {
-    const created = beginSpan('session.create');
+    const created = beginSpan('session.create', { operationId: randomUUID() });
     this.validateSessionConfig(id, config, true, account);
     this.sessionStore.setConfig(id, config);
     this.cwdOf.set(id, cwd);
@@ -4084,7 +4084,7 @@ export class Manager {
         onStatus: (status, error) => {
           if (status === 'running') {
             if (turnStop === undefined) turnStop = this.stops?.get(id) ?? null;
-            turn?.start();
+            turn?.start({ operationId: randomUUID(), turnId: runner.turnId });
           }
           const running = status === 'running' || status === 'starting';
           const other = this.runners.get(id);
