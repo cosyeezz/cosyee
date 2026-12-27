@@ -1,4 +1,5 @@
 import type { SessionConfig } from '@cosyee/shared';
+import { accountKey } from '../../engine/runtime/common.js';
 import type { DualApplication } from '../../engine/host/application.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import type { DotState, InflightPhase } from '../../state.js';
@@ -66,11 +67,20 @@ export function resumePromptText(phase: InflightPhase, extras?: readonly string[
   return parts.length > 0 ? `${base}\n\n${parts.join('\n\n')}` : base;
 }
 
+interface DeliveryCheck {
+  current(): boolean;
+  timer?: NodeJS.Timeout;
+  waiting?: boolean;
+  attempt?: string;
+  resume?: ResumeReason;
+}
+
 export class Recovery {
   protected closed = false;
   protected readonly startupRoutes = new Map<string, StartupRoute>();
   protected readonly pendingResume = new Map<string, NodeJS.Timeout>();
   private readonly running = new Map<string, object>();
+  private readonly checks = new Map<string, DeliveryCheck>();
   // 只在有授权的会话跟踪停止操作；清空再同值写回也必须废掉旧授权。
   private readonly revisions = new Map<string, object>();
   recoveryStarted = false;
@@ -79,14 +89,14 @@ export class Recovery {
 
   constructor(protected readonly p: RecoveryPorts, protected readonly drains: Drains, protected readonly host: DrainPorts) {}
 
-  hasPendingResume(id: string) { return this.pendingResume.has(id); }
-  busy(id: string) { return this.hasPendingResume(id) || this.running.has(id); }
+  hasPendingResume(id: string) { return this.pendingResume.has(id) || !!this.checks.get(id)?.timer; }
+  busy(id: string) { return this.pendingResume.has(id) || this.running.has(id) || this.checks.has(id); }
 
   stopChanged(id: string) {
     if (this.revisions.has(id)) this.revisions.set(id, {});
   }
 
-  protected identity(id: string, legacy = false) {
+  protected identity(id: string, legacy = false, delivery?: DeliveryCheck) {
     const { store } = this.p.dual.local;
     const { sessionStore, stops } = this.p;
     const row = legacy ? undefined : store.get(id);
@@ -94,6 +104,10 @@ export class Recovery {
     const owner = this.p.runners.get(id);
     const stop = stops?.get(id);
     const binding = sessionStore.binding(id);
+    const sameBinding = delivery?.current ?? (() => {
+      const bound = sessionStore.binding(id);
+      return binding.engine === bound.engine && binding.accountId === bound.accountId;
+    });
     const model = sessionStore.configOf(id)?.model;
     const revision = this.revisions.get(id) ?? {};
     this.revisions.set(id, revision);
@@ -101,8 +115,7 @@ export class Recovery {
       if (this.closed || this.p.runners.get(id) !== expected || this.p.purging(id) || this.p.store?.state.deleted[id] || this.revisions.get(id) !== revision ||
           (stop ? !stops?.isCurrent(id, stop) : stops?.get(id))) return false;
       const live = store.get(id);
-      const bound = sessionStore.binding(id);
-      return binding.engine === bound.engine && binding.accountId === bound.accountId && model === sessionStore.configOf(id)?.model &&
+      return sameBinding() && model === sessionStore.configOf(id)?.model &&
         (!row ? !live : !!live && live.kind === row.kind && live.ephemeral === row.ephemeral && live.createdAt === row.createdAt && live.model === row.model && live.cwd === row.cwd &&
           live.account.machine === row.account.machine && live.account.type === row.account.type && live.account.accountId === row.account.accountId &&
           epoch === store.bindingEpoch(id)) && !live?.requests?.length && !this.p.prompt(id);
@@ -111,7 +124,12 @@ export class Recovery {
 
   protected retire(id: string) { if (!this.busy(id) && !this.p.retrying.has(id)) this.revisions.delete(id); }
 
-  cancel(id: string) {
+  cancelResume(id: string) {
+    const check = this.checks.get(id);
+    if (check) {
+      check.resume = undefined;
+      return true;
+    }
     clearTimeout(this.pendingResume.get(id));
     const pending = this.pendingResume.delete(id);
     const running = this.running.delete(id);
@@ -119,8 +137,17 @@ export class Recovery {
     return pending || running;
   }
 
+  cancel(id: string) {
+    const cancelled = this.cancelResume(id);
+    const check = this.checks.get(id);
+    if (check) this.finishCheck(id, check, 'stop');
+    return cancelled;
+  }
+
   forget(id: string) {
-    this.cancel(id);
+    clearTimeout(this.checks.get(id)?.timer);
+    this.checks.delete(id);
+    this.cancelResume(id);
     this.externalRecovery.delete(id);
     this.answeredPrompts.delete(id);
     this.startupRoutes.delete(id);
@@ -130,6 +157,8 @@ export class Recovery {
     this.closed = true;
     for (const timer of this.pendingResume.values()) clearTimeout(timer);
     this.pendingResume.clear();
+    for (const check of this.checks.values()) clearTimeout(check.timer);
+    this.checks.clear();
     this.running.clear();
     this.revisions.clear();
     this.externalRecovery.clear();
@@ -143,7 +172,15 @@ export class Recovery {
   }
 
   releaseRecovery(id: string, route: 'recovery' | 'staggered' = 'recovery', permit?: () => boolean) {
-    if (this.closed || !this.recoveryStarted || this.busy(id) || this.p.store?.state.deleted[id] || this.p.purging(id)) return;
+    if (this.closed || !this.recoveryStarted || this.p.store?.state.deleted[id] || this.p.purging(id)) return;
+    const check = this.checks.get(id);
+    if (check?.waiting && this.isDeliveryIdle(id)) {
+      clearTimeout(check.timer);
+      check.timer = undefined;
+      void this.runCheck(id, check);
+      return;
+    }
+    if (this.busy(id)) return;
     const flow = this.host.flow(id);
     if (flow.handoff || flow.quota || this.p.switching(id) || flow.compact || this.drains.isDraining(id) || this.drains.isHolding(id)) return;
     const { mailbox, store } = this.p.dual.local;
@@ -168,14 +205,19 @@ export class Recovery {
   }
 
   async resumeSession(id: string, phase: ResumePhase, reason: ResumeReason, opts?: { cwd?: string }) {
-    if (this.closed || this.p.purging(id) || this.running.has(id) || phase === 'waiting-user') return;
+    if (this.closed || this.p.purging(id) || this.running.has(id) || this.checks.has(id) || phase === 'waiting-user') return;
+    if (this.p.dual.local.mailbox.hasBlockedDelivery(id)) return this.checkDelivery(id, reason);
+    return this.resumeReady(id, phase, reason, opts?.cwd);
+  }
+
+  private async resumeReady(id: string, phase: Exclude<ResumePhase, 'waiting-user'>, reason: ResumeReason, cwd?: string) {
     const token = {};
     this.running.set(id, token);
     const current = () => !this.closed && this.running.get(id) === token;
     const done = this.p.track(id);
     let accepted = false;
     try {
-      accepted = await this.resumeBoundSession(id, phase, reason, current, opts?.cwd);
+      accepted = await this.resumeBoundSession(id, phase, reason, current, cwd);
     } finally {
       if (current()) {
         this.running.delete(id);
@@ -201,14 +243,6 @@ export class Recovery {
         !this.drains.isDraining(id) && !this.drains.isHolding(id) && (!runner || runner.status === 'idle' || flow.compact);
     };
     if (!eligible() || p.unavailable(id)) return false;
-    if (mailbox.hasBlockedDelivery(id)) {
-      if (p.retrying.has(id) || !this.isDeliveryIdle(id)) return false;
-      p.retrying.add(id);
-      try {
-        if (!await this.settleDelivery(id, undefined, current) || !eligible()) return false;
-      } finally { p.retrying.delete(id); }
-      phase = store.inflightTurnId(id) ? 'generating' : 'deliver-only';
-    }
     if (phase === 'deliver-only') return true;
     const turnId = store.inflightTurnId(id);
     const same = this.identity(id);
@@ -257,11 +291,97 @@ export class Recovery {
   private isDeliveryIdle(id: string) {
     const runner = this.p.runners.get(id);
     const flow = this.host.flow(id);
-    return !flow.handoff && !this.p.switching(id) && !flow.quota && !this.drains.isHolding(id) &&
+    return !flow.handoff && !this.p.switching(id) && !flow.quota && !flow.compact && !this.drains.isHolding(id) &&
       !this.drains.isDraining(id) && (!runner || runner.status === 'idle');
   }
 
-  private async settleDelivery(id: string, choice?: 'resend' | 'discard', current = () => !this.closed): Promise<boolean> {
+  // 核对归回执所有，续跑只是结清后的可取消动作。错峰和等待占用结束共用同一份授权。
+  protected checkDelivery(id: string, reason: ResumeReason, delay = 0, choice?: 'resend' | 'discard'): Promise<void> | void {
+    if (this.closed || this.checks.has(id)) return;
+    const p = this.p;
+    const { store } = p.dual.local;
+    const binding = p.sessionStore.binding(id);
+    const epoch = store.bindingEpoch(id);
+    // 断电时业务绑定可能尚未落盘；新受理补齐原账号不算换绑。
+    const account = binding.accountId ?? store.get(id)?.account.accountId;
+    const check: DeliveryCheck = {
+      resume: reason,
+      current: () => {
+        if (this.closed || this.checks.get(id) !== check || p.purging(id) || p.store?.state.deleted[id]) return false;
+        const live = p.sessionStore.binding(id);
+        return live.engine === binding.engine && (live.accountId === binding.accountId || live.accountId === account) && store.bindingEpoch(id) === epoch;
+      },
+    };
+    this.checks.set(id, check);
+    if (delay) this.scheduleCheck(id, check, delay);
+    else return this.runCheck(id, check, choice);
+  }
+
+  private scheduleCheck(id: string, check: DeliveryCheck, delay: number) {
+    check.timer = setTimeout(() => {
+      check.timer = undefined;
+      void this.runCheck(id, check);
+    }, delay);
+    check.timer.unref?.();
+  }
+
+  private async runCheck(id: string, check: DeliveryCheck, choice?: 'resend' | 'discard') {
+    const p = this.p;
+    check.waiting = false;
+    let settled = false;
+    try {
+      if (!this.occupied(id, check) && check.current()) {
+        const done = p.track(id);
+        p.retrying.add(id);
+        try {
+          if (!p.unavailable(id)) settled = await this.settleDelivery(id, check, choice);
+        } finally { p.retrying.delete(id); done(); }
+      }
+    } catch (error) {
+      if (check.current()) p.error(id, error instanceof Error ? error.message : '恢复会话失败');
+    }
+    if (this.finishCheck(id, check, 'complete')) {
+      // 结清后授权才失效（新消息、停止、换绑）也要放行队尾；中途新出现的停止记录只挡续跑。
+      const resume = check.resume && (settled || !p.stops?.get(id)) && p.dual.local.store.inflightTurnId(id);
+      const phase = resume ? 'generating' : 'deliver-only';
+      await this.resumeReady(id, phase, check.resume ?? 'restart');
+    }
+  }
+
+  private occupied(id: string, check: DeliveryCheck) {
+    return this.p.retrying.has(id) || !this.isDeliveryIdle(id) ||
+      (!!check.attempt && this.p.dual.local.mailbox.isDelivering(check.attempt));
+  }
+
+  // 排空解除由 releaseRecovery 唤醒；其余占用没有统一结束通知，定时只看占用。
+  private finishCheck(id: string, check: DeliveryCheck, result: 'complete' | 'stop'): boolean {
+    if (this.checks.get(id) !== check) {
+      this.retire(id);
+      return false;
+    }
+    clearTimeout(check.timer);
+    const p = this.p;
+    const live = !this.closed && !p.purging(id) && !p.store?.state.deleted[id];
+    if (live && (result !== 'stop' || this.host.flow(id).quota) && this.occupied(id, check)) {
+      check.waiting = true;
+      this.scheduleCheck(id, check, 1000);
+      return false;
+    }
+    this.checks.delete(id);
+    this.retire(id);
+    if (!live) return false;
+    // 先撤销旧授权。只按当前队首登记选择入口，不用旧查询结果，也不查新账号历史。
+    const undelivered = p.stops?.get(id)?.undelivered;
+    if (p.dual.local.mailbox.hasBlockedDelivery(id)) {
+      if (!undelivered || undelivered !== p.dual.local.store.receipts.blocked(id)[0]?.item.messageId) p.undelivered(id);
+      return false;
+    }
+    if (undelivered) p.stops?.clear(id);
+    p.queue(id);
+    return result === 'complete';
+  }
+
+  private async settleDelivery(id: string, check: DeliveryCheck, choice?: 'resend' | 'discard'): Promise<boolean> {
     const p = this.p;
     const local = p.dual.local;
     const { store, mailbox } = local;
@@ -270,25 +390,27 @@ export class Recovery {
       const first = blocked[0];
       if (!first) break;
       const { messageId } = first.item;
+      check.attempt = first.attempt;
       if (mailbox.isDelivering(first.attempt)) return false;
-      const same = this.identity(id);
-      const found = choice === 'discard' ? 'unknown' : await local.evidence(id,
+      const row = store.get(id);
+      const bound = p.sessionStore.binding(id);
+      const original = row && (!bound.accountId || bound.accountId === row.account.accountId) &&
+        store.receipts.matchesBinding(id, first.attempt, JSON.stringify([accountKey(row.account), row.cwd]));
+      const same = this.identity(id, false, check);
+      const found = !original || choice === 'discard' ? 'unknown' : await local.evidence(id,
         blocked.filter(row => row.attempt === first.attempt).map(row => row.item.messageId));
       const action = found === 'present' ? 'confirm' : found === 'absent' ? 'resend' : choice;
       choice = undefined;
-      if (!current() || !same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
+      if (!same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
       const cwd = p.cwdOf.get(id) ?? store.get(id)?.cwd;
       if (!cwd) return false;
+      if (!action) return false;
       p.cwdOf.set(id, cwd);
-      if (!action) { p.undelivered(id); return false; }
       const runner = p.acquire(id, cwd, p.sessionStore.configOf(id) ?? p.fallback(id));
       if (!this.canRecover(id, runner)) return false;
       const settled = await runner.settleUnknown(messageId, action);
-      if (!current() || !same(runner)) return false;
-      if (!settled) { p.undelivered(id); return false; }
+      if (!settled || !same(runner)) return false;
     }
-    if (p.stops?.get(id)?.undelivered) p.stops.clear(id);
-    p.queue(id);
     return true;
   }
 
@@ -297,14 +419,8 @@ export class Recovery {
     p.checkNotPurging(id);
     const { store } = p.dual.local;
     if (store.receipts.blocked(id)[0]?.item.messageId !== messageId) throw new Error('这条消息已处理，请刷新后查看');
-    if (p.retrying.has(id) || !this.isDeliveryIdle(id)) throw new Error('会话正忙，请稍后再试');
-    p.retrying.add(id);
-    try {
-      if (!(await this.settleDelivery(id, action))) {
-        if (store.receipts.blocked(id)[0]?.item.messageId === messageId) throw new Error('会话正忙，请稍后再试');
-        return;
-      }
-      await this.resumeSession(id, store.inflightTurnId(id) ? 'generating' : 'deliver-only', 'restart');
-    } finally { p.retrying.delete(id); this.retire(id); }
+    if (this.checks.has(id) || p.retrying.has(id) || !this.isDeliveryIdle(id)) throw new Error('会话正忙，请稍后再试');
+    await this.checkDelivery(id, 'restart', 0, action);
+    if (!this.closed && store.receipts.blocked(id)[0]?.item.messageId === messageId) throw new Error('会话正忙，请稍后再试');
   }
 }

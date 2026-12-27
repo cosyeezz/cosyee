@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Store } from '../runtime/store.js';
-import { crashFixture, SID, until, type Host } from './crashFixture.js';
+import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
 
 let f: ReturnType<typeof crashFixture>;
 beforeEach(() => { f = crashFixture(); });
-afterEach(async c => { if (c.task.result?.state === 'fail') console.log(JSON.stringify(f.dump(), null, 1)); await f.dispose(); });
+afterEach(async c => { vi.useRealTimers(); if (c.task.result?.state === 'fail') console.log(JSON.stringify(f.dump(), null, 1)); await f.dispose(); });
 
 const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
 const settled = (h: Host) => until(() => !h.dual.local.mailbox.hasOutstanding(SID)
@@ -91,6 +91,196 @@ it.each(['resend', 'discard'] as const)('历史压缩过，查不清：停下等
   expect(f.received()).toEqual([...(action === 'resend' ? ['断电'] : []), '后来一', '后来二']);
   expect(h.stop).toBeNull();
   await expect(choose(h, action)).rejects.toThrow('已处理');
+});
+
+// 走用户受理入口；夹具的 send 直调 sendInternal，不经过取消续跑。
+const userSend = (h: Host, n: number) => h.manager['send']({ send() {} } as never, {
+  t: 'send', isNew: false, sessionId: SID, cwd: h.cwd, config: CONFIG, text: `后来${n}`, id: M(n), mode: 'later',
+});
+
+async function checking() {
+  const h = f.boot(await crashOnSend(1));
+  let finish!: (result: 'present' | 'absent' | 'unknown') => void;
+  const lookup = vi.spyOn(h.dual.local, 'evidence').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await h.manager.coordinator.recovery.startRecovery();
+  expect(lookup).toHaveBeenCalledOnce();
+  return { h, finish };
+}
+
+it.each(['resend', 'discard'] as const)('核对期间用户发来新消息，查不清等用户选 %s，队尾恰好各投一次', async action => {
+  const { h, finish } = await checking();
+  await userSend(h, 6);
+  finish('unknown');
+  await until(() => !h.manager['retrying'].has(SID));
+  expect(h.stop?.undelivered).toBe(M(5));
+  await userSend(h, 7);
+  expect(h.stop?.undelivered).toBe(M(5));
+  expect(f.received()).toEqual([]);
+  await choose(h, action);
+  await settled(h);
+  expect(f.received()).toEqual([...(action === 'resend' ? ['断电'] : []), '后来6', '后来7']);
+});
+
+it.each(['present', 'absent'] as const)('核对期间连发两条，证据 %s：不自动续跑，按序投递', async result => {
+  const { h, finish } = await checking();
+  await userSend(h, 6);
+  await userSend(h, 7);
+  finish(result);
+  await until(() => !h.manager['retrying'].has(SID));
+  expect(h.stop).toBeNull();
+  expect(h.dual.local.mailbox.hasBlockedDelivery(SID)).toBe(false);
+  if (result === 'present') expect(h.store.receipts.stateOf(SID, M(5))?.state).toBe('confirmed');
+  await settled(h);
+  expect(f.received()).toEqual([...(result === 'absent' ? ['断电'] : []), '后来6', '后来7']);
+});
+
+it.each(['停止记录', '停止', '换号', '交接', '排空'] as const)('核对中发生%s：保留用户选择入口', async event => {
+  const { h, finish } = await checking();
+  const { manager } = h;
+  if (event === '停止记录') h.stops.set(SID, { kind: 'interrupted', reason: '变化', state: 'stopped', attempts: 0, at: Date.now() });
+  if (event === '停止') expect(manager.interruptSession(SID)).toBe(true);
+  if (event === '换号') await expect(manager.switchSessionAccount(SID, 'b', { force: true })).resolves.toMatchObject({ code: 409, error: expect.stringContaining('尚未确认') });
+  if (event === '交接') await expect(manager.startHandoff(SID, { organize: { ...CONFIG, account: 'a' }, target: { ...CONFIG, account: 'b' } })).resolves.toMatchObject({ code: 409, error: expect.stringContaining('尚未确认') });
+  if (event === '排空') {
+    manager.coordinator.setHoldForRestart(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  }
+  finish(event === '停止' || event === '停止记录' ? 'absent' : 'unknown');
+  if (event === '排空') {
+    await vi.advanceTimersByTimeAsync(0);
+    const blocked = vi.spyOn(h.store.receipts, 'blocked');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(blocked).not.toHaveBeenCalled();
+    expect(h.dual.local.evidence).toHaveBeenCalledOnce();
+    expect(h.stop).toBeNull();
+    vi.mocked(h.dual.local.evidence).mockResolvedValueOnce('unknown');
+    manager.coordinator.cancelDrainSessions();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.stop?.undelivered).toBe(M(5));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(h.dual.local.evidence).toHaveBeenCalledTimes(2);
+  } else await until(() => !manager['retrying'].has(SID));
+  expect(h.stop?.undelivered).toBe(M(5));
+  expect(f.received()).toEqual([]);
+  expect(manager['runners'].has(SID)).toBe(false);
+});
+
+it.each(['删除', '永久删除中', '遗忘', '关停'] as const)('核对中%s：迟到的结果不改停止记录、不碰引擎', async event => {
+  const { h, finish } = await checking();
+  const { manager } = h;
+  const acquire = vi.spyOn(manager as never, 'recoveryRunner');
+  const write = vi.spyOn(h.stops, 'set');
+  if (event === '删除') h.state.state.deleted[SID] = { at: Date.now() } as never;
+  if (event === '永久删除中') {
+    await expect(manager.preparePurge([SID])).rejects.toThrow(/无法永久删除/);
+    manager['purging'].add(SID);
+  }
+  if (event === '遗忘') manager.coordinator.forget(SID);
+  if (event === '关停') await manager.shutdown();
+
+  finish('absent');
+  await until(() => !manager['retrying'].has(SID));
+  expect(acquire).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+  expect(manager.coordinator.recovery.busy(SID)).toBe(false);
+});
+
+it.each(['查询前', '查询中'] as const)('%s换绑：不按新账号查历史或重发，未决原件交用户选择', async when => {
+  const h = f.boot(await crashOnSend(1));
+  const acquire = vi.spyOn(h.manager as never, 'recoveryRunner');
+  let finish!: () => void;
+  const lookup = vi.spyOn(h.dual.local, 'evidence').mockImplementation(() => new Promise(resolve => { finish = () => resolve('absent'); }));
+  if (when === '查询前') h.bindAccount(SID, 'b');
+  await h.manager.coordinator.recovery.startRecovery();
+  if (when === '查询中') {
+    h.bindAccount(SID, 'b');
+    finish();
+  }
+  expect(lookup).toHaveBeenCalledTimes(when === '查询前' ? 0 : 1);
+  await until(() => !h.manager.coordinator.recovery.busy(SID));
+  expect(h.stop?.undelivered).toBe(M(5));
+  expect(acquire).not.toHaveBeenCalled();
+  expect(f.received()).toEqual([]);
+});
+
+it('业务账号缺失时可补齐引擎原账号，不作换绑处理', async () => {
+  const h = f.boot(await crashOnSend(1));
+  h.sessionStore.unbind(SID, 'account');
+  let finish!: () => void;
+  vi.spyOn(h.dual.local, 'evidence').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve('absent'); }));
+  await h.manager.coordinator.recovery.startRecovery();
+  expect(h.sessionStore.binding(SID).accountId).toBeUndefined();
+  expect(h.store.get(SID)?.account.accountId).toBe('a');
+  h.bindAccount(SID, 'a');
+  finish();
+  await until(() => !h.manager.coordinator.recovery.busy(SID));
+  expect(h.stop).toBeNull();
+  await settled(h);
+  expect(f.received()).toEqual(['断电']);
+});
+
+it('错峰到点前收到新消息，仍核对原回执', async () => {
+  const h = f.boot(await crashOnSend(1));
+  const receipts = h.store.receipts;
+  const first = M(1);
+  const row = h.store.get(SID)!;
+  h.store.save({ ...row, sessionId: first, native: undefined });
+  const item = { messageId: M(2), content: [{ type: 'text' as const, text: '占位' }], mode: 'queue' as const, at: 1 };
+  h.store.enqueue(first, item);
+  expect(receipts.reserve(first, 'first', [item])).toBeTruthy();
+  expect(receipts.pendingSessions().map(r => r.sessionId)).toEqual([first, SID]);
+  const lookup = vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('unknown');
+  await h.manager.coordinator.recovery.startRecovery();
+  expect(h.manager.coordinator.recovery.hasPendingResume(SID)).toBe(true);
+  await userSend(h, 6);
+  expect(h.manager.coordinator.recovery.hasPendingResume(SID)).toBe(true);
+  await until(() => h.stop?.undelivered);
+  expect(lookup).toHaveBeenCalledWith(SID, [M(5)]);
+  expect(h.stop?.undelivered).toBe(M(5));
+});
+
+it.each(['新消息', '停止记录', '换绑'] as const)('结清最后一条的同时发生%s：核对收尾后队列有人放行', async event => {
+  const h = f.boot(await crashOnSend(1));
+  if (event === '新消息') h.stops.set(SID, { kind: 'interrupted', reason: '旧记录', state: 'stopped', attempts: 0, at: Date.now() });
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('absent');
+  const release = vi.spyOn(h.manager.coordinator.recovery, 'releaseRecovery');
+  const acquire = h.manager['recoveryRunner'].bind(h.manager);
+  vi.spyOn(h.manager as never, 'recoveryRunner').mockImplementation(((...args: Parameters<typeof acquire>) => {
+    const runner = acquire(...args);
+    const settle = runner.settleUnknown.bind(runner);
+    vi.spyOn(runner, 'settleUnknown').mockImplementation(async (...choice) => {
+      const result = await settle(...choice);
+      if (event === '新消息') await userSend(h, 6);
+      if (event === '停止记录') h.stops.set(SID, { kind: 'interrupted', reason: '用户停止', state: 'stopped', attempts: 0, at: Date.now() });
+      if (event === '换绑') h.bindAccount(SID, 'b');
+      release.mockClear();
+      return result;
+    });
+    return runner;
+  }) as never);
+  await h.manager.coordinator.recovery.startRecovery();
+  await until(() => release.mock.calls.length > 0);
+  await until(() => !h.manager.coordinator.recovery.busy(SID));
+  if (event === '停止记录') {
+    expect(h.stop?.reason).toBe('用户停止');
+    expect(f.received()).toEqual([]);
+    return;
+  }
+  expect(h.stop).toBeNull();
+  expect(h.dual.local.mailbox.hasBlockedDelivery(SID)).toBe(false);
+  // 只改业务绑定时引擎行仍是原账号，原件留在队列，等正式换号或下次发送对齐后再投。
+  if (event === '换绑') return;
+  await settled(h);
+  expect(f.received()).toEqual(['断电', '后来6']);
+});
+
+it('证据查询异常不丢失选择入口', async () => {
+  const h = f.boot(await crashOnSend(1));
+  vi.spyOn(h.dual.local, 'evidence').mockRejectedValueOnce(new Error('历史读取失败'));
+  await h.manager.coordinator.recovery.startRecovery();
+  await until(() => !h.manager.coordinator.recovery.busy(SID));
+  expect(h.stop?.undelivered).toBe(M(5));
+  expect(h.manager['retrying'].has(SID)).toBe(false);
 });
 
 it('未决停止记录重启后仍在，仍可选择', async () => {

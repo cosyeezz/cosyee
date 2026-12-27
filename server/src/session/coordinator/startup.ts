@@ -27,9 +27,9 @@ export class Startup extends Recovery {
     for (const finish of this.sleepers) finish();
   }
 
-  override cancel(id: string) {
+  override cancelResume(id: string) {
     const permit = this.startupPermits.delete(id);
-    return super.cancel(id) || permit;
+    return super.cancelResume(id) || permit;
   }
 
   recoveryIntents<T>(kind: string) {
@@ -168,11 +168,7 @@ export class Startup extends Recovery {
     for (const { sessionId: id } of store.receipts.pendingSessions()) {
       if (planned.has(id) || mailbox.isIsolated(id) || !mailbox.hasBlockedDelivery(id) || p.store?.state.deleted[id]) continue;
       planned.add(id);
-      const attempt = store.receipts.blocked(id)[0]?.attempt;
-      index = this.deferResume(id, index, async () => {
-        if (!attempt || p.retrying.has(id) || store.receipts.blocked(id)[0]?.attempt !== attempt) return;
-        await this.resumeSession(id, 'deliver-only', 'restart');
-      });
+      if (!this.busy(id)) void this.checkDelivery(id, 'restart', resumeAt(0, index++));
     }
     // 没有开轮的首条消息不能凭旧状态点虚构中断回合。
     const entries = p.dots.takeInflight((rec, id) => rec.phase !== 'waiting-user' && !mailbox.isIsolated(id))
