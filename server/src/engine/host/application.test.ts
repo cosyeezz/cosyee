@@ -602,7 +602,7 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
     expect(manager.hasLiveRunner(id)).toBe(true);
     expect(manager.liveSessionIds()).toContain(id);
     expect(() => manager.forgetSession(id)).toThrow('更换进程');
-    await expect(manager['performAccountSwitch'](id, 'new', {})).resolves.toMatchObject({ ok: false, code: 409 });
+    await expect(manager.switchSessionAccount(id, 'new', {})).resolves.toMatchObject({ ok: false, code: 409 });
     await expect(manager.awaitRunnerExit(id)).rejects.toMatchObject({ status: 409 });
     const send = vi.fn();
     await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));

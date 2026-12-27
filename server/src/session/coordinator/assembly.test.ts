@@ -178,6 +178,28 @@ async function accounts() {
   return h;
 }
 
+it('run 三命令共用真实会话：换号取消后可交接，交接期间压缩返回原拒绝原因', async () => {
+  const h = await accounts();
+  const c = h.manager.coordinator;
+  const user = { by: 'user' } as const;
+  h.send('HOLD');
+  await until(() => f.received().length === 2 && h.manager['runners'].get(SID)?.turnId);
+  const switching = c.run({ type: 'switch-account', sessionId: SID, account: 'accb' }, user);
+  await until(() => c.waiting(SID));
+  expect(h.manager.cancelSessionSwitch(SID)).toBe(true);
+  expect(await switching).toEqual({ status: 'cancelled' });
+  const handoff = c.run({ type: 'handoff', sessionId: SID, choice: {
+    organize: { account: 'acca', model: 'sonnet' }, target: { account: 'accb', model: 'sonnet' },
+  } }, user);
+  await until(() => c.state(SID) === 'handing-off');
+  expect(await c.run({ type: 'compact', sessionId: SID }, user)).toEqual({
+    status: 'failed', code: 409, error: '会话正在交接，暂时无法压缩',
+  });
+  expect(f.received()).toEqual(['你好', 'HOLD']);
+  f.release();
+  expect(await handoff).toEqual({ status: 'done' });
+});
+
 it.each(['换号', '交接'])('%s等待安全点时关停，不迁移、不改绑定、不续跑', async mode => {
   const h = await accounts();
   const m = h.manager;

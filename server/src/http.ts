@@ -3280,7 +3280,8 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 200, { ok: true });
       }
 
-      void deps.manager.startBackgroundSwitch(id, body.account, switchOpts);
+      void deps.manager.coordinator.run({ type: 'switch-account', sessionId: id, account: body.account, ...switchOpts },
+        { by: 'user' }, { accepted: true });
       return sendJson(res, 202, { ok: true, pending: true });
     }
 
@@ -3333,7 +3334,8 @@ export function createHandler(deps: HttpDeps) {
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
       // Manager 先冻结委派，再加载并校验对应账号的模型表。
-      const r = await deps.manager.startHandoff(id, { organize, target });
+      const r = await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, choice: { organize, target } },
+        { by: 'user' }, { background: true });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.changes.session(id, deps.manager.knownCwd(id));
       return sendJson(res, 202, r);
@@ -3390,7 +3392,7 @@ export function createHandler(deps: HttpDeps) {
         throw new HttpError(400, 'account 不合法');
       }
       const handoffOpts = typeof body.account === 'string' ? { account: body.account } : {};
-      return sendJson(res, 200, await deps.manager.planHandoff(id, body.promptId, handoffOpts));
+      return sendJson(res, 200, await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, promptId: body.promptId, ...handoffOpts }, { by: 'user' }));
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/viewed$/.exec(p))) {

@@ -1,24 +1,78 @@
-import type { Coordinator } from '../types.js';
+import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, QueueMode, CosyeeUserEvent } from '@cosyee/shared';
+import type { CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
+import type { Handoff, HandoffOptions } from './handoff.js';
+import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
 import { Drains, type DrainPorts } from './drain.js';
 import { sessionPhase, type PhaseFacts } from './phase.js';
-
 import { Retry, type RetryPorts } from './retry.js';
 import { Startup } from './startup.js';
 import type { RecoveryPorts } from './recovery.js';
 
+type Command<K extends SessionCommand['type']> = Extract<SessionCommand, { type: K }>;
+type Plan = { type: 'handoff'; sessionId: string; promptId: string; account?: string };
+type SwitchContext = { quota?: QuotaCompactSnapshot; loadSession?: boolean; organizing?: boolean; accepted?: boolean };
+type CompactResult = { ok: boolean; error?: string; busy?: boolean };
+type Manual = Command<'compact'> & { target?: never };
+interface ManualContext {
+  cwd: string; config: SessionConfig; text: string; isNew?: boolean; msgId?: string; mode?: QueueMode; source?: CosyeeUserEvent['source'];
+}
+
 interface Ports extends DrainPorts {
+  switches: Pick<SwitchAccount, 'start'>;
+  handoffs: Pick<Handoff, 'handoffSession'>;
+  plan(id: string, promptId: string, options: { account?: string }): Promise<{ sessionId: string; cwd: string }>;
+  manual(id: string, focus?: string, context?: ManualContext): Promise<void>;
+  quota(id: string, target: CompactTarget, expected?: StopInfo): Promise<CompactResult>;
   recovery: RecoveryPorts;
   retry: RetryPorts;
   facts(id: string): PhaseFacts;
 }
 
-class SessionCoordinator extends Drains implements Pick<Coordinator, 'state' | 'dispose'> {
+class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'state' | 'dispose'> {
   readonly recovery: Startup;
   readonly retry: Retry;
   constructor(private readonly source: Ports) {
     super(source, id => this.recovery.deferCompaction(id));
     this.recovery = new Startup(source.recovery, this, source);
     this.retry = new Retry(source.recovery, source.retry, this, source, this.recovery);
+  }
+
+  // 带调用上下文的入口保留原协议结果和同目标换号的 Promise 身份。
+  run(cmd: Plan, by: Trigger): ReturnType<Ports['plan']>;
+  run(cmd: Command<'switch-account'>, by: Trigger, context: SwitchContext): Promise<SwitchAccountResult>;
+  run(cmd: Command<'handoff'>, by: Trigger, context: HandoffOptions): ReturnType<Handoff['handoffSession']>;
+  run(cmd: Command<'compact'> & { target: CompactTarget }, by: Trigger, context: { expected?: StopInfo }): Promise<CompactResult>;
+  run(cmd: Manual, by: Trigger, context: ManualContext): Promise<void>;
+  run(cmd: SessionCommand, by: Trigger): Promise<CommandResult>;
+  run(cmd: SessionCommand | Plan, _by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext>) {
+    const id = cmd.sessionId;
+    if (cmd.type === 'handoff' && 'promptId' in cmd) return this.source.plan(id, cmd.promptId, { account: cmd.account });
+    let task: Promise<SwitchAccountResult | CompactResult | void>;
+    switch (cmd.type) {
+      case 'switch-account': {
+        const { account, model, effort, force, run } = cmd;
+        task = this.source.switches.start(id, account, { model, effort, force, run }, context?.quota,
+          context?.loadSession, context?.organizing, context?.accepted);
+        break;
+      }
+      case 'handoff': task = this.source.handoffs.handoffSession(id, cmd.choice, context); break;
+      case 'compact':
+        // WS 借号请求缺少目标也必须走目标校验，不能变成普通压缩。
+        task = 'target' in cmd ? this.source.quota(id, cmd.target!, context?.expected)
+          : this.source.manual(id, cmd.focus, context as ManualContext | undefined);
+        break;
+      default: return Promise.resolve<CommandResult>({ status: 'failed', code: 400, error: '不支持的会话命令' });
+    }
+    if (context) return task;
+    return task.then<CommandResult, CommandResult>(result => {
+      if (!result || result.ok) return { status: 'done' };
+      if (result.error === '已取消切换') return { status: 'cancelled' };
+      return { status: 'failed', code: 'code' in result ? result.code : 409, error: result.error ?? '压缩失败' };
+    }, error => {
+      const code = error?.status;
+      return { status: 'failed', code: code === 400 || code === 404 || code === 410 || code === 500 ? code : 409,
+        error: error instanceof Error ? error.message : String(error) };
+    });
   }
 
   override dispose() {

@@ -758,7 +758,8 @@ export class Manager {
       jobsFor: (...params) => this.jobsFor(...params),
       flushPending: (...params) => this.flushPending(...params),
       validateHandoffChoice: (...params) => this.validateHandoffChoice(...params),
-      performAccountSwitch: (...params) => this.performAccountSwitch(...params),
+      performAccountSwitch: (id, account, opts) => this.coordinator.run({ type: 'switch-account', sessionId: id, account, ...opts },
+        { by: 'user' }, { organizing: true }),
       sessionDefaults: (...params) => this.sessionDefaults(...params),
       defaultFallbackConfig: (...params) => this.defaultFallbackConfig(...params),
       defaultConfigForAccount: (...params) => this.defaultConfigForAccount(...params),
@@ -1029,6 +1030,17 @@ export class Manager {
     this.cavemanLevel = opts.cavemanLevel;
     this.dual = opts.dual;
     this.coordinator = createCoordinator({
+      switches: this.switches, handoffs: this.handoffs,
+      plan: (...params) => this.executePlanHandoff(...params),
+      manual: async (id, focus, context) => {
+        const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
+        if (!cwd) throw new HttpError(404, '会话不存在');
+        const config = context?.config ?? this.sessionStore.configOf(id) ?? this.runners.get(id)?.config;
+        if (!config) throw new HttpError(409, '缺少原会话配置');
+        await this.submitInternal(id, cwd, context?.text ?? `/compact ${focus ?? ''}`.trim(), config, context ?? {}, true);
+      },
+      quota: (id, target, expected = this.stops?.get(id) ?? undefined) => expected
+        ? this.executeQuotaCompact(id, expected, target) : Promise.resolve({ ok: false, error: '该会话没有停止记录' }),
       retry: {
         interval: opts.retryPollMs, epoch: () => this.shutdownEpoch,
         beforeRetry: () => this.foreground.beforeRetry(),
@@ -1040,16 +1052,19 @@ export class Manager {
         release: id => { if (this.quotaRetryPaused.delete(id)) this.coordinator.syncFlowHolds(id); },
         handoff: (id, stop) => {
           const from = stop.account ?? this.accounts?.resolve(id).id ?? DEFAULT_ID;
-          return this.handoffs.handoffSession(id, this.handoffs.resetHandoffRequest(id, from), { record: false, background: true });
+          return this.coordinator.run({ type: 'handoff', sessionId: id, choice: this.handoffs.resetHandoffRequest(id, from) },
+            { by: 'system', reason: 'quota' }, { record: false, background: true });
         },
         switch: async (id, stop) => {
           const pick = this.suggestAccount?.(stop.account ?? this.accounts?.resolve(id).id ?? DEFAULT_ID);
           if (!pick) return { ok: false, error: '没有其它可用账号' };
           const { model, effort } = this.defaultConfigForAccount(id, pick.account);
           if (!this.stops?.isCurrent(id, stop) || this.retrying.has(id)) return { ok: false, busy: true };
-          return this.switchSessionAccount(id, pick.account, { model, effort, run: true });
+          return this.coordinator.run({ type: 'switch-account', sessionId: id, account: pick.account, model, effort, run: true },
+            { by: 'system', reason: 'quota' }, {});
         },
-        compact: (id, stop, target) => this.executeQuotaCompact(id, stop, target),
+        compact: (id, stop, target) => this.coordinator.run({ type: 'compact', sessionId: id, target },
+          { by: 'system', reason: 'quota' }, { expected: stop }),
       },
       recovery: {
         dual: this.dual, dots: this.dots, sessions: this.sessions, store: this.store, stops: this.stops,
@@ -2613,19 +2628,27 @@ export class Manager {
    * 内部发送入口（用户 send 与自动/手动重试共用）：不清除 stops、不修改订阅关系。
    * 压缩流水线进行中或满足发送前压缩条件时，用户消息由宿主暂存，等压缩（及按需重建）完成后再投递。
    */
-  private async sendInternal(
+  private sendInternal(id: string, cwd: string, text: string, config: SessionConfig, opts: Parameters<Manager['submitInternal']>[4] = {}) {
+    if (!opts.handoff && /^\/compact(?:\s|$)/.test(text.trim())) {
+      return this.coordinator.run({ type: 'compact', sessionId: id, focus: text.trim().slice(8).trim() },
+        opts.source === 'system' ? { by: 'system', reason: 'retry' } : { by: 'user' }, { ...opts, cwd, text, config });
+    }
+    return this.submitInternal(id, cwd, text, config, opts);
+  }
+
+  private async submitInternal(
     id: string,
     cwd: string,
     text: string,
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; resume?: boolean; auto?: boolean; preserveBinding?: boolean; machine?: string; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
+    compact = false,
   ) {
     this.checkNotPurging(id);
     if (this.shuttingDown) throw new Error('服务正在关闭');
     if (opts.isNew && !this.sessionStore.hasEngineBinding(id) && this.sessionStore.isRebuilt()) {
       this.sessionStore.bind(id, { engine: 'claude' });
     }
-    const compact = /^\/compact(?:\s|$)/.test(text.trim());
     while (!opts.handoff) {
       const decision = this.coordinator.admit(id, compact ? 'compact' : 'send');
       if (decision.action === 'reject') throw new Error(decision.error);
@@ -5971,7 +5994,11 @@ export class Manager {
    * 首条消息是计划全文 + 计划文件路径 + 原会话记录路径。原会话保持计划模式、配置不动；
    * 新会话默认沿用原账号，传 opts.account 时固定（pin）到该账号。
    */
-  async planHandoff(id: string, promptId: string, opts: { account?: string } = {}): Promise<{ sessionId: string; cwd: string }> {
+  planHandoff(id: string, promptId: string, opts: { account?: string } = {}) {
+    return this.coordinator.run({ type: 'handoff', sessionId: id, promptId, account: opts.account }, { by: 'user' });
+  }
+
+  private async executePlanHandoff(id: string, promptId: string, opts: { account?: string }): Promise<{ sessionId: string; cwd: string }> {
     const r = this.runners.get(id);
     const livePrompt = r?.promptItems().find((p) => p.id === promptId);
     let prompt: PendingPrompt | null = livePrompt ?? null;
@@ -6585,8 +6612,11 @@ export class Manager {
   }
 
   cancelHandoff(id: string) { return this.handoffs.cancelHandoff(id); }
-  startHandoff(id: string, req: HandoffPref) { return this.handoffs.startHandoff(id, req); }
-  handoffSession(id: string, req: HandoffPref, opts?: HandoffOptions) { return this.handoffs.handoffSession(id, req, opts); }
+  startHandoff(id: string, req: HandoffPref) { return this.handoffSession(id, req, { background: true }); }
+  handoffSession(id: string, choice: HandoffPref, opts: HandoffOptions = {}) {
+    return this.coordinator.run({ type: 'handoff', sessionId: id, choice },
+      opts.record === false ? { by: 'system', reason: 'recovery' } : { by: 'user' }, opts);
+  }
 
   isQuotaCompactActive(id: string): boolean {
     if (this.quotaCompacts.has(id)) return true;
@@ -6614,8 +6644,7 @@ export class Manager {
 
   private async retryCompact(client: Client, id: string, target: CompactTarget): Promise<void> {
     try {
-      const info = this.stops?.get(id);
-      const result = info ? await this.executeQuotaCompact(id, info, target) : { ok: false, error: '该会话没有停止记录' };
+      const result = await this.coordinator.run({ type: 'compact', sessionId: id, target }, { by: 'user' }, {});
       if (!result.ok) this.safeSend(client, { t: 'error', message: result.error ?? '压缩失败' });
     } catch (e) {
       this.safeSend(client, { t: 'error', message: e instanceof Error ? e.message : String(e) });
@@ -6948,15 +6977,12 @@ export class Manager {
   }
 
   switchSessionAccount(id: string, target: string, opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort } = {}) {
-    return this.switches.start(id, target, opts);
+    return this.coordinator.run({ type: 'switch-account', sessionId: id, account: target, ...opts }, { by: 'user' }, {});
   }
 
-  startBackgroundSwitch(id: string, target: string, opts: Parameters<SwitchAccount['start']>[2]) {
-    return this.switches.start(id, target, opts, undefined, true, false, true);
-  }
-
-  private performAccountSwitch(...params: Parameters<SwitchAccount['start']>) {
-    return this.switches.start(...params);
+  private performAccountSwitch(id: string, account: string, opts: Parameters<SwitchAccount['start']>[2], quota: QuotaCompactSnapshot, loadSession = true) {
+    return this.coordinator.run({ type: 'switch-account', sessionId: id, account, ...opts },
+      { by: 'system', reason: 'quota' }, { quota, loadSession });
   }
 
   cancelSessionSwitch(id: string) { return this.switches.cancelSessionSwitch(id); }

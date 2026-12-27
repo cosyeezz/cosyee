@@ -68,7 +68,7 @@ export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'session
   needsModels(engine: EngineId, account: string): boolean;
   loadModels(account: string, engine: EngineId): Promise<unknown>;
   modelError(key: string): string | undefined;
-  performAccountSwitch: SwitchAccount['start'];
+  performAccountSwitch(id: string, account: string, options: Parameters<SwitchAccount['start']>[2]): Promise<SwitchAccountResult>;
   sessionDefaults(): SessionConfig | null | undefined;
   defaultFallbackConfig(id: string, account: string): SessionConfig;
   defaultConfigForAccount(id: string, account: string): SessionConfig;
@@ -381,10 +381,6 @@ export class Handoff {
     }
   }
 
-  startHandoff(id: string, req: HandoffPref): Promise<SwitchAccountResult & { wrapping?: number }> {
-    return this.handoffSession(id, req, { background: true });
-  }
-
   /** 一次交接只占用一个原会话，重复触发复用当前进度。 */
   async handoffSession(
     id: string,
@@ -521,7 +517,7 @@ export class Handoff {
     if (org.account === currentAccount) {
       this.p.applyModelToSession(id, org.account, org.model, org.effort);
     } else {
-      const r = await this.p.performAccountSwitch(id, org.account, { model: org.model, ...(org.effort ? { effort: org.effort } : {}) }, undefined, true, true);
+      const r = await this.p.performAccountSwitch(id, org.account, { model: org.model, ...(org.effort ? { effort: org.effort } : {}) });
       if (!r.ok) return r;
       if (this.active.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
     }

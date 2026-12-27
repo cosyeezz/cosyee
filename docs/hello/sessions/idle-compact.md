@@ -23,6 +23,8 @@ paths:
 
 # 主会话压缩与闲置预整理
 
+`SessionCoordinator.run` 接收 `compact`。手动 `/compact` 保留原消息编号、配置和重点；有 `target` 时执行借号压缩，到点触发还须核对触发时的停止记录。
+
 ## 概要
 - 主会话压缩由 `CompressionHost`（`claude/compressionHost.ts`）、`session/coordinator/compaction.ts` 与 `engine/host/mainEngine.ts` 协同管理，内置委派子代理另走自己的压缩机制。
 - 手动 `/compact`、模型调用 `request_compaction` 和上下文阈值入口共用整理与收尾。七引擎（含 Pi）都可按 `triggerWindowSources` 认可的用量来源触发阈值压缩，原生自压缩另行上报。Claude 保留 `PreCompact`。
