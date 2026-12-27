@@ -7,6 +7,7 @@ import { seedLegacyQueue } from '../testing/legacyQueue.js';
 import { testSessionPorts } from '../../session/sessionFixture.js';
 import { scheduler } from '../../scheduler/index.js';
 import { DotState } from '../../state.js';
+import { Pins } from '../../pins.js';
 import { StopStore } from '../../stops.js';
 import { Trash } from '../../trash.js';
 import { StateStore } from '../../workspaces.js';
@@ -20,7 +21,7 @@ import { RuntimeGate } from '../runtime/index.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const config = { model: 'sonnet', effort: 'medium' } as const;
-function fixture(withConfig = false, openMailbox = false) {
+function fixture(withConfig = false, openMailbox = false, withPins = false) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
@@ -38,12 +39,13 @@ function fixture(withConfig = false, openMailbox = false) {
   const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
   const database = join(dir, 'saved.sqlite');
   const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
+  const pins = withPins ? new Pins(store) : undefined;
   const manager = new Manager({
-    dual, sessionStore, dots, stops, ...testSessionPorts(dots),
+    dual, sessionStore, dots, stops, ...testSessionPorts(dots), pins,
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });
-  return { manager, dir, dual, database, engines, sessionStore, options, stops, dots, state: store };
+  return { manager, dir, dual, database, engines, sessionStore, options, stops, dots, pins, state: store };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
@@ -68,6 +70,25 @@ it.each(['claude', 'codex'] as const)('subscribing to %s shows a persisted queue
     expect(store.receipts.hasPending(id)).toBe(true);
     expect(dual.local.mailbox.entries(id).filter(q => q.id === 'old')).toHaveLength(1);
   } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it('待答点不变时，后台开始和结束都通知对应目录；只在新增置顶时刷新集合', async () => {
+  const { manager, dual, dir, dots, pins } = fixture(false, true, true);
+  const send = vi.fn();
+  try {
+    manager['cwdOf'].set(id, dir);
+    manager.addClient({ send });
+    dots.setAttention(id, true);
+    manager.changes.flush();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ dirs: [dir], scopes: ['pins'] }));
+    for (const count of [1, 0]) {
+      send.mockClear();
+      dots.setBackground(id, count, 'delegate');
+      expect(dots.dot(id)).toBe('attention');
+      manager.changes.flush();
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'sessions.changed', dirs: [dir], scopes: [] }));
+    }
+  } finally { pins!.dispose(); await manager.shutdown(); await dual.dispose(); }
 });
 
 it('仅队列暂扣改变 phase，状态点不变也发布', async () => {
