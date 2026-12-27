@@ -1,3 +1,4 @@
+import * as processes from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -5,13 +6,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
+import * as shared from '@cosyee/shared';
 import type { AccountKind } from '@cosyee/shared';
+import { Server } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
+import { fault } from '../engine/contract.js';
+import { NamespaceNetworks } from '../egress/network.js';
+import { memoryLink, syntheticVm } from '../vm/testkit.js';
+import { vmAccountRoot } from './isolated.js';
+import { loginSandbox } from './loginSandbox.js';
 import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
-import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
+import { loginDeps, loginFacade, occupyIdentity } from './managerLoginTestHelper.js';
 import { createCodebuddyAdapter } from './adapters/codebuddy.js';
-import { CodeBuddyAccounts } from './codebuddy.js';
-import { credFileIn } from './codebuddy-env.js';
+import { CodeBuddyAccounts, codebuddyAcpSpawnEnv } from './codebuddy.js';
+import { codebuddyAccountEnv, credFileIn } from './codebuddy-env.js';
 import { AccountDatabase } from './database.js';
 import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
@@ -19,11 +28,16 @@ import { hasStagingMarker } from './loginStaging.js';
 import { createRouteResolver } from './route.js';
 import type { AdapterLoginContext, AdapterLoginOutcome } from './types.js';
 
+vi.mock('node:child_process', async original => ({ ...await original<typeof processes>(), spawn: vi.fn() }));
+
 const family = 'codebuddy';
 const route = { place: 'host' } as const;
 const options = { method: 'importLocal', label: 'A' };
 let teardown: () => Promise<void>;
-afterEach(async () => { await teardown(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+afterEach(async () => {
+  try { await teardown(); }
+  finally { vi.mocked(processes.spawn).mockReset(); vi.restoreAllMocks(); vi.unstubAllEnvs(); }
+});
 
 function writeCred(file: string, uid: string, seq: number) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -98,6 +112,194 @@ function setup(timeout = 5000) {
   const wait = (id: string, status: string) => vi.waitFor(() => expect(facade.getLogin(id)?.status).toBe(status), { interval: 5 });
   return { tmp, root, before, deps, manager, db, changed, facade, start, wait, children, release, prepared: () => prepared, context: () => context };
 }
+
+const vmRoute = { place: 'vm', via: 'direct' } as const;
+
+async function guestSetup(timeout = 5000, missing = false) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-login-codebuddy-vm-'));
+  vi.stubEnv('COSYEE_HOME', tmp);
+  vi.stubEnv('COSYEE_CODEBUDDY_ACCOUNTS_DIR', path.join(tmp, 'host'));
+  vi.stubEnv('CODEBUDDY_API_KEY', 'discard');
+  vi.stubEnv('HTTPS_PROXY', 'discard');
+  const supports = shared.supportsVm;
+  vi.spyOn(shared, 'supportsVm').mockImplementation(((type: shared.MainEngineId) => type === family || supports(type)) as typeof supports);
+  const vm = await syntheticVm(family);
+  const listen = vi.spyOn(Server.prototype, 'listen').mockImplementation(() => { throw new Error('不应监听端口'); });
+  const db = new AccountDatabase({ file: ':memory:' });
+  const store = Object.create(StateStore.prototype, { accountDb: { value: db }, state: { get: () => db.legacyFields() } }) as StateStore;
+  const unused = vi.fn((): never => { throw new Error('不应使用本机'); });
+  const network = new NamespaceNetworks({} as never, unused);
+  const jobs: ReturnType<typeof browser>[] = [];
+  let leases = 0, pages = 0, opened = 0, live = 0, dir = '';
+  let shutdown = () => {};
+  let readPage: () => string | null = () => null;
+  const vmUse = { acquire: async () => { leases++; return { release() { leases--; } }; } };
+  const sandbox = loginSandbox('local', {
+    network, vmUse, paths: { toGuest: unused, toHost: unused },
+    host: { open: async ({ site, namespaceId, updateCli }) => {
+      if (missing) throw fault('VM_CLI_REQUIRED', shared.VM_CLI_REQUIRED_MESSAGE);
+      expect(updateCli).toBe(true);
+      dir = network.loginTarget(namespaceId)!.dir;
+      expect(path.dirname(dir)).toBe(vmAccountRoot(family));
+      expect(hasStagingMarker(dir)).toBe(true);
+      expect(site.mounts).toEqual([
+        { host: path.dirname(credFileIn(dir)), guest: '/home/engine/.local/share/CodeBuddyExtension/Data/Public/auth', mode: 'rw' },
+        { host: path.join(dir, '.codebuddy'), guest: '/home/engine/.codebuddy', mode: 'rw', create: true },
+      ]);
+      expect(site.mounts!.every(m => fs.statSync(m.host).isDirectory())).toBe(true);
+      const { a, b } = memoryLink();
+      shutdown = () => b.close(); opened++;
+      return { link: a, mount: unused, close: async () => { opened--; a.close(); } };
+    } },
+    connect: async link => ({ driver: {} as never, spawn: async (command, args, opts) => {
+      expect([command, ...args]).toEqual(['codebuddy', '--acp']);
+      expect(isDeepStrictEqual(opts?.env, { HOME: '/home/engine', CODEBUDDY_CONFIG_DIR: '/home/engine/.codebuddy' })).toBe(true);
+      const job = browser(dir, jobs.length + 1);
+      jobs.push(job); live++;
+      const exited = new Promise<{ code: number; signal: null }>(resolve => job.proc.once('close', code => {
+        setTimeout(() => { live--; resolve({ code, signal: null }); }, 20);
+      }));
+      link.onState(() => job.proc.kill());
+      return { child: job.proc as unknown as ChildProcess, pid: 0, exited, stop: async () => { job.proc.kill(); await exited; } };
+    } }),
+  }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
+  const changed = vi.fn();
+  const manager = new CodeBuddyAccounts({ store, onChanged: changed, resolveCodeBuddy: () => null, spawnAcp: unused,
+    loginBlocked: unused, localCredFile: unused, vmLogin: {
+      start: (id, signal) => sandbox.start(family, id, signal),
+      page: login => { pages++; readPage = login.page; return { url: 'local-page', end: async () => { pages--; } }; },
+    } });
+  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never });
+  teardown = async () => {
+    await h.facade.dispose(); manager.dispose(); db.close(); await vm.dispose();
+    if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-login-codebuddy-vm-')) fs.rmSync(tmp, { recursive: true, force: true });
+    expect(vm.hostIO).toEqual([]);
+    expect(vi.mocked(processes.spawn).mock.calls.length).toBe(0);
+    expect([unused.mock.calls.length, listen.mock.calls.length, leases, pages, opened, live]).toEqual([0, 0, 0, 0, 0, 0]);
+  };
+  const start = async (accountId?: string, relocate = false) => {
+    let flow: string;
+    if (accountId && relocate) {
+      const result = await h.facade.setRoute(accountId, vmRoute, family, { login: { method: 'browser' } });
+      if (result.status !== 'login-started') throw new Error('需要登录');
+      flow = result.flow.flowId;
+    } else flow = h.start({ route: vmRoute, method: 'browser', accountId });
+    await h.wait(flow, 'waiting');
+    const waiting = h.facade.getLogin(flow)!.waiting!;
+    expect(!!waiting.openIn && waiting.url === 'local-page' && !!readPage()).toBe(true);
+    const job = jobs.at(-1)!;
+    expect(fs.existsSync(credFileIn(job.dir))).toBe(false);
+    return { ...job, flow, shutdown, async wait(success: boolean) {
+      const view = await h.wait(flow, success ? 'done' : 'failed');
+      expect([leases, pages, opened, live, h.facade.activeStagingDirs().size]).toEqual([0, 0, 0, 0, 0]);
+      return view.accountId!;
+    } };
+  };
+  return { ...h, begin: h.start, start, manager, db, changed, tmp };
+}
+
+it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '应用退出'])('虚拟机网页登录新增和重登：%s', async reason => {
+  const r = await guestSetup(reason === '超时' ? 350 : 5000);
+  const success = reason === '成功';
+  const first = await r.start();
+  first.finish();
+  const id = await first.wait(true);
+  const key = { family, id } as const;
+  expect(r.db.get(key)?.place).toBe('vm');
+  expect(r.manager.reloginProblem(id)).toBeNull();
+  const file = credFileIn(first.dir);
+  const old = fs.readFileSync(file);
+  for (const target of [undefined, id]) {
+    if (!target && (success || reason === '应用退出')) continue;
+    const before = r.db.snapshot();
+    const job = await r.start(target);
+    expect(job.dir).not.toBe(first.dir);
+    if (success) job.finish();
+    if (reason === '失败') job.proc.kill();
+    if (reason === '取消') await r.facade.cancelLogin(job.flow);
+    if (reason === '虚拟机停止') job.shutdown();
+    if (reason === '应用退出') await r.facade.dispose();
+    await job.wait(success);
+    expect(accountUseCount(r.db, key)).toBe(0);
+    expect(fs.existsSync(job.dir)).toBe(false);
+    expect(old.equals(fs.readFileSync(file))).toBe(!success);
+    expect(r.changed).toHaveBeenCalledTimes(success ? 2 : 1);
+    if (!success) expect(r.db.snapshot()).toEqual(before);
+    else expect(r.db.get(key)?.generation).toBe(2);
+  }
+});
+
+it.each(['one', 'other'])('换到虚拟机须用相同身份重新登录：%s', async identity => {
+  const r = await guestSetup();
+  const id = 'original';
+  const dir = path.join(r.tmp, 'host', id);
+  writeCred(credFileIn(dir), 'one', 1);
+  const identityHash = (await r.manager.inspectAccountDir(dir, 'host')).identityHash!;
+  r.db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '', createdAt: 1, source: 'browser', identityHash } }]);
+  const before = r.db.snapshot();
+  const job = await r.start(id, true);
+  job.finish(identity);
+  const next = await job.wait(identity === 'one');
+  if (identity === 'one') {
+    expect(r.db.get({ family, id })?.removedAt).not.toBeNull();
+    expect(r.db.get({ family, id: next })).toMatchObject({ place: 'vm', dir: job.dir, identityHash });
+    expect((await r.manager.inspectAccountDir(job.dir, 'vm')).identityHash).toBe(identityHash);
+  } else {
+    expect(r.db.snapshot()).toEqual(before);
+    expect(fs.existsSync(job.dir)).toBe(false);
+  }
+});
+
+it('虚拟机不提供导入，手工请求也拒绝；缺命令行只提示安装', async () => {
+  const r = await guestSetup(5000, true);
+  const methods = r.facade.capabilities(family).loginMethods;
+  expect(methods.filter(m => m.places.includes('vm')).map(m => m.id)).toEqual(['browser']);
+  const before = r.db.snapshot();
+  const denied = await r.wait(r.begin({ route: vmRoute, method: 'importLocal' }), 'failed');
+  expect(denied.error?.includes('不能导入')).toBe(true);
+  const host = await r.wait(r.begin({ method: 'browser' }), 'failed');
+  expect(host.error?.includes('没有安装 CodeBuddy Code')).toBe(true);
+  const missing = await r.wait(r.begin({ route: vmRoute, method: 'browser' }), 'failed');
+  expect(missing.error === shared.VM_CLI_REQUIRED_MESSAGE).toBe(true);
+  expect(r.db.snapshot()).toEqual(before);
+});
+
+it('未装配虚拟机登录、登记位置不符或暂存标记不符时不启动进程', async () => {
+  const s = setup();
+  const dir = path.join(s.tmp, 'outside');
+  const ctx: AdapterLoginContext = { accountId: 'original', dir, flowId: 'flow', kind: family, route: vmRoute,
+    method: 'browser', mode: 'add', signal: new AbortController().signal, onWaiting: vi.fn(), vmLogin: { dir, browser: 'vm' } };
+  await expect(s.manager.beginAccountLogin(ctx)).rejects.toThrow('虚拟机登录不可用');
+  const start = vi.fn();
+  const manager = new CodeBuddyAccounts({ ...s.deps, vmLogin: { start, page: vi.fn() } });
+  try {
+    await expect(manager.beginAccountLogin(ctx)).rejects.toThrow('虚拟机登录目录不可用');
+    vi.stubEnv('COSYEE_HOME', s.tmp);
+    const isolated = path.join(s.tmp, 'engine-isolated', 'accounts', family, ctx.accountId);
+    fs.mkdirSync(isolated, { recursive: true });
+    await expect(manager.beginAccountLogin({ ...ctx, dir: isolated, vmLogin: { dir: isolated, browser: 'vm' } })).rejects.toThrow('虚拟机登录目录不可用');
+    expect(start).not.toHaveBeenCalled();
+    expect(s.children).toHaveLength(0);
+  } finally { manager.dispose(); }
+});
+
+it('本机仍以原命令、参数、环境启动网页登录', async () => {
+  const s = setup();
+  const child = browser(path.join(s.tmp, 'host'), 1);
+  const spawn = vi.mocked(processes.spawn).mockReturnValueOnce(child.proc as unknown as ChildProcess);
+  const manager = new CodeBuddyAccounts({ ...s.deps, spawnAcp: undefined, resolveCodeBuddy: () => 'fake.exe' });
+  const h = loginFacade(family, manager, s.db);
+  try {
+    const flow = h.start({ method: 'browser' });
+    await h.wait(flow, 'waiting');
+    const [command, args, options] = spawn.mock.calls[0]!;
+    expect([command, args, options?.cwd]).toEqual(['fake.exe', ['--acp'], os.tmpdir()]);
+    const home = path.dirname(options!.env!.CODEBUDDY_CONFIG_DIR!);
+    expect(path.dirname(home)).toBe(s.root);
+    expect(isDeepStrictEqual(options!.env, codebuddyAcpSpawnEnv(codebuddyAccountEnv(home)))).toBe(true);
+    await h.facade.cancelLogin(flow);
+  } finally { await h.facade.dispose(); manager.dispose(); }
+});
 
 it('网页协议关闭进程后才交付；重登失败不改变原文件和账号行', async () => {
   const s = setup();

@@ -44,7 +44,7 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
   return {
     kind,
     vmLogin: () => ({
-      command: kind, browser: 'vm', port: null,
+      command: kind, browser: 'vm', port: null, stageRelogin: true,
       site: t => codeBuddySite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
       args: () => ['--acp'],
     }),
