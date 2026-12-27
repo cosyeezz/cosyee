@@ -21,9 +21,14 @@
 - 旧会话没有 index.json 时，首次读取用 `jobs.json` 加上 `<toolUseId>.jsonl` 回填一次（`DelegateRecorder.backfillIndex`）。
 - 代码在 `server/src/delegate/record.ts`（`readIndex`、`upsertIndex`、`indexMtime`）。
 
+## 前端会话列表摘要
+- 与 `/activity` 统计分开：`web/src/app/useSessionSummaries.ts` 按会话编号保存 `SessionSummary`。目录（含协作）、置顶、阶段列表和单独打开的阶段只存编号；最后一个引用消失才回收。换号与交接框也按编号取最新摘要。
+- `replaceList` 按列表替换顺序，同列表只接受最后发出的请求。完整快照和 `updateSummary` 共用本地发起序号。每个会话记录快照序号和局部写入的字段序号；不比快照新的整行忽略，否则只保留晚于该请求写入的字段，清掉其余字段序号。内容相同沿用原对象。单条更新不创建成员，移动、置顶和恢复仍由列表校准。改名、清未读失败时，仅当字段序号仍属于该次乐观写入才回退。
+- `MainApp.tsx` 对 `sessions.changed` 保留 150ms 尾部防抖；`sidebar.changed` 和重连立即刷新。
+
 ## 前端
 - 汇总放在 `web/src/core/activitySummary.ts`：按 sessionId 的 12 条 LRU + `activeId` 指针（`setActiveActivitySession` / `keepActivitySummaryFor` 只切指针，不清其他会话），切回立即显示缓存再后台刷新；比较用 `version + delegateOverlayKey`，没变化不替换引用。`web/src/app/MainApp.tsx` 只在首载 / 切会话、轮结束（running true→false，轮开始不拉）、委派快照变化、重连（`reconnectEpoch`）时拉取（搜 `sessionActivity`）。
-- 右栏其他数据同样按会话 12 条缓存：subCosts / sessionUsage（MainApp）、账号轨迹（useSessionAccount）、useSubagents。`sessions.changed` 触发的 loadSessions / loadPins 150ms 尾部防抖。
+- 右栏其他数据同样按会话 12 条缓存：subCosts / sessionUsage（MainApp）、账号轨迹（useSessionAccount）、useSubagents。
 - 右栏渲染：ContextPanel 等 memo；`useThrottledTurns` 在运行中把 turns 节流到约 1s；`ContextPanel hidden` 收起时自定义比较器跳过重渲染，展开立即更新。
 - 会话流 SessionDock：`web/src/ui/flow/sessionActivity.ts` 的 `mergeActivitySummary` 处理三类数据：
   - 子代理按汇总顺序排列。未加载轮建占位行（`turnId = t<turn>`、`placeholder`），点开时 MainApp 的 `onOpenSubagent` 先 `ensureLoaded` 到那一轮。

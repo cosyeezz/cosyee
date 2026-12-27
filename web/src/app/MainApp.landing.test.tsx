@@ -7,13 +7,16 @@ import { api, socket } from '../core/api';
 import { accountStore } from '../core/accounts';
 import { MainApp } from './MainApp';
 
-// 只挂载主会话列，保留真实的 MainApp → Composer → ModelMenu。
+import * as rowMenu from '../ui/sidebar/SessionRowMenu';
+
+// 默认只挂载主会话列，计数用例同时挂载真实侧栏。
+let showSidebar = false;
 const shell = vi.hoisted(() => ({} as {
   onNewSession: () => void;
   sidebar: ReactElement<{ onSelectSession: (id: string) => void }>;
 }));
 vi.mock('../ui/layout/AppShell', () => ({
-  AppShell: (props: { main: ReactNode } & typeof shell) => { Object.assign(shell, props); return props.main; },
+  AppShell: (props: { main: ReactNode } & typeof shell) => { Object.assign(shell, props); return showSidebar ? <>{props.sidebar}{props.main}</> : props.main; },
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -91,6 +94,7 @@ async function open(from: 'list' | 'pin' = 'list', last = '/api/bootstrap') {
 }
 
 beforeEach(() => {
+  showSidebar = false;
   localStorage.clear();
   models = null;
   sessions = [session];
@@ -117,6 +121,23 @@ afterEach(() => {
   localStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it('侧栏单条更新只重绘对应行', async () => {
+  showSidebar = true;
+  sessions = [session, other, { ...other, id: 's3' }];
+  // SessionRow 每次渲染都会调用一次，保留原组件的 memo 边界。
+  const render = vi.spyOn(rowMenu, 'rowAccountText');
+  await open('pin');
+  expect(host.querySelectorAll('.cz-sidebar__row')).toHaveLength(3);
+  render.mockClear();
+  await emit({ t: 'session.config', sessionId: 's2', config: { ...other.config!, model: 'changed' } });
+  expect.soft(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
+  render.mockClear();
+  sessions[1] = { ...other, title: '自动生成', config: { ...other.config!, model: 'changed' } };
+  await emit({ t: 'sidebar.changed' });
+  await flush();
+  expect(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
 });
 
 describe('启动时自动打开的会话', () => {
