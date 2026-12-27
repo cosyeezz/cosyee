@@ -383,6 +383,27 @@ describe('Accounts', () => {
     expect(runner).not.toHaveBeenCalled();
   });
 
+  it('Claude 重置复查合并等待期间取消，不再补采', async () => {
+    const a = makeAccounts({ unbound: true });
+    const { id } = await addAccount(a, 'probe', 'Probe');
+    let alive = true;
+    const runner = vi.fn(async () => { alive = false; return false; });
+    a.accounts.bindQuotaRunner(runner);
+    expect(await a.accounts['refreshUsage'](id, undefined, undefined, () => alive)).toBeNull();
+    expect(runner).toHaveBeenCalledOnce();
+  });
+
+  it('Claude 重置复查经服务自行采集失败，不重复请求上游', async () => {
+    const a = makeAccounts({ unbound: true });
+    const { id } = await addAccount(a, 'probe', 'Probe');
+    const usage = vi.fn(async () => null);
+    const { close } = subscriptionService(a, usage);
+    try {
+      expect(await a.accounts['refreshUsage'](id, undefined, undefined, () => true)).toBeNull();
+      expect(usage).toHaveBeenCalledOnce();
+    } finally { await close(); }
+  });
+
   it('服务周期采集被暂停后，共享的即时查询仍完成写库', async () => {
     const a = makeAccounts();
     const { id } = await addAccount(a, 'shared', 'Shared');

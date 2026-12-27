@@ -1005,6 +1005,35 @@ describe('AgyAccounts.testAccount', () => {
     } finally { get.mockRestore(); read.mockRestore(); agy.dispose(); }
   });
 
+  it.each(['登记身份不同', '已退出', '停用'])('保留额度观测但%s时不展示旧额度', mode => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const key = { family: 'agy', id: 'guard01' } as const;
+    createAcc(store, key.id);
+    const db = store.accountDb;
+    if (mode === '登记身份不同') db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
+    const generation = db.get(key)!.generation;
+    db.write([{ op: 'observe', key, generation, value: { at: 100, quota: makeQuota({ at: 100 }) } }]);
+    if (mode === '已退出') db.write([{ op: 'observe', key, generation, value: { at: 101, login: { status: 'loggedOut' } } }]);
+    if (mode === '停用') store.setAccountDisabled('agy', key.id, true);
+    expect(db.get(key)?.observation?.quota.value).toBeTruthy();
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
+    try { expect(agy.list({ probe: false }).list[0].quota).toBeFalsy(); } finally { agy.dispose(); }
+  });
+
+  it('同代完整采集后凭据丢失身份字段，不再展示此前身份的额度', async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const id = 'guard02';
+    const dir = createAcc(store, id);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42],
+      probeStatus: async () => ({ email: null, quota: makeQuota({ at: Date.now() }) }) });
+    try {
+      expect(await agy.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
+      expect(agy.list({ probe: false }).list[0].quota).toBeTruthy();
+      fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), '{}');
+      expect(agy.list({ probe: false }).list[0].quota).toBeFalsy();
+    } finally { agy.dispose(); }
+  });
+
   it('原址快速交替写入等长身份，列表不能沿用上一身份的额度', () => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const key = { family: 'agy', id: 'race001' } as const;
@@ -1081,6 +1110,22 @@ describe('AgyAccounts.testAccount', () => {
     } finally { agy.dispose(); }
   });
 
+  it('存活读取期间撤销联网资格，不再回退启动探测', async () => {
+    store = new StateStore(path.join(tmp, 'state.json'));
+    const id = 'guard03';
+    createAcc(store, id);
+    let blocked = false;
+    const spawnProbe = vi.fn((): ChildProcess => { throw new Error('fake probe'); });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', livePids: () => [42], spawnProbe,
+      hostBlocked: () => blocked ? 'blocked' : undefined, probeStatus: async () => { blocked = true; return null; } });
+    agy.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
+    try {
+      expect(await agy['refreshQuotaNow'](id, () => true)).toBeNull();
+      expect(blocked).toBe(true);
+      expect(spawnProbe).not.toHaveBeenCalled();
+    } finally { agy.dispose(); }
+  });
+
   it.each([true, false])('回退等待代理期间关闭开关：%s，恢复后只允许有效复查启动', async disable => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const id = 'proxy01';
@@ -1104,7 +1149,7 @@ describe('AgyAccounts.testAccount', () => {
     } finally { wait.mockRestore(); agy.dispose(); proxy.setProxyReadiness(previous); }
   });
 
-  it.each(['合并失败', '补采失败', '自己失败', '失败时取消', '新鲜命中', '已写未结束', '等待时推进', '自己执行', '自己未推进', '再次合并', '取消', '停机', '换代'] as const)('重置合并：%s', async mode => {
+  it.each(['补采返回前取消', '合并失败', '补采失败', '自己失败', '失败时取消', '新鲜命中', '已写未结束', '等待时推进', '自己执行', '自己未推进', '再次合并', '取消', '停机', '换代'] as const)('重置合并：%s', async mode => {
     store = new StateStore(path.join(tmp, 'state.json'));
     const key = { family: 'agy', id: 'join001' } as const;
     createAcc(store, key.id);
@@ -1127,6 +1172,11 @@ describe('AgyAccounts.testAccount', () => {
         await run(AbortSignal.abort());
         return true;
       }
+      if (mode === '补采返回前取消' && calls === 2) {
+        save(now);
+        alive = false;
+        return true;
+      }
       if (mode === '再次合并') return true;
       if (calls > 1 || mode === '自己执行') return run(new AbortController().signal);
       if (mode !== '新鲜命中') await waiting;
@@ -1142,7 +1192,7 @@ describe('AgyAccounts.testAccount', () => {
       finish();
       const expected = ['合并失败', '新鲜命中', '已写未结束', '自己执行'].includes(mode) ? now + 1 : mode === '等待时推进' ? now : undefined;
       expect((await result)?.at).toBe(expected);
-      expect(calls).toBe(['合并失败', '补采失败', '新鲜命中', '已写未结束', '再次合并'].includes(mode) ? 2 : 1);
+      expect(calls).toBe(['补采返回前取消', '合并失败', '补采失败', '新鲜命中', '已写未结束', '再次合并'].includes(mode) ? 2 : 1);
     } finally { agy.dispose(); }
   });
 
