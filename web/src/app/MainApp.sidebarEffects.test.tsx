@@ -337,6 +337,18 @@ describe('主会话轮末额度', () => {
     expect(sidebar().sessions).toMatchObject([{ id: session.id, title: '已恢复' }]);
   });
 
+  it('完整帧缺省可选字段时清掉侧栏旧值', async () => {
+    await mount([claude()]);
+    await tick(5000);
+    const current = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].sidebar as ReactElement<SidebarProps>).props.sessions[0];
+    const frame = { t: 'sessions.changed' as const, epoch: 'e', seq: 1, dirs: [], scopes: [] };
+    await emit({ ...frame, items: [{ ...session, accountMissing: true, actionableStop: true }] });
+    expect(current()).toMatchObject({ accountMissing: true, actionableStop: true });
+    await emit({ ...frame, seq: 2, items: [session] });
+    expect(current()).not.toHaveProperty('accountMissing');
+    expect(current()).not.toHaveProperty('actionableStop');
+  });
+
   it('未展开目录按置顶和舞台归属重查，不加载目录', async () => {
     const pin = { ...session, id: 'outside', cwd: '/outside', pinned: 'manual' as const };
     await mount([claude()]);
