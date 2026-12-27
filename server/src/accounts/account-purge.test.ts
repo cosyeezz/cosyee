@@ -414,6 +414,20 @@ describe('临时账号库彻底清理', () => {
     intact(dir);
   });
 
+  it('主账号缺少 CodeBuddy 绑定编号时不能排除引用，源账号拒绝清理', async () => {
+    const source = { ...request, family: 'codebuddy' } as const;
+    const db = database();
+    db.write([{ op: 'add', family: source.family, account: { id: source.id, dir, source: 'importLocal', label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', family: 'claude', account: { id: 'main', dir: path.join(temp, 'claude-accounts', 'main'), label: '', createdAt: 1 },
+      api: { kind: 'codebuddy' } }]);
+    db.write([{ op: 'remove', key: source, at: 10 }]);
+    const purge = createAccountPurge(db, {
+      inspect: () => ({ ...protection(), root, external: 'localOnly' }), cleanupExternal: async () => 'clean',
+    });
+    await expect(purge(source)).rejects.toThrow('引用');
+    intact(dir);
+  });
+
   it('CodeBuddy 主账号与其墓碑都阻止清理被引用的源账号', async () => {
     const source = { ...request, family: 'codebuddy' } as const;
     const db = database();

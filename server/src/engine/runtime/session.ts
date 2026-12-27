@@ -1,3 +1,4 @@
+import { hostPolicy, storageFor } from '../adapters/declarations.js';
 import { randomUUID } from 'node:crypto';
 import { cancelRequest } from '../../observability/host.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -159,10 +160,12 @@ export class Session implements EngineSession {
   private launchSourceOverride?: string;
   /** 会话属性快照；在构造、配置变更、父身份变更与启动/换进程时更新，事件热路径直接读取。 */
   spec: SessionSpec;
+  private readonly autoTurnExitPlan: boolean;
 
   constructor(readonly engine: LocalEngine, public record: RecordData,
       private readonly recoveryHint = '当前需重新打开服务才能继续。') {
     this.registry = engine.registry;
+    this.autoTurnExitPlan = !!hostPolicy(engine.type).autoTurnExitPlan;
     this.sessionId = record.sessionId;
     this.machine = engine.machine;
     this.spec = engine.specFor(record);
@@ -596,8 +599,9 @@ export class Session implements EngineSession {
     if (turn.steer && !known) return;
     if (!known) {
       const messageIds = items.map(item => item.messageId);
+      const storage = storageFor(record.account.type);
       store.start(sessionId, { turnId: turn.turnId, messageIds, startedAt: Date.now(), startedBy: 'message' },
-        record.account.type === 'claude' ? messageIds[0] : undefined);
+        storage && 'anchor' in storage ? storage.anchor(messageIds) : undefined);
     }
     for (const item of items) store.user(record, turn.turnId, item, turn.steer ? 'next' : 'start');
   }
@@ -1626,7 +1630,7 @@ export class Session implements EngineSession {
    */
   private alignPlan(live: DriverSession, item: EngineQueueItem): Promise<void> | undefined {
     // 临时自动权限只对 Claude 会话生效，其他引擎按原模式执行。
-    if (this.engine.type !== 'claude' || !live.plan) return;
+    if (!this.autoTurnExitPlan || !live.plan) return;
     const auto = item.meta?.auto === true;
     if (auto && !this.autoTurn && this.current.settings.permissionMode === 'plan') {
       // 先置标志，驱动发出的模式事件才会记为临时界面同步，不改保存配置。

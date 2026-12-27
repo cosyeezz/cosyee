@@ -4,6 +4,7 @@
 // 池化后端才需要的旧可选方法（prewarm / hold / forgetSession）在通用引擎上没有对应概念，直接省略，
 // 调用方按可选方法处理；进程号通过会话 processInfo / options.processInfo（以及 Claude 的 delegateLaunch）统一上报给 onPid，
 // 并经 processFor 提供给 DelegateJobs 做残留子进程检测（不含旧进程池的 browserCaller）。
+import { hostPolicy } from '../adapters/declarations.js';
 import { randomUUID } from 'node:crypto';
 import { abortCodexDelegate } from '../adapters/codex/driver.js';
 import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
@@ -632,13 +633,8 @@ export function normalizeFailureMessage(
   if (setupIssueOf(error)) return raw || '执行失败';
 
   if (code === 'QUOTA_EXCEEDED') {
-    if (backend === 'claude') {
-      return withSuffix(retryAt !== null ? `usage limit reached|${Math.round(retryAt)}` : 'usage limit reached');
-    }
-    if (backend === 'agy') {
-      const reset = retryAt !== null ? `，约 ${formatHms(retryAt - now)} 后重置` : '';
-      return withSuffix(`额度已用完${reset}`);
-    }
+    const suffix = hostPolicy(backend).quotaSuffix;
+    if (suffix) return withSuffix(suffix(retryAt, now, formatHms));
     const reset = retryAt !== null ? ` try again in ${seconds} seconds` : '';
     return withSuffix(`quota exceeded${reset}`);
   }
@@ -810,16 +806,14 @@ function compactResultOf(compaction: EngineCompaction): BackendCompactResult {
 
 // ───────────────────────── 通用委派后端 ─────────────────────────
 
-// 沿用旧 Codex 的启动到完成时限。运行时看门狗要等到首个 running 事件才启动。
-const COMPACT_TIMEOUT_MS = 5 * 60_000;
 /** 与 DelegateJobs.prevRunWaitMs 默认值一致（server/src/delegate/jobs.ts:1079）。 */
 export const CLOSE_WAIT_MS = 30_000;
 
-function runWatchdog(type: string, session: EngineSession, sid: string, expire: (reason: string) => void) {
+function runWatchdog(initial: ReturnType<typeof hostPolicy>['watchdog'], session: EngineSession, sid: string, expire: (reason: string) => void) {
   const id = `delegate.engine.watchdog:${randomUUID()}`;
   const tools = new Set<string>();
-  const pi = type === 'pi';
-  let progress = type === 'claude';
+  const pi = initial === 'quiet';
+  let progress = initial === 'progress';
   let paused = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let delay = 0;
@@ -877,6 +871,7 @@ function runWatchdog(type: string, session: EngineSession, sid: string, expire: 
 export class GenericDelegateBackend implements DelegateBackend {
   private generation = 0;
   private descriptor: EngineDescriptor;
+  private host: ReturnType<typeof hostPolicy>;
 
   private requireAvailable(generation = this.generation) {
     if (!this.available() || generation !== this.generation) throw new BackendError('委派引擎已注销或账号已变更');
@@ -899,7 +894,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   private recordProcess(sessionId: string, info: NormalizedProcessInfo) {
     // Codex 使用常驻共享进程池，禁止缓存租约快照，以免进入关闭或归还后误回放旧独占状态。
-    if (this.id === 'codex') return;
+    if (this.host.cancel === 'pool') return;
     this.lastProcess.delete(sessionId);
     this.lastProcess.set(sessionId, info);
     if (this.lastProcess.size > MAX_TRACKED_PROCESSES) {
@@ -913,7 +908,7 @@ export class GenericDelegateBackend implements DelegateBackend {
    * Codex 为常驻共享进程池：仅实时持有且未进入关闭的租约可返回，查不到当前租约、进入关闭或已归还一律不回放旧独占快照。
    */
   processFor(sessionId: string): NormalizedProcessInfo | null {
-    if (this.id === 'codex') {
+    if (this.host.cancel === 'pool') {
       if (this.closing.has(sessionId)) return null;
       const session = this.active.get(sessionId);
       if (!session) return null;
@@ -934,6 +929,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     private readonly options: DelegateBackendsOptions = {},
   ) {
     this.descriptor = descriptor;
+    this.host = hostPolicy(descriptor.type);
     this.closeWaitMs = options.closeWaitMs ?? CLOSE_WAIT_MS;
     for (const account of accounts) this.accounts.set(account.ref.accountId, account);
   }
@@ -950,6 +946,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     this.generation++;
     this.modelCache.clear();
     this.descriptor = descriptor;
+    this.host = hostPolicy(descriptor.type);
     if (!accounts) return;
     this.accounts.clear();
     for (const account of accounts) this.accounts.set(account.ref.accountId, account);
@@ -986,7 +983,7 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   private defaultAccountId(): string | undefined {
-    if (this.id === 'claude' && this.options.claude?.subagentAccountId) return this.options.claude.subagentAccountId();
+    if (this.host.spawn === 'sdk' && this.options.claude?.subagentAccountId) return this.options.claude.subagentAccountId();
     const list = [...this.accounts.values()];
     return (list.find((a) => a.isDefault) ?? list.find((a) => a.state === 'ready') ?? list[0])?.ref.accountId;
   }
@@ -995,7 +992,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     const generation = this.requireAvailable();
     const targetId = o.accountId ?? this.defaultAccountId();
     const hooks = this.options.claude;
-    if (this.id === 'claude' && hooks && targetId) {
+    if (this.host.spawn === 'sdk' && hooks && targetId) {
       const cli = await hooks.cliModelList?.(targetId, !!o.refresh).catch(() => null);
       this.requireAvailable(generation);
       const cfg = hooks.apiConfigFor?.(targetId);
@@ -1047,7 +1044,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   cachedModels(accountId?: string): DelegateModelList | null {
     const key = accountId ?? this.defaultAccountId() ?? '';
-    if (this.id === 'claude' && this.options.claude) {
+    if (this.host.spawn === 'sdk' && this.options.claude) {
       try {
         const cfg = this.options.claude.apiConfigFor?.(key);
         return cachedMappedDelegateModels(cfg?.models, !!cfg?.kiro);
@@ -1083,7 +1080,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   migrate(o: MigrateOptions): Promise<MigrateResult> {
     // 换号会用新账号拉起进程，Claude 须带上委派身份和账号占用。
-    return this.withDirect(() => this.id === 'claude' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o))
+    return this.withDirect(() => this.host.spawn === 'sdk' ? delegateLaunch.run(this.claudeScope(o, o.toAccountId), () => this.migrateSession(o))
       : this.migrateSession(o));
   }
 
@@ -1105,7 +1102,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       session = binding.session;
       if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
       this.requireAvailable(generation);
-      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
       if (scope) scope.model = info.model;
       if (info.account.accountId !== toAccountId) await configure(session, { account: { ...info.account, accountId: toAccountId } });
       return { ok: true, sessionId };
@@ -1165,7 +1162,7 @@ export class GenericDelegateBackend implements DelegateBackend {
    */
   async compact(o: BackendCompactOptions): Promise<BackendCompactResult> {
     return this.withDirect(async () => {
-      if (this.id !== 'claude') return this.compactSession(o);
+      if (this.host.spawn !== 'sdk') return this.compactSession(o);
       const scope = this.claudeScope(o, o.accountId);
       const result = await delegateLaunch.run(scope, () => this.compactSession(o));
       if (!result.ok) result.detail = (scope.error ?? result.detail ?? '压缩失败') + (scope.diagnostic ?? '');
@@ -1229,8 +1226,8 @@ export class GenericDelegateBackend implements DelegateBackend {
       timer = setTimeout(() => {
         timedOut = true;
         ac.abort();
-      }, this.id === 'claude' ? 600_000 : COMPACT_TIMEOUT_MS);
-      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      }, this.host.compactTimeoutMs);
+      const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
       if (scope) scope.activity = () => { if (!timedOut) timer?.refresh(); };
       timer.unref?.();
       const invP = session.invoke('compact', 'start', {
@@ -1447,7 +1444,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   async run(o: BackendRunOptions): Promise<BackendResult> {
     return this.withDirect(async () => {
-      if (this.id !== 'claude') return this.runSession(o);
+      if (this.host.spawn !== 'sdk') return this.runSession(o);
       if (o.signal.aborted) throw new BackendError('已取消');
       const id = o.accountId ?? o.routeAccountId ?? o.account?.id ?? this.defaultAccountId() ?? 'default';
       const scope = this.claudeScope(o, id);
@@ -1482,11 +1479,11 @@ export class GenericDelegateBackend implements DelegateBackend {
     const ac = new AbortController();
     let timeout: BackendError | undefined;
     let watchdog: ReturnType<typeof runWatchdog> | undefined;
-    const fastCancel = () => this.id === 'pi' && Boolean(activeId) && stopped && !timeout;
+    const fastCancel = () => this.host.cancel === 'fast' && Boolean(activeId) && stopped && !timeout;
     const onAbort = () => {
       stopped = true;
       watchdog?.dispose();
-      if (this.id === 'codex' && !timeout) {
+      if (this.host.cancel === 'pool' && !timeout) {
         abortCodexDelegate((session as { live?: unknown } | undefined)?.live);
       }
       ac.abort();
@@ -1541,7 +1538,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           const saved = await raceAbort(session.syncParent({ taskId: o.taskId }, { taskId: o.taskId }), o.signal, cancelled);
           if (saved) info = await raceAbort(session.info(), o.signal, cancelled);
         }
-        const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+        const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
         if (scope) scope.model ??= info.model;
         wasReadOnly = info.resources?.readOnly === true;
         prevReadOnly = info.resources?.readOnly;
@@ -1577,7 +1574,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       const sid = info.sessionId;
       const aid = info.account.accountId;
       this.requireAvailable(generation);
-      const scope = this.id === 'claude' ? delegateLaunch.getStore() : undefined;
+      const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
       if (scope) { scope.sessionId = sid; scope.activity = () => watchdog?.activity(); }
       activeId = sid;
       this.busy.set(sid, aid);
@@ -1658,7 +1655,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       if (stopped) throw new BackendError('已取消', sid, aid);
       this.active.set(sid, session);
       const expired = new Promise<never>((_, reject) => {
-        watchdog = runWatchdog(this.id, session!, sid, reason => {
+        watchdog = runWatchdog(this.host.watchdog, session!, sid, reason => {
           timeout = new BackendError(reason, sid, aid);
           stopped = true;
           reject(timeout);
@@ -1726,7 +1723,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       try {
         if (session) {
-          if (activeId && this.id !== 'codex') {
+          if (activeId && this.host.cancel !== 'pool') {
             const finalProc = readProcessInfo(session, this.options.processInfo);
             if (finalProc) this.recordProcess(activeId, finalProc);
           }
@@ -1738,7 +1735,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           if (timeout || stopped) {
             // Codex 未确认 turn/start 时 close 排在 RPC 后。仅主动取消的原句柄在停服时加速关闭。
             this.trackClosing(activeId ?? session.sessionId, closing,
-              !timeout && o.signal.aborted && this.id === 'codex' && turnMessageId && !turnStarted ? session : undefined);
+              !timeout && o.signal.aborted && this.host.cancel === 'pool' && turnMessageId && !turnStarted ? session : undefined);
           } else await closing;
         }
       } finally {

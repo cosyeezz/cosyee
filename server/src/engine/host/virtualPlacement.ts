@@ -1,3 +1,4 @@
+import { cliFor } from '../adapters/declarations.js';
 import path from 'node:path';
 import { DIRECT_NAMESPACE_ID, type AccountRef, type EgressInfo } from '@cosyee/shared';
 import { TEST_PROMPT, TEST_TIMEOUT_MS } from '../../accounts/reset-probe.js';
@@ -115,18 +116,17 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
   const codebuddyGuest: GuestInstall = { kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3' };
   const dshGuest: GuestInstall = { kind: 'npm', package: DSH_PACKAGE, bin: 'dsh', version: '0.3.0-rc.3', node: NODE_RANGE };
   const guests = { codebuddyGuest, dshGuest, claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
-  for (const spec of [pi, ...Object.values(guests)]) checkInstall(spec);
-  const npmGuests = new Map<string, GuestInstall>([[codebuddyGuest.bin, codebuddyGuest], [dshGuest.bin, dshGuest]]);
+  const installs = new Map<string, GuestInstall>();
+  for (const spec of [pi, ...Object.values(guests)]) {
+    checkInstall(spec);
+    installs.set(spec.bin, spec);
+  }
   const bindings = routeBindings(route, topology);
   const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, route, network: topology.network }, vm, {
     vmUse: vmLifecycle,
     async guestInstall(type) {
-      if (type === 'codex') return codexGuest;
-      if (type === 'pi') return pi;
-      if (type === 'claude') return guests.claudeGuest;
-      if (type === 'agy') return guests.agyGuest;
-      if (type === 'kirocli') return guests.kiroGuest;
-      const install = npmGuests.get(type);
+      const cli = cliFor(type);
+      const install = cli && installs.get(cli.bin);
       if (install) return install;
       throw fault('UNSUPPORTED', '引擎没有已授权的客体安装配置');
     },

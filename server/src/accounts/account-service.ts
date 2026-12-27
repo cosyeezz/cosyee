@@ -1,4 +1,6 @@
-import fs from 'node:fs';
+import { ACCOUNT_FAMILIES } from '@cosyee/shared';
+import { cleanupRequirement } from './sources/claude.js';
+import { accountSource, canHideLocal, ledgerName } from './sources/index.js';
 import path from 'node:path';
 import type {
   AccountDelta, AccountDeltaMessage, AccountFamily, AccountFamilyStates, AccountKey, AccountMutationResult,
@@ -7,7 +9,7 @@ import type {
 import type { AccountSnapshots } from '../accountSnapshotRoute.js';
 import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
-  kirocliHomeRoot, normalizeDir, pathKey, subagentAccountDir,
+  normalizeDir, pathKey,
 } from '../paths.js';
 import { AccountCollector, type AccountCollectorDeps, type ClaudeQuotaRunner, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
@@ -115,13 +117,16 @@ export class AccountService implements AccountSnapshots {
       scheduler: deps.scheduler,
       get: key => this.available() ? this.targets.get(token(key)) : undefined,
       // 注册、暂停恢复、换代只查能力，不在提交栈中检查文件或 CLI。
-      supportsRefresh: ({ family }) => family !== 'pi' || !!deps.sources.pi.observeLocalLogin,
+      supportsRefresh: ({ family }) => {
+        const source = deps.sources[family];
+        return !!accountSource(family).parseQuota || 'observeStatus' in source || !!source.observeLocalLogin;
+      },
       refresh: (key, generation, signal, manual) => this.collect(key, generation, signal, manual),
     });
     const purge = createAccountPurge(deps.db, {
       inspect: row => this.protection(row),
       cleanupExternal: async (row, recheck) => {
-        if (row.family !== 'claude' || row.api?.kind !== 'kiro' || !row.dir) return 'retry';
+        if (kindOfRecord(row) !== 'kiro' || !row.dir) return 'retry';
         recheck();
         return deps.cleanupKiro(row.id, row.dir, recheck);
       },
@@ -130,8 +135,10 @@ export class AccountService implements AccountSnapshots {
     this.rebuild(true);
     this.unsubscribe = deps.db.subscribe(event => this.commit(event));
     // 绑定时会立即恢复重置探测，先装好目标表和写库监听。
-    for (const family of ['agy', 'codex', 'dsh'] as const) {
-      deps.sources[family].bindQuotaRunner?.((id, generation, manual, run, caller) =>
+    for (const family of ACCOUNT_FAMILIES) {
+      const source = deps.sources[family];
+      if ('observeStatus' in source) continue;
+      source.bindQuotaRunner?.((id, generation, manual, run, caller) =>
         this.collector.immediate({ family, id }, generation, manual, run, caller));
     }
     deps.sources.claude.bindQuotaRunner?.((id, generation, caller) => {
@@ -276,8 +283,7 @@ export class AccountService implements AccountSnapshots {
   ledgerName(key: AccountKey): string | null {
     const row = this.ready().view(key);
     if (!row) return this.removedNames.get(token(key)) || null;
-    const name = row.family === 'claude' ? row.name : row.family === 'codebuddy' ? row.nickname : row.email;
-    return row.label || name || (row.isDefault ? '默认账号' : null);
+    return ledgerName(row);
   }
 
   private track(row: AccountRecord, initial = false) {
@@ -301,7 +307,8 @@ export class AccountService implements AccountSnapshots {
       this.invalidate(old, changed, old.kiro || target.kiro);
     }
     this.collector.reconcile(key);
-    if (removedAt !== null || disabled || (family !== 'claude' && !this.deps.sources[family].observeLocalLogin)) return;
+    const source = this.deps.sources[family];
+    if (removedAt !== null || disabled || !('observeStatus' in source || source.observeLocalLogin)) return;
     if (!initial && !old?.disabled && (row.hiddenIdentity || row.observation?.login.checkedAt != null)) return;
     this.seeds.set(tag, target);
     this.scheduleSeeds();
@@ -343,8 +350,9 @@ export class AccountService implements AccountSnapshots {
     assertAccountAvailable(db, key);
     const lease = acquireAccountUse(db, key, 'collection');
     // 和启动播种一样，隐藏的本机账号只能核对原址身份，绝不允许探额度。
-    if (!lease && !(id === 'default' && before.hiddenIdentity && (family === 'codex' || family === 'claude'))) return false;
+    if (!lease && !(id === 'default' && before.hiddenIdentity && canHideLocal(family))) return false;
     try {
+      const source = sources[family];
       const tag = token(key);
       this.seeds.delete(tag);
       const seed = this.seeding.get(tag);
@@ -353,29 +361,29 @@ export class AccountService implements AccountSnapshots {
       target.observing = signal;
       try {
         if (seed && !seed.controller.signal.aborted) await seed.result;
-        else if (family === 'claude') {
-          if (!await sources.claude.observeStatus(id, generation, signal)) return false;
-        } else await sources[family].observeLocalLogin?.(id, generation, signal);
+        else if ('observeStatus' in source) {
+          if (!await source.observeStatus(id, generation, signal)) return false;
+        } else await source.observeLocalLogin?.(id, generation, signal);
       } finally {
         if (target.observing === signal) delete target.observing;
       }
       const row = current();
       if (!lease || !row || row.hiddenIdentity) return false;
       const o = row.observation;
-      const wallet = family === 'dsh';
+      const { wallet, parseQuota } = accountSource(family);
       const observed = (o?.login.checkedAt ?? -1) > (before.observation?.login.checkedAt ?? -1);
       // 虚拟机停机时不读登录，与下面取不到额度一样不算失败，否则开机后还要等完退避才更新。
       const offline = () => !manual && ownsVmDirectory(kindOfRecord(row), row.dir);
-      if (o?.login.status !== 'loggedIn' || family === 'pi' || (row.api && row.api.kind !== 'kiro')
-          || (o.authMode === 'apiKey' && (!wallet || o.origin))) return observed || offline();
+      if (o?.login.status !== 'loggedIn' || !parseQuota || (row.api && row.api.kind !== 'kiro')
+          || (o.authMode === 'apiKey' && !wallet?.accepts(o))) return observed || offline();
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。
       // DSH 仅首次播种登录；钱包请求自身核对凭据和身份哈希。
-      if (!observed && !wallet && (family !== 'claude' || seed)) return offline();
+      if (!observed && !wallet && (!('observeStatus' in source) || seed)) return offline();
       const { sample, at: fullAt } = fullSample(o);
       if (!immediate && !manual && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
-        return family !== 'claude' || !!row.api || this.subscriptionCurrent(row);
+        return !('observeStatus' in source) || !!row.api || this.subscriptionCurrent(row);
       }
-      if (family === 'claude') {
+      if ('observeStatus' in source) {
         const isolated = familyHasVmDirectory(family, row.dir);
         // 没发请求不是失败，返回 true 避免采集器进入失败退避，放开后才能马上再查。
         if (!isolated && this.deps.hostBlocked?.(id)) return true;
@@ -384,7 +392,6 @@ export class AccountService implements AccountSnapshots {
         // 虚拟机独立账号未绑定节点或虚拟机未运行时取不到属常态，返回 true 避免采集器进入失败退避。
         return isolated || !!sampled;
       }
-      const source = sources[family];
       if (!source.supportsSnapshotRefresh(id)) return observed;
       if (!current()) return false;
       if (!await source.refreshSnapshot(id, generation, signal, manual)) {
@@ -427,10 +434,11 @@ export class AccountService implements AccountSnapshots {
       assertAccountAvailable(this.deps.db, key);
       const lease = acquireAccountUse(this.deps.db, key, 'collection');
       // 唯一例外：不可清理的隐藏 default 只允许本族在本地核对是否换号。
-      if (!lease && (id !== 'default' || (family !== 'claude' && family !== 'codex') || !this.deps.db.get(key)?.hiddenIdentity)) return;
+      if (!lease && (id !== 'default' || !canHideLocal(family) || !this.deps.db.get(key)?.hiddenIdentity)) return;
       try {
-        if (family === 'claude') await this.deps.sources.claude.observeStatus(id, generation, signal);
-        else await this.deps.sources[family].observeLocalLogin?.(id, generation, signal);
+        const source = this.deps.sources[family];
+        if ('observeStatus' in source) await source.observeStatus(id, generation, signal);
+        else await source.observeLocalLogin?.(id, generation, signal);
       } finally {
         lease?.release();
       }
@@ -717,15 +725,10 @@ export class AccountService implements AccountSnapshots {
     const isolated = ownsVmDirectory(kind, dir);
     const root = isolated ? vmAccountRoot(kind) : roots[family]();
     const ownsDirectory = !!dir && pathKey(normalizeDir(dir)) === pathKey(normalizeDir(path.join(root, id)));
-    const kiro = family === 'claude' && row.api?.kind === 'kiro';
-    const buddy = family === 'codebuddy' || row.api?.kind === 'codebuddy';
-    // 代理指向源，不等于代理被占用。反向引用（含墓碑）由 createAccountPurge 每次复核。
-    const localOnly = ownsDirectory && (family === 'codebuddy' ? (row.source === 'browser' || row.source === 'importLocal') && !row.api
-      : family === 'claude' && row.api?.kind === 'codebuddy' && !!row.api.codebuddyAccountId);
-    const unknown = (buddy && !localOnly) || (family === 'claude' && (
-      (!row.api && process.platform === 'darwin') || fs.lstatSync(subagentAccountDir(id), { throwIfNoEntry: false })
-      || fs.lstatSync(path.join(kirocliHomeRoot(), id), { throwIfNoEntry: false })
-    ));
+    const source = accountSource(family);
+    const required = cleanupRequirement(row);
+    const localOnly = required === 'localOnly' && ownsDirectory && (source.localCopy?.(row) ?? true);
+    const unknown = required === 'reject' || (required === 'localOnly' && !localOnly) || source.externalUnknown?.(row);
     const protectedDirs = [path.dirname(localCredFile()), ...(isolated ? [accountsRoot(), baseClaudeHome(), agyAccountsRoot()] : [])];
     return {
       root, protectedDirs, ownsDirectory,
@@ -733,7 +736,7 @@ export class AccountService implements AccountSnapshots {
       sourceBound: false, // importLocal 仅复制本地凭据，原件目录受保护；关联由反向引用检查决定。
       loggingIn: this.deps.sources[family].isLoggingIn(id),
       running: !this.available() || accountUseCount(this.deps.db, key) > 0 || this.deps.running(key) !== 0 || this.deps.occupied(key),
-      external: unknown ? 'unknown' : kiro ? 'owned' : localOnly ? 'localOnly' : 'none',
+      external: unknown ? 'unknown' : required === 'owned' ? 'owned' : localOnly ? 'localOnly' : 'none',
     };
   }
 }

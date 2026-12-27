@@ -164,3 +164,10 @@ it('Claude 同时发布帧和 usage 时仅帧采集器记账', async () => {
     expect(record.mock.calls[0][0]).toMatchObject({ backend: 'claude', id: 'msg_a', layer: 'main' });
   } finally { runner.shutdown(); await runner.whenClosed(); }
 });
+
+it.each([['claude', false], ['codex', true], ['agy', true], ['pi', true]] as const)('%s 的列表用量是否取自引擎库：%s', (type, fromStore) => {
+  // Claude 的用量由原生历史统计，引擎库再给一份会重复计入。
+  const store = { get: () => ({ kind: 'chat', account: { type } }), usages: () => [], usageVersion: () => 1 };
+  const usage = DualApplication.prototype.mainUsage.call({ local: { store } } as unknown as DualApplication, 'session');
+  expect(!!usage).toBe(fromStore);
+});
