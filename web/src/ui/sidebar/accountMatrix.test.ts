@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import type { LedgerSummary } from '@cosyee/shared';
-import { creditSplit, EMPTY_TOTALS } from '../ledger/overviewModel';
+import { sourceBrand } from '../context/cost';
+import { brandOf, creditSplit, EMPTY_TOTALS } from '../ledger/overviewModel';
 import { hasQuotaData } from './quotaBoardData';
 
 for (const [backend, kind, quota, dedicated] of [
@@ -9,6 +10,8 @@ for (const [backend, kind, quota, dedicated] of [
   ['kirocli', 'kiro', true, false],
 ] as const) {
   it(`${backend}：额度资格与账本积分分组互不推导`, () => {
+    expect(brandOf(backend)).toBe(kind);
+    expect(sourceBrand(backend)).toBe(kind);
     expect(hasQuotaData(kind, { authMode: 'chatgpt' })).toBe(quota);
     const totals = { ...EMPTY_TOTALS, credits: 3 };
     const summary = { tree: [{ backend, ...totals }] } as LedgerSummary;

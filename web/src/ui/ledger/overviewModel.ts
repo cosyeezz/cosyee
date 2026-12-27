@@ -10,6 +10,7 @@ import type {
 } from '@cosyee/shared';
 import { ledgerPolicy } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
+import { sourceBrand } from '../context/cost';
 import { BACKEND_LABEL } from '../flow/subagentLabels';
 import { formatModelName, totalTokens } from './format';
 
@@ -44,13 +45,8 @@ export function shadeOf(base: string, i: number): string {
 }
 
 export function brandOf(backend: LedgerBackend, accountKind?: string): BrandKind {
-  if (backend === 'kirocli') return 'kiro';
-  if (backend === 'claude') {
-    if (accountKind === 'kiro') return 'kiro';
-    if (accountKind === 'api') return 'api';
-    return 'claude';
-  }
-  return backend;
+  if (backend === 'claude' && (accountKind === 'kiro' || accountKind === 'api')) return accountKind;
+  return sourceBrand(backend);
 }
 
 export function accountLabel(a: Pick<LedgerSummaryAccount, 'account' | 'accountName'>): string {

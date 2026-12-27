@@ -273,8 +273,8 @@ export function AccountMenu({ account, initialOpen = false }: AccountMenuProps) 
 
       <AccountCardLayer ctrl={card}>{current && cardBody && <>
         <CardQuota.Provider value={current.unifiedQuota}>{cardBody}</CardQuota.Provider>
-        {cardNote(current.family === 'codebuddy' ? '观测' : '额度', current.quota)}
-        {current.family === 'codebuddy' && cardNote('积分', current.credits)}
+        {cardNote('credits' in current ? '观测' : '额度', current.quota)}
+        {'credits' in current && cardNote('积分', current.credits)}
       </>}</AccountCardLayer>
 
     </div>

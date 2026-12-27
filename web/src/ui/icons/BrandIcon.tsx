@@ -1,5 +1,6 @@
 // 账号分组用的官方品牌图标。彩色的放 brand/*.svg 用 <img> 显示（Antigravity 带渐变滤镜和 id，内联会重复）；
 // Anthropic 的标志是单色的，内联跟随文字颜色，深浅主题都看得清。
+import type { AccountKind } from '@cosyee/shared';
 import antigravity from './brand/antigravity.svg';
 import claude from './brand/claude.svg';
 import codebuddy from './brand/codebuddy.svg';
@@ -8,7 +9,7 @@ import kiro from './brand/kiro.svg';
 import pi from './brand/pi.svg';
 
 /** claude = Claude；api = Anthropic；kiro = Kiro；agy = Google Antigravity；codex = OpenAI Codex；codebuddy = 腾讯 CodeBuddy；dsh = DeepSeek Harness；pi = Pi Agent */
-export type BrandKind = 'claude' | 'api' | 'kiro' | 'agy' | 'codex' | 'codebuddy' | 'dsh' | 'pi';
+export type BrandKind = AccountKind;
 
 const SRC: Record<Exclude<BrandKind, 'api' | 'codex'>, string> = { claude, kiro, agy: antigravity, codebuddy, dsh, pi };
 
