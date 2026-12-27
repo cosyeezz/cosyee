@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
+import { RemoteBackend } from '../delegate/remote.js';
 import { scheduler } from '../scheduler/index.js';
 import { CollabDb } from './db.js';
 import { CollabPeers } from './peers.js';
@@ -151,6 +152,81 @@ describe('CollabExecutor', () => {
       expect(h.fakeMgr.started).toHaveLength(0);
       expect(h.fakeMgr.cancelImpl).not.toHaveBeenCalled();
       expect(h.db.listTurns('task')).toMatchObject([{ state: 'queued' }]);
+    } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); }
+  });
+
+  async function collidingPeers() {
+    const peers = new CollabPeers({ env: { COSYEE_COLLAB_PEERS: 'foo=http://100.64.0.1' },
+      hostname: () => 'remote-foo', localAgentNames: () => ['foo'], selfUrl: () => 'http://127.0.0.1:7890',
+      overview: async () => { throw new Error(); }, fetch: async () => new Response('', { status: 404 }) });
+    await peers.refresh();
+    expect(peers.selfName()).toBe('remote-foo');
+    expect(peers.resolve('remote-foo')?.name).toBe('foo');
+    return peers;
+  }
+
+  it('本机名撞远端代理：新建、追加各受理一次，状态、结果和取消走本机原编号', async () => {
+    const peers = await collidingPeers();
+    const h = makeHarness({ peers });
+    const { db, mailbox, fakeMgr } = h;
+    const resolve = vi.spyOn(peers, 'resolve');
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const sockets = vi.fn(function () { throw new Error('不实际连接'); });
+    const backend = new RemoteBackend({ db, mailbox, peers, fetchImpl: fetch, WebSocketImpl: sockets as unknown as typeof import('ws').WebSocket });
+    const ctl = new AbortController();
+    const opts = { cwd: '/a/work', taskId: 'task', routeAccountId: ' REMOTE-FOO ', signal: ctl.signal, onUpdate: vi.fn() };
+    const run = backend.run({ ...opts, prompt: '首轮' });
+    try {
+      await waitUntil(() => db.getTurn('task', 1)?.state === 'queued');
+      const firstTurn = fakeMgr.started[0]!;
+      expect(firstTurn.peer.machine).toBe('remote-foo');
+      expect(db.getTask('task')).toMatchObject({ role: 'out', peer: 'remote-foo', session_id: firstTurn.sessionId });
+      expect(db.getTask('task#local')).toMatchObject({ role: 'in', peer: 'remote-foo', session_id: firstTurn.sessionId });
+      expect(db.getMailIn(firstTurn.msgId)).toMatchObject({ type: 'task.status', peer: 'remote-foo', task_id: 'task' });
+      fakeMgr.emit(firstTurn.sessionId, { kind: 'start', msgId: firstTurn.msgId });
+      await waitUntil(() => db.getTurn('task', 1)?.state === 'running');
+      fakeMgr.emit(firstTurn.sessionId, { kind: 'end', info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false } });
+      await waitUntil(() => db.getTurn('task', 1)?.state === 'done');
+      expect(await run).toMatchObject({ response: 'B的完整回复', sessionId: firstTurn.sessionId });
+      fakeMgr.cancelImpl.mockResolvedValueOnce('cancelled_queued');
+      const next = backend.run({ ...opts, prompt: '追加', sessionId: firstTurn.sessionId });
+      const cancelled = expect(next).rejects.toThrow('已取消');
+      await waitUntil(() => db.getTurn('task', 2)?.state === 'queued');
+      ctl.abort();
+      await cancelled;
+      await waitUntil(() => db.getTurn('task', 2)?.state === 'cancelled');
+      await mailbox.drainDispatch();
+      expect(fakeMgr.started).toMatchObject([{ text: '首轮' }, { text: '追加', sessionId: firstTurn.sessionId, peer: { machine: 'remote-foo' } }]);
+      expect(fakeMgr.cancelImpl.mock.calls).toEqual([[firstTurn.sessionId, fakeMgr.started[1]!.msgId]]);
+      expect(db.listTurns('task#local')).toMatchObject([{ state: 'done' }, { state: 'cancelled' }]);
+      expect(sockets).toHaveBeenCalled();
+      for (const call of sockets.mock.calls) expect(call).toEqual([expect.stringMatching(/^ws:\/\/127\.0\.0\.1:7890\//)]);
+      expect(opts.onUpdate).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(h.sentToA).toEqual([]);
+    } finally {
+      ctl.abort(); await run.catch(() => {});
+      backend.dispose(); h.executor.stop(); mailbox.stop(); db.close();
+    }
+  });
+
+  it('远端信封别名撞本机名仍按远端机器受理，真实同名不能自投', async () => {
+    const peers = await collidingPeers();
+    const h = makeHarness({ peers });
+    try {
+      await send(h, { from: 'remote-foo' });
+      expect(h.fakeMgr.started).toMatchObject([{ peer: { machine: 'foo' } }]);
+      expect(h.db.getTask('task')?.peer).toBe('foo');
+      expect(h.db.getTask('task#local')).toBeNull();
+      await waitUntil(() => h.sentToA.length === 1);
+      expect(h.sentToA[0]).toMatchObject({ taskId: 'task', type: 'task.status' });
+      vi.spyOn(peers, 'resolve').mockReturnValue(peers.selfPeer());
+      h.mailbox.receive({ ...first, id: 'same', taskId: 'same', from: 'REMOTE-FOO' });
+      await h.mailbox.drainDispatch();
+      expect(h.db.getMailIn('same')?.error).toBe('远端任务来源与本机同名');
+      expect(h.db.getTask('same#local')).toBeNull();
+      expect(h.fakeMgr.started).toHaveLength(1);
     } finally { h.executor.stop(); h.mailbox.stop(); h.db.close(); }
   });
 

@@ -285,10 +285,23 @@ export class Mailbox {
    * 接收一封入站邮件：INSERT OR IGNORE 落盘（写盘成功才返回），重复邮件返回 dup: true，新邮件异步分发。
    */
   receive(envelope: MailEnvelope): { ok: true; dup: boolean } {
+    if (!envelope.type.startsWith('task.')) return this.storeIncoming(envelope, envelope.from);
+    const peer = this.peers.resolve(envelope.from)?.name ?? envelope.from.trim();
+    // 远端别名可以恰好等于本机名，但解析后的机器不能冒充自投。
+    if (this.isSelfPeer(peer)) {
+      return this.db.transaction(() => {
+        const result = this.storeIncoming(envelope, peer);
+        if (!result.dup) this.db.markMailInProcessed(envelope.id, this.now(), '远端任务来源与本机同名');
+        return result;
+      });
+    }
+    return this.storeIncoming(envelope, peer);
+  }
+
+  private storeIncoming(envelope: Pick<MailEnvelope, 'id' | 'type' | 'taskId' | 'turn' | 'payload'>, peer: string) {
     const { inserted } = this.db.insertMailIn({
       id: envelope.id,
-      // 趁来源校验时的发现缓存仍在，把任务信封中的代理别名固定为机器名。
-      peer: envelope.type.startsWith('task.') ? this.peers.resolve(envelope.from)?.name ?? envelope.from.trim() : envelope.from,
+      peer,
       type: envelope.type,
       task_id: envelope.taskId,
       turn: envelope.turn,
@@ -298,7 +311,7 @@ export class Mailbox {
     if (inserted && !this.stopped) {
       this.scheduleDispatch();
     }
-    return { ok: true, dup: !inserted };
+    return { ok: true as const, dup: !inserted };
   }
 
   /**
@@ -312,7 +325,7 @@ export class Mailbox {
     turn: number,
     payload: Record<string, unknown>,
   ): { ok: true; dup: boolean } {
-    return this.receive({ id, from: this.peers.selfName(), type, taskId, turn, payload, createdAt: this.now() });
+    return this.storeIncoming({ id, type, taskId, turn, payload }, this.peers.selfName());
   }
 
   /** 本机名（与 CollabPeers.selfName 一致） */
@@ -328,8 +341,8 @@ export class Mailbox {
 
   /** 对端是否就是本机（本机委派本机：邮件不走 HTTP） */
   isSelfPeer(peer: string): boolean {
-    const key = peer.trim().toLowerCase();
-    return key !== '' && key === this.peers.selfName().trim().toLowerCase();
+    const key = taskPeerKey(peer);
+    return key !== '' && key === taskPeerKey(this.peers.selfName());
   }
 
   /** 冲刷所有有待投递邮件的机器 */

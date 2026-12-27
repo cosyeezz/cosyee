@@ -19,7 +19,7 @@ interface TwoNodeHarness {
   mbB: Mailbox;
   backendA: RemoteBackend;
   executorB: CollabExecutor;
-  peersA: MailboxPeers & { setOnline(online: boolean): void; triggerOnline(): void };
+  peersA: MailboxPeers & { selfPeer(): CollabPeer; setOnline(online: boolean): void; triggerOnline(): void };
   bStarted: PeerTurnStartParams[];
   bCancelled: { sessionId: string; msgId: string }[];
   emitB: (sessionId: string, ev: PeerTurnEvent) => void;
@@ -48,6 +48,7 @@ function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?
   const onlineListenersA = new Set<(p: CollabPeer) => void>();
   const peersA: TwoNodeHarness['peersA'] = {
     selfName: () => 'win-desk',
+    selfPeer: () => ({ name: 'win-desk', agent: 'win-desk', url: aUrl, online: true }),
     resolve: (name) =>
       name.toLowerCase() === 'mac-mini'
         ? { name: 'mac-mini', agent: 'mac-mini', url: bUrl, online: bOnline }
@@ -571,6 +572,30 @@ describe('RemoteBackend (mailbox)', () => {
       expect(db.getTask('task')).toMatchObject({ state: 'sent', session_id: null });
       expect(db.getTurn('task', 1)).toMatchObject({ state: 'sent', msg_id: null });
       expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      ctl.abort(); await run.catch(() => {});
+      backend.dispose(); mailbox.stop(); db.close();
+    }
+  });
+
+  it('恢复已有 sessionId 和 msgId 的任务，进度订阅拒绝同名代理', async () => {
+    const peers = new CollabPeers({ env: { COSYEE_COLLAB_PEERS: 'foo=http://100.64.0.1' },
+      hostname: () => 'local', localAgentNames: () => ['foo'], overview: async () => { throw new Error(); },
+      fetch: async () => new Response('', { status: 404 }) });
+    await peers.refresh();
+    expect(peers.resolve('remote-foo')?.name).toBe('foo');
+    const resolve = vi.spyOn(peers, 'resolve');
+    const db = new CollabDb(':memory:');
+    const mailbox = new Mailbox({ db, peers, fetch: vi.fn() });
+    const sockets = vi.fn(function () { throw new Error('不实际连接'); });
+    const backend = new RemoteBackend({ db, mailbox, peers, WebSocketImpl: sockets as unknown as typeof WebSocket });
+    db.insertTask({ task_id: 'task', role: 'out', peer: 'remote-foo', session_id: 'sid', origin: null, state: 'running', created_at: 1, updated_at: 1 });
+    db.upsertTurn({ task_id: 'task', turn: 1, msg_id: 'msg', state: 'running', updated_at: 1 });
+    const ctl = new AbortController();
+    const run = backend.run({ cwd: '/a/work', prompt: '', taskId: 'task', attach: true, signal: ctl.signal });
+    try {
+      expect(resolve).toHaveBeenCalledWith('remote-foo');
+      expect(sockets).not.toHaveBeenCalled();
     } finally {
       ctl.abort(); await run.catch(() => {});
       backend.dispose(); mailbox.stop(); db.close();

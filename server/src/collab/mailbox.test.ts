@@ -122,6 +122,18 @@ describe('Mailbox', () => {
     db.close();
   });
 
+  it('同前缀不同点号后缀的完整机器名不属于同一任务，也不是本机', async () => {
+    const db = new CollabDb(':memory:');
+    const mb = new Mailbox({ db, peers: makePeersStub('node.one', new Map()) });
+    try {
+      mb.receive({ id: 'in', type: 'task.cancel', from: 'NODE.two', taskId: 'task', turn: 1, payload: {}, createdAt: 1 });
+      const mail = db.getMailIn('in')!;
+      expect(mb.matchesTaskPeer(mail, ' node.TWO ')).toBe(true);
+      expect(mb.matchesTaskPeer(mail, 'node.one')).toBe(false);
+      expect(mb.isSelfPeer(mail.peer)).toBe(false);
+    } finally { mb.stop(); db.close(); }
+  });
+
   it('退避封顶，跨页积压和时钟回拨不越序，停机注销重试', async () => {
     const db = new CollabDb(':memory:');
     const mb = new Mailbox({ db, peers: makePeersStub('local', new Map()), backoffMs: [100, 300] });
