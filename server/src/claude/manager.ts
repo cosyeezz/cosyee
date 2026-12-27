@@ -1094,8 +1094,8 @@ export class Manager {
         this.draftQueueEmpty(id);
       },
       deliveryGuard: id => {
-        const held = this.stops?.get(id) ?? null;
-        return () => this.sendFailureOwner(id, held) !== undefined;
+        const owner = this.coordinator.retry.delivery(id);
+        return { bind: owner.bind, release: owner.release, current: () => this.sendFailureOwner(id, owner.held) !== undefined };
       },
       onDeliveryDeferred: (id, _key, error, cause, current) => {
         this.foreground.end(id);
@@ -3808,8 +3808,9 @@ export class Manager {
     return this.dual.create({
       engine, init: { ...init, decisions: this.decisions }, accountId, nativeId, onNativeId,
       deny: () => this.denyForSession(id, this.profileOf(id), engine),
-      sendStop: () => this.stops?.get(id) ?? null,
-      onSendFailed: (messageId, error, held = this.stops?.get(id) ?? null) => {
+      sendStop: () => this.coordinator.retry.delivery(id),
+      onSendFailed: (messageId, error, delivery) => {
+        const held = delivery ? delivery.held : this.stops?.get(id) ?? null;
         this.foreground.end(id);
         if (this.shuttingDown) return;
         const cancelled = error && typeof error === 'object' && 'code' in error && error.code === 'CANCELLED';
@@ -6409,7 +6410,7 @@ export class Manager {
   }
 
   /** Runner 报告本轮因错误停止或进程异常退出：按规则记录并安排自动重试 */
-  private onRunnerStopped(id: string, ev: RunnerStopInfo, runner = this.runners.get(id), held?: StopInfo | null): void {
+  private onRunnerStopped(id: string, ev: RunnerStopInfo, runner?: V2MainEngine, held?: StopInfo | null): void {
     const quota = this.quotaCompacts.get(id);
     if (quota && !quota.restored) {
       if (quota.snapshot.phase === 'compacting') {
@@ -6418,7 +6419,7 @@ export class Manager {
       }
       return;
     }
-    const account = this.coordinator.retry.stopped(id, ev, held)?.account;
+    const account = this.coordinator.retry.stopped(id, ev, held, runner)?.account;
     if (ev.kind === 'rate_limit' && account) {
       // 同时让委派路线知道这个账号额度用完了（routes 按 delegateQuota.check 跳过），下一轮成功时解除
       try {

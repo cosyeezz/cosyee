@@ -59,7 +59,7 @@ export interface MailboxDeliveryPort {
   prepare(
     sessionId: string,
     item: EngineQueueItem,
-    options?: { urgent?: boolean },
+    options?: { urgent?: boolean; bind?: (runner: object) => void },
   ): Promise<DeliveryPrepared>;
   /**
    * 将已预留回执的消息投递给会话引擎。
@@ -97,7 +97,7 @@ export interface MailboxDeps {
   /** 撤回最后一条消息导致会话队列清空且无未决投递时触发 */
   onQueueEmpty?: (sessionId: string) => void;
   /** 准备前捕获本次失败通知的归属，不影响受理、预留、队列更新和回执结清。 */
-  deliveryGuard?: (sessionId: string) => (() => boolean) | undefined;
+  deliveryGuard?: (sessionId: string) => { current(): boolean; bind(runner: object): void; release(): void } | undefined;
   /** 投递明确延迟/启动失败时通知上层记录停止原因 */
   onDeliveryDeferred?: (sessionId: string, messageId: string, error?: string, cause?: unknown, current?: () => boolean) => void;
   /** 投递结果不明时通知上层展示未决确认 */
@@ -1528,15 +1528,22 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   ): Promise<DeliverResult> {
     if (this.disposed) return 'disposed';
 
+    if (this.systemHeads.has(sessionId)) return 'blocked';
+    const owner = this.deliveryGuard?.(sessionId);
+    try { return await this.deliverOwned(sessionId, item, urgent, owner); }
+    finally { owner?.release(); }
+  }
+
+  private async deliverOwned(sessionId: string, item: EngineQueueItem, urgent: boolean,
+    owner: ReturnType<NonNullable<MailboxDeps['deliveryGuard']>>): Promise<DeliverResult> {
     // 1. 准备会话与引擎（不发送、不占用消息）
     let prepared: DeliveryPrepared;
-    if (this.systemHeads.has(sessionId)) return 'blocked';
     const token = this.generations.get(sessionId);
-    const guard = this.deliveryGuard?.(sessionId);
+    const guard = owner?.current;
     const preparation = Symbol();
     this.preparing.set(sessionId, preparation);
     try {
-      prepared = await this.delivery.prepare(sessionId, item, urgent ? { urgent: true } : undefined);
+      prepared = await this.delivery.prepare(sessionId, item, owner ? { urgent, bind: owner.bind } : urgent ? { urgent: true } : undefined);
       if (this.generations.get(sessionId) !== token) return 'disposed';
     } catch (e) {
       const msg = errorText(e);
@@ -1643,6 +1650,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
     if (this.generations.get(sessionId) !== token) {
       this.activeDeliveries.delete(claim.attempt);
+      // 驱动先退出会 detach。只通知仍被同一预留阻塞的原件，不结清、不接管新代次。
+      if (!this.disposed && (outcome.status === 'unknown' || outcome.status === 'awaiting') &&
+          !this.isDelivering(claim.attempt) && this.store.receipts.blocked(sessionId)[0]?.attempt === claim.attempt) {
+        this.onQueueChange?.(sessionId);
+        this.onDeliveryUnknown?.(sessionId, item.messageId, outcome.status === 'unknown' ? outcome.error : undefined, guard);
+      }
       return 'disposed';
     }
     if (outcome.status === 'awaiting') {

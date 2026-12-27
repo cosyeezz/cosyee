@@ -56,8 +56,8 @@ export interface V2MainOptions {
   onDelivery?(messageId: string): void;
   /** 会话已回退（含重启后补完的回退） */
   onRewound?(): void;
-  sendStop?(): StopInfo | null;
-  onSendFailed?(messageId: string, error: unknown, held?: StopInfo | null): void;
+  sendStop?(): { held: StopInfo | null; bind(runner: object): void; release(): void };
+  onSendFailed?(messageId: string, error: unknown, delivery?: { held: StopInfo | null }): void;
   onContext?(usage: NonNullable<ReturnType<EngineSession['state']>['context']>): void;
   /** 引擎确认配置变更（模型/强度）后通知宿主同步持久化配置 */
   onConfigured?(info: EngineSessionInfo, result: ConfigureResult): void;
@@ -923,8 +923,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     config = { ...next };
     const seq = ++desiredSeq;
     const token = cancelled;
-    const held = options.sendStop?.();
+    const delivery = options.sendStop?.();
     return run('发送', async s => {
+      delivery?.bind(main);
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
@@ -950,10 +951,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
     }).catch(error => {
       if (carrier === id) carrier = undefined;
-      if (held === undefined) options.onSendFailed?.(id, error);
-      else options.onSendFailed?.(id, error, held);
+      if (delivery === undefined) options.onSendFailed?.(id, error);
+      else options.onSendFailed?.(id, error, delivery);
       throw error;
-    });
+    }).finally(() => delivery?.release());
   }
   const main: LocalMainEngine = {
     get closing() { return closing; },

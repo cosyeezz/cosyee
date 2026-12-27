@@ -168,6 +168,7 @@ export function createLocalMailbox(store: RuntimeRegistry['store'], registry: ()
         const owner = existing ?? host.create(id, expected, next);
         const runner = main.owner(id);
         if (!runner || runner !== owner) throw conflict();
+        opts?.bind?.(runner);
         const current = () => !main.signal.aborted && !runner.closing && main.owner(id) === runner && runner.engine === expected.engine
           && runner.accountId === expected.accountId && runner.cwd === expected.cwd && host.matches(id, expected);
         try {

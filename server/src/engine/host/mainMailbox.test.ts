@@ -1062,6 +1062,74 @@ it.each(['待答卡片', '错峰恢复', '执行前转忙'])('到点压缩遇%s�
   expect(dispatch).toHaveBeenCalledOnce();
 });
 
+it.each(['自然退出', '信箱', '重试', '交接', '停后改期', '停后同值重写', '停前改期'])('投递途中进程退出，未确认原件只由本次投递收尾：%s', async mode => {
+  const { h, f, start, box, accept } = setup();
+  await start();
+  h.sessionStore.setConfig(SID, CONFIG);
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('unknown');
+  const stopped = vi.spyOn(h.manager.coordinator.retry, 'stopped');
+  let messageId = '';
+  let user: typeof h.stop = null;
+  const create = vi.spyOn(h.dual, 'create');
+  const reschedule = () => { h.stops.set(SID, { ...dueStop, retryAt: Date.now() + 60000 }); user = h.stop; };
+  const prompt = vi.spyOn(ClaudeSession.prototype, 'prompt').mockImplementationOnce(async function (this: ClaudeSession, turn) {
+    messageId = turn.messages[0]!.messageId;
+    if (mode === '停前改期') reschedule();
+    // 开轮前 Claude 状态通常已是 idle，closed 不发停止；另走真实 runner 回调模拟先写停的顺序。
+    if (mode !== '自然退出') create.mock.calls[0]![0].init.hooks.onStopped!({ kind: 'fatal', reason: '投递中断' });
+    await this['cli'].stop();
+    if (mode === '停后改期') reschedule();
+    if (mode === '停后同值重写' && h.stop) { h.stops.set(SID, h.stop); user = h.stop; }
+    throw fault('TRANSPORT_LOST', '开轮前进程退出');
+  });
+  try {
+    if (mode === '重试') {
+      h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+      expect((await h.manager.coordinator.retry.now(SID)).ok).toBe(false);
+    } else if (mode === '交接') {
+      const runner = h.manager['recoveryRunner'](SID, h.cwd, CONFIG, true);
+      await runner.holdForHandoff(key);
+      await expect(runner.send('整理', CONFIG, key, 'later', undefined, 'system')).rejects.toThrow();
+    } else await accept('开轮前退出');
+    await box.whenIdle(SID);
+    expect(prompt).toHaveBeenCalledOnce();
+    if (mode !== '交接' && mode !== '重试') {
+      await until(() => vi.mocked(h.mainMailbox.host.onDeliveryUnknown).mock.calls.length);
+      expect(h.mainMailbox.host.onDeliveryUnknown).toHaveBeenCalledOnce();
+    }
+    expect(stopped).toHaveBeenCalledTimes(mode === '自然退出' ? 0 : 1);
+    expect(box.messageState(SID, messageId)).toBe('unknown');
+    if (mode.startsWith('停')) {
+      expect(user).not.toBeNull();
+      expect(h.stops.isCurrent(SID, user)).toBe(true);
+    } else {
+      if (mode !== '自然退出') expect(stopped.mock.results[0]!.value).toBeTruthy();
+      expect(h.stop).toMatchObject({ state: 'stopped', undelivered: messageId, reason: expect.stringContaining('重新发送或放弃') });
+    }
+    box.wakeHead(SID);
+    await box.whenIdle(SID);
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(f.received()).toEqual([]);
+  } finally { prompt.mockRestore(); }
+});
+
+it('引擎写停后明确拒收并报告缺配置，保留设置提示', async () => {
+  const { h, start, box, accept } = setup();
+  await start();
+  const create = vi.spyOn(h.dual, 'create');
+  const prompt = vi.spyOn(ClaudeSession.prototype, 'prompt').mockImplementationOnce(async () => {
+    create.mock.calls[0]![0].init.hooks.onStopped!({ kind: 'fatal', reason: '投递中断' });
+    throw fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } });
+  });
+  try {
+    await accept();
+    await box.whenIdle(SID);
+    expect(h.stop).toMatchObject({ state: 'stopped', setup: { need: 'login', type: 'claude' } });
+    expect(h.errors).toEqual([]);
+    expect(box.queue(SID)).toMatchObject([{ id: key }]);
+  } finally { prompt.mockRestore(); }
+});
+
 it.each(['明确拒绝', '结果不明', '缺配置'])('用户发送清掉停止记录后驱动%s：保留失败提示和队列', async mode => {
   const { h, manager, box, runner, host } = await idleHost();
   const live = h.dual.local.registry.peekLocal(SID)!.live!;
@@ -1112,7 +1180,7 @@ it.each(['缺配置', '结果不明'])('用户消息驱动返回%s前重写停�
   expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', items: box.queue(SID) }));
 });
 
-it.each(['新建记录', '改期', '同值重写', '无变化', '清空后缺配置', '清空后普通错误'])('发送失败诊断期间%s：只收尾原记录', async mode => {
+it.each(['新建记录', '改期', '同值重写', '后来一轮引擎写停', '无变化', '清空后缺配置', '清空后普通错误'])('发送失败诊断期间%s：只收尾原记录', async mode => {
   const { h, start } = setup();
   await start();
   if (mode !== '新建记录') h.stops.set(SID, dueStop);
@@ -1127,7 +1195,12 @@ it.each(['新建记录', '改期', '同值重写', '无变化', '清空后缺配
   expect(h.manager['explainSend'](SID, new HttpError(409, '会话账号不可用，请重新选择账号'), { send })).toBe(true);
   expect(check).toHaveBeenCalledOnce();
   if (mode.startsWith('清空')) h.stops.clear(SID);
-  else if (mode !== '无变化') h.stops.set(SID, mode === '改期' ? { ...dueStop, retryAt: 999 } : dueStop);
+  else if (mode === '后来一轮引擎写停') {
+    const create = vi.spyOn(h.dual, 'create');
+    h.manager['recoveryRunner'](SID, h.cwd, CONFIG, true);
+    create.mock.calls[0]![0].init.hooks.onStopped!({ kind: 'fatal', reason: '后来一轮失败' });
+    expect(h.stop?.reason).toBe('后来一轮失败');
+  } else if (mode !== '无变化') h.stops.set(SID, mode === '改期' ? { ...dueStop, retryAt: 999 } : dueStop);
   const held = h.stop;
   finish();
   await new Promise(resolve => setImmediate(resolve));

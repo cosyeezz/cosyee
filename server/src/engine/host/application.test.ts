@@ -392,7 +392,8 @@ it.each(['setup', 'retrying', '未确认', '清空后setup', '清空后retrying'
     const cleared = mode.startsWith('清空后');
     const retrying = { kind: 'transient', state: 'retrying', attempts: 1, at: 1, reason: '重试' } as const;
     if (cleared) stops.set(id, retrying);
-    const held = sendStop!();
+    const delivery = sendStop!();
+    const held = delivery.held;
     if (cleared) { expect(held).toMatchObject(retrying); stops.clear(id); }
     else { expect(held).toBeNull(); stops.set(id, retrying); }
     const current = stops.get(id);
@@ -405,7 +406,7 @@ it.each(['setup', 'retrying', '未确认', '清空后setup', '清空后retrying'
     const unread = vi.spyOn(dots, 'markUnread');
     const send = vi.fn();
     manager['subs'].set(id, new Set([{ send }]));
-    onSendFailed('old', mode.endsWith('setup') ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } }) : fault('TRANSPORT_LOST', '断开'), held);
+    onSendFailed('old', mode.endsWith('setup') ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } }) : fault('TRANSPORT_LOST', '断开'), delivery);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'queue', sessionId: id }));
     if (!cleared) {
       expect(stops.isCurrent(id, current)).toBe(true);
