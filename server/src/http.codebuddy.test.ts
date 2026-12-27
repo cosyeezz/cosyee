@@ -12,7 +12,7 @@ import { GatewayKeyStore } from './codebuddy/keys.js';
 import { createHandler } from './http.js';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
-import { Sessions } from './sessions.js';
+import { testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
 import { Trash } from './trash.js';
 import { StateStore, Workspaces } from './workspaces.js';
@@ -47,7 +47,7 @@ async function start(opts: Opts = {}) {
   const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
   const workspaces = new Workspaces(store);
   const dots = new DotState(store);
-  const sessions = new Sessions(dots);
+  const sessions = testSessions(dots);
   const pins = new Pins(store);
   const trash = new Trash(store, dots, pins);
   const manager = new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins, subagents: { get: () => store.state.subagents, set: () => {} } });

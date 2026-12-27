@@ -17,7 +17,7 @@ import readline from 'node:readline';
 import { type CachePoint, type LedgerAccountKind, cachePointOf, pushCachePoint } from '@cosyee/shared';
 import { ClaudeUsageAdapter } from '../../delegate/usage/claudeUsage.js';
 import { isSafeId } from '../../engine/shared/pathIds.js';
-import { parseLine } from '../../transcript.js';
+import { parseLine } from '../../engine/shared/jsonLines.js';
 import { recordClaudeRateLimitEvent } from './claudeSnapshots.js';
 import { cachePointToRequest, emitLedgerRequest, isObj, posNum, str } from './common.js';
 
@@ -57,7 +57,7 @@ interface RecordedMsgTotals {
 
 const DEFAULT_BACKFILL_DELAY_MS = 200;
 
-/** 读单个原生子代理 jsonl，按 message.id 汇总最终 CachePoint（与 sessions.ts costOfAgent 同口径） */
+/** 读单个原生子代理 jsonl，按 message.id 汇总最终 CachePoint（与 session/transcripts.ts costOfAgent 同口径） */
 async function readSubagentPoints(file: string): Promise<CachePoint[]> {
   const points: CachePoint[] = [];
   let anon = 0;

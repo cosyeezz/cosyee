@@ -34,6 +34,7 @@ const sampleAccounts = (ids: { id: string; name: string; active?: boolean }[]): 
 });
 
 const sampleSession = (over: Partial<SessionSummary>): SessionSummary => ({
+  phase: 'idle',
   id: 's1',
   cwd: 'F:\\demo',
   title: '测试会话',

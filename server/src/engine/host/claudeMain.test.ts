@@ -52,6 +52,14 @@ async function open() {
   return { cli, main, registry, sessionId, ends, shown, progress, exits, failed };
 }
 
+it('整理轮结束全文随原回合编号交给宿主', async () => {
+  const h = await open();
+  const text = '交接说明\n保留下一步';
+  h.cli.scripts.push([{ kind: 'text', text: '过程' }, { kind: 'text', text }]);
+  h.main.send('整理', config);
+  await expect.poll(() => h.ends[0]).toMatchObject({ text, turnId: expect.any(String), ok: true });
+});
+
 it.each(['压缩中已暂存', '取消瞬间', '取消后'])('Claude 手动压缩被停止，%s发的消息只送一次，后续照常', async when => {
   const h = await open();
   h.main.send('第一句', config);

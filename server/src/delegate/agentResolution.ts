@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { HELLO_FULL_SKILL } from '../hello/skill.js';
-import type { MentionedSkill } from '../skillMention.js';
+import type { MentionedSkill } from '../engine/shared/skillMention.js';
 import { BUILTIN_AGENTS, type DelegateAgent, resolveAgent } from './agents.js';
 import { AUTO_HELLO_AGENTS } from './format.js';
 import type { DelegateCtx } from './jobTypes.js';

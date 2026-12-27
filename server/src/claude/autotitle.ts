@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pastesDir, sniffImage, PASTE_LIMIT } from '../pastes.js';
 import { uploadsDir } from '../uploads.js';
-import { skillMentions } from '../skillMention.js';
+import { skillMentions } from '../engine/shared/skillMention.js';
 import { pathKey } from '../paths.js';
 import { TitleStore, type TitleRow } from './titleStore.js';
 

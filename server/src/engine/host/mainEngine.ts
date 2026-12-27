@@ -1,8 +1,8 @@
 import { classifyEngineStop } from '../../session/coordinator/retryPolicy.js';
 import { randomUUID } from 'node:crypto';
 import {
-  applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, type CompressionProgress, type ConfigureResult,
-  type ConfigureSession, type Effort, type EngineContextUsage, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
+  applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, MAIN_ENGINES, type CompressionProgress, type ConfigureResult,
+  type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
   type EngineSessionInfo, type PermissionMode, type PromptReply, type QueueItem,
   type MainEngineId, type RunStatus, type SessionConfig, type StopInfo,
 } from '@cosyee/shared';
@@ -15,22 +15,15 @@ import { enabledDelegateCoreAgents } from '../../systemPrompt/assemble.js';
 import { changeNotice, stateNote, type Announced } from '../../claude/notices.js';
 import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
-import { Compaction, type CompactionRecord } from '../consumers/compaction.js';
+import { Compaction, type CompactionRecord } from '../../session/coordinator/compaction.js';
 import { Session } from '../runtime/session.js';
 import { configOrder } from '../../session/mailbox.js';
-import { ClaudeSession } from '../adapters/claude/session.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
 import { isAcpEngine, mainCaps, type MainEngine } from '../types.js';
 import { createSessionEvolveMonitor, type MainEvolveMonitor } from './evolveMonitor.js';
 import { CodexProjection } from './projection.js';
 
 import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
-
-function triggersHostContext(engine: MainEngineId, context: EngineContextUsage): boolean {
-  if (context.usedTokens === null) return true;
-  if (!context.windowSource) return true;
-  return ADAPTER_DECLARATIONS[engine].triggerWindowSources.includes(context.windowSource);
-}
 
 type Json = Record<string, unknown>;
 function signal() {
@@ -103,15 +96,6 @@ export interface V2MainEngine extends MainEngine {
   whenClosed(): Promise<void>;
 }
 
-function agyRotationCompleted(previous: string | undefined, native?: { kind: string; id: string; extra?: unknown } | null): boolean {
-  if (previous && native?.kind === 'session' && native.id) {
-    if (native.id === previous) return false;
-    const summary = (native.extra as { pendingSummary?: unknown } | undefined)?.pendingSummary;
-    if (typeof summary === 'string' && summary.trim()) return true;
-  }
-  throw fault('CONFLICT', '无法确认 Agy 压缩结果，已停止自动重试');
-}
-
 function backgroundText(tasks: { id: string; text: string }[]): string {
   if (!tasks.length) return '';
   return ['【后台任务】以下任务还在运行，结束后会另行通知，不要重复启动。',
@@ -127,15 +111,16 @@ function queueItem(item: EngineQueueItem): QueueItem {
 export interface LocalMainEngine extends V2MainEngine {
   readonly closing: boolean;
   prepareMainDelivery(item: EngineQueueItem, next: SessionConfig | undefined, urgent: boolean,
-    current: () => boolean): ReturnType<Session['prepareDelivery']>;
+    current: () => boolean, begin?: () => void): ReturnType<Session['prepareDelivery']>;
 }
 
 export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const { init, engine, accountId } = options;
   const { hooks, sessionId, cwd, promptStore } = init;
   const acp = isAcpEngine(engine);
-  /** 这几家压缩时会重启进程，后台命令会跟着结束 */
-  const compactRestarts = engine === 'agy' ? 'Agy' : engine === 'dsh' ? 'DeepSeek Harness' : engine === 'claude' ? 'Claude Code' : undefined;
+  const supportsUltra = MAIN_ENGINES[engine].ui.ultracode;
+  const { history, triggerWindowSources, host, control } = ADAPTER_DECLARATIONS[engine];
+  const { compactRestart, compactByHook, rotationCompleted, configureBeforeLoad } = host;
   const evolveMonitor = createSessionEvolveMonitor({
     monitor: options.monitor ?? init.evolve?.monitor,
     sessionId,
@@ -174,7 +159,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let liveDisabled: string[] = [];
   /** 主代理连续自己查找、没有委派的轮次 */
   const streak = new SearchStreak();
-  let turn: unknown[] = [];
+  const turnLimit = 100_000;
+  let turn: unknown[] = [], oldest = 0;
+  // 溢出后环形覆盖，避免每个增量搬移十万条；只在读取时恢复时间顺序。
+  function orderedTurn() {
+    return oldest ? turn.slice(oldest).concat(turn.slice(0, oldest)) : turn;
+  }
   let initFrame: Json | null = null;
   let chain = Promise.resolve();
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -208,8 +198,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const queue = () => session instanceof Session ? session.registry.mailbox.queue(sessionId) : state.queue.map(queueItem);
   const active = () => state.background.filter(t => t.state === 'running');
   /** 有后台命令时说明为什么不能压缩。Claude 等结果的命令会拖住回合，轮到压缩时已经跑完，只看常驻的 */
-  const compactBlocked = () => compactRestarts && active().some(t => engine !== 'claude' || !t.awaited)
-    ? `压缩会重启 ${compactRestarts}，请先结束正在运行的后台命令` : undefined;
+  const compactBlocked = () => compactRestart && active().some(t => !compactRestart.ignoreAwaited || !t.awaited)
+    ? `压缩会重启 ${compactRestart.product}，请先结束正在运行的后台命令` : undefined;
   const waiting = () => ({ delegates: init.delegateJobs?.list().filter(j => j.background &&
     (j.state === 'running' || j.state === 'resuming')).length ?? 0,
     awaited: active().filter(t => t.awaited).length, queued: state.queue.filter(q => !q.heldReason).length });
@@ -251,7 +241,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   function toolRunning() {
     const seen = new Set<string>();
     const open = new Set<string>();
-    for (const data of turn) {
+    for (const data of orderedTurn()) {
       const msg = data as { type?: string; parent_tool_use_id?: unknown; message?: { content?: unknown } } | null;
       if (msg?.parent_tool_use_id || !Array.isArray(msg?.message?.content)) continue;
       for (const part of msg.message.content) {
@@ -399,6 +389,19 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const compaction = new Compaction({
     now: Date.now,
     read: () => (session instanceof Session ? session.compactionRecord as CompactionRecord | undefined : temporary),
+    snapshot() {
+      const current = session instanceof Session ? session.record : undefined;
+      return {
+        engine, accountId, model: state.settings.model ?? current?.model ?? config.model,
+        effort: state.settings.effort ?? current?.effort ?? config.effort,
+        nativeId: current?.native?.id ?? options.nativeId(sessionId),
+        queueMessageIds: queue().map(item => item.id), backgroundTaskIds: active().map(task => task.taskId),
+        delegateConversationIds: (init.delegateJobs?.list() ?? [])
+          .filter(job => job.state === 'running' || job.state === 'resuming').map(job => job.conversationId),
+        unreadResultIds: init.delegateJobs?.unreadResultIds(sessionId) ?? [],
+        notesPath: init.decisionStore?.notes.filePath(sessionId),
+      };
+    },
     write(record) {
       if (session instanceof Session) session.saveCompaction(record);
       else temporary = record ?? undefined;
@@ -407,9 +410,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     steerable: () => !!state.turn && session instanceof Session && session.steerable,
     suspended,
     allowed: () => !suspended() && !compactBlocked() && options.compactAllowed?.() !== false,
-    rotation: engine === 'agy' ? {
+    rotation: rotationCompleted ? {
       current: () => session instanceof Session ? session.record.native?.id : undefined,
-      completed: previous => agyRotationCompleted(previous, session instanceof Session ? session.record.native : undefined),
+      completed: previous => rotationCompleted(previous, session instanceof Session ? session.record.native : undefined),
     } : undefined,
     holdQueued: () => { if (session instanceof Session) session.registry.mailbox.applyHoldSync(sessionId, 'compact'); },
     unhold: () => {
@@ -433,7 +436,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       const s = await run('压缩', async s => s, true);
       // Pi 的命令压完才返回，不能占住命令链，否则期间的消息和中断都要干等。
       // DeepSeek Harness 压缩时不接受重点，重点随压缩后的第一条消息带回。
-      await s.invoke('compact', 'start', engine === 'dsh' ? {} : { focus });
+      await s.invoke('compact', 'start', host.compactWithoutFocus ? {} : { focus });
     },
     interrupt: () => run('中断', async s => { await s.interrupt(); }, true),
     completed: since => run('核对压缩结果', async s => s instanceof Session && s.compactedAfter(since), true),
@@ -489,7 +492,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (msg.source === 'system') return;
       if (typeof meta?.displayText === 'string') data = { ...msg, text: meta.displayText };
     }
-    if (turn.length < 100000) turn.push(data);
+    if (turn.length < turnLimit) turn.push(data);
+    else {
+      turn[oldest] = data;
+      oldest = (oldest + 1) % turnLimit;
+    }
     hooks.onEvent(data);
   }
   function syncCards() {
@@ -512,7 +519,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     state = applyEngineEvent(state, event);
     switch (event.kind) {
       case 'snapshot':
-        turn = event.data.turnMessages.slice(-100000).filter(data => {
+        oldest = 0;
+        turn = event.data.turnMessages.slice(-turnLimit).filter(data => {
           const msg = data as Json | null;
           return msg?.type !== 'cosyee_user' || msg.source !== 'system';
         });
@@ -524,17 +532,19 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         return;
       case 'turn.start':
         turn = [];
+        oldest = 0;
         ran = true;
         swallowed = compaction.active ? swallowed : undefined;
         if (legacy.length) { legacy = []; syncCards(); }
         break;
       case 'turn.end': {
         evolveMonitor.onEvent(event);
-        const events = turn;
+        const events = orderedTurn();
         turn = [];
+        oldest = 0;
         const { outcome, compacted } = event.data;
         const ok = outcome === 'ok', interrupted = outcome === 'interrupted';
-        const info: TurnEndInfo = { turnId: event.turnId, ok, interrupted, turnEvents: events,
+        const info: TurnEndInfo = { turnId: event.turnId, ok, interrupted, turnEvents: events, text: event.data.text,
           ...(outcome === 'error' && event.data.error && { failureReason: event.data.error.message }),
           compactedInTurn: !!compacted, compactRequestedInTurn: false };
         if (compaction.turnEnd({ ok, interrupted, compacted: !!compacted, code: event.data.error?.code })) {
@@ -590,7 +600,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       }
       hooks.onSettings({ model, effort: effort ?? undefined,
         ...(ultracode !== undefined && { ultracode }), ...(ultracodeAvailable !== undefined && { ultracodeAvailable }) });
-      if (engine === 'claude' && config.ultracode && (event.kind === 'snapshot' || event.kind === 'settings' &&
+      if (supportsUltra && config.ultracode && (event.kind === 'snapshot' || event.kind === 'settings' &&
           (event.data.ultracode !== undefined || event.data.ultracodeAvailable !== undefined))) {
         if (ultracodeAvailable === false) warnUltra('当前模型不支持超强模式');
         else if (ultracode === false) warnUltra('超强模式未生效');
@@ -620,9 +630,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!tasks.length && prior.background.length) hooks.onTasksEmpty?.();
     }
     if (state.context && state.context !== prior.context) {
-      if (triggersHostContext(engine, state.context)) {
+      const { usedTokens, windowSource, windowTokens } = state.context;
+      if (usedTokens === null || !windowSource || triggerWindowSources.includes(windowSource)) {
         options.onContext?.(state.context);
-        const { usedTokens, windowTokens } = state.context;
         if (ran && usedTokens !== null && windowTokens) {
           compaction.usage(usedTokens, windowTokens, state.context.compactAt);
         }
@@ -631,7 +641,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     if (state.compaction && state.compaction !== prior.compaction) {
       if (state.compaction.phase === 'done') compactedAt = event.ts;
       // Claude 自己压缩时由钩子当场带回内容。
-      compaction.compaction(state.compaction, event.ts, engine === 'claude');
+      compaction.compaction(state.compaction, event.ts, compactByHook);
     }
     if (state.status !== 'exited' && (event.kind === 'status' || state.status !== prior.status || event.kind === 'snapshot')
       && !(event.kind === 'snapshot' && started && state.status === 'idle')) {
@@ -697,8 +707,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         session = s;
         if (closing) return s;
         if (s instanceof Session) s.renderInput = renderInput;
-        // Both adapters persist committed frames in Runtime. The existing HTTP reader uses TranscriptStore.
-        if (engine === 'codex' || engine === 'pi' || engine === 'agy' || isAcpEngine(engine)) {
+        // HTTP 仍读 TranscriptStore，只投影由运行时持久化的历史。
+        if (history === 'runtime') {
           projection = new CodexProjection(s, cwd, s instanceof Session ? {
             pending: () => s.store.intents('rewind', sessionId)[0]?.step === 'done',
             done: () => s.store.finishIntent(sessionId, 'rewind'),
@@ -722,11 +732,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     }
     return opening;
   }
-  /** quiet：失败由调用方处理，不在会话状态里报错 */
-  function run<T>(action: string, fn: (s: EngineSession) => Promise<T>, quiet = false): Promise<T> {
+  /** quiet：失败由调用方处理，不在会话状态里报错；begin：轮到执行时先调用，早于可能失败的启动 */
+  function run<T>(action: string, fn: (s: EngineSession) => Promise<T>, quiet = false, begin?: () => void): Promise<T> {
     pending++;
     const task = chain.then(async () => {
       if (closing) throw startupError ?? fault('SESSION_CLOSED', '会话正在关闭');
+      begin?.();
       const s = await open();
       if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
       await settleRewind(s);
@@ -789,7 +800,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const patch: ConfigureSession = {};
     // 首轮已由启动参数设置。记录请求值而不是回读值，避免失败后每轮重试。
     const previous = applied ?? init.config;
-    if (engine === 'claude' && next.ultracode !== undefined && next.ultracode !== !!previous.ultracode) {
+    if (supportsUltra && next.ultracode !== undefined && next.ultracode !== !!previous.ultracode) {
       patch.ultracode = next.ultracode;
     }
     if (patch.ultracode !== undefined || next.model !== previous.model) ultraWarning = undefined;
@@ -857,7 +868,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         });
         expired.catch(() => {});
         try {
-          if (engine === 'agy') {
+          if (configureBeforeLoad) {
             await queryModels(s, expired);
             await Promise.race([apply(s, config), expired]);
             if (closing) throw fault('CANCELLED', '会话已关闭');
@@ -872,7 +883,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           clearTimeout(timer);
           if (loading === s) loading = undefined;
         }
-        if (engine === 'agy') {
+        if (configureBeforeLoad) {
           const { model, effort } = s.state().settings;
           if (model) config = { ...config, model, ...(effort ? { effort } : {}) };
         }
@@ -902,9 +913,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const changed = now && told ? changeNotice(told, now, { wireTools: null }) : null;
     const expanded = system ? text : [...(changed ? [changed] : []), ...prefix, expand(text)].join('\n');
     const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
-    if (engine === 'codex' && !system) {
-      for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
-    }
+    if (!system) host.appendImages?.(text, content);
     let body = { ...item, content, meta: { ...item.meta, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
     const record = compaction.injecting;
     // 上次没投成又轮到同一条时仍由它带回。
@@ -925,7 +934,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const token = cancelled;
     const delivery = options.sendStop?.();
     return run('发送', async s => {
-      delivery?.bind(main);
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
@@ -949,7 +957,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!result) throw fault('CONFLICT', '会话正忙，未发送');
       // 前一条还没结清时只排队不开轮，不会再有状态事件。
       if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
-    }).catch(error => {
+    }, false, () => delivery?.bind(main)).catch(error => {
       if (carrier === id) carrier = undefined;
       if (delivery === undefined) options.onSendFailed?.(id, error);
       else options.onSendFailed?.(id, error, delivery);
@@ -960,12 +968,13 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     get closing() { return closing; },
     engine, accountId, sessionId, cwd, pid: undefined,
     caps: mainCaps(engine),
+    get reportedStatus() { return status; },
     get status() {
       // 热进程投递时不会再发启动事件。排空须等正在交付的回合，不能把未知回执也算作启动中。
       return status === 'idle' && session instanceof Session && session.awaitingTurnStart ? 'starting' : status;
     },
     get config() { return config; },
-    prepareMainDelivery(item, next, urgent, current) {
+    prepareMainDelivery(item, next, urgent, current, begin) {
       const valid = guard(current);
       const seq = desiredSeq;
       return run('准备投递', async s => {
@@ -978,7 +987,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         await apply(s, config, seq);
         if (!valid()) return { status: 'busy' as const };
         return target.prepareDelivery(item, urgent, 'main');
-      }, true);
+      }, true, begin);
     },
     get phase() {
       const p = state.phase;
@@ -1184,62 +1193,26 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       liveDisabled = deny.filter(name => !startInputs?.deny.includes(canonicalCosyeeToolName(name)));
       checkInputs();
     }),
-    snapshot: () => ({ status, events: turn.slice() }),
+    snapshot: () => ({ status, events: oldest ? orderedTurn() : turn.slice() }),
     waitingDetail: include => include || main.awaitingBackground ? waiting() : null,
     settleWaiting: () => hooks.onWaiting?.(main.waitingDetail()),
     request: (subtype, extra = {}) => run('会话控制', async s => {
       if (!main.caps.controlRequests.includes(subtype)) throw fault('UNSUPPORTED', '未提供此控制能力');
+      if (subtype === 'rename_session') {
+        if (typeof extra.title !== 'string') throw fault('UNSUPPORTED', '未提供此控制能力');
+        await configure(s, { title: extra.title });
+      }
+      const response = control?.(s instanceof Session ? s : undefined, subtype, extra);
+      const raw = response ? await response : null;
       if (subtype === 'get_context_usage') {
-        if (engine === 'claude') {
-          const live = s instanceof Session ? s.live : undefined;
-          if (live instanceof ClaudeSession) {
-            const raw = await live.rawContext();
-            if (raw) return { ...raw };
-          }
-        }
+        if (raw) return { ...raw };
         const ctx = await s.context() ?? state.context;
         // 旧面板的原始响应中 totalTokens 是已用量，maxTokens 才是窗口。
         return { totalTokens: ctx?.usedTokens, maxTokens: ctx?.windowTokens, percentage: ctx?.percent };
       }
-      if (subtype === 'mcp_status' && engine === 'claude') {
-        const live = s instanceof Session ? s.live : undefined;
-        if (live instanceof ClaudeSession) return await live.mcpStatus();
-        return {};
-      }
-      if (subtype === 'mcp_toggle' && engine === 'claude') {
-        if (typeof extra.serverName !== 'string' || !extra.serverName || typeof extra.enabled !== 'boolean') {
-          throw fault('INVALID_ARGUMENT', 'MCP 开关参数不合法');
-        }
-        const live = s instanceof Session ? (s.live ?? await s.start()) : undefined;
-        if (!(live instanceof ClaudeSession)) throw fault('UNSUPPORTED', '未提供此控制能力');
-        return await live.toggleMcp(extra.serverName, extra.enabled);
-      }
-      if (subtype === 'apply_flag_settings' && engine === 'claude') {
-        const settings = extra.settings;
-        if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
-          throw fault('INVALID_ARGUMENT', '设置参数不合法');
-        }
-        const live = s instanceof Session ? s.live : undefined;
-        if (!(live instanceof ClaudeSession)) throw fault('SESSION_CLOSED', 'Claude 会话未运行');
-        return await live.applyFlagSettings(settings as Record<string, unknown>);
-      }
-      if (subtype === 'get_settings') {
-        if (engine === 'claude') {
-          const live = s instanceof Session ? s.live : undefined;
-          if (live instanceof ClaudeSession) {
-            const raw = await live.rawSettings(extra.background === true);
-            if (raw) return { ...state.settings, ...raw };
-          }
-        }
-        return { ...state.settings };
-      }
-      if (subtype === 'rename_session' && typeof extra.title === 'string') {
-        await configure(s, { title: extra.title });
-        const live = s instanceof Session ? s.live : undefined;
-        // 命令行不认时抛错，由上层改为直接写进会话记录
-        if (live instanceof ClaudeSession) await live.rename(extra.title);
-        return {};
-      }
+      if (subtype === 'get_settings') return { ...state.settings, ...raw };
+      if (raw) return raw;
+      if (subtype === 'rename_session') return {};
       throw fault('UNSUPPORTED', '未提供此控制能力');
     }),
     initInfo: () => run('初始化信息', async () => initFrame),

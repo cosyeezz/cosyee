@@ -13,7 +13,7 @@ import { classifyAgyWindow, quotaSeverity } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
-import { LineSplitter } from './transcript.js';
+import { LineSplitter } from './engine/shared/jsonLines.js';
 import { claudeEnv, resolveClaude } from './claude/bin.js';
 import { killChild, spawnSpec, watchProxyChild } from './cli/process.js';
 import { proxyEnvValues } from './proxy/env.js';

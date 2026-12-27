@@ -1,21 +1,7 @@
 {
-  "R1": [
-    {
-      "from": "server/src/engine/adapters/claude/history.ts",
-      "to": "server/src/transcript.ts",
-      "kind": "value",
-      "reason": "历史分页与转录解析仍由会话层提供，等 2b"
-    }
-  ],
+  "R1": [],
   "R2": [],
-  "R3": [
-    {
-      "from": "server/src/http.ts",
-      "to": "server/src/sessions.ts",
-      "kind": "type",
-      "reason": "HTTP 入口引用转录模块类型，改由会话查询服务导出类型后清除"
-    }
-  ],
+  "R3": [],
   "R4": [
     {
       "file": "server/src/accounts/account-migration.ts",
@@ -83,11 +69,6 @@
       "reason": "调用 Claude 专属启动入口前，同时核对主会话的引擎身份、账号和工作目录"
     },
     {
-      "file": "server/src/engine/host/mainEngine.ts",
-      "count": 20,
-      "reason": "引擎层按引擎名分派，改查引擎能力声明与驱动注册表后清除"
-    },
-    {
       "file": "server/src/engine/host/notifier.ts",
       "count": 3,
       "reason": "旧客户端帧协议：Claude 与 Agy 更新只刷新委派，Claude 账号变化用 account.changed，Kiro CLI 末尾追加共享账号刷新"
@@ -125,7 +106,7 @@
     {
       "file": "server/src/stops.ts",
       "count": 3,
-      "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+      "reason": "额度压缩旧快照的绑定格式固定：claude 只读 boundAccount，配置不得指向其他引擎；engine.binding 不接受 Claude，避免恢复时混用两种格式"
     },
     {
       "file": "server/src/usage.ts",
@@ -280,8 +261,16 @@
       "reason": "Windows 进程托管，去留待定"
     },
     {
+      "file": "server/src/session/coordinator/handoffNote.ts",
+      "reason": "等块 4 接线"
+    },
+    {
       "file": "server/src/session/coordinator/handoffStore.ts",
-      "reason": "等块 4 交接搬迁接入"
+      "reason": "等块 4 接线"
+    },
+    {
+      "file": "server/src/session/coordinator/occupancy.ts",
+      "reason": "等块 4 接线"
     }
   ]
 }

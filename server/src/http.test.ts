@@ -21,6 +21,7 @@ import { VaultCardStore } from './vault/cards.js';
 import { abortSessionSecretWaiters, vaultTools } from './vault/mcp.js';
 import { BUILTIN_TYPES } from './vault/types.js';
 import { HttpError } from './workspaces.js';
+import { testSessions } from './session/sessionFixture.js';
 import { LocalEngine } from './engine/runtime/engine.js';
 
 let tmp: string;
@@ -1644,8 +1645,9 @@ describe('GET /api/sessions/:id/history 会话文件还没写出来', () => {
       version: '0.0.0',
       webDist: null,
       authToken: 'main-token',
-      sessions: { historyVersioned: async () => { throw new HttpError(404, '会话不存在'); } },
-      manager: { hasLiveRunner: (id: string) => id === LIVE },
+      sessions: Object.assign(testSessions({} as never, { hasLiveRunner: id => id === LIVE }), {
+        historyVersioned: async () => { throw new HttpError(404, '会话不存在'); },
+      }),
     } as unknown as HttpDeps);
     const server = http.createServer((req, res) => void handler(req, res));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

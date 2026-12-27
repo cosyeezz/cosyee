@@ -13,7 +13,7 @@ import { waitForProbe } from './accounts/shared-probe.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
-import { LineSplitter } from './transcript.js';
+import { LineSplitter } from './engine/shared/jsonLines.js';
 import { apiFlagEnv, claudeEnv, removePrivateSettings, resolveClaude, writePrivateSettings } from './claude/bin.js';
 import { killChild, spawnSpec, watchProxyChild } from './cli/process.js';
 

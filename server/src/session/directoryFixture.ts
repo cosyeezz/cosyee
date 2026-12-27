@@ -1,3 +1,4 @@
+import { setTestRunning } from './sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,8 @@ import { createHandler, type HttpDeps } from '../http.js';
 import { projectsDir } from '../paths.js';
 import { encodeCwd } from '../engine/shared/pathIds.js';
 import { Pins } from '../pins.js';
-import { Sessions, type SessionFlags } from '../sessions.js';
+import { testSessions, type TestSessions } from './sessionFixture.js';
+import type { SessionDeps } from './index.js';
 import { DotState } from '../state.js';
 import { Trash } from '../trash.js';
 import { StateStore } from '../workspaces.js';
@@ -25,7 +27,7 @@ export function stop(state: StopInfo['state']): StopInfo {
 export function directoryFixture() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-directory-'));
   const stores = new TestStores();
-  const opened = new Set<Sessions>();
+  const opened = new Set<TestSessions>();
   let clock = epoch;
   stubFixtureHome(tmp);
   const store = stores.track(new StateStore(path.join(tmp, 'state.json')));
@@ -38,7 +40,7 @@ export function directoryFixture() {
   onTestFinished(async () => {
     vi.restoreAllMocks();
     pins.dispose();
-    for (const query of opened) query.titles.close();
+    for (const query of opened) query.transcripts.titles.close();
     await stores.close();
     vi.unstubAllEnvs();
     if (path.dirname(tmp) !== os.tmpdir() || !path.basename(tmp).startsWith('cosyee-directory-')) throw new Error(tmp);
@@ -52,8 +54,9 @@ export function directoryFixture() {
     fs.utimesSync(file, new Date(mtime), new Date(mtime));
     return file;
   }
-  function open(extra: Partial<SessionFlags> = {}) {
-    const sessions = new Sessions(dots, {
+  function open(extra: Partial<SessionDeps> = {}) {
+    const sessions = testSessions(dots, {
+      pins, trash, hasLiveRunner: id => id === 'new' && dots.isRunning(id),
       isDeleted: id => trash.isDeleted(id), pinKind: id => pins.kind(id),
       ...extra,
     });
@@ -75,7 +78,7 @@ export function directoryFixture() {
     return {
       sessions, request,
       get: async (route: string, status?: number): Promise<unknown> => JSON.parse(await request(route, status)),
-      close() { sessions.titles.close(); opened.delete(sessions); },
+      close() { sessions.transcripts.titles.close(); opened.delete(sessions); },
     };
   }
   return { dots, pins, store, roots, write, open };
@@ -116,15 +119,15 @@ export function mixedDirectory() {
   fs.writeFileSync(path.join(roots[1]!, 'released.desktop-released.json'), '{}');
   store.state.deleted.removed = { cwd, title: '删除时标题', deletedAt: 2 };
   store.state.deleted.gone = { cwd, title: '文件已丢失', deletedAt: 3 };
-  query.sessions.titles.save('claude', cwd, '手工', 'manual');
-  query.sessions.titles.seed('agy', cwd, '待生成');
-  dots.setRunning('claude', true);
+  query.sessions.transcripts.titles.save('claude', cwd, '手工', 'manual');
+  query.sessions.transcripts.titles.seed('agy', cwd, '待生成');
+  setTestRunning(dots, 'claude', true);
   dots.setWaiting('agy', true);
   dots.setBackground('agy', 1);
   dots.setStop('codex', stop('stopped'));
   dots.setStop('kirocli', stop('compacting'));
   dots.setBackground('codebuddy', 1, 'delegate');
-  dots.setRunning('new', true);
+  setTestRunning(dots, 'new', true);
   dots.setAttention('draft', true);
   for (const id of ['new', 'draft', 'stage', 'peer']) pins.onStatus(id, cwd, true);
   for (const id of ['agy', 'missing', 'claude']) pins.pin(id, cwd);

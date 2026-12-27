@@ -99,7 +99,7 @@ it('暂时读不了：保留记录，下次启动再补', async () => {
   const home = await copy;
   await h.close();
   const next = f.boot(home);
-  vi.spyOn(next.manager['sessions'], 'fork').mockRejectedValue(Object.assign(new Error('busy'), { code: 'EBUSY' }));
+  vi.spyOn(next.manager['transcriptWrites'], 'fork').mockRejectedValue(Object.assign(new Error('busy'), { code: 'EBUSY' }));
   const unread = vi.spyOn(next.dots, 'markUnread');
   next.manager.coordinator.recovery.startRecovery();
   await until(() => unread.mock.calls.length);
@@ -113,7 +113,7 @@ it('暂时读不了：保留记录，下次启动再补', async () => {
 
 it('没断电但复制失败：报错并撤掉登记，重启后不会冒出分支', async () => {
   const h = await talk();
-  vi.spyOn(h.manager['sessions'], 'fork').mockRejectedValue(new Error('磁盘已满'));
+  vi.spyOn(h.manager['transcriptWrites'], 'fork').mockRejectedValue(new Error('磁盘已满'));
   await expect(h.manager.fork(SID, f.cwd, M(3))).rejects.toThrow('磁盘已满');
   expect(children(h)).toEqual([]);
   expect(h.store.intents('fork')).toEqual([]);

@@ -3,7 +3,9 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
-import { HandoffStore, type HandoffRecord } from './handoffStore.js';
+import type { TurnEndInfo } from '../../claude/runnerTypes.js';
+import { saveHandoffNote } from './handoffNote.js';
+import { HandoffStore, legacyHandoffRecovery, type HandoffRecord } from './handoffStore.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 const target = { engine: 'claude', account: 'a', model: 'one', effort: 'high' } as const;
@@ -29,7 +31,7 @@ it('重复确认返回原记录，来源仅允许一条在途，完成后只认�
   expect(() => store.begin('s', 'next')).toThrow(/UNIQUE/);
   expect(store.begin('other', 'confirm').id).not.toBe(start.id);
   const saved = store.prepare(start, description, target, 'turn')!;
-  const done = store.advance(store.advance(saved, 'delivering')!, 'done')!;
+  const done = store.advance(store.advance(store.advance(saved, 'delivering')!, 'delivered')!, 'done')!;
   expect(store.begin('s', 'next').id).not.toBe(start.id);
   expect(store.begin('s', 'confirm')).toEqual(done);
 });
@@ -55,7 +57,7 @@ it('拒绝空正文、非法跳转与正文重写，过期版本或预期状态�
   expect(() => store.prepare(saved, '替换', target, 'turn')).toThrow();
   expect(() => store.advance(saved, 'done')).toThrow();
   expect(store.prepare(start, '替换', target, 'turn')).toBeNull();
-  expect(store.advance({ ...saved, state: 'delivering' }, 'done')).toBeNull();
+  expect(store.advance({ ...saved, state: 'delivered' }, 'done')).toBeNull();
   const updated = store.retarget(saved, changed)!;
   expect(store.advance(saved, 'cancelled')).toBeNull();
   expect(store.begin('s', 'r')).toEqual(updated);
@@ -81,7 +83,9 @@ it('关库重开后说明与编号完整；准备和投递失败均可改选重�
   expect(failed).toMatchObject({ ...ids, state: 'prepared', description, error: '交接说明投递失败，请重试。' });
   const updated = store.retarget({ ...failed, description: '不可写', targetS: '不可写', messageId: '不可写' } as HandoffRecord, changed)!;
   expect(updated).toMatchObject({ ...ids, target: changed, description });
-  const done = store.advance(store.advance(updated, 'delivering')!, 'done')!;
+  const delivered = store.advance(store.advance(updated, 'delivering')!, 'delivered')!;
+  expect(delivered.description).toBeUndefined();
+  const done = store.advance(delivered, 'done')!;
   expect(done).toMatchObject({ ...ids, state: 'done' });
   expect(JSON.parse(String(db.prepare('SELECT data FROM handoffs').get()!.data))).not.toHaveProperty('description');
   expect(store.unfinished()).toEqual([]);
@@ -106,13 +110,123 @@ it('新回合作废说明，删除目标不删来源，清理来源不影响其�
 
 it('整理失败与取消均可释放来源，恢复扫描只取未结束状态', () => {
   const { store } = open();
-  expect(store.advance(store.begin('s', 'a'), 'failed')).toMatchObject({ state: 'failed', error: '交接说明生成失败。' });
+  expect(store.advance(store.begin('s', 'a'), 'failed')).toMatchObject({ state: 'failed', error: '交接整理报错，请重新发起交接。' });
   expect(store.advance(store.begin('s', 'b'), 'cancelled')?.state).toBe('cancelled');
   const writing = store.begin('s', 'c');
   const sending = store.advance(store.prepare(store.begin('t', 'c'), description, target, 'turn')!, 'delivering')!;
   expect(store.unfinished()).toEqual(expect.arrayContaining([writing, sending]));
   expect(store.unfinished()).toHaveLength(2);
   expect(store.advance(sending, 'cancelled')?.state).toBe('cancelled');
+});
+
+it('从整理轮结束事件直接保存，过期回调不可重写，失败不分配编号', () => {
+  const { store } = open();
+  const end = { ok: true, interrupted: false, turnId: 'turn', text: description, compactedInTurn: false, compactRequestedInTurn: false };
+  const writing = store.begin('s', 'r');
+  expect(saveHandoffNote(store, writing, end, target, [])).toMatchObject({ description, lastTurnId: 'turn', state: 'prepared' });
+  expect(saveHandoffNote(store, writing, end, target, [])).toBeNull();
+  for (const [session, info] of [['中断', { interrupted: true }], ['报错', { ok: false }], ['为空', { text: '' }]] as const) {
+    const failed = saveHandoffNote(store, store.begin(session, 'r'), { ...end, ...info }, target, []);
+    expect(failed).toMatchObject({ targetS: null, messageId: null, error: expect.stringContaining(session) });
+  }
+});
+
+it.each(['empty', 'interrupted', 'error'] as const)('整理失败只存安全原因：%s', reason => {
+  const { store } = open();
+  const failed = store.failWriting(store.begin('s', 'r'), reason)!;
+  expect(failed.state).toBe(reason === 'interrupted' ? 'interrupted' : 'failed');
+  expect(failed.error).toContain({ empty: '说明为空', interrupted: '中断', error: '报错' }[reason]);
+});
+
+it('重启丢弃整理轮，不续跑，已保存说明只恢复原编号和通知引用', () => {
+  const path = file();
+  const first = open(path);
+  first.store.begin('s', 'r', 'writer');
+  const notice = { conversationId: 'c', toolUseId: 't', resultId: 'r', result: '不落库' };
+  const saved = first.store.prepare(first.store.begin('other', 'r'), description, target, 'turn', [notice])!;
+  first.close();
+  const { store } = open(path);
+  const drop = vi.fn();
+  const actions = store.recover(drop, () => { throw Error(); }, () => 'turn');
+  expect(drop).toHaveBeenCalledWith('s', 'writer');
+  expect(actions).toContainEqual({ action: 'interrupt', record: expect.objectContaining({ s: 's', state: 'interrupted' }) });
+  expect(saved.notifications).toEqual([{ conversationId: 'c', toolUseId: 't', resultId: 'r' }]);
+  expect(store.recover(drop, () => 'unknown', () => 'turn')).toEqual([{ action: 'deliver', record: saved }]);
+  expect(drop).toHaveBeenCalledTimes(1);
+});
+
+it.each(['prepared', 'delivering'] as const)('%s 明确失败后重启等用户，原编号可复用', state => {
+  const path = file();
+  const first = open(path);
+  const saved = first.store.prepare(first.store.begin('s', 'r'), description, target, 'turn')!;
+  const failed = first.store.advance(state === 'prepared' ? saved : first.store.advance(saved, 'delivering')!, 'failed')!;
+  first.close();
+  const { store } = open(path);
+  expect(store.recover(vi.fn(), () => { throw Error(); }, () => 'turn')).toEqual([{ action: 'waitUser', record: failed }]);
+  expect(store.reusable('s', 'turn')).toMatchObject({ description, messageId: saved.messageId, targetS: saved.targetS });
+});
+
+it('已准备但来源已开新回合，重启后作废', () => {
+  const path = file();
+  const first = open(path);
+  first.store.prepare(first.store.begin('s', 'r'), description, target, 'turn');
+  first.close();
+  const { store } = open(path);
+  const latest = vi.fn(() => 'new');
+  expect(store.recover(vi.fn(), () => { throw Error(); }, latest)).toMatchObject([{ action: 'interrupt', record: { state: 'interrupted' } }]);
+  expect(latest).toHaveBeenCalledWith('s');
+  expect(store.unfinished()).toEqual([]);
+});
+
+it.each(['sent', 'unsent', 'unknown'] as const)('投递中重启：%s，已送达只补确认，不明不重投', status => {
+  const path = file();
+  const first = open(path);
+  const saved = first.store.prepare(first.store.begin('s', 'r'), description, target, 'turn')!;
+  const sending = first.store.advance(saved, 'delivering')!;
+  expect(() => first.store.advance(sending, 'done')).toThrow();
+  first.close();
+  const second = open(path);
+  expect(second.store.reusable('s', 'turn')).toEqual(sending);
+  expect(second.store.reusable('s', 'new')).toEqual(sending);
+  const [step] = second.store.recover(vi.fn(), () => status, () => { throw Error(); });
+  expect(step!.action).toBe({ sent: 'confirm', unsent: 'deliver', unknown: 'waitMailbox' }[status]);
+  if (status !== 'sent') { expect(step!.record).toEqual(sending); return; }
+  second.close();
+  const { store } = open(path);
+  expect(step!.record).toMatchObject({ state: 'delivered', targetS: saved.targetS, messageId: saved.messageId });
+  expect(store.recover(vi.fn(), () => { throw Error(); }, () => { throw Error(); })).toEqual([step]);
+  expect(() => store.advance(step!.record, 'failed')).toThrow();
+  expect(store.advance(step!.record, 'done')?.state).toBe('done');
+  expect(store.unfinished()).toEqual([]);
+});
+
+it('整理轮没有回合编号时按失败收尾，不留下可投递的说明', () => {
+  const { store } = open();
+  const saved = saveHandoffNote(store, store.begin('s', 'r'), { ok: true, interrupted: false, text: description } as TurnEndInfo, target, []);
+  expect(saved).toMatchObject({ state: 'failed' });
+  expect(saved?.description).toBeUndefined();
+  expect(store.unfinished()).toEqual([]);
+});
+
+it('恢复只处理交接类记录，其他类别原样保留', () => {
+  const { db, store } = open();
+  const other = store.begin('s', 'r');
+  db.prepare("UPDATE handoffs SET kind='other' WHERE id=?").run(other.id);
+  const drop = vi.fn();
+  expect(store.recover(drop, () => 'unsent', () => 'turn')).toEqual([]);
+  expect(drop).not.toHaveBeenCalled();
+  expect(store.unfinished()).toMatchObject([{ id: other.id, state: 'writing', version: other.version }]);
+});
+
+it('旧意图只按原信箱结果收尾，未发送的整理不重放', () => {
+  const legacy = (step: string, mail?: 'pending' | 'done' | { error: string }) =>
+    legacyHandoffRecovery({ step, data: { msgId: 'm' } }, id => id === 'm' ? mail : undefined);
+  for (const step of ['writing', 'wrapping', 'lost']) expect(legacy(step, 'done')).toBe('interrupt');
+  expect(legacy('sending')).toBe('interrupt');
+  expect(legacy('sending', 'pending')).toBe('wait');
+  expect(legacy('sending', 'done')).toBe('confirm');
+  expect(legacy('sending', { error: '失败' })).toBe('fail');
+  expect(legacy('done')).toBe('confirm');
 });
 
 it('保存中途触发器抛错后，正文、编号、版本与状态一起回滚', () => {

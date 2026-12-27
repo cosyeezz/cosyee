@@ -15,7 +15,7 @@ import { DELEGATE_TOOL_NAMES } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
 import { Manager } from './claude/manager.js';
 import { DotState } from './state.js';
-import { Sessions } from './sessions.js';
+import { testSessions } from './session/sessionFixture.js';
 import { StateStore, Workspaces, migrateSubagents, parseSubagents, sanitizeSubagents } from './workspaces.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
@@ -489,8 +489,8 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
     const dir = mkTmp();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    onTestFinished(() => sessions.titles.close());
+    const sessions = testSessions(dots);
+    onTestFinished(() => sessions.transcripts.titles.close());
     let claudeAvail = false;
     let agyAvail = false;
 
@@ -562,8 +562,8 @@ describe('POST /api/tool-profile', () => {
     const file = path.join(dir, 'state.json');
     const store = stores.track(new StateStore(file));
     const dots = new DotState(store);
-    const sessions = new Sessions(dots);
-    onTestFinished(() => sessions.titles.close());
+    const sessions = testSessions(dots);
+    onTestFinished(() => sessions.transcripts.titles.close());
     const profiles = new ToolProfiles(store.state, () => store.save());
     const manager = new Manager({
       sessionStore: testSessionStore(), dual: testDual(), dots, sessions, toolProfiles: profiles,

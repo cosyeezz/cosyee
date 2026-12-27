@@ -10,7 +10,7 @@ export const R1_ALLOWED_COMMON: Readonly<Record<string, string>> = {
 
 /** R3 禁止 HTTP / WS / 路由入口直接引用的存储模块清单及判定依据 */
 export const R3_FORBIDDEN_TARGETS: Readonly<Record<string, string>> = {
-  'server/src/sessions.ts': '直接扫描与解析会话转录文件，入口层应经会话查询/编排层访问',
+  'server/src/session/transcripts.ts': '直接扫描与解析会话转录文件，入口层应经会话查询/编排层访问',
   'server/src/engine/runtime/store.ts': '引擎 SQLite 数据库存储实现，入口层不得直接读写引擎库',
   'server/src/engine/runtime/deliveryReceipts.ts': '直接操作引擎 SQLite 库 inputs/delivery_receipts 表的回执存储',
   'server/src/engine/runtime/operations.ts': '引擎运行操作日志存储，属于引擎持久化内部实现',

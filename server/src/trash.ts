@@ -5,7 +5,7 @@ import { sessionOriginChain, type DeletedSession } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from './paths.js';
 import { isSessionUuid } from './engine/shared/pathIds.js';
 import type { Pins } from './pins.js';
-import type { LocatedSession } from './sessions.js';
+import type { LocatedSession } from './session/types.js';
 import type { SessionStore } from './session/store.js';
 import type { DotState } from './state.js';
 import type { StopStore } from './stops.js';

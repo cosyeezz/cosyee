@@ -1,3 +1,4 @@
+import { testSessions } from './session/sessionFixture.js';
 import type { ServerMsg } from '@cosyee/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { Manager, type Client } from './claude/manager.js';
@@ -26,7 +27,7 @@ function setup(initialEvents: unknown[] = []) {
     dual: testDual(),
     sessionStore: testSessionStore(),
     dots: { viewed: () => false },
-    sessions: { findCwd: async () => '/tmp' },
+    sessions: Object.assign(testSessions({} as never), { findCwd: async () => '/tmp' }),
     deferRecover: true,
   } as never);
   const fake = {

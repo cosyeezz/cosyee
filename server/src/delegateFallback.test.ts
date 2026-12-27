@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_SUBAGENTS, DELEGATE_ROUTE_SUBTYPE, delegateRouteOf, type DelegateModelList, type SubagentAvailability, type SubagentConfig } from '@cosyee/shared';
-import type { Json } from './transcript.js';
+import type { Json } from './engine/shared/jsonLines.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import type { DelegateCtx, DelegateRouteChoice } from './delegate/jobTypes.js';

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
-import type { Json } from '../../transcript.js';
+import type { Json } from '../shared/jsonLines.js';
 
 export async function listen(server: http.Server) {
   await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));

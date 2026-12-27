@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { HostExtraTool } from '../delegate/mcp.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import type { VaultCardStore } from './cards.js';
 import type { VaultItemPatch, VaultItemView } from './db.js';
 import { isSensitiveParam, type VaultTypeDef } from './types.js';

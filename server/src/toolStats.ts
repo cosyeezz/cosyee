@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalCosyeeToolName, type RecentCall, type RecentCalls, type ToolStats } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from './paths.js';
-import { parseLine } from './transcript.js';
+import { parseLine } from './engine/shared/jsonLines.js';
 
 export interface RecentRecord {
   at: number;

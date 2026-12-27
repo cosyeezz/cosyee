@@ -6,7 +6,7 @@ import { listDiskSkills, readSkillContent, removeDiskSkill } from '../skillsDisk
 import { visibleSkills } from '../systemPrompt/assemble.js';
 import { createResourceResolver } from '../engine/resources/application.js';
 import type { ResourceRequest } from '../engine/contract.js';
-import { renderSkillBlock } from '../skillMention.js';
+import { renderSkillBlock } from '../engine/shared/skillMention.js';
 import { readSkillDetail } from '../skillDetail.js';
 import { testResourceRequest } from '../engine/testing/specFixture.js';
 

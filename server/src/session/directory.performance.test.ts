@@ -1,3 +1,4 @@
+import { setTestRunning } from './sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import { expect, it, vi } from 'vitest';
@@ -26,7 +27,7 @@ function workload() {
     const turns = histories[i];
     files.push(write(id, i, turns ? history(turns) : [question(id, epoch + i)]));
     if (i % 100 === 0) pins.pin(id, cwd);
-    if (i % 25 === 0) dots.setRunning(id, true);
+    if (i % 25 === 0) setTestRunning(dots, id, true);
   }
   write('removed', 0, [question('removed')]);
   store.state.deleted.removed = { cwd, title: '删除', deletedAt: epoch };
@@ -40,8 +41,8 @@ function workload() {
         hiddenOf: id => id === 'hidden' ? { target: 'skill:cosyee:browser', stage: 'struct' } : null,
       });
       for (let i = 0; i < count; i += 3) {
-        if (i % 2) query.sessions.titles.seed(String(i), cwd, '生成中');
-        else query.sessions.titles.seed(String(i), cwd, '', 'manual', `标题 ${i}`);
+        if (i % 2) query.sessions.transcripts.titles.seed(String(i), cwd, '生成中');
+        else query.sessions.transcripts.titles.seed(String(i), cwd, '', 'manual', `标题 ${i}`);
       }
       return query;
     },
@@ -108,7 +109,7 @@ it.runIf(process.env.COSYEE_DIRECTORY_BENCH === '1')('间隔查询：每次都�
     }
   } finally {
     fs.promises.stat = stat;
-    await sessions.flushScanCache();
+    await sessions.transcripts.flushScanCache();
   }
   console.log('directory-spaced', JSON.stringify({ ...percentiles(times), foreground: percentiles(foreground), max: Math.max(...foreground) }));
   expect(Math.max(...foreground)).toBe(0);

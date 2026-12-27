@@ -76,6 +76,7 @@ paths:
 ### 额度停止后压缩再继续
 
 - `Manager.executeQuotaCompact` 处理 `retry.compact` 和到点的 `executeResetCompact`。只接受等待额度重置的空闲会话，核对同一主引擎下的其它已登录账号及模型。先把 `state: 'compacting'` 和 `quotaCompact` 写入停止记录并等落盘，再临时换号。快照记切出、压缩、切回阶段，以及原账号、绑定形态、完整配置和目标；cloneQuotaCompact/workspaces 清洗保留 Pi 动态 effort（none/minimal/自定义安全值）与 Codex 扩展档位，其他引擎仍保持原档位规则，重启恢复不丢原配置。
+- `stops.ts` 校验旧快照强度时先看原配置，再看绑定中的引擎，缺失才用 `DEFAULT_MAIN_ENGINE`。绑定格式不随默认引擎改变：`kind: 'claude'` 配 `boundAccount`，不能混用其他引擎的 `engine.binding`。
 - `startDirectCompact` 直接发 `/compact`，等待上限 10 分钟。只有回合正常完成并收到主线程压缩边界才算成功。切回后恢复停止记录，由 `executeRetry` 用原配置续跑，再放行暂存消息。借号时新排队的消息使用原账号配置。续跑同步返回再次限额或发送异常时，保留新的停止原因，暂存消息等重试成功或用户解除停止后再放行。
 - 失败、中断、取消或重启均尝试切回，切回成功才回到 `waiting` 并显示 `error`。临时账号期间一直暂扣普通消息；切回失败保留 `compacting`、原账号快照和错误，重启再尝试切回。已到点而失败的动作等用户重新选择，避免每轮轮询重复借号。重启时先按实际绑定判断是否需要反向迁移，避免重复覆盖原生历史。
 

@@ -97,12 +97,13 @@ import { BROWSER_CALLER_ENV, registerBrowserCaller, releaseBrowserCallerId, sess
 import type { SessionSendResult } from '../collab/sessionMsg.js';
 import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
-import { Sessions } from '../sessions.js';
+import type { Sessions } from '../session/index.js';
+import type { TranscriptWrites } from '../session/types.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
-import { type MentionedSkill, appendSkills } from '../skillMention.js';
+import { type MentionedSkill, appendSkills } from '../engine/shared/skillMention.js';
 import { parsePackSkill, readPackSkill } from '../pack/subSkill.js';
-import { EventNameIndex, stripAdded, stripEventImages } from '../transcript.js';
+import { EventNameIndex, stripAdded, stripEventImages } from '../engine/shared/history.js';
 import type { DotState, InflightPhase } from '../state.js';
 import { isCompactTarget, type StopStore } from '../stops.js';
 import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosyee/shared';
@@ -227,6 +228,7 @@ export interface ManagerOptions {
   browserCardDir?: string;
   dots: DotState;
   sessions: Sessions;
+  transcriptWrites?: TranscriptWrites;
   /** 持久化状态存储（用于彻底清理会话记录与启动对账）；不传则只清理内存与各子存储（旧测试） */
   store?: StateStore;
   /** 置顶：会话开始 / 停止执行时自动置顶、顺延到期时间；不传则不做自动置顶（旧测试） */
@@ -736,6 +738,7 @@ export class Manager {
   private ctxLive = new Map<string, { timer: NodeJS.Timeout | null; last: number; busy: boolean }>();
   private readonly dots: DotState;
   private readonly sessions: Sessions;
+  private readonly transcriptWrites: TranscriptWrites;
   private readonly store?: StateStore;
   private readonly pins?: Pins;
   private readonly stops?: StopStore;
@@ -957,6 +960,7 @@ export class Manager {
     }
     this.dots = opts.dots;
     this.sessions = opts.sessions;
+    this.transcriptWrites = opts.transcriptWrites!;
     this.store = opts.store;
     this.useAccount = opts.useAccount;
     this.pins = opts.pins;
@@ -1069,13 +1073,14 @@ export class Manager {
         if (id) this.activeHandoffs.get(id)?.wake?.();
         else for (const active of this.activeHandoffs.values()) active.wake?.();
       },
-      facts: id => ({ prompt: this.hasPendingPrompt(id), stop: this.stops?.get(id)?.state }),
+      facts: id => ({ prompt: this.dots.hasAttention(id), stop: this.stops?.get(id)?.state }),
       flow: id => {
         const change = this.activeAccountSwitches.get(id);
         return { switching: !!change && !change.committed, handoff: this.activeHandoffs.has(id),
           quota: this.isQuotaCompactActive(id), paused: this.quotaRetryPaused.has(id), compact: this.compactFlows.has(id) };
       },
     });
+    if (this.dots) this.dots.engineStatus = id => this.runners.get(id)?.reportedStatus;
     this.dual.connectMailbox({
       matches: (id, target) => this.matchesMailbox(id, target),
       create: (id, target, config) => {
@@ -1134,9 +1139,9 @@ export class Manager {
     this.toolResults = opts.toolResults;
     this.translationStore = opts.translations ?? (opts.dots?.stateDir ? new TranslationStore(opts.dots.stateDir) : undefined);
     this.switchLog = opts.switchLog ?? (opts.dots?.stateDir ? new AccountSwitchLog(opts.dots.stateDir) : undefined);
-    if (this.sessions?.titles) this.autoTitle = new AutoTitle({
+    if (this.transcriptWrites?.titles) this.autoTitle = new AutoTitle({
       isEnabled: opts.autoTitle?.isEnabled ?? (() => false),
-      store: this.sessions.titles,
+      store: this.transcriptWrites.titles,
       visible: id => this.sessions.titleVisible(id),
       describe: async (id, name, cwd) => {
         const detail = await this.readSkillDetail(id, name, cwd).catch(() => null);
@@ -1151,7 +1156,7 @@ export class Manager {
             return;
           } catch { /* 退回直接写文件 */ }
         }
-        await this.sessions.appendTitle(id, cwd, title);
+        await this.transcriptWrites.appendTitle(id, cwd, title);
         return;
       },
       onTitled: (_id, cwd) => {
@@ -1870,34 +1875,18 @@ export class Manager {
     }
 
     const r = this.runners.get(id);
-    const status = r ? r.status : 'idle';
-    this.safeSend(client, { t: 'status', sessionId: id, status });
-    // 模式快照：t:'mode' 只推一次，重连 / 刷新 / 重新打开时靠这条恢复输入框模式标签
-    const mode = r && 'autoTurn' in r && r.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode);
-    if (mode) this.safeSend(client, { t: 'mode', sessionId: id, permissionMode: mode });
-    const waiting = this.waitingOf.get(id) ?? r?.waitingDetail?.() ?? null;
-    if (waiting) this.safeSend(client, { t: 'waiting', sessionId: id, waiting });
-    // 停止记录快照（紧跟 status；没有记录发 null）
-    this.safeSend(client, { t: 'stop', sessionId: id, info: this.stops?.get(id) ?? null });
-    this.safeSend(client, { t: 'handoff', sessionId: id, info: this.activeHandoffs.get(id)?.info ??
-      (this.lostHandoffs.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null) });
-    if (r) {
-      const snap = r.snapshot();
-      if (snap.events.length > 0) {
-        const names = new EventNameIndex();
-        const events = snap.events.map((e) => {
-          names.observe(e);
-          return stripEventImages(e, names, omitImages);
-        });
-        this.safeSend(client, { t: 'replay', sessionId: id, events, status: snap.status });
-      }
-    }
-    // 排队消息快照（紧跟 replay；没有排队也发空数组，前端据此清掉旧状态）
-    this.safeSend(client, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id), items: this.dual.local.mailbox.queue(id) });
-    // 待回应请求快照（同上，空数组也发；含服务重启后从磁盘恢复的 stale 请求）
-    this.safeSend(client, { t: 'prompts', sessionId: id, items: this.mergedPromptItems(id) });
-    // 委派任务快照（同上，空数组也发；有落盘记录时一并恢复展示）
-    this.safeSend(client, { t: 'delegates', sessionId: id, jobs: this.peekJobs(id)?.list() ?? [] });
+    const messages = this.sessions.snapshot(id, {
+      status: r?.status ?? 'idle',
+      mode: r?.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode),
+      waiting: this.waitingOf.get(id) ?? r?.waitingDetail?.(),
+      stop: this.stops?.get(id) ?? null,
+      handoff: this.activeHandoffs.get(id)?.info ??
+        (this.lostHandoffs.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null),
+      replay: () => r?.snapshot(), compression: () => this.compression.snapshot(id),
+      queue: () => this.dual.local.mailbox.queue(id), prompts: () => this.mergedPromptItems(id),
+      jobs: () => this.peekJobs(id)?.list() ?? [],
+    }, omitImages);
+    for (const message of messages) this.safeSend(client, message);
     this.safeSend(client, { t: 'browser_cards', sessionId: id, cards: this.browserCards?.list(id) ?? [] });
     this.safeSend(client, { t: 'vault_cards', sessionId: id, cards: this.vaultCards?.list(id) ?? [] });
     const st = this.settingsCache.get(id);
@@ -1909,11 +1898,10 @@ export class Manager {
     switched?.();
     // V2 subscriptions are observational. Only an explicit send or recovery
     // may start a CLI or move a saved message into the delivery journal.
-    const dual = this.dual;
     // 有停止记录时由它给出重新发送和放弃的选择。
-    const error = dual.local.mailbox.sessionError(id);
+    const error = this.dual.local.mailbox.sessionError(id);
     if (error) this.safeSend(client, { t: 'error', message: error });
-    if (dual.local.mailbox.hasBlockedDelivery(id) && !this.stops?.get(id)?.undelivered) {
+    if (this.dual.local.mailbox.hasBlockedDelivery(id) && !this.stops?.get(id)?.undelivered) {
       this.safeSend(client, { t: 'error', message: '上次投递尚未确认，队列已保留，不会自动重发' });
     }
   }
@@ -2750,8 +2738,8 @@ export class Manager {
       this.clearLostHandoff(id);
       try {
         if (opts.isNew || this.drafts.has(id)) this.autoTitle?.first(id, cwd, text);
-        else if (this.autoTitle && this.sessions.titles.lookup(id, cwd) === undefined) {
-          void this.sessions.importTitle(id, cwd).catch(() => console.warn('[title] import failed', id));
+        else if (this.autoTitle && this.transcriptWrites.titles.lookup(id, cwd) === undefined) {
+          void this.transcriptWrites.importTitle(id, cwd, sid => this.sessions.titleVisible(sid)).catch(() => console.warn('[title] import failed', id));
         }
       } catch { console.warn('[title] capture failed', id); }
     }
@@ -2869,7 +2857,7 @@ export class Manager {
 
   private historyRewound(id: string, cwd: string) {
     const loc = this.sessions.locateSync(id, cwd, this.sessionAccount(id)?.dir);
-    if (loc) Sessions.invalidateHistory(loc.file);
+    if (loc) this.transcriptWrites.invalidateHistory(loc.file);
     this.stops?.clear(id);
   }
 
@@ -3998,6 +3986,7 @@ export class Manager {
       : undefined;
     const effectiveNew = isNew || (sessionExists ? !sessionExists() : false);
     const turn = turnObserver();
+    let previousStatus: V2MainEngine['status'] = 'idle';
     let turnStop: StopInfo | null | undefined;
     const holder: { owner?: V2MainEngine } = {};
     const capabilities = this.openCapabilities(id, cwd, account, () => holder.owner);
@@ -4113,7 +4102,8 @@ export class Manager {
           }
           if (running) this.cwdOf.set(id, cwd);
           // 状态点变化经 DotState.onChange 同步置顶（开始执行 → 自动置顶；状态消失 → 从此刻起计 15 分钟）
-          const wasDot = this.dots.setRunning(id, running);
+          const wasDot = this.dots.setRunning(id, running, previousStatus);
+          previousStatus = status;
           this.emit(id, error ? { t: 'status', sessionId: id, status, error } : { t: 'status', sessionId: id, status });
           if (!running) this.activeHandoffs.get(id)?.wake?.();
           if (wasDot) this.changed(cwd);
@@ -4245,7 +4235,7 @@ export class Manager {
           // 进程退出后 Claude 后台子代理不再存活，清掉；delegate 由 Cosyee 托管，保留其状态
           const hadWaiting = this.waitingOf.delete(id);
           const hadPersistent = this.persistentOf.delete(id);
-          const d1 = this.dots.setRunning(id, false);
+          const d1 = this.dots.setRunning(id, false, previousStatus);
           const d2 = this.dots.setBackground(id, 0, 'claude');
           const d3 = this.dots.setWaiting?.(id, false) ?? false;
           if (hadWaiting) this.emit(id, { t: 'waiting', sessionId: id, waiting: null });
@@ -5841,7 +5831,7 @@ export class Manager {
       if (this.shuttingDown) return;
       for (const { id } of await this.sessions.list(cwd)) {
         if (this.shuttingDown) return;
-        try { await this.sessions.importTitle(id, cwd); }
+        try { await this.transcriptWrites.importTitle(id, cwd, sid => this.sessions.titleVisible(sid)); }
         catch { console.warn('[title] migration failed', id); }
       }
       this.changed(cwd);
@@ -5942,7 +5932,7 @@ export class Manager {
     }
     let res: { sessionId: string };
     try {
-      res = branchId ? await this.sessions.fork(id, dir, targetId, branchId) : await this.sessions.fork(id, dir, targetId);
+      res = branchId ? await this.transcriptWrites.fork(id, dir, targetId, branchId) : await this.transcriptWrites.fork(id, dir, targetId);
     } catch (error) {
       // 原生线程撤不掉，只撤登记，否则重启会把已经报错的分支又建出来。
       if (branchId) this.dropForks(id, unfinished);
@@ -6002,7 +5992,7 @@ export class Manager {
   private async recoverFork(child: string, { from, messageId, cwd }: ForkIntent) {
     const done = this.trackSessionWork(child);
     try {
-      await this.sessions.fork(from, cwd, messageId, child, true);
+      await this.transcriptWrites.fork(from, cwd, messageId, child, true);
       if (this.shuttingDown) return;
       this.finishFork(from, child, cwd);
       this.finishForkIntent(child);

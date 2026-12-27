@@ -13,7 +13,7 @@ import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { safePush } from '../delegate/usage/index.js';
 import { isExistingDir, normalizeDir, pathKey } from '../paths.js';
 import { TERMINAL_TURN_STATES, type CollabDb, type CollabTaskRow, type CollabTurnRow, type MailInRow } from './db.js';
-import type { Mailbox } from './mailbox.js';
+import { taskPeerKey, type Mailbox } from './mailbox.js';
 
 export interface PeerSessionManager {
   startPeerTurn(params: PeerTurnStartParams): Promise<void>;
@@ -73,15 +73,9 @@ function toWireId(inId: string): string {
   return inId.endsWith(LOCAL_ID_SUFFIX) ? inId.slice(0, -LOCAL_ID_SUFFIX.length) : inId;
 }
 
-function parseOrigin(raw: unknown, fallbackMachine: string): PeerOrigin {
-  if (isObj(raw)) {
-    return {
-      machine: asStr(raw.machine).trim() || fallbackMachine,
-      sessionId: asStr(raw.sessionId).trim(),
-      title: asStr(raw.title).trim(),
-    };
-  }
-  return { machine: fallbackMachine, sessionId: '', title: '' };
+function parseOrigin(raw: unknown, machine: string): PeerOrigin {
+  const origin = isObj(raw) ? raw : {};
+  return { machine, sessionId: asStr(origin.sessionId).trim(), title: asStr(origin.title).trim() };
 }
 
 function parseStoredOrigin(raw: string | null, fallbackMachine: string): PeerOrigin {
@@ -221,11 +215,43 @@ export class CollabExecutor {
     return toInId(mail.task_id, this.mailbox.isSelfPeer(mail.peer));
   }
 
+  private replyIfCancelled(mail: MailInRow, taskId: string, payload: Record<string, unknown>): boolean {
+    const peer = taskPeerKey(mail.peer);
+    const cancellation = this.db.earlyCancel(peer, taskId, mail.turn);
+    if (!cancellation) return false;
+    if (cancellation === 'replied') return true;
+    // 用终态轮次接替提前取消，和回执一起提交；首轮取消不分配会话。
+    this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, { status: 'cancelled', text: '' }, () => {
+      const task = this.db.getTask(taskId);
+      if (task && (task.role !== 'in' || !this.mailbox.matchesTaskPeer(mail, task.peer))) throw new Error('任务来源不符');
+      if (this.db.earlyCancel(peer, taskId, mail.turn) !== 'pending' || this.db.getTurn(taskId, mail.turn)) throw new Error('轮次已登记');
+      if (!task && mail.type === 'task.append') {
+        // 追加先于首轮时不能抢占任务编号，仍以来源隔离去重。
+        this.db.markEarlyCancelReplied(peer, taskId, mail.turn);
+        return;
+      }
+      const now = this.now();
+      if (!task) {
+        this.db.insertTask({
+          task_id: taskId, role: 'in', peer, session_id: null, state: 'cancelled',
+          origin: JSON.stringify(parseOrigin(payload.origin, mail.peer)), cwd: specifiedCwd(payload.cwd),
+          created_at: now, updated_at: now,
+        });
+        this.db.bindEarlyCancels(peer, taskId, now);
+      }
+      this.db.insertTurnIfAbsent({ task_id: taskId, turn: mail.turn, state: 'cancelled', updated_at: now });
+      this.db.clearEarlyCancel(peer, taskId, mail.turn);
+    });
+    return true;
+  }
+
   private async handleTaskNew(mail: MailInRow, payload: Record<string, unknown>): Promise<void | 'retry'> {
     const taskId = this.inIdOf(mail);
+    const task = this.db.getTask(taskId);
+    if (task && (task.role !== 'in' || !this.mailbox.matchesTaskPeer(mail, task.peer))) return;
     const prompt = asStr(payload.prompt);
     if (!prompt.trim()) return;
-    const task = this.db.getTask(taskId);
+    if (this.replyIfCancelled(mail, taskId, payload)) return;
     if (task) return this.resumeQueued(mail, task, prompt, true);
 
     const origin = parseOrigin(payload.origin, mail.peer);
@@ -234,10 +260,7 @@ export class CollabExecutor {
     const requested = specifiedCwd(payload.cwd);
     if (requested && !this.checkCwd(requested)) {
       // 指定了目录却不可用：按本轮永久失败回执，不悄悄换成协作工作空间
-      this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, {
-        status: 'error',
-        text: `工作目录不可用：${requested}`,
-      });
+      this.rejectCwd(mail, `工作目录不可用：${requested}`);
       return;
     }
     const cwd = requested ?? this.collabWorkspace();
@@ -247,10 +270,12 @@ export class CollabExecutor {
 
     // 先写库再发送
     const inserted = this.db.transaction(() => {
+      const peer = taskPeerKey(mail.peer);
+      if (this.db.earlyCancel(peer, taskId, mail.turn)) return 'retry';
       const ok = this.db.insertTask({
         task_id: taskId,
         role: 'in',
-        peer: mail.peer,
+        peer,
         session_id: sessionId,
         origin: JSON.stringify(origin),
         cwd,
@@ -259,6 +284,7 @@ export class CollabExecutor {
         updated_at: now,
       });
       if (!ok) return false;
+      this.db.bindEarlyCancels(peer, taskId, now);
       this.db.upsertTurn({
         task_id: taskId,
         turn: mail.turn,
@@ -268,9 +294,18 @@ export class CollabExecutor {
       });
       return true;
     });
+    if (inserted === 'retry') return 'retry';
     if (!inserted) return;
 
     return this.acceptTurn(mail, taskId, mail.peer, { sessionId, cwd, config, text, msgId, peer: origin, isNew: true });
+  }
+
+  private rejectCwd(mail: MailInRow, text: string): void {
+    // 目录不合法时没有终态轮次去重，必须把来信确认和错误回执一起提交。
+    const at = this.now();
+    this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, { status: 'error', text },
+      () => this.db.markMailInProcessed(mail.id, at));
+    mail.processed_at = at;
   }
 
   private appendCwd(mail: MailInRow, task: CollabTaskRow, raw: unknown, replay: boolean): string | null {
@@ -280,37 +315,40 @@ export class CollabExecutor {
     if (this.checkCwd(requested)) return requested;
     const text = `工作目录不可用：${requested}`;
     if (replay) this.finishTurn(task.task_id, mail.turn, task.peer, task.session_id, 'error', text);
-    else this.mailbox.enqueue(mail.peer, 'task.result', mail.task_id, mail.turn, { status: 'error', text });
+    else this.rejectCwd(mail, text);
     return null;
   }
 
   private async handleTaskAppend(mail: MailInRow, payload: Record<string, unknown>): Promise<void | 'retry'> {
     const taskId = this.inIdOf(mail);
     const task = this.db.getTask(taskId);
-    if (!task || task.role !== 'in' || !task.session_id) return;
+    if (task && (task.role !== 'in' || !this.mailbox.matchesTaskPeer(mail, task.peer))) return;
     const rawText = asStr(payload.text) || asStr(payload.prompt);
     if (!rawText.trim()) return;
+    if (this.replyIfCancelled(mail, taskId, payload) || !task) return;
+    if (!task.session_id && !this.db.startsAfterEarlyCancel(taskId, mail.turn)) return;
     const turn = this.db.getTurn(taskId, mail.turn);
-    if (turn) return this.resumeQueued(mail, task, rawText, false, turn, payload.cwd);
+    if (turn) return this.resumeQueued(mail, task, rawText, this.db.startsAfterEarlyCancel(taskId, mail.turn), turn, payload.cwd);
     const cwd = this.appendCwd(mail, task, payload.cwd, false);
     if (cwd === null) return;
 
-    const storedOrigin = parseStoredOrigin(task.origin, task.peer);
+    const storedOrigin = parseStoredOrigin(task.origin, mail.peer);
     const nextOrigin: PeerOrigin = isObj(payload.origin)
       ? {
-          machine: asStr(payload.origin.machine).trim() || storedOrigin.machine,
+          machine: mail.peer,
           sessionId: asStr(payload.origin.sessionId).trim() || storedOrigin.sessionId,
           title: asStr(payload.origin.title).trim() || storedOrigin.title,
         }
       : storedOrigin;
 
-    const sessionId = task.session_id;
+    const sessionId = task.session_id ?? randomUUID();
     const msgId = randomUUID();
     const config = this.defaultConfig();
     const text = rawText;
     const now = this.now();
 
     const inserted = this.db.transaction(() => {
+      if (this.db.earlyCancel(taskPeerKey(mail.peer), taskId, mail.turn)) return 'retry';
       const ok = this.db.insertTurnIfAbsent({
         task_id: taskId,
         turn: mail.turn,
@@ -319,12 +357,18 @@ export class CollabExecutor {
         updated_at: now,
       });
       if (!ok) return false;
+      if (!task.session_id) {
+        this.db.updateTaskSession(taskId, sessionId, now);
+        this.db.updateTaskCwd(taskId, cwd, now);
+        this.db.updateTaskState(taskId, 'queued', now);
+      }
       this.db.updateTaskOrigin(taskId, JSON.stringify(nextOrigin), now);
       return true;
     });
+    if (inserted === 'retry') return 'retry';
     if (!inserted) return;
 
-    return this.acceptTurn(mail, taskId, task.peer, { sessionId, cwd, config, text, msgId, peer: nextOrigin, isNew: false });
+    return this.acceptTurn(mail, taskId, task.peer, { sessionId, cwd, config, text, msgId, peer: nextOrigin, isNew: !task.session_id });
   }
 
   private async resumeQueued(mail: MailInRow, task: CollabTaskRow, text: string, isNew: boolean,
@@ -336,7 +380,7 @@ export class CollabExecutor {
     if (cwd === null) return;
     return this.acceptTurn(mail, task.task_id, task.peer, {
       sessionId: task.session_id, msgId: turn.msg_id, cwd,
-      config: this.defaultConfig(), peer: parseStoredOrigin(task.origin, task.peer), text, isNew,
+      config: this.defaultConfig(), peer: parseStoredOrigin(task.origin, mail.peer), text, isNew,
     });
   }
 
@@ -346,6 +390,7 @@ export class CollabExecutor {
       await this.manager.startPeerTurn(params);
     } catch (e) {
       if (this.stopped || this.db.isClosed) return 'retry';
+      if (isObj(e) && asStr(e.code).startsWith('ERR_SQLITE')) throw e;
       if (this.db.getTurn(taskId, mail.turn)?.state === 'queued') {
         this.finishTurn(taskId, mail.turn, peer, sessionId, 'error', `${isNew ? '启动执行' : '追加任务'}失败: ${errMsg(e)}`);
       }
@@ -366,11 +411,18 @@ export class CollabExecutor {
 
   private async handleTaskCancel(mail: MailInRow): Promise<void> {
     const taskId = this.inIdOf(mail);
-    const task = this.db.getTask(taskId);
-    if (!task || task.role !== 'in') return;
-    const turn = this.db.getTurn(taskId, mail.turn);
-    // 幂等去重：该轮不存在或已结束则忽略
-    if (!turn || TERMINAL_TURN_STATES.has(turn.state)) return;
+    const active = this.db.transaction(() => {
+      const task = this.db.getTask(taskId);
+      if (task && (task.role !== 'in' || !this.mailbox.matchesTaskPeer(mail, task.peer))) return;
+      const turn = this.db.getTurn(taskId, mail.turn);
+      if (!task || !turn) {
+        this.db.recordEarlyCancel(taskPeerKey(mail.peer), taskId, mail.turn, mail.received_at);
+        return;
+      }
+      if (!TERMINAL_TURN_STATES.has(turn.state)) return { task, turn };
+    });
+    if (!active) return;
+    const { task, turn } = active;
 
     const key = turnKey(taskId, mail.turn);
     this.cancelRequested.add(key);
@@ -380,12 +432,7 @@ export class CollabExecutor {
       return;
     }
 
-    let outcome: 'cancelled_queued' | 'interrupted' | 'noop' = 'noop';
-    try {
-      outcome = await this.manager.cancelPeerTurn(task.session_id, turn.msg_id ?? '');
-    } catch {
-      outcome = 'noop';
-    }
+    const outcome = await this.manager.cancelPeerTurn(task.session_id, turn.msg_id ?? '');
 
     if (this.stopped || this.db.isClosed) return;
     const fresh = this.db.getTurn(taskId, mail.turn);

@@ -6,7 +6,7 @@ import {
   DELEGATE_NOTIFICATION_TAG,
 } from '@cosyee/shared';
 import type { Outcome } from './jobTypes.js';
-import type { Json } from '../transcript.js';
+import type { Json } from '../engine/shared/jsonLines.js';
 import { type AgentScope, allowedInPlanMode, listAgents } from './agents.js';
 import { progressTemplate, renderProgress } from './texts.js';
 import { CURRENT_SUMMARY_MAX } from './toolSummary.js';

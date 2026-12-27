@@ -31,6 +31,7 @@ afterEach(() => {
 });
 
 const mkSession = (id: string, over: Partial<SessionSummary> = {}): SessionSummary => ({
+  phase: 'idle',
   id,
   cwd: '/w',
   title: `会话 ${id}`,

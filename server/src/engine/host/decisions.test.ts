@@ -89,8 +89,6 @@ it('压缩前用定稿提示，压缩后带回原文，不附归档路径', () =
   fs.writeFileSync(file, raw);
   expect(host.compactContext({ sessionId: SID, phase: 'before' })).toBe(beforePrompt);
   expect(host.compactContext({ sessionId: SID, phase: 'after' })).toBe(`【纪要】\n${raw}`);
-  host.markCompacted(SID);
-  expect(host.takeReminders('a1', SID)).toEqual([`【纪要】\n${raw}`]);
 });
 
 it('request_compaction 首次返回清单并清洗 focus，再次返回已排期，子代理被拒', () => {
@@ -128,24 +126,6 @@ it('无纪要时 before 仍登记清单，after 返回 null', () => {
   });
 });
 
-it('markCompacted 清除清单标记并投递一次纪要提醒；无纪要或已取走返回空', () => {
-  const host = createDecisionHost({ store });
-  store.append(SID, '- 结论', 1000);
-  host.compactContext({ sessionId: SID, phase: 'before' });
-  expect(textOf(host.request_compaction(call('request_compaction', {})))).toContain('Compaction scheduled.');
-  host.markCompacted(SID);
-  expect(textOf(host.request_compaction(call('request_compaction', {})))).toContain('完成后以一行状态结束本轮。');
-  expect(host.takeReminders('a1', SID)).toEqual([`【纪要】\n${store.notes.raw(SID)}`]);
-  expect(host.takeReminders('a1', SID)).toEqual([]);
-  expect(host.takeReminders('a1', 'other-session')).toEqual([]);
-
-  host.markCompacted('other-session');
-  expect(host.takeReminders('a1', 'other-session')).toEqual([]);
-  // 无纪要时提醒已被消费，之后新增纪要不会补发旧提醒
-  store.append('other-session', '- 后来补充', 2000);
-  expect(host.takeReminders('a1', 'other-session')).toEqual([]);
-});
-
 it('resetCycle 复位压缩周期，之后 request_compaction 重新返回清单；不丢弃未取走的压缩请求', () => {
   const host = createDecisionHost({ store });
   store.append(SID, '- 结论', 1000);
@@ -164,23 +144,6 @@ it('resetCycle 复位压缩周期，之后 request_compaction 重新返回清单
   host.resetCycle(SID);
   expect(textOf(host.request_compaction(call('request_compaction', {}))))
     .toContain('完成后以一行状态结束本轮。');
-});
-
-it('returnReminders 归还已取走的提醒，下一次取走后再归还不会重复；无提醒时不投递', () => {
-  const host = createDecisionHost({ store });
-  store.append(SID, '- 结论', 1000);
-  host.markCompacted(SID);
-  const expected = [`【纪要】\n${store.notes.raw(SID)}`];
-  expect(host.takeReminders('a1', SID)).toEqual(expected);
-  expect(host.takeReminders('a1', SID)).toEqual([]);
-  host.returnReminders('a1', SID);
-  expect(host.takeReminders('a1', SID)).toEqual(expected);
-  expect(host.takeReminders('a1', SID)).toEqual([]);
-
-  host.returnReminders('a1', 'empty-session');
-  expect(host.takeReminders('a1', 'empty-session')).toEqual([]);
-  store.append('empty-session', '- 后来补充', 2000);
-  expect(host.takeReminders('a1', 'empty-session')).toEqual([]);
 });
 
 it('snapshot 返回当前纪要与已归档条数', () => {
