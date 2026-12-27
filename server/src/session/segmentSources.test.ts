@@ -88,6 +88,26 @@ describe('独立段文件', () => {
       expect((await segmentPurgeTargets(b, ports)).skipped).toContainEqual({ root: 'native', id: 's', reason: 'shared' });
     } finally { db.close(); }
   });
+  it('新会话无原生引用不误挡；正式绑定种类与适配器不符时两根均无法确认', async () => {
+    const db = new Store(':memory:');
+    try {
+      const bindings = new BindingSegments(db['db']);
+      const rows = segmentSources([segment(0, 'pi'), segment(1, 'claude', 'n2')], '', fixture());
+      const run = () => segmentPurgeTargets(rows, { ...purge, otherBindings: bindings.otherBindings.bind(bindings) });
+      const insert = (type: string, kind?: string) => db['db'].prepare('INSERT OR REPLACE INTO sessions VALUES(?,?,?)')
+        .run(type, JSON.stringify({ sessionId: type, account: { type }, native: kind ? { kind, id: 'n2' } : undefined }), '1');
+      insert('claude');
+      insert('pi');
+      expect((await run()).targets).toHaveLength(2);
+      for (const [type, kind] of [['codex', 'claude'], ['pi', 'pi'], ['claude', 'thread']] as const) {
+        insert(type, kind);
+        const plan = await run();
+        expect(plan.targets).toEqual([]);
+        expect(plan.skipped.map(s => s.reason)).toEqual(['unknown', 'unknown']);
+        insert(type);
+      }
+    } finally { db.close(); }
+  });
   it('无分段正式绑定也保护两根，绑定损坏或查询失败不删除', async () => {
     const db = new Store(':memory:');
     try {
@@ -95,8 +115,8 @@ describe('独立段文件', () => {
       const rows = segmentSources([segment(0, 'pi'), segment(1, 'pi'), segment(2, 'claude')], '', fixture());
       const otherBindings = vi.fn(bindings.otherBindings.bind(bindings));
       const run = () => segmentPurgeTargets(rows, { ...purge, otherBindings });
-      for (const [id, type] of [['old','claude'], ['s-1','pi']] as const) {
-        db['db'].prepare('INSERT INTO sessions VALUES(?,?,?)').run(id, JSON.stringify({ sessionId: id, account: { type }, native: { kind: type, id: 'n2' } }), '1');
+      for (const [id, type, kind] of [['old','claude','claude'], ['s-1','pi','file']] as const) {
+        db['db'].prepare('INSERT INTO sessions VALUES(?,?,?)').run(id, JSON.stringify({ sessionId: id, account: { type }, native: { kind, id: 'n2' } }), '1');
       }
       expect((await run()).skipped.map(r => [r.id, r.reason])).toEqual([['s-1','shared'], ['n2','shared']]);
       expect(otherBindings).toHaveBeenCalledOnce();

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { storageFor } from '../engine/adapters/declarations.js';
 import { isMainEngineId, type AccountPlace, type MainEngineId } from '@cosyee/shared';
 
 export interface SegmentBinding {
@@ -99,6 +100,10 @@ export class BindingSegments {
         const record = JSON.parse(String(row.data));
         if (record.sessionId !== s) throw new Error('正式绑定会话编号不符');
         engine = record.account?.type;
+        if (record.native !== undefined) {
+          const storage = typeof engine === 'string' && storageFor(engine);
+          if (!storage || record.native?.kind !== storage.kind) throw new Error('正式绑定原生存储种类不符');
+        }
         native = record.native === undefined ? s : record.native?.id;
       } else if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
         throw new Error('段号不合法');
