@@ -540,9 +540,12 @@ export class SwitchAccount {
         } catch { console.warn('[switch] 换号收尾失败'); }
       }
       try {
-        this.p.emitAccountSwitch({ sessionId: id, from: entry.from, to: target, ...(entry.cancelled ? { state: 'cancelled' as const }
-          : fallback ? { state: 'failed' as const, error: '迁移失败，改用交接' }
-          : result.ok ? { state: 'done' as const, forced } : { state: 'failed' as const, error: result.error }) });
+        // 同账号成功只写绑定和配置，不曾发起切换，沿用目录通知。
+        if (!result.ok || entry.from !== target) {
+          this.p.emitAccountSwitch({ sessionId: id, from: entry.from, to: target, ...(entry.cancelled ? { state: 'cancelled' as const }
+            : fallback ? { state: 'failed' as const, error: '迁移失败，改用交接' }
+            : result.ok ? { state: 'done' as const, forced } : { state: 'failed' as const, error: result.error }) });
+        }
       } catch { console.warn('[switch] 终态通知失败'); }
       resolvePromise(result);
     };
