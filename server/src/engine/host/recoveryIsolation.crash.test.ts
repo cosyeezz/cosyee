@@ -75,6 +75,20 @@ it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', 
   }
 });
 
+it.each(['target', 'stage', 'same', 'empty'])('继承阶段 %s：只为缺失或相同标记补指针', point => {
+  const { manager, state, cwd } = boot();
+  const mark = { target: 'skill:cosyee:hello', stage: 'struct' } as const;
+  const current = point === 'target' ? { ...mark, target: 'skill:cosyee:other' }
+    : point === 'stage' ? { ...mark, stage: 'cases' as const } : mark;
+  state.setSkillOptSession(source, mark);
+  if (point !== 'empty') state.setSkillOptSession(SID, current);
+  const move = vi.fn();
+  Object.assign(manager, { evolve: { onStageSessionContinued: move } });
+  manager['inheritStageSession'](source, SID, cwd, true);
+  expect.soft(state.getSkillOptSession(SID)).toEqual(current);
+  expect(move).toHaveBeenCalledTimes(point === 'same' || point === 'empty' ? 1 : 0);
+});
+
 it('仅有回执时所有状态均算受理，与信箱旧判断和启动占用一致', () => {
   const { handoffs, mailbox } = boot().dual.local;
   const saved = handoffs.prepare(handoffs.begin(source, 'r'), note, { ...CONFIG, engine: 'claude', account: 'a' }, 'turn')!;

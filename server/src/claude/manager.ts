@@ -5843,6 +5843,8 @@ export class Manager {
   private inheritStageSession(fromId: string, toId: string, cwd: string, movePointer: boolean): boolean {
     const mark = this.store?.getSkillOptSession(fromId);
     if (!mark) return false;
+    const current = this.store!.getSkillOptSession(toId);
+    if (current && (current.target !== mark.target || current.stage !== mark.stage)) return false;
     this.store!.setSkillOptSession(toId, mark);
     if (movePointer) this.evolve?.onStageSessionContinued(fromId, toId, mark, cwd);
     return true;
