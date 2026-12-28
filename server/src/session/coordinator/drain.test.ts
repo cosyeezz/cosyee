@@ -1060,6 +1060,21 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(begun(h.last(SID1)).map((e) => e.text)).toContain('别丢这条消息');
   });
 
+  it('排空后复验失败清掉已写的换号意图，重启不再接管', async () => {
+    const accounts = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts });
+    const { r } = h.startSession(SID1, '干活', true);
+    const store = h.manager['dual'].local.store;
+    await h.manager.coordinator.recovery.startRecovery();
+    r.toPhase('tool-running', 'tu-lost');
+    const task = h.manager.switchSessionAccount(SID1, 'acc-b');
+    expect(store.intents('switch', SID1)[0]?.step).toBe('drain');
+    accounts.valid.delete('acc-b');
+    r.finish({ drainStopped: true });
+    expect(await task).toMatchObject({ ok: false, code: 410 });
+    expect(store.intents('switch', SID1)).toEqual([]);
+  });
+
   it('waiting-user 切换：停旧进程写绑定但不续跑，避免重复一轮', async () => {
     const acc = makeMockAccounts();
     const h = makeFakeHarness(dir, { accounts: acc });

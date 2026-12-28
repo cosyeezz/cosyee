@@ -350,6 +350,8 @@ export class SwitchAccount {
           : native || quota ? validate() : this.p.accounts!.validateTarget?.(target);
         if (recheck && !recheck.ok) {
           const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;
+          // 尚未迁移或写绑定，复验失败无需重启补写。
+          if (journal.intents('switch', id)[0]?.step === 'drain') journal.finishIntent(id, 'switch');
           drainStarted = false;
           return { ok: false, error: recheck.error, code };
         }

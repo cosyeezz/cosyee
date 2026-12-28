@@ -57,6 +57,22 @@ async function settled(h: Host, to: string, first = 'HOLD 进行中') {
   expect(f.starts().at(-1)).toMatchObject({ account: to === B ? `claude-${B}` : 'claude', resume: true });
 }
 
+it('真实排空后账号复验失败，立即断电重启也没有残留换号意图', async () => {
+  const h = await hello();
+  const accounts = h.manager['accounts']!;
+  const validate = accounts.validateTarget!.bind(accounts);
+  accounts.validateTarget = target => h.store.intents('switch', SID)[0]?.step === 'drain'
+    ? { ok: false, code: 404, error: '账号不存在' } : validate(target);
+  expect(await swap(h, B, false)).toMatchObject({ ok: false, code: 410 });
+  const copy = f.crash();
+  await h.close();
+  const next = f.boot(copy);
+  expect(next.store.intents('switch')).toEqual([]);
+  await next.manager.coordinator.recovery.startRecovery();
+  expect([account(next), bound(next)]).toEqual([A, A]);
+  expect(next.manager.coordinator.occupants(SID)).not.toContain('switch-account');
+});
+
 it('空闲会话：换完用新账号接着聊', async () => {
   const h = await hello();
   expect(await swap(h, B, false)).toEqual({ ok: true });
