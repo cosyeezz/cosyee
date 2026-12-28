@@ -28,7 +28,7 @@
 
 - 页面只连自己的服务端，跨机由服务端转发：`useEngineCatalog()` 取本机引擎，传 `machine` 时取该机器目录。所有引擎选项、名称、图标、可用性与原因以 `EngineDescriptor` 为准，不按引擎名写分支。
 - `useEngineAccounts(type, machine)`、`useEngineModels(type, machine, accountId)` 只加载已声明能力且选择有效的下一级；`useEngineSession(id, machine)` 取 `EngineSessionView`。`fresh` 只在用户点刷新时传。
-- 发送、排队、中断、答复仍走现有 WebSocket 消息；本组不重复定义这些接口。可选操作经 `engineApi.invoke(id, { cap, op, payload })`，入口先用 `canUse(view.capabilities, cap)` 判断，不自行写引擎例外。
+- 发送、排队、中断、答复仍走现有 WebSocket 消息；本组不重复定义这些接口。会话配置统一经 `PATCH /api/sessions/:id/config`。可选操作使用各自的宿主业务入口，先用 `canUse(view.capabilities, cap)` 判断；内部引擎能力调用不对网页开放。
 
 ### 2. 替换 `DraftEnginePicker` / `DraftSetupPicker`
 

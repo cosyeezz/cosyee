@@ -31,7 +31,7 @@ paths:
 ## 概要
 
 `SessionCoordinator.run` 分发 `compact`、`handoff`、`switch-account`、`configure`。`session/coordinator/configure.ts` 按会话串行提交改动项，按字段实际值和生效时机返回回执。冷会话只保存配置，不为设置启动引擎；活会话通过 `mainEngine.configureLive` 加入原命令队列。HTTP 换号仍先同步校验，同账号或明确等待时返回结果，其余返回 202；额度借号、切回和整理内部换号传入各自的执行上下文，同目标等待复用同一个 Promise。
-- `session/coordinator/drain.ts` 的 `occupants` 给状态和准入提供占用事实，`occupancy.ts` 按拒绝、并入、等待、允许取最严。换号由 `session/coordinator/switchAccount.ts` 从 validating 起暂扣发送，同目标共享一次结果，换号终态只发布一次。同账号成功只写绑定和配置，通知目录并解扣，不发换号事件。原生会话成功时有请求模型按请求应用，否则沿用换号前模型与用户新选强度；`notePicked` 只为失败回滚保留选择，原账号不支持时退回原值并提示。WS `config` 只在借号压缩和永久删除时拒绝，其余占用均立即写配置、下发当前进程，更换进程也不延期重放；回退、分支和恢复回退仍按独占规则准入。独占与更换进程复用信箱暂扣，永久删除拒绝受理。轮内原生压缩只有进度，不算宿主压缩流程；仍挡重复压缩、让交接等待，但换号照常等整轮排空。
+- `session/coordinator/drain.ts` 的 `occupants` 给状态和准入提供占用事实，`occupancy.ts` 按拒绝、并入、等待、允许取最严。换号由 `session/coordinator/switchAccount.ts` 从 validating 起暂扣发送，同目标共享一次结果，换号终态只发布一次。同账号成功只写绑定和配置，通知目录并解扣，不发换号事件。原生会话成功时有请求模型按请求应用，否则沿用换号前模型与用户新选强度；`notePicked` 只为失败回滚保留选择，原账号不支持时退回原值并提示。界面配置由 `PATCH /api/sessions/:id/config` 进入协调器，借号压缩和永久删除期间拒绝，存活会话等待引擎逐项确认；换号加载阶段保留用户选择，不等待临时句柄；回退、分支和恢复回退仍按独占规则准入。独占与更换进程复用信箱暂扣，永久删除拒绝受理。轮内原生压缩只有进度，不算宿主压缩流程；仍挡重复压缩、让交接等待，但换号照常等整轮排空。
 
 - `engine/host/claudeAccounts.ts` 提供 Claude 账号目录、隔离判断与 API 环境写入。主运行时使用账号服务合并后的配置，返回空时不回读文件。`engine/host/codexFamily.ts` 为 Agy 和 Codex 注入隔离判断与迁移根目录。
 
@@ -95,7 +95,7 @@ paths:
 - 信箱的立即发送在中断前、预留前都检查暂扣：会话级暂扣拦全部，条目级只看目标和前面的消息。后面的暂扣不能阻止前面的消息立即发送。环境只看实时就绪状态。
 
 - `assemble.ts` 的 `directory()` 按账号经 `registry.placement.resolve(ref).mode === 'vm'` 决定取 `'sandbox'` 还是 `'host'` 站点，CodeBuddy 也遵循此规则，不按沙箱服务是否存在推断位置。虚拟机站点提供 `isolatedRoot` 时先核验它属于该引擎的隔离目录，再返回该根；未提供时由 `site.home` 对应的挂载取宿主目录。对 Agy/Pi 误传 `'host'` 会让虚拟机账号直接报「只能在虚拟机里使用」，也会在未选网络时遮蔽「请先为账号选择网络」。
-- 模型别名和用户所选强度以带 revision 的配置事件为准，Claude 无序号的 `get_settings.applied` 只作展示。WS 配置在途时旧 PATCH 回执不能回写待发送配置；Manager 按会话创建时间区分重建后的序号，遗忘会话或清账号缓存时清除。
+- 模型别名和用户所选强度以带 revision 的配置事件为准，Claude 无序号的 `get_settings.applied` 只作展示。宿主配置推送与 PATCH 回执共用递增版本；网页忽略旧版本，在本窗口提交结束后才合并确认值，失败项按实际配置恢复。引擎内部的序号由 Manager 按会话创建时间区分，遗忘会话或清账号缓存时清除。
 
 - 七种引擎压缩后重建上下文时，按父会话号重读已送达未读的委派结果编号，保留运行中和恢复中清单；不重发通知、不注入正文，只有工具读到结尾才清除未读。Claude 压缩流程进行中或待注入时，`SessionStart(compact)` 不重复带回。
 - 主会话 evolve 监控只取 Read 数值范围、Bash 后台标志，失败只报类别；不得复用会采集输入字符串的旧摘要（840545f2）。
