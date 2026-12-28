@@ -1895,7 +1895,6 @@ export function MainApp() {
     const finish = () => setStartupDone(true);
     if (outerSession()) return finish();
     const openFirstPin = () => {
-      if (outerSession()) return finish();
       const first = readPins().find((p) => !p.hidden);
       if (!first) return finish();
       if (samePath(first.cwd, workspaceRef.current.current)) {
@@ -1966,7 +1965,7 @@ export function MainApp() {
   const returnedDrafts = useRef(new Map<string, { engine: EngineId; account?: string }>());
   /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
   const dispatchSend = useCallback((
-    target: { id: string; cwd: string; isNew: boolean; config?: SessionConfig; hidden?: boolean; account?: string },
+    target: { id: string; cwd: string; isNew: boolean; config: SessionConfig; hidden?: boolean; account?: string },
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
@@ -1974,8 +1973,7 @@ export function MainApp() {
     original?: string,
   ): string | undefined => {
     if (authLostRef.current) return undefined;
-    // 阶段隐藏会话：沿用点开时主界面用的配置（与服务端新建时用的默认一致）；调用方没给就按它的会话配置兜底
-    const cfg: SessionConfig = target.config ?? (stageViewRef.current?.sessionId === target.id ? configRef.current : undefined) ?? configs.current.get(target.id) ?? (boot?.defaults ?? FALLBACK_CONFIG);
+    const cfg = target.config;
     // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
     const pick = draftAcctRef.current;
     const picked = target.isNew && pick?.id === target.id ? pick.account : undefined;
@@ -2013,7 +2011,7 @@ export function MainApp() {
       });
     }
     return msgId;
-  }, [patch, boot]);
+  }, [patch]);
 
   // 回调属于渲染它的输入框。选择已切走时只能读该会话的记录，不能借用新页面的配置。
   const ownerConfig = useCallback(() => selRef.current?.id === sel?.id ? configRef.current
