@@ -622,6 +622,32 @@ describe('交接安全点与委派等待', () => {
     } finally { db.exec('DROP TRIGGER refuse'); }
   });
 
+  it('整理双写失败后立即重试接管残留记录，进行中再发起不抢占', async () => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    const store = h.host.dual.local.handoffs;
+    const db = store['db'];
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const old = store.unfinished()[0]!;
+    db.exec("CREATE TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
+    try {
+      finishNote(h);
+      expect(store.unfinished()).toEqual([old]);
+      expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: false, error: expect.stringContaining('交接') });
+      expect(h.states().at(-1)?.error).not.toMatch(/disk|UNIQUE|handoffs/);
+    } finally { db.exec('DROP TRIGGER refuse'); }
+    expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: true });
+    const current = store.unfinished()[0]!;
+    expect(current.id).not.toBe(old.id);
+    expect(current.state).toBe('writing');
+    expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: true });
+    expect(store.unfinished()).toEqual([current]);
+    expect(h.started).toHaveLength(2);
+    finishNote(h);
+    await vi.waitFor(() => expect(h.states().at(-1)?.state).toBe('done'));
+  });
+
   it.each(['重试', '重启'])('目标已受理后抛错，%s只补确认并释放来源', async mode => {
     const h = wrapHarness();
     h.startSession(SID).finish();

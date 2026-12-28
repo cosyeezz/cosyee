@@ -481,10 +481,14 @@ export class Handoff {
 
     const run = async (): Promise<SwitchAccountResult> => {
       try {
-        this.clearLostHandoff(id);
         const store = this.p.dual.local.handoffs;
-        const saved = store.reusable(id, store.lastTurn(id) ?? '');
-        active.record = saved ?? store.begin(id, randomUUID());
+        let saved: HandoffRecord | null;
+        try {
+          this.clearLostHandoff(id);
+          // 此请求已独占 active，重复发起只会并入，残留 writing 没有在跑的整理轮。
+          saved = store.reusable(id, store.lastTurn(id) ?? '', true);
+          active.record = saved ?? store.begin(id, randomUUID());
+        } catch { throw new Error('交接记录未能保存，请重新发起交接。'); }
         this.holdHandoffQueue(id, active);
         const current = this.p.runners.get(id);
         if (current && this.p.compactFlows.has(id)) await current.holdForHandoff(); // 压完不放行排队的消息
