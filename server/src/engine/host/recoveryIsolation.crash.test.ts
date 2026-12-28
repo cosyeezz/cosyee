@@ -1,0 +1,90 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
+
+let f: ReturnType<typeof crashFixture>;
+beforeEach(() => { f = crashFixture(); });
+afterEach(async () => { await f.dispose(); });
+const source = '33333333-3333-4333-8333-333333333333';
+const note = '交接说明原文';
+const boot = (copy?: string) => f.boot(copy, { manualMailbox: true });
+async function normal(h: Host) {
+  h.send('等待接管', undefined, true);
+  await until(() => h.store.pending(SID).length === 1);
+}
+async function chat(h: Host) {
+  await until(() => f.received().includes('等待接管'));
+  h.send('恢复后继续');
+  await until(() => f.received().includes('恢复后继续') && h.manager['runners'].get(SID)?.status === 'idle');
+  expect(f.received().filter(t => t !== note)).toEqual(['等待接管', '恢复后继续']);
+}
+
+it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', '记录'])('%s 损坏不阻塞其他会话，重试及三次重启不重投', async point => {
+  let h = boot();
+  await normal(h);
+  const { handoffs, mailbox } = h.dual.local;
+  const target = { ...CONFIG, engine: 'claude', account: 'a' } as const;
+  const saved = handoffs.prepare(handoffs.begin(source, 'r'), note, target, 'turn')!;
+  const child = saved.targetS!;
+  const db = handoffs['db'];
+  const broken = ['prepared', 'delivering', 'delivered'].includes(point);
+  if (point !== '记录') {
+    await mailbox.accept({ sessionId: child, messageId: saved.messageId!, text: note, mode: 'next', config: CONFIG,
+      opening: { cwd: h.cwd, machine: 'local', engine: 'claude', accountId: 'a', isNew: true } });
+    if (broken) db.prepare("UPDATE inputs SET item='{' WHERE s=?").run(child);
+    if (point !== 'prepared') handoffs.advance(saved, point === 'delivering' ? 'delivering' : 'delivered');
+    if (point === '来源队列') db.prepare("INSERT INTO inputs VALUES(?, 'bad','{')").run(source);
+  } else db.exec("UPDATE handoffs SET data='{'");
+  for (let i = 0; i < 4; i++) {
+    if (point !== '来源目录') h.manager['cwdOf'].set(source, h.cwd);
+    const { mailbox, handoffs } = h.dual.local;
+    const unread = vi.spyOn(h.dots, 'markUnread');
+    const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+    await h.mainMailbox.start();
+    await h.mainMailbox.start();
+    h.manager.handoffs.recoverSaved();
+    if (!i) await chat(h);
+    if (broken) {
+      expect(mailbox.sessionError(child)).toContain('会话数据损坏');
+      expect(h.sessionStore.configOf(child)).toMatchObject(CONFIG);
+      expect(h.sessionStore.originOf(child)).toEqual({ kind: 'handoff', sessionId: source });
+      expect(handoffs['db'].prepare("SELECT state,json_extract(data,'$.description') AS text FROM handoffs").get()).toEqual({ state: 'done', text: note });
+      expect(handoffs['db'].prepare('SELECT item FROM inputs WHERE s=?').get(child)?.item).toBe('{');
+    } else if (point === '来源队列') expect(mailbox.sessionError(source)).toContain('会话数据损坏');
+    else expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
+    if (point !== '来源队列') expect(mailbox.holdReasons(source)).not.toContain('handoff');
+    const id = broken ? child : source;
+    if (!i) expect(unread.mock.calls.filter(([s]) => s === id)).toHaveLength(1);
+    expect(send).not.toHaveBeenCalled();
+    if (point === '来源目录' || point === '来源队列') await until(() => f.received().includes(note));
+    expect(f.received().filter(t => t === note)).toHaveLength(point === '来源目录' || point === '来源队列' ? 1 : 0);
+    if (i === 3) break;
+    const copy = f.crash();
+    await h.close();
+    h = boot(copy);
+  }
+});
+
+it.each(['switch', 'fork', 'rewind', 'handoff'])('%s 意图损坏只隔离本会话', async kind => {
+  const h = boot();
+  await normal(h);
+  h.store.intent(source, kind, 'pending', {});
+  h.dual.local.handoffs['db'].exec("UPDATE operations SET data='{' WHERE kind!='send'");
+  const unread = vi.spyOn(h.dots, 'markUnread');
+  await h.mainMailbox.start();
+  await chat(h);
+  expect(h.dual.local.mailbox.sessionError(source)).toContain('会话数据损坏');
+  expect(unread.mock.calls.filter(([id]) => id === source)).toHaveLength(1);
+});
+
+it('开闸后交接更新失败仍抛出，同宿主重试放行', async () => {
+  const h = boot();
+  await normal(h);
+  const { handoffs } = h.dual.local;
+  handoffs.begin(source, 'r');
+  handoffs['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
+  await expect(h.mainMailbox.start()).rejects.toThrow('disk');
+  handoffs['db'].exec('DROP TRIGGER refuse');
+  await h.mainMailbox.start();
+  await chat(h);
+  expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
+});
