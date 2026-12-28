@@ -2223,11 +2223,11 @@ async function assembleServer(
       for (const cb of claudeListeners) cb();
     },
     kiroRuntime: (id, generation) => {
-      const row = accountDb.get({ family: 'claude', id });
-      const vm = isIsolatedDir(row?.dir, 'kirocli');
+      const row = accountDb.readable({ family: 'claude', id });
+      const vm = row?.place === 'vm' && isIsolatedDir(row.dir, 'kirocli');
       return { ...kiro!.peekAccountState(id, generation), kirocliInstalled: environment.kirocli.installed,
         // 登录流程核实后才写登录状态，这里不再读文件
-        ...(vm && { vm: { loggedIn: row?.observation?.login.status === 'loggedIn' } }) };
+        ...(vm && { vm: { loggedIn: row.observation?.login.status === 'loggedIn' } }) };
     },
     onGenerationChange: (key, identityChanged, kiro) => {
       if (kiro) kiroTokens.forget(key.id);

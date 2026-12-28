@@ -34,6 +34,16 @@ function event(s: AccountSnapshot, patch: Partial<AccountCommit> = {}): AccountC
   };
 }
 
+it.each(['pending', 'invalid', 'vm', 'host'] as const)('目录受阻 %s 时不调用 Kiro 运行态探测', directoryPlace => {
+  const row = account('claude', 'blocked', 1, { api: { kind: 'kiro' }, directoryPlace,
+    place: directoryPlace === 'host' ? 'vm' : 'host' });
+  const kiroRuntime = vi.fn((): subagents.KiroRuntime => ({ proxy: 'ready', credential: 'unknown', kirocliInstalled: true }));
+  const index = new AccountSnapshotIndex(state([row]), { kiroRuntime });
+  index.projectionChanges([], 'all');
+  expect(kiroRuntime).not.toHaveBeenCalled();
+  expect(index.snapshot().rows.some(a => a.id === row.id)).toBe(true);
+});
+
 describe('账号来源合同', () => {
   // 引擎、存储族、隐式目录、展示本机默认、额度、积分、探测、未知登录委派、本机未知自动选中、虚拟机未知自动选中。
   const matrix = [
@@ -567,7 +577,7 @@ describe('AccountSnapshotIndex', () => {
     try {
       db.write([{ op: 'add', family: key.family, account: {
         id: key.id, dir: path.join(os.tmpdir(), 'fake-kiro'), label: '', createdAt: 1,
-      }, api: { kind: 'kiro', models: { fallback: 'fixed' } } },
+      }, place: 'host', directoryPlace: 'host', api: { kind: 'kiro', models: { fallback: 'fixed' } } },
       { op: 'observe', key, generation: 1, value: { at: 10, login: { status: 'loggedIn' } } }]);
       const before = db.snapshot();
       const runtime: subagents.KiroRuntime = { proxy: 'ready', credential: 'ok', legacy: false, kirocliInstalled: true };

@@ -10,5 +10,5 @@
 - API → api-accounts.md
 - 积分、用量账本切换 → ledger.md
 - 重置/测试后补采/共享采集器 → agy-reset-probe.md
-- SQLite/Kiro 重登原子换代/快照/perPlace 按位置去重与默认选择/运行位置/AccountRow.place/登记和升级补验、发送与委派门禁、中断恢复与定时任务等待核验、隔离目录归属与真实路径别名、位置冲突拒绝路由、可读目录与登记类型、迟到结果、写锁退避与手动补验/位置回填/拓扑账号投影 → account-snapshot.md
+- SQLite/Kiro 重登原子换代/快照目录门禁/perPlace 按位置去重与默认选择/运行位置/AccountRow.place/登记和升级补验、发送与委派门禁、中断恢复与定时任务等待核验、隔离目录归属与真实路径别名、位置冲突拒绝路由、可读目录与登记类型、迟到结果、写锁退避与手动补验/位置回填/拓扑账号投影 → account-snapshot.md
 - 账号门面/重登等待原目录核验/resolveSupportedPlaces/旧 HTTP 入口移除/生产装配/无拓扑本机管理/占用校验/登录列表与推送/提示撤下/manage 路由/展示组与并发校验/本机导入状态/登录发起者/管理器装配/登录临时身份与沙箱 fetch/七类 vmLogin 执行声明与登录页位置/Codex 双位置登录与隔离重登 stageRelogin/Pi 双位置登录、客体登录助手与虚拟机登录页/DeepSeek 双位置登录与客体 PKCE 与密钥验证/CodeBuddy 虚拟机网页登录、侧边栏与导入限制/出口核验与绑定回滚/暂存目录核验期间取消与重查/登录流程与停止标记/七类账号登录句柄/重登换入与回滚/七类重登身份与当前凭据查重/确认替换复核/Kiro 导入状态与服务资源回收/Kiro 换位置登录参数/API 延迟提交/授权码/暂存清理与外部占用保护/换位置/moved_to → facade-login.md

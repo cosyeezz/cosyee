@@ -428,7 +428,7 @@ export class AccountSnapshotIndex {
 
   private kiroState(a: AccountRecord, now: number) {
     // 仅消费本代原址、同一代理周期的内存观察；绝不从上一行或登录、余额推导历史。
-    const runtime = a.generation > 0 ? this.options.kiroRuntime?.(a.id, a.generation) : undefined;
+    const runtime = a.generation > 0 && !a.directoryPlace ? this.options.kiroRuntime?.(a.id, a.generation) : undefined;
     const loggedIn = this.loggedIn(a);
     const projected = kiroProjection(runtime, !a.disabled && loggedIn, now);
     if (!loggedIn) delete projected.fields.lastCredential;
