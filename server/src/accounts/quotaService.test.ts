@@ -167,7 +167,12 @@ it.each(['{}', '{'])('公开身份缺失或损坏时停荐：%s', async data => 
 it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败', '采集中换', '投影中换', '续期'])('真实订阅原址%s：历史可见，两端停荐直到完整重采', async mode => {
   const { db, accounts, quota, collect, web, replace, start, changed, pushed } = await subscription(mode);
   start();
-  if (mode === '采集中换') { await new Promise(r => setTimeout(r, 5)); await collect(); }
+  if (mode === '采集中换') {
+    const previous = db.get(key)!.observation!.quota.fullAt;
+    await new Promise(r => setTimeout(r, 5));
+    await collect();
+    expect(db.get(key)!.observation!.quota.fullAt).toBe(previous);
+  }
   else if (mode === '投影中换') db.write([{ op: 'patch', key, patch: { label: 'changed' } }]);
   else replace();
   expect(changed()).toBe(true);
@@ -388,7 +393,8 @@ it('隔离目录核验不探文件，旧本机绑定只展示历史', () => {
 });
 
 it('隔离账号已登记身份但完整采集无法绑定：保留历史、停荐，不连续补采', async () => {
-  const { db, service, usage } = fixture(true);
+  const { db, service, usage, accounts } = fixture(true);
+  const collect = vi.spyOn(accounts, 'collectQuota');
   db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
   const at = Date.now() - 1000;
   db.write([{ op: 'observe', key, generation: 2, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
@@ -397,6 +403,7 @@ it('隔离账号已登记身份但完整采集无法绑定：保留历史、停�
     expect(result.querySucceeded).toBe(false);
     expect(result.windows.length).toBeGreaterThan(0);
   }
+  expect(collect).not.toHaveBeenCalled();
   expect(usage).not.toHaveBeenCalled();
 });
 
