@@ -14,11 +14,12 @@ export interface ConfigPorts {
 }
 
 const bad = (message: string) => ({ ok: false, effective: 'next-start', error: { code: 'INVALID_ARGUMENT', message, retryable: false } } as const);
+const unsupportedPrompt = '会话运行中不支持修改系统提示词';
 const unsupportedResources = '请通过应用修改技能或 MCP 配置';
 const keys = ['model', 'effort', 'permissionMode', 'ultracode', 'tools'];
 export function patchError(value: unknown): string | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return '配置不合法';
-  if ('systemPrompt' in value) return '会话运行中不支持修改系统提示词';
+  if ('systemPrompt' in value) return unsupportedPrompt;
   if ('resources' in value && value.resources && typeof value.resources === 'object' && ('skills' in value.resources || 'mcp' in value.resources)) return unsupportedResources;
   if (!Object.keys(value).length || Object.keys(value).some(k => !keys.includes(k))) return '配置不合法';
   if ('tools' in value && (!value.tools || typeof value.tools !== 'object' || Array.isArray(value.tools) ||
@@ -41,7 +42,7 @@ export class Configuration {
 
   private async apply(id: string, patch: SessionPatch): Promise<CommandResult> {
     const invalid = patchError(patch);
-    if (invalid) return { status: 'failed', code: invalid === unsupportedResources ? 422 : 400, error: invalid };
+    if (invalid) return { status: 'failed', code: invalid === unsupportedResources || invalid === unsupportedPrompt ? 422 : 400, error: invalid };
     const error = this.blocked(id);
     if (error) return { status: 'failed', code: 409, error };
     const base = this.p.read(id);

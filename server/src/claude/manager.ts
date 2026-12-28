@@ -1048,7 +1048,9 @@ export class Manager {
             this.runners.get(id) === owner && !owner?.exited && this.activeAccountSwitches.get(id) === switching &&
             this.knownBinding(id)?.accountId === account;
         },
-        live: (id, patch, current) => this.runners.get(id)?.configureLive(patch, current),
+        // 换号中的临时句柄不接收用户配置；由换号流程在成功或退回时核对本次选择。
+        live: (id, patch, current) => this.activeAccountSwitches.get(id)?.stage === 'switching'
+          ? undefined : this.runners.get(id)?.configureLive(patch, current),
         save: (id, config) => {
           this.switches.notePicked(id, config);
           this.sessionStore.setConfig(id, config);

@@ -36,7 +36,7 @@ it.each<Held>(['quota-compact', 'purge'])('多项占用取严：%s', async held 
 
 it.each(['readOnly', 'account', 'title', 'engine', 'systemPrompt', 'resources', 'skills', 'mcp'])('不接收外部字段 %s', async key => {
   const { p, config } = fixture();
-  expect(await config.run('s', { model: 'opus', [key]: true })).toMatchObject({ status: 'failed', code: 400 });
+  expect(await config.run('s', { model: 'opus', [key]: true })).toMatchObject({ status: 'failed', code: key === 'systemPrompt' ? 422 : 400 });
   expect(p.save).not.toHaveBeenCalled();
 });
 

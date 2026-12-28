@@ -38,6 +38,18 @@ afterEach(() => {
 });
 
 describe('Composer 发送模式', () => {
+  it.each([true, false])('等待配置提交，成功才取走输入：%s', async ok => {
+    let finish!: (value: boolean) => void;
+    const ready = new Promise<boolean>(resolve => { finish = resolve; });
+    const m = mount({ beforeSend: vi.fn((): boolean | Promise<boolean> => true).mockReturnValueOnce(ready) });
+    act(() => m.ref.current!.appendText('保留这句话'));
+    m.key('Enter');
+    expect(m.onSend).not.toHaveBeenCalled();
+    expect(m.ed().textContent).toContain('保留这句话');
+    await act(async () => { finish(ok); await ready; });
+    expect(m.onSend).toHaveBeenCalledTimes(ok ? 1 : 0);
+    expect(m.ed().textContent).toBe(ok ? '' : '保留这句话');
+  });
   it('执行中：Enter = 插话（next），Ctrl+Enter = 排队（later）', () => {
     const m = mount({ running: true });
     act(() => m.ref.current!.appendText('甲'));

@@ -1282,8 +1282,9 @@ describe('换号加载 - 公共场景', () => {
     await until(() => h.readTrace().some(t => t.event === 'load' && t.account === 'b'));
     await new Promise(r => setTimeout(r, 150));
     const at = h.shownConfigs.length;
-    const picked = { ...h.configs.get(SID)!, ...PICKED[h.engine] };
-    h.manager.handle([...h.manager['clients']][0] as never, { t: 'config', sessionId: SID, config: picked } as never);
+    const { model, effort } = PICKED[h.engine];
+    const picked = await h.manager.coordinator.run({ type: 'configure', sessionId: SID, config: { model, effort } }, { by: 'user' });
+    expect(picked.status).toBe('done');
     expect(h.errors).toEqual([]);
     expect(h.configs.get(SID)).toMatchObject(PICKED[h.engine]);
     await new Promise(r => setTimeout(r, 150));

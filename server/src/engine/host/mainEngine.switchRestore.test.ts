@@ -63,12 +63,15 @@ it.each(['等待排空', '续跑前'] as const)('S22: Claude 换号中（%s）�
   await chat('你好', true);
   const picked = { ...h.sessionStore.configOf(SID)!, model: 'opus', effort: 'medium' as const };
   // 用户改完后界面就显示所选值，只看之后推送的配置
-  const pick = () => { shown.length = 0; m.handle(client, { t: 'config', sessionId: SID, config: picked } as never); };
+  const pick = async () => {
+    shown.length = 0;
+    await m.coordinator.run({ type: 'configure', sessionId: SID, config: { model: picked.model, effort: picked.effort } }, { by: 'user' });
+  };
   if (at === '等待排空') {
     const drain = m.coordinator.drainSession.bind(m.coordinator);
-    vi.spyOn(m.coordinator, 'drainSession').mockImplementationOnce(async (...args) => { pick(); return drain(...args); });
+    vi.spyOn(m.coordinator, 'drainSession').mockImplementationOnce(async (...args) => { await pick(); return drain(...args); });
     vi.spyOn(m.coordinator.recovery, 'resumeSession').mockRejectedValueOnce(Error('目标账号已停用'));
-  } else vi.spyOn(m.coordinator.recovery, 'resumeSession').mockImplementationOnce(async () => { pick(); throw Error('目标账号已停用'); });
+  } else vi.spyOn(m.coordinator.recovery, 'resumeSession').mockImplementationOnce(async () => { await pick(); throw Error('目标账号已停用'); });
   const res = await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' });
   await new Promise(r => setTimeout(r, 500));
   const row = h.store.get(SID)!;
@@ -104,7 +107,7 @@ it('S23: Claude 换号中用户选了原账号不支持的模型，退回后保�
   const available = m.modelAvailableOnAccount.bind(m);
   vi.spyOn(m, 'modelAvailableOnAccount').mockImplementation((id, account, model) => !(account === 'a' && model === 'opus') && available(id, account, model));
   vi.spyOn(m.coordinator.recovery, 'resumeSession').mockImplementationOnce(async () => {
-    m.handle(client, { t: 'config', sessionId: SID, config: { ...h.sessionStore.configOf(SID)!, model: 'opus', effort: 'medium' } } as never);
+    await m.coordinator.run({ type: 'configure', sessionId: SID, config: { model: 'opus', effort: 'medium' } }, { by: 'user' });
     throw Error('目标账号已停用');
   });
   expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false, code: 409 });
@@ -126,7 +129,7 @@ it('Claude 换号写入目标模型后用户只切换计划模式，退回后恢
   vi.spyOn(m.coordinator.recovery, 'resumeSession').mockImplementationOnce(async () => {
     const shown = h.sessionStore.configOf(SID)!;
     expect(shown).toMatchObject({ model: 'haiku', effort: 'high' });
-    m.handle({ send() {} } as never, { t: 'config', sessionId: SID, config: { ...shown, permissionMode: 'plan' } } as never);
+    await m.coordinator.run({ type: 'configure', sessionId: SID, config: { permissionMode: 'plan' } }, { by: 'user' });
     throw Error('目标账号已停用');
   });
   expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false });
