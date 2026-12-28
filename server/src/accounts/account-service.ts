@@ -322,10 +322,16 @@ export class AccountService implements AccountSnapshots {
 
   previousUsage(key: AccountKey) { return this.ready().previousUsage(key); }
 
-  quotaSource(key: AccountKey) {
+  quotaSource(key: AccountKey, forAdvice = false) {
     if (!this.available()) return;
     const target = this.targets.get(token(key));
     const row = this.ready().view(key);
+    // 外部换号可能早于数据库换代。只在推荐时查原址，未登记身份的旧账号仍可读。
+    if (forAdvice && target?.identityHash && row?.family === 'claude' && !row.api && !row.kiro && !row.codebuddy) {
+      try {
+        if (this.deps.sources.claude.currentUsageGeneration?.(key.id) !== target.generation) return;
+      } catch { return; }
+    }
     if (target && row) return { row, generation: target.generation, epoch: target as object,
       fullFailureAt: this.ready().fullFailureAt(key) };
   }

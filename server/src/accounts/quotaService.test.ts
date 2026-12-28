@@ -77,6 +77,21 @@ it('Kiro 主会话与委派轮末共用 Claude 账号键，十次通知只查询
   expect(balance).toHaveBeenCalledTimes(2);
 });
 
+it('peek 仅对已登记订阅复核代次，原址换号或失证隐藏旧额度，恢复后可读', () => {
+  const { db, service, accounts, claude, at } = fixture();
+  const current = vi.fn<() => number | undefined>(() => undefined);
+  Object.assign(claude, { currentUsageGeneration: current });
+  expect(service.peek(key).sampledAt).toBe(at);
+  db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
+  db.write([{ op: 'observe', key, generation: 2, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
+  accounts.snapshot();
+  expect(current).not.toHaveBeenCalled();
+  current.mockReturnValueOnce(2).mockReturnValueOnce(3).mockReturnValueOnce(undefined).mockReturnValueOnce(2);
+  expect(service.peek(key).sampledAt).toBe(at);
+  for (let i = 0; i < 2; i++) expect.soft(service.peek(key)).toMatchObject({ windows: [], sampledAt: null, querySucceeded: false });
+  expect(service.peek(key).sampledAt).toBe(at);
+});
+
 it('完整成功超时仍可推荐，完整失败后收到局部事件仍不可推荐', () => {
   const { db, service, at } = fixture();
   expect(service.peek(key)).toMatchObject({ stale: true, querySucceeded: true });

@@ -39,7 +39,7 @@ export class QuotaService {
 
   constructor(private readonly accounts: AccountService, private readonly now = Date.now) {}
 
-  private read(key: AccountKey, source = this.accounts.quotaSource(key)): Result {
+  private read(key: AccountKey, source: ReturnType<AccountService['quotaSource']>): Result {
     if (!source) return { family: key.family, windows: [], sampledAt: null, unavailableReason: 'no_data', stale: true, querySucceeded: false };
     const { row, epoch } = source;
     const now = this.now();
@@ -51,7 +51,7 @@ export class QuotaService {
     return { ...snapshot, stale, querySucceeded };
   }
 
-  peek(key: AccountKey): Result { return this.read(key); }
+  peek(key: AccountKey): Result { return this.read(key, this.accounts.quotaSource(key, true)); }
 
   async get(key: AccountKey, { refresh = false, turn = false, signal }: Options = {}): Promise<Result> {
     const source = this.accounts.quotaSource(key);
