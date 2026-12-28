@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { readSegments } from './editorDom';
 import { serialize } from '../../core/composer';
 import { createChipElement } from './chipElement';
-import { applyTextEdit, getSelectionOffsets, highlightEditor, scanDictation, scanEditor, setSelectionOffsets } from './mdEditorDom';
+import { applyTextEdit, getSelectionOffsets, highlightEditor, scanDictation, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
 
 import { createSessionChip } from './sessionChip';
 import { DraftWrites, textToNodes } from './draftWrites';
@@ -152,6 +152,19 @@ it('来源模型：57123，保留非歧义输入、完整识别和占位', () =>
   }
   expect(losses).toEqual([]);
 }, 30000);
+
+it('字面对象符与真实芯片互换时只重建位置变化的行', () => {
+  const a = chip('/a'), b = chip('/b');
+  const ed = editor(a, '甲\n', b, '\ufffc尾');
+  highlightEditor(ed);
+  const first = ed.firstChild;
+  const { text, positions } = scanEditor(ed);
+  expect(positions).toEqual([0, 3]);
+  setEditorContent(ed, text, [a, b], [0, 4]);
+  expect(ed.firstChild).toBe(first);
+  expect(scanEditor(ed).positions).toEqual([0, 4]);
+  expect(ser(ed)).toBe('@"/a" 甲\n\ufffc @"/b" 尾');
+});
 
 it.each([0, 61000])('字面对象符与芯片混排写回：%i', size => {
   const prefix = '文'.repeat(size) + '**甲\ufffc乙**';
