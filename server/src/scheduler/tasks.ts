@@ -361,7 +361,7 @@ export class ScheduleService {
         const agentRun: AgentRun = {
           id: run.id, taskName, number, backendAccount, signal, machine: run.remotePeer,
           onSession: (sessionId, accountId) => {
-            if (this.closed || signal.aborted || !this.db.run(run.id)) return;
+            if (this.closed || signal.aborted || this.db.run(run.id)?.status !== 'running') return;
             run.sessionId = sessionId;
             run.backendAccount = accountId;
             this.db.saveRun(run);
@@ -387,6 +387,9 @@ export class ScheduleService {
   }
 
   private finish(run: StoredRun, result: ExecutionResult, startedTask?: StoredTask, ctx?: JobCtx): void {
+    // 重启恢复可能已经结算；迟到结果不能覆盖终态、重复计数或通知。
+    const current = this.db.run(run.id);
+    if (!current || !activeStatus(current)) return;
     const task = this.db.task(run.taskId);
     if (!task) return;
     const now = ctx?.now() ?? Date.now();
@@ -489,6 +492,7 @@ export class ScheduleService {
   }
 
   private completeIncoming(run: StoredRun, result: ExecutionResult): void {
+    if (this.db.run(run.id)?.status !== 'running') return;
     const { accountId, ...fields } = result;
     const done: StoredRun = { ...run, ...fields, sessionId: fields.sessionId ?? run.sessionId,
       backendAccount: accountId ?? run.backendAccount, endedAt: Date.now() };

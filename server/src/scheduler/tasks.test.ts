@@ -529,12 +529,15 @@ describe('智能体任务：宿主执行器', () => {
     let release!: () => void;
     first.outcome.wait = new Promise((resolve) => { release = resolve; });
     const { id } = first.service.create(spec());
-    void fire(first.h, id).catch(() => {});
+    const late = fire(first.h, id);
     await vi.waitFor(() => expect(first.calls).toHaveLength(1));
     const second = open({ db });
     expect(second.service.runs(id, 10)[0]).toMatchObject({ status: 'cancelled', summary: '服务重启，执行中断' });
     expect(second.calls).toEqual([]);
+    const settled = second.service.runs(id, 10);
     release();
+    await late;
+    expect(second.service.runs(id, 10)).toEqual(settled);
   });
 
   it('汇报只合并一次：状态和摘要以汇报为准，会话编号保留', async () => {
@@ -551,7 +554,10 @@ describe('智能体任务：宿主执行器', () => {
   });
 
   it('接收端执行跨机任务并回传，重复请求不重跑', async () => {
-    const { h, calls } = open({ mailbox: true });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-run-id-'));
+    dirs.push(dir);
+    const file = path.join(dir, 'scheduler.sqlite');
+    const { h, calls } = open({ mailbox: true, db: new SqliteSchedulerPersist(file) });
     const request = {
       runId: 'remote-2', taskName: '远端巡检', payload: agentPayload, timeoutMs: 5000, judge: { type: 'exit' },
       number: 1, deadline: Date.now() + 60_000,
@@ -565,6 +571,13 @@ describe('智能体任务：宿主执行器', () => {
     const results = h.enqueued.filter((m) => m.type === 'schedule.result');
     expect(results).toHaveLength(2);
     expect(results[0]).toMatchObject({ peer: 'boss', payload: { runId: 'remote-2', status: 'ok', summary: '好的' } });
+    const settled = h.db.run(request.runId);
+    h.service.close();
+    const restarted = open({ mailbox: true, db: new SqliteSchedulerPersist(file) });
+    restarted.handlers.get('schedule.exec')!({ peer: 'boss', task_id: request.runId } as never, request);
+    expect(restarted.calls).toEqual([]);
+    expect(restarted.enqueued).toEqual([results[0]]);
+    expect(restarted.db.run(request.runId)).toEqual(settled);
   });
 });
 
