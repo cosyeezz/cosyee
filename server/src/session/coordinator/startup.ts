@@ -104,7 +104,7 @@ export class Startup extends Recovery {
       routes.clear();
       permits.clear();
       this.drains.pendingFlows.clear();
-      for (const id of savedHandoffs) this.drains.pendingFlows.set(id, new Set(['handoff']));
+      for (const id of savedHandoffs) if (!mailbox.isIsolated(id)) this.drains.pendingFlows.set(id, new Set(['handoff']));
       const planSession = (id: string) => {
         const row = store.get(id);
         const head = store.pending(id, true, 1)[0];
@@ -161,8 +161,8 @@ export class Startup extends Recovery {
         this.guarded(id, () => planSession(id));
       }
       return routes;
-    }) : undefined;
-    if (report && (report.files.failedFiles.length || report.files.corruptFiles.length || report.sends.failed)) {
+    }, (id, error) => this.isolate(id, error)) : undefined;
+    if (report && (report.files.failedFiles.length || report.files.corruptFiles.length)) {
       console.warn('[manager] 部分旧消息未能迁移，保留原记录', report);
     }
   }

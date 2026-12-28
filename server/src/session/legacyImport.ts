@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isMainEngineId, type EngineQueueItem } from '@cosyee/shared';
 import type { Store } from '../engine/runtime/store.js';
+import { DamagedRecord } from '../engine/shared/persisted.js';
 import { isSafeId } from '../engine/shared/pathIds.js';
 import type { HoldReason, IncomingMessage } from './types.js';
 
@@ -22,7 +23,7 @@ const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v ===
 
 // 旧发送意图存的是本机普通发送的实参，数组里的 undefined 经 JSON 变成 null。
 function parseSend(sessionId: string, messageId: string, data: unknown): IncomingMessage {
-  const invalid = new Error('旧发送意图数据不完整');
+  const invalid = new DamagedRecord('旧发送意图数据不完整');
   if (!object(data) || !Array.isArray(data.args) || !nonempty(sessionId) || !nonempty(messageId)
       || !nonempty(data.cwd) || !isMainEngineId(data.engine) || !nonempty(data.accountId)
       || typeof data.isNew !== 'boolean') throw invalid;
@@ -36,7 +37,7 @@ function parseSend(sessionId: string, messageId: string, data: unknown): Incomin
     opening: { cwd: data.cwd, engine: data.engine, accountId: data.accountId, machine: 'local', isNew: data.isNew } };
 }
 
-export function migrateSends(store: Store, logger: Logger, insert: (m: IncomingMessage) => void) {
+export function migrateSends(store: Store, isolate: (id: string, error: unknown) => void, insert: (m: IncomingMessage) => void) {
   const report = { migrated: 0, duplicates: 0, failed: 0 };
   for (const { session, id, raw } of store.rawSendIntents()) {
     try {
@@ -49,8 +50,8 @@ export function migrateSends(store: Store, logger: Logger, insert: (m: IncomingM
       });
       if (key) report[key]++;
     } catch (error) {
+      isolate(session, error);
       report.failed++;
-      logger.warn(`[mailbox] 旧发送意图迁移失败，保留原记录 (${session}/${id})`, error);
     }
   }
   return report;

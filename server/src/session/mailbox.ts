@@ -387,12 +387,13 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.logger.warn(`[mailbox] ${this.sessionError(id)} (${id})`);
   }
 
-  async startup(queuesDir: string, plan: () => ReadonlyMap<string, StartupRoute> | Promise<ReadonlyMap<string, StartupRoute>>) {
+  async startup(queuesDir: string, plan: () => ReadonlyMap<string, StartupRoute> | Promise<ReadonlyMap<string, StartupRoute>>,
+    isolate?: (id: string, error: unknown) => void) {
     if (!this.closed || this.starting || this.disposed) throw new Error('信箱已启动、正在启动或已关闭');
     this.starting = true;
     try {
       const files = this.importLegacyQueues(queuesDir);
-      const sends = this.migrateLegacySends();
+      const sends = this.migrateLegacySends(isolate);
       const routes = new Map(await plan());
       await this.syncEnv();
       if (this.disposed) throw new Error('信箱已关闭');
@@ -1367,8 +1368,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return importQueues(queuesDir, options, this.store, this.logger, this.now, withHoldReasons);
   }
 
-  migrateLegacySends() {
-    return migrateSends(this.store, this.logger, m => {
+  migrateLegacySends(isolate: (id: string, error: unknown) => void = (_, error) => { throw error; }) {
+    return migrateSends(this.store, isolate, m => {
       const id = m.sessionId;
       const original = m.opening!;
       const record = this.store.get(id);
