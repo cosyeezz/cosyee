@@ -20,6 +20,7 @@ import { type Json, LineSplitter } from '../engine/shared/jsonLines.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import type { AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
+import { stableIdentityFile } from '../account.js';
 import { quotaBinding } from './quota-binding.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './agy-env.js';
@@ -300,8 +301,7 @@ function listToken(dir: string) {
       return;
     }
     // 文件系统时间粒度可能掩盖等长改写。读取前已稳定两秒才允许命中或填充缓存。
-    const cutoff = BigInt(Date.now() - 2000) * 1_000_000n;
-    const stable = st.ino && st.ctimeNs && st.mtimeNs <= cutoff && st.ctimeNs <= cutoff;
+    const stable = stableIdentityFile(st);
     const stamp = stable ? tokenStamp(st) : undefined;
     const hit = emailCache.get(key);
     if (stamp && hit?.stamp === stamp) return hit;

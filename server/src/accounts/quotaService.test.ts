@@ -89,6 +89,8 @@ async function subscription(mode: string) {
 
 it.each([false, true])('连续十次轮末，改写无关字段：%s；续期只补采一次，失败仍退避', async rewrite => {
   const { dir, db, quota, usage, credential, web, broadcasts } = await subscription('轮末');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+  quota.peek(key);
   const file = path.join(dir, '.claude.json');
   const read = vi.spyOn(fs, 'readFileSync');
   const revision = db.revision, before = broadcasts();
@@ -105,7 +107,7 @@ it.each([false, true])('连续十次轮末，改写无关字段：%s；续期只
   expect(db.revision).toBe(revision);
   expect(broadcasts()).toBe(before);
   const now = Date.now() + 1000;
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  clock.mockReturnValue(now);
   credential('22');
   expect((await turn()).querySucceeded).toBe(true);
   for (let i = 0; i < 10; i++) await turn();
@@ -125,6 +127,7 @@ it.each([false, true])('连续十次轮末，改写无关字段：%s；续期只
 it('公开身份只随身份文件变化重读，改凭据不重读，非身份改写不推送', async () => {
   const { dir, db, quota, credential, broadcasts } = await subscription('缓存');
   const file = path.join(dir, '.claude.json');
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
   const before = broadcasts(), revision = db.revision;
   const read = vi.spyOn(fs, 'readFileSync');
   fs.writeFileSync(file, JSON.stringify({ oauthAccount: { accountUuid: 'first', displayName: 'changed' } }));
@@ -140,6 +143,8 @@ it('公开身份只随身份文件变化重读，改凭据不重读，非身份�
 it('公开身份文件变化后读取报错不能沿用缓存', async () => {
   const { dir, quota, web } = await subscription('读失败');
   const file = path.join(dir, '.claude.json');
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+  expect(quota.peek(key).querySucceeded).toBe(true);
   fs.appendFileSync(file, ' ');
   const read = fs.readFileSync;
   vi.spyOn(fs, 'readFileSync').mockImplementation((f, options) => {
@@ -152,6 +157,8 @@ it('公开身份文件变化后读取报错不能沿用缓存', async () => {
 
 it.each(['{}', '{'])('公开身份缺失或损坏时停荐：%s', async data => {
   const { dir, quota, web } = await subscription('身份缺失');
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+  expect(quota.peek(key).querySucceeded).toBe(true);
   fs.writeFileSync(path.join(dir, '.claude.json'), data);
   expect(quota.peek(key).querySucceeded).toBe(false);
   expect(web()).toBeNull();
@@ -225,7 +232,7 @@ it.each(['.logged-out', '.logout-origin.json'])('CodeBuddy 退出标志 %s 即�
   const file = credFileIn(dir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ account: { uid: 'unit1', type: 'personal' }, auth: { accessToken: 'unit', refreshExpiresAt: at + 99999999 } }));
-  db.write([{ op: 'add', family: target.family, account: { id: target.id, dir, label: '', createdAt: 1, identityHash: readAccountCred(dir).uidHash } }]);
+  db.write([{ op: 'add', family: target.family, account: { id: target.id, dir, label: '', createdAt: 1, identityHash: readAccountCred(dir).uidHash! } }]);
   db.write([{ op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' },
     credits: { credits: 73, total: 100, used: 27, at, groups: [] }, quotaBinding: quotaBinding(db.get(target)!) } }]);
   const pick = () => suggestSessionAccount('other', 'codebuddy', undefined, [{ backend: 'codebuddy', id: target.id }], () => ({}), k => service.peek(k));
@@ -233,7 +240,8 @@ it.each(['.logged-out', '.logout-origin.json'])('CodeBuddy 退出标志 %s 即�
   fs.writeFileSync(file + marker, '{}');
   if (marker === '.logged-out') expect(readAccountCred(dir).loggedIn).toBe(false);
   expect(pick()).toBeNull();
-  expect(quotaAdviceUntil(accounts.quotaSource(target)!.row.credits, true)).toBeNull();
+  const row = accounts.quotaSource(target)!.row;
+  expect('credits' in row && quotaAdviceUntil(row.credits, true)).toBeNull();
 });
 
 it('缺代次能力时不接受局部事件和完整采集', async () => {

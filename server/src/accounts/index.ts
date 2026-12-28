@@ -419,7 +419,7 @@ function cachedLocalInfo(dir: string | null, cache = localInfoCache): LocalInfo 
   if (cached && cached.stamp === stamp) return { ...cached.value };
   const value = localInfo(dir);
   // 文件被短暂占用时读取会失败并得到“未登录”或缺身份的结果，文件却不会再变化，因此只缓存完整结果
-  if (!stamp.includes('ERR:') && value.loggedIn && (value.uuid || value.emailHash)) {
+  if (!stamp.includes('unstable') && !stamp.includes('ERR:') && value.loggedIn && (value.uuid || value.emailHash)) {
     if (cache.size >= LOCAL_INFO_CACHE_MAX) cache.clear();
     cache.set(key, { stamp, value });
   }

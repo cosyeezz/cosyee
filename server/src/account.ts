@@ -50,9 +50,15 @@ export function localHash(info: LocalIdentity): string | null {
   return info.uuid ? crypto.createHash('sha256').update('uuid:' + info.uuid).digest('hex') : info.emailHash;
 }
 
+export function stableIdentityFile(st: fs.BigIntStats) {
+  const cutoff = BigInt(Date.now() - 2000) * 1_000_000n;
+  return !!st.ino && !!st.ctimeNs && st.mtimeNs <= cutoff && st.ctimeNs <= cutoff;
+}
+
 export function fileStatStamp(file: string): string {
   try {
     const st = fs.statSync(file, { bigint: true });
+    if (!stableIdentityFile(st)) return 'unstable';
     return `${st.mtimeNs}:${st.ctimeNs}:${st.size}:${st.ino}:${st.dev}`;
   } catch (e) {
     const code = (e as NodeJS.ErrnoException)?.code;
@@ -66,11 +72,12 @@ export function claudeIdentityHash(dir: string | null): string | undefined {
   const file = claudeJsonPath(dir);
   const stamp = fileStatStamp(file);
   const cached = identities.get(file);
-  if (cached?.stamp === stamp) return cached.hash;
+  if (cached && cached.stamp === stamp) return cached.hash;
   identities.delete(file);
   if (stamp === 'ENOENT' || stamp.startsWith('ERR:')) return;
   const hash = localHash(oauthIdentity(readClaudeJson(dir)?.oauthAccount));
   if (!hash) return;
+  if (stamp === 'unstable' || fileStatStamp(file) !== stamp) return hash;
   if (identities.size >= 512) identities.delete(identities.keys().next().value!);
   identities.set(file, { stamp, hash });
   return hash;
