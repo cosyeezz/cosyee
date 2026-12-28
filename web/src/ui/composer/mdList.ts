@@ -89,7 +89,7 @@ export interface IndentResult {
 /**
  * Tab / Shift+Tab：对选区覆盖到的每个列表项行缩进 / 反缩进。没有任何列表项行时返回 null（交给默认行为）。
  */
-export function listIndentEdit(text: string, selStart: number, selEnd: number, outdent: boolean, inFence: (line: number) => boolean = () => false): IndentResult | null {
+export function listIndentEdit(text: string, selStart: number, selEnd: number, outdent: boolean, inFence: (line: number) => boolean = () => false, positions: number[] = []): IndentResult | null {
   const first = lineBounds(text, selStart).start;
   const lastPos = selEnd > selStart && text[selEnd - 1] === '\n' ? selEnd - 1 : selEnd; // 选区正好止于换行之后，不含下一行
   const last = lineBounds(text, Math.max(lastPos, selStart)).start;
@@ -130,5 +130,6 @@ export function listIndentEdit(text: string, selStart: number, selEnd: number, o
     }
     return r;
   };
+  positions.forEach((p, i) => { positions[i] = map(p); });
   return { text: out, start: map(selStart), end: map(selEnd) };
 }

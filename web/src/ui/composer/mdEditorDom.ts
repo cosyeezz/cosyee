@@ -22,8 +22,9 @@ export interface ScanPoint {
 export interface ScanResult {
   /** 扁平文本：文字原样，标签 → CHIP_CHAR，<br> 与块级边界 → '\n'（规则与 readSegments 一致） */
   text: string;
-  /** 按出现顺序的标签元素，与 text 里的 CHIP_CHAR 一一对应 */
+  /** 只有真实节点登记位置，文字中的 U+FFFC 不占标签名额。 */
   chips: HTMLElement[];
+  positions: number[];
   /** 与入参 points 一一对应的扁平文本偏移；不在编辑区内的点为 -1 */
   offsets: number[];
 }
@@ -50,6 +51,7 @@ function isPlaceholderBr(root: HTMLElement, parent: HTMLElement, br: HTMLElement
 export function scanEditor(root: HTMLElement, points: ScanPoint[] = []): ScanResult {
   let text = '';
   const chips: HTMLElement[] = [];
+  const positions: number[] = [];
   const offsets = points.map(() => -1);
   const mark = (parent: Node, idx: number) => {
     for (let k = 0; k < points.length; k++) {
@@ -75,6 +77,7 @@ export function scanEditor(root: HTMLElement, points: ScanPoint[] = []): ScanRes
         for (let k = 0; k < points.length; k++) {
           if (offsets[k] < 0 && child.contains(points[k].node)) offsets[k] = text.length;
         }
+        positions.push(text.length);
         chips.push(child);
         text += CHIP_CHAR;
         continue;
@@ -92,7 +95,7 @@ export function scanEditor(root: HTMLElement, points: ScanPoint[] = []): ScanRes
     mark(el, kids.length);
   };
   walk(root, true);
-  return { text, chips, offsets };
+  return { text, chips, positions, offsets };
 }
 
 /** 听写只按可保存正文定位。占位在这一坐标系中宽度为零，写回时保留原节点。 */
@@ -100,11 +103,9 @@ export function scanDictation(root: HTMLElement, points: ScanPoint[] = []) {
   const scan = scanEditor(root, points);
   const { text, chips, offsets } = scan;
   const pending: number[] = [];
-  let pos = -1;
-  for (const chip of chips) {
-    pos = text.indexOf(CHIP_CHAR, pos + 1);
-    if (isPendingChip(chip)) pending.push(pos);
-  }
+  chips.forEach((chip, i) => {
+    if (isPendingChip(chip)) pending.push(scan.positions[i]);
+  });
   let start = 0;
   let body = '';
   for (const at of pending) {
@@ -191,6 +192,7 @@ export function setSelectionOffsets(root: HTMLElement, anchor: number, focus: nu
 
 interface LineSpec {
   pieces: Piece[];
+  start: number;
   chipCount: number;
   chipStart: number;
 }
@@ -203,51 +205,68 @@ function pushPiece(out: Piece[], cls: string | null, text: string) {
 }
 
 /** 把扁平文本着色并切成行；末尾空行不产出（由占位符 <br> 表示） */
-function buildLines(text: string): LineSpec[] {
+function buildLines(text: string, positions: number[]): LineSpec[] {
   const lines = tokenize(text);
   const out: LineSpec[] = [];
-  let chipStart = 0;
+  let chipStart = 0, start = 0;
   lines.forEach((l, i) => {
     const pieces: Piece[] = [];
     for (const p of l.pieces) pushPiece(pieces, p.cls, p.text);
     if (i < lines.length - 1) pushPiece(pieces, null, '\n');
     if (!pieces.length) return; // 末尾空行：靠占位符 <br> 表示
     let chipCount = 0;
-    for (const p of pieces) for (const ch of p.text) if (ch === CHIP_CHAR) chipCount++;
-    out.push({ pieces, chipCount, chipStart });
+    const end = pieces.reduce((n, p) => n + p.text.length, start);
+    while (positions[chipStart + chipCount] < end) chipCount++;
+    out.push({ pieces, start, chipCount, chipStart });
+    start = end;
     chipStart += chipCount;
   });
   return out;
 }
 
-function buildLineNode(spec: LineSpec, chips: HTMLElement[]): HTMLElement {
+function appendPiece(host: Node, text: string, start: number, chips: HTMLElement[], positions: number[], ci: number) {
+  let cursor = 0;
+  while (positions[ci] < start + text.length) {
+    const at = positions[ci] - start;
+    if (at > cursor) host.appendChild(document.createTextNode(text.slice(cursor, at)));
+    host.appendChild(chips[ci++]);
+    cursor = at + 1;
+  }
+  if (cursor < text.length) host.appendChild(document.createTextNode(text.slice(cursor)));
+  return ci;
+}
+
+function buildLineNode(spec: LineSpec, chips: HTMLElement[], positions: number[]): HTMLElement {
   const line = document.createElement('span');
   line.className = LINE_CLASS;
-  let ci = spec.chipStart;
+  let ci = spec.chipStart, start = spec.start;
   for (const p of spec.pieces) {
     const host: Node = p.cls ? line.appendChild(Object.assign(document.createElement('span'), { className: p.cls })) : line;
-    const parts = p.text.split(CHIP_CHAR);
-    parts.forEach((part, k) => {
-      if (k > 0) host.appendChild(chips[ci++]);
-      if (part) host.appendChild(document.createTextNode(part));
-    });
+    ci = appendPiece(host, p.text, start, chips, positions, ci);
+    start += p.text.length;
   }
   return line;
 }
 
 /** 现有 DOM 里一行的内容（Piece 序列 + 标签元素）；形状不认识时返回 null */
-function readLineNode(node: Node): { pieces: Piece[]; chips: HTMLElement[] } | null {
+function readLineNode(node: Node): { pieces: Piece[]; chips: HTMLElement[]; positions: number[] } | null {
   if (node.nodeType !== Node.ELEMENT_NODE) return null;
   const el = node as HTMLElement;
   if (el.tagName !== 'SPAN' || el.className !== LINE_CLASS) return null;
   const pieces: Piece[] = [];
   const chips: HTMLElement[] = [];
-  let ok = true;
+  const positions: number[] = [];
+  let pos = 0, ok = true;
   const text = (n: Node): string => {
-    if (n.nodeType === Node.TEXT_NODE) return n.textContent ?? '';
+    if (n.nodeType === Node.TEXT_NODE) {
+      const data = n.textContent ?? '';
+      pos += data.length;
+      return data;
+    }
     if (n.nodeType !== Node.ELEMENT_NODE) return '';
     const e = n as HTMLElement;
     if (isChip(e)) {
+      positions.push(pos++);
       chips.push(e);
       return CHIP_CHAR;
     }
@@ -264,25 +283,25 @@ function readLineNode(node: Node): { pieces: Piece[]; chips: HTMLElement[] } | n
       pushPiece(pieces, null, text(c));
     }
   }
-  return ok ? { pieces, chips } : null;
+  return ok ? { pieces, chips, positions } : null;
 }
 
-function sameLine(node: Node, spec: LineSpec, chips: HTMLElement[]): boolean {
+function sameLine(node: Node, spec: LineSpec, chips: HTMLElement[], positions: number[]): boolean {
   const cur = readLineNode(node);
   if (!cur || cur.pieces.length !== spec.pieces.length || cur.chips.length !== spec.chipCount) return false;
   for (let i = 0; i < spec.pieces.length; i++) {
     if (cur.pieces[i].cls !== spec.pieces[i].cls || cur.pieces[i].text !== spec.pieces[i].text) return false;
   }
-  return cur.chips.every((c, k) => c === chips[spec.chipStart + k]);
+  return cur.chips.every((c, k) => c === chips[spec.chipStart + k] && cur.positions[k] + spec.start === positions[spec.chipStart + k]);
 }
 
 /**
  * 把编辑区渲染成「扁平文本 + 标签」对应的着色结构，只重建与现有 DOM 不一致的行。
  * 返回 DOM 是否有改动。文本超长时不处理（返回 false）。
  */
-export function renderEditor(root: HTMLElement, text: string, chips: HTMLElement[]): boolean {
+function renderEditor(root: HTMLElement, text: string, chips: HTMLElement[], positions: number[]): boolean {
   if (text.length > MAX_HIGHLIGHT_CHARS) return false;
-  const specs = buildLines(text);
+  const specs = buildLines(text, positions);
   const wantTail = text.endsWith('\n');
   let changed = false;
 
@@ -295,12 +314,12 @@ export function renderEditor(root: HTMLElement, text: string, chips: HTMLElement
   }
 
   let pre = 0;
-  while (pre < specs.length && pre < existing.length && sameLine(existing[pre], specs[pre], chips)) pre++;
+  while (pre < specs.length && pre < existing.length && sameLine(existing[pre], specs[pre], chips, positions)) pre++;
   let suf = 0;
   while (
     suf < specs.length - pre &&
     suf < existing.length - pre &&
-    sameLine(existing[existing.length - 1 - suf], specs[specs.length - 1 - suf], chips)
+    sameLine(existing[existing.length - 1 - suf], specs[specs.length - 1 - suf], chips, positions)
   ) suf++;
 
   const oldMid = existing.slice(pre, existing.length - suf);
@@ -308,7 +327,7 @@ export function renderEditor(root: HTMLElement, text: string, chips: HTMLElement
   if (oldMid.length || newSpecs.length) {
     changed = true;
     const frag = document.createDocumentFragment();
-    for (const s of newSpecs) frag.appendChild(buildLineNode(s, chips)); // 标签元素在此被移到新行里
+    for (const s of newSpecs) frag.appendChild(buildLineNode(s, chips, positions)); // 标签元素在此被移到新行里
     const anchor = suf > 0 ? existing[existing.length - suf] : tail;
     for (const n of oldMid) if (n.parentNode === root) root.removeChild(n);
     root.insertBefore(frag, anchor && anchor.parentNode === root ? anchor : null);
@@ -336,24 +355,20 @@ export function highlightEditor(root: HTMLElement): boolean {
   if (inside) {
     points.push({ node: sel!.anchorNode!, offset: sel!.anchorOffset }, { node: sel!.focusNode!, offset: sel!.focusOffset });
   }
-  const { text, chips, offsets } = scanEditor(root, points);
-  const changed = renderEditor(root, text, chips);
+  const { text, chips, offsets, positions } = scanEditor(root, points);
+  const changed = renderEditor(root, text, chips, positions);
   if (changed && inside && offsets[0] >= 0 && offsets[1] >= 0) setSelectionOffsets(root, offsets[0], offsets[1]);
   return changed;
 }
 
-/** 用新的扁平文本整体替换内容（chips 须与 text 里的 CHIP_CHAR 一一对应），并把选区放到 sel（偏移）。 */
-export function setEditorContent(root: HTMLElement, text: string, chips: HTMLElement[], sel?: { anchor: number; focus?: number }): void {
+/** 用新的扁平文本整体替换内容（chips 与 positions 一一对应），并把选区放到 sel（偏移）。 */
+export function setEditorContent(root: HTMLElement, text: string, chips: HTMLElement[], positions: number[], sel?: { anchor: number; focus?: number }): void {
   if (text.length > MAX_HIGHLIGHT_CHARS) {
     // 超长文本不着色：退回朴素的单文本节点（仍保证标签与光标正确）
     root.textContent = '';
-    let ci = 0;
-    text.split(CHIP_CHAR).forEach((part, k) => {
-      if (k > 0) root.appendChild(chips[ci++]);
-      if (part) root.appendChild(document.createTextNode(part));
-    });
+    appendPiece(root, text, 0, chips, positions, 0);
   } else {
-    renderEditor(root, text, chips);
+    renderEditor(root, text, chips, positions);
   }
   if (sel) setSelectionOffsets(root, sel.anchor, sel.focus ?? sel.anchor);
 }
@@ -392,10 +407,18 @@ export function applyTextEdit(root: HTMLElement, edit: { from: number; to: numbe
   applyScannedEdit(root, scanEditor(root), edit, select, false);
 }
 
-function applyScannedEdit(root: HTMLElement, { text, chips }: ScanResult, edit: Parameters<typeof applyTextEdit>[1], select: boolean, keepPending: boolean) {
-  const before = text.slice(0, edit.from).split(CHIP_CHAR).length - 1;
-  const removed = text.slice(edit.from, edit.to).split(CHIP_CHAR).length - 1;
-  const kept = chips.filter((chip, i) => i < before || i >= before + removed || (keepPending && isPendingChip(chip)));
+function applyScannedEdit(root: HTMLElement, { text, chips, positions }: ScanResult, edit: Parameters<typeof applyTextEdit>[1], select: boolean, keepPending: boolean) {
+  const mapped: number[] = [];
+  let pendingAt = edit.caret;
+  const delta = edit.insert.length - (edit.to - edit.from);
+  const kept = chips.filter((chip, i) => {
+    const at = positions[i];
+    if (at < edit.from) mapped.push(at);
+    else if (at >= edit.to) mapped.push(at + delta);
+    else if (keepPending && isPendingChip(chip)) mapped.push(pendingAt++);
+    else return false;
+    return true;
+  });
   const next = text.slice(0, edit.from) + edit.insert + text.slice(edit.to);
-  setEditorContent(root, next, kept, select ? { anchor: edit.caret } : undefined);
+  setEditorContent(root, next, kept, mapped, select ? { anchor: edit.caret } : undefined);
 }

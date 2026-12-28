@@ -242,6 +242,14 @@ describe('输入框会话芯片', () => {
 });
 
 describe('chipifySessionRefs / readSegments', () => {
+  it('已知会话编号前的字面对象符不占用芯片', () => {
+    const ed = document.createElement('div');
+    const old = createSessionChip(A, '旧');
+    ed.append(`前\ufffc ${A} `, old, '\ufffc');
+    expect(chipifySessionRefs(ed, id => titles[id])).toBe(true);
+    expect(ed.querySelectorAll('.cz-sref--edit')[1]).toBe(old);
+    expect(readSegments(ed)).toEqual([{ t: 'text', text: `前\ufffc 会话「修复登录」（sessionId: ${A}） 会话「旧」（sessionId: ${A}）\ufffc` }]);
+  });
   it('换成芯片后 readSegments 输出还原文字，光标落在芯片之后', () => {
     const ed = document.createElement('div');
     ed.contentEditable = 'true';

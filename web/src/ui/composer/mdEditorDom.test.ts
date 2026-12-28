@@ -150,6 +150,17 @@ it.each([0, 61000])('字面对象符与芯片混排写回：%i', size => {
   expect(ser(ed)).toBe(original.replace('临时', '最终'));
 });
 
+it.each([1, 2])('前方 %i 个在途占位，写回光标在插入文字末尾', count => {
+  const slots = Array.from({ length: count }, () => {
+    const p = chip('p');
+    p.dataset.pending = '';
+    return p;
+  });
+  const ed = editor('前', ...slots, '临时后');
+  scanDictation(ed).apply({ from: 1, to: 3, insert: '最终', caret: 3 }, true);
+  expect(getSelectionOffsets(ed)).toEqual({ anchor: 3 + count, focus: 3 + count });
+});
+
 it('段内占位写回保留原节点', () => {
   const p = chip('p');
   p.dataset.pending = '';

@@ -61,9 +61,9 @@ export function createSessionChip(id: string, title: string): HTMLElement {
  */
 export function chipifySessionRefs(root: HTMLElement, lookup: SessionTitleLookup | undefined): boolean {
   if (!lookup) return false;
-  const { text, chips } = scanEditor(root);
+  const { text, chips, positions } = scanEditor(root);
   // 整段写法的标题区里夹着文件标签时不换（芯片会吞掉标签）
-  const refs = findSessionRefs(text, lookup).filter((r) => !r.raw.includes(CHIP_CHAR));
+  const refs = findSessionRefs(text, lookup).filter((r) => !positions.some(at => at >= r.start && at < r.end));
   if (!refs.length) return false;
   const sel = getSelectionOffsets(root);
   const mapOffset = (o: number): number => {
@@ -79,19 +79,24 @@ export function chipifySessionRefs(root: HTMLElement, lookup: SessionTitleLookup
   const nextChips: HTMLElement[] = [];
   let pos = 0;
   let ci = 0;
-  const takeChips = (s: string) => {
-    for (const ch of s) if (ch === CHIP_CHAR) nextChips.push(chips[ci++]!);
+  const nextPositions: number[] = [];
+  const takeChips = (end: number) => {
+    while (positions[ci] < end) {
+      nextPositions.push(next.length + positions[ci] - pos);
+      nextChips.push(chips[ci++]);
+    }
   };
   for (const r of refs) {
     const before = text.slice(pos, r.start);
-    takeChips(before);
+    takeChips(r.start);
+    nextPositions.push(next.length + before.length);
     next += before + CHIP_CHAR;
     nextChips.push(createSessionChip(r.id, r.title));
     pos = r.end;
   }
   const rest = text.slice(pos);
-  takeChips(rest);
+  takeChips(text.length);
   next += rest;
-  setEditorContent(root, next, nextChips, sel ? { anchor: mapOffset(sel.anchor), focus: mapOffset(sel.focus) } : undefined);
+  setEditorContent(root, next, nextChips, nextPositions, sel ? { anchor: mapOffset(sel.anchor), focus: mapOffset(sel.focus) } : undefined);
   return true;
 }

@@ -40,7 +40,7 @@ import { clearSessionDraft, DRAFT_DELAY_MS, readSessionDraft, writeSessionDraft 
 import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanDictation, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
 import { DictationRange, type DictationSpan } from './dictationRange';
 import { DraftWrites, textToNodes, type DraftOwner } from './draftWrites';
-import { CHIP_CHAR, tokenize } from './mdHighlight';
+import { tokenize } from './mdHighlight';
 import { listIndentEdit, listNewlineEdit } from './mdList';
 import { filterSlash, matchSlash, type SlashItem } from './slash';
 import { cleanPastedText } from './pasteText';
@@ -600,13 +600,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!ed || disabled || composing.current) return false;
     const sel = getSelectionOffsets(ed);
     if (!sel) return false;
-    const { text, chips } = scanEditor(ed);
+    const { text, chips, positions } = scanEditor(ed);
     const lines = tokenize(text);
     const start = Math.min(sel.anchor, sel.focus);
     const end = Math.max(sel.anchor, sel.focus);
-    const res = listIndentEdit(text, start, end, outdent, (n) => lines[n]?.fence ?? false);
+    const res = listIndentEdit(text, start, end, outdent, (n) => lines[n]?.fence ?? false, positions);
     if (!res) return false;
-    if (res.text !== text) setEditorContent(ed, res.text, chips);
+    if (res.text !== text) setEditorContent(ed, res.text, chips, positions);
     const forward = sel.anchor <= sel.focus;
     setSelectionOffsets(ed, forward ? res.start : res.end, forward ? res.end : res.start);
     afterChange();
@@ -660,7 +660,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!ed) return false;
     const sel = getSelectionOffsets(ed);
     if (!sel) return false;
-    const { text } = scanEditor(ed);
+    const { text, positions } = scanEditor(ed);
     let from = Math.min(sel.anchor, sel.focus);
     let to = Math.max(sel.anchor, sel.focus);
     if (from === to) {
@@ -668,7 +668,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       else to += 1;
       if (from < 0 || to > text.length) return false;
     }
-    if (!text.slice(from, to).includes(CHIP_CHAR)) return false;
+    if (!positions.some(at => at >= from && at < to)) return false;
     applyTextEdit(ed, { from, to, insert: '', caret: from });
     afterChange();
     return true;
