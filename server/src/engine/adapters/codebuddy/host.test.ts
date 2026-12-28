@@ -65,7 +65,7 @@ it('没有独立读口，驱动报来的额度带代次写回账号库，缺失�
   await engine.hostCall!('observeQuota', { window: { id: 'm1', label: 'm1', usedPercent: 41, resetsAt: 10 }, generation: 1 }, { accountId: 'a' } as never);
   host.observeQuota!(ref('a'), { id: 'm2', label: 'm2', usedPercent: 6 }, 1);
   // 缺失代次：只记历史，不写当前额度
-  host.observeQuota!(ref('a'), { id: 'm2', label: 'm2', usedPercent: 8 });
+  await engine.hostCall!('observeQuota', { window: { id: 'm2', label: 'm2', usedPercent: 8 } }, { accountId: 'a' });
   host.observeQuota!(ref('a'), { id: 'm3', label: 'm3', usedPercent: null }, 1);
   expect(noteQuota.mock.calls).toEqual([
     ['a', { model: 'm1', percent: 41, resetAt: 10 }, 1], ['a', { model: 'm2', percent: 6, resetAt: null }, 1]]);

@@ -30,7 +30,7 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
   vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers();
 });
-it.each(['同时换', '只换凭据', '只换身份', '采集中换', '投影中换', '续期'])('真实订阅原址%s：历史可见，两端停荐直到完整重采', async mode => {
+it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败', '采集中换', '投影中换', '续期'])('真实订阅原址%s：历史可见，两端停荐直到完整重采', async mode => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-quota-bind-'));
   for (const name of ['COSYEE_HOME', 'COSYEE_ACCOUNTS_DIR', 'CLAUDE_CONFIG_DIR', 'HOME', 'USERPROFILE']) vi.stubEnv(name, path.join(root, name));
   vi.stubEnv('PATH', root);
@@ -48,6 +48,7 @@ it.each(['同时换', '只换凭据', '只换身份', '采集中换', '投影中
   let change = false, pushed = false;
   const replace = () => {
     change = false;
+    if (mode === '身份文件读取失败') return fs.renameSync(path.join(dir, '.claude.json'), path.join(dir, 'unavailable'));
     if (mode === '同时换' || mode === '只换身份') identity('second');
     if (mode !== '只换身份') credential('22');
   };
@@ -170,6 +171,37 @@ it('完整失败与完整成功同刻时停荐，只有更晚的完整成功才�
   const sample = { status: 'ok' as const, checkedAt: at + 2, fetchedAt: at + 2, fullFailureAt: at };
   expect(quotaAdviceUntil({ ...sample, fullAt: at })).toBeNull();
   expect(quotaAdviceUntil({ ...sample, fullAt: at + 1 })).toBe(at + 1 + 900_000);
+});
+
+it('局部事件保持样本正常也必须按完整采集截止时间停止推荐', () => {
+  const { accounts, service, at } = fixture();
+  service.noteClaudeEvent(key.id, event, at + 100_000, 1);
+  let now = at + 899_999;
+  const reader = new QuotaService(accounts, () => now);
+  expect(reader.peek(key).querySucceeded).toBe(true);
+  now++;
+  expect(reader.peek(key).querySucceeded).toBe(false);
+});
+
+it('局部成功后仍按完整失败时间退避，满三十秒再采集', async () => {
+  const { db, service, accounts } = fixture();
+  const failed = Date.now() - 2;
+  db.write([{ op: 'observe', key, generation: 1, value: { at: failed, quotaFailed: true } }]);
+  service.noteClaudeEvent(key.id, event, failed + 1, 1);
+  const collect = vi.spyOn(accounts, 'collectQuota').mockResolvedValue(false);
+  let now = failed + 29_999;
+  const reader = new QuotaService(accounts, () => now);
+  await reader.get(key);
+  expect(collect).not.toHaveBeenCalled();
+  now++;
+  await reader.get(key);
+  expect(collect).toHaveBeenCalledTimes(1);
+});
+
+it('保留完整采集时间的失败或过期样本没有推荐期限', () => {
+  const sample = { checkedAt: 2, fetchedAt: 1, fullAt: 1 };
+  for (const status of ['failed', 'expired'] as const) expect(quotaAdviceUntil({ ...sample, status })).toBeNull();
+  expect(quotaAdviceUntil({ ...sample, status: 'resetPending' })).toBe(900_001);
 });
 
 it('局部更新不续期完整样本', () => {

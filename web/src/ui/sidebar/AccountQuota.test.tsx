@@ -70,6 +70,27 @@ it.each(['不可用', '未展示预警', '未展示拒绝'] as const)('看板主
   expect(board.severity).toBe(mode === '不可用' ? 'normal' : mode === '未展示预警' ? 'warning' : 'critical');
 });
 
+it('看板不拿未展示的实时窗口替代已过期主窗口，未知余量排在已知之后', async () => {
+  const now = Date.now();
+  const mock = createAccountSnapshotMock(new URLSearchParams('quota=ok'), now);
+  const snapshot: AccountSnapshot = await (await mock.fetch('/api/accounts/snapshot')).json();
+  const row = snapshot.rows.find(r => r.unifiedQuota.family === 'claude')!;
+  const base = { sampledAt: now, unavailableReason: null, rejected: false, severity: 'normal' as const };
+  row.unifiedQuota.windows = [
+    { ...base, kind: 'session', key: 'session', label: '5h', usedPercent: 10, resetsAt: now },
+    { ...base, kind: 'scoped', key: 'model', label: '模型专属', usedPercent: 90, resetsAt: null },
+  ];
+  const known = structuredClone(row);
+  known.id = 'known';
+  known.unifiedQuota.windows[0].resetsAt = null;
+  const rows = [row, known];
+  const board = buildBoard({ ...snapshotDisplay(rows), now,
+    claude: rows.map(r => ({ id: r.id, loggedIn: true } as AccountEntry)),
+    agy: null, codex: null, codebuddy: null, dsh: null })[0].rows;
+  expect(board.find(r => r.key === `c:${row.id}`)?.left).toBeNull();
+  expect(board.map(r => r.left)).toEqual([90, null]);
+});
+
 it.each([null, 100])('过期窗口 %s 不影响余量和阻断', async usedPercent => {
   const now = Date.now();
   const mock = createAccountSnapshotMock(new URLSearchParams('quota=ok'), now);

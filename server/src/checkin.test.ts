@@ -29,6 +29,7 @@ import {
   readCheckinCredential,
   type CheckinAccountSource,
 } from './checkin/index.js';
+import { codebuddy } from './accounts/sources/codebuddy.js';
 import { enrichCreditGroups } from './checkin/credits.js';
 import { Manager } from './claude/manager.js';
 import { createHandler } from './http.js';
@@ -68,6 +69,8 @@ afterEach(async () => {
   for (const s of services.splice(0)) s.stop();
   await scheduler.shutdown();
   vi.useRealTimers();
+  expect(path.dirname(tmp)).toBe(path.resolve(os.tmpdir()));
+  expect(path.basename(tmp)).toMatch(/^cosyee-checkin-/);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -1355,6 +1358,30 @@ describe('积分分组与节流刷新', () => {
     ]);
     const old = async () => jsonResponse({ code: 0, msg: 'OK', data: { TotalCredits: '10' } });
     expect((await fetchWorkbuddyBalance(okCred, { fetch: old as unknown as typeof fetch })).groups).toEqual([]);
+  });
+
+  it.each([[false, 0, 2], [true, 1, 2], [false, 1, 1]] as const)('排队采集积分：手动 %s，缓存晚 %i 毫秒，查询 %i 次', async (manual, delta, expected) => {
+    const acc = makeAccountDir('a1');
+    let now = bjMs(2026, 12, 4, 9, 0, 0);
+    let calls = 0;
+    const svc = track(new CheckinService({ listAccounts: () => [acc], file: path.join(tmp, 'queue.json'),
+      now: () => now, sleep: async () => {}, fetch: async url => {
+        if (!String(url).includes(BALANCE_URL_PART)) return jsonResponse({ code: 0, data: { Accounts: [], TotalCount: 0 } });
+        calls++;
+        return jsonResponse(groupsPayload);
+      } }));
+    const first = svc.collectBalance('a1');
+    const queued = svc.collectBalance('a1', undefined, undefined, manual);
+    now += delta;
+    expect(await Promise.all([first, queued])).toEqual([true, true]);
+    expect(calls).toBe(expected);
+  });
+
+  it('积分来源保留切片前缀并校验切片名称', () => {
+    const parse = (kind: string) => codebuddy.parseCredits!({ at: 1, credits: 1,
+      groups: [{ kind, name: '今日', total: 2, used: 1, remain: 1 }] });
+    expect(parse('slice:daily').groups[0].kind).toBe('slice:daily');
+    expect(() => parse('slice:../daily')).toThrow();
   });
 
   it('积分采集不触发签到，观测汇总 total>0 的组', async () => {

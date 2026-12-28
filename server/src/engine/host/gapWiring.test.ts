@@ -268,6 +268,8 @@ describe('块 8 补缺口：Codex 额度回写、账号探测、换代隔离与�
     const observedRates: unknown[] = [];
     const incompatibleEvents: string[] = [];
     let authType: 'chatgpt' | 'apiKey' = 'chatgpt';
+    let holdRates = false;
+    let releaseRates: (() => void) | undefined;
     let failMethodNotFound = false;
     const procs: Array<{ id: number; fake: ReturnType<typeof createFakeRpcProc> }> = [];
     let poolRef: import('../adapters/codex/pool.js').CodexPool | undefined;
@@ -308,6 +310,7 @@ describe('块 8 补缺口：Codex 额度回写、账号探测、换代隔离与�
             });
           }
           if (msg.method === 'account/rateLimits/read') {
+            if (holdRates) { releaseRates = () => respond({}); return; }
             return respond({
               rateLimits: { planType: 'plus', primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1800000000 } },
             });
@@ -354,6 +357,20 @@ describe('块 8 补缺口：Codex 额度回写、账号探测、换代隔离与�
     authType = 'apiKey';
     expect(await driver.quota!(acc)).toBeNull();
     authType = 'chatgpt';
+
+    // 读取已在途，取消必须先于 RPC 回包完成。
+    holdRates = true;
+    const controller = new AbortController();
+    const pending = driver.quota!(acc, { signal: controller.signal }).then(() => '返回', () => '中断');
+    try {
+      await vi.waitFor(() => expect(releaseRates).toBeDefined());
+      controller.abort();
+      expect(await Promise.race([pending, new Promise(resolve => setImmediate(() => resolve('仍在等待')))])).toBe('中断');
+    } finally {
+      holdRates = false;
+      releaseRates?.();
+      await pending;
+    }
 
     // 3. 账号换代（retire accountId）：旧常驻进程退役、新请求起新进程，旧进程迟到帧不再污染新代
     expect(poolRef!.residents('acc-1')).toBe(1);
