@@ -9,11 +9,11 @@ function frame(baseRevision: number, revision = baseRevision + 1): AccountDelta 
 }
 
 describe('账号协议兼容性', () => {
-  it('Kiro CLI 原因可省略且仅允许五种固定提示，不公开内部状态', () => {
+  it('Kiro CLI 原因可省略且仅允许六种固定提示，不公开内部状态', () => {
     type Kiro = NonNullable<Extract<AccountRow, { family: 'claude' }>['kiro']>;
     const reasons = [
       KIROCLI_NOT_INSTALLED, '旧版独立端口账号：重新登录后才能用于 Kiro CLI',
-      'Kiro 账号凭据缺失', 'Kiro 账号凭据已停用', '本月额度已用完',
+      'Kiro 账号凭据缺失', 'Kiro 账号凭据已停用', '本月额度已用完', '还没有登录',
     ] as const;
     expectTypeOf<Kiro['kirocliReason']>().toEqualTypeOf<typeof reasons[number] | undefined>();
     expectTypeOf<string>().not.toMatchTypeOf<Kiro['kirocliReason']>();
