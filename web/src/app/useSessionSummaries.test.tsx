@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionSummary } from '@cosyee/shared';
@@ -309,6 +309,25 @@ describe('摘要请求与本地写入', () => {
     await act(async () => old.resolve([row]));
     expect(read).toHaveBeenCalledTimes(path === '后来请求先完成' ? 2 : 1);
     if (path === '移除') expect(get().readSummary('a')).toBeUndefined();
+  });
+
+  it('首次连接前布局阶段已等待的核对不被断开收尾提前结束', async () => {
+    const request = deferred(), done = vi.fn();
+    vi.spyOn(api, 'sessions').mockReturnValue(request.promise);
+    function Probe() {
+      const store = useSessionSummaries(row.cwd, [], null, true, { connected: false, everConnected: false }, vi.fn());
+      useLayoutEffect(() => {
+        void store.loadSessions('/a');
+        void store.verifySession('/a', 'a').then(done);
+      }, []);
+      return null;
+    }
+    const root = createRoot(document.createElement('div'));
+    unmount = () => act(() => root.unmount());
+    await act(async () => root.render(<Probe />));
+    expect(done).not.toHaveBeenCalled();
+    await act(async () => request.resolve([row]));
+    expect(done.mock.calls).toEqual([[row]]);
   });
 
   it.each([true, false])('启动核对登记前未连接，曾经连上：%s', async connected => {
