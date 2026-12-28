@@ -124,7 +124,9 @@ export class Handoff {
     if (!active.recovered || !this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.syncFlowHolds(id);
     active.wake?.();
     if (!info) return; // 会话已删除或服务正在关闭
-    if (!active.historical && info !== active.info && !(info.state === 'failed' && active.record?.notified && !active.record.dismissed)) {
+    // 冷恢复没有广播起始进度，才可静默；正式重试即使不再标未读也要发终态。
+    const silent = active.recovered && info.state === 'failed' && active.record?.notified && !active.record.dismissed;
+    if (!active.historical && info !== active.info && !silent) {
       this.p.emit(id, { t: 'handoff', sessionId: id, info });
     }
     active.info = info;
@@ -289,7 +291,7 @@ export class Handoff {
       if (!active.historical) this.lost.set(id, error);
       try {
         const failed = this.p.dual.local.handoffs.confirmationFailed(active.record, error);
-        if (failed && !active.historical && !this.notice(failed, false)) active.info = info;
+        if (failed && !active.historical && !this.notice(failed, false) && active.recovered) active.info = info;
       } catch (cause) { this.p.coordinator.recovery.backgroundFailure(id, cause); }
     }
     this.endHandoff(id, active, info);

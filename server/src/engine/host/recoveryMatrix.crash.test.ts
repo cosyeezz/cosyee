@@ -672,6 +672,15 @@ it('提醒旁路接管期间关闭后不再执行启动尾段', async () => {
   for (const call of calls) expect(call).not.toHaveBeenCalled();
 });
 
+function handoffEvents(h: Host) {
+  const events: string[] = [];
+  h.errorsOf(source);
+  h.manager['subs'].get(source)!.add({ send(msg) {
+    if (msg.t === 'handoff') events.push(msg.info?.state ?? 'clear');
+  } });
+  return events;
+}
+
 it('确认失败查看后记账前断电，再次失败不点亮，忽略后新失败再提醒', async () => {
   let h = boot();
   const s = h.dual.local.handoffs;
@@ -682,12 +691,14 @@ it('确认失败查看后记账前断电，再次失败不点亮，忽略后新�
     h.manager['cwdOf'].set(source, h.cwd);
     const store = h.dual.local.handoffs;
     store['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
+    const events = handoffEvents(h);
     const mark = vi.spyOn(h.dots, 'markUnread');
     if (!i) vi.spyOn(store, 'notified').mockImplementation(() => { throw Error('断电'); });
     h.manager.handoffs.recoverSaved();
     await until(() => !h.manager.handoffs.active.size);
     await h.state.idle();
     expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
+    expect.soft(events).toEqual(i === 1 ? [] : ['failed']);
     expect.soft(mark.mock.calls.filter(([id]) => id === source)).toHaveLength(i === 1 ? 0 : 1);
     expect.soft(h.state.state.unread[source]).toBe(i === 1 ? undefined : true);
     if (i === 2) break;
@@ -717,14 +728,27 @@ it('改选逐字段判断目标，复用相同设置只清旧投递错误', () =
   }
 });
 
-it.each(['delivered', 'prepared', '改选', '忽略', '已存后忽略'] as const)('正式重试 %s：查看后仅改选或忽略才再次提醒', async mode => {
+it.each(['delivered', 'prepared', 'delivered 记账中', 'prepared 记账中', '改选', '忽略', '已存后忽略'] as const)('正式重试 %s：查看后仅改选或忽略才再次提醒', async mode => {
   const h = boot(), s = h.dual.local.handoffs, flow = h.manager.handoffs;
+  const events = handoffEvents(h), pending = mode.endsWith('记账中');
+  const delivered = mode.startsWith('delivered') || mode === '忽略';
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  if (pending) {
+    const mark = h.dots.markHandoffUnread.bind(h.dots);
+    vi.spyOn(h.dots, 'markHandoffUnread').mockImplementationOnce((id, key) => {
+      const fresh = mark(id, key);
+      // 只暂停紧接着的提醒记账，不阻塞首次交接登记。
+      vi.spyOn(h.sessionStore, 'idle').mockReturnValueOnce(gate);
+      return fresh;
+    });
+  }
   h.bindAccount(source, 'a');
   h.sessionStore.setConfig(source, CONFIG);
   h.manager['cwdOf'].set(source, h.cwd);
   vi.spyOn(s, 'lastTurn').mockReturnValue('t');
   const row = s.prepare(s.begin(source, 'r'), 'note', target, 't')!;
-  if (mode === 'delivered' || mode === '忽略') {
+  if (delivered) {
     accepted(h, row);
     s.advance(row, 'delivered');
   }
@@ -733,23 +757,30 @@ it.each(['delivered', 'prepared', '改选', '忽略', '已存后忽略'] as cons
   await h.mainMailbox.start();
   await until(() => !flow.active.size);
   expect(h.dots.viewed(source)).toBe(true);
-  await h.sessionStore.idle();
+  await h.state.idle();
   await new Promise(resolve => setImmediate(resolve));
-  expect(s.unfinished()[0]?.notified).toBe(true);
+  expect(!!s.unfinished()[0]?.notified).toBe(!pending);
+  expect(events).toEqual(['failed']);
+  events.length = 0;
   const dismiss = vi.spyOn(s, 'dismiss');
   const ignored = mode === '忽略' || mode === '已存后忽略';
   if (ignored) flow.clearLostHandoff(source);
   const next = mode === '改选' ? { ...target, effort: 'high' } : target;
-  await h.manager.startHandoff(source, { organize: target, target: next });
-  await until(() => !flow.active.size);
+  try {
+    await h.manager.startHandoff(source, { organize: target, target: next });
+    await until(() => !flow.active.size);
+    expect.soft(events).toEqual(['clear', 'preparing', 'failed']);
+  } finally { release(); }
   await h.sessionStore.idle();
   await new Promise(resolve => setImmediate(resolve));
   const fresh = mode === '改选' || ignored;
   expect.soft(dismiss).toHaveBeenCalledTimes(ignored ? 1 : 0);
-  expect(deliver).toHaveBeenCalledTimes(mode === 'delivered' || mode === '忽略' ? 0 : 1);
+  expect(deliver).toHaveBeenCalledTimes(delivered ? 0 : 1);
   expect(flow.progress(source)?.state).toBe('failed');
   const failed = s.unfinished()[0]!;
-  expect(failed).toMatchObject({ id: row.id, state: 'delivered', notified: true, target: next, error: expect.any(String) });
+  expect(failed).toMatchObject({ id: row.id, state: 'delivered', target: next, error: expect.any(String) });
+  // 在途记账绑定重试前的版本，不能覆盖新版本。
+  expect(!!failed.notified).toBe(!pending);
   expect(failed.version).toBeGreaterThan(row.version + 1);
   expect.soft(failed.reminder ?? 0).toBe(Number(fresh));
   expect.soft(h.state.state.unread[source]).toBe(fresh ? true : undefined);
