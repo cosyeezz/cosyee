@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import type { AccountRef, AgyQuota, EgressInfo, QuotaInfo, UsageInfo, UsageLimit } from '@cosyee/shared';
-import { quotaSeverity } from '@cosyee/shared';
+import { quotaRejected, quotaSeverity } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
@@ -46,7 +46,7 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
     };
     raw.forEach((l, i) => {
       const p = pct(l?.percent);
-      const rejected = l?.status === 'rejected' || l?.severity === 'rejected';
+      const rejected = quotaRejected(l);
       const base = { percent: p, ...(rejected && { rejected }), severity: quotaSeverity(p, rejected ? 'rejected' : l?.severity ?? l?.status), resetsAt: time(l?.resets_at) };
       if (l?.kind === 'session') limits.push({ kind: 'session', ...base });
       else if (l?.kind === 'weekly_all') {
@@ -67,7 +67,8 @@ export function parseUsage(r: Json | null | undefined, at = Date.now()): UsageIn
       const o = rl[k];
       if (!o || typeof o !== 'object') return;
       const p = pct(o.utilization);
-      limits.push({ kind, percent: p, severity: quotaSeverity(p), resetsAt: time(o.resets_at) });
+      const rejected = quotaRejected(o);
+      limits.push({ kind, percent: p, ...(rejected && { rejected }), severity: quotaSeverity(p, rejected ? 'rejected' : o.status), resetsAt: time(o.resets_at) });
     };
     w('five_hour', 'session');
     w('seven_day', 'weekly');
@@ -82,7 +83,8 @@ export function quotaInfoToUsage(quota: QuotaInfo | null | undefined): UsageInfo
   for (const w of quota.windows) {
     const p = pct(w.usedPercent);
     const resetsAt = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
-    const base = { percent: p, severity: quotaSeverity(p), resetsAt };
+    const rejected = quotaRejected(w);
+    const base = { percent: p, ...(rejected && { rejected }), severity: quotaSeverity(p, rejected ? 'rejected' : undefined), resetsAt };
     if (w.id === 'session' || w.id === 'five_hour') {
       limits.push({ kind: 'session', ...base });
     } else if (w.id === 'weekly_all' || w.id === 'seven_day') {
@@ -104,7 +106,9 @@ export function quotaInfoToAgy(quota: QuotaInfo | null): AgyQuota | null {
     if (cut < 1 || percent === null) continue;
     const name = w.id.slice(0, cut);
     const group = groups.get(name) ?? { name, buckets: [] };
-    group.buckets.push({ window: w.id.slice(cut + 1), percent, severity: quotaSeverity(percent), resetsAt: w.resetsAt ?? null });
+    const rejected = quotaRejected(w);
+    group.buckets.push({ window: w.id.slice(cut + 1), percent, ...(rejected && { rejected }),
+      severity: quotaSeverity(percent, rejected ? 'rejected' : undefined), resetsAt: w.resetsAt ?? null });
     groups.set(name, group);
   }
   return quota && groups.size ? { groups: [...groups.values()], at: quota.asOf } : null;

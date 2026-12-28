@@ -1,9 +1,33 @@
 import { expect, it } from 'vitest';
-import { mergeClaudeEvent, parseUsage, quotaInfoToUsage } from '../usage.js';
-import { claudeQuotaToUnified, kiroQuotaToUnified } from './quota.js';
+import { quotaFrom } from '../engine/adapters/claude/protocol.js';
+import { parseQuota } from './agy-status.js';
+import { parseCodexRateLimits } from './codex-status.js';
+import { agy } from './sources/agy.js';
+import { codex } from './sources/codex.js';
+import { mergeClaudeEvent, parseUsage, quotaInfoToAgy, quotaInfoToUsage } from '../usage.js';
+import { agyQuotaToUnified, claudeQuotaToUnified, codexQuotaToUnified, kiroQuotaToUnified } from './quota.js';
 import { read } from './sources/validation.js';
 import { claude } from './sources/claude.js';
 import { suggestAccountByQuota } from './quotaAdvice.js';
+
+it('Agy 和 Codex 窗口显式拒绝经解析、观测白名单与统一投影仍可辨认', () => {
+  const local = parseQuota({ response: { groups: [{ displayName: 'g', buckets: [{ window: '5h', remainingFraction: 0.58, status: 'rejected' }] }] } }, 1)!;
+  const vm = quotaInfoToAgy({ account: { machine: 'local', type: 'agy', accountId: 'a' }, asOf: 1,
+    windows: [{ id: 'g.5h', label: '5h', usedPercent: 42, rejected: true }] })!;
+  for (const sample of [local, vm]) expect.soft(agyQuotaToUnified(agy.parseQuota!(sample, null)).windows[0]).toMatchObject({ rejected: true, severity: 'critical' });
+  const limits = parseCodexRateLimits({ rateLimits: { primary: { usedPercent: 42, status: 'rejected' } } }, 1)!;
+  expect(codexQuotaToUnified(codex.parseQuota!(limits, null)).windows[0]).toMatchObject({ rejected: true, severity: 'critical' });
+});
+
+it.each(['status', 'severity'])('VM 新旧形态保留 Claude 明确拒绝 %s', field => {
+  const limit = { percent: 42, utilization: 42, [field]: 'rejected' };
+  for (const rate_limits of [{ limits: [{ kind: 'session', ...limit }] }, { five_hour: limit }]) {
+    const raw = { rate_limits };
+    const vm = quotaInfoToUsage({ account: { machine: 'local', type: 'claude', accountId: 'a' }, asOf: 1, windows: quotaFrom(raw)! });
+    expect(vm?.limits[0]).toMatchObject({ rejected: true, severity: 'critical', percent: 42 });
+    expect(vm).toEqual(parseUsage(raw, 1));
+  }
+});
 
 it.each(['limit', 'used', 'resetsAt'] as const)('Kiro 观测拒绝 %s 非有限值和数字字符串', field => {
   const info = { subscription: null, used: 80, limit: 100, resetsAt: 1000 };

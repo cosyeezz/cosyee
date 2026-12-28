@@ -9,6 +9,7 @@ function agyQuota(value: AgyQuota): AgyQuota {
     groups: list(value.groups, g => ({
       name: text(g.name),
       buckets: list(g.buckets, b => ({
+        ...(b.rejected === true && { rejected: true }),
         window: text(b.window), percent: percent(b.percent), severity: severity(b.severity),
         resetsAt: nullable(b.resetsAt, time),
       }), 1, 32),

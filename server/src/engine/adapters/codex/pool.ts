@@ -1,5 +1,5 @@
 import { tunedFeatures } from '../../resources/tools.js';
-import type { DelegateTuningPolicy, EngineModel, QuotaWindow } from '@cosyee/shared';
+import { quotaRejected, type DelegateTuningPolicy, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
   versionLess } from './protocol.js';
 import { fault, type DriverAccount, type DriverContext, type EngineProcessInfo } from '../../contract.js';
@@ -54,7 +54,7 @@ export function limits(data: Json): QuotaWindow[] | null {
       const w = group?.[k];
       if (!w) continue;
       out.push({ id: key + '.' + k, label: (group.limitName || key) + ' ' + (w.windowDurationMins ? w.windowDurationMins + ' min' : k),
-        usedPercent: Number.isFinite(w.usedPercent) ? w.usedPercent : null,
+        ...(quotaRejected(w) && { rejected: true }), usedPercent: Number.isFinite(w.usedPercent) ? w.usedPercent : null,
         resetsAt: w.resetsAt ? w.resetsAt * 1000 : undefined });
     }
   }

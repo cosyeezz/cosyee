@@ -5,6 +5,11 @@ import type { AccountFamily, CodeBuddyCredits, DshQuota, KiroBalance, UsageSever
 export const QUOTA_WARNING_PERCENT = 75;
 export const QUOTA_CRITICAL_PERCENT = 90;
 
+/** 只承认上游的明确拒绝，不从颜色或百分比反推。 */
+export function quotaRejected(window: { status?: unknown; severity?: unknown; rejected?: unknown } | null | undefined): boolean {
+  return window?.rejected === true || window?.status === 'rejected' || window?.severity === 'rejected';
+}
+
 /**
  * 唯一额度严重度计算函数（按已用百分比 0–100）。
  * reported 是上游明确给出的状态（如已拒绝请求），只会让颜色更重，不会减轻。

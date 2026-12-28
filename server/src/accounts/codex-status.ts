@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CodexQuota, CodexQuotaGroup, CodexQuotaWindow } from '@cosyee/shared';
+import { quotaRejected, type CodexQuota, type CodexQuotaGroup, type CodexQuotaWindow } from '@cosyee/shared';
 import { hashEmail, lstat } from './fs.js';
 
 export const CODEX_AUTH_FILE = 'auth.json';
@@ -34,6 +34,7 @@ function parseWindow(v: unknown): CodexQuotaWindow | null {
   const used = num(v.usedPercent);
   if (used === null) return null;
   return {
+    ...(quotaRejected(v) && { rejected: true }),
     usedPercent: Math.max(0, Math.min(100, used)),
     windowMins: num(v.windowDurationMins),
     resetsAt: toEpochMs(v.resetsAt),

@@ -2,7 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { mkdir, open, opendir, unlink } from 'node:fs/promises';
-import type { EngineModel, QuotaWindow } from '@cosyee/shared';
+import { quotaRejected, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { fault, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart } from '../../contract.js';
 import { childEnv, locate, Rpc, type Cli, type Json } from '../codex/common/rpc.js';
 import { expand, identityEnv, imageBlock, instructions, isUnattended, type Bridge } from '../codex/common/resources.js';
@@ -310,7 +310,7 @@ export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc, sign
       const group = g.displayName ?? '模型';
       const window = b.window || b.bucketId;
       const resetsAt = Date.parse(b.resetTime);
-      windows.push({ id: group + '.' + window, label: group + ' ' + window,
+      windows.push({ id: group + '.' + window, label: group + ' ' + window, ...(quotaRejected(b) && { rejected: true }),
         usedPercent: Number.isFinite(b.remainingFraction) ? Math.max(0, Math.min(100, Math.round((1 - b.remainingFraction) * 100))) : null,
         resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined });
     }

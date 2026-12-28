@@ -1,4 +1,4 @@
-import { resolveContextWindow, type ContextWindowSource, type EngineContextUsage, type EngineError, type EngineModel, type EngineUsage, type QuotaWindow } from '@cosyee/shared';
+import { quotaRejected, resolveContextWindow, type ContextWindowSource, type EngineContextUsage, type EngineError, type EngineModel, type EngineUsage, type QuotaWindow } from '@cosyee/shared';
 import type { Json } from './resources.js';
 
 const number = (n: unknown) => typeof n === 'number' && Number.isFinite(n) ? n : null;
@@ -33,14 +33,15 @@ export function quotaFrom(raw: Json): QuotaWindow[] | null {
     for (const l of limits.limits) {
       if (typeof l.kind !== 'string') continue;
       const model = l.scope?.model;
-      windows.push({ id: l.kind + (model?.id ? ':' + model.id : ''),
+      const scope = l.kind === 'weekly_scoped' ? model?.id ?? model?.display_name : undefined;
+      windows.push({ id: l.kind + (scope ? ':' + scope : ''), ...(quotaRejected(l) && { rejected: true }),
         label: model?.display_name ?? model?.id ?? l.kind, usedPercent: number(l.percent),
         resetsAt: timestamp(l.resets_at) });
     }
   } else {
     for (const id of ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet']) {
       const l = limits[id];
-      if (l) windows.push({ id, label: id, usedPercent: number(l.utilization), resetsAt: timestamp(l.resets_at) });
+      if (l) windows.push({ id, label: id, ...(quotaRejected(l) && { rejected: true }), usedPercent: number(l.utilization), resetsAt: timestamp(l.resets_at) });
     }
   }
   return windows.length ? windows : null;

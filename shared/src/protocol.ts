@@ -1550,6 +1550,7 @@ export interface ComponentSummary {
 /** Antigravity 一条额度窗口（同组模型共享）：window = '5h' | 'weekly' | 其它原样透传 */
 export interface AgyQuotaBucket {
   window: string;
+  rejected?: boolean;
   /** 已用百分比 0–100（agy 给的是剩余比例，这里换算成已用，与 Claude 额度一致） */
   percent: number;
   severity: UsageSeverity;
@@ -1769,6 +1770,7 @@ export type CodexLoginMethod = 'chatgpt' | 'deviceAuth' | 'apiKey';
 
 /** Codex 一个限额窗口（primary = 短窗口如 5h，secondary = 长窗口如每周） */
 export interface CodexQuotaWindow {
+  rejected?: boolean;
   /** 已用百分比 0–100 */
   usedPercent: number;
   /** 窗口时长（分钟）；未知为 null */

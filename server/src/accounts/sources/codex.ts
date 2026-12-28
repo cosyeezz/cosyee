@@ -7,6 +7,7 @@ import { check, list, nullable, percent, record, text, time } from './validation
 function codexWindow(value: CodexQuotaWindow): CodexQuotaWindow {
   record(value);
   return {
+    ...(value.rejected === true && { rejected: true }),
     usedPercent: percent(value.usedPercent), windowMins: nullable(value.windowMins, time),
     resetsAt: nullable(value.resetsAt, time),
   };
