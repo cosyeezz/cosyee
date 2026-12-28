@@ -762,6 +762,78 @@ it.each([false, true])('多候选仅重验早到的获选账号，五秒内重�
   expect(calls).toHaveBeenCalledTimes(3);
 });
 
+async function aggregate(ids: string[]) {
+  const { accounts, quota } = await subscription('隔离');
+  const source = accounts.quotaSource(key, true)!;
+  const verified = new Map(ids.map(id => [id, {}]));
+  // 原址变更不会主动清除已发出的证明，必须再验才能发现。
+  const valid = new Map(verified);
+  vi.spyOn(accounts, 'quotaSource').mockImplementation(k => ({ ...source, verified: verified.get(k.id) }));
+  const fresh: string[] = [];
+  const verify = vi.spyOn(accounts, 'verifyIsolated');
+  vi.useFakeTimers();
+  const run = (wait: (id: string) => Promise<void> | undefined) => {
+    verify.mockImplementation(async (k, force) => {
+      if (force) {
+        fresh.push(k.id);
+        const gate = wait(k.id);
+        if (gate) await gate;
+      }
+      return valid.get(k.id);
+    });
+    return quota.advice(ids, peek => ids.filter(id => peek({ ...key, id }).querySucceeded));
+  };
+  return { valid, fresh, run };
+}
+
+it('双候选聚合也重验首轮最后完成者，剔除刷新挂起期间失效的账号', async () => {
+  const { valid, fresh, run } = await aggregate(['a', 'b']);
+  const gate = deferred<void>();
+  const pending = run(() => gate.promise);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(fresh).toEqual(['a', 'b']);
+  valid.delete('b');
+  gate.resolve();
+  expect(await pending).toEqual(['a']);
+});
+
+it('三候选聚合剔除先完成刷新、等待慢同伴时失效的账号', async () => {
+  const { valid, fresh, run } = await aggregate(['a', 'b', 'c']);
+  const gate = deferred<void>();
+  const pending = run(id => id === 'b' ? gate.promise : undefined);
+  await vi.advanceTimersByTimeAsync(80);
+  expect(fresh).toEqual(['a', 'b', 'c']);
+  valid.delete('a');
+  gate.resolve();
+  expect(await pending).toEqual(['b', 'c']);
+  expect(fresh.slice(3).sort()).toEqual(['a', 'b', 'c']);
+});
+
+it('聚合快速并跑即使微任务层数不同也只强制刷新一轮', async () => {
+  const ids = ['a', 'b', 'c'];
+  const { fresh, run } = await aggregate(ids);
+  expect(await run(id => id === 'b' ? Promise.resolve() : undefined)).toEqual(ids);
+  expect(fresh).toEqual(ids);
+});
+
+it('聚合收敛刷新共用入口五秒预算，迟到证明不放行', async () => {
+  const { fresh, run } = await aggregate(['a', 'b']);
+  const slow = deferred<void>(), tail = deferred<void>();
+  const done = vi.fn();
+  const pending = run(id => fresh.length > 2 ? tail.promise : id === 'b' ? slow.promise : undefined);
+  void Promise.resolve(pending).then(done);
+  await vi.advanceTimersByTimeAsync(4900);
+  slow.resolve();
+  await vi.advanceTimersByTimeAsync(99);
+  expect(fresh).toHaveLength(4);
+  expect(done).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(done.mock.calls).toEqual([[[]]]);
+  tail.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(done).toHaveBeenCalledTimes(1);
+});
+
 it('隔离停止建议立即显示，五秒超时不放行', async () => {
   const { quota } = await subscription('隔离');
   const gate = deferred<void>();

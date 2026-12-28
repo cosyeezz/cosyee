@@ -99,7 +99,22 @@ export class QuotaService {
           id = selected(result);
         }
       } else {
-        await Promise.all([...proofs.keys()].filter(id => id !== last).map(id => verify(id, true)));
+        const members = [...proofs.keys()];
+        let boundary: number | undefined;
+        let first = true;
+        const completed = await Promise.all(members.map(async id => {
+          await verify(id, true);
+          const at = performance.now();
+          if (first) {
+            first = false;
+            // 从 Promise 回调排入 nextTick，等本批微任务排空，避免把快返回的时间差当作挂起。
+            process.nextTick(() => { boundary = performance.now(); });
+          }
+          return at;
+        }));
+        if (!expired && proofs.size > 1 && completed.some(at => boundary !== undefined && at >= boundary)) {
+          await Promise.all([...proofs.keys()].map(id => verify(id, true)));
+        }
         if (!expired) result = pick();
       }
     };
