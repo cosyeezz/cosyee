@@ -693,7 +693,17 @@ it('换号恢复失败保留意图，不留下待接管标记阻挡后续同步'
   expect(f.received()).toEqual(['旧队尾']);
 });
 
-it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩'])('%s不由普通压缩恢复开轮', async blocked => {
+it('永久删除时撤销锁定后到达的待接管登记', async () => {
+  const { h } = await idleHost();
+  const purge = await h.manager.preparePurge([second]);
+  try {
+    h.manager.coordinator.pendingFlows.set(second, new Set(['switch']));
+    purge.remove(second);
+    expect(h.manager.coordinator.pendingFlows.has(second)).toBe(false);
+  } finally { purge.release(); }
+});
+
+it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩', '记录被替换'])('%s不由普通压缩恢复开轮', async blocked => {
   const { h, f, box } = await idleHost();
   box.applyHoldSync(SID, 'compact');
   await box.accept({ sessionId: SID, messageId: second, text: '队尾', mode: 'later', config: CONFIG });
@@ -704,6 +714,14 @@ it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩'])
   await h.close();
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
+  if (blocked === '记录被替换') {
+    const recovery = n.manager.coordinator.recovery;
+    const defer = recovery['deferResume'].bind(recovery);
+    recovery['deferResume'] = (id, index, run) => {
+      n.store.writeCompaction(id, { id: second, stage: 'compact', origin: 'manual', attempt: 1, resume: false, startedAt: 2 });
+      return defer(id, index, run);
+    };
+  }
   if (blocked === '停止') n.stops.set(SID, { kind: 'fatal', reason: '已停止', attempts: 0, state: 'stopped', at: 1 });
   if (blocked === '待回应') n.store.save({ ...n.store.get(SID)!, requests: [{ kind: 'question', requestId: 'q', at: 1, questions: [] }] });
   if (blocked === '已删除') n.state.state.deleted[SID] = { cwd: n.cwd, title: 'test', deletedAt: 1 };
@@ -711,6 +729,7 @@ it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩'])
   await n.mainMailbox.start();
   expect(n.manager['runners'].has(SID)).toBe(false);
   expect(n.manager.coordinator.recovery['pendingResume'].has(SID)).toBe(false);
+  if (blocked === '记录被替换') expect(n.store.readCompaction(SID)).toMatchObject({ id: second });
   expect(n.dual.local.mailbox.holdReasons(SID)).toContain('compact');
   expect(f.received()).toEqual([]);
 });

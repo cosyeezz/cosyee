@@ -95,7 +95,7 @@ it('回退开始后新受理的消息保留，解扣后只发送一次', async (
   expect(f.received()).toEqual(['回退后继续']);
 });
 
-it.each(['迟到确认', '先放行恢复许可', '断电重启', '旧意图缺名单'])('回退结果不确定，%s仍只作废开始时的旧编号', async mode => {
+it.each(['迟到确认', '重新签发重启许可', '先放行恢复许可', '断电重启', '旧意图缺名单'])('回退结果不确定，%s仍只作废开始时的旧编号', async mode => {
   const h = await talk();
   const box = h.dual.local.mailbox;
   box.setFlowHolds(SID, new Set(['restart']));
@@ -123,6 +123,15 @@ it.each(['迟到确认', '先放行恢复许可', '断电重启', '旧意图缺�
     await until(() => f.received().includes('新消息'), '重启后未自动放行新消息');
     await idle(next);
     expect(users(next)).toEqual([M(1), M(5)]);
+  } else if (mode === '重新签发重启许可') {
+    for (const item of h.store.pending(SID, true)) h.store.updatePending(SID, item, { ...item, state: 'held', heldReason: 'restart' });
+    const stale = box.recoveryPermit(SID, () => session);
+    expect(stale).toBeDefined();
+    await h.manager['runners'].get(SID)!.initInfo!();
+    expect(stale!()).toBe(false);
+    expect(box.holdReasons(SID)).not.toContain('restart');
+    expect(h.store.pending(SID, true).map(item => item.messageId)).toEqual([M(5)]);
+    box['delivery'].prepare = prepare;
   } else if (mode === '旧意图缺名单') {
     const { discard: _discard, ...legacy } = h.store.intents<{ discard: string[] }>('rewind')[0]!.data;
     h.store.intent(SID, 'rewind', 'started', legacy);

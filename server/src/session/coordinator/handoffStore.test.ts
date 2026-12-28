@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { TurnEndInfo } from '../../claude/runnerTypes.js';
 import { saveHandoffNote } from './handoffNote.js';
-import { HandoffStore, legacyHandoffRecovery, type HandoffRecord } from './handoffStore.js';
+import { HandoffStore, legacyHandoffRecovery, readOccupied, type HandoffRecord } from './handoffStore.js';
 
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 const target = { engine: 'claude', account: 'a', model: 'one', effort: 'high' } as const;
@@ -106,6 +106,35 @@ it('新回合作废说明，清理来源不影响其他记录', () => {
   store.purge('s');
   expect(store.unfinished()).toEqual([other]);
   expect(store.begin('s', 'r').id).not.toBe(start.id);
+});
+
+it('缺库冷读没有占用，删除目标也清掉来源的关联记录', () => {
+  expect(readOccupied(file())).toEqual(new Set());
+  const { store } = open();
+  const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
+  const other = store.begin('other', 'r');
+  store.purge(saved.targetS!);
+  expect(store.unfinished()).toEqual([other]);
+});
+
+it('重选目标清除上次错误、收起和提醒标志', () => {
+  const { store } = open();
+  const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
+  store.notified(store.advance(saved, 'failed')!);
+  store.dismiss('s');
+  const old = store.unfinished()[0]!;
+  expect(old).toMatchObject({ error: expect.any(String), dismissed: true, notified: true });
+  const next = store.retarget(old, changed)!;
+  expect([next.error, next.dismissed, next.notified]).toEqual([undefined, undefined, undefined]);
+});
+
+it('扫描后同状态版本推进，损坏快照不能作废新记录', () => {
+  const { store, db } = open();
+  const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
+  const stale = db.prepare('SELECT * FROM handoffs').get()!;
+  const next = store.retarget(saved, changed);
+  expect(store['readOrInterrupt']({ ...stale, data: '{' })).toBeUndefined();
+  expect(store.unfinished()).toEqual([next]);
 });
 
 it('旧版已受理记录没有说明也能补确认，多余字段不影响读取', () => {
