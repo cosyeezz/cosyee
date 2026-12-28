@@ -172,10 +172,23 @@ it('回退单独推进序号并唤醒等待，不依赖后续用量事件', asyn
   await restart(async ({ s }) => {
     const { stream } = s;
     const seq = stream.seq;
-    const next = stream.events({ epoch: stream.epoch, seq }).next();
-    stream.rewound(null, []);
-    expect(stream.seq).toBe(seq + 1);
-    expect((await next).value).toMatchObject({ kind: 'snapshot', seq: seq + 1, data: { state: { lastTurn: null } } });
+    const ac = new AbortController();
+    const events = stream.events({ epoch: stream.epoch, seq }, ac.signal);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const next = events.next();
+      stream.rewound(null, []);
+      expect(stream.seq).toBe(seq + 1);
+      const result = await Promise.race([
+        next, new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), 400); }),
+      ]);
+      expect(result).not.toBe('timeout');
+      expect(result).toMatchObject({ value: { kind: 'snapshot', seq: seq + 1, data: { state: { lastTurn: null } } } });
+    } finally {
+      clearTimeout(timer);
+      ac.abort();
+      await events.return(undefined);
+    }
   });
 });
 

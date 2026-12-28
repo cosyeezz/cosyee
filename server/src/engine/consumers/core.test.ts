@@ -114,9 +114,8 @@ it.each(['事件', '排队快照', '重连', '已结束', '已知轮'])('waitFor
   ];
   vi.spyOn(binding.session, 'events').mockImplementation(async function* () { yield* events as EngineEvent[]; });
   const seen: string[] = [];
-  const result = await waitForTurn(binding, 'more', mode === '已知轮' ? { state: 'steered', turnId: 't' } : { state: 'queued' },
-    { onEvent: e => seen.push(`${e.turnId}:${e.kind}`) });
-  expect(result).toMatchObject({ turnId: 't', outcome: 'ok' });
+  await expect(waitForTurn(binding, 'more', mode === '已知轮' ? { state: 'steered', turnId: 't' } : { state: 'queued' },
+    { onEvent: e => seen.push(`${e.turnId}:${e.kind}`) })).resolves.toMatchObject({ turnId: 't', outcome: 'ok' });
   expect(seen).toEqual(mode === '已结束' ? [] : [
     ...(mode === '已知轮' ? [] : [mode === '重连' ? 'undefined:snapshot' : 't:message']), 't:message', 't:turn.end',
   ]);
