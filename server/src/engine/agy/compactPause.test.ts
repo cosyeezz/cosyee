@@ -64,7 +64,8 @@ async function compactTurn(before = 162349, command = '/compact') {
 }
 
 it.each([true, false])('publishes a single compact boundary inside a live prompt, usage first: %s', async usageFirst => {
-  const { sample, start, boundaries, driver, engine, replies, hooks, write } = await compactTurn();
+  const { sample, start, boundaries, driver, engine, replies, hooks, write, due } = await compactTurn();
+  due.mockReturnValue(false);
   sample(276334);
   if (usageFirst) sample(47290);
   else start();
@@ -88,6 +89,39 @@ it.each([true, false])('publishes a single compact boundary inside a live prompt
   await tick();
   expect(hooks.onTurnEnd.mock.calls[1][0]).toMatchObject({ compactedInTurn: true, resumedAfterCompact: true });
   expect(boundaries()).toHaveLength(1);
+});
+
+it('rearms after an in-turn compact, ignores replay, and pauses once per fresh threshold crossing', async () => {
+  const { sample, start, driver, engine, replies, hooks, write, boundaries, onContext, due } = await compactTurn(322316);
+  due.mockImplementation(() => (onContext.mock.calls.at(-1)?.[0] ?? 0) >= 150000);
+  for (let cycle = 1; cycle <= 2; cycle++) {
+    sample(338260);
+    sample(59907);
+    start();
+    driver.current.update({ sessionUpdate: 'tool_call_update', toolCallId: 'business', status: 'completed' });
+    sample(338260);
+    sample(cycle === 1 ? 322316 : 310866);
+    await tick();
+    expect(boundaries()).toHaveLength(cycle);
+    expect(write).toHaveBeenCalledTimes(cycle - 1);
+    expect(onContext).toHaveBeenLastCalledWith(59907, 1000000);
+    start('read', 'next');
+    sample(310866 + cycle - 1);
+    await tick();
+    expect(write).toHaveBeenCalledTimes(cycle - 1);
+    driver.current.update({ sessionUpdate: 'tool_call_update', toolCallId: 'next', status: 'completed' });
+    await tick();
+    expect(write).toHaveBeenCalledTimes(cycle);
+    replies[cycle]({ stopReason: 'cancelled' });
+    await tick();
+    expect(hooks.onTurnEnd.mock.calls[cycle][0]).toMatchObject({
+      ok: true, pausedForCompact: true, compactedInTurn: true, resumedAfterCompact: true,
+    });
+    if (cycle === 1) {
+      engine.send('/compact', config, undefined, undefined, 'compact-request');
+      await tick();
+    }
+  }
 });
 
 it.each(['zero', 'no baseline', 'window', 'model', 'relative', 'absolute', 'summary', 'ordinary', 'cancel', 'error',

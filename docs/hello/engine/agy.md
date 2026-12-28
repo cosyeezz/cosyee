@@ -28,6 +28,7 @@ paths:
 
 - 受管主会话在 hook 网关异常时可能绕过工具门控 → agy 1.5.30 对缺省 `decision`（`{}`）默认放行 → 主 hook 在受管 `PreToolUse` 改为 fail-closed 返回 `deny`，非受管会话与非 `PreToolUse` 事件仍回 `{}`（accounts/agy-env.ts:265-298、engine/agy/fake.mjs:15-17）。
 - 用量已降却显示压缩超时：AGY 能在同一 ACP prompt 内压缩并恢复工具。只在明确压缩轮、同模型同窗口、真实 usage_update 较压缩前下降至少 40% 且减少至少 32000、并有业务工具时，提前发一次带 resumed_in_turn 和 post_tokens 的 compact_boundary。账本分摊值和摘要请求峰值不能作为判据。没有复合信号仍走原轮末确认。
+- 同轮第二次越线：恢复业务后退出压缩态并清掉旧用量资格，仍保留上次已压缩的历史标记。忽略压缩前基线和摘要用量回放；新的真实用量越线后，工具间隙和自然轮末均能再次触发。不能把“本轮曾压缩”当成“仍在压缩”。
 - 长工具轮超过阈值仍不压缩：原先仅成功轮末消费 due，轮中追加会延长同一轮。安全点与取消竞态测试见 engine/agy/compactPause.test.ts；压缩后队列和续跑测试见 engine/manager.test.ts。
 - 右栏显示 `0 / 0 0%` 和「15 个工具 · 15 已停用」→ 接入时 onContext 只用于压缩判断，空工具数组又与 Claude 停用名单合并 → 已统一按引擎过滤 `disabledTools` 并用静态/实测目录组装（claude/manager.ts:4553-4601）。
 

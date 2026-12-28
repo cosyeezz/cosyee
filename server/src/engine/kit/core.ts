@@ -968,7 +968,7 @@ export class EngineCore {
   /** 仅允许 Manager 在轮末用 reclaimStdinQueued 收回的消息留队。 */
   protected canPauseForCompact(): boolean {
     return this.alive && this.status === 'running' && !this.limbo && !this.interrupted &&
-      !this.draining && !this.holdingForRestart && !this.compressionTurn && !this.compacted && !this.compactRequested &&
+      !this.draining && !this.holdingForRestart && !this.compressionTurn && (!this.compacted || this.resumedAfterCompact) && !this.compactRequested &&
       !this.activeToolUses.size && !this.prompts.length && !this.injected.size &&
       this.awaited === this.independentJobs && this.delegates === this.independentJobs && !this.persistent &&
       this.queue.every(q => !q.held && this.pending.has(q.id) && !this.pending.get(q.id)?.origin);

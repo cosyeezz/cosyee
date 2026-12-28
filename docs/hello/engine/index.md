@@ -1,6 +1,6 @@
 - 引擎接入/MainEngine/kit/TodoWrite/MCP/并行补参/摘要历史 → kit.md
 - 绑定/nativeId/配置校验恢复 → binding.md
-- Agy/ACP/工具封禁/hook/模型重试/权限/工具间隙压缩续跑 → agy.md
+- Agy/ACP/工具封禁/hook/模型重试/权限/工具间隙压缩续跑/同轮再压缩 → agy.md
 - Pi/RPC/压缩超时交接/用量/思考强度/模型能力/扩展/WS/分支 → pi.md
 - Codex/shell/分支回退/压缩/MCP/审批/续接/子代理/强度 → codex.md
 - 选引擎/账号记忆/模型刷新/caps → frontend.md

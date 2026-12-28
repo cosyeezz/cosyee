@@ -3976,7 +3976,9 @@ export class Manager {
     }
 
     try {
-      if (info?.pausedForCompact && info.ok && !info.interrupted && !info.compactedInTurn && !deferReason &&
+      // AGY 同轮恢复后，之前的压缩边界已结算，不能挡住后续新用量触发的下一次压缩。
+      const canCompactAgain = !info?.compactedInTurn || (runner.engine === 'agy' && info.resumedAfterCompact === true);
+      if (info?.pausedForCompact && info.ok && !info.interrupted && canCompactAgain && !deferReason &&
           runner.engine === 'agy' && runner.alive && this.runners.get(id) === runner) {
         const held = this.takePausedQueue(id, runner, cwd);
         // 暂停已确认，不再依赖 cancel 回执中可能变化的用量。此时任务尚未完成。
@@ -3985,7 +3987,7 @@ export class Manager {
         return;
       }
       if (this.compression.startDue(id,
-        () => runner.caps?.compact === 'host' && !!info?.ok && !info.compactedInTurn && !idleTurn &&
+        () => runner.caps?.compact === 'host' && !!info?.ok && canCompactAgain && !idleTurn &&
           runner.canReset() && !this.activeHandoffs.has(id) && !this.isHolding(id) && !this.isDraining(id) && !this.shuttingDown,
         () => this.startCompactCheck(id, cwd, runner.config, { origin: 'threshold', held: [] }),
       )) return;

@@ -35,6 +35,15 @@ export type ContextSample = { used: number; window: number; model: string };
 export class Turn {
   context?: ContextSample;
   resumedInTurn = false;
+  private readonly compactSamples = new Set<number>();
+
+  /** 保留本轮曾经压缩的事实；下一次暂停必须等恢复后新的用量。 */
+  resumeAfterCompact(): void {
+    this.resumedInTurn = true;
+    this.hasContext = false;
+  }
+
+  get compacting(): boolean { return this.compact && !this.resumedInTurn; }
   private businessTool = false;
   private model: string;
   pending = 0;
@@ -63,6 +72,7 @@ export class Turn {
 
   constructor(sessionId: string, model: string, readonly compact: boolean,
     private emit: (e: EngineEvent) => void, private sink?: UsageSink, private beforeCompact?: ContextSample) {
+    if (compact && beforeCompact) this.compactSamples.add(beforeCompact.used);
     this.model = model;
     this.adapter = new AgyUsageAdapter({ sessionId, model });
   }
@@ -124,6 +134,10 @@ export class Turn {
         break;
       }
       case 'usage_update':
+        // 账本已在上方接收原始事件；旧摘要请求的回放不能覆盖恢复后的用量或再次置 due。
+        if (this.resumedInTurn && (!Number.isSafeInteger(u.used) || u.used <= 0 ||
+            !Number.isSafeInteger(u.size) || u.size <= 0 || this.compactSamples.has(u.used))) return;
+        if (this.compacting && u.used > 0) this.compactSamples.add(u.used);
         this.context = Number.isSafeInteger(u.used) && u.used > 0 && Number.isSafeInteger(u.size) && u.size > 0
           ? { used: u.used, window: u.size, model: this.model } : undefined;
         if (u.size) this.size = u.size;

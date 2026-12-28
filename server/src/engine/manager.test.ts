@@ -703,6 +703,20 @@ it('AGY 同一个 prompt 内已恢复业务时立即结算压缩，五分钟后�
   } finally { vi.useRealTimers(); }
 });
 
+it.each([true, false])('AGY 同轮恢复后再次越线，允许重新整理（主动暂停=%s）', pausedForCompact => {
+  const { end, send, init } = pausedAgy();
+  end();
+  init.hooks.onEvent({ type: 'system', subtype: 'compact_boundary',
+    compact_metadata: { post_tokens: 59907, resumed_in_turn: true } });
+  expect(init.shouldPauseForCompact()).toBe(false);
+  init.compression.usage(310866, 1000000);
+  expect(init.shouldPauseForCompact()).toBe(true);
+  end({ compactedInTurn: true, resumedAfterCompact: true, pausedForCompact });
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(send.mock.calls[2]?.[4]).toMatchObject({ origin: 'compact-check' });
+  expect(!!manager['compactFlows'].get(id)?.pausedTask).toBe(pausedForCompact);
+});
+
 it('AGY 暂停前未送出的追加在压缩成功后只投递一次，替代继续', () => {
   const { end, send, init } = pausedAgy(true);
   end();

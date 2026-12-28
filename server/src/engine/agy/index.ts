@@ -92,7 +92,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     super({ ...opts, engine: 'agy', inputSources: () => this.startInputSources(), driver: {
       deliver: (text, delivery) => this.submit(text, delivery),
       cancel: () => this.cancelTurn(),
-      canSteer: () => this.connected && !!this.current && (!this.current.compact || this.current.resumedInTurn) && !this.current.error &&
+      canSteer: () => this.connected && !!this.current && !this.current.compacting && !this.current.error &&
         !this.current.compactCancel,
       setConfig: config => {
         if (!this.startup) return;
@@ -412,7 +412,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private checkCompactBoundary(turn: Turn) {
     // ACP cancel 针对整个 session。所有未结束的插话必须已经写出，不能取消仍在组装的输入。
     const safe = () => this.current === turn && this.connected && !this.closing && !this.proc?.closed &&
-      !turn.compact && !turn.compactCancel && !turn.cancelled && !turn.error && turn.hasContext && !this.compactedContext &&
+      !turn.compacting && !turn.compactCancel && !turn.cancelled && !turn.error && turn.hasContext && !this.compactedContext &&
       turn.inFlight > 0 && turn.pending === turn.inFlight && turn.toolCompleted && !turn.tools.size && this.phase === 'tool-boundary' &&
       this.opts.shouldPauseForCompact?.() && this.canPauseForCompact() && !this.mcp?.runningTools().length;
     if (!safe()) return;
@@ -493,7 +493,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     const after = turn.resumedContext(this.config.model);
     if (after === undefined || agyModelNotReady(turn.answer) || agyUpstreamError(turn.answer) ||
         agyQuotaError(turn.answer, { id: this.accountId ?? 'default', dir: this.extra.accountDir })) return;
-    turn.resumedInTurn = true;
+    turn.resumeAfterCompact();
     this.publishCompact(after);
     this.flushSteers();
   }
@@ -530,9 +530,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
       this.emit({ type: 'rateLimit', text: turn.answer, ...reset });
       stopped = { kind: 'rate_limit', reason: quota, ...reset };
     } else if (error) stopped = { kind: 'fatal', reason: error };
-    const compactOk = turn.compact && !error && !turn.cancelled && turn.gotResult &&
+    const compactOk = turn.compacting && !error && !turn.cancelled && turn.gotResult &&
       turn.reason === 'end_turn' && turn.answer.trim().length > 0 && !turn.answer.trimStart().startsWith('⚠');
-    if (compactOk && !turn.resumedInTurn) this.publishCompact();
+    if (compactOk) this.publishCompact();
     for (const id of turn.tools) this.emit({ type: 'toolEnd', id, output: error ?? 'cancelled', isError: true });
     this.emit({ type: 'turnEnd', stopReason: turn.cancelled ? 'cancelled' : turn.reason, error });
     void this.historyPending.then(() => {
@@ -561,7 +561,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
         this.extra.onContext?.(used, window);
       }
     }
-    if ((event.type === 'usage' || event.type === 'toolStart') && this.current?.compact && !this.current.resumedInTurn) {
+    if ((event.type === 'usage' || event.type === 'toolStart') && this.current?.compacting) {
       this.checkCompactResume(this.current);
     }
     if (event.type === 'toolStart' && /(^|[_.:])delegate$/.test(event.name)) this.mcp?.delegateStart(event.id);
