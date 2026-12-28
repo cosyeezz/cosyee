@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -20,12 +21,17 @@ const token = 'test-only';
 const refresh = '/api/accounts/refresh';
 let server: http.Server;
 let db: AccountDatabase;
+let root: string | undefined;
 
 async function serve() {
   db = new AccountDatabase({ file: ':memory:' });
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-snapshot-route-'));
   for (const { family, id } of [key, other]) {
-    db.write([{ op: 'add', family, account: { id, dir: path.join(os.tmpdir(), family, id), label: '', createdAt: 1 } }]);
+    const dir = path.join(root, family, id);
+    fs.mkdirSync(dir, { recursive: true });
+    db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '', createdAt: 1 } }]);
   }
+  await db.directoriesReady();
   const index = new AccountSnapshotIndex(db.snapshot());
   const frames: AccountDelta[] = [];
   db.subscribe(event => {
@@ -85,7 +91,7 @@ it('轮末按会话绑定分账号、分引擎采集；拒绝未知、未登录�
   const record = vi.fn();
   const accounts = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
     families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
-    sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => true }, agy: source, codex: source,
+    sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: id => db.get({ ...key, id })?.generation, observeStatus: async () => true }, agy: source, codex: source,
       pi: source, codebuddy: source, dsh: source }, usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
   const generation = (id: string) => db.get({ ...key, id })?.generation;
   const wire = wireQuota(accounts, () => true, generation, session => ({ engine: session === 'local' ? 'claude' : session,
@@ -121,6 +127,12 @@ afterEach(async () => {
   }
   db?.close();
   vi.restoreAllMocks();
+  if (root) {
+    expect(path.dirname(root)).toBe(path.resolve(os.tmpdir()));
+    expect(path.basename(root)).toMatch(/^cosyee-snapshot-route-/);
+    fs.rmSync(root, { recursive: true, force: true });
+    root = undefined;
+  }
 });
 
 it('轮末仅接受本机界面的单个会话编号，不接受指定账号或强刷，旧接口已移除', async () => {

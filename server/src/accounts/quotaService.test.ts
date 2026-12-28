@@ -553,6 +553,62 @@ it('八路目录核验释放和续排，超时允许迟到成功', async () => {
   await vi.waitFor(() => expect(db.get(target)?.directoryPlace).toBeUndefined());
 });
 
+it('目录撤销归还名额，旧任务收尾不删除恢复后的检查，迟到解析最多十六路', async () => {
+  const { dir, db } = fixture();
+  const target = { ...key, id: 'slot0' };
+  const gates = Array.from({ length: 17 }, () => deferred<string>());
+  const homes = gates.map((_, i) => path.join(dir, 'slot' + i));
+  const started: string[] = [];
+  const real = fs.promises.realpath;
+  vi.spyOn(fs.promises, 'realpath').mockImplementation(async file => {
+    const i = homes.indexOf(String(file));
+    if (i < 0) return real(file);
+    started.push(String(file));
+    return gates[i]!.promise;
+  });
+  vi.useFakeTimers();
+  try {
+    const adds = homes.map((home, i) => ({ op: 'add' as const, family: key.family,
+      account: { id: 'slot' + i, dir: home, createdAt: 1, label: '' } }));
+    db.write([adds[0]!]);
+    const old = db.directoryReady(target);
+    db.write([{ op: 'remove', key: target, at: 2 }]);
+    db.write([{ op: 'restore', key: target }]);
+    const current = db.directoryReady(target);
+    expect(current).toBeDefined();
+    await old;
+    expect(db.directoryReady(target)).toBe(current);
+    db.write(adds.slice(1));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(started).toEqual(homes.slice(0, 16));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(started).toHaveLength(16);
+    gates[0]!.reject(new Error('迟到失败'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(started).toEqual(homes);
+  } finally {
+    gates.forEach(gate => gate.resolve(dir));
+    await vi.advanceTimersByTimeAsync(0);
+    vi.useRealTimers();
+  }
+});
+
+it('目录缺失的手动补验从触发起节流三十秒', async () => {
+  const { dir, db } = fixture();
+  const target = { ...key, id: 'missing' };
+  db.write([{ op: 'add', family: key.family, account: { id: target.id, dir: path.join(dir, target.id), createdAt: 1, label: '' } }]);
+  await db.directoryReady(target);
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  expect(db.retryDirectory(target)).toBe(true);
+  await db.directoryReady(target);
+  clock.mockReturnValue(now + 29_999);
+  expect(db.retryDirectory(target)).toBe(false);
+  clock.mockReturnValue(now + 30_000);
+  expect(db.retryDirectory(target)).toBe(true);
+  await db.directoryReady(target);
+});
+
 it('超时后同编号恢复，旧结果不能放行新任务', async () => {
   const { db, dir } = await subscription('本机');
   const target = { ...key, id: 'again1' }, home = path.join(dir, target.id);
@@ -590,14 +646,22 @@ it('目录写锁跨首次重试，解锁后自动提交', async () => {
   try {
     db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
     lock.exec('BEGIN IMMEDIATE');
+    vi.useFakeTimers();
     await db.directoriesReady();
     expect(db.get(key)?.directoryPlace).toBe('invalid');
-    await new Promise(resolve => setTimeout(resolve, 400));
-    expect(db.get(key)?.directoryPlace).toBe('invalid');
+    for (const delay of [250, 500, 1000, 2000, 4000, 8000, 16000, 30000]) {
+      const start = Date.now();
+      await vi.advanceTimersToNextTimerAsync();
+      expect(Date.now() - start).toBe(delay);
+      expect(db.get(key)?.directoryPlace).toBe('invalid');
+    }
     lock.exec('ROLLBACK');
-    await vi.waitFor(() => expect(db.placeOf(key)).toBe('host'), { timeout: 2500 });
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(db.get(key)?.directoryPlace).toBe('invalid');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(db.placeOf(key)).toBe('host');
     expect(db.get(key)?.directoryPlace).toBeUndefined();
-  } finally { lock.close(); db.close(); }
+  } finally { vi.useRealTimers(); lock.close(); db.close(); }
 });
 
 it.each([false, true])('别名初验失败重启保留推断与显式选择：%s', async explicit => {
@@ -664,6 +728,69 @@ it('目录失败拒绝运行，重启补验；关闭后不提交', async () => {
   await again.directoriesReady();
   expect(again.placeOf(key)).toBe('host');
   again.close();
+});
+
+it('隔离绑定未变但完整采样推进也撤销旧证明', async () => {
+  const { accounts, db, collect } = await subscription('隔离');
+  const proof = await accounts.verifyIsolated(key);
+  expect(proof).toBeDefined();
+  const before = db.get(key)!.observation!;
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+  expect(await collect()).toBe(true);
+  const after = db.get(key)!.observation!;
+  expect(after.quotaBinding).toBe(before.quotaBinding);
+  expect(after.quota.fullAt).toBeGreaterThan(before.quota.fullAt!);
+  expect(accounts.quotaSource(key)?.verified).toBeUndefined();
+});
+
+it('隔离目录受阻即使保有采样绑定也不发起凭据核验', async () => {
+  const { db, accounts, dir } = await subscription('隔离');
+  const target = { ...key, id: 'blocked' }, at = Date.now();
+  db.write([{ op: 'add', family: key.family, place: 'vm', directoryPlace: 'invalid',
+    account: { id: target.id, dir: path.join(dir, target.id), label: '', createdAt: 1 } },
+  { op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' },
+    quotaBinding: db.get(key)!.observation!.quotaBinding, quota: { kind: 'claude', info: sample(at) } } }]);
+  expect(accounts.quotaSource(target)).toMatchObject({ isolated: true, blocked: true });
+  expect(accounts.verifyIsolated(target, true)).toBeUndefined();
+});
+
+it('隔离强制核验立即撤证并阻塞，旧检查结束不能解除新检查的阻塞', async () => {
+  const { accounts } = await subscription('隔离');
+  expect(await accounts.verifyIsolated(key)).toBeDefined();
+  const gate = deferred<void>();
+  const stat = fs.promises.stat;
+  const first = accounts.verifyIsolated(key, true);
+  expect(accounts.quotaSource(key)?.verified).toBeUndefined();
+  expect(accounts.quotaSource(key)?.blocked).toBe(true);
+  vi.spyOn(fs.promises, 'stat').mockImplementationOnce(async (file, opts) => {
+    await gate.promise;
+    return stat(file, opts);
+  });
+  const second = accounts.verifyIsolated(key, true);
+  try {
+    expect(await first).toBeUndefined();
+    expect(accounts.verifyIsolated(key)).toBe(second);
+    expect(accounts.quotaSource(key)?.blocked).toBe(true);
+  } finally { gate.resolve(); await second; }
+  expect(accounts.quotaSource(key)?.blocked).toBe(false);
+});
+
+it('隔离账号换代后旧对象核验即使凭据未变也不签发证明', async () => {
+  const { accounts, db } = await subscription('隔离');
+  const pending = accounts.verifyIsolated(key, true);
+  expect(pending).toBeDefined();
+  db.write([{ op: 'invalidate', key }]);
+  expect(await pending).toBeUndefined();
+  expect(accounts.quotaSource(key)?.verified).toBeUndefined();
+});
+
+it('受阻来源即使完整采样仍在推荐期内也不能报告查询成功', async () => {
+  const { accounts, service } = fixture();
+  expect(service.peek(key).querySucceeded).toBe(true);
+  const source = accounts.quotaSource(key)!;
+  vi.spyOn(accounts, 'quotaSource').mockReturnValue({ ...source, blocked: true });
+  expect(service.peek(key).querySucceeded).toBe(false);
+  expect((await service.get(key)).querySucceeded).toBe(false);
 });
 
 it('隔离核验在途停荐、合并请求，旧核验不撤销新采样', async () => {
