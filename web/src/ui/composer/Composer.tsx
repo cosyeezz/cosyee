@@ -253,7 +253,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     draftTimer.current = null;
     const key = ownerRef.current.id;
     const ed = editorRef.current;
-    if (!key || !ed || writes.deleted(key)) return;
+    if (!key || !ed || ownerRef.current.inactive || writes.deleted(key)) return;
     const draft = { text: isEditorEmpty(ed) ? '' : serialize(readSegments(ed)), quotes: latest.current.quotes ?? [] };
     writeSessionDraft(key, draft);
     savedDraft.current = JSON.stringify(draft);
@@ -375,6 +375,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const take = useCallback(() => {
     const ed = editorRef.current;
     if (!ed || disabled) return null;
+    writes.activate(ownerRef.current);
     if (writes.count(ownerRef.current.id) > 0) {
       showHint('文件还在上传');
       return null;
@@ -493,13 +494,28 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       blocked: () => !!(composing.current || latest.current.disabled || latest.current.lock),
       quoted: () => !!latest.current.quotes?.length,
       uploading: setUploading,
-      save() { if (draftTimer.current) saveDraftNow(); },
-      resume() {
-        if (draftTimer.current || composing.current) return;
+      save() {
+        if (draftTimer.current || composing.current) saveDraftNow();
+        composing.current = false;
+        inputTarget.current = undefined;
+      },
+      resume(input) {
         const draft = readSessionDraft(owner.id);
+        let text = draft.text;
+        // 只有 input 没有 focus / beforeinput 时，DOM 已修改。把本次差异应用到交接后的正文。
+        if (input) {
+          const old: string = JSON.parse(savedDraft.current).text;
+          const local = serialize(readSegments(ed));
+          let start = 0, end = old.length;
+          while (start < end && old[start] === local[start]) start++;
+          const delta = local.length - old.length;
+          while (end > start && end + delta > start && old[end - 1] === local[end + delta - 1]) end--;
+          const insert = local.slice(start, end + delta);
+          text = text === old ? local : text + insert;
+        }
         savedDraft.current = JSON.stringify(draft);
         ed.innerHTML = '';
-        if (draft.text) ed.append(...textToNodes(draft.text));
+        if (text) ed.append(...textToNodes(text));
         chipifySessionRefs(ed, sessionTitleRef.current);
         highlightEditor(ed);
         relabelChips(ed);
@@ -602,6 +618,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const ed = editorRef.current;
     if (!ed) return;
     const onBeforeInput = (ev: Event) => {
+      writes.activate(ownerRef.current);
       inputTarget.current = writes.target(ed, ev as InputEvent);
       const t = (ev as InputEvent).inputType;
       if (t !== 'insertLineBreak' && t !== 'insertParagraph') return;
@@ -1284,7 +1301,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               spellCheck={false}
               data-empty={empty ? 'true' : 'false'}
               data-placeholder={lock ?? props.placeholder ?? (!running ? '输入 / 以使用命令' : touch ? '输入以插话' : 'Enter 插话 · Ctrl+Enter 排队')}
+              onFocus={() => writes.activate(ownerRef.current)}
               onInput={(e) => {
+                writes.activate(ownerRef.current, true);
                 afterChange(composing.current || (e.nativeEvent as InputEvent).isComposing === true, inputTarget.current);
                 inputTarget.current = undefined;
               }}
@@ -1294,8 +1313,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               onClick={onEditorClick}
               onMouseDown={onEditorMouseDown}
               onBlur={() => { setSlash(null); setRewindOpen(false); }}
-              onCompositionStart={() => { composing.current = true; }}
-              onCompositionEnd={() => { composing.current = false; afterChange(false); writes.flush(); }}
+              onCompositionStart={() => { writes.activate(ownerRef.current); composing.current = true; }}
+              onCompositionEnd={() => {
+                if (!composing.current) return;
+                composing.current = false;
+                afterChange(false);
+                writes.flush();
+              }}
               onDrop={(e) => e.preventDefault()}
               onDragOver={(e) => e.preventDefault()}
             />

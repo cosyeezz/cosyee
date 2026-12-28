@@ -14,9 +14,9 @@ export function textToNodes(text: string): Node[] {
 type Editor = {
   ed: HTMLElement; blocked(): boolean; quoted(): boolean; changed(target?: DictationSpan): void;
   uploading(count: number): void; hint(message: string): void;
-  save(): void; resume(): void;
+  save(): void; resume(input?: boolean): void;
 };
-export type DraftOwner = { id: string | null; detached?: boolean; notified?: boolean };
+export type DraftOwner = { id: string | null; inactive?: boolean; detached?: boolean; notified?: boolean };
 type Slot = { el: HTMLElement; setProgress(ratio: number): void; progress?: number; placed?: boolean };
 type Voice = { owner: DraftOwner; range: DictationRange; cancel(): void };
 type Change = { kind: 'text'; text: string; how?: 'append' | 'replace' | 'prefill' }
@@ -25,12 +25,11 @@ type Change = { kind: 'text'; text: string; how?: 'append' | 'replace' | 'prefil
 
 /** 每个页面一个。无编号时只认发起的那次挂载，自己的首发才可认领编号。 */
 export class DraftWrites {
-  private editors = new Map<string | null, Editor[]>();
+  private editors = new Map<string | null, (Editor & { owner: DraftOwner })[]>();
   private uploads = new Map<string | null, Set<Slot>>();
   private waiting: { owner: DraftOwner; change: Change }[] = [];
   private purged = new Set<string>();
   private voices = new Set<Voice>();
-  private anonymous?: DraftOwner;
   constructor(private notify: (message: string) => void) {}
 
   private current(id: string | null) { return this.editors.get(id)?.at(-1); }
@@ -44,24 +43,38 @@ export class DraftWrites {
     }
   }
 
-  attach(owner: DraftOwner, editor: Editor) {
+  private handoff(editor: Editor & { owner: DraftOwner }, input = false) {
+    const { owner } = editor;
     const key = owner.id;
-    if (!key) this.anonymous = owner;
     const stack = this.editors.get(key) ?? [];
     const previous = stack.at(-1);
     if (key && previous) {
       previous.save();
+      previous.owner.inactive = true;
       this.release(key, previous);
     }
-    editor.resume();
+    owner.inactive = false;
     stack.push(editor);
     this.editors.set(key, stack);
+    editor.resume(input);
     editor.uploading(this.count(key));
     this.flush();
+  }
+
+  activate(owner: DraftOwner, input = false) {
+    if (!owner.inactive) return;
+    const stack = this.editors.get(owner.id)!;
+    const index = stack.findIndex(e => e.owner === owner);
+    this.handoff(stack.splice(index, 1)[0], input);
+  }
+
+  attach(owner: DraftOwner, handlers: Editor) {
+    const editor = { ...handlers, owner };
+    this.handoff(editor);
+    const stack = this.editors.get(owner.id)!;
     return () => {
       const { id } = owner;
       owner.detached = true;
-      if (this.anonymous === owner) this.anonymous = undefined;
       const active = stack.at(-1) === editor;
       stack.splice(stack.indexOf(editor), 1);
       if (!stack.length) this.editors.delete(id);
@@ -70,6 +83,7 @@ export class DraftWrites {
       else {
         this.release(id, editor);
         const next = stack.at(-1);
+        if (next) next.owner.inactive = false;
         next?.resume();
         next?.uploading(this.count(id));
       }
@@ -79,9 +93,8 @@ export class DraftWrites {
 
   adopt(id: string) {
     const editor = this.editors.get(null);
-    if (!this.anonymous || !editor) return;
-    this.anonymous.id = id;
-    this.anonymous = undefined;
+    if (!editor) return;
+    editor.at(-1)!.owner.id = id;
     this.editors.delete(null);
     this.editors.set(id, editor);
   }

@@ -87,6 +87,33 @@ afterEach(() => {
 });
 
 describe('会话发送保护', () => {
+  it('卸载时保留外部恢复和本框防抖输入', async () => {
+    const m = mount({ sessionKey: 'merge' });
+    act(() => m.ref.current!.appendText('本地'));
+    writeSessionDraft('merge', { text: '外部', quotes: [] });
+    await m.switchTo('other');
+    expect(readSessionDraft('merge').text).toBe('外部\n本地');
+  });
+
+  it.each(['compositionstart', 'beforeinput', 'focusin'])('同编号操作前交接：%s', async type => {
+    const writes = new DraftWrites(vi.fn());
+    const m = mount({ sessionKey: type, draftWrites: writes });
+    await m.pair('both');
+    const [a, b] = m.host.querySelectorAll<HTMLElement>('.cz-composer__editor');
+    act(() => {
+      b.textContent = '别处';
+      b.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      a.dispatchEvent(new Event(type, { bubbles: true }));
+    });
+    expect(a.textContent).toBe('别处');
+    act(() => writes.restore(type, '恢复'));
+    if (type === 'compositionstart') {
+      expect(a.textContent).toBe('别处');
+      act(() => { a.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    }
+    expect(a.textContent).toBe('别处\n恢复');
+  });
+
   it.each(['timer', 'ime', 'clean', 'multi timer', 'multi ime', 'focus'])('同编号操作接手：%s', async mode => {
     const writes = new DraftWrites(vi.fn());
     writeSessionDraft(mode, { text: '原稿', quotes: [] });
@@ -106,7 +133,7 @@ describe('会话发送保护', () => {
     if (mode === 'focus') expect(a.textContent).toContain('迟到拒发');
     await m.pair('first');
     if (mode.endsWith('ime')) await compose('compositionend');
-    await act(() => window.dispatchEvent(new Event('pagehide')) && undefined);
+    await act(() => { window.dispatchEvent(new Event('pagehide')); });
     const expected = '原稿' + (['clean', 'focus'].includes(mode) ? '' : '本地') + (mode.startsWith('multi') ? '新正文' : '\n迟到拒发');
     expect(a.textContent).toBe(expected);
     expect(readSessionDraft(mode).text).toBe(expected);
