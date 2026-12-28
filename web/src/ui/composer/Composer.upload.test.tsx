@@ -5,6 +5,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { PickedItem } from '@cosyee/shared';
 import { readSessionDraft, writeSessionDraft } from './draft';
 import { DraftWrites } from './draftWrites';
+import { createChipElement } from './chipElement';
+import { createSessionChip } from './sessionChip';
+import { DictationRange } from './dictationRange';
 import { setSelectionOffsets, scanEditor } from './mdEditorDom';
 import { api } from '../../core/api';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
@@ -69,7 +72,8 @@ function mount(extra: Partial<ComposerProps>) {
     {show !== 'second' && <Composer key="first" ref={ref} {...props} />}
     {show !== 'first' && <Composer key="second" {...props} />}
   </>));
-  return { pair, block, switchTo, pasteImage, onSend, pick, ref, ed, plus, input, sendBtn, pending, chips, choose, enter, host: host! };
+  const layers = (keys: string) => act(() => root!.render(<>{[...keys].map(key => <Composer key={key} {...props} />)}</>));
+  return { layers, pair, block, switchTo, pasteImage, onSend, pick, ref, ed, plus, input, sendBtn, pending, chips, choose, enter, host: host! };
 }
 
 const file = (name: string, size = 10, type = 'text/plain') => {
@@ -191,7 +195,102 @@ describe('会话发送保护', () => {
     expect(readSessionDraft('merge').text).toBe('外部\n本地');
   });
 
-  it('同编号操作接手：底稿未变时保留仅 input 的中间替换', () => {
+  it.each(['😀', '@"/a.txt"', '会话「甲」（sessionId: 123）'])('旧框仅 input 不把 %s 的差异写入新稿', original => {
+    const writes = new DraftWrites(vi.fn());
+    writeSessionDraft('late', { text: original, quotes: [] });
+    const m = mount({ sessionKey: 'late', draftWrites: writes });
+    m.pair('both');
+    act(() => writes.restore('late', '新版', 'replace'));
+    act(() => {
+      m.ed().replaceChildren(original === '😀' ? '😃' : original.startsWith('@')
+        ? createChipElement({ path: '/b.txt', kind: 'file', label: '' }) : createSessionChip('123', '乙'));
+      m.ed().dispatchEvent(new InputEvent('input', { bubbles: true }));
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(readSessionDraft('late').text).toBe('新版');
+  });
+
+  it('旧框不发送旧引用、不接受语音、选文件、粘贴、拖放和引用删除', async () => {
+    const draftWrites = new DraftWrites(vi.fn()), u = controlledUpload(), onRemoveQuote = vi.fn(), paste = vi.fn();
+    const m = mount({ sessionKey: 'readonly', draftWrites, upload: u.upload, paste, onRemoveQuote, quotes: [{ quote: '旧引', reply: '旧答' }] });
+    m.pair('both');
+    act(() => draftWrites.restore('readonly', '新版', 'replace'));
+    writeSessionDraft('readonly', { text: '新版', quotes: [{ quote: '新引', reply: '新答' }] });
+    const old = m.host.querySelector('.cz-composer')!;
+    act(() => {
+      m.sendBtn()!.click();
+      m.plus().click();
+      old.querySelector<HTMLButtonElement>('.cz-composer__quotes button')!.click();
+      const drop = new Event('drop', { bubbles: true });
+      Object.defineProperty(drop, 'dataTransfer', { value: { types: ['Files'], files: [file('a')] } });
+      m.ed().dispatchEvent(drop);
+    });
+    await m.pasteImage();
+    await m.choose([file('b')]);
+    expect(m.onSend).not.toHaveBeenCalled();
+    expect(onRemoveQuote).not.toHaveBeenCalled();
+    expect(m.pick).not.toHaveBeenCalled();
+    expect(paste).not.toHaveBeenCalled();
+    expect(u.upload).not.toHaveBeenCalled();
+    expect(old.querySelector<HTMLButtonElement>('[aria-label="语音输入"]')!.disabled).toBe(true);
+    expect(readSessionDraft('readonly').text).toBe('新版');
+  });
+
+  it('匿名首发只认领栈顶，上传和听写留给发起者', async () => {
+    const draftWrites = new DraftWrites(vi.fn()), u = controlledUpload();
+    const m = mount({ draftWrites, upload: u.upload });
+    m.pair('first');
+    act(() => m.ref.current!.appendText('原稿'));
+    const owner = draftWrites['current'](null)!.owner;
+    const voice = { owner, range: new DictationRange('原稿', { from: 2, to: 2 }), cancel() {} };
+    draftWrites.start(voice);
+    await m.choose([file('a')]);
+    m.pair('both');
+    const b = draftWrites['current'](null)!;
+    act(() => {
+      b.ed.textContent = '新版';
+      b.ed.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      draftWrites.adopt('named');
+      draftWrites.restore('named', '编号回执');
+    });
+    expect(b.ed.textContent).toBe('新版\n编号回执');
+    expect(draftWrites['current'](null)?.ed).toBe(m.ed());
+    expect(draftWrites.count('named')).toBe(0);
+    m.pair('first');
+    await u.done(0);
+    act(() => {
+      draftWrites.write(owner, { kind: 'voice', voice, text: '最终', final: true });
+      draftWrites.restore('named', '迟到');
+    });
+    expect(scanEditor(m.ed()).text).toBe('原稿最终\ufffc ');
+    expect(m.chips()).toHaveLength(1);
+    expect(draftWrites['current']('named')).toBeUndefined();
+  });
+
+  it.each(['ABC', 'ACB', 'BAC', 'BCA', 'CAB', 'CBA'])('三层同编号按 %s 卸载', async order => {
+    const draftWrites = new DraftWrites(vi.fn()), u = controlledUpload();
+    const m = mount({ sessionKey: order, draftWrites, upload: u.upload });
+    m.layers('A');
+    await m.choose([file('层')]);
+    act(() => u.calls[0].progress!(0.5));
+    m.layers('AB');
+    let keys = 'ABC';
+    for (const key of order) {
+      m.layers(keys);
+      const editors = [...m.host.querySelectorAll('.cz-composer__editor')];
+      expect(editors.map(e => e.getAttribute('contenteditable'))).toEqual([...keys].map(k => String(k === keys.at(-1))));
+      expect(editors.map(e => e.querySelectorAll('[data-pending]').length)).toEqual([...keys].map(k => Number(k === keys.at(-1))));
+      expect(draftWrites.count(order)).toBe(1);
+      keys = keys.replace(key, '');
+    }
+    await u.done(0);
+    expect(m.chips()).toHaveLength(1);
+    m.layers('');
+    expect(draftWrites['current'](order)).toBeUndefined();
+    expect(draftWrites.count(order)).toBe(0);
+  });
+
+  it('同编号底稿未变也忽略旧框仅 input 的中间替换', () => {
     const writes = new DraftWrites(vi.fn());
     writeSessionDraft('middle', { text: '甲乙丙', quotes: [] });
     const m = mount({ sessionKey: 'middle', draftWrites: writes });
@@ -203,7 +302,7 @@ describe('会话发送保护', () => {
       window.dispatchEvent(new Event('pagehide'));
     });
     expect(a.textContent).toBe('甲新丙');
-    expect(readSessionDraft('middle').text).toBe('甲新丙');
+    expect(readSessionDraft('middle').text).toBe('甲乙丙');
   });
 
   it('同编号操作接手：上框卸载后恢复的正文立即保存', () => {
@@ -231,21 +330,30 @@ describe('会话发送保护', () => {
   it('同编号操作交接之后，旧框迟到的组字结束不提交编辑', () => {
     const writes = new DraftWrites(vi.fn());
     const m = mount({ sessionKey: 'late-ime', draftWrites: writes });
-    m.pair('both');
-    const [a, b] = m.host.querySelectorAll<HTMLElement>('.cz-composer__editor');
+    m.pair('first');
+    const a = m.ed();
     act(() => {
       a.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-      a.textContent = '组字';
-      b.focus();
+      a.textContent = '原n';
+      writes.restore('late-ime', '待');
+    });
+    m.pair('both');
+    const b = writes['current']('late-ime')!.ed;
+    expect(b.textContent).toBe('原n\n待');
+    act(() => {
+      a.textContent = '原你';
+      a.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true }));
+      a.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
       writes.restore('late-ime', '恢复');
     });
     const track = vi.spyOn(writes, 'track');
     act(() => { a.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
     expect(track).not.toHaveBeenCalled();
-    expect(b.textContent).toBe('组字\n恢复');
+    expect(b.textContent).toBe('原n\n待\n恢复');
+    expect(readSessionDraft('late-ime').text).toBe(b.textContent);
   });
 
-  it.each(['compositionstart', 'beforeinput', 'focusin'])('同编号操作前交接：%s', async type => {
+  it.each(['compositionstart', 'beforeinput', 'focusin'])('旧框不接手：%s', async type => {
     const writes = new DraftWrites(vi.fn());
     const m = mount({ sessionKey: type, draftWrites: writes });
     await m.pair('both');
@@ -255,21 +363,18 @@ describe('会话发送保护', () => {
       b.dispatchEvent(new InputEvent('input', { bubbles: true }));
       a.dispatchEvent(new Event(type, { bubbles: true }));
     });
-    expect(a.textContent).toBe('别处');
+    expect(a.textContent).toBe('');
     act(() => writes.restore(type, '恢复'));
-    if (type === 'compositionstart') {
-      expect(a.textContent).toBe('别处');
-      act(() => { a.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
-    }
-    expect(a.textContent).toBe('别处\n恢复');
+    expect(b.textContent).toBe('别处\n恢复');
+    expect(writes['current'](type)?.ed).toBe(b);
   });
 
   it.each(['timer', 'ime', 'clean', 'multi timer', 'multi ime', 'focus'])('同编号操作接手：%s', async mode => {
     const writes = new DraftWrites(vi.fn());
     writeSessionDraft(mode, { text: '原稿', quotes: [] });
     const m = mount({ sessionKey: mode, draftWrites: writes });
-    await m.pair('both');
-    const [a, b] = m.host.querySelectorAll<HTMLElement>('.cz-composer__editor');
+    await m.pair('first');
+    const a = m.ed();
     const input = (el: HTMLElement, data: string) => act(() => {
       el.append(data);
       el.dispatchEvent(new InputEvent('input', { bubbles: true, data }));
@@ -278,9 +383,11 @@ describe('会话发送保护', () => {
     if (mode.endsWith('ime')) await compose('compositionstart');
     if (mode === 'focus') await act(() => a.focus());
     else if (mode !== 'clean') await input(a, '本地');
+    await m.pair('both');
+    const b = writes['current'](mode)!.ed;
     if (mode.startsWith('multi')) await input(b, '新正文');
     else await act(() => writes.restore(mode, '迟到拒发'));
-    if (mode === 'focus') expect(a.textContent).toContain('迟到拒发');
+    if (mode === 'focus') expect(b.textContent).toContain('迟到拒发');
     await m.pair('first');
     if (mode.endsWith('ime')) await compose('compositionend');
     await act(() => { window.dispatchEvent(new Event('pagehide')); });

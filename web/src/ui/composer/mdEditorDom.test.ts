@@ -69,6 +69,7 @@ it('附件和文字之间的占位两侧都在补出的空格之后', () => {
   expect(snap.offsets).toEqual([2, 2]);
   snap.apply({ from: 2, to: 3, insert: '新', caret: 3 }, true);
   expect(ser(ed)).toBe('@"/a" 新');
+  expect(scanEditor(ed).positions).toEqual([0, 1]);
   expect(ed.contains(p)).toBe(true);
 });
 
@@ -269,6 +270,52 @@ it.each(['前', '后', '混排', '字面'])('离线听写写回会话芯片：%s
   highlightEditor(ed);
   expect(ser(ed)).toBe(recovered);
 });
+
+it('组字期间连续取消 100 次听写不积压，保留其他回执', () => {
+  const writes = new DraftWrites(() => {}), owner = { id: '积压' }, ed = editor();
+  writes.attach(owner, { ed, blocked: () => true, quoted: () => false, save() {}, resume() {},
+    uploading() {}, hint() {}, changed() {} });
+  writes.restore(owner.id, '恢复');
+  for (let i = 0; i < 100; i++) {
+    const voice = { owner, range: new DictationRange('', { from: 0, to: 0 }), cancel() {} };
+    writes.start(voice);
+    writes.write(owner, { kind: 'voice', voice, text: '临', final: false });
+    writes.stop(voice);
+  }
+  expect(writes['waiting']).toHaveLength(1);
+  expect(writes['waiting'][0].change.kind).toBe('text');
+});
+
+it.each([false, true])('固定种子：300 组连续识别等于只写最终，切走=%s', offline => {
+  let seed = 12607;
+  const pick = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 8) % n;
+  const words = ['，好', '。', ' 临', '尾 ', '\n换行', '😀', '最终', ' 两端 '];
+  const ed = editor();
+  for (let i = 0; i < 300; i++) {
+    const middle = Array.from({ length: 1 + pick(5) }, () => words[pick(words.length + 1)] ?? '');
+    const final = words[pick(words.length)];
+    const run = (partials: string[]) => {
+      const pending = chip('/p');
+      pending.dataset.pending = '';
+      ed.replaceChildren('前', chip('/a.txt'), '尾', chip('/b.txt'), chip('/c.txt'), createSessionChip('123', '标题'), pending, '末');
+      const { text, offsets: [from] } = scanDictation(ed, [{ node: ed, offset: i % 9 }]);
+      const owner = { id: '连续' }, writes = new DraftWrites(() => {});
+      const voice = { owner, range: new DictationRange(text, { from, to: from }), cancel() {} };
+      const detach = writes.attach(owner, { ed, blocked: () => false, quoted: () => false, save() {}, resume() {},
+        uploading() {}, hint() {}, changed() { writes.track(owner.id, ed); } });
+      writes.start(voice);
+      for (const part of partials) writes.write(owner, { kind: 'voice', voice, text: part, final: false });
+      if (offline) {
+        writeSessionDraft(owner.id, { text: ser(ed), quotes: [] });
+        detach();
+      }
+      writes.write(owner, { kind: 'voice', voice, text: final, final: true });
+      // 后台重新解析后，原来补的附件分隔符可能已成为真实空格。
+      return offline ? readSessionDraft(owner.id).text.replace(/(@"\/[abc]\.txt") +/g, '$1').replace(/ +(?=@"\/)/g, '') : ser(ed);
+    };
+    expect(run(middle), JSON.stringify({ i, middle, final })).toBe(run([]));
+  }
+}, 30000);
 
 it('固定种子：500 组混排坐标与草稿往返一致', () => {
   let seed = 57123;
