@@ -183,7 +183,10 @@ describe('Manager 的委派任务表', () => {
 
     // 下次用户 send：inject 成功，通知被补发并移出 pending
     failInject = false;
-    await m.send({ send: () => {} }, { t: 'send', id: '00000000-0000-4000-8000-000000000001', sessionId: SID, cwd: dir, text: 'hi', config: { model: 'sonnet', effort: 'medium' } });
+    Object.assign(fakeRunner, { config: { model: 'sonnet', effort: 'low' }, configureLive: () => undefined });
+    const receipt = await m.coordinator.run({ type: 'configure', sessionId: SID, config: { model: 'sonnet', effort: 'medium' } }, { by: 'user' });
+    expect(receipt.configured.fields).toMatchObject({ model: { ok: true }, effort: { ok: true } });
+    await m.send({ send: () => {} }, { t: 'send', id: '00000000-0000-4000-8000-000000000001', sessionId: SID, cwd: dir, text: 'hi', isNew: false });
     await new Promise((r) => setTimeout(r, 20));
     expect(injected).toHaveLength(1);
     expect(injected[0]).toContain(n.resultId);
