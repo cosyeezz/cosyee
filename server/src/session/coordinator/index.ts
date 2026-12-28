@@ -1,7 +1,7 @@
 import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, QueueMode, CosyeeUserEvent } from '@cosyee/shared';
 import type { Accepted, CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
 import { planHandoff, type PlanPorts } from './planHandoff.js';
-import type { Handoff, HandoffOptions } from './handoff.js';
+import type { ActiveHandoff, Handoff, HandoffOptions } from './handoff.js';
 import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
 import { Configuration, type ConfigPorts } from './configure.js';
 import { Drains, type DrainPorts } from './drain.js';
