@@ -387,7 +387,7 @@ export abstract class Session implements DriverSession {
   }
 }
 
-export const freshModelProbes = new WeakSet<DriverStart>();
+export const modelProbes = new WeakMap<DriverStart, { fresh: boolean }>();
 
 export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefined,
   make: (cli: Cli, spec: DriverStart, emit: Emit, dir: string) => Session,
@@ -443,7 +443,7 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
           unattended: true,
           toolPolicy: { only: [] },
         }) };
-      if (fresh) freshModelProbes.add(spec);
+      modelProbes.set(spec, { fresh });
       const entry = { fresh, promise: (async () => {
         const s = await start(spec, () => {});
         try { return s.models; } finally { await s.close(); }

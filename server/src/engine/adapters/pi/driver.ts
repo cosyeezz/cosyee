@@ -12,7 +12,7 @@ import { ADAPTER_DECLARATIONS } from '../declarations.js';
 import { policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
 import { bounded, cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
-import { createDriver, environment, freshModelProbes, number, Session, type Emit, type Turn } from '../acp/session.js';
+import { createDriver, environment, modelProbes, number, Session, type Emit, type Turn } from '../acp/session.js';
 import {
   effortToPiLevel, effortsForLevels, isPiAuthError, mergePiCapabilities, normalizePiLevel, parsePiModelList,
   parsePiThinkingLevels, piLevelToEffort, piModelsRevision, piReloadModelsExtensionSource,
@@ -219,7 +219,7 @@ export class PiSession extends Session {
       COSYEE_PI_CANONICAL_TOOLS: JSON.stringify([...Object.keys(native), ...this.bridge.tools.map(t => t.name)]),
       COSYEE_PI_BOOT_ACTIVE_NATIVE: JSON.stringify(active) });
     // 能力写在账号目录的 models.json，要赶在进程读取之前补好；强刷时目录安全与同步错误必须直接抛回调用方
-    const refresh = freshModelProbes.has(s);
+    const refresh = modelProbes.get(s)?.fresh === true;
     const callPrepare = this.ctx.host.call('prepare', refresh ? { refresh: true } : {});
     const prepared = (refresh ? await callPrepare : await callPrepare.catch(() => null)) as { ticket?: number } | null;
     modelRevisions.set(this, piModelsRevision(s.account.home));
@@ -518,7 +518,7 @@ export class PiSession extends Session {
 
   protected override async shutdown() {
     this.compactResult?.resolve();
-    if (this.sessionSpec.launch.fastCancel && !this.interrupted && this.rpc) {
+    if ((this.sessionSpec.launch.fastCancel || modelProbes.has(this.spec)) && !this.interrupted && this.rpc) {
       // 工具扩展的管道和 stdin 都能保活 Pi；只结束 stdin 仍会走强杀回退。
       await Promise.all([this.rpc.stop(true), this.bridge.close().catch(error => this.report(error))]);
     } else await super.shutdown();
