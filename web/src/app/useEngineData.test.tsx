@@ -59,6 +59,17 @@ describe('useEngineAccountLists', () => {
     }
   });
 
+  it('积分不用完整窗口时间，按自身采集时间到期', () => {
+    const at = Date.now();
+    const out = lists([{ ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: none,
+      credits: { status: 'ok', checkedAt: at, fetchedAt: at },
+      unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null, windows: [
+        { kind: 'credit', key: 'cr:total', label: '总计', usedPercent: 20, sampledAt: at, resetsAt: null,
+          rejected: false, severity: 'normal', unavailableReason: null },
+      ] } }]);
+    expect(out.codebuddy?.quotas?.b).toMatchObject([{ key: 'cr:total', adviceUntil: at + 900_000 }]);
+  });
+
   it('原址失效立即取消推荐，CodeBuddy 局部模型不能绕过积分失效', () => {
     const at = Date.now();
     const ok = { status: 'ok' as const, checkedAt: at, fetchedAt: at, fullAt: at };
