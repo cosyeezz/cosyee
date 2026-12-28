@@ -471,7 +471,8 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
   const saved = h.dual.local.handoffs.unfinished()[0]!;
   const copy = f.crash();
-  expect(() => h.manager.handoffs.recoverSaved()).toThrow('disk');
+  h.manager.handoffs.recoverSaved();
+  await expect(h.manager.handoffs.pendingNotices()).rejects.toThrow('disk');
   expect.soft(delivery).toHaveBeenCalledOnce();
   await h.close();
   f.clear();

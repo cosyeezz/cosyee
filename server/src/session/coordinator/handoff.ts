@@ -170,7 +170,8 @@ export class Handoff {
     const fresh = this.p.dots.markHandoffUnread(id, key);
     const pending = this.p.sessionStore.idle().then(() => {
       // 只按原版本更新；用户重选、取消或完成后的迟到回调无效。
-      this.p.dual.local.handoffs.notified(record);
+      // 同宿主可能已经重新接管失败的确认；不能抢先递增它持有的版本。
+      if (this.active.get(id)?.record?.id !== record.id) this.p.dual.local.handoffs.notified(record);
     }, () => { /* 未读未保存，下次启动补提醒 */ });
     this.notices.set(key, pending);
     void pending.then(() => this.notices.delete(key), () => {
