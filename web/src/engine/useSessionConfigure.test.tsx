@@ -75,7 +75,8 @@ it('新推送先到时丢弃旧回执，同窗口仍有选择未确认时不覆�
   expect(spies.publish).not.toHaveBeenCalled();
   await b;
   api.push('s', { ...base, model: 'opus' }, 2);
-  expect(spies.publish).toHaveBeenCalledExactlyOnceWith('s', { ...base, model: 'haiku', effort: 'high' });
+  expect(spies.publish).toHaveBeenCalledTimes(1);
+  expect(spies.publish).toHaveBeenCalledWith('s', { ...base, model: 'haiku', effort: 'high' });
   expect(spies.restore).not.toHaveBeenCalled();
 });
 
