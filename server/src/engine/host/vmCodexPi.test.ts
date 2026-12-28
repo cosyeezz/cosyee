@@ -86,6 +86,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 2 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
+    await store.accountDb.directoriesReady();
     let running = true, skew = 0;
     const resolveCodex = vi.fn(() => installed ? { execPath: 'host-only' } as never : null);
     const readRateLimits = vi.fn(async (_o: { account: { id: string } }) => ({ rateLimits: { primary: { usedPercent: 35 } } }));
@@ -154,6 +155,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 1 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
+    await store.accountDb.directoriesReady();
     let running = true, skew = 0;
     const timers: (() => void)[] = [];
     const resolveCodex = vi.fn(() => null);
@@ -243,6 +245,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: 'codex', place: 'host', account: { id: 'local001', dir: host.home, label: 'local', createdAt: 1 } },
       { op: 'add', family: 'codex', place: 'vm', account: { id: 'guest001', dir, label: 'guest', createdAt: 2 } },
     ]);
+    await store.accountDb.directoriesReady();
     const info = { execPath: 'fake-host', rawPath: 'fake-host', installKind: 'npm' } as const;
     vi.spyOn(localCli, 'resolveCodexInfo').mockReturnValue(info);
     vi.spyOn(localCli, 'readCodexVersion').mockResolvedValue('0.177.1');
@@ -383,15 +386,16 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       await cleanup();
     });
 
-    const subDir = path.join(root, 'abcd2001');
-    const apiDir = path.join(root, 'abcd2002');
+    const subDir = path.join(vmAccountRoot('codex'), 'abcd2001');
+    const apiDir = path.join(vmAccountRoot('codex'), 'abcd2002');
     writeCodexChatgptAuth(subDir, 'vm@example.com', 'acct-vm');
     writeCodexApiKeyAuth(apiDir);
     store.accountDb.write([
-      { op: 'add', family: 'codex', account: { id: 'abcd2001', dir: subDir, label: 'VM Sub', createdAt: 1 } },
-      { op: 'add', family: 'codex', account: { id: 'abcd2002', dir: apiDir, label: 'VM Api', createdAt: 2 } },
+      { op: 'add', family: 'codex', place: 'vm', account: { id: 'abcd2001', dir: subDir, label: 'VM Sub', createdAt: 1 } },
+      { op: 'add', family: 'codex', place: 'vm', account: { id: 'abcd2002', dir: apiDir, label: 'VM Api', createdAt: 2 } },
     ]);
 
+    await store.accountDb.directoriesReady();
     const signal = new AbortController().signal;
     // 订阅账号：自动采集 + 手动测试均通过
     expect(acc.supportsSnapshotRefresh('abcd2001')).toBe(true);
@@ -437,6 +441,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: 'pi', account: { id: 'abcd3002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
+    await store.accountDb.directoriesReady();
     // 虚拟机 Pi 放行
     const ok = await pi.testAccount('abcd3001');
     expect(ok.ok).toBe(true);
@@ -470,6 +475,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: 'pi', account: { id: 'abcd4002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
+    await store.accountDb.directoriesReady();
     store.accountDb.write([{ op: 'active', family: 'pi', id: 'abcd4002' }]);
     expect(pi.activeId()).toBe('abcd4001');
     expect(pi.list().installed).toBe(false);
@@ -508,6 +514,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
         identityHash: piIdentity('test', readPiCredential(home, 'test')).identity!,
       } }]);
     }
+    await store.accountDb.directoriesReady();
     const installed = async () => ({ kind: 'npm' as const, package: '@earendil-works/pi-coding-agent', version: '1.11.0', bin: 'pi' });
     expect(acc.list().list.map(a => a.id).sort()).toEqual(['guest001', 'local001']);
     const placed = piPlacement('local', () => acc, installed, undefined, vm);

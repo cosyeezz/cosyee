@@ -1487,7 +1487,9 @@ describe('余额代次与签到记录隔离', () => {
     const balance = vi.fn(() => jsonResponse(balancePayload(42)));
     const svc = track(new CheckinService({ listAccounts: () => [acc], file, balanceGeneration: () => 1,
       fetch: withBalance(async () => jsonResponse({}, 500), balance) }));
-    expect((await svc.overview()).balance).toBeNull();
+    const overview = await svc.overview();
+    expect(overview.balance).toBeNull();
+    expect(overview.accounts).toMatchObject([{ id: acc.id, auto: false }]);
     expect(fs.readFileSync(file, 'utf8')).toBe(old);
     svc.setAuto(acc.id, false);
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ ...base, accounts: { a1: history } });
