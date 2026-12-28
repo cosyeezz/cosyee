@@ -1161,10 +1161,14 @@ it('Claude 与 Kiro 失败保留成功值和抓取时间，真实事件优先；
   login();
   const service = open();
   await tick();
-  const a = service.balance(key.id);
-  const b = service.balance(key.id);
+  const generation = db.get(key)!.generation;
+  db.write([{ op: 'observe', key, generation, value: { at: at - 1, login: { status: 'loggedIn' } } }]);
+  const a = service.collectQuota(key, generation, true);
+  const b = service.collectQuota(key, generation, true);
+  await Promise.resolve();
   expect(accountUseCount(db, key)).toBe(1);
-  expect(await Promise.all([a, b])).toEqual([amount, amount]);
+  expect(await Promise.all([a, b])).toEqual([true, true]);
+  expect(db.get(key)?.observation?.quota.value).toEqual({ kind: 'kiro', info: amount });
   expect(deps.balance).toHaveBeenCalledOnce();
   await service.collectQuota(claude, db.get(claude)!.generation, true);
   const ok = [key, claude].map(k => db.get(k)?.observation?.quota);
@@ -1172,7 +1176,7 @@ it('Claude 与 Kiro 失败保留成功值和抓取时间，真实事件优先；
   at += 10;
   deps.balance = async () => { throw new Error(fake); };
   deps.usage = async () => null;
-  await service.balance(key.id);
+  await service.collectQuota(key, generation, true);
   await service.collectQuota(claude, db.get(claude)!.generation, true);
   for (const [i, k] of [key, claude].entries()) {
     expect(db.get(k)?.observation?.quota).toEqual({ ...ok[i], status: 'failed', checkedAt: at });

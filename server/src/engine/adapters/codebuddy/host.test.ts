@@ -49,19 +49,17 @@ it('停用账号不能启动，默认账号可用，未接登录时不声明登�
   expect((await engine.site('a', 'host')).home).toBe(dir);
   expect(await engine.defaultAccount({ preferDelegate: true })).toBe('a');
   expect(engine.capabilities.some(c => c.id === 'login')).toBe(false);
-  expect(engine.capabilities.some(c => c.id === 'quota')).toBe(true);
+  expect(engine.capabilities.some(c => c.id === 'quota')).toBe(false);
 });
 
-it('额度读观测值，驱动报来的额度带代次写回旧服务，缺失代次只记历史不写当前额度', async () => {
+it('没有独立读口，驱动报来的额度带代次写回账号库，缺失代次只记历史不写当前额度', async () => {
   const history: Array<{ id: string; q: CodeBuddyQuota }> = [];
   const { host, noteQuota } = setup([
-    entry('a', { quota: [{ model: 'm1', percent: 40, resetAt: 9, at: 1 }, { model: 'm2', percent: 5, resetAt: null, at: 1 }] }),
+    entry('a'),
     entry('b'),
   ], { recordQuotaHistory: (id, q) => history.push({ id, q }) });
   const ref = (accountId: string) => ({ machine: 'local', type: 'codebuddy', accountId });
-  expect(await host.quota!(ref('a'))).toEqual([
-    { id: 'm1', label: 'm1', usedPercent: 40, resetsAt: 9 }, { id: 'm2', label: 'm2', usedPercent: 5 }]);
-  expect(await host.quota!(ref('b'))).toBeNull();
+  expect(host).not.toHaveProperty('quota');
   const engine = createCodeBuddyAdapter(host);
   expect(await engine.hostCall!('accountGeneration', {}, { accountId: 'a' })).toBe(1);
   await engine.hostCall!('observeQuota', { window: { id: 'm1', label: 'm1', usedPercent: 41, resetsAt: 10 }, generation: 1 }, { accountId: 'a' } as never);

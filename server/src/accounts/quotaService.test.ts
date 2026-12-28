@@ -40,14 +40,42 @@ function fixture(vm = false) {
   const claude = { isLoggingIn: vi.fn(() => false), observeStatus: async () => true };
   const usage = vi.fn<ConstructorParameters<typeof AccountService>[0]['usage']>(async () => sample(Date.now()));
   const record = vi.fn();
+  const balance = vi.fn(async () => ({ used: 2, limit: 8, subscription: null, resetsAt: null }));
   const accounts = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
     families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
-    kiroRuntime: () => ({ proxy: 'stopped', credential: 'unknown', kirocliInstalled: false, vm: { loggedIn: true } }),
+    kiroRuntime: id => id === 'hostkiro' ? { proxy: 'ready', credential: 'unknown', kirocliInstalled: false }
+      : { proxy: 'stopped', credential: 'unknown', kirocliInstalled: false, vm: { loggedIn: true } },
     sources: { claude, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
-    usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
+    usage, record, balance, cleanupKiro: async () => 'retry' });
   cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); });
-  return { db, scheduler, source, accounts, service: new QuotaService(accounts), usage, record, claude, at };
+  return { db, scheduler, source, accounts, service: new QuotaService(accounts, () => Date.now()), usage, record, balance, claude, at };
 }
+
+it('Kiro 主会话与委派轮末共用 Claude 账号键，十次通知只查询、记账一次', async () => {
+  const { db, service, balance, usage, record, at } = fixture();
+  const target = { ...key, id: 'hostkiro' };
+  db.write([{ op: 'add', family: target.family, api: { kind: 'kiro' },
+    account: { id: target.id, label: '', dir: path.join(os.tmpdir(), 'cosyee-quota-synthetic', target.id), createdAt: 1 } }]);
+  db.write([{ op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' } } }]);
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < 10; i++) service.kiroTurnEnd(target.id);
+  await vi.waitFor(() => expect(record).toHaveBeenCalledOnce());
+  service.kiroTurnEnd(target.id);
+  service.kiroTurnEnd(key.id);
+  await Promise.resolve();
+  expect(balance).toHaveBeenCalledOnce();
+  expect(usage).not.toHaveBeenCalled();
+  const snapshot = service.peek(target);
+  expect(snapshot.windows[0]?.usedPercent).toBe(25);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(snapshot.sampledAt! + 61_000);
+  service.kiroTurnEnd(target.id);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(balance).toHaveBeenCalledOnce();
+  clock.mockReturnValue(snapshot.sampledAt! + 180_000);
+  service.kiroTurnEnd(target.id);
+  await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(2));
+  expect(balance).toHaveBeenCalledTimes(2);
+});
 
 it('完整成功超时仍可推荐，完整失败后收到局部事件仍不可推荐', () => {
   const { db, service, at } = fixture();

@@ -774,7 +774,7 @@ describe('DshAccounts', () => {
     expect(e).toMatchObject({ loggedIn: true, authMode: 'account', email: '138****0000', baseUrl: null });
     expect(e.quota?.wallets).toEqual([{ currency: 'CNY', total: 25, granted: 5, toppedUp: 20 }]);
     expect(JSON.stringify(acc.list())).not.toContain(TOKEN);
-    expect(acc.quotaSnapshots()).toEqual([{ id: a.id, label: 'DS', quota: e.quota }]);
+    expect(store.accountDb.get({ family: 'dsh', id: a.id })?.observation?.quota.value).toEqual(e.quota);
 
     // 同一身份再登录：失败且不加账号
     const l2 = login.start({ method: 'account' });
@@ -838,7 +838,6 @@ describe('DshAccounts', () => {
         expect(await refresh()).toBe(false);
       }
       expect(acc.list({ probe: false }).list[0].quota).toBeNull();
-      expect(acc.quotaSnapshots()).toEqual([]);
       expect(view().quota.value).toBeNull();
       expect(view().unifiedQuota.windows).toEqual([]);
       expect(broadcast.mock.calls.at(-1)?.[0].delta.upserts).toContainEqual(expect.objectContaining({ id: key.id,
@@ -866,9 +865,10 @@ describe('DshAccounts', () => {
       at, login: { status: 'loggedIn' }, quota: { available: true, fetchedAt: at,
         wallets: [{ currency: 'CNY', total: 10, granted: null, toppedUp: null }] },
     } }]);
-    expect.soft(restart().quotaSnapshots()).toEqual([]);
+    const visible = (manager = restart()) => manager.walletVisible(store.accountDb.get({ family: 'dsh', id })!, dir);
+    expect.soft(visible()).toBe(false);
     expect(await acc.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
-    expect(restart().quotaSnapshots()).toHaveLength(1);
+    expect(visible()).toBe(true);
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     plat.extra.push(url => url.pathname.endsWith('/current') ? gate.then(() => ok({ id: 'other' })) : undefined);
@@ -878,15 +878,15 @@ describe('DshAccounts', () => {
     write('rotated');
     const next = restart();
     expect.soft(next.list({ probe: false }).list[0]?.quota).toBeNull();
-    expect.soft(next.quotaSnapshots()).toEqual([]);
+    expect.soft(visible(next)).toBe(false);
     plat.extra.push(url => url.pathname.endsWith('/current') ? ok({ id: 'user-1' }) : ok({ normal_wallets: [{ currency: 'CNY', balance: '4' }] }));
     expect(await next.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
     release();
     expect(await late).toBe(false);
-    expect(restart().quotaSnapshots()).toHaveLength(1);
+    expect(visible()).toBe(true);
     plat.extra[0] = url => url.pathname.endsWith('/current') ? ok({ id: 'other' }) : undefined;
     expect(await next.refreshSnapshot(id, 1, new AbortController().signal)).toBe(false);
-    expect(restart().quotaSnapshots()).toEqual([]);
+    expect(visible()).toBe(false);
   });
 
   it('平台身份冲突拒绝整次刷新，同号轮换后仍可采集', async () => {
@@ -919,16 +919,15 @@ describe('DshAccounts', () => {
       expect(db.revision).toBe(revision);
       expect(changed).not.toHaveBeenCalled();
       expect(acc.list({ probe: false }).list[0]).toMatchObject({ email: null, quota: null });
-      expect(acc.quotaSnapshots()).toEqual([]);
+      expect(acc.walletVisible(db.get(key)!, dir)).toBe(false);
     }
     profile = 'first';
     now++;
     expect(await refresh()).toBe(true);
     expect(db.get(key)).toMatchObject({ generation: 1, identityHash, observation: { email: 'first@example.com', quota: { fetchedAt: now } } });
     expect(acc.list({ probe: false }).list[0]?.email).toBe('first@example.com');
-    expect(acc.quotaSnapshots()).toMatchObject([{
-      id: key.id, label: 'first@example.com', quota: { fetchedAt: now, wallets: [{ total: 3 }] },
-    }]);
+    expect(acc.walletVisible(db.get(key)!, dir)).toBe(true);
+    expect(db.get(key)?.observation?.quota.value).toMatchObject({ fetchedAt: now, wallets: [{ total: 3 }] });
   });
 
   it('平台首次确认身份须排除同族重复，未知用户和失败不刷新旧余额时间', async () => {
@@ -985,7 +984,7 @@ describe('DshAccounts', () => {
     // 凭据文件变了（重新登录过）：旧结论作废
     fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials(TOKEN, 'dev-2', PLATFORM) + '\n');
     expect(acc.loggedIn(id)).toBe(true);
-    expect(acc.quotaSnapshots()).toEqual([]);
+    expect(acc.walletVisible(store.accountDb.get({ family: 'dsh', id })!, dir)).toBe(false);
 
     plat.tokenValid.v = true;
     plat.extra.push(() => Promise.reject(new Error('offline')));

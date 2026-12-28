@@ -479,15 +479,18 @@ describe('本机驱动额度取消与 Agy 测试后额度刷新', () => {
       groups: [{ name: 'Gemini', buckets: [{ window: '5h', percent: 75, severity: 'normal', resetsAt: null }] }],
       at: Date.now(),
     };
-    const readTestQuota = vi.fn()
-      .mockResolvedValueOnce(freshQuota)
+    const probeStatus = vi.fn()
+      .mockResolvedValueOnce({ email: null, quota: freshQuota })
       .mockRejectedValueOnce(new Error('quota unavailable'));
+    const runner = vi.fn((_id: string, _generation: number, _manual: boolean, run: (signal: AbortSignal) => Promise<boolean>) => run(new AbortController().signal));
 
     const agy = new AgyAccounts({
       store,
       runTest: async () => ({ ok: true, model: 'gemini-3-flash', ms: 12, reply: 'OK' }),
-      readTestQuota,
+      probeStatus, livePids: () => [42], resolveAgy: () => '/fake/agy',
+      spawnProbe: () => { throw new Error('无可用进程'); },
     });
+    agy.bindQuotaRunner(runner);
     onTestFinished(async () => {
       agy.dispose();
       await agy.waitCleanups().catch(() => {});
@@ -514,12 +517,13 @@ describe('本机驱动额度取消与 Agy 测试后额度刷新', () => {
 
     const r1 = await agy.testAccount(id);
     expect(r1.ok).toBe(true);
-    expect(readTestQuota).toHaveBeenCalledTimes(1);
-    const listed = agy.list().list.find((a) => a.id === id);
-    expect(listed?.quota?.groups[0].buckets[0].percent).toBe(75);
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(probeStatus).toHaveBeenCalledTimes(1);
+    expect(store.accountDb.get({ family: 'agy', id })?.observation?.quota.value).toMatchObject({ groups: [{ buckets: [{ percent: 75 }] }] });
 
     const r2 = await agy.testAccount(id);
     expect(r2.ok).toBe(true);
-    expect(readTestQuota).toHaveBeenCalledTimes(2);
+    expect(runner).toHaveBeenCalledTimes(2);
+    expect(probeStatus).toHaveBeenCalledTimes(2);
   });
 });

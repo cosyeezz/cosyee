@@ -86,6 +86,13 @@ export class QuotaService {
     return waitFor(work, signal, old);
   }
 
+  kiroTurnEnd(id: string): void {
+    const key = { family: claude.family, id } as const;
+    const row = this.accounts.quotaSource(key)?.row;
+    if (row?.family !== claude.family || !row.kiro || row.disabled || row.login.status !== 'loggedIn') return;
+    void this.get(key, { turn: true }).catch(() => {});
+  }
+
   turnEnd({ engine, accountId }: { engine: string; accountId?: string }): void {
     if (!accountId || (engine !== claude.family && engine !== codex.family)) return;
     const key = { family: engine, id: accountId } as const;

@@ -1,5 +1,5 @@
-// CodeBuddy 的宿主投影：账号、定位和额度都读旧服务的本地状态，不另存一份，不触发联网刷新。
-import type { AccountRef, CodeBuddyAccountList, EngineAccountInfo, QuotaWindow } from '@cosyee/shared';
+// CodeBuddy 的宿主投影：账号、定位都读本地状态，不另存一份，不触发联网刷新。
+import type { CodeBuddyAccountList, EngineAccountInfo } from '@cosyee/shared';
 import type { CodeBuddyQuota } from './requestUsage.js';
 import { fault, type GuestInstall } from '../../contract.js';
 import type { Account, AdapterOptions } from '../acp/adapter.js';
@@ -48,12 +48,6 @@ export function createCodeBuddyHost(o: CodeBuddyHostOptions): AdapterOptions {
     async legacy(id) {
       const row = o.legacy?.(id);
       return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate' } : null;
-    },
-    async quota(ref: AccountRef): Promise<QuotaWindow[] | null> {
-      const seen = list().find(a => a.id === ref.accountId)?.quota;
-      if (!seen?.length) return null;
-      return seen.map(q => ({ id: q.model, label: q.model, usedPercent: q.percent,
-        ...(q.resetAt !== null && { resetsAt: q.resetAt }) }));
     },
     accountGeneration(ref) {
       return o.accounts.accountFor(ref.accountId)?.generation;

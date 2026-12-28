@@ -574,8 +574,11 @@ export class KiroProxyManager {
   }
 
   /** 调 Admin API（按需启动并等就绪）。网络错误抛 502，HTTP 错误状态在返回值里 */
-  async request(method: string, pathname: string, body?: unknown, opts: { force?: boolean } = {}): Promise<AdminResponse> {
-    await this.ready(opts);
+  async request(method: string, pathname: string, body?: unknown, opts: { force?: boolean; runningOnly?: boolean; signal?: AbortSignal } = {}): Promise<AdminResponse> {
+    opts.signal?.throwIfAborted();
+    if (opts.runningOnly) {
+      if (!this.isRunning() || this.serviceState().proxy !== 'ready') throw new HttpError(502, 'kiro.rs 服务未运行');
+    } else await this.ready(opts);
     const e = this.entry;
     if (!e) throw new HttpError(502, 'kiro.rs 服务未运行');
     const headers: Record<string, string> = { 'x-api-key': e.adminApiKey, accept: 'application/json' };
@@ -586,7 +589,7 @@ export class KiroProxyManager {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(ADMIN_REQ_TIMEOUT_MS),
+        signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(ADMIN_REQ_TIMEOUT_MS)]) : AbortSignal.timeout(ADMIN_REQ_TIMEOUT_MS),
       });
     } catch {
       throw new HttpError(502, '请求 kiro.rs 服务失败');
@@ -595,6 +598,8 @@ export class KiroProxyManager {
     try {
       json = await res.json();
     } catch { /* 响应体不是 JSON */ }
+    opts.signal?.throwIfAborted();
+    if (opts.runningOnly && (this.entry !== e || !this.isRunning())) throw new HttpError(409, '服务状态已变化');
     return { status: res.status, ok: res.ok, json };
   }
 }

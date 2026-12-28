@@ -90,8 +90,6 @@ export interface AgyAccountsDeps {
   vmTest?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<Omit<AgyTestResult, 'quota'>>;
   /** 统一连通性测试入口（走新引擎一次性会话） */
   runTest?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<Omit<AgyTestResult, 'quota'>>;
-  /** 测试成功后实时回读最新额度（跳过 60 秒缓存，读失败不影响测试结果） */
-  readTestQuota?: (id: string) => Promise<AgyQuota | null>;
   /** 测试替换：解析 agy 路径 */
   resolveAgy?: () => string | null;
   /** 测试替换：启动登录进程 */
@@ -873,10 +871,10 @@ export class AgyAccounts {
     started: number,
     current: () => boolean,
     res: { ok: boolean; plan?: string | null; email?: string | null; quota?: AgyQuota | null },
-    source: 'probe' | 'test' | 'snapshot' = 'probe',
+    source: 'probe' | 'snapshot' = 'probe',
   ): boolean {
     if (!current()) return false;
-    const row = this.available(id, g, source === 'test');
+    const row = this.available(id, g);
     if (!row || row.dir !== dir || (row.observation?.quota.checkedAt ?? -1) >= started) return false;
     if (res.quota && (row.observation?.quota.fetchedAt ?? -1) >= res.quota.at) return false;
     const tokenEmail = this.taskEmail(dir);
@@ -1328,7 +1326,7 @@ export class AgyAccounts {
     const g = row.generation;
     const valid = this.captureTask(id, manual);
     const current = () => !signal?.aborted && valid();
-    const p = this.execEngineTest(id, dir, g, manual, current, testFn && ((accountId, timeout) => testFn(accountId, timeout, signal)))
+    const p = this.execEngineTest(id, manual, current, testFn && ((accountId, timeout) => testFn(accountId, timeout, signal)))
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效', quota: null };
         if (this.available(id, g, true)) {
@@ -1349,8 +1347,6 @@ export class AgyAccounts {
 
   private async execEngineTest(
     id: string,
-    dir: string,
-    gen: number,
     manual: boolean,
     current: () => boolean,
     testFn: ((id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>) | undefined,
@@ -1369,11 +1365,8 @@ export class AgyAccounts {
       }
       const res = await testFn(id, this.testTimeoutMs);
       let quota: AgyQuota | null = this.vm(id) && manual ? this.observedQuota(id) : null;
-      if (res.ok && !this.vm(id) && this.deps.readTestQuota && current()) {
-        const freshQuota = await this.deps.readTestQuota(id).catch(() => null);
-        if (freshQuota && current()) {
-          if (this.applyStatus(id, dir, gen, startMs, current, { ok: true, quota: freshQuota }, 'test')) quota = freshQuota;
-        }
+      if (res.ok && !this.vm(id) && current()) {
+        quota = await this.refreshQuotaNow(id, current).catch(() => null);
       }
       return { ...res, quota };
     } finally {

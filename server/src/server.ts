@@ -45,7 +45,7 @@ import { loginProfileType, type LoginProfileType } from './egress/loginProfile.j
 import { isIsolatedDir } from './accounts/isolated.js';
 import { filterRunnableAccounts } from './accounts/subagent-accounts.js';
 import { resolveLocalKiroEndpoint } from './engine/host/kiro.js';
-import { hasKiroCredential, isVmKiro } from './accounts/api-config.js';
+import { isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
 import { accountFamilyOfRefType, accountPlacesSource, backfillAccountPlaces, createNodeBindingChecker } from './accounts/place-backfill.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
@@ -132,7 +132,7 @@ import { SqliteSchedulerPersist } from './scheduler/db.js';
 import { scheduleMailbox } from './scheduler/remote.js';
 import { ScheduleService } from './scheduler/tasks.js';
 import { setLedgerSink } from './ledger/sink.js';
-import { KiroBalanceCollector, recordClaudeUsageSnapshot, recordCodeBuddyQuotaSnapshot, recordKiroBalanceSnapshot, setClaudeRateLimitListener } from './ledger/collect/index.js';
+import { recordClaudeUsageSnapshot, recordCodeBuddyQuotaSnapshot, recordKiroBalanceSnapshot, setClaudeRateLimitListener } from './ledger/collect/index.js';
 import { Pins } from './pins.js';
 import { PricingService } from './pricing.js';
 import { Replies } from './replies.js';
@@ -190,7 +190,7 @@ import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn, type ClaudeOneShotDeps } from './evolve/triggerEval.js';
 import { createEngineRunnerFactory, runAccountTest, type AccountTestDeps } from './engine/host/oneshotRunner.js';
-import { isTesting, testingAccount } from './engine/runtime/diagnostic.js';
+import { isTesting } from './engine/runtime/diagnostic.js';
 import { createScheduledAgent } from './engine/host/automation.js';
 import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
@@ -536,14 +536,9 @@ async function assembleServer(
     }
     return ids;
   };
-  // 账本：Kiro 账号每轮结束后节流查余额（只在 kiro.rs 已运行时查，不额外启动）
-  const kiroBalanceCollector = new KiroBalanceCollector({
-    fetchBalance: async (accountId) => {
-      // 实际落账在单飞请求通过代次和时间复核后统一完成，这里只用轮末节流。
-      if (kiro?.proxy.isRunning()) await accountSnapshots.balance(accountId);
-      return null;
-    },
-  });
+  const onKiroTurnEnd = (id: string) => {
+    if (accountsOpen() && kiro?.proxy.isRunning()) quotaService.kiroTurnEnd(id);
+  };
   // CLI 预读可能在账号经理装配前完成。账号自身的 onChanged 不接入环境探测。
   let syncCli: ((id: DelegateBackendId, updated?: boolean) => void) | undefined;
   let syncCodexProtocol: (() => void) | undefined;
@@ -1140,7 +1135,7 @@ async function assembleServer(
           if (acc?.type === 'agy') void agyAccounts?.refreshFromLiveProc(acc.accountId);
           else if (acc?.type === 'dsh') dshAccounts?.refreshAfterRun(acc.accountId);
           else if (acc?.type === 'kirocli' || (acc?.type === 'claude' && accounts?.isKiro(acc.accountId))) {
-            kiroBalanceCollector.poll(acc.accountId);
+            onKiroTurnEnd(acc.accountId);
           }
         }
       }, routing: placement.routing, piAdapter: localPi?.piAdapter ?? placement.piAdapter,
@@ -1164,7 +1159,7 @@ async function assembleServer(
         : undefined,
       kirocli: kiro ? {
         listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],
-        accountSource: kirocliAccounts, tokens: kiroTokens, service: kiro, watch: watchAdapter('kirocli'),
+        accountSource: kirocliAccounts, tokens: kiroTokens, watch: watchAdapter('kirocli'),
         ...(kiroGuest && { install: async () => kiroGuest }),
         pool: { async resolve(ref) {
           return resolveLocalKiroEndpoint(ref, {
@@ -1282,7 +1277,7 @@ async function assembleServer(
     },
     toolProfiles,
     resumeExtras: (sessionId) => rebuild.resumeExtras(sessionId),
-    onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
+    onKiroTurnEnd,
     codexAccountKind: (id) => codexAccounts?.accountKind(id) ?? 'subscription',
     piAccountKind: (id) => piAccounts?.accountKind(id) ?? 'api',
     pluginDir: browserPlugin,
@@ -1862,8 +1857,6 @@ async function assembleServer(
         model: pickAgyTestModel(list.map(m => ({ id: m.id, name: m.label })), list.find(m => m.isDefault)?.id ?? null),
       }),
     }),
-    readTestQuota: id => testingAccount({ type: 'agy', accountId: id }, async () =>
-      quotaInfoToAgy(await (await dual.local.registry.get('agy')).quota({ machine: 'local', type: 'agy', accountId: id }))),
     running: (id) => running({ family: 'agy', id }),
     ...externalOccupancy('agy'),
     livePids: (id) => id ? (dual.opened?.pids('agy', id) ?? []) : [],
@@ -2249,19 +2242,7 @@ async function assembleServer(
     usage: (id, dir, signal, manual = false) => isIsolatedDir(dir, 'claude')
       ? fetchIsolatedClaudeQuota(vmBridge, id, manual, signal)
       : fetchUsage(dir, signal),
-    balance: async (id, dir, signal) => {
-      // 旧 balance() 还会枚举全部凭据同步邮箱。这里只用同一 Admin 单账号余额入口，不启动服务。
-      if (signal.aborted || !kiro!.proxy.isRunning() || kiro!.proxy.serviceState().proxy !== 'ready') return null;
-      const meta = resolveApi(id, dir)?.kiro;
-      if (!meta || !hasKiroCredential(meta)) return null;
-      const { ok, json } = await kiro!.proxy.request('GET', `/credentials/${meta.credentialId}/balance`);
-      if (signal.aborted || !ok || !json || typeof json !== 'object') return null;
-      const { currentUsage, usageLimit, subscriptionTitle, nextResetAt } = json as Record<string, unknown>;
-      if (typeof currentUsage !== 'number' || !Number.isFinite(currentUsage) || currentUsage < 0 ||
-          typeof usageLimit !== 'number' || !Number.isFinite(usageLimit) || usageLimit < 0) return null;
-      return { used: currentUsage, limit: usageLimit, subscription: typeof subscriptionTitle === 'string' ? subscriptionTitle : null,
-        resetsAt: typeof nextResetAt === 'number' && Number.isFinite(nextResetAt) && nextResetAt > 0 ? Math.round(nextResetAt * 1000) : null };
-    },
+    balance: (id, dir, signal, manual = false) => kiro!.probeBalance(id, signal, manual, dir),
     record: (id, sample, at) => {
       if (sample.kind === 'claude') recordClaudeUsageSnapshot(sample.info, id, 'subscription');
       else {

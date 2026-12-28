@@ -11,4 +11,4 @@ export { recordDelegateUsage, resolveDelegateRequestId, isLedgerBackend, type De
 export { recordCodexRateLimits } from './codex.js';
 export { recordAgyQuotaSnapshot } from './agy.js';
 export { recordCodeBuddyQuotaSnapshot } from './codebuddy.js';
-export { KiroBalanceCollector, recordKiroBalanceSnapshot, type KiroBalanceCollectorOptions } from './kiro.js';
+export { recordKiroBalanceSnapshot } from './kiro.js';

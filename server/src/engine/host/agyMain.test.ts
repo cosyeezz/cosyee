@@ -440,7 +440,6 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
     machine: 'local',
     accounts: async () => [{ id: 'pi-vm-1', label: 'Pi VM', home: piVmDir, state: 'ready' }],
     install: async () => ({ kind: 'npm', package: 'pi', bin: 'pi', version: '1.0.0' }),
-    quota: async () => null,
   });
   const kiroList = [
     { id: 'kiro-vm-1', dir: kiroVmDir, label: 'Kiro VM' },
@@ -473,7 +472,6 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
       },
       pool: { resolve: async () => ({ namespaceId: null, baseUrl: 'http://127.0.0.1:1', group: 'g', credentialId: 1 }) },
       tokens: { apiKey: () => null, accessToken: async () => ({ accessToken: 't', expiresAt: '', authMethod: 'social', provider: 'Google' }) },
-      service: { balance: async () => ({ subscription: 'Pro', used: 0, limit: 100 }), cachedBalance: () => null },
       credentialIdOf: () => 1,
     },
     routing: {

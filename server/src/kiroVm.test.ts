@@ -340,7 +340,7 @@ describe('本机 kiro.rs 与虚拟机账号隔离', () => {
     vi.stubGlobal('fetch', fetch);
     h.service.init();
     const { service } = h;
-    await expect(service.balance(id)).rejects.toMatchObject({ status: 409 });
+    await expect(service.probeBalance(id, new AbortController().signal, true, dir)).rejects.toMatchObject({ status: 409 });
     await service.refreshModels(id).catch(() => {});
     service.engine.maybeAutoInstall();
     expect(await service.cleanupRemoved(id, dir, () => {})).toBe('clean');

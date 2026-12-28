@@ -583,34 +583,11 @@ export class AccountService implements AccountSnapshots {
     return false;
   }
 
-  async balance(id: string): Promise<KiroBalance | null> {
-    const row = this.current(id);
-    if (row?.api?.kind !== 'kiro') return null;
-    const result = await this.sample(row);
-    return result?.kind === 'kiro' ? result.info : null;
-  }
-
   noteUsage(id: string, info: UsageInfo, generation?: number): void {
     const row = this.current(id, generation);
     if (!row || row.api || info.at < row.createdAt || !this.subscriptionCurrent(row)) return;
     this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation: row.generation,
       value: { at: info.at, partialQuota: true, quota: { kind: 'claude', info } } }]);
-  }
-
-  private async sample(row: AccountRecord, manual = false): Promise<Sample | null> {
-    const { id, generation } = row;
-    if (!row.api && !this.subscriptionCurrent(row)) return null;
-    const ok = await this.collector.immediate(row, generation, manual, async signal => {
-      const current = this.current(id, generation);
-      if (!current || (!current.api && !this.subscriptionCurrent(current))) return false;
-      const lease = acquireAccountUse(this.deps.db, current, 'collection');
-      if (!lease) return false;
-      try { return !!await this.fetch(current, signal, manual); }
-      finally { lease.release(); }
-    });
-    const quota = ok && this.current(id, generation)?.observation?.quota;
-    return quota && quota.status === 'ok' && quota.fullAt != null && quota.fullAt > (row.observation?.quota.fullAt ?? -1)
-      && 'kind' in quota.value ? quota.value : null;
   }
 
   private async fetch(row: AccountRecord, signal: AbortSignal, manual: boolean): Promise<Sample | null> {

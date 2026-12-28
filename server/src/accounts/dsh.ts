@@ -454,17 +454,6 @@ export class DshAccounts {
     return this.walletState(a.dir, current ? row : undefined);
   }
 
-  /** 余额快照（账本采集用）：只给已登录、读到过余额的账号 */
-  quotaSnapshots(): { id: string; label: string; quota: DshQuota }[] {
-    const out: { id: string; label: string; quota: DshQuota }[] = [];
-    for (const a of this.s.list) {
-      const { c, quota } = this.listState(a);
-      if (!quota) continue;
-      out.push({ id: a.id, label: a.label || c?.contact || a.id, quota });
-    }
-    return out;
-  }
-
   /** 委派跑完后余额变了：标记过期，下次列表 / 账本采集时重读 */
   noteRun(id: string): void {
     const c = this.cache.get(id);

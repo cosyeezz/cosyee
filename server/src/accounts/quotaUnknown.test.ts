@@ -1,8 +1,17 @@
 import { expect, it } from 'vitest';
 import { mergeClaudeEvent, parseUsage, quotaInfoToUsage } from '../usage.js';
-import { claudeQuotaToUnified } from './quota.js';
+import { claudeQuotaToUnified, kiroQuotaToUnified } from './quota.js';
+import { read } from './sources/validation.js';
 import { claude } from './sources/claude.js';
 import { suggestAccountByQuota } from './quotaAdvice.js';
+
+it.each(['limit', 'used', 'resetsAt'] as const)('Kiro 观测拒绝 %s 非有限值和数字字符串', field => {
+  const info = { subscription: null, used: 80, limit: 100, resetsAt: 1000 };
+  expect(kiroQuotaToUnified(info, 1).windows[0]?.usedPercent).toBe(80);
+  for (const bad of [NaN, Infinity, -Infinity, 'not-a-number', '100']) {
+    expect(read(() => claude.parseQuota!({ kind: 'kiro', info: { ...info, [field]: bad } }, null))).toBeUndefined();
+  }
+});
 
 it.each([undefined, null, NaN, '13'])('未知百分比 %s 保留窗口，不能推荐', percent => {
   const info = parseUsage({ rate_limits: { limits: [{ kind: 'session', percent }, { kind: 'weekly_all', percent: 0 }] } }, 1)!;

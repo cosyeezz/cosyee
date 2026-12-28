@@ -145,7 +145,7 @@ it.each(['guest001', 'local001'])('列表与账本只读账号库，列表和轮
   const quota = { available: true, fetchedAt: 110, wallets: [{ currency: 'CNY', total: 4, granted: 0, toppedUp: 4 }] };
   store.accountDb.write([{ op: 'observe', key, generation: 1, value: { at: 110, quota } }]);
   expect(list()).toEqual(quota);
-  expect(acc.quotaSnapshots().find(a => a.id === id)?.quota).toEqual(quota);
+  expect(store.accountDb.get(key)?.observation?.quota.value).toEqual(quota);
   expect(fetch).toHaveBeenCalledTimes(1);
   acc.refreshAfterRun(id);
   expect(queued).toEqual([id, id]);
@@ -159,7 +159,12 @@ it.each(['loggedOut', 'changedDir'])('虚拟机停机时不展示不再匹配的
   onTestFinished(() => acc.dispose());
   const entry = () => acc.list({ probe: false }).list.find(a => a.id === key.id)!;
   expect(entry().quota?.wallets[0].total).toBe(8);
-  expect(acc.quotaSnapshots()).toHaveLength(1);
+  const visible = () => {
+    const row = store.accountDb.get(key)!;
+    const current = store.state.dshAccounts.list.find(a => a.id === key.id)!;
+    return row.dir === current.dir && acc.walletVisible(row, current.dir);
+  };
+  expect(visible()).toBe(true);
   if (reason === 'loggedOut') {
     store.accountDb.write([{ op: 'observe', key, generation: 1, value: { at: 11, login: { status: 'loggedOut' } } }]);
   } else {
@@ -172,7 +177,7 @@ it.each(['loggedOut', 'changedDir'])('虚拟机停机时不展示不再匹配的
   expect(store.accountDb.get(key)?.observation?.quota.value).toMatchObject({ fetchedAt: 10 });
   expect(acc.loggedIn(key.id)).toBe(true);
   expect(entry().quota).toBeNull();
-  expect(acc.quotaSnapshots()).toEqual([]);
+  expect(visible()).toBe(false);
 });
 
 it.each(['超时', '断网', '正文中断', '网页身份断网', '网页钱包断网', '重启后断网'])('虚拟机运行中%s：列表失败保留余额，60 秒后才重试', async reason => {
@@ -274,7 +279,7 @@ it('网页账号身份与钱包共用客体读取，宿主没有命令行或网�
   bind(acc);
   await acc.triggerRefresh(key.id);
   expect(calls.sort()).toEqual(['/api/v0/users/get_user_summary', '/auth-api/v0/users/current']);
-  expect(acc.quotaSnapshots()[0]?.quota.wallets[0].total).toBe(12);
+  expect(store.accountDb.get(key)?.observation?.quota.value).toMatchObject({ wallets: [{ total: 12 }] });
   expect(resolveDsh).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -305,7 +310,7 @@ it.each([true, false])('本机安装=%s：跨位置同身份分别展示，停�
   expect(acc.list({ probe: false }).list.find(a => a.id === key.id)?.quota?.wallets[0].total).toBe(8);
   const restarted = new DshAccounts({ store, fetch: host, resolveDsh, vmRunning: () => false });
   onTestFinished(() => restarted.dispose());
-  expect(restarted.quotaSnapshots()[0]?.quota.wallets[0].total).toBe(8);
+  expect(restarted.walletVisible(store.accountDb.get(key)!, store.accountDb.get(key)!.dir!)).toBe(true);
   expect(restarted.list({ probe: false }).list.find(a => a.id === key.id)?.quota?.wallets[0].total).toBe(8);
   running = true;
   const beforeProbe = store.accountDb.get(key)?.observation;
@@ -417,7 +422,7 @@ it.each([[true, true], [true, false], [false, false]])('真实装配跨位置：
   bind(acc);
   await acc.triggerRefresh(key.id);
   expect(reads).toBe(1);
-  expect(acc.quotaSnapshots()[0]?.quota.wallets[0].total).toBe(7);
+  expect(store.accountDb.get(key)?.observation?.quota.value).toMatchObject({ wallets: [{ total: 7 }] });
   blocked = true;
   await expect(engine.models({ account, fresh: true })).rejects.toThrow();
   expect(host.requests).toHaveLength(1);

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { DshAccountEntry, DshWallet } from '@cosyee/shared';
+import type { DshAccountEntry } from '@cosyee/shared';
 import { locateDsh } from '../../host/cliFiles.js';
 import { createDshHost, type DshHostOptions } from './host.js';
 import { createDshAdapter } from './index.js';
@@ -14,10 +14,9 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 const entry = (id: string, o: Partial<DshAccountEntry> = {}): DshAccountEntry =>
   ({ id, label: '', plan: null, loggedIn: true, active: false, isDefault: false, running: 0, ...o });
 
-function setup(rows: DshAccountEntry[], o: Partial<DshHostOptions> = {}, wallets: DshWallet[] = []) {
+function setup(rows: DshAccountEntry[], o: Partial<DshHostOptions> = {}) {
   const list = vi.fn(() => ({ installed: true, list: rows }) as never);
-  const host = createDshHost({ locate: locateDsh, machine: 'local', accounts: { list, accountFor: id => ({ id, dir }),
-    quotaSnapshots: () => [{ id: 'a', label: 'a', quota: { wallets, available: true, fetchedAt: 1 } }] }, ...o });
+  const host = createDshHost({ locate: locateDsh, machine: 'local', accounts: { list, accountFor: id => ({ id, dir }) }, ...o });
   return { host, list };
 }
 
@@ -47,14 +46,8 @@ it('账号状态与旧服务一致，只读本地不探测；停用账号旧服�
   expect(engine.capabilities.some(c => c.id === 'login')).toBe(false);
 });
 
-it('余额按币种分别给出，没有余额返回空', async () => {
-  const { host } = setup([entry('a')], {}, [
-    { currency: 'CNY', total: 12.5, granted: null, toppedUp: null }, { currency: 'USD', total: 0, granted: 0, toppedUp: 0 }]);
-  const ref = (accountId: string) => ({ machine: 'local', type: 'dsh', accountId });
-  expect(await host.quota!(ref('a'))).toEqual([
-    { id: 'wallet:CNY', label: 'CNY', usedPercent: null, remaining: { unit: 'cny', value: 12.5 } },
-    { id: 'wallet:USD', label: 'USD', usedPercent: null, remaining: { unit: 'usd', value: 0 } }]);
-  expect(await host.quota!(ref('b'))).toBeNull();
+it('宿主不提供独立余额读取', () => {
+  expect(setup([entry('a')]).host).not.toHaveProperty('quota');
 });
 
 it('定位给出 Node、入口脚本和版本；没装返回空，Node 不够新时说明要求', () => {

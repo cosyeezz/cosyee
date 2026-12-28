@@ -429,7 +429,9 @@ function makeHarness(opts: {
   const begin = (accountId?: string) => kiro.beginAccountLogin({ flowId: 'concurrent', kind: 'kiro', method: 'builderId',
     mode: accountId ? 'relogin' : 'add', accountId: accountId ?? 'other001', dir: accountId ? accounts.dirFor(accountId)! : root,
     route: { place: 'host' }, signal: new AbortController().signal, onWaiting: () => {} });
-  return { facade, start, wait, close, begin, reset, store, accounts, kiro, spawned, runningMap, server, logs, modelsChanged, changes, runtimeChanged };
+  const probe = async (id: string, manual = true, signal = new AbortController().signal) =>
+    kiro.probeBalance(id, signal, manual, store.accountDb.get({ family: 'claude', id })!.dir!);
+  return { facade, start, wait, close, begin, reset, store, accounts, kiro, probe, spawned, runningMap, server, logs, modelsChanged, changes, runtimeChanged };
 }
 
 type Harness = ReturnType<typeof makeHarness>;
@@ -1898,14 +1900,14 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     h.server.credentialList = undefined;
     const email = 'old@example.test';
     h.server.creds.get(1)!.email = email;
-    await h.kiro.balance(id);
+    await h.probe(id);
     expect(storedApi(h, id).kiroEmail).toBe(email);
     h.server.credentialList = noEmail;
     const job = h.start({ method: 'apiKey', accountId: id, apiKey: 'ksk_second_key_002' });
     await h.wait(job, 'done');
     expect(h.facade.getLogin(job)!.status).toBe('done');
     expect([...h.server.creds.keys()]).toEqual([2]);
-    await h.kiro.balance(id);
+    await h.probe(id);
     expect(readApiConfig(dir)?.kiro).toMatchObject({ credentialId: 2 });
     expect(readApiConfig(dir)?.kiro).not.toHaveProperty('email');
     expect(storedApi(h, id).kiroEmail).toBeUndefined();
@@ -1942,7 +1944,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect([...h.server.groups]).toEqual([id]);
     }
     failOnce(1);
-    await expect(h.kiro.balance(id)).resolves.toMatchObject({ used: 12.5 });
+    await expect(h.probe(id)).resolves.toMatchObject({ used: 12.5 });
     expect(fs.readFileSync(path.join(dir, 'cosyee-api.json')).equals(before)).toBe(true);
     expect(storedApi(h, id).kiroEmail).toBe('old@example.test');
     expect(h.logs.join(' ')).not.toContain('synthetic private response');
@@ -2036,145 +2038,56 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     await h.close();
   });
 
-  it('额度：从服务读取并换算重置时间；写入 cachedBalance 缓存并在移除账号时清理；凭据不在服务里时给出重新登录提示', async () => {
+  it('额度：轮末只查单凭据，换算重置时间，凭据消失提示重新登录', async () => {
     const h = makeHarness();
-    const { id, dir } = await loginApiKey(h, 'ksk_valid_key_001');
-    expect(h.kiro.cachedBalance(id)).toBeNull();
-    const expected = { subscription: 'KIRO PRO', used: 12.5, limit: 500, resetsAt: 1700000000500 };
-    expect(await h.kiro.balance(id)).toEqual(expected);
-    const callsAfter = h.server.calls.length;
-    expect(h.kiro.cachedBalance(id)).toEqual(expected);
-    expect(h.server.calls.length).toBe(callsAfter);
-
+    const { id } = await loginApiKey(h, 'ksk_valid_key_001');
+    const before = h.server.calls.length;
+    expect(await h.probe(id, false)).toEqual({ subscription: 'KIRO PRO', used: 12.5, limit: 500, resetsAt: 1700000000500 });
+    expect(h.server.calls.slice(before)).toEqual(['GET /credentials/1/balance']);
     h.server.creds.clear();
-    await expect(h.kiro.balance(id)).rejects.toThrow('重新登录');
-    // 失败时仍保留旧缓存；移除账号后清空
-    expect(h.kiro.cachedBalance(id)).toEqual(expected);
-    await h.kiro.removeAccount(id, dir);
-    expect(h.kiro.cachedBalance(id)).toBeNull();
+    await expect(h.probe(id)).rejects.toThrow('重新登录');
     await h.close();
   });
 
-  it('当前额度：成功应答时采样，读取不续期、不补查，回拨、重置及十五分钟边界拒绝历史', async () => {
-    let now = 1_700_000_000_000;
-    const h = makeHarness({ now: () => now });
+  it('额度：取消传到底层，停机手动探测不启动服务', async () => {
+    const h = makeHarness();
     const { id } = await loginApiKey(h, 'ksk_balance_clock_001');
     try {
-      expect(h.kiro.currentBalance(id)).toBeNull();
-      const pending = h.kiro.balance(id);
-      now += 100;
-      const fetchedAt = now;
-      const value = await pending;
-      const expected = { value, fetchedAt };
-      const calls = h.server.calls.length;
-      const spies = [vi.spyOn(fs, 'readFileSync'), vi.spyOn(h.accounts, 'existingKiroDir'), vi.spyOn(h.accounts, 'listKiroAccounts'),
-        vi.spyOn(h.kiro.proxy, 'start'), vi.spyOn(h.kiro.admin, 'balance'), vi.spyOn(h.kiro, 'loadCredentials'), vi.spyOn(h.kiro, 'refreshModels')];
-      const first = h.kiro.currentBalance(id);
-      now = value.resetsAt! - 1;
-      const before = h.kiro.currentBalance(id);
-      now++;
-      const reset = h.kiro.currentBalance(id);
-      const counts = spies.map(s => s.mock.calls.length);
-      for (const spy of spies) spy.mockRestore();
-      expect(counts).toEqual([0, 0, 0, 0, 0, 0, 0]);
-      expect(h.server.calls).toHaveLength(calls);
-      expect(first).toEqual(expected);
-      expect(before).toEqual(expected);
-      expect(reset).toBeNull();
-      expect(h.kiro.cachedBalance(id)).toEqual(value);
-      h.server.balance.nextResetAt = 0;
-      const second = await h.kiro.balance(id);
-      const at = now;
-      expect(second.resetsAt).toBeNull();
-      now = at - 1;
-      expect(h.kiro.currentBalance(id)).toBeNull();
-      now = at + OBSERVATION_TTL_MS - 1;
-      expect(h.kiro.currentBalance(id)).toEqual({ value: second, fetchedAt: at });
-      now++;
-      expect(h.kiro.currentBalance(id)).toBeNull();
-      expect(h.kiro.cachedBalance(id)).toEqual(second);
-    } finally {
-      await h.close();
-    }
+      const abort = new AbortController();
+      const fetch = vi.fn(h.server.fetch);
+      vi.spyOn(h.kiro.proxy, 'fetchFn').mockReturnValue(fetch);
+      const pending = h.probe(id, false, abort.signal);
+      abort.abort();
+      await expect(pending).rejects.toBeDefined();
+      expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      await h.kiro.proxy.stop();
+      const start = vi.spyOn(h.kiro.proxy, 'start');
+      await expect(h.probe(id)).rejects.toMatchObject({ status: 502 });
+      expect(start).not.toHaveBeenCalled();
+    } finally { await h.close(); }
   });
 
-  it('当前额度：失败和原址不可查只撤下当前值，代理重新就绪不能复活旧样本', async () => {
+  it('额度：原址不可查、代理换轮均拒绝，重新就绪后可以重新采样', async () => {
     const h = makeHarness();
     h.server.balance.nextResetAt = 0;
     const { id } = await loginApiKey(h, 'ksk_balance_proxy_001');
     try {
-      const first = await h.kiro.balance(id);
-      expect(h.kiro.currentBalance(id)?.value).toEqual(first);
-      vi.spyOn(h.store.accountDb, 'get').mockImplementationOnce(() => { throw new Error('模拟代次读取失败'); });
-      expect(h.kiro.currentBalance(id)).toBeNull();
+      const first = await h.probe(id);
+      expect(first.resetsAt).toBeNull();
       vi.spyOn(h.accounts, 'existingKiroDir').mockImplementationOnce(() => { throw new Error('模拟原址不可查'); });
-      await expect(h.kiro.balance(id)).rejects.toThrow('模拟原址不可查');
-      expect(h.kiro.currentBalance(id)).toBeNull();
-      expect(h.kiro.cachedBalance(id)).toEqual(first);
-      await h.kiro.balance(id);
-      h.server.balanceFail = () => true;
-      await expect(h.kiro.balance(id)).rejects.toMatchObject({ status: 502 });
-      expect(h.kiro.currentBalance(id)).toBeNull();
-      expect(h.kiro.cachedBalance(id)).toEqual(first);
-      h.server.balanceFail = () => false;
-      await h.kiro.balance(id);
-      expect(h.kiro.currentBalance(id)?.value).toEqual(first);
+      await expect(h.probe(id)).rejects.toThrow('模拟原址不可查');
       const gate = deferred();
-      vi.spyOn(h.kiro.admin, 'balance').mockImplementationOnce(async () => {
+      vi.spyOn(h.kiro.admin, 'probeBalance').mockImplementationOnce(async () => {
         await gate.promise;
         return { ...first, used: 99 };
       });
-      const pending = h.kiro.balance(id);
+      const pending = h.probe(id);
       h.spawned[0]!.proc.emit('error', new Error('synthetic-failure'));
-      expect(h.kiro.currentBalance(id)).toBeNull();
       await h.kiro.proxy.start();
-      expect(h.kiro.currentBalance(id)).toBeNull();
       gate.resolve();
       await expect(pending).rejects.toMatchObject({ status: 409 });
-      expect(h.kiro.currentBalance(id)).toBeNull();
-      expect(h.kiro.cachedBalance(id)).toEqual(first);
-      await h.kiro.balance(id);
-      expect(h.kiro.currentBalance(id)?.value).toEqual(first);
-      await h.kiro.proxy.stop();
-      await h.kiro.proxy.start();
-      expect(h.kiro.currentBalance(id)).toBeNull();
-      expect(h.kiro.cachedBalance(id)).toEqual(first);
-    } finally {
-      await h.close();
-    }
-  });
-
-  it.each(['成功', '失败'])('当前额度：同代新请求%s后迟到的旧应答不污染当前态或历史', async result => {
-    let now = 1_700_000_000_000;
-    const h = makeHarness({ now: () => now });
-    const { id } = await loginApiKey(h, 'ksk_balance_order_001');
-    try {
-      const first = await h.kiro.balance(id);
-      const gate = deferred();
-      const query = vi.spyOn(h.kiro.admin, 'balance').mockImplementationOnce(async () => {
-        await gate.promise;
-        if (result === '成功') throw new Error('过时失败');
-        return { ...first, used: 99 };
-      });
-      const pending = h.kiro.balance(id);
-      const next = { ...first, used: 33 };
-      const fetchedAt = ++now;
-      if (result === '成功') {
-        const extended = { ...next, diagnostic: 'synthetic-untrusted-field' };
-        query.mockResolvedValueOnce(extended);
-        await h.kiro.balance(id);
-      } else {
-        query.mockRejectedValueOnce(new Error('新请求失败'));
-        await expect(h.kiro.balance(id)).rejects.toThrow('新请求失败');
-      }
-      now++;
-      gate.resolve();
-      await expect(pending).rejects.toMatchObject({ status: 409 });
-      expect(h.kiro.currentBalance(id)).toEqual(result === '成功' ? { value: next, fetchedAt } : null);
-      expect(h.kiro.cachedBalance(id)).toEqual(result === '成功' ? next : first);
-    } finally {
-      await h.close();
-    }
+      expect(await h.probe(id)).toEqual(first);
+    } finally { await h.close(); }
   });
 
   it.each([-1, OBSERVATION_TTL_MS])('当前额度：时钟偏移 %i 的挂起请求不能写回或续期', async delta => {
@@ -2182,93 +2095,72 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const h = makeHarness({ now: () => now });
     const { id } = await loginApiKey(h, 'ksk_balance_late_001');
     try {
-      const first = await h.kiro.balance(id);
-      vi.spyOn(h.kiro.admin, 'balance').mockResolvedValueOnce({ ...first, used: 99 });
-      const pending = h.kiro.balance(id);
+      const pending = h.probe(id);
       now += delta;
       await expect(pending).rejects.toMatchObject({ status: 409 });
-      expect(h.kiro.currentBalance(id)).toBeNull();
-      expect(h.kiro.cachedBalance(id)).toEqual(first);
     } finally {
       await h.close();
     }
   });
 
-  it('额度：重登后旧值与迟到结果都不可用，新代失败保留上次成功值和时间', async () => {
+  it('额度：重登后拒绝迟到结果，新代可以重新采集并如实返回失败', async () => {
     const h = makeHarness();
     const { id } = await loginApiKey(h, 'ksk_balance_first_001');
     const key = { family: 'claude' as const, id };
     const generation = h.store.accountDb.get(key)!.generation;
-    const first = await h.kiro.balance(id);
+    const first = await h.probe(id);
     const next = { ...first, used: 25, resetsAt: 1700000001500 };
     const gate = deferred();
-    const query = vi.spyOn(h.kiro.admin, 'balance').mockImplementationOnce(async () => {
+    const query = vi.spyOn(h.kiro.admin, 'probeBalance').mockImplementationOnce(async () => {
       await gate.promise;
       return { ...first, used: 99 };
     });
-    const pending = h.kiro.balance(id);
+    const pending = h.probe(id);
     try {
       const loginGate = deferred();
       h.server.beforeModels = () => loginGate.promise;
       const job = h.start({ accountId: id, method: 'apiKey', apiKey: 'ksk_balance_second_001' });
       await h.wait(job, 'waiting');
-      expect(h.kiro.cachedBalance(id)).toBeNull();
-      await expect(h.kiro.balance(id)).rejects.toMatchObject({ status: 409, message: '账号状态已变化' });
+      await expect(h.probe(id)).rejects.toMatchObject({ status: 409, message: '账号状态已变化' });
       loginGate.resolve();
       await h.wait(job, 'done');
       expect(h.facade.getLogin(job)!.status).toBe('done');
       expect(h.store.accountDb.get(key)!.generation).toBe(generation + 1);
-      expect(h.kiro.cachedBalance(id)).toBeNull();
       query.mockResolvedValueOnce(next);
-      await expect(h.kiro.balance(id)).resolves.toEqual(next);
+      await expect(h.probe(id)).resolves.toEqual(next);
     } finally {
       gate.resolve();
       await expect(pending).rejects.toMatchObject({ status: 409, message: '账号状态已变化' });
     }
-    expect(h.kiro.cachedBalance(id)).toEqual(next);
     query.mockRejectedValueOnce(new Error('模拟查询失败'));
-    await expect(h.kiro.balance(id)).rejects.toThrow('模拟查询失败');
-    expect(h.kiro.cachedBalance(id)).toEqual(next);
+    await expect(h.probe(id)).rejects.toThrow('模拟查询失败');
     expect(query).toHaveBeenCalledTimes(3);
     await h.close();
   });
 
-  it('额度：未注入代次仍兼容旧调用，失败保留缓存，移除清空', async () => {
+  it('额度：缺少代次不能请求', async () => {
     const h = makeHarness({ withoutGeneration: true });
-    h.server.balance.nextResetAt = 0;
-    const { id, dir } = await loginApiKey(h, 'ksk_balance_no_hook');
-    const first = await h.kiro.balance(id);
-    expect(first.used).toBe(12.5);
-    expect(h.kiro.cachedBalance(id)).toEqual(first);
-    expect(h.kiro.currentBalance(id)).toBeNull();
-    h.server.balanceFail = () => true;
-    await expect(h.kiro.balance(id)).rejects.toMatchObject({ status: 502 });
-    expect(h.kiro.cachedBalance(id)).toEqual(first);
-    await h.kiro.removeAccount(id, dir);
-    expect(h.kiro.cachedBalance(id)).toBeNull();
+    const { id } = await loginApiKey(h, 'ksk_balance_no_hook');
+    await expect(h.probe(id)).rejects.toMatchObject({ status: 409 });
     await h.close();
   });
 
-  it('额度：登录期间隐藏，取消后恢复同代缓存', async () => {
+  it('额度：登录期间拒绝探测，取消后恢复同代查询', async () => {
     const h = makeHarness();
     h.server.balance.nextResetAt = 0;
     const { id, dir } = await loginApiKey(h, 'ksk_balance_old_001');
-    const first = await h.kiro.balance(id);
-    expect(h.kiro.cachedBalance(id)).toEqual(first);
-    expect(h.kiro.currentBalance(id)?.value).toEqual(first);
+    const first = await h.probe(id);
     const loginGate = deferred();
     h.server.beforeModels = () => loginGate.promise;
     const job = h.start({ accountId: id, method: 'apiKey', apiKey: 'ksk_balance_old_002' });
     await h.wait(job, 'waiting');
-    expect(h.kiro.cachedBalance(id)).toBeNull();
-    expect(h.kiro.currentBalance(id)).toBeNull();
+    await expect(h.probe(id)).rejects.toMatchObject({ status: 409 });
     void h.facade.cancelLogin(job);
     loginGate.resolve();
     await h.wait(job, 'failed');
     expect(h.facade.getLogin(job)!.status).toBe('failed');
-    expect(h.kiro.cachedBalance(id)).toEqual(first);
+    expect(await h.probe(id)).toEqual(first);
     await h.kiro.removeAccount(id, dir);
-    expect(h.kiro.cachedBalance(id)).toBeNull();
     await h.close();
   });
 
@@ -2277,25 +2169,25 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     h.server.balance.nextResetAt = 0;
     const { id, dir } = await loginApiKey(h, 'ksk_balance_current_001');
     const key = { family: 'claude' as const, id };
-    const first = await h.kiro.balance(id);
+    const first = await h.probe(id);
     const gate = deferred();
-    const query = vi.spyOn(h.kiro.admin, 'balance').mockImplementationOnce(async () => {
+    const query = vi.spyOn(h.kiro.admin, 'probeBalance').mockImplementationOnce(async () => {
       await gate.promise;
       return first;
     });
-    const pending = h.kiro.balance(id);
+    const pending = h.probe(id);
     if (reason === '手动增代') h.store.accountDb.write([{ op: 'invalidate', key }]);
     if (reason === '停用') h.store.accountDb.write([{ op: 'patch', key, patch: { disabled: true } }]);
-    if (reason === '移除') await h.kiro.removeAccount(id, dir);
+    if (reason === '移除') {
+      h.store.accountDb.write([{ op: 'remove', key, at: Date.now() }]);
+      await h.kiro.removeAccount(id, dir);
+    }
     if (reason === '关闭') await h.close();
-    expect(h.kiro.cachedBalance(id)).toBeNull();
-    expect(h.kiro.currentBalance(id)).toBeNull();
     gate.resolve();
     await expect(pending).rejects.toMatchObject({ status: 409, message: '账号状态已变化' });
     if (reason === '停用' || reason === '关闭') {
-      await expect(h.kiro.balance(id)).rejects.toMatchObject({ status: 409, message: '账号状态已变化' });
+      await expect(h.kiro.probeBalance(id, new AbortController().signal, false, dir)).rejects.toMatchObject({ status: 409 });
     }
-    expect(h.kiro.cachedBalance(id)).toBeNull();
     expect(query).toHaveBeenCalledOnce();
     await h.close();
   });
@@ -2309,7 +2201,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
 
     const cred = [...h.server.creds.values()][0]!;
     cred.email = 'kiro.user@example.com';
-    await h.kiro.balance(id);
+    await h.probe(id);
     expect((readApiConfig(dir)!.kiro as { email?: string }).email).toBe('kiro.user@example.com');
     const entry = h.accounts.list().list.find((x) => x.id === id)!;
     expect(entry.name).toBe('kiro.user@example.com');
@@ -2317,9 +2209,9 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(h.changes.slice(before)).toEqual([{ notify: 'refresh' }]);
 
     // 没变化不再通知；服务里暂时没有邮箱时保留旧值
-    await h.kiro.balance(id);
+    await h.probe(id);
     delete cred.email;
-    await h.kiro.balance(id);
+    await h.probe(id);
     expect(h.changes.length).toBe(before + 1);
     expect((readApiConfig(dir)!.kiro as { email?: string }).email).toBe('kiro.user@example.com');
     await h.close();
@@ -2329,7 +2221,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const h = makeHarness();
     const { id } = await loginApiKey(h, 'ksk_valid_key_001');
     h.server.balanceFail = () => true;
-    const err = await h.kiro.balance(id).catch((e: Error & { status?: number }) => e);
+    const err = await h.probe(id).catch((e: Error & { status?: number }) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as { status?: number }).status).toBe(502);
     expect((err as Error).message).not.toContain('ksk_leaked_secret_xyz');
@@ -2457,7 +2349,7 @@ describe('随 cosyee 启动与账号凭据状态', () => {
       blocked = '这个账号在虚拟机里运行';
       const denied = { status: 409, message: blocked };
       const fetch = vi.spyOn(h.server, 'fetch');
-      await expect(h.kiro.balance(id)).rejects.toMatchObject(denied);
+      await expect(h.probe(id)).rejects.toMatchObject(denied);
       await expect(h.kiro.modelList(id)).rejects.toMatchObject(denied);
       await expect(Promise.resolve().then(() => h.kiro.refreshModels(id))).rejects.toMatchObject(denied);
       expect((await h.wait(h.start({ method: 'apiKey', apiKey: 'ksk_gate_two_1234567890', accountId: id }), 'failed')).error).toContain(blocked);
@@ -2931,7 +2823,7 @@ describe('旧格式（每账号一个进程）账号', () => {
   it('旧格式账号：额度查询提示重新登录；重新登录等同于重新添加并归档旧目录', async () => {
     const h = makeHarness();
     const dir = makeLegacyAccount(h, 'legacy2', idcCred, 'apiKey');
-    await expect(h.kiro.balance('legacy2')).rejects.toThrow('请重新登录');
+    await expect(h.probe('legacy2')).rejects.toThrow('请重新登录');
 
     const job = h.start({ method: 'apiKey', accountId: 'legacy2', apiKey: 'ksk_relogin_legacy' });
     await h.wait(job, 'done');
