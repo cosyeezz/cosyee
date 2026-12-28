@@ -14,7 +14,7 @@ import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData 
 import { accountStore, useAppAccountSnapshot } from '../core/accounts';
 import { entryTitle } from '../ui/sidebar/accountParts';
 import { sharedSkillSelection } from '../ui/capabilities/sharedSkillSelection';
-import { api, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
+import { api, ApiError, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
@@ -3301,7 +3301,12 @@ export function MainApp() {
     }
   }, []);
   const purgeSession = useCallback((id: string) => {
-    api.purgeSession(id).then(forgetPurged).catch((e) => { flash(`永久删除失败：${errText(e)}`); loadDeleted(); });
+    api.purgeSession(id).then(forgetPurged).catch((e) => {
+      const ids = e instanceof ApiError && e.data.purgedIds;
+      if (Array.isArray(ids) && ids.every(id => typeof id === 'string')) forgetPurged({ purgedIds: ids });
+      flash(`永久删除失败：${errText(e)}`);
+      loadDeleted();
+    });
   }, [forgetPurged, loadDeleted, flash]);
 
   const deleteSessions = useCallback((dir: string, ids: string[], excludeOrigins?: string[]) => {

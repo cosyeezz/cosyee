@@ -23,13 +23,13 @@ it('直接请求：置顶、删除、恢复、永久删除分别通知实际目�
   const get = (id: string, cwd: string) => ({ id, cwd, title: id });
   const handler = createHandler({ port: () => 12345, store, pins, trash, manager: { changes },
     sessions: { get, list: () => [get(a, cwd)], locate: () => null } } as unknown as HttpDeps);
-  async function check(path: string, body: object, dirs: string[], scopes: string[]) {
+  async function check(path: string, body: object, dirs: string[], scopes: string[], expectedStatus = 200) {
     const req = Object.assign(new PassThrough(), { method: 'POST', url: `/api/${path}`, headers: { host: '127.0.0.1:12345' } });
     let status = 0, result = '';
     const res = { req, writeHead(code: number) { status = code; }, end(data: string) { result = data; } };
     req.end(JSON.stringify(body));
     await handler(req as unknown as IncomingMessage, res as unknown as ServerResponse);
-    expect(status, result).toBe(200);
+    expect(status, result).toBe(expectedStatus);
     changes.flush();
     expect(publish.mock.calls).toEqual([[expect.objectContaining({ items: [], dirs, scopes })]]);
     publish.mockClear();
@@ -49,6 +49,15 @@ it('直接请求：置顶、删除、恢复、永久删除分别通知实际目�
     const active = '33333333-3333-4333-8333-333333333333';
     expect(await check('deleted/purge', { ids: [a, active, b] }, [cwd, other], ['deleted']))
       .toMatchObject({ purgedIds: [a, b], purged: 2, failed: 1 });
+    trash.softDelete(a, cwd, a); trash.softDelete(b, other, b);
+    vi.spyOn(store, 'sessionOriginOf').mockImplementation(id => id === b ? { sessionId: a, kind: 'handoff' } : undefined);
+    const clear = store.clearSessionState.bind(store);
+    vi.spyOn(store, 'clearSessionState').mockImplementation(id => {
+      if (id === b) throw new Error('清理失败');
+      return clear(id);
+    });
+    expect(await check(`sessions/${b}/purge`, {}, [cwd], ['deleted'], 500))
+      .toEqual({ purgedIds: [a], error: '清理失败' });
   } finally { changes.dispose(); pins.dispose(); await store.idle(); }
 });
 

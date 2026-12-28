@@ -2663,6 +2663,7 @@ export interface UsageInfo {
 // POST /api/deleted/restore {ids}           → { restored: number }   批量恢复；不在已删除列表里的 id 忽略
 // POST /api/deleted/purge   {ids}           → { purgedIds: string[]; purged: number; failed: number; error: string | null }   批量永久删除；
 //                                             两种永久删除的 purgedIds 都只含实际成功的编号（含关联会话），不含失败项
+//                                             单个删除关联组中途出错时，错误响应也带上已成功的 purgedIds
 //                                             每个 id 走单个 purge 的全部校验，单个失败不影响其它，error 为第一个失败的原因
 // GET  /api/git?cwd=                        → { branch: string | null }
 // 账号管理与登录（/api/manage/*、accounts.login）见 shared/src/manage.ts。

@@ -3084,10 +3084,16 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 200, { ok: true });
       } else if (action === 'purge') {
         const purgedIds: string[] = [];
-        await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid, cwd, stage) => {
-          purgedIds.push(sid);
-          purged(sid, cwd, stage);
-        });
+        try {
+          await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid, cwd, stage) => {
+            purgedIds.push(sid);
+            purged(sid, cwd, stage);
+          });
+        } catch (e) {
+          if (!purgedIds.length) throw e;
+          // 关联组按来源顺序清理，后续失败不撤销已完成的成员。
+          return sendJson(res, e instanceof HttpError ? e.status : 500, { error: e instanceof Error ? e.message : String(e), purgedIds });
+        }
         return sendJson(res, 200, { ok: true, purgedIds });
       } else {
         const cwd = needCwd(body.cwd);

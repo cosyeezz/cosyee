@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountRow, AccountSnapshot, ServerMsg, SessionActivity, SessionSummary, SessionUsage, SubagentCost, UsageInfo } from '@cosyee/shared';
-import { api, socket } from '../core/api';
+import { api, ApiError, socket } from '../core/api';
 import { readLastSession, saveLastSession, type LastSession } from '../core/lastSession';
 import { AppShell, type AppShellProps } from '../ui/layout/AppShell';
 import type { ContextPanelProps } from '../ui/context/ContextPanel';
@@ -633,6 +633,16 @@ describe('主会话轮末额度', () => {
     await emit({ ...a, targetId: 'wrong', prefillText: '错' }, b, a, { ...b, prefillText: '重复' });
     expect(editorText()).toBe('w');
     expect(readSessionDraft('s1').text).toBe('u');
+  });
+
+  it('单次永久删除关联组中途失败，仍清掉已删除的来源草稿', async () => {
+    await editing();
+    writeSessionDraft('source', { text: '来源' });
+    writeSessionDraft('failed', { text: '保留' });
+    vi.spyOn(api, 'purgeSession').mockRejectedValue(new ApiError('清理失败', 500, { purgedIds: ['source'] }));
+    await act(async () => side().onPurgeSession!('failed'));
+    expect(readSessionDraft('source').text).toBe('');
+    expect(readSessionDraft('failed').text).toBe('保留');
   });
 
   it.each(['单个', '批量'])('普通删除保留草稿，%s永久删除只清成功项且忽略迟到撤回', async path => {
