@@ -43,7 +43,7 @@ Skill 优化五阶段（`struct` → `cases` → `effect` → `improve` → `tri
 
 ## 阶段对话沿用主会话
 
-- **不单独配置账号与模型**：五阶段会话新建时由 `manager.deliverSessionMessage` 按全局 `sessionDefaults()` 创建（与用户新建会话相同），不再传 `handoff`，也不再 `bindSessionToolProfile` 绑定独立子代理快照；`GET / POST /api/evolve/skill-opt/config`、`PersistedState.skillOptRun` 等独立运行配置已删除。需要换账号或模型时直接在阶段会话里像主会话一样切换。
+- **不单独配置账号与模型**：五阶段会话新建时由 `manager.entries.session` 按全局 `sessionDefaults()` 创建（与用户新建会话相同），不再传 `handoff`，也不再 `bindSessionToolProfile` 绑定独立子代理快照；`GET / POST /api/evolve/skill-opt/config`、`PersistedState.skillOptRun` 等独立运行配置已删除。需要换账号或模型时直接在阶段会话里像主会话一样切换。
 - **触发评估**：`server/src/server.ts:978` 注入 `claudeText`（候选账号和工厂），触发评估默认 `haiku`，冲突扫描用 `sonnet`、120 秒。按 `claude → api → kiro` 自动选号。生产统一使用 `translate/engineText.ts` 的 `createEngineTextFactory`（`server.ts:971`）；创建运行器时才取注册中心，固定账号不可用时不换号。
 - **在主会话里打开（右栏 / 最大化）**：`GET /api/evolve/skill-opt/session?session=` 返回 `{ sessionId, cwd, summary }`（非阶段会话 404）。前端 `web/src/app/MainApp.tsx` 的 `stageView` 分两种：`mode: 'dock'` 时 `sel` 切到阶段会话，主界面整块会话列（`main` JSX，会话流、输入框、附件、斜杠命令、模型/权限菜单、停止、会话坞全部复用）作为 `stageDock.node` 交给面板 Skill 页右栏渲染，主区与左右侧栏的 `PinnedRail`/`ChartRail` 不渲染；关闭面板或切走 skill 恢复原会话。点右栏「最大化」走 `openStageSession(id, cwd, target)` → `mode: 'full'`，关面板、主界面直接打开该会话，顶栏「返回自我优化」恢复原会话并重开面板到该 skill。`POST /api/evolve/skill-opt/start` 返回 `{ ok, view, sessionId, sessionCwd }`，面板据此即时接上右栏。
 - **全部阶段会话列表**：`GET /api/evolve/skill-opt/sessions` 由 `StateStore.listSkillOptSessions()` 列出登记的阶段会话，按对象工作目录（找不到再 `findCwd`）读摘要后按最近活动返回 `{ sessions }`；`MainApp.loadStageSessions` 启动空闲时、刷新侧栏时、阶段目录（`isStageDir`）会话变更时拉取，并入 `allSessions` 供侧栏「自我优化」组使用。

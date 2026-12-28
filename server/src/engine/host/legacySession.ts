@@ -15,7 +15,7 @@ type Probe =
 
 export interface LegacySessionDeps {
   store: Store;
-  manager: Pick<Manager, 'deliverScheduledTurn' | 'onTurnEnd'> & { coordinator: Pick<Coordinator, 'run'> };
+  manager: Pick<Manager, 'onTurnEnd'> & { entries: Pick<Manager['entries'], 'scheduled'>; coordinator: Pick<Coordinator, 'run'> };
   backendFor(id: DelegateBackendId): Pick<GenericDelegateBackend, 'run' | 'isBusy'> | null | undefined;
   now?(): number;
   pollMs?: number;
@@ -108,9 +108,9 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     if (first.kind === 'absent') {
       if (marked(s, r.runId)) return { state: 'unknown', reason: '上次运行的消息记录已不在会话里' };
       store.intent(s, MARK, 'sent', { at: now() }, r.runId);
-      let sent: Awaited<ReturnType<Manager['deliverScheduledTurn']>>;
+      let sent: Awaited<ReturnType<Manager['entries']['scheduled']>>;
       try {
-        sent = await manager.deliverScheduledTurn({ sessionId: s, runId: r.runId, text: r.prompt, accountId: r.accountId, signal: r.signal });
+        sent = await manager.entries.scheduled({ sessionId: s, runId: r.runId, text: r.prompt, accountId: r.accountId, signal: r.signal });
       } catch (error) {
         // 报错时可能已经落库，标记留着。
         if (probe(s, r.runId).kind === 'absent') store.finishIntent(s, MARK, r.runId);

@@ -156,13 +156,17 @@ it('取消消息先撤回队列，已是当前回合则按 turnId 中断，不�
   f.script([{ kind: 'end' }]);
   await binding.session.send({ messageId: 'u2', content: [{ type: 'text', text: '排队' }], mode: 'queue' });
   expect(binding.session.state().queue.map((q) => q.messageId)).toEqual(['u2']);
+  const interrupt = vi.spyOn(binding.session, 'interrupt');
+  const turnId = binding.session.state().turn!.turnId;
   expect(await cancelMessage(binding.session, 'queued-missing')).toBe(false);
   expect(await cancelMessage(binding.session, 'u2')).toBe(true);
   expect(binding.session.state().queue).toEqual([]);
   // 再把 u1 设为当前回合，撤回应中断 u1 并让后续排队不影响判断
   f.script([{ kind: 'end' }]);
   await binding.session.send({ messageId: 'u3', content: [{ type: 'text', text: '后' }], mode: 'queue' });
+  expect(interrupt).not.toHaveBeenCalled();
   expect(await cancelMessage(binding.session, 'u1')).toBe(true);
+  expect(interrupt).toHaveBeenCalledWith({ turnId });
   await tick(20);
   const page = await binding.session.history();
   expect(page.turns?.find((t) => t.messageIds.includes('u1'))?.outcome).toBe('interrupted');

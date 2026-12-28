@@ -19,6 +19,9 @@ const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const config = { model: 'one', effort: 'default' } as const;
+function acceptNotice(h: Awaited<ReturnType<typeof open>>, text: string, messageId: string) {
+  return h.f.registry.mailbox.accept({ sessionId: h.sessionId, messageId, text, config, mode: 'next', source: 'system', external: true });
+}
 const event = (phase: EngineCompaction['phase']): DriverEvent => ({ kind: 'compaction', data: { trigger: 'manual', phase } });
 const done: Compact = emit => { emit(event('running')); emit(event('done')); };
 const failed: Compact = emit => { emit(event('running')); emit(event('failed')); };
@@ -246,7 +249,7 @@ it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
   h.main.send('/compact', config);
   await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
-  await h.main.inject(body, config, id);
+  await acceptNotice(h, body, id);
   jobs.ackNotification(notification);
   h.f.release('tidy');
   await expect.poll(() => h.f.requests.length === 2 && h.main.status === 'idle', { interval: 10 }).toBe(true);
@@ -257,7 +260,7 @@ it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重
   expect.soft(released).not.toContain('【未读委派结果】');
   expect(await sendAndWait(h, '下一轮')).not.toContain(id);
   await finishCompact(h);
-  await h.main.inject(body, config, id);
+  await acceptNotice(h, body, id);
   const follow = await sendAndWait(h, '正常消息');
   expect(follow).toContain('【纪要】选甲');
   expect(follow).toContain('保留重点');
@@ -274,8 +277,8 @@ it('编号在后面的暂扣消息中时，首条载体不再列出', async () =
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
   h.main.send('/compact', config);
   await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
-  await h.main.inject('先到的消息', config, 'first');
-  await h.main.inject(`result_id: ${id}`, config, 'later');
+  await acceptNotice(h, '先到的消息', 'first');
+  await acceptNotice(h, `result_id: ${id}`, 'later');
   h.f.release('tidy');
   await expect.poll(() => h.asked().join('').includes(`result_id: ${id}`), { interval: 10 }).toBe(true);
   expect(h.asked().join('')).toContain('【纪要】选甲');
@@ -383,10 +386,10 @@ it('同号重投不得释放先前已受理但尚无消费事件的载体', asyn
   await finishCompact(h);
   const count = h.f.requests.length;
   wait = true;
-  await h.main.inject('先投', config, 'first');
+  await acceptNotice(h, '先投', 'first');
   await expect.poll(() => !!deliver, { interval: 10 }).toBe(true);
-  await h.main.inject('重投', config, 'first');
-  await h.main.inject('随后', config, 'second');
+  await acceptNotice(h, '重投', 'first');
+  await acceptNotice(h, '随后', 'second');
   expect(h.asked().slice(count)).toEqual([]);
   wait = false;
   await deliver!();
@@ -712,15 +715,16 @@ it('没有可带回的内容：不留记录，消息原样发送', async () => {
 
 it('系统通知按编号去重：空闲时重投、压缩暂存期间重投都只执行一次', async () => {
   const h = await open();
-  await h.main.inject('通知一', config, 'res_1');
+  await h.main.loadSession!();
+  await acceptNotice(h, '通知一', 'res_1');
   await expect.poll(h.asked).toEqual(['通知一']);
-  await h.main.inject('通知一', config, 'res_1');
+  await acceptNotice(h, '通知一', 'res_1');
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
   h.main.send('/compact', config);
   await expect.poll(h.asked).toHaveLength(2);
-  await h.main.inject('通知一', config, 'res_1');
-  await h.main.inject('通知二', config, 'res_2');
-  await h.main.inject('通知二', config, 'res_2');
+  await acceptNotice(h, '通知一', 'res_1');
+  await acceptNotice(h, '通知二', 'res_2');
+  await acceptNotice(h, '通知二', 'res_2');
   h.f.release('tidy');
   await h.phase('done');
   await expect.poll(() => h.ends.length).toBeGreaterThan(1);

@@ -19,9 +19,9 @@ function makeFakeManager() {
   const activeSessions = new Set<string>();
 
   const manager: PeerSessionManager = {
-    startPeerTurn: async (params) => {
+    entries: { peer: async (params) => {
       started.push(params);
-    },
+    } },
     coordinator: { async run(cmd) {
       if (cmd.type === 'resume') { await deliverPeerQueue(cmd.sessionId); return { status: 'done' }; }
       if (cmd.type !== 'stop' || !cmd.messageId) throw new Error('必须指定轮次消息');
@@ -291,7 +291,7 @@ describe('CollabExecutor', () => {
     scheduler.startForTest();
     try {
       const busy = Object.assign(new Error('busy'), { code: 'ERR_SQLITE_ERROR' });
-      const start = vi.spyOn(h.fakeMgr.manager, 'startPeerTurn').mockRejectedValueOnce(busy);
+      const start = vi.spyOn(h.fakeMgr.manager.entries, 'peer').mockRejectedValueOnce(busy);
       await send(h, {});
       expect(h.db.getMailIn('in')?.processed_at).toBeNull();
       await waitUntil(() => h.db.getMailIn('in')?.processed_at != null);
@@ -480,7 +480,7 @@ describe('CollabExecutor', () => {
     h.db.insertTask({ task_id: 'task', role: 'in', peer: 'win-a', session_id: 'sid', origin: JSON.stringify(peer), cwd: process.cwd(), state: 'queued', created_at: 1, updated_at: 1 });
     h.db.upsertTurn({ task_id: 'task', turn, msg_id: 'original', state: 'queued', updated_at: 1 });
     const received = new Set(isNew ? [] : ['original']);
-    const accept = vi.spyOn(h.fakeMgr.manager, 'startPeerTurn').mockImplementation(async p => { received.add(p.msgId); });
+    const accept = vi.spyOn(h.fakeMgr.manager.entries, 'peer').mockImplementation(async p => { received.add(p.msgId); });
     h.mailbox.receive({ ...first, turn, type: isNew ? 'task.new' : 'task.append' });
     await h.mailbox.drainDispatch();
     expect(accept).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sid', peer, msgId: 'original', isNew, cwd: process.cwd() }));
@@ -531,7 +531,7 @@ describe('CollabExecutor', () => {
     const h = makeHarness();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const accept = vi.spyOn(h.fakeMgr.manager, 'startPeerTurn').mockImplementation(async () => {
+    const accept = vi.spyOn(h.fakeMgr.manager.entries, 'peer').mockImplementation(async () => {
       await gate;
       if (action === '抛错') throw new Error('未受理');
     });

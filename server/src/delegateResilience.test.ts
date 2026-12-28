@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DotState } from './state.js';
+import { StateStore } from './workspaces.js';
+import { TestStores } from '../test-setup/state-stores.js';
 import { DEFAULT_SUBAGENTS, type DelegateAccountGroup, type SubagentAvailability } from '@cosyee/shared';
 import type { Json } from './engine/shared/jsonLines.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
@@ -16,7 +19,8 @@ import { QuotaMemory } from './delegate/quota.js';
 import { DelegateRecorder, type DelegateIdRecord } from './delegate/recordFixture.js';
 import type { RouteDeps } from './delegate/routes.js';
 import { Manager } from './claude/manager.js';
-import { testDual, testSessionStore } from './engine/testing/testDual.js';
+import { fakeMainHost } from './engine/testing/fakeMain.js';
+import { testSessionStore } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
 function mkTmp(prefix = 'cosyee-resilience-'): string {
@@ -24,7 +28,9 @@ function mkTmp(prefix = 'cosyee-resilience-'): string {
   temps.push(dir);
   return dir;
 }
+const stores = new TestStores();
 afterEach(async () => {
+  await stores.close();
   await DelegateRecorder.closeAll();
   while (temps.length) fs.rmSync(temps.pop()!, { recursive: true, force: true });
 });
@@ -530,11 +536,10 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
       };
     });
 
-    let spawnedRunner = 0;
-    const injected: string[] = [];
+    const host = fakeMainHost();
     const manager = new Manager({ sessionStore: testSessionStore(),
-      dual: testDual(),
-      dots: { setBackground: () => false, isRunning: () => false, turnFinished: () => false } as any,
+      dual: host.dual,
+      dots: new DotState(stores.track(new StateStore(path.join(dir, 'state.json')))),
       sessions: { findCwd: async () => cwd } as any,
       delegateRecord: rec,
       delegateBackends: { claude: fake.backend },
@@ -548,23 +553,15 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
         set: () => {},
       },
     });
-    // 拦截 createRunner：返回假 runner，验证续跑完成会自动拉起主会话并注入通知
-    (manager as any).createRunner = (_id: string, runnerCwd: string) => {
-      spawnedRunner++;
-      return {
-        cwd: runnerCwd,
-        alive: true,
-        accountId: 'acc1',
-        pushExternal: () => {},
-        inject: (t: string) => injected.push(t),
-      };
-    };
+    await manager.coordinator.recovery.startRecovery();
 
     manager.recoverInterruptedDelegates();
 
     // 等两个 running 任务自动跑完并投递通知
-    for (let i = 0; i < 80 && (fake.runs.length < 2 || injected.length < 2); i++) await new Promise((r) => setTimeout(r, 15));
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.waitFor(() => expect(host.runners[0]?.sends).toHaveLength(1));
+    host.runners[0]!.finish();
+    await vi.waitFor(() => expect(host.runners[0]?.sends).toHaveLength(2));
+    const injected = host.runners[0]!.sends.map(item => item.text);
 
     // 只续接了 2 个 running 任务，stopped 任务未运行
     expect(fake.runs).toHaveLength(2);
@@ -576,7 +573,7 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
     expect(withoutSess!.prompt).toContain('重发原任务2');
 
     // 任务完成后自动拉起主会话 runner 并投递两条通知，pending 清空
-    expect(spawnedRunner).toBe(1);
+    expect(host.runners).toHaveLength(1);
     expect(injected).toHaveLength(2);
     expect(injected.some((t) => t.includes(runningCid))).toBe(true);
     expect(injected.some((t) => t.includes(noSessCid))).toBe(true);

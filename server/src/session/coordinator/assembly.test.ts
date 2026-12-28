@@ -46,6 +46,17 @@ it('协调器配置冷会话不启动、不移除停止记录', async () => {
   expect(f.received()).toEqual([]);
 });
 
+it('未绑定草稿只改配置不抢占首次发送的引擎绑定', async () => {
+  f = crashFixture();
+  const h = f.boot();
+  expect(h.sessionStore.hasEngineBinding(SID)).toBe(false);
+  const bind = vi.spyOn(h.sessionStore, 'bind');
+  const result = await h.manager.coordinator.run({ type: 'configure', sessionId: SID, config: { permissionMode: 'plan' } }, { by: 'user' });
+  expect(result).toMatchObject({ status: 'done', configured: { fields: { permissionMode: { ok: true, actual: 'plan' } } } });
+  expect(bind).not.toHaveBeenCalled();
+  expect(h.sessionStore.hasEngineBinding(SID)).toBe(false);
+});
+
 it('协调器运行时配置不另开轮', async () => {
   const { h, c } = await working('HOLD', 'normal');
   const result = await c.run({ type: 'configure', sessionId: SID, config: { model: 'opus' } }, { by: 'user' });

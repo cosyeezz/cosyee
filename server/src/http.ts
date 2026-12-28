@@ -2118,9 +2118,10 @@ export function createHandler(deps: HttpDeps) {
       let text = `/cosyee:evolve skill:${input.target} stage:${input.stage}`;
       if (input.blind === true) text += ' blind:true';
       if (typeof input.note === 'string' && input.note.trim()) text += `\n${input.note.trim()}`;
-      let delivered: Awaited<ReturnType<typeof deps.manager.deliverSessionMessage>>;
+      let delivered: Awaited<ReturnType<typeof deps.manager.entries.session>>;
       try {
-        delivered = await deps.manager.deliverSessionMessage({
+        delivered = await deps.manager.entries.session({
+          trigger: { by: 'system', reason: 'evolve' },
           toId: sessionId,
           text,
           msgId: randomUUID(),

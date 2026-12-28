@@ -114,8 +114,8 @@ export interface MainEngine {
     /** 无人值守消息：计划模式会话只在这条消息的回合用自动权限，不改保存的模式。旧 Runner 忽略 */
     auto?: boolean,
   ): void | Promise<void>;
-  /** 返回 Promise 时，兑现才算已受理；messageId 相同的不重复投递 */
-  inject(text: string, config: SessionConfig, messageId?: string): void | Promise<void>;
+  /** 委派进度只插入当前轮，不能排到下一轮或补发。 */
+  inject(text: string): void | Promise<void>;
   pushExternal(e: Json): void;
   interrupt(accepted?: (owner: object, turn: string | number) => void): void;
   fork?(targetId?: string): Promise<string>;

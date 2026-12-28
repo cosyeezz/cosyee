@@ -139,11 +139,12 @@ describe('BrowserSession.releaseCaller：直连 CDP 关掉子代理标签页及�
     return { m, s, relay };
   }
 
-  it('主会话交给用户时只暂停，用户主动接管时打断，委派不能触发', async () => {
+  it.each([undefined, 'test-session'])('主会话交给用户时只暂停，用户主动接管时打断，委派不能触发（sessionId=%s）', async sessionId => {
     const { s } = makeManager();
+    interruptSession.mockClear();
     const caller = sessionCallerOf('test-session');
     registerBrowserCaller({ caller, kind: 'session', label: '主', sessionId: 'test-session' });
-    registerBrowserCaller({ caller: 'job', kind: 'delegate', label: '子', parentCaller: caller });
+    registerBrowserCaller({ caller: 'job', kind: 'delegate', label: '子', parentCaller: caller, sessionId });
     try {
       const view = s.relayView();
       view.onChildTargetCreated?.(caller, CHILD, 'https://a.test');

@@ -66,6 +66,10 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
   run(cmd: SessionCommand, by: Trigger): Promise<CommandResult>;
   run(cmd: SessionCommand | Plan, by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext & SendContext>) {
     const id = cmd.sessionId;
+    if (this.closed && context && cmd.type === 'send') return Promise.reject(new Error('会话已关闭'));
+    if (this.closed && !context && !('promptId' in cmd)) {
+      return Promise.resolve<CommandResult>({ status: 'failed', code: 409, error: '会话已关闭' });
+    }
     if (cmd.type === 'handoff' && 'promptId' in cmd) return planHandoff(this.source.plan(), id, cmd.promptId, { account: cmd.account });
     let task: Promise<SwitchAccountResult | CompactResult | void>;
     switch (cmd.type) {

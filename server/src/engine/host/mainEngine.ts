@@ -1040,13 +1040,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (args[4] === 'compact-request' || (headId && args[2] === headId)) return submit(...args);
       void submit(...args).catch(() => {});
     },
-    inject: (text, cfg, messageId) => {
-      if (!messageId) return submit(text, cfg, messageId, 'next', undefined, 'system');
-      // 委派结果由上层按固定编号重放；受理后即归信箱，启动失败也不能丢件。
-      return run('委派通知', async s => {
-        await local(s).registry.mailbox.accept({ sessionId, messageId, text, config: cfg,
-          mode: acp ? 'later' : 'next', source: 'system', external: true });
-      });
+    async inject(text) {
+      if (closing || suspended() || compaction.active || !state.turn || !(session instanceof Session) || !session.steerable) return;
+      await session.sendSteer({ messageId: randomUUID(), source: 'system', mode: 'steer', content: [{ type: 'text', text }] });
     },
     pushExternal(e) { if (!closing) frame(e); },
     interrupt(accepted) {

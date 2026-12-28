@@ -81,8 +81,11 @@ it('新推送先到时丢弃旧回执，同窗口仍有选择未确认时不覆�
 });
 
 it('404 不转发，失败后仍能提交', async () => {
+  const socket = vi.spyOn(WebSocket.prototype, 'send').mockImplementation(() => {});
   http.mockResolvedValueOnce(Response.json({ error: '不存在' }, { status: 404 }));
   await change({ model: 'y' });
+  expect(socket).not.toHaveBeenCalled();
+  socket.mockRestore();
   expect(http).toHaveBeenCalledOnce();
   expect(accepted).not.toHaveBeenCalled();
   expect(spies.restore).toHaveBeenCalledWith('s', { model: 'x' });

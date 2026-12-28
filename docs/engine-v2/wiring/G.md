@@ -28,7 +28,8 @@
 
 - 页面只连自己的服务端，跨机由服务端转发：`useEngineCatalog()` 取本机引擎，传 `machine` 时取该机器目录。所有引擎选项、名称、图标、可用性与原因以 `EngineDescriptor` 为准，不按引擎名写分支。
 - `useEngineAccounts(type, machine)`、`useEngineModels(type, machine, accountId)` 只加载已声明能力且选择有效的下一级；`useEngineSession(id, machine)` 取 `EngineSessionView`。`fresh` 只在用户点刷新时传。
-- 发送、排队、中断、答复仍走现有 WebSocket 消息；本组不重复定义这些接口。会话配置统一经 `PATCH /api/sessions/:id/config`。可选操作使用各自的宿主业务入口，先用 `canUse(view.capabilities, cap)` 判断；内部引擎能力调用不对网页开放。
+- 发送、排队、中断、答复仍走现有 WebSocket 消息；本组不重复定义这些接口。仅新会话首发可带初始配置；已有会话配置统一经 `PATCH /api/sessions/:id/config`，与推送共用递增版本。普通发送、通话和浏览器回送均等待配置确认。显示和实发共用服务端解析值（已保存配置、历史最后模型、默认值依次回退）。可选操作使用各自的宿主业务入口，先用 `canUse(view.capabilities, cap)` 判断；内部引擎能力调用不对网页开放。
+- 发布兼容说明：旧页面在已有会话发送时若仍携带配置，服务端会拒收并提示刷新页面；刷新后重新发送。公开的会话 `invoke` 接口已移除，回退、分叉和压缩请使用各自的正式入口；内部 `EngineSession.invoke` 保留。
 
 ### 2. 替换 `DraftEnginePicker` / `DraftSetupPicker`
 

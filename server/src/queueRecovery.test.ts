@@ -90,7 +90,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     ]);
 
     const m2 = randomUUID();
-    manager.handle(client, { t: 'send', sessionId: SID1, cwd, isNew: false, text: '排空消息B', config: CFG, id: m2 });
+    manager.handle(client, { t: 'send', sessionId: SID1, cwd, isNew: false, text: '排空消息B', id: m2 });
     expect(queueSnapshots(lateMsgs, SID1).at(-1)?.map(item => item.id)).toEqual([m1, m2]);
     manager.handle(client, { t: 'queue.cancel', sessionId: SID1, id: m1 });
     await vi.waitFor(() => {
@@ -236,7 +236,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
 
     // 发新消息时，残留的两条先走
     const id3 = randomUUID();
-    m2.handle(subClient, { t: 'send', sessionId: SID2, cwd, isNew: false, text: '新消息', config: CFG, id: id3 });
+    m2.handle(subClient, { t: 'send', sessionId: SID2, cwd, isNew: false, text: '新消息', id: id3 });
     await vi.waitFor(() => expect(host.last(SID2).sends).toHaveLength(3));
     expect(host.runners).toHaveLength(1);
     expect(host.last(SID2).sends.map(({ id, text }) => ({ id, text }))).toEqual([
@@ -277,7 +277,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     expect(box.entries(SID1)).toEqual([]);
   });
 
-  it('Manager.startPeerTurn 发出 source=peer 且空闲进程 peerPrompt 不匹配时自动重建', async () => {
+  it('Manager.entries.peer 发出 source=peer 且空闲进程 peerPrompt 不匹配时自动重建', async () => {
     const host = fakeMainHost({ prepare: autoFinish });
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
@@ -306,7 +306,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
 
     // 再通过 startPeerTurn 发送：peers 变为 mac-a → 空闲 runner peerPrompt 不匹配 → 销毁重建并带 peerPrompt + source:'peer'
     const peerMsgId = randomUUID();
-    await manager.startPeerTurn({
+    await manager.entries.peer({
       sessionId: SID1,
       cwd,
       config: CFG,
@@ -326,7 +326,7 @@ describe('Manager 排空、重启恢复、订阅快照与 forgetSession', () => 
     // 同 peer 再次发送：peerPrompt 一致，复用同一空闲进程不重建
     await vi.waitFor(() => expect(secondRunner.status).toBe('idle'));
     expect(secondRunner.sends).toMatchObject([{ id: peerMsgId, source: 'peer' }]);
-    await manager.startPeerTurn({
+    await manager.entries.peer({
       sessionId: SID1,
       cwd,
       config: CFG,

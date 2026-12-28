@@ -1,4 +1,6 @@
 import { expect, it } from 'vitest';
+import type { SessionCommand, Trigger } from '../types.js';
+import { createCoordinator } from './index.js';
 import { occupancy } from './occupancy.js';
 import { Drains, type DrainPorts } from './drain.js';
 
@@ -79,6 +81,55 @@ it.each([
   expect(occupancy(held, 'configure', { exclusiveOperation: true })).toEqual(expected === 'allow' || expected === 'wait'
     ? { action: expected } : { action: 'reject', error: expected });
 });
+
+// 命令层：用占用表的独立预期核对分派和错误翻译。等待只限制开轮，不等于拒收。
+const commands = [
+  { sessionId: 's', type: 'send', message: { messageId: 'm', text: '消息', mode: 'later' } },
+  { sessionId: 's', type: 'stop', messageId: 'm' },
+  { sessionId: 's', type: 'configure', config: { effort: 'low' } },
+  { sessionId: 's', type: 'compact' },
+  { sessionId: 's', type: 'switch-account', account: 'a' },
+] satisfies SessionCommand[];
+const sources: Trigger[] = [{ by: 'user' }, { by: 'tool', sessionId: 'from' }, { by: 'schedule', jobId: 'job' },
+  { by: 'peer', machine: 'remote' }, { by: 'system', reason: 'notification' },
+  { by: 'system', reason: 'delegate-result' }, { by: 'system', reason: 'restart' }];
+const states = [
+  ['草稿', null], ['空闲未启动', null], ['空闲', null], ['运行', 'turn'], ['等用户', 'turn'], ['等重试', null],
+  ['等环境', null], ['压缩', 'compact'], ['额度借号压缩', 'quota-compact'], ['交接', 'handoff'], ['换号', 'switch-account'],
+  ['排空', 'drain'], ['换进程', 'replace'], ['投递不明', 'unknown'], ['绑定暂扣', null], ['已关闭', null],
+] as const;
+for (const [name, held] of states) {
+  it.each(commands)(`${name}：$type 不按触发方改变准入或错误`, async cmd => {
+    const check = (request: typeof requests[number]) => {
+      const decision = c.admit('s', request);
+      if (decision.action === 'reject') throw new Error(decision.error);
+    };
+    const c = createCoordinator({
+      runners: new Map(held === 'turn' ? [['s', { status: 'running', phase: name === '等用户' ? 'waiting-user' : 'running' }]] : []),
+      flow: () => ({ compact: held === 'compact', quota: held === 'quota-compact', handoff: held === 'handoff',
+        switching: held === 'switch-account', replacing: held === 'replace', unknown: () => held === 'unknown' }),
+      mailbox: () => undefined, recovery: {}, retry: {},
+      send: async () => check('send'), stop: async () => { check('stop'); return 'ended'; },
+      manual: async () => check('compact'), switches: { start: async () => { check('switch-account'); return { ok: true }; } },
+      config: { read: () => ({ model: 'sonnet' }), engine: () => 'claude', models: () => undefined,
+        guard: () => () => true, live: () => undefined, save: () => {} },
+    } as never);
+    if (held === 'drain') c.setHoldForRestart(true);
+    expect(c.occupants('s')).toEqual(held ? [held] : []);
+    if (name === '已关闭') c.dispose();
+    const row = cases.find(([key]) => key === held);
+    const value = row?.[requests.indexOf(cmd.type) + 1] ?? 'allow';
+    const error = name === '已关闭' ? '会话已关闭' : value === 'allow' || value === 'wait' ? undefined : value;
+    for (const trigger of sources) {
+      const result = await c.run(cmd, trigger);
+      expect(result).toMatchObject(error ? { status: 'failed', code: 409, error } : { status: 'done' });
+      if (name === '已关闭' && cmd.type === 'send') {
+        await expect(c.run(cmd, trigger, { cwd: '/project' })).rejects.toThrow('会话已关闭');
+      }
+    }
+    c.dispose();
+  });
+}
 
 it('同目标换号共用结果', () => {
   expect(occupancy('switch-account', 'switch-account', { sameTarget: true })).toEqual({ action: 'join' });

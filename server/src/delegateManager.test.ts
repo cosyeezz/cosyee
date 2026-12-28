@@ -141,7 +141,7 @@ describe('Manager 的委派任务表', () => {
     expect(dots.dot(SID)).toBe('unread');
   });
 
-  it('notifyDelegate：inject 抛错时保留 pending 并落盘，下次用户 send 时补发成功才移出', async () => {
+  it('notifyDelegate：信箱拒收时保留 pending 并落盘，下次用户 send 时补发成功才移出', async () => {
     const rec = new DelegateRecorder(dir);
     const dots = makeDots();
     const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
@@ -158,13 +158,18 @@ describe('Manager 的委派任务表', () => {
       engine: 'claude',
       promptItems: () => [],
       send: () => {},
-      inject: (text: string) => {
-        if (failInject) throw new Error('pipe closed');
-        injected.push(text);
-      },
+      inject: () => { throw new Error('完成通知不能走进度插话'); },
       shutdown: () => {},
     };
     m.runners.set(SID, fakeRunner);
+    const accept = m.dual.local.mailbox.accept.bind(m.dual.local.mailbox);
+    m.dual.local.mailbox.accept = async (input: { text: string; source?: string }) => {
+      if (input.source === 'system') {
+        if (failInject) throw new Error('未受理');
+        injected.push(input.text);
+      }
+      return accept(input);
+    };
 
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const n = {
@@ -181,7 +186,7 @@ describe('Manager 的委派任务表', () => {
     expect(injected).toEqual([]);
     expect(jobs.pendingNotifications()).toHaveLength(1);
 
-    // 下次用户 send：inject 成功，通知被补发并移出 pending
+    // 下次用户 send：信箱受理成功，通知被补发并移出 pending
     failInject = false;
     Object.assign(fakeRunner, { config: { model: 'sonnet', effort: 'low' }, configureLive: () => undefined });
     const receipt = await m.coordinator.run({ type: 'configure', sessionId: SID, config: { model: 'sonnet', effort: 'medium' } }, { by: 'user' });
@@ -200,8 +205,11 @@ describe('Manager 的委派任务表', () => {
     const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
     const calls: { id?: string; resolve(): void; reject(e: Error): void }[] = [];
-    m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true, accountId: null,
-      inject: (_t: string, _c: unknown, id?: string) => new Promise<void>((resolve, reject) => calls.push({ id, resolve, reject })) });
+    m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true, accountId: null });
+    m.dual.local.mailbox.accept = async ({ messageId }: { messageId: string }) => {
+      await new Promise<void>((resolve, reject) => calls.push({ id: messageId, resolve, reject }));
+      return { messageId, duplicate: false };
+    };
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const add = (c: string) => {
       const n = { conversationId: `dlg_${c.repeat(24)}`, toolUseId: `toolu_${c}`, status: 'done' as const, description: 'task', resultId: `res_${c.repeat(32)}`, result: 'ok' };
@@ -259,7 +267,9 @@ describe('Manager 的委派任务表', () => {
     // findCwd 返回有效 cwd 且有活 runner：送达并移出 pending
     foundCwd = dir;
     const injected: string[] = [];
-    m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true, inject: (t: string) => injected.push(t) });
+    m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true });
+    const accept = m.dual.local.mailbox.accept.bind(m.dual.local.mailbox);
+    m.dual.local.mailbox.accept = (input: { text: string }) => { injected.push(input.text); return accept(input); };
     await m.notifyDelegate(SID, n);
     await jobs.flushPersist();
     expect(injected).toHaveLength(1);
@@ -279,14 +289,12 @@ describe('Manager 的委派任务表', () => {
     m.cwdOf.set(SID, dir);
     let createdRunners = 0;
     const injected: string[] = [];
-    const origCreate = m.createRunner.bind(m);
-    m.createRunner = (...args: any[]) => {
+    await m.coordinator.recovery.startRecovery();
+    const create = m.dual.create.bind(m.dual);
+    m.dual.create = (ctx: unknown) => {
       createdRunners++;
-      const r = origCreate(...args);
-      r.start = () => {};
-      r.send = () => {};
-      r.inject = (t: string) => injected.push(t);
-      Object.defineProperty(r, 'alive', { get: () => true });
+      const r = create(ctx);
+      r.send = (text: string) => injected.push(text);
       return r;
     };
 
@@ -299,6 +307,7 @@ describe('Manager 的委派任务表', () => {
 
     // 2. flushPending(allowSpawn: true) 会为恢复的 fromRestart 通知拉起主会话 runner 并投递
     await m.flushPending(SID, { allowSpawn: true });
+    await m.dual.local.mailbox.whenIdle(SID);
     await jobs.flushPersist();
     expect(createdRunners).toBe(1);
     expect(injected).toHaveLength(1);
@@ -313,14 +322,12 @@ describe('Manager 的委派任务表', () => {
     m.cwdOf.set(SID, dir);
     let createdRunners = 0;
     const injected: string[] = [];
-    const origCreate = m.createRunner.bind(m);
-    m.createRunner = (...args: any[]) => {
+    await m.coordinator.recovery.startRecovery();
+    const create = m.dual.create.bind(m.dual);
+    m.dual.create = (ctx: unknown) => {
       createdRunners++;
-      const r = origCreate(...args);
-      r.start = () => {};
-      r.send = () => {};
-      r.inject = (t: string) => injected.push(t);
-      Object.defineProperty(r, 'alive', { get: () => true });
+      const r = create(ctx);
+      r.send = (text: string) => injected.push(text);
       return r;
     };
 
@@ -336,6 +343,7 @@ describe('Manager 的委派任务表', () => {
     jobs['notifications'].enqueue(n, true);
 
     await m.notifyDelegate(SID, n, { fromRestart: true });
+    await m.dual.local.mailbox.whenIdle(SID);
     await jobs.flushPersist();
     expect(createdRunners).toBe(1);
     expect(injected).toHaveLength(1);

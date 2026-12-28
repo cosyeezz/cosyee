@@ -246,7 +246,7 @@ it.each([
 
 it.each([
   ['说明已存、尚未准备目标', (h: Host) => f.crashAt(h.dual.local.handoffs, 'prepare')],
-  ['开始投递、信箱还没收', (h: Host) => f.crashAt(h.manager, 'deliverSessionMessage', { before: true })],
+  ['开始投递、信箱还没收', (h: Host) => f.crashAt(h.manager.entries, 'session', { before: true })],
   ['新会话首条消息刚暂存', (h: Host) => f.crashAt(h.manager as never, 'inheritStageSession' as never, { before: true })],
   ['已确认送达、委派结果还没确认', (h: Host) => f.crashAt(h.manager['jobsFor'](SID), 'ackNotification', { before: true })],
 ] as const)('%s时断电：只有一个新会话，旧消息由原会话接着发', async (_name, at) => {
@@ -281,8 +281,8 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
   const h = await hello();
   await start(h);
   await wrapping(h);
-  const send = h.manager.deliverSessionMessage.bind(h.manager);
-  vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async input => {
+  const send = h.manager.entries.session.bind(h.manager.entries);
+  vi.spyOn(h.manager.entries, 'session').mockImplementationOnce(async input => {
     await send(input);
     throw new Error('受理后异常');
   });
@@ -293,7 +293,7 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
   await h.close();
   f.clear();
   const next = f.boot(copy);
-  const delivery = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const delivery = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await finished(next, saved.targetS!);
   expect(delivery).not.toHaveBeenCalled();
@@ -303,7 +303,7 @@ it('投递失败已告知后重启不自动投递，新回合后重新整理', a
   const h = await hello();
   await start(h);
   await wrapping(h);
-  vi.spyOn(h.manager, 'deliverSessionMessage').mockRejectedValueOnce(new Error('未能新建'));
+  vi.spyOn(h.manager.entries, 'session').mockRejectedValueOnce(new Error('未能新建'));
   f.release();
   await until(() => !shown(h) && intent(h) === 'prepared');
   const saved = h.dual.local.handoffs.unfinished()[0]!;
@@ -312,7 +312,7 @@ it('投递失败已告知后重启不自动投递，新回合后重新整理', a
   await h.close();
   f.clear();
   const next = f.boot(copy);
-  const deliver = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const deliver = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
   expect(next.dual.local.handoffs.unfinished()).toEqual([saved]);

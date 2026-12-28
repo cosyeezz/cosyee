@@ -186,7 +186,7 @@ export class FakeMain implements V2MainEngine {
   kill() { this.calls.push('kill'); }
   whenClosed() { return this.closed; }
 
-  inject(text: string, _config: SessionConfig, id?: string) { this.injected.push({ text, id }); }
+  inject(text: string) { this.injected.push({ text }); }
   pushExternal(event: Record<string, unknown>) { this.emit(event); }
   interrupt() {
     this.calls.push('interrupt');

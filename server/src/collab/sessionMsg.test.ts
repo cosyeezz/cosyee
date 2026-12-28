@@ -40,7 +40,7 @@ function makeManager(
     state,
     sessionExists: async (id: string) => known.has(id),
     cwdOfSession: async (id: string) => cwdOf[id] ?? null,
-    deliverSessionMessage: async (p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> => {
+    entries: { session: async (p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> => {
       if (state.failNext > 0) {
         state.failNext -= 1;
         throw new Error('stdin 写入失败');
@@ -54,7 +54,7 @@ function makeManager(
         onSessionCreated?.(p.toId, createCwd);
       }
       return 'ok' as const;
-    },
+    } },
   };
 }
 
@@ -281,7 +281,7 @@ describe('session_send 新建会话', () => {
     const { mailbox, db, manager } = setup({ existing: [FROM] });
     const id = 'abcdefab-0000-4000-8000-000000000009';
     const newId = '99999999-0000-4000-8000-000000000010';
-    manager.deliverSessionMessage = async (p: SessionMsgDelivery) => {
+    manager.entries.session = async (p: SessionMsgDelivery) => {
       if (p.createCwd && p.createCwd === '/nope') return 'bad_cwd' as const;
       manager.delivered.push(p);
       return 'ok' as const;
@@ -393,10 +393,14 @@ describe('交接：session_send 消费待交接记录', () => {
       type: 'session.msg',
       taskId: id,
       turn: 1,
-      payload: { msgId: id, fromSession: FROM, fromMachine: 'win-a', fromTitle: '远端', toSession: TO, create: true, cwd: '/work/x', handoff: target, text: '你好', mode: 'steer' },
+      payload: { msgId: id, fromSession: FROM, fromMachine: 'mac-b', fromTitle: '远端', toSession: TO, create: true,
+        cwd: '/work/x', handoff: target, notesBundle: [{ path: 'note.md', data: 'b2xk' }], text: '你好', mode: 'steer' },
       createdAt: 1,
     });
     await mailbox.drainDispatch();
+    expect(manager.delivered[0]).toMatchObject({
+      trigger: { by: 'peer', machine: 'win-a' }, notesBundle: [{ path: 'note.md', data: 'b2xk' }],
+    });
     expect(manager.delivered[0].handoff).toBeUndefined();
     expect(manager.delivered[0].handoffFrom).toBeUndefined();
     expect(manager.delivered[0].sendFrom).toBeUndefined();

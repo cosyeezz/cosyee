@@ -128,7 +128,7 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string, data
   const reg = createHostTestRegistry(adapters, { machine: 'local', database });
   if (!database) cleanups.push(() => reg.dispose());
   const manager = {
-    deliverScheduledTurn: vi.fn(),
+    entries: { scheduled: vi.fn() },
     coordinator: { run: vi.fn() },
     onTurnEnd: vi.fn(() => () => {}),
   } as unknown as LegacySessionDeps['manager'];
@@ -442,7 +442,7 @@ rl.on('line', line => {
     const port = createLegacySessionPort({
       store: reg.store,
       manager: {
-        deliverScheduledTurn: vi.fn(),
+        entries: { scheduled: vi.fn() },
         coordinator: { run: vi.fn() },
         onTurnEnd: vi.fn(() => () => {}),
       } as unknown as LegacySessionDeps['manager'],

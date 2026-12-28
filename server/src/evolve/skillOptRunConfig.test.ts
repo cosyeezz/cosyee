@@ -110,10 +110,10 @@ describe('HTTP /api/evolve/skill-opt/start 与 /session', () => {
           boundProfiles.push({ sid, patch });
           return { id: 'p-test', profile: {} };
         },
-        deliverSessionMessage: async (p: Record<string, unknown>) => {
+        entries: { session: async (p: Record<string, unknown>) => {
           deliveredCalls.push(p);
           return 'ok' as const;
-        },
+        } },
       },
       accounts: {
         validateTarget: opts.validateTarget,

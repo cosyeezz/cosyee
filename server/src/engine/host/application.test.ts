@@ -1410,6 +1410,8 @@ describe('明确拒发只回给发送者', () => {
       expect(a.rejected()).toEqual([{ t: 'send.rejected', sessionId: id, id: msgId(1), retryNew: true }]);
       expect(a.send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message: '消息不能为空' }));
       vi.spyOn(manager['profiles'], 'isBound').mockReturnValue(true);
+      // 有持久配置时仍同步转交；无配置则先异步查历史模型。
+      vi.spyOn(manager as never, 'sessionConfigOf').mockReturnValue(config);
       forward.mockImplementationOnce(() => { throw new Error('未发送'); });
       manager.handle(a.origin, message(2, '正文'));
       expect(a.rejected()[1]).toEqual({ t: 'send.rejected', sessionId: id, id: msgId(2) });

@@ -2,6 +2,7 @@ import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import { EngineFault } from '../engine/contract.js';
 import type { MainBinding } from '../engine/host/localTypes.js';
 import { hasAccountCatalog } from '@cosyee/shared';
+import { createEntries } from '../session/coordinator/entries.js';
 import { createCoordinator } from '../session/coordinator/index.js';
 import { ACCOUNT_UNAVAILABLE, SwitchAccount, type SwitchPorts, type AccountSwitchEvent, type SwitchAccountResult } from '../session/coordinator/switchAccount.js';
 export type { AccountSwitchEvent, SwitchAccountResult } from '../session/coordinator/switchAccount.js';
@@ -60,7 +61,6 @@ import {
   type ToolProfile,
   type ToolProfileApply,
   type ToolProfilePatch,
-  formatDelegateNotification,
   clampEffort,
   effortsFor,
   isSafeEffortValue,
@@ -115,8 +115,7 @@ import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosy
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
-import { HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE } from '../session/coordinator/handoffInstruction.js';
-import { AutoTitle, titleSeedText, type AutoTitleDeps } from './autotitle.js';
+import { AutoTitle, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
@@ -767,7 +766,7 @@ export class Manager {
       defaultFallbackConfig: (...params) => this.defaultFallbackConfig(...params),
       defaultConfigForAccount: (...params) => this.defaultConfigForAccount(...params),
       decisionsOf: (...params) => this.decisionsOf(...params),
-      deliver: params => this.deliverSessionMessage(params),
+      deliver: params => this.entries.session(params),
       sendInternal: (...params) => this.sendInternal(...params),
       get accounts() { return !!host.accounts; },
       needsModels: (engine, account) => engine !== 'claude' && this.engineAccount?.(engine, account)?.id === account && this.hasModelLoader(engine),
@@ -803,8 +802,58 @@ export class Manager {
   private delegateJobs = new Map<string, DelegateJobs>();
   /** 正在补发待送达委派通知的会话 id，避免并发重复投递 */
   private flushing = new Set<string>();
-  /** 正在等引擎受理的委派通知（result_id），避免同一条被并发投两次 */
-  private readonly delivering = new Set<string>();
+  /** 外部来源共用的宿主能力；构造协调器前不能读取尚未初始化的依赖。 */
+  private entryPorts() {
+    const host = this;
+    return {
+      validateId: (id: string) => this.requireId(id), validateMessageId: (id: string) => this.requireMsgId(id),
+      send: (...params: Parameters<Manager['sendInternal']>) => this.sendInternal(...params),
+      invalidAccount: (id: string, use: ScheduledAccount) => {
+        const current = this.acquireAgentAccount('claude', use.accountId, id);
+        try { return !current || current.generation !== use.generation || current.bound !== use.bound; }
+        finally { current?.release(); }
+      },
+      get dual() { return host.dual; },
+      get purging() { return host.purging; },
+      get cwdOf() { return host.cwdOf; },
+      get sessions() { return host.sessions; },
+      get sessionStore() { return host.sessionStore; },
+      get activeHandoffs() { return host.activeHandoffs; },
+      get activeAccountSwitches() { return host.activeAccountSwitches; },
+      isQuotaCompactActive: this.isQuotaCompactActive.bind(this),
+      get coordinator() { return host.coordinator; },
+      missingClaudeBinding: this.missingClaudeBinding.bind(this),
+      acquireAgentAccount: this.acquireAgentAccount.bind(this),
+      resolveConfig: this.resolveConfig.bind(this),
+      replayExternal: this.replayExternal.bind(this),
+      get handoffs() { return host.handoffs; },
+      defaultFallbackConfig: this.defaultFallbackConfig.bind(this),
+      engineIdOf: this.engineIdOf.bind(this),
+      applyHandoffTarget: this.applyHandoffTarget.bind(this),
+      get useAccount() { return host.useAccount; },
+      hasModelLoader: this.hasModelLoader.bind(this),
+      validateEngineModels: this.validateEngineModels.bind(this),
+      get engineLoggedIn() { return host.engineLoggedIn; },
+      engineModelMeta: this.engineModelMeta.bind(this),
+      acpEffort: this.acpEffort.bind(this),
+      validateSessionConfig: this.validateSessionConfig.bind(this),
+      copyNotes: this.copyNotes.bind(this),
+      queueInitNote: this.queueInitNote.bind(this),
+      handoffNotesText: this.handoffNotesText.bind(this),
+      get autoTitle() { return host.autoTitle; },
+      inheritStageSession: (...params: Parameters<Manager['inheritStageSession']>) => this.inheritStageSession(...params),
+      get onSessionCreated() { return host.onSessionCreated; },
+      requireSessionBinding: this.requireSessionBinding.bind(this),
+      get peerSessions() { return host.peerSessions; },
+      changed: this.changed.bind(this),
+      get delegateJobs() { return host.delegateJobs; },
+      get shuttingDown() { return host.shuttingDown; },
+      get runners() { return host.runners; },
+      checkRunnerAccount: this.checkRunnerAccount.bind(this),
+    };
+  }
+  readonly entries = createEntries(this.entryPorts());
+
   /** 正在执行重试发送的会话 id，避免轮询与手动重试并发重复触发 */
   private retrying = new Set<string>();
   private shutdownEpoch = 0;
@@ -2051,52 +2100,6 @@ export class Manager {
     }
   }
 
-  /**
-   * 绑定旧 Claude 会话的定时任务（新引擎）：在原会话里排一条无人值守消息。
-   * 返回 unavailable 时确定没有投递。sent 时已交给会话（落库暂存或排队），release 归还账号占用。
-   * 不新建、不改绑、不顺带绑定账号，沿用会话已保存的设置。
-   */
-  async deliverScheduledTurn(p: { sessionId: string; runId: string; text: string; accountId?: string; signal: AbortSignal }):
-      Promise<{ state: 'sent'; accountId?: string; release(): void }
-        | { state: 'unavailable'; cause: 'not-found' | 'account' | 'handoff' | 'switching' | 'unsettled'; reason?: string }> {
-    const id = p.sessionId;
-    this.requireMsgId(p.runId);
-    const dual = isSafeId(id) ? this.dual : undefined;
-    if (!dual || this.purging.has(id)) return { state: 'unavailable', cause: 'not-found' };
-    const cwd = this.cwdOf.get(id) ?? (await this.sessions.findCwd(id));
-    p.signal.throwIfAborted();
-    if (!cwd) return { state: 'unavailable', cause: 'not-found' };
-    let binding: SessionEngineBinding;
-    try {
-      binding = this.sessionStore.resolveExistingBinding(id, { cwd });
-    } catch (error) {
-      return { state: 'unavailable', cause: 'not-found', reason: error instanceof Error ? error.message : String(error) };
-    }
-    if (binding.engine !== 'claude') return { state: 'unavailable', cause: 'not-found' };
-    if (this.activeHandoffs.has(id)) return { state: 'unavailable', cause: 'handoff' };
-    if (this.activeAccountSwitches.has(id) || this.isQuotaCompactActive(id) || this.coordinator.isHolding(id) || this.coordinator.isDraining(id)) {
-      return { state: 'unavailable', cause: 'switching' };
-    }
-    if (dual.local.mailbox.hasBlockedDelivery(id)) return { state: 'unavailable', cause: 'unsettled' };
-    if (this.missingClaudeBinding(id)) return { state: 'unavailable', cause: 'account' };
-    const use = this.acquireAgentAccount('claude', p.accountId, id);
-    if (use === null) return { state: 'unavailable', cause: 'account' };
-    try {
-      const config = await this.resolveConfig(id, cwd);
-      await this.sendInternal(id, cwd, p.text, config, { msgId: p.runId, mode: 'later', source: 'system', auto: true, preserveBinding: true, external: 'scheduled' });
-    } catch (error) {
-      use?.release();
-      throw error;
-    }
-    return { state: 'sent', accountId: use?.accountId, release: () => use?.release() };
-  }
-
-  /** 按本次运行编号判断定时任务消息是否仍在信箱中 */
-  scheduledTurnHeld(sessionId: string, msgId: string): boolean {
-    if (!isSafeId(sessionId)) return false;
-    return ['pending', 'held', 'unknown', 'delivering'].includes(this.dual.local.mailbox.messageState(sessionId, msgId));
-  }
-
   setSessionSender(fn: ((fromId: string, args: Record<string, unknown>) => Promise<SessionSendResult>) | null): void {
     this.sessionSender = fn;
   }
@@ -2118,135 +2121,6 @@ export class Manager {
   async cwdOfSession(id: string): Promise<string | null> {
     if (!isSafeId(id)) return null;
     return this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)) ?? null;
-  }
-
-  /**
-   * 会话间消息投递（session_send 的接收侧）：返回 'ok' 表示信箱已受理；
-   * 'not_found' 表示目标会话不存在且没指定 cwd（永久失败）；'bad_cwd' 表示要新建但目录不可用。
-   * createCwd 有值 = 目标不存在时按普通会话新建（不进 peerSessions / peers），新会话 id 由调用方先用 session_id 决定。
-   * 其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。同一 msgId 重复调用不产生重复轮次。
-   */
-  async deliverSessionMessage(p: {
-    toId: string;
-    text: string;
-    msgId: string;
-    mode: 'next' | 'later';
-    source?: 'peer' | 'system';
-    /** 新建会话的目录；目标已存在时忽略 */
-    createCwd?: string;
-    /** 交接任务：新建会话时绑定到该账号并用指定模型 / 思考程度（校验不过退回服务端默认配置） */
-    handoff?: HandoffChoice;
-    notesBundle?: NoteFile[];
-    /** 定时任务预检时的目标与原绑定。目录查询后必须仍然一致。 */
-    strictAccount?: ScheduledAccount;
-    /** 交接的原会话 id：新建且带 handoff 时记为新会话的来源 */
-    handoffFrom?: string;
-    /** 普通本机新建的发送方会话 id */
-    sendFrom?: string;
-    /** 持久化定时任务使用 auto，并在查找目录期间响应取消。 */
-    permissionMode?: 'auto';
-    signal?: AbortSignal;
-  }): Promise<'ok' | 'not_found' | 'bad_cwd'> {
-    this.requireId(p.toId);
-    this.requireMsgId(p.msgId);
-    const replay = () => {
-      if (!this.replayExternal(p.toId, p.msgId)) return false;
-      if (p.handoff && p.handoffFrom) this.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId);
-      return true;
-    };
-    if (replay()) return 'ok';
-    let cwd = this.cwdOf.get(p.toId);
-    if (!cwd) {
-      cwd = await this.sessions.findCwd(p.toId) ?? undefined;
-      if (replay()) return 'ok';
-    }
-    p.signal?.throwIfAborted();
-    const creating = !cwd && typeof p.createCwd === 'string' && p.createCwd.trim() !== '';
-    if (!cwd && !creating) {
-      if (p.handoff && p.handoffFrom) this.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId, '新会话缺少工作目录');
-      return 'not_found';
-    }
-    if (creating) {
-      const target = normalizeDir(p.createCwd!);
-      if (!isExistingDir(target)) {
-        if (p.handoff && p.handoffFrom) this.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId, '新会话工作目录不可用');
-        return 'bad_cwd';
-      }
-      cwd = target;
-    }
-    let config = creating ? this.defaultFallbackConfig(p.toId) : await this.resolveConfig(p.toId, cwd!);
-    if (p.strictAccount) {
-      const expected = p.strictAccount;
-      const current = this.acquireAgentAccount('claude', expected.accountId, p.toId);
-      if (!current) throw new HttpError(409, ACCOUNT_UNAVAILABLE);
-      try {
-        if (current.bound !== expected.bound || current.generation !== expected.generation ||
-            !p.handoff || p.handoff.account !== expected.accountId || (p.handoff.engine && p.handoff.engine !== 'claude')) {
-          throw new HttpError(409, ACCOUNT_UNAVAILABLE);
-        }
-        if (creating) config = this.applyHandoffTarget(p.toId, p.handoff, config, true);
-        else if (!current.bound) this.sessionStore.bind(p.toId, { engine: 'claude', accountId: current.accountId });
-        if (this.resolveClaudeAccount(p.toId)?.id !== current.accountId) throw new HttpError(409, ACCOUNT_UNAVAILABLE);
-      } catch {
-        throw new HttpError(409, ACCOUNT_UNAVAILABLE);
-      } finally {
-        current.release();
-      }
-    } else if (creating && p.handoff) {
-      const engine = p.handoff.engine ?? (p.handoffFrom ? this.engineIdOf(p.handoffFrom) : 'claude');
-      if (engine === 'claude') config = this.applyHandoffTarget(p.toId, p.handoff, config, !!this.useAccount || !!p.handoffFrom);
-      else {
-        if (this.hasModelLoader(engine)) await this.validateEngineModels(engine, [p.handoff]);
-        if (this.engineLoggedIn && !this.engineLoggedIn(engine, p.handoff.account)) throw new HttpError(409, ACCOUNT_UNAVAILABLE);
-        const fallback: Effort = engine === 'codex' ? 'default' : defaultMainEffort(engine);
-        const effort: Effort = engine === 'pi'
-          ? pickPiEffort(
-            this.engineModelMeta(engine, p.handoff.account, p.handoff.model),
-            isSafeEffortValue(p.handoff.effort) ? p.handoff.effort : undefined,
-          )
-          : isAcpEngine(engine) ? this.acpEffort(engine, p.handoff.account, p.handoff.model, p.handoff.effort)
-            : (p.handoff.effort && effortAllowedForEngine(engine, p.handoff.effort) ? p.handoff.effort : fallback);
-        config = { engine, model: p.handoff.model, effort };
-        this.validateSessionConfig(p.toId, config, true, p.handoff.account);
-      }
-    }
-    if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
-    if (creating && (p.handoff || p.notesBundle)) {
-      const copied = this.copyNotes(p.handoff ? p.handoffFrom : p.notesBundle, p.toId, cwd!);
-      this.queueInitNote(p.toId, copied ? HANDOFF_NOTES_COPIED_NOTE : HANDOFF_DECISIONS_NOTE);
-      // 整理指令在目标目录确定前发出；晚到的复制失败不能让新会话丢掉约束。
-      if (!copied && p.handoffFrom) {
-        const fallback = this.handoffNotesText(p.handoffFrom);
-        if (fallback) this.queueInitNote(p.toId, fallback);
-      }
-    }
-    const result = await this.sendInternal(p.toId, cwd!, p.text, config, {
-      isNew: creating,
-      msgId: p.msgId,
-      mode: p.mode,
-      source: p.source ?? 'peer', external: 'session',
-    });
-    if (result?.duplicate) {
-      if (p.handoff && p.handoffFrom) this.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId);
-      return 'ok';
-    }
-    if (creating) {
-      if (p.handoff && this.autoTitle) {
-        try { this.autoTitle.first(p.toId, cwd!, titleSeedText(p.text, true)); }
-        catch { console.warn('[title] handoff capture failed', p.toId); }
-      }
-      const from = p.handoff ? p.handoffFrom : p.sendFrom;
-      if (from && isSafeId(from) && from !== p.toId) {
-        if (p.handoff) this.sessionStore.setOrigin('handoff', p.toId, from);
-        else this.sessionStore.setOrigin('send', p.toId, from);
-        this.inheritStageSession(from, p.toId, cwd!, true);
-        if (p.handoff) await this.handoffs.handoffDelivery(from, p.msgId, p.toId);
-      }
-      try {
-        this.onSessionCreated?.(p.toId, cwd!);
-      } catch { /* 通知失败不影响投递 */ }
-    }
-    return 'ok';
   }
 
   /**
@@ -2420,27 +2294,6 @@ export class Manager {
     } catch { /* 回调出错不影响收尾 */ }
   }
 
-  /** B 侧执行器入口：启动或排队一轮跨机会话任务 */
-  async startPeerTurn(params: PeerTurnStartParams): Promise<void> {
-    this.requireId(params.sessionId);
-    this.requireMsgId(params.msgId);
-    if (this.replayExternal(params.sessionId, params.msgId)) return;
-    if (typeof params.cwd !== 'string' || !params.cwd) throw new Error('cwd 不能为空');
-    if (typeof params.text !== 'string' || params.text.trim() === '') throw new Error('消息不能为空');
-    this.validateSessionConfig(params.sessionId, params.config, !!params.isNew);
-    const id = params.sessionId;
-    this.requireSessionBinding(id);
-    const cwd = normalizeDir(params.cwd);
-    this.peerSessions.add(id);
-    const peerChanged = this.sessionStore.setPeer(id, params.peer) ?? false;
-    await this.sendInternal(id, cwd, params.text, params.config, {
-      isNew: params.isNew,
-      msgId: params.msgId,
-      mode: 'later',
-      source: 'peer', machine: params.peer.machine, external: 'peer',
-    });
-    if (peerChanged) this.changed(params.sessionId, cwd);
-  }
 
   /** B 侧启动扫描入口：会话是否正在运行、压缩流水线中或处于重启自动续跑计划中 */
   isSessionActiveOrPendingResume(sessionId: string): boolean {
@@ -2656,15 +2509,15 @@ export class Manager {
    * 内部发送入口（用户 send 与自动/手动重试共用）：不清除 stops、不修改订阅关系。
    * 压缩流水线进行中或满足发送前压缩条件时，用户消息由宿主暂存，等压缩（及按需重建）完成后再投递。
    */
-  private sendInternal(id: string, cwd: string, text: string, config: SessionConfig, opts: Parameters<Manager['submitInternal']>[4] = {}) {
+  private sendInternal(id: string, cwd: string, text: string, config: SessionConfig, opts: Parameters<Manager['submitInternal']>[4] & { trigger?: import('../session/types.js').Trigger } = {}) {
     const messageId = opts.msgId ?? randomUUID();
     return this.coordinator.run({ type: 'send', sessionId: id, message: {
-      text, messageId, mode: opts.mode ?? 'next', config, origin: opts.origin, source: opts.source,
+      text, messageId, external: !!opts.external, mode: opts.mode ?? 'next', config, origin: opts.origin, source: opts.source,
       machine: opts.machine, ...(opts.auto && { auto: true }),
-    } }, opts.external === 'scheduled' ? { by: 'schedule', jobId: messageId, machine: opts.machine }
+    } }, opts.trigger ?? (opts.external === 'scheduled' ? { by: 'schedule', jobId: messageId, machine: opts.machine }
       : opts.machine ? { by: 'peer', machine: opts.machine }
       : opts.source === 'system' ? { by: 'system', reason: opts.external === 'notice' ? 'notification' : 'retry' }
-      : { by: 'user' }, { ...opts, cwd });
+      : { by: 'user' }), { ...opts, cwd });
   }
 
   private async submitInternal(
@@ -2745,7 +2598,10 @@ export class Manager {
     }
     this.cwdOf.set(id, cwd);
     if (!opts.origin) this.compression.dismiss(id);
+    const own = this.sendOrigins.has(id + '\0' + messageId);
     if (!opts.origin && !opts.source) {
+      // 有发送者的消息受理后立即作废旧许可；内部受理不能取消尚未执行的错峰放行。
+      if (own) this.coordinator.recovery.cancelResume(id);
       this.handoffs.clearLostHandoff(id);
       try {
         if (opts.isNew || this.drafts.has(id)) this.autoTitle?.first(id, cwd, text);
@@ -2754,7 +2610,6 @@ export class Manager {
         }
       } catch { console.warn('[title] capture failed', id); }
     }
-    const own = this.sendOrigins.has(id + '\0' + messageId);
     if (opts.isNew || this.drafts.has(id)) {
       if (own && !this.unstarted.has(id)) this.unstarted.set(id, new Set());
       this.drafts.delete(id);
@@ -3258,12 +3113,12 @@ export class Manager {
 
   /**
    * 后台委派任务结束：把结果作为一条用户消息注入 CLI，模型据此收到通知。
-   * 只有固定结果编号经 r.inject() 持久受理后才移出 pending；任何失败（缺 cwd、进程正在关闭、inject 抛错）都保留在 pending（随 jobs.json 落盘）待重发。
+   * 只有固定结果编号经信箱持久受理后才移出 pending；任何失败（缺 cwd、进程正在关闭、受理失败）都保留在 pending（随 jobs.json 落盘）待重发。
    * 服务重启后续跑完成的任务也允许自动拉起主会话进程并投递通知（allowSpawn: true）。
    */
   private async notifyDelegate(id: string, n: DelegateNotification, _opts?: { fromRestart?: boolean }): Promise<void> {
     if (this.shuttingDown || this.coordinator.isDraining(id) || this.coordinator.isHolding(id)) return;
-    await this.deliverNotification(id, n, { allowSpawn: true });
+    await this.entries.delegate(id, n, { allowSpawn: true });
   }
 
   /** 后台委派用量 / 时长越过阈值：只发给还活着的主会话进程，送不到就丢弃（结束时仍有完成通知） */
@@ -3275,75 +3130,10 @@ export class Manager {
     const failed = (e: unknown) => console.warn(`[manager] 委派进度提醒注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
     try {
       this.checkRunnerAccount(id, r);
-      void r.inject(text, this.sessionStore.configOf(id) ?? this.defaultFallbackConfig(id))?.catch(failed);
+      void r.inject(text)?.catch(failed);
     } catch (e) { failed(e); }
   }
 
-  private async deliverNotification(id: string, n: DelegateNotification, opts: { allowSpawn: boolean }): Promise<boolean> {
-    const jobs = this.delegateJobs.get(id);
-    const blocked = () => this.activeHandoffs.has(id) || this.shuttingDown || this.coordinator.isDraining(id) ||
-      this.coordinator.isHolding(id) || this.isQuotaCompactActive(id);
-    if (blocked()) return false;
-    const messageId = n.resultId ?? `delegate:${n.conversationId}:${n.toolUseId}`;
-    const key = `${id}:${messageId}`;
-    let mine = false;
-    try {
-      let cwd = this.cwdOf.get(id);
-      if (!cwd && this.sessions?.findCwd) {
-        try {
-          cwd = (await this.sessions.findCwd(id)) ?? undefined;
-          if (cwd) this.cwdOf.set(id, cwd);
-        } catch { /* ignore */ }
-      }
-      if (!cwd) {
-        console.warn(`[manager] 委派任务完成但不知道会话 ${id.slice(0, 8)} 的工作目录，通知保留待重发`);
-        return false;
-      }
-      if (proxyPending()) await waitProxyReady();
-      // 目录查询或代理等待期间可能已进入交接、补投成功或删除会话。
-      if (blocked() || this.delegateJobs.get(id) !== jobs) return false;
-      if (jobs && !jobs.hasPendingNotification(n)) return true;
-      // 另一次调用正在投这一条，补发可以接着投后面的
-      if (this.delivering.has(key)) return true;
-      const config = this.sessionStore.configOf(id) ?? this.defaultFallbackConfig(id);
-      let r = this.runners.get(id);
-      if (r && !r.alive) return false;
-      if (r) this.checkRunnerAccount(id, r);
-      const created = !r;
-      const text = formatDelegateNotification(n);
-      if (!r) {
-        if (!opts.allowSpawn) return false;
-        r = this.createEngine(id, cwd, false, config, false);
-        this.runners.set(id, r);
-      }
-      this.delivering.add(key);
-      mine = true;
-      let accepted: void | Promise<void>;
-      try {
-        accepted = r.inject(text, config, messageId);
-      } catch (e) {
-        if (created) this.failedStart(r);
-        throw e;
-      }
-      this.cwdOf.set(id, r.cwd);
-      if (created) {
-        this.bindRunnerAccount(id, r);
-        this.changed(id, r.cwd);
-      }
-      if (accepted) {
-        await accepted;
-        // 等引擎受理期间会话可能已删除，旧任务表不能再写
-        if (this.delegateJobs.get(id) !== jobs) return false;
-      }
-      jobs?.ackNotification(n);
-      return true;
-    } catch (e) {
-      console.warn(`[manager] 委派任务完成通知注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
-      return false;
-    } finally {
-      if (mine) this.delivering.delete(key);
-    }
-  }
 
   /** 依次补发该会话待送达的委派通知（含服务重启恢复 / 续跑完成的通知） */
   private async flushPending(id: string, opts: { allowSpawn: boolean }): Promise<void> {
@@ -3356,7 +3146,7 @@ export class Manager {
     this.flushing.add(id);
     try {
       for (const item of list) {
-        const ok = await this.deliverNotification(id, item.n, { allowSpawn: opts.allowSpawn });
+        const ok = await this.entries.delegate(id, item.n, { allowSpawn: opts.allowSpawn });
         if (!ok) {
           if (!opts.allowSpawn && !this.runners.get(id)) continue;
           break;

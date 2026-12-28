@@ -48,6 +48,21 @@ function setup(options?: CrashFixtureOptions) {
   return { f, h, box, host, accept, start };
 }
 
+it('复用旧 Claude 会话的定时任务按运行编号受理，忽略任务携带的模型和强度', async () => {
+  const { h, accept } = setup();
+  await accept();
+  h.manager['cwdOf'].set(SID, h.cwd);
+  h.sessionStore.setConfig(SID, { model: 'haiku', effort: 'low' });
+  const send = vi.spyOn(h.manager as unknown as { sendInternal: typeof h.manager['sendInternal'] }, 'sendInternal')
+    .mockResolvedValue({ messageId: second, duplicate: false });
+  const request = { sessionId: SID, runId: second, text: '运行', signal: new AbortController().signal, model: 'opus', effort: 'high' };
+  const result = await h.manager.entries.scheduled(request);
+  expect(result.state).toBe('sent');
+  if (result.state === 'sent') result.release();
+  expect(send).toHaveBeenCalledWith(SID, h.cwd, '运行', { model: 'haiku', effort: 'low' },
+    expect.objectContaining({ msgId: second, preserveBinding: true }));
+});
+
 it('生产主会话按回合号串起受理、首输出、工具、停止与结束，不记录会话号', async () => {
   const { h, f, start, accept } = setup();
   const observation = await openObservability();
@@ -262,9 +277,9 @@ it.each(['跨机', '会话间'])('%s重放先查永久受理记录，不校验�
   const changed = { ...CONFIG, engine: 'codex' as const };
   const config = vi.spyOn(n.sessionStore, 'setConfig');
   const replay = (msgId: string) => kind === '跨机'
-    ? n.manager.startPeerTurn({ sessionId: SID, text: '重放', msgId, cwd: n.cwd, config: changed, isNew: true,
+    ? n.manager.entries.peer({ sessionId: SID, text: '重放', msgId, cwd: n.cwd, config: changed, isNew: true,
         peer: { machine: 'remote', sessionId: key, title: '来源' } })
-    : n.manager.deliverSessionMessage({ toId: SID, msgId, text: '重放', mode: 'later', createCwd: n.cwd,
+    : n.manager.entries.session({ toId: SID, msgId, text: '重放', mode: 'later', createCwd: n.cwd,
         handoffFrom: second, handoff: { engine: 'claude', account: '不存在', model: 'sonnet' } });
   await replay(key);
   expect(config).not.toHaveBeenCalled();
@@ -284,9 +299,9 @@ it.each(['跨机', '会话间'])('%s重放时账号不可用，已受理的原�
   vi.spyOn(h.manager['accounts']!, 'resolve').mockImplementation(() => { throw new Error('账号不可用'); });
   await start();
   const replay = (msgId: string) => kind === '跨机'
-    ? h.manager.startPeerTurn({ sessionId: SID, text: '重放', msgId, cwd: h.cwd, config: CONFIG, isNew: true,
+    ? h.manager.entries.peer({ sessionId: SID, text: '重放', msgId, cwd: h.cwd, config: CONFIG, isNew: true,
         peer: { machine: 'remote', sessionId: key, title: '来源' } })
-    : h.manager.deliverSessionMessage({ toId: SID, msgId, text: '重放', mode: 'later' });
+    : h.manager.entries.session({ toId: SID, msgId, text: '重放', mode: 'later' });
   await replay(key);
   await expect(replay(second)).rejects.toThrow();
   await box.whenIdle(SID);
@@ -340,11 +355,11 @@ it.each(['跨机', '会话间', '定时', '内部通知'])('重启后有停止�
   expect(n.stop?.state).toBe('stopped');
   expect(n.dual.hasOwner(SID)).toBe(false);
   const p = { sessionId: SID, text: kind, msgId: second };
-  if (kind === '跨机') await n.manager.startPeerTurn({ ...p, config: CONFIG, cwd: n.cwd, isNew: false,
+  if (kind === '跨机') await n.manager.entries.peer({ ...p, config: CONFIG, cwd: n.cwd, isNew: false,
     peer: { machine: 'remote', sessionId: key, title: '来源' } });
-  if (kind === '会话间') expect(await n.manager.deliverSessionMessage({ ...p, toId: SID, mode: 'later' })).toBe('ok');
+  if (kind === '会话间') expect(await n.manager.entries.session({ ...p, toId: SID, mode: 'later' })).toBe('ok');
   if (kind === '定时') {
-    const sent = await n.manager.deliverScheduledTurn({ ...p, runId: second, signal: new AbortController().signal });
+    const sent = await n.manager.entries.scheduled({ ...p, runId: second, signal: new AbortController().signal });
     expect(sent.state).toBe('sent');
     if (sent.state === 'sent') sent.release();
   }
@@ -547,7 +562,7 @@ for (const reason of ['handoff', 'switch'] as const) {
     n.manager.handoffs.mail = () => 'pending';
     await n.manager.coordinator.recovery.openMailbox();
     if (action === '用户发送') await n.manager['sendInternal'](SID, n.cwd, '新消息', CONFIG, { msgId: third });
-    else if (action === '跨会话发送') await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+    else if (action === '跨会话发送') await n.manager.entries.session({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
     else {
       n.manager.coordinator.setHoldForRestart(true);
       n.manager.coordinator.setHoldForRestart(false);
@@ -586,7 +601,7 @@ it.each(['handoff', 'switch'] as const)('断电时队列为空，%s 未接管前
   const lane = n.dual.local.mailbox;
   n.manager.handoffs.mail = () => 'pending';
   await n.manager.coordinator.recovery.openMailbox();
-  await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+  await n.manager.entries.session({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
   await lane.whenIdle(SID);
   expect(lane.holdReasons(SID)).toEqual([reason]);
   expect(f.received()).toEqual([]);
@@ -660,7 +675,7 @@ it.each(['恢复之后', '恢复之前'])('普通压缩断电时没有队尾，�
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
   await n.manager.coordinator.recovery.openMailbox();
-  await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+  await n.manager.entries.session({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
   if (when === '恢复之前') await until(() => f.received().includes('/compact'));
   await n.mainMailbox.start();
   await until(() => f.received().includes('/compact'));
@@ -890,17 +905,17 @@ it.each(['定时', '跨机', '委派'])('%s受理后、调用方记账前断电�
   const id = kind === '委派' ? `res_${'a'.repeat(32)}` : second;
   const send = async (host: typeof h) => {
     const { manager, cwd } = host;
-    if (kind === '跨机') return manager.startPeerTurn({ sessionId: SID, cwd, config: CONFIG, text: kind, msgId: id,
+    if (kind === '跨机') return manager.entries.peer({ sessionId: SID, cwd, config: CONFIG, text: kind, msgId: id,
       peer: { machine: 'remote', sessionId: key, title: '来源' }, isNew: false });
     if (kind === '委派') {
       const n = { conversationId: 'dlg_a', toolUseId: 'tool_a', status: 'done' as const, description: kind, resultId: id, result: 'ok' };
       const jobs = manager['jobsFor'](SID);
       jobs['notifications'].enqueue(n, false);
-      expect(await manager['deliverNotification'](SID, n, { allowSpawn: true })).toBe(true);
+      expect(await manager['entries']['delegate'](SID, n, { allowSpawn: true })).toBe(true);
       expect(jobs.pendingNotifications()).toEqual([]);
       return;
     }
-    const result = await manager.deliverScheduledTurn({ sessionId: SID, text: kind, runId: id, signal: new AbortController().signal });
+    const result = await manager.entries.scheduled({ sessionId: SID, text: kind, runId: id, signal: new AbortController().signal });
     expect(result.state).toBe('sent');
     if (result.state === 'sent') result.release();
   };
@@ -926,9 +941,9 @@ it.each(['会话间', '定时', '内部通知'])('有停止记录时%s受理后�
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
   await h.state.idle();
   const copy = f.crashAt(box, 'accept');
-  if (kind === '会话间') await h.manager.deliverSessionMessage({ toId: SID, text: kind, msgId: second, mode: 'later' });
+  if (kind === '会话间') await h.manager.entries.session({ toId: SID, text: kind, msgId: second, mode: 'later' });
   if (kind === '定时') {
-    const sent = await h.manager.deliverScheduledTurn({ sessionId: SID, text: kind, runId: second, signal: new AbortController().signal });
+    const sent = await h.manager.entries.scheduled({ sessionId: SID, text: kind, runId: second, signal: new AbortController().signal });
     if (sent.state === 'sent') sent.release();
   }
   if (kind === '内部通知') await notifySession(h.manager.coordinator, SID, kind, 'restart:1', 'restart');

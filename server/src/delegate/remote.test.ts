@@ -116,9 +116,9 @@ function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?
   const bCancelled: { sessionId: string; msgId: string }[] = [];
   let bListener: PeerTurnListener | null = null;
   const fakeMgrB: PeerSessionManager = {
-    startPeerTurn: async (p) => {
+    entries: { peer: async (p) => {
       bStarted.push(p);
-    },
+    } },
     coordinator: { async run(cmd) {
       if (cmd.type === 'resume') return { status: 'done' };
       if (cmd.type !== 'stop' || !cmd.messageId) throw new Error('必须指定轮次消息');

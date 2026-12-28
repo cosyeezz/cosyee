@@ -156,6 +156,28 @@ describe('架构边界与依赖方向检查', () => {
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);
   });
 
+  it('会话入口没有独立的引擎写旁路；运行层保留内部能力', () => {
+    const source = (file: string) => fs.readFileSync(path.join(repoRoot, file), 'utf8');
+    for (const file of ['server/src/http.ts', 'server/src/server.ts', 'server/src/claude/manager.ts',
+      'server/src/engine/consumers/routes.ts', 'server/src/collab/executor.ts', 'server/src/collab/sessionMsg.ts',
+      'server/src/scheduler/tasks.ts', 'web/src/engine/client.ts']) {
+      const text = source(file);
+      expect.soft(text, file).not.toMatch(/\.invoke\s*\(|\brunner\s*\.setConfig\s*\(|\bsession\s*\.\s*(?:configure|send)\s*\(|\b(?:runTurn|openSession)\s*\(/);
+      expect(text, file).not.toMatch(/\b(?:deliverScheduledTurn|deliverSessionMessage|startPeerTurn|cancelPeerTurn|deliverPeerQueue|executeAgent)\b/);
+    }
+    for (const file of ['server/src/engine/consumers/routes.ts', 'web/src/engine/client.ts']) {
+      expect.soft(source(file), file).not.toMatch(/\binvoke\b|\.rewind\s*\(/);
+    }
+    expect(source('server/src/engine/contract.ts')).toMatch(/\binvoke\s*[<(]/);
+    expect(source('server/src/http.ts')).toContain('deps.manager.rewindSession(');
+    expect(source('server/src/claude/manager.ts')).not.toMatch(/case\s+['"]config['"]\s*:/);
+    const mailbox = source('server/src/session/mailbox.ts');
+    const dispatch = mailbox.slice(mailbox.indexOf('private dispatch('), mailbox.indexOf('private async attemptEngine('));
+    expect(dispatch.match(/\.deliver\(/g)).toHaveLength(2);
+    expect(mailbox.replace(dispatch, '')).not.toMatch(/\.deliver\(/);
+    expect(fs.existsSync(path.join(here, 'scheduler/executors/agent.ts'))).toBe(false);
+  });
+
   it('R3: http/ws/路由入口不得直接引用 session/transcripts.ts 或引擎存储', () => {
     const diff = compareRuleR3(scan, exceptions);
     expect(diff.added.length + diff.stale.length, formatRuleDiff(diff)).toBe(0);

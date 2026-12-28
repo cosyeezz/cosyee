@@ -32,6 +32,8 @@ export type DeferredReason = { cause?: unknown } & (
   | { error: string; holdReason?: HoldReason }
   | { error?: string; holdReason: HoldReason });
 
+type EnginePrepared = NonNullable<Awaited<ReturnType<EnginePort['prepare']>>>;
+
 export type DeliveryPrepared =
   | { status: 'ready'; reservation: DeliveryReservation }
   /** 会话正忙（非错误）：不记录错误、不触发 onDeliveryDeferred，等回合结束由上层调用 pump */
@@ -515,6 +517,15 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     await this.attemptEngine(id, head, port, {});
   }
 
+  // 两种预留完成后，只有这里允许交给引擎。以后在调用 deliver 前同步检查会话删除状态。
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { prepared: EnginePrepared; direct: boolean }): Promise<SendResult>;
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { item: EngineQueueItem; urgent?: boolean }): Promise<DeliveryOutcome>;
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { prepared: EnginePrepared; direct: boolean } | { item: EngineQueueItem; urgent?: boolean }) {
+    return 'prepared' in target
+      ? target.prepared.deliver(claim, target.direct)
+      : this.delivery.deliver(sessionId, target.item, claim, target.urgent ? { urgent: true } : undefined);
+  }
+
   private async attemptEngine(id: string, item: EngineQueueItem, port: EnginePort, options: {
     first?: boolean; onlyTurn?: boolean | 'compact'; retry?: string; urgent?: boolean;
   }): Promise<SendResult | undefined> {
@@ -564,7 +575,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
       reserving = false;
       this.preparing.delete(id);
-      return await prepared.deliver(claim, !!first && !urgent);
+      return await this.dispatch(id, claim, { prepared, direct: !!first && !urgent });
     } catch (error) {
       if (this.engines.get(id) !== port) throw error;
       if (first && !onlyTurn && !reserving && !this.store.receipts.stateOf(id, item.messageId)) this.rejectFirst(id, item);
@@ -1695,7 +1706,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
     let outcome: DeliveryOutcome;
     try {
-      outcome = await this.delivery.deliver(sessionId, item, claim, urgent ? { urgent: true } : undefined);
+      outcome = await this.dispatch(sessionId, claim, { item, urgent });
     } catch (e) {
       const msg = errorText(e);
       outcome = { status: 'unknown', error: msg };

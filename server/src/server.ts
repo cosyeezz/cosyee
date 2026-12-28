@@ -2132,7 +2132,8 @@ async function assembleServer(
   }), async text => {
     const sessionId = randomUUID();
     const cwd = defaultCollabWorkspace();
-    const result = await manager.deliverSessionMessage({
+    const result = await manager.entries.session({
+      trigger: { by: 'system', reason: 'tab-search' },
       toId: sessionId, text, msgId: randomUUID(), mode: 'next', source: 'system', createCwd: cwd,
     });
     if (result !== 'ok') throw new Error('无法创建搜索会话');

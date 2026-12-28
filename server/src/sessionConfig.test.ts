@@ -97,11 +97,12 @@ describe('会话配置持久化与下发', () => {
     expect(saved[pi]).toEqual({ ...original, engine: 'pi' });
   });
 
-  it('没有记录的旧会话带 lastModel（最后一条主线程 assistant 的模型），不带 config', async () => {
+  it('没有持久配置的旧会话由服务端按最后一条主线程 assistant 模型下发配置', async () => {
     const rows = await list();
     const a = rows.find((r) => r.id === A)!;
-    expect(a.config).toBeUndefined();
-    expect(a.lastModel).toBe('claude-sonnet-5-5-20260101');
+    expect(a.config).toMatchObject({ model: 'sonnet' });
+    expect(a.lastModel).toBeUndefined();
+    expect(srv.store.state.sessionConfigs?.[A]).toBeUndefined();
   });
 
   const patch = (id: string, config: object) => fetch(`http://127.0.0.1:${srv.port}/api/sessions/${id}/config`, {

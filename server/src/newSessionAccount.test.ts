@@ -98,6 +98,13 @@ describe('新会话首条消息指定执行账号', () => {
     expect(got.some((x) => x.t === 'error' && JSON.stringify(x).includes('该账号还没有登录'))).toBe(true);
   });
 
+  it('旧页面给已有会话随消息提交模型时要求刷新，不受理也不记默认值', () => {
+    const { send, got, sent, defaults, started } = setup(() => ({ ok: true, dir: null }));
+    send({ isNew: false, config: { ...CONFIG, model: 'opus' } });
+    expect(got).toContainEqual(expect.objectContaining({ t: 'error', message: expect.stringContaining('请刷新页面') }));
+    expect([sent, defaults, started]).toEqual([[], [], []]);
+  });
+
   it('不是新会话时忽略账号', () => {
     const { pinned, sent, send } = setup(() => ({ ok: true, dir: null }));
     send({ isNew: false, account: 'acc2' });

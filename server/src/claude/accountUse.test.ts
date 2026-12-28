@@ -413,24 +413,27 @@ it('启动后才失败退出立即释放，重复退出不影响新实例', asyn
   expect(count('original')).toBe(1);
 });
 
-it('恢复通知启动失败不确认送达，下一次成功启动持有到退出', async () => {
+it('恢复通知受理失败保留，受理后由信箱持有，启动后占用到退出', async () => {
   mainSession();
+  await manager.coordinator.recovery.startRecovery();
+  const { mailbox } = host.dual.local;
   const jobs = manager['jobsFor']('session');
   const n = {
     conversationId: 'conversation', toolUseId: 'task', status: 'done' as const,
     description: 'test', resultId: 'result', result: 'ok',
   };
   jobs['notifications'].enqueue(n, true);
-  const notify = () => manager['deliverNotification']('session', n, { allowSpawn: true });
-  spawn.mockImplementationOnce(() => { throw new Error('fake spawn failed'); });
+  const notify = () => manager['entries']['delegate']('session', n, { allowSpawn: true });
+  vi.spyOn(mailbox, 'accept').mockRejectedValueOnce(new Error('未受理'));
   expect(await notify()).toBe(false);
-  expect(spawn).toHaveBeenCalledOnce();
+  expect(spawn).not.toHaveBeenCalled();
   expect(jobs.pendingNotifications()).toEqual([{ n, fromRestart: true }]);
   expect(count('original')).toBe(0);
 
   await manager['flushPending']('session', { allowSpawn: true });
-  expect(spawn).toHaveBeenCalledTimes(2);
-  expect(children[0].injected).toHaveLength(1);
+  await mailbox.whenIdle('session');
+  expect(spawn).toHaveBeenCalledOnce();
+  expect(children[0].sends).toMatchObject([{ id: n.resultId, source: 'system' }]);
   expect(jobs.pendingNotifications()).toEqual([]);
   expect(count('original')).toBe(1);
   children[0].exit();
@@ -438,8 +441,8 @@ it('恢复通知启动失败不确认送达，下一次成功启动持有到退�
 
   // 迟到的投递仍持有同一通知，但已确认送达，不得再启动或注入。
   expect(await notify()).toBe(true);
-  expect(spawn).toHaveBeenCalledTimes(2);
-  expect(children[0].injected).toHaveLength(1);
+  expect(spawn).toHaveBeenCalledOnce();
+  expect(children[0].sends).toHaveLength(1);
   expect(count('original')).toBe(0);
 });
 

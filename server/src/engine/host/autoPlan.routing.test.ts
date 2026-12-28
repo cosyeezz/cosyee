@@ -15,7 +15,7 @@ it.each(['codex', 'pi', 'agy'] as const)(
     const store = new Store(join(process.env.COSYEE_HOME!, `cosyee-auto-routing-${randomUUID()}.sqlite`));
     stores.push(store);
     const manager: LegacySessionDeps['manager'] = {
-      deliverScheduledTurn: vi.fn(async () => ({ state: 'unavailable' as const, cause: 'not-found' as const })),
+      entries: { scheduled: vi.fn(async () => ({ state: 'unavailable' as const, cause: 'not-found' as const })) },
       coordinator: { run: vi.fn() },
       onTurnEnd: vi.fn(() => () => {}),
     };
@@ -46,7 +46,7 @@ it.each(['codex', 'pi', 'agy'] as const)(
     };
     const res = await port.run(req);
     expect(res).toEqual({ state: 'done', text: '只读完成', accountId: 'acc-1' });
-    expect(manager.deliverScheduledTurn).not.toHaveBeenCalled();
+    expect(manager.entries.scheduled).not.toHaveBeenCalled();
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({ sessionId: `s-${engine}`, readOnly: true, messageId: 'run-1' });
   },
