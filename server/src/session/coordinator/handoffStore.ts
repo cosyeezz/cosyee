@@ -150,7 +150,7 @@ export class HandoffStore {
     if (next === 'failed' && state !== 'writing') return this.update(expected, 'prepared', { error: errors[state] });
     if (next === 'cancelled' || next === 'interrupted') return this.update(expected, next, { error: null });
     if (next === 'delivering' && state === 'prepared') return this.update(expected, next, { error: null });
-    if (next === 'delivered' && state === 'delivering') return this.update(expected, next, { description: null, error: null });
+    if (next === 'delivered' && (state === 'delivering' || state === 'prepared')) return this.update(expected, next, { description: null, error: null });
     throw new Error('非法交接状态跳转');
   }
 
@@ -164,15 +164,23 @@ export class HandoffStore {
     return row ? decode(row) : null;
   }
 
-  reusable(s: string, lastTurnId: string, takeoverWriting = false): HandoffRecord | null {
+  reusable(s: string, lastTurnId: string, owner?: { accepted: (record: HandoffRecord) => boolean }): HandoffRecord | null {
     const row = this.db.prepare(`SELECT * FROM handoffs WHERE s=? AND ${unfinished} AND kind='handoff'`).get(s);
     if (!row) return null;
-    const record = decode(row);
+    let record = decode(row);
     if (record.state === 'writing') {
-      if (takeoverWriting) this.failWriting(record, 'error');
+      if (owner) this.failWriting(record, 'error');
       return null;
     }
-    // 投递中必须先核对信箱，不能作废后另建目标。
+    // 旧版受理后也可能退回 prepared。先核对原编号，再判断能否改选或作废。
+    if (owner && (record.state === 'prepared' || record.state === 'delivering')) {
+      if (owner.accepted(record)) return this.advance(record, 'delivered');
+      if (record.state === 'delivering') {
+        const failed = this.advance(record, 'failed');
+        if (!failed) throw new Error('交接已变更');
+        record = failed;
+      }
+    }
     if (record.state !== 'prepared' || record.lastTurnId === lastTurnId) return record;
     this.advance(record, 'interrupted');
     return null;
@@ -188,14 +196,13 @@ export class HandoffStore {
         if (record.writer) dropWriter(record.s, record.writer);
         const stopped = this.failWriting(record, 'interrupted');
         if (stopped) actions.push({ action: 'interrupt', record: stopped });
-      } else if (record.state === 'delivering') {
+      } else if (record.state === 'delivering' || (record.state === 'prepared' && record.error)) {
         const status = delivery(record);
         if (status === 'sent') {
           const sent = this.advance(record, 'delivered');
           if (sent) actions.push({ action: 'confirm', record: sent });
         } else actions.push({ action: status === 'unknown' ? 'waitMailbox' : record.error ? 'waitUser' : 'deliver', record });
       } else if (record.state === 'delivered') actions.push({ action: 'confirm', record });
-      else if (record.error) actions.push({ action: 'waitUser', record });
       else if (record.lastTurnId && record.lastTurnId === latestTurnId(record.s)) actions.push({ action: 'deliver', record });
       else {
         const stopped = this.advance(record, 'interrupted');

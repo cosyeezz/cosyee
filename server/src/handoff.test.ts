@@ -670,6 +670,33 @@ describe('交接安全点与委派等待', () => {
     expect(h.started).toHaveLength(1);
   });
 
+  it.each(['重试', '恢复', '未受理'])('旧版退回 prepared 且带失败标记：%s 按目标信箱裁定', async mode => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    const store = h.host.dual.local.handoffs;
+    const send = h.manager.deliverSessionMessage.bind(h.manager);
+    const delivery = vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async input => {
+      if (mode !== '未受理') await send(input);
+      throw new Error('投递异常');
+    });
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const saved = finishNote(h);
+    await vi.waitFor(() => expect(h.manager.handoffs.active.has(SID)).toBe(false));
+    if (mode !== '未受理') store.advance(saved, 'failed'); // 旧版在受理后仍退回 prepared
+    expect(store.unfinished()[0]).toMatchObject({ state: 'prepared', error: expect.any(String) });
+    if (mode !== '重试') h.manager.handoffs.recoverSaved();
+    if (mode === '未受理') {
+      expect(delivery).toHaveBeenCalledOnce();
+      expect(store.unfinished()[0]?.state).toBe('prepared');
+    }
+    if (mode !== '恢复') expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(h.states().at(-1)).toMatchObject({ state: 'done', newSessionId: saved.targetS }));
+    expect(store.begin(SID, saved.requestId).state).toBe('done');
+    expect(delivery).toHaveBeenCalledTimes(mode === '未受理' ? 2 : 1);
+    expect(h.started).toHaveLength(1);
+  });
+
   it('整理轮拒绝新建，已有会话照发；目标失败后改选复用说明与两个编号', async () => {
     const h = makeHarness();
     h.startSession(SID).finish();

@@ -131,11 +131,15 @@ export class Handoff {
     active.record = record;
   }
 
+  private accepted(record: HandoffRecord) {
+    return this.p.dual.local.mailbox.messageState(record.targetS!, record.messageId!) !== 'absent';
+  }
+
   recoverSaved() {
-    const { handoffs, mailbox, store } = this.p.dual.local;
+    const { handoffs, store } = this.p.dual.local;
     for (const id of handoffs.interrupted()) this.lost.add(id);
     const actions = handoffs.recover((id, writer) => this.dropHandoffTurn(id, writer), record =>
-      mailbox.messageState(record.targetS!, record.messageId!) === 'absent' ? 'unsent' : 'sent', id => handoffs.lastTurn(id), this.active);
+      this.accepted(record) ? 'sent' : 'unsent', id => handoffs.lastTurn(id), this.active);
     for (const { action, record } of actions) {
       const id = record.s;
       if (action === 'interrupt' || action === 'waitUser') {
@@ -255,7 +259,7 @@ export class Handoff {
   }
 
   private async deliverSaved(id: string, active: ActiveHandoff): Promise<SwitchAccountResult> {
-    const { handoffs, mailbox } = this.p.dual.local;
+    const { handoffs } = this.p.dual.local;
     let record = active.record!;
     const { targetS: toId, messageId: msgId } = record;
     try {
@@ -263,8 +267,7 @@ export class Handoff {
       active.msgId = msgId;
       active.toId = toId;
       active.pending = undefined;
-      const accepted = () => mailbox.messageState(toId, msgId) !== 'absent';
-      if (record.state !== 'delivered' && !accepted()) {
+      if (record.state !== 'delivered' && !this.accepted(record)) {
         if (record.lastTurnId !== handoffs.lastTurn(id)) {
           handoffs.advance(record, 'interrupted');
           throw new Error('原会话已有新回合');
@@ -275,9 +278,9 @@ export class Handoff {
         const text = this.format?.(id, record.description!, toId, msgId) ?? record.description!;
         await this.p.deliver({ toId, msgId, handoffFrom: id, handoff: record.target!, text,
           createCwd: active.cwd, mode: 'next', source: 'peer' });
-        if (!accepted()) throw new Error('交接说明未送达');
+        if (!this.accepted(record)) throw new Error('交接说明未送达');
       }
-      if (record.state === 'delivering') {
+      if (record.state !== 'delivered') {
         const sent = handoffs.advance(record, 'delivered');
         if (!sent) throw new Error('交接已取消');
         active.record = record = sent;
@@ -293,7 +296,7 @@ export class Handoff {
       // 受理之后的异常不撤销投递；查不清时也保留原编号，下次先核对信箱。
       let error = '交接确认未能保存，请重启后重试';
       try {
-        if (record.state === 'prepared' || (record.state === 'delivering' && toId && msgId && mailbox.messageState(toId, msgId) === 'absent')) {
+        if ((record.state === 'prepared' || record.state === 'delivering') && toId && msgId && !this.accepted(record)) {
           error = record.error ?? '交接说明投递失败，请重试。';
           handoffs.advance(record, 'failed');
         }
@@ -486,7 +489,7 @@ export class Handoff {
         try {
           this.clearLostHandoff(id);
           // 此请求已独占 active，重复发起只会并入，残留 writing 没有在跑的整理轮。
-          saved = store.reusable(id, store.lastTurn(id) ?? '', true);
+          saved = store.reusable(id, store.lastTurn(id) ?? '', { accepted: record => this.accepted(record) });
           active.record = saved ?? store.begin(id, randomUUID());
         } catch { throw new Error('交接记录未能保存，请重新发起交接。'); }
         this.holdHandoffQueue(id, active);

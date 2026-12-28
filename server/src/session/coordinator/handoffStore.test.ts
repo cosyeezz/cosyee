@@ -161,7 +161,9 @@ it.each(['prepared', 'delivering'] as const)('%s 明确失败后重启等用户�
   const failed = first.store.advance(state === 'prepared' ? saved : first.store.advance(saved, 'delivering')!, 'failed')!;
   first.close();
   const { store } = open(path);
-  expect(store.recover(vi.fn(), () => { throw Error(); }, () => 'turn')).toEqual([{ action: 'waitUser', record: failed }]);
+  const lookup = vi.fn(() => 'unsent' as const);
+  expect(store.recover(vi.fn(), lookup, () => 'turn')).toEqual([{ action: 'waitUser', record: failed }]);
+  expect(lookup).toHaveBeenCalledWith(failed);
   expect(store.reusable('s', 'turn')).toMatchObject({ description, messageId: saved.messageId, targetS: saved.targetS });
 });
 
