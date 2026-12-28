@@ -1,6 +1,6 @@
 // 输入框：大圆角长条，左「+」、中间 contenteditable（文字与标签混排）、右侧麦克风与发送 / 停止，下方模型菜单。
 // 编辑区的内部 DOM 完全由本组件命令式维护（React 不渲染其子节点），内容变化后统一走 afterChange()。
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import type { ApiModelMap, ModelListItem, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
 import type { Attachment } from '@cosyee/shared';
 import { isVideoPath, labelChips, type ChipKind, parseUserText, serialize, toAttachments, trimSegments } from '../../core/composer';
@@ -39,7 +39,7 @@ import { useSessionTitleLookup } from '../flow/SessionRef';
 import { clearSessionDraft, DRAFT_DELAY_MS, readSessionDraft, writeSessionDraft } from './draft';
 import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanDictation, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
 import { DictationRange, type DictationSpan } from './dictationRange';
-import { DraftWrites, textToNodes, type DraftOwner } from './draftWrites';
+import { DraftWrites, keyOf, textToNodes, type DraftOwner } from './draftWrites';
 import { tokenize } from './mdHighlight';
 import { listIndentEdit, listNewlineEdit } from './mdList';
 import { filterSlash, matchSlash, type SlashItem } from './slash';
@@ -202,7 +202,9 @@ function QueueText({ text }: { text: string }) {
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(props, handleRef) {
   const { onSend, onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, lock } = props;
-  const disabled = props.disabled || !!lock;
+  const ownerRef = useRef<DraftOwner>(null!);
+  const [, refresh] = useReducer(n => n + 1, 0);
+  const disabled = props.disabled || !!lock || !!ownerRef.current?.inactive;
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRange = useRef<Range | null>(null);
   const composing = useRef(false);
@@ -241,7 +243,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const sessionKey = props.sessionKey ?? null;
   const [writes] = useState(() => props.draftWrites ?? new DraftWrites(message => showHint(message)));
-  const ownerRef = useRef<DraftOwner>(null!);
   const quotesRef = useRef<HTMLDivElement>(null);
   const prevSessionRef = useRef<string | null>(null);
   const prevQuotesRef = useRef<readonly QuoteReply[]>(props.quotes ?? []);
@@ -297,7 +298,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     () => (slash ? filterSlash(slashCommands, skills, slash.query) : []),
     [slash, slashCommands, skills],
   );
-  const slashOpen = slash !== null && slashItems.length > 0;
+  const slashOpen = !disabled && slash !== null && slashItems.length > 0;
 
   const evalSlash = useCallback(() => {
     const ed = editorRef.current;
@@ -334,7 +335,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setEmpty(false);
     const ed = editorRef.current;
     if (ed && !composing.current) highlightEditor(ed);
-    if (ed) writes.track(ownerRef.current.id, ed);
+    if (ed) writes.track(keyOf(ownerRef.current), ed);
     scheduleDraft();
   }, [slash, scheduleDraft, writes]);
 
@@ -355,7 +356,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setEmpty(isEditorEmpty(ed));
     setPreview((p) => (p && p.isConnected ? p : null));
     evalSlash();
-    writes.track(ownerRef.current.id, ed, target);
+    writes.track(keyOf(ownerRef.current), ed, target);
     scheduleDraft();
   }, [evalSlash, scheduleDraft, writes]);
 
@@ -377,8 +378,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const take = useCallback(() => {
     const ed = editorRef.current;
     if (!ed || disabled) return null;
-    writes.activate(ownerRef.current);
-    if (writes.count(ownerRef.current.id) > 0) {
+    if (writes.count(keyOf(ownerRef.current)) > 0) {
       showHint('文件还在上传');
       return null;
     }
@@ -387,7 +387,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!segs.length && !quotes.length) return null;
     const replyTo = quotes.map((q) => q.source).filter((s): s is ReplySource => !!s);
     const out = { text: buildQuotedMessage(quotes, serialize(segs)), attachments: toAttachments(segs), replyTo };
-    writes.sent(ownerRef.current.id);
+    writes.sent(keyOf(ownerRef.current));
     ed.innerHTML = '';
     setEmpty(true);
     setSlash(null);
@@ -403,7 +403,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // 空闲时直接发送；执行中按 mode 发给 CLI（next=插话 / later=排队），排队由后端与 CLI 维护，前端只显示快照
   const send = useCallback((mode: QueueMode = 'next') => {
-    if (sessionKey !== prevSessionRef.current || sessionKey !== (latest.current.sessionKey ?? null)) return;
+    if (ownerRef.current.inactive || sessionKey !== prevSessionRef.current || sessionKey !== (latest.current.sessionKey ?? null)) return;
     if (latest.current.beforeSend && !latest.current.beforeSend()) return;
     const m = take();
     if (!m) return;
@@ -422,7 +422,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     appendText(text: string) {
       const ed = editorRef.current;
       if (!ed || disabled) return;
-      if (isEditorEmpty(ed) && !writes.count(ownerRef.current.id)) ed.innerHTML = '';
+      if (isEditorEmpty(ed) && !writes.count(keyOf(ownerRef.current))) ed.innerHTML = '';
       ed.focus();
       if (text) {
         const end = document.createRange();
@@ -459,7 +459,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (!ed || disabled) return false;
       if (!chips.length) return true;
       const saved = savedRange.current ? savedRange.current.cloneRange() : null;
-      if (isEditorEmpty(ed) && !writes.count(ownerRef.current.id)) ed.innerHTML = '';
+      if (isEditorEmpty(ed) && !writes.count(keyOf(ownerRef.current))) ed.innerHTML = '';
       const nodes: Node[] = [];
       for (const c of chips) {
         nodes.push(createChipElement({ kind: c.kind, path: c.path, label: '', token: c.token }));
@@ -502,24 +502,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         if (draftTimer.current || composing.current) saveDraftNow();
         composing.current = false;
         inputTarget.current = undefined;
+        owner.inactive = true;
+        refresh();
       },
-      resume(input) {
+      resume() {
+        owner.inactive = false;
+        refresh();
         const draft = readSessionDraft(owner.id);
-        let text = draft.text;
-        // 只有 input 没有 focus / beforeinput 时，DOM 已修改。把本次差异应用到交接后的正文。
-        if (input) {
-          const old: string = JSON.parse(savedDraft.current).text;
-          const local = serialize(readSegments(ed));
-          let start = 0, end = old.length;
-          while (start < end && old[start] === local[start]) start++;
-          const delta = local.length - old.length;
-          while (end > start && end + delta > start && old[end - 1] === local[end + delta - 1]) end--;
-          const insert = local.slice(start, end + delta);
-          text = text === old ? local : text + insert;
-        }
         savedDraft.current = JSON.stringify(draft);
         ed.innerHTML = '';
-        if (text) ed.append(...textToNodes(text));
+        if (draft.text) ed.append(...textToNodes(draft.text));
         chipifySessionRefs(ed, sessionTitleRef.current);
         highlightEditor(ed);
         relabelChips(ed);
@@ -622,7 +614,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const ed = editorRef.current;
     if (!ed) return;
     const onBeforeInput = (ev: Event) => {
-      writes.activate(ownerRef.current);
+      if (ownerRef.current.inactive) return;
       inputTarget.current = writes.target(ed, ev as InputEvent);
       const t = (ev as InputEvent).inputType;
       if (t !== 'insertLineBreak' && t !== 'insertParagraph') return;
@@ -679,7 +671,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (disabled || composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashOpen) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -1106,6 +1098,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const onPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     e.preventDefault(); // 只接受纯文本与文件
+    if (disabled) return;
     const files = Array.from(e.clipboardData.files);
     if (files.length) {
       // 剪贴板里同时有文件和文字时（如从网页复制图片）以文件为准。图片照旧走粘贴图片，其它文件走上传
@@ -1305,9 +1298,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               spellCheck={false}
               data-empty={empty ? 'true' : 'false'}
               data-placeholder={lock ?? props.placeholder ?? (!running ? '输入 / 以使用命令' : touch ? '输入以插话' : 'Enter 插话 · Ctrl+Enter 排队')}
-              onFocus={() => writes.activate(ownerRef.current)}
               onInput={(e) => {
-                writes.activate(ownerRef.current, true);
+                if (ownerRef.current.inactive) return;
                 afterChange(composing.current || (e.nativeEvent as InputEvent).isComposing === true, inputTarget.current);
                 inputTarget.current = undefined;
               }}
@@ -1317,7 +1309,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               onClick={onEditorClick}
               onMouseDown={onEditorMouseDown}
               onBlur={() => { setSlash(null); setRewindOpen(false); }}
-              onCompositionStart={() => { writes.activate(ownerRef.current); composing.current = true; }}
+              onCompositionStart={() => { composing.current = !disabled; }}
               onCompositionEnd={() => {
                 if (!composing.current) return;
                 composing.current = false;
@@ -1416,7 +1408,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} usageTarget={props.usageTarget}
           usageSnapshot={props.usageSnapshot} />}
       </div>
-      {preview && (
+      {!disabled && preview && (
         <ChipPreview
           anchor={preview}
           onClose={closePreview}
@@ -1489,6 +1481,7 @@ function QuoteRow({
         title="移除引用"
         aria-label="移除引用"
         onMouseDown={keepFocus}
+        disabled={disabled}
         onClick={onRemove}
       >
         <Icon name="close" size={12} />

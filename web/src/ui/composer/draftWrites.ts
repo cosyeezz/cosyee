@@ -14,9 +14,11 @@ export function textToNodes(text: string): Node[] {
 type Editor = {
   ed: HTMLElement; blocked(): boolean; quoted(): boolean; changed(target?: DictationSpan): void;
   uploading(count: number): void; hint(message: string): void;
-  save(): void; resume(input?: boolean): void;
+  save(): void; resume(): void;
 };
 export type DraftOwner = { id: string | null; inactive?: boolean; detached?: boolean; notified?: boolean };
+type Key = string | DraftOwner;
+export const keyOf = (owner: DraftOwner) => owner.id ?? owner;
 type Slot = { el: HTMLElement; setProgress(ratio: number): void; progress?: number; placed?: boolean };
 type Voice = { owner: DraftOwner; range: DictationRange; cancel(): void };
 type Change = { kind: 'text'; text: string; how?: 'append' | 'replace' | 'prefill' }
@@ -26,13 +28,15 @@ type Change = { kind: 'text'; text: string; how?: 'append' | 'replace' | 'prefil
 /** 每个页面一个。无编号时只认发起的那次挂载，自己的首发才可认领编号。 */
 export class DraftWrites {
   private editors = new Map<string | null, (Editor & { owner: DraftOwner })[]>();
-  private uploads = new Map<string | null, Set<Slot>>();
+  private uploads = new Map<Key, Set<Slot>>();
   private waiting: { owner: DraftOwner; change: Change }[] = [];
   private purged = new Set<string>();
   private voices = new Set<Voice>();
   constructor(private notify: (message: string) => void) {}
 
-  private current(id: string | null) { return this.editors.get(id)?.at(-1); }
+  private current(key: Key | null) {
+    return key && typeof key !== 'string' ? this.editors.get(null)?.find(e => e.owner === key) : this.editors.get(key)?.at(-1);
+  }
 
   private release(id: string, editor: Editor) {
     for (const slot of this.uploads.get(id) ?? []) {
@@ -43,47 +47,31 @@ export class DraftWrites {
     }
   }
 
-  private handoff(editor: Editor & { owner: DraftOwner }, input = false) {
-    const { owner } = editor;
-    const key = owner.id;
-    const stack = this.editors.get(key) ?? [];
-    const previous = stack.at(-1);
-    if (key && previous) {
-      previous.save();
-      previous.owner.inactive = true;
-      this.release(key, previous);
-    }
-    owner.inactive = false;
-    stack.push(editor);
-    this.editors.set(key, stack);
-    editor.resume(input);
-    editor.uploading(this.count(key));
-    this.flush();
-  }
-
-  activate(owner: DraftOwner, input = false) {
-    if (!owner.inactive) return;
-    const stack = this.editors.get(owner.id)!;
-    const index = stack.findIndex(e => e.owner === owner);
-    this.handoff(stack.splice(index, 1)[0], input);
-  }
-
   attach(owner: DraftOwner, handlers: Editor) {
     const editor = { ...handlers, owner };
-    this.handoff(editor);
-    const stack = this.editors.get(owner.id)!;
+    const stack = this.editors.get(owner.id) ?? [];
+    const previous = stack.at(-1);
+    if (owner.id && previous) {
+      previous.save();
+      this.release(owner.id, previous);
+    }
+    stack.push(editor);
+    this.editors.set(owner.id, stack);
+    editor.resume();
+    editor.uploading(this.count(keyOf(owner)));
+    this.flush();
     return () => {
+      if (owner.detached) return;
       const { id } = owner;
       owner.detached = true;
+      const stack = this.editors.get(id)!;
       const active = stack.at(-1) === editor;
       stack.splice(stack.indexOf(editor), 1);
       if (!stack.length) this.editors.delete(id);
-      if (!active) return;
-      if (!id) this.uploads.delete(null);
-      else {
+      if (!id) this.uploads.delete(owner);
+      else if (active) {
         this.release(id, editor);
         const next = stack.at(-1);
-        if (next) next.owner.inactive = false;
         next?.resume();
         next?.uploading(this.count(id));
       }
@@ -92,11 +80,17 @@ export class DraftWrites {
   }
 
   adopt(id: string) {
-    const editor = this.editors.get(null);
-    if (!editor) return;
-    editor.at(-1)!.owner.id = id;
-    this.editors.delete(null);
-    this.editors.set(id, editor);
+    const stack = this.editors.get(null);
+    if (!stack) return;
+    const editor = stack.pop()!;
+    if (!stack.length) this.editors.delete(null);
+    const slots = this.uploads.get(editor.owner);
+    if (slots) {
+      this.uploads.delete(editor.owner);
+      this.uploads.set(id, slots);
+    }
+    editor.owner.id = id;
+    this.editors.set(id, [editor]);
   }
   deleted(id: string) { return this.purged.has(id); }
   purge(id: string) {
@@ -115,8 +109,13 @@ export class DraftWrites {
   private dequeue(voice: Voice) {
     this.waiting = this.waiting.filter(entry => entry.change.kind !== 'voice' || entry.change.voice !== voice);
   }
-  sent(id: string | null) {
-    for (const voice of this.voices) if (voice.owner.id === id) {
+  sent(id: Key) {
+    // 匿名框各有正文，同步首发认领的是实际提交者。
+    if (typeof id !== 'string') {
+      const stack = this.editors.get(null)!;
+      stack.push(...stack.splice(stack.findIndex(e => e.owner === id), 1));
+    }
+    for (const voice of this.voices) if (keyOf(voice.owner) === id) {
       if (voice.range.shown) voice.cancel();
       else voice.range.reset();
     }
@@ -132,8 +131,8 @@ export class DraftWrites {
     if (from < 0 || to < 0 || (from === to && event.inputType.startsWith('delete'))) return;
     return { from, to };
   }
-  track(id: string | null, ed: HTMLElement, target?: DictationSpan) {
-    for (const voice of this.voices) if (voice.owner.id === id) {
+  track(id: Key, ed: HTMLElement, target?: DictationSpan) {
+    for (const voice of this.voices) if (keyOf(voice.owner) === id) {
       const sel = !target && ed.isConnected ? window.getSelection() : null;
       const { text, offsets: [caret] } = scanDictation(ed, sel?.focusNode ? [{ node: sel.focusNode, offset: sel.focusOffset }] : []);
       voice.range.move(text, target, caret >= 0 ? caret : undefined);
@@ -143,10 +142,10 @@ export class DraftWrites {
   restore(id: string, text: string, how?: 'append' | 'replace' | 'prefill') {
     this.write({ id }, { kind: 'text', text, how });
   }
-  count(id: string | null) { return this.uploads.get(id)?.size ?? 0; }
+  count(id: Key) { return this.uploads.get(id)?.size ?? 0; }
   begin(owner: DraftOwner, slots: Slot[], at: Range | null) {
-    const { id } = owner;
-    if (id ? this.deleted(id) : owner.detached) return;
+    if (owner.id ? this.deleted(owner.id) : owner.detached) return;
+    const id = keyOf(owner);
     const pending = this.uploads.get(id) ?? new Set<Slot>();
     for (const slot of slots) pending.add(slot);
     this.uploads.set(id, pending);
@@ -155,9 +154,9 @@ export class DraftWrites {
   }
   progress(owner: DraftOwner, slot: Slot, ratio: number) {
     slot.progress = ratio;
-    if (slot.placed && !this.current(owner.id)?.blocked()) slot.setProgress(ratio);
+    if (slot.placed && !this.current(keyOf(owner))?.blocked()) slot.setProgress(ratio);
   }
-  private place(id: string | null, slots: Set<Slot>, at?: Range | null) {
+  private place(id: Key, slots: Set<Slot>, at?: Range | null) {
     const editor = this.current(id);
     if (!editor || editor.blocked()) return;
     const nodes: Node[] = [];
@@ -189,8 +188,8 @@ export class DraftWrites {
     const { id } = owner;
     if (id && this.deleted(id)) return;
     if (change.kind === 'voice' && !this.voices.has(change.voice)) return;
-    const editor = this.current(id);
-    const lost = !id && (!editor || owner.detached);
+    const key = keyOf(owner), editor = this.current(key);
+    const lost = !id && !editor;
     const blocked = !lost && editor?.blocked();
     if (change.kind === 'voice' && change.final && !blocked) this.stop(change.voice);
     if (lost) {
@@ -223,9 +222,9 @@ export class DraftWrites {
     } else if (change.kind === 'files') {
       const { slot, items, saved } = change;
       if (slot) {
-        const pending = this.uploads.get(id);
+        const pending = this.uploads.get(key);
         if (!pending?.delete(slot)) return;
-        if (!pending.size) this.uploads.delete(id);
+        if (!pending.size) this.uploads.delete(key);
         editor?.uploading(pending.size);
         if (slot.placed && !ed.contains(slot.el)) return;
         if (change.failure) {
@@ -254,7 +253,7 @@ export class DraftWrites {
       const { text, how } = change;
       if (how === 'prefill' && (ed.textContent || !isEditorEmpty(ed) || editor?.quoted())) return;
       if (how !== 'replace' && !isEditorEmpty(ed)) ed.append(document.createTextNode('\n'));
-      else if (!this.count(id)) ed.replaceChildren();
+      else if (!this.count(key)) ed.replaceChildren();
       else if (how === 'replace') ed.replaceChildren(...ed.querySelectorAll('[data-pending]'));
       ed.append(...textToNodes(text));
       if (editor && how && how !== 'prefill') {

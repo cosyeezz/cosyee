@@ -273,6 +273,31 @@ it.each(['前', '后', '混排', '字面'])('离线听写写回会话芯片：%s
   expect(ser(ed)).toBe(recovered);
 });
 
+it('匿名认领后重复清理旧实例不摘掉当前框', () => {
+  const writes = new DraftWrites(() => {}), ed = editor();
+  const handlers = { ed, blocked: () => false, quoted: () => false, save() {}, resume() {}, uploading() {}, hint() {}, changed() {} };
+  const detach = writes.attach({ id: null }, handlers);
+  writes.adopt('重复');
+  writes.attach({ id: '重复' }, handlers);
+  detach();
+  detach();
+  writes.restore('重复', '还在');
+  expect(ser(ed)).toBe('还在');
+});
+
+it('用户插入标点让附件补空格消失，继续听写不能删除用户字', () => {
+  const ed = editor(chip('/a'), '尾'), owner = { id: '补空格' }, writes = new DraftWrites(() => {});
+  const voice = { owner, range: new DictationRange(scanDictation(ed).text, { from: 2, to: 2 }), cancel() {} };
+  writes.attach(owner, { ed, blocked: () => false, quoted: () => false, save() {}, resume() {}, uploading() {}, hint() {},
+    changed() { writes.track(owner.id, ed); } });
+  writes.start(voice);
+  writes.write(owner, { kind: 'voice', voice, text: '临时', final: false });
+  ed.querySelector('.cz-chip')!.after('，用户');
+  writes.track(owner.id, ed);
+  writes.write(owner, { kind: 'voice', voice, text: '最终', final: true });
+  expect(ser(ed)).toMatch(/^@"\/a"，用户(?:临时)?最终尾$/);
+});
+
 it('组字期间连续取消 100 次听写不积压，保留其他回执', () => {
   const writes = new DraftWrites(() => {}), owner = { id: '积压' }, ed = editor();
   writes.attach(owner, { ed, blocked: () => true, quoted: () => false, save() {}, resume() {},

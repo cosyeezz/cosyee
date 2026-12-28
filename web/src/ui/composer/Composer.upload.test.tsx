@@ -218,6 +218,45 @@ describe('会话发送保护', () => {
     expect(readSessionDraft('late').text).toBe('新版');
   });
 
+  it('旧框交出编辑权时关闭斜杠菜单，迟到的编辑事件不再触发跟踪和提交', () => {
+    const draftWrites = new DraftWrites(vi.fn()), beforeSend = vi.fn(() => true);
+    const m = mount({ sessionKey: '菜单', draftWrites, beforeSend, slashCommands: ['compact'] });
+    m.pair('first');
+    const scroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    try { act(() => m.ref.current!.appendText('/co')); }
+    finally { Element.prototype.scrollIntoView = scroll; }
+    expect(m.host.querySelector('.cz-slash')).not.toBeNull();
+    m.pair('both');
+    const old = m.host.querySelector('.cz-composer')!;
+    expect(old.querySelector('.cz-slash')).toBeNull();
+    const target = vi.spyOn(draftWrites, 'target'), track = vi.spyOn(draftWrites, 'track');
+    act(() => {
+      for (const type of ['beforeinput', 'input', 'compositionstart', 'compositionend']) {
+        m.ed().dispatchEvent(new Event(type, { bubbles: true }));
+      }
+      m.ref.current!.submit();
+    });
+    expect(target).not.toHaveBeenCalled();
+    expect(track).not.toHaveBeenCalled();
+    expect(beforeSend).not.toHaveBeenCalled();
+  });
+
+  it('旧框不能从预览或退格删除附件', () => {
+    const m = mount({ sessionKey: '预览', draftWrites: new DraftWrites(vi.fn()) });
+    m.pair('first');
+    act(() => m.ref.current!.appendText('前'));
+    const node = createChipElement({ path: '/a.txt', kind: 'file', label: '' });
+    m.ed().append(node);
+    act(() => node.click());
+    expect(document.querySelector('.cz-preview__remove')).not.toBeNull();
+    m.pair('both');
+    expect(document.querySelector('.cz-preview__remove')).toBeNull();
+    window.getSelection()!.collapse(m.ed(), m.ed().childNodes.length);
+    act(() => { m.ed().dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true })); });
+    expect(m.ed().contains(node)).toBe(true);
+  });
+
   it('旧框不发送旧引用、不接受语音、选文件、粘贴、拖放和引用删除', async () => {
     const draftWrites = new DraftWrites(vi.fn()), u = controlledUpload(), onRemoveQuote = vi.fn(), paste = vi.fn();
     const m = mount({ sessionKey: 'readonly', draftWrites, upload: u.upload, paste, onRemoveQuote, quotes: [{ quote: '旧引', reply: '旧答' }] });
@@ -237,11 +276,73 @@ describe('会话发送保护', () => {
     await m.choose([file('b')]);
     expect(m.onSend).not.toHaveBeenCalled();
     expect(onRemoveQuote).not.toHaveBeenCalled();
+    expect(old.querySelector<HTMLTextAreaElement>('textarea')!.disabled).toBe(true);
     expect(m.pick).not.toHaveBeenCalled();
     expect(paste).not.toHaveBeenCalled();
     expect(u.upload).not.toHaveBeenCalled();
     expect(old.querySelector<HTMLButtonElement>('[aria-label="语音输入"]')!.disabled).toBe(true);
     expect(readSessionDraft('readonly').text).toBe('新版');
+  });
+
+  it('已卸载匿名框和已删除编号都不能补登记上传', () => {
+    const writes = new DraftWrites(vi.fn());
+    writes.purge('已删除');
+    writes.begin({ id: null, detached: true }, [], null);
+    writes.begin({ id: '已删除' }, [], null);
+    expect(writes['uploads'].size).toBe(0);
+  });
+
+  it('匿名框只跟踪和重置本框的待显示听写', () => {
+    const writes = new DraftWrites(vi.fn()), m = mount({ draftWrites: writes });
+    m.pair('first');
+    const owner = writes['current'](null)!.owner;
+    const range = new DictationRange('', { from: 0, to: 0 });
+    const reset = vi.spyOn(range, 'reset'), move = vi.spyOn(range, 'move');
+    writes.start({ owner, range, cancel() {} });
+    m.pair('both');
+    const other = writes['current'](null)!;
+    writes.sent(other.owner);
+    writes.track(other.owner, other.ed);
+    expect(reset).not.toHaveBeenCalled();
+    expect(move).not.toHaveBeenCalled();
+    act(() => m.ref.current!.appendText('本框'));
+    expect(move).toHaveBeenCalled();
+    m.enter();
+    expect(reset).toHaveBeenCalledOnce();
+  });
+
+  it('匿名下层卸载即释放自己的在途登记', async () => {
+    const draftWrites = new DraftWrites(vi.fn()), u = controlledUpload();
+    const m = mount({ draftWrites, upload: u.upload });
+    m.pair('first');
+    await m.choose([file('a')]);
+    m.pair('both');
+    m.pair('second');
+    expect(draftWrites['uploads'].size).toBe(0);
+    await u.done(0);
+    expect(m.chips()).toHaveLength(0);
+  });
+
+  it('匿名下层首发认领实际提交者，另一框的在途请求不迁移', async () => {
+    const draftWrites = new DraftWrites(vi.fn()), u = controlledUpload();
+    const m = mount({ draftWrites, upload: u.upload, onSend: () => draftWrites.adopt('first') });
+    m.pair('first');
+    act(() => m.ref.current!.appendText('首发'));
+    m.pair('both');
+    const b = draftWrites['current'](null)!;
+    const input = m.host.querySelectorAll<HTMLInputElement>('input[type=file]')[1];
+    Object.defineProperty(input, 'files', { value: [file('b')] });
+    await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+    m.enter();
+    expect(draftWrites['current']('first')?.ed).toBe(m.ed());
+    expect(draftWrites['current'](null)?.ed).toBe(b.ed);
+    act(() => draftWrites.adopt('second'));
+    expect(draftWrites.count('second')).toBe(1);
+    expect(draftWrites['editors'].has(null)).toBe(false);
+    expect(draftWrites['uploads'].has(b.owner)).toBe(false);
+    await u.done(0);
+    expect(b.ed.querySelectorAll('.cz-chip:not([data-pending])')).toHaveLength(1);
+    expect(m.chips()).toHaveLength(0);
   });
 
   it('匿名首发只认领栈顶，上传和听写留给发起者', async () => {
@@ -270,7 +371,7 @@ describe('会话发送保护', () => {
       draftWrites.write(owner, { kind: 'voice', voice, text: '最终', final: true });
       draftWrites.restore('named', '迟到');
     });
-    expect(scanEditor(m.ed()).text).toBe('原稿最终\ufffc ');
+    expect(scanEditor(m.ed()).text).toBe('原稿 \ufffc 最终');
     expect(m.chips()).toHaveLength(1);
     expect(draftWrites['current']('named')).toBeUndefined();
   });
@@ -288,6 +389,7 @@ describe('会话发送保护', () => {
       const editors = [...m.host.querySelectorAll('.cz-composer__editor')];
       expect(editors.map(e => e.getAttribute('contenteditable'))).toEqual([...keys].map(k => String(k === keys.at(-1))));
       expect(editors.map(e => e.querySelectorAll('[data-pending]').length)).toEqual([...keys].map(k => Number(k === keys.at(-1))));
+      expect(editors.at(-1)!.textContent).toContain('50%');
       expect(draftWrites.count(order)).toBe(1);
       keys = keys.replace(key, '');
     }
@@ -296,6 +398,7 @@ describe('会话发送保护', () => {
     m.layers('');
     expect(draftWrites['current'](order)).toBeUndefined();
     expect(draftWrites.count(order)).toBe(0);
+    expect(draftWrites['uploads'].has(order)).toBe(false);
   });
 
   it('同编号底稿未变也忽略旧框仅 input 的中间替换', () => {
