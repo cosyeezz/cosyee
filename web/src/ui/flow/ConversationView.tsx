@@ -593,8 +593,12 @@ export function ConversationView({
       } else if (nextTarget) {
         m.set(g.turn.id, getCb(nextTarget));
       }
-      const part = g.parts.find((p) => p.userId && !p.steer);
-      if (part?.userId) nextTarget = part.userId;
+      // 按轮截断不能停在插话之前，也不能跳过它借用下一轮的起点。
+      if (g.parts[0]?.steer) nextTarget = undefined;
+      else {
+        const part = g.parts.find((p) => p.userId && !p.steer);
+        if (part?.userId) nextTarget = part.userId;
+      }
     }
     return m;
   }, [groups, canForkAfter]);

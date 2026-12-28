@@ -413,6 +413,19 @@ describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
     expect(forkBtnOf('t1')).toBeNull();
   });
 
+  it('A 后还有插话及回复 B 时只允许从 B 后分支到下一轮', async () => {
+    const onForkAfter = vi.fn();
+    await mount({ onForkAfter, turns: [
+      makeTurn('ta', { userId: 'a', answer: 'A' }),
+      makeTurn('ts', { userId: 's', steer: true, answer: 'B' }),
+      makeTurn('tc', { userId: 'c', answer: 'C' }),
+    ] });
+    expect(forkBtnOf('ta')).toBeNull();
+    click(forkBtnOf('ts')!);
+    click(document.querySelectorAll('.cz-menu__row')[0]!);
+    expect(onForkAfter).toHaveBeenCalledWith('c', false);
+  });
+
   it('首组取下一组首个有 userId 的 part，最后一组传 undefined', async () => {
     const onForkAfter = vi.fn();
     const turns = [
