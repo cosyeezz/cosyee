@@ -552,8 +552,8 @@ export function MainApp() {
   } | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ message: string; tone?: NoticeTone } | null>(null);
-  const [connection, setWsConnected] = useState<boolean | null>(null);
-  const wsConnected = connection ?? true;
+  const [connection, setConnection] = useState({ connected: true, everConnected: false });
+  const wsConnected = connection.connected;
   const wsConnectedRef = useRef(wsConnected);
   wsConnectedRef.current = wsConnected;
   const [wsState, setWsState, workspaceRef] = useCommittedState<{ current: string | null; list: Workspace[] }>({ current: null, list: [] });
@@ -580,7 +580,7 @@ export function MainApp() {
     setAuthRejectedHandler(() => {
       authLostRef.current = true;
       wsConnectedRef.current = false;
-      setWsConnected(false);
+      setConnection(prev => ({ ...prev, connected: false }));
       setAuthLost(true);
       setAuthCycle((n) => n + 1);
       accountStore.clear();
@@ -1257,11 +1257,11 @@ export function MainApp() {
     const count = selectionCount.current;
     return () => count === selectionCount.current && selRef.current?.id === id;
   }, [selRef]);
-  const setSel = useCallback((next: typeof sel) => {
-    selectionCount.current++;
+  const setSel = useCallback((next: typeof sel, source: 'user' | 'auto' | 'outer' = 'user') => {
+    if (source === 'user' || next?.id !== selRef.current?.id) selectionCount.current++;
     if (stageViewRef.current && stageViewRef.current.sessionId !== next?.id) setStageView(null);
     commitSel(next);
-  }, [commitSel, setStageView, stageViewRef]);
+  }, [commitSel, setStageView, stageViewRef, selRef]);
   const taskSessions = useMemo<TaskSessionOption[]>(
     () => [...allSessions]
       .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
@@ -1578,7 +1578,7 @@ export function MainApp() {
   // WebSocket 连接状态（断线时在界面上提示，避免消息默默排队、用户以为发不了；断线后排空横幅由断线提示接管）
   useEffect(() => socket.onConnChange((connected) => {
     wsConnectedRef.current = connected;
-    setWsConnected(connected);
+    setConnection(prev => ({ connected, everConnected: connected || prev.everConnected }));
     if (!connected) setDrainState(IDLE_DRAIN_STATE);
     // 重连先走 refreshSidebar，首次连上则只补尚未取得的列表。
     else if (!workspaceComplete.current && !workspacePending.current && !authLostRef.current) loadWorkspaces();
@@ -1710,7 +1710,7 @@ export function MainApp() {
     const nextConfig = configs.current.get(id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG);
     if (id !== selRef.current?.id && !draft) api.prefetchHistory(id, dir, getHistory(dir, id)?.version);
     if (source === 'user') cancelStage();
-    setSel(next);
+    setSel(next, source);
     selecting.current = true;
     setOpenSub(null);
     setConfig(nextConfig);
@@ -1839,7 +1839,7 @@ export function MainApp() {
     setStageView(null);
     const target = p.replacement;
     if (target === undefined) {
-      setSel(p.sel);
+      setSel(p.sel, 'auto');
       // 只接受外层会话自己的新配置；阶段改过的全局默认不参与恢复。
       setConfig((p.sel && configs.current.get(p.sel.id)) ?? p.config);
     } else if (target?.id) selectSession(target.id, target.cwd, 'auto');
@@ -2197,7 +2197,7 @@ export function MainApp() {
         if (selected) {
           saveLastSession({ id: sessionId, cwd: dir, draft: true });
           const cur = selRef.current;
-          if (cur && !cur.fresh) setSel({ ...cur, fresh: true });
+          if (cur && !cur.fresh) setSel({ ...cur, fresh: true }, 'auto');
           bumpRejected((n) => n + 1);
         } else owner = draft;
       }

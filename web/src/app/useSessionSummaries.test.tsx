@@ -92,7 +92,7 @@ function mount(initial = true) {
   unmount = () => act(() => root.unmount());
   let store!: ReturnType<typeof useSessionSummaries>;
   function Probe({ cwd = row.cwd, connected = true }) {
-    store = useSessionSummaries(cwd, [], null, true, connected, vi.fn());
+    store = useSessionSummaries(cwd, [], null, true, { connected, everConnected: initial || connected }, vi.fn());
     return null;
   }
   act(() => root.render(<Probe connected={initial} />));
