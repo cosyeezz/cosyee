@@ -37,6 +37,9 @@ export function createRejectedSends() {
     disconnect(queued: ReadonlySet<string>) {
       for (const [key, entry] of pending) if (!queued.has(entry.id)) pending.delete(key);
     },
+    forget(ids: ReadonlySet<string>) {
+      for (const [key, entry] of pending) if (ids.has(entry.sessionId)) pending.delete(key);
+    },
     get size() { return pending.size; },
   };
 }

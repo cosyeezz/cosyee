@@ -551,6 +551,30 @@ describe('主会话轮末额度', () => {
     expect(readSessionDraft('s1').text).toBe('u');
   });
 
+  it.each(['单个', '批量'])('普通删除保留草稿，%s永久删除只清成功项且忽略迟到撤回', async path => {
+    await editing();
+    vi.spyOn(api, 'deleteSession').mockResolvedValue({ ok: true, deletedIds: ['s1'] });
+    await act(async () => { side().onDeleteSession(session); });
+    expect(readSessionDraft('s1').text).toBe('原稿');
+    const late = { t: 'queue.cancelled', sessionId: 's1', id: 'q', ok: true, text: '迟到' } as const;
+    await emit(late);
+    expect(readSessionDraft('s1').text).toBe('原稿\n迟到');
+    writeSessionDraft('child', { text: '关联' });
+    writeSessionDraft('failed', { text: '保留' });
+    const result = { ok: true, purgedIds: ['s1', 'child'], purged: 2, failed: 1, error: '失败' } as const;
+    vi.spyOn(api, 'purgeSession').mockResolvedValue(result);
+    vi.spyOn(api, 'purgeDeleted').mockResolvedValue(result);
+    await act(async () => {
+      if (path === '单个') side().onPurgeSession!('s1');
+      else side().onPurgeSessions!(['s1', 'failed']);
+    });
+    await emit({ ...late, id: 'q2' });
+    expect(readSessionDraft('s1').text).toBe('');
+    expect(readSessionDraft('child').text).toBe('');
+    expect(readSessionDraft('failed').text).toBe('保留');
+    expect(editorText()).toBe('');
+  });
+
   const modes = ['dock', 'full'];
   const restoredPanel = () => host.querySelector('[role="dialog"][data-tab="skills"][data-target="skill:review"]');
   const headerBack = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].header as ReactElement<{ back?: { onClick(): void } }> | null)?.props.back;
@@ -583,7 +607,8 @@ describe('主会话轮末额度', () => {
   }
 
   it.each(['关闭', '最大化', '切阶段', '整页返回'])('阶段输入未到防抖时间就%s，立即保存所属草稿', async path => {
-    vi.mocked(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
+    vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel)
+      .mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     const { editor } = await editing();
     const stage = await pendingStage(path === '整页返回' ? 'full' : 'dock', 'a');
     await act(async () => stage.finish());

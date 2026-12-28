@@ -33,6 +33,7 @@ it('直接请求：置顶、删除、恢复、永久删除分别通知实际目�
     changes.flush();
     expect(publish.mock.calls).toEqual([[expect.objectContaining({ items: [], dirs, scopes })]]);
     publish.mockClear();
+    return JSON.parse(result);
   }
   try {
     for (const action of ['pin', 'unpin']) await check(`sessions/${a}/${action}`, { cwd }, [cwd], ['pins']);
@@ -43,9 +44,9 @@ it('直接请求：置顶、删除、恢复、永久删除分别通知实际目�
     store.state.deleted[b]!.cwd = other;
     await check('deleted/restore', { ids: [a, b] }, [cwd, other], ['deleted', 'stage']);
     await check(`sessions/${b}/delete`, { cwd: other }, [other], ['deleted', 'stage', 'pins']);
-    await check(`sessions/${b}/purge`, {}, [other], ['deleted', 'stage']);
+    expect(await check(`sessions/${b}/purge`, {}, [other], ['deleted', 'stage'])).toEqual({ ok: true, purgedIds: [b] });
     trash.softDelete(a, cwd, a); trash.softDelete(b, other, b);
-    await check('deleted/purge', { ids: [a, b] }, [cwd, other], ['deleted']);
+    expect(await check('deleted/purge', { ids: [a, b] }, [cwd, other], ['deleted'])).toMatchObject({ purgedIds: [a, b] });
   } finally { changes.dispose(); pins.dispose(); await store.idle(); }
 });
 

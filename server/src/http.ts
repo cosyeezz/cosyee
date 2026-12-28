@@ -3067,7 +3067,7 @@ export function createHandler(deps: HttpDeps) {
         (sid, cwd) => deps.sessions.locate(sid, cwd),
         purged,
       );
-      return sendJson(res, 200, { purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
+      return sendJson(res, 200, { purgedIds: r.purged, purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/(pin|unpin|delete|restore|purge)$/.exec(p))) {
@@ -3083,8 +3083,12 @@ export function createHandler(deps: HttpDeps) {
         deps.trash.restore(id, membership);
         return sendJson(res, 200, { ok: true });
       } else if (action === 'purge') {
-        await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), purged);
-        return sendJson(res, 200, { ok: true });
+        const purgedIds: string[] = [];
+        await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid, cwd, stage) => {
+          purgedIds.push(sid);
+          purged(sid, cwd, stage);
+        });
+        return sendJson(res, 200, { ok: true, purgedIds });
       } else {
         const cwd = needCwd(body.cwd);
         const row = await deps.sessions.get(id, cwd);

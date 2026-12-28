@@ -420,7 +420,7 @@ export const api = {
   unpinSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/unpin`, {}),
   deleteSession: (id: string, cwd: string) => req<{ ok: true; deletedIds: string[] }>('POST', `/api/sessions/${id}/delete`, { cwd }),
   restoreSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/restore`, {}),
-  purgeSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/purge`, {}),
+  purgeSession: (id: string) => req<{ ok: true; purgedIds: readonly string[] }>('POST', `/api/sessions/${id}/purge`, {}),
   previewDelete: (cwd: string, ids: string[], excludeOrigins?: string[], single?: boolean) =>
     req<{ related: number }>('POST', '/api/sessions/delete-preview', { cwd, ids, excludeOrigins, single })
       .catch((error: unknown) => {
@@ -432,7 +432,7 @@ export const api = {
     req<{ deleted: number; skipped: number; deletedIds: string[] }>('POST', '/api/sessions/delete-many', { cwd, ids, excludeOrigins }),
   restoreDeleted: (ids: string[]) => req<{ restored: number }>('POST', '/api/deleted/restore', { ids }),
   purgeDeleted: (ids: string[]) =>
-    req<{ purged: number; failed: number; error: string | null }>('POST', '/api/deleted/purge', { ids }),
+    req<{ purgedIds: readonly string[]; purged: number; failed: number; error: string | null }>('POST', '/api/deleted/purge', { ids }),
   sessions: (cwd: string) => req<SessionSummary[]>('GET', `/api/sessions?${q({ cwd })}`),
   sessionDetail: (id: string, cwd: string) => req<SessionDetail>('GET', `/api/sessions/${id}/detail?${q({ cwd })}`),
   /** 启动期或点击会话前提前发起 history 第一页请求，useSessionStream 首次读取时自动复用 */

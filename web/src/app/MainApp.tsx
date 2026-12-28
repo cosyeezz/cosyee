@@ -150,7 +150,7 @@ import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { snapshotUsageForMeter } from '../ui/usage/UsageMeter';
-import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
+import { clearSessionDraft, readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
@@ -2141,6 +2141,7 @@ export function MainApp() {
 
   // 撤回 / 回退 / prompt.reply 的结果：把原文填回输入框
   // 只有已挂载但正在组字或禁用的输入框需要等待。切走后接在卸载保存的草稿后面。
+  const purgedSessions = useRef(new Set<string>());
   const deferredText = useRef<{ id: string; text: string; how?: 'append' | 'replace' }[]>([]);
   const restoreRejected = useCallback(() => {
     const waiting = deferredText.current;
@@ -2163,6 +2164,8 @@ export function MainApp() {
   }, [restoreRejected]);
   useEffect(() => socket.onConnChange(connected => {
     if (connected) return;
+    // 撤回应答不跨连接重放。
+    purgedSessions.current.clear();
     const queued = socket.queuedRequestIds();
     rejectedSends.current.disconnect(queued);
     promptRepliesRef.current?.disconnect(queued);
@@ -2210,6 +2213,7 @@ export function MainApp() {
       return;
     }
     if (m.t === 'queue.cancelled') {
+      if (purgedSessions.current.has(m.sessionId)) return;
       if (m.ok) recoverText(m.sessionId, m.text ?? '', 'append');
       else if (m.sessionId === selRef.current?.id) flash('这条消息已经开始执行，无法撤回');
     } else if (m.t === 'rewind.result') {
@@ -3283,9 +3287,21 @@ export function MainApp() {
     api.restoreSession(id).catch((e) => { loadDeleted(); flash(`恢复失败：${errText(e)}`); });
   }, [loadDeleted, flash]);
 
+  const forgetPurged = useCallback(({ purgedIds }: { purgedIds: readonly string[] }) => {
+    const ids = new Set(purgedIds);
+    rejectedSends.current.forget(ids);
+    promptRepliesRef.current?.forget(ids);
+    deferredText.current = deferredText.current.filter(entry => !ids.has(entry.id));
+    for (const id of ids) {
+      purgedSessions.current.add(id);
+      rewindReq.current.delete(id);
+      returnedDrafts.current.delete(id);
+      clearSessionDraft(id);
+    }
+  }, []);
   const purgeSession = useCallback((id: string) => {
-    api.purgeSession(id).catch((e) => { flash(`永久删除失败：${errText(e)}`); loadDeleted(); });
-  }, [loadDeleted, flash]);
+    api.purgeSession(id).then(forgetPurged).catch((e) => { flash(`永久删除失败：${errText(e)}`); loadDeleted(); });
+  }, [forgetPurged, loadDeleted, flash]);
 
   const deleteSessions = useCallback((dir: string, ids: string[], excludeOrigins?: string[]) => {
     const ticket = beginDelete();
@@ -3303,9 +3319,12 @@ export function MainApp() {
 
   const purgeSessions = useCallback((ids: string[]) => {
     api.purgeDeleted(ids)
-      .then((r) => { if (r.failed > 0) flash(`${r.failed} 个会话永久删除失败：${r.error ?? '未知原因'}`); })
+      .then((r) => {
+        forgetPurged(r);
+        if (r.failed > 0) flash(`${r.failed} 个会话永久删除失败：${r.error ?? '未知原因'}`);
+      })
       .catch((e) => { loadDeleted(); flash(`永久删除失败：${errText(e)}`); });
-  }, [loadDeleted, flash]);
+  }, [forgetPurged, loadDeleted, flash]);
 
   // 侧栏回调稳定化：通过 ref 读取最新闭包，避免 MainApp 随 WS 流重渲染时破坏 Sidebar / SessionRow 的 memo
   const sidebarActionsRef = useRef({
