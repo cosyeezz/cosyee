@@ -611,6 +611,52 @@ it('历史中断只按插入先后显示最近一条，同毫秒与时钟回拨�
   }
 });
 
+it.each(['知道了', '普通消息'])('历史补确认落盘期间用%s消费较新中断，不改动已送达记录', async mode => {
+  let h = boot();
+  const s = h.dual.local.handoffs, flow = h.manager.handoffs;
+  const note = { ...columns.notices, ...notice, status: 'done' as const };
+  const row = s.prepare(s.begin(source, 'r'), 'note', target, 't', [notice])!;
+  accepted(h, row);
+  const delivered = s.advance(row, 'delivered')!;
+  const stopped = s.interruptLegacy(source, false, () => {});
+  h.manager['cwdOf'].set(source, h.cwd);
+  const jobs = h.manager['jobsFor'](source);
+  jobs['notifications'].enqueue(note, true);
+  const ack = vi.spyOn(jobs, 'ackNotification');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const flush = jobs.flushPersist.bind(jobs);
+  vi.spyOn(jobs, 'flushPersist').mockImplementationOnce(async () => { await gate; await flush(); });
+  const start = h.mainMailbox.start();
+  try {
+    await until(() => !!flow.active.get(source)?.finishing);
+    expect(flow.active.get(source)?.historical).toBe(true);
+    expect(flow.progress(source)?.state).toBe('failed');
+    if (mode === '知道了') flow.clearLostHandoff(source, true);
+    else {
+      h.bindAccount(source, 'a');
+      h.sessionStore.setConfig(source, CONFIG);
+      await h.manager['submitInternal'](source, h.cwd, '新的普通消息', CONFIG);
+    }
+    expect(flow.progress(source)).toBeNull();
+    expect(s.begin(source, stopped.requestId).state).toBe('cancelled');
+    expect.soft(s.unfinished()).toEqual([delivered]);
+  } finally { release(); }
+  await start;
+  await until(() => !flow.active.size);
+  expect(s.unfinished()).toEqual([]);
+  expect(s.begin(source, 'r').state).toBe('done');
+  expect(s.accepted(delivered)).toBe(true);
+  expect(ack.mock.calls).toEqual([[[note], row.targetS]]);
+  expect(jobs.hasPendingNotification(note)).toBe(false);
+  const copy = f.crash();
+  await h.close();
+  h = boot(copy);
+  await h.mainMailbox.start();
+  expect(h.manager.handoffs.progress(source)).toBeNull();
+  expect(h.dual.local.handoffs.unfinished()).toEqual([]);
+});
+
 it.each(['SQLite', '普通异常', '挂起', '启动重试'])('提醒旁路 %s 不阻塞收件也不重复接管分支', async fault => {
   const h = boot(), s = h.dual.local.handoffs, db = s['db'], recovery = h.manager.coordinator.recovery;
   await queue(h);

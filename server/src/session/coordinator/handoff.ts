@@ -267,7 +267,8 @@ export class Handoff {
       // 投递前失败只有实时事件，尚未进入 lost。普通消息不为此额外查库。
       if (!this.lost.has(id) && !(explicit && !active)) return;
       if (dismiss && active && !active.historical) return;
-      if (dismiss) this.p.dual.local.handoffs.dismiss(id);
+      // 同来源的历史交接可能正在补确认，消费中断提示不能改动它的版本。
+      if (dismiss) this.p.dual.local.handoffs.dismiss(id, active?.record?.id);
     }
     if (this.lost.delete(id)) this.p.dual.local.store.finishIntent(id, 'handoff');
     this.p.emit(id, { t: 'handoff', sessionId: id, info: null });

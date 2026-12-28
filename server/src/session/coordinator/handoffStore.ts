@@ -193,12 +193,13 @@ export class HandoffStore {
     return saved;
   }
 
-  dismiss(s: string) {
+  dismiss(s: string, excludeId?: string) {
     this.durable(() => this.db.prepare(`UPDATE handoffs SET version=version+1,
       state=CASE WHEN state='interrupted' THEN 'cancelled' ELSE state END,
       data=CASE WHEN state='interrupted' THEN json_object('error',?)
         ELSE json_set(data,'$.dismissed',json('true')) END
-      WHERE s=? AND kind='handoff' AND state IN ('interrupted','prepared','delivering','delivered')`).run(errors.interrupted, s));
+      WHERE s=? AND kind='handoff' AND state IN ('interrupted','prepared','delivering','delivered')
+        AND (? IS NULL OR id <> ?)`).run(errors.interrupted, s, excludeId ?? null, excludeId ?? null));
   }
 
   prepare(expected: Expected, description: string, target: Target, lastTurnId: string, notifications: readonly Notice[] = []) {
