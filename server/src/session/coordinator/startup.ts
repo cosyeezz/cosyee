@@ -108,6 +108,7 @@ export class Startup extends Recovery {
       const planSession = (id: string) => {
         const row = store.get(id);
         const head = store.pending(id, true, 1)[0];
+        this.p.dual.local.handoffs.checkOriginal(id, head);
         const first = mailbox.opening(id);
         // 等环境时可能已登记空壳。同步环境可能直接放行，须在开闸前补齐首条新会话的绑定。
         if (first?.isNew && first.machine === 'local' && !this.p.store?.state.deleted[id] &&

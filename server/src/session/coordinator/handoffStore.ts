@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { isMainEngineId, type DelegateNotification, type HandoffChoice } from '@cosyee/shared';
+import { isMainEngineId, type EngineQueueItem, type DelegateNotification, type HandoffChoice } from '@cosyee/shared';
 import { DamagedRecord, notices, object, optionalText, text } from '../../engine/shared/persisted.js';
 
 type Kind = 'handoff' | 'idle' | 'engine-switch';
@@ -87,6 +87,14 @@ export function readOccupied(file: string) {
 
 export class HandoffStore {
   occupied() { return occupied(this.db); }
+
+  // 完成后仍可能留下损坏原件。普通空消息不受此限制，也不为正常正文查库。
+  checkOriginal(to: string, item: EngineQueueItem | undefined, known = false) {
+    if (!item || item.content.some(part => part.type === 'text' && part.text.trim())) return;
+    if (known || this.db.prepare("SELECT 1 FROM handoffs WHERE target_s=? AND message_id=? AND kind='handoff'").get(to, item.messageId)) {
+      throw new DamagedRecord('交接说明原件为空');
+    }
+  }
 
   accepted(record: HandoffRecord) {
     return !!this.db.prepare(`SELECT 1 FROM (SELECT ? AS target_s, ? AS message_id) WHERE ${accepted}`)

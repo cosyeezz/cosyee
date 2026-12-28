@@ -319,8 +319,12 @@ export class Handoff {
     if (target) {
       // 即使配置已落盘也要区分损坏与已消费，前者不能销毁唯一可读副本。
       let config: SessionConfig | undefined;
-      try { config = this.p.dual.local.store.inputState(to, record.messageId!).item?.meta?.config as SessionConfig | undefined; }
-      catch (error) {
+      try {
+        const { store, handoffs } = this.p.dual.local;
+        const { item } = store.inputState(to, record.messageId!);
+        handoffs.checkOriginal(to, item, true);
+        config = item?.meta?.config as SessionConfig | undefined;
+      } catch (error) {
         this.p.coordinator.recovery.isolate(to, error);
         damaged = true;
       }
