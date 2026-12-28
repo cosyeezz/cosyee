@@ -230,8 +230,12 @@ export class Handoff {
   }
 
   clearLostHandoff(id: string) {
+    this.clearFailure(id, true);
+  }
+
+  private clearFailure(id: string, dismiss: boolean) {
     if (!this.lost.has(id)) return;
-    this.p.dual.local.handoffs.dismiss(id);
+    if (dismiss) this.p.dual.local.handoffs.dismiss(id);
     this.lost.delete(id);
     this.p.dual.local.store.finishIntent(id, 'handoff');
     this.p.emit(id, { t: 'handoff', sessionId: id, info: null });
@@ -622,7 +626,7 @@ export class Handoff {
         const store = this.p.dual.local.handoffs;
         let saved: HandoffRecord | null;
         try {
-          this.clearLostHandoff(id);
+          this.clearFailure(id, false);
           // 此请求已独占 active，重复发起只会并入，残留 writing 没有在跑的整理轮。
           saved = store.reusable(id, store.lastTurn(id) ?? '', store);
           active.record = saved ?? store.begin(id, randomUUID());

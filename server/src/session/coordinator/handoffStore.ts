@@ -203,7 +203,9 @@ export class HandoffStore {
 
   retarget(expected: HandoffRecord, target: Target) {
     if (expected.state !== 'prepared') throw new Error('只能在交接说明已存时改选目标');
-    return this.update(expected, 'prepared', { target: settings(target), error: null, ...this.nextReminder(expected) });
+    const next = settings(target), prior = expected.target!;
+    const changed = prior.engine !== next.engine || prior.account !== next.account || prior.model !== next.model || prior.effort !== next.effort;
+    return this.update(expected, 'prepared', { target: next, error: null, ...((changed || expected.dismissed) && this.nextReminder(expected)) });
   }
 
   failWriting(expected: Expected, reason: 'empty' | 'interrupted' | 'error') {

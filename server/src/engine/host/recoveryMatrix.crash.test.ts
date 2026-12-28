@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { InputConfigField } from '../runtime/persisted.js';
+import { Session } from '../runtime/session.js';
+import { HttpError } from '../../workspaces.js';
 import { DelegateRecorder } from '../../delegate/record.js';
 import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
 
@@ -549,6 +551,15 @@ it('未读落盘前立即发事件，迟到提醒不能覆盖取消、重选、�
   expect(rows.map(row => s.begin(row.s, 'r'))).toEqual(expected);
 });
 
+it('实际状态写链完成后中断提醒已记账', async () => {
+  const h = boot(), s = h.dual.local.handoffs;
+  s.interruptLegacy(source, false, () => {});
+  h.manager.handoffs.recoverSaved();
+  await h.sessionStore.idle();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(s.interrupted()[0]?.notified).toBe(true);
+});
+
 it('查看已落盘而提醒尚未记账时断电，不重新点亮', async () => {
   let h = boot();
   const s = h.dual.local.handoffs;
@@ -563,7 +574,9 @@ it('查看已落盘而提醒尚未记账时断电，不重新点亮', async () =
   h = boot(copy);
   await h.mainMailbox.start();
   expect(h.state.state.unread[source]).toBeUndefined();
-  await until(() => h.dual.local.handoffs.interrupted()[0]?.notified === true);
+  await h.sessionStore.idle();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(h.dual.local.handoffs.interrupted()[0]?.notified).toBe(true);
 });
 
 it('历史中断只按插入先后显示最近一条，同毫秒与时钟回拨均确定', async () => {
@@ -631,6 +644,18 @@ it.each(['SQLite', '普通异常', '挂起', '启动重试'])('提醒旁路 %s �
   if (fault === '挂起') expect(notify).not.toHaveBeenCalled();
 });
 
+it.each([400, 404])('分支恢复 %i 只在关闭前撤销登记', async status => {
+  const h = boot(), m = h.manager;
+  vi.spyOn(m['transcriptWrites'], 'fork').mockRejectedValue(new HttpError(status, 'missing'));
+  const drop = vi.spyOn(h.dual, 'dropFork').mockImplementation(() => {});
+  for (const closing of [false, true]) {
+    const pending = m['recoverFork'](source, { ...intents.fork, messageId: 'm' });
+    m['shuttingDown'] = closing;
+    try { await pending; } finally { m['shuttingDown'] = false; }
+    expect(drop).toHaveBeenCalledTimes(1);
+  }
+});
+
 it('提醒旁路不推进版本，旧快照仍可推进状态', () => {
   const s = boot().dual.local.handoffs;
   const row = s.prepare(s.begin(source, 'r'), 'note', target, 't')!;
@@ -675,6 +700,61 @@ it('确认失败查看后记账前断电，再次失败不点亮，忽略后新�
   }
 });
 
+it('改选逐字段判断目标，复用相同设置只清旧投递错误', () => {
+  const s = boot().dual.local.handoffs;
+  for (const change of [{ engine: 'codex' }, { account: 'b' }, { model: 'other' }, { effort: 'high' }] as const) {
+    const row = s.prepare(s.begin(randomUUID(), 'r'), 'note', target, 't')!;
+    const failed = s.advance(row, 'failed')!;
+    expect(failed.error).toBeTruthy();
+    const same = s.retarget(failed, target)!;
+    expect(same.error).toBeUndefined();
+    expect(same.reminder).toBeUndefined();
+    const selected = s.retarget(same, { ...target, ...change })!;
+    expect(selected.reminder).toBe(1);
+    s.dismiss(selected.s);
+    const dismissed = s.unfinished().find(r => r.id === selected.id)!;
+    expect(s.retarget(dismissed, selected.target!)?.reminder).toBe(2);
+  }
+});
+
+it.each(['delivered', 'prepared', '改选', '忽略', '已存后忽略'] as const)('正式重试 %s：查看后仅改选或忽略才再次提醒', async mode => {
+  const h = boot(), s = h.dual.local.handoffs, flow = h.manager.handoffs;
+  h.bindAccount(source, 'a');
+  h.sessionStore.setConfig(source, CONFIG);
+  h.manager['cwdOf'].set(source, h.cwd);
+  vi.spyOn(s, 'lastTurn').mockReturnValue('t');
+  const row = s.prepare(s.begin(source, 'r'), 'note', target, 't')!;
+  if (mode === 'delivered' || mode === '忽略') {
+    accepted(h, row);
+    s.advance(row, 'delivered');
+  }
+  const deliver = vi.spyOn(flow['p'], 'deliver').mockImplementation(async () => { accepted(h, row); return 'ok' as const; });
+  s['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
+  await h.mainMailbox.start();
+  await until(() => !flow.active.size);
+  expect(h.dots.viewed(source)).toBe(true);
+  await h.sessionStore.idle();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(s.unfinished()[0]?.notified).toBe(true);
+  const dismiss = vi.spyOn(s, 'dismiss');
+  const ignored = mode === '忽略' || mode === '已存后忽略';
+  if (ignored) flow.clearLostHandoff(source);
+  const next = mode === '改选' ? { ...target, effort: 'high' } : target;
+  await h.manager.startHandoff(source, { organize: target, target: next });
+  await until(() => !flow.active.size);
+  await h.sessionStore.idle();
+  await new Promise(resolve => setImmediate(resolve));
+  const fresh = mode === '改选' || ignored;
+  expect.soft(dismiss).toHaveBeenCalledTimes(ignored ? 1 : 0);
+  expect(deliver).toHaveBeenCalledTimes(mode === 'delivered' || mode === '忽略' ? 0 : 1);
+  expect(flow.progress(source)?.state).toBe('failed');
+  const failed = s.unfinished()[0]!;
+  expect(failed).toMatchObject({ id: row.id, state: 'delivered', notified: true, target: next, error: expect.any(String) });
+  expect(failed.version).toBeGreaterThan(row.version + 1);
+  expect.soft(failed.reminder ?? 0).toBe(Number(fresh));
+  expect.soft(h.state.state.unread[source]).toBe(fresh ? true : undefined);
+});
+
 it('配置逐字段：旧发送与信箱原件同样拒绝损坏，缺省可选字段合法', async () => {
   const h = boot(), db = h.dual.local.handoffs['db'];
   const cases = [];
@@ -700,21 +780,59 @@ it('配置逐字段：旧发送与信箱原件同样拒绝损坏，缺省可选�
   }
 });
 
+it.each([0, 1])('未决组身份反向查询 %i：真实插话丢失或错标类型不能另开轮', async reverse => {
+  const h = boot(), { store, mailbox, handoffs } = h.dual.local, db = handoffs['db'];
+  db.exec(`PRAGMA reverse_unordered_selects=${reverse}`);
+  const ids = [];
+  for (const kind of [null, 'prompt']) {
+    const sessionId = randomUUID(), record = { sessionId, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0,
+      createdAt: 1, lastActiveAt: 1, account: { type: 'claude', machine: 'local', accountId: 'a' } } as const;
+    ids.push(sessionId);
+    store.save(record);
+    store.start(sessionId, { turnId: 'T', messageIds: ['first'], startedAt: 1, startedBy: 'message' });
+    const message: Parameters<typeof store.enqueue>[1] = { messageId: 'm', mode: 'steer', at: 1, content: [{ type: 'text', text: 'note' }] };
+    store.enqueue(sessionId, message);
+    const r = store.receipts;
+    expect(r.reserve(sessionId, 'a', [message], 'steer', { steerOwner: 'o', steerTurnId: 'T' })).toBeTruthy();
+    db.prepare('UPDATE delivery_receipts SET kind=? WHERE s=?').run(kind, sessionId);
+    const adopt = () => Reflect.apply(Session.prototype['adoptDelivery'], { store, sessionId, record }, ['a', [message]]);
+    expect.soft(adopt).toThrow('未决投递记录不完整');
+    expect.soft(() => mailbox.settleAttempt(sessionId, 'a', 'confirm', adopt)).toThrow('未决投递记录不完整');
+    expect.soft(store.hasTurn(sessionId, 'a')).toBe(false);
+    expect.soft(store.turnInput(sessionId, 'T').map(row => row.id)).toEqual(['first']);
+    expect.soft(r.stateOf(sessionId, 'm')?.state).toBe('reserved');
+  }
+  await h.mainMailbox.start();
+  for (const id of ids) expect(mailbox.isIsolated(id)).toBe(true);
+});
+
 it.each([0, 1])('未决组身份反向查询 %i：混合类型或插话缺回合均隔离，不结清', async reverse => {
   const h = boot(), db = h.dual.local.handoffs['db'], r = h.store.receipts;
   await queue(h);
   db.exec(`PRAGMA reverse_unordered_selects=${reverse}`);
   const bad = [];
-  for (const [first, turn] of [['prompt', 'T'], ['prompt', null], ['steer', null], ['steer', ''], ['steer', 'T']] as const) {
+  for (const [first, second, origin, turn, valid] of [
+    ['prompt', 'steer', 'steer', 'T'], ['prompt', 'steer', null, null], ['steer', 'steer', null, null],
+    [null, 'prompt', null, null], ['steer', 'steer', 'steer', null],
+    ['steer', 'steer', 'steer', ''], ['steer', 'steer', 'retry', 'T'], ['steer', 'steer', 'steer', 'T', true],
+    [null, null, 'steer', 'T'], ['prompt', 'prompt', 'steer', 'T'], [null, null, 'steer', null],
+    ['prompt', 'prompt', 'unknown', null], ['prompt', 'prompt', 'system', 'T'], [null, null, 'retry', 'T'],
+    ['prompt', 'prompt', 'interrupted', 'T', true], [null, null, 'retry', null, true], ['prompt', 'prompt', 'system', null, true],
+    [null, null, null, null, true], ['prompt', 'prompt', null, null, true],
+    ['prompt', 'prompt', 'deleted', null],
+  ] as const) {
     const id = randomUUID();
-    if (turn !== null) db.prepare("INSERT INTO delivery_origins(s,attempt,origin,head,turn_id) VALUES(?,'a','steer','m0',?)").run(id, turn);
+    if (origin) db.prepare("INSERT INTO delivery_origins(s,attempt,origin,head,turn_id) VALUES(?,'a',?,'m0',?)").run(id, origin, turn);
     for (const i of [0, 1]) {
       const key = `m${i}`;
       db.prepare('INSERT INTO inputs VALUES(?,?,?)').run(id, key, JSON.stringify({ ...item, messageId: key }));
-      db.prepare("INSERT INTO delivery_receipts(s,id,attempt,kind,position,total,state) VALUES(?,?,'a',?,?,2,'reserved')").run(id, key, i ? 'steer' : first, i);
+      db.prepare("INSERT INTO delivery_receipts(s,id,attempt,kind,position,total,state) VALUES(?,?,'a',?,?,2,'reserved')").run(id, key, i ? second : first, i);
     }
-    if (first === 'steer' && turn) {
-      expect(r.turnOf(id, 'a')).toEqual({ turnId: 'T', steer: true });
+    if (valid) {
+      const steer = first === 'steer';
+      expect(() => r.turnOf(id, 'a')).not.toThrow();
+      expect(() => r.blocked(id)).not.toThrow();
+      expect(r.turnOf(id, 'a')).toEqual({ turnId: steer ? 'T' : 'a', steer });
       expect(r.blocked(id)).toHaveLength(2);
       continue;
     }

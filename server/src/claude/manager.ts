@@ -5993,6 +5993,7 @@ export class Manager {
       this.finishFork(from, child, cwd);
       return this.finishForkIntent(child);
     } catch (error) {
+      if (this.shuttingDown) return;
       if (error instanceof HttpError && (error.status === 404 || error.status === 400)) this.dropFork(child);
       else this.coordinator.recovery.backgroundFailure(child, error);
       this.dots.markUnread(from);
@@ -6000,7 +6001,6 @@ export class Manager {
   }
 
   // ───────────── 计划：新会话执行 ─────────────
-
   /**
    * 计划审批卡片的「新会话执行」：中断原会话（拒掉这个 ExitPlanMode），在同一工作区新建一个 auto 会话，
    * 首条消息是计划全文 + 计划文件路径 + 原会话记录路径。原会话保持计划模式、配置不动；

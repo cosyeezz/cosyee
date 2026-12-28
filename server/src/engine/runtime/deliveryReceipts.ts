@@ -49,9 +49,11 @@ function changed(result: { changes: number | bigint }) {
 }
 
 // 旧记录允许整组没有 kind，按普通投递归属；不能和显式标注的成员混用。
-function groupKind(kind: unknown, turn: unknown, previous?: string | null) {
+function groupKind(kind: unknown, origin: unknown, turn: unknown, previous?: string | null) {
   if ((kind !== null && kind !== 'prompt' && kind !== 'steer') || (previous !== undefined && kind !== previous)
-      || (kind === 'steer' && (typeof turn !== 'string' || !valid(turn)))) {
+      || (kind === 'steer'
+        ? origin !== 'steer' || typeof turn !== 'string' || !valid(turn)
+        : origin !== 'interrupted' && (turn != null || (origin != null && origin !== 'retry' && origin !== 'system')))) {
     throw new DamagedRecord('未决投递记录不完整');
   }
   return kind;
@@ -415,11 +417,11 @@ export class DeliveryReceipts {
 
   /** 未决投递落在哪个回合：普通投递自成一轮，插话归原回合 */
   turnOf(sessionId: string, attempt: string): { turnId: string; steer: boolean } | undefined {
-    const rows = this.sql(`SELECT DISTINCT r.kind,o.turn_id FROM delivery_receipts r INDEXED BY delivery_reserved
+    const rows = this.sql(`SELECT DISTINCT r.kind,o.origin,o.turn_id FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_origins o ON o.s=r.s AND o.attempt=r.attempt
       WHERE r.s=? AND r.attempt=? AND r.state='reserved'`).all(sessionId, attempt);
     let kind: string | null | undefined;
-    for (const row of rows) kind = groupKind(row.kind, row.turn_id, kind);
+    for (const row of rows) kind = groupKind(row.kind, row.origin, row.turn_id, kind);
     if (kind === undefined) return;
     return kind === 'steer' ? { turnId: rows[0]!.turn_id as string, steer: true } : { turnId: attempt, steer: false };
   }
@@ -444,7 +446,7 @@ export class DeliveryReceipts {
       : this.sql(`${query} AND r.attempt=? ORDER BY r.position`).all(sessionId, attempt);
     const kinds = new Map<unknown, string | null>();
     return rows.map(row => {
-      kinds.set(row.attempt, groupKind(row.kind, row.turn_id, kinds.get(row.attempt)));
+      kinds.set(row.attempt, groupKind(row.kind, row.origin, row.turn_id, kinds.get(row.attempt)));
       const item = inputItem(row.item, row.id);
       const held = (row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item))
         || (row.origin == null && row.total === 1 && (bindingOnly(item) || recoveryMember(item)));
