@@ -179,14 +179,17 @@ it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败'
 });
 
 function fixture(vm = false) {
-  const root = path.join(os.tmpdir(), 'cosyee-quota-synthetic');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-quota-synthetic-'));
   vi.stubEnv('COSYEE_HOME', root);
   const db = new AccountDatabase({ file: ':memory:' });
   const scheduler = new Scheduler({ now: Date.now });
   const dir = path.join(vm ? isolatedAccountsRoot('claude') : root, key.id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'unit' } }));
+  fs.writeFileSync(path.join(dir, '.credentials.json'), 'synthetic');
   const at = Date.now() - 200_000;
   db.write([{ op: 'add', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
-  db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
+  db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quotaBinding: quotaBinding(db.get(key)!), quota: { kind: 'claude', info: sample(at) } } }]);
   const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => true, refreshSnapshot: async () => false };
   const claude = { isLoggingIn: vi.fn(() => false), observeStatus: async () => true, currentUsageGeneration: (id: string) => db.get({ ...key, id })?.generation };
   const usage = vi.fn<ConstructorParameters<typeof AccountService>[0]['usage']>(async () => sample(Date.now()));
@@ -198,7 +201,7 @@ function fixture(vm = false) {
       : { proxy: 'stopped', credential: 'unknown', kirocliInstalled: false, vm: { loggedIn: true } },
     sources: { claude, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
     usage, record, balance, cleanupKiro: async () => 'retry' });
-  cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); });
+  cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return { db, scheduler, source, accounts, service: new QuotaService(accounts, () => Date.now()), usage, record, balance, claude, at };
 }
 
@@ -450,7 +453,7 @@ it('完整成功超时仍可推荐，完整失败后收到局部事件仍不可�
   service.noteClaudeEvent(key.id, event, at + 2, 1);
   expect(service.peek(key)).toMatchObject({ sampledAt: at + 2, querySucceeded: false });
   expect(accounts.quotaSource(key)?.row.quota).toMatchObject({ status: 'ok', fullAt: at, fullFailureAt: at + 1 });
-  db.write([{ op: 'observe', key, generation: 1, value: { at: at + 3, quota: { kind: 'claude', info: sample(at + 3) } } }]);
+  db.write([{ op: 'observe', key, generation: 1, value: { at: at + 3, quotaBinding: quotaBinding(db.get(key)!), quota: { kind: 'claude', info: sample(at + 3) } } }]);
   expect(accounts.quotaSource(key)?.row.quota).not.toHaveProperty('fullFailureAt');
   expect(service.peek(key).querySucceeded).toBe(true);
 });
@@ -593,7 +596,7 @@ it('虚拟机未执行不推进检查时间，不阻止开机立即轮末采集'
   usage.mockResolvedValueOnce(null);
   await service.get(key, { turn: true });
   expect(db.get(key)!.observation!.quota).toEqual(before);
-  expect(service.peek(key).querySucceeded).toBe(true);
+  expect(service.peek(key).querySucceeded).toBe(false);
   await service.get(key, { turn: true });
   expect(usage).toHaveBeenCalledTimes(2);
 });
