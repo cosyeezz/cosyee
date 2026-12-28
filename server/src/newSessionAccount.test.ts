@@ -66,12 +66,13 @@ describe('新会话首条消息指定执行账号', () => {
         : {}),
     } as any);
     const sent: any[] = [];
-    (m as any).sendInternal = (...a: any[]) => sent.push(a);
+    (m as any).sendInternal = (...a: any[]) => { sent.push(a); return { duplicate: false, messageId: 'first' }; };
+    vi.spyOn(m as any, 'sessionConfigOf').mockReturnValue(CONFIG);
     const got: ServerMsg[] = [];
-    const client = { send: (msg: ServerMsg) => got.push(msg) } as any;
+    const client = { trustedUserInput: true, send: (msg: ServerMsg) => got.push(msg) } as any;
     const send = (extra: Record<string, unknown>) =>
-      m.handle(client, { t: 'send', sessionId: SID, cwd: dir, text: '你好', config: CONFIG, ...extra } as any);
-    return { m, pinned, defaults, started, sent, got, send };
+      m.handle(client, { t: 'send', sessionId: SID, cwd: dir, text: '你好', ...(extra.isNew ? { config: CONFIG } : {}), ...extra } as any);
+    return { m, pinned, defaults, started, sent, got, send, client };
   }
 
   it('isNew 带账号：先绑定再发送', () => {
@@ -111,17 +112,20 @@ describe('新会话首条消息指定执行账号', () => {
     expect(got.some((x) => x.t === 'error')).toBe(true);
   });
 
-  it('isNew 带账号：setDefaultAccount 以绑定账号调用，onNewSessionStart 收到 (账号, 对齐后配置)', () => {
+  it('isNew 带账号：setDefaultAccount 以绑定账号调用，onNewSessionStart 收到 (账号, 对齐后配置)', async () => {
     const { defaults, started, send } = setup(() => ({ ok: true, dir: '/acc2' }));
     send({ isNew: true, account: 'acc2' });
+    expect(defaults).toEqual([]);
+    await Promise.resolve();
     expect(defaults).toEqual(['acc2']);
     expect(started).toEqual([['acc2', CONFIG]]);
   });
 
-  it('isNew 不带账号：按 resolve 出的实际账号（默认 acc1）同样记录', () => {
+  it('isNew 不带账号：按 resolve 出的实际账号（默认 acc1）同样记录', async () => {
     const { defaults, pinned, started, send } = setup(() => ({ ok: true, dir: null }));
     send({ isNew: true });
     expect(pinned).toHaveLength(0);
+    await Promise.resolve();
     expect(defaults).toEqual(['acc1']);
     expect(started).toEqual([['acc1', CONFIG]]);
   });
@@ -134,10 +138,22 @@ describe('新会话首条消息指定执行账号', () => {
     expect(started).toHaveLength(0);
   });
 
-  it('setDefaultAccount 抛错被吞掉，仍记录模型并发送', () => {
+  it.each(['拒绝', '重复', '非界面', '伪造来源'])('%s不记默认账号和模型', async cause => {
+    const { m, client, defaults, started, send } = setup(() => ({ ok: true, dir: null }));
+    if (cause === '拒绝') (m as any).sendInternal = async () => { throw new Error('未受理'); };
+    if (cause === '重复') (m as any).sendInternal = async () => ({ duplicate: true });
+    if (cause === '非界面') client.trustedUserInput = false;
+    send({ isNew: true, ...(cause === '伪造来源' ? { peer: { machine: 'local' } } : {}) });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(defaults).toEqual([]);
+    expect(started).toEqual([]);
+  });
+
+  it('setDefaultAccount 抛错被吞掉，仍记录模型并发送', async () => {
     const { m, started, sent, send } = setup(() => ({ ok: true, dir: null }));
     (m as any).accounts.setDefaultAccount = () => { throw new Error('该账号已停用'); };
     send({ isNew: true });
+    await Promise.resolve();
     expect(started).toEqual([['acc1', CONFIG]]);
     expect(sent).toHaveLength(1);
   });

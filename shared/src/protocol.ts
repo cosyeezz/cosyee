@@ -3019,8 +3019,6 @@ export type ClientMsg =
       mode?: QueueMode;
       /** 这条消息回复了哪些原文（选中回答文字回复时带上）。服务端按会话记下，历史接口随 replies 返回 */
       replyTo?: ReplySource[];
-      /** 跨机协同：别的机器上的 agent 委派过来的消息，带来源机器与会话（服务端记进 sessionPeers，列表据此归组） */
-      peer?: PeerOrigin;
       /** 只在 isNew 时有效：新会话固定用这个账号执行（新会话输入框旁「选择账号」），不随全局切换 */
       account?: string;
     }

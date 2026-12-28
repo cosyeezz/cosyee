@@ -2588,12 +2588,12 @@ export class Manager {
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
 
-    const peerChanged = msg.peer ? this.sessionStore.setPeer(id, msg.peer) : false;
+    const trusted = client.trustedUserInput && !('peer' in msg);
     this.foreground.begin(id);
     const messageId = msg.id ?? (client.trustedUserInput && this.capabilities ? randomUUID() : undefined);
     try {
       if (messageId && this.capabilities) {
-        if (!client.trustedUserInput || msg.peer || msg.replyTo?.length || !/[@/]/.test(msg.text)) {
+        if (!trusted || msg.replyTo?.length || !/[@/]/.test(msg.text)) {
           // An id supplied by a peer or a non-local transport never proves user intent.
           this.capabilities.ingress.revoke(id,messageId);
         } else {
@@ -2608,6 +2608,7 @@ export class Manager {
       return Promise.resolve(accepted).then(result => {
         if (result?.duplicate || this.dual.local.mailbox.sessionError(id)) this.foreground.end(id);
         if (result?.duplicate) return;
+        if (result && trusted && fresh && config && this.engineIdOf(id) === 'claude') this.noteNewSessionStart(id, config);
         this.coordinator.recovery.cancelResume(id);
         if (!this.isQuotaCompactActive(id) && !this.undelivered(id)) this.stops?.clear(id);
         if (msg.id && Array.isArray(msg.replyTo) && msg.replyTo.length > 0) {
@@ -2615,7 +2616,6 @@ export class Manager {
           if (clean.length > 0) this.replies?.record(id, msg.id, clean);
         }
         this.coordinator.recovery.releaseRecovery(id);
-        if (peerChanged) this.changed(id, cwd);
         this.dots.viewed(id);
       }, error => {
         if (messageId && this.dual.local.mailbox.messageState(id, messageId) === 'absent') this.capabilities?.ingress.revoke(id, messageId);
@@ -2629,11 +2629,7 @@ export class Manager {
     }
   }
 
-  /**
-   * 新会话首条消息：算出实际会用的账号（绑定优先，否则新会话默认账号）并把配置对齐到它，
-   * 再指定该账号为新会话默认账号并记下模型选择。返回对齐后的配置。
-   * 记录失败不影响发送。
-   */
+  /** 先对齐执行账号和模型，不在受理前写默认值。 */
   private newSessionConfig(id: string, msg: { account?: string; config: SessionConfig }) {
     if (this.engineIdOf(id) !== 'claude') return msg.config;
     // 新会话指定了执行账号：先校验再绑定；草稿已有探测进程时，投递前按账号不符重建（见 sendInternal 的 accountMismatch）。
@@ -2648,24 +2644,21 @@ export class Manager {
       if (check && !check.ok) throw new Error(check.error);
       this.sessionStore.bind(id, { engine: 'claude', accountId: msg.account });
     }
-    // 新会话首条消息：账号解析、模型对齐之后，把实际用的账号 / 模型记为新会话默认（不管有没有显式带 account）
-    return this.noteNewSessionStart(id, msg.config);
+    return this.accounts ? this.alignedForSend(id, msg.config) : msg.config;
   }
 
-  private noteNewSessionStart(id: string, config: SessionConfig): SessionConfig {
+  private noteNewSessionStart(id: string, config: SessionConfig) {
     const accounts = this.accounts;
-    if (!accounts) return config;
-    const aligned = this.alignedForSend(id, config);
+    if (!accounts) return;
     try {
       const account = accounts.resolve(id).id;
       try {
         accounts.setDefaultAccount?.(account);
       } catch { /* 账号不可用（理论上 resolve 已排除）：不改默认 */ }
-      this.onNewSessionStart?.(account, aligned);
+      this.onNewSessionStart?.(account, config);
     } catch (e) {
       console.warn('[manager] 记录新会话默认账号 / 模型失败:', e instanceof Error ? e.message : e);
     }
-    return aligned;
   }
 
   /**
