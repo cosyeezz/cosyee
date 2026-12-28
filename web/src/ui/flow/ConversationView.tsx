@@ -558,7 +558,7 @@ export function ConversationView({
   const forkCache = useRef(new Map<string, (stay: boolean) => void>());
   const forkOf = useCallback((t: Turn) => {
     const target = t.userId;
-    if (!target) return undefined;
+    if (!target || t.steer) return undefined;
     let cb = forkCache.current.get(target);
     if (!cb) {
       cb = (stay: boolean) => forkRef.current?.(target, stay);
@@ -593,7 +593,7 @@ export function ConversationView({
       } else if (nextTarget) {
         m.set(g.turn.id, getCb(nextTarget));
       }
-      const part = g.parts.find((p) => p.userId);
+      const part = g.parts.find((p) => p.userId && !p.steer);
       if (part?.userId) nextTarget = part.userId;
     }
     return m;

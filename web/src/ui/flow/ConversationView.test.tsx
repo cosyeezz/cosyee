@@ -403,6 +403,16 @@ describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
   const forkBtnOf = (turnId: string) =>
     host!.querySelector<HTMLButtonElement>(`[data-turn-id="${turnId}"] .cz-flow__actions button[aria-label="从这条回复分支"]`);
 
+  it('插话不提供气泡分支，也不作上一条回复的分支目标', async () => {
+    const turns = [
+      makeTurn('t1', { userId: 'u1', answer: '答复一' }),
+      makeTurn('t2', { userId: 'u2', steer: true, answer: '答复二' }),
+    ];
+    await mount({ turns, onFork: vi.fn(), onForkAfter: vi.fn() });
+    expect(host!.querySelectorAll('[aria-label="从这条消息之前分支"]')).toHaveLength(1);
+    expect(forkBtnOf('t1')).toBeNull();
+  });
+
   it('首组取下一组首个有 userId 的 part，最后一组传 undefined', async () => {
     const onForkAfter = vi.fn();
     const turns = [

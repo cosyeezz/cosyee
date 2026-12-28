@@ -4,6 +4,11 @@ import { parseLine, type Json } from './jsonLines.js';
 import { AUTO_CONTINUE_TEXT, cachePointOf, pushCachePoint, splitSessionMsgs, stripHandoff, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
 import { stripSkillBlock } from './skillMention.js';
 
+export function branchTarget(e: Json, id: string) {
+  if (e.attachment?.type === 'queued_command' && e.attachment.source_uuid === id) return '插话不能作为分支起点';
+  return e.type === 'user' && e.uuid === id;
+}
+
 /** 去掉宿主附在用户消息里、只给模型看的部分（skill 正文、计划交接要求），还原用户原文 */
 export function stripAdded(text: string): string {
   return stripHandoff(stripSkillBlock(text));

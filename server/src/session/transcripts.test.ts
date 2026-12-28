@@ -667,7 +667,7 @@ describe('fork', () => {
     }
   });
 
-  it('插话（queued_command 附件，source_uuid 是消息 id）：从附件之前截断', async () => {
+  it('插话不能作为分支起点，不发布目标或留下临时文件', async () => {
     const SRC2 = 'dddddddd-0000-4000-8000-000000000005';
     const S1 = '11111111-0000-4000-8000-0000000000b1';
     const rows = [
@@ -679,8 +679,9 @@ describe('fork', () => {
       { type: 'assistant', uuid: 'asst-2', parentUuid: 'q-1', sessionId: SRC2, message: { role: 'assistant', content: [] } },
     ];
     fs.writeFileSync(path.join(dir, `${SRC2}.jsonl`), rows.map((l) => JSON.stringify(l)).join(NL) + NL);
-    const { sessionId } = await sessions.transcripts.fork(SRC2, CWD, S1);
-    expect(read(sessionId).filter((e) => e.type !== 'custom-title' && e.type !== 'agent-name').map((e) => e.uuid)).toEqual([U1, 'asst-1', 'tr-1']);
+    const before = fs.readdirSync(dir);
+    await expect(sessions.transcripts.fork(SRC2, CWD, S1)).rejects.toMatchObject({ status: 400, message: '插话不能作为分支起点' });
+    expect(fs.readdirSync(dir)).toEqual(before);
   });
 
   it('消息 id 不存在 404、格式不合法 400、会话不存在 404', async () => {
