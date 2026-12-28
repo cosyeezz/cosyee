@@ -503,6 +503,15 @@ describe('主会话轮末额度', () => {
     }
   });
 
+  it('关联永久删除后仍选中子会话，不提示迟到的撤回失败', async () => {
+    await editing();
+    vi.spyOn(api, 'purgeSession').mockResolvedValue({ ok: true, purgedIds: ['parent', 's1'] });
+    await act(async () => side().onPurgeSession!('parent'));
+    expect(side().currentSessionId).toBe('s1');
+    await emit({ t: 'queue.cancelled', sessionId: 's1', id: 'q', ok: false });
+    expect(host.textContent).not.toContain('这条消息已经开始执行，无法撤回');
+  });
+
   async function openPanel() {
     const context = vi.mocked(AppShell).mock.calls.at(-1)![0].context as ReactElement<{ children: ReactElement<ContextPanelProps> }>;
     await act(async () => { context.props.children.props.evolve!.onOpen!(); });

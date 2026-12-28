@@ -2205,9 +2205,8 @@ export function MainApp() {
       return;
     }
     if (m.t === 'queue.cancelled') {
-      if (draftWrites.deleted(m.sessionId)) return;
       if (m.ok) recoverText(m.sessionId, m.text ?? '', 'append');
-      else if (m.sessionId === selRef.current?.id) flash('这条消息已经开始执行，无法撤回');
+      else if (m.sessionId === selRef.current?.id && !draftWrites.deleted(m.sessionId)) flash('这条消息已经开始执行，无法撤回');
     } else if (m.t === 'rewind.result') {
       const request = rewindReq.current.get(m.sessionId);
       if (!request || m.reqId !== request.reqId || m.targetId !== request.targetId) return;
