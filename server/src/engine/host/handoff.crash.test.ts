@@ -471,8 +471,10 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
   const saved = h.dual.local.handoffs.unfinished()[0]!;
   const copy = f.crash();
+  const warn = vi.spyOn(console, 'warn');
   h.manager.handoffs.recoverSaved();
-  await expect(h.manager.handoffs.pendingNotices()).rejects.toThrow('disk');
+  await until(() => warn.mock.calls.some(([message]) => message === '交接提醒标记未保存，下次启动重试'));
+  warn.mockRestore();
   expect.soft(delivery).toHaveBeenCalledOnce();
   await h.close();
   f.clear();
@@ -503,7 +505,8 @@ it('投递失败已告知后重启不自动投递，新回合后重新整理', a
   const deliver = vi.spyOn(next.manager, 'deliverSessionMessage');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
-  expect(next.dual.local.handoffs.unfinished()).toEqual([{ ...saved, version: saved.version + 1, notified: true, updatedAt: expect.any(Number) }]);
+  await until(() => !!next.dual.local.handoffs.unfinished()[0]?.notified);
+  expect(next.dual.local.handoffs.unfinished()).toEqual([{ ...saved, notified: true }]);
   expect(deliver).not.toHaveBeenCalled();
   await clean(next);
   await start(next);

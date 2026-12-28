@@ -39,7 +39,7 @@ export interface RecoveryPorts {
   send(id: string, cwd: string, text: string, config: SessionConfig): Promise<unknown>;
   acquire(id: string, cwd: string, config: SessionConfig): V2MainEngine;
   dropWriter(id: string, writer: string): void;
-  operations(): void | Promise<void>;
+  operations(): void;
   quota(): void;
   poll(): void;
   protectedGhost(id: string): boolean;
@@ -82,6 +82,7 @@ interface DeliveryCheck {
 
 export class Recovery {
   protected closed = false;
+  get disposed() { return this.closed; }
   protected readonly startupRoutes = new Map<string, StartupRoute>();
   protected readonly pendingResume = new Map<string, NodeJS.Timeout>();
   private readonly running = new Map<string, object>();

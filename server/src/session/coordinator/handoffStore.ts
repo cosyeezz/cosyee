@@ -172,7 +172,9 @@ export class HandoffStore {
   }
 
   notified(record: HandoffRecord) {
-    return this.update(record, record.state, { notified: true });
+    // 备注不参与状态推进；接管者仍可拿原快照推进，后续 json_patch 会保留备注。
+    this.durable(() => this.db.prepare(`UPDATE handoffs SET data=json_set(data,'$.notified',json('true'))
+      WHERE id=? AND version=?`).run(record.id, record.version));
   }
 
   confirmationFailed(record: HandoffRecord, error: string) {

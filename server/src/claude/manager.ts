@@ -1093,7 +1093,7 @@ export class Manager {
         send: (id, cwd, text, config) => this.sendInternal(id, cwd, text, config, { source: 'system', resume: true }),
         acquire: (id, cwd, config) => this.recoveryRunner(id, cwd, config),
         dropWriter: (id, writer) => this.handoffs.dropHandoffTurn(id, writer), undelivered: id => this.coordinator.retry.undelivered(id),
-        operations: () => { this.recoverOperations(); return this.handoffs.pendingNotices(); }, quota: () => this.recoverQuotaCompacts(),
+        operations: () => this.recoverOperations(), quota: () => this.recoverQuotaCompacts(),
         poll: () => this.coordinator.retry.start(),
         protectedGhost: id => this.drafts.has(id) || this.protectedGhost(id) || this.missingClaudeBinding(id),
         accountDir: id => this.sessionAccount(id)?.dir ?? null,

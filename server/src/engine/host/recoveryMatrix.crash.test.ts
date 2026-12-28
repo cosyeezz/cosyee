@@ -596,6 +596,51 @@ it('历史中断只显示最近一条，创建先后及同毫秒均确定', asyn
   }
 });
 
+it.each(['SQLite', '普通异常', '挂起'])('提醒旁路 %s 不阻塞收件也不重复接管分支', async fault => {
+  const h = boot(), s = h.dual.local.handoffs, db = s['db'], recovery = h.manager.coordinator.recovery;
+  await queue(h);
+  s.prepare(s.begin(source, 'r'), 'note', target, 't');
+  const child = randomUUID();
+  h.store.save({ sessionId: child, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0, createdAt: 1, lastActiveAt: 1,
+    account: { type: 'codex', machine: 'local', accountId: 'a' } });
+  h.store.intent(child, 'fork', 'started', { ...intents.fork, cwd: h.cwd, messageId: 'm' });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const fork = vi.spyOn(h.manager['transcriptWrites'], 'fork').mockImplementation(async () => { await gate; throw Error('暂停分支'); });
+  const notify = vi.spyOn(s, 'notified');
+  if (fault === 'SQLite') db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN json_extract(NEW.data,'$.notified')=1 BEGIN SELECT RAISE(ABORT,'disk'); END");
+  if (fault === '普通异常') notify.mockImplementation(() => { throw Error('business'); });
+  if (fault === '挂起') vi.spyOn(h.sessionStore, 'idle').mockReturnValue(gate);
+  try {
+    const start = h.mainMailbox.start();
+    if (fault === '挂起') await until(() => f.received().includes('normal'));
+    await start;
+    await h.mainMailbox.start();
+    await until(() => f.received().includes('normal'));
+    expect(fork).toHaveBeenCalledOnce();
+    if (fault !== '挂起') await until(() => notify.mock.calls.length > 0);
+    expect(s.unfinished()[0]?.notified).toBeUndefined();
+    recovery.dispose();
+  } finally { release(); await gate; }
+  if (fault === '挂起') expect(notify).not.toHaveBeenCalled();
+});
+
+it('提醒旁路不推进版本，旧快照仍可推进状态', () => {
+  const s = boot().dual.local.handoffs;
+  const row = s.prepare(s.begin(source, 'r'), 'note', target, 't')!;
+  s.notified(row);
+  expect(s.unfinished()[0]).toMatchObject({ notified: true, version: row.version });
+  expect(s.advance(row, 'delivering')).toMatchObject({ notified: true });
+});
+
+it('提醒旁路接管期间关闭后不再执行启动尾段', async () => {
+  const h = boot(), r = h.manager.coordinator.recovery;
+  const calls = [vi.spyOn(r['p'], 'quota'), vi.spyOn(r['host'], 'wake'), vi.spyOn(r['p'], 'poll')];
+  vi.spyOn(r['p'], 'operations').mockImplementationOnce(() => r.dispose());
+  await h.mainMailbox.start();
+  for (const call of calls) expect(call).not.toHaveBeenCalled();
+});
+
 it('扫描后截断和未受理交接跨重启各只提醒一次', async () => {
   let h = boot();
   const { handoffs } = h.dual.local;

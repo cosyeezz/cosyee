@@ -154,10 +154,15 @@ export class Handoff {
     }
   }
 
-  private readonly notices = new Map<string, Promise<void>>();
+  private readonly notices = new Set<string>();
 
-  pendingNotices() {
-    if (this.notices.size) return Promise.all(this.notices.values()).then(() => {});
+  private async saveNotice(record: HandoffRecord, key: string) {
+    try {
+      await this.p.sessionStore.idle();
+      if (!this.p.shuttingDown && !this.p.coordinator.recovery.disposed) this.p.dual.local.handoffs.notified(record);
+    } catch {
+      console.warn('交接提醒标记未保存，下次启动重试');
+    } finally { this.notices.delete(key); }
   }
 
   private notice(record: HandoffRecord, emit = true) {
@@ -168,16 +173,8 @@ export class Handoff {
     const key = `${record.id}:${record.version}`;
     if (this.notices.has(key)) return;
     const fresh = this.p.dots.markHandoffUnread(id, key);
-    const pending = this.p.sessionStore.idle().then(() => {
-      // 只按原版本更新；用户重选、取消或完成后的迟到回调无效。
-      // 同宿主可能已经重新接管失败的确认；不能抢先递增它持有的版本。
-      if (this.active.get(id)?.record?.id !== record.id) this.p.dual.local.handoffs.notified(record);
-    }, () => { /* 未读未保存，下次启动补提醒 */ });
-    this.notices.set(key, pending);
-    void pending.then(() => this.notices.delete(key), () => {
-      this.notices.delete(key);
-      console.warn('交接提醒标记未保存，下次启动重试');
-    });
+    this.notices.add(key);
+    void this.saveNotice(record, key);
     if (fresh && emit) this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
   }
 
