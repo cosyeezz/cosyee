@@ -685,6 +685,21 @@ describe('主会话轮末额度', () => {
     return { editor, props, cb: start.mock.calls[0][0] };
   }
 
+  it('通话首句不认领匿名输入框在途的文件选择', async () => {
+    let finish!: () => void;
+    vi.spyOn(api, 'pick').mockImplementation(() => new Promise(resolve => {
+      finish = () => resolve({ items: [{ path: '/mock/file.txt', kind: 'file', isImage: false, previewToken: 'test' }], supportsMixed: false });
+    }));
+    const { props } = await editing(true);
+    await clickComposer('添加文件');
+    const start = vi.spyOn(call, 'start').mockResolvedValue(undefined);
+    act(() => props().onCall!());
+    act(() => { start.mock.calls[0][0].send('通话首句'); });
+    await act(async () => finish());
+    expect(editorText()).not.toContain('file.txt');
+    expect(readSessionDraft(sends()[0].sessionId).text).not.toContain('file.txt');
+  });
+
   it('通话首句不认领匿名输入框的听写', async () => {
     const { props, cb } = await dictating(true);
     await clickComposer('正在听写，点击结束');
