@@ -39,6 +39,15 @@ it('其他子窗口已更新仍补上缺席的顶层目标窗口', () => {
   expect(next?.limits).toMatchObject([{ kind: 'weekly', percent: 25 }, { kind: 'session', percent: 80 }]);
 });
 
+it('指明五小时窗口的拒绝不扩散到周窗口', () => {
+  const next = mergeClaudeEvent(null, { type: 'rate_limit_event', rate_limit_info: {
+    rateLimitType: 'five_hour', status: 'rejected', unifiedWindows: { seven_day: { utilization: 0.25 } },
+  } }, 1);
+  expect(next?.limits.find(l => l.kind === 'session')?.rejected).toBe(true);
+  expect(next?.limits.find(l => l.kind === 'weekly')).toMatchObject({ percent: 25, severity: 'normal' });
+  expect(next?.limits.find(l => l.kind === 'weekly')?.rejected).not.toBe(true);
+});
+
 it('Codex 迟到推送只忽略旧周期窗口，完整读可改回', () => {
   const old = parseCodexRateLimits({ rateLimits: { primary: { rejected: true, resetsAt: 100 } } }, 1);
   const update = { rateLimits: { primary: { usedPercent: 10, resetsAt: 69 }, secondary: { usedPercent: 30 } } };
