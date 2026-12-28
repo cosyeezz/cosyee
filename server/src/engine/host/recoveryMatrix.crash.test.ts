@@ -16,7 +16,7 @@ const intents = {
   rewind: { messageId: 'm', dropTurns: 1 }, handoff: { cwd: 'work', writer: 'writer' },
 };
 const notice = { conversationId: 'c', toolUseId: 'u', resultId: 'r' };
-const config = { ...CONFIG, engine: 'claude' } satisfies Record<InputConfigField, unknown>;
+const config = { ...CONFIG, engine: 'claude', ultracode: false, permissionMode: 'auto' } satisfies Record<InputConfigField, unknown>;
 const legacy = { cwd: 'work', engine: 'claude', accountId: 'a', isNew: true, args: ['legacy', config, 'm', 'next', 'continue', 'peer', true] };
 const parts = [...item.content, { type: 'file', path: 'note' }, { type: 'image', path: 'picture', data: 'AA==' }];
 const input = { ...item, content: parts, state: 'held', heldReason: 'restart', meta: { holdReasons: ['restart'], config } };
@@ -670,6 +670,31 @@ it('确认失败查看后记账前断电，再次失败不点亮，忽略后新�
     const copy = f.crash();
     await h.close();
     h = boot(copy);
+  }
+});
+
+it('配置逐字段：旧发送与信箱原件同样拒绝损坏，缺省可选字段合法', async () => {
+  const h = boot(), db = h.dual.local.handoffs['db'];
+  const cases = [];
+  for (const field of ['model', 'effort', 'engine', 'ultracode', 'permissionMode']) {
+    for (const value of [undefined, null, 0, {}, 'wrong', true, 'plan', 'auto', 'claude']) {
+      const data = { ...config, [field]: value };
+      const valid = field === 'model' || field === 'effort' ? typeof value === 'string' : value === undefined ||
+        (field === 'engine' ? value === 'claude' : field === 'ultracode' ? typeof value === 'boolean' : value === 'plan' || value === 'auto');
+      const id = randomUUID(), raw = randomUUID(), label = `${field}:${JSON.stringify(value)}`;
+      db.prepare("INSERT INTO inputs VALUES(?,'writer',?)").run(raw, JSON.stringify({ ...item, meta: { config: data } }));
+      h.store.intent(id, 'send', 'waiting', { ...legacy, args: ['legacy', data, 'm', null, null, null, null] }, 'm');
+      const read = () => h.store.inputState(raw, 'writer');
+      if (valid) expect.soft(read, label).not.toThrow();
+      else expect.soft(read, label).toThrow('信箱原件损坏');
+      cases.push({ id, valid, label });
+    }
+  }
+  await h.manager.coordinator.recovery.openMailbox();
+  for (const { id, valid, label } of cases) {
+    expect.soft(h.store.intents('send', id).length, label).toBe(valid ? 0 : 1);
+    expect.soft(h.dual.local.mailbox.isIsolated(id), label).toBe(!valid);
+    expect.soft(!!db.prepare('SELECT 1 FROM inputs WHERE s=?').get(id), label).toBe(valid);
   }
 });
 
