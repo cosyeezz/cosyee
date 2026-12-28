@@ -501,12 +501,14 @@ describe('主会话轮末额度', () => {
     expect(editorText()).toBe('');
   });
 
-  it('恢复原文归属：切换后提交计划修改，失效回执只恢复到原会话', async () => {
+  it.each(['计划修改', '意图纠正'])('恢复原文归属：切换后提交%s，失效回执只恢复到原会话', async path => {
     const { editor } = await editing();
-    await emit({ t: 'prompts', sessionId: 's1', items: [{ kind: 'plan', id: 'p', plan: '步骤', at }] });
+    const plan = path === '计划修改';
+    await emit({ t: 'prompts', sessionId: 's1', items: [plan ? { kind: 'plan', id: 'p', plan: '步骤', at }
+      : { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at }] });
     act(() => { side().onSelectSession('s2'); editor().submit(); });
     const sent = vi.mocked(socket.send).mock.calls.map(([m]) => m).find(m => m.t === 'prompt.reply');
-    expect(sent).toMatchObject({ sessionId: 's1', id: 'p', reply: { kind: 'revise', feedback: '原稿' } });
+    expect(sent).toMatchObject({ sessionId: 's1', id: 'p', reply: plan ? { kind: 'revise', feedback: '原稿' } : { kind: 'intentCorrect', text: '原稿' } });
     await emit({ t: 'prompt.reply.result', sessionId: 's1', id: 'p', reqId: sent!.reqId, ok: false, reason: 'stale' });
     expect(editorText()).toBe('');
     await act(async () => side().onSelectSession('s1'));
@@ -519,9 +521,9 @@ describe('主会话轮末额度', () => {
     const rewind = path === '旧会话回退';
     const sessionId = path === '新会话撤回' ? 's2' : 's1';
     if (rewind) props().onRewind!('u');
-    else props().onQueueCancel!('q');
-    const request = vi.mocked(socket.send).mock.calls.at(-1)![0];
-    const result: ServerMsg = request.t === 'rewind'
+    else if (sessionId === 's1') props().onQueueCancel!('q'); // s2 的撤回来自其他页面
+    const request = vi.mocked(socket.send).mock.calls.at(-1)?.[0];
+    const result: ServerMsg = request?.t === 'rewind'
       ? { t: 'rewind.result', sessionId, reqId: request.reqId, targetId: 'u', ok: true, prefillText: '恢复' }
       : { t: 'queue.cancelled', sessionId, id: 'q', ok: true, text: '恢复' };
     act(() => {
