@@ -681,9 +681,13 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     });
   }
 
-  discardInputs(id: string) {
+  discardInputs(id: string, discard: readonly string[]) {
     const { store } = this;
-    const attempts = new Set(store.receipts.blocked(id).map(row => row.attempt));
+    const old = new Set(discard);
+    // 同一预留须整体结清，混有新原件时不能按旧回合一起丢弃。
+    const blocked = store.receipts.blocked(id);
+    const attempts = new Set(blocked.filter(row => old.has(row.item.messageId)).map(row => row.attempt));
+    if (blocked.some(row => attempts.has(row.attempt) && !old.has(row.item.messageId))) throw new Error('回退期间投递组已变更');
     for (const attempt of attempts) {
       if (!store.receipts.resolve(id, attempt, 'discard')) throw new Error('投递状态已变更');
     }
@@ -691,7 +695,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const kept = new Set<string>();
     for (const item of store.pending(id, true)) {
       const key = item.messageId;
-      if (readItemHoldReasons(item).includes('restart')) kept.add(key);
+      if (!old.has(key)) kept.add(key);
       else if (unsent.has(key)) store.acknowledge(id, key);
       else if (!store.receipts.withdraw(id, key)) throw new Error('队列已变更');
     }
@@ -1210,18 +1214,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   // 宿主流程跨实例。实例自身结束压缩或排空时，不能撤掉仍由宿主持有的同名扣。
   private readonly flowHolds = new Map<string, Set<HoldReason>>();
 
-  setFlowHolds(id: string, next: Set<HoldReason>, wake = true, rewinding = false) {
+  setFlowHolds(id: string, next: Set<HoldReason>, wake = true) {
     if (this.disposed || this.isIsolated(id)) return;
     const previous = this.flowHolds.get(id);
     if (next.size) this.flowHolds.set(id, next);
     else this.flowHolds.delete(id);
-    for (const reason of next) if (!previous?.has(reason)) {
-      // 回退前的旧队列应随回退作废；新受理的原件才继承 restart 并保留。
-      if (rewinding && reason === 'restart') {
-        this.invalidateRecovery(id);
-        this.addSessionHold(id, reason);
-      } else this.applyHoldSync(id, reason);
-    }
+    for (const reason of next) if (!previous?.has(reason)) this.applyHoldSync(id, reason);
     if (!previous) return;
     for (const reason of previous) if (!next.has(reason)) {
       if (wake) this.releaseSync(id, reason);

@@ -360,13 +360,13 @@ describe('SessionMailbox', () => {
       store.enqueue('s', { ...item, messageId: reason, state: 'held', heldReason: 'restart', meta: { holdReasons: [reason] } });
     }
     expect(() => store.transaction(() => {
-      box.discardInputs('s');
+      box.discardInputs('s', ['head', 'switch']);
       throw Error('回滚');
     })).toThrow('回滚');
     expect(change).not.toHaveBeenCalled();
     expect(box.projection('s').unknown.get('head')?.attempt).toBe('attempt');
     expect(store.pending('s')).toHaveLength(3);
-    const publish = store.transaction(() => box.discardInputs('s'));
+    const publish = store.transaction(() => box.discardInputs('s', ['head', 'switch']));
     expect(change).not.toHaveBeenCalled();
     publish();
     expect(change).toHaveBeenCalledOnce();

@@ -1,5 +1,6 @@
 import { mkdir, open, stat, truncate, type FileHandle } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { DeliveryLane } from '../runtime/deliveryLane.js';
 import { fault, type EngineSession } from '../contract.js';
 import { TranscriptStore } from '../kit/transcript.js';
 
@@ -159,14 +160,14 @@ export class CodexProjection {
     return true;
   }
 
-  rewind(target: string) {
+  rewind(target: string, discard?: string[]) {
     return this.exclusive(async () => {
       await this.update();
       // 先确认文件能安全截断，免得引擎已回退、历史却改不了。
       const lines: Line[] = [];
       await this.scan(lines);
       if (!lines.some(line => line.uuid === target)) throw fault('INVALID_ARGUMENT', '缺少可回退的历史锚点');
-      const result = await this.session.invoke('rewind', 'apply', { messageId: target });
+      const result = await this.session.invoke('rewind', 'apply', DeliveryLane.rewindRequest(target, discard));
       await this.update();
       return result;
     });

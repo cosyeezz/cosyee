@@ -2853,7 +2853,8 @@ export class Manager {
       this.validateSessionConfig(id, config);
       r = this.openProbe(id, normalizeDir(cwdHint), config);
     }
-    const res = await r.rewind(targetId);
+    const discard = this.dual.local.store.pending(id, true).map(item => item.messageId);
+    const res = await r.rewind(targetId, discard);
     if (res.rewound === true) {
       this.historyRewound(id, r.cwd);
       reply?.(true, { prefillText: typeof res.prefillText === 'string' ? stripAdded(res.prefillText) : '' });
