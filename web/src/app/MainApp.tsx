@@ -2131,11 +2131,11 @@ export function MainApp() {
     [shownTurns],
   );
   /** 进行中的 rewind 请求 id，用来对应 rewind.result */
-  const rewindReq = useRef(new Map<string, string>());
+  const rewindReq = useRef(new Map<string, { reqId: string; targetId: string }>());
   const onRewind = useCallback((targetId: string) => {
-    if (!sel || !selCwd) return;
+    if (!sel || !selCwd || rewindReq.current.has(sel.id)) return;
     const reqId = uuid();
-    rewindReq.current.set(sel.id, reqId);
+    rewindReq.current.set(sel.id, { reqId, targetId });
     socket.send({ t: 'rewind', sessionId: sel.id, cwd: selCwd, config: ownerConfig(), targetId, reqId });
   }, [sel, selCwd, ownerConfig]);
 
@@ -2162,7 +2162,11 @@ export function MainApp() {
     restoreRejected();
   }, [restoreRejected]);
   useEffect(() => socket.onConnChange(connected => {
-    if (!connected) rejectedSends.current.disconnect(socket.queuedRequestIds());
+    if (connected) return;
+    const queued = socket.queuedRequestIds();
+    rejectedSends.current.disconnect(queued);
+    promptRepliesRef.current?.disconnect(queued);
+    for (const [id, request] of rewindReq.current) if (!queued.has(request.reqId)) rewindReq.current.delete(id);
   }), []);
   // 切回会话、解除禁用、输入框重新挂载都会重渲染；没有待恢复的原文时不做事
   useEffect(restoreRejected);
@@ -2209,7 +2213,8 @@ export function MainApp() {
       if (m.ok) recoverText(m.sessionId, m.text ?? '', 'append');
       else if (m.sessionId === selRef.current?.id) flash('这条消息已经开始执行，无法撤回');
     } else if (m.t === 'rewind.result') {
-      if (m.reqId !== rewindReq.current.get(m.sessionId)) return;
+      const request = rewindReq.current.get(m.sessionId);
+      if (!request || m.reqId !== request.reqId || m.targetId !== request.targetId) return;
       rewindReq.current.delete(m.sessionId);
       if (m.ok) {
         patch((v) => { if (v.id === m.sessionId) v.conv = rewindTo(v.conv, m.targetId); });
@@ -2361,7 +2366,7 @@ export function MainApp() {
     sendConfig(sel.id, c);
   }, [sel, selRef, ownerConfig, setConfig, engine, accountCatalog, bindDraft, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
 
-  promptReplyConfigRef.current = { id: selId, onConfigChange };
+  useLayoutEffect(() => { promptReplyConfigRef.current = { id: selId, onConfigChange }; }, [selId, onConfigChange]);
 
   const onPromptReply = useCallback((id: string, reply: PromptReply) => {
     if (!sel) return;

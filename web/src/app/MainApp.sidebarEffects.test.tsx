@@ -537,6 +537,20 @@ describe('主会话轮末额度', () => {
     expect(editorText()).toBe(rewind ? '恢复' : sessionId === 's1' ? '原稿\n恢复' : '原稿');
   });
 
+  it('回退同会话只允许一个在途，跨会话并行，错目标和重复回执不生效', async () => {
+    const { props } = await editing();
+    props().onRewind!('u');
+    props().onRewind!('v');
+    await act(async () => side().onSelectSession('s2'));
+    props().onRewind!('w');
+    const requests = vi.mocked(socket.send).mock.calls.map(([m]) => m).filter(m => m.t === 'rewind');
+    expect(requests.map(m => m.targetId)).toEqual(['u', 'w']);
+    const [a, b] = requests.map(({ sessionId, targetId, reqId }) => ({ t: 'rewind.result', sessionId, targetId, reqId, ok: true, prefillText: targetId } as const));
+    await emit({ ...a, targetId: 'wrong', prefillText: '错' }, b, a, { ...b, prefillText: '重复' });
+    expect(editorText()).toBe('w');
+    expect(readSessionDraft('s1').text).toBe('u');
+  });
+
   const modes = ['dock', 'full'];
   const restoredPanel = () => host.querySelector('[role="dialog"][data-tab="skills"][data-target="skill:review"]');
   const headerBack = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].header as ReactElement<{ back?: { onClick(): void } }> | null)?.props.back;

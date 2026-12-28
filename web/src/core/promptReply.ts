@@ -55,9 +55,8 @@ export function createPromptReplyTracker(
   const handleResult = (m: PromptReplyResultMsg, handlers: PromptReplyHandlers): void => {
     if (!m.reqId) return;
     const entry = pending.get(m.reqId);
-    if (!entry) return;
+    if (!entry || entry.sessionId !== m.sessionId || entry.id !== m.id) return;
     pending.delete(m.reqId);
-    if (entry.sessionId !== m.sessionId) return;
     const isCurrent = handlers.currentSessionId() === m.sessionId;
     if (m.ok) {
       if (entry.reply.kind === 'approve') handlers.onApproveOk(m.sessionId, isCurrent);
@@ -73,5 +72,13 @@ export function createPromptReplyTracker(
     }
   };
 
-  return { send, handleResult };
+  return {
+    send, handleResult,
+    disconnect(queued: ReadonlySet<string>) {
+      for (const reqId of pending.keys()) if (!queued.has(reqId)) pending.delete(reqId);
+    },
+    forget(ids: ReadonlySet<string>) {
+      for (const [reqId, entry] of pending) if (ids.has(entry.sessionId)) pending.delete(reqId);
+    },
+  };
 }

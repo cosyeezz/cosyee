@@ -84,6 +84,20 @@ describe('createPromptReplyTracker', () => {
     expect(onApproveOk).toHaveBeenCalledWith(SID, false);
   });
 
+  it('并行请求收到错会话或错问题编号时不消费，正确回执只生效一次', () => {
+    const { tracker, handlers, onApproveOk, restoreText } = setup();
+    const a = tracker.send(SID, 'a', { kind: 'approve' });
+    const b = tracker.send(SID, 'b', { kind: 'revise', feedback: '改' });
+    const ok = { t: 'prompt.reply.result', sessionId: SID, id: 'a', reqId: a, ok: true } as const;
+    const stale = { ...ok, id: 'b', reqId: b, ok: false, reason: 'stale' } as const;
+    tracker.handleResult({ ...ok, id: 'b' }, handlers);
+    tracker.handleResult({ ...stale, sessionId: 'other' }, handlers);
+    expect(onApproveOk).not.toHaveBeenCalled();
+    for (const msg of [stale, ok, stale, ok]) tracker.handleResult(msg, handlers);
+    expect(onApproveOk.mock.calls).toEqual([[SID, true]]);
+    expect(restoreText.mock.calls).toEqual([[SID, '改']]);
+  });
+
   it('未知或重复 reqId 的回执被忽略', () => {
     const { tracker, handlers, onApproveOk, flash } = setup();
     const reqId = tracker.send(SID, 'p1', { kind: 'approve' });
