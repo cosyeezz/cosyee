@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import type { SessionsChanged, SessionSummary } from '@cosyee/shared';
 import { SessionChanges } from './changes.js';
 import { cwd, directoryFixture, epoch, question, stop } from './directoryFixture.js';
@@ -152,7 +152,14 @@ it('发布完整行与下一次目录查询逐字段一致，损坏和隔离不�
   } finally { changes.dispose(); store.close(); }
 });
 
+// 手动 flush 的磁盘用例不让机器负载消耗核验预算；文件监听、I/O 和 performance.now 仍用真实时间。
+function controlBudget() {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+}
+
 async function watched(count = 2) {
+  controlBudget();
   const { open, write, dots } = directoryFixture();
   const { sessions } = open({ phase: id => dots.isRunning(id) ? 'running' : 'idle' });
   const file = write('a', 0, [question('a')]);
@@ -222,6 +229,7 @@ it.each(['删除', '读取失败', '目录失效', '关闭'])('核验时%s', asy
 });
 
 it.each(['重列', '扫描替换', '监听关闭', '核验又写入', '仅监听扰动'])('单文件核验期间%s', async mode => {
+  controlBudget();
   const { open, write } = directoryFixture();
   const { sessions } = open();
   const file = write('a', 0, [question('a')]);
@@ -270,6 +278,7 @@ it.each(['重列', '扫描替换', '监听关闭', '核验又写入', '仅监听
 });
 
 it.each(['又写入', '清空'])('核验完成到读取之间%s，不发布旧内容，下一批推出新内容', async mode => {
+  controlBudget();
   const { open, write } = directoryFixture();
   const { sessions } = open();
   const watchers: EventEmitter[] = [];
@@ -339,6 +348,26 @@ it('读期间再次标脏进入下一批，按实际发布顺序发序', async (
   expect(frames[1]!.seq).toBe(frames[0]!.seq + 1);
 });
 
+it.each([99, 101])('核验用时 %dms：100ms 预算内发单行，超时只校正目录', async elapsed => {
+  controlBudget();
+  const frames: SessionsChanged[] = [];
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const changes = new SessionChanges(id => ({ read: () => row(id), verify: async () => { await wait; return true; } }), f => frames.push(f));
+  changes.session('a', cwd);
+  const batch = changes.flush();
+  await vi.advanceTimersByTimeAsync(99);
+  expect(frames).toEqual([]);
+  if (elapsed > 100) {
+    await vi.advanceTimersByTimeAsync(1);
+    expect(frames).toMatchObject([{ dirs: [cwd], items: [] }]);
+    await vi.advanceTimersByTimeAsync(1);
+  }
+  release();
+  await batch;
+  expect(frames).toMatchObject([elapsed < 100 ? { dirs: [], items: [row('a')] } : { dirs: [cwd], items: [] }]);
+});
+
 it('慢文件超时只校正相关目录，跨批未完成核验不超过四个', async () => {
   let release!: () => void;
   const wait = new Promise<void>(resolve => { release = resolve; });
@@ -364,6 +393,7 @@ it('1000 行目录刚写过：交替测单行发布和目录查询，含 JSON �
   const { sessions, changes, frames, append } = await watched(1000);
   const samples = [[], []] as [number[], number[]];
   const bytes = [[], []] as [number[], number[]];
+  const results = [];
   for (let n = 1; n <= 100; n++) {
     await append(n);
     const mode = n % 2 as 0 | 1;
@@ -375,11 +405,14 @@ it('1000 行目录刚写过：交替测单行发布和目录查询，含 JSON �
     const size = Buffer.byteLength(JSON.stringify(frame)) + (list ? Buffer.byteLength(JSON.stringify(list)) : 0);
     samples[mode].push(performance.now() - start);
     bytes[mode].push(size);
-    expect(frame.dirs).toEqual(mode ? [cwd] : []);
-    expect((list ?? frame.items).find(r => r.id === 'a')?.title).toBe(`新标题${n}`);
+    results.push({ n, mode, dirs: frame.dirs, title: (list ?? frame.items).find(r => r.id === 'a')?.title });
   }
   const percentiles = (a: number[]) => { a.sort((x, y) => x - y); return [a[24], a[47]]; };
   console.log('刚写过 单行/目录 p50,p95', JSON.stringify({ ms: samples.map(percentiles), bytes: bytes.map(percentiles) }));
+  for (const { n, mode, dirs, title } of results) {
+    expect(dirs).toEqual(mode ? [cwd] : []);
+    expect(title).toBe(`新标题${n}`);
+  }
 }, 60000);
 
 it('热目录 20 条一批发布计时（包含序列化）', async () => {
