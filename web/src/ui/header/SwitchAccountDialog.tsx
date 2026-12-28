@@ -154,7 +154,7 @@ export function SwitchAccountDialog({
   const now = useLiveQuota(onRefreshQuota);
   const dialogRef = useRef<DialogHandle>(null);
 
-  const firstPick = targets.find((t) => t.id === initial && !t.disabled)
+  const firstPick = targets.find((t) => t.id === initial && recommendAccount([t], from?.id, now) === t.id)
     ?? (pickOnly ? null : targets.find((t) => t.current && !t.disabled))
     ?? targets.find((t) => !t.disabled) ?? null;
   const [pick, setPick] = useState<string | null>(firstPick?.id ?? null);

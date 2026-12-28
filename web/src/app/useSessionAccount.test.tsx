@@ -711,14 +711,19 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
       onReset: 'switch',
     };
     const cur = sampleSession({ id: 's1', account: 'default', engine });
-    render({
+    const props = {
       accounts, engine,
       current: cur,
       view: { id: 's1', accountSwitch: null, stop },
       running: false,
       pricing: emptyPricing,
       findSession: () => cur,
-    });
+    };
+    const windows = [{ key: 'week', label: '本周', percent: 20, severity: 'normal' as const, resetsAt: null, adviceUntil: Date.now() + 60000 }];
+    render(props);
+    await flush();
+    expect(latestApi!.stopHandoff?.switchSummary).not.toContain('Backup');
+    render({ ...props, accounts: { ...accounts, quotas: { b1: windows } } });
     await flush();
     expect(latestApi!.stopHandoff?.onSwitchNow).toBeTruthy();
     expect(latestApi!.stopHandoff?.switchSummary).toContain('Backup');
