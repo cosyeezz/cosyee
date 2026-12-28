@@ -5,15 +5,23 @@ import {
   type LoginFlowView, type AccountMutationResult, type AccountRow, type AccountSnapshot,
   type AccountUsage, type ApiModelMap, type ComponentList, type DelegateAccountGroup,
   type PiLoginMethod, type UsageInfo,
+  classifyAgyWindow, codexWindowLabel, quotaSeverity, clampQuotaPercent,
+  type AccountQuota, type UnifiedQuotaSnapshot, type UnifiedQuotaWindow, type AgyQuota, type CodexQuota,
+  type KiroBalance, type DshQuota, type CodeBuddyCredits, type CodeBuddyQuotaObserved,
 } from '@cosyee/shared';
-import { agyWindows, claudeWindows, codebuddyWindows, codexWindows, creditBriefWindow, creditWindows, dshBalanceLow, kiroWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
-import type { UnifiedQuotaSnapshot } from '@cosyee/shared';
 import { accountStore } from '../core/accounts';
 import { BROWSER_OPEN_EVENT } from '../ui/browser/links';
 
+// 仅内存后端和测试构造器接受分族输入；快照和增量只发布统一窗口。
+type Seed<T> = AccountQuota & { value?: T | null };
+type Data = { claude: { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
+  agy: AgyQuota; codex: CodexQuota; dsh: DshQuota; codebuddy: CodeBuddyQuotaObserved[]; pi: never };
+export type MockRow = { [F in AccountFamily]: Extract<AccountRow, { family: F }> & { quota: Seed<Data[F]> }
+  & (F extends 'codebuddy' ? { credits: Seed<CodeBuddyCredits> } : object) }[AccountFamily];
+
 const H = 3_600_000;
 const D = 24 * H;
-const unavailable = { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null } as const;
+const unavailable = { status: 'unavailable', checkedAt: null, fetchedAt: null } as const;
 const unknown = { ...unavailable, status: 'unknown' } as const;
 const sample = <T>(value: T, at: number) => ({ status: 'ok' as const, checkedAt: at, fetchedAt: at, value });
 const apiOrigin = 'https://gateway.example.invalid';
@@ -43,45 +51,68 @@ function codexQuota(at: number, planType: string, short: number, week: number) {
   }] }, at);
 }
 
-export function withMockQuota(row: AccountRow): AccountRow {
-  return { ...row, unifiedQuota: mockQuota(row) };
+export function withMockQuota(row: MockRow): AccountRow {
+  const { value: _value, ...quota } = row.quota;
+  const unifiedQuota = mockQuota(row);
+  if ('provider' in row) return { ...row, quota: unavailable, unifiedQuota };
+  if ('credits' in row) {
+    const { value: _credits, ...credits } = row.credits;
+    return { ...row, quota, credits, unifiedQuota };
+  }
+  return { ...row, quota, unifiedQuota };
 }
 
-export function mockQuota(row: AccountRow): UnifiedQuotaSnapshot {
+function mockQuota(row: MockRow): UnifiedQuotaSnapshot {
   const value = row.quota.value;
   const family = ('kiro' in row && row.kiro) || (value && 'kind' in value && value.kind === 'kiro') ? 'kiro' : row.family;
   const q: UnifiedQuotaSnapshot = { family, sampledAt: row.quota.fetchedAt, windows: [], unavailableReason: 'no_data' };
-  let ws: QuotaWindow[] = [];
   if ('kiro' in row && row.kiro?.vm) return { ...q, sampledAt: null, unavailableReason: 'vm_unsupported' };
   if ('provider' in row) return { ...q, unavailableReason: 'unsupported' };
+  function add(key: string, label: string, kind: UnifiedQuotaWindow['kind'], percent: number | null,
+    resetsAt: number | null, extra: Partial<UnifiedQuotaWindow> = {}) {
+    if (percent !== null && (!Number.isFinite(percent) || percent < 0 || percent > 100)) return;
+    q.windows.push({ key, label, kind, usedPercent: percent, resetsAt, sampledAt: q.sampledAt, severity: quotaSeverity(percent),
+      unavailableReason: null, rejected: false, ...extra });
+  }
   if (value && 'kind' in value) {
-    if ('limits' in value.info) { ws = claudeWindows(value.info); q.sampledAt = value.info.at; }
-    else { ws = kiroWindows(value.info); q.detail = { kind: 'kiro', balance: value.info }; }
+    if ('limits' in value.info) {
+      q.sampledAt = value.info.at;
+      if (!Array.isArray(value.info.limits)) return q;
+      value.info.limits.forEach((l, i) => add(`${l.kind}:${l.model ?? ''}:${i}`, l.kind === 'session' ? '5h' : l.model ?? '本周',
+        l.kind === 'weekly' || l.kind === 'session' ? l.kind : 'scoped', l.percent, l.resetsAt,
+        { severity: quotaSeverity(l.percent, l.rejected ? 'rejected' : l.severity), rejected: !!l.rejected }));
+    } else {
+      const balance = value.info;
+      q.detail = { kind: 'kiro', balance };
+      const { used, limit, resetsAt } = balance;
+      if (Number.isFinite(used) && Number.isFinite(limit) && used >= 0 && limit > 0) {
+        add('kiro', '本月', 'monthly', clampQuotaPercent(used / limit * 100), resetsAt, { value: `${used} / ${limit}` });
+      }
+    }
   } else if (value && 'groups' in value) {
-    if ('at' in value) { ws = agyWindows(value); q.sampledAt = value.at; }
-    else {
-      const valid = (w: { usedPercent: number } | null) => w && w.usedPercent >= 0 && w.usedPercent <= 100;
-      ws = codexWindows({ ...value, groups: value.groups.map(g => ({ ...g,
-        primary: valid(g.primary) ? g.primary : null, secondary: valid(g.secondary) ? g.secondary : null })) });
+    if ('at' in value) {
+      q.sampledAt = value.at;
+      for (const g of value.groups) for (const b of g.buckets) add(`${g.name}:${b.window}`, classifyAgyWindow(b.window).label,
+        'scoped', b.percent, b.resetsAt, { group: g.name, severity: b.severity });
+    } else for (const g of value.groups) for (const slot of ['primary', 'secondary'] as const) {
+      const w = g[slot];
+      if (w) add(`${g.limitId}:${slot}`, codexWindowLabel(w.windowMins, slot), slot === 'primary' ? 'session' : 'weekly', w.usedPercent, w.resetsAt);
     }
   } else if ('credits' in row) {
-      const c = row.credits.value;
-      if (c) {
-        q.detail = { kind: 'codebuddy', credits: c }; q.sampledAt = c.at;
-        ws = creditWindows(c);
-        const brief = creditBriefWindow(c);
-        if (brief?.key === 'cr:total') ws.push(brief);
-      }
-      ws.push(...codebuddyWindows(row.quota.value ?? [], -Infinity));
+    const credits = row.credits.value;
+    if (credits) {
+      q.detail = { kind: 'codebuddy', credits };
+      q.sampledAt = credits.at;
+      for (const g of credits.groups) if (g.total > 0) add(`cr:${g.kind || g.name}`, g.kind.startsWith('slice') ? '今日' : g.name,
+        'credit', clampQuotaPercent(g.used / g.total * 100), g.resetsAt ?? null);
+      if (credits.total) add('cr:total', '积分', 'credit', clampQuotaPercent((credits.used ?? 0) / credits.total * 100), null);
+    }
+    for (const m of row.quota.value ?? []) add(`cb:${m.model}`, m.model, 'scoped', m.percent, m.resetAt, { sampledAt: m.at });
   } else if (value && 'wallets' in value) {
-      const balance = value;
-      q.detail = { kind: 'dsh', balance };
-      q.windows = balance.wallets.map(w => ({ key: w.currency, kind: 'balance', label: '余额', amount: w.total, currency: w.currency,
-        usedPercent: null, rejected: false, resetsAt: null, sampledAt: q.sampledAt, severity: dshBalanceLow(balance) ? 'critical' : 'normal', unavailableReason: null }));
-      return { ...q, unavailableReason: null };
+    q.detail = { kind: 'dsh', balance: value };
+    for (const w of value.wallets) add(w.currency, '余额', 'balance', null, null, { amount: w.total, currency: w.currency,
+      severity: value.available === false || w.total <= 0 ? 'critical' : 'normal' });
   }
-  q.windows = ws.filter(w => w.percent === null || (w.percent >= 0 && w.percent <= 100)).map(w => ({ ...w, rejected: w.rejected === true, usedPercent: w.percent, sampledAt: q.sampledAt,
-    kind: w.label === '5h' ? 'session' : w.label === '本周' ? 'weekly' : family === 'kiro' ? 'monthly' : w.key.startsWith('cr:') ? 'credit' : 'scoped', unavailableReason: null }));
   if (q.windows.length) q.unavailableReason = null;
   return q;
 }
@@ -93,7 +124,7 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
   const base = (id: string, label = '') => common(id, label, now);
   const loggedOut = { status: 'loggedOut' as const, checkedAt: now, lastLoginAt: null, expiresAt: null };
   const usage = (limits: UsageInfo['limits']) => sample({ kind: 'claude' as const, info: { at: now, limits } }, now);
-  const rows: AccountRow[] = [
+  const rows: MockRow[] = [
     { ...base('default'), family: 'claude', name: 'cosyeey', plan: ledger ? 'Max' : 'Pro', active: true, delegateDefault: true,
       subscribedAt: now - 18 * D, login: { ...base('default').login, expiresAt: now + 22 * D }, quota: usage([
         { kind: 'session', percent: 71, severity: 'normal', resetsAt: now + 2 * H + 29 * 60_000 },
@@ -119,7 +150,7 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
       kiro: { method: 'builderId', proxy: 'ready', credential: 'ok', kirocli: true },
       modelMap: { custom: false, autoUpdates: true, source: 'kiro.rs' },
       quota: sample({ kind: 'kiro', info: { subscription: 'Kiro Pro', used: ledger ? 184.5 : 120, limit: 500, resetsAt: now + (ledger ? 4 : 6) * D } }, now) },
-    ...['dev.team@example.com', 'dev.team2@example.com', 'ops@example.com'].map((email, i): AccountRow => {
+    ...['dev.team@example.com', 'dev.team2@example.com', 'ops@example.com'].map((email, i): MockRow => {
       const limit = i === 2 ? 1000 : 2000;
       return { ...base(`kq${i}`), family: 'claude', name: email, plan: 'Kiro',
         kiro: { method: 'idc', proxy: 'ready', credential: 'quota', email, kirocli: true },
@@ -168,7 +199,7 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
     if (row.family !== 'codex' || !row.quota.value) continue;
     const state = row.id === 'codex-pro' ? status : ({ 'codex-5': 'failed', 'codex-6': 'expired', 'codex-7': 'resetPending' } as Record<string, string>)[row.id];
     if (state !== 'failed' && state !== 'expired' && state !== 'resetPending') continue;
-    const at = now - H;
+    const at = state === 'resetPending' ? now - 2 * 60_000 : now - H;
     const value = row.quota.value;
     value.fetchedAt = at;
     if (state === 'resetPending') value.groups[0]!.primary!.resetsAt = now - 60_000;
@@ -176,7 +207,7 @@ function initialSnapshot(params: URLSearchParams, now: number): AccountSnapshot 
   }
   const duplicates = Number(params.get('dup'));
   return {
-    revision: 1, rows: rows.filter(r => enabled(r.family)).map(r => ({ ...r, unifiedQuota: mockQuota(r) })), removed: [], displayGroups: [], apiGroups: {}, delegateDefaults: {},
+    revision: 1, rows: rows.filter(r => enabled(r.family)).map(withMockQuota), removed: [], displayGroups: [], apiGroups: {}, delegateDefaults: {},
     families: {
       claude: { ...familyState('claude'), duplicates: Number.isSafeInteger(duplicates) && duplicates > 0 ? duplicates : 0 },
       agy: familyState('agy'), codex: familyState('codex'), pi: familyState('pi'), dsh: familyState('dsh'),
@@ -191,24 +222,23 @@ export function groupOf(row: AccountRow): AccountKind {
 
 function refreshed(row: AccountRow, at: number): AccountRow {
   const login = { ...row.login, checkedAt: at };
-  switch (row.family) {
-    case 'codex': {
-      if (row.authMode === 'apiKey') return { ...row, login };
-      const primary = row.quota.value?.groups[0]?.primary;
-      const quota = codexQuota(at, row.planType ?? 'plus', ((primary?.usedPercent ?? 0) + 1) % 101,
-        row.quota.value?.groups[0]?.secondary?.usedPercent ?? 0);
-      return { ...row, login, quota };
-    }
-    case 'claude': {
-      const v = row.quota.value;
-      if (v?.kind === 'claude') return { ...row, login, quota: sample({ kind: 'claude', info: { ...v.info, at } }, at) };
-      return { ...row, login, quota: v ? sample(v, at) : row.quota };
-    }
-    case 'agy': return { ...row, login, quota: row.quota.value ? sample({ ...row.quota.value, at }, at) : { ...unknown, status: 'failed', checkedAt: at } };
-    case 'dsh': return { ...row, login, quota: row.quota.value ? sample({ ...row.quota.value, fetchedAt: at }, at) : row.quota };
-    case 'codebuddy': return { ...row, login, credits: row.credits.value ? sample({ ...row.credits.value, at }, at) : row.credits };
-    case 'pi': return { ...row, login };
+  if ('provider' in row || row.quota.status === 'unavailable') return { ...row, login };
+  const q = row.unifiedQuota;
+  if ('planType' in row) {
+    const quota = codexQuota(at, row.planType ?? 'plus', ((q.windows[0]?.usedPercent ?? 0) + 1) % 101, q.windows[1]?.usedPercent ?? 0);
+    return withMockQuota({ ...row, login, quota });
   }
+  const status = { status: 'ok' as const, checkedAt: at, fetchedAt: at };
+  if ('credits' in row && q.detail && 'credits' in q.detail) {
+    return { ...row, login, credits: status, unifiedQuota: { ...q, sampledAt: at,
+      windows: q.windows.map(w => w.kind === 'credit' ? { ...w, sampledAt: at } : w),
+      detail: { ...q.detail, credits: { ...q.detail.credits, at } } } };
+  }
+  if (q.sampledAt === null) return { ...row, login, quota: { ...unknown, status: 'failed', checkedAt: at } };
+  const detail = q.detail && 'balance' in q.detail && 'wallets' in q.detail.balance
+    ? { kind: 'dsh' as const, balance: { ...q.detail.balance, fetchedAt: at } } : q.detail;
+  return { ...row, login, quota: status, unifiedQuota: { ...q, sampledAt: at, detail,
+    windows: q.windows.map(w => ({ ...w, sampledAt: at })) } };
 }
 
 const components: ComponentList = { list: ['kiro', 'kirocli'].map((id) => ({
@@ -230,7 +260,7 @@ function kiroComponent(install: string | null): ComponentList['list'][number] {
 }
 
 type Kind = AccountFamily | 'kiro';
-function newAccount(kind: Kind, flow: LoginFlowView, id: string, at: number): AccountRow {
+function newAccount(kind: Kind, flow: LoginFlowView, id: string, at: number): MockRow {
   const base = common(id, '', at);
   const method = flow.waiting?.method;
   const provider = 'anthropic';
@@ -254,13 +284,6 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
   if (!fixture.has('dup')) fixture.set('dup', '2');
   if (!fixture.has('quota')) fixture.set('quota', 'failed');
   const state = initialSnapshot(fixture, now);
-  // 客户端会先判 15 分钟过期。让采样早于刚过去的重置点，但仍在有效期内。
-  for (const row of state.rows) {
-    if (row.family === 'codex' && row.quota.status === 'resetPending') {
-      const at = now - 2 * 60_000;
-      row.quota = { ...row.quota, checkedAt: at, fetchedAt: at, value: { ...row.quota.value, fetchedAt: at } };
-    }
-  }
   state.removed.push({ family: 'codex', kind: 'codex', id: 'codex-removed', label: '已移除的备用账号', removedAt: now - D });
   const flows = new Map<string, LoginFlowView>();
   let seq = 0;
@@ -275,7 +298,6 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     const delta: AccountDelta = { baseRevision: state.revision, revision: ++state.revision, upserts: [], removals: [], ...changes };
     for (const key of delta.removals) state.rows.splice(state.rows.indexOf(get(key)), 1);
     for (const row of delta.upserts) {
-      row.unifiedQuota = mockQuota(row);
       const i = state.rows.findIndex(r => matches(row, r));
       state.rows[i < 0 ? state.rows.length : i] = row;
     }
@@ -381,7 +403,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
           if (params.get('loginError') === '1') throw new Error('模拟登录查询失败');
           if (flow.status === 'waiting' && kind === 'codex' && !pending && !dlg) {
             const accountId = `${kind}-new-${++seq}`;
-            const row = newAccount(kind, flow, accountId, clock());
+            const row = withMockQuota(newAccount(kind, flow, accountId, clock()));
             Object.assign(flow, { status: 'done', accountId, waiting: undefined });
             const { delta } = commit({ upserts: [row] });
             if (delta) push?.({ t: 'accounts.delta', delta });

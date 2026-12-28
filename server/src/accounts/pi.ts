@@ -589,7 +589,6 @@ export class PiAccounts implements PiAccountSource {
       active: a.id === activeId,
       running: this.running(a.id),
       email,
-      quota: null,
     };
   }
 

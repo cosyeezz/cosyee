@@ -483,7 +483,7 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(db.revision).toBe(revision);
     expect(db.get(key)?.observation?.quota.value).toMatchObject({ wallets: [{ total: 3 }] });
-    expect(acc.list({ probe: false }).list[0]?.quota).toBeNull();
+    expect(acc.walletVisible(db.get(key)!, db.get(key)!.dir!)).toBe(false);
     fs.writeFileSync(file, renderApiKeyCredentials('mock-one'));
     const restored = acc.captureAccount(id);
     expect(restored()).toBe(true);

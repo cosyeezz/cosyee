@@ -10,7 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgyQuota, AgyTestResult, PriceTable } from '@cosyee/shared';
+import type { AgyTestResult } from './accounts/agy-reset-probe.js';
+import type { AgyQuota, PriceTable } from '@cosyee/shared';
 import { AccountCollector } from './accounts/account-collector.js';
 import { AgyAccounts } from './accounts/agy.js';
 import * as proxy from './proxy/runtime.js';
@@ -961,13 +962,13 @@ describe('AgyAccounts.testAccount', () => {
       expect(accountUseCount(db, key, 'operation')).toBe(1);
       fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'other@example.com' }));
       resume();
-      expect(await pending).toMatchObject({ ok: false, error: '测试已失效', quota: null });
+      expect(await pending).toMatchObject({ ok: false, error: '测试已失效' });
       await agy.waitCleanups();
       expect(accountUseCount(db, key)).toBe(0);
       expect(db.revision).toBe(revision);
       expect(db.get(key)?.observation).toBeUndefined();
       const entry = agy.list({ probe: false }).list[0]!;
-      expect(entry.quota).toBeNull();
+      expect(entry).not.toHaveProperty('quota');
       expect(entry.resetProbe?.lastTest).toBeUndefined();
     } finally {
       resume();
@@ -985,23 +986,27 @@ describe('AgyAccounts.testAccount', () => {
       at: 100, login: { status: 'loggedIn' }, email: 'list001@example.com', quota: makeQuota({ at: 100 }),
     } }]);
     const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
-    const list = () => agy.list({ probe: false }).list[0];
+    const probe = vi.spyOn(agy['resetProbe'], 'statusOf');
+    const list = () => {
+      expect(agy.list({ probe: false }).list[0]).not.toHaveProperty('quota');
+      return probe.mock.lastCall?.[2]?.snapshot;
+    };
     fs.utimesSync(file, 100, 100);
     const read = vi.spyOn(fs, 'readFileSync');
     const get = vi.spyOn(db, 'get');
     try {
-      expect(list().quota).toBeTruthy();
+      expect(list()).toBeTruthy();
       expect(read.mock.calls.filter(([p]) => p === file)).toHaveLength(1);
       expect(get).not.toHaveBeenCalled();
       fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list002@example.com' }));
       fs.utimesSync(file, 100, 100);
-      expect(list().quota).toBeNull();
+      expect(list()).toBeNull();
       fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list001@example.com' }));
-      expect(list().quota).toBeTruthy();
+      expect(list()).toBeTruthy();
       fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list001@example.com', logged_out: true }));
-      expect(list().quota).toBeNull();
+      expect(list()).toBeNull();
       fs.unlinkSync(file);
-      expect(list().quota).toBeNull();
+      expect(list()).toBeNull();
     } finally { get.mockRestore(); read.mockRestore(); agy.dispose(); }
   });
 
@@ -1017,7 +1022,7 @@ describe('AgyAccounts.testAccount', () => {
     if (mode === '停用') store.setAccountDisabled('agy', key.id, true);
     expect(db.get(key)?.observation?.quota.value).toBeTruthy();
     const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
-    try { expect(agy.list({ probe: false }).list[0].quota).toBeFalsy(); } finally { agy.dispose(); }
+    try { expect(agy['observedQuota'](key.id)).toBeFalsy(); } finally { agy.dispose(); }
   });
 
   it('同代完整采集后凭据丢失身份字段，不再展示此前身份的额度', async () => {
@@ -1028,9 +1033,9 @@ describe('AgyAccounts.testAccount', () => {
       probeStatus: async () => ({ email: null, quota: makeQuota({ at: Date.now() }) }) });
     try {
       expect(await agy.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
-      expect(agy.list({ probe: false }).list[0].quota).toBeTruthy();
+      expect(agy['observedQuota'](id)).toBeTruthy();
       fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), '{}');
-      expect(agy.list({ probe: false }).list[0].quota).toBeFalsy();
+      expect(agy['observedQuota'](id)).toBeFalsy();
     } finally { agy.dispose(); }
   });
 
@@ -1047,7 +1052,7 @@ describe('AgyAccounts.testAccount', () => {
       for (let i = 0; i < 400; i++) {
         const original = i % 2 === 0;
         fs.writeFileSync(file, JSON.stringify({ id_token_email: original ? 'race001@example.com' : 'race002@example.com' }));
-        expect(!!agy.list({ probe: false }).list[0].quota).toBe(original);
+        expect(!!agy['observedQuota'](key.id)).toBe(original);
       }
     } finally { agy.dispose(); }
   });
@@ -1096,7 +1101,11 @@ describe('AgyAccounts.testAccount', () => {
     const original = fs.readFileSync;
     const read = vi.spyOn(fs, 'readFileSync');
     const reads = () => read.mock.calls.filter(([p]) => p === file).length;
-    const shown = () => !!agy.list({ probe: false }).list[0].quota;
+    const probe = vi.spyOn(agy['resetProbe'], 'statusOf');
+    const shown = () => {
+      agy.list({ probe: false });
+      return !!probe.mock.lastCall?.[2]?.snapshot;
+    };
     try {
       // 修改时间早已过去，但变更时间就在刚才，不能算稳定。
       expect([shown(), shown(), reads()]).toEqual([true, true, 2]);
@@ -1633,14 +1642,14 @@ describe('AgyAccounts.testAccount', () => {
     expect(r1.ok).toBe(true);
     expect(r1.model).toBe('gemini-4-hydrogen-low');
     expect(r1.reply).toBe(longReply.slice(0, 200));
-    expect(r1.quota).toBeNull();
+    expect(r1).not.toHaveProperty('quota');
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ backend: 'agy', model: r1.model }), expect.objectContaining({ rawMessage: true }));
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ text: AGY_TEST_PROMPT }));
     expect(dispose).toHaveBeenCalledTimes(1);
 
     // 停用诊断不写当前值，重新启用也不能从管理器复活它。
     store.setAccountDisabled('agy', 'acc001', false);
-    expect(agy.list({ probe: false }).list[0]?.quota).toBeNull();
+    expect(agy['observedQuota']('acc001')).toBeNull();
 
     expect(accountUseCount(store.accountDb, { family: 'agy', id: 'acc001' })).toBe(0);
     agy.dispose();

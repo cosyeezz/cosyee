@@ -476,7 +476,7 @@ export class DshAccounts {
   private partition(installed: boolean, opts: { probe?: boolean } = {}): { kept: DshAccountEntry[]; hiddenIds: string[] } {
     const active = this.activeId(installed);
     const rows = this.s.list.filter(a => installed || this.place(a.id) === 'vm').map((a, idx) => {
-      const { creds, meta, c, loggedIn, quota } = this.listState(a);
+      const { creds, meta, c, loggedIn } = this.listState(a);
       if (opts.probe && creds?.authMode && this.shouldProbe(c, a.dir, creds)) void this.triggerRefresh(a.id);
       const authMode = creds?.authMode ?? meta?.method ?? null;
       return {
@@ -494,7 +494,6 @@ export class DshAccounts {
           email: authMode === 'account' ? (c?.contact ?? null) : null,
           authMode,
           baseUrl: authMode === 'apiKey' ? baseUrlDisplay(meta?.baseUrl ?? null) : null,
-          quota,
         } satisfies DshAccountEntry,
       };
     });

@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { isMainEngineId, isSafeEffortValue, normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type ModelListItem } from '@cosyee/shared';
-import { displayWindows, meterInfo, type QuotaWindow } from '../ui/sidebar/AccountQuota';
+import { displayWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
 import type { AvailQuota } from '../ui/header/accountAvail';
 import { claudeUsable } from '../ui/sidebar/accountParts';
 import { usePiModelVersions } from '../core/piModelVersions';
@@ -143,8 +143,7 @@ function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList 
       const q = unified.get(row.codebuddy.accountId);
       quotas[row.id] = q ? selectable(q) : null;
     } else if (row.quota.status === 'ok' || row.quota.status === 'resetPending') {
-      quotas[row.id] = row.unifiedQuota.family === row.family && !row.unifiedQuota.windows.length
-        ? meterInfo(row.unifiedQuota) : selectable(row);
+      quotas[row.id] = selectable(row);
     } else quotas[row.id] = null;
   }
   // 虚拟机里登录的 Kiro 账号只能用官方命令行，不能给 Claude 会话用

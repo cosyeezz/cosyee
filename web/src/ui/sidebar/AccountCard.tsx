@@ -385,7 +385,7 @@ export function AgyCardBody({ a, now }: { a: AgyAccountEntry; now: number }) {
   if (a.email && a.email !== title) facts.push({ label: '邮箱', value: a.email });
   if (a.plan) facts.push({ label: '套餐', value: a.plan });
   facts.push({ label: '委派任务', value: a.running > 0 ? `${a.running} 个执行中` : '没有执行中的' });
-  if (a.quota) facts.push({ label: '额度更新', value: formatFullTime(a.quota.at, now) });
+  if (unified?.sampledAt != null) facts.push({ label: '额度更新', value: formatFullTime(unified.sampledAt, now) });
   return (
     <Body
       brand="agy"
@@ -394,8 +394,8 @@ export function AgyCardBody({ a, now }: { a: AgyAccountEntry; now: number }) {
       plan={a.plan}
       active={a.active}
       status={a.active ? '新委派使用' : '可切换'}
-      quota={a.quota && !!unified?.windows.length
-        ? <AgyQuotaView quota={a.quota} now={now} />
+      quota={!!unified?.windows.length
+        ? <AgyQuotaView now={now} />
         : <span className="cz-acctq__hint">暂无额度信息</span>}
       facts={facts}
     />
@@ -411,11 +411,11 @@ export function CodexCardBody({ a, now }: { a: CodexAccountEntry; now: number })
   if (a.authMode) facts.push({ label: '登录方式', value: a.authMode === 'apiKey' ? 'API Key' : 'ChatGPT 账号' });
   if (plan && plan !== 'API Key') facts.push({ label: '套餐', value: plan });
   facts.push({ label: '委派任务', value: a.running > 0 ? `${a.running} 个执行中` : '没有执行中的' });
-  if (a.quota) facts.push({ label: '额度更新', value: formatFullTime(a.quota.fetchedAt, now) });
+  if (unified?.sampledAt != null) facts.push({ label: '额度更新', value: formatFullTime(unified.sampledAt, now) });
   const quota = a.authMode === 'apiKey'
     ? <span className="cz-acctq__hint">按量计费（API Key）</span>
-    : a.quota && !!unified?.windows.length
-      ? <CodexQuotaView quota={a.quota} now={now} />
+    : !!unified?.windows.length
+      ? <CodexQuotaView now={now} />
       : <span className="cz-acctq__hint">暂无额度信息</span>;
   return (
     <Body
@@ -447,7 +447,7 @@ export function CodeBuddyCardBody({ a, now }: { a: CodeBuddyAccountEntry; now: n
       plan={a.plan}
       active={a.active}
       status={a.active ? '新委派使用' : '可切换'}
-      quota={<CodeBuddyQuotaView quota={a.quota} credits={a.credits} now={now} />}
+      quota={<CodeBuddyQuotaView now={now} />}
       facts={facts}
     />
   );

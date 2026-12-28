@@ -1,10 +1,27 @@
-import type { AccountFamily, AccountRow, ApiModelMap, CodeBuddyCredits, SubagentAccountOption } from '@cosyee/shared';
+import type { AccountFamily, AccountQuota, AccountRow, AgyQuota, ApiModelMap, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexQuota, DshQuota, KiroBalance, SubagentAccountOption, UsageInfo } from '@cosyee/shared';
 import type { AccountObservation } from '../account-observation.js';
 import type { AccountRecord } from '../database.js';
 import type { KiroProjection } from '../subagent-accounts.js';
 
 export type Row<F extends AccountFamily> = Extract<AccountRow, { family: F }>;
-export type QuotaValue = NonNullable<AccountRow['quota']['value']>;
+interface Values {
+  claude: { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
+  agy: AgyQuota;
+  codex: CodexQuota;
+  codebuddy: CodeBuddyQuotaObserved[];
+  dsh: DshQuota;
+  pi: never;
+}
+export type QuotaValue = Values[AccountFamily];
+export type Sample<T = QuotaValue> =
+  | (Extract<AccountQuota, { fetchedAt: number }> & { value: T })
+  | (Extract<AccountQuota, { fetchedAt: null }> & { value: null });
+
+/** 整帧与增量共用白名单，原始样本只留在观测中。 */
+export function quotaStatus(q: AccountQuota): AccountQuota {
+  const { status, checkedAt, fetchedAt, fullAt } = q;
+  return { status, checkedAt, fetchedAt, ...(fullAt !== undefined && { fullAt }) } as AccountQuota;
+}
 export const unavailableQuota = { status: 'unavailable', value: null, checkedAt: null, fetchedAt: null } as const;
 
 type Common = Omit<Pick<AccountRow, keyof AccountRow>, 'family' | 'quota' | 'unifiedQuota'>;
@@ -27,7 +44,7 @@ export interface AccountSource<F extends AccountFamily> {
   unlogged?: 'exclude' | 'preferLogged';
   delegateRequiresLogin?: boolean;
   resetProbe?: boolean;
-  parseQuota?(value: QuotaValue, old: QuotaValue | null): NonNullable<Row<F>['quota']['value']>;
+  parseQuota?(value: QuotaValue, old: QuotaValue | null): Values[F];
   parseCredits?(value: CodeBuddyCredits): CodeBuddyCredits;
   authModes?: readonly NonNullable<AccountObservation['authMode']>[];
   maskQuota?(o: AccountObservation): boolean;

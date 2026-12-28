@@ -4,7 +4,8 @@
 import type {
   AccountRow,
   AgyQuota,
-  CodeBuddyAccountEntry,
+  CodeBuddyCredits,
+  CodeBuddyQuotaObserved,
   CodexQuota,
   DshQuota,
   KiroBalance,
@@ -213,7 +214,7 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
 
 /** 5. CodeBuddy：积分 + 按模型观测额度 → 统一额度窗口（今日切片排最前；模型观测额度到点保留并标 expired） */
 export function codebuddyQuotaToUnified(
-  entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> | null | undefined,
+  entry: { credits?: CodeBuddyCredits; quota?: CodeBuddyQuotaObserved[] } | null | undefined,
   now = Date.now(),
   opts?: { mode?: 'detail' | 'brief' },
 ): UnifiedQuotaSnapshot {
@@ -345,15 +346,16 @@ export function piQuotaToUnified(): UnifiedQuotaSnapshot {
   return { family: 'pi', windows: [], sampledAt: null, unavailableReason: 'unsupported' };
 }
 
-export function subscriptionQuota(row: Pick<Extract<AccountRow, { family: 'claude' }>, 'family' | 'quota' | 'kiro' | 'api'>, now: number) {
-  const value = row.quota.value;
+export function subscriptionQuota(row: Pick<Extract<AccountRow, { family: 'claude' }>, 'family' | 'quota' | 'kiro' | 'api'>,
+  sample: import('./sources/types.js').QuotaValue | null, now: number) {
+  const value = sample && 'kind' in sample ? sample : null;
   if (row.kiro) return kiroQuotaToUnified(value?.kind === 'kiro' ? value.info : null, now,
     { vm: row.kiro.vm, sampledAt: row.quota.fetchedAt });
   if (!row.api) return claudeQuotaToUnified(value?.kind === row.family ? value.info : null, now);
   return { family: row.family, windows: [], sampledAt: null, unavailableReason: 'unsupported' } as UnifiedQuotaSnapshot;
 }
 
-export function buddyQuota(entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'>, now: number) {
+export function buddyQuota(entry: { credits?: CodeBuddyCredits; quota?: CodeBuddyQuotaObserved[] }, now: number) {
   const result = codebuddyQuotaToUnified(entry, now);
   // 有分组无今日切片时，看板还需要总进度，详情仍只列分组。
   const credits = entry.credits;

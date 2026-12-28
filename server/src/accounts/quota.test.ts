@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AgyQuota, CodeBuddyAccountEntry, DshQuota, KiroBalance, UsageInfo } from '@cosyee/shared';
+import type { AgyQuota, DshQuota, KiroBalance, UsageInfo } from '@cosyee/shared';
 import {
   agyQuotaToUnified,
   claudeQuotaToUnified,
@@ -40,6 +40,11 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     const unified = claudeQuotaToUnified(parsed, NOW);
     expect(unified.unavailableReason).toBeNull();
     expect(unified.sampledAt).toBe(NOW);
+    const prior = claudeQuotaToUnified({ at: NOW - 123, limits: [
+      { kind: 'session', percent: 42, resetsAt: NOW - 1, severity: 'critical' },
+    ] }, NOW);
+    expect(prior.sampledAt).toBe(NOW - 123);
+    expect(prior.windows).toMatchObject([{ sampledAt: NOW - 123, unavailableReason: 'expired', rejected: false }]);
     expect(unified.windows.map((w) => [w.kind, w.label, w.usedPercent, w.severity, w.resetsAt])).toEqual([
       ['session', '5h', 74, 'normal', NOW + 2 * H],
       ['weekly', '本周', 75, 'warning', NOW + 5 * D],
@@ -77,7 +82,13 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       value: '75 / 100',
     }]);
 
-    // 边界：89 warning, 90 critical, 100 critical
+    expect(kiroQuotaToUnified({ ...bal, used: 74 }, NOW).windows[0]?.severity).toBe('normal');
+    for (const [used, limit] of [[0, 0], [1, 0], [0, -1], [-1, 10], [NaN, 10], [Infinity, 10], [1, Infinity], [1, NaN]]) {
+      expect(kiroQuotaToUnified({ ...bal, used, limit }, NOW).windows).toEqual([]);
+    }
+    for (const [used, usedPercent] of [[0, 0], [2.5, 25], [10, 100], [12, 100]]) {
+      expect(kiroQuotaToUnified({ ...bal, used, limit: 10 }, NOW).windows[0]).toMatchObject({ usedPercent, value: `${used} / 10` });
+    }
     expect(kiroQuotaToUnified({ ...bal, used: 89 }, NOW).windows[0]?.severity).toBe('warning');
     expect(kiroQuotaToUnified({ ...bal, used: 90 }, NOW).windows[0]?.severity).toBe('critical');
     expect(kiroQuotaToUnified({ ...bal, used: 100 }, NOW).windows[0]?.severity).toBe('critical');
@@ -193,7 +204,15 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
   });
 
   it('5. CodeBuddy：合成原始数据转换前后对照（今日切片排最前、到点模型保留并标记，看板接口去掉）', () => {
-    const entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> = {
+    const credits = { at: NOW, credits: 5226.09, total: 7117, used: 1890.91, groups: [
+      { kind: 'plan_base', name: '套餐基础积分', total: 500, used: 340.31, remain: 159.69 },
+      { kind: 'plan_bonus', name: '套餐赠送积分', total: 0, used: 0, remain: 0 },
+      { kind: 'benefit', name: '平台奖励积分', total: 6617, used: 1550.6, remain: 5066.4 },
+    ] };
+    expect(codebuddyQuotaToUnified({ credits }, NOW).windows.map(w => [w.label, w.usedPercent])).toEqual([['套餐', 68], ['奖励', 23]]);
+    expect(codebuddyQuotaToUnified({ credits }, NOW, { mode: 'brief' }).windows).toMatchObject([{ label: '积分', usedPercent: 27 }]);
+    expect(codebuddyQuotaToUnified({ credits: { ...credits, total: undefined } }, NOW, { mode: 'brief' }).windows).toEqual([]);
+    const entry: NonNullable<Parameters<typeof codebuddyQuotaToUnified>[0]> = {
       credits: {
         credits: 200,
         total: 1000,

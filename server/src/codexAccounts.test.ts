@@ -693,7 +693,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(readRateLimits).not.toHaveBeenCalled();
     const { service, scheduler } = bindService(acc);
     try {
-      await vi.waitFor(() => expect(acc.list({ probe: false }).list[0]?.quota)
+      await vi.waitFor(() => expect(acc['observedQuota']('default'))
         .toMatchObject({ groups: [{ primary: { usedPercent: 23 } }] }));
       expect(readRateLimits).toHaveBeenCalledOnce();
       expect(enabled).toHaveBeenCalledOnce();
@@ -777,10 +777,10 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
 
     // 同刻首个观测保留，列表直接读下一次较新的推送。
     acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 60 } } });
-    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(12);
+    expect(acc['observedQuota']('default')?.groups[0]?.primary?.usedPercent).toBe(12);
     advance(1);
     acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 55, windowDurationMins: 300, resetsAt: 1760000000 } } });
-    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(55);
+    expect(acc['observedQuota']('default')?.groups[0]?.primary?.usedPercent).toBe(55);
 
     // 缓存新鲜时：list({ refresh: true }) 强制重新探测账号与额度
     advance(1_000);
@@ -1006,7 +1006,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(saved.generation).toBe(before.generation + 1);
     const row = new AccountSnapshotIndex(db.snapshot()).snapshot().rows.find(r => r.family === key.family && r.id === key.id);
     expect(row).toMatchObject({
-      active: true, email: 'new@example.com', login: { status: 'loggedIn', lastLoginAt: null }, quota: { value: null },
+      active: true, email: 'new@example.com', login: { status: 'loggedIn', lastLoginAt: null }, unifiedQuota: { windows: [] },
     });
     expect(JSON.stringify(row)).not.toMatch(/ws-new|secret-|loginId|keyHint|[a-f0-9]{64}/);
     const checkedAt = advance(10);
@@ -1056,7 +1056,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(db.get(key)?.observation?.quota).toEqual({ status: 'unknown', checkedAt: null, fetchedAt: null, value: null });
     expect(row).toMatchObject({
       authMode: 'apiKey', login: { status: 'loggedIn', lastLoginAt: null },
-      quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+      quota: { status: 'unavailable', checkedAt: null, fetchedAt: null }, unifiedQuota: { windows: [] },
     });
     expect(db.get(key)?.generation).toBe(2);
     expect(db.get(key)?.identityHash).toMatch(/^[0-9a-f]{64}$/);
@@ -1086,7 +1086,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const first = db.get(key)!;
     advance(10);
     acc.noteRateLimits(key.id, limits(32), first.generation);
-    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(32);
+    expect(acc['observedQuota'](key.id)?.groups[0]?.primary?.usedPercent).toBe(32);
     advance(10);
     db.write([{ op: 'observe', key, generation: first.generation, value: {
       at: 1_700_000_000_020, login: { status: 'loggedIn', lastLoginAt: 300, expiresAt: 500 }, name: 'previous',
@@ -1121,7 +1121,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(db.revision).toBe(revision + 1);
       const entry = acc.list({ probe: false }).list[0];
       if (mode === '退出') expect(entry).toBeUndefined();
-      else expect(entry?.quota).toBeNull();
+      else expect(acc['observedQuota'](key.id)).toBeNull();
       await observe();
       expect(db.get(key)?.generation).toBe(next.generation);
     } finally {
@@ -1155,7 +1155,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const revision = db.revision;
     acc.noteRateLimits(key.id, limits(44), gen, 1_700_000_000_025);
     expect(db.revision).toBe(revision);
-    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(14);
+    expect(acc['observedQuota'](key.id)?.groups[0]?.primary?.usedPercent).toBe(14);
     acc.dispose();
   });
 
@@ -1257,7 +1257,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     acc.noteRateLimits(key.id, limits, gen);
     const visible = () => new AccountSnapshotIndex(db.snapshot(), { now: () => advance(0) })
       .snapshot().rows.find(r => r.family === key.family && r.id === key.id);
-    expect(visible()?.quota).toMatchObject({ status: 'ok', value: { groups: [{ primary: { usedPercent: 41 } }] } });
+    expect(visible()).toMatchObject({ quota: { status: 'ok' }, unifiedQuota: { windows: [{ usedPercent: 41 }] } });
     const revision = db.revision;
     for (const raw of ['{', '{"auth_mode":"apikey"}', '{"auth_mode":"chatgpt","tokens":{"id_token":"bad"}}']) {
       fs.writeFileSync(path.join(dir, 'auth.json'), raw);
@@ -1273,15 +1273,15 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(acc.supportsSnapshotRefresh(key.id)).toBe(false);
     expect(db.get(key)?.observation?.quota).toEqual({ status: 'unknown', checkedAt: null, fetchedAt: null, value: null });
     expect(visible()).toMatchObject({
-      authMode: 'apiKey', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+      authMode: 'apiKey', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null }, unifiedQuota: { windows: [] },
     });
     advance(1);
     writeChatgptAuth(dir, 'another@example.com', 'ws-next');
     await acc.observeLocalLogin(key.id, gen + 1, signal);
     expect(db.get(key)?.generation).toBe(gen + 2);
     acc.noteRateLimits(key.id, limits, gen);
-    expect(visible()).toMatchObject({ email: 'another@example.com', quota: { status: 'unknown', value: null } });
-    expect(acc.list({ probe: false }).list.find(r => r.id === key.id)?.quota).toBeNull();
+    expect(visible()).toMatchObject({ email: 'another@example.com', quota: { status: 'unknown' }, unifiedQuota: { windows: [] } });
+    expect(acc['observedQuota'](key.id)).toBeNull();
     advance(1);
     acc.noteRateLimits(key.id, limits, gen + 2);
     expect(visible()?.quota.status).toBe('ok');
@@ -1380,7 +1380,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
         }
         if (mode === '换号' || mode === '本地观察先提交') {
           expect(db.get(key)).toMatchObject({ generation: 2, observation: { email: 'second@example.com', quota: { value: null } } });
-          expect(acc.list({ probe: false }).list[0]?.quota).toBeNull();
+          expect(acc['observedQuota'](key.id)).toBeNull();
         }
       }
     } finally {
@@ -1570,7 +1570,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(same()).toBe(true);
       const entry = acc.list({ probe: false }).list.find(r => r.id === key.id);
       // 换回原身份后，只要库中仍有同身份观测，重启后也应可见。
-      expect(entry?.quota?.groups[0]?.primary?.usedPercent).toBe(25);
+      expect(entry).not.toHaveProperty('quota');
+      expect(acc['observedQuota'](key.id)?.groups[0]?.primary?.usedPercent).toBe(25);
       advance(10);
       acc.noteRateLimits(key.id, update, 1);
       expect(record).toHaveBeenCalledTimes(1);
@@ -1804,7 +1805,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       const at = row.observation!.quota.checkedAt! + 1;
       store.accountDb.write([{ op: 'observe', key, generation: row.generation,
         value: { at, quota: parseCodexRateLimits(limits(77), at) } }]);
-      expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(77);
+      expect(acc['observedQuota'](key.id)?.groups[0]?.primary?.usedPercent).toBe(77);
       expect(readRateLimits).toHaveBeenCalledTimes(3);
     } finally { acc.dispose(); }
   });
@@ -1837,7 +1838,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       await vi.waitFor(() => expect(purge.accountUseCount(db, key)).toBe(0));
       expect(db.revision).toBe(revision);
       expect(db.get(key)?.observation?.quota.value).toBeNull();
-      expect(acc.list({ probe: false }).list[0]?.quota).toBeNull();
+      expect(acc['observedQuota'](key.id)).toBeNull();
     } finally {
       resume();
       acc.dispose();

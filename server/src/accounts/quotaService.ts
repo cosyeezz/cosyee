@@ -108,8 +108,7 @@ export class QuotaService {
     if (!source || source.generation !== generation) return;
     const { row } = source;
     if (row.family !== key.family || row.api || row.kiro || row.disabled || at <= (row.quota.checkedAt ?? -1)) return;
-    const prev = row.quota.value;
-    const info = mergeClaudeEvent(prev?.kind === key.family ? prev.info : null, ev, at);
+    const info = mergeClaudeEvent(this.accounts.previousUsage(key), ev, at);
     if (info) this.accounts.noteUsage(id, info, generation);
   }
 }

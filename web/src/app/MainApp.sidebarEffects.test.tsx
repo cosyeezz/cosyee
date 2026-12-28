@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountRow, AccountSnapshot, ServerMsg, SessionActivity, SessionSummary, SessionUsage, SubagentCost, UsageInfo } from '@cosyee/shared';
+import type { AccountSnapshot, ServerMsg, SessionActivity, SessionSummary, SessionUsage, SubagentCost, UsageInfo } from '@cosyee/shared';
 import { api, socket } from '../core/api';
 import { AppShell, type AppShellProps } from '../ui/layout/AppShell';
 import type { ContextPanelProps } from '../ui/context/ContextPanel';
@@ -11,7 +11,7 @@ import * as proxy from '../ui/app/ProxyLeakNotice';
 import { notifyPiModelsSaved } from '../core/piModelVersions';
 import { accountStore } from '../core/accounts';
 import { hasOpenLayer } from '../ui/sidebar/useDismiss';
-import { mockQuota } from '../dev/accountSnapshotMock';
+import { withMockQuota, type MockRow as AccountRow } from '../dev/accountSnapshotMock';
 import { engineApi } from '../engine/client';
 import * as data from './useEngineData';
 import { Composer } from '../ui/composer/Composer';
@@ -107,7 +107,7 @@ describe('主会话轮末额度', () => {
   const ring = () => host.querySelector<HTMLButtonElement>('.cz-usage__btn');
   const update = (row: AccountRow) => {
     const baseRevision = accountStore.getSnapshot()!.revision;
-    return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [{ ...row, unifiedQuota: mockQuota(row) }], removals: [] } });
+    return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [withMockQuota(row)], removals: [] } });
   };
   async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false) {
     vi.setSystemTime(now);
@@ -120,7 +120,7 @@ describe('主会话轮末额度', () => {
     vi.spyOn(socket, 'on').mockImplementation(fn => { listeners.add(fn); return () => { listeners.delete(fn); }; });
     const state = { installed: true, duplicates: 0 };
     const snapshot: AccountSnapshot = {
-      revision: 1, rows: rows.map(row => ({ ...row, unifiedQuota: row.unifiedQuota.windows.length ? row.unifiedQuota : mockQuota(row) })), removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
+      revision: 1, rows: rows.map(row => row.unifiedQuota.windows.length ? row : withMockQuota(row)), removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
       families: { claude: state, agy: state, codex: state, dsh: state, pi: state,
         codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } },
     };
@@ -363,7 +363,7 @@ describe('主会话轮末额度', () => {
     expect(usage.mock.calls).toEqual([['s1']]);
     expect(ring()?.title).toContain('43%');
     await update(claude(51));
-    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [{ ...claude(97), unifiedQuota: mockQuota(claude(97)) }], removals: [] } });
+    await emit({ t: 'accounts.delta', delta: { baseRevision: 1, revision: 2, upserts: [withMockQuota(claude(97))], removals: [] } });
     expect(ring()?.title).toContain('51%');
     await act(async () => finish());
     expect(ring()?.title).toContain('51%');

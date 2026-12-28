@@ -33,7 +33,7 @@ const codex = {
   place: 'host', unifiedQuota: { family: 'codex', windows: [], sampledAt: null, unavailableReason: 'no_data' },
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn', checkedAt: at, expiresAt: null, lastLoginAt: at },
-  family: 'codex', authMode: 'chatgpt', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+  family: 'codex', authMode: 'chatgpt', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null },
 } satisfies AccountRow;
 
 const state = { installed: true, duplicates: 0 };

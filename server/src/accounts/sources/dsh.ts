@@ -1,4 +1,4 @@
-import type { AccountSource, Row } from './types.js';
+import { quotaStatus, type AccountSource } from './types.js';
 import type { DshQuota } from '@cosyee/shared';
 import { dshQuotaToUnified } from '../quota.js';
 import { amount, bool, check, list, nullable, record, text, time, unsafeSubagentText } from './validation.js';
@@ -25,8 +25,8 @@ export const dsh: AccountSource<'dsh'> = {
     const family = dsh.family;
     const email = o.email ?? null;
     return {
-      ...common, family, email, quota: o.quota as Row<'dsh'>['quota'], origin: o.origin ?? null,
-      unifiedQuota: dshQuotaToUnified({ quota: (o.quota as Row<'dsh'>['quota']).value, baseUrl: o.origin }),
+      ...common, family, email, quota: quotaStatus(o.quota), origin: o.origin ?? null,
+      unifiedQuota: dshQuotaToUnified({ quota: o.quota.value as DshQuota | null, baseUrl: o.origin }),
       authMode: o.authMode === 'chatgpt' ? null : o.authMode ?? null,
     };
   },

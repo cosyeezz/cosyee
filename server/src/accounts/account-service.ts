@@ -320,6 +320,8 @@ export class AccountService implements AccountSnapshots {
     this.deps.onGenerationChange?.(key, identityChanged, kiro);
   }
 
+  previousUsage(key: AccountKey) { return this.ready().previousUsage(key); }
+
   quotaSource(key: AccountKey) {
     if (!this.available()) return;
     const target = this.targets.get(token(key));

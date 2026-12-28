@@ -1591,12 +1591,6 @@ export interface AccountLastTest {
   error?: string;
 }
 
-/** Antigravity 账号「测试连通性」单次结果 */
-export interface AgyTestResult extends AccountTestResult {
-  /** 测试后回读的最新额度 */
-  quota?: AgyQuota | null;
-}
-
 export type ResetProbeState = 'idle' | 'waiting' | 'sending' | 'checking' | 'warn';
 export type ResetProbeWindow = '5h' | 'weekly';
 
@@ -1657,8 +1651,6 @@ export interface AgyAccountEntry {
   running: number;
   /** 登录的 Google 账号邮箱（优先读自令牌文件，探测结果可作补充，不落盘）；读不到为 null。没起备注名时用它当标题 */
   email?: string | null;
-  /** 各组模型的额度（有存活委派进程时直接读其 language server，无进程时后台探测）；还没读到 / 读取失败为 null */
-  quota?: AgyQuota | null;
   /** 重置探测调度状态（开启或有最近测试记录时下发） */
   resetProbe?: AgyResetProbeStatus;
 }
@@ -1760,8 +1752,6 @@ export interface PiAccountEntry {
   running: number;
   /** 登录的邮箱（能从令牌里读到才有）；读不到为 null */
   email?: string | null;
-  /** 恒为 null：Pi 没有额度接口（字段保留，与其它后端的账号卡片一致） */
-  quota?: null;
   /** 最近一次测试连通性结果摘要 */
   lastTest?: AccountLastTest;
 }
@@ -1832,8 +1822,6 @@ export interface CodexAccountEntry {
   authMode?: 'chatgpt' | 'apiKey' | null;
   /** 套餐类型原始值（同 quota.planType）；还没读到为 null */
   planType?: string | null;
-  /** 限额；还没读到 / 读取失败 / API Key 账号为 null */
-  quota?: CodexQuota | null;
   /** 重置探测调度状态（仅 Codex 订阅账号下发） */
   resetProbe?: ResetProbeStatus;
   /** 最近一次测试连通性结果摘要 */
@@ -1883,13 +1871,6 @@ export interface CodeBuddyAccountEntry {
   nickname?: string | null;
   /** 怎么加进来的：复制本机登录 / 网页登录；旧数据没有 */
   source?: CodeBuddyLoginMethod | null;
-  /**
-   * 额度：CodeBuddy 没有查询额度的接口，这里是委派时从用量帧里观测到的各计费模型已用百分比（最近一次，只在内存里）；
-   * 还没观测到为空数组。
-   */
-  quota?: CodeBuddyQuotaObserved[];
-  /** WorkBuddy 积分余额快照（来自积分接口，节流刷新）；还没查到为空 */
-  credits?: CodeBuddyCredits;
   /** 最近一次测试连通性结果摘要 */
   lastTest?: AccountLastTest;
 }
@@ -2003,8 +1984,6 @@ export interface DshAccountEntry {
   authMode?: DshLoginMethod | null;
   /** API Key 账号的自定义 Base URL（只显示 origin）；官方地址为 null */
   baseUrl?: string | null;
-  /** 余额；还没读到 / 读取失败 / 自定义 Base URL 为 null */
-  quota?: DshQuota | null;
   /** 最近一次测试连通性结果摘要 */
   lastTest?: AccountLastTest;
 }

@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { AccountDedupeResult, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
+import type { AccountDedupeResult, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AccountTestResult } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../cli/process.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { agyAccountsRoot, pathKey } from '../paths.js';
@@ -22,7 +22,7 @@ import type { AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './agy-env.js';
-import { agyQuotaToSnapshot } from './agy-reset-probe.js';
+import { agyQuotaToSnapshot, type AgyTestResult } from './agy-reset-probe.js';
 import { readResetSample, ResetProbeScheduler } from './reset-probe.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
 import { hashEmail, lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, retrySilently, cleanupEmptyAccountDirs, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
@@ -663,7 +663,6 @@ export class AgyAccounts {
           isDefault: false,
           running: this.deps.running?.(a.id) ?? 0,
           email: !vm ? email ?? c?.email ?? null : c?.email ?? null,
-          quota,
         } satisfies AgyAccountEntry,
       };
     });
@@ -1296,8 +1295,8 @@ export class AgyAccounts {
    * 起 agy acp → initialize → session/new → 挑最便宜的 Gemini 组低强度模型 → session/set_model →
    * 发固定英文短问候 → 收集回复并回读最新额度 → 杀进程并清理 conversations/brain 垃圾。
    */
-  testAccount(id: string, signal?: AbortSignal): Promise<AgyTestResult> {
-    return this.runTestAccount(id, true, signal);
+  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
+    return this.runTestAccount(id, true, signal).then(({ quota: _quota, ...result }) => result);
   }
 
   private runTestAccount(id: string, manual: boolean, caller?: AbortSignal): Promise<AgyTestResult> {

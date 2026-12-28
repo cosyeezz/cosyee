@@ -208,7 +208,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     writeResetProbeEnabled(dir, true);
     const left = allocateStagingDir({ root: vmAccountRoot('codex'), family: 'codex', db: store.accountDb });
     acc = create();
-    expect(acc.list({ probe: false }).list[0].quota).toEqual(old?.quota.value);
+    expect(acc['observedQuota'](acc.list({ probe: false }).list[0].id)).toEqual(old?.quota.value);
     resolveCodex.mockClear();
     readRateLimits.mockClear();
     acc.init();

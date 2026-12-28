@@ -90,7 +90,7 @@ describe.skipIf(!live)('DeepSeek Harness 真机冒烟（COSYEE_DSH_LIVE=1）', (
     expect(acc.loggedIn(accountId)).toBe(true);
     await acc.triggerRefresh(accountId);
     const entry = acc.list().list[0]!;
-    console.log('LIVE account', JSON.stringify({ loggedIn: entry.loggedIn, baseUrl: entry.baseUrl, hasQuota: !!entry.quota }));
+    console.log('LIVE account', JSON.stringify({ loggedIn: entry.loggedIn, baseUrl: entry.baseUrl }));
     expect(entry.loggedIn).toBe(true);
     expect(be.availability?.()).toEqual({ ok: true });
 

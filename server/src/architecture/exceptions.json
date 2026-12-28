@@ -184,11 +184,6 @@
       "reason": "按快照账号族匹配五类悬浮卡片与对应的强类型列表，Pi 无额度卡片"
     },
     {
-      "file": "web/src/ui/sidebar/AccountQuota.tsx",
-      "count": 1,
-      "reason": "Codex 原生限额分组名在单组时省略"
-    },
-    {
       "file": "web/src/ui/sidebar/SessionCard.tsx",
       "count": 1,
       "reason": "旧会话卡片省略 Claude 标签，与当前默认账号无关"

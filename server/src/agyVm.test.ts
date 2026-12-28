@@ -225,8 +225,10 @@ describe('虚拟机账号不启动本机 agy', () => {
     expect(h.accounts.supportsSnapshotRefresh('aaaa1111')).toBe(true);
     expect(await h.accounts.refreshSnapshot('aaaa1111', generation, new AbortController().signal, true)).toBe(true);
     expect(h.vmQuota).toHaveBeenCalledWith('aaaa1111', expect.anything(), true);
-    expect(h.accounts.list().list[0]!.quota).toEqual(quota);
-    expect(await h.accounts.testAccount('aaaa1111')).toMatchObject({ ok: true, quota });
+    expect(h.accounts['observedQuota']('aaaa1111')).toEqual(quota);
+    const result = await h.accounts.testAccount('aaaa1111');
+    expect(result.ok).toBe(true);
+    expect(result).not.toHaveProperty('quota');
     expect(h.vmTest).toHaveBeenCalledTimes(1);
     expect(() => h.accounts.setResetProbe('aaaa1111', true)).toThrow(/不支持重置探测/);
     try { h.accounts.runResetProbe('aaaa1111'); } catch { /* 没开启时报错即可 */ }
@@ -242,7 +244,7 @@ describe('虚拟机账号不启动本机 agy', () => {
     expect(await refresh()).toBe(true);
     h.vmQuota.mockResolvedValue(null);
     expect(await refresh()).toBe(false);
-    expect(h.accounts.list().list[0]!.quota).toEqual(quota);
+    expect(h.accounts['observedQuota']('aaaa1111')).toEqual(quota);
   });
 
   it('同一服务列出两处账号，默认按添加顺序', async () => {

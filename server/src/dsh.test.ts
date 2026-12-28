@@ -700,10 +700,11 @@ describe('DshAccounts', () => {
     // 校验请求的 key 只在 Authorization 头里
     expect(plat.calls.every((c) => !c.url.includes(API_KEY))).toBe(true);
 
-    await until(() => acc.list().list[0]?.quota != null);
+    await until(() => acc['listState'](a).quota != null);
     const list = acc.list();
     expect(list.list[0]).toMatchObject({ id, label: '主力', loggedIn: true, active: true, authMode: 'apiKey', baseUrl: null, email: null, plan: null });
-    expect(list.list[0]!.quota?.wallets).toEqual([{ currency: 'CNY', total: 8, granted: 1, toppedUp: 7 }]);
+    expect(list.list[0]).not.toHaveProperty('quota');
+    expect(acc['listState'](a).quota?.wallets).toEqual([{ currency: 'CNY', total: 8, granted: 1, toppedUp: 7 }]);
     expect(JSON.stringify(list)).not.toContain(API_KEY);
     expect(acc.activeAccount()).toEqual({ id, dir: a.dir, label: '主力' });
     expect(acc.activeLoggedIn()).toBe(true);
@@ -726,7 +727,8 @@ describe('DshAccounts', () => {
     const a = store.state.dshAccounts.list[0]!;
     expect(readDshAccountMeta(a.dir)).toEqual({ method: 'apiKey', baseUrl: 'https://relay.example.com/v1' });
     await new Promise((r) => setTimeout(r, 30));
-    expect(acc.list().list[0]).toMatchObject({ loggedIn: true, baseUrl: 'relay.example.com', quota: null });
+    expect(acc.list().list[0]).toMatchObject({ loggedIn: true, baseUrl: 'relay.example.com' });
+    expect(acc['listState'](store.state.dshAccounts.list[0]!).quota).toBeNull();
     const sess = path.join(tmp, 'sess-baseurl');
     fs.mkdirSync(sess);
     expect(fs.readFileSync((await patchArgs(a.dir, sess, {}, ''))[3]!, 'utf8')).toContain('https://relay.example.com/v1');
@@ -769,12 +771,14 @@ describe('DshAccounts', () => {
     expect(stateText).not.toContain('138****0000');
     expect(stateText).not.toContain('someone@example.com');
 
-    await until(() => acc.list().list[0]?.quota != null);
+    acc.list(); // 首次列出触发后台钱包采集，列表本身不再携带余额。
+    await until(() => acc['listState'](store.state.dshAccounts.list[0]!).quota != null);
     const e = acc.list().list[0]!;
     expect(e).toMatchObject({ loggedIn: true, authMode: 'account', email: '138****0000', baseUrl: null });
-    expect(e.quota?.wallets).toEqual([{ currency: 'CNY', total: 25, granted: 5, toppedUp: 20 }]);
+    const wallet = acc['listState'](store.state.dshAccounts.list[0]!).quota;
+    expect(wallet?.wallets).toEqual([{ currency: 'CNY', total: 25, granted: 5, toppedUp: 20 }]);
     expect(JSON.stringify(acc.list())).not.toContain(TOKEN);
-    expect(store.accountDb.get({ family: 'dsh', id: a.id })?.observation?.quota.value).toEqual(e.quota);
+    expect(store.accountDb.get({ family: 'dsh', id: a.id })?.observation?.quota.value).toEqual(wallet);
 
     // 同一身份再登录：失败且不加账号
     const l2 = login.start({ method: 'account' });
@@ -824,24 +828,24 @@ describe('DshAccounts', () => {
     const view = () => service.snapshot().rows.find(r => r.id === key.id)!;
     try {
       expect(await refresh()).toBe(true);
-      expect(view().quota.value).not.toBeNull();
+      expect(view().unifiedQuota.windows.length).toBeGreaterThan(0);
       const proof = db.get(key)!.observation!.walletCredential!;
       expect(JSON.stringify([service.snapshot(), broadcast.mock.calls]).includes(proof)).toBe(false);
       broadcast.mockClear();
       if (mode === '轮换') {
         write('rotated');
-        expect.soft(view().quota.value).toBeNull();
+        expect.soft(view().unifiedQuota.windows).toEqual([]);
         db.write([{ op: 'patch', key, patch: { label: 'changed' } }]);
       } else {
         if (mode === '回拨异身份') now -= 3600_000;
         plat.extra.push(url => url.pathname.endsWith('/current') ? ok({ id: 'other' }) : undefined);
         expect(await refresh()).toBe(false);
       }
-      expect(acc.list({ probe: false }).list[0].quota).toBeNull();
-      expect(view().quota.value).toBeNull();
+      expect(acc.list({ probe: false }).list[0]).not.toHaveProperty('quota');
+      expect(view().quota.fetchedAt).toBeNull();
       expect(view().unifiedQuota.windows).toEqual([]);
       expect(broadcast.mock.calls.at(-1)?.[0].delta.upserts).toContainEqual(expect.objectContaining({ id: key.id,
-        quota: expect.objectContaining({ value: null }), unifiedQuota: expect.objectContaining({ windows: [] }) }));
+        quota: expect.objectContaining({ fetchedAt: null }), unifiedQuota: expect.objectContaining({ windows: [] }) }));
     } finally { service.stop(); await scheduler.shutdown(); }
   });
 
@@ -877,7 +881,7 @@ describe('DshAccounts', () => {
     plat.extra.shift();
     write('rotated');
     const next = restart();
-    expect.soft(next.list({ probe: false }).list[0]?.quota).toBeNull();
+    expect.soft(next.list({ probe: false }).list[0]).not.toHaveProperty('quota');
     expect.soft(visible(next)).toBe(false);
     plat.extra.push(url => url.pathname.endsWith('/current') ? ok({ id: 'user-1' }) : ok({ normal_wallets: [{ currency: 'CNY', balance: '4' }] }));
     expect(await next.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
@@ -918,7 +922,7 @@ describe('DshAccounts', () => {
       expect(db.get(key)).toEqual(old);
       expect(db.revision).toBe(revision);
       expect(changed).not.toHaveBeenCalled();
-      expect(acc.list({ probe: false }).list[0]).toMatchObject({ email: null, quota: null });
+      expect(acc.list({ probe: false }).list[0]).toMatchObject({ email: null });
       expect(acc.walletVisible(db.get(key)!, dir)).toBe(false);
     }
     profile = 'first';
@@ -979,7 +983,8 @@ describe('DshAccounts', () => {
     expect(await acc.probeDir(dir)).toMatchObject({ kind: 'ok', loggedIn: false });
     await acc.triggerRefresh(id);
     expect(acc.loggedIn(id)).toBe(false);
-    expect(acc.list().list[0]).toMatchObject({ loggedIn: false, quota: null });
+    expect(acc.list().list[0]).toMatchObject({ loggedIn: false });
+    expect(acc.list().list[0]).not.toHaveProperty('quota');
 
     // 凭据文件变了（重新登录过）：旧结论作废
     fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials(TOKEN, 'dev-2', PLATFORM) + '\n');
@@ -1086,12 +1091,12 @@ describe('DshAccounts', () => {
 
   it('list({ probe: false }) 不触发探测；list({ refresh: true }) 强制重读；refreshAfterRun 3 分钟节流', async () => {
     let clock = 5_000_000;
-    const { acc, login, plat } = await setup({ now: () => clock });
+    const { acc, login, plat, store } = await setup({ now: () => clock });
     const id = await login.add({ method: 'apiKey', apiKey: API_KEY, label: '主力' });
 
     // 首次 list 触发探测
     acc.list();
-    await until(() => acc.list({ probe: false }).list[0]?.quota != null);
+    await until(() => acc['listState'](store.state.dshAccounts.list[0]!).quota != null);
     const balCount = () => plat.calls.filter((c) => c.url.includes('/user/balance')).length;
     const afterFirst = balCount();
 

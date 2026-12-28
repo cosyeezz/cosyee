@@ -10,10 +10,12 @@ import {
   type AgyQuotaBucket,
   type AgyResetProbeStatus,
   type AgyResetProbeWindow,
-  type AgyTestResult,
+  type AccountTestResult,
   type DelegateEffort,
   type PriceTable,
 } from '@cosyee/shared';
+export interface AgyTestResult extends AccountTestResult { quota?: AgyQuota | null }
+
 import { splitModelId, type AvailableModel } from '../delegate/models.js';
 import {
   AFTER_RESET_DELAY_MS,

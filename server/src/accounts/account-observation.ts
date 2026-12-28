@@ -4,7 +4,7 @@ import { accountSource } from './sources/index.js';
 import { bool, check, choice, nullable, origin, read, record, text, time } from './sources/validation.js';
 
 type AccountFamily = AccountRow['family'];
-type QuotaValue = NonNullable<AccountRow['quota']['value']>;
+import type { QuotaValue, Sample } from './sources/types.js';
 type LastTest = NonNullable<AccountRow['lastTest']>;
 type Probe = NonNullable<Extract<AccountRow, { family: 'claude' }>['resetProbe']>;
 type AuthMode = NonNullable<Extract<AccountRow, { family: 'codex' | 'dsh' }>['authMode']>;
@@ -22,7 +22,7 @@ interface Profile {
 export interface ObservationSample extends Profile {
   at: number;
   login?: Pick<AccountLoginState, 'status'> & Partial<Pick<AccountLoginState, 'lastLoginAt' | 'expiresAt'>>;
-  quota?: AccountRow['quota']['value'];
+  quota?: QuotaValue | null;
   credits?: CodeBuddyCredits | null;
   quotaFailed?: boolean;
   /** 事件或推送只带部分窗口，不推进完整采集时间。 */
@@ -35,11 +35,11 @@ export interface ObservationSample extends Profile {
 
 export interface AccountObservation extends Profile {
   login: AccountLoginState;
-  quota: AccountRow['quota'];
+  quota: Sample;
   // 仅供管理器核验，不放入对外的 quota。
   walletCredential?: string;
   fullFailureAt?: number;
-  credits?: AccountQuota<CodeBuddyCredits>;
+  credits?: Sample<CodeBuddyCredits>;
   authMode?: AuthMode;
   lastTest?: LastTest;
   resetProbe?: Probe;
@@ -74,8 +74,8 @@ function fetched(value: QuotaValue | CodeBuddyCredits, at: number): number {
 
 // 同一通道同刻先到者保留。新检查带回的旧缓存也不能刷新观测时间或消除失败。
 function update<T extends QuotaValue | CodeBuddyCredits>(
-  old: AccountQuota<T>, at: number, parse: () => T | undefined,
-): AccountQuota<T> {
+  old: Sample<T>, at: number, parse: () => T | undefined,
+): Sample<T> {
   if (old.checkedAt !== null && at <= old.checkedAt) return old;
   const value = read(parse);
   const fetchedAt = value && fetched(value, at);
@@ -191,7 +191,7 @@ export function mergeObservation(
   if (parseQuota && (sample.quota !== undefined || sample.quotaFailed === true)) {
     next.quota = update<QuotaValue>(old.quota, at, () =>
       sample.quotaFailed || sample.quota == null ? undefined : parseQuota(sample.quota, old.quota.value),
-    ) as AccountRow['quota'];
+    );
     if (next.quota !== old.quota) {
       if (!sample.partialQuota) {
         if (next.quota.status === 'failed') next.fullFailureAt = at;
@@ -229,7 +229,7 @@ function resetDue(value: QuotaValue | CodeBuddyCredits, now: number): boolean {
   return value.groups.some(g => g.buckets.some(b => due(b.resetsAt)));
 }
 
-function view<T extends QuotaValue | CodeBuddyCredits>(q: AccountQuota<T>, now: number): AccountQuota<T> {
+function view<T extends QuotaValue | CodeBuddyCredits>(q: Sample<T>, now: number): Sample<T> {
   if (q.fetchedAt === null || q.status === 'failed') return q;
   const expired = now - q.fetchedAt >= OBSERVATION_TTL_MS
     || ('credits' in q.value && q.value.groups.some(g => g.expiresAt !== undefined && g.expiresAt <= now));
@@ -238,7 +238,7 @@ function view<T extends QuotaValue | CodeBuddyCredits>(q: AccountQuota<T>, now: 
 }
 
 /** 判断时效用的样本。CodeBuddy 的模型观测不能代替积分采集，事件和推送也不算完整采集。 */
-export function fullSample({ quota, credits }: { quota: AccountRow['quota']; credits?: AccountQuota<CodeBuddyCredits> }) {
+export function fullSample({ quota, credits }: { quota: AccountQuota; credits?: AccountQuota }) {
   return credits ? { sample: credits, at: credits.fetchedAt } : { sample: quota, at: quota.fullAt ?? null };
 }
 
@@ -247,7 +247,7 @@ export function observationView(
   family: AccountFamily, previous: AccountObservation | undefined, now: number,
 ): AccountObservation {
   const old = previous ?? initial(family);
-  const quota = view<QuotaValue>(old.quota, now) as AccountRow['quota'];
+  const quota = view<QuotaValue>(old.quota, now);
   const credits = old.credits && view(old.credits, now);
   if (quota === old.quota && credits === old.credits) return old;
   const next = copy(old);

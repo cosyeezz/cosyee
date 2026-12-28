@@ -307,7 +307,8 @@ describe('PiAccounts', () => {
     const list = acc.list();
     expect(list.list).toHaveLength(1);
     const e = list.list[0]!;
-    expect(e).toMatchObject({ label: '工作', provider: 'anthropic', providerName: 'Anthropic', authType: 'apiKey', plan: null, loggedIn: true, authError: null, active: true, running: 0, quota: null });
+    expect(e).toMatchObject({ label: '工作', provider: 'anthropic', providerName: 'Anthropic', authType: 'apiKey', plan: null, loggedIn: true, authError: null, active: true, running: 0 });
+    expect(e).not.toHaveProperty('quota');
     expect(acc.activeId()).toBe(e.id);
     expect(acc.accountKind(e.id)).toBe('api');
     const stored = store.state.piAccounts.list[0]!;

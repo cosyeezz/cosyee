@@ -259,7 +259,7 @@ describe('TranslateSection（辅助模型统一配置）', () => {
       place: 'host' as const, unifiedQuota: { family: 'agy' as const, windows: Array.of<never>(), sampledAt: null, unavailableReason: 'no_data' as const },
       showInQuota: true, maxRuns: 12, displayGroupId: null,
       login: { status: 'loggedIn', lastLoginAt: 1, checkedAt: null, expiresAt: null },
-      quota: { status: 'unavailable', value: null, fetchedAt: null, checkedAt: null },
+      quota: { status: 'unavailable', fetchedAt: null, checkedAt: null },
     } as const;
     const agy: AccountRow = { ...row, family: 'agy', email: null };
     const codex: AccountRow = { ...row, family: 'codex' };
@@ -399,7 +399,7 @@ describe('TranslateSection（辅助模型统一配置）', () => {
       place: 'host', unifiedQuota: { family: 'agy', windows: [], sampledAt: null, unavailableReason: 'no_data' },
       isDefault: false, delegateDefault: true, showInQuota: true, maxRuns: 12, displayGroupId: null,
       login: { status: 'loggedIn', lastLoginAt: 1, checkedAt: null, expiresAt: null },
-      quota: { status: 'unavailable', value: null, fetchedAt: null, checkedAt: null },
+      quota: { status: 'unavailable', fetchedAt: null, checkedAt: null },
     };
     const family = { installed: true, duplicates: 0 };
     const snapshot = vi.spyOn(api, 'accountSnapshot').mockResolvedValue({

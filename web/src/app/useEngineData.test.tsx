@@ -17,7 +17,7 @@ const common = (id: string) => ({
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn' as const, checkedAt: null, expiresAt: null, lastLoginAt: null },
 });
-const none = { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null } as const;
+const none = { status: 'unavailable', checkedAt: null, fetchedAt: null } as const;
 const kiro = (id: string, extra: object, row: object = {}): AccountRow => ({
   ...common(id), family: 'claude', name: id, subscribedAt: null, quota: none,
   kiro: { method: 'google', proxy: 'stopped', credential: 'unknown', ...extra }, ...row,
@@ -46,10 +46,10 @@ describe('useEngineAccountLists', () => {
       severity: 'normal' as const, rejected: false, unavailableReason: null };
     const stale = { status, checkedAt: at, fetchedAt: at };
     const out = lists([
-      { ...common('a'), family: 'agy', quota: { ...stale, value: { at, groups: [] } }, unifiedQuota: { family: 'agy', windows: [window], sampledAt: at, unavailableReason: null } },
-      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: { ...stale, value: { fetchedAt: at, groups: [] } }, unifiedQuota: { family: 'codex', windows: [window], sampledAt: at, unavailableReason: null } },
-      { ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: { ...stale, value: [] },
-        credits: { ...stale, value: { at, credits: 10, groups: [] } }, unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null,
+      { ...common('a'), family: 'agy', quota: stale, unifiedQuota: { family: 'agy', windows: [window], sampledAt: at, unavailableReason: null } },
+      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: stale, unifiedQuota: { family: 'codex', windows: [window], sampledAt: at, unavailableReason: null } },
+      { ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: stale,
+        credits: stale, unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null,
           windows: [window, { ...window, kind: 'credit', key: 'cr:total' }] } },
       { ...common('c'), family: 'claude', name: 'c', subscribedAt: null, quota: none, codebuddy: { accountId: 'b', loggedIn: true } },
     ]);
@@ -66,9 +66,9 @@ describe('useEngineAccountLists', () => {
     const due = { ...live, key: 'session', kind: 'session' as const, label: '5h', usedPercent: 100, resetsAt: at - 1, unavailableReason: 'expired' as const };
     const quota = { status: 'resetPending' as const, checkedAt: at, fetchedAt: at };
     const out = lists([
-      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: { ...quota, value: { fetchedAt: at, groups: [] } },
+      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: quota,
         unifiedQuota: { family: 'codex', windows: [due, live], sampledAt: at, unavailableReason: null } },
-      { ...common('c'), family: 'claude', name: 'c', subscribedAt: null, quota: { ...quota, value: { kind: 'claude', info: { at, limits: [] } } },
+      { ...common('c'), family: 'claude', name: 'c', subscribedAt: null, quota: quota,
         unifiedQuota: { family: 'claude', windows: [due, live], sampledAt: at, unavailableReason: null } },
     ]);
     for (const q of [out.codex?.quotas?.x, out.claude?.quotas?.c]) {

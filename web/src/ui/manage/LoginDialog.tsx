@@ -627,8 +627,8 @@ export interface LoginDialogProps {
 function LoginBalance({ client, kind, id }: { client?: ManageClient; kind: AccountKind; id: string }) {
   const row = client?.getAccountDisplayMeta?.(kind, id)?.row;
   if (!row || !('kiro' in row) || !row.kiro || !row.quota) return null;
-  const info = row.quota.value?.info;
-  const balance = info && 'limit' in info ? info : null;
+  const detail = row.unifiedQuota.detail;
+  const balance = detail?.kind === 'kiro' ? detail.balance : null;
   return <>
     <span>{balance?.subscription ?? row.plan}</span>
     {balance && balance.limit > 0 && <span>已用 {balance.used} / {balance.limit}</span>}

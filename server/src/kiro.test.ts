@@ -2062,6 +2062,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
       expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
       await h.kiro.proxy.stop();
       const start = vi.spyOn(h.kiro.proxy, 'start');
+      await expect(h.probe(id, false)).rejects.toMatchObject({ status: 502 });
       await expect(h.probe(id)).rejects.toMatchObject({ status: 502 });
       expect(start).not.toHaveBeenCalled();
     } finally { await h.close(); }

@@ -614,7 +614,8 @@ describe('CodeBuddyAccounts', () => {
 
     const list = acc.list();
     expect(list.localImport.added).toBe(true);
-    expect(list.list[0]).toMatchObject({ id, label: '工作', nickname: '小明', plan: '个人版', loggedIn: true, active: true, source: 'importLocal', quota: [] });
+    expect(list.list[0]).toMatchObject({ id, label: '工作', nickname: '小明', plan: '个人版', loggedIn: true, active: true, source: 'importLocal' });
+    expect(list.list[0]).not.toHaveProperty('quota');
     expect(JSON.stringify(list)).not.toContain(SECRET);
     expect(acc.activeAccount()).toEqual({ id, dir: a.dir, label: '工作', generation: 1 });
 
@@ -837,10 +838,10 @@ describe('CodeBuddyAccounts', () => {
     now = 2_500_000;
     const again = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => 'C:\\codebuddy.js', localCredFile: () => local, now: () => now });
     cleanups.push(() => again.dispose());
-    expect(again.list({ probe: false }).list.find((x) => x.id === a1)?.quota?.map((q) => q.model)).toEqual(['m-live']);
+    expect(again['quotaOf'](store.accountDb.get({ family: 'codebuddy', id: a1 })!).map((q) => q.model)).toEqual(['m-live']);
     // 运行中过期也不再输出
     now = 6_000_000;
-    expect(again.list({ probe: false }).list.find((x) => x.id === a1)?.quota).toEqual([]);
+    expect(again['quotaOf'](store.accountDb.get({ family: 'codebuddy', id: a1 })!)).toEqual([]);
     await again.remove(a1);
     expect(read.mock.calls.some(([file]) => file === quotaFile)).toBe(false);
     read.mockRestore();
@@ -895,11 +896,12 @@ describe('CodeBuddyAccounts', () => {
     now += 100;
     const first = reopen();
     const signal = new AbortController().signal;
-    expect(first.list({ probe: false }).list[0]?.quota).toEqual(original.value);
+    expect(first['quotaOf'](db.get(key)!)).toEqual(original.value);
     expect(await first.refreshSnapshot(id, 1, signal)).toBe(true);
     expect(db.get(key)?.observation?.quota).toEqual(original);
     expect(db.get(key)?.observation?.credits).toMatchObject({ checkedAt: at, fetchedAt: at, value: { credits: 12 } });
-    expect(first.list({ probe: false }).list[0]?.credits?.at).toBe(at);
+    expect(first.list({ probe: false }).list[0]).not.toHaveProperty('credits');
+    expect(db.get(key)?.observation?.credits?.value?.at).toBe(at);
     expect(first.observeBalance(id, 1, ++now)).toBe(true);
     first.noteQuota(id, { model: 'current', percent: 44, resetAt: null }, 1);
     expect(db.get(key)?.observation?.credits).toMatchObject({ status: 'failed', fetchedAt: at, value: { credits: 12 } });
@@ -907,7 +909,7 @@ describe('CodeBuddyAccounts', () => {
     expect(await flows.add({ method: 'importLocal', accountId: id })).toBe(id);
     now++;
     const second = reopen();
-    expect(second.list({ probe: false }).list[0]?.quota).toEqual([]);
+    expect(second.list({ probe: false }).list[0]).not.toHaveProperty('quota');
     expect(await second.refreshSnapshot(id, 2, signal)).toBe(true);
     expect(db.get(key)?.observation).toMatchObject({ quota: { value: null, checkedAt: null }, credits: { value: null } });
   });
@@ -942,8 +944,10 @@ describe('CodeBuddyAccounts', () => {
 
     changed.mockClear();
     acc.list();
-    await until(() => acc.list().list.find((x) => x.id === a1)?.quota?.length === 2);
-    const quota = acc.list().list.find((x) => x.id === a1)!.quota!;
+    acc.list();
+    const models = () => acc['quotaOf'](store.accountDb.get({ family: 'codebuddy', id: a1 })!);
+    await until(() => models().length === 2);
+    const quota = models();
     expect(quota.map((q) => [q.model, q.percent]).sort()).toEqual([['ds-flash', 20], ['hy4-flash', 5]]);
     expect(quota.find((q) => q.model === 'ds-flash')).toMatchObject({ resetAt: Math.floor((now + 3_600_000) / 1000) * 1000, at: now - 3000 });
     await until(() => changed.mock.calls.length > 0);
@@ -964,7 +968,7 @@ describe('CodeBuddyAccounts', () => {
     expect(changed).toHaveBeenCalledTimes(1);
     acc.noteQuota(a1!, { model: 'hy4-flash', percent: 20, resetAt: null });
     expect(changed).toHaveBeenCalledTimes(1);
-    expect(acc.list().list.find((x) => x.id === a1)?.quota).toMatchObject([{ model: 'hy4-flash', percent: 20 }]);
+    expect(acc['quotaOf'](store.accountDb.get({ family: 'codebuddy', id: a1 })!)).toMatchObject([{ model: 'hy4-flash', percent: 20 }]);
     acc.noteQuota('nope', { model: 'm', percent: 1, resetAt: null });
 
     await acc.switchTo(a2!);
@@ -1100,7 +1104,7 @@ describe('CodeBuddyAccounts', () => {
       await observation;
       await until(() => accountUseCount(db, key) === 0);
       expect(acc.verifySource(id)).toBe(false);
-      expect(acc.list().list[0]).toMatchObject({ loggedIn: false, nickname: null, quota: [] });
+      expect(acc.list().list[0]).toMatchObject({ loggedIn: false, nickname: null });
       expect(collectBalance).not.toHaveBeenCalled();
       expect(db.revision).toBe(revision);
       expect(changed).not.toHaveBeenCalled();
@@ -1258,8 +1262,9 @@ describe('CodeBuddyAccounts', () => {
     const bytes = fs.readFileSync(file);
     expect(acc.verifySource(id)).toBe(false);
     const conflicted = acc.list({ probe: false }).list[0]!;
-    expect(conflicted).toMatchObject({ loggedIn: false, nickname: null, plan: null, quota: [] });
-    expect(conflicted.credits).toBeUndefined();
+    expect(conflicted).toMatchObject({ loggedIn: false, nickname: null, plan: null });
+    expect(conflicted).not.toHaveProperty('quota');
+    expect(conflicted).not.toHaveProperty('credits');
     expect(collectBalance).not.toHaveBeenCalled();
     expect(await acc.refreshSnapshot(id, 1, new AbortController().signal)).toBe(false);
     expect(db.get(key)).toEqual(original);
@@ -1275,8 +1280,8 @@ describe('CodeBuddyAccounts', () => {
         quota: { value: null }, credits: { value: null } },
     });
     expect(acc.verifySource(id, 'another')).toBe(kind === 'free');
-    expect(acc.list({ probe: false }).list[0]!.quota).toEqual([]);
-    expect(acc.list({ probe: false }).list[0]!.credits).toBeUndefined();
+    expect(acc.list({ probe: false }).list[0]).not.toHaveProperty('quota');
+    expect(acc.list({ probe: false }).list[0]).not.toHaveProperty('credits');
     expect(collectBalance).not.toHaveBeenCalled();
     expect(fs.existsSync(quotaFile)).toBe(false);
     const revision = db.revision;
@@ -1324,8 +1329,8 @@ describe('CodeBuddyAccounts', () => {
     const again = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => 'mock', localCredFile: () => local, now: () => now });
     cleanups.push(() => again.dispose());
     const entry = again.list({ probe: false }).list[0]!;
-    expect(entry.quota).toEqual([]);
-    expect(entry.credits).toBeUndefined();
+    expect(entry).not.toHaveProperty('quota');
+    expect(entry).not.toHaveProperty('credits');
     expect(db.revision).toBe(revision);
     writeCred(file);
     expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);

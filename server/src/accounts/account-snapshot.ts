@@ -3,7 +3,7 @@ import { ACCOUNT_KIND_ENGINE, ACCOUNT_KIND_FAMILY, MAIN_ENGINES, supportsVm } fr
 import {
   ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DELEGATE_ACCOUNT_GROUPS, familyForGroup,
   type AccountDelta, type AccountDisplayGroup, type AccountFamily, type AccountFamilyStates,
-  type AccountKey, type AccountQuota, type AccountRow, type AccountSnapshot, type AccountUsage, type ApiModelMap,
+  type AccountKey, type AccountRow, type AccountSnapshot, type AccountUsage, type ApiModelMap,
   type DelegateAccountGroup, type RemovedAccount, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
 import type { AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
@@ -16,7 +16,7 @@ import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, typ
 
 import { dshQuotaToUnified, subscriptionQuota } from './quota.js';
 import { accountSource } from './sources/index.js';
-import { unavailableQuota } from './sources/types.js';
+import { quotaStatus, unavailableQuota, type Sample, type QuotaValue } from './sources/types.js';
 import { choice, cleanApi, modelsOf, origin, tagOf, text, validId, validTag } from './sources/public-fields.js';
 import { credentialAlias, delegatePoolFor, kiroCandidate, linkedAccount } from './sources/claude.js';
 
@@ -66,7 +66,7 @@ function displayQuota(family: AccountFamily, o: AccountObservation) {
   return accountSource(family).maskQuota?.(o) ? unavailableQuota : o.quota;
 }
 
-function quotaState<T>(source: AccountQuota<T>, value: T | null): AccountQuota<T> {
+function quotaState<T>(source: Sample<T>, value: T | null): Sample<T> {
   const checkedAt = natural(source?.checkedAt) ?? null;
   const fetchedAt = natural(source?.fetchedAt);
   if (value !== null && fetchedAt !== undefined) {
@@ -95,8 +95,7 @@ function cleanObservation(family: AccountFamily, o: AccountObservation): Account
   if (natural(o.fullFailureAt) !== undefined) clean.fullFailureAt = o.fullFailureAt;
   if (o.walletCredential) clean.walletCredential = o.walletCredential;
   if (accountSource(family).parseQuota) {
-    type Value = NonNullable<AccountRow['quota']['value']>;
-    clean.quota = quotaState<Value>(o.quota, clean.quota.value) as AccountRow['quota'];
+    clean.quota = quotaState<QuotaValue>(o.quota, clean.quota.value);
   }
   if (clean.credits && o.credits) clean.credits = quotaState(o.credits, clean.credits.value);
   return clean;
@@ -533,7 +532,7 @@ export class AccountSnapshotIndex {
     if (sameFields) return;
     const { kirocli, kirocliReason, lastCredential, ...base } = old.kiro;
     const row = { ...old, kiro: { ...base, ...next.fields } };
-    row.unifiedQuota = subscriptionQuota(row, now);
+    row.unifiedQuota = subscriptionQuota(row, this.records.get(key)?.observation?.quota.value ?? null, now);
     this.rows.set(key, row);
     delta.upserts.push(row);
   }
@@ -551,7 +550,7 @@ export class AccountSnapshotIndex {
     const running = natural(this.options.running?.(keyOnly(row)));
     const quota = displayQuota(row.family, o);
     const expired = row.unifiedQuota.windows.some(w => !w.unavailableReason && w.resetsAt !== null && w.resetsAt <= now);
-    if (!expired && quota === row.quota && running === row.running && (!('credits' in row) || o.credits === row.credits)) return row;
+    if (!expired && quota.status === row.quota.status && running === row.running && (!('credits' in row) || o.credits?.status === row.credits.status)) return row;
     const updated = { ...row };
     if (expired) {
       const windows = row.unifiedQuota.windows.map(w => w.resetsAt !== null && w.resetsAt <= now
@@ -559,14 +558,19 @@ export class AccountSnapshotIndex {
       updated.unifiedQuota = { ...row.unifiedQuota, windows,
         unavailableReason: windows.every(w => w.unavailableReason) ? 'expired' : null };
     }
-    if (row.quota.value && 'wallets' in row.quota.value || quota.value && 'wallets' in quota.value) {
+    if ('origin' in row) {
       updated.unifiedQuota = dshQuotaToUnified({ quota: quota.value && 'wallets' in quota.value ? quota.value : null, baseUrl: o.origin });
     }
-    updated.quota = quota;
-    if ('credits' in updated) updated.credits = o.credits!;
+    updated.quota = quotaStatus(quota);
+    if ('credits' in updated) updated.credits = quotaStatus(o.credits!);
     if (running !== undefined) updated.running = running;
     else delete updated.running;
     return updated;
+  }
+
+  previousUsage(key: AccountKey) {
+    const value = this.records.get(keyOf(key))?.observation?.quota.value;
+    return value && 'info' in value && 'limits' in value.info ? value.info : null;
   }
 
   fullFailureAt(key: AccountKey) {

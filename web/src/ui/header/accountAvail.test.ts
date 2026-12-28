@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { UsageInfo } from '@cosyee/shared';
+import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { accountAvail, availText, recommendAccount } from './accountAvail';
 
 const NOW = new Date(2026, 11, 2, 12, 0, 0).getTime();
@@ -14,10 +14,8 @@ it('拒绝独立于红色阈值；重置后不阻挡其余窗口', () => {
   expect(recommendAccount([target], null, 100)).toBe('b');
 });
 
-const info = (...ls: [kind: 'session' | 'weekly', percent: number, resetsAt: number | null][]): UsageInfo => ({
-  at: 0,
-  limits: ls.map(([kind, percent, resetsAt]) => ({ kind, percent, severity: 'normal', resetsAt })) as never,
-});
+const info = (...ls: [kind: 'session' | 'weekly', percent: number, resetsAt: number | null][]): QuotaWindow[] =>
+  ls.map(([key, percent, resetsAt]) => ({ key, label: key === 'session' ? '5h' : '本周', percent, severity: 'normal', resetsAt }));
 
 describe('accountAvail', () => {
   const windowOf = (percent: number, resetsAt: number) => ({

@@ -715,9 +715,6 @@ export class CodeBuddyAccounts {
           running: this.deps.running?.(a.id) ?? 0,
           nickname: cred.nickname ?? c?.nickname ?? null,
           source: a.source ?? null,
-          quota: trusted ? this.quotaOf(row) : [],
-          ...(trusted && row.identityHash && row.observation?.credits?.value
-            ? { credits: row.observation.credits.value } : {}),
         } satisfies CodeBuddyAccountEntry,
       };
     });

@@ -186,13 +186,14 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
       const assertStale = async (s: Awaited<ReturnType<typeof startSession>>, percent: number) => {
         const revision = db.revision;
         const bytes = readFileSync(quotaFile);
-        const before = acc.list({ probe: false }).list.map(a => a.quota);
+        const samples = () => db.snapshot().accounts.map(a => a.observation?.quota);
+        const before = samples();
         const histBefore = history.length;
         changed.mockClear();
         await sendQuota(s, percent);
         expect(history.length).toBe(histBefore + 1);
         expect(db.revision).toBe(revision);
-        expect(acc.list({ probe: false }).list.map(a => a.quota)).toEqual(before);
+        expect(samples()).toEqual(before);
         expect(readFileSync(quotaFile)).toEqual(bytes);
         expect(changed).not.toHaveBeenCalled();
       };

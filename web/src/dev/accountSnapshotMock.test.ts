@@ -127,16 +127,18 @@ describe('独立账号模拟协议', () => {
     setup('count=100&quota=resetPending&refresh=failed');
     const before = await accountStore.ensure();
     const old = pro(before);
-    const other = accountLists(before, { forDisplay: true }).codex.list[0];
+    const other = accountLists(before).codex.list[0];
     expect(old.quota.status).toBe('resetPending');
     const response = vi.spyOn(api, 'refreshAccount');
     await expect(refreshAccount(key)).rejects.toThrow('本次未能刷新');
     await expect(response.mock.results[0].value).resolves.toMatchObject({ refreshed: false, delta: { baseRevision: before.revision } });
     const after = current();
-    expect(pro(after).quota).toMatchObject({ status: 'failed', value: old.quota.value, fetchedAt: old.quota.fetchedAt });
+    expect(pro(after).quota).toMatchObject({ status: 'failed', fetchedAt: old.quota.fetchedAt });
+    expect(pro(after).unifiedQuota).toEqual(old.unifiedQuota);
+    expect(pro(after).quota).not.toHaveProperty('value');
     expect(pro(after).quota.checkedAt!).toBeGreaterThan(old.quota.checkedAt!);
     expect(after.rows.filter((r, i) => r !== before.rows[i])).toEqual([pro(after)]);
-    expect(accountLists(after, { forDisplay: true }).codex.list[0]).toBe(other);
+    expect(accountLists(after).codex.list[0]).toBe(other);
     expect(after).toEqual(await api.accountSnapshot());
   });
 

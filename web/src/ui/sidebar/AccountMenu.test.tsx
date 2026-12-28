@@ -501,7 +501,7 @@ describe('会话行账号', () => {
 
 describe('Antigravity 多账号', () => {
   // 不传 id 时是「主号」：没备注名、标题显示邮箱 main@example.com；传了 id 的默认不带邮箱
-  const agyEntry = (over: Partial<AgyAccountEntry>): AgyAccountEntry => ({
+  const agyEntry = (over: Partial<AgyAccountEntry> & { quota?: import('@cosyee/shared').AgyQuota | null }): AgyAccountEntry => ({
     id: 'g1', label: '', plan: 'Google AI Pro', loggedIn: true, active: true, isDefault: false, running: 0, ...over,
     email: over.email !== undefined ? over.email : over.id ? null : 'main@example.com',
   });
@@ -815,7 +815,7 @@ describe('账号悬浮详情卡', () => {
       isDefault: false, login: snap.rows[0].login, plan: null, email: null, authMode: 'apiKey', origin: null,
       disabled: false, delegateDefault: false, showInQuota: true, maxRuns: 12, displayGroupId: null,
       unifiedQuota: { family: 'dsh', windows: [], sampledAt: null, unavailableReason: 'no_data' },
-      quota: { status: 'unknown', value: null, checkedAt: null, fetchedAt: null } });
+      quota: { status: 'unknown', checkedAt: null, fetchedAt: null } });
     act(() => accountStore.apply({ baseRevision: snap.revision, revision: snap.revision + 1, removals: [],
       families: { dsh: { ...snap.families.dsh, installed: false } }, upserts: [guest] }));
     expect(rowOf('客体余额账号')).toBeDefined();
@@ -882,7 +882,7 @@ describe('账号悬浮详情卡', () => {
     for (const status of ['unknown', 'unavailable'] as const) {
       const baseRevision = accountStore.getSnapshot()!.revision;
       act(() => accountStore.apply({ baseRevision, revision: baseRevision + 1, removals: [], upserts: [
-        { ...row, quota: { value: null, status, checkedAt: null, fetchedAt: null } },
+        { ...row, quota: { status, checkedAt: null, fetchedAt: null } },
       ] }));
       const pick = pickOf('未采样')!;
       pointer(pick, 'pointerover');
@@ -916,7 +916,7 @@ describe('账号悬浮详情卡', () => {
           ...source, name: '独立状态', kiro: { method: 'builderId', proxy, credential,
             kirocli: false, kirocliReason: '未安装 Kiro CLI',
             ...(credential === 'unknown' ? { lastCredential: { state: 'ok' as const, at } } : {}) },
-          quota: { value: null, status, checkedAt: null, fetchedAt: null },
+          quota: { status, checkedAt: null, fetchedAt: null },
         }] }));
         pointer(pickOf('独立状态')!, 'pointerover');
         await wait(450);
@@ -993,7 +993,7 @@ describe('账号悬浮详情卡', () => {
     await wait(450);
     const snap = accountStore.getSnapshot()!;
     const row = snap.rows.find(r => r.family === 'claude' && r.id === 'b')!;
-    if (row.family !== 'claude' || !row.quota.value) throw new Error('缺少测试样本');
+    if (row.family !== 'claude' || row.quota.fetchedAt === null) throw new Error('缺少测试样本');
     const revision = snap.revision;
     act(() => accountStore.apply({ baseRevision: revision, revision: revision + 1, removals: [], upserts: [
       { ...row, quota: { ...row.quota, status: 'failed', checkedAt: Date.now() } },
@@ -1026,7 +1026,7 @@ describe('账号悬浮详情卡', () => {
 });
 
 describe('账号弹层分组与边界', () => {
-  const agyItem = (over: Partial<AgyAccountEntry>): AgyAccountEntry => ({
+  const agyItem = (over: Partial<AgyAccountEntry> & { quota?: import('@cosyee/shared').AgyQuota | null }): AgyAccountEntry => ({
     id: 'g1', label: '', email: 'agy@example.com', plan: 'Google AI Pro', loggedIn: true, active: true, isDefault: false, running: 0, ...over,
   });
 

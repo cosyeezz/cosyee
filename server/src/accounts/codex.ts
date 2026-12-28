@@ -997,7 +997,6 @@ export class CodexAccounts implements CodexAccountSource {
       const authMode = c?.authMode ?? meta?.authMode ?? null;
       const email = c?.email ?? meta?.email ?? null;
       const vm = !isDefault && this.isVmAccount(id);
-      const quota = authMode === 'apiKey' || loggedIn === false ? null : this.observedQuota(id, meta);
       return {
         idx: 0,
         createdAt: stored?.createdAt ?? 0,
@@ -1013,7 +1012,6 @@ export class CodexAccounts implements CodexAccountSource {
           email,
           authMode,
           planType,
-          quota,
         },
       };
     };

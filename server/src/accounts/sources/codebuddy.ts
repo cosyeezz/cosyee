@@ -1,4 +1,4 @@
-import type { AccountSource, Row } from './types.js';
+import { quotaStatus, type AccountSource } from './types.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { CodeBuddyCredits, CodeBuddyQuotaObserved } from '@cosyee/shared';
 import { buddyQuota } from '../quota.js';
@@ -67,11 +67,11 @@ export const codebuddy: AccountSource<'codebuddy'> = {
   },
   project({ common, observation: o, now, account: a }) {
     const family = codebuddy.family;
-    const quota = o.quota as Row<'codebuddy'>['quota'];
+    const quota = o.quota.value as CodeBuddyQuotaObserved[] | null;
     return {
       ...common, family, nickname: o.nickname ?? null, source: a.source ?? null,
-      quota, credits: o.credits!,
-      unifiedQuota: buddyQuota({ quota: quota.value ?? undefined, credits: o.credits?.value ?? undefined }, now),
+      quota: quotaStatus(o.quota), credits: quotaStatus(o.credits!),
+      unifiedQuota: buddyQuota({ quota: quota ?? undefined, credits: o.credits?.value ?? undefined }, now),
     };
   },
   ledgerName: row => row.nickname,

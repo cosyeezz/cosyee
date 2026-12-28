@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { UsageInfo } from '@cosyee/shared';
+import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { SwitchAccountDialog, defaultModelConfig, lowText, lowestWindow, remainPct, type SwitchAccountDialogProps } from './SwitchAccountDialog';
 import { openSelect, pickSelect, selectValue, stubSelectDom } from '../kit/selectTestUtils';
 
@@ -16,10 +16,9 @@ afterEach(() => {
   root = host = null;
 });
 
-const q = (...pcts: number[]): UsageInfo => ({
-  at: 0,
-  limits: pcts.map((percent, i) => ({ kind: i === 0 ? 'session' : 'weekly', percent, severity: 'normal', resetsAt: null })),
-});
+const q = (...pcts: number[]): QuotaWindow[] => pcts.map((percent, i) => ({
+  key: String(i), label: i ? '本周' : '5h', percent, severity: 'normal', resetsAt: null,
+}));
 
 function mount(p: Partial<SwitchAccountDialogProps> = {}) {
   host = document.createElement('div');
@@ -83,12 +82,12 @@ describe('remainPct', () => {
   });
   it('忽略已过重置时间的窗口', () => {
     const now = 1_000_000;
-    const info: UsageInfo = { at: 0, limits: [
-      { kind: 'session', percent: 100, severity: 'critical', resetsAt: now - 1 },
-      { kind: 'weekly', percent: 30, severity: 'normal', resetsAt: now + 1 },
-    ] as never };
+    const info: QuotaWindow[] = [
+      { key: 'session', label: '5h', percent: 100, severity: 'critical', resetsAt: now - 1 },
+      { key: 'weekly', label: '本周', percent: 30, severity: 'normal', resetsAt: now + 1 },
+    ];
     expect(remainPct(info, now)).toBe(70);
-    expect(remainPct({ at: 0, limits: [info.limits[0]!] }, now)).toBeNull();
+    expect(remainPct([info[0]!], now)).toBeNull();
   });
   it('取用量最高的窗口；没有数据为 null', () => {
     expect(remainPct(q(36, 80))).toBe(20);
@@ -302,10 +301,10 @@ describe('SwitchAccountDialog', () => {
 
   it('能不能用：5h 余 100% 但本周用尽显示「已用尽 · …恢复」；推荐剩余最多的可用账号；顶部写当前会话账号', () => {
     const now = Date.now();
-    const weekOut: UsageInfo = { at: 0, limits: [
-      { kind: 'session', percent: 0, severity: 'normal', resetsAt: now + 3_600_000 },
-      { kind: 'weekly', percent: 100, severity: 'critical', resetsAt: now + 2 * 3_600_000 },
-    ] as never };
+    const weekOut: QuotaWindow[] = [
+      { key: 'session', label: '5h', percent: 0, severity: 'normal', resetsAt: now + 3_600_000 },
+      { key: 'weekly', label: '本周', percent: 100, severity: 'critical', resetsAt: now + 2 * 3_600_000 },
+    ];
     mount({ targets: [
       { id: 'a', label: '个人 Max', quota: q(10), current: true },
       { id: 'b', label: '团队 Pro', quota: weekOut },

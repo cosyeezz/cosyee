@@ -104,7 +104,7 @@ export function loginIssue(row: AccountRow, now: number) {
 export function quotaIssue(q: AccountRow['quota'] | Extract<AccountRow, { family: 'codebuddy' }>['credits']) {
   switch (q.status) {
     case 'expired': return '样本已过期';
-    case 'failed': return q.value ? '刷新失败' : '查询失败';
+    case 'failed': return q.fetchedAt !== null ? '刷新失败' : '查询失败';
     case 'resetPending': return '重置待确认';
     case 'unknown': return '额度未知';
     case 'unavailable': return '不可查询';
@@ -255,7 +255,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       const issue = quotaIssue(q);
       row.issue = problem && row.fetchedAt != null ? `${problem} · 上次有效值`
         : problem ?? (issue === '查询失败' ? null : issue ?? row.issue);
-      if (!q.value || problem) row.fail = true;
+      if (q.fetchedAt === null || problem) row.fail = true;
     }
   }
   return groups;

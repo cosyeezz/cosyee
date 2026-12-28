@@ -16,14 +16,15 @@ import type { AccountSnapshot } from '@cosyee/shared';
 import { buildBoard, snapshotDisplay } from './quotaBoardData';
 import { displayWindows, meterInfo } from './AccountQuota';
 import type { AccountEntry, AccountRow, UnifiedQuotaSnapshot, CodeBuddyCredits } from '@cosyee/shared';
-import { AccountQuota, CodeBuddyQuotaView, creditBriefWindow, creditWindows, KiroQuotaView, kiroWindows, windowTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
+import { AccountQuota, CodeBuddyQuotaView, KiroQuotaView, windowTone, remainingOf, tightestWindow, type QuotaWindow } from './AccountQuota';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function renderText(el: React.ReactElement): string {
+function renderText(el: React.ReactElement, check?: (host: HTMLElement) => void): string {
   const host = document.createElement('div');
   const root = createRoot(host);
   act(() => root.render(el));
+  check?.(host);
   const text = host.textContent ?? '';
   act(() => root.unmount());
   return text;
@@ -146,7 +147,7 @@ it.each([
   const row: AccountRow = { id: 'a', family: 'claude', name: null, label: '', plan: null, active: true, disabled: false,
     isDefault: true, maxRuns: 1, delegateDefault: false, displayGroupId: null, showInQuota: true,
     login: { status: 'loggedIn', checkedAt: now, expiresAt: null, lastLoginAt: null }, place: 'host', unifiedQuota: q,
-    quota: { status: 'ok', checkedAt: now, fetchedAt: now, value: { kind: 'claude', info: { at: now, limits: [] } } } };
+    quota: { status: 'ok', checkedAt: now, fetchedAt: now } };
   const board = buildBoard({ ...snapshotDisplay([row]), now, claude: [{ id: 'a', loggedIn: true } as AccountEntry],
     agy: null, codex: null, codebuddy: null, dsh: null })[0].rows[0];
   expect(board.left).toBe(state === 'ok' ? 60 : null);
@@ -158,8 +159,13 @@ it.each([
 
 it('显示对照：订阅显示剩余，月额度显示已用和上限', () => {
   const info = { at: 1, limits: [{ kind: 'session' as const, percent: 42, severity: 'critical' as const, resetsAt: null }] };
-  expect(renderText(<AccountQuota state={{ status: 'ok', info }} />)).toContain('剩余58%');
-  expect(renderText(<KiroQuotaView state={{ status: 'ok', info: { used: 42, limit: 100, subscription: 'Pro', resetsAt: null } }} />)).toContain('已用42 / 100');
+  const window = { kind: 'session', key: 's', label: '5h', usedPercent: 42, severity: 'critical', rejected: false,
+    resetsAt: null, sampledAt: 1, unavailableReason: null } as const;
+  const q: UnifiedQuotaSnapshot = { family: 'claude', windows: [window], sampledAt: 1, unavailableReason: null };
+  expect(renderText(<CardQuota.Provider value={q}><AccountQuota state={{ status: 'ok', info }} /></CardQuota.Provider>)).toContain('剩余58%');
+  const balance = { used: 42, limit: 100, subscription: 'Pro', resetsAt: null };
+  expect(renderText(<CardQuota.Provider value={{ ...q, family: 'kiro', windows: [{ ...window, value: '42 / 100' }] }}>
+    <KiroQuotaView state={{ status: 'ok', info: balance }} /></CardQuota.Provider>)).toContain('已用42 / 100');
 });
 
 it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('统一展示数据：%s', family => {
@@ -180,7 +186,7 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
   const row: AccountRow = { id: 'a', family, name: null, label: '', plan: null, active: true, disabled: false,
     isDefault: true, maxRuns: 1, delegateDefault: false, displayGroupId: null, showInQuota: true,
     login: { status: 'loggedIn', checkedAt: 10, expiresAt: null, lastLoginAt: null }, place: 'host', unifiedQuota: q,
-    quota: { status: 'ok', checkedAt: 10, fetchedAt: 10, value: { kind: 'claude', info: { at: 10, limits: [] } } } };
+    quota: { status: 'ok', checkedAt: 10, fetchedAt: 10 } };
   expect(snapshotUsageForMeter(row, 11)?.limits[0]).toMatchObject({ percent: 42, severity: 'critical' });
   const board = buildBoard({ ...snapshotDisplay([row]), now: 11, claude: [{ id: 'a', loggedIn: true } as AccountEntry],
     agy: null, codex: null, codebuddy: null, dsh: null });
@@ -200,7 +206,7 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
     label: '5h', resetsAt: null, sampledAt: now, severity, rejected: family === 'claude', unavailableReason: null, usedPercent: 42 }];
   if (family === 'claude') q.windows.push({ ...q.windows[0], kind: 'weekly', key: 'weekly', label: '本周',
     usedPercent: 80, severity: 'normal', rejected: false });
-  const lists = accountLists(snapshot, { forDisplay: true });
+  const lists = accountLists(snapshot);
   const display = snapshotDisplay(snapshot.rows);
   const groups = buildBoard({ ...display, now, claude: lists.claude.list, agy: lists.agy.list, codex: lists.codex.list,
     codebuddy: lists.codebuddy.list, dsh: lists.dsh.list });
@@ -262,25 +268,23 @@ const credits: CodeBuddyCredits = {
 };
 
 describe('CodeBuddy 积分额度', () => {
-  it('creditWindows 去掉 total=0 的组，类别用短名、右侧是百分比', () => {
-    const ws = creditWindows(credits);
-    expect(ws.map((w) => w.label)).toEqual(['套餐', '奖励']);
-    expect(ws[0]!.percent).toBe(68);
-    expect(ws[0]!.value).toBeUndefined();
-    expect(ws[0]!.tip).toContain('340.31 / 500 ≈ ¥17.02');
-  });
-
-  it('creditBriefWindow 是积分总进度；无总量时为 null', () => {
-    expect(creditBriefWindow(credits)).toMatchObject({ label: '积分', percent: 27 });
-    expect(creditBriefWindow({ ...credits, total: undefined, used: undefined })).toBeNull();
-    expect(creditBriefWindow(undefined)).toBeNull();
-  });
+  const credit = (key: string, label: string, usedPercent: number, resetsAt: number | null = null) => ({
+    key: `cr:${key}`, label, kind: 'credit', usedPercent, resetsAt, severity: 'normal', rejected: false,
+    sampledAt: credits.at, unavailableReason: null,
+  } as const);
+  const view = (data: CodeBuddyCredits, windows: UnifiedQuotaSnapshot['windows'], now?: number) => (
+    <CardQuota.Provider value={{ family: 'codebuddy', sampledAt: data.at, windows, unavailableReason: null,
+      detail: { kind: 'codebuddy', credits: data } }}><CodeBuddyQuotaView now={now} /></CardQuota.Provider>
+  );
 
   it('CodeBuddyQuotaView 显示进度行、剩余与金额；两者都没有时显示暂无积分信息', () => {
-    const t = renderText(<CodeBuddyQuotaView quota={[]} credits={credits} />);
+    const t = renderText(view(credits, [credit('plan_base', '套餐', 42), credit('benefit', '奖励', 23)]), host => {
+      expect(host.querySelector('.cz-acctq__pct')?.getAttribute('title')).toContain('340.31 / 500 ≈ ¥17.02');
+    });
+    expect(t).toContain('剩余58%');
     expect(t).toContain('套餐');
     expect(t).toContain('剩余 5,226.09 积分 ≈ ¥261.30');
-    expect(renderText(<CodeBuddyQuotaView quota={undefined} />)).toBe('暂无积分信息');
+    expect(renderText(<CodeBuddyQuotaView />)).toBe('暂无积分信息');
   });
 
   const NOW = new Date(2026, 11, 5, 10, 0, 0).getTime();
@@ -295,20 +299,19 @@ describe('CodeBuddy 积分额度', () => {
   };
 
   it('重置 / 过期 / 今日切片：切片排最前并叫「今日」，奖励组显示「x天后过期」，远期重置显示日期', () => {
-    const ws = creditWindows(timed, NOW);
-    expect(ws.map((w) => w.label)).toEqual(['今日', '套餐', '奖励']);
-    expect(ws[0]!.resetsAt).toBe(NOW + 14 * 3_600_000);
-    expect(ws[1]!.resetText).toBe('12/31重置');
-    expect(ws[2]!.resetText).toBe('3天后过期');
-    expect(ws[2]!.tip).toContain('作废 100 积分');
-    const t = renderText(<CodeBuddyQuotaView quota={[]} credits={timed} now={NOW} />);
+    const t = renderText(view(timed, [credit('slice:TCACA_code_008', '今日', 75, NOW + 14 * 3_600_000),
+      credit('plan_base', '套餐', 68, NOW + 26 * DAYMS), credit('benefit', '奖励', 30)], NOW), host => {
+      expect(host.querySelectorAll('.cz-acctq__pct')[2].getAttribute('title')).toContain('作废 100 积分');
+    });
+    expect(t).toContain('12/31重置');
     expect(t).toContain('3天后过期');
     expect(t).toContain('今日');
   });
 
-  it('弹层一行有今日切片时优先显示切片，否则保持总进度', () => {
-    expect(creditBriefWindow(timed)).toMatchObject({ label: '今日', percent: 75 });
-    expect(creditBriefWindow({ ...timed, groups: timed.groups.slice(0, 2) })).toMatchObject({ label: '积分', percent: 27 });
+  it('已有分组时总进度仅供摘要使用', () => {
+    const text = renderText(view(timed, [credit('slice:TCACA_code_008', '今日', 75), credit('total', '积分', 27)]));
+    expect(text).toContain('剩余25%');
+    expect(text).not.toContain('剩余73%');
   });
 });
 
@@ -316,7 +319,7 @@ describe('Kiro 月度窗口', () => {
   it('无正上限或用量非法时没有窗口，成功读取不等于有可用百分比', () => {
     for (const [used, limit] of [[0, 0], [1, 0], [0, -1], [-1, 10], [NaN, 10], [Infinity, 10], [1, Infinity], [1, NaN]]) {
       const info = { subscription: 'Pro', used, limit, resetsAt: null };
-      expect(kiroWindows(info)).toEqual([]);
+      // 无统一窗口时不从余额重算。
       expect(renderText(<KiroQuotaView state={{ status: 'ok', info }} />)).toBe('暂无额度信息');
     }
   });
@@ -324,8 +327,11 @@ describe('Kiro 月度窗口', () => {
   it('合法零用量、部分使用和超额保留计数，超额剩余为 0', () => {
     for (const [used, left] of [[0, 100], [2.5, 75], [10, 0], [12, 0]]) {
       const info = { subscription: 'Pro', used, limit: 10, resetsAt: null };
-      expect(remainingOf(kiroWindows(info)[0])).toBe(left);
-      expect(renderText(<KiroQuotaView state={{ status: 'ok', info }} />)).toContain(`已用${used} / 10`);
+      const q: UnifiedQuotaSnapshot = { family: 'kiro', sampledAt: 1, unavailableReason: null, windows: [{
+        key: 'month', label: '本月', kind: 'monthly', usedPercent: 100 - left, value: `${used} / 10`, severity: 'normal',
+        rejected: false, sampledAt: 1, resetsAt: null, unavailableReason: null }] };
+      expect(remainingOf(displayWindows(q)[0])).toBe(left);
+      expect(renderText(<CardQuota.Provider value={q}><KiroQuotaView state={{ status: 'ok', info }} /></CardQuota.Provider>)).toContain(`已用${used} / 10`);
     }
   });
 });
@@ -340,13 +346,6 @@ describe('剩余口径', () => {
     const rejected = { ...w('a', 42, null), rejected: true };
     expect(windowTone(tightestWindow([w('b', 95, null), rejected], 0)!)).toBe('danger');
     expect(windowTone({ ...w('a', 42, null), severity: 'warning' })).toBe('warn');
-  });
-  it('kiroWindows 使用统一 75/90 阈值而非旧 80/100', () => {
-    expect(kiroWindows({ subscription: 'Pro', used: 74, limit: 100, resetsAt: null })[0]?.severity).toBe('normal');
-    expect(kiroWindows({ subscription: 'Pro', used: 75, limit: 100, resetsAt: null })[0]?.severity).toBe('warning');
-    expect(kiroWindows({ subscription: 'Pro', used: 89, limit: 100, resetsAt: null })[0]?.severity).toBe('warning');
-    expect(kiroWindows({ subscription: 'Pro', used: 90, limit: 100, resetsAt: null })[0]?.severity).toBe('critical');
-    expect(kiroWindows({ subscription: 'Pro', used: 100, limit: 100, resetsAt: null })[0]?.severity).toBe('critical');
   });
   it('tightestWindow 取剩余最少的窗口，剩余相同取先重置的', () => {
     expect(tightestWindow([], 0)).toBeNull();
