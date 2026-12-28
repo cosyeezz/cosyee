@@ -290,6 +290,9 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
   if (tail) h.send('尾条');
   let snapshot: string;
   if (point === 'writeFail' || point === 'edited') {
+    // 让目标消费完原件再断电：这时没有 opening 帮忙恢复绑定，也没有原件可读配置。
+    await h.state.idle();
+    const blocked = point === 'writeFail' ? vi.spyOn(h.state, 'save').mockImplementation(() => {}) : undefined;
     const barrier = point === 'edited' ? vi.spyOn(active.jobs, 'flushPersist') : vi.spyOn(h.sessionStore, 'idle');
     barrier.mockRejectedValueOnce(Error('disk'));
     f.release();
@@ -301,6 +304,7 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
     if (point === 'edited') h.sessionStore.setConfig(child, { model: 'opus', effort: 'high' });
     await h.state.idle();
     snapshot = f.crash();
+    blocked?.mockRestore();
   } else {
     const copy = point === 'origin' ? f.crashAt(h.sessionStore, 'setOrigin', { before: true })
       : point === 'ackTail' ? f.crashAt(active.jobs, 'ackNotification')

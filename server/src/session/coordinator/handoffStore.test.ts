@@ -64,7 +64,7 @@ it('拒绝空正文、非法跳转与正文重写，过期版本或预期状态�
   expect(updated).toMatchObject({ target: changed, description, version: saved.version + 1 });
 });
 
-it('关库重开后说明与编号完整；准备和投递失败均可改选重试，送达清正文不清编号', () => {
+it('关库重开后说明与编号完整；准备和投递失败均可改选重试，确认完成才清正文不清编号', () => {
   const path = file();
   const first = open(path);
   const saved = first.store.prepare(first.store.begin('s', 'r'), description, target, 'turn')!;
