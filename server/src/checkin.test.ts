@@ -126,16 +126,19 @@ function makeAccountDir(
   return { id, dir, label: '', nickname: opts.nickname ?? null };
 }
 
-it('签到状态请求期间同号续期，不把旧请求的余额绑定到新凭据', async () => {
+it('签到余额请求期间同号续期，不把旧请求的余额绑定到新凭据', async () => {
   const acc = makeAccountDir('renew');
-  const status = vi.fn(async () => {
+  const status = vi.fn(async () => jsonResponse(statusPayload({ today_checked_in: true })));
+  const balance = vi.fn(() => {
     makeAccountDir(acc.id, { accessToken: 'renewed' });
-    return jsonResponse(statusPayload({ today_checked_in: true }));
+    return jsonResponse(balancePayload(73));
   });
   const svc = track(new CheckinService({ listAccounts: () => [acc], balanceGeneration: () => 1,
-    file: path.join(tmp, 'checkin.json'), fetch: withBalance(status, () => jsonResponse(balancePayload(73))) }));
+    file: path.join(tmp, 'checkin.json'), fetch: withBalance(status, balance) }));
   await svc.overview({ refresh: true });
-  expect(status).toHaveBeenCalled();
+  expect(status).toHaveBeenCalledOnce();
+  expect(balance).toHaveBeenCalledOnce();
+  expect(balance.mock.results[0].value.bodyUsed).toBe(true);
   expect(svc.currentCredits(acc.id)).toBeNull();
 });
 

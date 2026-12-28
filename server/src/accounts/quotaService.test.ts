@@ -553,7 +553,7 @@ it('八路目录核验释放和续排，超时允许迟到成功', async () => {
   await vi.waitFor(() => expect(db.get(target)?.directoryPlace).toBeUndefined());
 });
 
-it('超时后同编号重加，旧结果不能放行新任务', async () => {
+it('超时后同编号恢复，旧结果不能放行新任务', async () => {
   const { db, dir } = await subscription('本机');
   const target = { ...key, id: 'again1' }, home = path.join(dir, target.id);
   fs.mkdirSync(home);
@@ -566,8 +566,7 @@ it('超时后同编号重加，旧结果不能放行新任务', async () => {
     await vi.advanceTimersByTimeAsync(5001);
     expect(db.get(target)?.directoryPlace).toBe('invalid');
     db.write([{ op: 'remove', key: target, at: 2 }]);
-    db.write([{ op: 'purge', key: target, generation: db.get(target)!.generation }]);
-    add();
+    db.write([{ op: 'restore', key: target }]);
     first.resolve(home);
     await vi.advanceTimersByTimeAsync(1);
     vi.useRealTimers();
