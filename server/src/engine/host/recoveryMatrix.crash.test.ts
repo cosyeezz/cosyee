@@ -14,19 +14,42 @@ const intents = {
   switch: { from: 'a', target: 'b' }, fork: { from: SID, nativeId: 'n', cwd: 'work' },
   rewind: { messageId: 'm', dropTurns: 1 }, handoff: { cwd: 'work', writer: 'writer' },
 };
+const notice = { conversationId: 'c', toolUseId: 'u', resultId: 'r' };
+const legacy = { cwd: 'work', engine: 'claude', accountId: 'a', isNew: true, args: ['legacy', CONFIG, 'm', 'next', 'continue', 'peer', true] };
+const input = { ...item, state: 'held', heldReason: 'restart', meta: { holdReasons: ['restart'], config: { ...CONFIG, engine: 'claude' } } };
 const columns = {
-  inputs: { ...item, content: {} }, turns: { messageIds: [1] }, frames: { type: 'user', content: [null] },
-  stops: { state: [] }, sessions: { cwd: 'work', account: 1 }, compactions: { id: 'c', origin: 'manual', stage: 1 },
-  switch: { ...intents.switch, target: {} }, fork: { ...intents.fork, from: 0 }, rewind: { ...intents.rewind, discard: {} },
-  handoff: { ...intents.handoff, writer: {} }, send: { args: 1 }, handoffs: { description: 'note', writer: {} },
-  payload: { ...item, messageId: {} }, original: { ...item, meta: { config: 1 } },
-  jobs: { conversationId: 1 }, notices: { toolUseId: [] },
+  inputs: input, turns: { messageIds: ['writer'] }, frames: { type: 'user', content: item.content },
+  stops: { state: 'stopped', account: 'a', cwd: 'work' },
+  sessions: { cwd: 'work', account: { type: 'claude', machine: 'local', accountId: 'a' }, requests: [{ requestId: 'q' }] },
+  compactions: { id: 'c', origin: 'manual', stage: 'compact', attempt: 1, resume: true, startedAt: 1, focus: '', userFocus: '' },
+  switch: { ...intents.switch, ...CONFIG }, fork: { ...intents.fork, messageId: 'm' },
+  rewind: { ...intents.rewind, discard: ['m'], anchor: 'a' },
+  handoff: { ...intents.handoff, notifications: [notice], msgId: 'm', toId: SID }, send: legacy,
+  handoffs: { description: 'note', target, writer: 'w', error: 'e', dismissed: false, notified: false, notifications: [notice], lastTurnId: 't' },
+  payload: item, original: input,
+  jobs: { conversationId: 'c', toolUseId: 'u', description: 'd', agent: 'a', background: true, state: 'done', startedAt: 1 },
+  notices: { conversationId: 'c', toolUseId: 'u', status: 'done', description: 'd', result: 'r' },
 };
+// 每次只替换一处；数组既检查容器也检查成员。
+function* corrupt(value: unknown): Generator<unknown> {
+  if (Array.isArray(value)) {
+    yield {};
+    for (const [i, entry] of value.entries()) for (const bad of corrupt(entry)) yield value.map((v, j) => i === j ? bad : v);
+  } else if (value && typeof value === 'object') {
+    yield 1;
+    for (const [key, entry] of Object.entries(value)) {
+      for (const bad of corrupt(entry)) yield { ...value, [key]: bad };
+    }
+  } else yield {};
+}
 type Column = keyof typeof columns;
 const source = '33333333-3333-4333-8333-333333333333';
 async function queue(h: Host, text = 'normal') {
   h.send(text, undefined, true);
   await until(() => h.store.pending(SID).length === 1);
+}
+function accepted(h: Host, saved: { targetS: string | null; messageId: string | null }) {
+  h.dual.local.handoffs['db'].prepare("INSERT INTO delivery_receipts(s,id,state) VALUES(?,?,'confirmed')").run(saved.targetS, saved.messageId);
 }
 function receipt(h: Host, id: string, attempt: string, total: number) {
   h.store.enqueue(id, item as Parameters<Host['store']['enqueue']>[1]);
@@ -42,7 +65,8 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
   try {
     const { handoffs } = h.dual.local, db = handoffs['db'];
     for (const field of Object.keys(columns) as Column[]) {
-      for (const raw of ['{', 'null', '[]', '{}', '0', JSON.stringify(columns[field])]) {
+      for (let raw of new Set(['{', 'null', '[]', '{}', '0', ...Array.from(corrupt(columns[field]), v => JSON.stringify(v)),
+        ...(['inputs', 'payload', 'original'].includes(field) ? [JSON.stringify({ ...item, messageId: 'wrong' })] : [])])) {
         const id = randomUUID();
         let child: string | undefined;
         switch (field) {
@@ -80,15 +104,17 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
             if (field === 'handoffs') db.prepare('UPDATE handoffs SET data=? WHERE s=?').run(raw, id);
             else if (field === 'original') {
               child = saved.targetS!;
+              raw = raw.replace('"messageId":"writer"', `"messageId":"${saved.messageId}"`);
               db.prepare('INSERT INTO inputs VALUES(?,?,?)').run(child, saved.messageId, raw);
             } else {
+              accepted(h, saved);
               handoffs.advance(saved, 'delivered');
               delegates.prepare('INSERT INTO sessions VALUES(?,1)').run(id);
               delegates.prepare(`INSERT INTO ${field}(owner,id,pos,data) VALUES(?,'j',1,?)`).run(id, raw);
             }
             break;
           }
-          default: db.prepare("INSERT INTO operations VALUES(?,?,'m','pending',?,1)").run(id, field, raw);
+          default: db.prepare("INSERT INTO operations VALUES(?,?,'m',?,?,1)").run(id, field, field === 'handoff' ? 'sending' : 'pending', raw);
         }
         cases.push({ id, field, child, label: `${field}: ${raw}` });
       }
@@ -98,6 +124,13 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
       receipt(h, id, attempt, total);
       expect.soft(() => h.store.receipts.blocked(id)).toThrow('未决投递记录不完整');
       cases.push({ id, field: 'payload', label: `回执 ${attempt}/${total}` });
+    }
+    for (const position of [null, -1, 99, 0.5]) {
+      const id = randomUUID();
+      receipt(h, id, 'a', 1);
+      db.prepare('UPDATE delivery_receipts SET position=? WHERE s=?').run(position, id);
+      expect.soft(() => h.store.receipts.blocked(id), `位置 ${position}`).toThrow('未决投递记录不完整');
+      cases.push({ id, field: 'payload', label: `位置 ${position}` });
     }
     for (let round = 0; round < 2; round++) {
       Object.assign(h.manager, { delegateRecord: recorder });
@@ -127,9 +160,12 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
           expect.soft(row.state, label).toBe('interrupted');
           expect.soft(JSON.parse(String(row.data)), label).toEqual({ error: '交接整理已中断，请重新发起交接。', notified: true });
         } else if (field === 'send') {
+          expect.soft(mailbox.sessionError(id), label).toContain('会话数据损坏');
+          expect.soft(h.state.state.unread[id], label).toBeTruthy();
           expect.soft(handoffs['db'].prepare("SELECT 1 FROM operations WHERE s=? AND kind='send'").get(id), label).toBeTruthy();
         } else {
           expect.soft(mailbox.sessionError(child ?? id), label).toContain('会话数据损坏');
+          if (label.startsWith('位置')) expect.soft(h.store.receipts.stateOf(id, 'writer')?.state).toBe('reserved');
           if (child) expect.soft(handoffs['db'].prepare("SELECT state,json_extract(data,'$.description') AS text FROM handoffs WHERE s=?").get(id), label).toEqual({ state: 'done', text: 'note' });
         }
       }
@@ -142,6 +178,75 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
     }
   } finally { await recorder.close(); }
 }, 60000);
+
+it('重复位置不结清整理回执', async () => {
+  const h = boot(), db = h.dual.local.handoffs['db'];
+  await queue(h);
+  // 模拟旧库丢失唯一性约束，保留同名查询索引。
+  db.exec("DROP INDEX delivery_reserved; CREATE INDEX delivery_reserved ON delivery_receipts(s,attempt,position) WHERE state='reserved'");
+  receipt(h, source, 'a', 2);
+  db.prepare("INSERT INTO inputs VALUES(?,'other',?)").run(source, JSON.stringify({ ...item, messageId: 'other' }));
+  db.prepare("INSERT INTO delivery_receipts(s,id,attempt,position,total,state) VALUES(?,'other','a',0,2,'reserved')").run(source);
+  expect.soft(() => h.store.receipts.blocked(source)).toThrow('未决投递记录不完整');
+  await h.mainMailbox.start();
+  await h.mainMailbox.start();
+  await until(() => f.received().includes('normal'));
+  expect(h.dual.local.mailbox.sessionError(source)).toContain('会话数据损坏');
+  expect(db.prepare("SELECT count(*) n FROM delivery_receipts WHERE s=? AND state='reserved'").get(source)?.n).toBe(2);
+});
+
+it('旧发送迁移 SQLite 故障拒绝启动，同宿主排障重试只投一次', async () => {
+  let h = boot();
+  await queue(h);
+  h.bindAccount(source, 'a');
+  h.sessionStore.setConfig(source, CONFIG);
+  h.store.intent(source, 'send', 'waiting', { ...legacy, cwd: h.cwd, args: ['legacy', CONFIG, 'm', 'next'] }, 'm');
+  const db = h.dual.local.handoffs['db'];
+  db.exec(`CREATE TEMP TRIGGER refuse BEFORE INSERT ON inputs WHEN NEW.s='${source}' BEGIN SELECT RAISE(ABORT,'disk'); END`);
+  await expect(h.mainMailbox.start()).rejects.toMatchObject({ code: 'ERR_SQLITE_ERROR', errcode: 1811 });
+  expect(h.store.intents('send', source)).toHaveLength(1);
+  expect(h.dual.local.mailbox.isIsolated(source)).toBe(false);
+  db.exec('DROP TRIGGER refuse');
+  for (let i = 0; i < 3; i++) {
+    await h.mainMailbox.start();
+    await h.mainMailbox.start();
+    expect(h.store.intents('send', source)).toHaveLength(0);
+    await until(() => f.received().includes('normal') && f.received().includes('legacy'));
+    expect(f.received().filter(t => t === 'legacy')).toHaveLength(1);
+    if (i === 2) break;
+    await h.state.idle();
+    const copy = f.crash();
+    await h.close();
+    h = boot(copy);
+  }
+});
+
+it('delivered 无受理证据不占用、不确认，跨宿主只提示一次并可按原编号重试', async () => {
+  let h = boot();
+  await queue(h);
+  const store = h.dual.local.handoffs;
+  const saved = store.prepare(store.begin(source, 'r'), 'note', target, 't')!;
+  store.advance(saved, 'delivered');
+  for (let i = 0; i < 3; i++) {
+    const { handoffs } = h.dual.local;
+    h.manager['cwdOf'].set(source, h.cwd);
+    const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+    const unread = vi.spyOn(h.dots, 'markUnread');
+    expect.soft(handoffs.occupied().has(source)).toBe(false);
+    await h.mainMailbox.start();
+    await h.mainMailbox.start();
+    await until(() => f.received().includes('normal'));
+    expect(h.manager.handoffs.progress(source)).toMatchObject({ state: 'failed', error: expect.stringContaining('中断') });
+    expect(unread.mock.calls.filter(([s]) => s === source)).toHaveLength(i ? 0 : 1);
+    expect(send).not.toHaveBeenCalled();
+    expect(handoffs.reusable(source, 't', handoffs)).toMatchObject({ state: 'prepared', description: 'note', messageId: saved.messageId, targetS: saved.targetS });
+    if (i === 2) break;
+    await h.state.idle();
+    const copy = f.crash();
+    await h.close();
+    h = boot(copy);
+  }
+});
 
 it.each(['switch', 'fork', 'rewind', 'handoff'] as const)('%s 接管 SQLite 故障拒绝启动，撤销占用后原宿主可重试', async kind => {
   const h = boot();
@@ -163,11 +268,12 @@ it.each(['switch', 'fork', 'rewind', 'handoff'] as const)('%s 接管 SQLite 故�
   if (legacy) expect(h.store.intents(kind, source)).toHaveLength(0);
 });
 
-it.each(['登记', '确认', '目录'] as const)('已受理后%s故障持续可见，重复接管不再投递', async point => {
+it.each(['登记', '确认', '创建通知', '目录'] as const)('已受理后%s故障持续可见，重复接管不再投递', async point => {
   const h = boot();
   await queue(h);
   const { handoffs } = h.dual.local, db = handoffs['db'];
   const saved = handoffs.prepare(handoffs.begin(source, 'r'), 'note', target, 't')!;
+  accepted(h, saved);
   handoffs.advance(saved, 'delivered');
   h.bindAccount(source, 'a');
   h.sessionStore.setConfig(source, CONFIG);
@@ -178,6 +284,7 @@ it.each(['登记', '确认', '目录'] as const)('已受理后%s故障持续可�
     return get(id, key);
   });
   const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  if (point === '创建通知') vi.spyOn(h.manager.handoffs['p'], 'created').mockImplementationOnce(() => { throw Error('通知失败'); });
   if (point === '确认') db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
   await h.mainMailbox.start();
   await until(() => f.received().includes('normal'));
@@ -213,8 +320,16 @@ it('文件系统错误上抛，参数绑定失败保留业务处理，无处理�
   recovery.isolate(source, range, handle);
   expect(handle).toHaveBeenCalledOnce();
   expect(h.dual.local.mailbox.isIsolated(source)).toBe(false);
+  const { mailbox } = h.dual.local;
+  const isolate = vi.spyOn(mailbox, 'isolate');
   recovery.isolate(source, range);
-  expect(h.dual.local.mailbox.isIsolated(source)).toBe(true);
+  recovery.isolate(source, range);
+  expect(isolate).toHaveBeenCalledOnce();
+  expect(mailbox.isIsolated(source)).toBe(true);
+  h.store.intent(SID, 'switch', 'pending', { ...intents.switch, target: 1 });
+  recovery.isolate(SID, failure(() => h.store.intents('switch')), handle);
+  expect(mailbox.isIsolated(SID)).toBe(true);
+  expect(handle).toHaveBeenCalledOnce();
 });
 
 it('未决收尾晚到异常也释放检查占用', async () => {

@@ -18,7 +18,7 @@ async function chat(h: Host) {
   expect(f.received().filter(t => t !== note)).toEqual(['等待接管', '恢复后继续']);
 }
 
-it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', '记录'])('%s 损坏不阻塞其他会话，重试及三次重启不重投', async point => {
+it.each(['prepared', 'delivering', 'delivered', '空数组', '空文字', '来源队列', '来源目录', '记录'])('%s 损坏不阻塞其他会话，重试及三次重启不重投', async point => {
   let h = boot();
   await normal(h);
   const { handoffs, mailbox } = h.dual.local;
@@ -26,11 +26,16 @@ it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', 
   const saved = handoffs.prepare(handoffs.begin(source, 'r'), note, target, 'turn')!;
   const child = saved.targetS!;
   const db = handoffs['db'];
-  const broken = ['prepared', 'delivering', 'delivered'].includes(point);
+  const broken = ['prepared', 'delivering', 'delivered', '空数组', '空文字'].includes(point);
+  let raw = '{';
   if (point !== '记录') {
     await mailbox.accept({ sessionId: child, messageId: saved.messageId!, text: note, mode: 'next', config: CONFIG,
       opening: { cwd: h.cwd, machine: 'local', engine: 'claude', accountId: 'a', isNew: true } });
-    if (broken) db.prepare("UPDATE inputs SET item='{' WHERE s=?").run(child);
+    if (point.startsWith('空')) {
+      const original = mailbox['store'].inputState(child, saved.messageId!).item!;
+      raw = JSON.stringify({ ...original, content: point === '空数组' ? [] : [{ type: 'text', text: '  ' }] });
+    }
+    if (broken) db.prepare('UPDATE inputs SET item=? WHERE s=?').run(raw, child);
     if (point !== 'prepared') handoffs.advance(saved, point === 'delivering' ? 'delivering' : 'delivered');
     if (point === '来源队列') db.prepare("INSERT INTO inputs VALUES(?, 'bad','{')").run(source);
   } else db.exec("UPDATE handoffs SET data='{'");
@@ -49,7 +54,7 @@ it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', 
       expect(h.sessionStore.configOf(child)).toMatchObject(CONFIG);
       expect(h.sessionStore.originOf(child)).toEqual({ kind: 'handoff', sessionId: source });
       expect(handoffs['db'].prepare("SELECT state,json_extract(data,'$.description') AS text FROM handoffs").get()).toEqual({ state: 'done', text: note });
-      expect(handoffs['db'].prepare('SELECT item FROM inputs WHERE s=?').get(child)?.item).toBe('{');
+      expect(handoffs['db'].prepare('SELECT item FROM inputs WHERE s=?').get(child)?.item).toBe(raw);
     } else if (point === '来源队列') expect(mailbox.sessionError(source)).toContain('会话数据损坏');
     else if (point === '来源目录') expect(h.manager.handoffs.progress(source)).toBeNull();
     else expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
