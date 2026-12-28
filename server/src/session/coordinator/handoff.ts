@@ -1,4 +1,4 @@
-import { handoffPrefKey, isUnfinishedDelegate, type HandoffChoice, type HandoffPref, type HandoffProgress, type DelegateNotification, type StopInfo, type SessionConfig, type Decision } from '@cosyee/shared';
+import { defaultMainEffort, handoffPrefKey, isUnfinishedDelegate, type HandoffChoice, type HandoffPref, type HandoffProgress, type DelegateNotification, type StopInfo, type SessionConfig, type Decision } from '@cosyee/shared';
 import type { DelegateJobs } from '../../delegate/jobs.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import type { EngineId } from '../../engine/types.js';
@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { buildHandoffInstruction } from './handoffInstruction.js';
 import { saveHandoffNote } from './handoffNote.js';
 import { legacyHandoffRecovery, type HandoffRecord } from './handoffStore.js';
+import { isSafeId } from '../../engine/shared/pathIds.js';
+import type { SessionStore } from '../store.js';
 import { HttpError } from '../../workspaces.js';
 import type { StopStore } from '../../stops.js';
 import { ACCOUNT_UNAVAILABLE, type SwitchAccountResult, type SwitchPorts, type SwitchAccount } from './switchAccount.js';
@@ -50,7 +52,11 @@ export function activeDelegates(list: ReturnType<DelegateJobs['list']>): number 
   return list.filter(j => isUnfinishedDelegate(j.state)).length;
 }
 
-export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'sessionStore' | 'dual' | 'cwdOf' | 'runners' | 'sessions' | 'sessionAccount' | 'applyModelToSession' | 'shuttingDown' | 'emit' | 'changed'> {
+export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' | 'cwdOf' | 'runners' | 'sessions' | 'sessionAccount' | 'applyModelToSession' | 'shuttingDown' | 'emit' | 'changed'> {
+  sessionStore: SwitchPorts['sessionStore'] & Pick<SessionStore, 'binding' | 'setOrigin'>;
+  inherit(from: string, to: string, cwd: string): void;
+  title(id: string, cwd: string, text: string): void;
+  created(id: string, cwd: string): void;
   stops?: Pick<StopStore, 'get' | 'replaceIfCurrent'>;
   shutdownEpoch: number;
   accounts: boolean;
@@ -263,6 +269,42 @@ export class Handoff {
     return { ...target, engine: target.engine ?? this.p.engineIdOf(id) };
   }
 
+  /** 旧信件和定时任务没有交接记录；有记录的统一由 deliverSaved 核实受理后登记。 */
+  async created(from: string | undefined, to: string, msgId: string, cwd: string, text: string) {
+    if (from && this.active.get(from)?.record?.messageId === msgId) return;
+    await this.registerTarget(from, to, cwd, text);
+    if (from) await this.handoffDelivery(from, msgId, to);
+  }
+
+  private async registerTarget(from: string | undefined, to: string, cwd: string, text: string | undefined, record?: HandoffRecord) {
+    const { sessionStore } = this.p;
+    const target = record?.target;
+    if (target) {
+      const binding = sessionStore.binding(to);
+      if (binding.engine === target.engine && !binding.accountId) {
+        sessionStore.bind(to, { ...binding, engine: target.engine, accountId: target.account });
+      }
+      if (binding.engine === target.engine && !sessionStore.configOf(to) && (!binding.accountId || binding.accountId === target.account)) {
+        // 首条原件带有校验后实际选用的强度（包括动态模型缺省值）。
+        const item = this.p.dual.local.store.inputState(to, record.messageId!).item;
+        const config = item?.meta?.config as SessionConfig | undefined;
+        sessionStore.setConfig(to, config ?? { engine: target.engine, model: target.model, effort: target.effort ?? defaultMainEffort(target.engine) });
+      }
+    }
+    try { if (text) this.p.title(to, cwd, text); }
+    catch (error) {
+      if (record) throw error;
+      console.warn('[title] handoff capture failed', to);
+    }
+    if (from && isSafeId(from) && from !== to) {
+      sessionStore.setOrigin('handoff', to, from);
+      this.p.inherit(from, to, cwd);
+    }
+    try { this.p.created(to, cwd); }
+    catch (error) { if (record) throw error; }
+    if (record) await sessionStore.idle();
+  }
+
   private async deliverSaved(id: string, active: ActiveHandoff): Promise<SwitchAccountResult> {
     const { handoffs } = this.p.dual.local;
     let record = active.record!;
@@ -290,6 +332,8 @@ export class Handoff {
         if (!sent) throw new Error('交接已取消');
         active.record = record = sent;
       }
+      await this.registerTarget(id, toId, active.cwd, record.description, record);
+      if (this.p.shuttingDown || this.active.get(id) !== active) throw new Error('交接已取消');
       const pending = active.jobs.pendingNotifications();
       active.notifications ??= (record.notifications ?? []).flatMap(ref => pending.filter(({ n }) =>
         ref.resultId ? n.resultId === ref.resultId : n.conversationId === ref.conversationId && n.toolUseId === ref.toolUseId).map(({ n }) => n));

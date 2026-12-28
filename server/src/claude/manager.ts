@@ -765,6 +765,9 @@ export class Manager {
       defaultConfigForAccount: (...params) => this.defaultConfigForAccount(...params),
       decisionsOf: (...params) => this.decisionsOf(...params),
       deliver: params => this.deliverSessionMessage(params),
+      inherit: (from, to, cwd) => this.inheritStageSession(from, to, cwd, true),
+      title: (id, cwd, text) => this.autoTitle?.first(id, cwd, titleSeedText(text, true)),
+      created: (id, cwd) => this.onSessionCreated?.(id, cwd),
       sendInternal: (...params) => this.sendInternal(...params),
       get accounts() { return !!host.accounts; },
       needsModels: (engine, account) => engine !== 'claude' && this.engineAccount?.(engine, account)?.id === account && this.hasModelLoader(engine),
@@ -2200,23 +2203,15 @@ export class Manager {
     });
     if (result?.duplicate) {
       if (p.handoff && p.handoffFrom) this.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId);
-      return 'ok';
-    }
-    if (creating) {
-      if (p.handoff && this.autoTitle) {
-        try { this.autoTitle.first(p.toId, cwd!, titleSeedText(p.text, true)); }
-        catch { console.warn('[title] handoff capture failed', p.toId); }
-      }
-      const from = p.handoff ? p.handoffFrom : p.sendFrom;
+    } else if (creating && p.handoff) {
+      await this.handoffs.created(p.handoffFrom, p.toId, p.msgId, cwd!, p.text);
+    } else if (creating) {
+      const from = p.sendFrom;
       if (from && isSafeId(from) && from !== p.toId) {
-        if (p.handoff) this.sessionStore.setOrigin('handoff', p.toId, from);
-        else this.sessionStore.setOrigin('send', p.toId, from);
+        this.sessionStore.setOrigin('send', p.toId, from);
         this.inheritStageSession(from, p.toId, cwd!, true);
-        if (p.handoff) await this.handoffs.handoffDelivery(from, p.msgId, p.toId);
       }
-      try {
-        this.onSessionCreated?.(p.toId, cwd!);
-      } catch { /* 通知失败不影响投递 */ }
+      try { this.onSessionCreated?.(p.toId, cwd!); } catch { /* 通知失败不影响投递 */ }
     }
     return 'ok';
   }

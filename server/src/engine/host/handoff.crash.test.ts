@@ -276,10 +276,13 @@ it.each([
 });
 
 it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeFail'])('%s 受理后断电：登记落盘才完成，两次重启不重投', async point => {
+  // 默认夹具的单字母账号在重新加载状态时会被清洗。
+  await f.dispose();
+  f = crashFixture('claude', undefined, { accounts: [{ id: 'aaaa', placement: 'host' }, { id: 'bbbb', placement: 'host' }] });
   const h = await hello();
   h.state.setSkillOptSession(SID, { target: 'skill:cosyee:hello', stage: 'struct' });
   await h.state.idle();
-  await start(h);
+  await h.manager.startHandoff(SID, { organize: { ...REQ.organize, account: 'aaaa' }, target: { ...REQ.target, account: 'bbbb' } });
   await wrapping(h);
   const active = h.manager.handoffs.active.get(SID)!;
   const store = h.dual.local.handoffs;
@@ -295,7 +298,7 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
     expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
     const child = store.unfinished()[0]!.targetS!;
     await idle(h, child);
-    if (point === 'edited') h.sessionStore.setConfig(child, { model: 'sonnet', effort: 'high' });
+    if (point === 'edited') h.sessionStore.setConfig(child, { model: 'opus', effort: 'high' });
     await h.state.idle();
     snapshot = f.crash();
   } else {
@@ -311,13 +314,23 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
   for (let i = 0; i < 2; i++) {
     const next = f.boot(snapshot, { manualMailbox: true });
     const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+    const first = vi.fn(), created = vi.fn();
+    Object.assign(next.manager, { autoTitle: { first, stop() {} }, onSessionCreated: created });
     await next.mainMailbox.start();
     await until(() => !intent(next) && !shown(next));
+    if (!i && point !== 'done') {
+      expect(first).toHaveBeenCalledWith(child, next.cwd, expect.stringContaining(LETTER));
+      expect(created).toHaveBeenCalledWith(child, next.cwd);
+    } else {
+      expect(first).not.toHaveBeenCalled();
+      expect(created).not.toHaveBeenCalled();
+    }
     expect(send).not.toHaveBeenCalled();
     expect(next.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
     expect.soft(next.sessionStore.originOf(child)).toEqual({ kind: 'handoff', sessionId: SID });
-    expect.soft(next.sessionStore.configOf(child)).toMatchObject({ model: 'sonnet', effort: point === 'edited' ? 'high' : 'low' });
-    expect.soft(next.sessionStore.boundClaudeAccount(child)).toBe('b');
+    expect.soft(next.sessionStore.configOf(child)).toMatchObject(point === 'edited'
+      ? { model: 'opus', effort: 'high' } : { model: 'sonnet', effort: 'low' });
+    expect.soft(next.sessionStore.boundClaudeAccount(child)).toBe('bbbb');
     expect.soft(next.state.getSkillOptSession(child)).toEqual(next.state.getSkillOptSession(SID));
     if (!i && point !== 'edited' && point !== 'writeFail') {
       await until(() => log().includes('新会话'));

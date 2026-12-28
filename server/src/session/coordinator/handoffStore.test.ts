@@ -84,7 +84,7 @@ it('关库重开后说明与编号完整；准备和投递失败均可改选重�
   const updated = store.retarget({ ...failed, description: '不可写', targetS: '不可写', messageId: '不可写' } as HandoffRecord, changed)!;
   expect(updated).toMatchObject({ ...ids, target: changed, description });
   const delivered = store.advance(store.advance(updated, 'delivering')!, 'delivered')!;
-  expect(delivered.description).toBeUndefined();
+  expect(delivered.description).toBe(description); // 断电后仍可补登记标题
   const done = store.advance(delivered, 'done')!;
   expect(done).toMatchObject({ ...ids, state: 'done' });
   expect(JSON.parse(String(db.prepare('SELECT data FROM handoffs').get()!.data))).not.toHaveProperty('description');

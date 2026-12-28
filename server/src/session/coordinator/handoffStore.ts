@@ -140,7 +140,7 @@ export class HandoffStore {
 
   advance(expected: Expected, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted') {
     const { state } = expected;
-    if (state === 'delivered' && next === 'done') return this.update(expected, next, { error: null });
+    if (state === 'delivered' && next === 'done') return this.update(expected, next, { description: null, error: null });
     if (state !== 'writing' && state !== 'prepared' && state !== 'delivering') throw new Error('交接已结束或等待确认');
     if (state === 'writing' && (next === 'failed' || next === 'interrupted')) {
       return this.failWriting(expected, next === 'failed' ? 'error' : next);
@@ -148,7 +148,7 @@ export class HandoffStore {
     if (next === 'failed' && state !== 'writing') return this.update(expected, 'prepared', { error: errors[state] });
     if (next === 'cancelled' || next === 'interrupted') return this.update(expected, next, { error: null });
     if (next === 'delivering' && state === 'prepared') return this.update(expected, next, { error: null });
-    if (next === 'delivered' && (state === 'delivering' || state === 'prepared')) return this.update(expected, next, { description: null, error: null });
+    if (next === 'delivered' && (state === 'delivering' || state === 'prepared')) return this.update(expected, next, { error: null });
     throw new Error('非法交接状态跳转');
   }
 
