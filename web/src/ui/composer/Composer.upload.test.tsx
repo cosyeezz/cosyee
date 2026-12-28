@@ -4,6 +4,7 @@ import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PickedItem } from '@cosyee/shared';
 import { readSessionDraft, writeSessionDraft } from './draft';
+import { DraftWrites } from './draftWrites';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -176,6 +177,41 @@ describe('会话发送保护', () => {
     await u.done(0);
     expect(m.chips()).toHaveLength(1);
     expect(m.ed().textContent).toContain('正文');
+  });
+
+  it.each(['成功', '失败', '并行', '永久删除'])('删除占位换实例仍等请求结束：%s', async mode => {
+    const u = controlledUpload();
+    const draftWrites = new DraftWrites(vi.fn());
+    const sessionKey = '取消' + mode;
+    const m = mount({ sessionKey, upload: u.upload, draftWrites });
+    act(() => m.ref.current!.appendText('正文'));
+    await m.choose(mode === '并行' ? [file('a.txt'), file('b.txt')] : [file('a.txt')]);
+    act(() => {
+      m.pending()[0].remove();
+      m.ed().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    m.switchTo('elsewhere');
+    if (mode === '永久删除') {
+      draftWrites.purge(sessionKey);
+      await u.done(0);
+      expect(draftWrites.count(sessionKey)).toBe(0);
+      expect(readSessionDraft(sessionKey).text).toBe('');
+      return;
+    }
+    m.switchTo(sessionKey);
+    expect(m.pending()).toHaveLength(mode === '并行' ? 1 : 0);
+    if (mode === '并行') await u.done(1);
+    expect(m.sendBtn()?.disabled).toBe(true);
+    m.enter();
+    expect(m.onSend).not.toHaveBeenCalled();
+    if (mode === '失败') await act(async () => u.calls[0].reject(Error('失败')));
+    else await u.done(0);
+    expect(m.sendBtn()?.disabled).toBe(false);
+    expect(m.pending()).toHaveLength(0);
+    expect(readSessionDraft(sessionKey).text).not.toContain('a.txt');
+    if (mode === '并行') expect(readSessionDraft(sessionKey).text).toContain('b.txt');
+    m.enter();
+    expect(m.onSend).toHaveBeenCalledOnce();
   });
 
   it('普通上传不阻塞其他会话发送', async () => {

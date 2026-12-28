@@ -802,7 +802,7 @@ describe('主会话轮末额度', () => {
     expect(sends()).toMatchObject([{ sessionId: 's1', text: saved }]);
   });
 
-  it('阶段最大化接手上传占位和发送门禁', async () => {
+  it.each([false, true])('阶段最大化接手上传占位和发送门禁，已删：%s', async removed => {
     vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     let finish!: () => void;
     vi.spyOn(api, 'upload').mockImplementation(() => new Promise(resolve => {
@@ -820,16 +820,26 @@ describe('主会话轮末额度', () => {
       expect.soft(host.querySelector<HTMLButtonElement>('.cz-composer__btn--send')?.disabled).toBe(true);
     };
     pending();
-    const full = await pendingStage('full', 'a');
-    await act(async () => full.finish());
-    pending();
+    if (removed) act(() => {
+      body().querySelector('[data-pending]')!.remove();
+      body().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    for (const position of ['full', 'dock', 'full'] as const) {
+      const next = await pendingStage(position, 'a');
+      await act(async () => next.finish());
+      if (!removed) pending();
+      else {
+        expect(body().querySelector('[data-pending]')).toBeNull();
+        expect(host.querySelector<HTMLButtonElement>('.cz-composer__btn--send')?.disabled).toBe(true);
+      }
+    }
     act(() => editor().submit());
     expect.soft(sends()).toHaveLength(0);
     await act(async () => finish());
     await tick(500);
     expect(readSessionDraft('a').text).toContain('正文');
     act(() => editor().submit());
-    expect(sends()).toMatchObject([{ sessionId: 'a', text: expect.stringContaining('/mock/a.txt') }]);
+    expect(sends()).toMatchObject([{ sessionId: 'a', text: removed ? '正文' : expect.stringContaining('/mock/a.txt') }]);
     expect(readSessionDraft('a').text).toBe('');
   });
 

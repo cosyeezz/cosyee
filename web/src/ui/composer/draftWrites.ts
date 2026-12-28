@@ -42,14 +42,12 @@ export class DraftWrites {
       if (this.editors.get(owner.id) === editor) this.editors.delete(owner.id);
       if (this.anonymous === owner) this.anonymous = undefined;
       owner.detached = true;
-      // 只把切走时还在的上传占位交给下一次挂载；用户删掉的不能复活。
-      const slots = this.uploads.get(owner.id);
-      if (slots) {
-        for (const slot of slots) {
-          if (!owner.id || (slot.placed && !editor.ed.contains(slot.el))) slots.delete(slot);
-          else { slot.el.remove(); slot.placed = false; }
-        }
-        if (!slots.size) this.uploads.delete(owner.id);
+      if (!owner.id) this.uploads.delete(null);
+      else for (const slot of this.uploads.get(owner.id) ?? []) {
+        // 已放过但不在 DOM 的占位是用户删除的：不再投放，仍计入在途请求。
+        if (!editor.ed.contains(slot.el)) continue;
+        slot.el.remove();
+        slot.placed = false;
       }
       this.flush();
     };
