@@ -459,6 +459,14 @@ describe('主会话轮末额度', () => {
     expect(side().workspaces).toEqual(before);
   });
 
+  it('同批引用只消费一次：只有引用也能发送', async () => {
+    const { props, editor } = await editing();
+    act(() => editor().submit());
+    act(() => props().onRestoreQuotes!([{ quote: '引用', reply: '回复' }]));
+    act(() => { editor().submit(); editor().submit(); });
+    expect(sends().map(m => m.text)).toEqual(['原稿', '> 引用\n\n回复']);
+  });
+
   it.each(['编号', '匿名', '空提交'])('同批引用只消费一次：%s', async mode => {
     const { editor, props } = await editing(mode !== '编号');
     const source = { msgId: 'msg', exact: '引用' };
@@ -796,6 +804,19 @@ describe('主会话轮末额度', () => {
     const expected = mode === '附件' ? '原稿临 @"/mock/x.txt" 最终'
       : old.slice(0, from) + data + (mode === '跨段首' ? '时' : '') + '最终' + (tail ? '户' : '');
     expect([serialize(readSegments(body())), readSessionDraft('s1').text]).toEqual([expected, expected]);
+  });
+
+  it('匿名首发同批先改配置再连续提交，两条都使用刚选的模型', async () => {
+    const { props, editor } = await editing(true);
+    const original = editor();
+    const next = { ...props().config, model: 'new' };
+    act(() => {
+      props().onConfigChange(next);
+      original.submit();
+      original.appendText('第二条');
+      original.submit();
+    });
+    expect(sends().map(m => m.config.model)).toEqual(['new', 'new']);
   });
 
   it.each(['两次', '三次', '切走', '拒发'])('匿名首发连续提交：%s', async mode => {
