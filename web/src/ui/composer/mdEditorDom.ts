@@ -110,7 +110,13 @@ export function scanDictation(root: HTMLElement, points: ScanPoint[] = []) {
     if (!s) return;
     if (file && needsMentionSpace(s)) {
       body += ' ';
-      spans[spans.length - 1].to++;
+      // 补出的分隔符属于前一个附件，夹在中间的在途占位两端仍须相等。
+      let i = spans.length - 1;
+      while (spans[i].pending) {
+        spans[i].from++;
+        spans[i--].to++;
+      }
+      spans[i].to++;
     }
     body += s;
     file = false;
@@ -119,10 +125,13 @@ export function scanDictation(root: HTMLElement, points: ScanPoint[] = []) {
     const at = scan.positions[i];
     append(text.slice(start, at));
     const pending = isPendingChip(chip);
-    const from = body.length;
+    let from = body.length;
     if (!pending) {
-      if (isSessionChip(chip)) append(sessionChipText(chip));
-      else {
+      if (isSessionChip(chip)) {
+        const ref = sessionChipText(chip);
+        append(ref);
+        from = body.length - ref.length;
+      } else {
         if (body && !/\s$/.test(body)) body += ' ';
         body += CHIP_CHAR;
         file = true;

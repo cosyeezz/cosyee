@@ -63,7 +63,11 @@ export function chipifySessionRefs(root: HTMLElement, lookup: SessionTitleLookup
   if (!lookup) return false;
   const { text, chips, positions } = scanEditor(root);
   // 整段写法的标题区里夹着文件标签时不换（芯片会吞掉标签）
-  const refs = findSessionRefs(text, lookup).filter((r) => !positions.some(at => at >= r.start && at < r.end));
+  let candidate = 0;
+  const refs = findSessionRefs(text, lookup).filter((r) => {
+    while (positions[candidate] < r.start) candidate++;
+    return !(positions[candidate] < r.end);
+  });
   if (!refs.length) return false;
   const sel = getSelectionOffsets(root);
   const mapOffset = (o: number): number => {

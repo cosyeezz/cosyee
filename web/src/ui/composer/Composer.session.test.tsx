@@ -9,6 +9,7 @@ import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../flow/flow
 import { readSessionDraft, writeSessionDraft } from './draft';
 import { DraftWrites } from './draftWrites';
 import { readSegments } from './editorDom';
+import { scanEditor, setSelectionOffsets } from './mdEditorDom';
 import { chipifySessionRefs, createSessionChip } from './sessionChip';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -242,6 +243,29 @@ describe('输入框会话芯片', () => {
 });
 
 describe('chipifySessionRefs / readSegments', () => {
+  it('整段引用内只有字面对象符时可转换，包含真实节点时不吞节点', () => {
+    const ed = document.createElement('div');
+    const old = createSessionChip(A, '旧');
+    ed.append('会话「', old, `」（sessionId: ${A}） 会话「\ufffc」（sessionId: ${A}）`);
+    expect(chipifySessionRefs(ed, id => titles[id])).toBe(true);
+    expect(scanEditor(ed).chips[0]).toBe(old);
+    expect(scanEditor(ed).text).toBe(`会话「\ufffc」（sessionId: ${A}） \ufffc`);
+  });
+
+  it('列表缩进映射真实引用位置，退格不误删字面对象符', () => {
+    const m = mount();
+    m.type(`- \ufffc ${A}`);
+    const ed = m.ed(), old = m.chips()[0];
+    setSelectionOffsets(ed, 2, 2);
+    m.key('Tab');
+    expect(scanEditor(ed).text).toBe('  - \ufffc \ufffc');
+    expect(scanEditor(ed).positions).toEqual([6]);
+    setSelectionOffsets(ed, 5, 5);
+    m.key('Backspace');
+    expect(scanEditor(ed).text).toBe('  - \ufffc \ufffc');
+    expect(m.chips()[0]).toBe(old);
+  });
+
   it('已知会话编号前的字面对象符不占用芯片', () => {
     const ed = document.createElement('div');
     const old = createSessionChip(A, '旧');

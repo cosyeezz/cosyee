@@ -61,6 +61,25 @@ it('固定种子：随机替换、插删和占位移动不覆盖用户字或最�
   }
 });
 
+it('附件和文字之间的占位两侧都在补出的空格之后', () => {
+  const p = chip('pending');
+  p.dataset.pending = '';
+  const ed = editor(chip('/a'), p, '后');
+  const snap = scanDictation(ed, [{ node: ed, offset: 1 }, { node: ed, offset: 2 }]);
+  expect(snap.offsets).toEqual([2, 2]);
+  snap.apply({ from: 2, to: 3, insert: '新', caret: 3 }, true);
+  expect(ser(ed)).toBe('@"/a" 新');
+  expect(ed.contains(p)).toBe(true);
+});
+
+it('会话芯片两侧写回不删引用，替换整颗芯片时只删该引用', () => {
+  const h = createSessionChip('123', '标题');
+  const ed = editor('前', h, '后');
+  const snap = scanDictation(ed);
+  snap.apply({ from: 1, to: snap.text.length - 1, insert: '新', caret: 2 }, true);
+  expect(ser(ed)).toBe('前新后');
+});
+
 it('段首占位两侧映射到同一坐标，写回时占位仍在识别之前', () => {
   const slot = chip('pending');
   slot.setAttribute('data-pending', '');
