@@ -621,7 +621,7 @@ export class LoginFlowManager {
       throw fault('CONFLICT', '重登只能在同一位置切换网络出口，跨位置请使用换位置接口');
     }
     if (flow.mode === 'relocate' && flow.targetAccountId) {
-      const originPlaceRaw = this.deps.db.placeOf({ family: flow.adapter.family, id: flow.targetAccountId });
+      const originPlaceRaw = this.deps.db.selectedPlace({ family: flow.adapter.family, id: flow.targetAccountId });
       if (originPlaceRaw === undefined) {
         throw fault('CONFLICT', '原账号已不存在或已被移除，无法继续换位置');
       }

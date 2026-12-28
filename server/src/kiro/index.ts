@@ -404,7 +404,7 @@ export class KiroService {
   }
 
   private hostAccounts() {
-    return this.accounts.listKiroAccounts().filter(a => !this.isolated(a.dir) && (!this.accounts.placeOf || this.accounts.placeOf(a.id) === 'host'));
+    return this.accounts.listKiroAccounts().filter(a => (!this.accounts.placeOf || this.accounts.placeOf(a.id) === 'host') && !this.isolated(a.dir));
   }
 
   /** 管理门面只查询导入来源，不探测组件或服务。 */
@@ -457,9 +457,9 @@ export class KiroService {
 
   /** 账号登记的运行位置；没选或与目录不一致时报错 */
   private placeFor(id: string, dir: string): 'host' | 'vm' {
-    const actual = this.isolated(dir) ? 'vm' : 'host';
-    const place = this.accounts.placeOf ? this.accounts.placeOf(id) : actual;
+    const place = this.accounts.placeOf?.(id);
     if (place === null) throw new HttpError(409, '请先选择运行位置');
+    const actual = this.isolated(dir) ? 'vm' : 'host';
     if (place !== undefined && place !== actual) throw new HttpError(409, PLACE_MISMATCH);
     return actual;
   }

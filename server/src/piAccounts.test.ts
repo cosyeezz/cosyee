@@ -647,7 +647,7 @@ describe('PiAccounts', () => {
     db.write([
       { op: 'active', family: 'pi', id: null },
       { op: 'invalidate', key: { family: 'pi', id: first.id } },
-      { op: 'add', family: 'pi', account: { ...first, id, dir, createdAt: first.createdAt + 1 } },
+      { op: 'add', family: 'pi', directoryPlace: 'host', account: { ...first, id, dir, createdAt: first.createdAt + 1 } },
     ]);
     index = new AccountSnapshotIndex(db.snapshot());
     expect(acc.activeId()).toBe(first.id);
@@ -680,7 +680,7 @@ describe('PiAccounts', () => {
     fs.mkdirSync(dupDir, { recursive: true });
     fs.copyFileSync(path.join(first.dir, 'auth.json'), path.join(dupDir, 'auth.json'));
     const credential = fs.readFileSync(path.join(dupDir, 'auth.json'));
-    store.accountDb.write([{ op: 'add', family: 'pi', account: { ...first, id: 'dupdup01', dir: dupDir, createdAt: first.createdAt + 1 } }]);
+    store.accountDb.write([{ op: 'add', family: 'pi', directoryPlace: 'host', account: { ...first, id: 'dupdup01', dir: dupDir, createdAt: first.createdAt + 1 } }]);
     expect(acc.list().list).toHaveLength(2);
     expect(acc.list().duplicates).toBe(1);
     expect(acc.accountFor('dupdup01')).toBeNull();

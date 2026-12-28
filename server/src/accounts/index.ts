@@ -665,7 +665,7 @@ export class Accounts {
   }
 
   private placed(id: string): boolean {
-    return !!this.db.placeOf(claudeKey(id), true);
+    return !!this.db.placeOf(claudeKey(id));
   }
 
   private boundClaudeIds(): ReadonlySet<string> {
@@ -739,7 +739,8 @@ export class Accounts {
       if (a.id === excludeId) continue;
       if (!this.placed(a.id)) continue;
       if (this.deps.store.isAccountDisabled('claude', a.id)) continue;
-      if (this.db.placeOf(claudeKey(a.id)) !== 'vm' && !fs.existsSync(a.dir)) continue;
+      const place = this.db.placeOf(claudeKey(a.id));
+      if (!place || (place === 'host' && !fs.existsSync(a.dir))) continue;
       if (opts?.subscriptionOnly && this.isApi(a.id)) continue;
       if (!this.isStoredLoggedIn(a)) continue;
       return { id: a.id, dir: a.dir };
@@ -776,14 +777,14 @@ export class Accounts {
 
   activeId(): string {
     const id = this.s.active;
-    if (id && (this.placed(id) || this.record(id)?.directoryPlace === 'pending') && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
+    if (id && (this.placed(id) || this.record(id)?.directoryPlace) && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
   /** Claude 委派子代理当前选用的默认账号 id（账号不在时回落到第一个可用账号，都没有时退回 'default'） */
   subagentClaudeId(): string {
     const id = this.deps.store.state.delegateDefaultAccounts.claude;
-    if (id && this.placed(id) && this.has(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
+    if (id && (this.placed(id) || this.record(id)?.directoryPlace) && this.has(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
@@ -937,10 +938,8 @@ export class Accounts {
     if (dir === undefined) return { ok: false, code: 404, error: '账号不存在' };
     const row = this.record(id);
     if (row?.directoryPlace) {
-      if (row.directoryPlace === 'pending' || (row.directoryPlace === 'invalid' && this.db.retryDirectory(row)))
-        return { ok: false, code: 400, error: '正在核验账号目录' };
-      if (this.db.directoryMissing(row)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
-      return { ok: false, code: 400, error: row.directoryPlace === 'invalid' ? '账号目录暂时无法核验，请稍后重试' : '账号目录与运行位置不符' };
+      const problem = this.db.directoryProblem(row, '账号的配置目录不存在了，请移除后重新添加');
+      if (problem) return { ok: false, ...problem };
     }
     if (dir && row?.place !== 'vm' && !fs.existsSync(dir)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
     if (this.deps.store.isAccountDisabled('claude', id)) return { ok: false, code: 400, error: '该账号已停用' };
@@ -1003,7 +1002,7 @@ export class Accounts {
     const now = Date.now();
     const c = this.usableCache.get(id);
     if (c && now - c.at < USABLE_TTL_MS) return c.ok;
-    const place = this.db.placeOf(claudeKey(id), true);
+    const place = this.db.placeOf(claudeKey(id));
     const ok = dir === null ? this.isDefaultVisible() : !!place && (place === 'vm' || fs.existsSync(dir)) && this.isStoredLoggedIn({ id, dir });
     this.usableCache.set(id, { ok, at: now });
     return ok;
@@ -1051,7 +1050,7 @@ export class Accounts {
     const active = this.s.active && this.find(this.s.active);
     const present = (id: string, dir: string) => {
       const row = this.record(id);
-      return !!row && (row.directoryPlace === 'pending' || (!row.directoryPlace && (row.place === 'vm' || fs.existsSync(dir))));
+      return !!row && (!!row.directoryPlace || row.place === 'vm' || fs.existsSync(dir));
     };
     if (!active || !present(active.id, active.dir) || this.deps.store.isAccountDisabled('claude', active.id)) {
       const next = this.firstUsableAccount()?.id ?? null;
@@ -1136,7 +1135,7 @@ export class Accounts {
    */
   prepare(accountId: string): void {
     const dir = this.dirFor(accountId);
-    if (dir && (this.db.placeOf(claudeKey(accountId), true) !== 'host' || this.noHost(dir))) return;
+    if (dir && (this.db.placeOf(claudeKey(accountId)) !== 'host' || this.noHost(dir))) return;
     this.syncSubagentBack(accountId, { silent: true });
     if (!dir) return;
     try {
@@ -1151,7 +1150,7 @@ export class Accounts {
    */
   syncSubagentBack(accountId: string, opts?: { silent?: boolean }): boolean {
     const mainDir = this.dirFor(accountId);
-    if (mainDir === undefined || (mainDir && this.db.placeOf(claudeKey(accountId), true) !== 'host') || this.noHost(mainDir)) return false;
+    if (mainDir === undefined || (mainDir && this.db.placeOf(claudeKey(accountId)) !== 'host') || this.noHost(mainDir)) return false;
     if (this.isLoggingIn(accountId)) return false;
     try {
       const wrote = syncSubagentToMain(accountId, mainDir, this.deps.subagentSpace);
@@ -1222,7 +1221,7 @@ export class Accounts {
       return;
     }
     const a = this.find(accountId);
-    if (a && this.db.placeOf(claudeKey(a.id), true) === 'host' && fs.existsSync(a.dir)) this.sync(a.dir);
+    if (a && this.db.placeOf(claudeKey(a.id)) === 'host' && fs.existsSync(a.dir)) this.sync(a.dir);
   }
 
   private listMetadata() {
@@ -1439,7 +1438,7 @@ export class Accounts {
         if (e.id === apiDef) e.delegateDefault = true;
       } else {
         if (e.id === claudeDef) e.delegateDefault = true;
-        if (e.loggedIn && this.db.placeOf(claudeKey(e.id)) !== 'vm') e.resetProbe = this.resetProbe.statusOf(e.id);
+        if (e.loggedIn && this.db.placeOf(claudeKey(e.id)) === 'host') e.resetProbe = this.resetProbe.statusOf(e.id);
       }
       const lt = this.lastTests.get(e.id);
       if (lt) e.lastTest = { ...lt };
@@ -1501,7 +1500,7 @@ export class Accounts {
   setDefaultAccount(id: string): void {
     const dir = this.dirOf(id);
     if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '该账号已停用，先启用再使用');
-    const place = this.db.placeOf(claudeKey(id), true);
+    const place = this.db.placeOf(claudeKey(id));
     if (dir && !place) throw new HttpError(400, '账号目录不可用');
     if (dir && place === 'host' && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
     if (id === this.activeId() && (this.s.active || DEFAULT_ID) === id) return;
@@ -1646,7 +1645,7 @@ export class Accounts {
   codebuddyMainAccounts(): Array<{ id: string; dir: string }> {
     const out: Array<{ id: string; dir: string; position: number }> = [];
     for (const source of this.deps.store.state.codebuddyAccounts.list) {
-      if (this.db.placeOf({ family: 'codebuddy', id: source.id }) === 'vm') continue;
+      if (this.db.placeOf({ family: 'codebuddy', id: source.id }) !== 'host') continue;
       for (const { id } of this.db.byCodeBuddyReference(source.id)) {
         const a = this.record(id);
         if (a?.dir && !a.directoryPlace && a.api?.codebuddyAccountId === source.id && joinApiConfig(readApiConfig(a.dir), a.api)) {
@@ -1709,6 +1708,7 @@ export class Accounts {
     if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不是 Kiro 账号');
     const a = this.record(id);
     if (!a?.dir) throw new HttpError(404, '账号不存在');
+    if (a.directoryPlace) throw new HttpError(409, '账号目录暂时无法核验，请稍后重试');
     if (a.api?.kind !== 'kiro') throw new HttpError(400, '该账号不是 Kiro 账号');
     assertAccountAvailable(this.db, claudeKey(id));
     return a.dir;

@@ -109,7 +109,7 @@ function add(h: H, id: string, o: { email?: string; host?: boolean } = {}): stri
     fs.writeFileSync(path.join(dir, TOKEN), token(o.email, 'old'));
     fs.writeFileSync(path.join(dir, STATE), 'old-state');
   }
-  h.store.accountDb.write([{ op: 'add', family: 'agy', account: { id, label: id, dir, createdAt: 1 } }]);
+  h.store.accountDb.write([{ op: 'add', family: 'agy', directoryPlace: o.host ? 'host' : 'vm', account: { id, label: id, dir, createdAt: 1 } }]);
   return dir;
 }
 

@@ -512,7 +512,7 @@ export class AgyAccounts {
   activeId(): string | null {
     const id = this.s.active;
     const current = id && this.find(id);
-    if (current && this.usable(current.dir, current.id) && !this.deps.store.isAccountDisabled('agy', current.id)) return current.id;
+    if (current && (this.deps.store.accountDb.get({ family: 'agy', id: current.id })?.directoryPlace || this.usable(current.dir, current.id)) && !this.deps.store.isAccountDisabled('agy', current.id)) return current.id;
     return this.s.list.find(a => a.id !== 'default' && this.usable(a.dir) && !this.deps.store.isAccountDisabled('agy', a.id))?.id ?? null;
   }
 
@@ -527,7 +527,7 @@ export class AgyAccounts {
   /** 按 id 取账号引用；不存在返回 null */
   accountFor(id: string): AgyAccountRef | null {
     const a = this.find(id);
-    if (!a || !this.usable(a.dir)) return null;
+    if (!a || !this.usable(a.dir, id)) return null;
     return { id: a.id, dir: a.dir, label: a.label };
   }
 
@@ -630,10 +630,10 @@ export class AgyAccounts {
     const rows = accounts.filter(a => a.id !== 'default').map((a, idx) => {
       const dir = a.dir!;
       const vm = a.place === 'vm';
-      const usable = !!a.place && this.isolated(dir) === vm;
-      if (usable && !a.disabled && (!active || a.id === selected)) active = a.id;
+      const usable = !!a.place && !a.directoryPlace && this.isolated(dir) === vm;
+      if ((usable || (a.directoryPlace && a.id === selected)) && !a.disabled && (!active || a.id === selected)) active = a.id;
       const token = usable ? listToken(dir) : undefined;
-      const loggedIn = !!token;
+      const loggedIn = a.directoryPlace ? a.observation?.login.status === 'loggedIn' : !!token;
       const email = token?.email;
       const c = this.cache.get(a.id);
       const local = hashEmail(email);
@@ -641,7 +641,7 @@ export class AgyAccounts {
         && email !== undefined && this.matchesIdentity(a, local);
       const quota = eligible ? this.rowQuota(a) : null;
       const generation = eligible ? this.probeGeneration(a.id, a, { generation: a.generation, dir, registered: a.identityHash, local }) : undefined;
-      if (opts.probe && loggedIn && !vm) {
+      if (opts.probe && usable && loggedIn && !vm) {
         const hasLive = (this.deps.livePids?.(a.id)?.length ?? 0) > 0;
         if (opts.refresh || this.shouldProbe(c) || (hasLive && this.quotaStale(c))) {
           void this.triggerRefresh(a.id, dir);
@@ -654,7 +654,7 @@ export class AgyAccounts {
         entry: {
           id: a.id,
           label: a.label,
-          plan: c?.plan ?? null,
+          plan: c?.plan ?? a.observation?.plan ?? null,
           loggedIn,
           active: a.id === selected,
           ...(a.disabled && { disabled: true }),
@@ -1496,7 +1496,9 @@ export class AgyAccounts {
     return this.serial(async () => {
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
-      if (!this.usable(a.dir)) throw this.wrongMode();
+      const problem = this.deps.store.accountDb.directoryProblem({ family: 'agy', id });
+      if (problem) throw new HttpError(problem.code, problem.error);
+      if (!this.usable(a.dir, id)) throw this.wrongMode();
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (this.deps.store.isAccountDisabled('agy', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       if (!hasTokenFile(a.dir)) throw new HttpError(400, '该账号还没有登录');

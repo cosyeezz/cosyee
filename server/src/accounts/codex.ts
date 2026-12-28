@@ -369,7 +369,7 @@ export class CodexAccounts implements CodexAccountSource {
     const id = this.s.active;
     if (id && this.find(id) && !this.deps.store.isAccountDisabled('codex', id)) {
       const place = this.deps.store.accountDb.placeOf({ family: 'codex', id });
-      if (place === 'vm' || (host && place === 'host')) return id;
+      if (place === 'vm' || (host && place === 'host') || this.deps.store.accountDb.get({ family: 'codex', id })?.directoryPlace) return id;
     }
     if (host && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('codex', DEFAULT_ID)
       && this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host') return DEFAULT_ID;
@@ -390,13 +390,13 @@ export class CodexAccounts implements CodexAccountSource {
   accountFor(id: string): CodexAccountRef | null {
     if (id === DEFAULT_ID) return this.defaultRef();
     const a = this.find(id);
-    if (!a) return null;
+    if (!a || !this.deps.store.accountDb.placeOf({ family: 'codex', id })) return null;
     return { id: a.id, dir: a.dir, label: a.label };
   }
 
   private dirForMeta(id: string): string | null {
     if (id === DEFAULT_ID) return this.defaultHomeFn();
-    return this.find(id)?.dir ?? null;
+    return this.deps.store.accountDb.readable({ family: 'codex', id })?.dir ?? null;
   }
 
   private cacheValid(c: ProbeCache): boolean {
@@ -542,7 +542,7 @@ export class CodexAccounts implements CodexAccountSource {
 
   private available(id: string, generation?: number, manual = false) {
     if (this.disposed || this.isLoggingIn(id) || !ACCOUNT_ID_RE.test(id)) return;
-    const row = this.deps.store.accountDb.get({ family: 'codex', id });
+    const row = this.deps.store.accountDb.readable({ family: 'codex', id });
     if (!row || row.removedAt !== null || (!manual && row.disabled) || row.hiddenIdentity) return;
     if (generation === undefined || row.generation === generation) return row;
   }
@@ -986,6 +986,13 @@ export class CodexAccounts implements CodexAccountSource {
       vm: boolean;
       entry: CodexAccountEntry;
     } => {
+      const row = stored && this.deps.store.accountDb.get({ family: 'codex', id });
+      if (row?.directoryPlace) return {
+        idx: 0, createdAt: row.createdAt, hash: row.identityHash ?? null, vm: row.place === 'vm',
+        entry: { id, label, plan: row.observation?.plan ?? null, planType: row.observation?.plan ?? null,
+          loggedIn: row.observation?.login.status === 'loggedIn', active: id === active, isDefault,
+          running: this.deps.running?.(id) ?? 0, email: null, authMode: null },
+      };
       const c = this.cached(id);
       const meta = this.readLocalMeta(id);
       let loggedIn: boolean | null;
@@ -1064,7 +1071,7 @@ export class CodexAccounts implements CodexAccountSource {
         void this.triggerProbe(def, refresh);
       }
       for (const a of this.s.list) {
-        if ((host || this.isVmAccount(a.id)) && (hasCodexAuthFile(a.dir) || refresh)) {
+        if (this.deps.store.accountDb.placeOf({ family: 'codex', id: a.id }) && (host || this.isVmAccount(a.id)) && (hasCodexAuthFile(a.dir) || refresh)) {
           void this.triggerProbe({ id: a.id, dir: a.dir, label: a.label }, refresh);
         }
       }
@@ -1132,6 +1139,8 @@ export class CodexAccounts implements CodexAccountSource {
       }
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
+      const problem = this.deps.store.accountDb.directoryProblem({ family: 'codex', id });
+      if (problem) throw new HttpError(problem.code, problem.error);
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (!hasCodexAuthFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
       if (this.s.active === id) return;

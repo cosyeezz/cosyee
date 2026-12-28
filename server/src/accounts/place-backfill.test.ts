@@ -226,13 +226,13 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     const bindings = { namespaceOf: () => null };
     const first = backfillAccountPlaces({ db, bindings, oldPlacement: 'direct', log: () => {} });
     expect(first.updated).toBeGreaterThan(0);
-    expect(db.placeOf({ family: 'claude', id: 'acc1' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'acc1' })).toBe('host');
 
     // 用户手动把 acc1 改成 vm 后，再次执行首次填充不得改回 host
     db.setPlace({ family: 'claude', id: 'acc1' }, 'vm');
     const second = backfillAccountPlaces({ db, bindings, oldPlacement: 'direct', log: () => {} });
     expect(second.updated).toBe(0);
-    expect(db.placeOf({ family: 'claude', id: 'acc1' })).toBe('vm');
+    expect(db.selectedPlace({ family: 'claude', id: 'acc1' })).toBe('vm');
 
     // 即使 placeOf 返回 undefined，默认 Claude 账号也不报“账号不存在”
     const noRowResolver = createRouteResolver({ placeOf: () => undefined });
@@ -320,7 +320,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
     // 软移除再 restore 不改已有 place
     db.write([{ op: 'remove', key: { family: 'claude', id: 'clvm' }, at: 100 }]);
     db.write([{ op: 'restore', key: { family: 'claude', id: 'clvm' } }]);
-    expect(db.placeOf({ family: 'claude', id: 'clvm' })).toBe('vm');
+    expect(db.selectedPlace({ family: 'claude', id: 'clvm' })).toBe('vm');
   });
 
   it('accountPlacesSource：账号库未打开或读库抛错显式报“账号位置暂时读不出”（连默认 Claude 也不落本机）；开库前订阅经 attach() 补挂生效', async () => {
@@ -379,8 +379,8 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
       { op: 'add', family: 'claude', account: { id: 'ciso', dir: iso('claude', 'ciso'), label: 'i1', createdAt: 3 } },
     ]);
     expect(db.placeOf({ family: 'claude', id: 'cnew1' })).toBeNull();
-    expect(db.placeOf({ family: 'claude', id: 'cexplicit' })).toBe('host');
-    expect(db.placeOf({ family: 'claude', id: 'ciso' })).toBe('vm');
+    expect(db.selectedPlace({ family: 'claude', id: 'cexplicit' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'ciso' })).toBe('vm');
 
     // 2) 单个账号读绑定抛错（新增账号）：返回 'unreadable'、留空、并记一条仅含类型与账号编号的可区分日志
     const addLogs: string[] = [];
@@ -410,7 +410,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
     ]);
     expect(db.placeOf({ family: 'claude', id: 'cthrow' })).toBeNull();
     expect(db.placeOf({ family: 'claude', id: 'cbound' })).toBeNull();
-    expect(db.placeOf({ family: 'claude', id: 'cgood' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'cgood' })).toBe('host');
     expect(addLogs).toHaveLength(1);
     expect(addLogs[0]).toContain('type=claude');
     expect(addLogs[0]).toContain('id=cthrow');
@@ -430,7 +430,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
       log: line => bfLogs.push(line),
     });
     // cnew1 恢复后被补成 host；cbound 绑了节点记 unset=1；cthrow 读绑定抛错记 unreadable=1
-    expect(db.placeOf({ family: 'claude', id: 'cnew1' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'cnew1' })).toBe('host');
     expect(db.placeOf({ family: 'claude', id: 'cbound' })).toBeNull();
     expect(db.placeOf({ family: 'claude', id: 'cthrow' })).toBeNull();
     expect(summary.byCategory.claude.unset).toBe(1);

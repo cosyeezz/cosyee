@@ -356,8 +356,8 @@ describe('CodeBuddyAccounts', () => {
     const host = path.join(tmp, 'local001');
     for (const file of [credFileIn(dir), credFileIn(host), local]) writeCred(file);
     store.accountDb.write([
-      { op: 'add', family: 'codebuddy', place: 'host', account: { id: 'local001', dir: host, createdAt: 1, label: '' } },
-      { op: 'add', family: 'codebuddy', place: 'vm', account: { id: 'guest001', dir, createdAt: 2, label: '' } },
+      { op: 'add', family: 'codebuddy', place: 'host', directoryPlace: 'host', account: { id: 'local001', dir: host, createdAt: 1, label: '' } },
+      { op: 'add', family: 'codebuddy', place: 'vm', directoryPlace: 'vm', account: { id: 'guest001', dir, createdAt: 2, label: '' } },
       { op: 'active', family: 'codebuddy', id: 'local001' },
     ]);
     expect(acc.activeId()).toBe('guest001');
@@ -394,7 +394,7 @@ describe('CodeBuddyAccounts', () => {
   function registerGuest(store: StateStore, dir: string) {
     const id = path.basename(dir);
     writeCred(credFileIn(dir));
-    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: 'vm', account: {
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: 'vm', directoryPlace: 'vm', account: {
       id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')!,
     } }]);
     return id;
@@ -480,7 +480,7 @@ describe('CodeBuddyAccounts', () => {
     const { store, acc, changed } = await setup({ vmRunning: () => true, vmProbe: guest });
     const db = store.accountDb;
     writeCred(credFileIn(dir), { nickname: '' });
-    db.write([{ op: 'add', family: key.family, place: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    db.write([{ op: 'add', family: key.family, place: 'vm', directoryPlace: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
     const before = db.get(key)!;
     guest.mockImplementationOnce(async () => {
       if (reason.startsWith('换代')) db.write([{ op: 'invalidate', key }]);
@@ -501,7 +501,7 @@ describe('CodeBuddyAccounts', () => {
     expect(changed).not.toHaveBeenCalled();
     expect(result).toBe(false);
     expect(db.get(key)).toEqual({ ...before, generation: before.generation + Number(reason.startsWith('换代')),
-      place: reason.startsWith('换位置') ? 'host' : 'vm' });
+      ...(reason.startsWith('换位置') ? { place: 'host', directoryPlace: 'vm' } : { place: 'vm' }) });
     if (reason.startsWith('换位置')) db.setPlace(key, 'vm');
     const refresh = vi.spyOn(acc, 'triggerRefresh');
     acc.list();
@@ -528,7 +528,7 @@ describe('CodeBuddyAccounts', () => {
     const id = 'guest001', dir = path.join(isolatedAccountsRoot('codebuddy'), id);
     writeCred(credFileIn(dir), { nickname: '' });
     const key = { family: 'codebuddy', id } as const;
-    store.accountDb.write([{ op: 'add', family: key.family, place: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    store.accountDb.write([{ op: 'add', family: key.family, place: 'vm', directoryPlace: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
     await acc.triggerRefresh(id);
     const old = store.accountDb.get(key)?.observation;
     expect(old?.login.status).toBe('loggedIn');
@@ -997,7 +997,7 @@ describe('CodeBuddyAccounts', () => {
     // 模拟旧数据里的重复条目
     const dup = path.join(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!, 'dup0000001');
     writeCred(credFileIn(dup));
-    store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', directoryPlace: 'host', account: {
       id: 'dup0000001', label: '', dir: dup, createdAt: Date.now() + 1000,
     } }]);
     expect(acc.list().duplicates).toBe(1);

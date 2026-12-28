@@ -383,7 +383,7 @@ export class CodeBuddyAccounts {
       const place = this.place(key);
       return (place === 'vm' || (host && place === 'host')) && !this.deps.store.isAccountDisabled('codebuddy', key);
     };
-    if (id && this.find(id) && enabled(id)) return id;
+    if (id && this.find(id) && (enabled(id) || this.db.get({ family: 'codebuddy', id })?.directoryPlace)) return id;
     return this.s.list.find(a => enabled(a.id))?.id ?? null;
   }
 
@@ -393,7 +393,7 @@ export class CodeBuddyAccounts {
 
   accountFor(id: string): CodeBuddyAccountRef | null {
     if (!ACCOUNT_ID_RE.test(id)) return null;
-    const row = this.db.get({ family: 'codebuddy', id });
+    const row = this.db.readable({ family: 'codebuddy', id });
     if (!row?.dir || (row.disabled && !isTesting('codebuddy', id)) || row.removedAt !== null || row.hiddenIdentity) return null;
     if (row.place === 'vm' && !isIsolatedDir(row.dir, 'codebuddy')) return null;
     const cred = readAccountCred(row.dir, this.now());
@@ -411,7 +411,7 @@ export class CodeBuddyAccounts {
   }
 
   private cred(a: StoredAccount): CodeBuddyCredInfo {
-    return readAccountCred(a.dir, this.now());
+    return this.place(a.id) ? readAccountCred(a.dir, this.now()) : NONE;
   }
 
   private credKey(dir: string): string {
@@ -698,7 +698,7 @@ export class CodeBuddyAccounts {
     const rows = this.s.list.filter(a => opts.host !== false || this.place(a.id) === 'vm').map((a, idx) => {
       const row = this.db.get({ family: 'codebuddy', id: a.id });
       const hash = row && this.expectedIdentity(row);
-      const local = this.cred(a);
+      const local = row?.directoryPlace ? NONE : this.cred(a);
       const trusted = row && row.dir === a.dir && this.matchesIdentity(row, local);
       const cred = trusted ? local : NONE;
       const cached = this.cache.get(a.id);
@@ -711,8 +711,8 @@ export class CodeBuddyAccounts {
         entry: {
           id: a.id,
           label: a.label,
-          plan: planName(cred.type, c?.enterprise ?? null),
-          loggedIn: cred.loggedIn && c?.valid !== false,
+          plan: row?.directoryPlace ? row.observation?.plan ?? null : planName(cred.type, c?.enterprise ?? null),
+          loggedIn: row?.directoryPlace ? row.observation?.login.status === 'loggedIn' : cred.loggedIn && c?.valid !== false,
           active: a.id === active,
           isDefault: false,
           running: this.deps.running?.(a.id) ?? 0,
@@ -1005,6 +1005,8 @@ export class CodeBuddyAccounts {
       if (this.deps.store.isAccountDisabled('codebuddy', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
+      const problem = this.db.directoryProblem({ family: 'codebuddy', id });
+      if (problem) throw new HttpError(problem.code, problem.error);
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (!this.cred(a).loggedIn) throw new HttpError(400, '该账号还没有登录');
       if (id === this.activeId() && this.s.active === id) return;

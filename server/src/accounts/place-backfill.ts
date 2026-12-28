@@ -233,7 +233,7 @@ export function accountPlacesSource(
         throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出');
       }
       try {
-        return db.placeOf({ family, id: ref.accountId }, true);
+        return db.placeOf({ family, id: ref.accountId });
       } catch (err) {
         throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出', { cause: err });
       }

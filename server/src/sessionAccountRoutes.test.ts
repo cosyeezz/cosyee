@@ -835,7 +835,7 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
     const ev: RunnerStopInfo = { kind: 'rate_limit', reason: 'rate limit reached', resetsAt: 2_000_000 };
     (manager as unknown as { onRunnerStopped(id: string, e: RunnerStopInfo): void }).onRunnerStopped(sid, ev);
 
-    expect(suggestSpy).toHaveBeenCalledWith('acc1', 'claude', undefined);
+    expect(suggestSpy).toHaveBeenCalledWith('acc1', 'claude', undefined, expect.any(Function));
     const saved = stops1.get(sid);
     expect(saved?.account).toBe('acc1');
     expect(saved?.suggest).toEqual({ account: 'acc2', remainPct: 82 });

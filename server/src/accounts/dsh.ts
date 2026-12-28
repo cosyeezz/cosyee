@@ -252,7 +252,7 @@ export class DshAccounts {
       const place = this.place(key);
       return (place === 'vm' || (host && place === 'host')) && !this.deps.store.isAccountDisabled('dsh', key);
     };
-    if (id && this.find(id) && enabled(id)) return id;
+    if (id && this.find(id) && (enabled(id) || this.db.get({ family: 'dsh', id })?.directoryPlace)) return id;
     return this.s.list.find(a => enabled(a.id))?.id ?? null;
   }
 
@@ -262,7 +262,7 @@ export class DshAccounts {
 
   accountFor(id: string): DshAccountRef | null {
     const a = this.find(id);
-    if (!a) return null;
+    if (!a || !this.place(id)) return null;
     if (this.place(id) === 'vm') {
       if (!ownsVmDirectory('dsh', a.dir)) return null;
       // 配置损坏不能把自定义接口的密钥交给默认官方接口。
@@ -476,7 +476,9 @@ export class DshAccounts {
   private partition(installed: boolean, opts: { probe?: boolean } = {}): { kept: DshAccountEntry[]; hiddenIds: string[] } {
     const active = this.activeId(installed);
     const rows = this.s.list.filter(a => installed || this.place(a.id) === 'vm').map((a, idx) => {
-      const { creds, meta, c, loggedIn } = this.listState(a);
+      const { creds, meta, c, loggedIn } = this.place(a.id) ? this.listState(a) : {
+        creds: null, meta: null, c: undefined, loggedIn: this.db.get({ family: 'dsh', id: a.id })?.observation?.login.status === 'loggedIn',
+      };
       if (opts.probe && creds?.authMode && this.shouldProbe(c, a.dir, creds)) void this.triggerRefresh(a.id);
       const authMode = creds?.authMode ?? meta?.method ?? null;
       return {
@@ -795,6 +797,8 @@ export class DshAccounts {
       if (this.deps.store.isAccountDisabled('dsh', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
+      const problem = this.db.directoryProblem({ family: 'dsh', id });
+      if (problem) throw new HttpError(problem.code, problem.error);
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (!this.creds(a)?.authMode) throw new HttpError(400, '该账号还没有登录');
       if (id === this.activeId() && this.s.active === id) return;

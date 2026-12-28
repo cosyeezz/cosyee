@@ -1733,7 +1733,7 @@ async function assembleServer(
     kiroLoggingIn: id => kiro?.isLoggingIn(id) ?? false,
     removeKiroAccount: (id, dir) => kiro?.removeAccount(id, dir) ?? Promise.resolve(),
     codebuddyInfo: (id) => {
-      if (accountDb.placeOf({ family: 'codebuddy', id }) === 'vm') return null;
+      if (accountDb.placeOf({ family: 'codebuddy', id }) !== 'host') return null;
       const a = codebuddyAccounts?.accountFor(id);
       if (!a || store.isAccountDisabled('codebuddy', id)) return null;
       return { name: a.label || id, loggedIn: codebuddyAccounts?.loggedIn(id) === true };
@@ -2244,9 +2244,11 @@ async function assembleServer(
     running,
     occupied,
     hostBlocked: id => (accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id)) !== undefined,
-    usage: (id, dir, signal, manual = false) => accountDb.placeOf({ family: 'claude', id }) === 'vm'
-      ? fetchIsolatedClaudeQuota(vmBridge, id, manual, signal)
-      : fetchUsage(dir, signal),
+    usage: (id, dir, signal, manual = false) => {
+      const place = accountDb.placeOf({ family: 'claude', id });
+      if (!place) throw new Error('账号目录暂时无法核验，请稍后重试');
+      return place === 'vm' ? fetchIsolatedClaudeQuota(vmBridge, id, manual, signal) : fetchUsage(dir, signal);
+    },
     balance: (id, dir, signal, manual = false) => kiro!.probeBalance(id, signal, manual, dir),
     record: (id, sample, at) => {
       if (sample.kind === 'claude') recordClaudeUsageSnapshot(sample.info, id, 'subscription');

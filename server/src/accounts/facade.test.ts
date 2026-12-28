@@ -1352,7 +1352,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const res = await facade.setRoute('legacy1', { place: 'host' }, 'claude');
     expect(res).toEqual({ status: 'updated', accountId: 'legacy1', route: { place: 'host' } });
-    expect(db.placeOf({ family: 'claude', id: 'legacy1' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'legacy1' })).toBe('host');
   });
 
   it('A6：重登遇 node-down 后重试或同位置换出口仍沿用原目录，跨位置改出口被拒绝', async () => {

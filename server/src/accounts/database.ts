@@ -633,11 +633,31 @@ export class AccountDatabase {
     return this.transaction(false, () => this.readAccounts(validKey(key))[0]);
   }
   /** 账号不存在或已移除返回 undefined；存在但未设位置返回 null；已设位置返回 'host' | 'vm'，不隐式兜底。 */
-  placeOf(key: AccountKey, forRun = false): AccountPlace | null | undefined {
+  selectedPlace(key: AccountKey): AccountPlace | null | undefined {
+    const { family, id } = validKey(key);
+    const row = this.one('SELECT place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
+    return row?.place as AccountPlace | null | undefined;
+  }
+
+  directoryProblem(key: AccountKey, missing = '账号的数据目录不存在了，请移除后重新添加') {
+    const row = this.get(key);
+    if (!row?.directoryPlace) return;
+    if (row.directoryPlace === 'pending' || (row.directoryPlace === 'invalid' && this.retryDirectory(key)))
+      return { code: 400, error: '正在核验账号目录' } as const;
+    if (this.directoryMissing(key)) return { code: 410, error: missing } as const;
+    return { code: 400, error: row.directoryPlace === 'invalid' ? '账号目录暂时无法核验，请稍后重试' : '账号目录与运行位置不符' } as const;
+  }
+
+  readable(key: AccountKey) {
+    const row = this.get(key);
+    return row && row.removedAt === null && !row.directoryPlace && (row.place || row.id === 'default') ? row : undefined;
+  }
+
+  placeOf(key: AccountKey): AccountPlace | null | undefined {
     const { family, id } = validKey(key);
     const row = this.one('SELECT id,place,directory_place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
     if (!row) return undefined;
-    if (forRun && (this.states.has(keyOf(key)) || directoryBlock(row))) return null;
+    if (this.states.has(keyOf(key)) || directoryBlock(row)) return null;
     return row.place === 'host' || row.place === 'vm' ? row.place : null;
   }
   setPlace(key: AccountKey, place: AccountPlace): AccountCommit | null {

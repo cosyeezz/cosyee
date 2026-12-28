@@ -66,7 +66,7 @@ export class KirocliAccountSource implements AcpAccountSource {
 
   /** 只供列表展示：原址仍是新版 Kiro 账号即可显示，不能凭此执行。 */
   displayHome(row: KiroCandidate): string | null {
-    if (!SAFE_ID.test(row.id) || !row.dir) return null;
+    if (!SAFE_ID.test(row.id) || !row.dir || (this.deps.placeOf && !this.deps.placeOf(row.id))) return null;
     const api = (this.deps.readApi ?? readApiConfig)(row.dir);
     if (!api?.kiro || isLegacyKiro(api.kiro)) return null;
     return isVmKiro(api.kiro) ? path.resolve(row.dir) : kirocliHomeOf(row.id, this.root());
@@ -91,10 +91,10 @@ export class KirocliAccountSource implements AcpAccountSource {
 
   private checkTarget(id: string, target: KiroTarget | undefined): KirocliAccountCheck {
     if (!target) return { usable: false, reason: 'Kiro 账号不存在' };
+    const place = this.deps.placeOf?.(id);
+    if (this.deps.placeOf && !place) return { usable: false, reason: '请先选择运行位置' };
     const api = (this.deps.readApi ?? readApiConfig)(target.dir);
     if (!api?.kiro) return { usable: false, reason: '不是 Kiro 账号' };
-    const place = this.deps.placeOf?.(id);
-    if (place === null) return { usable: false, reason: '请先选择运行位置' };
     if (isVmKiro(api.kiro)) {
       if (place !== 'vm' || !isIsolatedDir(target.dir, 'kirocli')) return { usable: false, reason: '这个账号只能在虚拟机里使用' };
       return vmKiroLoggedIn(target.dir, api.kiro) ? { usable: true, reason: null } : { usable: false, reason: '还没有登录' };

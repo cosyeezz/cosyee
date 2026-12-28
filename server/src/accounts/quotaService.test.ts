@@ -6,7 +6,12 @@ import fs from 'node:fs';
 import { quotaAdviceUntil, type UsageInfo } from '@cosyee/shared';
 import { suggestSessionAccount } from './quotaAdvice.js';
 import { credFileIn } from './codebuddy-env.js';
-import { readAccountCred } from './codebuddy.js';
+import { CodeBuddyAccounts, readAccountCred } from './codebuddy.js';
+import { CodexAccounts } from './codex.js';
+import { AgyAccounts } from './agy.js';
+import { PiAccounts } from './pi.js';
+import { KirocliAccountSource } from './kirocli-env.js';
+import { DshAccounts } from './dsh.js';
 import { claudeIdentityHash } from '../account.js';
 import { Accounts } from './index.js';
 import { sanitize, StateStore } from '../workspaces.js';
@@ -16,7 +21,7 @@ import { AccountService } from './account-service.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import { AccountDatabase } from './database.js';
 import { isolatedAccountsRoot } from './isolated.js';
-import { quotaBinding } from './quota-binding.js';
+import { isolatedBinding, quotaBinding } from './quota-binding.js';
 import { QuotaService } from './quotaService.js';
 
 function deferred<T>() {
@@ -84,7 +89,7 @@ async function subscription(mode: string) {
     expect(quota.peek(key).querySucceeded).toBe(true);
   }
   pushed = false;
-  return { dir, db, main, accounts, quota, usage, credential, collect, web, replace, broadcasts: () => broadcasts,
+  return { store, dir, db, main, accounts, quota, usage, credential, collect, web, replace, broadcasts: () => broadcasts,
     start: () => { change = true; }, changed: () => !change, pushed: () => pushed };
 }
 
@@ -332,6 +337,62 @@ it('隔离订阅用异步身份观测采集历史，不同步读取身份或凭�
   expect(pick?.account).toBe(key.id);
 });
 
+it.each(['codex', 'agy', 'codebuddy', 'pi', 'dsh', 'claude', 'api', 'kiro', 'kirocli'] as const)('各族目录门禁：%s', async kind => {
+  const { store, db, main, quota, accounts, dir } = await subscription('本机');
+  const family = kind === 'api' || kind === 'kiro' || kind === 'kirocli' ? 'claude' : kind;
+  const deps = { store, running: () => 0, stop: async () => {}, onChanged: () => {}, resolveAgy: () => 'mock',
+    resolveCodex: () => ({ execPath: 'mock', rawPath: 'mock', installKind: 'npm' as const }), baseHome: () => path.join(dir, 'default'), resolveDsh: () => 'mock',
+    resolveCodeBuddy: () => 'mock', localCredFile: () => path.join(dir, 'local'), resolvePi: () => ({ rawPath: 'mock', cliJs: 'mock', pkgRoot: dir, installKind: 'npm' as const }) };
+  const manager = family === 'codebuddy' ? new CodeBuddyAccounts(deps) : family === 'codex' ? new CodexAccounts(deps)
+    : family === 'agy' ? new AgyAccounts(deps) : family === 'pi' ? new PiAccounts(deps) : family === 'dsh' ? new DshAccounts(deps) : null;
+  const id = 'gate01', target = { family, id } as const, home = path.join(dir, id);
+  fs.mkdirSync(home);
+  const gate = deferred<string>();
+  vi.spyOn(fs.promises, 'realpath').mockImplementationOnce(() => gate.promise);
+  db.write([{ op: 'add', family, place: 'host', api: kind === 'kirocli' ? { kind: 'kiro' } : kind === 'api' || kind === 'kiro' ? { kind } : undefined,
+    account: { id, dir: home, label: '', createdAt: 1, ...(family === 'pi' && { provider: 'openai', authType: 'apiKey' as const }) } },
+    { op: 'observe', key: target, generation: 1, value: { at: Date.now(), login: { status: 'loggedIn' } } },
+    { op: 'active', family, id }]);
+  const calls = syncCalls(file => file.startsWith(home));
+  const check = async () => {
+    const rows = manager ? manager.list({ probe: false }).list : main.list().list;
+    const ref = manager ? manager.accountFor(id) : main.validateTarget(id).ok ? id : null;
+    if (manager) await expect(manager.switchTo(id)).rejects.toThrow(/核验|运行位置不符/);
+    if (manager instanceof CodeBuddyAccounts) expect(manager.listRaw().some(a => a.id === id)).toBe(false);
+    if (kind === 'kirocli') {
+      const candidate = { id, dir: home, label: '' };
+      const source = new KirocliAccountSource({ listKiroAccounts: () => [candidate], placeOf: () => db.placeOf(target), credentialState: () => 'ok' });
+      expect(source.displayHome(candidate)).toBeNull();
+      expect(source.activeAccount()).toBeNull();
+      expect(source.accountFor(id)).toBeNull();
+    }
+    main.codebuddyMainAccounts(); main.listKiroAccounts();
+    expect(quota.peek(target).querySucceeded).toBe(false);
+    const observe = vi.spyOn(main, 'observeStatus');
+    expect(await accounts.collectQuota(target, 1, true)).toBe(false);
+    expect(observe).not.toHaveBeenCalled();
+    observe.mockRestore();
+    expect(calls).toEqual([]);
+    expect(ref).toBeNull();
+    expect(rows.find(a => a.id === id)).toMatchObject({ loggedIn: true, active: true });
+    expect(db.placeOf(target)).toBeNull();
+  };
+  try {
+    await check();
+    gate.reject(new Error('暂时不可用'));
+    await db.directoryReady(target);
+    expect(db.get(target)?.directoryPlace).toBe('invalid');
+    await check();
+    await db.directoryReady(target);
+    db.setPlace(target, 'vm');
+    await db.directoriesReady();
+    await check();
+    db.setPlace(target, 'host');
+    await db.directoriesReady();
+    expect(db.placeOf(target)).toBe('host');
+  } finally { gate.resolve(home); manager?.dispose(); }
+});
+
 it.each(['pending', 'invalid', 'conflict', 'vm'])('登记类型不依赖目录：%s', async state => {
   const { db, main } = await subscription('隔离');
   const configs = [{ kind: 'api', authType: 'apiKey' }, { kind: 'kiro', kiroMethod: 'idc' },
@@ -364,7 +425,7 @@ it('核验空窗保留登录、绑定和历史，列表、换号、停止建议�
       quota: { kind: 'claude', info: sample(at) } } }, { op: 'active', family: target.family, id: target.id }]);
   db.write([{ op: 'patch', key: target, patch: { label: 'renamed' } }]);
   const check = async () => {
-    expect(db.placeOf(target, true)).toBeNull();
+    expect(db.placeOf(target)).toBeNull();
     expect(main.validateTarget(target.id).ok).toBe(false);
     expect(main.isAccountAvailable(target.id)).toBe(false);
     expect(main.subscriptionCandidates()).not.toContain(target.id);
@@ -414,8 +475,8 @@ it.each([false, true])('慢目录不挡本机恢复；删除重加隔离旧回�
   });
   db.write([add(slow.id, old), ...others, add(fast.id, local)]);
   await db.directoryReady(fast);
-  expect(db.placeOf(fast, true)).toBe('host');
-  expect(db.placeOf(slow, true)).toBeNull();
+  expect(db.placeOf(fast)).toBe('host');
+  expect(db.placeOf(slow)).toBeNull();
   expect(db.get(slow)?.directoryPlace).toBe('pending');
   db.write([{ op: 'remove', key: slow, at: 2 }]);
   if (change) {
@@ -429,7 +490,7 @@ it.each([false, true])('慢目录不挡本机恢复；删除重加隔离旧回�
   gate.resolve(dir);
   await db.directoriesReady();
   expect(db.revision).toBe(revision);
-  expect(db.placeOf(slow, true)).toBe('host');
+  expect(db.placeOf(slow)).toBe('host');
 });
 
 it('核验中重选推断的本机位置，真实归属不能覆盖用户选择', async () => {
@@ -439,12 +500,27 @@ it('核验中重选推断的本机位置，真实归属不能覆盖用户选择'
   vi.spyOn(fs.promises, 'realpath').mockImplementationOnce(() => gate.promise);
   db.write([{ op: 'add', family: key.family, account: { id: target.id,
     dir: path.join(process.env.COSYEE_ACCOUNTS_DIR!, target.id), label: '', createdAt: 1 } }]);
-  expect(db.placeOf(target)).toBe('host');
+  expect(db.selectedPlace(target)).toBe('host');
   db.setPlace(target, 'host');
   gate.resolve(dir);
   await db.directoryReady(target);
   expect(db.get(target)).toMatchObject({ place: 'host', directoryPlace: 'vm' });
-  expect(db.placeOf(target, true)).toBeNull();
+  expect(db.placeOf(target)).toBeNull();
+});
+
+it('隔离采集要求登记身份一致', async () => {
+  const { dir, db } = await subscription('隔离');
+  const identity = db.get(key)!.identityHash;
+  expect(identity).toBeTruthy();
+  expect(await isolatedBinding(dir, identity)).toBeTruthy();
+  expect(await isolatedBinding(dir, 'different')).toBeUndefined();
+});
+
+it('登录中即使列表仍显示登录也不作为停止候选', async () => {
+  const { main } = await subscription('本机');
+  expect(main.subscriptionCandidates()).toContain(key.id);
+  vi.spyOn(main, 'isLoggingIn').mockImplementation(id => id === key.id);
+  expect(main.subscriptionCandidates()).not.toContain(key.id);
 });
 
 it('八路目录核验释放和续排，超时允许迟到成功', async () => {
@@ -477,6 +553,35 @@ it('八路目录核验释放和续排，超时允许迟到成功', async () => {
   await vi.waitFor(() => expect(db.get(target)?.directoryPlace).toBeUndefined());
 });
 
+it('超时后同编号重加，旧结果不能放行新任务', async () => {
+  const { db, dir } = await subscription('本机');
+  const target = { ...key, id: 'again1' }, home = path.join(dir, target.id);
+  fs.mkdirSync(home);
+  const first = deferred<string>(), second = deferred<string>();
+  vi.spyOn(fs.promises, 'realpath').mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
+  const add = () => db.write([{ op: 'add', family: key.family, account: { id: target.id, dir: home, createdAt: 1, label: '' } }]);
+  vi.useFakeTimers();
+  try {
+    add();
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(db.get(target)?.directoryPlace).toBe('invalid');
+    db.write([{ op: 'remove', key: target, at: 2 }]);
+    db.write([{ op: 'purge', key: target, generation: db.get(target)!.generation }]);
+    add();
+    first.resolve(home);
+    await vi.advanceTimersByTimeAsync(1);
+    vi.useRealTimers();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(db.get(target)?.directoryPlace).toBe('pending');
+    expect(db.placeOf(target)).toBeNull();
+  } finally {
+    first.resolve(home); second.resolve(home);
+    vi.useRealTimers();
+  }
+  await db.directoriesReady();
+  expect(db.placeOf(target)).toBe('host');
+});
+
 it('目录写锁跨首次重试，解锁后自动提交', async () => {
   const { dir } = await subscription('本机');
   const file = path.join(dir, 'locked.sqlite');
@@ -491,7 +596,7 @@ it('目录写锁跨首次重试，解锁后自动提交', async () => {
     await new Promise(resolve => setTimeout(resolve, 400));
     expect(db.get(key)?.directoryPlace).toBe('invalid');
     lock.exec('ROLLBACK');
-    await vi.waitFor(() => expect(db.placeOf(key, true)).toBe('host'), { timeout: 2500 });
+    await vi.waitFor(() => expect(db.placeOf(key)).toBe('host'), { timeout: 2500 });
     expect(db.get(key)?.directoryPlace).toBeUndefined();
   } finally { lock.close(); db.close(); }
 });
@@ -539,7 +644,7 @@ it('目录失败拒绝运行，重启补验；关闭后不提交', async () => {
   first.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
   await first.directoriesReady();
   expect(first.get(key)?.directoryPlace).toBe('invalid');
-  expect(first.placeOf(key, true)).toBeNull();
+  expect(first.placeOf(key)).toBeNull();
   first.close();
   fs.mkdirSync(dir);
   const gate = deferred<string>();
@@ -552,7 +657,7 @@ it('目录失败拒绝运行，重启补验；关闭后不提交', async () => {
   expect(warn).not.toHaveBeenCalled();
   const again = new AccountDatabase({ file });
   await again.directoriesReady();
-  expect(again.placeOf(key, true)).toBe('host');
+  expect(again.placeOf(key)).toBe('host');
   again.close();
 });
 
@@ -606,8 +711,8 @@ it('别名实际归属与明确选择冲突时保留位置，拒绝换号和采�
   db.write([{ op: 'add', family: target.family, place: 'host', account: { id: target.id, dir: alias, label: '', createdAt: 1 } }]);
   await db.directoriesReady();
   expect(db.get(target)).toMatchObject({ place: 'host', directoryPlace: 'vm' });
-  expect(db.placeOf(target)).toBe('host');
-  expect(db.placeOf(target, true)).toBeNull();
+  expect(db.selectedPlace(target)).toBe('host');
+  expect(db.placeOf(target)).toBeNull();
   expect(main.validateTarget(target.id).ok).toBe(false);
   expect(quotaBinding(db.get(target)!)).toBeUndefined();
   expect((await quota.get(target, { refresh: true })).querySucceeded).toBe(false);
@@ -720,7 +825,10 @@ it('旧库已登记身份但没有采样绑定：仅展示历史，不因当前�
 
 it('完整样本满十五分钟不再推荐，保留历史窗口', () => {
   vi.useFakeTimers();
-  const { service, at } = fixture();
+  const { accounts, at } = fixture();
+  const service = new QuotaService(accounts, () => Date.now());
+  vi.setSystemTime(at + 899_999);
+  expect(service.peek(key).querySucceeded).toBe(true);
   vi.setSystemTime(at + 900_000);
   expect(service.peek(key)).toMatchObject({ sampledAt: at, querySucceeded: false });
 });
