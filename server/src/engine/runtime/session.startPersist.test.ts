@@ -319,10 +319,16 @@ it.each(['消费前', '事务中', '消费后', '轮末后'])('插话断电重�
   const x = await open();
   try {
     x.f.script([{ kind: 'gate', id: 'hold' }]);
+    x.hooks.prompt = async (live, input) => {
+      live.steer = async () => {}; // 驱动先收下，消费确认由测试单独推进。
+      await live.prompt(input);
+    };
     const { turnId } = await x.s.send(msg('base'));
+    await x.s.send({ ...msg('more'), mode: 'steer' });
+    expect(x.steers()).toBe(1);
     if (timing === '事务中') x.db.exec(failCommit);
     if (timing !== '消费前') {
-      await x.s.send({ ...msg('more'), mode: 'steer' });
+      x.emit({ kind: 'steer.consumed', data: { messageId: 'more' } });
       x.emit({ kind: 'steer.consumed', data: { messageId: 'more' } });
     }
     if (timing === '轮末后') {
