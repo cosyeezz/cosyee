@@ -208,6 +208,11 @@ export class SwitchAccount {
       const from = quota ? (quota.phase === 'switching-out' ? quota.originalAccount : quota.target.account)
         : this.p.runners.get(id)?.accountId ?? prevBound ?? this.p.sessionAccount(id)?.id ?? '';
       entry.from = from || null;
+      // 先通知受理；目录验证结束前仍处于 validating，强制只登记。
+      if (from !== target) {
+        const phase = this.p.runners.get(id)?.phase;
+        this.p.emitAccountSwitch({ sessionId: id, state: 'waiting', from, to: target, ...(phase ? { phase } : {}) });
+      }
 
       const saved = this.p.sessionStore.configOf(id);
       const previous = native ? saved ?? this.p.runners.get(id)?.config ?? quota?.originalConfig : undefined;
@@ -320,15 +325,6 @@ export class SwitchAccount {
         }
 
         entry.stage = 'waiting';
-        const initialPhase = this.p.runners.get(id)?.phase ?? undefined;
-        this.p.emitAccountSwitch({
-          sessionId: id,
-          state: 'waiting',
-          from,
-          to: target,
-          ...(initialPhase ? { phase: initialPhase } : {}),
-        });
-
         const journal = this.p.dual.local.store;
         if (journal.get(id)) journal.intent(id, 'switch', 'drain', { from, target, model: opts.model, effort: opts.effort, quota });
         drainStarted = entry.draining = true;

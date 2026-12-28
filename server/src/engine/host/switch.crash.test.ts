@@ -186,7 +186,7 @@ it('排空前未取得账号租约，只发一次失败', async () => {
   const events = vi.spyOn(h.manager, 'emitAccountSwitch');
   Object.assign(h.manager, { useAccount: () => null });
   expect(await swap(h)).toMatchObject({ ok: false, code: 409 });
-  expect(events.mock.calls.map(([e]) => e.state)).toEqual(['failed']);
+  expect(events.mock.calls.map(([e]) => e.state)).toEqual(['waiting', 'failed']);
   expect(h.manager.pendingAccountSwitch(SID)).toBeNull();
 });
 

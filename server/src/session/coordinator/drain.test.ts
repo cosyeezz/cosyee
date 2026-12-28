@@ -1090,6 +1090,17 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect((h.manager as any).runners.has(SID1)).toBe(false);
   });
 
+  it('跨账号受理同步发 waiting，目录查不到只补一次 failed', async () => {
+    const events: string[] = [];
+    const h = makeFakeHarness(dir, { accounts: makeMockAccounts(), findCwd: async () => null,
+      onAccountSwitch: event => events.push(event.state) });
+    const task = h.manager.switchSessionAccount(SID1, 'acc-b');
+    const first = events.slice();
+    expect(await task).toMatchObject({ ok: false, code: 404 });
+    expect(first).toEqual(['waiting']);
+    expect(events).toEqual(['waiting', 'failed']);
+  });
+
   it('会话不存在返回 404，目标账号不存在返回 404', async () => {
     const acc = makeMockAccounts();
     const h = makeFakeHarness(dir, { accounts: acc, findCwd: async () => null });

@@ -640,7 +640,7 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
       };
       const response = await t.post({ account: 'acca' });
       expect(response.status).toBe(202);
-      await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(notify.mock.calls.map(([e]) => e.state)).toEqual(['waiting', 'failed']));
       expect(notify).toHaveBeenCalledWith(expect.objectContaining({ state: 'failed', sessionId: sid, to: 'acca',
         error: mode === '异常' ? '账号不可用或会话迁移失败' : '账号不可用' }));
       expect(t.manager.coordinator.drainSession).not.toHaveBeenCalled();
