@@ -37,7 +37,7 @@ import { CHIP_CLASS, insertNodesAt, isEditorEmpty, isPendingChip, isSessionChip,
 import { chipifySessionRefs } from './sessionChip';
 import { useSessionTitleLookup } from '../flow/SessionRef';
 import { clearSessionDraft, DRAFT_DELAY_MS, readSessionDraft, writeSessionDraft } from './draft';
-import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
+import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanDictation, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
 import { DictationRange, type DictationSpan } from './dictationRange';
 import { DraftWrites, textToNodes, type DraftOwner } from './draftWrites';
 import { CHIP_CHAR, tokenize } from './mdHighlight';
@@ -506,8 +506,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       quoted: () => !!latest.current.quotes?.length,
       uploading: setUploading,
       hint: showHint,
-      changed() {
-        afterChange();
+      changed(target) {
+        afterChange(false, target);
         saveDraftNow();
         const sel = window.getSelection();
         if (sel?.rangeCount && ed.contains(sel.anchorNode)) savedRange.current = sel.getRangeAt(0).cloneRange();
@@ -785,25 +785,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     writes.write(d.owner, { kind: 'voice', voice: d, text, final });
   };
 
-  const resolveInitialDictationSpan = (): DictationSpan => {
-    const ed = editorRef.current;
-    if (!ed) return { from: 0, to: 0 };
-    const r = savedRange.current;
-    if (r && ed.contains(r.startContainer) && ed.contains(r.endContainer)) {
-      const { offsets } = scanEditor(ed, [
-        { node: r.startContainer, offset: r.startOffset },
-        { node: r.endContainer, offset: r.endOffset },
-      ]);
-      if (offsets[0] >= 0 && offsets[1] >= 0) {
-        return { from: Math.min(offsets[0], offsets[1]), to: Math.max(offsets[0], offsets[1]) };
-      }
-    }
-    const selOff = getSelectionOffsets(ed);
-    if (selOff) {
-      return { from: Math.min(selOff.anchor, selOff.focus), to: Math.max(selOff.anchor, selOff.focus) };
-    }
-    const { text } = scanEditor(ed);
-    return { from: text.length, to: text.length };
+  const initialDictationRange = (ed: HTMLElement) => {
+    const saved = savedRange.current;
+    const sel = window.getSelection();
+    const r = saved && ed.contains(saved.commonAncestorContainer) ? saved : sel?.rangeCount ? sel.getRangeAt(0) : null;
+    const { text, offsets: [from, to] } = scanDictation(ed, r ? [
+      { node: r.startContainer, offset: r.startOffset }, { node: r.endContainer, offset: r.endOffset },
+    ] : []);
+    return new DictationRange(text, from >= 0 && to >= 0 ? { from, to } : { from: text.length, to: text.length });
   };
 
   const runBatchFallback = async (d: ActiveDictation) => {
@@ -880,7 +869,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const sup = micSupport();
     if (!sup.ok) { showHint(sup.reason); return; }
     const owner = ownerRef.current;
-    const range = new DictationRange(scanEditor(editorRef.current!).text, resolveInitialDictationSpan());
+    const range = initialDictationRange(editorRef.current!);
     const context = props.getSttContext?.();
     const canStream = sttStream.isSupported();
     try {

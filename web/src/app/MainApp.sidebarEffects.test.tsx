@@ -722,6 +722,48 @@ describe('主会话轮末额度', () => {
     expect([editorText(), readSessionDraft(sends()[0].sessionId).text]).toEqual(['用户新稿最终', '用户新稿最终']);
   });
 
+  it.each([
+    [0, '切回', '听写先', ''], [0, '切回', '文件先', ''], [0, '切回', '听写先', '用户'],
+    [0, '后台', '听写先', '用户'], [0, '后台', '文件先', '用户'], [0, '原地', '文件先', '用户'],
+    [0, '原地', '失败', '用户'], [3, '切回', '文件先', '用户'], [3, '后台', '听写先', '用户'],
+    [4, '切回', '听写先', '用户'], [4, '原地', '文件先', '用户'],
+  ] as const)('听写与上传交错 %i %s %s %s', async (at, where, order, tail) => {
+    let finish!: () => void;
+    vi.spyOn(api, 'upload').mockImplementation(() => new Promise((resolve, reject) => {
+      finish = () => order === '失败' ? reject(new Error('失败'))
+        : resolve({ path: '/mock/a.txt', kind: 'file', previewToken: 'a', isImage: false });
+    }));
+    const { editor, cb } = await dictating();
+    act(() => cb.onPartial!('临时', ''));
+    await clickComposer('正在听写，点击结束');
+    if (at === 3) act(() => editor().appendText(tail));
+    await act(async () => {
+      setSelectionOffsets(body(), at);
+      document.dispatchEvent(new Event('selectionchange'));
+      const paste = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, 'clipboardData', { value: { files: [new File(['x'], 'a.txt')] } });
+      body().dispatchEvent(paste);
+    });
+    expect(body().querySelector('[data-pending]')).not.toBeNull();
+    if (tail && at !== 3) act(() => editor().appendText(tail));
+    if (where !== '原地') await select('s2');
+    if (where === '切回') await select('s1');
+    if (order !== '听写先') await act(async () => finish());
+    act(() => cb.onFinal!('最终'));
+    if (order === '听写先') await act(async () => finish());
+    await tick(500);
+    if (where === '后台') {
+      expect(editorText()).toBe('');
+      await select('s1');
+    }
+    const saved = readSessionDraft('s1').text.trim();
+    expect(saved.replace('@"/mock/a.txt"', '').replace(/\s/g, '')).toBe(`原稿${at === 3 ? '临时' : ''}最终${tail}`);
+    expect(saved.includes('/mock/a.txt')).toBe(order !== '失败');
+    expect(body().querySelector('[data-pending]')).toBeNull();
+    act(() => editor().submit());
+    expect(sends()).toMatchObject([{ sessionId: 's1', text: saved }]);
+  });
+
   it('阶段最大化接手上传占位和发送门禁', async () => {
     vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     let finish!: () => void;

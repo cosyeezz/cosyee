@@ -7,7 +7,7 @@
 //
 // 刷新流程：scanEditor（扁平文本 + 光标偏移）→ tokenize → 与现有 DOM 逐行比对，只重建不一致的行 →
 // 按偏移还原光标。内容没变的行不动（保住原生撤回栈与光标），所以平时打字几乎零 DOM 写入。
-import { CHIP_CLASS } from './editorDom';
+import { CHIP_CLASS, isPendingChip } from './editorDom';
 import { CHIP_CHAR, MAX_HIGHLIGHT_CHARS, tokenize, type Piece } from './mdHighlight';
 
 export const LINE_CLASS = 'cz-md-line';
@@ -93,6 +93,40 @@ export function scanEditor(root: HTMLElement, points: ScanPoint[] = []): ScanRes
   };
   walk(root, true);
   return { text, chips, offsets };
+}
+
+/** 听写只按可保存正文定位。占位在这一坐标系中宽度为零，写回时保留原节点。 */
+export function scanDictation(root: HTMLElement, points: ScanPoint[] = []) {
+  const scan = scanEditor(root, points);
+  const { text, chips, offsets } = scan;
+  const pending: number[] = [];
+  let pos = -1;
+  for (const chip of chips) {
+    pos = text.indexOf(CHIP_CHAR, pos + 1);
+    if (isPendingChip(chip)) pending.push(pos);
+  }
+  let start = 0;
+  let body = '';
+  for (const at of pending) {
+    body += text.slice(start, at);
+    start = at + 1;
+  }
+  body += text.slice(start);
+  return {
+    text: body,
+    offsets: offsets.map(n => n - pending.filter(at => at < n).length),
+    apply(edit: { from: number; to: number; insert: string; caret: number }, select: boolean) {
+      let before = 0, inside = 0;
+      pending.forEach((at, i) => {
+        if (at - i <= edit.from) before++;
+        else if (at - i < edit.to) inside++;
+      });
+      applyScannedEdit(root, scan, {
+        from: edit.from + before, to: edit.to + before + inside,
+        insert: edit.insert + CHIP_CHAR.repeat(inside), caret: edit.caret + before,
+      }, select, inside > 0);
+    },
+  };
 }
 
 // ───────────── 光标 ─────────────
@@ -355,10 +389,13 @@ export function charBeforeNode(root: HTMLElement, node: Node): string | null {
  * 用于列表续写 / 退出等需要「自己改文本」的编辑。
  */
 export function applyTextEdit(root: HTMLElement, edit: { from: number; to: number; insert: string; caret: number }, select = true): void {
-  const { text, chips } = scanEditor(root);
+  applyScannedEdit(root, scanEditor(root), edit, select, false);
+}
+
+function applyScannedEdit(root: HTMLElement, { text, chips }: ScanResult, edit: Parameters<typeof applyTextEdit>[1], select: boolean, keepPending: boolean) {
   const before = text.slice(0, edit.from).split(CHIP_CHAR).length - 1;
   const removed = text.slice(edit.from, edit.to).split(CHIP_CHAR).length - 1;
-  const kept = [...chips.slice(0, before), ...chips.slice(before + removed)];
+  const kept = chips.filter((chip, i) => i < before || i >= before + removed || (keepPending && isPendingChip(chip)));
   const next = text.slice(0, edit.from) + edit.insert + text.slice(edit.to);
   setEditorContent(root, next, kept, select ? { anchor: edit.caret } : undefined);
 }

@@ -3,7 +3,7 @@ import { itemKind, serialize, splitMentions } from '../../core/composer';
 import { createChipElement } from './chipElement';
 import { clearSessionDraft, readSessionDraft, writeSessionDraft } from './draft';
 import { insertNodesAt, isEditorEmpty, readSegments } from './editorDom';
-import { applyTextEdit, scanEditor } from './mdEditorDom';
+import { scanDictation } from './mdEditorDom';
 import { DictationRange, type DictationSpan } from './dictationRange';
 
 export function textToNodes(text: string): Node[] {
@@ -12,7 +12,7 @@ export function textToNodes(text: string): Node[] {
 }
 
 type Editor = {
-  ed: HTMLElement; blocked(): boolean; quoted(): boolean; changed(): void;
+  ed: HTMLElement; blocked(): boolean; quoted(): boolean; changed(target?: DictationSpan): void;
   uploading(count: number): void; hint(message: string): void;
 };
 export type DraftOwner = { id: string | null; detached?: boolean; notified?: boolean };
@@ -88,7 +88,7 @@ export class DraftWrites {
     const sel = window.getSelection();
     const range = event.getTargetRanges?.()[0] ?? (sel?.rangeCount ? sel.getRangeAt(0) : null);
     if (!range) return;
-    const { offsets: [from, to] } = scanEditor(ed, [
+    const { offsets: [from, to] } = scanDictation(ed, [
       { node: range.startContainer, offset: range.startOffset }, { node: range.endContainer, offset: range.endOffset },
     ]);
     if (from < 0 || to < 0 || (from === to && event.inputType.startsWith('delete'))) return;
@@ -97,7 +97,7 @@ export class DraftWrites {
   track(id: string | null, ed: HTMLElement, target?: DictationSpan) {
     for (const voice of this.voices) if (voice.owner.id === id && (id || !voice.owner.detached)) {
       const sel = !target && ed.isConnected ? window.getSelection() : null;
-      const { text, offsets: [caret] } = scanEditor(ed, sel?.focusNode ? [{ node: sel.focusNode, offset: sel.focusOffset }] : []);
+      const { text, offsets: [caret] } = scanDictation(ed, sel?.focusNode ? [{ node: sel.focusNode, offset: sel.focusOffset }] : []);
       voice.range.move(text, target, caret >= 0 ? caret : undefined);
     }
   }
@@ -175,12 +175,14 @@ export class DraftWrites {
       return;
     }
     const ed = editor?.ed ?? document.createElement('div');
+    let target: DictationSpan | undefined;
     if (draft?.text) ed.append(...textToNodes(draft.text));
     if (change.kind === 'voice') {
       const { voice, text, final } = change;
       if (final) this.stop(voice);
       if (!text) return;
-      applyTextEdit(ed, voice.range.replace(scanEditor(ed).text, text), !!editor);
+      const draftBody = scanDictation(ed);
+      draftBody.apply(voice.range.replace(draftBody.text, text), !!editor);
     } else if (change.kind === 'files') {
       const { slot, items, saved } = change;
       if (slot) {
@@ -197,8 +199,14 @@ export class DraftWrites {
         }
       }
       const chips = items.map(it => createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
-      if (slot?.placed) slot.el.replaceWith(...chips);
-      else {
+      if (slot?.placed) {
+        // 上传回执与当前光标无关，零宽占位变为正式附件是原位插入。
+        if (this.voices.size) {
+          const { offsets: [at] } = scanDictation(ed, [{ node: slot.el, offset: 0 }]);
+          target = { from: at, to: at };
+        }
+        slot.el.replaceWith(...chips);
+      } else {
         const nodes = chips.flatMap(chip => [chip, document.createTextNode(' ')]);
         if (editor) {
           ed.focus();
@@ -218,7 +226,7 @@ export class DraftWrites {
         ed.scrollTop = ed.scrollHeight;
       }
     }
-    if (editor) editor.changed();
+    if (editor) editor.changed(target);
     else if (id && draft) {
       if (this.voices.size) this.track(id, ed);
       writeSessionDraft(id, { ...draft, text: serialize(readSegments(ed)) });

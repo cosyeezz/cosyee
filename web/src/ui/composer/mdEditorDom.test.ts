@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { readSegments } from './editorDom';
 import { serialize } from '../../core/composer';
 import { createChipElement } from './chipElement';
-import { applyTextEdit, getSelectionOffsets, highlightEditor, scanEditor, setSelectionOffsets } from './mdEditorDom';
+import { applyTextEdit, getSelectionOffsets, highlightEditor, scanDictation, scanEditor, setSelectionOffsets } from './mdEditorDom';
+
+import { DictationRange } from './dictationRange';
 
 const hosts: HTMLElement[] = [];
 function editor(...nodes: (string | HTMLElement)[]): HTMLElement {
@@ -20,6 +22,40 @@ afterEach(() => {
 });
 const chip = (path: string) => createChipElement({ kind: 'file', path, label: '' });
 const ser = (ed: HTMLElement) => serialize(readSegments(ed));
+
+it('固定种子：随机替换、插删和占位移动不覆盖用户字或最终识别', () => {
+  let seed = 92668;
+  const pick = (n: number) => (((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 8) % n);
+  const ed = editor();
+  const slot = chip('pending');
+  slot.setAttribute('data-pending', '');
+  for (let i = 0; i < 4000; i++) {
+    const prefix = '前'.repeat(pick(6)), suffix = '后'.repeat(pick(6));
+    const range = new DictationRange(prefix + suffix, { from: prefix.length, to: prefix.length });
+    range.replace(prefix + suffix, '临时');
+    const old = prefix + '临时' + suffix;
+    const a = pick(old.length + 1), b = a + pick(old.length - a + 1);
+    const data = ['用户', '😄', '改', ''][pick(a === b ? 3 : 4)];
+    const next = old.slice(0, a) + data + old.slice(b);
+    const at = pick(next.length + 1);
+    const left = document.createTextNode(next.slice(0, at));
+    const right = document.createTextNode(next.slice(at));
+    ed.replaceChildren(left, right);
+    if (i & 2) ed.insertBefore(slot, right);
+    const caret = a + data.length;
+    const draft = scanDictation(ed, [caret < at ? { node: left, offset: caret } : { node: right, offset: caret - at }]);
+    expect(draft.offsets[0]).toBe(caret);
+    range.move(draft.text, i & 1 ? { from: a, to: b } : undefined, draft.offsets[0]);
+    draft.apply(range.replace(draft.text, '最终'), false);
+    // 独立按字符来源核对：用户内容原序保留；触及识别段才保留剩下的临时字。
+    const touched = (a !== b || data !== '') && a < prefix.length + 2 && b > prefix.length;
+    const expected = touched ? next : next.replace('临时', '');
+    const actual = ser(ed);
+    expect(actual.split('最终')).toHaveLength(2);
+    expect(actual.replace('最终', '')).toBe(expected);
+    expect(ed.contains(slot)).toBe(!!(i & 2));
+  }
+});
 
 describe('mdEditorDom', () => {
   it('着色后序列化文本不变，标签保留且是同一个元素', () => {
