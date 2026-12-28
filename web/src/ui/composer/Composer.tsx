@@ -237,7 +237,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // 把会变的回调放进 ref，给 ChipPreview 传稳定引用，避免它反复请求
   const latest = useRef(props);
-  latest.current = props;
+  useLayoutEffect(() => { latest.current = props; });
   // 本机已知会话 id → 标题：输入 / 粘贴完整 sessionId 后换成会话芯片
   const sessionTitleOf = useSessionTitleLookup();
   const sessionTitleRef = useRef(sessionTitleOf);
@@ -256,16 +256,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const quotesInitRef = useRef(true);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const savedDraft = useRef('');
   const saveDraftNow = useCallback(() => {
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
     const key = latest.current.sessionKey;
     const ed = editorRef.current;
     if (!key || !ed) return;
-    writeSessionDraft(key, {
-      text: isEditorEmpty(ed) ? '' : serialize(readSegments(ed)),
-      quotes: latest.current.quotes ?? [],
-    });
+    const draft = { text: isEditorEmpty(ed) ? '' : serialize(readSegments(ed)), quotes: latest.current.quotes ?? [] };
+    writeSessionDraft(key, draft);
+    savedDraft.current = JSON.stringify(draft);
   }, []);
   const scheduleDraft = useCallback(() => {
     if (!latest.current.sessionKey) return;
@@ -276,6 +276,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
     clearSessionDraft(latest.current.sessionKey);
+    savedDraft.current = JSON.stringify({ text: '', quotes: [] });
   }, []);
   useEffect(() => {
     // 页面关闭 / 切后台前补写一次，避免丢最后 300ms 的输入
@@ -283,7 +284,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     window.addEventListener('pagehide', flush);
     return () => {
       window.removeEventListener('pagehide', flush);
-      if (draftTimer.current) clearTimeout(draftTimer.current);
     };
   }, [saveDraftNow]);
 
@@ -505,22 +505,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // 挂载及切换会话时恢复草稿：切走前先把当前内容写回旧会话，再读新会话的正文与引用；不抢焦点
   useLayoutEffect(() => {
     const ed = editorRef.current;
-    const prev = prevSessionRef.current;
-    if (prev && prev !== sessionKey) {
-      if (draftTimer.current) {
-        clearTimeout(draftTimer.current);
-        draftTimer.current = null;
-      }
-      const oldText = ed && !isEditorEmpty(ed) ? serialize(readSegments(ed)) : '';
-      writeSessionDraft(prev, { text: oldText, quotes: prevQuotesRef.current });
-    }
     prevSessionRef.current = sessionKey;
-    if (draftTimer.current) {
-      clearTimeout(draftTimer.current);
-      draftTimer.current = null;
-    }
-    if (!ed || !sessionKey) return;
+    composing.current = false;
+    savedRange.current = null;
+    if (!ed) return;
     const draft = readSessionDraft(sessionKey);
+    savedDraft.current = JSON.stringify(draft);
     ed.innerHTML = '';
     if (draft.text) ed.append(...textToNodes(draft.text));
     if (!composing.current) {
@@ -534,6 +524,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     restoredQuotesRef.current = draft.quotes;
     prevQuotesRef.current = draft.quotes;
     latest.current.onRestoreQuotes?.(draft.quotes);
+    return () => {
+      if (!sessionKey || !draftTimer.current) return;
+      clearTimeout(draftTimer.current);
+      draftTimer.current = null;
+      // 别处刚预填或恢复的草稿优先，不能用旧编辑区覆盖。
+      const stored = readSessionDraft(sessionKey);
+      const text = isEditorEmpty(ed) ? '' : serialize(readSegments(ed));
+      if (JSON.stringify(stored) === savedDraft.current) {
+        writeSessionDraft(sessionKey, { text, quotes: prevQuotesRef.current });
+      } else if (text && !stored.text.includes(text)) {
+        writeSessionDraft(sessionKey, { ...stored, text: stored.text ? `${stored.text}\n${text}` : text });
+      }
+    };
   }, [sessionKey]);
 
   // 引用增删改时同步写回当前会话草稿（恢复草稿本身不触发重写）
@@ -552,16 +555,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     restoredQuotesRef.current = null;
     if (prevQuotesRef.current === next) return;
     prevQuotesRef.current = next;
-    const key = latest.current.sessionKey;
-    const ed = editorRef.current;
-    if (!key || !ed) return;
-    if (draftTimer.current) {
-      clearTimeout(draftTimer.current);
-      draftTimer.current = null;
-    }
-    const text = isEditorEmpty(ed) ? '' : serialize(readSegments(ed));
-    writeSessionDraft(key, { text, quotes: next });
-  }, [props.quotes]);
+    saveDraftNow();
+  }, [props.quotes, saveDraftNow]);
 
   // ───────────── Markdown 列表：换行续写 / 退出、Tab 缩进 ─────────────
 

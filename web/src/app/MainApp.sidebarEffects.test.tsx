@@ -22,6 +22,7 @@ import * as summaries from './useSessionSummaries';
 import * as agents from './useSubagents';
 import { EvolvePanel, type EvolvePanelProps } from '../ui/evolve/EvolvePanel';
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
+import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
 import * as flow from '../ui/flow/ConversationView';
 import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
@@ -566,6 +567,23 @@ describe('主会话轮末额度', () => {
       expect(headerBack()).toBeUndefined();
     } };
   }
+
+  it.each(['关闭', '最大化', '切阶段', '整页返回'])('阶段输入未到防抖时间就%s，立即保存所属草稿', async path => {
+    vi.mocked(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
+    const { editor } = await editing();
+    const stage = await pendingStage(path === '整页返回' ? 'full' : 'dock', 'a');
+    await act(async () => stage.finish());
+    act(() => editor().appendText('阶段输入'));
+    expect(editorText()).toBe('阶段输入');
+    if (path === '关闭') await stage.exit(true);
+    else if (path === '整页返回') await act(async () => headerBack()!.onClick());
+    else {
+      const next = await pendingStage(path === '最大化' ? 'full' : 'dock', path === '最大化' ? 'a' : 'b');
+      await act(async () => next.finish());
+    }
+    expect(readSessionDraft('a').text).toBe('阶段输入');
+    expect(editorText()).toBe(path === '最大化' ? '阶段输入' : path === '切阶段' ? '' : '原稿');
+  });
 
   async function settle(order: string, stage: () => void, other: () => void) {
     const [first, second] = order.endsWith('阶段先') ? [stage, other] : [other, stage];

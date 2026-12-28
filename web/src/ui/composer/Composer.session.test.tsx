@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // 输入框里的会话芯片：粘贴 / 输入本机已知会话的完整 sessionId → 芯片（标题 + 复制按钮）；发送时还原成 会话「标题」（sessionId: id）
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createRef } from 'react';
+import { act, createRef, startTransition, Suspense } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { SessionSummary } from '@cosyee/shared';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
@@ -37,7 +37,13 @@ function mount(extra: Partial<ComposerProps> = {}) {
     slashCommands: [], skills: [], config: { model: 'sonnet', effort: 'medium' }, onConfigChange: () => {},
     ...extra,
   };
-  act(() => root!.render(<FlowMetaContext.Provider value={meta}><Composer ref={ref} {...props} /></FlowMetaContext.Provider>));
+  const wait = new Promise<void>(() => {});
+  const block = vi.fn((): never => { throw wait; });
+  const Block = block;
+  const render = (key = props.sessionKey, pause = false) => root!.render(<Suspense fallback={null}>
+    <FlowMetaContext.Provider value={meta}><Composer ref={ref} {...props} sessionKey={key} />{pause && <Block />}</FlowMetaContext.Provider>
+  </Suspense>);
+  act(() => render());
   const ed = () => host!.querySelector<HTMLElement>('.cz-composer__editor')!;
   const key = (k: string) => {
     act(() => { ed().dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })); });
@@ -65,7 +71,7 @@ function mount(extra: Partial<ComposerProps> = {}) {
     });
   };
   const chips = () => Array.from(ed().querySelectorAll<HTMLElement>('.cz-sref--edit'));
-  return { onSend, ref, ed, key, type, paste, chips };
+  return { onSend, ref, ed, key, type, paste, chips, render, block };
 }
 
 let writeText: ReturnType<typeof vi.fn>;
@@ -82,6 +88,42 @@ afterEach(() => {
   root = host = null;
   localStorage.clear();
   window.getSelection()?.removeAllRanges();
+});
+
+describe('草稿提交边界', () => {
+  it('组字中卸载保存正文、引用和附件', () => {
+    const quotes = [{ quote: '摘录', reply: '回答' }];
+    const { ed, type, ref } = mount({ sessionKey: A, quotes });
+    type('正文');
+    act(() => { ref.current!.insertChips([{ kind: 'file', path: '/doc.txt' }]); });
+    act(() => {
+      ed().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      ed().append('组字');
+      ed().dispatchEvent(new Event('input', { bubbles: true }));
+      root!.render(null);
+    });
+    expect(readSessionDraft(A)).toEqual({ text: expect.stringMatching(/正文.*doc.txt.*组字/), quotes });
+  });
+
+  it('切换和卸载不覆盖后来写入的草稿，发送后不写回', () => {
+    const { type, render, ref } = mount({ sessionKey: A });
+    type('旧');
+    writeSessionDraft(A, { text: '较新' });
+    act(() => render(UNKNOWN));
+    expect(readSessionDraft(A).text).toContain('较新');
+    type('已发');
+    act(() => { ref.current!.submit(); root!.render(null); });
+    expect(readSessionDraft(UNKNOWN).text).toBe('');
+  });
+
+  it('下游暂停渲染时仍能提交已挂载会话', () => {
+    const { type, render, ref, block, onSend } = mount({ sessionKey: A });
+    type('未切走');
+    act(() => startTransition(() => render(UNKNOWN, true)));
+    expect(block).toHaveBeenCalled();
+    act(() => ref.current!.submit());
+    expect(onSend).toHaveBeenCalledWith('未切走', []);
+  });
 });
 
 describe('明确拒发后恢复原文', () => {
