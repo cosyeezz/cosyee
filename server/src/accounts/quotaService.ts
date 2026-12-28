@@ -100,11 +100,13 @@ export class QuotaService {
         }
       } else {
         const members = [...proofs.keys()];
+        const survivors: string[] = [];
         let boundary: number | undefined;
         let first = true;
         const completed = await Promise.all(members.map(async id => {
           await verify(id, true);
           const at = performance.now();
+          if (proofs.has(id)) survivors.push(id);
           if (first) {
             first = false;
             // 从 Promise 回调排入 nextTick，等本批微任务排空，避免把快返回的时间差当作挂起。
@@ -112,8 +114,8 @@ export class QuotaService {
           }
           return at;
         }));
-        if (!expired && proofs.size > 1 && completed.some(at => boundary !== undefined && at >= boundary)) {
-          await Promise.all([...proofs.keys()].map(id => verify(id, true)));
+        if (!expired && survivors.length > 0 && completed.some(at => boundary !== undefined && at >= boundary)) {
+          await Promise.all(survivors.map(id => verify(id, true)));
         }
         if (!expired) result = pick();
       }

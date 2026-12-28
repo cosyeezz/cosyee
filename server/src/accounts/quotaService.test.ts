@@ -797,6 +797,60 @@ it('双候选聚合也重验首轮最后完成者，剔除刷新挂起期间失�
   expect(await pending).toEqual(['a']);
 });
 
+it('双候选聚合慢同伴失证，唯一早到证明在等待期间失效也要剔除', async () => {
+  const { valid, fresh, run } = await aggregate(['a', 'b']);
+  const gate = deferred<void>();
+  const pending = run(id => id === 'b' ? gate.promise : undefined);
+  await vi.advanceTimersByTimeAsync(1);
+  valid.clear();
+  gate.resolve();
+  expect(await pending).toEqual([]);
+  expect(fresh).toEqual(['a', 'b', 'a']);
+});
+
+it('双候选聚合慢同伴失证，两个隔离订阅原址凭据改写后本批即为空', async () => {
+  const { db, accounts, quota, credential, dir } = await subscription('隔离');
+  const second = { ...key, id: 'second' };
+  const other = path.join(path.dirname(dir), second.id);
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'second' } }));
+  fs.copyFileSync(path.join(dir, '.credentials.json'), path.join(other, '.credentials.json'));
+  db.write([{ op: 'add', family: key.family, account: { id: second.id, dir: other, label: '', createdAt: 1 } }]);
+  await db.directoriesReady();
+  await vi.waitFor(() => expect(db.get(second)?.generation).toBe(2));
+  expect(await accounts.collectQuota(second, 2, true)).toBe(true);
+  const verify = accounts.verifyIsolated.bind(accounts);
+  const gate = deferred<void>(), early = deferred<object | undefined>();
+  vi.spyOn(accounts, 'verifyIsolated').mockImplementation(async (k, fresh) => {
+    if (fresh && k.id === second.id) await gate.promise;
+    const proof = await verify(k, fresh);
+    if (fresh && k.id === key.id) early.resolve(proof);
+    return proof;
+  });
+  const query = () => quota.advice([key.id, second.id], peek =>
+    [key, second].filter(k => peek(k).querySucceeded).map(k => k.id));
+  const pending = query();
+  expect(await early.promise).toBeDefined();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  credential('changed');
+  fs.writeFileSync(path.join(other, '.credentials.json'), '{}');
+  gate.resolve();
+  expect(await pending).toEqual([]);
+  expect(await query()).toEqual([]);
+});
+
+it('聚合慢同伴耗尽五秒预算，迟到后不再发起收敛刷新', async () => {
+  const { fresh, run } = await aggregate(['a', 'b']);
+  const gate = deferred<void>();
+  const pending = run(id => id === 'b' ? gate.promise : undefined);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(await pending).toEqual([]);
+  expect(fresh).toEqual(['a', 'b']);
+  gate.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fresh).toEqual(['a', 'b']);
+});
+
 it('三候选聚合剔除先完成刷新、等待慢同伴时失效的账号', async () => {
   const { valid, fresh, run } = await aggregate(['a', 'b', 'c']);
   const gate = deferred<void>();
