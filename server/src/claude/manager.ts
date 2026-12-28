@@ -6418,7 +6418,8 @@ export class Manager {
   /** 查询单个会话当前进行中的账号切换信息（无则返回 null） */
   pendingAccountSwitch(id: string): PendingAccountSwitch | null {
     const active = this.activeAccountSwitches.get(id);
-    if (!active) return null;
+    // 同账号只写绑定，不发完成事件，目录不能留下等待态。
+    if (!active || active.from === active.to) return null;
     return { to: active.to, since: active.since };
   }
 

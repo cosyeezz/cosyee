@@ -1463,12 +1463,14 @@ it.each(['同账号', '目录缺失', '取消'])('查目录时强制换号：%s�
   if (mode === '同账号') expect(h.manager.switchSessionAccount(SID, 'a', { force: true })).toBe(switching);
   else h.manager.forceSessionSwitch(SID);
   const drained = h.manager.coordinator.isDraining(SID);
+  const summary = h.manager.pendingAccountSwitch(SID);
   await accept('继续');
   if (mode === '取消') h.manager.cancelSessionSwitch(SID);
   release(mode === '目录缺失' ? null : h.cwd);
   expect((await switching).ok).toBe(mode === '同账号');
   expect(box.holdReasons(SID)).toEqual([]);
   expect(drained).toBe(false);
+  expect(summary).toBeNull(); // 同账号没有完成事件，目录也不能显示等待。
   await untilTurn(h, 'idle', key, '换号结束未唤醒原件');
   expect(f.received()).toEqual(['继续']);
 });
