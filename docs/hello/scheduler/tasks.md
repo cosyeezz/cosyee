@@ -24,7 +24,7 @@ paths:
 - script 用 PowerShell 或 bash 执行，解析 Vault 引用后才启动，stdout/stderr 中的 Vault 明文会掩码。remind 经宿主注入的通知发送器投递。agent 由 `createScheduledAgent` 按会话归属分派：新建和复用 automation 经 `HostSessions.run`，已绑定的其他会话走下述 legacy 分支。按 runId 等待本轮结束，投递不明记 attention，不换路径补发。首次复用把会话 ID 和实际账号写回；Codex 未指定强度时跟随模型，显式 `none` 保留。
 - `legacySession.ts`：绑定旧会话的任务经 `LegacySessionPort` 在原会话里继续，不新建、不改绑、不写迁移状态。接不上记 fail 并保留任务；投递不明记 attention，不触发退避，避免重复投递。会话层在 `engine/host/legacySession.ts`：按 runId 查引擎库定结果，先写投递标记再投，重启后查不到不补发；Claude 走 `Manager.deliverScheduledTurn`，计划模式会话本轮临时自动权限；其他引擎经 `GenericDelegateBackend` 续接，必要时接管旧委派会话。细节见 `docs/engine-v2/wiring/schedule-legacy.md`。
 - exit 按退出码，match 按输出正则，report 接受运行中的智能体汇报，缺少汇报时使用回合结果。change 比较移除时间、长数字与 UUID 后的 SHA-1，首次结果和变更结果记 attention，同指纹记 ok 且不发成功通知。
-- 应用和系统通知走 `schedule.notify`，会话通知走 sendNotice。任务和内部状态变更以 `schedule.changed` 节流广播。
+- 应用和系统通知走 `schedule.notify`，会话通知和提醒由宿主注入同一发送器，按运行编号与事件类型派生消息编号，重放不重复投递。聊天会话经协调器受理，自动化会话只投递到原归属。任务和内部状态变更以 `schedule.changed` 节流广播。
 - 跨机邮件 `schedule.exec` 发运行 ID、任务名、payload、timeoutMs、judge、序号与截止时间，来源记 pending_remote。`schedule.result` 回传状态、摘要、输出与会话，来源完成判定和通知。默认等待任务超时加 5 分钟。两类邮件在 HTTP 信箱入口扩展校验，沿用来源 IP 校验和信箱持久化。跨机脚本仅接受目标机已登记工作区内的真实目录，Vault 在执行机解析。
 
 ## 踩坑

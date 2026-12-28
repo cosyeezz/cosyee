@@ -306,7 +306,7 @@ it.each(['抛错', '不返回'])('ScheduleService：Claude 超时撤回%s仍记�
   const options = { toolkitCommand: 'cosyee-toolkit' };
   const service = new ScheduleService({
     db: new SqliteSchedulerPersist(':memory:'), engine, ...options,
-    manager: { sendNotice: async () => true } as never, vault: { revealParam: () => null },
+    notice: { sendNotice: async () => true }, vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never, peers: { selfName: () => 'me' },
     broadcast: () => {},
     runAgent: createLegacyAgent(t.port, options) as never,

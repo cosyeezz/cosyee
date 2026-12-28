@@ -79,11 +79,12 @@ function makeFakeManager(opts: {
   const manager: RebuildManager & { notices: typeof notices } = {
     notices,
     knownCwd: (id) => opts.cwds?.[id],
-    coordinator: { recovery: { hasPendingResume: id => pending.has(id) } },
-    sendNotice: async (sessionId, text, fallbackCwd) => {
-      notices.push({ sessionId, text, fallbackCwd });
-      return true;
-    },
+    coordinator: { recovery: { hasPendingResume: id => pending.has(id) }, async run(cmd, by) {
+      if (cmd.type !== 'send') throw new Error('预期重启通知');
+      expect(by).toEqual({ by: 'system', reason: 'restart' });
+      notices.push({ sessionId: cmd.sessionId, text: cmd.message.text, fallbackCwd: cmd.fallbackCwd });
+      return { status: 'done', accepted: { messageId: cmd.message.messageId, duplicate: false } };
+    } },
   };
   return manager;
 }

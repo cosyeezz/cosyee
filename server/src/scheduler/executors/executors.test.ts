@@ -86,13 +86,13 @@ describe('executeScript', () => {
 describe('executeReminder', () => {
   it('发送成功判 ok', async () => {
     const sendNotice = vi.fn(async () => true);
-    const result = await executeReminder({ kind: 'remind', sessionId: 's1', text: '喝水' }, { sendNotice });
-    expect(sendNotice).toHaveBeenCalledWith('s1', '喝水');
+    const result = await executeReminder({ kind: 'remind', sessionId: 's1', text: '喝水' }, { sendNotice }, 'run-1');
+    expect(sendNotice).toHaveBeenCalledWith('s1', '喝水', 'schedule:run-1:remind');
     expect(result).toMatchObject({ status: 'ok', sessionId: 's1' });
   });
 
   it('会话不存在判 fail', async () => {
-    const result = await executeReminder({ kind: 'remind', sessionId: 's1', text: 'x' }, { sendNotice: async () => false });
+    const result = await executeReminder({ kind: 'remind', sessionId: 's1', text: 'x' }, { sendNotice: async () => false }, 'run-1');
     expect(result.status).toBe('fail');
   });
 });
@@ -145,7 +145,7 @@ describe('notifyRun：定时任务通知', () => {
       level: 'ok', channels: ['app'],
     });
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenCalledWith('origin-1', '定时任务「巡检」：全部正常');
+    expect(send).toHaveBeenCalledWith('origin-1', '定时任务「巡检」：全部正常', 'schedule:run-1:success');
     await Promise.resolve();
   });
 
@@ -199,10 +199,10 @@ describe('notifyRun：定时任务通知', () => {
     expect(send).not.toHaveBeenCalled();
     notifyRun(taskOf({ on: ['success'], channels: ['session'] }), notifyRunOf('ok', { summary: '仅会话' }), false, notice, broadcast);
     expect(broadcast).not.toHaveBeenCalled();
-    expect(send).toHaveBeenLastCalledWith('origin-1', '定时任务「巡检」：仅会话');
+    expect(send).toHaveBeenLastCalledWith('origin-1', '定时任务「巡检」：仅会话', 'schedule:run-1:success');
     send.mockClear();
     notifyRun(taskOf({ on: ['success'], channels: ['session'], sessionId: 'explicit-session' }), notifyRunOf('ok', { summary: '指定会话' }), false, notice, broadcast);
-    expect(send).toHaveBeenCalledWith('explicit-session', '定时任务「巡检」：指定会话');
+    expect(send).toHaveBeenCalledWith('explicit-session', '定时任务「巡检」：指定会话', 'schedule:run-1:success');
     broadcast.mockClear();
     send.mockClear();
     notifyRun(taskOf({ on: ['success'], channels: ['app', 'session'] }, { originSessionId: undefined }), notifyRunOf('ok', { summary: '无来源' }), false, notice, broadcast);

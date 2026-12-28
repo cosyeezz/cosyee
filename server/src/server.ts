@@ -2144,9 +2144,9 @@ async function assembleServer(
   const scheduleCommand = shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/'));
   let scheduled: ReturnType<typeof createScheduledAgent> | undefined;
   const scheduleService = new ScheduleService({
-    db: scheduleDb, engine: scheduler, vault, workspaces, manager,
+    db: scheduleDb, engine: scheduler, vault, workspaces,
     peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
-    notice: scheduleNotice(() => dual.local, manager),
+    notice: scheduleNotice(() => dual.local, manager.coordinator),
     runAgent: ((payload, run) => (scheduled ??= createScheduledAgent({
       engine: { registry: dual.local.registry, toolkitCommand: scheduleCommand },
       supports: isDelegateBackendId,

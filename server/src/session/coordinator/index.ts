@@ -71,7 +71,7 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
     switch (cmd.type) {
       case 'send': {
         const { message } = cmd;
-        if (!context?.handoff && /^\/compact(?:\s|$)/.test(message.text.trim())) {
+        if (!context?.handoff && !message.external && /^\/compact(?:\s|$)/.test(message.text.trim())) {
           const compact = { type: 'compact' as const, sessionId: id, focus: message.text.trim().slice(8).trim() };
           if (context?.cwd && message.config) return this.run(compact, by, {
             ...context, cwd: context.cwd, config: message.config, text: message.text,

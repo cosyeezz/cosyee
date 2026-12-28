@@ -44,7 +44,7 @@ function open(port: LegacySessionPort, db = new SqliteSchedulerPersist(':memory:
   const agent = createLegacyAgent(port, options);
   const service = new ScheduleService({
     db, engine,
-    manager: { sendNotice: async () => true } as never,
+    notice: { sendNotice: async () => true },
     vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never,
     peers: { selfName: () => 'me' },

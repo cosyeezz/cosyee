@@ -41,7 +41,7 @@ function harness(opts: {
   const enqueued: Harness['enqueued'] = [];
   const service = new ScheduleService({
     db, engine,
-    manager: { sendNotice } as never,
+    notice: opts.notice ?? { sendNotice },
     vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never,
     peers: { selfName: () => 'me' },
@@ -54,7 +54,6 @@ function harness(opts: {
       const result = await backendRun({ taskId: run.id });
       return { status: 'ok', sessionId: result.sessionId, summary: result.response, output: result.response };
     }),
-    ...(opts.notice ? { notice: opts.notice } : {}),
   });
   services.push(service);
   if (opts.start !== false) service.start();
@@ -120,8 +119,8 @@ describe('ScheduleService 基本操作', () => {
     const { id } = h.service.create(input({ enabled: false }));
     h.service.runNow(id);
     await vi.waitFor(() => expect(h.service.runs(id, 10)[0]?.status).toBe('ok'));
-    expect(h.sendNotice).toHaveBeenCalledWith('s1', '喝水');
     const [run] = h.service.runs(id, 10);
+    expect(h.sendNotice).toHaveBeenCalledWith('s1', '喝水', `schedule:${run!.id}:remind`);
     expect(run).toMatchObject({ status: 'ok', taskId: id });
     expect(run!.endedAt).toBeDefined();
     expect(h.service.run(run!.id).id).toBe(run!.id);
@@ -345,7 +344,7 @@ describe('通知', () => {
     expect(h.broadcast).toHaveBeenCalledWith(expect.objectContaining({
       t: 'schedule.notify', taskId: id, level: 'error', channels: ['app'],
     }));
-    expect(h.sendNotice).toHaveBeenCalledWith('origin1', expect.stringContaining('测试任务'));
+    expect(h.sendNotice).toHaveBeenCalledWith('origin1', expect.stringContaining('测试任务'), expect.stringMatching(/:failure$/));
   });
 
   it('未订阅的事件不通知', async () => {
@@ -444,7 +443,7 @@ describe('跨机执行', () => {
     h.handlers.get('schedule.exec')!({ peer: 'boss', task_id: 'remote-run-1' } as never, request);
     await h.engine.runNow('schedule.exec:remote-run-1'); // 引擎未启动，手动触发已登记的一次性任务
     await vi.waitFor(() => expect(h.enqueued.some((m) => m.type === 'schedule.result')).toBe(true));
-    expect(h.sendNotice).toHaveBeenCalledWith('s1', '喝水');
+    expect(h.sendNotice).toHaveBeenCalledWith('s1', '喝水', 'schedule:remote-run-1:remind');
     expect(h.enqueued.find((m) => m.type === 'schedule.result')).toMatchObject({
       peer: 'boss', taskId: 'remote-run-1', payload: { runId: 'remote-run-1', status: 'ok' },
     });
@@ -575,7 +574,8 @@ describe('注入的通知发送器', () => {
     const h = harness({ notice: { sendNotice } });
     const { id } = h.service.create(input({ notify: { on: ['success'], channels: ['app', 'session'] }, originSessionId: 'origin1' }));
     await fire(h, id);
-    expect(sendNotice.mock.calls).toEqual([['s1', '喝水'], ['origin1', expect.stringContaining('测试任务')]]);
+    expect(sendNotice.mock.calls).toEqual([['s1', '喝水', expect.stringMatching(/:remind$/)],
+      ['origin1', expect.stringContaining('测试任务'), expect.stringMatching(/:success$/)]]);
     expect(h.sendNotice).not.toHaveBeenCalled();
     expect(h.broadcast.mock.calls.filter(([msg]) => (msg as { t: string }).t === 'schedule.notify')).toHaveLength(1);
   });

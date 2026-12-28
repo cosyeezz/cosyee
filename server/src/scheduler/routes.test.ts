@@ -16,7 +16,7 @@ function setup() {
   const sendNotice = vi.fn(async () => true);
   const service = new ScheduleService({
     db: new SqliteSchedulerPersist(':memory:'), engine,
-    manager: { sendNotice } as never, vault: { revealParam: () => null },
+    notice: { sendNotice }, vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never, peers: { selfName: () => 'me' },
     runAgent: async () => ({ status: 'ok' }), broadcast: () => {},
   });

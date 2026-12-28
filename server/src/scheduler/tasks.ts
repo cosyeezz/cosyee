@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import type { ScheduleTask, ScheduleTaskPayload, ScheduleTaskRun, ScheduleTaskSpec, ServerMsg } from '@cosyee/shared';
-import type { Manager } from '../claude/manager.js';
 import type { VaultService } from '../vault/service.js';
 import type { Workspaces } from '../workspaces.js';
 import { OUTPUT_LIMIT, outputTail, type SqliteSchedulerPersist, type StoredRun, type StoredTask } from './db.js';
@@ -16,11 +15,9 @@ import { atMostUntil, inWindow, jobSchedule, localDay, nextRegular, nextWindow, 
 import type { JobCtx } from './types.js';
 
 interface Dependencies {
-  manager: Pick<Manager, 'sendNotice'>;
   /** 执行器由宿主注入，回报合并、超时、重试仍在本服务里做。 */
   runAgent: (payload: Extract<ScheduleTaskPayload, { kind: 'agent' }>, run: AgentRun) => Promise<ExecutionResult>;
-  /** 会话通知和提醒的发送器，缺省为 manager。 */
-  notice?: NoticeSender;
+  notice: NoticeSender;
   vault: Pick<VaultService, 'revealParam'>;
   workspaces: Pick<Workspaces, 'list'>;
   peers: { selfName(): string };
@@ -232,7 +229,7 @@ export class ScheduleService {
     }, true, this.notice, this.deps.broadcast);
   }
 
-  private get notice(): NoticeSender { return this.deps.notice ?? this.deps.manager; }
+  private get notice(): NoticeSender { return this.deps.notice; }
 
   private register(task: StoredTask, initialAt: number | null): void {
     this.engine.register({
@@ -360,7 +357,7 @@ export class ScheduleService {
           const script = run.remotePeer ? { ...payload, cwd: remoteScriptCwd(payload.cwd, this.deps.workspaces) } : payload;
           return executeScript(script, this.deps.vault, signal);
         }
-        if (payload.kind === 'remind') return executeReminder(payload, this.notice);
+        if (payload.kind === 'remind') return executeReminder(payload, this.notice, run.id);
         const agentRun: AgentRun = {
           id: run.id, taskName, number, backendAccount, signal, machine: run.remotePeer,
           onSession: (sessionId, accountId) => {

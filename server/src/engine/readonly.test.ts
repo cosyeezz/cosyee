@@ -168,7 +168,7 @@ function createScheduleHarness(registry: ReturnType<typeof createHostTestRegistr
   const service = new ScheduleService({
     db,
     engine,
-    manager: { sendNotice: vi.fn(async () => true) } as never,
+    notice: { sendNotice: vi.fn(async () => true) },
     vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never,
     peers: { selfName: () => 'me' },

@@ -69,7 +69,7 @@ export type TurnOutcome = ({ status: 'success' } | { status: 'failed' | 'unknown
   & { lastText?: string };
 
 export type SessionCommand = { sessionId: string } & (
-  | { type: 'send'; message: Omit<IncomingMessage, 'sessionId'> }
+  | { type: 'send'; message: Omit<IncomingMessage, 'sessionId'>; fallbackCwd?: string }
   | { type: 'stop'; messageId?: string }
   | { type: 'compact'; focus?: string; target?: CompactTarget }
   | { type: 'handoff'; choice: HandoffPref }

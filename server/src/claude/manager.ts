@@ -1080,12 +1080,14 @@ export class Manager {
         const session = this.dual.local.registry.peekLocal(id);
         return session ? stopMessage(session, messageId) : 'unknown';
       },
-      send: async ({ sessionId: id, message }, context) => {
-        const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
-        if (!cwd) throw new HttpError(404, '会话不存在');
+      send: async ({ sessionId: id, message, fallbackCwd }, context) => {
+        const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ??
+          (fallbackCwd && dirExists(fallbackCwd) ? fallbackCwd : await this.sessions.findCwd(id));
+        if (!cwd || (message.external && !dirExists(cwd))) throw new HttpError(404, '会话不存在');
         const config = (context && message.config) ?? await this.resolveConfig(id, cwd);
         return this.submitInternal(id, cwd, message.text, config, {
-          ...context, msgId: message.messageId, mode: message.mode, origin: message.origin,
+          ...context, external: context?.external ?? (message.external ? 'notice' : undefined),
+          msgId: message.messageId, mode: message.mode, origin: message.origin,
           source: message.source, auto: message.auto, machine: message.machine,
         });
       },
@@ -2581,7 +2583,9 @@ export class Manager {
     const id = msg.sessionId;
     const cwd = normalizeDir(msg.cwd);
     this.requireSessionBinding(id);
-    const config = fresh ? this.newSessionConfig(id, { account: msg.account, config: msg.config! }) : this.sessionConfigOf(id);
+    const newClaude = fresh && this.engineIdOf(id) === 'claude';
+    const config = newClaude ? this.newSessionConfig(id, { account: msg.account, config: msg.config! })
+      : fresh ? msg.config : this.sessionConfigOf(id);
 
     // 发送者自动订阅，保证收到本轮事件
     let set = this.subs.get(id);
@@ -2608,7 +2612,7 @@ export class Manager {
       return Promise.resolve(accepted).then(result => {
         if (result?.duplicate || this.dual.local.mailbox.sessionError(id)) this.foreground.end(id);
         if (result?.duplicate) return;
-        if (result && trusted && fresh && config && this.engineIdOf(id) === 'claude') this.noteNewSessionStart(id, config);
+        if (result && trusted && newClaude && config) this.noteNewSessionStart(id, config);
         this.coordinator.recovery.cancelResume(id);
         if (!this.isQuotaCompactActive(id) && !this.undelivered(id)) this.stops?.clear(id);
         if (msg.id && Array.isArray(msg.replyTo) && msg.replyTo.length > 0) {
@@ -2631,7 +2635,6 @@ export class Manager {
 
   /** 先对齐执行账号和模型，不在受理前写默认值。 */
   private newSessionConfig(id: string, msg: { account?: string; config: SessionConfig }) {
-    if (this.engineIdOf(id) !== 'claude') return msg.config;
     // 新会话指定了执行账号：先校验再绑定；草稿已有探测进程时，投递前按账号不符重建（见 sendInternal 的 accountMismatch）。
     // 校验不过直接报错，不发消息
     if (typeof msg.account === 'string' && msg.account) {
@@ -7068,28 +7071,6 @@ export class Manager {
   /** 会话所在的工作目录：该会话有过进程时的 cwd（文件预览用它划定可读范围）；没有则 undefined，调用方再查会话记录 */
   knownCwd(id: string): string | undefined {
     return this.cwdOf.get(id);
-  }
-
-  /** 向指定会话补发一条内部系统通知（如编译重启结果或切换失败说明） */
-  async sendNotice(sessionId: string, text: string, fallbackCwd?: string): Promise<boolean> {
-    if (this.shuttingDown) return false;
-    try {
-      let cwd = this.cwdOf.get(sessionId);
-      if (!cwd && fallbackCwd && dirExists(fallbackCwd)) cwd = fallbackCwd;
-      if (!cwd && this.sessions?.findCwd) {
-        try {
-          cwd = (await this.sessions.findCwd(sessionId)) ?? undefined;
-          if (cwd) this.cwdOf.set(sessionId, cwd);
-        } catch { /* ignore */ }
-      }
-      if (!cwd || !dirExists(cwd)) return false;
-      const config = this.sessionStore.configOf(sessionId) ?? this.defaultFallbackConfig(sessionId);
-      await this.sendInternal(sessionId, cwd, text, config, { source: 'system', external: 'notice' });
-      return true;
-    } catch (e) {
-      console.warn(`[manager] 补发内部通知失败 (${sessionId.slice(0, 8)}):`, e instanceof Error ? e.message : e);
-      return false;
-    }
   }
 
   /** 正在执行（starting / running）的会话数；空闲的探测进程不算。传 accountId 只数该账号的。 */

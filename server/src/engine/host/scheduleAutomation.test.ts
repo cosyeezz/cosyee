@@ -57,7 +57,7 @@ describe('ScheduleService 与新引擎执行器联合', () => {
     const service = new ScheduleService({
       db,
       engine,
-      manager: { sendNotice } as never,
+      notice: { sendNotice },
       vault: { revealParam: () => null },
       workspaces: { list: () => ({ list: [] }) } as never,
       peers: { selfName: () => 'me' },

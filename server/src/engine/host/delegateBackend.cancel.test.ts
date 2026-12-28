@@ -852,7 +852,7 @@ describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => 
       });
       service = new ScheduleService({
         db, engine: scheduler,
-        manager: { sendNotice: async () => true } as never,
+        notice: { sendNotice: async () => true },
         vault: { revealParam: () => null },
         workspaces: { list: () => ({ list: [] }) } as never,
         peers: { selfName: () => 'me' },

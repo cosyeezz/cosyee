@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { notifySession } from '../../session/coordinator/notice.js';
 import { openObservability } from '../../observability/host.js';
 import { Session } from '../runtime/session.js';
 import { seedBlockedHead } from '../testing/blockedHead.js';
@@ -347,7 +348,7 @@ it.each(['跨机', '会话间', '定时', '内部通知'])('重启后有停止�
     expect(sent.state).toBe('sent');
     if (sent.state === 'sent') sent.release();
   }
-  if (kind === '内部通知') expect(await n.manager.sendNotice(SID, kind)).toBe(true);
+  if (kind === '内部通知') expect(await notifySession(n.manager.coordinator, SID, kind, 'restart:1', 'restart')).toBe(true);
   await box.whenIdle(SID);
   expect(n.dual.hasOwner(SID)).toBe(true);
   await until(() => f.received().some(text => text.includes(kind)));
@@ -930,7 +931,7 @@ it.each(['会话间', '定时', '内部通知'])('有停止记录时%s受理后�
     const sent = await h.manager.deliverScheduledTurn({ sessionId: SID, text: kind, runId: second, signal: new AbortController().signal });
     if (sent.state === 'sent') sent.release();
   }
-  if (kind === '内部通知') await h.manager.sendNotice(SID, kind);
+  if (kind === '内部通知') await notifySession(h.manager.coordinator, SID, kind, 'restart:1', 'restart');
   const home = await copy;
   await h.close();
   f.clear();
@@ -2075,7 +2076,7 @@ it('停止记录同时有待答卡片，外部通知不能提前放行', async (
   await accept();
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
   await start();
-  expect(await h.manager.sendNotice(SID, '内部通知')).toBe(true);
+  expect(await notifySession(h.manager.coordinator, SID, '内部通知', 'restart:1', 'restart')).toBe(true);
   await box.whenIdle(SID);
   expect(box.queue(SID)).toHaveLength(2);
   expect(f.starts()).toEqual([]);
