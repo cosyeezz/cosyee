@@ -672,10 +672,45 @@ describe('主会话轮末额度', () => {
     vi.spyOn(recorder, 'openMic').mockResolvedValue({ rate: 16000, close() {}, resume() {}, alive: () => true });
     vi.spyOn(stream, 'isSupported').mockReturnValue(true);
     const start = vi.spyOn(stream, 'startSession').mockReturnValue({ active: true, sendPcm() {}, end() {}, cancel() {} });
-    const { editor } = await editing(fresh);
+    const { editor, props } = await editing(fresh);
     await clickComposer('语音输入');
-    return { editor, cb: start.mock.calls[0][0] };
+    return { editor, props, cb: start.mock.calls[0][0] };
   }
+
+  it('通话首句不认领匿名输入框的听写', async () => {
+    const { props, cb } = await dictating(true);
+    await clickComposer('正在听写，点击结束');
+    const start = vi.spyOn(call, 'start').mockResolvedValue(undefined);
+    act(() => props().onCall!());
+    act(() => { start.mock.calls[0][0].send('通话首句'); });
+    act(() => cb.onFinal!('匿名识别'));
+    expect(sends()[0].text).toBe('通话首句');
+    expect(editorText()).not.toContain('匿名识别');
+    expect(readSessionDraft(sends()[0].sessionId).text).not.toContain('匿名识别');
+  });
+
+  it('组字期间取消听写，积压的识别不得写回', async () => {
+    const { cb } = await dictating();
+    act(() => body().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
+    act(() => cb.onPartial!('积压', ''));
+    await select('s2');
+    await select('s1');
+    expect(editorText()).toBe('原稿');
+  });
+
+  it('选中文字开始听写，空结果不删除选区', async () => {
+    const recorder = await import('../core/speech/recorder');
+    const stream = await import('../core/speech/sttStream');
+    vi.spyOn(recorder, 'micSupport').mockReturnValue({ ok: true });
+    vi.spyOn(recorder, 'openMic').mockResolvedValue({ rate: 16000, close() {}, resume() {}, alive: () => true });
+    vi.spyOn(stream, 'isSupported').mockReturnValue(true);
+    const start = vi.spyOn(stream, 'startSession').mockReturnValue({ active: true, sendPcm() {}, end() {}, cancel() {} });
+    await editing();
+    setSelectionOffsets(body(), 0, 1);
+    await clickComposer('语音输入');
+    act(() => start.mock.calls[0][0].onFinal!(''));
+    expect(editorText()).toBe('原稿');
+  });
 
   it.each([
     ['哈哈', 2, 2, '哈', '原稿哈最终'], ['哈哈', 3, 3, '哈', '原稿哈哈哈最终'],
@@ -940,6 +975,25 @@ describe('主会话轮末额度', () => {
     expect(sends()[1].text).toContain('原稿');
   });
 
+  it('配置接受前切走，不保存原会话的默认设置', async () => {
+    const props = watchComposer();
+    modelApis();
+    vi.spyOn(engineApi, 'session').mockResolvedValue({
+      info: { account: { machine: 'local', type: 'codex', accountId: 'default' } }, capabilities: [{ id: 'fork', version: 1 }],
+    } as Awaited<ReturnType<typeof engineApi.session>>);
+    let accept!: () => void;
+    vi.spyOn(engineApi, 'configure').mockImplementation(() => new Promise(resolve => {
+      accept = () => resolve({ fields: { model: { effective: 'now' } } } as Awaited<ReturnType<typeof engineApi.configure>>);
+    }));
+    await mount([codex], { engine: 'codex', config: { engine: 'codex', model: 'mock', effort: 'medium' } }, 'codex');
+    await tick(4000);
+    await act(async () => props().onConfigChange({ ...props().config, model: 'new' }));
+    await select('s2');
+    const defaults = vi.spyOn(api, 'saveDefaults');
+    await act(async () => accept());
+    expect(defaults).not.toHaveBeenCalled();
+  });
+
   it.each(engines)('%s 配置失败不撤销等待期间的服务端更新', async (engine, row) => {
     const props = watchComposer();
     modelApis();
@@ -1114,7 +1168,7 @@ describe('主会话轮末额度', () => {
     expect(props().config).toMatchObject({ ...config, permissionMode: 'plan' });
   });
 
-  it.each(['正文', '引用', '永久删除', '切回', '后分支', '同编号阶段', '重复点击'])('迟到分支：%s', async mode => {
+  it.each(['正文', '引用', '永久删除', '切回', '后分支', '删除前分支', '删除后分支', '同编号阶段', '重复点击'])('迟到分支：%s', async mode => {
     if (mode === '同编号阶段') vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     const view = vi.spyOn(flow, 'ConversationView');
     await editing();
@@ -1127,8 +1181,15 @@ describe('主会话轮末额度', () => {
       finish = () => resolve({ sessionId: 'child' });
     }));
     const props = view.mock.calls.at(-1)![0];
-    if (mode === '后分支') props.onForkAfter!(undefined, false);
+    if (mode.endsWith('后分支')) props.onForkAfter!(undefined, false);
     else props.onFork!('v', false);
+    if (mode.startsWith('删除')) {
+      await purge('child');
+      await act(async () => finish());
+      expect(side().currentSessionId).toBe('s1');
+      expect(readSessionDraft('child').text).toBe('');
+      return;
+    }
     if (mode === '同编号阶段' || mode === '重复点击') {
       if (mode === '重复点击') await select('s1');
       else {
