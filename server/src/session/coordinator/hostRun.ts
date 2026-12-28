@@ -1,3 +1,4 @@
+import { turnHasMessage } from '@cosyee/shared';
 import { raceAbort, trackCleanup } from '../../engine/runtime/cancellation.js';
 import { withOpenSignal } from '../../engine/runtime/openSignal.js';
 import type { HostSessions } from '../types.js';
@@ -98,7 +99,7 @@ async function execute(registry: EngineRegistry, observer: TurnOptions,
         observer.onStopEvidence?.(evidence);
       },
       onEvent: (event) => {
-        if (event.kind === 'turn.start' || (event.kind === 'snapshot' && event.data.state.turn?.messageIds.includes(id))) turnStarted = true;
+        if (event.kind === 'turn.start' || (event.kind === 'snapshot' && turnHasMessage(event.data.state.turn, id))) turnStarted = true;
         observer.onEvent?.(event);
       },
     });

@@ -1,4 +1,8 @@
-import type { EngineEvent, EngineSessionState } from './contract.ts';
+import type { EngineEvent, EngineSessionState, EngineTurn } from './contract.ts';
+
+export function turnHasMessage(turn: EngineTurn | null | undefined, id: string): boolean {
+  return !!turn && (turn.messageIds.includes(id) || turn.consumedSteerIds?.includes(id) === true);
+}
 
 function upsert<T extends { requestId: string }>(items: T[], item: T): T[] {
   const next = items.slice();
@@ -76,8 +80,8 @@ export function applyEngineEvent(state: EngineSessionState, event: EngineEvent):
       const frame = event.data as { type?: string; mode?: string; id?: unknown } | null;
       const turn = state.turn;
       if (!turn || (event.turnId && event.turnId !== turn.turnId) || frame?.type !== 'cosyee_user' ||
-          frame.mode !== 'next' || typeof frame.id !== 'string' || turn.messageIds.includes(frame.id)) return { ...state };
-      return { ...state, turn: { ...turn, messageIds: [...turn.messageIds, frame.id] } };
+          frame.mode !== 'next' || typeof frame.id !== 'string' || turnHasMessage(turn, frame.id)) return { ...state };
+      return { ...state, turn: { ...turn, consumedSteerIds: [...(turn.consumedSteerIds ?? []), frame.id] } };
     }
     case 'notice':
     default:

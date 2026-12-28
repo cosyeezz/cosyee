@@ -1,4 +1,5 @@
-import type { EngineEvent, EngineMessage, EngineTurn, EngineTurnEnd, EventCursor, SendResult } from '@cosyee/shared';
+import { turnHasMessage } from '@cosyee/shared';
+import type { EngineEvent, EngineMessage, EngineTurnEnd, EventCursor, SendResult } from '@cosyee/shared';
 import { fault, type EngineSession } from '../contract.js';
 import type { Binding } from './session.js';
 
@@ -19,7 +20,7 @@ export type TurnResult = EngineTurnEnd & { turnId: string };
 async function requestStop(session: EngineSession, id: string, fastCancel?: boolean) {
   if (await session.unqueue(id)) return 'withdrawn';
   const { turn } = session.state();
-  if (!turn?.messageIds.includes(id)) return false;
+  if (!turn || !turnHasMessage(turn, id)) return false;
   return session.interrupt({ turnId: turn.turnId, ...(fastCancel ? { fastCancel: true } : {}) });
 }
 
@@ -28,8 +29,8 @@ export async function stopMessage(session: EngineSession, messageId: string): Pr
   if (action === 'withdrawn') return 'unqueued';
   if (action) return 'interrupted';
   const { lastTurn, turn } = session.state();
-  if (lastTurn?.messageIds.includes(messageId)) return 'ended';
-  return turn && !turn.messageIds.includes(messageId) ? 'other-turn' : 'unknown';
+  if (turnHasMessage(lastTurn, messageId)) return 'ended';
+  return turn && !turnHasMessage(turn, messageId) ? 'other-turn' : 'unknown';
 }
 
 export async function cancelMessage(session: EngineSession, messageId: string) {
@@ -48,8 +49,8 @@ async function stopTracked(session: EngineSession, id: string, track: boolean, f
     if (event.kind === 'closed') break;
     if (event.kind === 'snapshot') {
       const { lastTurn, turn } = event.data.state;
-      if (matches(lastTurn, id)) return outcomeEvidence(lastTurn!.outcome);
-      if (!turn?.messageIds.includes(id)) break;
+      if (lastTurn && turnHasMessage(lastTurn, id)) return outcomeEvidence(lastTurn.outcome);
+      if (!turn || !turnHasMessage(turn, id)) break;
       target = turn.turnId;
     }
     if (event.kind === 'turn.end' && target && event.turnId === target) {
@@ -61,7 +62,7 @@ async function stopTracked(session: EngineSession, id: string, track: boolean, f
 
 function stoppedOutcome(session: EngineSession, id: string): StopEvidence {
   const last = session.state().lastTurn;
-  if (!last?.messageIds.includes(id)) return 'unknown';
+  if (!last || !turnHasMessage(last, id)) return 'unknown';
   return outcomeEvidence(last.outcome);
 }
 
@@ -72,10 +73,6 @@ function outcomeEvidence(outcome: EngineTurnEnd['outcome']): StopEvidence {
     case 'error': return 'failed';
     default: return 'unknown';
   }
-}
-
-function matches(turn: EngineTurn | null, id: string) {
-  return turn?.messageIds.includes(id) === true;
 }
 
 /** 先记发送前的水位，短回合可能在 send 返回前已经结束。只认消息所属回合的 turn.end。 */
@@ -132,21 +129,21 @@ export async function waitForTurn(
       signal?.throwIfAborted();
       if (e.kind === 'snapshot') {
         const { turn, lastTurn, queue } = e.data.state;
-        if (matches(lastTurn, id)) return lastTurn!;
-        if (matches(turn, id)) {
-          turnId = turn!.turnId;
+        if (lastTurn && turnHasMessage(lastTurn, id)) return lastTurn;
+        if (turn && turnHasMessage(turn, id)) {
+          turnId = turn.turnId;
           onEvent?.(e);
           continue;
         }
         if (queue.some((m) => m.messageId === id)) continue;
         // 过期游标或重复投递，不能把别人的最后一轮当作结果，也不再次发送。
         const page = await session.history({ locate: id });
-        const ended = page.turns?.find((t) => matches(t, id));
+        const ended = page.turns?.find((t) => turnHasMessage(t, id));
         if (ended?.outcome) return { ...ended, outcome: ended.outcome };
         throw fault('TRANSPORT_LOST', '无法确认这条消息的回合结果', { retryable: true });
       }
       if (e.kind === 'closed') throw fault('SESSION_CLOSED', e.data.error?.message ?? '回合结束前会话已关闭');
-      if (e.kind === 'turn.start' && matches(e.data, id)) turnId = e.turnId;
+      if (e.kind === 'turn.start' && turnHasMessage(e.data, id)) turnId = e.turnId;
       if (!turnId || e.turnId !== turnId) continue;
       onEvent?.(e);
       if (e.kind === 'turn.end') return { turnId, ...e.data };

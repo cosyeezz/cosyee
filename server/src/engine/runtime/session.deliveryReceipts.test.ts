@@ -1023,7 +1023,7 @@ it('同轮两次插话返回不等于消费，活跃占用不可重发，明确�
     h.emit({ kind: 'steer.consumed', data: { messageId: 'two' } });
     expect(h.s.state().turn?.messageIds).toEqual(['base']);
     h.emit({ kind: 'steer.consumed', data: { messageId: 'one' } });
-    expect(h.s.state().turn?.messageIds).toEqual(['base', 'one']);
+    expect(h.s.state().turn).toMatchObject({ messageIds: ['base'], consumedSteerIds: ['one'] });
     expect(reserved(h)).toEqual([]);
     expect(h.s.store.pending('s')).toEqual([]);
     expect(h.s.state().queue).toEqual([]);

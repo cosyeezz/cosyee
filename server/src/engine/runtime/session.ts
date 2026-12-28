@@ -188,6 +188,7 @@ export class Session implements EngineSession {
       ...(record.lastContext && { context: record.lastContext }),
       requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
       queue: initial?.queue ?? [],
+      lastTurn: this.persistent ? this.store.lastTurn(this.sessionId) : null,
     }, this.registry.options);
     for (const item of this.current.queue) this.loadedQueue.add(item);
     this.indexHeld(this.selectQueue(this.current.queue));

@@ -44,6 +44,18 @@ function fold(batch: EngineEvent[], state: EngineSessionState = createEngineSess
 }
 
 describe('Engine 会话状态镜像', () => {
+  it('重连后插话只记入消费编号，重复帧和其他轮的帧不改变开轮批次', () => {
+    const message = { ...base, kind: 'message' as const, turnId: turn.turnId,
+      data: { type: 'cosyee_user', mode: 'next', id: 'more' } };
+    const state = applyEngineEvent(createEngineSessionState({ turn }), message);
+    const resumed = applyEngineEvent(createEngineSessionState(), {
+      ...base, kind: 'snapshot', data: { state: JSON.parse(JSON.stringify(state)), turnMessages: [] },
+    });
+    const repeated = applyEngineEvent(resumed, message);
+    const ignored = applyEngineEvent(repeated, { ...message, turnId: 'other', data: { ...message.data, id: 'late' } });
+    const ended = applyEngineEvent(ignored, { ...base, kind: 'turn.end', turnId: turn.turnId, data: { outcome: 'ok' } });
+    expect(ended.lastTurn).toMatchObject({ messageIds: ['m'], consumedSteerIds: ['more'] });
+  });
   it('初始状态互相独立，支持传入已知设置和出口', () => {
     const a = createEngineSessionState();
     const b = createEngineSessionState({ settings: { model: 'small' }, egress: { mode: 'proxy', state: 'blocked' } });

@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { turnHasMessage } from '@cosyee/shared';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
   AccountRef, MainEngineId, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
@@ -726,6 +727,11 @@ export class Store {
     return !this.sql('SELECT 1 FROM turns WHERE s=? AND id NOT IN (SELECT t FROM inflight WHERE s=?) LIMIT 1').get(s, s)
       && (this.hasAnyInflight(s) || this.receipts.hasPending(s));
   }
+  lastTurn(s: string) {
+    const row = this.sql('SELECT data FROM turns WHERE s=? ORDER BY rowid DESC LIMIT 1').get(s);
+    const turn = row && JSON.parse(String(row.data)) as Turn;
+    return turn?.outcome && turn.endedAt !== undefined ? { ...turn, outcome: turn.outcome, endedAt: turn.endedAt } : null;
+  }
   turnInput(s: string, id: string): { id: string; text: string }[] {
     const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
     const ids = row ? (JSON.parse(String(row.data)) as Turn).messageIds : [];
@@ -740,7 +746,7 @@ export class Store {
     const row = this.sql(`SELECT data FROM turns WHERE s=? AND id=
       (SELECT t FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?))`).get(s, s, s, messageId);
     const turn = row ? JSON.parse(String(row.data)) as Turn : undefined;
-    return turn?.messageIds.includes(messageId) ? turn : undefined;
+    return turnHasMessage(turn, messageId) ? turn : undefined;
   }
   turnFrames(s: string, t: string): unknown[] {
     return this.sql('SELECT data FROM frames WHERE s=? AND t=? ORDER BY n').all(s, t).map(row => JSON.parse(String(row.data)));
