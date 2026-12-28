@@ -872,14 +872,21 @@ describe('主会话轮末额度', () => {
     expect(sidebar().currentSessionId).not.toBe(session.id);
   });
 
-  it('完整帧缺省可选字段时清掉侧栏旧值', async () => {
+  it.each(['批次推送', '目录列表'])('完整行缺省可选字段时清掉侧栏旧值：%s', async source => {
     await mount([claude()]);
     await tick(5000);
-    const current = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].sidebar as ReactElement<SidebarProps>).props.sessions[0];
+    const current = () => side().sessions.find(row => row.id === session.id);
     const frame = { t: 'sessions.changed' as const, epoch: 'e', seq: 1, dirs: [], scopes: [] };
-    await emit({ ...frame, items: [{ ...session, accountMissing: true, actionableStop: true }] });
-    expect(current()).toMatchObject({ accountMissing: true, actionableStop: true });
-    await emit({ ...frame, seq: 2, items: [session] });
+    const flags = { dot: 'error', draft: true, accountMissing: true, actionableStop: true } as const;
+    await emit({ ...frame, items: [{ ...session, ...flags }] });
+    expect(current()).toMatchObject(flags);
+    if (source === '目录列表') {
+      const read = vi.spyOn(api, 'sessions').mockResolvedValueOnce([session]);
+      await emit({ ...frame, seq: 2, items: [], dirs: [session.cwd] });
+      expect(read).toHaveBeenCalledWith(session.cwd);
+    } else await emit({ ...frame, seq: 2, items: [session] });
+    expect(current()).toMatchObject({ id: session.id, dot: null });
+    expect(current()).not.toHaveProperty('draft');
     expect(current()).not.toHaveProperty('accountMissing');
     expect(current()).not.toHaveProperty('actionableStop');
   });
