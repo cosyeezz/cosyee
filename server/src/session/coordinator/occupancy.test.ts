@@ -22,6 +22,11 @@ it('交接+整轮：交接并入，内部换号不另算', () => {
   expect(d.admit('s', 'handoff')).toEqual({ action: 'join' });
   expect(d.admit('s', 'compact')).toEqual({ action: 'reject', error: '会话正在交接，暂时无法压缩' });
 });
+it('冷交接尚未接管时仍占用会话，普通发送等待', () => {
+  const d = withFlow({ coldHandoff: () => true }, false);
+  expect(d.occupants('s')).toEqual(['handoff']);
+  expect(d.admit('s', 'send')).toEqual({ action: 'wait' });
+});
 it('额度压缩+换号：借号和压缩只算额度占用', () => {
   const d = withFlow({ quota: true, compact: true, switching: true, internalSwitch: true }, false);
   expect(d.occupants('s')).toEqual(['quota-compact']);
