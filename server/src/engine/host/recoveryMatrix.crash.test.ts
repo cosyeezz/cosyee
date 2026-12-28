@@ -681,6 +681,65 @@ function handoffEvents(h: Host) {
   return events;
 }
 
+it.each(['原地补确认', '断电重启', '确认成功', '错误变化'])('冷恢复中途订阅保持已提醒失败，只有结果变化才广播：%s', async mode => {
+  let h = boot();
+  const s = h.dual.local.handoffs;
+  const row = s.prepare(s.begin(source, 'r'), 'note', target, 't')!;
+  accepted(h, row);
+  s.advance(row, 'delivered');
+  const refuse = () => h.dual.local.handoffs['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
+  refuse();
+  h.manager['cwdOf'].set(source, h.cwd);
+  await h.mainMailbox.start();
+  await until(() => !h.manager.handoffs.active.size);
+  expect(h.dots.viewed(source)).toBe(true);
+  await h.state.idle();
+  await until(() => !!s.unfinished()[0]?.notified);
+  if (mode === '断电重启') {
+    const copy = f.crash();
+    await h.close();
+    h = boot(copy);
+    h.manager['cwdOf'].set(source, h.cwd);
+    refuse();
+  } else if (mode === '确认成功') s['db'].exec('DROP TRIGGER refuse');
+  else if (mode === '错误变化') s.confirmationFailed(s.unfinished()[0], '此前的错误');
+
+  const flow = h.manager.handoffs, saved = h.dual.local.handoffs.unfinished()[0];
+  expect(saved.notified).toBe(true);
+  const subscribe = async () => {
+    const events: string[] = [];
+    await h.manager['subscribe']({ send(msg) {
+      if (msg.t === 'handoff') events.push(msg.info?.state ?? 'clear');
+    } }, source);
+    return events;
+  };
+  const a = await subscribe();
+  expect(a.splice(0)).toEqual([mode === '断电重启' ? 'clear' : 'failed']);
+  let release!: () => void, paused = false;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const idle = h.sessionStore.idle.bind(h.sessionStore);
+  vi.spyOn(h.sessionStore, 'idle').mockImplementation(() => {
+    if (!flow.active.has(source)) return idle();
+    paused = true;
+    return gate;
+  });
+  const start = mode === '断电重启' ? h.mainMailbox.start() : flow.recoverSaved();
+  let b: string[];
+  try {
+    await until(() => paused);
+    b = await subscribe();
+    expect(b).toEqual(['failed']);
+    expect(flow.progress(source)).toEqual({ state: 'failed', error: saved.error });
+  } finally { release(); }
+  await start;
+  await until(() => !flow.active.size);
+  const change = mode === '确认成功' ? ['done'] : mode === '错误变化' ? ['failed'] : [];
+  expect(a).toEqual(change);
+  expect(b).toEqual(['failed', ...change]);
+  expect(h.state.state.unread[source]).toBeUndefined();
+  if (mode !== '确认成功') expect(await subscribe()).toEqual(['failed']);
+});
+
 it('确认失败查看后记账前断电，再次失败不点亮，忽略后新失败再提醒', async () => {
   let h = boot();
   const s = h.dual.local.handoffs;
@@ -695,6 +754,7 @@ it('确认失败查看后记账前断电，再次失败不点亮，忽略后新�
     const mark = vi.spyOn(h.dots, 'markUnread');
     if (!i) vi.spyOn(store, 'notified').mockImplementation(() => { throw Error('断电'); });
     h.manager.handoffs.recoverSaved();
+    expect(h.manager.handoffs.progress(source)?.state).toBe(i === 1 ? 'failed' : 'preparing');
     await until(() => !h.manager.handoffs.active.size);
     await h.state.idle();
     expect(h.manager.handoffs.progress(source)?.state).toBe('failed');

@@ -21,7 +21,7 @@ paths:
 - 侧栏、协作、详情卡、换号与交接只用 `running` 判断执行，非当前会话的可操作停止读 `actionableStop`（停止记录存在且非 retrying、compacting；缺省为否），待答可遮住停止点，不能从点色推断。当前流仍使用引擎业务帧。
 - `SessionSummary.phase` 来自协调器。目录与置顶批读待投递和暂扣，推送复用批读结论和队列业务帧的原始记录，隔离过滤或读取异常时作废旧结论、按目录校正。引擎上报、压缩、交接即使不改点色也通知。待答读内存标记；读取信箱失败仅查询降级，流程判断仍抛错。流程阶段与执行事实不能互推：仅排队或重试可能没有进程，待答、交接、压缩可能仍在执行。
 - 摘要直接调用 `DotState.indicators`（server/src/state.ts），由纯函数 `sessionIndicators` 派生 `running` 与 `dot`（`SessionDot`，shared/src/protocol.ts），计入原生与委派活跃后台，不计常驻。
-- 交接中断时 `markHandoffUnread` 将每个来源最近的交接编号和提醒次数随蓝点原子保存（缺省 0）。查看只清蓝点，记账前重启或从正式入口同目标重试都保留去重键，确认再失败不复亮。重试清进度不算忽略；同目标正式重试再失败仍向实时订阅发送 `clear → preparing → failed`，不能用蓝点去重拦截终态。冷恢复已提醒的失败不重复广播；改选目标或显式忽略后重试出现新失败才再次标未读。永久删除会话时一并清理。
+- 交接中断时 `markHandoffUnread` 将每个来源最近的交接编号和提醒次数随蓝点原子保存（缺省 0）。查看只清蓝点，记账前重启或从正式入口同目标重试都保留去重键，确认再失败不复亮。重试清进度不算忽略；同目标正式重试再失败仍向实时订阅发送 `clear → preparing → failed`，不能用蓝点去重拦截终态。冷恢复用 `hasHandoffNotice` 只读核对已保存的提醒键，即使交接库尚未记账，中途订阅也立即看到未忽略的已提醒失败。相同失败不重复广播，错误变化或确认成功仍广播新终态；改选目标或显式忽略后重试出现新失败才再次标未读。永久删除会话时一并清理。
 - 运行点只读执行器最近一次 `onStatus` 上报的 `reportedStatus`。热进程投递等待开轮时，`status` 可临时从 idle 变为 starting 而没有状态通知；订阅和协调阶段仍用 `status`，运行点不据此置顶或阻止未读。
 - 优先级：attention（待回应提问 / 计划审阅）> waiting（等后台）> running（执行中）> error（出错停下）/ retry（等待自动重试）> unread（已完成未查看）；null 为空闲。
 - error / retry 来自停止记录 `StopStore`（state.json 的 stops）。waiting、retrying、compacting 显示 retry，运行中优先显示 running。gave_up、stopped 显示 error。

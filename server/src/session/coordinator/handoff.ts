@@ -62,7 +62,10 @@ export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' |
   shutdownEpoch: number;
   accounts: boolean;
   compactFlows: ReadonlySet<string>;
-  dots: { markHandoffUnread(id: string, key: string): boolean };
+  dots: {
+    markHandoffUnread(id: string, key: string): boolean;
+    hasHandoffNotice?(id: string, key: string): boolean;
+  };
   handoffPrefOf?(account: string): HandoffPref | null;
   onHandoffStarted?(account: string, pref: HandoffPref): void;
   trackSessionWork(id: string): () => void;
@@ -83,6 +86,10 @@ export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' |
   deliver(params: { toId: string; msgId: string; handoffFrom: string; handoff: HandoffChoice; text: string;
     createCwd: string; mode: 'next'; source: 'peer' }): Promise<'ok' | 'not_found' | 'bad_cwd'>;
   sendInternal(id: string, cwd: string, text: string, config: SessionConfig, opts: { source: 'system'; handoff: ActiveHandoff }): Promise<unknown>;
+}
+
+function noticeKey(record: HandoffRecord) {
+  return `${record.id}:${record.reminder ?? 0}`;
 }
 
 export class Handoff {
@@ -124,8 +131,8 @@ export class Handoff {
     if (!active.recovered || !this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.syncFlowHolds(id);
     active.wake?.();
     if (!info) return; // 会话已删除或服务正在关闭
-    // 冷恢复没有广播起始进度，才可静默；正式重试即使不再标未读也要发终态。
-    const silent = active.recovered && info.state === 'failed' && active.record?.notified && !active.record.dismissed;
+    // 冷恢复只静默与订阅快照相同的失败；正式重试即使不再标未读也要发终态。
+    const silent = active.recovered && info.state === 'failed' && active.info.state === 'failed' && active.info.error === info.error;
     if (!active.historical && info !== active.info && !silent) {
       this.p.emit(id, { t: 'handoff', sessionId: id, info });
     }
@@ -172,13 +179,12 @@ export class Handoff {
     if (record.dismissed) return;
     this.lost.set(id, record.state === 'delivered' ? record.error! : '服务重启，交接已中断，请重新发起');
     if (record.notified) return;
-    const key = `${record.id}:${record.reminder ?? 0}`;
+    const key = noticeKey(record);
     if (this.notices.has(key)) return;
     const fresh = this.p.dots.markHandoffUnread(id, key);
     this.notices.add(key);
     void this.saveNotice(record, key);
     if (fresh && emit) this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
-    return fresh;
   }
 
   private interrupt(record: HandoffRecord, historical = false) {
@@ -218,7 +224,12 @@ export class Handoff {
           if (failed) this.interrupt(failed, historical);
           continue;
         }
-        const active: ActiveHandoff = { jobs: this.p.jobsFor(id), cwd, recovered: true, writerEnded: true, record, historical, info: { state: 'preparing' } };
+        // 后台补确认期间，新订阅也应看到已提醒的失败，包括蓝点已落盘但交接库还没记账的情况。
+        const key = noticeKey(record);
+        const info: HandoffProgress = !historical && !record.dismissed && record.error
+          && (record.notified || this.notices.has(key) || this.p.dots.hasHandoffNotice?.(id, key))
+          ? { state: 'failed', error: record.error } : { state: 'preparing' };
+        const active: ActiveHandoff = { jobs: this.p.jobsFor(id), cwd, recovered: true, writerEnded: true, record, historical, info };
         this.takeOver(id, active);
         void this.deliverSaved(id, active);
       } catch (error) { recovery.isolate(id, error); }
@@ -291,7 +302,7 @@ export class Handoff {
       if (!active.historical) this.lost.set(id, error);
       try {
         const failed = this.p.dual.local.handoffs.confirmationFailed(active.record, error);
-        if (failed && !active.historical && !this.notice(failed, false) && active.recovered) active.info = info;
+        if (failed && !active.historical) this.notice(failed, false);
       } catch (cause) { this.p.coordinator.recovery.backgroundFailure(id, cause); }
     }
     this.endHandoff(id, active, info);

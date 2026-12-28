@@ -247,6 +247,10 @@ export class DotState {
     return true;
   }
 
+  hasHandoffNotice(id: string, key: string): boolean {
+    return this.store.state.handoffNotice?.[id] === key;
+  }
+
   // 与蓝点一起落盘。若用户查看后、交接库记账前断电，不能再点亮。
   markHandoffUnread(id: string, key: string) {
     const notices = this.store.state.handoffNotice ??= {};
