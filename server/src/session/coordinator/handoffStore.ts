@@ -187,9 +187,17 @@ export class HandoffStore {
     return this.update(expected, reason === 'interrupted' ? 'interrupted' : 'failed', { error: errors[reason] });
   }
 
-  advance(expected: Expected, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted', keepDescription = false) {
+  advance(expected: HandoffRecord, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted',
+    inspect?: () => 'missing' | 'damaged' | 'accepted') {
     const { state } = expected;
-    if (state === 'delivered' && next === 'done') return this.update(expected, next, { description: keepDescription ? undefined : null, error: null });
+    if (state === 'delivered' && next === 'done') {
+      if (!inspect) throw new Error('交接确认缺少受理核对');
+      return this.durable(() => {
+        const result = inspect();
+        if (result === 'missing') return this.withdraw(expected);
+        return this.write(expected, next, { description: result === 'damaged' ? undefined : null, error: null });
+      });
+    }
     if (state !== 'writing' && state !== 'prepared' && state !== 'delivering') throw new Error('交接已结束或等待确认');
     if (state === 'writing' && (next === 'failed' || next === 'interrupted')) {
       return this.failWriting(expected, next === 'failed' ? 'error' : next);
@@ -201,24 +209,32 @@ export class HandoffStore {
     throw new Error('非法交接状态跳转');
   }
 
-  // 单条 UPDATE 即一个原子事务。只在首次保存正文时分配两个编号，后续不从调用方快照回写。
-  private update(expected: Expected, state: State, patch: Partial<Record<keyof Data, unknown>>): HandoffRecord | null {
+  private update(expected: Expected, state: State, patch: Partial<Record<keyof Data, unknown>>) {
+    return this.durable(() => this.write(expected, state, patch));
+  }
+
+  // 只在首次保存正文时分配两个编号，后续不从调用方快照回写。
+  private write(expected: Expected, state: State, patch: Partial<Record<keyof Data, unknown>>): HandoffRecord | null {
     const preparing = expected.state === 'writing' && state === 'prepared';
     if (state === 'interrupted') patch.description = null;
     // 取消不再复用任何字段，原文已损坏时也不能调用 json_patch。
     const data = state === 'cancelled' ? 'json_object(\'error\',?)' : 'json_patch(data, ?)';
-    const row = this.durable(() => this.db.prepare(`UPDATE handoffs SET state=?, version=version+1, updated_at=?,
+    const row = this.db.prepare(`UPDATE handoffs SET state=?, version=version+1, updated_at=?,
       target_s=coalesce(target_s, ?), message_id=coalesce(message_id, ?), data=${data}
       WHERE id=? AND version=? AND state=? RETURNING *`).get(state, Date.now(), preparing ? randomUUID() : null,
-      preparing ? randomUUID() : null, state === 'cancelled' ? errors.interrupted : JSON.stringify(patch), expected.id, expected.version, expected.state));
+      preparing ? randomUUID() : null, state === 'cancelled' ? errors.interrupted : JSON.stringify(patch), expected.id, expected.version, expected.state);
     return row ? decode(row) : null;
   }
 
   private reconcile(record: HandoffRecord, accepted: boolean) {
     if (accepted) return record.state === 'delivered' ? record : this.advance(record, 'delivered');
     if (record.state !== 'delivered') return record;
+    return this.durable(() => this.withdraw(record));
+  }
+
+  private withdraw(record: HandoffRecord) {
     // 旧版可能已删除说明，没有正文时只能重新整理。
-    return this.update(record, record.description?.trim() ? 'prepared' : 'interrupted', { error: errors.interrupted });
+    return this.write(record, record.description?.trim() ? 'prepared' : 'interrupted', { error: errors.interrupted });
   }
 
   reusable(s: string, lastTurnId: string, owner?: { accepted: (record: HandoffRecord) => boolean }): HandoffRecord | null {

@@ -31,7 +31,7 @@ it('重复确认返回原记录，来源仅允许一条在途，完成后只认�
   expect(() => store.begin('s', 'next')).toThrow(/UNIQUE/);
   expect(store.begin('other', 'confirm').id).not.toBe(start.id);
   const saved = store.prepare(start, description, target, 'turn')!;
-  const done = store.advance(store.advance(store.advance(saved, 'delivering')!, 'delivered')!, 'done')!;
+  const done = store.advance(store.advance(store.advance(saved, 'delivering')!, 'delivered')!, 'done', () => 'accepted')!;
   expect(store.begin('s', 'next').id).not.toBe(start.id);
   expect(store.begin('s', 'confirm')).toEqual(done);
 });
@@ -57,7 +57,7 @@ it('拒绝空正文、非法跳转与正文重写，过期版本或预期状态�
   expect(() => store.prepare(saved, '替换', target, 'turn')).toThrow();
   expect(() => store.advance(saved, 'done')).toThrow();
   expect(store.prepare(start, '替换', target, 'turn')).toBeNull();
-  expect(store.advance({ ...saved, state: 'delivered' }, 'done')).toBeNull();
+  expect(store.advance({ ...saved, state: 'delivered' }, 'done', () => 'accepted')).toBeNull();
   const updated = store.retarget(saved, changed)!;
   expect(store.advance(saved, 'cancelled')).toBeNull();
   expect(store.begin('s', 'r')).toEqual(updated);
@@ -85,7 +85,7 @@ it('关库重开后说明与编号完整；准备和投递失败均可改选重�
   expect(updated).toMatchObject({ ...ids, target: changed, description });
   const delivered = store.advance(store.advance(updated, 'delivering')!, 'delivered')!;
   expect(delivered.description).toBe(description); // 断电后仍可补登记标题
-  const done = store.advance(delivered, 'done')!;
+  const done = store.advance(delivered, 'done', () => 'accepted')!;
   expect(done).toMatchObject({ ...ids, state: 'done' });
   expect(JSON.parse(String(db.prepare('SELECT data FROM handoffs').get()!.data))).not.toHaveProperty('description');
   expect(store.unfinished()).toEqual([]);
@@ -255,7 +255,7 @@ it.each(['sent', 'unsent'] as const)('投递中重启：%s，已受理只补确�
   expect(store.recover(vi.fn(), evidence)).toEqual([step]);
   expect(evidence).toHaveBeenCalledWith(step!.record);
   expect(() => store.advance(step!.record, 'failed')).toThrow();
-  expect(store.advance(step!.record, 'done')?.state).toBe('done');
+  expect(store.advance(step!.record, 'done', () => 'accepted')?.state).toBe('done');
   expect(store.unfinished()).toEqual([]);
 });
 

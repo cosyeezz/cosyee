@@ -315,18 +315,13 @@ export class Handoff {
   private async registerTarget(from: string | undefined, to: string, cwd: string, text: string | undefined, record?: HandoffRecord) {
     const { sessionStore } = this.p;
     const target = record?.target;
-    let damaged = false;
     if (target) {
-      // 即使配置已落盘也要区分损坏与已消费，前者不能销毁唯一可读副本。
       let config: SessionConfig | undefined;
       try {
-        const { store, handoffs } = this.p.dual.local;
-        const { item } = store.inputState(to, record.messageId!);
-        handoffs.checkOriginal(to, item, true);
+        const { item } = this.p.dual.local.store.inputState(to, record.messageId!);
         config = item?.meta?.config as SessionConfig | undefined;
       } catch (error) {
         this.p.coordinator.recovery.isolate(to, error);
-        damaged = true;
       }
       const binding = sessionStore.binding(to);
       if (binding.engine === target.engine && !binding.accountId) {
@@ -349,7 +344,6 @@ export class Handoff {
     try { this.p.created(to, cwd); }
     catch (error) { if (record) throw error; }
     if (record) await sessionStore.idle();
-    return damaged;
   }
 
   private async deliverSaved(id: string, active: ActiveHandoff): Promise<SwitchAccountResult> {
@@ -384,12 +378,12 @@ export class Handoff {
         if (!sent) throw new Error('交接已取消');
         active.record = record = sent;
       }
-      const damaged = await this.registerTarget(id, toId, active.cwd, record.description, record);
+      await this.registerTarget(id, toId, active.cwd, record.description, record);
       if (this.p.shuttingDown || this.active.get(id) !== active) throw new Error('交接已取消');
       const pending = active.jobs.pendingNotifications();
       active.notifications ??= (record.notifications ?? []).flatMap(ref => pending.filter(({ n }) =>
         ref.resultId ? n.resultId === ref.resultId : n.conversationId === ref.conversationId && n.toolUseId === ref.toolUseId).map(({ n }) => n));
-      await this.confirm(id, active, toId, damaged);
+      await this.confirm(id, active, toId);
       if (active.info.state === 'failed') return { ok: false, code: 409, error: active.info.error ?? '交接确认未能保存，请重启后重试' };
       return { ok: true };
     } catch {
@@ -419,12 +413,34 @@ export class Handoff {
     return this.confirm(id, active, newSessionId);
   }
 
-  private confirm(id: string, active: ActiveHandoff, newSessionId: string, damaged = false) {
-    active.jobs.ackNotification(active.notifications ?? [], newSessionId);
-    // 确认落盘和整理轮结束都完成后，才能放行原会话。
-    active.finishing = active.jobs.flushPersist().then(() => {
+  private confirm(id: string, active: ActiveHandoff, newSessionId: string) {
+    const { handoffs, store } = this.p.dual.local, record = active.record;
+    // 委派通知另库存储，先核实再转交；落盘期间信箱仍可变化。
+    const transfer = !record || handoffs.accepted(record);
+    if (transfer) active.jobs.ackNotification(active.notifications ?? [], newSessionId);
+    active.finishing = (transfer ? active.jobs.flushPersist() : Promise.resolve()).then(() => {
       if (this.p.shuttingDown || this.active.get(id) !== active) return;
-      if (active.record && !this.p.dual.local.handoffs.advance(active.record, 'done', damaged)) throw new Error('交接已取消');
+      if (record) {
+        const saved = handoffs.advance(record, 'done', () => {
+          if (!handoffs.accepted(record)) return 'missing';
+          if (!transfer) throw new Error('交接受理状态已变更');
+          try {
+            const { item } = store.inputState(newSessionId, record.messageId!);
+            handoffs.checkOriginal(newSessionId, item, true);
+            return 'accepted';
+          } catch (error) {
+            this.p.coordinator.recovery.isolate(newSessionId, error);
+            return 'damaged';
+          }
+        });
+        if (!saved) throw new Error('交接已取消');
+        if (saved.state !== 'done') {
+          active.record = saved;
+          active.finishing = undefined;
+          this.notice(saved, false);
+          return this.failHandoff(id, active, '交接已中断，请重新发起');
+        }
+      }
       active.finishing = undefined;
       this.endHandoff(id, active, { state: 'done', newSessionId });
     }).catch(() => {
