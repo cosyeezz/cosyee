@@ -178,6 +178,20 @@ async function accounts() {
   return h;
 }
 
+it('run 保留压缩抛出的 404 和换号返回的 400，不统一改成冲突', async () => {
+  const h = await accounts();
+  const c = h.manager.coordinator;
+  const user = { by: 'user' } as const;
+  vi.spyOn(c.retry['p'].sessions, 'findCwd').mockResolvedValueOnce(null);
+  expect(await c.run({ type: 'compact', sessionId: 'missing' }, user)).toEqual({
+    status: 'failed', code: 404, error: '会话不存在',
+  });
+  expect(await c.run({ type: 'switch-account', sessionId: SID, account: 'accb', run: true }, user)).toEqual({
+    status: 'failed', code: 400, error: '会话没有可重试的停止记录，无法直接执行',
+  });
+  expect(f.received()).toEqual(['你好']);
+});
+
 it('run 三命令共用真实会话：换号取消后可交接，交接期间压缩返回原拒绝原因', async () => {
   const h = await accounts();
   const c = h.manager.coordinator;

@@ -512,6 +512,26 @@ describe('重启恢复', () => {
     }
   });
 
+  it.each(['轮换时当前编号缺失', '注入无快照且完成编号不符', '借号快照账号为空'])('恢复身份不完整：%s，不重压、不注入并清记录放行', async mode => {
+    const quota = mode === '借号快照账号为空';
+    const injecting = mode === '注入无快照且完成编号不符';
+    const t = setup(record({ origin: quota ? 'quota' : 'manual', attempt: 1, callAt: 5,
+      ...(injecting ? { stage: 'inject', completedBinding: { engine: 'pi', accountId: 'a', nativeId: 'other' } }
+        : { stage: 'compact', snapshot: { ...saved, accountId: quota ? '' : saved.accountId } }),
+    }));
+    // 即使有已压完的证据，缺借号身份也不能落成待注入。
+    if (quota) t.box.completed = true;
+    const flow = quota || injecting ? t.flow : new Compaction({ ...t.io,
+      binding: () => ({ engine: 'pi', accountId: 'a' }), rotation: { current: () => undefined, completed: () => false } });
+    flow.recover();
+    await flush();
+    expect(t.box.saved).toBeUndefined();
+    expect(t.io.compact).not.toHaveBeenCalled();
+    expect(t.io.deliver).not.toHaveBeenCalled();
+    expect(quota ? t.io.unhold : t.io.release).toHaveBeenCalledOnce();
+    expect(t.progress.at(-1)).toMatchObject({ phase: 'failed', error: expect.stringContaining('会话绑定') });
+  });
+
   it('切回原账号后容许借号快照的账号差异，但不能跨引擎查证', async () => {
     for (const engine of ['pi', 'codex'] as const) {
       const t = setup(record({ origin: 'quota', stage: 'compact', attempt: 1, callAt: 5,
