@@ -124,6 +124,12 @@ export class HandoffStore {
       notifications: notifications.map(({ conversationId, toolUseId, resultId }) => ({ conversationId, toolUseId, resultId })) });
   }
 
+  /** 调用投递端口前先撤销自动续投资格；拒收后可能连失败标记也无法写入。 */
+  attempt(expected: Expected) {
+    if (expected.state !== 'prepared' && expected.state !== 'delivering') throw new Error('交接不可投递');
+    return this.update(expected, 'delivering', { error: errors.delivering });
+  }
+
   retarget(expected: Expected, target: Target) {
     if (expected.state !== 'prepared') throw new Error('只能在交接说明已存时改选目标');
     return this.update(expected, 'prepared', { target: settings(target), error: null });
@@ -183,7 +189,7 @@ export class HandoffStore {
         if (status === 'sent') {
           const sent = this.advance(record, 'delivered');
           if (sent) actions.push({ action: 'confirm', record: sent });
-        } else actions.push({ action: status === 'unknown' ? 'waitMailbox' : 'deliver', record });
+        } else actions.push({ action: status === 'unknown' ? 'waitMailbox' : record.error ? 'waitUser' : 'deliver', record });
       } else if (record.state === 'delivered') actions.push({ action: 'confirm', record });
       else if (record.error) actions.push({ action: 'waitUser', record });
       else if (record.lastTurnId && record.lastTurnId === latestTurnId(record.s)) actions.push({ action: 'deliver', record });

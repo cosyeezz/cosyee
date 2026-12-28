@@ -269,11 +269,9 @@ export class Handoff {
           handoffs.advance(record, 'interrupted');
           throw new Error('原会话已有新回合');
         }
-        if (record.state === 'prepared') {
-          const next = handoffs.advance(record, 'delivering');
-          if (!next) throw new Error('交接已取消');
-          active.record = record = next;
-        }
+        const next = handoffs.attempt(record);
+        if (!next) throw new Error('交接已取消');
+        active.record = record = next;
         const text = this.format?.(id, record.description!, toId, msgId) ?? record.description!;
         await this.p.deliver({ toId, msgId, handoffFrom: id, handoff: record.target!, text,
           createCwd: active.cwd, mode: 'next', source: 'peer' });
@@ -296,7 +294,8 @@ export class Handoff {
       let error = '交接确认未能保存，请重启后重试';
       try {
         if (record.state === 'prepared' || (record.state === 'delivering' && toId && msgId && mailbox.messageState(toId, msgId) === 'absent')) {
-          error = handoffs.advance(record, 'failed')?.error ?? error;
+          error = record.error ?? '交接说明投递失败，请重试。';
+          handoffs.advance(record, 'failed');
         }
       } catch { /* 保留上次落盘阶段 */ }
       this.failHandoff(id, active, error);

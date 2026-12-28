@@ -246,7 +246,7 @@ it.each([
 
 it.each([
   ['说明已存、尚未准备目标', (h: Host) => f.crashAt(h.dual.local.handoffs, 'prepare')],
-  ['开始投递、信箱还没收', (h: Host) => f.crashAt(h.manager, 'deliverSessionMessage', { before: true })],
+  ['尚未提交投递尝试', (h: Host) => f.crashAt(h.dual.local.handoffs, 'attempt', { before: true })],
   ['新会话首条消息刚暂存', (h: Host) => f.crashAt(h.manager as never, 'inheritStageSession' as never, { before: true })],
   ['已确认送达、委派结果还没确认', (h: Host) => f.crashAt(h.manager['jobsFor'](SID), 'ackNotification', { before: true })],
 ] as const)('%s时断电：只有一个新会话，旧消息由原会话接着发', async (_name, at) => {
@@ -297,6 +297,56 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
   next.recover();
   await finished(next, saved.targetS!);
   expect(delivery).not.toHaveBeenCalled();
+});
+
+it('投递尝试已提交、信箱还没收时断电：等用户重试原编号', async () => {
+  const h = await hello();
+  await start(h);
+  await wrapping(h);
+  const copy = f.crashAt(h.manager, 'deliverSessionMessage', { before: true });
+  f.release();
+  const snapshot = await copy;
+  await h.close();
+  f.clear();
+  const next = f.boot(snapshot);
+  const saved = next.dual.local.handoffs.unfinished()[0]!;
+  const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+  next.recover();
+  await next.manager.coordinator.recovery.startRecovery();
+  expect(send).not.toHaveBeenCalled();
+  expect(await start(next)).toMatchObject({ ok: true });
+  await finished(next, saved.targetS!);
+});
+
+it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投', async () => {
+  const h = await hello();
+  await start(h);
+  await wrapping(h);
+  const active = h.manager.handoffs.active.get(SID)!;
+  const db = h.dual.local.handoffs['db'];
+  const delivery = vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async () => {
+    db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
+    throw new Error('未受理');
+  });
+  f.release();
+  await until(() => !shown(h));
+  expect(active.info.state).toBe('failed');
+  expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
+  const saved = h.dual.local.handoffs.unfinished()[0]!;
+  const copy = f.crash();
+  h.manager.handoffs.recoverSaved();
+  expect.soft(delivery).toHaveBeenCalledOnce();
+  await h.close();
+  f.clear();
+  const next = f.boot(copy);
+  const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+  next.recover();
+  await next.manager.coordinator.recovery.startRecovery();
+  expect(send).not.toHaveBeenCalled();
+  expect(shown(next)).toBeNull();
+  expect(await start(next)).toMatchObject({ ok: true });
+  await finished(next, saved.targetS!);
+  expect(log()).not.toContain('整理');
 });
 
 it('投递失败已告知后重启不自动投递，新回合后重新整理', async () => {
