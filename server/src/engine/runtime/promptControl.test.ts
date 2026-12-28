@@ -196,6 +196,7 @@ it.each(['实时', '重启后', '按编号取消'])('%s：已消费插话属于�
       target = await f.registry.session(id);
     }
     expect.soft((await target.history({ locate: 'more' })).turns?.[0]).toMatchObject(members);
+    expect(f.registry.store.turnOfMessage((await target.info()).sessionId, 'more')).toMatchObject(members);
     expect(await stopMessage(target, 'more')).toBe('ended');
     await expect(target.invoke('fork', 'create', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
     await expect(target.invoke('rewind', 'apply', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });

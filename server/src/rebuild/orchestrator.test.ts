@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { noticeId } from '../session/coordinator/notice.js';
 import { compactDetail, waitForPreviousServer } from './orchestrator.js';
 import type { DrainBeginOptions, DrainReport } from '../session/coordinator/drain.js';
 import { packAgentRoutes, registerPackRebuild } from '../pack/api.js';
@@ -543,8 +544,10 @@ describe('RebuildOrchestrator startup recovery', () => {
       now: () => 105_000,
     });
 
+    const run = vi.spyOn(manager.coordinator, 'run');
     await orch.prepareStartup();
     await orch.deliverStartupNoticeIfNotResuming();
+    expect(run.mock.calls[0]?.[0]).toMatchObject({ message: { messageId: noticeId('restart:r2') } });
     expect(manager.notices).toHaveLength(1);
     expect(manager.notices[0]).toEqual({
       sessionId: 'sess-idle',

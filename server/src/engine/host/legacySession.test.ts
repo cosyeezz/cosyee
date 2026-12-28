@@ -601,6 +601,19 @@ it('委派：同一 runId 并发等后端空闲时只调用一次，并共享同
   expect(t.accepted).toEqual(['d-acc', 'd-acc']);
 });
 
+it('Claude：同号等待者只取消一个，不撤回另一方仍在等的消息', async () => {
+  const t = setup();
+  const ac = new AbortController();
+  const first = t.port.run(t.request({ signal: ac.signal }));
+  const second = t.port.run(t.request());
+  await until(() => t.store.seen('s', 'run-1'));
+  ac.abort();
+  await expect(first).resolves.toEqual({ state: 'cancelled' });
+  t.engine.end(t.engine.start('run-1'), 'ok', '完成');
+  await expect(second).resolves.toMatchObject({ state: 'done', text: '完成' });
+  expect(t.manager.cancelScheduledMessage).not.toHaveBeenCalled();
+});
+
 it('Claude：同一 runId 在投递挂起期间并发调用只投递一次，并共享同一结果', async () => {
   const t = setup();
   let finishDeliver!: () => void;

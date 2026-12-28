@@ -892,6 +892,21 @@ it('立即发送会打断当前回合并优先投递这一条，其余排队消�
   } finally { await h.dispose(); }
 });
 
+it('压缩暂扣只放行压缩自己的系统插话，普通通知在预留前拒绝', async () => {
+  const h = await open(database(), []);
+  try {
+    const { live } = await startForSteer(h);
+    live.steer = vi.fn(async () => {});
+    await h.s.registry.mailbox.hold('s', 'compact');
+    await expect(h.s.sendSteer({ ...msg('notice'), source: 'system' }))
+      .rejects.toMatchObject({ code: 'CONFLICT', message: '消息暂扣中' });
+    expect(reserved(h)).toEqual([]);
+    await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' }, 'compact'))
+      .resolves.toMatchObject({ state: 'steered' });
+    expect(live.steer).toHaveBeenCalledOnce();
+  } finally { await h.dispose(); }
+});
+
 it.each(['回合结束', '进程退出'])('限本轮插话和预留同事务，未确认时%s不能续投', async end => {
   const file = database();
   const h = await open(file, []);

@@ -165,7 +165,7 @@ describe('架构边界与依赖方向检查', () => {
       expect.soft(text, file).not.toMatch(/\.invoke\s*\(|\brunner\s*\.setConfig\s*\(|\bsession\s*\.\s*(?:configure|send)\s*\(|\b(?:runTurn|openSession)\s*\(/);
       expect(text, file).not.toMatch(/\b(?:deliverScheduledTurn|deliverSessionMessage|startPeerTurn|cancelPeerTurn|deliverPeerQueue|executeAgent)\b/);
     }
-    for (const file of ['server/src/engine/consumers/routes.ts', 'web/src/engine/client.ts']) {
+    for (const file of ['server/src/engine/consumers/routes.ts', 'web/src/engine/client.ts', 'shared/src/engine/api.ts']) {
       expect.soft(source(file), file).not.toMatch(/\binvoke\b|\.rewind\s*\(/);
     }
     expect(source('server/src/engine/contract.ts')).toMatch(/\binvoke\s*[<(]/);

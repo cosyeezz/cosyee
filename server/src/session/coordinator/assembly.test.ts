@@ -34,6 +34,20 @@ it('跨机旧轮取消不能打断新轮；定时取消按当前轮成员中断'
     .toEqual({ status: 'done', stopped: 'interrupted' });
 });
 
+it('重试透传指定会话的失败，恢复只释放该会话的恢复暂扣', async () => {
+  f = crashFixture();
+  const c = f.boot().manager.coordinator;
+  const retry = vi.spyOn(c.retry, 'now').mockResolvedValue({ ok: false, error: '停止记录已变更' });
+  const release = vi.spyOn(c.recovery, 'releaseRecovery').mockImplementation(() => {});
+  expect(await c.run({ type: 'retry', sessionId: SID, action: 'now' }, { by: 'user' }))
+    .toEqual({ status: 'failed', code: 409, error: '停止记录已变更' });
+  expect(retry).toHaveBeenCalledWith(SID);
+  expect(release).not.toHaveBeenCalled();
+  expect(await c.run({ type: 'resume', sessionId: SID }, { by: 'user' })).toEqual({ status: 'done' });
+  expect(release).toHaveBeenCalledWith(SID);
+  expect(retry).toHaveBeenCalledTimes(1);
+});
+
 it('协调器配置冷会话不启动、不移除停止记录', async () => {
   f = crashFixture();
   const h = f.boot();

@@ -72,6 +72,7 @@ it('新推送先到时丢弃旧回执，同窗口仍有选择未确认时不覆�
   const b = change({ effort: 'high' });
   api.push('s', { ...base, model: 'haiku' }, 3);
   await a;
+  expect(accepted).not.toHaveBeenCalled();
   expect(spies.publish).not.toHaveBeenCalled();
   await b;
   api.push('s', { ...base, model: 'opus' }, 2);

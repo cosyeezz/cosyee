@@ -228,7 +228,7 @@ it.each(['普通', '打断', '无待答关机', '带待答关机', '关机失败
   }
   expect(queries()).toEqual([
     ...(keep ? [] : [save]), writeTurn, ...(interrupted ? [] : [finish]), keep ? writeTime : bump,
-    ...(closing ? [] : [expect.stringMatching(/^SELECT item FROM inputs WHERE s=/)]),
+    ...(closing ? [] : [expect.stringMatching(/^SELECT id,item FROM inputs WHERE s=/)]),
   ]);
   expect(reader.get('s')).toEqual({ ...original, lastActiveAt: 100, requests: keep ? original.requests : [] });
   expect(reader.hasInflight('s', turnId)).toBe(interrupted);
@@ -422,7 +422,7 @@ it('普通 send 完整受理只保存一次会话，不重新解析会话 JSON',
     const accepted = await s.send(message);
     expect(accepted).toMatchObject({ state: 'started' });
     expect(s.state().lastTurn).toMatchObject({ outcome: 'ok', endedAt: 100 });
-    expect(queries().slice(-5)).toEqual([save, writeTurn, finish, bump, expect.stringMatching(/^SELECT item FROM inputs WHERE s=/)]);
+    expect(queries().slice(-5)).toEqual([save, writeTurn, finish, bump, expect.stringMatching(/^SELECT id,item FROM inputs WHERE s=/)]);
     expect(queries().filter(q => q.startsWith('INSERT INTO sessions'))).toEqual([save]);
     expect(queries().some(q => q.includes('json_set'))).toBe(false);
     expect(parse.mock.calls.some(([json]) => json.includes('"lastActiveAt"'))).toBe(false);

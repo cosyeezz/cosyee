@@ -1034,7 +1034,8 @@ it('rejects a purge while switching, then closes the idle owner before forgettin
   try {
     for (const sessionId of [id, other]) {
       engines.set(sessionId, { engine: 'codex', accountId: 'dev' });
-      store.save({ sessionId, engine: 'codex', cwd: dir } as never);
+      store.save({ sessionId, kind: 'chat', model: config.model, cwd: dir, revision: 0, createdAt: 1, lastActiveAt: 1,
+        account: { machine: 'local', type: 'codex', accountId: 'dev' } });
       state.state.deleted[sessionId] = { cwd: dir, title: 'test', deletedAt: 1 };
     }
     manager['activeAccountSwitches'].set(other, {} as never);
