@@ -484,7 +484,7 @@ describe('主会话轮末额度', () => {
 
   for (const voice of [true, false]) it.each([
     '前台', '切走', '切回', '最大化', '永久删除', '发送', '首次发送', '无编号切走', '组字',
-    ...voice ? ['段前', '段内', '段内改写', '段后', '附件', '引用', '整段兜底', '空段发送', '录音中发送'] : [],
+    ...voice ? ['段前', '段内', '段内改写', '段后', '附件', '引用', '整段兜底', '空段发送', '录音中发送', '后台中间', '组字切走'] : [],
   ])(`迟到${voice ? '听写' : '文件'}：%s`, async mode => {
     const recorder = await import('../core/speech/recorder');
     const stream = await import('../core/speech/sttStream');
@@ -536,14 +536,24 @@ describe('主会话轮末额度', () => {
     }
     const id = dock ? 'a' : sent ? sends()[0].sessionId : 's1';
     const inside = mode.startsWith('段内');
-    if (mode === '段前' || inside || mode === '组字') act(() => {
-      if (mode === '组字') body().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    if (mode === '段前' || inside || mode.startsWith('组字')) act(() => {
+      if (mode.startsWith('组字')) body().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
       body().textContent = inside ? '原稿临改时' : voice ? '用户原稿临时' : '用户原稿';
       body().dispatchEvent(new Event('input', { bubbles: true }));
     });
     if (mode === '段后') act(() => editor().appendText('尾'));
-    const away = ['切走', '永久删除', '无编号切走', '段前', '附件'].includes(mode);
+    if (mode === '附件') act(() => { editor().insertChips([{ kind: 'file', path: '/mock/end.txt' }]); });
+    const away = ['切走', '永久删除', '无编号切走', '段前', '附件', '后台中间', '组字切走'].includes(mode);
+    if (mode === '组字切走') {
+      act(() => start.mock.calls[0][0].onPartial!('候选', ''));
+      expect(body().textContent).toBe('用户原稿临时');
+    }
     if (away || mode === '切回') await select('s2');
+    if (mode === '组字切走') expect(readSessionDraft(id).text).toBe('用户原稿候选');
+    if (mode === '后台中间') {
+      act(() => start.mock.calls[0][0].onPartial!('更新', ''));
+      expect(readSessionDraft(id).text).toBe('原稿更新');
+    }
     if (mode === '切回') await select('s1');
     if (mode === '永久删除') await purge(id);
     if (dock) {
@@ -552,16 +562,20 @@ describe('主会话轮末额度', () => {
     }
     setSelectionOffsets(body(), away ? 3 : scanEditor(body()).text.length);
     const before = body().innerHTML;
+    // jsdom 会静默忽略指向离屏节点的选区，连尝试移动也应拦住。
+    const selection = vi.spyOn(window.getSelection()!, 'setBaseAndExtent');
     await act(async () => finish());
+    if (away) expect(selection).not.toHaveBeenCalled();
+    selection.mockRestore();
     if (mode === '组字') {
       expect(body().innerHTML).toBe(before);
       act(() => { body().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
     }
     if (fresh && away) expect(host.textContent).toContain(voice ? '语音识别结果没有可写入的会话' : '文件没有可写入的会话');
-    const base = sent ? '新稿ABCDE' : inside ? '原稿临改时' : mode === '组字' || mode === '段前' ? '用户原稿' : '原稿';
+    const base = sent ? '新稿ABCDE' : inside ? '原稿临改时' : mode.startsWith('组字') || mode === '段前' ? '用户原稿' : '原稿';
     const file = ' @"/mock/file.txt" ';
     const expected = mode === '永久删除' || (fresh && away) ? '' : !voice ? base + file
-      : sent && !empty ? base : base + (mode === '附件' ? file : '') + '最终' + (mode === '段后' ? '尾' : '');
+      : sent && !empty ? base : base + (mode === '附件' ? file : '') + '最终' + (mode === '段后' ? '尾' : mode === '附件' ? ' @"/mock/end.txt" ' : '');
     await tick(500);
     expect(readSessionDraft(id)).toEqual({ text: expected, quotes: mode === '引用' ? quotes : [] });
     expect(readSessionDraft('s2').text).toBe('ORIGINAL2');

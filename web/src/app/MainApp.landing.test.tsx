@@ -231,6 +231,9 @@ describe('服务端明确拒发后恢复原文', () => {
     await reject(lastId());
     expect(editor().textContent).toBe('待确认');
     expect(readSessionDraft('s2')).toEqual({ text: ['已有', ...items].join('\n'), quotes });
+    await act(async () => shell.sidebar.props.onSelectSession('s2'));
+    expect(editor().textContent).toContain(items[0]);
+    expect(editor().textContent).toContain(items[length - 1]);
   });
 
   it('组字时多条拒发在切走后按到达顺序写回', async () => {
