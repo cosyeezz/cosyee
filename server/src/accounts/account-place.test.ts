@@ -43,7 +43,7 @@ describe('AccountService place APIs', () => {
       db,
       scheduler,
       sources: {
-        claude: { isLoggingIn: () => false, observeStatus: async () => false },
+        claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
         agy: source(), codex: source(), dsh: source(), pi: source(), codebuddy: source(),
       },
       families: () => families,

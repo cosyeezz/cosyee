@@ -288,7 +288,7 @@ describe('独立账号目录（isolated）', () => {
         occupied: () => false,
         families: () => families,
         sources: {
-          claude: { isLoggingIn: () => false, observeStatus: async () => false },
+          claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
           agy: emptySource(), codex: emptySource(), dsh: emptySource(), pi: emptySource(), codebuddy: emptySource(),
         },
         usage: async () => null,
@@ -685,7 +685,7 @@ describe('独立账号目录（isolated）', () => {
         sources: {
           claude: {
             isLoggingIn: () => false,
-            observeStatus: async () => true,
+            currentUsageGeneration: () => undefined, observeStatus: async () => true,
           },
           agy: emptySource,
           codex: emptySource,
@@ -736,7 +736,7 @@ describe('独立账号目录（isolated）', () => {
         db, scheduler, broadcast: () => {}, running: () => 0, occupied: () => false,
         families: () => ({ claude: state, agy: state, codex: state, dsh: state, pi: state,
           codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } }),
-        sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, codex, agy: other, codebuddy: other, dsh: other, pi: other },
+        sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false }, codex, agy: other, codebuddy: other, dsh: other, pi: other },
         usage: async () => null, balance: async () => null, record: () => {}, cleanupKiro: async () => 'clean',
       });
       cleanup.push(async () => { svc.stop(); await scheduler.shutdown(); });
@@ -791,7 +791,7 @@ describe('独立账号目录（isolated）', () => {
         occupied: () => false,
         families,
         sources: {
-          claude: { isLoggingIn: () => false, observeStatus: async () => true },
+          claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => true },
           agy: emptySource, codex: emptySource, codebuddy: emptySource, dsh: emptySource, pi: emptySource,
         },
         usage: async () => null,

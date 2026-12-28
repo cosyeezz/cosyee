@@ -108,7 +108,7 @@ function fixture(db: AccountDatabase) {
     codebuddy: { ...state, localImport: { available: false, added: false, nickname: null } } };
   const messages: AccountDeltaMessage[] = [];
   const sources = {
-    claude: { isLoggingIn: () => false, observeStatus: vi.fn(async () => false) },
+    claude: { isLoggingIn: () => false, currentUsageGeneration: (id: string) => db.get({ family: 'claude', id })?.generation, observeStatus: vi.fn(async () => false) },
     agy: source(), codex: source(), dsh: source(), pi: source(), codebuddy: source(),
   };
   const deps: ConstructorParameters<typeof AccountService>[0] = {

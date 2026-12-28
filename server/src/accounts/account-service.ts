@@ -50,7 +50,7 @@ interface AccountServiceDeps {
   sources: Record<Exclude<AccountFamily, 'claude'>, RefreshSource> & {
     claude: {
       bindQuotaRunner?(run: ClaudeQuotaRunner, available: () => boolean): void;
-      currentUsageGeneration?(id: string): number | undefined;
+      currentUsageGeneration(id: string): number | undefined;
       isLoggingIn(id: string): boolean;
       observeStatus(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
     };
@@ -603,7 +603,6 @@ export class AccountService implements AccountSnapshots {
   private subscriptionCurrent(row: AccountRecord): boolean {
     if (row.api) return false;
     const source = this.deps.sources.claude;
-    if (source.currentUsageGeneration === undefined) return true; // 旧来源沿用原有的行与代次核对。
     try {
       if (row.observation?.login.status === 'loggedIn' && source.currentUsageGeneration(row.id) === row.generation) return true;
     } catch { /* 不能核实身份不是一次额度失败。 */ }
@@ -641,9 +640,9 @@ export class AccountService implements AccountSnapshots {
     } catch { /* 服务商异常只记录失败，保留原值。 */ }
     if (signal?.aborted) return null;
     if (!quota && isolated) return null;
-    if (isolated && !row.api && this.deps.sources.claude.currentUsageGeneration) {
+    if (isolated && !row.api) {
       const identity = (await readClaudeJsonAsync(row.dir))?.oauthAccount;
-      if (signal.aborted || !row.identityHash || localHash(oauthIdentity(identity)) !== row.identityHash) return null;
+      if (signal.aborted || (row.identityHash && localHash(oauthIdentity(identity)) !== row.identityHash)) return null;
     }
     const current = this.current(id, generation);
     if (!current || (current.observation?.quota.checkedAt ?? -1) >= started) return null;

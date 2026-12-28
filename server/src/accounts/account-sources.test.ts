@@ -35,7 +35,7 @@ it.each([false, true])('Pi 只刷新本地身份，注入登录读取能力：%s
       dir: path.join(os.tmpdir(), 'cosyee-synthetic', key.id), provider: 'mock', authType: 'oauth' } }]);
     service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
       families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
-      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false },
+      sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
         agy: source, codex: source, pi: { ...source, ...(enabled && { observeLocalLogin }) }, codebuddy: source, dsh: source },
       usage: async () => null, balance: async () => null, record: () => {}, cleanupKiro: async () => 'retry' });
     await expect(service.collectQuota(key, 1, true)).resolves.toBe(enabled);
