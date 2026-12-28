@@ -28,7 +28,7 @@ import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from '.
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { EngineFault, fault, type DriverProcess } from '../engine/contract.js';
-import { familyHasVmDirectory, isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
+import { familyHasVmDirectory, isIsolatedDir, isolatedAccountsRoot, outsideHost } from './isolated.js';
 import { ensureLinks } from './links.js';
 import { lstat } from './fs.js';
 import { cleanupStagingDirs, commitStagedAccount, discardStagingDirSync, type LoginCommit } from './loginStaging.js';
@@ -810,7 +810,7 @@ export class Accounts {
         default: return;
       }
     }
-    if (!row.identityHash) return;
+    if (!row.identityHash || outsideHost(id === DEFAULT_ID ? baseClaudeHome() : row.dir)) return;
     const hash = claudeIdentityHash(id === DEFAULT_ID ? null : row.dir);
     return hash === row.identityHash ? row.generation : undefined;
   }

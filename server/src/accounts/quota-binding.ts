@@ -4,6 +4,7 @@ import { claudeIdentityHash } from '../account.js';
 import { baseClaudeHome, codexDefaultAccountHome } from '../paths.js';
 import { API_FILE } from './api-config.js';
 import { credFileIn } from './codebuddy-env.js';
+import { outsideHost } from './isolated.js';
 import type { AccountRecord } from './database.js';
 
 // 只在采集和核验边界读元数据。改写即失效，不区分续期与换号。
@@ -20,6 +21,7 @@ const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undef
     if (api) return api.kind === 'kiro' && dir ? stamp(path.join(dir, API_FILE)) : undefined;
     if (id !== 'default' && !dir) return;
     const home = id === 'default' ? null : dir;
+    if (!home && outsideHost(baseClaudeHome())) return;
     const credential = stamp(path.join(home ?? baseClaudeHome(), '.credentials.json'));
     const identity = claudeIdentityHash(home);
     return credential && identity ? `${credential}/${identity}` : undefined;
@@ -27,11 +29,13 @@ const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undef
   agy: ({ dir }) => dir ? stamp(path.join(dir, 'antigravity-oauth-token')) : undefined,
   codex({ id, dir }) {
     const home = dir ?? (id === 'default' ? codexDefaultAccountHome() : null);
+    if (!dir && outsideHost(home)) return;
     return home ? stamp(path.join(home, 'auth.json')) : undefined;
   },
   codebuddy: ({ dir }) => dir ? stamp(credFileIn(dir)) : undefined,
 };
 
 export function quotaBinding(row: Origin) {
+  if (outsideHost(row.dir)) return;
   return bindings[row.family]?.(row);
 }

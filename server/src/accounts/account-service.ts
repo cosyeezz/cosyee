@@ -11,11 +11,12 @@ import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
   normalizeDir, pathKey,
 } from '../paths.js';
+import { localHash, oauthIdentity, readClaudeJsonAsync } from '../account.js';
 import { quotaBinding } from './quota-binding.js';
 import { AccountCollector, type AccountCollectorDeps, type ClaudeQuotaRunner, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
-import { familyHasVmDirectory, ownsVmDirectory, vmAccountRoot } from './isolated.js';
+import { familyHasVmDirectory, outsideHost, ownsVmDirectory, vmAccountRoot } from './isolated.js';
 import { kindOfRecord } from './record-kind.js';
 import { fullSample } from './account-observation.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
@@ -349,7 +350,7 @@ export class AccountService implements AccountSnapshots {
     const target = this.targets.get(token(key));
     if (forAdvice && target) this.verifyBinding(target);
     const row = this.ready().view(key);
-    if (target && row) return { row, generation: target.generation, epoch: target as object };
+    if (target && row) return { row, generation: target.generation, epoch: target as object, hasBinding: !!target.binding };
   }
 
   /** 即时读取复用采集的租约与身份检查，独立于周期任务的三分钟捷径。 */
@@ -403,13 +404,14 @@ export class AccountService implements AccountSnapshots {
       if (!observed && !wallet && (!('observeStatus' in source) || seed)) return offline();
       const { sample, at: fullAt } = fullSample(o);
       if (!immediate && !manual && !sample.bindingLost && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
-        return !('observeStatus' in source) || !!row.api || this.subscriptionCurrent(row);
+        return !('observeStatus' in source) || !!row.api || outsideHost(row.dir) || this.subscriptionCurrent(row);
       }
       if ('observeStatus' in source) {
         const isolated = familyHasVmDirectory(family, row.dir);
         // 没发请求不是失败，返回 true 避免采集器进入失败退避，放开后才能马上再查。
         if (!isolated && this.deps.hostBlocked?.(id)) return true;
-        if (!row.api && !this.subscriptionCurrent(row)) return false;
+        // 隔离订阅已由 observeStatus 异步核对登录，回包再异步核对身份。
+        if (!row.api && !isolated && !this.subscriptionCurrent(row)) return false;
         const sampled = await this.fetch(row, signal, manual);
         // 虚拟机独立账号未绑定节点或虚拟机未运行时取不到属常态，返回 true 避免采集器进入失败退避。
         return isolated || !!sampled;
@@ -639,10 +641,14 @@ export class AccountService implements AccountSnapshots {
     } catch { /* 服务商异常只记录失败，保留原值。 */ }
     if (signal?.aborted) return null;
     if (!quota && isolated) return null;
+    if (isolated && !row.api && this.deps.sources.claude.currentUsageGeneration) {
+      const identity = (await readClaudeJsonAsync(row.dir))?.oauthAccount;
+      if (signal.aborted || !row.identityHash || localHash(oauthIdentity(identity)) !== row.identityHash) return null;
+    }
     const current = this.current(id, generation);
     if (!current || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
     if (binding !== quotaBinding(current)) { this.verifyBinding(current); return null; }
-    if (row.api ? current.api?.kind !== 'kiro' : !this.subscriptionCurrent(current)) return null;
+    if (row.api ? current.api?.kind !== 'kiro' : !isolated && !this.subscriptionCurrent(current)) return null;
     const at = quota?.kind === 'claude' ? quota.info.at : started;
     const committed = this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation,
       value: quota ? { at, quota, quotaBinding: binding } : { at, quotaFailed: true } }]);

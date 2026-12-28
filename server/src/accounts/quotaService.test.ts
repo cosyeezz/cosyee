@@ -11,6 +11,7 @@ import { AccountService } from './account-service.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import { AccountDatabase } from './database.js';
 import { isolatedAccountsRoot } from './isolated.js';
+import { quotaBinding } from './quota-binding.js';
 import { QuotaService } from './quotaService.js';
 
 function deferred<T>() {
@@ -39,7 +40,8 @@ async function subscription(mode: string) {
   const db = store.accountDb;
   const scheduler = new Scheduler();
   const main = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {}, resolveClaude: () => null });
-  const dir = path.join(process.env.COSYEE_ACCOUNTS_DIR!, key.id);
+  const isolated = mode === '隔离';
+  const dir = path.join(isolated ? isolatedAccountsRoot('claude') : process.env.COSYEE_ACCOUNTS_DIR!, key.id);
   fs.mkdirSync(dir, { recursive: true });
   const identity = (id: string) => fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: id } }));
   const credential = (n: string) => fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'synthetic-only-' + n } }));
@@ -72,10 +74,12 @@ async function subscription(mode: string) {
   const collect = () => accounts.collectQuota(key, 2, true);
   expect(await collect()).toBe(true);
   const web = () => quotaAdviceUntil(accounts.snapshot().rows.find(a => a.id === key.id)!.quota);
-  expect(web()).not.toBeNull();
-  expect(quota.peek(key).querySucceeded).toBe(true);
+  if (!isolated) {
+    expect(web()).not.toBeNull();
+    expect(quota.peek(key).querySucceeded).toBe(true);
+  }
   pushed = false;
-  return { dir, db, accounts, quota, usage, credential, collect, web, replace, broadcasts: () => broadcasts,
+  return { dir, db, main, accounts, quota, usage, credential, collect, web, replace, broadcasts: () => broadcasts,
     start: () => { change = true; }, changed: () => !change, pushed: () => pushed };
 }
 
@@ -218,6 +222,63 @@ it('Kiro 主会话与委派轮末共用 Claude 账号键，十次通知只查询
   service.kiroTurnEnd(target.id);
   await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(2));
   expect(balance).toHaveBeenCalledTimes(2);
+});
+
+it('隔离订阅用异步身份观测采集历史，不同步读取身份或凭据', async () => {
+  const stat = vi.spyOn(fs, 'statSync');
+  const read = vi.spyOn(fs, 'readFileSync');
+  const { dir, main, quota, web, usage } = await subscription('隔离');
+  expect(usage).toHaveBeenCalledOnce();
+  expect(quota.peek(key).windows.length).toBeGreaterThan(0);
+  expect(web()).toBeNull();
+  expect(main.currentUsageGeneration(key.id)).toBeUndefined();
+  const files = ['.claude.json', '.credentials.json'].map(name => path.join(dir, name));
+  expect([...stat.mock.calls, ...read.mock.calls].filter(([file]) => files.includes(String(file)))).toHaveLength(0);
+});
+
+it('隔离订阅采集中身份变化时不采纳回包', async () => {
+  const { dir, db, collect, usage } = await subscription('隔离');
+  const before = db.get(key)!.observation!.quota.fullAt!;
+  vi.spyOn(Date, 'now').mockReturnValue(before + 1000);
+  usage.mockImplementationOnce(async () => {
+    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'other' } }));
+    return sample(Date.now());
+  });
+  await collect();
+  expect(usage).toHaveBeenCalledTimes(2);
+  expect(db.get(key)!.observation!.quota.fullAt).toBe(before);
+});
+
+it('隔离目录核验不探文件，旧本机绑定只展示历史', () => {
+  const { db, service, at } = fixture(true);
+  db.write([{ op: 'observe', key, generation: 1, value: { at: at + 1, quotaBinding: 'old', quota: { kind: 'claude', info: sample(at + 1) } } }]);
+  const stat = vi.spyOn(fs, 'statSync').mockImplementation(() => { throw new Error('禁止访问'); });
+  const lstat = vi.spyOn(fs, 'lstatSync').mockImplementation(() => { throw new Error('禁止访问'); });
+  const read = vi.spyOn(fs, 'readFileSync').mockImplementation(() => { throw new Error('禁止访问'); });
+  for (const family of ['claude', 'agy', 'codex', 'codebuddy'] as const) {
+    const dir = path.join(isolatedAccountsRoot(family), key.id);
+    expect(quotaBinding({ ...key, family, dir })).toBeUndefined();
+    expect(quotaBinding({ ...key, family, dir: '//wsl.localhost/synthetic/account' })).toBeUndefined();
+  }
+  expect(quotaBinding({ ...key, dir: path.join(isolatedAccountsRoot('kirocli'), key.id), api: { kind: 'kiro' } })).toBeUndefined();
+  expect(service.peek(key).querySucceeded).toBe(false);
+  expect(service.peek(key).windows.length).toBeGreaterThan(0);
+  expect(stat).not.toHaveBeenCalled();
+  expect(lstat).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it('隔离账号已登记身份但完整采集无法绑定：保留历史、停荐，不连续补采', async () => {
+  const { db, service, usage } = fixture(true);
+  db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
+  const at = Date.now() - 1000;
+  db.write([{ op: 'observe', key, generation: 2, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
+  for (let i = 0; i < 10; i++) {
+    const result = await service.get(key, { turn: true });
+    expect(result.querySucceeded).toBe(false);
+    expect(result.windows.length).toBeGreaterThan(0);
+  }
+  expect(usage).not.toHaveBeenCalled();
 });
 
 it('旧库已登记身份但没有采样绑定：仅展示历史，不因当前代次相同而恢复推荐', () => {

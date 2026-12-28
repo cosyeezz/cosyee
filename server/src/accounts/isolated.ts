@@ -15,6 +15,15 @@ export function isolatedAccountsRoot(type: string): string {
   return path.join(cosyeeHome(), 'engine-isolated', 'accounts', type);
 }
 
+// 只用于拒绝同步读取，不能代替含真实路径检查的归属校验。
+export function outsideHost(dir: string | null): boolean {
+  if (!dir) return false;
+  if (/^[\\/]{2}/.test(dir)) return true;
+  const base = pathKey(normalizeDir(path.join(cosyeeHome(), 'engine-isolated', 'accounts')));
+  const target = pathKey(normalizeDir(dir));
+  return target === base || target.startsWith(base + path.sep);
+}
+
 export function vmAccountRoot(kind: AccountKind): string {
   const type = ACCOUNT_KIND_ENGINE[kind];
   if (!supportsVm(type)) throw new Error(`引擎 ${type} 暂不支持在虚拟机中运行`);

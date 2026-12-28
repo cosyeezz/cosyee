@@ -66,7 +66,9 @@ export class QuotaService {
       const failed = this.failed.get(epoch) ?? (sample.status === 'failed' ? sample.checkedAt :
         sample.fullFailureAt);
       if (failed != null && now - failed < QUOTA_RETRY_MS) return old;
-      if (turn ? !sample.bindingLost && full !== null && now - full < TURN : !old.stale) return old;
+      // 原绑定确实失效才提前补采；无法建立绑定的完整样本仍按三分钟节流。
+      const changed = source.hasBinding && sample.bindingLost;
+      if (turn ? !changed && full !== null && now - full < TURN : !old.stale) return old;
     }
     const work = this.accounts.collectQuota(key, generation, refresh).then(ok => {
       const next = this.accounts.quotaSource(key);
