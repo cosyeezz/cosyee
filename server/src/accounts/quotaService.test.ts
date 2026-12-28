@@ -222,7 +222,7 @@ function fixture(vm = false) {
     sources: { claude, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
     usage, record, balance, cleanupKiro: async () => 'retry' });
   cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  return { db, scheduler, source, accounts, service: new QuotaService(accounts, () => Date.now()), usage, record, balance, claude, at };
+  return { dir, db, scheduler, source, accounts, service: new QuotaService(accounts, () => Date.now()), usage, record, balance, claude, at };
 }
 
 it('Agy VM 未登记身份且无绑定时只显示历史', () => {
@@ -524,7 +524,7 @@ it('登录中即使列表仍显示登录也不作为停止候选', async () => {
 });
 
 it('八路目录核验释放和续排，超时允许迟到成功', async () => {
-  const { dir, db } = await subscription('本机');
+  const { dir, db } = fixture();
   const gates = Array.from({ length: 9 }, () => deferred<string>());
   const homes = gates.map((_, i) => path.join(dir, 'slot' + i));
   homes.forEach(home => fs.mkdirSync(home));
@@ -828,6 +828,11 @@ it('完整样本满十五分钟不再推荐，保留历史窗口', () => {
   const service = new QuotaService(accounts, () => Date.now());
   vi.setSystemTime(at + 899_999);
   expect(service.peek(key).querySucceeded).toBe(true);
+  // 固定截止前仍有效的投影，单独验证读取时钟；不能靠投影先过期挡住边界错误。
+  const source = accounts.quotaSource(key, true)!;
+  expect(quotaAdviceUntil(source.row.quota)).toBe(at + 900_000);
+  const boundary = new QuotaService(accounts, () => at + 900_000);
+  expect(boundary.peek(key).querySucceeded).toBe(false);
   vi.setSystemTime(at + 900_000);
   expect(service.peek(key)).toMatchObject({ sampledAt: at, querySucceeded: false });
 });
