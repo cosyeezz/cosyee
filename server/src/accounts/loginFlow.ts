@@ -1194,6 +1194,8 @@ export class LoginFlowManager {
           flow.route,
           assertCommitAllowed,
           async () => {
+            // 绑定写入可能跨过关闭超时，先回滚，不能再等待一次目录 I/O。
+            assertCommitAllowed();
             const directoryPlace = flow.mode === 'relogin' ? undefined : await verifyDirectoryPlace(flow.kind, dir);
             const committed: { id: string | null } = { id: null };
             const commit = (): void => {

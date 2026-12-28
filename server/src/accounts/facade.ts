@@ -32,7 +32,7 @@ import {
 import { EngineFault, fault } from '../engine/contract.js';
 import { HttpError, ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE } from '../workspaces.js';
 import { AccountRefusal } from './refusal.js';
-import { ownsVmDirectory } from './isolated.js';
+import { verifyDirectoryPlace } from './isolated.js';
 import { requireAccount, writeGroup, writeMaxRuns, writeShown, type UpdateLimit } from './manageMutations.js';
 import { AccountBusyFault } from './types.js';
 import { groupOf } from './account-snapshot.js';
@@ -959,6 +959,9 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
               for (const candidate of candidates) {
                 assertNotDisposed();
                 const inspectPath = resolveAccountDir(adapter, candidate);
+                const directoryPlace = candidate.id === 'default' ? 'host' : await verifyDirectoryPlace(resolvedKind, inspectPath);
+                recheckOriginAndCandidates();
+                if (directoryPlace !== targetRoute.place) continue;
                 const info = await adapter.inspectDir(inspectPath, targetRoute.place, candidate.id);
                 const latestOrigin = recheckOriginAndCandidates();
 
@@ -983,7 +986,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
                       const freshOrigin = verifyRestore();
                       const changes: AccountChange[] = [
                         {
-                          op: 'restore',
+                          op: 'restore', directoryPlace,
                           key: { family: candidate.family, id: candidate.id },
                           place: targetRoute.place,
                           ...(candidate.id !== 'default' ? { label: freshOrigin.row.label } : {}),
@@ -1085,7 +1088,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     confirmInitialPlace(id, place, kind) {
       const { row } = findActiveRecord(id, kind);
       if (row.place) throw fault('CONFLICT', '账号已选择运行位置');
-      if (place !== (ownsVmDirectory(kind, row.dir) ? 'vm' : 'host')) throw new HttpError(400, '账号目录与运行位置不符');
+      if (place !== (row.id === 'default' ? 'host' : row.directoryPlace)) throw new HttpError(400, '账号目录与运行位置不符');
       if (!deps.db.seedPlaces([{ key: { family: row.family, id }, place }])) throw fault('CONFLICT', '账号位置已变化');
     },
     createDisplayGroup: (family, name) => writeGroup(deps.db, { op: 'create', family, name }),

@@ -86,7 +86,7 @@ export type AccountChange =
   | { op: 'patch'; key: AccountKey; patch: AccountPatch }
   | { op: 'remove'; key: AccountKey; at: number }
   /** 恢复已软移除的账号行，或解除隐藏的本机默认账号行（用于换位置复用目标处尚有效的旧登录目录）。 */
-  | { op: 'restore'; key: AccountKey; place?: AccountPlace; label?: string; identityHash?: string | null }
+  | { op: 'restore'; key: AccountKey; directoryPlace?: DirectoryPlace; place?: AccountPlace; label?: string; identityHash?: string | null }
   /** 单事务将 from 软移除（或对支持隐藏的本机默认账号设为隐藏）并指向 to，同时迁移默认、委派默认与（可选）属性。 */
   | {
     op: 'replaceMoved';
@@ -431,18 +431,20 @@ export class AccountDatabase {
     }
   }
   private readonly checks = new Map<string, Promise<void>>();
-  private readonly lanes = Array.from({ length: 8 }, () => Promise.resolve());
-  private nextLane = 0;
-  async directoriesReady() { await Promise.all(this.lanes); }
+  private readonly waiting = new Set<() => void>();
+  private readonly running = new Set<Promise<void>>();
+  async directoriesReady() { await Promise.all([...this.checks.values(), ...this.running]); }
   directoryReady(key: AccountKey) { return this.checks.get(keyOf(key)); }
 
   private verifyDirectory(row: AccountRecord, inferred: boolean) {
     const { family, id, dir, place } = row;
     if (!dir || id === 'default' || row.removedAt !== null) return;
     const key = { family, id }, token = keyOf(key);
-    const lane = this.nextLane++ % this.lanes.length;
     const active = () => !this.closed && this.checks.get(token) === task;
-    const task: Promise<void> = this.lanes[lane]!.then(async () => {
+    // 共享队列：任一名额释放就接下一个目录，不让慢目录拖住固定分组。
+    let start!: () => void;
+    const slot = new Promise<void>(resolve => { start = () => { this.running.add(task); resolve(); }; });
+    const task: Promise<void> = slot.then(async () => {
       if (!active()) return;
       const actual = await verifyDirectoryPlace(kindOfRecord(row), dir);
       if (!active()) return;
@@ -461,9 +463,15 @@ export class AccountDatabase {
         affected.touchPlace(key);
       });
     }).catch(() => { if (!this.closed) console.warn('账号目录归属核验未能提交'); })
-      .finally(() => { if (active()) this.checks.delete(token); });
-    this.lanes[lane] = task;
+      .finally(() => {
+        if (active()) this.checks.delete(token);
+        this.running.delete(task);
+        const next = this.waiting.values().next().value;
+        if (next) { this.waiting.delete(next); next(); }
+      });
     this.checks.set(token, task);
+    if (this.running.size < 8) start();
+    else this.waiting.add(start);
   }
 
   close(): void {
@@ -768,7 +776,7 @@ export class AccountDatabase {
     }
     if (event) for (const change of changes) {
       if (change.op === 'purge' || change.op === 'remove') this.checks.delete(keyOf(change.key));
-      if (change.op === 'restore' || (change.op === 'add' && !change.directoryPlace)) {
+      if ((change.op === 'restore' || change.op === 'add') && !change.directoryPlace) {
         const row = this.readAccounts(change.op === 'restore' ? change.key : { family: change.family, id: change.account.id })[0];
         if (row) this.verifyDirectory(row, change.place === undefined && change.op === 'add');
       }
@@ -864,8 +872,8 @@ export class AccountDatabase {
         check(old);
         const fields = isDefault
           ? ['hidden=NULL', 'moved_to=NULL', 'generation=generation+1']
-          : ['removed=NULL', 'moved_to=NULL', 'directory_place=NULL', 'generation=generation+1'];
-        const values: SQLInputValue[] = [];
+          : ['removed=NULL', 'moved_to=NULL', 'directory_place=?', 'generation=generation+1'];
+        const values: SQLInputValue[] = isDefault ? [] : [change.directoryPlace ?? null];
         if (change.place !== undefined) {
           const place = placeValue(change.place);
           fields.push('place=?');
@@ -1129,7 +1137,7 @@ export class AccountDatabase {
       case 'invalidate': this.invalidate(key); break;
       case 'place': {
         const place = placeValue(change.place);
-        if (row.place === place) return;
+        if (row.place === place && row.directory_place !== 'inferred') return;
         this.run(`UPDATE accounts SET place=?,directory_place=CASE WHEN directory_place='inferred' THEN NULL ELSE directory_place END
           WHERE family=? AND id=?`, place, ...args);
         affected.touchPlace(key);
