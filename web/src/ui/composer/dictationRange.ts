@@ -17,17 +17,15 @@ export class DictationRange {
     this.span = { from: 0, to: 0 };
   }
 
-  move(next: string) {
-    const old = this.body;
-    if (old === next) return;
-    let left = 0;
-    while (left < old.length && old[left] === next[left]) left++;
-    const delta = next.length - old.length;
-    let right = old.length;
-    while (right > left && right + delta > left && old[right - 1] === next[right + delta - 1]) right--;
+  move(next: string, target?: DictationSpan, caret = next.length) {
+    if (!target && next === this.body) return;
+    const delta = next.length - this.body.length;
+    // 没有 beforeinput 的插入/删除用操作后的光标；程序追加没有光标时取末尾。
+    const left = target?.from ?? Math.max(0, caret - Math.max(0, delta));
+    const right = target?.to ?? left - Math.min(0, delta);
     const { from, to } = this.span;
     if (right <= from) this.span = { from: from + delta, to: to + delta };
-    else if (left < to || left < from) {
+    else if (left < to) {
       const end = Math.max(right, to) + delta;
       this.span = { from: end, to: end };
       this.protectedPrefix = this.recognized;

@@ -4,7 +4,7 @@ import { createChipElement } from './chipElement';
 import { clearSessionDraft, readSessionDraft, writeSessionDraft } from './draft';
 import { insertNodesAt, isEditorEmpty, readSegments } from './editorDom';
 import { applyTextEdit, scanEditor } from './mdEditorDom';
-import { DictationRange } from './dictationRange';
+import { DictationRange, type DictationSpan } from './dictationRange';
 
 export function textToNodes(text: string): Node[] {
   return splitMentions(text).map(seg => seg.t === 'text' ? document.createTextNode(seg.text)
@@ -33,7 +33,7 @@ export class DraftWrites {
     this.editors.set(key, editor);
     this.flush();
     return () => {
-      if (this.editors.get(key) === editor) this.editors.delete(key);
+      if (this.editors.get(owner.id) === editor) this.editors.delete(owner.id);
       if (this.anonymous === owner) this.anonymous = undefined;
       owner.detached = true;
       // 只把切走时还在的上传占位交给下一次挂载；用户删掉的不能复活。
@@ -42,7 +42,14 @@ export class DraftWrites {
     };
   }
 
-  adopt(id: string) { if (this.anonymous) this.anonymous.id = id; }
+  adopt(id: string) {
+    const editor = this.editors.get(null);
+    if (!this.anonymous || !editor) return;
+    this.anonymous.id = id;
+    this.anonymous = undefined;
+    this.editors.delete(null);
+    this.editors.set(id, editor);
+  }
   deleted(id: string) { return this.purged.has(id); }
   purge(id: string) {
     this.purged.add(id);
@@ -62,9 +69,23 @@ export class DraftWrites {
       else voice.range.reset();
     }
   }
-  track(id: string | null, ed: HTMLElement) {
+  target(ed: HTMLElement, event: InputEvent): DictationSpan | undefined {
     if (!this.voices.size) return;
-    for (const voice of this.voices) if (voice.owner.id === id && (id || !voice.owner.detached)) voice.range.move(scanEditor(ed).text);
+    const sel = window.getSelection();
+    const range = event.getTargetRanges?.()[0] ?? (sel?.rangeCount ? sel.getRangeAt(0) : null);
+    if (!range) return;
+    const { offsets: [from, to] } = scanEditor(ed, [
+      { node: range.startContainer, offset: range.startOffset }, { node: range.endContainer, offset: range.endOffset },
+    ]);
+    if (from < 0 || to < 0 || (from === to && event.inputType.startsWith('delete'))) return;
+    return { from, to };
+  }
+  track(id: string | null, ed: HTMLElement, target?: DictationSpan) {
+    for (const voice of this.voices) if (voice.owner.id === id && (id || !voice.owner.detached)) {
+      const sel = !target && ed.isConnected ? window.getSelection() : null;
+      const { text, offsets: [caret] } = scanEditor(ed, sel?.focusNode ? [{ node: sel.focusNode, offset: sel.focusOffset }] : []);
+      voice.range.move(text, target, caret >= 0 ? caret : undefined);
+    }
   }
 
   restore(id: string, text: string, how?: 'append' | 'replace' | 'prefill') {

@@ -251,7 +251,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const saveDraftNow = useCallback(() => {
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
-    const key = latest.current.sessionKey;
+    const key = ownerRef.current.id;
     const ed = editorRef.current;
     if (!key || !ed || writes.deleted(key)) return;
     const draft = { text: isEditorEmpty(ed) ? '' : serialize(readSegments(ed)), quotes: latest.current.quotes ?? [] };
@@ -259,14 +259,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     savedDraft.current = JSON.stringify(draft);
   }, [writes]);
   const scheduleDraft = useCallback(() => {
-    if (!latest.current.sessionKey) return;
+    if (!ownerRef.current.id) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(saveDraftNow, DRAFT_DELAY_MS);
   }, [saveDraftNow]);
   const clearDraft = useCallback(() => {
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
-    clearSessionDraft(latest.current.sessionKey);
+    clearSessionDraft(ownerRef.current.id);
     savedDraft.current = JSON.stringify({ text: '', quotes: [] });
   }, []);
   useEffect(() => {
@@ -332,7 +332,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setEmpty(false);
     const ed = editorRef.current;
     if (ed && !composing.current) highlightEditor(ed);
-    if (ed) writes.track(prevSessionRef.current, ed);
+    if (ed) writes.track(ownerRef.current.id, ed);
     scheduleDraft();
   }, [slash, scheduleDraft, writes]);
 
@@ -341,7 +341,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   /**
    * skipHighlight：输入法组合期间不能动 DOM（重渲染会打断候选 / 移动光标），compositionend 之后再统一着色。
    */
-  const afterChange = useCallback((skipHighlight = false) => {
+  const inputTarget = useRef<DictationSpan | undefined>(undefined);
+  const afterChange = useCallback((skipHighlight = false, target?: DictationSpan) => {
     const ed = editorRef.current;
     if (!ed) return;
     if (skipHighlight !== true && !composing.current) {
@@ -352,7 +353,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setEmpty(isEditorEmpty(ed));
     setPreview((p) => (p && p.isConnected ? p : null));
     evalSlash();
-    writes.track(prevSessionRef.current, ed);
+    writes.track(ownerRef.current.id, ed, target);
     scheduleDraft();
   }, [evalSlash, scheduleDraft, writes]);
 
@@ -392,7 +393,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!segs.length && !hasQuote) return null; // 有引用时正文可以为空
     const replyTo = quoteItems.map((q) => q.source).filter((s): s is ReplySource => !!s);
     const out = { text: buildQuotedMessage(quoteItems, serialize(segs)), attachments: toAttachments(segs), replyTo };
-    writes.sent(prevSessionRef.current);
+    writes.sent(ownerRef.current.id);
     ed.innerHTML = '';
     setEmpty(true);
     setSlash(null);
@@ -488,6 +489,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   useLayoutEffect(() => {
     const ed = editorRef.current;
     prevSessionRef.current = sessionKey;
+    inputTarget.current = undefined;
     composing.current = false;
     savedRange.current = null;
     if (!ed) return;
@@ -520,7 +522,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       },
     });
     return () => {
-      if (!sessionKey || !draftTimer.current || writes.deleted(sessionKey)) {
+      const key = owner.id;
+      if (!key || !draftTimer.current || writes.deleted(key)) {
         if (draftTimer.current) clearTimeout(draftTimer.current);
         draftTimer.current = null;
         detach();
@@ -529,12 +532,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
       // 别处刚预填或恢复的草稿优先，不能用旧编辑区覆盖。
-      const stored = readSessionDraft(sessionKey);
+      const stored = readSessionDraft(key);
       const text = isEditorEmpty(ed) ? '' : serialize(readSegments(ed));
       if (JSON.stringify(stored) === savedDraft.current) {
-        writeSessionDraft(sessionKey, { text, quotes: prevQuotesRef.current });
+        writeSessionDraft(key, { text, quotes: prevQuotesRef.current });
       } else if (text && !stored.text.includes(text)) {
-        writeSessionDraft(sessionKey, { ...stored, text: stored.text ? `${stored.text}\n${text}` : text });
+        writeSessionDraft(key, { ...stored, text: stored.text ? `${stored.text}\n${text}` : text });
       }
       detach();
     };
@@ -602,6 +605,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const ed = editorRef.current;
     if (!ed) return;
     const onBeforeInput = (ev: Event) => {
+      inputTarget.current = writes.target(ed, ev as InputEvent);
       const t = (ev as InputEvent).inputType;
       if (t !== 'insertLineBreak' && t !== 'insertParagraph') return;
       if ((ev as InputEvent).isComposing) return;
@@ -609,7 +613,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
     ed.addEventListener('beforeinput', onBeforeInput);
     return () => ed.removeEventListener('beforeinput', onBeforeInput);
-  }, [continueList]);
+  }, [continueList, writes]);
 
   // ───────────── 「+」选择文件 ─────────────
 
@@ -1318,7 +1322,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               spellCheck={false}
               data-empty={empty ? 'true' : 'false'}
               data-placeholder={lock ?? props.placeholder ?? (!running ? '输入 / 以使用命令' : touch ? '输入以插话' : 'Enter 插话 · Ctrl+Enter 排队')}
-              onInput={(e) => afterChange(composing.current || (e.nativeEvent as InputEvent).isComposing === true)}
+              onInput={(e) => {
+                afterChange(composing.current || (e.nativeEvent as InputEvent).isComposing === true, inputTarget.current);
+                inputTarget.current = undefined;
+              }}
               onKeyDown={onKeyDown}
               onKeyUp={(e) => { if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') evalSlash(); }}
               onPaste={onPaste}

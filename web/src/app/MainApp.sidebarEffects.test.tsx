@@ -341,7 +341,11 @@ describe('主会话轮末额度', () => {
     vi.spyOn(socket, 'onReconnect').mockImplementation(f => { reconnect.add(f); return () => reconnect.delete(f); });
     vi.spyOn(socket, 'onConnChange').mockImplementation(f => { connection.add(f); return () => connection.delete(f); });
     return async (v: boolean, first = false) => {
-      await act(async () => { if (v && !first) for (const f of reconnect) f(); if (!v && first) for (const f of connection) f(true); for (const f of connection) f(v); });
+      await act(async () => {
+        if (v && !first) for (const f of reconnect) f();
+        if (!v && first) for (const f of connection) f(true);
+        for (const f of connection) f(v);
+      });
       await flush();
     };
   }
@@ -540,6 +544,8 @@ describe('主会话轮末额度', () => {
     const inside = mode.startsWith('段内');
     if (mode === '段前' || inside || mode.startsWith('组字')) act(() => {
       if (mode.startsWith('组字')) body().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      setSelectionOffsets(body(), inside ? 3 : 0);
+      body().dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType: 'insertText' }));
       body().textContent = inside ? '原稿临改时' : voice ? '用户原稿临时' : '用户原稿';
       body().dispatchEvent(new Event('input', { bubbles: true }));
     });
