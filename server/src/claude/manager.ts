@@ -2172,8 +2172,7 @@ export class Manager {
       }
       cwd = target;
     }
-    let config =
-      (creating ? this.defaultFallbackConfig(p.toId) : await this.resolveConfig(p.toId, cwd));
+    let config = creating ? this.defaultFallbackConfig(p.toId) : await this.resolveConfig(p.toId, cwd!);
     if (p.strictAccount) {
       const expected = p.strictAccount;
       const current = this.acquireAgentAccount('claude', expected.accountId, p.toId);
