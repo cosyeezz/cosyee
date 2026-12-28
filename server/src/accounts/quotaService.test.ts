@@ -93,6 +93,13 @@ async function subscription(mode: string) {
     start: () => { change = true; }, changed: () => !change, pushed: () => pushed };
 }
 
+it('普通额度读取不复核本机绑定，建议读取才识别凭据改写', async () => {
+  const { accounts, credential } = await subscription('本机');
+  credential('changed');
+  expect(accounts.quotaSource(key)?.row.quota?.bindingLost).not.toBe(true);
+  expect(accounts.quotaSource(key, true)?.row.quota).toMatchObject({ bindingLost: true });
+});
+
 it.each([false, true])('连续十次轮末，改写无关字段：%s；续期只补采一次，失败仍退避', async rewrite => {
   const { dir, db, quota, usage, credential, web, broadcasts } = await subscription('轮末');
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
