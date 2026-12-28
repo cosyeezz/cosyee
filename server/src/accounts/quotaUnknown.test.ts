@@ -16,9 +16,12 @@ it('Agy 本机和 VM、Codex RPC 和推送保留无百分比拒绝，不回填�
     windows: [{ id: 'g.5h', label: '5h', usedPercent: null, rejected: true }, { id: 'g.weekly', label: 'weekly', usedPercent: 10 }] })!;
   const update = { rateLimits: { primary: { severity: 'rejected' }, secondary: { usedPercent: 10 } } };
   const old = parseCodexRateLimits({ rateLimits: { primary: { usedPercent: 42 } } }, 1);
+  for (const sample of [local, vm]) expect(sample.groups[0].buckets[0]).toMatchObject({ rejected: true });
+  const rpc = parseCodexRateLimits(update, 2);
+  expect(rpc?.groups[0].primary).toMatchObject({ rejected: true });
   for (const { windows } of [
     ...[local, vm].map(q => agyQuotaToUnified(agy.parseQuota!(q, null))),
-    ...[parseCodexRateLimits(update, 2), mergeCodexQuota(old, update, 2)].map(q => codexQuotaToUnified(codex.parseQuota!(q!, null))),
+    ...[rpc, mergeCodexQuota(old, update, 2)].map(q => codexQuotaToUnified(codex.parseQuota!(q!, null))),
   ]) {
     expect.soft(windows).toMatchObject([{ usedPercent: null, rejected: true, severity: 'critical' }, { usedPercent: 10 }]);
     expect.soft(suggestAccountByQuota('a', [{ id: 'b', canRun: true, querySucceeded: true, windows }], 3)).toBeNull();

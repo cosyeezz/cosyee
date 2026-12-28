@@ -856,13 +856,13 @@ it.each(['建议', '聚合'])('隔离批次等待慢候选期间改写凭据，�
   const slow = deferred<object | undefined>();
   const verify = accounts.verifyIsolated.bind(accounts);
   const calls = vi.spyOn(accounts, 'verifyIsolated').mockImplementation(k => k.id === 'slow' ? slow.promise : verify(k));
-  const update = deferred<boolean | { account: string } | null>();
+  const update = vi.fn();
   expect(quota.advice([key.id, 'slow'], peek => peek(key).querySucceeded
-    ? mode === '建议' ? { account: key.id } : true : null, update.resolve)).toBeNull();
+    ? mode === '建议' ? { account: key.id } : true : null, update)).toBeNull();
   await vi.waitFor(() => expect(accounts.quotaSource(key)?.verified).toBeDefined());
   credential('mid-batch');
   slow.resolve(undefined);
-  expect(await update.promise).toBeNull();
+  await vi.waitFor(() => expect(update.mock.calls).toEqual([[null]]));
   expect(calls).toHaveBeenCalledTimes(3);
   expect(web()).toBeNull();
 });
@@ -970,8 +970,10 @@ it('聚合慢同伴耗尽五秒预算，迟到后不再发起收敛刷新', asyn
   const { fresh, run } = await aggregate(['a', 'b']);
   const gate = deferred<void>();
   const pending = run(id => id === 'b' ? gate.promise : undefined);
+  const done = vi.fn();
+  void Promise.resolve(pending).then(done);
   await vi.advanceTimersByTimeAsync(5000);
-  expect(await pending).toEqual([]);
+  expect(done.mock.calls).toEqual([[[]]]);
   expect(fresh).toEqual(['a', 'b']);
   gate.resolve();
   await vi.advanceTimersByTimeAsync(0);

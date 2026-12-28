@@ -140,4 +140,21 @@ describe('独立 Claude 账号额度（隔离守卫与虚拟机桥接）', () =>
     expect(manualRes?.limits[0]).toMatchObject({ kind: 'session', percent: 30 });
     expect(manualIdleOk.quota).toHaveBeenCalledTimes(1);
   });
+
+  it('隔离额度默认等待二十秒，到期取消客体读取', async () => {
+    vi.useFakeTimers();
+    try {
+      const done = vi.fn();
+      const quota = vi.fn<VmQuotaBridge['quota']>(() => new Promise(() => {}));
+      const bridge = { namespaceOf: () => 'ns-1', vmRunning: async () => true, quota,
+        egressInfo: () => ({ mode: 'proxy', state: 'ok' } as const) };
+      void fetchIsolatedClaudeQuota(bridge, 'iso1', true).then(done);
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(quota.mock.calls[0][1]?.aborted).toBe(false);
+      expect(done).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(quota.mock.calls[0][1]?.aborted).toBe(true);
+      expect(done.mock.calls).toEqual([[null]]);
+    } finally { vi.useRealTimers(); }
+  });
 });

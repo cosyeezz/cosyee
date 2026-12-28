@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -29,10 +30,12 @@ it.each([false, true])('Pi 只刷新本地身份，注入登录读取能力：%s
     db.write([{ op: 'observe', key, generation: 1, value: { at: 10, login: { status: 'loggedIn' } } }]);
   });
   const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => true, refreshSnapshot: vi.fn(async () => true) };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-synthetic-'));
   let service: AccountService | undefined;
   try {
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, label: '', createdAt: 1,
-      dir: path.join(os.tmpdir(), 'cosyee-synthetic', key.id), provider: 'mock', authType: 'oauth' } }]);
+    db.write([{ op: 'add', family: key.family, place: 'host', account: { id: key.id, label: '', createdAt: 1,
+      dir, provider: 'mock', authType: 'oauth' } }]);
+    await db.directoriesReady();
     service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
       families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
       sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
@@ -45,6 +48,7 @@ it.each([false, true])('Pi 只刷新本地身份，注入登录读取能力：%s
     service?.stop();
     await scheduler.shutdown();
     db.close();
+    fs.rmdirSync(dir);
   }
 });
 
