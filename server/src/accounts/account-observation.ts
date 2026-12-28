@@ -1,5 +1,5 @@
 import type { AccountLoginState, AccountQuota, AccountRow } from '../../../shared/src/accountSnapshot.js';
-import type { CodeBuddyCredits } from '@cosyee/shared';
+import { QUOTA_SAMPLE_TTL_MS, type CodeBuddyCredits } from '@cosyee/shared';
 import { accountSource } from './sources/index.js';
 import { bool, check, choice, nullable, origin, read, record, text, time } from './sources/validation.js';
 
@@ -48,7 +48,7 @@ export interface AccountObservation extends Profile {
   resetProbeAt?: number;
 }
 
-export const OBSERVATION_TTL_MS = 15 * 60_000;
+export const OBSERVATION_TTL_MS = QUOTA_SAMPLE_TTL_MS;
 export const QUOTA_RETRY_MS = 30_000;
 
 export function freshFullQuota(at: number | null | undefined, now: number): boolean {

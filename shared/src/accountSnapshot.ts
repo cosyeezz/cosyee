@@ -29,10 +29,22 @@ export type AccountQuota = {
   checkedAt: number | null;
   /** 最近一次完整查询的采样时间；缺失或 null 表示从未完成完整查询。 */
   fullAt?: number | null;
+  /** 完整查询失败后保留，直到下一次完整成功。 */
+  fullFailureAt?: number;
 } & (
   | { status: 'unknown' | 'unavailable' | 'failed'; fetchedAt: null }
   | { status: 'ok' | 'expired' | 'resetPending' | 'failed'; fetchedAt: number }
 );
+
+export const QUOTA_SAMPLE_TTL_MS = 15 * 60_000;
+
+/** 可参与换号建议的截止时间；局部事件不能证明完整查询成功。积分没有局部更新。 */
+export function quotaAdviceUntil(sample: AccountQuota, credits = false): number | null {
+  if (sample.status !== 'ok' && sample.status !== 'resetPending') return null;
+  const full = credits ? sample.fetchedAt : sample.fullAt;
+  if (full == null || (sample.fullFailureAt ?? -1) >= full) return null;
+  return sample.fetchedAt + QUOTA_SAMPLE_TTL_MS;
+}
 
 type LastTest = Pick<AccountLastTest, 'ok' | 'ms' | 'model' | 'at'>;
 type Probe = Pick<ResetProbeStatus, 'enabled' | 'state' | 'window' | 'nextAt' | 'checks'> & {

@@ -332,8 +332,7 @@ export class AccountService implements AccountSnapshots {
         if (this.deps.sources.claude.currentUsageGeneration?.(key.id) !== target.generation) return;
       } catch { return; }
     }
-    if (target && row) return { row, generation: target.generation, epoch: target as object,
-      fullFailureAt: this.ready().fullFailureAt(key) };
+    if (target && row) return { row, generation: target.generation, epoch: target as object };
   }
 
   /** 即时读取复用采集的租约与身份检查，独立于周期任务的三分钟捷径。 */

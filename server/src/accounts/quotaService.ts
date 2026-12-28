@@ -1,4 +1,4 @@
-import type { AccountKey, UnifiedQuotaSnapshot } from '@cosyee/shared';
+import { quotaAdviceUntil, type AccountKey, type UnifiedQuotaSnapshot } from '@cosyee/shared';
 import { setClaudeRateLimitListener } from '../ledger/collect/claudeSnapshots.js';
 import { mergeClaudeEvent } from '../usage.js';
 import { freshFullQuota, fullSample, QUOTA_RETRY_MS } from './account-observation.js';
@@ -45,9 +45,11 @@ export class QuotaService {
     const now = this.now();
     const snapshot = row.unifiedQuota;
     const { at, sample } = fullSample(row);
-    const failure = Math.max(this.failed.get(epoch) ?? -1, 'credits' in row ? -1 : source.fullFailureAt ?? -1);
-    const querySucceeded = at !== null && (sample.status === 'ok' || sample.status === 'resetPending') && failure < at;
-    const stale = !querySucceeded || sample.status !== 'ok' || !freshFullQuota(at, now);
+    const until = quotaAdviceUntil(sample, 'credits' in row);
+    const querySucceeded = until !== null && now < until;
+    // 未提交观测的采集失败只影响重试时效，不能替代完整查询的成败。
+    const stale = !querySucceeded || sample.status !== 'ok' || !freshFullQuota(at, now)
+      || (this.failed.get(epoch) ?? -1) >= (at ?? -1);
     return { ...snapshot, stale, querySucceeded };
   }
 
@@ -62,7 +64,7 @@ export class QuotaService {
     const { at: full, sample } = fullSample(source.row);
     if (!refresh) {
       const failed = this.failed.get(epoch) ?? (sample.status === 'failed' ? sample.checkedAt :
-        'credits' in source.row ? null : source.fullFailureAt);
+        sample.fullFailureAt);
       if (failed != null && now - failed < QUOTA_RETRY_MS) return old;
       if (turn ? full !== null && now - full < TURN : !old.stale) return old;
     }

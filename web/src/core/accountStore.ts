@@ -1,4 +1,4 @@
-import { hasRemovedAccountKind, type AccountDelta, type AccountDisplayGroup, type AccountKey, type AccountSnapshot } from '@cosyee/shared';
+import { QUOTA_SAMPLE_TTL_MS, hasRemovedAccountKind, type AccountDelta, type AccountDisplayGroup, type AccountKey, type AccountSnapshot } from '@cosyee/shared';
 
 const accountKey = ({ family, id }: AccountKey) => `${family}:${id}`;
 const groupKey = ({ family, groupId }: Pick<AccountDisplayGroup, 'family' | 'groupId'>) => `${family}:${groupId}`;
@@ -299,7 +299,7 @@ const deadlines = new WeakMap<Sample, { source: Row['unifiedQuota']; credits: bo
 function sampleDeadlines(sample: Sample & { fetchedAt: number }, row: Row, credits: boolean) {
   const cached = deadlines.get(sample);
   if (cached && cached.source === row.unifiedQuota && cached.credits === credits) return cached;
-  let expires = sample.fetchedAt + 15 * 60_000;
+  let expires = sample.fetchedAt + QUOTA_SAMPLE_TTL_MS;
   let reset = Infinity;
   const consider = (time?: number | null) => {
     if (time != null && time < reset) reset = time;

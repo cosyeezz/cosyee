@@ -92,10 +92,10 @@ function cleanObservation(family: AccountFamily, o: AccountObservation): Account
     expiresAt: natural(o.login?.expiresAt) ?? null,
   };
   clean.origin = origin(o.origin);
-  if (natural(o.fullFailureAt) !== undefined) clean.fullFailureAt = o.fullFailureAt;
   if (o.walletCredential) clean.walletCredential = o.walletCredential;
   if (accountSource(family).parseQuota) {
     clean.quota = quotaState<QuotaValue>(o.quota, clean.quota.value);
+    if (natural(o.fullFailureAt) !== undefined) clean.quota.fullFailureAt = o.fullFailureAt;
   }
   if (clean.credits && o.credits) clean.credits = quotaState(o.credits, clean.credits.value);
   return clean;
@@ -571,10 +571,6 @@ export class AccountSnapshotIndex {
   previousUsage(key: AccountKey) {
     const value = this.records.get(keyOf(key))?.observation?.quota.value;
     return value && 'info' in value && 'limits' in value.info ? value.info : null;
-  }
-
-  fullFailureAt(key: AccountKey) {
-    return this.records.get(keyOf(key))?.observation?.fullFailureAt;
   }
 
   /** 单行展示，隐藏、重复和已移除的账号均不可见。 */

@@ -53,6 +53,7 @@ function codexQuota(at: number, planType: string, short: number, week: number) {
 
 export function withMockQuota(row: MockRow): AccountRow {
   const { value: _value, ...quota } = row.quota;
+  if (quota.fetchedAt !== null && quota.fullAt === undefined) quota.fullAt = quota.fetchedAt;
   const unifiedQuota = mockQuota(row);
   if ('provider' in row) return { ...row, quota: unavailable, unifiedQuota };
   if ('credits' in row) {

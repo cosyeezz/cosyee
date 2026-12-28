@@ -100,11 +100,15 @@ it('完整样本满十五分钟不再推荐，保留历史窗口', () => {
 });
 
 it('完整成功超时仍可推荐，完整失败后收到局部事件仍不可推荐', () => {
-  const { db, service, at } = fixture();
+  const { db, service, accounts, at } = fixture();
   expect(service.peek(key)).toMatchObject({ stale: true, querySucceeded: true });
   db.write([{ op: 'observe', key, generation: 1, value: { at: at + 1, quotaFailed: true } }]);
   service.noteClaudeEvent(key.id, event, at + 2, 1);
   expect(service.peek(key)).toMatchObject({ sampledAt: at + 2, querySucceeded: false });
+  expect(accounts.quotaSource(key)?.row.quota).toMatchObject({ status: 'ok', fullAt: at, fullFailureAt: at + 1 });
+  db.write([{ op: 'observe', key, generation: 1, value: { at: at + 3, quota: { kind: 'claude', info: sample(at + 3) } } }]);
+  expect(accounts.quotaSource(key)?.row.quota).not.toHaveProperty('fullFailureAt');
+  expect(service.peek(key).querySucceeded).toBe(true);
 });
 
 it.each([-1, 0, 1])('普通读取按完整采样后 60 秒刷新，偏移 %i 毫秒', async offset => {

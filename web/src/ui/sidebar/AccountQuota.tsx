@@ -45,6 +45,7 @@ export type KiroBalanceState = { status: 'loading' } | { status: 'ok'; info: Kir
 /** 一个额度窗口 */
 export interface QuotaWindow {
   key: string;
+  adviceUntil?: number;
   /** 进度条左边的短名：5h / 本周 / 本月 / 模型名 */
   label: string;
   percent: number | null;
@@ -116,7 +117,8 @@ export function quotaDecision(ws: readonly QuotaWindow[], now: number) {
 }
 
 export function liveQuotaWindows(ws: readonly QuotaWindow[], now: number) {
-  return ws.filter(w => !('unavailableReason' in w && w.unavailableReason) && !isQuotaWindowExpired(w.resetsAt, now));
+  return ws.filter(w => (w.adviceUntil === undefined || now < w.adviceUntil)
+    && !('unavailableReason' in w && w.unavailableReason) && !isQuotaWindowExpired(w.resetsAt, now));
 }
 
 /** 同一行另选展示子集时复用已过滤的窗口。 */

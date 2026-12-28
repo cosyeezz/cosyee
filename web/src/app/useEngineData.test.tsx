@@ -59,12 +59,29 @@ describe('useEngineAccountLists', () => {
     }
   });
 
+  it('完整失败后局部成功不恢复推荐，重新完整成功后只在有效期内推荐', () => {
+    const at = Date.now();
+    const window = { key: 'weekly', kind: 'weekly' as const, label: '本周', usedPercent: 42, sampledAt: at, resetsAt: null,
+      severity: 'normal' as const, rejected: false, unavailableReason: null };
+    const out = lists(['failed', 'recovered', 'partial'].map(id => ({
+      ...common(id), family: 'claude', name: id, subscribedAt: null,
+      quota: { status: 'ok', checkedAt: at, fetchedAt: at, fullAt: id === 'partial' ? null : id === 'failed' ? at - 2 : at,
+        ...(id === 'failed' && { fullFailureAt: at - 1 }) },
+      unifiedQuota: { family: 'claude', windows: [window], sampledAt: at, unavailableReason: null },
+    })));
+    const pick = (id: string, now: number) => recommendAccount([{ id, quota: out.claude?.quotas?.[id] }], null, now);
+    expect.soft(pick('failed', at)).toBeNull();
+    expect.soft(pick('partial', at)).toBeNull();
+    expect(pick('recovered', at)).toBe('recovered');
+    expect(pick('recovered', at + 900_000)).toBeNull();
+  });
+
   it('一个窗口到点只排除该窗口，其余窗口照常参与换号', () => {
     const at = Date.now();
     const live = { key: 'weekly', kind: 'weekly' as const, label: '本周', usedPercent: 95, sampledAt: at, resetsAt: at + 60_000,
       severity: 'critical' as const, rejected: false, unavailableReason: null };
     const due = { ...live, key: 'session', kind: 'session' as const, label: '5h', usedPercent: 100, resetsAt: at - 1, unavailableReason: 'expired' as const };
-    const quota = { status: 'resetPending' as const, checkedAt: at, fetchedAt: at };
+    const quota = { status: 'resetPending' as const, checkedAt: at, fetchedAt: at, fullAt: at };
     const out = lists([
       { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: quota,
         unifiedQuota: { family: 'codex', windows: [due, live], sampledAt: at, unavailableReason: null } },
