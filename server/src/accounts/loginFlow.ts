@@ -379,6 +379,7 @@ interface InternalFlow {
   commitTimedOutOnDispose: boolean;
   /** 提交锁：进入后取消/超时不再破坏已提交状态，并发确认复用同一 Promise */
   committing: boolean;
+  directoryCheck?: { cancelled: boolean };
   commitPromise: Promise<void> | null;
   failPromise: Promise<void> | null;
   terminalRecorded: boolean;
@@ -722,7 +723,8 @@ export class LoginFlowManager {
     if (isTerminal(flow.status)) {
       return this.toView(flow);
     }
-    // 已经进入提交临界区时不再中断：提交成功就以成功为准，没提交成（含占用中退回确认页）再取消
+    // 等待目录结果时尚未写库，可取消并由提交路径回滚绑定；实际写入后以提交结果为准。
+    if (flow.directoryCheck) flow.directoryCheck.cancelled = true;
     if (flow.committing && flow.commitPromise) {
       await flow.commitPromise.catch(() => {});
     }
@@ -1196,7 +1198,14 @@ export class LoginFlowManager {
           async () => {
             // 绑定写入可能跨过关闭超时，先回滚，不能再等待一次目录 I/O。
             assertCommitAllowed();
-            const directoryPlace = flow.mode === 'relogin' ? undefined : await verifyDirectoryPlace(flow.kind, dir);
+            let directoryPlace: DirectoryPlace | undefined;
+            if (flow.mode !== 'relogin') {
+              const check = { cancelled: false };
+              flow.directoryCheck = check;
+              try { directoryPlace = await verifyDirectoryPlace(flow.kind, dir); }
+              finally { flow.directoryCheck = undefined; }
+              if (check.cancelled) throw fault('CONFLICT', '用户已取消登录');
+            }
             const committed: { id: string | null } = { id: null };
             const commit = (): void => {
               if (committed.id !== null) throw fault('INTERNAL', '同一次登录不能重复写入账号库');
