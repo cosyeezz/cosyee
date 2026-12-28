@@ -344,6 +344,8 @@ it('别名实际归属与明确选择冲突时保留位置，拒绝换号和采�
   const target = { ...key, id: 'conflict' };
   db.write([{ op: 'add', family: target.family, place: 'host', account: { id: target.id, dir: alias, label: '', createdAt: 1 } }]);
   await vi.waitFor(() => expect(db.get(target)).toMatchObject({ place: 'host', directoryPlace: 'vm' }));
+  expect(db.placeOf(target)).toBe('host');
+  expect(db.placeOf(target, true)).toBeNull();
   expect(main.validateTarget(target.id).ok).toBe(false);
   expect(quotaBinding(db.get(target)!)).toBeUndefined();
   expect((await quota.get(target, { refresh: true })).querySucceeded).toBe(false);

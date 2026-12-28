@@ -58,4 +58,5 @@ paths:
 ## 关键变更
 
 - 账号变更按项发布，登录进度、额度、模型和委派候选各按自己的时机更新。排查旧值先对照账号键、代次、采样时间和对应版本线，不用一次全列表刷新掩盖缺口。
+- 目录归属（`directory_place`）：新增账号和旧库缺值行异步解析真实路径，包括 junction；与用户选定的 `place` 分存。实测冲突时不改选择，运行路由按位置不可用处理；登记和路由通知同一事务提交，不清除历史观测。实测一致时不重推等价行。
 - 账号位置（`place` 列与 `route.ts`）：`accounts` 表新增可空列 `place`（`'host' | 'vm'`，保持 `user_version=1` 兼容旧版只读校验；旧 v1 库在带 `expectedMigrationId` 重开时按需补列），`AccountDatabase` 与 `AccountService` 提供 `placeOf`（账号不存在或已移除返回 `undefined`，存在但未填位置返回 `null`） / `setPlace` / `seedPlaces` / `onPlaceChange`，`rollbackOf` / `importLegacy` 仅在非空时携带 `places` 以兼容旧备份（`mergeAccountRollback` 返回的 `state` 不带 `places`，位置数据保留在 `rollback.places`）。`server/src/accounts/route.ts` 的 `createRouteResolver` 实现按账号解析运行位置（`RouteResolver`）。

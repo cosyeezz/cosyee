@@ -35,6 +35,7 @@ export type NodeBindingStatus = 'none' | 'node' | 'unreadable';
 export interface DisplayGroup extends AccountKey { name: string; position: number }
 /** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
 export interface AccountRecord extends AccountKey {
+  /** 仅在实测归属与所选位置不同时附带，避免异步确认同一位置引起快照变化。 */
   directoryPlace?: DirectoryPlace;
   dir: string | null;
   label: string;
@@ -432,13 +433,19 @@ export class AccountDatabase {
       const actual = await resolveDirectoryPlace(kindOfRecord(row), dir);
       if (this.closed || !actual) return;
       const key = { family, id };
-      const current = this.one('SELECT place FROM accounts WHERE family=? AND id=? AND dir=? AND removed IS NULL AND directory_place IS NULL', family, id, dir);
-      if (!current) return;
-      const correct = inferred && current.place === place && actual === 'vm' && place !== actual;
-      this.run('UPDATE accounts SET directory_place=? WHERE family=? AND id=?', actual, family, id);
-      if (correct) this.setPlace(key, actual);
-      else if (current.place && actual !== current.place) this.write([{ op: 'invalidate', key }]);
-    }).catch(() => { /* 关闭期间不提交目录核验结果。 */ });
+      this.commit([], undefined, affected => {
+        const current = this.one('SELECT place FROM accounts WHERE family=? AND id=? AND dir=? AND removed IS NULL AND directory_place IS NULL', family, id, dir);
+        if (!current) return;
+        const correct = inferred && (current.place ?? undefined) === place && actual === 'vm' && place !== actual;
+        this.run('UPDATE accounts SET directory_place=? WHERE family=? AND id=?', actual, family, id);
+        if (actual === current.place) return;
+        if (correct) this.apply({ op: 'place', key, place: actual }, affected);
+        else if (current.place) {
+          affected.touch(key);
+          affected.touchPlace(key);
+        }
+      });
+    }).catch(() => { if (!this.closed) console.warn('账号目录归属核验未能提交'); });
   }
 
   close(): void {
@@ -536,10 +543,11 @@ export class AccountDatabase {
     return this.transaction(false, () => this.readAccounts(validKey(key))[0]);
   }
   /** 账号不存在或已移除返回 undefined；存在但未设位置返回 null；已设位置返回 'host' | 'vm'，不隐式兜底。 */
-  placeOf(key: AccountKey): AccountPlace | null | undefined {
+  placeOf(key: AccountKey, forRun = false): AccountPlace | null | undefined {
     const { family, id } = validKey(key);
-    const row = this.one('SELECT place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
+    const row = this.one('SELECT place,directory_place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
     if (!row) return undefined;
+    if (forRun && row.directory_place && row.directory_place !== row.place) return null;
     return row.place === 'host' || row.place === 'vm' ? row.place : null;
   }
   setPlace(key: AccountKey, place: AccountPlace): AccountCommit | null {
@@ -715,10 +723,15 @@ export class AccountDatabase {
 
   /** 批内同步执行，失败整体回滚。旧代次/非更新观测、相同值不产生版本或通知。 */
   write(changes: readonly AccountChange[], expectedRevision?: number): AccountCommit | null {
+    return this.commit(changes, expectedRevision);
+  }
+
+  private commit(changes: readonly AccountChange[], expectedRevision?: number, verify?: (affected: Affected) => void) {
     const event = this.transaction(true, () => {
       const revision = this.revision;
       check(expectedRevision === undefined || expectedRevision === revision);
       const affected = new Affected();
+      verify?.(affected);
       // 投影针对本批最终状态，不能把同批后续已移除或换代的键发给渲染层。
       let projections: Extract<AccountChange, { op: 'invalidateProjection' }>[] | undefined;
       for (const change of changes) {
