@@ -106,6 +106,27 @@ it('真实 SQLite：1/20/100/1000 行目录和置顶的标题、互动、信箱 
   } finally { changes.dispose(); store.close(); db.close(); accountDb.close(); }
 }, 240000);
 
+it.each(['shared', undefined])('跨引擎同编号账号的目录状态与单行一致（绑定账号：%s）', async accountId => {
+  const { open, write } = directoryFixture();
+  write('a', 0, [question('a')]);
+  write('b', 1, [question('b')]);
+  const engineOf = (id: string) => id === 'a' ? 'claude' as const : 'codex' as const;
+  const { sessions } = open({
+    engineOf,
+    accountBinding: id => ({ engine: engineOf(id), accountId }),
+    accountOf: id => accountId ?? `${engineOf(id)}-default`,
+    accountMissingOf: id => engineOf(id) === 'codex',
+  });
+  const rows = await sessions.list(cwd);
+  expect(rows).toHaveLength(2);
+  for (const [id, engine] of [['a', 'claude'], ['b', 'codex']] as const) {
+    const single = await sessions.get(id, cwd);
+    expect(single).toMatchObject({ id, engine, account: accountId ?? `${engine}-default` });
+    expect(single?.accountMissing).toBe(engine === 'codex' ? true : undefined);
+    expect(rows.find(row => row.id === id)).toEqual(single);
+  }
+});
+
 it('1/20/100 个执行中置顶占位只批查一次互动', async () => {
   const { open } = directoryFixture();
   const db = new CollabDb(':memory:');
