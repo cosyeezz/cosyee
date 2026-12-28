@@ -489,8 +489,6 @@ export class AccountDatabase {
       if (actual === 'invalid') this.states.set(token, missing ? 'missing' : 'invalid');
       else this.states.delete(token);
       try {
-        // 后台核实不在事件循环上同步等待 SQLite 写锁。
-        this.db.exec('PRAGMA busy_timeout=0');
         this.commit([], undefined, affected => {
           const current = this.one('SELECT place,directory_place FROM accounts WHERE family=? AND id=? AND dir=? AND removed IS NULL', family, id, dir);
           if (!current) return;
@@ -502,14 +500,14 @@ export class AccountDatabase {
           }
           affected.touch(key);
           affected.touchPlace(key);
-        });
+        }, true);
         if (active()) this.owners.delete(token);
       } catch {
         if (!active()) return;
         this.states.set(token, 'invalid');
         this.retries.set(token, setTimeout(() => save(actual), delay).unref());
         delay = Math.min(delay * 2, 30_000);
-      } finally { if (!this.closed) this.db.exec('PRAGMA busy_timeout=5000'); }
+      }
     };
     let start!: () => void;
     const slot = new Promise<void>(resolve => { start = () => { this.running.add(task); this.resolving++; resolve(); }; });
@@ -836,8 +834,8 @@ export class AccountDatabase {
     return this.commit(changes, expectedRevision);
   }
 
-  private commit(changes: readonly AccountChange[], expectedRevision?: number, verify?: (affected: Affected) => void) {
-    const event = this.transaction(true, () => {
+  private commit(changes: readonly AccountChange[], expectedRevision?: number, verify?: (affected: Affected) => void, noWait = false) {
+    const apply = () => {
       const revision = this.revision;
       check(expectedRevision === undefined || expectedRevision === revision);
       const affected = new Affected();
@@ -852,7 +850,15 @@ export class AccountDatabase {
       const event = affected.event(natural(revision + 1));
       if (event) check(this.run('UPDATE metadata SET revision=? WHERE singleton=1', event.revision));
       return event;
-    });
+    };
+    // 仅后台核验事务不等写锁；同步监听器重入前必须恢复普通写入的等待时间。
+    let event: ReturnType<typeof apply>;
+    try {
+      if (noWait) this.db.exec('PRAGMA busy_timeout=0');
+      event = this.transaction(true, apply);
+    } finally {
+      if (noWait && !this.closed) this.db.exec('PRAGMA busy_timeout=5000');
+    }
     if (event && this.rollbackBatch) {
       this.rollbackBatch.current = false;
       this.rollbackBatch = undefined;

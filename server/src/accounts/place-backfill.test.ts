@@ -28,6 +28,31 @@ function openDb(): AccountDatabase {
   return db;
 }
 
+it('目录核验提交前不等锁，通知监听器重入时恢复正常等待', async () => {
+  const dir = makeTempHome(), db = openDb();
+  const key = { family: 'claude', id: 'probe' } as const;
+  const sql = (db as unknown as { db: import('node:sqlite').DatabaseSync }).db;
+  const timeout = () => sql.prepare('PRAGMA busy_timeout').get()?.timeout;
+  db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+  const waits: unknown[] = [], begins: unknown[] = [];
+  const exec = sql.exec.bind(sql);
+  const spy = vi.spyOn(sql, 'exec').mockImplementation(statement => {
+    if (statement === 'BEGIN IMMEDIATE') begins.push(timeout());
+    exec(statement);
+  });
+  const off = db.subscribe(() => {
+    off();
+    waits.push(timeout());
+    db.setPlace(key, 'vm');
+  });
+  await db.directoriesReady();
+  spy.mockRestore();
+  expect(waits).toEqual([5000]);
+  expect(begins).toEqual([0, 5000]);
+  expect(db.selectedPlace(key)).toBe('vm');
+  expect(timeout()).toBe(5000);
+});
+
 /** 模拟历史旧库中 place 为 NULL 的未填充行 */
 function clearPlacesForBackfill(db: AccountDatabase): void {
   (db as unknown as { db: { exec(sql: string): void } }).db.exec('UPDATE accounts SET place = NULL');
