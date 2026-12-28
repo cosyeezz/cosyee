@@ -550,7 +550,7 @@ export function ConversationView({
   }, []);
 
   // 每条用户消息一个固定引用的分支回调（UserMessage / TurnItem 按引用比较，每次新建会让所有轮重渲染）。
-  // 有 userId（消息 uuid）的都能分支：插话按它的 queued_command 附件截断，第一轮由上层开空白新会话
+  // 第一轮由上层开空白新会话，插话不是独立的开轮消息。
   const forkRef = useRef(onFork);
   forkRef.current = onFork;
   const firstId = turnOffset === 0 ? allTurns[0]?.id : undefined;

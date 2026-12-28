@@ -109,7 +109,7 @@ describe('主会话轮末额度', () => {
     const baseRevision = accountStore.getSnapshot()!.revision;
     return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [{ ...row, unifiedQuota: mockQuota(row) }], removals: [] } });
   };
-  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false) {
+  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false, entries: unknown[] = []) {
     vi.setSystemTime(now);
     localStorage.clear();
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
@@ -133,7 +133,7 @@ describe('主会话轮末额度', () => {
         { ...session, ...overrides }, { ...session, id: 's2', lastActiveAt: at - 1 },
       ] : []);
       if (url === '/api/pins' || url === '/api/deleted') return Response.json([]);
-      if (url.includes('/history?')) return Response.json({ entries: [] });
+      if (url.includes('/history?')) return Response.json({ entries });
       if (url.includes('/activity?')) return Response.json(sampleActivity('mock'));
       if (url.includes('/subagent-costs?')) return Response.json({ items: [] });
       if (url === '/api/proxy/status') return Response.json({ readiness: { state: 'off', since: 0 } });
@@ -158,6 +158,17 @@ describe('主会话轮末额度', () => {
     const connections = WebSocket;
     vi.unstubAllGlobals();
     expect(connections).not.toHaveBeenCalled();
+  });
+
+  it('回退候选只保留开轮消息，不显示转录插话', async () => {
+    const composer = vi.spyOn(Composer as typeof Composer & { render: typeof Composer }, 'render');
+    const conversation = vi.spyOn(flow, 'ConversationView');
+    await mount([claude()], { engine: 'claude' }, 'claude', false, [
+      { type: 'user', uuid: 'base', message: { role: 'user', content: '开轮' } },
+      { type: 'attachment', uuid: 'q', parentUuid: 'base', attachment: { type: 'queued_command', commandMode: 'prompt', source_uuid: 'more', prompt: '插话' } },
+    ]);
+    expect(conversation.mock.calls.at(-1)![0].turns.some(t => t.steer && t.userId === 'more')).toBe(true);
+    expect(composer.mock.calls.at(-1)![0].rewindTargets).toEqual([{ id: 'base', text: '开轮' }]);
   });
 
   it.each([
