@@ -135,15 +135,15 @@ describe('Composer 列表', () => {
   });
 
   it('列表续写后标签仍在，序列化包含 @"路径"', () => {
-    const m = mount();
-    act(() => m.ref.current!.restoreText('- 看 @"/a/b.ts"', 'replace'));
+    const m = mount({ sessionKey: 'md' });
+    act(() => m.ref.current!.restoreRejectedText('md', '- 看 @"/a/b.ts"', 'replace'));
     expect(m.ed().querySelector('.cz-chip')).not.toBeNull();
     const n = m.ed().textContent!.length;
     act(() => setSelectionOffsets(m.ed(), n));
     m.key('Enter', { shiftKey: true });
     expect(m.ed().querySelectorAll('.cz-chip').length).toBe(1);
     m.type('x'); // 破坏性输入后再发送前先还原一个带标签的内容
-    act(() => m.ref.current!.restoreText('- 看 @"/a/b.ts"', 'replace'));
+    act(() => m.ref.current!.restoreRejectedText('md', '- 看 @"/a/b.ts"', 'replace'));
     m.key('Enter');
     expect(m.onSend).toHaveBeenCalledTimes(1);
     expect(m.onSend.mock.calls[0][0]).toContain('/a/b.ts');
@@ -153,8 +153,8 @@ describe('Composer 列表', () => {
 describe('Composer 删除标签', () => {
   // 着色后标签包在 .cz-md-line 里，不是编辑区的直接子节点
   const withChip = () => {
-    const m = mount();
-    act(() => m.ref.current!.restoreText('看 @"/a/b.png" 尾', 'replace'));
+    const m = mount({ sessionKey: 'png' });
+    act(() => m.ref.current!.restoreRejectedText('png', '看 @"/a/b.png" 尾', 'replace'));
     const chip = m.ed().querySelector<HTMLElement>('.cz-chip')!;
     expect(chip.parentElement).not.toBe(m.ed());
     return m;

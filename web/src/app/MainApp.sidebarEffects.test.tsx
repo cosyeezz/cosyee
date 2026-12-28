@@ -21,7 +21,7 @@ import * as data from './useEngineData';
 import * as summaries from './useSessionSummaries';
 import * as agents from './useSubagents';
 import { EvolvePanel, type EvolvePanelProps } from '../ui/evolve/EvolvePanel';
-import { Composer } from '../ui/composer/Composer';
+import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import * as flow from '../ui/flow/ConversationView';
 import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
@@ -454,6 +454,85 @@ describe('主会话轮末额度', () => {
     await act(async () => { context.props.children.props.evolve!.onOpen!(); });
     return vi.mocked(EvolvePanel).mock.calls.at(-1)![0];
   }
+
+  const editorText = () => host.querySelector('[contenteditable]')!.textContent;
+  async function editing(noSession = false) {
+    const props = watchComposer();
+    await mount([claude()], {}, 'claude', noSession); await tick(5000);
+    const render = vi.mocked((Composer as typeof Composer & { render: (props: unknown, ref: { current: ComposerHandle }) => unknown }).render);
+    const editor = () => render.mock.calls.at(-1)![1].current;
+    act(() => editor().appendText('原稿'));
+    return { props, editor };
+  }
+
+  it('输入框操作归属：未选会话时提交仍在原目录新建，不抢新选择', async () => {
+    const { editor } = await editing(true);
+    expect(side().currentSessionId).toBeNull();
+    act(() => { side().onSelectSession('s2'); editor().submit(); });
+    expect(sends()).toMatchObject([{ isNew: true, cwd: '/mock', text: '原稿' }]);
+    expect(sends()[0].sessionId).not.toBe('s2');
+    expect(side().currentSessionId).toBe('s2');
+    expect(editorText()).toBe('');
+  });
+
+  it.each(['切换后提交', '先改模型', '旧菜单'])('输入框操作归属：%s', async path => {
+    const { props, editor } = await editing();
+    const old = props();
+    act(() => {
+      if (path !== '先改模型') side().onSelectSession('s2');
+      if (path !== '切换后提交') old.onConfigChange({ ...old.config, model: 'opus' });
+      if (path !== '旧菜单') editor().submit();
+    });
+    if (path !== '先改模型') {
+      expect(side().currentSessionId).toBe('s2');
+      expect(props().config.model).toBe('sonnet');
+      expect(editorText()).toBe('');
+      await act(async () => side().onSelectSession('s1'));
+      await tick(2000);
+    }
+    if (path === '旧菜单') {
+      expect(socket.send).toHaveBeenCalledWith(expect.objectContaining({ t: 'config', sessionId: 's1', config: expect.objectContaining({ model: 'opus' }) }));
+      expect(editorText()).toBe('原稿');
+      act(() => editor().submit());
+    }
+    expect(sends()).toMatchObject([
+      { sessionId: 's1', text: '原稿', config: { model: path === '切换后提交' ? 'sonnet' : 'opus' } },
+    ]);
+    expect(editorText()).toBe('');
+  });
+
+  it('恢复原文归属：切换后提交计划修改，失效回执只恢复到原会话', async () => {
+    const { editor } = await editing();
+    await emit({ t: 'prompts', sessionId: 's1', items: [{ kind: 'plan', id: 'p', plan: '步骤', at }] });
+    act(() => { side().onSelectSession('s2'); editor().submit(); });
+    const sent = vi.mocked(socket.send).mock.calls.map(([m]) => m).find(m => m.t === 'prompt.reply');
+    expect(sent).toMatchObject({ sessionId: 's1', id: 'p', reply: { kind: 'revise', feedback: '原稿' } });
+    await emit({ t: 'prompt.reply.result', sessionId: 's1', id: 'p', reqId: sent!.reqId, ok: false, reason: 'stale' });
+    expect(editorText()).toBe('');
+    await act(async () => side().onSelectSession('s1'));
+    await tick(2000);
+    expect(editorText()).toBe('原稿');
+  });
+
+  it.each(['新会话撤回', '旧会话撤回', '旧会话回退'])('恢复原文归属：%s', async path => {
+    const { props } = await editing();
+    const rewind = path === '旧会话回退';
+    const sessionId = path === '新会话撤回' ? 's2' : 's1';
+    if (rewind) props().onRewind!('u');
+    else props().onQueueCancel!('q');
+    const request = vi.mocked(socket.send).mock.calls.at(-1)![0];
+    const result: ServerMsg = request.t === 'rewind'
+      ? { t: 'rewind.result', sessionId, reqId: request.reqId, targetId: 'u', ok: true, prefillText: '恢复' }
+      : { t: 'queue.cancelled', sessionId, id: 'q', ok: true, text: '恢复' };
+    act(() => {
+      side().onSelectSession('s2');
+      for (const fn of listeners) fn(result);
+    });
+    expect(editorText()).toBe(sessionId === 's2' ? '恢复' : '');
+    await act(async () => side().onSelectSession('s1'));
+    await tick(2000);
+    expect(editorText()).toBe(rewind ? '恢复' : sessionId === 's1' ? '原稿\n恢复' : '原稿');
+  });
 
   const modes = ['dock', 'full'];
   const restoredPanel = () => host.querySelector('[role="dialog"][data-tab="skills"][data-target="skill:review"]');

@@ -30,15 +30,23 @@ function acceptedIds(m: ServerMsg): string[] {
  * 断线、通用 error、投递未确认和接收后执行失败都不恢复，否则用户可能重复发送。
  */
 export function createRejectedSends(limit = LIMIT) {
-  const entries = new Map<string, Entry>();
+  type Recovery = { sessionId: string; text: string; how: 'append' | 'replace'; rejected: true };
+  const entries = new Map<string | symbol, Entry | Recovery>();
+  const trim = () => {
+    if (entries.size <= limit) return;
+    const oldest = [...entries].find(([, e]) => !e.rejected) ?? [...entries][0]!;
+    entries.delete(oldest[0]);
+  };
   return {
     record(entry: Omit<Entry, 'rejected'>): void {
       if (!entry.text.trim()) return;
       entries.set(keyOf(entry.sessionId, entry.id), { ...entry, rejected: false });
-      if (entries.size <= limit) return;
-      // 先丢没有结果的旧记录，已拒发待恢复的尽量留着。
-      const oldest = [...entries].find(([, e]) => !e.rejected) ?? [...entries][0]!;
-      entries.delete(oldest[0]);
+      trim();
+    },
+    /** 主动撤回、回退和失效回复也可能要等对应输入框挂载。 */
+    recover(sessionId: string, text: string, how: Recovery['how']) {
+      entries.set(Symbol(), { sessionId, text, how, rejected: true });
+      trim();
     },
     /** 处理一条服务端消息；刚被拒发时返回对应记录 */
     handle(m: ServerMsg): Entry | undefined {
@@ -59,11 +67,11 @@ export function createRejectedSends(limit = LIMIT) {
       return undefined;
     },
     /** 把该会话被拒的原文按发送顺序写回；restore 返回 false（未挂载、禁用、输入法组合中）时留待下次 */
-    flush(sessionId: string | null | undefined, restore: (sessionId: string, text: string) => boolean): void {
+    flush(sessionId: string | null | undefined, restore: (sessionId: string, text: string, how?: Recovery['how']) => boolean): void {
       if (!sessionId || !entries.size) return;
       for (const [key, entry] of entries) {
         if (entry.sessionId !== sessionId || !entry.rejected) continue;
-        if (!restore(sessionId, entry.text)) return;
+        if (!restore(sessionId, entry.text, 'how' in entry ? entry.how : undefined)) return;
         entries.delete(key);
       }
     },
