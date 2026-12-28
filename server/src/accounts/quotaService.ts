@@ -53,10 +53,10 @@ export class QuotaService {
     return { ...snapshot, stale, querySucceeded };
   }
 
-  private candidate(key: AccountKey, proofs?: Set<object>): Result {
+  private candidate(key: AccountKey, proofs?: Map<string, object>): Result {
     const source = this.accounts.quotaSource(key, true);
     const result = this.read(key, source);
-    if (source?.isolated && !(source.verified && proofs?.has(source.verified))) result.querySucceeded = false;
+    if (source?.isolated && !(source.verified && proofs?.get(key.id) === source.verified)) result.querySucceeded = false;
     return result;
   }
 
@@ -64,17 +64,51 @@ export class QuotaService {
 
   /** 证明仅供本次选择使用；采样更换或下一次核对都会使旧证明失效。 */
   advice<T>(ids: string[], choose: (peek: (key: AccountKey) => Result) => T, update?: (result: T) => void): T | Promise<T> {
-    const proofs = new Set<object>();
+    const proofs = new Map<string, object>();
+    let last: string | undefined, expired = false;
+    const verify = (id: string, fresh: boolean) => {
+      if (fresh) proofs.delete(id);
+      return this.accounts.verifyIsolated({ family: claude.family, id }, fresh)?.catch(() => undefined).then(proof => {
+        last = id;
+        if (proof && !expired) proofs.set(id, proof);
+      });
+    };
     const checks: Promise<void>[] = [];
     for (const id of ids) {
-      const check = this.accounts.verifyIsolated({ family: claude.family, id });
-      if (check) checks.push(check.then(proof => { if (proof) proofs.add(proof); }, () => {}));
+      const check = verify(id, false);
+      if (check) checks.push(check);
     }
     const pick = () => choose(key => this.candidate(key, proofs));
     if (!checks.length) return pick();
+    const selected = (value: T) => value && typeof value === 'object' && 'account' in value
+      && typeof value.account === 'string' ? value.account : undefined;
+    let result: T;
+    const finish = async () => {
+      await Promise.all(checks);
+      if (expired) return;
+      result = pick();
+      if (checks.length === 1 || !proofs.size) return;
+      // 等待慢候选时，先完成的凭据可能已被原址改写。仅复核获选者，失效后再选。
+      let id = selected(result);
+      if (id !== undefined) {
+        while (id !== undefined && id !== last && proofs.has(id)) {
+          await verify(id, true);
+          if (expired) return;
+          result = pick();
+          if (proofs.has(id) && selected(result) !== id) proofs.delete(id);
+          id = selected(result);
+        }
+      } else {
+        await Promise.all([...proofs.keys()].filter(id => id !== last).map(id => verify(id, true)));
+        if (!expired) result = pick();
+      }
+    };
     let timer: NodeJS.Timeout;
-    const timeout = new Promise<void>(done => { timer = setTimeout(done, 5000); timer.unref(); });
-    const final = Promise.race([Promise.all(checks), timeout]).finally(() => clearTimeout(timer)).then(pick);
+    const timeout = new Promise<void>(done => {
+      timer = setTimeout(() => { expired = true; proofs.clear(); done(); }, 5000);
+      timer.unref();
+    });
+    const final = Promise.race([finish(), timeout]).then(() => expired ? pick() : result).finally(() => clearTimeout(timer));
     if (!update) return final;
     void final.then(update).catch(() => {});
     return pick();

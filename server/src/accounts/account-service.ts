@@ -357,12 +357,12 @@ export class AccountService implements AccountSnapshots {
     this.deps.db.write([{ op: 'observe', key: { family, id }, generation, value: { at: Date.now(), quotaBinding: null } }]);
   }
 
-  verifyIsolated(key: AccountKey) {
+  verifyIsolated(key: AccountKey, fresh = false) {
     const target = this.targets.get(token(key));
     const origin = target?.origin;
     const binding = target?.binding;
     if (!target || origin?.place !== 'vm' || origin.directoryPlace || !origin.dir || !binding?.startsWith('vm:')) return;
-    if (target.checking) return target.checking;
+    if (!fresh && target.checking) return target.checking;
     target.verified = undefined;
     const check: Promise<object | undefined> = isolatedBinding(origin.dir, target.identityHash).then(current => {
       if (this.available() && this.targets.get(token(key)) === target && target.checking === check) {

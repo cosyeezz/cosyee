@@ -724,6 +724,44 @@ it('别名实际归属与明确选择冲突时保留位置，拒绝换号和采�
   expect(usage).toHaveBeenCalledOnce();
 });
 
+it.each(['建议', '聚合'])('隔离批次等待慢候选期间改写凭据，不补发旧%s', async mode => {
+  const { accounts, quota, credential, web } = await subscription('隔离');
+  const slow = deferred<object | undefined>();
+  const verify = accounts.verifyIsolated.bind(accounts);
+  const calls = vi.spyOn(accounts, 'verifyIsolated').mockImplementation(k => k.id === 'slow' ? slow.promise : verify(k));
+  const update = deferred<boolean | { account: string } | null>();
+  expect(quota.advice([key.id, 'slow'], peek => peek(key).querySucceeded
+    ? mode === '建议' ? { account: key.id } : true : null, update.resolve)).toBeNull();
+  await vi.waitFor(() => expect(accounts.quotaSource(key)?.verified).toBeDefined());
+  credential('mid-batch');
+  slow.resolve(undefined);
+  expect(await update.promise).toBeNull();
+  expect(calls).toHaveBeenCalledTimes(3);
+  expect(web()).toBeNull();
+});
+
+it.each([false, true])('多候选仅重验早到的获选账号，五秒内重验超时=%s', async timeout => {
+  const { accounts, quota } = await subscription('隔离');
+  const slow = deferred<object>(), recheck = deferred<object>();
+  const verify = accounts.verifyIsolated.bind(accounts);
+  const calls = vi.spyOn(accounts, 'verifyIsolated');
+  const update = vi.fn();
+  const proof = await verify(key);
+  calls.mockImplementation((k, fresh) => k.id === 'slow' ? slow.promise : fresh ? recheck.promise : Promise.resolve(proof));
+  vi.useFakeTimers();
+  quota.advice([key.id, 'slow'], peek => peek(key).querySucceeded ? { account: key.id } : null, update);
+  await vi.advanceTimersByTimeAsync(4900);
+  slow.resolve({});
+  await vi.advanceTimersByTimeAsync(99);
+  expect(calls).toHaveBeenLastCalledWith(key, true);
+  expect(update).not.toHaveBeenCalled();
+  if (timeout) await vi.advanceTimersByTimeAsync(1);
+  recheck.resolve(proof!);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(update.mock.calls).toEqual([[timeout ? null : { account: key.id }]]);
+  expect(calls).toHaveBeenCalledTimes(3);
+});
+
 it('隔离停止建议立即显示，五秒超时不放行', async () => {
   const { quota } = await subscription('隔离');
   const gate = deferred<void>();
