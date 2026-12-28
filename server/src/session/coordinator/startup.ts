@@ -163,10 +163,7 @@ export class Startup extends Recovery {
         if (mailbox.isIsolated(id)) return;
         try { run(); }
         catch (error) {
-          // JSON 损坏仅隔离本会话；数据库、环境等其他故障仍由启动方重试。
-          if (!(error instanceof SyntaxError)) throw error;
-          this.drains.pendingFlows.delete(id);
-          mailbox.isolate(id);
+          this.isolate(id, error);
         }
       };
       for (const id of [...this.drains.pendingFlows.keys()]) isolating(id, () => this.drains.syncFlowHolds(id, false));

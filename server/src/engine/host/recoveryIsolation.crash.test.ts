@@ -64,6 +64,18 @@ it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', 
   }
 });
 
+it('仅有回执时所有状态均算受理，与信箱旧判断和启动占用一致', () => {
+  const { handoffs, mailbox } = boot().dual.local;
+  const saved = handoffs.prepare(handoffs.begin(source, 'r'), note, { ...CONFIG, engine: 'claude', account: 'a' }, 'turn')!;
+  expect(handoffs.accepted(saved)).toBe(false);
+  for (const state of ['reserved', 'confirmed', 'discarded', 'resent', 'withdrawn']) {
+    handoffs['db'].prepare('INSERT OR REPLACE INTO delivery_receipts(s,id,state) VALUES(?,?,?)').run(saved.targetS, saved.messageId, state);
+    expect(mailbox.messageState(saved.targetS!, saved.messageId!)).not.toBe('absent');
+    expect(handoffs.accepted(saved)).toBe(true);
+    expect(handoffs.occupied().has(source)).toBe(true);
+  }
+});
+
 it.each(['switch', 'fork', 'rewind', 'handoff'])('%s 意图损坏只隔离本会话', async kind => {
   const h = boot();
   await normal(h);

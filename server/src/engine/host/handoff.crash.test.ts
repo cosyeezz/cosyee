@@ -382,7 +382,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s æœªå
   let snapshot: string;
   if (point === 'diskLow' || point === 'readFail') {
     store['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN OLD.state!='writing' BEGIN SELECT RAISE(ABORT,'disk'); END");
-    if (point === 'readFail') vi.spyOn(h.dual.local.mailbox, 'messageState').mockImplementation(() => { throw Error('read'); });
+    if (point === 'readFail') vi.spyOn(store, 'accepted').mockImplementation(() => { throw Error('read'); });
     const send = vi.spyOn(h.manager, 'deliverSessionMessage');
     f.release();
     await until(() => !shown(h));

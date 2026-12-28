@@ -93,6 +93,16 @@ export class Recovery {
   constructor(protected readonly p: RecoveryPorts, protected readonly drains: Drains, protected readonly host: DrainPorts) {}
 
   hasPendingResume(id: string) { return this.pendingResume.has(id) || !!this.checks.get(id)?.timer; }
+  isolate(id: string, error: unknown) {
+    // 只有单会话 JSON 损坏可局部跳过，数据库和环境异常沿原路径上抛。
+    if (!(error instanceof SyntaxError)) throw error;
+    const { mailbox } = this.p.dual.local;
+    this.drains.pendingFlows.delete(id);
+    if (mailbox.isIsolated(id)) return;
+    mailbox.isolate(id);
+    this.p.dots.markUnread(id);
+  }
+
   busy(id: string) { return this.pendingResume.has(id) || this.running.has(id) || this.checks.has(id); }
 
   stopChanged(id: string) {

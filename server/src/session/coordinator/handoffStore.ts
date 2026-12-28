@@ -56,10 +56,13 @@ function settings({ engine, account, model, effort }: Target): Target {
   return { engine, account, model, effort };
 }
 
+// 原件消费后可能只剩编号或回执；撤回、丢弃也不能重新投递。
+const accepted = `EXISTS (SELECT 1 FROM inputs i WHERE i.s=target_s AND i.id=message_id)
+  OR EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=target_s AND r.id=message_id)`;
+
 function occupied(db: DatabaseSync) {
   const rows = db.prepare(`SELECT s FROM handoffs WHERE ${unfinished} AND kind='handoff'
-    AND (state IN ('writing','delivered') OR EXISTS (SELECT 1 FROM inputs i WHERE i.s=target_s AND i.id=message_id)
-      OR EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=target_s AND r.id=message_id))`).all();
+    AND (state IN ('writing','delivered') OR ${accepted})`).all();
   return new Set(rows.map(row => String(row.s)));
 }
 
@@ -75,6 +78,11 @@ export function readOccupied(file: string) {
 
 export class HandoffStore {
   occupied() { return occupied(this.db); }
+
+  accepted(record: HandoffRecord) {
+    return !!this.db.prepare(`SELECT 1 FROM (SELECT ? AS target_s, ? AS message_id) WHERE ${accepted}`)
+      .get(record.targetS, record.messageId);
+  }
 
   private readonly db: DatabaseSync;
 
@@ -138,9 +146,9 @@ export class HandoffStore {
     return this.update(expected, reason === 'interrupted' ? 'interrupted' : 'failed', { error: errors[reason] });
   }
 
-  advance(expected: Expected, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted') {
+  advance(expected: Expected, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted', keepDescription = false) {
     const { state } = expected;
-    if (state === 'delivered' && next === 'done') return this.update(expected, next, { description: null, error: null });
+    if (state === 'delivered' && next === 'done') return this.update(expected, next, { description: keepDescription ? undefined : null, error: null });
     if (state !== 'writing' && state !== 'prepared' && state !== 'delivering') throw new Error('交接已结束或等待确认');
     if (state === 'writing' && (next === 'failed' || next === 'interrupted')) {
       return this.failWriting(expected, next === 'failed' ? 'error' : next);
