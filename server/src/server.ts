@@ -2153,7 +2153,6 @@ async function assembleServer(
       owns: id => dual.local.store.get(id)?.kind === 'automation',
       legacy: createLegacyAgent(createLegacySessionPort({
         store: dual.local.store, manager,
-        peek: id => dual.local.registry.peekLocal(id),
         backendFor: id => delegateBackends[id],
       }), { toolkitCommand: scheduleCommand }),
       defaultModel: (backend, account) => backend === 'claude'

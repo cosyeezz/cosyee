@@ -2051,18 +2051,6 @@ export class Manager {
     }
   }
 
-  /** 只撤回指定消息或中断正在执行该消息的回合。 */
-  async cancelScheduledMessage(sessionId: string, msgId: string): Promise<void> {
-    const runner = this.runners.get(sessionId);
-    if ((await this.dual.local.mailbox.cancel(sessionId, msgId)).ok) return;
-    if (runner?.status !== 'running' && runner?.status !== 'starting') return;
-    const latest = runner.snapshot().events.slice().reverse().find((event) => (event as { type?: string } | null)?.type === 'cosyee_user');
-    if ((latest as { id?: string } | undefined)?.id === msgId) {
-      abortSessionSecretWaiters(sessionId);
-      runner.interrupt();
-    }
-  }
-
   /**
    * 绑定旧 Claude 会话的定时任务（新引擎）：在原会话里排一条无人值守消息。
    * 返回 unavailable 时确定没有投递。sent 时已交给会话（落库暂存或排队），release 归还账号占用。

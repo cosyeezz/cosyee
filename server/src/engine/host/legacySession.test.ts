@@ -60,12 +60,18 @@ function setup(cancelTimeoutMs?: number) {
     },
   };
   const released: string[] = [];
+  const cancelScheduledMessage = vi.fn(async (_sessionId: string, _messageId: string) => {});
+  const coordinator: LegacySessionDeps['manager']['coordinator'] = { async run(cmd, by) {
+    if (cmd.type !== 'stop' || !cmd.messageId || by.by !== 'schedule') throw new Error('定时撤回缺少消息编号');
+    await cancelScheduledMessage(cmd.sessionId, cmd.messageId);
+    return { status: 'done', stopped: 'unqueued' };
+  } };
   const manager = {
     deliverScheduledTurn: vi.fn(async (p: { runId: string }): Promise<Awaited<ReturnType<LegacySessionDeps['manager']['deliverScheduledTurn']>>> => {
       engine.accept(p.runId);
       return { state: 'sent', accountId: 'acc', release: () => released.push(p.runId) };
     }),
-    cancelScheduledMessage: vi.fn(async () => {}),
+    coordinator, cancelScheduledMessage,
     onTurnEnd: vi.fn((_s: string, cb: () => void) => { listeners.add(cb); return () => listeners.delete(cb); }),
   };
   const runs: BackendRunOptions[] = [];
@@ -81,7 +87,7 @@ function setup(cancelTimeoutMs?: number) {
     run: vi.fn(async (o: BackendRunOptions) => { runs.push(o); return runImpl(o); }),
   };
   const port = createLegacySessionPort({
-    store, manager, pollMs: 5, cancelTimeoutMs, peek: () => undefined,
+    store, manager, pollMs: 5, cancelTimeoutMs,
     backendFor: () => backend as unknown as NonNullable<ReturnType<LegacySessionDeps['backendFor']>>,
   });
   const accepted: (string | undefined)[] = [];
@@ -237,9 +243,9 @@ it.each(['已结束', '未结束', '再查抛错', '会话撤回抛错', '会话
     if (step === '会话撤回抛错') throw new Error('会话撤回失败');
     return false;
   }), state: () => ({}) };
-  const port = createLegacySessionPort({ store: t.store, manager: t.manager, backendFor: () => null,
-    peek: () => session as unknown as ReturnType<LegacySessionDeps['peek']> });
+  const port = createLegacySessionPort({ store: t.store, manager: t.manager, backendFor: () => null });
   t.manager.cancelScheduledMessage.mockImplementationOnce(async () => {
+    await session.unqueue();
     if (step.startsWith('会话')) return;
     if (step === '已结束') t.engine.end(t.engine.start('run-1'), 'ok', '完成');
     if (step === '再查抛错') vi.spyOn(t.store, 'turnOfMessage').mockImplementationOnce(() => { throw new Error('读库失败'); });
@@ -389,7 +395,6 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
     store,
     manager,
     backendFor: () => null,
-    peek: () => undefined,
   });
   const runAgent = createLegacyAgent(port, { toolkitCommand: 'cosyee-toolkit' });
   try {
@@ -429,7 +434,7 @@ it('Claude：投递前绑定文件不可读或损坏无法确认引擎时返回 
       accounts: { resolve: () => ({ id: 'acc', dir }), prepare: vi.fn(), boundAccount: () => 'acc' },
     });
     manager2['cwdOf'].set(sessionId, dir);
-    const port2 = createLegacySessionPort({ store: dual2.local.store, manager: manager2, backendFor: () => null, peek: () => undefined });
+    const port2 = createLegacySessionPort({ store: dual2.local.store, manager: manager2, backendFor: () => null });
     const runAgent2 = createLegacyAgent(port2, { toolkitCommand: 'cosyee-toolkit' });
     const res2 = await runAgent2(
       { kind: 'agent', prompt: '检查', cwd: dir, backend: 'claude', session: 'reuse', sessionId },
@@ -521,7 +526,7 @@ it('Claude：消息已收下但尚未进入等待阶段时中止，仍会撤回�
 it('Claude：消息交给会话后一直找不到，宽限后返回不明', async () => {
   const t = setup();
   let clock = 1_000;
-  const port = createLegacySessionPort({ store: t.store, manager: t.manager, pollMs: 5, peek: () => undefined,
+  const port = createLegacySessionPort({ store: t.store, manager: t.manager, pollMs: 5,
     backendFor: () => null, now: () => clock });
   t.manager.deliverScheduledTurn.mockResolvedValueOnce({ state: 'sent', accountId: 'acc', release: () => {} });
   const pending = port.run(t.request());

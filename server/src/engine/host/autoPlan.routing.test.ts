@@ -16,7 +16,7 @@ it.each(['codex', 'pi', 'agy'] as const)(
     stores.push(store);
     const manager: LegacySessionDeps['manager'] = {
       deliverScheduledTurn: vi.fn(async () => ({ state: 'unavailable' as const, cause: 'not-found' as const })),
-      cancelScheduledMessage: vi.fn(async () => {}),
+      coordinator: { run: vi.fn() },
       onTurnEnd: vi.fn(() => () => {}),
     };
     const runs: BackendRunOptions[] = [];
@@ -32,7 +32,6 @@ it.each(['codex', 'pi', 'agy'] as const)(
       store,
       manager,
       pollMs: 5,
-      peek: () => undefined,
       backendFor: id => (id === engine ? backend : null),
     });
     const req: LegacyTurnRequest = {
