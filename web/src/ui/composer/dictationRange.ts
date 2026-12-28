@@ -45,8 +45,9 @@ export class DictationRange {
     const delta = next.length - this.body.length;
     const { from: left, to: right } = target ?? inferEdit(this.body, next, caret);
     const { from, to } = this.span;
-    if (right <= from) this.span = { from: from + delta, to: to + delta };
-    else if (left < to) {
+    const adjacent = !target && left < right;
+    if (right < from || (!adjacent && right === from)) this.span = { from: from + delta, to: to + delta };
+    else if (left < to || (adjacent && left === to)) {
       const end = Math.max(right, to) + delta;
       this.span = { from: end, to: end };
       this.protectedPrefix = this.recognized;
