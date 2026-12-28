@@ -617,6 +617,12 @@ it.each([false, true])('别名初验失败重启保留推断与显式选择：%s
     await again.directoriesReady();
     expect(again.get(key)?.place).toBe(explicit ? 'host' : 'vm');
     expect(again.get(key)?.directoryPlace).toBe(explicit ? 'vm' : undefined);
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+    const check = new DatabaseSync(file, { readOnly: true });
+    try {
+      expect(check.prepare('SELECT directory_place FROM accounts WHERE family=? AND id=?').get(key.family, key.id)?.directory_place)
+        .toBe(explicit ? 'vm' : 'inferred:vm');
+    } finally { check.close(); }
   } finally { again.close(); }
 });
 
