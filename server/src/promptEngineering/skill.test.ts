@@ -53,6 +53,9 @@ describe('内置 cosyee:prompt-engineering', () => {
     const md = fs.readFileSync(path.join(target, 'SKILL.md'), 'utf8');
     expect(md).toMatch(/^---\nname: prompt-engineering\ndescription: /);
     expect(md).not.toContain('{{');
+    const body = promptEngineeringSkillMarkdown().split('\n---\n')[1]!.trim();
+    expect(md).toContain(body);
+    expect(body).not.toMatch(/(?:[A-Z]:[\\/]|\/Users\/|\/home\/)/i);
     expect(md).toMatch(/^description: .*涉及模型行为.*不用于通用提示词润色/m);
     for (const task of ['新增', '修改', '审查', '迁移分析']) expect(md).toContain(`**${task}**`);
     for (const doc of ['prompt-authoring-standard', 'prompt-engineering', 'delegation']) {
