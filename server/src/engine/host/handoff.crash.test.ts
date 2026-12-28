@@ -275,6 +275,63 @@ it.each([
   expect(log().filter(t => t === '排队甲')).toHaveLength(1);
 });
 
+it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeFail'])('%s 受理后断电：登记落盘才完成，两次重启不重投', async point => {
+  const h = await hello();
+  h.state.setSkillOptSession(SID, { target: 'skill:cosyee:hello', stage: 'struct' });
+  await h.state.idle();
+  await start(h);
+  await wrapping(h);
+  const active = h.manager.handoffs.active.get(SID)!;
+  const store = h.dual.local.handoffs;
+  const tail = point.endsWith('Tail');
+  if (tail) h.send('尾条');
+  let snapshot: string;
+  if (point === 'writeFail' || point === 'edited') {
+    const barrier = point === 'edited' ? vi.spyOn(active.jobs, 'flushPersist') : vi.spyOn(h.sessionStore, 'idle');
+    barrier.mockRejectedValueOnce(Error('disk'));
+    f.release();
+    await until(() => !shown(h));
+    expect(active.info.state).toBe('failed');
+    expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
+    const child = store.unfinished()[0]!.targetS!;
+    await idle(h, child);
+    if (point === 'edited') h.sessionStore.setConfig(child, { model: 'sonnet', effort: 'high' });
+    await h.state.idle();
+    snapshot = f.crash();
+  } else {
+    const copy = point === 'origin' ? f.crashAt(h.sessionStore, 'setOrigin', { before: true })
+      : point === 'ackTail' ? f.crashAt(active.jobs, 'ackNotification')
+      : f.crashAt(store, 'advance', { nth: point === 'done' ? 3 : 2, before: point === 'sentTail' });
+    f.release();
+    snapshot = await copy;
+  }
+  const child = active.toId!;
+  await h.close();
+  if (point !== 'edited' && point !== 'writeFail') f.clear();
+  for (let i = 0; i < 2; i++) {
+    const next = f.boot(snapshot, { manualMailbox: true });
+    const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+    await next.mainMailbox.start();
+    await until(() => !intent(next) && !shown(next));
+    expect(send).not.toHaveBeenCalled();
+    expect(next.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
+    expect.soft(next.sessionStore.originOf(child)).toEqual({ kind: 'handoff', sessionId: SID });
+    expect.soft(next.sessionStore.configOf(child)).toMatchObject({ model: 'sonnet', effort: point === 'edited' ? 'high' : 'low' });
+    expect.soft(next.sessionStore.boundClaudeAccount(child)).toBe('b');
+    expect.soft(next.state.getSkillOptSession(child)).toEqual(next.state.getSkillOptSession(SID));
+    if (!i && point !== 'edited' && point !== 'writeFail') {
+      await until(() => log().includes('新会话'));
+      await idle(next, child);
+      if (tail) { await until(() => log().includes('尾条')); await idle(next); }
+    }
+    await next.dual.local.mailbox.whenIdle(child);
+    expect(log().filter(t => t === '新会话')).toHaveLength(1);
+    if (tail) expect(log().filter(t => t === '尾条')).toHaveLength(1);
+    snapshot = f.crash();
+    await next.close();
+  }
+});
+
 it('新会话受理后抛错，断电重启只补确认', async () => {
   const h = await hello();
   await start(h);
