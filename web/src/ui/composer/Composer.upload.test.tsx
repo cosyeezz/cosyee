@@ -55,13 +55,14 @@ function mount(extra: Partial<ComposerProps>) {
       await Promise.resolve();
     });
   const enter = () => act(() => { ed().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
+  const block = (state: Partial<ComposerProps>) => act(() => root!.render(<Composer ref={ref} {...props} {...state} />));
   const switchTo = (key: string) => act(() => root!.render(<Composer ref={ref} {...props} sessionKey={key} />));
   const pasteImage = () => act(() => {
     const event = new Event('paste', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', { value: { files: [file('clip.png', 1, 'image/png')] } });
     ed().dispatchEvent(event);
   });
-  return { switchTo, pasteImage, onSend, pick, ref, ed, plus, input, sendBtn, pending, chips, choose, enter, host: host! };
+  return { block, switchTo, pasteImage, onSend, pick, ref, ed, plus, input, sendBtn, pending, chips, choose, enter, host: host! };
 }
 
 const file = (name: string, size = 10, type = 'text/plain') => {
@@ -81,6 +82,50 @@ afterEach(() => {
 });
 
 describe('会话发送保护', () => {
+  it.each(['lock', 'disabled'])('文件框打开后阻塞：%s', async mode => {
+    const u = controlledUpload();
+    const m = mount({ sessionKey: mode, remote: true, upload: u.upload });
+    const original = m.input()!;
+    act(() => m.plus().click());
+    act(() => document.querySelector<HTMLButtonElement>('.cz-menu__row')!.click());
+    m.block(mode === 'lock' ? { lock: '锁定' } : { disabled: true });
+    Object.defineProperty(original, 'files', { value: [file('a.txt')] });
+    await act(async () => { original.dispatchEvent(new Event('change', { bubbles: true })); });
+    expect(u.calls).toHaveLength(1);
+    await u.done(0);
+    expect(m.chips()).toHaveLength(0);
+    m.block({});
+    expect(m.input()).toBe(original);
+    expect(m.chips()).toHaveLength(1);
+  });
+
+  for (const image of [true, false]) it.each(['完成', '取消', '失败', '提前完成'])(`组字上传${image ? '图片' : '文件'}：%s`, async mode => {
+    const u = controlledUpload();
+    const m = mount({ remote: true, upload: u.upload, paste: (blob, progress) => u.upload(blob, 'clip.png', progress) });
+    act(() => m.ref.current!.appendText('原稿'));
+    const compose = (type: string) => act(() => { m.ed().dispatchEvent(new CompositionEvent(type, { bubbles: true })); });
+    compose('compositionstart');
+    const before = m.ed().innerHTML;
+    if (image) m.pasteImage();
+    else await m.choose([file('a.txt')]);
+    expect(m.ed().innerHTML).toBe(before);
+    expect(u.calls[0].progress).toBeTypeOf('function');
+    act(() => u.calls[0].progress!(0.42));
+    if (mode === '提前完成') await u.done(0, image);
+    expect(m.ed().innerHTML).toBe(before);
+    compose('compositionend');
+    if (mode !== '提前完成') {
+      expect(m.pending()[0].textContent).toContain('42%');
+      if (mode === '取消') act(() => m.pending()[0].remove());
+      if (mode === '失败') {
+        await act(async () => u.calls[0].reject(Error('上传异常')));
+        expect(m.host.textContent).toContain('上传异常');
+      } else await u.done(0, image);
+    }
+    expect(m.pending()).toHaveLength(0);
+    expect(m.chips()).toHaveLength(mode.endsWith('完成') ? 1 : 0);
+  });
+
   it('粘贴图片显示占位并阻止发送直到上传完成', async () => {
     const u = controlledUpload();
     writeSessionDraft('paste', { text: 'hello' });

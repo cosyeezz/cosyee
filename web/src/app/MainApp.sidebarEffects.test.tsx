@@ -341,7 +341,7 @@ describe('主会话轮末额度', () => {
     vi.spyOn(socket, 'onReconnect').mockImplementation(f => { reconnect.add(f); return () => reconnect.delete(f); });
     vi.spyOn(socket, 'onConnChange').mockImplementation(f => { connection.add(f); return () => connection.delete(f); });
     return async (v: boolean, first = false) => {
-      await act(async () => { if (v && !first) for (const f of reconnect) f(); for (const f of connection) f(v); });
+      await act(async () => { if (v && !first) for (const f of reconnect) f(); if (!v && first) for (const f of connection) f(true); for (const f of connection) f(v); });
       await flush();
     };
   }
@@ -606,6 +606,91 @@ describe('主会话轮末额度', () => {
     }
   });
 
+  async function dictating(fresh = false) {
+    const recorder = await import('../core/speech/recorder');
+    const stream = await import('../core/speech/sttStream');
+    vi.spyOn(recorder, 'micSupport').mockReturnValue({ ok: true });
+    vi.spyOn(recorder, 'openMic').mockResolvedValue({ rate: 16000, close() {}, resume() {}, alive: () => true });
+    vi.spyOn(stream, 'isSupported').mockReturnValue(true);
+    const start = vi.spyOn(stream, 'startSession').mockReturnValue({ active: true, sendPcm() {}, end() {}, cancel() {} });
+    const { editor } = await editing(fresh);
+    await clickComposer('语音输入');
+    return { editor, cb: start.mock.calls[0][0] };
+  }
+
+  it.each([
+    ['哈哈', 2, 2, '哈', '原稿哈最终'], ['哈哈', 3, 3, '哈', '原稿哈哈哈最终'],
+    ['哈哈', 4, 4, '哈', '原稿最终哈'], ['哈哈', 3, 4, '哈', '原稿哈哈最终'],
+    ['哈哈', 3, 3, '改', '原稿哈改哈最终'], ['😀😀', 4, 4, '😀', '原稿😀😀😀最终'],
+    ['临时', 2, 2, '临', '原稿临最终'], ['临时', 0, 4, '用户整段', '用户整段最终'],
+    ['临时', 3, 3, '改', '原稿临改时新改增结束'],
+  ] as const)('听写真实选区 %s %i-%i 输入 %s', async (word, from, to, data, expected) => {
+    const { cb } = await dictating();
+    act(() => cb.onPartial!(word, ''));
+    await clickComposer('正在听写，点击结束');
+    const edit = (a: number, b: number, text: string) => act(() => {
+      setSelectionOffsets(body(), a, b);
+      const range = window.getSelection()!.getRangeAt(0);
+      const event = { bubbles: true, inputType: 'insertText', data: text };
+      body().dispatchEvent(new InputEvent('beforeinput', event));
+      range.deleteContents();
+      const node = document.createTextNode(text);
+      range.insertNode(node);
+      window.getSelection()!.collapse(node, text.length);
+      body().dispatchEvent(new InputEvent('input', event));
+    });
+    edit(from, to, data);
+    if (expected.endsWith('结束')) {
+      act(() => cb.onPartial!('临时新增', ''));
+      edit(6, 6, '改');
+      act(() => cb.onFinal!('临时新增结束'));
+    } else act(() => cb.onFinal!('最终'));
+    expect([editorText(), readSessionDraft('s1').text]).toEqual([expected, expected]);
+  });
+
+  it.each(['同批', '下一批'])('匿名首发同批输入，最终识别在%s', async mode => {
+    const { editor, cb } = await dictating(true);
+    act(() => {
+      editor().submit();
+      editor().appendText('用户新稿');
+      if (mode === '同批') cb.onFinal!('最终');
+    });
+    if (mode === '下一批') act(() => cb.onFinal!('最终'));
+    await tick(500);
+    expect([editorText(), readSessionDraft(sends()[0].sessionId).text]).toEqual(['用户新稿最终', '用户新稿最终']);
+  });
+
+  it('阶段最大化接手上传占位和发送门禁', async () => {
+    vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
+    let finish!: () => void;
+    vi.spyOn(api, 'upload').mockImplementation(() => new Promise(resolve => {
+      finish = () => resolve({ path: '/mock/a.txt', kind: 'file', previewToken: 'a', isImage: false });
+    }));
+    const { editor } = await editing();
+    const dock = await pendingStage('dock', 'a');
+    await act(async () => dock.finish());
+    act(() => editor().appendText('正文'));
+    const el = host.querySelector('.cz-composer__file')!;
+    Object.defineProperty(el, 'files', { value: [new File(['x'], 'a.txt')] });
+    await act(async () => { el.dispatchEvent(new Event('change', { bubbles: true })); });
+    const pending = () => {
+      expect.soft(host.querySelectorAll('.cz-chip--pending')).toHaveLength(1);
+      expect.soft(host.querySelector<HTMLButtonElement>('.cz-composer__btn--send')?.disabled).toBe(true);
+    };
+    pending();
+    const full = await pendingStage('full', 'a');
+    await act(async () => full.finish());
+    pending();
+    act(() => editor().submit());
+    expect.soft(sends()).toHaveLength(0);
+    await act(async () => finish());
+    await tick(500);
+    expect(readSessionDraft('a').text).toContain('正文');
+    act(() => editor().submit());
+    expect(sends()).toMatchObject([{ sessionId: 'a', text: expect.stringContaining('/mock/a.txt') }]);
+    expect(readSessionDraft('a').text).toBe('');
+  });
+
   it.each(['无中间结果', '已有中间结果'])('听写结束切走后只替换发起会话的识别段：%s', async path => {
     const recorder = await import('../core/speech/recorder');
     const stream = await import('../core/speech/sttStream');
@@ -669,14 +754,14 @@ describe('主会话轮末额度', () => {
     expect(props().config).toMatchObject({ model: 'server', effort: 'high' });
   });
 
-  it.each([true, false])('启动核对前连接关闭，曾连上：%s', async opened => {
+  it.each([true, false, '同批'])('启动核对前连接关闭，曾连上：%s', async opened => {
     const link = network();
     let pins!: (rows: SessionSummary[]) => void, list!: (rows: SessionSummary[]) => void;
     const read = vi.spyOn(api, 'sessions').mockImplementation(() => new Promise(resolve => { list = resolve; }));
     vi.spyOn(api, 'pins').mockImplementationOnce(() => new Promise(resolve => { pins = resolve; }));
     await mount([claude()], {}, 'claude', false, false, { id: 's2', cwd: session.cwd, draft: false });
-    if (opened) await link(true, true);
-    await link(false);
+    if (opened === true) await link(true, true);
+    await link(false, opened === '同批');
     await act(async () => pins([{ ...session, id: 'pin' }]));
     expect(side().currentSessionId).toBe(opened ? 'pin' : null);
     await act(async () => list([session, { ...session, id: 's2' }]));
@@ -824,7 +909,8 @@ describe('主会话轮末额度', () => {
     expect(props().config).toMatchObject({ ...config, permissionMode: 'plan' });
   });
 
-  it.each(['正文', '引用', '永久删除', '切回', '后分支'])('迟到分支：%s', async mode => {
+  it.each(['正文', '引用', '永久删除', '切回', '后分支', '同编号阶段', '重复点击'])('迟到分支：%s', async mode => {
+    if (mode === '同编号阶段') vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     const view = vi.spyOn(flow, 'ConversationView');
     await editing();
     await emit({ t: 'replay', sessionId: 's1', events: [
@@ -838,6 +924,19 @@ describe('主会话轮末额度', () => {
     const props = view.mock.calls.at(-1)![0];
     if (mode === '后分支') props.onForkAfter!(undefined, false);
     else props.onFork!('v', false);
+    if (mode === '同编号阶段' || mode === '重复点击') {
+      if (mode === '重复点击') await select('s1');
+      else {
+        const stage = await pendingStage('dock', 's1');
+        await act(async () => stage.finish());
+        await stage.exit(true);
+      }
+      expect(side().currentSessionId).toBe('s1');
+      await act(async () => finish());
+      expect(side().currentSessionId).toBe(mode === '重复点击' ? 's1' : 'child');
+      expect(host.textContent!.includes('已分支出新会话')).toBe(mode === '重复点击');
+      return;
+    }
     await select('s2');
     const quotes = mode === '引用' ? [{ quote: '引用', reply: '回复' }] : [];
     const text = mode === '正文' ? 'new' : '';
