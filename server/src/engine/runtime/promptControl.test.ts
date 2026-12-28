@@ -168,7 +168,7 @@ it('a completed turn wins over a waiting interrupt', async () => {
   } finally { await x.dispose(); }
 });
 
-it.each(['实时', '重启后', '按编号取消', '旧混合', '旧帧不明'])('%s：已消费插话属于本轮，但不能当回退点或分叉点', async mode => {
+it.each(['实时', '重启后', '按编号取消', '旧混合', '旧排队开轮', '旧帧不明', '旧帧错号', '旧帧不是用户'])('%s：已消费插话属于本轮，但不能当回退点或分叉点', async mode => {
   const database = join(process.env.COSYEE_HOME!, `cosyee-steer-${randomUUID()}.sqlite`);
   let f = fixture(true, { database });
   try {
@@ -195,13 +195,16 @@ it.each(['实时', '重启后', '按编号取消', '旧混合', '旧帧不明'])
       if (mode.startsWith('旧')) {
         const db = (f.registry.store as unknown as { db: DatabaseSync }).db;
         db.exec(`UPDATE turns SET data=json_remove(json_set(data,'$.messageIds',json_array('ask','more')),'$.consumedSteerIds')`);
+        if (mode === '旧排队开轮') db.exec(`UPDATE frames SET data=json_set(data,'$.mode','later') WHERE json_extract(data,'$.uuid')='ask'`);
+        if (mode === '旧帧错号') db.exec(`UPDATE frames SET data=json_set(data,'$.uuid','wrong','$.mode','start') WHERE json_extract(data,'$.uuid')='more'`);
+        if (mode === '旧帧不是用户') db.exec(`UPDATE frames SET data=json_set(data,'$.type','assistant','$.mode','start') WHERE json_extract(data,'$.uuid')='more'`);
         if (mode === '旧帧不明') db.exec(`UPDATE frames SET data=json_remove(data,'$.mode') WHERE json_extract(data,'$.uuid')='more'`);
       }
       await f.dispose();
       f = fixture(true, { database });
       target = await f.registry.session(id);
     }
-    if (mode === '旧帧不明') {
+    if (mode.startsWith('旧帧')) {
       await expect(target.invoke('fork', 'create', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
       await expect(target.invoke('rewind', 'apply', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
       await target.invoke('rewind', 'apply', { messageId: 'ask' });
