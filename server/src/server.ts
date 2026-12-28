@@ -28,7 +28,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
+import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, hasAccountCatalog, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
@@ -57,7 +57,7 @@ import { Manager } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
 import { SessionStore } from './session/store.js';
 import { wireQuota } from './accounts/quotaService.js';
-import { suggestAccountByQuota } from './accounts/quotaAdvice.js';
+import { suggestSessionAccount } from './accounts/quotaAdvice.js';
 import { cachedMappedDelegateModels } from './engine/host/claudeDelegateProtocol.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { KiroCli } from './delegate/kirocliCli.js';
@@ -1467,15 +1467,19 @@ async function assembleServer(
       store.setLastDraftAccount(account);
     },
     onSessionCreated,
-    suggestAccount: (exclude) => {
+    suggestAccount: (exclude, engine, model) => {
       if (!routesReady() || !accounts) return null;
-      const list = accounts.list().list;
-      return suggestAccountByQuota(exclude, list.map(a => {
-        const available = a.id !== exclude && a.loggedIn && !a.api && !a.kiro && !accounts!.isApi(a.id)
-          && canRun('claude', a.id) && accounts!.validateTarget(a.id).ok;
-        const sample = available ? quotaService.peek({ family: 'claude', id: a.id }) : undefined;
-        return { id: a.id, canRun: available, querySucceeded: sample?.querySucceeded ?? false, windows: sample?.windows ?? [] };
-      }), Date.now());
+      const list = hasAccountCatalog(engine)
+        ? accounts.list().list.filter(a => a.loggedIn && !a.api && !a.kiro).map(a => ({ backend: engine, id: a.id }))
+        : accountSnapshots.subagentAccounts(true);
+      return suggestSessionAccount(exclude, engine, model, list, key => {
+        const { id } = key;
+        if (!canRun(engine, id) || !(environment[engine].installed || isVmAccount(engine)(id))) return;
+        if (hasAccountCatalog(engine)) return !accounts!.isApi(id) && accounts!.validateTarget(id).ok ? {} : undefined;
+        const row = accountSnapshots.quotaSource(key)?.row;
+        if (!row || row.disabled || row.login.status !== 'loggedIn' || sources[key.family].isLoggingIn(id)) return;
+        return 'provider' in row ? { provider: row.provider } : {};
+      }, key => quotaService.peek(key));
     },
   });
   onGlobalChanged = () => manager.onGlobalInjectionChanged();

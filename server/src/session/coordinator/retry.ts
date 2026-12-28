@@ -15,7 +15,7 @@ export interface RetryPorts {
   delegate(id: string): boolean;
   account(id: string): { id: string; dir?: string | null } | null | undefined;
   defaultAccount: string;
-  suggest(account: string): { account: string; remainPct: number } | null | undefined;
+  suggest(account: string, id: string): { account: string; remainPct: number } | null | undefined;
   check(id: string, runner: V2MainEngine): void;
   align(id: string, config: SessionConfig): SessionConfig;
   restored(id: string, runtime: Restored): boolean;
@@ -104,7 +104,7 @@ export class Retry {
     const account = ev.kind === 'rate_limit' ? runners.get(id)?.accountId ?? this.actions.account(id)?.id : undefined;
     let suggest;
     if (account) {
-      try { suggest = this.actions.suggest(account); } catch { /* 建议不可用不影响排期 */ }
+      try { suggest = this.actions.suggest(account, id); } catch { /* 建议不可用不影响排期 */ }
     }
     const written = stops.replaceIfCurrent(id, held, { ...scheduleStop(ev, held, this.p.now()),
       ...(cwd && { cwd }), ...(account && { account }), ...(suggest && { suggest }) });

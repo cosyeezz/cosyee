@@ -177,7 +177,11 @@ afterEach(async () => {
     try { await store.idle(); } finally { store.closeAccounts(); }
   }
   vi.unstubAllEnvs();
-  for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  for (const dir of temps.splice(0)) {
+    expect(path.dirname(dir)).toBe(path.resolve(os.tmpdir()));
+    expect(path.basename(dir)).toMatch(/^cosyee-/);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
 });
 
 describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota / by-account', () => {
@@ -831,7 +835,7 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
     const ev: RunnerStopInfo = { kind: 'rate_limit', reason: 'rate limit reached', resetsAt: 2_000_000 };
     (manager as unknown as { onRunnerStopped(id: string, e: RunnerStopInfo): void }).onRunnerStopped(sid, ev);
 
-    expect(suggestSpy).toHaveBeenCalledWith('acc1');
+    expect(suggestSpy).toHaveBeenCalledWith('acc1', 'claude', undefined);
     const saved = stops1.get(sid);
     expect(saved?.account).toBe('acc1');
     expect(saved?.suggest).toEqual({ account: 'acc2', remainPct: 82 });

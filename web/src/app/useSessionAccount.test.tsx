@@ -694,7 +694,7 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
   });
 
-  it('停止提示条选「切换账号执行」后点立即执行：弹出切换账号框并默认选中建议账号', async () => {
+  it.each(['claude', 'codex', 'pi'] as const)('%s 停止提示条和切换账号框都使用服务端建议账号', async engine => {
     const accounts = sampleAccounts([
       { id: 'default', name: 'Main', active: true },
       { id: 'b1', name: 'Backup' },
@@ -710,9 +710,9 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
       suggest: { account: 'b1', remainPct: 80 },
       onReset: 'switch',
     };
-    const cur = sampleSession({ id: 's1', account: 'default' });
+    const cur = sampleSession({ id: 's1', account: 'default', engine });
     render({
-      accounts,
+      accounts, engine,
       current: cur,
       view: { id: 's1', accountSwitch: null, stop },
       running: false,

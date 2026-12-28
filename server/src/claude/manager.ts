@@ -43,6 +43,7 @@ import {
   isAccountFamily,
   MAIN_ENGINE_IDS,
   defaultMainEffort,
+  hasAccountCatalog,
   isMainEffort,
   type AccountFamily,
   type DelegateAccountGroup,
@@ -334,7 +335,7 @@ export interface ManagerOptions {
   /** 账号切换事件日志存储；不传时若 dots.stateDir 可用则自动创建 */
   switchLog?: AccountSwitchLog;
   /** rate_limit 时根据额度缓存推荐其它剩余最多的可用账号（无可用返回 null） */
-  suggestAccount?: (exclude: string) => { account: string; remainPct: number } | null;
+  suggestAccount?: (exclude: string, engine: EngineId, model: string | undefined) => { account: string; remainPct: number } | null;
   /**
    * 新会话首条消息发出后记下它的选择（账号 + 对齐后的模型 / 强度）：写该账号的模型记忆、全局默认模型、上次新会话账号。
    * 由 server 接到 StateStore.rememberModelChoice / setLastDraftAccount（与 /api/defaults、draft-account 共用同一批方法）。
@@ -900,7 +901,7 @@ export class Manager {
   private readonly piAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
   private readonly onAccountSwitch: ((ev: AccountSwitchEvent) => void) | undefined;
   private readonly switchLog: AccountSwitchLog | undefined;
-  private readonly suggestAccount: ((exclude: string) => { account: string; remainPct: number } | null) | undefined;
+  private readonly suggestAccount: ManagerOptions['suggestAccount'];
   private readonly onNewSessionStart: ((account: string, config: SessionConfig) => void) | undefined;
   /** 空闲进程因账号/配置不符需要重建时，串行等待旧进程真正退出再启动新进程 */
   private readonly replacingRunner = new Map<string, Promise<void>>();
@@ -1023,7 +1024,7 @@ export class Manager {
         beforeRetry: () => this.foreground.beforeRetry(),
         delegate: id => !!this.peekJobs(id)?.list().some(j => j.state === 'running'),
         account: id => this.sessionAccount(id), defaultAccount: DEFAULT_ID,
-        suggest: account => this.suggestAccount?.(account),
+        suggest: (account, id) => this.suggestForSession(id, account),
         check: (id, runner) => this.checkRunnerAccount(id, runner), align: (id, config) => this.alignedForSend(id, config),
         restored: (id, runtime) => this.quotaCompacts.get(id) === runtime,
         release: id => { if (this.quotaRetryPaused.delete(id)) this.coordinator.syncFlowHolds(id); },
@@ -1032,8 +1033,16 @@ export class Manager {
           return this.handoffSession(id, this.resetHandoffRequest(id, from), { record: false, background: true });
         },
         switch: async (id, stop) => {
-          const pick = this.suggestAccount?.(stop.account ?? this.accounts?.resolve(id).id ?? DEFAULT_ID);
+          const engine = this.engineIdOf(id);
+          const pick = this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account);
           if (!pick) return { ok: false, error: '没有其它可用账号' };
+          if (!hasAccountCatalog(engine) && !this.modelLists.get(engine + ':' + pick.account)?.length
+              && !this.engineDefaults?.(engine, pick.account)?.model) {
+            await this.engineList(pick.account, false, engine);
+            if (this.engineIdOf(id) !== engine || this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account)?.account !== pick.account)
+              return { ok: false, error: '没有其它可用账号' };
+            if (!this.modelLists.get(engine + ':' + pick.account)?.length) return { ok: false, error: '模型不可用' };
+          }
           const { model, effort } = this.defaultConfigForAccount(id, pick.account);
           if (!this.stops?.isCurrent(id, stop) || this.retrying.has(id)) return { ok: false, busy: true };
           return this.switchSessionAccount(id, pick.account, { model, effort, run: true });
@@ -3486,6 +3495,10 @@ export class Manager {
     const bound = this.accounts.boundAccount?.(id);
     if (!account || (bound && account.id !== bound)) throw new HttpError(409, ACCOUNT_UNAVAILABLE);
     return account;
+  }
+
+  private suggestForSession(id: string, account?: string) {
+    return account ? this.suggestAccount?.(account, this.engineIdOf(id), this.sessionConfigOf(id)?.model) : null;
   }
 
   private sessionAccount(id: string) {
