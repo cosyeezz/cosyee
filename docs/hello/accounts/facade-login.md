@@ -60,7 +60,7 @@ paths:
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：
   - `remove` / `setActive` / `setLabel` 委托适配器调用原管理器方法，不绕过直接写库；
   - `setDisabled` 实现最终停用规则（默认账号不可停用，写库后触发 `onDelegateDefaultChanged`）；
-  - `checkRemoval` 仅因 `usage.running > 0` 或同账号存在进行中的重登/换位置流程阻止移除/换位置，`boundSessions` 保留返回给界面确认而不阻止；
+  - `checkRemoval` 在 `usage.running > 0`、同账号存在进行中的登录/换位置流程或共享账号锁 `AccountLockPool` 被其他操作占用时阻止移除/换位置，`boundSessions` 保留返回给界面确认而不阻止；
   - **统一被替换账号核对**：`verifyAccountForTransition` 收口所有原账号、恢复候选与目标处重复账号的核对（活跃/可恢复状态、位置、身份匹配、运行占用、进行中流程互斥），返回 `ok` / `busy` / `changed`；`setRoute` 恢复旧登录、改用已有账号及 `finalizeCommit` 写绑定后/写库前全部走这一处核对；`expectedIdentity` 传 `undefined` 不核对、传 `null` 表示当初没有身份（中途有了算 `changed`）；
   - **统一网络绑定读写与撤回**：`withNetworkBindingRollback`（定义于 `loginFlow.ts`，由 `facade.ts` 复用）在每次写网络绑定前先经 `readNetworkBinding` 读取原始绑定（读坏/不可读直接拒绝且绝不写或清空）；读完原绑定、写新绑定前必须经必填的 `beforeWrite` 再核对一次关闭状态与账号，不通过就一个字都不写；写入或后续写库失败时，原已绑定则还原原绑定、原无绑定才清空；还原失败记日志并抛含「网络出口未能恢复，请检查」的错误；
   - **统一账号占用互斥**：`AccountLockPool`（定义于 `loginFlow.ts`，门面与 `LoginFlowManager` 共享同一实例）对所有改绑定/迁移操作（`setRoute`、使用目标处已有账号、恢复旧登录、`resolveDuplicate`、`finalizeCommit`）按**全部涉及账号**（发起账号、目标账号、被替换账号、恢复候选账号）原子获取占用，取不全则一个不占并立即可重试 `CONFLICT` 拒绝（不排队、不死锁）；`checkRemoval`、`remove` 与重登同样核对该占用；账号被占用（运行、登录、换位置、切换出口）一律抛 `AccountBusyFault`（`CONFLICT` 且可重试），不要另写占用错误；取得占用后的每一步都要在 `try` 里，保证抛错也归还；
