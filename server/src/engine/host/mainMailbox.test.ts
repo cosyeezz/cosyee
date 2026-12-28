@@ -1611,7 +1611,7 @@ it('恢复回退意图时已有独占操作，不再拉起探测进程', async (
   h.store.save({ sessionId: SID, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0, createdAt: 1, lastActiveAt: 1,
     account: { type: 'claude', machine: 'local', accountId: 'a' } });
   h.sessionStore.setConfig(SID, CONFIG);
-  h.store.intent(SID, 'rewind', 'started', {});
+  h.store.intent(SID, 'rewind', 'started', { messageId: 'm', dropTurns: 1 });
   h.manager['exclusiveOps'].set(SID, '分支');
   try {
     await start();
