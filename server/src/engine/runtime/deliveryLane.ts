@@ -20,6 +20,11 @@ export interface EnginePort {
 
 /** 裸引擎和宿主信箱共用同一个预留通道。运行层不依赖宿主的消息协议。 */
 export abstract class DeliveryLane {
+  // 仅本机宿主能传入回退开始时的名单，不接受外部 invoke 的同名字段。
+  static readonly rewindIds = Symbol('rewindIds');
+  static rewindRequest(messageId: string, discard?: string[], interrupt?: boolean) {
+    return { messageId, interrupt, [DeliveryLane.rewindIds]: discard };
+  }
   protected readonly activeDeliveries = new Set<string>();
   protected readonly urgentCount = new Map<string, number>();
   protected readonly systemHeads = new Map<string, symbol>();
@@ -60,7 +65,7 @@ export abstract class DeliveryLane {
     resolve(id: string, key: string, choice: DeliveryChoice): Promise<boolean>;
   };
   /** 在回退事务内调用，提交后再公布结果。 */
-  abstract discardInputs(sessionId: string): () => void;
+  abstract discardInputs(sessionId: string, discard: readonly string[]): () => void;
   abstract projection(sessionId: string, options?: {
     confirmed?: DeliveryClaim; frozen?: string; consumed?: ReadonlySet<string>;
   }): {

@@ -1,12 +1,61 @@
 import { expect, it, vi } from 'vitest';
 import type { StopInfo } from '@cosyee/shared';
 import { createV2MainEngine, type LocalMainEngine } from '../../engine/host/mainEngine.js';
+import { CONFIG, crashFixture } from '../../engine/host/crashFixture.js';
+import { seedBlockedHead } from '../../engine/testing/blockedHead.js';
 import { StopStore } from '../../stops.js';
 import { Retry } from './retry.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const failed = { kind: 'rate_limit', reason: '本次失败' } as const;
 const other: StopInfo = { kind: 'fatal', state: 'stopped', reason: '另一条记录', attempts: 0, at: 2 };
+
+it.each(['入口改期', '人工未决', '预留前替换未撤登记'])('手动重试遇到%s：不误报送达、不覆盖停止记录', async mode => {
+  const f = crashFixture('claude');
+  try {
+    const h = f.boot(undefined, { manualMailbox: true });
+    h.bindAccount(id, 'a');
+    await h.mainMailbox.start();
+    h.sessionStore.setConfig(id, CONFIG);
+    const { manager, stops } = h;
+    const box = h.dual.local.mailbox;
+    const original = { ...other, cwd: h.cwd };
+    stops.set(id, original);
+    if (mode === '人工未决') {
+      h.store.save({ sessionId: id, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0, createdAt: 1, lastActiveAt: 1,
+        account: { type: 'claude', machine: 'local', accountId: 'a' } });
+      stops.set(id, { ...original, undelivered: seedBlockedHead(h.store, id) });
+      vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('present');
+      expect(box.hasBlockedDelivery(id)).toBe(true);
+      expect(await manager.coordinator.retry.now(id)).toEqual({ ok: true });
+    } else if (mode === '入口改期') {
+      let release!: () => void;
+      manager['replacingRunner'].set(id, new Promise<void>(resolve => { release = resolve; }));
+      const task = manager.coordinator.retry.now(id);
+      const updated = { ...original, at: 3, retryAt: 999 };
+      stops.set(id, updated);
+      manager['replacingRunner'].delete(id);
+      release();
+      expect(await task).toEqual({ ok: false, error: '停止记录已变更' });
+      expect(h.stop).toEqual(updated);
+    } else {
+      const deliver = box.deliverSystemHead.bind(box);
+      vi.spyOn(box, 'deliverSystemHead').mockImplementationOnce((sid, item, options) => deliver(sid, item, {
+        ...options, prepare: async () => {
+          const prepared = await options.prepare();
+          manager['replacingRunner'].set(id, Promise.resolve());
+          return prepared;
+        },
+      }));
+      const result = await manager.coordinator.retry.now(id);
+      manager['replacingRunner'].delete(id);
+      expect(result).toEqual({ ok: false, error: '会话状态已变更，重试未发送' });
+      expect(h.stop).toEqual(original);
+    }
+    expect(box.hasBlockedDelivery(id)).toBe(false);
+    expect(f.received()).toEqual([]);
+  } finally { await f.dispose(); }
+});
 
 function setup() {
   const stops = new StopStore({ state: { stops: {} }, save() {} } as never);

@@ -1,6 +1,7 @@
 ---
 paths:
   - server/src/session/coordinator/handoff.ts
+  - server/src/session/coordinator/planHandoff.ts
   - server/src/session/coordinator/handoffNote.ts
   - server/src/claude/runnerTypes.ts
   - server/src/session/coordinator/handoffInstruction.ts
@@ -36,7 +37,7 @@ paths:
 
 ## 概要
 
-`session/coordinator/index.ts` 的 `run` 统一接收手动、到点和 Agy 迁移失败后的交接。计划卡也走 `handoff`，按 `promptId` 核对计划并直接投递，不让原模型再整理一轮。
+`session/coordinator/index.ts` 的 `run` 统一接收手动、到点和 Agy 迁移失败后的交接。计划卡也走 `handoff`，由 `session/coordinator/planHandoff.ts` 查计划，读完文件再次核对 `promptId`，校验账号后才中断来源、绑定目标并直接投递，不让原模型再整理一轮。
 
 七引擎的 `TurnEndInfo` 携带 `turn.end.text`。`saveHandoffNote` 只取最后一次工具之后的末条助手正文，排除思考和子代理；轮末全文须以当前正文为严格前缀，且去掉空白后不含本轮任何已识别的旧消息正文或工具前正文（同样去空白），才补尾。带新原生消息编号的思考也会切换消息，只有思考时不沿用上一条正文。空正文、中断、报错分开存原因，不生成目标。Claude 用消息编号；Pi 按原生消息起止归组；CodeBuddy、DSH、Kiro 用 ACP 消息编号；Codex 用 item 编号。实时增量和投影行的 `assistant_id` 与显示编号分离，合并块的 `assistant_start` 标记末条起点。Agy 及缺少原生编号的 ACP 分块仍按显示编号和工具边界判断；它们和 Codex 的思考没有原生消息编号，不据此切换。Codex 的 agentMessage、plan 和 Pi 的正文、思考在条目完成时只补发已流出文字之后的尾巴，全文相同或前缀不一致时不再发。
 
@@ -52,7 +53,9 @@ paths:
 - **等待与取消**　`Manager.startHandoff` 等待时返回 202 和 `{ok:true,wrapping:数量}`。按 `DelegateJobs.list()` 统计运行、恢复、暂停待恢复的前后台委派，已接收的任务自然执行。主轮和委派同时就绪就整理，无空闲时长要求和交接超时。WS `handoff` 在订阅和重连时补发，`wrapping.remaining=0` 表示只等主会话安全点。同路径 DELETE 只在等待时取消，解除冻结，已有委派照常执行。
 - **交接暂存**　交接前已排队和后来新增的用户消息留在原会话，结束后放行。信箱持久记录 `handoff`，叠加的原因保存在 `meta.holdReasons`。交接结束只解除交接扣，其他原因仍阻止投递；未预留的暂存消息可以撤回。
 - **断电恢复**　原会话未完成的整理不能重发：在旧发送意图迁移前，按整理消息编号在同一事务清掉对应的未决回执、旧发送意图与中断回合。目标会话的首条如果已受理但还没建会话行，按信箱中的开场绑定恢复，不把状态点当作已经执行的回合。取消后返回的旧整理任务不能覆盖接替者。
-- **整理与投递**　复核配置后进入 `preparing`，取消原请求自动重试。同账号用 `applyModelToSession`，换号走 `performAccountSwitch`。由 `handoffDigest` 汇总去重的结果，与纪要复制标记一起传给 `buildHandoffInstruction`，以 system 来源发送。目标设置随本次交接保留，不按时间失效。`HandoffStore` 共享引擎库连接，外部动作前以 FULL 同步提交。一次保存说明、最后回合、目标设置、两个编号和委派通知引用，再按固定编号投递。失败后用户再次发起可改选目标并复用说明，有新回合则重写。重启后先核对目标信箱；已受理只补确认，尚未受理且原会话没新回合、没有报告过失败才续投。删除来源或目标时清除关联记录。本机实际创建后确认结果并推送 `done` 和 `newSessionId`。取消或失败会补投待送达通知。目标信箱已受理同编号时，只补恢复资格和原会话的送达确认，不重写目标配置。整理指令等系统头受理后才返回。目标受理后即开始保存委派结果确认；确认落盘、整理轮结束两件事都完成后才结束交接意图、放行原会话。
+- **说明保存失败**　轮末写库失败不建目标，只发一次失败并解除来源暂扣；失败标记也写不进时，重启按整理中断处理。
+- **确认完成**　委派结果确认落盘、交接记录从 `delivered` 写成 `done` 后才通知完成。落盘失败或记录已清理只报一次失败并放行来源；还有已送达记录时，重试或重启只补确认。
+- **整理与投递**　复核配置后进入 `preparing`，取消原请求自动重试。同账号用 `applyModelToSession`，换号走 `performAccountSwitch`。由 `handoffDigest` 汇总去重的结果，与纪要复制标记一起传给 `buildHandoffInstruction`，以 system 来源发送。目标设置随本次交接保留，不按时间失效。`HandoffStore` 共享引擎库连接，外部动作前以 FULL 同步提交。一次保存说明、最后回合、目标设置、两个编号和委派通知引用，再按固定编号投递。目标已受理后抛错仍保留投递中记录，重试或重启只补确认，不重建目标。未受理的失败后用户再次发起可改选目标并复用说明，有新回合则重写。重启后先核对目标信箱；已受理只补确认，尚未受理且原会话没新回合、没有报告过失败才续投。删除来源或目标时清除关联记录。本机实际创建后确认结果并推送 `done` 和 `newSessionId`。取消或失败会补投待送达通知。目标信箱已受理同编号时，只补恢复资格和原会话的送达确认，不重写目标配置。整理指令等系统头受理后才返回。目标受理后即开始保存委派结果确认；确认落盘、整理轮结束两件事都完成后才结束交接意图、放行原会话。
 - **新会话套用与纪要提示**：`Handoff.deliverSaved` 将目标设置和带来源的说明交给新会话信箱；接收方只信本机发来的 `handoff`（跨机消息不能指定本机新会话的账号 / 模型），`deliverSessionMessage` 新建会话时按 `handoff.engine ?? 原会话引擎` 建：Claude 走 `applyHandoffTarget` 绑定账号并写模型配置，带交接来源、已接入账号服务或指定 `strictAccount` 时目标复核失败即拒绝，不能改派默认账号；Agy / Codex / Pi 独立构造 `{engine, model, effort}` 后 `validateSessionConfig` 绑定账号：Codex 接受 `CODEX_EFFORTS` 或 `'default'`（缺省/非法落 `'default'`），Agy 仍限 low..xhigh（缺省/非法落 `medium`），Pi 按目标模型元数据保留动态 effort（安全语法；缺省用模型 defaultEffort/声明顺序首选，efforts 为空时用 none，不补四档）并按模型表再校验。来源行后的说明行换成交接文案（`appendSessionMsgFooter(..., {handoff:true})`）。有纪要时整理指令设 `notesCopied`，不列全文；`deliverSessionMessage` 新建时复制整个目录并通过 `queueInitNote` 注入 `HANDOFF_NOTES_COPIED_NOTE`。空目录或复制失败用 `HANDOFF_DECISIONS_NOTE`，晚到的复制失败另补原纪要。普通新建不复制。程序传入 `handoffFrom`，`deliverSessionMessage` 经 `SessionStore.setOrigin` 写持久化 `handoffOrigins[新会话id]={sessionId:原会话id}`（清洗、条数上限同 `planOrigins`，`forget` 时清理）；普通本机新建另写 `sendOrigins`。会话摘要 `SessionSummary.origin` 按 plan、handoff、send 的优先顺序下发，侧栏据此把原会话收在新会话下。
 - **额度到点自动动作**。只有 `rate_limit` 且 `waiting` 时才能通过 `POST /api/sessions/:id/retry-action` 设置 `retry / handoff / switch / compact`，服务端广播并落盘。选择 `retry` 清除 `onReset`。
   - `compact` 需同时传 `compact: {account, model}`，保存为 `onResetCompact`。取消或改选其它动作清除目标。立即执行用 WS `retry.compact`，与到点执行共用[额度压缩流程](quota.md)。

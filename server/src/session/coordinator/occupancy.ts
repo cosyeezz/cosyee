@@ -29,7 +29,7 @@ const rules = {
     'switch-account': (opts: Options) => opts.run ? reject('会话正在执行中，无法直接执行') : wait, configure: allow, delete: pending },
   // 引擎轮内自压缩只有进度，不占宿主压缩流程；换号和重试按所在整轮判断。
   'native-compact': { send: allow, stop: allow, retry: allow, compact: manual(compacting), handoff: wait,
-    'switch-account': allow, configure: onlyExclusive(compacting), delete: pending },
+    'switch-account': wait, configure: onlyExclusive(compacting), delete: pending },
   // 宿主压缩期间拒绝外部重复请求，不追加重点。
   compact: { send: wait, stop: allow, retry: busy, compact: manual(compacting), handoff: wait,
     'switch-account': reject('请先处理当前压缩请求，再切换账号'), configure: onlyExclusive(compacting), delete: pending },

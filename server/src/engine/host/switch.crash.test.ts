@@ -57,6 +57,22 @@ async function settled(h: Host, to: string, first = 'HOLD 进行中') {
   expect(f.starts().at(-1)).toMatchObject({ account: to === B ? `claude-${B}` : 'claude', resume: true });
 }
 
+it('真实排空后账号复验失败，立即断电重启也没有残留换号意图', async () => {
+  const h = await hello();
+  const accounts = h.manager['accounts']!;
+  const validate = accounts.validateTarget!.bind(accounts);
+  accounts.validateTarget = target => h.store.intents('switch', SID)[0]?.step === 'drain'
+    ? { ok: false, code: 404, error: '账号不存在' } : validate(target);
+  expect(await swap(h, B, false)).toMatchObject({ ok: false, code: 410 });
+  const copy = f.crash();
+  await h.close();
+  const next = f.boot(copy);
+  expect(next.store.intents('switch')).toEqual([]);
+  await next.manager.coordinator.recovery.startRecovery();
+  expect([account(next), bound(next)]).toEqual([A, A]);
+  expect(next.manager.coordinator.occupants(SID)).not.toContain('switch-account');
+});
+
 it('空闲会话：换完用新账号接着聊', async () => {
   const h = await hello();
   expect(await swap(h, B, false)).toEqual({ ok: true });
@@ -66,6 +82,20 @@ it('空闲会话：换完用新账号接着聊', async () => {
   await until(() => log().length === 2);
   await idle(h);
   expect(f.starts().map(t => t.account)).toEqual(['claude', `claude-${B}`]);
+});
+
+it('换号意图恢复按引擎行绑定，只有目标已提交才回填模型和强度', async () => {
+  const h = await hello();
+  h.store.intent(SID, 'switch', 'migrate', { from: B, target: A, model: 'opus', effort: 'high' });
+  const copy = f.crash();
+  await h.close();
+  const next = f.boot(copy);
+  next.sessionStore.bind(SID, { engine: 'claude', accountId: B });
+  await next.manager.coordinator.recovery.startRecovery();
+  await until(() => !next.store.intents('switch').length);
+  expect(bound(next)).toBe(A);
+  expect(next.sessionStore.configOf(SID)).toMatchObject({ model: 'opus', effort: 'high' });
+  expect(next.manager).not.toHaveProperty('finishSwitchIntent');
 });
 
 it('有回合在跑、有排队：停下换号，续跑后按原序发排队消息', async () => {
@@ -170,7 +200,7 @@ it('排空前未取得账号租约，只发一次失败', async () => {
   const events = vi.spyOn(h.manager, 'emitAccountSwitch');
   Object.assign(h.manager, { useAccount: () => null });
   expect(await swap(h)).toMatchObject({ ok: false, code: 409 });
-  expect(events.mock.calls.map(([e]) => e.state)).toEqual(['failed']);
+  expect(events.mock.calls.map(([e]) => e.state)).toEqual(['waiting', 'failed']);
   expect(h.manager.pendingAccountSwitch(SID)).toBeNull();
 });
 

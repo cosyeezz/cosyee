@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isMainEngineId } from '@cosyee/shared';
 import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
 import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession, DelegateTuningPolicy, ResourcePolicy } from '@cosyee/shared';
+import { DeliveryLane } from './deliveryLane.js';
 import { EngineFault, fault, type DriverPatch, type NativeSessionRef, type ResolvedResources } from '../contract.js';
 import { normalizeTuning } from '../resources/tools.js';
 import { accountKey, asFault, mergePolicy, resolveResources, supported, tuningEqual } from './common.js';
@@ -257,7 +258,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
 /** 子会话已登记，展示历史和绑定还没建完 */
 export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId: string }
 
-interface RewindIntent { messageId: string; anchor?: string; dropTurns: number }
+interface RewindIntent { messageId: string; discard: string[]; anchor?: string; dropTurns: number }
 
 async function idleLive(s: Session) {
   let live = await s.start();
@@ -273,13 +274,14 @@ async function idleLive(s: Session) {
 }
 
 /** 原生会话已回退：分支、作废的待发、压缩记录和意图一起提交 */
-function finishRewind(s: Session, messageId: string, native: NativeSessionRef | undefined) {
+function finishRewind(s: Session, { messageId, discard }: RewindIntent, native: NativeSessionRef | undefined) {
+  if (!Array.isArray(discard) || discard.some(id => typeof id !== 'string')) throw fault('CONFLICT', '回退缺少待发消息编号，无法确认');
   const r = s.record;
   const { row, prefill } = s.store.point(s.sessionId, messageId);
   let settle = () => {};
   s.saveConfiguration(r, saved => {
     s.store.branch(s.sessionId, row);
-    settle = s.registry.mailbox.discardInputs(s.sessionId);
+    settle = s.registry.mailbox.discardInputs(s.sessionId, discard);
     s.saveCompaction(null);
     // 展示历史由宿主另行截断，留个标记，截完再删。
     if (s.engine.adapter.history === 'native') s.store.finishIntent(s.sessionId, 'rewind');
@@ -301,9 +303,9 @@ function finishRewind(s: Session, messageId: string, native: NativeSessionRef | 
 export async function settleRewind(s: Session) {
   const intent = s.store.intents<RewindIntent>('rewind', s.sessionId)[0];
   if (intent?.step !== 'started') { s.unsettledRewind = false; return; }
-  const { messageId, anchor, dropTurns } = intent.data;
+  const { anchor, dropTurns } = intent.data;
   const live = await idleLive(s);
-  if (await live.rewound?.({ anchor, dropTurns })) return finishRewind(s, messageId, s.record.native);
+  if (await live.rewound?.({ anchor, dropTurns })) return finishRewind(s, intent.data, s.record.native);
   s.store.finishIntent(s.sessionId, 'rewind');
   s.unsettledRewind = false;
 }
@@ -313,13 +315,14 @@ const REFUSED = new Set(['UNSUPPORTED', 'INVALID_ARGUMENT', 'SESSION_NOT_FOUND',
 export async function invoke(s: Session, cap: string, op: string, payload: unknown) {
   supported(s.engine.has(cap));
   const r = s.record;
-  const p = payload as { messageId?: string; interrupt?: boolean; title?: string; track?: boolean; focus?: string; on: boolean; taskId: string; toolUseId: string };
+  const p = payload as { [DeliveryLane.rewindIds]?: string[]; messageId?: string; interrupt?: boolean; title?: string; track?: boolean; focus?: string; on: boolean; taskId: string; toolUseId: string };
   if (cap === 'subagents' && op === 'history') {
     const history = s.engine.adapter.nativeHistory;
     supported(history?.subagent && r.native);
     return history.subagent(r.native, r.cwd, p.toolUseId, (payload as { query?: object }).query ?? {});
   }
   if (cap === 'plan' && r.unattended) throw fault('UNSUPPORTED', '无人答复会话不可进入计划模式');
+  const discard = cap === 'rewind' ? p[DeliveryLane.rewindIds] ?? s.store.pending(s.sessionId, true).map(item => item.messageId) : [];
   const live = await s.start();
   switch (cap + '.' + op) {
     case 'background.stop':
@@ -341,7 +344,7 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
       const target = await idleLive(s);
       supported(target.rewind);
       const { anchor, dropTurns } = s.store.point(s.sessionId, p.messageId);
-      const intent: RewindIntent = { messageId: p.messageId, anchor, dropTurns };
+      const intent: RewindIntent = { messageId: p.messageId, anchor, dropTurns, discard };
       s.store.intent(s.sessionId, 'rewind', 'started', intent);
       s.unsettledRewind = true;
       let native: NativeSessionRef | undefined;
@@ -357,7 +360,7 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
         if (!done) throw error;
         return done;
       }
-      return finishRewind(s, p.messageId, native);
+      return finishRewind(s, intent, native);
     }
     case 'fork.create': {
       if (s.busy) throw fault('CONFLICT', '请在回合结束后操作');

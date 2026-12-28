@@ -67,7 +67,6 @@ import {
   BUILTIN_SKILLS,
   compareSkills,
   isCosyeeSkill,
-  planHandoffMessage,
   isLockedTool,
   isHostBlockedTool,
   canonicalCosyeeToolName,
@@ -700,6 +699,7 @@ export class Manager {
   private drafts = new Set<string>();
   /** 按会话持有的动态压缩顾问（跨进程重建保留） */
   private readonly compression = new CompressionHost(id => {
+    this.activeAccountSwitches.get(id)?.wakeCompact?.();
     this.changed(id);
     this.emitQueue(id);
     this.activeHandoffs.get(id)?.wake?.();
@@ -875,7 +875,6 @@ export class Manager {
       isQuotaCompactActive: (...params) => this.isQuotaCompactActive(...params),
       interruptSession: (...params) => this.interruptSession(...params),
       handoffSession: (...params) => this.handoffSession(...params),
-      finishSwitchIntent: (...params) => this.finishSwitchIntent(...params),
       emitAccountSwitch: (...params) => this.emitAccountSwitch(...params),
       emit: (...params) => this.emit(...params),
       broadcast: (...params) => this.broadcast(...params),
@@ -1080,7 +1079,18 @@ export class Manager {
           source: message.source, auto: message.auto, machine: message.machine,
         });
       },
-      plan: (...params) => this.executePlanHandoff(...params),
+      plan: () => ({
+        runners: this.runners, cwdOf: this.cwdOf, stops: this.stops, sessions: this.sessions,
+        promptStore: this.promptStore, sessionStore: this.sessionStore, accounts: this.accounts,
+        plans: this.plans, pins: this.pins, dots: this.dots, engineAccount: this.engineAccount,
+        knownBinding: id => this.knownBinding(id), fallback: id => this.defaultFallbackConfig(id),
+        now: this.now, inherit: (id, target, cwd) => this.inheritStageSession(id, target, cwd, true),
+        emitPrompts: id => this.emitPrompts(id),
+        quiet: id => { this.handoffQuiet.add(id); abortSessionSecretWaiters(id); },
+        copyNotes: (...params) => this.copyNotes(...params), queueInitNote: (...params) => this.queueInitNote(...params),
+        send: (...params) => this.sendInternal(...params), pinsChanged: () => this.changes.scope('pins'),
+        changed: (id, cwd) => this.changed(id, cwd),
+      }),
       manual: async (id, focus, context) => {
         const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
         if (!cwd) throw new HttpError(404, '会话不存在');
@@ -2913,7 +2923,8 @@ export class Manager {
       this.validateSessionConfig(id, config);
       r = this.openProbe(id, normalizeDir(cwdHint), config);
     }
-    const res = await r.rewind(targetId);
+    const discard = this.dual.local.store.pending(id, true).map(item => item.messageId);
+    const res = await r.rewind(targetId, discard);
     if (res.rewound === true) {
       this.historyRewound(id, r.cwd);
       reply?.(true, { prefillText: typeof res.prefillText === 'string' ? stripAdded(res.prefillText) : '' });
@@ -6066,102 +6077,6 @@ export class Manager {
     return this.coordinator.run({ type: 'handoff', sessionId: id, promptId, account: opts.account }, { by: 'user' });
   }
 
-  private async executePlanHandoff(id: string, promptId: string, opts: { account?: string }): Promise<{ sessionId: string; cwd: string }> {
-    const r = this.runners.get(id);
-    const livePrompt = r?.promptItems().find((p) => p.id === promptId);
-    let prompt: PendingPrompt | null = livePrompt ?? null;
-    let fromDisk = false;
-    if (!prompt && this.promptStore) {
-      const persisted = this.promptStore.read(id).prompts.find((p) => p.id === promptId);
-      if (persisted) {
-        prompt = toPendingPrompt(persisted, { stale: true });
-        fromDisk = true;
-      }
-    }
-    if (!prompt || prompt.kind !== 'plan') throw new HttpError(409, '计划请求已失效');
-    let plan = prompt.plan.trim();
-    if (!plan && prompt.planFilePath) {
-      try {
-        plan = (await fs.promises.readFile(prompt.planFilePath, 'utf8')).trim();
-      } catch { /* 读不到按空处理 */ }
-    }
-    if (!plan) throw new HttpError(400, '计划内容为空');
-    const cwd =
-      r?.cwd ??
-      this.cwdOf.get(id) ??
-      this.dots.getInflight(id)?.cwd ??
-      this.stops?.get(id)?.cwd ??
-      (await this.sessions.findCwd(id));
-    if (!cwd) throw new HttpError(404, '找不到会话的工作目录');
-    let transcript: string | null = null;
-    try {
-      transcript = (await this.sessions.locate(id, this.cwdOf.get(id) ?? cwd))?.file ?? null;
-    } catch { /* 找不到就省略 */ }
-    // 等磁盘期间请求可能已被回应 / 取消
-    if (fromDisk) {
-      if (!this.promptStore?.read(id).prompts.some((p) => p.id === promptId)) throw new HttpError(409, '计划请求已失效');
-    } else if (!r || !r.promptItems().some((p) => p.id === promptId)) {
-      throw new HttpError(409, '计划请求已失效');
-    }
-
-    const baseCfg = this.sessionStore.configOf(id) ?? r?.config ?? this.defaultFallbackConfig(id);
-    const { permissionMode: _pm, ...base } = baseCfg;
-    const config: SessionConfig = base;
-    // 指定账号：在改动任何状态之前校验，失败时原会话不受影响
-    const binding = this.knownBinding(id);
-    const native = binding && binding.engine !== 'claude' ? { engine: binding.engine, accountId: binding.accountId } : null;
-    if (native) {
-      const target = opts.account ?? native.accountId;
-      if (!target || !this.engineAccount?.(native.engine, target)) throw new HttpError(400, '引擎账号不可用');
-    } else if (opts.account !== undefined) {
-      if (!this.accounts) throw new HttpError(400, '多账号未启用');
-      const check = this.accounts.validateTarget?.(opts.account);
-      if (check && !check.ok) throw new HttpError(check.code, check.error);
-    }
-    const newId = randomUUID();
-    this.plans?.upsert(id, {
-      promptId,
-      ...(prompt.toolUseId ? { toolUseId: prompt.toolUseId } : {}),
-      status: 'handoff',
-      at: this.now(),
-      handoffTo: newId,
-    });
-    this.sessionStore.setOrigin('plan', newId, {
-      sessionId: id,
-      ...(prompt.toolUseId ? { toolUseId: prompt.toolUseId } : {}),
-    });
-    this.inheritStageSession(id, newId, cwd, true);
-    this.dots.clearInflight(id);
-    const unpinned = !!this.pins && this.pins.kind(id) !== 'manual';
-    if (unpinned) this.pins!.clear(id);
-    if (fromDisk) {
-      this.promptStore?.removePrompt(id, promptId);
-      this.emitPrompts(id);
-      this.dots.viewed(id);
-    } else {
-      this.handoffQuiet.add(id);
-      abortSessionSecretWaiters(id);
-      r!.interrupt();
-    }
-
-    if (native) {
-      this.sessionStore.bind(newId, { engine: native.engine, accountId: opts.account ?? native.accountId });
-    } else if (this.accounts && opts.account !== undefined) {
-      this.sessionStore.bind(newId, { engine: 'claude', accountId: opts.account });
-    } else {
-      const srcAccountId = r?.accountId ?? this.accounts?.resolve?.(id)?.id ?? null;
-      if (this.accounts && srcAccountId) this.sessionStore.bind(newId, { engine: 'claude', accountId: srcAccountId });
-    }
-    if (this.copyNotes(id, newId, cwd)) this.queueInitNote(newId, HANDOFF_NOTES_COPIED_NOTE);
-    const text = planHandoffMessage({ plan, planFilePath: prompt.planFilePath, transcript });
-    await this.sendInternal(newId, cwd, text, config, { isNew: true, msgId: randomUUID() });
-    this.cwdOf.set(newId, cwd);
-    const autoPinned = this.pins?.autoPin(newId, cwd) ?? false;
-    if (autoPinned || unpinned) this.changes.scope('pins');
-    this.changed(id, cwd);
-    return { sessionId: newId, cwd };
-  }
-
   /** 本进程里是否有这个会话的 CLI 进程（刚新建、会话文件还没写出来时也算） */
   hasLiveRunner(id: string): boolean {
     return this.runners.has(id) || this.replacingRunner.has(id);
@@ -6394,30 +6309,7 @@ export class Manager {
   private recoverOperations() {
     const store = this.dual.local.store;
     const recovery = this.coordinator.recovery;
-    for (const { session: id, data } of recovery.recoveryIntents<{ from: string; target: string; model?: string; effort?: Effort }>('switch')) {
-      try {
-        const row = store.get(id);
-        if (!row) continue;
-        const { type, accountId } = row.account;
-        if (accountId !== data.from && accountId !== data.target) {
-          // 会话早已换到别的账号，这次换号不再有效，不能继续扣住消息。
-          this.coordinator.takeFlow(id, 'switch');
-          continue;
-        }
-        if (type === 'claude') this.sessionStore.bind(id, { engine: 'claude', accountId });
-        else if (type === 'codex' || type === 'pi' || isAcpEngine(type)) this.sessionStore.bind(id, { ...this.knownBinding(id), engine: type, accountId });
-        else continue;
-        const config = this.sessionStore.configOf(id);
-        if (config && accountId === data.target && data.model) {
-          this.sessionStore.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
-        }
-        this.finishSwitchIntent(id, accountId);
-        this.coordinator.takeFlow(id, 'switch');
-      } catch (err) {
-        console.warn('[engine-v2] 换号恢复失败，保留意图待下次启动重试', id, err);
-        this.dots.markUnread(id);
-      }
-    }
+    this.switches.recover();
     for (const { session: id, data } of recovery.recoveryIntents<ForkIntent>('fork')) {
       try {
         const row = store.get(id);
@@ -6448,17 +6340,6 @@ export class Manager {
         this.dots.markUnread(id);
       }
     }
-  }
-
-  private finishSwitchIntent(id: string, account: string) {
-    const store = this.dual.local.store;
-    // Claude 绑定由 StateStore 异步写入。等待期间可能已有下一次切换。
-    const intent = store.intents('switch', id)[0];
-    if (!intent) return;
-    void Promise.resolve(this.sessionStore.idle() ?? this.store?.idle()).then(() => {
-      if (this.shuttingDown || store.get(id)?.account.accountId !== account) return;
-      if (store.intents('switch', id)[0]?.step === intent.step) store.finishIntent(id, 'switch');
-    }).catch(() => this.dots.markUnread(id));
   }
 
   private undelivered(id: string) {
@@ -6519,6 +6400,7 @@ export class Manager {
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
+    for (const entry of this.activeAccountSwitches.values()) entry.wakeCompact?.();
     this.changes.dispose();
     void this.coordinator.dispose();
     this.shutdownEpoch++;
@@ -6598,7 +6480,8 @@ export class Manager {
   /** 查询单个会话当前进行中的账号切换信息（无则返回 null） */
   pendingAccountSwitch(id: string): PendingAccountSwitch | null {
     const active = this.activeAccountSwitches.get(id);
-    if (!active) return null;
+    // 同账号只写绑定，不发完成事件，目录不能留下等待态。
+    if (!active || active.from === active.to) return null;
     return { to: active.to, since: active.since };
   }
 

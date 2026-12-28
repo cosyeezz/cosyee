@@ -1,4 +1,4 @@
-import { familyForBackend, type AppliedSettings, type Effort, type HandoffPref, type QuotaCompactSnapshot, type ServerMsg, type SessionConfig } from '@cosyee/shared';
+import { familyForBackend, isMainEngineId, type AppliedSettings, type Effort, type HandoffPref, type QuotaCompactSnapshot, type ServerMsg, type SessionConfig } from '@cosyee/shared';
 import type { AccountUseLease } from '../../accounts/account-purge.js';
 import type { AccountKey } from '../../accounts/database.js';
 import type { AccountSwitchLog } from '../../accounts/switchLog.js';
@@ -30,7 +30,7 @@ export type SwitchAccountResult = { ok: true } | { ok: false; error: string; cod
 
 export const ACCOUNT_UNAVAILABLE = '会话账号不可用，请重新选择账号';
 
-function separateAccount(engine: EngineId): engine is Exclude<EngineId, 'claude'> {
+export function separateAccount(engine: EngineId): engine is Exclude<EngineId, 'claude'> {
   return ADAPTER_DECLARATIONS[engine].directory !== 'bound';
 }
 
@@ -47,12 +47,12 @@ export interface SwitchPorts {
   validateEngineChoice(engine: EngineId, target: string, model: string | undefined, id: string, effort?: Effort, previous?: string): SwitchAccountResult;
   applyModelToSession(id: string, target: string, model: string, effort?: Effort): void;
   alignConfigToAccount(id: string, target: string): void;
-  sessionStore: Pick<SessionStore, 'configOf' | 'setConfig' | 'bind' | 'unbind'>;
+  sessionStore: Pick<SessionStore, 'configOf' | 'setConfig' | 'bind' | 'unbind' | 'idle'>;
   dual: DualApplication;
   runners: Map<string, V2MainEngine>;
   cwdOf: Map<string, string>;
   stops?: Pick<StopStore, 'get'>;
-  dots: ReturnType<DrainPorts['dots']>;
+  dots: ReturnType<DrainPorts['dots']> & { markUnread(id: string): void };
   settingsCache: Map<string, AppliedSettings>;
   switchLog?: Pick<AccountSwitchLog, 'append'>;
   sessions: { findCwd(id: string): Promise<string | null> };
@@ -69,7 +69,6 @@ export interface SwitchPorts {
   interruptSession(id: string): boolean;
   wakeHandoff(id: string): void;
   handoffSession(id: string, pref: HandoffPref, opts: { record: false }): Promise<SwitchAccountResult>;
-  finishSwitchIntent(id: string, from: string): void;
   emitAccountSwitch(event: AccountSwitchEvent): void;
   emit(id: string, message: ServerMsg): void;
   broadcast(message: ServerMsg): void;
@@ -78,6 +77,45 @@ export interface SwitchPorts {
 
 export class SwitchAccount {
   constructor(private readonly p: SwitchPorts) {}
+
+  recover() {
+    const { coordinator, sessionStore } = this.p;
+    const intents = coordinator.recovery.recoveryIntents<{ from: string; target: string; model?: string; effort?: Effort }>('switch');
+    for (const { session: id, data } of intents) {
+      try {
+        const row = this.p.dual.local.store.get(id);
+        if (!row) continue;
+        const { type, accountId } = row.account;
+        if (accountId !== data.from && accountId !== data.target) {
+          coordinator.takeFlow(id, 'switch');
+          continue;
+        }
+        if (!isMainEngineId(type)) continue;
+        if (separateAccount(type)) sessionStore.bind(id, { ...this.p.knownBinding(id), engine: type, accountId });
+        else sessionStore.bind(id, { engine: type, accountId });
+        const config = sessionStore.configOf(id);
+        if (config && accountId === data.target && data.model) {
+          sessionStore.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
+        }
+        this.finishSwitchIntent(id, accountId);
+        coordinator.takeFlow(id, 'switch');
+      } catch (err) {
+        console.warn('[engine-v2] 换号恢复失败，保留意图待下次启动重试', id, err);
+        this.p.dots.markUnread(id);
+      }
+    }
+  }
+
+  private finishSwitchIntent(id: string, account: string) {
+    const store = this.p.dual.local.store;
+    // 绑定异步写入，等待期间可能已有下一次切换。
+    const intent = store.intents('switch', id)[0];
+    if (!intent) return;
+    void Promise.resolve(this.p.sessionStore.idle() ?? this.p.store?.idle()).then(() => {
+      if (this.p.shuttingDown || store.get(id)?.account.accountId !== account) return;
+      if (store.intents('switch', id)[0]?.step === intent.step) store.finishIntent(id, 'switch');
+    }).catch(() => this.p.dots.markUnread(id));
+  }
   /** 加载期暂存引擎配置，成功后写入并广播一次，失败丢弃。 */
   readonly loading = new Map<string, { applied?: AppliedSettings }>();
   /** 当前进行中的单会话账号切换任务（同一会话串行） */
@@ -88,6 +126,8 @@ export class SwitchAccount {
       to: string;
       since: number;
       stage: 'validating' | 'waiting' | 'switching';
+      draining: boolean;
+      wakeCompact?: () => void;
       cancelled: boolean;
       forced: boolean;
       committed: boolean;
@@ -158,8 +198,7 @@ export class SwitchAccount {
     if (existing) {
       if (existing.to === target) {
         if (opts.force) {
-          existing.forced = true;
-          void this.p.coordinator.drainSession(id, { force: true, reason: 'account' });
+          this.forceSessionSwitch(id);
         }
         return existing.promise;
       }
@@ -175,6 +214,8 @@ export class SwitchAccount {
       to: target,
       since: this.p.now(),
       stage: 'validating' as 'validating' | 'waiting' | 'switching',
+      draining: false,
+      wakeCompact: undefined as (() => void) | undefined,
       cancelled: false,
       forced: opts.force === true,
       committed: false,
@@ -205,6 +246,11 @@ export class SwitchAccount {
       const from = quota ? (quota.phase === 'switching-out' ? quota.originalAccount : quota.target.account)
         : this.p.runners.get(id)?.accountId ?? prevBound ?? this.p.sessionAccount(id)?.id ?? '';
       entry.from = from || null;
+      // 先通知受理；目录验证结束前仍处于 validating，强制只登记。
+      if (from !== target) {
+        const phase = this.p.runners.get(id)?.phase;
+        this.p.emitAccountSwitch({ sessionId: id, state: 'waiting', from, to: target, ...(phase ? { phase } : {}) });
+      }
 
       const saved = this.p.sessionStore.configOf(id);
       const previous = native ? saved ?? this.p.runners.get(id)?.config ?? quota?.originalConfig : undefined;
@@ -230,6 +276,11 @@ export class SwitchAccount {
       };
 
       let drainStarted = false;
+      const releaseDrain = (release: boolean) => {
+        if (!entry.draining) return;
+        entry.draining = false;
+        this.p.coordinator.cancelSessionDrain(id, { release });
+      };
       let bindWritten = false;
       let runtimeMoved = false;
       /** 换号前的会话记录，失败时按它还原模型和强度 */
@@ -312,22 +363,18 @@ export class SwitchAccount {
         }
 
         entry.stage = 'waiting';
-        const initialPhase = this.p.runners.get(id)?.phase ?? undefined;
-        this.p.emitAccountSwitch({
-          sessionId: id,
-          state: 'waiting',
-          from,
-          to: target,
-          ...(initialPhase ? { phase: initialPhase } : {}),
-        });
-
         const journal = this.p.dual.local.store;
         if (journal.get(id)) journal.intent(id, 'switch', 'drain', { from, target, model: opts.model, effort: opts.effort, quota });
-        drainStarted = true;
+        drainStarted = entry.draining = true;
         const outcome = await this.p.coordinator.drainSession(id, { reason: 'account', force: opts.force || entry.forced });
 
+        // 原生压缩进度可能比回合结束晚，甚至已没有运行器。
+        while (outcome !== 'cancelled' && !entry.cancelled && !this.p.shuttingDown &&
+          this.p.coordinator.occupants(id, false).includes('native-compact')) {
+          await new Promise<void>(resolve => { entry.wakeCompact = resolve; });
+          entry.wakeCompact = undefined;
+        }
         if (outcome === 'cancelled' || entry.cancelled || this.p.shuttingDown) {
-          this.p.coordinator.cancelSessionDrain(id, { release: false });
           return { ok: false, error: '已取消切换', code: 409 };
         }
 
@@ -337,7 +384,8 @@ export class SwitchAccount {
           : native || quota ? validate() : this.p.accounts!.validateTarget?.(target);
         if (recheck && !recheck.ok) {
           const code: 400 | 404 | 409 | 410 = recheck.code === 404 ? 410 : recheck.code;
-          this.p.coordinator.cancelSessionDrain(id, { release: !quota && !rebindOnly });
+          // 尚未迁移或写绑定，复验失败无需重启补写。
+          if (journal.intents('switch', id)[0]?.step === 'drain') journal.finishIntent(id, 'switch');
           drainStarted = false;
           return { ok: false, error: recheck.error, code };
         }
@@ -417,7 +465,7 @@ export class SwitchAccount {
           });
         } catch { /* ignore */ }
 
-        this.p.coordinator.cancelSessionDrain(id, { release: false });
+        releaseDrain(false);
         drainStarted = false;
 
         // 换号成功：结束加载期，按最终值写一次宿主配置、广播一次
@@ -458,6 +506,7 @@ export class SwitchAccount {
             restored = true;
           } catch {
             // 回滚也可能发生在排空已取消之后，重新持有直到核对绑定。
+            entry.draining = false;
             this.p.coordinator.retainSwitch(id);
             failure = '账号切换未能安全还原，已暂停会话，请核对绑定';
             return { ok: false, error: failure, code: 409 };
@@ -489,6 +538,7 @@ export class SwitchAccount {
             }
           } catch {
             restored = false;
+            entry.draining = false;
             this.p.coordinator.retainSwitch(id);
             failure = '账号切换未能安全还原，已暂停会话，请核对绑定';
             return { ok: false, error: failure, code: 409 };
@@ -496,9 +546,7 @@ export class SwitchAccount {
         }
         // 退回已完成：结束加载期，之后的交接兜底按正常路径同步配置
         this.loading.delete(id);
-        if (drainStarted) {
-          this.p.coordinator.cancelSessionDrain(id, { release: !quota && !rebindOnly });
-        }
+        releaseDrain(!quota && !rebindOnly);
         if (!quota && canHandoff && native && storageFor(native.engine)?.kind === 'session' && previous && drainStarted && entry.stage === 'switching') {
           try {
             checkUse();
@@ -520,11 +568,12 @@ export class SwitchAccount {
         }
         return { ok: false, error: failure, code: 409 };
       } finally {
+        releaseDrain(!quota && !rebindOnly);
         // 失败退回：暂存的目标值丢弃，不写不广播
         this.loading.delete(id);
         sourceUse?.release();
         targetUse?.release();
-        if (restored || drainStarted && !bindWritten && !runtimeMoved) this.p.finishSwitchIntent(id, from);
+        if (restored || drainStarted && !bindWritten && !runtimeMoved) this.finishSwitchIntent(id, from);
       }
     };
 
@@ -559,7 +608,11 @@ export class SwitchAccount {
     const entry = this.active.get(id);
     if (!entry || entry.cancelled || entry.stage === 'switching') return false;
     entry.cancelled = true;
-    this.p.coordinator.cancelSessionDrain(id, { release: true });
+    entry.wakeCompact?.();
+    if (entry.draining) {
+      entry.draining = false;
+      this.p.coordinator.cancelSessionDrain(id, { release: true });
+    }
     return true;
   }
 
@@ -569,7 +622,7 @@ export class SwitchAccount {
     const entry = this.active.get(id);
     if (entry && !entry.cancelled) {
       entry.forced = true;
-      void this.p.coordinator.drainSession(id, { force: true, reason: 'account' });
+      if (entry.draining) void this.p.coordinator.drainSession(id, { force: true, reason: 'account' });
       return true;
     }
     if (this.p.coordinator.switching(id)) {

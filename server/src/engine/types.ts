@@ -120,7 +120,7 @@ export interface MainEngine {
   interrupt(accepted?: (owner: object, turn: string | number) => void): void;
   fork?(targetId?: string): Promise<string>;
   loadSession?(opts?: { allowDuringDrain?: boolean }): Promise<void>;
-  rewind(targetId: string): Promise<Json>;
+  rewind(targetId: string, discard?: string[]): Promise<Json>;
   sendNow(id: string): Promise<{ ok: boolean; state?: string }>;
   cancelQueued(id: string): Promise<{ ok: boolean; text?: string }>;
 

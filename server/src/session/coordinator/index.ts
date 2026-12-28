@@ -1,6 +1,7 @@
 import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, QueueMode, CosyeeUserEvent } from '@cosyee/shared';
 import type { Accepted, CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
-import type { ActiveHandoff, Handoff, HandoffOptions } from './handoff.js';
+import { planHandoff, type PlanPorts } from './planHandoff.js';
+import type { Handoff, HandoffOptions } from './handoff.js';
 import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
 import { Configuration, type ConfigPorts } from './configure.js';
 import { Drains, type DrainPorts } from './drain.js';
@@ -32,7 +33,7 @@ interface Ports extends DrainPorts {
   config: ConfigPorts;
   switches: Pick<SwitchAccount, 'start'>;
   handoffs: Pick<Handoff, 'handoffSession'>;
-  plan(id: string, promptId: string, options: { account?: string }): Promise<{ sessionId: string; cwd: string }>;
+  plan(): PlanPorts;
   manual(id: string, focus?: string, context?: ManualContext): Promise<void>;
   quota(id: string, target: CompactTarget, expected?: StopInfo): Promise<CompactResult>;
   recovery: RecoveryPorts;
@@ -56,7 +57,7 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
 
   // 带调用上下文的入口保留原协议结果和同目标换号的 Promise 身份。
   run(cmd: Command<'send'>, by: Trigger, context: SendContext): Promise<Accepted | void>;
-  run(cmd: Plan, by: Trigger): ReturnType<Ports['plan']>;
+  run(cmd: Plan, by: Trigger): ReturnType<typeof planHandoff>;
   run(cmd: Command<'switch-account'>, by: Trigger, context: SwitchContext): Promise<SwitchAccountResult>;
   run(cmd: Command<'handoff'>, by: Trigger, context: HandoffOptions): ReturnType<Handoff['handoffSession']>;
   run(cmd: Command<'compact'> & { target: CompactTarget }, by: Trigger, context: { expected?: StopInfo }): Promise<CompactResult>;
@@ -64,7 +65,7 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
   run(cmd: SessionCommand, by: Trigger): Promise<CommandResult>;
   run(cmd: SessionCommand | Plan, by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext & SendContext>) {
     const id = cmd.sessionId;
-    if (cmd.type === 'handoff' && 'promptId' in cmd) return this.source.plan(id, cmd.promptId, { account: cmd.account });
+    if (cmd.type === 'handoff' && 'promptId' in cmd) return planHandoff(this.source.plan(), id, cmd.promptId, { account: cmd.account });
     let task: Promise<SwitchAccountResult | CompactResult | void>;
     switch (cmd.type) {
       case 'send': {

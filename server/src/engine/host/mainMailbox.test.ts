@@ -866,14 +866,20 @@ it.each([true, false])('额度压缩切回成功=%s：临时实例结束压缩�
   }
 }, 35000);
 
-it('关停废止已签出的原批次许可', async () => {
+it.each(['关停', '回退加扣再解除'])('%s废止已签出的原批次许可', async mode => {
   const { h, box, manager } = await idleHost();
   await manager.awaitRunnerExit(SID);
   setProxyReadiness({ state: 'connecting', since: Date.now() });
   await manager['sendInternal'](SID, h.cwd, '未投', CONFIG, { msgId: second });
   const permit = box.recoveryPermit(SID, () => manager);
   expect(permit).toBeDefined();
-  await manager.shutdown();
+  if (mode === '关停') await manager.shutdown();
+  else {
+    manager['exclusiveOps'].set(SID, '回退');
+    manager.coordinator.syncFlowHolds(SID);
+    manager['exclusiveOps'].delete(SID);
+    manager.coordinator.syncFlowHolds(SID, false);
+  }
   expect(permit!()).toBe(false);
   expect(box.queue(SID)).toMatchObject([{ id: second }]);
 });
@@ -1466,6 +1472,31 @@ it.each(['next', 'later'] as const)('轮内原生压缩时 WS %s 消息不加宿
   expect(f.received()).toEqual(['HOLD', text]);
 });
 
+it.each(['同账号', '目录缺失', '取消'])('查目录时强制换号：%s不提前排空，结束后放行原件', async mode => {
+  const { h, f, start, box, accept } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }] });
+  await start();
+  h.manager['cwdOf'].delete(SID);
+  h.sessionStore.setConfig(SID, CONFIG);
+  let release!: (cwd: string | null) => void;
+  const lookup = new Promise<string | null>(resolve => { release = resolve; });
+  const find = vi.spyOn(h.manager.coordinator.retry['p'].sessions, 'findCwd').mockReturnValueOnce(lookup);
+  const switching = h.manager.switchSessionAccount(SID, 'a');
+  await until(() => find.mock.calls.length);
+  if (mode === '同账号') expect(h.manager.switchSessionAccount(SID, 'a', { force: true })).toBe(switching);
+  else h.manager.forceSessionSwitch(SID);
+  const drained = h.manager.coordinator.isDraining(SID);
+  const summary = h.manager.pendingAccountSwitch(SID);
+  await accept('继续');
+  if (mode === '取消') h.manager.cancelSessionSwitch(SID);
+  release(mode === '目录缺失' ? null : h.cwd);
+  expect((await switching).ok).toBe(mode === '同账号');
+  expect(box.holdReasons(SID)).toEqual([]);
+  expect(drained).toBe(false);
+  expect(summary).toBeNull(); // 同账号没有完成事件，目录也不能显示等待。
+  await untilTurn(h, 'idle', key, '换号结束未唤醒原件');
+  expect(f.received()).toEqual(['继续']);
+});
+
 it('同账号提交即放行 validating 期间受理的消息，无需再发一条，按序各送一次', async () => {
   const { h, f, start, box, accept } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }] });
   await start();
@@ -1509,6 +1540,31 @@ it.each(['重试', '压缩'])('%s遇到已完成但未撤登记的替换，不�
     expect(h.store.readCompaction(SID)).toBeUndefined();
     expect(f.received()).toEqual(['首条']);
   } finally { guard.mockRestore(); manager['replacingRunner'].delete(SID); }
+});
+
+it('没有待换进程时不能把下一次登记误认成本次等待成功', async () => {
+  const { h } = setup();
+  const result = h.manager.coordinator.waitReplacement(SID);
+  h.manager['replacingRunner'].set(SID, Promise.resolve());
+  try { expect(await result).toBe(false); }
+  finally { h.manager['replacingRunner'].delete(SID); }
+});
+
+it.each(['分支', '回退'] as const)('%s独占期间已受理原件也落库暂扣，解扣后送达', async operation => {
+  const { h, f, start, accept } = setup();
+  await accept();
+  h.manager['exclusiveOps'].set(SID, operation);
+  try {
+    h.manager.coordinator.syncFlowHolds(SID);
+    expect(h.store.pending(SID, true)[0]?.heldReason).toBe('restart');
+    expect(f.received()).toEqual([]);
+  } finally {
+    h.manager['exclusiveOps'].delete(SID);
+    h.manager.coordinator.syncFlowHolds(SID);
+  }
+  await start();
+  await untilTurn(h, 'idle', key, '独占结束未放行');
+  expect(f.received()).toEqual(['首条']);
 });
 
 it('重试在入口等换进程，退出后重新检查分支占用，不提前消费停止记录', async () => {

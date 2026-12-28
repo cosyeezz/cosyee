@@ -18,6 +18,7 @@ import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.j
 import { SessionCards } from '../consumers/cards.js';
 import { Compaction, type CompactionRecord } from '../../session/coordinator/compaction.js';
 import { Session } from '../runtime/session.js';
+import { DeliveryLane } from '../runtime/deliveryLane.js';
 import { configOrder } from '../../session/mailbox.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
 import { isAcpEngine, mainCaps, type MainEngine } from '../types.js';
@@ -685,7 +686,15 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   async function settleRewind(s: EngineSession) {
     if (!(s instanceof Session) || !s.unsettledRewind) return;
     const done = await s.settleRewind();
-    if (done) { await projection?.sync(); afterRewind(); }
+    if (done) {
+      await projection?.sync();
+      afterRewind();
+      // 作废旧编号使启动时的整批许可失效，按剩余原件重新核对后放行。
+      const lane = s.registry.mailbox;
+      if (lane.holdReasons(sessionId).includes('restart')) {
+        lane.recoveryPermit(sessionId, () => closing ? undefined : session)?.();
+      } else lane.wakeHead(sessionId);
+    }
   }
   function requireSettled() {
     if (!settled()) throw fault('CONFLICT', '会话还有排队消息、待答复卡片、后台任务或压缩，请处理后再试');
@@ -1115,16 +1124,16 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!native) throw fault('CONFLICT', '缺少分支原生会话编号');
       return native;
     }),
-    rewind: target => run('回退', async s => {
+    rewind: (target, discard) => run('回退', async s => {
       let result;
       if (projection) {
         requireSettled();
-        result = await projection.rewind(target);
+        result = await projection.rewind(target, discard);
       } else {
         // 目标无效时不能白白取消压缩。
         if (s instanceof Session) s.store.point(sessionId, target);
         const cancelledCompact = compaction.cancel();
-        try { result = await s.invoke('rewind', 'apply', { messageId: target, interrupt: true }); }
+        try { result = await s.invoke('rewind', 'apply', DeliveryLane.rewindRequest(target, discard, true)); }
         catch (error) {
           if (cancelledCompact) { swallowed = undefined; await release(s); }
           throw error;

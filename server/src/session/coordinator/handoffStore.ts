@@ -159,11 +159,11 @@ export class HandoffStore {
   }
 
   reusable(s: string, lastTurnId: string): HandoffRecord | null {
-    const row = this.db.prepare(`SELECT * FROM handoffs WHERE s=? AND ${unfinished} AND kind='handoff' AND state IN ('prepared','delivering')`).get(s);
+    const row = this.db.prepare(`SELECT * FROM handoffs WHERE s=? AND ${unfinished} AND kind='handoff' AND state IN ('prepared','delivering','delivered')`).get(s);
     if (!row) return null;
     const record = decode(row);
     // 投递中必须先核对信箱，不能作废后另建目标。
-    if (record.state === 'delivering' || record.lastTurnId === lastTurnId) return record;
+    if (record.state !== 'prepared' || record.lastTurnId === lastTurnId) return record;
     this.advance(record, 'interrupted');
     return null;
   }

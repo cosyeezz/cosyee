@@ -604,6 +604,46 @@ describe('交接安全点与委派等待', () => {
     await h.store.idle();
   });
 
+  it('交接说明写库及失败标记均失败，重复轮末只失败一次并放行', async () => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const deliver = vi.spyOn(h.manager, 'deliverSessionMessage');
+    const db = h.host.dual.local.handoffs['db'];
+    db.exec("CREATE TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
+    try {
+      finishNote(h);
+      h.manager.handoffs.handoffTurnEnded(SID, h.host.last(SID));
+      expect(h.states().filter(s => s?.state === 'failed')).toEqual([{ state: 'failed', error: expect.stringContaining('保存') }]);
+      expect(h.manager.coordinator.occupants(SID)).not.toContain('handoff');
+      expect(h.host.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
+      expect(deliver).not.toHaveBeenCalled();
+    } finally { db.exec('DROP TRIGGER refuse'); }
+  });
+
+  it.each(['重试', '重启'])('目标已受理后抛错，%s只补确认并释放来源', async mode => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    const deliver = h.manager.deliverSessionMessage.bind(h.manager);
+    const delivery = vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async input => {
+      await deliver(input);
+      throw new Error('受理后异常');
+    });
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const saved = finishNote(h);
+    await vi.waitFor(() => expect(h.manager.handoffs.active.has(SID)).toBe(false));
+    expect(h.host.dual.local.mailbox.messageState(saved.targetS!, saved.messageId!)).not.toBe('absent');
+    if (mode === '重启') h.manager.handoffs.recoverSaved();
+    else expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(h.states().at(-1)).toMatchObject({ state: 'done', newSessionId: saved.targetS }));
+    expect(h.manager.coordinator.occupants(SID)).not.toContain('handoff');
+    expect(h.host.dual.local.handoffs.unfinished()).toEqual([]);
+    expect(delivery).toHaveBeenCalledOnce();
+    expect(h.started).toHaveLength(1);
+  });
+
   it('整理轮拒绝新建，已有会话照发；目标失败后改选复用说明与两个编号', async () => {
     const h = makeHarness();
     h.startSession(SID).finish();
@@ -631,6 +671,39 @@ describe('交接安全点与委派等待', () => {
     expect(decisions.list(saved.targetS!).map(item => item.text)).toEqual(['已有决定', '补记']);
     expect(h.accounts.boundAccount(saved.targetS!)).toBe(PREF.target.account);
     expect(h.host.dual.local.handoffs.unfinished()).toEqual([]);
+  });
+
+  it.each(['结果落盘失败', '目标被清理', '完成写库失败'])('确认窗口%s：不提前发完成，只失败一次，剩余记录只补确认', async mode => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const delivery = vi.spyOn(h.manager, 'deliverSessionMessage');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const flush = vi.spyOn(h.jobs, 'flushPersist').mockImplementationOnce(async () => {
+      await gate;
+      if (mode === '结果落盘失败') throw new Error('disk');
+    });
+    const saved = finishNote(h);
+    await vi.waitFor(() => expect(flush).toHaveBeenCalled());
+    const store = h.host.dual.local.handoffs;
+    const before = h.states().at(-1)?.state;
+    if (mode === '目标被清理') store.purge(saved.targetS!);
+    if (mode === '完成写库失败') store['db'].exec("CREATE TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
+    release();
+    await h.manager.handoffs.active.get(SID)?.finishing;
+    expect(before).toBe('preparing');
+    expect(h.states().filter(s => ['failed', 'done'].includes(s?.state)).map(s => s.state)).toEqual(['failed']);
+    expect(h.manager.coordinator.occupants(SID)).not.toContain('handoff');
+    if (mode === '完成写库失败') store['db'].exec('DROP TRIGGER refuse');
+    if (mode !== '目标被清理') {
+      expect(store.unfinished()[0]?.state).toBe('delivered');
+      h.manager.handoffs.recoverSaved();
+      await vi.waitFor(() => expect(h.states().at(-1)).toMatchObject({ state: 'done', newSessionId: saved.targetS }));
+    }
+    expect(store.unfinished()).toEqual([]);
+    expect(delivery).toHaveBeenCalledOnce();
   });
 
   it('两个委派逐个完成，重连补发零剩余，实际创建后才确认结果与来源', async () => {

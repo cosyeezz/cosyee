@@ -98,7 +98,12 @@ export class Handoff {
     // 信箱重放可能早于启动计划。确认落盘前保留 active，避免计划把即将结束的交接重新扣住。
     if (info?.state === 'done' && active.finishing) return;
     if (!this.p.shuttingDown && active.record?.state === 'writing') {
-      this.p.dual.local.handoffs.advance(active.record, info?.state === 'cancelled' ? 'cancelled' : 'failed');
+      try {
+        this.p.dual.local.handoffs.advance(active.record, info?.state === 'cancelled' ? 'cancelled' : 'failed');
+      } catch {
+        // 失败标记也不能落盘时仍须放行来源；重启按未完成整理处理。
+        info = { state: 'failed', error: '交接说明未能保存，请重新发起交接。' };
+      }
     }
     this.active.delete(id);
     this.p.changed(id, active.cwd);
@@ -231,8 +236,13 @@ export class Handoff {
     if (active.writer !== runner || active.writerEnded || !active.pending || !active.record) return;
     active.writerEnded = true;
     const store = this.p.dual.local.handoffs;
-    const record = info ? saveHandoffNote(store, active.record, info, this.settings(id, active.pending), active.notifications ?? [])
-      : store.failWriting(active.record, 'interrupted');
+    let record: HandoffRecord | null;
+    try {
+      record = info ? saveHandoffNote(store, active.record, info, this.settings(id, active.pending), active.notifications ?? [])
+        : store.failWriting(active.record, 'interrupted');
+    } catch {
+      return this.failHandoff(id, active, '交接说明未能保存，请重新发起交接。');
+    }
     if (!record) return this.failHandoff(id, active, '交接已取消');
     active.record = record;
     if (record.error) return this.failHandoff(id, active, record.error);
@@ -278,11 +288,17 @@ export class Handoff {
       active.notifications ??= (record.notifications ?? []).flatMap(ref => pending.filter(({ n }) =>
         ref.resultId ? n.resultId === ref.resultId : n.conversationId === ref.conversationId && n.toolUseId === ref.toolUseId).map(({ n }) => n));
       await this.confirm(id, active, toId);
+      if (active.info.state === 'failed') return { ok: false, code: 409, error: active.info.error ?? '交接确认未能保存，请重启后重试' };
       return { ok: true };
     } catch {
       if (this.p.shuttingDown || this.active.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
-      const failed = record.state === 'prepared' || record.state === 'delivering' ? handoffs.advance(record, 'failed') : null;
-      const error = failed?.error ?? '交接确认未能保存，请重启后重试';
+      // 受理之后的异常不撤销投递；查不清时也保留原编号，下次先核对信箱。
+      let error = '交接确认未能保存，请重启后重试';
+      try {
+        if (record.state === 'prepared' || (record.state === 'delivering' && toId && msgId && mailbox.messageState(toId, msgId) === 'absent')) {
+          error = handoffs.advance(record, 'failed')?.error ?? error;
+        }
+      } catch { /* 保留上次落盘阶段 */ }
       this.failHandoff(id, active, error);
       return { ok: false, code: 409, error };
     }
@@ -292,7 +308,7 @@ export class Handoff {
     this.recoverHandoff(id);
     const active = this.active.get(id);
     if (!active?.recovered || active.record || active.msgId !== msgId) return;
-    if (active.info.state === 'done') return active.finishing;
+    if (active.finishing || active.info.state === 'done') return active.finishing;
     if (error) return this.failHandoff(id, active, error);
     active.msgId = msgId;
     active.toId = newSessionId;
@@ -307,12 +323,12 @@ export class Handoff {
       if (this.p.shuttingDown || this.active.get(id) !== active) return;
       if (active.record && !this.p.dual.local.handoffs.advance(active.record, 'done')) throw new Error('交接已取消');
       active.finishing = undefined;
-      if (active.writerEnded) this.endHandoff(id, active, active.info);
+      this.endHandoff(id, active, { state: 'done', newSessionId });
     }).catch(() => {
       if (this.active.get(id) !== active) return;
-      this.p.emit(id, { t: 'error', message: '交接确认未能保存，请重启后重试' });
+      active.finishing = undefined;
+      this.failHandoff(id, active, '交接确认未能保存，请重启后重试');
     });
-    this.updateHandoff(id, active, { state: 'done', newSessionId });
     return active.finishing;
   }
 
