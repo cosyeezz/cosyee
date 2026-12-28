@@ -377,6 +377,15 @@ export function waitForConfiguration(id: string): Promise<boolean> | undefined {
   })();
 }
 
+/** 未提交配置时保留同步发送；等待期间切换会话也不向错误目标发送。 */
+export function executionGate(id: string, current: () => string | null | undefined, blocked: (configured: boolean) => void) {
+  return waitForConfiguration(id)?.then(ok => {
+    if (ok && current() === id) return true;
+    blocked(ok);
+    return false;
+  });
+}
+
 function configureSession(id: string, patch: SessionPatch) {
   const queue = configuring.get(id) ?? { tail: Promise.resolve(), failed: false };
   configuring.set(id, queue);

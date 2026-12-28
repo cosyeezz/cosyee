@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
-import { waitForConfiguration } from '../core/api';
+import { executionGate, waitForConfiguration } from '../core/api';
 import { settingChanges, useSessionConfigure } from './useSessionConfigure';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,6 +33,22 @@ const change = (next: Partial<SessionConfig>, prev = base) => {
 const ok = (fields: object, revision = 1) => Response.json({ revision, fields });
 const success = { ok: true, effective: 'next-turn' };
 const bodies = () => http.mock.calls.map(([, init]) => JSON.parse(String(init.body)));
+
+it.each(['ok', 'failed', 'switched'])('用户执行共用关口等待配置，失败或切走退回原文：%s', async mode => {
+  let resolve!: (r: Response) => void;
+  http.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+  const saving = change({ model: 'new' });
+  const sent: string[] = [], returned: string[] = [];
+  const sending = executionGate('s', () => current, () => returned.push('原文'))!.then(ok => {
+    if (ok) sent.push('发送', '立即执行');
+  });
+  expect(sent).toEqual([]);
+  if (mode === 'switched') current = 'other';
+  resolve(ok({ model: mode === 'failed' ? { ok: false } : success }));
+  await Promise.all([saving, sending]);
+  expect(sent).toEqual(mode === 'ok' ? ['发送', '立即执行'] : []);
+  expect(returned).toEqual(mode === 'ok' ? [] : ['原文']);
+});
 
 it('只提交有改动的宿主配置字段', () => {
   expect(settingChanges(base, { ...base, engine: 'pi', ultracode: false, model: 'y' })).toEqual(['model']);

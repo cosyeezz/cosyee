@@ -14,7 +14,7 @@ import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData 
 import { accountStore, useAppAccountSnapshot } from '../core/accounts';
 import { entryTitle } from '../ui/sidebar/accountParts';
 import { sharedSkillSelection } from '../ui/capabilities/sharedSkillSelection';
-import { api, waitForConfiguration, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
+import { api, executionGate, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
@@ -1897,15 +1897,32 @@ export function MainApp() {
   const [, bumpRejected] = useState(0);
   /** 退回草稿的会话当时用的引擎和账号；配置在 configs 里。再次发送或用户改选后移除 */
   const returnedDrafts = useRef(new Map<string, { engine: EngineId; account?: string }>());
-  const dispatchSend = useCallback((
+  const beforeExecution = useCallback((sessionId: string, unsent?: string) => {
+    return executionGate(sessionId, () => selIdRef.current, ok => {
+      if (unsent) {
+        const id = uuid();
+        rejectedSends.current.record({ sessionId, id, text: unsent, cwd: '' });
+        rejectedSends.current.handle({ t: 'send.rejected', sessionId, id });
+        rejectedSends.current.flush(selIdRef.current, (sid, body) => composerRef.current?.restoreRejectedText(sid, body) ?? false);
+      }
+      if (!ok) flash('配置未成功，消息尚未发送，请核对配置后重试', 'danger');
+    });
+  }, [flash]);
+  const dispatchSend = useCallback(function dispatch(
     target: { id: string; cwd: string; isNew: boolean; config?: SessionConfig; hidden?: boolean; account?: string },
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
     /** 输入框原文：给了才会在服务端明确拒发时恢复 */
     original?: string,
-  ): string | undefined => {
+    immediate = false,
+  ): string | undefined {
     if (authLostRef.current) return undefined;
+    const waiting = !target.isNew && beforeExecution(target.id, original ?? text);
+    if (waiting) {
+      void waiting.then(ok => { if (ok) dispatch({ ...target, config: configs.current.get(target.id) }, text, mode, replyTo, original, immediate); });
+      return;
+    }
     // 阶段隐藏会话：沿用点开时主界面用的配置（与服务端新建时用的默认一致）；调用方没给就按它的会话配置兜底
     const cfg: SessionConfig = target.config ?? stageConfigRef.current ?? configs.current.get(target.id) ?? (boot?.defaults ?? FALLBACK_CONFIG);
     // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
@@ -1943,11 +1960,12 @@ export function MainApp() {
         if (v.id === target.id) v.replies = { ...v.replies, [msgId]: replyTo };
       });
     }
+    if (immediate) socket.send({ t: 'queue.sendNow', sessionId: target.id, id: msgId });
     return msgId;
-  }, [patch, boot]);
+  }, [patch, boot, beforeExecution]);
 
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
-  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[], original?: string): string | undefined => {
+  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[], original?: string, immediate = false): string | undefined => {
     if (!selCwd) return undefined;
     let id = sel?.id;
     let isNew = false;
@@ -1958,7 +1976,7 @@ export function MainApp() {
     } else if (sel?.fresh && !sentIds.current.has(id)) {
       isNew = true;
     }
-    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...config, engine } }, text, mode, replyTo, original);
+    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...config, engine } }, text, mode, replyTo, original, immediate);
   }, [selCwd, sel, config, engine, dispatchSend]);
 
   /**
@@ -2050,9 +2068,11 @@ export function MainApp() {
     return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo, text);
   }, [sendText, reviewPlanId, intentId, sel, current?.id]);
 
-  const onQueueSendNow = useCallback((id: string) => {
-    if (sel) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
-  }, [sel]);
+  const onQueueSendNow = useCallback(async (id: string) => {
+    if (!sel) return;
+    const pending = beforeExecution(sel.id);
+    if (!pending || await pending) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
+  }, [sel, beforeExecution]);
   const onQueueCancel = useCallback((id: string) => {
     if (sel) socket.send({ t: 'queue.cancel', sessionId: sel.id, id });
   }, [sel]);
@@ -2180,8 +2200,7 @@ export function MainApp() {
         const cur = callLive.current;
         if (!cur.canSend) return false;
         // 执行中开口 = 打断它：先排进去，再立即发送（中断当前这一轮，马上执行这句话），不等这一轮做完
-        const id = cur.sendText(text, cur.running ? 'next' : undefined);
-        if (cur.running && id) cur.onQueueSendNow(id);
+        cur.sendText(text, cur.running ? 'next' : undefined, undefined, text, cur.running);
         return true;
       },
       interrupt: () => callLive.current.onInterrupt(),
@@ -2260,15 +2279,20 @@ export function MainApp() {
 
   promptReplyConfigRef.current = { config, onConfigChange };
 
-  const onPromptReply = useCallback((id: string, reply: PromptReply) => {
+  const onPromptReply = useCallback(async (id: string, reply: PromptReply) => {
     if (!sel) return;
-    // 批准计划后等服务端回执 ok 再把本地权限模式切到 auto；stale 时不切配置，并退回用户输入
+    if (reply.kind === 'approve' || reply.kind === 'revise' || reply.kind === 'intentCorrect' || reply.kind === 'intentConfirm') {
+      const pending = beforeExecution(sel.id, reply.kind === 'revise' ? reply.feedback : reply.kind === 'intentCorrect' ? reply.text : undefined);
+      if (pending && !await pending) return;
+    }
     promptRepliesRef.current!.send(sel.id, id, reply);
-  }, [sel]);
+  }, [sel, beforeExecution]);
 
   /** 计划审批卡「新会话执行」：服务端中断原会话并以计划为首条消息新开会话，这里切过去订阅它的实时流；account = 新会话固定到该账号 */
   const onPlanHandoff = useCallback(async (promptId: string, account?: string) => {
     if (!sel) return;
+    const pending = beforeExecution(sel.id);
+    if (pending && !await pending) return;
     const { sessionId, cwd: dir } = await api.planHandoff(sel.id, promptId, account);
     const c: SessionConfig = { ...config, permissionMode: 'auto' };
     configs.current.set(sessionId, c);
@@ -2278,7 +2302,7 @@ export function MainApp() {
     setSel({ id: sessionId, cwd: dir, fresh: true });
     setOpenSub(null);
     setConfig(c);
-  }, [sel, config]);
+  }, [sel, config, beforeExecution]);
 
   /** 计划审批卡「换账号执行 → 当前窗口」：等本会话切到 account 并固定（旧进程已关），再批准计划，走 stale 批准路径用新账号续接 */
   const onPlanSwitchApprove = useCallback(async (promptId: string, account: string) => {
@@ -3003,14 +3027,8 @@ export function MainApp() {
       acctUi.openDialog(current, null);
       return false;
     }
-    const pending = activeSessionId && waitForConfiguration(activeSessionId);
-    if (pending) return pending.then(ok => {
-      if (activeSessionId !== selIdRef.current) return false;
-      if (!ok) flash('配置未成功，消息尚未发送，请核对配置后重试', 'danger');
-      return ok;
-    });
-    return true;
-  }, [activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
+    return activeSessionId ? beforeExecution(activeSessionId) ?? true : true;
+  }, [beforeExecution, activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
     quotes.length, rememberedModel, sendWhenReady, reviewPlanId, intentId]);
   const toolDraft = useToolDraft(
     {
