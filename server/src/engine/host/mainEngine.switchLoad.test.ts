@@ -875,12 +875,24 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
     await seedSession(h);
 
     h.setBehavior({ b: { mode: 'hangLoad' } });
+    const delay = globalThis.setTimeout.bind(globalThis);
+    const create = h.manager['createEngine'].bind(h.manager);
+    vi.spyOn(h.manager as never, 'createEngine' as never).mockImplementationOnce(((...params: unknown[]) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      return (create as (...a: unknown[]) => unknown)(...params);
+    }) as never);
     const startedAt = Date.now();
-    const res = await h.switchAccount('b', { force: true, quota: engine === 'agy' });
-    const elapsed = Date.now() - startedAt;
-
+    const switching = h.switchAccount('b', { force: true, quota: engine === 'agy' });
+    try {
+      while (!h.readTrace().some(t => t.event === 'load' && t.account === 'b')) {
+        expect(Date.now() - startedAt).toBeLessThan(8_000);
+        await new Promise<void>(resolve => delay(resolve, 15));
+      }
+      vi.advanceTimersByTime(1_500);
+    } finally { vi.useRealTimers(); }
+    const res = await switching;
     expect(res.ok).toBe(false);
-    expect(elapsed).toBeLessThan(8_000);
+    expect(Date.now() - startedAt).toBeLessThan(8_000);
     expect(h.boundAccount()).toBe('a');
     expect(h.storeAccount()).toBe('a');
 

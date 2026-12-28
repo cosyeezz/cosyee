@@ -183,21 +183,27 @@ function wrapHarness() {
   const states = () => sent.filter(m => m.t === 'handoff').map(m => m.info);
   const child = async (name: string, waitForRun = true) => {
     const runs: { o: BackendRunOptions; finish: (text: string) => void }[] = [];
+    let started!: () => void;
+    const running = new Promise<void>(resolve => { started = resolve; });
     const backend = {
       id: 'fake', label: 'fake', available: () => true, models: async () => ({ models: [], current: null, at: 0 }),
       run: (o: BackendRunOptions) => new Promise<BackendResult>(resolve => {
         const sessionId = 'backend-' + name;
         o.onSession?.(sessionId, 'default');
         runs.push({ o, finish: response => resolve({ sessionId, response, stopReason: 'end_turn', toolCalls: 0 }) });
+        started();
         o.signal.addEventListener('abort', () => resolve({ sessionId, response: '', stopReason: 'cancelled', toolCalls: 0 }), { once: true });
       }),
     };
     const ctx = { cwd: dir, backend, agents: { configDir: dir, cwd: dir, disabled: [] } };
     await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '执行', description: name, run_in_background: true },
       ctx, name, new AbortController().signal);
-    if (waitForRun) await vi.waitFor(() => expect(runs).toHaveLength(1));
+    if (waitForRun) {
+      await running;
+      expect(runs).toHaveLength(1);
+    }
     const complete = async (response: string) => {
-      if (!runs.length) await vi.waitFor(() => expect(runs).toHaveLength(1));
+      await running;
       expect(runs).toHaveLength(1);
       expect(runs[0]!.o.signal.aborted).toBe(false);
       runs[0]!.finish(response);

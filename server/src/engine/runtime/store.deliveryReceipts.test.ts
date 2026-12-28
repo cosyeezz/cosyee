@@ -8,7 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isNativeError } from 'node:util/types';
 import type { EngineQueueItem } from '@cosyee/shared';
-import { expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { Store } from './store.js';
 
 const session = 's';
@@ -164,7 +164,7 @@ async function verifiedNode() {
   expect(stat.isFile()).toBe(true);
   expect(stat.nlink).toBe(1);
   const hash = createHash('sha256');
-  for await (const chunk of createReadStream(exe)) hash.update(chunk);
+  for await (const chunk of createReadStream(exe, { highWaterMark: 1024 * 1024 })) hash.update(chunk);
   return { exe, sha256: hash.digest('hex') };
 }
 
@@ -183,7 +183,7 @@ const worker = String.raw`
       const stat = lstatSync(exe);
       if (!stat.isFile() || stat.nlink !== 1 || realpathSync.native(exe) !== exe) throw Error('子进程文件身份异常');
       const hash = createHash('sha256');
-      for await (const chunk of createReadStream(exe)) hash.update(chunk);
+      for await (const chunk of createReadStream(exe, { highWaterMark: 1024 * 1024 })) hash.update(chunk);
       const sha256 = hash.digest('hex');
       if (realpathSync(file) !== file || dirname(file) !== process.env.COSYEE_HOME) throw Error('隔离库不符');
       const { registerHooks } = await import('node:module');
@@ -241,8 +241,7 @@ const worker = String.raw`
   });
 `;
 
-async function interruptAfterCommit(file: string, attempt: string) {
-  const { exe, sha256 } = await verifiedNode();
+async function interruptAfterCommit(file: string, attempt: string, { exe, sha256 }: Awaited<ReturnType<typeof verifiedNode>>) {
   const moduleUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'deliveryReceipts.ts')).href;
   const challenge = randomUUID();
   const root = dirname(file);
@@ -311,12 +310,20 @@ async function interruptAfterCommit(file: string, attempt: string) {
   }
 }
 
-it('真实预留提交后强制结束自有 Node：重开两次仍冻结整批，不重复取得投递权（非物理断电）', async () => {
-  const file = temporaryFile();
-  usingStore(file, store => enqueue(store, queue));
+describe('真实预留提交后强制结束自有 Node（非物理断电）', () => {
+  let file: string;
+  let node: Awaited<ReturnType<typeof verifiedNode>>;
   const attempt = randomUUID();
-  await interruptAfterCommit(file, attempt);
-  for (let pass = 0; pass < 2; pass++) {
+  beforeAll(async () => {
+    node = await verifiedNode();
+    file = temporaryFile();
+    usingStore(file, store => enqueue(store, queue));
+  });
+  let cut: Promise<void> | undefined;
+  const interrupt = () => cut ??= interruptAfterCommit(file, attempt, node);
+  it('提交回执、进程身份和强制退出均核实', interrupt);
+  it.each([1, 2])('第 %i 次重开仍冻结整批，不重复取得投递权', async () => {
+    await interrupt();
     usingStore(file, store => {
       expectPending(store, queue);
       expect(store.receipts.blocked(session)).toStrictEqual(blocked(attempt, batch));
@@ -331,7 +338,7 @@ it('真实预留提交后强制结束自有 Node：重开两次仍冻结整批�
       expect(store.receipts.blocked(session)).toStrictEqual(blocked(attempt, batch));
       expectPending(store, queue);
     });
-  }
+  });
 });
 
 it('同文、同时间和同客户端字段的不同 ID 各有凭证，按输入顺序读取', () => {
