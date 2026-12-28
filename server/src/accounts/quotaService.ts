@@ -46,7 +46,7 @@ export class QuotaService {
     const snapshot = row.unifiedQuota;
     const { at, sample } = fullSample(row);
     const until = quotaAdviceUntil(sample, 'credits' in row);
-    const querySucceeded = until !== null && now < until;
+    const querySucceeded = !source.blocked && until !== null && now < until;
     // 未提交观测的采集失败只影响重试时效，不能替代完整查询的成败。
     const stale = !querySucceeded || sample.status !== 'ok' || !freshFullQuota(at, now)
       || (this.failed.get(epoch) ?? -1) >= (at ?? -1);
@@ -60,7 +60,7 @@ export class QuotaService {
     if (verification) await verification;
     const source = this.accounts.quotaSource(key, true);
     const old = this.read(key, source);
-    if (!source || source.row.disabled || signal?.aborted || ['unsupported', 'vm_unsupported', 'custom_base_url'].includes(old.unavailableReason ?? '')) return old;
+    if (!source || source.blocked || source.row.disabled || signal?.aborted || ['unsupported', 'vm_unsupported', 'custom_base_url'].includes(old.unavailableReason ?? '')) return old;
     const { epoch, generation } = source;
     const now = this.now();
     const { at: full, sample } = fullSample(source.row);

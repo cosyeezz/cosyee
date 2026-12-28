@@ -203,7 +203,7 @@ function addStored(
   const dir = path.join(agyRoot, id);
   fs.mkdirSync(dir, { recursive: true });
   if (o.token !== null) fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), o.token ?? tokenJson(null));
-  h.store.accountDb.write([{ op: 'add', family: 'agy', account: {
+  h.store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'agy', account: {
     id, label: id, dir, createdAt, ...(o.identityHash ? { identityHash: o.identityHash } : {}),
   } }]);
   return dir;
@@ -1723,7 +1723,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), tokenJson(null));
     const db = h.store.accountDb;
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'vm', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
     expect(db.get(key)?.place).toBe('vm');
     expect(db.get(key)?.identityHash).toBeFalsy();
     const at = Date.now();

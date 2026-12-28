@@ -371,7 +371,6 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       });
     }
     await store.load();
-    await store.accountDb.directoriesReady();
     places.attach();
     store.accountDb.setNodeBindingCheck(createNodeBindingChecker(topology?.bindings));
     backfillAccountPlaces({
@@ -1471,12 +1470,12 @@ async function assembleServer(
     suggestAccount: (exclude, engine, model) => {
       if (!routesReady() || !accounts) return null;
       const list = hasAccountCatalog(engine)
-        ? accounts.list().list.filter(a => a.loggedIn && !a.api && !a.kiro).map(a => ({ backend: engine, id: a.id }))
+        ? accounts.subscriptionCandidates().map(id => ({ backend: engine, id }))
         : accountSnapshots.subagentAccounts(true);
       return suggestSessionAccount(exclude, engine, model, list, key => {
         const { id } = key;
         if (!canRun(engine, id) || !(environment[engine].installed || isVmAccount(engine)(id))) return;
-        if (hasAccountCatalog(engine)) return !accounts!.isApi(id) && accounts!.validateTarget(id).ok ? {} : undefined;
+        if (hasAccountCatalog(engine)) return {};
         const row = accountSnapshots.quotaSource(key)?.row;
         if (!row || row.disabled || row.login.status !== 'loggedIn' || sources[key.family].isLoggingIn(id)) return;
         return 'provider' in row ? { provider: row.provider } : {};

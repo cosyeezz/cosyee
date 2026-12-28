@@ -465,7 +465,7 @@ function makeLegacyAccount(h: Harness, id: string, cred: Record<string, unknown>
     JSON.stringify({ baseUrl: 'http://127.0.0.1:19999', apiKey: 'legacy-proxy-key', authType: 'apiKey', kiro: { method, port: 19999 } }),
   );
   if (cred) fs.writeFileSync(path.join(dir, 'kiro', 'credentials.json'), JSON.stringify([cred]));
-  h.accounts.commitNewKiro(id, dir, `旧 ${id}`);
+  h.accounts.commitNewKiro(id, dir, `旧 ${id}`, undefined, undefined, 'host');
   return dir;
 }
 

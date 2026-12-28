@@ -57,6 +57,6 @@ const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undef
 };
 
 export function quotaBinding(row: Origin) {
-  if (row.place === 'vm' || (row.directoryPlace && row.directoryPlace !== row.place) || (!row.directoryPlace && outsideHost(row.dir))) return;
+  if (row.place === 'vm' || row.directoryPlace || outsideHost(row.dir)) return;
   return bindings[row.family]?.(row);
 }

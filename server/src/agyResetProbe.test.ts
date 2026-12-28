@@ -834,7 +834,7 @@ describe('AgyAccounts.testAccount', () => {
     const dir = path.join(agyRoot, id);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: `${id}@example.com` }));
-    store.accountDb.write([{ op: 'add', family: 'agy', account: { id, label: id, dir, createdAt: 1 } }]);
+    store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'agy', account: { id, label: id, dir, createdAt: 1 } }]);
     return dir;
   }
 

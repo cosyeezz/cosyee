@@ -1190,9 +1190,9 @@ describe('CodeBuddyAccounts', () => {
     const original = fs.readFileSync(file);
     const api = { kind: 'codebuddy' as const, codebuddyAccountId: id, tag: 'custom' as const };
     db.write([
-      { op: 'add', family: key.family, account: { id, dir, label: '', createdAt: 1,
+      { op: 'add', directoryPlace: 'host', family: key.family, account: { id, dir, label: '', createdAt: 1,
         ...(method === 'browser' && { identityHash: hashUid(uid)! }) } },
-      { op: 'add', family: main.family, account: { id: main.id, label: '', dir: path.join(tmp, main.id), createdAt: 2 }, api },
+      { op: 'add', directoryPlace: 'host', family: main.family, account: { id: main.id, label: '', dir: path.join(tmp, main.id), createdAt: 2 }, api },
     ]);
     const retry = async () => {
       writeCred(local, { uid, nickname: 'updated' });
@@ -1240,7 +1240,7 @@ describe('CodeBuddyAccounts', () => {
     const file = credFileIn(db.get(key)!.dir!);
     const main = { family: 'claude' as const, id: 'boundmain' };
     if (kind !== 'free') {
-      db.write([{ op: 'add', family: main.family,
+      db.write([{ op: 'add', directoryPlace: 'host', family: main.family,
         account: { id: main.id, label: '', createdAt: now, dir: path.join(tmp, main.id) },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } }]);
       if (kind === 'tombstone') db.write([{ op: 'remove', key: main, at: now }]);
@@ -1314,7 +1314,7 @@ describe('CodeBuddyAccounts', () => {
     const file = credFileIn(dir);
     writeCred(file);
     db.write([
-      { op: 'add', family: key.family, account: { id: key.id, dir, createdAt: now, label: '' } },
+      { op: 'add', directoryPlace: 'host', family: key.family, account: { id: key.id, dir, createdAt: now, label: '' } },
       { op: 'observe', key, generation: 1, value: { at: now, quota: [{ model: 'old', percent: 18, resetAt: null, at: now }],
         credits: { at: now, credits: 12, groups: [] } } },
     ]);
@@ -1409,7 +1409,7 @@ describe('CodeBuddyAccounts', () => {
     const id = 'unknownbefore';
     const key = { family: 'codebuddy' as const, id };
     const dir = path.join(tmp, id);
-    db.write([{ op: 'add', family: key.family, account: { id, dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'host', family: key.family, account: { id, dir, label: '', createdAt: 1 } }]);
     const file = credFileIn(dir);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, '{}');
@@ -1423,7 +1423,7 @@ describe('CodeBuddyAccounts', () => {
       expect(fs.readFileSync(file)).not.toEqual(original);
       expect(accountUseCount(db, key, 'operation')).toBe(1);
       expect(acc.isLoggingIn(id)).toBe(true);
-      db.write([{ op: 'add', family: 'claude',
+      db.write([{ op: 'add', directoryPlace: 'host', family: 'claude',
         account: { id: 'newmain', label: '', createdAt: 1, dir: path.join(tmp, 'newmain') },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } }]);
       revision = db.revision;
@@ -1449,8 +1449,8 @@ describe('CodeBuddyAccounts', () => {
     const dir = path.join(tmp, id);
     const account = { id, label: '', dir, createdAt: 1 };
     db.write([
-      { op: 'add', family: 'codebuddy', account },
-      { op: 'add', family: 'claude', account: { ...account, id: 'boundmain', dir: path.join(tmp, 'boundmain') },
+      { op: 'add', directoryPlace: 'host', family: 'codebuddy', account },
+      { op: 'add', directoryPlace: 'host', family: 'claude', account: { ...account, id: 'boundmain', dir: path.join(tmp, 'boundmain') },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } },
     ]);
     writeCred(local);
@@ -1473,8 +1473,8 @@ describe('CodeBuddyAccounts', () => {
     const account = { id, dir, label: '', createdAt: Date.now() + 1000 };
     const main = { family: 'claude' as const, id: 'mainaccount' };
     store.accountDb.write([
-      { op: 'add', family: 'codebuddy', account },
-      { op: 'add', family: main.family, account: { ...account, id: main.id, dir: path.join(tmp, main.id) },
+      { op: 'add', directoryPlace: 'host', family: 'codebuddy', account },
+      { op: 'add', directoryPlace: 'host', family: main.family, account: { ...account, id: main.id, dir: path.join(tmp, main.id) },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } },
     ]);
     await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });

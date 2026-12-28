@@ -1220,8 +1220,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const identityHash = computeCodexIdentityHash({ email: 'test@example.com', accountId: 'workspace-private' })!;
     const quota = parseCodexRateLimits({ rateLimits: { limitId: 'codex', primary: { usedPercent: 32 } } }, 100);
     db.write([
-      { op: 'add', family: 'agy', account: { id: key.id, dir: path.join(tmp, 'other'), label: '', createdAt: 1 } },
-      { op: 'add', family: 'codex', account: { id: key.id, dir, label: '原名', createdAt: 1,
+      { op: 'add', directoryPlace: 'host', family: 'agy', account: { id: key.id, dir: path.join(tmp, 'other'), label: '', createdAt: 1 } },
+      { op: 'add', directoryPlace: 'host', family: 'codex', account: { id: key.id, dir, label: '原名', createdAt: 1,
         ...(matched ? { identityHash } : {}) } },
       { op: 'observe', key, generation: 1, value: {
         at: 100, login: { status: 'loggedOut', lastLoginAt: 60, expiresAt: 90 }, quota, planType: 'plus',
@@ -1759,7 +1759,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const dir = path.join(root, key.id);
     writeChatgptAuth(dir, 'one@example.com', 'first');
     const db = store.accountDb;
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'host', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
     try {
       acc.runResetProbe(key.id);
       expect(db.get(key)?.observation?.resetProbe?.state).toBe('sending');
