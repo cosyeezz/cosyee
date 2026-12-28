@@ -40,12 +40,6 @@ export interface EngineSessionView {
   capabilities: CapabilityDecl[];
 }
 
-export interface EngineInvokeBody {
-  cap: string;
-  op: string;
-  payload: unknown;
-}
-
 const seg = encodeURIComponent;
 
 export const ENGINE_ROUTES = {
@@ -69,8 +63,6 @@ export const ENGINE_ROUTES = {
   session: (id: string) => `/api/engine/sessions/${seg(id)}`,
   /** GET ?machine → EngineContextUsage | null */
   context: (id: string) => `/api/engine/sessions/${seg(id)}/context`,
-  /** POST EngineInvokeBody → 该操作的返回值 */
-  invoke: (id: string) => `/api/engine/sessions/${seg(id)}/invoke`,
 } as const;
 
 /** 各接口的返回类型，两端共用 */
@@ -89,5 +81,4 @@ export interface EngineApiResponses {
 
 export interface EngineApiBodies {
   policy: ResourcePolicy;
-  invoke: EngineInvokeBody;
 }

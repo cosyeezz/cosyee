@@ -65,6 +65,4 @@ export const engineApi = {
     request<Result['session']>(routes.session(id), q, signal),
   context: (id: string, q: Machine = {}, signal?: AbortSignal) =>
     request<Result['context']>(routes.context(id), q, signal),
-  invoke: (id: string, body: EngineApiBodies['invoke'], q: Machine = {}, signal?: AbortSignal) =>
-    request<unknown>(routes.invoke(id), q, signal, 'POST', body),
 };

@@ -1,8 +1,8 @@
 import {
   ENGINE_ROUTES, type EngineApiResponses, type EngineError,
-  type HistoryQuery, type McpServerSpec, type ResourcePolicy,
+  type McpServerSpec, type ResourcePolicy,
 } from '@cosyee/shared';
-import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
+import { EngineFault, fault, type EngineRegistry } from '../contract.js';
 import { accountRef } from './session.js';
 
 function invalid(): never {
@@ -55,45 +55,6 @@ function policy(value: unknown): value is ResourcePolicy {
     && (mcp.add === undefined || (Array.isArray(mcp.add) && mcp.add.every(server))));
 }
 
-function history(q: unknown): q is HistoryQuery | undefined {
-  const count = (n: unknown) => n === undefined || (typeof n === 'number' && Number.isSafeInteger(n) && n >= 0);
-  return q === undefined || (record(q, ['turns', 'limit', 'before', 'locate', 'since'])
-    && (q.turns === 'all' || count(q.turns)) && count(q.limit) && count(q.before)
-    && (q.locate === undefined || text(q.locate)) && (q.since === undefined || text(q.since)));
-}
-
-/** 只允许 CapabilityOps 的公开操作，不以网页提供的字段名调用任意会话方法。 */
-async function invoke(session: EngineSession, body: unknown) {
-  if (!record(body) || !text(body.cap) || !text(body.op) || !record(body.payload)) invalid();
-  const { cap, op, payload: p } = body;
-  if (cap === 'plan' && op === 'set') {
-    if (typeof p.on !== 'boolean') invalid();
-    return session.invoke(cap, op, { on: p.on });
-  }
-  if (cap === 'rewind' && op === 'apply') {
-    if (!text(p.messageId)) invalid();
-    return session.invoke(cap, op, { messageId: p.messageId });
-  }
-  if (cap === 'fork' && op === 'create') {
-    if ((p.messageId !== undefined && !text(p.messageId))
-      || (p.title !== undefined && typeof p.title !== 'string')) invalid();
-    return session.invoke(cap, op, { messageId: p.messageId, title: p.title });
-  }
-  if (cap === 'compact' && op === 'start') {
-    if (p.focus !== undefined && typeof p.focus !== 'string') invalid();
-    return session.invoke(cap, op, { focus: p.focus });
-  }
-  if (cap === 'subagents' && op === 'history') {
-    if (!text(p.toolUseId) || !history(p.query)) invalid();
-    return session.invoke(cap, op, { toolUseId: p.toolUseId, query: p.query });
-  }
-  if (cap === 'background' && op === 'stop') {
-    if (!text(p.taskId)) invalid();
-    return session.invoke(cap, op, { taskId: p.taskId });
-  }
-  throw fault('UNSUPPORTED', '不支持该会话操作');
-}
-
 function httpStatus({ code }: EngineError) {
   switch (code) {
     case 'INVALID_ARGUMENT': return 400;
@@ -109,7 +70,7 @@ function httpStatus({ code }: EngineError) {
 }
 
 const engineOps = ['accounts', 'models', 'quota', 'tools', 'skills', 'mcp', 'policy'] as const;
-const sessionOps = ['session', 'context', 'invoke'] as const;
+const sessionOps = ['session', 'context'] as const;
 
 function decode(segment: string) {
   try {
@@ -119,7 +80,7 @@ function decode(segment: string) {
   invalid();
 }
 
-type Result = EngineApiResponses[keyof EngineApiResponses] | Awaited<ReturnType<typeof invoke>>;
+type Result = EngineApiResponses[keyof EngineApiResponses];
 
 /** 鉴权和限长由 HTTP 入口统一做。未命中返回 undefined，不读取请求体。 */
 export async function engineRoute(
@@ -196,16 +157,14 @@ export async function engineRoute(
     const id = decode(match[1]);
     const op = sessionOps.find((key) => ENGINE_ROUTES[key](id) === path);
     if (!op) return;
-    if (method !== (op === 'invoke' ? 'POST' : 'GET')) {
+    if (method !== 'GET') {
       return methodError();
     }
     const machine = param('machine');
-    const changes = method === 'GET' ? undefined : await body();
     checkChat(id, machine);
     const registry = sessions.registry;
     const session = await registry.session(id, machine);
     if (op === 'context') return ok(await session.context());
-    if (op === 'invoke') return ok(await invoke(session, changes));
     const info = await session.info();
     const engine = await registry.get(info.account.type, info.account.machine);
     return ok({ info, capabilities: (await engine.describe()).capabilities });

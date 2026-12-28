@@ -108,12 +108,7 @@ it('会话路径解码一次，不再接受配置写入', async () => {
   expect(result?.status).toBe(405);
   expect((await main.session.info()).account.accountId).not.toBe('second');
   expect((await request(routes.context(main.id)))?.body).toBeNull();
-  const invoke = (cap: string, op: string, payload: unknown) => request(routes.invoke(main.id), 'POST', { cap, op, payload });
-  expect((await invoke('plan', 'set', { on: true }))?.status).toBe(200);
-  expect(main.session.state().settings.permissionMode).toBe('plan');
-  expect((await invoke('plan', 'set', { on: 'false' }))?.status).toBe(400);
-  expect((await invoke('other', 'remove', {}))?.status).toBe(422);
-  expect((await invoke('compact', 'start', {}))?.status).toBe(422);
+  expect(await request(path + '/invoke', 'POST', {})).toBeUndefined();
 });
 
 it('拒绝畸形参数、错误方法、绕过拓扑的修改，不透出普通异常', async () => {
@@ -148,67 +143,8 @@ it('查询参数重复、错误方法与读取请求体失败都按契约返回'
     .toMatchObject({ status: 400 });
 });
 
-it('invoke 校验各能力载荷并调用白名单操作', async () => {
+it('读取会话上下文区分本机与不可用的远机', async () => {
   const { main, request } = await setup();
-  const invoke = (cap: string, op: string, payload: unknown) =>
-    request(routes.invoke(main.id), 'POST', { cap, op, payload });
-  expect((await invoke('plan', 'set', { on: false }))?.status).toBe(200);
-  expect((await invoke('plan', 'set', {}))?.status).toBe(400);
-  expect((await invoke('background', 'stop', {}))?.status).toBe(400);
-  expect((await invoke('background', 'stop', { taskId: 'missing' }))?.body).toEqual({ ok: false });
-  expect((await invoke('plan', 'unknown', {}))?.status).toBe(422);
-  expect((await request(routes.invoke(main.id), 'GET'))?.status).toBe(405);
   expect((await request(routes.context(main.id)))?.status).toBe(200);
   expect((await request(routes.context(main.id) + '?machine=other'))?.status).toBe(503);
-});
-
-it('invoke 透传 rewind/fork/compact/subagents 白名单载荷并拒绝非法字段', async () => {
-  const { main, request } = await setup();
-  const invoke = (cap: string, op: string, payload: unknown) =>
-    request(routes.invoke(main.id), 'POST', { cap, op, payload });
-  const spy = vi.spyOn(main.session, 'invoke');
-  const next = (value: unknown) =>
-    (spy as unknown as { mockResolvedValueOnce(v: unknown): void }).mockResolvedValueOnce(value);
-
-  next({ prefill: [{ type: 'text', text: '旧消息' }] });
-  expect(await invoke('rewind', 'apply', { messageId: 'm1' })).toEqual({
-    status: 200, body: { prefill: [{ type: 'text', text: '旧消息' }] },
-  });
-  expect(spy).toHaveBeenLastCalledWith('rewind', 'apply', { messageId: 'm1' });
-
-  next({ sessionId: 'fork-1' });
-  expect(await invoke('fork', 'create', { messageId: 'm1', title: '分叉' })).toEqual({
-    status: 200, body: { sessionId: 'fork-1' },
-  });
-  expect(spy).toHaveBeenLastCalledWith('fork', 'create', { messageId: 'm1', title: '分叉' });
-
-  next({});
-  expect(await invoke('compact', 'start', { focus: '整理上下文' })).toEqual({ status: 200, body: {} });
-  expect(spy).toHaveBeenLastCalledWith('compact', 'start', { focus: '整理上下文' });
-
-  const page = { version: 'v1', entries: [], hasMore: false };
-  next(page);
-  expect(await invoke('subagents', 'history', {
-    toolUseId: 'tool-1', query: { turns: 'all', limit: 10, before: 4, locate: 'u1', since: 'v0' },
-  })).toEqual({ status: 200, body: page });
-  expect(spy).toHaveBeenLastCalledWith('subagents', 'history', {
-    toolUseId: 'tool-1', query: { turns: 'all', limit: 10, before: 4, locate: 'u1', since: 'v0' },
-  });
-
-  for (const [cap, op, payload] of [
-    ['rewind', 'apply', {}],
-    ['rewind', 'apply', { messageId: '' }],
-    ['rewind', 'apply', { messageId: 1 }],
-    ['fork', 'create', { messageId: 1 }],
-    ['fork', 'create', { title: 1 }],
-    ['compact', 'start', { focus: 1 }],
-    ['subagents', 'history', {}],
-    ['subagents', 'history', { toolUseId: '' }],
-    ['subagents', 'history', { toolUseId: 't', query: { turns: -1 } }],
-    ['subagents', 'history', { toolUseId: 't', query: { limit: 1.5 } }],
-    ['subagents', 'history', { toolUseId: 't', query: { locate: '' } }],
-    ['subagents', 'history', { toolUseId: 't', query: { unknown: 1 } }],
-  ] as const) {
-    expect((await invoke(cap, op, payload))?.status, `${cap}.${op} ${JSON.stringify(payload)}`).toBe(400);
-  }
 });

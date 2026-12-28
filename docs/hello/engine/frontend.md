@@ -44,6 +44,7 @@ paths:
 - `engine/queries.ts` 的 `useEngineCatalog` 给两个草稿选择器、交接框和账号 hook 提供可用性与原因。请求须带 `v=2`，不带时服务端返回旧格式；旧服务端不认这个参数，也会返回旧格式，按没有目录处理。目录外的引擎保持可选，当前选中不可用时只说明原因，不改选。
 - `EngineResources` 默认清单只传所选引擎和 `defaultCwd`，不沿用会话或活跃账号；无工作空间不请求。默认只读，不查策略；仅已支持策略写入的宿主传 `defaultPolicyWritable` 保留原保存入口。服务端校验工作空间并解析明确配置的默认账号，清单能读不代表策略能写。
 - 已有会话读取 `EngineSessionView`：`EngineSessionPanel` 显示出口与能力，传入的 `refreshKey` 变化时仅重查可见的 MCP 列表并取消旧请求，旧列表保留到新结果返回。`refreshKey` 由 `engine/useMcpRefreshKey.ts` 生成，只随运行状态、MCP 状态、配置保存或手动刷新变化，打开会话时的自动采集不触发；服务端不设 `toolsManaged=false`，`EngineResources` 正式界面走不到。会话 404 时隐藏并走旧通道。带会话的工具、Skill、MCP 查询返回 `SESSION_CLOSED`（未登记与已结束共用）时显示中性说明和「刷新」，其他错误写明读取的是哪一项（`engine/LoadFailure.tsx`）。
+- 升级提示：移除公开的 `POST /api/engine/sessions/:id/invoke`；计划、回退、分叉、压缩等仍使用各自正式入口。内部引擎能力不变。
 - 模型、强度、权限、ultracode 和单会话工具策略走 `PATCH /api/sessions/:id/config`。同一会话串行提交，按字段回退失败项。发送等待提交结束，失败保留原文。升级提示：已移除 WS config 和引擎会话 PATCH；仅新建首条可带配置，旧页面向已有会话发送会被拒绝，请刷新。
 - 预览：`?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>`，`view=panel` 可加 `&placement=wsl2`、`&resources=<closed|error>`。
 
