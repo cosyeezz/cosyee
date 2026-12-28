@@ -7,7 +7,8 @@
 //
 // 刷新流程：scanEditor（扁平文本 + 光标偏移）→ tokenize → 与现有 DOM 逐行比对，只重建不一致的行 →
 // 按偏移还原光标。内容没变的行不动（保住原生撤回栈与光标），所以平时打字几乎零 DOM 写入。
-import { CHIP_CLASS, isPendingChip } from './editorDom';
+import { CHIP_CLASS, isPendingChip, isSessionChip, sessionChipText } from './editorDom';
+import { needsMentionSpace } from '../../core/composer';
 import { CHIP_CHAR, MAX_HIGHLIGHT_CHARS, tokenize, type Piece } from './mdHighlight';
 
 export const LINE_CLASS = 'cz-md-line';
@@ -102,29 +103,59 @@ export function scanEditor(root: HTMLElement, points: ScanPoint[] = []): ScanRes
 export function scanDictation(root: HTMLElement, points: ScanPoint[] = []) {
   const scan = scanEditor(root, points);
   const { text, chips, offsets } = scan;
-  const pending: number[] = [];
+  // 只在芯片处记录坐标差：草稿展开会话、忽略占位，并在附件旁补分隔空格。
+  const spans: { at: number; from: number; to: number; pending: boolean }[] = [];
+  let start = 0, body = '', file = false;
+  const append = (s: string) => {
+    if (!s) return;
+    if (file && needsMentionSpace(s)) {
+      body += ' ';
+      spans[spans.length - 1].to++;
+    }
+    body += s;
+    file = false;
+  };
   chips.forEach((chip, i) => {
-    if (isPendingChip(chip)) pending.push(scan.positions[i]);
-  });
-  let start = 0;
-  let body = '';
-  for (const at of pending) {
-    body += text.slice(start, at);
+    const at = scan.positions[i];
+    append(text.slice(start, at));
+    const pending = isPendingChip(chip);
+    const from = body.length;
+    if (!pending) {
+      if (isSessionChip(chip)) append(sessionChipText(chip));
+      else {
+        if (body && !/\s$/.test(body)) body += ' ';
+        body += CHIP_CHAR;
+        file = true;
+      }
+    }
+    spans.push({ at, from, to: body.length, pending });
     start = at + 1;
-  }
-  body += text.slice(start);
+  });
+  append(text.slice(start));
+  const toDom = (n: number) => {
+    let shift = 0;
+    for (const s of spans) {
+      if (n < s.from) break;
+      if (n < s.to) return s.at;
+      shift = s.at + 1 - s.to;
+    }
+    return n + shift;
+  };
   return {
     text: body,
-    offsets: offsets.map(n => n - pending.filter(at => at < n).length),
+    offsets: offsets.map(n => {
+      let shift = 0;
+      for (const s of spans) {
+        if (s.at >= n) break;
+        shift = s.to - s.at - 1;
+      }
+      return n + shift;
+    }),
     apply(edit: { from: number; to: number; insert: string; caret: number }, select: boolean) {
-      let before = 0, inside = 0;
-      pending.forEach((at, i) => {
-        if (at - i <= edit.from) before++;
-        else if (at - i < edit.to) inside++;
-      });
+      const from = toDom(edit.from), to = toDom(edit.to);
+      const inside = spans.filter(s => s.pending && s.at >= from && s.at < to).length;
       applyScannedEdit(root, scan, {
-        from: edit.from + before, to: edit.to + before + inside,
-        insert: edit.insert + CHIP_CHAR.repeat(inside), caret: edit.caret + before,
+        from, to, insert: edit.insert + CHIP_CHAR.repeat(inside), caret: edit.caret + from - edit.from,
       }, select, inside > 0);
     },
   };

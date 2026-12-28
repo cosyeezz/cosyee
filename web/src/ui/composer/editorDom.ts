@@ -22,6 +22,8 @@ export const SESSION_ID_ATTR = 'data-sid';
 export const SESSION_TITLE_ATTR = 'data-stitle';
 export const isSessionChip = (el: Element): boolean => el.hasAttribute(SESSION_ID_ATTR);
 
+export const sessionChipText = (el: HTMLElement) => sessionRefText(el.getAttribute(SESSION_TITLE_ATTR) ?? '', el.getAttribute(SESSION_ID_ATTR) ?? '');
+
 export function readChip(el: HTMLElement): ChipData {
   const kind = (el.dataset.kind as ChipKind) || 'file';
   return { kind, path: el.dataset.path ?? '', label: el.dataset.label ?? '', token: el.dataset.token || undefined };
@@ -48,7 +50,7 @@ export function readSegments(root: HTMLElement): Segment[] {
     if (el.classList.contains(CHIP_CLASS)) {
       if (isPendingChip(el)) return;
       if (isSessionChip(el)) {
-        pushText(sessionRefText(el.getAttribute(SESSION_TITLE_ATTR) ?? '', el.getAttribute(SESSION_ID_ATTR) ?? ''));
+        pushText(sessionChipText(el));
         return;
       }
       const c = readChip(el);
