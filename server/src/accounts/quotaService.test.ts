@@ -96,7 +96,7 @@ async function subscription(mode: string) {
 it('普通额度读取不复核本机绑定，建议读取才识别凭据改写', async () => {
   const { accounts, credential } = await subscription('本机');
   credential('changed');
-  expect(accounts.quotaSource(key)?.row.quota?.bindingLost).not.toBe(true);
+  expect(accounts.quotaSource(key)?.row.quota).not.toMatchObject({ bindingLost: true });
   expect(accounts.quotaSource(key, true)?.row.quota).toMatchObject({ bindingLost: true });
 });
 
