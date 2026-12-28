@@ -11,7 +11,7 @@ import type {
 import { fault, type NativeSessionRef, type SessionParent } from '../contract.js';
 import { userFrame } from './common.js';
 import { DamagedRecord } from '../shared/persisted.js';
-import { compactionData, content, inputItem, intentData, sessionData, turnMessages } from './persisted.js';
+import { compactionData, content, inputItem, intentData, sessionData, turnData } from './persisted.js';
 import { DeliveryReceipts, deliveryRows } from './deliveryReceipts.js';
 
 export interface Opening {
@@ -702,7 +702,7 @@ export class Store {
   start(s: string, turn: EngineTurn, anchor?: string) {
     this.transaction(() => {
       this.sql('DELETE FROM openings WHERE s=?').run(s);
-      this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
+      this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify({ consumedSteerIds: [], ...turn }), anchor ?? null);
       this.sql('INSERT OR REPLACE INTO inflight(s,t) VALUES(?,?)').run(s, turn.turnId);
       this.bump(s);
     });
@@ -711,7 +711,7 @@ export class Store {
       hostInterrupted = false, activitySaved = false, expected?: RecordData) {
     this.transaction(() => {
       const ended = this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
-        .run(JSON.stringify({ ...turn, ...result, endedAt }), s, turn.turnId);
+        .run(JSON.stringify({ consumedSteerIds: [], ...turn, ...result, endedAt }), s, turn.turnId);
       if (!ended.changes) throw fault('INTERNAL', '回合结束结果未写入');
       if (!hostInterrupted && !this.finishInflight(s, turn.turnId) && this.hasInflight(s, turn.turnId)) {
         throw fault('INTERNAL', '回合执行标记未清除');
@@ -731,14 +731,29 @@ export class Store {
     return !this.sql('SELECT 1 FROM turns WHERE s=? AND id NOT IN (SELECT t FROM inflight WHERE s=?) LIMIT 1').get(s, s)
       && (this.hasAnyInflight(s) || this.receipts.hasPending(s));
   }
+  private readTurn(s: string, raw: unknown): Turn {
+    const turn = turnData(raw) as Turn;
+    if (turn.consumedSteerIds) return turn;
+    // 旧库混存开轮和插话，只信同轮、同编号的用户帧，不猜缺失的模式。
+    const messageIds: string[] = [], consumedSteerIds: string[] = [];
+    for (const id of turn.messageIds) {
+      const row = this.sql(`SELECT data FROM frames WHERE s=? AND t=? AND n=(SELECT n FROM locations WHERE s=? AND id=?)`)
+        .get(s, turn.turnId, s, id);
+      const frame = row && JSON.parse(String(row.data));
+      if (frame?.type !== 'user' || frame.uuid !== id) continue;
+      if (frame.mode === 'next') consumedSteerIds.push(id);
+      else if (frame.mode === 'start' || frame.mode === 'later') messageIds.push(id);
+    }
+    return { ...turn, messageIds, consumedSteerIds };
+  }
   lastTurn(s: string) {
     const row = this.sql('SELECT data FROM turns WHERE s=? ORDER BY rowid DESC LIMIT 1').get(s);
-    const turn = row && JSON.parse(String(row.data)) as Turn;
+    const turn = row && this.readTurn(s, row.data);
     return turn?.outcome && turn.endedAt !== undefined ? { ...turn, outcome: turn.outcome, endedAt: turn.endedAt } : null;
   }
   turnInput(s: string, id: string): { id: string; text: string }[] {
     const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
-    const ids = row ? turnMessages(row.data) : [];
+    const ids = row ? this.readTurn(s, row.data).messageIds : [];
     return ids.map(id => {
       const frame = this.detail(s, id);
       if (frame === null) return { id, text: '' };
@@ -754,7 +769,7 @@ export class Store {
   turnOfMessage(s: string, messageId: string): Turn | undefined {
     const row = this.sql(`SELECT data FROM turns WHERE s=? AND id=
       (SELECT t FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?))`).get(s, s, s, messageId);
-    const turn = row ? JSON.parse(String(row.data)) as Turn : undefined;
+    const turn = row ? this.readTurn(s, row.data) : undefined;
     return turnHasMessage(turn, messageId) ? turn : undefined;
   }
   turnFrames(s: string, t: string): unknown[] {
@@ -854,7 +869,7 @@ export class Store {
     }
     return { version, entries: frames.map((row) => JSON.parse(String(row.data))),
       turns: turns.map((row) => {
-        const turn = JSON.parse(String(row.data)) as Turn;
+        const turn = this.readTurn(s, row.data);
         const usage = usageByTurn.get(String(row.id));
         return usage ? { ...turn, usage } : turn;
       }), hasMore: start > 1,
@@ -865,7 +880,7 @@ export class Store {
     if (messageId === undefined) return { dropTurns: 0, row: Number.MAX_SAFE_INTEGER };
     const hit = this.sql(`SELECT rowid,anchor,data FROM turns WHERE s=? AND id=
       (SELECT t FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?))`).get(s, s, s, messageId);
-    if (!hit || !(JSON.parse(String(hit.data)) as Turn).messageIds.includes(messageId)) {
+    if (!hit || !this.readTurn(s, hit.data).messageIds.includes(messageId)) {
       throw fault('INVALID_ARGUMENT', '找不到该回合的起始消息');
     }
     const row = Number(hit.rowid);

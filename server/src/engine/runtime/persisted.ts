@@ -46,10 +46,12 @@ export function compactionData(raw: unknown) {
   return d;
 }
 
-export function turnMessages(raw: unknown): string[] {
+export function turnData(raw: unknown) {
   const d = JSON.parse(String(raw));
-  if (!d || !strings(d.messageIds)) throw new DamagedRecord('回合记录损坏');
-  return d.messageIds;
+  if (!d || !strings(d.messageIds) || (d.consumedSteerIds !== undefined && !strings(d.consumedSteerIds))) {
+    throw new DamagedRecord('回合记录损坏');
+  }
+  return d;
 }
 
 export function content(value: unknown): value is EngineQueueItem['content'] {
