@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { patchConfig } from './configHttpFixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { settingsFixture, SID, until, type EngineName, type SettingsHost } from './settingsFixture.js';
@@ -36,6 +38,20 @@ async function running(engine: EngineName) {
 }
 
 describe('会话级 PATCH 的资源入口', () => {
+  it('冷会话工具配置传入项目目录，省略时使用登记目录', async () => {
+    const t = await running('claude');
+    await t.reboot();
+    const { manager, cwd } = t.host();
+    manager['cwdOf'].delete(SID);
+    const apply = vi.spyOn(manager, 'applyToolProfile');
+    const project = path.dirname(cwd);
+    for (const dir of [project, undefined]) {
+      const res = await patchConfig(manager, SID, { tools: { tools: {} } }, dir ? `?cwd=${encodeURIComponent(dir)}` : '');
+      expect(res.status).toBe(200);
+      expect(apply.mock.calls.at(-1)?.[3]).toBe(dir ?? cwd);
+    }
+  }, 30_000);
+
   const rejected: Array<[string, Record<string, unknown>]> = [
     ['skills on', { resources: { skills: { 'demo-skill': 'on' } } }],
     ['skills user-invocable-only', { resources: { skills: { 'demo-skill': 'user-invocable-only' } } }],

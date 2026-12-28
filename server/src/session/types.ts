@@ -74,7 +74,7 @@ export type SessionCommand = { sessionId: string } & (
   | { type: 'compact'; focus?: string; target?: CompactTarget }
   | { type: 'handoff'; choice: HandoffPref }
   | { type: 'switch-account'; account: string; model?: string; effort?: Effort; force?: boolean; run?: boolean }
-  | { type: 'configure'; config: SessionPatch }
+  | { type: 'configure'; config: SessionPatch; cwd?: string }
   | { type: 'retry'; action: StopResetAction | 'now' | 'cancel'; target?: CompactTarget }
   | { type: 'resume' }
 );

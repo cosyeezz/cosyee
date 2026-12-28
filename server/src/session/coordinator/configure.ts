@@ -12,7 +12,7 @@ export interface ConfigPorts {
   live(id: string, patch: Settings, current: () => boolean): Promise<{ revision: number; fields: ConfigureResult['fields'] & { permissionMode?: ConfigFieldResult } }> | undefined;
   revision?(): number;
   save(id: string, config: SessionConfig, revision: number): void;
-  tools(id: string, changes: NonNullable<SessionPatch['tools']>): Promise<ConfigFieldResult & Pick<ConfigReceipt, 'profile'>>;
+  tools(id: string, changes: NonNullable<SessionPatch['tools']>, cwd?: string): Promise<ConfigFieldResult & Pick<ConfigReceipt, 'profile'>>;
 }
 
 const bad = (message: string) => ({ ok: false, effective: 'next-start', error: { code: 'INVALID_ARGUMENT', message, retryable: false } } as const);
@@ -33,16 +33,16 @@ export class Configuration {
   private version = 0;
   constructor(private readonly p: ConfigPorts, private readonly blocked: (id: string) => string | undefined) {}
 
-  run(id: string, patch: SessionPatch): Promise<CommandResult> {
+  run(id: string, patch: SessionPatch, cwd?: string): Promise<CommandResult> {
     const previous = this.pending.get(id);
-    const task = (previous ?? Promise.resolve()).then(() => this.apply(id, patch)).catch((e): CommandResult => ({
+    const task = (previous ?? Promise.resolve()).then(() => this.apply(id, patch, cwd)).catch((e): CommandResult => ({
       status: 'failed', code: e?.status === 400 ? 400 : 409, error: e instanceof Error ? e.message : '配置失败',
     })).finally(() => { if (this.pending.get(id) === task) this.pending.delete(id); });
     this.pending.set(id, task);
     return task;
   }
 
-  private async apply(id: string, patch: SessionPatch): Promise<CommandResult> {
+  private async apply(id: string, patch: SessionPatch, cwd?: string): Promise<CommandResult> {
     const invalid = patchError(patch);
     if (invalid) return { status: 'failed', code: invalid === unsupportedResources || invalid === unsupportedPrompt ? 422 : 400, error: invalid };
     const error = this.blocked(id);
@@ -98,7 +98,7 @@ export class Configuration {
     let profile: ConfigReceipt['profile'];
     if (patch.tools) {
       try {
-        const field = await this.p.tools(id, patch.tools);
+        const field = await this.p.tools(id, patch.tools, cwd);
         profile = field.profile;
         fields.tools = { effective: field.effective, enforced: field.enforced, error: field.error, ok: !field.error,
           actual: field.error ? undefined : patch.tools };

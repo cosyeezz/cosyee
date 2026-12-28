@@ -3363,7 +3363,8 @@ export function createHandler(deps: HttpDeps) {
       const sessionId = decodeURIComponent(m[1]!);
       if (!isSafe(sessionId)) throw new HttpError(400, '会话 id 不合法');
       const config = await readJson(req);
-      const result = await deps.manager.coordinator.run({ type: 'configure', sessionId, config }, { by: 'user' });
+      const cwd = q.has('cwd') ? needCwd(q.get('cwd')) : undefined;
+      const result = await deps.manager.coordinator.run({ type: 'configure', sessionId, config, cwd }, { by: 'user' });
       if (result.status === 'failed') throw new HttpError(result.code, result.error);
       if (result.status !== 'done' || !result.configured) throw new HttpError(409, '配置未确认');
       const { profile } = result.configured;
@@ -3741,7 +3742,7 @@ export function createHandler(deps: HttpDeps) {
       const cwd = body.cwd?.trim() ? body.cwd : undefined;
       if (body.apply === 'session') {
         if (!sessionId) throw new HttpError(400, 'apply 为 session 时必须提供 sessionId');
-        const result = await deps.manager.coordinator.run({ type: 'configure', sessionId, config: { tools: body.patch } }, { by: 'user' });
+        const result = await deps.manager.coordinator.run({ type: 'configure', sessionId, config: { tools: body.patch }, cwd: cwd && needCwd(cwd) }, { by: 'user' });
         if (result.status === 'failed') throw new HttpError(result.code, result.error);
         const receipt = result.status === 'done' ? result.configured : undefined;
         if (!receipt?.profile) throw new HttpError(400, receipt?.fields.tools?.error?.message ?? '工具配置未确认');

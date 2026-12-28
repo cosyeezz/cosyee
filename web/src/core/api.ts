@@ -386,10 +386,10 @@ export function executionGate(id: string, current: () => string | null | undefin
   });
 }
 
-function configureSession(id: string, patch: SessionPatch) {
+function configureSession(id: string, patch: SessionPatch, cwd?: string | null) {
   const queue = configuring.get(id) ?? { tail: Promise.resolve(), failed: false };
   configuring.set(id, queue);
-  const result = queue.tail.then(() => req<ConfigReceipt>('PATCH', `/api/sessions/${encodeURIComponent(id)}/config`, patch));
+  const result = queue.tail.then(() => req<ConfigReceipt>('PATCH', `/api/sessions/${encodeURIComponent(id)}/config${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`, patch));
   const tail = result.then(receipt => {
     if (Object.keys(patch).some(k => !receipt.fields[k as keyof SessionPatch]?.ok)) queue.failed = true;
   }, () => { queue.failed = true; }).finally(() => {
@@ -681,7 +681,7 @@ export const api = {
   /** 提交工具 / 子代理设置补丁（new = 仅新会话生效；live = 所有会话实时生效；session = 仅应用到指定会话） */
   applyToolProfile: async (patch: ToolProfilePatch, apply: ToolProfileApply, sessionId?: string | null, cwd?: string | null) => {
     if (apply === 'session' && sessionId) {
-      const result = await configureSession(sessionId, { tools: patch });
+      const result = await configureSession(sessionId, { tools: patch }, cwd);
       if (!result.fields.tools?.ok || !result.profile) throw new Error(result.fields.tools?.error?.message ?? '工具配置未确认');
       return { ok: true as const, ...result.profile };
     }

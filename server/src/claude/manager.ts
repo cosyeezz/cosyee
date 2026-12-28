@@ -1064,9 +1064,10 @@ export class Manager {
           if (runner && hasAccountCatalog(runner.engine)) this.dual.refreshToolPermissions(runner);
           this.broadcast({ t: 'session.config', sessionId: id, config, revision, account: runner?.accountId ?? undefined });
         },
-        tools: async (id, tools) => {
+        tools: async (id, tools, project) => {
           let field: import('@cosyee/shared').ConfigFieldResult = { effective: 'next-start', enforced: false };
-          const profile = await this.applyToolProfile(tools, 'session', id, this.cwdOf.get(id), result => { field = result; });
+          const cwd = project ?? this.cwdOf.get(id) ?? this.dual.local.store.get(id)?.cwd ?? await this.sessions?.findCwd?.(id);
+          const profile = await this.applyToolProfile(tools, 'session', id, cwd ?? undefined, result => { field = result; });
           return { ...field, profile };
         },
       },

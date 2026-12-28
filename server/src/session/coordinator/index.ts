@@ -83,7 +83,7 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
           error => ({ status: 'failed', code: error?.status === 404 ? 404 : 409, error: error instanceof Error ? error.message : '消息未受理' }),
         );
       }
-      case 'configure': return this.configuration.run(id, cmd.config);
+      case 'configure': return this.configuration.run(id, cmd.config, cmd.cwd);
       case 'switch-account': {
         const { account, model, effort, force, run } = cmd;
         task = this.source.switches.start(id, account, { model, effort, force, run }, context?.quota,
