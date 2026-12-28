@@ -487,11 +487,8 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
       send: (m: { t: string; message?: string }) => { if (m.t === 'error' && m.message) errors.push(m.message); },
     }]) as never);
 
-    // 与 server.ts:2800-2818 保持一致：接入 updated 回调，还原生产路由接线。
     const api = {
       get registry() { return dual.local.registry; },
-      updated: (info: Parameters<Manager['syncEngineConfigured']>[0], result: Parameters<Manager['syncEngineConfigured']>[1]) =>
-        manager.syncEngineConfigured(info, result),
       ownsChat(id: string, machine: string) {
         const row = dual.local.store.get(id);
         return machine === dual.local.registry.machine && row?.account.machine === machine && row.kind === 'chat' && !row.ephemeral;
@@ -511,7 +508,12 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     let closed: Promise<void> | undefined;
     const host: SettingsHost = {
       manager, dual, sessionStore, cwd, home, claudeDir, errors, broadcasts,
-      patchSession: bodyObj => callRoute('PATCH', `/api/engine/sessions/${SID}`, bodyObj),
+      patchSession: async config => {
+        const result = await manager.coordinator.run({ type: 'configure', sessionId: SID, config }, { by: 'user' });
+        if (result.status === 'done') return { status: 200, body: result.configured! };
+        if (result.status === 'failed') return { status: result.code, body: { error: { message: result.error } } };
+        throw new Error('配置未完成');
+      },
       getSession: () => callRoute('GET', `/api/engine/sessions/${SID}`),
       getSessionContext: () => callRoute('GET', `/api/engine/sessions/${SID}/context`),
       close: () => closed ??= (async () => { await manager.shutdown(); await dual.dispose(); await state.idle().catch(() => {}); })(),

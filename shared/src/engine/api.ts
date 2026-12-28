@@ -7,8 +7,6 @@
  */
 import type {
   CapabilityDecl,
-  ConfigureResult,
-  ConfigureSession,
   EngineAccountInfo,
   EngineContextUsage,
   EngineDescriptor,
@@ -67,7 +65,7 @@ export const ENGINE_ROUTES = {
   mcp: (type: EngineType) => `/api/engines/${seg(type)}/mcp`,
   /** GET ?machine → ResourcePolicy；PUT ResourcePolicy → ResourcePolicy */
   policy: (type: EngineType) => `/api/engines/${seg(type)}/policy`,
-  /** GET ?machine → EngineSessionView；PATCH ConfigureSession → ConfigureResult */
+  /** GET ?machine → EngineSessionView */
   session: (id: string) => `/api/engine/sessions/${seg(id)}`,
   /** GET ?machine → EngineContextUsage | null */
   context: (id: string) => `/api/engine/sessions/${seg(id)}/context`,
@@ -86,12 +84,10 @@ export interface EngineApiResponses {
   mcp: EngineMcpInfo[];
   policy: ResourcePolicy;
   session: EngineSessionView;
-  configure: ConfigureResult;
   context: EngineContextUsage | null;
 }
 
 export interface EngineApiBodies {
   policy: ResourcePolicy;
-  configure: ConfigureSession;
   invoke: EngineInvokeBody;
 }

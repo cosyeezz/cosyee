@@ -424,7 +424,7 @@ it.each(['停止', '同值写停', '换轮', '待答', '换实例', '新发', '�
     if (change === '关闭') await manager.shutdown();
     if (change === '新发') {
       const client = { send: vi.fn() };
-      await manager.handle(client as never, { t: 'send', sessionId: id, id: '11111111-1111-4111-8111-111111111111', isNew: false, cwd: dir, text: '新发', config });
+      await manager.handle(client as never, { t: 'send', sessionId: id, id: '11111111-1111-4111-8111-111111111111', isNew: false, cwd: dir, text: '新发' });
       expect(dual.local.mailbox.queue(id).map(item => item.text)).toContain('新发');
     }
     finish('present');
@@ -505,12 +505,11 @@ it('轮内原生压缩不独占换号：按整轮等排空，仍阻止重复压�
 });
 
 it.each(['turn', 'compact', 'native-compact', 'handoff', 'switch-account', 'drain', 'replace', '回退', '分支', 'unknown', 'quota-compact', 'purge'])(
-  'WS config 在 %s 占用时当场更新存储和进程，只有借号压缩和永久删除拒绝', async held => {
+  '协调器配置在 %s 占用时当场更新存储和进程，只有借号压缩和永久删除拒绝', async held => {
     const { manager, sessionStore, stops, dual } = fixture(true, true);
-    const setConfig = vi.fn();
-    const send = vi.fn();
+    const configureLive = vi.fn();
     const next = { ...config, model: 'opus', effort: 'high' } as const;
-    manager['runners'].set(id, { alive: true, status: held === 'turn' ? 'running' : 'idle', setConfig } as never);
+    manager['runners'].set(id, { alive: true, status: held === 'turn' ? 'running' : 'idle', configureLive } as never);
     try {
       switch (held) {
         case 'compact': manager['compactFlows'].add(id); break;
@@ -531,19 +530,18 @@ it.each(['turn', 'compact', 'native-compact', 'handoff', 'switch-account', 'drai
         case 'purge': manager['purging'].add(id); break;
       }
       expect(manager.coordinator.occupants(id)).toEqual([held === '回退' || held === '分支' ? { exclusive: held } : held]);
-      const validate = vi.spyOn(manager, 'validateSessionConfig');
-      manager.handle({ send } as never, { t: 'config', sessionId: id, config: next });
+      const patch = { model: next.model, effort: next.effort };
+      const result = await manager.coordinator.run({ type: 'configure', sessionId: id, config: patch }, { by: 'user' });
       if (held === 'quota-compact' || held === 'purge') {
-        expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message:
-          held === 'purge' ? '会话正在永久删除' : '会话正在压缩并切回原账号' }));
-        expect(validate).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ status: 'failed', error:
+          held === 'purge' ? '会话正在永久删除' : '会话正在压缩并切回原账号' });
         expect(sessionStore.configOf(id)).toEqual(config);
-        expect(setConfig).not.toHaveBeenCalled();
+        expect(configureLive).not.toHaveBeenCalled();
       } else {
-        expect(send).not.toHaveBeenCalled();
+        expect(result.status).toBe('done');
         expect(sessionStore.configOf(id)).toEqual(next);
-        expect(setConfig).toHaveBeenCalledOnce();
-        expect(setConfig).toHaveBeenCalledWith(next);
+        expect(configureLive).toHaveBeenCalledOnce();
+        expect(configureLive).toHaveBeenCalledWith(patch, expect.any(Function));
       }
     } finally {
       manager['runners'].delete(id);
@@ -1361,7 +1359,7 @@ describe('明确拒发只回给发送者', () => {
   const other = '3' + id.slice(1);
   const msgId = (n: number) => `0000000${n}-0000-4000-8000-000000000000`;
   const message = (n: number, text: string, sessionId = id) =>
-    ({ t: 'send' as const, sessionId, cwd: tmpdir(), isNew: false, text, id: msgId(n), config });
+    ({ t: 'send' as const, sessionId, cwd: tmpdir(), isNew: false, text, id: msgId(n) });
   function setup() {
     const f = fixture(false, true);
     const { store } = f.dual.local;

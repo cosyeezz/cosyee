@@ -1,5 +1,5 @@
 import type {
-  ConfigFieldResult, SessionPhase, MainEngineId, CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
+  ConfigReceipt, Effort, SessionPatch, SessionPhase, MainEngineId, CompactTarget, CosyeeUserEvent, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
 } from '@cosyee/shared';
 import type { DrainReason } from '../claude/runnerTypes.js';
 import type { SessionSpec } from '../engine/spec.js';
@@ -62,15 +62,7 @@ export type Trigger =
   | { by: 'peer'; machine: string }
   | { by: 'system'; reason: 'recovery' | 'retry' | 'idle' | 'quota' | 'shutdown' | 'notification' | 'delegate-result' | 'evolve' | 'tab-search' | 'browser' | 'restart' };
 
-export interface SessionPatch extends Pick<Partial<SessionConfig>, 'model' | 'permissionMode' | 'ultracode'> {
-  effort?: Effort | null;
-  tools?: Record<string, boolean>;
-}
-
-export interface ConfigReceipt {
-  revision: number;
-  fields: Partial<{ [K in keyof SessionPatch]: Omit<ConfigFieldResult, 'actual'> & { ok: boolean; actual?: SessionPatch[K] } }>;
-}
+export type { SessionPatch, ConfigReceipt };
 
 export type StopDisposition = 'session' | 'unqueued' | 'interrupted' | 'ended' | 'other-turn' | 'unknown';
 export type TurnOutcome = { status: 'success'; lastText?: string } | { status: 'failed' | 'unknown'; error: string } | { status: 'cancelled' };
@@ -89,7 +81,7 @@ export type SessionCommand = { sessionId: string } & (
 /** 每次受理有且只有一个结束结果，异步命令也一样 */
 export type CommandResult =
   | { status: 'done'; newSessionId?: string; accepted?: Accepted; configured?: ConfigReceipt; stopped?: StopDisposition }
-  | { status: 'failed'; error: string; code: 400 | 404 | 409 | 410 | 500 }
+  | { status: 'failed'; error: string; code: 400 | 404 | 409 | 410 | 422 | 500 }
   | { status: 'cancelled' };
 
 export interface DrainOutcome {

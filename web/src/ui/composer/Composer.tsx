@@ -79,7 +79,7 @@ export interface ComposerProps {
    */
   onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => void;
   /** 发送前拦截（在清空输入框之前调用）：返回 false 时中止发送并保留输入内容 */
-  beforeSend?: () => boolean;
+  beforeSend?: () => boolean | Promise<boolean>;
   onInterrupt: () => void;
   running: boolean;
   /** 通话模式：点电话按钮开始 / 挂断；不传则不显示按钮 */
@@ -413,14 +413,29 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }, [disabled, hasQuote, quoteItems, clearDraft, showHint]);
 
   // 空闲时直接发送；执行中按 mode 发给 CLI（next=插话 / later=排队），排队由后端与 CLI 维护，前端只显示快照
+  const waiting = useRef<Promise<boolean>>();
   const send = useCallback((mode: QueueMode = 'next') => {
-    if (latest.current.beforeSend && !latest.current.beforeSend()) return;
+    const ready = latest.current.beforeSend?.() ?? true;
+    if (!ready) return;
+    if (ready !== true) {
+      const key = latest.current.sessionKey;
+      const editor = editorRef.current;
+      const content = editor?.innerHTML;
+      waiting.current = ready;
+      void ready.then(ok => {
+        if (waiting.current !== ready || !ok || !editor || editorRef.current !== editor || latest.current.sessionKey !== key) return;
+        if (editor.innerHTML !== content) { showHint('输入已修改，请重新发送'); return; }
+        send(mode);
+      });
+      return;
+    }
+    waiting.current = undefined;
     const m = take();
     if (!m) return;
     if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
     else if (latest.current.running) onSend(m.text, m.attachments, mode);
     else onSend(m.text, m.attachments);
-  }, [take, onSend]);
+  }, [take, onSend, showHint]);
 
   // ───────────── 选中回复：聚焦编辑区 / 追加文字 ─────────────
 

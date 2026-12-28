@@ -12,7 +12,7 @@ import type { MailDigestEvent, MailNotice } from './mail.ts';
 import type { KeepLoginItem } from './keepLogin.ts';
 import type { TopologyView } from './engine/topology.ts';
 import type { EngineToolStatus } from './engine/tooling.ts';
-import type { EngineErrorCode } from './engine/contract.ts';
+import type { ConfigFieldResult, EngineErrorCode } from './engine/contract.ts';
 import type { SetupIssue } from './engine/setup.ts';
 import type { AccountDeltaMessage } from './accountSnapshot.ts';
 export * from './accountSnapshot.ts';
@@ -2349,6 +2349,17 @@ export interface ToolProfilePatch {
 /** 生效方式：new = 新会话生效；live = 所有会话实时生效；session = 只应用到指定会话（同时更新全局） */
 export type ToolProfileApply = 'new' | 'live' | 'session';
 
+export interface SessionPatch extends Pick<Partial<SessionConfig>, 'model' | 'permissionMode' | 'ultracode'> {
+  effort?: Effort | null;
+  tools?: ToolProfilePatch;
+}
+
+export interface ConfigReceipt {
+  revision: number;
+  fields: Partial<{ [K in keyof SessionPatch]: Omit<ConfigFieldResult, 'actual'> & { ok: boolean; actual?: SessionPatch[K] } }>;
+  profile?: { state: SubagentState; disabledTools: string[]; disabledAgents: string[] };
+}
+
 /**
  * 把已关闭智能体名单统一规范化为 string[]。
  * 旧格式可能是单一名单数组，也可能是按模式分组的 { delegate, native } 对象：
@@ -2997,7 +3008,8 @@ export type ClientMsg =
       cwd: string;
       isNew: boolean;
       text: string;
-      config: SessionConfig;
+      /** 仅新会话首条消息提供。 */
+      config?: SessionConfig;
       /** 前端生成的 UUID，作为 CLI user 消息的 uuid（lifecycle / echo / transcript 的关联键，也是 rewind 的目标 id） */
       id: string;
       /**
@@ -3023,8 +3035,6 @@ export type ClientMsg =
    * reqId 由前端生成，用于对应 rewind.result。
    */
   | { t: 'rewind'; sessionId: string; cwd: string; config: SessionConfig; targetId: string; reqId: string }
-  /** 修改模型、强度等，下一轮生效 */
-  | { t: 'config'; sessionId: string; config: SessionConfig }
   /** 回应一个待处理的请求（id = PendingPrompt.id）。reqId 可选，用于前端对应 prompt.reply.result */
   | { t: 'prompt.reply'; sessionId: string; id: string; reply: PromptReply; reqId?: string }
   /** 暂停或恢复待处理请求（意图确认卡 / 计划卡 / 压缩卡）的倒计时；manual=true 表示用户手动暂停/继续 */

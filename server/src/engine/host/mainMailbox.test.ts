@@ -1215,7 +1215,7 @@ it.each(['打开账号', '取得驱动'])('冷启动缺登录后用户再次发�
   const send = vi.fn();
   const client = { send };
   const user = async (id: string) => {
-    await h.manager['send'](client, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户消息', id, config: CONFIG, mode: 'later', isNew: false });
+    await h.manager['send'](client, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户消息', id, mode: 'later', isNew: false });
     await box.whenIdle(SID);
     await until(() => !h.manager['runners'].has(SID));
   };
@@ -1252,7 +1252,7 @@ it('队首绑定暂扣时立即发送失败，再发新消息仍保留原因，�
   expect(h.stop?.setup?.need).toBe('login');
   expect(box.sessionError(SID)).toBe('请先登录');
   const calls = driver.mock.calls.length;
-  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, mode: 'later', isNew: false });
   await box.whenIdle(SID);
   expect(driver).toHaveBeenCalledTimes(calls);
   expect(box.sessionError(SID)).toBe('请先登录');
@@ -1356,7 +1356,7 @@ it.each(['明确拒绝', '结果不明', '缺配置'])('用户发送清掉停止
   const prompt = vi.spyOn(live, 'prompt').mockRejectedValueOnce(mode === '结果不明' ? fault('TRANSPORT_LOST', '回执丢失')
     : mode === '缺配置' ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } })
     : fault('CONFLICT', '明确拒绝'));
-  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户新消息', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户新消息', id: second, mode: 'later', isNew: false });
   expect(h.stop).toBeNull();
   send.mockClear();
   await box.whenIdle(SID);
@@ -1389,7 +1389,7 @@ it.each(['缺配置', '结果不明'])('用户消息驱动返回%s前重写停�
     if (mode === '缺配置') throw fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } });
     throw fault('TRANSPORT_LOST', '回执丢失');
   });
-  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '新消息', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '新消息', id: second, mode: 'later', isNew: false });
   await box.whenIdle(SID);
   expect(held).not.toBeNull();
   expect(h.stops.isCurrent(SID, held)).toBe(true);
@@ -1439,7 +1439,7 @@ it.each(['next', 'later'] as const)('轮内原生压缩时 WS %s 消息不加宿
   expect(h.manager.coordinator.admit(SID, 'send').action).toBe('allow');
   const text = `轮内消息-${mode}`;
   const send = vi.fn();
-  h.manager.handle({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text, config: CONFIG, id: second, mode, isNew: false });
+  h.manager.handle({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text, id: second, mode, isNew: false });
   await until(() => box.messageState(SID, second) !== 'absent');
   expect(box.holdReasons(SID)).toEqual([]);
   expect(box.messageState(SID, second)).not.toBe('held');
@@ -2054,7 +2054,7 @@ it('队首反复延后时再发送也结束前台等待，立即发送有结果'
   await accept();
   await box.whenIdle(SID);
   const end = vi.spyOn(h.manager['foreground'], 'end');
-  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, mode: 'later', isNew: false });
   await box.whenIdle(SID);
   expect(end).toHaveBeenCalledWith(SID);
   // 用户再次发送要重新看到原因；系统自动唤醒和立即发送不重复通知。

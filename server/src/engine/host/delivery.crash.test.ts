@@ -96,7 +96,7 @@ it.each(['resend', 'discard'] as const)('历史压缩过，查不清：停下等
 
 // 走用户受理入口；夹具的 send 直调 sendInternal，不经过取消续跑。
 const userSend = (h: Host, n: number) => h.manager['send']({ send() {} } as never, {
-  t: 'send', isNew: false, sessionId: SID, cwd: h.cwd, config: CONFIG, text: `后来${n}`, id: M(n), mode: 'later',
+  t: 'send', isNew: false, sessionId: SID, cwd: h.cwd, text: `后来${n}`, id: M(n), mode: 'later',
 });
 
 async function checking() {

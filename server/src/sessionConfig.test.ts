@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
-import { WebSocket } from 'ws';
+
 import { encodeCwd } from './engine/shared/pathIds.js';
 import { type RunningServer, startServer } from './server.js';
 import { SessionStore } from './session/store.js';
@@ -104,17 +104,12 @@ describe('会话配置持久化与下发', () => {
     expect(a.lastModel).toBe('claude-sonnet-5-5-20260101');
   });
 
-  it('WS config 消息：没有进程也记下；列表带 config，且优先于推断；落盘；其它会话不受影响', async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`);
-    await new Promise((r) => ws.on('open', r));
-    const errs: unknown[] = [];
-    ws.on('message', (d) => { const m = JSON.parse(d.toString()); if (m.t === 'error') errs.push(m); });
-    ws.send(JSON.stringify({ t: 'config', sessionId: A, config: { model: 'opus', effort: 'xhigh', ultracode: true } }));
-    ws.send(JSON.stringify({ t: 'config', sessionId: B, config: { model: 'haiku', effort: 'low' } }));
-    const start = Date.now();
-    while (!srv.store.state.sessionConfigs[B] && Date.now() - start < 3000) await new Promise((r) => setTimeout(r, 20));
-    ws.close();
-    expect(errs).toEqual([]);
+  const patch = (id: string, config: object) => fetch(`http://127.0.0.1:${srv.port}/api/sessions/${id}/config`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(config),
+  });
+  it('PATCH：没有进程也记下；列表带 config，且优先于推断；落盘；其它会话不受影响', async () => {
+    expect((await patch(A, { model: 'opus', effort: 'xhigh', ultracode: true })).status).toBe(200);
+    expect((await patch(B, { model: 'haiku', effort: 'low' })).status).toBe(200);
     const rows = await list();
     expect(rows.find((r) => r.id === A)).toMatchObject({ config: { model: 'opus', effort: 'xhigh', ultracode: true } });
     expect(rows.find((r) => r.id === A)!.lastModel).toBeUndefined();
@@ -127,15 +122,9 @@ describe('会话配置持久化与下发', () => {
   });
 
   it('非法配置被拒绝，不写入', async () => {
-    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`);
-    await new Promise((r) => ws.on('open', r));
-    const msgs: Array<{ t: string }> = [];
-    ws.on('message', (d) => msgs.push(JSON.parse(d.toString())));
-    ws.send(JSON.stringify({ t: 'config', sessionId: A, config: { model: 'bad model!', effort: 'low' } }));
-    const start = Date.now();
-    while (!msgs.some((m) => m.t === 'error') && Date.now() - start < 3000) await new Promise((r) => setTimeout(r, 20));
-    ws.close();
-    expect(msgs.some((m) => m.t === 'error')).toBe(true);
+    expect(await (await patch(A, { model: 'bad model!', effort: 'low' })).json()).toMatchObject({
+      fields: { model: { ok: false }, effort: { ok: true } },
+    });
     expect(srv.store.state.sessionConfigs[A]!.model).toBe('opus');
   });
 });

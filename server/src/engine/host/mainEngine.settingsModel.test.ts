@@ -101,8 +101,7 @@ describe('新引擎项1：模型与思考强度', () => {
     h.manager['sendInternal'](SID, h.cwd, '第1轮', initCfg, { isNew: true, msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '第1轮') && idle(), `${engine} 第1轮`);
 
-    // 走 WS config（备用/旧通道：草稿或同时改其他字段时使用）
-    h.manager.handle(client, { t: 'config', sessionId: SID, config: nextCfg });
+    await h.patchSession({ model: nextCfg.model, effort: nextCfg.effort });
     expect(f.readConfigs()[SID]).toMatchObject({ model: nextCfg.model, effort: nextCfg.effort });
 
     h.manager['sendInternal'](SID, h.cwd, '第2轮', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
@@ -207,7 +206,7 @@ describe('新引擎项1：模型与思考强度', () => {
     expect(f.readConfigs()[SID]).toMatchObject({ model: info.model, effort: info.effort });
   }, 45_000);
 
-  it('PATCH 与 WS 通道交替修改：最终保存值与引擎生效值一致且重启保持', async () => {
+  it('同会话两次 PATCH 连续修改：最终保存值与引擎生效值一致且重启保持', async () => {
     const [engine, initCfg] = ENGINES[0];
     const f = settingsFixture(engine, initCfg);
     cleanups.push(() => f.dispose());
@@ -219,9 +218,8 @@ describe('新引擎项1：模型与思考强度', () => {
     h.manager['sendInternal'](SID, h.cwd, '第1轮', initCfg, { isNew: true, msgId: crypto.randomUUID(), mode: 'later' });
     await until(() => f.readTrace().some(t => t.user === '第1轮') && idle(), 'claude 第1轮');
 
-    // 交替发起 PATCH(opus/high) 与 WS(sonnet/medium)
     const patchPromise = h.patchSession({ model: 'opus', effort: 'high' });
-    h.manager.handle(client, { t: 'config', sessionId: SID, config: { model: 'sonnet', effort: 'medium' } });
+    await h.patchSession({ model: 'sonnet', effort: 'medium' });
     const patchRes = await patchPromise;
     expect(patchRes.status).toBe(200);
 
@@ -283,7 +281,7 @@ describe('新引擎项1：模型与思考强度', () => {
     const runner = h.manager['runners'].get(SID)!;
     // 先发起慢的改 A（PATCH），不等 A 回执立刻改 B，再等 A 回执到达时检查 runner.config 不被改回 A，并发消息
     const patchA = h.patchSession({ model: cfgA.model, effort: cfgA.effort });
-    h.manager.handle({ send: () => {} } as never, { t: 'config', sessionId: SID, config: cfgB });
+    await h.patchSession({ model: cfgB.model, effort: cfgB.effort });
     h.manager['sendInternal'](SID, h.cwd, '在途', h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later' });
     expect((await patchA).status).toBe(200);
     // A 的回执到达后，runner.config 仍须是 B（不能被 A 改回）

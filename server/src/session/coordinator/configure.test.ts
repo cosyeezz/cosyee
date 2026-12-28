@@ -46,7 +46,7 @@ it('运行中按逐项实际值、错误和生效时机回写，未强制工具�
     model: { actual: 'opus', effective: 'next-turn' },
     effort: { effective: 'now', error: { code: 'INVALID_ARGUMENT', message: '不支持', retryable: false } },
   } });
-  const result = await config.run('s', { model: 'haiku', effort: 'high', tools: { Read: false } });
+  const result = await config.run('s', { model: 'haiku', effort: 'high', tools: { tools: { Read: false } } });
   expect(result).toMatchObject({ status: 'done', configured: { fields: {
     model: { actual: 'opus', ok: true, effective: 'next-turn' }, effort: { ok: false },
     tools: { effective: 'next-start', enforced: false },

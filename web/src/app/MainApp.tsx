@@ -14,7 +14,7 @@ import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData 
 import { accountStore, useAppAccountSnapshot } from '../core/accounts';
 import { entryTitle } from '../ui/sidebar/accountParts';
 import { sharedSkillSelection } from '../ui/capabilities/sharedSkillSelection';
-import { api, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
+import { api, waitForConfiguration, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
@@ -1935,7 +1935,7 @@ export function MainApp() {
       cwd: target.cwd,
       isNew: target.isNew,
       text,
-      config: cfg,
+      ...(target.isNew ? { config: cfg } : {}),
       id: msgId,
       ...(mode ? { mode } : {}),
       ...(hasReplyTo ? { replyTo } : {}),
@@ -2216,10 +2216,8 @@ export function MainApp() {
 
   const configRef = useRef(config);
   configRef.current = config;
-  const sendConfig = (sessionId: string, c: SessionConfig) => socket.send({ t: 'config', sessionId, config: c });
   const engineConfigure = useSessionConfigure({
     isCurrent: (id) => selIdRef.current === id,
-    fallback: sendConfig,
     restore: (id, setting) => {
       const known = configs.current.get(id);
       if (known) configs.current.set(id, { ...known, ...setting });
@@ -2249,32 +2247,11 @@ export function MainApp() {
           }
         : b));
     };
-    // 新引擎的会话只改模型 / 强度时走配置接口，不再经 socket 重复下发；引擎接受后才记为默认
-    const changed = engineView && activeSessionId ? settingChanges(prev, c) : [];
-    if (activeSessionId && changed.length) {
-      configs.current.set(activeSessionId, c);
-      engineConfigure.configure(activeSessionId, prev, c, changed, () => remember(c));
-      return;
-    }
-    // 还有未完成的提交：排在其后，用届时确认的模型与强度下发
-    if (activeSessionId && engineConfigure.defer(activeSessionId, prev, c, (setting) => {
-      // 以这次的配置为准，不取最新值：后面排队的改动由它们自己下发
-      const queued = { ...c, ...setting };
-      sendConfig(activeSessionId, queued);
-      remember(queued);
-    })) {
-      configs.current.set(activeSessionId, c);
-      return;
-    }
-    remember(c);
-    if (draftId && returnedDrafts.current.has(draftId)) configs.current.set(draftId, c);
-    // 服务端收到非 Claude 的 config 就会绑定引擎，草稿等首条消息再提交。
-    if (!bindDraft && draftId) return;
-    if (!sel) return;
-    configs.current.set(sel.id, c);
-    // 进程在就立即下发（下一轮生效）；不在则服务端只记下，随下一次 send 带上。无论哪种都要发，服务端据此持久化这个会话的配置
-    sendConfig(sel.id, c);
-  }, [sel, view, engine, accountCatalog, bindDraft, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
+    if (sel) configs.current.set(sel.id, c);
+    if (activeSessionId) {
+      void engineConfigure.configure(activeSessionId, prev, c, settingChanges(prev, c), remember);
+    } else remember(c);
+  }, [sel, engine, accountCatalog, activeSessionId, engineConfigure.configure]);
 
   promptReplyConfigRef.current = { config, onConfigChange };
 
@@ -3021,6 +2998,12 @@ export function MainApp() {
       acctUi.openDialog(current, null);
       return false;
     }
+    const pending = activeSessionId && waitForConfiguration(activeSessionId);
+    if (pending) return pending.then(ok => {
+      if (activeSessionId !== selIdRef.current) return false;
+      if (!ok) flash('配置未成功，消息尚未发送，请核对配置后重试', 'danger');
+      return ok;
+    });
     return true;
   }, [activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
     quotes.length, rememberedModel, sendWhenReady, reviewPlanId, intentId]);

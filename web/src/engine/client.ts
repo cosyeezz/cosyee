@@ -63,8 +63,6 @@ export const engineApi = {
     request<Result['policy']>(routes.policy(type), q, signal, 'PUT', policy),
   session: (id: string, q: Machine = {}, signal?: AbortSignal) =>
     request<Result['session']>(routes.session(id), q, signal),
-  configure: (id: string, patch: EngineApiBodies['configure'], q: Machine = {}, signal?: AbortSignal) =>
-    request<Result['configure']>(routes.session(id), q, signal, 'PATCH', patch),
   context: (id: string, q: Machine = {}, signal?: AbortSignal) =>
     request<Result['context']>(routes.context(id), q, signal),
   invoke: (id: string, body: EngineApiBodies['invoke'], q: Machine = {}, signal?: AbortSignal) =>

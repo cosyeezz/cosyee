@@ -1033,7 +1033,7 @@ export class Manager {
     this.coordinator = createCoordinator({
       switches: this.switches, handoffs: this.handoffs,
       config: {
-        read: id => this.sessionConfigOf(id),
+        read: id => this.sessionConfigOf(id) ?? (this.sessions?.locateSync?.(id) ? this.defaultFallbackConfig(id) : null),
         engine: id => this.engineIdOf(id),
         models: (id, engine) => {
           if (hasAccountCatalog(engine)) return;
@@ -1058,8 +1058,8 @@ export class Manager {
         },
         tools: async (id, tools) => {
           let field: import('@cosyee/shared').ConfigFieldResult = { effective: 'next-start', enforced: false };
-          await this.applyToolProfile({ tools }, 'session', id, undefined, result => { field = result; });
-          return field;
+          const profile = await this.applyToolProfile(tools, 'session', id, this.cwdOf.get(id), result => { field = result; });
+          return { ...field, profile };
         },
       },
       plan: (...params) => this.executePlanHandoff(...params),
@@ -1606,17 +1606,6 @@ export class Manager {
           this.coordinator.recovery.cancel(msg.sessionId);
           abortSessionSecretWaiters(msg.sessionId);
           this.runners.get(msg.sessionId)?.interrupt(accepted);
-          break;
-        }
-        case 'config': {
-          this.requireId(msg.sessionId);
-          this.checkConfiguration(msg.sessionId);
-          this.validateSessionConfig(msg.sessionId, msg.config, true);
-          this.switches.notePicked(msg.sessionId, msg.config);
-          this.sessionStore.setConfig(msg.sessionId, msg.config); // 没有进程时也要记下：刷新页面后据此还原
-          const current = this.runners.get(msg.sessionId);
-          current?.setConfig(msg.config);
-          if (current?.engine === 'claude') this.dual.refreshToolPermissions(current);
           break;
         }
         case 'queue.cancel':
@@ -2564,12 +2553,16 @@ export class Manager {
     this.checkNotPurging(msg.sessionId);
     if (typeof msg.cwd !== 'string' || !msg.cwd) throw new Error('cwd 不能为空');
     if (typeof msg.text !== 'string' || msg.text.trim() === '') throw new Error('消息不能为空');
-    this.validateSessionConfig(msg.sessionId, msg.config, !!msg.isNew, msg.account);
+    const fresh = msg.isNew === true && !this.profiles.isBound(msg.sessionId) && !this.dual.hasAnyTurn(msg.sessionId) &&
+      !this.dual.local.mailbox.hasOutstanding(msg.sessionId) && !this.sessions?.locateSync?.(msg.sessionId);
+    if (!fresh && (msg.config !== undefined || msg.isNew)) throw new Error('已有会话不能随消息修改配置，请刷新页面');
+    if (fresh && !msg.config) throw new Error('新会话缺少配置，请刷新页面');
+    if (fresh) this.validateSessionConfig(msg.sessionId, msg.config!, true, msg.account);
     if (msg.id !== undefined) this.requireMsgId(msg.id); // 没带 id 的旧客户端：runner 自己生成
     const id = msg.sessionId;
     const cwd = normalizeDir(msg.cwd);
     this.requireSessionBinding(id);
-    const config = msg.isNew ? this.newSessionConfig(id, msg) : msg.config;
+    const config = fresh ? this.newSessionConfig(id, { account: msg.account, config: msg.config! }) : this.sessionConfigOf(id) ?? this.defaultFallbackConfig(id);
 
     // 发送者自动订阅，保证收到本轮事件
     let set = this.subs.get(id);
@@ -2621,7 +2614,7 @@ export class Manager {
    * 再指定该账号为新会话默认账号并记下模型选择。返回对齐后的配置。
    * 记录失败不影响发送。
    */
-  private newSessionConfig(id: string, msg: Pick<Extract<ClientMsg, { t: 'send' }>, 'account' | 'config'>) {
+  private newSessionConfig(id: string, msg: { account?: string; config: SessionConfig }) {
     if (this.engineIdOf(id) !== 'claude') return msg.config;
     // 新会话指定了执行账号：先校验再绑定；草稿已有探测进程时，投递前按账号不符重建（见 sendInternal 的 accountMismatch）。
     // 校验不过直接报错，不发消息
@@ -2764,8 +2757,10 @@ export class Manager {
     if (own) this.unstarted.get(id)?.add(messageId);
     else this.unstarted.delete(id);
     if (!quota && !handoff) {
-      this.switches.notePicked(id, config);
-      this.sessionStore.setConfig(id, config);
+      if (opts.isNew) {
+        this.switches.notePicked(id, config);
+        this.sessionStore.setConfig(id, config);
+      }
       if (!opts.preserveBinding) this.bindDeliveryAccount(id, engine, accountId);
     }
     if (opts.external) {
@@ -6973,10 +6968,9 @@ export class Manager {
     if (result) {
       const prev = this.configRevisions.get(id);
       if (prev && (prev.createdAt > info.createdAt || (prev.createdAt === info.createdAt && result.revision <= prev.revision))) return;
-      const runner = this.runners.get(id);
-      // WS 已保存待生效的新配置，不能让在途 PATCH 的回执把下一条消息带回旧值。
-      if (runner?.configPending) return;
       this.configRevisions.set(id, { createdAt: info.createdAt, revision: result.revision });
+      // 提交中的配置由协调器统一写回，这里只推进引擎回执水位。
+      if (this.runners.get(id)?.configPending) return;
     }
     const modelField = result?.fields.model;
     const effortField = result?.fields.effort;
@@ -7252,4 +7246,4 @@ export class Manager {
   }
 }
 
-type ClientMsgConfig = Extract<ClientMsg, { t: 'config' }>['config'];
+type ClientMsgConfig = SessionConfig;

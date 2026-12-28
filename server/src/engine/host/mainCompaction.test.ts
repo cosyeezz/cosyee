@@ -121,9 +121,9 @@ it.each(['设置先', '受理先'] as const)('同毫秒两次改配置与信箱�
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   let accepted;
   try {
-    main.setConfig(config);
+    await main.configureLive({ model: config.model }, () => true);
     if (order === '受理先') accepted = arrival();
-    main.setConfig({ ...config, model: 'two' });
+    await main.configureLive({ model: 'two' }, () => true);
     if (order === '设置先') accepted = arrival();
   } finally { clock.mockRestore(); }
   await accepted;

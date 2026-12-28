@@ -129,7 +129,7 @@ describe('新引擎项3：Skill 开关（开启、手动、关闭、移除）', 
     // 接连修改四类设置
     await h.manager.setSkillMode('demo-skill', 'user-invocable-only');
     await h.manager.setCompactWindow(180000);
-    h.manager.handle(client, { t: 'config', sessionId: SID, config: { model: 'sonnet', effort: 'high', ultracode: true } });
+    await h.patchSession({ effort: 'high', ultracode: true });
     await until(() => {
       const flags = f.readTrace().filter(t => t.flags);
       return flags.some(t => t.flags.effortLevel === 'high' && t.flags.ultracode === true);

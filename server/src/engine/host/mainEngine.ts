@@ -598,7 +598,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           const nextModel = event.data.model ?? config.model;
           const nextEffort = event.data.effort !== undefined ? ((event.data.effort ?? 'default') as Effort) : config.effort;
           if (applied) applied = { ...applied, model: nextModel, effort: nextEffort };
-          // 存在待生效的 setConfig 时，旧回执不得覆盖新配置。
+          // 配置提交期间，旧回执不得覆盖新配置。
           if (pendingConfig === undefined) config = { ...config, model: nextModel, effort: nextEffort };
         }
       }
@@ -1223,17 +1223,15 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (fields.permissionMode && !fields.permissionMode.error) next.permissionMode = permissionMode;
         check();
         if (Object.keys(patch).length && result.revision < settingsRevision) throw fault('CONFLICT', '配置回执已过期');
+        if (options.onConfigured && (fields.model || fields.effort)) {
+          const info = await s.info();
+          check();
+          options.onConfigured(info, result);
+        }
         applied = next;
         if (desiredSeq === seq) config = next;
         return result;
       }, true).finally(() => { if (pendingConfig === seq) pendingConfig = undefined; });
-    },
-    setConfig(next) {
-      settingsOrder = configOrder.next();
-      config = { ...next };
-      const seq = pendingConfig = ++desiredSeq;
-      const done = () => { if (pendingConfig === seq) pendingConfig = undefined; };
-      void run('配置', s => apply(s, next, seq)).then(done, done);
     },
     liveApply: (deny, profileId, receipt) => run('工具配置', async s => {
       const result = await configure(s, { resources: { tools: { disable: deny } } });

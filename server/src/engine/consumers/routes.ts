@@ -1,6 +1,6 @@
 import {
-  ENGINE_ROUTES, type ConfigureResult, type ConfigureSession, type EngineApiResponses, type EngineError,
-  type EngineSessionInfo, type HistoryQuery, type McpServerSpec, type ResourcePolicy,
+  ENGINE_ROUTES, type EngineApiResponses, type EngineError,
+  type HistoryQuery, type McpServerSpec, type ResourcePolicy,
 } from '@cosyee/shared';
 import { EngineFault, fault, type EngineRegistry, type EngineSession } from '../contract.js';
 import { accountRef } from './session.js';
@@ -53,17 +53,6 @@ function policy(value: unknown): value is ResourcePolicy {
     text(k) && (v === 'on' || v === 'off' || v === 'user-invocable-only')))) return false;
   return mcp === undefined || (record(mcp, ['add', 'remove']) && strings(mcp.remove)
     && (mcp.add === undefined || (Array.isArray(mcp.add) && mcp.add.every(server))));
-}
-
-function patch(value: unknown): value is ConfigureSession {
-  if (!record(value, ['account', 'model', 'effort', 'resources', 'systemPrompt', 'title'])) return false;
-  const { account, model, effort, resources, systemPrompt, title } = value;
-  return (account === undefined || (record(account, ['machine', 'type', 'accountId'])
-      && text(account.machine) && text(account.type) && text(account.accountId)))
-    && (model === undefined || text(model)) && (effort === undefined || effort === null || text(effort))
-    && (resources === undefined || policy(resources))
-    && (systemPrompt === undefined || typeof systemPrompt === 'string')
-    && (title === undefined || typeof title === 'string');
 }
 
 function history(q: unknown): q is HistoryQuery | undefined {
@@ -136,7 +125,6 @@ type Result = EngineApiResponses[keyof EngineApiResponses] | Awaited<ReturnType<
 export async function engineRoute(
   sessions: {
     readonly registry: Pick<EngineRegistry, 'machine' | 'list' | 'get' | 'session'>;
-    updated?: (info: EngineSessionInfo, result?: ConfigureResult) => void;
     ownsChat?: (id: string, machine: string) => boolean;
     defaultInventory?: (kind: 'tools' | 'skills' | 'mcp', type: string, cwd: string, machine?: string) =>
       Promise<EngineApiResponses['tools' | 'skills' | 'mcp']>;
@@ -208,7 +196,7 @@ export async function engineRoute(
     const id = decode(match[1]);
     const op = sessionOps.find((key) => ENGINE_ROUTES[key](id) === path);
     if (!op) return;
-    if (method !== (op === 'invoke' ? 'POST' : 'GET') && !(method === 'PATCH' && op === 'session')) {
+    if (method !== (op === 'invoke' ? 'POST' : 'GET')) {
       return methodError();
     }
     const machine = param('machine');
@@ -218,20 +206,6 @@ export async function engineRoute(
     const session = await registry.session(id, machine);
     if (op === 'context') return ok(await session.context());
     if (op === 'invoke') return ok(await invoke(session, changes));
-    if (method === 'PATCH') {
-      if (!patch(changes)) invalid();
-      // 这几项要重启进程才生效，而这里不经主会话的命令队列，重启中途会被当成退出而关闭会话；整个请求一起拒绝。
-      if (changes.resources?.skills !== undefined || changes.resources?.mcp !== undefined) {
-        throw fault('UNSUPPORTED', '请通过应用修改技能或 MCP 配置');
-      }
-      if (changes.systemPrompt !== undefined) throw fault('UNSUPPORTED', '会话运行中不支持修改系统提示词');
-      const sanitized = changes.resources
-        ? { ...changes, resources: stripReadOnly(changes.resources) }
-        : changes;
-      const result = await session.configure(sanitized);
-      sessions.updated?.(await session.info(), result);
-      return ok(result);
-    }
     const info = await session.info();
     const engine = await registry.get(info.account.type, info.account.machine);
     return ok({ info, capabilities: (await engine.describe()).capabilities });

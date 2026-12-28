@@ -10,18 +10,19 @@ export interface ConfigPorts {
   guard(id: string): () => boolean;
   live(id: string, patch: Settings, current: () => boolean): Promise<{ revision: number; fields: ConfigureResult['fields'] & { permissionMode?: ConfigFieldResult } }> | undefined;
   save(id: string, config: SessionConfig): void;
-  tools(id: string, changes: Record<string, boolean>): Promise<ConfigFieldResult>;
+  tools(id: string, changes: NonNullable<SessionPatch['tools']>): Promise<ConfigFieldResult & Pick<ConfigReceipt, 'profile'>>;
 }
 
 const bad = (message: string) => ({ ok: false, effective: 'next-start', error: { code: 'INVALID_ARGUMENT', message, retryable: false } } as const);
+const unsupportedResources = '请通过应用修改技能或 MCP 配置';
 const keys = ['model', 'effort', 'permissionMode', 'ultracode', 'tools'];
 export function patchError(value: unknown): string | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return '配置不合法';
   if ('systemPrompt' in value) return '会话运行中不支持修改系统提示词';
-  if ('resources' in value && value.resources && typeof value.resources === 'object' && ('skills' in value.resources || 'mcp' in value.resources)) return '请通过应用修改技能或 MCP 配置';
+  if ('resources' in value && value.resources && typeof value.resources === 'object' && ('skills' in value.resources || 'mcp' in value.resources)) return unsupportedResources;
   if (!Object.keys(value).length || Object.keys(value).some(k => !keys.includes(k))) return '配置不合法';
   if ('tools' in value && (!value.tools || typeof value.tools !== 'object' || Array.isArray(value.tools) ||
-      Object.values(value.tools).some(v => typeof v !== 'boolean'))) return '工具配置不合法';
+      Object.keys(value.tools).some(k => !['tools', 'agents', 'subagents'].includes(k)))) return '工具配置不合法';
 }
 
 export class Configuration {
@@ -40,7 +41,7 @@ export class Configuration {
 
   private async apply(id: string, patch: SessionPatch): Promise<CommandResult> {
     const invalid = patchError(patch);
-    if (invalid) return { status: 'failed', code: 400, error: invalid };
+    if (invalid) return { status: 'failed', code: invalid === unsupportedResources ? 422 : 400, error: invalid };
     const error = this.blocked(id);
     if (error) return { status: 'failed', code: 409, error };
     const base = this.p.read(id);
@@ -88,13 +89,15 @@ export class Configuration {
       }
       if (Object.values(fields).some(f => f.ok)) this.p.save(id, next);
     }
+    let profile: ConfigReceipt['profile'];
     if (patch.tools) {
       try {
         const field = await this.p.tools(id, patch.tools);
+        profile = field.profile;
         fields.tools = { effective: field.effective, enforced: field.enforced, error: field.error, ok: !field.error,
           actual: field.error ? undefined : patch.tools };
       } catch (e) { fields.tools = bad(e instanceof Error ? e.message : '工具配置失败'); }
     }
-    return { status: 'done', configured: { revision: ++this.version, fields } };
+    return { status: 'done', configured: { revision: ++this.version, fields, profile } };
   }
 }

@@ -143,7 +143,6 @@ export interface MainEngine {
   canReset(): boolean;
 
   // 配置 / 实时生效
-  setConfig(config: SessionConfig): void;
   profileId: string | null;
   readonly startPeerPrompt: string | null;
   readonly liveDisabled: string[];

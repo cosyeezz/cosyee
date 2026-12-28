@@ -12,7 +12,7 @@ afterEach(async () => {
 async function setup() {
   const f = createMockFixture();
   const { registry, type, cwd } = f;
-  const sessions = { registry, updated: vi.fn() };
+  const sessions = { registry };
   cleanups.push(async () => { await f.dispose(); });
   const engine = await registry.get(type);
   const session = await engine.open({ cwd, sessionId: 'a/b %', kind: 'chat' });
@@ -96,8 +96,8 @@ it('MCP 清单读取异常返回明确的服务不可用，不泄露驱动内部
   expect(JSON.stringify(reply)).not.toContain('private');
 });
 
-it('会话路径解码一次，配置的部分失败原样返回并同步主会话实际账号', async () => {
-  const { main, request, sessions } = await setup();
+it('会话路径解码一次，不再接受配置写入', async () => {
+  const { main, request } = await setup();
   const path = routes.session(main.id);
   expect((await request(path))?.body).toMatchObject({
     info: { sessionId: main.id }, capabilities: expect.arrayContaining([expect.objectContaining({ id: 'plan' })]),
@@ -105,12 +105,8 @@ it('会话路径解码一次，配置的部分失败原样返回并同步主会�
   const result = await request(path, 'PATCH', {
     account: { ...(await main.session.info()).account, accountId: 'second' }, model: 'missing',
   });
-  expect(result).toMatchObject({ status: 200, body: { fields: {
-    account: { actual: 'second' }, model: { error: { code: 'MODEL_UNAVAILABLE' } },
-  } } });
-  const actual = await main.session.info();
-  expect(actual.account.accountId).toBe('second');
-  expect(sessions.updated).toHaveBeenCalledWith(actual, result?.body);
+  expect(result?.status).toBe(405);
+  expect((await main.session.info()).account.accountId).not.toBe('second');
   expect((await request(routes.context(main.id)))?.body).toBeNull();
   const invoke = (cap: string, op: string, payload: unknown) => request(routes.invoke(main.id), 'POST', { cap, op, payload });
   expect((await invoke('plan', 'set', { on: true }))?.status).toBe(200);
@@ -126,7 +122,7 @@ it('拒绝畸形参数、错误方法、绕过拓扑的修改，不透出普通�
     { mcp: { add: [{ name: 'a', transport: 'http', url: 'file:///invalid' }] } }]) {
     expect((await request(routes.policy(type), 'PUT', data))?.status).toBe(400);
   }
-  expect((await request(routes.session(main.id), 'PATCH', { egress: {} }))?.status).toBe(400);
+  expect((await request(routes.session(main.id), 'PATCH', { egress: {} }))?.status).toBe(405);
   expect((await request(routes.session('missing')))?.status).toBe(404);
   expect((await request(routes.engines, 'PUT'))?.status).toBe(405);
   expect((await request('/api/engines/%/accounts'))?.status).toBe(400);
@@ -137,15 +133,13 @@ it('拒绝畸形参数、错误方法、绕过拓扑的修改，不透出普通�
   } });
 });
 
-it('查询参数重复、PATCH 字段/账号校验与读取请求体失败都按契约返回', async () => {
+it('查询参数重复、错误方法与读取请求体失败都按契约返回', async () => {
   const { main, request, sessions, type, registry } = await setup();
   expect((await request(routes.accounts(type) + '?machine=' + registry.machine + '&machine=other'))?.status).toBe(400);
   expect((await request(routes.models(type) + '?fresh=true&fresh=false'))?.status).toBe(400);
   expect((await request(routes.quota(type) + '?fresh=yes'))?.status).toBe(400);
   const path = routes.session(main.id);
-  expect((await request(path, 'PATCH', { unknown: 1 }))?.status).toBe(400);
-  expect((await request(path, 'PATCH', { model: '' }))?.status).toBe(400);
-  expect((await request(path, 'PATCH', { account: { type: 'scripted' } }))?.status).toBe(400);
+  expect((await request(path, 'PATCH', { model: 'valid' }))?.status).toBe(405);
   expect((await request(path, 'POST', {}))?.status).toBe(405);
   expect((await request(path + '/extra'))).toBeUndefined();
   expect(await engineRoute(sessions, 'PUT', new URL(routes.policy(type), 'http://local'), async () => {

@@ -67,7 +67,7 @@ function attachClient(h: Host, sessionId: string) {
     messages,
     snapshots,
     sendLater: (text: string, id: string) => h.manager.handle(client as never, {
-      t: 'send', sessionId, isNew: false, cwd: h.cwd, config: CONFIG, text, id, mode: 'later',
+      t: 'send', sessionId, isNew: false, cwd: h.cwd, text, id, mode: 'later',
     }),
     subscribe: () => h.manager['subscribe'](client as never, sessionId),
     cancel: (msgId: string) => h.manager['queueCancel'](client as never, sessionId, msgId),
