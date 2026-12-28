@@ -46,7 +46,9 @@ it('直接请求：置顶、删除、恢复、永久删除分别通知实际目�
     await check(`sessions/${b}/delete`, { cwd: other }, [other], ['deleted', 'stage', 'pins']);
     expect(await check(`sessions/${b}/purge`, {}, [other], ['deleted', 'stage'])).toEqual({ ok: true, purgedIds: [b] });
     trash.softDelete(a, cwd, a); trash.softDelete(b, other, b);
-    expect(await check('deleted/purge', { ids: [a, b] }, [cwd, other], ['deleted'])).toMatchObject({ purgedIds: [a, b] });
+    const active = '33333333-3333-4333-8333-333333333333';
+    expect(await check('deleted/purge', { ids: [a, active, b] }, [cwd, other], ['deleted']))
+      .toMatchObject({ purgedIds: [a, b], purged: 2, failed: 1 });
   } finally { changes.dispose(); pins.dispose(); await store.idle(); }
 });
 

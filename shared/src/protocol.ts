@@ -2657,11 +2657,12 @@ export interface UsageInfo {
 // GET  /api/deleted                         → DeletedSession[]   已删除（软删除）的会话，按删除时间倒序
 // POST /api/sessions/:id/delete {cwd}       → { ok: true }   软删除：移入已删除列表，不碰会话记录文件；执行中的会话返回 409
 // POST /api/sessions/:id/restore                → { ok: true }   从已删除列表恢复
-// POST /api/sessions/:id/purge                  → { ok: true }   永久删除：删除记录文件 <id>.jsonl 与同名目录；只允许已在已删除列表里的会话
+// POST /api/sessions/:id/purge                  → { ok: true; purgedIds: string[] }   永久删除：删除记录文件 <id>.jsonl 与同名目录；只允许已在已删除列表里的会话
 // POST /api/sessions/delete-many {cwd, ids}  → { deleted: number; skipped: number }   批量软删除（工作空间分组的「删除全部会话」）：
 //                                             只处理该工作空间里存在且未删除的 id；执行中的跳过（计入 skipped）
 // POST /api/deleted/restore {ids}           → { restored: number }   批量恢复；不在已删除列表里的 id 忽略
-// POST /api/deleted/purge   {ids}           → { purged: number; failed: number; error: string | null }   批量永久删除；
+// POST /api/deleted/purge   {ids}           → { purgedIds: string[]; purged: number; failed: number; error: string | null }   批量永久删除；
+//                                             两种永久删除的 purgedIds 都只含实际成功的编号（含关联会话），不含失败项
 //                                             每个 id 走单个 purge 的全部校验，单个失败不影响其它，error 为第一个失败的原因
 // GET  /api/git?cwd=                        → { branch: string | null }
 // 账号管理与登录（/api/manage/*、accounts.login）见 shared/src/manage.ts。

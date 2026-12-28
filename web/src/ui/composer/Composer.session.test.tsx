@@ -116,6 +116,20 @@ describe('草稿提交边界', () => {
     expect(readSessionDraft(UNKNOWN).text).toBe('');
   });
 
+  it('下游暂停渲染时防抖只写已挂载会话', () => {
+    vi.useFakeTimers();
+    try {
+      writeSessionDraft(UNKNOWN, { text: '另一个草稿' });
+      const { type, render, block } = mount({ sessionKey: A });
+      type('未切走');
+      act(() => startTransition(() => render(UNKNOWN, true)));
+      expect(block).toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(400));
+      expect(readSessionDraft(UNKNOWN).text).toBe('另一个草稿');
+      expect(readSessionDraft(A).text).toBe('未切走');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('下游暂停渲染时仍能提交已挂载会话', () => {
     const { type, render, ref, block, onSend } = mount({ sessionKey: A });
     type('未切走');
