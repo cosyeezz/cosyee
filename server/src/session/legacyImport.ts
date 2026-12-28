@@ -28,8 +28,8 @@ function parseSend(sessionId: string, messageId: string, data: unknown): Incomin
       || !nonempty(data.cwd) || !isMainEngineId(data.engine) || !nonempty(data.accountId)
       || typeof data.isNew !== 'boolean') throw invalid;
   const [text, config, id, mode, origin, source, auto] = data.args;
-  if (typeof text !== 'string' || id !== messageId || !object(config) || typeof config.model !== 'string'
-      || typeof config.effort !== 'string' || (mode != null && mode !== 'next' && mode !== 'later')
+  if (typeof text !== 'string' || id !== messageId || !object(config)
+      || (mode != null && mode !== 'next' && mode !== 'later')
       || (source != null && source !== 'system' && source !== 'peer') || (auto != null && typeof auto !== 'boolean')
       || (origin != null && !['compact-request', 'compact-presend', 'compact-check', 'continue', 'idle-check'].includes(origin))) throw invalid;
   return { sessionId, messageId, text, config: config as unknown as IncomingMessage['config'], mode: mode ?? 'next',
@@ -44,7 +44,11 @@ export function migrateSends(store: Store, isolate: (id: string, error: unknown)
       const key = store.transaction(() => {
         if (!store.hasSendIntent(session, id, raw)) return;
         const duplicate = store.seen(session, id) || store.receipts.stateOf(session, id) !== undefined;
-        if (!duplicate) insert(parseSend(session, id, JSON.parse(raw)));
+        if (!duplicate) {
+          insert(parseSend(session, id, JSON.parse(raw)));
+          // 与普通投递共用原件读取边界，校验失败连同新建绑定一起回滚。
+          if (!store.inputState(session, id).item) throw new DamagedRecord('旧发送原件缺失');
+        }
         store.finishIntent(session, 'send', id);
         return duplicate ? 'duplicates' : 'migrated';
       });

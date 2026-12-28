@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { InputConfigField } from '../runtime/persisted.js';
 import { DelegateRecorder } from '../../delegate/record.js';
 import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
 
@@ -15,9 +16,10 @@ const intents = {
   rewind: { messageId: 'm', dropTurns: 1 }, handoff: { cwd: 'work', writer: 'writer' },
 };
 const notice = { conversationId: 'c', toolUseId: 'u', resultId: 'r' };
-const legacy = { cwd: 'work', engine: 'claude', accountId: 'a', isNew: true, args: ['legacy', { ...CONFIG, engine: 'claude' }, 'm', 'next', 'continue', 'peer', true] };
+const config = { ...CONFIG, engine: 'claude' } satisfies Record<InputConfigField, unknown>;
+const legacy = { cwd: 'work', engine: 'claude', accountId: 'a', isNew: true, args: ['legacy', config, 'm', 'next', 'continue', 'peer', true] };
 const parts = [...item.content, { type: 'file', path: 'note' }, { type: 'image', path: 'picture', data: 'AA==' }];
-const input = { ...item, content: parts, state: 'held', heldReason: 'restart', meta: { holdReasons: ['restart'], config: { ...CONFIG, engine: 'claude' } } };
+const input = { ...item, content: parts, state: 'held', heldReason: 'restart', meta: { holdReasons: ['restart'], config } };
 const columns = {
   inputs: input, turns: { messageIds: ['writer'] }, frames: { type: 'user', content: parts },
   stops: { state: 'stopped', account: 'a', cwd: 'work' },

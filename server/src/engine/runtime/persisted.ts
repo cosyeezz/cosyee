@@ -57,6 +57,15 @@ export function content(value: unknown): value is EngineQueueItem['content'] {
     : part.type === 'file' ? text(part.path) : part.type === 'image' && optionalText(part.path) && optionalText(part.data)));
 }
 
+const configChecks = { model: (v: unknown) => typeof v === 'string', effort: optionalText, engine: optionalText };
+export type InputConfigField = keyof typeof configChecks;
+const configFields = Object.keys(configChecks) as InputConfigField[];
+function validConfig(config: unknown) {
+  if (!object(config)) return false;
+  for (const field of configFields) if (!configChecks[field](config[field])) return false;
+  return true;
+}
+
 export function inputItem(raw: unknown, id: unknown): EngineQueueItem {
   const item: EngineQueueItem = JSON.parse(String(raw));
   const meta = item?.meta, config = meta?.config;
@@ -65,7 +74,7 @@ export function inputItem(raw: unknown, id: unknown): EngineQueueItem {
       // 未知状态和暂扣原因仍要展示；是否放行由信箱按白名单判断。
       || !optionalText(item.state) || !optionalText(item.heldReason)
       || (meta !== undefined && !object(meta)) || (meta?.holdReasons !== undefined && !strings(meta.holdReasons))
-      || (config !== undefined && (!object(config) || typeof config.model !== 'string' || !optionalText(config.effort) || !optionalText(config.engine)))) {
+      || (config !== undefined && !validConfig(config))) {
     throw new DamagedRecord('信箱原件损坏');
   }
   return item;
