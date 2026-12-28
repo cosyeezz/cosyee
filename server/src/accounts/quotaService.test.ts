@@ -92,6 +92,13 @@ it('peek 仅对已登记订阅复核代次，原址换号或失证隐藏旧额�
   expect(service.peek(key).sampledAt).toBe(at);
 });
 
+it('完整样本满十五分钟不再推荐，保留历史窗口', () => {
+  vi.useFakeTimers();
+  const { service, at } = fixture();
+  vi.setSystemTime(at + 900_000);
+  expect(service.peek(key)).toMatchObject({ sampledAt: at, querySucceeded: false });
+});
+
 it('完整成功超时仍可推荐，完整失败后收到局部事件仍不可推荐', () => {
   const { db, service, at } = fixture();
   expect(service.peek(key)).toMatchObject({ stale: true, querySucceeded: true });

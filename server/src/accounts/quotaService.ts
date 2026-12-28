@@ -46,7 +46,7 @@ export class QuotaService {
     const snapshot = row.unifiedQuota;
     const { at, sample } = fullSample(row);
     const failure = Math.max(this.failed.get(epoch) ?? -1, 'credits' in row ? -1 : source.fullFailureAt ?? -1);
-    const querySucceeded = at !== null && sample.status !== 'failed' && failure < at;
+    const querySucceeded = at !== null && (sample.status === 'ok' || sample.status === 'resetPending') && failure < at;
     const stale = !querySucceeded || sample.status !== 'ok' || !freshFullQuota(at, now);
     return { ...snapshot, stale, querySucceeded };
   }
