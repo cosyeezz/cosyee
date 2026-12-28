@@ -1,6 +1,11 @@
 ---
 paths:
+  - .github/workflows/release.yml
+  - client/scripts/release.mjs
   - client/src-tauri/src/logs.rs
+  - client/src-tauri/src/priority.rs
+  - client/src-tauri/src/lib.rs
+  - client/src-tauri/src/tailnet/component.rs
   - client/src-tauri/src/local.rs
   - client/src-tauri/src/manage.rs
   - server/src/processLog.ts
@@ -16,6 +21,15 @@ paths:
 - 客户端任务日志：`local::log`（含 `== 步骤` 行、失败原因）每条都带本地时间戳追加写盘；`begin_job` 写「任务开始 kind=… 来源=…」，`finish_job` 写结束 / 失败原因，`stop_inner` 写「停止服务端 来源=…」。来源由 `manage::handle` 用线程局部 `logs::set_origin` 标注（本机守护进程回环 / 远程 tailnet / GUI 回环管理端口）；GUI 的 tauri 命令和自动更新没设置，记为「GUI/客户端进程内」。写盘失败静默忽略；`cfg!(test)` 下不写盘。
 - 服务端进程记录：`server/src/processLog.ts` 由 `index.ts` 在 `main()` 之前安装，往 stderr 写带 ISO 时间的「启动 pid / node / version」、`uncaughtExceptionMonitor` 的异常堆栈（只观察，不改崩溃行为，不注册 `uncaughtException` / `unhandledRejection`）、`exit` 事件的退出码；`index.ts` 的 `shutdown` 里调 `logShutdownRequest(sig)` 记一行「收到退出请求」（SIGINT / SIGTERM / SIGBREAK / POST /api/shutdown）。
 - rebuild：`server/src/rebuild/orchestrator.ts` 校验源码目录 → 调本机客户端暂存编译（build-staged）→ 原子写 `restart.json`（状态目录）→ 响应后排空并 restart-staged 切换重启；新进程启动时读取并删除 `restart.json`，版本变了判成功；版本没变（回退）则短超时向客户端 `/status` 查失败原因，回报「新版本启动失败，已回退到上一版。原因：…」，查不到则提示看客户端日志。
+
+## 客户端分端发布
+
+- `release.yml` 手动触发：`platforms=auto` 按各端标签后的改动选择，`all` 全选，显式列表（如 `windows`）只选指定端，即使其他端也有改动。仅 main 且 `publish=true` 才正式分端发布。`v*` 标签仍走合并全端发布。
+
+## Windows CPU 调度
+
+- `priority.rs` 在 GUI 启动时设置 High，`--daemon`、本机 Node 服务和内置 tsnet 设 AboveNormal。只按本次启动的进程句柄设置，不接管已运行的服务，不改系统自启、外部 Chrome 或测试。Windows 普通子进程不会继承这两档高优先级。
+- Tauri 窗口就绪时订阅所属 WebView2 环境的 `ProcessInfosChanged` 并读取初始快照，渲染进程 High，其余已知辅助角色 AboveNormal。接口不支持、进程退出或权限不足时跳过。不是常驻轮询，运行时仍可能自行调整优先级。需要新版客户端和对应进程重启才生效。
 
 ## 踩坑
 

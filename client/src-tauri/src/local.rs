@@ -575,6 +575,8 @@ fn spawn_server(entry: &Path, tailnet: bool) -> Result<bool, String> {
         c.process_group(0);
     }
     let mut child = c.spawn().map_err(|e| format!("无法启动 node：{e}"))?;
+    #[cfg(all(windows, not(test)))]
+    crate::priority::background(&child);
     let job_id = match serverjob::attach_current(&child) {
         Ok(id) => Some(id),
         Err(e) => {

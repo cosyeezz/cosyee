@@ -529,6 +529,8 @@ impl ComponentRunner {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("无法启动组件进程：{e}"))?;
+        #[cfg(all(windows, not(test)))]
+        crate::priority::background(&child);
         let pid = child.id();
         let stdin = child.stdin.take();
         let stdout = child

@@ -5,7 +5,7 @@
 //                                        [--publish true|false] [--run 12] [--github-output <file>]
 //     决定这次要发哪几个端、各自的版本号。规则：
 //       - 每端以「<端>-v*」和全端合并发版的「v*」标签里版本号最大的那个为基线；
-//       - 基线之后该端相关文件有改动才发（见 PATHS），--platforms 指定的端不看改动强制发；
+//       - auto 按基线后改动判断；显式指定时只发所选端，不看改动；
 //       - 新版本号 = 基线补丁号 + 1；只构建不发布时再加 -dev.<run>；
 //       - --event tag（推 v* 标签）= 全端合并发版，版本号就是标签。
 //
@@ -84,20 +84,21 @@ export function plan({ event = 'dispatch', tag = '', platforms = 'auto', publish
     }
     return result;
   }
-  const forced = new Set(
-    platforms === 'all' ? PLATFORMS : platforms === 'auto' || !platforms ? [] : platforms.split(',').map((s) => s.trim()),
+  const mode = platforms?.trim() || 'auto';
+  const selected = mode === 'auto' ? null : new Set(
+    mode === 'all' ? PLATFORMS : mode.split(',').map((s) => s.trim()),
   );
-  for (const p of forced) if (!PLATFORMS.includes(p)) throw new Error(`未知的端：${p}（可选 ${PLATFORMS.join(', ')}）`);
+  for (const p of selected ?? []) if (!PLATFORMS.includes(p)) throw new Error(`未知的端：${p}（可选 ${PLATFORMS.join(', ')}）`);
   for (const p of PLATFORMS) {
     const base = baseline(p, tags);
-    const files = base ? changedSince(base.tag) : null;
+    const files = !selected && base ? changedSince(base.tag) : null;
     const hits = files ? files.filter((f) => touches(p, f)) : [];
     const changed = !base || hits.length > 0;
-    const build = forced.has(p) || changed;
+    const build = selected ? selected.has(p) : changed;
     const next = base ? [base.v[0], base.v[1], base.v[2] + 1].join('.') : '0.1.0';
     const version = result.publish ? next : `${next}-dev.${run}`;
-    const reason = forced.has(p)
-      ? '手动指定'
+    const reason = selected
+      ? (build ? '手动指定' : '未选中该端')
       : !base
         ? '没有历史标签'
         : hits.length
