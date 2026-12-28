@@ -126,6 +126,19 @@ function makeAccountDir(
   return { id, dir, label: '', nickname: opts.nickname ?? null };
 }
 
+it('签到状态请求期间同号续期，不把旧请求的余额绑定到新凭据', async () => {
+  const acc = makeAccountDir('renew');
+  const status = vi.fn(async () => {
+    makeAccountDir(acc.id, { accessToken: 'renewed' });
+    return jsonResponse(statusPayload({ today_checked_in: true }));
+  });
+  const svc = track(new CheckinService({ listAccounts: () => [acc], balanceGeneration: () => 1,
+    file: path.join(tmp, 'checkin.json'), fetch: withBalance(status, () => jsonResponse(balancePayload(73))) }));
+  await svc.overview({ refresh: true });
+  expect(status).toHaveBeenCalled();
+  expect(svc.currentCredits(acc.id)).toBeNull();
+});
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,

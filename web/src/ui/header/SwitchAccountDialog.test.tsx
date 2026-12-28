@@ -299,6 +299,15 @@ describe('SwitchAccountDialog', () => {
     expect(radios().map((r) => r.getAttribute('aria-checked'))).toEqual(['false', 'true']);
   });
 
+  it.each(['过期', '失证', '停用'])('停止记录建议%s时不初选', reason => {
+    mount({ stopped: true, initial: 'b', targets: [
+      { id: 'a', label: '当前', current: true, quota: q(40) },
+      { id: 'b', label: '历史', disabled: reason === '停用', quota: q(10).map(w => ({ ...w,
+        adviceUntil: reason === '过期' ? Date.now() : undefined, unavailableReason: reason === '失证' ? '失证' : undefined })) },
+    ] });
+    expect(radios()[0]!.getAttribute('aria-checked')).toBe('true');
+  });
+
   it('能不能用：5h 余 100% 但本周用尽显示「已用尽 · …恢复」；推荐剩余最多的可用账号；顶部写当前会话账号', () => {
     const now = Date.now();
     const weekOut: QuotaWindow[] = [

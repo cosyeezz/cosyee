@@ -3,6 +3,10 @@ import os from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import { quotaAdviceUntil, type UsageInfo } from '@cosyee/shared';
+import { suggestSessionAccount } from './quotaAdvice.js';
+import { credFileIn } from './codebuddy-env.js';
+import { readAccountCred } from './codebuddy.js';
+import { claudeIdentityHash } from '../account.js';
 import { Accounts } from './index.js';
 import { StateStore } from '../workspaces.js';
 import { Scheduler } from '../scheduler/engine.js';
@@ -184,7 +188,7 @@ function fixture(vm = false) {
   db.write([{ op: 'add', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
   db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
   const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => true, refreshSnapshot: async () => false };
-  const claude = { isLoggingIn: vi.fn(() => false), observeStatus: async () => true };
+  const claude = { isLoggingIn: vi.fn(() => false), observeStatus: async () => true, currentUsageGeneration: (id: string) => db.get({ ...key, id })?.generation };
   const usage = vi.fn<ConstructorParameters<typeof AccountService>[0]['usage']>(async () => sample(Date.now()));
   const record = vi.fn();
   const balance = vi.fn(async () => ({ used: 2, limit: 8, subscription: null, resetsAt: null }));
@@ -197,6 +201,63 @@ function fixture(vm = false) {
   cleanup.push(async () => { accounts.stop(); await scheduler.shutdown(); db.close(); });
   return { db, scheduler, source, accounts, service: new QuotaService(accounts, () => Date.now()), usage, record, balance, claude, at };
 }
+
+it('Agy VM 未登记身份且无绑定时只显示历史', () => {
+  const { db, accounts, service } = fixture();
+  const target = { family: 'agy', id: 'quota021' } as const;
+  const dir = path.join(isolatedAccountsRoot('agy'), target.id), at = Date.now();
+  db.write([{ op: 'add', family: target.family, account: { id: target.id, dir, label: '', createdAt: 1 } },
+    { op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' }, quota: { at,
+      groups: [{ name: 'test', buckets: [{ window: 'weekly', percent: 42, severity: 'normal', resetsAt: at + 3600000 }] }] } } }]);
+  expect(service.peek(target).windows[0].usedPercent).toBe(42);
+  expect(suggestSessionAccount('other', 'agy', undefined, [{ backend: 'agy', id: target.id }], () => ({}), k => service.peek(k))).toBeNull();
+  expect(quotaAdviceUntil(accounts.quotaSource(target)!.row.quota)).toBeNull();
+});
+
+it('CodeBuddy 退出标志即时撤销双端积分建议', () => {
+  const { db, accounts, service } = fixture();
+  const target = { family: 'codebuddy', id: 'cb01' } as const;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cb-bind-')), at = Date.now();
+  cleanup.push(async () => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = credFileIn(dir);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ account: { uid: 'unit1', type: 'personal' }, auth: { accessToken: 'unit', refreshExpiresAt: at + 99999999 } }));
+  db.write([{ op: 'add', family: target.family, account: { id: target.id, dir, label: '', createdAt: 1, identityHash: readAccountCred(dir).uidHash } }]);
+  db.write([{ op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' },
+    credits: { credits: 73, total: 100, used: 27, at, groups: [] }, quotaBinding: quotaBinding(db.get(target)!) } }]);
+  const pick = () => suggestSessionAccount('other', 'codebuddy', undefined, [{ backend: 'codebuddy', id: target.id }], () => ({}), k => service.peek(k));
+  expect(pick()?.remainPct).toBe(73);
+  fs.writeFileSync(file + '.logged-out', '{}');
+  expect(readAccountCred(dir).loggedIn).toBe(false);
+  expect(pick()).toBeNull();
+  expect(quotaAdviceUntil(accounts.quotaSource(target)!.row.credits, true)).toBeNull();
+});
+
+it('缺代次能力时不接受局部事件和完整采集', async () => {
+  const { claude, service, usage, db, at } = fixture();
+  Reflect.deleteProperty(claude, 'currentUsageGeneration');
+  service.noteClaudeEvent(key.id, event, at + 1, 1);
+  await service.get(key, { turn: true });
+  expect(usage).not.toHaveBeenCalled();
+  expect(db.get(key)?.observation?.quota.fetchedAt).toBe(at);
+});
+
+it('公开身份两秒内不复用，稳定后缓存最多 512 项', async () => {
+  const { dir } = await subscription('缓存');
+  const file = path.join(dir, '.claude.json');
+  const read = vi.spyOn(fs, 'readFileSync');
+  claudeIdentityHash(dir);
+  expect(read.mock.calls.filter(([f]) => f === file)).toHaveLength(1);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10000);
+  const dirs = Array.from({ length: 513 }, (_, i) => path.join(dir, String(i)));
+  for (const d of dirs) { fs.mkdirSync(d); fs.copyFileSync(file, path.join(d, '.claude.json')); }
+  read.mockClear();
+  for (const d of dirs.slice(0, 512)) expect(claudeIdentityHash(d)).toBeTruthy();
+  claudeIdentityHash(dirs[0]);
+  expect(read).toHaveBeenCalledTimes(512);
+  claudeIdentityHash(dirs[512]); claudeIdentityHash(dirs[0]);
+  expect(read).toHaveBeenCalledTimes(514);
+});
 
 it('Kiro 主会话与委派轮末共用 Claude 账号键，十次通知只查询、记账一次', async () => {
   const { db, service, balance, usage, record, at } = fixture();
@@ -225,15 +286,46 @@ it('Kiro 主会话与委派轮末共用 Claude 账号键，十次通知只查询
 });
 
 it('隔离订阅用异步身份观测采集历史，不同步读取身份或凭据', async () => {
-  const stat = vi.spyOn(fs, 'statSync');
-  const read = vi.spyOn(fs, 'readFileSync');
-  const { dir, main, quota, web, usage } = await subscription('隔离');
+  const { dir, main, quota, usage, collect } = await subscription('隔离');
+  const calls: string[] = [];
+  for (const name of Object.keys(fs).filter(n => n.endsWith('Sync'))) {
+    const original = Reflect.get(fs, name);
+    if (typeof original !== 'function') continue;
+    vi.spyOn(fs as unknown as Record<string, (...a: unknown[]) => unknown>, name).mockImplementation((...a) => {
+      if (typeof a[0] === 'string' && a[0].includes('engine-isolated')) calls.push(name);
+      return original(...a);
+    });
+  }
   expect(usage).toHaveBeenCalledOnce();
   expect(quota.peek(key).windows.length).toBeGreaterThan(0);
-  expect(web()).toBeNull();
   expect(main.currentUsageGeneration(key.id)).toBeUndefined();
-  const files = ['.claude.json', '.credentials.json'].map(name => path.join(dir, name));
-  expect([...stat.mock.calls, ...read.mock.calls].filter(([file]) => files.includes(String(file)))).toHaveLength(0);
+  await collect();
+  const rows = main.list().list.map(a => ({ backend: 'claude' as const, id: a.id }));
+  const pick = suggestSessionAccount('other', 'claude', undefined, rows, k => main.validateTarget(k.id).ok ? {} : undefined, k => quota.peek(k));
+  expect(calls).toEqual([]);
+  expect(main.validateTarget(key.id)).toEqual({ ok: true, dir });
+  expect(pick?.account).toBe(key.id);
+});
+
+it('登记时识别指向隔离目录的别名，不给本机绑定', async () => {
+  const { dir, db } = await subscription('隔离');
+  const alias = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'alias');
+  fs.mkdirSync(path.dirname(alias), { recursive: true });
+  fs.symlinkSync(dir, alias, 'junction');
+  db.write([{ op: 'add', family: 'claude', account: { id: 'alias', dir: alias, label: '', createdAt: 1 } }]);
+  const row = () => db.get({ ...key, id: 'alias' })!;
+  await vi.waitFor(() => expect(row().place).toBe('vm'));
+  expect(quotaBinding(row())).toBeUndefined();
+});
+
+it('隔离完整采集恢复推荐，凭据续期后复核失效', async () => {
+  const { quota, web, credential, collect } = await subscription('隔离');
+  expect(web()).not.toBeNull();
+  credential('renewed');
+  await quota.get(key);
+  expect(web()).toBeNull();
+  await collect();
+  expect(web()).not.toBeNull();
 });
 
 it('隔离订阅采集中身份变化时不采纳回包', async () => {
