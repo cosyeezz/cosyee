@@ -36,6 +36,7 @@ export const EVOLVE_SKILL_DIRS: Readonly<Record<string, string>> = {
   'cosyee:sketch': 'sketchSkill',
   'cosyee:hello': 'hello',
   'cosyee:mail': 'mail',
+  'cosyee:prompt-engineering': 'promptEngineering',
 };
 
 export interface EvolvePluginOptions {

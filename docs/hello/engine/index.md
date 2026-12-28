@@ -4,3 +4,4 @@
 - Pi、RPC、开轮压缩超时与交接、上下文用量、动态思考强度与 RPC 回读、管理模型与能力快照、扩展、WS 代理、分支与压缩 → pi.md
 - Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
 - 前端选引擎、新会话主代理与账号记忆、useEngineData、模型刷新与 caps 入口 → frontend.md
+- 内置技能/提示词工程 → skills.md

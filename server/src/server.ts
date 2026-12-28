@@ -19,6 +19,7 @@ import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { CheckinService } from './checkin/index.js';
 import { MailRouting, MailService, attachMailRoutingVault, ensureMailPlugin } from './mail/index.js';
+import { ensurePromptEngineeringPlugin } from './promptEngineering/skill.js';
 import { AddressService } from './address/index.js';
 import { DshAccounts } from './accounts/dsh.js';
 import { CodexAccounts } from './accounts/codex.js';
@@ -882,6 +883,9 @@ async function assembleServer(
       );
       renderSafely('hello', () => ensureHelloPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:hello') }));
       renderSafely('mail', () => ensureMailPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:mail') }));
+      renderSafely('prompt-engineering', () =>
+        ensurePromptEngineeringPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:prompt-engineering') }),
+      );
       renderSafely('evolve', () => ensureEvolvePlugin({ pluginDir }));
     } finally {
       setProjectSectionWrapper(null);

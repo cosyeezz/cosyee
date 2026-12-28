@@ -32,6 +32,7 @@ export const ASSET_DIRS: readonly string[] = [
   'sketchSkill',
   'hello',
   'mail',
+  'promptEngineering',
   'evolve',
   'delegate',
 ];

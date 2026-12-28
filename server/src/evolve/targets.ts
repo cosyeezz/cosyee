@@ -25,6 +25,7 @@ export const SKILL_DIR_BY_NAME: Readonly<Record<string, string>> = {
   sketch: 'sketchSkill',
   hello: 'hello',
   mail: 'mail',
+  'prompt-engineering': 'promptEngineering',
 };
 
 /** assets 目录名 → 内置 skill 名 */
