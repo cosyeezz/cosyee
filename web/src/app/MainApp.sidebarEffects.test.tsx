@@ -502,7 +502,7 @@ describe('主会话轮末额度', () => {
       finish = () => resolve({ items: [{ path: '/mock/file.txt', kind: 'file', isImage: false, previewToken: 'test' }], supportsMixed: false });
     }));
     const dock = batch || mode === '最大化';
-    if (dock) vi.mocked(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
+    if (dock) vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     const fresh = mode === '首次发送' || mode === '无编号切走';
     const { editor, props } = await editing(fresh);
     writeSessionDraft('s2', { text: 'ORIGINAL2' });
@@ -636,6 +636,21 @@ describe('主会话轮末额度', () => {
     await act(async () => reject(new Error('拒绝')));
     await act(async () => side().onSelectSession('s1'));
     expect(props().config).toMatchObject({ model: 'server', effort: 'high' });
+  });
+
+  it.each([true, false])('启动核对前连接关闭，曾连上：%s', async opened => {
+    const link = network();
+    let pins!: (rows: SessionSummary[]) => void, list!: (rows: SessionSummary[]) => void;
+    const read = vi.spyOn(api, 'sessions').mockImplementation(() => new Promise(resolve => { list = resolve; }));
+    vi.spyOn(api, 'pins').mockImplementationOnce(() => new Promise(resolve => { pins = resolve; }));
+    await mount([claude()], {}, 'claude', false, false, { id: 's2', cwd: session.cwd, draft: false });
+    if (opened) await link(true, true);
+    await link(false);
+    await act(async () => pins([{ ...session, id: 'pin' }]));
+    expect(side().currentSessionId).toBe(opened ? 'pin' : null);
+    await act(async () => list([session, { ...session, id: 's2' }]));
+    expect(side().currentSessionId).toBe(opened ? 'pin' : 's2');
+    expect(read).toHaveBeenCalledOnce();
   });
 
   it('启动连续三次目录请求只在最后一次落地后恢复上次会话', async () => {
@@ -787,7 +802,7 @@ describe('主会话轮末额度', () => {
     await tick(100);
     let finish!: () => void;
     vi.spyOn(api, 'forkSession').mockImplementationOnce(() => new Promise(resolve => {
-      finish = () => resolve({ sessionId: 'child', cwd: session.cwd });
+      finish = () => resolve({ sessionId: 'child' });
     }));
     const props = view.mock.calls.at(-1)![0];
     if (mode === '后分支') props.onForkAfter!(undefined, false);
@@ -875,6 +890,7 @@ describe('主会话轮末额度', () => {
   });
 
   it.each(['单个', '批量'])('普通删除保留草稿，%s永久删除只清成功项且忽略迟到撤回', async path => {
+    const link = network();
     await editing();
     vi.spyOn(api, 'deleteSession').mockResolvedValue({ ok: true, deletedIds: ['s1'] });
     await act(async () => { side().onDeleteSession(session); });
@@ -891,6 +907,7 @@ describe('主会话轮末额度', () => {
       if (path === '单个') side().onPurgeSession!('s1');
       else side().onPurgeSessions!(['s1', 'failed']);
     });
+    await link(false);
     await emit({ ...late, id: 'q2' });
     expect(readSessionDraft('s1').text).toBe('');
     expect(readSessionDraft('child').text).toBe('');
@@ -929,7 +946,7 @@ describe('主会话轮末额度', () => {
     } };
   }
 
-  it.each(['关闭', '最大化', '切阶段', '整页返回'])('阶段输入未到防抖时间就%s，立即保存所属草稿', async path => {
+  it.each(['关闭', '保存后关闭', '最大化', '切阶段', '整页返回'])('阶段输入未到防抖时间就%s，立即保存所属草稿', async path => {
     vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel)
       .mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     const { editor } = await editing();
@@ -937,7 +954,8 @@ describe('主会话轮末额度', () => {
     await act(async () => stage.finish());
     act(() => editor().appendText('阶段输入'));
     expect(editorText()).toBe('阶段输入');
-    if (path === '关闭') await stage.exit(true);
+    if (path === '保存后关闭') await tick(1000);
+    if (path.endsWith('关闭')) await stage.exit(true);
     else if (path === '整页返回') await act(async () => headerBack()!.onClick());
     else {
       const next = await pendingStage(path === '最大化' ? 'full' : 'dock', path === '最大化' ? 'a' : 'b');

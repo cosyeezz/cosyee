@@ -100,7 +100,9 @@ export function project(state: Index, keys: string[]) {
 }
 
 export function useSessionSummaries(cwd: string | null, workspaces: Workspace[], collabDir: string | null,
-  wsLoaded: boolean, connected: boolean, flash: (message: string) => void) {
+  wsLoaded: boolean, connection: boolean | null, flash: (message: string) => void) {
+  // 首次连接尚未建立时仍允许 HTTP 启动恢复。
+  const connected = connection ?? true;
   const [state, setState] = useState(emptyIndex);
   // 启动恢复和连续 WS 事件会在 React 提交前读取刚写入的摘要。
   const latest = useRef(state);
@@ -112,14 +114,16 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const seq = useRef(0);
   type Request = { ticket: number; removed?: Set<string>; waiters?: ((disconnected: boolean) => void)[] };
   const pending = useRef(new Map<string, Request>());
+  const everConnected = useRef(connection === true);
   const buffered = useRef(new Map<string, Entry>());
   const beginDelete = useCallback(() => ++seq.current, []);
   useEffect(() => {
-    if (!connected) for (const request of pending.current.values()) {
+    if (connection === true) everConnected.current = true;
+    else if (everConnected.current) for (const request of pending.current.values()) {
       request.waiters?.forEach(done => done(true));
       delete request.waiters;
     }
-  }, [connected]);
+  }, [connection]);
   const [pinsLoaded, setPinsLoaded] = useState(false);
   const sessionsFor = useRef<string | null>(null);
   const env = useRef({ cwd, connected, flash });
@@ -228,6 +232,7 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const verifySession = useCallback(async (dir: string, id: string) => {
     const key = directory(dir);
     const hit = () => latest.current.lists.get(key)?.includes(id) ? latest.current.entries.get(id)?.summary : null;
+    if (everConnected.current && !env.current.connected) return hit() ?? null;
     if (!pending.current.has(key) && !hit()) void loadSessions(dir);
     for (let request = pending.current.get(key); request; request = pending.current.get(key)) {
       const disconnected = await new Promise<boolean>(done => (request.waiters ??= []).push(done));

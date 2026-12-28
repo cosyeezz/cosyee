@@ -7,6 +7,7 @@ import type { SessionSummary } from '@cosyee/shared';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../flow/flowContext';
 import { readSessionDraft, writeSessionDraft } from './draft';
+import { DraftWrites } from './draftWrites';
 import { readSegments } from './editorDom';
 import { chipifySessionRefs, createSessionChip } from './sessionChip';
 
@@ -40,8 +41,8 @@ function mount(extra: Partial<ComposerProps> = {}) {
   const wait = new Promise<void>(() => {});
   const block = vi.fn((): never => { throw wait; });
   const Block = block;
-  const render = (key = props.sessionKey, pause = false) => root!.render(<Suspense fallback={null}>
-    <FlowMetaContext.Provider value={meta}><Composer ref={ref} {...props} sessionKey={key} />{pause && <Block />}</FlowMetaContext.Provider>
+  const render = (key = props.sessionKey, pause = false, disabled = props.disabled) => root!.render(<Suspense fallback={null}>
+    <FlowMetaContext.Provider value={meta}><Composer ref={ref} {...props} sessionKey={key} disabled={disabled} />{pause && <Block />}</FlowMetaContext.Provider>
   </Suspense>);
   act(() => render());
   const ed = () => host!.querySelector<HTMLElement>('.cz-composer__editor')!;
@@ -114,6 +115,27 @@ describe('草稿提交边界', () => {
     type('已发');
     act(() => { ref.current!.submit(); root!.render(null); });
     expect(readSessionDraft(UNKNOWN).text).toBe('');
+  });
+
+  it.each(['解禁', '切走', '永久删除'])('禁用时先等待，%s 后处理恢复原文', path => {
+    const draftWrites = new DraftWrites(vi.fn());
+    const m = mount({ sessionKey: A, draftWrites });
+    m.type('原文');
+    act(() => m.render(A, false, true));
+    act(() => draftWrites.restore(A, '恢复'));
+    expect(m.ed().textContent).toBe('原文');
+    if (path === '永久删除') draftWrites.purge(A);
+    act(() => m.render(path === '解禁' ? A : UNKNOWN, false, false));
+    expect(m.ed().textContent).toBe(path === '解禁' ? '原文\n恢复' : '');
+    expect(readSessionDraft(A).text).toBe(path === '永久删除' ? '' : '原文\n恢复');
+  });
+
+  it('分支预填不覆盖未防抖的正文', () => {
+    const draftWrites = new DraftWrites(vi.fn());
+    const m = mount({ sessionKey: A, draftWrites });
+    m.type('未保存');
+    act(() => draftWrites.restore(A, '预填', 'prefill'));
+    expect(m.ed().textContent).toBe('未保存');
   });
 
   it('下游暂停渲染时防抖只写已挂载会话', () => {

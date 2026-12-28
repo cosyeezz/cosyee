@@ -221,11 +221,11 @@ describe('服务端明确拒发后恢复原文', () => {
     expect(sent()).toHaveLength(1);
   });
 
-  it('后台百条撤回不挤掉当前拒发，直接追加到带引用的草稿', async () => {
+  it.each([99, 100, 101])('后台 %i 条撤回不挤掉当前拒发，直接追加到带引用的草稿', async length => {
     await open();
     const quotes = [{ quote: '引用', reply: '回复' }];
     writeSessionDraft('s2', { text: '已有', quotes });
-    const items = Array.from({ length: 101 }, (_, n) => `item${n}!`);
+    const items = Array.from({ length }, (_, n) => `item${n}!`);
     for (const id of items) await emit({ t: 'queue.cancelled', sessionId: 's2', id, ok: true, text: id });
     await enter('待确认');
     await reject(lastId());

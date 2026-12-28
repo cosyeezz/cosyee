@@ -1,0 +1,141 @@
+import type { PickedItem } from '@cosyee/shared';
+import { itemKind, serialize, splitMentions } from '../../core/composer';
+import { createChipElement } from './chipElement';
+import { clearSessionDraft, readSessionDraft, writeSessionDraft } from './draft';
+import { insertNodesAt, isEditorEmpty, readSegments } from './editorDom';
+import { applyTextEdit, scanEditor } from './mdEditorDom';
+import { DictationRange } from './dictationRange';
+
+export function textToNodes(text: string): Node[] {
+  return splitMentions(text).map(seg => seg.t === 'text' ? document.createTextNode(seg.text)
+    : createChipElement({ kind: seg.kind, path: seg.path, label: '' }));
+}
+
+type Editor = { ed: HTMLElement; blocked(): boolean; quoted(): boolean; changed(): void };
+export type DraftOwner = { id: string | null; detached?: boolean; notified?: boolean; slots: Set<HTMLElement> };
+type Voice = { owner: DraftOwner; range: DictationRange; cancel(): void };
+type Change = { kind: 'text'; text: string; how?: 'append' | 'replace' | 'prefill' }
+  | { kind: 'files'; items: PickedItem[]; saved?: Range | null; slot?: HTMLElement }
+  | { kind: 'voice'; voice: Voice; text: string; final: boolean };
+
+/** 每个页面一个。无编号时只认发起的那次挂载，自己的首发才可认领编号。 */
+export class DraftWrites {
+  private editors = new Map<string | null, Editor>();
+  private waiting: { owner: DraftOwner; change: Change }[] = [];
+  private purged = new Set<string>();
+  private voices = new Set<Voice>();
+  private anonymous?: DraftOwner;
+  constructor(private notify: (message: string) => void) {}
+
+  attach(owner: DraftOwner, editor: Editor) {
+    const key = owner.id;
+    if (!key) this.anonymous = owner;
+    this.editors.set(key, editor);
+    this.flush();
+    return () => {
+      if (this.editors.get(key) === editor) this.editors.delete(key);
+      if (this.anonymous === owner) this.anonymous = undefined;
+      owner.detached = true;
+      // 只把切走时还在的上传占位交给下一次挂载；用户删掉的不能复活。
+      for (const slot of owner.slots) if (!editor.ed.contains(slot)) owner.slots.delete(slot);
+      this.flush();
+    };
+  }
+
+  adopt(id: string) { if (this.anonymous) this.anonymous.id = id; }
+  deleted(id: string) { return this.purged.has(id); }
+  purge(id: string) {
+    this.purged.add(id);
+    this.waiting = this.waiting.filter(entry => entry.owner.id !== id);
+    for (const voice of this.voices) if (voice.owner.id === id) voice.cancel();
+    clearSessionDraft(id);
+  }
+
+  start(voice: Voice) { this.voices.add(voice); }
+  stop(voice: Voice) {
+    this.voices.delete(voice);
+    this.waiting = this.waiting.filter(({ change }) => change.kind !== 'voice' || change.voice !== voice);
+  }
+  sent(id: string | null) {
+    for (const voice of this.voices) if (voice.owner.id === id) {
+      if (voice.range.shown) voice.cancel();
+      else voice.range.reset();
+    }
+  }
+  track(id: string | null, ed: HTMLElement) {
+    if (!this.voices.size) return;
+    for (const voice of this.voices) if (voice.owner.id === id && (id || !voice.owner.detached)) voice.range.move(scanEditor(ed).text);
+  }
+
+  restore(id: string, text: string, how?: 'append' | 'replace' | 'prefill') {
+    this.write({ id, slots: new Set() }, { kind: 'text', text, how });
+  }
+  flush() {
+    if (!this.waiting.length) return;
+    const pending = this.waiting;
+    this.waiting = [];
+    for (const { owner, change } of pending) this.write(owner, change);
+  }
+  write(owner: DraftOwner, change: Change) {
+    const { id } = owner;
+    if (id && this.deleted(id)) return;
+    if (change.kind === 'voice' && !this.voices.has(change.voice)) return;
+    const editor = this.editors.get(id);
+    if (!id && (!editor || owner.detached)) {
+      if (!owner.notified) this.notify(change.kind === 'voice' ? '语音识别结果没有可写入的会话' : '文件没有可写入的会话');
+      owner.notified = true;
+      if (change.kind === 'voice' && change.final) this.stop(change.voice);
+      return;
+    }
+    if (editor?.blocked()) {
+      if (change.kind === 'voice') {
+        this.waiting = this.waiting.filter(entry => entry.change.kind !== 'voice' || entry.change.voice !== change.voice);
+      }
+      this.waiting.push({ owner, change });
+      return;
+    }
+    const draft = editor ? null : readSessionDraft(id);
+    if (id && draft && change.kind === 'text') {
+      if (change.how === 'prefill' && (draft.text || draft.quotes.length)) return;
+      const text = change.how === 'replace' || !draft.text ? change.text : `${draft.text}\n${change.text}`;
+      writeSessionDraft(id, { ...draft, text });
+      return;
+    }
+    const ed = editor?.ed ?? document.createElement('div');
+    if (draft?.text) ed.append(...textToNodes(draft.text));
+    if (change.kind === 'voice') {
+      const { voice, text, final } = change;
+      if (final) this.stop(voice);
+      if (!text) return;
+      applyTextEdit(ed, voice.range.replace(scanEditor(ed).text, text), !!editor);
+    } else if (change.kind === 'files') {
+      const { slot, items, saved } = change;
+      if (slot && (!owner.slots.delete(slot) || (!owner.detached && !ed.contains(slot)))) return;
+      const chips = items.map(it => createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
+      if (slot && ed.contains(slot)) slot.replaceWith(...chips);
+      else {
+        const nodes = chips.flatMap(chip => [chip, document.createTextNode(' ')]);
+        if (editor) {
+          ed.focus();
+          insertNodesAt(ed, saved ?? null, nodes);
+        } else ed.append(...nodes);
+      }
+    } else {
+      const { text, how } = change;
+      if (how === 'prefill' && (ed.textContent || !isEditorEmpty(ed) || editor?.quoted())) return;
+      if (how !== 'replace' && !isEditorEmpty(ed)) ed.append(document.createTextNode('\n'));
+      else ed.replaceChildren();
+      ed.append(...textToNodes(text));
+      if (editor && how && how !== 'prefill') {
+        ed.focus();
+        window.getSelection()?.collapse(ed, ed.childNodes.length);
+        ed.scrollTop = ed.scrollHeight;
+      }
+    }
+    if (editor) editor.changed();
+    else if (id && draft) {
+      if (this.voices.size) this.track(id, ed);
+      writeSessionDraft(id, { ...draft, text: serialize(readSegments(ed)) });
+    }
+  }
+}

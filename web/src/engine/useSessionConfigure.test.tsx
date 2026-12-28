@@ -36,6 +36,16 @@ const flush = () => act(async () => { for (let i = 0; i < 20; i++) await Promise
 const ok = (fields: object) => Response.json({ revision: 1, fields });
 const bodies = () => http.mock.calls.map(([, init]) => JSON.parse(String(init.body)));
 
+it('两个会话的配置完成后都不再延后提交', async () => {
+  http.mockResolvedValueOnce(ok({ model: { actual: 'new', effective: 'now' } }))
+    .mockResolvedValueOnce(new Response(null, { status: 500 }));
+  for (const id of ['s', 'other']) api.configure(id, base, { ...base, model: 'new' }, ['model'], accepted);
+  await flush();
+  expect(accepted).toHaveBeenCalledOnce();
+  expect(spies.restore).toHaveBeenCalledWith('other', base);
+  expect(['s', 'other'].map(id => api.defer(id, base, base, vi.fn()))).toEqual([false, false]);
+});
+
 it('只有模型与强度的改动走配置接口', () => {
   expect(settingChanges(base, { ...base, engine: 'pi', ultracode: false, model: 'y' })).toEqual(['model']);
   expect(settingChanges(base, { ...base, model: 'y', effort: 'high' })).toEqual(['model', 'effort']);

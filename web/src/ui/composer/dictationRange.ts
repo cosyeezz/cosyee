@@ -5,6 +5,48 @@ export interface DictationSpan {
   to: number;
 }
 
+/** 坐标与 scanEditor 一致，附件占一格。跨越识别段的编辑一律按用户接管处理。 */
+export class DictationRange {
+  shown = false;
+  private recognized = '';
+  private protectedPrefix = '';
+  constructor(private body: string, private span: DictationSpan) {}
+
+  reset() {
+    this.body = '';
+    this.span = { from: 0, to: 0 };
+  }
+
+  move(next: string) {
+    const old = this.body;
+    if (old === next) return;
+    let left = 0;
+    while (left < old.length && old[left] === next[left]) left++;
+    const delta = next.length - old.length;
+    let right = old.length;
+    while (right > left && right + delta > left && old[right - 1] === next[right + delta - 1]) right--;
+    const { from, to } = this.span;
+    if (right <= from) this.span = { from: from + delta, to: to + delta };
+    else if (left < to || left < from) {
+      const end = Math.max(right, to) + delta;
+      this.span = { from: end, to: end };
+      this.protectedPrefix = this.recognized;
+    }
+    this.body = next;
+  }
+
+  replace(body: string, text: string) {
+    this.move(body);
+    const suffix = text.startsWith(this.protectedPrefix) ? text.slice(this.protectedPrefix.length) : text;
+    const { edit, nextSpan } = computeDictationReplace(body.length, this.span, suffix);
+    this.span = nextSpan;
+    this.body = body.slice(0, edit.from) + suffix + body.slice(edit.to);
+    this.recognized = text;
+    this.shown = true;
+    return edit;
+  }
+}
+
 export interface DictationReplaceResult {
   edit: { from: number; to: number; insert: string; caret: number };
   nextSpan: DictationSpan;

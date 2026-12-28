@@ -3,7 +3,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ApiModelMap, ModelListItem, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
 import type { Attachment } from '@cosyee/shared';
-import { isVideoPath, itemKind, labelChips, mention, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
+import { isVideoPath, labelChips, type ChipKind, parseUserText, serialize, toAttachments, trimSegments } from '../../core/composer';
 import { buildQuotedMessage, type QuoteReply } from '../../core/quote';
 import { api } from '../../core/api';
 import { ensureSpeech } from '../../core/speech/ensure';
@@ -38,7 +38,8 @@ import { chipifySessionRefs } from './sessionChip';
 import { useSessionTitleLookup } from '../flow/SessionRef';
 import { clearSessionDraft, DRAFT_DELAY_MS, readSessionDraft, writeSessionDraft } from './draft';
 import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
-import { computeDictationReplace, type DictationSpan } from './dictationRange';
+import { DictationRange, type DictationSpan } from './dictationRange';
+import { DraftWrites, textToNodes, type DraftOwner } from './draftWrites';
 import { CHIP_CHAR, tokenize } from './mdHighlight';
 import { listIndentEdit, listNewlineEdit } from './mdList';
 import { filterSlash, matchSlash, type SlashItem } from './slash';
@@ -87,6 +88,7 @@ export interface ComposerProps {
   callActive?: boolean;
   /** 当前会话：换会话时流光直接消失（不带着绕圈的光头淡出，否则会闪一道蓝光） */
   sessionKey?: string | null;
+  draftWrites?: DraftWrites;
   pick: (mode?: 'mixed' | 'files' | 'folders') => Promise<{ items: PickedItem[]; supportsMixed: boolean }>;
   /** 粘贴图片：上传到后端，返回可作为标签的项。不传则忽略剪贴板里的图片 */
   paste?: (blob: Blob) => Promise<PickedItem>;
@@ -182,19 +184,6 @@ interface SlashState {
   end: number;
 }
 
-/** 带 `@"路径"` 的文本 → 文字节点 + 标签元素 */
-function textToNodes(text: string): Node[] {
-  return splitMentions(text).map((seg) =>
-    seg.t === 'text' ? document.createTextNode(seg.text) : createChipElement({ kind: seg.kind, path: seg.path, label: '' }),
-  );
-}
-
-function putText(ed: HTMLElement, text: string, how: 'replace' | 'append') {
-  if (how === 'append' && !isEditorEmpty(ed)) ed.append(document.createTextNode('\n'));
-  else ed.replaceChildren();
-  ed.append(...textToNodes(text));
-}
-
 /** 单行显示：取首个非空行 */
 function oneLine(text: string): string {
   return (text.split('\n').find((l) => l.trim()) ?? '').trim();
@@ -249,6 +238,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // ───────────── 草稿（按会话存储，正文防抖写，引用增删改及切会话立即写） ─────────────
 
   const sessionKey = props.sessionKey ?? null;
+  const [writes] = useState(() => props.draftWrites ?? new DraftWrites(message => showHint(message)));
+  const ownerRef = useRef<DraftOwner>(null!);
   const quotesRef = useRef<HTMLDivElement>(null);
   const prevSessionRef = useRef<string | null>(null);
   const prevQuotesRef = useRef<readonly QuoteReply[]>(props.quotes ?? []);
@@ -262,11 +253,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     draftTimer.current = null;
     const key = latest.current.sessionKey;
     const ed = editorRef.current;
-    if (!key || !ed) return;
+    if (!key || !ed || writes.deleted(key)) return;
     const draft = { text: isEditorEmpty(ed) ? '' : serialize(readSegments(ed)), quotes: latest.current.quotes ?? [] };
     writeSessionDraft(key, draft);
     savedDraft.current = JSON.stringify(draft);
-  }, []);
+  }, [writes]);
   const scheduleDraft = useCallback(() => {
     if (!latest.current.sessionKey) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
@@ -341,8 +332,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setEmpty(false);
     const ed = editorRef.current;
     if (ed && !composing.current) highlightEditor(ed);
+    if (ed) writes.track(prevSessionRef.current, ed);
     scheduleDraft();
-  }, [slash, scheduleDraft]);
+  }, [slash, scheduleDraft, writes]);
 
   // ───────────── 内容变化 ─────────────
 
@@ -360,8 +352,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setEmpty(isEditorEmpty(ed));
     setPreview((p) => (p && p.isConnected ? p : null));
     evalSlash();
+    writes.track(prevSessionRef.current, ed);
     scheduleDraft();
-  }, [evalSlash, scheduleDraft]);
+  }, [evalSlash, scheduleDraft, writes]);
 
   const [hint, setHint] = useState<string | null>(null);
   const hintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -399,6 +392,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!segs.length && !hasQuote) return null; // 有引用时正文可以为空
     const replyTo = quoteItems.map((q) => q.source).filter((s): s is ReplySource => !!s);
     const out = { text: buildQuotedMessage(quoteItems, serialize(segs)), attachments: toAttachments(segs), replyTo };
+    writes.sent(prevSessionRef.current);
     ed.innerHTML = '';
     setEmpty(true);
     setSlash(null);
@@ -409,7 +403,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       latest.current.onClearQuotes?.();
     }
     return out;
-  }, [disabled, hasQuote, quoteItems, clearDraft, showHint]);
+  }, [disabled, hasQuote, quoteItems, clearDraft, showHint, writes]);
 
   // 空闲时直接发送；执行中按 mode 发给 CLI（next=插话 / later=排队），排队由后端与 CLI 维护，前端只显示快照
   const send = useCallback((mode: QueueMode = 'next') => {
@@ -451,19 +445,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       const ed = editorRef.current;
       if (!ed || !sessionId || sessionId !== prevSessionRef.current || sessionId !== latest.current.sessionKey
         || disabled || composing.current || (!how && !text.trim())) return false;
-      putText(ed, text, how ?? 'append');
-      if (how) {
-        ed.focus();
-        const r = document.createRange();
-        r.selectNodeContents(ed);
-        r.collapse(false);
-        const sel = window.getSelection();
-        sel?.removeAllRanges();
-        sel?.addRange(r);
-        ed.scrollTop = ed.scrollHeight;
-      }
-      afterChange();
-      saveDraftNow();
+      writes.restore(sessionId, text, how);
       return true;
     },
     hasContent() {
@@ -524,8 +506,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     restoredQuotesRef.current = draft.quotes;
     prevQuotesRef.current = draft.quotes;
     latest.current.onRestoreQuotes?.(draft.quotes);
+    const owner: DraftOwner = { id: sessionKey, slots: new Set() };
+    ownerRef.current = owner;
+    const detach = writes.attach(owner, {
+      ed,
+      blocked: () => !!(composing.current || latest.current.disabled || latest.current.lock),
+      quoted: () => !!latest.current.quotes?.length,
+      changed() {
+        afterChange();
+        saveDraftNow();
+        const sel = window.getSelection();
+        if (sel?.rangeCount && ed.contains(sel.anchorNode)) savedRange.current = sel.getRangeAt(0).cloneRange();
+      },
+    });
     return () => {
-      if (!sessionKey || !draftTimer.current) return;
+      if (!sessionKey || !draftTimer.current || writes.deleted(sessionKey)) {
+        if (draftTimer.current) clearTimeout(draftTimer.current);
+        draftTimer.current = null;
+        detach();
+        return;
+      }
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
       // 别处刚预填或恢复的草稿优先，不能用旧编辑区覆盖。
@@ -536,8 +536,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       } else if (text && !stored.text.includes(text)) {
         writeSessionDraft(sessionKey, { ...stored, text: stored.text ? `${stored.text}\n${text}` : text });
       }
+      detach();
     };
-  }, [sessionKey]);
+  }, [sessionKey, writes]);
+  useLayoutEffect(() => { if (!disabled) writes.flush(); }, [disabled, writes]);
 
   // 引用增删改时同步写回当前会话草稿（恢复草稿本身不触发重写）
   useEffect(() => {
@@ -614,34 +616,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const doPick = useCallback(async (shift: boolean) => {
     const ed = editorRef.current;
     if (!ed || picking.current || disabled) return;
-    const owner = prevSessionRef.current;
+    const owner = ownerRef.current;
     const saved = savedRange.current ? savedRange.current.cloneRange() : null; // 点按钮前的光标位置
     const mode = supportsMixed ? 'mixed' : shift ? 'folders' : 'files';
     picking.current = true;
     try {
       const { items } = await latest.current.pick(mode);
       if (!items.length) return;
-      if (editorRef.current !== ed || prevSessionRef.current !== owner) {
-        if (!owner) return;
-        const draft = readSessionDraft(owner);
-        const refs = items.map(it => mention(it.path)).join(' ');
-        writeSessionDraft(owner, { ...draft, text: `${draft.text}${/\S$/.test(draft.text) ? ' ' : ''}${refs} ` });
-        return;
-      }
-      const nodes: Node[] = [];
-      for (const it of items) {
-        nodes.push(createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
-        nodes.push(document.createTextNode(' '));
-      }
-      ed.focus();
-      insertNodesAt(ed, saved, nodes);
-      afterChange();
+      writes.write(owner, { kind: 'files', items, saved: owner === ownerRef.current ? saved : null });
     } catch {
       /* 选择窗口失败：忽略，用户可重试 */
     } finally {
       picking.current = false;
     }
-  }, [supportsMixed, disabled, afterChange]);
+  }, [supportsMixed, disabled, writes]);
 
   // ───────────── 事件 ─────────────
 
@@ -730,13 +718,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [mic, setMic] = useState<{ phase: 'idle' | 'recording' | 'streaming' | 'downloading' | 'recognizing'; pct?: number | null }>({ phase: 'idle' });
   const [micSecs, setMicSecs] = useState(0);
   interface ActiveDictation {
-    owner: string | null;
+    owner: DraftOwner;
+    range: DictationRange;
+    cancel(): void;
+    cancelled?: boolean;
     mic: Mic;
     rawChunks: Float32Array[];
     rate: number;
     chunker: Pcm16kChunker | null;
     session: SttStreamSession | null;
-    span: DictationSpan;
     lastText: string;
     silenceMs: number;
     ending: boolean;
@@ -770,12 +760,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const d = dictation.current;
     dictation.current = null;
     if (!d) return;
+    writes.stop(d);
     d.done = true;
     clearDictationTimers(d);
     d.session?.cancel();
     d.session = null;
-    d.mic.close();
-  }, []);
+    if (!d.ending) d.mic.close();
+  }, [writes]);
   useEffect(() => {
     micAlive.current = true;
     return () => {
@@ -793,27 +784,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }, [props.callActive, abortDictation]);
 
-  const applyDictationText = (d: ActiveDictation, text: string) => {
-    const current = editorRef.current && d.owner === prevSessionRef.current;
-    if (!current && !d.owner) return;
-    // 草稿中的附件是路径，编辑区只占一个字符，不能直接拿编辑区偏移切字符串。
-    const draft = current ? null : readSessionDraft(d.owner);
-    const ed = current ? editorRef.current! : document.createElement('div');
-    if (draft) ed.append(...textToNodes(draft.text));
-    const { text: curText } = scanEditor(ed);
-    const { edit, nextSpan } = computeDictationReplace(curText.length, d.span, text);
-    applyTextEdit(ed, edit, !!current);
-    if (draft) {
-      writeSessionDraft(d.owner, { ...draft, text: serialize(readSegments(ed)) });
-      return;
-    }
-    d.span = nextSpan;
+  const applyDictationText = (d: ActiveDictation, text: string, final = true) => {
     d.lastText = text;
-    afterChange();
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount && ed.contains(sel.anchorNode)) {
-      savedRange.current = sel.getRangeAt(0).cloneRange();
-    }
+    writes.write(d.owner, { kind: 'voice', voice: d, text, final });
   };
 
   const resolveInitialDictationSpan = (): DictationSpan => {
@@ -841,27 +814,29 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     try {
       const pcm = downsampleToInt16(d.rawChunks, d.rate, TARGET_RATE);
       const outRate = effectiveRate(d.rate, TARGET_RATE);
-      if (!micAlive.current) return;
       if (pcm.length < outRate / 4) {
-        if (!d.lastText) showHint('没有识别到语音');
+        applyDictationText(d, d.lastText);
+        if (micAlive.current && !d.lastText) showHint('没有识别到语音');
         return;
       }
-      setMic({ phase: 'downloading', pct: null });
-      await ensureSpeech('stt', (pct) => { if (micAlive.current) setMic({ phase: 'downloading', pct }); });
-      if (!micAlive.current) return;
-      setMic({ phase: 'recognizing' });
+      if (micAlive.current) setMic({ phase: 'downloading', pct: null });
+      await ensureSpeech('stt', (pct) => { if (micAlive.current && !d.cancelled) setMic({ phase: 'downloading', pct }); });
+      if (d.cancelled) return;
+      if (micAlive.current) setMic({ phase: 'recognizing' });
       const { text } = await api.stt(pcm, outRate);
-      if (!micAlive.current) return;
-      const t = text.trim();
-      if (t) applyDictationText(d, t);
-      else if (!d.lastText) showHint('没有识别到语音');
+      if (d.cancelled) return;
+      const t = text.trim() || d.lastText;
+      applyDictationText(d, t);
+      if (micAlive.current && !t) showHint('没有识别到语音');
     } catch (err) {
+      if (d.cancelled) return;
+      applyDictationText(d, d.lastText);
       // 整段兜底也失败时保留已有 partial；无 partial 才报错提示
       if (micAlive.current && !d.lastText.trim()) {
         showHint(`语音识别失败：${err instanceof Error ? err.message : err}`);
       }
     } finally {
-      if (micAlive.current) setMic({ phase: 'idle' });
+      if (micAlive.current && !d.cancelled) setMic({ phase: 'idle' });
     }
   };
 
@@ -908,7 +883,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (mic.phase !== 'idle') return; // 下载 / 识别中
     const sup = micSupport();
     if (!sup.ok) { showHint(sup.reason); return; }
-    const initialSpan = resolveInitialDictationSpan();
+    const owner = ownerRef.current;
+    const range = new DictationRange(scanEditor(editorRef.current!).text, resolveInitialDictationSpan());
     const context = props.getSttContext?.();
     const canStream = sttStream.isSupported();
     try {
@@ -937,16 +913,25 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         undefined,
         { echoCancellation: true, noiseSuppression: false, autoGainControl: false },
       );
-      if (!micAlive.current || latest.current.callActive) { m.close(); return; }
+      if (!micAlive.current || latest.current.callActive || (owner.id && writes.deleted(owner.id))) {
+        m.close();
+        if (micAlive.current) setMic({ phase: 'idle' });
+        return;
+      }
 
       const d: ActiveDictation = {
-        owner: sessionKey,
+        owner, range,
+        cancel() {
+          d.cancelled = true;
+          if (dictation.current === d) abortDictation();
+          else writes.stop(d);
+          if (micAlive.current && !dictation.current) setMic({ phase: 'idle' });
+        },
         mic: m,
         rawChunks: [],
         rate: m.rate,
         chunker: canStream ? new Pcm16kChunker(m.rate) : null,
         session: null,
-        span: initialSpan,
         lastText: '',
         silenceMs: 0,
         ending: false,
@@ -957,6 +942,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       };
       dRef = d;
       dictation.current = d;
+      writes.start(d);
 
       if (canStream) {
         const handleStreamFallback = () => {
@@ -975,9 +961,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         };
 
         const onProgress = (text: string) => {
-          if (d.done || dictation.current !== d || !micAlive.current || text === d.lastText) return;
-          if (d.owner === prevSessionRef.current) applyDictationText(d, text);
-          else d.lastText = text; // 后台不逐帧写草稿，最终结果为空时仍有最后一次识别。
+          if (d.done || dictation.current !== d || !text || text === d.lastText) return;
+          applyDictationText(d, text, false);
         };
         const sess = sttStream.startSession(
           {
@@ -1005,8 +990,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               clearDictationTimers(d);
               d.session = null;
               const finalText = text.trim() || d.lastText.trim();
-              if (finalText) applyDictationText(d, finalText);
-              else if (micAlive.current && !d.lastText) showHint('没有识别到语音');
+              applyDictationText(d, finalText);
+              if (!finalText && micAlive.current) showHint('没有识别到语音');
               if (micAlive.current) setMic({ phase: 'idle' });
             },
             onFallback: handleStreamFallback,
@@ -1034,6 +1019,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         if (s >= MAX_REC_SECS) void finishRecording(); // 录音上限，到点自动停止并识别
       }, 250);
     } catch (err) {
+      abortDictation();
       if (micAlive.current) {
         setMic({ phase: 'idle' });
         showHint(`无法录音：${err instanceof Error ? err.message : err}`);
@@ -1056,69 +1042,65 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (isEditorEmpty(ed) && !ed.querySelector(`.${CHIP_CLASS}`)) ed.innerHTML = '';
     const slots = files.map((f) => createPendingChip(f.name || 'file', f.type.startsWith('image/') ? 'img' : isVideoFile(f) ? 'video' : 'file'));
     const nodes: Node[] = [];
-    for (const s of slots) nodes.push(s.el, document.createTextNode(' '));
+    for (const s of slots) {
+      ownerRef.current.slots.add(s.el);
+      nodes.push(s.el, document.createTextNode(' '));
+    }
     ed.focus();
     insertNodesAt(ed, at, nodes);
     afterChange();
     return slots;
   }, [afterChange]);
 
-  /** 图片按粘贴顺序占位，上传结束后只替换仍在原会话中的标签。 */
+  /** 图片按粘贴顺序占位。 */
   const pasteImages = useCallback(async (files: File[], at: Range | null) => {
     const ed = editorRef.current;
     const upload = latest.current.paste;
     if (!ed || !upload) return;
     const startKey = latest.current.sessionKey ?? null;
+    const owner = ownerRef.current;
     const slots = insertPending(ed, files, at);
     bumpUploading(startKey, 1);
     try {
       const items = await Promise.all(files.map((f) => upload(f)));
-      if (editorRef.current !== ed || (latest.current.sessionKey ?? null) !== startKey ||
-          (at && !ed.contains(at.commonAncestorContainer))) return;
-      items.forEach((it, i) => {
-        const slot = slots[i]!;
-        if (ed.contains(slot.el)) {
-          slot.el.replaceWith(createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
-        }
-      });
+      items.forEach((item, i) => writes.write(owner, { kind: 'files', items: [item], slot: slots[i].el }));
     } catch (err) {
+      for (const slot of slots) { owner.slots.delete(slot.el); slot.el.remove(); }
       if ((latest.current.sessionKey ?? null) === startKey) {
         showHint(`图片粘贴失败：${err instanceof Error ? err.message : err}`);
       }
     } finally {
-      for (const slot of slots) slot.el.remove();
       bumpUploading(startKey, -1);
       if (editorRef.current === ed && (latest.current.sessionKey ?? null) === startKey) afterChange();
     }
-  }, [afterChange, showHint, bumpUploading, insertPending]);
+  }, [afterChange, showHint, bumpUploading, insertPending, writes]);
 
   /**
    * 从本设备上传（「+」→ 从本设备上传 / 拖放 / 粘贴非图片文件）：先在 at 处插入「上传中」占位标签，
    * 每个文件压缩、上传完成后把占位换成正式标签；失败删掉占位并提示。上传途中占位被删掉就丢弃结果。
    */
-  const uploadFiles = useCallback((files: File[], at: Range | null) => {
+  const uploadFiles = useCallback((files: File[], at: Range | null, owner = ownerRef.current) => {
     const ed = editorRef.current;
     const upload = latest.current.upload;
-    if (!ed || !upload || disabled || !files.length) return;
+    if (!ed || !upload || !files.length || (disabled && !owner.detached && !fileAt.current)) return;
     const ok = files.filter((f) => {
       if (f.size <= uploadLimitFor(f)) return true;
       showHint(`「${f.name || '文件'}」超过 ${isVideoFile(f) ? '2GB' : '100MB'}`);
       return false;
     });
     if (!ok.length) return;
-    const startKey = latest.current.sessionKey ?? null;
-    const slots = insertPending(ed, ok, at);
+    const startKey = owner.id;
+    const slots = owner.detached || disabled || composing.current ? [] : insertPending(ed, ok, at);
     ok.forEach((f, i) => {
       const slot = slots[i];
       bumpUploading(startKey, 1);
       void (async () => {
         try {
           const { blob, name } = await prepareUpload(f);
-          const item = await upload(blob, name, slot.setProgress);
-          if (!editorRef.current?.contains(slot.el)) return; // 上传途中被删掉了
-          slot.el.replaceWith(createChipElement({ kind: itemKind(item), path: item.path, label: '', token: item.previewToken }));
+          const item = await upload(blob, name, slot?.setProgress);
+          writes.write(owner, { kind: 'files', items: [item], slot: slot?.el });
         } catch (err) {
-          slot.el.remove();
+          if (slot) { owner.slots.delete(slot.el); slot.el.remove(); }
           showHint(`上传失败：${err instanceof Error ? err.message : err}`);
         } finally {
           bumpUploading(startKey, -1);
@@ -1126,7 +1108,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
       })();
     });
-  }, [disabled, afterChange, showHint, bumpUploading, insertPending]);
+  }, [disabled, afterChange, showHint, bumpUploading, insertPending, writes]);
 
   /** 当前光标（不在编辑区里就用最后记住的位置） */
   const caretRange = () => {
@@ -1186,15 +1168,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [plusMenu, setPlusMenu] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   /** 打开文件框时的光标位置（选文件期间编辑区可能失焦） */
-  const fileAt = useRef<Range | null>(null);
+  const fileAt = useRef<{ owner: DraftOwner; range: Range | null } | null>(null);
   const openDeviceFiles = () => {
-    fileAt.current = savedRange.current ? savedRange.current.cloneRange() : null;
+    fileAt.current = { owner: ownerRef.current, range: savedRange.current?.cloneRange() ?? null };
     fileRef.current?.click();
   };
   const onFilesChosen = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = ''; // 同一个文件可以再选一次
-    uploadFiles(files, fileAt.current);
+    uploadFiles(files, fileAt.current?.range ?? null, fileAt.current?.owner);
     fileAt.current = null;
   };
   const plusItems: MenuEntry[] = [
@@ -1344,7 +1326,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               onMouseDown={onEditorMouseDown}
               onBlur={() => { setSlash(null); setRewindOpen(false); }}
               onCompositionStart={() => { composing.current = true; }}
-              onCompositionEnd={() => { composing.current = false; afterChange(false); }}
+              onCompositionEnd={() => { composing.current = false; afterChange(false); writes.flush(); }}
               onDrop={(e) => e.preventDefault()}
               onDragOver={(e) => e.preventDefault()}
             />

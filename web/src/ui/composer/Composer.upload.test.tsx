@@ -95,13 +95,29 @@ describe('会话发送保护', () => {
     expect(m.sendBtn()?.disabled).toBe(false);
   });
 
-  it('切换会话后丢弃粘贴图片', async () => {
+  it('切换会话后粘贴图片归原草稿，不写当前编辑区', async () => {
     const u = controlledUpload();
     const m = mount({ sessionKey: 'from', paste: (blob) => u.upload(blob, 'clip.png') });
     m.pasteImage();
     m.switchTo('to');
     await u.done(0, true);
     expect(m.chips()).toHaveLength(0);
+    expect(readSessionDraft('from').text).toContain(UP + 'clip.png');
+    m.switchTo('from');
+    expect(m.chips()).toHaveLength(1);
+  });
+
+  it('打开设备文件框后切换会话，选择和上传结果仍归原稿', async () => {
+    const u = controlledUpload();
+    const m = mount({ sessionKey: 'device', upload: u.upload, remote: true });
+    act(() => m.plus().click());
+    act(() => document.querySelector<HTMLElement>('.cz-menu__row')!.click());
+    m.switchTo('next');
+    await m.choose([file('device.txt')]);
+    expect(m.pending()).toHaveLength(0);
+    await u.done(0);
+    expect(m.chips()).toHaveLength(0);
+    expect(readSessionDraft('device').text).toContain(UP + 'device.txt');
   });
 
   it('普通上传不阻塞其他会话发送', async () => {
@@ -113,8 +129,11 @@ describe('会话发送保护', () => {
     expect(m.sendBtn()?.disabled).toBe(false);
     m.enter();
     expect(m.onSend).toHaveBeenCalledOnce();
+    m.switchTo('upload');
     await u.done(0);
-    expect(m.chips()).toHaveLength(0);
+    expect(m.chips()).toHaveLength(1);
+    expect(readSessionDraft('upload').text).toContain(UP + 'a.txt');
+    expect(readSessionDraft('other').text).toBe('');
   });
 
   it('beforeSend 拦截时保留输入和草稿', () => {
