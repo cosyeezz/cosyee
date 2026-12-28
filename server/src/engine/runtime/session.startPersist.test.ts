@@ -315,6 +315,37 @@ it('临时会话的插话被消费后照常显示且不写任何表', async () =
   } finally { await x.dispose(); }
 });
 
+it.each(['消费前', '事务中', '消费后', '轮末后'])('插话断电重开：%s', async timing => {
+  const x = await open();
+  try {
+    x.f.script([{ kind: 'gate', id: 'hold' }]);
+    const { turnId } = await x.s.send(msg('base'));
+    if (timing === '事务中') x.db.exec(failCommit);
+    if (timing !== '消费前') {
+      await x.s.send({ ...msg('more'), mode: 'steer' });
+      x.emit({ kind: 'steer.consumed', data: { messageId: 'more' } });
+    }
+    if (timing === '轮末后') {
+      x.f.release('hold');
+      await nextTurn();
+    }
+    // 只复制此刻已提交的库，不让正常关闭触发补存。
+    const file = database();
+    x.db.prepare('VACUUM INTO ?').run(file);
+    const reader = fixture(true, { database: file });
+    try {
+      const store = reader.registry.store;
+      const saved = timing === '消费后' || timing === '轮末后';
+      const turn = store.turnOfMessage('s', 'base')!;
+      expect(turn.consumedSteerIds ?? []).toEqual(saved ? ['more'] : []);
+      expect(turn.endedAt !== undefined).toBe(timing === '轮末后');
+      expect(store.turnOfMessage('s', 'more')?.turnId).toBe(saved ? turnId : undefined);
+      expect(framesOf(x.db, 'more')).toHaveLength(saved ? 1 : 0);
+      expect(() => store.point('s', 'more')).toThrow();
+    } finally { await reader.dispose(); }
+  } finally { await x.dispose(); }
+});
+
 const STEER_NOTICE = '插话已发送，但保存失败，稍后将补存。';
 it.each(['回合结束', '下次启动', '关闭', '退出后关闭'] as const)('插话落库失败后 %s 时补存到原回合', async timing => {
   const x = await open();
@@ -358,6 +389,8 @@ it.each(['回合结束', '下次启动', '关闭', '退出后关闭'] as const)(
     }
     expect(shown()).toHaveLength(1);
     expect(framesOf(x.db, 'steer-1')).toEqual([{ t: turnId }]);
+    const row = x.db.prepare('SELECT data FROM turns WHERE id=?').get(turnId)!;
+    expect(JSON.parse(String(row.data)).consumedSteerIds).toEqual(['steer-1']);
     expect((x.db.prepare("SELECT item FROM inputs WHERE s='s' AND id='steer-1'")
       .get() as { item: unknown }).item).toBeNull();
   } finally { await x.dispose(); }

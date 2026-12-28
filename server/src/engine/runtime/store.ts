@@ -792,8 +792,21 @@ export class Store {
 
   user(record: RecordData, t: string, item: EngineQueueItem, mode: 'start' | 'later' | 'next') {
     const { text, id, ...extra } = userFrame(item, mode);
-    this.frame(record, t, { ...extra, type: 'user', uuid: id, content: item.content,
+    const save = () => this.frame(record, t, { ...extra, type: 'user', uuid: id, content: item.content,
       message: { role: 'user', content: text } }, item.at);
+    if (mode !== 'next') return save();
+    this.transaction(() => {
+      const s = record.sessionId;
+      const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, t);
+      if (!row) throw fault('INTERNAL', '插话所属回合不存在');
+      const turn = this.readTurn(s, row.data);
+      // 轮末可能先于补存写入归属，仍须补齐用户帧。
+      if (!turnHasMessage(turn, id)) {
+        const consumedSteerIds = [...(turn.consumedSteerIds ?? []), id];
+        this.sql('UPDATE turns SET data=? WHERE s=? AND id=?').run(JSON.stringify({ ...turn, consumedSteerIds }), s, t);
+      }
+      save();
+    });
   }
 
   frame(record: RecordData, t: string, input: unknown, ts: number) {
