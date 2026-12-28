@@ -212,6 +212,7 @@ describe('会话发送保护', () => {
     else await u.done(0);
     expect(m.sendBtn()?.disabled).toBe(false);
     expect(m.pending()).toHaveLength(0);
+    expect(m.host.querySelector('.cz-composer__hint')?.textContent ?? '').not.toContain('失败');
     expect(readSessionDraft(sessionKey).text).not.toContain('a.txt');
     if (mode === '并行') expect(readSessionDraft(sessionKey).text).toContain('b.txt');
     m.enter();
@@ -260,6 +261,19 @@ describe('会话发送保护', () => {
     m.enter();
     expect(m.onSend).toHaveBeenCalledOnce();
     expect(u.upload).toHaveBeenCalledOnce();
+  });
+
+  it('同编号双实例先卸载旧实例，不重建已接手的占位', async () => {
+    const u = controlledUpload();
+    const m = mount({ sessionKey: '先卸载旧实例', draftWrites: new DraftWrites(vi.fn()), upload: u.upload });
+    m.pair('first');
+    await m.choose([file('a.txt')]);
+    const pending = m.pending()[0];
+    m.pair('both');
+    m.pair('second');
+    expect(m.pending()[0]).toBe(pending);
+    await u.done(0);
+    expect(m.chips()).toHaveLength(1);
   });
 
   it('普通上传不阻塞其他会话发送', async () => {

@@ -57,6 +57,17 @@ it('固定种子：随机替换、插删和占位移动不覆盖用户字或最�
   }
 });
 
+it('段首占位两侧映射到同一坐标，写回时占位仍在识别之前', () => {
+  const slot = chip('pending');
+  slot.setAttribute('data-pending', '');
+  const ed = editor('前', slot, '临时后');
+  const draft = scanDictation(ed, [{ node: ed, offset: 1 }, { node: ed, offset: 2 }]);
+  expect(draft.offsets).toEqual([1, 1]);
+  draft.apply({ from: 1, to: 3, insert: '最终', caret: 3 }, false);
+  expect(slot.previousSibling?.textContent).toBe('前');
+  expect(ser(ed)).toBe('前最终后');
+});
+
 describe('mdEditorDom', () => {
   it('着色后序列化文本不变，标签保留且是同一个元素', () => {
     const c = chip('/a/b.ts');

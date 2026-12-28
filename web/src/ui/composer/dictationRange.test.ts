@@ -14,6 +14,23 @@ it.each(['哈', '😀'])('光标错位时重复的 %s 可能插在段内，保�
   expect(applyToString(body, edit.from, edit.to, edit.insert)).toBe(`前${word.repeat(3)}最终后`);
 });
 
+it('光标错位且后缀不符时不能把末字替换算成段前输入', () => {
+  const range = new DictationRange('前后', { from: 1, to: 1 });
+  range.replace('前后', '临时');
+  const body = '前临改后';
+  range.move(body, undefined, 1);
+  const edit = range.replace(body, '最终');
+  expect(applyToString(body, edit.from, edit.to, edit.insert)).toBe('前临改最终后');
+});
+
+it.each([1, 3])('同字插入有可信光标 %i 时仍能区分段首和段尾', caret => {
+  const range = new DictationRange('', { from: 0, to: 0 });
+  range.replace('', '哈哈');
+  range.move('哈哈哈', undefined, caret);
+  const edit = range.replace('哈哈哈', '最终');
+  expect(applyToString('哈哈哈', edit.from, edit.to, edit.insert)).toBe(caret === 1 ? '哈最终' : '最终哈');
+});
+
 describe('computeDictationReplace', () => {
   it('在光标处连续替换听写段，支持二遍识别改字与缩短', () => {
     let text = '前缀 后缀';
