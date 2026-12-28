@@ -142,7 +142,8 @@ it('旧版已受理记录没有说明也能补确认，多余字段不影响读�
   const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
   store.advance(saved, 'delivered');
   db.exec("UPDATE handoffs SET data=json_set(json_remove(data,'$.description'),'$.extra',1)");
-  expect(store.recover(vi.fn(), vi.fn())).toMatchObject([{ action: 'confirm', record: { id: saved.id } }]);
+  expect(store.recover(vi.fn(), () => true)).toMatchObject([{ action: 'confirm', record: { id: saved.id } }]);
+  expect(store.recover(vi.fn(), () => false)).toMatchObject([{ action: 'interrupt', record: { state: 'interrupted' } }]);
 });
 
 it.each(['{', '{"description":"原文","writer":{}}'])('取消损坏记录只保存固定文案：%s', data => {
@@ -250,10 +251,19 @@ it.each(['sent', 'unsent'] as const)('投递中重启：%s，已受理只补确�
   second.close();
   const { store } = open(path);
   expect(step!.record).toMatchObject({ state: 'delivered', targetS: saved.targetS, messageId: saved.messageId });
-  expect(store.recover(vi.fn(), () => { throw Error(); })).toEqual([step]);
+  const evidence = vi.fn(() => true);
+  expect(store.recover(vi.fn(), evidence)).toEqual([step]);
+  expect(evidence).toHaveBeenCalledWith(step!.record);
   expect(() => store.advance(step!.record, 'failed')).toThrow();
   expect(store.advance(step!.record, 'done')?.state).toBe('done');
   expect(store.unfinished()).toEqual([]);
+});
+
+it('手动重试也核对 delivered 的受理证据', () => {
+  const { store } = open();
+  const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
+  store.advance(saved, 'delivered');
+  expect(store.reusable('s', 'turn', { accepted: () => false })).toMatchObject({ state: 'prepared', description, messageId: saved.messageId });
 });
 
 it('整理轮没有回合编号时按失败收尾，不留下可投递的说明', () => {

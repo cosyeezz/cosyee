@@ -361,7 +361,12 @@ export class Handoff {
       active.msgId = msgId;
       active.toId = toId;
       active.pending = undefined;
-      if (record.state !== 'delivered' && !handoffs.accepted(record)) {
+      if (!handoffs.accepted(record)) {
+        if (record.state !== 'prepared') {
+          const error = '交接已中断，请重新发起';
+          this.failHandoff(id, active, error);
+          return { ok: false, code: 409, error };
+        }
         if (record.lastTurnId !== handoffs.lastTurn(id)) {
           handoffs.advance(record, 'interrupted');
           throw new Error('原会话已有新回合');

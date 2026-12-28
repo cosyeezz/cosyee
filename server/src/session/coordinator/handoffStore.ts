@@ -71,7 +71,7 @@ const accepted = `EXISTS (SELECT 1 FROM inputs i WHERE i.s=target_s AND i.id=mes
 
 function occupied(db: DatabaseSync) {
   const rows = db.prepare(`SELECT s FROM handoffs WHERE ${unfinished} AND kind='handoff'
-    AND (state IN ('writing','delivered') OR ${accepted})`).all();
+    AND (state='writing' OR ${accepted})`).all();
   return new Set(rows.map(row => String(row.s)));
 }
 
@@ -214,6 +214,13 @@ export class HandoffStore {
     return row ? decode(row) : null;
   }
 
+  private reconcile(record: HandoffRecord, accepted: boolean) {
+    if (accepted) return record.state === 'delivered' ? record : this.advance(record, 'delivered');
+    if (record.state !== 'delivered') return record;
+    // 旧版可能已删除说明，没有正文时只能重新整理。
+    return this.update(record, record.description?.trim() ? 'prepared' : 'interrupted', { error: errors.interrupted });
+  }
+
   reusable(s: string, lastTurnId: string, owner?: { accepted: (record: HandoffRecord) => boolean }): HandoffRecord | null {
     const row = this.db.prepare(`SELECT * FROM handoffs WHERE s=? AND ${unfinished} AND kind='handoff'`).get(s);
     if (!row) return null;
@@ -223,8 +230,11 @@ export class HandoffStore {
       return null;
     }
     // 旧版受理后也可能退回 prepared。先核对原编号，再判断能否改选或作废。
-    if (owner && (record.state === 'prepared' || record.state === 'delivering')) {
-      if (owner.accepted(record)) return this.advance(record, 'delivered');
+    if (owner) {
+      const checked = this.reconcile(record, owner.accepted(record));
+      if (!checked) throw new Error('交接已变更');
+      if (checked.state === 'interrupted') return null;
+      record = checked;
       if (record.state === 'delivering') {
         const failed = this.advance(record, 'failed');
         if (!failed) throw new Error('交接已变更');
@@ -246,11 +256,10 @@ export class HandoffStore {
         if (record.writer && dropWriter(record.s, record.writer) === false) continue;
         const stopped = this.failWriting(record, 'interrupted');
         if (stopped) actions.push({ action: 'interrupt', record: stopped });
-      } else if (record.state === 'delivered') actions.push({ action: 'confirm', record });
-      else if (accepted(record)) {
-        const sent = this.advance(record, 'delivered');
-        if (sent) actions.push({ action: 'confirm', record: sent });
-      } else actions.push({ action: 'interrupt', record });
+      } else {
+        const checked = this.reconcile(record, accepted(record));
+        if (checked) actions.push({ action: checked.state === 'delivered' ? 'confirm' : 'interrupt', record: checked });
+      }
     }
     return actions;
   }

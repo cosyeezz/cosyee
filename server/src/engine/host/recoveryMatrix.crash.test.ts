@@ -221,6 +221,24 @@ it('旧发送迁移 SQLite 故障拒绝启动，同宿主排障重试只投一�
   }
 });
 
+it('接管后受理证据消失，不重投也不确认', async () => {
+  const h = boot(), { handoffs } = h.dual.local;
+  h.manager['cwdOf'].set(source, h.cwd);
+  const saved = handoffs.prepare(handoffs.begin(source, 'r'), 'note', target, 't')!;
+  accepted(h, saved);
+  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  const take = h.manager.coordinator.takeFlow.bind(h.manager.coordinator);
+  vi.spyOn(h.manager.coordinator, 'takeFlow').mockImplementationOnce((...params) => {
+    handoffs['db'].prepare('DELETE FROM delivery_receipts WHERE s=?').run(saved.targetS);
+    return take(...params);
+  });
+  await h.mainMailbox.start();
+  await h.state.idle();
+  expect(send).not.toHaveBeenCalled();
+  expect(h.manager.handoffs.progress(source)?.error).toContain('中断');
+  expect(handoffs.unfinished()[0]?.description).toBe('note');
+});
+
 it('delivered 无受理证据不占用、不确认，跨宿主只提示一次并可按原编号重试', async () => {
   let h = boot();
   await queue(h);
