@@ -102,7 +102,6 @@ export class DraftWrites {
   purge(id: string) {
     this.purged.add(id);
     this.uploads.delete(id);
-    this.waiting = this.waiting.filter(entry => entry.owner.id !== id);
     for (const voice of this.voices) if (voice.owner.id === id) voice.cancel();
     clearSessionDraft(id);
   }
@@ -110,7 +109,6 @@ export class DraftWrites {
   start(voice: Voice) { this.voices.add(voice); }
   stop(voice: Voice) {
     this.voices.delete(voice);
-    this.waiting = this.waiting.filter(({ change }) => change.kind !== 'voice' || change.voice !== voice);
   }
   sent(id: string | null) {
     for (const voice of this.voices) if (voice.owner.id === id) {
@@ -130,7 +128,7 @@ export class DraftWrites {
     return { from, to };
   }
   track(id: string | null, ed: HTMLElement, target?: DictationSpan) {
-    for (const voice of this.voices) if (voice.owner.id === id && (id || !voice.owner.detached)) {
+    for (const voice of this.voices) if (voice.owner.id === id) {
       const sel = !target && ed.isConnected ? window.getSelection() : null;
       const { text, offsets: [caret] } = scanDictation(ed, sel?.focusNode ? [{ node: sel.focusNode, offset: sel.focusOffset }] : []);
       voice.range.move(text, target, caret >= 0 ? caret : undefined);
@@ -187,13 +185,15 @@ export class DraftWrites {
     if (id && this.deleted(id)) return;
     if (change.kind === 'voice' && !this.voices.has(change.voice)) return;
     const editor = this.current(id);
-    if (!id && (!editor || owner.detached)) {
+    const lost = !id && (!editor || owner.detached);
+    const blocked = !lost && editor?.blocked();
+    if (change.kind === 'voice' && change.final && !blocked) this.stop(change.voice);
+    if (lost) {
       if (!owner.notified) this.notify(change.kind === 'voice' ? '语音识别结果没有可写入的会话' : '文件没有可写入的会话');
       owner.notified = true;
-      if (change.kind === 'voice' && change.final) this.stop(change.voice);
       return;
     }
-    if (editor?.blocked()) {
+    if (blocked) {
       if (change.kind === 'voice') {
         this.waiting = this.waiting.filter(entry => entry.change.kind !== 'voice' || entry.change.voice !== change.voice);
       }
@@ -213,8 +213,7 @@ export class DraftWrites {
     let target: DictationSpan | undefined;
     if (draft?.text) ed.append(...textToNodes(draft.text));
     if (change.kind === 'voice') {
-      const { voice, text, final } = change;
-      if (final) this.stop(voice);
+      const { voice, text } = change;
       if (!text) return;
       const draftBody = scanDictation(ed);
       draftBody.apply(voice.range.replace(draftBody.text, text), !!editor);

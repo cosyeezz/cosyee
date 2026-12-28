@@ -100,7 +100,7 @@ describe('会话发送保护', () => {
       finish = () => resolve({ items: [{ path: '/a', kind: 'file', previewToken: 'a', isImage: false }], supportsMixed: false });
     }));
     act(() => m.plus().click());
-    m.plus().focus();
+    act(() => m.plus().focus());
     window.getSelection()?.removeAllRanges();
     if (mode === '新匿名框') { m.switchTo('other'); m.block({}); }
     await act(async () => finish());

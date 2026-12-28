@@ -161,12 +161,64 @@ it.each([1, 2])('前方 %i 个在途占位，写回光标在插入文字末尾',
   expect(getSelectionOffsets(ed)).toEqual({ anchor: 3 + count, focus: 3 + count });
 });
 
+it('段内附件删除、占位写回保留原节点', () => {
+  const p = chip('p'), a = chip('/a');
+  p.dataset.pending = '';
+  const ed = editor('临', a, p, '时');
+  const snap = scanDictation(ed);
+  snap.apply({ from: 0, to: snap.text.length, insert: '最终', caret: 2 }, false);
+  expect(scanEditor(ed).chips).toEqual([p]);
+  expect(ser(ed)).toBe('最终');
+});
+
 it('段内占位写回保留原节点', () => {
   const p = chip('p');
   p.dataset.pending = '';
   const ed = editor('临', p, '时');
   scanDictation(ed).apply({ from: 0, to: 2, insert: '最终', caret: 2 }, false);
   expect(ed.contains(p)).toBe(true);
+});
+
+it.each(['恢复替换', '发送', '双听写'])('离线听写与草稿交错：%s', mode => {
+  const owner = { id: mode }, writes = new DraftWrites(() => {});
+  const original = mode === '双听写' ? '甲临时乙乙乙乙' : '甲甲临时';
+  const range = new DictationRange(original, mode === '双听写' ? { from: 3, to: 7 } : { from: 2, to: 3 });
+  const voice = { owner, range, cancel() {} };
+  writes.start(voice);
+  if (mode === '发送') writes.sent(mode);
+  if (mode === '双听写') {
+    const second = { ...voice, range: new DictationRange(original, { from: 0, to: 0 }) };
+    const edit = range.replace(original, '临时');
+    const body = original.slice(0, edit.from) + edit.insert;
+    second.range.move(body);
+    writes.start(second);
+    writeSessionDraft(mode, { text: body, quotes: [] });
+    writes.write(owner, { kind: 'files', items: [{ path: '/a', kind: 'file', previewToken: 'a', isImage: false }] });
+    writes.restore(mode, '临时', 'replace');
+    writes.write(owner, { kind: 'voice', voice: second, text: '新', final: true });
+  } else writes.restore(mode, mode === '发送' ? '临时' : '恢复的原文', 'replace');
+  writes.write(owner, { kind: 'voice', voice, text: '最终', final: true });
+  expect(readSessionDraft(mode).text).toBe(mode === '双听写' ? '临时新最终' : mode === '发送' ? '临时最终' : '恢复的原文最终');
+  writes.write(owner, { kind: 'voice', voice, text: '重复', final: true });
+  expect(readSessionDraft(mode).text).not.toContain('重复');
+  expect(writes['voices'].size).toBe(0);
+});
+
+it('组字积压仅保留最后识别，按入队次序处理恢复和最终结果', () => {
+  const ed = editor('甲临时'), owner = { id: '组字' }, writes = new DraftWrites(() => {});
+  const voice = { owner, range: new DictationRange('甲临时', { from: 3, to: 3 }), cancel() {} };
+  let blocked = true;
+  const detach = writes.attach(owner, { ed, blocked: () => blocked, quoted: () => false, save() {}, resume() {},
+    uploading() {}, hint() {}, changed() { writes.track(owner.id, ed); } });
+  writes.start(voice);
+  writes.write(owner, { kind: 'voice', voice, text: '临', final: false });
+  writes.restore(owner.id, '恢复', 'append');
+  writes.write(owner, { kind: 'voice', voice, text: '最终', final: true });
+  blocked = false;
+  writes.flush();
+  expect(ser(ed)).toBe('甲临时\n恢复最终');
+  expect(getSelectionOffsets(ed)).toEqual({ anchor: 8, focus: 8 });
+  detach();
 });
 
 it.each(['前', '后', '混排', '字面'])('离线听写写回会话芯片：%s', mode => {
