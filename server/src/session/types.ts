@@ -65,7 +65,8 @@ export type Trigger =
 export type { SessionPatch, ConfigReceipt };
 
 export type StopDisposition = 'session' | 'unqueued' | 'interrupted' | 'ended' | 'other-turn' | 'unknown';
-export type TurnOutcome = { status: 'success'; lastText?: string } | { status: 'failed' | 'unknown'; error: string } | { status: 'cancelled' };
+export type TurnOutcome = ({ status: 'success' } | { status: 'failed' | 'unknown'; error: string } | { status: 'cancelled' })
+  & { lastText?: string };
 
 export type SessionCommand = { sessionId: string } & (
   | { type: 'send'; message: Omit<IncomingMessage, 'sessionId'> }
@@ -109,10 +110,16 @@ export interface HostSession {
 }
 
 /** 由程序发起的会话。内部走 Coordinator，不另开执行通道 */
+export type HostRunSpec = SessionSpec | {
+  kind: 'automation'; sessionId?: string; cwd: string; model?: string; effort?: string;
+  account: { type: string; machine?: string; accountId?: string }; boundAccount?: string;
+  policy: { readOnly?: boolean }; title: string; number: number;
+};
+
 export interface HostSessions {
-  /** 不带 sessionId 时新建 */
-  run(spec: SessionSpec, text: string, o: { trigger: Trigger; messageId: string; signal?: AbortSignal;
-    onSession?: (sessionId: string) => void | Promise<void> }): Promise<{ sessionId: string; result: TurnOutcome }>;
+  /** 不带 sessionId 时新建；打开失败时没有会话编号。 */
+  run(spec: HostRunSpec, text: string, o: { trigger: Trigger; messageId: string; signal?: AbortSignal;
+    onSession?: (sessionId: string, accountId: string) => void | Promise<void> }): Promise<{ sessionId?: string; result: TurnOutcome }>;
   tell(sessionId: string, text: string, messageId: string): Promise<Accepted>;
   stop(sessionId: string, messageId?: string): Promise<CommandResult>;
   /** 结束占用，保留会话和历史 */

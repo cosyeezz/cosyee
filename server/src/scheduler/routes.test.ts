@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DelegateBackend } from '../delegate/backend.js';
 import { SqliteSchedulerPersist } from './db.js';
 import { Scheduler } from './engine.js';
 import { specInput } from './fixtures.js';
@@ -19,8 +18,7 @@ function setup() {
     db: new SqliteSchedulerPersist(':memory:'), engine,
     manager: { sendNotice } as never, vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never, peers: { selfName: () => 'me' },
-    backendFor: () => ({ run: async () => ({}) }) as unknown as DelegateBackend,
-    defaultClaudeAccount: () => 'acc', toolkitCommand: 'tk', broadcast: () => {},
+    runAgent: async () => ({ status: 'ok' }), broadcast: () => {},
   });
   services.push(service);
   service.start();

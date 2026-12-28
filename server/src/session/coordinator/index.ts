@@ -1,6 +1,6 @@
 import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, QueueMode, CosyeeUserEvent } from '@cosyee/shared';
-import type { CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
-import type { Handoff, HandoffOptions } from './handoff.js';
+import type { Accepted, CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
+import type { ActiveHandoff, Handoff, HandoffOptions } from './handoff.js';
 import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
 import { Configuration, type ConfigPorts } from './configure.js';
 import { Drains, type DrainPorts } from './drain.js';
@@ -18,7 +18,17 @@ interface ManualContext {
   cwd: string; config: SessionConfig; text: string; isNew?: boolean; msgId?: string; mode?: QueueMode; source?: CosyeeUserEvent['source'];
 }
 
+interface SendContext {
+  cwd: string;
+  isNew?: boolean;
+  handoff?: ActiveHandoff;
+  resume?: boolean;
+  preserveBinding?: boolean;
+  external?: 'peer' | 'session' | 'scheduled' | 'notice';
+}
+
 interface Ports extends DrainPorts {
+  send(cmd: Command<'send'>, context?: SendContext): Promise<Accepted | void>;
   config: ConfigPorts;
   switches: Pick<SwitchAccount, 'start'>;
   handoffs: Pick<Handoff, 'handoffSession'>;
@@ -45,17 +55,34 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
   }
 
   // 带调用上下文的入口保留原协议结果和同目标换号的 Promise 身份。
+  run(cmd: Command<'send'>, by: Trigger, context: SendContext): Promise<Accepted | void>;
   run(cmd: Plan, by: Trigger): ReturnType<Ports['plan']>;
   run(cmd: Command<'switch-account'>, by: Trigger, context: SwitchContext): Promise<SwitchAccountResult>;
   run(cmd: Command<'handoff'>, by: Trigger, context: HandoffOptions): ReturnType<Handoff['handoffSession']>;
   run(cmd: Command<'compact'> & { target: CompactTarget }, by: Trigger, context: { expected?: StopInfo }): Promise<CompactResult>;
   run(cmd: Manual, by: Trigger, context: ManualContext): Promise<void>;
   run(cmd: SessionCommand, by: Trigger): Promise<CommandResult>;
-  run(cmd: SessionCommand | Plan, _by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext>) {
+  run(cmd: SessionCommand | Plan, by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext & SendContext>) {
     const id = cmd.sessionId;
     if (cmd.type === 'handoff' && 'promptId' in cmd) return this.source.plan(id, cmd.promptId, { account: cmd.account });
     let task: Promise<SwitchAccountResult | CompactResult | void>;
     switch (cmd.type) {
+      case 'send': {
+        const { message } = cmd;
+        if (!context?.handoff && /^\/compact(?:\s|$)/.test(message.text.trim())) {
+          const compact = { type: 'compact' as const, sessionId: id, focus: message.text.trim().slice(8).trim() };
+          if (context?.cwd && message.config) return this.run(compact, by, {
+            ...context, cwd: context.cwd, config: message.config, text: message.text,
+            msgId: message.messageId, mode: message.mode, source: message.source,
+          });
+          return this.run(compact, by);
+        }
+        if (context?.cwd) return this.source.send(cmd, { ...context, cwd: context.cwd });
+        return this.source.send(cmd).then<CommandResult, CommandResult>(
+          accepted => accepted ? { status: 'done', accepted } : { status: 'done' },
+          error => ({ status: 'failed', code: error?.status === 404 ? 404 : 409, error: error instanceof Error ? error.message : '消息未受理' }),
+        );
+      }
       case 'configure': return this.configuration.run(id, cmd.config);
       case 'switch-account': {
         const { account, model, effort, force, run } = cmd;

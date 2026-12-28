@@ -1064,6 +1064,15 @@ export class Manager {
           return { ...field, profile };
         },
       },
+      send: async ({ sessionId: id, message }, context) => {
+        const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
+        if (!cwd) throw new HttpError(404, '会话不存在');
+        const config = (context && message.config) ?? this.sessionConfigOf(id) ?? this.defaultFallbackConfig(id);
+        return this.submitInternal(id, cwd, message.text, config, {
+          ...context, msgId: message.messageId, mode: message.mode, origin: message.origin,
+          source: message.source, auto: message.auto, machine: message.machine,
+        });
+      },
       plan: (...params) => this.executePlanHandoff(...params),
       manual: async (id, focus, context) => {
         const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
@@ -2655,11 +2664,14 @@ export class Manager {
    * 压缩流水线进行中或满足发送前压缩条件时，用户消息由宿主暂存，等压缩（及按需重建）完成后再投递。
    */
   private sendInternal(id: string, cwd: string, text: string, config: SessionConfig, opts: Parameters<Manager['submitInternal']>[4] = {}) {
-    if (!opts.handoff && /^\/compact(?:\s|$)/.test(text.trim())) {
-      return this.coordinator.run({ type: 'compact', sessionId: id, focus: text.trim().slice(8).trim() },
-        opts.source === 'system' ? { by: 'system', reason: 'retry' } : { by: 'user' }, { ...opts, cwd, text, config });
-    }
-    return this.submitInternal(id, cwd, text, config, opts);
+    const messageId = opts.msgId ?? randomUUID();
+    return this.coordinator.run({ type: 'send', sessionId: id, message: {
+      text, messageId, mode: opts.mode ?? 'next', config, origin: opts.origin, source: opts.source,
+      machine: opts.machine, ...(opts.auto && { auto: true }),
+    } }, opts.external === 'scheduled' ? { by: 'schedule', jobId: messageId, machine: opts.machine }
+      : opts.machine ? { by: 'peer', machine: opts.machine }
+      : opts.source === 'system' ? { by: 'system', reason: opts.external === 'notice' ? 'notification' : 'retry' }
+      : { by: 'user' }, { ...opts, cwd });
   }
 
   private async submitInternal(

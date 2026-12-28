@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AccountEntry, ConfigureResult, ServerMsg } from '@cosyee/shared';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { DelegateBackend } from '../delegate/backend.js';
 import { SqliteSchedulerPersist } from '../scheduler/db.js';
 import { Scheduler } from '../scheduler/engine.js';
 import { parseSpec } from '../scheduler/spec.js';
@@ -171,9 +170,6 @@ function createScheduleHarness(registry: ReturnType<typeof createHostTestRegistr
     vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never,
     peers: { selfName: () => 'me' },
-    backendFor: () => ({ run: vi.fn() }) as unknown as DelegateBackend,
-    defaultClaudeAccount: () => 'default',
-    toolkitCommand: 'cosyee-toolkit',
     broadcast: vi.fn() as unknown as (msg: ServerMsg) => void,
     runAgent,
   });
@@ -517,8 +513,8 @@ describe('只读标记与宿主策略端到端验收', () => {
     });
   });
 
-  describe('5. 外部 HTTP 入口带 readOnly 剥离不报错且不改记录', () => {
-    it('PUT /api/engines/:type/policy 和 PATCH /api/engine/sessions/:id 带 readOnly 均剥离不报错', async () => {
+  describe('5. 外部 HTTP 入口不能修改 readOnly', () => {
+    it('策略 PUT 剥离 readOnly，已移除的会话 PATCH 对只读和可写会话均返回 405', async () => {
       const { f, registry, cwd } = setupAcp('codebuddy');
 
       // 1) PUT /api/engines/codebuddy/policy 带 readOnly: true
@@ -526,7 +522,7 @@ describe('只读标记与宿主策略端到端验收', () => {
       expect(r1.status).toBe(200);
       expect((await registry.resources.policy('codebuddy')).readOnly).toBeUndefined();
 
-      // 2) 创建只读会话后，PATCH /api/engine/sessions/:id 带 readOnly: false 不报错且不改已有 readOnly: true
+      // 2) 不能经已移除的入口放宽只读限制。
       const backend = await createDelegateBackend(registry, 'codebuddy');
       f.scripts.push([{ kind: 'text', text: 'ok' }, { kind: 'end' }]);
       const run = await backend.run({ cwd, prompt: '只读会话', readOnly: true, signal: new AbortController().signal });
@@ -535,17 +531,17 @@ describe('只读标记与宿主策略端到端验收', () => {
       const r2 = await callEngineRoute(registry, 'PATCH', `/api/engine/sessions/${run.sessionId}`, {
         resources: { readOnly: false },
       });
-      expect(r2.status).toBe(200);
+      expect(r2.status).toBe(405);
       expect(registry.store.get(run.sessionId)?.resources?.readOnly).toBe(true);
 
-      // 3) 可写会话 PATCH 带 readOnly: true 也不报错且不写入 readOnly
+      // 3) 同样不能给可写会话加上只读标记。
       f.scripts.push([{ kind: 'text', text: 'ok2' }, { kind: 'end' }]);
       const run2 = await backend.run({ cwd, prompt: '可写会话', readOnly: false, signal: new AbortController().signal });
       expect(registry.store.get(run2.sessionId)?.resources?.readOnly).toBeFalsy();
       const r3 = await callEngineRoute(registry, 'PATCH', `/api/engine/sessions/${run2.sessionId}`, {
         resources: { readOnly: true },
       });
-      expect(r3.status).toBe(200);
+      expect(r3.status).toBe(405);
       expect(registry.store.get(run2.sessionId)?.resources?.readOnly).toBeFalsy();
     });
   });

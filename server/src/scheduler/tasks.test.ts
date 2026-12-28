@@ -4,13 +4,12 @@ import path from 'node:path';
 import type { ServerMsg } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MailHandler } from '../collab/mailbox.js';
-import type { DelegateBackend } from '../delegate/backend.js';
 import { SqliteSchedulerPersist } from './db.js';
 import { Scheduler } from './engine.js';
 import { specInput } from './fixtures.js';
 import { ScheduleError } from './spec.js';
 import { ScheduleService } from './tasks.js';
-import type { AgentRun } from './executors/agent.js';
+import type { AgentRun } from './executors/scheduledPrompt.js';
 import type { ExecutionResult } from './judge.js';
 
 const dirs: string[] = [];
@@ -37,7 +36,7 @@ function harness(opts: {
   const engine = new Scheduler();
   const sendNotice = vi.fn(async () => true);
   const broadcast = vi.fn();
-  const backendRun = vi.fn(async () => ({ response: '好的', stopReason: 'end_turn', sessionId: 'bs1' }));
+  const backendRun = vi.fn(async (_request: { taskId: string }) => ({ response: '好的', stopReason: 'end_turn', sessionId: 'bs1' }));
   const handlers = new Map<string, MailHandler>();
   const enqueued: Harness['enqueued'] = [];
   const service = new ScheduleService({
@@ -50,11 +49,11 @@ function harness(opts: {
       registerHandler: (type, handler) => { handlers.set(type, handler); },
       enqueue: (peer, type, taskId, _turn, payload) => { enqueued.push({ peer, type, taskId, payload }); },
     } : undefined,
-    backendFor: () => ({ run: backendRun }) as unknown as DelegateBackend,
-    defaultClaudeAccount: () => 'acc',
-    toolkitCommand: 'cosyee-toolkit',
     broadcast: broadcast as unknown as (msg: ServerMsg) => void,
-    ...(opts.runAgent ? { runAgent: opts.runAgent } : {}),
+    runAgent: opts.runAgent ?? (async (_payload, run) => {
+      const result = await backendRun({ taskId: run.id });
+      return { status: 'ok', sessionId: result.sessionId, summary: result.response, output: result.response };
+    }),
     ...(opts.notice ? { notice: opts.notice } : {}),
   });
   services.push(service);
@@ -458,8 +457,7 @@ describe('跨机执行', () => {
   });
 });
 
-// 同一组任务分别用默认执行器和注入的执行器跑：调度、错过、重启、重试和停止的结果必须一致。
-describe.each(['默认执行器', '注入的执行器'])('智能体任务：%s', (name) => {
+describe('智能体任务：宿主执行器', () => {
   const spec = (overrides: Record<string, unknown> = {}) => specInput({ payload: agentPayload, ...overrides });
 
   function open(opts: Parameters<typeof harness>[0] = {}) {
@@ -471,13 +469,7 @@ describe.each(['默认执行器', '注入的执行器'])('智能体任务：%s',
       if (outcome.wait) await outcome.wait;
       return { status: outcome.ok ? 'ok' : 'fail', summary: outcome.ok ? '好的' : '失败', sessionId: 'bs1' };
     };
-    const h = harness({ ...opts, ...(name === '注入的执行器' ? { runAgent } : {}) });
-    h.backendRun.mockImplementation((async (o: { taskId: string }) => {
-      calls.push(o.taskId);
-      if (outcome.wait) await outcome.wait;
-      if (!outcome.ok) throw new Error('失败');
-      return { response: '好的', stopReason: 'end_turn', sessionId: 'bs1' };
-    }) as never);
+    const h = harness({ ...opts, runAgent });
     return { ...h, h, outcome, calls };
   }
 

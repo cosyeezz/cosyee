@@ -308,7 +308,7 @@ it.each(['抛错', '不返回'])('ScheduleService：Claude 超时撤回%s仍记�
     db: new SqliteSchedulerPersist(':memory:'), engine, ...options,
     manager: { sendNotice: async () => true } as never, vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never, peers: { selfName: () => 'me' },
-    backendFor: () => t.backend as never, defaultClaudeAccount: () => 'acc', broadcast: () => {},
+    broadcast: () => {},
     runAgent: createLegacyAgent(t.port, options) as never,
   });
   try {

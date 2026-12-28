@@ -1,4 +1,4 @@
-import type { EngineEvent, EngineMessage, EngineTurn, EngineTurnEnd, EventCursor } from '@cosyee/shared';
+import type { EngineEvent, EngineMessage, EngineTurn, EngineTurnEnd, EventCursor, SendResult } from '@cosyee/shared';
 import { fault, type EngineSession } from '../contract.js';
 import type { Binding } from './session.js';
 
@@ -70,10 +70,18 @@ function matches(turn: EngineTurn | null, id: string) {
 
 /** 先记发送前的水位，短回合可能在 send 返回前已经结束。只认消息所属回合的 turn.end。 */
 export async function runTurn(
-  { session, info }: Binding, message: EngineMessage, { signal, onEvent, onStopEvidence, onSendState, fastCancel }: TurnOptions = {},
+  binding: Binding, message: EngineMessage, options: TurnOptions = {},
+): Promise<TurnResult> {
+  return observeTurn(binding, message.messageId, () => binding.session.send(message), options);
+}
+
+/** 在受理前挂上取消监听；实际等待只读取受理凭据，不再发送。 */
+export async function observeTurn(
+  binding: Binding, id: string, accept: () => Promise<SendResult>,
+  { signal, onEvent, onStopEvidence, onSendState, fastCancel }: TurnOptions = {},
 ): Promise<TurnResult> {
   signal?.throwIfAborted();
-  const id = message.messageId;
+  const { session } = binding;
   let pending: Promise<StopEvidence> | undefined;
   const abort = () => {
     if (pending) return;
@@ -84,8 +92,28 @@ export async function runTurn(
   signal?.addEventListener('abort', abort, { once: true });
   try {
     onSendState?.('sending');
-    const sent = await session.send(message);
+    const sent = await accept();
     onSendState?.('sent');
+    return await waitForTurn(binding, id, sent, { signal, onEvent });
+  } catch (error) {
+    if (signal?.aborted) {
+      abort();
+      let observed = await pending!;
+      if (observed === 'unknown') {
+        try { observed = stoppedOutcome(session, id); } catch { /* released */ }
+      }
+      onStopEvidence?.(observed);
+      signal.throwIfAborted();
+    }
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+export async function waitForTurn(
+  { session, info }: Binding, id: string, sent: SendResult, { signal, onEvent }: Pick<TurnOptions, 'signal' | 'onEvent'> = {},
+): Promise<TurnResult> {
     const after: EventCursor | undefined = sent.state === 'duplicate'
       ? undefined : { epoch: info.epoch, seq: info.lastSeq };
     let turnId = sent.turnId;
@@ -115,20 +143,6 @@ export async function runTurn(
     }
     signal?.throwIfAborted();
     throw fault('TRANSPORT_LOST', '回合结束前事件流断开', { retryable: true });
-  } catch (error) {
-    if (signal?.aborted) {
-      abort();
-      let observed = await pending!;
-      if (observed === 'unknown') {
-        try { observed = stoppedOutcome(session, id); } catch { /* released */ }
-      }
-      onStopEvidence?.(observed);
-      signal.throwIfAborted();
-    }
-    throw error;
-  } finally {
-    signal?.removeEventListener('abort', abort);
-  }
 }
 
 /** 只提取顶层回答，思考、工具结果和子代理文本不能混进翻译结果。 */

@@ -856,9 +856,6 @@ describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => 
         vault: { revealParam: () => null },
         workspaces: { list: () => ({ list: [] }) } as never,
         peers: { selfName: () => 'me' },
-        backendFor: () => { throw new Error('cancelprobe: legacy backendFor should not be used'); },
-        defaultClaudeAccount: () => 'a',
-        toolkitCommand: 'cosyee-toolkit',
         broadcast: (msg: any) => { broadcasts.push(msg); },
         runAgent: async (payload, run) => {
           try { return await runAgent(payload, run); }

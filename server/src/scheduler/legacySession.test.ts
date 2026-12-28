@@ -3,12 +3,11 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DelegateBackend } from '../delegate/backend.js';
 import { createScheduledAgent } from '../engine/host/automation.js';
 import { createKit } from '../engine/host/oneshotTestKit.js';
 import { SqliteSchedulerPersist } from './db.js';
 import { Scheduler } from './engine.js';
-import type { AgentRun } from './executors/agent.js';
+import type { AgentRun } from './executors/scheduledPrompt.js';
 import { baseSpec, specInput } from './fixtures.js';
 import { createLegacyAgent, type LegacySessionPort, type LegacyTurnRequest, type LegacyTurnResult } from './legacySession.js';
 import { ScheduleService } from './tasks.js';
@@ -49,9 +48,6 @@ function open(port: LegacySessionPort, db = new SqliteSchedulerPersist(':memory:
     vault: { revealParam: () => null },
     workspaces: { list: () => ({ list: [] }) } as never,
     peers: { selfName: () => 'me' },
-    backendFor: () => ({}) as DelegateBackend,
-    defaultClaudeAccount: () => 'acc',
-    ...options,
     broadcast: () => {},
     runAgent: agent as never,
   });

@@ -195,7 +195,6 @@ import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
 import { scheduleNotice } from './engine/host/scheduleNotice.js';
 import { createGlobalNotifier } from './engine/host/notifier.js';
-import type { AgentDeps } from './scheduler/executors/agent.js';
 import { NetworkService } from './tailnet/watch.js';
 import { AndroidService } from './android/service.js';
 import { ANDROID_SERIAL_RE } from '@cosyee/shared';
@@ -2142,27 +2141,23 @@ async function assembleServer(
   });
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
   scheduler.setPersist(scheduleDb);
-  const legacyAgent = {
-    manager, backendFor: (id) => delegateBackends[id],
-    defaultClaudeAccount: () => accounts?.activeId() ?? DEFAULT_ID,
-    toolkitCommand: shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/')),
-  } satisfies AgentDeps;
+  const scheduleCommand = shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/'));
   let scheduled: ReturnType<typeof createScheduledAgent> | undefined;
   const scheduleService = new ScheduleService({
-    db: scheduleDb, engine: scheduler, vault, workspaces, ...legacyAgent,
+    db: scheduleDb, engine: scheduler, vault, workspaces, manager,
     peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
     notice: scheduleNotice(() => dual.local, manager),
     runAgent: ((payload, run) => (scheduled ??= createScheduledAgent({
-      engine: { registry: dual.local.registry, toolkitCommand: legacyAgent.toolkitCommand },
+      engine: { registry: dual.local.registry, toolkitCommand: scheduleCommand },
       supports: isDelegateBackendId,
       owns: id => dual.local.store.get(id)?.kind === 'automation',
       legacy: createLegacyAgent(createLegacySessionPort({
         store: dual.local.store, manager,
         peek: id => dual.local.registry.peekLocal(id),
         backendFor: id => delegateBackends[id],
-      }), { toolkitCommand: legacyAgent.toolkitCommand }),
+      }), { toolkitCommand: scheduleCommand }),
       defaultModel: (backend, account) => backend === 'claude'
-        ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
+        ? manager.defaultConfigForAccount(randomUUID(), account ?? accounts?.activeId() ?? DEFAULT_ID).model : undefined,
       generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),
     }))(payload, run)),
     broadcast: (msg) => broadcastGlobal(msg),

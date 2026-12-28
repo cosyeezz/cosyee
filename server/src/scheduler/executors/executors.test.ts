@@ -3,17 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ScheduleNotify, ScheduleTask, ScheduleTaskPayload, ScheduleTaskRun } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Manager } from '../../claude/manager.js';
-import { BackendError, type DelegateBackend } from '../../delegate/backend.js';
-import { executeAgent, type AgentDeps } from './agent.js';
+import { scheduledPrompt } from './scheduledPrompt.js';
 import { executeReminder } from './remind.js';
 import { executeScript } from './script.js';
-import { parsePayload } from '../spec.js';
 import { baseSpec } from '../fixtures.js';
 import { notifyRun } from '../notify.js';
 
 type Script = Extract<ScheduleTaskPayload, { kind: 'script' }>;
-type Agent = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -101,190 +97,12 @@ describe('executeReminder', () => {
   });
 });
 
-const claude: Agent = { kind: 'agent', prompt: '检查一下', cwd: '/work', backend: 'claude', session: 'new', model: 'm1', effort: 'high' };
-
-function claudeDeps(overrides: Record<string, unknown> = {}) {
-  let turnEnd: ((r: { ok: boolean; error?: string; lastText?: string; msgId?: string }) => void) | undefined;
-  const manager = {
-    deliverSessionMessage: vi.fn(async () => 'ok' as const),
-    onTurnEnd: vi.fn((_id: string, cb: typeof turnEnd) => { turnEnd = cb; return () => { turnEnd = undefined; }; }),
-    cancelScheduledMessage: vi.fn(async () => true),
-    defaultConfigForAccount: vi.fn(() => ({ model: 'default-model' })),
-    ...overrides,
-  };
-  const deps = { manager, backendFor: vi.fn(), defaultClaudeAccount: () => 'acc-default', toolkitCommand: 'cosyee-toolkit' } as unknown as AgentDeps;
-  return { manager, deps, endTurn: (r: Parameters<NonNullable<typeof turnEnd>>[0]) => turnEnd?.(r) };
-}
-const runOf = (extra: Record<string, unknown> = {}) => ({
-  id: 'run1', taskName: '巡检', number: 4, signal: never, onSession: vi.fn(), ...extra,
-});
-
-describe('executeAgent：claude 后端走 deliverSessionMessage', () => {
-  it.each([true, false])('回合结束（成功 %s）时缓冲已清空，仍按消息 ID 完成任务', async ok => {
-    const { deps } = claudeDeps();
-    const manager = Object.assign(Object.create(Manager.prototype), deps.manager, {
-      turnEndListeners: new Map(), onTurnEnd: Manager.prototype.onTurnEnd,
-    }) as Manager;
-    const run = runOf();
-    const pending = executeAgent(claude, run, { ...deps, manager });
-    const sessionId = run.onSession.mock.calls[0][0];
-    // 引擎在通知回合结束前已清掉缓冲，本轮事件只随通知带来
-    const runner = { snapshot: () => ({ events: [] }) } as unknown as Parameters<Manager['notifyTurnEnd']>[1];
-    manager['notifyTurnEnd'](sessionId, runner, { ok, compactedInTurn: false, interrupted: false, compactRequestedInTurn: false,
-      turnEvents: [{ type: 'cosyee_user', id: run.id }, { type: 'result', result: 'ok' }] });
-    expect(await pending).toMatchObject({ status: ok ? 'ok' : 'fail', output: 'ok', sessionId });
-  });
-
-  it('投递带汇报指令的提示词，回合结束后返回 ok', async () => {
-    const { manager, deps, endTurn } = claudeDeps();
-    const run = runOf();
-    const pending = executeAgent(claude, run, deps);
-    await vi.waitFor(() => expect(manager.deliverSessionMessage).toHaveBeenCalled());
-    const arg = (manager.deliverSessionMessage.mock.calls[0] as unknown as [Record<string, unknown>])[0];
-    expect(arg).toMatchObject({
-      msgId: 'run1', mode: 'later', source: 'system', createCwd: '/work', permissionMode: 'auto',
-      handoff: { account: 'acc-default', model: 'm1', effort: 'high' },
-    });
-    expect(String(arg.text)).toContain('检查一下');
-    expect(String(arg.text)).toContain('schedule report --run run1');
-    expect(String(arg.text)).toContain('第 4 次');
-    endTurn({ ok: true, lastText: '一切正常', msgId: 'other' }); // 其它消息的回合结束被忽略
-    endTurn({ ok: true, lastText: '一切正常', msgId: 'run1' });
-    const result = await pending;
-    expect(result).toMatchObject({ status: 'ok', summary: '一切正常', output: '一切正常' });
-    expect(result.sessionId).toBe(arg.toId);
-    expect(run.onSession).toHaveBeenCalledWith(arg.toId);
-  });
-
-  it('回合失败判 fail；reuse 复用既有会话 ID 且无模型时取账号默认模型', async () => {
-    const { manager, deps, endTurn } = claudeDeps();
-    const pending = executeAgent({ ...claude, session: 'reuse', sessionId: 'existing', model: undefined }, runOf(), deps);
-    await vi.waitFor(() => expect(manager.deliverSessionMessage).toHaveBeenCalled());
-    const arg = (manager.deliverSessionMessage.mock.calls[0] as unknown as [Record<string, unknown>])[0];
-    expect(arg.toId).toBe('existing');
-    expect(arg.handoff).toMatchObject({ model: 'default-model' });
-    endTurn({ ok: false, error: '额度不足', msgId: 'run1' });
-    expect(await pending).toMatchObject({ status: 'fail', summary: '额度不足', sessionId: 'existing' });
-  });
-
-  it('目标不可用（bad_cwd / 会话不存在）判 fail', async () => {
-    const bad = claudeDeps({ deliverSessionMessage: vi.fn(async () => 'bad_cwd') });
-    expect(await executeAgent(claude, runOf(), bad.deps)).toMatchObject({ status: 'fail', summary: '会话工作目录不可用' });
-    const missing = claudeDeps({ deliverSessionMessage: vi.fn(async () => 'not_found') });
-    expect(await executeAgent(claude, runOf(), missing.deps)).toMatchObject({ status: 'fail', summary: '目标会话不存在' });
-  });
-
-  it('abort 时取消已排队消息并抛出原因', async () => {
-    const { manager, deps } = claudeDeps({ deliverSessionMessage: vi.fn(() => new Promise(() => {})) });
-    const controller = new AbortController();
-    const pending = executeAgent(claude, runOf({ signal: controller.signal }), deps);
-    controller.abort(new Error('超时'));
-    await expect(pending).rejects.toThrow('超时');
-    expect(manager.cancelScheduledMessage).toHaveBeenCalledWith(expect.any(String), 'run1');
-  });
-});
-
-describe('executeAgent：其它后端走委派后端', () => {
-  function backendDeps(run: DelegateBackend['run']) {
-    const backend = { run: vi.fn(run) } as unknown as DelegateBackend;
-    const deps = { manager: {}, backendFor: vi.fn(() => backend), defaultClaudeAccount: () => 'x', toolkitCommand: 'tk' } as unknown as AgentDeps;
-    return { backend, deps };
-  }
-  const codex: Agent = { kind: 'agent', prompt: 'go', cwd: '/w', backend: 'codex', session: 'reuse', sessionId: 'bs1', account: 'route1' };
-
-  it.each(['成功', '异常', '后端不可用'])('新任务指定账号先取得占用，%s 后释放一次', async mode => {
-    const release = vi.fn();
-    const acquire = vi.fn(() => ({ accountId: 'route1', bound: null, release }));
-    const { deps } = backendDeps(async () => {
-      expect(release).not.toHaveBeenCalled();
-      if (mode === '异常') throw new Error('模拟异常');
-      return { response: 'ok', stopReason: 'end_turn', sessionId: 's', accountId: 'route1', toolCalls: 0 };
-    });
-    deps.manager.acquireAgentAccount = acquire;
-    if (mode === '后端不可用') deps.backendFor = vi.fn(() => { throw new Error('模拟不可用'); });
-    const result = await executeAgent({ ...codex, session: 'new' }, runOf({ backendAccount: 'old' }), deps);
-    expect(result.status).toBe(mode === '成功' ? 'ok' : 'fail');
-    expect(acquire).toHaveBeenCalledWith('codex', 'route1');
-    expect(acquire.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(deps.backendFor).mock.invocationCallOrder[0]);
-    expect(release).toHaveBeenCalledOnce();
-  });
-
-  it('无指定的新任务由后端选默认，续接缺原绑定时按指定账号保护', async () => {
-    const { deps } = backendDeps(async () => ({ response: 'ok', stopReason: 'end_turn', sessionId: 's', toolCalls: 0 }));
-    const acquire = vi.fn(() => null);
-    deps.manager.acquireAgentAccount = acquire;
-    expect((await executeAgent({ ...codex, session: 'new', account: undefined }, runOf(), deps)).status).toBe('ok');
-    expect(acquire).not.toHaveBeenCalled();
-    expect((await executeAgent(codex, runOf(), deps)).status).toBe('fail');
-    expect(acquire).toHaveBeenCalledWith('codex', 'route1');
-    expect(deps.backendFor).toHaveBeenCalledOnce();
-  });
-
-  it('end_turn 判 ok，并透传会话与账号', async () => {
-    const { backend, deps } = backendDeps(async () => ({ response: '完成了', stopReason: 'end_turn', sessionId: 'bs1', accountId: 'acc9' }) as never);
-    const result = await executeAgent(codex, runOf({ backendAccount: 'bound' }), deps);
-    expect(result).toMatchObject({ status: 'ok', summary: '完成了', output: '完成了', sessionId: 'bs1', accountId: 'acc9' });
-    expect(deps.backendFor).toHaveBeenCalledWith('codex');
-    expect((backend.run as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toMatchObject({
-      cwd: '/w', cwdExplicit: true, sessionId: 'bs1', accountId: 'bound', routeAccountId: 'route1', taskId: 'run1',
-    });
-  });
-
-  it('其它 stopReason 判 fail', async () => {
-    const { deps } = backendDeps(async () => ({ response: '', stopReason: 'refusal', sessionId: 's' }) as never);
-    const result = await executeAgent(codex, runOf(), deps);
-    expect(result.status).toBe('fail');
-    expect(result.summary).toContain('refusal');
-  });
-
-  it('Codex 的 ultra / persistent 保存后执行会透传给委派后端', async () => {
-    for (const effort of ['ultra', 'persistent'] as const) {
-      const payload = parsePayload({ kind: 'agent', prompt: 'go', cwd: '/w', backend: 'codex', session: 'reuse', sessionId: 'bs1', account: 'route1', effort });
-      if (payload.kind !== 'agent') throw new Error('应为 agent payload');
-      const { backend, deps } = backendDeps(async () => ({ response: '完成了', stopReason: 'end_turn', sessionId: 'bs1' }) as never);
-      await executeAgent(payload, runOf(), deps);
-      const arg = (backend.run as ReturnType<typeof vi.fn>).mock.calls[0]![0];
-      expect(arg.defaults).toEqual({ model: null, effort });
-      expect(arg.resume).toEqual({ model: null, effort });
-    }
-  });
-
-  it('Codex 未指定强度传 null 跟随模型，显式 none 保留；Kiro 不发送，其他委派后端未指定仍回退 none', async () => {
-    const runWith = async (extra: Partial<Agent>) => {
-      const { backend, deps } = backendDeps(async () => ({ response: '完成了', stopReason: 'end_turn', sessionId: 'bs1' }) as never);
-      await executeAgent({ ...codex, ...extra }, runOf(), deps);
-      return (backend.run as ReturnType<typeof vi.fn>).mock.calls[0]![0];
-    };
-    const unspecified = await runWith({ effort: undefined });
-    expect(unspecified.defaults).toEqual({ model: null, effort: null });
-    expect(unspecified.resume).toEqual({ model: null, effort: null });
-    const explicitNone = await runWith({ effort: 'none' });
-    expect(explicitNone.defaults).toEqual({ model: null, effort: 'none' });
-    expect(explicitNone.resume).toEqual({ model: null, effort: 'none' });
-    for (const session of ['new', 'reuse'] as const) {
-      const kiro = await runWith({ backend: 'kirocli', session, effort: undefined });
-      expect(kiro.defaults.effort).toBeNull();
-      if (session === 'reuse') expect(kiro.resume.effort).toBeNull();
-    }
-    const other = await runWith({ backend: 'agy', effort: undefined });
-    expect(other.defaults).toEqual({ model: null, effort: 'none' });
-    expect(other.resume).toEqual({ model: null, effort: 'none' });
-  });
-
-  it('BackendError 保留会话信息；普通异常判 fail', async () => {
-    const withSession = backendDeps(async () => { throw new BackendError('后端炸了', 'bs2', 'a2'); });
-    expect(await executeAgent(codex, runOf(), withSession.deps)).toMatchObject({ status: 'fail', summary: '后端炸了', sessionId: 'bs2', accountId: 'a2' });
-    const plain = backendDeps(async () => { throw new Error('网络断了'); });
-    expect(await executeAgent(codex, runOf(), plain.deps)).toMatchObject({ status: 'fail', summary: '网络断了' });
-  });
-
-  it('已 abort 时直接抛出，不调用后端', async () => {
-    const { backend, deps } = backendDeps(async () => ({}) as never);
-    const controller = new AbortController();
-    controller.abort(new Error('已取消'));
-    await expect(executeAgent(codex, runOf({ signal: controller.signal }), deps)).rejects.toThrow('已取消');
-    expect(backend.run).not.toHaveBeenCalled();
-  });
+it('automation 和历史会话使用相同的运行编号与汇报命令', () => {
+  const text = scheduledPrompt('检查一下', {
+    id: 'run1', taskName: '巡检', number: 4, signal: never, onSession: vi.fn(),
+  }, 'cosyee-toolkit');
+  expect(text).toContain('检查一下\n\n这是定时任务「巡检」第 4 次运行（runId=run1）');
+  expect(text).toContain('cosyee-toolkit schedule report --run run1 --status ok|fail|attention');
 });
 
 function taskOf(

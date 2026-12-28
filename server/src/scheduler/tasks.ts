@@ -5,7 +5,7 @@ import type { VaultService } from '../vault/service.js';
 import type { Workspaces } from '../workspaces.js';
 import { OUTPUT_LIMIT, outputTail, type SqliteSchedulerPersist, type StoredRun, type StoredTask } from './db.js';
 import type { Scheduler } from './engine.js';
-import { executeAgent, type AgentDeps, type AgentRun } from './executors/agent.js';
+import type { AgentRun } from './executors/scheduledPrompt.js';
 import { executeReminder } from './executors/remind.js';
 import { executeScript } from './executors/script.js';
 import { judgeResult, type AgentReport, type ExecutionResult } from './judge.js';
@@ -15,10 +15,10 @@ import { DEFAULT_TIMEOUT_MS, ScheduleError, parseSpec } from './spec.js';
 import { atMostUntil, inWindow, jobSchedule, localDay, nextRegular, nextWindow, retryAt } from './timing.js';
 import type { JobCtx } from './types.js';
 
-interface Dependencies extends Omit<AgentDeps, 'manager'> {
-  manager: AgentDeps['manager'] & Pick<Manager, 'sendNotice'>;
-  /** 智能体任务的执行器，缺省为旧执行器。回报合并、超时、重试仍在本服务里做。 */
-  runAgent?: (payload: Extract<ScheduleTaskPayload, { kind: 'agent' }>, run: AgentRun) => Promise<ExecutionResult>;
+interface Dependencies {
+  manager: Pick<Manager, 'sendNotice'>;
+  /** 执行器由宿主注入，回报合并、超时、重试仍在本服务里做。 */
+  runAgent: (payload: Extract<ScheduleTaskPayload, { kind: 'agent' }>, run: AgentRun) => Promise<ExecutionResult>;
   /** 会话通知和提醒的发送器，缺省为 manager。 */
   notice?: NoticeSender;
   vault: Pick<VaultService, 'revealParam'>;
@@ -362,7 +362,7 @@ export class ScheduleService {
         }
         if (payload.kind === 'remind') return executeReminder(payload, this.notice);
         const agentRun: AgentRun = {
-          id: run.id, taskName, number, backendAccount, signal,
+          id: run.id, taskName, number, backendAccount, signal, machine: run.remotePeer,
           onSession: (sessionId, accountId) => {
             if (this.closed || signal.aborted || !this.db.run(run.id)) return;
             run.sessionId = sessionId;
@@ -371,8 +371,7 @@ export class ScheduleService {
             this.changed();
           },
         };
-        const { runAgent } = this.deps;
-        return runAgent ? runAgent(payload, agentRun) : executeAgent(payload, agentRun, this.deps);
+        return this.deps.runAgent(payload, agentRun);
       };
       const result = await Promise.race([exec(), stopped]);
       const report = this.reports.get(run.id);
