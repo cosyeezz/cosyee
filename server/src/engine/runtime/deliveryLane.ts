@@ -52,6 +52,8 @@ export abstract class DeliveryLane {
   abstract releaseSync(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): void;
   abstract resumeQueue(id: string, port: EnginePort): Promise<void>;
   abstract invalidateRecovery(id: string): void;
+  abstract isolate(id: string): void;
+  abstract isIsolated(id: string): boolean;
   abstract hold(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract clearHoldSync(id: string, reason: 'compact'): void;

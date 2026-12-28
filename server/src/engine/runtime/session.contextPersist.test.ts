@@ -146,6 +146,39 @@ it('借号压缩：换到其他账号压缩后再换回，重启显示压缩后�
   })).toBe(8_000);
 });
 
+it('回退唤醒在线和旧游标订阅，先发纠正快照并结束被截轮的等待', async () => {
+  await restart(async ({ s }) => {
+    const request = { requestId: 'kept', scope: 'main' as const, at: 1, input: 1, output: 2, cacheRead: null, cacheWrite: null };
+    s.store.usage('s', s.store.turnOfMessage('s', 'one')!.turnId, request);
+    s.stream.publish('usage', { ...request, requestId: 'cut' });
+    const info = await s.info();
+    const cursor = { epoch: info.epoch, seq: info.lastSeq };
+    const ac = new AbortController();
+    const online = s.events(cursor, { signal: ac.signal }).next();
+    const result = waitForTurn({ session: s, info }, 'two', { state: 'queued' }, { signal: ac.signal }).catch(e => e);
+    try {
+      await s.invoke('rewind', 'apply', { messageId: 'two' });
+      for (const event of [online, s.events(cursor).next(), s.events({ ...cursor, seq: cursor.seq - 1 }).next()]) {
+        expect((await event).value).toMatchObject({ kind: 'snapshot', data: { state: {
+          lastTurn: { messageIds: ['one'] }, queue: [], context: { usedTokens: null }, usage: [request],
+        } } });
+      }
+      expect(await result).toMatchObject({ code: 'TRANSPORT_LOST', message: '无法确认这条消息的回合结果' });
+    } finally { ac.abort(); }
+  });
+});
+
+it('回退单独推进序号并唤醒等待，不依赖后续用量事件', async () => {
+  await restart(async ({ s }) => {
+    const { stream } = s;
+    const seq = stream.seq;
+    const next = stream.events({ epoch: stream.epoch, seq }).next();
+    stream.rewound(null, []);
+    expect(stream.seq).toBe(seq + 1);
+    expect((await next).value).toMatchObject({ kind: 'snapshot', seq: seq + 1, data: { state: { lastTurn: null } } });
+  });
+});
+
 it('回退后快照与等待只认保留的上一轮，全部截断则为空', async () => {
   await restart(async ({ s }) => {
     for (const messageId of ['two', 'one']) {

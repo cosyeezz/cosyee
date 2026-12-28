@@ -22,6 +22,7 @@ import { StartAttempt } from './startAttempt.js';
 import { bindingDigest, retryReceipt, type DeliveryChoice, type DeliveryClaim, type DeliveryOrigin } from './deliveryReceipts.js';
 import type { LocalEngine } from './engine.js';
 import type { RecordData } from './store.js';
+import { DamagedRecord } from '../shared/persisted.js';
 
 export { COMPACT_TIMEOUT_MS } from './compactionWatchdog.js';
 
@@ -1240,7 +1241,13 @@ export class Session implements EngineSession {
             }
           }
           this.publishPersisted(() => {
-            this.publishConsumption(item, claim);
+            try { this.publishConsumption(item, claim); }
+            catch (error) {
+              // 投影不是消费凭证；另一条输入损坏也不能撤销本次投递。
+              this.queue(this.current.queue.filter(q => q.messageId !== item.messageId), true);
+              if (error instanceof SyntaxError || error instanceof DamagedRecord) this.registry.mailbox.isolate(this.sessionId);
+              else this.registry.options.log?.('warn', '插话消费后读取信箱失败');
+            }
             this.delivered(item, 'next');
             if (unsaved) {
               this.stream.publish('notice', { level: 'warn', code: 'INTERNAL',

@@ -710,8 +710,12 @@ export class Store {
   end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number,
       hostInterrupted = false, activitySaved = false, expected?: RecordData) {
     this.transaction(() => {
+      // 插话补存可能先于内存快照提交，轮末不能撤销已经写入的归属。
+      const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, turn.turnId);
+      const saved = row && this.readTurn(s, row.data).consumedSteerIds;
+      const consumedSteerIds = [...new Set([...(saved ?? []), ...(turn.consumedSteerIds ?? [])])];
       const ended = this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
-        .run(JSON.stringify({ consumedSteerIds: [], ...turn, ...result, endedAt }), s, turn.turnId);
+        .run(JSON.stringify({ ...turn, ...result, endedAt, consumedSteerIds }), s, turn.turnId);
       if (!ended.changes) throw fault('INTERNAL', '回合结束结果未写入');
       if (!hostInterrupted && !this.finishInflight(s, turn.turnId) && this.hasInflight(s, turn.turnId)) {
         throw fault('INTERNAL', '回合执行标记未清除');
@@ -747,10 +751,12 @@ export class Store {
     return { ...turn, messageIds, consumedSteerIds };
   }
   lastTurn(s: string) {
-    const row = this.sql(`SELECT data FROM turns WHERE s=? AND json_extract(data,'$.endedAt') IS NOT NULL
-      AND json_extract(data,'$.outcome') IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(s);
-    const turn = row && this.readTurn(s, row.data);
-    return turn?.outcome && turn.endedAt !== undefined ? { ...turn, outcome: turn.outcome, endedAt: turn.endedAt } : null;
+    // 用记录解析入口区分损坏数据和数据库故障，找到最近结束轮即停止。
+    for (const row of this.sql('SELECT data FROM turns WHERE s=? ORDER BY rowid DESC').iterate(s)) {
+      const turn = this.readTurn(s, row.data);
+      if (turn.outcome && turn.endedAt != null) return { ...turn, outcome: turn.outcome, endedAt: turn.endedAt };
+    }
+    return null;
   }
   turnInput(s: string, id: string): { id: string; text: string }[] {
     const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
@@ -779,8 +785,10 @@ export class Store {
   usageVersion(s: string) {
     return this.sql('SELECT version FROM sessions WHERE id=?').get(s)?.version as string | undefined;
   }
-  *usages(s: string): Generator<EngineUsage> {
-    for (const row of this.sql('SELECT data FROM usages WHERE s=?').iterate(s)) yield JSON.parse(String(row.data));
+  *usages(s: string, turnId?: string): Generator<EngineUsage> {
+    const rows = turnId === undefined ? this.sql('SELECT data FROM usages WHERE s=?').iterate(s)
+      : this.sql('SELECT data FROM usages WHERE s=? AND t=?').iterate(s, turnId);
+    for (const row of rows) yield JSON.parse(String(row.data));
   }
   usage(s: string, t: string, data: EngineUsage) {
     this.transaction(() => {

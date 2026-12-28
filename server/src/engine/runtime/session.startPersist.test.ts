@@ -352,6 +352,107 @@ it.each(['消费前', '事务中', '消费后', '轮末后'])('插话断电重�
   } finally { await x.dispose(); }
 });
 
+async function heldSteer() {
+  const x = await open();
+  x.f.script([{ kind: 'gate', id: 'hold' }]);
+  x.hooks.prompt = async (live, input) => {
+    live.steer = async () => {};
+    await live.prompt(input);
+  };
+  await x.s.send(msg('a'));
+  await x.s.send({ ...msg('b'), mode: 'steer' });
+  return x;
+}
+
+it.each(['损坏', '抛错', '补存'])('插话投影%s不撤销已消费事实', async mode => {
+  const x = await heldSteer();
+  const box = x.f.registry.mailbox;
+  try {
+    if (mode === '损坏') x.db.exec(`INSERT INTO inputs VALUES('s','alien','{')`);
+    else vi.spyOn(box, 'projection').mockImplementationOnce(() => { throw new Error('projection'); });
+    if (mode === '补存') x.db.exec(failFrames);
+    x.emit({ kind: 'steer.consumed', data: { messageId: 'b' } });
+    expect(box.isIsolated('s')).toBe(mode === '损坏');
+    expect(x.s.state().turn?.consumedSteerIds).toEqual(['b']);
+    expect(x.s.state().queue).toEqual([]);
+    expect(x.events.filter(e => e.kind === 'message' && (e.data as { id?: string }).id === 'b')).toHaveLength(1);
+    if (mode === '补存') x.db.exec('DROP TRIGGER fail_frames');
+    else expect(x.db.prepare("SELECT item FROM inputs WHERE s='s' AND id='b'").get()?.item).toBeNull();
+    if (mode === '损坏') x.db.exec("UPDATE inputs SET item=NULL WHERE id='alien'");
+    else {
+      await x.s.send({ ...msg('c'), mode: 'steer' });
+      x.emit({ kind: 'steer.consumed', data: { messageId: 'c' } });
+      expect(x.s.state().turn?.consumedSteerIds).toEqual(['b', 'c']);
+    }
+    x.f.release('hold');
+    await nextTurn();
+    expect(x.s.store.turnOfMessage('s', 'b')?.outcome).toBe('ok');
+    expect(framesOf(x.db, 'b')).toHaveLength(1);
+  } finally { await x.dispose(); }
+});
+
+it('轮末合并补存提交的归属，不用过期内存覆盖，也不重复追加', async () => {
+  const x = await heldSteer();
+  try {
+    x.emit({ kind: 'steer.consumed', data: { messageId: 'b' } });
+    const turn = x.s.state().turn!;
+    x.s.store.end('s', { ...turn, consumedSteerIds: ['c', 'b', 'd'] }, { outcome: 'ok' }, Date.now());
+    expect(x.s.store.lastTurn('s')?.consumedSteerIds).toEqual(['b', 'c', 'd']);
+    x.f.release('hold');
+    await nextTurn();
+    expect(x.s.store.lastTurn('s')?.consumedSteerIds).toEqual(['b', 'c', 'd']);
+  } finally { await x.dispose(); }
+});
+
+it('固定种子 729：插话保存、投影失败、补存、轮末与重复确认交错后重开', async () => {
+  let seed = 729;
+  const bit = () => Boolean((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) & 65536);
+  for (let i = 0; i < 320; i++) {
+    const x = await heldSteer();
+    try {
+      const [bad, early, repair, end, dup, projection] = Array.from({ length: 6 }, bit);
+      if (bad) x.db.exec(failFrames);
+      const consume = () => {
+        if (projection) vi.spyOn(x.f.registry.mailbox, 'projection').mockImplementationOnce(() => { throw new Error('projection'); });
+        try { x.emit({ kind: 'steer.consumed', data: { messageId: 'b' } }); }
+        finally { vi.restoreAllMocks(); }
+      };
+      if (early) consume();
+      if (bad) x.db.exec('DROP TRIGGER fail_frames');
+      if (repair) await x.s.start();
+      if (end) { x.f.release('hold'); await nextTurn(); }
+      if (!early || dup) consume();
+      const file = database();
+      x.db.prepare('VACUUM INTO ?').run(file);
+      const reader = fixture(true, { database: file });
+      try {
+        const store = reader.registry.store;
+        const saved = early ? !bad || repair || end : !end;
+        expect(!!store.turnOfMessage('s', 'b'), `#${i}`).toBe(saved);
+        expect(store.turnOfMessage('s', 'a')?.consumedSteerIds, `#${i}`).toEqual(saved ? ['b'] : []);
+      } finally { await reader.dispose(); }
+    } finally { await x.dispose(); }
+  }
+}, 120000);
+
+it('冷开逐行跳过未结束尾轮，损坏 JSON 交由会话隔离', async () => {
+  const x = await open();
+  try {
+    await x.s.send(msg('a'));
+    await nextTurn();
+    const insert = x.db.prepare('INSERT INTO turns VALUES(?,?,?,NULL)');
+    x.db.exec('BEGIN');
+    for (let i = 0; i < 5000; i++) insert.run('s', `u${i}`, JSON.stringify({
+      turnId: `u${i}`, messageIds: [], startedBy: 'message', startedAt: i,
+    }));
+    x.db.exec('COMMIT');
+    expect(x.s.store.lastTurn('s')?.messageIds).toEqual(['a']);
+    insert.run('s', 'broken', '{');
+    expect(() => x.s.store.lastTurn('s')).toThrow(SyntaxError);
+    expect(x.s.store.lastTurn('clean')).toBeNull();
+  } finally { await x.dispose(); }
+});
+
 const STEER_NOTICE = '插话已发送，但保存失败，稍后将补存。';
 it.each(['回合结束', '下次启动', '关闭', '退出后关闭'] as const)('插话落库失败后 %s 时补存到原回合', async timing => {
   const x = await open();

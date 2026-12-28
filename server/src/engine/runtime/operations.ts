@@ -280,9 +280,11 @@ function finishRewind(s: Session, { messageId, discard }: RewindIntent, native: 
   const { row, prefill } = s.store.point(s.sessionId, messageId);
   let settle = () => {};
   let lastTurn = s.current.lastTurn;
+  let usage = s.current.usage;
   s.saveConfiguration(r, saved => {
     s.store.branch(s.sessionId, row);
     lastTurn = s.store.lastTurn(s.sessionId);
+    usage = lastTurn ? [...s.store.usages(s.sessionId, lastTurn.turnId)] : [];
     settle = s.registry.mailbox.discardInputs(s.sessionId, discard);
     s.saveCompaction(null);
     // 展示历史由宿主另行截断，留个标记，截完再删。
@@ -291,7 +293,7 @@ function finishRewind(s: Session, { messageId, discard }: RewindIntent, native: 
     saved.native = native;
     delete saved.lastContext;
   });
-  s.stream.rewound(lastTurn);
+  s.stream.rewound(lastTurn, usage);
   r.native = native;
   // 用量随历史一起变了，等引擎重新上报。
   s.resetContext();
