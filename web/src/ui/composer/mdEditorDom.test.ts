@@ -11,6 +11,8 @@ import { readSessionDraft, writeSessionDraft } from './draft';
 import { DictationRange } from './dictationRange';
 
 const hosts: HTMLElement[] = [];
+const plain = (base: string): Parameters<DictationRange['replace']>[2] => ({ from, to, insert, caret }) =>
+  ({ body: base.slice(0, from) + insert + base.slice(to), span: { from, to: caret } });
 function editor(...nodes: (string | HTMLElement)[]): HTMLElement {
   const ed = document.createElement('div');
   ed.contentEditable = 'true';
@@ -35,7 +37,7 @@ it('固定种子：随机替换、插删和占位移动不覆盖用户字或最�
   for (let i = 0; i < 4000; i++) {
     const prefix = '前'.repeat(pick(6)), suffix = '后'.repeat(pick(6));
     const range = new DictationRange(prefix + suffix, { from: prefix.length, to: prefix.length });
-    range.replace(prefix + suffix, '临时');
+    range.replace(prefix + suffix, '临时', plain(prefix + suffix));
     const old = prefix + '临时' + suffix;
     const a = pick(old.length + 1), b = a + pick(old.length - a + 1);
     const data = ['用户', '😄', '改', ''][pick(a === b ? 3 : 4)];
@@ -49,7 +51,7 @@ it('固定种子：随机替换、插删和占位移动不覆盖用户字或最�
     const draft = scanDictation(ed, [caret < at ? { node: left, offset: caret } : { node: right, offset: caret - at }]);
     expect(draft.offsets[0]).toBe(caret);
     range.move(draft.text, i & 1 ? { from: a, to: b } : undefined, draft.offsets[0]);
-    draft.apply(range.replace(draft.text, '最终'), false);
+    range.replace(draft.text, '最终', edit => draft.apply(edit, false));
     // 独立按字符来源核对：用户内容原序保留；触及识别段才保留剩下的临时字。
     const touched = !(i & 1) && a !== b ? a <= prefix.length + 2 && b >= prefix.length
       : (a !== b || data !== '') && a < prefix.length + 2 && b > prefix.length;
@@ -95,9 +97,9 @@ it('段首占位两侧映射到同一坐标，写回时占位仍在识别之前'
 it.each(['原稿临时', '原稿临时改', '临时用户', '改临时用户'])('无目标跨段重输：%s', next => {
   const left = next.startsWith('原稿');
   const range = new DictationRange('原稿用户', { from: 2, to: 2 });
-  range.replace('原稿用户', '临时');
+  range.replace('原稿用户', '临时', plain('原稿用户'));
   range.move(next, undefined, left ? next.length : next.length - 3);
-  const edit = range.replace(next, '最终');
+  const edit = range.replace(next, '最终', plain(next));
   expect(next.slice(0, edit.from) + edit.insert + next.slice(edit.to)).toBe(left ? next + '最终' : next.replace('用户', '最终用户'));
 });
 
@@ -114,7 +116,7 @@ it('来源模型：57123，保留非歧义输入、完整识别和占位', () =>
     const voice = ['哈哈', '临时', '😀😄', '👩🏽‍💻👍🏻', '哈时哈'][pick(5)];
     const tokens: Token[] = ['前', '哈', ...[...voice].map(v => ({ v })), '哈', '后'];
     const range = new DictationRange('前哈哈后', { from: 2, to: 2 });
-    range.replace('前哈哈后', voice);
+    range.replace('前哈哈后', voice, plain('前哈哈后'));
     for (let j = 0, n = 1 + pick(4); j < n; j++) {
       const a = pick(tokens.length + 1), b = a + pick(tokens.length - a + 1);
       const data = ['😃', '甲', '哈', '👨🏻‍🔧', '临改', '乙'.repeat(800), ''][pick(7)];
@@ -138,7 +140,7 @@ it('来源模型：57123，保留非歧义输入、完整识别和占位', () =>
     const s = str(tokens), cut = str(tokens.slice(0, pick(tokens.length + 1))).length;
     ed.replaceChildren(s.slice(0, cut), ...(i % 2 ? [slot] : []), s.slice(cut));
     const snap = scanDictation(ed);
-    snap.apply(range.replace(snap.text, '最终'), false);
+    range.replace(snap.text, '最终', edit => snap.apply(edit, false));
     const out = ser(ed);
     expect(out.split('最终')).toHaveLength(2);
     expect(/[\uD800-\uDFFF]/u.test(out)).toBe(false);
@@ -221,7 +223,7 @@ it.each(['恢复替换', '发送', '双听写'])('离线听写与草稿交错：
   if (mode === '发送') writes.sent(mode);
   if (mode === '双听写') {
     const second = { ...voice, range: new DictationRange(original, { from: 0, to: 0 }) };
-    const edit = range.replace(original, '临时');
+    const edit = range.replace(original, '临时', plain(original));
     const body = original.slice(0, edit.from) + edit.insert;
     second.range.move(body);
     writes.start(second);

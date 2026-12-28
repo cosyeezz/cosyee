@@ -109,6 +109,11 @@ export class DraftWrites {
   start(voice: Voice) { this.voices.add(voice); }
   stop(voice: Voice) {
     this.voices.delete(voice);
+    // 释放已排队的结果；write 的登记检查另拦取消后才到达的回调。
+    this.dequeue(voice);
+  }
+  private dequeue(voice: Voice) {
+    this.waiting = this.waiting.filter(entry => entry.change.kind !== 'voice' || entry.change.voice !== voice);
   }
   sent(id: string | null) {
     for (const voice of this.voices) if (voice.owner.id === id) {
@@ -194,9 +199,7 @@ export class DraftWrites {
       return;
     }
     if (blocked) {
-      if (change.kind === 'voice') {
-        this.waiting = this.waiting.filter(entry => entry.change.kind !== 'voice' || entry.change.voice !== change.voice);
-      }
+      if (change.kind === 'voice') this.dequeue(change.voice);
       this.waiting.push({ owner, change });
       return;
     }
@@ -216,7 +219,7 @@ export class DraftWrites {
       const { voice, text } = change;
       if (!text) return;
       const draftBody = scanDictation(ed);
-      draftBody.apply(voice.range.replace(draftBody.text, text), !!editor);
+      voice.range.replace(draftBody.text, text, edit => draftBody.apply(edit, !!editor));
     } else if (change.kind === 'files') {
       const { slot, items, saved } = change;
       if (slot) {

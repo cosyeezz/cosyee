@@ -55,12 +55,13 @@ export class DictationRange {
     this.body = next;
   }
 
-  replace(body: string, text: string) {
+  replace(body: string, text: string, apply: (edit: DictationReplaceResult['edit']) => { body: string; span: DictationSpan }) {
     this.move(body);
     const suffix = text.startsWith(this.protectedPrefix) ? text.slice(this.protectedPrefix.length) : text;
-    const { edit, nextSpan } = computeDictationReplace(body.length, this.span, suffix);
-    this.span = nextSpan;
-    this.body = body.slice(0, edit.from) + suffix + body.slice(edit.to);
+    const { edit } = computeDictationReplace(body.length, this.span, suffix);
+    const actual = apply(edit);
+    this.span = actual.span;
+    this.body = actual.body;
     this.recognized = text;
     this.shown = true;
     return edit;

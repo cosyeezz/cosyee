@@ -150,22 +150,27 @@ export function scanDictation(root: HTMLElement, points: ScanPoint[] = []) {
     }
     return n + shift;
   };
+  const toBody = (n: number) => {
+    let shift = 0;
+    for (const s of spans) {
+      if (s.at >= n) break;
+      shift = s.to - s.at - 1;
+    }
+    return n + shift;
+  };
   return {
     text: body,
-    offsets: offsets.map(n => {
-      let shift = 0;
-      for (const s of spans) {
-        if (s.at >= n) break;
-        shift = s.to - s.at - 1;
-      }
-      return n + shift;
-    }),
+    offsets: offsets.map(toBody),
+    toBody,
     apply(edit: { from: number; to: number; insert: string; caret: number }, select: boolean) {
       const from = toDom(edit.from), to = toDom(edit.to);
       const inside = spans.filter(s => s.pending && s.at >= from && s.at < to).length;
       applyScannedEdit(root, scan, {
         from, to, insert: edit.insert + CHIP_CHAR.repeat(inside), caret: edit.caret + from - edit.from,
       }, select, inside > 0);
+      // 标点、空白会改变附件分隔符，写回后重新换算实际插入段的两端。
+      const next = scanDictation(root);
+      return { body: next.text, span: { from: next.toBody(from), to: next.toBody(from + edit.insert.length) } };
     },
   };
 }

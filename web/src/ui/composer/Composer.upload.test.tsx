@@ -139,7 +139,7 @@ describe('会话发送保护', () => {
     expect(m.ed().textContent).toBe('');
   });
 
-  it.each(['录音', '等最终', '取消组字', '选区', '新匿名框'])('听写归属：%s', async mode => {
+  it.each(['录音', '等最终', '取消组字', '选区', '新匿名框', '附件标点'])('听写归属：%s', async mode => {
     const recorder = await import('../../core/speech/recorder');
     const stream = await import('../../core/speech/sttStream');
     const close = vi.fn(), cancel = vi.fn(), notify = vi.fn();
@@ -151,12 +151,20 @@ describe('会话发送保护', () => {
     const draftWrites = new DraftWrites(notify);
     const m = mount({ draftWrites, sessionKey: mode === '新匿名框' ? undefined : mode });
     act(() => m.ref.current!.appendText('甲乙'));
-    setSelectionOffsets(m.ed(), 0, 1);
+    if (mode === '附件标点') {
+      m.ed().replaceChildren(createChipElement({ path: '/a.txt', kind: 'file', label: '' }), '尾');
+      window.getSelection()!.collapse(m.ed(), 1);
+    } else setSelectionOffsets(m.ed(), 0, 1);
     document.dispatchEvent(new Event('selectionchange'));
     const click = (label: string) => act(async () => m.host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
     await click('语音输入');
     const cb = start.mock.calls[0][0];
-    if (mode === '选区') {
+    if (mode === '附件标点') {
+      act(() => cb.onPartial!('，好', ''));
+      expect(readSessionDraft(mode).text).toBe('@"/a.txt"，好尾');
+      act(() => cb.onFinal!('最终'));
+      expect(readSessionDraft(mode).text).toBe('@"/a.txt" 最终尾');
+    } else if (mode === '选区') {
       act(() => cb.onFinal!('新'));
       expect(m.ed().textContent).toBe('新乙');
     } else if (mode === '取消组字') {
