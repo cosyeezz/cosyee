@@ -1,6 +1,7 @@
 ---
 paths:
   - server/src/session/coordinator/handoff.ts
+  - server/src/session/coordinator/planHandoff.ts
   - server/src/session/coordinator/handoffNote.ts
   - server/src/claude/runnerTypes.ts
   - server/src/session/coordinator/handoffInstruction.ts
@@ -36,7 +37,7 @@ paths:
 
 ## 概要
 
-`session/coordinator/index.ts` 的 `run` 统一接收手动、到点和 Agy 迁移失败后的交接。计划卡也走 `handoff`，按 `promptId` 核对计划并直接投递，不让原模型再整理一轮。
+`session/coordinator/index.ts` 的 `run` 统一接收手动、到点和 Agy 迁移失败后的交接。计划卡也走 `handoff`，由 `session/coordinator/planHandoff.ts` 查计划，读完文件再次核对 `promptId`，校验账号后才中断来源、绑定目标并直接投递，不让原模型再整理一轮。
 
 七引擎的 `TurnEndInfo` 携带 `turn.end.text`。`saveHandoffNote` 只取最后一次工具之后的末条助手正文，排除思考和子代理；轮末全文须以当前正文为严格前缀，且去掉空白后不含本轮任何已识别的旧消息正文或工具前正文（同样去空白），才补尾。带新原生消息编号的思考也会切换消息，只有思考时不沿用上一条正文。空正文、中断、报错分开存原因，不生成目标。Claude 用消息编号；Pi 按原生消息起止归组；CodeBuddy、DSH、Kiro 用 ACP 消息编号；Codex 用 item 编号。实时增量和投影行的 `assistant_id` 与显示编号分离，合并块的 `assistant_start` 标记末条起点。Agy 及缺少原生编号的 ACP 分块仍按显示编号和工具边界判断；它们和 Codex 的思考没有原生消息编号，不据此切换。Codex 的 agentMessage、plan 和 Pi 的正文、思考在条目完成时只补发已流出文字之后的尾巴，全文相同或前缀不一致时不再发。
 

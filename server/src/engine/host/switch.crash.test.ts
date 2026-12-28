@@ -84,6 +84,20 @@ it('空闲会话：换完用新账号接着聊', async () => {
   expect(f.starts().map(t => t.account)).toEqual(['claude', `claude-${B}`]);
 });
 
+it('换号意图恢复按引擎行绑定，只有目标已提交才回填模型和强度', async () => {
+  const h = await hello();
+  h.store.intent(SID, 'switch', 'migrate', { from: B, target: A, model: 'opus', effort: 'high' });
+  const copy = f.crash();
+  await h.close();
+  const next = f.boot(copy);
+  next.sessionStore.bind(SID, { engine: 'claude', accountId: B });
+  await next.manager.coordinator.recovery.startRecovery();
+  await until(() => !next.store.intents('switch').length);
+  expect(bound(next)).toBe(A);
+  expect(next.sessionStore.configOf(SID)).toMatchObject({ model: 'opus', effort: 'high' });
+  expect(next.manager).not.toHaveProperty('finishSwitchIntent');
+});
+
 it('有回合在跑、有排队：停下换号，续跑后按原序发排队消息', async () => {
   const h = await busy();
   expect(await swap(h)).toEqual({ ok: true });
