@@ -366,6 +366,24 @@ export function capabilityClient(session: string, workspace: string) {
 }
 export type CapabilityClient = ReturnType<typeof capabilityClient>;
 
+function uploadBytes(url: string, file: Blob, type: string, onProgress?: (ratio: number) => void): Promise<PickedItem> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.setRequestHeader('content-type', type);
+    xhr.responseType = 'json';
+    if (onProgress) xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      const data = (xhr.response ?? {}) as { item?: PickedItem; error?: string };
+      if (xhr.status >= 200 && xhr.status < 300 && data.item) resolve(data.item);
+      else reject(new ApiError(data.error ?? `HTTP ${xhr.status}`, xhr.status, data as Record<string, unknown>));
+    };
+    xhr.onerror = () => reject(new Error('网络错误'));
+    xhr.onabort = () => reject(new Error('上传已取消'));
+    xhr.send(file);
+  });
+}
+
 export const api = {
   vmCli: (type: VmEngineId, method: 'GET' | 'POST' | 'DELETE', signal?: AbortSignal) =>
     req<VmCliStatus>(method, `/api/vm-cli?type=${type}`, undefined, signal),
@@ -825,12 +843,8 @@ export const api = {
   browse: (path?: string) => req<BrowseDir>('GET', `/api/browse${path ? `?${q({ path })}` : ''}`),
   pickPaths: (paths: string[]) => req<{ items: PickedItem[]; supportsMixed: boolean }>('POST', '/api/pick/paths', { paths }),
   /** 粘贴的图片：原始字节上传，返回与「+」选出的文件同形的项（带预览令牌） */
-  paste: async (blob: Blob): Promise<PickedItem> => {
-    const res = await fetch('/api/pastes', { method: 'POST', headers: { 'content-type': blob.type || 'application/octet-stream' }, body: blob });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
-    return (data as { item: PickedItem }).item;
-  },
+  paste: (blob: Blob, onProgress?: (ratio: number) => void) =>
+    uploadBytes('/api/pastes', blob, blob.type || 'application/octet-stream', onProgress),
   /** 按文件名读粘贴的图片（会话流里历史图片标签用，没有预览令牌）；名字见 pasteName */
   pasteInfo: (name: string) => req<PreviewInfo>('GET', `/api/pastes/${encodeURIComponent(name)}/info`),
   pasteRawUrl: (name: string) => `/api/pastes/${encodeURIComponent(name)}/raw`,
@@ -839,21 +853,7 @@ export const api = {
    * 用 XHR 是为了拿上传进度。
    */
   upload: (file: Blob, name: string, onProgress?: (ratio: number) => void): Promise<PickedItem> =>
-    new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', `/api/uploads?${q({ name })}`);
-      xhr.setRequestHeader('content-type', 'application/octet-stream');
-      xhr.responseType = 'json';
-      if (onProgress) xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total); };
-      xhr.onload = () => {
-        const data = (xhr.response ?? {}) as { item?: PickedItem; error?: string };
-        if (xhr.status >= 200 && xhr.status < 300 && data.item) resolve(data.item);
-        else reject(new ApiError(data.error ?? `HTTP ${xhr.status}`, xhr.status, data as Record<string, unknown>));
-      };
-      xhr.onerror = () => reject(new Error('网络错误'));
-      xhr.onabort = () => reject(new Error('上传已取消'));
-      xhr.send(file);
-    }),
+    uploadBytes(`/api/uploads?${q({ name })}`, file, 'application/octet-stream', onProgress),
   /** 按「子目录 / 文件名」读上传的文件（会话流里历史标签用）；已清理时抛 ApiError(404) */
   uploadInfo: (dir: string, name: string) => reqDetailed<PreviewInfo>('GET', `/api/uploads/${encodeURIComponent(dir)}/${encodeURIComponent(name)}/info`),
   uploadRawUrl: (dir: string, name: string) => `/api/uploads/${encodeURIComponent(dir)}/${encodeURIComponent(name)}/raw`,

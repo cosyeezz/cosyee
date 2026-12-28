@@ -165,6 +165,19 @@ describe('会话发送保护', () => {
     expect(readSessionDraft('device').text).toContain(UP + 'device.txt');
   });
 
+  it('新实例仅有上传占位时追加正文不算取消附件', async () => {
+    const u = controlledUpload();
+    const m = mount({ sessionKey: 'pending-only', upload: u.upload });
+    await m.choose([file('a.txt')]);
+    m.switchTo('elsewhere');
+    m.switchTo('pending-only');
+    act(() => m.ref.current!.appendText('正文'));
+    expect(m.pending()).toHaveLength(1);
+    await u.done(0);
+    expect(m.chips()).toHaveLength(1);
+    expect(m.ed().textContent).toContain('正文');
+  });
+
   it('普通上传不阻塞其他会话发送', async () => {
     const u = controlledUpload();
     writeSessionDraft('other', { text: 'world' });

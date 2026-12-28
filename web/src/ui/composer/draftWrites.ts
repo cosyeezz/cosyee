@@ -11,16 +11,21 @@ export function textToNodes(text: string): Node[] {
     : createChipElement({ kind: seg.kind, path: seg.path, label: '' }));
 }
 
-type Editor = { ed: HTMLElement; blocked(): boolean; quoted(): boolean; changed(): void };
-export type DraftOwner = { id: string | null; detached?: boolean; notified?: boolean; slots: Set<HTMLElement> };
+type Editor = {
+  ed: HTMLElement; blocked(): boolean; quoted(): boolean; changed(): void;
+  uploading(count: number): void; hint(message: string): void;
+};
+export type DraftOwner = { id: string | null; detached?: boolean; notified?: boolean };
+type Slot = { el: HTMLElement; setProgress(ratio: number): void; progress?: number; placed?: boolean };
 type Voice = { owner: DraftOwner; range: DictationRange; cancel(): void };
 type Change = { kind: 'text'; text: string; how?: 'append' | 'replace' | 'prefill' }
-  | { kind: 'files'; items: PickedItem[]; saved?: Range | null; slot?: HTMLElement }
+  | { kind: 'files'; items: PickedItem[]; saved?: Range | null; slot?: Slot; failure?: string }
   | { kind: 'voice'; voice: Voice; text: string; final: boolean };
 
 /** 每个页面一个。无编号时只认发起的那次挂载，自己的首发才可认领编号。 */
 export class DraftWrites {
   private editors = new Map<string | null, Editor>();
+  private uploads = new Map<string | null, Set<Slot>>();
   private waiting: { owner: DraftOwner; change: Change }[] = [];
   private purged = new Set<string>();
   private voices = new Set<Voice>();
@@ -31,13 +36,21 @@ export class DraftWrites {
     const key = owner.id;
     if (!key) this.anonymous = owner;
     this.editors.set(key, editor);
+    editor.uploading(this.count(key));
     this.flush();
     return () => {
       if (this.editors.get(owner.id) === editor) this.editors.delete(owner.id);
       if (this.anonymous === owner) this.anonymous = undefined;
       owner.detached = true;
       // 只把切走时还在的上传占位交给下一次挂载；用户删掉的不能复活。
-      for (const slot of owner.slots) if (!editor.ed.contains(slot)) owner.slots.delete(slot);
+      const slots = this.uploads.get(owner.id);
+      if (slots) {
+        for (const slot of slots) {
+          if (!owner.id || (slot.placed && !editor.ed.contains(slot.el))) slots.delete(slot);
+          else { slot.el.remove(); slot.placed = false; }
+        }
+        if (!slots.size) this.uploads.delete(owner.id);
+      }
       this.flush();
     };
   }
@@ -53,6 +66,7 @@ export class DraftWrites {
   deleted(id: string) { return this.purged.has(id); }
   purge(id: string) {
     this.purged.add(id);
+    this.uploads.delete(id);
     this.waiting = this.waiting.filter(entry => entry.owner.id !== id);
     for (const voice of this.voices) if (voice.owner.id === id) voice.cancel();
     clearSessionDraft(id);
@@ -89,9 +103,45 @@ export class DraftWrites {
   }
 
   restore(id: string, text: string, how?: 'append' | 'replace' | 'prefill') {
-    this.write({ id, slots: new Set() }, { kind: 'text', text, how });
+    this.write({ id }, { kind: 'text', text, how });
+  }
+  count(id: string | null) { return this.uploads.get(id)?.size ?? 0; }
+  begin(owner: DraftOwner, slots: Slot[], at: Range | null) {
+    const { id } = owner;
+    if (id ? this.deleted(id) : owner.detached) return;
+    const pending = this.uploads.get(id) ?? new Set<Slot>();
+    for (const slot of slots) pending.add(slot);
+    this.uploads.set(id, pending);
+    this.editors.get(id)?.uploading(pending.size);
+    this.place(id, pending, owner.detached ? null : at);
+  }
+  progress(owner: DraftOwner, slot: Slot, ratio: number) {
+    slot.progress = ratio;
+    if (slot.placed && !this.editors.get(owner.id)?.blocked()) slot.setProgress(ratio);
+  }
+  private place(id: string | null, slots: Set<Slot>, at?: Range | null) {
+    const editor = this.editors.get(id);
+    if (!editor || editor.blocked()) return;
+    const nodes: Node[] = [];
+    for (const slot of slots) {
+      if (slot.progress !== undefined) slot.setProgress(slot.progress);
+      if (slot.placed) continue;
+      nodes.push(slot.el);
+      // 重挂载时旧占位的分隔空格已随正文保存，不能每切换一次再加一份。
+      if (slot.placed === undefined) nodes.push(document.createTextNode(' '));
+      slot.placed = true;
+    }
+    if (!nodes.length) return;
+    const { ed } = editor;
+    if (at === undefined) ed.append(...nodes);
+    else {
+      ed.focus();
+      insertNodesAt(ed, at, nodes);
+    }
+    editor.changed();
   }
   flush() {
+    for (const [id, slots] of this.uploads) this.place(id, slots);
     if (!this.waiting.length) return;
     const pending = this.waiting;
     this.waiting = [];
@@ -133,9 +183,21 @@ export class DraftWrites {
       applyTextEdit(ed, voice.range.replace(scanEditor(ed).text, text), !!editor);
     } else if (change.kind === 'files') {
       const { slot, items, saved } = change;
-      if (slot && (!owner.slots.delete(slot) || (!owner.detached && !ed.contains(slot)))) return;
+      if (slot) {
+        const pending = this.uploads.get(id);
+        if (!pending?.delete(slot)) return;
+        if (!pending.size) this.uploads.delete(id);
+        editor?.uploading(pending.size);
+        if (slot.placed && !ed.contains(slot.el)) return;
+        if (change.failure) {
+          slot.el.remove();
+          editor?.hint(change.failure);
+          editor?.changed();
+          return;
+        }
+      }
       const chips = items.map(it => createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
-      if (slot && ed.contains(slot)) slot.replaceWith(...chips);
+      if (slot?.placed) slot.el.replaceWith(...chips);
       else {
         const nodes = chips.flatMap(chip => [chip, document.createTextNode(' ')]);
         if (editor) {
@@ -147,7 +209,8 @@ export class DraftWrites {
       const { text, how } = change;
       if (how === 'prefill' && (ed.textContent || !isEditorEmpty(ed) || editor?.quoted())) return;
       if (how !== 'replace' && !isEditorEmpty(ed)) ed.append(document.createTextNode('\n'));
-      else ed.replaceChildren();
+      else if (!this.count(id)) ed.replaceChildren();
+      else if (how === 'replace') ed.replaceChildren(...ed.querySelectorAll('[data-pending]'));
       ed.append(...textToNodes(text));
       if (editor && how && how !== 'prefill') {
         ed.focus();

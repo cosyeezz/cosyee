@@ -91,7 +91,7 @@ export interface ComposerProps {
   draftWrites?: DraftWrites;
   pick: (mode?: 'mixed' | 'files' | 'folders') => Promise<{ items: PickedItem[]; supportsMixed: boolean }>;
   /** 粘贴图片：上传到后端，返回可作为标签的项。不传则忽略剪贴板里的图片 */
-  paste?: (blob: Blob) => Promise<PickedItem>;
+  paste?: (blob: Blob, onProgress?: (ratio: number) => void) => Promise<PickedItem>;
   /**
    * 从本设备上传任意文件（图片会先压缩），返回可作为标签的项。传了才支持拖放上传；
    * 远程连接（remote）时「+」还会多出「从本设备上传」
@@ -367,17 +367,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   useEffect(() => () => { if (hintTimer.current) clearTimeout(hintTimer.current); }, []);
 
   /** 还在上传的文件数：大于 0 时不能发送（否则消息里会少附件） */
-  const uploadingRef = useRef(new Map<string | null, number>());
-  const [uploads, setUploads] = useState(uploadingRef.current);
-  const uploading = uploads.get(sessionKey) ?? 0;
-  const bumpUploading = useCallback((key: string | null, d: number) => {
-    const next = new Map(uploadingRef.current);
-    const count = (next.get(key) ?? 0) + d;
-    if (count > 0) next.set(key, count);
-    else next.delete(key);
-    uploadingRef.current = next;
-    setUploads(next);
-  }, []);
+  const [uploading, setUploading] = useState(0);
 
   // ───────────── 发送 ─────────────
 
@@ -385,7 +375,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const take = useCallback(() => {
     const ed = editorRef.current;
     if (!ed || disabled) return null;
-    if ((uploadingRef.current.get(latest.current.sessionKey ?? null) ?? 0) > 0) {
+    if (writes.count(ownerRef.current.id) > 0) {
       showHint('文件还在上传');
       return null;
     }
@@ -424,7 +414,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     appendText(text: string) {
       const ed = editorRef.current;
       if (!ed || disabled) return;
-      if (isEditorEmpty(ed)) ed.innerHTML = '';
+      if (isEditorEmpty(ed) && !writes.count(ownerRef.current.id)) ed.innerHTML = '';
       ed.focus();
       if (text) {
         const end = document.createRange();
@@ -461,7 +451,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (!ed || disabled) return false;
       if (!chips.length) return true;
       const saved = savedRange.current ? savedRange.current.cloneRange() : null;
-      if (isEditorEmpty(ed)) ed.innerHTML = '';
+      if (isEditorEmpty(ed) && !writes.count(ownerRef.current.id)) ed.innerHTML = '';
       const nodes: Node[] = [];
       for (const c of chips) {
         nodes.push(createChipElement({ kind: c.kind, path: c.path, label: '', token: c.token }));
@@ -508,12 +498,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     restoredQuotesRef.current = draft.quotes;
     prevQuotesRef.current = draft.quotes;
     latest.current.onRestoreQuotes?.(draft.quotes);
-    const owner: DraftOwner = { id: sessionKey, slots: new Set() };
+    const owner: DraftOwner = { id: sessionKey };
     ownerRef.current = owner;
     const detach = writes.attach(owner, {
       ed,
       blocked: () => !!(composing.current || latest.current.disabled || latest.current.lock),
       quoted: () => !!latest.current.quotes?.length,
+      uploading: setUploading,
+      hint: showHint,
       changed() {
         afterChange();
         saveDraftNow();
@@ -1042,42 +1034,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     : mic.phase === 'recognizing' ? '识别中…'
     : null;
 
-  const insertPending = useCallback((ed: HTMLElement, files: File[], at: Range | null) => {
-    if (isEditorEmpty(ed) && !ed.querySelector(`.${CHIP_CLASS}`)) ed.innerHTML = '';
+  const beginUpload = useCallback((owner: DraftOwner, files: File[], at: Range | null) => {
     const slots = files.map((f) => createPendingChip(f.name || 'file', f.type.startsWith('image/') ? 'img' : isVideoFile(f) ? 'video' : 'file'));
-    const nodes: Node[] = [];
-    for (const s of slots) {
-      ownerRef.current.slots.add(s.el);
-      nodes.push(s.el, document.createTextNode(' '));
-    }
-    ed.focus();
-    insertNodesAt(ed, at, nodes);
-    afterChange();
-    return slots;
-  }, [afterChange]);
+    writes.begin(owner, slots, at);
+    return slots.map(slot => ({ slot, progress: (ratio: number) => writes.progress(owner, slot, ratio) }));
+  }, [writes]);
 
   /** 图片按粘贴顺序占位。 */
   const pasteImages = useCallback(async (files: File[], at: Range | null) => {
-    const ed = editorRef.current;
     const upload = latest.current.paste;
-    if (!ed || !upload) return;
-    const startKey = latest.current.sessionKey ?? null;
+    if (!upload) return;
     const owner = ownerRef.current;
-    const slots = insertPending(ed, files, at);
-    bumpUploading(startKey, 1);
+    const slots = beginUpload(owner, files, at);
     try {
-      const items = await Promise.all(files.map((f) => upload(f)));
-      items.forEach((item, i) => writes.write(owner, { kind: 'files', items: [item], slot: slots[i].el }));
+      const items = await Promise.all(files.map((f, i) => upload(f, slots[i].progress)));
+      items.forEach((item, i) => writes.write(owner, { kind: 'files', items: [item], slot: slots[i].slot }));
     } catch (err) {
-      for (const slot of slots) { owner.slots.delete(slot.el); slot.el.remove(); }
-      if ((latest.current.sessionKey ?? null) === startKey) {
-        showHint(`图片粘贴失败：${err instanceof Error ? err.message : err}`);
-      }
-    } finally {
-      bumpUploading(startKey, -1);
-      if (editorRef.current === ed && (latest.current.sessionKey ?? null) === startKey) afterChange();
+      const failure = `图片粘贴失败：${err instanceof Error ? err.message : err}`;
+      for (const { slot } of slots) writes.write(owner, { kind: 'files', items: [], slot, failure });
     }
-  }, [afterChange, showHint, bumpUploading, insertPending, writes]);
+  }, [beginUpload, writes]);
 
   /**
    * 从本设备上传（「+」→ 从本设备上传 / 拖放 / 粘贴非图片文件）：先在 at 处插入「上传中」占位标签，
@@ -1093,26 +1069,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return false;
     });
     if (!ok.length) return;
-    const startKey = owner.id;
-    const slots = owner.detached || disabled || composing.current ? [] : insertPending(ed, ok, at);
-    ok.forEach((f, i) => {
-      const slot = slots[i];
-      bumpUploading(startKey, 1);
-      void (async () => {
-        try {
-          const { blob, name } = await prepareUpload(f);
-          const item = await upload(blob, name, slot?.setProgress);
-          writes.write(owner, { kind: 'files', items: [item], slot: slot?.el });
-        } catch (err) {
-          if (slot) { owner.slots.delete(slot.el); slot.el.remove(); }
-          showHint(`上传失败：${err instanceof Error ? err.message : err}`);
-        } finally {
-          bumpUploading(startKey, -1);
-          if ((latest.current.sessionKey ?? null) === startKey) afterChange();
-        }
-      })();
+    const slots = beginUpload(owner, ok, at);
+    ok.forEach(async (f, i) => {
+      const { slot, progress } = slots[i];
+      try {
+        const { blob, name } = await prepareUpload(f);
+        const item = await upload(blob, name, progress);
+        writes.write(owner, { kind: 'files', items: [item], slot });
+      } catch (err) {
+        writes.write(owner, { kind: 'files', items: [], slot, failure: `上传失败：${err instanceof Error ? err.message : err}` });
+      }
     });
-  }, [disabled, afterChange, showHint, bumpUploading, insertPending, writes]);
+  }, [disabled, showHint, beginUpload, writes]);
 
   /** 当前光标（不在编辑区里就用最后记住的位置） */
   const caretRange = () => {
@@ -1307,7 +1275,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           {plusMenu && twoSources && (
             <Menu anchor={plusRef.current} items={plusItems} onClose={() => setPlusMenu(false)} placement="top" align="start" minWidth={220} />
           )}
-          {canUpload && (
+          {props.upload && (
             <input ref={fileRef} type="file" multiple className="cz-composer__file" tabIndex={-1} aria-hidden="true" onChange={onFilesChosen} />
           )}
           <div className="cz-composer__editor-wrap">
