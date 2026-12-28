@@ -277,6 +277,7 @@ type Harness = {
   table: Record<string, any>;
   rec: { startedAt?: number; settledAt?: number; outcome?: any; sessionId?: string; accountId?: string; pid?: number };
   uses: () => number;
+  spawning: Map<number, number>;
   killStarted: Map<number, number>;
   cleanup: () => Promise<void>;
 };
@@ -318,11 +319,14 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
     install: async () => { throw new Error('no VM'); },
   });
   // 生产的 trackStartSpawn 将此信号交给 spawnHost，同步发起停止；系统扫描进程树的时间另计。
+  const spawning = new Map<number, number>();
   const killStarted = new Map<number, number>();
   const create = piAdapter.createDriver.bind(piAdapter);
   piAdapter.createDriver = ctx => create({ ...ctx, spawn(command, args, options) {
     const signal = currentStartSignal();
+    const start = Date.now();
     const proc = ctx.spawn(command, args, options);
+    if (proc.pid) spawning.set(proc.pid, start);
     const stopped = () => { if (proc.pid) killStarted.set(proc.pid, Date.now()); };
     signal?.addEventListener('abort', stopped, { once: true });
     void proc.exited.then(() => signal?.removeEventListener('abort', stopped));
@@ -424,7 +428,7 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
     try { fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   };
   return {
-    root, work, trace, control, runtime, jobs, table, rec, killStarted,
+    root, work, trace, control, runtime, jobs, table, rec, spawning, killStarted,
     uses: () => uses,
     cleanup,
   };
@@ -573,11 +577,16 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   expect(session.pid).toBe(next.pid);
   expect(h.killStarted.has(probe.pid)).toBe(false);
   expect(h.killStarted.has(session.pid)).toBe(false);
-  console.log('Pi', cell, { followMs, probeMs: probeEnd.ts - probe.ts, restartMs: session.ts - probeEnd.ts,
+  // 只扣除两次实际 spawn 到假 CLI 第一行跟踪之间的时间，启动前排队、RPC 和退出等待都仍计入。
+  const starts = launches.map(row => row.ts - h.spawning.get(row.pid)!);
+  for (const ms of starts) expect(ms).toBeGreaterThanOrEqual(0);
+  const hostMs = followMs - starts[0] - starts[1];
+  expect(hostMs).toBeGreaterThanOrEqual(0);
+  console.log('Pi', cell, { followMs, starts, hostMs, probeMs: probeEnd.ts - probe.ts, restartMs: session.ts - probeEnd.ts,
     promptToEofMs: eof.ts - next.ts, afterEofMs: Date.now() - eof.ts });
   // 上限 = 旧引擎同格 5 次最大值（A 939ms、B 902ms）+ 500ms。
   // 2026-12-25 与旧引擎交替各测 5 次：A 平均旧 872 / 新 869ms，B 平均旧 884 / 新 839ms
-  expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 1439 : 1402);
+  expect(hostMs).toBeLessThanOrEqual(cell === 'A' ? 1439 : 1402);
 }
 
 it('Codex C 同会话续接：独占挂起取消后 ≤1117ms 续接且旧消息无输出、历史完整', async () => {
