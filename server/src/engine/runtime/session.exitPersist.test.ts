@@ -89,7 +89,8 @@ it.each([
     expect(saved()).toEqual(requests);
     const turn = s.state().turn;
     expect(turn?.turnId).toBe(turnId);
-    expect(readTurn()).toEqual(turn);
+    const stored = { ...turn, consumedSteerIds: [] };
+    expect(readTurn()).toEqual(stored);
     const cursor = { epoch: s.stream.epoch, seq: s.stream.seq };
     const offset = events.length;
     const effects = () => events.slice(offset)
@@ -118,7 +119,7 @@ it.each([
       const pending = () => {
         released();
         expect(s.state()).toMatchObject({ turn, lastTurn: null });
-        expect(readTurn()).toEqual(turn);
+        expect(readTurn()).toEqual(stored);
         expect(s.store.hasInflight('s', turnId)).toBe(true);
         expect(saved()).toEqual(reject === rejectStale ? requests : stale);
         expect(s.state().requests).toEqual(saved());
@@ -137,7 +138,7 @@ it.each([
 
     const end = exit.reason === 'crashed' ? { outcome: 'error', error: exit.error } : { outcome: 'interrupted' };
     expect(s.state()).toMatchObject({ status: 'exited', turn: null, lastTurn: { turnId, ...end }, requests: stale });
-    expect(readTurn()).toEqual(s.state().lastTurn);
+    expect(readTurn()).toEqual({ ...s.state().lastTurn, consumedSteerIds: [] });
     expect(s.store.hasInflight('s', turnId)).toBe(false);
     expect(saved()).toEqual(stale);
     const finished = [

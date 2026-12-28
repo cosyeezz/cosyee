@@ -161,7 +161,7 @@ it('结束写入失败回滚整轮，重试提交时另一连接才同时看到�
   expect(reader.get('s')).toEqual({ ...original, lastActiveAt: 100 });
   const after = reader.page('s', { since: before.version });
   expect(after.version).not.toBe(before.version);
-  expect(after.turns).toEqual([{ ...turn, outcome: 'ok', endedAt: 100 }]);
+  expect(after.turns).toEqual([{ ...turn, consumedSteerIds: [], outcome: 'ok', endedAt: 100 }]);
   expect(reader.hasInflight('s', 't')).toBe(false);
 });
 
