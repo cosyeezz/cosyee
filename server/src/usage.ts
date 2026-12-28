@@ -235,29 +235,36 @@ export function mergeClaudeEvent(prev: UsageInfo | null | undefined, ev: unknown
   if (!isObj(ev) || ev.type !== 'rate_limit_event' || !isObj(ev.rate_limit_info)) return null;
   const info = ev.rate_limit_info;
   const limits = prev?.limits.slice() ?? [];
+  const target = info.rateLimitType ?? info.rate_limit_type;
+  let appliedTarget = false;
   let changed = false;
   const apply = (type: unknown, raw: unknown) => {
     const kind = type === 'five_hour' ? 'session' : type === 'seven_day' ? 'weekly' : null;
     if (!kind || !isObj(raw)) return;
     const index = limits.findIndex(l => l.kind === kind);
     const old = limits[index];
-    const reset = toEpochMs(raw.resetsAt ?? raw.resets_at);
+    const top = type === target ? info : undefined;
+    const reset = toEpochMs(raw.resetsAt ?? raw.resets_at ?? top?.resetsAt ?? top?.resets_at);
     const same = old && (old.resetsAt === null || old.resetsAt > at) && (reset === null || old.resetsAt === reset);
     const resetsAt = reset ?? (same ? old.resetsAt : null);
-    const reported = utilizationToPercent(raw.utilization);
-    if (reported === null && raw.status !== 'rejected' && reset === null) return;
+    const reported = utilizationToPercent(raw.utilization ?? top?.utilization);
+    const status = raw.status ?? top?.status ?? (target == null && info.status === 'rejected' ? 'rejected' : undefined);
+    const recovered = status === 'allowed' || status === 'allowed_warning';
+    if (reported === null && status !== 'rejected' && reset === null && !(same && recovered)) return;
+    const rejected = status === 'rejected' || (same && old.rejected && !recovered);
     const percent = reported ?? (same ? old.percent : null);
     const shares = kind === 'weekly' ? limits[index]?.shares : undefined;
     limits[index < 0 ? limits.length : index] = {
-      kind, percent, ...(raw.status === 'rejected' && { rejected: true }), severity: quotaSeverity(percent, raw.status), resetsAt,
+      kind, percent, ...(rejected && { rejected: true }), severity: quotaSeverity(percent, rejected ? 'rejected' : status), resetsAt,
       ...(shares && { shares }),
     };
     changed = true;
+    if (top) appliedTarget = true;
   };
   if (isObj(info.unifiedWindows)) {
     apply('five_hour', info.unifiedWindows.five_hour);
     apply('seven_day', info.unifiedWindows.seven_day);
   }
-  if (!changed) apply(info.rateLimitType ?? info.rate_limit_type, info);
+  if (!appliedTarget) apply(target, info);
   return changed ? { limits, at } : null;
 }

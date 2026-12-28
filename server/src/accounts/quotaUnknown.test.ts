@@ -31,3 +31,14 @@ it('无百分比拒绝事件保留同周期数值，不继承上周期的余量'
   expect(update(100)?.limits[0]).toMatchObject({ percent: 42, rejected: true });
   expect(update(200)?.limits[0]).toMatchObject({ percent: null, rejected: true });
 });
+
+it('同周期缺状态保留拒绝，恢复和跨周期清除，子窗口继承顶层拒绝', () => {
+  const prev = parseUsage({ rate_limits: { limits: [{ kind: 'session', percent: 42, status: 'rejected', resets_at: 100 }] } }, 1);
+  const update = (info: object) => mergeClaudeEvent(prev, { type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'five_hour', ...info } }, 2)?.limits[0];
+  expect(update({ resetsAt: 100 })).toMatchObject({ rejected: true, percent: 42, severity: 'critical' });
+  expect(update({ utilization: 0.5 })).toMatchObject({ rejected: true, percent: 50 });
+  expect(update({ status: 'allowed' })).toMatchObject({ percent: 42, severity: 'normal' });
+  expect(update({ resetsAt: 200 })?.rejected).toBeFalsy();
+  expect(update({ resetsAt: 200 })?.percent).toBeNull();
+  expect(update({ status: 'rejected', unifiedWindows: { five_hour: { resetsAt: 200 } } })).toMatchObject({ rejected: true });
+});
