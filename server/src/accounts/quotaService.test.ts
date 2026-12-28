@@ -165,6 +165,13 @@ it('完整样本满十五分钟不再推荐，保留历史窗口', () => {
   expect(service.peek(key)).toMatchObject({ sampledAt: at, querySucceeded: false });
 });
 
+it('完整失败与完整成功同刻时停荐，只有更晚的完整成功才能恢复', () => {
+  const at = Date.now();
+  const sample = { status: 'ok' as const, checkedAt: at + 2, fetchedAt: at + 2, fullFailureAt: at };
+  expect(quotaAdviceUntil({ ...sample, fullAt: at })).toBeNull();
+  expect(quotaAdviceUntil({ ...sample, fullAt: at + 1 })).toBe(at + 1 + 900_000);
+});
+
 it('局部更新不续期完整样本', () => {
   vi.useFakeTimers();
   const { service, at } = fixture();
