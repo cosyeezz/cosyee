@@ -401,7 +401,7 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
 describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
   const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
   const forkBtnOf = (turnId: string) =>
-    host!.querySelector<HTMLButtonElement>(`[data-turn-id="${turnId}"] .cz-flow__actions button[aria-label="从这条回复分支"]`);
+    host!.querySelector<HTMLButtonElement>(`[data-turn-id~="${turnId}"] .cz-flow__actions button[aria-label="从这条回复分支"]`);
 
   it('插话不提供气泡分支，也不作上一条回复的分支目标', async () => {
     const turns = [
