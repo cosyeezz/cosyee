@@ -518,7 +518,9 @@ export class PiSession extends Session {
 
   protected override async shutdown() {
     this.compactResult?.resolve();
-    if ((this.sessionSpec.launch.fastCancel || modelProbes.has(this.spec)) && !this.interrupted && this.rpc) {
+    // 探测未通过 open 时必须趁父进程还在停止整棵树，不能先发 EOF。
+    const graceful = modelProbes.has(this.spec) ? this.started : this.sessionSpec.launch.fastCancel;
+    if (graceful && !this.interrupted && this.rpc) {
       // 工具扩展的管道和 stdin 都能保活 Pi；只结束 stdin 仍会走强杀回退。
       await Promise.all([this.rpc.stop(true), this.bridge.close().catch(error => this.report(error))]);
     } else await super.shutdown();

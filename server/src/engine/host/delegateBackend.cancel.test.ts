@@ -324,9 +324,8 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
   const create = piAdapter.createDriver.bind(piAdapter);
   piAdapter.createDriver = ctx => create({ ...ctx, spawn(command, args, options) {
     const signal = currentStartSignal();
-    const start = Date.now();
     const proc = ctx.spawn(command, args, options);
-    if (proc.pid) spawning.set(proc.pid, start);
+    if (proc.pid) spawning.set(proc.pid, Date.now());
     const stopped = () => { if (proc.pid) killStarted.set(proc.pid, Date.now()); };
     signal?.addEventListener('abort', stopped, { once: true });
     void proc.exited.then(() => signal?.removeEventListener('abort', stopped));
@@ -577,16 +576,13 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   expect(session.pid).toBe(next.pid);
   expect(h.killStarted.has(probe.pid)).toBe(false);
   expect(h.killStarted.has(session.pid)).toBe(false);
-  // 只扣除两次实际 spawn 到假 CLI 第一行跟踪之间的时间，启动前排队、RPC 和退出等待都仍计入。
-  const starts = launches.map(row => row.ts - h.spawning.get(row.pid)!);
-  for (const ms of starts) expect(ms).toBeGreaterThanOrEqual(0);
+  // 只扣 spawn 返回至假 CLI 第一行跟踪的时间。子进程先写跟踪时不扣，宿主启动耗时全部计入。
+  const starts = launches.map(row => Math.max(0, row.ts - h.spawning.get(row.pid)!));
   const hostMs = followMs - starts[0] - starts[1];
   expect(hostMs).toBeGreaterThanOrEqual(0);
   console.log('Pi', cell, { followMs, starts, hostMs, probeMs: probeEnd.ts - probe.ts, restartMs: session.ts - probeEnd.ts,
     promptToEofMs: eof.ts - next.ts, afterEofMs: Date.now() - eof.ts });
-  // 上限 = 旧引擎同格 5 次最大值（A 939ms、B 902ms）+ 500ms。
-  // 2026-12-25 与旧引擎交替各测 5 次：A 平均旧 872 / 新 869ms，B 平均旧 884 / 新 839ms
-  expect(hostMs).toBeLessThanOrEqual(cell === 'A' ? 1439 : 1402);
+  expect(hostMs).toBeLessThanOrEqual(1000);
 }
 
 it('Codex C 同会话续接：独占挂起取消后 ≤1117ms 续接且旧消息无输出、历史完整', async () => {
