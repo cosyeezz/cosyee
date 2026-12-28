@@ -92,6 +92,108 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('同编号交接保护', () => {
+  const rewindTargets = [{ id: 'target', text: '原文' }];
+  const key = (ed: HTMLElement, key: string) => act(() => {
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  });
+
+  it.each([1, 2])('交出编辑权清除连续 %i 次 Escape 和回退菜单，不截获新框 Enter', presses => {
+    const onRewind = vi.fn();
+    const m = mount({ sessionKey: '回退交接', draftWrites: new DraftWrites(vi.fn()), rewindTargets, onRewind });
+    m.layers('A');
+    const old = m.ed();
+    for (let i = 0; i < presses; i++) key(old, 'Escape');
+    const menu = () => m.host.querySelector('.cz-rewind');
+    expect(!!menu()).toBe(presses === 2);
+    m.layers('AB');
+    const next = m.host.querySelectorAll<HTMLElement>('.cz-composer__editor')[1];
+    act(() => {
+      next.focus();
+      next.textContent = '新稿';
+      next.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    key(next, 'Enter');
+    expect(onRewind).not.toHaveBeenCalled();
+    expect(m.onSend).toHaveBeenCalledWith('新稿', []);
+    m.layers('A');
+    if (presses === 1) key(old, 'Escape');
+    expect(menu()).toBeNull();
+  });
+
+  it('普通禁用也卸载已打开的回退菜单', () => {
+    const m = mount({ rewindTargets, onRewind: vi.fn() });
+    key(m.ed(), 'Escape');
+    key(m.ed(), 'Escape');
+    expect(m.host.querySelector('.cz-rewind')).not.toBeNull();
+    m.block({ disabled: true });
+    expect(m.host.querySelector('.cz-rewind')).toBeNull();
+  });
+
+  it.each([['文字', true], ['附件', true], ['文字', false], ['附件', false]] as const)(
+    '缓存入口追加%s，新稿已保存=%s，先卸载旧框不合稿', (kind, saved) => {
+      vi.useFakeTimers();
+      try {
+        const sessionKey = `缓存${kind}${saved}`;
+        const m = mount({ sessionKey, draftWrites: new DraftWrites(vi.fn()) });
+        m.pair('first');
+        const cached = m.ref.current!, old = m.ed();
+        act(() => cached.appendText('old'));
+        m.pair('both');
+        const next = m.host.querySelectorAll<HTMLElement>('.cz-composer__editor')[1];
+        act(() => {
+          next.textContent = 'new';
+          next.dispatchEvent(new Event('input', { bubbles: true }));
+          if (saved) vi.advanceTimersByTime(350);
+        });
+        expect(readSessionDraft(sessionKey).text).toBe(saved ? 'new' : 'old');
+        act(() => {
+          if (kind === '文字') cached.appendText('late');
+          else cached.insertChips([{ kind: 'file', path: '/x.txt' }]);
+        });
+        m.pair('second');
+        expect(readSessionDraft(sessionKey).text).toBe(saved ? 'new' : 'old');
+        m.layers('');
+        expect(readSessionDraft(sessionKey).text).toBe('new');
+        expect(old.textContent).toBe('old');
+      } finally { vi.useRealTimers(); }
+    });
+
+  it.each(['交接', '禁用', '锁定'])('缓存入口实时检查%s，不聚焦、恢复或提交', mode => {
+    const beforeSend = vi.fn(() => true), sessionKey = `只读${mode}`;
+    const m = mount({ sessionKey, beforeSend, draftWrites: new DraftWrites(vi.fn()) });
+    if (mode === '交接') m.pair('first');
+    const cached = m.ref.current!, focus = vi.spyOn(m.ed(), 'focus');
+    if (mode === '交接') m.pair('both');
+    else m.block(mode === '禁用' ? { disabled: true } : { lock: '锁定' });
+    act(() => {
+      cached.focusQuote(0);
+      cached.submit();
+      expect(cached.restoreRejectedText(sessionKey, '迟到')).toBe(false);
+    });
+    expect(beforeSend).not.toHaveBeenCalled();
+    expect(focus).not.toHaveBeenCalled();
+  });
+
+  it('旧框禁用队列、停止和通话，普通禁用不影响这些按钮', () => {
+    const action = vi.fn();
+    const m = mount({ sessionKey: '动作', draftWrites: new DraftWrites(vi.fn()), running: true, disabled: true,
+      queue: [{ id: 'q', text: '原文', mode: 'later', at: 1 }], onQueueSendNow: action, onQueueCancel: action,
+      onInterrupt: action, onCall: action });
+    m.pair('first');
+    const buttons = m.host.querySelectorAll<HTMLButtonElement>('.cz-queue__btn, button[aria-label="停止"], button[aria-label="通话模式"]');
+    expect(buttons).toHaveLength(4);
+    const click = () => act(() => buttons.forEach(button => button.click()));
+    click();
+    expect(action).toHaveBeenCalledTimes(4);
+    action.mockClear();
+    m.pair('both');
+    click();
+    expect(action).not.toHaveBeenCalled();
+    expect([...buttons].every(button => button.disabled)).toBe(true);
+  });
+});
+
 describe('会话发送保护', () => {
   it.each(['光标', '新匿名框', '切回根节点', '切回文本节点'])('文件选择返回：%s', async mode => {
     const notify = vi.fn();

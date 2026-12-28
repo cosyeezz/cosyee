@@ -298,6 +298,28 @@ it('用户插入标点让附件补空格消失，继续听写不能删除用户�
   expect(ser(ed)).toMatch(/^@"\/a"，用户(?:临时)?最终尾$/);
 });
 
+it('永久删除立即清空受阻的文字、文件、听写和在途上传，不清其他编号', () => {
+  const writes = new DraftWrites(() => {}), owner = { id: '永久删除' }, ed = editor();
+  const handlers = { ed, blocked: () => true, quoted: () => false, save() {}, resume() {},
+    uploading() {}, hint() {}, changed() {} };
+  writes.attach(owner, handlers);
+  writes.begin(owner, [{ el: editor(), setProgress() {} }], null);
+  writes.restore(owner.id, '恢复');
+  writes.write(owner, { kind: 'files', items: [{ kind: 'file', path: '/a.txt', previewToken: 'a', isImage: false }] });
+  const voice = { owner, range: new DictationRange('', { from: 0, to: 0 }), cancel() { writes.stop(voice); } };
+  writes.start(voice);
+  writes.write(owner, { kind: 'voice', voice, text: '最终', final: true });
+  const counts = () => [writes['waiting'].length, writes['voices'].size, writes['uploads'].size];
+  expect(counts()).toEqual([3, 1, 1]);
+  writes.purge(owner.id);
+  expect(counts()).toEqual([0, 0, 0]);
+  const other = { id: '其他' };
+  writes.attach(other, { ...handlers, ed: editor() });
+  writes.restore(other.id, '保留');
+  writes.purge(owner.id);
+  expect(writes['waiting'].map(entry => entry.owner.id)).toEqual([other.id]);
+});
+
 it('组字期间连续取消 100 次听写不积压，保留其他回执', () => {
   const writes = new DraftWrites(() => {}), owner = { id: '积压' }, ed = editor();
   writes.attach(owner, { ed, blocked: () => true, quoted: () => false, save() {}, resume() {},

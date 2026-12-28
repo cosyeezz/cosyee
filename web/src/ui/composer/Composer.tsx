@@ -204,7 +204,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const { onSend, onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, lock } = props;
   const ownerRef = useRef<DraftOwner>(null!);
   const [, refresh] = useReducer(n => n + 1, 0);
-  const disabled = props.disabled || !!lock || !!ownerRef.current?.inactive;
+  const actionDisabled = !!lock || !!ownerRef.current?.inactive;
+  const disabled = props.disabled || actionDisabled;
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRange = useRef<Range | null>(null);
   const composing = useRef(false);
@@ -262,7 +263,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     savedDraft.current = JSON.stringify(draft);
   }, [writes]);
   const scheduleDraft = useCallback(() => {
-    if (!ownerRef.current.id) return;
+    if (ownerRef.current.inactive || !ownerRef.current.id) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(saveDraftNow, DRAFT_DELAY_MS);
   }, [saveDraftNow]);
@@ -346,6 +347,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
    */
   const inputTarget = useRef<DictationSpan | undefined>(undefined);
   const afterChange = useCallback((skipHighlight = false, target?: DictationSpan) => {
+    if (ownerRef.current.inactive) return;
     const ed = editorRef.current;
     if (!ed) return;
     if (skipHighlight !== true && !composing.current) {
@@ -417,11 +419,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // ───────────── 选中回复：聚焦编辑区 / 追加文字 ─────────────
 
+  // 调用方可能在交接前缓存了 handle，不能沿用那次渲染的 disabled。
+  const isReadOnly = () => !!(latest.current.disabled || latest.current.lock || ownerRef.current?.inactive);
   useImperativeHandle(handleRef, () => ({
     sessionKey,
     appendText(text: string) {
       const ed = editorRef.current;
-      if (!ed || disabled) return;
+      if (!ed || isReadOnly()) return;
       if (isEditorEmpty(ed) && !writes.count(keyOf(ownerRef.current))) ed.innerHTML = '';
       ed.focus();
       if (text) {
@@ -443,7 +447,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     restoreRejectedText(sessionId, text, how) {
       const ed = editorRef.current;
       if (!ed || !sessionId || sessionId !== prevSessionRef.current || sessionId !== latest.current.sessionKey
-        || disabled || composing.current || (!how && !text.trim())) return false;
+        || isReadOnly() || composing.current || (!how && !text.trim())) return false;
       writes.restore(sessionId, text, how);
       return true;
     },
@@ -452,11 +456,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return !!ed && !isEditorEmpty(ed);
     },
     submit() {
-      send('next');
+      if (!isReadOnly()) send('next');
     },
     insertChips(chips) {
       const ed = editorRef.current;
-      if (!ed || disabled) return false;
+      if (!ed || isReadOnly()) return false;
       if (!chips.length) return true;
       const saved = savedRange.current ? savedRange.current.cloneRange() : null;
       if (isEditorEmpty(ed) && !writes.count(keyOf(ownerRef.current))) ed.innerHTML = '';
@@ -471,6 +475,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return true;
     },
     focusQuote(index: number) {
+      if (isReadOnly()) return;
       const ta = quotesRef.current?.querySelector<HTMLTextAreaElement>(
         `[data-quote-index="${index}"] .cz-composer__quote-reply`,
       );
@@ -481,7 +486,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         editorRef.current?.focus();
       }
     },
-  }), [disabled, afterChange, saveDraftNow, send, sessionKey]);
+  }), [afterChange, writes, send, sessionKey]);
 
   // 挂载及切换会话时恢复草稿：切走前先把当前内容写回旧会话，再读新会话的正文与引用；不抢焦点
   useLayoutEffect(() => {
@@ -503,6 +508,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         composing.current = false;
         inputTarget.current = undefined;
         owner.inactive = true;
+        setRewindOpen(false);
+        setSlash(null);
+        setPreview(null);
+        lastEsc.current = 0;
         refresh();
       },
       resume() {
@@ -532,7 +541,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     });
     return () => {
       const key = owner.id;
-      if (!key || !draftTimer.current || writes.deleted(key)) {
+      if (!key || owner.inactive || !draftTimer.current || writes.deleted(key)) {
         if (draftTimer.current) clearTimeout(draftTimer.current);
         draftTimer.current = null;
         detach();
@@ -1210,15 +1219,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </span>
               <QueueText text={q.text} />
               {!label && (
-                <button type="button" className="cz-queue__btn" title="中断当前任务，立即执行这条" disabled={!!lock} onMouseDown={keepFocus} onClick={() => props.onQueueSendNow?.(q.id)}>立即发送</button>
+                <button type="button" className="cz-queue__btn" title="中断当前任务，立即执行这条" disabled={actionDisabled} onMouseDown={keepFocus} onClick={() => props.onQueueSendNow?.(q.id)}>立即发送</button>
               )}
-              <button type="button" className="cz-queue__btn" title="撤回这条并放回输入框编辑" disabled={!!lock} onMouseDown={keepFocus} onClick={() => props.onQueueCancel?.(q.id)}>撤回编辑</button>
+              <button type="button" className="cz-queue__btn" title="撤回这条并放回输入框编辑" disabled={actionDisabled} onMouseDown={keepFocus} onClick={() => props.onQueueCancel?.(q.id)}>撤回编辑</button>
             </li>;
           })}
         </ul>
       )}
       <div className="cz-composer__boxwrap">
-      {props.rewindEnabled !== false && rewindOpen && props.rewindTargets && props.rewindTargets.length > 0 && (
+      {!disabled && props.rewindEnabled !== false && rewindOpen && props.rewindTargets && props.rewindTargets.length > 0 && (
         <RewindPicker
           items={props.rewindTargets}
           onPick={(id) => { setRewindOpen(false); props.onRewind?.(id); }}
@@ -1339,7 +1348,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               className="cz-composer__btn cz-composer__btn--stop"
               title="停止"
               aria-label="停止"
-              disabled={!!lock}
+              disabled={actionDisabled}
               onMouseDown={keepFocus}
               onClick={onInterrupt}
             >
@@ -1366,7 +1375,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               title={props.callActive ? '挂断' : '通话模式：像打电话一样实时对话，随时开口打断'}
               aria-label={props.callActive ? '挂断' : '通话模式'}
               aria-pressed={!!props.callActive}
-              disabled={!!lock}
+              disabled={actionDisabled}
               onMouseDown={keepFocus}
               onClick={props.onCall}
             >

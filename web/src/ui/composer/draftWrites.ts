@@ -95,6 +95,7 @@ export class DraftWrites {
   deleted(id: string) { return this.purged.has(id); }
   purge(id: string) {
     this.purged.add(id);
+    this.waiting = this.waiting.filter(entry => entry.owner.id !== id);
     this.uploads.delete(id);
     for (const voice of this.voices) if (voice.owner.id === id) voice.cancel();
     clearSessionDraft(id);
