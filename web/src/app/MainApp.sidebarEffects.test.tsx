@@ -27,7 +27,9 @@ import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
 import { MainApp, useDelegateModels, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
 
-vi.mock('../ui/evolve/EvolvePanel', () => ({ EvolvePanel: vi.fn((_props: EvolvePanelProps) => null) }));
+vi.mock('../ui/evolve/EvolvePanel', () => ({ EvolvePanel: vi.fn(({ focusTarget, initialTab }: EvolvePanelProps) => (
+  <div role="dialog" data-target={focusTarget} data-tab={initialTab} />
+)) }));
 
 // 只挂载主会话列，保留真实的 MainApp → Composer → UsageMeter 和账号快照订阅。
 vi.mock('../ui/layout/AppShell', () => ({ AppShell: vi.fn(({ main }: AppShellProps) => main) }));
@@ -390,9 +392,23 @@ describe('主会话轮末额度', () => {
     expect(side().workspaces).toHaveLength(1);
   });
 
-  it('授权失效后首次工作空间读取失败不显示失败页或提示', async () => {
+  it('完整列表先到，首次连上不补拉，重连只做一次侧栏刷新', async () => {
+    const link = network();
+    const read = vi.spyOn(api, 'workspaces');
+    await mount([claude()]);
+    expect(side().workspaces).toHaveLength(1);
+    read.mockClear();
+    await link(true, true);
+    expect(read).not.toHaveBeenCalled();
+    await link(false);
+    await link(true);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('授权失效后首次工作空间读取失败不提示，晚到的连接通知不补拉', async () => {
+    const link = network();
     let fail!: () => void;
-    vi.spyOn(api, 'workspaces').mockImplementationOnce(() => new Promise((_, reject) => {
+    const read = vi.spyOn(api, 'workspaces').mockImplementationOnce(() => new Promise((_, reject) => {
       fail = () => reject(Error('工作空间读取出错'));
     }));
     await mount([claude()], null, 'claude', false, true);
@@ -400,14 +416,22 @@ describe('主会话轮末额度', () => {
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({}, { status: 403 }));
     await act(async () => { await expect(api.bootstrap()).rejects.toThrow('授权已失效'); fail(); });
     expect(close).toHaveBeenCalled();
+    await link(true, true);
+    expect(read).toHaveBeenCalledTimes(1);
     expect(host.querySelector('.cz-app__fatal')).toBeNull();
     expect(host.textContent).not.toContain('工作空间读取出错');
   });
 
-  it('首次工作空间请求本身遇到网络错误仍显示启动失败页', async () => {
-    vi.spyOn(api, 'workspaces').mockRejectedValueOnce(new TypeError('首次读取失败'));
+  it.each(['在线', '断开'])('首次工作空间请求本身遇到网络错误仍显示启动失败页：%s', async mode => {
+    const link = network();
+    let fail!: () => void;
+    vi.spyOn(api, 'workspaces').mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new TypeError('首次读取失败'));
+    }));
     await mount([claude()], null, 'claude', false, true);
-    expect(host.querySelector('.cz-app__fatal')?.textContent).toContain('首次读取失败');
+    if (mode === '断开') await link(false);
+    await act(async () => { fail(); });
+    expect(host.querySelector('.cz-app__fatal')?.textContent ?? '').toContain('首次读取失败');
   });
 
   it.each(['普通错误', '在线 502', '在线 503', '在线 504', '在线 TypeError', '断开 503', '断开 TypeError'])('完整工作空间补拉失败保留列表，仅在线提示：%s', async mode => {
@@ -432,7 +456,8 @@ describe('主会话轮末额度', () => {
   }
 
   const modes = ['dock', 'full'];
-  const headerBack = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].header as ReactElement<{ back?: { onClick(): void } }>).props.back;
+  const restoredPanel = () => host.querySelector('[role="dialog"][data-tab="skills"][data-target="skill:review"]');
+  const headerBack = () => (vi.mocked(AppShell).mock.calls.at(-1)![0].header as ReactElement<{ back?: { onClick(): void } }> | null)?.props.back;
   async function pendingStage(mode: string, id: string, cwd = session.cwd) {
     const panel = await openPanel();
     let finish!: () => void;
@@ -441,7 +466,7 @@ describe('主会话轮末额度', () => {
     }));
     act(() => {
       if (mode === 'dock') panel.onStageDock!({ sessionId: id, cwd: null });
-      else panel.onOpenStageSession!(id, null);
+      else panel.onOpenStageSession!(id, null, 'skill:review');
     });
     return { finish, async exit(open: boolean) {
       if (open) expect(side().currentSessionId).toBe(id);
@@ -450,7 +475,12 @@ describe('主会话轮末额度', () => {
       if (mode === 'dock') {
         expect(vi.mocked(EvolvePanel).mock.calls.at(-1)![0].stageDock?.sessionId).toBe(open ? id : undefined);
         await act(async () => { panel.onClose(); });
-      } else if (open) await act(async () => { headerBack()!.onClick(); });
+        expect(host.querySelector('[role="dialog"]')).toBeNull();
+      } else if (open) {
+        expect(host.querySelector('[role="dialog"]')).toBeNull();
+        await act(async () => { headerBack()!.onClick(); });
+        expect(restoredPanel()).not.toBeNull();
+      }
       expect(side().evolveFocusId).toBeNull();
       expect(headerBack()).toBeUndefined();
     } };
@@ -483,7 +513,13 @@ describe('主会话轮末额度', () => {
       act(() => side().onDeleteSession({ ...session, id: deletedIds[0] }));
     }
     const stage = await pendingStage(mode, id);
+    const panel = host.querySelector('[role="dialog"]');
     await settle(order, stage.finish, remove);
+    if (order === '阶段先' && deletedIds.includes(id)) {
+      expect(panel).not.toBeNull();
+      if (mode === 'full') expect(restoredPanel()).not.toBeNull();
+      else expect(host.querySelector('[role="dialog"]')).toBe(panel);
+    }
     await stage.exit(!deletedIds.includes(id));
     expect(deletedIds).not.toContain(side().currentSessionId);
     if (target === '无剩余') expect(readLastSession()).toEqual({ id: side().currentSessionId, cwd: session.cwd, draft: true });
@@ -563,20 +599,46 @@ describe('主会话轮末额度', () => {
     expect(viewed.mock.calls).toEqual([['s3', session.cwd]]);
   });
 
-  it.each(modes)('移除外层工作空间不关闭阶段，退出后打开当前目录草稿 %s', async mode => {
+  it('外层会话不在索引时退出阶段恢复原模型和强度', async () => {
+    const composer = watchComposer();
+    await mount([claude()]); await tick(5000);
+    await emit({ t: 'session.focus', sessionId: 'outside', cwd: '/outside' });
+    const config = { engine: 'claude', model: 'opus', effort: 'high' } as const;
+    await emit({ t: 'session.config', sessionId: 'outside', config });
+    expect(composer().config).toMatchObject(config);
+    const stage = await pendingStage('full', 'a');
+    await act(async () => { stage.finish(); });
+    expect(composer().config.model).not.toBe(config.model);
+    await stage.exit(true);
+    expect(side().currentSessionId).toBe('outside');
+    expect(composer().config).toMatchObject(config);
+  });
+
+  const removalCases = modes.flatMap(mode => [true, false].map(remaining => ({ mode, remaining })));
+  it.each(removalCases)('移除外层工作空间不关闭阶段，退出后按剩余目录打开草稿 $mode 剩余=$remaining', async ({ mode, remaining }) => {
     const menu = vi.spyOn(workspaceMenu, 'WorkspaceMenu');
     const current = { path: session.cwd, name: 'mock' };
-    vi.spyOn(api, 'workspaces').mockResolvedValue({ current: session.cwd, list: [current, { path: '/other', name: 'other' }] });
-    vi.spyOn(api, 'removeWorkspace').mockResolvedValue({ current: session.cwd, list: [current] });
+    const other = { path: '/other', name: 'other' };
+    const stageDir = { path: '/stage', name: 'stage' };
+    vi.spyOn(api, 'workspaces').mockResolvedValue(remaining
+      ? { current: session.cwd, list: [current, other, stageDir] } : { current: other.path, list: [other] });
+    vi.spyOn(api, 'removeWorkspace').mockResolvedValue(remaining
+      ? { current: session.cwd, list: [current, stageDir] } : { current: null, list: [] });
     await mount([claude()], null); await tick(5000);
     const remove = menu.mock.calls.at(-1)![0].onRemove!;
     await emit({ t: 'session.focus', sessionId: 'other', cwd: '/other' });
     expect(side().currentSessionId).toBe('other');
-    const stage = await pendingStage(mode, 'a');
+    const stage = await pendingStage(mode, 'a', stageDir.path);
     await act(async () => { stage.finish(); });
     await act(async () => { remove('/other'); });
     await stage.exit(true);
-    expect(readLastSession()).toEqual({ id: side().currentSessionId, cwd: session.cwd, draft: true });
+    if (remaining) {
+      expect(menu.mock.calls.at(-1)![0].currentWorkspace).toBe(session.cwd);
+      expect(readLastSession()).toEqual({ id: side().currentSessionId, cwd: session.cwd, draft: true });
+    } else {
+      expect(side().currentSessionId).toBeNull();
+      expect(host.querySelector('.cz-app__empty')?.textContent).toContain('先打开一个文件夹');
+    }
   });
 
   const startupPaths = ['同目录置顶', '跨目录置顶', '恢复置顶', '上次草稿', '上次普通', '第一行', '空目录'];
@@ -613,18 +675,35 @@ describe('主会话轮末额度', () => {
     expect(side().currentSessionId).toBe('s2');
   });
 
-  it.each(['置顶读取中', '跨目录切换中'])('用户已选普通会话后启动不能覆盖：%s', async path => {
+  it.each(['置顶读取中', '置顶读取中有记忆', '核对中', '跨目录切换中'])('用户已选普通会话后启动不能覆盖：%s', async path => {
     const pin = { ...session, id: 'pin', cwd: '/other', pinned: 'manual' as const };
     let finish!: () => void;
-    if (path === '置顶读取中') vi.spyOn(api, 'pins').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([pin]); }));
+    const menu = vi.spyOn(workspaceMenu, 'WorkspaceMenu');
+    const set = vi.spyOn(api, 'setCurrentWorkspace').mockResolvedValue({ ok: true });
+    const sessions = vi.spyOn(api, 'sessions');
+    const last = { id: 'missing', cwd: session.cwd, draft: false };
+    if (path.startsWith('置顶读取中')) vi.spyOn(api, 'pins').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([pin]); }));
     else {
       vi.spyOn(api, 'pins').mockResolvedValue([pin]);
-      vi.spyOn(api, 'setCurrentWorkspace').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true }); }));
+      if (path === '核对中') sessions.mockResolvedValueOnce([session, { ...session, id: 's2' }])
+        .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve([]); }));
+      else set.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true }); }));
     }
-    await mount([claude()], {}, 'claude', false, true); await tick(5000);
+    await mount([claude()], {}, 'claude', false, true, path === '核对中' ? last : undefined); await tick(5000);
     await act(async () => { side().onSelectSession('s2'); });
+    // 选择会写入本地记忆；模拟另一标签页在启动读取前清除或改写它。
+    if (path === '置顶读取中') localStorage.removeItem('cz-last-session');
+    if (path === '置顶读取中有记忆') saveLastSession(last);
+    sessions.mockClear();
     await act(async () => { finish(); });
     expect(side().currentSessionId).toBe('s2');
+    expect(set.mock.calls).toEqual(path === '跨目录切换中' ? [[pin.cwd]] : []);
+    if (path === '跨目录切换中') {
+      // 从工作空间外的会话新建草稿，菜单显示的才是当前工作空间，而不是所选会话的目录。
+      await emit({ t: 'session.focus', sessionId: 'outside', cwd: '/outside' });
+      await act(async () => { side().onNewSession(); });
+      expect(menu.mock.calls.at(-1)![0].currentWorkspace).toBe(session.cwd);
+    } else expect(sessions).not.toHaveBeenCalled();
   });
 
   it.each(['第一行', '置顶', '删除切走'])('自动选中%s不作废在途阶段，退出阶段返回自动选中项', async mode => {
@@ -688,6 +767,34 @@ describe('主会话轮末额度', () => {
     await act(async () => { finish.get('b')!(); });
     expect(side().currentSessionId).toBe(mode === '返回退出' ? session.id : 'b');
     expect(side().evolveFocusId).toBe(mode === '返回退出' ? null : 'b');
+  });
+
+  it.each(['切换工作空间', '打开文件夹', '直接发送', '另开会话发送'])('阶段单查迟到不能接管新会话：%s', async mode => {
+    const menu = vi.spyOn(workspaceMenu, 'WorkspaceMenu');
+    const notice = vi.spyOn(proxy, 'ProxyLeakNotice');
+    const composer = watchComposer();
+    const next = { path: '/new', name: 'new' };
+    const current = { path: session.cwd, name: 'mock' };
+    vi.spyOn(api, 'workspaces').mockResolvedValue({ current: session.cwd, list: mode === '切换工作空间' ? [current, next] : [current] });
+    vi.spyOn(api, 'setCurrentWorkspace').mockResolvedValue({ ok: true });
+    vi.spyOn(api, 'pickWorkspace').mockResolvedValue({ workspace: next });
+    await mount([claude()], null, 'claude', mode === '直接发送'); await tick(5000);
+    if (mode === '直接发送') expect(side().currentSessionId).toBeNull();
+    const stage = await pendingStage('full', 'a');
+    await act(async () => {
+      const actions = menu.mock.calls.at(-1)![0];
+      if (mode === '切换工作空间') actions.onSelectWorkspace(next.path);
+      else if (mode === '打开文件夹') actions.onOpenFolder();
+      else if (mode === '直接发送') composer().onSend('你好', []);
+      else notice.mock.calls.at(-1)![0].onOptimize!('你好');
+    });
+    const selected = side().currentSessionId;
+    expect(selected).toBeTruthy();
+    if (mode.endsWith('发送')) expect(sends()).toMatchObject([{ sessionId: selected, text: '你好', isNew: true }]);
+    else expect(menu.mock.calls.at(-1)![0].currentWorkspace).toBe(next.path);
+    await act(async () => { stage.finish(); });
+    expect(side().currentSessionId).toBe(selected);
+    expect(headerBack()).toBeUndefined();
   });
 
   it.each(['删除', '关闭', '带提示', '无提示', '普通会话', '新建', '重置'])('阶段单查迟到不能接管页面：%s', async mode => {
