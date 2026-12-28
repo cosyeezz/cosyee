@@ -247,6 +247,16 @@ export class DotState {
     return true;
   }
 
+  // 与蓝点一起落盘。若用户查看后、交接库记账前断电，不能再点亮。
+  markHandoffUnread(id: string, key: string) {
+    const notices = this.store.state.handoffNotice ??= {};
+    if (notices[id] === key) return false;
+    notices[id] = key;
+    if (this.store.state.unread[id]) this.store.save();
+    else this.markUnread(id);
+    return true;
+  }
+
   /** 标记会话为未读（蓝点）。 */
   markUnread(id: string): void {
     if (this.store.state.unread[id]) return;

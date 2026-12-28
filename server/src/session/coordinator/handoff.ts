@@ -61,7 +61,7 @@ export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' |
   shutdownEpoch: number;
   accounts: boolean;
   compactFlows: ReadonlySet<string>;
-  dots: { markUnread(id: string): void };
+  dots: { markHandoffUnread(id: string, key: string): boolean };
   handoffPrefOf?(account: string): HandoffPref | null;
   onHandoffStarted?(account: string, pref: HandoffPref): void;
   trackSessionWork(id: string): () => void;
@@ -153,15 +153,30 @@ export class Handoff {
     }
   }
 
+  private readonly notices = new Map<string, Promise<void>>();
+
+  pendingNotices() {
+    if (this.notices.size) return Promise.all(this.notices.values()).then(() => {});
+  }
+
   private notice(record: HandoffRecord, emit = true) {
     const id = record.s;
     if (record.dismissed) return;
     this.lost.set(id, record.state === 'delivered' ? record.error! : '服务重启，交接已中断，请重新发起');
     if (record.notified) return;
-    this.p.dots.markUnread(id);
-    if (this.p.dual.local.handoffs.notified(record) && emit) {
-      this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
-    }
+    const key = `${record.id}:${record.version}`;
+    if (this.notices.has(key)) return;
+    const fresh = this.p.dots.markHandoffUnread(id, key);
+    const pending = this.p.sessionStore.idle().then(() => {
+      // 只按原版本更新；用户重选、取消或完成后的迟到回调无效。
+      this.p.dual.local.handoffs.notified(record);
+    }, () => { /* 未读未保存，下次启动补提醒 */ });
+    this.notices.set(key, pending);
+    void pending.then(() => this.notices.delete(key), () => {
+      this.notices.delete(key);
+      console.warn('交接提醒标记未保存，下次启动重试');
+    });
+    if (fresh && emit) this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
   }
 
   private interrupt(record: HandoffRecord) {

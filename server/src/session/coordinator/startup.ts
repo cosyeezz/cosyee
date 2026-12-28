@@ -172,7 +172,8 @@ export class Startup extends Recovery {
     if (this.closed) return;
     const { mailbox } = this.p.dual.local;
     this.recoveryStarted = true;
-    this.p.operations();
+    const notices = this.p.operations();
+    if (notices) await notices;
     // 单项接管失败时保留意图和现有扣，下一次同步按实际流程判断。
     this.drains.pendingFlows.clear();
     this.p.quota();

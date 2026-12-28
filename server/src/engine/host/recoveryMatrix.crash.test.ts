@@ -514,18 +514,52 @@ it('未读落盘失败不记提醒，下一宿主补发', async () => {
   const s = h.dual.local.handoffs;
   s.begin(source, 'r');
   await h.state.idle();
-  const idle = vi.spyOn(h.sessionStore, 'idle').mockRejectedValue(new Error('disk'));
-  h.manager.handoffs.recoverSaved();
-  await Promise.resolve();
-  await Promise.resolve();
+  const flush = vi.spyOn(h.state as unknown as { flush(): Promise<void> }, 'flush').mockRejectedValue(new Error('disk'));
+  await h.mainMailbox.start();
+  expect(h.state.lastSaveError?.message).toBe('disk');
   expect.soft(s.interrupted()[0]?.notified).toBeUndefined();
   const copy = f.crash();
-  idle.mockRestore();
+  flush.mockRestore();
+  h.state.save();
+  await h.state.idle();
   await h.close();
   h = boot(copy);
   const mark = vi.spyOn(h.dots, 'markUnread');
   await h.mainMailbox.start();
   expect(mark).toHaveBeenCalledWith(source);
+});
+
+it('未读落盘前立即发事件，迟到提醒不能覆盖取消、重选、重发和完成', async () => {
+  const h = boot(), s = h.dual.local.handoffs;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(h.sessionStore, 'idle').mockReturnValue(gate);
+  const event = vi.spyOn(h.manager.handoffs['p'], 'emit');
+  const rows = ['取消', '重选', '重发', '完成'].map(() => s.prepare(s.begin(randomUUID(), 'r'), 'note', target, 't')!);
+  h.manager.handoffs.recoverSaved();
+  for (const row of rows) expect(event).toHaveBeenCalledWith(row.s, expect.objectContaining({ t: 'handoff' }));
+  const expected = [s.advance(rows[0]!, 'cancelled'), s.retarget(rows[1]!, { ...target, model: 'next' }),
+    s.advance(rows[2]!, 'delivering'), s.advance(s.advance(rows[3]!, 'delivered')!, 'done', () => 'accepted')];
+  release();
+  await h.manager.handoffs.pendingNotices();
+  expect(rows.map(row => s.begin(row.s, 'r'))).toEqual(expected);
+});
+
+it('查看已落盘而提醒尚未记账时断电，不重新点亮', async () => {
+  let h = boot();
+  const s = h.dual.local.handoffs;
+  s.begin(source, 'r');
+  let copy = '';
+  const save = s.notified.bind(s);
+  vi.spyOn(s, 'notified').mockImplementation(record => { copy = f.crash(); return save(record); });
+  h.manager.handoffs.recoverSaved();
+  expect(h.dots.viewed(source)).toBe(true);
+  await h.manager.handoffs.pendingNotices();
+  await h.close();
+  h = boot(copy);
+  await h.mainMailbox.start();
+  expect(h.state.state.unread[source]).toBeUndefined();
+  expect(h.dual.local.handoffs.interrupted()[0]?.notified).toBe(true);
 });
 
 it('历史中断只显示最近一条，创建先后及同毫秒均确定', async () => {

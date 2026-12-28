@@ -39,7 +39,7 @@ export interface RecoveryPorts {
   send(id: string, cwd: string, text: string, config: SessionConfig): Promise<unknown>;
   acquire(id: string, cwd: string, config: SessionConfig): V2MainEngine;
   dropWriter(id: string, writer: string): void;
-  operations(): void;
+  operations(): void | Promise<void>;
   quota(): void;
   poll(): void;
   protectedGhost(id: string): boolean;
