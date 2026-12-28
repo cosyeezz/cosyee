@@ -1925,7 +1925,7 @@ export function MainApp() {
       pickStartup(latest.cwd, latest.id);
       finish();
     };
-    // 优先复用已加载或在途的会话列表核对上次会话是否存在，避免重复发一次 /api/sessions；找不到时再回退原请求
+    // 目录连续重拉时跟到最新请求结束，再从摘要索引和置顶读取目标。
     void verifySession(last.cwd, last.id).then(selectHit);
   }, [boot, pinsLoaded, wsLoaded, cwd, wsState.list, verifySession, outerSession, pickStartup, writeWorkspace, readPins, readSessions, workspaceRef]);
 

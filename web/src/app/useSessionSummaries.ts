@@ -110,10 +110,16 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     setState(next);
   }, []);
   const seq = useRef(0);
-  const pending = useRef(new Map<string, { ticket: number; removed?: Set<string> }>());
+  type Request = { ticket: number; removed?: Set<string>; waiters?: ((disconnected: boolean) => void)[] };
+  const pending = useRef(new Map<string, Request>());
   const buffered = useRef(new Map<string, Entry>());
   const beginDelete = useCallback(() => ++seq.current, []);
-  const inflight = useRef(new Map<string, Promise<void>>());
+  useEffect(() => {
+    if (!connected) for (const request of pending.current.values()) {
+      request.waiters?.forEach(done => done(true));
+      delete request.waiters;
+    }
+  }, [connected]);
   const [pinsLoaded, setPinsLoaded] = useState(false);
   const sessionsFor = useRef<string | null>(null);
   const env = useRef({ cwd, connected, flash });
@@ -129,9 +135,9 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     const keys = new Set([...latest.current.lists.keys(), ...pending.current.keys()]);
     for (const key of keys) {
       if (!key.startsWith('dir:') || dirs.has(key)) continue;
+      pending.current.get(key)?.waiters?.forEach(done => done(false));
       pending.current.delete(key);
       if (!pending.current.size) buffered.current.clear();
-      inflight.current.delete(key);
       commit(replaceList(latest.current, key, null, ++seq.current));
     }
   }, [dirs, wsLoaded, commit]);
@@ -161,7 +167,8 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
 
   const load = useCallback(async (key: string, read: () => Promise<SessionSummary[]>, dir?: string) => {
     const ticket = ++seq.current;
-    const request: { ticket: number; removed?: Set<string> } = { ticket };
+    // 旧请求可能永远不返回，核对者跟随该目录最新的一次读取。
+    const request: Request = { ticket, waiters: pending.current.get(key)?.waiters };
     pending.current.set(key, request);
     try {
       const rows = await read();
@@ -178,7 +185,7 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
       if (pending.current.get(key) === request) {
         pending.current.delete(key);
         if (!pending.current.size) buffered.current.clear();
-        inflight.current.delete(key);
+        request.waiters?.forEach(done => done(false));
         if (key === 'pins') setPinsLoaded(true);
       }
     }
@@ -186,9 +193,7 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const loadSessions = useCallback((dir: string | null) => {
     if (!dir) return;
     const key = directory(dir);
-    const request = load(key, () => api.sessions(dir), dir);
-    inflight.current.set(key, request);
-    return request;
+    return load(key, () => api.sessions(dir), dir);
   }, [load]);
   const loadPins = useCallback(() => load('pins', api.pins), [load]);
   const loadStageSessions = useCallback(() => { void load('stage', async () => (await api.evolveSkillOptSessions()).sessions); }, [load]);
@@ -198,8 +203,8 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     if (!pending.current.size) buffered.current.clear();
   }, []);
   const resetRequests = useCallback(() => {
+    for (const request of pending.current.values()) request.waiters?.forEach(done => done(false));
     pending.current.clear();
-    inflight.current.clear();
     cancelStage();
   }, [cancelStage]);
   const receive = useCallback((frame: SessionsChanged) => {
@@ -218,13 +223,16 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const preloaded = useCallback((dir: string) => {
     const key = directory(dir);
     if (latest.current.lists.has(key) && samePath(env.current.cwd, dir)) sessionsFor.current = dir;
-    return latest.current.lists.has(key) || inflight.current.has(key);
+    return latest.current.lists.has(key) || pending.current.has(key);
   }, []);
   const verifySession = useCallback(async (dir: string, id: string) => {
     const key = directory(dir);
     const hit = () => latest.current.lists.get(key)?.includes(id) ? latest.current.entries.get(id)?.summary : null;
-    if (!hit()) await inflight.current.get(key);
-    if (!hit()) await (inflight.current.get(key) ?? loadSessions(dir));
+    if (!pending.current.has(key) && !hit()) void loadSessions(dir);
+    for (let request = pending.current.get(key); request; request = pending.current.get(key)) {
+      const disconnected = await new Promise<boolean>(done => (request.waiters ??= []).push(done));
+      if (disconnected) break;
+    }
     return hit() ?? null;
   }, [loadSessions]);
   // 用于异步操作落地时选下一项；与渲染投影共用索引，包含本批刚写入的顺序和成员。
