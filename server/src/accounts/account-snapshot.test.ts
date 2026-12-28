@@ -318,7 +318,7 @@ describe('AccountSnapshotIndex', () => {
     const old = structuredClone(cx.observation.quota);
     expect(old).toMatchObject({ status: 'ok', checkedAt: 11, fetchedAt: 8 });
     const index = new AccountSnapshotIndex(state([cx]), { now: () => now });
-    const { value: _value, ...status } = old;
+    const { value: _value, ...status } = { ...old, bindingLost: true };
     expect(index.view(cx)?.quota).toEqual(status);
     cx.observation = mergeObservation('codex', cx.observation, { at: now, authMode: 'apiKey' });
     const changed = state([cx], 2);
@@ -350,7 +350,7 @@ describe('AccountSnapshotIndex', () => {
     const old = structuredClone(cx.observation.quota);
     expect(old).toMatchObject({ status: 'ok', checkedAt: 10, fetchedAt: 8 });
     const unknown = state([cx], 2);
-    const { value: _value, ...status } = old;
+    const { value: _value, ...status } = { ...old, bindingLost: true };
     expect(index.apply(event(unknown), unknown).upserts[0].quota).toEqual(status);
     cx.observation = mergeObservation('codex', cx.observation, { at: 20, login: { status: 'loggedOut' } });
     const out = state([cx], 3);

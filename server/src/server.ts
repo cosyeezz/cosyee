@@ -2243,7 +2243,7 @@ async function assembleServer(
     running,
     occupied,
     hostBlocked: id => (accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id)) !== undefined,
-    usage: (id, dir, signal, manual = false) => isIsolatedDir(dir, 'claude')
+    usage: (id, dir, signal, manual = false) => accountDb.placeOf({ family: 'claude', id }) === 'vm'
       ? fetchIsolatedClaudeQuota(vmBridge, id, manual, signal)
       : fetchUsage(dir, signal),
     balance: (id, dir, signal, manual = false) => kiro!.probeBalance(id, signal, manual, dir),

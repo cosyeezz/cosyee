@@ -15,7 +15,7 @@ import { isolatedBinding, quotaBinding } from './quota-binding.js';
 import { AccountCollector, type AccountCollectorDeps, type ClaudeQuotaRunner, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
-import { familyHasVmDirectory, outsideHost, ownsVmDirectory, vmAccountRoot } from './isolated.js';
+import { ownsVmDirectory, vmAccountRoot } from './isolated.js';
 import { kindOfRecord } from './record-kind.js';
 import { fullSample } from './account-observation.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
@@ -76,7 +76,7 @@ const roots = {
 const token = ({ family, id }: AccountKey) => `${family}:${id}`;
 type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 'removedAt' | 'identityHash'> & {
   binding?: string;
-  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place'>;
+  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place' | 'directoryPlace'>;
   kiro: boolean; hidden: boolean; observing?: AbortSignal; localChanged?: boolean;
 };
 type Sample = { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
@@ -143,11 +143,11 @@ export class AccountService implements AccountSnapshots {
     }
     deps.sources.claude.bindQuotaRunner?.((id, generation, caller, started) => {
       const row = this.current(id, generation);
-      if (!row || row.api || familyHasVmDirectory('claude', row.dir) || caller?.aborted) return Promise.resolve(false);
+      if (!row || row.api || row.place === 'vm' || (row.directoryPlace && row.directoryPlace !== row.place) || caller?.aborted) return Promise.resolve(false);
       return this.collector.subscriptionProbe(id, generation, signal => {
         started?.();
         const current = this.current(id, generation);
-        if (!current || current.api || familyHasVmDirectory('claude', current.dir)) return Promise.resolve(false);
+        if (!current || current.api || current.place === 'vm' || (current.directoryPlace && current.directoryPlace !== current.place)) return Promise.resolve(false);
         return this.collect({ family: 'claude', id }, generation, signal, false, true);
       }, caller);
     }, () => this.available());
@@ -293,7 +293,7 @@ export class AccountService implements AccountSnapshots {
     const old = this.targets.get(tag);
     // 同代改名、分组及观测提交不触发登录读取或重新检查 CLI。
     const binding = row.observation?.quotaBinding;
-    const origin = binding ? { family, id, dir: row.dir, api: row.api, place: row.place } : undefined;
+    const origin = binding ? { family, id, dir: row.dir, api: row.api, place: row.place, directoryPlace: row.directoryPlace } : undefined;
     if (removedAt === null && generation === old?.generation && disabled === old.disabled) {
       old.binding = binding;
       old.origin = origin;
@@ -318,7 +318,8 @@ export class AccountService implements AccountSnapshots {
     }
     this.collector.reconcile(key);
     const source = this.deps.sources[family];
-    if (removedAt !== null || disabled || !('observeStatus' in source || source.observeLocalLogin)) return;
+    if (removedAt !== null || disabled || (row.directoryPlace && row.directoryPlace !== row.place)
+      || !('observeStatus' in source || source.observeLocalLogin)) return;
     if (!initial && !old?.disabled && (row.hiddenIdentity || row.observation?.login.checkedAt != null)) return;
     this.seeds.set(tag, target);
     this.scheduleSeeds();
@@ -341,7 +342,7 @@ export class AccountService implements AccountSnapshots {
     if (!target?.origin || generation !== target.generation) return;
     const row = this.ready().view(key);
     if (!row || fullSample(row).sample.bindingLost) return;
-    if (target.origin.place === 'vm' && target.binding?.startsWith('vm:')) return;
+    if (!target.origin.directoryPlace && target.origin.place === 'vm' && target.binding?.startsWith('vm:')) return;
     if (quotaBinding(target.origin) === target.binding) return;
     this.deps.db.write([{ op: 'observe', key: { family, id }, generation, value: { at: Date.now(), quotaBinding: null } }]);
   }
@@ -381,7 +382,7 @@ export class AccountService implements AccountSnapshots {
       if (row?.generation === generation && row.removedAt === null && !row.disabled) return row;
     };
     const before = current();
-    if (!before) return false;
+    if (!before || (before.directoryPlace && before.directoryPlace !== before.place)) return false;
     this.verifyBinding(before);
     assertAccountAvailable(db, key);
     const lease = acquireAccountUse(db, key, 'collection');
@@ -409,7 +410,7 @@ export class AccountService implements AccountSnapshots {
       const { wallet, parseQuota } = accountSource(family);
       const observed = (o?.login.checkedAt ?? -1) > (before.observation?.login.checkedAt ?? -1);
       // 虚拟机停机时不读登录，与下面取不到额度一样不算失败，否则开机后还要等完退避才更新。
-      const offline = () => (!manual || immediate) && ownsVmDirectory(kindOfRecord(row), row.dir);
+      const offline = () => (!manual || immediate) && row.place === 'vm';
       if (o?.login.status !== 'loggedIn' || !parseQuota || (row.api && row.api.kind !== 'kiro')
           || (o.authMode === 'apiKey' && !wallet?.accepts(o))) return observed || offline();
       // 本机身份未能确认时，不用旧观测推断当前仍可采集。
@@ -417,10 +418,10 @@ export class AccountService implements AccountSnapshots {
       if (!observed && !wallet && (!('observeStatus' in source) || seed)) return offline();
       const { sample, at: fullAt } = fullSample(o);
       if (!immediate && !manual && !sample.bindingLost && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
-        return !('observeStatus' in source) || !!row.api || outsideHost(row.dir) || this.subscriptionCurrent(row);
+        return !('observeStatus' in source) || !!row.api || row.place === 'vm' || this.subscriptionCurrent(row);
       }
       if ('observeStatus' in source) {
-        const isolated = familyHasVmDirectory(family, row.dir);
+        const isolated = row.place === 'vm';
         // 没发请求不是失败，返回 true 避免采集器进入失败退避，放开后才能马上再查。
         if (!isolated && this.deps.hostBlocked?.(id)) return true;
         // 隔离订阅已由 observeStatus 异步核对登录，回包再异步核对身份。
@@ -614,7 +615,7 @@ export class AccountService implements AccountSnapshots {
   }
 
   private subscriptionCurrent(row: AccountRecord): boolean {
-    if (row.api || row.place === 'vm') return false;
+    if (row.api || row.place === 'vm' || (row.directoryPlace && row.directoryPlace !== row.place)) return false;
     const source = this.deps.sources.claude;
     try {
       if (row.observation?.login.status === 'loggedIn' && source.currentUsageGeneration(row.id) === row.generation) return true;
@@ -634,7 +635,7 @@ export class AccountService implements AccountSnapshots {
   private async fetch(row: AccountRecord, signal: AbortSignal, manual: boolean): Promise<Sample | null> {
     const { id, generation } = row;
     const started = Date.now();
-    const isolated = familyHasVmDirectory(row.family, row.dir);
+    const isolated = row.place === 'vm';
     // 没有发出请求，不记成失败，保留原来的额度
     if (!isolated && this.deps.hostBlocked?.(id)) return null;
     const vmDir = isolated && !row.api && row.dir;

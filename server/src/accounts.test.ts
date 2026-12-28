@@ -2255,6 +2255,7 @@ describe('Accounts', () => {
       kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
     accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
     const forbidden = [accounts.dirFor(api), accounts.dirFor(buddy), kiro.dir];
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     // 门面从数据库筛选同类行，不能调用管理器列表或打开其他类型的凭据。
     const list = vi.spyOn(accounts, 'list');
     const reads = vi.spyOn(fs, 'readFileSync');
@@ -3256,6 +3257,7 @@ describe('Accounts', () => {
     const readSpy = vi.spyOn(fs, 'readFileSync');
     try {
       loginFiles(base, 'u-cache-1', 'Alice');
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
       expect(accounts.isDefaultVisible()).toBe(true);
       const readsAfterFirst = readSpy.mock.calls.filter((c) => String(c[0]) === cjFile || String(c[0]) === credsFile).length;
       expect(readsAfterFirst).toBe(2);

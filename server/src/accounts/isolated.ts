@@ -40,6 +40,31 @@ export function familyHasVmDirectory(family: AccountFamily, dir: string | null |
   return MAIN_ENGINE_IDS.some(type => MAIN_ENGINES[type].family === family && supportsVm(type) && isIsolatedDir(dir, type));
 }
 
+export type DirectoryPlace = 'host' | 'vm' | 'invalid';
+
+/** 登记时解析别名，不把指向其他引擎或隔离根之外的链接当作合法隔离目录。 */
+export async function resolveDirectoryPlace(kind: AccountKind, dir: string): Promise<DirectoryPlace | undefined> {
+  if (/^[\\/]{2}/.test(dir)) return 'invalid';
+  try {
+    const real = normalizeDir(await fs.promises.realpath(dir));
+    const type = ACCOUNT_KIND_ENGINE[kind];
+    if (supportsVm(type)) {
+      const root = isolatedAccountsRoot(type);
+      const resolved = await fs.promises.realpath(root).catch(() => root);
+      if (pathKey(path.dirname(real)) === pathKey(normalizeDir(resolved))) {
+        const name = path.basename(real);
+        if (!isSafeId(name) || RESERVED_NAMES.has(name.toLowerCase()) || WIN_RESERVED_RE.test(name)) return 'invalid';
+        for (const p of [path.dirname(path.dirname(root)), path.dirname(root), root, real]) {
+          const stat = await fs.promises.lstat(p);
+          if (!stat.isDirectory() || stat.isSymbolicLink()) return 'invalid';
+        }
+        return 'vm';
+      }
+    }
+    return outsideHost(dir) || outsideHost(real) ? 'invalid' : 'host';
+  } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'invalid'; }
+}
+
 function checkRealDirOrMissing(p: string): boolean {
   try {
     const st = fs.lstatSync(p, { throwIfNoEntry: false });

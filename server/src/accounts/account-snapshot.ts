@@ -9,7 +9,6 @@ import {
 import type { AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
 import { kindOfRecord } from './record-kind.js';
 import type { TopologyAccount } from '../egress/topology.js';
-import { ownsVmDirectory } from './isolated.js';
 import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
 import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, type KiroRuntime } from './subagent-accounts.js';
@@ -116,7 +115,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
   if (removedAt === undefined) return;
   const maxRuns = natural(a.maxRuns);
   return {
-    ...keyOnly(a), place: a.place, label: text(a.label, 40) ?? '', dir: null, removedAt,
+    ...keyOnly(a), place: a.place, directoryPlace: a.directoryPlace, label: text(a.label, 40) ?? '', dir: null, removedAt,
     position: natural(a.position) ?? 0, createdAt: natural(a.createdAt) ?? 0, generation: natural(a.generation) ?? 0,
     identityHash: typeof a.identityHash === 'string' ? a.identityHash : undefined,
     hiddenIdentity: typeof a.hiddenIdentity === 'string' ? a.hiddenIdentity : undefined,
@@ -684,7 +683,7 @@ export class AccountSnapshotIndex {
       if (bridge) entry.unsupported = '桥接账号不能在虚拟机里使用';
       else if (!supportsVm(type)) entry.directOnly = '还不能在虚拟机里运行，只能直连';
       else {
-        const isolated = ownsVmDirectory(kind, this.#privateDirs.get(record));
+        const isolated = (record.directoryPlace ?? record.place) === 'vm';
         if ('topologyCheckPlace' in engine ? !row.place || isolated !== (row.place === 'vm') : !isolated) {
           entry.unsupported = '请重新添加账号，在虚拟机里登录';
         }

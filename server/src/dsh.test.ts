@@ -822,7 +822,7 @@ describe('DshAccounts', () => {
     const broadcast = vi.fn();
     const service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast,
       families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
-      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: source, pi: source, codebuddy: source, dsh: acc },
+      sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false }, agy: source, codex: source, pi: source, codebuddy: source, dsh: acc },
       usage: async () => null, record: vi.fn(), balance: async () => null, cleanupKiro: async () => 'retry' });
     const refresh = () => acc.refreshSnapshot(key.id, db.get(key)!.generation, new AbortController().signal);
     const view = () => service.snapshot().rows.find(r => r.id === key.id)!;

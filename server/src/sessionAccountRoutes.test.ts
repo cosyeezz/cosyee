@@ -48,7 +48,7 @@ function makeSnapshots(store: StateStore) {
   snapshots = new AccountService({
     db: store.accountDb, scheduler,
     sources: {
-      claude: { isLoggingIn: () => false, observeStatus: async () => false },
+      claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
       agy: source, codex: source, pi: source, dsh: source, codebuddy: source,
     },
     families: () => ({ claude: state, agy: state, codex: state, pi: state, dsh: state,

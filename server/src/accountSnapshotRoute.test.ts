@@ -85,7 +85,7 @@ it('轮末按会话绑定分账号、分引擎采集；拒绝未知、未登录�
   const record = vi.fn();
   const accounts = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
     families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
-    sources: { claude: { isLoggingIn: () => false, observeStatus: async () => true }, agy: source, codex: source,
+    sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => true }, agy: source, codex: source,
       pi: source, codebuddy: source, dsh: source }, usage, record, balance: async () => null, cleanupKiro: async () => 'retry' });
   const generation = (id: string) => db.get({ ...key, id })?.generation;
   const wire = wireQuota(accounts, () => true, generation, session => ({ engine: session === 'local' ? 'claude' : session,

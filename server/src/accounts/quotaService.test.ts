@@ -187,6 +187,8 @@ it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败'
 
 function fixture(vm = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-quota-synthetic-'));
+  expect(path.dirname(root)).toBe(path.resolve(os.tmpdir()));
+  expect(path.basename(root)).toMatch(/^cosyee-quota-synthetic-/);
   vi.stubEnv('COSYEE_HOME', root);
   const db = new AccountDatabase({ file: ':memory:' });
   const scheduler = new Scheduler({ now: Date.now });
@@ -327,6 +329,20 @@ it('登记时识别指向隔离目录的别名，不给本机绑定', async () =
   const row = () => db.get({ ...key, id: 'alias' })!;
   await vi.waitFor(() => expect(row().place).toBe('vm'));
   expect(quotaBinding(row())).toBeUndefined();
+});
+
+it('别名实际归属与明确选择冲突时保留位置，拒绝换号和采集', async () => {
+  const { dir, db, main, quota, usage } = await subscription('隔离');
+  const alias = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'conflict');
+  fs.mkdirSync(path.dirname(alias), { recursive: true });
+  fs.symlinkSync(dir, alias, 'junction');
+  const target = { ...key, id: 'conflict' };
+  db.write([{ op: 'add', family: target.family, place: 'host', account: { id: target.id, dir: alias, label: '', createdAt: 1 } }]);
+  await vi.waitFor(() => expect(db.get(target)).toMatchObject({ place: 'host', directoryPlace: 'vm' }));
+  expect(main.validateTarget(target.id).ok).toBe(false);
+  expect(quotaBinding(db.get(target)!)).toBeUndefined();
+  expect((await quota.get(target, { refresh: true })).querySucceeded).toBe(false);
+  expect(usage).toHaveBeenCalledOnce();
 });
 
 it('隔离完整采集恢复推荐，凭据续期后复核失效', async () => {

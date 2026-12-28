@@ -588,7 +588,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
     const service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
       families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
-      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: acc, pi: source, codebuddy: source, dsh: source },
+      sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false }, agy: source, codex: acc, pi: source, codebuddy: source, dsh: source },
       usage: async () => null, record: vi.fn(), balance: async () => null, cleanupKiro: async () => 'retry' });
     return { service, scheduler };
   }

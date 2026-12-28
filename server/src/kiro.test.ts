@@ -1358,7 +1358,7 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     const service = new AccountService({ db, scheduler, onGenerationChange, broadcast: vi.fn(), running: () => 0, occupied: () => false,
       families: () => ({ claude: state, agy: state, codex: state, dsh: state, pi: state,
         codebuddy: { ...state, localImport: { available: false, added: false, nickname: null } } }),
-      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: source, dsh: source, pi: source, codebuddy: source },
+      sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false }, agy: source, codex: source, dsh: source, pi: source, codebuddy: source },
       usage: async () => null, balance: async () => null, record: vi.fn(), cleanupKiro: async () => 'retry' });
     try {
       const original = 'first@example.test';

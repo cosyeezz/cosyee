@@ -711,7 +711,10 @@ export class Accounts {
   }
 
   private isStoredLoggedIn(a: Pick<StoredAccount, 'id' | 'dir'>): boolean {
-    const meta = this.record(a.id)?.api;
+    const row = this.record(a.id);
+    if (row?.directoryPlace && row.directoryPlace !== row.place) return false;
+    if (row?.place === 'vm') return row.observation?.login.status === 'loggedIn' && row.api?.kind !== 'kiro';
+    const meta = row?.api;
     if (!meta) {
       if (readApiConfig(a.dir)) return false;
       return buildLocalInfo(null, readClaudeJson(a.dir), readJson(path.join(a.dir, '.credentials.json'))).loggedIn;
@@ -735,7 +738,7 @@ export class Accounts {
       if (a.id === excludeId) continue;
       if (!this.placed(a.id)) continue;
       if (this.deps.store.isAccountDisabled('claude', a.id)) continue;
-      if (!fs.existsSync(a.dir)) continue;
+      if (this.db.placeOf(claudeKey(a.id)) !== 'vm' && !fs.existsSync(a.dir)) continue;
       if (opts?.subscriptionOnly && this.isApi(a.id)) continue;
       if (!this.isStoredLoggedIn(a)) continue;
       return { id: a.id, dir: a.dir };
@@ -810,7 +813,8 @@ export class Accounts {
         default: return;
       }
     }
-    if (!row.identityHash || outsideHost(id === DEFAULT_ID ? baseClaudeHome() : row.dir)) return;
+    if (!row.identityHash || row.place === 'vm' || (row.directoryPlace && row.directoryPlace !== row.place)
+      || (id === DEFAULT_ID && outsideHost(baseClaudeHome()))) return;
     const hash = claudeIdentityHash(id === DEFAULT_ID ? null : row.dir);
     return hash === row.identityHash ? row.generation : undefined;
   }
@@ -883,7 +887,7 @@ export class Accounts {
       login: { status: loggedIn ? 'loggedIn' : 'loggedOut',
         ...(info.loggedIn || !verified ? { expiresAt: info.loginExpiresAt } : {}) },
     } });
-    if (!fresh.api && !this.noHost(dir) && (loggedIn || previous?.resetProbe)) {
+    if (!fresh.api && fresh.place !== 'vm' && (loggedIn || previous?.resetProbe)) {
       const enabled = readResetProbeEnabled(dir ?? baseClaudeHome());
       const status = changedIdentity
         ? { enabled, state: 'idle' as const, window: '5h' as const }
@@ -930,7 +934,9 @@ export class Accounts {
   validateTarget(id: string): { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string } {
     const dir = this.dirFor(id);
     if (dir === undefined) return { ok: false, code: 404, error: '账号不存在' };
-    if (dir && !fs.existsSync(dir)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
+    const row = this.record(id);
+    if (row?.directoryPlace && row.directoryPlace !== row.place) return { ok: false, code: 400, error: '账号目录与运行位置不符' };
+    if (dir && row?.place !== 'vm' && !fs.existsSync(dir)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
     if (this.deps.store.isAccountDisabled('claude', id)) return { ok: false, code: 400, error: '该账号已停用' };
     if (this.isLoggingIn(id)) return { ok: false, code: 400, error: '该账号正在登录' };
     if (this.isVmKiroAccount(id)) return { ok: false, code: 400, error: VM_KIRO_ONLY };
@@ -942,6 +948,7 @@ export class Accounts {
   isVmKiroAccount(id: string): boolean {
     const row = this.record(id);
     if (row?.api?.kind !== 'kiro') return false;
+    if (row.place === 'vm' || row.directoryPlace === 'vm') return true;
     const kiro = readApiConfig(row.dir)?.kiro;
     return !!kiro && isVmKiro(kiro);
   }
@@ -952,7 +959,9 @@ export class Accounts {
     try { assertAccountAvailable(this.db, claudeKey(id)); } catch { return null; }
     if (id === DEFAULT_ID) return this.isDefaultVisible() ? { id, dir: null } : null;
     const dir = row.dir;
-    if (!dir || !fs.existsSync(dir)) return null;
+    if (!dir || (row.directoryPlace && row.directoryPlace !== row.place)) return null;
+    if (row.place === 'vm') return this.isStoredLoggedIn({ id, dir }) ? { id, dir } : null;
+    if (!fs.existsSync(dir)) return null;
     if (row.api) {
       const cfg = this.resolveApi(id, dir);
       if (!cfg || (cfg.kiro && isVmKiro(cfg.kiro))
@@ -988,7 +997,7 @@ export class Accounts {
     const now = Date.now();
     const c = this.usableCache.get(id);
     if (c && now - c.at < USABLE_TTL_MS) return c.ok;
-    const ok = dir === null ? this.isDefaultVisible() : fs.existsSync(dir) && this.isStoredLoggedIn({ id, dir });
+    const ok = dir === null ? this.isDefaultVisible() : (this.db.placeOf(claudeKey(id)) === 'vm' || fs.existsSync(dir)) && this.isStoredLoggedIn({ id, dir });
     this.usableCache.set(id, { ok, at: now });
     return ok;
   }
@@ -1189,8 +1198,8 @@ export class Accounts {
 
   private listMetadata() {
     const { groups, accounts } = this.db.snapshot();
-    const metadata = new Map<string, AccountApi>();
-    for (const row of accounts) if (row.family === 'claude' && row.api) metadata.set(row.id, row.api);
+    const metadata = new Map<string, AccountRecord>();
+    for (const row of accounts) if (row.family === 'claude') metadata.set(row.id, row);
     return { groups, metadata };
   }
 
@@ -1209,8 +1218,13 @@ export class Accounts {
     const view = dedupe ? null : this.listMetadata();
     const groups = view?.groups ?? {};
     const items = this.s.list.map((a) => {
-      const meta = view ? view.metadata.get(a.id) : this.record(a.id)?.api;
-      const entry = this.listApiInfo(a.dir, meta, readApiConfig(a.dir), view?.groups);
+      const row = view ? view.metadata.get(a.id) : this.record(a.id);
+      if (row && (row.place === 'vm' || (row.directoryPlace && row.directoryPlace !== row.place))) {
+        const info = buildLocalInfo(null, null, null);
+        info.loggedIn = row.place === 'vm' && (!row.directoryPlace || row.directoryPlace === row.place) && row.observation?.login.status === 'loggedIn';
+        return { a, api: null, info };
+      }
+      const entry = this.listApiInfo(a.dir, row?.api, readApiConfig(a.dir), view?.groups);
       return entry ? { a, ...entry } : { a, api: null, info: subscriptionInfo(a.dir) };
     });
     return this.partitionRows(def, items, groups);
@@ -1221,7 +1235,7 @@ export class Accounts {
     const [def, items] = await Promise.all([
       localInfoAsync(null),
       mapLimited([...this.s.list], 8, async (a) => {
-        const entry = this.listApiInfo(a.dir, metadata.get(a.id), await readApiConfigAsync(a.dir), groups);
+        const entry = this.listApiInfo(a.dir, metadata.get(a.id)?.api, await readApiConfigAsync(a.dir), groups);
         return entry ? { a, ...entry } : { a, api: null, info: await localInfoAsync(a.dir, null) };
       }),
     ]);
@@ -1370,7 +1384,7 @@ export class Accounts {
         if (e.id === apiDef) e.delegateDefault = true;
       } else {
         if (e.id === claudeDef) e.delegateDefault = true;
-        if (e.loggedIn && !this.noHost(this.dirFor(e.id))) e.resetProbe = this.resetProbe.statusOf(e.id);
+        if (e.loggedIn && this.db.placeOf(claudeKey(e.id)) !== 'vm') e.resetProbe = this.resetProbe.statusOf(e.id);
       }
       const lt = this.lastTests.get(e.id);
       if (lt) e.lastTest = { ...lt };
