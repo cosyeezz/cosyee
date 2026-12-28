@@ -87,7 +87,7 @@ export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' |
 export class Handoff {
   constructor(private readonly p: HandoffPorts) {}
   readonly active = new Map<string, ActiveHandoff>();
-  readonly lost = new Set<string>();
+  readonly lost = new Map<string, string>();
   format?: (id: string, text: string, toId: string, msgId: string) => string;
   mail?: (msgId: string) => HandoffMail;
 
@@ -120,12 +120,14 @@ export class Handoff {
       // 先撤运行器的整理占位，再由流程并集决定是否放行队首。
       this.p.runners.get(id)?.clearHeldForRestart('handoff');
     }
-    this.p.coordinator.syncFlowHolds(id);
+    if (!active.recovered || !this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.syncFlowHolds(id);
     active.wake?.();
     if (!info) return; // 会话已删除或服务正在关闭
-    if (info !== active.info) this.p.emit(id, { t: 'handoff', sessionId: id, info });
+    if (info !== active.info && !(info.state === 'failed' && active.record?.notified && !active.record.dismissed)) {
+      this.p.emit(id, { t: 'handoff', sessionId: id, info });
+    }
     active.info = info;
-    if (this.p.shuttingDown || this.p.coordinator.isDraining(id) || this.p.coordinator.isHolding(id)) return;
+    if (this.p.shuttingDown || (active.recovered && this.p.dual.local.mailbox.isIsolated(id)) || this.p.coordinator.isDraining(id) || this.p.coordinator.isHolding(id)) return;
     // 交接期间的消息仍在原队列。失败时委派结果也仍处于 pending，沿原有路径补投。
     this.p.coordinator.recovery.releaseRecovery(id);
     void this.p.flushPending(id, { allowSpawn: true });
@@ -137,40 +139,77 @@ export class Handoff {
     active.record = record;
   }
 
-  private accepted(record: HandoffRecord) {
-    return this.p.dual.local.mailbox.messageState(record.targetS!, record.messageId!) !== 'absent';
+  private takeOver(id: string, active: ActiveHandoff) {
+    active.jobs.beginWrapUp();
+    this.active.set(id, active);
+    try {
+      this.p.changed(id, active.cwd);
+      if (!this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.takeFlow(id, 'handoff');
+      this.lost.delete(id);
+    } catch (error) {
+      this.active.delete(id);
+      active.jobs.endWrapUp();
+      throw error;
+    }
+  }
+
+  private notice(record: HandoffRecord, emit = true) {
+    const id = record.s;
+    if (record.dismissed) return;
+    this.lost.set(id, record.state === 'delivered' ? record.error! : '服务重启，交接已中断，请重新发起');
+    if (record.notified) return;
+    this.p.dots.markUnread(id);
+    if (this.p.dual.local.handoffs.notified(record) && emit) {
+      this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
+    }
+  }
+
+  private interrupt(record: HandoffRecord) {
+    const { store, mailbox } = this.p.dual.local, id = record.s;
+    if (mailbox.isIsolated(id)) return;
+    this.notice(record);
+    // 整理前断电时仍有原回合，须让续跑先占系统头。
+    const wake = !store.hasAnyInflight(id);
+    this.p.coordinator.takeFlow(id, 'handoff', wake);
+    if (wake) this.p.coordinator.recovery.releaseRecovery(id);
   }
 
   recoverSaved() {
-    const { handoffs, store } = this.p.dual.local;
-    for (const id of handoffs.interrupted()) this.lost.add(id);
-    const actions = handoffs.recover((id, writer) => this.dropHandoffTurn(id, writer), record => this.accepted(record), this.active);
+    const { handoffs, store, mailbox } = this.p.dual.local;
+    const { recovery } = this.p.coordinator;
+    const actions = handoffs.recover((id, writer) => {
+      try { this.dropHandoffTurn(id, writer); }
+      catch (error) { recovery.isolate(id, error); return false; }
+    }, record => handoffs.accepted(record), this.active);
+    for (const record of handoffs.interrupted()) {
+      if (this.active.has(record.s) || this.lost.has(record.s) && record.notified) continue;
+      try { this.interrupt(record); }
+      catch (error) { recovery.isolate(record.s, error); }
+    }
     for (const { action, record } of actions) {
       const id = record.s;
-      if (action === 'interrupt') {
-        if (!record.dismissed && !this.lost.has(id)) {
-          this.lost.add(id);
-          this.p.dots.markUnread(id);
-          this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
+      try {
+        if (action === 'interrupt') {
+          if (record.state !== 'interrupted') this.interrupt(record);
+          continue;
         }
-        this.p.coordinator.takeFlow(id, 'handoff', !store.hasAnyInflight(id));
-        if (!store.hasAnyInflight(id)) this.p.coordinator.recovery.releaseRecovery(id);
-        continue;
-      }
-      const cwd = store.get(id)?.cwd ?? this.p.cwdOf.get(id);
-      if (!cwd) throw new Error('交接来源目录不可用');
-      const jobs = this.p.jobsFor(id);
-      jobs.beginWrapUp();
-      const active: ActiveHandoff = { jobs, cwd, recovered: true, writerEnded: true, record, info: { state: 'preparing' } };
-      this.active.set(id, active);
-      this.p.changed(id, cwd);
-      this.p.coordinator.takeFlow(id, 'handoff');
-      void this.deliverSaved(id, active);
+        // 补登记只传递工作区标识，不在来源目录启动进程。
+        const cwd = store.get(id)?.cwd ?? this.p.cwdOf.get(id) ?? mailbox.opening(record.targetS!)?.cwd ?? store.get(record.targetS!)?.cwd;
+        if (!cwd) {
+          const failed = record.error ? record : handoffs.confirmationFailed(record, '交接说明已送达，缺少工作区信息，恢复后会自动完成');
+          if (failed) this.interrupt(failed);
+          continue;
+        }
+        const active: ActiveHandoff = { jobs: this.p.jobsFor(id), cwd, recovered: true, writerEnded: true, record, info: { state: 'preparing' } };
+        this.takeOver(id, active);
+        void this.deliverSaved(id, active);
+      } catch (error) { recovery.isolate(id, error); }
     }
   }
 
   progress(id: string): HandoffProgress | null {
-    return this.active.get(id)?.info ?? (this.lost.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null);
+    const error = this.lost.get(id);
+    return this.active.get(id)?.info ?? (error ? { state: 'failed', error } : null);
   }
 
   clearLostHandoff(id: string) {
@@ -200,23 +239,13 @@ export class Handoff {
         info: { state: 'preparing' }, recovered: true, writerEnded: true, writerMessageId: data.writer,
         msgId: data.msgId, toId: data.toId, notifications: data.notifications,
       };
-      this.active.set(id, active);
-      this.p.changed(id, active.cwd);
-      this.p.coordinator.takeFlow(id, 'handoff');
+      this.takeOver(id, active);
       if (action === 'confirm') this.handoffDelivery(id, data.msgId!, data.toId!);
       else if (mail && typeof mail === 'object') this.failHandoff(id, active, mail.error);
       return;
     }
-    if (step !== 'lost') {
-      const saved = this.p.dual.local.handoffs;
-      saved.failWriting(saved.begin(id, 'legacy'), 'interrupted');
-      this.p.dots.markUnread(id);
-    }
-    store.finishIntent(id, 'handoff');
-    this.lost.add(id);
-    this.p.coordinator.takeFlow(id, 'handoff', !store.hasAnyInflight(id));
-    // 整理前断电时仍有原回合，须让续跑先占系统头，不能先放普通队列。
-    if (!store.hasAnyInflight(id)) this.p.coordinator.recovery.releaseRecovery(id);
+    const saved = this.p.dual.local.handoffs;
+    this.interrupt(saved.interruptLegacy(id, step === 'lost', () => store.finishIntent(id, 'handoff')));
   }
 
   /** 断电时没做完的整理回合直接丢掉：续跑可能再新建一个会话。 */
@@ -234,6 +263,13 @@ export class Handoff {
   }
 
   failHandoff(id: string, active: ActiveHandoff, error: string): void {
+    if (active.record?.state === 'delivered' && this.active.get(id) === active) {
+      this.lost.set(id, error);
+      try {
+        const failed = this.p.dual.local.handoffs.confirmationFailed(active.record, error);
+        if (failed) this.notice(failed, false);
+      } catch (cause) { this.p.coordinator.recovery.backgroundFailure(id, cause); }
+    }
     this.endHandoff(id, active, { state: 'failed', error });
   }
 
@@ -279,15 +315,21 @@ export class Handoff {
   private async registerTarget(kind: 'send' | 'handoff', from: string | undefined, to: string, cwd: string, text: string | undefined, record?: HandoffRecord) {
     const { sessionStore } = this.p;
     const target = record?.target;
+    let damaged = false;
     if (target) {
+      // 即使配置已落盘也要区分损坏与已消费，前者不能销毁唯一可读副本。
+      let config: SessionConfig | undefined;
+      try { config = this.p.dual.local.store.inputState(to, record.messageId!).item?.meta?.config as SessionConfig | undefined; }
+      catch (error) {
+        this.p.coordinator.recovery.isolate(to, error);
+        damaged = true;
+      }
       const binding = sessionStore.binding(to);
       if (binding.engine === target.engine && !binding.accountId) {
         sessionStore.bind(to, { ...binding, engine: target.engine, accountId: target.account });
       }
       if (binding.engine === target.engine && !sessionStore.configOf(to) && (!binding.accountId || binding.accountId === target.account)) {
         // 首条原件带有校验后实际选用的强度（包括动态模型缺省值）。
-        const item = this.p.dual.local.store.inputState(to, record.messageId!).item;
-        const config = item?.meta?.config as SessionConfig | undefined;
         sessionStore.setConfig(to, config ?? { engine: target.engine, model: target.model, effort: target.effort ?? defaultMainEffort(target.engine) });
       }
     }
@@ -303,6 +345,7 @@ export class Handoff {
     try { this.p.created(to, cwd); }
     catch (error) { if (record) throw error; }
     if (record) await sessionStore.idle();
+    return damaged;
   }
 
   private async deliverSaved(id: string, active: ActiveHandoff): Promise<SwitchAccountResult> {
@@ -314,7 +357,7 @@ export class Handoff {
       active.msgId = msgId;
       active.toId = toId;
       active.pending = undefined;
-      if (record.state !== 'delivered' && !this.accepted(record)) {
+      if (record.state !== 'delivered' && !handoffs.accepted(record)) {
         if (record.lastTurnId !== handoffs.lastTurn(id)) {
           handoffs.advance(record, 'interrupted');
           throw new Error('原会话已有新回合');
@@ -325,19 +368,19 @@ export class Handoff {
         const text = this.format?.(id, record.description!, toId, msgId) ?? record.description!;
         await this.p.deliver({ toId, msgId, handoffFrom: id, handoff: record.target!, text,
           createCwd: active.cwd, mode: 'next', source: 'peer' });
-        if (!this.accepted(record)) throw new Error('交接说明未送达');
+        if (!handoffs.accepted(record)) throw new Error('交接说明未送达');
       }
       if (record.state !== 'delivered') {
         const sent = handoffs.advance(record, 'delivered');
         if (!sent) throw new Error('交接已取消');
         active.record = record = sent;
       }
-      await this.registerTarget('handoff', id, toId, active.cwd, record.description, record);
+      const damaged = await this.registerTarget('handoff', id, toId, active.cwd, record.description, record);
       if (this.p.shuttingDown || this.active.get(id) !== active) throw new Error('交接已取消');
       const pending = active.jobs.pendingNotifications();
       active.notifications ??= (record.notifications ?? []).flatMap(ref => pending.filter(({ n }) =>
         ref.resultId ? n.resultId === ref.resultId : n.conversationId === ref.conversationId && n.toolUseId === ref.toolUseId).map(({ n }) => n));
-      await this.confirm(id, active, toId);
+      await this.confirm(id, active, toId, damaged);
       if (active.info.state === 'failed') return { ok: false, code: 409, error: active.info.error ?? '交接确认未能保存，请重启后重试' };
       return { ok: true };
     } catch {
@@ -345,7 +388,7 @@ export class Handoff {
       // 受理之后的异常不撤销投递；查不清时也保留原编号，下次先核对信箱。
       let error = '交接确认未能保存，请重启后重试';
       try {
-        if ((record.state === 'prepared' || record.state === 'delivering') && toId && msgId && !this.accepted(record)) {
+        if ((record.state === 'prepared' || record.state === 'delivering') && toId && msgId && !handoffs.accepted(record)) {
           error = record.error ?? '交接说明投递失败，请重试。';
           handoffs.advance(record, 'failed');
         }
@@ -367,12 +410,12 @@ export class Handoff {
     return this.confirm(id, active, newSessionId);
   }
 
-  private confirm(id: string, active: ActiveHandoff, newSessionId: string) {
+  private confirm(id: string, active: ActiveHandoff, newSessionId: string, damaged = false) {
     active.jobs.ackNotification(active.notifications ?? [], newSessionId);
     // 确认落盘和整理轮结束都完成后，才能放行原会话。
     active.finishing = active.jobs.flushPersist().then(() => {
       if (this.p.shuttingDown || this.active.get(id) !== active) return;
-      if (active.record && !this.p.dual.local.handoffs.advance(active.record, 'done')) throw new Error('交接已取消');
+      if (active.record && !this.p.dual.local.handoffs.advance(active.record, 'done', damaged)) throw new Error('交接已取消');
       active.finishing = undefined;
       this.endHandoff(id, active, { state: 'done', newSessionId });
     }).catch(() => {
@@ -538,7 +581,7 @@ export class Handoff {
         try {
           this.clearLostHandoff(id);
           // 此请求已独占 active，重复发起只会并入，残留 writing 没有在跑的整理轮。
-          saved = store.reusable(id, store.lastTurn(id) ?? '', { accepted: record => this.accepted(record) });
+          saved = store.reusable(id, store.lastTurn(id) ?? '', store);
           active.record = saved ?? store.begin(id, randomUUID());
         } catch { throw new Error('交接记录未能保存，请重新发起交接。'); }
         this.holdHandoffQueue(id, active);

@@ -2,14 +2,15 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import type { DelegateNotification, HandoffChoice } from '@cosyee/shared';
+import { isMainEngineId, type DelegateNotification, type HandoffChoice } from '@cosyee/shared';
+import { DamagedRecord, notices, object, optionalText, text } from '../../engine/shared/persisted.js';
 
 type Kind = 'handoff' | 'idle' | 'engine-switch';
 const states = ['writing', 'prepared', 'delivering', 'delivered', 'done', 'failed', 'cancelled', 'interrupted'] as const;
 type State = typeof states[number];
 type Target = HandoffChoice & { engine: NonNullable<HandoffChoice['engine']> };
 type Notice = Pick<DelegateNotification, 'conversationId' | 'toolUseId' | 'resultId'>;
-type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; error?: string; dismissed?: boolean };
+type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; error?: string; dismissed?: boolean; notified?: boolean };
 type Mail = 'pending' | 'done' | { error: string } | undefined;
 
 /** 仅供旧 operations 未完成意图使用；没有说明可重投。 */
@@ -46,7 +47,15 @@ const errors = {
 function decode(row: Row): HandoffRecord {
   const state = row.state as State;
   const data: Data = JSON.parse(String(row.data));
-  if (!states.includes(state) || !data || typeof data !== 'object' || Array.isArray(data)) throw new Error('交接记录损坏');
+  const saved = state === 'prepared' || state === 'delivering' || state === 'delivered';
+  if (!states.includes(state) || !object(data) || !optionalText(data.writer) || !optionalText(data.error)
+      || (data.dismissed !== undefined && typeof data.dismissed !== 'boolean')
+      || (data.notified !== undefined && typeof data.notified !== 'boolean') || !notices(data.notifications)
+      // 旧版在受理时就删了说明，仍能按目标编号补登记。
+      || (saved && (!text(row.target_s) || !text(row.message_id) || !text(data.lastTurnId)
+        || (state === 'delivered' ? !optionalText(data.description) : !text(data.description))
+        || !object(data.target) || !isMainEngineId(data.target.engine) || !text(data.target.account)
+        || !text(data.target.model) || !optionalText(data.target.effort)))) throw new DamagedRecord('交接记录损坏');
   return { ...data, id: String(row.id), kind: row.kind as Kind, s: String(row.s), requestId: String(row.request_id),
     state, version: Number(row.version), targetS: row.target_s as string | null, messageId: row.message_id as string | null,
     createdAt: Number(row.created_at), updatedAt: Number(row.updated_at) };
@@ -56,10 +65,13 @@ function settings({ engine, account, model, effort }: Target): Target {
   return { engine, account, model, effort };
 }
 
+// 原件消费后可能只剩编号或回执；撤回、丢弃也不能重新投递。
+const accepted = `EXISTS (SELECT 1 FROM inputs i WHERE i.s=target_s AND i.id=message_id)
+  OR EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=target_s AND r.id=message_id)`;
+
 function occupied(db: DatabaseSync) {
   const rows = db.prepare(`SELECT s FROM handoffs WHERE ${unfinished} AND kind='handoff'
-    AND (state IN ('writing','delivered') OR EXISTS (SELECT 1 FROM inputs i WHERE i.s=target_s AND i.id=message_id)
-      OR EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=target_s AND r.id=message_id))`).all();
+    AND (state IN ('writing','delivered') OR ${accepted})`).all();
   return new Set(rows.map(row => String(row.s)));
 }
 
@@ -75,6 +87,11 @@ export function readOccupied(file: string) {
 
 export class HandoffStore {
   occupied() { return occupied(this.db); }
+
+  accepted(record: HandoffRecord) {
+    return !!this.db.prepare(`SELECT 1 FROM (SELECT ? AS target_s, ? AS message_id) WHERE ${accepted}`)
+      .get(record.targetS, record.messageId);
+  }
 
   private readonly db: DatabaseSync;
 
@@ -110,15 +127,39 @@ export class HandoffStore {
     return this.update(expected, 'writing', { writer });
   }
 
+  interruptLegacy(s: string, notified: boolean, finish: () => void) {
+    const now = Date.now();
+    return this.durable(() => {
+      const row = this.db.prepare(`INSERT INTO handoffs(id,kind,s,request_id,state,version,created_at,updated_at,data)
+        VALUES (?,'handoff',?,?,'interrupted',0,?,?,?) RETURNING *`).get(randomUUID(), s, randomUUID(), now, now,
+          JSON.stringify({ error: errors.interrupted, notified }));
+      finish();
+      return decode(row!);
+    });
+  }
+
   interrupted() {
-    return this.db.prepare("SELECT DISTINCT s FROM handoffs WHERE state='interrupted' AND kind='handoff' AND json_valid(data) AND json_extract(data,'$.error') IS NOT NULL").all().map(row => String(row.s));
+    const rows = this.db.prepare("SELECT * FROM handoffs WHERE state='interrupted' AND kind='handoff'").all();
+    return rows.flatMap(row => {
+      const record = this.readOrInterrupt(row);
+      return record?.error ? [record] : [];
+    });
+  }
+
+  notified(record: HandoffRecord) {
+    return this.update(record, record.state, { notified: true });
+  }
+
+  confirmationFailed(record: HandoffRecord, error: string) {
+    return this.update(record, 'delivered', { error, dismissed: null, notified: record.dismissed ? null : undefined });
   }
 
   dismiss(s: string) {
     this.durable(() => this.db.prepare(`UPDATE handoffs SET version=version+1,
       state=CASE WHEN state='interrupted' THEN 'cancelled' ELSE state END,
-      data=CASE WHEN state='interrupted' THEN data ELSE json_set(data,'$.dismissed',json('true')) END
-      WHERE s=? AND kind='handoff' AND state IN ('interrupted','prepared','delivering')`).run(s));
+      data=CASE WHEN state='interrupted' THEN json_object('error',?)
+        ELSE json_set(data,'$.dismissed',json('true')) END
+      WHERE s=? AND kind='handoff' AND state IN ('interrupted','prepared','delivering','delivered')`).run(errors.interrupted, s));
   }
 
   prepare(expected: Expected, description: string, target: Target, lastTurnId: string, notifications: readonly Notice[] = []) {
@@ -130,7 +171,7 @@ export class HandoffStore {
 
   retarget(expected: Expected, target: Target) {
     if (expected.state !== 'prepared') throw new Error('只能在交接说明已存时改选目标');
-    return this.update(expected, 'prepared', { target: settings(target), error: null, dismissed: null });
+    return this.update(expected, 'prepared', { target: settings(target), error: null, dismissed: null, notified: null });
   }
 
   failWriting(expected: Expected, reason: 'empty' | 'interrupted' | 'error') {
@@ -138,9 +179,9 @@ export class HandoffStore {
     return this.update(expected, reason === 'interrupted' ? 'interrupted' : 'failed', { error: errors[reason] });
   }
 
-  advance(expected: Expected, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted') {
+  advance(expected: Expected, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted', keepDescription = false) {
     const { state } = expected;
-    if (state === 'delivered' && next === 'done') return this.update(expected, next, { description: null, error: null });
+    if (state === 'delivered' && next === 'done') return this.update(expected, next, { description: keepDescription ? undefined : null, error: null });
     if (state !== 'writing' && state !== 'prepared' && state !== 'delivering') throw new Error('交接已结束或等待确认');
     if (state === 'writing' && (next === 'failed' || next === 'interrupted')) {
       return this.failWriting(expected, next === 'failed' ? 'error' : next);
@@ -155,10 +196,13 @@ export class HandoffStore {
   // 单条 UPDATE 即一个原子事务。只在首次保存正文时分配两个编号，后续不从调用方快照回写。
   private update(expected: Expected, state: State, patch: Partial<Record<keyof Data, unknown>>): HandoffRecord | null {
     const preparing = expected.state === 'writing' && state === 'prepared';
+    if (state === 'interrupted') patch.description = null;
+    // 取消不再复用任何字段，原文已损坏时也不能调用 json_patch。
+    const data = state === 'cancelled' ? 'json_object(\'error\',?)' : 'json_patch(data, ?)';
     const row = this.durable(() => this.db.prepare(`UPDATE handoffs SET state=?, version=version+1, updated_at=?,
-      target_s=coalesce(target_s, ?), message_id=coalesce(message_id, ?), data=json_patch(data, ?)
+      target_s=coalesce(target_s, ?), message_id=coalesce(message_id, ?), data=${data}
       WHERE id=? AND version=? AND state=? RETURNING *`).get(state, Date.now(), preparing ? randomUUID() : null,
-      preparing ? randomUUID() : null, JSON.stringify(patch), expected.id, expected.version, expected.state));
+      preparing ? randomUUID() : null, state === 'cancelled' ? errors.interrupted : JSON.stringify(patch), expected.id, expected.version, expected.state));
     return row ? decode(row) : null;
   }
 
@@ -185,13 +229,13 @@ export class HandoffStore {
   }
 
   /** 受理前的任何断点都可能已向用户报告失败，只有用户重新发起才能投递。 */
-  recover(dropWriter: (s: string, writer: string) => void, accepted: (record: HandoffRecord) => boolean,
+  recover(dropWriter: (s: string, writer: string) => void | false, accepted: (record: HandoffRecord) => boolean,
     active?: ReadonlyMap<string, unknown>) {
     const actions: { action: 'interrupt' | 'confirm'; record: HandoffRecord }[] = [];
     for (const record of this.unfinished()) {
       if (record.kind !== 'handoff' || active?.has(record.s)) continue;
       if (record.state === 'writing') {
-        if (record.writer) dropWriter(record.s, record.writer);
+        if (record.writer && dropWriter(record.s, record.writer) === false) continue;
         const stopped = this.failWriting(record, 'interrupted');
         if (stopped) actions.push({ action: 'interrupt', record: stopped });
       } else if (record.state === 'delivered') actions.push({ action: 'confirm', record });
@@ -203,20 +247,23 @@ export class HandoffStore {
     return actions;
   }
 
-  unfinished(): HandoffRecord[] {
-    const records: HandoffRecord[] = [];
-    const damaged: Row[] = [];
-    for (const row of this.db.prepare(`SELECT * FROM handoffs WHERE ${unfinished}`).iterate()) {
-      try { records.push(decode(row)); }
-      catch { damaged.push(row); }
-    }
-    // 扫描结束再释放来源，损坏的 data 不能走 json_patch，也不能覆盖并发推进。
-    for (const row of damaged) {
+  private readOrInterrupt(row: Row) {
+    try { return decode(row); }
+    catch (error) {
+      if (!(error instanceof SyntaxError || error instanceof DamagedRecord)) throw error;
       console.warn('跳过损坏的交接记录', row.id);
-      this.db.prepare(`UPDATE handoffs SET state='interrupted', version=version+1, updated_at=?
-        WHERE id=? AND version=? AND state=?`).run(Date.now(), String(row.id), Number(row.version), String(row.state));
+      const saved = this.db.prepare(`UPDATE handoffs SET state='interrupted', version=version+1, updated_at=?, data=json_object('error',?)
+        WHERE id=? AND version=? AND state=? RETURNING *`).get(Date.now(), errors.interrupted, String(row.id), Number(row.version), String(row.state));
+      return saved && decode(saved);
     }
-    return records;
+  }
+
+  unfinished(): HandoffRecord[] {
+    // 先结束扫描，再按版本作废，避免更新改变游标或覆盖并发推进。
+    return this.db.prepare(`SELECT * FROM handoffs WHERE ${unfinished}`).all().flatMap(row => {
+      const record = this.readOrInterrupt(row);
+      return record && record.state !== 'interrupted' ? [record] : [];
+    });
   }
 
   purge(s: string): void {

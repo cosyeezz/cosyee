@@ -968,7 +968,7 @@ describe('SessionStore', () => {
     expect(state1.state.unread[childId]).toBe(true);
     // Handoff intent still recovered (moved to lost + marked unread)
     expect(dual1.local.store.intents('handoff', handoffId)).toEqual([]);
-    expect(dual1.local.handoffs.interrupted()).toContain(handoffId);
+    expect(dual1.local.handoffs.interrupted()).toContainEqual(expect.objectContaining({ s: handoffId }));
     await manager1.shutdown();
     await dual1.dispose();
 
@@ -998,7 +998,7 @@ describe('SessionStore', () => {
     await dual2.dispose();
   });
 
-  it.each(['switch', 'fork'] as const)('Item 5: a %s row that cannot be read does not stop later handoff recovery', async (kind) => {
+  it.each(['switch', 'fork'] as const)('Item 5: a %s business failure does not stop later handoff recovery', async (kind) => {
     const dir = makeTempDir();
     const broken = '33333333-3333-4333-8333-333333333333';
     const handoffId = '55555555-5555-4555-8555-555555555555';
@@ -1018,7 +1018,7 @@ describe('SessionStore', () => {
     });
     const get = db.get.bind(db);
     const read = vi.spyOn(db, 'get').mockImplementation(((id: string) => {
-      if (id === broken) throw new Error('row read error');
+      if (id === broken) throw new TypeError('invalid account');
       return get(id);
     }) as typeof db.get);
     expect(() => manager['recoverOperations']()).not.toThrow();
@@ -1026,7 +1026,7 @@ describe('SessionStore', () => {
     expect(db.intents(kind, broken)).toHaveLength(1);
     expect(state.state.unread[broken]).toBe(true);
     expect(db.intents('handoff', handoffId)).toEqual([]);
-    expect(dual.local.handoffs.interrupted()).toContain(handoffId);
+    expect(dual.local.handoffs.interrupted()).toContainEqual(expect.objectContaining({ s: handoffId }));
     read.mockRestore();
     await manager.shutdown();
     await dual.dispose();

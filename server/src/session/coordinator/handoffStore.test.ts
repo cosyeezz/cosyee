@@ -100,11 +100,38 @@ it('新回合作废说明，清理来源不影响其他记录', () => {
   expect(store.reusable('s', 'turn')).toEqual(saved);
   expect(store.reusable('s', 'next')).toBeNull();
   expect(store.begin('s', 'r').state).toBe('interrupted');
+  expect(store.begin('s', 'r')).not.toHaveProperty('description');
   store.begin('s', 'next');
   const other = store.begin('other', 'r');
   store.purge('s');
   expect(store.unfinished()).toEqual([other]);
   expect(store.begin('s', 'r').id).not.toBe(start.id);
+});
+
+it('旧版已受理记录没有说明也能补确认，多余字段不影响读取', () => {
+  const { store, db } = open();
+  const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
+  store.advance(saved, 'delivered');
+  db.exec("UPDATE handoffs SET data=json_set(json_remove(data,'$.description'),'$.extra',1)");
+  expect(store.recover(vi.fn(), vi.fn())).toMatchObject([{ action: 'confirm', record: { id: saved.id } }]);
+});
+
+it.each(['{', '{"description":"原文","writer":{}}'])('取消损坏记录只保存固定文案：%s', data => {
+  const { store, db } = open();
+  const writing = store.begin('s', 'r');
+  db.prepare('UPDATE handoffs SET data=?').run(data);
+  expect(store.advance(writing, 'cancelled')?.state).toBe('cancelled');
+  expect(JSON.parse(String(db.prepare('SELECT data FROM handoffs').get()!.data))).toEqual({ error: '交接整理已中断，请重新发起交接。' });
+});
+
+it('清除提示仍可复用说明，取消后删除正文', () => {
+  const { store } = open();
+  store.prepare(store.begin('s', 'r'), description, target, 'turn');
+  store.dismiss('s');
+  const saved = store.reusable('s', 'turn')!;
+  expect(saved.description).toBe(description);
+  store.advance(saved, 'cancelled');
+  expect(store.begin('s', 'r')).not.toHaveProperty('description');
 });
 
 it('整理失败与取消均可释放来源，恢复扫描只取未结束状态', () => {
@@ -249,7 +276,7 @@ it('损坏 JSON 和未知状态分别报告编号，不影响其他来源恢复'
   for (const { id } of [bad, unknown]) expect(warn).toHaveBeenCalledWith('跳过损坏的交接记录', id);
   for (const { id, s } of [bad, unknown]) {
     expect.soft(db.prepare('SELECT state, data FROM handoffs WHERE id=?').get(id)).toEqual({
-      state: 'interrupted', data: s === 'bad' ? '{' : '{}',
+      state: 'interrupted', data: JSON.stringify({ error: '交接整理已中断，请重新发起交接。' }),
     });
     expect.soft(() => store.begin(s, 'new')).not.toThrow();
   }
@@ -274,6 +301,7 @@ it('两个连接并发推进同一版本，只有一个成功', async () => {
   const worker = new Worker(`
     const { parentPort, workerData: { moduleUrl, path, saved, gate } } = require('node:worker_threads');
     const { DatabaseSync } = require('node:sqlite');
+    require('tsx/esm/api').register();
     import(moduleUrl).then(({ HandoffStore }) => {
       const db = new DatabaseSync(path);
       try {
