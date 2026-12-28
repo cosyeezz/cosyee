@@ -83,12 +83,13 @@ function mount() {
   const root = createRoot(document.createElement('div'));
   unmount = () => act(() => root.unmount());
   let store!: ReturnType<typeof useSessionSummaries>;
-  function Probe() {
-    store = useSessionSummaries(row.cwd, [], null, true, true, vi.fn());
+  function Probe({ cwd = row.cwd, connected = true }) {
+    store = useSessionSummaries(cwd, [], null, true, connected, vi.fn());
     return null;
   }
   act(() => root.render(<Probe />));
-  return { get: () => store };
+  const update = (cwd: string, connected: boolean) => act(() => root.render(<Probe cwd={cwd} connected={connected} />));
+  return { get: () => store, update };
 }
 
 function deferred() {
@@ -262,6 +263,25 @@ describe('摘要请求与本地写入', () => {
     await act(async () => { disconnected.resolve([]); await late; });
     expect(get().sessions).toHaveLength(1000);
     expect(get().receive({ ...frame, epoch: 'next' })).toBe('reset');
+  });
+
+  it.each(['失败', '断开', '移除', '后来请求先完成'])('启动核对在%s时结束，不补拉旧目录', async path => {
+    const { get, update } = mount();
+    const old = deferred();
+    const read = vi.spyOn(api, 'sessions').mockResolvedValue([row]);
+    if (path === '失败') read.mockRejectedValueOnce(new Error('失败'));
+    else read.mockReturnValueOnce(old.promise);
+    void get().loadSessions('/a');
+    const done = vi.fn();
+    void get().verifySession('/a', 'a').then(done);
+    if (path === '断开') update('/a', false);
+    if (path === '移除') update('/b', true);
+    if (path === '后来请求先完成') await act(async () => { await get().loadSessions('/a'); });
+    await act(async () => {});
+    expect(done).toHaveBeenCalledWith(path === '后来请求先完成' ? row : null);
+    await act(async () => old.resolve([row]));
+    expect(read).toHaveBeenCalledTimes(path === '后来请求先完成' ? 2 : 1);
+    if (path === '移除') expect(get().readSummary('a')).toBeUndefined();
   });
 
   it('同目录并发只认最后发出的请求，恢复选择复用在途请求', async () => {

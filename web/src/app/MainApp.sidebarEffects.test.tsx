@@ -466,6 +466,90 @@ describe('主会话轮末额度', () => {
     return { props, editor };
   }
 
+  const clickComposer = (label: string) => act(async () => {
+    host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click();
+  });
+
+  it.each(['无中间结果', '已有中间结果'])('听写结束切走后只替换发起会话的识别段：%s', async path => {
+    const recorder = await import('../core/speech/recorder');
+    const stream = await import('../core/speech/sttStream');
+    vi.spyOn(recorder, 'micSupport').mockReturnValue({ ok: true });
+    vi.spyOn(recorder, 'openMic').mockResolvedValue({ rate: 16000, close() {}, resume() {}, alive: () => true });
+    vi.spyOn(stream, 'isSupported').mockReturnValue(true);
+    const start = vi.spyOn(stream, 'startSession').mockReturnValue({ active: true, sendPcm() {}, end() {}, cancel() {} });
+    const { editor } = await editing();
+    writeSessionDraft('s2', { text: '另一个草稿' });
+    await clickComposer('语音输入');
+    const callbacks = start.mock.calls[0][0];
+    if (path === '已有中间结果') act(() => callbacks.onPartial!('临时', ''));
+    await clickComposer('正在听写，点击结束');
+    await act(async () => side().onSelectSession('s2'));
+    act(() => callbacks.onFinal!('最终'));
+    expect(editorText()).toBe('另一个草稿');
+    act(() => editor().submit());
+    expect(sends()).toMatchObject([{ sessionId: 's2', text: '另一个草稿' }]);
+    await act(async () => side().onSelectSession('s1'));
+    expect(editorText()).toBe('原稿最终');
+  });
+
+  it.each(['本机', '桌面解析', 'session.focus'])('文件回执只归发起会话：%s', async path => {
+    let release!: () => void;
+    const file = '/mock/original.txt';
+    if (path === '桌面解析') vi.stubGlobal('cosyeeDesktop', { pick: async () => [file] });
+    const read = vi.spyOn(api, path === '桌面解析' ? 'pickPaths' : 'pick').mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ items: [{ path: file, kind: 'file', previewToken: 'test', isImage: false }], supportsMixed: false });
+    }));
+    const { editor } = await editing();
+    writeSessionDraft('s2', { text: '另一个草稿' });
+    await clickComposer('添加文件');
+    expect(read).toHaveBeenCalledOnce();
+    if (path === 'session.focus') await emit({ t: 'session.focus', sessionId: 's2', cwd: session.cwd });
+    else await act(async () => side().onSelectSession('s2'));
+    await act(async () => release());
+    act(() => editor().submit());
+    expect(sends()).toMatchObject([{ sessionId: 's2', text: '另一个草稿' }]);
+    await act(async () => side().onSelectSession('s1'));
+    act(() => editor().submit());
+    expect(sends()[1]).toMatchObject({ sessionId: 's1', text: expect.stringContaining(file) });
+    expect(sends()[1].text).toContain('原稿');
+  });
+
+  it.each(engines)('%s 配置失败不撤销等待期间的服务端更新', async (engine, row) => {
+    const props = watchComposer();
+    modelApis();
+    vi.spyOn(engineApi, 'session').mockResolvedValue({
+      info: { account: { machine: 'local', type: engine, accountId: 'default' } }, capabilities: [],
+    } as Awaited<ReturnType<typeof engineApi.session>>);
+    let reject!: (e: Error) => void;
+    const request = vi.spyOn(engineApi, 'configure').mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+    await mount([row], { engine, config: { engine, model: 'mock', effort: 'medium' } }, engine);
+    await tick(4000);
+    await act(async () => props().onConfigChange({ ...props().config, model: 'new' }));
+    expect(request).toHaveBeenCalledOnce();
+    await act(async () => side().onSelectSession('s2'));
+    await emit({ t: 'session.config', sessionId: 's1', config: { engine, model: 'server', effort: 'high' } });
+    await act(async () => reject(new Error('拒绝')));
+    await act(async () => side().onSelectSession('s1'));
+    expect(props().config).toMatchObject({ model: 'server', effort: 'high' });
+  });
+
+  it('启动连续三次目录请求只在最后一次落地后恢复上次会话', async () => {
+    const requests: ((rows: SessionSummary[]) => void)[] = [];
+    vi.spyOn(api, 'sessions').mockImplementation(() => new Promise(resolve => requests.push(resolve)));
+    vi.spyOn(api, 'pins').mockResolvedValue([{ ...session, id: 'pin' }]);
+    const last = { id: 's2', cwd: session.cwd, draft: false };
+    await mount([claude()], {}, 'claude', false, false, last);
+    const change = (seq: number) => emit({ t: 'sessions.changed', epoch: 'x', seq, dirs: [session.cwd], scopes: [], items: [] });
+    const finish = (i: number) => act(async () => requests[i]([session, { ...session, id: 's2' }]));
+    await change(1); await finish(0);
+    await change(2); await finish(1);
+    expect(side().currentSessionId).toBeNull();
+    await finish(2);
+    expect(side().currentSessionId).toBe('s2');
+    expect(readLastSession()).toEqual(last);
+    expect(requests).toHaveLength(3);
+  });
+
   it('输入框操作归属：未选会话时提交仍在原目录新建，不抢新选择', async () => {
     const { editor } = await editing(true);
     expect(side().currentSessionId).toBeNull();
