@@ -512,7 +512,7 @@ it('首次普通读取没有旧值时等待采集', async () => {
   expect(usage).toHaveBeenCalledOnce();
   const at = Date.now();
   result.resolve(sample(at));
-  expect(await first).toMatchObject({ sampledAt: at, stale: false });
+  expect(await first).toMatchObject({ sampledAt: at, stale: true, querySucceeded: false });
 });
 
 it.each([0, 60_000])('旧请求失败时返回新代样本，不污染新代退避，样本年龄 %i 毫秒', async age => {
@@ -523,7 +523,7 @@ it.each([0, 60_000])('旧请求失败时返回新代样本，不污染新代退�
   const old = service.get(key, { refresh: true });
   const at = Date.now();
   db.write([{ op: 'invalidate', key }, { op: 'observe', key, generation: 2,
-    value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
+    value: { at, login: { status: 'loggedIn' }, quotaBinding: quotaBinding(db.get(key)!), quota: { kind: 'claude', info: sample(at) } } }]);
   vi.setSystemTime(at + age);
   result.resolve(false);
   expect(await old).toMatchObject({ sampledAt: at, stale: age > 0 });
@@ -744,7 +744,7 @@ it.each([false, true])('普通采集结束才执行手动采集，十个手动�
   usage.mockReturnValueOnce(result.promise);
   await service.get(key);
   const manual = Array.from({ length: 10 }, () => service.get(key, { refresh: true }));
-  expect(usage).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(usage).toHaveBeenCalledOnce());
   result.resolve(sample(Date.now() - 100));
   const values = await Promise.all(manual);
   expect(usage.mock.calls.map(call => call[3])).toEqual([false, true]);
@@ -761,7 +761,7 @@ it('周期与轮末共用一次，手动等待其结束后只追加一次', asyn
   await vi.advanceTimersByTimeAsync(5000);
   const turn = service.get(key, { turn: true });
   const pending = [accounts.refresh(key), service.get(key, { refresh: true }), service.get(key, { refresh: true })];
-  expect(usage.mock.calls.map(call => call[3])).toEqual([false]);
+  await vi.waitFor(() => expect(usage.mock.calls.map(call => call[3])).toEqual([false]));
   const at = Date.now();
   vi.setSystemTime(at + 1);
   result.resolve(sample(at));

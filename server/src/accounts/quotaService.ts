@@ -56,6 +56,8 @@ export class QuotaService {
   peek(key: AccountKey): Result { return this.read(key, this.accounts.quotaSource(key, true)); }
 
   async get(key: AccountKey, { refresh = false, turn = false, signal }: Options = {}): Promise<Result> {
+    const verification = this.accounts.verifyIsolated(key);
+    if (verification) await verification;
     const source = this.accounts.quotaSource(key, true);
     const old = this.read(key, source);
     if (!source || source.row.disabled || signal?.aborted || ['unsupported', 'vm_unsupported', 'custom_base_url'].includes(old.unavailableReason ?? '')) return old;

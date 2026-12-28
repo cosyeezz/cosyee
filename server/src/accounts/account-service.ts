@@ -11,8 +11,7 @@ import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
   normalizeDir, pathKey,
 } from '../paths.js';
-import { localHash, oauthIdentity, readClaudeJsonAsync } from '../account.js';
-import { quotaBinding } from './quota-binding.js';
+import { isolatedBinding, quotaBinding } from './quota-binding.js';
 import { AccountCollector, type AccountCollectorDeps, type ClaudeQuotaRunner, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
@@ -77,7 +76,7 @@ const roots = {
 const token = ({ family, id }: AccountKey) => `${family}:${id}`;
 type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 'removedAt' | 'identityHash'> & {
   binding?: string;
-  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api'>;
+  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place'>;
   kiro: boolean; hidden: boolean; observing?: AbortSignal; localChanged?: boolean;
 };
 type Sample = { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
@@ -294,7 +293,7 @@ export class AccountService implements AccountSnapshots {
     const old = this.targets.get(tag);
     // 同代改名、分组及观测提交不触发登录读取或重新检查 CLI。
     const binding = row.observation?.quotaBinding;
-    const origin = binding ? { family, id, dir: row.dir, api: row.api } : undefined;
+    const origin = binding ? { family, id, dir: row.dir, api: row.api, place: row.place } : undefined;
     if (removedAt === null && generation === old?.generation && disabled === old.disabled) {
       old.binding = binding;
       old.origin = origin;
@@ -341,8 +340,22 @@ export class AccountService implements AccountSnapshots {
     const target = this.targets.get(token(key));
     if (!target?.origin || generation !== target.generation) return;
     const row = this.ready().view(key);
-    if (!row || fullSample(row).sample.bindingLost || quotaBinding(target.origin) === target.binding) return;
+    if (!row || fullSample(row).sample.bindingLost) return;
+    if (target.origin.place === 'vm' && target.binding?.startsWith('vm:')) return;
+    if (quotaBinding(target.origin) === target.binding) return;
     this.deps.db.write([{ op: 'observe', key: { family, id }, generation, value: { at: Date.now(), quotaBinding: null } }]);
+  }
+
+  verifyIsolated(key: AccountKey) {
+    const target = this.targets.get(token(key));
+    const origin = target?.origin;
+    const binding = target?.binding;
+    if (!target || origin?.place !== 'vm' || !origin.dir || !binding?.startsWith('vm:')) return;
+    return isolatedBinding(origin.dir, target.identityHash).then(current => {
+      if (this.available() && this.targets.get(token(key)) === target && target.binding === binding && current !== binding) {
+        this.deps.db.write([{ op: 'observe', key, generation: target.generation, value: { at: Date.now(), quotaBinding: null } }]);
+      }
+    });
   }
 
   quotaSource(key: AccountKey, forAdvice = false) {
@@ -601,7 +614,7 @@ export class AccountService implements AccountSnapshots {
   }
 
   private subscriptionCurrent(row: AccountRecord): boolean {
-    if (row.api) return false;
+    if (row.api || row.place === 'vm') return false;
     const source = this.deps.sources.claude;
     try {
       if (row.observation?.login.status === 'loggedIn' && source.currentUsageGeneration(row.id) === row.generation) return true;
@@ -624,7 +637,9 @@ export class AccountService implements AccountSnapshots {
     const isolated = familyHasVmDirectory(row.family, row.dir);
     // 没有发出请求，不记成失败，保留原来的额度
     if (!isolated && this.deps.hostBlocked?.(id)) return null;
-    const binding = quotaBinding(row);
+    const vmDir = isolated && !row.api && row.dir;
+    const binding = vmDir ? await isolatedBinding(vmDir, row.identityHash) : quotaBinding(row);
+    if (signal.aborted || (vmDir && row.identityHash && !binding)) return null;
     let quota: Sample | undefined;
     try {
       if (row.api?.kind === 'kiro') {
@@ -640,13 +655,10 @@ export class AccountService implements AccountSnapshots {
     } catch { /* 服务商异常只记录失败，保留原值。 */ }
     if (signal?.aborted) return null;
     if (!quota && isolated) return null;
-    if (isolated && !row.api) {
-      const identity = (await readClaudeJsonAsync(row.dir))?.oauthAccount;
-      if (signal.aborted || (row.identityHash && localHash(oauthIdentity(identity)) !== row.identityHash)) return null;
-    }
+    if (vmDir && (binding !== await isolatedBinding(vmDir, row.identityHash) || signal.aborted)) return null;
     const current = this.current(id, generation);
     if (!current || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
-    if (binding !== quotaBinding(current)) { this.verifyBinding(current); return null; }
+    if (!vmDir && binding !== quotaBinding(current)) { this.verifyBinding(current); return null; }
     if (row.api ? current.api?.kind !== 'kiro' : !isolated && !this.subscriptionCurrent(current)) return null;
     const at = quota?.kind === 'claude' ? quota.info.at : started;
     const committed = this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation,
