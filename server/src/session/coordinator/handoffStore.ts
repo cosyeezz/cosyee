@@ -9,7 +9,7 @@ const states = ['writing', 'prepared', 'delivering', 'delivered', 'done', 'faile
 type State = typeof states[number];
 type Target = HandoffChoice & { engine: NonNullable<HandoffChoice['engine']> };
 type Notice = Pick<DelegateNotification, 'conversationId' | 'toolUseId' | 'resultId'>;
-type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; error?: string };
+type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; error?: string; dismissed?: boolean };
 type Mail = 'pending' | 'done' | { error: string } | undefined;
 
 /** 仅供旧 operations 未完成意图使用；没有说明可重投。 */
@@ -58,7 +58,8 @@ function settings({ engine, account, model, effort }: Target): Target {
 
 function occupied(db: DatabaseSync) {
   const rows = db.prepare(`SELECT s FROM handoffs WHERE ${unfinished} AND kind='handoff'
-    AND json_extract(data,'$.error') IS NULL`).all();
+    AND (state IN ('writing','delivered') OR EXISTS (SELECT 1 FROM inputs i WHERE i.s=target_s AND i.id=message_id)
+      OR EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=target_s AND r.id=message_id))`).all();
   return new Set(rows.map(row => String(row.s)));
 }
 
@@ -114,7 +115,10 @@ export class HandoffStore {
   }
 
   dismiss(s: string) {
-    this.db.prepare("UPDATE handoffs SET state='cancelled' WHERE s=? AND kind='handoff' AND state='interrupted'").run(s);
+    this.durable(() => this.db.prepare(`UPDATE handoffs SET version=version+1,
+      state=CASE WHEN state='interrupted' THEN 'cancelled' ELSE state END,
+      data=CASE WHEN state='interrupted' THEN data ELSE json_set(data,'$.dismissed',json('true')) END
+      WHERE s=? AND kind='handoff' AND state IN ('interrupted','prepared','delivering')`).run(s));
   }
 
   prepare(expected: Expected, description: string, target: Target, lastTurnId: string, notifications: readonly Notice[] = []) {
@@ -124,15 +128,9 @@ export class HandoffStore {
       notifications: notifications.map(({ conversationId, toolUseId, resultId }) => ({ conversationId, toolUseId, resultId })) });
   }
 
-  /** 调用投递端口前先撤销自动续投资格；拒收后可能连失败标记也无法写入。 */
-  attempt(expected: Expected) {
-    if (expected.state !== 'prepared' && expected.state !== 'delivering') throw new Error('交接不可投递');
-    return this.update(expected, 'delivering', { error: errors.delivering });
-  }
-
   retarget(expected: Expected, target: Target) {
     if (expected.state !== 'prepared') throw new Error('只能在交接说明已存时改选目标');
-    return this.update(expected, 'prepared', { target: settings(target), error: null });
+    return this.update(expected, 'prepared', { target: settings(target), error: null, dismissed: null });
   }
 
   failWriting(expected: Expected, reason: 'empty' | 'interrupted' | 'error') {
@@ -186,28 +184,21 @@ export class HandoffStore {
     return null;
   }
 
-  /** 启动时先清理整理轮原件，再释放来源；投递不明时保留原编号等信箱裁定。 */
-  recover(dropWriter: (s: string, writer: string) => void, delivery: (record: HandoffRecord) => 'sent' | 'unsent' | 'unknown',
-    latestTurnId: (s: string) => string | undefined | null, active?: ReadonlyMap<string, unknown>) {
-    const actions: { action: 'interrupt' | 'deliver' | 'confirm' | 'waitMailbox' | 'waitUser'; record: HandoffRecord }[] = [];
+  /** 受理前的任何断点都可能已向用户报告失败，只有用户重新发起才能投递。 */
+  recover(dropWriter: (s: string, writer: string) => void, accepted: (record: HandoffRecord) => boolean,
+    active?: ReadonlyMap<string, unknown>) {
+    const actions: { action: 'interrupt' | 'confirm'; record: HandoffRecord }[] = [];
     for (const record of this.unfinished()) {
       if (record.kind !== 'handoff' || active?.has(record.s)) continue;
       if (record.state === 'writing') {
         if (record.writer) dropWriter(record.s, record.writer);
         const stopped = this.failWriting(record, 'interrupted');
         if (stopped) actions.push({ action: 'interrupt', record: stopped });
-      } else if (record.state === 'delivering' || (record.state === 'prepared' && record.error)) {
-        const status = delivery(record);
-        if (status === 'sent') {
-          const sent = this.advance(record, 'delivered');
-          if (sent) actions.push({ action: 'confirm', record: sent });
-        } else actions.push({ action: status === 'unknown' ? 'waitMailbox' : record.error ? 'waitUser' : 'deliver', record });
       } else if (record.state === 'delivered') actions.push({ action: 'confirm', record });
-      else if (record.lastTurnId && record.lastTurnId === latestTurnId(record.s)) actions.push({ action: 'deliver', record });
-      else {
-        const stopped = this.advance(record, 'interrupted');
-        if (stopped) actions.push({ action: 'interrupt', record: stopped });
-      }
+      else if (accepted(record)) {
+        const sent = this.advance(record, 'delivered');
+        if (sent) actions.push({ action: 'confirm', record: sent });
+      } else actions.push({ action: 'interrupt', record });
     }
     return actions;
   }

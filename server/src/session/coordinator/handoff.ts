@@ -138,14 +138,14 @@ export class Handoff {
   recoverSaved() {
     const { handoffs, store } = this.p.dual.local;
     for (const id of handoffs.interrupted()) this.lost.add(id);
-    const actions = handoffs.recover((id, writer) => this.dropHandoffTurn(id, writer), record =>
-      this.accepted(record) ? 'sent' : 'unsent', id => handoffs.lastTurn(id), this.active);
+    const actions = handoffs.recover((id, writer) => this.dropHandoffTurn(id, writer), record => this.accepted(record), this.active);
     for (const { action, record } of actions) {
       const id = record.s;
-      if (action === 'interrupt' || action === 'waitUser') {
-        if (record.error && action === 'interrupt') {
+      if (action === 'interrupt') {
+        if (!record.dismissed && !this.lost.has(id)) {
           this.lost.add(id);
           this.p.dots.markUnread(id);
+          this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
         }
         this.p.coordinator.takeFlow(id, 'handoff', !store.hasAnyInflight(id));
         if (!store.hasAnyInflight(id)) this.p.coordinator.recovery.releaseRecovery(id);
@@ -159,13 +159,18 @@ export class Handoff {
       this.active.set(id, active);
       this.p.changed(id, cwd);
       this.p.coordinator.takeFlow(id, 'handoff');
-      if (action !== 'waitMailbox') void this.deliverSaved(id, active);
+      void this.deliverSaved(id, active);
     }
   }
 
+  progress(id: string): HandoffProgress | null {
+    return this.active.get(id)?.info ?? (this.lost.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null);
+  }
+
   clearLostHandoff(id: string) {
-    if (!this.lost.delete(id)) return;
+    if (!this.lost.has(id)) return;
     this.p.dual.local.handoffs.dismiss(id);
+    this.lost.delete(id);
     this.p.dual.local.store.finishIntent(id, 'handoff');
     this.p.emit(id, { t: 'handoff', sessionId: id, info: null });
   }
@@ -272,7 +277,7 @@ export class Handoff {
           handoffs.advance(record, 'interrupted');
           throw new Error('原会话已有新回合');
         }
-        const next = handoffs.attempt(record);
+        const next = handoffs.advance(record, 'delivering');
         if (!next) throw new Error('交接已取消');
         active.record = record = next;
         const text = this.format?.(id, record.description!, toId, msgId) ?? record.description!;

@@ -146,11 +146,11 @@ it('重启丢弃整理轮，不续跑，已保存说明只恢复原编号和通�
   first.close();
   const { store } = open(path);
   const drop = vi.fn();
-  const actions = store.recover(drop, () => { throw Error(); }, () => 'turn');
+  const actions = store.recover(drop, () => false);
   expect(drop).toHaveBeenCalledWith('s', 'writer');
   expect(actions).toContainEqual({ action: 'interrupt', record: expect.objectContaining({ s: 's', state: 'interrupted' }) });
   expect(saved.notifications).toEqual([{ conversationId: 'c', toolUseId: 't', resultId: 'r' }]);
-  expect(store.recover(drop, () => 'unknown', () => 'turn')).toEqual([{ action: 'deliver', record: saved }]);
+  expect(store.recover(drop, () => false)).toEqual([{ action: 'interrupt', record: saved }]);
   expect(drop).toHaveBeenCalledTimes(1);
 });
 
@@ -161,25 +161,24 @@ it.each(['prepared', 'delivering'] as const)('%s 明确失败后重启等用户�
   const failed = first.store.advance(state === 'prepared' ? saved : first.store.advance(saved, 'delivering')!, 'failed')!;
   first.close();
   const { store } = open(path);
-  const lookup = vi.fn(() => 'unsent' as const);
-  expect(store.recover(vi.fn(), lookup, () => 'turn')).toEqual([{ action: 'waitUser', record: failed }]);
+  const lookup = vi.fn(() => false);
+  expect(store.recover(vi.fn(), lookup)).toEqual([{ action: 'interrupt', record: failed }]);
   expect(lookup).toHaveBeenCalledWith(failed);
   expect(store.reusable('s', 'turn')).toMatchObject({ description, messageId: saved.messageId, targetS: saved.targetS });
 });
 
-it('已准备但来源已开新回合，重启后作废', () => {
+it('已准备但来源已开新回合，重启提示，重试才作废', () => {
   const path = file();
   const first = open(path);
   first.store.prepare(first.store.begin('s', 'r'), description, target, 'turn');
   first.close();
   const { store } = open(path);
-  const latest = vi.fn(() => 'new');
-  expect(store.recover(vi.fn(), () => { throw Error(); }, latest)).toMatchObject([{ action: 'interrupt', record: { state: 'interrupted' } }]);
-  expect(latest).toHaveBeenCalledWith('s');
+  expect(store.recover(vi.fn(), () => false)).toMatchObject([{ action: 'interrupt', record: { state: 'prepared' } }]);
+  expect(store.reusable('s', 'new')).toBeNull();
   expect(store.unfinished()).toEqual([]);
 });
 
-it.each(['sent', 'unsent', 'unknown'] as const)('投递中重启：%s，已送达只补确认，不明不重投', status => {
+it.each(['sent', 'unsent'] as const)('投递中重启：%s，已受理只补确认，否则提示中断', status => {
   const path = file();
   const first = open(path);
   const saved = first.store.prepare(first.store.begin('s', 'r'), description, target, 'turn')!;
@@ -189,13 +188,13 @@ it.each(['sent', 'unsent', 'unknown'] as const)('投递中重启：%s，已送�
   const second = open(path);
   expect(second.store.reusable('s', 'turn')).toEqual(sending);
   expect(second.store.reusable('s', 'new')).toEqual(sending);
-  const [step] = second.store.recover(vi.fn(), () => status, () => { throw Error(); });
-  expect(step!.action).toBe({ sent: 'confirm', unsent: 'deliver', unknown: 'waitMailbox' }[status]);
+  const [step] = second.store.recover(vi.fn(), () => status === 'sent');
+  expect(step!.action).toBe(status === 'sent' ? 'confirm' : 'interrupt');
   if (status !== 'sent') { expect(step!.record).toEqual(sending); return; }
   second.close();
   const { store } = open(path);
   expect(step!.record).toMatchObject({ state: 'delivered', targetS: saved.targetS, messageId: saved.messageId });
-  expect(store.recover(vi.fn(), () => { throw Error(); }, () => { throw Error(); })).toEqual([step]);
+  expect(store.recover(vi.fn(), () => { throw Error(); })).toEqual([step]);
   expect(() => store.advance(step!.record, 'failed')).toThrow();
   expect(store.advance(step!.record, 'done')?.state).toBe('done');
   expect(store.unfinished()).toEqual([]);
@@ -214,7 +213,7 @@ it('恢复只处理交接类记录，其他类别原样保留', () => {
   const other = store.begin('s', 'r');
   db.prepare("UPDATE handoffs SET kind='other' WHERE id=?").run(other.id);
   const drop = vi.fn();
-  expect(store.recover(drop, () => 'unsent', () => 'turn')).toEqual([]);
+  expect(store.recover(drop, () => false)).toEqual([]);
   expect(drop).not.toHaveBeenCalled();
   expect(store.unfinished()).toMatchObject([{ id: other.id, state: 'writing', version: other.version }]);
 });

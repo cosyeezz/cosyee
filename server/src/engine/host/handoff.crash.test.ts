@@ -51,7 +51,7 @@ async function finished(h: Host, child: string) {
 /** 恢复成普通会话：没有新会话，不续跑整理，提示重新发起；可以再交接一次 */
 async function lost(h: Host) {
   await until(() => shown(h) === 'lost', '没有提示交接中断');
-  expect(h.dual.local.handoffs.interrupted()).toContain(SID);
+  if (!intent(h)) expect(h.dual.local.handoffs.interrupted()).toContain(SID);
   expect(children()).toEqual([]);
   expect(log()).not.toContain('整理');
 }
@@ -245,8 +245,6 @@ it.each([
 });
 
 it.each([
-  ['说明已存、尚未准备目标', (h: Host) => f.crashAt(h.dual.local.handoffs, 'prepare')],
-  ['尚未提交投递尝试', (h: Host) => f.crashAt(h.dual.local.handoffs, 'attempt', { before: true })],
   ['新会话首条消息刚暂存', (h: Host) => f.crashAt(h.manager as never, 'inheritStageSession' as never, { before: true })],
   ['已确认送达、委派结果还没确认', (h: Host) => f.crashAt(h.manager['jobsFor'](SID), 'ackNotification', { before: true })],
 ] as const)('%s时断电：只有一个新会话，旧消息由原会话接着发', async (_name, at) => {
@@ -299,6 +297,70 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
   expect(delivery).not.toHaveBeenCalled();
 });
 
+it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未受理：两次重启只提示，清除后不复现，重试核对原编号', async point => {
+  const h = await hello();
+  await start(h);
+  await wrapping(h);
+  const store = h.dual.local.handoffs;
+  const active = h.manager.handoffs.active.get(SID)!;
+  const tail = point === 'attemptTail';
+  if (tail) h.send('尾条');
+  let snapshot: string;
+  if (point === 'diskLow' || point === 'readFail') {
+    store['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN OLD.state!='writing' BEGIN SELECT RAISE(ABORT,'disk'); END");
+    if (point === 'readFail') vi.spyOn(h.dual.local.mailbox, 'messageState').mockImplementation(() => { throw Error('read'); });
+    const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+    f.release();
+    await until(() => !shown(h));
+    expect(active.info.state).toBe('failed');
+    expect(send).not.toHaveBeenCalled();
+    expect(intent(h)).toBe('prepared');
+    snapshot = f.crash();
+  } else {
+    const copy = point === 'prepared' ? f.crashAt(store, 'prepare') : f.crashAt(h.manager, 'deliverSessionMessage', { before: true });
+    f.release();
+    snapshot = await copy;
+  }
+  await h.close();
+  f.clear();
+  for (let boot = 0; boot < 3; boot++) {
+    const next = f.boot(snapshot, { manualMailbox: true });
+    const saved = next.dual.local.handoffs.unfinished()[0]!;
+    const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+    const unread = vi.spyOn(next.dots, 'markUnread');
+    expect.soft(next.dual.local.handoffs.occupied().has(SID)).toBe(false);
+    await next.mainMailbox.start();
+    expect(send).not.toHaveBeenCalled();
+    expect(next.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
+    expect(next.manager.coordinator.occupants(SID)).not.toContain('handoff');
+    if (!boot) expect(unread).toHaveBeenCalledWith(SID);
+    if (tail && !boot) { await until(() => log().includes('尾条')); await idle(next); }
+    if (boot === 2) {
+      expect(shown(next)).toBeNull();
+      expect(await start(next)).toMatchObject({ ok: true });
+      if (tail) {
+        await wrapping(next);
+        expect(next.dual.local.handoffs.unfinished()[0]!.id).not.toBe(saved.id);
+        expect(log().filter(t => t === '尾条')).toHaveLength(1);
+        f.release();
+      }
+      await until(() => send.mock.calls.length > 0);
+      const target = send.mock.calls[0]![0];
+      if (!tail) expect(target).toMatchObject({ toId: saved.targetS, msgId: saved.messageId });
+      await finished(next, target.toId);
+      expect(log().includes('整理')).toBe(tail);
+      return;
+    }
+    await lost(next);
+    const receive = vi.fn();
+    await next.manager['subscribe']({ send: receive }, SID);
+    expect(receive).toHaveBeenCalledWith(expect.objectContaining({ t: 'handoff', info: { state: 'failed', error: expect.stringContaining('交接已中断，请重新发起') } }));
+    if (boot) next.manager.handoffs.clearLostHandoff(SID);
+    snapshot = f.crash();
+    await next.close();
+  }
+});
+
 it('投递尝试已提交、信箱还没收时断电：等用户重试原编号', async () => {
   const h = await hello();
   await start(h);
@@ -343,7 +405,7 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
   expect(send).not.toHaveBeenCalled();
-  expect(shown(next)).toBeNull();
+  await lost(next);
   expect(await start(next)).toMatchObject({ ok: true });
   await finished(next, saved.targetS!);
   expect(log()).not.toContain('整理');

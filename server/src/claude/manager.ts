@@ -1915,8 +1915,7 @@ export class Manager {
       mode: r?.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode),
       waiting: this.waitingOf.get(id) ?? r?.waitingDetail?.(),
       stop: this.stops?.get(id) ?? null,
-      handoff: this.activeHandoffs.get(id)?.info ??
-        (this.handoffs.lost.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null),
+      handoff: this.handoffs.progress(id),
       replay: () => r?.snapshot(), compression: () => this.compression.snapshot(id),
       queue: () => this.dual.local.mailbox.queue(id), prompts: () => this.mergedPromptItems(id),
       jobs: () => this.peekJobs(id)?.list() ?? [],
