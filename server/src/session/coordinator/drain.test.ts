@@ -986,6 +986,24 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(log.read(SID1)[0]?.forced).toBe(true);
   });
 
+  it('仅有原生压缩、无运行器时换号仍等压缩结束', async () => {
+    const accounts = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts });
+    h.manager['compression'].apply(SID1, { phase: 'compact', origin: 'native', startedAt: 1 });
+    const c = h.manager.coordinator;
+    const decision = c.admit(SID1, 'switch-account');
+    expect(c.admit(SID1, 'send').action).toBe('allow');
+    expect(c.admit(SID1, 'compact').action).toBe('reject');
+    const task = h.manager.switchSessionAccount(SID1, 'acc-b');
+    await tick();
+    const early = accounts.boundAccount!(SID1);
+    h.manager['compression'].apply(SID1, { phase: 'done', origin: 'native', startedAt: 1 });
+    expect(await task).toEqual({ ok: true });
+    expect(early).not.toBe('acc-b');
+    expect(decision.action).toBe('wait');
+    expect(accounts.boundAccount!(SID1)).toBe('acc-b');
+  });
+
   it('同账号直接写绑定不排空；并发同会话同 target 复用 Promise、不同 target 返回 409', async () => {
     const acc = makeMockAccounts();
     const events: AccountSwitchEvent[] = [];

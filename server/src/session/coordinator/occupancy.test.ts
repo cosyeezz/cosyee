@@ -50,7 +50,7 @@ const fork = '会话正在分支';
 const unknown = '有投递或绑定尚未确认';
 const cases = [
   ['turn', 'allow', 'allow', busy, 'allow', 'wait', 'wait', 'allow', pending],
-  ['native-compact', 'allow', 'allow', 'allow', '已有压缩进行中', 'wait', 'allow', 'allow', pending],
+  ['native-compact', 'allow', 'allow', 'allow', '已有压缩进行中', 'wait', 'wait', 'allow', pending],
   ['compact', 'wait', 'allow', busy, '已有压缩进行中', 'wait', '请先处理当前压缩请求，再切换账号', 'allow', pending],
   ['quota-compact', 'wait', 'allow', busy, '正在额度压缩，暂时无法手动压缩', 'wait', quota, quota, pending],
   ['handoff', 'wait', 'allow', busy, '会话正在交接，暂时无法压缩', 'join', '会话正在交接', 'allow', pending],

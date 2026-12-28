@@ -698,6 +698,7 @@ export class Manager {
   private drafts = new Set<string>();
   /** 按会话持有的动态压缩顾问（跨进程重建保留） */
   private readonly compression = new CompressionHost(id => {
+    this.activeAccountSwitches.get(id)?.wakeCompact?.();
     this.changed(id);
     this.emitQueue(id);
     this.activeHandoffs.get(id)?.wake?.();
@@ -6457,6 +6458,7 @@ export class Manager {
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
+    for (const entry of this.activeAccountSwitches.values()) entry.wakeCompact?.();
     this.changes.dispose();
     void this.coordinator.dispose();
     this.shutdownEpoch++;

@@ -89,6 +89,7 @@ export class SwitchAccount {
       since: number;
       stage: 'validating' | 'waiting' | 'switching';
       draining: boolean;
+      wakeCompact?: () => void;
       cancelled: boolean;
       forced: boolean;
       committed: boolean;
@@ -176,6 +177,7 @@ export class SwitchAccount {
       since: this.p.now(),
       stage: 'validating' as 'validating' | 'waiting' | 'switching',
       draining: false,
+      wakeCompact: undefined as (() => void) | undefined,
       cancelled: false,
       forced: opts.force === true,
       committed: false,
@@ -332,6 +334,12 @@ export class SwitchAccount {
         drainStarted = entry.draining = true;
         const outcome = await this.p.coordinator.drainSession(id, { reason: 'account', force: opts.force || entry.forced });
 
+        // 原生压缩进度可能比回合结束晚，甚至已没有运行器。
+        while (outcome !== 'cancelled' && !entry.cancelled && !this.p.shuttingDown &&
+          this.p.coordinator.occupants(id, false).includes('native-compact')) {
+          await new Promise<void>(resolve => { entry.wakeCompact = resolve; });
+          entry.wakeCompact = undefined;
+        }
         if (outcome === 'cancelled' || entry.cancelled || this.p.shuttingDown) {
           return { ok: false, error: '已取消切换', code: 409 };
         }
@@ -564,6 +572,7 @@ export class SwitchAccount {
     const entry = this.active.get(id);
     if (!entry || entry.cancelled || entry.stage === 'switching') return false;
     entry.cancelled = true;
+    entry.wakeCompact?.();
     if (entry.draining) {
       entry.draining = false;
       this.p.coordinator.cancelSessionDrain(id, { release: true });
