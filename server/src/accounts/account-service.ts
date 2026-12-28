@@ -1,5 +1,5 @@
 import { ACCOUNT_FAMILIES } from '@cosyee/shared';
-import { cleanupRequirement } from './sources/claude.js';
+import { claude, cleanupRequirement } from './sources/claude.js';
 import { accountSource, canHideLocal, ledgerName } from './sources/index.js';
 import path from 'node:path';
 import type {
@@ -327,7 +327,7 @@ export class AccountService implements AccountSnapshots {
     const target = this.targets.get(token(key));
     const row = this.ready().view(key);
     // 外部换号可能早于数据库换代。只在推荐时查原址，未登记身份的旧账号仍可读。
-    if (forAdvice && target?.identityHash && row?.family === 'claude' && !row.api && !row.kiro && !row.codebuddy) {
+    if (forAdvice && target?.identityHash && row?.family === claude.family && !row.api && !row.kiro && !row.codebuddy) {
       try {
         if (this.deps.sources.claude.currentUsageGeneration?.(key.id) !== target.generation) return;
       } catch { return; }
