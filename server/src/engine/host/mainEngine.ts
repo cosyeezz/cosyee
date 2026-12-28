@@ -435,7 +435,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         return;
       }
       if (!target.steerable) throw fault('CONFLICT', '回合已结束');
-      await target.sendSteer(input);
+      await target.sendSteer(input, 'compact');
     }, true),
     async compact(focus) {
       const s = await run('压缩', async s => s, true);
@@ -452,7 +452,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!local(s).steerable || carried(record)) return;
       const messageId = randomUUID();
       try {
-        const result = await local(s).sendSteer({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system' });
+        const result = await local(s).sendSteer({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system' }, 'compact');
         if (result.state === 'duplicate' && carrier === messageId) carrier = undefined;
       } catch (error) {
         // 没插进去就等下一条消息带回；投递不明的仍留在队列里，不会重复带。

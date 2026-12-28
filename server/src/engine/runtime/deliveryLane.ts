@@ -39,7 +39,7 @@ export abstract class DeliveryLane {
   abstract accept(message: { sessionId: string; messageId: string; text: string; mode: QueueMode;
     config?: SessionConfig; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; auto?: true; external?: boolean
   }): Promise<{ duplicate: boolean }>;
-  abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult>;
+  abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean | 'compact', retry?: string): Promise<SendResult>;
   abstract sendQueued(id: string, messageId: string, port: EnginePort): Promise<SendResult>;
   abstract cancel(id: string, messageId: string): Promise<{ ok: boolean; text?: string }>;
   abstract sendNow(id: string, messageId: string): Promise<{ ok: boolean; error?: string }>;

@@ -2004,11 +2004,11 @@ export class Session implements EngineSession {
   }
 
   /** 只在当前回合内有意义的插话，没发出就拒收，不留到下一轮 */
-  sendSteer(input: EngineMessage) {
+  sendSteer(input: EngineMessage, owner?: 'compact') {
     const turn = this.current.turn;
     return this.serial(async () => {
       if (!turn || turn !== this.current.turn || !this.steerable) throw fault('CONFLICT', '回合已结束');
-      return this.submit({ ...input, mode: 'steer' }, undefined, undefined, turn);
+      return this.submit({ ...input, mode: 'steer' }, undefined, undefined, turn, owner);
     });
   }
 
@@ -2084,7 +2084,7 @@ export class Session implements EngineSession {
       || (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id));
   }
 
-  private async submit(input: EngineMessage, replyTo?: string, token?: string, onlyTurn?: EngineEventMap['turn.start']): Promise<SendResult> {
+  private async submit(input: EngineMessage, replyTo?: string, token?: string, onlyTurn?: EngineEventMap['turn.start'], owner?: 'compact'): Promise<SendResult> {
     const steerOnly = !!onlyTurn;
     const id = input.messageId;
     if (!id || !input.content?.length || (input.mode && !['queue', 'steer', 'now'].includes(input.mode))) {
@@ -2098,7 +2098,7 @@ export class Session implements EngineSession {
     if (input.content.some((part) => part.type === 'image')) supported(this.engine.has('images'));
     if (this.failedStart) await this.start();
     const item = structuredClone({ ...input, mode: input.mode ?? 'queue', at: Date.now() });
-    if (this.persistent) return this.registry.mailbox.submit(this.sessionId, item, this.enginePort(replyTo, onlyTurn), steerOnly, token);
+    if (this.persistent) return this.registry.mailbox.submit(this.sessionId, item, this.enginePort(replyTo, onlyTurn), owner ?? steerOnly, token);
     const live = await this.start();
     this.checkDelivery();
     this.temporaryIds.add(id);

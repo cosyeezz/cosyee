@@ -914,8 +914,9 @@ it.each(['回合结束', '进程退出'])('限本轮插话和预留同事务，�
     const lane = h.s.registry.mailbox;
     await lane.hold('s', 'compact');
     await expect(h.s.sendSteer(msg('ordinary'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(h.s.sendSteer({ ...msg('notice'), source: 'system' })).rejects.toMatchObject({ code: 'CONFLICT' });
     await lane.hold('s', 'switch');
-    await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' }, 'compact')).rejects.toMatchObject({ code: 'CONFLICT' });
     expect(h.store.pending('s')).toEqual([]);
     await lane.release('s', 'switch');
     await lane.release('s', 'compact');

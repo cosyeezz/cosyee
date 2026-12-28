@@ -456,7 +456,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 只在持有句柄串行权的引擎命令中调用。主会话 accept 不等待首投，也不撤销受理。 */
-  async submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult> {
+  async submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean | 'compact', retry?: string): Promise<SendResult> {
     const key = item.messageId;
     let duplicate = false;
     let behind = false;
@@ -468,7 +468,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const reasons = [...(this.sessionHolds.get(id) ?? [])].filter(r => !itemOnly(r));
       held = reasons.length > 0 || this.store.hasHeldThrough(id);
       // 仅本轮有效的本机整理插话可以越过自己的压缩暂停，不能越过其他原因。
-      if (onlyTurn && item.source === 'system' && held && this.holdReasons(id).every(r => r === 'compact')) held = false;
+      if (onlyTurn === 'compact' && item.source === 'system' && held && this.holdReasons(id).every(r => r === 'compact')) held = false;
       if (onlyTurn && held) throw fault('CONFLICT', '消息暂扣中');
       // 限本轮的插话只能和预留一起提交，不能留下可供下一轮拾取的普通输入。
       if (!onlyTurn) this.store.enqueue(id, reasons.length ? withHoldReasons(item, reasons) : item);
@@ -516,12 +516,12 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   private async attemptEngine(id: string, item: EngineQueueItem, port: EnginePort, options: {
-    first?: boolean; onlyTurn?: boolean; retry?: string; urgent?: boolean;
+    first?: boolean; onlyTurn?: boolean | 'compact'; retry?: string; urgent?: boolean;
   }): Promise<SendResult | undefined> {
     const { first, onlyTurn, retry, urgent } = options;
     const available = () => this.engines.get(id) === port && !this.disposed && this.canPump(id) && !this.systemHeads.has(id) && !this.urgentCount.has(id)
       && !this.liveEnvNeedsWait(id) && (!this.sessionHolds.get(id)?.size
-        || (onlyTurn && item.source === 'system' && this.sessionHolds.get(id)?.size === 1 && this.sessionHolds.get(id)?.has('compact')));
+        || (onlyTurn === 'compact' && item.source === 'system' && this.sessionHolds.get(id)?.size === 1 && this.sessionHolds.get(id)?.has('compact')));
     if (this.preparing.has(id) || !available()) return;
     const token = Symbol();
     this.preparing.set(id, token);
@@ -536,7 +536,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const recheck = () => {
         if (onlyTurn) {
           if (this.store.seen(id, item.messageId) || this.store.receipts.stateOf(id, item.messageId)
-              || (this.store.hasHeldThrough(id) && (item.source !== 'system' || this.holdReasons(id).some(r => r !== 'compact')))) return false;
+              || (this.store.hasHeldThrough(id) && (onlyTurn !== 'compact' || item.source !== 'system' || this.holdReasons(id).some(r => r !== 'compact')))) return false;
           this.store.enqueue(id, item);
           return true;
         }

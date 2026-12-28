@@ -13,8 +13,16 @@ function unconfirmed(state: ReadOnlySendState, error: unknown) {
     ['TRANSPORT_LOST', 'TIMEOUT', 'CANCELLED', 'SESSION_CLOSED'].includes(error.code));
 }
 
-export function hostSessions(registry: EngineRegistry, observer: TurnOptions = {}): Pick<HostSessions, 'run'> {
-  return { run: (spec, text, options) => execute(registry, observer, spec, text, options) };
+export function hostSessions(registry: EngineRegistry, observer: TurnOptions = {}): Pick<HostSessions, 'run' | 'tell'> {
+  return {
+    run: (spec, text, options) => execute(registry, observer, spec, text, options),
+    async tell(sessionId, text, messageId) {
+      const session = await registry.session(sessionId);
+      if ((await session.info()).kind !== 'automation') throw fault('CONFLICT', '不是自动化会话');
+      const result = await session.send({ messageId, source: 'system', mode: 'queue', content: [{ type: 'text', text }] });
+      return { messageId, duplicate: result.state === 'duplicate' };
+    },
+  };
 }
 
 async function execute(registry: EngineRegistry, observer: TurnOptions,
