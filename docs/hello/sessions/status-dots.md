@@ -18,12 +18,13 @@ paths:
 
 ## 概要
 
-- `SessionSummary.phase` 来自协调器。目录与置顶批读待投递和暂扣，待答读内存标记；读取信箱失败仅查询降级，流程判断仍抛错。流程阶段与执行事实不能互推：仅排队或重试可能没有进程，待答、交接、压缩可能仍在执行。
+- 侧栏、协作、详情卡、换号与交接只用 `running` 判断执行，非当前会话的可操作停止读 `actionableStop`（停止记录存在且非 retrying、compacting；缺省为否），待答可遮住停止点，不能从点色推断。当前流仍使用引擎业务帧。
+- `SessionSummary.phase` 来自协调器。目录与置顶批读待投递和暂扣，推送在文件核验结束后按会话现读 `state(id)`，不缓存队列结论；遇到损坏记录或读取异常按目录校正。全局排空只在开始、撤销真正改变状态时各通知一次已列出的目录及置顶、阶段两个集合；仅 hold 不通知。引擎上报、压缩、交接即使不改点色也通知。待答读内存标记；读取信箱失败仅查询降级，流程判断仍抛错。流程阶段与执行事实不能互推：仅排队或重试可能没有进程，待答、交接、压缩可能仍在执行。
 - 摘要直接调用 `DotState.indicators`（server/src/state.ts），由纯函数 `sessionIndicators` 派生 `running` 与 `dot`（`SessionDot`，shared/src/protocol.ts），计入原生与委派活跃后台，不计常驻。
 - 运行点只读执行器最近一次 `onStatus` 上报的 `reportedStatus`。热进程投递等待开轮时，`status` 可临时从 idle 变为 starting 而没有状态通知；订阅和协调阶段仍用 `status`，运行点不据此置顶或阻止未读。
 - 优先级：attention（待回应提问 / 计划审阅）> waiting（等后台）> running（执行中）> error（出错停下）/ retry（等待自动重试）> unread（已完成未查看）；null 为空闲。
 - error / retry 来自停止记录 `StopStore`（state.json 的 stops）。waiting、retrying、compacting 显示 retry，运行中优先显示 running。gave_up、stopped 显示 error。
-  - `DotState` 内部 `stopMarks` 镜像 stops：构造时从 state.json 载入，运行时由 manager 订阅 `stops.onChange` 调 `dots.setStop`，变化后发 `sessions.changed`。
+  - `DotState` 内部 `stopMarks` 镜像 stops：构造时从 state.json 载入，运行时由 manager 订阅 `stops.onChange` 调 `dots.setStop`，变化后交给 `sessions.changed` 合并发布。队列业务帧顺带记录待投和暂扣原因，即使状态点未变也通知阶段变化。
   - 重试通过本机系统头发送，预留前复核同一条 `retrying` 记录、账号、目录、实例和关停代次。未决投递先查命令行历史：已收到则确认并续跑，明确没收到才按原批次重投，无法判定时停下让用户选。保留停止记录的外部通知可凭信箱来源恢复投递，仍受未决、待答卡和流程暂扣限制。
   - 重试系统头写出后失联，等原进程退出、确认仍未决后，停止记录按系统头编号提示重新发送或放弃。用户处置前不会自动再发；断电重启后仍先查历史。
   - 协调器按 `retryPolicy` 分类、排期并在启动规划完成后注册轮询。交接先撤排期再校验，不等普通空闲；切号、借号压缩和普通重试先核对空闲与引擎可用性。持久化待答卡和错峰恢复也算忙碌；到点压缩尚未开始就遇忙，原排期留到下一轮，只有真正失败才记错误。选完换号配置再核对排期，手动重试和换号不能同时占用。发送失败和账号诊断按开始时的停止快照收尾，包括当时没有记录的情况。

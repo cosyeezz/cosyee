@@ -687,7 +687,7 @@ describe('HTTP 接口', () => {
 
     // A 未删除 → 失败计数；C 被永久删除
     const p = await (await post('/api/deleted/purge', { ids: [A, C] })).json();
-    expect(p).toMatchObject({ purged: 1, failed: 1 });
+    expect(p).toMatchObject({ purgedIds: [C], purged: 1, failed: 1 });
     expect(fs.existsSync(path.join(dir, `${C}.jsonl`))).toBe(false);
     expect(fs.existsSync(path.join(dir, `${A}.jsonl`))).toBe(true);
     expect(await get('/api/deleted')).toEqual([]);
@@ -791,20 +791,24 @@ describe('HTTP 接口', () => {
     srv.manager.addClient(client);
     try {
       dots.setAttention(a, true);
+      srv.manager.changes.flush();
       notifications.length = 0;
       dots.setBackground(a, 1, 'delegate');
       expect(dots.dot(a)).toBe('attention');
-      expect(notifications).toContain('sidebar.changed');
+      srv.manager.changes.flush();
+      expect(notifications).toContain('sessions.changed');
       expect((await get(`/api/sessions?cwd=${encodeURIComponent(otherDir)}`))[0])
         .toMatchObject({ id: a, dot: 'attention', running: true });
       expect((await post(`/api/sessions/${c}/delete`, { cwd: wsDir })).status).toBe(409);
       expect(await (await batch([b, c])).json()).toEqual({ deleted: 1, skipped: 1, deletedIds: [b] });
       expect(await get('/api/deleted')).toMatchObject([{ id: b, origin: { sessionId: a, kind: 'send' } }]);
       expect((await post(`/api/sessions/${b}/restore`)).status).toBe(200);
+      srv.manager.changes.flush();
       notifications.length = 0;
       dots.setBackground(a, 0, 'delegate');
       expect(dots.dot(a)).toBe('attention');
-      expect(notifications).toContain('sidebar.changed');
+      srv.manager.changes.flush();
+      expect(notifications).toContain('sessions.changed');
     } finally {
       srv.manager.removeClient(client);
     }
@@ -836,7 +840,7 @@ describe('HTTP 接口', () => {
     expect(await get('/api/deleted')).toMatchObject([{ id: c }]);
     expect(await (await batch([b])).json()).toMatchObject({ deleted: 2, skipped: 0 });
     expect(await (await post('/api/deleted/purge', { ids: [b, c, a] })).json())
-      .toEqual({ purged: 3, failed: 0, error: null });
+      .toEqual({ purgedIds: expect.arrayContaining([a, b, c]), purged: 3, failed: 0, error: null });
     for (const item of [old, bFiles, cFiles]) expect(fs.existsSync(item.file)).toBe(false);
     expect(srv.store.state.sendOrigins[b]).toBeUndefined();
     expect(srv.store.state.handoffOrigins[c]).toBeUndefined();

@@ -6,6 +6,8 @@ import { accountFrames, changeFrames, createGlobalNotifier, engineUpdatedFrames 
 type RegistryWatch = (change: RegistryChange) => void;
 type AccountWatch = () => void;
 
+import { SessionChanges } from '../../session/changes.js';
+
 // 适配器属于注册中心；即便运行时能访问，也不允许通知器绕过 watch 直订。
 function registryWithAdapters<T>(registry: T, adapters: unknown[]) {
   return { ...registry, adapters };
@@ -44,26 +46,31 @@ function setup(types: string[] = ['claude', 'agy', 'codex', 'codebuddy', 'dsh', 
   const frames: ServerMsg[] = [];
   const broadcast = vi.fn((msg: ServerMsg) => { frames.push(msg); });
   const onError = vi.fn();
-  const notifier = createGlobalNotifier({ registry: registryWithAdapters(registry, adapters), broadcast, onError });
+  const changes = new SessionChanges(() => null, broadcast);
+  const notifier = createGlobalNotifier({ registry: registryWithAdapters(registry, adapters), broadcast, onError,
+    session: (id, cwd) => changes.session(id, cwd) });
   const registryChange = (change: RegistryChange) => {
     if (!registryCb) throw new Error('registry.watch 未订阅');
     registryCb(change);
   };
-  return { notifier, frames, broadcast, onError, registryOff, adapterOffs, adapterWatch, registryChange };
+  return { changes, notifier, frames, broadcast, onError, registryOff, adapterOffs, adapterWatch, registryChange };
 }
 
 describe('全局帧对照表', () => {
-  it('RegistryChange session → sessions.changed { cwd }，只带旧字段', () => {
+  it('RegistryChange session 交发布器合并', () => {
     const h = setup();
     h.registryChange(sessionChange('/work/a'));
-    expect(h.frames).toEqual([{ t: 'sessions.changed', cwd: '/work/a' }]);
+    expect(h.frames).toEqual([]);
+    h.changes.flush();
+    expect(h.frames).toMatchObject([{ dirs: ['/work/a'] }]);
     expect(h.broadcast).toHaveBeenCalledTimes(1);
   });
 
-  it('RegistryChange session.removed → sidebar.changed（旧 forgetSession → notifySidebar）', () => {
+  it('RegistryChange session.removed 不重复通知', () => {
     const h = setup();
     h.registryChange({ kind: 'session.removed', machine: 'local', sessionId: 's1' });
-    expect(h.frames).toEqual([{ t: 'sidebar.changed' }]);
+    h.changes.flush();
+    expect(h.frames).toEqual([]);
   });
 
   it('RegistryChange engines → subagents.changed（旧组件装/卸只刷新后端可用性）', () => {
@@ -115,10 +122,12 @@ describe('全局帧对照表', () => {
   it('每次映射生成独立帧对象，广播方修改帧不会污染后续事件', () => {
     const h = setup();
     h.registryChange(sessionChange('/work/a'));
-    const first = h.frames[0] as { t: 'sessions.changed'; cwd: string };
-    first.cwd = '/mutated';
+    h.changes.flush();
+    const first = h.frames[0];
+    if (first?.t === 'sessions.changed') first.dirs.push('/mutated');
     h.registryChange(sessionChange('/work/a'));
-    expect(h.frames[1]).toEqual({ t: 'sessions.changed', cwd: '/work/a' });
+    h.changes.flush();
+    expect(h.frames[1]).toMatchObject({ dirs: ['/work/a'] });
   });
 });
 
@@ -182,16 +191,15 @@ describe('组件更新 engineUpdated', () => {
 });
 
 describe('同步时机', () => {
-  it('旧版无去抖：每次变化立即广播，不创建定时器', () => {
+  it('重复会话在发布器窗口内只发一帧', () => {
     vi.useFakeTimers();
     try {
       const h = setup();
       h.registryChange(sessionChange('/work/a'));
       h.registryChange(sessionChange('/work/a'));
-      expect(h.frames).toEqual([
-        { t: 'sessions.changed', cwd: '/work/a' },
-        { t: 'sessions.changed', cwd: '/work/a' },
-      ]);
+      expect(h.frames).toEqual([]);
+      vi.advanceTimersByTime(150);
+      expect(h.frames).toMatchObject([{ dirs: ['/work/a'] }]);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -470,8 +478,8 @@ describe('异常隔离', () => {
     expect(() => registryCb!(null as unknown as RegistryChange)).not.toThrow();
     expect(frames).toHaveLength(before);
     expect(onError).toHaveBeenCalledWith('registry', expect.any(Error));
-    registryCb!(sessionChange('/work/a'));
-    expect(frames.at(-1)).toEqual({ t: 'sessions.changed', cwd: '/work/a' });
+    registryCb!({ kind: 'engines', machine: 'local' });
+    expect(frames.at(-1)).toEqual({ t: 'subagents.changed' });
     n1.dispose();
     n2.dispose();
   });
@@ -512,12 +520,13 @@ describe('与旧广播并存', () => {
     createGlobalNotifier({
       registry: { machine: 'local', watch: (cb: RegistryWatch) => { changed = cb; return () => {}; } },
       broadcast: (msg) => { frames.push(msg); }, onError,
+      session: (id, cwd) => expect([id, cwd]).toEqual(['s1', '/a']),
       accept: () => { if (broken) throw new Error('坏了'); return true; },
     });
     changed(sessionChange('/a'));
     broken = false;
     changed(sessionChange('/a'));
     expect(onError).toHaveBeenCalledTimes(1);
-    expect(frames).toEqual([{ t: 'sessions.changed', cwd: '/a' }]);
+    expect(frames).toEqual([]);
   });
 });

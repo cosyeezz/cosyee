@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
 // 输入框里的会话芯片：粘贴 / 输入本机已知会话的完整 sessionId → 芯片（标题 + 复制按钮）；发送时还原成 会话「标题」（sessionId: id）
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createRef } from 'react';
+import { act, createRef, startTransition, Suspense } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { SessionSummary } from '@cosyee/shared';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
 import { FlowMetaContext, defaultSkillLoader, type FlowMeta } from '../flow/flowContext';
 import { readSessionDraft, writeSessionDraft } from './draft';
+import { DraftWrites } from './draftWrites';
 import { readSegments } from './editorDom';
+import { scanEditor, setSelectionOffsets } from './mdEditorDom';
 import { chipifySessionRefs, createSessionChip } from './sessionChip';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -37,7 +39,13 @@ function mount(extra: Partial<ComposerProps> = {}) {
     slashCommands: [], skills: [], config: { model: 'sonnet', effort: 'medium' }, onConfigChange: () => {},
     ...extra,
   };
-  act(() => root!.render(<FlowMetaContext.Provider value={meta}><Composer ref={ref} {...props} /></FlowMetaContext.Provider>));
+  const wait = new Promise<void>(() => {});
+  const block = vi.fn((): never => { throw wait; });
+  const Block = block;
+  const render = (key = props.sessionKey, pause = false, disabled = props.disabled) => root!.render(<Suspense fallback={null}>
+    <FlowMetaContext.Provider value={meta}><Composer ref={ref} {...props} sessionKey={key} disabled={disabled} />{pause && <Block />}</FlowMetaContext.Provider>
+  </Suspense>);
+  act(() => render());
   const ed = () => host!.querySelector<HTMLElement>('.cz-composer__editor')!;
   const key = (k: string) => {
     act(() => { ed().dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })); });
@@ -65,7 +73,7 @@ function mount(extra: Partial<ComposerProps> = {}) {
     });
   };
   const chips = () => Array.from(ed().querySelectorAll<HTMLElement>('.cz-sref--edit'));
-  return { onSend, ref, ed, key, type, paste, chips };
+  return { onSend, ref, ed, key, type, paste, chips, render, block };
 }
 
 let writeText: ReturnType<typeof vi.fn>;
@@ -82,6 +90,77 @@ afterEach(() => {
   root = host = null;
   localStorage.clear();
   window.getSelection()?.removeAllRanges();
+});
+
+describe('草稿提交边界', () => {
+  it('组字中卸载保存正文、引用和附件', () => {
+    const quotes = [{ quote: '摘录', reply: '回答' }];
+    const { ed, type, ref } = mount({ sessionKey: A, quotes });
+    type('正文');
+    act(() => { ref.current!.insertChips([{ kind: 'file', path: '/doc.txt' }]); });
+    act(() => {
+      ed().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      ed().append('组字');
+      ed().dispatchEvent(new Event('input', { bubbles: true }));
+      root!.render(null);
+    });
+    expect(readSessionDraft(A)).toEqual({ text: expect.stringMatching(/正文.*doc.txt.*组字/), quotes });
+  });
+
+  it('切换和卸载不覆盖后来写入的草稿，发送后不写回', () => {
+    const { type, render, ref } = mount({ sessionKey: A });
+    type('旧');
+    writeSessionDraft(A, { text: '较新' });
+    act(() => render(UNKNOWN));
+    expect(readSessionDraft(A).text).toContain('较新');
+    type('已发');
+    act(() => { ref.current!.submit(); root!.render(null); });
+    expect(readSessionDraft(UNKNOWN).text).toBe('');
+  });
+
+  it.each(['解禁', '切走', '永久删除'])('禁用时先等待，%s 后处理恢复原文', path => {
+    const draftWrites = new DraftWrites(vi.fn());
+    const m = mount({ sessionKey: A, draftWrites });
+    m.type('原文');
+    act(() => m.render(A, false, true));
+    act(() => draftWrites.restore(A, '恢复'));
+    expect(m.ed().textContent).toBe('原文');
+    if (path === '永久删除') draftWrites.purge(A);
+    act(() => m.render(path === '解禁' ? A : UNKNOWN, false, false));
+    expect(m.ed().textContent).toBe(path === '解禁' ? '原文\n恢复' : '');
+    expect(readSessionDraft(A).text).toBe(path === '永久删除' ? '' : '原文\n恢复');
+  });
+
+  it('分支预填不覆盖未防抖的正文', () => {
+    const draftWrites = new DraftWrites(vi.fn());
+    const m = mount({ sessionKey: A, draftWrites });
+    m.type('未保存');
+    act(() => draftWrites.restore(A, '预填', 'prefill'));
+    expect(m.ed().textContent).toBe('未保存');
+  });
+
+  it('下游暂停渲染时防抖只写已挂载会话', () => {
+    vi.useFakeTimers();
+    try {
+      writeSessionDraft(UNKNOWN, { text: '另一个草稿' });
+      const { type, render, block } = mount({ sessionKey: A });
+      type('未切走');
+      act(() => startTransition(() => render(UNKNOWN, true)));
+      expect(block).toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(400));
+      expect(readSessionDraft(UNKNOWN).text).toBe('另一个草稿');
+      expect(readSessionDraft(A).text).toBe('未切走');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('下游暂停渲染时仍能提交已挂载会话', () => {
+    const { type, render, ref, block, onSend } = mount({ sessionKey: A });
+    type('未切走');
+    act(() => startTransition(() => render(UNKNOWN, true)));
+    expect(block).toHaveBeenCalled();
+    act(() => ref.current!.submit());
+    expect(onSend).toHaveBeenCalledWith('未切走', []);
+  });
 });
 
 describe('明确拒发后恢复原文', () => {
@@ -164,6 +243,47 @@ describe('输入框会话芯片', () => {
 });
 
 describe('chipifySessionRefs / readSegments', () => {
+  it('整段引用内只有字面对象符时可转换，包含真实节点时不吞节点', () => {
+    const ed = document.createElement('div');
+    const old = createSessionChip(A, '旧');
+    ed.append('会话「', old, `」（sessionId: ${A}） 会话「\ufffc」（sessionId: ${A}）`);
+    expect(chipifySessionRefs(ed, id => titles[id])).toBe(true);
+    expect(scanEditor(ed).chips[0]).toBe(old);
+    expect(scanEditor(ed).text).toBe(`会话「\ufffc」（sessionId: ${A}） \ufffc`);
+  });
+
+  it('选区恰好止于芯片之前，退格交给浏览器', () => {
+    const { ed, chips } = mount();
+    ed().replaceChildren('甲', createSessionChip(A, '标题'));
+    setSelectionOffsets(ed(), 0, 1);
+    const event = new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true });
+    act(() => { ed().dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(false);
+    expect(chips()).toHaveLength(1);
+  });
+
+  it('列表缩进映射真实引用位置，退格不误删字面对象符', () => {
+    const m = mount();
+    m.type(`- \ufffc ${A}`);
+    const ed = m.ed(), old = m.chips()[0];
+    setSelectionOffsets(ed, 2, 2);
+    m.key('Tab');
+    expect(scanEditor(ed).text).toBe('  - \ufffc \ufffc');
+    expect(scanEditor(ed).positions).toEqual([6]);
+    setSelectionOffsets(ed, 5, 5);
+    m.key('Backspace');
+    expect(scanEditor(ed).text).toBe('  - \ufffc \ufffc');
+    expect(m.chips()[0]).toBe(old);
+  });
+
+  it('已知会话编号前的字面对象符不占用芯片', () => {
+    const ed = document.createElement('div');
+    const old = createSessionChip(A, '旧');
+    ed.append(`前\ufffc ${A} `, old, '\ufffc');
+    expect(chipifySessionRefs(ed, id => titles[id])).toBe(true);
+    expect(ed.querySelectorAll('.cz-sref--edit')[1]).toBe(old);
+    expect(readSegments(ed)).toEqual([{ t: 'text', text: `前\ufffc 会话「修复登录」（sessionId: ${A}） 会话「旧」（sessionId: ${A}）\ufffc` }]);
+  });
   it('换成芯片后 readSegments 输出还原文字，光标落在芯片之后', () => {
     const ed = document.createElement('div');
     ed.contentEditable = 'true';

@@ -770,6 +770,15 @@ describe('交接等待安全点和子代理完成', () => {
     act(() => latestApi!.onHandoff!());
     await flush();
   };
+  it.each([['attention', true], ['error', false]] as const)('其他会话换号按停止事实显示立即执行，不推断 %s 点', async (dot, actionableStop) => {
+    const other = { ...session, id: 'other', dot, actionableStop, running: false };
+    const pool = sampleAccounts([{ id: 'a', name: 'Main' }, { id: 'b', name: 'Backup' }]);
+    render({ ...base, accounts: pool, engineAccounts: { codex: pool }, view, findSession: id => id === other.id ? other : undefined });
+    act(() => latestApi!.rowAccountOf(other)!.onSwitch!(other));
+    await flush();
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect([...dialog.querySelectorAll('button')].some(b => b.textContent === '立即执行')).toBe(actionableStop);
+  });
   const hint = () => document.querySelector('.cz-handoff__running')?.textContent;
   const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
     .find(b => b.textContent === '交给新会话')!;
@@ -962,12 +971,13 @@ describe('交接等待安全点和子代理完成', () => {
   });
 
   it.each([
+    ['attention', 0, '等待主会话到达安全点'],
     ['running', 0, '等待主会话到达安全点'],
     ['waiting', 1, '等待 1 个子代理完成'],
   ] as const)('侧栏其他会话状态点为 %s 时由服务端校验，不继承当前会话进度', async (dot, wrapping, message) => {
     const flash = vi.fn();
     const selectSession = vi.fn();
-    const other = { ...session, id: 'other', dot };
+    const other = { ...session, id: 'other', dot, running: true };
     render({ ...base, flash, selectSession, findSession: id => id === other.id ? other : undefined,
       view: { ...view, handoff: { state: 'wrapping', remaining: 2 } } });
     act(() => latestApi!.rowAccountOf(other)!.onHandoff!(other));

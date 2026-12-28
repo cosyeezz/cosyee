@@ -385,7 +385,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     const switchSpy = vi.spyOn(manager, 'switchSessionAccount').mockImplementation(
       () => new Promise((resolve) => { release = resolve; }),
     );
-    const sidebarSpy = vi.spyOn(manager, 'notifySidebar');
     const { base, close } = await startTestHttp({
       port: () => 0,
       version: '0.1.0-test',
@@ -418,7 +417,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       const res = await resP;
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ ok: true });
-      expect(sidebarSpy).toHaveBeenCalled();
 
       const failP = post({ account: 'acca', wait: true });
       await vi.waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(2));
@@ -677,7 +675,12 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
     const t = await setup();
     try {
       t.setStop();
+      const change = vi.spyOn(t.manager.changes, 'session');
+      const events = vi.spyOn(t.manager, 'emitAccountSwitch');
       const noRun = await t.post({ account: 'acca', wait: true });
+      const done = events.mock.calls.findIndex(([e]) => e.sessionId === sid && e.state === 'done');
+      expect(done).toBeGreaterThanOrEqual(0);
+      expect(change.mock.calls.filter(([id], i) => id === sid && change.mock.invocationCallOrder[i]! > events.mock.invocationCallOrder[done]!)).toHaveLength(1);
       expect(noRun.status).toBe(200);
       expect(t.accounts.boundAccount(sid)).toBe('acca');
       expect(t.retrySpy).not.toHaveBeenCalled();
@@ -912,6 +915,14 @@ describe('WS account-switch 事件推送与信箱等待旧进程退出', () => {
     expect(recvB).toEqual([]);
     expect(recvC).toEqual([]);
     expect(onSwitch).toHaveBeenCalledTimes(2);
+    const change = vi.spyOn(manager.changes, 'session');
+    for (const state of ['waiting', 'done', 'failed', 'cancelled'] as const) {
+      manager.emitAccountSwitch({ ...singleEv, state });
+      expect(change.mock.calls.map(([id]) => id), state).toEqual([singleEv.sessionId]);
+      change.mockClear();
+    }
+    manager.emitAccountSwitch({ sessionId: '*', state: 'done' });
+    expect(change).not.toHaveBeenCalled();
   });
 
   it('公开发送遇到空闲进程账号不符时，等旧进程真正退出才建新进程并只发送一次', async () => {

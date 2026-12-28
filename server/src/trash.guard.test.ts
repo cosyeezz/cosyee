@@ -16,6 +16,7 @@ const locate = async () => null;
 function setup() {
   const events: string[] = [];
   const store = {
+    getSkillOptSession: vi.fn(),
     state: { deleted: { [root]: { cwd: 'test' }, [child]: { cwd: 'test' } } },
     sessionOriginOf: (id: string) => id === child ? { sessionId: root } : undefined,
     clearSessionState: (id: string) => events.push('clear:' + id),
@@ -27,7 +28,7 @@ function setup() {
   };
   const prepare = vi.fn(async (_ids: readonly string[]) => guard);
   const trash = new Trash(store as never, dots as never, { clear: vi.fn() } as never, Date.now, undefined, prepare);
-  return { trash, guard, prepare, events, dots };
+  return { trash, guard, prepare, events, dots, store };
 }
 
 it('refuses the entire group when its runtime owner cannot release it', async () => {
@@ -78,6 +79,24 @@ afterEach(() => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+it('永久删除读第二个成员阶段失败时保留全部文件并释放锁', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-trash-stage-'));
+  tempDirs.push(dir);
+  vi.stubEnv('CLAUDE_CONFIG_DIR', dir);
+  const project = path.join(dir, 'projects', 'test');
+  fs.mkdirSync(project, { recursive: true });
+  const file = (id: string) => path.join(project, `${id}.jsonl`);
+  for (const id of [root, child]) fs.writeFileSync(file(id), 'keep');
+  const { store, trash, guard } = setup();
+  store.getSkillOptSession.mockReturnValueOnce(null).mockImplementationOnce(() => { throw Error('stage'); });
+  const find = async (id: string) => ({ dir: project, file: file(id), mtimeMs: 0 });
+  await expect(trash.purge(child, find)).rejects.toThrow('stage');
+  expect(guard.release).toHaveBeenCalledOnce();
+  expect([root, child].map(id => fs.existsSync(file(id)))).toEqual([true, true]);
+  await trash.purge(child, find);
+  expect(guard.release).toHaveBeenCalledTimes(2);
 });
 
 it.each([

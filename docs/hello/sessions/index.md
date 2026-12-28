@@ -1,11 +1,11 @@
 - 头像/状态点/立绘/沙漏、停止记录归属、到点重试、压缩遇忙与重试中断 → status-dots.md
 - 加载/会话列表热查/扫描缓存/心跳/交接等待与重连/Mermaid → stream-load.md
 - 分页、分段转录与用量、分叉范围 → history-paging.md
-- 会话列表摘要/置顶与阶段共享数据、活动/纪要面板、按编号读取详情 → activity.md
+- 会话列表摘要/启动断线核对/分支选择次数/按条推送与目录失效/永久删除成功与部分失败/置顶与阶段共享数据、活动/纪要面板、按编号读取详情 → activity.md
 - 系统提示 → system-prompt.md
 - 翻译、七后端文本待命槽、短文本超时 → translate.md
 - 辅助/标题 → auxiliary-models.md
 - 接续/回收站 → origin-nest.md
 - 协调器压缩、闲置预整理、交接转交、命令前快照、写库失败放行、后台任务与未读回注 → idle-compact.md
-- 草稿 → composer-draft.md
+- 草稿连续提交与引用消费、听写跨段重输、混排占位与附件分隔符、字面 U+FFFC、同编号旧框关闭回退、缓存 handle 与队列动作只读、匿名首发认领、永久删除清空在途与积压、上传与取消门禁、拒发、撤回与回退 → composer-draft.md
 - 引擎/分支 → main-engine.md

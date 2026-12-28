@@ -61,7 +61,7 @@ export function collabReceived(sessions: readonly SessionSummary[]): CollabRecei
     if (!p) continue;
     const key = `${p.machine}|${p.sessionId}`;
     const hit = map.get(key);
-    const running = s.dot === 'running' || s.dot === 'waiting';
+    const running = !!s.running;
     if (!hit) {
       map.set(key, { key, machine: p.machine, title: p.title, count: 1, running, latestId: s.id, latestAt: s.lastActiveAt });
       continue;

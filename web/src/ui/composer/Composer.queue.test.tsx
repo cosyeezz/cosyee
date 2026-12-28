@@ -202,10 +202,10 @@ describe('Composer 队列列表', () => {
   });
 });
 
-describe('Composer.restoreText', () => {
+describe('Composer.restoreRejectedText', () => {
   it('编辑区为空：直接填入，@"路径" 还原为标签', () => {
-    const m = mount({});
-    act(() => m.ref.current!.restoreText('看 @"C:\\a\\b.ts" 这个', 'append'));
+    const m = mount({ sessionKey: 'q' });
+    act(() => m.ref.current!.restoreRejectedText('q', '看 @"C:\\a\\b.ts" 这个', 'append'));
     expect(m.ed().querySelectorAll('.cz-chip')).toHaveLength(1);
     expect(m.ed().querySelector<HTMLElement>('.cz-chip')?.dataset.path).toBe('C:\\a\\b.ts');
     m.key('Enter');
@@ -213,11 +213,11 @@ describe('Composer.restoreText', () => {
   });
 
   it('append：已有内容时换行追加；replace：整体替换', () => {
-    const m = mount({});
+    const m = mount({ sessionKey: 'r' });
     act(() => m.ref.current!.appendText('已有'));
-    act(() => m.ref.current!.restoreText('撤回的', 'append'));
+    act(() => m.ref.current!.restoreRejectedText('r', '撤回的', 'append'));
     expect(m.ed().textContent).toBe('已有\n撤回的');
-    act(() => m.ref.current!.restoreText('回退的', 'replace'));
+    act(() => m.ref.current!.restoreRejectedText('r', '回退的', 'replace'));
     expect(m.ed().textContent).toBe('回退的');
   });
 });

@@ -133,35 +133,38 @@ export class Trash {
   }
 
   /** 批量恢复：不在已删除列表里的 id 忽略。返回实际恢复的 id。 */
-  restoreMany(ids: string[]): string[] {
+  restoreMany(ids: string[], restoredRow?: (id: string, cwd: string) => void): string[] {
     const restored = new Set<string>();
     for (const id of ids) {
       if (!this.isDeleted(id)) continue;
       const group = this.deletedGroup(id);
       if (!group.some((sid) => this.purging.has(sid))) for (const sid of group) restored.add(sid);
     }
-    for (const id of restored) delete this.store.state.deleted[id];
+    for (const id of restored) {
+      restoredRow?.(id, this.store.state.deleted[id]!.cwd);
+      delete this.store.state.deleted[id];
+    }
     if (restored.size) this.store.save();
     return [...restored];
   }
 
   /** 恢复整组，返回所选会话的 cwd。 */
-  restore(id: string): string {
+  restore(id: string, restoredRow?: (id: string, cwd: string) => void): string {
     const e = this.store.state.deleted[id];
     if (!e) throw new HttpError(404, '该会话不在已删除列表里');
-    if (!this.restoreMany([id]).length) throw new HttpError(409, '会话正在永久删除');
+    if (!this.restoreMany([id], restoredRow).length) throw new HttpError(409, '会话正在永久删除');
     return e.cwd;
   }
 
-  async purgeMany(ids: string[], locate: Locate, onPurged?: (id: string) => void): Promise<{ purged: string[]; failed: { id: string; error: string }[] }> {
+  async purgeMany(ids: string[], locate: Locate, onPurged?: (id: string, cwd: string, stage: boolean) => void): Promise<{ purged: string[]; failed: { id: string; error: string }[] }> {
     const purged = new Set<string>();
     const failed: { id: string; error: string }[] = [];
     for (const id of ids) {
       if (purged.has(id)) continue;
       try {
-        await this.purge(id, locate, (sid) => {
+        await this.purge(id, locate, (sid, cwd, stage) => {
           purged.add(sid);
-          onPurged?.(sid);
+          onPurged?.(sid, cwd, stage);
         });
       } catch (e) {
         failed.push({ id, error: e instanceof Error ? e.message : String(e) });
@@ -171,7 +174,7 @@ export class Trash {
   }
 
   /** 永久删除整组。先校验全部记录路径，再从最早的来源开始删，失败时可从接续行重试。 */
-  async purge(id: string, locate: Locate, onPurged?: (id: string) => void): Promise<void> {
+  async purge(id: string, locate: Locate, onPurged?: (id: string, cwd: string, stage: boolean) => void): Promise<void> {
     if (!isSessionUuid(id)) throw new HttpError(400, '会话 id 不合法');
     if (!this.isDeleted(id)) throw new HttpError(404, '只能永久删除已在「已删除」列表里的会话');
     const ids = this.deletedGroup(id).reverse();
@@ -192,15 +195,17 @@ export class Trash {
       // remains held until sidecars, bindings and in-memory state are gone.
       if (this.preparePurge) guard = await this.preparePurge([...ids]);
       ensureIdle();
-      for (const [i, sid] of ids.entries()) {
+      // 全组通知所需的元数据先读完；任一读取失败时还没有删文件。
+      const members = ids.map(sid => ({ sid, cwd: this.store.state.deleted[sid]!.cwd, stage: !!this.store.getSkillOptSession(sid) }));
+      for (const [i, { sid, cwd, stage }] of members.entries()) {
         const target = paths[i];
         if (target) {
           await fs.promises.rm(target.side, { recursive: true, force: true });
           await fs.promises.rm(target.file, { force: true });
         }
-        guard?.remove(sid, this.store.state.deleted[sid]!.cwd);
+        guard?.remove(sid, cwd);
         this.clearPurged(sid);
-        onPurged?.(sid);
+        onPurged?.(sid, cwd, stage);
       }
     } finally {
       try {

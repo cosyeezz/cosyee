@@ -60,7 +60,7 @@ paths:
 - 前端回落到过期摘要 → `useSessionAccount` 用 `liveSeen` 记住本次订阅收到过切换事件，done / cancelled 后不再读 `accountSwitching` 摘要（c442b85）。
 - plan-handoff 必须先 `validateTarget` 再改任何状态，失败时原会话不受影响（4236b73）。
 - 切号只换账号不换模型 → 旧账号专属的映射别名 / 自定义型号发给另一类账号，界面显示 ≠ 实际调用 → 会话 `config.model` 必须随账号对齐（换号时先持久化新配置，不能等普通消息投递时再纠正）。
-- 单会话切换完成后前端 `current.account` 滞后 → 异步分支切完不通知 → 改由 `switchSessionAccount` 完成时服务端统一 `notifySidebar()`，前端收到 `account-switch` done 就地改会话行。
+- 单会话切换完成后前端 `current.account` 滞后 → 异步分支切完不通知 → 改由 `switchSessionAccount` 完成时服务端统一标记该会话变化，路由不重复发，前端收到 `account-switch` done 就地改会话行。
 - CodeBuddy 网关回显请求里的模型名，映射账号下界面永远显示别名 → 网关响应与记账改用 `resolveModel` 解析后的上游模型 id（`gateway.ts` 的 `modelName = native.model.id`）；上下文窗口按 CLI 自己的 `--model` 判断；会话悬浮卡片用 `mappedModelText` 显示映射后的真实模型。
 
 ## 关键变更

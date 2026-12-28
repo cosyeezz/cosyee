@@ -14,8 +14,8 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 export interface PinsOptions {
   now?: () => number;
   idleMs?: number;
-  /** 有自动置顶到期被清掉时调用（server.ts 里接到 manager.notifySidebar） */
-  onExpire?: () => void;
+  /** 有自动置顶到期被清掉时调用，带上原目录 */
+  onExpire?: (id: string, cwd: string) => void;
   /** 会话当前是否有状态点（server.ts 里接 DotState；服务重启后持久化的蓝点也据此保持置顶） */
   hasStatus?: (id: string) => boolean;
   /** 是否为跨机协作（peer）会话：跨机会话跳过自动置顶，手动置顶不受影响 */
@@ -33,7 +33,7 @@ let pinsScheduleSequence = 0;
 export class Pins {
   private readonly now: () => number;
   private readonly idleMs: number;
-  private readonly onExpire: () => void;
+  private readonly onExpire: (id: string, cwd: string) => void;
   private readonly hasStatus: (id: string) => boolean;
   private readonly isPeer: (id: string) => boolean;
   /** 当前有状态点的会话（有状态期间自动置顶永不过期） */
@@ -181,12 +181,12 @@ export class Pins {
       if (this.held(id)) continue;
       if (this.now() - a.at >= this.idleMs) {
         delete st.autoPinned[id];
+        if (notify) this.onExpire(id, a.cwd);
         changed = true;
       }
     }
     if (changed) {
       this.store.save();
-      if (notify) this.onExpire();
     }
     this.schedule();
     return changed;

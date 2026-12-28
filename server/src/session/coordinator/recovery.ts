@@ -42,8 +42,7 @@ export interface RecoveryPorts {
   poll(): void;
   protectedGhost(id: string): boolean;
   accountDir(id: string): string | null;
-  forgetGhost(id: string): void;
-  sidebar(): void;
+  forgetGhost(id: string, cwd?: string): void;
   undelivered(id: string): void;
 }
 

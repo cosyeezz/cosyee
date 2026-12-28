@@ -4,6 +4,7 @@ import { act, type ReactElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountRow, AccountSnapshot, ServerMsg, SessionSummary } from '@cosyee/shared';
 import { api, socket } from '../core/api';
+import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
 import { accountStore } from '../core/accounts';
 import { MainApp } from './MainApp';
 
@@ -124,6 +125,31 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('千行：相同改名分别经目录和置顶重拉、按条推送，比较请求和实际行渲染', async () => {
+  showSidebar = true;
+  sessions = [session, other, ...Array.from({ length: 998 }, (_, i) => ({ ...other, id: `row-${i}` }))];
+  const render = vi.spyOn(rowMenu, 'rowAccountText');
+  await open('pin');
+  const requests = vi.mocked(fetch);
+  const count = () => requests.mock.calls.filter(([url]) => /^\/api\/(sessions\?|pins$)/.test(String(url))).length;
+  render.mockClear(); requests.mockClear();
+  sessions[1] = { ...other, title: '标题甲' };
+  const common = { t: 'sessions.changed' as const, epoch: '00000000-0000-4000-8000-000000000000' };
+  await emit({ ...common, seq: 1, items: [], dirs: [session.cwd], scopes: ['pins'] });
+  await flush();
+  expect(count()).toBe(2);
+  expect(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
+  render.mockClear(); requests.mockClear();
+  const next = { ...common, seq: 2, items: [{ ...other, title: '标题乙' }], dirs: [], scopes: [] };
+  await emit(next);
+  await flush();
+  expect(count()).toBe(0);
+  expect(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
+  const bytes = (obj: unknown) => new TextEncoder().encode(JSON.stringify(obj)).length;
+  const old = bytes({ t: common.t, cwd: session.cwd });
+  console.log('1000 summaries: old frame / old with lists / new frame', old, old + bytes(sessions) + bytes([pinned]), bytes(next));
+}, 30000);
+
 it('侧栏单条更新只重绘对应行', async () => {
   showSidebar = true;
   sessions = [session, other, { ...other, id: 's3' }];
@@ -136,7 +162,7 @@ it('侧栏单条更新只重绘对应行', async () => {
   expect.soft(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
   render.mockClear();
   sessions[1] = { ...other, title: '自动生成', config: { ...other.config!, model: 'changed' } };
-  await emit({ t: 'sidebar.changed' });
+  await emit({ t: 'sessions.changed', epoch: 'test', seq: 1, items: [sessions[1]!], dirs: [], scopes: [] });
   await flush();
   expect(render.mock.calls.map(([s]) => s.id)).toEqual(['s2']);
 });
@@ -193,6 +219,34 @@ describe('服务端明确拒发后恢复原文', () => {
     expect(editor().textContent!.match(/原文/g)).toHaveLength(1);
     expect(editor().textContent).toMatch(/^新草稿/);
     expect(sent()).toHaveLength(1);
+  });
+
+  it.each([99, 100, 101])('后台 %i 条撤回不挤掉当前拒发，直接追加到带引用的草稿', async length => {
+    await open();
+    const quotes = [{ quote: '引用', reply: '回复' }];
+    writeSessionDraft('s2', { text: '已有', quotes });
+    const items = Array.from({ length }, (_, n) => `item${n}!`);
+    for (const id of items) await emit({ t: 'queue.cancelled', sessionId: 's2', id, ok: true, text: id });
+    await enter('待确认');
+    await reject(lastId());
+    expect(editor().textContent).toBe('待确认');
+    expect(readSessionDraft('s2')).toEqual({ text: ['已有', ...items].join('\n'), quotes });
+    await act(async () => shell.sidebar.props.onSelectSession('s2'));
+    expect(editor().textContent).toContain(items[0]);
+    expect(editor().textContent).toContain(items[length - 1]);
+  });
+
+  it('组字时多条拒发在切走后按到达顺序写回', async () => {
+    await open();
+    await enter('甲');
+    const first = lastId();
+    await enter('乙');
+    await act(async () => { editor().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await reject(lastId());
+    await reject(first);
+    await act(async () => shell.sidebar.props.onSelectSession('s2'));
+    expect(readSessionDraft('s1').text).toBe('乙\n甲');
+    expect(editor().textContent).toBe('');
   });
 
   it('引擎接收后即使再收到拒发也不恢复', async () => {

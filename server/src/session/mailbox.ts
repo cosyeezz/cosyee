@@ -975,7 +975,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const liveEnvWait = !isolated && this.liveEnvNeedsWait(sessionId);
     const memHolds = this.sessionHolds.get(sessionId);
 
-    for (const item of isolated ? this.store.readableInputs(sessionId) : this.store.pending(sessionId, true)) {
+    const inputs = isolated ? this.store.readableInputs(sessionId) : this.store.pending(sessionId, true);
+    for (const item of inputs) {
       if (blockedIds.has(item.messageId)) continue;
       const reasons = new Set<HoldReason>(readItemHoldReasons(item));
       if (memHolds) {
