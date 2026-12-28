@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import type { AccountRef, AgyQuota, EgressInfo, QuotaInfo, UsageInfo, UsageLimit } from '@cosyee/shared';
-import { quotaRejected, quotaSeverity } from '@cosyee/shared';
+import { quotaAllowed, quotaRejected, quotaSeverity, sameQuotaCycle } from '@cosyee/shared';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { vmEgress } from './engine/contract.js';
 import { activeConfigDir } from './paths.js';
@@ -103,7 +103,7 @@ export function quotaInfoToAgy(quota: QuotaInfo | null): AgyQuota | null {
   for (const w of quota?.windows ?? []) {
     const cut = w.id.lastIndexOf('.');
     const percent = pct(w.usedPercent);
-    if (cut < 1 || percent === null) continue;
+    if (cut < 1 || (percent === null && !quotaRejected(w))) continue;
     const name = w.id.slice(0, cut);
     const group = groups.get(name) ?? { name, buckets: [] };
     const rejected = quotaRejected(w);
@@ -249,17 +249,23 @@ export function mergeClaudeEvent(prev: UsageInfo | null | undefined, ev: unknown
     const old = limits[index];
     const top = type === target ? info : undefined;
     const reset = toEpochMs(raw.resetsAt ?? raw.resets_at ?? top?.resetsAt ?? top?.resets_at);
-    const same = old && (old.resetsAt === null || old.resetsAt > at) && (reset === null || old.resetsAt === reset);
+    const within = old?.resetsAt == null || reset === null || sameQuotaCycle(old.resetsAt, reset);
+    if (!within && reset < old.resetsAt!) {
+      if (top) appliedTarget = true;
+      return;
+    }
+    const same = old && (old.resetsAt === null || old.resetsAt > at) && within;
     const resetsAt = reset ?? (same ? old.resetsAt : null);
     const reported = utilizationToPercent(raw.utilization ?? top?.utilization);
-    const status = raw.status ?? top?.status ?? (target == null && info.status === 'rejected' ? 'rejected' : undefined);
-    const recovered = status === 'allowed' || status === 'allowed_warning';
-    if (reported === null && status !== 'rejected' && reset === null && !(same && recovered)) return;
-    const rejected = status === 'rejected' || (same && old.rejected && !recovered);
+    const state = quotaRejected(raw) || quotaAllowed(raw) ? raw : top ?? (target == null && quotaRejected(info) ? info : raw);
+    const denied = quotaRejected(state);
+    const recovered = quotaAllowed(state);
+    if (reported === null && !denied && reset === null && !(same && recovered)) return;
+    const rejected = denied || (same && old.rejected && !recovered);
     const percent = reported ?? (same ? old.percent : null);
     const shares = kind === 'weekly' ? limits[index]?.shares : undefined;
     limits[index < 0 ? limits.length : index] = {
-      kind, percent, ...(rejected && { rejected: true }), severity: quotaSeverity(percent, rejected ? 'rejected' : status), resetsAt,
+      kind, percent, ...(rejected && { rejected: true }), severity: quotaSeverity(percent, rejected ? 'rejected' : state.status), resetsAt,
       ...(shares && { shares }),
     };
     changed = true;

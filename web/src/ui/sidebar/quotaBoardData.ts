@@ -4,11 +4,11 @@
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
 import { KIND_UI } from '../manage/kindUi';
-import { familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
+import { decideLiveWindows, liveQuotaWindows, familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
-  displayWindows, meterInfo, formatMoney, remainingOf, decideLiveWindows, liveQuotaWindows,
+  displayWindows, meterInfo, formatMoney, remainingOf,
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';

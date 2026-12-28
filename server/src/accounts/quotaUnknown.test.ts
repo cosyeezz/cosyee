@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { quotaFrom } from '../engine/adapters/claude/protocol.js';
 import { parseQuota } from './agy-status.js';
-import { parseCodexRateLimits } from './codex-status.js';
+import { mergeCodexQuota, parseCodexRateLimits } from './codex-status.js';
 import { agy } from './sources/agy.js';
 import { codex } from './sources/codex.js';
 import { mergeClaudeEvent, parseUsage, quotaInfoToAgy, quotaInfoToUsage } from '../usage.js';
@@ -9,6 +9,21 @@ import { agyQuotaToUnified, claudeQuotaToUnified, codexQuotaToUnified, kiroQuota
 import { read } from './sources/validation.js';
 import { claude } from './sources/claude.js';
 import { suggestAccountByQuota } from './quotaAdvice.js';
+
+it('Agy 本机和 VM、Codex RPC 和推送保留无百分比拒绝，不回填旧窗口', () => {
+  const local = parseQuota({ response: { groups: [{ displayName: 'g', buckets: [{ window: '5h', rejected: true }, { window: 'weekly', remainingFraction: .9 }] }] } }, 1)!;
+  const vm = quotaInfoToAgy({ account: { machine: 'local', type: 'agy', accountId: 'a' }, asOf: 1,
+    windows: [{ id: 'g.5h', label: '5h', usedPercent: null, rejected: true }, { id: 'g.weekly', label: 'weekly', usedPercent: 10 }] })!;
+  const update = { rateLimits: { primary: { severity: 'rejected' }, secondary: { usedPercent: 10 } } };
+  const old = parseCodexRateLimits({ rateLimits: { primary: { usedPercent: 42 } } }, 1);
+  for (const { windows } of [
+    ...[local, vm].map(q => agyQuotaToUnified(agy.parseQuota!(q, null))),
+    ...[parseCodexRateLimits(update, 2), mergeCodexQuota(old, update, 2)].map(q => codexQuotaToUnified(codex.parseQuota!(q!, null))),
+  ]) {
+    expect.soft(windows).toMatchObject([{ usedPercent: null, rejected: true, severity: 'critical' }, { usedPercent: 10 }]);
+    expect.soft(suggestAccountByQuota('a', [{ id: 'b', canRun: true, querySucceeded: true, windows }], 3)).toBeNull();
+  }
+});
 
 it('Agy 和 Codex 窗口显式拒绝经解析、观测白名单与统一投影仍可辨认', () => {
   const local = parseQuota({ response: { groups: [{ displayName: 'g', buckets: [{ window: '5h', remainingFraction: 0.58, status: 'rejected' }] }] } }, 1)!;
@@ -54,6 +69,29 @@ it('无百分比拒绝事件保留同周期数值，不继承上周期的余量'
   const update = (resetsAt: number) => mergeClaudeEvent(prev, { type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'five_hour', status: 'rejected', resetsAt } }, 2);
   expect(update(100)?.limits[0]).toMatchObject({ percent: 42, rejected: true });
   expect(update(200)?.limits[0]).toMatchObject({ percent: null, rejected: true });
+});
+
+const eventUpdate = (reset: number | null, info: object, at = 2, rejected = true) => {
+  const prev = parseUsage({ rate_limits: { limits: [{ kind: 'session', percent: 42, rejected, resets_at: reset }] } }, 1);
+  return mergeClaudeEvent(prev, { type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'five_hour', ...info } }, at)?.limits[0];
+};
+
+it.each([-30, 30])('周期偏差 %i 秒仍保留拒绝与数值', delta => {
+  expect(eventUpdate(100, { resetsAt: 100 + delta })).toMatchObject({ percent: 42, rejected: true });
+});
+it('早 31 秒的旧周期允许无效，晚 31 秒不继承拒绝', () => {
+  expect(eventUpdate(100, { resetsAt: 69, utilization: .3, status: 'allowed' })).toBeUndefined();
+  expect(eventUpdate(100, { resetsAt: 131 })?.percent).toBeNull();
+  expect(eventUpdate(100, { resetsAt: 131 })?.rejected).toBeFalsy();
+});
+it('首次补时间保留旧值；恰好到点无新时间不再继承', () => {
+  expect.soft(eventUpdate(null, { resetsAt: 100 })).toMatchObject({ resetsAt: 100000, percent: 42, rejected: true });
+  expect(eventUpdate(100, { utilization: .3 }, 100000)).toMatchObject({ percent: 30, resetsAt: null, severity: 'normal' });
+});
+it.each([{ rejected: true }, { severity: 'rejected' }, { status: 'rejected' }])('事件顶层及子窗口识别 %j', state => {
+  for (const info of [state, { ...state, unifiedWindows: { five_hour: { resetsAt: 100 } } }]) {
+    expect(eventUpdate(100, info, 2, false)).toMatchObject({ percent: 42, rejected: true });
+  }
 });
 
 it('同周期缺状态保留拒绝，恢复和跨周期清除，子窗口继承顶层拒绝', () => {

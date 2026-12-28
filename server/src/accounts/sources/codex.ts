@@ -8,7 +8,7 @@ function codexWindow(value: CodexQuotaWindow): CodexQuotaWindow {
   record(value);
   return {
     ...(value.rejected === true && { rejected: true }),
-    usedPercent: percent(value.usedPercent), windowMins: nullable(value.windowMins, time),
+    usedPercent: value.usedPercent === null && value.rejected === true ? null : percent(value.usedPercent!), windowMins: nullable(value.windowMins, time),
     resetsAt: nullable(value.resetsAt, time),
   };
 }

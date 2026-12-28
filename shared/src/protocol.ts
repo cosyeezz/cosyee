@@ -1552,7 +1552,7 @@ export interface AgyQuotaBucket {
   window: string;
   rejected?: boolean;
   /** 已用百分比 0–100（agy 给的是剩余比例，这里换算成已用，与 Claude 额度一致） */
-  percent: number;
+  percent: number | null;
   severity: UsageSeverity;
   /** 重置时间，毫秒时间戳 */
   resetsAt: number | null;
@@ -1772,7 +1772,7 @@ export type CodexLoginMethod = 'chatgpt' | 'deviceAuth' | 'apiKey';
 export interface CodexQuotaWindow {
   rejected?: boolean;
   /** 已用百分比 0–100 */
-  usedPercent: number;
+  usedPercent: number | null;
   /** 窗口时长（分钟）；未知为 null */
   windowMins: number | null;
   /** 重置时间，毫秒时间戳；未知为 null */

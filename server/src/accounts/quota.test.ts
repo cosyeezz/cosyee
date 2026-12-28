@@ -196,6 +196,7 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       ['5 小时', 'expired'], ['每周', null], ['1 小时', null],
     ]);
     const unified = codexQuotaToUnified(updated, NOW);
+    expect(unified.windows.map(w => w.windowMs)).toEqual([18_000_000, 604_800_000, 3_600_000]);
     expect(unified.windows.map((w) => [w.group, w.kind, w.label, w.usedPercent, w.severity])).toEqual([
       ['codex', 'session', '5 小时', 89, 'warning'],
       ['codex', 'weekly', '每周', 90, 'critical'],
@@ -231,6 +232,7 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     };
 
     const detail = codebuddyQuotaToUnified(entry, NOW, { mode: 'detail' });
+    expect(detail.windows.filter(w => w.kind === 'scoped').map(w => w.resetsAt)).toEqual([NOW + H, NOW - 1, null]);
     expect(detail.windows.map((w) => [w.kind, w.label, w.usedPercent, w.severity])).toEqual([
       ['credit', '今日', 90, 'critical'],
       ['credit', '套餐', 74, 'normal'],

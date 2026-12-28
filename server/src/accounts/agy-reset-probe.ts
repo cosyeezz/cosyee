@@ -21,7 +21,6 @@ import {
   AFTER_RESET_DELAY_MS,
   CHECK_INTERVAL_MS,
   FIVE_HOURS_MS,
-  FIXED_DRIFT_MAX_MS,
   MAX_UNFIXED_CHECKS,
   SEVEN_DAYS_MS,
   SINGLE_READ_MARGIN_MS,
@@ -41,7 +40,6 @@ export {
   AFTER_RESET_DELAY_MS,
   CHECK_INTERVAL_MS,
   FIVE_HOURS_MS,
-  FIXED_DRIFT_MAX_MS,
   MAX_UNFIXED_CHECKS,
   SEVEN_DAYS_MS,
   SINGLE_READ_MARGIN_MS,
@@ -166,7 +164,7 @@ export function resolveTargetBucket(quota: AgyQuota | null | undefined): {
 export function agyQuotaToSnapshot(quota: AgyQuota | null | undefined, now: number = Date.now()): ProbeWindowSnapshot | null {
   if (!quota) return null;
   const { window, bucket, bWeekly } = resolveTargetBucket(quota);
-  const blocked = bWeekly && bWeekly.percent >= 100 ? { resetsAt: bWeekly.resetsAt } : undefined;
+  const blocked = bWeekly && (bWeekly.percent ?? 0) >= 100 ? { resetsAt: bWeekly.resetsAt } : undefined;
   return {
     window,
     hasBucket: bucket !== null,

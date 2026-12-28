@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  sameQuotaCycle,
   BUILTIN_PRICES,
   DELEGATE_EFFORTS,
   findPrice,
@@ -35,7 +36,6 @@ export const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 export const SINGLE_READ_MARGIN_MS = 2 * 60 * 1000;
 export const TWO_READ_MIN_GAP_MS = 50_000;
-export const FIXED_DRIFT_MAX_MS = 30_000;
 export const AFTER_RESET_DELAY_MS = 10_000;
 export const CHECK_INTERVAL_MS = 60_000;
 export const MAX_UNFIXED_CHECKS = 3;
@@ -130,7 +130,7 @@ export function isWindowFixedPair(prev: ResetReading, curr: ResetReading): boole
   return (
     prev.window === curr.window &&
     curr.at - prev.at >= TWO_READ_MIN_GAP_MS &&
-    Math.abs(curr.resetsAt - prev.resetsAt) <= FIXED_DRIFT_MAX_MS
+    sameQuotaCycle(curr.resetsAt, prev.resetsAt)
   );
 }
 
@@ -725,7 +725,7 @@ export function codexQuotaToSnapshot(
   const group = quota.groups.find((g) => g.limitId === 'codex') ?? quota.groups[0]!;
   const primary = group.primary;
   const secondary = group.secondary;
-  const blocked = secondary && secondary.usedPercent >= 100 ? { resetsAt: secondary.resetsAt } : undefined;
+  const blocked = secondary && secondary.usedPercent !== null && secondary.usedPercent >= 100 ? { resetsAt: secondary.resetsAt } : undefined;
   const at = quota.fetchedAt || now;
   if (primary) {
     return {

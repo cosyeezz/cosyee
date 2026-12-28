@@ -1,9 +1,25 @@
 import { describe, expect, it } from 'vitest';
+import { suggestAccountByQuota } from '../../../../server/src/accounts/quotaAdvice';
 import type { QuotaWindow } from '../sidebar/AccountQuota';
 import { accountAvail, availText, recommendAccount } from './accountAvail';
 
 const NOW = new Date(2026, 11, 2, 12, 0, 0).getTime();
 const H = 3_600_000;
+it.each([
+  [null, true, null, null], [null, false, null, null], [-1, false, null, null], [101, false, null, null],
+  [99.6, false, null, null], [42.5, false, null, 58], [0, false, null, 80], [95, false, null, 5],
+  [42, true, NOW, 80], [42, true, NOW + 1, null],
+] as const)('两端同表：已用 %s 拒绝 %s 重置 %s', (usedPercent, rejected, resetsAt, remain) => {
+  const base = { key: 'w', label: 'w', kind: 'weekly' as const, usedPercent: 20, severity: 'normal' as const,
+    rejected: false, resetsAt: null, sampledAt: NOW, unavailableReason: null };
+  const windows = [base, { ...base, key: 's', usedPercent, rejected, resetsAt }];
+  const target = { id: 'b', quota: windows.map(w => ({ ...w, percent: w.usedPercent })) };
+  const result = suggestAccountByQuota('a', [{ id: 'b', canRun: true, querySucceeded: true, windows }], NOW);
+  expect(result?.remainPct ?? null).toBe(remain);
+  expect(recommendAccount([target], 'a', NOW)).toBe(result?.account ?? null);
+  if (remain !== null) expect(accountAvail(target, NOW).remain).toBe(remain);
+  if (rejected && usedPercent === null) expect(availText(accountAvail(target, NOW))).toBe('上游拒绝');
+});
 it('拒绝独立于红色阈值；重置后不阻挡其余窗口', () => {
   const denied = { key: 's', label: '5h', percent: 42, severity: 'critical' as const, rejected: true, resetsAt: 100 };
   const high = { ...denied, key: 'w', percent: 91, rejected: false, resetsAt: null };

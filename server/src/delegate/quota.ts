@@ -20,7 +20,7 @@
 // 路线没指定模型（跟随账号默认 / 主会话）时不知道会落在哪个池：只有整个账号用完、或该后端的所有池都用完才挡。
 // 记录到重置时间自动失效；解析不出重置时间按保守的 15 分钟失效。同一池后来成功跑完一次就清掉（不管记录来自哪里）。
 // 记录有变化（含到期失效）会通知订阅者，server.ts 据此广播 subagents.changed 让界面刷新。
-import type { AgyQuota } from '@cosyee/shared';
+import { quotaAllowed, quotaRejected, type AgyQuota } from '@cosyee/shared';
 
 import { scheduler } from '../scheduler/index.js';
 
@@ -353,7 +353,7 @@ export class QuotaMemory {
     const now = this.now();
     for (const g of quota.groups) {
       const pool = /gemini/i.test(g.name) ? 'gemini' : 'third-party';
-      const used = g.buckets.filter((b) => b.percent >= 100 && typeof b.resetsAt === 'number' && b.resetsAt > now);
+      const used = g.buckets.filter((b) => (quotaRejected(b) || (b.percent !== null && b.percent >= 100)) && typeof b.resetsAt === 'number' && b.resetsAt > now);
       if (used.length) {
         // 这个池在快照采集之后成功跑过：快照是旧的，别又记成用完
         if (quota.at <= (this.successAt.get(this.key('agy', accountId, pool)) ?? -Infinity)) continue;
@@ -433,13 +433,12 @@ const CLAUDE_WINDOW_RE = /^(?:five_hour|5h|session|seven_day|7d|weekly|weekly_al
 function claudeEventPools(info: Record<string, unknown>): { rejected: Map<string, number | null>; allowed: Set<string> } {
   const rejected = new Map<string, number | null>();
   const allowed = new Set<string>();
-  const ok = (st: unknown) => st === 'allowed' || st === 'allowed_warning';
   // 正在用超额计费时，窗口即使标着 rejected 请求也照样放行
-  const overage = info.isUsingOverage === true && ok(info.status);
-  const note = (pool: string, status: unknown, resetsAt: number | null) => {
-    if (ok(status) || (overage && status === 'rejected')) {
+  const overage = info.isUsingOverage === true && quotaAllowed(info);
+  const note = (pool: string, window: Record<string, unknown>, resetsAt: number | null) => {
+    if (quotaAllowed(window) || (overage && quotaRejected(window))) {
       allowed.add(pool);
-    } else if (status === 'rejected') {
+    } else if (quotaRejected(window)) {
       const cur = rejected.get(pool) ?? null;
       rejected.set(pool, resetsAt === null ? cur : Math.max(cur ?? 0, resetsAt));
     }
@@ -447,16 +446,16 @@ function claudeEventPools(info: Record<string, unknown>): { rejected: Map<string
   const topType = String(info.rateLimitType ?? info.rate_limit_type ?? '');
   // 顶层点名 oauth_apps / overage 这类特殊桶时不按它记
   if (!topType || CLAUDE_WINDOW_RE.test(topType.trim())) {
-    note(claudeLimitPool(topType), info.status, toEpochMs(info.resetsAt ?? info.resets_at));
+    note(claudeLimitPool(topType), info, toEpochMs(info.resetsAt ?? info.resets_at));
   }
   if (isObj(info.unifiedWindows)) {
     for (const [key, win] of Object.entries(info.unifiedWindows)) {
       if (!isObj(win) || !CLAUDE_WINDOW_RE.test(key.trim())) continue;
-      note(claudeLimitPool(key), win.status, toEpochMs(win.resetsAt ?? win.resets_at));
+      note(claudeLimitPool(key), win, toEpochMs(win.resetsAt ?? win.resets_at));
     }
   }
   // 顶层说可用也算整个账号可用的证据（顶层指的可能只是某个模型窗口）
-  if (ok(info.status)) allowed.add(WHOLE_ACCOUNT);
+  if (quotaAllowed(info)) allowed.add(WHOLE_ACCOUNT);
   return { rejected, allowed };
 }
 

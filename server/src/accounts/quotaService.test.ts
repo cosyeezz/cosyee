@@ -99,6 +99,14 @@ it('完整样本满十五分钟不再推荐，保留历史窗口', () => {
   expect(service.peek(key)).toMatchObject({ sampledAt: at, querySucceeded: false });
 });
 
+it('局部更新不续期完整样本', () => {
+  vi.useFakeTimers();
+  const { service, at } = fixture();
+  vi.setSystemTime(at + 900_000);
+  service.noteClaudeEvent(key.id, event, at + 899_999, 1);
+  expect(service.peek(key)).toMatchObject({ sampledAt: at + 899_999, querySucceeded: false });
+});
+
 it('完整成功超时仍可推荐，完整失败后收到局部事件仍不可推荐', () => {
   const { db, service, accounts, at } = fixture();
   expect(service.peek(key)).toMatchObject({ stale: true, querySucceeded: true });

@@ -43,7 +43,7 @@ export function quotaAdviceUntil(sample: AccountQuota, credits = false): number 
   if (sample.status !== 'ok' && sample.status !== 'resetPending') return null;
   const full = credits ? sample.fetchedAt : sample.fullAt;
   if (full == null || (sample.fullFailureAt ?? -1) >= full) return null;
-  return sample.fetchedAt + QUOTA_SAMPLE_TTL_MS;
+  return full + QUOTA_SAMPLE_TTL_MS;
 }
 
 type LastTest = Pick<AccountLastTest, 'ok' | 'ms' | 'model' | 'at'>;

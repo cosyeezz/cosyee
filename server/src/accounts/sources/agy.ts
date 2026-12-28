@@ -10,7 +10,7 @@ function agyQuota(value: AgyQuota): AgyQuota {
       name: text(g.name),
       buckets: list(g.buckets, b => ({
         ...(b.rejected === true && { rejected: true }),
-        window: text(b.window), percent: percent(b.percent), severity: severity(b.severity),
+        window: text(b.window), percent: b.percent === null && b.rejected === true ? null : percent(b.percent!), severity: severity(b.severity),
         resetsAt: nullable(b.resetsAt, time),
       }), 1, 32),
     })),

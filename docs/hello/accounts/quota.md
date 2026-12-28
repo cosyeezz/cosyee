@@ -40,7 +40,7 @@ paths:
 
 ## 概要
 
-- 统一额度窗口类型与唯一严重度规则在 `shared/src/quota.ts`：`UnifiedQuotaWindow` / `UnifiedQuotaSnapshot` 统一承载 `kind`、`label`、`usedPercent`、`resetsAt`、`sampledAt`、`severity`、`rejected`、`unavailableReason`；严重度全仓库只算一处（`quotaSeverity` / `quotaRemainTone`：`usedPercent >= 75` 为 `warning`/黄、`>= 90` 为 `critical`/红，即剩余 `<= 25%` 黄、`<= 10%` 红），同时集中提供 Codex/Agy 窗口分类、过期过滤与看板窗口筛选。七类账号（Claude、Kiro、Antigravity、Codex、CodeBuddy、DeepSeek、Pi）原始额度转统一窗口的纯函数在 `server/src/accounts/quota.ts`（`usage.ts`、`agy-status.ts`、账本采集与前端展示均共用此口径）。 上游明确给出的状态（`rejected`、`allowed_warning`、限额自带的 `severity`）作为 `quotaSeverity` 第二个参数传入，只加重颜色、不减轻。已到重置时间的窗口保留并在该窗口标 `expired`，隐藏还是提示「重置待确认」由使用方决定。Claude、Agy、Codex 的本机和 VM 窗口用 `quotaRejected` 识别明确拒绝，转换及观测白名单保留 `rejected`，不能由红色反推；任一有效窗口被拒绝，换号就显示「上游拒绝」且不推荐。
+- 统一额度窗口类型与唯一严重度规则在 `shared/src/quota.ts`：`UnifiedQuotaWindow` / `UnifiedQuotaSnapshot` 统一承载 `kind`、`label`、`usedPercent`、`resetsAt`、`sampledAt`、`severity`、`rejected`、`unavailableReason`；严重度全仓库只算一处（`quotaSeverity` / `quotaRemainTone`：`usedPercent >= 75` 为 `warning`/黄、`>= 90` 为 `critical`/红，即剩余 `<= 25%` 黄、`<= 10%` 红），同时集中提供 Codex/Agy 窗口分类、过期过滤与看板窗口筛选。七类账号（Claude、Kiro、Antigravity、Codex、CodeBuddy、DeepSeek、Pi）原始额度转统一窗口的纯函数在 `server/src/accounts/quota.ts`（`usage.ts`、`agy-status.ts`、账本采集与前端展示均共用此口径）。 上游明确给出的状态（`rejected`、`allowed_warning`、限额自带的 `severity`）作为 `quotaSeverity` 第二个参数传入，只加重颜色、不减轻。已到重置时间的窗口保留并在该窗口标 `expired`，隐藏还是提示「重置待确认」由使用方决定。Claude、Agy、Codex 的本机和 VM 窗口用 `quotaRejected` 识别明确拒绝，明确允许用 `quotaAllowed`，转换及观测白名单保留 `rejected`，不能由红色反推。Agy 本机和 VM、Codex 查询与推送遇到明确拒绝但无百分比时保留 null，显示「上游拒绝」，不以旧值回填；任一有效窗口被拒绝，换号就显示「上游拒绝」且不推荐。
 - `AccountSnapshotIndex` 在整帧和增量行上投影 `unifiedQuota`。圆环、换号、看板和菜单详情共用窗口；Kiro 原始计数、CodeBuddy 积分与 DeepSeek 钱包明细放在 `detail`。公开的 `quota`、`credits` 仅含状态和时间，不含原始值；管理页、侧栏与 `accountView` 的额度数值也来自统一投影。换号和圆环过滤到点窗口，看板保留并显示「待确认」。整行和圆环颜色由 `worstQuotaSeverity` 取有效窗口中最严重的，数字仍取剩余最少的，两者可以来自不同窗口。两端用共享 `quotaAdviceUntil` 判断推荐期限，按采样时间老化；`failed`、`expired`、没有完整成功或完整失败后只有局部更新（保留 `fullFailureAt`）不参与，`resetPending` 只排除已到点的窗口。网页在推荐时复核截止时间。
 - 轮末通知、Claude 限额事件与停止换号建议使用同一个 `QuotaService`。`peek` 给停止建议和到点重选取数时，对已登记身份的 Claude 订阅直接核对原址代次，失证或换号隐藏旧值；未登记身份的旧账号照常读，快照列表不逐号读盘。`get` 在 60 秒后先给旧值并后台取新，失败退避 30 秒，轮末按完整采集时间节流 180 秒，请求取消只结束自身等待。成败以采集返回值为准，时效一律由 `fullSample` 判断：看 `fullAt`，CodeBuddy 只看积分的抓取时间，从未取到积分就算没采集过。采集走 `AccountService.collectQuota`，不复制当前额度、不重复写账本。Claude 流事件和 Codex 额度推送只改对应窗口（`partialQuota`），`fullAt` 保留最近一次完整采集时间。
 - 引擎 HTTP 接口不提供额度直读；网页从账号快照取值。VM 桥和 Agy 连通性测试仍通过 `LocalEngine.quota` 读取。Claude、Agy 的 VM 账号采集由 `AccountCollector` 按账号合并，Agy 会话不另起额度查询。Agy 本机连通性测试按账号合并，成功后独立回读一次，不复用周期额度。
@@ -73,8 +73,8 @@ paths:
 
 ### 停止换号建议
 
-- 百分比缺失或不是有限数字时按未知保存，不当作已用 0%。Claude 同周期事件独立合并百分比和拒绝状态，缺字段沿用旧值；子窗口缺状态时采纳对应顶层状态，明确允许或进入新周期才解除旧拒绝。未知不参与账本数值采样和重置比较，真实已用 0% 仍有 100% 余量。
-- `suggestAccountByQuota` 只比较可运行且最近完整查询成功的订阅账号。超过 60 秒只表示应刷新，样本满 15 分钟标 `expired` 后不再推荐；排除到点或不可用的窗口后，任一窗口被拒绝、百分比未知或无余量，都不推荐该账号。换号弹框默认选中停止记录的 `suggest`；rate_limit 仍记 `delegateQuota.noteFailure`（委派路线用），下一轮成功 `noteSuccess`。
+- 百分比缺失或不是有限数字时按未知保存，不当作已用 0%。Claude 同周期事件独立合并百分比和拒绝状态，缺字段沿用旧值；子窗口缺状态时采纳对应顶层状态，首次只补重置时间保留旧百分比和拒绝；重置时间双向相差不超过 30 秒算同周期（与重置探测共用 `sameQuotaCycle`），早超过 30 秒的局部窗口忽略，晚超过 30 秒或旧窗口到点不继承，完整查询仍权威。未知不参与账本数值采样和重置比较，真实已用 0% 仍有 100% 余量。
+- `suggestAccountByQuota` 只比较可运行且最近完整查询成功的订阅账号。超过 60 秒只表示应刷新，最近完整成功满 15 分钟就不再推荐，局部事件只更新展示和拒绝，不延长推荐期限；两端共用 `quotaDecision`；排除到点或不可用的窗口后，任一窗口被拒绝、百分比未知或无余量，都不推荐该账号。换号弹框默认选中停止记录的 `suggest`；rate_limit 仍记 `delegateQuota.noteFailure`（委派路线用），下一轮成功 `noteSuccess`。
 - `suggestAccount` 在 `rate_limit` 停止时从可用目标和已有额度提出建议，用户选了[到点切换](handoff.md)才在执行时重选。观测变化不触发切号。
 
 ### 额度停止后压缩再继续

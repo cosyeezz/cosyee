@@ -31,7 +31,7 @@ export function meterInfo(q: UnifiedQuotaSnapshot): UsageInfo {
   }) };
 }
 import type { CodeBuddyCredits, DshAccountEntry, DshWallet, KiroBalance, UsageInfo, UsageSeverity } from '@cosyee/shared';
-import { isQuotaWindowExpired, CODEBUDDY_CNY_PER_CREDIT } from '@cosyee/shared';
+import { quotaDecision, quotaBlock, CODEBUDDY_CNY_PER_CREDIT } from '@cosyee/shared';
 import { formatCredits, formatCreditsDelta } from '../checkin/credits';
 import { resetShort } from '../usage/format';
 import { formatAbsoluteTime, formatRelativeTime } from './formatTime';
@@ -103,55 +103,7 @@ export function remainingOf(w: QuotaWindow) {
 
 /** 额度看板的颜色档：复用共享严重度（已用 ≥90% / 剩余 ≤10% 为 danger，已用 ≥75% / 剩余 ≤25% 为 warn） */
 export function windowTone(w: QuotaWindow) {
-  return blockedBy(w) || w.severity === 'critical' ? 'danger' : w.severity === 'warning' ? 'warn' : 'ok';
-}
-
-function blockedBy(w: QuotaWindow) {
-  if (w.rejected) return '上游拒绝';
-  return knownWindow(w) && Math.round(remainingOf(w)) === 0 ? '已用尽' : null;
-}
-
-/** 明确阻断优先于缺值。缺值时仍可指出阻断窗口，但不能推算账号余量。 */
-export function quotaDecision(ws: readonly QuotaWindow[], now: number) {
-  return decideLiveWindows(liveQuotaWindows(ws, now));
-}
-
-export function liveQuotaWindows(ws: readonly QuotaWindow[], now: number) {
-  return ws.filter(w => (w.adviceUntil === undefined || now < w.adviceUntil)
-    && !('unavailableReason' in w && w.unavailableReason) && !isQuotaWindowExpired(w.resetsAt, now));
-}
-
-/** 同一行另选展示子集时复用已过滤的窗口。 */
-export function decideLiveWindows(live: QuotaWindow[], selected?: readonly QuotaWindow[]) {
-  let lowest: KnownWindow | null = null;
-  let tightest: KnownWindow | null = null;
-  let blocked: QuotaWindow | null = null;
-  let incomplete = false;
-  let until = 0;
-  for (const w of live) {
-    if (blockedBy(w)) {
-      until = Math.max(until, w.resetsAt ?? Infinity);
-      if (!blocked || (w.rejected && !blocked.rejected) ||
-        (!!w.rejected === !!blocked.rejected && tighter(w, blocked))) blocked = w;
-    }
-    if (!knownWindow(w)) incomplete = true;
-    else {
-      if (!tightest || tighter(w, tightest)) tightest = w;
-      // 换号按显示值取首个瓶颈；看板只按选中窗口的原始余量排序。
-      if (selected ? selected.some(s => s.key === w.key) && (!lowest || tighter(w, lowest))
-        : !lowest || Math.round(remainingOf(w)) < Math.round(remainingOf(lowest))) lowest = w;
-    }
-  }
-  if (incomplete) lowest = null;
-  return {
-    live, lowest, incomplete, tight: blocked ?? (incomplete ? null : tightest), reason: blocked && blockedBy(blocked),
-    until: blocked && Number.isFinite(until) ? until : null,
-  };
-}
-
-function tighter(w: QuotaWindow, other: QuotaWindow) {
-  return (w.percent ?? -1) > (other.percent ?? -1) ||
-    (w.percent === other.percent && (w.resetsAt ?? Infinity) < (other.resetsAt ?? Infinity));
+  return quotaBlock(w) || w.severity === 'critical' ? 'danger' : w.severity === 'warning' ? 'warn' : 'ok';
 }
 
 export function tightestWindow(ws: QuotaWindow[], now: number) {
@@ -185,9 +137,9 @@ function Bar({ percent, label, text }: { percent: number; label: string; text?: 
 function Line({ w, now }: { w: QuotaWindow; now?: number }) {
   const reset = windowTime(w, now);
   const left = remainingOf(w);
-  if (left === null) return <span className="cz-acctq__line">
+  if (left === null) return <span className={`cz-acctq__line${w.rejected ? ' is-critical' : ''}`}>
     <span className="cz-acctq__name">{w.label}</span><span />
-    <span className="cz-acctq__pct">未知</span><span className="cz-acctq__reset">{reset}</span>
+    <span className="cz-acctq__pct">{w.rejected ? '上游拒绝' : '未知'}</span><span className="cz-acctq__reset">{reset}</span>
   </span>;
   return (
     <span className={`cz-acctq__line is-${w.severity}${w.value ? ' is-value' : ''}`}>

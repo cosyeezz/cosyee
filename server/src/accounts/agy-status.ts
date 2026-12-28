@@ -63,10 +63,10 @@ export function parseQuota(j: Json, at: number): AgyQuota | null {
     if (!g || !Array.isArray(g.buckets)) continue;
     const buckets: AgyQuotaBucket[] = [];
     for (const b of g.buckets) {
-      const f = typeof b?.remainingFraction === 'number' ? b.remainingFraction : b?.remainingFraction === undefined ? 0 : NaN;
-      if (!Number.isFinite(f)) continue;
-      const percent = Math.max(0, Math.min(100, Math.round((1 - f) * 100)));
       const rejected = quotaRejected(b);
+      const f = b?.remainingFraction;
+      if (!Number.isFinite(f) && !rejected && f !== undefined) continue;
+      const percent = Number.isFinite(f) ? Math.max(0, Math.min(100, Math.round((1 - f) * 100))) : rejected ? null : 100;
       buckets.push({
         window: typeof b.window === 'string' && b.window ? b.window : String(b.bucketId ?? ''),
         percent,

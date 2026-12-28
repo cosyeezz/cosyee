@@ -132,10 +132,10 @@ export function agyQuotaToUnified(quota: AgyQuota | null | undefined, now = Date
   const windows: UnifiedQuotaWindow[] = [];
   for (const g of quota.groups) {
     for (const b of g.buckets ?? []) {
-      if (!Number.isFinite(b.percent)) continue;
+      if (!Number.isFinite(b.percent) && !b.rejected) continue;
       const resetsAt = typeof b.resetsAt === 'number' && Number.isFinite(b.resetsAt) ? b.resetsAt : null;
       const cls = classifyAgyWindow(b.window);
-      const usedPercent = limitPercent(b.percent);
+      const usedPercent = b.percent === null ? null : limitPercent(b.percent);
       windows.push({
         key: `${g.name}:${b.window}`,
         kind: cls.kind,
@@ -185,10 +185,10 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
       ['secondary', g.secondary],
     ];
     for (const [slot, w] of slots) {
-      if (!w || !Number.isFinite(w.usedPercent)) continue;
+      if (!w || (!Number.isFinite(w.usedPercent) && !w.rejected)) continue;
       const resetsAt = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
       const cls = classifyCodexWindow(w.windowMins, slot);
-      const usedPercent = clampQuotaPercent(w.usedPercent);
+      const usedPercent = w.usedPercent === null ? null : clampQuotaPercent(w.usedPercent);
       windows.push({
         key: `${g.limitId}:${slot}`,
         kind: !isCodexDefaultLimit(g.limitId) ? 'scoped' : cls.kind,

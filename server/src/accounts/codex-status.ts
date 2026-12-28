@@ -32,10 +32,10 @@ function toEpochMs(v: unknown): number | null {
 function parseWindow(v: unknown): CodexQuotaWindow | null {
   if (!isObj(v)) return null;
   const used = num(v.usedPercent);
-  if (used === null) return null;
+  if (used === null && !quotaRejected(v)) return null;
   return {
     ...(quotaRejected(v) && { rejected: true }),
-    usedPercent: Math.max(0, Math.min(100, used)),
+    usedPercent: used === null ? null : Math.max(0, Math.min(100, used)),
     windowMins: num(v.windowDurationMins),
     resetsAt: toEpochMs(v.resetsAt),
   };
