@@ -459,6 +459,21 @@ describe('主会话轮末额度', () => {
     expect(side().workspaces).toEqual(before);
   });
 
+  it.each(['编号', '匿名', '空提交'])('同批引用只消费一次：%s', async mode => {
+    const { editor, props } = await editing(mode !== '编号');
+    const source = { msgId: 'msg', exact: '引用' };
+    act(() => props().onRestoreQuotes!([{ quote: '引用', reply: '回复', source }]));
+    const current = editor();
+    act(() => {
+      current.submit();
+      if (mode !== '空提交') current.appendText('第二条');
+      current.submit();
+    });
+    expect(sends().map(m => [m.text, m.replyTo])).toEqual([
+      ['> 引用\n\n回复\n\n原稿', [source]], ...(mode === '空提交' ? [] : [['第二条', undefined]]),
+    ]);
+  });
+
   async function openPanel() {
     const context = vi.mocked(AppShell).mock.calls.at(-1)![0].context as ReactElement<{ children: ReactElement<ContextPanelProps> }>;
     await act(async () => { context.props.children.props.evolve!.onOpen!(); });

@@ -5,6 +5,9 @@ import { serialize } from '../../core/composer';
 import { createChipElement } from './chipElement';
 import { applyTextEdit, getSelectionOffsets, highlightEditor, scanDictation, scanEditor, setSelectionOffsets } from './mdEditorDom';
 
+import { createSessionChip } from './sessionChip';
+import { DraftWrites, textToNodes } from './draftWrites';
+import { readSessionDraft, writeSessionDraft } from './draft';
 import { DictationRange } from './dictationRange';
 
 const hosts: HTMLElement[] = [];
@@ -48,7 +51,8 @@ it('固定种子：随机替换、插删和占位移动不覆盖用户字或最�
     range.move(draft.text, i & 1 ? { from: a, to: b } : undefined, draft.offsets[0]);
     draft.apply(range.replace(draft.text, '最终'), false);
     // 独立按字符来源核对：用户内容原序保留；触及识别段才保留剩下的临时字。
-    const touched = (a !== b || data !== '') && a < prefix.length + 2 && b > prefix.length;
+    const touched = !(i & 1) && a !== b ? a <= prefix.length + 2 && b >= prefix.length
+      : (a !== b || data !== '') && a < prefix.length + 2 && b > prefix.length;
     const expected = touched ? next : next.replace('临时', '');
     const actual = ser(ed);
     expect(actual.split('最终')).toHaveLength(2);
@@ -67,6 +71,127 @@ it('段首占位两侧映射到同一坐标，写回时占位仍在识别之前'
   expect(slot.previousSibling?.textContent).toBe('前');
   expect(ser(ed)).toBe('前最终后');
 });
+
+it.each(['原稿临时', '原稿临时改', '临时用户', '改临时用户'])('无目标跨段重输：%s', next => {
+  const left = next.startsWith('原稿');
+  const range = new DictationRange('原稿用户', { from: 2, to: 2 });
+  range.replace('原稿用户', '临时');
+  range.move(next, undefined, left ? next.length : next.length - 3);
+  const edit = range.replace(next, '最终');
+  expect(next.slice(0, edit.from) + edit.insert + next.slice(edit.to)).toBe(left ? next + '最终' : next.replace('用户', '最终用户'));
+});
+
+it('来源模型：57123，保留非歧义输入、完整识别和占位', () => {
+  let seed = 57123;
+  const pick = (n: number) => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) % n; };
+  const ed = editor(), slot = chip('slot');
+  slot.dataset.pending = '';
+  type Token = string | { v: string };
+  const str = (tokens: Token[]) => tokens.map(x => typeof x === 'string' ? x : x.v).join('');
+  const losses: number[] = [];
+  for (let i = 0; i < 5000; i++) {
+    const mode = i % 5;
+    const voice = ['哈哈', '临时', '😀😄', '👩🏽‍💻👍🏻', '哈时哈'][pick(5)];
+    const tokens: Token[] = ['前', '哈', ...[...voice].map(v => ({ v })), '哈', '后'];
+    const range = new DictationRange('前哈哈后', { from: 2, to: 2 });
+    range.replace('前哈哈后', voice);
+    for (let j = 0, n = 1 + pick(4); j < n; j++) {
+      const a = pick(tokens.length + 1), b = a + pick(tokens.length - a + 1);
+      const data = ['😃', '甲', '哈', '👨🏻‍🔧', '临改', '乙'.repeat(800), ''][pick(7)];
+      const from = str(tokens.slice(0, a)).length, to = str(tokens.slice(0, b)).length;
+      const old = str(tokens), next = old.slice(0, from) + data + old.slice(to);
+      // 不可观察的重输保留旧来源；仅把边界纯插入中新出现的字符标为用户输入。
+      const delta = next.length - old.length;
+      const start = tokens.findIndex(x => typeof x !== 'string');
+      const end = start + tokens.filter(x => typeof x !== 'string').length;
+      const edge = mode && delta > 0 && start >= 0 ? [start, end].find(index => {
+        const k = str(tokens.slice(0, index)).length;
+        return next.slice(0, k) + next.slice(k + delta) === old;
+      }) : undefined;
+      if (edge !== undefined) {
+        const k = str(tokens.slice(0, edge)).length;
+        tokens.splice(edge, 0, ...next.slice(k, k + delta));
+      }
+      else if (!mode || old !== next) tokens.splice(a, b - a, ...data);
+      range.move(next, mode === 0 ? { from, to } : undefined, mode === 1 ? from + data.length : mode === 2 ? 0 : mode === 4 ? next.length : undefined);
+    }
+    const s = str(tokens), cut = str(tokens.slice(0, pick(tokens.length + 1))).length;
+    ed.replaceChildren(s.slice(0, cut), ...(i % 2 ? [slot] : []), s.slice(cut));
+    const snap = scanDictation(ed);
+    snap.apply(range.replace(snap.text, '最终'), false);
+    const out = ser(ed);
+    expect(out.split('最终')).toHaveLength(2);
+    expect(/[\uD800-\uDFFF]/u.test(out)).toBe(false);
+    expect(ed.contains(slot)).toBe(!!(i % 2));
+    const rest = [...out.replace('最终', '')];
+    let index = 0;
+    for (const token of tokens) if (typeof token === 'string') {
+      index = rest.indexOf(token, index);
+      if (index < 0) { losses.push(i); break; }
+      index++;
+    }
+  }
+  expect(losses).toEqual([]);
+}, 30000);
+
+it.each([0, 61000])('字面对象符与芯片混排写回：%i', size => {
+  const prefix = '文'.repeat(size) + '**甲\ufffc乙**';
+  const a = chip('/a.txt'), p = chip('p'), h = createSessionChip('123', '标题');
+  p.dataset.pending = '';
+  const ed = editor(prefix, a, '临', p, '时', h, '\ufffc');
+  const original = ser(ed);
+  highlightEditor(ed);
+  expect(ser(ed)).toBe(original);
+  const snap = scanDictation(ed);
+  const from = snap.text.indexOf('临');
+  expect(snap.text.slice(from, from + 2)).toBe('临时');
+  snap.apply({ from, to: from + 2, insert: '最终', caret: from + 2 }, false);
+  expect(scanEditor(ed).chips).toEqual([a, p, h]);
+  expect(ser(ed)).toBe(original.replace('临时', '最终'));
+});
+
+it('段内占位写回保留原节点', () => {
+  const p = chip('p');
+  p.dataset.pending = '';
+  const ed = editor('临', p, '时');
+  scanDictation(ed).apply({ from: 0, to: 2, insert: '最终', caret: 2 }, false);
+  expect(ed.contains(p)).toBe(true);
+});
+
+it.each(['前', '后', '混排', '字面'])('离线听写写回会话芯片：%s', mode => {
+  const h = createSessionChip('123', '标题');
+  const ed = editor(mode === '字面' ? '前\ufffc' : '前', ...(mode === '后' ? ['临时', h] : [h, '临时']), ...(mode === '混排' ? [chip('/a.txt')] : []), '尾');
+  const text = ser(ed), body = scanDictation(ed).text;
+  const owner = { id: mode }, writes = new DraftWrites(() => {});
+  const from = body.indexOf('临时');
+  const voice = { owner, range: new DictationRange(body, { from, to: from + 2 }), cancel() {} };
+  writes.start(voice);
+  writeSessionDraft(mode, { text, quotes: [] });
+  writes.write(owner, { kind: 'voice', voice, text: '最终', final: true });
+  const recovered = readSessionDraft(mode).text;
+  expect(recovered).toBe(text.replace('临时', '最终'));
+  ed.replaceChildren(...textToNodes(recovered));
+  highlightEditor(ed);
+  expect(ser(ed)).toBe(recovered);
+});
+
+it('固定种子：500 组混排坐标与草稿往返一致', () => {
+  let seed = 57123;
+  const ed = editor();
+  for (let i = 0; i < 500; i++) {
+    ed.replaceChildren();
+    for (let j = 0; j < 12; j++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const k = seed % 7;
+      const node = k < 4 ? ['文', '\n', '😀', '\ufffc'][k] : k === 4 ? createSessionChip('123', '标题') : chip('/a.txt');
+      if (k === 6 && typeof node !== 'string') node.dataset.pending = '';
+      ed.append(node);
+    }
+    const body = scanDictation(ed).text;
+    ed.replaceChildren(...textToNodes(ser(ed)));
+    expect(scanDictation(ed).text).toBe(body);
+  }
+}, 15000);
 
 describe('mdEditorDom', () => {
   it('着色后序列化文本不变，标签保留且是同一个元素', () => {

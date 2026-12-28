@@ -87,6 +87,32 @@ afterEach(() => {
 });
 
 describe('会话发送保护', () => {
+  it.each(['timer', 'ime', 'clean', 'multi timer', 'multi ime', 'focus'])('同编号操作接手：%s', async mode => {
+    const writes = new DraftWrites(vi.fn());
+    writeSessionDraft(mode, { text: '原稿', quotes: [] });
+    const m = mount({ sessionKey: mode, draftWrites: writes });
+    await m.pair('both');
+    const [a, b] = m.host.querySelectorAll<HTMLElement>('.cz-composer__editor');
+    const input = (el: HTMLElement, data: string) => act(() => {
+      el.append(data);
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, data }));
+    });
+    const compose = (type: string) => act(() => { a.dispatchEvent(new CompositionEvent(type, { bubbles: true })); });
+    if (mode.endsWith('ime')) await compose('compositionstart');
+    if (mode === 'focus') await act(() => a.focus());
+    else if (mode !== 'clean') await input(a, '本地');
+    if (mode.startsWith('multi')) await input(b, '新正文');
+    else await act(() => writes.restore(mode, '迟到拒发'));
+    if (mode === 'focus') expect(a.textContent).toContain('迟到拒发');
+    await m.pair('first');
+    if (mode.endsWith('ime')) await compose('compositionend');
+    await act(() => window.dispatchEvent(new Event('pagehide')) && undefined);
+    const expected = '原稿' + (['clean', 'focus'].includes(mode) ? '' : '本地') + (mode.startsWith('multi') ? '新正文' : '\n迟到拒发');
+    expect(a.textContent).toBe(expected);
+    expect(readSessionDraft(mode).text).toBe(expected);
+    await m.enter();
+    expect(m.onSend.mock.calls[0][0]).toBe(expected);
+  });
   it.each(['lock', 'disabled'])('文件框打开后阻塞：%s', async mode => {
     const u = controlledUpload();
     const m = mount({ sessionKey: mode, remote: true, upload: u.upload });
