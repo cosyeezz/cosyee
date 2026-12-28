@@ -216,6 +216,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     [props.quotes],
   );
   const hasQuote = quoteItems.length > 0;
+  const availableQuotes = useRef(quoteItems);
+  useLayoutEffect(() => { availableQuotes.current = quoteItems; }, [quoteItems]);
   const [preview, setPreview] = useState<HTMLElement | null>(null);
   const [slash, setSlash] = useState<SlashState | null>(null);
   const [slashIdx, setSlashIdx] = useState(0);
@@ -381,21 +383,23 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return null;
     }
     const segs = labelChips(trimSegments(readSegments(ed)));
-    if (!segs.length && !hasQuote) return null; // 有引用时正文可以为空
-    const replyTo = quoteItems.map((q) => q.source).filter((s): s is ReplySource => !!s);
-    const out = { text: buildQuotedMessage(quoteItems, serialize(segs)), attachments: toAttachments(segs), replyTo };
+    const quotes = availableQuotes.current;
+    if (!segs.length && !quotes.length) return null;
+    const replyTo = quotes.map((q) => q.source).filter((s): s is ReplySource => !!s);
+    const out = { text: buildQuotedMessage(quotes, serialize(segs)), attachments: toAttachments(segs), replyTo };
     writes.sent(ownerRef.current.id);
     ed.innerHTML = '';
     setEmpty(true);
     setSlash(null);
     setPreview(null);
     clearDraft();
-    if (hasQuote) {
+    if (quotes.length) {
+      availableQuotes.current = [];
       prevQuotesRef.current = []; // 同批切换时，不能把刚发出的引用再写回旧草稿
       latest.current.onClearQuotes?.();
     }
     return out;
-  }, [disabled, hasQuote, quoteItems, clearDraft, showHint, writes]);
+  }, [disabled, clearDraft, showHint, writes]);
 
   // 空闲时直接发送；执行中按 mode 发给 CLI（next=插话 / later=排队），排队由后端与 CLI 维护，前端只显示快照
   const send = useCallback((mode: QueueMode = 'next') => {

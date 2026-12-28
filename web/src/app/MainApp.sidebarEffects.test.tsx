@@ -474,6 +474,35 @@ describe('主会话轮末额度', () => {
     ]);
   });
 
+  it.each(['计划', '意图', '草图', '拒发'])('同批引用附带内容：%s', async mode => {
+    const { editor, props } = await editing();
+    if (mode === '计划' || mode === '意图') {
+      await emit({ t: 'prompts', sessionId: 's1', items: [mode === '计划' ? { kind: 'plan', id: 'p', plan: '步骤', at }
+        : { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at }] });
+    }
+    if (mode === '草图') (await import('../ui/sketch/sketchEdits')).saveEdit('s1', 'hash', '旧图', '新图', null);
+    act(() => props().onRestoreQuotes!([{ quote: '引用', reply: '回复' }]));
+    act(() => {
+      editor().submit();
+      editor().submit();
+      editor().appendText('第二条');
+      editor().submit();
+    });
+    const first = '> 引用\n\n回复\n\n原稿';
+    if (mode === '拒发') {
+      await emit({ t: 'send.rejected', sessionId: 's1', id: sends()[0].id! });
+      expect(editorText()).toBe(first);
+    } else if (mode === '草图') {
+      expect(sends().map(m => m.text)).toEqual([expect.stringContaining(first + '\n\n我在画布上改了草图'), '第二条']);
+      expect(sends()[0].text).toContain('新图');
+    } else {
+      const replies = vi.mocked(socket.send).mock.calls.map(([m]) => m).filter(m => m.t === 'prompt.reply');
+      expect(replies.map(m => m.reply)).toEqual([first, '第二条'].map(text => mode === '计划'
+        ? { kind: 'revise', feedback: text } : { kind: 'intentCorrect', text }));
+      expect(sends()).toHaveLength(0);
+    }
+  });
+
   async function openPanel() {
     const context = vi.mocked(AppShell).mock.calls.at(-1)![0].context as ReactElement<{ children: ReactElement<ContextPanelProps> }>;
     await act(async () => { context.props.children.props.evolve!.onOpen!(); });
