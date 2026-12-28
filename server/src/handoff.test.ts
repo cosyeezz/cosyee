@@ -673,6 +673,39 @@ describe('交接安全点与委派等待', () => {
     expect(h.host.dual.local.handoffs.unfinished()).toEqual([]);
   });
 
+  it.each(['结果落盘失败', '目标被清理', '完成写库失败'])('确认窗口%s：不提前发完成，只失败一次，剩余记录只补确认', async mode => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const delivery = vi.spyOn(h.manager, 'deliverSessionMessage');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const flush = vi.spyOn(h.jobs, 'flushPersist').mockImplementationOnce(async () => {
+      await gate;
+      if (mode === '结果落盘失败') throw new Error('disk');
+    });
+    const saved = finishNote(h);
+    await vi.waitFor(() => expect(flush).toHaveBeenCalled());
+    const store = h.host.dual.local.handoffs;
+    const before = h.states().at(-1)?.state;
+    if (mode === '目标被清理') store.purge(saved.targetS!);
+    if (mode === '完成写库失败') store['db'].exec("CREATE TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
+    release();
+    await h.manager.handoffs.active.get(SID)?.finishing;
+    expect(before).toBe('preparing');
+    expect(h.states().filter(s => ['failed', 'done'].includes(s?.state)).map(s => s.state)).toEqual(['failed']);
+    expect(h.manager.coordinator.occupants(SID)).not.toContain('handoff');
+    if (mode === '完成写库失败') store['db'].exec('DROP TRIGGER refuse');
+    if (mode !== '目标被清理') {
+      expect(store.unfinished()[0]?.state).toBe('delivered');
+      h.manager.handoffs.recoverSaved();
+      await vi.waitFor(() => expect(h.states().at(-1)).toMatchObject({ state: 'done', newSessionId: saved.targetS }));
+    }
+    expect(store.unfinished()).toEqual([]);
+    expect(delivery).toHaveBeenCalledOnce();
+  });
+
   it('两个委派逐个完成，重连补发零剩余，实际创建后才确认结果与来源', async () => {
     const h = wrapHarness();
     const r = h.startSession(SID);

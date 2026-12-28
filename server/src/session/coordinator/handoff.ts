@@ -288,6 +288,7 @@ export class Handoff {
       active.notifications ??= (record.notifications ?? []).flatMap(ref => pending.filter(({ n }) =>
         ref.resultId ? n.resultId === ref.resultId : n.conversationId === ref.conversationId && n.toolUseId === ref.toolUseId).map(({ n }) => n));
       await this.confirm(id, active, toId);
+      if (active.info.state === 'failed') return { ok: false, code: 409, error: active.info.error ?? '交接确认未能保存，请重启后重试' };
       return { ok: true };
     } catch {
       if (this.p.shuttingDown || this.active.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
@@ -307,7 +308,7 @@ export class Handoff {
     this.recoverHandoff(id);
     const active = this.active.get(id);
     if (!active?.recovered || active.record || active.msgId !== msgId) return;
-    if (active.info.state === 'done') return active.finishing;
+    if (active.finishing || active.info.state === 'done') return active.finishing;
     if (error) return this.failHandoff(id, active, error);
     active.msgId = msgId;
     active.toId = newSessionId;
@@ -322,12 +323,12 @@ export class Handoff {
       if (this.p.shuttingDown || this.active.get(id) !== active) return;
       if (active.record && !this.p.dual.local.handoffs.advance(active.record, 'done')) throw new Error('交接已取消');
       active.finishing = undefined;
-      if (active.writerEnded) this.endHandoff(id, active, active.info);
+      this.endHandoff(id, active, { state: 'done', newSessionId });
     }).catch(() => {
       if (this.active.get(id) !== active) return;
-      this.p.emit(id, { t: 'error', message: '交接确认未能保存，请重启后重试' });
+      active.finishing = undefined;
+      this.failHandoff(id, active, '交接确认未能保存，请重启后重试');
     });
-    this.updateHandoff(id, active, { state: 'done', newSessionId });
     return active.finishing;
   }
 
