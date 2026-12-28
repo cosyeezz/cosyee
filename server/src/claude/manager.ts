@@ -1056,12 +1056,13 @@ export class Manager {
         // 换号中的临时句柄不接收用户配置；由换号流程在成功或退回时核对本次选择。
         live: (id, patch, current) => this.activeAccountSwitches.get(id)?.stage === 'switching'
           ? undefined : this.runners.get(id)?.configureLive(patch, current),
-        save: (id, config) => {
+        revision: () => ++this.configVersion,
+        save: (id, config, revision) => {
           this.switches.notePicked(id, config);
           this.sessionStore.setConfig(id, config);
           const runner = this.runners.get(id);
           if (runner && hasAccountCatalog(runner.engine)) this.dual.refreshToolPermissions(runner);
-          this.broadcast({ t: 'session.config', sessionId: id, config, account: runner?.accountId ?? undefined });
+          this.broadcast({ t: 'session.config', sessionId: id, config, revision, account: runner?.accountId ?? undefined });
         },
         tools: async (id, tools) => {
           let field: import('@cosyee/shared').ConfigFieldResult = { effective: 'next-start', enforced: false };
@@ -1441,7 +1442,9 @@ export class Manager {
     if (added > 0) this.bufferAllowance.set(c, added);
   }
 
+  private configVersion = Date.now() * 1000;
   private broadcast(m: ServerMsg): void {
+    if (m.t === 'session.config' && m.revision === undefined) m = { ...m, revision: ++this.configVersion };
     this.sendToSet(this.clients, m);
   }
 

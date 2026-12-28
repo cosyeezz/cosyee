@@ -3609,7 +3609,7 @@ export type ServerMsg =
   | { t: 'mode'; sessionId: string; permissionMode: PermissionMode; epoch?: string; seq?: number }
   /** 会话的模型 / 强度由服务端改了（换账号后原模型在新账号不可用，已对齐到新账号的模型）：前端以它为准更新输入框与会话缓存 */
   | {
-      t: 'session.config'; sessionId: string; config: SessionConfig; account?: string;
+      t: 'session.config'; sessionId: string; config: SessionConfig; account?: string; revision?: number;
       epoch?: string; seq?: number;
     }
   /** 标签页 AI 搜索创建会话后，请网页切换到该会话。 */

@@ -10,7 +10,8 @@ export interface ConfigPorts {
   models(id: string, engine: MainEngineId): EngineConfigModels | undefined;
   guard(id: string): () => boolean;
   live(id: string, patch: Settings, current: () => boolean): Promise<{ revision: number; fields: ConfigureResult['fields'] & { permissionMode?: ConfigFieldResult } }> | undefined;
-  save(id: string, config: SessionConfig): void;
+  revision?(): number;
+  save(id: string, config: SessionConfig, revision: number): void;
   tools(id: string, changes: NonNullable<SessionPatch['tools']>): Promise<ConfigFieldResult & Pick<ConfigReceipt, 'profile'>>;
 }
 
@@ -49,6 +50,8 @@ export class Configuration {
     const stored = this.p.read(id);
     const base = stored ?? await this.p.history?.(id);
     if (!base) return { status: 'failed', code: 404, error: '会话不存在' };
+    const nextRevision = () => this.p.revision?.() ?? ++this.version;
+    let revision: number | undefined;
     const fields: ConfigReceipt['fields'] = {};
     const valid: Settings = {};
     if (patch.model !== undefined || patch.effort !== undefined) {
@@ -90,7 +93,7 @@ export class Configuration {
         Object.assign(fields, { [key]: { ...field, ok: true, actual } });
         Object.assign(next, { [key]: actual ?? 'default' });
       }
-      if (Object.values(fields).some(f => f.ok)) this.p.save(id, next);
+      if (Object.values(fields).some(f => f.ok)) this.p.save(id, next, revision = nextRevision());
     }
     let profile: ConfigReceipt['profile'];
     if (patch.tools) {
@@ -101,6 +104,6 @@ export class Configuration {
           actual: field.error ? undefined : patch.tools };
       } catch (e) { fields.tools = bad(e instanceof Error ? e.message : '工具配置失败'); }
     }
-    return { status: 'done', configured: { revision: ++this.version, fields, profile } };
+    return { status: 'done', configured: { revision: revision ?? nextRevision(), fields, profile } };
   }
 }

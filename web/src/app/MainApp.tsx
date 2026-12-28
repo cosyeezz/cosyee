@@ -1487,10 +1487,7 @@ export function MainApp() {
         patchSummary(m.sessionId, { account: m.to, accountMissing: false, accountSwitching: null });
       }
     } else if (m.t === 'session.config') {
-      // 服务端因换账号把模型 / 强度对齐到了新账号：以它为准更新本页缓存与输入框，并同步会话行里记下的配置
-      configs.current.set(m.sessionId, { ...m.config });
-      if (m.sessionId === selIdRef.current) setConfig({ ...m.config });
-      patchSummary(m.sessionId, { config: { ...m.config } });
+      engineConfigure.push(m.sessionId, m.config, m.revision ?? 0);
     } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed' || m.t === 'pi.changed' || m.t === 'kirocli.changed') {
       // 旧族级通知只作委派模型失效信号。账号由 accounts.delta 维护，委派路由由 subagents.changed 对齐。
       delegateEpoch.current += 1;
@@ -2218,6 +2215,14 @@ export function MainApp() {
   configRef.current = config;
   const engineConfigure = useSessionConfigure({
     isCurrent: (id) => selIdRef.current === id,
+    publish: (id, actual) => {
+      configs.current.set(id, { ...actual });
+      if (selIdRef.current === id) {
+        configRef.current = actual;
+        setConfig({ ...actual });
+      }
+      patchSummary(id, { config: { ...actual } });
+    },
     restore: (id, setting) => {
       const known = configs.current.get(id);
       if (known) configs.current.set(id, { ...known, ...setting });

@@ -12,7 +12,7 @@ let root: Root;
 let current: string;
 let api: ReturnType<typeof useSessionConfigure>;
 const http = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
-const spies = { restore: vi.fn(), notify: vi.fn() };
+const spies = { restore: vi.fn(), notify: vi.fn(), publish: vi.fn() };
 const accepted = vi.fn();
 function Probe() {
   api = useSessionConfigure({ isCurrent: id => id === current, ...spies });
@@ -46,7 +46,21 @@ it('默认档发 null，记实际值与生效时机', async () => {
   expect(http.mock.calls[0][0]).toBe('/api/sessions/s/config');
   expect(http.mock.calls[0][1].method).toBe('PATCH');
   expect(accepted).toHaveBeenCalledWith({ ...base, effort: 'low' });
+  expect(spies.restore).not.toHaveBeenCalled();
   expect(spies.notify).toHaveBeenCalledWith(expect.stringContaining('实际采用 low · 下一轮生效'), false);
+});
+
+it('新推送先到时丢弃旧回执，同窗口仍有选择未确认时不覆盖乐观值', async () => {
+  http.mockResolvedValueOnce(ok({ model: success }, 2)).mockResolvedValueOnce(ok({ effort: success }, 4));
+  const a = change({ model: 'opus' });
+  const b = change({ effort: 'high' });
+  api.push('s', { ...base, model: 'haiku' }, 3);
+  await a;
+  expect(spies.publish).not.toHaveBeenCalled();
+  await b;
+  api.push('s', { ...base, model: 'opus' }, 2);
+  expect(spies.publish).toHaveBeenCalledExactlyOnceWith('s', { ...base, model: 'haiku', effort: 'high' });
+  expect(spies.restore).not.toHaveBeenCalled();
 });
 
 it('404 不转发，失败后仍能提交', async () => {
