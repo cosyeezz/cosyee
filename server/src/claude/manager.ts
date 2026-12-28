@@ -737,7 +737,7 @@ export class Manager {
       get coordinator() { return host.coordinator; },
       get sessionStore() { return host.sessionStore; },
       get dual() { return host.dual; },
-      get cwdOf() { return host.cwdOf; },
+      dirExists, get cwdOf() { return host.cwdOf; },
       get runners() { return host.runners; },
       get sessions() { return host.sessions; },
       get shuttingDown() { return host.shuttingDown; },
@@ -6256,12 +6256,8 @@ export class Manager {
     }
     this.handoffs.recoverSaved();
     for (const { session: id } of recovery.recoveryIntents('handoff')) {
-      try {
-        this.handoffs.recoverHandoff(id);
-      } catch (err) {
-        console.warn('[engine-v2] 交接恢复失败，保留意图待下次启动重试', id, err);
-        this.dots.markUnread(id);
-      }
+      try { this.handoffs.recoverHandoff(id); }
+      catch (error) { recovery.isolate(id, error); }
     }
     for (const { session: id } of recovery.recoveryIntents('rewind')) {
       try {

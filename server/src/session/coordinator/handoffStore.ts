@@ -118,15 +118,24 @@ export class HandoffStore {
     return this.update(expected, 'writing', { writer });
   }
 
+  // 开闸前扫描就可能作废坏记录，等接管时再通知一次。
+  readonly damaged = new Set<string>();
+
   interrupted() {
-    return this.db.prepare("SELECT DISTINCT s FROM handoffs WHERE state='interrupted' AND kind='handoff' AND json_valid(data) AND json_extract(data,'$.error') IS NOT NULL").all().map(row => String(row.s));
+    return this.db.prepare(`SELECT DISTINCT s FROM handoffs WHERE state='interrupted' AND kind='handoff'
+      AND CASE WHEN json_valid(data) THEN json_extract(data,'$.error') IS NOT NULL OR json_type(data)!='object' OR target_s IS NULL ELSE 1 END`)
+      .all().map(row => String(row.s));
+  }
+
+  notifyMissing(record: HandoffRecord) {
+    return this.update(record, 'delivered', { error: errors.interrupted });
   }
 
   dismiss(s: string) {
     this.durable(() => this.db.prepare(`UPDATE handoffs SET version=version+1,
       state=CASE WHEN state='interrupted' THEN 'cancelled' ELSE state END,
       data=CASE WHEN state='interrupted' THEN data ELSE json_set(data,'$.dismissed',json('true')) END
-      WHERE s=? AND kind='handoff' AND state IN ('interrupted','prepared','delivering')`).run(s));
+      WHERE s=? AND kind='handoff' AND state IN ('interrupted','prepared','delivering','delivered')`).run(s));
   }
 
   prepare(expected: Expected, description: string, target: Target, lastTurnId: string, notifications: readonly Notice[] = []) {
@@ -193,13 +202,13 @@ export class HandoffStore {
   }
 
   /** 受理前的任何断点都可能已向用户报告失败，只有用户重新发起才能投递。 */
-  recover(dropWriter: (s: string, writer: string) => void, accepted: (record: HandoffRecord) => boolean,
+  recover(dropWriter: (s: string, writer: string) => void | false, accepted: (record: HandoffRecord) => boolean,
     active?: ReadonlyMap<string, unknown>) {
     const actions: { action: 'interrupt' | 'confirm'; record: HandoffRecord }[] = [];
     for (const record of this.unfinished()) {
       if (record.kind !== 'handoff' || active?.has(record.s)) continue;
       if (record.state === 'writing') {
-        if (record.writer) dropWriter(record.s, record.writer);
+        if (record.writer && dropWriter(record.s, record.writer) === false) continue;
         const stopped = this.failWriting(record, 'interrupted');
         if (stopped) actions.push({ action: 'interrupt', record: stopped });
       } else if (record.state === 'delivered') actions.push({ action: 'confirm', record });
@@ -221,13 +230,17 @@ export class HandoffStore {
     // 扫描结束再释放来源，损坏的 data 不能走 json_patch，也不能覆盖并发推进。
     for (const row of damaged) {
       console.warn('跳过损坏的交接记录', row.id);
-      this.db.prepare(`UPDATE handoffs SET state='interrupted', version=version+1, updated_at=?
-        WHERE id=? AND version=? AND state=?`).run(Date.now(), String(row.id), Number(row.version), String(row.state));
+      const result = this.db.prepare(`UPDATE handoffs SET state='interrupted', version=version+1, updated_at=?,
+        data=CASE WHEN NOT json_valid(data) THEN data WHEN target_s IS NULL THEN json_remove(data,'$.description')
+          ELSE json_set(json_remove(data,'$.description'),'$.error',?) END
+        WHERE id=? AND version=? AND state=?`).run(Date.now(), errors.interrupted, String(row.id), Number(row.version), String(row.state));
+      if (result.changes && row.kind === 'handoff') this.damaged.add(String(row.s));
     }
     return records;
   }
 
   purge(s: string): void {
     this.db.prepare('DELETE FROM handoffs WHERE s=? OR target_s=?').run(s, s);
+    this.damaged.delete(s);
   }
 }

@@ -36,6 +36,7 @@ it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', 
   } else db.exec("UPDATE handoffs SET data='{'");
   for (let i = 0; i < 4; i++) {
     if (point !== '来源目录') h.manager['cwdOf'].set(source, h.cwd);
+    else if (i) h.manager['cwdOf'].set(source, `${h.cwd}/missing`);
     const { mailbox, handoffs } = h.dual.local;
     const unread = vi.spyOn(h.dots, 'markUnread');
     const send = vi.spyOn(h.manager, 'deliverSessionMessage');
@@ -53,11 +54,21 @@ it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', 
     else expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
     if (point !== '来源队列') expect(mailbox.holdReasons(source)).not.toContain('handoff');
     const id = broken ? child : source;
-    if (!i) expect(unread.mock.calls.filter(([s]) => s === id)).toHaveLength(1);
+    if (!i || point === '来源目录' || point === '记录') expect(unread.mock.calls.filter(([s]) => s === id)).toHaveLength(i ? 0 : 1);
     expect(send).not.toHaveBeenCalled();
     if (point === '来源目录' || point === '来源队列') await until(() => f.received().includes(note));
     expect(f.received().filter(t => t === note)).toHaveLength(point === '来源目录' || point === '来源队列' ? 1 : 0);
-    if (i === 3) break;
+    if (i === 3) {
+      if (point === '来源目录') {
+        expect(handoffs.unfinished()[0]).toMatchObject({ state: 'delivered', description: note });
+        h.manager['cwdOf'].set(source, h.cwd);
+        h.manager.handoffs.recoverSaved();
+        await until(() => !handoffs.unfinished().length);
+        expect(h.manager.handoffs.progress(source)).toBeNull();
+        expect(send).not.toHaveBeenCalled();
+      }
+      break;
+    }
     const copy = f.crash();
     await h.close();
     h = boot(copy);
@@ -86,6 +97,25 @@ it.each(['switch', 'fork', 'rewind', 'handoff'])('%s 意图损坏只隔离本会
   await chat(h);
   expect(h.dual.local.mailbox.sessionError(source)).toContain('会话数据损坏');
   expect(unread.mock.calls.filter(([id]) => id === source)).toHaveLength(1);
+});
+
+it.each(['放行', '中断', '整理'] as const)('开闸后%s读到损坏数据，只隔离当前会话', async point => {
+  const h = boot();
+  await normal(h);
+  const recovery = h.manager.coordinator.recovery;
+  await recovery.openMailbox();
+  if (point === '放行') recovery.externalRecovery.add(source);
+  if (point === '中断') vi.spyOn(h.dots, 'takeInflight').mockReturnValue([{ id: source, phase: 'generating', cwd: h.cwd, at: 1 }]);
+  if (point === '整理') {
+    h.dual.local.handoffs.begin(source, 'r', 'writer');
+    vi.spyOn(h.manager.handoffs, 'dropHandoffTurn').mockImplementation(() => { throw new SyntaxError(); });
+  } else {
+    const get = h.store.get.bind(h.store);
+    vi.spyOn(h.store, 'get').mockImplementation(id => { if (id === source) throw new SyntaxError(); return get(id); });
+  }
+  await h.mainMailbox.start();
+  expect(h.dual.local.mailbox.sessionError(source)).toContain('会话数据损坏');
+  await chat(h);
 });
 
 it('开闸后交接更新失败仍抛出，同宿主重试放行', async () => {

@@ -93,14 +93,23 @@ export class Recovery {
   constructor(protected readonly p: RecoveryPorts, protected readonly drains: Drains, protected readonly host: DrainPorts) {}
 
   hasPendingResume(id: string) { return this.pendingResume.has(id) || !!this.checks.get(id)?.timer; }
-  isolate(id: string, error: unknown) {
+  protected guarded<T>(id: string, run: () => T): T | undefined {
+    if (this.p.dual.local.mailbox.isIsolated(id)) return;
+    try { return run(); }
+    catch (error) { this.isolate(id, error); }
+  }
+
+  isolate(id: string, error: unknown, otherwise?: () => void) {
     // 只有单会话 JSON 损坏可局部跳过，数据库和环境异常沿原路径上抛。
-    if (!(error instanceof SyntaxError)) throw error;
+    if (!(error instanceof SyntaxError)) {
+      if (otherwise) return otherwise();
+      throw error;
+    }
     const { mailbox } = this.p.dual.local;
     this.drains.pendingFlows.delete(id);
     if (mailbox.isIsolated(id)) return;
     mailbox.isolate(id);
-    this.p.dots.markUnread(id);
+    if (!this.p.store?.state.unread?.[id]) this.p.dots.markUnread(id);
   }
 
   busy(id: string) { return this.pendingResume.has(id) || this.running.has(id) || this.checks.has(id); }
@@ -355,9 +364,16 @@ export class Recovery {
         } finally { p.retrying.delete(id); done(); }
       }
     } catch (error) {
-      if (check.current()) p.error(id, error instanceof Error ? error.message : '恢复会话失败');
+      this.isolate(id, error, () => {
+        if (check.current()) p.error(id, error instanceof Error ? error.message : '恢复会话失败');
+      });
     }
-    if (this.finishCheck(id, check)) {
+    if (p.dual.local.mailbox.isIsolated(id)) {
+      if (this.checks.get(id) === check) this.checks.delete(id);
+      this.retire(id);
+      return;
+    }
+    if (this.guarded(id, () => this.finishCheck(id, check))) {
       // 结清后授权才失效（新消息、停止、换绑）也要放行队尾；中途新出现的停止记录只挡续跑。
       const resume = check.resume && (settled || !p.stops?.get(id)) && p.dual.local.store.inflightTurnId(id);
       const phase = resume ? 'generating' : 'deliver-only';

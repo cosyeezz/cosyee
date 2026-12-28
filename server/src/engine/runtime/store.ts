@@ -326,14 +326,13 @@ export class Store {
     return rows.map(r => ({ session: String(r.s), id: String(r.id), step: String(r.step), data: JSON.parse(String(r.data)) as T }));
   }
   // 启动批量恢复不能让一条坏意图阻断其他会话；普通读写仍严格解析，禁止当作不存在。
-  recoveryIntents<T>(kind: string, isolate: (id: string) => void) {
+  recoveryIntents<T>(kind: string, isolate: (id: string, error: unknown) => void) {
     const rows = this.sql('SELECT s,data FROM operations WHERE kind=? ORDER BY rowid').all(kind);
     return rows.flatMap(row => {
       const session = String(row.s);
       try { return [{ session, data: JSON.parse(String(row.data)) as T }]; }
       catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
-        isolate(session);
+        isolate(session, error);
         return [];
       }
     });

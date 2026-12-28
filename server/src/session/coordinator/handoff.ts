@@ -62,6 +62,7 @@ export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' |
   accounts: boolean;
   compactFlows: ReadonlySet<string>;
   dots: { markUnread(id: string): void };
+  dirExists(cwd: string): boolean;
   handoffPrefOf?(account: string): HandoffPref | null;
   onHandoffStarted?(account: string, pref: HandoffPref): void;
   trackSessionWork(id: string): () => void;
@@ -120,12 +121,12 @@ export class Handoff {
       // 先撤运行器的整理占位，再由流程并集决定是否放行队首。
       this.p.runners.get(id)?.clearHeldForRestart('handoff');
     }
-    this.p.coordinator.syncFlowHolds(id);
+    if (!active.recovered || !this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.syncFlowHolds(id);
     active.wake?.();
     if (!info) return; // 会话已删除或服务正在关闭
     if (info !== active.info) this.p.emit(id, { t: 'handoff', sessionId: id, info });
     active.info = info;
-    if (this.p.shuttingDown || this.p.coordinator.isDraining(id) || this.p.coordinator.isHolding(id)) return;
+    if (this.p.shuttingDown || (active.recovered && this.p.dual.local.mailbox.isIsolated(id)) || this.p.coordinator.isDraining(id) || this.p.coordinator.isHolding(id)) return;
     // 交接期间的消息仍在原队列。失败时委派结果也仍处于 pending，沿原有路径补投。
     this.p.coordinator.recovery.releaseRecovery(id);
     void this.p.flushPending(id, { allowSpawn: true });
@@ -138,30 +139,59 @@ export class Handoff {
   }
 
   recoverSaved() {
-    const { handoffs, store } = this.p.dual.local;
-    for (const id of handoffs.interrupted()) this.lost.add(id);
-    const actions = handoffs.recover((id, writer) => this.dropHandoffTurn(id, writer), record => handoffs.accepted(record), this.active);
-    for (const { action, record } of actions) {
-      const id = record.s;
-      if (action === 'interrupt') {
-        if (!record.dismissed && !this.lost.has(id)) {
-          this.lost.add(id);
+    const { handoffs, store, mailbox } = this.p.dual.local;
+    const { recovery } = this.p.coordinator;
+    for (const id of handoffs.interrupted()) if (!handoffs.damaged.has(id)) this.lost.add(id);
+    const actions = handoffs.recover((id, writer) => {
+      try { this.dropHandoffTurn(id, writer); }
+      catch (error) { recovery.isolate(id, error); return false; }
+    }, record => handoffs.accepted(record), this.active);
+    const interrupt = (id: string, dismissed = false, notified = false) => {
+      if (mailbox.isIsolated(id)) return;
+      if (!dismissed && !this.lost.has(id)) {
+        this.lost.add(id);
+        if (!notified) {
           this.p.dots.markUnread(id);
           this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
         }
-        this.p.coordinator.takeFlow(id, 'handoff', !store.hasAnyInflight(id));
-        if (!store.hasAnyInflight(id)) this.p.coordinator.recovery.releaseRecovery(id);
-        continue;
       }
-      const cwd = store.get(id)?.cwd ?? this.p.cwdOf.get(id);
-      if (!cwd) throw new Error('交接来源目录不可用');
-      const jobs = this.p.jobsFor(id);
-      jobs.beginWrapUp();
-      const active: ActiveHandoff = { jobs, cwd, recovered: true, writerEnded: true, record, info: { state: 'preparing' } };
-      this.active.set(id, active);
-      this.p.changed(id, cwd);
-      this.p.coordinator.takeFlow(id, 'handoff');
-      void this.deliverSaved(id, active);
+      const wake = !store.hasAnyInflight(id);
+      this.p.coordinator.takeFlow(id, 'handoff', wake);
+      if (wake) recovery.releaseRecovery(id);
+    };
+    for (const id of handoffs.damaged) {
+      try { interrupt(id); }
+      catch (error) { recovery.isolate(id, error); }
+      handoffs.damaged.delete(id);
+    }
+    for (const { action, record } of actions) {
+      const id = record.s;
+      try {
+        if (action === 'interrupt') {
+          interrupt(id, record.dismissed);
+          continue;
+        }
+        const cwd = store.get(id)?.cwd ?? this.p.cwdOf.get(id);
+        if (!cwd || !this.p.dirExists(cwd)) {
+          if (!record.error && !record.dismissed && !handoffs.notifyMissing(record)) continue;
+          interrupt(id, record.dismissed, !!record.error);
+          continue;
+        }
+        const jobs = this.p.jobsFor(id);
+        jobs.beginWrapUp();
+        const active: ActiveHandoff = { jobs, cwd, recovered: true, writerEnded: true, record, info: { state: 'preparing' } };
+        this.lost.delete(id);
+        this.active.set(id, active);
+        try {
+          this.p.changed(id, cwd);
+          if (!mailbox.isIsolated(id)) this.p.coordinator.takeFlow(id, 'handoff');
+        } catch (error) {
+          this.active.delete(id);
+          jobs.endWrapUp();
+          throw error;
+        }
+        void this.deliverSaved(id, active);
+      } catch (error) { recovery.isolate(id, error); }
     }
   }
 
