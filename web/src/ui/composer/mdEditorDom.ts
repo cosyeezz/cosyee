@@ -354,11 +354,11 @@ export function charBeforeNode(root: HTMLElement, node: Node): string | null {
  * 在扁平文本上做一次替换（[from, to) → insert），落在被删范围里的标签一并删除；光标放到 caret。
  * 用于列表续写 / 退出等需要「自己改文本」的编辑。
  */
-export function applyTextEdit(root: HTMLElement, edit: { from: number; to: number; insert: string; caret: number }): void {
+export function applyTextEdit(root: HTMLElement, edit: { from: number; to: number; insert: string; caret: number }, select = true): void {
   const { text, chips } = scanEditor(root);
   const before = text.slice(0, edit.from).split(CHIP_CHAR).length - 1;
   const removed = text.slice(edit.from, edit.to).split(CHIP_CHAR).length - 1;
   const kept = [...chips.slice(0, before), ...chips.slice(before + removed)];
   const next = text.slice(0, edit.from) + edit.insert + text.slice(edit.to);
-  setEditorContent(root, next, kept, { anchor: edit.caret });
+  setEditorContent(root, next, kept, select ? { anchor: edit.caret } : undefined);
 }

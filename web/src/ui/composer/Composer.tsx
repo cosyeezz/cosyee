@@ -722,6 +722,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [mic, setMic] = useState<{ phase: 'idle' | 'recording' | 'streaming' | 'downloading' | 'recognizing'; pct?: number | null }>({ phase: 'idle' });
   const [micSecs, setMicSecs] = useState(0);
   interface ActiveDictation {
+    owner: string | null;
     mic: Mic;
     rawChunks: Float32Array[];
     rate: number;
@@ -769,7 +770,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }, []);
   useEffect(() => {
     micAlive.current = true;
-    return () => { micAlive.current = false; abortDictation(); };
+    return () => {
+      micAlive.current = false;
+      // 已结束录音的流仍有最终结果或超时上限；不再持有麦克风。
+      if (!dictation.current?.ending) abortDictation();
+    };
   }, [abortDictation]);
   // 进入通话模式时立即中止单次录音/听写，避免两路麦克风冲突
   useEffect(() => {
@@ -781,11 +786,19 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }, [props.callActive, abortDictation]);
 
   const applyDictationText = (d: ActiveDictation, text: string) => {
-    const ed = editorRef.current;
-    if (!ed) return;
+    const current = editorRef.current && d.owner === prevSessionRef.current;
+    if (!current && !d.owner) return;
+    // 草稿中的附件是路径，编辑区只占一个字符，不能直接拿编辑区偏移切字符串。
+    const draft = current ? null : readSessionDraft(d.owner);
+    const ed = current ? editorRef.current! : document.createElement('div');
+    if (draft) ed.append(...textToNodes(draft.text));
     const { text: curText } = scanEditor(ed);
     const { edit, nextSpan } = computeDictationReplace(curText.length, d.span, text);
-    applyTextEdit(ed, edit);
+    applyTextEdit(ed, edit, !!current);
+    if (draft) {
+      writeSessionDraft(d.owner, { ...draft, text: serialize(readSegments(ed)) });
+      return;
+    }
     d.span = nextSpan;
     d.lastText = text;
     afterChange();
@@ -888,6 +901,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const sup = micSupport();
     if (!sup.ok) { showHint(sup.reason); return; }
     const initialSpan = resolveInitialDictationSpan();
+    const context = props.getSttContext?.();
     const canStream = sttStream.isSupported();
     try {
       setMic({ phase: canStream ? 'streaming' : 'recording' }); // 先占位，防止授权弹窗期间重复点击
@@ -918,6 +932,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (!micAlive.current || latest.current.callActive) { m.close(); return; }
 
       const d: ActiveDictation = {
+        owner: sessionKey,
         mic: m,
         rawChunks: [],
         rate: m.rate,
@@ -951,17 +966,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           }
         };
 
-        const sttContext = latest.current.getSttContext?.();
+        const onProgress = (text: string) => {
+          if (d.done || dictation.current !== d || !micAlive.current || text === d.lastText) return;
+          if (d.owner === prevSessionRef.current) applyDictationText(d, text);
+          else d.lastText = text; // 后台不逐帧写草稿，最终结果为空时仍有最后一次识别。
+        };
         const sess = sttStream.startSession(
           {
-            onPartial: (text) => {
-              if (d.done || dictation.current !== d || !micAlive.current) return;
-              if (text !== d.lastText) applyDictationText(d, text);
-            },
-            onDefinite: (text) => {
-              if (d.done || dictation.current !== d || !micAlive.current) return;
-              if (text !== d.lastText) applyDictationText(d, text);
-            },
+            onPartial: onProgress,
+            onDefinite: onProgress,
             onFlushed: () => {
               if (d.done || dictation.current !== d) return;
               d.flushed = true;
@@ -983,18 +996,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               dictation.current = null;
               clearDictationTimers(d);
               d.session = null;
-              if (!micAlive.current) return;
-              const finalText = (text || d.lastText).trim();
+              const finalText = text.trim() || d.lastText.trim();
               if (finalText) applyDictationText(d, finalText);
-              else if (!d.lastText) showHint('没有识别到语音');
-              setMic({ phase: 'idle' });
+              else if (micAlive.current && !d.lastText) showHint('没有识别到语音');
+              if (micAlive.current) setMic({ phase: 'idle' });
             },
             onFallback: handleStreamFallback,
             onError: handleStreamFallback,
           },
           {
             rate: TARGET_RATE,
-            ...(sttContext && sttContext.length > 0 ? { context: sttContext } : {}),
+            ...(context?.length ? { context } : {}),
           },
         );
         if (sess) {
