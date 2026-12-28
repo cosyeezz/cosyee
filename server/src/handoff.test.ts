@@ -604,6 +604,24 @@ describe('交接安全点与委派等待', () => {
     await h.store.idle();
   });
 
+  it('交接说明写库及失败标记均失败，重复轮末只失败一次并放行', async () => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const deliver = vi.spyOn(h.manager, 'deliverSessionMessage');
+    const db = h.host.dual.local.handoffs['db'];
+    db.exec("CREATE TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
+    try {
+      finishNote(h);
+      h.manager.handoffs.handoffTurnEnded(SID, h.host.last(SID));
+      expect(h.states().filter(s => s?.state === 'failed')).toEqual([{ state: 'failed', error: expect.stringContaining('保存') }]);
+      expect(h.manager.coordinator.occupants(SID)).not.toContain('handoff');
+      expect(h.host.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
+      expect(deliver).not.toHaveBeenCalled();
+    } finally { db.exec('DROP TRIGGER refuse'); }
+  });
+
   it.each(['重试', '重启'])('目标已受理后抛错，%s只补确认并释放来源', async mode => {
     const h = wrapHarness();
     h.startSession(SID).finish();
