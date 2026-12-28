@@ -541,7 +541,13 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   expect(holderMs).toBeLessThanOrEqual(limit);
   if (cell === 'B-open') return;
   const followMs = await follow(h, 'pi');
-  console.log('Pi', cell, { followMs });
+  const trace = traceRows(h.trace);
+  const next = trace.find(r => r.prompt && r.text?.includes(PROMPT + '-CONT'));
+  expect(next).toBeDefined();
+  const eof = trace.find(r => r.pid === next.pid && r.kind === 'eof');
+  expect(eof).toBeDefined();
+  expect(alive(next.pid)).toBe(false);
+  console.log('Pi', cell, { followMs, promptToEofMs: eof.ts - next.ts, afterEofMs: Date.now() - eof.ts });
   // 上限 = 旧引擎同格 5 次最大值（A 939ms、B 902ms）+ 500ms。
   // 2026-12-25 与旧引擎交替各测 5 次：A 平均旧 872 / 新 869ms，B 平均旧 884 / 新 839ms
   expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 1439 : 1402);

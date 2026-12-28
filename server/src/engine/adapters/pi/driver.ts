@@ -518,7 +518,10 @@ export class PiSession extends Session {
 
   protected override async shutdown() {
     this.compactResult?.resolve();
-    await super.shutdown();
+    if (this.sessionSpec.launch.fastCancel && !this.interrupted && this.rpc) {
+      // 工具扩展的管道和 stdin 都能保活 Pi；只结束 stdin 仍会走强杀回退。
+      await Promise.all([this.rpc.stop(true), this.bridge.close().catch(error => this.report(error))]);
+    } else await super.shutdown();
   }
 
   async compact(o: DriverCompactOptions) { this.requireIdle(); await this.runCompact(o); }
