@@ -484,7 +484,7 @@ describe('主会话轮末额度', () => {
 
   for (const voice of [true, false]) it.each([
     '前台', '切走', '切回', '最大化', '永久删除', '发送', '首次发送', '无编号切走', '组字',
-    ...voice ? ['段前', '段内', '段内改写', '段后', '附件', '引用', '整段兜底', '空段发送', '录音中发送', '后台中间', '组字切走'] : [],
+    ...voice ? ['段前', '段内', '段内改写', '段后', '附件', '引用', '整段兜底', '空段发送', '录音中发送', '后台中间', '组字切走', '空最终', '停录后关闭'] : [],
   ])(`迟到${voice ? '听写' : '文件'}：%s`, async mode => {
     const recorder = await import('../core/speech/recorder');
     const stream = await import('../core/speech/sttStream');
@@ -501,13 +501,15 @@ describe('主会话轮末额度', () => {
     if (!voice) vi.spyOn(api, 'pick').mockImplementation(() => new Promise(resolve => {
       finish = () => resolve({ items: [{ path: '/mock/file.txt', kind: 'file', isImage: false, previewToken: 'test' }], supportsMixed: false });
     }));
-    const dock = batch || mode === '最大化';
+    const dock = batch || mode === '最大化' || mode === '停录后关闭';
     if (dock) vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     const fresh = mode === '首次发送' || mode === '无编号切走';
     const { editor, props } = await editing(fresh);
     writeSessionDraft('s2', { text: 'ORIGINAL2' });
+    let closeStage!: () => Promise<void>;
     if (dock) {
       const stage = await pendingStage('dock', 'a');
+      closeStage = async () => { await stage.exit(true); };
       await act(async () => stage.finish());
       act(() => editor().appendText('原稿'));
     }
@@ -524,7 +526,7 @@ describe('主会话轮末额度', () => {
         const cb = start.mock.calls[0][0];
         if (!empty) act(() => cb.onPartial!('临时', ''));
         if (mode !== '录音中发送') await clickComposer('正在听写，点击结束');
-        finish = () => cb.onFinal!(mode === '段内' ? '临时最终' : '最终');
+        finish = () => cb.onFinal!(mode === '段内' ? '临时最终' : mode === '空最终' ? '  ' : '最终');
       }
     } else await clickComposer('添加文件');
     const sent = mode.endsWith('发送');
@@ -543,19 +545,34 @@ describe('主会话轮末额度', () => {
     });
     if (mode === '段后') act(() => editor().appendText('尾'));
     if (mode === '附件') act(() => { editor().insertChips([{ kind: 'file', path: '/mock/end.txt' }]); });
-    const away = ['切走', '永久删除', '无编号切走', '段前', '附件', '后台中间', '组字切走'].includes(mode);
+    const away = ['切走', '永久删除', '无编号切走', '段前', '附件', '后台中间', '组字切走', '空最终'].includes(mode);
     if (mode === '组字切走') {
       act(() => start.mock.calls[0][0].onPartial!('候选', ''));
       expect(body().textContent).toBe('用户原稿临时');
     }
     if (away || mode === '切回') await select('s2');
-    if (mode === '组字切走') expect(readSessionDraft(id).text).toBe('用户原稿候选');
-    if (mode === '后台中间') {
-      act(() => start.mock.calls[0][0].onPartial!('更新', ''));
-      expect(readSessionDraft(id).text).toBe('原稿更新');
+    if (mode === '组字切走') expect(readSessionDraft(id).text).toBe('用户原稿临时');
+    if (mode === '后台中间' || mode === '空最终') {
+      const cb = start.mock.calls[0][0];
+      for (const text of ['后台', '更新']) {
+        act(() => cb.onPartial!(text, ''));
+        expect(readSessionDraft(id).text).toBe('原稿临时');
+      }
     }
     if (mode === '切回') await select('s1');
     if (mode === '永久删除') await purge(id);
+    if (mode === '停录后关闭') {
+      await closeStage();
+      expect(readSessionDraft('a').text).toBe('原稿临时');
+      setSelectionOffsets(body(), 1);
+      await act(async () => finish());
+      await tick(500);
+      expect(readSessionDraft('a').text).toBe('原稿最终');
+      expect(readSessionDraft('s1').text).toBe('原稿');
+      expect(editorText()).toBe('原稿');
+      expect(getSelectionOffsets(body())).toEqual({ anchor: 1, focus: 1 });
+      return;
+    }
     if (dock) {
       const next = await pendingStage('full', 'a');
       await act(async () => next.finish());
@@ -575,7 +592,7 @@ describe('主会话轮末额度', () => {
     const base = sent ? '新稿ABCDE' : inside ? '原稿临改时' : mode.startsWith('组字') || mode === '段前' ? '用户原稿' : '原稿';
     const file = ' @"/mock/file.txt" ';
     const expected = mode === '永久删除' || (fresh && away) ? '' : !voice ? base + file
-      : sent && !empty ? base : base + (mode === '附件' ? file : '') + '最终' + (mode === '段后' ? '尾' : mode === '附件' ? ' @"/mock/end.txt" ' : '');
+      : mode === '空最终' ? '原稿更新' : sent && !empty ? base : base + (mode === '附件' ? file : '') + '最终' + (mode === '段后' ? '尾' : mode === '附件' ? ' @"/mock/end.txt" ' : '');
     await tick(500);
     expect(readSessionDraft(id)).toEqual({ text: expected, quotes: mode === '引用' ? quotes : [] });
     expect(readSessionDraft('s2').text).toBe('ORIGINAL2');

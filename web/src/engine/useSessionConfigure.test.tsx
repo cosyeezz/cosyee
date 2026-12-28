@@ -145,6 +145,37 @@ it('排队的配置自己也改了强度时保留这次改动，不被前面的�
   expect(spies.restore.mock.calls).toEqual([['s', { model: 'x', effort: 'high' }]]);
 });
 
+it.each(['配置接口', '原通道'])('推送后旧提交失败不再回滚：%s', async path => {
+  let answer!: (response: Response) => void;
+  http.mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+  const first = change({ model: 'old' });
+  if (path === '原通道') {
+    expect(api.defer('s', first, { ...first, ultracode: true }, () => { throw new Error('连接已断开'); })).toBe(true);
+  }
+  await flush();
+  api.receive('s', { model: 'server', effort: 'high' });
+  answer(path === '原通道' ? ok({ model: { actual: 'old', effective: 'now' } }) : new Response(null, { status: 500 }));
+  await flush();
+  expect(spies.notify).toHaveBeenCalledWith(expect.any(String), true);
+  expect(spies.restore).not.toHaveBeenCalled();
+});
+
+it('前项失败后推送接管，末项成功不再回滚', async () => {
+  let answer!: (response: Response) => void;
+  http.mockResolvedValueOnce(new Response(null, { status: 500 }))
+    .mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+  const first = change({ model: 'old' });
+  change({ model: 'next' }, first);
+  await flush();
+  expect(spies.notify).toHaveBeenCalledWith(expect.any(String), true);
+  expect(http).toHaveBeenCalledTimes(2);
+  api.receive('s', { model: 'server', effort: 'high' });
+  answer(ok({ model: { actual: 'next', effective: 'now' } }));
+  await flush();
+  expect(accepted).toHaveBeenCalledOnce();
+  expect(spies.restore).not.toHaveBeenCalled();
+});
+
 it('推送后再改强度，旧请求成功也不能改变新请求失败时的回滚基线', async () => {
   http.mockResolvedValueOnce(ok({ model: { actual: 'y', effective: 'now' } }));
   http.mockResolvedValueOnce(new Response(null, { status: 500 }));

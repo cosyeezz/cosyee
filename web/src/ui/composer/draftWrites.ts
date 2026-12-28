@@ -94,6 +94,8 @@ export class DraftWrites {
       this.waiting.push({ owner, change });
       return;
     }
+    // 后台中间结果只记在听写的 lastText，最终结果（含空结果兜底）才落盘。
+    if (!editor && change.kind === 'voice' && !change.final) return;
     const draft = editor ? null : readSessionDraft(id);
     if (id && draft && change.kind === 'text') {
       if (change.how === 'prefill' && (draft.text || draft.quotes.length)) return;

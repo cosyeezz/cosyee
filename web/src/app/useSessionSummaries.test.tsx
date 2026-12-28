@@ -273,6 +273,25 @@ describe('摘要请求与本地写入', () => {
     expect(get().receive({ ...frame, epoch: 'next' })).toBe('reset');
   });
 
+  it('服务端换代重置请求后启动核对立即结束，忽略旧列表', async () => {
+    const { get } = mount();
+    const old = deferred();
+    const read = vi.spyOn(api, 'sessions').mockReturnValue(old.promise);
+    const frame = { t: 'sessions.changed' as const, epoch: 'first', seq: 1, items: [], dirs: [], scopes: [] };
+    expect(get().receive(frame)).toBe('accepted');
+    const done = vi.fn();
+    void get().verifySession('/a', row.id).then(done);
+    await act(async () => {});
+    expect(done).not.toHaveBeenCalled();
+    expect(get().receive({ ...frame, epoch: 'next' })).toBe('reset');
+    await act(async () => get().resetRequests());
+    expect(done.mock.calls).toEqual([[null]]);
+    await act(async () => old.resolve([row]));
+    expect(get().readSessions('/a')).toEqual([]);
+    expect(done).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+  });
+
   it.each(['失败', '断开', '移除', '后来请求先完成'])('启动核对在%s时结束，不补拉旧目录', async path => {
     const { get, update } = mount();
     const old = deferred();
