@@ -89,6 +89,7 @@ describe('useEngineAccountLists', () => {
     const pick = (id: string, now: number) => recommendAccount([{ id, quota: out.claude?.quotas?.[id] }], null, now);
     expect.soft(pick('failed', at)).toBeNull();
     expect.soft(pick('partial', at)).toBeNull();
+    expect(out.claude?.quotas?.partial).toBeNull();
     expect(pick('recovered', at)).toBe('recovered');
     expect(pick('recovered', at + 900_000)).toBeNull();
   });
