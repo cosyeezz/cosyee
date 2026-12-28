@@ -159,6 +159,15 @@ it('压缩长期没有完成边界时中断回合并保留超时原因', () => {
     const outcome = host.endStage(id, flow, { ...ok, interrupted: true }, true);
     expect(outcome).toEqual({ command: null, resume: false });
     expect(host.snapshot(id)).toMatchObject({ phase: 'failed', error: '压缩超时' });
+
+    // 工具间隙主动暂停：超时后迟到的成功边界也不能启动原任务或投递追加。
+    const paused: CompactFlow = { ...flow, origin: 'threshold', pausedTask: true };
+    host.begin(id, paused);
+    vi.advanceTimersByTime(100);
+    host.connect(id, () => 'host').boundary();
+    expect(host.endStage(id, paused, { ...ok, compactedInTurn: true }, true))
+      .toMatchObject({ resume: false, keepHeld: true });
+    expect(host.snapshot(id)).toMatchObject({ phase: 'failed', error: '压缩超时' });
   } finally {
     vi.useRealTimers();
   }

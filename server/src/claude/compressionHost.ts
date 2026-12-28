@@ -22,6 +22,8 @@ export interface CompactFlow {
   origin: 'request' | 'presend' | 'idle' | 'manual' | 'threshold';
   /** check = 压缩前清单整理轮；compact = /compact 生成摘要轮 */
   stage: 'check' | 'compact';
+  /** 只有在工具边界主动暂停的任务才需要在阈值压缩后续跑。 */
+  pausedTask?: boolean;
   /** 手动 /compact 附带的用户 focus，在清单轮结束后拼在模型 focus 后面 */
   userFocus?: string;
   /** 闲置预压缩的压缩轮：收尾保持安静（用户插话后置 false） */
@@ -113,7 +115,8 @@ export class CompressionHost {
       },
       boundary: after => {
         this.clearCompactTimer(id);
-        const timedOut = this.timedOut.delete(id);
+        const timedOut = this.timedOut.has(id);
+        if (!this.flows.get(id)?.pausedTask) this.timedOut.delete(id);
         this.due.delete(id);
         advisor.observeCompact();
         this.issued.delete(id);
@@ -122,7 +125,8 @@ export class CompressionHost {
         const flow = this.flows.get(id);
         if (!flow) this.logEnd(id);
         this.update(id, { phase: flow ? 'restore' : 'done', after });
-        if (!timedOut && flow?.stage === 'check') this.io.settled?.(id, flow);
+        // 主动暂停的任务等到真实轮末再决定是否续跑，避免边界后用户停止仍投递。
+        if (!timedOut && flow?.stage === 'check' && !flow.pausedTask) this.io.settled?.(id, flow);
       },
     };
   }
@@ -179,12 +183,14 @@ export class CompressionHost {
     if (flow.stage === 'check' && !info?.compactedInTurn && info?.ok && !info.interrupted && alive) {
       return { command: this.command(id, flow), resume: false };
     }
-    const success = info?.compactedInTurn === true;
+    const success = info?.compactedInTurn === true && (!flow.pausedTask ||
+      (alive && info.ok && !info.interrupted && !this.timedOut.has(id)));
     const error = this.timedOut.has(id) ? '压缩超时' : info?.interrupted ? '压缩已中断'
       : flow.stage === 'check' ? '整理失败' : '未收到压缩完成信号';
     this.finish(id, success ? undefined : error);
-    return { command: null, resume: success && info.ok && !info.interrupted &&
-      flow.origin === 'request' && !flow.held.length };
+    return { command: null, ...(flow.pausedTask && !success && { keepHeld: true }),
+      resume: success && info.ok && !info.interrupted &&
+      (flow.origin === 'request' || flow.pausedTask === true) && !flow.held.length };
   }
 
   // 仅整理过清单，没有实际压缩，不能向界面发布 done。

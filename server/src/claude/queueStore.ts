@@ -7,7 +7,7 @@ import { isSafeId } from '../paths.js';
 import { writeJsonAtomicSync } from '../state.js';
 
 export type QueuedMessageState = 'pending' | 'started' | 'held';
-export type QueuedMessageHeldReason = 'compact' | 'restart';
+export type QueuedMessageHeldReason = 'compact' | 'restart' | 'paused';
 
 export interface QueuedMessage {
   id: string;
@@ -21,7 +21,7 @@ export interface QueuedMessage {
 
 const VALID_MODES: readonly QueueMode[] = ['next', 'later'];
 const VALID_STATES: readonly QueuedMessageState[] = ['pending', 'started', 'held'];
-const VALID_HELD_REASONS: readonly QueuedMessageHeldReason[] = ['compact', 'restart'];
+const VALID_HELD_REASONS: readonly QueuedMessageHeldReason[] = ['compact', 'restart', 'paused'];
 
 function sanitizeEntry(raw: unknown): QueuedMessage | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;

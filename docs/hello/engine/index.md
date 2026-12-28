@@ -1,7 +1,7 @@
-- 主会话引擎接入、MainEngine、EngineCaps、kit、Agy 路径、TodoWrite、MCP 命名、并行工具补参、命令/续读摘要与历史 → kit.md
-- 引擎绑定、nativeId、未知引擎配置旁路、session-engines.json、配置校验与恢复 → binding.md
-- Agy、ACP、工具管理与封禁、hook fail-closed、模型未就绪重试、计划权限与压缩 → agy.md
-- Pi、RPC、开轮压缩超时与交接、上下文用量、动态思考强度与 RPC 回读、管理模型与能力快照、扩展、WS 代理、分支与压缩 → pi.md
-- Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
-- 前端选引擎、新会话主代理与账号记忆、useEngineData、模型刷新与 caps 入口 → frontend.md
+- 引擎接入/MainEngine/kit/TodoWrite/MCP/并行补参/摘要历史 → kit.md
+- 绑定/nativeId/配置校验恢复 → binding.md
+- Agy/ACP/工具封禁/hook/模型重试/权限/工具间隙压缩续跑 → agy.md
+- Pi/RPC/压缩超时交接/用量/思考强度/模型能力/扩展/WS/分支 → pi.md
+- Codex/shell/分支回退/压缩/MCP/审批/续接/子代理/强度 → codex.md
+- 选引擎/账号记忆/模型刷新/caps → frontend.md
 - 内置技能/提示词工程 → skills.md

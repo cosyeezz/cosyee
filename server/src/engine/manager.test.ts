@@ -651,6 +651,92 @@ it('宿主压缩使用窗口比例，在回合结束时进入清单轮', () => {
   expect(check).toHaveBeenCalledOnce();
 });
 
+function pausedAgy(queued = false) {
+  engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'native' });
+  const r = manager['createEngine'](id, root, false, config, false);
+  manager['runners'].set(id, r);
+  vi.spyOn(r, 'alive', 'get').mockReturnValue(true);
+  vi.spyOn(manager as any, 'fetchContext').mockResolvedValue(undefined);
+  const send = vi.spyOn(manager as any, 'sendToRunner').mockImplementation(() => {});
+  const end = (flags = {}) => manager['onRunnerTurnEnd'](id, r, root, {
+    ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false, ...flags,
+  });
+  const init = (r as any).opts;
+  (r as any).extra.onContext(149999, 1000000);
+  expect(init.shouldPauseForCompact()).toBe(false);
+  (r as any).extra.onContext(150000, 1000000);
+  expect(init.shouldPauseForCompact()).toBe(true);
+  if (queued) vi.spyOn(r, 'reclaimStdinQueued').mockReturnValue([{ id: 'q', text: '追加', at: 1, mode: 'later' }]);
+  end({ pausedForCompact: true });
+  expect(init.shouldPauseForCompact()).toBe(false);
+  expect(send.mock.calls[0]?.[4]).toMatchObject({ origin: 'compact-check' });
+  return { end, send, init };
+}
+
+it('AGY 主动暂停后仅在确认边界且轮末成功时自动继续一次', () => {
+  const { end, send, init } = pausedAgy();
+  end();
+  expect(send.mock.calls[1]?.[2]).toBe('/compact');
+  init.compression.boundary();
+  init.hooks.onCompactSettled();
+  expect(send).toHaveBeenCalledTimes(2);
+  end({ compactedInTurn: true });
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(send.mock.calls[2]?.[4]).toMatchObject({ origin: 'continue' });
+  expect(init.shouldPauseForCompact()).toBe(false);
+});
+
+it('AGY 同一个 prompt 内已恢复业务时立即结算压缩，五分钟后不打断，也不另发继续', () => {
+  vi.useFakeTimers();
+  try {
+    const { end, send, init } = pausedAgy();
+    const interrupt = vi.spyOn(manager['runners'].get(id)!, 'interrupt');
+    end();
+    init.hooks.onEvent({ type: 'system', subtype: 'compact_boundary',
+      compact_metadata: { post_tokens: 47290, resumed_in_turn: true } });
+    expect(manager['compression'].snapshot(id)).toMatchObject({ phase: 'done', after: 47290 });
+    vi.advanceTimersByTime(301000);
+    expect(interrupt).not.toHaveBeenCalled();
+    expect(manager['compactFlows'].has(id)).toBe(false);
+    end({ compactedInTurn: true, resumedAfterCompact: true });
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
+});
+
+it('AGY 暂停前未送出的追加在压缩成功后只投递一次，替代继续', () => {
+  const { end, send, init } = pausedAgy(true);
+  end();
+  init.compression.boundary();
+  end({ compactedInTurn: true });
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(send.mock.calls[2]?.[2]).toBe('追加');
+  expect(send.mock.calls[2]?.[4]).toMatchObject({ msgId: 'q', mode: 'later' });
+  expect(manager['queueStore']?.read(id)).toEqual([]);
+});
+
+it.each(['整理中断', '压缩失败', '边界后停止'])('AGY %s 时不续跑，追加留在队列', reason => {
+  const { end, send, init } = pausedAgy(true);
+  if (reason !== '整理中断') end();
+  if (reason === '边界后停止') init.compression.boundary();
+  end({ ok: false, interrupted: reason !== '压缩失败', compactedInTurn: reason === '边界后停止' });
+  expect(send).toHaveBeenCalledTimes(reason === '整理中断' ? 1 : 2);
+  expect(manager['compression'].snapshot(id)?.phase).toBe('failed');
+  expect(manager['queueStore']?.read(id)).toMatchObject([{ id: 'q', text: '追加', state: 'held', heldReason: 'paused' }]);
+  expect(manager['hasUndeliveredPersistedQueue'](id)).toBe(false);
+  manager['flushPersistedQueueBeforeSend'](id, root, config);
+  expect(send).toHaveBeenCalledTimes(reason === '整理中断' ? 1 : 2);
+});
+
+it('AGY 压缩成功后追加投递失败，保留原消息且不自动重发', () => {
+  const { end, send, init } = pausedAgy(true);
+  end();
+  init.compression.boundary();
+  send.mockImplementationOnce(() => { throw Error('发送失败'); });
+  end({ compactedInTurn: true });
+  expect(manager['queueStore']?.read(id)).toMatchObject([{ id: 'q', text: '追加', heldReason: 'paused' }]);
+  expect(manager['hasUndeliveredPersistedQueue'](id)).toBe(false);
+});
+
 it('回退先回复发起连接，再通知侧栏', async () => {
   const events: string[] = [];
   manager['runners'].set(id, {

@@ -20,13 +20,15 @@ paths:
 - ACP `session/request_permission` 与 `PreToolUse` 共用 `gate`。`denyNative` 永久拦截 9 项宿主封禁原生工具（`invoke_subagent`、`define_subagent`、`manage_subagents`、`send_message`、`swarm`、`run_workflow`、`enter_plan_mode`、`exit_plan_mode`、`submit_plan`），不再有原生/委派模式分支，固定走 Cosyee 委派规则；对 Lazy MCP 入口 `call_mcp_tool`（`server === 'cosyee'`）经 `unwrapLazyCosyeeCall` 解包内层真实工具名后再做实时门控。计划模式叠加 [kit](kit.md) 只读规则（engine/agy/hookCli.ts:9-28、66-69，engine/agy/index.ts:165）。
 - 模型按账号从 AcpPool 获取完整 id，另选思考强度（server.ts:883）。启动模型被拒时取 currentModelId，后续 set_mode、set_model、set_config_option 仅更新已确认项，进程仍在时可继续对话（engine/agy/index.ts:267）。
 - 冷启动时，agy 可能以 end_turn 返回模型未就绪警告（如 MODEL_PLACEHOLDER_M437）。Turn 暂存可疑开头，整轮只有诊断且未用工具、未输出思考、未取消、无 RPC 错误时，按 5/20/60 秒退避。每次重新下发模式、模型和强度，将原输入与插话按顺序合并，只重发 prompt。中断或关闭会清除计时器，重试耗尽或不宜重放时按 fatal 收尾。
-- usage_update（engine/agy/turn.ts:101）用量达到 firstThreshold 后标记宿主压缩，成功轮末再检查执行条件。`finishIfQuiet` 核验 `gotResult`、`reason === 'end_turn'` 且结果非空、不以 `⚠` 开头，才发 `compactEnd`、`markCompacted` 并把 renderDecisions 纪要入队，下次 PreInvocation 注入一次（engine/agy/index.ts:439-446、engine/agy/turn.ts:67、engine/agy/hookCli.ts:71）。
+- 主会话 usage_update 达到 firstThreshold（窗口 65% 与 15 万取小值）后，除自然轮末外还检查工具安全点。等历史落盘、并行工具结束、无交互卡和前台委派后才发内部 session/cancel；独立后台委派继续运行，其他未知或持久后台工作仍阻止暂停；等待确认时拦截新工具。仅驱动确认暂停且未被用户中断，才由 pausedForCompact 转入宿主清单，不能把普通 cancelled 当成暂停。`finishIfQuiet` 核验 `gotResult`、`reason === 'end_turn'` 且结果非空、不以 `⚠` 开头，才发 `compactEnd`、`markCompacted` 并把 renderDecisions 纪要入队，下次 PreInvocation 注入一次（engine/agy/index.ts:439-446、engine/agy/turn.ts:67、engine/agy/hookCli.ts:71）。
 - 右栏上下文：agy 不支持 get_context_usage，onContext 把最近一次 used/window 按会话缓存在 Manager.engineContext，fetchContext 用它拼出占用与百分比（claude/manager.ts:4519）。只存内存，服务重启后等下一轮 usage_update 才有数；历史重放不触发 onContext。
 - 右栏工具：四引擎现已统一开放工具管理（见 [kit](kit.md)），冷启动免拉进程由 `buildStaticEngineContext` 组装，运行期合并 `staticEngineTools('agy')` 与桥 `tools/list`。7 项 CLI 固定内置（`ask_question`、`update_steps`、`schedule`、`list_resources`、`read_resource`、`generate_image`、`call_mcp_tool`）标 `fixed_builtin`（UI 标「CLI 固定内置」）不可停用；9 项冲突原生工具标 `host_blocked`（UI 标「宿主已接管」）永久封禁（shared/src/lockedTools.ts:109-134、claude/manager.ts:4553-4601）。
 
 ## 踩坑
 
 - 受管主会话在 hook 网关异常时可能绕过工具门控 → agy 1.5.30 对缺省 `decision`（`{}`）默认放行 → 主 hook 在受管 `PreToolUse` 改为 fail-closed 返回 `deny`，非受管会话与非 `PreToolUse` 事件仍回 `{}`（accounts/agy-env.ts:265-298、engine/agy/fake.mjs:15-17）。
+- 用量已降却显示压缩超时：AGY 能在同一 ACP prompt 内压缩并恢复工具。只在明确压缩轮、同模型同窗口、真实 usage_update 较压缩前下降至少 40% 且减少至少 32000、并有业务工具时，提前发一次带 resumed_in_turn 和 post_tokens 的 compact_boundary。账本分摊值和摘要请求峰值不能作为判据。没有复合信号仍走原轮末确认。
+- 长工具轮超过阈值仍不压缩：原先仅成功轮末消费 due，轮中追加会延长同一轮。安全点与取消竞态测试见 engine/agy/compactPause.test.ts；压缩后队列和续跑测试见 engine/manager.test.ts。
 - 右栏显示 `0 / 0 0%` 和「15 个工具 · 15 已停用」→ 接入时 onContext 只用于压缩判断，空工具数组又与 Claude 停用名单合并 → 已统一按引擎过滤 `disabledTools` 并用静态/实测目录组装（claude/manager.ts:4553-4601）。
 
 ## 关键变更

@@ -18,8 +18,8 @@ export type EngineEvent =
   | { type: 'usage'; input: number; output: number; cacheRead: number; cacheWrite: number; contextUsed: number; contextWindow: number; costUSD?: number }
   /** agy 宿主发 /compact 前合成，pi compaction_start。 */
   | { type: 'compactStart'; trigger?: 'manual' | 'auto' }
-  /** agy /compact 返回后合成（无完成 update），pi compaction_end。 */
-  | { type: 'compactEnd'; summary?: string }
+  /** agy /compact 返回或同轮已恢复业务工具，pi compaction_end。 */
+  | { type: 'compactEnd'; summary?: string; resumedInTurn?: { after: number } }
   /** agy 最后一个 session/prompt 返回，pi agent_end + message_end.stopReason。 */
   | { type: 'turnEnd'; stopReason: string; error?: string }
   /** agy agent_message_chunk、pi message_end.errorMessage 文本识别，无专用事件。 */

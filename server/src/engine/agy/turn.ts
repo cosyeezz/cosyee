@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Json } from '../../transcript.js';
 import type { EngineEvent } from '../kit/events.js';
+import { bareToolName } from '../kit/toolNames.js';
 import { agyModelNotReadyPrefix } from '../../delegate/agyAcp.js';
 import { AgyUsageAdapter } from '../../delegate/usage/agyUsage.js';
 
@@ -29,9 +30,21 @@ function output(u: Json) {
 
 export type UsageSink = (points: ReturnType<AgyUsageAdapter['push']>) => void;
 
+export type ContextSample = { used: number; window: number; model: string };
+
 export class Turn {
+  context?: ContextSample;
+  resumedInTurn = false;
+  private businessTool = false;
+  private model: string;
   pending = 0;
+  inFlight = 0;
+  hasContext = false;
+  compactConfirmed = false;
   cancelled = false;
+  compactCancel?: 'pending' | 'expired';
+  compactTimer?: NodeJS.Timeout;
+  toolCompleted = false;
   error?: string;
   reason = 'end_turn';
   gotResult = false;
@@ -49,12 +62,23 @@ export class Turn {
   private size = 0;
 
   constructor(sessionId: string, model: string, readonly compact: boolean,
-    private emit: (e: EngineEvent) => void, private sink?: UsageSink) {
+    private emit: (e: EngineEvent) => void, private sink?: UsageSink, private beforeCompact?: ContextSample) {
+    this.model = model;
     this.adapter = new AgyUsageAdapter({ sessionId, model });
   }
 
   setModel(model: string) {
+    this.model = model;
     this.adapter.setModel(model);
+  }
+
+  /** 只比较原生 usage_update，不能把整理轮的请求峰值或 prompt 汇总当作基线。 */
+  resumedContext(model: string): number | undefined {
+    const before = this.beforeCompact;
+    const after = this.context;
+    if (!this.compact || this.resumedInTurn || !this.businessTool || !before || !after || !model ||
+        this.model !== model || before.model !== model || after.model !== model || before.window !== after.window) return;
+    if (before.used - after.used >= 32_000 && after.used * 5 <= before.used * 3) return after.used;
   }
 
   private usage(u: Json) {
@@ -67,6 +91,7 @@ export class Turn {
   result(result: Json) {
     this.gotResult = true;
     this.reason = result.stopReason ?? 'end_turn';
+    if (this.compactCancel && this.reason === 'cancelled') this.compactConfirmed = true;
     if (result.usage) {
       this.usage(result.usage);
       this.sink?.(this.adapter.push({ type: 'prompt_response', usage: result.usage }));
@@ -99,9 +124,12 @@ export class Turn {
         break;
       }
       case 'usage_update':
+        this.context = Number.isSafeInteger(u.used) && u.used > 0 && Number.isSafeInteger(u.size) && u.size > 0
+          ? { used: u.used, window: u.size, model: this.model } : undefined;
         if (u.size) this.size = u.size;
         if (u.used) {
           this.used = u.used;
+          this.hasContext = true;
           this.usage({});
         }
         break;
@@ -118,11 +146,14 @@ export class Turn {
             try { input = JSON.parse(input); } catch { input = { value: input }; }
           }
           const name = u.name || u.title || u.kind || 'tool';
+          if (this.compact && typeof name === 'string' && name !== 'tool' && !['failed', 'cancelled'].includes(u.status) &&
+              !['record_decision', 'request_compaction'].includes(bareToolName(name))) this.businessTool = true;
           this.emit({ type: 'toolStart', id, name, input });
         }
         if (['completed', 'failed', 'cancelled'].includes(u.status)) {
           this.tools.delete(id);
           this.completed.add(id);
+          this.toolCompleted = u.status === 'completed';
           const diff = u.content?.filter((c: Json) => c.type === 'diff');
           this.emit({ type: 'toolEnd', id, output: output(u), isError: u.status !== 'completed', diff });
         }

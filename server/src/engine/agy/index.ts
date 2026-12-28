@@ -26,7 +26,7 @@ import { Acp, elicit } from './acp.js';
 import { bridge } from './bridge.js';
 import { denyNative, MainHooks } from './hookCli.js';
 import { takeImmediateResults } from '../../vault/mcp.js';
-import { promptBlocks, Turn, type UsageSink } from './turn.js';
+import { promptBlocks, Turn, type ContextSample, type UsageSink } from './turn.js';
 
 export interface AgyExtra {
   agyPath: string;
@@ -76,9 +76,12 @@ export class AgyEngine extends EngineCore implements MainEngine {
   private defaults: Partial<SessionConfig> = {};
   private unregister?: () => void;
   private current?: Turn;
+  private lastContext?: ContextSample;
+  private compactedContext?: ContextSample;
   private queuedNotes: string[] = [];
   private historyPending = Promise.resolve();
   private finishing = false;
+  private finishingCompactCancel = false;
   private cancelTimer?: NodeJS.Timeout;
   private readonly backgroundKey = randomUUID();
   private backgroundJob?: string;
@@ -89,7 +92,8 @@ export class AgyEngine extends EngineCore implements MainEngine {
     super({ ...opts, engine: 'agy', inputSources: () => this.startInputSources(), driver: {
       deliver: (text, delivery) => this.submit(text, delivery),
       cancel: () => this.cancelTurn(),
-      canSteer: () => this.connected && !!this.current && !this.current.compact && !this.current.error,
+      canSteer: () => this.connected && !!this.current && (!this.current.compact || this.current.resumedInTurn) && !this.current.error &&
+        !this.current.compactCancel,
       setConfig: config => {
         if (!this.startup) return;
         this.enqueue(() => this.configure(config));
@@ -169,16 +173,20 @@ export class AgyEngine extends EngineCore implements MainEngine {
     return result.sessionId;
   }
 
+  private compactGate() {
+    return this.current?.compactCancel === 'pending' ? '正在暂停本轮以压缩上下文' : undefined;
+  }
+
   private gate(name: string, input: Json) {
     const tool = ccTool('agy', name, input);
-    return denyNative(name) ?? this.stopForDrain() ?? planReason(this.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
+    return denyNative(name) ?? this.stopForDrain() ?? this.compactGate() ?? planReason(this.config.permissionMode, tool) ?? gateReason(tool.name, tool.input, {
       deny: this.effectiveDeny(), disabledAgents: [...(this.opts.disabledAgents?.() ?? [])],
     }) ?? undefined;
   }
 
   private async incoming(method: string, p: Json) {
     if (!this.alive || (p.sessionId && p.sessionId !== this.sid)) throw Error('会话不可用');
-    if (method === 'elicitation/create') return elicit(this, p);
+    if (method === 'elicitation/create') return this.compactGate() ? { action: 'decline' } : elicit(this, p);
     if (method !== 'session/request_permission') throw Error('Unknown method');
     const tool = p.toolCall ?? {};
     const allow = !this.gate(tool.name ?? tool.title ?? '', tool.rawInput ?? tool.args ?? {});
@@ -216,7 +224,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     const api = new URL(this.extra.apiUrl ?? env.COSYEE_API_URL);
     if (api.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(api.hostname)) throw Error('MCP 桥必须使用本机 HTTP 地址');
     ensureAgyToolGuard(agyGeminiDir(dir));
-    this.mcp = bridge(this, this.opts, this.jobs, () => this.deny, this.startPeerPrompt);
+    this.mcp = bridge(this, this.opts, this.jobs, () => this.deny, this.startPeerPrompt, () => this.compactGate());
     this.bootAppend = this.mcp.append;
     this.bootModel = this.config.model;
     const bridgeTools = await this.mcp.tools();
@@ -329,7 +337,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
 
   private submit(text: string, d: Delivery) {
     const turn = this.current ??= new Turn(this.sessionId, d.config.model, /^\/compact(?:\s|$)/.test(text.trim()),
-      e => this.emit(e), this.extra.onUsage);
+      e => this.emit(e), this.extra.onUsage, this.lastContext);
     // 退避期间的插话随原输入合并重发，避免先单独执行一次。
     const waiting = !!turn.retryTimer;
     turn.pending++;
@@ -359,10 +367,14 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
 
   private prompt(turn: Turn, prompt: Json[]) {
+    turn.inFlight++;
     void this.proc!.call('session/prompt', { sessionId: this.sid, prompt }, 0)
       .then(result => turn.result(result))
       .catch(e => { turn.error = String(e); })
-      .finally(() => this.settle(turn));
+      .finally(() => {
+        turn.inFlight--;
+        this.settle(turn);
+      });
   }
 
   private retryModel(turn: Turn, delay: number) {
@@ -391,12 +403,40 @@ export class AgyEngine extends EngineCore implements MainEngine {
     this.settle(turn);
   }
 
+  override inject(text: string, config: SessionConfig): void {
+    // Manager 仅在注入成功后确认通知；暂停窗口内让它留在 Jobs 的持久化待投队列。
+    if (this.current?.compactCancel === 'pending' || this.finishingCompactCancel) throw Error('正在暂停本轮以压缩上下文');
+    super.inject(text, config);
+  }
+
+  private checkCompactBoundary(turn: Turn) {
+    // ACP cancel 针对整个 session。所有未结束的插话必须已经写出，不能取消仍在组装的输入。
+    const safe = () => this.current === turn && this.connected && !this.closing && !this.proc?.closed &&
+      !turn.compact && !turn.compactCancel && !turn.cancelled && !turn.error && turn.hasContext && !this.compactedContext &&
+      turn.inFlight > 0 && turn.pending === turn.inFlight && turn.toolCompleted && !turn.tools.size && this.phase === 'tool-boundary' &&
+      this.opts.shouldPauseForCompact?.() && this.canPauseForCompact() && !this.mcp?.runningTools().length;
+    if (!safe()) return;
+    const history = this.historyPending;
+    void history.then(() => {
+      if (history !== this.historyPending || !safe() || this.activeJobs().some(j => !j.background)) return;
+      turn.compactCancel = 'pending';
+      // ACP cancel 是通知。超时只解除工具闸门并放弃续跑，消息仍等轮末再派发，不能强杀或并发开轮。
+      turn.compactTimer = setTimeout(() => {
+        turn.compactCancel = 'expired';
+      }, this.opts.timings?.interruptKillMs ?? 5000);
+      this.proc!.write({ method: 'session/cancel', params: { sessionId: this.sid } });
+    });
+  }
+
   private cancelTurn() {
     const turn = this.current;
     if (!turn) return;
     turn.cancelled = true;
+    clearTimeout(turn.compactTimer);
     if (turn.retryTimer) return this.clearRetry(turn);
-    if (this.connected) this.proc!.write({ method: 'session/cancel', params: { sessionId: this.sid } });
+    if (this.connected && turn.compactCancel !== 'pending') {
+      this.proc!.write({ method: 'session/cancel', params: { sessionId: this.sid } });
+    }
     if (!this.drainingForHandoff) this.cancelTimer = setTimeout(() => this.kill(), this.opts.timings?.interruptKillMs ?? 5000);
     this.finishIfQuiet(turn);
   }
@@ -412,9 +452,14 @@ export class AgyEngine extends EngineCore implements MainEngine {
     if (waiting?.delegates && !waiting.queued && waiting.awaited === waiting.delegates) this.syncJobs();
   }
 
+  private activeJobs() {
+    return this.jobs.list().filter(j => ['running', 'resuming', 'paused'].includes(j.state));
+  }
+
   private syncJobs() {
-    const active = this.jobs.list().filter(j => ['running', 'resuming', 'paused'].includes(j.state) && j.background);
-    this.setBackground(active.length, active.length);
+    const jobs = this.activeJobs();
+    const active = jobs.filter(j => j.background);
+    this.syncIndependentJobs(active.length);
     if (!active.length) {
       this.stopBackgroundPoll();
     } else if (!this.backgroundJob) {
@@ -422,14 +467,35 @@ export class AgyEngine extends EngineCore implements MainEngine {
         id: 'session.agy.background', owner: `session:${this.sessionId}`,
         title: '同步 agy 后台委派状态', group: 'session', lane: 'memory',
         schedule: { kind: 'interval', everyMs: 500 },
-        run: () => this.syncJobs(),
+        run: () => { this.syncJobs(); },
       }, this.backgroundKey);
     }
+    return jobs.length === active.length;
   }
 
   private stopBackgroundPoll() {
     if (this.backgroundJob) scheduler.unregister(this.backgroundJob);
     this.backgroundJob = undefined;
+  }
+
+  private publishCompact(after?: number) {
+    this.markCompacted(after !== undefined);
+    if (after !== undefined) this.compactSettled();
+    else this.compactedContext = this.lastContext;
+    const store = this.opts.decisionStore;
+    const decisions = store?.list(this.sessionId);
+    if (store && decisions?.length) this.addPendingNote(renderDecisions(decisions, store.archivePath(this.sessionId)));
+    this.emit({ type: 'compactEnd', ...(after !== undefined && { resumedInTurn: { after } }) });
+  }
+
+  private checkCompactResume(turn: Turn) {
+    if (!this.alive || this.closing || turn.cancelled || turn.error || turn.reason === 'cancelled' || turn.gotResult) return;
+    const after = turn.resumedContext(this.config.model);
+    if (after === undefined || agyModelNotReady(turn.answer) || agyUpstreamError(turn.answer) ||
+        agyQuotaError(turn.answer, { id: this.accountId ?? 'default', dir: this.extra.accountDir })) return;
+    turn.resumedInTurn = true;
+    this.publishCompact(after);
+    this.flushSteers();
   }
 
   private finishIfQuiet(turn: Turn) {
@@ -441,8 +507,12 @@ export class AgyEngine extends EngineCore implements MainEngine {
         turn.reason !== 'cancelled' && !turn.error && !this.closing) {
       return this.retryModel(turn, this.opts.timings?.modelRetryMs?.[turn.retries] ?? delay);
     }
+    clearTimeout(turn.compactTimer);
+    const paused = turn.compactCancel === 'pending' && turn.compactConfirmed &&
+      !turn.cancelled && !turn.tools.size && this.canPauseForCompact();
     this.current = undefined;
     this.finishing = true;
+    this.finishingCompactCancel = turn.compactCancel === 'pending';
     turn.flushHeld();
     clearTimeout(this.cancelTimer);
     const account = { id: this.accountId ?? 'default', dir: this.extra.accountDir };
@@ -450,7 +520,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
     const modelError = notReady
       ? `Antigravity 模型配置未就绪（拉取模型列表失败），已重试 ${turn.retries} 次：${turn.answer.trim().split(/\r?\n/)[0]}`
       : undefined;
-    const error = quota ?? turn.error ?? modelError ?? agyUpstreamError(turn.answer) ?? undefined;
+    const expired = turn.compactCancel === 'expired' && turn.compactConfirmed && !turn.cancelled;
+    const error = quota ?? turn.error ?? modelError ?? agyUpstreamError(turn.answer) ??
+      (expired ? 'Antigravity 暂停确认超时，未自动压缩或继续执行' : undefined);
     let stopped: RunnerStopInfo | undefined;
     if (quota) {
       const span = agyQuotaResetMs(turn.answer);
@@ -460,20 +532,16 @@ export class AgyEngine extends EngineCore implements MainEngine {
     } else if (error) stopped = { kind: 'fatal', reason: error };
     const compactOk = turn.compact && !error && !turn.cancelled && turn.gotResult &&
       turn.reason === 'end_turn' && turn.answer.trim().length > 0 && !turn.answer.trimStart().startsWith('⚠');
-    if (compactOk) {
-      this.emit({ type: 'compactEnd' });
-      this.markCompacted();
-      const store = this.opts.decisionStore;
-      const decisions = store?.list(this.sessionId);
-      if (store && decisions?.length) this.addPendingNote(renderDecisions(decisions, store.archivePath(this.sessionId)));
-    }
+    if (compactOk && !turn.resumedInTurn) this.publishCompact();
     for (const id of turn.tools) this.emit({ type: 'toolEnd', id, output: error ?? 'cancelled', isError: true });
     this.emit({ type: 'turnEnd', stopReason: turn.cancelled ? 'cancelled' : turn.reason, error });
     void this.historyPending.then(() => {
       this.finishing = false;
       if (!this.alive) return;
-      this.syncJobs();
-      this.turnEnd(stopped);
+      const onlyBackground = this.syncJobs();
+      if (turn.compactCancel) this.holdOnCompactStop();
+      this.finishingCompactCancel = false;
+      this.turnEnd(stopped, paused && onlyBackground && this.connected && !this.closing && !this.mcp?.runningTools().length);
     });
   }
 
@@ -482,7 +550,20 @@ export class AgyEngine extends EngineCore implements MainEngine {
   }
 
   private emit(event: EngineEvent) {
-    if (event.type === 'usage') this.extra.onContext?.(event.contextUsed, event.contextWindow);
+    if (event.type === 'usage') {
+      // ACP 续轮可能重复压缩前的 usage_update；保留账本事件，但不能用旧值重新置 due。
+      const { contextUsed: used, contextWindow: window } = event;
+      if (!used || this.compactedContext?.used !== used || this.compactedContext.window !== window) {
+        if (this.current?.context) {
+          this.compactedContext = undefined;
+          this.lastContext = this.current.context;
+        }
+        this.extra.onContext?.(used, window);
+      }
+    }
+    if ((event.type === 'usage' || event.type === 'toolStart') && this.current?.compact && !this.current.resumedInTurn) {
+      this.checkCompactResume(this.current);
+    }
     if (event.type === 'toolStart' && /(^|[_.:])delegate$/.test(event.name)) this.mcp?.delegateStart(event.id);
     if (event.type === 'toolEnd') this.mcp?.toolEnd(event.id);
     if (event.type === 'toolStart') this.toolUseStart(event.id, nativeToolName('agy', event.name));
@@ -491,6 +572,9 @@ export class AgyEngine extends EngineCore implements MainEngine {
     for (const msg of this.shaper.push(event)) {
       this.pushExternal(msg);
       this.persistMessage(this.history.append(msg));
+    }
+    if ((event.type === 'toolEnd' || event.type === 'usage') && this.current && this.opts.shouldPauseForCompact) {
+      this.checkCompactBoundary(this.current);
     }
   }
 
@@ -517,6 +601,7 @@ export class AgyEngine extends EngineCore implements MainEngine {
     this.unregister?.();
     this.unregister = undefined;
     clearTimeout(this.current?.retryTimer);
+    clearTimeout(this.current?.compactTimer);
     clearTimeout(this.cancelTimer);
     this.stopBackgroundPoll();
     this.local?.close();

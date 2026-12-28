@@ -97,6 +97,8 @@ interface CompactTask {
 }
 
 export interface TurnEndInfo {
+  /** AGY 在工具安全点确认已为阈值压缩暂停，非用户中断或自然结束。 */
+  pausedForCompact?: boolean;
   /** 引擎明确报告的本轮失败原因；正常结束但未交接时不填。 */
   failureReason?: string;
   /** 收尾时保留本轮事件引用，回调触发时 runner 已换用空缓冲区。 */
@@ -227,6 +229,8 @@ export interface RunnerInit {
   profileId?: () => string;
   /** 主会话动态压缩顾问（由 manager 按会话持有） */
   compression?: import('./compressionHost.js').CompressionPort;
+  /** 仅 AGY 主会话在安全工具边界查询，清单和压缩轮禁止重入。 */
+  shouldPauseForCompact?: () => boolean;
   advisor?: CompactAdvisor;
   /** 本会话上次已向模型通告的工具/子代理状态（由 manager 按会话持有，跨进程重建保留） */
   announced?: { get(): Announced | null; set(next: Announced): void };

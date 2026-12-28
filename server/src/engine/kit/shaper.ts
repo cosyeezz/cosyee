@@ -236,7 +236,10 @@ export class CcShaper {
         finish();
         emit({
           type: 'system', subtype: 'compact_boundary',
-          compact_metadata: this.compact ?? { trigger: 'auto', pre_tokens: this.contextUsed },
+          compact_metadata: {
+            ...(this.compact ?? { trigger: 'auto', pre_tokens: this.contextUsed }),
+            ...(e.resumedInTurn && { post_tokens: e.resumedInTurn.after, resumed_in_turn: true }),
+          },
         });
         this.compact = undefined;
         if (e.summary !== undefined) emit({

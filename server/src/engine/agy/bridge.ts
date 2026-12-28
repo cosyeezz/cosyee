@@ -23,7 +23,8 @@ import { ccTool } from '../kit/toolNames.js';
 import { decisionText } from '../kit/tools.js';
 import type { Json } from '../../transcript.js';
 
-export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, deny: () => string[], peer: string) {
+export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, deny: () => string[], peer: string,
+  gate?: () => string | undefined) {
   const deps: RouteDeps = {
     backendFor: id => init.delegateBackends
       ? init.delegateBackends[id as keyof typeof init.delegateBackends] ?? null
@@ -56,7 +57,7 @@ export function bridge(core: EngineCore, init: RunnerInit, jobs: DelegateJobs, d
   const registration = registerEngineMcp(core.sessionId, {
     vaultDeps: init.vaultDeps,
     naming: 'bare', exposureEngine: 'agy',
-    immediate: true, jobs, skills, intentTools: true,
+    immediate: true, jobs, skills, intentTools: true, gate,
     bootProfile,
     profile: () => ({ disabledTools: bridgeDisabled(), disabledAgents: [...scope().disabled] }),
     host: {

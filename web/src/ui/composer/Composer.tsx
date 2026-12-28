@@ -1215,6 +1215,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <li key={q.id} className={`cz-queue__item${q.held ? ' is-held' : ''}`}>
               <span className={`cz-queue__tag cz-queue__tag--${q.held ?? q.mode}`}>
                 {q.held === 'compact' ? '压缩后发送'
+                  : q.held === 'paused' ? '已暂停，可撤回编辑'
                   : q.held === 'restart' ? '重启后发送'
                   : q.held === 'handoff' ? '交接结束后发到原会话'
                   : q.mode === 'next' ? '插话' : '排队'}

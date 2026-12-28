@@ -120,6 +120,7 @@ export class EngineCore {
   private limbo = false;
   private lastWaitingJson = 'null';
   private delegates = 0;
+  private independentJobs = 0;
   private awaited = 0;
   private persistent = 0;
   private seq = 0;
@@ -235,8 +236,8 @@ export class EngineCore {
 
   compactSettled(): void { this.compressionTurn = false; }
 
-  markCompacted(): void {
-    this.resumedAfterCompact = false;
+  markCompacted(resumedInTurn = false): void {
+    this.resumedAfterCompact = resumedInTurn;
     this._compactedAt = this.now();
     this.compacted = true;
   }
@@ -359,10 +360,18 @@ export class EngineCore {
 
   /** 已交给驱动的 steer 无撤回能力，只收回仍在宿主的用户消息。 */
   reclaimStdinQueued(): QueueItem[] {
+    return this.holdQueued('restart');
+  }
+
+  protected holdOnCompactStop(): void {
+    if (this.interrupted && !this.urgent && !this.draining && !this.holdingForRestart) this.holdQueued('paused');
+  }
+
+  private holdQueued(reason: QueuedMessageHeldReason): QueueItem[] {
     const reclaimed: QueueItem[] = [];
     const next = this.queue.map(item => {
       if (item.held || this.pending.get(item.id)?.origin) return item;
-      const held: Item = { ...item, held: 'restart' };
+      const held: Item = { ...item, held: reason };
       this.persist(held);
       this.pending.delete(item.id);
       const { source: _source, ...view } = held;
@@ -917,7 +926,19 @@ export class EngineCore {
     if (!this.prompts.length && !this.activeToolUses.size && this.status !== 'idle') this.setPhase('generating');
   }
 
+  /** 只替换已知的独立委派，不覆盖其它后台计数，也不让它们借用压缩豁免。 */
+  protected syncIndependentJobs(count: number): void {
+    const delta = count - this.independentJobs;
+    this.independentJobs = count;
+    this.updateBackground(this.delegates + delta, this.awaited + delta, this.persistent);
+  }
+
   setBackground(delegates: number, awaited = 0, persistent = 0): void {
+    this.independentJobs = 0;
+    this.updateBackground(delegates, awaited, persistent);
+  }
+
+  private updateBackground(delegates: number, awaited: number, persistent: number): void {
     const hadTasks = this.awaited + this.persistent;
     const prevAwaited = this.awaited;
     const prevPersistent = this.persistent;
@@ -944,10 +965,20 @@ export class EngineCore {
     this.hooks.onWaiting?.(w);
   }
 
+  /** 仅允许 Manager 在轮末用 reclaimStdinQueued 收回的消息留队。 */
+  protected canPauseForCompact(): boolean {
+    return this.alive && this.status === 'running' && !this.limbo && !this.interrupted &&
+      !this.draining && !this.holdingForRestart && !this.compressionTurn && !this.compacted && !this.compactRequested &&
+      !this.activeToolUses.size && !this.prompts.length && !this.injected.size &&
+      this.awaited === this.independentJobs && this.delegates === this.independentJobs && !this.persistent &&
+      this.queue.every(q => !q.held && this.pending.has(q.id) && !this.pending.get(q.id)?.origin);
+  }
+
   /** agy 在最后一个 prompt 和工具都结束后、pi 在 agent_end 时显式调用。 */
-  turnEnd(stopped?: RunnerStopInfo): void {
+  turnEnd(stopped?: RunnerStopInfo, pausedForCompact = false): void {
     if (!this.alive || this.limbo || this.status === 'idle') return;
     this.stopped = this.interrupted ? undefined : stopped;
+    if (pausedForCompact && !stopped && this.canPauseForCompact()) return this.finishTurn(undefined, true);
     this.limbo = true;
     this.resume();
   }
@@ -984,13 +1015,14 @@ export class EngineCore {
     this.finishTurn();
   }
 
-  private finishTurn(exitError?: string): void {
+  private finishTurn(exitError?: string, pausedForCompact = false): void {
     if (this._status === 'idle') return;
     const stopped = this.stopped;
     const info: TurnEndInfo = {
       ok: !this.closed && !stopped && !this.interrupted,
       ...(stopped?.reason && { failureReason: stopped.reason }),
       interrupted: this.interrupted,
+      ...(pausedForCompact && { pausedForCompact: true }),
       compactedInTurn: this.compacted,
       resumedAfterCompact: this.resumedAfterCompact,
       compactRequestedInTurn: this.compactRequested,

@@ -3448,12 +3448,13 @@ export class Manager {
     id: string,
     cwd: string,
     config: SessionConfig,
-    opts: { origin: 'presend' | 'manual' | 'threshold'; held: HeldMessage[]; userFocus?: string; isNew?: boolean; keepHeldOnError?: boolean },
+    opts: { origin: 'presend' | 'manual' | 'threshold'; held: HeldMessage[]; userFocus?: string; isNew?: boolean; keepHeldOnError?: boolean; pausedTask?: boolean },
   ): void {
     const at = this.now();
     const flow: CompactFlow = {
       origin: opts.origin,
       stage: 'check',
+      ...(opts.pausedTask && { pausedTask: true }),
       ...(opts.userFocus ? { userFocus: opts.userFocus } : {}),
       startedAt: at,
       cwd,
@@ -3467,7 +3468,8 @@ export class Manager {
     } catch (e) {
       if (this.compactFlows.get(id) === flow) {
         this.compression.finish(id, '无法启动压缩');
-        if (!opts.keepHeldOnError && opts.held.length > 0) {
+        if (opts.pausedTask) this.holdPausedMessages(id, flow.held);
+        else if (!opts.keepHeldOnError && opts.held.length > 0) {
           this.queueStore?.removeMany(id, new Set(opts.held.map((h) => h.id)));
           this.emitQueue(id);
         }
@@ -3597,8 +3599,17 @@ export class Manager {
     return entry;
   }
 
+  /** 停止后的追加只允许用户撤回编辑，不能随重连或服务重启自动投递。 */
+  private holdPausedMessages(id: string, held: HeldMessage[]): void {
+    for (const h of held) this.queueStore?.upsert(id, {
+      id: h.id, text: h.text, mode: h.mode, createdAt: h.at, state: 'held', heldReason: 'paused',
+      ...(h.source ? { source: h.source } : {}),
+    });
+    if (held.length) this.emitQueue(id);
+  }
+
   /** 将暂存的用户消息按原顺序直接投递给 runner（并从 queueStore 移除） */
-  private deliverHeldMessages(id: string, held: HeldMessage[]): void {
+  private deliverHeldMessages(id: string, held: HeldMessage[], pausedTask = false): void {
     if (held.length === 0) return;
     const active = this.activeHandoffs.get(id);
     if (active && this.queueStore) {
@@ -3615,11 +3626,13 @@ export class Manager {
     this.emitQueue(id);
     const cur = this.runners.get(id);
     if (cur && !cur.alive) this.runners.delete(id);
-    for (const h of held) {
+    for (const [index, h] of held.entries()) {
       try {
         this.sendToRunner(id, h.cwd, h.text, h.config, { msgId: h.id, mode: h.mode, ...(h.source ? { source: h.source } : {}) });
       } catch (e) {
+        if (pausedTask) this.holdPausedMessages(id, held.slice(index));
         this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
+        if (pausedTask) break;
       }
     }
   }
@@ -3750,6 +3763,21 @@ export class Manager {
     if (held.length) this.emitQueue(id);
   }
 
+  /** 只回收尚未交给驱动的追加。沿用原 ID，已发送的 steer 不得重播。 */
+  private takePausedQueue(id: string, runner: MainEngine, cwd: string): HeldMessage[] {
+    const items = runner.reclaimStdinQueued();
+    if (!items.length) return [];
+    const saved = new Map(this.queueStore?.read(id).map(m => [m.id, m]));
+    const held = items.map(({ id: msgId, text, mode, at }) => {
+      const source = saved.get(msgId)?.source;
+      this.queueStore?.upsert(id, { id: msgId, text, mode, createdAt: at, state: 'held', heldReason: 'compact',
+        ...(source ? { source } : {}) });
+      return { id: msgId, text, mode, at, cwd, config: runner.config, ...(source ? { source } : {}) };
+    });
+    runner.clearHeldForRestart();
+    return held;
+  }
+
   private settleCompacted(id: string, flow: CompactFlow, resume: boolean): void {
     if (this.isQuotaCompactActive(id)) return;
     this.compression.markSettled(id);
@@ -3759,7 +3787,7 @@ export class Manager {
     if (this.isHolding(id) || this.isDraining(id)) {
       this.holdForRestart(id, flow.held);
     } else if (flow.held.length) {
-      this.deliverHeldMessages(id, flow.held);
+      this.deliverHeldMessages(id, flow.held, flow.pausedTask);
     } else if (resume && !this.activeHandoffs.has(id)) {
       try {
         this.sendToRunner(id, flow.cwd, AUTO_CONTINUE_TEXT, flow.config, { origin: 'continue' });
@@ -3813,41 +3841,23 @@ export class Manager {
         return;
       }
 
-      // 1a. 清单轮结束：转入 /compact 压缩轮；若出错/被中断/进程已死则不能卡住，held 照常投递
-      const wasCheck = flow.stage === 'check';
+      // 1a. 清单成功后发出 /compact；两个阶段共用收尾与投递逻辑。
       const outcome = this.compression.endStage(id, flow, info, runner.alive);
-      if (wasCheck) {
-        if (outcome.command) {
-          const cmd = outcome.command;
-          const origin: CosyeeUserEvent['origin'] = flow.origin === 'presend' ? 'compact-presend' : 'compact-request';
-          try {
-            this.sendToRunner(id, flow.cwd, cmd, flow.config, { origin });
-            return;
-          } catch (e) {
-            this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
-            // 发送 /compact 失败：退化为收尾并投递 held，绝不丢消息
-          }
-        }
-        // 清单轮失败 / 被中断 / 本轮内 CLI 已自动压缩 / 发送 /compact 失败：结束流水线，照常投递 held
-        if (outcome.command) this.compression.finish(id, '启动压缩失败');
-        const held = flow.held;
-        if (held.length > 0) {
-          this.maybeResetRunner(id, runner, cwd, { skipRefresh: true });
-          this.deliverHeldMessages(id, held);
+      if (outcome.command) {
+        const origin: CosyeeUserEvent['origin'] = flow.origin === 'presend' ? 'compact-presend' : 'compact-request';
+        try {
+          this.sendToRunner(id, flow.cwd, outcome.command, flow.config, { origin });
           return;
+        } catch (e) {
+          this.compression.finish(id, '启动压缩失败');
+          this.emit(id, { t: 'error', message: e instanceof Error ? e.message : String(e) });
         }
-        const reset = this.maybeResetRunner(id, runner, cwd);
-        this.dots.turnFinished(id, this.hasSubscribers(id));
-        this.pins?.touch(id);
-        this.changed(cwd);
-        this.notifyPeerTurnEnd(id, info);
-        this.notifyTurnEnd(id, runner, info);
-        if (!reset && runner.alive) void this.fetchContext(runner).catch(() => {});
-        return;
       }
 
-      // 1b. 真实边界确认后才允许自动续接
-      const held = flow.held;
+      // 1b. 暂停的任务若未成功压缩，不能靠投递追加消息隐式重启。
+      const keepHeld = outcome.command !== null ? flow.pausedTask : outcome.keepHeld;
+      if (keepHeld) this.holdPausedMessages(id, flow.held);
+      const held = keepHeld ? [] : flow.held;
       const shouldContinue = outcome.resume && !this.activeHandoffs.has(id);
       const willSend = held.length > 0 || shouldContinue;
       const reset = this.maybeResetRunner(id, runner, cwd, { skipRefresh: willSend });
@@ -3855,7 +3865,7 @@ export class Manager {
       if (willSend) {
         if (!runner.alive && this.runners.get(id) === runner) this.runners.delete(id);
         if (held.length > 0) {
-          this.deliverHeldMessages(id, held);
+          this.deliverHeldMessages(id, held, flow.pausedTask);
         } else {
           try {
             this.sendToRunner(id, flow.cwd, AUTO_CONTINUE_TEXT, flow.config, { origin: 'continue' });
@@ -3966,6 +3976,14 @@ export class Manager {
     }
 
     try {
+      if (info?.pausedForCompact && info.ok && !info.interrupted && !info.compactedInTurn && !deferReason &&
+          runner.engine === 'agy' && runner.alive && this.runners.get(id) === runner) {
+        const held = this.takePausedQueue(id, runner, cwd);
+        // 暂停已确认，不再依赖 cancel 回执中可能变化的用量。此时任务尚未完成。
+        this.compression.due.delete(id);
+        this.startCompactCheck(id, cwd, runner.config, { origin: 'threshold', pausedTask: true, held });
+        return;
+      }
       if (this.compression.startDue(id,
         () => runner.caps?.compact === 'host' && !!info?.ok && !info.compactedInTurn && !idleTurn &&
           runner.canReset() && !this.activeHandoffs.has(id) && !this.isHolding(id) && !this.isDraining(id) && !this.shuttingDown,
@@ -4266,7 +4284,7 @@ export class Manager {
   private async deliverNotification(id: string, n: DelegateNotification, opts: { allowSpawn: boolean }): Promise<boolean> {
     const jobs = this.delegateJobs.get(id);
     const blocked = () => this.activeHandoffs.has(id) || this.shuttingDown || this.isDraining(id) ||
-      this.isHolding(id) || this.isQuotaCompactActive(id);
+      this.isHolding(id) || this.isQuotaCompactActive(id) || this.compactFlows.get(id)?.pausedTask === true;
     if (blocked()) return false;
     try {
       let cwd = this.cwdOf.get(id);
@@ -4786,6 +4804,11 @@ export class Manager {
     const runner = factory({
       compression,
       compactWaiting: () => this.pendingManualCompacts.has(id),
+      shouldPauseForCompact: () => runner.engine === 'agy' && this.runners.get(id) === runner &&
+        this.hostCompact.has(id) && !this.compactFlows.has(id) &&
+        !this.pendingManualCompacts.has(id) && !this.advisors.get(id)?.requested && !this.idleTurns.has(id) &&
+        !this.activeHandoffs.has(id) && !this.isQuotaCompactActive(id) && !this.shuttingDown &&
+        !this.isHolding(id) && !this.isDraining(id),
       sessionId: id,
       cwd,
       account,
@@ -4834,16 +4857,24 @@ export class Manager {
       hooks: {
         onCompactSettled: () => {
           const flow = this.compactFlows.get(id);
-          if (flow?.stage === 'compact') this.settleCompacted(id, flow, flow.origin === 'request');
+          if (flow?.stage === 'compact' && !flow.pausedTask) this.settleCompacted(id, flow, flow.origin === 'request');
         },
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
           ledgerCollector.onEvent(e);
-          const compact = e as { parent_tool_use_id?: string; type?: string; subtype?: string; status?: string | null; compact_result?: unknown; compact_metadata?: { post_tokens?: number } } | null;
+          const compact = e as { parent_tool_use_id?: string; type?: string; subtype?: string; status?: string | null; compact_result?: unknown; compact_metadata?: { post_tokens?: number; resumed_in_turn?: boolean } } | null;
           if (compact?.type === 'system' && !compact.parent_tool_use_id) {
             if (compact.subtype === 'compact_boundary') {
               const pending = !this.compactFlows.has(id) && this.pendingManualCompacts.get(id);
               compression.boundary(compact.compact_metadata?.post_tokens);
+              // AGY 有时在同一条 ACP prompt 内已恢复业务工具。此时压缩完成，不能继续计时或另发继续。
+              if (runner.engine === 'agy' && this.runners.get(id) === runner && compact.compact_metadata?.resumed_in_turn) {
+                const flow = this.compactFlows.get(id);
+                if (flow?.stage === 'compact' && !this.isQuotaCompactActive(id)) {
+                  this.settleCompacted(id, flow, false);
+                  void this.flushPending(id, { allowSpawn: false });
+                }
+              }
               if (pending && this.pendingManualCompacts.get(id) === pending) {
                 if (pending.userFocus) this.compression.show(id, 'manual', 'waiting');
                 else {
@@ -6930,7 +6961,7 @@ export class Manager {
       return;
     }
 
-    const queued = this.queueStore?.read(id).filter((m) => m.state !== 'started') ?? [];
+    const queued = this.queueStore?.read(id).filter((m) => m.state !== 'started' && m.heldReason !== 'paused') ?? [];
     const extras = [...this.collectResumeExtras(id), ...queued.map((m) => m.text)];
     const text = resumePromptText(phase, extras, reason);
     this.resumingSession.add(id);
@@ -6963,7 +6994,7 @@ export class Manager {
   /** 检查会话是否存在尚未投递的持久化队列消息（pending / held） */
   private hasUndeliveredPersistedQueue(id: string): boolean {
     if (!this.queueStore) return false;
-    return this.queueStore.read(id).some((m) => m.state !== 'started');
+    return this.queueStore.read(id).some((m) => m.state !== 'started' && m.heldReason !== 'paused');
   }
 
   /**
@@ -6997,7 +7028,8 @@ export class Manager {
   /** 同步取出磁盘上该会话的 pending/held 消息并按原顺序送入 runner；若中途抛错，未发出的条目写回磁盘 */
   private flushPersistedQueueBeforeSend(id: string, cwd: string, config: SessionConfig, preserveBinding = false, heldIds?: ReadonlySet<string>): void {
     if (!this.queueStore) return;
-    const queued = this.queueStore.read(id).filter(m => heldIds ? m.state === 'held' && heldIds.has(m.id) : m.state !== 'started');
+    const queued = this.queueStore.read(id).filter(m => m.heldReason !== 'paused' &&
+      (heldIds ? m.state === 'held' && heldIds.has(m.id) : m.state !== 'started'));
     if (queued.length === 0) return;
     const prevDelivering = this.deliveringQueue.has(id);
     this.deliveringQueue.add(id);
