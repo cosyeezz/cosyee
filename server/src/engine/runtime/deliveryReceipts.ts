@@ -389,9 +389,10 @@ export class DeliveryReceipts {
   }
 
   pendingSessions(): Array<{ sessionId: string; attempt: string }> {
-    return this.sql(`SELECT DISTINCT s,attempt FROM delivery_receipts INDEXED BY delivery_reserved
-      WHERE state='reserved' ORDER BY s,attempt`).all()
-      .map(row => ({ sessionId: String(row.s), attempt: String(row.attempt) }));
+    const groups = this.sql(`SELECT DISTINCT s,attempt FROM delivery_receipts INDEXED BY delivery_reserved
+      WHERE state='reserved' ORDER BY s,attempt`);
+    groups.setReturnArrays(true);
+    return groups.all().map(row => ({ sessionId: String(row[0]), attempt: String(row[1]) }));
   }
 
   retryState(sessionId: string, token: string | null): 'reserved' | 'confirmed' | undefined {

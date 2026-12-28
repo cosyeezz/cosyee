@@ -155,13 +155,20 @@ export class HandoffStore {
     return !!this.db.prepare(`SELECT 1 FROM handoffs h WHERE id=? AND rowid=(${this.latest})`).get(record.id);
   }
 
+  private interruptedQuery?: ReturnType<DatabaseSync['prepare']>;
+
   interrupted() {
-    const rows = this.db.prepare(`SELECT * FROM handoffs h WHERE state='interrupted' AND kind='handoff'
-      AND rowid=(${this.latest})`).all();
-    return rows.flatMap(row => {
-      const record = this.readOrInterrupt(row);
-      return record?.error ? [record] : [];
-    });
+    // 历史中断可能很多，批量读取不为每行构造带列名的 SQLite 对象。
+    const query = this.interruptedQuery ??= this.db.prepare(`SELECT id,s,request_id,version,created_at,updated_at,target_s,message_id,data
+      FROM handoffs h WHERE state='interrupted' AND kind='handoff' AND rowid=(${this.latest})`);
+    query.setReturnArrays(true);
+    const records: HandoffRecord[] = [];
+    for (const row of query.all()) {
+      const record = this.readOrInterrupt({ id: row[0], s: row[1], request_id: row[2], version: row[3], created_at: row[4],
+        updated_at: row[5], target_s: row[6], message_id: row[7], data: row[8], kind: 'handoff', state: 'interrupted' });
+      if (record?.error) records.push(record);
+    }
+    return records;
   }
 
   notified(record: HandoffRecord) {
