@@ -177,6 +177,8 @@ describe('Manager.entries.session', () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ id, cwd: dir });
     expect((sent[0].opts as { isNew: boolean }).isNew).toBe(true);
+    expect(createSessionStore.setOrigin).toHaveBeenCalledOnce();
+    expect(createSessionStore.setOrigin).toHaveBeenCalledWith('send', id, TO);
     expect(created).toEqual([[id, dir]]);
   });
 

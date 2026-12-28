@@ -115,7 +115,7 @@ import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosy
 import { ToolProfiles } from '../toolProfiles.js';
 import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
-import { AutoTitle, type AutoTitleDeps } from './autotitle.js';
+import { AutoTitle, titleSeedText, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
@@ -767,6 +767,9 @@ export class Manager {
       defaultConfigForAccount: (...params) => this.defaultConfigForAccount(...params),
       decisionsOf: (...params) => this.decisionsOf(...params),
       deliver: params => this.entries.session(params),
+      inherit: (from, to, cwd) => this.inheritStageSession(from, to, cwd, true),
+      title: (id, cwd, text) => this.autoTitle?.first(id, cwd, titleSeedText(text, true)),
+      created: (id, cwd) => this.onSessionCreated?.(id, cwd),
       sendInternal: (...params) => this.sendInternal(...params),
       get accounts() { return !!host.accounts; },
       needsModels: (engine, account) => engine !== 'claude' && this.engineAccount?.(engine, account)?.id === account && this.hasModelLoader(engine),
@@ -840,9 +843,6 @@ export class Manager {
       copyNotes: this.copyNotes.bind(this),
       queueInitNote: this.queueInitNote.bind(this),
       handoffNotesText: this.handoffNotesText.bind(this),
-      get autoTitle() { return host.autoTitle; },
-      inheritStageSession: (...params: Parameters<Manager['inheritStageSession']>) => this.inheritStageSession(...params),
-      get onSessionCreated() { return host.onSessionCreated; },
       requireSessionBinding: this.requireSessionBinding.bind(this),
       get peerSessions() { return host.peerSessions; },
       changed: this.changed.bind(this),
@@ -2004,8 +2004,7 @@ export class Manager {
       mode: r?.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode),
       waiting: this.waitingOf.get(id) ?? r?.waitingDetail?.(),
       stop: this.stops?.get(id) ?? null,
-      handoff: this.activeHandoffs.get(id)?.info ??
-        (this.handoffs.lost.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null),
+      handoff: this.handoffs.progress(id),
       replay: () => r?.snapshot(), compression: () => this.compression.snapshot(id),
       queue: () => this.dual.local.mailbox.queue(id), prompts: () => this.mergedPromptItems(id),
       jobs: () => this.peekJobs(id)?.list() ?? [],

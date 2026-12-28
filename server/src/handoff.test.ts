@@ -622,6 +622,32 @@ describe('交接安全点与委派等待', () => {
     } finally { db.exec('DROP TRIGGER refuse'); }
   });
 
+  it('整理双写失败后立即重试接管残留记录，进行中再发起不抢占', async () => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    const store = h.host.dual.local.handoffs;
+    const db = store['db'];
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const old = store.unfinished()[0]!;
+    db.exec("CREATE TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
+    try {
+      finishNote(h);
+      expect(store.unfinished()).toEqual([old]);
+      expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: false, error: expect.stringContaining('交接') });
+      expect(h.states().at(-1)?.error).not.toMatch(/disk|UNIQUE|handoffs/);
+    } finally { db.exec('DROP TRIGGER refuse'); }
+    expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: true });
+    const current = store.unfinished()[0]!;
+    expect(current.id).not.toBe(old.id);
+    expect(current.state).toBe('writing');
+    expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: true });
+    expect(store.unfinished()).toEqual([current]);
+    expect(h.started).toHaveLength(2);
+    finishNote(h);
+    await vi.waitFor(() => expect(h.states().at(-1)?.state).toBe('done'));
+  });
+
   it.each(['重试', '重启'])('目标已受理后抛错，%s只补确认并释放来源', async mode => {
     const h = wrapHarness();
     h.startSession(SID).finish();
@@ -641,6 +667,33 @@ describe('交接安全点与委派等待', () => {
     expect(h.manager.coordinator.occupants(SID)).not.toContain('handoff');
     expect(h.host.dual.local.handoffs.unfinished()).toEqual([]);
     expect(delivery).toHaveBeenCalledOnce();
+    expect(h.started).toHaveLength(1);
+  });
+
+  it.each(['重试', '恢复', '未受理'])('旧版退回 prepared 且带失败标记：%s 按目标信箱裁定', async mode => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    const store = h.host.dual.local.handoffs;
+    const send = h.manager.entries.session.bind(h.manager.entries);
+    const delivery = vi.spyOn(h.manager.entries, 'session').mockImplementationOnce(async input => {
+      if (mode !== '未受理') await send(input);
+      throw new Error('投递异常');
+    });
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const saved = finishNote(h);
+    await vi.waitFor(() => expect(h.manager.handoffs.active.has(SID)).toBe(false));
+    if (mode !== '未受理') store.advance(saved, 'failed'); // 旧版在受理后仍退回 prepared
+    expect(store.unfinished()[0]).toMatchObject({ state: 'prepared', error: expect.any(String) });
+    if (mode !== '重试') h.manager.handoffs.recoverSaved();
+    if (mode === '未受理') {
+      expect(delivery).toHaveBeenCalledOnce();
+      expect(store.unfinished()[0]?.state).toBe('prepared');
+    }
+    if (mode !== '恢复') expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(h.states().at(-1)).toMatchObject({ state: 'done', newSessionId: saved.targetS }));
+    expect(store.begin(SID, saved.requestId).state).toBe('done');
+    expect(delivery).toHaveBeenCalledTimes(mode === '未受理' ? 2 : 1);
     expect(h.started).toHaveLength(1);
   });
 
@@ -946,7 +999,7 @@ describe('交接安全点与委派等待', () => {
   });
 });
 
-describe('deliverSessionMessage：新会话按交接设置绑号设模型', () => {
+describe('entries.session：新会话按交接设置绑号设模型', () => {
   it.each(['agy', 'codex', 'pi', 'claude'] as const)('新会话绑定目标引擎 %s 与账号', async engine => {
     const h = makeHarness({ sessionDefaults: { model: 'opus', effort: 'max' } });
     if (engine === 'claude') h.sessionStore.bind(SID, { engine: 'agy', accountId: 'native' });

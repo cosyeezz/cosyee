@@ -869,8 +869,13 @@ describe('Agy 旧会话迁移（migrateLegacy）中途失败', () => {
     const firstAOp = aEvents.find(t => t.event === 'load' || t.event === 'start');
     expect(firstAOp?.event).toBe('load');
     expect(firstAOp?.sessionId).toBe(origId);
-    // 确保 b 进程退出且无残留占用
-    const bPids = [...new Set(duringSwitch.filter(t => t.account === 'b' && t.pid).map(t => t.pid!))];
+    // 等登记落盘时新会话可能已经占用 b，但假命令行还没写出第二次 session/new。
+    const holders = () => h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' });
+    expect(holders().some(row => row.sessionId === SID)).toBe(false);
+    await realUntil(() => h.readTrace().slice(beforeSwitchIdx).filter(t => t.account === 'b' && t.event === 'reconnect_new').length >= 2,
+      '交接目标没有尝试新建会话');
+    await realUntil(() => !holders().length, '交接目标启动失败后没有释放账号');
+    const bPids = [...new Set(h.readTrace().slice(beforeSwitchIdx).filter(t => t.account === 'b' && t.pid).map(t => t.pid!))];
     await realUntil(() => bPids.every(pid => !isPidAlive(pid)), `b 进程未退出 pids=${JSON.stringify(bPids)}`);
     expect(h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' })).toHaveLength(0);
   }, 30_000);

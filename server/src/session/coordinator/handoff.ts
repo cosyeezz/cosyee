@@ -1,4 +1,4 @@
-import { handoffPrefKey, isUnfinishedDelegate, type HandoffChoice, type HandoffPref, type HandoffProgress, type DelegateNotification, type StopInfo, type SessionConfig, type Decision } from '@cosyee/shared';
+import { defaultMainEffort, handoffPrefKey, isUnfinishedDelegate, type HandoffChoice, type HandoffPref, type HandoffProgress, type DelegateNotification, type StopInfo, type SessionConfig, type Decision } from '@cosyee/shared';
 import type { DelegateJobs } from '../../delegate/jobs.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import type { EngineId } from '../../engine/types.js';
@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { buildHandoffInstruction } from './handoffInstruction.js';
 import { saveHandoffNote } from './handoffNote.js';
 import { legacyHandoffRecovery, type HandoffRecord } from './handoffStore.js';
+import { isSafeId } from '../../engine/shared/pathIds.js';
+import type { SessionStore } from '../store.js';
 import { HttpError } from '../../workspaces.js';
 import type { StopStore } from '../../stops.js';
 import { ACCOUNT_UNAVAILABLE, type SwitchAccountResult, type SwitchPorts, type SwitchAccount } from './switchAccount.js';
@@ -50,7 +52,11 @@ export function activeDelegates(list: ReturnType<DelegateJobs['list']>): number 
   return list.filter(j => isUnfinishedDelegate(j.state)).length;
 }
 
-export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'sessionStore' | 'dual' | 'cwdOf' | 'runners' | 'sessions' | 'sessionAccount' | 'applyModelToSession' | 'shuttingDown' | 'emit' | 'changed'> {
+export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' | 'cwdOf' | 'runners' | 'sessions' | 'sessionAccount' | 'applyModelToSession' | 'shuttingDown' | 'emit' | 'changed'> {
+  sessionStore: SwitchPorts['sessionStore'] & Pick<SessionStore, 'binding' | 'setOrigin'>;
+  inherit(from: string, to: string, cwd: string): void;
+  title(id: string, cwd: string, text: string): void;
+  created(id: string, cwd: string): void;
   stops?: Pick<StopStore, 'get' | 'replaceIfCurrent'>;
   shutdownEpoch: number;
   accounts: boolean;
@@ -131,17 +137,21 @@ export class Handoff {
     active.record = record;
   }
 
+  private accepted(record: HandoffRecord) {
+    return this.p.dual.local.mailbox.messageState(record.targetS!, record.messageId!) !== 'absent';
+  }
+
   recoverSaved() {
-    const { handoffs, mailbox, store } = this.p.dual.local;
+    const { handoffs, store } = this.p.dual.local;
     for (const id of handoffs.interrupted()) this.lost.add(id);
-    const actions = handoffs.recover((id, writer) => this.dropHandoffTurn(id, writer), record =>
-      mailbox.messageState(record.targetS!, record.messageId!) === 'absent' ? 'unsent' : 'sent', id => handoffs.lastTurn(id), this.active);
+    const actions = handoffs.recover((id, writer) => this.dropHandoffTurn(id, writer), record => this.accepted(record), this.active);
     for (const { action, record } of actions) {
       const id = record.s;
-      if (action === 'interrupt' || action === 'waitUser') {
-        if (record.error && action === 'interrupt') {
+      if (action === 'interrupt') {
+        if (!record.dismissed && !this.lost.has(id)) {
           this.lost.add(id);
           this.p.dots.markUnread(id);
+          this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
         }
         this.p.coordinator.takeFlow(id, 'handoff', !store.hasAnyInflight(id));
         if (!store.hasAnyInflight(id)) this.p.coordinator.recovery.releaseRecovery(id);
@@ -155,13 +165,18 @@ export class Handoff {
       this.active.set(id, active);
       this.p.changed(id, cwd);
       this.p.coordinator.takeFlow(id, 'handoff');
-      if (action !== 'waitMailbox') void this.deliverSaved(id, active);
+      void this.deliverSaved(id, active);
     }
   }
 
+  progress(id: string): HandoffProgress | null {
+    return this.active.get(id)?.info ?? (this.lost.has(id) ? { state: 'failed', error: '服务重启，交接已中断，请重新发起' } : null);
+  }
+
   clearLostHandoff(id: string) {
-    if (!this.lost.delete(id)) return;
+    if (!this.lost.has(id)) return;
     this.p.dual.local.handoffs.dismiss(id);
+    this.lost.delete(id);
     this.p.dual.local.store.finishIntent(id, 'handoff');
     this.p.emit(id, { t: 'handoff', sessionId: id, info: null });
   }
@@ -254,8 +269,44 @@ export class Handoff {
     return { ...target, engine: target.engine ?? this.p.engineIdOf(id) };
   }
 
+  /** 有记录的交接由 deliverSaved 核实受理后登记；普通发送不确认交接，也不重设标题。 */
+  async created(kind: 'send' | 'handoff', from: string | undefined, to: string, msgId: string, cwd: string, text: string) {
+    if (kind === 'handoff' && from && this.active.get(from)?.record?.messageId === msgId) return;
+    await this.registerTarget(kind, from, to, cwd, kind === 'handoff' ? text : undefined);
+    if (kind === 'handoff' && from) await this.handoffDelivery(from, msgId, to);
+  }
+
+  private async registerTarget(kind: 'send' | 'handoff', from: string | undefined, to: string, cwd: string, text: string | undefined, record?: HandoffRecord) {
+    const { sessionStore } = this.p;
+    const target = record?.target;
+    if (target) {
+      const binding = sessionStore.binding(to);
+      if (binding.engine === target.engine && !binding.accountId) {
+        sessionStore.bind(to, { ...binding, engine: target.engine, accountId: target.account });
+      }
+      if (binding.engine === target.engine && !sessionStore.configOf(to) && (!binding.accountId || binding.accountId === target.account)) {
+        // 首条原件带有校验后实际选用的强度（包括动态模型缺省值）。
+        const item = this.p.dual.local.store.inputState(to, record.messageId!).item;
+        const config = item?.meta?.config as SessionConfig | undefined;
+        sessionStore.setConfig(to, config ?? { engine: target.engine, model: target.model, effort: target.effort ?? defaultMainEffort(target.engine) });
+      }
+    }
+    try { if (text) this.p.title(to, cwd, text); }
+    catch (error) {
+      if (record) throw error;
+      console.warn('[title] handoff capture failed', to);
+    }
+    if (from && isSafeId(from) && from !== to) {
+      sessionStore.setOrigin(kind, to, from);
+      this.p.inherit(from, to, cwd);
+    }
+    try { this.p.created(to, cwd); }
+    catch (error) { if (record) throw error; }
+    if (record) await sessionStore.idle();
+  }
+
   private async deliverSaved(id: string, active: ActiveHandoff): Promise<SwitchAccountResult> {
-    const { handoffs, mailbox } = this.p.dual.local;
+    const { handoffs } = this.p.dual.local;
     let record = active.record!;
     const { targetS: toId, messageId: msgId } = record;
     try {
@@ -263,27 +314,26 @@ export class Handoff {
       active.msgId = msgId;
       active.toId = toId;
       active.pending = undefined;
-      const accepted = () => mailbox.messageState(toId, msgId) !== 'absent';
-      if (record.state !== 'delivered' && !accepted()) {
+      if (record.state !== 'delivered' && !this.accepted(record)) {
         if (record.lastTurnId !== handoffs.lastTurn(id)) {
           handoffs.advance(record, 'interrupted');
           throw new Error('原会话已有新回合');
         }
-        if (record.state === 'prepared') {
-          const next = handoffs.advance(record, 'delivering');
-          if (!next) throw new Error('交接已取消');
-          active.record = record = next;
-        }
+        const next = handoffs.advance(record, 'delivering');
+        if (!next) throw new Error('交接已取消');
+        active.record = record = next;
         const text = this.format?.(id, record.description!, toId, msgId) ?? record.description!;
         await this.p.deliver({ toId, msgId, handoffFrom: id, handoff: record.target!, text,
           createCwd: active.cwd, mode: 'next', source: 'peer' });
-        if (!accepted()) throw new Error('交接说明未送达');
+        if (!this.accepted(record)) throw new Error('交接说明未送达');
       }
-      if (record.state === 'delivering') {
+      if (record.state !== 'delivered') {
         const sent = handoffs.advance(record, 'delivered');
         if (!sent) throw new Error('交接已取消');
         active.record = record = sent;
       }
+      await this.registerTarget('handoff', id, toId, active.cwd, record.description, record);
+      if (this.p.shuttingDown || this.active.get(id) !== active) throw new Error('交接已取消');
       const pending = active.jobs.pendingNotifications();
       active.notifications ??= (record.notifications ?? []).flatMap(ref => pending.filter(({ n }) =>
         ref.resultId ? n.resultId === ref.resultId : n.conversationId === ref.conversationId && n.toolUseId === ref.toolUseId).map(({ n }) => n));
@@ -295,8 +345,9 @@ export class Handoff {
       // 受理之后的异常不撤销投递；查不清时也保留原编号，下次先核对信箱。
       let error = '交接确认未能保存，请重启后重试';
       try {
-        if (record.state === 'prepared' || (record.state === 'delivering' && toId && msgId && mailbox.messageState(toId, msgId) === 'absent')) {
-          error = handoffs.advance(record, 'failed')?.error ?? error;
+        if ((record.state === 'prepared' || record.state === 'delivering') && toId && msgId && !this.accepted(record)) {
+          error = record.error ?? '交接说明投递失败，请重试。';
+          handoffs.advance(record, 'failed');
         }
       } catch { /* 保留上次落盘阶段 */ }
       this.failHandoff(id, active, error);
@@ -482,10 +533,14 @@ export class Handoff {
 
     const run = async (): Promise<SwitchAccountResult> => {
       try {
-        this.clearLostHandoff(id);
         const store = this.p.dual.local.handoffs;
-        const saved = store.reusable(id, store.lastTurn(id) ?? '');
-        active.record = saved ?? store.begin(id, randomUUID());
+        let saved: HandoffRecord | null;
+        try {
+          this.clearLostHandoff(id);
+          // 此请求已独占 active，重复发起只会并入，残留 writing 没有在跑的整理轮。
+          saved = store.reusable(id, store.lastTurn(id) ?? '', { accepted: record => this.accepted(record) });
+          active.record = saved ?? store.begin(id, randomUUID());
+        } catch { throw new Error('交接记录未能保存，请重新发起交接。'); }
         this.holdHandoffQueue(id, active);
         const current = this.p.runners.get(id);
         if (current && this.p.compactFlows.has(id)) await current.holdForHandoff(); // 压完不放行排队的消息

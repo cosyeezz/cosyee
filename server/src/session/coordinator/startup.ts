@@ -81,15 +81,19 @@ export class Startup extends Recovery {
     const savedHandoffs = new Set<string>();
     // 旧整理指令不能被普通发送意图迁移抢先变成待投正文。
     if (mailbox.gateClosed) {
-      for (const record of this.p.dual.local.handoffs.unfinished()) {
+      const { handoffs } = this.p.dual.local;
+      const records = handoffs.unfinished();
+      const occupied = handoffs.occupied();
+      for (const record of records) {
         if (record.kind !== 'handoff' || this.host.flow(record.s).handoff) continue;
         try {
           if (record.state === 'writing' && record.writer) this.p.dropWriter(record.s, record.writer);
-          if (!record.error) savedHandoffs.add(record.s);
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
           mailbox.isolate(record.s);
+          continue;
         }
+        if (occupied.has(record.s)) savedHandoffs.add(record.s);
       }
       for (const { session, data } of this.recoveryIntents<{ writer?: string }>('handoff')) {
         if (!data.writer || this.host.flow(session).handoff) continue;

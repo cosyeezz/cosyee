@@ -1,6 +1,5 @@
 import { defaultMainEffort, hasAccountCatalog, mainModelPolicy, formatDelegateNotification, isSafeEffortValue, type DelegateNotification, type Effort, type HandoffChoice } from '@cosyee/shared';
 import type { Manager, PeerTurnStartParams } from '../../claude/manager.js';
-import { titleSeedText } from '../../claude/autotitle.js';
 import { isSafeId } from '../../engine/shared/pathIds.js';
 import { effortAllowedForEngine, pickPiEffort } from '../../engine/validate.js';
 import { isAcpEngine } from '../../engine/types.js';
@@ -162,20 +161,8 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         return 'ok';
       }
       if (creating) {
-        if (p.handoff && port.autoTitle) {
-          try { port.autoTitle.first(p.toId, cwd!, titleSeedText(p.text, true)); }
-          catch { console.warn('[title] handoff capture failed', p.toId); }
-        }
-        const from = p.handoff ? p.handoffFrom : p.sendFrom;
-        if (from && isSafeId(from) && from !== p.toId) {
-          if (p.handoff) port.sessionStore.setOrigin('handoff', p.toId, from);
-          else port.sessionStore.setOrigin('send', p.toId, from);
-          port.inheritStageSession(from, p.toId, cwd!, true);
-          if (p.handoff) await port.handoffs.handoffDelivery(from, p.msgId, p.toId);
-        }
-        try {
-          port.onSessionCreated?.(p.toId, cwd!);
-        } catch { /* 通知失败不影响投递 */ }
+        await port.handoffs.created(p.handoff ? 'handoff' : 'send', p.handoff ? p.handoffFrom : p.sendFrom,
+          p.toId, p.msgId, cwd!, p.text);
       }
       return 'ok';
     },

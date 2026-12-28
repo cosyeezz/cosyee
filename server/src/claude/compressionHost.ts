@@ -33,8 +33,7 @@ export class CompressionHost {
   dismiss(id: string) {
     const phase = this.snapshot(id)?.phase;
     if (phase !== 'done' && phase !== 'failed') return;
-    this.states.delete(id);
-    this.publish(id);
+    this.forget(id);
   }
 
   snapshot(id: string) { return this.states.get(id); }
@@ -46,12 +45,12 @@ export class CompressionHost {
 
   forget(id: string) {
     this.active.delete(id);
-    this.states.delete(id);
+    if (this.states.delete(id)) this.publish(id);
   }
 
   clear() {
     this.active.clear();
-    this.states.clear();
+    for (const id of [...this.states.keys()]) this.forget(id);
   }
 
   private update(id: string, changes: Partial<CompressionProgress>) {

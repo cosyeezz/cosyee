@@ -73,6 +73,21 @@ it('真实排空后账号复验失败，立即断电重启也没有残留换号�
   expect(next.manager.coordinator.occupants(SID)).not.toContain('switch-account');
 });
 
+it.each(['stopAccounts', 'resetAll'] as const)('原生压缩等待中 %s 清除进度，换号收尾并放行新消息', async action => {
+  const h = await hello();
+  const m = h.manager;
+  m['compression'].apply(SID, { phase: 'compact', origin: 'native', startedAt: Date.now() });
+  const result = swap(h, B, false);
+  await until(() => !!m['activeAccountSwitches'].get(SID)?.wakeCompact);
+  h.send('下一条', M(2));
+  if (action === 'resetAll') await m.resetAll(3000);
+  else await m.stopAccounts(() => true, 3000);
+  await until(() => !m['activeAccountSwitches'].has(SID), '清除压缩后换号仍未结束');
+  expect(await result).toHaveProperty('ok');
+  expect(h.dual.local.mailbox.holdReasons(SID)).toEqual([]);
+  await until(() => log().includes('下一条'));
+});
+
 it('空闲会话：换完用新账号接着聊', async () => {
   const h = await hello();
   expect(await swap(h, B, false)).toEqual({ ok: true });
