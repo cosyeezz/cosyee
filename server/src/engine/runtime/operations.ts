@@ -256,7 +256,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
 }
 
 /** 子会话已登记，展示历史和绑定还没建完 */
-export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId: string }
+export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId?: string; until?: number; claude?: true; accountId?: string }
 
 interface RewindIntent { messageId: string; discard: string[]; anchor?: string; dropTurns: number }
 
@@ -279,8 +279,12 @@ function finishRewind(s: Session, { messageId, discard }: RewindIntent, native: 
   const r = s.record;
   const { row, prefill } = s.store.point(s.sessionId, messageId);
   let settle = () => {};
+  let lastTurn = s.current.lastTurn;
+  let usage = s.current.usage;
   s.saveConfiguration(r, saved => {
     s.store.branch(s.sessionId, row);
+    lastTurn = s.store.lastTurn(s.sessionId);
+    usage = lastTurn ? [...s.store.usages(s.sessionId, lastTurn.turnId)] : [];
     settle = s.registry.mailbox.discardInputs(s.sessionId, discard);
     s.saveCompaction(null);
     // 展示历史由宿主另行截断，留个标记，截完再删。
@@ -289,6 +293,7 @@ function finishRewind(s: Session, { messageId, discard }: RewindIntent, native: 
     saved.native = native;
     delete saved.lastContext;
   });
+  s.stream.rewound(lastTurn, usage);
   r.native = native;
   // 用量随历史一起变了，等引擎重新上报。
   s.resetContext();
@@ -377,7 +382,7 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
           s.store.branch(s.sessionId, row, fork.sessionId);
           if (p.track) {
             s.store.intent(fork.sessionId, 'fork', 'created',
-              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id } satisfies ForkIntent);
+              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id, until: Date.now() } satisfies ForkIntent);
           }
           return { sessionId: fork.sessionId };
         });

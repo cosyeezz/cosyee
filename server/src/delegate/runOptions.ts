@@ -1,6 +1,6 @@
 import type { BackendRunOptions } from './backend.js';
 import type { RunAttempt } from './attempt.js';
-import type { DelegateCtx, DelegateRouteChoice, Job } from './jobTypes.js';
+import type { DelegateCtx, Job } from './jobTypes.js';
 import type { DelegateIdRecord } from './record.js';
 
 interface RunData {
@@ -8,7 +8,6 @@ interface RunData {
   ctx: DelegateCtx;
   attempt: RunAttempt;
   rec: DelegateIdRecord | null;
-  routed: DelegateRouteChoice | null;
   cwd: string;
   prompt: string;
   parentSessionId?: string;
@@ -24,17 +23,15 @@ interface RunData {
 }
 
 export function runOptions(data: RunData): BackendRunOptions {
-  const { job, ctx, attempt, rec, routed, cwd, prompt, parentSessionId, origin, agentReadOnly,
+  const { job, ctx, attempt, rec, cwd, prompt, parentSessionId, origin, agentReadOnly,
     disallowedTools, systemPrompt, defaults, effort, resume, mcpServers, attach } = data;
   return {
     cwd,
     ...(job.cwdExplicit ? { cwdExplicit: true } : {}),
     prompt,
     ...(rec?.sessionId
-      ? { sessionId: rec.sessionId, accountId: rec.accountId ?? attempt.accountId }
-      : routed
-        ? { routeAccountId: routed.accountId }
-        : rec?.accountId ? { routeAccountId: rec.accountId } : {}),
+      ? { sessionId: rec.sessionId, accountId: attach ? attempt.accountId : rec.accountId ?? attempt.accountId }
+      : job.gen.binding?.implicit ? {} : { routeAccountId: attempt.accountId }),
     ...(ctx.account ? { account: ctx.account } : {}),
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(ctx.readOnly ? { readOnly: true } : {}),

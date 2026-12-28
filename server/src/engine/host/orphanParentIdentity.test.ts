@@ -128,8 +128,8 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string, data
   const reg = createHostTestRegistry(adapters, { machine: 'local', database });
   if (!database) cleanups.push(() => reg.dispose());
   const manager = {
-    deliverScheduledTurn: vi.fn(),
-    cancelScheduledMessage: vi.fn(async () => {}),
+    entries: { scheduled: vi.fn() },
+    coordinator: { run: vi.fn() },
     onTurnEnd: vi.fn(() => () => {}),
   } as unknown as LegacySessionDeps['manager'];
   return { reg, starts, manager, cwd };
@@ -144,29 +144,33 @@ function makeLegacyRequest(o: Partial<LegacyTurnRequest> & { engine: DelegateBac
   };
 }
 
-describe('分支续接委派', () => {
-  it.each(NON_CLAUDE)('%s：来源删除并重启后 B 仍可读原映射，换号启动和续接都用 B', async engine => {
+describe('委派分支隔离', () => {
+  it.each(NON_CLAUDE)('%s：来源删除并重启后 B 不得读取、换号或续接 A 的委派', async engine => {
     const cwd = await makeTempDir('cosyee-branch-');
     const taskId = `dlg_${'a'.repeat(24)}`;
     let sessionId: string | undefined;
     for (const parentSessionId of ['A', 'B']) {
-      const rec = new DelegateRecorder(cwd, undefined, { forkSrcOf: id => id === 'B' ? 'A' : null });
+      const rec = new DelegateRecorder(cwd);
       const { reg, starts } = makeFakeRegistry([engine], cwd, path.join(cwd, 'engine.sqlite'));
-      const dir = createDelegateBackends(reg);
+      const dir = createDelegateBackends(reg, { owns: (owner, id) => rec.ports(owner).ids.owns(id) });
       try {
         await dir.refresh();
         const ids = rec.ports(parentSessionId).ids;
         const row = await ids.readId(taskId);
-        expect(row?.sessionId).toBe(sessionId);
+        expect(row).toBeNull();
         const backend = dir.byId(engine)!;
-        const accountId = row ? 'acc-2' : 'acc-1';
-        if (row) {
-          expect(await backend.migrate!({ cwd, sessionId: row.sessionId!, fromAccountId: 'acc-1', toAccountId: accountId,
-            parentSessionId, taskId })).toEqual({ ok: true, sessionId });
-          expect(starts.at(-1)!.env.COSYEE_SESSION_ID).toBe('B');
+        const accountId = 'acc-1';
+        if (sessionId) {
+          expect(await backend.migrate!({ cwd, sessionId, fromAccountId: accountId, toAccountId: 'acc-2',
+            parentSessionId, taskId })).toMatchObject({ ok: false });
+          await expect(backend.run({ cwd, sessionId, accountId, parentSessionId, taskId, prompt: '继续',
+            signal: new AbortController().signal })).rejects.toThrow('不存在');
+          expect(starts).toHaveLength(0);
+          continue;
         }
+        ids.createId(taskId, { backend: engine, agent: 'general-purpose', cwd, createdAt: Date.now() });
         const result = await backend.run({ cwd, prompt: '继续', signal: new AbortController().signal,
-          accountId, parentSessionId, taskId, sessionId: row?.sessionId });
+          accountId, parentSessionId, taskId });
         expect(result.accountId).toBe(accountId);
         sessionId ??= result.sessionId;
         expect(result.sessionId).toBe(sessionId);
@@ -185,7 +189,7 @@ describe('分支续接委派', () => {
     }
   });
 
-  it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s：生产驱动 A、B、A，子进程 schedule create 以 B 为来源', async type => {
+  it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s：生产驱动只允许 A 续跑，子进程 schedule create 仍以 A 为来源', async type => {
     const fake = new FakeCli(type);
     const cwd = fake.root;
     cleanups.push(() => {
@@ -195,7 +199,7 @@ describe('分支续接委派', () => {
     });
     const reg = createHostTestRegistry([fake.adapter], { machine: 'local', spawn: fake.ctx.spawn, mcp: [], skills: [] });
     cleanups.push(() => reg.dispose());
-    const dir = createDelegateBackends(reg);
+    const dir = createDelegateBackends(reg, { owns: () => true });
     cleanups.push(() => dir.dispose());
     await dir.refresh();
     const backend = dir.byId(type)!;
@@ -203,6 +207,11 @@ describe('分支续接委派', () => {
     let sessionId: string | undefined;
     const environments: NodeJS.ProcessEnv[] = [];
     for (const parentSessionId of ['A', 'B', 'A']) {
+      if (parentSessionId === 'B') {
+        await expect(backend.run({ cwd, prompt: '继续', signal: new AbortController().signal, taskId,
+          sessionId, accountId: 'a', parentSessionId })).rejects.toThrow('不存在');
+        continue;
+      }
       fake.scripts.push([{ kind: 'text', text: 'done' }, { kind: 'end' }]);
       const result = await backend.run({ cwd, prompt: '继续', signal: new AbortController().signal, taskId,
         sessionId, accountId: 'a', parentSessionId });
@@ -220,12 +229,12 @@ describe('分支续接委派', () => {
         ['-e', 'console.log(JSON.stringify([process.env.COSYEE_SESSION_ID,process.env.COSYEE_TASK_ID,process.env.COSYEE_BROWSER_CALLER]))'],
         { cwd, env });
       expect(JSON.parse(stdout)).toEqual([parentSessionId, taskId, browserCallerOf(taskId)]);
-      if (type === 'pi' && parentSessionId === 'B') {
+      if (type === 'pi' && environments.length === 2) {
         const before = fake.children.length;
         expect(await backend.compact!({ cwd, accountId: 'a', sessionId: sessionId!, parentSessionId, taskId,
           signal: new AbortController().signal })).toMatchObject({ ok: true });
         expect(fake.children.slice(before).map(c => c.env)).toContainEqual(expect.objectContaining({
-          COSYEE_SESSION_ID: sessionId, COSYEE_PI_PARENT_SESSION: 'B', COSYEE_TASK_ID: taskId,
+          COSYEE_SESSION_ID: sessionId, COSYEE_PI_PARENT_SESSION: 'A', COSYEE_TASK_ID: taskId,
         }));
       }
     }
@@ -246,7 +255,7 @@ describe('分支续接委派', () => {
       ...environments[1], HOME: cwd, USERPROFILE: cwd, COSYEE_HOME: cwd, COSYEE_API_URL: `http://127.0.0.1:${port}`,
       COSYEE_AGENT_TOKEN: 'test',
     } });
-    expect(body).toMatchObject({ originSessionId: 'B' });
+    expect(body).toMatchObject({ originSessionId: 'A' });
   });
 });
 
@@ -260,13 +269,15 @@ describe('B1：无父会话子进程身份与浏览器权限隔离', () => {
 
     const port = createLegacySessionPort({
       store: reg.store,
-      peek: () => undefined,
       manager,
       backendFor: id => dir.byId(id),
       pollMs: 5,
     });
 
     const backend = dir.byId(engine)!;
+    await expect(backend.run({ cwd, parentSessionId: 'A', taskId: 'dlg_no_store',
+      prompt: '无归属端口', signal: new AbortController().signal, routeAccountId: 'acc-1' })).rejects.toThrow('不存在');
+    expect(starts).toHaveLength(0);
     // 先由新引擎建立一个无父会话的委派会话，再由定时任务按 runId 续用
     const init = await backend.run({
       cwd, cwdExplicit: true, prompt: '新建无父会话委派', signal: new AbortController().signal,
@@ -442,10 +453,9 @@ rl.on('line', line => {
     // 1) legacySession.run -> 生产 CodeBuddy ACP 驱动 -> 真实子进程读取 process.env
     const port = createLegacySessionPort({
       store: reg.store,
-      peek: () => undefined,
       manager: {
-        deliverScheduledTurn: vi.fn(),
-        cancelScheduledMessage: vi.fn(async () => {}),
+        entries: { scheduled: vi.fn() },
+        coordinator: { run: vi.fn() },
         onTurnEnd: vi.fn(() => () => {}),
       } as unknown as LegacySessionDeps['manager'],
       backendFor: id => backends.byId(id),
@@ -585,15 +595,15 @@ rl.on('line', line => {
     }
   });
 
-  it('已有父会话号的正常委派不被定时复用覆盖；无父会话的旧记录走通用代码也不得拿到会话级标识；分支续接保持委派级标识', async () => {
+  it('已有父会话号的正常委派不被定时复用覆盖；无父会话的旧记录走通用代码也不得拿到会话级标识；分支续接被拒绝', async () => {
     const cwd = await makeTempDir('cosyee-b1-reuse-');
     const { reg, starts, manager } = makeFakeRegistry(['codex'], cwd);
-    const dir = createDelegateBackends(reg);
+    const dir = createDelegateBackends(reg, { owns: () => true });
     cleanups.push(() => dir.dispose());
     await dir.refresh();
     const backend = dir.byId('codex')!;
     const port = createLegacySessionPort({
-      store: reg.store, peek: () => undefined, manager, backendFor: id => dir.byId(id), pollMs: 5,
+      store: reg.store, manager, backendFor: id => dir.byId(id), pollMs: 5,
     });
 
     // 1) 新引擎正常委派（有父会话号和任务号）
@@ -609,7 +619,8 @@ rl.on('line', line => {
       COSYEE_BROWSER_CALLER: browserCallerOf('dlg_norm_keep'),
     });
 
-    // 2) 定时任务复用已有父会话号的委派：不覆盖原父会话号与任务号
+    // 2) 定时不能接管已有父会话的委派。
+    const before = starts.length;
     await port.run(makeLegacyRequest({ engine: 'codex', sessionId: sidOk, cwd, runId: 'run_later_9', accountId: 'acc-1' }));
     expect(reg.store.get(sidOk)?.parent).toEqual({ sessionId: 'parent_1', taskId: 'dlg_norm_keep' });
     expect(starts.at(-1)!.env).toEqual({
@@ -618,12 +629,13 @@ rl.on('line', line => {
       COSYEE_BROWSER_CALLER: browserCallerOf('dlg_norm_keep'),
     });
 
-    // 3) 分支续接：浏览器标识由任务号生成、页签权限不能接管用户页签
-    await backend.run({
+    expect(starts).toHaveLength(before);
+    // 3) 分支不能接管，原委派仍使用独立的浏览器标识。
+    await expect(backend.run({
       cwd, cwdExplicit: true, prompt: '分支续接', signal: new AbortController().signal,
       sessionId: sidOk, accountId: 'acc-1', parentSessionId: 'parent_forked', taskId: 'dlg_norm_keep',
-    });
-    expect(starts.at(-1)!.env.COSYEE_SESSION_ID).toBe('parent_forked');
+    })).rejects.toThrow('不存在');
+    expect(starts).toHaveLength(before);
     const branchCaller = starts.at(-1)!.env.COSYEE_BROWSER_CALLER!;
     expect(branchCaller).toBe(browserCallerOf('dlg_norm_keep'));
     expect(isSessionCaller(branchCaller)).toBe(false);
@@ -657,12 +669,12 @@ rl.on('line', line => {
   it('列表与筛选能处理缺失父会话号的记录；普通委派身份不变；Pi 主会话剥离旧身份仍成立', async () => {
     const cwd = await makeTempDir('cosyee-b1-list-');
     const { reg, starts, manager } = makeFakeRegistry(['codex'], cwd);
-    const dir = createDelegateBackends(reg);
+    const dir = createDelegateBackends(reg, { owns: () => true });
     cleanups.push(() => dir.dispose());
     await dir.refresh();
     const backend = dir.byId('codex')!;
     const port = createLegacySessionPort({
-      store: reg.store, peek: () => undefined, manager, backendFor: id => dir.byId(id), pollMs: 5,
+      store: reg.store, manager, backendFor: id => dir.byId(id), pollMs: 5,
     });
 
     // 无父会话号的旧定时接管记录

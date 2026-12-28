@@ -21,7 +21,7 @@ interface FinishHost {
   orphans: Pick<OrphanChecks, 'prepare'>;
 }
 
-function clearSlotQueue(job: Job): void {
+export function clearSlotQueue(job: Job): void {
   job.queuedForSlot = false;
   job.slotAbort = null;
   if (job.queuedNote && job.tail === job.queuedNote) job.tail = '';
@@ -121,6 +121,8 @@ export class DelegateFinish {
     job.endedAt = endedAt;
     if (o.state === 'error') job.error = o.error;
     clearRun(job);
+    // 后端已返回；浏览器等异步清理可能很慢，不再占并发名额。
+    this.h.routing.releaseAfterGrace(job, 0);
     clearSlotQueue(job);
     gen.resolve(o);
     if (checkOrphans && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
@@ -222,12 +224,12 @@ export class DelegateFinish {
         job.drainAborted.add(job.cur);
         job.cur.abort('drain-force');
       }
-      job.slotAbort?.abort();
-      job.slotAbort = null;
     }
+    job.slotAbort?.abort();
+    clearSlotQueue(job);
     job.retryAbort?.abort();
     job.retryAbort = null;
-    if (forced) this.h.routing.releaseAfterGrace(job, this.h.prevRunWaitMs);
+    this.h.routing.releaseAfterGrace(job, forced ? this.h.prevRunWaitMs : 0);
     const conv = job.conversationId || null;
     const stats = statsOf(job, this.h.now());
     const files = [...job.filesChanged];

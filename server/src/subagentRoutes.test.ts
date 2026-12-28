@@ -13,7 +13,7 @@ import {
 } from '@cosyee/shared';
 import { writeApiConfig } from './accounts/api-config.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
-import { DelegateJobs } from './delegate/jobs.js';
+import { DelegateJobs } from './delegate/jobsFixture.js';
 import type { DelegateIdRecord } from './delegate/record.js';
 import { delegateQuota, QuotaMemory } from './delegate/quota.js';
 import { accountCandidates, delegateAvailability, modelForAccount, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from './delegate/routes.js';

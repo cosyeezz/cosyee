@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { notifySession } from '../../session/coordinator/notice.js';
 import { openObservability } from '../../observability/host.js';
 import { Session } from '../runtime/session.js';
 import { seedBlockedHead } from '../testing/blockedHead.js';
@@ -12,6 +13,22 @@ import { CONFIG, crashFixture, SID, until, untilTurn, type CrashFixtureOptions }
 
 const key = '11111111-1111-4111-8111-111111111111';
 const original = getProxyReadiness();
+
+it('配置淘汰且无进程时，目录、实际发送和恢复使用同一历史模型', async () => {
+  const { h } = setup();
+  const m = h.manager;
+  const id = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const model = 'claude-sonnet-5-5-20260101';
+  vi.spyOn(m['sessions'], 'historyModel').mockResolvedValue(model);
+  const port = m as unknown as { defaultFallbackConfig: typeof m['defaultFallbackConfig']; sendInternal: typeof m['sendInternal'] };
+  vi.spyOn(port, 'defaultFallbackConfig').mockReturnValue({ model: 'opus', effort: 'medium' });
+  const submit = vi.spyOn(port, 'sendInternal').mockResolvedValue({ duplicate: true, messageId: key });
+  await m['send']({ send() {} }, { t: 'send', sessionId: id, cwd: h.cwd, text: '继续', isNew: false, id: key });
+  expect(submit.mock.calls[0]?.[3]).toEqual({ model: 'sonnet', effort: 'medium' });
+  expect(await m['resolveConfig'](id, h.cwd)).toEqual(m.effectiveConfig(id, model));
+  h.sessionStore.setConfig(id, { model: 'haiku', effort: 'low' });
+  expect(m.effectiveConfig(id, model).model).toBe('haiku');
+});
 let fixture: ReturnType<typeof crashFixture>;
 afterEach(async () => {
   setProxyReadiness(original);
@@ -30,6 +47,21 @@ function setup(options?: CrashFixtureOptions) {
     config: CONFIG, opening: { engine: 'claude', machine: 'local', accountId, cwd: h.cwd, isNew: true } });
   return { f, h, box, host, accept, start };
 }
+
+it('复用旧 Claude 会话的定时任务按运行编号受理，忽略任务携带的模型和强度', async () => {
+  const { h, accept } = setup();
+  await accept();
+  h.manager['cwdOf'].set(SID, h.cwd);
+  h.sessionStore.setConfig(SID, { model: 'haiku', effort: 'low' });
+  const send = vi.spyOn(h.manager as unknown as { sendInternal: typeof h.manager['sendInternal'] }, 'sendInternal')
+    .mockResolvedValue({ messageId: second, duplicate: false });
+  const request = { sessionId: SID, runId: second, text: '运行', signal: new AbortController().signal, model: 'opus', effort: 'high' };
+  const result = await h.manager.entries.scheduled(request);
+  expect(result.state).toBe('sent');
+  if (result.state === 'sent') result.release();
+  expect(send).toHaveBeenCalledWith(SID, h.cwd, '运行', { model: 'haiku', effort: 'low' },
+    expect.objectContaining({ msgId: second, preserveBinding: true }));
+});
 
 it('生产主会话按回合号串起受理、首输出、工具、停止与结束，不记录会话号', async () => {
   const { h, f, start, accept } = setup();
@@ -245,9 +277,9 @@ it.each(['跨机', '会话间'])('%s重放先查永久受理记录，不校验�
   const changed = { ...CONFIG, engine: 'codex' as const };
   const config = vi.spyOn(n.sessionStore, 'setConfig');
   const replay = (msgId: string) => kind === '跨机'
-    ? n.manager.startPeerTurn({ sessionId: SID, text: '重放', msgId, cwd: n.cwd, config: changed, isNew: true,
+    ? n.manager.entries.peer({ sessionId: SID, text: '重放', msgId, cwd: n.cwd, config: changed, isNew: true,
         peer: { machine: 'remote', sessionId: key, title: '来源' } })
-    : n.manager.deliverSessionMessage({ toId: SID, msgId, text: '重放', mode: 'later', createCwd: n.cwd,
+    : n.manager.entries.session({ toId: SID, msgId, text: '重放', mode: 'later', createCwd: n.cwd,
         handoffFrom: second, handoff: { engine: 'claude', account: '不存在', model: 'sonnet' } });
   await replay(key);
   expect(config).not.toHaveBeenCalled();
@@ -267,9 +299,9 @@ it.each(['跨机', '会话间'])('%s重放时账号不可用，已受理的原�
   vi.spyOn(h.manager['accounts']!, 'resolve').mockImplementation(() => { throw new Error('账号不可用'); });
   await start();
   const replay = (msgId: string) => kind === '跨机'
-    ? h.manager.startPeerTurn({ sessionId: SID, text: '重放', msgId, cwd: h.cwd, config: CONFIG, isNew: true,
+    ? h.manager.entries.peer({ sessionId: SID, text: '重放', msgId, cwd: h.cwd, config: CONFIG, isNew: true,
         peer: { machine: 'remote', sessionId: key, title: '来源' } })
-    : h.manager.deliverSessionMessage({ toId: SID, msgId, text: '重放', mode: 'later' });
+    : h.manager.entries.session({ toId: SID, msgId, text: '重放', mode: 'later' });
   await replay(key);
   await expect(replay(second)).rejects.toThrow();
   await box.whenIdle(SID);
@@ -323,15 +355,15 @@ it.each(['跨机', '会话间', '定时', '内部通知'])('重启后有停止�
   expect(n.stop?.state).toBe('stopped');
   expect(n.dual.hasOwner(SID)).toBe(false);
   const p = { sessionId: SID, text: kind, msgId: second };
-  if (kind === '跨机') await n.manager.startPeerTurn({ ...p, config: CONFIG, cwd: n.cwd, isNew: false,
+  if (kind === '跨机') await n.manager.entries.peer({ ...p, config: CONFIG, cwd: n.cwd, isNew: false,
     peer: { machine: 'remote', sessionId: key, title: '来源' } });
-  if (kind === '会话间') expect(await n.manager.deliverSessionMessage({ ...p, toId: SID, mode: 'later' })).toBe('ok');
+  if (kind === '会话间') expect(await n.manager.entries.session({ ...p, toId: SID, mode: 'later' })).toBe('ok');
   if (kind === '定时') {
-    const sent = await n.manager.deliverScheduledTurn({ ...p, runId: second, signal: new AbortController().signal });
+    const sent = await n.manager.entries.scheduled({ ...p, runId: second, signal: new AbortController().signal });
     expect(sent.state).toBe('sent');
     if (sent.state === 'sent') sent.release();
   }
-  if (kind === '内部通知') expect(await n.manager.sendNotice(SID, kind)).toBe(true);
+  if (kind === '内部通知') expect(await notifySession(n.manager.coordinator, SID, kind, 'restart:1', 'restart')).toBe(true);
   await box.whenIdle(SID);
   expect(n.dual.hasOwner(SID)).toBe(true);
   await until(() => f.received().some(text => text.includes(kind)));
@@ -530,7 +562,7 @@ for (const reason of ['handoff', 'switch'] as const) {
     n.manager.handoffs.mail = () => 'pending';
     await n.manager.coordinator.recovery.openMailbox();
     if (action === '用户发送') await n.manager['sendInternal'](SID, n.cwd, '新消息', CONFIG, { msgId: third });
-    else if (action === '跨会话发送') await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+    else if (action === '跨会话发送') await n.manager.entries.session({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
     else {
       n.manager.coordinator.setHoldForRestart(true);
       n.manager.coordinator.setHoldForRestart(false);
@@ -569,7 +601,7 @@ it.each(['handoff', 'switch'] as const)('断电时队列为空，%s 未接管前
   const lane = n.dual.local.mailbox;
   n.manager.handoffs.mail = () => 'pending';
   await n.manager.coordinator.recovery.openMailbox();
-  await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+  await n.manager.entries.session({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
   await lane.whenIdle(SID);
   expect(lane.holdReasons(SID)).toEqual([reason]);
   expect(f.received()).toEqual([]);
@@ -643,7 +675,7 @@ it.each(['恢复之后', '恢复之前'])('普通压缩断电时没有队尾，�
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
   await n.manager.coordinator.recovery.openMailbox();
-  await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
+  await n.manager.entries.session({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
   if (when === '恢复之前') await until(() => f.received().includes('/compact'));
   await n.mainMailbox.start();
   await until(() => f.received().includes('/compact'));
@@ -892,17 +924,17 @@ it.each(['定时', '跨机', '委派'])('%s受理后、调用方记账前断电�
   const id = kind === '委派' ? `res_${'a'.repeat(32)}` : second;
   const send = async (host: typeof h) => {
     const { manager, cwd } = host;
-    if (kind === '跨机') return manager.startPeerTurn({ sessionId: SID, cwd, config: CONFIG, text: kind, msgId: id,
+    if (kind === '跨机') return manager.entries.peer({ sessionId: SID, cwd, config: CONFIG, text: kind, msgId: id,
       peer: { machine: 'remote', sessionId: key, title: '来源' }, isNew: false });
     if (kind === '委派') {
       const n = { conversationId: 'dlg_a', toolUseId: 'tool_a', status: 'done' as const, description: kind, resultId: id, result: 'ok' };
       const jobs = manager['jobsFor'](SID);
       jobs['notifications'].enqueue(n, false);
-      expect(await manager['deliverNotification'](SID, n, { allowSpawn: true })).toBe(true);
+      expect(await manager['entries']['delegate'](SID, n, { allowSpawn: true })).toBe(true);
       expect(jobs.pendingNotifications()).toEqual([]);
       return;
     }
-    const result = await manager.deliverScheduledTurn({ sessionId: SID, text: kind, runId: id, signal: new AbortController().signal });
+    const result = await manager.entries.scheduled({ sessionId: SID, text: kind, runId: id, signal: new AbortController().signal });
     expect(result.state).toBe('sent');
     if (result.state === 'sent') result.release();
   };
@@ -928,12 +960,12 @@ it.each(['会话间', '定时', '内部通知'])('有停止记录时%s受理后�
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
   await h.state.idle();
   const copy = f.crashAt(box, 'accept');
-  if (kind === '会话间') await h.manager.deliverSessionMessage({ toId: SID, text: kind, msgId: second, mode: 'later' });
+  if (kind === '会话间') await h.manager.entries.session({ toId: SID, text: kind, msgId: second, mode: 'later' });
   if (kind === '定时') {
-    const sent = await h.manager.deliverScheduledTurn({ sessionId: SID, text: kind, runId: second, signal: new AbortController().signal });
+    const sent = await h.manager.entries.scheduled({ sessionId: SID, text: kind, runId: second, signal: new AbortController().signal });
     if (sent.state === 'sent') sent.release();
   }
-  if (kind === '内部通知') await h.manager.sendNotice(SID, kind);
+  if (kind === '内部通知') await notifySession(h.manager.coordinator, SID, kind, 'restart:1', 'restart');
   const home = await copy;
   await h.close();
   f.clear();
@@ -1240,7 +1272,7 @@ it.each(['打开账号', '取得驱动'])('冷启动缺登录后用户再次发�
   const send = vi.fn();
   const client = { send };
   const user = async (id: string) => {
-    await h.manager['send'](client, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户消息', id, config: CONFIG, mode: 'later', isNew: false });
+    await h.manager['send'](client, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户消息', id, mode: 'later', isNew: false });
     await box.whenIdle(SID);
     await until(() => !h.manager['runners'].has(SID));
   };
@@ -1277,7 +1309,7 @@ it('队首绑定暂扣时立即发送失败，再发新消息仍保留原因，�
   expect(h.stop?.setup?.need).toBe('login');
   expect(box.sessionError(SID)).toBe('请先登录');
   const calls = driver.mock.calls.length;
-  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, mode: 'later', isNew: false });
   await box.whenIdle(SID);
   expect(driver).toHaveBeenCalledTimes(calls);
   expect(box.sessionError(SID)).toBe('请先登录');
@@ -1381,7 +1413,7 @@ it.each(['明确拒绝', '结果不明', '缺配置'])('用户发送清掉停止
   const prompt = vi.spyOn(live, 'prompt').mockRejectedValueOnce(mode === '结果不明' ? fault('TRANSPORT_LOST', '回执丢失')
     : mode === '缺配置' ? fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } })
     : fault('CONFLICT', '明确拒绝'));
-  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户新消息', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '用户新消息', id: second, mode: 'later', isNew: false });
   expect(h.stop).toBeNull();
   send.mockClear();
   await box.whenIdle(SID);
@@ -1414,7 +1446,7 @@ it.each(['缺配置', '结果不明'])('用户消息驱动返回%s前重写停�
     if (mode === '缺配置') throw fault('ACCOUNT_UNAVAILABLE', '未登录', { detail: { setup: { need: 'login', type: 'claude' } } });
     throw fault('TRANSPORT_LOST', '回执丢失');
   });
-  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '新消息', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await manager['send']({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '新消息', id: second, mode: 'later', isNew: false });
   await box.whenIdle(SID);
   expect(held).not.toBeNull();
   expect(h.stops.isCurrent(SID, held)).toBe(true);
@@ -1464,7 +1496,7 @@ it.each(['next', 'later'] as const)('轮内原生压缩时 WS %s 消息不加宿
   expect(h.manager.coordinator.admit(SID, 'send').action).toBe('allow');
   const text = `轮内消息-${mode}`;
   const send = vi.fn();
-  h.manager.handle({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text, config: CONFIG, id: second, mode, isNew: false });
+  h.manager.handle({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text, id: second, mode, isNew: false });
   await until(() => box.messageState(SID, second) !== 'absent');
   expect(box.holdReasons(SID)).toEqual([]);
   expect(box.messageState(SID, second)).not.toBe('held');
@@ -1611,7 +1643,7 @@ it('恢复回退意图时已有独占操作，不再拉起探测进程', async (
   h.store.save({ sessionId: SID, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0, createdAt: 1, lastActiveAt: 1,
     account: { type: 'claude', machine: 'local', accountId: 'a' } });
   h.sessionStore.setConfig(SID, CONFIG);
-  h.store.intent(SID, 'rewind', 'started', { messageId: 'm', dropTurns: 1 });
+  h.store.intent(SID, 'rewind', 'started', { messageId: 'rewind-target', dropTurns: 1 });
   h.manager['exclusiveOps'].set(SID, '分支');
   try {
     await start();
@@ -2078,7 +2110,7 @@ it('停止记录同时有待答卡片，外部通知不能提前放行', async (
   await accept();
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
   await start();
-  expect(await h.manager.sendNotice(SID, '内部通知')).toBe(true);
+  expect(await notifySession(h.manager.coordinator, SID, '内部通知', 'restart:1', 'restart')).toBe(true);
   await box.whenIdle(SID);
   expect(box.queue(SID)).toHaveLength(2);
   expect(f.starts()).toEqual([]);
@@ -2129,7 +2161,7 @@ it('队首反复延后时再发送也结束前台等待，立即发送有结果'
   await accept();
   await box.whenIdle(SID);
   const end = vi.spyOn(h.manager['foreground'], 'end');
-  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, config: CONFIG, mode: 'later', isNew: false });
+  await h.manager['send']({ send() {} }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '后项', id: second, mode: 'later', isNew: false });
   await box.whenIdle(SID);
   expect(end).toHaveBeenCalledWith(SID);
   // 用户再次发送要重新看到原因；系统自动唤醒和立即发送不重复通知。

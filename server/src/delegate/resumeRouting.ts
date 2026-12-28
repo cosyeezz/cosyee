@@ -3,7 +3,7 @@ import { staleSummary, type StaleInfo } from './format.js';
 import type { DelegateCtx, Gen, Job } from './jobTypes.js';
 import { routePool, type QuotaMemory } from './quota.js';
 import type { DelegateIdRecord } from './record.js';
-import type { DelegateRouting } from './routing.js';
+import { checkRequestedAccount, type DelegateRouting } from './routing.js';
 import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from './routes.js';
 
 type Routing = Pick<DelegateRouting, 'checkResumeAccount' | 'inferGroup' | 'effectiveRouteDeps' | 'switchAccount'>;
@@ -28,9 +28,10 @@ export function prepareResume(input: {
 } {
   const { job, gen, ctx, rec, prompt, quota } = input;
   const keep: ResumeResult = { kind: 'continue', rec, prompt, isNewSession: false, note: null };
+  const current = rec.accountId ?? 'default';
+  checkRequestedAccount(gen, current);
   const runner = rec.backend === ctx.backend.id ? ctx.backend : ctx.backendFor?.(rec.backend);
   if (!runner || runner.id === 'remote') return keep;
-  const current = rec.accountId ?? 'default';
   const status = routing.checkResumeAccount(runner, current);
   const group = routing.inferGroup(runner.id, current, rec.group);
   if (!group || gen.requestedAccountId || input.customRun) return keep;

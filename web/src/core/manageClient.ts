@@ -118,7 +118,7 @@ export function createManageClient(): ManageClient {
       const row = index.get(`${familyOfKind(kind)}:${id}`);
       if (!row) return;
       return { row, ...accountDisplayName(row), plan: row.plan,
-        quotaWindows: row.unifiedQuota.windows.flatMap(w => w.usedPercent == null || w.unavailableReason ? [] : [
+        quotaWindows: row.unifiedQuota.windows.flatMap(w => w.kind === 'balance' || w.unavailableReason || (w.usedPercent == null && w.value) ? [] : [
           { key: w.key, label: w.label, usedPercent: w.usedPercent, reported: w.severity, rejected: w.rejected, resetsAt: w.resetsAt },
         ]) };
     },

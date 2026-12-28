@@ -79,7 +79,7 @@ export interface ComposerProps {
    */
   onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => void;
   /** 发送前拦截（在清空输入框之前调用）：返回 false 时中止发送并保留输入内容 */
-  beforeSend?: () => boolean;
+  beforeSend?: () => boolean | Promise<boolean>;
   onInterrupt: () => void;
   running: boolean;
   /** 通话模式：点电话按钮开始 / 挂断；不传则不显示按钮 */
@@ -137,7 +137,7 @@ export interface ComposerProps {
   queue?: QueueItem[];
   /** 排队项的「立即发送」：中断当前这一轮，马上执行它 */
   onQueueSendNow?: (id: string) => void;
-  /** 排队项的「撤回编辑」：撤回后原文由外部通过 restoreText 填回 */
+  /** 排队项的「撤回编辑」：撤回后原文由外部按会话填回 */
   onQueueCancel?: (id: string) => void;
   /** 双击 Esc 浮层里可回退的用户消息（旧 → 新，不含 steering） */
   rewindTargets?: RewindTarget[];
@@ -162,13 +162,8 @@ export interface ComposerProps {
 export interface ComposerHandle {
   /** 把文字追加到编辑区末尾（空编辑区则直接填入），光标放到末尾并聚焦 */
   appendText: (text: string) => void;
-  /**
-   * 把撤回 / 回退的原文填回输入框（`@"路径"` 还原为标签）并聚焦。
-   * replace：替换现有内容；append：编辑区为空时直接填入，否则换行后追加。
-   */
-  restoreText: (text: string, how: 'replace' | 'append') => void;
-  /** 调用方按会话和消息 ID 匹配拒发原文。返回 false 时保留记录，稍后重试。 */
-  restoreRejectedText: (sessionId: string, text: string) => boolean;
+  /** 拒发默认静默追加；主动撤回、回退或回复失效指定写入方式并聚焦。返回 false 时留待重试。 */
+  restoreRejectedText: (sessionId: string, text: string, how?: 'replace' | 'append') => boolean;
   /** 当前是否有未发送的内容（文字或标签） */
   hasContent: () => boolean;
   /** 等同按 Enter：有内容就发送 */
@@ -408,19 +403,38 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setSlash(null);
     setPreview(null);
     clearDraft();
-    if (hasQuote) latest.current.onClearQuotes?.();
+    if (hasQuote) {
+      prevQuotesRef.current = []; // 同批切换时，不能把刚发出的引用再写回旧草稿
+      latest.current.onClearQuotes?.();
+    }
     return out;
   }, [disabled, hasQuote, quoteItems, clearDraft, showHint]);
 
   // 空闲时直接发送；执行中按 mode 发给 CLI（next=插话 / later=排队），排队由后端与 CLI 维护，前端只显示快照
+  const waiting = useRef<Promise<boolean>>();
   const send = useCallback((mode: QueueMode = 'next') => {
-    if (latest.current.beforeSend && !latest.current.beforeSend()) return;
+    if (sessionKey !== prevSessionRef.current || sessionKey !== (latest.current.sessionKey ?? null)) return;
+    const ready = latest.current.beforeSend?.() ?? true;
+    if (!ready) return;
+    if (ready !== true) {
+      const key = latest.current.sessionKey;
+      const editor = editorRef.current;
+      const content = editor?.innerHTML;
+      waiting.current = ready;
+      void ready.then(ok => {
+        if (waiting.current !== ready || !ok || !editor || editorRef.current !== editor || latest.current.sessionKey !== key) return;
+        if (editor.innerHTML !== content) { showHint('输入已修改，请重新发送'); return; }
+        send(mode);
+      });
+      return;
+    }
+    waiting.current = undefined;
     const m = take();
     if (!m) return;
     if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
     else if (latest.current.running) onSend(m.text, m.attachments, mode);
     else onSend(m.text, m.attachments);
-  }, [take, onSend]);
+  }, [take, onSend, showHint, sessionKey]);
 
   // ───────────── 选中回复：聚焦编辑区 / 追加文字 ─────────────
 
@@ -446,26 +460,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       afterChange();
       ed.scrollTop = ed.scrollHeight;
     },
-    restoreText(text: string, how: 'replace' | 'append') {
-      const ed = editorRef.current;
-      if (!ed || disabled) return;
-      putText(ed, text, how);
-      ed.focus();
-      const r = document.createRange();
-      r.selectNodeContents(ed);
-      r.collapse(false);
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(r);
-      afterChange();
-      ed.scrollTop = ed.scrollHeight;
-    },
-    restoreRejectedText(sessionId, text) {
+    restoreRejectedText(sessionId, text, how) {
       const ed = editorRef.current;
       if (!ed || !sessionId || sessionId !== prevSessionRef.current || sessionId !== latest.current.sessionKey
-        || disabled || composing.current || !text.trim()) return false;
-      // 异步回包不能抢焦点，也不能覆盖发送后新写的草稿。
-      putText(ed, text, 'append');
+        || disabled || composing.current || (!how && !text.trim())) return false;
+      putText(ed, text, how ?? 'append');
+      if (how) {
+        ed.focus();
+        const r = document.createRange();
+        r.selectNodeContents(ed);
+        r.collapse(false);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+        ed.scrollTop = ed.scrollHeight;
+      }
       afterChange();
       saveDraftNow();
       return true;

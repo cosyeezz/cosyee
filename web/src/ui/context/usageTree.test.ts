@@ -104,7 +104,12 @@ describe('computeUsageTree', () => {
   });
 
   it('来源下只有一个类型时扁平化，调用节点带类型名与来源', () => {
-    const codex = computeUsageTree(fixture()).subs.children[0]!;
+    const base = fixture();
+    expect(computeUsageTree(base).subs.children[0]!.children[0]!.run?.turnId).toBeUndefined();
+    const delegates = [{ toolUseId: 'tu-c2', state: 'running' } as import('@cosyee/shared').DelegateJobInfo];
+    expect(computeUsageTree({ ...base, delegates }).subs.children[0]!.children[0]!.run?.turnId).toBe('t1');
+    const activity = summaryOf([{ toolUseId: 'tu-c2', owned: true, delegate: true, title: '大改动', turn: 1, status: 'running' }]);
+    const codex = computeUsageTree({ ...base, activity }).subs.children[0]!;
     expect(codex.count).toBe(2);
     expect(codex.children.map((n) => n.key)).toEqual(['run:tu-c2', 'run:tu-c1']);
     expect(codex.children[0]!.run).toEqual({ toolUseId: 'tu-c2', turnId: 't1', turnIdx: 1, title: '大改动', model: CODEX, agentType: 'impl' });
@@ -273,10 +278,11 @@ describe('computeUsageTree', () => {
   });
 });
 
+function summaryOf(subagents: SessionActivity['subagents']): SessionActivity {
+  return { version: 'v1', subagents, skills: [], mcp: [], toolCalls: {}, skillCalls: {} };
+}
+
 describe('computeUsageTree 合并服务端活动汇总', () => {
-  const summaryOf = (subagents: SessionActivity['subagents']): SessionActivity => ({
-    version: 'v1', subagents, skills: [], mcp: [], toolCalls: {}, skillCalls: {},
-  });
 
   it('加载历史轮次前后，落盘的委派都按活动摘要中的实际账号标等价', () => {
     const base = fixture();
@@ -296,17 +302,19 @@ describe('computeUsageTree 合并服务端活动汇总', () => {
       ...base,
       activity: summaryOf([
         { toolUseId: 'tu-a1', title: '探索', subagentType: 'Explore', status: 'done', turn: 0 },
-        { toolUseId: 'tu-old', title: '早先的委派', subagentType: 'impl', delegate: true, status: 'running', turn: 7, route: { backend: 'codex', accountId: 'c', model: CODEX } },
+        { toolUseId: 'tu-fork', title: '分叉历史', owned: false, delegate: true, status: 'done', turn: 3 },
+        { toolUseId: 'tu-old', owned: true, title: '早先的委派', subagentType: 'impl', delegate: true, status: 'running', turn: 7, route: { backend: 'codex', accountId: 'c', model: CODEX } },
       ]),
     });
     expect(r.total.cost).toBeCloseTo(before.total.cost, 10);
-    expect(r.subs.count).toBe((before.subs.count ?? 0) + 1);
+    expect(r.subs.count).toBe((before.subs.count ?? 0) + 2);
     const all: UsageNode[] = [];
     const walk = (n: UsageNode) => { all.push(n); n.children.forEach(walk); };
     walk(r.subs);
     const old = all.find((n) => n.key === 'run:tu-old')!;
     expect(old.noUsage).toBe(true);
     expect(old.source).toBe('codex');
+    expect(all.find(n => n.key === 'run:tu-fork')?.run).toMatchObject({ turnId: undefined, turnIdx: 3 });
     expect(old.run).toMatchObject({ toolUseId: 'tu-old', turnId: 't7', turnIdx: 7 });
   });
 

@@ -206,8 +206,6 @@ export interface EngineSession {
   processInfo?(): EngineProcessInfo | null;
   /** 仅用于无父会话号的会话在定时任务续用时更新任务号；持久化失败时可用 fallback 兜底本次启动。 */
   syncParent?(parent: SessionParent, fallback?: SessionParent): Promise<boolean>;
-  /** 分支续接时显式覆写本次启动的父会话来源，不改持久归属；返回释放函数。 */
-  overrideLaunchParent?(parentSessionId: string): () => void;
   /** 可选能力；未声明抛 UNSUPPORTED */
   invoke<C extends keyof CapabilityOps, O extends keyof CapabilityOps[C]>(
     cap: C,

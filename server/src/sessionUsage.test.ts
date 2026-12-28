@@ -308,7 +308,7 @@ describe('readJsonlPoints 与 Transcripts.usage', () => {
     const sessions = testSessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
       isDeleted: () => false,
       pinKind: () => null,
-      forkSrcOf: (id) => (id === forkSid ? srcSid : null),
+      forkOf: (id) => id === forkSid ? { src: srcSid, at: Date.now(), until: Date.parse(tsSub) + 1 } : undefined,
       delegateUsages: (sid) => recorder.listUsage(sid),
     });
 

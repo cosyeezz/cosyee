@@ -29,6 +29,7 @@ import { OTHER_HINT, computeUsageTree, type UsageNode } from './usageTree';
 export type Billing = 'api' | 'subscription' | 'thirdParty';
 
 export interface UsageSectionProps {
+  delegates?: readonly import('@cosyee/shared').DelegateJobInfo[];
   /** 服务端快照（GET /api/sessions/:id/usage）；未取到或失败时为 null/undefined */
   snapshot?: SessionUsage | null;
   points?: readonly CachePoint[];
@@ -445,6 +446,7 @@ function DrillRow({
 }
 
 export const UsageSection = memo(function UsageSection({
+  delegates,
   snapshot,
   points,
   turns,
@@ -484,9 +486,9 @@ export const UsageSection = memo(function UsageSection({
         subagentAccounts,
         accounts,
         billing,
-        activity,
+        activity, delegates,
       }),
-    [snapshot, points, deferredTurns, subs, table, fallbackModel, subagents, subagentAccounts, accounts, billing, activity],
+    [snapshot, points, deferredTurns, subs, table, fallbackModel, subagents, subagentAccounts, accounts, billing, activity, delegates],
   );
   const mismatches = useMemo(() => (cliCost?.length ? cliCostMismatches(table, cliCost) : []), [table, cliCost]);
 

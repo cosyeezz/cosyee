@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { noticeId } from '../session/coordinator/notice.js';
 import { compactDetail, waitForPreviousServer } from './orchestrator.js';
 import type { DrainBeginOptions, DrainReport } from '../session/coordinator/drain.js';
 import { packAgentRoutes, registerPackRebuild } from '../pack/api.js';
@@ -79,11 +80,12 @@ function makeFakeManager(opts: {
   const manager: RebuildManager & { notices: typeof notices } = {
     notices,
     knownCwd: (id) => opts.cwds?.[id],
-    coordinator: { recovery: { hasPendingResume: id => pending.has(id) } },
-    sendNotice: async (sessionId, text, fallbackCwd) => {
-      notices.push({ sessionId, text, fallbackCwd });
-      return true;
-    },
+    coordinator: { recovery: { hasPendingResume: id => pending.has(id) }, async run(cmd, by) {
+      if (cmd.type !== 'send') throw new Error('预期重启通知');
+      expect(by).toEqual({ by: 'system', reason: 'restart' });
+      notices.push({ sessionId: cmd.sessionId, text: cmd.message.text, fallbackCwd: cmd.fallbackCwd });
+      return { status: 'done', accepted: { messageId: cmd.message.messageId, duplicate: false } };
+    } },
   };
   return manager;
 }
@@ -542,8 +544,10 @@ describe('RebuildOrchestrator startup recovery', () => {
       now: () => 105_000,
     });
 
+    const run = vi.spyOn(manager.coordinator, 'run');
     await orch.prepareStartup();
     await orch.deliverStartupNoticeIfNotResuming();
+    expect(run.mock.calls[0]?.[0]).toMatchObject({ message: { messageId: noticeId('restart:r2') } });
     expect(manager.notices).toHaveLength(1);
     expect(manager.notices[0]).toEqual({
       sessionId: 'sess-idle',

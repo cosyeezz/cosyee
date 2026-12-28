@@ -34,19 +34,21 @@ function setup(queue = false) {
     events.push('slot');
     return {
       acquired: queue ? null : slot,
-      queuedNote: () => '等待',
-      wait(signal) {
+      wait(signal, changed) {
+        changed('等待');
         signal.addEventListener('abort', () => waiting.resolve(null), { once: true });
         return waiting.promise;
       },
     };
   });
   const routing = {
+    newBinding: () => ({ backend: ctx.backend, group: undefined, accountId: route.accountId }),
     requestSlot,
     hold: vi.fn((_job: Job, acquired: AcquiredSlot) => acquired.release),
     selectAccount: vi.fn<DelegateRouting['selectAccount']>(() => ({ error: '已失效' })),
   };
   const persistence = {
+    owns: vi.fn(() => true),
     getId: () => undefined,
     resolveIdRecord: vi.fn(async () => null),
     schedulePersist: vi.fn(() => { events.push('save'); }),
@@ -81,6 +83,15 @@ it('同步发路线事件，早于排队，启动只落盘和推送一次', asyn
   await s.job.loopP;
   expect(s.events).toEqual(['cosyee_delegate_route', 'save', 'change', 'slot']);
   expect(s.slot.release).toHaveBeenCalledTimes(1);
+});
+
+it('本地绑定申请名额不采用代理上的远端标记', async () => {
+  const s = setup();
+  s.job.agent = { ...s.job.agent, remote: { machine: 'peer' } };
+  s.start();
+  await s.job.loopP;
+  expect(s.routing.requestSlot.mock.calls[0]![3]).toBeUndefined();
+  expect(s.slot.release).toHaveBeenCalledOnce();
 });
 
 it('上一代不退出，等到上限后继续', async () => {
@@ -121,6 +132,17 @@ it.each(['换代', '排空'])('排队拿到名额后发现%s，立即归还一�
   if (reason === '排空') expect(s.host.waitDrainRelease).toHaveBeenCalledTimes(1);
 });
 
+it('排队期间归属失效，拿到名额后归还，不启动后端', async () => {
+  const s = setup(true);
+  s.start();
+  await vi.advanceTimersByTimeAsync(0);
+  s.persistence.owns.mockReturnValue(false);
+  s.waiting.resolve(s.slot);
+  await s.job.loopP;
+  expect(s.slot.release).toHaveBeenCalledTimes(1);
+  expect(s.host.loop).not.toHaveBeenCalled();
+});
+
 it('排队超时停止，不占用运行名额', async () => {
   const s = setup(true);
   s.start();
@@ -145,6 +167,18 @@ it('运行上限单独计时，排队提示被替换时保留新的文字', asyn
   expect(s.host.stopJob).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
   expect(s.host.stopJob).toHaveBeenCalledWith(s.job, 'timeout');
+});
+
+it('激活名额同步触发换代后不安装计时器或进入旧循环', async () => {
+  const s = setup();
+  s.routing.requestSlot.mockReturnValueOnce({
+    acquired: s.slot, wait: vi.fn(), activate: () => { s.job.gen = newGen(); },
+  });
+  s.start();
+  await s.job.loopP;
+  expect(s.slot.release).toHaveBeenCalledOnce();
+  expect(s.host.loop).not.toHaveBeenCalled();
+  expect(s.job.maxTimer).toBeNull();
 });
 
 it('指定账号按派发路线复查，失败按出错结束并归还一次', async () => {
@@ -204,14 +238,15 @@ it('换代后四个旧计时器都不生效', async () => {
   expect(s.host.reportLongRun).not.toHaveBeenCalled();
 });
 
-it('接回远端任务：不当成新会话，不固定路线，不上报路线事件', async () => {
+it('接回远端任务：不重新选路线，用本代绑定上报首次路线', async () => {
   const s = setup();
   const gen = s.attach();
   await s.job.loopP;
   expect(gen.attach).toBe(true);
   expect(gen.hasInitialRouted).toBeFalsy();
   expect(gen.initialRouted).toBeFalsy();
-  expect(s.events).toEqual(['save', 'change', 'slot']);
+  expect(gen.binding?.accountId).toBe('chosen');
+  expect(s.events).toEqual(['cosyee_delegate_route', 'save', 'change', 'slot']);
   expect(s.host.loop).toHaveBeenCalledWith(s.job, gen);
 });
 
@@ -227,7 +262,8 @@ it('开始运行时登记看门狗，清理后注销', async () => {
 
 it('远端不设运行上限，仍有提醒和监控', async () => {
   const s = setup();
-  s.job.agent.remote = { machine: 'peer' };
+  s.ctx.backend = { ...s.ctx.backend, id: 'remote' };
+  s.route.accountId = 'peer';
   const gen = s.start();
   await s.job.loopP;
   await vi.advanceTimersByTimeAsync(100);

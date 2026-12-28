@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DELEGATE_BACKEND_IDS, type DelegateBackendId, type OrphanProcess } from '@cosyee/shared';
 import { killTreeSync, listProcesses } from '../../cli/process.js';
 import type { GitRunner } from '../../delegate/context.js';
-import { DelegateJobs } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobsFixture.js';
 import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import { delegateQuota } from '../../delegate/quota.js';
@@ -165,6 +165,7 @@ async function setupEngine(
   const registry = createHostTestRegistry([adapter]);
   const table = { [type]: undefined } as unknown as Record<DelegateBackendId, GenericDelegateBackend>;
   const stopWatch = await bindLocalDelegates(registry, table, {
+    owns: () => true,
     processInfo: opts.processInfoForSession,
   });
   cleanups.push(async () => {

@@ -1,7 +1,7 @@
 // 子代理列表：每行一个子代理（后端图标 + 标题 + 状态徽章 + 用时 / token / 花费 + 模型 + 类型胶囊 + 后台标 + 状态图标 + 运行中委派的停止按钮），点击打开子代理浮层。
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { DelegateJobInfo, DelegateJobState, PriceTable, SubagentConfig, SubagentRun } from '@cosyee/shared';
-import { DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
+import { canOpenSubagent, DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
 import { formatCredits, formatUsd, inferRunSource, sessionCost, sourceBrand } from '../context/cost';
 import { formatTokens } from '../context/formatTokens';
 import { BrandIcon } from '../icons/BrandIcon';
@@ -91,7 +91,8 @@ const SubagentRow = memo(function SubagentRow({
 }) {
   const state = resolveDelegateState(run, job);
   const unfinished = isDelegateUnfinished(state);
-  const stateBadge = state === 'stopped' && job?.stopEvidence
+  const history = !canOpenSubagent(run.delegate, run.owned, job);
+  const stateBadge = history ? (state === 'error' ? '出错' : '历史记录') : state === 'stopped' && job?.stopEvidence
     ? { pending: '已请求停止', withdrawn: '已撤回', interrupted: '引擎已中断', completed: '停止时引擎已完成',
         failed: '引擎执行失败', unknown: '停止结果未确认' }[job.stopEvidence]
     : state === 'stopped' && job?.state === 'stopped' ? '宿主已停止等待' : DELEGATE_BADGE_STATE[state];
@@ -113,7 +114,7 @@ const SubagentRow = memo(function SubagentRow({
   const now = useTickingNow(state === 'running' || state === 'resuming');
   const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
   const endedAt = job?.endedAt ?? run.turn.endedAt;
-  const durationMs = startedAt == null
+  const durationMs = startedAt == null || history
     ? null
     : unfinished ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null;
   const usage = useMemo(() => runUsageSummary(run, pricing, rawModel ?? undefined), [run, pricing, rawModel]);
@@ -123,7 +124,7 @@ const SubagentRow = memo(function SubagentRow({
   const stats = [durationText, tokensText, costText].filter(Boolean);
 
   const meta = [stateBadge, backendLabel, model, agentType, ...stats].filter(Boolean).join(' · ');
-  const tip = `${run.title}${meta ? `｜${meta}` : ''}（点击查看子代理会话）`;
+  const tip = `${run.title}${meta ? `｜${meta}` : ''}${onOpenSubagent ? '（点击查看子代理会话）' : ''}`;
 
   return (
     <li className="cz-flow__agent-item" data-delegate-state={state}>
@@ -131,6 +132,7 @@ const SubagentRow = memo(function SubagentRow({
         type="button"
         className="cz-flow__agent-row"
         title={tip}
+        disabled={!onOpenSubagent}
         onClick={() => onOpenSubagent?.(turnId, run.toolUseId)}
       >
         {remote ? <Icon name="collab-pc" size={14} /> : routePending ? <Icon name="tool-agent" size={14} /> : <BrandIcon kind={brand} size={14} />}
@@ -154,6 +156,7 @@ const SubagentRow = memo(function SubagentRow({
         {run.background && unfinished && <span className="cz-flow__ptag cz-flow__agent-bg">后台</span>}
         <Icon name={DELEGATE_ICON[state]} size={14} className={DELEGATE_ICON_CLASS[state]} />
       </button>
+      {history && state === 'error' && <div>{run.turn.answer}</div>}
       {/* 未结束的委派（running / resuming / paused）：行尾停止按钮（与整行的按钮并列，不嵌套） */}
       {onStop && run.delegate === true && unfinished && (
         <button
@@ -172,13 +175,16 @@ const SubagentRow = memo(function SubagentRow({
 
 export const SubagentList = memo(function SubagentList({
   runs,
+  jobs,
   onOpenSubagent,
 }: {
   runs: readonly ActivityRun[];
+  jobs?: readonly DelegateJobInfo[];
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
 }) {
   const delegate = useDelegateActions();
-  const { subagentConfig, pricing, delegates } = useFlowMeta();
+  const { subagentConfig, pricing, delegates: snapshot } = useFlowMeta();
+  const delegates = jobs ?? snapshot;
   const [finishedOpen, setFinishedOpen] = useState(false);
   const foldRef = useRef<HTMLLIElement>(null);
   const captureFoldAnchor = useCollapseAnchor(finishedOpen, foldRef);
@@ -218,8 +224,8 @@ export const SubagentList = memo(function SubagentList({
       cfg={subagentConfig}
       pricing={pricing}
       job={job}
-      onOpenSubagent={onOpenSubagent}
-      onStop={delegate?.stop}
+      onOpenSubagent={canOpenSubagent(run.delegate, run.owned, job) ? onOpenSubagent : undefined}
+      onStop={job && canOpenSubagent(run.delegate, run.owned, job) ? delegate?.stop : undefined}
     />
   );
 

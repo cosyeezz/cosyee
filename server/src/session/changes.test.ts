@@ -7,7 +7,7 @@ import { cwd, directoryFixture, epoch, question, stop } from './directoryFixture
 import { Store } from '../engine/runtime/store.js';
 import { SessionMailbox } from './mailbox.js';
 import { createCoordinator } from './coordinator/index.js';
-import { setTestRunning } from './sessionFixture.js';
+import { runningPins, setTestRunning } from './sessionFixture.js';
 
 const row = (id: string, dir = cwd): SessionSummary => ({ id, cwd: dir, title: id, lastActiveAt: 123, phase: 'idle', dot: null, pinned: null });
 
@@ -16,7 +16,7 @@ it('首个变化起固定 150ms，去重后才读最终状态，跨发布器也�
   try {
     const frames: SessionsChanged[] = [];
     let title = '旧';
-    const read = vi.fn((id: string) => ({ ...row(id), title }));
+    const read = vi.fn((id: string) => ({ read: () => ({ ...row(id), title }) }));
     const changes = new SessionChanges(read, f => frames.push(f));
     changes.session('a', cwd);
     vi.advanceTimersByTime(149);
@@ -33,8 +33,41 @@ it('首个变化起固定 150ms，去重后才读最终状态，跨发布器也�
   } finally { vi.useRealTimers(); }
 });
 
+it('缺目录沿用上次，结构覆盖不准备，准备异常降级，空批不发', () => {
+  const prepare = vi.fn(() => { throw Error('fail'); });
+  const publish = vi.fn();
+  const changes = new SessionChanges(prepare, publish);
+  changes.flush();
+  changes.session('a', cwd); changes.session('a');
+  changes.structure('other'); changes.session('b', 'other');
+  changes.flush();
+  expect(prepare.mock.calls).toEqual([['a', cwd]]);
+  expect(publish.mock.calls).toEqual([[expect.objectContaining({ dirs: ['other', cwd], scopes: [], items: [] })]]);
+});
+
+it('全部核验后才读事实，同目录核验失败不再开新文件', async () => {
+  let title = '旧';
+  const frames: SessionsChanged[] = [];
+  const verify = vi.fn(async () => { title = '新'; return false; });
+  const changes = new SessionChanges(id => ({ read: () => ({ ...row(id), title }), verify: id === 'hot' ? undefined : verify }), f => frames.push(f));
+  changes.session('hot', cwd);
+  for (let i = 0; i < 5; i++) changes.session(String(i), 'other');
+  await changes.flush();
+  expect(verify).toHaveBeenCalledTimes(4);
+  expect(frames[0]).toMatchObject({ dirs: ['other'], items: [{ title: '新' }] });
+});
+
+it('关闭立即中断正在核验的信号', async () => {
+  let signal!: AbortSignal;
+  const changes = new SessionChanges(() => ({ read: () => null, verify: async s => { signal = s; return false; } }), vi.fn());
+  changes.session('a', cwd);
+  const run = changes.flush(); changes.dispose();
+  expect(signal.aborted).toBe(true);
+  await run;
+});
+
 it('20 条逐条发，21 条不拼摘要，按目录合并', () => {
-  const read = vi.fn(row);
+  const read = vi.fn((id: string, dir: string) => ({ read: () => row(id, dir) }));
   const frames: SessionsChanged[] = [];
   const changes = new SessionChanges(read, f => frames.push(f));
   for (const size of [20, 21]) {
@@ -48,7 +81,7 @@ it('20 条逐条发，21 条不拼摘要，按目录合并', () => {
 
 it('移动给出两端，结构和缺失覆盖同目录摘要，不波及其他目录', () => {
   const frames: SessionsChanged[] = [];
-  const changes = new SessionChanges((id, dir) => id === 'missing' ? null : row(id, dir), f => frames.push(f));
+  const changes = new SessionChanges((id, dir) => id === 'missing' ? null : { read: () => row(id, dir) }, f => frames.push(f));
   changes.session('m', '/from'); changes.session('m', '/to');
   changes.structure('/new', '/new'); changes.scope('deleted', 'stage');
   changes.session('a', '/cold'); changes.session('missing', '/cold'); changes.session('b', '/warm');
@@ -72,7 +105,7 @@ it('发布完整行与下一次目录查询逐字段一致，损坏和隔离不�
   const coord = createCoordinator({ runners, mailbox: () => box, recovery: {}, retry: {},
     facts: (id: string) => ({ prompt: dots.hasAttention(id), stop: id === 'stop' ? 'stopped' : undefined }),
     flow: (id: string) => ({ compact: id === 'compact', handoff: id === 'handoff' }) } as never);
-  const { sessions } = open({ directoryState: () => coord.directoryState(), cachedPhase: id => coord.cachedState(id),
+  const { sessions } = open({ directoryState: () => coord.directoryState(), phase: id => coord.state(id),
     actionableStop: id => id === 'stop' });
   const expected = { idle: 'idle', run: 'running', queue: 'running', held: 'compacting', prompt: 'waiting-user',
     stop: 'idle', compact: 'compacting', handoff: 'handing-off', isolated: 'running', bad: 'idle' };
@@ -89,7 +122,6 @@ it('发布完整行与下一次目录查询逐字段一致，损坏和隔离不�
     for (const id of ['queue', 'held']) {
       store.enqueue(id, { messageId: 'm', at: 1, content: [], mode: 'queue',
         ...(id === 'held' ? { state: 'held' as const, heldReason: 'compact' as const } : {}) });
-      box.queue(id, (pending, holds) => coord.recordQueue(id, pending, holds));
     }
     runners.set('run', { status: 'running' });
     setTestRunning(dots, 'run', true);
@@ -97,34 +129,40 @@ it('发布完整行与下一次目录查询逐字段一致，损坏和隔离不�
     dots.setStop('stop', stop('stopped'));
     const check = async () => {
       warn.mockClear();
-      for (const id of ids) changes.session(id, cwd);
+      changes.session('bad', cwd);
+      changes.flush();
+      expect(frames.pop()).toMatchObject({ dirs: [cwd], items: [] });
+      for (const id of ids.filter(id => id !== 'bad')) changes.session(id, cwd);
       changes.flush();
       const pushed = frames.at(-1)!.items;
       expect(warn).not.toHaveBeenCalled();
       const rows = await sessions.list(cwd);
       expect(warn).toHaveBeenCalledOnce();
       expect(rows).toHaveLength(ids.length);
-      expect(pushed).toStrictEqual(ids.map(id => rows.find(r => r.id === id)));
-      return Object.fromEntries(pushed.map(row => [row.id, row.phase]));
+      expect(pushed).toStrictEqual(ids.filter(id => id !== 'bad').map(id => rows.find(r => r.id === id)));
+      expect(pushed.find(r => r.id === 'stop')?.actionableStop).toBe(true);
+      return Object.fromEntries(rows.map(row => [row.id, row.phase]));
     };
     expect(await check()).toEqual(expected);
     vi.spyOn(store, 'directoryInputs').mockImplementation(() => { throw Error('unavailable'); });
     await sessions.list(cwd);
-    expect(await check()).toEqual({ ...expected, isolated: 'idle', queue: 'idle', held: 'idle' });
+    changes.session('held', cwd);
+    changes.flush();
+    expect(frames.pop()?.items[0]?.phase).toBe('compacting');
   } finally { changes.dispose(); store.close(); }
 });
 
 async function watched(count = 2) {
   const { open, write, dots } = directoryFixture();
-  const { sessions } = open({ cachedPhase: id => dots.isRunning(id) ? 'running' : 'idle' });
+  const { sessions } = open({ phase: id => dots.isRunning(id) ? 'running' : 'idle' });
   const file = write('a', 0, [question('a')]);
   for (let i = 1; i < count; i++) write(String(i), 0, [question(String(i))]);
   expect(await sessions.list(cwd)).toHaveLength(count);
   const read = () => sessions.cachedSummary('a', cwd);
   const frames: SessionsChanged[] = [];
-  const changes = new SessionChanges(read, f => frames.push(f));
+  const changes = new SessionChanges(read, f => frames.push(f), undefined, sessions.cachedCwd);
   const stale = async () => {
-    await vi.waitFor(() => expect(typeof read()).toBe('function'), { interval: 2 });
+    await vi.waitFor(() => expect(read()?.verify).toBeTypeOf('function'), { interval: 2 });
     changes.session('a', cwd);
   };
   const append = async (n: number) => {
@@ -134,6 +172,26 @@ async function watched(count = 2) {
   };
   return { file, sessions, dots, changes, frames, append, stale };
 }
+
+it.each([true, false])('核验中再次标脏，移动时不发旧行，同目录现读：移动=%s', async moved => {
+  const { changes, frames, dots, append } = await watched();
+  await append(1);
+  changes.scope('pins');
+  const first = changes.flush();
+  changes.session('a', moved ? 'other' : cwd);
+  setTestRunning(dots, 'a', true);
+  await first;
+  expect(frames[0]).toMatchObject({ items: moved ? [] : [{ id: 'a', running: true }], scopes: ['pins'] });
+  await changes.flush();
+  expect(frames[1]).toMatchObject(moved ? { dirs: [cwd, 'other'], items: [] } : { items: [{ id: 'a', running: true }] });
+});
+
+it('同目录后读行失败时撤回已读行', () => {
+  const frames: SessionsChanged[] = [];
+  const changes = new SessionChanges(id => ({ read: () => id === 'a' ? row(id, cwd) : null }), f => frames.push(f));
+  changes.session('a', cwd); changes.session('b', cwd); changes.flush();
+  expect(frames).toMatchObject([{ items: [], dirs: [cwd] }]);
+});
 
 it('真实监听失效后只核验写过的 JSONL，发布最新标题、时间和状态', async () => {
   const { file, changes, frames, dots, append } = await watched();
@@ -163,13 +221,99 @@ it.each(['删除', '读取失败', '目录失效', '关闭'])('核验时%s', asy
   expect(frames).toMatchObject(mode === '关闭' ? [] : [{ items: [], dirs: [cwd] }]);
 });
 
-it('同目录另一条缺缓存时不启动单文件核验', async () => {
-  const verify = vi.fn(async () => row('a'));
+it.each(['重列', '扫描替换', '监听关闭', '核验又写入', '仅监听扰动'])('单文件核验期间%s', async mode => {
+  const { open, write } = directoryFixture();
+  const { sessions } = open();
+  const file = write('a', 0, [question('a')]);
+  const watchers: EventEmitter[] = [];
+  vi.spyOn(fs, 'watch').mockImplementation(((_dir: string, _opts: unknown, listener: (...args: unknown[]) => void) => {
+    const emitter = Object.assign(new EventEmitter(), { close() {} });
+    watchers.push(emitter.on('change', listener));
+    return emitter;
+  }) as typeof fs.watch);
+  await sessions.list(cwd);
+  const dirty = () => watchers.forEach(w => w.emit('change', 'change', 'a.jsonl'));
+  const read = () => sessions.cachedSummary('a', cwd);
   const frames: SessionsChanged[] = [];
-  const changes = new SessionChanges(id => id === 'a' ? verify : null, f => frames.push(f));
+  const changes = new SessionChanges(id => id === 'a' ? read() : {
+    read: () => row('b', 'other'),
+    verify: async () => {
+      // 热行准备完成后，另一行的核验让出执行权，期间扫描可能被淘汰或重新列出。
+      if (mode === '重列') await sessions.list(cwd);
+      else sessions.transcripts['cache'].delete(file);
+      return true;
+    },
+  }, f => frames.push(f));
+  changes.session('a', cwd);
+  if (mode === '重列' || mode === '扫描替换') {
+    changes.session('b', 'other');
+    await changes.flush();
+    expect(frames).toMatchObject([{ dirs: [cwd], items: [{ id: 'b' }] }]);
+    return;
+  }
+  dirty();
+  const scan = vi.spyOn(sessions.transcripts as any, 'scanFile');
+  const stat = fs.promises.stat;
+  vi.spyOn(fs.promises, 'stat').mockImplementationOnce(async path => {
+    const result = await stat(path);
+    if (mode === '监听关闭') watchers.forEach(w => w.emit('close'));
+    if (mode === '核验又写入') await fs.promises.appendFile(file, '\n');
+    if (mode === '核验又写入' || mode === '仅监听扰动') dirty();
+    return result;
+  });
+  await changes.flush();
+  if (mode === '监听关闭') {
+    expect(read()).toBeNull();
+    expect(scan).not.toHaveBeenCalled();
+  }
+  expect(frames).toMatchObject(mode === '仅监听扰动' ? [{ dirs: [], items: [{ id: 'a' }] }] : [{ dirs: [cwd], items: [] }]);
+});
+
+it.each(['又写入', '清空'])('核验完成到读取之间%s，不发布旧内容，下一批推出新内容', async mode => {
+  const { open, write } = directoryFixture();
+  const { sessions } = open();
+  const watchers: EventEmitter[] = [];
+  vi.spyOn(fs, 'watch').mockImplementation(((_dir: string, _opts: unknown, listener: (...args: unknown[]) => void) => {
+    const emitter = Object.assign(new EventEmitter(), { close() {} });
+    watchers.push(emitter.on('change', listener));
+    return emitter;
+  }) as typeof fs.watch);
+  const dirty = () => watchers.forEach(w => w.emit('change', 'change', 'a.jsonl'));
+  const file = write('a', 0, [question('a')]);
+  await sessions.list(cwd);
+  if (mode === '清空') write('a', 0, [{ type: 'custom-title', customTitle: '空标题' }]);
+  dirty();
+  const frames: SessionsChanged[] = [];
+  let once = true;
+  const changes = new SessionChanges(() => {
+    const prepared = sessions.cachedSummary('a', cwd)!;
+    if (!once) return prepared;
+    once = false;
+    return { read: prepared.read, verify: async signal => {
+      const ok = await prepared.verify!(signal);
+      if (mode === '又写入') {
+        await fs.promises.appendFile(file, JSON.stringify({ type: 'custom-title', customTitle: '新标题2' }) + '\n');
+        dirty();
+      }
+      return ok;
+    } };
+  }, f => frames.push(f));
+  changes.session('a', cwd);
+  await changes.flush();
+  expect(frames).toMatchObject([{ items: [], dirs: [cwd] }]);
+  if (mode === '清空') return;
+  changes.session('a', cwd);
+  await changes.flush();
+  expect(frames[1]).toMatchObject({ items: [{ title: '新标题2' }], dirs: [] });
+});
+
+it('同目录另一条缺缓存时不启动单文件核验', () => {
+  const verify = vi.fn(async () => true);
+  const frames: SessionsChanged[] = [];
+  const changes = new SessionChanges(id => id === 'a' ? { verify, read: () => row(id) } : null, f => frames.push(f));
   changes.session('a', cwd);
   changes.session('cold', cwd);
-  await changes.flush();
+  expect(changes.flush()).toBeUndefined();
   expect(verify).not.toHaveBeenCalled();
   expect(frames).toMatchObject([{ items: [], dirs: [cwd] }]);
 });
@@ -181,7 +325,7 @@ it('读期间再次标脏进入下一批，按实际发布顺序发序', async (
   let value = 0;
   const changes = new SessionChanges(id => {
     const title = String(++value);
-    return async () => { if (title === '1') await wait; return { ...row(id), title }; };
+    return { verify: async () => { if (title === '1') await wait; return true; }, read: () => ({ ...row(id), title }) };
   }, f => frames.push(f));
   changes.session('a', cwd);
   const first = changes.flush();
@@ -200,12 +344,12 @@ it('慢文件超时只校正相关目录，跨批未完成核验不超过四个'
   const wait = new Promise<void>(resolve => { release = resolve; });
   const frames: SessionsChanged[] = [];
   let running = 0, peak = 0;
-  const changes = new SessionChanges((id, dir) => async () => {
+  const changes = new SessionChanges((id, dir) => ({ read: () => row(id, dir), verify: async () => {
     peak = Math.max(peak, ++running);
     if (id !== 'fast') await wait;
     running--;
-    return row(id, dir);
-  }, f => frames.push(f));
+    return true;
+  } }), f => frames.push(f));
   for (const id of ['1', '2', '3', 'fast', '4', '5']) changes.session(id, id === 'fast' ? '1' : id);
   await changes.flush();
   changes.session('6', '6');
@@ -240,7 +384,7 @@ it('1000 行目录刚写过：交替测单行发布和目录查询，含 JSON �
 
 it('热目录 20 条一批发布计时（包含序列化）', async () => {
   const { open, write } = directoryFixture();
-  const { sessions } = open({ cachedPhase: () => 'idle' });
+  const { sessions } = open({ phase: () => 'idle' });
   vi.spyOn(fs, 'watch').mockImplementation(() => Object.assign(new EventEmitter(), { close() {} }) as fs.FSWatcher);
   for (let i = 0; i < 20; i++) write(String(i), 0, [question(String(i))]);
   await sessions.list(cwd);
@@ -258,10 +402,11 @@ it('热目录 20 条一批发布计时（包含序列化）', async () => {
   expect(count).toBe(10000);
 });
 
-it('热目录发布不读文件、标题库、账号或协作库；标题写入后无需等转录镜像', async () => {
+it('热发布不读文件，按发出时的标题、账号、缺失和互动取值', async () => {
   const { open, write } = directoryFixture();
-  const accountOf = vi.fn(() => 'default'), hasTalk = vi.fn(() => true);
-  const { sessions } = open({ cachedPhase: () => 'waiting-env', accountOf, hasTalk });
+  const accountOf = vi.fn(() => 'a'), hasTalk = vi.fn(() => false), accountMissingOf = vi.fn(() => false);
+  const isDeleted = vi.fn(() => false), isDraft = vi.fn(() => false);
+  const { sessions } = open({ pins: runningPins(cwd, 'hot'), phase: () => 'waiting-env', accountOf, hasTalk, accountMissingOf, isDeleted, isDraft, actionableStop: () => true });
   write('hot', 0, [question('hot')]);
   expect(sessions.cachedSummary('hot', cwd)).toBeNull();
   // Windows 的读操作也可能报告 change；本例固定监听版本，单独验证发布路径。
@@ -269,7 +414,8 @@ it('热目录发布不读文件、标题库、账号或协作库；标题写入�
   expect(await sessions.list(cwd)).toMatchObject([{ id: 'hot' }]);
   expect(sessions.cachedCwd('hot')).toBe(cwd);
   sessions.transcripts.titles.save('hot', cwd, '手动标题', 'manual');
-  const reads = [accountOf.mockClear(), hasTalk.mockClear(), vi.spyOn(sessions.transcripts.titles, 'lookup'),
+  accountOf.mockReturnValue('b'); hasTalk.mockReturnValue(true); accountMissingOf.mockReturnValue(true);
+  const reads = [
     vi.spyOn(fs, 'readFileSync'), vi.spyOn(fs, 'statSync'), vi.spyOn(fs, 'readdirSync'), vi.spyOn(fs.promises, 'stat'),
     vi.spyOn(fs.promises, 'open'), vi.spyOn(fs.promises, 'readdir'), vi.spyOn(fs.promises, 'readFile')];
   const frames: SessionsChanged[] = [];
@@ -278,5 +424,14 @@ it('热目录发布不读文件、标题库、账号或协作库；标题写入�
   changes.flush();
   const counts = reads.map(r => r.mock.calls.length);
   expect(counts.every(n => !n)).toBe(true);
-  expect(frames).toMatchObject([{ dirs: [], items: [{ id: 'hot', title: '手动标题', phase: 'waiting-env', talk: true, account: 'default' }] }]);
+  expect(frames).toMatchObject([{ dirs: [], items: [{ id: 'hot', title: '手动标题', phase: 'waiting-env', talk: true, account: 'b', accountMissing: true, actionableStop: true }] }]);
+  vi.spyOn(sessions, 'locate').mockResolvedValueOnce(null);
+  expect(await sessions.pins()).toMatchObject([{ id: 'hot', title: '', actionableStop: true, account: 'b', accountMissing: true }]);
+  expect(sessions.cachedSummary('hot', 'other')).toBeNull();
+  for (const hidden of [isDeleted, isDraft]) {
+    hidden.mockReturnValue(true);
+    changes.session('hot', cwd); changes.flush();
+    expect(frames.at(-1)).toMatchObject({ dirs: [cwd], items: [] });
+    hidden.mockReturnValue(false);
+  }
 });

@@ -307,7 +307,7 @@ it.each(['登记返回', '通知落盘', '写完成前'])('%s重新核实原件�
     const register = flow['registerTarget'].bind(flow);
     vi.spyOn(flow as unknown as { registerTarget: typeof register }, 'registerTarget').mockImplementation(async (...params) => {
       const result = await register(...params);
-      cases.find(c => c.id === params[0])!.inject();
+      cases.find(c => c.id === params[1])!.inject();
       return result;
     });
   } else if (point === '写完成前') {
@@ -333,7 +333,7 @@ it('接管后受理证据消失，不重投也不确认', async () => {
   h.manager['cwdOf'].set(source, h.cwd);
   const saved = handoffs.prepare(handoffs.begin(source, 'r'), 'note', target, 't')!;
   accepted(h, saved);
-  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(h.manager.entries, 'session');
   const take = h.manager.coordinator.takeFlow.bind(h.manager.coordinator);
   vi.spyOn(h.manager.coordinator, 'takeFlow').mockImplementationOnce((...params) => {
     handoffs['db'].prepare('DELETE FROM delivery_receipts WHERE s=?').run(saved.targetS);
@@ -355,7 +355,7 @@ it('delivered 无受理证据不占用、不确认，跨宿主只提示一次并
   for (let i = 0; i < 3; i++) {
     const { handoffs } = h.dual.local;
     h.manager['cwdOf'].set(source, h.cwd);
-    const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(h.manager.entries, 'session');
     const unread = vi.spyOn(h.dots, 'markUnread');
     expect.soft(handoffs.occupied().has(source)).toBe(false);
     await h.mainMailbox.start();
@@ -409,7 +409,7 @@ it.each(['登记', '确认', '创建通知', '目录'] as const)('已受理后%s
     if (point === '登记' && id === saved.targetS) db.prepare('SELECT * FROM missing_table');
     return get(id, key);
   });
-  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(h.manager.entries, 'session');
   if (point === '创建通知') vi.spyOn(h.manager.handoffs['p'], 'created').mockImplementationOnce(() => { throw Error('通知失败'); });
   if (point === '确认') db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
   await h.mainMailbox.start();

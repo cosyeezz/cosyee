@@ -4,7 +4,7 @@ import path from 'node:path';
 import { BUILTIN_PRICES, COSYEE_USAGE_SUBTYPE, type CachePoint, type DelegateNotification, ZERO_COST, addCost, cosyeeUsageEvent, isCosyeeUsageEvent, parseDelegateNotification, requestCost, uncachedCost } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
-import { DelegateJobs, type DelegateProgressNotice } from './delegate/jobs.js';
+import { DelegateJobs, type DelegateProgressNotice } from './delegate/jobsFixture.js';
 import { delegateToolId } from './delegate/progress.js';
 import { DelegateRecorder } from './delegate/recordFixture.js';
 import { ClaudeUsageAdapter } from './delegate/usage/claudeUsage.js';
@@ -281,7 +281,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
       path.join(subDir, 'agent-n1.jsonl'),
       [
         JSON.stringify({
-          type: 'assistant',
+          type: 'assistant', timestamp: new Date(1000).toISOString(),
           message: {
             id: 'msg_n1',
             model: 'claude-sonnet-4-5-20250929',
@@ -290,7 +290,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
           },
         }),
         JSON.stringify({
-          type: 'assistant',
+          type: 'assistant', timestamp: new Date(1100).toISOString(),
           message: {
             id: 'msg_n1',
             model: 'claude-sonnet-4-5-20250929',
@@ -303,16 +303,23 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
 
     const recorder = new DelegateRecorder(recDir);
     // 源会话里的 codex 委派（有 jobs.json + ids 映射；同 id 两条事件后到覆盖）
+    fs.appendFileSync(path.join(subDir, 'agent-n1.jsonl'), JSON.stringify({ type: 'assistant', timestamp: new Date(3000).toISOString(),
+      message: { id: 'msg_n1', usage: { input_tokens: 9000, output_tokens: 900 } } }) + '\n');
     const convCodex = 'dlg_aaaaaaaaaaaaaaaaaaaaaaaa';
-    await recorder.saveId(convCodex, { backend: 'codex', agent: 'code-reviewer', cwd, createdAt: 1 }, SRC_SID);
+    recorder.createId(convCodex, { backend: 'codex', agent: 'code-reviewer', cwd, createdAt: 1 }, SRC_SID);
     await recorder.saveJobs(SRC_SID, {
       jobs: [{ conversationId: convCodex, toolUseId: 'toolu_dlg_codex', description: 'review', agent: 'code-reviewer', background: true, state: 'done', startedAt: 1 }],
       pendingNotifications: [],
     });
     recorder.write(SRC_SID, [
-      cosyeeUsageEvent('toolu_dlg_codex', { id: 'codex:t1:turn1:1', turn: 0, input: 500, create: 0, read: 500, rate: 50, output: 10, model: 'gpt-5.4', tools: ['agy_toolu_dlg_codex_c1'] }, 272000),
+      cosyeeUsageEvent('toolu_dlg_codex', { at: 1000, id: 'codex:t1:turn1:1', turn: 0, input: 500, create: 0, read: 500, rate: 50, output: 10, model: 'gpt-5.4', tools: ['agy_toolu_dlg_codex_c1'] }, 272000),
       // 同 id 重发：更新 output 与 tools
-      cosyeeUsageEvent('toolu_dlg_codex', { id: 'codex:t1:turn1:1', turn: 0, input: 500, create: 0, read: 500, rate: 50, output: 80, model: 'gpt-5.4', tools: ['agy_toolu_dlg_codex_c2'] }, 272000),
+      cosyeeUsageEvent('toolu_dlg_codex', { at: 2000, id: 'codex:t1:turn1:1', turn: 0, input: 500, create: 0, read: 500, rate: 50, output: 80, model: 'gpt-5.4', tools: ['agy_toolu_dlg_codex_c2'] }, 272000),
+    ]);
+
+    for (const tid of ['toolu_dlg_codex', 'new_delegate']) recorder.write(SRC_SID, [
+      cosyeeUsageEvent(tid, { id: 'codex:t1:turn1:1', at: 3000, turn: 0, input: 8000, output: 800, create: 0, read: 0, rate: 0 }),
+      cosyeeUsageEvent(tid, { id: 'late', at: 3001, turn: 0, input: 7000, create: 0, read: 0, rate: 0 }),
     ]);
 
     // 分支会话里的 agy 委派（没有 jobs.json：agentId 回退 toolUseId，source 从 point.id 前缀推算）
@@ -325,14 +332,16 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     const sessions = testSessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
       isDeleted: () => false,
       pinKind: () => null,
-      forkSrcOf: (sid) => (sid === FORK_SID ? SRC_SID : null),
+      forkOf: (sid) => sid === FORK_SID ? { src: SRC_SID, at: 3000, until: 2000 } : undefined,
       delegateEntries: (sid, tid) => recorder.read(sid, tid),
-      delegateUsages: (sid) => recorder.listUsage(sid),
+      delegateUsages: (sid, until) => recorder.listUsage(sid, until),
     });
 
     onTestFinished(() => sessions.transcripts.titles.close());
     const items = await sessions.subagentCosts(FORK_SID, cwd, BUILTIN_PRICES);
     expect(items).toHaveLength(3);
+    expect((await sessions.usage(FORK_SID, cwd)).subs.total.input).toBe(3500);
+    expect(JSON.stringify(items)).not.toContain(convCodex);
 
     // 1. 原生子代理（从源会话继承）：source='native'，points 合并了 tu_1 / tu_2，output 取 150
     const nat = items.find((i) => i.agentId === 'n1')!;
@@ -353,7 +362,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     // 2. 源会话里的 codex 委派：去重后 1 条请求，source='codex'，agentType='code-reviewer'
     const cdx = items.find((i) => i.toolUseId === 'toolu_dlg_codex')!;
     expect(cdx).toMatchObject({
-      agentId: convCodex,
+      agentId: 'toolu_dlg_codex',
       toolUseId: 'toolu_dlg_codex',
       agentType: 'code-reviewer',
       source: 'codex',

@@ -20,17 +20,17 @@ import type { DelegateIdRecord } from './record.js';
 import { effectiveFailure, judgeResult, TurnRecovery } from './recovery.js';
 import { prepareResume, switchCandidates } from './resumeRouting.js';
 import { modelForAccount, groupLabel } from './routes.js';
-import { type DelegateRouting, parentAccountId, runDefaults, runPolicy } from './routing.js';
+import { type DelegateRouting, runDefaults, runPolicy } from './routing.js';
 import { runOptions } from './runOptions.js';
 import { injectSkills } from './skillInject.js';
-import { emitCompact, emitWarn, type ItemUpdates, type RunUpdates } from './updates.js';
+import { emitCompact, emitEvents, emitWarn, type ItemUpdates, type RunUpdates } from './updates.js';
 
 interface TurnHost {
   options: Pick<DelegateJobsOptions, 'run' | 'git' | 'onEvents' | 'quota' | 'sessionId' | 'accountKind' | 'useAccount' |
     'evolveEnabled' | 'authorizeSkill' | 'titleOf' | 'onKiroTurnEnd'>;
   persistence: Pick<DelegatePersistence, 'resolveIdRecord' | 'getId' | 'schedulePersist'>;
   routing: Pick<DelegateRouting, 'inferGroup' | 'checkUse' | 'checkResumeAccount' | 'effectiveRouteDeps' |
-    'switchAccount' | 'switchFallback' | 'updateRoutedAccount'>;
+    'retrySession' | 'switchAccount' | 'switchFallback' | 'updateRoutedAccount'>;
   updates: Pick<RunUpdates, 'route' | 'recordPrompt' | 'callbacks' | 'reconcileTools' | 'finish'>;
   retryDelaysMs: readonly number[];
   rateLimitMaxWaitMs: number;
@@ -82,7 +82,7 @@ function prepare(h: TurnHost, item: Item, data: Pick<Turn,
   const { progress, toolUseId } = job;
   const disallowed: string[] = [];
   for (const tool of job.agent.disallowedTools ?? []) if (!disallowed.includes(tool)) disallowed.push(tool);
-  const routed = initialIsNewSession ? (gen.hasInitialRouted ? gen.initialRouted ?? null : ctx.route?.(job.agent.name) ?? null) : null;
+  const routed = initialIsNewSession && !data.attach ? (gen.hasInitialRouted ? gen.initialRouted ?? null : ctx.route?.(job.agent.name) ?? null) : null;
   if (routed?.route) job.persistedRoute = routed.route;
   const recovery = new TurnRecovery({
     initialIsNewSession, requestedAccountId: gen.requestedAccountId, retryDelaysMs: h.retryDelaysMs,
@@ -93,7 +93,7 @@ function prepare(h: TurnHost, item: Item, data: Pick<Turn,
     routed, disallowed, recovery, quota: h.options.quota ?? delegateQuota,
     options: h.options, toolUseId, progress, now: h.now, ctxCwd: ctx.cwd, compactPhase: item.compact, compactFiredThisItem: false,
     markRunning: () => h.markRunning(job, gen), live: () => h.live(job, gen),
-    emit: events => { if (events.length && !h.disposed()) h.options.onEvents?.(events); },
+    emit: events => { if (!h.disposed()) emitEvents(h.options, events); },
   };
 }
 
@@ -103,24 +103,21 @@ function note(h: TurnHost, job: Job, text: string) {
   h.changed();
 }
 
-function optionsFor(h: TurnHost, t: Turn, tried: RunAttempt, caller: AttemptBrowserCaller, defaults: DelegateCtx['defaults']) {
+function optionsFor(h: TurnHost, t: Turn, tried: RunAttempt, caller: AttemptBrowserCaller, defaults: DelegateCtx['defaults'], pendingFallback?: string) {
   const { job, gen, ctx, rec, routed, cwd, isNewSession, attach } = t;
   const { options: o, routing } = h;
   const base = tried.runner;
-  if (!o.run && attach) {
-    const remote = ctx.backendFor?.('remote');
-    if (remote?.available()) tried.runner = remote;
-  } else if (!o.run && rec?.sessionId && rec.backend && rec.backend !== base.id) {
+  if (!o.run && !attach && rec?.sessionId && rec.backend && rec.backend !== base.id) {
     const orig = ctx.backendFor?.(rec.backend);
     if (!orig?.available()) {
       throw new BackendError(`创建该委派会话的后端（${rec.backend}）当前不可用，请新建委派`, rec.sessionId, rec.accountId);
     }
     tried.runner = orig;
   }
-  tried.group = routing.inferGroup(tried.runner.id, tried.accountId, routed?.group ?? rec?.group);
+  tried.group = routing.inferGroup(tried.runner.id, tried.accountId, rec?.sessionId ? rec.group : gen.binding?.group);
   tried.activate(gen);
   const { runner, backendId, group } = tried;
-  const { resolvedDefaults, fallbackEffort } = isNewSession
+  const { resolvedDefaults, fallbackEffort } = isNewSession && !attach
     ? runDefaults(job.agent, backendId, defaults, routed?.accountDefault === true)
     : { resolvedDefaults: undefined, fallbackEffort: undefined };
   const resume = !isNewSession && job.persistedRoute?.backend === backendId ? {
@@ -137,7 +134,15 @@ function optionsFor(h: TurnHost, t: Turn, tried: RunAttempt, caller: AttemptBrow
     job.fallbackNote = `${routeText(fallback.from)} 暂不可用（${fallback.reason}），已改用默认路线 ${target}`;
   }
   tried.effort = resolvedDefaults?.effort ?? fallbackEffort ?? resume?.effort ?? null;
-  const emitRoute = () => h.updates.route(t, tried, fallback);
+  // 后端可能在返回 Promise 前同步上报会话或模型；这次调用抛错后也不能补发。
+  let awaitingStart = !!fallback && !fallback.skipped;
+  const emitRoute = () => { if (!awaitingStart) h.updates.route(t, tried, fallback); };
+  const started = () => {
+    if (!awaitingStart || !t.live()) return;
+    if (pendingFallback) job.fallbackNote = pendingFallback;
+    awaitingStart = false;
+    emitRoute();
+  };
   emitRoute();
   const evolveCli = o.evolveEnabled?.() ? currentEvolveWrapper() : null;
   if (isNewSession && !attach) h.updates.recordPrompt(t, backendId, t.recordedCtx, evolveCli, !!o.authorizeSkill);
@@ -147,7 +152,7 @@ function optionsFor(h: TurnHost, t: Turn, tried: RunAttempt, caller: AttemptBrow
   } catch { /* 读失败不影响委派 */ }
   const opts: BackendRunOptions = {
     ...runOptions({
-      job, ctx, attempt: tried, rec, routed, cwd, prompt: t.prompt,
+      job, ctx, attempt: tried, rec, cwd, prompt: t.prompt,
       parentSessionId: o.sessionId, agentReadOnly: isReadOnlyAgent(job.agent), disallowedTools: t.disallowed,
       systemPrompt: agentSystemPrompt(job.restored ? resolveRecordedAgent(ctx, rec?.agent) : job.agent, evolveCli),
       defaults: resolvedDefaults, effort: fallbackEffort, resume, mcpServers: syncedMcp, attach,
@@ -157,10 +162,10 @@ function optionsFor(h: TurnHost, t: Turn, tried: RunAttempt, caller: AttemptBrow
       caller.onSession(tried, !!runPolicy(backendId)?.taskCallerFirst);
       t.markRunning();
       emitRoute();
-      h.recordBackendSession(job, tried.sessionId, accountId ?? gen.requestedAccountId, backendId, group);
+      h.recordBackendSession(job, tried.sessionId, accountId ?? opts.routeAccountId ?? gen.requestedAccountId, backendId, group);
     }),
   };
-  return { opts, emitRoute };
+  return { opts, emitRoute, started };
 }
 
 function beforeSend(h: TurnHost, t: Turn, tried: RunAttempt, opts: BackendRunOptions) {
@@ -170,7 +175,6 @@ function beforeSend(h: TurnHost, t: Turn, tried: RunAttempt, opts: BackendRunOpt
   if (h.options.useAccount && runner.id !== 'remote') {
     try {
       tried.use = h.routing.checkUse(job, runner.id, tried.accountId);
-      if (!opts.sessionId) opts.routeAccountId = tried.accountId;
     } catch {
       h.endGen(job, gen, { state: 'error', response: '', error: '委派账号不可用，请重新选择账号', conv: job.conversationId });
       return;
@@ -236,6 +240,7 @@ function accept(h: TurnHost, t: Turn, tried: RunAttempt, r: BackendResult, emitR
     h.endGen(job, gen, { state: 'error', response: '', error: '委派交接会话已变化', conv: job.conversationId });
     return 'stop';
   }
+  if (t.attach) r = { ...r, accountId: tried.accountId };
   if (r.accountId) tried.accountId = r.accountId;
   if (t.live()) {
     if (r.sessionId) gen.activeBackendSessionId = r.sessionId;
@@ -289,7 +294,7 @@ function failureAction(h: TurnHost, t: Turn, tried: RunAttempt, e: unknown) {
   const { job, gen, quota, routed } = t;
   const { backendId, group, quotaModel, ctl } = tried;
   if (inactive(h, t)) return 'stop';
-  const accountId = (e instanceof BackendError && e.accountId) || tried.accountId;
+  const accountId = (!t.attach && e instanceof BackendError && e.accountId) || tried.accountId;
   const saveSession = () => {
     if (e instanceof BackendError && e.sessionId) {
       if (job.gen === gen) gen.activeBackendSessionId = e.sessionId;
@@ -361,7 +366,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
     }
     first = false;
     const t = prepare(h, item, { job, gen, ctx, cwd, rec, attach, initialIsNewSession, recordedCtx, prompt });
-    if (!t.isNewSession && rec?.sessionId) {
+    if (!attach && !t.isNewSession && rec?.sessionId) {
       const plan = prepareResume({ job, gen, ctx, rec, prompt, originalPrompt: item.text, quota: t.quota, customRun: !!o.run }, routing, h.live);
       const ready = plan.kind === 'switch' ? plan.finish(await plan.pending) : plan;
       if (ready.kind === 'expired') return;
@@ -375,20 +380,22 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
       t.isNewSession = ready.isNewSession;
       if (ready.note !== null) note(h, job, ready.note);
     }
+    let pendingFallback: string | undefined;
     for (;;) {
       if (!t.live()) return;
       const { routed, rec } = t;
-      const base = routed?.backend ?? ctx.backend;
+      const base = gen.binding?.backend ?? ctx.backend;
       const defaults = routed ? routed.defaults : ctx.defaults;
-      const parent = parentAccountId(base.id, ctx);
-      const tried = new RunAttempt(base, rec?.sessionId ? rec.accountId ?? 'default'
-        : rec?.accountId ?? routed?.accountId ?? gen.slotAccountId ?? parent ?? 'default', rec?.sessionId ?? '');
+      const accountId = attach || !rec?.sessionId ? gen.binding?.accountId : rec.accountId;
+      if ((attach || (rec?.sessionId ? rec.backend : base.id) === 'remote') && !accountId?.trim()) {
+        throw new Error('远端委派缺少机器名');
+      }
+      const tried = new RunAttempt(base, accountId ?? 'default', rec?.sessionId ?? '');
       job.cur = tried.ctl;
-      tried.group = routing.inferGroup(tried.backendId, tried.accountId, routed?.group ?? rec?.group);
       const caller = new AttemptBrowserCaller(job, gen, o.sessionId);
       try {
         caller.begin();
-        const { opts, emitRoute } = optionsFor(h, t, tried, caller, defaults);
+        const { opts, emitRoute, started } = optionsFor(h, t, tried, caller, defaults, pendingFallback);
         const captured = beforeSend(h, t, tried, opts);
         if (captured === undefined) return;
         if (firstAttempt) {
@@ -401,7 +408,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
             if (events.length) {
               // 无会话暂停后可能重发，已显示的原项不再发用户事件。
               if (gen.sending) gen.sending.parts = item.parts.map(p => p.visible ? { ...p, visible: false } : p);
-              o.onEvents(events);
+              t.emit(events);
               if (!t.live()) return;
             }
           }
@@ -410,27 +417,51 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
             persistence.schedulePersist(true);
           }
         }
-        const r = await (o.run ? o.run(opts) : tried.runner.run(opts));
+        if (!persistence.getId(job.conversationId)) throw new Error('委派不存在');
+        const running = o.run ? o.run(opts) : tried.runner.run(opts);
+        if (typeof running?.then !== 'function') throw new Error('委派后端未返回 Promise');
+        pendingFallback = undefined;
+        try { started(); }
+        catch (e) {
+          // 已取得运行承诺，内部发布失败也要等后端退出再释放占用。
+          tried.ctl.abort();
+          try { await running; } catch { /* 保留发布错误 */ }
+          throw e;
+        }
+        const r = await running;
+        if (!persistence.getId(job.conversationId)) throw new Error('委派不存在');
         const result = accept(h, t, tried, r, emitRoute, captured);
         if (result === 'stop') return;
         delete gen.sending;
         if (result === 'next') continue turn;
         break;
       } catch (e) {
-        const action = failureAction(h, t, tried, e);
+        if (pendingFallback) {
+          pendingFallback = undefined;
+          t.recovery.discardUnstartedFallback();
+        }
+        let action = failureAction(h, t, tried, e);
         if (action === 'stop') return;
         if (action === 'next') { delete gen.sending; continue turn; }
         if (action.kind === 'retry') {
           gen.retries++;
           note(h, job, action.note);
           if (!await h.sleepAbortable(job, gen, action.waitMs)) return;
-          if (t.rec?.sessionId) {
-            routing.checkResumeAccount(tried.runner, t.rec.accountId ?? 'default');
+          t.rec = persistence.getId(job.conversationId) ?? t.rec;
+          const transfer = routing.retrySession(job, gen, ctx, tried.runner, t.rec);
+          if (transfer === 'unavailable') {
+            const from = gen.binding?.accountId ?? 'default';
+            const next = tried.group && t.recovery.nextAccount(tried.group, from, '账号不可用', '不可用',
+              g => switchCandidates(g, tried.backendId, tried.quotaModel, routing.effectiveRouteDeps(ctx, t.quota), routed?.route ?? job.persistedRoute));
+            if (!next) throw new Error('委派账号不可用，请重新选择账号');
+            action = { ...next, fromAccountId: from };
+          } else if (t.rec?.sessionId) {
+            if (transfer) t.rec = await transfer;
             t.isNewSession = false;
             t.prompt = continuationPrompt(action.reasonLabel);
           }
-        } else if (action.kind === 'account') {
-          gen.retries++;
+        } else if (action.kind === 'account') gen.retries++;
+        if (action.kind === 'account') {
           const sw = await routing.switchAccount({
             job, gen, ctx, runner: tried.runner, backendId: tried.backendId, group: action.group,
             fromAccountId: action.fromAccountId, toAccountId: action.accountId, rec: t.rec, reasonLabel: action.reasonLabel,
@@ -442,10 +473,18 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
           t.isNewSession = sw.isNewSession;
           t.routed = routing.updateRoutedAccount(routed, job.agent.name, action.accountId, action.route, action.deps);
           note(h, job, sw.note);
-        } else {
+        } else if (action.kind === 'fallback') {
           const fb = action.choice;
-          job.fallbackNote = action.note;
-          t.rec = routing.switchFallback(job, ctx, fb);
+          const switching = routing.switchFallback(job, gen, ctx, fb);
+          const waiting = `等待 ${fb.backend.id}/${fb.accountId} 的并发名额`;
+          if (job.retryAbort && t.live()) {
+            job.tail = job.queuedNote = waiting;
+            h.changed();
+          }
+          t.rec = await switching;
+          if (!t.live()) return;
+          if (job.queuedNote === waiting) job.queuedNote = null;
+          pendingFallback = action.note;
           t.routed = fb.own === undefined ? { ...fb, own: false } : fb;
           if (fb.route) job.persistedRoute = fb.route;
           t.isNewSession = true;

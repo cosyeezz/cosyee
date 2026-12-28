@@ -30,6 +30,7 @@ function setup() {
   const closed = vi.fn(() => false);
   const restartInterrupted = vi.fn(note('interrupt'));
   const persistence = {
+    owns: vi.fn(() => true),
     load: () => ({ jobs: [pj], pendingNotifications: [] }),
     resolveIdRecord: vi.fn(async (): Promise<DelegateIdRecord | null> => { events.push('id'); return rec; }),
     schedulePersist: vi.fn(() => { events.push('save:' + table.all.map(j => j.state).join(',')); }),
@@ -40,6 +41,31 @@ function setup() {
   });
   return { resume, table, events, pj, ctx, rec, options, drainControl, closed, start, restartInterrupted, persistence };
 }
+
+it.each([true, false])('启动半途抛错只中断本任务，接回=%s', async remote => {
+  const s = setup();
+  if (remote) s.options.getPendingRemoteTask = () => ({ peer: 'peer', sessionId: 'S' });
+  s.start.mockImplementationOnce(job => { job.state = 'running'; throw new Error('startup'); });
+  for (const id of ['one', 'two']) s.table.restore({ ...s.pj, conversationId: id }, false, false, undefined);
+  s.resume.resumePaused();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(s.start).toHaveBeenCalledTimes(2);
+  expect(s.table.all[0]).toMatchObject({ state: 'error', error: 'startup', endedAt: 5 });
+  expect(s.restartInterrupted).toHaveBeenCalledOnce();
+});
+
+it('恢复等待上下文时不启动，首次保存前已还原原轮实际路线', async () => {
+  const s = setup();
+  s.pj.runRoute = { backend: 'claude', accountId: 'aaaa', model: '实际模型' };
+  s.resume.restore();
+  expect(s.table.all[0]?.runRoute).toEqual(s.pj.runRoute);
+  await Promise.resolve();
+  expect(s.start).not.toHaveBeenCalled();
+  await Promise.resolve();
+  expect(s.start).toHaveBeenCalledOnce();
+  expect(s.table.all).toHaveLength(1);
+});
 
 it('取消排空先全部置为恢复中，合并一次落盘和推送，再按原次序读记录、续跑', async () => {
   const s = setup();
@@ -93,7 +119,7 @@ for (const stage of ['id', 'ctx']) {
 it.each(['远端无信箱记录', '缺任务', '分组变化', '账号变化', '后端变化', '技能未授权'])('%s 只中断一次，不重派或换号', async mode => {
   const s = setup();
   if (mode === '远端无信箱记录') s.rec.backend = 'remote';
-  if (mode === '缺任务' || mode === '技能未授权') s.persistence.resolveIdRecord.mockResolvedValue(null);
+  if (mode === '缺任务' || mode === '技能未授权') delete s.rec.sessionId;
   if (mode === '缺任务') s.pj.prompt = ' ';
   if (mode.endsWith('变化')) s.pj.requestedAccountId = 'a';
   if (mode === '分组变化') s.pj.route!.group = 'api';
@@ -128,10 +154,18 @@ it('有信箱记录只接回远端一次，补齐离线机器', async () => {
     '原任务', s.ctx, expect.objectContaining({ attach: true, fromRestart: true, wasForeground: true, initialState: 'running' }));
 });
 
-it('无会话重新授权读取技能，不用旧正文，按原提示跑', async () => {
+it('即使有原提示也不恢复无归属快照', async () => {
+  const s = setup();
+  s.persistence.owns.mockReturnValue(false);
+  s.resume.restore();
+  expect(s.table.all).toHaveLength(0);
+  expect(s.start).not.toHaveBeenCalled();
+});
+
+it('已有归属但未建后端会话时重新授权读取技能，不用旧正文，按原提示跑', async () => {
   const s = setup();
   s.pj.skills = ['skill'];
-  s.persistence.resolveIdRecord.mockResolvedValue(null);
+  delete s.rec.sessionId;
   s.options.authorizeSkill = vi.fn(() => 'new');
   vi.spyOn(skills, 'resolveDelegateSkills').mockImplementation(([name], o) => ({
     skills: [{ name: name!, dir: 'dir', body: '新正文', capabilityVersion: o.authorize?.(name!, o.cwd) }], unknown: [],

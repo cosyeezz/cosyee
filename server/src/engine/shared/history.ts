@@ -4,6 +4,11 @@ import { parseLine, type Json } from './jsonLines.js';
 import { AUTO_CONTINUE_TEXT, cachePointOf, pushCachePoint, splitSessionMsgs, stripHandoff, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
 import { stripSkillBlock } from './skillMention.js';
 
+export function branchTarget(e: Json, id: string) {
+  if (e.attachment?.type === 'queued_command' && e.attachment.source_uuid === id) return '插话不能作为分支起点';
+  return e.type === 'user' && e.uuid === id;
+}
+
 /** 去掉宿主附在用户消息里、只给模型看的部分（skill 正文、计划交接要求），还原用户原文 */
 export function stripAdded(text: string): string {
   return stripHandoff(stripSkillBlock(text));
@@ -719,6 +724,24 @@ function analyzeActive(active: IndexedEntry[]): ParsedHistory {
   return { active, turnOpeners, realTurnOpeners, totalTurns: turnOpeners.length, meta };
 }
 
+// 从目标所在的真实提问轮补到当前页，保证 prepend 后没有轮次空洞。
+export function locateHistoryTurns(parsed: ParsedHistory, target: string, before?: number) {
+  const { active, realTurnOpeners } = parsed;
+  const index = active.findIndex(({ entry, line }) =>
+    (before === undefined || line < before) && (
+      entry.uuid === target || entry.message?.id === target || entry.attachment?.source_uuid === target ||
+      (Array.isArray(entry.message?.content) && entry.message.content.some((block: Json) =>
+        block?.type === 'tool_use' && block.id === target))
+    ));
+  if (index < 0) return;
+  let turns = 1;
+  for (const opener of realTurnOpeners) {
+    if (before !== undefined && active[opener]!.line >= before) break;
+    if (opener > index) turns++;
+  }
+  return turns;
+}
+
 /**
  * 切出一页历史：
  * - turns='all'：返回 before 之前全部条目（startIdx=0，hasMore=false）；
@@ -941,7 +964,9 @@ export function filterHistoryPage(lines: string[], opts: HistorySliceOptions): H
 
 // ───────────── 会话悬浮详情统计 ─────────────
 
+interface DetailOptions { fullReply?: boolean; replyTo?: string; continuations?: string[] }
 interface DetailNode {
+  opensTurn?: boolean;
   uuid: string | null;
   parent: string | null;
   logical: string | null;
@@ -991,7 +1016,7 @@ function queuedUserText(e: Json): string | null {
 export class DetailScan {
   private entries: DetailNode[] = [];
 
-  constructor(private readonly opts: { fullReply?: boolean } = {}) {}
+  constructor(private readonly opts: DetailOptions = {}) {}
 
   push(line: string): void {
     // 元数据行以 {"type":" 开头，直接跳过省掉大行的 JSON.parse；保留链回溯可能用到的 attachment
@@ -1073,6 +1098,13 @@ export class DetailScan {
       ...(replyFull !== undefined ? { replyFull } : {}),
       model,
     };
+    // 回传边界不按展示文本过滤：纯图片、与系统提示同文的普通输入也开轮。
+    if (this.opts.replyTo && type === 'user' && !e.isMeta && !e.isCompactSummary && e.steer !== true &&
+        e.mode !== 'next' && e.origin !== 'continue' && e.meta?.origin !== 'continue') {
+      const blocks = e.message?.content;
+      const toolResult = Array.isArray(blocks) && blocks.length > 0 && blocks.every(b => b?.type === 'tool_result');
+      node.opensTurn = !toolResult && (!uuid || !this.opts.continuations?.includes(uuid));
+    }
     if (toolIds) node.toolIds = toolIds;
     if (anonTools > 0) node.anonTools = anonTools;
     if (typeof e.gitBranch === 'string' && e.gitBranch) {
@@ -1162,7 +1194,9 @@ export class DetailScan {
     const seenTools = new Set<string>();
     let anonTools = 0;
 
+    let inTurn = !this.opts.replyTo;
     for (const n of this.activeEntries()) {
+      if (n.opensTurn) inTurn = n.uuid === this.opts.replyTo;
       if (n.ts !== null) {
         if (createdAt === null || n.ts < createdAt) createdAt = n.ts;
         if (lastMessageAt === null || n.ts > lastMessageAt) lastMessageAt = n.ts;
@@ -1176,8 +1210,8 @@ export class DetailScan {
         for (const id of n.toolIds) seenTools.add(id);
       }
       if (n.anonTools) anonTools += n.anonTools;
-      if (n.replyText !== null) lastReply = n.replyText;
-      if (n.replyFull !== undefined) lastReplyFull = n.replyFull;
+      if (inTurn && n.replyText !== null) lastReply = n.replyText;
+      if (inTurn && n.replyFull !== undefined) lastReplyFull = n.replyFull;
       if (n.model !== null) model = n.model;
       if (n.branch !== undefined) branch = n.branch;
       if (n.compactBoundary) contextTokens = null;
@@ -1201,7 +1235,7 @@ export class DetailScan {
 }
 
 /** 统计一批行的会话详情（测试 / 小文件用）。 */
-export function scanDetail(lines: string[], opts?: { fullReply?: boolean }): SessionDetail {
+export function scanDetail(lines: string[], opts?: DetailOptions): SessionDetail {
   const s = new DetailScan(opts);
   for (const l of lines) s.push(l);
   return s.result();

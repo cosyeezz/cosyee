@@ -37,6 +37,7 @@ import { groupSkillsBySource } from './skillGrouping';
 import './ContextPanel.css';
 
 export interface ContextPanelProps {
+  delegates?: readonly import('@cosyee/shared').DelegateJobInfo[];
   onCapabilities?: () => void;
   showClaudeControls?: boolean;
   usage: ContextUsage | null;
@@ -192,7 +193,7 @@ function shallowEqualProps(a: ContextPanelProps, b: ContextPanelProps): boolean 
 export const ContextPanel = memo(function ContextPanel({
   onCapabilities,
   showClaudeControls = true, usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId, featureSection, networkSection, enginePanel, resourcePanel,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, delegates, accounts, subagents, toolDraft, evolve, accountTrail, sessionId, featureSection, networkSection, enginePanel, resourcePanel,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -413,6 +414,7 @@ export const ContextPanel = memo(function ContextPanel({
 
         {/* 用量与花费：总花费与总处理量、每轮花费柱状图与主会话 / 子代理层级 */}
         <UsageSection
+          delegates={delegates}
           snapshot={sessionUsage}
           points={cache}
           turns={deferredTurns}

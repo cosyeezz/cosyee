@@ -77,10 +77,10 @@ export interface PersistedState {
   /** 未知引擎配置旁路保存，禁止进入运行时配置。 */
   unknownSessionConfigs?: Record<string, UnknownSessionConfig>;
   /**
-   * 分支（fork）出来的会话 → 它的来源会话：新会话 id -> { cwd, src, at }。
+   * 分支（fork）出来的会话 → 它的来源会话：新会话 id -> { cwd, src, at, until }。
    * 分支只复制主记录，子代理记录仍在来源会话的 <src>/subagents/ 下，打开分支点之前的子代理面板要顺着这条链去找。
    */
-  forks: Record<string, { cwd: string; src: string; at: number }>;
+  forks: Record<string, { cwd: string; src: string; at: number; until?: number }>;
   /** 按会话记录的回复关系：sessionId -> (回复消息 id -> 被回复的原文列表) */
   replies?: Record<string, ReplyMap>;
   /** 被关闭的内置工具名（全局）：启动会话时经 --settings permissions.deny 下发，运行中经 apply_flag_settings */
@@ -985,7 +985,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   }
   for (const [id, e] of entries(o.forks)) {
     if (!isSafeId(id) || !isSafeId(e.src) || e.src === id) continue;
-    s.forks[id] = { cwd: e.cwd as string, src: e.src, at: num(e.at, 0) };
+    s.forks[id] = { cwd: e.cwd as string, src: e.src, at: num(e.at, 0), until: num(e.until, 0) };
   }
   if (o.plans && typeof o.plans === 'object' && !Array.isArray(o.plans)) {
     for (const [sid, v] of Object.entries(o.plans as Record<string, unknown>)) {

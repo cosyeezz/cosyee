@@ -128,6 +128,12 @@ it('分叉在目标消息之前截断，改原生 ID，缺失锚点清理临时�
   expect(await fs.readFile(file, 'utf8')).toBe(source);
 });
 
+it('插话不能作为原生历史分支起点', async () => {
+  await fs.appendFile(file, '\n' + JSON.stringify({ type: 'attachment', attachment: { type: 'queued_command', source_uuid: 'steer' } }) + '\n');
+  await expect(fork('steer')).rejects.toMatchObject({ code: 'INVALID_ARGUMENT', message: '插话不能作为分支起点' });
+  expect(await fs.readdir(project)).toHaveLength(1);
+});
+
 it('换账号复用共享项目，目标未连接时拒绝，源历史不丢失', async () => {
   const m = { native: ref(), from: 'one', to: 'two', cwd };
   expect(await adapter.migrate!(m)).toEqual(ref());

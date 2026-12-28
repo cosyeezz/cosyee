@@ -1,3 +1,4 @@
+import { turnHasMessage } from '@cosyee/shared';
 import type {
   AccountRef, ConfigureSession, EngineContent, EngineSessionInfo, EngineType, OpenSession, ResourcePolicy,
 } from '@cosyee/shared';
@@ -146,8 +147,8 @@ export function canRestoreReadOnlyOnFailure(ctx: ReadOnlyRestoreContext): boolea
   } catch {
     return false;
   }
-  if (id && state.lastTurn?.messageIds.includes(id)) return true;
-  if (id && state.turn?.messageIds.includes(id)) return false;
+  if (id && turnHasMessage(state.lastTurn, id)) return true;
+  if (id && turnHasMessage(state.turn, id)) return false;
   if (id && state.queue.some((m) => m.messageId === id)) return false;
   if (ctx.sendState === 'sending' && !ctx.aborted) {
     // session.ts submit 先 await this.start() 再入队，启动失败时消息未入队也未投递；

@@ -83,6 +83,8 @@ interface FailureFacts {
   aborted: boolean;
 }
 
+type Candidates = (group: DelegateAccountGroup) => { ids: readonly string[]; route: SubagentRoute | null; deps?: RouteDeps };
+
 type Action =
   | { kind: 'retry'; waitMs: number; attempt: number; reasonLabel: string; note: string }
   | { kind: 'account'; accountId: string; group: DelegateAccountGroup; reasonLabel: string; route: SubagentRoute | null; deps?: RouteDeps }
@@ -110,13 +112,26 @@ export class TurnRecovery {
     if (turn.skipped) this.skipped = { reason: turn.skipped.reason, from: turn.skipped.from, to: 'default', skipped: true };
   }
 
+  discardUnstartedFallback(): void {
+    this.fellBack = undefined;
+  }
+
   get fallback(): Fallback | undefined {
     return this.fellBack ?? this.skipped;
   }
 
-  next(failure: ReturnType<typeof effectiveFailure>, facts: FailureFacts, candidates: (group: DelegateAccountGroup) => {
-    ids: readonly string[]; route: SubagentRoute | null; deps?: RouteDeps;
-  }): Action {
+  nextAccount(group: DelegateAccountGroup, accountId: string, message: string, reasonLabel: string,
+    candidates: Candidates) {
+    if (this.turn.requestedAccountId) return;
+    this.failedAccounts.set(accountId, message);
+    const { ids, route, deps } = candidates(group);
+    const nextAcc = ids.find((id) => !this.failedAccounts.has(id) && (!route?.model || modelForAccount(route, id, deps) !== null));
+    if (!nextAcc) return;
+    this.sameAccountRetries = 0;
+    return { kind: 'account' as const, accountId: nextAcc, group, reasonLabel, route, deps };
+  }
+
+  next(failure: ReturnType<typeof effectiveFailure>, facts: FailureFacts, candidates: Candidates): Action {
     const { agent, ctx, initialIsNewSession, requestedAccountId, retryDelaysMs } = this.turn;
     const { backend, accountId, group, tried, message } = facts;
     const { kind, label: reasonLabel } = failure;
@@ -132,14 +147,9 @@ export class TurnRecovery {
 
     const canSwitch = local && !requestedAccountId;
     const accountClass = kind === 'quota' || kind === 'auth' || retryable;
-    if (canSwitch && group && accountClass) {
-      this.failedAccounts.set(accountId, message);
-      const { ids, route, deps } = candidates(group);
-      const nextAcc = ids.find((id) => !this.failedAccounts.has(id) && (!route?.model || modelForAccount(route, id, deps) !== null));
-      if (nextAcc) {
-        this.sameAccountRetries = 0;
-        return { kind: 'account', accountId: nextAcc, group, reasonLabel, route, deps };
-      }
+    if (local && group && accountClass) {
+      const next = this.nextAccount(group, accountId, message, reasonLabel, candidates);
+      if (next) return next;
     }
 
     const notStarted = !tried.started && (!tried.sawText || facts.replyIsError);

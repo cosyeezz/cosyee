@@ -73,6 +73,14 @@ export class SessionEvents {
     return event;
   }
 
+  rewound(lastTurn: EngineSessionState['lastTurn'], usage: EngineSessionState['usage']) {
+    // 旧游标必须改读快照，不能重放已被截掉的轮末事件。
+    this.replay.clear();
+    this.state = { ...this.state, lastTurn, usage };
+    this.seq++;
+    this.wake();
+  }
+
   private wake() {
     for (const wake of this.waiting) wake();
     this.waiting.clear();

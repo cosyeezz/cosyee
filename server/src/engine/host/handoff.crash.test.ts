@@ -318,7 +318,7 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
   if (point !== 'edited' && point !== 'writeFail') f.clear();
   for (let i = 0; i < 2; i++) {
     const next = f.boot(snapshot, { manualMailbox: true });
-    const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(next.manager.entries, 'session');
     const first = vi.fn(), created = vi.fn();
     Object.assign(next.manager, { autoTitle: { first, stop() {} }, onSessionCreated: created });
     await next.mainMailbox.start();
@@ -354,8 +354,8 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
   const h = await hello();
   await start(h);
   await wrapping(h);
-  const send = h.manager.deliverSessionMessage.bind(h.manager);
-  vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async input => {
+  const send = h.manager.entries.session.bind(h.manager.entries);
+  vi.spyOn(h.manager.entries, 'session').mockImplementationOnce(async input => {
     await send(input);
     throw new Error('受理后异常');
   });
@@ -366,7 +366,7 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
   await h.close();
   f.clear();
   const next = f.boot(copy);
-  const delivery = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const delivery = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await finished(next, saved.targetS!);
   expect(delivery).not.toHaveBeenCalled();
@@ -384,7 +384,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
   if (point === 'diskLow' || point === 'readFail') {
     store['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN OLD.state!='writing' BEGIN SELECT RAISE(ABORT,'disk'); END");
     if (point === 'readFail') vi.spyOn(store, 'accepted').mockImplementation(() => { throw Error('read'); });
-    const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(h.manager.entries, 'session');
     f.release();
     await until(() => !shown(h));
     expect(active.info.state).toBe('failed');
@@ -392,7 +392,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
     expect(intent(h)).toBe('prepared');
     snapshot = f.crash();
   } else {
-    const copy = point === 'prepared' ? f.crashAt(store, 'prepare') : f.crashAt(h.manager, 'deliverSessionMessage', { before: true });
+    const copy = point === 'prepared' ? f.crashAt(store, 'prepare') : f.crashAt(h.manager.entries, 'session', { before: true });
     f.release();
     snapshot = await copy;
   }
@@ -401,7 +401,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
   for (let boot = 0; boot < 3; boot++) {
     const next = f.boot(snapshot, { manualMailbox: true });
     const saved = next.dual.local.handoffs.unfinished()[0]!;
-    const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(next.manager.entries, 'session');
     const unread = vi.spyOn(next.dots, 'markUnread');
     expect.soft(next.dual.local.handoffs.occupied().has(SID)).toBe(false);
     await next.mainMailbox.start();
@@ -440,14 +440,14 @@ it('投递尝试已提交、信箱还没收时断电：等用户重试原编号'
   const h = await hello();
   await start(h);
   await wrapping(h);
-  const copy = f.crashAt(h.manager, 'deliverSessionMessage', { before: true });
+  const copy = f.crashAt(h.manager.entries, 'session', { before: true });
   f.release();
   const snapshot = await copy;
   await h.close();
   f.clear();
   const next = f.boot(snapshot);
   const saved = next.dual.local.handoffs.unfinished()[0]!;
-  const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
   expect(send).not.toHaveBeenCalled();
@@ -461,7 +461,7 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   await wrapping(h);
   const active = h.manager.handoffs.active.get(SID)!;
   const db = h.dual.local.handoffs['db'];
-  const delivery = vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async () => {
+  const delivery = vi.spyOn(h.manager.entries, 'session').mockImplementationOnce(async () => {
     db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
     throw new Error('未受理');
   });
@@ -479,7 +479,7 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   await h.close();
   f.clear();
   const next = f.boot(copy);
-  const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
   expect(send).not.toHaveBeenCalled();
@@ -493,7 +493,7 @@ it('投递失败已告知后重启不自动投递，新回合后重新整理', a
   const h = await hello();
   await start(h);
   await wrapping(h);
-  vi.spyOn(h.manager, 'deliverSessionMessage').mockRejectedValueOnce(new Error('未能新建'));
+  vi.spyOn(h.manager.entries, 'session').mockRejectedValueOnce(new Error('未能新建'));
   f.release();
   await until(() => !shown(h) && intent(h) === 'prepared');
   const saved = h.dual.local.handoffs.unfinished()[0]!;
@@ -502,7 +502,7 @@ it('投递失败已告知后重启不自动投递，新回合后重新整理', a
   await h.close();
   f.clear();
   const next = f.boot(copy);
-  const deliver = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const deliver = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
   await until(() => !!next.dual.local.handoffs.unfinished()[0]?.notified);

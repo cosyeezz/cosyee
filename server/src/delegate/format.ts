@@ -47,10 +47,10 @@ export function planModeErr(agents: AgentScope): string {
 
 export const RESTART_ERROR = 'Interrupted because the service restarted';
 export const RESTART_SKILL_ERROR = '重启恢复失败：委派技能不可用或依赖缺失，未启动委派。';
-export const QUEUED_NOTE_REMOTE = (machine: string, n: number) => `排队中：远端 ${machine} 已达同时运行上限（${n} 个在运行）`;
-export const QUEUED_NOTE_ACCOUNT = (label: string, n: number) => `排队中：${label} 账号都已达同时运行上限（${n} 个在运行）`;
+export const QUEUED_NOTE_REMOTE = (machine: string, counts: string) => `排队中：远端 ${machine} 已达同时运行上限（${counts}）`;
+export const QUEUED_NOTE_ACCOUNT = (label: string, counts: string) => `排队中：${label} 账号都已达同时运行上限（${counts}）`;
 export const RESTART_NOTIFY_TEXT =
-  'The delegate was interrupted because the service restarted. Check what it already changed, then continue it with delegate_send if needed.';
+  'The delegate was interrupted because the service restarted. Check what it already changed, then continue it with delegate_send in the creating parent session if needed.';
 export const RESTART_RESUME_PROMPT = '服务重启打断了执行，请检查当前进度并从中断处继续完成原任务。';
 export const FG_RESTART_PAUSE_TEXT = '委派因服务重启暂停，重启后会在后台续跑，完成后通知。';
 export const DRAINING_REJECT_TEXT = '服务即将重启，重启后再试。';
@@ -194,7 +194,7 @@ export function unsentMessages(dropped: readonly string[]): string {
 
 export function handbackFooter(conv: string | null, stats?: RunStats, files?: readonly string[]): string {
   const lines: string[] = [];
-  if (conv) lines.push(`conversation_id: ${conv} (use delegate_send to continue this conversation)`);
+  if (conv) lines.push(`conversation_id: ${conv} (use delegate_send only in the creating parent session)`);
   if (files && files.length > 0) lines.push(`files_changed: ${formatFilesChanged(files)}`);
   if (stats?.fallback) lines.push(`fallback: ${stats.fallback}`);
   if (stats?.dropped?.length) lines.push(unsentMessages(stats.dropped));

@@ -201,6 +201,7 @@ export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number
   job.state = o.initialState ?? 'running';
   job.background = o.background;
   job.fromRestart = o.fromRestart === true;
+  if (!o.fromRestart) delete job.runRoute;
   job.wasForeground = o.fromRestart === true ? o.wasForeground === true : false;
   job.ctx = ctx;
   // 新任务显式指定的目录已写进 job.cwd；没指定（或还没设）才用主会话目录

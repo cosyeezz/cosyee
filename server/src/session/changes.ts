@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import type { AccountBatch } from './index.js';
 import type { SessionScope, SessionsChanged, SessionSummary } from '@cosyee/shared';
 
 const epoch = randomUUID();
 let seq = 0;
 
-type Verify = (signal: AbortSignal) => Promise<SessionSummary | null>;
+type Prepared = { read(accounts: AccountBatch): SessionSummary | null; verify?(signal: AbortSignal): Promise<boolean> };
 const concurrency = 4;
 const budgetMs = 100;
 
@@ -19,7 +20,7 @@ export class SessionChanges {
   private running = 0;
 
   constructor(
-    private readonly read: (id: string, cwd: string) => SessionSummary | null | Verify,
+    private readonly prepare: (id: string, cwd: string) => Prepared | null,
     private readonly publish: (frame: SessionsChanged) => void,
     private readonly schedule = (run: () => void, ms: number) => {
       const timer = setTimeout(run, ms).unref();
@@ -71,8 +72,7 @@ export class SessionChanges {
     this.dirty = new Map();
     this.dirs = new Set();
     this.scopes = new Set();
-    const items: SessionSummary[] = [];
-    const jobs: { cwd: string; verify: Verify }[] = [];
+    const jobs: { id: string; cwd: string; prepared: Prepared }[] = [];
     const fallback = (cwd: string) => {
       if (cwd) dirs.add(cwd);
       else for (const scope of ['pins', 'stage', 'deleted', 'workspaces'] as const) scopes.add(scope);
@@ -81,18 +81,33 @@ export class SessionChanges {
       if (dirs.has(cwd)) continue;
       if (dirty.size > 20) { fallback(cwd); continue; }
       try {
-        const row = this.read(id, cwd);
-        if (typeof row === 'function') jobs.push({ cwd, verify: row });
-        else if (row) items.push(row);
+        const prepared = this.prepare(id, cwd);
+        if (prepared) jobs.push({ id, cwd, prepared });
         else fallback(cwd);
       } catch { fallback(cwd); }
     }
-    const send = (ready = items.filter(row => !dirs.has(row.cwd))) => {
-      if (this.disposed || !(items.length || dirs.size || scopes.size)) return;
+    const pending = new Set(jobs.filter(job => job.prepared.verify && !dirs.has(job.cwd)));
+    const send = () => {
+      if (this.disposed) return;
+      // 文件核验全部结束后才同步取事实，不能把等待前的旧行发给网页。
+      const items: SessionSummary[] = [];
+      const accounts: AccountBatch = { states: new Map() };
+      for (const job of jobs) {
+        const next = this.dirty.get(job.id);
+        if (next && next !== job.cwd) continue;
+        if (pending.has(job) || dirs.has(job.cwd)) continue;
+        try {
+          const row = job.prepared.read(accounts);
+          if (row) items.push(row);
+          else fallback(job.cwd);
+        } catch { fallback(job.cwd); }
+      }
+      const ready = items.filter(row => !dirs.has(row.cwd));
+      for (const job of pending) fallback(job.cwd);
+      if (!ready.length && !dirs.size && !scopes.size) return;
       this.publish({ t: 'sessions.changed', epoch, seq: ++seq,
         items: ready, dirs: [...dirs], scopes: [...scopes] });
     };
-    const pending = new Set(jobs.filter(job => !dirs.has(job.cwd)));
     if (!pending.size) return send();
     const controller = this.checking = new AbortController();
     const { signal } = controller;
@@ -104,10 +119,7 @@ export class SessionChanges {
         if (dirs.has(job.cwd)) { pending.delete(job); continue; }
         this.running++;
         try {
-          const row = await job.verify(signal);
-          if (signal.aborted) return;
-          if (row) items.push(row);
-          else fallback(job.cwd);
+          if (!await job.prepared.verify!(signal) && !signal.aborted) fallback(job.cwd);
         } catch { if (!signal.aborted) fallback(job.cwd); }
         finally { this.running--; if (!signal.aborted) pending.delete(job); }
       }
@@ -116,12 +128,7 @@ export class SessionChanges {
     const timeout = setTimeout(() => controller.abort(), budgetMs);
     const stopped = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
     const workers = Array.from({ length: Math.min(pending.size, concurrency - this.running) }, worker);
-    this.publishing = Promise.race([Promise.all(workers), stopped]).then(() => {
-      // 只有超时才允许目录与已就绪行并存，不让慢文件拖住同目录的其他行。
-      const ready = items.filter(row => !dirs.has(row.cwd));
-      for (const job of pending) fallback(job.cwd);
-      send(ready);
-    }).finally(() => {
+    this.publishing = Promise.race([Promise.all(workers), stopped]).then(send).finally(() => {
       clearTimeout(timeout);
       this.checking = undefined;
       this.publishing = undefined;

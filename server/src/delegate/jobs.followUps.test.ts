@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { BackendRunOptions, DelegateBackend } from './backend.js';
 import { RESTART_RESUME_PROMPT, STEER_PREFIX } from './format.js';
 import { JobTable } from './job.js';
-import { DelegateJobs, type DelegateJobsOptions } from './jobs.js';
+import { DelegateJobs, type DelegateJobsOptions } from './jobsFixture.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { WorkspaceLimiter } from './limiter.js';
 import { toPersistedJob } from './persistence.js';
@@ -45,6 +45,7 @@ function make(overrides: DelegateJobsOptions = {}, pj = saved) {
   const ctx: DelegateCtx = { backend, cwd: '/work', agents: { configDir: '', cwd: '/work', disabled: [] } };
   const jobs = new DelegateJobs({
     limiter: new WorkspaceLimiter(), quota: new QuotaMemory(), git: async () => '', onFinish: vi.fn(),
+    ids: { saveId: async () => {}, readId: async () => ({ backend: backend.id, agent: pj.agent, cwd: ctx.cwd, createdAt: 1 }) },
     resolveResumeCtx: () => ctx, persist: { load: () => ({ jobs: [pj], pendingNotifications: [] }), save: async () => {} },
     ...overrides,
   });

@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AUTO_CONTINUE_TEXT, formatDelegateNotification, MAIN_ENGINES, MAIN_ENGINE_IDS, type MainEngineId, type CompressionProgress, type EngineCompaction } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
-import { DelegateJobs } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobsFixture.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { notSent, type DriverEvent } from '../contract.js';
 import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
@@ -19,6 +19,9 @@ const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const config = { model: 'one', effort: 'default' } as const;
+function acceptNotice(h: Awaited<ReturnType<typeof open>>, text: string, messageId: string) {
+  return h.f.registry.mailbox.accept({ sessionId: h.sessionId, messageId, text, config, mode: 'next', source: 'system', external: true });
+}
 const event = (phase: EngineCompaction['phase']): DriverEvent => ({ kind: 'compaction', data: { trigger: 'manual', phase } });
 const done: Compact = emit => { emit(event('running')); emit(event('done')); };
 const failed: Compact = emit => { emit(event('running')); emit(event('failed')); };
@@ -61,7 +64,9 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
   const resets: number[] = [];
   const ends: TurnEndInfo[] = [], shown: string[] = [], progress: CompressionProgress[] = [];
   const drain = testDrainGate(f.registry.mailbox, sessionId);
+  const deliveries: { id: string; turnId?: string; startsTurn?: boolean }[] = [];
   const main = createV2MainEngine({
+    onDelivery(id, startsTurn) { deliveries.push({ id, startsTurn, turnId: main.turnId }); },
     engine: type as MainEngineId, accountId: 'a', nativeId: () => undefined,
     init: { drainGate: drain.gate, sessionId, delegateJobs: o.jobs, decisionStore: { notes: { filePath: () => '/work/notes.md' } }, cwd: '/work', config, promptStore: o.promptStore, decisions: {
       compactContext: ({ phase }: { phase: string }) => (phase === 'before' ? '整理提示' : o.notes ?? '【纪要】选甲'), resetCycle() {},
@@ -86,7 +91,7 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
   /** 每次请求模型时新带的文字 */
   const asked = () => f.requests.map(r => r.messages.flatMap(m => m.content.map(p => (p.type === 'text' ? p.text : ''))).join(''));
   const phase = (expected: string) => expect.poll(() => progress.at(-1)?.phase, { timeout: 3000 }).toBe(expected);
-  return { f, main, drain, compact, focuses, errors, persistent, resets, ends, shown, progress, asked, phase, stop, database, sessionId,
+  return { f, main, deliveries, drain, compact, focuses, errors, persistent, resets, ends, shown, progress, asked, phase, stop, database, sessionId,
     emit: (e: DriverEvent) => notify(e), record: () => store.readCompaction(sessionId) };
 }
 
@@ -121,9 +126,9 @@ it.each(['设置先', '受理先'] as const)('同毫秒两次改配置与信箱�
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   let accepted;
   try {
-    main.setConfig(config);
+    await main.configureLive({ model: config.model }, () => true);
     if (order === '受理先') accepted = arrival();
-    main.setConfig({ ...config, model: 'two' });
+    await main.configureLive({ model: 'two' }, () => true);
     if (order === '设置先') accepted = arrival();
   } finally { clock.mockRestore(); }
   await accepted;
@@ -191,6 +196,22 @@ it.each(MAIN_ENGINE_IDS)('%s 不回注其他会话的结果', async engine => {
   expect(h.main.compactContext() ?? '').not.toContain(id);
 });
 
+it('信箱队尾协同消息不并入中断续接，各自单独开轮', async () => {
+  const h = await open();
+  const { store, mailbox } = h.f.registry;
+  const { sessionId } = h;
+  store.start(sessionId, { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
+  for (const messageId of ['a', 'b']) {
+    await mailbox.accept({ sessionId, messageId, text: messageId, source: 'peer', mode: 'later', config });
+  }
+  expect(store.deliveryPrefix(sessionId, -1).map(m => m.source)).toEqual(['peer', 'peer']);
+  await h.main.resumeInterrupted('old', '续接', () => true);
+  await expect.poll(() => h.main.status).toBe('idle');
+  await (await h.f.registry.session(sessionId)).warm();
+  await expect.poll(h.asked).toEqual(['续接', 'a', 'b']);
+  expect(h.deliveries.map(d => d.startsTurn)).toEqual([true, true, true]);
+});
+
 it('主会话单独续接中断回合，导入暂扣等待用户继续后才按序放行', async () => {
   const h = await open();
   const { store } = h.f.registry;
@@ -201,6 +222,7 @@ it('主会话单独续接中断回合，导入暂扣等待用户继续后才按�
   }
   await h.main.resumeInterrupted('old', '先续接', () => true, true);
   await expect.poll(h.asked).toEqual(['先续接']);
+  expect(h.deliveries).toEqual([{ id: expect.any(String), startsTurn: true, turnId: expect.any(String) }]);
   const mailbox = h.f.registry.mailbox as import('../../session/mailbox.js').SessionMailbox;
   expect(mailbox.entries(h.sessionId)[0]?.heldReasons).toEqual(['imported']);
   mailbox.continueSession(h.sessionId);
@@ -246,7 +268,7 @@ it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
   h.main.send('/compact', config);
   await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
-  await h.main.inject(body, config, id);
+  await acceptNotice(h, body, id);
   jobs.ackNotification(notification);
   h.f.release('tidy');
   await expect.poll(() => h.f.requests.length === 2 && h.main.status === 'idle', { interval: 10 }).toBe(true);
@@ -257,7 +279,7 @@ it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重
   expect.soft(released).not.toContain('【未读委派结果】');
   expect(await sendAndWait(h, '下一轮')).not.toContain(id);
   await finishCompact(h);
-  await h.main.inject(body, config, id);
+  await acceptNotice(h, body, id);
   const follow = await sendAndWait(h, '正常消息');
   expect(follow).toContain('【纪要】选甲');
   expect(follow).toContain('保留重点');
@@ -274,8 +296,8 @@ it('编号在后面的暂扣消息中时，首条载体不再列出', async () =
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
   h.main.send('/compact', config);
   await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
-  await h.main.inject('先到的消息', config, 'first');
-  await h.main.inject(`result_id: ${id}`, config, 'later');
+  await acceptNotice(h, '先到的消息', 'first');
+  await acceptNotice(h, `result_id: ${id}`, 'later');
   h.f.release('tidy');
   await expect.poll(() => h.asked().join('').includes(`result_id: ${id}`), { interval: 10 }).toBe(true);
   expect(h.asked().join('')).toContain('【纪要】选甲');
@@ -336,6 +358,18 @@ it.each(['', '【纪要】选甲'])('恢复中断回合时原文已有的编号�
   expect(await sendAndWait(h, '下一条')).toBe('下一条');
 });
 
+it('系统插话仍投递但不通知另开轮', async () => {
+  const h = await open();
+  h.f.script([{ kind: 'gate', id: 'turn' }]);
+  h.main.send('工作', config, 'a');
+  await expect.poll(() => h.f.requests.length).toBe(1);
+  const session = await h.f.registry.session(h.sessionId);
+  await session.sendSteer({ messageId: 'sys', source: 'system', content: [{ type: 'text', text: '整理' }] });
+  h.f.release('turn');
+  await expect.poll(() => h.deliveries.map(d => d.id)).toEqual(['a', 'sys']);
+  expect(h.deliveries.map(d => d.startsTurn)).toEqual([true, false]);
+});
+
 it('压缩后自动续接发送失败时，下一条消息仍带回纪要', async () => {
   const h = await open();
   h.f.script([{ kind: 'gate', id: 'turn' }]);
@@ -383,10 +417,10 @@ it('同号重投不得释放先前已受理但尚无消费事件的载体', asyn
   await finishCompact(h);
   const count = h.f.requests.length;
   wait = true;
-  await h.main.inject('先投', config, 'first');
+  await acceptNotice(h, '先投', 'first');
   await expect.poll(() => !!deliver, { interval: 10 }).toBe(true);
-  await h.main.inject('重投', config, 'first');
-  await h.main.inject('随后', config, 'second');
+  await acceptNotice(h, '重投', 'first');
+  await acceptNotice(h, '随后', 'second');
   expect(h.asked().slice(count)).toEqual([]);
   wait = false;
   await deliver!();
@@ -712,15 +746,16 @@ it('没有可带回的内容：不留记录，消息原样发送', async () => {
 
 it('系统通知按编号去重：空闲时重投、压缩暂存期间重投都只执行一次', async () => {
   const h = await open();
-  await h.main.inject('通知一', config, 'res_1');
+  await h.main.loadSession!();
+  await acceptNotice(h, '通知一', 'res_1');
   await expect.poll(h.asked).toEqual(['通知一']);
-  await h.main.inject('通知一', config, 'res_1');
+  await acceptNotice(h, '通知一', 'res_1');
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
   h.main.send('/compact', config);
   await expect.poll(h.asked).toHaveLength(2);
-  await h.main.inject('通知一', config, 'res_1');
-  await h.main.inject('通知二', config, 'res_2');
-  await h.main.inject('通知二', config, 'res_2');
+  await acceptNotice(h, '通知一', 'res_1');
+  await acceptNotice(h, '通知二', 'res_2');
+  await acceptNotice(h, '通知二', 'res_2');
   h.f.release('tidy');
   await h.phase('done');
   await expect.poll(() => h.ends.length).toBeGreaterThan(1);

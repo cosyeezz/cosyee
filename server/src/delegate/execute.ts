@@ -1,12 +1,14 @@
 import { delegateRouteOf } from '@cosyee/shared';
 import { beginSpan } from '../observability/host.js';
 import { scheduler } from '../scheduler/index.js';
+import { clearSlotQueue } from './finish.js';
 import { DLG_RE, errMsg } from './format.js';
 import { newGen, resetRun } from './job.js';
 import type { DelegateCtx, DelegateRouteChoice, Gen, Job } from './jobTypes.js';
 import { delegateRouteEvent } from './mcp.js';
 import type { DelegatePersistence } from './persistence.js';
-import { type DelegateRouting, parentAccountId, runDefaults, type RoutingOptions } from './routing.js';
+import { type DelegateRouting, runDefaults, type RoutingOptions } from './routing.js';
+import { emitEvents } from './updates.js';
 
 interface ExecutionOptions {
   now: () => number;
@@ -34,8 +36,8 @@ interface ExecutionHost {
 
 export class DelegateExecution {
   constructor(
-    private readonly persistence: Pick<DelegatePersistence, 'getId' | 'resolveIdRecord' | 'schedulePersist'>,
-    private readonly routing: Pick<DelegateRouting, 'requestSlot' | 'hold' | 'selectAccount'>,
+    private readonly persistence: Pick<DelegatePersistence, 'owns' | 'getId' | 'resolveIdRecord' | 'schedulePersist'>,
+    private readonly routing: Pick<DelegateRouting, 'requestSlot' | 'hold' | 'selectAccount' | 'newBinding'>,
     private readonly o: ExecutionOptions,
     private readonly host: ExecutionHost,
   ) {}
@@ -64,12 +66,12 @@ export class DelegateExecution {
     const initialRouted: DelegateRouteChoice | null = isNewSession
       ? (o.routed !== undefined ? o.routed : (ctx.route?.(job.agent.name) ?? null))
       : null;
-    const initialBackend = o.attach
-      ? 'remote'
-      : isNewSession
-        ? (initialRouted?.backend.id ?? ctx.backend.id)
-        : (rec?.backend ?? ctx.backend.id);
+    const binding = isNewSession || o.attach
+      ? this.routing.newBinding(ctx, initialRouted, rec, o.requestedAccountId, o.attach ? job : undefined)
+      : undefined;
+    const initialBackend = binding?.backend.id ?? rec?.backend ?? ctx.backend.id;
     const gen = newGen(jobId, initialBackend, prompt);
+    gen.binding = binding;
     gen.requestedAccountId = o.requestedAccountId;
     if (o.attach) gen.attach = true;
     if (isNewSession) {
@@ -79,18 +81,15 @@ export class DelegateExecution {
     }
     resetRun(job, gen, ctx, this.o.now, o);
     // 新会话在接到委派时即固定路线并立即上报（排队等名额前），之后设置改动不影响已派出的委派
-    if (isNewSession && job.toolUseId && !this.o.disposed()) {
-      const baseBackend = initialRouted?.backend ?? ctx.backend;
-      const defaults = initialRouted ? initialRouted.defaults : ctx.defaults;
-      const ctxAccount = parentAccountId(baseBackend.id, ctx);
-      const accountId = rec?.accountId ?? initialRouted?.accountId ?? ctxAccount ?? 'default';
-      const { resolvedDefaults, fallbackEffort } = runDefaults(job.agent, baseBackend.id, defaults, initialRouted?.accountDefault === true);
+    if (binding && job.toolUseId && !this.o.disposed()) {
+      const defaults = o.attach ? undefined : initialRouted ? initialRouted.defaults : ctx.defaults;
+      const { resolvedDefaults, fallbackEffort } = runDefaults(job.agent, binding.backend.id, defaults, initialRouted?.accountDefault === true);
       const skipped = initialRouted?.skipped
         ? { reason: initialRouted.skipped.reason, from: initialRouted.skipped.from, to: 'default' as const, skipped: true }
         : null;
       const ev = delegateRouteEvent(job.toolUseId, {
-        backend: baseBackend.id,
-        accountId,
+        backend: binding.backend.id,
+        accountId: binding.accountId,
         model: resolvedDefaults?.model ?? null,
         effort: resolvedDefaults?.effort ?? fallbackEffort ?? null,
         ...(skipped ? { fallback: skipped } : {}),
@@ -98,7 +97,7 @@ export class DelegateExecution {
       gen.lastRouteKey = JSON.stringify(ev);
       const rr = delegateRouteOf(ev);
       if (rr) job.runRoute = rr;
-      this.o.onEvents?.([ev]);
+      emitEvents(this.o, [ev]);
     }
     job.loopP = this.runGen(job, gen, job.loopP)
       .catch((e) => this.fail(job, gen, e))
@@ -130,9 +129,9 @@ export class DelegateExecution {
     if (!this.canContinue(job, gen)) return;
     const rec0 = this.persistence.getId(job.conversationId) ?? (await this.persistence.resolveIdRecord(job.conversationId));
     if (!this.canContinue(job, gen)) return;
-    const remoteMachine =
-      job.agent.remote?.machine ??
-      (rec0?.backend === 'remote' && rec0.accountId ? rec0.accountId : undefined);
+    const remoteMachine = gen.binding?.backend.id === 'remote' ? gen.binding.accountId
+      : gen.backendId === 'remote' ? rec0?.accountId : undefined;
+    if (gen.backendId === 'remote' && !remoteMachine?.trim()) throw new Error('远端委派缺少机器名');
     let request: ReturnType<DelegateRouting['requestSlot']>;
     let acquired: typeof request.acquired;
     for (;;) {
@@ -145,23 +144,30 @@ export class DelegateExecution {
         }
         continue;
       }
+      if (!this.persistence.owns(job.conversationId)) throw new Error('委派不存在');
       request = this.routing.requestSlot(job, gen, rec0, remoteMachine);
       acquired = request.acquired;
       if (!acquired) {
         job.queuedForSlot = true;
         const ac = new AbortController();
         job.slotAbort = ac;
-        const note = request.queuedNote();
-        job.queuedNote = note;
-        job.tail = note;
-        this.host.changed();
+        let pending = false;
         // 排队也有上限：名额一直被占着时按超时结束，不无限等
         const queueTimer = setTimeout(() => {
           if (this.host.live(job, gen)) this.host.stopJob(job, 'timeout');
         }, this.o.maxJobMs);
         queueTimer.unref?.();
         try {
-          acquired = await request.wait(ac.signal);
+          acquired = await request.wait(ac.signal, note => {
+            if (job.slotAbort !== ac || job.queuedNote === note) return;
+            job.tail = job.queuedNote = note;
+            if (pending) return;
+            pending = true;
+            queueMicrotask(() => {
+              pending = false;
+              if (job.slotAbort === ac) this.host.changed();
+            });
+          });
         } finally {
           clearTimeout(queueTimer);
         }
@@ -177,22 +183,23 @@ export class DelegateExecution {
         }
         if (this.host.draining()) {
           acquired.release();
+          clearSlotQueue(job);
+          this.host.changed();
           continue;
         }
       }
       break;
     }
-    job.queuedForSlot = false;
+    const previousTail = job.tail;
+    clearSlotQueue(job);
     queued?.();
     const release = this.routing.hold(job, acquired);
     let executed: ReturnType<typeof beginSpan>;
     try {
+      if (!this.persistence.owns(job.conversationId)) throw new Error('委派不存在');
       request.activate?.(acquired);
-      if (job.queuedNote && job.tail === job.queuedNote) {
-        job.tail = '';
-        this.host.changed();
-      }
-      job.queuedNote = null;
+      if (!this.canContinue(job, gen)) return;
+      if (job.tail !== previousTail) this.host.changed();
       // 排队或自动恢复期间账号可能被移除、登出或耗尽额度。仍按派发时的路线检查。
       if (gen.requestedAccountId && job.ctx) {
         const choice = gen.initialRouted ?? job.ctx.route?.(job.agent.name) ?? null;
@@ -200,6 +207,7 @@ export class DelegateExecution {
         if ('error' in checked) throw new Error(`account_id=${gen.requestedAccountId}：${checked.error}`);
         if (gen.hasInitialRouted) gen.initialRouted = checked;
       }
+      if (!this.canContinue(job, gen)) return;
       this.installTimers(job, gen, !!remoteMachine);
       executed = beginSpan('delegate.execute', DLG_RE.test(job.conversationId) ? { operationId: job.conversationId } : undefined);
       await this.host.loop(job, gen);

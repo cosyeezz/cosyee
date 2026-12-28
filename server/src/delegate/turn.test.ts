@@ -3,7 +3,7 @@ import { BackendError, type BackendResult, type BackendRunOptions, type Delegate
 import { isDelegateCompactEvent } from '@cosyee/shared';
 import { toPersistedJob } from './persistence.js';
 import { JobTable, newGen, statsOf } from './job.js';
-import { DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobsFixture.js';
 import { WorkspaceLimiter } from './limiter.js';
 import { RESTART_RESUME_PROMPT } from './format.js';
 import type { DelegateCtx } from './jobTypes.js';
@@ -158,7 +158,7 @@ function setup() {
     recordBackendSession: vi.fn(), sleepAbortable: vi.fn(async () => true),
     persistence: { getId: vi.fn(() => rec), resolveIdRecord: vi.fn(async (): Promise<DelegateIdRecord | null> => rec), schedulePersist: vi.fn() },
     routing: {
-      checkUse, switchAccount, inferGroup: () => 'claude' as const, checkResumeAccount: vi.fn(),
+      checkUse, switchAccount, retrySession: vi.fn(), inferGroup: () => 'claude' as const, checkResumeAccount: vi.fn(),
       effectiveRouteDeps: () => deps, switchFallback: vi.fn(), updateRoutedAccount: vi.fn(),
     },
     updates: {

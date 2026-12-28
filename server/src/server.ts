@@ -155,6 +155,7 @@ import { delegateQuota } from './delegate/quota.js';
 import { setDelegatePluginDir } from './delegate/agentResolution.js';
 import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
 import { createSessions, type Sessions } from './session/index.js';
+import { summaryAccounts } from './session/summaryAccounts.js';
 import { Transcripts } from './session/transcripts.js';
 import { createEngineTextFactory } from './translate/engineText.js';
 import { createAuxiliaryUsageRecorder, runAuxiliaryText } from './translate/auxiliaryText.js';
@@ -195,7 +196,6 @@ import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
 import { scheduleNotice } from './engine/host/scheduleNotice.js';
 import { createGlobalNotifier } from './engine/host/notifier.js';
-import type { AgentDeps } from './scheduler/executors/agent.js';
 import { NetworkService } from './tailnet/watch.js';
 import { AndroidService } from './android/service.js';
 import { ANDROID_SERIAL_RE } from '@cosyee/shared';
@@ -436,9 +436,7 @@ async function assembleServer(
     if (!loc) return false;
     return path.dirname(path.resolve(loc.dir)) !== path.resolve(cosyeeHome(), 'engine-projects');
   });
-  const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'), undefined, {
-    forkSrcOf: id => sessionStore.forkOf(id)?.src ?? null,
-  });
+  const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'));
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   // 有状态点（橙 / 绿 / 蓝）的会话自动置顶一直保留，状态消失后空闲 15 分钟才回到工作空间；跨机会话跳过自动置顶
   const pins = new Pins(store, {
@@ -628,10 +626,8 @@ async function assembleServer(
   const sessions = createSessions({
     transcripts, dots, pins, trash,
     hasLiveRunner: id => manager.hasLiveRunner(id),
-    activity: { delegateRecord, liveDelegateIndex: id => manager.liveDelegateIndex(id) },
+    activity: { delegateRecord: { indexMtime: id => delegateRecord.indexMtime(id), readIndex: id => delegateRecord.ownedIndex(id) }, liveDelegateIndex: id => manager.liveDelegateIndex(id) },
     phase: id => manager.coordinator.state(id),
-    cachedPhase: id => manager.coordinator.cachedState(id),
-    bindingAccount: id => sessionStore.binding(id).accountId,
     actionableStop: id => {
       const stop = stops.get(id);
       return !!stop && stop.state !== 'retrying' && stop.state !== 'compacting';
@@ -640,37 +636,31 @@ async function assembleServer(
     engineOf: (id) => sessionStore.knownEngineId(id),
     engineUsage: (id) => dual.mainUsage(id),
     translationsOf: (id) => translationStore.read(id),
-    translateUsageOf: (id) => translationStore.readUsage(id),
+    translateUsageOf: (id, until) => translationStore.readUsage(id, until),
     isDeleted: (id) => trash.isDeleted(id),
     isDraft: (id) => manager.isDraft(id),
     pinKind: (id) => pins.kind(id),
-    configOf: (id) => sessionStore.configOf(id),
-    forkSrcOf: (id) => sessionStore.forkOf(id)?.src ?? null,
+    configOf: (id, lastModel) => manager.effectiveConfig(id, lastModel),
+    forkOf: (id) => sessionStore.forkOf(id),
     repliesOf: (id) => replies.get(id),
     peerOf: (id) => sessionStore.peer(id),
     createdByOf: (id) => sessionStore.createdBy(id),
     hasTalk: (id) => collabDb.hasLocalTurnForSession(id),
+    talkSessions: ids => collabDb.localTurnSessions(ids),
     hiddenOf: (id) => store.getSkillOptSession(id),
     peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
-    delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
-    delegateUsages: (id) => delegateRecord.listUsage(id),
+    delegateEntries: (id, tool) => delegateRecord.ownedRecord(id, tool, () => delegateRecord.read(id, tool)),
+    delegateUsages: (id, until) => delegateRecord.listUsage(id, until),
     // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing；未知引擎不落回 Claude 账号）
-    accountOf: (id) => {
-      const b = sessionStore.binding(id);
-      if (!isMainEngineId(b.engine)) return b.accountId ?? null;
-      return b.accountId ?? (accounts ? accounts.sessionAccountState(id).id : null);
-    },
-    accountMissingOf: (id) => {
-      const b = sessionStore.binding(id);
-      if (!isMainEngineId(b.engine)) return false;
-      if (b.engine === 'agy') return !b.accountId || !agyAccounts?.accountFor(b.accountId);
-      if (b.engine === 'codex') return !b.accountId || !codexAccounts?.accountFor(b.accountId);
-      if (b.engine === 'pi') return !b.accountId || !piAccounts?.accountFor(b.accountId);
-      if (b.engine === 'codebuddy') return !b.accountId || !codebuddyAccounts?.accountFor(b.accountId);
-      if (b.engine === 'dsh') return !b.accountId || !dshAccounts?.accountFor(b.accountId);
-      if (b.engine === 'kirocli') return !b.accountId || !kirocliAccounts.accountFor(b.accountId);
-      return accounts ? accounts.sessionAccountState(id).missing : false;
-    },
+    ...summaryAccounts(id => sessionStore.binding(id), {
+      get claude() { return accounts; },
+      get agy() { return agyAccounts; },
+      get codex() { return codexAccounts; },
+      get pi() { return piAccounts; },
+      get codebuddy() { return codebuddyAccounts; },
+      get dsh() { return dshAccounts; },
+      kirocli: kirocliAccounts,
+    }),
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
       const list = store.state.plans[id];
@@ -869,7 +859,8 @@ async function assembleServer(
   });
   const collabDb = new CollabDb(path.join(store.dir, 'collab.db'));
   const collabMailbox = new Mailbox({ db: collabDb, peers: collabPeers });
-  const remoteBackend = new RemoteBackend({ peers: collabPeers, db: collabDb, mailbox: collabMailbox });
+  const remoteBackend = new RemoteBackend({ peers: collabPeers, db: collabDb, mailbox: collabMailbox,
+    owns: (owner, taskId) => delegateRecord.owns(owner, taskId) });
   setRemoteAgentsProvider(() => {
     const self = collabPeers.selfPeer();
     const selfAgent = {
@@ -1428,10 +1419,7 @@ async function assembleServer(
       setDefaultAccount: (id) => accounts?.setDefaultAccount(id),
       onProcessesIdle: (id) => accounts?.onProcessesIdle(id),
     },
-    getPendingRemoteTask: (conversationId) => {
-      const hit = collabDb.getPendingOutTask(conversationId);
-      return hit ? { peer: hit.task.peer, sessionId: hit.task.session_id } : null;
-    },
+    getPendingRemoteTask: id => remoteBackend.pending(id),
     plans: {
       upsert: (sessionId, rec) => {
         const existing = store.state.plans[sessionId] ?? [];
@@ -2133,7 +2121,8 @@ async function assembleServer(
   }), async text => {
     const sessionId = randomUUID();
     const cwd = defaultCollabWorkspace();
-    const result = await manager.deliverSessionMessage({
+    const result = await manager.entries.session({
+      trigger: { by: 'system', reason: 'tab-search' },
       toId: sessionId, text, msgId: randomUUID(), mode: 'next', source: 'system', createCwd: cwd,
     });
     if (result !== 'ok') throw new Error('无法创建搜索会话');
@@ -2142,27 +2131,22 @@ async function assembleServer(
   });
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
   scheduler.setPersist(scheduleDb);
-  const legacyAgent = {
-    manager, backendFor: (id) => delegateBackends[id],
-    defaultClaudeAccount: () => accounts?.activeId() ?? DEFAULT_ID,
-    toolkitCommand: shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/')),
-  } satisfies AgentDeps;
+  const scheduleCommand = shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/'));
   let scheduled: ReturnType<typeof createScheduledAgent> | undefined;
   const scheduleService = new ScheduleService({
-    db: scheduleDb, engine: scheduler, vault, workspaces, ...legacyAgent,
+    db: scheduleDb, engine: scheduler, vault, workspaces,
     peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
-    notice: scheduleNotice(() => dual.local, manager),
+    notice: scheduleNotice(() => dual.local, manager.coordinator),
     runAgent: ((payload, run) => (scheduled ??= createScheduledAgent({
-      engine: { registry: dual.local.registry, toolkitCommand: legacyAgent.toolkitCommand },
+      engine: { registry: dual.local.registry, toolkitCommand: scheduleCommand },
       supports: isDelegateBackendId,
       owns: id => dual.local.store.get(id)?.kind === 'automation',
       legacy: createLegacyAgent(createLegacySessionPort({
         store: dual.local.store, manager,
-        peek: id => dual.local.registry.peekLocal(id),
         backendFor: id => delegateBackends[id],
-      }), { toolkitCommand: legacyAgent.toolkitCommand }),
+      }), { toolkitCommand: scheduleCommand }),
       defaultModel: (backend, account) => backend === 'claude'
-        ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
+        ? manager.defaultConfigForAccount(randomUUID(), account ?? accounts?.activeId() ?? DEFAULT_ID).model : undefined,
       generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),
     }))(payload, run)),
     broadcast: (msg) => broadcastGlobal(msg),
@@ -2716,7 +2700,6 @@ async function assembleServer(
     features: featureApi(store, settings),
     engineApi: {
       get registry() { return dual.local.registry; },
-      updated: (info, result) => manager.syncEngineConfigured(info, result),
       ownsChat(id, machine) {
         const row = dual.local.store.get(id);
         return machine === dual.local.registry.machine && row?.account.machine === machine && row.kind === 'chat' && !row.ephemeral;
@@ -2738,7 +2721,7 @@ async function assembleServer(
     scheduler: scheduleService,
     browserCards: manager.browserCards,
     toolResults,
-    delegatePromptOf: (id, toolUseId) => delegateRecord.readPrompt(id, toolUseId),
+    delegatePromptOf: (id, tool) => delegateRecord.ownedRecord(id, tool, () => delegateRecord.readPrompt(id, tool)),
     delegateVersions: async () => {
       const out: Partial<Record<DelegateBackendId, string | null>> = {};
       for (const id of DELEGATE_BACKEND_IDS) out[id] = environment[id].version;
@@ -3049,7 +3032,9 @@ async function assembleServer(
           return host;
         },
         claude: { ...claudeModels, useAccount: (id) => useAccount({ family: 'claude', id }) },
-        readId: (taskId, caller) => delegateRecord.ports(caller).ids.readId(taskId),
+        readId: (taskId, caller) => delegateRecord.readId(taskId, caller),
+        owns: (caller, taskId) => delegateRecord.owns(caller, taskId),
+        boundDelegate: id => delegateRecord.boundDelegate(id),
       }).then(off => {
         if (stopping) off();
         else stopDelegateWatch = off;
@@ -3090,6 +3075,7 @@ async function assembleServer(
   collabMailbox.start();
   // 恢复失败不能让待发消息停到下次重启，间隔加倍重试；服务关闭后不再继续。
   const recovery = manager.coordinator.recovery;
+  recovery.beforeMailboxOpen = () => collabExecutor.rejectInvalidSources();
   const canRecover = () => !stopping && accountsOpen();
   dual.whenReady(() => { void recovery.untilDone(() => recovery.openMailbox(), canRecover); });
   const ready = waitProxyReady({ timeoutMs: Infinity });

@@ -864,11 +864,14 @@ it('旧进程关停期间的额度通知不能覆盖同键新进程的额度', a
   const rate = (usedPercent: number) => ({
     method: 'account/rateLimits/updated', params: { rateLimits: { primary: { usedPercent } } },
   });
+  const calls = vi.spyOn(f.ctx.host, 'call');
   f.workers[1].send(rate(20));
   old.send(rate(80));
   old.exit();
   await releasing;
-  expect(f.pool.rates.get('a')?.windows[0].usedPercent).toBe(20);
+  expect(calls.mock.calls.filter(([op]) => op === 'observeRateLimits')).toEqual([
+    ['observeRateLimits', rate(20).params],
+  ]);
   await Promise.all([lease.release(), next.release()]);
 });
 

@@ -13,7 +13,19 @@ import type { SessionStore } from '../store.js';
 import type { StartupRoute } from '../mailbox.js';
 import type { DrainPorts, Drains, SessionDrainOutcome } from './drain.js';
 
+// 统一覆盖取消、清理和正常完成，包括同一调用栈内交接给下一项占用。
+export class SessionOccupancy<T> extends Map<string, T> {
+  constructor(private readonly changed: (id: string) => void) { super(); }
+  override delete(id: string) {
+    if (!super.delete(id)) return false;
+    this.changed(id);
+    return true;
+  }
+  override clear() { for (const id of this.keys()) this.delete(id); }
+}
+
 export interface RecoveryPorts {
+  changed?(id: string): void;
   dual: DualApplication;
   dots: DotState;
   sessions: Pick<Sessions, 'findCwd' | 'locateSync'>;
@@ -36,6 +48,7 @@ export interface RecoveryPorts {
   queue(id: string): void;
   extras(id: string): string[];
   fallback(id: string): SessionConfig;
+  resolveConfig?(id: string, cwd: string): Promise<SessionConfig>;
   send(id: string, cwd: string, text: string, config: SessionConfig): Promise<unknown>;
   acquire(id: string, cwd: string, config: SessionConfig): V2MainEngine;
   dropWriter(id: string, writer: string): void;
@@ -84,9 +97,10 @@ export class Recovery {
   protected closed = false;
   get disposed() { return this.closed; }
   protected readonly startupRoutes = new Map<string, StartupRoute>();
-  protected readonly pendingResume = new Map<string, NodeJS.Timeout>();
-  private readonly running = new Map<string, object>();
-  private readonly checks = new Map<string, DeliveryCheck>();
+  private readonly released = (id: string) => { if (!this.closed) this.p.changed?.(id); };
+  protected readonly pendingResume = new SessionOccupancy<NodeJS.Timeout>(this.released);
+  private readonly running = new SessionOccupancy<object>(this.released);
+  private readonly checks = new SessionOccupancy<DeliveryCheck>(this.released);
   // 只在有授权的会话跟踪停止操作；清空再同值写回也必须废掉旧授权。
   private readonly revisions = new Map<string, object>();
   recoveryStarted = false;
@@ -292,7 +306,8 @@ export class Recovery {
       if (!eligible() || !valid()) return false;
     }
     if (cwd) p.cwdOf.set(id, cwd);
-    const config = p.sessionStore.configOf(id);
+    const config = p.sessionStore.configOf(id) ?? (cwd && await p.resolveConfig?.(id, cwd));
+    if (!eligible() || !valid()) return false;
     if (!cwd || !p.dirExists(cwd) || !config) {
       if (valid()) this.fallbackInterrupted(id, reason);
       return false;
@@ -461,7 +476,9 @@ export class Recovery {
       if (!cwd) return false;
       if (!action) return false;
       p.cwdOf.set(id, cwd);
-      const runner = p.acquire(id, cwd, p.sessionStore.configOf(id) ?? p.fallback(id));
+      const config = p.sessionStore.configOf(id) ?? await p.resolveConfig?.(id, cwd) ?? p.fallback(id);
+      if (!same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
+      const runner = p.acquire(id, cwd, config);
       if (!this.canRecover(id, runner)) return false;
       check.settling = true;
       const settled = await runner.settleUnknown(messageId, action).finally(() => { check.settling = false; });

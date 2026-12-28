@@ -1,6 +1,6 @@
 // 会话级活动汇总：从全部 turns 派生子代理、技能、MCP 三类数据（纯函数，不改 reducer）。
-import type { DelegateJobInfo, DelegateJobState, SessionActivity as ActivitySummary, ActivitySubagent, SkillLoad, SubagentRun, Turn } from '@cosyee/shared';
-import { isDelegateUnfinished } from '../../core/delegateState';
+import type { DelegateJobInfo, SessionActivity as ActivitySummary, ActivitySubagent, SkillLoad, SubagentRun, Turn } from '@cosyee/shared';
+import { mergeDelegateRun } from '../../core/delegateState';
 import { isTurnActive } from './format';
 import { groupMcpCalls, type McpServerGroup } from './mcp';
 
@@ -115,14 +115,8 @@ function placeholderTurn(s: ActivitySubagent): Turn {
   } as Turn;
 }
 
-function placeholderRun(s: ActivitySubagent, job: DelegateJobInfo | undefined): SubagentRun {
-  let status = s.status;
-  let delegateState: DelegateJobState | undefined = s.delegateState;
-  // 委派以任务快照的实时状态为准（汇总只在空闲时拉取）
-  if (job) {
-    status = isDelegateUnfinished(job.state) ? 'running' : job.state === 'error' ? 'error' : 'done';
-    delegateState = job.state === 'resuming' || job.state === 'paused' || job.state === 'stopped' ? job.state : undefined;
-  }
+function placeholderRun(s: ActivitySubagent): SubagentRun {
+  const { status, delegateState } = s;
   return {
     toolUseId: s.toolUseId,
     title: s.title,
@@ -171,20 +165,31 @@ export function mergeActivitySummary(
   summary: ActivitySummary | null | undefined,
   opts: { turnOffset: number; mcpServers: readonly string[]; delegates?: readonly DelegateJobInfo[] },
 ): SessionActivity {
-  if (!summary) return local;
+  if (!summary && !local.runs.some(r => r.run.delegate)) return local;
+  const active = new Set(turns.filter(isTurnActive).map(t => t.id));
   const jobs = new Map((opts.delegates ?? []).map((j) => [j.toolUseId, j]));
 
   const loaded = new Map(local.runs.map((r) => [r.run.toolUseId, r]));
   const runs: ActivityRun[] = [];
   const seen = new Set<string>();
-  for (const s of summary.subagents) {
+  for (const s of summary?.subagents ?? []) {
     if (seen.has(s.toolUseId)) continue;
     seen.add(s.toolUseId);
     const hit = loaded.get(s.toolUseId);
-    if (hit) runs.push(withSummaryRoute(hit, s));
-    else runs.push({ turnId: `t${s.turn}`, run: placeholderRun(s, jobs.get(s.toolUseId)), placeholder: true } as PlaceholderRun);
+    const job = jobs.get(s.toolUseId);
+    const row = hit ? withSummaryRoute(hit, s) : { turnId: `t${s.turn}`, run: placeholderRun(s), placeholder: true } as PlaceholderRun;
+    runs.push({ ...row, run: mergeDelegateRun(row.run, s, job) });
   }
-  for (const r of local.runs) if (!seen.has(r.run.toolUseId)) runs.push(r);
+  for (const r of local.runs) {
+    if (seen.has(r.run.toolUseId)) continue;
+    const job = jobs.get(r.run.toolUseId);
+    // tool_use 先于任务创建；未收到任务快照时不展示尚未受理的新卡。
+    if (r.run.delegate && !job && !r.run.background && r.run.status === 'running' && active.has(r.turnId)) continue;
+    runs.push(r.run.delegate ? { ...r, run: mergeDelegateRun(r.run, undefined, job) } : r);
+  }
+  const live = { ...local.live, runs: runs.some(r => r.run.status === 'running') ||
+    turns.some(t => active.has(t.id) && t.subagents.some(r => !r.delegate)) };
+  if (!summary) return { ...local, runs, live };
 
   const older: SkillLoad[] = summary.skills
     .filter((s) => s.turn < opts.turnOffset)
@@ -223,7 +228,5 @@ export function mergeActivitySummary(
     g.callCount += hidden;
   }
 
-  const live = { ...local.live };
-  if (runs.some((r) => r.run.status === 'running')) live.runs = true;
   return { runs, skills, mcp, live };
 }

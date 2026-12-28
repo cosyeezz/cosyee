@@ -97,7 +97,7 @@ export class TranslationStore {
   }
 
   /** 读取会话的全部翻译用量点（同 id 合并，输出取较大值） */
-  readUsage(sessionId: string): CachePoint[] {
+  readUsage(sessionId: string, until?: number): CachePoint[] {
     if (!isSafeId(sessionId)) return [];
     let raw: string;
     try {
@@ -113,6 +113,7 @@ export class TranslationStore {
         if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
         const o = p as CachePoint;
         if (typeof o.id !== 'string' || !o.id) continue;
+        if (until !== undefined && !(typeof o.at === 'number' && o.at > 0 && o.at <= until)) continue;
         pushCachePoint(points, o);
       } catch { /* 跳过坏行 */ }
     }

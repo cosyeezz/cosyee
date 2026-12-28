@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { COSYEE_USAGE_SUBTYPE } from '@cosyee/shared';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
-import { DelegateJobs } from './delegate/jobs.js';
+import { DelegateJobs } from './delegate/jobsFixture.js';
 import { AcpProgress } from './delegate/progress.js';
 import { DelegateRecorder, type DelegateIndexEntry } from './delegate/recordFixture.js';
 
@@ -151,23 +151,34 @@ describe('DelegateRecorder', () => {
     expect(got).toEqual(read);
   });
 
+  it('异步读完再次确认归属，读取期间出现冲突不返回正文', async () => {
+    const rec = new DelegateRecorder(dir);
+    const owns = vi.spyOn(rec['store'], 'ownsTool').mockReturnValue(true);
+    const read = vi.fn(async () => '仅来源可见');
+    expect(await rec.ownedRecord(SID, 'toolu_orig', read)).toBe('仅来源可见');
+    owns.mockReturnValueOnce(true).mockReturnValue(false);
+    expect(await rec.ownedRecord(SID, 'toolu_orig', read)).toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it('会话 id 映射保留 toolUseId，旧记录没有该字段', async () => {
     const id = `dlg_${'c'.repeat(24)}`;
     const base = { backend: 'agy', agent: 'Explore', cwd: '/work', createdAt: 1 };
-    await new DelegateRecorder(dir).saveId(id, { ...base, toolUseId: 'toolu_orig' }, SID);
-    expect((await new DelegateRecorder(dir).readId(id, [SID]))?.toolUseId).toBe('toolu_orig');
+    new DelegateRecorder(dir).createId(id, { ...base, toolUseId: 'toolu_orig' }, SID);
+    expect((await new DelegateRecorder(dir).readId(id, SID))?.toolUseId).toBe('toolu_orig');
     const old = `dlg_${'d'.repeat(24)}`;
-    await new DelegateRecorder(dir).saveId(old, base, SID);
-    expect((await new DelegateRecorder(dir).readId(old, [SID]))?.toolUseId).toBeUndefined();
+    new DelegateRecorder(dir).createId(old, base, SID);
+    expect((await new DelegateRecorder(dir).readId(old, SID))?.toolUseId).toBeUndefined();
   });
 
   it('结果存取：重启后仍可读；不合法的 id 不碰磁盘', async () => {
     const save = (id: string, text: string) => new DelegateRecorder(dir).saveJobs(SID, { jobs: [], pendingNotifications: [] },
       { results: [{ id, conversationId: 'dlg_x', text }] });
     const id = `res_${'a'.repeat(32)}`;
+    new DelegateRecorder(dir).createId('dlg_x', { backend: 'agy', agent: 'Explore', cwd: '/work', createdAt: 1 }, SID);
     await save(id, '结果');
-    expect(await new DelegateRecorder(dir).readResult(id, [SID])).toBe('结果');
-    expect(await new DelegateRecorder(dir).readResult('../x', [SID])).toBeNull();
+    expect(await new DelegateRecorder(dir).readResult(id, SID)).toBe('结果');
+    expect(await new DelegateRecorder(dir).readResult('../x', SID)).toBeNull();
     await save('../x', 'y');
     expect(fs.readdirSync(dir)).toEqual(dbFiles);
   });
@@ -175,18 +186,18 @@ describe('DelegateRecorder', () => {
   it('会话 id 映射存取：重启后仍可读；accountId 白名单校验；不合法的 id 不碰磁盘', async () => {
     const id = `dlg_${'b'.repeat(24)}`;
     const rec = { backend: 'agy', sessionId: 'sess-1', accountId: 'acc12345', agent: 'Explore', cwd: '/work', createdAt: 123 };
-    await new DelegateRecorder(dir).saveId(id, rec, SID);
-    expect(await new DelegateRecorder(dir).readId(id, [SID])).toEqual(rec);
+    new DelegateRecorder(dir).createId(id, rec, SID);
+    expect(await new DelegateRecorder(dir).readId(id, SID)).toEqual(rec);
     // 非法 accountId 被白名单过滤
     const idBad = `dlg_${'e'.repeat(24)}`;
-    await new DelegateRecorder(dir).saveId(idBad, { ...rec, accountId: '../evil' }, SID);
-    expect((await new DelegateRecorder(dir).readId(idBad, [SID]))?.accountId).toBeUndefined();
+    new DelegateRecorder(dir).createId(idBad, { ...rec, accountId: '../evil' }, SID);
+    expect((await new DelegateRecorder(dir).readId(idBad, SID))?.accountId).toBeUndefined();
     // default 允许
     const idDef = `dlg_${'f'.repeat(24)}`;
-    await new DelegateRecorder(dir).saveId(idDef, { ...rec, accountId: 'default' }, SID);
-    expect((await new DelegateRecorder(dir).readId(idDef, [SID]))?.accountId).toBe('default');
-    expect(await new DelegateRecorder(dir).readId('../x', [SID])).toBeNull();
-    await new DelegateRecorder(dir).saveId('../x', rec, SID);
+    new DelegateRecorder(dir).createId(idDef, { ...rec, accountId: 'default' }, SID);
+    expect((await new DelegateRecorder(dir).readId(idDef, SID))?.accountId).toBe('default');
+    expect(await new DelegateRecorder(dir).readId('../x', SID)).toBeNull();
+    expect(() => new DelegateRecorder(dir).createId('../x', rec, SID)).toThrow();
     expect(fs.readdirSync(dir)).toEqual(dbFiles);
   });
 
@@ -347,7 +358,7 @@ describe('DelegateRecorder', () => {
     }
   });
 
-  it('index.json 内容不变时不写盘（DelegateRecorder.upsertIndex 与 DelegateJobs.writePersist 均跳过）', async () => {
+  it('活动索引内容不变时不更新版本', async () => {
     const rec = new DelegateRecorder(dir);
     const entry: DelegateIndexEntry = {
       toolUseId: 'toolu_same_1',
@@ -367,8 +378,6 @@ describe('DelegateRecorder', () => {
     const mtime2 = await rec.indexMtime(SID);
     expect(mtime2).toBe(mtime1);
 
-    // DelegateJobs 多次落盘但 index 内容不变时只调用一次 upsertIndex
-    let upsertCalls = 0;
     const backend = {
       id: 'codex',
       label: 'Codex',
@@ -382,14 +391,7 @@ describe('DelegateRecorder', () => {
     const jobs = new DelegateJobs({
       sessionId: SID,
       git: (async () => { throw new Error('no git'); }) as GitRunner,
-      persist: {
-        save: (d) => rec.saveJobs(SID, d),
-        load: () => rec.readJobs(SID),
-        upsertIndex: async (entries) => {
-          upsertCalls++;
-          await rec.upsertIndex(SID, entries);
-        },
-      },
+      persist: rec.ports(SID).persist,
     });
     await jobs.callTool(
       'delegate',
@@ -399,9 +401,8 @@ describe('DelegateRecorder', () => {
       new AbortController().signal,
     );
     await jobs.flushPersist();
-    const callsAfterRun = upsertCalls;
-    // 再次触发 flushPersist（无任何状态变化）不应再调用 upsertIndex
-    await jobs.flushPersist();
-    expect(upsertCalls).toBe(callsAfterRun);
+    const stamp = await rec.indexMtime(SID);
+    await rec.saveJobs(SID, rec.readJobs(SID)!);
+    expect(await rec.indexMtime(SID)).toBe(stamp);
   });
 });

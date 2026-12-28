@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SessionActivityService, computeSessionActivity } from './activity.js';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
-import { DelegateJobs } from './delegate/jobs.js';
+import { DelegateJobs } from './delegate/jobsFixture.js';
 import { DelegateRecorder, type DelegateIndexEntry } from './delegate/recordFixture.js';
 import { encodeCwd } from './engine/shared/pathIds.js';
 import { testSessions } from './session/sessionFixture.js';
@@ -47,6 +47,57 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
   afterEach(async () => {
     await DelegateRecorder.closeAll();
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it.each(['回填失败', '读中保存', '连续保存'])('活动缓存只认读取前后稳定的委派版本：%s', async mode => {
+    let now = 11;
+    const rec = new DelegateRecorder(tmp, undefined, { now: () => now });
+    const file = path.join(tmp, 'main.jsonl');
+    const timestamp = new Date().toISOString();
+    fs.writeFileSync(file, [
+      { type: 'user', uuid: 'u', parentUuid: null, timestamp, message: { role: 'user', content: 'u' } },
+      { type: 'assistant', uuid: 'a', parentUuid: 'u', timestamp, message: { role: 'assistant', id: 'm', content: [
+        { type: 'tool_use', id: 't', name: 'mcp__cosyee__delegate', input: { agent: 'Explore', description: 'd' } },
+      ] } },
+    ].map(jline).join('\n') + '\n');
+    const save = (state: 'running' | 'done' | 'error') => rec.saveJobs(SID, { pendingNotifications: [], jobs: [{
+      conversationId: 'conv', toolUseId: 't', description: 'd', agent: 'Explore', background: true, state, startedAt: 1,
+      ...(state === 'running' ? {} : { endedAt: 5 }),
+    }] });
+    const db = rec['store']['db'];
+    if (mode === '回填失败') db.exec(`CREATE TRIGGER broken BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT,'rollback'); END`);
+    await save('running');
+    const first = await rec.indexMtime(SID);
+    let reads = 0;
+    const read = rec.readIndex.bind(rec);
+    rec.readIndex = async id => {
+      const data = await read(id);
+      reads++;
+      if (reads === 1 && mode !== '回填失败') await save('done');
+      if (reads === 2 && mode === '连续保存') await save('error');
+      return data;
+    };
+    const svc = new SessionActivityService({ sessions: { locate: async () => ({ file, dir: tmp }) }, delegateRecord: rec });
+    const status = async () => (await svc.get(SID, tmp)).subagents[0]?.status;
+    if (mode === '回填失败') {
+      expect(await status()).toBe('running');
+      await save('done');
+      const done = await rec.indexMtime(SID);
+      expect.soft(done).toBeGreaterThan(first);
+      expect.soft(await status()).toBe('done');
+      now++;
+      await save('done');
+      expect.soft(await rec.indexMtime(SID)).toBe(done);
+      db.exec('DROP TRIGGER broken');
+      await rec.readIndex(SID);
+      expect(await rec.indexMtime(SID)).toBeGreaterThan(done);
+    } else {
+      expect(await status()).toBe('done');
+      expect(reads).toBe(2);
+      expect(svc['cache'].size).toBe(mode === '连续保存' ? 0 : 1);
+      expect(await status()).toBe(mode === '连续保存' ? 'error' : 'done');
+      expect(reads).toBe(mode === '连续保存' ? 3 : 2);
+    }
   });
 
   it('upsertIndex 原子写入、按 toolUseId 合并更新且不淘汰；deleteSession 一并删除', async () => {
@@ -121,7 +172,7 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
     fs.mkdirSync(sidDir, { recursive: true });
 
     // 写入旧版 jobs.json（无 index.json）
-    await rec.saveJobs(SID, {
+    fs.writeFileSync(path.join(sidDir, 'jobs.json'), JSON.stringify({
       jobs: [
         {
           conversationId: 'dlg_000000000000000000000011',
@@ -135,7 +186,7 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
         },
       ],
       pendingNotifications: [],
-    });
+    }));
 
     // 写入该任务的 .jsonl，含两次 route 事件（应取最后一条）
     fs.writeFileSync(
@@ -232,11 +283,7 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
     const jobs = new DelegateJobs({
       sessionId: SID,
       git: (async () => { throw new Error('no git'); }) as GitRunner,
-      persist: {
-        save: (data) => rec.saveJobs(SID, data),
-        load: () => rec.readJobs(SID),
-        upsertIndex: (entries) => rec.upsertIndex(SID, entries),
-      },
+      persist: rec.ports(SID).persist,
     });
 
     const total = 55;
@@ -675,7 +722,9 @@ describe('SessionActivity 计算与缓存', () => {
     lines.forEach((l, i) => hf.push(l, i + 1));
     const act = computeSessionActivity(hf.parsed(), { version: '5.100.1.1', delegateIndex: index });
     expect(act.subagents).toHaveLength(total);
-    expect(act.subagents[0]).toMatchObject({ toolUseId: 'tu_d_0', turn: 0, status: 'done' });
+    expect(act.subagents[0]).toMatchObject({ toolUseId: 'tu_d_0', turn: 0, status: 'done', owned: true });
+    const fork = computeSessionActivity(hf.parsed(), { version: 'fork', delegateIndex: [] });
+    expect(fork.subagents[54]).toMatchObject({ owned: false, status: 'done', delegateState: 'stopped' });
     expect(act.subagents[54]).toMatchObject({ toolUseId: 'tu_d_54', turn: 54, status: 'running' });
     expect(act.toolCalls['mcp__cosyee__delegate']).toEqual({ main: total, sub: 0 });
   });

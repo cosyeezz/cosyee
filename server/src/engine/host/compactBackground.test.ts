@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AUTO_CONTINUE_TEXT, type EngineCompaction } from '@cosyee/shared';
 import type { RunnerInit, TurnEndInfo } from '../../claude/runnerTypes.js';
-import { DelegateJobs } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobsFixture.js';
 import type { DriverEvent } from '../contract.js';
 import { fixture } from '../runtime/fake-adapter.js';
 import { createV2MainEngine } from './mainEngine.js';

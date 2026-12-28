@@ -64,6 +64,22 @@ function runOf(extra: Partial<AgentRun> = {}): AgentRun {
 }
 
 describe('executeAgent：新引擎自动化', () => {
+  it('受理后事件流断开记 attention，不重发；同一 runId 再查只返回原轮结果', async () => {
+    const f = mockFixture();
+    f.script([{ kind: 'text', text: '原轮' }, { kind: 'end' }]);
+    const first = await executeAgent(payloadOf(f), runOf(), depsFor(f));
+    const session = await f.registry.session(first.sessionId!);
+    const payload = payloadOf(f, { session: 'reuse', sessionId: first.sessionId });
+    const events = vi.spyOn(session, 'events').mockImplementationOnce(async function* () {
+      throw fault('TRANSPORT_LOST', '断线');
+    });
+    const lost = await executeAgent(payload, runOf(), depsFor(f));
+    expect(events).toHaveBeenCalledOnce();
+    expect(lost).toMatchObject({ status: 'attention', sessionId: first.sessionId, accountId: 'first' });
+    expect(await executeAgent(payload, runOf(), depsFor(f))).toMatchObject({ status: 'ok', output: '原轮' });
+    expect((await session.history({ locate: 'run1' })).turns?.filter(t => t.messageIds.includes('run1'))).toHaveLength(1);
+  });
+
   it('新开自动化会话：无人值守、只读资源、提示词与回报命令、onSession 回写', async () => {
     const f = mockFixture();
     f.script([{ kind: 'text', text: '一切正常' }, { kind: 'end' }]);
@@ -446,6 +462,20 @@ describe('createScheduledAgent：新旧执行器分派', () => {
     const payload = { kind: 'agent' as const, prompt: '检查', cwd: tmpdir(), backend: 'claude' as const, session: 'new' as const };
     return { ...kit, legacy, agent, payload };
   }
+
+  it('同一运行并发等待只打开一次，一个等待者取消不影响另一个', async () => {
+    const f = setup();
+    const controller = new AbortController();
+    const first = f.agent(f.payload, runOf({ signal: controller.signal }));
+    const onSession = vi.fn();
+    const second = f.agent(f.payload, runOf({ onSession }));
+    controller.abort(new Error('退出等待'));
+    await expect(first).rejects.toThrow('退出等待');
+    const result = await second;
+    expect(result.status).toBe('ok');
+    expect(onSession).toHaveBeenCalledWith(result.sessionId, 'c1');
+    expect(f.counts.prompt).toBe(1);
+  });
 
   it('新会话按引擎分派', async () => {
     const f = setup();

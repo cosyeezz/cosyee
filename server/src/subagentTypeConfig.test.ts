@@ -14,7 +14,7 @@ import { listAllAgents } from './delegate/agents.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { createDelegateBackend } from './engine/host/delegateBackend.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './engine/host/claudeDelegateProtocol.js';
-import { DelegateJobs } from './delegate/jobs.js';
+import { DelegateJobs } from './delegate/jobsFixture.js';
 import { DELEGATE_TOOL_NAME, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
 import { testSessions } from './session/sessionFixture.js';

@@ -29,7 +29,7 @@ interface TwoNodeHarness {
   close(): void;
 }
 
-function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?: Record<string, unknown> }): TwoNodeHarness {
+function createTwoNodeHarness(opts?: { owns?: (owner: string, taskId: string) => boolean; bOnline?: boolean; bPort?: number; bInfo?: Record<string, unknown> }): TwoNodeHarness {
   const dbA = new CollabDb(':memory:');
   const dbB = new CollabDb(':memory:');
   let bOnline = opts?.bOnline ?? true;
@@ -116,14 +116,15 @@ function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?
   const bCancelled: { sessionId: string; msgId: string }[] = [];
   let bListener: PeerTurnListener | null = null;
   const fakeMgrB: PeerSessionManager = {
-    startPeerTurn: async (p) => {
+    entries: { peer: async (p) => {
       bStarted.push(p);
-    },
-    cancelPeerTurn: async (sessionId, msgId) => {
-      bCancelled.push({ sessionId, msgId });
-      return 'cancelled_queued';
-    },
-    deliverPeerQueue: async () => {},
+    } },
+    coordinator: { async run(cmd) {
+      if (cmd.type === 'resume') return { status: 'done' };
+      if (cmd.type !== 'stop' || !cmd.messageId) throw new Error('必须指定轮次消息');
+      bCancelled.push({ sessionId: cmd.sessionId, msgId: cmd.messageId });
+      return { status: 'done', stopped: 'queued' };
+    } },
     isSessionActiveOrPendingResume: () => false,
     setPeerTurnListener: (fn) => {
       bListener = fn;
@@ -155,6 +156,7 @@ function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?
   });
 
   const backendA = new RemoteBackend({
+    owns: opts?.owns ?? (() => true),
     peers: peersA,
     db: dbA,
     mailbox: mbA,
@@ -250,10 +252,15 @@ describe('RemoteBackend (mailbox)', () => {
     expect(res1.usage).toEqual({ input_tokens: 100, output_tokens: 30 });
     expect(sessions).toEqual([{ sid: turn1.sessionId, acc: 'mac-mini' }]);
 
+    for (const attach of [false, true]) {
+      await expect(h.backendA.run({ cwd: '/a/work', prompt: '越权', taskId: 'dlg_e2e_1', attach,
+        origin: { sessionId: 'main-2', title: '' }, signal: new AbortController().signal })).rejects.toThrow('未找到');
+    }
+    expect(h.dbA.getLatestTurn('dlg_e2e_1')?.turn).toBe(1);
     // Continuation (turn 2 -> task.append)
     const run2P = h.backendA.run({
       cwd: '/a/work',
-      prompt: '再看下内存',
+      prompt: '再看下内存', origin: { sessionId: 'main-1', title: '' },
       taskId: 'dlg_e2e_1',
       sessionId: turn1.sessionId,
       accountId: 'mac-mini',
@@ -285,7 +292,7 @@ describe('RemoteBackend (mailbox)', () => {
     const runP = h.backendA.run({
       cwd: '/a/work',
       prompt: '长任务',
-      taskId: 'dlg_cancel_1',
+      taskId: 'dlg_cancel_1', origin: { sessionId: 'main-1', title: '' },
       routeAccountId: 'mac-mini',
       signal: ac.signal,
     });
@@ -309,7 +316,7 @@ describe('RemoteBackend (mailbox)', () => {
       role: 'out',
       peer: 'mac-mini',
       session_id: 'b-sess-done',
-      origin: '{}',
+      origin: JSON.stringify({ machine: 'win-desk', sessionId: 'main-1' }),
       state: 'done',
       created_at: now,
       updated_at: now,
@@ -326,7 +333,7 @@ describe('RemoteBackend (mailbox)', () => {
     const r1 = await h.backendA.run({
       cwd: '/a/work',
       prompt: '',
-      taskId: 'dlg_attach_done',
+      taskId: 'dlg_attach_done', origin: { sessionId: 'main-1', title: '' },
       attach: true,
       signal: new AbortController().signal,
     });
@@ -340,7 +347,7 @@ describe('RemoteBackend (mailbox)', () => {
       role: 'out',
       peer: 'mac-mini',
       session_id: 'b-sess-wait',
-      origin: '{}',
+      origin: JSON.stringify({ machine: 'win-desk', sessionId: 'main-1' }),
       state: 'running',
       created_at: now,
       updated_at: now,
@@ -356,7 +363,7 @@ describe('RemoteBackend (mailbox)', () => {
     const r2P = h.backendA.run({
       cwd: '/a/work',
       prompt: '',
-      taskId: 'dlg_attach_wait',
+      taskId: 'dlg_attach_wait', origin: { sessionId: 'main-1', title: '' },
       attach: true,
       signal: new AbortController().signal,
     });
@@ -391,7 +398,7 @@ describe('RemoteBackend (mailbox)', () => {
       h.backendA.run({
         cwd: '/a/work',
         prompt: 'hello old peer',
-        taskId: 'dlg_old_1',
+        taskId: 'dlg_old_1', origin: { sessionId: 'main-1', title: '' },
         routeAccountId: 'mac-mini',
         signal: new AbortController().signal,
       }),
@@ -411,7 +418,7 @@ describe('RemoteBackend (mailbox)', () => {
     const runP = h.backendA.run({
       cwd: '/a/work',
       prompt: '离线时派发的任务',
-      taskId: 'dlg_offline_1',
+      taskId: 'dlg_offline_1', origin: { sessionId: 'main-1', title: '' },
       routeAccountId: 'mac-mini',
       signal: new AbortController().signal,
       onUpdate: (u) => updates.push(u),
@@ -441,7 +448,7 @@ describe('RemoteBackend (mailbox)', () => {
     const run404P = h.backendA.run({
       cwd: '/a/work',
       prompt: 'old peer offline',
-      taskId: 'dlg_offline_404',
+      taskId: 'dlg_offline_404', origin: { sessionId: 'main-1', title: '' },
       routeAccountId: 'mac-mini',
       signal: new AbortController().signal,
     });
@@ -482,7 +489,7 @@ describe('RemoteBackend (mailbox)', () => {
     const runP = h.backendA.run({
       cwd: '/a/work',
       prompt: '带进度任务',
-      taskId: 'dlg_ws_prog',
+      taskId: 'dlg_ws_prog', origin: { sessionId: 'main-1', title: '' },
       routeAccountId: 'mac-mini',
       signal: new AbortController().signal,
       onUpdate: (u) => updates.push(u),
@@ -574,9 +581,9 @@ describe('RemoteBackend (mailbox)', () => {
     const db = new CollabDb(':memory:');
     const fetch = vi.fn<typeof globalThis.fetch>();
     const mailbox = new Mailbox({ db, peers, fetch });
-    const backend = new RemoteBackend({ db, peers, mailbox, fetchImpl: fetch });
+    const backend = new RemoteBackend({ db, peers, mailbox, owns: () => true, fetchImpl: fetch });
     const ctl = new AbortController();
-    const run = backend.run({ cwd: '/a/work', prompt: '任务', taskId: 'task', routeAccountId: ' REMOTE-FOO ', signal: ctl.signal });
+    const run = backend.run({ cwd: '/a/work', prompt: '任务', taskId: 'task', origin: { sessionId: 'main-1', title: '' }, routeAccountId: ' REMOTE-FOO ', signal: ctl.signal });
     try {
       expect(db.getTask('task')?.peer).toBe('remote-foo');
       mailbox.receive({ id: 'wrong', from: 'foo', taskId: 'task', turn: 1, type, createdAt: 1,
@@ -602,11 +609,11 @@ describe('RemoteBackend (mailbox)', () => {
     const db = new CollabDb(':memory:');
     const mailbox = new Mailbox({ db, peers, fetch: vi.fn() });
     const sockets = vi.fn(function () { throw new Error('不实际连接'); });
-    const backend = new RemoteBackend({ db, mailbox, peers, WebSocketImpl: sockets as unknown as typeof WebSocket });
-    db.insertTask({ task_id: 'task', role: 'out', peer: 'remote-foo', session_id: 'sid', origin: null, state: 'running', created_at: 1, updated_at: 1 });
+    const backend = new RemoteBackend({ db, mailbox, peers, owns: () => true, WebSocketImpl: sockets as unknown as typeof WebSocket });
+    db.insertTask({ task_id: 'task', role: 'out', peer: 'remote-foo', session_id: 'sid', origin: JSON.stringify({ machine: peers.selfName(), sessionId: 'main-1' }), state: 'running', created_at: 1, updated_at: 1 });
     db.upsertTurn({ task_id: 'task', turn: 1, msg_id: 'msg', state: 'running', updated_at: 1 });
     const ctl = new AbortController();
-    const run = backend.run({ cwd: '/a/work', prompt: '', taskId: 'task', attach: true, signal: ctl.signal });
+    const run = backend.run({ cwd: '/a/work', prompt: '', taskId: 'task', origin: { sessionId: 'main-1', title: '' }, attach: true, signal: ctl.signal });
     try {
       expect(resolve).toHaveBeenCalledWith('remote-foo');
       expect(sockets).not.toHaveBeenCalled();
@@ -616,6 +623,44 @@ describe('RemoteBackend (mailbox)', () => {
     }
   });
 
+  it('来源仍有效也拒绝旧轮回包', async () => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+    const taskId = 'dlg_previous';
+    h.dbA.insertTask({ task_id: taskId, role: 'out', peer: 'mac-mini', session_id: 'sid',
+      origin: JSON.stringify({ machine: h.peersA.selfName(), sessionId: 'main-1' }), state: 'running', created_at: 1, updated_at: 1 });
+    for (const turn of [1, 2]) h.dbA.upsertTurn({ task_id: taskId, turn, msg_id: `msg${turn}`, state: 'running', updated_at: turn });
+    for (const turn of [1, 2]) {
+      h.mbA.receive({ id: `reply${turn}`, from: 'mac-mini', type: 'task.result', taskId, turn,
+        payload: { status: 'done', text: '回复' }, createdAt: 1002 });
+      await h.mbA.drainDispatch();
+      expect(h.dbA.getTurn(taskId, turn)?.state).toBe(turn === 1 ? 'running' : 'done');
+    }
+  });
+
+  it('归属失效后不重接、不接收回包、取消不发往对端', async () => {
+    let valid = true;
+    const h = createTwoNodeHarness({ owns: owner => valid && owner === 'main-1' });
+    cleanups.push(() => h.close());
+    const ctl = new AbortController();
+    const taskId = 'dlg_late';
+    const opts = { cwd: '/a/work', prompt: '任务', taskId, routeAccountId: 'mac-mini',
+      origin: { sessionId: 'main-1', title: '' }, signal: ctl.signal };
+    const running = h.backendA.run(opts);
+    await waitUntil(() => h.bStarted.length === 1);
+    expect(h.backendA.pending(taskId)).not.toBeNull();
+    valid = false;
+    expect(h.backendA.pending(taskId)).toBeNull();
+    await expect(h.backendA.run({ ...opts, attach: true })).rejects.toThrow('未找到');
+    h.mbA.receive({ id: 'late', from: 'mac-mini', type: 'task.result', taskId, turn: 1,
+      payload: { status: 'done', text: '旧结果' }, createdAt: 1002 });
+    await h.mbA.drainDispatch();
+    expect(h.dbA.getTurn(taskId, 1)?.state).not.toBe('done');
+    ctl.abort();
+    await expect(running).rejects.toThrow('已取消');
+    expect(h.bCancelled).toEqual([]);
+  });
+
   it('enforces monotonic task.status and ignores duplicate task.result', async () => {
     const h = createTwoNodeHarness();
     cleanups.push(() => h.close());
@@ -623,7 +668,7 @@ describe('RemoteBackend (mailbox)', () => {
     const runP = h.backendA.run({
       cwd: '/a/work',
       prompt: '去重测试',
-      taskId: 'dlg_mono_1',
+      taskId: 'dlg_mono_1', origin: { sessionId: 'main-1', title: '' },
       routeAccountId: 'mac-mini',
       signal: new AbortController().signal,
     });

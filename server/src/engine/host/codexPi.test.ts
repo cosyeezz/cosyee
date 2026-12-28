@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { delegateEnv, delegateMeta } from '../../proxy/env.js';
 import { setProxyRuntime, resetProxyRuntimeForTest } from '../../proxy/runtime.js';
 import { DEFAULT_DIRECT_CIDRS, DEFAULT_DIRECT_DOMAINS, DEFAULT_SUBAGENTS } from '@cosyee/shared';
-import { DelegateJobs } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobsFixture.js';
 import type { BackendRunOptions, DelegateBackend } from '../../delegate/backend.js';
 import { once } from 'node:events';
 import { createAppTools, type AppToolContext } from './appTools.js';

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateNotification } from '@cosyee/shared';
-import { DelegateJobs, type DelegateJobsOptions } from '../../delegate/jobs.js';
+import { DelegateJobs, type DelegateJobsOptions } from '../../delegate/jobsFixture.js';
 import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import { delegateQuota } from '../../delegate/quota.js';
@@ -169,7 +169,7 @@ beforeEach(async () => {
     watchClaudeAccounts(cb: () => void) { claudeWatchers.add(cb); return () => { claudeWatchers.delete(cb); }; },
     codexAccounts: { list: () => ({ list: [] }), accountFor: () => null } } as unknown as LocalDualOptions);
   const table = {} as Parameters<typeof bindLocalDelegates>[1];
-  const options: DelegateBackendsOptions = { readId: async id => legacy.get(id) ?? null, claude: {
+  const options: DelegateBackendsOptions = { owns: () => true, readId: async id => legacy.get(id) ?? null, claude: {
     apiConfigFor: id => configs.get(id) ?? null, accountLabel: id => id.toUpperCase(), subagentAccountId: () => 'a',
     claudeGeneration: () => generation,
     useAccount(id) {
@@ -433,7 +433,7 @@ describe('Claude 委派接入新引擎：旧会话与压缩', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe(before);
   });
 
-  it('分支续接：Claude 进程使用本次来源，换号和压缩不改变持久归属', async () => {
+  it('分支隔离：Claude 拒绝 B 换号、续接和压缩，A 可继续', async () => {
     const { sessionId } = await run({ parentSessionId: 'A' });
     const check = (id: string) => {
       expect(last().env).toMatchObject({ COSYEE_SESSION_ID: id, COSYEE_TASK_ID: 'dlg_1', COSYEE_BROWSER_CALLER: 'dlg_1' });
@@ -441,12 +441,11 @@ describe('Claude 委派接入新引擎：旧会话与压缩', () => {
     };
     check('A');
     const opts = { cwd, sessionId: sessionId!, taskId: 'dlg_1', parentSessionId: 'B' };
-    expect(await backend.migrate({ ...opts, fromAccountId: 'a', toAccountId: 'b' })).toEqual({ ok: true, sessionId });
-    expect((await run({ ...opts, accountId: 'b' })).sessionId).toBe(sessionId);
-    check('B');
-    expect(await backend.compact({ ...opts, accountId: 'b', signal: signal() })).toMatchObject({ ok: true });
-    check('B');
-    expect((await run({ sessionId, accountId: 'b', parentSessionId: 'A' })).sessionId).toBe(sessionId);
+    expect(await backend.migrate({ ...opts, fromAccountId: 'a', toAccountId: 'b' })).toMatchObject({ ok: false });
+    await expect(run({ ...opts, accountId: 'a' })).rejects.toThrow('不存在');
+    expect(await backend.compact({ ...opts, accountId: 'a', signal: signal() })).toMatchObject({ ok: false });
+    check('A');
+    expect((await run({ sessionId, accountId: 'a', parentSessionId: 'A' })).sessionId).toBe(sessionId);
     check('A');
   });
 

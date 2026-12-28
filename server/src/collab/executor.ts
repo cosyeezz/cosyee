@@ -1,6 +1,7 @@
 // B 侧（执行方）跨机协作执行器：接收信箱投递的 task.new / task.append / task.cancel，
 // 通过 Manager 驱动本地 peer 会话执行，轮次开始/结束时回发 task.status / task.result，并在启动时扫描恢复残留轮次。
 import { randomUUID } from 'node:crypto';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import {
   type CachePoint,
   type PeerOrigin,
@@ -8,26 +9,28 @@ import {
   type SessionDetail,
 } from '@cosyee/shared';
 import type { PeerTurnEvent, PeerTurnListener, PeerTurnStartParams } from '../claude/manager.js';
+import { ownsPeerMessage, type SessionMailbox } from '../session/mailbox.js';
 import type { TurnEndInfo } from '../claude/runnerTypes.js';
 import { ClaudeUsageAdapter } from '../delegate/usage/claudeUsage.js';
 import { safePush } from '../delegate/usage/index.js';
 import { isExistingDir, normalizeDir, pathKey } from '../paths.js';
-import { TERMINAL_TURN_STATES, type CollabDb, type CollabTaskRow, type CollabTurnRow, type MailInRow } from './db.js';
+import { TERMINAL_TURN_STATES, type CollabDb, type CollabTaskRow, type ActiveTurnWithTask, type MailInRow } from './db.js';
 import { taskPeerKey, type Mailbox } from './mailbox.js';
 
 export interface PeerSessionManager {
-  startPeerTurn(params: PeerTurnStartParams): Promise<void>;
-  cancelPeerTurn(sessionId: string, msgId: string): Promise<'cancelled_queued' | 'interrupted' | 'noop'>;
-  deliverPeerQueue(sessionId: string): Promise<void>;
+  entries: { peer(params: PeerTurnStartParams): Promise<void> };
+  coordinator: Pick<import('../session/types.js').Coordinator, 'run'>;
+  readonly peerStopping?: boolean;
   isSessionActiveOrPendingResume(sessionId: string): boolean;
   setPeerTurnListener(fn: PeerTurnListener | null): void;
+  whenPeerMailboxReady?(fn: (box: SessionMailbox) => void): void;
 }
 
 export interface CollabExecutorOptions {
   db: CollabDb;
   mailbox: Mailbox;
   manager: PeerSessionManager;
-  sessions: { detail(id: string, cwd: string, opts?: { full?: boolean }): Promise<SessionDetail> };
+  sessions: { detail(id: string, cwd: string, opts?: { full?: boolean; replyTo?: string; continuations?: string[] }): Promise<SessionDetail> };
   collabWorkspace: () => string;
   defaultConfig: () => SessionConfig;
   /** 指定 cwd 时校验目录可用（不存在 / 不是目录返回 false）；失败按永久失败回执。不传 = 只校验非空 */
@@ -38,9 +41,11 @@ export interface CollabExecutorOptions {
 }
 
 interface TurnTracker {
+  target: ActiveTurnWithTask;
   usage: ClaudeUsageAdapter;
   points: Map<string, CachePoint>;
   resultUsage?: Record<string, unknown>;
+  matchedStart?: string;
   lastErrorText: string;
 }
 
@@ -54,6 +59,10 @@ function asStr(v: unknown): string {
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+function endingKey(row: ActiveTurnWithTask): string {
+  return JSON.stringify([row.task_id, row.turn, row.msg_id]);
 }
 
 function turnKey(taskId: string, turn: number): string {
@@ -75,7 +84,17 @@ function toWireId(inId: string): string {
 
 function parseOrigin(raw: unknown, machine: string): PeerOrigin {
   const origin = isObj(raw) ? raw : {};
-  return { machine, sessionId: asStr(origin.sessionId).trim(), title: asStr(origin.title).trim() };
+  const sessionId = asStr(origin.sessionId).trim();
+  return { machine, sessionId: isSafeId(sessionId) ? sessionId : '', title: asStr(origin.title).trim() };
+}
+
+function sourceKey(mail: MailInRow, payload: Record<string, unknown>): string {
+  return JSON.stringify([taskPeerKey(mail.peer), parseOrigin(payload.origin, mail.peer).sessionId]);
+}
+
+function sameSource(task: CollabTaskRow | null, mail: MailInRow, payload: Record<string, unknown>): boolean {
+  const id = parseOrigin(payload.origin, mail.peer).sessionId;
+  return !!id && (!task || parseStoredOrigin(task.origin, mail.peer).sessionId === id);
 }
 
 function parseStoredOrigin(raw: string | null, fallbackMachine: string): PeerOrigin {
@@ -124,7 +143,10 @@ export class CollabExecutor {
   private readonly db: CollabDb;
   private readonly mailbox: Mailbox;
   private readonly manager: PeerSessionManager;
-  private readonly sessions: { detail(id: string, cwd: string, opts?: { full?: boolean }): Promise<SessionDetail> };
+  private readonly sessions: CollabExecutorOptions['sessions'];
+  private box?: SessionMailbox;
+  private readonly ending = new Set<string>();
+  private readonly waitingIdle = new Set<string>();
   private readonly collabWorkspace: () => string;
   private readonly defaultConfig: () => SessionConfig;
   private readonly checkCwd: (cwd: string) => boolean;
@@ -149,13 +171,16 @@ export class CollabExecutor {
 
     this.mailbox.registerHandler('task.new', (mail, payload) => this.handleTaskNew(mail, payload));
     this.mailbox.registerHandler('task.append', (mail, payload) => this.handleTaskAppend(mail, payload));
-    this.mailbox.registerHandler('task.cancel', (mail) => this.handleTaskCancel(mail));
+    this.mailbox.registerHandler('task.cancel', (mail, payload) => this.handleTaskCancel(mail, payload));
     this.manager.setPeerTurnListener((sessionId, ev) => this.onPeerTurn(sessionId, ev));
+    this.manager.whenPeerMailboxReady?.(box => this.attachReceipts(box));
   }
 
   stop(): void {
     this.stopped = true;
     this.manager.setPeerTurnListener(null);
+    this.box?.setPeerSettlement(undefined);
+    this.waitingIdle.clear();
     this.trackers.clear();
     this.cancelRequested.clear();
   }
@@ -165,47 +190,124 @@ export class CollabExecutor {
     await Promise.all([...this.endChains.values()]);
   }
 
+  attachReceipts(box: SessionMailbox) {
+    if (this.stopped) return;
+    this.box = box;
+    box.setPeerSettlement({
+      allow: (sid, id, peer) => {
+        if (this.stopped || this.db.isClosed) return !peer;
+        const row = this.byMessage(sid, id);
+        return row ? !!parseStoredOrigin(row.origin, row.peer).sessionId : !peer;
+      },
+      settled: (sid, id) => {
+        if (this.stopped || this.db.isClosed) return;
+        const row = this.byMessage(sid, id, true);
+        if (!row) return;
+        const active = this.reconcile(row);
+        if (active?.state !== 'running') return;
+        this.waitingIdle.add(sid);
+        if (this.retryCancellation(sid, active)) return;
+        if (this.manager.isSessionActiveOrPendingResume(sid)) {
+          if (!this.trackers.has(sid)) this.ensureTracker(sid, active);
+        }
+        else this.enqueueEnd(sid, undefined, () => this.resumeRunning(active));
+      },
+    });
+  }
+
+  private byMessage(sid: string, id: string, includeContinuations = false) {
+    const rows = this.db.listTurnsByRoleAndStates('in', ['queued', 'running'], sid);
+    return rows.find(t => t.msg_id === id) ?? (includeContinuations ? rows.find(t => ownsPeerMessage(this.box, sid, t.msg_id, id)) : undefined);
+  }
+
+  private currentTurn(taskId: string, turn: number, peer: string, sid: string | null, expectedId?: string | null) {
+    const cur = this.db.getTurnForFinish(taskId, turn);
+    if (!cur || TERMINAL_TURN_STATES.has(cur.state) || cur.session_id !== sid || cur.peer !== peer ||
+        (expectedId !== undefined && cur.msg_id !== expectedId)) return;
+    return cur;
+  }
+
+  private failSource(row: ActiveTurnWithTask) {
+    const now = this.now();
+    this.db.transaction(() => {
+      const cur = this.currentTurn(row.task_id, row.turn, row.peer, row.session_id, row.msg_id);
+      if (!cur || parseStoredOrigin(cur.origin, cur.peer).sessionId) return;
+      this.db.updateTurnState(row.task_id, row.turn, 'error', now, {
+        resultPayload: JSON.stringify({ status: 'error', text: '来源会话缺失或无效，拒绝恢复' }),
+      });
+      this.db.updateTaskState(row.task_id, 'error', now);
+    });
+  }
+
+  // 信箱先提交，协同库可能落后多次换号。启动重放和在线核销均从当前编号沿凭证前进。
+  private reconcile(row: ActiveTurnWithTask, valid = !!parseStoredOrigin(row.origin, row.peer).sessionId): ActiveTurnWithTask | undefined {
+    const sid = row.session_id;
+    if (!sid || !row.msg_id || !this.box) return row;
+    const seen = new Set<string>();
+    while (row.msg_id && !seen.has(row.msg_id)) {
+      seen.add(row.msg_id);
+      const receipt = this.box.deliveryReceipt(sid, row.msg_id);
+      if (!receipt) return row;
+      if (receipt.state === 'reserved') return;
+      if (!valid) { this.failSource(row); return; }
+      if (receipt.state === 'discarded') {
+        this.finishTurn(row.task_id, row.turn, row.peer, sid, 'cancelled', '');
+        return;
+      }
+      const msgId = receipt.state === 'resent' ? receipt.replacement : undefined;
+      if (!msgId && (receipt.state !== 'confirmed' || row.state === 'running')) return row;
+      if (msgId) {
+        this.cancelRequested.delete(turnKey(row.task_id, row.turn));
+        if (this.trackers.get(sid)?.target.msg_id === row.msg_id) this.trackers.delete(sid);
+      }
+      const state = msgId ? 'queued' : 'running';
+      const now = this.now();
+      this.db.transaction(() => {
+        this.db.updateTurnState(row.task_id, row.turn, state, now, { msgId });
+        this.db.updateTaskState(row.task_id, state, now);
+      });
+      row = { ...row, state, msg_id: msgId ?? row.msg_id };
+      if (!msgId) return row;
+    }
+  }
+
+  /** 普通信箱也会主动投递，须在开闸前撤回无来源消息。 */
+  async rejectInvalidSources() {
+    if (this.stopped || this.db.isClosed) return [];
+    const valid = [];
+    for (const original of this.db.listTurnsByRoleAndStates('in', ['running', 'queued'])) {
+      if (this.stopped || this.db.isClosed) break;
+      const allowed = !!parseStoredOrigin(original.origin, original.peer).sessionId;
+      const row = this.reconcile(original, allowed);
+      if (!row) continue;
+      if (allowed) {
+        valid.push(row);
+        continue;
+      }
+      if (row.state === 'queued' && row.session_id && row.msg_id) {
+        if (await this.stopDelivery(row.session_id, row.msg_id, row.peer, true) === 'reserved') continue;
+        if (this.stopped || this.db.isClosed) break;
+      }
+      this.failSource(row);
+    }
+    return valid;
+  }
+
   /**
    * B 启动扫描：
    * - running 的轮：会话在 inflight 续跑中或正在运行 → 等它结束；否则取最后回复补发（无回复标 error）。
-   * - queued 的轮：主动触发 deliverPeerQueue 补投持久化队列。
+   * - queued 的轮：按原消息编号补受理，再唤醒对应会话。
    */
   async scanOnStartup(): Promise<void> {
     if (this.stopped || this.db.isClosed) return;
-    const activeTurns = this.db.listTurnsByRoleAndStates('in', ['running', 'queued']);
     const queuedSessions = new Set<string>();
-
-    for (const row of activeTurns) {
-      if (this.stopped || this.db.isClosed) return;
-      if (row.state === 'running') {
-        const sid = row.session_id;
-        if (!sid) {
-          this.finishTurn(row.task_id, row.turn, row.peer, null, 'error', '执行中断，缺少会话 id');
-          continue;
-        }
-        if (this.manager.isSessionActiveOrPendingResume(sid)) {
-          // 正在续跑或运行中，确保有 tracker 等待 onPeerTurn(end)
-          this.ensureTracker(sid);
-          continue;
-        }
-        // 会话已空闲：尝试从会话记录取最后一条回复补发结果
-        const reply = await this.readLastReply(sid, this.cwdOfTask(row.task_id));
-        if (this.stopped || this.db.isClosed) return;
-        if (reply) {
-          this.finishTurn(row.task_id, row.turn, row.peer, sid, 'done', reply);
-        } else {
-          this.finishTurn(row.task_id, row.turn, row.peer, sid, 'error', '服务重启后会话已空闲，未获取到回复');
-        }
-      } else if (row.state === 'queued' && row.session_id) {
-        queuedSessions.add(row.session_id);
-      }
-    }
+    await this.resumeRows(await this.rejectInvalidSources(), queuedSessions);
 
     for (const sid of queuedSessions) {
       if (this.stopped || this.db.isClosed) return;
       if (!this.manager.isSessionActiveOrPendingResume(sid)) {
         try {
-          await this.manager.deliverPeerQueue(sid);
+          await this.manager.coordinator.run({ type: 'resume', sessionId: sid }, { by: 'system', reason: 'recovery' });
         } catch { /* ignore */ }
       }
     }
@@ -216,7 +318,7 @@ export class CollabExecutor {
   }
 
   private replyIfCancelled(mail: MailInRow, taskId: string, payload: Record<string, unknown>): boolean {
-    const peer = taskPeerKey(mail.peer);
+    const peer = sourceKey(mail, payload);
     const cancellation = this.db.earlyCancel(peer, taskId, mail.turn);
     if (!cancellation) return false;
     if (cancellation === 'replied') return true;
@@ -233,7 +335,7 @@ export class CollabExecutor {
       const now = this.now();
       if (!task) {
         this.db.insertTask({
-          task_id: taskId, role: 'in', peer, session_id: null, state: 'cancelled',
+          task_id: taskId, role: 'in', peer: taskPeerKey(mail.peer), session_id: null, state: 'cancelled',
           origin: JSON.stringify(parseOrigin(payload.origin, mail.peer)), cwd: specifiedCwd(payload.cwd),
           created_at: now, updated_at: now,
         });
@@ -249,6 +351,7 @@ export class CollabExecutor {
     const taskId = this.inIdOf(mail);
     const task = this.db.getTask(taskId);
     if (task && (task.role !== 'in' || !this.mailbox.matchesTaskPeer(mail, task.peer))) return;
+    if (!sameSource(task, mail, payload)) return;
     const prompt = asStr(payload.prompt);
     if (!prompt.trim()) return;
     if (this.replyIfCancelled(mail, taskId, payload)) return;
@@ -271,7 +374,7 @@ export class CollabExecutor {
     // 先写库再发送
     const inserted = this.db.transaction(() => {
       const peer = taskPeerKey(mail.peer);
-      if (this.db.earlyCancel(peer, taskId, mail.turn)) return 'retry';
+      if (this.db.earlyCancel(sourceKey(mail, payload), taskId, mail.turn)) return 'retry';
       const ok = this.db.insertTask({
         task_id: taskId,
         role: 'in',
@@ -284,7 +387,7 @@ export class CollabExecutor {
         updated_at: now,
       });
       if (!ok) return false;
-      this.db.bindEarlyCancels(peer, taskId, now);
+      this.db.bindEarlyCancels(sourceKey(mail, payload), taskId, now);
       this.db.upsertTurn({
         task_id: taskId,
         turn: mail.turn,
@@ -323,6 +426,7 @@ export class CollabExecutor {
     const taskId = this.inIdOf(mail);
     const task = this.db.getTask(taskId);
     if (task && (task.role !== 'in' || !this.mailbox.matchesTaskPeer(mail, task.peer))) return;
+    if (!sameSource(task, mail, payload)) return;
     const rawText = asStr(payload.text) || asStr(payload.prompt);
     if (!rawText.trim()) return;
     if (this.replyIfCancelled(mail, taskId, payload) || !task) return;
@@ -332,14 +436,7 @@ export class CollabExecutor {
     const cwd = this.appendCwd(mail, task, payload.cwd, false);
     if (cwd === null) return;
 
-    const storedOrigin = parseStoredOrigin(task.origin, mail.peer);
-    const nextOrigin: PeerOrigin = isObj(payload.origin)
-      ? {
-          machine: mail.peer,
-          sessionId: asStr(payload.origin.sessionId).trim() || storedOrigin.sessionId,
-          title: asStr(payload.origin.title).trim() || storedOrigin.title,
-        }
-      : storedOrigin;
+    const nextOrigin = parseStoredOrigin(task.origin, mail.peer);
 
     const sessionId = task.session_id ?? randomUUID();
     const msgId = randomUUID();
@@ -348,7 +445,7 @@ export class CollabExecutor {
     const now = this.now();
 
     const inserted = this.db.transaction(() => {
-      if (this.db.earlyCancel(taskPeerKey(mail.peer), taskId, mail.turn)) return 'retry';
+      if (this.db.earlyCancel(sourceKey(mail, payload), taskId, mail.turn)) return 'retry';
       const ok = this.db.insertTurnIfAbsent({
         task_id: taskId,
         turn: mail.turn,
@@ -362,7 +459,6 @@ export class CollabExecutor {
         this.db.updateTaskCwd(taskId, cwd, now);
         this.db.updateTaskState(taskId, 'queued', now);
       }
-      this.db.updateTaskOrigin(taskId, JSON.stringify(nextOrigin), now);
       return true;
     });
     if (inserted === 'retry') return 'retry';
@@ -387,12 +483,12 @@ export class CollabExecutor {
   private async acceptTurn(mail: MailInRow, taskId: string, peer: string, params: PeerTurnStartParams): Promise<void | 'retry'> {
     const { sessionId, msgId, cwd, isNew } = params;
     try {
-      await this.manager.startPeerTurn(params);
+      await this.manager.entries.peer(params);
     } catch (e) {
       if (this.stopped || this.db.isClosed) return 'retry';
       if (isObj(e) && asStr(e.code).startsWith('ERR_SQLITE')) throw e;
       if (this.db.getTurn(taskId, mail.turn)?.state === 'queued') {
-        this.finishTurn(taskId, mail.turn, peer, sessionId, 'error', `${isNew ? '启动执行' : '追加任务'}失败: ${errMsg(e)}`);
+        this.finishTurn(taskId, mail.turn, peer, sessionId, 'error', `${isNew ? '启动执行' : '追加任务'}失败: ${errMsg(e)}`, undefined, msgId);
       }
       return;
     }
@@ -409,14 +505,15 @@ export class CollabExecutor {
     }
   }
 
-  private async handleTaskCancel(mail: MailInRow): Promise<void> {
+  private async handleTaskCancel(mail: MailInRow, payload: Record<string, unknown>): Promise<void> {
     const taskId = this.inIdOf(mail);
     const active = this.db.transaction(() => {
       const task = this.db.getTask(taskId);
       if (task && (task.role !== 'in' || !this.mailbox.matchesTaskPeer(mail, task.peer))) return;
+      if (!sameSource(task, mail, payload)) return;
       const turn = this.db.getTurn(taskId, mail.turn);
       if (!task || !turn) {
-        this.db.recordEarlyCancel(taskPeerKey(mail.peer), taskId, mail.turn, mail.received_at);
+        this.db.recordEarlyCancel(sourceKey(mail, payload), taskId, mail.turn, mail.received_at);
         return;
       }
       if (!TERMINAL_TURN_STATES.has(turn.state)) return { task, turn };
@@ -432,58 +529,144 @@ export class CollabExecutor {
       return;
     }
 
-    const outcome = await this.manager.cancelPeerTurn(task.session_id, turn.msg_id ?? '');
+    await this.cancelDelivery(task.session_id, taskId, mail.turn, turn.msg_id);
+  }
+
+  private retryCancellation(sid: string, row: ActiveTurnWithTask) {
+    if (!this.cancelRequested.has(turnKey(row.task_id, row.turn))) return false;
+    this.enqueueEnd(sid, undefined, () => this.cancelDelivery(sid, row.task_id, row.turn, row.msg_id));
+    return true;
+  }
+
+  private async stopDelivery(sessionId: string, messageId: string, machine: string, queuedOnly = false) {
+    const result = await this.manager.coordinator.run({ type: 'stop', sessionId, messageId, queuedOnly }, { by: 'peer', machine });
+    if (result.status === 'failed') throw new Error(result.error);
+    if (result.status !== 'done' || !result.stopped) throw new Error('未确认撤回状态');
+    return result.stopped;
+  }
+
+  private async cancelDelivery(sid: string, taskId: string, turn: number, id: string | null) {
+    if (this.stopped || this.db.isClosed || !this.cancelRequested.has(turnKey(taskId, turn))) return;
+    let outcome;
+    const task = this.db.getTask(taskId);
+    if (!task || !id) return;
+    try { outcome = await this.stopDelivery(sid, id, task.peer); }
+    catch (error) {
+      if (!this.stopped && !this.db.isClosed && this.cancelRequested.has(turnKey(taskId, turn))) this.waitingIdle.add(sid);
+      if (isObj(error) && asStr(error.code).startsWith('ERR_SQLITE')) throw error;
+      return;
+    }
 
     if (this.stopped || this.db.isClosed) return;
-    const fresh = this.db.getTurn(taskId, mail.turn);
-    if (!fresh || TERMINAL_TURN_STATES.has(fresh.state)) return;
-
-    if (outcome === 'cancelled_queued') {
-      this.finishTurn(taskId, mail.turn, task.peer, task.session_id, 'cancelled', '');
-    } else if (outcome === 'noop' && !this.manager.isSessionActiveOrPendingResume(task.session_id)) {
-      this.finishTurn(taskId, mail.turn, task.peer, task.session_id, 'cancelled', '');
+    // 空闲通知可能先于驱动清掉 turnId；重复中断时只接受有效尾号已提交的结果。
+    const tail = outcome === 'stopped' && !this.manager.isSessionActiveOrPendingResume(sid) && this.replyChain(sid, id).id;
+    if (outcome === 'reserved' || (outcome === 'stopped' && !(tail && this.box?.committedTurn(sid, tail)?.outcome)) || !this.canEnd(sid, id)) {
+      if (this.cancelRequested.has(turnKey(taskId, turn))) this.waitingIdle.add(sid);
+      return;
     }
-    // outcome === 'interrupted'：等待 onPeerTurn(end) 产出 cancelled 结果
+    const row = this.activeTurns(sid).find(t => t.task_id === taskId && t.turn === turn);
+    if (!row || row.msg_id !== id) return;
+    if (outcome === 'queued') this.finishTurn(taskId, turn, row.peer, sid, 'cancelled', '', undefined, id);
+    else await this.resumeRunning(row);
   }
 
   private onPeerTurn(sessionId: string, ev: PeerTurnEvent): void {
     if (this.stopped || this.db.isClosed) return;
-    if (ev.kind === 'start') {
+    if (ev.kind === 'activity') {
+      if (!this.waitingIdle.has(sessionId)) return;
+      this.waitingIdle.delete(sessionId);
+      this.enqueueEnd(sessionId, undefined, () => this.resumeIdle(sessionId));
+    } else if (ev.kind === 'start') {
       this.handlePeerTurnStart(sessionId, ev.msgId);
     } else if (ev.kind === 'event') {
       this.handlePeerEvent(sessionId, ev.event);
     } else if (ev.kind === 'end') {
-      const prev = this.endChains.get(sessionId) ?? Promise.resolve();
-      const next = prev
-        .then(() => this.handlePeerTurnEnd(sessionId, ev.info))
-        .catch(() => {})
-        .finally(() => {
-          if (this.endChains.get(sessionId) === next) {
-            this.endChains.delete(sessionId);
-          }
-        });
-      this.endChains.set(sessionId, next);
+      // 下一轮可能先开轮。闭包保留本轮快照，核销或重试仍须能取到它。
+      const turns = this.activeTurns(sessionId);
+      if (turns.length) this.waitingIdle.add(sessionId);
+      const matched = ev.msgId && turns.find(t => ownsPeerMessage(this.box, sessionId, t.msg_id, ev.msgId!));
+      if (!matched && ev.msgId && this.box?.deliveryReceipt(sessionId, ev.msgId)?.state === 'resent') return;
+      const target = matched || (!ev.msgId && this.runningTurn(sessionId, turns));
+      if (target && this.canEnd(sessionId, target.msg_id)) {
+        const current = this.trackers.get(sessionId);
+        const tracker = current?.target.msg_id === target.msg_id ? current : undefined;
+        if (ev.msgId && this.replyChain(sessionId, target.msg_id).id !== ev.msgId) return;
+        const snapshot = ev.msgId && tracker?.matchedStart !== ev.msgId ? undefined : tracker;
+        this.enqueueEnd(sessionId, target, () => this.handlePeerTurnEnd(sessionId, target, snapshot, matched ? ev.info : undefined, ev.msgId));
+      }
+      // 结束回调返回后再看空闲状态；不为遗留轮占住编号，真实结束事件仍可先摘走快照。
+      if (turns.some(t => t !== target && t.state === 'running')) {
+        this.enqueueEnd(sessionId, undefined, () => this.resumeIdle(sessionId));
+      }
     }
   }
 
-  private ensureTracker(sessionId: string): TurnTracker {
+  private waitIfBusy(sid: string) {
+    if (!this.manager.isSessionActiveOrPendingResume(sid)) return false;
+    this.waitingIdle.add(sid);
+    return true;
+  }
+
+  private deferFinish(sid: string | null, error: unknown) {
+    if (this.stopped || this.db.isClosed) return;
+    if (sid) this.waitingIdle.add(sid);
+    if (!this.manager.peerStopping) console.warn('[collab] 收尾失败，等待下次通知', sid, errMsg(error));
+  }
+
+  private async resumeIdle(sid: string) {
+    try {
+      if (this.stopped || this.db.isClosed || this.waitIfBusy(sid)) return;
+      const rows = this.activeTurns(sid);
+      if (!rows.length) { this.waitingIdle.delete(sid); return; }
+      await this.resumeRows(rows);
+      if (!this.stopped && !this.db.isClosed && this.activeTurns(sid).length) this.waitingIdle.add(sid);
+    } catch (error) { this.deferFinish(sid, error); }
+  }
+
+  private async resumeRows(rows: ActiveTurnWithTask[], queuedSessions?: Set<string>) {
+    for (const row of rows) {
+      if (this.stopped || this.db.isClosed) return;
+      try {
+        if (!queuedSessions && row.session_id && this.cancelRequested.has(turnKey(row.task_id, row.turn))) {
+          await this.cancelDelivery(row.session_id, row.task_id, row.turn, row.msg_id);
+          continue;
+        }
+        if (row.state === 'queued' && row.session_id) queuedSessions?.add(row.session_id);
+        if (row.state !== 'running') continue;
+        // 启动扫描已核销；在线只读当前凭证，换号和放弃由核销回调接管，避免用旧快照改写新轮。
+        if (!queuedSessions && row.session_id && !this.canEnd(row.session_id, row.msg_id)) continue;
+        await this.resumeRunning(row);
+      } catch (error) { this.deferFinish(row.session_id, error); }
+    }
+  }
+
+  private enqueueEnd(sid: string, row: ActiveTurnWithTask | undefined, work: () => Promise<void>) {
+    const key = row && endingKey(row);
+    if (key) this.ending.add(key);
+    const next = (this.endChains.get(sid) ?? Promise.resolve()).then(work).catch(error => this.deferFinish(sid, error)).finally(() => {
+      if (key) this.ending.delete(key);
+      if (this.endChains.get(sid) === next) this.endChains.delete(sid);
+    });
+    this.endChains.set(sid, next);
+  }
+
+  private ensureTracker(sessionId: string, target: ActiveTurnWithTask): TurnTracker {
     let t = this.trackers.get(sessionId);
-    if (!t) {
-      t = { usage: new ClaudeUsageAdapter(), points: new Map(), lastErrorText: '' };
+    if (!t || t.target.task_id !== target.task_id || t.target.turn !== target.turn) {
+      t = { target, usage: new ClaudeUsageAdapter(), points: new Map(), lastErrorText: '' };
       this.trackers.set(sessionId, t);
     }
     return t;
   }
 
   private handlePeerTurnStart(sessionId: string, msgId: string): void {
-    const task = this.db.getTaskBySession('in', sessionId);
-    if (!task) return;
-    const turns = this.db.listTurns(task.task_id);
-    const matched = turns.find((t) => t.msg_id === msgId);
+    const matched = this.activeTurns(sessionId).find(t => ownsPeerMessage(this.box, sessionId, t.msg_id, msgId));
     if (matched) {
-      if (TERMINAL_TURN_STATES.has(matched.state)) return;
-      // 重置本轮用量追踪器
-      this.trackers.set(sessionId, { usage: new ClaudeUsageAdapter(), points: new Map(), lastErrorText: '' });
+      this.waitingIdle.add(sessionId);
+      const task = matched;
+      if (this.trackers.get(sessionId)?.matchedStart !== msgId) this.trackers.delete(sessionId);
+      this.ensureTracker(sessionId, matched).matchedStart = msgId;
+      this.retryCancellation(sessionId, matched);
       if (matched.state !== 'running') {
         const now = this.now();
         this.db.transaction(() => {
@@ -498,11 +681,8 @@ export class CollabExecutor {
       }
       return;
     }
-    // 未匹配到 msgId（如 B 重启后 recoverInterrupted 发出的续接消息）：归属给当前 running 的轮
-    const running = turns.find((t) => t.state === 'running');
-    if (running) {
-      this.ensureTracker(sessionId);
-    }
+    // 后续流事件不带开轮编号，不能沿用上一轮的跟踪器。
+    this.trackers.delete(sessionId);
   }
 
   private handlePeerEvent(sessionId: string, raw: unknown): void {
@@ -510,7 +690,7 @@ export class CollabExecutor {
     // 忽略子代理内部事件
     if (typeof raw.parent_tool_use_id === 'string' && raw.parent_tool_use_id) return;
     const tracker = this.trackers.get(sessionId);
-    if (!tracker) return;
+    if (!tracker?.matchedStart) return;
 
     for (const pt of safePush(tracker.usage, raw)) {
       tracker.points.set(pt.id, pt);
@@ -531,62 +711,106 @@ export class CollabExecutor {
     }
   }
 
-  private async handlePeerTurnEnd(sessionId: string, info?: TurnEndInfo): Promise<void> {
+  private async handlePeerTurnEnd(sessionId: string, targetTurn: ActiveTurnWithTask, tracker?: TurnTracker, info?: TurnEndInfo, msgId?: string): Promise<void> {
     if (this.stopped || this.db.isClosed) return;
-    const task = this.db.getTaskBySession('in', sessionId);
-    if (!task) return;
-
-    const targetTurn = this.pickTurnForEnd(task, info);
-    if (!targetTurn) return;
-
-    const tracker = this.trackers.get(sessionId);
-    this.trackers.delete(sessionId);
-
-    const key = turnKey(task.task_id, targetTurn.turn);
-    const cancelled = Boolean(info?.interrupted) || this.cancelRequested.has(key);
+    const { reply, outcome, id } = await this.readReply(sessionId, targetTurn.msg_id, targetTurn.cwd, info?.text, msgId);
+    if (this.stopped || this.db.isClosed) return;
+    if (outcome === 'reserved') {
+      this.waitingIdle.add(sessionId);
+      return;
+    }
+    const key = turnKey(targetTurn.task_id, targetTurn.turn);
+    const cancelled = Boolean(info?.interrupted) || outcome === 'interrupted' || this.cancelRequested.has(key);
     const status: 'done' | 'error' | 'cancelled' = cancelled
       ? 'cancelled'
-      : info?.ok === false
+      : info?.ok === false || outcome === 'error'
         ? 'error'
         : 'done';
 
-    const reply = await this.readLastReply(sessionId, task.cwd);
-    if (this.stopped || this.db.isClosed) return;
-
     let text = reply ?? '';
     if (status === 'error' && !text) {
-      text = tracker?.lastErrorText || '远端执行出错';
+      text = tracker?.lastErrorText || '未获取到回复';
     }
     const usage = buildUsageSummary(tracker);
-    this.finishTurn(task.task_id, targetTurn.turn, task.peer, sessionId, status, text, usage);
+    const missing = !text && status === 'done';
+    this.finishTurn(targetTurn.task_id, targetTurn.turn, targetTurn.peer, sessionId, missing ? 'error' : status,
+      missing ? '未获取到回复' : text, usage, targetTurn.msg_id, id);
   }
 
-  private pickTurnForEnd(task: CollabTaskRow, info?: TurnEndInfo): CollabTurnRow | null {
-    const turns = this.db.listTurns(task.task_id);
-    // 会话内同时最多一轮 running，优先归给当前 running 的轮（含重启续跑）
-    const running = turns.find((t) => t.state === 'running');
-    if (running) return running;
-    // 启动即失败未触发 cosyee_user 时，归给最早的 queued 轮
-    if (info?.ok === false || info?.interrupted) {
-      return turns.find((t) => t.state === 'queued') ?? null;
+  private canEnd(sid: string, id: string | null) {
+    return this.canEndState(id ? this.box?.deliveryReceipt(sid, id)?.state : undefined);
+  }
+
+  private canEndState(state?: string) {
+    return state !== 'reserved' && state !== 'resent' && state !== 'discarded';
+  }
+
+  private activeTurns(sessionId: string) {
+    return this.db.listTurnsByRoleAndStates('in', ['running', 'queued'], sessionId)
+      .filter(t => !this.ending.has(endingKey(t)) && parseStoredOrigin(t.origin, t.peer).sessionId);
+  }
+
+  private runningTurn(sessionId: string, turns = this.activeTurns(sessionId)) {
+    const running = turns.filter(t => t.state === 'running');
+    return running.length === 1 ? running[0] : null;
+  }
+
+  private async resumeRunning(row: ActiveTurnWithTask) {
+    if (this.stopped || this.db.isClosed || this.manager.peerStopping) return;
+    const sid = row.session_id;
+    if (!sid) return this.finishTurn(row.task_id, row.turn, row.peer, null, 'error', '执行中断，缺少会话 id');
+    const waiting = this.waitingIdle.has(sid);
+    if (this.waitIfBusy(sid)) {
+      if (!waiting && !this.trackers.has(sid)) {
+        const running = this.runningTurn(sid);
+        if (running) this.ensureTracker(sid, running);
+      }
+      return;
     }
-    return null;
+    const { reply, outcome, id } = await this.readReply(sid, row.msg_id, row.cwd);
+    if (outcome === 'reserved' && !this.stopped && !this.db.isClosed) { this.waitingIdle.add(sid); return; }
+    if (this.stopped || this.db.isClosed || this.manager.peerStopping || this.ending.has(endingKey(row)) || this.waitIfBusy(sid)) return;
+    const cancelled = outcome === 'interrupted' || this.cancelRequested.has(turnKey(row.task_id, row.turn));
+    const status = cancelled ? 'cancelled' : outcome === 'error' || !reply ? 'error' : 'done';
+    const tracker = this.trackers.get(sid);
+    const usage = tracker?.matchedStart && tracker.target.msg_id === row.msg_id && ownsPeerMessage(this.box, sid, row.msg_id, tracker.matchedStart)
+      ? buildUsageSummary(tracker) : undefined;
+    this.finishTurn(row.task_id, row.turn, row.peer, sid, status, reply || (cancelled ? '' : '未获取到回复'), usage, row.msg_id, id);
   }
 
-  private async readLastReply(sessionId: string, cwd: string | null | undefined): Promise<string | null> {
+  private replyChain(sid: string, root: string | null) {
+    const continuations = root && this.box ? this.box.continuations(sid, root) : [];
+    for (let i = continuations.length - 1; i >= 0; i--) {
+      const id = continuations[i]!;
+      const state = this.box?.deliveryReceipt(sid, id)?.state;
+      if (state !== 'discarded') return { id, state, continuations: continuations.slice(0, i + 1) };
+    }
+    return { id: root, state: undefined, continuations: [] };
+  }
+
+  private async readReply(sessionId: string, replyTo: string | null, cwd: string | null | undefined, nativeText?: string, msgId?: string): Promise<{ id: string | null; reply?: string; outcome?: string }> {
+    const { id, state, continuations } = this.replyChain(sessionId, replyTo);
+    if (!replyTo || !id) return { id };
+    if (state === 'reserved' || (msgId && msgId !== id)) return { id, outcome: 'reserved' };
+    let saved = this.box?.committedTurn(sessionId, id);
+    // turnOfMessage 在开轮时就能命中，只有写入 outcome 才是已提交结果。
+    const incomplete = !saved?.outcome && state === 'confirmed';
+    if (incomplete && this.waitIfBusy(sessionId)) return { id, outcome: 'reserved' };
+    if (nativeText?.trim() && msgId === id) return { id, reply: nativeText, outcome: saved?.outcome };
+    for (let i = continuations.length - 2; !saved?.outcome && i >= 0; i--) {
+      saved = this.box?.committedTurn(sessionId, continuations[i]!);
+    }
+    if (!saved?.outcome && id !== replyTo) saved = this.box?.committedTurn(sessionId, replyTo);
+    const outcome = incomplete && saved?.outcome !== 'interrupted' ? 'error' : saved?.outcome;
+    if (saved?.text?.trim()) return { id, reply: saved.text, outcome };
     try {
-      const detail = await this.sessions.detail(sessionId, cwd ?? this.collabWorkspace(), { full: true });
-      if (typeof detail.lastReplyFull === 'string') return detail.lastReplyFull;
-      if (typeof detail.lastReply === 'string') return detail.lastReply;
-      return null;
-    } catch {
-      return null;
+      const detail = await this.sessions.detail(sessionId, cwd ?? this.collabWorkspace(), { full: true, replyTo,
+        ...(continuations?.length && { continuations }) });
+      return { id, reply: detail.lastReplyFull || undefined, outcome };
+    } catch (error) {
+      if (isObj(error) && asStr(error.code).startsWith('ERR_SQLITE')) throw error;
+      return { id, outcome };
     }
-  }
-
-  /** 任务的执行目录（旧记录为 null = 协作工作空间） */
-  private cwdOfTask(taskId: string): string | null {
-    return this.db.getTask(taskId)?.cwd ?? null;
   }
 
   private finishTurn(
@@ -597,12 +821,21 @@ export class CollabExecutor {
     status: 'done' | 'error' | 'cancelled',
     text: string,
     usage?: Record<string, unknown>,
+    expectedId?: string | null,
+    expectedTail?: string | null,
   ): void {
-    const key = turnKey(taskId, turn);
-    this.cancelRequested.delete(key);
-
-    const cur = this.db.getTurn(taskId, turn);
-    if (!cur || TERMINAL_TURN_STATES.has(cur.state)) return;
+    const cur = this.currentTurn(taskId, turn, peer, sessionId, expectedId);
+    if (!cur || !parseStoredOrigin(cur.origin, peer).sessionId) return;
+    // 读取正文时信箱可能已换号，而协同库尚未收到核销通知。
+    if (expectedId !== undefined && sessionId && cur.msg_id) {
+      const receipt = this.box?.deliveryReceipt(sessionId, cur.msg_id);
+      if (receipt && !this.canEndState(receipt.state)) return;
+      // 续接递归从原号凭证起步；没有原号凭证时不再做第二次递归查询。
+      if (receipt && expectedTail && this.replyChain(sessionId, cur.msg_id).id !== expectedTail) {
+        this.waitingIdle.add(sessionId);
+        return;
+      }
+    }
 
     const now = this.now();
     const payload: Record<string, unknown> = {
@@ -612,9 +845,18 @@ export class CollabExecutor {
       ...(sessionId ? { sessionId } : {}),
     };
 
-    this.mailbox.enqueue(peer, 'task.result', toWireId(taskId), turn, payload, () => {
-      this.db.updateTurnState(taskId, turn, status, now);
-      this.db.updateTaskState(taskId, status, now);
-    });
+    try {
+      this.mailbox.enqueue(peer, 'task.result', toWireId(taskId), turn, payload, () => {
+        this.db.updateTurnState(taskId, turn, status, now);
+        this.db.updateTaskState(taskId, status, now);
+      });
+    } catch (error) {
+      // 交给收尾链、逐行补发或收件处理入口告警，收件入口还须保留原信重试。
+      if (sessionId && !this.stopped && !this.db.isClosed) this.waitingIdle.add(sessionId);
+      throw error;
+    }
+    this.cancelRequested.delete(turnKey(taskId, turn));
+    if (sessionId && this.trackers.get(sessionId)?.target.msg_id === cur.msg_id) this.trackers.delete(sessionId);
+    if (sessionId && this.waitingIdle.has(sessionId) && !this.activeTurns(sessionId).length) this.waitingIdle.delete(sessionId);
   }
 }

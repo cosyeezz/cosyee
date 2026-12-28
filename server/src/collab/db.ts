@@ -71,6 +71,7 @@ export interface CollabTurnRow {
 }
 
 export interface ActiveTurnWithTask extends CollabTurnRow {
+  cwd: string | null;
   peer: string;
   session_id: string | null;
   origin: string | null;
@@ -484,13 +485,6 @@ export class CollabDb {
     return r ? toTask(r) : null;
   }
 
-  getTaskBySession(role: CollabRole, sessionId: string): CollabTaskRow | null {
-    const r = this.db
-      .prepare('SELECT * FROM collab_task WHERE role = ? AND session_id = ? LIMIT 1')
-      .get(role, sessionId);
-    return r ? toTask(r) : null;
-  }
-
   insertTask(row: CollabTaskRow): boolean {
     const res = this.db
       .prepare(
@@ -536,6 +530,14 @@ export class CollabDb {
   }
 
   // ───────────── collab_turn ─────────────
+
+  getTurnForFinish(taskId: string, turn: number) {
+    const row = this.db.prepare(`SELECT t.msg_id, t.state, k.peer, k.session_id, k.origin
+      FROM collab_turn t JOIN collab_task k ON k.task_id = t.task_id
+      WHERE t.task_id = ? AND t.turn = ? AND k.role = 'in'`).get(taskId, turn);
+    return row && { msg_id: asNullableStr(row.msg_id), state: asStr(row.state) as TurnState,
+      peer: asStr(row.peer), session_id: asNullableStr(row.session_id), origin: asNullableStr(row.origin) };
+  }
 
   getTurn(taskId: string, turn: number): CollabTurnRow | null {
     const r = this.db
@@ -588,6 +590,12 @@ export class CollabDb {
 
   hasLocalTurn(msgId: string): boolean {
     return Boolean(this.db.prepare('SELECT 1 AS ok FROM local_turn WHERE msg_id = ?').get(msgId));
+  }
+
+  localTurnSessions(ids: readonly string[]) {
+    const rows = this.db.prepare(`SELECT value FROM json_each(?) WHERE EXISTS
+      (SELECT 1 FROM local_turn WHERE session_id = value)`).all(JSON.stringify(ids));
+    return new Set(rows.map(row => String(row.value)));
   }
 
   hasLocalTurnForSession(sessionId: string): boolean {
@@ -688,24 +696,24 @@ export class CollabDb {
   }
 
   /** 按角色与轮次状态查询所有未终结的轮次（用于 B 启动扫描与 A 重启恢复） */
-  listTurnsByRoleAndStates(role: CollabRole, states: readonly TurnState[]): ActiveTurnWithTask[] {
+  listTurnsByRoleAndStates(role: CollabRole, states: readonly TurnState[], sessionId?: string): ActiveTurnWithTask[] {
     if (states.length === 0) return [];
     const placeholders = states.map(() => '?').join(', ');
     const rows = this.db
       .prepare(
         `SELECT t.task_id, t.turn, t.msg_id, t.state, t.result_id, t.result_payload, t.updated_at,
-                k.peer, k.session_id, k.origin, k.role
-         FROM collab_turn t
-         JOIN collab_task k ON k.task_id = t.task_id
-         WHERE k.role = ? AND t.state IN (${placeholders})
+                k.peer, k.session_id, k.origin, k.role, k.cwd
+         FROM ${sessionId === undefined ? 'collab_turn t JOIN collab_task k' : 'collab_task k CROSS JOIN collab_turn t'} ON k.task_id = t.task_id
+         WHERE k.role = ? ${sessionId === undefined ? '' : 'AND k.session_id = ?'} AND t.state IN (${placeholders})
          ORDER BY t.updated_at ASC, t.turn ASC`,
       )
-      .all(role, ...states);
+      .all(role, ...sessionId === undefined ? states : [sessionId, ...states]);
     return rows.map((r) => ({
       ...toTurn(r),
       peer: asStr(r.peer),
       session_id: asNullableStr(r.session_id),
       origin: asNullableStr(r.origin),
+      cwd: asNullableStr(r.cwd),
       role: asStr(r.role) as CollabRole,
     }));
   }

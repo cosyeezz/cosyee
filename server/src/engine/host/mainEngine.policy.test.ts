@@ -61,7 +61,7 @@ it.each(matrix)('$engine：加载、投影、压缩与发送', async row => {
   expect(main.config).toMatchObject(row.preload ? { model: 'actual', effort: 'high' } : { model: 'desired', effort: 'low' });
   expect(sync).toHaveBeenCalledTimes(Number(row.projection));
   expect(onStatus.mock.calls.some(([, message]) => message === '超强模式未生效')).toBe(row.ultra);
-  main.setConfig({ model: 'old', effort: 'low', ultracode: false });
+  if (row.ultra) await main.configureLive({ ultracode: false }, () => true);
   await main.initInfo!();
   expect(configure.mock.calls).toEqual(row.ultra ? [[{ ultracode: false }]] : row.preload ? [[{ model: 'desired' }]] : []);
   const text = '@"a.JPG" @"b.txt"';

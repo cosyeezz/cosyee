@@ -16,7 +16,7 @@ interface ResumeHost {
   changed(): void;
   mkProgress(id: string, model: string): Job['progress'];
   table: Pick<JobTable, 'all' | 'restore'>;
-  persistence: Pick<DelegatePersistence, 'resolveIdRecord' | 'schedulePersist' | 'load'>;
+  persistence: Pick<DelegatePersistence, 'owns' | 'resolveIdRecord' | 'schedulePersist' | 'load'>;
   notifications: Pick<DelegateNotifications, 'restartInterrupted' | 'restore'>;
   execution: Pick<DelegateExecution, 'start'>;
   drainControl: Pick<DelegateDrain, 'active' | 'settled'>;
@@ -71,6 +71,7 @@ export class DelegateResume {
 
   private canResume(job: Job, token: symbol): boolean {
     if (this.attempts.get(job) !== token || this.h.closed() || job.state !== 'resuming') return false;
+    if (!this.h.persistence.owns(job.conversationId)) return false;
     if (!this.h.drainControl.active) return true;
     job.gen.retired = true;
     job.state = 'paused';
@@ -80,13 +81,19 @@ export class DelegateResume {
     return false;
   }
 
+  private start(job: Job, pj: PersistedJob, prompt: string, ctx: DelegateCtx, options: Parameters<DelegateExecution['start']>[3]): void {
+    try { this.h.execution.start(job, prompt, ctx, options); }
+    catch (e) { this.interrupt(job, pj, e instanceof Error ? e.message : RESTART_ERROR); }
+  }
+
   private async resumeInterruptedJob(job: Job, pj: PersistedJob): Promise<void> {
     if (this.h.closed() || job.state !== 'resuming') return;
     const token = Symbol();
     this.attempts.set(job, token);
     const rec = await this.h.persistence.resolveIdRecord(pj.conversationId);
     if (!this.canResume(job, token)) return;
-    const pendingRemote = this.o.getPendingRemoteTask?.(pj.conversationId) ?? null;
+    if (!rec) return this.interrupt(job, pj, '委派归属或绑定不存在，无法恢复');
+    const pendingRemote = rec.backend === 'remote' ? this.o.getPendingRemoteTask?.(pj.conversationId) ?? null : null;
     if (rec?.backend === 'remote' && !pendingRemote) {
       return this.interrupt(job, pj);
     }
@@ -104,7 +111,7 @@ export class DelegateResume {
         return this.interrupt(job, pj);
       }
       const baseAgent = resolveRecordedAgent(ctx, pj.agent);
-      job.agent = baseAgent.remote ? baseAgent : { ...baseAgent, remote: { machine: pendingRemote.peer } };
+      job.agent = { ...baseAgent, remote: { machine: pendingRemote.peer } };
       job.restored = false;
       job.cwd = pj.cwd || ctx.cwd;
       job.cwdExplicit = pj.cwdExplicit === true;
@@ -113,13 +120,9 @@ export class DelegateResume {
       job.skillNames = pj.skills ?? [];
       job.progress = this.h.mkProgress(job.toolUseId, '');
       const wasForeground = !pj.background || pj.wasForeground === true;
-      this.h.execution.start(job, pj.prompt ?? '', ctx, {
-        background: true,
-        fromRestart: true,
-        wasForeground,
-        originalPrompt: pj.prompt ?? '',
-        initialState: 'running',
-        attach: true,
+      this.start(job, pj, pj.prompt ?? '', ctx, {
+        background: true, fromRestart: true, wasForeground, originalPrompt: pj.prompt ?? '',
+        initialState: 'running', attach: true,
       });
       return;
     }
@@ -161,7 +164,7 @@ export class DelegateResume {
       }
       routed = { ...choice, accountId: pj.requestedAccountId };
     }
-    this.h.execution.start(job, promptToSend, ctx, {
+    this.start(job, pj, promptToSend, ctx, {
       background: true,
       requestedAccountId: pj.requestedAccountId,
       routed,
@@ -178,12 +181,19 @@ export class DelegateResume {
     this.h.notifications.restore(saved);
     let dirty = false;
     const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
+    // 旧文件导入和数据库主键保证同一主会话内每个委派编号只有一条。
     for (const pj of saved.jobs) {
+      if (!this.h.persistence.owns(pj.conversationId)) {
+        console.warn('[delegate] 委派归属不存在或冲突，无法恢复');
+        dirty = true;
+        continue;
+      }
       const wasActive = pj.state === 'running' || pj.state === 'resuming' || pj.state === 'paused';
       const canTryResume = wasActive && !!this.o.resolveResumeCtx;
       const endedAt = wasActive && !canTryResume ? this.h.now() : pj.endedAt;
       const job = this.h.table.restore(pj, wasActive, canTryResume, endedAt);
       if (canTryResume) {
+        if (pj.runRoute) job.runRoute = pj.runRoute;
         toResume.push({ job, pj });
         dirty = true;
       } else if (wasActive) {

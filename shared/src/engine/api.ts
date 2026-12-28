@@ -7,8 +7,6 @@
  */
 import type {
   CapabilityDecl,
-  ConfigureResult,
-  ConfigureSession,
   EngineAccountInfo,
   EngineContextUsage,
   EngineDescriptor,
@@ -18,7 +16,6 @@ import type {
   EngineSkillInfo,
   EngineToolInfo,
   EngineType,
-  QuotaInfo,
   ResourcePolicy,
 } from './contract.ts';
 
@@ -42,12 +39,6 @@ export interface EngineSessionView {
   capabilities: CapabilityDecl[];
 }
 
-export interface EngineInvokeBody {
-  cap: string;
-  op: string;
-  payload: unknown;
-}
-
 const seg = encodeURIComponent;
 
 export const ENGINE_ROUTES = {
@@ -57,8 +48,6 @@ export const ENGINE_ROUTES = {
   accounts: (type: EngineType) => `/api/engines/${seg(type)}/accounts`,
   /** GET EngineAccountQuery → EngineModel[] */
   models: (type: EngineType) => `/api/engines/${seg(type)}/models`,
-  /** GET EngineAccountQuery → QuotaInfo | null */
-  quota: (type: EngineType) => `/api/engines/${seg(type)}/quota`,
   /** GET EngineScopeQuery → EngineToolInfo[] */
   tools: (type: EngineType) => `/api/engines/${seg(type)}/tools`,
   /** GET EngineScopeQuery → EngineSkillInfo[] */
@@ -67,12 +56,10 @@ export const ENGINE_ROUTES = {
   mcp: (type: EngineType) => `/api/engines/${seg(type)}/mcp`,
   /** GET ?machine → ResourcePolicy；PUT ResourcePolicy → ResourcePolicy */
   policy: (type: EngineType) => `/api/engines/${seg(type)}/policy`,
-  /** GET ?machine → EngineSessionView；PATCH ConfigureSession → ConfigureResult */
+  /** GET ?machine → EngineSessionView */
   session: (id: string) => `/api/engine/sessions/${seg(id)}`,
   /** GET ?machine → EngineContextUsage | null */
   context: (id: string) => `/api/engine/sessions/${seg(id)}/context`,
-  /** POST EngineInvokeBody → 该操作的返回值 */
-  invoke: (id: string) => `/api/engine/sessions/${seg(id)}/invoke`,
 } as const;
 
 /** 各接口的返回类型，两端共用 */
@@ -80,18 +67,14 @@ export interface EngineApiResponses {
   engines: EngineDescriptor[];
   accounts: EngineAccountInfo[];
   models: EngineModel[];
-  quota: QuotaInfo | null;
   tools: EngineToolInfo[];
   skills: EngineSkillInfo[];
   mcp: EngineMcpInfo[];
   policy: ResourcePolicy;
   session: EngineSessionView;
-  configure: ConfigureResult;
   context: EngineContextUsage | null;
 }
 
 export interface EngineApiBodies {
   policy: ResourcePolicy;
-  configure: ConfigureSession;
-  invoke: EngineInvokeBody;
 }

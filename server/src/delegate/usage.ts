@@ -37,7 +37,7 @@ export function resolveAccountKind(options: UsageHost['options'], backend: Ledge
 /** 压缩只更新最近上下文；正常请求还统计峰值，再由调用方判断提醒和打断。 */
 export function handleUsage(
   host: UsageHost, source: UsageSource, point: CachePoint, win: number | null,
-  onRequest?: (tokens: number | undefined) => void, extra?: { reasoning?: number },
+  onRequest?: (tokens: number | undefined) => void, extra?: { reasoning?: number }, writable?: () => boolean,
 ): void {
   const { job, gen, options, toolUseId } = host;
   const { backendId, accountId, sessionId, effort } = source;
@@ -52,7 +52,7 @@ export function handleUsage(
       });
     } catch { /* 采集失败不影响输出 */ }
   }
-  if (job.gen !== gen) return;
+  if (writable ? !writable() : job.gen !== gen) return;
   host.markRunning();
   addUsage(job, point);
   const tokens = contextTokensOf(point);

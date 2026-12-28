@@ -5,6 +5,7 @@ import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { DelegateJobInfo, SubagentRun, Turn } from '@cosyee/shared';
 import { withRecord } from '../../core/reducer';
+import { setActivitySummary } from '../../core/activitySummary';
 import { SessionDock } from './SessionDock';
 import { SubagentOverlay } from './SubagentOverlay';
 import { DelegateContext } from './delegateContext';
@@ -132,6 +133,7 @@ describe('SubagentOverlay：委派停止与底部统计区', () => {
 
   it('底部统计区默认展开，点击标题行可收起再展开，有数据时展示两块卡片（ContextTrend + 花费）', () => {
     const withStats = run({
+      owned: true,
       status: 'done',
       model: 'claude-sonnet-4-5-20250929',
       effort: 'medium',
@@ -169,7 +171,7 @@ describe('SubagentOverlay：委派停止与底部统计区', () => {
   });
 
   it('已结束 / 没有任务快照 / 普通子代理：不显示停止按钮，不渲染追加输入框', () => {
-    mount(<SubagentOverlay run={run({ status: 'done' })} {...props()} />);
+    mount(<SubagentOverlay run={run({ status: 'done' })} {...props()} delegates={[job({ state: 'done' })]} />);
     expect(q('.cz-flow__head-btn')).toBeNull();
     expect(q('.cz-flow__append')).toBeNull();
     mount(<SubagentOverlay run={run()} {...props()} delegates={[]} />);
@@ -184,12 +186,41 @@ describe('SubagentOverlay：委派停止与底部统计区', () => {
 describe('SessionDock 子代理行：委派的停止按钮', () => {
   const t = (runs: SubagentRun[]): Turn => turn({ id: 't1', status: 'done', subagents: runs });
 
+  it.each([true, false])('已加载=%s：历史归属不依赖最近 50 条或续聊后的工具编号', loaded => {
+    const open = vi.fn();
+    const delegates = Array.from({ length: 50 }, (_, i) => job({ toolUseId: `new-${i}` }));
+    setActivitySummary('history', { version: 'v', skills: [], mcp: [], skillCalls: {}, toolCalls: {}, subagents:
+      [true, false].map((owned, i) => ({ owned, title: '历史', turn: 0, toolUseId: String(i), delegate: true, background: true, status: 'done', ...(!owned ? { delegateState: 'stopped' as const } : {}) })) });
+    mount(<SessionDock turns={loaded ? [t([run({ toolUseId: '0' }), run({ toolUseId: '1' })])] : []} delegates={delegates} sessionKey="history" onOpenSubagent={open} />);
+    const head = q<HTMLButtonElement>('.cz-flow__agents-head')!;
+    expect(head.textContent).not.toContain('执行中');
+    if (head.getAttribute('aria-expanded') !== 'true') act(() => head.click());
+    const rows = document.querySelectorAll<HTMLButtonElement>('.cz-flow__agent-row');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.disabled).toBe(false);
+    act(() => rows[0]!.click());
+    expect(open).toHaveBeenCalledWith(expect.any(String), '0');
+    expect(rows[1]!.disabled).toBe(true);
+    expect(q('[data-delegate-state="running"]')).toBeNull();
+    expect(q('.cz-flow__agent-time')).toBeNull();
+  });
+
+  it('无汇总无任务时，历史卡片不计时、不展开、不可打开', () => {
+    mount(<SessionDock turns={[t([run()])]} sessionKey="no-summary" onOpenSubagent={vi.fn()} />);
+    const head = q<HTMLButtonElement>('.cz-flow__agents-head')!;
+    expect(head.textContent).toContain('已结束');
+    expect(head.getAttribute('aria-expanded')).toBe('false');
+    act(() => head.click());
+    expect(q<HTMLButtonElement>('.cz-flow__agent-row')!.disabled).toBe(true);
+    expect(q('.cz-flow__agent-time')).toBeNull();
+  });
+
   it('执行中的委派行有停止按钮，点击只停止、不打开浮层；带「后台」标', () => {
     const stop = vi.fn();
     const open = vi.fn();
     mount(
       <DelegateContext.Provider value={{ stop }}>
-        <SessionDock turns={[t([run()])]} sessionKey="s1" onOpenSubagent={open} />
+        <SessionDock turns={[t([run()])]} delegates={[job()]} sessionKey="s1" onOpenSubagent={open} />
       </DelegateContext.Provider>,
     );
     expect(q('.cz-flow__agent-bg')!.textContent).toBe('后台');
@@ -224,12 +255,13 @@ describe('SessionDock 子代理行：委派的停止按钮', () => {
               run({ toolUseId: 'D1', status: 'done', title: '已完成任务' }),
             ]),
           ]}
+          delegates={[job({ toolUseId: 'R', state: 'resuming' }), job({ toolUseId: 'P', state: 'paused' })]}
           sessionKey="s-rp"
         />
       </DelegateContext.Provider>,
     );
     // 1/3 已完成，resuming 和 paused 都计为未结束
-    expect(q('.cz-flow__agents-head')!.textContent).toContain('3 个子代理执行中 1/3');
+    expect(q('.cz-flow__agents-head')!.textContent).toContain('1 个子代理执行中 1/3');
     const resumingRow = document.querySelector('[data-delegate-state="resuming"]')!;
     const pausedRow = document.querySelector('[data-delegate-state="paused"]')!;
     expect(resumingRow.textContent).toContain('重启后续跑中');
@@ -246,6 +278,7 @@ describe('SessionDock 子代理行：委派的停止按钮', () => {
       <DelegateContext.Provider value={{ stop }}>
         <SessionDock
           turns={[t([run({ toolUseId: 'P', delegateState: 'paused', title: '暂停任务' })])]}
+          delegates={[job({ toolUseId: 'P', state: 'paused' })]}
           sessionKey="s-p-only"
         />
       </DelegateContext.Provider>,

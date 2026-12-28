@@ -92,7 +92,7 @@ describe('SessionDock：进行中展开，交付后收起', () => {
 
   it('后台子代理在主轮结束后仍展开，跑完才收起', () => {
     const t = (status: 'running' | 'done') => mkTurn({ id: 't1', subagents: [mkRun('a', { status, delegate: true, background: true })] });
-    render(<SessionDock turns={[t('running')]} sessionKey="s1" />);
+    render(<SessionDock turns={[t('running')]} delegates={[{ toolUseId: 'a', state: 'running' } as import('@cosyee/shared').DelegateJobInfo]} sessionKey="s1" />);
     expect(isOpen()).toBe(true);
     render(<SessionDock turns={[t('done')]} sessionKey="s1" />);
     expect(isOpen()).toBe(false);
@@ -210,7 +210,7 @@ describe('SessionDock', () => {
     expect(host!.querySelector('.cz-flow__mcp')).toBeNull();
 
     // 无需点击即可见原文案与列表项
-    expect(panels[0].querySelector('.cz-flow__agents-head')!.textContent).toBe('2 个子代理执行中 1/2');
+    expect(panels[0].querySelector('.cz-flow__agents-head')!.textContent).toBe('1 个子代理执行中 1/2');
     expect(panels[1].querySelector('.cz-flow__agents-head')!.textContent).toBe('已加载 1 个技能');
     expect([...host!.querySelectorAll('.cz-flow__agent-item .cz-flow__agent-title')].map((el) => el.textContent)).toEqual([
       '子代理 a',
@@ -258,7 +258,7 @@ describe('SessionDock', () => {
     });
     render(<SessionDock turns={[t1, tCompact, t2]} sessionKey="s1" />);
     expect(host!.querySelectorAll('.cz-flow__agents')).toHaveLength(3);
-    expect(host!.querySelector('.cz-flow__agents .cz-flow__agents-head')!.textContent).toBe('2 个子代理执行中 1/2');
+    expect(host!.querySelector('.cz-flow__agents .cz-flow__agents-head')!.textContent).toBe('1 个子代理执行中 1/2');
     expect(host!.querySelector('.cz-flow__skills .cz-flow__agents-head')!.textContent).toBe('正在加载技能 … 共 2 个');
     expect(host!.querySelector('.cz-flow__mcp .cz-flow__agents-head')!.textContent).toBe('调用了 2 个 MCP 服务');
     expect([...host!.querySelectorAll('.cz-flow__agent-item .cz-flow__agent-title')].map((el) => el.textContent)).toEqual([
@@ -320,7 +320,9 @@ describe('SessionDock', () => {
     ];
     render(
       <DelegateContext.Provider value={{ stop }}>
-        <SessionDock turns={turns} sessionKey="s1" onOpenSubagent={onOpen} />
+        <SessionDock turns={turns} sessionKey="s1" onOpenSubagent={onOpen} delegates={[{
+          toolUseId: 'D', conversationId: 'c1', description: 'd', background: true, state: 'running', startedAt: 1, pending: 0, tail: '',
+        }]} />
       </DelegateContext.Provider>,
     );
     act(() => host!.querySelector<HTMLButtonElement>('.cz-flow__agent-stop')!.click());

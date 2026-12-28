@@ -224,7 +224,7 @@ const MOCK_USAGE: ContextUsage = {
         },
         { name: 'delegate_send', tokens: 210, description: '给已有的委派任务追加指令或插话。' },
         { name: 'delegate_stop', tokens: 160, description: '停止正在运行的委派任务。' },
-        { name: 'delegate_result', tokens: 190, description: '凭完成通知中的 result_id 读取任务完整输出。' },
+        { name: 'delegate_result', tokens: 190, description: '凭完成通知或 delegate_stop 返回的 result_id 读取任务完整输出。' },
         { name: 'delegate_agents', tokens: 200, description: '列出当前可委派的智能体清单与用途。' },
         {
           name: 'request_compaction',

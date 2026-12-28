@@ -12,7 +12,7 @@ import type { DriverProcess } from '../engine/contract.js';
 import { createDelegateBackend } from '../engine/host/delegateBackend.js';
 import { createHostTestRegistry } from '../engine/runtime/testing.js';
 import type { GitRunner } from './context.js';
-import { DelegateJobs, type DelegateJobsOptions } from './jobs.js';
+import { DelegateJobs, type DelegateJobsOptions } from './jobsFixture.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
 import { FakeCli } from '../engine/adapters/acp/fake.js';
@@ -290,6 +290,29 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     expect(report).toEqual({ paused: [], finished: [], forced: [cid] });
     expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('paused');
     expect(finished).toHaveLength(0);
+  });
+
+  it('强制排空放回名额后，后位任务等解除而不显示旧位次', async () => {
+    const limiter = new WorkspaceLimiter(1);
+    const jobs = new DelegateJobs({ git: noGit, limiter, prevRunWaitMs: 5,
+      run: o => new Promise<BackendResult>((_, reject) => {
+        o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'busy', name: 'Bash', status: 'in_progress' });
+        o.signal.addEventListener('abort', () => reject(new Error('已取消')), { once: true });
+      }),
+    });
+    try {
+      const start = (id: string) => jobs.callTool('delegate', { agent: 'general-purpose', prompt: id, run_in_background: true },
+        makeCtx(), id, new AbortController().signal);
+      const first = extractConvId(await start('first'));
+      await waitUntil(() => !!jobs['table'].all[0]?.inProgressTools.size);
+      const second = extractConvId(await start('second'));
+      const queued = () => jobs.list().find(j => j.conversationId === second);
+      await waitUntil(() => !!queued()?.tail.includes('排队中'));
+      expect((await jobs.drain({ timeoutMs: 10 })).forced).toEqual([first]);
+      await waitUntil(() => limiter['slots'].size === 0);
+      await tick();
+      expect(queued()).toMatchObject({ state: 'running', tail: '' });
+    } finally { jobs.abortAll(); }
   });
 
   it('draining 时新委派（前台/后台）一律不启动并返回提示文本；已排队未开始任务保持排队并落盘', async () => {
@@ -629,7 +652,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const rec = new DelegateRecorder(dir);
     const sid = 'sess-resume-1';
     const cid = 'dlg_111111111111111111111111';
-    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-s1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
+    rec.createId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-s1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
     await rec.saveJobs(sid, {
       jobs: [
         {
@@ -696,7 +719,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const rec = new DelegateRecorder(dir);
     const sid = 'sess-resume-queue';
     const cid = 'dlg_222222222222222222222222';
-    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-q1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
+    rec.createId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-q1', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
     await rec.saveJobs(sid, {
       jobs: [
         {
@@ -759,7 +782,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const rec = new DelegateRecorder(dir);
     const sid = 'sess-resume-restart';
     const cid = 'dlg_333333333333333333333333';
-    await rec.saveId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-r2', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
+    rec.createId(cid, { backend: 'fake', group: 'agy', sessionId: 'bk-r2', accountId: 'default', agent: 'general-purpose', cwd: '/work', createdAt: 100 }, sid);
     await rec.saveJobs(sid, {
       jobs: [
         {

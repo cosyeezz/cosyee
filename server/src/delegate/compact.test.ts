@@ -3,7 +3,7 @@ import type { BackendCompactOptions, DelegateBackend } from './backend.js';
 import { beginCompact } from './compact.js';
 import { newGen } from './job.js';
 import { isDelegateCompactEvent } from '@cosyee/shared';
-import { DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobsFixture.js';
 import { WorkspaceLimiter } from './limiter.js';
 import type { DelegateCtx, Job } from './jobTypes.js';
 

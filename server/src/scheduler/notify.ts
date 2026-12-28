@@ -2,7 +2,7 @@ import type { ScheduleNotifyEvent, ScheduleTask, ScheduleTaskRun, ServerMsg } fr
 
 /** 向会话投递系统通知；会话不存在或无法投递返回 false */
 export interface NoticeSender {
-  sendNotice(sessionId: string, text: string, fallbackCwd?: string): Promise<boolean>;
+  sendNotice(sessionId: string, text: string, key: string): Promise<boolean>;
 }
 
 const levels = { success: 'ok', attention: 'warn', failure: 'error', stopped: 'info' } as const;
@@ -28,7 +28,7 @@ export function notifyRun(
     if (channels.length) broadcast({ t: 'schedule.notify', taskId: task.id, title, body, level: levels[event], channels });
     const sessionId = notify.sessionId ?? originSessionId;
     if (sessionId && notify.channels.includes('session')) {
-      void notice.sendNotice(sessionId, '定时任务「' + title + '」：' + body).catch(() => {});
+      void notice.sendNotice(sessionId, '定时任务「' + title + '」：' + body, `schedule:${run.id}:${event}`).catch(() => {});
     }
   }
 }

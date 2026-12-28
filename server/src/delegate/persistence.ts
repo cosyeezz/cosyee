@@ -3,8 +3,6 @@
 import { randomUUID } from 'node:crypto';
 import { isUnfinishedDelegate, type DelegateJobState, type DelegateNotification, type DelegateRunRoute, type SubagentRoute } from '@cosyee/shared';
 import {
-  isValidConvId,
-  LEGACY_CONV_RE,
   MAX_ID_CACHE,
   MAX_JOBS,
   PERSIST_RESULT_MAX,
@@ -12,7 +10,7 @@ import {
 } from './format.js';
 import { pendingFollowUps, type Gen, type QItem } from './jobTypes.js';
 import type { DelegateIdRecord, DelegateIndexEntry, PersistedJob, PersistedJobs } from './record.js';
-import type { DelegateCommit } from './store.js';
+import { atLeastAsNew, type DelegateCommit } from './store.js';
 
 export interface PersistableJob {
   conversationId: string;
@@ -38,12 +36,11 @@ export interface PersistableJob {
 }
 
 export interface PersistenceStorage {
-  results?: { readResult(id: string): Promise<string | null> };
-  ids?: { saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
+  results?: { readResult(id: string): string | null | Promise<string | null> };
+  ids?: { owns?(id: string): boolean; createId?(id: string, rec: DelegateIdRecord): void | Promise<void>; saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
   persist?: {
     save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
     load(): PersistedJobs | null;
-    upsertIndex?(entries: DelegateIndexEntry[]): Promise<void>;
   };
 }
 
@@ -96,6 +93,7 @@ export function toPersistedJob(j: PersistableJob): PersistedJob {
     ...(j.cwd ? { cwd: j.cwd } : {}),
     ...(j.cwdExplicit ? { cwdExplicit: true } : {}),
     ...(j.persistedRoute !== null ? { route: j.persistedRoute } : {}),
+    ...(j.runRoute ? { runRoute: j.runRoute } : {}),
     ...(j.gen.requestedAccountId ? { requestedAccountId: j.gen.requestedAccountId } : {}),
     ...(j.skillNames.length ? { skills: j.skillNames } : {}),
     ...(j.toolCalls > 0 ? { toolCalls: j.toolCalls } : {}),
@@ -106,17 +104,17 @@ export function toPersistedJob(j: PersistableJob): PersistedJob {
 
 export class DelegatePersistence {
   /** result_id → 完整结果，只留最近的；更早的从 storage.results 取 */
-  private readonly results = new Map<string, string>();
+  private readonly results = new Map<string, { conversationId: string; text: string }>();
   /** conversation_id → 后端会话映射 */
   private readonly idMap = new Map<string, DelegateIdRecord>();
   /** 全文已随快照落盘的结果：快照里对应的通知正文只存开头 */
   private readonly savedResults = new Set<string>();
-  /** 等下一次快照一起写的结果和交接授权 */
-  private commit: { results: NonNullable<DelegateCommit['results']>; handoff?: DelegateCommit['handoff'] } = { results: [] };
+  /** 等下一次快照一起写的结果 */
+  private commit: { results: NonNullable<DelegateCommit['results']> } = { results: [] };
   private saveFailed = false;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPersistP: Promise<void> = Promise.resolve();
-  private lastIndexJson: string | null = null;
+  private readonly evicted = new Map<string, DelegateIndexEntry>();
   private closed = false;
   private disposed = false;
   private readonly warn: (msg: string, err: unknown) => void;
@@ -131,7 +129,7 @@ export class DelegatePersistence {
   }
 
   indexSnapshot(): DelegateIndexEntry[] {
-    return this.o.getJobs().filter((j) => j.toolUseId).map(toIndexEntry);
+    return this.o.getJobs().filter((j) => j.toolUseId && this.owns(j.conversationId)).map(toIndexEntry);
   }
 
   snapshotPersisted(): PersistedJobs {
@@ -210,48 +208,54 @@ export class DelegatePersistence {
     this.disposed = true;
   }
 
-  setHandoff(target: string, notices: readonly DelegateNotification[]): void {
-    this.commit.handoff = { target, notices: [...notices] };
-  }
-
-  hasPendingHandoff(): boolean {
-    return !!this.commit.handoff;
+  owns(id: string): boolean {
+    return !this.disposed && this.o.storage.ids?.owns?.(id) === true;
   }
 
   /** 结果先进内存，由调用方随后的快照一起落盘 */
   storeResult(text: string, conversationId: string): string {
     const resultId = `res_${randomUUID().replace(/-/g, '')}`;
-    this.results.set(resultId, text);
+    this.results.set(resultId, { conversationId, text });
     if (this.results.size > MAX_JOBS) this.results.delete(this.results.keys().next().value!);
     if (this.o.storage.persist) this.commit.results = [...this.commit.results, { id: resultId, conversationId, text }];
     return resultId;
   }
 
   getCachedResult(resultId: string): string | undefined {
-    return this.results.get(resultId);
+    const hit = this.results.get(resultId);
+    return hit && this.owns(hit.conversationId) ? hit.text : undefined;
   }
 
-  async readResult(resultId: string): Promise<string | null> {
-    return this.results.get(resultId) ?? (await this.o.storage.results?.readResult(resultId)) ?? null;
+  readResult(resultId: string) {
+    return this.o.storage.results?.readResult(resultId) ?? null;
   }
 
   getId(id: string): DelegateIdRecord | undefined {
-    return this.idMap.get(id);
+    return this.owns(id) ? this.idMap.get(id) : undefined;
+  }
+
+  createIdRecord(id: string, rec: DelegateIdRecord): void | Promise<void> {
+    const ids = this.o.storage.ids;
+    if (!ids?.createId || !ids.owns || this.disposed) throw new Error('委派归属存储不可用');
+    const write = ids.createId(id, rec);
+    if (write) return write.then(() => this.cacheId(id, rec));
+    this.cacheId(id, rec);
   }
 
   saveIdRecord(id: string, rec: DelegateIdRecord): void {
     if (this.disposed) return;
+    if (!this.owns(id)) throw new Error('委派归属不存在或冲突');
     this.cacheId(id, rec);
     this.o.storage.ids?.saveId(id, rec).catch((e) => this.warn('[delegate] 委派会话落盘失败:', e));
   }
 
   async resolveIdRecord(id: string): Promise<DelegateIdRecord | null> {
+    if (!this.owns(id)) return null;
     const cached = this.idMap.get(id);
     if (cached) return cached;
-    if (!isValidConvId(id)) return null;
     if (this.o.storage.ids) {
-      // 旧的裸 UUID 也要能查到归属，否则别的会话凭编号就能续聊
       const disk = await this.o.storage.ids.readId(id);
+      if (!this.owns(id)) return null;
       if (disk) {
         // 等磁盘期间可能已经写进了更新的记录
         const fresh = this.idMap.get(id);
@@ -260,19 +264,15 @@ export class DelegatePersistence {
       }
       return disk;
     }
-    if (LEGACY_CONV_RE.test(id)) {
-      const legacy: DelegateIdRecord = { backend: 'agy', group: 'agy', sessionId: id, agent: 'general-purpose', cwd: '', createdAt: 0 };
-      this.cacheId(id, legacy);
-      return legacy;
-    }
     return null;
   }
 
-  /** 任务因超过 MAX_JOBS 被淘汰时，异步写回不淘汰的会话级索引 */
+  /** 淘汰项随下一份任务快照提交，不再单独写索引。 */
   upsertEvictedIndex(job: PersistableJob): void {
-    if (job.toolUseId && this.o.storage.persist?.upsertIndex) {
-      void this.o.storage.persist.upsertIndex([toIndexEntry(job)]).catch(() => {});
-    }
+    if (!job.toolUseId || !this.o.storage.persist) return;
+    const entry = toIndexEntry(job);
+    const old = this.evicted.get(entry.toolUseId);
+    if (!old || atLeastAsNew(entry, old)) this.evicted.set(entry.toolUseId, entry);
   }
 
   /** 放进内存缓存；超过上限丢掉最早放进去的（活跃/暂停任务的不丢，丢掉的之后从磁盘重读） */
@@ -290,35 +290,24 @@ export class DelegatePersistence {
   private writePersist(): void {
     const { persist } = this.o.storage;
     if (!persist) return;
-    const commit = this.commit;
+    const evicted = [...this.evicted.values()];
+    const commit = { ...this.commit, evicted };
     this.commit = { results: [] };
     for (const r of commit.results) this.savedResults.add(r.id);
     while (this.savedResults.size > MAX_JOBS * 4) this.savedResults.delete(this.savedResults.values().next().value!);
-    const save = (async () => persist.save(this.snapshotPersisted(), commit))().then(() => { this.saveFailed = false; }, (e) => {
+    this.lastPersistP = (async () => persist.save(this.snapshotPersisted(), commit))().then(() => {
+      this.saveFailed = false;
+      for (const entry of evicted) {
+        if (this.evicted.get(entry.toolUseId) === entry) this.evicted.delete(entry.toolUseId);
+      }
+    }, (e) => {
       // 没写成的留给下一次快照，通知正文也改回全文
       for (const r of commit.results) this.savedResults.delete(r.id);
       this.commit = {
         results: [...commit.results, ...this.commit.results].slice(-MAX_JOBS),
-        handoff: this.commit.handoff ?? commit.handoff,
       };
       if (!this.saveFailed) this.warn('[delegate] 任务落盘失败，下次变更时重试:', e);
       this.saveFailed = true;
     });
-    const tasks: Promise<void>[] = [save];
-    if (persist.upsertIndex) {
-      const entries = this.indexSnapshot();
-      if (entries.length > 0) {
-        const serialized = JSON.stringify(entries);
-        if (serialized !== this.lastIndexJson) {
-          this.lastIndexJson = serialized;
-          tasks.push(
-            persist.upsertIndex(entries).catch(() => {
-              if (this.lastIndexJson === serialized) this.lastIndexJson = null;
-            }),
-          );
-        }
-      }
-    }
-    this.lastPersistP = tasks.length === 1 ? tasks[0]! : Promise.all(tasks).then(() => undefined);
   }
 }

@@ -16,6 +16,12 @@ import { execIssueText, systemNotesText } from './texts.js';
 import { isRunInBackgroundInput, toolErrorFromUpdate, toolNameFromUpdate, toolSummaryFromUpdate } from './toolSummary.js';
 import { handleUsage, type UsageHost } from './usage.js';
 
+export function emitEvents(options: Pick<DelegateJobsOptions, 'onEvents'>, events: Json[]): void {
+  if (!events.length) return;
+  try { options.onEvents?.(events); }
+  catch (e) { console.warn('[delegate] 发送事件失败:', e instanceof Error ? e.message : e); }
+}
+
 interface UpdateHost {
   persistence: Pick<DelegatePersistence, 'getId' | 'schedulePersist'>;
   monitor?: Pick<Monitor, 'start' | 'update' | 'end' | 'runningFor' | 'cancelOpen'>;
@@ -161,32 +167,36 @@ export class RunUpdates {
     Pick<BackendRunOptions, 'onStopEvidence' | 'onPid' | 'onSession' | 'onUpdate' | 'onModel' | 'onUsage' | 'onWarn'> {
     const { job, gen, progress, toolUseId } = item;
     const { ctl } = tried;
+    const binding = gen.binding;
+    // 停止不换绑，仍接收迟到的会话和停止确认；换绑在提交时立即撤销旧回调。
+    const writable = () => job.gen === gen && !gen.retired && gen.binding === binding;
     const onRequest = (tokens?: number) => this.request(item, tried, tokens);
     return {
       onStopEvidence: value => {
         // 取消后这一轮会先返回（cur 已清空），引擎的停止确认随后才到。
-        if (job.gen !== gen || (job.cur && job.cur !== ctl) || !ctl.signal.aborted || job.state !== 'stopped') return;
+        if (!writable() || (job.cur && job.cur !== ctl) || !ctl.signal.aborted || job.state !== 'stopped') return;
         if (gen.stopEvidence && gen.stopEvidence !== 'pending') return;
         gen.stopEvidence = value;
         this.host.changed();
       },
       onPid: pid => {
-        if (item.live() && Number.isInteger(pid) && pid > 0) {
+        if (writable() && item.live() && Number.isInteger(pid) && pid > 0) {
           gen.activePid = pid;
           item.markRunning();
         }
       },
       onSession: (backendSessionId, accountId) => {
+        if (!writable()) return;
+        if (gen.attach) accountId = binding?.accountId;
         tried.sessionId = backendSessionId;
         if (accountId) tried.accountId = accountId;
-        // 停止后才到的会话仍要登记，之后才能续接；换代或暂停作废的不登记。
-        if (job.gen !== gen || gen.retired) return;
         gen.activeBackendSessionId = backendSessionId;
         if (accountId) gen.activeAccountId = accountId;
         session(accountId);
       },
-      onUpdate: u => this.update(item, tried, u),
+      onUpdate: u => { if (writable()) this.update(item, tried, u); },
       onModel: m => {
+        if (!writable()) return;
         if (m.effort !== undefined) tried.effort = m.effort ?? null;
         if (m.model) tried.actualModel = m.model;
         item.markRunning();
@@ -197,9 +207,9 @@ export class RunUpdates {
       },
       onUsage: (point, win, extra) => {
         tried.usagePoints++;
-        handleUsage(item, tried, point, win, onRequest, extra);
+        handleUsage(item, tried, point, win, onRequest, extra, writable);
       },
-      onWarn: message => emitWarn(item, message),
+      onWarn: message => { if (writable()) emitWarn(item, message); },
     };
   }
 

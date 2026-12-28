@@ -186,7 +186,7 @@ export class FakeMain implements V2MainEngine {
   kill() { this.calls.push('kill'); }
   whenClosed() { return this.closed; }
 
-  inject(text: string, _config: SessionConfig, id?: string) { this.injected.push({ text, id }); }
+  inject(text: string) { this.injected.push({ text }); }
   pushExternal(event: Record<string, unknown>) { this.emit(event); }
   interrupt() {
     this.calls.push('interrupt');
@@ -261,7 +261,10 @@ export class FakeMain implements V2MainEngine {
 
   markInputsChanged() { this.calls.push('markInputsChanged'); }
   canReset() { return this.alive && this.status === 'idle' && !this.mailbox.hasOutstanding(this.sessionId) && !this.prompts.length && !this.detail; }
-  setConfig(config: SessionConfig) { this.config = { ...config }; }
+  configureLive(patch: Parameters<V2MainEngine['configureLive']>[0]) {
+    this.config = { ...this.config, ...patch, effort: patch.effort === null ? 'default' : patch.effort ?? this.config.effort };
+    return undefined;
+  }
   async liveApply(deny: string[], profileId: string) { this.liveDisabled = deny; this.profileId = profileId; }
 
   snapshot() { return { status: this.status, events: [...this.events] }; }

@@ -174,19 +174,23 @@ export function shortReason(reason: string | undefined, max = 60): string {
  * 结束态：已完成（时间 · 共 N 步 · 用时）/ 已中断 / 出错了，meta 前带上结束的具体时间（非今天带日期）。
  * now 用于进行中的用时（组件每秒传入一次）和「是否今天」；结束态用 endedAt。
  */
-export function getStatusLine(turn: Turn, now: number = Date.now()): StatusLine {
+export function getStatusLine(turn: Turn, now: number = Date.now(), merged: SubagentRun[] = turn.subagents.filter(r => !r.delegate)): StatusLine {
   const stamp = turn.endedAt != null ? formatStamp(turn.endedAt, now) : '';
   switch (turn.status) {
     case 'understanding':
     case 'running': {
       const parts = [formatDuration(now - turn.startedAt)];
-      const sub = subagentProgress(turn.subagents);
+      const sub = subagentProgress(merged);
+      const byId = new Map(merged.map(r => [r.toolUseId, r]));
+      const inactive = new Set(turn.subagents.filter(r => r.delegate && byId.get(r.toolUseId)?.status !== 'running')
+        .flatMap(r => [r.toolUseId, r.taskId]));
+      const waiting = turn.waitingTasks?.filter(t => !inactive.has(t.id));
       if (sub.total > 0 && !sub.allDone) parts.push(`子代理 ${sub.finished}/${sub.total}`);
       // result 已到、正在等结果类（awaited）后台任务：整轮保持进行中，状态行展示等待中的任务
-      if (turn.waitingTasks && turn.waitingTasks.length > 0) {
-        const latest = turn.waitingTasks[turn.waitingTasks.length - 1]!;
+      if (waiting?.length) {
+        const latest = waiting[waiting.length - 1]!;
         const desc = plainFirstLine(latest.description, 80);
-        const n = turn.waitingTasks.length;
+        const n = waiting.length;
         const text =
           n > 1
             ? desc
@@ -216,7 +220,8 @@ export function getStatusLine(turn: Turn, now: number = Date.now()): StatusLine 
         };
       }
       // 委派子代理（Agent 工具调用）与文字同等对待：显示最新的那个，同样用文字图标
-      const line = latestOutputLine(turn);
+      const line = latestOutputLine({ ...turn, subagents: turn.subagents.filter(r => !inactive.has(r.toolUseId) ||
+        (!byId.has(r.toolUseId) && !turn.waitingTasks?.length && !r.background && r.status === 'running')) });
       return line
         ? { kind: 'active', phase: 'text', text: line, meta: parts.join(' · '), title: line }
         : { kind: 'active', phase: 'understanding', text: UNDERSTANDING_TEXT, meta: parts.join(' · ') };

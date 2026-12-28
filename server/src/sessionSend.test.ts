@@ -1,4 +1,4 @@
-// Manager.deliverSessionMessage（session_send 接收侧）：mode 映射、目标不存在、按 msgId 幂等、本机新建来源。
+// Manager.entries.session（session_send 接收侧）：mode 映射、目标不存在、按 msgId 幂等、本机新建来源。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,7 +15,7 @@ import { testDual } from './engine/testing/testDual.js';
 
 const TO = '33333333-3333-4333-8333-333333333333';
 
-describe('Manager.deliverSessionMessage', () => {
+describe('Manager.entries.session', () => {
   let dir: string;
   let manager: Manager;
   let dual: ReturnType<typeof testDual>;
@@ -50,6 +50,42 @@ describe('Manager.deliverSessionMessage', () => {
     });
   });
 
+  for (const hold of ['compact', 'restart', 'handoff', 'switch', 'env', 'imported', 'binding'] as const) {
+    it.each([
+      { by: 'user' }, { by: 'tool', sessionId: randomUUID() }, { by: 'schedule', jobId: randomUUID() },
+      { by: 'peer', machine: 'remote' }, { by: 'system', reason: 'delegate-result' },
+      { by: 'system', reason: 'notification' }, { by: 'system', reason: 'restart' },
+    ] as const)(`${hold} 暂扣：%j 受理和重放不越过原件`, async trigger => {
+      const { mailbox } = dual.local;
+      const id = randomUUID();
+      const external = trigger.by !== 'user';
+      const text = external ? '/compact 外部正文' : '普通消息';
+      const itemOnly = hold === 'binding' || hold === 'imported';
+      const head = randomUUID();
+      if (itemOnly) {
+        dual.local.store.enqueue(TO, { messageId: head, mode: 'queue', at: 1, content: [{ type: 'text', text: '原件' }],
+          state: 'held', heldReason: 'restart', meta: { holdReasons: [hold] } });
+      } else await mailbox.hold(TO, hold);
+      const send = () => manager.coordinator.run({ type: 'send', sessionId: TO, message: {
+        messageId: id, external, text, mode: 'later', source: external ? trigger.by === 'peer' ? 'peer' : 'system' : undefined,
+      } }, trigger);
+      expect(await send()).toMatchObject({ status: 'done', accepted: {
+        messageId: id, duplicate: false, ...(!itemOnly && { held: expect.arrayContaining([hold]) }),
+      } });
+      expect(await send()).toMatchObject({ status: 'done', accepted: { messageId: id, duplicate: true } });
+      const held = { state: 'held', heldReasons: expect.arrayContaining([hold]) };
+      if (hold === 'imported' && trigger.by === 'user') {
+        // 首次用户输入是导入队列的显式恢复信号，外部通知不能代替它。
+        expect(mailbox.entries(TO)).toMatchObject([{ id: head, state: 'pending' }, { id, text, state: 'pending' }]);
+        return;
+      }
+      expect(mailbox.entries(TO)).toMatchObject(itemOnly
+        ? [{ id: head, ...held }, { id, text, state: 'pending' }]
+        : [{ id, text, ...held }]);
+      expect(dual.hasOwner(TO)).toBe(false);
+    });
+  }
+
   function captureSend() {
     sent = [];
     vi.spyOn(manager as unknown as { sendInternal: (...a: unknown[]) => void }, 'sendInternal').mockImplementation(
@@ -71,21 +107,41 @@ describe('Manager.deliverSessionMessage', () => {
     captureSend();
     const a = randomUUID();
     const b = randomUUID();
-    expect(await manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: a, mode: 'next' })).toBe('ok');
-    expect(await manager.deliverSessionMessage({ toId: TO, text: 'y', msgId: b, mode: 'later' })).toBe('ok');
+    expect(await manager.entries.session({ toId: TO, text: 'x', msgId: a, mode: 'next' })).toBe('ok');
+    expect(await manager.entries.session({ toId: TO, text: 'y', msgId: b, mode: 'later' })).toBe('ok');
     expect(sent.map((s) => s.opts)).toEqual([
-      { isNew: false, msgId: a, mode: 'next', source: 'peer', external: 'session' },
-      { isNew: false, msgId: b, mode: 'later', source: 'peer', external: 'session' },
+      { isNew: false, msgId: a, mode: 'next', source: 'peer', external: 'session', trigger: { by: 'system', reason: 'notification' } },
+      { isNew: false, msgId: b, mode: 'later', source: 'peer', external: 'session', trigger: { by: 'system', reason: 'notification' } },
     ]);
     expect(sent[0].cwd).toBe(dir);
     expect(peerSet).not.toHaveBeenCalled();
+  });
+
+  it('已知目录和配置时，投递前只核对一次同号受理', async () => {
+    captureSend();
+    manager['cwdOf'].set(TO, dir);
+    manager['sessionStore'].setConfig(TO, { model: 'sonnet', effort: 'low' });
+    const state = vi.spyOn(dual.local.mailbox, 'messageState');
+    expect(await manager.entries.session({ toId: TO, text: 'x', msgId: randomUUID(), mode: 'later' })).toBe('ok');
+    expect(state).toHaveBeenCalledOnce();
+    expect(sent).toHaveLength(1);
+  });
+
+  it('会话间投递使用已登记目录，不在受理路径同步重复检查目录', async () => {
+    manager['cwdOf'].set(TO, dir);
+    manager['sessionStore'].setConfig(TO, { model: 'sonnet', effort: 'low' });
+    const stat = vi.spyOn(fs, 'statSync');
+    const msgId = randomUUID();
+    expect(await manager.entries.session({ toId: TO, text: 'x', msgId, mode: 'later' })).toBe('ok');
+    expect(stat).not.toHaveBeenCalledWith(dir);
+    expect(dual.local.mailbox.queue(TO).map(item => item.id)).toEqual([msgId]);
   });
 
   it.each(['先后', '并发'])('同一 msgId %s重复投递只发一次', async order => {
     const id = randomUUID();
     const { mailbox, store } = dual.local;
     const accept = vi.spyOn(mailbox, 'accept');
-    const send = () => manager.deliverSessionMessage({ toId: TO, text: 'x', msgId: id, mode: 'next' });
+    const send = () => manager.entries.session({ toId: TO, text: 'x', msgId: id, mode: 'next' });
     const results = order === '并发' ? await Promise.all([send(), send()]) : [await send(), await send()];
     expect(results).toEqual(['ok', 'ok']);
     expect(accept).toHaveBeenCalledOnce();
@@ -99,7 +155,7 @@ describe('Manager.deliverSessionMessage', () => {
 
   it('目标会话不存在返回 not_found', async () => {
     captureSend();
-    const res = await manager.deliverSessionMessage({
+    const res = await manager.entries.session({
       toId: '44444444-4444-4444-8444-444444444444',
       text: 'x',
       msgId: randomUUID(),
@@ -136,17 +192,19 @@ describe('Manager.deliverSessionMessage', () => {
     });
     captureSend();
     const id = '55555555-5555-4555-8555-555555555555';
-    const res = await manager.deliverSessionMessage({ toId: id, text: 'x', msgId: randomUUID(), mode: 'next', createCwd: dir, sendFrom: TO });
+    const res = await manager.entries.session({ toId: id, text: 'x', msgId: randomUUID(), mode: 'next', createCwd: dir, sendFrom: TO });
     expect(res).toBe('ok');
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ id, cwd: dir });
     expect((sent[0].opts as { isNew: boolean }).isNew).toBe(true);
+    expect(createSessionStore.setOrigin).toHaveBeenCalledOnce();
+    expect(createSessionStore.setOrigin).toHaveBeenCalledWith('send', id, TO);
     expect(created).toEqual([[id, dir]]);
   });
 
   it('createCwd 不可用返回 bad_cwd，不建会话', async () => {
     captureSend();
-    const res = await manager.deliverSessionMessage({
+    const res = await manager.entries.session({
       toId: '66666666-6666-4666-8666-666666666666',
       text: 'x',
       msgId: randomUUID(),
@@ -188,7 +246,7 @@ describe('Manager.deliverSessionMessage', () => {
     vi.spyOn(mgr as unknown as { sendInternal: (...a: unknown[]) => void }, 'sendInternal').mockImplementation(() => {});
 
     const newId = '88888888-8888-4888-8888-888888888888';
-    const res = await mgr.deliverSessionMessage({
+    const res = await mgr.entries.session({
       toId: newId,
       text: '继续执行',
       msgId: randomUUID(),

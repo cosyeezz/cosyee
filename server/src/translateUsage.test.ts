@@ -389,12 +389,15 @@ describe('sessions 汇总翻译用量', () => {
       for (const id of [SID, FORK]) fs.writeFileSync(path.join(dir, `${id}.jsonl`), `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } })}\n`);
       await store.load();
       const usages: Record<string, CachePoint[]> = {
-        [SID]: [pt('t1', { input: 1000, read: 2000, output: 500 })],
+        [SID]: [pt('t1', { at: 20, input: 1000, read: 2000, output: 500 }), pt('late', { at: 30 }), pt('unknown', { at: undefined })],
         [FORK]: [pt('t2', { input: 10, read: 0, output: 5, model: 'some-unknown-model' })],
       };
+      const translations = new TranslationStore(tmp);
+      for (const [sid, points] of Object.entries(usages)) for (const p of points) translations.appendUsage(sid, p);
+      translations.appendUsage(SID, pt('t1', { at: 40, output: 9000 }));
       sessions = testSessions(new DotState(store), {
-        translateUsageOf: (id: string) => usages[id] ?? [],
-        forkSrcOf: (id: string) => (id === FORK ? SID : null),
+        translateUsageOf: (id: string, until?: number) => translations.readUsage(id, until),
+        forkOf: (id: string) => id === FORK ? { src: SID, at: 30, until: 20 } : undefined,
       } as never);
 
       const costs = await sessions.subagentCosts(FORK, CWD, BUILTIN_PRICES);
@@ -407,8 +410,8 @@ describe('sessions 汇总翻译用量', () => {
       expect(u.subs.total.input).toBe(1010);
       expect(u.subs.total.output).toBe(505);
 
-      usages[SID] = [];
-      usages[FORK] = [];
+      translations.delete(SID);
+      translations.delete(FORK);
       expect((await sessions.subagentCosts(SID, CWD, BUILTIN_PRICES)).some((c) => c.source === 'translate')).toBe(false);
     } finally {
       sessions?.transcripts.titles.close();

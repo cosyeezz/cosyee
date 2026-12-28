@@ -7,7 +7,7 @@ import type { Monitor } from '../evolve/monitor.js';
 import { DelegateExecution } from './execute.js';
 import { DelegateFinish } from './finish.js';
 import { JobTable } from './job.js';
-import { DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobsFixture.js';
 import type { DelegateCtx, Job, Outcome } from './jobTypes.js';
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -87,7 +87,7 @@ it.each(['done', 'error'] as const)('%s 同步可见终态、清排队和计时�
   finish.endGen(job, job.gen, { state, response: 'output', conv: 'conv' });
   expectQueueCleared(job);
   expect(job.endedAt).toBe(40);
-  expect(events).toEqual(['exclusive', 'cancelOpen', 'monitor:running', `resolve:${state}:${state}:0`, 'snapshot', 'save', 'change', 'settled', 'result', 'notify']);
+  expect(events).toEqual(['exclusive', 'cancelOpen', 'monitor:running', 'grace', `resolve:${state}:${state}:0`, 'snapshot', 'save', 'change', 'settled', 'result', 'notify']);
 });
 
 it.each(['user', 'model', 'timeout'] as const)('%s 停止先写终态再依次中断，延迟释放一次，清排队后通知', by => {
@@ -122,8 +122,10 @@ it.each(['paused', 'forced'] as const)('%s 保留前台标识，不通知，只�
   finish.pauseJob(job, job.gen, bucket);
   expect(job.wasForeground).toBe(true);
   expect(host.drainControl.settled).toHaveBeenCalledWith(job, bucket);
-  expect(events).toEqual([...(bucket === 'forced' ? ['cur:paused', 'slotAbort:paused'] : []), 'retryAbort:paused',
-    ...(bucket === 'forced' ? ['grace'] : []), 'resolve:paused:paused:1', 'save', 'change', 'settled']);
+  expect(job).toMatchObject({ queuedForSlot: false, slotAbort: null, queuedNote: null, tail: '' });
+  expect(host.routing.releaseAfterGrace).toHaveBeenCalledWith(job, bucket === 'forced' ? 17 : 0);
+  expect(events).toEqual([...(bucket === 'forced' ? ['cur:paused'] : []), 'slotAbort:paused', 'retryAbort:paused',
+    'grace', 'resolve:paused:paused:1', 'save', 'change', 'settled']);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -131,9 +133,9 @@ it.each(['申请', '激活'])('排队后%s抛错：真实启动与收尾联动�
   const { job, finish } = setup();
   const release = vi.fn();
   const fail = () => { throw new Error('failed'); };
-  const execution = new DelegateExecution({ getId: () => undefined, resolveIdRecord: async () => null, schedulePersist: vi.fn() }, {
-    requestSlot: () => ({ acquired: null, queuedNote: () => '等待', wait: async () => mode === '申请' ? fail() : { key: 'slot', release }, activate: fail }),
-    hold: () => release, selectAccount: vi.fn(),
+  const execution = new DelegateExecution({ owns: () => true, getId: () => undefined, resolveIdRecord: async () => null, schedulePersist: vi.fn() }, {
+    requestSlot: () => ({ acquired: null, wait: async () => mode === '申请' ? fail() : { key: 'slot', release }, activate: fail }),
+    hold: () => release, selectAccount: vi.fn(), newBinding: ctx => ({ backend: ctx.backend, group: undefined, accountId: 'default' }),
   }, {
     now: Date.now, disposed: () => false, prevRunWaitMs: 10, maxJobMs: 50, warnAfterMs: 10, longJobMs: 20, silentJobMs: 30,
   }, {
@@ -152,7 +154,9 @@ it.each(['完成', '出错', '停止', '暂停', '关闭'])('%s：运行退场�
   const limiter = new WorkspaceLimiter(1);
   const key = accountLimiterKey('claude', 'a');
   const leases: Array<ReturnType<typeof vi.fn>> = [];
-  const releaseBrowser = vi.fn();
+  let cleaned!: () => void;
+  const cleanup = new Promise<void>(resolve => { cleaned = resolve; });
+  const releaseBrowser = vi.fn(() => mode === '出错' ? cleanup : undefined);
   const cid = 'dlg_' + 'a'.repeat(24);
   const caller = browserCallerOf(cid);
   let exit!: () => void;
@@ -203,6 +207,8 @@ it.each(['完成', '出错', '停止', '暂停', '关闭'])('%s：运行退场�
     }
     exit();
     await result;
+    if (mode === '出错') expect(limiter.activeCount(key)).toBe(0);
+    cleaned();
     await job.loopP;
     if (mode === '出错') expect(job.error).toContain('fatal');
     expect(job.state, job.error).toBe(({ 完成: 'done', 出错: 'error', 停止: 'stopped', 暂停: 'paused', 关闭: 'running' })[mode]);
@@ -214,6 +220,7 @@ it.each(['完成', '出错', '停止', '暂停', '关闭'])('%s：运行退场�
     expect(releaseBrowser.mock.calls).toEqual([[caller]]);
     expect(browserCallerInfo(caller)).toBeFalsy();
   } finally {
+    cleaned();
     exit();
     jobs.abortAll();
     setBrowserCallerReleaser(null);

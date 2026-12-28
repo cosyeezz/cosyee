@@ -1,3 +1,6 @@
+import { readJsonlPoints } from './transcripts.js';
+import { SessionStore } from './store.js';
+import { DelegateRecorder } from '../delegate/recordFixture.js';
 import { setTestRunning } from './sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,7 +12,7 @@ import { stubFixtureHome } from '../../test-setup/fixture-home.js';
 import { TestStores } from '../../test-setup/state-stores.js';
 import { cosyeeHome } from '../paths.js';
 import { encodeCwd, encodeCwdCandidates, isSafeId } from '../engine/shared/pathIds.js';
-import { testSessions, type TestSessions } from './sessionFixture.js';
+import { runningPins, testSessions, type TestSessions } from './sessionFixture.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { planLabel, nameFromOauth } from '../account.js';
@@ -155,6 +158,8 @@ it('未找到的会话写入已有目录后立即可见', async () => {
 afterAll(async () => {
   try { await stores.close(); } finally {
     vi.unstubAllEnvs();
+    expect(path.dirname(tmp)).toBe(path.resolve(os.tmpdir()));
+    expect(path.basename(tmp)).toMatch(/^cosyee-sess-/);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -667,7 +672,7 @@ describe('fork', () => {
     }
   });
 
-  it('插话（queued_command 附件，source_uuid 是消息 id）：从附件之前截断', async () => {
+  it('插话不能作为分支起点，不发布目标或留下临时文件', async () => {
     const SRC2 = 'dddddddd-0000-4000-8000-000000000005';
     const S1 = '11111111-0000-4000-8000-0000000000b1';
     const rows = [
@@ -679,8 +684,9 @@ describe('fork', () => {
       { type: 'assistant', uuid: 'asst-2', parentUuid: 'q-1', sessionId: SRC2, message: { role: 'assistant', content: [] } },
     ];
     fs.writeFileSync(path.join(dir, `${SRC2}.jsonl`), rows.map((l) => JSON.stringify(l)).join(NL) + NL);
-    const { sessionId } = await sessions.transcripts.fork(SRC2, CWD, S1);
-    expect(read(sessionId).filter((e) => e.type !== 'custom-title' && e.type !== 'agent-name').map((e) => e.uuid)).toEqual([U1, 'asst-1', 'tr-1']);
+    const before = fs.readdirSync(dir);
+    await expect(sessions.transcripts.fork(SRC2, CWD, S1)).rejects.toMatchObject({ status: 400, message: '插话不能作为分支起点' });
+    expect(fs.readdirSync(dir)).toEqual(before);
   });
 
   it('消息 id 不存在 404、格式不合法 400、会话不存在 404', async () => {
@@ -689,16 +695,79 @@ describe('fork', () => {
     await expect(sessions.transcripts.fork('00000000-0000-4000-8000-0000000000ff', CWD, U1)).rejects.toMatchObject({ status: 404 });
   });
 
-  it('分支点之前的子代理：顺着 forkSrcOf 到来源会话目录下找', async () => {
+  it('原生费用包含截止毫秒，不包含后一毫秒', async () => {
+    const file = path.join(tmp, 'native-cost.jsonl');
+    fs.writeFileSync(file, [1999, 2000].map(at => JSON.stringify({ type: 'assistant', timestamp: new Date(at).toISOString(),
+      message: { id: String(at), model: 'claude-sonnet-4-5', usage: { input_tokens: 10, output_tokens: 5 } } })).join(NL));
+    expect((await readJsonlPoints(file, { until: 1999 })).map(p => p.at)).toEqual([1999]);
+  });
+
+  it('两级实际分支只复制文字，委派不继承，费用逐级截止', async () => {
+    const state = stores.track(new StateStore(path.join(tmp, 'fork-test', 'state.json')));
+    await state.load();
+    const store = new SessionStore({ state, enginesFile: path.join(tmp, 'fork-test', 'engines.json') });
+    const rec = new DelegateRecorder(path.join(tmp, 'fork-test', 'delegates'));
+    const cid = `dlg_${'b'.repeat(24)}`;
+    const rid = `res_${'b'.repeat(32)}`;
+    rec.ports(SRC).ids.createId(cid, { backend: 'fake', agent: 'general-purpose', cwd: CWD, createdAt: 1 });
+    await rec.ports(SRC).persist.save({ jobs: [], pendingNotifications: [] }, { results: [{ id: rid, conversationId: cid, text: '仅来源可见' }] });
+    const calls = vi.fn(async (_id: string, _until?: number) => []);
+    const chain = testSessions(dots, { forkOf: id => store.forkOf(id), delegateUsages: calls,
+      delegateEntries: async id => id === SRC ? [{ type: 'assistant' }] : null });
+    try {
+      const source = lines().map(e => e.uuid === U3 ? { ...e, timestamp: new Date(3000).toISOString() } : e);
+      fs.writeFileSync(path.join(dir, `${SRC}.jsonl`), source.map(e => JSON.stringify(e)).join(NL) + NL);
+      const first = await chain.transcripts.fork(SRC, CWD, U3);
+      expect(first.until).toBe(2999);
+      expect((await chain.transcripts.fork(SRC, CWD, U3, first.sessionId, true, 4000)).until).toBe(2999);
+      expect((await chain.transcripts.fork(SRC, CWD, U3, first.sessionId, true)).until).toBe(0);
+      const future = await chain.transcripts.fork(SRC, CWD, U3, undefined, false, 2200);
+      expect(future.until).toBe(2200);
+      expect((await chain.transcripts.fork(SRC, CWD, U3, future.sessionId, true, 2200)).until).toBe(2200);
+      store.setFork(first.sessionId, CWD, SRC, first.until);
+      store.setFork(first.sessionId, CWD, SRC, 0);
+      expect(store.forkOf(first.sessionId)?.until).toBe(2999);
+      expect(store.forkOf(first.sessionId)?.at).toBeGreaterThan(2999);
+      const second = await chain.transcripts.fork(first.sessionId, CWD);
+      store.setFork(second.sessionId, CWD, first.sessionId, second.until);
+      for (const id of [first.sessionId, second.sessionId]) {
+        expect(read(id).some(e => e.uuid === U1)).toBe(true);
+        expect(read(id).some(e => e.uuid === U3)).toBe(false);
+        expect(await rec.ports(id).ids.readId(cid)).toBeNull();
+        expect(await rec.ports(id).results.readResult(rid)).toBeNull();
+        await expect(chain.subagent(id, 'toolu_delegate', CWD)).rejects.toMatchObject({ status: 404 });
+      }
+      await chain.usage(second.sessionId, CWD);
+      expect(calls.mock.calls).toEqual([[second.sessionId, undefined], [first.sessionId, second.until], [SRC, 2999]]);
+      expect(await rec.ports(SRC).results.readResult(rid)).toBe('仅来源可见');
+      // 下游再向前截断时，祖先也只能看到较早的边界。
+      state.state.forks[second.sessionId]!.until = 1999;
+      calls.mockClear();
+      await chain.usage(second.sessionId, CWD);
+      expect(calls.mock.calls).toEqual([[second.sessionId, undefined], [first.sessionId, 1999], [SRC, 1999]]);
+      state.state.forks[first.sessionId] = { cwd: CWD, src: SRC, at: 4000 };
+      calls.mockClear();
+      await chain.usage(first.sessionId, CWD);
+      await chain.subagentCosts(first.sessionId, CWD, BUILTIN_PRICES);
+      expect(calls.mock.calls.map(([id]) => id)).toEqual([first.sessionId, first.sessionId]);
+    } finally { chain.transcripts.titles.close(); await DelegateRecorder.closeAll(); }
+  });
+
+  it('分支点之前的子代理：顺着 forkOf 到来源会话目录下找', async () => {
     const { sessionId } = await sessions.transcripts.fork(SRC, CWD, U2);
     // 分支自己没有 subagents 目录
     await expect(sessions.subagent(sessionId, 'toolu_01Lv5LVynpaCKUoaWAvGFGoP', CWD)).rejects.toMatchObject({ status: 404 });
-    // 记上「分支 ← 来源」后，能找到来源会话里的子代理记录
+    // 来源链只用于原生子代理，不能拿来读取来源委派。
     const withFork = testSessions(dots, {
       isDeleted: () => false,
       pinKind: () => null,
-      forkSrcOf: (id) => (id === sessionId ? SID : null),
+      forkOf: (id) => id === sessionId ? { src: SID, at: Date.now() } : undefined,
     });
+    const delegated = testSessions(dots, {
+      isDeleted: () => false, pinKind: () => null, forkOf: id => id === sessionId ? { src: SID, at: Date.now() } : undefined,
+      delegateEntries: async id => id === SID ? [{ type: 'assistant', message: { content: [] } }] : null,
+    });
+    await expect(delegated.subagent(sessionId, 'toolu_delegate', CWD)).rejects.toMatchObject({ status: 404 });
     const entries = await withFork.subagent(sessionId, 'toolu_01Lv5LVynpaCKUoaWAvGFGoP', CWD);
     expect(entries.length).toBeGreaterThan(0);
   });
@@ -863,20 +932,24 @@ describe('detail', () => {
       isDeleted: () => false,
       pinKind: () => null,
       engineOf: (id) => id === SID ? 'pi' : 'agy',
+      pins: runningPins(CWD, 'draft'),
     });
     expect((await sessions.get(SID, CWD))?.engine).toBe('pi');
-    expect(sessions.placeholder('draft', CWD)?.engine).toBe('agy');
+    expect((await sessions.pins())[0]?.engine).toBe('agy');
   });
 
-  it('placeholder 标出退回草稿的会话，其他会话不带该键', () => {
-    const sessions = testSessions(dots, { isDeleted: () => false, pinKind: () => null, isDraft: (id) => id === 'draft' });
-    expect(sessions.placeholder('draft', CWD)?.draft).toBe(true);
-    expect(sessions.placeholder(SID, CWD)).not.toHaveProperty('draft');
+  it('placeholder 标出退回草稿的会话，其他会话不带该键', async () => {
+    const sessions = testSessions(dots, { pins: runningPins(CWD, 'draft', SID), isDraft: id => id === 'draft' });
+    vi.spyOn(sessions, 'locate').mockResolvedValue(null);
+    const [draft, other] = await sessions.pins();
+    expect(draft?.draft).toBe(true);
+    expect(other).not.toHaveProperty('draft');
   });
 
   it('summarize 与 placeholder 透传 peer 字段（无 peer 时不带该键）', async () => {
     const peer = { machine: 'mac-mini', sessionId: 'src-session-1', title: '来源会话' };
     const withPeer = testSessions(dots, {
+      pins: runningPins(CWD, SID, 'other-session-id'),
       isDeleted: () => false,
       pinKind: () => null,
       peerOf: (id) => (id === SID ? peer : undefined),
@@ -891,10 +964,9 @@ describe('detail', () => {
     const got = await withPeer.get(SID, CWD);
     expect(got?.peer).toEqual(peer);
 
-    const phWith = withPeer.placeholder(SID, CWD);
+    vi.spyOn(withPeer, 'locate').mockResolvedValue(null);
+    const [phWith, phWithout] = await withPeer.pins();
     expect(phWith?.peer).toEqual(peer);
-
-    const phWithout = withPeer.placeholder('other-session-id', CWD);
     expect(phWithout).not.toBeNull();
     expect('peer' in phWithout!).toBe(false);
   });
@@ -1000,6 +1072,7 @@ describe('detail', () => {
         pinKind: () => null,
         createdByOf: (id) => (id === recvId ? 'mac-mini' : undefined),
         hasTalk: (id) => id === 'placeholder-talk-id',
+        pins: runningPins(CWD, 'placeholder-talk-id', recvId),
       },
       cacheFile,
     );
@@ -1015,9 +1088,9 @@ describe('detail', () => {
     expect(bigSum?.talk).toBe(true);
 
     // 占位摘要也能带出 createdBy 与 hasTalk
-    const ph = sess.placeholder('placeholder-talk-id', CWD);
+    vi.spyOn(sess, 'locate').mockResolvedValue(null);
+    const [ph, ph2] = await sess.pins();
     expect(ph?.talk).toBe(true);
-    const ph2 = sess.placeholder(recvId, CWD);
     expect(ph2?.createdBy).toBe('mac-mini');
 
     // 落盘缓存后重载应直接命中 talk: true

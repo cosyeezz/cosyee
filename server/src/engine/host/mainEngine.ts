@@ -1,3 +1,4 @@
+import type { ConfigPorts } from '../../session/coordinator/configure.js';
 import { classifyEngineStop } from '../../session/coordinator/retryPolicy.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -47,7 +48,7 @@ export interface V2MainOptions {
   open(): Promise<EngineSession>;
   release?(): void | Promise<void>;
   nativeId(sessionId: string): string | undefined;
-  onDelivery?(messageId: string): void;
+  onDelivery?(messageId: string, startsTurn?: boolean): void;
   /** 会话已回退（含重启后补完的回退） */
   onRewound?(): void;
   sendStop?(): { held: StopInfo | null; bind(runner: object): void; release(): void };
@@ -69,7 +70,9 @@ export interface V2MainOptions {
 }
 export interface V2MainEngine extends MainEngine {
   readonly turnId?: string;
+  interrupt(accepted?: Parameters<MainEngine['interrupt']>[0], turnId?: string): void;
   readonly configPending?: boolean;
+  configureLive(patch: Parameters<ConfigPorts['live']>[1], current: () => boolean): ReturnType<ConfigPorts['live']>;
   promptPermissionMode?: string;
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
@@ -433,7 +436,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         return;
       }
       if (!target.steerable) throw fault('CONFLICT', '回合已结束');
-      await target.sendSteer(input);
+      await target.sendSteer(input, 'compact');
     }, true),
     async compact(focus) {
       const s = await run('压缩', async s => s, true);
@@ -450,7 +453,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!local(s).steerable || carried(record)) return;
       const messageId = randomUUID();
       try {
-        const result = await local(s).sendSteer({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system' });
+        const result = await local(s).sendSteer({ ...carry({ messageId, content: [] }, record, text, ''), source: 'system' }, 'compact');
         if (result.state === 'duplicate' && carrier === messageId) carrier = undefined;
       } catch (error) {
         // 没插进去就等下一条消息带回；投递不明的仍留在队列里，不会重复带。
@@ -481,7 +484,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (usage && typeof usage === 'object') init.advisor?.observeAssistant(usage as Json);
     }
     if (msg?.type === 'cosyee_user' && typeof msg.id === 'string') {
-      options.onDelivery?.(msg.id);
+      options.onDelivery?.(msg.id, state.turn?.messageIds?.[0] === msg.id);
       const meta = msg.meta as Json | undefined;
       compaction.tidyRead(msg.id, !!tidyTurn && tidyTurn === state.turn?.turnId);
       if (typeof meta?.compactInject === 'string') {
@@ -597,7 +600,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           const nextModel = event.data.model ?? config.model;
           const nextEffort = event.data.effort !== undefined ? ((event.data.effort ?? 'default') as Effort) : config.effort;
           if (applied) applied = { ...applied, model: nextModel, effort: nextEffort };
-          // 存在待生效的 setConfig 时，旧回执不得覆盖新配置。
+          // 配置提交期间，旧回执不得覆盖新配置。
           if (pendingConfig === undefined) config = { ...config, model: nextModel, effort: nextEffort };
         }
       }
@@ -764,6 +767,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   function shutdown() {
     if (closing || exited) return;
     closing = true;
+    pendingConfig = undefined;
     evolveMonitor.cancelOpen();
     cancelled++;
     clearTimeout(idle);
@@ -1037,23 +1041,20 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (args[4] === 'compact-request' || (headId && args[2] === headId)) return submit(...args);
       void submit(...args).catch(() => {});
     },
-    inject: (text, cfg, messageId) => {
-      if (!messageId) return submit(text, cfg, messageId, 'next', undefined, 'system');
-      // 委派结果由上层按固定编号重放；受理后即归信箱，启动失败也不能丢件。
-      return run('委派通知', async s => {
-        await local(s).registry.mailbox.accept({ sessionId, messageId, text, config: cfg,
-          mode: acp ? 'later' : 'next', source: 'system', external: true });
-      });
+    async inject(text) {
+      if (closing || suspended() || compaction.active || !state.turn || !(session instanceof Session) || !session.steerable) return;
+      await session.sendSteer({ messageId: randomUUID(), source: 'system', mode: 'steer', content: [{ type: 'text', text }] });
     },
     pushExternal(e) { if (!closing) frame(e); },
-    interrupt(accepted) {
+    interrupt(accepted, turnId) {
       cancelled++;
       evolveMonitor.cancelOpen();
       cards?.cancel();
       if (closing) return;
       // 系统头投递占用 run 串行链，必须直接中断当前启动或已开轮的驱动。
-      if (retryOwner) void retryOwner.interrupt(undefined, accepted).catch(error => report('中断', error));
-      else void run('中断', s => s instanceof Session && accepted ? s.interrupt(undefined, accepted) : s.interrupt());
+      const target = turnId ? { turnId } : undefined;
+      if (retryOwner) void retryOwner.interrupt(target, accepted).catch(error => report('中断', error));
+      else void run('中断', s => s instanceof Session ? s.interrupt(target, accepted) : s.interrupt(target));
       // 先中断再放行，免得暂存消息被这次中断带走。
       if (compaction.cancel()) {
         swallowed = undefined;
@@ -1194,16 +1195,55 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     canReset,
     markInputsChanged: checkInputs,
     get configPending() { return pendingConfig !== undefined; },
-    setConfig(next) {
+    configureLive({ permissionMode, ...patch }, current) {
+      const check = () => {
+        if (closing || exited || session?.state().status === 'exited' || !current()) throw fault('CONFLICT', '会话已关闭或绑定已变更，配置未保存');
+      };
+      check();
       settingsOrder = configOrder.next();
-      config = { ...next };
-      const seq = pendingConfig = ++desiredSeq;
-      const done = () => { if (pendingConfig === seq) pendingConfig = undefined; };
-      void run('配置', s => apply(s, next, seq)).then(done, done);
+      const seq = ++desiredSeq;
+      if (!session) {
+        config = { ...config, ...patch, effort: patch.effort === null ? 'default' : patch.effort ?? config.effort,
+          permissionMode: permissionMode ?? config.permissionMode };
+        return;
+      }
+      pendingConfig = seq;
+      return run('配置', async s => {
+        check();
+        const result: Awaited<ReturnType<ConfigPorts['live']>> = Object.keys(patch).length
+          ? await s.configure(patch) : { revision: 0, fields: {} };
+        check();
+        const fields = result.fields;
+        if (permissionMode !== undefined) {
+          try {
+            await s.invoke('plan', 'set', { on: permissionMode === 'plan' });
+            fields.permissionMode = { effective: 'now', actual: permissionMode };
+          } catch (e) {
+            fields.permissionMode = { effective: 'now', error: e instanceof EngineFault ? e.error :
+              { code: 'CONFLICT', retryable: false, message: '权限模式设置失败' } };
+          }
+        }
+        const next = { ...config };
+        if (fields.model && !fields.model.error) next.model = fields.model.actual ??= (await s.info()).model;
+        if (fields.effort && !fields.effort.error) next.effort = fields.effort.actual ?? 'default';
+        if (fields.ultracode && !fields.ultracode.error) next.ultracode = patch.ultracode;
+        if (fields.permissionMode && !fields.permissionMode.error) next.permissionMode = permissionMode;
+        check();
+        if (Object.keys(patch).length && result.revision < settingsRevision) throw fault('CONFLICT', '配置回执已过期');
+        if (options.onConfigured && (fields.model || fields.effort)) {
+          const info = await s.info();
+          check();
+          options.onConfigured(info, result);
+        }
+        applied = next;
+        if (desiredSeq === seq) config = next;
+        return result;
+      }, true).finally(() => { if (pendingConfig === seq) pendingConfig = undefined; });
     },
-    liveApply: (deny, profileId) => run('工具配置', async s => {
+    liveApply: (deny, profileId, receipt) => run('工具配置', async s => {
       const result = await configure(s, { resources: { tools: { disable: deny } } });
       if (!result.fields.tools?.enforced && result.fields.tools?.effective !== 'now') throw fault('CONFLICT', '工具权限尚未生效');
+      if (result.fields.tools) receipt?.(result.fields.tools);
       main.profileId = profileId;
       liveDisabled = deny.filter(name => !startInputs?.deny.includes(canonicalCosyeeToolName(name)));
       checkInputs();

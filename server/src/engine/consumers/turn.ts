@@ -1,4 +1,5 @@
-import type { EngineEvent, EngineMessage, EngineTurn, EngineTurnEnd, EventCursor } from '@cosyee/shared';
+import { consumedSteerId, turnHasMessage } from '@cosyee/shared';
+import type { EngineEvent, EngineMessage, EngineTurnEnd, EventCursor, SendResult } from '@cosyee/shared';
 import { fault, type EngineSession } from '../contract.js';
 import type { Binding } from './session.js';
 
@@ -19,12 +20,21 @@ export type TurnResult = EngineTurnEnd & { turnId: string };
 async function requestStop(session: EngineSession, id: string, fastCancel?: boolean) {
   if (await session.unqueue(id)) return 'withdrawn';
   const { turn } = session.state();
-  if (!turn?.messageIds.includes(id)) return false;
+  if (!turn || !turnHasMessage(turn, id)) return false;
   return session.interrupt({ turnId: turn.turnId, ...(fastCancel ? { fastCancel: true } : {}) });
 }
 
+export async function stopMessage(session: EngineSession, messageId: string, fastCancel = false, queuedOnly = false): Promise<import('../../session/types.js').StopDisposition> {
+  if (queuedOnly) return 'idle';
+  const action = await requestStop(session, messageId, fastCancel);
+  if (action === 'withdrawn') return 'queued';
+  if (action) return 'stopped';
+  return turnHasMessage(session.state().lastTurn, messageId) ? 'confirmed' : 'idle';
+}
+
 export async function cancelMessage(session: EngineSession, messageId: string) {
-  return Boolean(await requestStop(session, messageId));
+  const action = await stopMessage(session, messageId);
+  return action === 'queued' || action === 'stopped';
 }
 
 async function stopTracked(session: EngineSession, id: string, track: boolean, fastCancel?: boolean): Promise<StopEvidence> {
@@ -38,8 +48,8 @@ async function stopTracked(session: EngineSession, id: string, track: boolean, f
     if (event.kind === 'closed') break;
     if (event.kind === 'snapshot') {
       const { lastTurn, turn } = event.data.state;
-      if (matches(lastTurn, id)) return outcomeEvidence(lastTurn!.outcome);
-      if (!turn?.messageIds.includes(id)) break;
+      if (lastTurn && turnHasMessage(lastTurn, id)) return outcomeEvidence(lastTurn.outcome);
+      if (!turn || !turnHasMessage(turn, id)) break;
       target = turn.turnId;
     }
     if (event.kind === 'turn.end' && target && event.turnId === target) {
@@ -51,7 +61,7 @@ async function stopTracked(session: EngineSession, id: string, track: boolean, f
 
 function stoppedOutcome(session: EngineSession, id: string): StopEvidence {
   const last = session.state().lastTurn;
-  if (!last?.messageIds.includes(id)) return 'unknown';
+  if (!last || !turnHasMessage(last, id)) return 'unknown';
   return outcomeEvidence(last.outcome);
 }
 
@@ -64,16 +74,20 @@ function outcomeEvidence(outcome: EngineTurnEnd['outcome']): StopEvidence {
   }
 }
 
-function matches(turn: EngineTurn | null, id: string) {
-  return turn?.messageIds.includes(id) === true;
-}
-
 /** 先记发送前的水位，短回合可能在 send 返回前已经结束。只认消息所属回合的 turn.end。 */
 export async function runTurn(
-  { session, info }: Binding, message: EngineMessage, { signal, onEvent, onStopEvidence, onSendState, fastCancel }: TurnOptions = {},
+  binding: Binding, message: EngineMessage, options: TurnOptions = {},
+): Promise<TurnResult> {
+  return observeTurn(binding, message.messageId, () => binding.session.send(message), options);
+}
+
+/** 在受理前挂上取消监听；实际等待只读取受理凭据，不再发送。 */
+export async function observeTurn(
+  binding: Binding, id: string, accept: () => Promise<SendResult>,
+  { signal, onEvent, onStopEvidence, onSendState, fastCancel }: TurnOptions = {},
 ): Promise<TurnResult> {
   signal?.throwIfAborted();
-  const id = message.messageId;
+  const { session } = binding;
   let pending: Promise<StopEvidence> | undefined;
   const abort = () => {
     if (pending) return;
@@ -84,37 +98,9 @@ export async function runTurn(
   signal?.addEventListener('abort', abort, { once: true });
   try {
     onSendState?.('sending');
-    const sent = await session.send(message);
+    const sent = await accept();
     onSendState?.('sent');
-    const after: EventCursor | undefined = sent.state === 'duplicate'
-      ? undefined : { epoch: info.epoch, seq: info.lastSeq };
-    let turnId = sent.turnId;
-    signal?.throwIfAborted();
-    for await (const e of session.events(after, { signal })) {
-      signal?.throwIfAborted();
-      if (e.kind === 'snapshot') {
-        const { turn, lastTurn, queue } = e.data.state;
-        if (matches(lastTurn, id)) return lastTurn!;
-        if (matches(turn, id)) {
-          turnId = turn!.turnId;
-          onEvent?.(e);
-          continue;
-        }
-        if (queue.some((m) => m.messageId === id)) continue;
-        // 过期游标或重复投递，不能把别人的最后一轮当作结果，也不再次发送。
-        const page = await session.history({ locate: id });
-        const ended = page.turns?.find((t) => matches(t, id));
-        if (ended?.outcome) return { ...ended, outcome: ended.outcome };
-        throw fault('TRANSPORT_LOST', '无法确认这条消息的回合结果', { retryable: true });
-      }
-      if (e.kind === 'closed') throw fault('SESSION_CLOSED', e.data.error?.message ?? '回合结束前会话已关闭');
-      if (e.kind === 'turn.start' && matches(e.data, id)) turnId = e.turnId;
-      if (!turnId || e.turnId !== turnId) continue;
-      onEvent?.(e);
-      if (e.kind === 'turn.end') return { turnId, ...e.data };
-    }
-    signal?.throwIfAborted();
-    throw fault('TRANSPORT_LOST', '回合结束前事件流断开', { retryable: true });
+    return await waitForTurn(binding, id, sent, { signal, onEvent });
   } catch (error) {
     if (signal?.aborted) {
       abort();
@@ -129,6 +115,41 @@ export async function runTurn(
   } finally {
     signal?.removeEventListener('abort', abort);
   }
+}
+
+export async function waitForTurn(
+  { session, info }: Binding, id: string, sent: SendResult, { signal, onEvent }: Pick<TurnOptions, 'signal' | 'onEvent'> = {},
+): Promise<TurnResult> {
+    const after: EventCursor | undefined = sent.state === 'duplicate'
+      ? undefined : { epoch: info.epoch, seq: info.lastSeq };
+    let turnId = sent.turnId;
+    signal?.throwIfAborted();
+    for await (const e of session.events(after, { signal })) {
+      signal?.throwIfAborted();
+      if (e.kind === 'snapshot') {
+        const { turn, lastTurn, queue } = e.data.state;
+        if (lastTurn && turnHasMessage(lastTurn, id)) return lastTurn;
+        if (turn && turnHasMessage(turn, id)) {
+          turnId = turn.turnId;
+          onEvent?.(e);
+          continue;
+        }
+        if (queue.some((m) => m.messageId === id)) continue;
+        // 过期游标或重复投递，不能把别人的最后一轮当作结果，也不再次发送。
+        const page = await session.history({ locate: id });
+        const ended = page.turns?.find((t) => turnHasMessage(t, id));
+        if (ended?.outcome) return { ...ended, outcome: ended.outcome };
+        throw fault('TRANSPORT_LOST', '无法确认这条消息的回合结果', { retryable: true });
+      }
+      if (e.kind === 'closed') throw fault('SESSION_CLOSED', e.data.error?.message ?? '回合结束前会话已关闭');
+      if (e.kind === 'turn.start' && turnHasMessage(e.data, id)) turnId = e.turnId;
+      if (!turnId && e.kind === 'message' && consumedSteerId(e.data) === id) turnId = e.turnId;
+      if (!turnId || e.turnId !== turnId) continue;
+      onEvent?.(e);
+      if (e.kind === 'turn.end') return { turnId, ...e.data };
+    }
+    signal?.throwIfAborted();
+    throw fault('TRANSPORT_LOST', '回合结束前事件流断开', { retryable: true });
 }
 
 /** 只提取顶层回答，思考、工具结果和子代理文本不能混进翻译结果。 */

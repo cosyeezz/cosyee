@@ -213,6 +213,7 @@ const GUIDANCE_DEFAULT = [
   '- 多项耗时工作可以独立并行，或需要独立复核时，优先委派相应环节。调研、实现、验证可以分别安排。',
   '- 分工：{{ROUTING}}委派时给出已有证据、交付物和停止条件。主代理制定方案、功能和性能验收标准。',
   '- 验收：审查关键 diff 和实测证据，对照标准决定交付或整改，不重做；不合格用 delegate_send 在原会话纠正。',
+  '- 归属：只有创建委派的主会话能续跑、追加、停止或读取结果。分叉和交接不继承委派，历史编号不可用。',
   '- 纠偏：执行中收到用户纠正，先用 delegate_send 转给正在运行的相关子代理。',
   '<!-- section: research -->',
   'research 只读调研，逐项返回精确相对路径:起始行-结束行、关联和未知项',
@@ -233,7 +234,7 @@ const PROGRESS_DEFAULT = [
   'current tool: {{SUMMARY}} (running {{RUNNING}})',
   '<!-- section: reminder -->',
   'Progress reminder: {{REASON}}. It is still running and has not been interrupted, so there is no result yet.',
-  'If it needs a change of course, send instructions with delegate_send or stop it with delegate_stop (use the conversation_id above); otherwise do nothing, and you will be notified when it finishes.',
+  'If it needs a change of course, send instructions with delegate_send or stop it with delegate_stop (use the conversation_id above only in the creating parent session); otherwise do nothing, and you will be notified when it finishes.',
 ].join('\n');
 
 const SEARCH_STREAK_REMINDER =

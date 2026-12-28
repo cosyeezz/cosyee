@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ServerMsg } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DelegateBackend } from '../../delegate/backend.js';
 import { SqliteSchedulerPersist } from '../../scheduler/db.js';
 import { Scheduler } from '../../scheduler/engine.js';
 import { ScheduleService } from '../../scheduler/tasks.js';
@@ -55,17 +54,13 @@ describe('ScheduleService 与新引擎执行器联合', () => {
     const engine = new Scheduler();
     const sendNotice = vi.fn(async () => true);
     const broadcast = vi.fn();
-    const legacyBackendRun = vi.fn();
     const service = new ScheduleService({
       db,
       engine,
-      manager: { sendNotice } as never,
+      notice: { sendNotice },
       vault: { revealParam: () => null },
       workspaces: { list: () => ({ list: [] }) } as never,
       peers: { selfName: () => 'me' },
-      backendFor: () => ({ run: legacyBackendRun }) as unknown as DelegateBackend,
-      defaultClaudeAccount: () => 'a',
-      toolkitCommand: 'cosyee-toolkit',
       broadcast: broadcast as unknown as (msg: ServerMsg) => void,
       runAgent,
     });
@@ -97,7 +92,6 @@ describe('ScheduleService 与新引擎执行器联合', () => {
     const firstSessionId = runs1[0]!.sessionId;
     expect(firstSessionId).toBeTruthy();
     expect(registry.store.get(firstSessionId!)?.kind).toBe('automation');
-    expect(legacyBackendRun).not.toHaveBeenCalled();
     expect(sendNotice).toHaveBeenCalledTimes(1);
 
     // 2. 再次运行：reuse 模式复用同一个新引擎会话

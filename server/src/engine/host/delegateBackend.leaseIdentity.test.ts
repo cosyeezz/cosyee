@@ -11,7 +11,7 @@ import { REQUIRED_CAPS } from '@cosyee/shared';
 import { browserCallerInfo, browserCallerOf, clearBrowserCallers, sessionCallerOf } from '../../browser/caller.js';
 import type { ProcessInfo } from '../../cli/process.js';
 import type { GitRunner } from '../../delegate/context.js';
-import { DelegateJobs } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobsFixture.js';
 import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import { delegateQuota } from '../../delegate/quota.js';
@@ -23,7 +23,8 @@ import type { Json } from '../adapters/codex/common/rpc.js';
 import type { DriverAccount, DriverContext, DriverEvent, DriverProcess, DriverSession, DriverStart, EngineAdapter, EngineSession } from '../contract.js';
 import { fakeAdapter } from '../runtime/fake-adapter.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
-import { bindLocalDelegates } from './bindLocalDelegates.js';
+import { bindLocalDelegates as bind } from './bindLocalDelegates.js';
+const bindLocalDelegates: typeof bind = (registry, table, options) => bind(registry, table, { owns: () => true, ...options });
 import { acpEnvironment } from './localProcess.js';
 import { legacyDelegate, type DelegateProcessInfo, type GenericDelegateBackend } from './delegateBackend.js';
 
@@ -584,7 +585,7 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     expect(orphans).toHaveLength(0);
   }, 15_000);
 
-  it.each(['codex', 'agy'] as const)('分支续接：%s 同一会话按 A、B、A 重设身份，Codex 复用同一 worker', async type => {
+  it.each(['codex', 'agy'] as const)('分支隔离：%s 拒绝 B 续接，A 保持身份，Codex 复用同一 worker', async type => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'cosyee-branch-'));
     cleanups.push(async () => {
       expect(path.dirname(tmp)).toBe(path.normalize(os.tmpdir()));
@@ -600,9 +601,11 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     const stopWatch = await bindLocalDelegates(registry, table);
     cleanups.push(async () => { stopWatch(); await registry.dispose(); });
     const taskId = 'dlg_branch';
-    const parents = ['A', 'B', 'A'];
+    const parents = ['A', 'A'];
     let sessionId: string | undefined;
     for (const parentSessionId of parents) {
+      if (sessionId) await expect(table[type].run({ cwd: tmp, prompt: '越权', sessionId, accountId: 'a',
+        parentSessionId: 'B', taskId, signal: new AbortController().signal })).rejects.toThrow('不存在');
       const run = await table[type].run({ cwd: tmp, prompt: '继续', sessionId, accountId: 'a', parentSessionId, taskId,
         signal: new AbortController().signal });
       sessionId ??= run.sessionId;
@@ -631,7 +634,7 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     })));
   });
 
-  it('接管旧委派会话时，子进程同样带发起会话与任务身份', async () => {
+  it('伪造 legacy 不能接管旧委派会话，不启动子进程', async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'cosyee-lease-adopt-'));
     cleanups.push(() => rm(tmp, { recursive: true, force: true }));
     const cwd = path.join(tmp, 'work');
@@ -648,18 +651,12 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     const table = { codex: undefined } as unknown as Record<DelegateBackendId, GenericDelegateBackend>;
     const stopWatch = await bindLocalDelegates(registry, table);
     cleanups.push(async () => { stopWatch(); await registry.dispose(); });
-    await table.codex!.run({
+    await expect(table.codex!.run({
       cwd, prompt: '继续', sessionId: 'old-thread', accountId: 'a', parentSessionId: 'parent-old', taskId: 'dlg_old',
       legacy: { backend: 'codex', sessionId: 'old-thread', accountId: 'a', cwd },
       signal: new AbortController().signal, onUpdate: () => {},
-    } as unknown as Parameters<GenericDelegateBackend['run']>[0]);
-    const start = fake.workers.flatMap(w => w.starts).at(-1)!;
-    expect(start.threadId).toBe('old-thread');
-    expect(start.config).toMatchObject({
-      'shell_environment_policy.set.COSYEE_SESSION_ID': 'parent-old',
-      'shell_environment_policy.set.COSYEE_TASK_ID': 'dlg_old',
-      'shell_environment_policy.set.COSYEE_BROWSER_CALLER': 'dlg_old',
-    });
+    } as unknown as Parameters<GenericDelegateBackend['run']>[0])).rejects.toThrow('不存在');
+    expect(fake.workers.flatMap(w => w.starts)).toHaveLength(0);
   }, 15_000);
 
   it('真实 CodexPool：A 强停后 worker 没再租出时，仍上报 A 自己的残留', async () => {

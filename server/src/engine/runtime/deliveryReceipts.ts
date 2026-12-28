@@ -366,10 +366,19 @@ export class DeliveryReceipts {
   }
 
   /** 这条消息的投递记录：reserved 投递中或不明，confirmed 已开轮，withdrawn/discarded 撤回或放弃，resent 换了新编号 */
-  stateOf(sessionId: string, messageId: string): { state: string; replacement?: string } | undefined {
-    const row = this.sql('SELECT state,replacement FROM delivery_receipts WHERE s=? AND id=?').get(sessionId, messageId);
+  /** 只沿这次投递的中断续接链找新消息号；不能凭用户正文猜测系统续接。 */
+  continuations(s: string, id: string): string[] {
+    return this.sql(`WITH RECURSIVE chain(attempt,head) AS (
+      SELECT attempt,id FROM delivery_receipts WHERE s=? AND id=?
+      UNION SELECT o.attempt,o.head FROM chain c JOIN delivery_origins o
+        ON o.s=? AND o.turn_id=c.attempt AND o.origin='interrupted'
+    ) SELECT head FROM chain WHERE head<>?`).all(s, id, s, id).map(row => String(row.head));
+  }
+
+  stateOf(sessionId: string, messageId: string): { state: string; attempt: string; replacement?: string } | undefined {
+    const row = this.sql('SELECT state,attempt,replacement FROM delivery_receipts WHERE s=? AND id=?').get(sessionId, messageId);
     if (!row) return;
-    return { state: String(row.state), ...(typeof row.replacement === 'string' && { replacement: row.replacement }) };
+    return { state: String(row.state), attempt: String(row.attempt), ...(typeof row.replacement === 'string' && { replacement: row.replacement }) };
   }
 
   /** 同一快照核对本次回执和原始队列，不能用会过滤已确认消息的投递视图。 */

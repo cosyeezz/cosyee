@@ -56,7 +56,7 @@ describe('createPromptReplyTracker', () => {
 
     tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId, ok: false, reason: 'stale' }, handlers);
     expect(onApproveOk).not.toHaveBeenCalled();
-    expect(restoreText).toHaveBeenCalledWith('第二步改成增量更新');
+    expect(restoreText).toHaveBeenCalledWith(SID, '第二步改成增量更新');
     expect(flash).toHaveBeenCalledWith('这个请求已失效，内容已放回输入框');
   });
 
@@ -65,7 +65,7 @@ describe('createPromptReplyTracker', () => {
     const reqId = tracker.send(SID, 'q1', { kind: 'answer', answers: { '端口？': '8080' } });
 
     tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'q1', reqId, ok: false, reason: 'stale' }, handlers);
-    expect(restoreText).toHaveBeenCalledWith('8080');
+    expect(restoreText).toHaveBeenCalledWith(SID, '8080');
     expect(flash).toHaveBeenCalledWith('这个请求已失效，内容已放回输入框');
   });
 
@@ -77,7 +77,7 @@ describe('createPromptReplyTracker', () => {
 
     cur = OTHER_SID;
     tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId: reqRevise, ok: false, reason: 'stale' }, handlers);
-    expect(restoreText).not.toHaveBeenCalled();
+    expect(restoreText.mock.calls).toEqual([[SID, '旧会话意见']]);
     expect(flash).not.toHaveBeenCalled();
 
     tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p2', reqId: reqApprove, ok: true }, handlers);

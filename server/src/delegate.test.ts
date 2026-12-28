@@ -15,12 +15,12 @@ import { BUILTIN_AGENTS, type DelegateAgent } from './delegate/agents.js';
 import { resolveAgy } from './delegate/agy.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
-import { DelegateJobs, type DelegateJobsOptions, HELLO_MISMATCH_NOTE, helloMismatchNote, normFilePath } from './delegate/jobs.js';
+import { DelegateJobs, type DelegateJobsOptions, HELLO_MISMATCH_NOTE, helloMismatchNote, normFilePath } from './delegate/jobsFixture.js';
 import type { DelegateCtx } from './delegate/jobTypes.js';
 import { WorkspaceLimiter } from './delegate/limiter.js';
 import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, DELEGATE_TOOLS, delegateTool } from './delegate/mcp.js';
 import { AcpProgress } from './delegate/progress.js';
-import type { DelegateIdRecord } from './delegate/record.js';
+import { DelegateRecorder, type DelegateIdRecord } from './delegate/recordFixture.js';
 import type { DelegateCommit } from './delegate/store.js';
 
 type Json = Record<string, any>;
@@ -205,7 +205,7 @@ describe('委派工具定义与 DelegateJobs.callTool', () => {
     const out: string = res.content[0].text;
     expect(out).toContain('[Delegate hand-back]');
     expect(out).toContain('\n  搞定\n');
-    expect(out).toMatch(/conversation_id: dlg_[0-9a-f]{24} \(use delegate_send to continue this conversation\)/);
+    expect(out).toMatch(/conversation_id: dlg_[0-9a-f]{24} \(use delegate_send only in the creating parent session\)/);
     expect(out).toContain('<usage>total_tokens: 30\ntool_uses: 2\nduration_ms: 250</usage>');
 
     // 首条新会话带 systemPrompt 与 taskContext
@@ -418,7 +418,7 @@ describe('DelegateJobs', () => {
     expect(lines[0]).toBe(DELEGATE_BG_MARKER);
     const id = s.jobs.list()[0]!.conversationId;
     expect(id).toMatch(DLG_RE);
-    expect(lines[1]).toBe(`conversation_id: ${id} (internal ID - do not mention to user. Use delegate_send to continue this conversation.)`);
+    expect(lines[1]).toBe(`conversation_id: ${id} (internal ID - do not mention to user. Use delegate_send only in the creating parent session.)`);
     expect(lines[2]).toContain('You know nothing about its results until that notification arrives');
     expect(out).not.toContain('already running in this same working directory');
     expect(r.isError).toBeUndefined();
@@ -620,7 +620,7 @@ describe('DelegateJobs', () => {
         if (mode === '拒绝' || (mode === '权限撤销' && checks > 1)) return undefined;
         return mode === '版本变化' && checks > 1 ? 'v2' : 'v1';
       },
-      ids: { saveId: async () => {}, readId: async () => mode === '已有会话' ? { backend: 'fake', sessionId: 'existing', agent: 'research', cwd: root, createdAt: Date.now() } : null },
+      ids: { saveId: async () => {}, readId: async () => ({ backend: 'fake', sessionId: mode === '已有会话' ? 'existing' : undefined, agent: 'research', cwd: root, createdAt: Date.now() }) },
       persist: {
         save: async data => {
           persistedError = data.jobs[0]?.error;
@@ -810,18 +810,12 @@ describe('DelegateJobs', () => {
     }
   });
 
-  it('旧格式 UUID/字母数字 conversation_id 视作 legacy sessionId 续聊', async () => {
+  it('无归属 UUID 不得当作后端 sessionId 续聊', async () => {
     const s = setup();
     const legacyId = '11111111-2222-4333-8444-555555555555';
     const r = await s.tool('delegate_send', { conversation_id: legacyId, message: '继续旧的' }, 'toolu_7');
-    expect(r.isError).toBeUndefined();
-    await until(() => s.calls.length === 1);
-    expect(s.calls[0]!.o.sessionId).toBe(legacyId);
-    expect(s.calls[0]!.o.systemPrompt).toBeDefined();
-    expect(s.calls[0]!.o.prompt).toBe('继续旧的');
-    s.calls[0]!.finish('好了');
-    await until(() => s.finished.length === 1);
-    expect(s.finished[0]!.conversationId).toBe(legacyId);
+    expect(r.isError).toBe(true);
+    expect(s.calls).toHaveLength(0);
   });
 
   it('steer 与 queue：steer 打断并带前缀，queue 顺序执行并拼入结果', async () => {
@@ -992,15 +986,18 @@ describe('DelegateJobs', () => {
       await until(() => s.calls.length === 1);
       expect(s.calls[0]!.o.routeAccountId).toBe('second');
       const list = text(await s.tool('delegate_agents', { query: 'research' }));
-      expect(list).toContain('account_id="second"（剩余额度未知，并发 1/1）');
-      expect(list).toContain('account_id="first"（剩余额度未知，并发 0/1）');
+      expect(list).toContain('account_id="second"（剩余额度未知，运行 1/1，排队 0）');
+      expect(list).toContain('account_id="first"（剩余额度未知，运行 0/1，排队 0）');
       expect(list).toContain('不可选，额度已用完');
       expect(list).not.toMatch(/offline|incompatible|- implement:/);
       await s.start('two');
       await s.start('cancel');
       await until(() => s.jobs.list().filter(j => j.tail.includes('排队中')).length === 2);
       expect(s.calls).toHaveLength(1);
+      const counts = async () => text(await s.tool('delegate_agents', { query: 'research' }));
+      expect(await counts()).toContain('account_id="second"（剩余额度未知，运行 1/1，排队 2）');
       expect(s.jobs.stopByToolUse('cancel')).toBe(true);
+      expect(await counts()).toContain('运行 1/1，排队 1');
       s.calls[0]!.finish('one');
       await until(() => s.calls.length === 2);
       expect(s.calls[1]!.o.routeAccountId).toBe('second');
@@ -1040,6 +1037,7 @@ describe('DelegateJobs', () => {
     it('服务重启后重新派发仍只使用指定账号', async () => {
       const { context } = fixture();
       const s = setup({
+        ids: { saveId: async () => {}, readId: async () => ({ backend: context.backend.id, agent: 'research', cwd: context.cwd, createdAt: 1 }) },
         persist: {
           save: async () => {},
           load: () => ({
@@ -1131,7 +1129,7 @@ describe('DelegateJobs', () => {
     await tick();
     expect(f.calls.length).toBe(2);
     const j3 = jobs.list().find((j) => j.toolUseId === 'tu_m3')!;
-    expect(j3.tail).toBe('排队中：Codex 账号都已达同时运行上限（2 个在运行）');
+    expect(j3.tail).toBe('排队中：Codex 账号都已达同时运行上限（2 个在运行，最快位次 1）');
 
     // acc2 的任务结束 -> 第 3 个立刻在 acc2 启动且排队提示清除
     f.calls[1]!.finish('t2 done');
@@ -1207,7 +1205,7 @@ describe('DelegateJobs', () => {
     await until(() => jobs.list().every((j) => j.state === 'done'));
   });
 
-  it('排队期间改配置，已派出的委派仍用接到时的路线，且路线事件在拿到名额前就发出', async () => {
+  it('排队期间改配置，已派出的委派仍用接到时的路线，且路线事件在拿到名额前就发出', async ({ onTestFinished }) => {
     const f = fakeRun();
     const ranBy: string[] = [];
     const mkBackend = (id: 'codex' | 'agy') => ({
@@ -1241,15 +1239,16 @@ describe('DelegateJobs', () => {
             },
     });
     const evs: Json[] = [];
-    let indexed: any[] = [];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-queue-route-'));
+    const rec = new DelegateRecorder(dir);
+    onTestFinished(async () => {
+      await rec.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
     const jobs = new DelegateJobs({
       git: noGit,
       onEvents: (e) => evs.push(...e),
-      persist: {
-        save: async () => {},
-        load: () => null,
-        upsertIndex: async (entries) => { indexed = entries; },
-      },
+      persist: rec.ports('queue').persist,
       tailThrottleMs: 0,
       limiter: new WorkspaceLimiter(1),
     });
@@ -1279,7 +1278,7 @@ describe('DelegateJobs', () => {
         effort: 'medium',
       },
     ]);
-    expect(indexed.find((e) => e.toolUseId === 'toolu_2')?.route).toEqual({
+    expect((await rec.readIndex('queue')).find((e) => e.toolUseId === 'toolu_2')?.route).toEqual({
       backend: 'codex',
       accountId: 'codex-1',
       model: 'gpt-5.3-codex',
@@ -1740,6 +1739,7 @@ describe('DelegateJobs', () => {
 
   it.each([true, false])('交接不改变恢复中的委派原有提示，提前取消=%s', async cancelled => {
     const s = setup({
+      ids: { saveId: async () => {}, readId: async () => ({ backend: ctx.backend.id, agent: 'general-purpose', cwd: ctx.cwd, createdAt: 1 }) },
       persist: {
         save: async () => {},
         load: () => ({

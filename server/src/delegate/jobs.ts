@@ -22,14 +22,14 @@ import {
 } from './failure.js';
 import type { RunFn } from './mcp.js';
 import { AcpProgress } from './progress.js';
-import { type DelegateIdRecord, type DelegateIndexEntry, type PersistedJob, type PersistedJobs } from './record.js';
+import { type DelegateIndexEntry, type PersistedJob, type PersistedJobs } from './record.js';
 import type { DelegateCommit } from './store.js';
 import { evolveConfig } from './texts.js';
 import { formatOutcome } from './format.js';
 import { DelegateFinish } from './finish.js';
 import { DelegateResume } from './resume.js';
 import { DelegateNotifications } from './notifications.js';
-import { DelegatePersistence } from './persistence.js';
+import { DelegatePersistence, type PersistenceStorage } from './persistence.js';
 import type { SkillOptions } from './agentResolution.js';
 import {
   type DelegateCtx, type DelegateLongRunInfo, type DelegateWarnKind,
@@ -55,15 +55,14 @@ export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
   warnTokens?: number;
   /** 单次运行时长（不含排队等名额）超过它时提醒，默认 10 分钟 */
   warnAfterMs?: number;
-  /** 内存里没有的结果从这里读（只读得到本会话和分支来源的）；结果由 persist.save 写入 */
-  results?: { readResult(id: string): Promise<string | null> };
+  /** 内存里没有的结果从这里读（只读得到本会话创建的委派结果）；结果由 persist.save 写入 */
+  results?: PersistenceStorage['results'];
   /** conversation_id -> 后端会话映射的落盘（服务重启后仍能续聊）；不传只存内存 */
-  ids?: { saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
+  ids?: PersistenceStorage['ids'];
   /** 会话任务表与未送达通知的落盘（服务重启恢复），commit 与快照同一事务；upsertIndex 写不淘汰的会话级索引 */
   persist?: {
     save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
     load(): PersistedJobs | null;
-    upsertIndex?(entries: DelegateIndexEntry[]): Promise<void>;
   };
   /** 服务重启恢复 running 任务时，按持久化信息构造执行上下文；返回 null 则退回标 error */
   resolveResumeCtx?: (job: PersistedJob) => Promise<DelegateCtx | null> | DelegateCtx | null;
@@ -237,6 +236,11 @@ export class DelegateJobs {
     });
     this.routing = new DelegateRouting(o, {
       persistence: this.persistence,
+      pauseIfDraining: (job, gen) => {
+        if (!this.drainControl.active) return false;
+        this.finish.pauseJob(job, gen, 'paused');
+        return true;
+      },
       live: (job, gen) => this.finish.live(job, gen),
       disposed: () => this.disposed,
     });
@@ -299,7 +303,7 @@ export class DelegateJobs {
       persistence: this.persistence,
       notifications: this.notifications,
       routing: this.routing,
-      find: id => this.table.find(id),
+      find: id => this.persistence.owns(id) ? this.table.find(id) : undefined,
       someJob: test => this.table.all.some(test),
       create: (...args) => this.table.create(...args, this.now, mkProgress),
       mkProgress,
@@ -331,20 +335,20 @@ export class DelegateJobs {
   stopByToolUse(toolUseId: string): boolean {
     if (!toolUseId) return false;
     const job = this.table.runningByToolUse(toolUseId);
-    return job ? this.finish.stopJob(job, 'user') : false;
+    return job && this.persistence.owns(job.conversationId) ? this.finish.stopJob(job, 'user') : false;
   }
 
   /** 界面上用户追加消息（默认 steer）；只对运行中的任务有效 */
   sendByToolUse(toolUseId: string, text: string, mode: DelegateSendMode = 'steer'): boolean {
     if (this.wrapping || !toolUseId || !text.trim()) return false;
     const job = this.table.runningByToolUse(toolUseId);
-    if (!job) return false;
+    if (!job || !this.persistence.owns(job.conversationId)) return false;
     this.updates.append(job, text, mode);
     return true;
   }
 
   list(): DelegateJobInfo[] {
-    return this.table.list();
+    return this.table.list().filter(j => this.persistence.owns(j.conversationId));
   }
 
   /** 当前内存中委派任务的索引视图（用于会话活动汇总叠加实时状态） */
@@ -380,8 +384,8 @@ export class DelegateJobs {
   }
 
   /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘。交接时带上目标会话，让它也能读这些结果 */
-  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
-    this.notifications.ackNotification(notification, target);
+  ackNotification(notification: DelegateNotification | readonly DelegateNotification[]): void {
+    this.notifications.ackNotification(notification);
   }
 
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */

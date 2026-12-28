@@ -1,5 +1,7 @@
 import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
 import { isMainEngineId, type DelegateBackendId } from '@cosyee/shared';
+import { spawnHost } from '../runtime/process.js';
+import { piModelProbe } from '../adapters/pi/probe.js';
 import { piEnvironment, type PiOwner } from './piLaunch.js';
 import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
 import { spawn } from 'node:child_process';
@@ -154,6 +156,14 @@ export function localSpawn(o: LocalDualOptions, lookup: (id: string) => LocalDua
       for (const [key, value] of Object.entries(options.env!)) if (value === undefined) delete env[key];
     }
     if (direct) delegateEnv(env, backend);
+    if (pi && options.env && piModelProbe in options.env) {
+      // spawnHost 接受覆盖量，显式删除宿主环境中被 Pi 白名单过滤的变量。
+      const clean = Object.fromEntries(Object.keys(process.env).map(key => [key, undefined]));
+      const proc = withoutDirectScope(() => spawnHost(command, args, { ...options, env: { ...clean, ...env } }));
+      if (!direct) watchProxyChild(proc.child, () => { void proc.stop().catch(() => {}); });
+      recordChild(proc.pid!, 'pi', 'pi rpc', { backend: 'pi', direct });
+      return proc;
+    }
     let child;
     let lease: { release(): void } | null | undefined;
     try {

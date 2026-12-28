@@ -85,6 +85,7 @@ export class Startup extends Recovery {
   private readonly startupPermits = new Map<string, () => boolean>();
 
   private gateOpening?: Promise<void>;
+  beforeMailboxOpen?: () => Promise<unknown>;
 
   /** 只迁移旧消息并开闸，不续接旧会话。不等代理就绪，否则代理连不上时新消息会一直压在闸门后且没有原因。 */
   openMailbox(): Promise<void> {
@@ -118,7 +119,8 @@ export class Startup extends Recovery {
       }
     }
     // 开闸后的恢复失败只能重试业务收尾，不能重复启动信箱或重签原批次许可。
-    const report = mailbox.gateClosed ? await mailbox.startup(path.join(this.p.dots.stateDir, 'queues'), () => {
+    const report = mailbox.gateClosed ? await mailbox.startup(path.join(this.p.dots.stateDir, 'queues'), async () => {
+      await this.beforeMailboxOpen?.();
       routes.clear();
       permits.clear();
       this.drains.pendingFlows.clear();
@@ -153,7 +155,7 @@ export class Startup extends Recovery {
           ? { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false } : undefined)
           : first?.machine === 'local' && isMainEngineId(first.engine) ? first : undefined;
         const flow = reasons.filter(reason => reason !== 'env');
-        if (!recovering && target && flow.length === 1 && flow[0] === 'restart' && this.p.sessionStore.configOf(id)) {
+        if (!recovering && target && flow.length === 1 && flow[0] === 'restart' && (this.p.resolveConfig || this.p.sessionStore.configOf(id))) {
           const permit = mailbox.recoveryPermit(id, () => this.p.matches(id, target) ? this.p.runners.get(id) ?? this : undefined);
           if (permit) {
             const valid = this.identity(id);
@@ -250,7 +252,7 @@ export class Startup extends Recovery {
       const plan = recoveryPlan({ phase, vm: false, queue: 'empty', deleted: !!p.store?.state.deleted[id],
         compacting: flow.quota, handingOff: flow.handoff, switching: flow.switching,
         draining: this.drains.isDraining(id), holding: this.drains.isHolding(id), stop: stop?.state, stopError: !!stop?.error,
-        unavailable: !flow.quota && p.unavailable(id), missingCwd: !p.dirExists(cwd), missingConfig: !p.sessionStore.configOf(id) });
+        unavailable: !flow.quota && p.unavailable(id), missingCwd: !p.dirExists(cwd), missingConfig: !p.resolveConfig && !p.sessionStore.configOf(id) });
       if (plan.action === 'mark-unread') p.dots.markUnread(id);
       if (plan.action === 'interrupted-stop') this.fallbackInterrupted(id, 'restart');
       if (plan.action !== 'resume') return;
@@ -284,7 +286,7 @@ export class Startup extends Recovery {
     };
     const record = this.guarded(id, pending);
     if (!record) { this.interruptedCompactions.delete(id); return index; }
-    return this.deferResume(id, index, () => {
+    return this.deferResume(id, index, async () => {
       // 错峰期间也可能开始排空、交接或换号。留到最后一个流程解扣后重新排期。
       if (!this.isDeliveryIdle(id)) return;
       this.interruptedCompactions.delete(id);
@@ -293,7 +295,8 @@ export class Startup extends Recovery {
           p.runners.has(id) || p.stops?.get(id) || p.prompt(id) || row.requests?.length ||
           store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || p.store?.state.deleted[id] ||
           pending()?.id !== record.id || p.unavailable(id)) return;
-      const config = p.sessionStore.configOf(id);
+      const config = p.sessionStore.configOf(id) ?? await p.resolveConfig?.(id, row.cwd);
+      if (!this.isDeliveryIdle(id) || p.runners.has(id) || pending()?.id !== record.id || p.store?.state.deleted[id]) return;
       if (config && p.dirExists(row.cwd) && p.matches(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
         p.acquire(id, row.cwd, config).start();
       }

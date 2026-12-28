@@ -21,9 +21,9 @@ interface ToolHost {
   closing(): boolean;
   now(): number;
   skills: SkillOptions;
-  persistence: Pick<DelegatePersistence, 'resolveIdRecord' | 'saveIdRecord' | 'schedulePersist' | 'storeResult' | 'getCachedResult' | 'readResult'>;
+  persistence: Pick<DelegatePersistence, 'owns' | 'createIdRecord' | 'resolveIdRecord' | 'saveIdRecord' | 'schedulePersist' | 'storeResult' | 'getCachedResult' | 'readResult'>;
   notifications: Pick<DelegateNotifications, 'isWrapTarget' | 'markRead'>;
-  routing: Pick<DelegateRouting, 'routeAccountIds' | 'selectAccount' | 'activeCount' | 'slotLimitFor' | 'inferGroup'>;
+  routing: Pick<DelegateRouting, 'routeAccountIds' | 'selectAccount' | 'slotCounts' | 'slotLimitFor' | 'inferGroup'>;
   find(id: string): Job | undefined;
   someJob(test: (job: Job) => boolean): boolean;
   create(ctx: DelegateCtx, toolUseId: string, description: string, conversationId: string, agent: DelegateAgent): Job;
@@ -91,10 +91,11 @@ export class DelegateTools {
       for (const id of ids) {
         const check = this.host.routing.selectAccount(ctx, agent, choice, id, ids);
         if ('error' in check && !check.quota) continue;
-        const active = this.host.routing.activeCount(family, id);
+        const { running, waiting, retiring } = this.host.routing.slotCounts(family, id);
         const limit = this.host.routing.slotLimitFor(ctx, family, id);
         const status = 'error' in check ? `不可选，${check.error}` : '剩余额度未知';
-        rows.push(`account_id=${JSON.stringify(id)}（${status}，并发 ${active}/${limit}）`);
+        const tail = retiring ? `，退场 ${retiring}` : '';
+        rows.push(`account_id=${JSON.stringify(id)}（${status}，运行 ${running}/${limit}，排队 ${waiting}${tail}）`);
       }
       return `\n  ${groupLabel(group)} · ${rows.join('，') || '无可选账号'}`;
     }));
@@ -166,7 +167,7 @@ export class DelegateTools {
     let chosenRoute: DelegateRouteChoice | null | undefined;
     if (cid) {
       const rec = await this.host.persistence.resolveIdRecord(cid);
-      if (!rec) return toolError(`Unknown conversation_id ${cid}`);
+      if (!rec || !this.host.persistence.owns(cid)) return toolError(`Unknown conversation_id ${cid}`);
       // 等磁盘的这段时间里可能已被另一个调用续跑
       job = this.host.find(cid);
       if (job && isActiveState(job.state)) {
@@ -179,6 +180,9 @@ export class DelegateTools {
         if ((agent && !allowedInPlanMode(agent)) || !this.isConversationAllowedInPlanMode(ctx, job, rec)) {
           return toolError(planModeErr(ctx.agents));
         }
+      }
+      if (rec.sessionId && rec.backend !== 'remote' && agent?.remote) {
+        return toolError('这个会话在本机，改用远端请新建委派');
       }
       // 后端会话已经建立的续聊不再带 skill；上次没能建立会话的按新会话处理（这次没给就沿用上次的）
       let skills: MentionedSkill[] | null = null;
@@ -255,15 +259,20 @@ export class DelegateTools {
       const id = newConversationId();
       const backendId = chosenRoute?.backend.id ?? ctx.backend.id;
       const group = this.host.routing.inferGroup(backendId, chosenRoute?.accountId, chosenRoute?.group);
-      this.host.persistence.saveIdRecord(id, {
-        backend: backendId,
-        ...(group ? { group } : {}),
-        ...(backendId === 'remote' && chosenRoute?.accountId ? { accountId: chosenRoute.accountId } : {}),
-        agent: chosen.name,
-        cwd: jobCtx.cwd,
-        createdAt: this.host.now(),
-        ...(toolUseId ? { toolUseId } : {}),
-      });
+      try {
+        const saved = this.host.persistence.createIdRecord(id, {
+          backend: backendId,
+          ...(group ? { group } : {}),
+          ...(backendId === 'remote' && chosenRoute?.accountId ? { accountId: chosenRoute.accountId } : {}),
+          agent: chosen.name, cwd: jobCtx.cwd, createdAt: this.host.now(),
+          ...(toolUseId ? { toolUseId } : {}),
+        });
+        if (saved) await saved;
+        if (!this.host.persistence.owns(id)) return toolError('无法确认委派归属');
+      } catch { return toolError('委派归属保存失败，未启动'); }
+      if (signal.aborted || this.host.closing()) return toolError('已取消');
+      if (this.host.draining()) return toolText(DRAINING_REJECT_TEXT);
+      if (this.host.wrapping()) return toolText(WRAPPING_REJECT_TEXT);
       job = this.host.create(jobCtx, toolUseId, description, id, chosen);
       job.cwdExplicit = !!requestedCwd;
       job.skills = skills;
@@ -287,7 +296,7 @@ export class DelegateTools {
     if (bg) {
       const lines = [
         DELEGATE_BG_MARKER,
-        `conversation_id: ${job.conversationId} (internal ID - do not mention to user. Use delegate_send to continue this conversation.)`,
+        `conversation_id: ${job.conversationId} (internal ID - do not mention to user. Use delegate_send only in the creating parent session.)`,
         'The delegate is working in the background. You will be notified automatically when it completes. You know nothing about its results until that notification arrives — do not report, assume, or predict them; continue other work or respond to the user in the meantime.',
       ];
       if (sameCwdOther) {
@@ -345,7 +354,7 @@ export class DelegateTools {
     if (this.host.wrapping()) return toolText(WRAPPING_REJECT_TEXT);
     job = this.host.find(cid);
     if (job && isActiveState(job.state)) return toRunning(job);
-    if (!job && !rec) return toolError(`Unknown conversation_id ${cid}`);
+    if (!rec || !this.host.persistence.owns(cid)) return toolError(`Unknown conversation_id ${cid}`);
     if (this.host.draining()) return toolText(DRAINING_REJECT_TEXT);
     if (ctx.readOnly && !this.isConversationAllowedInPlanMode(ctx, job, rec)) return toolError(planModeErr(ctx.agents));
     let target = job;
@@ -390,14 +399,15 @@ export class DelegateTools {
     );
   }
 
-  /** 凭完成通知里的 result_id 取完整结果，过长分段 */
+  /** 凭完成通知或 delegate_stop 返回的 result_id 取完整结果，过长分段 */
   private async toolResult(a: Json): Promise<Json> {
     if (typeof a.result_id !== 'string' || !RESULT_RE.test(a.result_id)) {
-      return toolError('参数错误：result_id 不合法。它只出现在 <delegate-notification> 里，任务结束前没有');
+      return toolError('参数错误：请使用 <delegate-notification> 或 delegate_stop 返回的 result_id');
     }
     if (a.offset !== undefined && (!Number.isInteger(a.offset) || a.offset < 0)) return toolError('参数错误：offset 必须是非负整数');
     const cached = this.host.persistence.getCachedResult(a.result_id);
-    const full = cached !== undefined ? cached : await this.host.persistence.readResult(a.result_id);
+    const value = cached ?? this.host.persistence.readResult(a.result_id);
+    const full = value instanceof Promise ? await value : value;
     if (full === null) return toolError(`Unknown result_id ${a.result_id}`);
     const from: number = a.offset ?? 0;
     let end = Math.min(full.length, from + RESULT_CHUNK);

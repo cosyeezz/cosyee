@@ -10,7 +10,9 @@ export interface ActivitySubagent {
   background?: boolean;
   /** 委派以索引/内存任务表状态为准（running/resuming/paused 均映射为 running，另附 delegateState） */
   status: 'running' | 'done' | 'error';
-  delegateState?: 'resuming' | 'paused';
+  delegateState?: 'resuming' | 'paused' | 'stopped';
+  /** 当前会话有正式归属的委派索引（不受任务表淘汰影响）。 */
+  owned?: boolean;
   model?: string;
   effort?: string;
   route?: DelegateRunRoute;

@@ -48,6 +48,7 @@ export interface SessionBindingInput {
 export type OriginKind = 'plan' | 'handoff' | 'send';
 
 export interface ForkRecord {
+  until?: number;
   cwd: string;
   src: string;
   at: number;
@@ -793,8 +794,10 @@ export class SessionStore {
     return f ? { ...f } : undefined;
   }
 
-  setFork(id: string, cwd: string, src: string): void {
-    this.state.state.forks[id] = { cwd, src, at: this.now() };
+  setFork(id: string, cwd: string, src: string, until?: number): void {
+    const prior = this.forkOf(id);
+    if (prior?.src === src) return;
+    this.state.state.forks[id] = { cwd, src, at: this.now(), until };
     this.state.save();
   }
 

@@ -1,5 +1,5 @@
 import type {
-  SessionPhase, MainEngineId, CompactTarget, CosyeeUserEvent, Effort, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
+  ConfigReceipt, Effort, SessionPatch, SessionPhase, MainEngineId, CompactTarget, CosyeeUserEvent, HandoffPref, QueueItem, QueueMode, SessionConfig, StopResetAction,
 } from '@cosyee/shared';
 import type { DrainReason } from '../claude/runnerTypes.js';
 import type { SessionSpec } from '../engine/spec.js';
@@ -42,7 +42,7 @@ export interface Accepted {
 export interface Mailbox {
   /** 先落库再返回 */
   accept(m: IncomingMessage): Promise<Accepted>;
-  queue(sessionId: string, observe?: (pending: boolean, holds: HoldReason[]) => void): QueueItem[];
+  queue(sessionId: string): QueueItem[];
   /** 撤回成功时带回原文 */
   cancel(sessionId: string, messageId: string): Promise<Result<{ text: string }>>;
   sendNow(sessionId: string, messageId: string): Promise<Result>;
@@ -58,25 +58,32 @@ export interface Mailbox {
 export type Trigger =
   | { by: 'user' }
   | { by: 'tool'; sessionId: string }
-  | { by: 'schedule'; jobId: string }
+  | { by: 'schedule'; jobId: string; machine?: string }
   | { by: 'peer'; machine: string }
-  | { by: 'system'; reason: 'recovery' | 'retry' | 'idle' | 'quota' | 'shutdown' };
+  | { by: 'system'; reason: 'recovery' | 'retry' | 'idle' | 'quota' | 'shutdown' | 'notification' | 'delegate-result' | 'evolve' | 'tab-search' | 'browser' | 'restart' };
+
+export type { SessionPatch, ConfigReceipt };
+
+export type StopDisposition = 'stopped' | 'queued' | 'reserved' | 'idle' | 'confirmed';
+export type SessionStopCommand = { readonly type: 'stop'; readonly sessionId: string; readonly messageId?: string; readonly queuedOnly?: boolean; readonly fastCancel?: boolean };
+export type TurnOutcome = ({ status: 'success' } | { status: 'failed' | 'unknown'; error: string } | { status: 'cancelled' })
+  & { lastText?: string };
 
 export type SessionCommand = { sessionId: string } & (
-  | { type: 'send'; message: Omit<IncomingMessage, 'sessionId'> }
-  | { type: 'stop' }
+  | { type: 'send'; message: Omit<IncomingMessage, 'sessionId'>; fallbackCwd?: string }
+  | SessionStopCommand
   | { type: 'compact'; focus?: string; target?: CompactTarget }
   | { type: 'handoff'; choice: HandoffPref }
   | { type: 'switch-account'; account: string; model?: string; effort?: Effort; force?: boolean; run?: boolean }
-  | { type: 'configure'; config: Partial<SessionConfig> }
+  | { type: 'configure'; config: SessionPatch; cwd?: string }
   | { type: 'retry'; action: StopResetAction | 'now' | 'cancel'; target?: CompactTarget }
   | { type: 'resume' }
 );
 
 /** 每次受理有且只有一个结束结果，异步命令也一样 */
 export type CommandResult =
-  | { status: 'done'; newSessionId?: string }
-  | { status: 'failed'; error: string; code: 400 | 404 | 409 | 410 | 500 }
+  | { status: 'done'; newSessionId?: string; accepted?: Accepted; configured?: ConfigReceipt; stopped?: StopDisposition }
+  | { status: 'failed'; error: string; code: 400 | 404 | 409 | 410 | 422 | 500 }
   | { status: 'cancelled' };
 
 export interface DrainOutcome {
@@ -104,11 +111,18 @@ export interface HostSession {
 }
 
 /** 由程序发起的会话。内部走 Coordinator，不另开执行通道 */
+export type HostRunSpec = SessionSpec | {
+  kind: 'automation'; sessionId?: string; cwd: string; model?: string; effort?: string;
+  account: { type: string; machine?: string; accountId?: string }; boundAccount?: string;
+  policy: { readOnly?: boolean }; title: string; number: number;
+};
+
 export interface HostSessions {
-  /** 不带 sessionId 时新建 */
-  run(spec: SessionSpec, text: string, o?: { signal?: AbortSignal }): Promise<{ sessionId: string; result: CommandResult; lastText?: string }>;
+  /** 不带 sessionId 时新建；打开失败时没有会话编号。 */
+  run(spec: HostRunSpec, text: string, o: { trigger: Trigger; messageId: string; signal?: AbortSignal;
+    onSession?: (sessionId: string, accountId: string) => void | Promise<void> }): Promise<{ sessionId?: string; result: TurnOutcome }>;
   tell(sessionId: string, text: string, messageId: string): Promise<Accepted>;
-  stop(sessionId: string): Promise<CommandResult>;
+  stop(sessionId: string, messageId?: string): Promise<CommandResult>;
   /** 结束占用，保留会话和历史 */
   release(sessionId: string): Promise<void>;
   busy(sessionId: string): boolean;

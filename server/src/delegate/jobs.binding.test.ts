@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SubagentAvailability } from '@cosyee/shared';
 import { BackendError, type BackendRunOptions, type DelegateBackend } from './backend.js';
-import { DelegateJobs, type DelegateJobsOptions } from './jobs.js';
+import { DelegateJobs, type DelegateJobsOptions } from './jobsFixture.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { QuotaMemory } from './quota.js';
 import type { DelegateIdRecord } from './record.js';
@@ -12,9 +12,11 @@ import { setLedgerSink } from '../ledger/sink.js';
 
 let cwd: string;
 let jobs: DelegateJobs;
-beforeEach(() => { cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-binding-')); });
+beforeEach(() => { cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-delegate-binding-')); });
 afterEach(() => {
   jobs.abortAll();
+  expect(path.dirname(cwd)).toBe(os.tmpdir());
+  expect(path.basename(cwd)).toMatch(/^cosyee-delegate-binding-/);
   fs.rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -471,7 +473,7 @@ for (const id of ['original', 'next']) {
   it.each([true, false])(`清理缓存或读取摘要后复核 ${id}，迁移结果 %s`, async ok => {
     const { WorkspaceLimiter } = await import('./limiter.js');
     const limiter = new WorkspaceLimiter(1);
-    const transfer = vi.spyOn(limiter, 'forceAcquire');
+    const transfer = vi.spyOn(limiter, 'acquireAny');
     let disabled = false;
     const h = setup({
       limiter,

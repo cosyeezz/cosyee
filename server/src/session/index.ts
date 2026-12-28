@@ -20,6 +20,8 @@ const CONCURRENCY = 16;
 /** 分支链最多往上追几层（防环、防无意义的深链） */
 const FORK_CHAIN_MAX = 20;
 
+export type AccountBatch = { states: Map<string, { id: string | null; missing: boolean }>; active?: string | null };
+
 export interface SessionDeps {
   transcripts: Transcripts;
   dots: DotState;
@@ -28,8 +30,6 @@ export interface SessionDeps {
   hasLiveRunner?(id: string): boolean;
   activity?: Pick<SessionActivityDeps, 'delegateRecord' | 'liveDelegateIndex'>;
   phase(id: string): SessionPhase;
-  cachedPhase?(id: string): SessionPhase | undefined;
-  bindingAccount?(id: string): string | undefined;
   actionableStop?(id: string): boolean;
   directoryState(): (id: string) => SessionPhase;
   engineOf?(id: string): SessionSummary['engine'];
@@ -39,21 +39,22 @@ export interface SessionDeps {
   isDraft?(id: string): boolean;
   pinKind?(id: string): PinKind | null;
   /** 分支会话的来源会话 id（子代理记录留在来源会话下，要顺着它去找）；不是分支返回 null */
-  forkSrcOf?(id: string): string | null;
+  forkOf?(id: string): { src: string; at: number; until?: number } | undefined;
   /** 委派（Antigravity）的执行过程记录；没有返回 null */
   delegateEntries?(id: string, toolUseId: string): Promise<Json[] | null>;
   /** 委派子代理的逐次用量记录（按会话 id 列出）；没有返回空数组 */
-  delegateUsages?(id: string): Promise<DelegateUsageRecord[]>;
+  delegateUsages?(id: string, until?: number): Promise<DelegateUsageRecord[]>;
   /** 选中翻译产生的逐次用量（单会话 sidecar，已按 point.id 合并）；没有返回空数组 */
-  translateUsageOf?(id: string): CachePoint[];
+  translateUsageOf?(id: string, until?: number): CachePoint[];
+  accountBinding?(id: string): { engine: string; accountId?: string };
   /** 会话实际使用的账号 id（未启用多账号时返回 null / 不提供） */
-  accountOf?(id: string): string | null;
+  accountOf?(id: string, batch?: AccountBatch): string | null;
   /** 会话绑定了账号但该账号已不存在（被移除或隐藏的 default）时为 true */
   accountMissingOf?(id: string): boolean;
   /** 会话正在进行中的单会话账号切换摘要（无则返回 null） */
   accountSwitchingOf?(id: string): { to: string; since: number } | null;
   /** 会话最近一次使用的配置（发送 / 切换时记下）；没有记录返回 null */
-  configOf?(id: string): SessionConfig | null;
+  configOf?(id: string, lastModel?: string): SessionConfig | null;
   /** 会话记下的回复关系（消息 id → 被回复的原文列表）；没有记录返回 {} */
   repliesOf?(id: string): ReplyMap;
   /** 会话保存的选中翻译译文（消息 id → 译文列表）；没有记录返回 {} */
@@ -68,6 +69,7 @@ export interface SessionDeps {
   createdByOf?(id: string): string | null | undefined;
   /** 协同库里是否有该会话收到的会话间消息（local_turn）；供新会话占位摘要与大文件快速识别 */
   hasTalk?(id: string): boolean;
+  talkSessions?(ids: readonly string[]): Set<string>;
   /** 跨机协同入站任务的各轮消息 uuid（用于历史记录标记 fromPeer）；无或未启用协同库时返回空数组 */
   peerMsgIdsOf?(id: string): string[];
   /** Skill 优化阶段隐藏会话标记：非空时该会话不在左侧列表展示，summarize 带 hidden:true + skillOpt */
@@ -83,16 +85,17 @@ export type Sessions = ReturnType<typeof createSessions>;
 class SessionReader {
   private readonly stats: SessionActivityService;
   constructor(private readonly deps: SessionDeps) {
-    this.stats = new SessionActivityService({ sessions: this, forkSrcOf: deps.forkSrcOf, ...deps.activity });
+    this.stats = new SessionActivityService({ sessions: this, forkSrcOf: id => deps.forkOf?.(id)?.src ?? null, ...deps.activity });
   }
 
   async pins() {
     const pins = this.deps.pins.list();
     if (!pins.length) return [];
     const state = this.deps.directoryState();
-    const rows = await Promise.all(pins.map(async ({ id, cwd }) =>
-      (await this.get(id, cwd, state)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd, state) : null)));
-    return rows.filter((row): row is SessionSummary => row !== null);
+    const titles = this.deps.transcripts.titles.pinTitles(pins);
+    const rows = await mapLimit(pins, CONCURRENCY, async ({ id, cwd }) =>
+      (await this.get(id, cwd, state, titles)) ?? (this.deps.pins.isRunning(id) ? this.placeholder(id, cwd, state) : null));
+    return this.finishBatch(rows.filter((row): row is SessionSummary => row !== null));
   }
 
   deleted() { return this.deps.trash.list(); }
@@ -140,9 +143,15 @@ class SessionReader {
   }
 
   /** 账号与进行中的单会话账号切换字段 */
-  private accountField(id: string, cached?: Pick<SessionSummary, 'account' | 'accountMissing'>): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
-    const a = cached ? cached.account : this.deps.accountOf?.(id);
-    const missing = cached ? cached.accountMissing : this.deps.accountMissingOf?.(id);
+  private accountField(id: string, batch?: AccountBatch): Pick<SessionSummary, 'account' | 'accountMissing' | 'accountSwitching'> {
+    const binding = batch && this.deps.accountBinding?.(id);
+    const key = binding && `${binding.engine}:${binding.accountId ?? ''}`;
+    let account = key ? batch?.states.get(key) : undefined;
+    if (!account) {
+      account = { id: this.deps.accountOf?.(id, batch) ?? null, missing: !!this.deps.accountMissingOf?.(id) };
+      if (key) batch?.states.set(key, account);
+    }
+    const { id: a, missing } = account;
     const switching = this.deps.accountSwitchingOf?.(id);
     return {
       ...(a ? { account: a } : {}),
@@ -151,52 +160,67 @@ class SessionReader {
     };
   }
 
-  /** 会话配置字段：有记录带 config；没有记录时带从会话记录推断的 lastModel */
+  async historyModel(id: string, cwd: string) {
+    return (await this.deps.transcripts.scan(id, cwd))?.model;
+  }
+
+  /** 目录已有扫描结果，不另读历史文件。 */
   private configField(id: string, scan?: Scan): { config?: SessionConfig; lastModel?: string } {
-    const c = this.deps.configOf?.(id);
+    const c = this.deps.configOf?.(id, scan?.model);
     if (c) return { config: { ...c } };
     return scan?.model ? { lastModel: scan.model } : {};
   }
 
-
-  list(cwd: string) {
+  readonly listedDirs = new Set<string>();
+  async list(cwd: string) {
+    this.listedDirs.add(cwd);
     let state: ((id: string) => SessionPhase) | undefined;
-    return this.deps.transcripts.list(cwd, id => this.titleVisible(id), (id, cwd, title, at, scan) => {
+    const rows = await this.deps.transcripts.list(cwd, id => this.titleVisible(id), (id, cwd, title, at, scan) => {
       state ??= this.deps.directoryState();
-      return this.summary(id, cwd, title, at, scan, state(id));
+      return this.summary(id, cwd, title, at, scan, state(id), true);
     });
+    return this.finishBatch(rows);
   }
 
-  private readonly facts = new Map<string, Pick<SessionSummary, 'account' | 'accountMissing' | 'talk'> & { binding?: string }>();
+  private finishBatch(rows: SessionSummary[]) {
+    // 文件读取全部结束才创建；账号可用性结论不跨 await 或请求。
+    const accounts: AccountBatch = { states: new Map() };
+    for (const row of rows) Object.assign(row, this.accountField(row.id, accounts));
+    if (rows.length && this.deps.talkSessions) {
+      const ids = this.deps.talkSessions(rows.map(row => row.id));
+      for (const row of rows) if (ids.has(row.id)) row.talk = true;
+    }
+    return rows;
+  }
+
   cachedCwd = (id: string) => this.deps.transcripts.cachedCwd(id);
 
   cachedSummary(id: string, cwd: string) {
-    const facts = this.facts.get(id);
-    if (!facts) return null;
-    const validPhase = () => this.facts.get(id) === facts && !this.deps.isDeleted?.(id) && !this.deps.isDraft?.(id) &&
-      this.deps.bindingAccount?.(id) === facts.binding ? this.deps.cachedPhase?.(id) : undefined;
-    const result = this.deps.transcripts.cachedSummary(id, cwd, (sid, dir, title, at, scan) => {
-      const phase = validPhase();
-      return phase ? this.summary(sid, dir, title, at, scan, phase, facts) : null;
+    const prepared = this.deps.transcripts.cachedSummary(id, cwd, (sid, dir, title, at, scan) => {
+      if (this.deps.isDeleted?.(id) || this.deps.isDraft?.(id)) return null;
+      return this.summary(sid, dir, title, at, scan, this.deps.phase(id), false, true);
     });
-    // 已知事实失效就不排队读文件；读完还要重新检查一次。
-    return typeof result === 'function' && !validPhase() ? null : result;
+    if (!prepared) return null;
+    return { verify: prepared.verify, read: (accounts?: AccountBatch) => {
+      const row = prepared.read();
+      return row && Object.assign(row, this.accountField(id, accounts));
+    } };
   }
 
   /** 单个会话的摘要（置顶区用）；文件不存在 / 没有消息 / 已删除返回 null。 */
-  async get(id: string, cwd: string, state = this.deps.phase): Promise<SessionSummary | null> {
+  async get(id: string, cwd: string, state = this.deps.phase, titles?: ReadonlyMap<string, string>): Promise<SessionSummary | null> {
     if (!isSafeId(id) || this.deps.isDeleted?.(id)) return null;
     const loc = await this.locate(id, cwd);
     if (!loc) return null;
     return this.deps.transcripts.summarize(id, cwd, loc.file, (sid, dir, title, at, scan) =>
-      this.summary(sid, dir, title, at, scan, state(sid)));
+      this.summary(sid, dir, title, at, scan, state(sid), !!titles), undefined, undefined, undefined, titles);
   }
 
   /**
    * 执行中、但记录文件还没写出第一条消息的会话（新会话刚发出第一条消息时）的占位摘要：
    * 置顶区先显示「新会话」，等这一轮结束（sessions.changed）后再换成真正的标题。已删除返回 null。
    */
-  placeholder(id: string, cwd: string, state = this.deps.phase): SessionSummary | null {
+  private placeholder(id: string, cwd: string, state: SessionDeps['phase']): SessionSummary | null {
     if (!isSafeId(id) || this.deps.isDeleted?.(id)) return null;
     return {
       id,
@@ -207,14 +231,13 @@ class SessionReader {
       ...(this.deps.actionableStop?.(id) ? { actionableStop: true } : {}),
       ...(this.deps.isDraft?.(id) ? { draft: true as const } : {}),
       pinned: this.deps.pinKind?.(id) ?? null,
-      ...this.accountField(id),
       engine: this.deps.engineOf?.(id),
       ...this.configField(id),
       ...this.planField(id),
       ...this.persistentField(id),
       ...this.peerField(id),
       ...this.createdByField(id),
-      ...this.talkField(id),
+      ...this.talkField(id, undefined, true),
     };
   }
 
@@ -228,8 +251,8 @@ class SessionReader {
     return createdBy ? { createdBy } : {};
   }
 
-  private talkField(id: string, scan?: Scan, cached?: Pick<SessionSummary, 'talk'>): Pick<SessionSummary, 'talk'> {
-    return scan?.talk || (cached ? cached.talk : this.deps.hasTalk?.(id)) ? { talk: true } : {};
+  private talkField(id: string, scan?: Scan, batch = false): Pick<SessionSummary, 'talk'> {
+    return scan?.talk || (!(batch && this.deps.talkSessions) && this.deps.hasTalk?.(id)) ? { talk: true } : {};
   }
 
   private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom' | 'origin'> {
@@ -255,34 +278,25 @@ class SessionReader {
 
 
   private summary = (id: string, cwd: string, title: string, lastActiveAt: number, scan: Scan, phase: SessionPhase,
-    cached?: Pick<SessionSummary, 'account' | 'accountMissing' | 'talk'>): SessionSummary => {
-    // 账号可用性可能探测文件，互动标记会查协作库；推送只读上次查询的结果。
-    const account = this.accountField(id, cached);
-    const talk = this.talkField(id, scan, cached);
-    if (!cached) {
-      this.facts.delete(id);
-      this.facts.set(id, { account: account.account, accountMissing: account.accountMissing, talk: talk.talk,
-        binding: this.deps.bindingAccount?.(id) });
-      if (this.facts.size > 2000) this.facts.delete(this.facts.keys().next().value!);
-    }
+    batch = false, deferAccount = batch): SessionSummary => {
     return {
     id, cwd, title, lastActiveAt,
     ...this.deps.dots.indicators(id, phase),
     ...(this.deps.actionableStop?.(id) ? { actionableStop: true } : {}),
     pinned: this.deps.pinKind?.(id) ?? null,
-    ...account,
+    ...(!deferAccount && this.accountField(id)),
     engine: this.deps.engineOf?.(id),
     ...this.configField(id, scan),
     ...this.planField(id),
     ...this.persistentField(id),
     ...this.peerField(id),
     ...this.createdByField(id),
-    ...talk,
+    ...this.talkField(id, scan, batch),
     ...this.hiddenField(id),
     };
   };
 
-  async detail(id: string, cwd: string, opts?: { full?: boolean }): Promise<SessionDetail> {
+  async detail(id: string, cwd: string, opts?: { full?: boolean; replyTo?: string; continuations?: string[] }): Promise<SessionDetail> {
     const detail = await this.deps.transcripts.detail(id, cwd, opts);
     const sw = this.deps.accountSwitchingOf?.(id);
     return sw !== undefined ? { ...detail, accountSwitching: sw } : detail;
@@ -310,12 +324,19 @@ class SessionReader {
    * 会话自身加上它的来源会话（分支链，最多 FORK_CHAIN_MAX 层）。
    * 分支只复制主记录，分支点之前的子代理记录还在来源会话的目录下。
    */
-  private forkChain(id: string): string[] {
-    const chain = [id];
+  private forkChain(id: string, history = false) {
+    const chain = new Map<string, number | undefined>([[id, undefined]]);
+    let until = Infinity;
     for (let i = 0; i < FORK_CHAIN_MAX; i++) {
-      const src = this.deps.forkSrcOf?.(chain[chain.length - 1]!);
-      if (!src || chain.includes(src)) break;
-      chain.push(src);
+      const fork = this.deps.forkOf?.(id);
+      if (!fork?.src || chain.has(fork.src)) break;
+      // 旧分支没有可靠时间时只保留历史查找，不继承未知范围的费用。
+      if (!history) {
+        if (!fork.until || !Number.isFinite(fork.until) || fork.until <= 0) break;
+        until = Math.min(until, fork.until);
+      }
+      id = fork.src;
+      chain.set(id, until);
     }
     return chain;
   }
@@ -325,38 +346,36 @@ class SessionReader {
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     // 分支会话与来源会话同属一个 projects 子目录，直接在 loc.dir 下按 id 取各自的 subagents
-    const chain = this.forkChain(id);
+    const chain = [...this.forkChain(id, true).keys()];
     // 委派（Antigravity）不是 claude 的子代理，过程由 Cosyee 自己记录
-    for (const sid of chain) {
-      const own = await this.deps.delegateEntries?.(sid, toolUseId);
-      if (own) return own;
-    }
+    const own = await this.deps.delegateEntries?.(id, toolUseId);
+    if (own) return own;
     return this.deps.transcripts.nativeSubagent(loc, chain, toolUseId);
   }
 
   /** 收集分支链上所有委派子代理的逐次用量记录（按 toolUseId 去重，当前会话优先） */
-  private async collectDelegateUsages(chain: string[]): Promise<DelegateUsageRecord[]> {
+  private async collectDelegateUsages(chain: ReadonlyMap<string, number | undefined>): Promise<DelegateUsageRecord[]> {
     if (!this.deps.delegateUsages) return [];
     const out: DelegateUsageRecord[] = [];
     const seenTools = new Set<string>();
-    for (const sid of chain) {
-      const recs = await this.deps.delegateUsages(sid);
+    for (const [sid, until] of chain) {
+      const recs = await this.deps.delegateUsages(sid, until);
       for (const rec of recs) {
         if (seenTools.has(rec.toolUseId)) continue;
         seenTools.add(rec.toolUseId);
-        out.push(rec);
+        out.push(until === undefined ? rec : { ...rec, agentId: rec.toolUseId });
       }
     }
     return out;
   }
 
   /** 沿分支链收集选中翻译的用量点（同 point.id 当前会话优先；翻译的点 id 是后端消息 id，跨会话不重复，去重只是保险） */
-  private collectTranslateUsage(chain: string[]): CachePoint[] {
+  private collectTranslateUsage(chain: ReadonlyMap<string, number | undefined>): CachePoint[] {
     if (!this.deps.translateUsageOf) return [];
     const out: CachePoint[] = [];
     const seen = new Set<string>();
-    for (const sid of chain) {
-      for (const p of this.deps.translateUsageOf(sid)) {
+    for (const [sid, until] of chain) {
+      for (const p of this.deps.translateUsageOf(sid, until)) {
         if (seen.has(p.id)) continue;
         seen.add(p.id);
         out.push(p);
@@ -376,8 +395,8 @@ class SessionReader {
       this.deps.transcripts.collectNativeSubagents(loc, chain),
       this.collectDelegateUsages(chain),
     ]);
-    const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId }) =>
-      readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`)).catch(() => [] as CachePoint[]),
+    const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId, until }) =>
+      readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until }).catch(() => [] as CachePoint[]),
     );
     const subPoints: CachePoint[] = [];
     for (const pts of nativePointLists) subPoints.push(...pts);
@@ -399,12 +418,12 @@ class SessionReader {
 
     // 1) 原生子代理（subagents/agent-<id>.jsonl），沿分支链去重（当前会话优先）
     const nativeTargets = await this.deps.transcripts.collectNativeSubagents(loc, chain);
-    const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId }) => {
+    const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId, until }) => {
       let meta: Json = {};
       try {
         meta = JSON.parse(await fs.promises.readFile(path.join(subDir, `agent-${agentId}.meta.json`), 'utf8')) as Json;
       } catch { /* 没有 meta（老会话）或坏文件 */ }
-      return this.deps.transcripts.costOfAgent(path.join(subDir, `agent-${agentId}.jsonl`), agentId, meta, table);
+      return this.deps.transcripts.costOfAgent(path.join(subDir, `agent-${agentId}.jsonl`), agentId, meta, table, until);
     });
 
     // 2) 委派子代理（~/.cosyee/delegates/<sid>/<toolUseId>.jsonl 里的 cosyee_usage），沿分支链去重
@@ -446,7 +465,7 @@ class SessionReader {
       });
     }
 
-    return [...nativeCosts, ...delegateCosts, ...translateCosts];
+    return [...nativeCosts.filter((c, i) => nativeTargets[i]!.until === undefined || c.points?.length), ...delegateCosts, ...translateCosts];
   }
 
 }

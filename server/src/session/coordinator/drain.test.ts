@@ -12,6 +12,7 @@ import { DotState } from '../../state.js';
 import { SessionStore } from '../../session/store.js';
 import { StopStore } from '../../stops.js';
 import { StateStore } from '../../workspaces.js';
+import { DelegateRecorder } from '../../delegate/recordFixture.js';
 import { TestStores } from '../../../test-setup/state-stores.js';
 import { type FakeMain, fakeMainAccounts, fakeMainHost } from '../../engine/testing/fakeMain.js';
 
@@ -45,6 +46,7 @@ function makeClient() {
 function makeFakeHarness(
   dir: string,
   opts?: {
+    delegateRecord?: DelegateRecorder;
     withStops?: boolean;
     now?: () => number;
     accounts?: SessionAccounts & { valid: Set<string> };
@@ -79,6 +81,7 @@ function makeFakeHarness(
 
   const manager = new Manager({
     dual: host.dual,
+    delegateRecord: opts?.delegateRecord,
     dots,
     sessions,
     sessionStore,
@@ -122,6 +125,7 @@ describe('DrainController 与主会话排空', () => {
   });
 
   afterEach(async () => {
+    await DelegateRecorder.closeAll();
     vi.useRealTimers();
     vi.restoreAllMocks();
     await stores.close();
@@ -211,7 +215,7 @@ describe('DrainController 与主会话排空', () => {
     const h = makeFakeHarness(dir);
     // SID1：运行中有排队消息，停下后不接着处理
     const s1 = h.startSession(SID1, 'turn1');
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'queued-msg', config: CFG, id: MSG1, isNew: false, mode: 'later' });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'queued-msg', id: MSG1, isNew: false, mode: 'later' });
     expect(s1.r.queueItems().length).toBe(1);
 
     // SID2：回合还在等后台任务
@@ -406,7 +410,7 @@ describe('DrainController 与主会话排空', () => {
     expect(h.manager.coordinator.holdingForRestart).toBe(true);
 
     // 排空期间 SID1 收到一条用户消息 → 暂存为 held(restart)
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'after-cancel', config: CFG, id: MSG3, isNew: false });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'after-cancel', id: MSG3, isNew: false });
     expect(h.mailbox.entries(SID1)).toMatchObject([{ id: MSG3, text: 'after-cancel', state: 'held', heldReasons: ['restart'] }]);
 
     // SID1 本轮结束写入 drained，此时委派仍在排空中
@@ -469,7 +473,8 @@ describe('DrainController 与主会话排空', () => {
   });
 
   it('排空期间委派完成通知被压住不注入，cancel() 后放行补发', async () => {
-    const h = makeFakeHarness(dir);
+    const delegateRecord = new DelegateRecorder(path.join(dir, 'delegate'));
+    const h = makeFakeHarness(dir, { delegateRecord });
     const { r } = h.startSession(SID1, 'delegate-host');
     r.finish();
 
@@ -479,14 +484,20 @@ describe('DrainController 与主会话排空', () => {
     // 模拟一个后台委派完成通知在排空期间到达：deliverNotification 应被拦截，不注入
     const jobs = (h.manager as any).jobsFor(SID1);
     const fakeNotification = {
-      conversationId: 'conv-d1',
+      conversationId: `dlg_${'a'.repeat(24)}`,
       toolUseId: 'tu-del-1',
       status: 'done' as const,
       description: 'check',
       result: 'all good',
     };
+    const other = { ...fakeNotification, conversationId: `dlg_${'b'.repeat(24)}`, result: 'foreign' };
+    const rec = { backend: 'fake', sessionId: 's1', agent: 'general-purpose', cwd: dir, createdAt: 1 };
+    delegateRecord.createId(fakeNotification.conversationId, rec, SID1);
+    delegateRecord.createId(other.conversationId, rec, SID2);
+    jobs.notifications.enqueue(other, false);
     jobs.notifications.enqueue(fakeNotification, false);
-    const deliveredDuringDrain = await (h.manager as any).deliverNotification(SID1, fakeNotification, { allowSpawn: true });
+    expect(jobs.pendingNotifications()).toMatchObject([{ n: fakeNotification }]);
+    const deliveredDuringDrain = await (h.manager as any).entries.delegate(SID1, fakeNotification, { allowSpawn: true });
     expect(deliveredDuringDrain).toBe(false);
     expect(r.injected).toEqual([]);
     const before = r.sends.length;
@@ -496,6 +507,10 @@ describe('DrainController 与主会话排空', () => {
     await tick();
     expect(r.injected.length + r.sends.length - before).toBe(1);
     expect(jobs.pendingNotifications().length).toBe(0);
+    ctrl.cancel();
+    await tick();
+    expect(r.injected.length + r.sends.length - before).toBe(1);
+    expect(JSON.stringify([r.injected, r.sends])).not.toContain(other.conversationId);
   });
 });
 
@@ -529,12 +544,12 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     expect(s2.r.holdingForRestart).toBe(false);
 
     // 排空期间发给 SID1 的消息被暂存为 held(restart)，不开轮
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'held-for-s1', config: CFG, id: MSG1, isNew: false });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'held-for-s1', id: MSG1, isNew: false });
     expect(h.mailbox.entries(SID1)).toMatchObject([{ id: MSG1, text: 'held-for-s1', state: 'held', heldReasons: ['switch', 'restart'] }]);
     expect(begun(s1.r).map((e) => e.id)).not.toContain(MSG1);
 
     // 发给 SID2 的消息照常排队，不暂存
-    h.manager.handle(h.client, { t: 'send', sessionId: SID2, cwd: dir, text: 'live-for-s2', config: CFG, id: MSG2, isNew: false });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID2, cwd: dir, text: 'live-for-s2', id: MSG2, isNew: false });
     await tick();
     if (s2.r.status !== 'idle') s2.r.finish();
     await h.mailbox.whenIdle(SID2);
@@ -606,8 +621,8 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     const s2 = h.startSession(SID2, 'other');
     r.toPhase('tool-running', 'tu-drain-1');
 
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'steering-next', config: CFG, id: MSG1, isNew: false, mode: 'next' });
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'followup-later', config: CFG, id: MSG2, isNew: false, mode: 'later' });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'steering-next', id: MSG1, isNew: false, mode: 'next' });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'followup-later', id: MSG2, isNew: false, mode: 'later' });
     expect(r.queueItems().map((m) => m.id)).toEqual([MSG1, MSG2]);
 
     // 工具还没结束，两条消息已经扣住
@@ -616,7 +631,7 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     expect(r.queueItems()).toMatchObject([{ id: MSG1, mode: 'next', held: 'switch' }, { id: MSG2, mode: 'later', held: 'switch' }]);
 
     // 排空期间的新消息同样扣住
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'during-drain', config: CFG, id: MSG3, isNew: false, mode: 'next' });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: 'during-drain', id: MSG3, isNew: false, mode: 'next' });
     r.finish({ drainStopped: true });
     expect(await drainP).toBe('tool-boundary');
     expect(begun(r)).toHaveLength(1);
@@ -765,8 +780,8 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
 
     // 发起账号切换排空，期间来两条消息
     const drainP = h.manager.coordinator.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: '排空期间消息一', config: CFG, id: MSG1, isNew: false, mode: 'next' });
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: '排空期间消息二', config: CFG, id: MSG2, isNew: false, mode: 'later' });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: '排空期间消息一', id: MSG1, isNew: false, mode: 'next' });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, text: '排空期间消息二', id: MSG2, isNew: false, mode: 'later' });
 
     // 工具结束触发 PostToolUse continue:false → tool-boundary
     r.finish({ drainStopped: true });
@@ -801,7 +816,7 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     expect(next.sends.slice(1).map((m) => m.id)).toEqual([MSG1, MSG2]);
   });
 
-  it('account 模式 cwd 不存在或缺少 config 时回退记 interrupted stop 并标未读', async () => {
+  it('account 模式 cwd 不存在时记 interrupted stop 并标未读，缺少配置时用默认值', async () => {
     const T_NOW = 1_700_000_200_000;
     const h = makeFakeHarness(dir, { withStops: true, now: () => T_NOW });
     const missingCwd = path.join(dir, 'no-such-dir');
@@ -811,7 +826,10 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
     await h.manager.coordinator.recovery.resumeSession(SID1, 'generating', 'account', { cwd: missingCwd });
     await h.manager.coordinator.recovery.resumeSession(SID2, 'tool-running', 'account', { cwd: dir });
 
-    for (const sid of [SID1, SID2]) {
+    expect(h.stops!.get(SID2)).toBeNull();
+    expect(h.started(SID2)).toBe(true);
+    {
+      const sid = SID1;
       expect(h.stops!.get(sid)).toEqual({
         kind: 'interrupted',
         reason: '切换执行账号后没能自动继续',
@@ -891,7 +909,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     ]);
 
     // 排空期间来一条新消息应进信箱暂存
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '补充要求', config: CFG, id: MSG1 });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '补充要求', id: MSG1 });
     expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1]);
 
     // 工具完成触发 PostToolUse → tool-boundary
@@ -936,7 +954,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     await new Promise((res) => setImmediate(res));
 
     // 排空期间发消息进暂存
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '取消后应放行', config: CFG, id: MSG1 });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '取消后应放行', id: MSG1 });
     expect(h.mailbox.entries(SID1).map((m) => m.id)).toEqual([MSG1]);
 
     // 取消切换
@@ -1044,7 +1062,7 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     await new Promise((res) => setImmediate(res));
 
     // 排空期间发消息进暂存，同时删除目标账号
-    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '别丢这条消息', config: CFG, id: MSG1 });
+    h.manager.handle(h.client, { t: 'send', sessionId: SID1, cwd: dir, isNew: false, text: '别丢这条消息', id: MSG1 });
     acc.valid.delete('acc-b');
 
     // 工具结束触发 tool-boundary

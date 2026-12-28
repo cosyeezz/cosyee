@@ -1,5 +1,6 @@
 // 服务端 rebuild 编排：校验源码目录 → 调本机客户端暂存编译 → 落盘 restart.json → 响应后排空并切换重启 → 启动后回报结果。
 import crypto from 'node:crypto';
+import { notifySession } from '../session/coordinator/notice.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -106,8 +107,7 @@ export interface RebuildDrain {
 
 export interface RebuildManager {
   knownCwd(id: string): string | undefined;
-  coordinator: { recovery: { hasPendingResume(id: string): boolean } };
-  sendNotice(sessionId: string, text: string, fallbackCwd?: string): Promise<boolean>;
+  coordinator: Pick<import('../session/types.js').Coordinator, 'run'> & { recovery: { hasPendingResume(id: string): boolean } };
 }
 
 export interface RebuildOrchestratorOptions {
@@ -138,6 +138,7 @@ export interface RebuildOrchestratorOptions {
 }
 
 interface PendingStartupNotice {
+  id: string;
   initiator: string;
   cwd?: string;
   text: string;
@@ -329,6 +330,7 @@ export class RebuildOrchestrator {
     this.removeRestartRecord();
     if (record.initiator) {
       this.pendingNotice = {
+        id: record.id,
         initiator: record.initiator,
         ...(record.cwd ? { cwd: record.cwd } : {}),
         text,
@@ -352,7 +354,8 @@ export class RebuildOrchestrator {
     if (!manager) return;
     if (manager.coordinator.recovery.hasPendingResume(this.pendingNotice.initiator)) return;
     this.pendingNotice.delivered = true;
-    await manager.sendNotice(this.pendingNotice.initiator, this.pendingNotice.text, this.pendingNotice.cwd);
+    const { id, initiator, text, cwd } = this.pendingNotice;
+    await notifySession(manager.coordinator, initiator, text, `restart:${id}`, 'restart', cwd);
   }
 
   /** 处理 POST /api/toolkit/agent/rebuild */
@@ -556,12 +559,12 @@ export class RebuildOrchestrator {
       this.drain.cancel();
       this.removeRestartRecord();
       this.inFlight = false;
-      if (record.initiator) {
+      if (record.initiator && this.manager) {
         const reason = e instanceof Error ? e.message : String(e);
-        await this.manager?.sendNotice(
+        await notifySession(this.manager.coordinator,
           record.initiator,
           `编译已完成，但排空过程出错，已取消排空并恢复运行。原因：${reason}`,
-          record.cwd,
+          `restart:${record.id}`, 'restart', record.cwd,
         );
       }
       return;
@@ -576,14 +579,14 @@ export class RebuildOrchestrator {
     this.drain.cancel();
     this.removeRestartRecord();
     this.inFlight = false;
-    if (record.initiator) {
+    if (record.initiator && this.manager) {
       const reason = res.unavailable
         ? `本机客户端不可达（${res.error}）`
         : res.error || `HTTP ${res.status}`;
-      await this.manager?.sendNotice(
+      await notifySession(this.manager.coordinator,
         record.initiator,
         `编译已完成，但切换重启未执行，已取消排空并恢复运行。原因：${reason}`,
-        record.cwd,
+        `restart:${record.id}`, 'restart', record.cwd,
       );
     }
   }

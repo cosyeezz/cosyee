@@ -12,8 +12,9 @@ import { createAppTools } from './appTools.js';
 import { abortCodexDelegate, createCodexDriver } from '../adapters/codex/driver.js';
 import { testDriverStart } from '../testing/specFixture.js';
 import { createPiAdapter } from '../adapters/pi/index.js';
+import { currentStartSignal } from '../shared/startScope.js';
 import { spawnHost } from '../runtime/process.js';
-import { DelegateJobs } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobsFixture.js';
 import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import type { RouteDeps } from '../../delegate/routes.js';
@@ -276,6 +277,8 @@ type Harness = {
   table: Record<string, any>;
   rec: { startedAt?: number; settledAt?: number; outcome?: any; sessionId?: string; accountId?: string; pid?: number };
   uses: () => number;
+  spawning: Map<number, number>;
+  killStarted: Map<number, number>;
   cleanup: () => Promise<void>;
 };
 
@@ -315,6 +318,19 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
     accounts: async () => [{ id: ACCOUNT_IDS.pi, home: dirs.pi, label: 'Pi probe', state: 'ready' as const }],
     install: async () => { throw new Error('no VM'); },
   });
+  // 生产的 trackStartSpawn 将此信号交给 spawnHost，同步发起停止；系统扫描进程树的时间另计。
+  const spawning = new Map<number, number>();
+  const killStarted = new Map<number, number>();
+  const create = piAdapter.createDriver.bind(piAdapter);
+  piAdapter.createDriver = ctx => create({ ...ctx, spawn(command, args, options) {
+    const signal = currentStartSignal();
+    const proc = ctx.spawn(command, args, options);
+    if (proc.pid) spawning.set(proc.pid, Date.now());
+    const stopped = () => { if (proc.pid) killStarted.set(proc.pid, Date.now()); };
+    signal?.addEventListener('abort', stopped, { once: true });
+    void proc.exited.then(() => signal?.removeEventListener('abort', stopped));
+    return proc;
+  } });
   let uses = 0;
   const runtime = createLocalDualRuntime({
     acquireSessionUse: () => { uses++; return { release() { uses--; } }; },
@@ -345,6 +361,7 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
   } as unknown as LocalDualOptions);
   const table: Record<string, any> & { codex: any; pi: any } = { claude: {}, codex: {}, pi: {}, agy: {}, codebuddy: {}, dsh: {}, kirocli: {} };
   const unbind = await bindLocalDelegates(runtime.registry, table, {
+    owns: () => true,
     closeWaitMs,
     readId: async () => null,
     claude: {
@@ -411,7 +428,7 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
     try { fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   };
   return {
-    root, work, trace, control, runtime, jobs, table, rec,
+    root, work, trace, control, runtime, jobs, table, rec, spawning, killStarted,
     uses: () => uses,
     cleanup,
   };
@@ -533,18 +550,40 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   const limit = cell === 'A' ? 848 : 833;
   expect(await waitFor(() => {
     if (!gate.holders(refOf('pi')).some(x => x.label === '登记会话' || x.label === '查询模型')) holderMs ??= Date.now() - start;
-    return holderMs !== undefined && !alive(pid);
+    return holderMs !== undefined && (h.killStarted.has(pid) || !alive(pid));
   }, limit)).toBe(true);
+  const stopMs = (h.killStarted.get(pid) ?? Date.now()) - start;
+  expect(stopMs).toBeLessThanOrEqual(limit);
+  expect(await waitFor(() => !alive(pid))).toBe(true);
   const exitMs = Date.now() - start;
-  console.log('Pi', cell, { exitMs, holderMs });
-  expect(exitMs).toBeLessThanOrEqual(limit);
+  console.log('Pi', cell, { stopMs, exitMs, holderMs });
   expect(holderMs).toBeLessThanOrEqual(limit);
   if (cell === 'B-open') return;
+  const before = traceRows(h.trace).length;
   const followMs = await follow(h, 'pi');
-  console.log('Pi', cell, { followMs });
-  // 上限 = 旧引擎同格 5 次最大值（A 939ms、B 902ms）+ 500ms。
-  // 2026-12-25 与旧引擎交替各测 5 次：A 平均旧 872 / 新 869ms，B 平均旧 884 / 新 839ms
-  expect(followMs).toBeLessThanOrEqual(cell === 'A' ? 1439 : 1402);
+  const trace = traceRows(h.trace);
+  const next = trace.find(r => r.prompt && r.text?.includes(PROMPT + '-CONT'));
+  expect(next).toBeDefined();
+  const eof = trace.find(r => r.pid === next.pid && r.kind === 'eof');
+  expect(eof).toBeDefined();
+  expect(alive(next.pid)).toBe(false);
+  const launches = trace.slice(before).filter(r => r.kind === 'spawn');
+  expect(launches).toHaveLength(2);
+  const [probe, session] = launches;
+  const probeEnd = trace.find(r => r.pid === probe.pid && r.kind === 'eof');
+  expect(probeEnd).toBeDefined();
+  expect(probeEnd.ts).toBeLessThanOrEqual(session.ts);
+  expect(alive(probe.pid)).toBe(false);
+  expect(session.pid).toBe(next.pid);
+  expect(h.killStarted.has(probe.pid)).toBe(false);
+  expect(h.killStarted.has(session.pid)).toBe(false);
+  // 只扣 spawn 返回至假 CLI 第一行跟踪的时间。子进程先写跟踪时不扣，宿主启动耗时全部计入。
+  const starts = launches.map(row => Math.max(0, row.ts - h.spawning.get(row.pid)!));
+  const hostMs = followMs - starts[0] - starts[1];
+  expect(hostMs).toBeGreaterThanOrEqual(0);
+  console.log('Pi', cell, { followMs, starts, hostMs, probeMs: probeEnd.ts - probe.ts, restartMs: session.ts - probeEnd.ts,
+    promptToEofMs: eof.ts - next.ts, afterEofMs: Date.now() - eof.ts });
+  expect(hostMs).toBeLessThanOrEqual(1000);
 }
 
 it('Codex C 同会话续接：独占挂起取消后 ≤1117ms 续接且旧消息无输出、历史完整', async () => {
@@ -852,13 +891,10 @@ describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => 
       });
       service = new ScheduleService({
         db, engine: scheduler,
-        manager: { sendNotice: async () => true } as never,
+        notice: { sendNotice: async () => true },
         vault: { revealParam: () => null },
         workspaces: { list: () => ({ list: [] }) } as never,
         peers: { selfName: () => 'me' },
-        backendFor: () => { throw new Error('cancelprobe: legacy backendFor should not be used'); },
-        defaultClaudeAccount: () => 'a',
-        toolkitCommand: 'cosyee-toolkit',
         broadcast: (msg: any) => { broadcasts.push(msg); },
         runAgent: async (payload, run) => {
           try { return await runAgent(payload, run); }

@@ -9,7 +9,8 @@ paths:
   - server/src/engine/validate.ts
   - server/src/stops.ts
   - shared/src/protocol.ts
-  - server/src/scheduler/executors/agent.ts
+  - server/src/session/coordinator/hostRun.ts
+  - server/src/engine/host/legacySession.ts
   - server/src/translate/engine.ts
   - server/src/codebuddy/gateway.ts
   - web/src/app/useSessionAccount.tsx

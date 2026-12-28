@@ -7,7 +7,7 @@ import type { Json } from '../engine/shared/jsonLines.js';
 import { type DelegateAgent, setRemoteAgentsProvider } from './agents.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';
-import { DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobsFixture.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { remoteLimiterKey, WorkspaceLimiter } from './limiter.js';
 import { QuotaMemory } from './quota.js';
@@ -62,6 +62,21 @@ function extractConvId(res: Json): string {
 describe('DelegateJobs remote routing', () => {
   afterEach(() => {
     setRemoteAgentsProvider(null);
+  });
+
+  it('本地会话拒绝远端代理，不创建任务或改写记录', async () => {
+    setRemoteAgentsProvider(() => [makeRemoteAgent('peer')]);
+    const saveId = vi.fn(async () => {}), run = vi.fn();
+    const jobs = new DelegateJobs({ limiter: new WorkspaceLimiter(), ids: { saveId, readId: async () => ({
+      backend: 'claude', accountId: 'aaaa', sessionId: 'S', agent: 'general-purpose', cwd: '/work', createdAt: 1,
+    }) } });
+    const result = await jobs.callTool('delegate', { conversation_id: 'dlg_' + 'a'.repeat(24), agent: 'peer', prompt: '继续' }, {
+      cwd: '/work', agents: { configDir: '', cwd: '', disabled: [] }, backend: makeBackend('claude', run),
+    }, 'tool', new AbortController().signal);
+    expect(result.content[0].text).toMatch(/本机.*远端.*新建委派/);
+    expect(jobs.list()).toHaveLength(0);
+    expect(saveId).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
   });
 
   it.each([false, true])('交接不触发跨机 task.cancel，也不追加新一轮，提前取消=%s', async cancelled => {
@@ -447,6 +462,55 @@ describe('DelegateJobs remote routing', () => {
     await waitUntil(() => jobs.list()[0]?.state === 'error');
     expect(resolveResumeCtx).not.toHaveBeenCalled();
     expect(jobs.list()[0]?.error).toContain('restarted');
+  });
+
+  it.each(['fail', 'sid', 'missing', 'existing', 'sidOnly', 'conflict', 'empty', 'unavailable', 'recordOnly'])('接回 %s：从名额到失败路线都使用信箱机器', async mode => {
+    const limiter = new WorkspaceLimiter();
+    const events: Json[] = [], calls: BackendRunOptions[] = [];
+    const conversationId = 'dlg_' + 'a'.repeat(24);
+    let active = 0;
+    let beforeSession: string | undefined;
+    const remote = makeBackend('remote', async o => {
+      beforeSession = jobs['persistence'].getId(conversationId)?.accountId;
+      active = limiter.activeCount(remoteLimiterKey('peer'));
+      calls.push(o);
+      if (mode === 'missing') throw new BackendError('未找到跨机任务记录', o.sessionId, o.accountId ?? o.routeAccountId);
+      if (mode === 'conflict') o.onSession?.('S', 'old');
+      if (mode === 'sid') o.onSession?.('S', 'peer');
+      if (mode === 'sidOnly') o.onSession?.('S');
+      throw new Error('remote failed');
+    });
+    const existing = mode === 'existing' || mode === 'conflict';
+    const useAccount = vi.fn(() => null);
+    const jobs = new DelegateJobs({
+      limiter, useAccount, git: noGit, onEvents: es => events.push(...es),
+      getPendingRemoteTask: () => ({ peer: mode === 'empty' || mode === 'recordOnly' ? '' : 'peer', sessionId: existing ? 'S' : null }),
+      resolveResumeCtx: async () => ({ cwd: '/work', agents: { configDir: '', cwd: '', disabled: [] },
+        backend: makeBackend('claude', vi.fn()), backendFor: () => mode === 'unavailable' ? { ...remote, available: () => false } : remote }),
+      persist: { load: () => ({ jobs: [{ conversationId, toolUseId: 'tool', description: 'remote', agent: 'peer',
+        background: true, state: 'running', startedAt: 1, prompt: 'run' }], pendingNotifications: [] }), save: async () => {} },
+      ids: { saveId: async () => {}, readId: async () => ({ backend: 'remote', agent: 'peer', cwd: '/work', createdAt: 1,
+        accountId: mode === 'empty' ? '' : mode === 'conflict' ? 'old' : 'peer', sessionId: existing ? 'S' : undefined }) },
+    });
+    await waitUntil(() => jobs.list()[0]?.state === 'error');
+    const job = jobs['table'].all[0]!;
+    await job.loopP;
+    expect(limiter['slots'].size).toBe(0);
+    expect(useAccount).not.toHaveBeenCalled();
+    if (mode === 'empty' || mode === 'unavailable') {
+      expect(job.error).toContain(mode === 'empty' ? '机器' : '不可用');
+      expect(calls).toHaveLength(0);
+      return;
+    }
+    expect(active).toBe(1);
+    expect(beforeSession).toBe('peer');
+    expect(calls).toHaveLength(1);
+    expect.soft(calls[0]?.accountId ?? calls[0]?.routeAccountId).toBe('peer');
+    expect.soft(events.filter(e => e.subtype === DELEGATE_ROUTE_SUBTYPE).map(e => e.account_id)).toEqual(['peer']);
+    expect.soft(job.gen.binding?.accountId).toBe('peer');
+    expect.soft(job.gen.activeAccountId).toBe('peer');
+    expect.soft(job.runRoute?.accountId).toBe('peer');
+    expect(jobs['persistence'].getId(conversationId)?.accountId).toBe('peer');
   });
 
   it('restores remote mailbox job on restart in attach mode and notifies main session when result arrives', async () => {

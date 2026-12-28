@@ -82,7 +82,7 @@ const FEATURED_AGENTS = ['research', 'verify', 'implement', 'ui-review'] as cons
 /** delegate 的 agent 参数描述里由代码展开成可用类型列表的占位符（覆盖时必须保留） */
 export const AGENT_LIST_PLACEHOLDER = '{{AGENT_LIST}}';
 const CONTINUATION_RULE =
-  'For the same role and task, use delegate_send with the existing conversation_id. For a new role or unrelated task, call delegate without conversation_id.';
+  'Only the creating parent session can use conversation_id or result_id. Forks and handoffs cannot inherit them. For the same role and task in this session, use delegate_send with the existing conversation_id. For a new role or unrelated task, call delegate without conversation_id.';
 const AGENT_DESC_LISTED = [
   'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. Choose by what the task needs:',
   AGENT_LIST_PLACEHOLDER,
@@ -125,7 +125,7 @@ export const DELEGATE_TOOL_BASE = {
       cwd: {
         type: 'string',
         description:
-          "Working directory (absolute path) for a new delegate session. Leave it out to work in your current directory: a delegate on another machine then works in that machine's shared collab workspace. Ignored when continuing a conversation_id",
+          "Working directory (absolute path) for a new delegate session. Leave it out to work in your current directory: a delegate on another machine then works in that machine's shared collab workspace. Passing cwd with conversation_id is an error.",
       },
       skills: {
         type: 'array',
@@ -164,7 +164,7 @@ const DELEGATE_TOOL = delegateTool(BUILTIN_AGENTS);
 export const DELEGATE_SEND_TOOL = {
   name: 'delegate_send',
   description: [
-    'Send a message to an existing delegate conversation, keeping its context.',
+    'Send a message to a delegate created in this parent session, keeping its context.',
     '',
     "- Running, mode steer (default): interrupts the agent's current turn and immediately re-prompts it with your message. Its history is kept; a tool call in progress gets up to 30 seconds to finish, then is aborted. If the turn cannot be interrupted yet (still starting up, or waiting for a free slot), the message is queued instead; the reply says which happened.",
     '- Running, mode queue: runs after the current turn ends; the final result contains every reply. Messages still queued when the delegate stops or fails are listed in its result as unsent.',
@@ -175,7 +175,7 @@ export const DELEGATE_SEND_TOOL = {
   inputSchema: {
     type: 'object',
     properties: {
-      conversation_id: { type: 'string', description: 'conversation_id of the delegate conversation' },
+      conversation_id: { type: 'string', description: 'conversation_id created in this parent session' },
       message: { type: 'string', description: 'The follow-up instructions' },
       mode: { type: 'string', enum: ['steer', 'queue'], description: 'How to deliver to a running delegate; default steer' },
     },
@@ -188,13 +188,13 @@ export const DELEGATE_SEND_TOOL = {
 export const DELEGATE_STOP_TOOL = {
   name: 'delegate_stop',
   description: [
-    '- Stops a running delegate by its conversation_id, foreground or background',
+    '- Stops a running delegate created in this parent session by its conversation_id, foreground or background',
     '- Returns the tail of what it produced so far plus a result_id; read the full partial output with delegate_result. Files it already changed stay changed',
-    '- No completion notification follows; resume it later with delegate_send',
+    '- No completion notification follows; resume it later with delegate_send only in this session',
   ].join('\n'),
   inputSchema: {
     type: 'object',
-    properties: { conversation_id: { type: 'string', description: 'conversation_id of the delegate conversation' } },
+    properties: { conversation_id: { type: 'string', description: 'conversation_id created in this parent session' } },
     required: ['conversation_id'],
   },
   annotations: READ_ONLY,
@@ -204,16 +204,16 @@ export const DELEGATE_STOP_TOOL = {
 export const DELEGATE_RESULT_TOOL = {
   name: 'delegate_result',
   description: [
-    'Read the full result of a finished background delegate by the result_id in its <delegate-notification>.',
+    'Read the full result of a finished background delegate using the result_id from <delegate-notification> or delegate_stop. Only results created in this parent session are available, not IDs from forks or handoffs.',
     '',
-    '- A result_id exists only once the delegate has finished, so this cannot check progress: wait for the notification.',
+    '- Cannot check progress while the delegate is running.',
     '- The notification carries only the id so it does not derail you: read the result when you reach the point of using it, and before you report on or build upon that work.',
     '- Long results come in parts: pass the offset it gives you to continue.',
   ].join('\n'),
   inputSchema: {
     type: 'object',
     properties: {
-      result_id: { type: 'string', description: 'result_id from the completion notification' },
+      result_id: { type: 'string', description: 'result_id from this session’s completion notification or delegate_stop' },
       offset: { type: 'number', description: 'Character position to start from; default 0' },
     },
     required: ['result_id'],
@@ -224,7 +224,7 @@ export const DELEGATE_RESULT_TOOL = {
 
 export const DELEGATE_AGENTS_TOOL = {
   name: 'delegate_agents',
-  description: 'List agents and their local account IDs, known quota limits and active/max runs. Optional query filters by agent name or description.',
+  description: 'List agents and their local account IDs, known quota limits and active/max runs. Optional query filters by agent name or description. This lists agent types, not delegate conversations.',
   inputSchema: {
     type: 'object',
     properties: {

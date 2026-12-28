@@ -156,8 +156,8 @@ export interface Gen {
   /** 新会话在 start() 时已固定好的委派路线；loop() 优先使用，不再重读配置 */
   initialRouted?: DelegateRouteChoice | null;
   hasInitialRouted?: boolean;
-  /** 满额自动换号拿到名额后的实际账号 id（无 initialRouted 时供 loop() 读取） */
-  slotAccountId?: string;
+  /** 换绑时整份替换，对象身份也是本代内后端回调的写入凭证。 */
+  binding?: { backend: DelegateBackend; accountId: string; group?: DelegateAccountGroup; implicit?: boolean };
   /** 本代次最近一次已发出的 cosyee_delegate_route 事件序列化键（去重用） */
   lastRouteKey?: string;
 }

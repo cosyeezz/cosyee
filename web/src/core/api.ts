@@ -1,6 +1,6 @@
 // 前端访问后端的唯一入口。UI 组件只调用这里的函数；开发阶段可以用 web/src/mock 下的数据代替。
 import type {
-  CapabilityActivity, CapabilityEdit, CapabilityMatches, CapabilityOverview, CapabilityQuery, CapabilitySettingsInput,
+  ConfigReceipt, SessionPatch, CapabilityActivity, CapabilityEdit, CapabilityMatches, CapabilityOverview, CapabilityQuery, CapabilitySettingsInput,
   DecisionEndpoint, DecisionRegistryView, SharedSkillSelection, SkillScanRow, SkillSyncSelection, SkillSyncResult,
   HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, DelegateModelList, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
   AccountMutationResult, AccountRefreshRequest, AccountSnapshot,
@@ -366,7 +366,41 @@ export function capabilityClient(session: string, workspace: string) {
 }
 export type CapabilityClient = ReturnType<typeof capabilityClient>;
 
+const configuring = new Map<string, { tail: Promise<void>; failed: boolean }>();
+
+export function waitForConfiguration(id: string): Promise<boolean> | undefined {
+  const queue = configuring.get(id);
+  if (!queue) return;
+  return (async () => {
+    do { await queue.tail; } while (configuring.get(id) === queue);
+    return !queue.failed && (await waitForConfiguration(id) ?? true);
+  })();
+}
+
+/** 未提交配置时保留同步发送；等待期间切换会话也不向错误目标发送。 */
+export function executionGate(id: string, current: () => string | null | undefined, blocked: (configured: boolean) => void) {
+  return waitForConfiguration(id)?.then(ok => {
+    if (ok && current() === id) return true;
+    blocked(ok);
+    return false;
+  });
+}
+
+function configureSession(id: string, patch: SessionPatch, cwd?: string | null) {
+  const queue = configuring.get(id) ?? { tail: Promise.resolve(), failed: false };
+  configuring.set(id, queue);
+  const result = queue.tail.then(() => req<ConfigReceipt>('PATCH', `/api/sessions/${encodeURIComponent(id)}/config${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`, patch));
+  const tail = result.then(receipt => {
+    if (Object.keys(patch).some(k => !receipt.fields[k as keyof SessionPatch]?.ok)) queue.failed = true;
+  }, () => { queue.failed = true; }).finally(() => {
+    if (queue.tail === tail) configuring.delete(id);
+  });
+  queue.tail = tail;
+  return result;
+}
+
 export const api = {
+  configureSession,
   vmCli: (type: VmEngineId, method: 'GET' | 'POST' | 'DELETE', signal?: AbortSignal) =>
     req<VmCliStatus>(method, `/api/vm-cli?type=${type}`, undefined, signal),
   vmPolicy: (signal: AbortSignal) => req<VmPolicyView>('GET', '/api/vm-policy', undefined, signal),
@@ -645,13 +679,19 @@ export const api = {
     return req<SubagentAgentPromptResponse>('GET', `/api/subagents/agent-prompt?${q(p)}`);
   },
   /** 提交工具 / 子代理设置补丁（new = 仅新会话生效；live = 所有会话实时生效；session = 仅应用到指定会话） */
-  applyToolProfile: (patch: ToolProfilePatch, apply: ToolProfileApply, sessionId?: string | null, cwd?: string | null) =>
-    req<{ ok: true; state: SubagentState; disabledTools: string[]; disabledAgents: string[] }>('POST', '/api/tool-profile', {
+  applyToolProfile: async (patch: ToolProfilePatch, apply: ToolProfileApply, sessionId?: string | null, cwd?: string | null) => {
+    if (apply === 'session' && sessionId) {
+      const result = await configureSession(sessionId, { tools: patch }, cwd);
+      if (!result.fields.tools?.ok || !result.profile) throw new Error(result.fields.tools?.error?.message ?? '工具配置未确认');
+      return { ok: true as const, ...result.profile };
+    }
+    return req<{ ok: true; state: SubagentState; disabledTools: string[]; disabledAgents: string[] }>('POST', '/api/tool-profile', {
       patch,
       apply,
       ...(sessionId ? { sessionId } : {}),
       ...(cwd ? { cwd } : {}),
-    }),
+    });
+  },
   /** 委派后端的可用模型；后端未安装 / 未登录时抛错 */
   /** 委派后端的模型列表：backend 缺省为 agy，account 缺省为该后端当前账号 */
   delegateModels: (o: { backend?: DelegateBackendId; account?: string | null; refresh?: boolean } = {}) => {

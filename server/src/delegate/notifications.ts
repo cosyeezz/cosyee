@@ -25,7 +25,7 @@ interface NotificationOptions {
 }
 
 type NotificationStorage = Pick<DelegatePersistence,
-  'storeResult' | 'getCachedResult' | 'setHandoff' | 'hasPendingHandoff' | 'schedulePersist'>;
+  'storeResult' | 'getCachedResult' | 'owns' | 'schedulePersist'>;
 
 export class DelegateNotifications {
   private wrapTargets?: Set<NotificationJob>;
@@ -49,8 +49,8 @@ export class DelegateNotifications {
   }
 
   restore(saved: Pick<PersistedJobs, 'pendingNotifications' | 'unreadNotifications'>): void {
-    for (const n of saved.pendingNotifications) this.enqueue(n, true);
-    for (const n of saved.unreadNotifications ?? []) this.markUnread(n);
+    for (const n of saved.pendingNotifications) if (this.persistence.owns(n.conversationId)) this.enqueue(n, true);
+    for (const n of saved.unreadNotifications ?? []) if (this.persistence.owns(n.conversationId)) this.markUnread(n);
   }
 
   clear(): void {
@@ -93,7 +93,7 @@ export class DelegateNotifications {
 
   /** result_id 只在结束时生成，避免模型在任务执行期间轮询。 */
   notify(job: NotificationJob, status: DelegateNotification['status'], result: string, error?: string): void {
-    if (!this.o.onFinish || this.o.isClosed()) return;
+    if (!this.o.onFinish || this.o.isClosed() || !this.persistence.owns(job.conversationId)) return;
     const fullResult = job.wasForeground
       ? `[原前台委派续跑结果] 对应调用：${job.description || '(无描述)'} (tool_use_id: ${job.toolUseId})\n\n${result}`
       : result;
@@ -174,16 +174,15 @@ export class DelegateNotifications {
   }
 
   pendingNotifications() {
-    return this.pending.slice();
+    return this.pending.filter(p => this.persistence.owns(p.n.conversationId));
   }
 
   hasPendingNotification(n: DelegateNotification): boolean {
-    return this.pending.some(p => p.n === n);
+    return this.persistence.owns(n.conversationId) && this.pending.some(p => p.n === n);
   }
 
-  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
+  ackNotification(notification: DelegateNotification | readonly DelegateNotification[]): void {
     const list: readonly DelegateNotification[] = Array.isArray(notification) ? notification : [notification];
-    if (target && list.length) this.persistence.setHandoff(target, list);
     let changed = false;
     for (const n of list) {
       const idx = this.pending.findIndex((p) => p.n === n || (n.resultId && p.n.resultId === n.resultId));
@@ -193,11 +192,11 @@ export class DelegateNotifications {
       if (n.resultId && this.wrapping) this.wrapAcknowledged.add(n.resultId);
       this.markUnread(n);
     }
-    if (changed || this.persistence.hasPendingHandoff()) this.persistence.schedulePersist(true);
+    if (changed) this.persistence.schedulePersist(true);
   }
 
   unreadResultIds(sessionId: string): string[] {
     if (sessionId !== this.o.sessionId) return [];
-    return Array.from(this.unread.keys()).filter(id => RESULT_RE.test(id));
+    return Array.from(this.unread.keys()).filter(id => RESULT_RE.test(id) && this.persistence.owns(this.unread.get(id)!.conversationId));
   }
 }

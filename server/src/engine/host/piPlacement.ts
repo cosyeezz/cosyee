@@ -55,7 +55,7 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
       const row = legacyDelegate('pi', id);
       const home = row && current(row.accountId)?.dir;
       if (!home || !await hasPiHistory(home, id)) return null;
-      return { kind: row.kind, accountId: row.accountId, cwd: row.cwd, native: { kind: 'uuid', id } };
+      return { kind: row.kind, parent: row.parent, accountId: row.accountId, cwd: row.cwd, native: { kind: 'uuid', id } };
     },
     async prepare(id, opts) {
       const dir = current(id)?.dir;

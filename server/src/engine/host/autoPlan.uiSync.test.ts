@@ -110,7 +110,7 @@ it('宿主层：临时自动期间用户手动切到 auto，会转为正式配�
   await until(() => tempModes.includes('auto'));
   expect(savedModes).toEqual([]);
 
-  await main.setConfig({ ...config, permissionMode: 'auto' });
+  await main.configureLive({ permissionMode: 'auto' }, () => true);
   await until(() => savedModes.includes('auto'));
   expect(savedModes).toEqual(['auto']);
   expect(main.config.permissionMode).toBe('auto');

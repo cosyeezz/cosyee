@@ -21,6 +21,8 @@ import { BrowserCardView } from './BrowserCard';
 import { BrowserCardContext, TurnCardsContext, TurnVaultCardsContext, VaultCardContext } from './browserCardContext';
 import { VaultCardView } from './VaultCard';
 import { useFlowMeta } from './flowContext';
+import { useActivitySummary } from '../../core/activitySummary';
+import { collectActivity, mergeActivitySummary } from './sessionActivity';
 import { getLiveText, getStatusLine, isTurnActive, type StatusLine } from './format';
 import { isPromptToolStep, PromptBlock, resolvePromptStep } from '../prompt/PromptBlock';
 import './flow.css';
@@ -95,7 +97,16 @@ const StatusRow = memo(function StatusRow({
 }) {
   const active = isTurnActive(turn);
   const now = useTicker(active);
-  const line = getStatusLine(turn, now);
+  const { sessionId, delegates } = useFlowMeta();
+  const summary = useActivitySummary(active ? sessionId : null);
+  const runs = useMemo(() => {
+    if (!active || !turn.subagents.some(r => r.delegate)) return turn.subagents;
+    const ids = new Set(turn.subagents.map(r => r.toolUseId));
+    const local = collectActivity([turn], []);
+    return mergeActivitySummary(local, [turn], summary && { ...summary, subagents: summary.subagents.filter(s => ids.has(s.toolUseId)) },
+      { delegates, mcpServers: [], turnOffset: 0 }).runs.map(r => r.run);
+  }, [active, turn, summary, delegates]);
+  const line = getStatusLine(turn, now, runs);
   const status = compacts > 0 ? { ...line, meta: [line.meta, `压缩 ${compacts} 次`].filter(Boolean).join(' · ') } : line;
   const content = (
     <>

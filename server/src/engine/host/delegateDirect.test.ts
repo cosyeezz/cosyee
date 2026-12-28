@@ -524,6 +524,7 @@ async function makeHarness(opts: { onToolCall?: (call: { name: string }) => Prom
     agy: {} as any, codebuddy: {} as any, dsh: {} as any, kirocli: {} as any,
   } as Record<EngineKey, GenericDelegateBackend>;
   const unbind = await bindLocalDelegates(runtime.registry, table, {
+    owns: () => true,
     readId: async () => null,
     claude: {
       apiConfigFor: () => null,

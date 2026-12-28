@@ -889,13 +889,15 @@ describe('SessionStore', () => {
     const fallbackClaude = manager['defaultFallbackConfig']('x2c');
     expect(fallbackClaude.model).toBe('sonnet');
 
-    // 委派进度提醒注入活着的主会话时，也用当前引擎的默认配置
-    const inject = vi.fn((_text: string, _config: { engine?: string; model: string }) => Promise.resolve());
+    // 委派进度只向当前引擎插话，不携带默认配置，也不覆盖错配的旧记录。
+    const inject = vi.fn((_text: string) => Promise.resolve());
     manager['runners'].set('c2x', { alive: true, accountId: 'cx-1', engine: 'codex', inject } as never);
     manager['notifyDelegateProgress']('c2x', '进度');
     manager['runners'].delete('c2x');
     expect(inject).toHaveBeenCalledOnce();
-    expect(inject.mock.calls[0]![1]).toEqual(fallbackCodex);
+    expect(inject).toHaveBeenCalledWith('进度');
+    expect(store2.configOf('c2x')).toBeNull();
+    expect(state2.state.sessionConfigs['c2x']).toEqual({ model: 'sonnet', effort: 'high' });
 
     // Unknown/corrupt binding returns stored config as-is
     fs.writeFileSync(enginesFile, '{ broken', 'utf8');
@@ -1028,6 +1030,32 @@ describe('SessionStore', () => {
     read.mockRestore();
     await manager.shutdown();
     await dual.dispose();
+  });
+
+  it.each(['runners', 'quotaCompacts'] as const)('真实占用容器删除通知与异常隔离：%s', async key => {
+    const dir = makeTempDir();
+    const state = openState(path.join(dir, 'state.json'));
+    const sessionStore = new SessionStore({ state, enginesFile: path.join(dir, 'session-engines.json'), log: () => {} });
+    const dual = testDual({ database: path.join(dir, 'engine.db') });
+    const dots = new DotState(state);
+    const manager = new Manager({ dual, dots, ...testSessionPorts(dots), store: state, sessionStore, deferRecover: true });
+    const occupied = manager[key];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const listener = vi.fn(() => { throw new Error('监听失败'); });
+      manager.setPeerTurnListener(listener);
+      for (const id of ['a', 'b', 'c']) occupied.set(id, {} as never);
+      expect(occupied.delete('a')).toBe(true);
+      occupied.clear();
+      expect(occupied.size).toBe(0);
+      expect(listener.mock.calls).toEqual(['a', 'b', 'c'].map(id => [id, { kind: 'activity' }]));
+      expect(warn).toHaveBeenCalledTimes(3);
+    } finally {
+      warn.mockRestore();
+      manager.setPeerTurnListener(null);
+      occupied.clear();
+      await manager.shutdown(); await dual.dispose();
+    }
   });
 
   it('Item 3: switch and fork recovery only reuse a stored config that belongs to the bound engine', async () => {

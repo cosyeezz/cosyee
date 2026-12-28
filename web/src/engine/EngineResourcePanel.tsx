@@ -4,7 +4,7 @@ import type {
 } from '@cosyee/shared';
 import { Stack, Text } from '../ui/kit';
 import { engineApi } from './client';
-import { fieldStatus, useEngineSave } from './configuration';
+import { useEngineSave } from './configuration';
 import { canUse } from './EngineDisplay';
 import { LoadFailure, NotRunning } from './LoadFailure';
 import { useEngineQuery } from './queries';
@@ -27,7 +27,7 @@ export function EngineResourcePanel(props: Props) {
   return <Resources key={JSON.stringify([machine, props.type, accountId, sessionId, cwd])} {...props} />;
 }
 
-function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyChange, readOnly, listOnly }: Props) {
+function Resources({ type, capabilities, scope, sessionPolicy, readOnly, listOnly }: Props) {
   const { machine, accountId, sessionId, cwd } = scope;
   const showTools = canUse(capabilities, 'tools');
   const showSkills = canUse(capabilities, 'skills');
@@ -49,25 +49,14 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
   const { save, pending, feedback } = useEngineSave();
 
   function write(field: 'tools' | 'skills', patch: ResourcePolicy) {
-    if (listOnly) return;
+    if (listOnly || sessionId) return;
     void save(async (signal) => {
       const next = { ...policy, ...patch };
       if (patch.skills) next.skills = { ...policy?.skills, ...patch.skills };
-      let message: string;
-      if (sessionId) {
-        const result = await engineApi.configure(sessionId, { resources: patch }, { machine }, signal);
-        message = fieldStatus(result, field);
-        if (signal.aborted) return message;
-        if (policy) {
-          setSaved(next);
-          onSessionPolicyChange?.(next);
-        }
-      } else {
-        const updated = await engineApi.setPolicy(type, next, { machine }, signal);
-        message = '已保存引擎默认设置';
-        if (signal.aborted) return message;
-        setSaved(updated);
-      }
+      const updated = await engineApi.setPolicy(type, next, { machine }, signal);
+      const message = '已保存引擎默认设置';
+      if (signal.aborted) return message;
+      setSaved(updated);
       // 以引擎重新列举的实际状态为准，不能从执行拦截推断模型可见性。
       (field === 'tools' ? tools : skills).reload();
       return message;
@@ -98,7 +87,7 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
           {sessionId && !policy && <Text variant="caption">未取得会话的工具策略，暂时只能查看。</Text>}
           <ToolPanel
             tools={tools.data} policy={toolPolicy}
-            disabled={listOnly || pending || !policy || defaults.loading || !!defaults.error || tools.loading}
+            disabled={!!sessionId || listOnly || pending || !policy || defaults.loading || !!defaults.error || tools.loading}
             onChange={(tools) => write('tools', { tools })}
           />
         </>
@@ -106,7 +95,7 @@ function Resources({ type, capabilities, scope, sessionPolicy, onSessionPolicyCh
       {skills.error && !closed.includes(skills) && <LoadFailure label="Skill " message={skills.error} retry={skills.reload} />}
       {skills.data && (
         <SkillPanel
-          skills={skills.data} disabled={listOnly || pending || (!sessionId && !policy) || skills.loading}
+          skills={skills.data} disabled={!!sessionId || listOnly || pending || !policy || skills.loading}
           onChange={(id, mode) => write('skills', { skills: { [id]: mode } })}
         />
       )}

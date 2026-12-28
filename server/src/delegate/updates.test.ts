@@ -135,6 +135,22 @@ it('同条回放低高点不重复压缩，交接不解锁，续接回落才解�
   expect(updates.append(job, 'later', 'steer')).toBe('queue');
 });
 
+it('同代换绑后不标记运行，不发旧路线、警告或停止依据', () => {
+  const { job, gen, tried, cb, item, host } = setup();
+  gen.binding = { backend: tried.runner, accountId: 'b' };
+  cb.onPid!(123);
+  cb.onModel!({ model: 'stale' });
+  cb.onWarn!('stale');
+  expect(item.markRunning).not.toHaveBeenCalled();
+  expect(item.emit).not.toHaveBeenCalled();
+  tried.ctl.abort();
+  job.cur = null;
+  job.state = 'stopped';
+  cb.onStopEvidence!('interrupted');
+  expect(host.changed).not.toHaveBeenCalled();
+  expect(gen.stopEvidence).toBeUndefined();
+});
+
 it('换代后迟到进度、会话、模型与进程回调不更新新任务', () => {
   const { job, cb, host, item, session } = setup();
   const next = job.gen = newGen();

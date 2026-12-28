@@ -164,6 +164,51 @@ describe('collectActivity', () => {
 });
 
 describe('mergeActivitySummary（懒加载下以服务端汇总为准）', () => {
+  it('汇总失败或尚未到达时，后台历史不计时、不进未结束列表', () => {
+    const turns = [mkTurn({ subagents: [mkRun('old', { delegate: true, background: true, status: 'running' })] })];
+    for (const missing of [null, undefined]) {
+      const merged = mergeActivitySummary(collectActivity(turns, []), turns, missing, { turnOffset: 0, mcpServers: [] });
+      expect(merged.live.runs).toBe(false);
+      expect(merged.runs[0]?.run).toMatchObject({ status: 'done', delegateState: 'stopped', background: false });
+    }
+  });
+
+  it('状态行只等待合并后仍运行的委派，执行前拒绝保留错误', async () => {
+    const { getStatusLine } = await import('./format');
+    const { canOpenSubagent, mergeDelegateRun, resolveDelegateState } = await import('../../core/delegateState');
+    const live = { state: 'running' } as DelegateJobInfo;
+    expect(canOpenSubagent(true, false, live)).toBe(false);
+    expect(resolveDelegateState(mkRun('old', { delegate: true, owned: true, status: 'done' }), live)).toBe('running');
+    const run = mkRun('fresh', { delegate: true, status: 'running', title: '新建' });
+    const turn = mkTurn({ status: 'running', subagents: [run] });
+    expect(getStatusLine(turn, 100, []).meta).not.toContain('子代理');
+    expect(getStatusLine(turn, 100, []).text).toContain('委派子代理');
+    turn.waitingTasks = [{ id: 'fresh', kind: 'awaited', description: '新建' }];
+    for (const state of ['error', 'done', 'stopped'] as const) {
+      const merged = mergeDelegateRun(run, undefined, { state } as DelegateJobInfo);
+      expect(getStatusLine(turn, 100, [merged]).text).not.toMatch(/等待|委派/);
+      expect(getStatusLine(turn, 100, [merged]).meta).not.toContain('子代理');
+    }
+    expect(getStatusLine(turn, 100, []).text).not.toMatch(/等待|委派/);
+    expect(getStatusLine(turn, 100, [run]).text).toContain('等待后台');
+    const rejected = mergeDelegateRun({ ...run, status: 'error', turn: { ...run.turn, answer: '拒绝派发' } });
+    expect(resolveDelegateState(rejected)).toBe('error');
+    expect(rejected.turn.answer).toBe('拒绝派发');
+  });
+
+  it('新建委派先收到工具卡再收到任务快照，不闪已结束', () => {
+    const { turns } = applyEvents(initState(), [
+      { type: 'cosyee_user', text: '执行', at: 1 },
+      { type: 'assistant', parent_tool_use_id: null, message: { id: 'm', role: 'assistant', content: [{ type: 'tool_use', id: 'fresh', name: 'mcp__cosyee__delegate', input: { description: '新建' } }] } },
+    ], 100);
+    const local = collectActivity(turns, []);
+    expect(local.runs[0]?.run.delegate).toBe(true);
+    const opts = { turnOffset: 0, mcpServers: [] };
+    expect(mergeActivitySummary(local, turns, null, opts).runs).toEqual([]);
+    const delegates = [{ toolUseId: 'fresh', state: 'running' } as DelegateJobInfo];
+    expect(mergeActivitySummary(local, turns, null, { ...opts, delegates }).runs[0]?.run.status).toBe('running');
+  });
+
   const summary = (over: Partial<SessionActivity> = {}): SessionActivity => ({
     version: 'v1', subagents: [], skills: [], mcp: [], toolCalls: {}, skillCalls: {}, ...over,
   });

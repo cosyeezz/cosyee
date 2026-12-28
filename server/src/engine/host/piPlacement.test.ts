@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import type { PiAccounts } from '../../accounts/pi.js';
 import { piPlacement } from './piPlacement.js';
 
-const claimed = vi.hoisted(() => ({ row: null as null | { kind: 'delegate'; accountId: string; cwd: string } }));
+const claimed = vi.hoisted(() => ({ row: null as null | { kind: 'delegate'; parent: { sessionId: string; taskId: string }; accountId: string; cwd: string } }));
 vi.mock('./delegateBackend.js', () => ({ legacyDelegate: () => claimed.row }));
 
 const ensure = vi.hoisted(() => vi.fn(async (_dir: string) => {}));
@@ -53,12 +53,12 @@ it('旧委派有历史文件才认领，没有就当作不存在', async () => {
   const id = crypto.randomUUID();
   try {
     expect(await host.piAdapter.adopt!(id)).toBeNull();
-    claimed.row = { kind: 'delegate', accountId: 'pi-a', cwd: ref.dir };
+    claimed.row = { kind: 'delegate', parent: { sessionId: 'A', taskId: 'dlg_pi' }, accountId: 'pi-a', cwd: ref.dir };
     expect(await host.piAdapter.adopt!(id)).toBeNull();
     const dir = path.join(ref.dir, 'sessions', 'work');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, `2026-01-01_${id}.jsonl`), JSON.stringify({ type: 'session', id, cwd: ref.dir }) + '\n');
-    expect(await host.piAdapter.adopt!(id)).toMatchObject({ kind: 'delegate', accountId: 'pi-a', cwd: ref.dir, native: { kind: 'uuid', id } });
+    expect(await host.piAdapter.adopt!(id)).toMatchObject({ kind: 'delegate', parent: claimed.row.parent, accountId: 'pi-a', cwd: ref.dir, native: { kind: 'uuid', id } });
   } finally {
     claimed.row = null;
     fs.rmSync(ref.dir, { recursive: true, force: true });

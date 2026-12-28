@@ -1,10 +1,65 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_DELEGATE_MAX_RUNS } from '@cosyee/shared';
 import { accountLimiterKey, MAX_RUNS_PER_WORKSPACE, remoteLimiterKey, WorkspaceLimiter } from './limiter.js';
 
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
 describe('WorkspaceLimiter', () => {
+  it.each([1, 2])('%i 个候选：刷新期间退场且回调抛错，同批及下一批仍通知', async count => {
+    const limiter = new WorkspaceLimiter(1);
+    const keys = ['a', 'b'].slice(0, count);
+    const held = keys.map(k => limiter.tryAcquire(k)!);
+    const ac = new AbortController();
+    const changed = vi.fn();
+    const batches: VoidFunction[] = [];
+    const schedule = vi.spyOn(globalThis, 'queueMicrotask').mockImplementation(fn => { batches.push(fn); });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = new Error('synthetic');
+    try {
+      const first = limiter.acquireAny(keys, ac.signal, undefined, 'one', () => {
+        limiter.retire('a', held[0]!);
+        throw error;
+      });
+      const second = limiter.acquireAny(keys, ac.signal, undefined, 'two', changed);
+      const third = limiter.acquireAny(keys, ac.signal, undefined, 'three', () => { throw error; });
+      expect(() => batches.shift()!()).not.toThrow();
+      expect(changed).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn.mock.calls[0]?.join(' ')).toContain('2 个');
+      expect(batches).toHaveLength(1);
+      batches.shift()!();
+      expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ running: count - 1, retiring: 1 }));
+      expect(changed).toHaveBeenCalledTimes(2);
+      ac.abort();
+      expect(warn).toHaveBeenCalledTimes(2);
+      await Promise.all([first, second, third]);
+    } finally {
+      schedule.mockRestore(); warn.mockRestore(); ac.abort(); held.forEach(release => release());
+    }
+    for (const key of keys) expect(limiter.details(key)).toEqual({ running: [], retiring: [], waiting: [] });
+  });
+
+  it.each(['自己', '前位'])('刷新回调同步取消%s，后位本批收到提示，下批更新位次', async mode => {
+    const limiter = new WorkspaceLimiter(1);
+    const release = limiter.tryAcquire('a')!;
+    const first = new AbortController(), rest = new AbortController();
+    const cancel = () => first.abort();
+    const changed = vi.fn();
+    const pending = [
+      limiter.acquireAny(['a'], first.signal, undefined, 'one', mode === '自己' ? cancel : undefined),
+      limiter.acquireAny(['a'], rest.signal, undefined, 'two', mode === '前位' ? cancel : changed),
+      limiter.acquireAny(['a'], rest.signal, undefined, 'three', changed),
+    ];
+    try {
+      await Promise.resolve();
+      expect(changed.mock.calls.map(([s]) => s.position)).toEqual(mode === '自己' ? [2, 3] : [3]);
+      changed.mockClear();
+      await Promise.resolve();
+      expect(changed.mock.calls.map(([s]) => s.position)).toEqual(mode === '自己' ? [1, 2] : [2]);
+    } finally { first.abort(); rest.abort(); release(); await Promise.all(pending); }
+    expect(limiter['slots'].size).toBe(0);
+  });
+
   it('默认上限与 key 构造', () => {
     expect(MAX_RUNS_PER_WORKSPACE).toBe(DEFAULT_DELEGATE_MAX_RUNS);
     expect(accountLimiterKey('claude', 'acc1')).toBe('account:claude:acc1');
@@ -175,7 +230,7 @@ describe('WorkspaceLimiter', () => {
     const ac1 = new AbortController();
     const ac2 = new AbortController();
     const ac3 = new AbortController();
-    const p1 = limiter.acquireAny([k1, k2], ac1.signal, () => 1);
+    const p1 = limiter.acquireAny([k1, k2], ac1.signal, () => 1, 'first');
     const p2 = limiter.acquireAny([k1, k2], ac2.signal, () => 1);
     const p3 = limiter.acquireAny([k1, k2], ac3.signal, () => 1);
     expect(limiter.waitingCount(k1)).toBe(3);
@@ -189,6 +244,7 @@ describe('WorkspaceLimiter', () => {
 
     // 调大 k2 上限到 2 -> 队首 p1 立刻拿到 k2
     limiter.updateLimit(k2, 2);
+    expect(limiter.details(k2).running).toContain('first');
     const g1 = await p1;
     expect(g1?.key).toBe(k2);
     expect(limiter.activeCount(k2)).toBe(2);
@@ -209,19 +265,34 @@ describe('WorkspaceLimiter', () => {
     expect(limiter.activeCount(k2)).toBe(0);
   });
 
-  it('forceAcquire 允许超额计数并在归还后恢复正常', () => {
+  it('同一委派不能跨键重复占位，排队后放行也复核，归还后可续跑', async () => {
     const limiter = new WorkspaceLimiter(1);
-    const r1 = limiter.tryAcquire('k', 1)!;
-    const rf = limiter.forceAcquire('k', 1);
-    expect(limiter.activeCount('k')).toBe(2);
-    expect(limiter.tryAcquire('k', 1)).toBeNull();
-    r1();
-    expect(limiter.activeCount('k')).toBe(1);
-    expect(limiter.tryAcquire('k', 1)).toBeNull();
-    rf();
+    const release = limiter.tryAcquire('a')!;
+    const wait = limiter.acquireAny(['a'], new AbortController().signal, undefined, 'dlg_x');
+    const slot = limiter.tryAcquireAny(['b'], undefined, 'dlg_x')!;
+    expect(() => limiter.tryAcquireAny(['c'], undefined, 'dlg_x')).toThrow(/已占用/);
+    release();
+    await expect(wait).rejects.toThrow(/已占用/);
+    expect(limiter.activeCount('a')).toBe(0);
+    expect(limiter.waitingCount('a')).toBe(0);
+    slot.release();
+    const next = limiter.tryAcquireAny(['c'], undefined, 'dlg_x')!;
+    expect(limiter.details('c').running).toEqual(['dlg_x']);
+    next.release();
+  });
+
+  it('退场占容量但不算运行，放行后委派编号跟随实际名额', async () => {
+    const limiter = new WorkspaceLimiter(1);
+    const first = limiter.tryAcquireAny(['k'], undefined, 'dlg_a')!;
+    const next = limiter.acquireAny(['k'], new AbortController().signal, undefined, 'dlg_b');
+    limiter.retire('k', first.release);
+    expect(limiter.details('k')).toEqual({ running: [], retiring: ['dlg_a'], waiting: ['dlg_b'] });
+    expect(limiter.tryAcquire('k')).toBeNull();
+    first.release();
+    const granted = await next;
+    first.release();
+    expect(limiter.details('k')).toEqual({ running: ['dlg_b'], retiring: [], waiting: [] });
+    granted!.release();
     expect(limiter.activeCount('k')).toBe(0);
-    const r2 = limiter.tryAcquire('k', 1);
-    expect(r2).not.toBeNull();
-    r2!();
   });
 });

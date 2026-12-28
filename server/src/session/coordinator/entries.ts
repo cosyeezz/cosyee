@@ -1,0 +1,245 @@
+import { defaultMainEffort, hasAccountCatalog, mainModelPolicy, formatDelegateNotification, isSafeEffortValue, type DelegateNotification, type Effort, type HandoffChoice } from '@cosyee/shared';
+import type { Manager, PeerTurnStartParams } from '../../claude/manager.js';
+import { isSafeId } from '../../engine/shared/pathIds.js';
+import { effortAllowedForEngine, pickPiEffort } from '../../engine/validate.js';
+import { isAcpEngine } from '../../engine/types.js';
+import type { NoteFile } from '../../notes/index.js';
+import { isExistingDir, normalizeDir } from '../../paths.js';
+import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
+import { HttpError } from '../../workspaces.js';
+import type { SessionEngineBinding } from '../store.js';
+import type { Trigger } from '../types.js';
+import { HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE } from './handoffInstruction.js';
+import { ACCOUNT_UNAVAILABLE } from './switchAccount.js';
+
+export function createEntries(port: ReturnType<Manager['entryPorts']>) {
+  const delivering = new Set<string>();
+  return {
+    /**
+     * 绑定旧 Claude 会话的定时任务（新引擎）：在原会话里排一条无人值守消息。
+     * 返回 unavailable 时确定没有投递。sent 时已交给会话（落库暂存或排队），release 归还账号占用。
+     * 不新建、不改绑、不顺带绑定账号，沿用会话已保存的设置。
+     */
+    async scheduled(p: { sessionId: string; runId: string; text: string; accountId?: string; signal: AbortSignal }):
+        Promise<{ state: 'sent'; accountId?: string; release(): void }
+          | { state: 'unavailable'; cause: 'not-found' | 'account' | 'handoff' | 'switching' | 'unsettled'; reason?: string }> {
+      const id = p.sessionId;
+      port.validateMessageId(p.runId);
+      const dual = isSafeId(id) ? port.dual : undefined;
+      if (!dual || port.purging.has(id)) return { state: 'unavailable', cause: 'not-found' };
+      const cwd = port.cwdOf.get(id) ?? (await port.sessions.findCwd(id));
+      p.signal.throwIfAborted();
+      if (!cwd) return { state: 'unavailable', cause: 'not-found' };
+      let binding: SessionEngineBinding;
+      try {
+        binding = port.sessionStore.resolveExistingBinding(id, { cwd });
+      } catch (error) {
+        return { state: 'unavailable', cause: 'not-found', reason: error instanceof Error ? error.message : String(error) };
+      }
+      if (!hasAccountCatalog(binding.engine)) return { state: 'unavailable', cause: 'not-found' };
+      const unavailable = () => {
+        if (port.purging.has(id)) return 'not-found';
+        if (port.activeHandoffs.has(id)) return 'handoff';
+        if (port.activeAccountSwitches.has(id) || port.isQuotaCompactActive(id) || port.coordinator.isHolding(id) || port.coordinator.isDraining(id)) return 'switching';
+        if (dual.local.mailbox.hasBlockedDelivery(id)) return 'unsettled';
+        if (port.missingClaudeBinding(id)) return 'account';
+      };
+      const cause = unavailable();
+      if (cause) return { state: 'unavailable', cause };
+      const use = port.acquireAgentAccount('claude', p.accountId, id);
+      if (use === null) return { state: 'unavailable', cause: 'account' };
+      try {
+        const config = await port.resolveConfig(id, cwd);
+        p.signal.throwIfAborted();
+        const changed = unavailable() ?? (use && port.invalidAccount(id, use) ? 'account' : undefined);
+        if (changed) {
+          use?.release();
+          return { state: 'unavailable', cause: changed };
+        }
+        await port.send(id, cwd, p.text, config, { msgId: p.runId, mode: 'later', source: 'system', auto: true, preserveBinding: true, external: 'scheduled' });
+      } catch (error) {
+        use?.release();
+        throw error;
+      }
+      return { state: 'sent', accountId: use?.accountId, release: () => use?.release() };
+    },
+
+    /**
+     * 会话间消息投递（session_send 的接收侧）：返回 'ok' 表示信箱已受理；
+     * 'not_found' 表示目标会话不存在且没指定 cwd（永久失败）；'bad_cwd' 表示要新建但目录不可用。
+     * createCwd 有值 = 目标不存在时按普通会话新建（不进 peerSessions / peers），新会话 id 由调用方先用 session_id 决定。
+     * 其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。同一 msgId 重复调用不产生重复轮次。
+     */
+    async session(p: {
+      toId: string;
+      text: string;
+      msgId: string;
+      mode: 'next' | 'later';
+      source?: 'peer' | 'system';
+      /** 新建会话的目录；目标已存在时忽略 */
+      createCwd?: string;
+      /** 交接任务：新建会话时绑定到该账号并用指定模型 / 思考程度（校验不过退回服务端默认配置） */
+      handoff?: HandoffChoice;
+      notesBundle?: NoteFile[];
+      trigger?: Trigger;
+      /** 交接的原会话 id：新建且带 handoff 时记为新会话的来源 */
+      handoffFrom?: string;
+      /** 普通本机新建的发送方会话 id */
+      sendFrom?: string;
+      /** 持久化定时任务使用 auto，并在查找目录期间响应取消。 */
+      permissionMode?: 'auto';
+      signal?: AbortSignal;
+    }): Promise<'ok' | 'not_found' | 'bad_cwd'> {
+      port.validateId(p.toId);
+      port.validateMessageId(p.msgId);
+      const replay = () => {
+        if (!port.replayExternal(p.toId, p.msgId)) return false;
+        if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId);
+        return true;
+      };
+      if (replay()) return 'ok';
+      let cwd = port.cwdOf.get(p.toId);
+      if (!cwd) {
+        cwd = await port.sessions.findCwd(p.toId) ?? undefined;
+        if (replay()) return 'ok';
+      }
+      p.signal?.throwIfAborted();
+      const creating = !cwd && typeof p.createCwd === 'string' && p.createCwd.trim() !== '';
+      if (!cwd && !creating) {
+        if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId, '新会话缺少工作目录');
+        return 'not_found';
+      }
+      if (creating) {
+        const target = normalizeDir(p.createCwd!);
+        if (!isExistingDir(target)) {
+          if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId, '新会话工作目录不可用');
+          return 'bad_cwd';
+        }
+        cwd = target;
+      }
+      let config = creating ? port.defaultFallbackConfig(p.toId) : port.sessionConfigOf(p.toId);
+      if (!config) {
+        // 只有异步读取历史模型才会让出执行权，需要再核对同号受理。
+        config = await port.resolveConfig(p.toId, cwd!);
+        if (replay()) return 'ok';
+      }
+      if (creating && p.handoff) {
+        const engine = p.handoff.engine ?? (p.handoffFrom ? port.engineIdOf(p.handoffFrom) : 'claude');
+        if (hasAccountCatalog(engine)) config = port.applyHandoffTarget(p.toId, p.handoff, config, !!port.useAccount || !!p.handoffFrom);
+        else {
+          if (port.hasModelLoader(engine)) await port.validateEngineModels(engine, [p.handoff]);
+          if (port.engineLoggedIn && !port.engineLoggedIn(engine, p.handoff.account)) throw new HttpError(409, ACCOUNT_UNAVAILABLE);
+          const policy = mainModelPolicy(engine);
+          const fallback: Effort = policy.mode === 'extended' ? 'default' : defaultMainEffort(engine);
+          const effort: Effort = policy.mode === 'dynamic'
+            ? pickPiEffort(
+              port.engineModelMeta(engine, p.handoff.account, p.handoff.model),
+              isSafeEffortValue(p.handoff.effort) ? p.handoff.effort : undefined,
+            )
+            : isAcpEngine(engine) ? port.acpEffort(engine, p.handoff.account, p.handoff.model, p.handoff.effort)
+              : (p.handoff.effort && effortAllowedForEngine(engine, p.handoff.effort) ? p.handoff.effort : fallback);
+          config = { engine, model: p.handoff.model, effort };
+          port.validateSessionConfig(p.toId, config, true, p.handoff.account);
+        }
+      }
+      if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
+      if (creating && (p.handoff || p.notesBundle)) {
+        const copied = port.copyNotes(p.handoff ? p.handoffFrom : p.notesBundle, p.toId, cwd!);
+        port.queueInitNote(p.toId, copied ? HANDOFF_NOTES_COPIED_NOTE : HANDOFF_DECISIONS_NOTE);
+        // 整理指令在目标目录确定前发出；晚到的复制失败不能让新会话丢掉约束。
+        if (!copied && p.handoffFrom) {
+          const fallback = port.handoffNotesText(p.handoffFrom);
+          if (fallback) port.queueInitNote(p.toId, fallback);
+        }
+      }
+      p.signal?.throwIfAborted();
+      const result = await port.send(p.toId, cwd!, p.text, config, {
+        isNew: creating,
+        msgId: p.msgId,
+        mode: p.mode,
+        source: p.source ?? 'peer', external: 'session',
+        trigger: p.trigger ?? (p.handoffFrom ? { by: 'tool', sessionId: p.handoffFrom } : { by: 'system', reason: 'notification' }),
+      });
+      if (result?.duplicate) {
+        if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId);
+        return 'ok';
+      }
+      if (creating) {
+        await port.handoffs.created(p.handoff ? 'handoff' : 'send', p.handoff ? p.handoffFrom : p.sendFrom,
+          p.toId, p.msgId, cwd!, p.text);
+      }
+      return 'ok';
+    },
+
+    /** B 侧执行器入口：启动或排队一轮跨机会话任务 */
+    async peer(params: PeerTurnStartParams): Promise<void> {
+      port.validateId(params.sessionId);
+      port.validateMessageId(params.msgId);
+      if (port.replayExternal(params.sessionId, params.msgId)) return;
+      if (typeof params.cwd !== 'string' || !params.cwd) throw new Error('cwd 不能为空');
+      if (typeof params.text !== 'string' || params.text.trim() === '') throw new Error('消息不能为空');
+      const id = params.sessionId;
+      const cwd = normalizeDir(params.cwd);
+      const config = params.isNew ? params.config : await port.resolveConfig(id, cwd);
+      if (!params.isNew && port.replayExternal(id, params.msgId)) return;
+      port.validateSessionConfig(id, config, !!params.isNew);
+      port.requireSessionBinding(id);
+      port.peerSessions.add(id);
+      port.recordPeer(id, cwd, params.peer);
+      await port.send(id, cwd, params.text, config, {
+        isNew: params.isNew,
+        msgId: params.msgId,
+        mode: 'later',
+        source: 'peer', machine: params.peer.machine, external: 'peer',
+      });
+    },
+
+    async delegate(id: string, n: DelegateNotification, opts: { allowSpawn: boolean }): Promise<boolean> {
+      const jobs = port.delegateJobs.get(id);
+      const blocked = () => port.activeHandoffs.has(id) || port.shuttingDown || port.coordinator.isDraining(id) ||
+        port.coordinator.isHolding(id) || port.isQuotaCompactActive(id);
+      if (blocked()) return false;
+      const messageId = n.resultId ?? `delegate:${n.conversationId}:${n.toolUseId}`;
+      const key = `${id}:${messageId}`;
+      let mine = false;
+      try {
+        let cwd = port.cwdOf.get(id);
+        if (!cwd && port.sessions?.findCwd) {
+          try {
+            cwd = (await port.sessions.findCwd(id)) ?? undefined;
+            if (cwd) port.cwdOf.set(id, cwd);
+          } catch { /* ignore */ }
+        }
+        if (!cwd) {
+          console.warn(`[manager] 委派任务完成但不知道会话 ${id.slice(0, 8)} 的工作目录，通知保留待重发`);
+          return false;
+        }
+        if (proxyPending()) await waitProxyReady();
+        // 目录查询或代理等待期间可能已进入交接、补投成功或删除会话。
+        if (blocked() || port.delegateJobs.get(id) !== jobs) return false;
+        if (jobs && !jobs.hasPendingNotification(n)) return true;
+        // 另一次调用正在投这一条，补发可以接着投后面的
+        if (delivering.has(key)) return true;
+        const runner = port.runners.get(id);
+        if (runner ? !runner.alive : !opts.allowSpawn) return false;
+        if (runner) port.checkRunnerAccount(id, runner);
+        delivering.add(key);
+        mine = true;
+        const config = await port.resolveConfig(id, cwd);
+        if (blocked() || port.delegateJobs.get(id) !== jobs) return false;
+        await port.send(id, cwd, formatDelegateNotification(n), config, {
+          msgId: messageId, mode: isAcpEngine(port.engineIdOf(id)) ? 'later' : 'next', source: 'system',
+          external: 'notice', trigger: { by: 'system', reason: 'delegate-result' },
+        });
+        if (port.delegateJobs.get(id) !== jobs) return false;
+        jobs?.ackNotification(n);
+        return true;
+      } catch (e) {
+        console.warn(`[manager] 委派任务完成通知注入失败 (${id.slice(0, 8)}):`, e instanceof Error ? e.message : e);
+        return false;
+      } finally {
+        if (mine) delivering.delete(key);
+      }
+    },
+  };
+}

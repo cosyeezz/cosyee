@@ -1,3 +1,6 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import type { DriverEvent, DriverSession, EngineAdapter } from '../contract.js';
@@ -5,7 +8,7 @@ import { createHostTestRegistry } from './testing.js';
 import { fixture } from './fake-adapter.js';
 import { openSession } from '../consumers/session.js';
 import { openObservability } from '../../observability/host.js';
-import { cancelMessage } from '../consumers/turn.js';
+import { cancelMessage, stopMessage, waitForTurn } from '../consumers/turn.js';
 
 function gate() {
   let release!: () => void;
@@ -165,8 +168,9 @@ it('a completed turn wins over a waiting interrupt', async () => {
   } finally { await x.dispose(); }
 });
 
-it('插话不能当回退点或分叉点，提前拒绝，不打断正在跑的回合', async () => {
-  const f = fixture();
+it.each(['实时', '重启后', '按编号取消', '旧混合', '旧排队开轮', '旧帧不明', '旧帧错号', '旧帧不是用户'])('%s：已消费插话属于本轮，但不能当回退点或分叉点', async mode => {
+  const database = join(process.env.COSYEE_HOME!, `cosyee-steer-${randomUUID()}.sqlite`);
+  let f = fixture(true, { database });
   try {
     const { session: s } = await openSession(f.registry, { type: f.type, cwd: f.cwd, accountId: 'a', model: 'one' }, 'chat');
     f.script([{ kind: 'gate', id: 'g' }, { kind: 'text', text: 'done' }]);
@@ -175,10 +179,44 @@ it('插话不能当回退点或分叉点，提前拒绝，不打断正在跑的�
     expect(await s.send({ messageId: 'more', content: [{ type: 'text', text: 'more' }], mode: 'steer' }))
       .toMatchObject({ state: 'steered' });
     await expect(s.invoke('rewind', 'apply', { messageId: 'more', interrupt: true })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
-    expect(s.state()).toMatchObject({ turn: expect.anything() });
+    const members = { messageIds: ['ask'], consumedSteerIds: ['more'] };
+    expect.soft(s.state().turn).toMatchObject(members);
+    if (mode === '按编号取消') {
+      const interrupt = vi.spyOn(s, 'interrupt');
+      const turnId = s.state().turn!.turnId;
+      expect(await cancelMessage(s, 'more')).toBe(true);
+      expect(interrupt).toHaveBeenCalledWith({ turnId });
+    }
     f.release('g');
     await vi.waitFor(() => expect(s.state().turn).toBeFalsy());
-    await expect(s.invoke('fork', 'create', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
-    await s.invoke('rewind', 'apply', { messageId: 'ask' });
+    let target = s;
+    if (mode === '重启后' || mode.startsWith('旧')) {
+      const id = (await s.info()).sessionId;
+      if (mode.startsWith('旧')) {
+        const db = (f.registry.store as unknown as { db: DatabaseSync }).db;
+        db.exec(`UPDATE turns SET data=json_remove(json_set(data,'$.messageIds',json_array('ask','more')),'$.consumedSteerIds')`);
+        if (mode === '旧排队开轮') db.exec(`UPDATE frames SET data=json_set(data,'$.mode','later') WHERE json_extract(data,'$.uuid')='ask'`);
+        if (mode === '旧帧错号') db.exec(`UPDATE frames SET data=json_set(data,'$.uuid','wrong','$.mode','start') WHERE json_extract(data,'$.uuid')='more'`);
+        if (mode === '旧帧不是用户') db.exec(`UPDATE frames SET data=json_set(data,'$.type','assistant','$.mode','start') WHERE json_extract(data,'$.uuid')='more'`);
+        if (mode === '旧帧不明') db.exec(`UPDATE frames SET data=json_remove(data,'$.mode') WHERE json_extract(data,'$.uuid')='more'`);
+      }
+      await f.dispose();
+      f = fixture(true, { database });
+      target = await f.registry.session(id);
+    }
+    if (mode.startsWith('旧帧')) {
+      await expect(target.invoke('fork', 'create', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      await expect(target.invoke('rewind', 'apply', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      await target.invoke('rewind', 'apply', { messageId: 'ask' });
+      return;
+    }
+    expect.soft(target.state().lastTurn).toMatchObject(members);
+    expect.soft((await target.history({ locate: 'more' })).turns?.[0]).toMatchObject(members);
+    expect(f.registry.store.turnOfMessage((await target.info()).sessionId, 'more')).toMatchObject(members);
+    expect(await stopMessage(target, 'more')).toBe('ended');
+    await expect(waitForTurn({ session: target, info: await target.info() }, 'more', { state: 'duplicate' })).resolves.toMatchObject(members);
+    await expect(target.invoke('fork', 'create', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await expect(target.invoke('rewind', 'apply', { messageId: 'more' })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await target.invoke('rewind', 'apply', { messageId: 'ask' });
   } finally { await f.dispose(); }
 });

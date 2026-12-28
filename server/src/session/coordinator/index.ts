@@ -1,8 +1,9 @@
 import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, QueueMode, CosyeeUserEvent } from '@cosyee/shared';
-import type { CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
+import type { Accepted, CommandResult, Coordinator, SessionCommand, Trigger, StopDisposition } from '../types.js';
 import { planHandoff, type PlanPorts } from './planHandoff.js';
-import type { Handoff, HandoffOptions } from './handoff.js';
+import type { ActiveHandoff, Handoff, HandoffOptions } from './handoff.js';
 import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
+import { Configuration, type ConfigPorts } from './configure.js';
 import { Drains, type DrainPorts } from './drain.js';
 import { sessionPhase, type PhaseFacts } from './phase.js';
 import { Retry, type RetryPorts } from './retry.js';
@@ -18,7 +19,19 @@ interface ManualContext {
   cwd: string; config: SessionConfig; text: string; isNew?: boolean; msgId?: string; mode?: QueueMode; source?: CosyeeUserEvent['source'];
 }
 
+interface SendContext {
+  cwd: string;
+  isNew?: boolean;
+  handoff?: ActiveHandoff;
+  resume?: boolean;
+  preserveBinding?: boolean;
+  external?: 'peer' | 'session' | 'scheduled' | 'notice';
+}
+
 interface Ports extends DrainPorts {
+  send(cmd: Command<'send'>, context?: SendContext): Promise<Accepted | void>;
+  stop(id: string, messageId?: string, queuedOnly?: boolean, fastCancel?: boolean): Promise<StopDisposition>;
+  config: ConfigPorts;
   switches: Pick<SwitchAccount, 'start'>;
   handoffs: Pick<Handoff, 'handoffSession'>;
   plan(): PlanPorts;
@@ -31,25 +44,71 @@ interface Ports extends DrainPorts {
 
 class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'state' | 'dispose'> {
   readonly recovery: Startup;
+  private readonly configuration: Configuration;
   readonly retry: Retry;
   constructor(private readonly source: Ports) {
     super(source, id => this.recovery.deferCompaction(id));
+    this.configuration = new Configuration(source.config, id => {
+      const decision = this.admit(id, 'configure');
+      return this.closed ? '会话已关闭' : decision.action === 'reject' ? decision.error : undefined;
+    });
     this.recovery = new Startup(source.recovery, this, source);
     this.retry = new Retry(source.recovery, source.retry, this, source, this.recovery);
   }
 
   // 带调用上下文的入口保留原协议结果和同目标换号的 Promise 身份。
+  run(cmd: Command<'send'>, by: Trigger, context: SendContext): Promise<Accepted | void>;
   run(cmd: Plan, by: Trigger): ReturnType<typeof planHandoff>;
   run(cmd: Command<'switch-account'>, by: Trigger, context: SwitchContext): Promise<SwitchAccountResult>;
   run(cmd: Command<'handoff'>, by: Trigger, context: HandoffOptions): ReturnType<Handoff['handoffSession']>;
   run(cmd: Command<'compact'> & { target: CompactTarget }, by: Trigger, context: { expected?: StopInfo }): Promise<CompactResult>;
   run(cmd: Manual, by: Trigger, context: ManualContext): Promise<void>;
   run(cmd: SessionCommand, by: Trigger): Promise<CommandResult>;
-  run(cmd: SessionCommand | Plan, _by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext>) {
+  run(cmd: SessionCommand | Plan, by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext & SendContext>) {
     const id = cmd.sessionId;
+    if (cmd.type === 'stop' && cmd.queuedOnly && !cmd.messageId?.trim()) throw new Error('必须指定轮次消息');
+    if (this.closed && context && cmd.type === 'send') return Promise.reject(new Error('会话已关闭'));
+    if (this.closed && !context && !('promptId' in cmd)) {
+      return Promise.resolve<CommandResult>({ status: 'failed', code: 409, error: '会话已关闭' });
+    }
     if (cmd.type === 'handoff' && 'promptId' in cmd) return planHandoff(this.source.plan(), id, cmd.promptId, { account: cmd.account });
     let task: Promise<SwitchAccountResult | CompactResult | void>;
     switch (cmd.type) {
+      case 'send': {
+        const { message } = cmd;
+        if (!context?.handoff && !message.external && /^\/compact(?:\s|$)/.test(message.text.trim())) {
+          const compact = { type: 'compact' as const, sessionId: id, focus: message.text.trim().slice(8).trim() };
+          if (context?.cwd && message.config) return this.run(compact, by, {
+            ...context, cwd: context.cwd, config: message.config, text: message.text,
+            msgId: message.messageId, mode: message.mode, source: message.source,
+          });
+          return this.run(compact, by);
+        }
+        if (context?.cwd) return this.source.send(cmd, { ...context, cwd: context.cwd });
+        return this.source.send(cmd).then<CommandResult, CommandResult>(
+          accepted => accepted ? { status: 'done', accepted } : { status: 'done' },
+          error => ({ status: 'failed', code: error?.status === 404 ? 404 : 409, error: error instanceof Error ? error.message : '消息未受理' }),
+        );
+      }
+      case 'stop':
+        if (cmd.messageId !== undefined && !cmd.messageId) return Promise.resolve<CommandResult>({ status: 'failed', code: 400, error: '消息编号不能为空' });
+        return this.source.stop(id, cmd.messageId, cmd.queuedOnly, cmd.fastCancel).then<CommandResult, CommandResult>(
+          stopped => ({ status: 'done', stopped }),
+          error => ({ status: 'failed', code: 409, error: error instanceof Error ? error.message : '停止失败' }),
+        );
+      case 'resume':
+        this.recovery.releaseRecovery(id);
+        return Promise.resolve<CommandResult>({ status: 'done' });
+      case 'retry':
+        if (cmd.action === 'cancel') {
+          this.retry.cancel(id);
+          return Promise.resolve<CommandResult>({ status: 'done' });
+        }
+        if (cmd.action === 'compact') task = this.source.quota(id, cmd.target!);
+        else if (cmd.action === 'now' || cmd.action === 'retry') task = this.retry.now(id);
+        else return Promise.resolve<CommandResult>({ status: 'failed', code: 400, error: '请使用交接或换号命令' });
+        break;
+      case 'configure': return this.configuration.run(id, cmd.config, cmd.cwd);
       case 'switch-account': {
         const { account, model, effort, force, run } = cmd;
         task = this.source.switches.start(id, account, { model, effort, force, run }, context?.quota,
@@ -96,25 +155,8 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
       let holds: PhaseFacts['holds'];
       try { holds = pending?.(id); }
       catch (error) { warn(error); }
-      this.recordQueue(id, holds !== undefined, holds);
       return this.phase(id, holds);
     };
-  }
-
-  private readonly queues = new Map<string, PhaseFacts['holds']>();
-
-  cachedState(id: string) {
-    return this.queues.has(id) ? this.phase(id, this.queues.get(id)) : undefined;
-  }
-
-  invalidateQueue(id: string) {
-    this.queues.delete(id);
-  }
-
-  recordQueue(id: string, pending: boolean, holds: PhaseFacts['holds']) {
-    this.queues.delete(id);
-    this.queues.set(id, pending ? holds : undefined);
-    if (this.queues.size > 2000) this.queues.delete(this.queues.keys().next().value!);
   }
 
   state(id: string) {
@@ -133,7 +175,6 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
   }
 
   override forget(id: string) {
-    this.queues.delete(id);
     this.recovery.forget(id);
     super.forget(id);
   }

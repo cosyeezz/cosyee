@@ -13,6 +13,7 @@ import { useSendWhenReady } from './useSendWhenReady';
 
 type Engine = 'codex' | 'pi';
 const MODELS = ['first', 'saved'];
+const submitted = vi.fn();
 const sent = vi.fn<(text: string, model: string) => void>();
 const flash = vi.fn<(message: string) => void>();
 let requests: { account: string; reply: (models: string[]) => Promise<void>; fail: () => Promise<void> }[];
@@ -32,7 +33,7 @@ function Draft({ engine = 'pi', account = 'a', session = 's', saved, modelKey = 
   });
   const { waiting, wait, cancel } = useSendWhenReady({
     target: JSON.stringify([session, engine, account]), models: data.models, loading: data.loading, error: data.error,
-    model: config.model, submit: useCallback(() => composer.current?.submit(), []), flash,
+    model: config.model, submit: useCallback(() => { submitted(); composer.current?.submit(); }, []), flash,
   });
   // 模型刚就绪、自动发送还没执行的那一刻
   const ready = !!data.models?.some((m) => m.value === config.model);
@@ -72,6 +73,7 @@ beforeEach(() => {
       fail: () => act(async () => reject(new Error('离线'))),
     });
   }));
+  submitted.mockReset();
   sent.mockReset();
   flash.mockReset();
   host = document.body.appendChild(document.createElement('div'));
@@ -104,6 +106,7 @@ it.each<[string, Props, string]>([
   await enter();
   expect(requests).toHaveLength(1);
   await requests[0].reply(MODELS);
+  expect(submitted).toHaveBeenCalledOnce();
   expect(sent.mock.calls).toEqual([['你好', model]]);
   expect(editor().textContent).toBe('');
   expect(waiting()).toBe(false);

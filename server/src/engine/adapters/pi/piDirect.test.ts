@@ -37,10 +37,10 @@ it('uses the Pi driver and the public V2 session on a direct local placement', a
     const rows = readFileSync(join(cwd, 'rpc.jsonl'), 'utf8').trim().split('\n').map(s => JSON.parse(s));
     expect(rows.filter(r => r.type === 'prompt')).toHaveLength(1);
     const table = {} as Parameters<typeof bindLocalDelegates>[1];
-    const stop = await bindLocalDelegates(runtime.registry, table);
+    const stop = await bindLocalDelegates(runtime.registry, table, { owns: (owner, id) => owner === session.sessionId && id === 'dlg_pi' });
     try {
       const child = await table.pi!.run({ cwd, prompt: 'ping', routeAccountId: 'worker', defaults: { model: 'test/one', effort: null },
-        parentSessionId: session.sessionId, readOnly: true, signal: AbortSignal.timeout(10000) });
+        parentSessionId: session.sessionId, taskId: 'dlg_pi', readOnly: true, signal: AbortSignal.timeout(10000) });
       expect(child.accountId).toBe('worker');
       expect(child.sessionId).toBeTruthy();
       expect(child.sessionId).not.toBe(session.sessionId);

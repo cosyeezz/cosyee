@@ -1,13 +1,14 @@
 // 远端委派后端（跨机协作信箱）：
 // A 侧通过 Mailbox 向 B 投递 task.new / task.append / task.cancel，等待 B 通过信箱回传 task.status / task.result；
 // 拿到 B 的 sessionId / msgId 后用现有 WS 订阅 + ClaudeStreamTranslator 尽力而为推送实时进度（断线不影响结果）。
-import { randomUUID } from 'node:crypto';
+
 import { scheduler } from '../scheduler/index.js';
 import type { ClientMsg, CollabInfo, DelegateModelList, ServerMsg } from '@cosyee/shared';
 import { WebSocket, type RawData } from 'ws';
 import {
   TERMINAL_TURN_STATES,
   type CollabDb,
+  type CollabTaskRow,
   type MailInRow,
   type MailOutRow,
   type TurnState,
@@ -34,6 +35,7 @@ interface RemotePeerResolver {
 }
 
 interface RemoteBackendOptions {
+  owns(owner: string, taskId: string): boolean;
   peers: RemotePeerResolver;
   db: CollabDb;
   mailbox: Mailbox;
@@ -142,7 +144,26 @@ export class RemoteBackend implements DelegateBackend {
   private readonly waiters = new Map<string, TurnWaiter>();
   private readonly unsubFailed: () => void;
 
-  constructor(opts: RemoteBackendOptions) {
+  private source(task: CollabTaskRow | null): string | null {
+    if (task?.role !== 'out' || !task.origin) return null;
+    try {
+      const origin = JSON.parse(task.origin);
+      if (taskPeerKey(origin.machine) !== taskPeerKey(this.peers.selfName()) || !asStr(origin.sessionId) ||
+          !this.opts.owns(origin.sessionId, task.task_id)) return null;
+      return origin.sessionId;
+    } catch { return null; }
+  }
+
+  pending(taskId: string) {
+    const hit = this.db.getPendingOutTask(taskId);
+    return hit && this.source(hit.task) ? { peer: hit.task.peer, sessionId: hit.task.session_id } : null;
+  }
+
+  private current(task: CollabTaskRow, turn: number): boolean {
+    return !!this.source(task) && this.db.getLatestTurn(task.task_id)?.turn === turn;
+  }
+
+  constructor(private readonly opts: RemoteBackendOptions) {
     this.peers = opts.peers;
     this.db = opts.db;
     this.mailbox = opts.mailbox;
@@ -174,12 +195,17 @@ export class RemoteBackend implements DelegateBackend {
       throw new Error('已取消');
     }
 
-    const taskId = o.taskId?.trim() || o.sessionId?.trim() || randomUUID();
+    const taskId = o.taskId?.trim();
+    const owner = o.origin?.sessionId;
+    if (!taskId || !owner || (o.parentSessionId && o.parentSessionId !== owner) || !this.opts.owns(owner, taskId))
+      throw new BackendError('未找到跨机任务记录');
+    const existingTask = this.db.getTask(taskId);
+    if (existingTask && this.source(existingTask) !== owner) throw new BackendError('未找到跨机任务记录');
     let machine: string;
     let turn: number;
 
     if (o.attach) {
-      const task = this.db.getTask(taskId);
+      const task = existingTask;
       const latestTurn = this.db.getLatestTurn(taskId);
       if (!task || task.role !== 'out' || !latestTurn) {
         throw new BackendError('未找到跨机任务记录', o.sessionId, o.accountId ?? o.routeAccountId);
@@ -187,11 +213,10 @@ export class RemoteBackend implements DelegateBackend {
       machine = task.peer;
       turn = latestTurn.turn;
     } else {
-      const existingTask = this.db.getTask(taskId);
       const selfName = this.peers.selfName();
       const origin = {
         machine: selfName,
-        sessionId: o.origin?.sessionId ?? '',
+        sessionId: owner,
         title: o.origin?.title ?? '',
       };
 
@@ -209,6 +234,8 @@ export class RemoteBackend implements DelegateBackend {
             throw new Error('已取消');
           }
         }
+        if (this.db.getTask(taskId) || !this.opts.owns(owner, taskId) || selfName !== this.peers.selfName())
+          throw new BackendError('未找到跨机任务记录');
         turn = 1;
         const now = this.now();
         // 显式指定了目录才带过去；不填时对端用协作工作空间
@@ -240,7 +267,7 @@ export class RemoteBackend implements DelegateBackend {
           },
         );
       } else {
-        machine = existingTask.peer || o.accountId || o.routeAccountId || '';
+        machine = existingTask.peer;
         if (!machine) {
           throw new BackendError('未指定目标机器', existingTask.session_id ?? o.sessionId);
         }
@@ -310,6 +337,8 @@ export class RemoteBackend implements DelegateBackend {
     o: BackendRunOptions,
   ): Promise<BackendResult> {
     const taskRow = this.db.getTask(taskId);
+    const owner = this.source(taskRow);
+    if (!owner || owner !== o.origin?.sessionId) throw new BackendError('未找到跨机任务记录');
     const turnRow = this.db.getTurn(taskId, turn);
     const knownSessionId = taskRow?.session_id ?? o.sessionId ?? '';
 
@@ -410,7 +439,7 @@ export class RemoteBackend implements DelegateBackend {
           }
           return;
         }
-        if (!turnStarted) return;
+        if (!turnStarted || !this.opts.owns(owner, taskId)) return;
         if (typeof ev.parent_tool_use_id === 'string' && ev.parent_tool_use_id) return;
 
         const msg = ev as Json;
@@ -569,7 +598,9 @@ export class RemoteBackend implements DelegateBackend {
       const onAbort = () => {
         if (settled) return;
         try {
-          this.mailbox.enqueue(machine, 'task.cancel', taskId, turn, {});
+          const task = this.db.getTask(taskId);
+          if (task && this.source(task) === owner && task.peer === machine)
+            this.mailbox.enqueue(machine, 'task.cancel', taskId, turn, { origin: { sessionId: owner } });
         } catch { /* ignore */ }
         done(() => reject(new Error('已取消')));
       };
@@ -623,7 +654,7 @@ export class RemoteBackend implements DelegateBackend {
     const task = this.db.getTask(mail.task_id);
     if (!task || task.role !== 'out' || !this.mailbox.matchesTaskPeer(mail, task.peer)) return;
     const turn = this.db.getTurn(mail.task_id, mail.turn);
-    if (!turn) return;
+    if (!turn || TERMINAL_TURN_STATES.has(turn.state) || !this.current(task, mail.turn)) return;
 
     const rawState = payload.state;
     if (rawState !== 'queued' && rawState !== 'running') return;
@@ -662,7 +693,7 @@ export class RemoteBackend implements DelegateBackend {
     const task = this.db.getTask(mail.task_id);
     if (!task || task.role !== 'out' || !this.mailbox.matchesTaskPeer(mail, task.peer)) return;
     const turn = this.db.getTurn(mail.task_id, mail.turn);
-    if (!turn) return;
+    if (!turn || !this.current(task, mail.turn)) return;
     // 幂等去重：该轮已有终态结果则忽略
     if (TERMINAL_TURN_STATES.has(turn.state)) return;
 
@@ -702,7 +733,7 @@ export class RemoteBackend implements DelegateBackend {
   private handleDeliveryFailed(mail: MailOutRow, error: string): void {
     if (mail.type !== 'task.new' && mail.type !== 'task.append') return;
     const task = this.db.getTask(mail.task_id);
-    if (!task || task.role !== 'out') return;
+    if (!task || !this.current(task, mail.turn)) return;
     const turn = this.db.getTurn(mail.task_id, mail.turn);
     if (!turn || TERMINAL_TURN_STATES.has(turn.state)) return;
 

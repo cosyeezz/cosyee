@@ -1,5 +1,6 @@
 // 「用量与花费」合并的数据层：把 computeTokenUsage（token）与 sessionCost（金额）按 key 合成一棵树
 // 合计 → 主线程 / 子代理 → 来源 → 子代理类型 → 单次调用（来源下只有一个类型时省掉类型层）。纯函数。
+import { canOpenSubagent } from '../../core/delegateState';
 import { ZERO_COST, addCost, type CostParts, type SubagentCost, type SubagentRun, type TokenTotals } from '@cosyee/shared';
 import {
   COST_SOURCES, inferRunSource, sessionCost,
@@ -147,9 +148,11 @@ function absTurnIdx(turnId: string | undefined, localIdx: number | undefined): n
 }
 
 export function computeUsageTree(
-  inp: TokenUsageInput & CostInput,
+  inp: TokenUsageInput & CostInput & { delegates?: readonly import('@cosyee/shared').DelegateJobInfo[] },
 ): UsageTree {
   const turnList = inp.turns ?? [];
+  const summary = new Map(inp.activity?.subagents.map(s => [s.toolUseId, s]));
+  const jobs = new Map(inp.delegates?.map(j => [j.toolUseId, j]));
   // 同一 toolUseId 跨轮复制时以最新一轮为准（同 cost.ts / tokenUsage.ts）
   const byTool = new Map<string, RunLoc>();
   const taskIds = new Set<string>();
@@ -216,7 +219,9 @@ export function computeUsageTree(
     // 两边共用 cost.ts 的 inferRunSource，来源一致
     const source: SubagentCostSource = (costRun ?? tokenRun)!.source;
     const title = (tokenRun ?? costRun)!.title;
-    const turnId = tokenRun?.turnId ?? costRun?.turnId;
+    const sub = summary.get(id);
+    const turnId = tokenRun?.turnId ?? costRun?.turnId ?? (sub ? `t${sub.turn}` : undefined);
+    const canOpen = canOpenSubagent(sub?.delegate || loc?.run.delegate, sub?.owned, jobs.get(id));
     let turnIdx = tokenRun?.turnIdx;
     if (turnIdx === undefined && turnId !== undefined) {
       const i = turnList.findIndex((t) => t.id === turnId);
@@ -231,7 +236,7 @@ export function computeUsageTree(
       cost: m.cost,
       parts: m.parts,
       credits: round4(m.credits),
-      run: { toolUseId: realId(id), turnId, turnIdx: absTurnIdx(turnId, turnIdx), title, model: tokenRun?.model ?? loc?.run.model, agentType },
+      run: { toolUseId: realId(id), turnId: canOpen ? turnId : undefined, turnIdx: absTurnIdx(turnId, turnIdx), title, model: tokenRun?.model ?? loc?.run.model, agentType },
       children: [],
     };
     let types = tree.get(source);
@@ -260,7 +265,7 @@ export function computeUsageTree(
       parts: ZERO_COST,
       credits: 0,
       noUsage: true,
-      run: { toolUseId: run.toolUseId, turnId, turnIdx, title, model: run.model, agentType },
+      run: { toolUseId: run.toolUseId, turnId: canOpenSubagent(run.delegate, summary.get(run.toolUseId)?.owned, jobs.get(run.toolUseId)) ? turnId : undefined, turnIdx, title, model: run.model, agentType },
       children: [],
     };
     let types = tree.get(source);

@@ -401,7 +401,51 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
 describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
   const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
   const forkBtnOf = (turnId: string) =>
-    host!.querySelector<HTMLButtonElement>(`[data-turn-id="${turnId}"] .cz-flow__actions button[aria-label="从这条回复分支"]`);
+    host!.querySelector<HTMLButtonElement>(`[data-turn-id~="${turnId}"] .cz-flow__actions button[aria-label="从这条回复分支"]`);
+
+  it('插话不提供气泡分支，也不作上一条回复的分支目标', async () => {
+    const turns = [
+      makeTurn('t1', { userId: 'u1', answer: '答复一' }),
+      makeTurn('t2', { userId: 'u2', steer: true, answer: '答复二' }),
+    ];
+    await mount({ turns, onFork: vi.fn(), onForkAfter: vi.fn() });
+    expect(host!.querySelectorAll('[aria-label="从这条消息之前分支"]')).toHaveLength(1);
+    expect(forkBtnOf('t1')).toBeNull();
+  });
+
+  it.each([false, true])('没有用户编号的未交付轮与插话合并时，不借用后续起点（后有普通轮：%s）', async later => {
+    await mount({ onForkAfter: vi.fn(), turns: [
+      makeTurn('ta', { userId: 'a', answer: 'A' }),
+      makeTurn('empty'),
+      makeTurn('ts', { userId: 's', steer: true, answer: 'B' }),
+      ...(later ? [makeTurn('tc', { userId: 'c', answer: 'C' })] : []),
+    ] });
+    expect(forkBtnOf('ta')).toBeNull();
+    expect(forkBtnOf('empty')).not.toBeNull();
+  });
+
+  it.each([false, true])('已有回答的组经空续轮接入插话时不借用 C（插话：%s）', async steer => {
+    await mount({ onForkAfter: vi.fn(), turns: [
+      makeTurn('ta', { userId: 'a', answer: 'A' }),
+      makeTurn('resume', { note: 'continue', answer: '' }),
+      ...(steer ? [makeTurn('ts', { userId: 's', steer: true, answer: 'B' })] : []),
+      makeTurn('tc', { userId: 'c', answer: 'C' }),
+    ] });
+    expect(!!forkBtnOf('ta')).toBe(!steer);
+  });
+
+  it('A 后还有插话及回复 B 时只允许从 B 后分支到下一轮', async () => {
+    const onForkAfter = vi.fn();
+    await mount({ onForkAfter, turns: [
+      makeTurn('ta', { userId: 'a', answer: 'A' }),
+      makeTurn('ts', { userId: 's', steer: true, answer: 'B' }),
+      makeTurn('tc', { userId: 'c', answer: 'C' }),
+    ] });
+    expect(forkBtnOf('ta')).toBeNull();
+    click(forkBtnOf('ts')!);
+    click(document.querySelectorAll('.cz-menu__row')[0]!);
+    expect(onForkAfter).toHaveBeenCalledWith('c', false);
+  });
 
   it('首组取下一组首个有 userId 的 part，最后一组传 undefined', async () => {
     const onForkAfter = vi.fn();

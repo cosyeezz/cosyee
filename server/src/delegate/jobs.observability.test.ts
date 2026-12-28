@@ -3,7 +3,7 @@ import type { Observation } from '../../../shared/src/observability/v1/index.ts'
 import { openObservability, type ObservabilityHost } from '../observability/host.ts';
 import type { DelegateBackend } from './backend.js';
 import type { GitRunner } from './context.js';
-import { DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobsFixture.js';
 import { WorkspaceLimiter } from './limiter.js';
 
 const noGit: GitRunner = async () => {
@@ -54,9 +54,6 @@ describe('DelegateJobs 观测 operationId 边界（项4）', () => {
     const legacyId = '11111111-2222-4333-8444-555555555555';
     await jobs.callTool('delegate', { agent: 'research', description: 'd2', prompt: 'continue', conversation_id: legacyId, run_in_background: false }, ctx, 'tu-2', signal);
     const spans2 = accepted.filter(r => r.name === 'delegate.queue' || r.name === 'delegate.execute');
-    expect(spans2.length).toBeGreaterThanOrEqual(1);
-    for (const sp of spans2) {
-      expect(sp.ids?.operationId).toBeUndefined();
-    }
+    expect(spans2).toHaveLength(0);
   });
 });

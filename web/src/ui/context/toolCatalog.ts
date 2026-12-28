@@ -53,7 +53,7 @@ export const TOOL_CATALOG: Record<string, ToolInfo> = {
   mcp__cosyee__delegate_send: { purpose: 'Cosyee 自带：给已有的委派任务追加消息（steer 立即插话 / queue 排到当前这轮之后）；任务已结束时会在后台接着跑。', note: '依赖 delegate。停用后新启动的会话里模型不能再给委派任务追加消息。' },
   mcp__cosyee__delegate_stop: { purpose: 'Cosyee 自带：停止一个正在运行的委派任务。', note: '依赖 delegate。停用后模型不能自己停掉委派任务（你仍可在界面上点停止）。' },
   mcp__cosyee__delegate_status: { purpose: 'Cosyee 旧版工具：查询委派任务的状态和最近输出。新版改为任务结束时自动发完成通知，已不再注册。', note: '只出现在旧会话的统计里；停用与否对新会话没有影响。' },
-  mcp__cosyee__delegate_result: { purpose: 'Cosyee 自带：凭完成通知里的 result_id 读取后台委派任务的完整结果。任务结束前没有 id，不能用来查进度。', note: '依赖 delegate。完成通知里只有 id、没有正文，停用后模型读不到后台任务的结果。' },
+  mcp__cosyee__delegate_result: { purpose: 'Cosyee 自带：凭完成通知或 delegate_stop 返回的 result_id 读取后台委派任务的完整结果。任务结束前没有 id，不能用来查进度。', note: '依赖 delegate。完成通知里只有 id、没有正文，停用后模型读不到后台任务的结果。' },
   mcp__cosyee__request_compaction: { purpose: 'Cosyee 自带：让模型在合适阶段主动请求压缩上下文，压缩完成后自动继续当前任务。', note: '停用后模型不会主动触发压缩，仍会按自动压缩阈值兜底。' },
   mcp__cosyee__confirm_intent: { purpose: '执行前向用户确认需求，接收确认或纠正。' },
   mcp__cosyee__record_decision: { purpose: '记录会话中的决定和要求，供压缩后恢复上下文。' },

@@ -1,5 +1,5 @@
 import { scheduledViaSession, type ScheduleTaskPayload } from '@cosyee/shared';
-import type { AgentRun } from './executors/agent.js';
+import { scheduledPrompt, type AgentRun } from './executors/scheduledPrompt.js';
 import type { ExecutionResult } from './judge.js';
 
 type Agent = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
@@ -69,9 +69,7 @@ export function createLegacyAgent(port: LegacySessionPort, options: { toolkitCom
       result = await port.run({
         sessionId, engine: payload.backend, cwd: payload.cwd, runId: id, signal,
         accountId: (viaSession ? undefined : run.backendAccount) || payload.account || undefined,
-        prompt: payload.prompt + '\n\n这是定时任务「' + run.taskName + '」第 ' + run.number +
-          ' 次运行（runId=' + id + '）。完成后执行 ' + options.toolkitCommand +
-          ' schedule report --run ' + id + ' --status ok|fail|attention --summary "<一句话结果>" 汇报。',
+        prompt: scheduledPrompt(payload.prompt, run, options.toolkitCommand),
         // 复用 Claude 会话时一直沿用会话自己的模型和强度，任务里的设置只在新建时生效。
         ...(!viaSession && { model: payload.model || undefined, effort: payload.effort, readOnly: payload.readOnly }),
         onAccepted: accountId => run.onSession(sessionId, accountId ?? run.backendAccount),

@@ -1,12 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import type { EngineRequest, PendingPrompt } from '@cosyee/shared';
+import type { EngineEvent, EngineRequest, PendingPrompt } from '@cosyee/shared';
 import { EngineFault, fault } from '../contract.js';
 import { createMockFixture } from '../testing/mock-engine.js';
 import { SessionCards } from './cards.js';
 import {
   accountRef, checkBinding, configure, displayText, openSession, restrictedResources, resumeSession,
 } from './session.js';
-import { assistantText, cancelMessage, runTurn } from './turn.js';
+import { assistantText, cancelMessage, runTurn, waitForTurn } from './turn.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -97,6 +97,31 @@ it('configure 逐字段失败抛出 EngineFault，部分生效保留', async () 
     type: binding.info.account.type, accountId: 'disabled' } })).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
 });
 
+it.each(['事件', '排队快照', '重连', '已结束', '已知轮'])('waitForTurn 只跟随对应的插话消费：%s', async mode => {
+  const { binding } = await setup();
+  const turn = { turnId: 't', messageIds: ['base'], consumedSteerIds: ['more'] };
+  const snapshot = (state: object) => ({ kind: 'snapshot', data: { state: { queue: [], ...state } } });
+  const frame = (turnId: string, id: string, type = 'cosyee_user', mode = 'next') =>
+    ({ kind: 'message', turnId, data: { type, id, mode } });
+  const events = [
+    ...(mode === '排队快照' ? [snapshot({ queue: [{ messageId: 'more' }] })] : []),
+    frame('other', 'more', 'assistant'), frame('other', 'more', 'cosyee_user', 'later'), frame('other', 'different'),
+    { kind: 'turn.end', turnId: 'other', data: { outcome: 'error' } },
+    mode === '重连' ? snapshot({ turn }) : mode === '已结束' ? snapshot({ lastTurn: { ...turn, outcome: 'ok' } })
+      : frame(mode === '已知轮' ? 'wrong' : 't', 'more'),
+    { kind: 'message', turnId: 't', data: { type: 'assistant' } },
+    { kind: 'turn.end', turnId: 't', data: { outcome: 'ok' } },
+  ];
+  vi.spyOn(binding.session, 'events').mockImplementation(async function* () { yield* events as EngineEvent[]; });
+  const seen: string[] = [];
+  const result = await waitForTurn(binding, 'more', mode === '已知轮' ? { state: 'steered', turnId: 't' } : { state: 'queued' },
+    { onEvent: e => seen.push(`${e.turnId}:${e.kind}`) });
+  expect(result).toMatchObject({ turnId: 't', outcome: 'ok' });
+  expect(seen).toEqual(mode === '已结束' ? [] : [
+    ...(mode === '已知轮' ? [] : [mode === '重连' ? 'undefined:snapshot' : 't:message']), 't:message', 't:turn.end',
+  ]);
+});
+
 it('runTurn 正常回合、同步短回合、重复发送与事件过滤', async () => {
   const { f, binding } = await setup();
   const events: string[] = [];
@@ -156,13 +181,17 @@ it('取消消息先撤回队列，已是当前回合则按 turnId 中断，不�
   f.script([{ kind: 'end' }]);
   await binding.session.send({ messageId: 'u2', content: [{ type: 'text', text: '排队' }], mode: 'queue' });
   expect(binding.session.state().queue.map((q) => q.messageId)).toEqual(['u2']);
+  const interrupt = vi.spyOn(binding.session, 'interrupt');
+  const turnId = binding.session.state().turn!.turnId;
   expect(await cancelMessage(binding.session, 'queued-missing')).toBe(false);
   expect(await cancelMessage(binding.session, 'u2')).toBe(true);
   expect(binding.session.state().queue).toEqual([]);
   // 再把 u1 设为当前回合，撤回应中断 u1 并让后续排队不影响判断
   f.script([{ kind: 'end' }]);
   await binding.session.send({ messageId: 'u3', content: [{ type: 'text', text: '后' }], mode: 'queue' });
+  expect(interrupt).not.toHaveBeenCalled();
   expect(await cancelMessage(binding.session, 'u1')).toBe(true);
+  expect(interrupt).toHaveBeenCalledWith({ turnId });
   await tick(20);
   const page = await binding.session.history();
   expect(page.turns?.find((t) => t.messageIds.includes('u1'))?.outcome).toBe('interrupted');

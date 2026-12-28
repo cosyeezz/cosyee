@@ -1,6 +1,6 @@
 - 头像/状态点/交接按提醒次数去重未读/立绘/沙漏、停止记录归属、到点重试、压缩遇忙与重试中断 → status-dots.md
 - 加载/会话列表热查/扫描缓存/心跳/交接等待与重连/Mermaid → stream-load.md
-- 分页 → history-paging.md
+- 分页、分段转录与用量、分叉范围 → history-paging.md
 - 会话列表摘要/按条推送与目录失效/置顶与阶段共享数据、活动/纪要面板、按编号读取详情 → activity.md
 - 系统提示 → system-prompt.md
 - 翻译、七后端文本待命槽、短文本超时 → translate.md

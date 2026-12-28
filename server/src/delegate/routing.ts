@@ -4,6 +4,7 @@ import {
   isDelegateBackendId, isDelegateEffort,
 } from '@cosyee/shared';
 import type { Json } from '../engine/shared/jsonLines.js';
+import { emitEvents } from './updates.js';
 import { resolveAccountKind } from './usage.js';
 import type { DelegateAgent } from './agents.js';
 import type { BackendDefaults, BackendRunOptions, DelegateBackend } from './backend.js';
@@ -51,12 +52,12 @@ interface RoutingHost {
   persistence: Pick<DelegatePersistence, 'getId' | 'saveIdRecord'>;
   live(job: Job, gen: Gen): boolean;
   disposed(): boolean;
+  pauseIfDraining(job: Job, gen: Gen): boolean;
 }
 
 interface SlotRequest {
   acquired: AcquiredSlot | null;
-  queuedNote(): string;
-  wait(signal: AbortSignal): Promise<AcquiredSlot | null>;
+  wait(signal: AbortSignal, changed: (note: string) => void): Promise<AcquiredSlot | null>;
   activate?(slot: HeldSlot): void;
 }
 
@@ -80,10 +81,6 @@ const policies: Partial<Record<DelegateBackendId, {
 
 export function runPolicy(backendId: string) {
   return isDelegateBackendId(backendId) ? policies[backendId] : undefined;
-}
-
-export function parentAccountId(backendId: string, ctx?: DelegateCtx | null): string | undefined {
-  return isDelegateBackendId(backendId) && policies[backendId]?.parentAccount ? ctx?.account?.id : undefined;
 }
 
 /**
@@ -118,6 +115,10 @@ export function runDefaults(
   return { resolvedDefaults: model || effort ? { model, effort } : undefined, fallbackEffort };
 }
 
+export function checkRequestedAccount(gen: Gen, id: string): void {
+  if (gen.requestedAccountId && gen.requestedAccountId !== id) throw new Error('委派账号不可用，请重新选择账号');
+}
+
 export class DelegateRouting {
   private readonly limiter: WorkspaceLimiter;
   private readonly migrateFn: NonNullable<RoutingOptions['migrate']>;
@@ -128,8 +129,10 @@ export class DelegateRouting {
     this.migrateFn = o.migrate ?? migrateSession;
   }
 
-  activeCount(family: string, id: string): number {
-    return this.limiter.activeCount(accountLimiterKey(family, id));
+  slotCounts(family: string, id: string) {
+    const key = accountLimiterKey(family, id);
+    const running = this.limiter.runningCount(key);
+    return { running, waiting: this.limiter.waitingCount(key), retiring: this.limiter.activeCount(key) - running };
   }
 
   routeAccountIds(ctx: DelegateCtx, route: SubagentRoute): Set<string> {
@@ -180,23 +183,52 @@ export class DelegateRouting {
     }
   }
 
+  newBinding(ctx: DelegateCtx, route: DelegateRouteChoice | null, rec: DelegateIdRecord | undefined,
+    requested?: string, attach?: Job): NonNullable<Gen['binding']> {
+    if (attach) {
+      const backend = ctx.backend.id === 'remote' ? ctx.backend : ctx.backendFor?.('remote');
+      if (backend?.id !== 'remote' || !backend.available()) throw new Error('接回委派的远端后端不可用');
+      const accountId = attach.agent.remote?.machine.trim() || (rec?.backend === 'remote' && rec.accountId?.trim());
+      if (!accountId) throw new Error('接回远端委派缺少机器名');
+      if (rec && (rec.accountId !== accountId || rec.backend !== backend.id)) {
+        this.host.persistence.saveIdRecord(attach.conversationId, { ...rec, backend: backend.id, accountId });
+      }
+      return { backend, accountId };
+    }
+    const backend = route?.backend ?? ctx.backend;
+    if (backend.id === 'remote') return { backend, accountId: route?.accountId?.trim() ?? '' };
+    const parent = runPolicy(backend.id)?.parentAccount ? ctx.account?.id : undefined;
+    const selected = requested ?? route?.accountId ?? parent;
+    const group = this.inferGroup(backend.id, selected, route?.group ?? route?.route?.group);
+    const previous = group && rec?.backend === backend.id && rec.group === group ? rec.accountId : undefined;
+    const accountId = selected ?? previous;
+    // 未指定账号且不管理账号租约时，default 只是名额键，后端自行解析默认账号。
+    return { backend, group, accountId: accountId ?? 'default', implicit: !accountId && !this.o.useAccount };
+  }
+
+  private bindingGuard(job: Job, expected: DelegateIdRecord | null | undefined) {
+    // 既检查原地变更，也识别两次登记后又换回原值的情况。
+    const { sessionId, backend, group, accountId } = expected ?? {};
+    return () => {
+      const bound = this.host.persistence.getId(job.conversationId);
+      if (bound !== (expected ?? undefined) || bound?.sessionId !== sessionId || bound?.backend !== backend ||
+          bound?.group !== group || bound?.accountId !== accountId) throw new Error('委派会话绑定已变化，请重新续接');
+    };
+  }
+
   requestSlot(job: Job, gen: Gen, rec0: DelegateIdRecord | null, remoteMachine?: string): SlotRequest {
+    const checkBinding = this.bindingGuard(job, rec0);
     if (remoteMachine) {
       const key = remoteLimiterKey(remoteMachine);
       const limit = this.limiter.limit;
-      return this.request([key], () => limit, () => QUEUED_NOTE_REMOTE(remoteMachine, this.limiter.activeCount(key) || limit));
+      return this.request(job.conversationId, [key], () => limit, counts => QUEUED_NOTE_REMOTE(remoteMachine, counts), checkBinding);
     }
     const ctx = job.ctx;
     const isResume = !gen.attach && !!rec0?.sessionId;
     const routed0 = !isResume && gen.hasInitialRouted ? (gen.initialRouted ?? null) : null;
-    const backendId = isResume
-      ? (rec0.backend ?? ctx?.backend.id ?? 'claude')
-      : (routed0?.backend.id ?? ctx?.backend.id ?? 'claude');
-    const ctxAccount = parentAccountId(backendId, ctx);
-    const initialAccountId = isResume
-      ? (rec0.accountId ?? 'default')
-      : (rec0?.accountId ?? routed0?.accountId ?? ctxAccount ?? 'default');
-    const group = this.inferGroup(backendId, initialAccountId, isResume ? rec0.group : (routed0?.group ?? rec0?.group));
+    const backendId = isResume ? rec0.backend ?? gen.backendId : gen.binding!.backend.id;
+    const initialAccountId = isResume ? rec0.accountId ?? 'default' : gen.binding!.accountId;
+    const group = isResume ? this.inferGroup(backendId, initialAccountId, rec0.group) : gen.binding!.group;
     const family = this.slotFamily(backendId, group);
     const currentRoute = routed0?.route ?? job.persistedRoute;
     const deps = ctx ? this.effectiveRouteDeps(ctx, this.o.quota ?? delegateQuota) : undefined;
@@ -226,13 +258,13 @@ export class DelegateRouting {
       keys.push(k);
     }
     const limitOf = (k: string) => this.slotLimitFor(ctx, family, accountByKey.get(k) ?? initialAccountId);
-    return this.request(keys, limitOf, () => {
-      const running = keys.reduce((sum, k) => sum + this.limiter.activeCount(k), 0);
+    return this.request(job.conversationId, keys, limitOf, counts => {
       const label = group ? groupLabel(group) : backendId;
       return gen.requestedAccountId
-        ? `排队中：指定账号 ${gen.requestedAccountId} 已达同时运行上限（${running} 个在运行）`
-        : QUEUED_NOTE_ACCOUNT(label, running);
+        ? `排队中：指定账号 ${gen.requestedAccountId} 已达同时运行上限（${counts}）`
+        : QUEUED_NOTE_ACCOUNT(label, counts);
     }, slot => {
+      checkBinding();
       const acquiredAccountId = accountByKey.get(slot.key) ?? initialAccountId;
       if (this.o.useAccount && backendId !== 'remote') {
         const actual = familyForBackend(backendId);
@@ -241,7 +273,7 @@ export class DelegateRouting {
         slot.use = this.acquireUse(slot.account);
       }
       if (isResume || acquiredAccountId === initialAccountId) return;
-      gen.slotAccountId = acquiredAccountId;
+      gen.binding = { backend: gen.binding!.backend, accountId: acquiredAccountId, group };
       if (gen.hasInitialRouted && gen.initialRouted) {
         gen.initialRouted = this.updateRoutedAccount(gen.initialRouted, job.agent.name, acquiredAccountId, currentRoute, deps);
       }
@@ -265,19 +297,24 @@ export class DelegateRouting {
           gen.lastRouteKey = rk;
           const rr = delegateRouteOf(ev);
           if (rr) job.runRoute = rr;
-          this.o.onEvents?.([ev]);
+          emitEvents(this.o, [ev]);
         }
       }
     });
   }
 
   private request(
-    keys: string[], limitOf: (key: string) => number, queuedNote: () => string, activate?: SlotRequest['activate'],
+    owner: string, keys: string[], limitOf: (key: string) => number, queuedNote: (counts: string) => string, activate?: SlotRequest['activate'],
   ): SlotRequest {
     return {
-      acquired: this.limiter.tryAcquireAny(keys, limitOf),
-      queuedNote,
-      wait: signal => this.limiter.acquireAny(keys, signal, limitOf),
+      acquired: this.limiter.tryAcquireAny(keys, limitOf, owner),
+      wait: (signal, changed) => {
+        return this.limiter.acquireAny(keys, signal, limitOf, owner, ({ running, retiring, waiting, position }) => {
+          const counts = `${running} 个在运行` + (retiring ? `，${retiring} 个退场中` : '');
+          const queue = keys.length === 1 ? `排队 ${waiting}，位次 ${position}` : `最快位次 ${position}`;
+          changed(queuedNote(`${counts}，${queue}`));
+        });
+      },
       activate,
     };
   }
@@ -303,11 +340,10 @@ export class DelegateRouting {
     const effGroup = group ?? cur.group ?? this.inferGroup(nextBackend ?? cur.backend, nextAcc ?? cur.accountId);
     const nextGroup = cur.group !== effGroup ? effGroup : undefined;
     if (cur.sessionId !== backendSessionId || nextAcc || nextBackend || nextGroup) {
-      cur.sessionId = backendSessionId;
-      if (nextAcc) cur.accountId = nextAcc;
-      if (nextBackend) cur.backend = nextBackend;
-      if (nextGroup) cur.group = nextGroup;
-      this.host.persistence.saveIdRecord(job.conversationId, cur);
+      this.host.persistence.saveIdRecord(job.conversationId, {
+        ...cur, sessionId: backendSessionId, ...(nextAcc && { accountId: nextAcc }),
+        ...(nextBackend && { backend: nextBackend }), ...(nextGroup && { group: nextGroup }),
+      });
     }
   }
 
@@ -319,9 +355,9 @@ export class DelegateRouting {
       if (released) return;
       released = true;
       // stopJob 可以提前归还并发名额，目录占用只能在这一代后端实际退场后归还。
+      held.release();
       held.target?.use.release();
       held.use?.release();
-      held.release();
       if (this.heldSlots.get(job) === held) this.heldSlots.delete(job);
     };
   }
@@ -331,7 +367,9 @@ export class DelegateRouting {
     const held = this.heldSlots.get(job);
     if (held) {
       this.heldSlots.delete(job);
-      const t = setTimeout(() => held.release(), delayMs);
+      if (delayMs <= 0) return held.release();
+      this.limiter.retire(held.key, held.release);
+      const t = setTimeout(held.release, delayMs);
       t.unref?.();
     }
   }
@@ -345,37 +383,70 @@ export class DelegateRouting {
     return ctx?.maxRuns?.(family, accountId) ?? this.limiter.limit;
   }
 
-  /**
-   * 运行中换号（失败换号 / 续接预检换号 / 跨类型回退）时，把持有的名额从旧账号转移到新账号。
-   * 策略：立即释放旧账号名额，并用 forceAcquire 对新账号做允许临时超额的计数占用。
-   * 理由：已在执行中的任务若阻塞等待新账号空位，在两账号互换或新账号满载时会死锁或长时间卡死；
-   * forceAcquire 既能及时归还旧账号名额，又如实累加新账号的 active 计数，使后续新委派看到满额并避开。
-   */
-  private transferSlot(
-    job: Job,
-    backendId: string,
+  // 旧请求已经结束。先还旧名额再按 FIFO 等目标，互换不死锁；两端目录租约保留到复核完成。
+  private async transferSlot(
+    job: Job, gen: Gen,
+    backend: DelegateBackend,
     accountId: string,
     group: DelegateAccountGroup | undefined,
-    ctx: DelegateCtx | null | undefined,
-  ): void {
-    if (backendId === 'remote') return;
+    ctx: DelegateCtx, prepare: () => DelegateIdRecord,
+  ): Promise<DelegateIdRecord> {
+    const backendId = backend.id;
+    const checkBinding = this.bindingGuard(job, this.host.persistence.getId(job.conversationId));
+    const bind = () => {
+      const record = prepare();
+      const previous = gen.binding;
+      // 保存时可能同步回调；仅在尚未提交就抛错时恢复原绑定。
+      gen.binding = { backend, accountId, group: record.group };
+      try {
+        this.host.persistence.saveIdRecord(job.conversationId, record);
+      } catch (e) {
+        if (this.host.persistence.getId(job.conversationId) !== record) gen.binding = previous;
+        throw e;
+      }
+      return record;
+    };
+    if (backendId === 'remote') return bind();
     const held = this.heldSlots.get(job);
-    if (!held) return;
+    if (!held || !this.host.live(job, gen)) throw new Error('已取消');
     const family = this.slotFamily(backendId, group);
     const nextKey = accountLimiterKey(family, accountId);
-    if (held.key === nextKey) return;
+    if (held.key === nextKey) return bind();
     const target = held.target;
     if (this.o.useAccount && (target?.account.family !== family || target.account.id !== accountId)) {
       throw new Error('目标委派账号不可用');
     }
-    const release = this.limiter.forceAcquire(nextKey, this.slotLimitFor(ctx, family, accountId));
+    if (this.host.pauseIfDraining(job, gen)) throw new Error('已取消');
     held.release();
-    held.use?.release();
+    // 与退避重试一样，排空立即暂停；仍受原运行超时约束。
+    const ac = job.retryAbort = new AbortController();
+    let slot: AcquiredSlot | null;
+    try {
+      slot = await this.limiter.acquireAny([nextKey], ac.signal,
+        () => this.slotLimitFor(ctx, family, accountId), job.conversationId);
+    } finally {
+      if (job.retryAbort === ac) job.retryAbort = null;
+    }
+    if (!slot || !this.host.live(job, gen) || this.heldSlots.get(job) !== held) {
+      slot?.release();
+      throw new Error('已取消');
+    }
+    let record: DelegateIdRecord;
+    try {
+      if (target) this.checkUse(job, backendId, accountId, true);
+      checkBinding();
+      record = bind();
+    } catch (e) {
+      slot.release();
+      throw e;
+    }
+    held.release = slot.release;
     held.key = nextKey;
-    held.release = release;
+    held.use?.release();
     held.account = target?.account;
     held.use = target?.use;
     delete held.target;
+    return record;
   }
 
   private acquireUse(key: AccountKey): AccountUseLease {
@@ -429,14 +500,41 @@ export class DelegateRouting {
     if (status && !status.ok && /账号(?:已移除|不存在|已停用|已禁用|正在清理|清理中)/.test(status.reason ?? '')) {
       throw new Error(`${role}委派账号已移除、停用或清理中，请重新选择账号`);
     }
+    if (role === '目标' && !(status?.ok ?? runner.availability?.().ok ?? runner.available())) {
+      throw new Error('目标委派账号不可用');
+    }
     return status;
   }
 
-  switchFallback(job: Job, ctx: DelegateCtx, fb: DelegateRouteChoice): DelegateIdRecord {
+  retrySession(job: Job, gen: Gen, ctx: DelegateCtx, runner: DelegateBackend, rec: DelegateIdRecord | null) {
+    const id = (rec?.sessionId ? rec.accountId : gen.binding?.accountId) ?? 'default';
+    checkRequestedAccount(gen, id);
+    if (!rec?.sessionId) {
+      try {
+        const status = this.checkResumeAccount(runner, id);
+        if (status?.ok ?? runner.availability?.().ok ?? runner.available()) return;
+      } catch { /* 无会话时停用、移除也可改选候选账号 */ }
+      return 'unavailable' as const;
+    }
+    this.checkResumeAccount(runner, id);
+    const group = this.inferGroup(runner.id, id, rec.group);
+    const key = accountLimiterKey(this.slotFamily(runner.id, group), id);
+    if (this.heldSlots.get(job)?.key === key) return;
+    // 后端已在目标账号登记会话，只转移占用和名额，不再迁移会话。
+    this.holdTarget(job, runner.id, id, group);
+    return this.transferSlot(job, gen, runner, id, group, ctx, () => {
+      this.checkResumeAccount(runner, id);
+      return rec;
+    });
+  }
+
+  async switchFallback(job: Job, gen: Gen, ctx: DelegateCtx, fb: DelegateRouteChoice): Promise<DelegateIdRecord> {
     this.holdTarget(job, fb.backend.id, fb.accountId, fb.group);
-    const rec = this.resetBackendSession(job, fb.backend.id, fb.group, fb.accountId);
-    this.transferSlot(job, fb.backend.id, fb.accountId, fb.group, ctx);
-    return rec;
+    return this.transferSlot(job, gen, fb.backend, fb.accountId, fb.group, ctx,
+      () => {
+        this.checkResumeAccount(fb.backend, fb.accountId, '目标');
+        return this.resetBackendSession(job, fb.backend.id, fb.group, fb.accountId);
+      });
   }
 
   /** 回退重跑前：丢掉失败那次的后端会话，之后续接用回退后的会话 */
@@ -457,7 +555,6 @@ export class DelegateRouting {
       createdAt: cur?.createdAt ?? job.startedAt,
       ...((cur?.toolUseId ?? job.toolUseId) ? { toolUseId: cur?.toolUseId ?? job.toolUseId } : {}),
     };
-    this.host.persistence.saveIdRecord(job.conversationId, next);
     return next;
   }
 
@@ -507,6 +604,7 @@ export class DelegateRouting {
         throw new Error('委派会话迁移失败，请重新续接');
       }
       checkBinding();
+      if (!mig.ok && mig.reason === '委派不存在') throw new Error(mig.reason);
       if (mig.ok) {
         try {
           runner.forgetSession?.(toAccountId, mig.sessionId);
@@ -519,8 +617,10 @@ export class DelegateRouting {
           accountId: toAccountId,
           sessionId: mig.sessionId,
         };
-        this.host.persistence.saveIdRecord(job.conversationId, updated);
-        this.transferSlot(job, backendId, toAccountId, group, ctx);
+        await this.transferSlot(job, params.gen, runner, toAccountId, group, ctx, () => {
+          checkBinding();
+          return updated;
+        });
         return {
           rec: updated,
           prompt: preservePrompt ? currentPrompt : continuationPrompt(reasonLabel),
@@ -531,8 +631,10 @@ export class DelegateRouting {
       // 迁移失败兜底：在新账号新开会话，附前一会话已完成工作摘要
       const fallbackPrompt = await buildMigrationFallbackPrompt(this.o, job, originalPrompt, currentPrompt);
       checkBinding();
-      const resetRec = this.resetBackendSession(job, backendId, group, toAccountId);
-      this.transferSlot(job, backendId, toAccountId, group, ctx);
+      const resetRec = await this.transferSlot(job, params.gen, runner, toAccountId, group, ctx, () => {
+        checkBinding();
+        return this.resetBackendSession(job, backendId, group, toAccountId);
+      });
       return {
         rec: resetRec,
         prompt: fallbackPrompt,
@@ -549,8 +651,10 @@ export class DelegateRouting {
       createdAt: rec?.createdAt ?? job.startedAt,
       ...((rec?.toolUseId ?? job.toolUseId) ? { toolUseId: rec?.toolUseId ?? job.toolUseId } : {}),
     };
-    this.host.persistence.saveIdRecord(job.conversationId, updated);
-    this.transferSlot(job, backendId, toAccountId, group, ctx);
+    await this.transferSlot(job, params.gen, runner, toAccountId, group, ctx, () => {
+      this.checkResumeAccount(runner, toAccountId, '目标');
+      return updated;
+    });
     return {
       rec: updated,
       prompt: currentPrompt,

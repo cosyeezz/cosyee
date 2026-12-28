@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateNotification } from '@cosyee/shared';
 import type { DelegateBackend, BackendRunOptions, BackendResult } from './backend.js';
 import { MAX_ID_CACHE, MAX_JOBS, PERSIST_RESULT_MAX, PERSIST_TRUNC_MARK } from './format.js';
-import { DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobsFixture.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { WorkspaceLimiter } from './limiter.js';
 import { DelegatePersistence, type PersistableJob, type PersistenceStorage } from './persistence.js';
@@ -229,7 +229,6 @@ describe('DelegatePersistence', () => {
       result: longText,
     };
     pending.push({ n: notice });
-    p.setHandoff('target-session', [notice]);
 
     // 第 1 次失败：告警 1 次，savedResults 回滚，commit 保留
     p.schedulePersist(true);
@@ -240,25 +239,23 @@ describe('DelegatePersistence', () => {
     // 失败后 savedResults 已回滚：此时再拍快照应保留全文
     expect(p.snapshotPersisted().pendingNotifications[0]!.result).toBe(longText);
 
-    // 第 2 次继续失败：不再重复告警，仍带上回滚的 results 与 handoff
+    // 第 2 次继续失败：不再重复告警，仍带上回滚的 results
     p.schedulePersist(true);
     await p.flushPersist();
     expect(warns).toHaveLength(1);
     expect(savedCalls[1]!.commit.results).toHaveLength(1);
-    expect(savedCalls[1]!.commit.handoff?.target).toBe('target-session');
+    expect(Object.keys(savedCalls[1]!.commit)).toEqual(['results']);
 
     // 第 3 次成功：清掉失败标记并提交回滚内容
     p.schedulePersist(true);
     await p.flushPersist();
     expect(savedCalls[2]!.commit.results).toHaveLength(1);
     expect(savedCalls[2]!.commit.results![0]!.id).toBe(resId);
-    expect(savedCalls[2]!.commit.handoff?.target).toBe('target-session');
 
     // 之后再次成功保存：commit 已清空，且快照里长结果被截断到 4000 字
     p.schedulePersist(true);
     await p.flushPersist();
     expect(savedCalls[3]!.commit.results).toHaveLength(0);
-    expect(savedCalls[3]!.commit.handoff).toBeUndefined();
     expect(savedCalls[3]!.data.pendingNotifications[0]!.result).toBe(longText.slice(0, PERSIST_RESULT_MAX) + PERSIST_TRUNC_MARK);
   });
 
@@ -304,6 +301,7 @@ describe('DelegatePersistence', () => {
     const disk = new Map<string, DelegateIdRecord>();
     const storage: PersistenceStorage = {
       ids: {
+        owns: () => true,
         saveId: async (id, rec) => { disk.set(id, rec); },
         readId: async (id) => disk.get(id) ?? null,
       },
@@ -341,6 +339,44 @@ describe('DelegatePersistence', () => {
 
 describe('DelegateJobs 持久化集成', () => {
   let tmpDir: string;
+
+  it('同工具淘汰取最新轮，保存中新增轮次不随旧批清除', async () => {
+    const rec = new DelegateRecorder(tmpDir);
+    const p = new DelegatePersistence({ storage: rec.ports('owner'), getJobs: () => [], warn: vi.fn(),
+      getPending: () => [], getUnread: () => [], getProtectedConvIds: () => new Set(), persistDebounceMs: 0 });
+    const evict = (startedAt: number) => p.upsertEvictedIndex(fakeJob({ toolUseId: 'same', startedAt, endedAt: startedAt + 1 }));
+    evict(1);
+    evict(5);
+    evict(3);
+    p.schedulePersist(true);
+    evict(7);
+    await p.flushPersist();
+    expect((await rec.readIndex('owner'))[0]?.startedAt).toBe(5);
+    p.schedulePersist(true);
+    await p.flushPersist();
+    expect((await rec.readIndex('owner'))[0]?.startedAt).toBe(7);
+  });
+
+  it.each([['jobs', 101], ['history', 101], ['jobs', 500], ['history', 500]] as const)(
+    '%s 连续回滚 %i 次后保留全部淘汰历史', async (table, count) => {
+      const rec = new DelegateRecorder(tmpDir);
+      const current: PersistableJob[] = [];
+      const p = new DelegatePersistence({ storage: rec.ports('owner'), getJobs: () => current, warn: vi.fn(),
+        getPending: () => [], getUnread: () => [], getProtectedConvIds: () => new Set(), persistDebounceMs: 0 });
+      const save = async () => { p.schedulePersist(true); await p.flushPersist(); };
+      const db = rec['store']['db'];
+      db.exec(`CREATE TRIGGER broken BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT,'rollback'); END`);
+      for (let i = 0; i < count; i++) {
+        current.push(fakeJob({ conversationId: `c${i}`, toolUseId: `t${i}`, endedAt: i + 1001 }));
+        if (current.length > MAX_JOBS) p.upsertEvictedIndex(current.shift()!);
+        await save();
+      }
+      expect(rec.readJobs('owner')).toBeNull();
+      db.exec('DROP TRIGGER broken');
+      await save();
+      expect(rec.readJobs('owner')?.jobs).toHaveLength(MAX_JOBS);
+      expect(new Set((await rec.readIndex('owner')).map(e => e.toolUseId))).toEqual(new Set(Array.from({ length: count }, (_, i) => `t${i}`)));
+    }, 30000);
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-persist-test-'));
@@ -406,7 +442,8 @@ describe('DelegateJobs 持久化集成', () => {
 
   it('计数假存储：标准操作序列的写入次数符合预期（防抖合并生效）', async () => {
     let saveCalls = 0;
-    let upsertIndexCalls = 0;
+    const indexed: string[] = [];
+    const rec = new DelegateRecorder(tmpDir);
     let saveIdCalls = 0;
     const finished: DelegateNotification[] = [];
 
@@ -429,9 +466,13 @@ describe('DelegateJobs 持久化集成', () => {
         readId: async () => null,
       },
       persist: {
-        save: async () => { saveCalls++; },
+        save: async (data, commit) => {
+          saveCalls++;
+          const saved = rec.saveJobs('owner', data, commit);
+          indexed.push(rec['store'].index('owner')[0]!.state);
+          await saved;
+        },
         load: () => null,
-        upsertIndex: async () => { upsertIndexCalls++; },
       },
     });
 
@@ -464,8 +505,7 @@ describe('DelegateJobs 持久化集成', () => {
     // 预期：start(1) + finish/endGen(1) + notify(1) + ackNotification(1) + toolResult(1) = 5 次
     // 6 次工具调用被防抖定时器合并且被紧随的立即写吸收，不会多出 6 次写盘
     expect(saveCalls).toBe(5);
-    // indexSnapshot 仅在 state 变化时变更（running -> done），共 2 次 upsertIndex
-    expect(upsertIndexCalls).toBe(2);
+    expect(indexed).toEqual(['running', 'done', 'done', 'done', 'done']);
     expect(saveIdCalls).toBe(2);
   });
 
@@ -489,11 +529,10 @@ describe('DelegateJobs 持久化集成', () => {
       git: async () => '',
       now: () => (clock += 10),
       persist: {
-        save: async () => {},
-        load: () => null,
-        upsertIndex: async (entries) => {
-          if (entries.length === 1) evictedIndex.push(entries[0]!);
+        save: async (data, commit) => {
+          evictedIndex.push(...commit.evicted!.filter(e => !data.jobs.some(j => j.toolUseId === e.toolUseId)));
         },
+        load: () => null,
       },
     });
     const ctx = makeCtx(tmpDir, backend);

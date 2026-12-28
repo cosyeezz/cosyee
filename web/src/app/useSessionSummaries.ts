@@ -6,7 +6,7 @@ import { samePath } from '../ui/sidebar/sidebarUtil';
 export const pathKey = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
 const directory = (dir: string) => `dir:${pathKey(dir)}`;
 type Patch = Partial<Omit<SessionSummary, 'id' | 'cwd'>>;
-type Entry = { summary: SessionSummary; snapshot: number; fields?: Map<keyof Patch, number> };
+type Entry = { summary: SessionSummary; snapshot: number; listed?: number; fields?: Map<keyof Patch, number> };
 type Index = { entries: Map<string, Entry>; lists: Map<string, string[]> };
 export const emptyIndex = (): Index => ({ entries: new Map(), lists: new Map() });
 
@@ -32,7 +32,7 @@ function newer(prev: Entry | undefined, summary: SessionSummary, seq: number): E
       else fields.delete(key);
     }
   }
-  return { summary: sameData(prev.summary, summary) ? prev.summary : summary, snapshot: seq, fields: fields?.size ? fields : undefined };
+  return { summary: sameData(prev.summary, summary) ? prev.summary : summary, listed: prev.listed, snapshot: seq, fields: fields?.size ? fields : undefined };
 }
 
 // 单条通知只更新已有行，不猜测目录、置顶或阶段列表的成员资格。
@@ -64,17 +64,18 @@ export function applyItems(state: Index, items: SessionSummary[], ticket: number
   return entries ? { ...state, entries } : state;
 }
 
-export function replaceList(state: Index, key: string, rows: SessionSummary[] | null, seq: number): Index {
+export function replaceList(state: Index, key: string, rows: SessionSummary[] | null, seq: number, buffered?: ReadonlyMap<string, Entry>): Index {
   const lists = new Map(state.lists);
   const entries = new Map(state.entries);
   const ids = new Set<string>();
   const moved = new Set<string>();
   for (const row of rows ?? []) {
     const prev = entries.get(row.id);
-    const next = newer(prev, row, seq);
-    if (key.startsWith('dir:') && prev === next && directory(next.summary.cwd) !== key) continue;
+    const update = buffered?.get(row.id);
+    const next = update && update.snapshot > seq ? newer(prev, update.summary, update.snapshot) : newer(prev, row, seq);
+    if (key.startsWith('dir:') && next.snapshot > seq && directory(next.summary.cwd) !== key) continue;
     if (prev && !samePath(prev.summary.cwd, next.summary.cwd)) moved.add(directory(prev.summary.cwd));
-    entries.set(row.id, next);
+    entries.set(row.id, key !== 'opened' && seq > (next.listed ?? 0) ? { ...next, listed: seq } : next);
     ids.add(row.id);
   }
   if (rows) lists.set(key, [...ids]);
@@ -99,7 +100,7 @@ export function project(state: Index, keys: string[]) {
 }
 
 export function useSessionSummaries(cwd: string | null, workspaces: Workspace[], collabDir: string | null,
-  wsLoaded: boolean, connected: boolean, flash: (message: string) => void, stageId: string | undefined) {
+  wsLoaded: boolean, connected: boolean, flash: (message: string) => void) {
   const [state, setState] = useState(emptyIndex);
   // 启动恢复和连续 WS 事件会在 React 提交前读取刚写入的摘要。
   const latest = useRef(state);
@@ -109,7 +110,9 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     setState(next);
   }, []);
   const seq = useRef(0);
-  const pending = useRef(new Map<string, number>());
+  const pending = useRef(new Map<string, { ticket: number; removed?: Set<string> }>());
+  const buffered = useRef(new Map<string, Entry>());
+  const beginDelete = useCallback(() => ++seq.current, []);
   const inflight = useRef(new Map<string, Promise<void>>());
   const [pinsLoaded, setPinsLoaded] = useState(false);
   const sessionsFor = useRef<string | null>(null);
@@ -127,49 +130,54 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     for (const key of keys) {
       if (!key.startsWith('dir:') || dirs.has(key)) continue;
       pending.current.delete(key);
+      if (!pending.current.size) buffered.current.clear();
       inflight.current.delete(key);
       commit(replaceList(latest.current, key, null, ++seq.current));
     }
   }, [dirs, wsLoaded, commit]);
 
   // 单查先于阶段列表返回时，由打开的阶段视图暂时引用这一行。
-  const stageRequest = useRef(0);
-  useEffect(() => {
+  const retainOpened = useCallback((stageId?: string) => {
     const opened = latest.current.lists.get('opened')?.[0];
     if (opened && opened !== stageId) commit(replaceList(latest.current, 'opened', null, ++seq.current));
-  }, [stageId, commit]);
-  const removed = useRef(new Map<string, number>());
-  const removeSessions = useCallback((ids: string[]) => {
-    if (!ids.length) return;
-    // 不作废无关列表的在途请求，只过滤删除之前发出的请求中的旧行。
-    if (pending.current.size) for (const id of ids) removed.current.set(id, ++seq.current);
-    if (stageId && ids.includes(stageId)) stageRequest.current = ++seq.current;
-    const gone = new Set(ids);
+  }, [commit]);
+  const removeSessions = useCallback((ids: string[], ticket: number) => {
+    // 只有删除后发起的列表确认了成员资格，才说明这条会话已恢复。
+    const gone = new Set(ids.filter(id => (latest.current.entries.get(id)?.listed ?? 0) < ticket));
+    if (!gone.size) return gone;
+    // 单查不能确认成员资格，删除应答前发出的单查都要过滤。
+    for (const [key, request] of pending.current) {
+      if (key !== 'opened' && request.ticket >= ticket) continue;
+      request.removed ??= new Set();
+      for (const id of gone) request.removed.add(id);
+    }
     const entries = new Map(latest.current.entries);
     for (const id of gone) entries.delete(id);
     const lists = new Map(latest.current.lists);
     for (const [key, list] of lists) lists.set(key, list.filter(id => !gone.has(id)));
     commit({ entries, lists });
-  }, [commit, stageId]);
+    return gone;
+  }, [commit]);
 
   const load = useCallback(async (key: string, read: () => Promise<SessionSummary[]>, dir?: string) => {
     const ticket = ++seq.current;
-    pending.current.set(key, ticket);
+    const request: { ticket: number; removed?: Set<string> } = { ticket };
+    pending.current.set(key, request);
     try {
       const rows = await read();
-      if (pending.current.get(key) !== ticket) return;
+      if (pending.current.get(key) !== request) return;
       if (dir && samePath(env.current.cwd, dir)) sessionsFor.current = dir;
-      const filtered = removed.current.size ? rows.filter(r => (removed.current.get(r.id) ?? 0) < ticket) : rows;
-      commit(replaceList(latest.current, key, filtered, ticket));
+      const filtered = request.removed ? rows.filter(r => !request.removed!.has(r.id)) : rows;
+      commit(replaceList(latest.current, key, filtered, ticket, buffered.current));
     } catch (e) {
-      if (pending.current.get(key) !== ticket || isTransientDisconnectError(e, env.current.connected)) return;
+      if (pending.current.get(key) !== request || isTransientDisconnectError(e, env.current.connected)) return;
       const error = e instanceof Error ? e.message : String(e);
       if (dir && samePath(env.current.cwd, dir)) env.current.flash(`读取会话列表失败：${error}`);
       if (key === 'pins') env.current.flash(`读取置顶失败：${error}`);
     } finally {
-      if (pending.current.get(key) === ticket) {
+      if (pending.current.get(key) === request) {
         pending.current.delete(key);
-        if (!pending.current.size) removed.current.clear();
+        if (!pending.current.size) buffered.current.clear();
         inflight.current.delete(key);
         if (key === 'pins') setPinsLoaded(true);
       }
@@ -185,18 +193,26 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const loadPins = useCallback(() => load('pins', api.pins), [load]);
   const loadStageSessions = useCallback(() => { void load('stage', async () => (await api.evolveSkillOptSessions()).sessions); }, [load]);
   const cursor = useRef<{ epoch: string; seq: number } | null>(null);
+  const cancelStage = useCallback(() => {
+    pending.current.delete('opened');
+    if (!pending.current.size) buffered.current.clear();
+  }, []);
   const resetRequests = useCallback(() => {
     pending.current.clear();
     inflight.current.clear();
-    removed.current.clear();
-    stageRequest.current = ++seq.current;
-  }, []);
+    cancelStage();
+  }, [cancelStage]);
   const receive = useCallback((frame: SessionsChanged) => {
     const last = cursor.current;
     if (last?.epoch === frame.epoch && last.seq >= frame.seq) return 'old';
     cursor.current = { epoch: frame.epoch, seq: frame.seq };
     if (last && last.epoch !== frame.epoch) return 'reset';
-    commit(applyItems(latest.current, frame.items, ++seq.current));
+    const ticket = ++seq.current;
+    // 仅在列表请求在途时暂存；列表响应确认成员后才能挂入索引。
+    if (pending.current.size) for (const row of frame.items) {
+      buffered.current.set(row.id, { summary: row, snapshot: ticket });
+    }
+    commit(applyItems(latest.current, frame.items, ticket));
     return 'accepted';
   }, [commit]);
   const preloaded = useCallback((dir: string) => {
@@ -211,6 +227,9 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     if (!hit()) await (inflight.current.get(key) ?? loadSessions(dir));
     return hit() ?? null;
   }, [loadSessions]);
+  // 用于异步操作落地时选下一项；与渲染投影共用索引，包含本批刚写入的顺序和成员。
+  const readPins = useCallback(() => project(latest.current, ['pins']), []);
+  const readSessions = useCallback((dir: string | null) => dir ? project(latest.current, [directory(dir)]) : [], []);
   const readSummary = useCallback((id: string) => latest.current.entries.get(id)?.summary, []);
   const patchSummary = useCallback((id: string, patch: Patch) => {
     const ticket = ++seq.current;
@@ -226,19 +245,30 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
       if (latest.current.entries.get(id)?.fields?.get(key) === ticket) patchSummary(id, { [key]: previous });
     };
   }, [patchSummary]);
-  const loadStage = useCallback(async (id: string) => {
+  const loadStage = useCallback(async (id: string, apply: (cwd: string, summary: SessionSummary | null) => void) => {
     const ticket = ++seq.current;
-    stageRequest.current = ticket;
-    const result = await api.evolveSkillOptSession(id);
-    if (!result?.cwd || stageRequest.current !== ticket) return null;
-    if (result.summary) commit(replaceList(latest.current, 'opened', [result.summary], ticket));
-    const summary = readSummary(id) ?? null;
-    return { cwd: summary?.cwd ?? result.cwd, summary };
-  }, [commit, readSummary]);
+    const request: { ticket: number; removed?: Set<string> } = { ticket };
+    pending.current.set('opened', request);
+    try {
+      const result = await api.evolveSkillOptSession(id);
+      if (!result?.cwd || pending.current.get('opened') !== request || request.removed?.has(id)) return;
+      if (result.summary) commit(replaceList(latest.current, 'opened', [result.summary], ticket, buffered.current));
+      const summary = readSummary(id) ?? null;
+      const cwd = summary?.cwd ?? result.cwd;
+      // 核验和落地之间不能再让出微任务，否则删除确认会插入两者之间。
+      apply(cwd, summary);
+    } catch (e) {
+      if (pending.current.get('opened') !== request || request.removed?.has(id)) return;
+      throw e;
+    } finally {
+      if (pending.current.get('opened') === request) cancelStage();
+    }
+  }, [commit, readSummary, cancelStage]);
   const findSession = useCallback((id: string) => state.entries.get(id)?.summary, [state]);
   const sessions = useMemo(() => project(state, cwd ? [directory(cwd)] : []), [state, cwd]);
   const allSessions = useMemo(() => project(state, [...dirs, 'stage']), [state, dirs]);
   const pins = useMemo(() => project(state, ['pins']), [state]);
   return { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    receive, resetRequests, loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions };
+    receive, resetRequests, loadStageSessions, loadStage, cancelStage, retainOpened, findSession, readSummary, readPins, readSessions,
+    patchSummary, optimistic, beginDelete, removeSessions };
 }

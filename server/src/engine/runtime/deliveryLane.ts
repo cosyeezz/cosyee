@@ -39,7 +39,7 @@ export abstract class DeliveryLane {
   abstract accept(message: { sessionId: string; messageId: string; text: string; mode: QueueMode;
     config?: SessionConfig; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; auto?: true; external?: boolean
   }): Promise<{ duplicate: boolean }>;
-  abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult>;
+  abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean | 'compact', retry?: string): Promise<SendResult>;
   abstract sendQueued(id: string, messageId: string, port: EnginePort): Promise<SendResult>;
   abstract cancel(id: string, messageId: string): Promise<{ ok: boolean; text?: string }>;
   abstract sendNow(id: string, messageId: string): Promise<{ ok: boolean; error?: string }>;
@@ -52,6 +52,8 @@ export abstract class DeliveryLane {
   abstract releaseSync(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): void;
   abstract resumeQueue(id: string, port: EnginePort): Promise<void>;
   abstract invalidateRecovery(id: string): void;
+  abstract isolate(id: string): void;
+  abstract isIsolated(id: string): boolean;
   abstract hold(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract clearHoldSync(id: string, reason: 'compact'): void;
@@ -111,7 +113,7 @@ export abstract class DeliveryLane {
       if (!options.ready() || !available() || this.store.receipts.hasPending(sessionId)) return;
       // 只授权准备开始时的完整批次；预留写锁内再核对顺序及原文。
       const tail = options.origin.kind === 'interrupted' ? this.store.deliveryPrefix(sessionId, -1) : [];
-      const separate = options.origin.kind === 'interrupted' && options.separateTail;
+      const separate = options.origin.kind === 'interrupted' && (options.separateTail || tail.some(m => m.source === 'peer'));
       const batch = separate ? [] : tail;
       const prepared = await options.prepare();
       if (this.systemHeads.get(sessionId) !== token || prepared === undefined || !available() || !options.ready(prepared) || !available()

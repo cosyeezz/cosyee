@@ -143,6 +143,8 @@ export interface DelegateBackendsOptions {
     useAccount(id: string): { release(): void } | null;
   };
   readId?(taskId: string, caller: string): Promise<LegacyBinding | null>;
+  owns?(caller: string, taskId: string): boolean;
+  boundDelegate?(sessionId: string): boolean;
   /** 宿主可选注入的会话进程查询（缺省时读取 EngineSession.processInfo） */
   processInfo?(session: EngineSession): DelegateProcessInfo | null | undefined;
   /** 等待同一会话在途 close 完成的上限；默认与 DelegateJobs.prevRunWaitMs 一致。 */
@@ -831,7 +833,7 @@ function runWatchdog(initial: ReturnType<typeof hostPolicy>['watchdog'], session
       if (state.compaction?.phase === 'running' || state.requests.some(r => !r.stale)) return arm();
       const desc = tool ? '有工具调用一直没结束，30 分钟内' : progress ? '10 分钟内' : '120s 内';
       expire(pi && !tool ? 'Pi 超过 15 分钟没有输出，已停止'
-        : `委派任务无响应（${desc}没有任何输出），可以用 conversation_id 重试`);
+        : `委派任务无响应（${desc}没有任何输出），仅可在创建该委派的主会话中用 conversation_id 重试`);
     }, ms);
     timer.unref?.();
   }
@@ -1054,14 +1056,26 @@ export class GenericDelegateBackend implements DelegateBackend {
     return cached ? structuredClone(cached) : null;
   }
 
+  private requireOwner(o: { sessionId?: string; taskId?: string; parentSessionId?: string }) {
+    if (o.parentSessionId ? !o.taskId || !this.options.owns?.(o.parentSessionId, o.taskId)
+      : o.sessionId && this.options.boundDelegate?.(o.sessionId)) throw new BackendError('委派不存在');
+  }
+
   private async resume(o: { sessionId: string; accountId?: string; cwd: string; taskId?: string; parentSessionId?: string;
     legacy?: BackendRunOptions['legacy'] }) {
-    const load = () => resumeSession(this.registry, o.sessionId, { type: this.id, accountId: o.accountId }, 'delegate');
+    const load = async () => {
+      this.requireOwner(o);
+      const binding = await resumeSession(this.registry, o.sessionId, { type: this.id, accountId: o.accountId }, 'delegate');
+      const parent = binding.info.parent;
+      this.requireOwner(o);
+      if (parent?.sessionId !== o.parentSessionId || (o.parentSessionId && parent?.taskId !== o.taskId)) throw new BackendError('委派不存在');
+      return binding;
+    };
     try { return await load(); } catch (error) {
       if (!(error instanceof EngineFault) || error.error.code !== 'SESSION_NOT_FOUND') throw error;
       const parent = parentOf(o);
       const legacy = o.legacy;
-      if (legacy) {
+      if (legacy && !o.parentSessionId) {
         if (legacy.backend !== this.id || legacy.sessionId !== o.sessionId || legacy.cwd !== o.cwd ||
             (o.accountId && (legacy.accountId ?? 'default') !== o.accountId)) throw error;
         return adopting.run({ ...legacy, parent }, load);
@@ -1089,7 +1103,6 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (this.busy.has(sessionId)) return { ok: false, reason: '委派会话正在执行' };
     this.busy.set(sessionId, fromAccountId);
     let session: EngineSession | undefined;
-    let releaseSource: (() => void) | undefined;
     try {
       const generation = this.requireAvailable();
       await this.closing.get(sessionId);
@@ -1100,16 +1113,16 @@ export class GenericDelegateBackend implements DelegateBackend {
         return { ok: false, reason: '委派会话绑定已变化' };
       }
       session = binding.session;
-      if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
       this.requireAvailable(generation);
       const scope = this.host.spawn === 'sdk' ? delegateLaunch.getStore() : undefined;
       if (scope) scope.model = info.model;
+      this.requireOwner(o);
       if (info.account.accountId !== toAccountId) await configure(session, { account: { ...info.account, accountId: toAccountId } });
+      this.requireOwner(o);
       return { ok: true, sessionId };
     } catch (error) {
       return { ok: false, reason: errorMessageOf(error) };
     } finally {
-      releaseSource?.();
       await session?.close().catch(() => {});
       this.busy.delete(sessionId);
     }
@@ -1179,7 +1192,6 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (this.busy.has(o.sessionId)) return { ok: false, detail: '会话正在执行中，无法压缩' };
 
     let binding: Awaited<ReturnType<typeof resumeSession>> | undefined;
-    let releaseSource: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     let stopped = false;
@@ -1211,7 +1223,6 @@ export class GenericDelegateBackend implements DelegateBackend {
       }
       this.requireAvailable(generation);
       const { session, info } = binding;
-      if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
       const sid = info.sessionId;
       const aid = info.account.accountId;
       if (info.cwd !== o.cwd) return { ok: false, detail: '委派续接目录不一致' };
@@ -1339,7 +1350,6 @@ export class GenericDelegateBackend implements DelegateBackend {
     } finally {
       clearTimeout(timer);
       o.signal.removeEventListener('abort', onOuterAbort);
-      releaseSource?.();
       try {
         if (binding) {
           // 取消或超时时驱动可能仍卡在 compact，不能让串行队列里的关闭拖住返回。
@@ -1490,7 +1500,6 @@ export class GenericDelegateBackend implements DelegateBackend {
     };
     o.signal.addEventListener('abort', onAbort, { once: true });
     let session: EngineSession | undefined;
-    let releaseSource: (() => void) | undefined;
     let info: EngineSessionInfo | undefined;
     let activeId: string | undefined;
     const nextReadOnly = !!(o.readOnly || o.agentReadOnly);
@@ -1528,7 +1537,6 @@ export class GenericDelegateBackend implements DelegateBackend {
         this.requireAvailable(generation);
         const binding = await opening(this.resume({ ...o, sessionId: o.sessionId }));
         session = binding.session;
-        if (o.parentSessionId) releaseSource = session.overrideLaunchParent?.(o.parentSessionId);
         info = binding.info;
         this.requireAvailable(generation);
         if (info.cwd !== o.cwd) {
@@ -1556,6 +1564,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         }
       } else {
         const resources = this.resourcesFor(o, false);
+        this.requireOwner(o);
         const binding = await opening(withOpenSignal(o.signal, () => openSession(this.registry, {
           type: this.id,
           accountId: o.routeAccountId,
@@ -1590,6 +1599,7 @@ export class GenericDelegateBackend implements DelegateBackend {
         }
       };
       if (stopped || o.signal.aborted) throw new BackendError('已取消', sid, aid);
+      this.requireOwner(o);
       if (!stopped) withoutDirectScope(() => o.onSession?.(sid, aid));
       syncProcess();
       let model = info.model;
@@ -1670,6 +1680,7 @@ export class GenericDelegateBackend implements DelegateBackend {
           : o.prompt;
       turnMessageId = o.messageId ?? randomUUID();
       const turnPromise = raceAbort(Promise.race([expired, (async (): Promise<BackendResult> => {
+        this.requireOwner(o);
         const turn = await runTurn({ session: session!, info: info! }, {
           messageId: turnMessageId!,
           content: [{ type: 'text', text: turnText }],
@@ -1716,7 +1727,6 @@ export class GenericDelegateBackend implements DelegateBackend {
     } finally {
       watchdog?.dispose();
       o.signal.removeEventListener('abort', onAbort);
-      releaseSource?.();
       if (activeId) {
         if (session && this.active.get(activeId) === session) this.active.delete(activeId);
         this.activeRuns.delete(activeId);

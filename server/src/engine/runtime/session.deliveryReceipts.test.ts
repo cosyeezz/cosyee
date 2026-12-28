@@ -892,6 +892,21 @@ it('立即发送会打断当前回合并优先投递这一条，其余排队消�
   } finally { await h.dispose(); }
 });
 
+it('压缩暂扣只放行压缩自己的系统插话，普通通知在预留前拒绝', async () => {
+  const h = await open(database(), []);
+  try {
+    const { live } = await startForSteer(h);
+    live.steer = vi.fn(async () => {});
+    await h.s.registry.mailbox.hold('s', 'compact');
+    await expect(h.s.sendSteer({ ...msg('notice'), source: 'system' }))
+      .rejects.toMatchObject({ code: 'CONFLICT', message: '消息暂扣中' });
+    expect(reserved(h)).toEqual([]);
+    await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' }, 'compact'))
+      .resolves.toMatchObject({ state: 'steered' });
+    expect(live.steer).toHaveBeenCalledOnce();
+  } finally { await h.dispose(); }
+});
+
 it.each(['回合结束', '进程退出'])('限本轮插话和预留同事务，未确认时%s不能续投', async end => {
   const file = database();
   const h = await open(file, []);
@@ -914,8 +929,9 @@ it.each(['回合结束', '进程退出'])('限本轮插话和预留同事务，�
     const lane = h.s.registry.mailbox;
     await lane.hold('s', 'compact');
     await expect(h.s.sendSteer(msg('ordinary'))).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(h.s.sendSteer({ ...msg('notice'), source: 'system' })).rejects.toMatchObject({ code: 'CONFLICT' });
     await lane.hold('s', 'switch');
-    await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' }, 'compact')).rejects.toMatchObject({ code: 'CONFLICT' });
     expect(h.store.pending('s')).toEqual([]);
     await lane.release('s', 'switch');
     await lane.release('s', 'compact');
@@ -1020,7 +1036,9 @@ it('同轮两次插话返回不等于消费，活跃占用不可重发，明确�
     expect(h.db.prepare("SELECT state FROM delivery_receipts WHERE s='s' AND id='two'").get()).toEqual({ state: 'withdrawn' });
     expect(h.db.prepare("SELECT json_extract(data,'$.uuid') AS id FROM frames WHERE s='s'").all()).toEqual([{ id: 'base' }]);
     h.emit({ kind: 'steer.consumed', data: { messageId: 'two' } });
+    expect(h.s.state().turn?.messageIds).toEqual(['base']);
     h.emit({ kind: 'steer.consumed', data: { messageId: 'one' } });
+    expect(h.s.state().turn).toMatchObject({ messageIds: ['base'], consumedSteerIds: ['one'] });
     expect(reserved(h)).toEqual([]);
     expect(h.s.store.pending('s')).toEqual([]);
     expect(h.s.state().queue).toEqual([]);

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_SUBAGENTS, DELEGATE_ROUTE_SUBTYPE, delegateRouteOf, type DelegateModelList, type SubagentAvailability, type SubagentConfig } from '@cosyee/shared';
 import type { Json } from './engine/shared/jsonLines.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
-import { DelegateJobs } from './delegate/jobs.js';
+import { DelegateJobs } from './delegate/jobsFixture.js';
 import type { DelegateCtx, DelegateRouteChoice } from './delegate/jobTypes.js';
 import { DELEGATE_WARN_SUBTYPE } from './delegate/mcp.js';
 import { type DelegateIdRecord, DelegateRecorder } from './delegate/recordFixture.js';

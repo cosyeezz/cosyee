@@ -265,6 +265,7 @@ function applyDelegateEntry(sub: ActivitySubagent, entry: DelegateIndexEntry): A
     title: sub.title || entry.description || entry.agent || 'Agent',
     ...(sub.subagentType || entry.agent ? { subagentType: sub.subagentType || entry.agent } : {}),
     status: mapped.status,
+    owned: true,
   };
   if (mapped.delegateState) next.delegateState = mapped.delegateState;
   else delete next.delegateState;
@@ -581,14 +582,14 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
             const sub: ActivitySubagent = {
               toolUseId: id,
               title,
-              ...(subagentType ? { subagentType } : {}),
-              ...(delegate ? { delegate: true } : {}),
               status: 'running',
-              ...(model ? { model } : {}),
-              ...(effort ? { effort } : {}),
-              ...(at > 0 ? { startedAt: at } : {}),
               turn: curTurn,
             };
+            if (subagentType) sub.subagentType = subagentType;
+            if (delegate) sub.delegate = true;
+            if (model) sub.model = model;
+            if (effort) sub.effort = effort;
+            if (at > 0) sub.startedAt = at;
             subagents.push(sub);
             subByToolId.set(id, sub);
             curTurnSubs.push(sub);
@@ -703,6 +704,13 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
     if (!sub.delegate) continue;
     const entry = delegateByToolId.get(sub.toolUseId);
     if (entry) subagents[i] = applyDelegateEntry(sub, entry);
+    else {
+      // 本次扫描新建的行，不复制整份历史。实时覆盖仍需保留缓存原件。
+      sub.owned = false;
+      sub.status = 'done';
+      sub.delegateState = 'stopped';
+      sub.background = false;
+    }
   }
 
   // 生成扁平 MCP 调用列表（按首次出现的 server → tool 顺序）
@@ -826,27 +834,6 @@ export class SessionActivityService {
     return chain;
   }
 
-  private async indexMtimeSig(chain: readonly string[]): Promise<string> {
-    if (!this.deps.delegateRecord) return '0';
-    const mtimes = await Promise.all(chain.map((sid) => this.deps.delegateRecord!.indexMtime(sid)));
-    return mtimes.join(',');
-  }
-
-  private async collectDelegateIndex(chain: readonly string[]): Promise<DelegateIndexEntry[]> {
-    if (!this.deps.delegateRecord) return [];
-    const out: DelegateIndexEntry[] = [];
-    const seen = new Set<string>();
-    for (const sid of chain) {
-      const entries = await this.deps.delegateRecord.readIndex(sid);
-      for (const e of entries) {
-        if (seen.has(e.toolUseId)) continue;
-        seen.add(e.toolUseId);
-        out.push(e);
-      }
-    }
-    return out;
-  }
-
   async get(id: string, cwd: string): Promise<SessionActivity> {
     const { activity } = await this.entry(id, cwd);
     return overlayLiveDelegates(activity, this.deps.liveDelegateIndex?.(id) ?? []);
@@ -869,7 +856,7 @@ export class SessionActivityService {
 
     const historyVersion = `${HISTORY_FORMAT}.${st.size}.${st.mtimeMs}`;
     const chain = this.forkChain(id);
-    const indexSig = await this.indexMtimeSig(chain);
+    const indexSig = String(await this.deps.delegateRecord?.indexMtime(id) ?? 0);
     const cacheKey = `${historyVersion}|${indexSig}`;
 
     const hit = this.cache.get(loc.file);
@@ -887,18 +874,25 @@ export class SessionActivityService {
       const readMain = this.deps.sessions.parsedHistory
         ? this.deps.sessions.parsedHistory(loc.file, st)
         : readParsedMainFile(loc.file);
-      const [parsed, nativeTargets, delegateIndex] = await Promise.all([
+      const [parsed, nativeTargets, initialIndex] = await Promise.all([
         readMain,
         collectNativeSubagents(loc, chain),
-        this.collectDelegateIndex(chain),
+        this.deps.delegateRecord?.readIndex(id) ?? [],
       ]);
       const nativeSubagents = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId }) =>
         readNativeSubagentData(subDir, agentId),
       );
-      // 若 readIndex 刚刚触发了旧会话的一次性回填，重取 indexMtime 确保下次请求直接命中缓存
-      const finalIndexSig = await this.indexMtimeSig(chain);
-      const finalCacheKey = `${historyVersion}|${finalIndexSig}`;
-      const version = `${historyVersion}.${finalIndexSig}`;
+      // 回填或并发保存可能跨过本次读取。只重读一次，仍在变化则不缓存。
+      let delegateIndex = initialIndex;
+      let before = indexSig;
+      let finalIndexSig = String(await this.deps.delegateRecord?.indexMtime(id) ?? 0);
+      if (before !== finalIndexSig) {
+        before = finalIndexSig;
+        delegateIndex = await this.deps.delegateRecord?.readIndex(id) ?? [];
+        finalIndexSig = String(await this.deps.delegateRecord?.indexMtime(id) ?? 0);
+      }
+      const finalCacheKey = `${historyVersion}|${before}`;
+      const version = `${historyVersion}.${before}`;
       const skillBodies = new Map<string, SkillContent>();
       const activity = computeSessionActivity(parsed, {
         skillBodies,
@@ -906,8 +900,9 @@ export class SessionActivityService {
         nativeSubagents,
         delegateIndex,
       });
-      this.cache.delete(loc.file);
       const entry = { cacheKey: finalCacheKey, activity, skillBodies };
+      if (before !== finalIndexSig) return entry;
+      this.cache.delete(loc.file);
       this.cache.set(loc.file, entry);
       if (this.cache.size > this.cacheMax) {
         const oldest = this.cache.keys().next().value;

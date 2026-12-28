@@ -9,6 +9,8 @@ paths:
 
 ## 概要
 
+- 续接、压缩和换号核对后端会话的父会话及任务编号，不允许通过启动参数覆盖。有父会话却缺少归属端口时拒绝启动。旧委派仅按创建会话已登记的绑定接回，各适配器在恢复旧记录时保留这份父身份；启动、迁移等待后重新核对。无父会话的旧定时任务可继续自己的记录，不能接管已绑定的委派。
+
 - Claude 委派流翻译、压缩边界、模型映射与启动策略在 `engine/host/claudeDelegateProtocol.ts`，本地后端与远程委派共用 `ClaudeStreamTranslator`。Pi 模型列表直接走 `engine/adapters/pi/levels.ts` 的 `parsePiModelList`；CodeBuddy 走 `engine/adapters/acp/driver.ts` 的 `parseModels`，保留协议返回的多档顺序和描述。账号引用与登录状态类型由 `accounts/{codex,pi,kirocli-env}.ts` 各自维护，探测模型输入在 `accounts/reset-probe.ts`。
 
 - replyCheck.ts 在无工具调用的短回答中识别 model not found、unknown model、unsupported model 等开头的报错。普通模型不存在按 fatal 处理，[agy 模型未就绪](agy.md)可重试。

@@ -141,7 +141,7 @@ describe.each(ACP_ENGINES)('%s 作主代理', engine => {
     f.emit({ kind: 'background', data: { tasks: [{ taskId: 'job', state: 'running' }] } });
     h.manager.handle({ send(message) {
       if (message.t === 'error') h.errors.push(message.message);
-    } }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '/compact', config: CONFIG,
+    } }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '/compact',
       id: crypto.randomUUID(), mode: 'later', isNew: false });
     await until(() => h.errors.length || f!.compacts.length);
     if (engine === 'dsh') {

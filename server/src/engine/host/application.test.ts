@@ -42,7 +42,7 @@ function fixture(withConfig = false, openMailbox = false, now?: () => number) {
   const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
   const database = join(dir, 'saved.sqlite');
   const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
-  const pins = now ? new Pins(store, { now, hasStatus: sid => !!dots.dot(sid) }) : undefined;
+  const pins = now ? new Pins(store, { now, hasStatus: sid => !!dots.dot(sid), isPeer: sid => !!sessionStore.peer(sid) }) : undefined;
   const manager = new Manager({
     dual, sessionStore, dots, stops, pins, ...testSessionPorts(dots),
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
@@ -51,6 +51,115 @@ function fixture(withConfig = false, openMailbox = false, now?: () => number) {
   return { manager, dir, dual, database, engines, sessionStore, options, stops, dots, pins, state: store };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
+
+it('订阅清除未读时即使没有置顶监听也通知对应会话', async () => {
+  const { manager, dots, dual } = fixture(true, true);
+  try {
+    dots.markUnread(id);
+    const change = vi.spyOn(manager.changes, 'session');
+    await manager.handle({ send: vi.fn() }, { t: 'subscribe', sessionId: id });
+    expect(change.mock.calls.map(([sid]) => sid)).toContain(id);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it('改名后标脏，关闭取消未发通知', async () => {
+  const { manager, dir, dual } = fixture(true, true);
+  const change = vi.spyOn(manager.changes, 'session');
+  const publish = vi.fn();
+  manager.addClient({ send: publish });
+  try {
+    await manager['autoTitle']!.manual(id, dir, '新标题');
+    expect(change).toHaveBeenCalledWith(id, dir);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+  manager.changes.flush();
+  expect(publish.mock.calls.filter(([f]) => f.t === 'sessions.changed')).toEqual([]);
+});
+
+it('全局排空开始、撤销各刷新一次已列目录，仅 hold 不刷新', async () => {
+  const { manager, dir, dual } = fixture(true, true);
+  try {
+    for (const cwd of [dir, dir, join(dir, 'other')]) await manager['sessions'].list(cwd);
+    const change = vi.spyOn(manager.changes, 'structure');
+    const scopes = vi.spyOn(manager.changes, 'scope');
+    manager.coordinator.setHoldForRestart(true); manager.coordinator.cancelDrainSessions();
+    expect(change).not.toHaveBeenCalled();
+    await manager.coordinator.drainSessions();
+    await manager.coordinator.drainSessions();
+    manager.coordinator.cancelDrainSessions(); manager.coordinator.cancelDrainSessions();
+    expect.soft(scopes.mock.calls).toEqual([['pins', 'stage'], ['pins', 'stage']]);
+    expect(change.mock.calls).toEqual([[dir], [join(dir, 'other')], [dir], [join(dir, 'other')]]);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['创建参数', '登记来源'])('对端来源从%s进入时通知自动置顶消失', async entry => {
+  const { manager, dir, dual, pins, sessionStore } = fixture(true, true, Date.now);
+  try {
+    const peer = { machine: 'remote', sessionId: id, title: 'origin' };
+    const msgId = '11111111-1111-4111-8111-111111111111';
+    const params = { sessionId: id, cwd: dir, text: 'peer', config, isNew: true, peer };
+    pins!.autoPin(id, dir);
+    const scope = vi.spyOn(manager.changes, 'scope');
+    vi.spyOn(manager as any, 'sendInternal').mockResolvedValue(undefined);
+    if (entry === '创建参数') await manager.entries.peer({ ...params, msgId });
+    else manager['recordPeer'](id, dir, peer);
+    expect(sessionStore.peer(id)).toMatchObject(peer);
+    expect(scope.mock.calls).toEqual([['pins']]);
+  } finally { pins!.dispose(); await manager.shutdown(); await dual.dispose(); }
+});
+
+it('对端来源仅移除自动置顶，退回草稿只刷新一次置顶占位', async () => {
+  const { manager, dir, dual, pins, sessionStore } = fixture(true, true, Date.now);
+  try {
+    const send = vi.fn();
+    manager.addClient({ send });
+    vi.spyOn(manager['sessions'], 'cachedSummary').mockImplementation(() => ({ verify: undefined,
+      read: () => ({ id, cwd: dir, phase: 'idle', title: '', lastActiveAt: 0, dot: null, pinned: null, peer: sessionStore.peer(id) ?? undefined }) }));
+    const scope = vi.spyOn(manager.changes, 'scope');
+    pins!.autoPin(id, dir);
+    const peer = { machine: 'remote', sessionId: id, title: 'origin' };
+    const changed = vi.spyOn(manager.changes, 'session');
+    manager['recordPeer'](id, dir, peer);
+    await manager.changes.flush();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'sessions.changed', items: [expect.objectContaining({ id, peer })] }));
+    expect(changed.mock.calls).toEqual([[id, dir]]);
+    changed.mockClear();
+    manager['recordPeer'](id, dir, { ...peer });
+    expect(changed).not.toHaveBeenCalled();
+    expect(scope.mock.calls).toEqual([['pins']]);
+    pins!.pin(id, dir);
+    manager['recordPeer'](id, dir, { ...peer, title: 'new' });
+    expect(scope).toHaveBeenCalledTimes(1);
+    manager['revertDraft'](id); manager['revertDraft'](id);
+    expect(scope.mock.calls).toEqual([['pins'], ['pins']]);
+  } finally { pins!.dispose(); await manager.shutdown(); await dual.dispose(); }
+});
+
+it('分叉与遗忘会话精确通知目录和集合', async () => {
+  const { manager, dir, dual, pins, sessionStore } = fixture(true, true, Date.now);
+  const child = '11111111-1111-4111-8111-111111111111';
+  try {
+    const publish = vi.fn();
+    manager.addClient({ send: publish });
+    manager['finishFork'](id, child, dir, 1234); manager.changes.flush();
+    expect(sessionStore.forkOf(child)).toMatchObject({ src: id, until: 1234 });
+    expect(sessionStore.forkOf(child)?.at).toBeGreaterThan(1234);
+    expect(publish.mock.calls.at(-1)?.[0]).toMatchObject({ dirs: [dir], scopes: ['pins'] });
+    manager.forgetSession(child); manager.changes.flush();
+    expect(publish.mock.calls.at(-1)?.[0]).toMatchObject({ dirs: [dir], scopes: ['pins', 'deleted'] });
+  } finally { pins!.dispose(); await manager.shutdown(); await dual.dispose(); }
+});
+
+it('额度压缩释放即使停止记录已变也标脏', async () => {
+  const { manager, dir, dual } = fixture(true, true);
+  try {
+    const runtime = { snapshot: {} } as Parameters<typeof manager['finishQuotaCompact']>[2];
+    manager['quotaCompacts'].set(id, runtime);
+    vi.spyOn(manager as any, 'restoreQuotaCompact').mockResolvedValue(undefined);
+    const change = vi.spyOn(manager.changes, 'session');
+    await manager['finishQuotaCompact'](id, { state: 'waiting', kind: 'rate_limit', reason: 'quota', attempts: 0, at: 1, cwd: dir }, runtime);
+    expect(change.mock.calls.map(([s]) => s)).toEqual([id]);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
 
 it.each(['pending', 'compact', 'unknown'])('冷订阅在回放之后打开本地库，恢复队列和未决提示：%s', async scenario => {
   const { manager, dual, database, stops } = fixture(true, true);
@@ -254,7 +363,7 @@ it('压缩与交接开始、阶段变化和结束不依赖运行点通知', asyn
     manager['cwdOf'].set(id, dir);
     manager.addClient({ send });
     const check = (phase: string) => {
-      expect(manager.coordinator.cachedState(id)).toBe(phase);
+      expect(manager.coordinator.state(id)).toBe(phase);
       manager.changes.flush();
       expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'sessions.changed', dirs: [dir] }));
       send.mockClear();
@@ -285,7 +394,7 @@ it('仅队列暂扣改变 phase，状态点不变也发布', async () => {
     const dot = dots.dot(id);
     await mailbox.hold(id, 'compact');
     expect(dots.dot(id)).toBe(dot);
-    expect(manager.coordinator.cachedState(id)).toBe('compacting');
+    expect(manager.coordinator.state(id)).toBe('compacting');
     manager.changes.flush();
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'sessions.changed', dirs: [dir] }));
   } finally { await manager.shutdown(); await dual.dispose(); }
@@ -424,7 +533,7 @@ it.each(['停止', '同值写停', '换轮', '待答', '换实例', '新发', '�
     if (change === '关闭') await manager.shutdown();
     if (change === '新发') {
       const client = { send: vi.fn() };
-      await manager.handle(client as never, { t: 'send', sessionId: id, id: '11111111-1111-4111-8111-111111111111', isNew: false, cwd: dir, text: '新发', config });
+      await manager.handle(client as never, { t: 'send', sessionId: id, id: '11111111-1111-4111-8111-111111111111', isNew: false, cwd: dir, text: '新发' });
       expect(dual.local.mailbox.queue(id).map(item => item.text)).toContain('新发');
     }
     finish('present');
@@ -476,7 +585,9 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
     sessionStore.setConfig(fresh, { ...config });
     await Promise.all([manager.coordinator.recovery.openMailbox(), manager.coordinator.recovery.openMailbox()]);
     expect(mailbox.gateClosed).toBe(false);
+    const structure = vi.spyOn(manager.changes, 'structure');
     await manager['sendInternal'](fresh, dir, 'new', config, { msgId: 'new', mode: 'next', isNew: true });
+    expect(structure).toHaveBeenCalledWith(dir);
     await vi.advanceTimersByTimeAsync(6000);
     expect(new Set(prepare.mock.calls.map(([sid]) => sid))).toEqual(new Set([fresh]));
     expect(mailbox.queue(id)).toMatchObject([{ id: 'old', held: 'restart' }]);
@@ -505,12 +616,11 @@ it('轮内原生压缩不独占换号：按整轮等排空，仍阻止重复压�
 });
 
 it.each(['turn', 'compact', 'native-compact', 'handoff', 'switch-account', 'drain', 'replace', '回退', '分支', 'unknown', 'quota-compact', 'purge'])(
-  'WS config 在 %s 占用时当场更新存储和进程，只有借号压缩和永久删除拒绝', async held => {
+  '协调器配置在 %s 占用时当场更新存储和进程，只有借号压缩和永久删除拒绝', async held => {
     const { manager, sessionStore, stops, dual } = fixture(true, true);
-    const setConfig = vi.fn();
-    const send = vi.fn();
+    const configureLive = vi.fn();
     const next = { ...config, model: 'opus', effort: 'high' } as const;
-    manager['runners'].set(id, { alive: true, status: held === 'turn' ? 'running' : 'idle', setConfig } as never);
+    manager['runners'].set(id, { alive: true, status: held === 'turn' ? 'running' : 'idle', configureLive } as never);
     try {
       switch (held) {
         case 'compact': manager['compactFlows'].add(id); break;
@@ -531,19 +641,18 @@ it.each(['turn', 'compact', 'native-compact', 'handoff', 'switch-account', 'drai
         case 'purge': manager['purging'].add(id); break;
       }
       expect(manager.coordinator.occupants(id)).toEqual([held === '回退' || held === '分支' ? { exclusive: held } : held]);
-      const validate = vi.spyOn(manager, 'validateSessionConfig');
-      manager.handle({ send } as never, { t: 'config', sessionId: id, config: next });
+      const patch = { model: next.model, effort: next.effort };
+      const result = await manager.coordinator.run({ type: 'configure', sessionId: id, config: patch }, { by: 'user' });
       if (held === 'quota-compact' || held === 'purge') {
-        expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message:
-          held === 'purge' ? '会话正在永久删除' : '会话正在压缩并切回原账号' }));
-        expect(validate).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ status: 'failed', error:
+          held === 'purge' ? '会话正在永久删除' : '会话正在压缩并切回原账号' });
         expect(sessionStore.configOf(id)).toEqual(config);
-        expect(setConfig).not.toHaveBeenCalled();
+        expect(configureLive).not.toHaveBeenCalled();
       } else {
-        expect(send).not.toHaveBeenCalled();
+        expect(result.status).toBe('done');
         expect(sessionStore.configOf(id)).toEqual(next);
-        expect(setConfig).toHaveBeenCalledOnce();
-        expect(setConfig).toHaveBeenCalledWith(next);
+        expect(configureLive).toHaveBeenCalledOnce();
+        expect(configureLive).toHaveBeenCalledWith(patch, expect.any(Function));
       }
     } finally {
       manager['runners'].delete(id);
@@ -1036,7 +1145,8 @@ it('rejects a purge while switching, then closes the idle owner before forgettin
   try {
     for (const sessionId of [id, other]) {
       engines.set(sessionId, { engine: 'codex', accountId: 'dev' });
-      store.save({ sessionId, engine: 'codex', cwd: dir } as never);
+      store.save({ sessionId, kind: 'chat', model: config.model, cwd: dir, revision: 0, createdAt: 1, lastActiveAt: 1,
+        account: { machine: 'local', type: 'codex', accountId: 'dev' } });
       state.state.deleted[sessionId] = { cwd: dir, title: 'test', deletedAt: 1 };
     }
     manager['activeAccountSwitches'].set(other, {} as never);
@@ -1361,7 +1471,7 @@ describe('明确拒发只回给发送者', () => {
   const other = '3' + id.slice(1);
   const msgId = (n: number) => `0000000${n}-0000-4000-8000-000000000000`;
   const message = (n: number, text: string, sessionId = id) =>
-    ({ t: 'send' as const, sessionId, cwd: tmpdir(), isNew: false, text, id: msgId(n), config });
+    ({ t: 'send' as const, sessionId, cwd: tmpdir(), isNew: false, text, id: msgId(n) });
   function setup() {
     const f = fixture(false, true);
     const { store } = f.dual.local;
@@ -1412,6 +1522,8 @@ describe('明确拒发只回给发送者', () => {
       expect(a.rejected()).toEqual([{ t: 'send.rejected', sessionId: id, id: msgId(1), retryNew: true }]);
       expect(a.send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message: '消息不能为空' }));
       vi.spyOn(manager['profiles'], 'isBound').mockReturnValue(true);
+      // 有持久配置时仍同步转交；无配置则先异步查历史模型。
+      vi.spyOn(manager as never, 'sessionConfigOf').mockReturnValue(config);
       forward.mockImplementationOnce(() => { throw new Error('未发送'); });
       manager.handle(a.origin, message(2, '正文'));
       expect(a.rejected()[1]).toEqual({ t: 'send.rejected', sessionId: id, id: msgId(2) });

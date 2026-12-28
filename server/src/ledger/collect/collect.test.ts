@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgyQuota, CachePoint, UsageInfo } from '@cosyee/shared';
 import { CodexAccounts } from '../../accounts/codex.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from '../../delegate/backend.js';
-import { DelegateJobs } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobsFixture.js';
 import { StateStore } from '../../workspaces.js';
 import { FIVE_HOURS_MS, type LedgerRequest, type LedgerSink, type LedgerSnapshot, WEEK_MS, setLedgerSink } from '../sink.js';
 import { recordAgyQuotaSnapshot } from './agy.js';

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { vi } from 'vitest';
+import { turnHasMessage } from '@cosyee/shared';
 import type { AccountRef, EgressInfo, SessionConfig, StopInfo } from '@cosyee/shared';
 import type { CavemanLevel } from '../../toolkit/caveman.js';
 import { Manager } from '../../claude/manager.js';
@@ -839,5 +840,5 @@ export const untilTurn = (h: Pick<Host, 'dual' | 'manager'>, phase: 'running' | 
   vi.waitFor(async () => {
     const state = (await h.dual.local.registry.session(SID)).state();
     const turn = phase === 'running' ? state.turn : state.lastTurn;
-    if (!turn?.messageIds?.includes(msgId) || h.manager['runners'].get(SID)?.status !== phase) throw Error(message);
+    if (!turnHasMessage(turn, msgId) || h.manager['runners'].get(SID)?.status !== phase) throw Error(message);
   }, { timeout: 15_000, interval: 10 });

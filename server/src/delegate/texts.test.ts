@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentSystemPrompt, BUILTIN_AGENTS, resolveAgent } from './agents.js';
-import { DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobsFixture.js';
 import { formatProgressText } from './format.js';
 import { DELEGATE_SEND_TOOL, DELEGATE_TOOLS, delegateTool, REQUEST_COMPACTION_TOOL } from './mcp.js';
 import type { RunnerInit } from '../claude/runnerTypes.js';
@@ -480,7 +480,7 @@ describe('进度提醒', () => {
     'context_tokens: unknown',
     'elapsed_ms: 700000',
     `Progress reminder: ${reason}. It is still running and has not been interrupted, so there is no result yet. ` +
-      'If it needs a change of course, send instructions with delegate_send or stop it with delegate_stop (use the conversation_id above); ' +
+      'If it needs a change of course, send instructions with delegate_send or stop it with delegate_stop (use the conversation_id above only in the creating parent session); ' +
       'otherwise do nothing, and you will be notified when it finishes.',
     '</delegate-notification>',
   ];

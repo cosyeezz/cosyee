@@ -2118,9 +2118,10 @@ export function createHandler(deps: HttpDeps) {
       let text = `/cosyee:evolve skill:${input.target} stage:${input.stage}`;
       if (input.blind === true) text += ' blind:true';
       if (typeof input.note === 'string' && input.note.trim()) text += `\n${input.note.trim()}`;
-      let delivered: Awaited<ReturnType<typeof deps.manager.deliverSessionMessage>>;
+      let delivered: Awaited<ReturnType<typeof deps.manager.entries.session>>;
       try {
-        delivered = await deps.manager.deliverSessionMessage({
+        delivered = await deps.manager.entries.session({
+          trigger: { by: 'system', reason: 'evolve' },
           toId: sessionId,
           text,
           msgId: randomUUID(),
@@ -3000,13 +3001,13 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.store.hasSessionState(id) && !deps.sessionStore?.has(id)) return false;
       return !(await deps.sessions.locate(id, cwd));
     };
-    const membership = (id: string, cwd: string) => {
+    const membership = (id: string, cwd: string, stage = !!deps.store.getSkillOptSession(id)) => {
       deps.manager.changes.structure(cwd);
       deps.manager.changes.scope('deleted');
-      if (deps.store.getSkillOptSession(id)) deps.manager.changes.scope('stage');
+      if (stage) deps.manager.changes.scope('stage');
     };
-    const purged = (id: string, cwd: string) => {
-      membership(id, cwd);
+    const purged = (id: string, cwd: string, stage: boolean) => {
+      membership(id, cwd, stage);
       deps.manager.forgetSession?.(id, { notify: false });
     };
     const clearGhostSession = (id: string, cwd: string): void => {
@@ -3358,6 +3359,19 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if (method === 'GET' && p === '/api/pricing') return sendJson(res, 200, deps.pricing.table());
+
+    if (method === 'PATCH' && (m = /^\/api\/sessions\/([^/]+)\/config$/.exec(p))) {
+      const sessionId = decodeURIComponent(m[1]!);
+      if (!isSafe(sessionId)) throw new HttpError(400, '会话 id 不合法');
+      const config = await readJson(req);
+      const cwd = q.has('cwd') ? needCwd(q.get('cwd')) : undefined;
+      const result = await deps.manager.coordinator.run({ type: 'configure', sessionId, config, cwd }, { by: 'user' });
+      if (result.status === 'failed') throw new HttpError(result.code, result.error);
+      if (result.status !== 'done' || !result.configured) throw new HttpError(409, '配置未确认');
+      const { profile } = result.configured;
+      if (profile) profile.state = await withProbeStale(profile.state);
+      return sendJson(res, 200, result.configured);
+    }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/rename$/.exec(p))) {
       const body = await readJson(req);
@@ -3727,6 +3741,14 @@ export function createHandler(deps: HttpDeps) {
       }
       if (body.cwd != null && typeof body.cwd !== 'string') throw new HttpError(400, 'cwd 不合法');
       const cwd = body.cwd?.trim() ? body.cwd : undefined;
+      if (body.apply === 'session') {
+        if (!sessionId) throw new HttpError(400, 'apply 为 session 时必须提供 sessionId');
+        const result = await deps.manager.coordinator.run({ type: 'configure', sessionId, config: { tools: body.patch }, cwd: cwd && needCwd(cwd) }, { by: 'user' });
+        if (result.status === 'failed') throw new HttpError(result.code, result.error);
+        const receipt = result.status === 'done' ? result.configured : undefined;
+        if (!receipt?.profile) throw new HttpError(400, receipt?.fields.tools?.error?.message ?? '工具配置未确认');
+        return sendJson(res, 200, { ok: true, ...receipt.profile, state: await withProbeStale(receipt.profile.state) });
+      }
       const result = await deps.manager.applyToolProfile(body.patch as ToolProfilePatch, body.apply, sessionId, cwd);
       return sendJson(res, 200, { ok: true, ...result, state: await withProbeStale(result.state) });
     }

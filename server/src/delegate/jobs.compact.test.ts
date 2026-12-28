@@ -16,7 +16,7 @@ import {
 } from './backend.js';
 import { COMPACT_HANDOFF_PROMPT, DELEGATE_COMPACT_TOKENS_ENV } from '../engine/shared/compact.js';
 import type { GitRunner } from './context.js';
-import { DelegateJobs } from './jobs.js';
+import { DelegateJobs } from './jobsFixture.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { WorkspaceLimiter } from './limiter.js';
 import type { PersistedJobs } from './record.js';

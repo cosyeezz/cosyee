@@ -323,14 +323,14 @@ export class Handoff {
     return { ...target, engine: target.engine ?? this.p.engineIdOf(id) };
   }
 
-  /** 旧信件和定时任务没有交接记录；有记录的统一由 deliverSaved 核实受理后登记。 */
-  async created(from: string | undefined, to: string, msgId: string, cwd: string, text: string) {
-    if (from && this.active.get(from)?.record?.messageId === msgId) return;
-    await this.registerTarget(from, to, cwd, text);
-    if (from) await this.handoffDelivery(from, msgId, to);
+  /** 有记录的交接由 deliverSaved 核实受理后登记；普通发送不确认交接，也不重设标题。 */
+  async created(kind: 'send' | 'handoff', from: string | undefined, to: string, msgId: string, cwd: string, text: string) {
+    if (kind === 'handoff' && from && this.active.get(from)?.record?.messageId === msgId) return;
+    await this.registerTarget(kind, from, to, cwd, kind === 'handoff' ? text : undefined);
+    if (kind === 'handoff' && from) await this.handoffDelivery(from, msgId, to);
   }
 
-  private async registerTarget(from: string | undefined, to: string, cwd: string, text: string | undefined, record?: HandoffRecord) {
+  private async registerTarget(kind: 'send' | 'handoff', from: string | undefined, to: string, cwd: string, text: string | undefined, record?: HandoffRecord) {
     const { sessionStore } = this.p;
     const target = record?.target;
     if (target) {
@@ -356,7 +356,7 @@ export class Handoff {
       console.warn('[title] handoff capture failed', to);
     }
     if (from && isSafeId(from) && from !== to) {
-      sessionStore.setOrigin('handoff', to, from);
+      sessionStore.setOrigin(kind, to, from);
       this.p.inherit(from, to, cwd);
     }
     try { this.p.created(to, cwd); }
@@ -396,7 +396,7 @@ export class Handoff {
         if (!sent) throw new Error('交接已取消');
         active.record = record = sent;
       }
-      await this.registerTarget(id, toId, active.cwd, record.description, record);
+      await this.registerTarget('handoff', id, toId, active.cwd, record.description, record);
       if (this.p.shuttingDown || this.active.get(id) !== active) throw new Error('交接已取消');
       const pending = active.jobs.pendingNotifications();
       active.notifications ??= (record.notifications ?? []).flatMap(ref => pending.filter(({ n }) =>
@@ -435,7 +435,7 @@ export class Handoff {
     const { handoffs, store } = this.p.dual.local, record = active.record;
     // 委派通知另库存储，先核实再转交；落盘期间信箱仍可变化。
     const transfer = !record || handoffs.accepted(record);
-    if (transfer) active.jobs.ackNotification(active.notifications ?? [], newSessionId);
+    if (transfer) active.jobs.ackNotification(active.notifications ?? []);
     active.finishing = (transfer ? active.jobs.flushPersist() : Promise.resolve()).then(() => {
       if (this.p.shuttingDown || this.active.get(id) !== active) return;
       if (record) {

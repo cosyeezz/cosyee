@@ -5,7 +5,6 @@ import { memo, useCallback, useDeferredValue, useId, useMemo, useRef, useState, 
 import type { DelegateJobInfo, Turn } from '@cosyee/shared';
 import { useActivitySummary } from '../../core/activitySummary';
 import { useDecisionArchived, useDecisions } from '../../core/decisions';
-import { resolveDelegateState } from '../../core/delegateState';
 import { DecisionList, decisionActivity } from './DecisionPanel';
 import { useFlowMeta } from './flowContext';
 import { isTurnActive, subagentProgress } from './format';
@@ -117,7 +116,8 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
   const skillLoading = hasSkills && skillGroups.some((g) => g.status === 'loading');
   const mcpRunning = hasMcp && activity.mcp.some((g) => g.running);
   const unfinishedRuns = activity.runs.filter((a) => a.run.status === 'running');
-  const allUnfinishedPaused = unfinishedRuns.length > 0 && unfinishedRuns.every((a) => resolveDelegateState(a.run) === 'paused');
+  const runningCount = unfinishedRuns.filter(a => a.run.delegateState !== 'paused').length;
+  const allUnfinishedPaused = unfinishedRuns.length > 0 && runningCount === 0;
 
   return (
     <div className="cz-dock" key={sessionKey ?? ''}>
@@ -138,14 +138,14 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
           busy={!subProg.allDone && !allUnfinishedPaused}
           label={
             subProg.allDone
-              ? `${subProg.total} 个子代理已完成`
+              ? `${subProg.total} 个子代理${activity.runs.some(r => r.run.owned === false) ? '已结束' : '已完成'}`
               : allUnfinishedPaused
-                ? `${subProg.total} 个子代理已暂停 ${subProg.finished}/${subProg.total}`
-                : `${subProg.total} 个子代理执行中 ${subProg.finished}/${subProg.total}`
+                ? `${unfinishedRuns.length} 个子代理已暂停 ${subProg.finished}/${subProg.total}`
+                : `${runningCount} 个子代理执行中 ${subProg.finished}/${subProg.total}`
           }
           live={activity.live.runs}
         >
-          <SubagentList runs={activity.runs} onOpenSubagent={onOpenSubagent} />
+          <SubagentList runs={activity.runs} jobs={delegates} onOpenSubagent={onOpenSubagent} />
         </DockPanel>
       )}
       {hasSkills && (

@@ -7,7 +7,7 @@ import {
   type DelegateNotification,
 } from '@cosyee/shared';
 import type { GitRunner } from '../../delegate/context.js';
-import { DelegateJobs, type DelegateJobsOptions } from '../../delegate/jobs.js';
+import { DelegateJobs, type DelegateJobsOptions } from '../../delegate/jobsFixture.js';
 import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import { delegateQuota } from '../../delegate/quota.js';
@@ -116,7 +116,7 @@ async function setupIntegration(opts: {
 
   const registry = createHostTestRegistry([adapter]);
   const table = {} as Record<typeof type, GenericDelegateBackend>;
-  const dir = { dispose: await bindLocalDelegates(registry, table) };
+  const dir = { dispose: await bindLocalDelegates(registry, table, { owns: () => true }) };
   const backend = table[type];
   if (!backend) throw new Error('没有找到 codex 通用后端');
   const events: Json[] = [];
@@ -244,7 +244,9 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
     const { sessionId, cwd, account } = rows[0];
     expect(account.accountId).toBe('b');
     expect(s.starts.at(-1)?.native).toBeTruthy();
-    expect(await s.backend.migrate({ sessionId, cwd, fromAccountId: 'a', toAccountId: 'b' })).toEqual({ ok: true, sessionId });
+    expect(await s.backend.migrate({ sessionId, cwd, fromAccountId: 'a', toAccountId: 'b' })).toMatchObject({ ok: false });
+    expect(await s.backend.migrate({ sessionId, cwd, fromAccountId: 'a', toAccountId: 'b',
+      parentSessionId: rows[0].parent?.sessionId, taskId: rows[0].parent?.taskId })).toEqual({ ok: true, sessionId });
   });
 
   it('quota / auth 失败映射后换账号并走迁移失败兜底新开会话', async () => {

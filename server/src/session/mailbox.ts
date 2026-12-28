@@ -33,6 +33,8 @@ export type DeferredReason = { cause?: unknown } & (
   | { error: string; holdReason?: HoldReason }
   | { error?: string; holdReason: HoldReason });
 
+type EnginePrepared = NonNullable<Awaited<ReturnType<EnginePort['prepare']>>>;
+
 export type DeliveryPrepared =
   | { status: 'ready'; reservation: DeliveryReservation }
   /** 会话正忙（非错误）：不记录错误、不触发 onDeliveryDeferred，等回合结束由上层调用 pump */
@@ -131,6 +133,10 @@ type DeliverResult =
   | 'disposed'
   | 'yield_urgent'
   | 'reservation_error';
+
+export function ownsPeerMessage(box: SessionMailbox | undefined, sid: string, root: string | null, id: string) {
+  return !!root && (root === id || !!box?.continuations(sid, root).includes(id));
+}
 
 function normalizeReasons(reasons: Iterable<HoldReason>): HoldReason[] {
   const present = new Set<HoldReason>();
@@ -458,7 +464,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 只在持有句柄串行权的引擎命令中调用。主会话 accept 不等待首投，也不撤销受理。 */
-  async submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult> {
+  async submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean | 'compact', retry?: string): Promise<SendResult> {
     const key = item.messageId;
     let duplicate = false;
     let behind = false;
@@ -470,7 +476,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const reasons = [...(this.sessionHolds.get(id) ?? [])].filter(r => !itemOnly(r));
       held = reasons.length > 0 || this.store.hasHeldThrough(id);
       // 仅本轮有效的本机整理插话可以越过自己的压缩暂停，不能越过其他原因。
-      if (onlyTurn && item.source === 'system' && held && this.holdReasons(id).every(r => r === 'compact')) held = false;
+      if (onlyTurn === 'compact' && item.source === 'system' && held && this.holdReasons(id).every(r => r === 'compact')) held = false;
       if (onlyTurn && held) throw fault('CONFLICT', '消息暂扣中');
       // 限本轮的插话只能和预留一起提交，不能留下可供下一轮拾取的普通输入。
       if (!onlyTurn) this.store.enqueue(id, reasons.length ? withHoldReasons(item, reasons) : item);
@@ -517,13 +523,22 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     await this.attemptEngine(id, head, port, {});
   }
 
+  // 两种预留完成后，只有这里允许交给引擎。以后在调用 deliver 前同步检查会话删除状态。
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { prepared: EnginePrepared; direct: boolean }): Promise<SendResult>;
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { item: EngineQueueItem; urgent?: boolean }): Promise<DeliveryOutcome>;
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { prepared: EnginePrepared; direct: boolean } | { item: EngineQueueItem; urgent?: boolean }) {
+    return 'prepared' in target
+      ? target.prepared.deliver(claim, target.direct)
+      : this.delivery.deliver(sessionId, target.item, claim, target.urgent ? { urgent: true } : undefined);
+  }
+
   private async attemptEngine(id: string, item: EngineQueueItem, port: EnginePort, options: {
-    first?: boolean; onlyTurn?: boolean; retry?: string; urgent?: boolean;
+    first?: boolean; onlyTurn?: boolean | 'compact'; retry?: string; urgent?: boolean;
   }): Promise<SendResult | undefined> {
     const { first, onlyTurn, retry, urgent } = options;
     const available = () => this.engines.get(id) === port && !this.disposed && this.canPump(id) && !this.systemHeads.has(id) && !this.urgentCount.has(id)
       && !this.liveEnvNeedsWait(id) && (!this.sessionHolds.get(id)?.size
-        || (onlyTurn && item.source === 'system' && this.sessionHolds.get(id)?.size === 1 && this.sessionHolds.get(id)?.has('compact')));
+        || (onlyTurn === 'compact' && item.source === 'system' && this.sessionHolds.get(id)?.size === 1 && this.sessionHolds.get(id)?.has('compact')));
     if (this.preparing.has(id) || !available()) return;
     const token = Symbol();
     this.preparing.set(id, token);
@@ -538,7 +553,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const recheck = () => {
         if (onlyTurn) {
           if (this.store.seen(id, item.messageId) || this.store.receipts.stateOf(id, item.messageId)
-              || (this.store.hasHeldThrough(id) && (item.source !== 'system' || this.holdReasons(id).some(r => r !== 'compact')))) return false;
+              || (this.store.hasHeldThrough(id) && (onlyTurn !== 'compact' || item.source !== 'system' || this.holdReasons(id).some(r => r !== 'compact')))) return false;
           this.store.enqueue(id, item);
           return true;
         }
@@ -566,7 +581,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
       reserving = false;
       this.preparing.delete(id);
-      return await prepared.deliver(claim, !!first && !urgent);
+      return await this.dispatch(id, claim, { prepared, direct: !!first && !urgent });
     } catch (error) {
       if (this.engines.get(id) !== port) throw error;
       if (first && !onlyTurn && !reserving && !this.store.receipts.stateOf(id, item.messageId)) this.rejectFirst(id, item);
@@ -940,8 +955,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 返回发往前端的队列快照（不含正在投递中的 delivering 项，保留 unknown 与暂扣/排队项）。 */
-  queue(sessionId: string, observe?: (pending: boolean, holds: HoldReason[]) => void): QueueItem[] {
-    return this.entries(sessionId, observe)
+  queue(sessionId: string): QueueItem[] {
+    return this.entries(sessionId)
       .filter((e) => e.state !== 'delivering')
       .map((e) => {
         const held = toProtocolHeld(e.heldReasons);
@@ -956,7 +971,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 返回包含完整暂扣原因、投递中/未决状态和逐条错误信息的队列明细。 */
-  entries(sessionId: string, observe?: (pending: boolean, holds: HoldReason[]) => void): MailboxEntry[] {
+  entries(sessionId: string): MailboxEntry[] {
     const isolated = this.isIsolated(sessionId);
     const blockedIds = new Set<string>();
     const out: MailboxEntry[] = [];
@@ -1005,18 +1020,30 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       });
     }
 
-    // 复用业务帧已读出的逐条原因，避免为摘要再查收据和持久队列。
-    // 隔离时 readableInputs 过滤了坏行，不能代替目录批读。
-    if (observe && !isolated) {
-      const holds = this.recordedHoldReasons(sessionId, inputs);
-      if (liveEnvWait && !holds.includes('env')) holds.push('env');
-      observe(out.length > 0, holds);
-    }
     return out;
   }
 
+  private peerSettlement?: { allow(s: string, id: string, peer: boolean): boolean; settled(s: string, id: string): void };
+  setPeerSettlement(handler: SessionMailbox['peerSettlement']) { this.peerSettlement = handler; }
+  deliveryReceipt(s: string, id: string) { return this.store.receipts.stateOf(s, id); }
+  continuations(s: string, id: string) { return this.store.receipts.continuations(s, id); }
+  // 引擎先提交本轮结束正文，再通知宿主；重启时原生文件可能还没同步。
+  committedTurn(s: string, id: string) {
+    const turn = this.store.turnOfMessage(s, id);
+    return turn?.messageIds[0] === id ? turn : undefined;
+  }
+
+  private mayResend(s: string, attempt: string, blocked = this.store.receipts.blocked(s)) {
+    return blocked.every(({ attempt: token, item }) => {
+      if (token !== attempt) return true;
+      const peer = item.source === 'peer';
+      try { return this.peerSettlement?.allow(s, item.messageId, peer) ?? !peer; }
+      catch { return !peer; }
+    });
+  }
+
   /** 撤回尚未开始投递的消息并带回原文。与投递预留通过 SQLite delivery_receipts 主键原子互斥。 */
-  async cancel(sessionId: string, messageId: string): Promise<Result<{ text: string }>> {
+  async cancel(sessionId: string, messageId: string): Promise<Result<{ text: string }> & { receipt?: 'reserved' | 'confirmed' }> {
     if (!isNonEmptyString(sessionId) || !isNonEmptyString(messageId)) {
       return { ok: false, code: 400, error: '会话或消息编号无效' };
     }
@@ -1024,15 +1051,15 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return { ok: false, code: 409, error: '正在关闭' };
     }
 
+    const receipt = this.store.receipts.stateOf(sessionId, messageId);
+    if (receipt?.state === 'reserved') {
+      return { ok: false, code: 409, receipt: 'reserved', error: '消息正在投递中，无法撤回' };
+    }
+    if (receipt?.state === 'confirmed') {
+      return { ok: false, code: 409, receipt: 'confirmed', error: '消息已投递，无法撤回' };
+    }
     const item = this.store.pending(sessionId, true).find((entry) => entry.messageId === messageId);
     if (!item) {
-      const receipt = this.store.receipts.stateOf(sessionId, messageId);
-      if (receipt?.state === 'reserved') {
-        return { ok: false, code: 409, error: '消息正在投递中，无法撤回' };
-      }
-      if (receipt?.state === 'confirmed') {
-        return { ok: false, code: 409, error: '消息已投递，无法撤回' };
-      }
       return { ok: false, code: 404, error: '消息不在排队中' };
     }
 
@@ -1310,6 +1337,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   /** 运行层持有串行权和外层写事务，按捕获的 attempt 处置。补记后失配必须回滚整个事务。 */
   settleAttempt(id: string, attempt: string, action: DeliveryChoice, adopt: () => void) {
     if (this.disposed || this.isDelivering(attempt)) return false;
+    if (action === 'resend' && !this.mayResend(id, attempt)) return false;
     if (action === 'confirm') adopt();
     const result = this.store.receipts.resolve(id, attempt, action);
     if (!result && action === 'confirm') throw fault('CONFLICT', '未决投递状态已变更');
@@ -1317,7 +1345,10 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   publishSettlement(id: string, keys: readonly string[]) {
-    for (const key of keys) this.clearItemError(id, key);
+    for (const key of keys) {
+      this.clearItemError(id, key);
+      try { this.peerSettlement?.settled(id, key); } catch { /* 凭证已经提交，启动扫描补做 */ }
+    }
     this.onQueueChange?.(id);
   }
 
@@ -1342,6 +1373,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const hit = blocked.find((entry) => entry.item.messageId === messageId);
     if (!hit) {
       return { ok: false, code: 404, error: '找不到该未决投递记录' };
+    }
+    if (choice === 'resend' && !this.mayResend(sessionId, hit.attempt, blocked)) {
+      return { ok: false, code: 409, error: '来源会话无效或协同库不可读，不能重发' };
     }
     if (this.isDelivering(hit.attempt)) {
       return { ok: false, code: 409, error: '正在投递，请稍后' };
@@ -1700,7 +1734,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     }
     let outcome: DeliveryOutcome;
     try {
-      outcome = await this.delivery.deliver(sessionId, item, claim, urgent ? { urgent: true } : undefined);
+      outcome = await this.dispatch(sessionId, claim, { item, urgent });
     } catch (e) {
       const msg = errorText(e);
       outcome = { status: 'unknown', error: msg };

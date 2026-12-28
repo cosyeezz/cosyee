@@ -1,4 +1,4 @@
-// 分支中途断电：能续完就续完，来源历史已经没有时不留半成品。Claude 分支只复制本地历史，不经过这里。
+// 分支中途断电：能续完就续完，来源历史已经没有时不留半成品。Claude 只复制本地历史，其他引擎还需恢复绑定。
 import fs from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { crashFixture, CONFIG, SID, until, type Host } from './crashFixture.js';
@@ -38,6 +38,44 @@ async function complete(h: Host, child: string) {
   expect(f.starts().at(-1)).toMatchObject({ start: f.forks()[0], resume: true });
   expect(texts(h, SID)).not.toContain('分支里继续');
 }
+
+for (const engine of ['claude', 'codex'] as const) for (const target of [undefined, M(3)]) {
+  it.each(['复制前', '临时文件', '已复制'])(`${engine} ${target ? '指定消息' : '整份'} %s 断电沿用意图`, async stage => {
+    if (engine === 'claude') { await f.dispose(); f = crashFixture(engine); }
+    const h = await talk();
+    const copy = stage === '已复制' ? f.crashAt(h.manager as never, 'bindFork' as never, { before: true })
+      : f.crashAt(h.manager['transcriptWrites'], 'fork', { before: true });
+    const { sessionId } = await h.manager.fork(SID, f.cwd, target);
+    const cutoff = h.sessionStore.forkOf(sessionId)?.until;
+    const home = await copy;
+    await h.close();
+    if (stage === '临时文件') fs.writeFileSync(f.historyOf(home, sessionId) + '.tmp', '{');
+    const next = f.boot(home);
+    const intent = next.store.intents<{ messageId?: string; until?: number }>('fork')[0];
+    expect(intent?.session).toBe(sessionId);
+    expect(intent?.data.messageId).toBe(target);
+    expect(intent?.data.until).toBeGreaterThan(0);
+    await next.manager.coordinator.recovery.startRecovery();
+    await until(() => !next.store.intents('fork').length);
+    expect(next.sessionStore.forkOf(sessionId)?.until).toBe(cutoff);
+    expect(texts(next, sessionId).includes('第3')).toBe(!target);
+  });
+}
+
+it('整份分叉复制后断电从原意图恢复相同费用截止', async () => {
+  const h = await talk();
+  const copy = f.crashAt(h.manager as never, 'bindFork' as never, { before: true });
+  const { sessionId } = await h.manager.fork(SID, f.cwd);
+  const cutoff = h.sessionStore.forkOf(sessionId)?.until;
+  const home = await copy;
+  await h.close();
+  const next = f.boot(home);
+  expect(cutoff).toBeGreaterThan(0);
+  expect(next.store.intents('fork')[0]?.data).toMatchObject({ until: cutoff });
+  await next.manager.coordinator.recovery.startRecovery();
+  await until(() => !next.store.intents('fork').length);
+  expect(next.sessionStore.forkOf(sessionId)?.until).toBe(cutoff);
+});
 
 it('没有断电：建完分支后不留意图', async () => {
   const h = await talk();

@@ -12,7 +12,7 @@ import {
 } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from '../paths.js';
 import { encodeCwdCandidates, isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
-import { DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
+import { branchTarget, DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, locateHistoryTurns, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
 import { LineSplitter, type Json, parseLine, splitLines } from '../engine/shared/jsonLines.js';
 import { TitleStore } from '../claude/titleStore.js';
 import { invalidTitle, titleSeedText } from '../claude/autotitle.js';
@@ -86,7 +86,11 @@ interface JsonlPointsCacheEntry {
 const jsonlPointsCache = new Map<string, JsonlPointsCacheEntry>();
 const jsonlPointsInflight = new Map<string, Promise<CachePoint[]>>();
 
-interface PointOptions { skipSidechain?: boolean; skipProjection?: boolean }
+// 内存缓存保留点对象；匿名身份不写入 CachePoint、协议或持久化数据。
+const anonymousPoints = new WeakSet<CachePoint>();
+export function isAnonymousPoint(point: CachePoint) { return anonymousPoints.has(point); }
+
+interface PointOptions { until?: number; skipSidechain?: boolean; skipProjection?: boolean }
 async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
   const points: CachePoint[] = [];
   const byId = new Map<string, number>();
@@ -106,12 +110,19 @@ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): P
 
       const hasUsage = !!msg.usage && typeof msg.usage === 'object';
       const rawId = typeof msg.id === 'string' && msg.id ? msg.id : '';
+      const at = parseTimestamp(e.timestamp);
+      if (opts.until !== undefined && (!at || at <= 0 || at > opts.until)) continue;
       if (hasUsage) {
-        const at = parseTimestamp(e.timestamp);
         const target = rawId ? msg : { ...msg, id: `#${anon++}` };
         const pt = cachePointOf(target, 0, at);
         if (pt) {
-          const extra = rawId ? pendingTools.get(rawId) : undefined;
+          if (!rawId) {
+            // 占位名可能与真实消息号相同，不参与编号合并和工具关联。
+            anonymousPoints.add(pt);
+            points.push(pt);
+            continue;
+          }
+          const extra = pendingTools.get(rawId);
           if (extra) {
             const merged = mergeTools(extra, pt.tools);
             if (merged) pt.tools = merged;
@@ -171,7 +182,7 @@ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): P
  */
 export async function readJsonlPoints(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
   const st = await fs.promises.stat(file);
-  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}:${opts.skipProjection ? 1 : 0}`;
+  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}:${opts.skipProjection ? 1 : 0}:${opts.until ?? ''}`;
   const hit = jsonlPointsCache.get(cacheKey);
   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
     jsonlPointsCache.delete(cacheKey);
@@ -465,11 +476,6 @@ export class Transcripts {
     opts?: { pagedHistoryCacheMaxBytes?: number; titleFile?: string },
   ) {
     this.titles = new TitleStore(opts?.titleFile);
-    this.titles.onTitle = (id, cwd, title) => {
-      const hit = this.scanned.get(id);
-      if (hit?.cwd === cwd) hit.title = title;
-      else this.scanned.delete(id);
-    };
     Transcripts.instances.add(new WeakRef(this));
     this.pagedHistoryCacheMaxBytes = opts?.pagedHistoryCacheMaxBytes ?? PAGED_HISTORY_CACHE_MAX_BYTES;
   }
@@ -534,11 +540,11 @@ export class Transcripts {
   }
 
   private cache = new Map<string, CacheEntry>();
-  private scanned = new Map<string, { file: string; cwd: string; title?: string }>();
+  private scanned = new Map<string, { file: string; cwd: string }>();
 
   cachedCwd(id: string) { return this.scanned.get(id)?.cwd; }
 
-  cachedSummary<T>(id: string, cwd: string, project: Project<T>): T | null | ((signal: AbortSignal) => Promise<T | null>) {
+  cachedSummary<T>(id: string, cwd: string, project: Project<T>) {
     const hit = this.scanned.get(id);
     if (!hit || (cwd && hit.cwd !== cwd)) return null;
     const entry = this.cache.get(hit.file);
@@ -547,30 +553,33 @@ export class Transcripts {
     const watch = checked?.watch;
     if (!watch || watch.lifetime.signal.aborted) return null;
     const revision = () => watch.changed.get(`${id.toLowerCase()}.jsonl`) ?? watch.all;
-    const render = (value: CacheEntry) => {
-      if (!value.scan.hasMessages) return null;
-      const scan = hit.title === undefined ? value.scan : this.withTitle(value.scan, id, hit.cwd, hit.title);
+    let value = entry;
+    let version = checked.revision;
+    const current = () => !watch.lifetime.signal.aborted && this.scanned.get(id) === hit;
+    const read = () => {
+      if (!current() || this.cache.get(hit.file) !== value || !value.scan.hasMessages || version !== revision()) return null;
+      const scan = this.withTitle(value.scan, id, hit.cwd);
       const at = pickLastActive(scan.lastTs, value.mtimeMs);
       const title = pickTitle(scan, id);
       return title && Number.isFinite(at) ? project(id, hit.cwd, title, at, scan) : null;
     };
-    if (revision() === checked.revision) return render(entry);
+    if (revision() === version) return { read };
     // 延迟到发布器分配名额后再读，只用已列出的文件，不定位或扫描目录。
-    return async signal => {
-      const version = revision();
-      const current = () => !signal.aborted && !watch.lifetime.signal.aborted && this.scanned.get(id) === hit;
+    const verify = async (signal: AbortSignal) => {
+      version = revision();
       const st = await fs.promises.stat(hit.file);
-      if (!current() || this.cache.get(hit.file) !== entry) return null;
-      const value = await this.scanFile(hit.file, st, watch, version,
-        () => current() && this.cache.get(hit.file) === entry && this.verified.get(entry.scan) === checked, signal);
-      if (!current() || this.cache.get(hit.file) !== value) return null;
+      const valid = () => !signal.aborted && current() && this.cache.get(hit.file) === entry && this.verified.get(entry.scan) === checked;
+      if (!valid()) return false;
+      value = await this.scanFile(hit.file, st, watch, version, valid, signal);
       if (version !== revision()) {
         // Windows 读取本身也可能触发 change，核对身份和大小，不盲目吞掉并发写入。
+        version = revision();
         const end = await fs.promises.stat(hit.file);
-        if (!current() || end.ino !== st.ino || end.size !== st.size || end.ctimeMs !== st.ctimeMs || end.mtimeMs !== st.mtimeMs) return null;
+        if (end.ino !== st.ino || end.size !== st.size || end.ctimeMs !== st.ctimeMs || end.mtimeMs !== st.mtimeMs) return false;
       }
-      return render(value);
+      return true;
     };
+    return { read, verify };
   }
   // 只信任本进程在同一监听期间核验过的扫描，不改变落盘格式。
   private verified = new WeakMap<Scan, { watch?: DirectoryWatch; revision: number; until: number; ctimeMs: number; ino: number }>();
@@ -847,7 +856,7 @@ export class Transcripts {
       const scan = title === undefined ? entry.scan : this.withTitle(entry.scan, id, cwd, title);
       if (!scan.hasMessages) return null;
       this.scanned.delete(id);
-      this.scanned.set(id, { file, cwd, title });
+      this.scanned.set(id, { file, cwd });
       if (this.scanned.size > SCAN_CACHE_MAX) this.scanned.delete(this.scanned.keys().next().value!);
       return project(id, cwd, pickTitle(scan, id), pickLastActive(scan.lastTs, entry.mtimeMs), scan);
     } catch {
@@ -1244,8 +1253,8 @@ export class Transcripts {
     return this.getParsedHistory(file, stat);
   }
 
-  private async readDetail(file: string, full = false): Promise<SessionDetail> {
-    const scan = new DetailScan({ fullReply: full });
+  private async readDetail(file: string, full = false, replyTo?: string, continuations?: string[]): Promise<SessionDetail> {
+    const scan = new DetailScan({ fullReply: full, replyTo, continuations });
     const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
     try {
       for await (const line of rl) if (line) scan.push(line);
@@ -1256,7 +1265,7 @@ export class Transcripts {
   }
 
   /** 会话悬浮卡片详情：按 mtimeMs + size 缓存，并发请求合并成一次流式读取。已软删除但文件仍在的会话也可读。 */
-  async detail(id: string, cwd: string, opts?: { full?: boolean }): Promise<SessionDetail> {
+  async detail(id: string, cwd: string, opts?: { full?: boolean; replyTo?: string; continuations?: string[] }): Promise<SessionDetail> {
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     let st: fs.Stats;
@@ -1266,10 +1275,10 @@ export class Transcripts {
       throw new HttpError(404, '会话不存在');
     }
     if (opts?.full) {
-      const key = `${loc.file}\0${st.mtimeMs}\0${st.size}\0full`;
+      const key = `${loc.file}\0${st.mtimeMs}\0${st.size}\0full\0${JSON.stringify([opts.replyTo, opts.continuations])}`;
       const pending = this.detailInflight.get(key);
       if (pending) return await pending;
-      const job = this.readDetail(loc.file, true).finally(() => {
+      const job = this.readDetail(loc.file, true, opts.replyTo, opts.continuations).finally(() => {
         this.detailInflight.delete(key);
       });
       this.detailInflight.set(key, job);
@@ -1326,24 +1335,8 @@ export class Transcripts {
     }
     const before = opts.before !== undefined && Number.isFinite(opts.before) && opts.before > 0 ? Math.floor(opts.before) : undefined;
     const parsed = await this.getParsedHistory(loc.file, st);
-    // 从目标所在的真实提问轮补到当前页，保证 prepend 后没有轮次空洞。
-    const target = opts.locate;
-    let locateTurns: number | undefined;
-    if (target) {
-      const { active, realTurnOpeners } = parsed;
-      const index = active.findIndex(({ entry, line }) =>
-        (before === undefined || line < before) && (
-          entry.uuid === target || entry.message?.id === target || entry.attachment?.source_uuid === target ||
-          (Array.isArray(entry.message?.content) && entry.message.content.some((block: Json) =>
-            block?.type === 'tool_use' && block.id === target))
-        ));
-      if (index < 0) return { version, entries: [], replies, translations };
-      locateTurns = 1;
-      for (const opener of realTurnOpeners) {
-        if (before !== undefined && active[opener]!.line >= before) break;
-        if (opener > index) locateTurns++;
-      }
-    }
+    const locateTurns = opts.locate ? locateHistoryTurns(parsed, opts.locate, before) : undefined;
+    if (opts.locate && locateTurns === undefined) return { version, entries: [], replies, translations };
     const page =
       locateTurns !== undefined ? sliceHistoryPage(parsed, { turns: locateTurns, before }) :
       opts.turns !== undefined
@@ -1403,10 +1396,10 @@ export class Transcripts {
   }
 
   /** 收集分支链上所有原生子代理文件（按 agentId 去重，当前会话优先） */
-  async collectNativeSubagents(loc: LocatedSession, chain: string[]): Promise<{ subDir: string; agentId: string }[]> {
-    const targets: { subDir: string; agentId: string }[] = [];
+  async collectNativeSubagents(loc: LocatedSession, chain: ReadonlyMap<string, number | undefined>) {
+    const targets: { subDir: string; agentId: string; until?: number }[] = [];
     const seenAgents = new Set<string>();
-    for (const sid of chain) {
+    for (const [sid, until] of chain) {
       const subDir = path.join(loc.dir, sid, 'subagents');
       let names: string[] = [];
       try {
@@ -1419,7 +1412,7 @@ export class Transcripts {
       for (const agentId of ids) {
         if (seenAgents.has(agentId)) continue;
         seenAgents.add(agentId);
-        targets.push({ subDir, agentId });
+        targets.push({ subDir, agentId, until });
       }
     }
     return targets;
@@ -1504,8 +1497,8 @@ export class Transcripts {
     return { cost, uncached, unpriced, models: [...models].sort(), credits: Math.round(credits * 1e4) / 1e4, creditPoints };
   }
 
-  async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable): Promise<SubagentCost> {
-    const points = await readJsonlPoints(file);
+  async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable, until?: number): Promise<SubagentCost> {
+    const points = await readJsonlPoints(file, { until });
     const { cost, uncached, unpriced, models } = this.pricePoints(points, table);
     return {
       agentId,
@@ -1545,7 +1538,7 @@ export class Transcripts {
 
   /**
    * 分支出一个新会话：
-   * - 传 targetId：把源记录里这条用户消息（含插话）「之前」的行写成一份新的 <新id>.jsonl；
+   * - 传 targetId：把源记录里这条开轮消息「之前」的行写成一份新的 <新id>.jsonl；
    * - 省略 targetId：复制整份记录（用于从最后一条回复之后分支）。
    * 每行的 sessionId 改成新 id（不改就会被 CLI 当作 stale_target）。源会话不受任何改动。
    *
@@ -1554,7 +1547,16 @@ export class Transcripts {
    * 返回新会话 id；新会话还会追加一个「分支 · 原标题」的标题，便于在侧栏区分。
    * resume：接着完成上次断电中断的同一个分支，已复制完就直接返回。
    */
-  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false): Promise<{ sessionId: string }> {
+  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false, started?: number): Promise<{ sessionId: string; until?: number }> {
+    let until = started ?? (resume ? 0 : Date.now());
+    const cutoff = (line: string) => {
+      if (!targetId || !line.includes(targetId)) return;
+      const e = parseLine(line);
+      if (e && ((e.type === 'user' && e.uuid === targetId) ||
+          (e.type === 'attachment' && e.attachment?.type === 'queued_command' && e.attachment.source_uuid === targetId))) {
+        return Math.min(until, Math.max(0, (parseTimestamp(e.timestamp) ?? 0) - 1));
+      }
+    };
     if (targetId !== undefined && !isSessionUuid(targetId)) throw new HttpError(400, '消息 id 不合法');
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
@@ -1567,7 +1569,17 @@ export class Transcripts {
     if (branchId && resume) {
       // 临时文件最后才删：它还在说明上次没复制完，正式文件也可能只写了一半。
       if (!fs.existsSync(tmpFile)) {
-        if (fs.existsSync(outFile)) return { sessionId: newId };
+        if (fs.existsSync(outFile)) {
+          if (!targetId) return { sessionId: newId, until };
+          const source = fs.createReadStream(loc.file, { encoding: 'utf8' });
+          try {
+            for await (const line of readline.createInterface({ input: source, crlfDelay: Infinity })) {
+              const at = cutoff(line);
+              if (at !== undefined) return { sessionId: newId, until: at };
+            }
+            return { sessionId: newId, until: 0 };
+          } finally { source.destroy(); }
+        }
       } else {
         for (const file of [outFile, tmpFile]) {
           if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) fs.unlinkSync(file);
@@ -1620,12 +1632,10 @@ export class Transcripts {
         if (!line) continue;
         if (targetId !== undefined && line.includes(targetId)) {
           const e = parseLine(line);
-          // 普通消息是 uuid 相同的 user 条目；插话（steering）在记录里没有 user 条目，只有 source_uuid 相同的 queued_command 附件
-          if (e && e.type === 'user' && e.uuid === targetId) {
-            found = true;
-            break;
-          }
-          if (e && e.type === 'attachment' && e.attachment?.type === 'queued_command' && e.attachment.source_uuid === targetId) {
+          const target = e && branchTarget(e, targetId);
+          if (typeof target === 'string') throw new HttpError(400, target);
+          if (target) {
+            until = cutoff(line) ?? 0;
             found = true;
             break;
           }
@@ -1683,7 +1693,7 @@ export class Transcripts {
       tmp.remove();
       if (!dest.owned()) throw new HttpError(409, '分支会话文件已变更');
       this.titles.seed(newId, cwd, '', 'generated', forkName);
-      return { sessionId: newId };
+      return { sessionId: newId, until };
     } catch (err) {
       source?.destroy();
       await tmp.handle.close().catch(() => {});
