@@ -14,6 +14,7 @@ import { type AgyStatus, findLsPort, parseQuota, quotaGroupName } from './accoun
 import type { AgyQuota } from '@cosyee/shared';
 import { accountUseCount, acquireAccountUse, createAccountPurge } from './accounts/account-purge.js';
 import * as accountFiles from './accounts/fs.js';
+import { isolatedAccountsRoot } from './accounts/isolated.js';
 import * as agyLedger from './ledger/collect/agy.js';
 import { delegateQuota } from './delegate/quota.js';
 import { loginFacade } from './accounts/managerLoginTestHelper.js';
@@ -44,6 +45,8 @@ afterEach(async () => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+  expect(path.dirname(tmp)).toBe(path.resolve(os.tmpdir()));
+  expect(path.basename(tmp)).toMatch(/^cosyee-agy-acc-/);
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
@@ -1711,6 +1714,50 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     addStored(h, 'acc00008', 2);
     expect(h.accounts['observedQuota'](h.accounts.list().list[0]!.id)).toBeNull();
     h.accounts.dispose();
+  });
+
+  it('VM 账号无本地邮箱且未登记身份时，列表仍按已有额度显示周窗口', () => {
+    const h = makeHarness();
+    const key = { family: 'agy', id: 'quota021' } as const;
+    const dir = path.join(isolatedAccountsRoot('agy'), key.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), tokenJson(null));
+    const db = h.store.accountDb;
+    db.write([{ op: 'add', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+    expect(db.get(key)?.place).toBe('vm');
+    expect(db.get(key)?.identityHash).toBeFalsy();
+    const at = Date.now();
+    const quota = sampleQuota(42, at);
+    quota.groups[0]!.buckets[0]!.window = 'weekly';
+    db.write([{ op: 'observe', key, generation: 1, value: { at, quota, login: { status: 'loggedIn' } } }]);
+    expect(h.accounts.list({ probe: false }).list).toMatchObject([
+      { id: key.id, loggedIn: true, resetProbe: { window: 'weekly' } },
+    ]);
+  });
+
+  it('列表令牌写入未满两秒逐次读取，满两秒才缓存身份', () => {
+    const h = makeHarness();
+    const dir = addStored(h, 'quota022', 1, { token: tokenJson(['cache', 'example.invalid'].join('@')) });
+    const file = path.join(dir, 'antigravity-oauth-token');
+    const st = fs.lstatSync(file, { bigint: true });
+    const latest = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
+    const written = Number((latest + 999_999n) / 1_000_000n);
+    const clock = vi.spyOn(Date, 'now');
+    const read = vi.spyOn(fs, 'readFileSync');
+    try {
+      const listAt = (age: number) => {
+        clock.mockReturnValue(written + age);
+        h.accounts.list({ probe: false });
+        return read.mock.calls.filter(([name]) => name === file).length;
+      };
+      expect(listAt(1500)).toBe(1);
+      expect(listAt(1999)).toBe(2);
+      expect(listAt(2000)).toBe(3);
+      expect(listAt(2001)).toBe(3);
+    } finally {
+      read.mockRestore();
+      clock.mockRestore();
+    }
   });
 
   it('dispose 终止进行中的探测进程', async () => {
