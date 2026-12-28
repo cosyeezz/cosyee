@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionSummary } from '@cosyee/shared';
 import { api } from '../core/api';
-import { emptyIndex, project, replaceList, updateSummary, useSessionSummaries } from './useSessionSummaries';
+import { applyItems, emptyIndex, project, replaceList, updateSummary, useSessionSummaries } from './useSessionSummaries';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const row: SessionSummary = { phase: 'idle', id: 'a', cwd: '/a', title: '原题', lastActiveAt: 1, dot: 'unread', pinned: null };
@@ -79,7 +79,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function mount() {
+it('完整单行清除已消失的可选字段，迟到旧帧沿用当前记录', () => {
+  const old = { ...row, accountMissing: true };
+  const next = applyItems(replaceList(emptyIndex(), dir, [old], 1), [row], 3);
+  const entry = next.entries.get(row.id)!;
+  expect(entry.summary).not.toHaveProperty('accountMissing');
+  expect(applyItems(next, [old], 2).entries.get(row.id)).toBe(entry);
+});
+
+function mount(initial = true) {
   const root = createRoot(document.createElement('div'));
   unmount = () => act(() => root.unmount());
   let store!: ReturnType<typeof useSessionSummaries>;
@@ -87,7 +95,7 @@ function mount() {
     store = useSessionSummaries(cwd, [], null, true, connected, vi.fn());
     return null;
   }
-  act(() => root.render(<Probe />));
+  act(() => root.render(<Probe connected={initial} />));
   const update = (cwd: string, connected: boolean) => act(() => root.render(<Probe cwd={cwd} connected={connected} />));
   return { get: () => store, update };
 }
@@ -282,6 +290,21 @@ describe('摘要请求与本地写入', () => {
     await act(async () => old.resolve([row]));
     expect(read).toHaveBeenCalledTimes(path === '后来请求先完成' ? 2 : 1);
     if (path === '移除') expect(get().readSummary('a')).toBeUndefined();
+  });
+
+  it.each([true, false])('启动核对登记前未连接，曾经连上：%s', async connected => {
+    const { get, update } = mount(connected);
+    const request = deferred();
+    const read = vi.spyOn(api, 'sessions').mockReturnValue(request.promise);
+    void get().loadSessions('/a');
+    update('/a', false);
+    const done = vi.fn();
+    void get().verifySession('/a', 'a').then(done);
+    await act(async () => {});
+    expect(done).toHaveBeenCalledTimes(connected ? 1 : 0);
+    await act(async () => request.resolve([row]));
+    expect(done.mock.calls).toEqual([[connected ? null : row]]);
+    expect(read).toHaveBeenCalledOnce();
   });
 
   it('同目录并发只认最后发出的请求，恢复选择复用在途请求', async () => {

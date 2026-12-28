@@ -24,6 +24,9 @@ import * as summaries from './useSessionSummaries';
 import * as agents from './useSubagents';
 import { EvolvePanel, type EvolvePanelProps } from '../ui/evolve/EvolvePanel';
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
+import { serialize } from '../core/composer';
+import { readSegments } from '../ui/composer/editorDom';
+import { getSelectionOffsets, scanEditor, setSelectionOffsets } from '../ui/composer/mdEditorDom';
 import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
 import * as flow from '../ui/flow/ConversationView';
 import * as meter from '../ui/usage/UsageMeter';
@@ -472,6 +475,106 @@ describe('主会话轮末额度', () => {
     host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click();
   });
 
+  const body = () => host.querySelector<HTMLElement>('.cz-composer__editor')!;
+  const select = (id: string) => act(async () => side().onSelectSession(id));
+  async function purge(id: string) {
+    vi.spyOn(api, 'purgeSession').mockResolvedValue({ ok: true, purgedIds: [id] });
+    await act(async () => side().onPurgeSession!(id));
+  }
+
+  for (const voice of [true, false]) it.each([
+    '前台', '切走', '切回', '最大化', '永久删除', '发送', '首次发送', '无编号切走', '组字',
+    ...voice ? ['段前', '段内', '段内改写', '段后', '附件', '引用', '整段兜底', '空段发送', '录音中发送'] : [],
+  ])(`迟到${voice ? '听写' : '文件'}：%s`, async mode => {
+    const recorder = await import('../core/speech/recorder');
+    const stream = await import('../core/speech/sttStream');
+    const ensure = await import('../core/speech/ensure');
+    const close = vi.fn();
+    vi.spyOn(recorder, 'micSupport').mockReturnValue({ ok: true });
+    const open = vi.spyOn(recorder, 'openMic').mockResolvedValue({ rate: 16000, close, resume() {}, alive: () => true });
+    const batch = mode === '整段兜底';
+    vi.spyOn(stream, 'isSupported').mockReturnValue(!batch);
+    vi.spyOn(ensure, 'ensureSpeech').mockResolvedValue(undefined);
+    const start = vi.spyOn(stream, 'startSession').mockReturnValue({ active: true, sendPcm() {}, end() {}, cancel() {} });
+    let finish!: () => void;
+    if (batch) vi.spyOn(api, 'stt').mockImplementation(() => new Promise(resolve => { finish = () => resolve({ text: '最终' }); }));
+    if (!voice) vi.spyOn(api, 'pick').mockImplementation(() => new Promise(resolve => {
+      finish = () => resolve({ items: [{ path: '/mock/file.txt', kind: 'file', isImage: false, previewToken: 'test' }], supportsMixed: false });
+    }));
+    const dock = batch || mode === '最大化';
+    if (dock) vi.mocked(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
+    const fresh = mode === '首次发送' || mode === '无编号切走';
+    const { editor, props } = await editing(fresh);
+    writeSessionDraft('s2', { text: 'ORIGINAL2' });
+    if (dock) {
+      const stage = await pendingStage('dock', 'a');
+      await act(async () => stage.finish());
+      act(() => editor().appendText('原稿'));
+    }
+    if (mode === '附件') act(() => { editor().insertChips([{ kind: 'file', path: '/mock/file.txt' }]); });
+    const quotes = [{ quote: '引用', reply: '回复' }];
+    if (mode === '引用') act(() => props().onRestoreQuotes!(quotes));
+    const empty = fresh || mode === '空段发送';
+    if (voice) {
+      await clickComposer('语音输入');
+      if (batch) {
+        open.mock.calls[0][0](new Float32Array(8000));
+        await clickComposer('停止录音并识别');
+      } else {
+        const cb = start.mock.calls[0][0];
+        if (!empty) act(() => cb.onPartial!('临时', ''));
+        if (mode !== '录音中发送') await clickComposer('正在听写，点击结束');
+        finish = () => cb.onFinal!(mode === '段内' ? '临时最终' : '最终');
+      }
+    } else await clickComposer('添加文件');
+    const sent = mode.endsWith('发送');
+    if (sent) {
+      act(() => editor().submit());
+      expect(sends()[0].text).toBe(voice && !empty ? '原稿临时' : '原稿');
+      if (voice) expect(close).toHaveBeenCalledOnce();
+      act(() => editor().appendText('新稿ABCDE'));
+    }
+    const id = dock ? 'a' : sent ? sends()[0].sessionId : 's1';
+    const inside = mode.startsWith('段内');
+    if (mode === '段前' || inside || mode === '组字') act(() => {
+      if (mode === '组字') body().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      body().textContent = inside ? '原稿临改时' : voice ? '用户原稿临时' : '用户原稿';
+      body().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    if (mode === '段后') act(() => editor().appendText('尾'));
+    const away = ['切走', '永久删除', '无编号切走', '段前', '附件'].includes(mode);
+    if (away || mode === '切回') await select('s2');
+    if (mode === '切回') await select('s1');
+    if (mode === '永久删除') await purge(id);
+    if (dock) {
+      const next = await pendingStage('full', 'a');
+      await act(async () => next.finish());
+    }
+    setSelectionOffsets(body(), away ? 3 : scanEditor(body()).text.length);
+    const before = body().innerHTML;
+    await act(async () => finish());
+    if (mode === '组字') {
+      expect(body().innerHTML).toBe(before);
+      act(() => { body().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    }
+    if (fresh && away) expect(host.textContent).toContain(voice ? '语音识别结果没有可写入的会话' : '文件没有可写入的会话');
+    const base = sent ? '新稿ABCDE' : inside ? '原稿临改时' : mode === '组字' || mode === '段前' ? '用户原稿' : '原稿';
+    const file = ' @"/mock/file.txt" ';
+    const expected = mode === '永久删除' || (fresh && away) ? '' : !voice ? base + file
+      : sent && !empty ? base : base + (mode === '附件' ? file : '') + '最终' + (mode === '段后' ? '尾' : '');
+    await tick(500);
+    expect(readSessionDraft(id)).toEqual({ text: expected, quotes: mode === '引用' ? quotes : [] });
+    expect(readSessionDraft('s2').text).toBe('ORIGINAL2');
+    expect(serialize(readSegments(body()))).toBe(away ? 'ORIGINAL2' : expected);
+    const caret = away ? 3 : scanEditor(body()).text.length - Number(mode === '段后');
+    expect(getSelectionOffsets(body())).toEqual({ anchor: caret, focus: caret });
+    if (dock) {
+      act(() => editor().appendText('!'));
+      await tick(500);
+      expect(readSessionDraft(id).text).toBe(expected + '!');
+    }
+  });
+
   it.each(['无中间结果', '已有中间结果'])('听写结束切走后只替换发起会话的识别段：%s', async path => {
     const recorder = await import('../core/speech/recorder');
     const stream = await import('../core/speech/sttStream');
@@ -675,7 +778,33 @@ describe('主会话轮末额度', () => {
     expect(props().config).toMatchObject({ ...config, permissionMode: 'plan' });
   });
 
-  it('防线：计划交接晚到不抢选择，打开交接会话沿用原配置', async () => {
+  it.each(['正文', '引用', '永久删除', '切回', '后分支'])('迟到分支：%s', async mode => {
+    const view = vi.spyOn(flow, 'ConversationView');
+    await editing();
+    await emit({ t: 'replay', sessionId: 's1', events: [
+      { type: 'cosyee_user', id: 'u', text: 'first', at }, { type: 'cosyee_user', id: 'v', text: 'second', at: at + 1 },
+    ], status: 'idle' } as ServerMsg);
+    await tick(100);
+    let finish!: () => void;
+    vi.spyOn(api, 'forkSession').mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ sessionId: 'child', cwd: session.cwd });
+    }));
+    const props = view.mock.calls.at(-1)![0];
+    if (mode === '后分支') props.onForkAfter!(undefined, false);
+    else props.onFork!('v', false);
+    await select('s2');
+    const quotes = mode === '引用' ? [{ quote: '引用', reply: '回复' }] : [];
+    const text = mode === '正文' ? 'new' : '';
+    writeSessionDraft('child', { text, quotes });
+    if (mode === '永久删除') await purge('child');
+    await select('s1');
+    await act(async () => finish());
+    expect(readSessionDraft('child')).toEqual({ text: mode === '切回' ? 'second' : text, quotes });
+    expect(side().currentSessionId).toBe('s1');
+    expect(host.textContent).toContain('已分支出新会话，见侧栏');
+  });
+
+  it.each([false, true])('防线：计划交接晚到不抢选择，打开交接会话沿用原配置，切回：%s', async back => {
     const { props } = await editing();
     await emit({ t: 'prompts', sessionId: 's1', items: [{ kind: 'plan', id: 'p', plan: '步骤', at }] },
       { t: 'session.config', sessionId: 's1', config: { model: 'opus', effort: 'high' } });
@@ -686,9 +815,11 @@ describe('主会话轮末额度', () => {
     await act(async () => { await vi.dynamicImportSettled(); });
     await act(async () => host.querySelector<HTMLButtonElement>('button[title*="在新会话里按计划执行"]')!.click());
     expect(handoff).toHaveBeenCalledTimes(1);
-    await act(async () => side().onSelectSession('s2'));
+    await select('s2');
+    if (back) await select('s1');
     await act(async () => finish());
-    expect(side().currentSessionId).toBe('s2');
+    expect(side().currentSessionId).toBe(back ? 's1' : 's2');
+    expect(host.textContent).toContain('已交接到新会话，见侧栏');
     await act(async () => side().onSelectSession('child'));
     expect(props().config).toMatchObject({ model: 'opus', effort: 'high', permissionMode: 'auto' });
   });
