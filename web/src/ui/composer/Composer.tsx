@@ -3,7 +3,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ApiModelMap, ModelListItem, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
 import type { Attachment } from '@cosyee/shared';
-import { isVideoPath, itemKind, labelChips, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
+import { isVideoPath, itemKind, labelChips, mention, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
 import { buildQuotedMessage, type QuoteReply } from '../../core/quote';
 import { api } from '../../core/api';
 import { ensureSpeech } from '../../core/speech/ensure';
@@ -614,12 +614,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const doPick = useCallback(async (shift: boolean) => {
     const ed = editorRef.current;
     if (!ed || picking.current || disabled) return;
+    const owner = prevSessionRef.current;
     const saved = savedRange.current ? savedRange.current.cloneRange() : null; // 点按钮前的光标位置
     const mode = supportsMixed ? 'mixed' : shift ? 'folders' : 'files';
     picking.current = true;
     try {
       const { items } = await latest.current.pick(mode);
       if (!items.length) return;
+      if (editorRef.current !== ed || prevSessionRef.current !== owner) {
+        if (!owner) return;
+        const draft = readSessionDraft(owner);
+        const refs = items.map(it => mention(it.path)).join(' ');
+        writeSessionDraft(owner, { ...draft, text: `${draft.text}${/\S$/.test(draft.text) ? ' ' : ''}${refs} ` });
+        return;
+      }
       const nodes: Node[] = [];
       for (const it of items) {
         nodes.push(createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
