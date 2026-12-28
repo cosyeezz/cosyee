@@ -1384,7 +1384,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmAccDir = path.join(root, 'claude', 'vm', 'vmacc1');
     fs.mkdirSync(vmAccDir, { recursive: true });
-    db.write([{ op: 'add', family: 'claude', place: 'vm', account: { id: 'vmacc1', dir: vmAccDir, label: 'VM', createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'vm', family: 'claude', place: 'vm', account: { id: 'vmacc1', dir: vmAccDir, label: 'VM', createdAt: 1 } }]);
 
     const flow = facade.startLogin({
       kind: 'claude',
@@ -2529,7 +2529,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     // 15b：VM 重登改出口后写库失败 → 恢复原网络绑定
     const vmDir = path.join(root, 'claude', 'vm', 'vm15acc');
     fs.mkdirSync(vmDir, { recursive: true });
-    db.write([{ op: 'add', family: 'claude', place: 'vm', account: { id: 'vm15acc', dir: vmDir, label: 'VM15', createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'vm', family: 'claude', place: 'vm', account: { id: 'vm15acc', dir: vmDir, label: 'VM15', createdAt: 1 } }]);
     bindings.set('claude:vm15acc', { place: 'vm', via: 'node', nodeId: 'n1' });
 
     const fRelogin = facade.startLogin({ kind: 'claude', accountId: 'vm15acc', route: { place: 'vm', via: 'direct' } });
@@ -3972,7 +3972,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       const dir = path.join(root, 'claude', place, id);
       fs.mkdirSync(dir, { recursive: true });
       db.write([{
-        op: 'add',
+        op: 'add', directoryPlace: place,
         family: 'claude',
         place,
         account: { id, dir, label: id, createdAt: 1, ...(identityHash ? { identityHash } : {}) },

@@ -832,6 +832,20 @@ export class LoginFlowManager {
 
     let releaseTarget: (() => void) | undefined;
     try {
+      // 在取得虚拟机占用和启动登录句柄前等原目录补验，等待期间可能取消或换代。
+      if (flow.mode === 'relogin' && flow.targetAccountId) {
+        const key = { family: flow.adapter.family, id: flow.targetAccountId };
+        const pending = this.deps.db.directoryReady(key);
+        if (pending) {
+          const original = this.deps.db.get(key);
+          await pending;
+          if (this.isAttemptAborted(flow, token, abort)) return;
+          const row = this.deps.db.get(key);
+          if (!original || !row || row.removedAt !== null || row.generation !== original.generation || row.dir !== original.dir || row.place !== flow.route.place)
+            throw fault('CONFLICT', '账号已变化，请重新登录');
+          if (row.directoryPlace) throw fault('CONFLICT', '账号目录暂时无法核验，请稍后重试');
+        }
+      }
       // 1. 虚拟机位置先通过 VmLifecycle 申请 login 占用
       if (flow.route.place === 'vm') {
         const vm = this.deps.vmLifecycle;

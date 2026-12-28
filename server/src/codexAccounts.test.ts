@@ -1491,7 +1491,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       const dir = path.join(root, key.id);
       writeApiKeyAuth(dir, 'private-key');
       const db = store.accountDb;
-      db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+      db.write([{ op: 'add', directoryPlace: 'host', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
       const ac = new AbortController();
       const pending = acc.observeLocalLogin(key.id, 1, ac.signal);
       if (mode === '取消') ac.abort();

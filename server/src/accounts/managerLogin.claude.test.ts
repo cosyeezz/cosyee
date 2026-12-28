@@ -209,6 +209,30 @@ it.each(['失败', '取消', '超时', '重启'])('Claude 新增%s不留账号�
   expect(h.facade.activeStagingDirs().size).toBe(0);
 });
 
+it('Claude 重登先等登记目录核验，核验完成才启动登录句柄', async () => {
+  const h = setup();
+  const first = h.start();
+  await h.wait(first.flowId, 'waiting'); h.finish();
+  const id = await h.wait(first.flowId, 'done');
+  const key = { family: 'claude', id } as const;
+  const previous = h.ctx;
+  let release!: (dir: string) => void;
+  const gate = new Promise<string>(resolve => { release = resolve; });
+  const spy = vi.spyOn(fs.promises, 'realpath').mockImplementationOnce(() => gate);
+  try {
+    h.db.write([{ op: 'remove', key, at: Date.now() }]);
+    h.db.write([{ op: 'restore', key, place: 'host' }]);
+    const { flowId } = h.start(id);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(h.db.get(key)?.directoryPlace).toBe('pending');
+    expect(h.ctx === previous).toBe(true);
+    release(h.dir);
+    await h.wait(flowId, 'waiting');
+    expect(h.ctx === previous).toBe(false);
+    await h.facade.cancelLogin(flowId);
+  } finally { release(h.dir); spy.mockRestore(); }
+});
+
 it('Claude 重登退出后才恢复；写库失败、身份变化与取消不覆盖旧登录', async () => {
   const h = setup();
   const first = h.start();
