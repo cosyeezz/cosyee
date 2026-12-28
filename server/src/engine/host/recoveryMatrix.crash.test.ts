@@ -16,9 +16,10 @@ const intents = {
 };
 const notice = { conversationId: 'c', toolUseId: 'u', resultId: 'r' };
 const legacy = { cwd: 'work', engine: 'claude', accountId: 'a', isNew: true, args: ['legacy', CONFIG, 'm', 'next', 'continue', 'peer', true] };
-const input = { ...item, state: 'held', heldReason: 'restart', meta: { holdReasons: ['restart'], config: { ...CONFIG, engine: 'claude' } } };
+const parts = [...item.content, { type: 'file', path: 'note' }, { type: 'image', path: 'picture', data: 'AA==' }];
+const input = { ...item, content: parts, state: 'held', heldReason: 'restart', meta: { holdReasons: ['restart'], config: { ...CONFIG, engine: 'claude' } } };
 const columns = {
-  inputs: input, turns: { messageIds: ['writer'] }, frames: { type: 'user', content: item.content },
+  inputs: input, turns: { messageIds: ['writer'] }, frames: { type: 'user', content: parts },
   stops: { state: 'stopped', account: 'a', cwd: 'work' },
   sessions: { cwd: 'work', account: { type: 'claude', machine: 'local', accountId: 'a' }, requests: [{ requestId: 'q' }] },
   compactions: { id: 'c', origin: 'manual', stage: 'compact', attempt: 1, resume: true, startedAt: 1, focus: '', userFocus: '' },
@@ -26,7 +27,7 @@ const columns = {
   rewind: { ...intents.rewind, discard: ['m'], anchor: 'a' },
   handoff: { ...intents.handoff, notifications: [notice], msgId: 'm', toId: SID }, send: legacy,
   handoffs: { description: 'note', target, writer: 'w', error: 'e', dismissed: false, notified: false, notifications: [notice], lastTurnId: 't' },
-  payload: item, original: input,
+  payload: { ...item, content: parts }, original: input,
   jobs: { conversationId: 'c', toolUseId: 'u', description: 'd', agent: 'a', background: true, state: 'done', startedAt: 1 },
   notices: { conversationId: 'c', toolUseId: 'u', status: 'done', description: 'd', result: 'r' },
 };
@@ -66,6 +67,7 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
     const { handoffs } = h.dual.local, db = handoffs['db'];
     for (const field of Object.keys(columns) as Column[]) {
       for (let raw of new Set(['{', 'null', '[]', '{}', '0', ...Array.from(corrupt(columns[field]), v => JSON.stringify(v)),
+        ...(field === 'original' ? [[], [{ type: 'text', text: '' }]].map(content => JSON.stringify({ ...item, content })) : []),
         ...(['inputs', 'payload', 'original'].includes(field) ? [JSON.stringify({ ...item, messageId: 'wrong' })] : [])])) {
         const id = randomUUID();
         let child: string | undefined;
@@ -115,6 +117,11 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
             break;
           }
           default: db.prepare("INSERT INTO operations VALUES(?,?,'m',?,?,1)").run(id, field, field === 'handoff' ? 'sending' : 'pending', raw);
+        }
+        // 还要核对读取边界，避免下游二次报错掩盖漏校验。
+        if (raw !== '{') {
+          if (field === 'turns') expect.soft(() => h.store.turnInput(id, 't'), raw).toThrow('回合记录损坏');
+          if (Object.hasOwn(intents, field)) expect.soft(() => h.store.intents(field, id), raw).toThrow('操作意图损坏');
         }
         cases.push({ id, field, child, label: `${field}: ${raw}` });
       }
@@ -195,6 +202,15 @@ it('重复位置不结清整理回执', async () => {
   expect(db.prepare("SELECT count(*) n FROM delivery_receipts WHERE s=? AND state='reserved'").get(source)?.n).toBe(2);
 });
 
+it('旧发送损坏隔离后不重新挂回交接占用', async () => {
+  const h = boot();
+  h.dual.local.handoffs.begin(source, 'r');
+  h.store.intent(source, 'send', 'waiting', {}, 'm');
+  await h.manager.coordinator.recovery.openMailbox();
+  expect(h.dual.local.mailbox.sessionError(source)).toContain('会话数据损坏');
+  expect(h.manager.coordinator.pendingFlows.has(source)).toBe(false);
+});
+
 it('旧发送迁移 SQLite 故障拒绝启动，同宿主排障重试只投一次', async () => {
   let h = boot();
   await queue(h);
@@ -257,6 +273,7 @@ it('delivered 无受理证据不占用、不确认，跨宿主只提示一次并
     expect(h.manager.handoffs.progress(source)).toMatchObject({ state: 'failed', error: expect.stringContaining('中断') });
     expect(unread.mock.calls.filter(([s]) => s === source)).toHaveLength(i ? 0 : 1);
     expect(send).not.toHaveBeenCalled();
+    expect(handoffs.unfinished()).toMatchObject([{ state: 'prepared', description: 'note' }]);
     expect(handoffs.reusable(source, 't', handoffs)).toMatchObject({ state: 'prepared', description: 'note', messageId: saved.messageId, targetS: saved.targetS });
     if (i === 2) break;
     await h.state.idle();
