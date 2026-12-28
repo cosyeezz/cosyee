@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { vi } from 'vitest';
 import type { SessionConfig, SkillMode } from '@cosyee/shared';
 import { Manager } from '../../claude/manager.js';
+import { patchConfig } from './configHttpFixture.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../shared/pathIds.js';
 import { testSessions } from '../../session/sessionFixture.js';
@@ -509,10 +510,9 @@ export function settingsFixture(engine: EngineName, initialCfg: SessionConfig) {
     const host: SettingsHost = {
       manager, dual, sessionStore, cwd, home, claudeDir, errors, broadcasts,
       patchSession: async config => {
-        const result = await manager.coordinator.run({ type: 'configure', sessionId: SID, config }, { by: 'user' });
-        if (result.status === 'done') return { status: 200, body: result.configured! };
-        if (result.status === 'failed') return { status: result.code, body: { error: { message: result.error } } };
-        throw new Error('配置未完成');
+        const result = await patchConfig(manager, SID, config);
+        if (typeof result.body.error === 'string') result.body.error = { message: result.body.error };
+        return result;
       },
       getSession: () => callRoute('GET', `/api/engine/sessions/${SID}`),
       getSessionContext: () => callRoute('GET', `/api/engine/sessions/${SID}/context`),

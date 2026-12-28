@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
-import { Manager } from '../../claude/manager.js';
+import { Manager, type Client } from '../../claude/manager.js';
+import { patchConfig } from './configHttpFixture.js';
 import * as bin from '../../cli/process.js';
 import type { RunnerTimings } from '../../claude/runnerTypes.js';
 import { PromptStore } from '../../claude/promptStore.js';
@@ -646,8 +647,8 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
   /** 界面收到的 settings（applied）事件 */
   const shownSettings: Array<{ model?: string; effort?: string }> = [];
   const switchEvents: Array<{ state: string; from: string; to: string; error?: string }> = [];
-  const client = {
-    send: (m: { t: string; applied?: unknown; config?: SessionConfig; state?: string; from?: string; to?: string; error?: string; message?: string }) => {
+  const client: Client = {
+    send: m => {
       if (m.t === 'error' && m.message) errors.push(m.message);
       if (m.t === 'session.config') shownConfigs.push(m.config!);
       if (m.t === 'settings') shownSettings.push((m as { applied?: { model?: string; effort?: string } }).applied ?? {});
@@ -656,9 +657,9 @@ function createSwitchHarness(engine: NativeEngine, opts: { timings?: Partial<Run
       }
     },
   };
-  manager['subs'].set(SID, new Set([client]) as never);
+  manager['subs'].set(SID, new Set([client]));
   // session.config 由 broadcast 发给全部连接，不走会话订阅
-  manager['clients'].add(client as never);
+  manager['clients'].add(client);
 
   const readTrace = (): TraceEntry[] =>
     fs.existsSync(traceFile)
@@ -1283,8 +1284,8 @@ describe('换号加载 - 公共场景', () => {
     await new Promise(r => setTimeout(r, 150));
     const at = h.shownConfigs.length;
     const { model, effort } = PICKED[h.engine];
-    const picked = await h.manager.coordinator.run({ type: 'configure', sessionId: SID, config: { model, effort } }, { by: 'user' });
-    expect(picked.status).toBe('done');
+    const picked = await patchConfig(h.manager, SID, { model, effort });
+    expect(picked).toMatchObject({ status: 200, body: { fields: { model: { ok: true }, effort: { ok: true } } } });
     expect(h.errors).toEqual([]);
     expect(h.configs.get(SID)).toMatchObject(PICKED[h.engine]);
     await new Promise(r => setTimeout(r, 150));

@@ -1,6 +1,8 @@
 // Claude 换号失败退回：换号时不加载目标进程，失败点在写绑定或写完配置之后、续跑之前。
 import { afterEach, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
+import type { Client } from '../../claude/manager.js';
+import { patchConfig } from './configHttpFixture.js';
 import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
 
 let f: ReturnType<typeof crashFixture> | undefined;
@@ -13,7 +15,7 @@ it.each((['写绑定', '续跑前'] as const).flatMap(at => [[at, '已指定'], 
     const m = h.manager;
     const shown: SessionConfig[] = [];
     // session.config 由 broadcast 发给全部连接，不走会话订阅
-    m['clients'].add({ send: (x: { t: string; config?: SessionConfig }) => { if (x.t === 'session.config') shown.push(x.config!); } } as never);
+    m['clients'].add({ send: x => { if (x.t === 'session.config') shown.push(x.config); } });
     const chat = async (text: string, isNew = false) => {
       m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
       await until(() => h.errors.length || f!.received().some(t => t.includes(text)), text);
@@ -49,10 +51,10 @@ it.each(['等待排空', '续跑前'] as const)('S22: Claude 换号中（%s）�
   const h: Host = f.boot();
   const m = h.manager;
   const shown: SessionConfig[] = [];
-  const client = { send: (x: { t: string; config?: SessionConfig; message?: string }) => {
+  const client: Client = { send: x => {
     if (x.t === 'session.config') shown.push(x.config!);
     if (x.t === 'error') h.errors.push(String(x.message));
-  } } as never;
+  } };
   m['clients'].add(client);
   const chat = async (text: string, isNew = false) => {
     m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
@@ -65,7 +67,7 @@ it.each(['等待排空', '续跑前'] as const)('S22: Claude 换号中（%s）�
   // 用户改完后界面就显示所选值，只看之后推送的配置
   const pick = async () => {
     shown.length = 0;
-    await m.coordinator.run({ type: 'configure', sessionId: SID, config: { model: picked.model, effort: picked.effort } }, { by: 'user' });
+    expect((await patchConfig(m, SID, { model: picked.model, effort: picked.effort })).status).toBe(200);
   };
   if (at === '等待排空') {
     const drain = m.coordinator.drainSession.bind(m.coordinator);
@@ -95,9 +97,9 @@ it('S23: Claude 换号中用户选了原账号不支持的模型，退回后保�
   const h: Host = f.boot();
   const m = h.manager;
   const errors: string[] = [];
-  const client = { send: (x: { t: string; message?: string }) => { if (x.t === 'error') errors.push(String(x.message)); } } as never;
+  const client: Client = { send: x => { if (x.t === 'error') errors.push(String(x.message)); } };
   m['clients'].add(client);
-  m['subs'].set(SID, new Set([client]) as never);
+  m['subs'].set(SID, new Set([client]));
   const chat = async (text: string, isNew = false) => {
     m['sendInternal'](SID, h.cwd, text, h.sessionStore.configOf(SID)!, { msgId: crypto.randomUUID(), mode: 'later', isNew });
     await until(() => f!.received().some(t => t.includes(text)), text);
@@ -107,7 +109,7 @@ it('S23: Claude 换号中用户选了原账号不支持的模型，退回后保�
   const available = m.modelAvailableOnAccount.bind(m);
   vi.spyOn(m, 'modelAvailableOnAccount').mockImplementation((id, account, model) => !(account === 'a' && model === 'opus') && available(id, account, model));
   vi.spyOn(m.coordinator.recovery, 'resumeSession').mockImplementationOnce(async () => {
-    await m.coordinator.run({ type: 'configure', sessionId: SID, config: { model: 'opus', effort: 'medium' } }, { by: 'user' });
+    expect((await patchConfig(m, SID, { model: 'opus', effort: 'medium' })).status).toBe(200);
     throw Error('目标账号已停用');
   });
   expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false, code: 409 });
@@ -129,7 +131,7 @@ it('Claude 换号写入目标模型后用户只切换计划模式，退回后恢
   vi.spyOn(m.coordinator.recovery, 'resumeSession').mockImplementationOnce(async () => {
     const shown = h.sessionStore.configOf(SID)!;
     expect(shown).toMatchObject({ model: 'haiku', effort: 'high' });
-    await m.coordinator.run({ type: 'configure', sessionId: SID, config: { permissionMode: 'plan' } }, { by: 'user' });
+    expect((await patchConfig(m, SID, { permissionMode: 'plan' })).status).toBe(200);
     throw Error('目标账号已停用');
   });
   expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false });

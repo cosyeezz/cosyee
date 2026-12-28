@@ -17,6 +17,8 @@ import { mcp as codexMcp, tools as codexTools } from './adapters/codex/common/fi
 import type { Json } from './adapters/codex/common/rpc.js';
 import { createConformanceDir } from './conformance/fixture.js';
 import { engineRoute } from './consumers/routes.js';
+import { patchConfig } from './host/configHttpFixture.js';
+import { crashFixture } from './host/crashFixture.js';
 import { createScheduledAgent } from './host/automation.js';
 import { createDelegateBackend } from './host/delegateBackend.js';
 import { createHostTestRegistry } from './runtime/testing.js';
@@ -528,6 +530,14 @@ describe('只读标记与宿主策略端到端验收', () => {
       const run = await backend.run({ cwd, prompt: '只读会话', readOnly: true, signal: new AbortController().signal });
       expect(registry.store.get(run.sessionId)?.resources?.readOnly).toBe(true);
 
+      const host = crashFixture('claude');
+      try {
+        const { manager } = host.boot();
+        for (const patch of [{ readOnly: false }, { resources: { readOnly: false } }, { tools: { readOnly: false } }]) {
+          expect((await patchConfig(manager, run.sessionId, patch)).status).toBe(400);
+          expect(registry.store.get(run.sessionId)?.resources?.readOnly).toBe(true);
+        }
+      } finally { await host.dispose(); }
       const r2 = await callEngineRoute(registry, 'PATCH', `/api/engine/sessions/${run.sessionId}`, {
         resources: { readOnly: false },
       });
