@@ -1975,8 +1975,8 @@ async function assembleServer(
       const row = accountDb.get({ family: 'codebuddy', id });
       return row?.generation === generation ? row?.observation?.credits?.value ?? null : null;
     },
-    observeBalance: (id, generation, at, value) => generation !== undefined && accountsOpen()
-      && !!codebuddyAccounts?.observeBalance(id, generation, at, value),
+    observeBalance: (id, generation, at, value, binding) => generation !== undefined && accountsOpen()
+      && !!codebuddyAccounts?.observeBalance(id, generation, at, value, binding),
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
     hostBlocked: hostBlocked('codebuddy'),
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),

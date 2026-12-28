@@ -681,13 +681,14 @@ export class CodeBuddyAccounts {
     if (row?.identityHash && this.matchesIdentity(row)) return row.generation;
   }
 
-  observeBalance(id: string, generation: number, at: number, credits?: CodeBuddyCredits): boolean {
+  observeBalance(id: string, generation: number, at: number, credits?: CodeBuddyCredits, binding?: string): boolean {
     if (this.balanceGeneration(id) !== generation) return false;
     const key = { family: 'codebuddy' as const, id };
     const row = this.db.get(key)!;
+    if (credits && binding !== quotaBinding(row)) return false;
     const prior = row.observation?.credits;
     if ((prior?.checkedAt ?? -1) >= at) return false;
-    this.db.write([{ op: 'observe', key, generation, value: credits ? { at, credits, quotaBinding: quotaBinding(row) } : { at, creditsFailed: true } }]);
+    this.db.write([{ op: 'observe', key, generation, value: credits ? { at, credits, quotaBinding: binding } : { at, creditsFailed: true } }]);
     const sample = this.db.get(key)?.observation?.credits;
     return sample?.checkedAt === at && (!credits || sample.fetchedAt === at);
   }

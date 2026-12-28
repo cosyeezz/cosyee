@@ -15,7 +15,7 @@ import {
   fetchWorkbuddyPackages,
   fetchWorkbuddyStatus,
   normalizeWeekProgress,
-  readCheckinCredential,
+  readCheckinCredential as readCredential,
   type CheckinCredentialOk,
 } from './client.js';
 import { enrichCreditGroups } from './credits.js';
@@ -159,6 +159,12 @@ function sanitizeActivity(raw: unknown): CheckinActivity | null {
     endTime: typeof raw.endTime === 'string' ? raw.endTime.slice(0, 64) : '',
     dailyCredit: finiteNonNeg(raw.dailyCredit, 0),
   };
+}
+
+function readCheckinCredential(dir: string, now: number) {
+  const binding = quotaBinding({ family: 'codebuddy', id: '', dir });
+  const credential = readCredential(dir, now);
+  return credential.kind === 'ok' ? { ...credential, binding } : credential;
 }
 
 function isBalanceGeneration(value: unknown): value is number {
@@ -450,13 +456,13 @@ export class CheckinService {
   /** 账号锁内采集；账号库接纳新样本后才更新每日历史。 */
   private async refreshBalance(
     acc: CheckinAccountSource,
-    cred: CheckinCredentialOk,
+    cred: CheckinCredentialOk & { binding: string | undefined },
     expected: number | undefined | null,
     signal?: AbortSignal,
   ): Promise<boolean> {
     const { id } = acc;
     const binding = () => quotaBinding({ family: 'codebuddy', id, dir: acc.dir });
-    const started = binding();
+    const started = cred.binding;
     const invalid = () => this.disposed || signal?.aborted || this.offVm(acc) || this.moved(acc) || this.balanceGeneration(id) !== expected || binding() !== started;
     if (expected === null || invalid()) return false;
     try {
@@ -492,7 +498,7 @@ export class CheckinService {
         credits: round2(r.balance), at: ts, groups, planName: r.planName || undefined,
         today: balanceChange(days, key, yesterday), yesterday: balanceChange(days, yesterday, beijingDateKey(ts - 2 * DAY_MS)),
         ...(real.length ? { total: round2(real.reduce((s, g) => s + g.total, 0)), used: round2(real.reduce((s, g) => s + g.used, 0)) } : {}),
-      })) return false;
+      }, started)) return false;
       const rec = this.ensureRecord(id);
       rec.balanceGeneration = expected;
       if (r.planName) rec.planName = r.planName;

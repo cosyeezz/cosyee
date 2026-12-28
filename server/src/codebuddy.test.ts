@@ -1,6 +1,7 @@
 import { type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import { quotaBinding } from './accounts/quota-binding.js';
 import { fault } from './engine/contract.js';
 import os from 'node:os';
 import path from 'node:path';
@@ -865,7 +866,7 @@ describe('CodeBuddyAccounts', () => {
     const at = ++now;
     expect(acc.observeBalance(id, 1, at, { at, credits: 9, groups: [
       { kind: 'slice:test', name: '今日切片额度', total: 10, used: 1, remain: 9 },
-    ] })).toBe(true);
+    ] }, quotaBinding(store.accountDb.get(key)!))).toBe(true);
     expect(acc.observeBalance(id, 1, ++now)).toBe(true);
     acc.noteQuota(id, { model: 'new', percent: 0, resetAt: null }, 1);
     expect(store.accountDb.get(key)?.observation?.credits).toMatchObject({ status: 'failed', fetchedAt: at, value: { credits: 9 } });
@@ -883,7 +884,8 @@ describe('CodeBuddyAccounts', () => {
     acc.noteQuota(id, { model: 'current', percent: 33, resetAt: null }, 1);
     const original = db.get(key)!.observation!.quota;
     const at = ++now;
-    expect(acc.observeBalance(id, 1, at, { at, credits: 12, groups: [] })).toBe(true);
+    expect(acc.observeBalance(id, 1, at, { at, credits: 12, groups: [] }, 'previous')).toBe(false);
+    expect(acc.observeBalance(id, 1, at, { at, credits: 12, groups: [] }, quotaBinding(db.get(key)!))).toBe(true);
     const reopen = () => {
       fs.writeFileSync(quotaFile, JSON.stringify({ [id]: [{ model: 'old', percent: 99, resetAt: null, at: at - 100 }] }));
       const manager = new CodeBuddyAccounts({
