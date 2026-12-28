@@ -42,6 +42,7 @@ export interface ActiveHandoff {
   finishing?: Promise<void>;
   /** 重启后接着等送达，整理回合已不在 */
   recovered?: boolean;
+  failureCleared?: boolean;
   historical?: boolean;
   record?: HandoffRecord;
   msgId?: string;
@@ -177,14 +178,15 @@ export class Handoff {
   private notice(record: HandoffRecord, emit = true) {
     const id = record.s;
     if (record.dismissed) return;
+    const previous = this.lost.get(id);
     this.lost.set(id, record.state === 'delivered' ? record.error! : '服务重启，交接已中断，请重新发起');
+    if (emit && previous !== this.lost.get(id)) this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
     if (record.notified) return;
     const key = noticeKey(record);
     if (this.notices.has(key)) return;
-    const fresh = this.p.dots.markHandoffUnread(id, key);
+    this.p.dots.markHandoffUnread(id, key);
     this.notices.add(key);
     void this.saveNotice(record, key);
-    if (fresh && emit) this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
   }
 
   private interrupt(record: HandoffRecord, historical = false) {
@@ -230,7 +232,9 @@ export class Handoff {
           && (record.notified || this.notices.has(key) || this.p.dots.hasHandoffNotice?.(id, key))
           ? { state: 'failed', error: record.error } : { state: 'preparing' };
         const active: ActiveHandoff = { jobs: this.p.jobsFor(id), cwd, recovered: true, writerEnded: true, record, historical, info };
+        const publish = info.state === 'failed' && this.lost.get(id) !== info.error;
         this.takeOver(id, active);
+        if (publish) this.p.emit(id, { t: 'handoff', sessionId: id, info });
         void this.deliverSaved(id, active);
       } catch (error) { recovery.isolate(id, error); }
     }
@@ -239,18 +243,33 @@ export class Handoff {
   progress(id: string): HandoffProgress | null {
     const error = this.lost.get(id);
     const active = this.active.get(id);
+    if (active?.failureCleared) return null;
     return (active?.historical ? undefined : active?.info) ?? (error ? { state: 'failed', error } : null);
   }
 
-  clearLostHandoff(id: string) {
-    this.clearFailure(id, true);
+  forget(id: string) {
+    const active = this.active.get(id);
+    if (active) this.endHandoff(id, active);
+    this.lost.delete(id);
   }
 
-  private clearFailure(id: string, dismiss: boolean) {
-    if (!this.lost.has(id)) return;
-    if (dismiss) this.p.dual.local.handoffs.dismiss(id);
-    this.lost.delete(id);
-    this.p.dual.local.store.finishIntent(id, 'handoff');
+  clearLostHandoff(id: string, explicit = false) {
+    this.clearFailure(id, true, explicit);
+  }
+
+  private clearFailure(id: string, dismiss: boolean, explicit = false) {
+    const active = this.active.get(id);
+    if (dismiss && active?.recovered && active.info.state === 'failed' && !active.failureCleared && active.record) {
+      // 只消费本次补确认的旧错误；继续用新版本确认，不能让迟到的同一失败重新弹出。
+      active.record = this.p.dual.local.handoffs.dismissConfirmation(active.record);
+      active.failureCleared = true;
+    } else {
+      // 投递前失败只有实时事件，尚未进入 lost。普通消息不为此额外查库。
+      if (!this.lost.has(id) && !(explicit && !active)) return;
+      if (dismiss && active && !active.historical) return;
+      if (dismiss) this.p.dual.local.handoffs.dismiss(id);
+    }
+    if (this.lost.delete(id)) this.p.dual.local.store.finishIntent(id, 'handoff');
     this.p.emit(id, { t: 'handoff', sessionId: id, info: null });
   }
 
@@ -298,6 +317,7 @@ export class Handoff {
 
   failHandoff(id: string, active: ActiveHandoff, error: string): void {
     const info = { state: 'failed', error } as const;
+    if (active.failureCleared && active.info.error === error) return this.endHandoff(id, active, info);
     if (active.record?.state === 'delivered' && this.active.get(id) === active) {
       if (!active.historical) this.lost.set(id, error);
       try {
@@ -450,11 +470,12 @@ export class Handoff {
 
   private confirm(id: string, active: ActiveHandoff, newSessionId: string) {
     const { handoffs, store } = this.p.dual.local, record = active.record;
-    // 委派通知另库存储，先核实再转交；落盘期间信箱仍可变化。
+    // 委派通知另库存储，落盘期间信箱和失败提示的消费版本都可能变化。
     const transfer = !record || handoffs.accepted(record);
     if (transfer) active.jobs.ackNotification(active.notifications ?? [], newSessionId);
     active.finishing = (transfer ? active.jobs.flushPersist() : Promise.resolve()).then(() => {
       if (this.p.shuttingDown || this.active.get(id) !== active) return;
+      const record = active.record;
       if (record) {
         const saved = handoffs.advance(record, 'done', () => {
           if (!handoffs.accepted(record)) return 'missing';

@@ -20,7 +20,7 @@ interface ManualContext {
 
 interface Ports extends DrainPorts {
   switches: Pick<SwitchAccount, 'start'>;
-  handoffs: Pick<Handoff, 'handoffSession'>;
+  handoffs: Pick<Handoff, 'handoffSession' | 'forget'>;
   plan(): PlanPorts;
   manual(id: string, focus?: string, context?: ManualContext): Promise<void>;
   quota(id: string, target: CompactTarget, expected?: StopInfo): Promise<CompactResult>;
@@ -134,6 +134,7 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
 
   override forget(id: string) {
     this.queues.delete(id);
+    this.source.handoffs.forget(id);
     this.recovery.forget(id);
     super.forget(id);
   }

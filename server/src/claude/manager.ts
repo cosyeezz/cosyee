@@ -6131,8 +6131,6 @@ export class Manager {
     }
     this.turnEndListeners.delete(id);
     this.foreground.end(id);
-    const handoff = this.activeHandoffs.get(id);
-    if (handoff) this.handoffs.endHandoff(id, handoff);
     this.coordinator.forget(id);
     this.quotaRetryPaused.delete(id);
     this.drafts.delete(id);

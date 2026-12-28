@@ -942,10 +942,21 @@ describe('交接等待安全点和子代理完成', () => {
     const failed = (error: string) => render({ ...base, view: { ...view, handoff: { state: 'failed', error } } });
     failed('投递失败');
     act(() => host!.querySelector('button')!.click());
+    expect(fetch).toHaveBeenCalledWith('/api/sessions/s1/handoff?dismiss=1', expect.objectContaining({ method: 'DELETE' }));
     failed('投递失败');
     expect(host!.querySelector('.is-handoff')).toBeNull();
     failed('整理账号不可用');
     expect(host!.textContent).toContain('整理账号不可用');
+  });
+
+  it('知道了立即隐藏，服务端清理失败可再点', async () => {
+    vi.spyOn(api, 'dismissHandoff').mockRejectedValueOnce(new Error('网络错误'));
+    render({ ...base, view: { ...view, handoff: { state: 'failed', error: '投递失败' } } });
+    act(() => host!.querySelector('button')!.click());
+    expect(host!.querySelector('.is-handoff')).toBeNull();
+    await flush();
+    expect(host!.textContent).toContain('网络错误');
+    expect(host!.textContent).toContain('知道了');
   });
 
   it('停止提示条的设置只保存偏好，不发起交接', async () => {

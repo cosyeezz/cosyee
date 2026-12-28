@@ -263,6 +263,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
       key={`${liveId}:${progress.state}:${progress.newSessionId ?? progress.error ?? ''}`}
       info={progress}
       onCancel={() => api.cancelHandoff(liveId)}
+      onDismiss={() => api.dismissHandoff(liveId)}
       onOpen={selectSession && (id => selectSession(id, current?.cwd))}
     />
   ) : null, [liveId, progress, selectSession, current?.cwd]);

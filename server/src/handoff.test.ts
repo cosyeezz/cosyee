@@ -1959,6 +1959,30 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
     }
   });
 
+  it.each(['冷恢复', '投递失败'])('知道了通过 DELETE 消费失败，广播清空且重新订阅不再出现：%s', async mode => {
+    const h = makeHarness();
+    h.startSession(SID);
+    const flow = h.manager.handoffs;
+    const store = h.host.dual.local.handoffs;
+    const row = store.prepare(store.begin(SID, 'r'), 'note', { ...PREF.target, engine: 'claude' }, 't')!;
+    store.advance(row, 'failed');
+    if (mode === '冷恢复') flow.recoverSaved();
+    expect(flow.progress(SID)?.state).toBe(mode === '冷恢复' ? 'failed' : undefined);
+    const emit = vi.spyOn(flow['p'], 'emit');
+    const srv = await startHttp(h);
+    try {
+      const res = await fetch(`${srv.base}/api/sessions/${SID}/handoff?dismiss=1`, { method: 'DELETE' });
+      expect(res.status).toBe(200);
+      expect(flow.progress(SID)).toBeNull();
+      expect(store.unfinished()[0]).toMatchObject({ dismissed: true, description: 'note' });
+      flow.recoverSaved();
+      expect(emit).toHaveBeenCalledWith(SID, { t: 'handoff', sessionId: SID, info: null });
+      const send = vi.fn();
+      await h.manager['subscribe']({ send }, SID);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'handoff', info: null }));
+    } finally { await srv.close(); }
+  });
+
   it('带委派的 POST 立即返回剩余数，双击复用进度，DELETE 仅取消一次', async () => {
     const h = wrapHarness();
     h.startSession(SID);
@@ -1972,6 +1996,7 @@ describe('HTTP：handoff / handoff-prefs / retry-action', () => {
         expect(await response.json()).toEqual({ ok: true, wrapping: 1 });
       }
       expect(a.runs).toHaveLength(1);
+      await fetch(srv.base + url + '?dismiss=1', { method: 'DELETE' });
       for (const cancelled of [true, false]) {
         const res = await fetch(srv.base + url, { method: 'DELETE' });
         expect(res.status).toBe(200);

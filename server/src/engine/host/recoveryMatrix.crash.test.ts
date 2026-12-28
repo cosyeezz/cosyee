@@ -681,7 +681,7 @@ function handoffEvents(h: Host) {
   return events;
 }
 
-it.each(['原地补确认', '断电重启', '确认成功', '错误变化'])('冷恢复中途订阅保持已提醒失败，只有结果变化才广播：%s', async mode => {
+it.each(['原地补确认', '断电重启', '确认成功', '错误变化', '普通消息', '忽略后成功'])('冷恢复前、中、后订阅同步失败快照，蓝点独立去重：%s', async mode => {
   let h = boot();
   const s = h.dual.local.handoffs;
   const row = s.prepare(s.begin(source, 'r'), 'note', target, 't')!;
@@ -701,8 +701,12 @@ it.each(['原地补确认', '断电重启', '确认成功', '错误变化'])('�
     h = boot(copy);
     h.manager['cwdOf'].set(source, h.cwd);
     refuse();
-  } else if (mode === '确认成功') s['db'].exec('DROP TRIGGER refuse');
-  else if (mode === '错误变化') s.confirmationFailed(s.unfinished()[0], '此前的错误');
+  } else if (mode === '确认成功' || mode === '忽略后成功') s['db'].exec('DROP TRIGGER refuse');
+  else if (mode === '错误变化') {
+    const changed = s.confirmationFailed(s.unfinished()[0], '此前的错误')!;
+    s.notified(changed);
+    h.manager.handoffs.lost.set(source, changed.error!);
+  }
 
   const flow = h.manager.handoffs, saved = h.dual.local.handoffs.unfinished()[0];
   expect(saved.notified).toBe(true);
@@ -730,14 +734,27 @@ it.each(['原地补确认', '断电重启', '确认成功', '错误变化'])('�
     b = await subscribe();
     expect(b).toEqual(['failed']);
     expect(flow.progress(source)).toEqual({ state: 'failed', error: saved.error });
+    if (mode === '普通消息' || mode === '忽略后成功') {
+      if (mode === '普通消息') {
+        h.bindAccount(source, 'a');
+        h.sessionStore.setConfig(source, CONFIG);
+        await h.manager['submitInternal'](source, h.cwd, '新的普通消息', CONFIG);
+      } else flow.clearLostHandoff(source);
+      expect(flow.progress(source)).toBeNull();
+      expect(await subscribe()).toEqual(['clear']);
+      expect(s.unfinished()[0].dismissed).toBe(true);
+    }
   } finally { release(); }
   await start;
   await until(() => !flow.active.size);
-  const change = mode === '确认成功' ? ['done'] : mode === '错误变化' ? ['failed'] : [];
-  expect(a).toEqual(change);
+  const change = mode === '确认成功' ? ['done'] : mode === '错误变化' ? ['failed']
+    : mode === '普通消息' ? ['clear'] : mode === '忽略后成功' ? ['clear', 'done'] : [];
+  expect(a).toEqual(mode === '断电重启' ? ['failed'] : change);
   expect(b).toEqual(['failed', ...change]);
-  expect(h.state.state.unread[source]).toBeUndefined();
-  if (mode !== '确认成功') expect(await subscribe()).toEqual(['failed']);
+  expect(h.state.state.unread[source]).toBe(mode === '错误变化' ? true : undefined);
+  const c = await subscribe();
+  expect(c).toEqual([change.includes('done') || mode === '普通消息' ? 'clear' : 'failed']);
+  if (mode === '断电重启') expect([a.at(-1), b.at(-1), c.at(-1)]).toEqual(['failed', 'failed', 'failed']);
 });
 
 it('确认失败查看后记账前断电，再次失败不点亮，忽略后新失败再提醒', async () => {
@@ -758,7 +775,7 @@ it('确认失败查看后记账前断电，再次失败不点亮，忽略后新�
     await until(() => !h.manager.handoffs.active.size);
     await h.state.idle();
     expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
-    expect.soft(events).toEqual(i === 1 ? [] : ['failed']);
+    expect.soft(events).toEqual(['failed']);
     expect.soft(mark.mock.calls.filter(([id]) => id === source)).toHaveLength(i === 1 ? 0 : 1);
     expect.soft(h.state.state.unread[source]).toBe(i === 1 ? undefined : true);
     if (i === 2) break;
@@ -769,6 +786,15 @@ it('确认失败查看后记账前断电，再次失败不点亮，忽略后新�
     await h.close();
     h = boot(copy);
   }
+});
+
+it('永久遗忘清除交接中断快照', async () => {
+  const h = boot();
+  h.dual.local.handoffs.begin(source, 'r');
+  await h.mainMailbox.start();
+  expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
+  h.manager.forgetSession(source);
+  expect(h.manager.handoffs.progress(source)).toBeNull();
 });
 
 it('改选逐字段判断目标，复用相同设置只清旧投递错误', () => {
@@ -956,7 +982,7 @@ it('扫描后截断和未受理交接跨重启各只提醒一次', async () => {
     for (const id of [source, SID]) {
       expect(h.manager.handoffs.progress(id)?.state).toBe('failed');
       expect.soft(unread.mock.calls.filter(([s]) => s === id)).toHaveLength(1 - i);
-      expect.soft(emit.mock.calls.filter(([s, ev]) => s === id && ev.t === 'handoff')).toHaveLength(1 - i);
+      expect.soft(emit.mock.calls.filter(([s, ev]) => s === id && ev.t === 'handoff')).toHaveLength(1);
     }
   }
 });

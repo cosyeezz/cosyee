@@ -567,6 +567,8 @@ export const api = {
   handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
     req<{ ok: true; wrapping?: number }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
   /** 仅取消等待阶段的交接 */
+  dismissHandoff: (id: string) =>
+    req<{ ok: true }>('DELETE', `/api/sessions/${encodeURIComponent(id)}/handoff?dismiss=1`),
   cancelHandoff: (id: string) =>
     req<{ ok: true; cancelled: boolean }>('DELETE', `/api/sessions/${encodeURIComponent(id)}/handoff`),
   /** 等待额度重置时设置到点动作，只有压缩需要指定其它账号及模型 */

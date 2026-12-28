@@ -183,7 +183,14 @@ export class HandoffStore {
   }
 
   confirmationFailed(record: HandoffRecord, error: string) {
-    return this.update(record, 'delivered', { error, ...(record.dismissed && this.nextReminder(record)) });
+    const changed = record.error && record.error !== error;
+    return this.update(record, 'delivered', { error, ...((record.dismissed || changed) && this.nextReminder(record)) });
+  }
+
+  dismissConfirmation(record: HandoffRecord) {
+    const saved = this.update(record, 'delivered', { dismissed: true });
+    if (!saved) throw new Error('交接已变更');
+    return saved;
   }
 
   dismiss(s: string) {

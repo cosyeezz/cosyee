@@ -3328,6 +3328,10 @@ export function createHandler(deps: HttpDeps) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
+      if (method === 'DELETE' && q.get('dismiss') === '1') {
+        deps.manager.handoffs.clearLostHandoff(id, true);
+        return sendJson(res, 200, { ok: true });
+      }
       if (method === 'DELETE') return sendJson(res, 200, { ok: true, cancelled: deps.manager.cancelHandoff(id) });
       const body = await readJson(req);
       const engine = deps.manager.engineIdOf(id);
