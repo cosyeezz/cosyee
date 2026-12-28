@@ -154,7 +154,7 @@ describe('会话发送保护', () => {
       act(() => draftWrites.purge(mode));
       expect(close).toHaveBeenCalledOnce();
       expect(cancel).toHaveBeenCalledOnce();
-      await act(async () => { cb.onFallback!(); });
+      await act(async () => { cb.onFallback!('fallback', '流式识别不可用'); });
       expect(batch).not.toHaveBeenCalled();
     }
   });

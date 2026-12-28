@@ -5,6 +5,16 @@ function applyToString(base: string, from: number, to: number, insert: string): 
   return base.slice(0, from) + insert + base.slice(to);
 }
 
+it.each([
+  ['甲甲', '甲', 0, 1, '新甲'], ['甲甲', '甲甲甲', 2, 2, '甲甲甲新'],
+  ['😀', '𐈀', 1, 0, '𐈀新'], ['😀', '😁', undefined, 0, '😁新'], ['😀', '𐈀', undefined, 0, '𐈀新'],
+] as const)('推断替换 %s → %s，光标 %s 不越界或拆开代理对', (old, next, caret, to, expected) => {
+  const range = new DictationRange(old, { from: 0, to });
+  range.move(next, undefined, caret);
+  const edit = range.replace(next, '新');
+  expect(applyToString(next, edit.from, edit.to, edit.insert)).toBe(expected);
+});
+
 it.each(['哈', '😀'])('光标错位时重复的 %s 可能插在段内，保留所有文字', word => {
   const range = new DictationRange('前后', { from: 1, to: 1 });
   range.replace('前后', word.repeat(2));
