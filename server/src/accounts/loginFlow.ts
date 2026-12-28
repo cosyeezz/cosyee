@@ -1234,7 +1234,10 @@ export class LoginFlowManager {
           ? await this.deps.loginTargets.committing(vmRef, save) : await save();
 
         // 写库成功后再清除暂存标记；若删标记失败绝不回退为 failed，仅记 warning 并进入 done
-        try { outcome.afterCommit?.(); }
+        try {
+          if (flow.mode === 'relogin') this.deps.db.retryDirectory({ family: flow.adapter.family, id: finalAccountId });
+          outcome.afterCommit?.();
+        }
         catch { warnings.push('账号已保存，但刷新账号状态失败'); }
         if (flow.pendingWarning) {
           warnings.push(flow.pendingWarning);

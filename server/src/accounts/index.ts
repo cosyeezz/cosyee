@@ -936,8 +936,12 @@ export class Accounts {
     const dir = this.dirFor(id);
     if (dir === undefined) return { ok: false, code: 404, error: '账号不存在' };
     const row = this.record(id);
-    if (row?.directoryPlace) return { ok: false, code: 400, error: row.directoryPlace === 'pending' ? '正在核验账号目录'
-      : row.directoryPlace === 'invalid' ? '账号目录核验失败，请重新添加账号' : '账号目录与运行位置不符' };
+    if (row?.directoryPlace) {
+      if (row.directoryPlace === 'pending' || (row.directoryPlace === 'invalid' && this.db.retryDirectory(row)))
+        return { ok: false, code: 400, error: '正在核验账号目录' };
+      if (this.db.directoryMissing(row)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
+      return { ok: false, code: 400, error: row.directoryPlace === 'invalid' ? '账号目录暂时无法核验，请稍后重试' : '账号目录与运行位置不符' };
+    }
     if (dir && row?.place !== 'vm' && !fs.existsSync(dir)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
     if (this.deps.store.isAccountDisabled('claude', id)) return { ok: false, code: 400, error: '该账号已停用' };
     if (this.isLoggingIn(id)) return { ok: false, code: 400, error: '该账号正在登录' };

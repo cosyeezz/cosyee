@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import os from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -444,6 +445,90 @@ it('核验中重选推断的本机位置，真实归属不能覆盖用户选择'
   await db.directoryReady(target);
   expect(db.get(target)).toMatchObject({ place: 'host', directoryPlace: 'vm' });
   expect(db.placeOf(target, true)).toBeNull();
+});
+
+it('八路目录核验释放和续排，超时允许迟到成功', async () => {
+  const { dir, db } = await subscription('本机');
+  const gates = Array.from({ length: 9 }, () => deferred<string>());
+  const homes = gates.map((_, i) => path.join(dir, 'slot' + i));
+  homes.forEach(home => fs.mkdirSync(home));
+  const real = fs.promises.realpath;
+  const started: number[] = [];
+  vi.spyOn(fs.promises, 'realpath').mockImplementation(async file => {
+    const i = homes.indexOf(String(file));
+    if (i === -1) return real(file);
+    started.push(i);
+    return gates[i]!.promise;
+  });
+  const target = { ...key, id: 'slot0' };
+  vi.useFakeTimers();
+  try {
+    db.write(homes.map((home, i) => ({ op: 'add', family: key.family,
+      account: { id: 'slot' + i, dir: home, createdAt: 1, label: '' } })));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(started).toHaveLength(8);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(started).toHaveLength(9);
+    expect(db.get(target)?.directoryPlace).toBe('invalid');
+  } finally {
+    vi.useRealTimers();
+    gates.forEach((gate, i) => gate.resolve(homes[i]!));
+  }
+  await vi.waitFor(() => expect(db.get(target)?.directoryPlace).toBeUndefined());
+});
+
+it('目录写锁跨首次重试，解锁后自动提交', async () => {
+  const { dir } = await subscription('本机');
+  const file = path.join(dir, 'locked.sqlite');
+  const db = new AccountDatabase({ file, legacy: { raw: {}, sanitized: sanitize({}), groupsFile: null } });
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  const lock = new DatabaseSync(file);
+  try {
+    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    lock.exec('BEGIN IMMEDIATE');
+    await db.directoriesReady();
+    expect(db.get(key)?.directoryPlace).toBe('invalid');
+    await new Promise(resolve => setTimeout(resolve, 400));
+    expect(db.get(key)?.directoryPlace).toBe('invalid');
+    lock.exec('ROLLBACK');
+    await vi.waitFor(() => expect(db.placeOf(key, true)).toBe('host'), { timeout: 2500 });
+    expect(db.get(key)?.directoryPlace).toBeUndefined();
+  } finally { lock.close(); db.close(); }
+});
+
+it.each([false, true])('别名初验失败重启保留推断与显式选择：%s', async explicit => {
+  const { dir } = await subscription('隔离');
+  const file = path.join(dir, 'alias.sqlite');
+  const alias = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'alias');
+  fs.mkdirSync(path.dirname(alias), { recursive: true });
+  fs.symlinkSync(dir, alias, 'junction');
+  const first = new AccountDatabase({ file, legacy: { raw: {}, sanitized: sanitize({}), groupsFile: null } });
+  vi.spyOn(fs.promises, 'realpath').mockRejectedValueOnce(new Error('暂时不可用'));
+  first.write([{ op: 'add', family: key.family, place: explicit ? 'host' : undefined, account: { id: key.id, dir: alias, label: '', createdAt: 1 } }]);
+  await first.directoriesReady();
+  expect(first.get(key)?.directoryPlace).toBe('invalid');
+  first.close();
+  const again = new AccountDatabase({ file });
+  try {
+    await again.directoriesReady();
+    expect(again.get(key)?.place).toBe(explicit ? 'host' : 'vm');
+    expect(again.get(key)?.directoryPlace).toBe(explicit ? 'vm' : undefined);
+  } finally { again.close(); }
+});
+
+it('补建目录后换号触发恢复，连续校验合并', async () => {
+  const { dir, db, main } = await subscription('本机');
+  const target = { ...key, id: 'missing' }, home = path.join(dir, 'missing');
+  db.write([{ op: 'add', family: key.family, account: { id: target.id, dir: home, label: '', createdAt: 1 } }]);
+  await db.directoryReady(target);
+  fs.mkdirSync(home);
+  expect(main.validateTarget(target.id)).toMatchObject({ error: '正在核验账号目录' });
+  const task = db.directoryReady(target);
+  expect(task).toBeDefined();
+  main.validateTarget(target.id);
+  expect(db.directoryReady(target)).toBe(task);
+  await task;
+  expect(db.get(target)?.directoryPlace).toBeUndefined();
 });
 
 it('目录失败拒绝运行，重启补验；关闭后不提交', async () => {

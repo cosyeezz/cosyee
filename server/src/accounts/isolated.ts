@@ -53,10 +53,14 @@ export async function verifyDirectoryPlace(kind: AccountKind, dir: string): Prom
 }
 
 /** 登记时解析别名，不把指向其他引擎或隔离根之外的链接当作合法隔离目录。 */
-async function resolveDirectoryPlace(kind: AccountKind, dir: string): Promise<DirectoryPlace> {
+export async function resolveDirectoryPlace(kind: AccountKind, dir: string, missing?: () => void): Promise<DirectoryPlace> {
   if (/^[\\/]{2}/.test(dir)) return 'invalid';
   try {
-    const real = normalizeDir(await fs.promises.realpath(dir));
+    const real = normalizeDir(await fs.promises.realpath(dir).catch(error => {
+      if (error.code === 'ENOENT') missing?.();
+      throw error;
+    }));
+    if (/^[\\/]{2}/.test(real)) return 'invalid';
     if (!(await fs.promises.stat(real)).isDirectory()) return 'invalid';
     const type = ACCOUNT_KIND_ENGINE[kind];
     if (supportsVm(type)) {

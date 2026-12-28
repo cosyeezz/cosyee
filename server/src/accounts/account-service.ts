@@ -255,7 +255,11 @@ export class AccountService implements AccountSnapshots {
     this.placeListeners.add(cb);
     return () => { this.placeListeners.delete(cb); };
   }
+  retryDirectory(key: AccountKey) {
+    if (this.targets.get(token(key))?.directoryPlace) this.deps.db.retryDirectory(key);
+  }
   refresh(key: AccountKey): Promise<boolean> {
+    this.retryDirectory(key);
     const target = this.targets.get(token(key));
     const work = this.collector.refresh(key);
     if (!target) return work;

@@ -81,6 +81,7 @@ export class QuotaService {
   }
 
   async get(key: AccountKey, { refresh = false, turn = false, signal }: Options = {}): Promise<Result> {
+    if (refresh) this.accounts.retryDirectory(key);
     const verification = this.accounts.verifyIsolated(key);
     if (verification) await verification;
     const source = this.accounts.quotaSource(key, true);
