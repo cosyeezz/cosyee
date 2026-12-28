@@ -645,6 +645,34 @@ it('提醒旁路接管期间关闭后不再执行启动尾段', async () => {
   for (const call of calls) expect(call).not.toHaveBeenCalled();
 });
 
+it('确认失败查看后记账前断电，再次失败不点亮，忽略后新失败再提醒', async () => {
+  let h = boot();
+  const s = h.dual.local.handoffs;
+  const row = s.prepare(s.begin(source, 'r'), 'note', target, 't')!;
+  accepted(h, row);
+  s.advance(row, 'delivered');
+  for (let i = 0; i < 3; i++) {
+    h.manager['cwdOf'].set(source, h.cwd);
+    const store = h.dual.local.handoffs;
+    store['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
+    const mark = vi.spyOn(h.dots, 'markUnread');
+    if (!i) vi.spyOn(store, 'notified').mockImplementation(() => { throw Error('断电'); });
+    h.manager.handoffs.recoverSaved();
+    await until(() => !h.manager.handoffs.active.size);
+    await h.state.idle();
+    expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
+    expect.soft(mark.mock.calls.filter(([id]) => id === source)).toHaveLength(i === 1 ? 0 : 1);
+    expect.soft(h.state.state.unread[source]).toBe(i === 1 ? undefined : true);
+    if (i === 2) break;
+    if (i === 1) h.manager.handoffs.clearLostHandoff(source);
+    else expect(h.dots.viewed(source)).toBe(true);
+    await h.state.idle();
+    const copy = f.crash();
+    await h.close();
+    h = boot(copy);
+  }
+});
+
 it('扫描后截断和未受理交接跨重启各只提醒一次', async () => {
   let h = boot();
   const { handoffs } = h.dual.local;

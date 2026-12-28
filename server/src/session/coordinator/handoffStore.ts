@@ -10,7 +10,7 @@ const states = ['writing', 'prepared', 'delivering', 'delivered', 'done', 'faile
 type State = typeof states[number];
 type Target = HandoffChoice & { engine: NonNullable<HandoffChoice['engine']> };
 type Notice = Pick<DelegateNotification, 'conversationId' | 'toolUseId' | 'resultId'>;
-type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; error?: string; dismissed?: boolean; notified?: boolean };
+type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; error?: string; dismissed?: boolean; notified?: boolean; reminder?: number };
 type Mail = 'pending' | 'done' | { error: string } | undefined;
 
 /** 仅供旧 operations 未完成意图使用；没有说明可重投。 */
@@ -49,6 +49,7 @@ function decode(row: Row): HandoffRecord {
   const data: Data = JSON.parse(String(row.data));
   const saved = state === 'prepared' || state === 'delivering' || state === 'delivered';
   if (!states.includes(state) || !object(data) || !optionalText(data.writer) || !optionalText(data.error)
+      || (data.reminder !== undefined && (!Number.isSafeInteger(data.reminder) || data.reminder < 0))
       || (data.dismissed !== undefined && typeof data.dismissed !== 'boolean')
       || (data.notified !== undefined && typeof data.notified !== 'boolean') || !notices(data.notifications)
       // 旧版在受理时就删了说明，仍能按目标编号补登记。
@@ -177,8 +178,12 @@ export class HandoffStore {
       WHERE id=? AND version=?`).run(record.id, record.version));
   }
 
+  private nextReminder(record: HandoffRecord) {
+    return { dismissed: null, notified: null, reminder: (record.reminder ?? 0) + 1 };
+  }
+
   confirmationFailed(record: HandoffRecord, error: string) {
-    return this.update(record, 'delivered', { error, dismissed: null, notified: record.dismissed ? null : undefined });
+    return this.update(record, 'delivered', { error, ...(record.dismissed && this.nextReminder(record)) });
   }
 
   dismiss(s: string) {
@@ -196,9 +201,9 @@ export class HandoffStore {
       notifications: notifications.map(({ conversationId, toolUseId, resultId }) => ({ conversationId, toolUseId, resultId })) });
   }
 
-  retarget(expected: Expected, target: Target) {
+  retarget(expected: HandoffRecord, target: Target) {
     if (expected.state !== 'prepared') throw new Error('只能在交接说明已存时改选目标');
-    return this.update(expected, 'prepared', { target: settings(target), error: null, dismissed: null, notified: null });
+    return this.update(expected, 'prepared', { target: settings(target), error: null, ...this.nextReminder(expected) });
   }
 
   failWriting(expected: Expected, reason: 'empty' | 'interrupted' | 'error') {

@@ -170,12 +170,13 @@ export class Handoff {
     if (record.dismissed) return;
     this.lost.set(id, record.state === 'delivered' ? record.error! : '服务重启，交接已中断，请重新发起');
     if (record.notified) return;
-    const key = `${record.id}:${record.version}`;
+    const key = `${record.id}:${record.reminder ?? 0}`;
     if (this.notices.has(key)) return;
     const fresh = this.p.dots.markHandoffUnread(id, key);
     this.notices.add(key);
     void this.saveNotice(record, key);
     if (fresh && emit) this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
+    return fresh;
   }
 
   private interrupt(record: HandoffRecord, historical = false) {
@@ -279,14 +280,15 @@ export class Handoff {
   }
 
   failHandoff(id: string, active: ActiveHandoff, error: string): void {
+    const info = { state: 'failed', error } as const;
     if (active.record?.state === 'delivered' && this.active.get(id) === active) {
       if (!active.historical) this.lost.set(id, error);
       try {
         const failed = this.p.dual.local.handoffs.confirmationFailed(active.record, error);
-        if (failed && !active.historical) this.notice(failed, false);
+        if (failed && !active.historical && !this.notice(failed, false)) active.info = info;
       } catch (cause) { this.p.coordinator.recovery.backgroundFailure(id, cause); }
     }
-    this.endHandoff(id, active, { state: 'failed', error });
+    this.endHandoff(id, active, info);
   }
 
   cancelHandoff(id: string): boolean {

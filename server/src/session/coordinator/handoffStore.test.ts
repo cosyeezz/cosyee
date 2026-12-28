@@ -125,6 +125,7 @@ it('重选目标清除上次错误、收起和提醒标志', () => {
   const old = store.unfinished()[0]!;
   expect(old).toMatchObject({ error: expect.any(String), dismissed: true, notified: true });
   const next = store.retarget(old, changed)!;
+  expect(next.reminder).toBe(1);
   expect([next.error, next.dismissed, next.notified]).toEqual([undefined, undefined, undefined]);
 });
 
