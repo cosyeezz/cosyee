@@ -5,6 +5,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { PickedItem } from '@cosyee/shared';
 import { readSessionDraft, writeSessionDraft } from './draft';
 import { DraftWrites } from './draftWrites';
+import { setSelectionOffsets, scanEditor } from './mdEditorDom';
+import { api } from '../../core/api';
 import { Composer, type ComposerHandle, type ComposerProps } from './Composer';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -87,6 +89,76 @@ afterEach(() => {
 });
 
 describe('会话发送保护', () => {
+  it.each(['光标', '新匿名框'])('文件选择返回：%s', async mode => {
+    const notify = vi.fn();
+    const m = mount({ draftWrites: new DraftWrites(notify) });
+    act(() => m.ref.current!.appendText('甲乙'));
+    setSelectionOffsets(m.ed(), 1, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+    let finish!: () => void;
+    m.pick.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ items: [{ path: '/a', kind: 'file', previewToken: 'a', isImage: false }], supportsMixed: false });
+    }));
+    act(() => m.plus().click());
+    m.plus().focus();
+    window.getSelection()?.removeAllRanges();
+    if (mode === '新匿名框') { m.switchTo('other'); m.block({}); }
+    await act(async () => finish());
+    expect(scanEditor(m.ed()).text).toBe(mode === '光标' ? '甲 \ufffc 乙' : '');
+    expect(notify).toHaveBeenCalledTimes(mode === '光标' ? 0 : 1);
+  });
+
+  it('仅有引用不接受预填', () => {
+    const draftWrites = new DraftWrites(vi.fn());
+    const m = mount({ draftWrites, sessionKey: 'quoted', quotes: [{ quote: '引用', reply: '' }] });
+    act(() => draftWrites.restore('quoted', '预填', 'prefill'));
+    expect(m.ed().textContent).toBe('');
+  });
+
+  it.each(['录音', '等最终', '取消组字', '选区', '新匿名框'])('听写归属：%s', async mode => {
+    const recorder = await import('../../core/speech/recorder');
+    const stream = await import('../../core/speech/sttStream');
+    const close = vi.fn(), cancel = vi.fn(), notify = vi.fn();
+    vi.spyOn(recorder, 'micSupport').mockReturnValue({ ok: true });
+    const open = vi.spyOn(recorder, 'openMic').mockResolvedValue({ rate: 16000, close, resume() {}, alive: () => true });
+    vi.spyOn(stream, 'isSupported').mockReturnValue(true);
+    const start = vi.spyOn(stream, 'startSession').mockReturnValue({ active: true, sendPcm() {}, end() {}, cancel });
+    const batch = vi.spyOn(api, 'stt').mockResolvedValue({ text: '整段' });
+    const draftWrites = new DraftWrites(notify);
+    const m = mount({ draftWrites, sessionKey: mode === '新匿名框' ? undefined : mode });
+    act(() => m.ref.current!.appendText('甲乙'));
+    setSelectionOffsets(m.ed(), 0, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+    const click = (label: string) => act(async () => m.host.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click());
+    await click('语音输入');
+    const cb = start.mock.calls[0][0];
+    if (mode === '选区') {
+      act(() => cb.onFinal!('新'));
+      expect(m.ed().textContent).toBe('新乙');
+    } else if (mode === '取消组字') {
+      act(() => { m.ed().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+      act(() => cb.onPartial!('积压', ''));
+      m.block({ callActive: true });
+      act(() => { m.ed().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+      expect(m.ed().textContent).toBe('甲乙');
+    } else if (mode === '新匿名框') {
+      await click('正在听写，点击结束');
+      m.switchTo('other');
+      m.block({});
+      act(() => { cb.onPartial!('一', ''); cb.onPartial!('二', ''); cb.onFinal!('三'); });
+      expect(m.ed().textContent).toBe('');
+      expect(notify).toHaveBeenCalledTimes(1);
+    } else {
+      open.mock.calls[0][0](new Float32Array(8000));
+      if (mode === '等最终') await click('正在听写，点击结束');
+      act(() => draftWrites.purge(mode));
+      expect(close).toHaveBeenCalledOnce();
+      expect(cancel).toHaveBeenCalledOnce();
+      await act(async () => { cb.onFallback!(); });
+      expect(batch).not.toHaveBeenCalled();
+    }
+  });
+
   it('卸载时保留外部恢复和本框防抖输入', async () => {
     const m = mount({ sessionKey: 'merge' });
     act(() => m.ref.current!.appendText('本地'));
