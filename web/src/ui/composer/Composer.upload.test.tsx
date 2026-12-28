@@ -89,11 +89,19 @@ afterEach(() => {
 });
 
 describe('会话发送保护', () => {
-  it.each(['光标', '新匿名框'])('文件选择返回：%s', async mode => {
+  it.each(['光标', '新匿名框', '切回根节点', '切回文本节点'])('文件选择返回：%s', async mode => {
     const notify = vi.fn();
-    const m = mount({ draftWrites: new DraftWrites(notify) });
+    const sessionKey = mode.startsWith('切回') ? mode : undefined;
+    const m = mount({ draftWrites: new DraftWrites(notify), sessionKey });
     act(() => m.ref.current!.appendText('甲乙'));
-    setSelectionOffsets(m.ed(), 1, 1);
+    const ed = m.ed();
+    if (mode === '切回根节点') {
+      ed.replaceChildren('甲', '乙');
+      window.getSelection()!.collapse(ed, 1);
+    } else {
+      setSelectionOffsets(ed, 1, 1);
+      expect(window.getSelection()!.anchorNode?.nodeType).toBe(Node.TEXT_NODE);
+    }
     document.dispatchEvent(new Event('selectionchange'));
     let finish!: () => void;
     m.pick.mockImplementationOnce(() => new Promise(resolve => {
@@ -102,10 +110,22 @@ describe('会话发送保护', () => {
     act(() => m.plus().click());
     act(() => m.plus().focus());
     window.getSelection()?.removeAllRanges();
-    if (mode === '新匿名框') { m.switchTo('other'); m.block({}); }
+    if (sessionKey || mode === '新匿名框') {
+      m.switchTo('other');
+      m.block({});
+      expect(m.ed()).toBe(ed);
+      if (!sessionKey) act(() => m.ref.current!.appendText('新稿'));
+    }
     await act(async () => finish());
-    expect(scanEditor(m.ed()).text).toBe(mode === '光标' ? '甲 \ufffc 乙' : '');
-    expect(notify).toHaveBeenCalledTimes(mode === '光标' ? 0 : 1);
+    if (mode === '新匿名框') {
+      expect(scanEditor(ed).text).toBe('新稿');
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith('文件没有可写入的会话');
+    } else {
+      expect(scanEditor(ed).text).toBe(sessionKey ? '甲乙 \ufffc ' : '甲 \ufffc 乙');
+      expect(m.chips()).toHaveLength(1);
+      expect(notify).not.toHaveBeenCalled();
+    }
   });
 
   it('仅有引用不接受预填', () => {
@@ -145,9 +165,13 @@ describe('会话发送保护', () => {
       await click('正在听写，点击结束');
       m.switchTo('other');
       m.block({});
+      act(() => m.ref.current!.appendText('新稿'));
+      expect(draftWrites['voices'].size).toBe(1);
       act(() => { cb.onPartial!('一', ''); cb.onPartial!('二', ''); cb.onFinal!('三'); });
-      expect(m.ed().textContent).toBe('');
+      expect(m.ed().textContent).toBe('新稿');
       expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith('语音识别结果没有可写入的会话');
+      expect(draftWrites['voices'].size).toBe(0);
     } else {
       open.mock.calls[0][0](new Float32Array(8000));
       if (mode === '等最终') await click('正在听写，点击结束');
