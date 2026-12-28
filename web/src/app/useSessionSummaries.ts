@@ -100,7 +100,7 @@ export function project(state: Index, keys: string[]) {
 }
 
 export function useSessionSummaries(cwd: string | null, workspaces: Workspace[], collabDir: string | null,
-  wsLoaded: boolean, connected: boolean, flash: (message: string) => void, stageId: string | undefined) {
+  wsLoaded: boolean, connected: boolean, flash: (message: string) => void) {
   const [state, setState] = useState(emptyIndex);
   // 启动恢复和连续 WS 事件会在 React 提交前读取刚写入的摘要。
   const latest = useRef(state);
@@ -137,10 +137,10 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   }, [dirs, wsLoaded, commit]);
 
   // 单查先于阶段列表返回时，由打开的阶段视图暂时引用这一行。
-  useEffect(() => {
+  const retainOpened = useCallback((stageId?: string) => {
     const opened = latest.current.lists.get('opened')?.[0];
     if (opened && opened !== stageId) commit(replaceList(latest.current, 'opened', null, ++seq.current));
-  }, [stageId, commit]);
+  }, [commit]);
   const removeSessions = useCallback((ids: string[], ticket: number) => {
     // 只有删除后发起的列表确认了成员资格，才说明这条会话已恢复。
     const gone = new Set(ids.filter(id => (latest.current.entries.get(id)?.listed ?? 0) < ticket));
@@ -227,6 +227,9 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
     if (!hit()) await (inflight.current.get(key) ?? loadSessions(dir));
     return hit() ?? null;
   }, [loadSessions]);
+  // 用于异步操作落地时选下一项；与渲染投影共用索引，包含本批刚写入的顺序和成员。
+  const readPins = useCallback(() => project(latest.current, ['pins']), []);
+  const readSessions = useCallback((dir: string | null) => dir ? project(latest.current, [directory(dir)]) : [], []);
   const readSummary = useCallback((id: string) => latest.current.entries.get(id)?.summary, []);
   const patchSummary = useCallback((id: string, patch: Patch) => {
     const ticket = ++seq.current;
@@ -266,5 +269,6 @@ export function useSessionSummaries(cwd: string | null, workspaces: Workspace[],
   const allSessions = useMemo(() => project(state, [...dirs, 'stage']), [state, dirs]);
   const pins = useMemo(() => project(state, ['pins']), [state]);
   return { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    receive, resetRequests, loadStageSessions, loadStage, cancelStage, findSession, readSummary, patchSummary, optimistic, beginDelete, removeSessions };
+    receive, resetRequests, loadStageSessions, loadStage, cancelStage, retainOpened, findSession, readSummary, readPins, readSessions,
+    patchSummary, optimistic, beginDelete, removeSessions };
 }

@@ -83,13 +83,12 @@ function mount() {
   const root = createRoot(document.createElement('div'));
   unmount = () => act(() => root.unmount());
   let store!: ReturnType<typeof useSessionSummaries>;
-  function Probe({ stage }: { stage?: string }) {
-    store = useSessionSummaries(row.cwd, [], null, true, true, vi.fn(), stage);
+  function Probe() {
+    store = useSessionSummaries(row.cwd, [], null, true, true, vi.fn());
     return null;
   }
-  const render = (stage?: string) => act(() => root.render(<Probe stage={stage} />));
-  render();
-  return { get: () => store, render };
+  act(() => root.render(<Probe />));
+  return { get: () => store };
 }
 
 function deferred() {
@@ -115,8 +114,7 @@ describe('摘要请求与本地写入', () => {
   });
 
   it('首次阶段单查期间合并推送，阶段列表为空仍保留打开行', async () => {
-    const { get, render } = mount();
-    render(row.id);
+    const { get } = mount();
     vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
     vi.spyOn(api, 'evolveSkillOptSessions').mockResolvedValue({ sessions: [] });
     const apply = vi.fn();
@@ -198,8 +196,7 @@ describe('摘要请求与本地写入', () => {
   });
 
   it.each(['删除前', '删除后'])('%s发起的阶段单查在删除确认后失效，重新打开仍能加载', async order => {
-    const { get, render } = mount();
-    render(row.id);
+    const { get } = mount();
     const result = { sessionId: row.id, cwd: row.cwd, summary: row };
     vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue(result);
     const ticket = order === '删除后' ? get().beginDelete() : null;
@@ -382,14 +379,14 @@ describe('摘要请求与本地写入', () => {
   });
 
   it('阶段单查和阶段列表共用摘要，关闭视图只释放临时引用', async () => {
-    const { get, render } = mount();
+    const { get } = mount();
     vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
     vi.spyOn(api, 'evolveSkillOptSessions').mockResolvedValue({ sessions: [{ ...row, title: '新阶段' }] });
     await act(async () => { await get().loadStage(row.id, vi.fn()); });
-    render(row.id);
+    act(() => get().retainOpened(row.id));
     expect(get().findSession(row.id)).toBe(row);
     await act(async () => { get().loadStageSessions(); });
-    render();
+    act(() => get().retainOpened());
     expect(get().findSession(row.id)).toBe(get().allSessions[0]);
     expect(get().findSession(row.id)?.title).toBe('新阶段');
   });
