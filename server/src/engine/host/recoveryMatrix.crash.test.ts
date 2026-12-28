@@ -698,6 +698,35 @@ it('配置逐字段：旧发送与信箱原件同样拒绝损坏，缺省可选�
   }
 });
 
+it.each([0, 1])('未决组身份反向查询 %i：混合类型或插话缺回合均隔离，不结清', async reverse => {
+  const h = boot(), db = h.dual.local.handoffs['db'], r = h.store.receipts;
+  await queue(h);
+  db.exec(`PRAGMA reverse_unordered_selects=${reverse}`);
+  const bad = [];
+  for (const [first, turn] of [['prompt', 'T'], ['prompt', null], ['steer', null], ['steer', ''], ['steer', 'T']] as const) {
+    const id = randomUUID();
+    if (turn !== null) db.prepare("INSERT INTO delivery_origins(s,attempt,origin,head,turn_id) VALUES(?,'a','steer','m0',?)").run(id, turn);
+    for (const i of [0, 1]) {
+      const key = `m${i}`;
+      db.prepare('INSERT INTO inputs VALUES(?,?,?)').run(id, key, JSON.stringify({ ...item, messageId: key }));
+      db.prepare("INSERT INTO delivery_receipts(s,id,attempt,kind,position,total,state) VALUES(?,?,'a',?,?,2,'reserved')").run(id, key, i ? 'steer' : first, i);
+    }
+    if (first === 'steer' && turn) {
+      expect(r.turnOf(id, 'a')).toEqual({ turnId: 'T', steer: true });
+      expect(r.blocked(id)).toHaveLength(2);
+      continue;
+    }
+    bad.push(id);
+    expect.soft(() => r.turnOf(id, 'a')).toThrow('未决投递记录不完整');
+    expect.soft(() => r.blocked(id)).toThrow('未决投递记录不完整');
+    expect.soft(() => r.resolve(id, 'a', 'confirm')).toThrow('未决投递记录不完整');
+    expect.soft(r.stateOf(id, 'm1')?.state).toBe('reserved');
+  }
+  await h.mainMailbox.start();
+  await until(() => f.received().includes('normal'));
+  for (const id of bad) expect.soft(h.dual.local.mailbox.isIsolated(id)).toBe(true);
+});
+
 it('扫描后截断和未受理交接跨重启各只提醒一次', async () => {
   let h = boot();
   const { handoffs } = h.dual.local;

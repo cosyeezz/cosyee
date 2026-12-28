@@ -48,6 +48,14 @@ function changed(result: { changes: number | bigint }) {
   if (!result.changes) throw stale;
 }
 
+function groupKind(kind: unknown, turn: unknown, previous?: string) {
+  if ((kind !== 'prompt' && kind !== 'steer') || (previous !== undefined && kind !== previous)
+      || (kind === 'steer' && (typeof turn !== 'string' || !valid(turn)))) {
+    throw new DamagedRecord('未决投递记录不完整');
+  }
+  return kind;
+}
+
 function valid(value: string) {
   return typeof value === 'string' && value.length > 0;
 }
@@ -406,11 +414,13 @@ export class DeliveryReceipts {
 
   /** 未决投递落在哪个回合：普通投递自成一轮，插话归原回合 */
   turnOf(sessionId: string, attempt: string): { turnId: string; steer: boolean } | undefined {
-    const row = this.sql(`SELECT r.kind,o.turn_id FROM delivery_receipts r INDEXED BY delivery_reserved
+    const rows = this.sql(`SELECT DISTINCT r.kind,o.turn_id FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_origins o ON o.s=r.s AND o.attempt=r.attempt
-      WHERE r.s=? AND r.attempt=? AND r.state='reserved'`).get(sessionId, attempt);
-    if (!row) return;
-    return row.kind === 'steer' ? { turnId: String(row.turn_id), steer: true } : { turnId: attempt, steer: false };
+      WHERE r.s=? AND r.attempt=? AND r.state='reserved'`).all(sessionId, attempt);
+    let kind: string | undefined;
+    for (const row of rows) kind = groupKind(row.kind, row.turn_id, kind);
+    if (!kind) return;
+    return kind === 'steer' ? { turnId: rows[0]!.turn_id as string, steer: true } : { turnId: attempt, steer: false };
   }
 
   systemHead(sessionId: string, attempt: string): string | undefined {
@@ -421,7 +431,7 @@ export class DeliveryReceipts {
 
   // 多条插话各自成组，按原输入顺序展示；同一批次只按预留位置读取。
   private reserved(sessionId: string, attempt?: string) {
-    const query = `SELECT r.attempt,r.id,r.total,r.position,o.origin,
+    const query = `SELECT r.attempt,r.id,r.total,r.position,o.origin,r.kind,o.turn_id,
         CASE WHEN r.position=0 THEN coalesce(o.payload,i.item) ELSE i.item END AS item,
         count(*) OVER (PARTITION BY r.s,r.attempt) AS members,
         row_number() OVER (PARTITION BY r.s,r.attempt ORDER BY r.position) - 1 AS expected_position
@@ -431,7 +441,9 @@ export class DeliveryReceipts {
     const rows = attempt === undefined
       ? this.sql(`${query} ORDER BY CASE WHEN r.kind='steer' THEN i.rowid END,r.attempt,r.position`).all(sessionId)
       : this.sql(`${query} AND r.attempt=? ORDER BY r.position`).all(sessionId, attempt);
+    const kinds = new Map<unknown, string>();
     return rows.map(row => {
+      kinds.set(row.attempt, groupKind(row.kind, row.turn_id, kinds.get(row.attempt)));
       const item = inputItem(row.item, row.id);
       const held = (row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item))
         || (row.origin == null && row.total === 1 && (bindingOnly(item) || recoveryMember(item)));
