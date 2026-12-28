@@ -167,6 +167,21 @@ describe('会话发送保护', () => {
     expect(readSessionDraft('merge').text).toBe('外部\n本地');
   });
 
+  it('同编号操作接手：底稿未变时保留仅 input 的中间替换', () => {
+    const writes = new DraftWrites(vi.fn());
+    writeSessionDraft('middle', { text: '甲乙丙', quotes: [] });
+    const m = mount({ sessionKey: 'middle', draftWrites: writes });
+    m.pair('both');
+    const a = m.ed();
+    act(() => {
+      a.textContent = '甲新丙';
+      a.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(a.textContent).toBe('甲新丙');
+    expect(readSessionDraft('middle').text).toBe('甲新丙');
+  });
+
   it('同编号操作接手：上框卸载后恢复的正文立即保存', () => {
     const writes = new DraftWrites(vi.fn());
     const m = mount({ sessionKey: 'resume', draftWrites: writes });
