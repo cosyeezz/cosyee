@@ -1,4 +1,4 @@
-// 「交给新会话」确认框：先用「整理用」的账号 / 模型把未完成的工作写成交接说明，再交给「新会话用」的账号 / 模型继续。
+// 复用交接偏好格式，实际只更新当前会话的执行目标。
 // 两组各有账号（写明能不能用与各窗口剩余，打开期间定时刷新额度）、模型、思考程度下拉；模型按账号取，默认值规则见 handoffDefaults。
 // 「新会话用」可切换主会话引擎类型，账号 / 模型 / 思考程度跟着换成该类型的；「整理用」始终是原会话类型。
 // 执行状态只用于提示，等待由服务端处理。
@@ -268,11 +268,9 @@ export function HandoffGroup({
 }
 const Group = HandoffGroup;
 
-export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running, delegatesRunning = 0, mode = 'run', onRefreshQuota, onConfirm, onClose, sourceEngine = 'claude', targets, engines }: HandoffDialogProps) {
+export function HandoffDialog({ from, accounts, pref, session, models, memory, defaults, onNeedModels, running, mode = 'run', onRefreshQuota, onConfirm, onClose, sourceEngine = 'claude', targets, engines }: HandoffDialogProps) {
   const settings = mode === 'settings';
-  const wrapHint = delegatesRunning === null ? '主会话到达安全点且子代理全部完成后，自动整理。'
-    : delegatesRunning > 0 ? `等待 ${delegatesRunning} 个子代理完成，主会话到达安全点后自动整理。`
-    : running ? '主会话到达安全点后自动整理。' : null;
+  const wrapHint = running ? '主会话到达安全点后更新上下文。' : null;
   const submitting = useRef(false);
   const dialogRef = useRef<DialogHandle>(null);
 
@@ -338,15 +336,16 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
     : !tgtUsable
       ? { tone: 'warn', text: `没有可用的 ${engineLabel(targetEngine)} 账号，先在账号管理里登录或启用一个。` }
       : null;
-  // 交接必须有两个实际模型。目录未知可沿用已有值，明确为空则不能提交。
+  // 保存偏好仍校验两组；直接重建只要求目标可用。
   const modelBlocked = (engine: EngineId, source: HandoffTargetSource, group: GroupState) => {
     const list = source.models?.[group.account]?.list;
     if (!usesAccountCatalog(engine) && list?.length === 0) return true;
     if (usesDynamicCatalog(engine) && !list && !source.onNeedModels) return true;
     return !(group.model || resolveGroup(group, source.models, source.memory, source.defaults, engine).model).trim();
   };
-  const blocked = !!notice || !usableIn(accounts, state.organize.account) || !usableIn(tgtAccounts, state.target.account)
-    || modelBlocked(sourceEngine, own, state.organize) || modelBlocked(targetEngine, tgt, state.target);
+  const skipOrganize = !usableIn(accounts, state.organize.account) || modelBlocked(sourceEngine, own, state.organize);
+  const blocked = !!notice || (settings && skipOrganize) || !usableIn(tgtAccounts, state.target.account)
+    || modelBlocked(targetEngine, tgt, state.target);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -358,7 +357,9 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
     try {
       const target = resolveGroup(state.target, tgt.models, tgt.memory, tgt.defaults, targetEngine);
       await onConfirm({
-        organize: resolveGroup(state.organize, models, memory, defaults, sourceEngine),
+        // 沿用原请求形状；原账号和模型只作偏好占位，不请求整理或加载旧目录。
+        organize: skipOrganize ? { account: from.id || target.account, model: session?.model || defaults.model || target.model }
+          : resolveGroup(state.organize, models, memory, defaults, sourceEngine),
         target: targets ? { ...target, engine: targetEngine } : target,
       });
       dialogRef.current?.leave();
@@ -372,7 +373,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
   return (
     <Dialog
       ref={dialogRef}
-      title={settings ? '整理到新会话执行 · 设置' : '交给新会话'}
+      title={settings ? '更新上下文 · 设置' : '更新上下文'}
       size="lg"
       dismiss="outside"
       busy={busy}
@@ -382,16 +383,14 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
         <>
           <Button onClick={close} disabled={busy}>取消</Button>
           <Button variant="primary" onClick={() => void confirm()} disabled={blocked} loading={busy}>
-            {settings ? '保存' : '交给新会话'}
+            {settings ? '保存' : '重建上下文'}
           </Button>
         </>
       )}
     >
       <div className="cz-handoff__head">
         <p className="cz-handoff__desc">
-          {settings
-            ? '到点或点「立即执行」时，先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。'
-            : '先用整理用的模型把未完成的工作写成交接说明，再交给新会话继续。'}
+          保留会话编号、历史和纪要，在新段继续。子代理独立运行，无需等待。原账号额度不足也可直接接手。
         </p>
         <p className="cz-handoff__from"><span className="cz-handoff__from-cap">当前会话</span><span className="cz-handoff__from-name">{from.label}</span></p>
       </div>
@@ -399,7 +398,7 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
       <Group
         id="cz-handoff-organize"
         title="整理用"
-        hint={targets ? `读本会话、写交接说明（只能用 ${engineLabel(sourceEngine)} 账号）` : '读本会话、写交接说明'}
+        hint="仅保存整理偏好，重建不依赖整理结果"
         value={state.organize}
         accounts={accounts}
         models={models}
@@ -416,8 +415,8 @@ export function HandoffDialog({ from, accounts, pref, session, models, memory, d
       <Group
         key={targetEngine}
         id="cz-handoff-target"
-        title="新会话用"
-        hint="接手交接说明继续做"
+        title="新段用"
+        hint="在当前会话继续执行"
         head={targets && (
           <div className="cz-handoff__field">
             <span className="cz-handoff__label">类型</span>

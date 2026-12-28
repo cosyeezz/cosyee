@@ -1534,6 +1534,7 @@ export class Session implements EngineSession {
         return this.engine.launch(r.account, () => driver.start({
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
           parent: effectiveParent, resources, systemPrompt, native: r.native,
+          ...(!r.native && this.store.segmentHooks?.fresh(this.sessionId) ? { newNativeId: randomUUID() } : {}),
           spec: startSpec,
         }, emit));
       }, guard ? event => this.receiveRecovery(event) : event => {

@@ -414,6 +414,8 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
           }
           if (gen.sending) {
             gen.sending.handedOff = true;
+            const last = gen.sending.parts.at(-1);
+            if (last?.steer) job.deliveredSteer = last.text;
             persistence.schedulePersist(true);
           }
         }

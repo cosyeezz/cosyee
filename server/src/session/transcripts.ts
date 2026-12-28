@@ -11,6 +11,8 @@ import {
   ZERO_COST, addCost, cachePointOf, mergeTools, requestCost, uncachedCost,
 } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from '../paths.js';
+import { ADAPTER_DECLARATIONS } from '../engine/adapters/declarations.js';
+import { readPurgeIdentity, segmentProjectionFile, type Segment } from './segmentSources.js';
 import { encodeCwdCandidates, isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
 import { branchTarget, DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, locateHistoryTurns, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
 import { LineSplitter, type Json, parseLine, splitLines } from '../engine/shared/jsonLines.js';
@@ -678,6 +680,17 @@ export class Transcripts {
   }
 
   /** 找会话文件：先按 cwd 编码找，找不到则扫描 projects 下所有目录。 */
+  async locateSegment(root: 'native' | 'runtime', id: string, cwd?: string): Promise<LocatedSession | null> {
+    if (!isSafeId(id)) return null;
+    const base = root === 'native' ? projectsDir() : path.join(cosyeeHome(), 'engine-projects');
+    const dir = cwd && await this.projectDir(cwd, base);
+    if (dir) {
+      const file = path.join(dir, id + '.jsonl');
+      if (await exists(file)) return { dir, file };
+    }
+    return locateInRoot(base, id);
+  }
+
   async locate(id: string, cwd?: string): Promise<LocatedSession | null> {
     if (!isSafeId(id)) return null;
     const claude = projectsDir();
@@ -1547,7 +1560,7 @@ export class Transcripts {
    * 返回新会话 id；新会话还会追加一个「分支 · 原标题」的标题，便于在侧栏区分。
    * resume：接着完成上次断电中断的同一个分支，已复制完就直接返回。
    */
-  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false, started?: number): Promise<{ sessionId: string; until?: number }> {
+  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false, started?: number, segment?: Segment): Promise<{ sessionId: string; until?: number }> {
     let until = started ?? (resume ? 0 : Date.now());
     const cutoff = (line: string) => {
       if (!targetId || !line.includes(targetId)) return;
@@ -1558,9 +1571,16 @@ export class Transcripts {
       }
     };
     if (targetId !== undefined && !isSessionUuid(targetId)) throw new HttpError(400, '消息 id 不合法');
-    const loc = await this.locate(id, cwd);
+    if (segment && (segment.sessionId !== id || !segment.native || (segment.seq > 0 && !segment.firstTurn))) {
+      throw new HttpError(409, '分叉来源段不可用');
+    }
+    // Claude 文件及行内身份均为原生号；运行库投影按段命名，行内仍为永久号。
+    const native = segment && ADAPTER_DECLARATIONS[segment.engine].history === 'native' ? segment.native : undefined;
+    const loc = segment ? await this.locateSegment(native ? 'native' : 'runtime',
+      native ?? segmentProjectionFile(id, segment.seq).id, cwd) : await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
-    const scan = await this.scan(id, cwd);
+    if (segment && await readPurgeIdentity(loc.file) !== (native ?? id)) throw new HttpError(409, '分叉来源段身份不符');
+    const scan = segment ? (await this.scanFile(loc.file, await fs.promises.stat(loc.file))).scan : await this.scan(id, cwd);
 
     const newId = branchId ?? randomUUID();
     if (!isSessionUuid(newId) || newId === id) throw new HttpError(409, '分支会话编号无效');
@@ -1587,7 +1607,7 @@ export class Transcripts {
       }
     }
     if (branchId && (fs.existsSync(outFile) || fs.existsSync(tmpFile))) throw new HttpError(409, '分支会话已存在');
-    const srcTag = `"sessionId":"${id}"`;
+    const srcTag = `"sessionId":"${native ?? id}"`;
     const newTag = `"sessionId":"${newId}"`;
 
     // rename 会覆盖预检后才出现的目标。创建和发布都必须独占，回收时也不能只认路径。

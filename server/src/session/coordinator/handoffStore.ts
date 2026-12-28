@@ -97,6 +97,12 @@ export class HandoffStore {
     }
   }
 
+  pendingConfirmation(s: string): HandoffRecord | undefined {
+    const row = this.db.prepare(`SELECT * FROM handoffs WHERE s=? AND kind='handoff'
+      AND target_s<>s AND state IN ('prepared','delivering','delivered') AND (${accepted})`).get(s);
+    return row ? decode(row) : undefined;
+  }
+
   accepted(record: HandoffRecord) {
     return !!this.db.prepare(`SELECT 1 FROM (SELECT ? AS target_s, ? AS message_id) WHERE ${accepted}`)
       .get(record.targetS, record.messageId);
@@ -323,7 +329,26 @@ export class HandoffStore {
     });
   }
 
+  /** 只认已确认异号关系；冲突、损坏、循环均不可回落原址。 */
+  recipient(original: string, accepted?: (id: string) => boolean): string {
+    const next = this.db.prepare(`SELECT target_s FROM handoffs WHERE kind='handoff' AND s=? AND state='done' AND (target_s IS NULL OR target_s<>s) LIMIT 2`);
+    const seen = new Set<string>();
+    let id = original;
+    while (!seen.has(id)) {
+      seen.add(id);
+      if (accepted?.(id)) return id;
+      const rows = next.all(id);
+      if (!rows.length) return id;
+      const target = rows[0]?.target_s;
+      if (rows.length !== 1 || !text(target)) throw new Error('交接地址损坏或冲突');
+      id = String(target);
+    }
+    throw new Error('交接地址循环');
+  }
+
   purge(s: string): void {
-    this.db.prepare('DELETE FROM handoffs WHERE s=? OR target_s=?').run(s, s);
+    // 已确认关系仍用于阻止向已失效的旧地址投递；清除说明正文。
+    this.db.prepare(`UPDATE handoffs SET data='{}' WHERE (s=? OR target_s=?) AND kind='handoff' AND state='done' AND target_s<>s`).run(s, s);
+    this.db.prepare(`DELETE FROM handoffs WHERE (s=? OR target_s=?) AND NOT (kind='handoff' AND state='done' AND target_s IS NOT NULL AND target_s<>s)`).run(s, s);
   }
 }

@@ -147,6 +147,8 @@ async function sendAndWait(h: Harness, text: string) {
   return h.asked().at(-1)!;
 }
 
+const persistedResults = { readResult: () => '正文', resultChars: () => 2 };
+
 async function finishCompact(h: Harness) {
   const doneCount = () => h.progress.filter(p => p.phase === 'done').length;
   const count = doneCount();
@@ -158,11 +160,14 @@ it.each(MAIN_ENGINE_IDS)('%s 摘要无编号时只补回本会话未读引用，
   const id = 'res_' + 'a'.repeat(32);
   const readId = 'res_' + 'b'.repeat(32);
   const sessionId = randomUUID();
-  const jobs = new DelegateJobs({ sessionId, results: { readResult: async key => `正文-${key}` },
+  const jobs = new DelegateJobs({ sessionId, results: { readResult: async key => `正文-${key}`, resultChars: key => `正文-${key}`.length },
     persist: { load: () => ({ jobs: [], pendingNotifications: [], unreadNotifications: [id, readId].map(resultId => ({
       resultId, result: '', conversationId: 'finished', status: 'done', description: '已结束',
     })) }), save: async () => {} } as never });
-  vi.spyOn(jobs, 'list').mockReturnValue(['running', 'resuming'].map(state => ({ state, conversationId: `job-${state}`, description: state })) as never);
+  const brief = jobs.sameSessionBrief.bind(jobs);
+  vi.spyOn(jobs, 'sameSessionBrief').mockImplementation(owner => ({ ...brief(owner), groups: ['running', 'resuming'].map(state => ({
+    conversationId: `job-${state}`, role: '开发', tasks: [{ toolUseId: state, description: state, status: 'running' as const }],
+  })) }));
   const read = (result_id: string) => jobs.callTool('delegate_result', { result_id }, {} as never, 'tool', new AbortController().signal);
   await read(readId);
   const h = await open({ sessionId, engine, jobs, notes: '没有编号的摘要' });
@@ -262,7 +267,7 @@ it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重
   const id = 'res_' + 'e'.repeat(32);
   const notification = { resultId: id, conversationId: 'job', toolUseId: 'tool', description: '任务', status: 'done', result: '隐藏的正文' } as const;
   const body = formatDelegateNotification(notification);
-  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [notification] }),
+  const jobs = new DelegateJobs({ sessionId, results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [notification] }),
     save: async () => {} } as never });
   const h = await open({ sessionId, engine, jobs });
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
@@ -290,7 +295,7 @@ it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重
 
 it('编号在后面的暂扣消息中时，首条载体不再列出', async () => {
   const id = 'res_' + 'f'.repeat(32);
-  const jobs = new DelegateJobs({ sessionId: 's', persist: { load: () => ({ jobs: [], pendingNotifications: [],
+  const jobs = new DelegateJobs({ sessionId: 's', results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
   const h = await open({ claude: true, jobs });
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
@@ -306,7 +311,7 @@ it('编号在后面的暂扣消息中时，首条载体不再列出', async () =
 
 it('同行正文已有的编号不重复，仍带回其他未读编号', async () => {
   const ids = ['a', 'b'].map(c => 'res_' + c.repeat(32));
-  const jobs = new DelegateJobs({ sessionId: 's', persist: { load: () => ({ jobs: [], pendingNotifications: [],
+  const jobs = new DelegateJobs({ sessionId: 's', results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: ids.map(resultId => ({ resultId, conversationId: 'finished', status: 'done', result: '' })) }) } as never });
   const h = await open({ claude: true, jobs });
   await finishCompact(h);
@@ -318,7 +323,7 @@ it('同行正文已有的编号不重复，仍带回其他未读编号', async (
 it('正文已写了唯一的未读编号时，这条送达后压缩就收尾，下一条不再补', async () => {
   const id = 'res_' + 'a'.repeat(32);
   const sessionId = randomUUID();
-  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+  const jobs = new DelegateJobs({ sessionId, results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
   const h = await open({ sessionId, engine: 'pi', jobs, notes: '' });
   h.main.send('/compact', config);
@@ -331,17 +336,17 @@ it('正文已写了唯一的未读编号时，这条送达后压缩就收尾，�
 it.each(['f', '_x'])('正文里的编号后面多了 %s 就不算写过，仍补回真正的编号', async tail => {
   const id = 'res_' + 'a'.repeat(32);
   const sessionId = randomUUID();
-  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+  const jobs = new DelegateJobs({ sessionId, results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
   const h = await open({ sessionId, engine: 'pi', jobs });
   await finishCompact(h);
-  expect(await sendAndWait(h, `读取 ${id}${tail}`)).toContain(`result_id ${id}\n`);
+  expect(await sendAndWait(h, `读取 ${id}${tail}`)).toContain(`result_id ${id}（2 字符，finished）`);
 });
 
 it.each(['', '【纪要】选甲'])('恢复中断回合时原文已有的编号不重复，开轮后压缩收尾（纪要：%s）', async notes => {
   const sessionId = randomUUID();
   const id = 'res_' + 'a'.repeat(32);
-  const jobs = new DelegateJobs({ sessionId, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+  const jobs = new DelegateJobs({ sessionId, results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
   const h = await open({ sessionId, claude: true, jobs, notes });
   h.main.send('/compact', config);
@@ -484,7 +489,7 @@ it('Claude 自压缩由钩子带回纪要，不再占用下一条消息', async 
 
 it('Claude 流程压缩时 SessionStart(compact) 不与消息载体重复注入未读编号', async () => {
   const id = 'res_' + 'd'.repeat(32);
-  const jobs = new DelegateJobs({ sessionId: 's', persist: { load: () => ({ jobs: [], pendingNotifications: [],
+  const jobs = new DelegateJobs({ sessionId: 's', results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
   const hook: (string | null)[] = [];
   const h = await open({ claude: true, jobs, compact: emit => {
@@ -590,6 +595,9 @@ it('每次原生命令前保存引用，注入时已读的不再带回，新增�
   const old = 'res_' + 'a'.repeat(32), fresh = 'res_' + 'b'.repeat(32);
   const jobs = new DelegateJobs({ sessionId: 's' });
   const unread = vi.spyOn(jobs, 'unreadResultIds').mockReturnValue([old]);
+  vi.spyOn(jobs, 'sameSessionBrief').mockImplementation(() => ({ groups: [],
+    unreadResults: jobs.unreadResultIds('s').map(resultId => ({ resultId, toolUseId: 'T', conversationId: 'done', description: '完成', totalChars: 1 })),
+  }));
   vi.spyOn(jobs, 'list').mockReturnValue([{ state: 'running', conversationId: 'job', description: '委派正文' },
     { state: 'resuming', conversationId: 'resuming' }, { state: 'done', conversationId: 'ended' }] as never);
   const saved: unknown[] = [];

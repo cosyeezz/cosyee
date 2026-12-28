@@ -4,7 +4,7 @@ import type { MainBinding } from '../engine/host/localTypes.js';
 import { hasAccountCatalog } from '@cosyee/shared';
 import { createEntries } from '../session/coordinator/entries.js';
 import { createCoordinator } from '../session/coordinator/index.js';
-import { ACCOUNT_UNAVAILABLE, SwitchAccount, type SwitchPorts, type AccountSwitchEvent, type SwitchAccountResult } from '../session/coordinator/switchAccount.js';
+import { ACCOUNT_UNAVAILABLE, SwitchAccount, type SwitchPorts, type RebuildSwitch, type AccountSwitchEvent, type SwitchAccountResult } from '../session/coordinator/switchAccount.js';
 export type { AccountSwitchEvent, SwitchAccountResult } from '../session/coordinator/switchAccount.js';
 import type { DualApplication } from '../engine/host/application.js';
 import type { V2MainEngine } from '../engine/host/mainEngine.js';
@@ -26,7 +26,9 @@ import {
 import type { ConfigureResult, EngineSessionInfo, SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
 import { Handoff, activeDelegates, type ActiveHandoff, type HandoffOptions, type HandoffPorts } from '../session/coordinator/handoff.js';
 import { SessionOccupancy } from '../session/coordinator/recovery.js';
-import { isUnfinishedDelegate, isMainEngineId, setupIssueOf, type SetupIssue } from '@cosyee/shared';
+import type { SwitchTargetPorts } from '../session/switchTarget.js';
+import type { SwitchIntent } from '../session/coordinator/engineSwitchJournal.js';
+import { MAIN_ENGINES, isUnfinishedDelegate, isMainEngineId, setupIssueOf, type SetupIssue } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
 import { skillDescription as effectiveDescription } from '../evolve/structure.js';
@@ -125,7 +127,7 @@ import { type Announced } from './notices.js';
 import { PLAN_APPROVED_NOTE, sanitizeQuestions } from '../engine/shared/planReply.js';
 import { createDecisionHost, type DecisionHost } from '../engine/host/decisions.js';
 import type { ToolResults } from '../toolResults/index.js';
-import { renderNotes, type NoteFile } from '../notes/index.js';
+import type { NoteFile } from '../notes/index.js';
 import { DecisionStore } from './decisionStore.js';
 import { type PersistedPrompt, PromptStore, toPendingPrompt } from './promptStore.js';
 import { TranslationStore } from '../translate/store.js';
@@ -225,6 +227,7 @@ type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
 type ScheduledAccount = { accountId: string; bound: string | null; generation?: number };
 
 export interface ManagerOptions {
+  rebuildTargets?: Omit<SwitchTargetPorts, 'models'>;
   dual: DualApplication;
   capabilities?: CapabilityService;
   claudeGeneration?: (accountId: string) => number | undefined;
@@ -934,7 +937,6 @@ export class Manager {
       createEngine: (...params) => this.createEngine(...params),
       isQuotaCompactActive: (...params) => this.isQuotaCompactActive(...params),
       interruptSession: (...params) => this.interruptSession(...params),
-      handoffSession: (...params) => this.handoffSession(...params),
       emitAccountSwitch: (...params) => this.emitAccountSwitch(...params),
       emit: (...params) => this.emit(...params),
       broadcast: (...params) => this.broadcast(...params),
@@ -1091,10 +1093,24 @@ export class Manager {
     this.rtkBin = opts.rtkBin;
     this.cavemanLevel = opts.cavemanLevel;
     this.dual = opts.dual;
+    if (opts.rebuildTargets) this.dual.whenReady(runtime => {
+      for (const intent of runtime.updates.journal.unfinished()) {
+        if (intent.phase === 'committed' || intent.phase === 'configuring') this.syncSegment(intent);
+      }
+    });
     this.coordinator = createCoordinator({
+      rebuild: opts.rebuildTargets && ((id, entry, choice, reason, run) => this.rebuildSegment(id, choice, reason, opts.rebuildTargets!, run, entry)),
       switches: this.switches, handoffs: this.handoffs,
       config: {
         read: id => this.sessionConfigOf(id),
+        rebuild: opts.rebuildTargets && (async (id, model, effort) => {
+          const row = this.dual.record(id);
+          if (!row?.native && !this.dual.opened?.updates.fresh(id)) return;
+          if (!row) throw new Error('来源会话不可用');
+          const result = await this.rebuildSegment(id, { account: row.account.accountId, model,
+            effort: effort ?? this.sessionConfigOf(id)?.effort }, 'manual', opts.rebuildTargets!);
+          if (!result.ok) throw new Error(result.error);
+        }),
         history: async id => {
           const cwd = await this.sessions?.findCwd?.(id);
           return cwd ? this.resolveConfig(id, cwd) : null;
@@ -2149,6 +2165,23 @@ export class Manager {
   }
 
   /** 本机是否有这个会话（内存里有 cwd 或磁盘记录找得到） */
+  sessionRecipient(original: string, msgId?: string) {
+    const { mailbox, handoffs } = this.dual.local;
+    let accepted = false;
+    const id = handoffs.recipient(original, current => {
+      if (!isSafeId(current)) throw new Error('交接地址无效');
+      if (!msgId) return false;
+      const state = mailbox.messageState(current, msgId);
+      if (state === 'absent') return false;
+      if (state === 'withdrawn' || state === 'discarded' || state === 'resent') throw new Error('消息已撤回或另行处理');
+      return accepted = true;
+    });
+    if (!accepted && (this.shuttingDown || this.purging.has(id) || this.store?.state.deleted[id] || mailbox.isIsolated(id))) {
+      throw new Error('接收会话已删除或不可用');
+    }
+    return { id, accepted };
+  }
+
   async sessionExists(id: string): Promise<boolean> {
     if (!isSafeId(id)) return false;
     return Boolean(this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
@@ -2255,7 +2288,7 @@ export class Manager {
   }
 
   private handoffNotesText(id: string): string {
-    try { return renderNotes(this.decisionStore?.notes.raw(id) ?? ''); }
+    try { return this.decisions?.compactContext({ sessionId: id, phase: 'after' }) ?? ''; }
     catch (error) {
       console.warn('[notes] 读取交接纪要失败', id, error);
       return '';
@@ -2767,6 +2800,7 @@ export class Manager {
 
   private async rewindBoundSession(id: string, cwdHint: string, targetId: string, config: SessionConfig,
     reply?: (ok: boolean, extra: { prefillText?: string; error?: string }) => void) {
+    this.dual.checkSegmentAnchor(id, 'rewind', targetId);
     let r = this.runners.get(id);
     if (r && !r.alive) throw new Error('claude 进程正在关闭，请稍后重试');
     if (r) this.checkRunnerAccount(id, r);
@@ -3620,9 +3654,14 @@ export class Manager {
       ...(this.onKiroTurnEnd ? { onKiroTurnEnd: this.onKiroTurnEnd } : {}),
       now: this.now,
     });
+    const segment = this.dual.activeSegment(id);
     const runner = this.buildRunner(id, cwd, isNew, config, probe, init =>
-      this.buildDual(init, 'claude', accountId, init.isNew ? undefined : id, nativeId => {
-        if (nativeId !== id) throw new Error('Claude 原生会话编号不匹配');
+      this.buildDual(init, 'claude', accountId, segment?.seq ? segment.native ?? undefined : init.isNew ? undefined : id, nativeId => {
+        const current = segment?.seq ? this.dual.activeSegment(id) : null;
+        const expected = segment?.seq ? (current?.seq === segment.seq ? current.native : null) : id;
+        if (nativeId !== expected) {
+          throw new Error('Claude 原生会话编号不匹配');
+        }
       }), account, ledgerCollector);
     if (isCurrentQuota) this.claudeQuota.set(runner, { current: isCurrentQuota, noted: false });
     return this.prepareEngine(id, runner);
@@ -5729,6 +5768,7 @@ export class Manager {
   }
 
   private async forkSession(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
+    const segment = this.dual.checkSegmentAnchor(id, 'fork', targetId);
     const dir = normalizeDir(cwd);
     const srcProfileId = this.profileIdOf(id);
     // 分支沿用来源会话的账号：消息段的提示词缓存按组织隔离，换了账号首轮会把整段历史重写一遍
@@ -5753,7 +5793,7 @@ export class Manager {
       // 先拒绝，不为它启动进程
       if (isAcpEngine(binding.engine)) throw new HttpError(400, '不支持分支');
       if (binding.engine === 'agy' && targetId) throw new HttpError(400, 'agy 只支持整会话分支');
-      if (!binding.nativeId || !await this.sessions.locate(id, dir)) throw new HttpError(404, '会话不存在');
+      if (!binding.nativeId || (!segment && !await this.sessions.locate(id, dir))) throw new HttpError(404, '会话不存在');
       const existing = this.runners.get(id);
       const config = existing?.config ?? this.sessionStore.configOf(id);
       if (!config) throw new HttpError(400, '缺少会话配置');
@@ -5777,9 +5817,9 @@ export class Manager {
     try {
       if (!branchId) {
         branchId = randomUUID(); started = Date.now();
-        this.dual.local.store.intent(branchId, 'fork', 'created', { claude: true, from: id, cwd: dir, messageId: targetId, until: started, accountId: srcAccountId ?? undefined } satisfies ForkIntent);
+        this.dual.local.store.intent(branchId, 'fork', 'created', { claude: true, from: id, sourceSeq: segment?.seq, cwd: dir, messageId: targetId, until: started, accountId: srcAccountId ?? undefined } satisfies ForkIntent);
       }
-      res = await this.transcriptWrites.fork(id, dir, targetId, branchId, false, started);
+      res = await this.transcriptWrites.fork(id, dir, targetId, branchId, false, started, segment);
     } catch (error) {
       // 原生线程撤不掉，只撤登记，否则重启会把已经报错的分支又建出来。
       if (nativeId) this.dropForks(id, unfinished);
@@ -5831,10 +5871,14 @@ export class Manager {
   }
 
   /** 上次分支没建完：接着建；来源历史已经没有时撤掉登记 */
-  private async recoverFork(child: string, { from, messageId, cwd, until: started, claude }: ForkIntent) {
+  private async recoverFork(child: string, { from, sourceSeq, messageId, cwd, until: started, claude }: ForkIntent) {
     const done = this.trackSessionWork(child);
     try {
-      const { until } = await this.transcriptWrites.fork(from, cwd, messageId, child, true, started);
+      const directory = this.dual.segmentDirectory(from);
+      const segment = directory.find(row => sourceSeq !== undefined ? row.seq === sourceSeq :
+        started !== undefined && row.startedAt <= started && (row.endedAt === null || row.endedAt > started));
+      if (!segment && (sourceSeq !== undefined || directory.length)) throw new HttpError(409, '无法确认分叉来源段');
+      const { until } = await this.transcriptWrites.fork(from, cwd, messageId, child, true, started, segment);
       if (this.shuttingDown) return;
       this.finishFork(from, child, cwd, until);
       return this.finishForkIntent(child);
@@ -6332,6 +6376,106 @@ export class Manager {
   }
 
   cancelHandoff(id: string) { return this.handoffs.cancelHandoff(id); }
+  private syncSegment(intent: SwitchIntent) {
+    const { sessionId: id, requestId, target } = intent;
+    const { updates, store } = this.dual.local;
+    const row = store.get(id);
+    if (!row || updates.segments.active(id)?.requestId !== requestId || row.account.type !== target.engine ||
+        row.account.accountId !== target.accountId || row.model !== target.model) throw new Error('新段绑定已变化');
+    const permissionMode = this.sessionStore.configOf(id)?.permissionMode ?? 'auto';
+    this.sessionStore.bind(id, { engine: target.engine, accountId: target.accountId, nativeId: row.native?.id });
+    this.sessionStore.setConfig(id, { engine: target.engine, model: target.model, effort: target.effort, permissionMode });
+    this.clearSessionAccountCache(id);
+    updates.configured(id, requestId);
+  }
+
+  private async rebuildSegment(id: string, choice: HandoffPref['target'], reason: 'manual' | 'account-switch',
+      targets: Omit<SwitchTargetPorts, 'models'>, run = false, entry?: RebuildSwitch): Promise<SwitchAccountResult> {
+    const stop = run ? this.stops?.get(id) : null;
+    if (run && (!stop || stop.state === 'retrying')) return { ok: false, code: 400, error: '会话没有可重试的停止记录，无法直接执行' };
+    const runtime = this.dual.local;
+    const row = runtime.store.get(id);
+    const epoch = runtime.store.bindingEpoch(id);
+    if (entry) entry.from = row?.account.accountId ?? null;
+    const engine = choice.engine ?? row?.account.type;
+    const busy = () => {
+      if (reason !== 'account-switch') return this.coordinator.occupants(id).some(item => item !== 'turn');
+      // 本次换号已经登记，只排除自己的占位，不吞掉恢复中的换号。
+      return this.coordinator.pendingFlows.get(id)?.has('switch') || this.coordinator.occupants(id).some(item =>
+        item !== 'switch-account' && (run || item !== 'turn')) || this.retrying.has(id) || (!!stop && !this.coordinator.retry.idle(id));
+    };
+    let held = false;
+    let lease: AccountUseLease | null | undefined;
+    const check = () => {
+      if (entry?.cancelled) throw new Error('已取消切换');
+      if ((stop && !this.stops?.isCurrent(id, stop)) || this.shuttingDown || this.purging.has(id) || this.store?.state.deleted[id] || runtime.mailbox.isIsolated(id)) {
+        throw new Error('来源会话不可用');
+      }
+    };
+    try {
+      check();
+      if (!row?.native || !isMainEngineId(engine)) throw new Error('来源会话不可用');
+      if (busy()) throw new Error('会话正忙，请稍后重试');
+      const key = { family: MAIN_ENGINES[engine].family, id: choice.account };
+      const resolved = targets.accounts.resolveMovedToResult(key);
+      if (!resolved.ok) throw new Error('目标账号不可用');
+      const accountId = resolved.record.id;
+      lease = this.useAccount?.({ ...key, id: accountId });
+      if (lease === null) throw new Error('目标账号已停用');
+      const [catalog] = await this.engineList(accountId, false, engine);
+      check();
+      if (runtime.store.bindingEpoch(id) !== epoch || busy()) throw new Error('会话正忙，请稍后重试');
+      await runtime.updates.run({ type: 'update-context', sessionId: id, strategy: 'rebuild', reason,
+        target: { engine, accountId: choice.account, model: choice.model, effort: choice.effort ?? defaultMainEffort(engine) } }, {
+        targets: { ...targets, models: (e, account) => e === engine && account === accountId ? catalog?.models : undefined },
+        safePoint: async () => {
+          if (entry) {
+            entry.stage = 'waiting';
+            this.emitAccountSwitch({ sessionId: id, from: entry.from, to: accountId, state: 'waiting' });
+            check();
+            entry.draining = true;
+          }
+          held = true;
+          const outcome = await this.coordinator.drainSession(id, { reason: 'account', force: entry?.forced });
+          check();
+          if (outcome === 'cancelled' || outcome === 'waiting-user') throw new Error('请先处理当前回合');
+          if (entry) {
+            entry.stage = 'switching';
+            entry.forced ||= outcome === 'forced';
+          }
+        },
+        probe: async target => ({ ...target, native: await runtime.trial(id, target) }),
+        release: async () => {
+          check();
+          await this.awaitRunnerExit(id);
+          await runtime.release(id);
+          check();
+        },
+        compact: async () => { await this.coordinator.run({ type: 'compact', sessionId: id }, { by: 'user' }); },
+        brief: () => this.jobsFor(id).sameSessionBrief(id),
+        configured: intent => this.syncSegment(intent),
+      });
+      await this.sessionStore.idle();
+      if (entry) entry.committed = true;
+      this.changed(id);
+      if (stop) {
+        // 重试自己也受 drain 准入约束；等待新段的系统头真正受理，不能只报告换绑成功。
+        check();
+        this.coordinator.cancelSessionDrain(id);
+        held = false;
+        const result = await this.coordinator.retry.execute(id, stop);
+        if (!result.ok) throw new Error(result.error ?? '会话当前无法立即执行');
+      }
+      return { ok: true };
+    } catch (cause) {
+      const error = entry?.cancelled ? '已取消切换' : cause instanceof Error ? cause.message : '更新上下文失败';
+      return { ok: false, code: 409, error };
+    } finally {
+      lease?.release();
+      if (held && (!entry || entry.draining)) this.coordinator.cancelSessionDrain(id);
+    }
+  }
+
   startHandoff(id: string, req: HandoffPref) { return this.handoffSession(id, req, { background: true }); }
   handoffSession(id: string, choice: HandoffPref, opts: HandoffOptions = {}) {
     return this.coordinator.run({ type: 'handoff', sessionId: id, choice },

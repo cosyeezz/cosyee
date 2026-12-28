@@ -82,6 +82,11 @@ export class EngineSwitchJournal {
     return decode(row);
   }
 
+  find(sessionId: string, requestId: string) {
+    const row = this.db.prepare(`SELECT * FROM operations WHERE s=? AND kind='switch-engine' AND id=?`).get(sessionId, requestId);
+    return row && decode(row);
+  }
+
   unfinished(): SwitchIntent[] {
     return this.db.prepare(`SELECT * FROM operations WHERE ${ongoing}`).all().map(decode);
   }
@@ -105,8 +110,8 @@ export class EngineSwitchJournal {
     if (phase === intent.phase) return intent;
     if (phase === 'probing') {
       const { descriptionId, lastTurnId } = evidence;
-      if (!descriptionId?.trim() || !lastTurnId) throw new Error('缺少整理说明或来源回合');
-      return this.update(intent, phase, at, { descriptionId, lastTurnId });
+      if (!lastTurnId) throw new Error('缺少来源回合');
+      return this.update(intent, phase, at, { descriptionId: descriptionId?.trim() || undefined, lastTurnId });
     }
     if (phase === 'stopping') {
       const { proof } = evidence;
@@ -142,7 +147,7 @@ export class EngineSwitchJournal {
     if (!row) throw new Error('切换意图不存在');
     const intent = decode(row);
     if (intent.phase === 'done' || after.some(p => p === intent.phase)) return null;
-    if (intent.phase !== 'ready' || expected.version !== intent.version || !intent.descriptionId || !intent.proof) {
+    if (intent.phase !== 'ready' || expected.version !== intent.version || !intent.proof) {
       throw new Error('切换未就绪或意图已变化');
     }
     if (current.epoch !== intent.epoch || current.lastTurnId !== intent.lastTurnId) throw new Error('来源会话已变化');
@@ -152,12 +157,24 @@ export class EngineSwitchJournal {
     const plan = planBindingChange({ ...intent, at });
     if (!plan.open) throw new Error('同原生会话无需整理切段');
     const committed = this.update(intent, 'committed', at, {
-      injection: { descriptionId: intent.descriptionId, seq: plan.open.seq, state: 'pending' },
+      // 没有模型说明时保留同号恢复令牌，消费端按源段与末轮读取确定性锚点。
+      injection: { descriptionId: intent.descriptionId ?? `segment:${plan.close}:${intent.lastTurnId}`,
+        seq: plan.open.seq, state: 'pending' },
     });
     return { intent: committed, plan };
   }
 
   // 只在信箱预留队首、处置回执或开轮确认的事务中调用。仅新获预留者拿到说明引用。
+  // Claude 首次成功写入后才回报正式编号；此时仅允许真实信箱占用携带说明，不提前完成配置。
+  injectDelivery(intent: SwitchIntent, event: InjectionEvent, at: number) {
+    if (!this.db.isTransaction) throw new Error('说明消费必须在投递事务内');
+    if (!intent.injection || (intent.phase !== 'done' && intent.phase !== 'configuring')) return false;
+    const injection = nextInjection(intent.injection, event);
+    if (injection === intent.injection) return false;
+    this.update(intent, intent.phase, at, { injection });
+    return true;
+  }
+
   inject(current: { sessionId: string; seq: number; epoch: string }, event: InjectionEvent, at: number): string | undefined {
     if (!this.db.isTransaction) throw new Error('说明消费必须在投递事务内');
     const { sessionId, seq, epoch } = current;

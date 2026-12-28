@@ -138,7 +138,8 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
     '--permission-prompt-tool', 'stdio', ...current.args];
   if (!compact) args.push('--disable-slash-commands');
   if (ephemeral) args.push('--no-session-persistence');
-  else args.push(spec.native ? '--resume' : '--session-id', spec.native?.id ?? spec.sessionId);
+  else if (spec.native) args.push('--resume', spec.native.id);
+  else args.push('--session-id', spec.newNativeId ?? spec.sessionId);
   if (spec.model) args.push('--model', spec.model);
   if (spec.effort) args.push('--effort', spec.effort);
   const prompt = promptText(spec);

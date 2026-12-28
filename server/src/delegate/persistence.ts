@@ -33,10 +33,14 @@ export interface PersistableJob {
   wasForeground: boolean;
   compactNote?: string;
   queue: readonly QItem[];
+  deliveredSteer?: string;
 }
 
 export interface PersistenceStorage {
-  results?: { readResult(id: string): string | null | Promise<string | null> };
+  results?: {
+    readResult(id: string): string | null | Promise<string | null>;
+    resultChars?(id: string, conversation: string): number | undefined;
+  };
   ids?: { owns?(id: string): boolean; createId?(id: string, rec: DelegateIdRecord): void | Promise<void>; saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
   persist?: {
     save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
@@ -80,6 +84,7 @@ export function toPersistedJob(j: PersistableJob): PersistedJob {
   }
   return {
     ...(followUps.length ? { followUps } : {}),
+    ...(isUnfinishedDelegate(j.state) && j.deliveredSteer ? { deliveredSteer: j.deliveredSteer } : {}),
     conversationId: j.conversationId,
     toolUseId: j.toolUseId,
     description: j.description,
@@ -304,7 +309,7 @@ export class DelegatePersistence {
       // 没写成的留给下一次快照，通知正文也改回全文
       for (const r of commit.results) this.savedResults.delete(r.id);
       this.commit = {
-        results: [...commit.results, ...this.commit.results].slice(-MAX_JOBS),
+        results: [...commit.results, ...this.commit.results],
       };
       if (!this.saveFailed) this.warn('[delegate] 任务落盘失败，下次变更时重试:', e);
       this.saveFailed = true;

@@ -106,7 +106,7 @@ describe('SessionHeader 交给新会话', () => {
     expect(host.querySelector('.cz-header__handoff')).toBeNull();
     act(() => root!.render(<SessionHeader title="标题" cwd={CWD} branch={BRANCH} onRename={() => {}} onHandoff={onHandoff} />));
     const b = host.querySelector<HTMLButtonElement>('.cz-header__handoff')!;
-    expect(b.textContent).toBe('交给新会话');
+    expect(b.textContent).toBe('更新上下文');
     await act(async () => b.click());
     expect(onHandoff).toHaveBeenCalledTimes(1);
   });

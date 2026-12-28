@@ -417,7 +417,7 @@ export class DelegateTools {
       if (c >= 0xd800 && c <= 0xdbff) end--;
     }
     // offset 越过了结尾：什么也没读到，告诉它全文多长（仍算没读过）
-    if (full.length > 0 && from >= full.length) {
+    if (from > 0 && from >= full.length) {
       return toolText(`offset ${from} is past the end of this result (${full.length} characters); read it with offset 0`);
     }
     // 读到结尾才算读过（压缩后的提醒里还要列出没读完的）

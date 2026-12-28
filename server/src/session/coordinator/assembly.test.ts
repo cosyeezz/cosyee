@@ -277,7 +277,7 @@ it('run 保留压缩抛出的 404 和换号返回的 400，不统一改成冲突
   expect(f.received()).toEqual(['你好']);
 });
 
-it('run 三命令共用真实会话：换号取消后可交接，交接期间压缩返回原拒绝原因', async () => {
+it('换号取消后拒绝旧异号命令，不启动交接或打断主轮', async () => {
   const h = await accounts();
   const c = h.manager.coordinator;
   const user = { by: 'user' } as const;
@@ -290,13 +290,11 @@ it('run 三命令共用真实会话：换号取消后可交接，交接期间压
   const handoff = c.run({ type: 'handoff', sessionId: SID, choice: {
     organize: { account: 'acca', model: 'sonnet' }, target: { account: 'accb', model: 'sonnet' },
   } }, user);
-  await until(() => c.state(SID) === 'handing-off');
-  expect(await c.run({ type: 'compact', sessionId: SID }, user)).toEqual({
-    status: 'failed', code: 409, error: '会话正在交接，暂时无法压缩',
-  });
+  expect(await handoff).toEqual({ status: 'failed', code: 409, error: '跨会话交接已停用' });
+  expect(c.state(SID)).not.toBe('handing-off');
   expect(f.received()).toEqual(['你好', 'HOLD']);
   f.release();
-  expect(await handoff).toEqual({ status: 'done' });
+  expect(h.manager['activeHandoffs'].has(SID)).toBe(false);
 });
 
 it.each(['换号', '交接'])('%s等待安全点时关停，不迁移、不改绑定、不续跑', async mode => {
@@ -308,7 +306,14 @@ it.each(['换号', '交接'])('%s等待安全点时关停，不迁移、不改�
   const action = mode === '换号' ? m.switchSessionAccount(SID, 'accb', { force: false }) : m.handoffSession(SID, {
     organize: { account: 'acca', model: 'sonnet', effort: 'low' }, target: { account: 'accb', model: 'sonnet', effort: 'low' },
   });
-  await until(() => mode === '换号' ? m.coordinator.waiting(SID) : m['activeHandoffs'].get(SID)?.pausing);
+  if (mode === '交接') {
+    expect(await action).toMatchObject({ ok: false, code: 409 });
+    expect(m['activeHandoffs'].has(SID)).toBe(false);
+    expect(migrate).not.toHaveBeenCalled();
+    f.release();
+    return;
+  }
+  await until(() => m.coordinator.waiting(SID));
   const tail = h.send('排队消息');
   await until(() => h.dual.local.mailbox.messageState(SID, tail) === 'held');
   const closing = m.shutdown();

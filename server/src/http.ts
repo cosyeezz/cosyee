@@ -3324,7 +3324,7 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, { ok: true });
     }
 
-    // 整理后交给新会话：校验通过后原会话切到整理账号 / 模型并注入交接指令，原会话用 session_send 新建会话（带上新会话设置）
+    // 保留请求格式，目标配置用于同号重建，不再通过 session_send 新建会话。
     if ((method === 'POST' || method === 'DELETE') && (m = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
@@ -3334,7 +3334,7 @@ export function createHandler(deps: HttpDeps) {
       const engine = deps.manager.engineIdOf(id);
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
-      // Manager 先冻结委派，再加载并校验对应账号的模型表。
+      // 仅主会话等待安全点，独立委派不冻结。
       const r = await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, choice: { organize, target } },
         { by: 'user' }, { background: true });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });

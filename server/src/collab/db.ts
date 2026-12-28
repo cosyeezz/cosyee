@@ -583,7 +583,11 @@ export class CollabDb {
   /** 会话间消息（session.msg）在接收方落成的本地轮次：按 msg_id 幂等，origin 为发送方 JSON */
   insertLocalTurn(row: { msg_id: string; session_id: string; origin: string; created_at: number }): boolean {
     const res = this.db
-      .prepare('INSERT OR IGNORE INTO local_turn (msg_id, session_id, origin, created_at) VALUES (?, ?, ?, ?)')
+      .prepare(`INSERT INTO local_turn (msg_id, session_id, origin, created_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(msg_id) DO UPDATE SET session_id=excluded.session_id, origin=excluded.origin
+        WHERE local_turn.session_id<>excluded.session_id AND EXISTS (
+          SELECT 1 FROM mail_in WHERE id=excluded.msg_id AND type='session.msg' AND processed_at IS NULL
+        )`)
       .run(row.msg_id, row.session_id, row.origin, row.created_at);
     return Number(res.changes) > 0;
   }

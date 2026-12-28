@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { segmentHistory, type SegmentQuery } from './segmentHistory.js';
-import { segmentSources, type Segment } from './segmentSources.js';
+import { numericSegmentHistory, segmentHistory, type SegmentQuery } from './segmentHistory.js';
+import { forkHistoryPrefix, segmentSources, type Segment } from './segmentSources.js';
 import { locateHistoryTurns, type ParsedHistory } from '../engine/shared/history.js';
 
 function fixture() {
@@ -24,11 +24,45 @@ function fixture() {
   };
   return { segments, files, locate, parsedHistory, stat, read };
 }
+it.each([25, undefined])('分叉只读继承已封存段，不继承复制段和后来追加，截止=%s', async until => {
+  const { segments, files, locate, parsedHistory, stat } = fixture();
+  const parent = segments.map((segment, i) => ({ ...segment, endedAt: 10 * (i + 1) }));
+  const prefix = forkHistoryPrefix('child', key => key === 's' ? parent : [],
+    key => key === 'child' ? { src: 's', at: 26, until } : undefined, 8);
+  expect(prefix).toEqual([parent.slice(0, 2)]);
+  files.set('child', files.get('s-2')!);
+  const ports = { native: locate, runtime: locate, adapter: () => ({ history: 'runtime' as const }), parsedHistory, stat };
+  const child = [{ ...segments[0]!, sessionId: 'child' }];
+  const sources = [...segmentSources(prefix[0]!, '', ports), ...segmentSources(child, '', ports)];
+  const page = await numericSegmentHistory(sources, { turns: 'all' });
+  expect(page.entries).toHaveLength(12);
+  expect(parsedHistory.mock.calls.map(([file]) => file)).toEqual(['child', 's-1', 's']);
+  expect(child).toHaveLength(1);
+  expect(parent).toHaveLength(3);
+});
+
 function ids(page: Awaited<ReturnType<ReturnType<typeof fixture>['read']>>) {
   return page.records.flatMap(r => r.type === 'page' ? r.entries.map(e => e.uuid) : []);
 }
 
 describe('跨段历史', () => {
+  it('数字行号跨段翻页无重复，按轮定位且版本命中不重读正文', async () => {
+    const { segments, locate, parsedHistory, stat } = fixture();
+    const sources = () => segmentSources(segments, '', {
+      native: locate, runtime: locate, adapter: () => ({ history: 'runtime' }), parsedHistory, stat,
+    });
+    const latest = await numericSegmentHistory(sources(), { turns: 3 });
+    expect(latest.entries?.map(e => e.uuid)).toEqual(['1:3', '1:4', '2:1', '2:2', '2:3', '2:4']);
+    expect(latest.range).toMatchObject({ startLine: 2 ** 32 + 3, totalEntries: 12, totalTurns: 6 });
+    expect(latest.hasMore).toBe(true);
+    parsedHistory.mockClear();
+    expect(await numericSegmentHistory(sources(), { turns: 3 }, latest.version)).toMatchObject({ unchanged: true });
+    expect(parsedHistory).not.toHaveBeenCalled();
+    const earlier = await numericSegmentHistory(sources(), { turns: 3, before: latest.range!.startLine });
+    expect(earlier.entries?.map(e => e.uuid)).toEqual(['0:1', '0:2', '0:3', '0:4', '1:1', '1:2']);
+    expect(earlier.hasMore).toBe(false);
+    await expect(numericSegmentHistory(sources(), { before: 2 ** 32 })).rejects.toThrow(/游标/);
+  });
   it('无段时原样传回旧接口结果，不拒绝数字游标', async () => {
     const old = { version: '6.1.2', entries: [], replies: {}, translations: {} };
     const legacy = vi.fn(async () => old);

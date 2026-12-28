@@ -9,7 +9,7 @@ import { TranscriptStore } from '../kit/transcript.js';
 type Row = Record<string, unknown>;
 interface Line { uuid: string; start: number }
 /** 回退已提交、文件还没截断的标记 */
-export interface PendingCut { pending(): boolean; done(): void }
+export interface PendingCut { pending(): boolean; done(): void; projectionId?: string }
 
 function row(value: unknown): Row {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw fault('CONFLICT', '历史行损坏');
@@ -38,7 +38,7 @@ export class CodexProjection {
   private last?: string;
   private chain = Promise.resolve();
   constructor(private readonly session: EngineSession, private readonly cwd: string, private readonly cut?: PendingCut) {
-    this.file = new TranscriptStore(session.sessionId, cwd).file;
+    this.file = new TranscriptStore(cut?.projectionId ?? session.sessionId, cwd).file;
   }
 
   /** 给了 lines 就记下每条投影行的位置，供截断用 */

@@ -369,7 +369,7 @@ function legacy() {
   write(`ids/${DLG}.json`, JSON.stringify(idRec));
 }
 
-it.each(['先读', '目录拒绝', '任务拒绝', '半截', '无索引半截', '索引拒绝', '写版本失败'])('旧历史和归属重开可读：%s', async mode => {
+it.each(['先读', '目录拒绝', '任务拒绝', '半截', '无索引半截', '索引拒绝', '写版本失败'])('旧历史重开可读，但旧快照不授予操作权：%s', async mode => {
   legacy();
   const rec = open();
   const file = path.join(dir, SRC, 'jobs.json');
@@ -394,8 +394,8 @@ it.each(['先读', '目录拒绝', '任务拒绝', '半截', '无索引半截', 
   expect((await reader.readIndex(SRC)).map(j => j.toolUseId)).toEqual(expect.arrayContaining(['toolu_1', 'new']));
   expect(reader['store'].stamp(SRC, true)).toBeGreaterThan(0);
   const { ids, results } = reader.ports(SRC);
-  expect.soft(await ids.readId(DLG)).toEqual(idRec);
-  expect(await results.readResult(RES)).toBe('旧结果全文');
+  expect(await ids.readId(DLG)).toBeNull();
+  expect(await results.readResult(RES)).toBeNull();
 });
 
 it.each(['查缺', '异步加载'])('%s不缓存同大小同时间的损坏任务', async mode => {
@@ -412,7 +412,7 @@ it.each(['查缺', '异步加载'])('%s不缓存同大小同时间的损坏任�
     fs.writeFileSync(file, data);
     fs.utimesSync(file, 10, 10);
     if (mode === '异步加载') expect(!!await rec['readJobsAsync'](SRC)).toBe(data === text);
-    else expect(await rec.ports(SRC).ids.readId(DLG)).toEqual(data === text ? idRec : null);
+    else expect(await rec.ports(SRC).ids.readId(DLG)).toBeNull();
   }
 });
 

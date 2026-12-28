@@ -2117,18 +2117,23 @@ it('停止记录同时有待答卡片，外部通知不能提前放行', async (
   expect(h.stop?.state).toBe('stopped');
 });
 
-it('整理指令等待期间交接被取消，调用方不报告失败或覆盖接替者', async () => {
-  const { h, manager, runner } = await idleHost();
+it('历史交接补确认等待期间交接被取消，调用方不报告失败或覆盖接替者', async () => {
+  const { h, manager } = await idleHost();
+  const target = { ...CONFIG, engine: 'claude', account: 'b' } as const;
+  const { handoffs } = h.dual.local;
+  const saved = handoffs.prepare(handoffs.begin(SID, 'historic'), '说明', target, 'turn')!;
+  handoffs['db'].prepare("INSERT INTO delivery_receipts(s,id,state) VALUES(?,?,'confirmed')").run(saved.targetS, saved.messageId);
   const fail = vi.spyOn(manager.handoffs, 'failHandoff');
-  const hold = runner.holdForHandoff.bind(runner);
+  const send = vi.spyOn(manager.entries, 'session');
   const next = { info: { state: 'wrapping' as const }, jobs: manager['jobsFor'](SID), cwd: h.cwd };
-  vi.spyOn(runner, 'holdForHandoff').mockImplementation(async id => {
-    await hold(id);
-    if (!id) return;
-    manager.handoffs.endHandoff(SID, manager['activeHandoffs'].get(SID)!, { state: 'cancelled' });
-    manager['activeHandoffs'].set(SID, next);
-  });
-  const result = await manager.startHandoff(SID, { organize: { account: 'a', model: 'sonnet' }, target: { account: 'b', model: 'sonnet' } });
+  const pending = manager.startHandoff(SID, { organize: target, target });
+  const active = manager['activeHandoffs'].get(SID)!;
+  expect(active).toMatchObject({ recovered: true, record: { state: 'delivered', messageId: saved.messageId } });
+  manager.handoffs.endHandoff(SID, active, { state: 'cancelled' });
+  manager['activeHandoffs'].set(SID, next);
+  const result = await pending;
+  expect(send).not.toHaveBeenCalled();
+  expect(handoffs.pendingConfirmation(SID)?.messageId).toBe(saved.messageId);
   expect(result).toMatchObject({ ok: false, code: 409, error: '交接已取消' });
   expect(fail).not.toHaveBeenCalled();
   expect(manager['activeHandoffs'].get(SID)).toBe(next);

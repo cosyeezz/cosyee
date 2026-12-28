@@ -115,6 +115,25 @@ export class DualApplication {
     if (context) this.tools?.refreshPermissions(runner.sessionId, context);
   }
 
+  activeSegment(id: string) {
+    if (this.disposed || (!this.runtime && (!this.database || !readRecord(this.database, id)))) return null;
+    return this.local.updates.segments.active(id);
+  }
+
+  segmentDirectory(id: string) {
+    if (this.disposed || (!this.runtime && (!this.database || !readRecord(this.database, id)))) return [];
+    return this.local.updates.segments.list([id]);
+  }
+
+  segmentUsageData(id: string) {
+    const { store } = this.local;
+    const { turns, runtime } = store.readSnapshot(() => store.segmentUsageData(id));
+    return { turns, runtime: runtime.flatMap(({ turnId, usage }) => {
+      const point = cachePointFromEngineUsage(usage);
+      return point ? [{ turnId, point }] : [];
+    }) };
+  }
+
   mainUsage(id: string) {
     const { store } = this.local;
     const row = store.get(id);
@@ -132,6 +151,11 @@ export class DualApplication {
 
   /** 只查已打开的库，不为此启动引擎服务 */
   record(id: string) { return this.disposed ? undefined : this.runtime?.store.get(id); }
+
+  checkSegmentAnchor(id: string, action: 'rewind' | 'fork', messageId?: string) {
+    if (!this.runtime && (!this.database || !readRecord(this.database, id))) return;
+    return this.local.updates.checkAnchor(id, action, messageId);
+  }
 
   private coldHandoffs?: Set<string>;
 

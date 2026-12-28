@@ -65,9 +65,9 @@ function mount(p: Partial<HandoffDialogProps> = {}) {
   return props;
 }
 const dlg = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
-const trig = (label: string) => dlg().querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
+const trig = (label: string) => dlg().querySelector<HTMLElement>(`[aria-label="${label.replace('新会话用', '新段用')}"]`)!;
 const sel = (label: string) => ({ value: selectValue(trig(label)) });
-const btn = (text: string) => [...dlg().querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === text)!;
+const btn = (text: string) => [...dlg().querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === (text === '交给新会话' ? '重建上下文' : text))!;
 const click = async (el: Element) => act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true })));
 
 describe('HandoffDialog', () => {
@@ -180,15 +180,17 @@ describe('HandoffDialog', () => {
     });
   });
 
-  it('整理账号失效时不提交，改选有效账号后恢复交接', async () => {
-    const p = mount({ targets: { agy }, onNeedModels: vi.fn() });
+  it.each(['账号失效', '模型不可用'])('整理%s不阻塞有效目标直接重建', async reason => {
+    const p = mount({ targets: { agy }, onNeedModels: vi.fn(), ...(reason === '模型不可用' ? {
+      sourceEngine: 'pi' as const, models: { a: { list: [], map: null } }, memory: {},
+      defaults: { model: '', effort: 'medium' as const }, session: null, pref: null,
+    } : {}) });
     await pickSelect(trig('会话引擎'), 'agy');
-    act(() => root!.render(<HandoffDialog {...p} accounts={p.accounts.slice(1)} />));
-    expect(btn('交给新会话').disabled).toBe(true);
-    await pickSelect(trig('整理用账号'), 'b');
-    await click(btn('交给新会话'));
+    if (reason === '账号失效') act(() => root!.render(<HandoffDialog {...p} accounts={[]} />));
+    expect(btn('重建上下文').disabled).toBe(false);
+    await click(btn('重建上下文'));
     expect(p.onConfirm).toHaveBeenCalledWith({
-      organize: expect.objectContaining({ account: 'b', model: 'm3' }),
+      organize: expect.objectContaining({ account: 'a', model: expect.stringMatching(/\S/) }),
       target: expect.objectContaining({ engine: 'agy', account: 'agy2', model: 'm1' }),
     });
     expect(p.onNeedModels).not.toHaveBeenCalled();
@@ -269,15 +271,15 @@ describe('HandoffDialog', () => {
 
   it('执行中也能发起交接，提示自动等待安全点', async () => {
     const { onConfirm } = mount({ running: true });
-    expect(dlg().textContent).toContain('主会话到达安全点后自动整理');
+    expect(dlg().textContent).toContain('主会话到达安全点后更新上下文');
     await click(btn('交给新会话'));
     expect(onConfirm).toHaveBeenCalledOnce();
   });
 
-  it.each([true, false])('有委派时提示自然完成，双击仅提交一次（主轮执行中=%s）', (running) => {
+  it.each([true, false])('有委派时不等待子代理，双击仅提交一次（主轮执行中=%s）', (running) => {
     const onConfirm = vi.fn(() => new Promise<void>(() => {}));
     mount({ running, delegatesRunning: 3, onConfirm });
-    expect(dlg().textContent).toContain('等待 3 个子代理完成');
+    expect(dlg().textContent).toContain('子代理独立运行，无需等待');
     expect(dlg().textContent).not.toMatch(/收尾|分钟/);
     const submit = btn('交给新会话');
     expect(submit.disabled).toBe(false);

@@ -235,7 +235,7 @@ export class ClaudeSession implements DriverSession {
   /** 让命令行把标题写进自己的会话记录，命令行里续接时看到的名字才一致。 */
   async rename(title: string): Promise<void> {
     if (this.exited) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
-    await this.cli.request('rename_session', { title, source: 'host', session_id: this.native?.id ?? this.spec.sessionId });
+    await this.cli.request('rename_session', { title, source: 'host', session_id: this.native?.id ?? this.spec.newNativeId ?? this.spec.sessionId });
   }
 
   private begin(id: string, messageIds: string[]) {
@@ -290,7 +290,7 @@ export class ClaudeSession implements DriverSession {
       throw error;
     }
     if (!this.native && this.spec.spec.persistence !== 'ephemeral') {
-      this.native = { kind: 'claude', id: this.spec.sessionId };
+      this.native = { kind: 'claude', id: this.spec.newNativeId ?? this.spec.sessionId };
       this.emit({ kind: 'native', data: this.native });
     }
     this.begin(turn.turnId, turn.messages.map(m => m.messageId));

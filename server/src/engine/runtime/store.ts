@@ -272,8 +272,27 @@ export class Store {
 
   close() { this.db.close(); }
 
+  segmentHooks?: {
+    active(id: string): { seq: number; firstTurn: string | null } | null;
+    fresh(id: string): boolean;
+    reserve(id: string, item: EngineQueueItem): boolean;
+    native(id: string, native: string): void;
+    started(id: string, turn: EngineTurn): void;
+  };
+
   save(record: RecordData, expected?: RecordData, part?: SavePart): true | void {
     if (record.ephemeral) return;
+    if (this.segmentHooks && record.native && (!expected || part === 'nativeStart' || part === 'switch') && this.segmentHooks.fresh(record.sessionId)) {
+      return this.transaction(() => {
+        const saved = this.saveRecord(record, expected, part);
+        if (saved) this.segmentHooks!.native(record.sessionId, record.native!.id);
+        return saved;
+      });
+    }
+    return this.saveRecord(record, expected, part);
+  }
+
+  private saveRecord(record: RecordData, expected?: RecordData, part?: SavePart): true | void {
     if (expected !== undefined) {
       if (expected.ephemeral || record.sessionId !== expected.sessionId || !part) return;
       if (part === 'end') {
@@ -621,6 +640,12 @@ export class Store {
     });
     return { queue, unsent };
   }
+  rotateBinding(s: string): string {
+    if (!this.db.isTransaction || !this.bump(s)) throw new Error('绑定换代必须与会话同事务提交');
+    const token = randomUUID();
+    this.sql('INSERT INTO binding_epochs VALUES(?,?) ON CONFLICT(s) DO UPDATE SET token=excluded.token').run(s, token);
+    return token;
+  }
   bindingEpoch(s: string) {
     // 升级前已有的会话在首次换绑前没有代次行。
     return String(this.sql('SELECT token FROM binding_epochs WHERE s=?').get(s)?.token ?? 'legacy');
@@ -713,6 +738,7 @@ export class Store {
       this.sql('DELETE FROM openings WHERE s=?').run(s);
       this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify({ consumedSteerIds: [], ...turn }), anchor ?? null);
       this.sql('INSERT OR REPLACE INTO inflight(s,t) VALUES(?,?)').run(s, turn.turnId);
+      this.segmentHooks?.started(s, turn);
       this.bump(s);
     });
   }
@@ -790,6 +816,10 @@ export class Store {
   /** 已结束的回合也算，不用首轮崩溃恢复的判据。 */
   hasAnyTurn(s: string): boolean { return !!this.sql(anyTurn).get(s); }
   hasTurn(s: string, id: string) { return !!this.sql('SELECT 1 FROM turns WHERE s=? AND id=?').get(s, id); }
+  turnAtOrAfter(s: string, id: string, first: string): boolean {
+    return !!this.sql(`SELECT 1 FROM turns WHERE s=? AND id=? AND rowid >=
+      (SELECT rowid FROM turns WHERE s=? AND id=?)`).get(s, id, s, first);
+  }
   /** 以这条消息为输入的回合，按用户帧定位 */
   turnOfMessage(s: string, messageId: string): Turn | undefined {
     const row = this.sql(`SELECT data FROM turns WHERE s=? AND id=
@@ -800,6 +830,13 @@ export class Store {
   turnFrames(s: string, t: string): unknown[] {
     return this.sql('SELECT data FROM frames WHERE s=? AND t=? ORDER BY n').all(s, t).map(row => JSON.parse(String(row.data)));
   }
+  segmentUsageData(s: string) {
+    const turns = this.sql('SELECT id FROM turns WHERE s=? ORDER BY rowid').all(s).map(row => String(row.id));
+    const runtime = this.sql(`SELECT t,data FROM usages WHERE s=? AND json_extract(data,'$.scope')='main' ORDER BY rowid`)
+      .all(s).map(row => ({ turnId: String(row.t), usage: JSON.parse(String(row.data)) as EngineUsage }));
+    return { turns, runtime };
+  }
+
   usageVersion(s: string) {
     return this.sql('SELECT version FROM sessions WHERE id=?').get(s)?.version as string | undefined;
   }
@@ -883,8 +920,15 @@ export class Store {
   page(s: string, q: HistoryQuery): HistoryPage {
     const version = this.usageVersion(s) ?? '';
     if (!q.before && !q.locate && version === q.since) return { version, entries: [], unchanged: true };
-    const end = Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=? AND n<?')
-      .get(s, q.before ?? Number.MAX_SAFE_INTEGER)?.n ?? 0);
+    // 新段投影的行号从 1 开始，但库里的帧仍按 S1 全局递增。
+    const current = this.segmentHooks?.active(s);
+    const first = current?.seq && current.firstTurn ? this.sql(`SELECT min(n) AS n FROM frames WHERE s=? AND t IN
+      (SELECT id FROM turns WHERE s=? AND rowid >= (SELECT rowid FROM turns WHERE s=? AND id=?))`)
+      .get(s, s, s, current.firstTurn)?.n : undefined;
+    if (current?.seq && !first) return { version, entries: [], hasMore: false, range: { startLine: 1, endLine: 0 } };
+    const offset = Number(first ?? 1) - 1;
+    const end = Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=? AND n>? AND n<?')
+      .get(s, offset, q.before === undefined ? Number.MAX_SAFE_INTEGER : q.before + offset)?.n ?? offset);
     const count = q.turns === 'all' ? -1 : Math.min(200, Math.max(1, q.turns ?? (q.limit ? 200 : 1)));
     const rows = this.sql(`SELECT t.id,t.data,(SELECT min(n) FROM frames WHERE s=t.s AND t=t.id) AS first
       FROM turns t WHERE t.s=? AND (first<=? OR first IS NULL) ORDER BY rowid DESC LIMIT ?`).all(s, end, count);
@@ -894,6 +938,7 @@ export class Store {
       const hit = this.sql('SELECT n FROM locations WHERE s=? AND id=?').get(s, q.locate);
       if (hit) start = Math.min(start, Number(hit.n));
     }
+    start = Math.max(offset + 1, start);
     const frames = this.sql('SELECT data FROM frames WHERE s=? AND n BETWEEN ? AND ? ORDER BY n').all(s, start, end);
     const turns = this.sql(`SELECT id,data FROM turns WHERE s=? AND id IN
       (SELECT DISTINCT t FROM frames WHERE s=? AND n BETWEEN ? AND ?) ORDER BY rowid`).all(s, s, start, end);
@@ -912,8 +957,8 @@ export class Store {
         const turn = this.readTurn(s, row.data);
         const usage = usageByTurn.get(String(row.id));
         return usage ? { ...turn, usage } : turn;
-      }), hasMore: start > 1,
-      range: { startLine: start, endLine: end } };
+      }), hasMore: start > offset + 1,
+      range: { startLine: start - offset, endLine: end - offset } };
   }
 
   point(s: string, messageId?: string) {

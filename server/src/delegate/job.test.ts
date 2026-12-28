@@ -37,13 +37,16 @@ it.each([
 it('恢复换代只保留追加，不继承上一代的首条和压缩轮', () => {
   const job = create();
   job.runRoute = { backend: 'claude', accountId: 'aaaa', model: '原轮' };
+  job.deliveredSteer = '已交付';
   const follow = { text: '追加', steer: true };
   job.queue = [{ text: '旧', steer: false, initial: true }, follow, { text: '内部', steer: false, compact: 'resume' }];
   resetRun(job, newGen('a', 'test', '新'), ctx, () => 5, { background: true, fromRestart: true });
   expect(job.queue).toEqual([{ text: '新', steer: false, initial: true }, follow]);
   expect(job.runRoute?.model).toBe('原轮');
+  expect(job.deliveredSteer).toBe('已交付');
   resetRun(job, newGen('a', 'test', '续聊'), ctx, () => 6, { background: true });
   expect(job.runRoute).toBeUndefined();
+  expect(job.deliveredSteer).toBeUndefined();
 });
 
 function dirty(job: Job) {

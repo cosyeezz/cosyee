@@ -10,7 +10,30 @@ import type { BindingSegment } from './bindingSegments.js';
 import type { SwitchIntent } from './coordinator/engineSwitchJournal.js';
 
 export type Segment = Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'firstTurn' | 'requestId' | 'native'> &
-  Pick<SwitchIntent, 'descriptionId'>;
+  Pick<SwitchIntent, 'descriptionId'> & Partial<Pick<BindingSegment, 'endedAt'>>;
+
+/** 分叉已复制当时的活动段；只读拼入此前已经封存的段，绝不引用来源后续追加。 */
+export function forkHistoryPrefix(id: string, directory: (key: string) => readonly Segment[],
+    forkOf: (key: string) => { src: string; at: number; until?: number } | undefined, depth: number) {
+  const seen = new Set([id]);
+  const prefix: Segment[][] = [];
+  let cutoff = Infinity;
+  while (depth-- > 0) {
+    const fork = forkOf(id);
+    if (!fork?.src || seen.has(fork.src)) break;
+    cutoff = Math.min(cutoff, fork.until ?? fork.at);
+    if (!Number.isFinite(cutoff) || cutoff <= 0) break;
+    id = fork.src;
+    seen.add(id);
+    const sealed: Segment[] = [];
+    for (const segment of directory(id)) {
+      if (segment.endedAt == null || segment.endedAt > cutoff) break;
+      sealed.push(segment);
+    }
+    if (sealed.length) prefix.push(sealed);
+  }
+  return prefix.reverse();
+}
 
 export interface ReadDiagnostics {
   badLines: boolean;

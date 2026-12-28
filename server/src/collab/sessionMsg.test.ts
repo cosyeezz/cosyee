@@ -2,6 +2,9 @@ import type { CollabPeer, HandoffChoice } from '@cosyee/shared';
 import { SESSION_MSG_HANDOFF_NOTE, buildSessionMsgFooter, parseSessionMsgFooter } from '@cosyee/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { DELEGATE_TOOL_NAMES, DELEGATE_TOOLS } from '../delegate/mcp.js';
+import { createRequire } from 'node:module';
+import { HandoffStore } from '../session/coordinator/handoffStore.js';
+import { createEntries } from '../session/coordinator/entries.js';
 import { CollabDb } from './db.js';
 import { Mailbox, type MailboxPeers, type MailEnvelope } from './mailbox.js';
 import {
@@ -38,6 +41,7 @@ function makeManager(
   return {
     delivered,
     state,
+    sessionRecipient: (id: string, _msgId?: string) => ({ id, accepted: false }),
     sessionExists: async (id: string) => known.has(id),
     cwdOfSession: async (id: string) => cwdOf[id] ?? null,
     entries: { session: async (p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> => {
@@ -88,6 +92,48 @@ function setup(
   mailbox.start();
   return { db, mailbox, manager, messenger, logs };
 }
+
+it.each(['queue', 'steer'])('已确认异号交接只投最终地址，保留发送方和 %s 模式', async mode => {
+  const old = crypto.randomUUID();
+  const { manager, db, messenger, mailbox } = setup();
+  try {
+    const mid = crypto.randomUUID();
+    const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+    const journal = new DatabaseSync(':memory:');
+    const routes = new HandoffStore(journal);
+    try {
+      for (const [s, to] of [[old, mid], [mid, TO]] as const) {
+        journal.prepare(`INSERT INTO handoffs(id,kind,s,request_id,state,version,created_at,updated_at,data,target_s)
+          VALUES(?,'handoff',?,?,'done',1,1,1,'{}',?)`).run(to, s, to, to);
+      }
+      manager.sessionRecipient = id => ({ id: routes.recipient(id), accepted: false });
+      const remote = crypto.randomUUID();
+      const peers = new Map([['win-a', peer('win-a')]]);
+      const other = setup({ self: 'mac-b', peers });
+      try {
+        other.manager.sessionRecipient = manager.sessionRecipient;
+        const env: MailEnvelope = { id: remote, from: 'win-a', type: 'session.msg', taskId: remote, turn: 1, createdAt: 1,
+          payload: { msgId: remote, fromSession: FROM, fromMachine: 'win-a', fromTitle: '发送方', toSession: old, text: '跨机原文', mode } };
+        expect(other.mailbox.receive(env).dup).toBe(false);
+        await other.mailbox.drainDispatch();
+        expect(other.mailbox.receive(env).dup).toBe(true);
+        await other.mailbox.drainDispatch();
+        expect(other.manager.delivered).toMatchObject([{ toId: TO, msgId: remote, mode: mode === 'queue' ? 'later' : 'next',
+          text: expect.stringContaining('跨机原文'), trigger: { by: 'peer', machine: 'win-a' } }]);
+        expect(parseSessionMsgFooter(other.manager.delivered[0]!.text)).toMatchObject({ sessionId: FROM });
+        expect(other.db.listLocalTurnMsgIdsBySession(mid)).toEqual([]);
+        expect(other.db.listLocalTurnMsgIdsBySession(old)).toEqual([]);
+      } finally { other.mailbox.stop(); other.db.close(); }
+    const sent = await messenger.send(FROM, { session_id: old, message: '原文', mode });
+    if (!sent.ok) throw new Error(sent.error);
+    await mailbox.drainDispatch();
+    expect(manager.delivered).toMatchObject([{ toId: TO, msgId: sent.msgId, mode: mode === 'queue' ? 'later' : 'next',
+      text: expect.stringContaining(FROM) }]);
+    expect(db.listLocalTurnMsgIdsBySession(old)).toEqual([]);
+    expect(db.listLocalTurnMsgIdsBySession(TO)).toEqual([sent.msgId]);
+    } finally { journal.close(); }
+  } finally { mailbox.stop(); db.close(); }
+});
 
 function legacy(mailbox: Mailbox, handoff: unknown) {
   const msgId = crypto.randomUUID(), sessionId = crypto.randomUUID();
@@ -458,6 +504,107 @@ describe('本机 session.msg', () => {
     expect(manager.delivered).toHaveLength(1);
     mailbox.stop();
     db.close();
+  });
+
+  it.each([false, true])('链延长时旧目标已有回执=%s，重试按受理事实登记，完成后不得再改址', async accepted => {
+    const old = crypto.randomUUID(), mid = crypto.randomUUID();
+    const { messenger, manager, db, mailbox } = setup({ existing: [FROM, old, mid, TO] });
+    const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+    const journal = new DatabaseSync(':memory:');
+    try {
+      const routes = new HandoffStore(journal);
+      const confirm = (s: string, to: string) => journal.prepare(`INSERT INTO handoffs(id,kind,s,request_id,state,version,created_at,updated_at,data,target_s)
+        VALUES(?,'handoff',?,?,'done',1,1,1,'{}',?)`).run(to, s, to, to);
+      manager.sessionRecipient = id => ({ id: routes.recipient(id), accepted: false });
+      confirm(old, mid);
+      vi.spyOn(manager.entries, 'session').mockRejectedValueOnce(new Error('target_unavailable'));
+      const sent = await messenger.send(FROM, { session_id: old, message: '改投' });
+      if (!sent.ok) throw Error(sent.error);
+      const key = sent.msgId;
+      const read = () => db['db'].prepare(`SELECT session_id AS actual, json_extract(origin,'$.actual') AS recipient,
+        json_extract(origin,'$.toSession') AS original, processed_at AS deliveredAt FROM local_turn JOIN mail_in ON id=msg_id WHERE msg_id=?`).get(key);
+      await mailbox.drainDispatch();
+      expect(read()).toMatchObject({ actual: mid, original: old, deliveredAt: null });
+      confirm(mid, TO);
+      manager.sessionRecipient = id => ({ id: routes.recipient(id, s => accepted && s === mid), accepted });
+      await mailbox.drainDispatch();
+      const actual = accepted ? mid : TO;
+      expect(manager.delivered).toMatchObject(accepted ? [] : [{ toId: TO, msgId: key }]);
+      expect(read()).toMatchObject({ actual, recipient: actual, original: old, deliveredAt: expect.any(Number) });
+      expect(db.insertLocalTurn({ msg_id: key, session_id: old, origin: '{}', created_at: 0 })).toBe(false);
+      expect(read()).toMatchObject({ actual, recipient: actual, original: old });
+    } finally { journal.close(); mailbox.stop(); db.close(); }
+  });
+
+  it.each([false, true])('本机入箱前查 B 期间链延长至 C，B 存在=%s，重新校验并只投 C', async exists => {
+    const old = crypto.randomUUID(), mid = crypto.randomUUID();
+    const { messenger, manager, db, mailbox } = setup();
+    const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+    const journal = new DatabaseSync(':memory:');
+    try {
+      const routes = new HandoffStore(journal);
+      const confirm = (s: string, to: string) => journal.prepare(`INSERT INTO handoffs(id,kind,s,request_id,state,version,created_at,updated_at,data,target_s)
+        VALUES(?,'handoff',?,?,'done',1,1,1,'{}',?)`).run(to, s, to, to);
+      confirm(old, mid);
+      manager.sessionRecipient = id => ({ id: routes.recipient(id), accepted: false });
+      let finish!: (found: boolean) => void;
+      const lookup = new Promise<boolean>(resolve => { finish = resolve; });
+      const check = vi.spyOn(manager, 'sessionExists').mockImplementation(async id => id === mid ? lookup : id === TO);
+      const pending = messenger.send(FROM, { session_id: old, message: '入箱前改址' });
+      await vi.waitFor(() => expect(check).toHaveBeenCalledWith(mid));
+      confirm(mid, TO);
+      finish(exists);
+      const sent = await pending;
+      expect(sent).toMatchObject({ ok: true });
+      expect(check.mock.calls).toEqual([[mid], [TO]]);
+      if (!sent.ok) throw Error(sent.error);
+      await vi.waitFor(() => expect(db.getMailIn(sent.msgId)?.processed_at).toEqual(expect.any(Number)));
+      expect(manager.delivered).toMatchObject([{ toId: TO, msgId: sent.msgId }]);
+      expect(db['db'].prepare("SELECT session_id, json_extract(origin,'$.toSession') AS original FROM local_turn WHERE msg_id=?")
+        .get(sent.msgId)).toEqual({ session_id: TO, original: old });
+    } finally { journal.close(); mailbox.stop(); db.close(); }
+  });
+
+  it.each(['查目录', '返回失败'])('%s期间旧目录失效且链延长，不报永久失败，只投新终点', async stage => {
+    const old = crypto.randomUUID(), mid = crypto.randomUUID();
+    const { messenger, manager, db, mailbox, logs } = setup({ existing: [FROM, old, mid, TO] });
+    const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
+    const journal = new DatabaseSync(':memory:');
+    try {
+      const routes = new HandoffStore(journal);
+      const confirm = (s: string, to: string) => journal.prepare(`INSERT INTO handoffs(id,kind,s,request_id,state,version,created_at,updated_at,data,target_s)
+        VALUES(?,'handoff',?,?,'done',1,1,1,'{}',?)`).run(to, s, to, to);
+      confirm(old, mid);
+      manager.sessionRecipient = id => ({ id: routes.recipient(id), accepted: false });
+      const send = vi.fn();
+      const entries = createEntries({ validateId() {}, validateMessageId() {}, replayExternal: () => false, cwdOf: new Map(),
+        sessions: { async findCwd(id: string) {
+          if (id !== mid) return '/work';
+          await Promise.resolve();
+          if (stage === '查目录') confirm(mid, TO);
+          return null;
+        } }, sessionConfigOf: () => ({}), send,
+      } as never);
+      const outcomes: string[] = [];
+      manager.entries.session = async p => {
+        const result = await entries.session(p);
+        outcomes.push(result);
+        if (stage === '返回失败' && p.toId === mid) confirm(mid, TO);
+        return result;
+      };
+      const sent = await messenger.send(FROM, { session_id: old, message: '旧目录失效' });
+      if (!sent.ok) throw Error(sent.error);
+      const read = () => db['db'].prepare('SELECT processed_at, session_id FROM mail_in JOIN local_turn ON id=msg_id WHERE id=?').get(sent.msgId);
+      // send 已通过微任务启动首轮分发；等异步目录查询及本轮分发完成再触发重试。
+      await vi.waitFor(() => expect(mailbox['dispatching']).toBe(false));
+      expect(outcomes, logs.join()).toEqual(stage === '查目录' ? [] : ['not_found']);
+      expect(read()).toMatchObject({ session_id: mid, processed_at: null });
+      expect(send).not.toHaveBeenCalled();
+      await mailbox.drainDispatch();
+      expect(send, logs.join()).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith(TO, '/work', expect.stringContaining('旧目录失效'), {}, expect.objectContaining({ msgId: sent.msgId }));
+      expect(read()).toMatchObject({ session_id: TO, processed_at: expect.any(Number) });
+    } finally { journal.close(); mailbox.stop(); db.close(); }
   });
 
   it('临时失败保留未处理，重试成功后只投递一次', async () => {

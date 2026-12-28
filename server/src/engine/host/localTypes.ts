@@ -83,6 +83,8 @@ export interface LocalDualRuntime {
   readonly mailbox: import('../../session/mailbox.js').SessionMailbox;
   readonly store: Store;
   readonly handoffs: import('../../session/coordinator/handoffStore.js').HandoffStore;
+  trial(id: string, target: import('../../session/coordinator/engineSwitchJournal.js').SwitchIntent['target']): Promise<string>;
+  readonly updates: import('../../session/coordinator/updateContext.js').ContextUpdates;
   readonly vmLogin: {
     start(type: MainEngineId, accountId: string, signal: AbortSignal, args?: readonly string[]): Promise<DriverProcess>;
     fetch(type: MainEngineId, accountId: string, url: string, init: RequestInit): Promise<Response>;

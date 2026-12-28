@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
-  ACCOUNT_KIND_CONTINUITY, ACCOUNT_KIND_ENGINE, MAIN_ENGINES, isMainEngineId, supportsVm,
+  ACCOUNT_KIND_ENGINE, MAIN_ENGINES, isMainEngineId, supportsVm,
   type AccountKind, type AccountPlace, type CliModel, type MainEngineId, type ManagedAccountView,
   type OptionalCap, type Route, type SessionConfig,
 } from '@cosyee/shared';
@@ -97,10 +97,9 @@ function resolveRoute(engine: MainEngineId, row: AccountRecord, ports: SwitchTar
 }
 
 function describeSwitch(source: SwitchTargetRequest['source'], target: Target): Result {
-  const { engine, route, kind } = target;
-  const mode = source.engine !== engine ? 'new-native'
-    : source.place === route.place ? 'account'
-    : ACCOUNT_KIND_CONTINUITY[kind] === 'native' ? 'resume' : 'new-native';
+  const { engine } = target;
+  // 预检只持有来源引擎、位置和能力，不能据此证明账号、模型及原生身份连续。
+  const mode = 'new-native';
   const supported = ADAPTER_DECLARATIONS[engine].optional;
   const losses = ADAPTER_DECLARATIONS[source.engine].optional
     .filter(cap => source.using.includes(cap) && !supported.includes(cap))

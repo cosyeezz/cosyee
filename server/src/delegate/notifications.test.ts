@@ -6,6 +6,7 @@ import type { DelegateNotification } from '@cosyee/shared';
 import type { BackendResult } from './backend.js';
 import { DelegateJobs, type DelegateJobsOptions } from './jobsFixture.js';
 import type { DelegateCtx } from './jobTypes.js';
+import { MAX_JOBS } from './format.js';
 import { WorkspaceLimiter } from './limiter.js';
 import { DelegatePersistence } from './persistence.js';
 import { DelegateRecorder, type PersistedJobs } from './recordFixture.js';
@@ -102,12 +103,58 @@ it('空字符串也是缓存命中，调用当轮就清未读', async () => {
   jobs.ackNotification(n);
   // 正常通知总会附加页脚，在缓存边界模拟真正的空正文。
   vi.spyOn(DelegatePersistence.prototype, 'getCachedResult').mockReturnValue('');
+  expect((await read(n, 1)).content[0].text).toContain('past the end');
+  expect(jobs.unreadResultIds(source)).toEqual([n.resultId]);
   const result = read(n);
   expect(jobs.unreadResultIds(source)).toEqual([]);
   expect((await result).content[0].text).toBe('(empty)');
 });
 
-it('收尾确认后目标会话获授权，摘要保留本次签收的未读结果直到结束收尾', async () => {
+it('恢复时不按任务历史上限淘汰未读引用，同一条签收通知不再次投递', async () => {
+  const { jobs, complete, saves } = await launch();
+  const n = await complete('正文');
+  const unreadNotifications = Array.from({ length: MAX_JOBS + 1 }, (_, i) => ({ ...n,
+    resultId: `res_${i.toString(16).padStart(32, '0')}`, result: '' }));
+  const saved = { ...saves.at(-1)!, unreadNotifications, pendingNotifications: [unreadNotifications[0]!] };
+  const restored = new DelegateJobs({ sessionId: source, persist: { load: () => saved, save: async () => {} } });
+  expect(restored.unreadResultIds(source)).toEqual(unreadNotifications.map(row => row.resultId));
+  expect(restored.pendingNotifications()).toEqual([]);
+  jobs.forget(); restored.forget();
+});
+
+it('同号重查只带真未读引用，重启不重发，末页才清除，其他会话不可见', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-notifications-'));
+  const rec = new DelegateRecorder(dir);
+  try {
+    const { jobs, complete, read } = await launch(rec.ports(source));
+    expect(jobs.sameSessionBrief(target)).toEqual({ groups: [], unreadResults: [] });
+    expect(jobs.sameSessionBrief(source).groups).toMatchObject([{ role: 'general-purpose', tasks: [{ toolUseId: 'toolu_task', status: 'running', description: 'task' }] }]);
+    const n = await complete('😀'.repeat(13000));
+    expect(jobs.sameSessionBrief(source).unreadResults).toEqual([]);
+    jobs.ackNotification(n);
+    const page = (await read(n)).content[0].text;
+    await jobs.flushPersist();
+    const restored = new DelegateJobs({ sessionId: source, ...rec.ports(source) });
+    expect(restored.pendingNotifications()).toEqual([]);
+    expect(restored.sameSessionBrief(target)).toEqual({ groups: [], unreadResults: [] });
+    expect(restored.sameSessionBrief(source)).toEqual({ groups: [], unreadResults: [{
+      resultId: n.resultId, toolUseId: n.toolUseId, conversationId: n.conversationId, description: n.description, totalChars: n.result.length,
+    }] });
+    expect(jobs.sameSessionBrief(source)).toEqual(restored.sameSessionBrief(source));
+    // 旧快照中即使残留可读的行，撤销归属或非终态也不得随恢复注入。
+    vi.spyOn(restored, 'unreadResultIds').mockReturnValueOnce([]);
+    expect(restored.sameSessionBrief(source).unreadResults).toEqual([]);
+    vi.spyOn(restored['notifications'], 'unreadView').mockReturnValueOnce([{ ...n, status: 'running' } as never]);
+    expect(restored.sameSessionBrief(source).unreadResults).toEqual([]);
+    await read(n, Number(/continue with offset: (\d+)/.exec(page)?.[1]));
+    expect(jobs.sameSessionBrief(source).unreadResults).toEqual([]);
+    await jobs.flushPersist();
+  } finally {
+    await rec.close();
+  }
+});
+
+it('收尾确认后仍只有原会话获授权，摘要保留本次签收的未读结果直到结束收尾', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-notifications-'));
   const rec = new DelegateRecorder(dir);
   try {

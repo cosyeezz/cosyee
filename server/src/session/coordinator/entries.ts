@@ -72,6 +72,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
      */
     async session(p: {
       toId: string;
+      verifyRecipient?: () => void;
       text: string;
       msgId: string;
       mode: 'next' | 'later';
@@ -102,6 +103,8 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       if (!cwd) {
         cwd = await port.sessions.findCwd(p.toId) ?? undefined;
         if (replay()) return 'ok';
+        // 目录查询期间交接链可能延长，旧目录失效不代表新终点不存在。
+        p.verifyRecipient?.();
       }
       p.signal?.throwIfAborted();
       const creating = !cwd && typeof p.createCwd === 'string' && p.createCwd.trim() !== '';
@@ -153,6 +156,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         }
       }
       p.signal?.throwIfAborted();
+      p.verifyRecipient?.();
       const result = await port.send(p.toId, cwd!, p.text, config, {
         isNew: creating,
         msgId: p.msgId,

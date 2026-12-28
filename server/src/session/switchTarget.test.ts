@@ -190,16 +190,16 @@ describe('分类、降级与确认后复核', () => {
     '%s → %s', (from, to) => {
       const f = fixture(to);
       f.request.source.engine = from;
-      expect(f.preview().mode).toBe(from === to ? 'account' : 'new-native');
+      expect(f.preview().mode).toBe('new-native');
       f.request.source.place = 'vm';
-      expect(f.preview().mode).toBe(from === to && to === 'claude' ? 'resume' : 'new-native');
+      expect(f.preview().mode).toBe('new-native');
     },
   );
 
-  it('接口类型按登记表续接原生历史', () => {
+  it('仅凭接口类型不能证明原生身份连续', () => {
     const f = fixture('claude', 'vm');
     f.row.api = { kind: 'api' };
-    expect(f.preview().mode).toBe('resume');
+    expect(f.preview().mode).toBe('new-native');
   });
 
   it('只报告源实际使用且目标缺少的能力', () => {

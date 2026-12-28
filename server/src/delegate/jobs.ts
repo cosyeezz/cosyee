@@ -33,7 +33,7 @@ import { DelegatePersistence, type PersistenceStorage } from './persistence.js';
 import type { SkillOptions } from './agentResolution.js';
 import {
   type DelegateCtx, type DelegateLongRunInfo, type DelegateWarnKind,
-  isActiveState, type Job,
+  isActiveState, pendingFollowUps, type Job,
 } from './jobTypes.js';
 import { DelegateRouting, type RoutingOptions } from './routing.js';
 import { JobTable, fullPartial, statsOf } from './job.js';
@@ -172,6 +172,23 @@ export const HELLO_MISMATCH_NOTE = '[知识库不符] 子代理报告项目知�
 /** 结果里有「## 知识库不符」标题时返回给主会话的提醒，否则空串；只在返回时追加，存档原文不改 */
 export function helloMismatchNote(text: string): string {
   return HELLO_MISMATCH_RE.test(text) ? `\n\n${HELLO_MISMATCH_NOTE}` : '';
+}
+
+interface ResumeGroup {
+  conversationId: string;
+  role: string;
+  tasks: { toolUseId: string; description: string; status: 'running' | 'queued' | 'paused'; steer?: string }[];
+}
+
+export interface SameSessionDelegateBrief {
+  readonly groups: readonly ResumeGroup[];
+  readonly unreadResults: readonly {
+    readonly resultId: string;
+    readonly toolUseId: string;
+    readonly conversationId: string;
+    readonly description: string;
+    readonly totalChars: number;
+  }[];
 }
 
 export class DelegateJobs {
@@ -389,6 +406,31 @@ export class DelegateJobs {
   }
 
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */
+  sameSessionBrief(sessionId: string): SameSessionDelegateBrief {
+    if (sessionId !== this.o.sessionId) return { groups: [], unreadResults: [] };
+    const groups = new Map<string, ResumeGroup>();
+    for (const job of this.table.all) {
+      const { conversationId, toolUseId, description, state } = job;
+      if ((!isActiveState(state) && state !== 'paused') || !this.persistence.owns(conversationId)) continue;
+      let group = groups.get(conversationId);
+      if (!group) groups.set(conversationId, group = { conversationId, role: job.agent.name, tasks: [] });
+      const additions = pendingFollowUps(job);
+      const steer = additions.filter(item => item.steer).at(-1)?.text ?? job.deliveredSteer;
+      group.tasks.push({ toolUseId, description, status: state === 'paused' ? 'paused' : job.queuedForSlot ? 'queued' : 'running',
+        ...(steer ? { steer } : {}) });
+      for (const item of additions) if (!item.steer) group.tasks.push({ toolUseId, description: item.text, status: 'queued' });
+    }
+    // 仅查签收后仍未读的结果。未签收的由信箱投递，不能在生成简报时提前签收。
+    const ids = new Set(this.unreadResultIds(sessionId));
+    const unreadResults = [];
+    for (const { resultId, conversationId, toolUseId, description, status } of this.notifications.unreadView()) {
+      if (!resultId || !ids.has(resultId) || !['done', 'error', 'stopped'].includes(status)) continue;
+      const totalChars = this.o.results?.resultChars?.(resultId, conversationId);
+      if (totalChars !== undefined) unreadResults.push({ resultId, toolUseId, conversationId, description, totalChars });
+    }
+    return { groups: [...groups.values()], unreadResults };
+  }
+
   unreadResultIds(sessionId: string): string[] {
     return this.notifications.unreadResultIds(sessionId);
   }

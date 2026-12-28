@@ -153,6 +153,7 @@ export class JobTable {
     job.persistedRoute = pj.route ?? null;
     job.skillNames = pj.skills ?? [];
     if (wasActive && pj.followUps) job.queue = pj.followUps.slice();
+    if (wasActive && pj.deliveredSteer) job.deliveredSteer = pj.deliveredSteer;
     job.fromRestart = canTryResume;
     job.wasForeground = (wasActive && !pj.background) || pj.wasForeground === true;
     if (pj.compactNote) job.compactNote = pj.compactNote;
@@ -237,6 +238,7 @@ export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number
   job.drainPendingCancel = false;
   job.drainCancelScheduled = false;
   // 等待恢复上下文时仍可追加，不能用先前的落盘快照覆盖。
+  if (!job.fromRestart) delete job.deliveredSteer;
   job.queue = job.fromRestart ? job.queue.filter(isFollowUp) : [];
   job.queue.unshift({ text: prompt, steer: false, initial: true, ...(o.userVisible ? { visible: true } : {}) });
   clearTimers(job);

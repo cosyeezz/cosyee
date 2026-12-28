@@ -104,6 +104,7 @@ function recoveryMember(item: EngineQueueItem) {
 
 // 与 Store 共用连接。初始化在旧库迁移事务内；驱动调用不得放在预留事务内。
 export class DeliveryReceipts {
+  onSettlement?: (sessionId: string, messageId: string, action: DeliveryChoice | 'withdraw' | 'unsent', replacement?: string) => void;
   private readonly connection = randomUUID();
   private readonly sql: Sql;
   private readonly transaction: Transaction;
@@ -337,6 +338,7 @@ export class DeliveryReceipts {
       for (const [position, id] of ids.entries()) {
         const row = cas.get(sessionId, id, attempt, kind, position, ids.length, sessionId, attempt);
         if (!row || (confirm && row.header === -1)) throw stale;
+        this.onSettlement?.(sessionId, id, confirm ? 'confirm' : 'unsent');
         if (position === 0) {
           origin = row.header !== null;
           detached = row.header === 2;
@@ -504,6 +506,7 @@ export class DeliveryReceipts {
         changed(this.sql(`UPDATE delivery_receipts SET state=?,replacement=?
           WHERE s=? AND id=? AND attempt=? AND state='reserved'`)
           .run(replacement ? 'resent' : action === 'confirm' ? 'confirmed' : 'discarded', replacement, sessionId, id, attempt));
+        this.onSettlement?.(sessionId, id, action, replacement ?? undefined);
         if (id === head) {
           // 原系统头没有 inputs 行；先补旧号墓碑，再将新号放在所有待投输入之前。
           changed(this.sql(`INSERT INTO inputs(s,id,item) VALUES(?,?,NULL) ON CONFLICT(s,id) DO NOTHING`)
@@ -548,6 +551,7 @@ export class DeliveryReceipts {
         SELECT s,id,'withdrawn' FROM inputs WHERE s=? AND id=? AND item IS NOT NULL
           AND json_extract(item,'$.messageId')=id AND coalesce(json_extract(item,'$.state'),'pending') IN ('pending','held')
         ON CONFLICT(s,id) DO NOTHING`).run(sessionId, messageId));
+      this.onSettlement?.(sessionId, messageId, 'withdraw');
       this.clear(sessionId, messageId);
       return true;
     });

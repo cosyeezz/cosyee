@@ -418,6 +418,8 @@ export interface ResolvedResources {
 
 export interface DriverStart {
   sessionId: string;
+  /** 仅用于同号分段后的新建，绝不是续接编号。 */
+  newNativeId?: string;
   account: DriverAccount;
   /** 本位置的路径 */
   cwd: string;

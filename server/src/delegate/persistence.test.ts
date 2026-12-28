@@ -239,17 +239,19 @@ describe('DelegatePersistence', () => {
     // 失败后 savedResults 已回滚：此时再拍快照应保留全文
     expect(p.snapshotPersisted().pendingNotifications[0]!.result).toBe(longText);
 
+    // 积压正文不属于历史缓存，写失败重试不能按 MAX_JOBS 裁掉最早的结果。
+    const backlog = Array.from({ length: MAX_JOBS }, (_, i) => p.storeResult(`result ${i}`, convId));
     // 第 2 次继续失败：不再重复告警，仍带上回滚的 results
     p.schedulePersist(true);
     await p.flushPersist();
     expect(warns).toHaveLength(1);
-    expect(savedCalls[1]!.commit.results).toHaveLength(1);
-    expect(Object.keys(savedCalls[1]!.commit)).toEqual(['results']);
+    expect(savedCalls[1]!.commit.results).toHaveLength(MAX_JOBS + 1);
+    expect(savedCalls[1]!.commit.evicted).toEqual([]);
 
     // 第 3 次成功：清掉失败标记并提交回滚内容
     p.schedulePersist(true);
     await p.flushPersist();
-    expect(savedCalls[2]!.commit.results).toHaveLength(1);
+    expect(savedCalls[2]!.commit.results?.map(r => r.id)).toEqual([resId, ...backlog]);
     expect(savedCalls[2]!.commit.results![0]!.id).toBe(resId);
 
     // 之后再次成功保存：commit 已清空，且快照里长结果被截断到 4000 字

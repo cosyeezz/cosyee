@@ -69,19 +69,19 @@ it('零段不登记首轮', () => {
   expect(store.active('s')?.firstTurn).toBeNull();
 });
 
-it('沿用原生换账号或位置均换代', () => {
+it('换位置可以沿用原生并换代，换账号不得复用', () => {
   const reuse = { ...change, nativeMode: 'reuse' as const, target: old };
   expect(planBindingChange(reuse).rotateEpoch).toBe(false);
   expect(planBindingChange({ ...reuse, target: { ...old, place: 'vm' } }).rotateEpoch).toBe(true);
   const update = { ...reuse, seq: 0, requestId: 'account', target: { ...old, accountId: 'b' } };
-  expect(planBindingChange(update).rotateEpoch).toBe(true);
+  expect(() => planBindingChange(update)).toThrow(/账号/);
 });
 
-it('沿用原生换号非首请求按 lastUpdate 判重', () => {
+it('沿用原生换位置非首请求按 lastUpdate 判重', () => {
   const { apply } = setup();
   const reuse = { ...change, nativeMode: 'reuse' as const, target: old };
   apply(reuse);
-  const update = { ...reuse, seq: 0, requestId: 'account', target: { ...old, accountId: 'b' } };
+  const update = { ...reuse, seq: 0, requestId: 'place', target: { ...old, place: 'vm' as const } };
   expect(apply(update)).toBe(true);
   expect(apply(update)).toBe(false);
 });
@@ -111,18 +111,17 @@ it('不回填，首切补零；连续切三次保留空段且首轮只记一次'
   expect(() => apply({ ...change, from: { ...third, native: 'n3' }, seq: 3, target: old, requestId: 'reuse' })).toThrow();
 });
 
-it('同账号新原生会话也换代并清空占用；同原生换号、换位置只更新当前段', () => {
+it('同账号新原生会话也换代并清空占用；换账号必须新段', () => {
   const { store, apply } = setup();
   expect(planBindingChange({ ...change, target: { ...old, native: 'new' } })).toMatchObject({
     rotateEpoch: true, clearLastContext: true, expectedEpoch: 'e', close: 0, open: { seq: 1 },
   });
-  const account = { ...old, accountId: 'b' };
-  const move = { ...change, nativeMode: 'reuse' as const, target: account };
-  expect(planBindingChange(move)).toMatchObject({ clearLastContext: false, close: null, open: null });
+  const account = { ...old, accountId: 'b', native: null };
+  const move = { ...change, target: account };
+  expect(planBindingChange(move)).toMatchObject({ clearLastContext: true, close: 0, open: { seq: 1 } });
   apply(move);
   expect(apply(move)).toBe(false);
-  apply({ ...move, from: account, seq: 0, requestId: 'place', target: { ...account, place: 'vm' } });
-  expect(store.list(['s'])).toMatchObject([{ ...account, place: 'vm', seq: 0, endedAt: null }]);
+  expect(store.list(['s'])).toMatchObject([{ ...old, seq: 0, endedAt: 10 }, { ...account, seq: 1, endedAt: null }]);
   expect(() => planBindingChange({ ...change, target: { ...next, native: old.native } })).toThrow();
 });
 

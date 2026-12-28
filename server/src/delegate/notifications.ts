@@ -49,8 +49,12 @@ export class DelegateNotifications {
   }
 
   restore(saved: Pick<PersistedJobs, 'pendingNotifications' | 'unreadNotifications'>): void {
-    for (const n of saved.pendingNotifications) if (this.persistence.owns(n.conversationId)) this.enqueue(n, true);
     for (const n of saved.unreadNotifications ?? []) if (this.persistence.owns(n.conversationId)) this.markUnread(n);
+    // unread 只在签收后产生；重放不能把同一结果退回待通知。
+    for (const n of saved.pendingNotifications) {
+      if (n.resultId && this.unread.get(n.resultId)?.conversationId === n.conversationId) continue;
+      if (this.persistence.owns(n.conversationId)) this.enqueue(n, true);
+    }
   }
 
   clear(): void {
@@ -60,8 +64,8 @@ export class DelegateNotifications {
 
   private markUnread(n: DelegateNotification): void {
     if (!n.resultId) return;
-    this.unread.set(n.resultId, n);
-    while (this.unread.size > MAX_JOBS) this.unread.delete(this.unread.keys().next().value!);
+    // 任务历史有上限，已签收的未读引用只随实际末页读取清除。
+    this.unread.set(n.resultId, { ...n, result: '' });
   }
 
   markRead(resultId: string): void {

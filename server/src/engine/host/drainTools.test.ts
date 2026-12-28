@@ -1,9 +1,8 @@
 // 命令行执行中回来问宿主：能否再执行工具（换号、重启、交接要停下时拒绝并给理由）、命令要不要改写、压缩后带回什么、要不要提醒。
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HandoffPref } from '@cosyee/shared';
-import { HANDOFF_INSTRUCTION } from '../../session/coordinator/handoffInstruction.js';
 import { DRAIN_STOP_REASONS } from '../../claude/runnerTypes.js';
 import { crashFixture, SID, until } from './crashFixture.js';
 
@@ -12,7 +11,7 @@ beforeEach(() => { f = crashFixture(); });
 afterEach(() => f.dispose());
 
 const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
-const REQ: HandoffPref = { organize: { account: 'a', model: 'sonnet', effort: 'low' }, target: { account: 'b', model: 'sonnet', effort: 'low' } };
+const REQ: HandoffPref = { organize: { account: 'a', model: 'sonnet', effort: 'low' }, target: { account: 'acctb', model: 'sonnet', effort: 'low' } };
 
 async function working(options?: Parameters<typeof f.boot>[1]) {
   const h = f.boot(undefined, options);
@@ -42,16 +41,30 @@ it.each(['account', 'restart'] as const)('%s 排空：拒绝新工具，等执�
 });
 
 it('交接：并行工具仍在执行时拒绝新工具，不停掉正在执行的工具', async () => {
-  const h = await working();
-  await h.manager.startHandoff(SID, REQ);
-  f.moreTool();
-  await until(() => f.policies().length);
-  expect(f.policies()).toEqual([DRAIN_STOP_REASONS.handoff]);
-  await new Promise(r => setTimeout(r, 200));
-  expect(f.interrupts()).toBe(0);
-  f.release();
-  await until(() => f.received().some(text => text.startsWith(HANDOFF_INSTRUCTION)), '没有开始整理');
+  const h = await working({ rebuild: true });
+  vi.spyOn(h.manager, 'engineList').mockResolvedValue([{ id: 'claude', models: [{ id: 'sonnet', name: 'Sonnet', efforts: ['low'] }] }] as never);
+  const trial = vi.spyOn(h.dual.local, 'trial');
+  let finished = false;
+  const request = h.manager.startHandoff(SID, REQ).finally(() => { finished = true; });
+  try {
+    await until(() => finished || h.manager.coordinator.isDraining(SID));
+    if (finished) expect(await request).toMatchObject({ ok: true });
+    f.moreTool();
+    await until(() => f.policies().length);
+    expect(f.policies()).toEqual([DRAIN_STOP_REASONS.account]);
+    await new Promise(r => setTimeout(r, 200));
+    expect(f.interrupts()).toBe(0);
+    expect(trial).not.toHaveBeenCalled();
+  } finally {
+    f.release();
+    await request;
+  }
+  expect(trial).toHaveBeenCalledOnce();
   expect(f.interrupts()).toBe(1);
+  expect(h.store.receipts.hasPending(SID)).toBe(false);
+  expect([...h.store.inflight()]).toEqual([]);
+  expect(await request).toEqual({ ok: true });
+  expect(h.dual.activeSegment(SID)).toMatchObject({ sessionId: SID, accountId: 'acctb', seq: 1 });
 });
 
 describe('命令改写', () => {

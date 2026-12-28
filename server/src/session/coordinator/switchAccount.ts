@@ -1,4 +1,4 @@
-import { familyForBackend, isMainEngineId, type AppliedSettings, type Effort, type HandoffPref, type QuotaCompactSnapshot, type ServerMsg, type SessionConfig } from '@cosyee/shared';
+import { familyForBackend, isMainEngineId, type AppliedSettings, type Effort, type QuotaCompactSnapshot, type ServerMsg, type SessionConfig } from '@cosyee/shared';
 import type { AccountUseLease } from '../../accounts/account-purge.js';
 import type { AccountKey } from '../../accounts/database.js';
 import type { AccountSwitchLog } from '../../accounts/switchLog.js';
@@ -27,6 +27,15 @@ export interface AccountSwitchEvent {
 
 /** 单会话切换账号返回结果 */
 export type SwitchAccountResult = { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 };
+
+export type RebuildSwitch = {
+  from: string | null;
+  stage: 'validating' | 'waiting' | 'switching';
+  draining: boolean;
+  cancelled: boolean;
+  forced: boolean;
+  committed: boolean;
+};
 
 export const ACCOUNT_UNAVAILABLE = '会话账号不可用，请重新选择账号';
 
@@ -68,7 +77,6 @@ export interface SwitchPorts {
   isQuotaCompactActive(id: string): boolean;
   interruptSession(id: string): boolean;
   wakeHandoff(id: string): void;
-  handoffSession(id: string, pref: HandoffPref, opts: { record: false }): Promise<SwitchAccountResult>;
   emitAccountSwitch(event: AccountSwitchEvent): void;
   emit(id: string, message: ServerMsg): void;
   broadcast(message: ServerMsg): void;
@@ -119,16 +127,10 @@ export class SwitchAccount {
   /** 当前进行中的单会话账号切换任务（同一会话串行） */
   readonly active = new Map<
     string,
-    {
-      from: string | null;
+    RebuildSwitch & {
       to: string;
       since: number;
-      stage: 'validating' | 'waiting' | 'switching';
-      draining: boolean;
       wakeCompact?: () => void;
-      cancelled: boolean;
-      forced: boolean;
-      committed: boolean;
       internal: boolean;
       promise: Promise<SwitchAccountResult>;
       /** 换号前的配置 */
@@ -182,13 +184,14 @@ export class SwitchAccount {
   start(
     id: string,
     target: string,
-    opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort },
+    opts: { force?: boolean; run?: boolean; model?: string; effort?: Effort; rebuild?: (entry: RebuildSwitch) => Promise<SwitchAccountResult> },
     quota?: QuotaCompactSnapshot,
     loadSession = true,
     organizing = false,
     accepted = false,
   ): Promise<SwitchAccountResult> {
-    if (!quota && !organizing && !accepted) {
+    const { rebuild } = opts;
+    if (!quota && !organizing && !accepted && !rebuild) {
       const valid = this.validateAccountSwitch(id, target, opts);
       if (!valid.ok) return Promise.resolve(valid);
     }
@@ -223,9 +226,10 @@ export class SwitchAccount {
       picked: undefined as SessionConfig | undefined,
     };
     this.active.set(id, entry);
-    let fallback = false;
     let forced = false;
     const run = async (): Promise<SwitchAccountResult> => {
+      // 同号重建自行核验目标，只共用换号登记、取消和收尾。
+      if (rebuild) return rebuild(entry);
       const validate = (): SwitchAccountResult => {
         if (!quota) return this.checkAccountSwitch(id, target, opts);
         const engine = this.p.engineIdOf(id);
@@ -287,7 +291,6 @@ export class SwitchAccount {
       let sourceUse: AccountUseLease | null = null;
       let targetUse: AccountUseLease | null = null;
       let rebindOnly = false;
-      let canHandoff = false;
       let failure = '账号不可用或会话迁移失败';
       const acquire = (account: string) => (family && this.p.useAccount?.({ family, id: account })) || null;
       const checkUse = () => {
@@ -427,7 +430,6 @@ export class SwitchAccount {
           const dst = this.p.engineAccount?.(latest.engine, target)?.dir;
           if (!src || !dst) throw new Error('账号目录不可用');
           checkUse();
-          canHandoff = true;
           try {
             this.p.copyAgyConversation(src, dst, latest.nativeId);
           } catch (error) {
@@ -545,25 +547,6 @@ export class SwitchAccount {
         // 退回已完成：结束加载期，之后的交接兜底按正常路径同步配置
         this.loading.delete(id);
         releaseDrain(!quota && !rebindOnly);
-        if (!quota && canHandoff && native && storageFor(native.engine)?.kind === 'session' && previous && drainStarted && entry.stage === 'switching') {
-          try {
-            checkUse();
-            if (!validate().ok) throw new Error(ACCOUNT_UNAVAILABLE);
-          } catch {
-            return { ok: false, error: ACCOUNT_UNAVAILABLE, code: 409 };
-          }
-          fallback = true;
-          this.active.delete(id);
-          this.p.wakeHandoff(id);
-          const { model, effort } = this.p.sessionStore.configOf(id) ?? previous;
-          const organize = { account: from, model, effort };
-          try {
-            const result = await this.p.handoffSession(id, { organize, target: { account: target, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort } }, { record: false });
-            if (result.ok) return result;
-          } catch { /* 不回显后端异常 */ }
-          finally { this.p.coordinator.syncFlowHolds(id); }
-          return { ok: false, error: '会话交接失败', code: 409 };
-        }
         return { ok: false, error: failure, code: 409 };
       } finally {
         releaseDrain(!quota && !rebindOnly);
@@ -588,10 +571,9 @@ export class SwitchAccount {
       }
       try {
         // 同账号成功只写绑定和配置，不曾发起切换，沿用目录通知。
-        if (!result.ok || entry.from !== target) {
+        if (rebuild || !result.ok || entry.from !== target) {
           this.p.emitAccountSwitch({ sessionId: id, from: entry.from, to: target, ...(entry.cancelled ? { state: 'cancelled' as const }
-            : fallback ? { state: 'failed' as const, error: '迁移失败，改用交接' }
-            : result.ok ? { state: 'done' as const, forced } : { state: 'failed' as const, error: result.error }) });
+            : result.ok ? { state: 'done' as const, forced: rebuild ? entry.forced : forced } : { state: 'failed' as const, error: result.error }) });
         }
       } catch { console.warn('[switch] 终态通知失败'); }
       resolvePromise(result);

@@ -107,7 +107,7 @@ process.stdin.on('data', d => {
       save(m);
       send({ type: 'system', subtype: 'init', session_id: id, model: 'sonnet', tools: [] });
       say(text.startsWith(process.env.TEST_CLI_HOLD) ? '交接说明：继续剩余工作' : '回复:' + text);
-      held = /HOLD|ASK|TOOL|BUSY_EXIT|PLANCARD/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
+      held = (process.env.TEST_HOLD_RETRY === '1' && text.includes('【自动重试】')) || /HOLD|ASK|TOOL|BUSY_EXIT|PLANCARD/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
       if (text.includes('TOOL')) tool('Bash', { command: 'sleep' });
       if (text.includes('ASK')) {
         const input = { questions: [{ question: '选哪个', header: '选', multiSelect: false, options: [{ label: '甲', description: '' }, { label: '乙', description: '' }] }] };
@@ -448,7 +448,7 @@ export function crashFixture(
   }
 
   /** 每次都用独立目录。from 省略时是全新环境 */
-  function boot(from?: string, opts?: { manualMailbox?: boolean; cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
+  function boot(from?: string, opts?: { manualMailbox?: boolean; rebuild?: boolean; cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
     const home = path.join(root, 'run' + ++generation);
     if (from) fs.cpSync(from, home, { recursive: true, filter: copyable });
     const base = path.join(home, 'claude');
@@ -500,8 +500,10 @@ export function crashFixture(
       fs.mkdirSync(second, { recursive: true });
       fs.symlinkSync(path.join(base, 'projects'), path.join(second, 'projects'), 'junction');
       accountDirs.set('a', base);
-      accountDirs.set('b', second);
-      accountIds = [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }];
+      // 重启续接要经 StateStore 的账号 ID 合法性校验。
+      const secondId = opts?.rebuild ? 'acctb' : 'b';
+      accountDirs.set(secondId, second);
+      accountIds = [{ id: 'a', label: 'A' }, { id: secondId, label: 'B' }];
     }
     const dirOf = (id: string) => accountDirs.get(id);
     const sessionStore = new SessionStore({
@@ -664,6 +666,16 @@ export function crashFixture(
     const manager = new Manager({ dual, ...(engine === 'codex' && { engineAccount: () => ({ id: 'a', dir: codexHome }) }), dots, stops, sessions, transcriptWrites: sessions.transcripts, prompts: promptStore, store: state, retryPollMs: 0, deferRecover: true,
       ...(opts?.cavemanLevel ? { cavemanLevel: opts.cavemanLevel } : {}),
       ...(opts?.rtkBin ? { rtkBin: opts.rtkBin } : {}),
+      ...(opts?.rebuild ? {
+        suggestAccount: () => ({ account: 'acctb', remainPct: 80 }),
+        accountModels: { remembered: () => CONFIG, defaults: () => CONFIG },
+        rebuildTargets: {
+          accounts: { resolveMovedToResult: key => ({ ok: true, record: { ...key, generation: 1, place: 'host', dir: null,
+            label: '', createdAt: 1, position: 1, removedAt: null, disabled: false, shown: true } }) },
+          status: () => ({ loggedIn: true, bindable: true, loggingIn: false }), occupation: () => 'idle',
+          routeOf: () => ({ place: 'host' }), vmStatus: () => null,
+        },
+      } : {}),
       accounts: accounts as never, sessionStore });
     const registered = connect.mock.calls[0]![0];
     for (const name of ['onQueueChange', 'onQueueEmpty', 'onDeliveryDeferred', 'onDeliveryUnknown'] as const) vi.spyOn(registered, name);

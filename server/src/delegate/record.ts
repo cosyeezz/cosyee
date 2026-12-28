@@ -127,6 +127,7 @@ export interface PersistedJob {
   wasForeground?: boolean;
   /** 尚未取出的追加消息，不含启动提示和内部压缩轮。 */
   followUps?: { text: string; steer: boolean; visible?: boolean }[];
+  deliveredSteer?: string;
   /** 最近一次宿主自动压缩的交接笔记（随任务持久化，不写入项目目录） */
   compactNote?: string;
 }
@@ -495,7 +496,10 @@ export class DelegateRecorder {
 
   ports(sessionId: string) {
     return {
-      results: { readResult: (id: string) => this.readResult(id, sessionId) },
+      results: {
+        readResult: (id: string) => this.readResult(id, sessionId),
+        resultChars: (id: string, conversation: string) => this.store.resultChars(sessionId, id, conversation),
+      },
       ids: {
         owns: (id: string) => this.owns(sessionId, id),
         createId: (id: string, rec: DelegateIdRecord) => this.createId(id, rec, sessionId),

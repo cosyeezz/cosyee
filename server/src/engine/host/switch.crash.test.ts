@@ -24,8 +24,7 @@ const idle = (h: Host) => until(() => !h.dual.local.mailbox.hasOutstanding(SID)
 const account = (h: Host) => h.store.get(SID)!.account.accountId;
 const bound = (h: Host) => h.manager['accounts']!.boundAccount!(SID) ?? A;
 const swap = (h: Host, to = B, force = true) => h.manager.switchSessionAccount(SID, to, { force });
-async function hello() {
-  const h = f.boot();
+async function hello(h = f.boot()) {
   h.send('你好', M(1), true);
   await until(() => log().length === 1);
   await idle(h);
@@ -316,14 +315,38 @@ describe('互斥', () => {
   });
 
   it('交接期间：拒绝换号、回退、永久删除，分支照常', async () => {
-    const h = await hello();
-    await h.manager.startHandoff(SID, PREF);
-    await until(() => f.received().length === 2);
-    for (const work of Object.values(actions(h))) expect(await refused(work)).toBe(true);
-    await branch(h);
-    expect([account(h), bound(h)]).toEqual([A, A]);
-    h.manager.cancelHandoff(SID);
-    f.release();
+    const h = await hello(f.boot(undefined, { rebuild: true }));
+    vi.spyOn(h.manager, 'engineList').mockResolvedValue([{ id: 'claude', models: [{ id: 'sonnet', name: 'Sonnet', efforts: ['low'] }] }] as never);
+    const runtime = h.dual.local;
+    const trial = runtime.trial.bind(runtime);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const probe = vi.spyOn(runtime, 'trial').mockImplementationOnce(async (id, target) => {
+      await gate;
+      return trial(id, target);
+    });
+    // 同号交接返回最终结果，在排空后、真实试开前检查互斥。
+    let finished = false;
+    const request = h.manager.startHandoff(SID, PREF).finally(() => { finished = true; });
+    try {
+      await until(() => finished || probe.mock.calls.length);
+      if (finished) expect(await request).toMatchObject({ ok: true });
+      expect(probe).toHaveBeenCalledWith(SID, expect.objectContaining({ accountId: B }));
+      expect(h.manager.coordinator.isDraining(SID)).toBe(true);
+      for (const work of Object.values(actions(h))) expect(await refused(work)).toBe(true);
+      await branch(h);
+      expect(f.rewinds()).toEqual([]);
+      expect([account(h), bound(h)]).toEqual([A, A]);
+    } finally {
+      release();
+      await request;
+    }
+    expect(await request).toMatchObject({ ok: true });
+    expect(h.manager.coordinator.isDraining(SID)).toBe(false);
+    expect(h.manager.coordinator.occupants(SID)).toEqual([]);
+    expect(h.dual.segmentDirectory(SID)).toHaveLength(2);
+    expect(h.dual.activeSegment(SID)).toMatchObject({ sessionId: SID, seq: 1, accountId: B });
+    expect([account(h), bound(h)]).toEqual([B, B]);
   });
 
   it('压缩期间：拒绝换号、永久删除，分支照常，压完可以换', async () => {

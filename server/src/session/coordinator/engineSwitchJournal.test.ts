@@ -32,7 +32,7 @@ const proof = { ...target, native: 'temporary' };
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 const dbs: InstanceType<typeof DatabaseSync>[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
-function setup(native: string | null = target.native) {
+function setup(native: string | null = target.native, descriptionId = 'd') {
   const db = new DatabaseSync(':memory:');
   dbs.push(db);
   db.exec('CREATE TABLE turns(s TEXT,id TEXT,PRIMARY KEY(s,id)); CREATE TABLE operations(s TEXT, kind TEXT, id TEXT, step TEXT, data TEXT, at INTEGER, PRIMARY KEY(s,kind,id))');
@@ -40,7 +40,7 @@ function setup(native: string | null = target.native) {
   const segments = new BindingSegments(db);
   const waiting = journal.begin({ ...request, target: { ...target, native } }, 2);
   const writing = journal.advance(waiting, 'success', 3);
-  const probing = journal.advance(writing, 'success', 4, { descriptionId: 'd', lastTurnId: 't' });
+  const probing = journal.advance(writing, 'success', 4, { descriptionId, lastTurnId: 't' });
   const stopping = journal.advance(probing, 'success', 5, { proof });
   const ready = journal.advance(stopping, 'success', 6);
   return { db, journal, segments, waiting, writing, probing, ready };
@@ -81,9 +81,19 @@ it('试开核对强度与 ultracode，缺省等于默认值，忽略权限', () 
   expect(journal.advance(stopping, 'success', 13).phase).toBe('ready');
 });
 
-it('无说明、错误试开凭据、绕过提交事务均拒绝；不记驱动输出', () => {
+it('没有模型说明仍可试开和提交，重启保留段与末轮锚点', () => {
+  const { journal, db, ready, segments } = setup(null, '  ');
+  db.exec('BEGIN IMMEDIATE');
+  const result = journal.commit(ready, { epoch: 'e', lastTurnId: 't', deliveries: [] }, 7)!;
+  segments.apply(result.plan);
+  db.exec('COMMIT');
+  expect(new EngineSwitchJournal(db).unfinished()).toMatchObject([{ phase: 'committed',
+    injection: { descriptionId: 'segment:0:t', seq: 1, state: 'pending' } }]);
+});
+
+it('无来源回合、错误试开凭据、绕过提交事务均拒绝；不记驱动输出', () => {
   const { journal, writing, probing, ready, db } = setup();
-  expect(() => journal.advance(writing, 'success', 4)).toThrow(/说明/);
+  expect(() => journal.advance(writing, 'success', 4)).toThrow(/来源回合/);
   for (const patch of [{ place: 'vm' as const }, { model: 'wrong' }, { native: target.native }, { native: from.native }]) {
     expect(() => journal.advance(probing, 'success', 5, { proof: { ...proof, ...patch } })).toThrow(/试开/);
   }
@@ -96,6 +106,7 @@ it('无说明、错误试开凭据、绕过提交事务均拒绝；不记驱动�
 it('提交事务包含意图和段，未决或过期拒绝；重启从绑定、配置收敛，空队列等待，确认后不再携带', () => {
   const { journal, ready, db, segments } = setup();
   const check = { epoch: 'e', lastTurnId: 't', deliveries: [] };
+  expect(() => journal.commit(ready, check, 7)).toThrow('切换必须在提交事务内');
   db.exec('BEGIN');
   expect(() => journal.commit(ready, { ...check, deliveries: ['unknown'] }, 7)).toThrow();
   expect(() => journal.commit(ready, { ...check, deliveries: ['delivering'] }, 7)).toThrow();

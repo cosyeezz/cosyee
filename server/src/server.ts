@@ -635,6 +635,14 @@ async function assembleServer(
     directoryState: () => manager.coordinator.directoryState(),
     engineOf: (id) => sessionStore.knownEngineId(id),
     engineUsage: (id) => dual.mainUsage(id),
+    segmentDirectory: id => dual.segmentDirectory(id),
+    forkHead: id => {
+      const { engine, nativeId } = sessionStore.binding(id);
+      if (!isMainEngineId(engine)) return;
+      return { sessionId: id, seq: 0, engine, native: nativeId ?? id, firstTurn: null, requestId: `fork:${id}` };
+    },
+    segmentUsageData: id => dual.segmentUsageData(id),
+    segmentPrices: () => pricing.table(),
     translationsOf: (id) => translationStore.read(id),
     translateUsageOf: (id, until) => translationStore.readUsage(id, until),
     isDeleted: (id) => trash.isDeleted(id),
@@ -1213,6 +1221,17 @@ async function assembleServer(
     succeeded: (scope, model) => keywordRoutes.succeeded(scope, model),
   });
   const manager = new Manager({
+    rebuildTargets: {
+      accounts: accountDb,
+      status: row => {
+        const current = accountSnapshots.snapshot().rows.find(a => a.family === row.family && a.id === row.id);
+        return { loggedIn: current?.login.status === 'loggedIn', loggingIn: runtimeSources?.[row.family].isLoggingIn(row.id) ?? true,
+          bindable: !!current && !current.disabled && !row.hiddenIdentity };
+      },
+      occupation: key => occupied(key) ? 'session' : 'idle',
+      routeOf: ref => placement.routing.route.routeOf(ref),
+      vmStatus: () => owned?.vm.knownStatus?.() ?? null,
+    },
     capabilities,
     dual,
     deferRecover: true,

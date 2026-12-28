@@ -256,7 +256,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
 }
 
 /** 子会话已登记，展示历史和绑定还没建完 */
-export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId?: string; until?: number; claude?: true; accountId?: string }
+export interface ForkIntent { from: string; sourceSeq?: number; messageId?: string; cwd: string; nativeId?: string; until?: number; claude?: true; accountId?: string }
 
 interface RewindIntent { messageId: string; discard: string[]; anchor?: string; dropTurns: number }
 
@@ -382,7 +382,7 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
           s.store.branch(s.sessionId, row, fork.sessionId);
           if (p.track) {
             s.store.intent(fork.sessionId, 'fork', 'created',
-              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id, until: Date.now() } satisfies ForkIntent);
+              { from: s.sessionId, sourceSeq: s.store.segmentHooks?.active(s.sessionId)?.seq, messageId: p.messageId, cwd: r.cwd, nativeId: native.id, until: Date.now() } satisfies ForkIntent);
           }
           return { sessionId: fork.sessionId };
         });

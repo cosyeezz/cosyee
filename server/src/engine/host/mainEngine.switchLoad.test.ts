@@ -747,7 +747,7 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
     const h = createSwitchHarness(engine);
     await seedSession(h);
 
-    // 目标账号 b 启动即退出（Agy 非配额换号失败会转入 S10 交接兜底，此处用 quota 测纯回滚路径）
+    // 目标账号 b 启动即退出，此处用 quota 测额度路径回滚。
     h.setBehavior({ b: { mode: 'exitOnStart' } });
     const res = await h.switchAccount('b', { force: true, quota: engine === 'agy' });
 
@@ -985,15 +985,18 @@ describe('换号加载 - 公共场景', () => {
     expect(h.manager.handoffSession).not.toHaveBeenCalled();
   }, 30_000);
 
-  it('S10: Agy 手动换号加载失败时触发交接兜底，行为与 main 一致', async () => {
+  it('S10: Agy 手动换号加载失败时保留原绑定，不启动异号交接', async () => {
     const h = createSwitchHarness('agy');
     await seedSession(h);
 
     h.setBehavior({ b: { mode: 'failLoad' } });
     const res = await h.switchAccount('b', { force: true });
 
-    expect(h.switchEvents.some(e => e.state === 'failed' && e.from === 'a' && e.to === 'b' && e.error === '迁移失败，改用交接')).toBe(true);
-    expect(res.ok).toBe(true);
+    expect(h.switchEvents.some(e => e.state === 'failed' && e.from === 'a' && e.to === 'b')).toBe(true);
+    expect(res.ok).toBe(false);
+    expect(h.boundAccount()).toBe('a');
+    expect(h.storeAccount()).toBe('a');
+    expect(h.manager.handoffs.active.size).toBe(0);
     expect(h.readTrace().some(t => t.event === 'load' && t.account === 'b')).toBe(true);
   }, 30_000);
 
@@ -1206,7 +1209,7 @@ describe('换号加载 - 公共场景', () => {
 
       h.releaseLoad();
       const res = await switching;
-      if (engine !== 'agy' || quota) expect(res.ok).toBe(false);
+      expect(res.ok).toBe(false);
       if (quota) {
         // 额度路径换号失败后不自动续跑（与 main 相同，performAccountSwitch 只在非额度路径 resumeSession）：消息暂存，下一次发送时一起执行
         await new Promise(r => setTimeout(r, 300));
@@ -1333,14 +1336,15 @@ describe('换号加载 - 公共场景', () => {
     'S21: %s 额度路径=%s 加载期间用户改了模型和强度，加载失败退回后仍是用户改的值', async (engine, quota) => {
       const h = createSwitchHarness(engine);
       await seedSession(h);
+      const handoff = vi.spyOn(h.manager, 'handoffSession');
       const { res, shown } = await pickDuringLoad(h, 'holdFailLoad', { quota, ...OTHER[engine] });
       const first = settled(h, shown());
       h.send('退回后续聊');
       await until(() => h.readTrace().some(t => t.event === 'user' && t.text?.includes('退回后续聊')));
       await h.waitIdle();
       console.log(`S21 ${engine} 额度=${quota}`, JSON.stringify({ res, first, after: settled(h, shown()) }));
-      // Agy 手动路径加载失败后走交接兜底，仍留在原账号续聊，整体返回成功
-      if (engine !== 'agy' || quota) expect(res.ok).toBe(false);
+      expect(res.ok).toBe(false);
+      expect(handoff).not.toHaveBeenCalled();
       expect(first.config).toMatchObject(PICKED[engine]);
       expect(first.shown.at(-1) ?? PICKED[engine]).toMatchObject(PICKED[engine]);
       expect(settled(h, shown())).toMatchObject({ config: PICKED[engine], row: { model: PICKED[engine].model, effort: PICKED[engine].effort, account: 'a' } });
@@ -1360,7 +1364,7 @@ describe('换号加载 - 公共场景', () => {
       h.manager['modelLists'].set(engine + ':a', list(initial.model, OTHER[engine].model));
       h.manager['modelLists'].set(engine + ':b', list(initial.model, OTHER[engine].model, PICKED[engine].model));
       const { res, shown } = await pickDuringLoad(h, 'holdFailLoad', { quota, ...OTHER[engine] });
-      if (engine !== 'agy' || quota) expect(res).toMatchObject({ ok: false, code: 409 });
+      expect(res).toMatchObject({ ok: false, code: 409 });
       expect(h.errors).toEqual(['模型不可用']);
       expect(h.configs.get(SID)).toMatchObject(initial);
       expect(shown().at(-1)).toMatchObject(initial);

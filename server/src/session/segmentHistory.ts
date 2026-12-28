@@ -46,6 +46,60 @@ function turnsBefore(parsed: ParsedHistory, line?: number) {
   return lo;
 }
 
+// 对外仍是 1-based 数字行号。高位是封存后不变的段序号，低 32 位为文件行号。
+// 逐段读取，不复制整份历史再切页；旧段只累计轮次、条目数及元数据。
+export async function numericSegmentHistory(sources: Sources, query: HistoryPageOptions, since?: string | null) {
+  const stride = 2 ** 32;
+  const { before, locate, turns, limit } = query;
+  const index = before === undefined ? sources.length - 1 : Math.floor(before / stride);
+  if (!sources[index] || (before !== undefined && (!Number.isSafeInteger(before) || !(before % stride)))) throw new Error('分段历史游标无效');
+  const stamps = [hash([turns, limit, before, locate])];
+  for (const source of sources) stamps.push((await source.locate()).version);
+  const version = hash(stamps);
+  if (before === undefined && !locate && since === version) return { version, unchanged: true as const };
+  let left = turns === 'all' || (turns === undefined && limit === undefined) ? Infinity : Math.max(1, turns ?? limit ?? 1);
+  let totalTurns = 0, totalEntries = 0, hasMore = false, found = false;
+  const parts: { page?: HistoryPage; seq: number; parsed: Pick<ParsedHistory, 'totalTurns' | 'meta'> }[] = [];
+  for (let seq = sources.length - 1; seq >= 0; seq--) {
+    const source = await sources[seq]!.read();
+    if (source.status !== 'ready') continue;
+    const { parsed } = source;
+    if (source.range.endLine >= stride || !Number.isSafeInteger(seq * stride + source.range.endLine)) throw new Error('历史行号超过安全范围');
+    totalTurns += parsed.totalTurns;
+    totalEntries += parsed.active.length;
+    const line = seq === index && before !== undefined ? before % stride : undefined;
+    let page: HistoryPage | undefined;
+    if (seq <= index && (line === undefined || line > source.range.startLine)) {
+      if (found || left <= 0) hasMore = true;
+      else {
+        const count = locate ? locateHistoryTurns(parsed, locate, line) : undefined;
+        found = count !== undefined;
+        page = sliceHistoryPage(parsed, { before: line, limit: left, turns: count ?? (locate || left === Infinity ? 'all' : turns === undefined ? undefined : left) });
+        if (page.hasMore) { left = 0; hasMore = true; }
+        else if (!locate) left -= turns === undefined ? page.entries.length : turnsBefore(parsed, line);
+      }
+    }
+    parts.push({ page, seq, parsed: { totalTurns: parsed.totalTurns, meta: parsed.meta } });
+  }
+  const entries: HistoryPage['entries'] = [];
+  const meta: NonNullable<HistoryPage['meta']> = {};
+  let offset = 0, startLine = 0, endLine = 0, startTurn = 0, endTurn = 0;
+  for (const { page, seq, parsed } of parts.reverse()) {
+    if (page && (!locate || found)) {
+      if (!entries.length) { startLine = seq * stride + page.range.startLine; startTurn = offset + page.range.startTurn; }
+      endLine = seq * stride + page.range.endLine;
+      endTurn = offset + page.range.endTurn;
+      for (const entry of page.entries) entries.push(entry);
+    }
+    if (before === undefined) {
+      for (const p of parsed.meta.cache ?? []) (meta.cache ??= []).push({ ...p, turn: p.turn + offset });
+      for (const p of parsed.meta.compactions ?? []) (meta.compactions ??= []).push({ ...p, turn: p.turn + offset });
+    }
+    offset += parsed.totalTurns;
+  }
+  return { version, entries, hasMore, range: { startLine, endLine, startTurn, endTurn, totalEntries, totalTurns }, meta };
+}
+
 // 旧会话在解码段游标之前分流，调用方闭包保留原 historyVersioned 的全部实参。
 export function segmentHistory(sources: Sources, query: SegmentQuery, legacy: () => ReturnType<Transcripts['historyVersioned']>) {
   return sources.length ? readSegments(sources, query) : legacy();

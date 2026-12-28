@@ -148,6 +148,12 @@ beforeEach(() => {
 });
 afterEach(async () => { await driver.dispose(); f.cleanup(); });
 
+it('同号重建独立新建 Pi 会话文件并回报实际文件名', async () => {
+  const opened = await driver.start({ ...await f.spec(), newNativeId: 'new-segment' }, emit);
+  expect(opened.native).toEqual({ kind: 'file', id: 'new-segment.jsonl' });
+  expect((await trace())[0].sessionFile).toBe(path.join(f.home, 'sessions', 'new-segment.jsonl'));
+});
+
 it('原版 fake-pi 扩展保留锁定的写工具，渲染思考/正文/工具进度，记录真实用量和上下文', async () => {
   const spec = await f.spec();
   spec.resources.tools = { disableCategories: ['edit'] };

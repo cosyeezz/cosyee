@@ -40,6 +40,7 @@ import { SessionMailbox, type MailboxEnvPort } from '../../session/mailbox.js';
 import { hostOnlyRouteResolver, RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
+import { ContextUpdates } from '../../session/coordinator/updateContext.js';
 import { HandoffStore } from '../../session/coordinator/handoffStore.js';
 import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
 import { SEARCH_TOOL } from '../../toolResults/recall.js';
@@ -265,6 +266,8 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   }
   const { store } = registry;
   const handoffs = store.attach((db, durable) => new HandoffStore(db, durable));
+  const updates = new ContextUpdates(store);
+  updates.recover();
   const { accounts, codexAccounts } = o;
   const claude = createClaudeAdapter({ machine, accounts, guest: o.claudeGuest,
     watchAccounts: o.watchClaudeAccounts,
@@ -451,6 +454,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     return entry.dir;
   }
   async function recordFile(row: RecordData) {
+    if (!row.native && updates.fresh(row.sessionId)) return undefined;
     const { type, accountId } = row.account;
     const storage = storageFor(type);
     if (storage && 'transcript' in storage) return storage.transcript(row.native?.id ?? row.sessionId, row.cwd, baseClaudeHome) ?? null;
@@ -468,7 +472,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   }
   /** 首条消息发出时崩溃，原生编号和原生文件可能只留下一个。按文件是否存在对齐，否则续接和新建都会被引擎拒绝。 */
   async function align(c: LocalDualContext, row: RecordData | undefined) {
-    if (!row || row.kind !== 'chat' || row.ephemeral || !store.firstTurn(row.sessionId)) return row;
+    if (!row || row.kind !== 'chat' || row.ephemeral || updates.segments.active(row.sessionId)?.seq || !store.firstTurn(row.sessionId)) return row;
     const storage = storageFor(row.account.type);
     const file = await recordFile(row).catch(() => undefined);
     const native = file === null ? undefined
@@ -510,7 +514,9 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     const effort = isAcpEngine(engine) && config.effort === 'default' ? undefined : config.effort;
     const before = owners.has(id) ? store.get(id) : await align(c, store.get(id));
     const { storage } = ADAPTER_DECLARATIONS[engine];
-    const requested = 'name' in storage ? storage.name(id, c.nativeId, cosyeeHome) : c.nativeId;
+    const fresh = !before?.native && updates.fresh(id);
+    if (fresh) c.nativeId = undefined;
+    const requested = fresh ? undefined : 'name' in storage ? storage.name(id, c.nativeId, cosyeeHome) : c.nativeId;
     if (!isSafeId(id) || !path.isAbsolute(cwd) || (requested !== undefined && (storage.kind === 'file' ? !storage.valid(requested) : !/^[\w-]{1,128}$/.test(requested))) ||
         ('transcript' in storage && !storage.valid(requested ?? id))) throw fault('INVALID_ARGUMENT', '会话编号或目录不合法');
     await check(c, before);
@@ -527,7 +533,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
         if (effort && !model.efforts.includes(effort)) throw fault('UNSUPPORTED', '思考强度不可用');
       }
       if (before?.native && nativeId(id) !== before.native.id) throw fault('SESSION_NOT_FOUND', '原生记录尚未落盘或已丢失');
-      const legacy = requested ?? ('legacy' in storage ? storage.legacy(id, init.isNew)
+      const legacy = fresh ? undefined : requested ?? ('legacy' in storage ? storage.legacy(id, init.isNew)
         : 'transcript' in storage && (!init.isNew || storage.transcript(id, cwd, baseClaudeHome)) ? id : undefined);
       let adopted;
       // 三家以前只作子代理，没有可认领的旧主会话。
@@ -597,7 +603,34 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       });
     });
   }
-  return { registry, store, handoffs, mailbox, nativeId, evidence,
+  return { registry, store, handoffs, updates, mailbox, nativeId, evidence,
+    async trial(id, target) {
+      const row = store.get(id);
+      if (!row?.native) throw conflict();
+      const local = await registry.get(target.engine);
+      const ref = await local.account({ type: target.engine, accountId: target.accountId, machine });
+      return withAccount(registry.gate, ref, '上下文重建试开', async () => {
+        const site = registry.placement.check(ref);
+        const { driver, account, paths } = await local.launch(ref, () => registry.placement.driver(ref));
+        await registry.placement.mount(ref, [], row.cwd);
+        const cwd = paths?.toGuest(row.cwd) ?? row.cwd;
+        const newNativeId = crypto.randomUUID();
+        const effort = target.effort === 'default' ? undefined : target.effort;
+        const spec = local.specFor({ sessionId: newNativeId, cwd, kind: 'chat', ephemeral: true, account: ref, model: target.model, effort });
+        // 不登记第二个主会话，不接信箱、不发送测试轮；仅启动目标驱动并等待其就绪。
+        let exited = false;
+        const trial = await local.launch(ref, () => driver.start({ sessionId: newNativeId, newNativeId, account, cwd,
+          model: target.model, effort, spec, systemPrompt: '',
+          resources: { revision: '', tools: { only: [] }, skills: [], mcp: [], cosyeeTools: [] } },
+        event => { if (event.kind === 'exit') exited = true; }));
+        try {
+          registry.placement.check(ref, site);
+          if (exited || trial.native?.id === row.native?.id) throw conflict();
+          // 不持久化的试开没有原生文件时，记录本次独立启动的会话编号。
+          return trial.native?.id ?? newNativeId;
+        } finally { await trial.close(); }
+      });
+    },
     vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts, ...fileAccountSites() }), async type => (await registry.get(type)).adapter),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),

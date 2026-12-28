@@ -2,7 +2,7 @@ import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, Queu
 import type { Accepted, CommandResult, Coordinator, SessionCommand, Trigger, StopDisposition } from '../types.js';
 import { planHandoff, type PlanPorts } from './planHandoff.js';
 import type { ActiveHandoff, Handoff, HandoffOptions } from './handoff.js';
-import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
+import type { RebuildSwitch, SwitchAccount, SwitchAccountResult } from './switchAccount.js';
 import { Configuration, type ConfigPorts } from './configure.js';
 import { Drains, type DrainPorts } from './drain.js';
 import { sessionPhase, type PhaseFacts } from './phase.js';
@@ -32,8 +32,9 @@ interface Ports extends DrainPorts {
   send(cmd: Command<'send'>, context?: SendContext): Promise<Accepted | void>;
   stop(id: string, messageId?: string, queuedOnly?: boolean, fastCancel?: boolean): Promise<StopDisposition>;
   config: ConfigPorts;
+  rebuild?(id: string, entry: RebuildSwitch | undefined, target: Command<'handoff'>['choice']['target'], reason: 'manual' | 'account-switch', run?: boolean): Promise<SwitchAccountResult>;
   switches: Pick<SwitchAccount, 'start'>;
-  handoffs: Pick<Handoff, 'handoffSession'>;
+  handoffs: Pick<Handoff, 'handoffSession' | 'retryAccepted'>;
   plan(): PlanPorts;
   manual(id: string, focus?: string, context?: ManualContext): Promise<void>;
   quota(id: string, target: CompactTarget, expected?: StopInfo): Promise<CompactResult>;
@@ -111,11 +112,27 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
       case 'configure': return this.configuration.run(id, cmd.config, cmd.cwd);
       case 'switch-account': {
         const { account, model, effort, force, run } = cmd;
+        const base = this.source.config.read(id);
+        if (this.source.rebuild && !context?.quota && !context?.organizing) {
+          if (!base) return Promise.resolve({ ok: false, code: 409, error: '来源配置不可用' });
+          const rebuild = this.source.rebuild;
+          task = this.source.switches.start(id, account, { force, run, rebuild: entry => {
+            return rebuild(id, entry, { account, model: model ?? base.model, effort: effort ?? base.effort }, 'account-switch', run);
+          } });
+          break;
+        }
         task = this.source.switches.start(id, account, { model, effort, force, run }, context?.quota,
           context?.loadSession, context?.organizing, context?.accepted);
         break;
       }
-      case 'handoff': task = this.source.handoffs.handoffSession(id, cmd.choice, context); break;
+      // 历史已受理交接仅供恢复及来信寻址，新请求不得创建异号目标或让委派收尾。
+      case 'handoff': {
+        const retry = by.by === 'user' ? this.source.handoffs.retryAccepted(id) : undefined;
+        task = retry ?? ((by.by === 'user' || (by.by === 'system' && by.reason === 'quota')) && this.source.rebuild
+          ? this.source.rebuild(id, undefined, cmd.choice.target, 'manual')
+          : Promise.resolve({ ok: false, code: 409, error: '跨会话交接已停用' }));
+        break;
+      }
       case 'compact':
         // WS 借号请求缺少目标也必须走目标校验，不能变成普通压缩。
         task = 'target' in cmd ? this.source.quota(id, cmd.target!, context?.expected)

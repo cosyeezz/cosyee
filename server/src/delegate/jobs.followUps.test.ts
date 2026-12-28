@@ -197,6 +197,36 @@ function disk() {
   return new DelegateRecorder(dir);
 }
 
+it('同号简报落盘恢复已交付的最后一条插话，不重发也不跨会话', async () => {
+  const rec = disk();
+  const ports = rec.ports(sid);
+  ports.ids.createId(cid, { backend: 'claude', agent: saved.agent, cwd: '/work', createdAt: 1, sessionId: 'session' });
+  await ports.persist.save({ jobs: [{ ...saved, deliveredSteer: '更早', followUps: [...steers, first] }], pendingNotifications: [] });
+  const a = make({ ...ports, sessionId: sid });
+  const latest = (jobs: DelegateJobs) => jobs.sameSessionBrief(sid).groups[0]?.tasks[0]?.steer;
+  expect(latest(a.jobs)).toBe('插话二');
+  a.backend.run = async o => {
+    a.calls.push(o);
+    return a.calls.length === 1 ? done : blocked(o);
+  };
+  await vi.waitFor(() => expect(a.calls).toHaveLength(2), { interval: 5 });
+  expect(a.calls[1]?.prompt).toBe(STEER_PREFIX + '插话一\n\n插话二');
+  expect(latest(a.jobs)).toBe('插话二');
+  a.jobs.abortAll();
+  await a.jobs.flushPersist();
+  expect(rec.readJobs(sid)?.jobs[0]).toMatchObject({ deliveredSteer: '插话二', followUps: [first] });
+  const b = make({ ...ports, sessionId: sid });
+  expect(latest(b.jobs)).toBe('插话二');
+  expect(b.jobs.sameSessionBrief('other').groups).toEqual([]);
+  const seen: (string | undefined)[] = [];
+  b.backend.run = async o => { b.calls.push(o); seen.push(latest(b.jobs)); return done; };
+  await b.wait();
+  expect(b.calls.map(o => o.prompt)).toEqual([RESTART_RESUME_PROMPT, first.text]);
+  expect(seen).toEqual(['插话二', '插话二']);
+  await b.jobs.flushPersist();
+  expect(rec.readJobs(sid)?.jobs[0]?.deliveredSteer).toBeUndefined();
+});
+
 it('真实落盘重启，分别在暂停、发送一条后读盘，静默关闭不重发已取出的追加', async () => {
   const rec = disk();
   const a = make({ ...rec.ports(sid) });

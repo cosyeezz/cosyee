@@ -1,6 +1,5 @@
 import type { CachePoint, EngineUsage, PriceTable } from '@cosyee/shared';
 import type { DelegateUsageRecord } from '../delegate/record.js';
-import type { DualApplication } from '../engine/host/application.js';
 import { isAnonymousPoint, type aggregatePoints, type readJsonlPoints, type Transcripts } from './transcripts.js';
 import type { ReadDiagnostics, Segment, segmentSources } from './segmentSources.js';
 
@@ -13,7 +12,7 @@ interface UsageData {
   delegates: Iterable<Pick<DelegateUsageRecord, 'points'>>;
   translations: Iterable<CachePoint>;
   nativeSubs: Iterable<CachePoint>;
-  context?: NonNullable<ReturnType<DualApplication['savedContext']>> & { seq: number };
+  context?: { used: number; window: number; seq: number };
 }
 interface Ports {
   readJsonlPoints(file: string, opts: Parameters<typeof readJsonlPoints>[1], segment: Segment):

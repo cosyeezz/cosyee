@@ -1,6 +1,6 @@
 import type { Decision } from '@cosyee/shared';
 import type { DecisionStore } from '../../claude/decisionStore.js';
-import { editFileHint, PRECOMPACT_PROMPT, RECORDED_REPLY, renderNotes, tidyReminder } from '../../notes/index.js';
+import { editFileHint, PRECOMPACT_PROMPT, RECORDED_REPLY, tidyReminder } from '../../notes/index.js';
 import type { CosyeeToolCall, CosyeeToolResult } from '../contract.js';
 
 export function cleanCompactFocus(focus: string): string {
@@ -36,7 +36,7 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
   const compactRequests = new Map<string, string>();
   const checklistIssued = new Set<string>();
 
-  const afterText = (sessionId: string) => renderNotes(store.notes.raw(sessionId));
+  const afterText = (sessionId: string) => `【纪要】执行前先读完本会话核心纪要 ${JSON.stringify(store.notes.filePath(sessionId).replaceAll('\\', '/'))}，包括分界线下未整理追加。按需读取同目录 #<id> 对应的 <id>.md 详情。若从未记录则沿用已有背景；应有记录却不可读时说明缺口，不猜测。`;
 
   const record_decision: DecisionToolHandler = (call) => {
     if (call.subagent) {

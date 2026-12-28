@@ -391,7 +391,10 @@ it.each(['switch', 'fork', 'rewind', 'handoff'] as const)('%s 接管 SQLite 故�
   spy.mockRestore();
   await h.mainMailbox.start();
   await until(() => f.received().includes('normal'));
-  if (legacy) expect(h.store.intents(kind, source)).toHaveLength(0);
+  if (legacy) {
+    expect(h.store.intents(kind, source)).toHaveLength(0);
+    expect(h.dual.hasOwner(source)).toBe(false);
+  }
 });
 
 it.each(['登记', '确认', '创建通知', '目录'] as const)('已受理后%s故障持续可见，重复接管不再投递', async point => {
@@ -421,7 +424,8 @@ it.each(['登记', '确认', '创建通知', '目录'] as const)('已受理后%s
     expect(h.manager.handoffs.active.has(source)).toBe(false);
     read.mockRestore();
     db.exec('DROP TRIGGER IF EXISTS refuse');
-    if (point === '登记') {
+    if (point === '登记' || point === '确认') {
+      expect(handoffs.pendingConfirmation(source)?.targetS).toBe(saved.targetS);
       expect(await h.manager.startHandoff(source, { organize: target, target })).toMatchObject({ ok: true });
     } else h.manager.handoffs.recoverSaved();
     await until(() => !handoffs.unfinished().length);

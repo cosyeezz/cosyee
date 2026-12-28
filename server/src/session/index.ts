@@ -16,7 +16,18 @@ import type { Json } from '../engine/shared/jsonLines.js';
 import { HttpError } from '../workspaces.js';
 import { aggregatePoints, mapLimit, readJsonlPoints, type HistoryPageOptions, type HistoryVersionedResult, type Transcripts } from './transcripts.js';
 
+import { ADAPTER_DECLARATIONS } from '../engine/adapters/declarations.js';
+import { numericSegmentHistory } from './segmentHistory.js';
+import { segmentUsage } from './segmentUsage.js';
+import { forkHistoryPrefix, readPurgeIdentity, segmentSources, type Segment } from './segmentSources.js';
+
 const CONCURRENCY = 16;
+
+async function segmentDiagnostics(file: string, segment: Segment) {
+  const owner = await readPurgeIdentity(file);
+  const expected = ADAPTER_DECLARATIONS[segment.engine].history === 'runtime' ? segment.sessionId : segment.native;
+  return { badLines: owner === null, identityMatches: owner === null ? null : owner === expected };
+}
 /** 分支链最多往上追几层（防环、防无意义的深链） */
 const FORK_CHAIN_MAX = 20;
 
@@ -34,6 +45,10 @@ export interface SessionDeps {
   directoryState(): (id: string) => SessionPhase;
   engineOf?(id: string): SessionSummary['engine'];
   engineUsage?(id: string): { version?: string; points: Iterable<CachePoint> } | undefined;
+  segmentDirectory?(id: string): readonly Segment[];
+  forkHead?(id: string): Segment | undefined;
+  segmentUsageData?(id: string): { turns: string[]; runtime: { turnId: string; point: CachePoint }[] };
+  segmentPrices?(): PriceTable;
   isDeleted?(id: string): boolean;
   /** 首条消息没发出去、已退回草稿的会话 */
   isDraft?(id: string): boolean;
@@ -312,11 +327,34 @@ class SessionReader {
   }
 
   async historyVersioned(id: string, cwd: string, since?: string | null, opts?: HistoryPageOptions): Promise<HistoryVersionedResult> {
-    return this.deps.transcripts.historyVersioned(id, cwd, since, opts, unchanged => {
+    const extra = (unchanged: boolean) => {
       const replies = this.deps.repliesOf?.(id) ?? {};
       const translations = this.deps.translationsOf?.(id) ?? {};
       const peerMsgIds = unchanged ? undefined : this.deps.peerMsgIdsOf?.(id);
       return { replies, translations, ...(peerMsgIds?.length ? { peerMsgIds } : {}) };
+    };
+    const { segmentDirectory, forkOf, forkHead } = this.deps;
+    const prefix = segmentDirectory && forkOf ? forkHistoryPrefix(id, segmentDirectory, forkOf, FORK_CHAIN_MAX) : [];
+    const own = this.sources(id, cwd);
+    if (prefix.length && !own.length) {
+      const head = forkHead?.(id);
+      if (head) own.push(...this.sources(id, cwd, [head]));
+    }
+    // 拼接仅作用于历史；计费、委派授权和回退仍使用本会话的真实目录。
+    const sources = own.length ? [...prefix.flatMap(rows => this.sources(rows[0]!.sessionId, cwd, rows)), ...own] : own;
+    if (!sources.length) return this.deps.transcripts.historyVersioned(id, cwd, since, opts, extra);
+    const page = await numericSegmentHistory(sources, opts ?? {}, since);
+    return { ...page, ...extra(!!page.unchanged) };
+  }
+
+  private sources(id: string, cwd: string, directory = this.deps.segmentDirectory?.(id) ?? []) {
+    const { transcripts } = this.deps;
+    return segmentSources(directory, cwd, {
+      adapter: engine => ADAPTER_DECLARATIONS[engine],
+      native: (key, dir) => transcripts.locateSegment('native', key, dir),
+      runtime: (key, dir) => transcripts.locateSegment('runtime', key, dir),
+      stat: file => fs.promises.stat(file),
+      parsedHistory: async (file, segment) => ({ ...await segmentDiagnostics(file, segment), parsed: await transcripts.parsedHistory(file) }),
     });
   }
 
@@ -386,6 +424,32 @@ class SessionReader {
 
   /** 会话完整 token 用量统计：主会话扫完整 jsonl（跳过 isSidechain），子代理复用原生 + 委派记录 */
   async usage(id: string, cwd: string): Promise<SessionUsage> {
+    const sources = this.sources(id, cwd);
+    if (sources.length) {
+      const { transcripts, segmentUsageData, segmentPrices } = this.deps;
+      if (!segmentUsageData || !segmentPrices) throw new Error('分段用量服务不可用');
+      const table = segmentPrices();
+      const chain = this.forkChain(id);
+      const { main, subs } = await segmentUsage(sources, async () => {
+        const nativeSubs: CachePoint[] = [];
+        const seen = new Set<string>();
+        for (const source of sources) {
+          if (source.root !== 'native' || !source.id) continue;
+          const loc = await source.locate();
+          if (loc.status !== 'located' || seen.has(loc.key)) continue;
+          if (!(await segmentDiagnostics(loc.file, source.segment)).identityMatches) continue;
+          seen.add(loc.key);
+          const agents = await transcripts.collectNativeSubagents({ file: loc.file, dir: path.dirname(loc.file) }, new Map([[source.id, undefined]]));
+          const lists = await mapLimit(agents, CONCURRENCY, ({ subDir, agentId }) => readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`)));
+          for (const list of lists) for (const point of list) nativeSubs.push(point);
+        }
+        return { ...segmentUsageData(id), nativeSubs, delegates: await this.collectDelegateUsages(chain), translations: this.collectTranslateUsage(chain) };
+      }, {
+        aggregatePoints, prices: () => table, pricePoints: (points, prices) => transcripts.pricePoints(points, prices),
+        readJsonlPoints: async (file, options, segment) => ({ ...await segmentDiagnostics(file, segment), points: await readJsonlPoints(file, options) }),
+      }, async () => { throw new Error('分段目录为空'); });
+      return { main, subs, at: Date.now() };
+    }
     const loc = await this.locate(id, cwd);
     if (!loc) throw new HttpError(404, '会话不存在');
     const chain = this.forkChain(id);

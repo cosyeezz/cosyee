@@ -11,6 +11,7 @@ export interface ConfigPorts {
   guard(id: string): () => boolean;
   live(id: string, patch: Settings, current: () => boolean): Promise<{ revision: number; fields: ConfigureResult['fields'] & { permissionMode?: ConfigFieldResult } }> | undefined;
   revision?(): number;
+  rebuild?(id: string, model: string, effort?: string | null): Promise<void>;
   save(id: string, config: SessionConfig, revision: number): void;
   tools(id: string, changes: NonNullable<SessionPatch['tools']>, cwd?: string): Promise<ConfigFieldResult & Pick<ConfigReceipt, 'profile'>>;
 }
@@ -77,8 +78,13 @@ export class Configuration {
       else fields.permissionMode = bad('permissionMode 不合法');
     }
     if (Object.keys(valid).length) {
+      const rebuild = valid.model !== undefined && valid.model !== base.model && this.p.rebuild;
+      if (rebuild) {
+        try { await rebuild(id, valid.model!, valid.effort); }
+        catch (error) { return { status: 'failed', code: 409, error: error instanceof Error ? error.message : '更新上下文失败' }; }
+      }
       const owns = this.p.guard(id);
-      const result = await this.p.live(id, valid, owns);
+      const result = rebuild ? undefined : await this.p.live(id, valid, owns);
       if (!owns()) return { status: 'failed', code: 409, error: '会话已关闭或绑定已变更，配置未保存' };
       const current = this.p.read(id) ?? (!stored ? base : null);
       if (!current) return { status: 'failed', code: 404, error: '会话不存在' };

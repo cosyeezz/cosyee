@@ -44,8 +44,8 @@ export function planBindingChange(change: Change) {
   if (from.native === null) throw new Error('来源缺少正式原生编号');
   const split = change.nativeMode === 'new';
   if (split && from.native === target.native) throw new Error('新原生会话不能使用来源编号');
-  if (!split && (change.nativeMode !== 'reuse' || from.engine !== target.engine || from.native !== target.native)) {
-    throw new Error('沿用原生会话必须保持引擎和编号不变');
+  if (!split && (change.nativeMode !== 'reuse' || from.engine !== target.engine || from.accountId !== target.accountId || from.native !== target.native)) {
+    throw new Error('沿用原生会话必须保持引擎、账号和编号不变');
   }
   const segment = (value: SegmentBinding, index: number, reason: BindingSegment['reason']): BindingSegment => ({
     ...value, sessionId, requestId, seq: index, startedAt: index === 0 ? createdAt : at,
@@ -56,7 +56,7 @@ export function planBindingChange(change: Change) {
     seed: seq === null ? segment(from, 0, 'initial') : null,
     close: split ? seq ?? 0 : null,
     open: split ? segment(target, (seq ?? 0) + 1, from.engine === target.engine ? 'native' : 'engine') : null,
-    rotateEpoch: split || from.accountId !== target.accountId || from.place !== target.place,
+    rotateEpoch: split || from.place !== target.place,
     clearLastContext: split,
   };
 }

@@ -189,7 +189,8 @@ export class Retry {
           : { ok: false, error: '缺少压缩账号或模型' };
       if (result.busy) return;
       if (!result.ok) error = result.error ?? '执行失败';
-      else if (action === 'switch' && !retrying.has(id)) error = '会话当前无法立即执行';
+      // 同号重建等待投递成功才返回，此时 execute 已释放内存锁，原排期必须已被替换。
+      else if (action === 'switch' && !retrying.has(id) && stops.isCurrent(id, held)) error = '会话当前无法立即执行';
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {

@@ -321,10 +321,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     return stateNote({ deny: added, disabledAgents: now.disabledAgents.filter(name => !startInputs!.agents.includes(name)) },
       new Set(added)) ?? '';
   }
-  /** 压缩后要带回的内容：纪要原文、接力重点、仍在跑的后台任务、启动后的工具限制 */
+  /** 压缩后要带回的内容：纪要位置、接力重点、仍在跑的后台任务、启动后的工具限制 */
   function contextText(record?: CompactionRecord, body = ''): string {
     const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
-    const unread = init.delegateJobs?.unreadResultIds(sessionId).filter(id => {
+    const brief = init.delegateJobs?.sameSessionBrief(sessionId);
+    const unread = brief?.unreadResults.filter(({ resultId: id }) => {
       // 只认完整编号，前后多出字符的不算已经写过。
       const whole = new RegExp(`(?<!\\w)${id}(?!\\w)`);
       return !whole.test(body) && !state.queue.some(item => item.content.some(part => part.type === 'text' && whole.test(part.text)));
@@ -334,10 +335,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       focus && `【接力重点】\n${focus}`,
       backgroundText([
         ...active().map(task => ({ id: task.taskId, text: task.description || task.command || task.kind || '后台任务' })),
-        ...(init.delegateJobs?.list() ?? []).filter(job => job.state === 'running' || job.state === 'resuming')
-          .map(job => ({ id: job.conversationId, text: job.description })),
       ]),
-      unread?.length ? `【未读委派结果】用 delegate_result 读取：\n${unread.map(id => `result_id ${id}`).join('\n')}` : '',
+      brief?.groups.length ? `【在办委派，勿重复派工】\n${JSON.stringify(brief.groups)}` : '',
+      unread?.length ? `【未读委派结果】用 delegate_result 读取：\n${unread.map(r => `result_id ${r.resultId}（${r.totalChars} 字符，${r.conversationId}）${r.toolUseId ? ` 任务 ${r.toolUseId}` : ''}：${r.description}`).join('\n')}` : '',
       limitNote(),
     ].filter(Boolean).join('\n\n');
   }
@@ -723,7 +723,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (s instanceof Session) s.renderInput = renderInput;
         // HTTP 仍读 TranscriptStore，只投影由运行时持久化的历史。
         if (history === 'runtime') {
+          const segment = s instanceof Session && s.store.segmentHooks?.active(sessionId);
           projection = new CodexProjection(s, cwd, s instanceof Session ? {
+            projectionId: segment && segment.seq ? `${sessionId}-${segment.seq}` : sessionId,
             pending: () => s.store.intents('rewind', sessionId)[0]?.step === 'done',
             done: () => s.store.finishIntent(sessionId, 'rewind'),
           } : undefined);
@@ -914,8 +916,18 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   }
   function renderInput(item: EngineQueueItem) {
     const part = item.content[0];
-    if (part?.type !== 'text' || item.content.length !== 1 || item.meta?.displayText !== undefined
-        || item.meta?.compactInject || item.meta?.legacyReply || item.messageId === headId) return;
+    if (item.meta?.compactInject || item.meta?.legacyReply || item.messageId === headId) return;
+    if (part?.type !== 'text' || item.content.length !== 1 || item.meta?.displayText !== undefined) {
+      if (!part || item.messageId === continuationId || compaction.injecting || !(session instanceof Session)) return;
+      const text = item.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+      if (text.trimStart().startsWith('/') || (!text.trim() && item.content.every(block => block.type === 'text')) ||
+          !session.store.segmentHooks?.reserve(sessionId, item)) return;
+      const recovery = contextText(undefined, text);
+      if (!recovery) return;
+      const body: EngineQueueItem = { ...item, content: [{ type: 'text', text: `${recovery}\n\n` }, ...item.content],
+        meta: { ...item.meta, displayText: item.meta?.displayText ?? text } };
+      return { body, committed() { streak.reset(); } };
+    }
     const { text } = part;
     // 自动续接按系统头预留，但向用户展示和写入历史的仍是可见的继续消息。
     if (item.messageId === continuationId) {
@@ -934,6 +946,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     // 上次没投成又轮到同一条时仍由它带回。
     if (record && !text.startsWith('/') && (carrier === item.messageId || !carried(record))) {
       body = { ...body, ...carry(body, record, contextText(record, expanded), text) };
+    }
+    if (text.trim() && !text.trimStart().startsWith('/') && item.messageId !== continuationId &&
+        !('compactInject' in body.meta) && session instanceof Session && session.store.segmentHooks?.reserve(sessionId, item)) {
+      const recovery = contextText(undefined, expanded);
+      if (recovery) body = { ...body, content: [{ type: 'text', text: `${recovery}\n\n` }, ...body.content],
+        meta: { ...body.meta, displayText: text } };
     }
     return { body, committed() {
       streak.reset();
@@ -1069,9 +1087,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         if (!ready()) return false;
         await apply(s, next, seq);
         if (!ready()) return false;
-        const input: EngineMessage = { messageId: randomUUID(), source: 'system', content: [{ type: 'text', text }] };
-        retryOwner = local(s);
-        try { return !!await retryOwner.send(input, ready); }
+        const owner = local(s);
+        const head: EngineMessage = { messageId: randomUUID(), source: 'system', content: [{ type: 'text', text }],
+          meta: { retryHead: true, retryHeadEpoch: owner.store.bindingEpoch(sessionId) } };
+        retryOwner = owner;
+        try { return !!await owner.send(head, ready); }
         finally { retryOwner = undefined; }
       }, true);
     },

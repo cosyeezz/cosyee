@@ -1,4 +1,6 @@
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { encodeCwd } from '../shared/pathIds.js';
+import { projectsDir } from '../../paths.js';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { HandoffStore } from '../../session/coordinator/handoffStore.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,7 +26,7 @@ import { RuntimeGate } from '../runtime/index.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const config = { model: 'sonnet', effort: 'medium' } as const;
-function fixture(withConfig = false, openMailbox = false, now?: () => number) {
+function fixture(withConfig = false, openMailbox = false, now?: () => number, rebuild = false) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
@@ -43,14 +45,95 @@ function fixture(withConfig = false, openMailbox = false, now?: () => number) {
   const database = join(dir, 'saved.sqlite');
   const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
   const pins = now ? new Pins(store, { now, hasStatus: sid => !!dots.dot(sid), isPeer: sid => !!sessionStore.peer(sid) }) : undefined;
+  const release = vi.fn();
   const manager = new Manager({
     dual, sessionStore, dots, stops, pins, ...testSessionPorts(dots),
+    useAccount: rebuild ? () => ({ release }) : undefined,
+    rebuildTargets: rebuild ? {
+      accounts: { resolveMovedToResult: key => ({ ok: true, record: { ...key, generation: 1, place: 'host', dir: null,
+        label: '', createdAt: 1, position: 1, removedAt: null, disabled: false, shown: true } }) },
+      status: () => ({ loggedIn: true, bindable: true, loggingIn: false }), occupation: () => 'idle',
+      routeOf: () => ({ place: 'host' }), vmStatus: () => null,
+    } : undefined,
     engineAccount: (_, account = 'dev') => ({ id: account, dir }),
     deferRecover: true, retryPollMs: 0,
   });
-  return { manager, dir, dual, database, engines, sessionStore, options, stops, dots, pins, state: store };
+  return { manager, dir, dual, database, engines, sessionStore, options, stops, dots, pins, state: store, release };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
+
+it.each(['等待中', '安全点刚到'])('同号换号%s取消，不迟到试开或提交，释放排空和账号占用', async timing => {
+  const { manager, dual, sessionStore, dir, release } = fixture(false, true, undefined, true);
+  const c = manager.coordinator;
+  const runner = { alive: true, status: 'running', phase: 'text', cwd: dir, promptItems: () => [], suspendTurn: vi.fn(), dropTurn: vi.fn() } as never;
+  try {
+    const runtime = dual.local;
+    const binding = { engine: 'codex', accountId: 'dev', nativeId: 'old' } as const;
+    sessionStore.bind(id, binding);
+    sessionStore.setConfig(id, { engine: 'codex', model: 'one', effort: 'medium', permissionMode: 'plan' });
+    runtime.store.save({ sessionId: id, kind: 'chat', cwd: dir, model: 'one', effort: 'medium', revision: 0,
+      createdAt: 1, lastActiveAt: 1, account: { machine: 'local', type: 'codex', accountId: 'dev' }, native: { kind: 'codex', id: 'old' } });
+    const [entry] = await manager.engineList('new', false, 'codex');
+    vi.spyOn(manager, 'engineList').mockResolvedValue([{ ...entry!, models: [{ id: 'two', name: 'Two', efforts: ['medium'] }] }]);
+    const trial = vi.spyOn(runtime, 'trial').mockResolvedValue('probe');
+    const events = vi.spyOn(manager, 'emitAccountSwitch');
+    manager['runners'].set(id, runner);
+    const run = () => c.run({ type: 'switch-account', sessionId: id, account: 'new', model: 'two' }, { by: 'user' });
+    const pending = c.run({ type: 'switch-account', sessionId: id, account: 'new', model: 'two' }, { by: 'user' }, { accepted: true });
+    await vi.waitFor(() => expect(c.waiting(id)).toBe(true), { interval: 5 });
+    expect(manager.pendingAccountSwitch(id)?.to).toBe('new');
+    expect(runtime.mailbox.holdReasons(id)).toContain('switch');
+    const joined = run();
+    if (timing === '安全点刚到') {
+      c.turnEnd(id, runner);
+      await Promise.resolve(); // 排空已成功返回，重建的 await 续体还未执行。
+      expect(c.switching(id)).toBe(false);
+    }
+    expect(manager.cancelSessionSwitch(id)).toBe(true);
+    expect(manager.cancelSessionSwitch(id)).toBe(false);
+    expect(await pending).toEqual({ ok: false, code: 409, error: '已取消切换' });
+    expect(await joined).toEqual({ status: 'cancelled' });
+    c.turnEnd(id, runner);
+    await sessionStore.idle();
+    expect(events.mock.calls.map(([event]) => event.state)).toEqual(['waiting', 'cancelled']);
+    expect(trial).not.toHaveBeenCalled();
+    expect(runtime.updates.journal.unfinished()).toEqual([]);
+    expect(runtime.updates.segments.list([id])).toEqual([]);
+    expect(runtime.store.get(id)?.native?.id).toBe('old');
+    expect(sessionStore.binding(id)).toEqual(binding);
+    expect(sessionStore.configOf(id)?.model).toBe('one');
+    expect(manager.pendingAccountSwitch(id)).toBeNull();
+    expect(c.waiting(id)).toBe(false);
+    expect(c.isDraining(id)).toBe(false);
+    expect(runtime.mailbox.holdReasons(id)).toEqual([]);
+    expect(release).toHaveBeenCalledTimes(1);
+  } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
+});
+
+it('同号换号试开失败保留旧绑定，重试成功后配置和目录一致且不启动空轮', async () => {
+  const { manager, dual, sessionStore, dir } = fixture(false, true, undefined, true);
+  try {
+    const runtime = dual.local;
+    sessionStore.bind(id, { engine: 'codex', accountId: 'dev', nativeId: 'old' });
+    sessionStore.setConfig(id, { engine: 'codex', model: 'one', effort: 'medium', permissionMode: 'plan' });
+    runtime.store.save({ sessionId: id, kind: 'chat', cwd: dir, model: 'one', effort: 'medium', revision: 0,
+      createdAt: 1, lastActiveAt: 1, account: { machine: 'local', type: 'codex', accountId: 'dev' }, native: { kind: 'codex', id: 'old' } });
+    const [entry] = await manager.engineList('new', false, 'codex');
+    vi.spyOn(manager, 'engineList').mockResolvedValue([{ ...entry!, models: [{ id: 'two', name: 'Two', efforts: ['medium'] }] }]);
+    const trial = vi.spyOn(runtime, 'trial').mockRejectedValueOnce(new Error('启动失败')).mockResolvedValue('probe');
+    const run = () => manager.coordinator.run({ type: 'switch-account', sessionId: id, account: 'new', model: 'two' }, { by: 'user' }, {});
+    expect(await run()).toMatchObject({ ok: false, error: '启动失败' });
+    expect(runtime.store.get(id)?.native?.id).toBe('old');
+    expect(runtime.updates.segments.list([id])).toEqual([]);
+    expect(await run()).toMatchObject({ ok: true });
+    expect(trial).toHaveBeenCalledTimes(2);
+    expect(runtime.updates.segments.list([id])).toMatchObject([{ native: 'old' }, { native: null, seq: 1 }]);
+    expect(sessionStore.binding(id)).toEqual({ engine: 'codex', accountId: 'new' });
+    expect(sessionStore.configOf(id)).toMatchObject({ model: 'two', permissionMode: 'plan' });
+    expect(dual.hasOwner(id)).toBe(false);
+    expect(runtime.store.pending(id)).toEqual([]);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
 
 it('订阅清除未读时即使没有置顶监听也通知对应会话', async () => {
   const { manager, dots, dual } = fixture(true, true);
@@ -869,8 +952,38 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
   }
 });
 
+it('同号分叉只复制活动原生段，拒绝空段和缺失文件，不回退封存首段', async () => {
+  const { manager, dual, dir, sessionStore } = fixture(true, true);
+  const native = '01900000-0000-7000-8000-000000000009';
+  const folder = join(projectsDir(), encodeCwd(dir));
+  mkdirSync(folder, { recursive: true });
+  const file = (key: string) => join(folder, `${key}.jsonl`);
+  const write = (key: string, content: string) => writeFileSync(file(key), JSON.stringify({ type: 'user', uuid: key,
+    sessionId: key, cwd: dir, message: { role: 'user', content } }) + '\n');
+  const active = vi.spyOn(dual.local.updates.segments, 'active');
+  const segment = { sessionId: id, engine: 'claude', seq: 1, native, requestId: 'r', accountId: 'dev',
+    reason: 'native', startedAt: 1, endedAt: null, place: 'host', firstTurn: 'first' } as const;
+  try {
+    manager['runners'].set(id, { sessionId: id, engine: 'claude', accountId: 'dev', alive: true, config, cwd: dir, whenClosed: vi.fn() } as never);
+    write(id, 'SEALED');
+    active.mockReturnValue({ ...segment, firstTurn: null });
+    await expect(manager.fork(id, dir)).rejects.toThrow(/empty-segment/);
+    active.mockReturnValue(segment);
+    await expect(manager.fork(id, dir)).rejects.toMatchObject({ status: 404 });
+    write(native, 'ACTIVE');
+    const child = (await manager.fork(id, dir)).sessionId;
+    const copied = readFileSync(file(child), 'utf8');
+    expect(copied).toContain('ACTIVE');
+    expect(copied).not.toContain('SEALED');
+    expect(JSON.parse(copied.split('\n')[0]!).sessionId).toBe(child);
+    expect(sessionStore.forkOf(child)?.src).toBe(id);
+    expect(dual.hasOwner(child)).toBe(false);
+  } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
+});
+
 it('preserves the Claude source model and mode on a local history fork before the first context request', async () => {
-  const { manager, dual, dir, options, sessionStore } = fixture(true);
+  // 本地分支也先写持久化 fork 意图，需要可用的信箱库，但不应启动引擎。
+  const { manager, dual, dir, sessionStore } = fixture(true, true);
   const branch = '01900000-0000-7000-8000-000000000001';
   const selected = { model: 'haiku', effort: 'low', permissionMode: 'plan' };
   const runner = { sessionId: id, engine: 'claude', accountId: 'dev', alive: true, config: selected, cwd: dir, whenClosed: vi.fn() };
@@ -879,7 +992,7 @@ it('preserves the Claude source model and mode on a local history fork before th
     manager['runners'].set(id, runner as never);
     await manager.fork(id, dir);
     expect(sessionStore.configOf(branch)).toEqual(selected);
-    expect(options).not.toHaveBeenCalled();
+    expect(dual.hasOwner(branch)).toBe(false);
   } finally {
     manager['runners'].delete(id);
     await manager.shutdown();

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { EngineContextUsage, ModelEffortMeta, SessionConfig, StopInfo } from '@cosyee/shared';
 import { retryPromptText } from '../session/coordinator/retry.js';
-import { Manager } from '../claude/manager.js';
+import { Manager, type ManagerOptions } from '../claude/manager.js';
 import { StopStore } from '../stops.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
@@ -294,21 +294,38 @@ it('engineList 指定账号刷新失败仅回退该族该账号的缓存', async
   expect(cliModels).not.toHaveBeenCalled();
 });
 
-it('validateEngineModels 只加载待校验账号，交接仅加载整理和目标引擎', async () => {
+function rebuildSource(engine: 'codex' | 'pi') {
+  const targets: ManagerOptions['rebuildTargets'] = {
+    accounts: { resolveMovedToResult: key => ({ ok: true, record: { ...key, generation: 1, place: 'host', dir: null,
+      label: '', createdAt: 1, position: 1, removedAt: null, disabled: false, shown: true } }) },
+    status: () => ({ loggedIn: true, bindable: true, loggingIn: false }), occupation: () => 'idle',
+    routeOf: () => ({ place: 'host' }), vmStatus: () => null,
+  };
+  const dual = testDual();
+  const dots = new DotState(stateStore);
+  manager = new Manager({ dual, dots, ...testSessionPorts(dots), sessionStore, deferRecover: true,
+    engineAccount: manager['engineAccount'], agyModels, codexModels, piModels, rebuildTargets: targets });
+  engines.set(id, { engine, accountId: 'a', nativeId: 'source' });
+  dual.local.store.save({ sessionId: id, account: { machine: 'local', type: engine, accountId: 'a' },
+    native: { kind: engine, id: 'source' }, cwd: root, model: 'source', kind: 'chat', createdAt: 1, lastActiveAt: 1, revision: 0 });
+  return dual;
+}
+
+it('validateEngineModels 只加载待校验账号，同号重建只加载目标引擎', async () => {
+  const choice = { organize: { account: 'a', model: 'source' },
+    target: { engine: 'pi', account: 'c', model: 'unsupported' } } as const;
+  expect(await manager.handoffSession(id, choice)).toEqual({ ok: false, code: 409, error: '跨会话交接已停用' });
+  const dual = rebuildSource('codex');
   const { engineAccount, cliModels } = observeModelSources();
   await manager.validateEngineModels('pi', [{ account: 'b', model: 'provider/model' }]);
   expect(piModels.mock.calls).toEqual([['b', false]]);
   expect(engineAccount.mock.calls.every(([family, account]) => family === 'pi' && account === 'b')).toBe(true);
   expect(codexModels).not.toHaveBeenCalled();
-  engines.set(id, { engine: 'codex', accountId: 'a' });
-  manager['cwdOf'].set(id, root);
-  codexModels.mockResolvedValue([{ id: 'source', name: 'Source' }]);
-  const result = await manager.handoffSession(id, {
-    organize: { account: 'a', model: 'source' },
-    target: { engine: 'pi', account: 'c', model: 'unsupported' },
-  });
-  expect(result).toMatchObject({ ok: false, code: 400, error: '模型不可用' });
-  expect(codexModels.mock.calls).toEqual([['a', false]]);
+  const result = await manager.handoffSession(id, choice);
+  expect(result).toEqual({ ok: false, code: 409, error: 'model-missing' });
+  expect(dual.segmentDirectory(id)).toEqual([]);
+  expect(codexModels).not.toHaveBeenCalled();
+  await dual.dispose();
   expect(piModels.mock.calls).toEqual([['b', false], ['c', false]]);
   expect(agyModels).not.toHaveBeenCalled();
   expect(cliModels).not.toHaveBeenCalled();
@@ -376,18 +393,19 @@ it('Pi 模型列表透传 refresh 与档位元数据，off→none、保留顺序
 });
 
 it('Pi 交接同账号只查一次，已加载空目录或解析到其他账号均不允许发起', async () => {
+  const dual = rebuildSource('pi');
   observeModelSources();
-  engines.set(id, { engine: 'pi', accountId: 'a' });
-  manager['cwdOf'].set(id, root);
   const choice = { account: 'a', model: 'provider/model', effort: 'custom' };
   const start = () => manager.handoffSession(id, { organize: choice, target: choice });
   piModels.mockResolvedValue([]);
-  expect(await start()).toMatchObject({ ok: false, code: 400, error: '模型不可用' });
+  expect(await start()).toEqual({ ok: false, code: 409, error: 'models-unavailable' });
   expect(piModels.mock.calls).toEqual([['a', false]]);
   Object.assign(manager, { engineAccount: () => ({ id: 'b', dir: root }) });
-  expect(await start()).toMatchObject({ ok: false, code: 404 });
+  expect(await start()).toEqual({ ok: false, code: 409, error: 'models-unavailable' });
   expect(piModels).toHaveBeenCalledOnce();
   expect(manager.handoffs.active.get(id)?.pending ?? null).toBeNull();
+  expect(dual.segmentDirectory(id)).toEqual([]);
+  await dual.dispose();
 });
 
 it('Pi validateEngineModels 按目标账号模型校验 effort', async () => {
@@ -500,15 +518,15 @@ it.each(['agy', 'pi'] as const)('%s 分支复制同根历史并绑定新原生�
   expect(fs.readFileSync(copy.file, 'utf8')).toContain(branch.sessionId);
 });
 
-it('agy 复制失败时回到原账号并请求交接', async () => {
+it('agy 复制失败时保留原绑定且不请求异号交接', async () => {
   engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'missing' });
   sessionStore.setConfig(id, { engine: 'agy', ...config });
   manager['cwdOf'].set(id, root);
   vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
-  const handoff = vi.spyOn(manager, 'handoffSession').mockResolvedValue({ ok: true });
-  expect(await manager.switchSessionAccount(id, 'b')).toEqual({ ok: true });
-  expect(engines.get(id).accountId).toBe('a');
-  expect(handoff).toHaveBeenCalledOnce();
+  const handoff = vi.spyOn(manager, 'handoffSession');
+  expect(await manager.switchSessionAccount(id, 'b')).toMatchObject({ ok: false, error: '复制 Agy 会话记录所需的文件或目录不存在' });
+  expect(engines.get(id)).toEqual({ engine: 'agy', accountId: 'a', nativeId: 'missing' });
+  expect(handoff).not.toHaveBeenCalled();
 });
 
 // 账号库按状态文件所在目录定位，额度夹具不能与主夹具共用同一库。

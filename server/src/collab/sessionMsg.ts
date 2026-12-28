@@ -92,6 +92,7 @@ export interface SessionMsgFailedPayload {
 }
 
 export interface SessionMsgDelivery {
+  verifyRecipient?: () => void;
   trigger?: import('../session/types.js').Trigger;
   notesBundle?: NoteFile[];
   toId: string;
@@ -111,6 +112,7 @@ export interface SessionMsgDelivery {
 }
 
 export interface SessionMsgManager {
+  sessionRecipient(original: string, msgId?: string): { id: string; accepted: boolean };
   /** 返回 'ok' = 信箱已受理或同编号已受理，不代表整轮完成；'not_found' = 目标会话不存在且没指定新建目录；'bad_cwd' = 新建目录不可用；临时失败抛错 */
   entries: { session(p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> };
   /** 本机是否有这个会话（内存 cwd 或磁盘找得到） */
@@ -231,7 +233,21 @@ export class SessionMessenger {
     if (isLocal) {
       if (toSession) {
         if (toSession === fromSessionId) return fail('不能把消息发给自己');
-        if (!(await this.manager.sessionExists(toSession))) return fail(`目标会话不存在：${toSession}`);
+        try {
+          let { id } = this.manager.sessionRecipient(toSession);
+          for (let checks = 0; ; checks++) {
+            if (id === fromSessionId) return fail('不能把消息发给自己');
+            if (checks >= 8) return fail('接收会话持续变化，请稍后重试');
+            const exists = await this.manager.sessionExists(id);
+            // 查目录期间可能又确认了交接，旧终点的成功和失败都不能替新终点作决定。
+            const latest = this.manager.sessionRecipient(toSession).id;
+            if (latest === id) {
+              if (!exists) return fail(`目标会话不存在：${toSession}`);
+              break;
+            }
+            id = latest;
+          }
+        } catch (e) { return fail(errMsg(e)); }
       } else {
         cwd = cwdRaw || (await this.manager.cwdOfSession(fromSessionId)) || '';
         if (!cwd) return fail('新建会话需要工作目录：给 cwd，或让发送方会话先有工作目录');
@@ -297,18 +313,27 @@ export class SessionMessenger {
       return { error: reason };
     }
 
-    // 先写 local_turn（按 msg_id 幂等），历史接口据此在刷新后仍标 fromPeer
-    this.db.insertLocalTurn({
-      msg_id: msgId,
-      session_id: toSession,
-      origin: JSON.stringify({ machine: fromMachine, sessionId: fromSession, title: fromTitle }),
-      created_at: Date.now(),
-    });
-
     let outcome: 'ok' | 'not_found' | 'bad_cwd';
     try {
+      const resolve = () => {
+        const route = this.manager.sessionRecipient(toSession, msgId);
+        if (isSelf && route.id === fromSession) throw new Error('不能把消息发给自己');
+        if (route.id !== toSession && !isSelf && !this.peers.resolve(mail.peer)) throw new Error('发送方已无协作权限');
+        return route;
+      };
+      const route = creating ? { id: toSession, accepted: false } : resolve();
+      const actual = route.id;
+      // 受理回执优先于链的最新终点，只有尚未受理的来信才允许更改预登记。
+      if (route.accepted && this.db.hasLocalTurn(msgId)) return;
+      this.db.insertLocalTurn({ msg_id: msgId, session_id: actual, created_at: Date.now(),
+        origin: JSON.stringify({ machine: fromMachine, sessionId: fromSession, title: fromTitle, toSession, actual, mode }) });
+      if (route.accepted) return;
+      const verifyRecipient = () => {
+        if (resolve().id !== actual) throw new Error('接收会话已变化，请重新寻址');
+      };
       outcome = await this.manager.entries.session({
-        toId: toSession,
+        toId: actual,
+        ...(!creating ? { verifyRecipient } : {}),
         text: appendSessionMsgFooter(text, { title: fromTitle, machine: fromMachine, sessionId: fromSession }, handoff ? { handoff: true } : {}),
         msgId,
         mode: mode === 'queue' ? 'later' : 'next',
@@ -321,6 +346,11 @@ export class SessionMessenger {
           ? (handoff ? { handoffFrom: fromSession } : { sendFrom: fromSession })
           : {}),
       });
+      if (outcome !== 'ok' && !creating) {
+        const latest = resolve();
+        if (latest.accepted) return;
+        if (latest.id !== actual) return 'retry';
+      }
     } catch (e) {
       if (handoff && this.legacyFailure?.(fromSession, msgId, toSession, e)) {
         await this.reportFailure(mail, { msgId, toSession, reason: errMsg(e), fromSession });

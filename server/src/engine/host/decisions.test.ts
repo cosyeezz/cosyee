@@ -88,7 +88,12 @@ it('压缩前用定稿提示，压缩后带回原文，不附归档路径', () =
   const raw = '# 需求\n- 甲\n  - 细节 #3\n\n说明段落';
   fs.writeFileSync(file, raw);
   expect(host.compactContext({ sessionId: SID, phase: 'before' })).toBe(beforePrompt);
-  expect(host.compactContext({ sessionId: SID, phase: 'after' })).toBe(`【纪要】\n${raw}`);
+  const after = host.compactContext({ sessionId: SID, phase: 'after' });
+  expect(after).toContain(file.replaceAll('\\', '/'));
+  expect(after).toContain('分界线下未整理追加');
+  expect(after).toContain('#<id>');
+  expect(after).not.toContain('细节 #3');
+  expect(fs.readFileSync(file, 'utf8')).toBe(raw);
 });
 
 it('request_compaction 首次返回清单并清洗 focus，再次返回已排期，子代理被拒', () => {
@@ -117,10 +122,11 @@ it('request_compaction 首次返回清单并清洗 focus，再次返回已排期
   expect(host.takeCompactRequest(SID)).toBe('');
 });
 
-it('无纪要时 before 仍登记清单，after 返回 null', () => {
+it('无纪要时 before 仍登记清单，after 只给位置且不创建文件', () => {
   const host = createDecisionHost({ store });
   expect(host.compactContext({ sessionId: SID, phase: 'before' })).toBe(beforePrompt);
-  expect(host.compactContext({ sessionId: SID, phase: 'after' })).toBeNull();
+  expect(host.compactContext({ sessionId: SID, phase: 'after' })).toContain('notes.md');
+  expect(fs.existsSync(store.notes.filePath(SID))).toBe(false);
   expect(host.request_compaction(call('request_compaction', {}))).toMatchObject({
     content: [{ text: expect.stringContaining('Compaction scheduled.') }],
   });

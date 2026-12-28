@@ -114,20 +114,22 @@ export class Handoff {
     }
     this.active.delete(id);
     this.p.changed(id, active.cwd);
-    this.releaseHandoffPause(id, active);
+    const transferred = info?.state === 'done' && info.newSessionId !== id;
+    if (!transferred) this.releaseHandoffPause(id, active);
     active.jobs.endWrapUp();
     if (!this.p.shuttingDown) {
       if (active.recovered && !active.record) this.p.dual.local.store.finishIntent(id, 'handoff');
-      // 先撤运行器的整理占位，再由流程并集决定是否放行队首。
-      this.p.runners.get(id)?.clearHeldForRestart('handoff');
+      // 已接手时清旧意图，但不能放行来源队首。
+      if (!transferred) this.p.runners.get(id)?.clearHeldForRestart('handoff');
     }
-    if (!active.recovered || !this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.syncFlowHolds(id);
+    if (!active.recovered || !this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.syncFlowHolds(id, !transferred);
     active.wake?.();
     if (!info) return; // 会话已删除或服务正在关闭
     if (!active.historical && info !== active.info && !(info.state === 'failed' && active.record?.notified && !active.record.dismissed)) {
       this.p.emit(id, { t: 'handoff', sessionId: id, info });
     }
     active.info = info;
+    if (transferred) return;
     if (this.p.shuttingDown || (active.recovered && this.p.dual.local.mailbox.isIsolated(id)) || this.p.coordinator.isDraining(id) || this.p.coordinator.isHolding(id)) return;
     // 交接期间的消息仍在原队列。失败时委派结果也仍处于 pending，沿原有路径补投。
     this.p.coordinator.recovery.releaseRecovery(id);
@@ -189,8 +191,34 @@ export class Handoff {
     if (wake) this.p.coordinator.recovery.releaseRecovery(id);
   }
 
-  recoverSaved() {
+  retryAccepted(id: string): Promise<SwitchAccountResult> | undefined {
+    if (this.p.shuttingDown) return;
+    if (!this.p.dual.opened && !this.p.dual.pendingHandoff(id)) return;
+    const record = this.p.dual.local.handoffs.pendingConfirmation(id);
+    if (!record) return;
+    if (this.active.has(id)) return Promise.resolve({ ok: true });
+    return this.resumeConfirmation(record);
+  }
+
+  private resumeConfirmation(record: HandoffRecord) {
     const { handoffs, store, mailbox } = this.p.dual.local;
+    const id = record.s;
+    const historical = !handoffs.latestResult(record);
+    // 补登记只传递工作区标识，不在来源目录启动进程。
+    const cwd = store.get(id)?.cwd ?? this.p.cwdOf.get(id) ?? mailbox.opening(record.targetS!)?.cwd ?? store.get(record.targetS!)?.cwd;
+    if (!cwd) {
+      const error = '交接说明已送达，缺少工作区信息，恢复后会自动完成';
+      const failed = record.error ? record : handoffs.confirmationFailed(record, error);
+      if (failed) this.interrupt(failed, historical);
+      return Promise.resolve<SwitchAccountResult>({ ok: false, code: 409, error });
+    }
+    const active: ActiveHandoff = { jobs: this.p.jobsFor(id), cwd, recovered: true, writerEnded: true, record, historical, info: { state: 'preparing' } };
+    this.takeOver(id, active);
+    return this.deliverSaved(id, active);
+  }
+
+  recoverSaved() {
+    const { handoffs } = this.p.dual.local;
     const { recovery } = this.p.coordinator;
     const actions = handoffs.recover((id, writer) => {
       try { this.dropHandoffTurn(id, writer); }
@@ -204,21 +232,11 @@ export class Handoff {
     for (const { action, record } of actions) {
       const id = record.s;
       try {
-        const historical = !handoffs.latestResult(record);
         if (action === 'interrupt') {
-          if (record.state !== 'interrupted') this.interrupt(record, historical);
+          if (record.state !== 'interrupted') this.interrupt(record, !handoffs.latestResult(record));
           continue;
         }
-        // 补登记只传递工作区标识，不在来源目录启动进程。
-        const cwd = store.get(id)?.cwd ?? this.p.cwdOf.get(id) ?? mailbox.opening(record.targetS!)?.cwd ?? store.get(record.targetS!)?.cwd;
-        if (!cwd) {
-          const failed = record.error ? record : handoffs.confirmationFailed(record, '交接说明已送达，缺少工作区信息，恢复后会自动完成');
-          if (failed) this.interrupt(failed, historical);
-          continue;
-        }
-        const active: ActiveHandoff = { jobs: this.p.jobsFor(id), cwd, recovered: true, writerEnded: true, record, historical, info: { state: 'preparing' } };
-        this.takeOver(id, active);
-        void this.deliverSaved(id, active);
+        void this.resumeConfirmation(record);
       } catch (error) { recovery.isolate(id, error); }
     }
   }
@@ -374,7 +392,7 @@ export class Handoff {
       active.toId = toId;
       active.pending = undefined;
       if (!handoffs.accepted(record)) {
-        if (record.state !== 'prepared') {
+        if (active.recovered || record.state !== 'prepared') {
           const error = '交接已中断，请重新发起';
           this.failHandoff(id, active, error);
           return { ok: false, code: 409, error };

@@ -38,6 +38,16 @@ const message = (text: string): DriverMessage => ({
 });
 const prompt = () => ({ turnId: crypto.randomUUID(), messages: [message('开始')] });
 const start = () => driver.start(spec, e => events.push(e));
+
+it('同号重建用独立编号新建，首轮只回报新编号', async () => {
+  spec.newNativeId = crypto.randomUUID();
+  const opened = await start();
+  const flags = cli.processes[0]!.args;
+  expect(flags).not.toContain('--resume');
+  expect(flags[flags.indexOf('--session-id') + 1]).toBe(spec.newNativeId);
+  await opened.prompt(prompt());
+  expect(events).toContainEqual({ kind: 'native', data: { kind: 'claude', id: spec.newNativeId } });
+});
 const order = () => events.filter(e => ['turn.start', 'turn.end', 'exit', 'request.closed', 'compaction'].includes(e.kind))
   .map(e => e.kind === 'turn.end' ? e.data.outcome : e.kind === 'compaction' ? e.data.phase : e.kind);
 const wait = (kind: DriverEvent['kind']) => vi.waitFor(() => expect(events.some(e => e.kind === kind)).toBe(true), { interval: 5 });

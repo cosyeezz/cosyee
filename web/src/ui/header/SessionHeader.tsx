@@ -199,9 +199,9 @@ export function SessionHeader({ title, cwd, branch, session, engine = session?.e
           </div>
           {onHandoff && (
             <div className="cz-header__meta">
-              <button type="button" className="cz-header__handoff" title="整理未完成的工作，交给新会话继续" onClick={onHandoff}>
+              <button type="button" className="cz-header__handoff" title="保留会话编号和历史，重建上下文" onClick={onHandoff}>
                 <Icon name="arrow-right" size={14} />
-                <span className="cz-header__meta-text">交给新会话</span>
+                <span className="cz-header__meta-text">更新上下文</span>
               </button>
             </div>
           )}

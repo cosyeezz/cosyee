@@ -160,6 +160,7 @@ export function parseJobsText(text: string): PersistedJobs | null {
       const wasForeground = (j as Partial<PersistedJob>).wasForeground === true ? true : undefined;
       jobs.push({
         ...(followUps.length ? { followUps } : {}),
+        ...(typeof j.deliveredSteer === 'string' && j.deliveredSteer ? { deliveredSteer: j.deliveredSteer } : {}),
         conversationId: j.conversationId,
         toolUseId: j.toolUseId,
         description: j.description,
@@ -227,6 +228,8 @@ export class DelegateStore {
     mkdirSync(dir, { recursive: true });
     const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
     this.db = new DatabaseSync(path.join(dir, 'delegates-v2.sqlite'));
+    // 工具分页按 JS UTF-16 下标计数，SQLite length() 按码点且会截断 NUL。
+    this.db.function('result_chars', text => typeof text === 'string' ? text.length : null);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS sessions(owner TEXT PRIMARY KEY, stamp INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tombstones(owner TEXT PRIMARY KEY);
@@ -312,6 +315,13 @@ export class DelegateStore {
   readId(owner: string, id: string): string | null {
     if (!this.owns(owner, id)) return null;
     return this.sql('SELECT data FROM conversations WHERE owner=? AND id=?').get(owner, id)?.data as string ?? null;
+  }
+
+  resultChars(owner: string, id: string, conversation: string): number | undefined {
+    if (!this.owns(owner, conversation)) return;
+    const value = this.sql('SELECT result_chars(body) AS chars FROM results WHERE owner=? AND id=? AND conversation=?')
+      .get(owner, id, conversation)?.chars;
+    return typeof value === 'number' ? value : undefined;
   }
 
   readResult(owner: string, id: string): string | null {

@@ -854,7 +854,7 @@ describe('Agy 旧会话迁移（migrateLegacy）中途失败', () => {
     await runMigrateFailureCase('migrateReconnectFail', true);
   }, 30_000);
 
-  it('C4-manual: 手动换号在重连失败后改走交接时，原账号整理阶段仍加载原原生会话号', async () => {
+  it('C4-manual: 手动换号重连失败后不交接，用户续聊仍加载原账号原生会话号', async () => {
     const h = createHarness('agy');
     const origId = await seedLegacyAgy(h);
 
@@ -862,33 +862,31 @@ describe('Agy 旧会话迁移（migrateLegacy）中途失败', () => {
     const beforeSwitchIdx = h.readTrace().length;
     const res = await h.switchAccount('b', { force: true, quota: false });
 
-    // 手动换号失败后转入异步交接，switchAccount 返回 handoffSession 的受理结果 { ok: true }
-    expect(res.ok).toBe(true);
-    expect(h.switchEvents.some(e => e.state === 'failed' && e.from === 'a' && e.to === 'b' && e.error === '迁移失败，改用交接')).toBe(true);
-
-    // 等交接流程在原账号 a 上启动整理并收尾
+    expect(res.ok).toBe(false);
+    expect(h.switchEvents.some(e => e.state === 'failed' && e.from === 'a' && e.to === 'b')).toBe(true);
+    expect(h.manager.handoffs.active.size).toBe(0);
+    expect(h.boundAccount()).toBe('a');
+    expect(h.dual.local.store.get(SID)?.native?.id).toBe(origId);
+    expect(h.readTrace().slice(beforeSwitchIdx).some(t => t.account === 'a' && t.event === 'user')).toBe(false);
+    h.send('手动换号失败后续聊');
     await realUntil(
       () => h.readTrace().slice(beforeSwitchIdx).some(t => t.account === 'a' && (t.event === 'load' || t.event === 'start')),
-      `交接未在原账号 a 上发起会话操作 trace=${JSON.stringify(h.readTrace().slice(beforeSwitchIdx))}`,
+      `原账号未续接 trace=${JSON.stringify(h.readTrace().slice(beforeSwitchIdx))}`,
     );
-    await realUntil(
-      () => !h.manager['activeHandoffs'].has(SID),
-      '交接未结束',
-    );
+    await h.waitIdle();
     const duringSwitch = h.readTrace().slice(beforeSwitchIdx);
     expect(duringSwitch.some(t => t.account === 'b' && t.event === 'reconnect_new')).toBe(true);
 
-    // 交接在原账号 a 上整理时，假 CLI 收到的首个会话操作必须是对原原生会话号 origId 的 session/load
+    // 只有用户续聊才重新加载原生记录。
     const aEvents = duringSwitch.filter(t => t.account === 'a');
     const firstAOp = aEvents.find(t => t.event === 'load' || t.event === 'start');
     expect(firstAOp?.event).toBe('load');
     expect(firstAOp?.sessionId).toBe(origId);
-    // 等登记落盘时新会话可能已经占用 b，但假命令行还没写出第二次 session/new。
+    expect(aEvents.some(t => t.event === 'user' && t.text?.includes('手动换号失败后续聊'))).toBe(true);
     const holders = () => h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' });
     expect(holders().some(row => row.sessionId === SID)).toBe(false);
-    await realUntil(() => h.readTrace().slice(beforeSwitchIdx).filter(t => t.account === 'b' && t.event === 'reconnect_new').length >= 2,
-      '交接目标没有尝试新建会话');
-    await realUntil(() => !holders().length, '交接目标启动失败后没有释放账号');
+    expect(duringSwitch.filter(t => t.account === 'b' && t.event === 'reconnect_new')).toHaveLength(1);
+    await realUntil(() => !holders().length, '重连失败后没有释放账号');
     const bPids = [...new Set(h.readTrace().slice(beforeSwitchIdx).filter(t => t.account === 'b' && t.pid).map(t => t.pid!))];
     await realUntil(() => bPids.every(pid => !isPidAlive(pid)), `b 进程未退出 pids=${JSON.stringify(bPids)}`);
     expect(h.gate.holders({ type: 'agy', machine: 'local', accountId: 'b' })).toHaveLength(0);

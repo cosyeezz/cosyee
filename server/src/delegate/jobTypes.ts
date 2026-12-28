@@ -232,6 +232,8 @@ export interface Job {
   pendingSteer: boolean;
   steerTimer: ReturnType<typeof setTimeout> | null;
   queue: QItem[];
+  /** 本任务已交后端的最近插话，仅供恢复简报，不参与重发。 */
+  deliveredSteer?: string;
   progress: AcpProgress | null;
   ctx: DelegateCtx | null;
   /** 当前这一轮 prompt 的累计文字（被取消的 prompt 不会返回文字，所以自己攒） */

@@ -24,6 +24,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('异号地址只沿已确认关系直达，已受理不跨段重投，删除不退回旧址，环路拒绝', () => {
+  const { db, store } = open();
+  const edge = (s: string, to: string, state: string) => {
+    db.prepare(`INSERT INTO handoffs(id, kind, s, request_id, state, version, created_at, updated_at, data, target_s)
+      VALUES(?, 'handoff', ?, ?, ?, 1, 1, 1, '{}', ?)`).run(to, s, to, state, to);
+  };
+  edge('A', 'B', 'done'); edge('B', 'C', 'failed');
+  expect(store.recipient('A')).toBe('B');
+  db.exec("UPDATE handoffs SET state='done' WHERE s='B'");
+  expect(store.recipient('A')).toBe('C');
+  expect(store.recipient('B')).toBe('C');
+  expect(store.recipient('A', id => id === 'B')).toBe('B');
+  store.purge('C');
+  expect(store.recipient('A')).toBe('C');
+  edge('C', 'A', 'done');
+  expect(() => store.recipient('A')).toThrow(/循环/);
+});
+
 it('重复确认返回原记录，来源仅允许一条在途，完成后只认确认编号', () => {
   const { store } = open();
   const start = store.begin('s', 'confirm');

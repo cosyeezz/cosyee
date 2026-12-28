@@ -22,7 +22,7 @@ export function createClaudeDriver(ctx: DriverContext, idle?: ClaudeIdleOptions)
   async function start(spec: DriverStart, emit: (event: DriverEvent) => void) {
     if (disposed) throw fault('ENGINE_UNAVAILABLE', 'Claude 驱动已释放');
     const sessionSpec = spec.spec;
-    const key = sessionSpec.persistence === 'ephemeral' ? undefined : JSON.stringify([ctx.machine, spec.native?.id ?? spec.sessionId]);
+    const key = sessionSpec.persistence === 'ephemeral' ? undefined : JSON.stringify([ctx.machine, spec.native?.id ?? spec.newNativeId ?? spec.sessionId]);
     if (key && writers.has(key)) throw fault('CONFLICT', 'Claude 原生会话仍有写入者');
     let opened = false, reported = false;
     const report = () => {

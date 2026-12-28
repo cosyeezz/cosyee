@@ -135,7 +135,7 @@ export class PiSession extends Session {
     const uuid = this.native?.kind === 'uuid' ? safeName(this.native.id) : undefined;
     if (uuid && !s.systemPrompt) s.systemPrompt = await readFile(path.join(s.account.home, 'prompts', uuid + '.md'), 'utf8')
       .catch(e => { if (e.code !== 'ENOENT') throw e; return ''; });
-    this.file = path.join(sessions, this.native && !uuid ? safeName(this.native.id) : safeName(s.sessionId) + '.jsonl');
+    this.file = path.join(sessions, this.native && !uuid ? safeName(this.native.id) : safeName(this.native ? s.sessionId : s.newNativeId ?? s.sessionId) + '.jsonl');
     const ext = path.join(this.dir, 'cosyee-pi.mjs');
     const reloadExt = path.join(this.dir, 'cosyee-reload-models.mjs');
     const reloadMarker = path.join(this.dir, 'reload-marker.json');

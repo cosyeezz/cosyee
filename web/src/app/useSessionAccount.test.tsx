@@ -753,7 +753,7 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
   });
 });
 
-describe('交接等待安全点和子代理完成', () => {
+describe('同号重建只等待主轮安全点', () => {
   const accounts = sampleAccounts([{ id: 'a', name: 'Main' }]);
   const session = sampleSession({ account: 'a', engine: 'codex' });
   const base = {
@@ -781,7 +781,7 @@ describe('交接等待安全点和子代理完成', () => {
   });
   const hint = () => document.querySelector('.cz-handoff__running')?.textContent;
   const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
-    .find(b => b.textContent === '交给新会话')!;
+    .find(b => b.textContent === '重建上下文')!;
 
   async function openStream(status: 'starting' | 'running') {
     const on = vi.spyOn(socket, 'on');
@@ -803,10 +803,10 @@ describe('交接等待安全点和子代理完成', () => {
 
   it('主轮启动时委派快照未到或为空都可交接', async () => {
     const { emit } = await openStream('starting');
-    expect(hint()).toContain('子代理全部完成');
+    expect(hint()).toContain('主会话到达安全点后更新上下文');
     expect(submit().disabled).toBe(false);
     act(() => emit({ t: 'delegates', sessionId: session.id, jobs: [] }));
-    expect(hint()).toContain('主会话到达安全点后自动整理');
+    expect(hint()).toContain('主会话到达安全点后更新上下文');
     expect(submit().disabled).toBe(false);
   });
 
@@ -820,7 +820,7 @@ describe('交接等待安全点和子代理完成', () => {
       emit({ t: 'waiting', sessionId, waiting });
       emit({ t: 'delegates', sessionId, jobs: jobs('running', 'resuming') });
     });
-    expect(hint()).toContain('等待 2 个子代理完成');
+    expect(hint()).toContain('主会话到达安全点');
     expect(submit().disabled).toBe(false);
     await act(async () => reconnect());
     expect(hint()).not.toContain('2 个子代理');
@@ -829,10 +829,10 @@ describe('交接等待安全点和子代理完成', () => {
       emit({ t: 'queue', sessionId, items: [] });
       emit({ t: 'delegates', sessionId, jobs: jobs('resuming', 'done') });
     });
-    expect(hint()).toContain('等待 1 个子代理完成');
+    expect(hint()).toContain('主会话到达安全点');
     expect(submit().disabled).toBe(false);
     act(() => emit({ t: 'waiting', sessionId, waiting }));
-    expect(hint()).toContain('等待 1 个子代理完成');
+    expect(hint()).toContain('主会话到达安全点');
     expect(submit().disabled).toBe(false);
   });
 
@@ -840,15 +840,15 @@ describe('交接等待安全点和子代理完成', () => {
     const snapshot = { ...view, delegates: jobs('paused', 'done', 'error', 'stopped') };
     render({ ...base, view: snapshot });
     await open();
-    expect(hint()).toContain('等待 1 个子代理完成');
+    expect(hint()).toContain('主会话到达安全点');
     render({ ...base, view: { ...snapshot, handoff: { state: 'wrapping', remaining: 2 } } });
-    expect(hint()).toContain('等待 2 个子代理完成');
+    expect(hint()).toContain('主会话到达安全点');
   });
 
   it.each([true, false])('Codex waiting 为空时按 running / resuming / paused 快照交接，主轮执行中=%s', async (running) => {
     render({ ...base, running, view });
     await open();
-    expect(hint()).toContain('等待 3 个子代理完成');
+    expect(!!hint()).toBe(running);
     expect(submit().disabled).toBe(false);
     await act(async () => submit().click());
     const requests = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/sessions/s1/handoff'));
@@ -865,15 +865,15 @@ describe('交接等待安全点和子代理完成', () => {
     const stale = { ...view, delegatesKnown: false };
     render({ ...base, view: stale });
     await open();
-    expect(hint()).toContain('子代理全部完成');
+    expect(hint()).toContain('主会话到达安全点');
     expect(submit().disabled).toBe(false);
     render({ ...base, running: false, view: stale });
     expect(hint()).toBeUndefined();
     render({ ...base, view: { ...stale, waiting } });
-    expect(hint()).toContain('等待 1 个子代理完成');
+    expect(hint()).toContain('主会话到达安全点');
     expect(submit().disabled).toBe(false);
     render({ ...base, view: { ...view, waiting, delegates: jobs('done', 'error', 'stopped') } });
-    expect(hint()).toContain('主会话到达安全点后自动整理');
+    expect(hint()).toContain('主会话到达安全点后更新上下文');
     expect(submit().disabled).toBe(false);
     render({ ...base, running: false, view: { ...view, delegates: [] } });
     expect(hint()).toBeUndefined();
@@ -890,7 +890,7 @@ describe('交接等待安全点和子代理完成', () => {
     const waiting = { delegates: 3, awaited: 3, queued: 0 };
     render({ ...props, view: { ...view, waiting } });
     await open();
-    expect(hint()).toContain('等待 3 个子代理完成');
+    expect(hint()).toContain('主会话到达安全点');
     // 没有可沿用的模型时仍需先选到有效模型。
     expect(submit().disabled).toBe(true);
     const urls = () => fetcher.mock.calls.map(([url]) => url).filter(url => url.includes('/api/engines'));
@@ -900,7 +900,7 @@ describe('交接等待安全点和子代理完成', () => {
     expect(urls()).toEqual(['/api/engines?account=a&engine=agy']);
     expect(submit().disabled).toBe(false);
     render({ ...props, view: { ...view, waiting: { ...waiting, awaited: 4 } } });
-    expect(hint()).toContain('等待 3 个子代理完成');
+    expect(hint()).toContain('主会话到达安全点');
     expect(submit().disabled).toBe(false);
   });
 
@@ -921,7 +921,7 @@ describe('交接等待安全点和子代理完成', () => {
     await open();
     for (const patch of cases) {
       render({ ...base, view: { ...view, ...patch } });
-      if (patch.handoff?.state === 'wrapping') expect(hint()).toContain('主会话到达安全点后自动整理');
+      if (patch.handoff?.state === 'wrapping') expect(hint()).toContain('主会话到达安全点后更新上下文');
       if (patch.handoff?.state === 'preparing') expect(hint()).toBeUndefined();
       expect(submit().disabled).toBe(false);
     }
@@ -983,8 +983,7 @@ describe('交接等待安全点和子代理完成', () => {
     act(() => latestApi!.rowAccountOf(other)!.onHandoff!(other));
     await flush();
     expect(submit().disabled).toBe(false);
-    expect(hint()).toContain('子代理全部完成');
-    expect(hint()).not.toContain('2 个子代理');
+    expect(hint()).toBeUndefined();
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: '账号不可用' }, { status: 409 }));
     await act(async () => submit().click());
     expect(fetch).toHaveBeenCalledWith('/api/sessions/other/handoff', expect.objectContaining({ method: 'POST' }));
@@ -993,7 +992,8 @@ describe('交接等待安全点和子代理完成', () => {
     expect(flash).not.toHaveBeenCalled();
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({ ok: true, wrapping }, { status: 202 }));
     await act(async () => submit().click());
-    expect(flash).toHaveBeenCalledWith(`${message}，可在原会话查看进度或取消交接`);
+    expect(flash).toHaveBeenCalledWith('已更新上下文，会话编号和历史保留');
+    expect(flash).not.toHaveBeenCalledWith(message);
     expect(selectSession).not.toHaveBeenCalled();
     expect(host!.textContent).toContain('等待 2 个子代理完成');
   });
@@ -1027,26 +1027,26 @@ describe('侧栏按会话引擎解析账号', () => {
       await act(async () => button.click());
     };
     await pickSelect(document.querySelector<HTMLElement>('[aria-label="会话引擎"]')!, 'agy');
-    const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent?.trim() === '交给新会话')!;
+    const submit = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent?.trim() === '重建上下文')!;
     const urls = () => fetcher.mock.calls.map(([url]) => url).filter(url => url.includes('/api/engines'));
     expect(urls()).toEqual([]);
     if (mode !== '默认') {
       expect(submit().disabled).toBe(true);
-      const trigger = document.querySelector<HTMLElement>('[aria-label="新会话用模型"]')!;
+      const trigger = document.querySelector<HTMLElement>('[aria-label="新段用模型"]')!;
       await openSelect(trigger);
       await flush();
       expect(urls()).toEqual(['/api/engines?account=other&engine=agy']);
       if (mode === '空表') {
         expect(document.body.textContent).toContain('该账号暂无可用模型');
         expect(submit().disabled).toBe(true);
-        await click('交给新会话');
+        await click('重建上下文');
         expect(fetcher.mock.calls.some(([url]) => url.endsWith('/sessions/s1/handoff'))).toBe(false);
         return;
       }
       await pickSelect(trigger, 'alt');
     }
     expect(submit().disabled).toBe(false);
-    await click('交给新会话');
+    await click('重建上下文');
     expect(urls()).toEqual(mode === '默认' ? [] : ['/api/engines?account=other&engine=agy']);
     const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/sessions/s1/handoff'));
     expect(JSON.parse(String(request?.[1]?.body)).target).toMatchObject({ engine: 'agy', account: 'other', model: mode === '默认' ? 'm' : 'alt' });
