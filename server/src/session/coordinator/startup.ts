@@ -201,8 +201,10 @@ export class Startup extends Recovery {
     let index = this.pendingResume.size;
     const planned = new Set<string>();
     for (const { sessionId: id } of store.receipts.pendingSessions()) {
-      if (planned.has(id) || p.store?.state.deleted[id] || !this.guarded(id, () => mailbox.hasBlockedDelivery(id))) continue;
+      if (planned.has(id) || p.store?.state.deleted[id]) continue;
       planned.add(id);
+      // 错峰和占用只延后投递，不延后发现损坏的批次。
+      if (!this.guarded(id, () => store.receipts.blocked(id).length)) continue;
       if (!this.busy(id)) this.guarded(id, () => { void this.checkDelivery(id, 'restart', resumeAt(0, index++)); });
     }
     // 没有开轮的首条消息不能凭旧状态点虚构中断回合。

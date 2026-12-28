@@ -383,21 +383,22 @@ export class DeliveryReceipts {
     }
     // 比较预留时核实的原回合，不把后来出现的 inflight 当成本组的身份。
     if (!attempt || (expectedTurnId !== null && !valid(expectedTurnId))) return false;
-    return !!this.sql(`${query} AND r.attempt=? AND r.position=0 AND
+    return !!this.sql(`${query} AND r.attempt=? AND
       (SELECT turn_id FROM delivery_origins WHERE s=r.s AND attempt=r.attempt) IS ?`)
       .get(sessionId, attempt, expectedTurnId);
   }
 
   pendingSessions(): Array<{ sessionId: string; attempt: string }> {
-    return this.sql(`SELECT s,attempt FROM delivery_receipts INDEXED BY delivery_reserved
-      WHERE state='reserved' AND position=0 ORDER BY s,attempt`).all()
+    return this.sql(`SELECT DISTINCT s,attempt FROM delivery_receipts INDEXED BY delivery_reserved
+      WHERE state='reserved' ORDER BY s,attempt`).all()
       .map(row => ({ sessionId: String(row.s), attempt: String(row.attempt) }));
   }
 
   retryState(sessionId: string, token: string | null): 'reserved' | 'confirmed' | undefined {
     if (!token || !valid(token)) return;
-    const state = this.sql(`SELECT r.state FROM delivery_origins o JOIN delivery_receipts r
-      ON r.s=o.s AND r.id=o.head AND r.attempt=o.attempt AND r.position=0
+    const state = this.sql(`SELECT coalesce((SELECT state FROM delivery_receipts INDEXED BY delivery_reserved
+        WHERE s=o.s AND attempt=o.attempt AND state='reserved'), r.state) AS state
+      FROM delivery_origins o LEFT JOIN delivery_receipts r ON r.s=o.s AND r.id=o.head AND r.attempt=o.attempt
       WHERE o.s=? AND o.retry_token=? AND o.origin='retry'`).get(sessionId, token)?.state;
     return state === 'reserved' || state === 'confirmed' ? state : undefined;
   }
@@ -406,7 +407,7 @@ export class DeliveryReceipts {
   turnOf(sessionId: string, attempt: string): { turnId: string; steer: boolean } | undefined {
     const row = this.sql(`SELECT r.kind,o.turn_id FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_origins o ON o.s=r.s AND o.attempt=r.attempt
-      WHERE r.s=? AND r.attempt=? AND r.position=0 AND r.state='reserved'`).get(sessionId, attempt);
+      WHERE r.s=? AND r.attempt=? AND r.state='reserved'`).get(sessionId, attempt);
     if (!row) return;
     return row.kind === 'steer' ? { turnId: String(row.turn_id), steer: true } : { turnId: attempt, steer: false };
   }
@@ -455,7 +456,7 @@ export class DeliveryReceipts {
     const row = this.sql(`SELECT b.digest, a.id AS sessionId, ${bindingFields} FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_bindings b ON b.s=r.s AND b.attempt=r.attempt
       LEFT JOIN sessions a ON a.id=r.s
-      WHERE r.s=? AND r.attempt=? AND r.position=0 AND r.state='reserved'`).get(s, attempt);
+      WHERE r.s=? AND r.attempt=? AND r.state='reserved'`).get(s, attempt);
     if (!row) return false;
     // 仅无会话的底层直调可处理无绑定凭证；不得用后来保存的账号补授旧预留。
     if (row.sessionId === null) return binding === undefined && row.digest === null;
