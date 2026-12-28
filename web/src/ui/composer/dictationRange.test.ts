@@ -1,9 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { computeDictationReplace } from './dictationRange';
+import { computeDictationReplace, DictationRange } from './dictationRange';
 
 function applyToString(base: string, from: number, to: number, insert: string): string {
   return base.slice(0, from) + insert + base.slice(to);
 }
+
+it.each(['哈', '😀'])('光标错位时重复的 %s 可能插在段内，保留所有文字', word => {
+  const range = new DictationRange('前后', { from: 1, to: 1 });
+  range.replace('前后', word.repeat(2));
+  const body = `前${word.repeat(3)}后`;
+  range.move(body, undefined, 0);
+  const edit = range.replace(body, '最终');
+  expect(applyToString(body, edit.from, edit.to, edit.insert)).toBe(`前${word.repeat(3)}最终后`);
+});
 
 describe('computeDictationReplace', () => {
   it('在光标处连续替换听写段，支持二遍识别改字与缩短', () => {

@@ -654,6 +654,62 @@ describe('主会话轮末额度', () => {
     expect([editorText(), readSessionDraft('s1').text]).toEqual([expected, expected]);
   });
 
+  it.each(['insertFromPaste', 'insertFromDrop', 'insertReplacementText', 'historyUndo', 'historyRedo',
+    'insertCompositionText', '程序', '粘贴', 'emoji', '附件', '整段', '跨段首', '跨段尾', '短换长', '长换短', '光标错位', '目标范围'])
+  ('听写无预输入替换：%s', async mode => {
+    const { cb, editor } = await dictating();
+    const word = mode === 'emoji' ? '临😀' : '临时';
+    act(() => cb.onPartial!(word, ''));
+    await clickComposer('正在听写，点击结束');
+    const tail = mode === '跨段尾' ? '用户' : '';
+    const old = '原稿' + word + tail;
+    const from = mode === '跨段首' ? 1 : mode === '整段' || mode === '长换短' ? 2 : 3;
+    const to = mode === '跨段首' ? 3 : tail ? 5 : old.length;
+    const data = mode === 'emoji' ? '😄' : mode === '短换长' || mode === '整段' ? '改文字' : '改';
+    act(() => {
+      if (tail) editor().appendText(tail);
+      const ed = body();
+      setSelectionOffsets(ed, from, to);
+      const sel = window.getSelection()!;
+      const range = sel.getRangeAt(0).cloneRange();
+      const mutate = () => {
+        range.deleteContents();
+        const node = document.createTextNode(data);
+        range.insertNode(node);
+        sel.collapse(node, mode === '光标错位' ? 0 : data.length);
+        ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: mode, data }));
+        return true;
+      };
+      if (mode === '附件') {
+        document.dispatchEvent(new Event('selectionchange'));
+        editor().insertChips([{ kind: 'file', path: '/mock/x.txt' }]);
+      } else if (mode === '程序') {
+        ed.textContent = '原稿临改';
+        setSelectionOffsets(ed, 4);
+        ed.dispatchEvent(new Event('input', { bubbles: true }));
+      } else if (mode === '粘贴') {
+        const paste = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(paste, 'clipboardData', { value: { files: [], getData: () => data } });
+        const original = document.execCommand;
+        document.execCommand = mutate;
+        try { ed.dispatchEvent(paste); } finally { document.execCommand = original; }
+      } else {
+        if (mode === '目标范围') {
+          const ev = new InputEvent('beforeinput', { bubbles: true });
+          Object.defineProperty(ev, 'getTargetRanges', { value: () => [range] });
+          sel.collapse(ed, 0);
+          ed.dispatchEvent(ev);
+        }
+        mutate();
+      }
+    });
+    act(() => cb.onFinal!('最终'));
+    await tick(500);
+    const expected = mode === '附件' ? '原稿临 @"/mock/x.txt" 最终'
+      : old.slice(0, from) + data + (mode === '跨段首' ? '时' : '') + '最终' + (tail ? '户' : '');
+    expect([serialize(readSegments(body())), readSessionDraft('s1').text]).toEqual([expected, expected]);
+  });
+
   it.each(['同批', '下一批'])('匿名首发同批输入，最终识别在%s', async mode => {
     const { editor, cb } = await dictating(true);
     act(() => {

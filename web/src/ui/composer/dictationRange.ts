@@ -5,6 +5,29 @@ export interface DictationSpan {
   to: number;
 }
 
+function splitsPair(text: string, at: number) {
+  return text.charCodeAt(at) >= 0xdc00 && text.charCodeAt(at) <= 0xdfff;
+}
+
+function inferEdit(old: string, next: string, caret?: number): DictationSpan {
+  const delta = next.length - old.length;
+  const end = caret === undefined ? -1 : caret - delta;
+  const anchored = end >= 0 && caret !== undefined && caret <= next.length && !splitsPair(next, caret)
+    && old.endsWith(next.slice(caret));
+  const limit = anchored ? Math.min(end, caret) : Math.min(old.length, next.length);
+  let from = 0;
+  if (old.startsWith(next.slice(0, limit))) from = limit;
+  else while (from < limit && old[from] === next[from]) from++;
+  if (splitsPair(old, from)) from--;
+  if (anchored) return { from, to: end };
+
+  // 没有可信光标时，重复文字可让首尾匹配重叠；取所有最小编辑的并集。
+  let to = old.length;
+  while (to > 0 && to + delta > 0 && old[to - 1] === next[to + delta - 1]) to--;
+  if (splitsPair(old, to)) to++;
+  return { from: Math.min(from, to, to + delta), to: Math.max(to, from, from - delta) };
+}
+
 /** 坐标与 scanEditor 一致，附件占一格。跨越识别段的编辑一律按用户接管处理。 */
 export class DictationRange {
   shown = false;
@@ -17,12 +40,10 @@ export class DictationRange {
     this.span = { from: 0, to: 0 };
   }
 
-  move(next: string, target?: DictationSpan, caret = next.length) {
+  move(next: string, target?: DictationSpan, caret?: number) {
     if (!target && next === this.body) return;
     const delta = next.length - this.body.length;
-    // 没有 beforeinput 的插入/删除用操作后的光标；程序追加没有光标时取末尾。
-    const left = target?.from ?? Math.max(0, caret - Math.max(0, delta));
-    const right = target?.to ?? left - Math.min(0, delta);
+    const { from: left, to: right } = target ?? inferEdit(this.body, next, caret);
     const { from, to } = this.span;
     if (right <= from) this.span = { from: from + delta, to: to + delta };
     else if (left < to) {
