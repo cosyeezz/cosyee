@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountLastTest, AccountList, AccountModelMapInfo, AccountTestResult, ApiModelListing, ApiModelMap, ModelMapOptions, ResetProbeStatus, UsageInfo } from '@cosyee/shared';
-import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
+import { claudeIdentityHash, fileStatStamp, localHash, nameFromOauth, oauthIdentity, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
 import { claudeEnv, findClaude, resolveClaude } from '../claude/bin.js';
 import { spawnSpec, watchProxyChild } from '../cli/process.js';
 import { fetchCliModels, type FetchedModels } from '../cliModels.js';
@@ -232,14 +232,6 @@ function readJson(file: string): Record<string, unknown> | null {
   }
 }
 
-/** 邮箱转小写后做 sha256 哈希，仅在内存用于判重，不暴露原文 */
-function hashEmail(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const norm = raw.trim().toLowerCase();
-  if (!norm) return null;
-  return crypto.createHash('sha256').update(norm).digest('hex');
-}
-
 /** 判断两个 Claude 本地账号是否为同一个真实账号：优先比对 accountUuid，任一方缺 uuid 时用邮箱哈希兜底 */
 function sameClaudeIdentity(a: Pick<LocalInfo, 'uuid' | 'emailHash'>, b: Pick<LocalInfo, 'uuid' | 'emailHash'>): boolean {
   if (a.uuid && b.uuid) return a.uuid === b.uuid;
@@ -368,15 +360,6 @@ async function observeClaudeFiles(dir: string | null): Promise<LocalInfo | null>
   } catch { return null; }
 }
 
-type LocalIdentity = Pick<LocalInfo, 'uuid' | 'emailHash'>;
-
-function oauthIdentity(oauth: unknown): LocalIdentity {
-  if (!oauth || typeof oauth !== 'object' || Array.isArray(oauth)) return { uuid: null, emailHash: null };
-  const uuid = 'accountUuid' in oauth && typeof oauth.accountUuid === 'string' ? oauth.accountUuid.trim().toLowerCase() : '';
-  const email = ('emailAddress' in oauth ? oauth.emailAddress : null) ?? ('email' in oauth ? oauth.email : null);
-  return { uuid: uuid || null, emailHash: hashEmail(email) };
-}
-
 function buildLocalInfo(api: ApiConfig | null, j: Record<string, unknown> | null, creds: Record<string, unknown> | null): LocalInfo {
   // 虚拟机里登录的账号要看目录里的登录库，由 Accounts.apiLocalInfo 判断
   if (api?.kiro) return { name: 'Kiro', plan: 'Kiro', loggedIn: !isVmKiro(api.kiro), subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
@@ -398,11 +381,6 @@ function buildLocalInfo(api: ApiConfig | null, j: Record<string, unknown> | null
   };
 }
 
-/** 只在本地比较可信身份，显示名不能解除隐藏。 */
-function localHash(info: LocalIdentity): string | null {
-  return info.uuid ? crypto.createHash('sha256').update('uuid:' + info.uuid).digest('hex') : info.emailHash;
-}
-
 function claudeLocalIdentity(info: LocalInfo): string {
   if (info.uuid) return 'uuidHash:' + localHash(info);
   return info.emailHash ? 'email:' + info.emailHash : 'local';
@@ -422,16 +400,6 @@ interface LocalInfoCacheEntry {
 }
 const localInfoCache = new Map<string, LocalInfoCacheEntry>();
 const LOCAL_INFO_CACHE_MAX = 64;
-
-function fileStatStamp(file: string): string {
-  try {
-    const st = fs.statSync(file, { bigint: true });
-    return `${st.mtimeNs}:${st.ctimeNs}:${st.size}:${st.ino}`;
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException)?.code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? 'ENOENT' : `ERR:${code ?? 'unknown'}`;
-  }
-}
 
 /** 某个配置目录（null = 默认账号）的本地登录信息：只读文件，不起进程。API / Kiro 账号有配置就算已登录 */
 export function localInfo(dir: string | null): LocalInfo {
@@ -843,8 +811,7 @@ export class Accounts {
       }
     }
     if (!row.identityHash) return;
-    const oauth = readClaudeJson(id === DEFAULT_ID ? null : row.dir)?.oauthAccount;
-    const hash = localHash(oauthIdentity(oauth));
+    const hash = claudeIdentityHash(id === DEFAULT_ID ? null : row.dir);
     return hash === row.identityHash ? row.generation : undefined;
   }
 

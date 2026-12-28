@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { baseClaudeHome, claudeJsonPath, codexDefaultAccountHome } from '../paths.js';
+import { claudeIdentityHash } from '../account.js';
+import { baseClaudeHome, codexDefaultAccountHome } from '../paths.js';
 import { API_FILE } from './api-config.js';
 import { credFileIn } from './codebuddy-env.js';
 import type { AccountRecord } from './database.js';
@@ -20,7 +21,7 @@ const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undef
     if (id !== 'default' && !dir) return;
     const home = id === 'default' ? null : dir;
     const credential = stamp(path.join(home ?? baseClaudeHome(), '.credentials.json'));
-    const identity = stamp(claudeJsonPath(home));
+    const identity = claudeIdentityHash(home);
     return credential && identity ? `${credential}/${identity}` : undefined;
   },
   agy: ({ dir }) => dir ? stamp(path.join(dir, 'antigravity-oauth-token')) : undefined,

@@ -30,7 +30,7 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
   vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers();
 });
-it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败', '采集中换', '投影中换', '续期'])('真实订阅原址%s：历史可见，两端停荐直到完整重采', async mode => {
+async function subscription(mode: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-quota-bind-'));
   for (const name of ['COSYEE_HOME', 'COSYEE_ACCOUNTS_DIR', 'CLAUDE_CONFIG_DIR', 'HOME', 'USERPROFILE']) vi.stubEnv(name, path.join(root, name));
   vi.stubEnv('PATH', root);
@@ -45,7 +45,8 @@ it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败'
   const credential = (n: string) => fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'synthetic-only-' + n } }));
   identity('first'); credential('1');
   db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
-  let change = false, pushed = false;
+  let change = false, pushed = false, broadcasts = 0;
+  const usage = vi.fn(async (): Promise<UsageInfo | null> => { if (change && mode === '采集中换') replace(); return sample(Date.now()); });
   const replace = () => {
     change = false;
     if (mode === '身份文件读取失败') return fs.renameSync(path.join(dir, '.claude.json'), path.join(dir, 'unavailable'));
@@ -55,10 +56,10 @@ it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败'
   const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
   const accounts = new AccountService({ db, scheduler, occupied: () => false,
     running: () => { if (change && mode === '投影中换') replace(); return 0; },
-    broadcast: m => { if (m.delta.upserts.some(a => a.id === key.id && quotaAdviceUntil(a.quota) === null)) pushed = true; },
+    broadcast: m => { broadcasts++; if (m.delta.upserts.some(a => a.id === key.id && quotaAdviceUntil(a.quota) === null)) pushed = true; },
     families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
     sources: { claude: main, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
-    usage: async () => { if (change && mode === '采集中换') replace(); return sample(Date.now()); },
+    usage,
     record: () => {}, balance: async () => null, cleanupKiro: async () => 'retry' });
   cleanup.push(async () => {
     accounts.stop(); await scheduler.shutdown(); main.dispose(); store.closeAccounts();
@@ -66,24 +67,101 @@ it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败'
     expect(path.basename(root)).toMatch(/^cosyee-quota-bind-/);
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const quota = new QuotaService(accounts, Date.now);
+  const quota = new QuotaService(accounts, () => Date.now());
   await vi.waitFor(() => expect(db.get(key)?.generation).toBe(2));
   const collect = () => accounts.collectQuota(key, 2, true);
   expect(await collect()).toBe(true);
   const web = () => quotaAdviceUntil(accounts.snapshot().rows.find(a => a.id === key.id)!.quota);
   expect(web()).not.toBeNull();
   expect(quota.peek(key).querySucceeded).toBe(true);
-  pushed = false; change = true;
+  pushed = false;
+  return { dir, db, accounts, quota, usage, credential, collect, web, replace, broadcasts: () => broadcasts,
+    start: () => { change = true; }, changed: () => !change, pushed: () => pushed };
+}
+
+it.each([false, true])('连续十次轮末，改写无关字段：%s；续期只补采一次，失败仍退避', async rewrite => {
+  const { dir, db, quota, usage, credential, web, broadcasts } = await subscription('轮末');
+  const file = path.join(dir, '.claude.json');
+  const read = vi.spyOn(fs, 'readFileSync');
+  const revision = db.revision, before = broadcasts();
+  const turn = () => quota.get(key, { turn: true });
+  usage.mockClear();
+  for (let i = 1; i <= 10; i++) {
+    if (rewrite) fs.writeFileSync(file, JSON.stringify({ launches: i, projects: 'x'.repeat(i), oauthAccount: { accountUuid: 'FIRST', displayName: String(i) } }));
+    expect((await turn()).querySucceeded).toBe(true);
+    expect(quota.peek(key).querySucceeded).toBe(true);
+    expect(web()).not.toBeNull();
+  }
+  expect(usage).toHaveBeenCalledTimes(0);
+  expect(read.mock.calls.filter(([f]) => f === file)).toHaveLength(rewrite ? 10 : 0);
+  expect(db.revision).toBe(revision);
+  expect(broadcasts()).toBe(before);
+  const now = Date.now() + 1000;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  credential('22');
+  expect((await turn()).querySucceeded).toBe(true);
+  for (let i = 0; i < 10; i++) await turn();
+  expect(usage).toHaveBeenCalledTimes(1);
+  clock.mockReturnValue(now + 1000);
+  credential('333');
+  usage.mockResolvedValueOnce(null);
+  expect((await turn()).querySucceeded).toBe(false);
+  clock.mockReturnValue(now + 30_999);
+  await turn();
+  expect(usage).toHaveBeenCalledTimes(2);
+  clock.mockReturnValue(now + 31_000);
+  expect((await turn()).querySucceeded).toBe(true);
+  expect(usage).toHaveBeenCalledTimes(3);
+});
+
+it('公开身份只随身份文件变化重读，改凭据不重读，非身份改写不推送', async () => {
+  const { dir, db, quota, credential, broadcasts } = await subscription('缓存');
+  const file = path.join(dir, '.claude.json');
+  const before = broadcasts(), revision = db.revision;
+  const read = vi.spyOn(fs, 'readFileSync');
+  fs.writeFileSync(file, JSON.stringify({ oauthAccount: { accountUuid: 'first', displayName: 'changed' } }));
+  expect(quota.peek(key).querySucceeded).toBe(true);
+  expect(quota.peek(key).querySucceeded).toBe(true);
+  expect(db.revision).toBe(revision);
+  expect(broadcasts()).toBe(before);
+  credential('renewed');
+  expect(quota.peek(key).querySucceeded).toBe(false);
+  expect(read.mock.calls.filter(([f]) => f === file)).toHaveLength(1);
+});
+
+it('公开身份文件变化后读取报错不能沿用缓存', async () => {
+  const { dir, quota, web } = await subscription('读失败');
+  const file = path.join(dir, '.claude.json');
+  fs.appendFileSync(file, ' ');
+  const read = fs.readFileSync;
+  vi.spyOn(fs, 'readFileSync').mockImplementation((f, options) => {
+    if (f === file) throw new Error('读取失败');
+    return read(f, options);
+  });
+  expect(quota.peek(key).querySucceeded).toBe(false);
+  expect(web()).toBeNull();
+});
+
+it.each(['{}', '{'])('公开身份缺失或损坏时停荐：%s', async data => {
+  const { dir, quota, web } = await subscription('身份缺失');
+  fs.writeFileSync(path.join(dir, '.claude.json'), data);
+  expect(quota.peek(key).querySucceeded).toBe(false);
+  expect(web()).toBeNull();
+});
+
+it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败', '采集中换', '投影中换', '续期'])('真实订阅原址%s：历史可见，两端停荐直到完整重采', async mode => {
+  const { db, accounts, quota, collect, web, replace, start, changed, pushed } = await subscription(mode);
+  start();
   if (mode === '采集中换') { await new Promise(r => setTimeout(r, 5)); await collect(); }
   else if (mode === '投影中换') db.write([{ op: 'patch', key, patch: { label: 'changed' } }]);
   else replace();
-  expect(change).toBe(false);
-  if (mode === '投影中换') { await Promise.resolve(); expect(pushed).toBe(true); }
+  expect(changed()).toBe(true);
+  if (mode === '投影中换') { await Promise.resolve(); expect(pushed()).toBe(true); }
   if (mode === '续期') accounts.noteUsage(key.id, sample(Date.now()), 2);
   expect(quota.peek(key).querySucceeded).toBe(false);
   expect(web()).toBeNull();
   expect(quota.peek(key).windows.length).toBeGreaterThan(0);
-  expect(pushed).toBe(true);
+  expect(pushed()).toBe(true);
   if (mode === '续期') {
     await new Promise(r => setTimeout(r, 5));
     expect(await collect()).toBe(true);
