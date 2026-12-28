@@ -115,7 +115,9 @@ export class HandoffStore {
       state TEXT NOT NULL, version INTEGER NOT NULL, target_s TEXT UNIQUE, message_id TEXT UNIQUE,
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(s, request_id)
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS handoffs_active ON handoffs(s) WHERE ${unfinished};`);
+    CREATE UNIQUE INDEX IF NOT EXISTS handoffs_active ON handoffs(s) WHERE ${unfinished};
+    CREATE INDEX IF NOT EXISTS handoffs_history ON handoffs(s,created_at) WHERE kind='handoff';
+    CREATE INDEX IF NOT EXISTS handoffs_interrupted ON handoffs(s) WHERE state='interrupted' AND kind='handoff';`);
   }
 
   lastTurn(s: string): string | undefined {
@@ -146,8 +148,16 @@ export class HandoffStore {
     });
   }
 
+  // 同毫秒按插入顺序；补登记、补提醒只改变 updated_at，不改变先后。
+  private readonly latest = `SELECT rowid FROM handoffs WHERE s=h.s AND kind='handoff' ORDER BY created_at DESC,rowid DESC LIMIT 1`;
+
+  latestResult(record: HandoffRecord) {
+    return !!this.db.prepare(`SELECT 1 FROM handoffs h WHERE id=? AND rowid=(${this.latest})`).get(record.id);
+  }
+
   interrupted() {
-    const rows = this.db.prepare("SELECT * FROM handoffs WHERE state='interrupted' AND kind='handoff'").all();
+    const rows = this.db.prepare(`SELECT * FROM handoffs h WHERE state='interrupted' AND kind='handoff'
+      AND rowid=(${this.latest})`).all();
     return rows.flatMap(row => {
       const record = this.readOrInterrupt(row);
       return record?.error ? [record] : [];

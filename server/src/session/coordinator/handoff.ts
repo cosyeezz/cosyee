@@ -42,6 +42,7 @@ export interface ActiveHandoff {
   finishing?: Promise<void>;
   /** 重启后接着等送达，整理回合已不在 */
   recovered?: boolean;
+  historical?: boolean;
   record?: HandoffRecord;
   msgId?: string;
   toId?: string;
@@ -123,7 +124,7 @@ export class Handoff {
     if (!active.recovered || !this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.syncFlowHolds(id);
     active.wake?.();
     if (!info) return; // 会话已删除或服务正在关闭
-    if (info !== active.info && !(info.state === 'failed' && active.record?.notified && !active.record.dismissed)) {
+    if (!active.historical && info !== active.info && !(info.state === 'failed' && active.record?.notified && !active.record.dismissed)) {
       this.p.emit(id, { t: 'handoff', sessionId: id, info });
     }
     active.info = info;
@@ -145,7 +146,7 @@ export class Handoff {
     try {
       this.p.changed(id, active.cwd);
       if (!this.p.dual.local.mailbox.isIsolated(id)) this.p.coordinator.takeFlow(id, 'handoff');
-      this.lost.delete(id);
+      if (!active.historical) this.lost.delete(id);
     } catch (error) {
       this.active.delete(id);
       active.jobs.endWrapUp();
@@ -179,10 +180,10 @@ export class Handoff {
     if (fresh && emit) this.p.emit(id, { t: 'handoff', sessionId: id, info: this.progress(id) });
   }
 
-  private interrupt(record: HandoffRecord) {
+  private interrupt(record: HandoffRecord, historical = false) {
     const { store, mailbox } = this.p.dual.local, id = record.s;
     if (mailbox.isIsolated(id)) return;
-    this.notice(record);
+    if (!historical) this.notice(record);
     // 整理前断电时仍有原回合，须让续跑先占系统头。
     const wake = !store.hasAnyInflight(id);
     this.p.coordinator.takeFlow(id, 'handoff', wake);
@@ -204,18 +205,19 @@ export class Handoff {
     for (const { action, record } of actions) {
       const id = record.s;
       try {
+        const historical = !handoffs.latestResult(record);
         if (action === 'interrupt') {
-          if (record.state !== 'interrupted') this.interrupt(record);
+          if (record.state !== 'interrupted') this.interrupt(record, historical);
           continue;
         }
         // 补登记只传递工作区标识，不在来源目录启动进程。
         const cwd = store.get(id)?.cwd ?? this.p.cwdOf.get(id) ?? mailbox.opening(record.targetS!)?.cwd ?? store.get(record.targetS!)?.cwd;
         if (!cwd) {
           const failed = record.error ? record : handoffs.confirmationFailed(record, '交接说明已送达，缺少工作区信息，恢复后会自动完成');
-          if (failed) this.interrupt(failed);
+          if (failed) this.interrupt(failed, historical);
           continue;
         }
-        const active: ActiveHandoff = { jobs: this.p.jobsFor(id), cwd, recovered: true, writerEnded: true, record, info: { state: 'preparing' } };
+        const active: ActiveHandoff = { jobs: this.p.jobsFor(id), cwd, recovered: true, writerEnded: true, record, historical, info: { state: 'preparing' } };
         this.takeOver(id, active);
         void this.deliverSaved(id, active);
       } catch (error) { recovery.isolate(id, error); }
@@ -224,7 +226,8 @@ export class Handoff {
 
   progress(id: string): HandoffProgress | null {
     const error = this.lost.get(id);
-    return this.active.get(id)?.info ?? (error ? { state: 'failed', error } : null);
+    const active = this.active.get(id);
+    return (active?.historical ? undefined : active?.info) ?? (error ? { state: 'failed', error } : null);
   }
 
   clearLostHandoff(id: string) {
@@ -279,10 +282,10 @@ export class Handoff {
 
   failHandoff(id: string, active: ActiveHandoff, error: string): void {
     if (active.record?.state === 'delivered' && this.active.get(id) === active) {
-      this.lost.set(id, error);
+      if (!active.historical) this.lost.set(id, error);
       try {
         const failed = this.p.dual.local.handoffs.confirmationFailed(active.record, error);
-        if (failed) this.notice(failed, false);
+        if (failed && !active.historical) this.notice(failed, false);
       } catch (cause) { this.p.coordinator.recovery.backgroundFailure(id, cause); }
     }
     this.endHandoff(id, active, { state: 'failed', error });
@@ -452,7 +455,7 @@ export class Handoff {
         if (saved.state !== 'done') {
           active.record = saved;
           active.finishing = undefined;
-          this.notice(saved, false);
+          if (!active.historical) this.notice(saved, false);
           return this.failHandoff(id, active, '交接已中断，请重新发起');
         }
       }

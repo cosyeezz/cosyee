@@ -567,15 +567,15 @@ it('查看已落盘而提醒尚未记账时断电，不重新点亮', async () =
 it('历史中断只显示最近一条，创建先后及同毫秒均确定', async () => {
   let h = boot();
   const s = h.dual.local.handoffs, db = s['db'];
-  const cases = [true, false].flatMap(newer => [true, false].map(tie => {
+  const cases = [true, false].flatMap(first => [1, 2, 3].map(time => {
     const id = randomUUID();
     const stop = () => s.failWriting(s.begin(id, 'stop'), 'interrupted');
-    if (newer) stop();
+    if (first) stop();
     const saved = s.prepare(s.begin(id, 'success'), 'note', target, 't')!;
     accepted(h, saved);
-    if (!newer) s.interruptLegacy(id, false, () => {});
-    db.prepare("UPDATE handoffs SET created_at=CASE WHEN state='interrupted' THEN ? ELSE 2 END WHERE s=?").run(tie ? 2 : newer ? 1 : 3, id);
-    return { id, newer };
+    if (!first) s.interruptLegacy(id, false, () => {});
+    db.prepare("UPDATE handoffs SET created_at=CASE WHEN state='interrupted' THEN ? ELSE 2 END WHERE s=?").run(time, id);
+    return { id, newer: time === 2 ? first : time < 2 };
   }));
   for (let round = 0; round < 2; round++) {
     for (const { id } of cases) h.manager['cwdOf'].set(id, h.cwd);
