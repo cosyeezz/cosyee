@@ -132,6 +132,21 @@ it.each(['放行', '中断', '整理'] as const)('开闸后%s读到损坏数据�
   await chat(h);
 });
 
+it('开闸后放行读库失败仍抛出，不误隔离，同宿主重试成功', async () => {
+  const h = boot();
+  await normal(h);
+  const recovery = h.manager.coordinator.recovery;
+  await recovery.openMailbox();
+  recovery.externalRecovery.add(source);
+  const get = h.store.get.bind(h.store);
+  const read = vi.spyOn(h.store, 'get').mockImplementation(id => { if (id === source) throw Error('disk'); return get(id); });
+  await expect(h.mainMailbox.start()).rejects.toThrow('disk');
+  expect(h.dual.local.mailbox.isIsolated(source)).toBe(false);
+  read.mockRestore();
+  await h.mainMailbox.start();
+  await chat(h);
+});
+
 it('开闸后交接更新失败仍抛出，同宿主重试放行', async () => {
   const h = boot();
   await normal(h);
