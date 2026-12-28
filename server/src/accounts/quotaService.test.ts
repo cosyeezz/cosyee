@@ -217,7 +217,7 @@ it('Agy VM 未登记身份且无绑定时只显示历史', () => {
   expect(quotaAdviceUntil(accounts.quotaSource(target)!.row.quota)).toBeNull();
 });
 
-it('CodeBuddy 退出标志即时撤销双端积分建议', () => {
+it.each(['.logged-out', '.logout-origin.json'])('CodeBuddy 退出标志 %s 即时撤销双端积分建议', marker => {
   const { db, accounts, service } = fixture();
   const target = { family: 'codebuddy', id: 'cb01' } as const;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-cb-bind-')), at = Date.now();
@@ -230,8 +230,8 @@ it('CodeBuddy 退出标志即时撤销双端积分建议', () => {
     credits: { credits: 73, total: 100, used: 27, at, groups: [] }, quotaBinding: quotaBinding(db.get(target)!) } }]);
   const pick = () => suggestSessionAccount('other', 'codebuddy', undefined, [{ backend: 'codebuddy', id: target.id }], () => ({}), k => service.peek(k));
   expect(pick()?.remainPct).toBe(73);
-  fs.writeFileSync(file + '.logged-out', '{}');
-  expect(readAccountCred(dir).loggedIn).toBe(false);
+  fs.writeFileSync(file + marker, '{}');
+  if (marker === '.logged-out') expect(readAccountCred(dir).loggedIn).toBe(false);
   expect(pick()).toBeNull();
   expect(quotaAdviceUntil(accounts.quotaSource(target)!.row.credits, true)).toBeNull();
 });

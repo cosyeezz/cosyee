@@ -3,7 +3,7 @@ import path from 'node:path';
 import { claudeIdentityHash } from '../account.js';
 import { baseClaudeHome, codexDefaultAccountHome } from '../paths.js';
 import { API_FILE } from './api-config.js';
-import { credFileIn } from './codebuddy-env.js';
+import { CODEBUDDY_LOGGED_OUT_MARKERS, credFileIn } from './codebuddy-env.js';
 import { outsideHost } from './isolated.js';
 import type { AccountRecord } from './database.js';
 
@@ -32,7 +32,16 @@ const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undef
     if (!dir && outsideHost(home)) return;
     return home ? stamp(path.join(home, 'auth.json')) : undefined;
   },
-  codebuddy: ({ dir }) => dir ? stamp(credFileIn(dir)) : undefined,
+  codebuddy({ dir }) {
+    if (!dir) return;
+    const file = credFileIn(dir);
+    try {
+      for (const marker of CODEBUDDY_LOGGED_OUT_MARKERS) {
+        if (fs.lstatSync(path.join(path.dirname(file), marker), { throwIfNoEntry: false })) return;
+      }
+      return stamp(file);
+    } catch { return; }
+  },
 };
 
 export function quotaBinding(row: Origin) {
