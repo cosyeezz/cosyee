@@ -11,6 +11,7 @@ import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
   normalizeDir, pathKey,
 } from '../paths.js';
+import { quotaBinding } from './quota-binding.js';
 import { AccountCollector, type AccountCollectorDeps, type ClaudeQuotaRunner, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
@@ -74,6 +75,8 @@ const roots = {
 };
 const token = ({ family, id }: AccountKey) => `${family}:${id}`;
 type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 'removedAt' | 'identityHash'> & {
+  binding?: string;
+  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api'>;
   kiro: boolean; hidden: boolean; observing?: AbortSignal; localChanged?: boolean;
 };
 type Sample = { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
@@ -289,8 +292,18 @@ export class AccountService implements AccountSnapshots {
     const tag = token(key);
     const old = this.targets.get(tag);
     // 同代改名、分组及观测提交不触发登录读取或重新检查 CLI。
-    if (removedAt === null && generation === old?.generation && disabled === old.disabled) return;
-    const target = { ...key, generation, disabled, removedAt, identityHash: row.identityHash,
+    const binding = row.observation?.quotaBinding;
+    const origin = binding ? { family, id, dir: row.dir, api: row.api } : undefined;
+    if (removedAt === null && generation === old?.generation && disabled === old.disabled) {
+      old.binding = binding;
+      old.origin = origin;
+      // 在提交栈外复核，覆盖采样后、增量投影期间发生的改写。
+      if (binding && !fullSample(row.observation!).sample.bindingLost) queueMicrotask(() => {
+        if (this.available() && this.targets.get(tag) === old && old.binding === binding) this.verifyBinding(row);
+      });
+      return;
+    }
+    const target = { ...key, generation, disabled, removedAt, binding, origin, identityHash: row.identityHash,
       kiro: row.api?.kind === 'kiro', hidden: row.hiddenIdentity !== undefined };
     if (removedAt !== null) this.targets.delete(tag);
     else this.targets.set(tag, target);
@@ -322,16 +335,20 @@ export class AccountService implements AccountSnapshots {
 
   previousUsage(key: AccountKey) { return this.ready().previousUsage(key); }
 
+  private verifyBinding({ family, id, generation }: Pick<AccountRecord, 'family' | 'id' | 'generation'>) {
+    const key = { family, id };
+    const target = this.targets.get(token(key));
+    if (!target?.origin || generation !== target.generation) return;
+    const row = this.ready().view(key);
+    if (!row || fullSample(row).sample.bindingLost || quotaBinding(target.origin) === target.binding) return;
+    this.deps.db.write([{ op: 'observe', key: { family, id }, generation, value: { at: Date.now(), quotaBinding: null } }]);
+  }
+
   quotaSource(key: AccountKey, forAdvice = false) {
     if (!this.available()) return;
     const target = this.targets.get(token(key));
+    if (forAdvice && target) this.verifyBinding(target);
     const row = this.ready().view(key);
-    // 外部换号可能早于数据库换代。只在推荐时查原址，未登记身份的旧账号仍可读。
-    if (forAdvice && target?.identityHash && row?.family === claude.family && !row.api && !row.kiro && !row.codebuddy) {
-      try {
-        if (this.deps.sources.claude.currentUsageGeneration?.(key.id) !== target.generation) return;
-      } catch { return; }
-    }
     if (target && row) return { row, generation: target.generation, epoch: target as object };
   }
 
@@ -351,6 +368,7 @@ export class AccountService implements AccountSnapshots {
     };
     const before = current();
     if (!before) return false;
+    this.verifyBinding(before);
     assertAccountAvailable(db, key);
     const lease = acquireAccountUse(db, key, 'collection');
     // 和启动播种一样，隐藏的本机账号只能核对原址身份，绝不允许探额度。
@@ -384,7 +402,7 @@ export class AccountService implements AccountSnapshots {
       // DSH 仅首次播种登录；钱包请求自身核对凭据和身份哈希。
       if (!observed && !wallet && (!('observeStatus' in source) || seed)) return offline();
       const { sample, at: fullAt } = fullSample(o);
-      if (!immediate && !manual && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
+      if (!immediate && !manual && !sample.bindingLost && sample.status === 'ok' && fullAt !== null && Date.now() - fullAt < 180_000) {
         return !('observeStatus' in source) || !!row.api || this.subscriptionCurrent(row);
       }
       if ('observeStatus' in source) {
@@ -435,6 +453,7 @@ export class AccountService implements AccountSnapshots {
     const { family, id, generation } = key;
     try {
       if (signal.aborted || !this.available() || this.deps.sources[family].isLoggingIn(id)) return;
+      this.verifyBinding(key);
       assertAccountAvailable(this.deps.db, key);
       const lease = acquireAccountUse(this.deps.db, key, 'collection');
       // 唯一例外：不可清理的隐藏 default 只允许本族在本地核对是否换号。
@@ -592,6 +611,7 @@ export class AccountService implements AccountSnapshots {
 
   noteUsage(id: string, info: UsageInfo, generation?: number): void {
     const row = this.current(id, generation);
+    if (row) this.verifyBinding(row);
     if (!row || row.api || info.at < row.createdAt || !this.subscriptionCurrent(row)) return;
     this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation: row.generation,
       value: { at: info.at, partialQuota: true, quota: { kind: 'claude', info } } }]);
@@ -603,6 +623,7 @@ export class AccountService implements AccountSnapshots {
     const isolated = familyHasVmDirectory(row.family, row.dir);
     // 没有发出请求，不记成失败，保留原来的额度
     if (!isolated && this.deps.hostBlocked?.(id)) return null;
+    const binding = quotaBinding(row);
     let quota: Sample | undefined;
     try {
       if (row.api?.kind === 'kiro') {
@@ -620,10 +641,11 @@ export class AccountService implements AccountSnapshots {
     if (!quota && isolated) return null;
     const current = this.current(id, generation);
     if (!current || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
+    if (binding !== quotaBinding(current)) { this.verifyBinding(current); return null; }
     if (row.api ? current.api?.kind !== 'kiro' : !this.subscriptionCurrent(current)) return null;
     const at = quota?.kind === 'claude' ? quota.info.at : started;
     const committed = this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation,
-      value: quota ? { at, quota } : { at, quotaFailed: true } }]);
+      value: quota ? { at, quota, quotaBinding: binding } : { at, quotaFailed: true } }]);
     if (!committed || !quota || signal.aborted || !this.available()) return null;
     const saved = this.current(id, generation)?.observation?.quota;
     if (saved?.status !== 'ok' || saved.fetchedAt !== at) return null;

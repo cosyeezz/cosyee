@@ -1,5 +1,6 @@
 // WorkBuddy 每日签到服务：持久化状态 + 单账号锁 + 状态节流刷新 + 手动签到 + 自动调度。
 import fs from 'node:fs';
+import { quotaBinding } from '../accounts/quota-binding.js';
 import path from 'node:path';
 import { cosyeeHome } from '../paths.js';
 import { scheduler } from '../scheduler/index.js';
@@ -454,7 +455,9 @@ export class CheckinService {
     signal?: AbortSignal,
   ): Promise<boolean> {
     const { id } = acc;
-    const invalid = () => this.disposed || signal?.aborted || this.offVm(acc) || this.moved(acc) || this.balanceGeneration(id) !== expected;
+    const binding = () => quotaBinding({ family: 'codebuddy', id, dir: acc.dir });
+    const started = binding();
+    const invalid = () => this.disposed || signal?.aborted || this.offVm(acc) || this.moved(acc) || this.balanceGeneration(id) !== expected || binding() !== started;
     if (expected === null || invalid()) return false;
     try {
       const reqOpts = { fetch: this.fetchFor(acc), timeoutMs: this.requestTimeoutMs, signal };

@@ -86,11 +86,9 @@ const orNull = (windows: QuotaWindow[]) => (windows.length ? windows : null);
 
 function selectable(row: AccountSnapshot['rows'][number]) {
   const q = row.unifiedQuota;
-  const quotaUntil = quotaAdviceUntil(row.quota);
-  const creditsUntil = 'credits' in row ? quotaAdviceUntil(row.credits, true) : null;
+  const adviceUntil = 'credits' in row ? quotaAdviceUntil(row.credits, true) : quotaAdviceUntil(row.quota);
   const ws: QuotaWindow[] = [];
   for (const w of displayWindows(q)) {
-    const adviceUntil = w.kind === 'credit' ? creditsUntil : quotaUntil;
     if (adviceUntil !== null && !w.unavailableReason) ws.push({ ...w, adviceUntil });
   }
   if (!q.windows.some(w => w.kind === 'credit')) return orNull(ws);

@@ -15,6 +15,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { SharedProbe } from './shared-probe.js';
 import fs from 'node:fs';
+import { quotaBinding } from './quota-binding.js';
 import os from 'node:os';
 import path from 'node:path';
 import type {
@@ -637,7 +638,7 @@ export class CodeBuddyAccounts {
         || (generation !== undefined && generation !== row.generation) || !this.matchesIdentity(row)) return;
     const at = this.now();
     const item = { model: q.model, percent: q.percent, resetAt: q.resetAt, at };
-    this.db.write([{ op: 'observe', key, generation: row.generation, value: { at, quota: [item] } }]);
+    this.db.write([{ op: 'observe', key, generation: row.generation, value: { at, partialQuota: true, quota: [item] } }]);
     if (this.quotaChanged(row)) this.deps.onChanged?.();
   }
 
@@ -664,7 +665,7 @@ export class CodeBuddyAccounts {
       const current = this.db.get(key);
       if (!current || current.disabled || current.removedAt !== null || current.generation !== row.generation
           || current.dir !== row.dir || current.identityHash !== row.identityHash || !this.matchesIdentity(current)) return false;
-      this.db.write([{ op: 'observe', key, generation: row.generation, value: { at: t, quota: found } }]);
+      this.db.write([{ op: 'observe', key, generation: row.generation, value: { at: t, partialQuota: true, quota: found } }]);
       return this.quotaChanged(row);
     } catch {
       return false;
@@ -683,9 +684,10 @@ export class CodeBuddyAccounts {
   observeBalance(id: string, generation: number, at: number, credits?: CodeBuddyCredits): boolean {
     if (this.balanceGeneration(id) !== generation) return false;
     const key = { family: 'codebuddy' as const, id };
-    const prior = this.db.get(key)?.observation?.credits;
+    const row = this.db.get(key)!;
+    const prior = row.observation?.credits;
     if ((prior?.checkedAt ?? -1) >= at) return false;
-    this.db.write([{ op: 'observe', key, generation, value: credits ? { at, credits } : { at, creditsFailed: true } }]);
+    this.db.write([{ op: 'observe', key, generation, value: credits ? { at, credits, quotaBinding: quotaBinding(row) } : { at, creditsFailed: true } }]);
     const sample = this.db.get(key)?.observation?.credits;
     return sample?.checkedAt === at && (!credits || sample.fetchedAt === at);
   }

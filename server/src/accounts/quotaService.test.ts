@@ -1,7 +1,10 @@
 import path from 'node:path';
 import os from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { UsageInfo } from '@cosyee/shared';
+import fs from 'node:fs';
+import { quotaAdviceUntil, type UsageInfo } from '@cosyee/shared';
+import { Accounts } from './index.js';
+import { StateStore } from '../workspaces.js';
 import { Scheduler } from '../scheduler/engine.js';
 import { fetchVmQuota, fetchIsolatedClaudeQuota, type VmQuotaBridge } from '../usage.js';
 import { AccountService } from './account-service.js';
@@ -27,6 +30,67 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
   vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers();
 });
+it.each(['同时换', '只换凭据', '只换身份', '采集中换', '投影中换', '续期'])('真实订阅原址%s：历史可见，两端停荐直到完整重采', async mode => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-quota-bind-'));
+  for (const name of ['COSYEE_HOME', 'COSYEE_ACCOUNTS_DIR', 'CLAUDE_CONFIG_DIR', 'HOME', 'USERPROFILE']) vi.stubEnv(name, path.join(root, name));
+  vi.stubEnv('PATH', root);
+  const store = new StateStore(path.join(root, 'state.json'));
+  await store.load();
+  const db = store.accountDb;
+  const scheduler = new Scheduler();
+  const main = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {}, resolveClaude: () => null });
+  const dir = path.join(process.env.COSYEE_ACCOUNTS_DIR!, key.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const identity = (id: string) => fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: id } }));
+  const credential = (n: string) => fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'synthetic-only-' + n } }));
+  identity('first'); credential('1');
+  db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+  let change = false, pushed = false;
+  const replace = () => {
+    change = false;
+    if (mode === '同时换' || mode === '只换身份') identity('second');
+    if (mode !== '只换身份') credential('22');
+  };
+  const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
+  const accounts = new AccountService({ db, scheduler, occupied: () => false,
+    running: () => { if (change && mode === '投影中换') replace(); return 0; },
+    broadcast: m => { if (m.delta.upserts.some(a => a.id === key.id && quotaAdviceUntil(a.quota) === null)) pushed = true; },
+    families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
+    sources: { claude: main, agy: source, codex: source, pi: source, codebuddy: source, dsh: source },
+    usage: async () => { if (change && mode === '采集中换') replace(); return sample(Date.now()); },
+    record: () => {}, balance: async () => null, cleanupKiro: async () => 'retry' });
+  cleanup.push(async () => {
+    accounts.stop(); await scheduler.shutdown(); main.dispose(); store.closeAccounts();
+    expect(path.dirname(root)).toBe(path.resolve(os.tmpdir()));
+    expect(path.basename(root)).toMatch(/^cosyee-quota-bind-/);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const quota = new QuotaService(accounts, Date.now);
+  await vi.waitFor(() => expect(db.get(key)?.generation).toBe(2));
+  const collect = () => accounts.collectQuota(key, 2, true);
+  expect(await collect()).toBe(true);
+  const web = () => quotaAdviceUntil(accounts.snapshot().rows.find(a => a.id === key.id)!.quota);
+  expect(web()).not.toBeNull();
+  expect(quota.peek(key).querySucceeded).toBe(true);
+  pushed = false; change = true;
+  if (mode === '采集中换') { await new Promise(r => setTimeout(r, 5)); await collect(); }
+  else if (mode === '投影中换') db.write([{ op: 'patch', key, patch: { label: 'changed' } }]);
+  else replace();
+  expect(change).toBe(false);
+  if (mode === '投影中换') { await Promise.resolve(); expect(pushed).toBe(true); }
+  if (mode === '续期') accounts.noteUsage(key.id, sample(Date.now()), 2);
+  expect(quota.peek(key).querySucceeded).toBe(false);
+  expect(web()).toBeNull();
+  expect(quota.peek(key).windows.length).toBeGreaterThan(0);
+  expect(pushed).toBe(true);
+  if (mode === '续期') {
+    await new Promise(r => setTimeout(r, 5));
+    expect(await collect()).toBe(true);
+    expect(web()).not.toBeNull();
+    expect(quota.peek(key).querySucceeded).toBe(true);
+  }
+});
+
 function fixture(vm = false) {
   const root = path.join(os.tmpdir(), 'cosyee-quota-synthetic');
   vi.stubEnv('COSYEE_HOME', root);
@@ -77,7 +141,7 @@ it('Kiro 主会话与委派轮末共用 Claude 账号键，十次通知只查询
   expect(balance).toHaveBeenCalledTimes(2);
 });
 
-it('peek 仅对已登记订阅复核代次，原址换号或失证隐藏旧额度，恢复后可读', () => {
+it('旧库已登记身份但没有采样绑定：仅展示历史，不因当前代次相同而恢复推荐', () => {
   const { db, service, accounts, claude, at } = fixture();
   const current = vi.fn<() => number | undefined>(() => undefined);
   Object.assign(claude, { currentUsageGeneration: current });
@@ -86,10 +150,12 @@ it('peek 仅对已登记订阅复核代次，原址换号或失证隐藏旧额�
   db.write([{ op: 'observe', key, generation: 2, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
   accounts.snapshot();
   expect(current).not.toHaveBeenCalled();
-  current.mockReturnValueOnce(2).mockReturnValueOnce(3).mockReturnValueOnce(undefined).mockReturnValueOnce(2);
-  expect(service.peek(key).sampledAt).toBe(at);
-  for (let i = 0; i < 2; i++) expect.soft(service.peek(key)).toMatchObject({ windows: [], sampledAt: null, querySucceeded: false });
-  expect(service.peek(key).sampledAt).toBe(at);
+  for (const generation of [2, 3, undefined, 2]) {
+    current.mockReturnValue(generation);
+    expect(service.peek(key)).toMatchObject({ sampledAt: at, querySucceeded: false });
+    expect(service.peek(key).windows.length).toBeGreaterThan(0);
+    expect(accounts.quotaSource(key)?.row.quota).toMatchObject({ bindingLost: true });
+  }
 });
 
 it('完整样本满十五分钟不再推荐，保留历史窗口', () => {

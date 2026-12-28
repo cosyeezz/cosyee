@@ -31,6 +31,8 @@ export type AccountQuota = {
   fullAt?: number | null;
   /** 完整查询失败后保留，直到下一次完整成功。 */
   fullFailureAt?: number;
+  /** 原址已变，历史窗口只供展示。 */
+  bindingLost?: true;
 } & (
   | { status: 'unknown' | 'unavailable' | 'failed'; fetchedAt: null }
   | { status: 'ok' | 'expired' | 'resetPending' | 'failed'; fetchedAt: number }
@@ -40,7 +42,7 @@ export const QUOTA_SAMPLE_TTL_MS = 15 * 60_000;
 
 /** 可参与换号建议的截止时间；局部事件不能证明完整查询成功。积分没有局部更新。 */
 export function quotaAdviceUntil(sample: AccountQuota, credits = false): number | null {
-  if (sample.status !== 'ok' && sample.status !== 'resetPending') return null;
+  if (sample.bindingLost || (sample.status !== 'ok' && sample.status !== 'resetPending')) return null;
   const full = credits ? sample.fetchedAt : sample.fullAt;
   if (full == null || (sample.fullFailureAt ?? -1) >= full) return null;
   return full + QUOTA_SAMPLE_TTL_MS;

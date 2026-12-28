@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { quotaRejected, type CodexQuota, type CodexQuotaGroup, type CodexQuotaWindow } from '@cosyee/shared';
+import { quotaRejected, sameQuotaCycle, type CodexQuota, type CodexQuotaGroup, type CodexQuotaWindow } from '@cosyee/shared';
 import { hashEmail, lstat } from './fs.js';
 
 export const CODEX_AUTH_FILE = 'auth.json';
@@ -99,6 +99,13 @@ export function parseCodexRateLimits(raw: unknown, at: number = Date.now()): Cod
   };
 }
 
+function pushedWindow(old: CodexQuotaWindow | null | undefined, next: CodexQuotaWindow | null) {
+  if (!next) return old ?? null;
+  if (old?.resetsAt != null && next.resetsAt != null && next.resetsAt < old.resetsAt
+    && !sameQuotaCycle(next.resetsAt, old.resetsAt)) return old;
+  return next;
+}
+
 /**
  * 把滚动推送（account/rateLimits/updated）合并到已有限额缓存：
  * 按 limitId 替换/追加组，不清空未出现在本次推送里的其它组与已有 planType。
@@ -114,8 +121,8 @@ export function mergeCodexQuota(prev: CodexQuota | null, update: unknown, at: nu
     map.set(g.limitId, {
       limitId: g.limitId,
       ...(g.limitName ?? old?.limitName ? { limitName: g.limitName ?? old?.limitName } : {}),
-      primary: g.primary ?? old?.primary ?? null,
-      secondary: g.secondary ?? old?.secondary ?? null,
+      primary: pushedWindow(old?.primary, g.primary),
+      secondary: pushedWindow(old?.secondary, g.secondary),
     });
   }
   return {

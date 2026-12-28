@@ -59,6 +59,23 @@ describe('useEngineAccountLists', () => {
     }
   });
 
+  it('原址失效立即取消推荐，CodeBuddy 局部模型不能绕过积分失效', () => {
+    const at = Date.now();
+    const ok = { status: 'ok' as const, checkedAt: at, fetchedAt: at, fullAt: at };
+    const lost = { ...ok, bindingLost: true as const };
+    const w = { key: 'cb:m', kind: 'scoped' as const, label: 'm', usedPercent: 12, sampledAt: at, resetsAt: null,
+      severity: 'normal' as const, rejected: false, unavailableReason: null };
+    const out = lists([
+      { ...common('a'), family: 'claude', name: 'a', subscribedAt: null, quota: lost,
+        unifiedQuota: { family: 'claude', windows: [w], sampledAt: at, unavailableReason: null } },
+      { ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: ok, credits: lost,
+        unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null, windows: [w, { ...w, kind: 'credit', key: 'cr:total' }] } },
+    ]);
+    for (const quota of [out.claude?.quotas?.a, out.codebuddy?.quotas?.b]) {
+      expect(recommendAccount([{ id: 'other', quota }], null)).toBeNull();
+    }
+  });
+
   it('完整失败后局部成功不恢复推荐，重新完整成功后只在有效期内推荐', () => {
     const at = Date.now();
     const window = { key: 'weekly', kind: 'weekly' as const, label: '本周', usedPercent: 42, sampledAt: at, resetsAt: null,

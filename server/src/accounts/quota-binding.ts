@@ -1,0 +1,36 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { baseClaudeHome, claudeJsonPath, codexDefaultAccountHome } from '../paths.js';
+import { API_FILE } from './api-config.js';
+import { credFileIn } from './codebuddy-env.js';
+import type { AccountRecord } from './database.js';
+
+// 只在采集和核验边界读元数据。改写即失效，不区分续期与换号。
+function stamp(file: string): string | undefined {
+  try {
+    const s = fs.statSync(file, { bigint: true });
+    if (s.isFile() && s.size > 0n) return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch { /* 缺证不能沿用旧样本 */ }
+}
+
+type Origin = Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api'>;
+const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undefined>> = {
+  claude({ id, dir, api }) {
+    if (api) return api.kind === 'kiro' && dir ? stamp(path.join(dir, API_FILE)) : undefined;
+    if (id !== 'default' && !dir) return;
+    const home = id === 'default' ? null : dir;
+    const credential = stamp(path.join(home ?? baseClaudeHome(), '.credentials.json'));
+    const identity = stamp(claudeJsonPath(home));
+    return credential && identity ? `${credential}/${identity}` : undefined;
+  },
+  agy: ({ dir }) => dir ? stamp(path.join(dir, 'antigravity-oauth-token')) : undefined,
+  codex({ id, dir }) {
+    const home = dir ?? (id === 'default' ? codexDefaultAccountHome() : null);
+    return home ? stamp(path.join(home, 'auth.json')) : undefined;
+  },
+  codebuddy: ({ dir }) => dir ? stamp(credFileIn(dir)) : undefined,
+};
+
+export function quotaBinding(row: Origin) {
+  return bindings[row.family]?.(row);
+}

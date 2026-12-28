@@ -27,6 +27,7 @@ export interface ObservationSample extends Profile {
   quotaFailed?: boolean;
   /** 事件或推送只带部分窗口，不推进完整采集时间。 */
   partialQuota?: boolean;
+  quotaBinding?: string | null;
   walletCredential?: string | null;
   creditsFailed?: boolean;
   lastTest?: LastTest;
@@ -37,6 +38,7 @@ export interface AccountObservation extends Profile {
   login: AccountLoginState;
   quota: Sample;
   // 仅供管理器核验，不放入对外的 quota。
+  quotaBinding?: string;
   walletCredential?: string;
   fullFailureAt?: number;
   credits?: Sample<CodeBuddyCredits>;
@@ -136,6 +138,7 @@ function copy(old: AccountObservation): AccountObservation {
     } else if (old[key] !== undefined) next[key] = old[key];
   }
   if (old.walletCredential) next.walletCredential = old.walletCredential;
+  if (old.quotaBinding) next.quotaBinding = old.quotaBinding;
   if (old.fullFailureAt !== undefined) next.fullFailureAt = old.fullFailureAt;
   if (old.profileAt) next.profileAt = old.profileAt;
   if (old.credits) next.credits = old.credits;
@@ -211,6 +214,16 @@ export function mergeObservation(
     next.credits = update(old.credits, at, () =>
       sample.creditsFailed || sample.credits == null ? undefined : parseCredits(sample.credits),
     );
+  }
+  const channel = next.credits ? 'credits' : 'quota';
+  const latest = next[channel]!;
+  if (latest !== old[channel] && latest.status === 'ok' && (next.credits || !sample.partialQuota)) {
+    if (sample.quotaBinding) next.quotaBinding = sample.quotaBinding;
+    else delete next.quotaBinding;
+  } else if (sample.quotaBinding === null || old[channel]?.bindingLost) {
+    if (next.credits) {
+      if (!next.credits.bindingLost) next.credits = { ...next.credits, bindingLost: true };
+    } else if (!next.quota.bindingLost) next.quota = { ...next.quota, bindingLost: true };
   }
   // 调用方已复核当前凭据及代次，明确异身份的撤销不能被回拨前的时间戳挡住。
   if (sample.walletCredential === null) delete next.walletCredential;

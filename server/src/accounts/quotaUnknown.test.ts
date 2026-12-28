@@ -25,6 +25,15 @@ it('Agy 本机和 VM、Codex RPC 和推送保留无百分比拒绝，不回填�
   }
 });
 
+it('Codex 迟到推送只忽略旧周期窗口，完整读可改回', () => {
+  const old = parseCodexRateLimits({ rateLimits: { primary: { rejected: true, resetsAt: 100 } } }, 1);
+  const update = { rateLimits: { primary: { usedPercent: 10, resetsAt: 69 }, secondary: { usedPercent: 30 } } };
+  expect(mergeCodexQuota(old, update, 2)?.groups[0]).toMatchObject({
+    primary: { rejected: true, resetsAt: 100000 }, secondary: { usedPercent: 30 },
+  });
+  expect(parseCodexRateLimits(update, 2)?.groups[0].primary?.resetsAt).toBe(69000);
+});
+
 it('Agy 和 Codex 窗口显式拒绝经解析、观测白名单与统一投影仍可辨认', () => {
   const local = parseQuota({ response: { groups: [{ displayName: 'g', buckets: [{ window: '5h', remainingFraction: 0.58, status: 'rejected' }] }] } }, 1)!;
   const vm = quotaInfoToAgy({ account: { machine: 'local', type: 'agy', accountId: 'a' }, asOf: 1,

@@ -72,6 +72,7 @@ function quotaState<T>(source: Sample<T>, value: T | null): Sample<T> {
   if (value !== null && fetchedAt !== undefined) {
     const status = choice(source.status, 'ok', 'expired', 'resetPending', 'failed') ?? 'failed';
     return { status, checkedAt, fetchedAt, value,
+      ...(source.bindingLost === true && { bindingLost: true }),
       ...(source.fullAt !== undefined && { fullAt: natural(source.fullAt) ?? null }) };
   }
   const status = choice(source?.status, 'unavailable', 'failed', 'unknown') ?? 'unknown';
@@ -79,7 +80,7 @@ function quotaState<T>(source: Sample<T>, value: T | null): Sample<T> {
 }
 
 // 仅在行进入索引时复用采集白名单，保留各通道原来的时间和失败标记。
-function cleanObservation(family: AccountFamily, o: AccountObservation): AccountObservation {
+function cleanObservation(family: AccountFamily, o: AccountObservation, registered: boolean): AccountObservation {
   const clean = mergeObservation(family, undefined, {
     at: Math.max(natural(o.quota?.fetchedAt) ?? 0, natural(o.credits?.fetchedAt) ?? 0),
     quota: o.quota?.value ?? undefined, credits: o.credits?.value ?? undefined,
@@ -98,6 +99,11 @@ function cleanObservation(family: AccountFamily, o: AccountObservation): Account
     if (natural(o.fullFailureAt) !== undefined) clean.quota.fullFailureAt = o.fullFailureAt;
   }
   if (clean.credits && o.credits) clean.credits = quotaState(o.credits, clean.credits.value);
+  // 旧库登记过身份但无法证明采样时的凭据，只展示历史。
+  if (registered && !o.quotaBinding && !accountSource(family).wallet) {
+    const sample = clean.credits ?? clean.quota;
+    if (sample.fetchedAt !== null) sample.bindingLost = true;
+  }
   return clean;
 }
 
@@ -120,7 +126,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
     provider: text(a.provider, 64) ?? '', authType: choice(a.authType, 'apiKey', 'custom', 'oauth') ?? 'custom',
     source: choice(a.source, 'browser', 'importLocal'),
     api: a.family === ACCOUNT_KIND_FAMILY.api && a.api ? cleanApi(a.api) : undefined,
-    observation: a.observation ? cleanObservation(a.family, a.observation) : undefined,
+    observation: a.observation ? cleanObservation(a.family, a.observation, !!a.identityHash) : undefined,
   };
 }
 

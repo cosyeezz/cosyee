@@ -20,6 +20,7 @@ import { type Json, LineSplitter } from '../engine/shared/jsonLines.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import type { AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
+import { quotaBinding } from './quota-binding.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './agy-env.js';
 import { agyQuotaToSnapshot, type AgyTestResult } from './agy-reset-probe.js';
@@ -856,9 +857,10 @@ export class AgyAccounts {
   private async refreshVm(id: string, dir: string, g: number, signal: AbortSignal, manual: boolean): Promise<boolean> {
     const at = this.now();
     const current = this.captureAccount(id);
+    const binding = quotaBinding({ family: 'agy', id, dir });
     try {
       const quota = await this.deps.vmQuota?.(id, signal, manual);
-      return !!quota && !signal.aborted && this.applyStatus(id, dir, g, at, current, { ok: true, quota }, 'snapshot');
+      return !!quota && !signal.aborted && this.applyStatus(id, dir, g, at, current, binding, { ok: true, quota }, 'snapshot');
     } catch { return false; }
   }
 
@@ -869,12 +871,14 @@ export class AgyAccounts {
     g: number,
     started: number,
     current: () => boolean,
+    binding: string | undefined,
     res: { ok: boolean; plan?: string | null; email?: string | null; quota?: AgyQuota | null },
     source: 'probe' | 'snapshot' = 'probe',
   ): boolean {
     if (!current()) return false;
     const row = this.available(id, g);
     if (!row || row.dir !== dir || (row.observation?.quota.checkedAt ?? -1) >= started) return false;
+    if (binding !== quotaBinding(row)) return false;
     if (res.quota && (row.observation?.quota.fetchedAt ?? -1) >= res.quota.at) return false;
     const tokenEmail = this.taskEmail(dir);
     if (tokenEmail === undefined) return false;
@@ -891,7 +895,7 @@ export class AgyAccounts {
     if (!row.disabled) {
       const key = { family: 'agy', id } as const;
       const value: ObservationSample = {
-        at: now, quota: res.quota ?? undefined, quotaFailed: !res.quota,
+        at: now, quotaBinding: binding, quota: res.quota ?? undefined, quotaFailed: !res.quota,
         email: tokenEmail ?? res.email ?? undefined, plan: res.plan ?? undefined,
       };
       if (res.ok) value.login = { status: 'loggedIn' };
@@ -984,17 +988,18 @@ export class AgyAccounts {
     if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
     const current = this.captureAccount(id);
+    const binding = quotaBinding({ family: 'agy', id, dir });
     const p = (async () => {
       const pids = this.deps.livePids?.(id) ?? [];
       if (pids.length > 0) {
         const st = await this.readLiveStatus(id, g, dir, pids, current, signal);
-        if (!resetAlive || st?.quota) return !signal?.aborted && this.applyStatus(id, dir, g, at, current,
+        if (!resetAlive || st?.quota) return !signal?.aborted && this.applyStatus(id, dir, g, at, current, binding,
           { ok: !!st, email: st?.email, quota: st?.quota }, source);
         if (signal?.aborted || !current() || this.blocked(id)) return false;
       }
       // 读取可能已被常规采集合并，复查关闭只拦新进程，已读到的结果照常入库。
       const res = await this.runProbe(dir, signal, { id, generation: g, current, start: resetAlive });
-      return !signal?.aborted && this.applyStatus(id, dir, g, at, current, res.kind === 'ok'
+      return !signal?.aborted && this.applyStatus(id, dir, g, at, current, binding, res.kind === 'ok'
         ? { ok: true, plan: res.plan, email: res.email, quota: res.quota }
         : { ok: false }, source);
     })().catch(() => false).finally(() => {
@@ -1023,6 +1028,7 @@ export class AgyAccounts {
     if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
     const current = this.captureAccount(id);
+    const binding = quotaBinding({ family: 'agy', id, dir });
     const getPids = (): readonly number[] => (pid !== undefined ? [pid] : (this.deps.livePids?.(id) ?? []));
     const p = (async () => {
       const retry = () => {
@@ -1030,7 +1036,7 @@ export class AgyAccounts {
         return getPids();
       };
       const st = await this.readLiveStatus(id, g, dir, getPids(), current, signal, retryPort ? retry : undefined);
-      return !signal?.aborted && !!st && this.applyStatus(id, dir, g, at, current, { ok: true, email: st.email, quota: st.quota });
+      return !signal?.aborted && !!st && this.applyStatus(id, dir, g, at, current, binding, { ok: true, email: st.email, quota: st.quota });
     })().catch(() => false).finally(() => {
       if (this.probing.get(id)?.promise === p) this.probing.delete(id);
     });

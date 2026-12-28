@@ -56,7 +56,7 @@ export class QuotaService {
   peek(key: AccountKey): Result { return this.read(key, this.accounts.quotaSource(key, true)); }
 
   async get(key: AccountKey, { refresh = false, turn = false, signal }: Options = {}): Promise<Result> {
-    const source = this.accounts.quotaSource(key);
+    const source = this.accounts.quotaSource(key, true);
     const old = this.read(key, source);
     if (!source || source.row.disabled || signal?.aborted || ['unsupported', 'vm_unsupported', 'custom_base_url'].includes(old.unavailableReason ?? '')) return old;
     const { epoch, generation } = source;
@@ -66,7 +66,7 @@ export class QuotaService {
       const failed = this.failed.get(epoch) ?? (sample.status === 'failed' ? sample.checkedAt :
         sample.fullFailureAt);
       if (failed != null && now - failed < QUOTA_RETRY_MS) return old;
-      if (turn ? full !== null && now - full < TURN : !old.stale) return old;
+      if (turn ? !sample.bindingLost && full !== null && now - full < TURN : !old.stale) return old;
     }
     const work = this.accounts.collectQuota(key, generation, refresh).then(ok => {
       const next = this.accounts.quotaSource(key);

@@ -20,7 +20,7 @@ export type Sample<T = QuotaValue> =
 /** 整帧与增量共用白名单，原始样本只留在观测中。 */
 export function quotaStatus(q: AccountQuota): AccountQuota {
   const { status, checkedAt, fetchedAt, fullAt, fullFailureAt } = q;
-  return { status, checkedAt, fetchedAt, ...(fullAt !== undefined && { fullAt }),
+  return { status, checkedAt, fetchedAt, ...(q.bindingLost && { bindingLost: true }), ...(fullAt !== undefined && { fullAt }),
     ...(fullFailureAt !== undefined && { fullFailureAt }) } as AccountQuota;
 }
 export const unavailableQuota = { status: 'unavailable', value: null, checkedAt: null, fetchedAt: null } as const;
