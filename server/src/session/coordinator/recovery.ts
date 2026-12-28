@@ -34,6 +34,7 @@ export interface RecoveryPorts {
   queue(id: string): void;
   extras(id: string): string[];
   fallback(id: string): SessionConfig;
+  resolveConfig?(id: string, cwd: string): Promise<SessionConfig>;
   send(id: string, cwd: string, text: string, config: SessionConfig): Promise<unknown>;
   acquire(id: string, cwd: string, config: SessionConfig): V2MainEngine;
   dropWriter(id: string, writer: string): void;
@@ -261,7 +262,8 @@ export class Recovery {
       if (!eligible() || !valid()) return false;
     }
     if (cwd) p.cwdOf.set(id, cwd);
-    const config = p.sessionStore.configOf(id);
+    const config = p.sessionStore.configOf(id) ?? (cwd && await p.resolveConfig?.(id, cwd));
+    if (!eligible() || !valid()) return false;
     if (!cwd || !p.dirExists(cwd) || !config) {
       if (valid()) this.fallbackInterrupted(id, reason);
       return false;
@@ -416,7 +418,9 @@ export class Recovery {
       if (!cwd) return false;
       if (!action) return false;
       p.cwdOf.set(id, cwd);
-      const runner = p.acquire(id, cwd, p.sessionStore.configOf(id) ?? p.fallback(id));
+      const config = p.sessionStore.configOf(id) ?? await p.resolveConfig?.(id, cwd) ?? p.fallback(id);
+      if (!same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
+      const runner = p.acquire(id, cwd, config);
       if (!this.canRecover(id, runner)) return false;
       check.settling = true;
       const settled = await runner.settleUnknown(messageId, action).finally(() => { check.settling = false; });

@@ -77,6 +77,7 @@ import { VaultCardStore } from '../vault/cards.js';
 import { abortSessionSecretWaiters } from '../vault/mcp.js';
 import type { VaultService } from '../vault/index.js';
 import { BrowserCardStore } from '../browser/cards.js';
+import { canonicalModel } from '@cosyee/shared';
 import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, ModelEffortMeta, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, type ApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
@@ -1033,7 +1034,11 @@ export class Manager {
     this.coordinator = createCoordinator({
       switches: this.switches, handoffs: this.handoffs,
       config: {
-        read: id => this.sessionConfigOf(id) ?? (this.sessions?.locateSync?.(id) ? this.defaultFallbackConfig(id) : null),
+        read: id => this.sessionConfigOf(id),
+        history: async id => {
+          const cwd = await this.sessions?.findCwd?.(id);
+          return cwd ? this.resolveConfig(id, cwd) : null;
+        },
         engine: id => this.engineIdOf(id),
         models: (id, engine) => {
           if (hasAccountCatalog(engine)) return;
@@ -1067,7 +1072,7 @@ export class Manager {
       send: async ({ sessionId: id, message }, context) => {
         const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
         if (!cwd) throw new HttpError(404, '会话不存在');
-        const config = (context && message.config) ?? this.sessionConfigOf(id) ?? this.defaultFallbackConfig(id);
+        const config = (context && message.config) ?? await this.resolveConfig(id, cwd);
         return this.submitInternal(id, cwd, message.text, config, {
           ...context, msgId: message.messageId, mode: message.mode, origin: message.origin,
           source: message.source, auto: message.auto, machine: message.machine,
@@ -1118,7 +1123,7 @@ export class Manager {
         matches: (id, target) => this.matchesMailbox(id, target),
         unavailable: id => this.stopUnavailableEngine(id),
         error: (id, message) => this.emit(id, { t: 'error', message }), queue: id => this.emitQueue(id),
-        extras: id => this.collectResumeExtras(id), fallback: id => this.defaultFallbackConfig(id),
+        extras: id => this.collectResumeExtras(id), fallback: id => this.effectiveConfig(id), resolveConfig: (id, cwd) => this.resolveConfig(id, cwd),
         send: (id, cwd, text, config) => this.sendInternal(id, cwd, text, config, { source: 'system', resume: true }),
         acquire: (id, cwd, config) => this.recoveryRunner(id, cwd, config),
         dropWriter: (id, writer) => this.handoffs.dropHandoffTurn(id, writer), undelivered: id => this.coordinator.retry.undelivered(id),
@@ -2075,7 +2080,7 @@ export class Manager {
     const use = this.acquireAgentAccount('claude', p.accountId, id);
     if (use === null) return { state: 'unavailable', cause: 'account' };
     try {
-      const config = this.sessionConfigOf(id) ?? this.defaultFallbackConfig(id);
+      const config = await this.resolveConfig(id, cwd);
       await this.sendInternal(id, cwd, p.text, config, { msgId: p.runId, mode: 'later', source: 'system', auto: true, preserveBinding: true, external: 'scheduled' });
     } catch (error) {
       use?.release();
@@ -2168,7 +2173,7 @@ export class Manager {
       cwd = target;
     }
     let config =
-      (creating ? null : (this.sessionStore.configOf(p.toId) ?? null)) ?? this.defaultFallbackConfig(p.toId);
+      (creating ? this.defaultFallbackConfig(p.toId) : await this.resolveConfig(p.toId, cwd));
     if (p.strictAccount) {
       const expected = p.strictAccount;
       const current = this.acquireAgentAccount('claude', expected.accountId, p.toId);
@@ -2374,6 +2379,18 @@ export class Manager {
   }
 
   /** 按会话当前引擎生成兜底配置，避免非 Claude 会话拿到 Claude 的 sonnet */
+  effectiveConfig(id: string, lastModel?: string): SessionConfig {
+    const saved = this.sessionConfigOf(id);
+    if (saved) return saved;
+    const defaults = this.defaultFallbackConfig(id);
+    const model = defaults.engine && defaults.engine !== 'claude' ? lastModel : canonicalModel(lastModel);
+    return model && !model.startsWith('<') ? { ...defaults, model } : defaults;
+  }
+
+  private async resolveConfig(id: string, cwd: string): Promise<SessionConfig> {
+    return this.sessionConfigOf(id) ?? this.effectiveConfig(id, await this.sessions?.historyModel?.(id, cwd));
+  }
+
   private defaultFallbackConfig(id: string, fallbackAccountId?: string): SessionConfig {
     if (!this.sessionStore.hasEngineBinding(id)) {
       return this.sessionDefaults() ?? { model: 'sonnet', effort: 'medium' };
@@ -2573,7 +2590,7 @@ export class Manager {
     const id = msg.sessionId;
     const cwd = normalizeDir(msg.cwd);
     this.requireSessionBinding(id);
-    const config = fresh ? this.newSessionConfig(id, { account: msg.account, config: msg.config! }) : this.sessionConfigOf(id) ?? this.defaultFallbackConfig(id);
+    const config = fresh ? this.newSessionConfig(id, { account: msg.account, config: msg.config! }) : this.sessionConfigOf(id);
 
     // 发送者自动订阅，保证收到本轮事件
     let set = this.subs.get(id);
@@ -2595,7 +2612,8 @@ export class Manager {
           });
         }
       }
-      const accepted = this.sendInternal(id, cwd, msg.text, config, { isNew: !!msg.isNew, msgId: messageId, mode: msg.mode });
+      const submit = (resolved: SessionConfig) => this.sendInternal(id, cwd, msg.text, resolved, { isNew: !!msg.isNew, msgId: messageId, mode: msg.mode });
+      const accepted = config ? submit(config) : this.resolveConfig(id, cwd).then(submit);
       return Promise.resolve(accepted).then(result => {
         if (result?.duplicate || this.dual.local.mailbox.sessionError(id)) this.foreground.end(id);
         if (result?.duplicate) return;

@@ -24,8 +24,8 @@ describe('resolveSessionConfig', () => {
   it('服务端记录优先', () => {
     expect(resolveSessionConfig({ config: { model: 'haiku', effort: 'low' }, lastModel: 'claude-opus-5-5' }, DEF)).toEqual({ model: 'haiku', effort: 'low' });
   });
-  it('没有记录：用历史推断的模型 + 全局默认的强度', () => {
-    expect(resolveSessionConfig({ lastModel: 'claude-sonnet-5-5-20260101' }, DEF)).toEqual({ model: 'sonnet', effort: 'high' });
+  it('没有服务端结果时不自行用历史模型覆盖默认值', () => {
+    expect(resolveSessionConfig({ lastModel: 'claude-sonnet-5-5-20260101' }, DEF)).toEqual(DEF);
   });
   it('什么都没有：全局默认', () => {
     expect(resolveSessionConfig(undefined, DEF)).toEqual(DEF);

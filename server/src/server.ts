@@ -643,7 +643,7 @@ async function assembleServer(
     isDeleted: (id) => trash.isDeleted(id),
     isDraft: (id) => manager.isDraft(id),
     pinKind: (id) => pins.kind(id),
-    configOf: (id) => sessionStore.configOf(id),
+    configOf: (id, lastModel) => manager.effectiveConfig(id, lastModel),
     forkSrcOf: (id) => sessionStore.forkOf(id)?.src ?? null,
     repliesOf: (id) => replies.get(id),
     peerOf: (id) => sessionStore.peer(id),

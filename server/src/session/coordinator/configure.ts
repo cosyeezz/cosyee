@@ -5,6 +5,7 @@ import type { CommandResult, ConfigReceipt, SessionPatch } from '../types.js';
 type Settings = Omit<SessionPatch, 'tools'>;
 export interface ConfigPorts {
   read(id: string): SessionConfig | null;
+  history?(id: string): Promise<SessionConfig | null>;
   engine(id: string): MainEngineId;
   models(id: string, engine: MainEngineId): EngineConfigModels | undefined;
   guard(id: string): () => boolean;
@@ -45,7 +46,8 @@ export class Configuration {
     if (invalid) return { status: 'failed', code: invalid === unsupportedResources || invalid === unsupportedPrompt ? 422 : 400, error: invalid };
     const error = this.blocked(id);
     if (error) return { status: 'failed', code: 409, error };
-    const base = this.p.read(id);
+    const stored = this.p.read(id);
+    const base = stored ?? await this.p.history?.(id);
     if (!base) return { status: 'failed', code: 404, error: '会话不存在' };
     const fields: ConfigReceipt['fields'] = {};
     const valid: Settings = {};
@@ -75,7 +77,7 @@ export class Configuration {
       const owns = this.p.guard(id);
       const result = await this.p.live(id, valid, owns);
       if (!owns()) return { status: 'failed', code: 409, error: '会话已关闭或绑定已变更，配置未保存' };
-      const current = this.p.read(id);
+      const current = this.p.read(id) ?? (!stored ? base : null);
       if (!current) return { status: 'failed', code: 404, error: '会话不存在' };
       const next = { ...current };
       for (const key of Object.keys(valid) as (keyof Settings)[]) {

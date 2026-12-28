@@ -12,6 +12,22 @@ import { CONFIG, crashFixture, SID, until, untilTurn, type CrashFixtureOptions }
 
 const key = '11111111-1111-4111-8111-111111111111';
 const original = getProxyReadiness();
+
+it('配置淘汰且无进程时，目录、实际发送和恢复使用同一历史模型', async () => {
+  const { h } = setup();
+  const m = h.manager;
+  const id = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const model = 'claude-sonnet-5-5-20260101';
+  vi.spyOn(m['sessions'], 'historyModel').mockResolvedValue(model);
+  const port = m as unknown as { defaultFallbackConfig: typeof m['defaultFallbackConfig']; sendInternal: typeof m['sendInternal'] };
+  vi.spyOn(port, 'defaultFallbackConfig').mockReturnValue({ model: 'opus', effort: 'medium' });
+  const submit = vi.spyOn(port, 'sendInternal').mockResolvedValue({ duplicate: true });
+  await m['send']({ send() {} }, { t: 'send', sessionId: id, cwd: h.cwd, text: '继续' });
+  expect(submit.mock.calls[0]?.[3]).toEqual({ model: 'sonnet', effort: 'medium' });
+  expect(await m['resolveConfig'](id, h.cwd)).toEqual(m.effectiveConfig(id, model));
+  h.sessionStore.setConfig(id, { model: 'haiku', effort: 'low' });
+  expect(m.effectiveConfig(id, model).model).toBe('haiku');
+});
 let fixture: ReturnType<typeof crashFixture>;
 afterEach(async () => {
   setProxyReadiness(original);

@@ -53,7 +53,7 @@ export interface SessionDeps {
   /** 会话正在进行中的单会话账号切换摘要（无则返回 null） */
   accountSwitchingOf?(id: string): { to: string; since: number } | null;
   /** 会话最近一次使用的配置（发送 / 切换时记下）；没有记录返回 null */
-  configOf?(id: string): SessionConfig | null;
+  configOf?(id: string, lastModel?: string): SessionConfig | null;
   /** 会话记下的回复关系（消息 id → 被回复的原文列表）；没有记录返回 {} */
   repliesOf?(id: string): ReplyMap;
   /** 会话保存的选中翻译译文（消息 id → 译文列表）；没有记录返回 {} */
@@ -151,9 +151,13 @@ class SessionReader {
     };
   }
 
-  /** 会话配置字段：有记录带 config；没有记录时带从会话记录推断的 lastModel */
+  async historyModel(id: string, cwd: string) {
+    return (await this.deps.transcripts.scan(id, cwd))?.model;
+  }
+
+  /** 目录已有扫描结果，不另读历史文件。 */
   private configField(id: string, scan?: Scan): { config?: SessionConfig; lastModel?: string } {
-    const c = this.deps.configOf?.(id);
+    const c = this.deps.configOf?.(id, scan?.model);
     if (c) return { config: { ...c } };
     return scan?.model ? { lastModel: scan.model } : {};
   }
