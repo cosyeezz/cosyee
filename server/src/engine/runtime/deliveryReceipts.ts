@@ -421,7 +421,8 @@ export class DeliveryReceipts {
   private reserved(sessionId: string, attempt?: string) {
     const query = `SELECT r.attempt,r.id,r.total,r.position,o.origin,
         CASE WHEN r.position=0 THEN coalesce(o.payload,i.item) ELSE i.item END AS item,
-        count(*) OVER (PARTITION BY r.s,r.attempt) AS members
+        count(*) OVER (PARTITION BY r.s,r.attempt) AS members,
+        row_number() OVER (PARTITION BY r.s,r.attempt ORDER BY r.position) - 1 AS expected_position
       FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_origins o ON o.s=r.s AND o.attempt=r.attempt
       LEFT JOIN inputs i ON i.s=r.s AND i.id=r.id WHERE r.s=? AND r.state='reserved'`;
@@ -432,7 +433,8 @@ export class DeliveryReceipts {
       const item = inputItem(row.item, row.id);
       const held = (row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item))
         || (row.origin == null && row.total === 1 && (bindingOnly(item) || recoveryMember(item)));
-      if (typeof row.attempt !== 'string' || !row.attempt || row.total !== row.members || (!pending(item) && !held)) {
+      if (typeof row.attempt !== 'string' || !row.attempt || row.total !== row.members
+          || row.position !== row.expected_position || (!pending(item) && !held)) {
         throw new DamagedRecord('未决投递记录不完整');
       }
       return { attempt: row.attempt, item };
