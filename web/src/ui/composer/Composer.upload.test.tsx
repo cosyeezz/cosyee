@@ -167,6 +167,23 @@ describe('会话发送保护', () => {
     expect(readSessionDraft('merge').text).toBe('外部\n本地');
   });
 
+  it('同编号操作交接之后，旧框迟到的组字结束不提交编辑', () => {
+    const writes = new DraftWrites(vi.fn());
+    const m = mount({ sessionKey: 'late-ime', draftWrites: writes });
+    m.pair('both');
+    const [a, b] = m.host.querySelectorAll<HTMLElement>('.cz-composer__editor');
+    act(() => {
+      a.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      a.textContent = '组字';
+      b.focus();
+      writes.restore('late-ime', '恢复');
+    });
+    const track = vi.spyOn(writes, 'track');
+    act(() => { a.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(track).not.toHaveBeenCalled();
+    expect(b.textContent).toBe('组字\n恢复');
+  });
+
   it.each(['compositionstart', 'beforeinput', 'focusin'])('同编号操作前交接：%s', async type => {
     const writes = new DraftWrites(vi.fn());
     const m = mount({ sessionKey: type, draftWrites: writes });
