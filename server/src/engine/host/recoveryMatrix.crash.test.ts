@@ -15,7 +15,7 @@ const intents = {
   rewind: { messageId: 'm', dropTurns: 1 }, handoff: { cwd: 'work', writer: 'writer' },
 };
 const notice = { conversationId: 'c', toolUseId: 'u', resultId: 'r' };
-const legacy = { cwd: 'work', engine: 'claude', accountId: 'a', isNew: true, args: ['legacy', CONFIG, 'm', 'next', 'continue', 'peer', true] };
+const legacy = { cwd: 'work', engine: 'claude', accountId: 'a', isNew: true, args: ['legacy', { ...CONFIG, engine: 'claude' }, 'm', 'next', 'continue', 'peer', true] };
 const parts = [...item.content, { type: 'file', path: 'note' }, { type: 'image', path: 'picture', data: 'AA==' }];
 const input = { ...item, content: parts, state: 'held', heldReason: 'restart', meta: { holdReasons: ['restart'], config: { ...CONFIG, engine: 'claude' } } };
 const columns = {
@@ -167,6 +167,7 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
           expect.soft(row.state, label).toBe('interrupted');
           expect.soft(JSON.parse(String(row.data)), label).toEqual({ error: '交接整理已中断，请重新发起交接。', notified: true });
         } else if (field === 'send') {
+          expect.soft(handoffs['db'].prepare('SELECT 1 FROM inputs WHERE s=?').get(id), label).toBeUndefined();
           expect.soft(mailbox.sessionError(id), label).toContain('会话数据损坏');
           expect.soft(h.state.state.unread[id], label).toBeTruthy();
           expect.soft(handoffs['db'].prepare("SELECT 1 FROM operations WHERE s=? AND kind='send'").get(id), label).toBeTruthy();
@@ -185,6 +186,49 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
     }
   } finally { await recorder.close(); }
 }, 60000);
+
+it('未决扫描不依赖零号：普通与系统头、越界、空位置和缺首多成员', async () => {
+  let h = boot();
+  const db = h.dual.local.handoffs['db'], ids: string[] = [];
+  await queue(h);
+  for (const system of [false, true]) for (const position of [99, null, 1]) {
+    const id = randomUUID();
+    ids.push(id);
+    if (system) db.prepare("INSERT INTO delivery_origins(s,attempt,origin,head,payload) VALUES(?,'a','system','writer',?)").run(id, JSON.stringify(item));
+    else db.prepare("INSERT INTO inputs VALUES(?,'writer',?)").run(id, JSON.stringify(item));
+    db.prepare("INSERT INTO delivery_receipts(s,id,attempt,position,total,state) VALUES(?,'writer','a',?,?,'reserved')").run(id, position, position === 1 ? 2 : 1);
+    if (position === 1) {
+      db.prepare("INSERT INTO inputs VALUES(?,'other',?)").run(id, JSON.stringify({ ...item, messageId: 'other' }));
+      db.prepare("INSERT INTO delivery_receipts(s,id,attempt,position,total,state) VALUES(?,'other','a',2,2,'reserved')").run(id);
+    }
+  }
+  for (let round = 0; round < 2; round++) {
+    const r = h.store.receipts;
+    expect.soft(r.pendingSessions().map(x => x.sessionId).sort()).toEqual(ids.sort());
+    await h.mainMailbox.start();
+    await h.mainMailbox.start();
+    await until(() => f.received().includes('normal'));
+    for (const id of ids) {
+      expect.soft(h.dual.local.mailbox.sessionError(id)).toContain('会话数据损坏');
+      expect.soft(r.hasPending(id, 'a', null)).toBe(true);
+      expect.soft(r.turnOf(id, 'a')).toEqual({ turnId: 'a', steer: false });
+      expect.soft(r.stateOf(id, 'writer')?.state).toBe('reserved');
+    }
+    if (!round) {
+      await h.state.idle();
+      const copy = f.crash();
+      await h.close();
+      h = boot(copy);
+    }
+  }
+});
+
+it('重试头位置损坏不丢未决身份', () => {
+  const h = boot(), db = h.dual.local.handoffs['db'];
+  db.prepare("INSERT INTO delivery_origins(s,attempt,origin,head,retry_token) VALUES(?,'a','retry','writer','token')").run(source);
+  db.prepare("INSERT INTO delivery_receipts(s,id,attempt,position,total,state) VALUES(?,'writer','a',99,1,'reserved')").run(source);
+  expect(h.store.receipts.retryState(source, 'token')).toBe('reserved');
+});
 
 it('重复位置不结清整理回执', async () => {
   const h = boot(), db = h.dual.local.handoffs['db'];
@@ -234,6 +278,51 @@ it('旧发送迁移 SQLite 故障拒绝启动，同宿主排障重试只投一�
     const copy = f.crash();
     await h.close();
     h = boot(copy);
+  }
+});
+
+it.each(['登记返回', '通知落盘', '写完成前'])('%s重新核实原件与回执', async point => {
+  const h = boot(), { handoffs, mailbox } = h.dual.local, flow = h.manager.handoffs;
+  const db = handoffs['db'];
+  const cases = ['消失', '变空', '剩回执'].map(change => {
+    const id = randomUUID();
+    h.manager['cwdOf'].set(id, h.cwd);
+    const saved = handoffs.prepare(handoffs.begin(id, 'r'), 'note', target, 't')!;
+    db.prepare('INSERT INTO inputs VALUES(?,?,?)').run(saved.targetS, saved.messageId, JSON.stringify({ ...item, messageId: saved.messageId }));
+    const jobs = h.manager['jobsFor'](id);
+    const inject = () => {
+      if (change === '变空') db.prepare("UPDATE inputs SET item=json_set(item,'$.content',json('[]')) WHERE s=?").run(saved.targetS);
+      else db.prepare('DELETE FROM inputs WHERE s=?').run(saved.targetS);
+      if (change === '剩回执') accepted(h, saved);
+    };
+    if (point === '通知落盘') {
+      const flush = jobs.flushPersist.bind(jobs);
+      vi.spyOn(jobs, 'flushPersist').mockImplementationOnce(async () => { await flush(); inject(); });
+    }
+    return { id, saved, change, inject, ack: vi.spyOn(jobs, 'ackNotification') };
+  });
+  if (point === '登记返回') {
+    const register = flow['registerTarget'].bind(flow);
+    vi.spyOn(flow as unknown as { registerTarget: typeof register }, 'registerTarget').mockImplementation(async (...params) => {
+      const result = await register(...params);
+      cases.find(c => c.id === params[0])!.inject();
+      return result;
+    });
+  } else if (point === '写完成前') {
+    const advance = handoffs.advance.bind(handoffs);
+    vi.spyOn(handoffs, 'advance').mockImplementation((...params) => {
+      if (params[1] === 'done') cases.find(c => c.saved.id === params[0].id)!.inject();
+      return advance(...params);
+    });
+  }
+  flow.recoverSaved();
+  await until(() => !flow.active.size);
+  for (const { id, saved, change, ack } of cases) {
+    expect.soft(db.prepare("SELECT state,json_extract(data,'$.description') note FROM handoffs WHERE s=?").get(id), change)
+      .toEqual({ state: change === '消失' ? 'prepared' : 'done', note: change === '剩回执' ? null : 'note' });
+    expect.soft(mailbox.isIsolated(saved.targetS!), change).toBe(change === '变空');
+    expect.soft(flow.progress(id)?.state, change).toBe(change === '消失' ? 'failed' : undefined);
+    expect.soft(ack).toHaveBeenCalledTimes(point === '登记返回' && change === '消失' ? 0 : 1);
   }
 });
 
@@ -382,6 +471,93 @@ it('未决收尾晚到异常也释放检查占用', async () => {
   await h.mainMailbox.start();
   await until(() => f.received().includes('normal') && mailbox.isIsolated(source));
   expect(recovery.busy(source)).toBe(false);
+});
+
+it.each(['prepared', 'writing', 'delivered'])('%s 提醒标记前后截断均留下未读，查看后不再提醒', async state => {
+  let h = boot();
+  const s = h.dual.local.handoffs, writing = s.begin(source, 'r');
+  if (state !== 'writing') {
+    const saved = s.prepare(writing, 'note', target, 't')!;
+    if (state === 'delivered') s.advance(saved, 'delivered');
+  }
+  await h.state.idle();
+  const copies: string[] = [], notify = s.notified.bind(s);
+  vi.spyOn(s, 'notified').mockImplementation(record => {
+    copies.push(f.crash());
+    const result = notify(record);
+    copies.push(f.crash());
+    return result;
+  });
+  await h.mainMailbox.start();
+  await h.state.idle();
+  await until(() => copies.length === 2);
+  await h.close();
+  for (const copy of copies) {
+    h = boot(copy);
+    expect.soft(h.state.state.unread[source]).toBe(true);
+    await h.mainMailbox.start();
+    await h.mainMailbox.start();
+    await h.state.idle();
+    expect(h.dots.viewed(source)).toBe(true);
+    await h.state.idle();
+    const viewed = f.crash();
+    await h.close();
+    h = boot(viewed);
+    await h.mainMailbox.start();
+    expect(h.state.state.unread[source]).toBeUndefined();
+    await h.close();
+  }
+});
+
+it('未读落盘失败不记提醒，下一宿主补发', async () => {
+  let h = boot();
+  const s = h.dual.local.handoffs;
+  s.begin(source, 'r');
+  await h.state.idle();
+  const idle = vi.spyOn(h.sessionStore, 'idle').mockRejectedValue(new Error('disk'));
+  h.manager.handoffs.recoverSaved();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect.soft(s.interrupted()[0]?.notified).toBeUndefined();
+  const copy = f.crash();
+  idle.mockRestore();
+  await h.close();
+  h = boot(copy);
+  const mark = vi.spyOn(h.dots, 'markUnread');
+  await h.mainMailbox.start();
+  expect(mark).toHaveBeenCalledWith(source);
+});
+
+it('历史中断只显示最近一条，创建先后及同毫秒均确定', async () => {
+  let h = boot();
+  const s = h.dual.local.handoffs, db = s['db'];
+  const cases = [true, false].flatMap(newer => [true, false].map(tie => {
+    const id = randomUUID();
+    const stop = () => s.failWriting(s.begin(id, 'stop'), 'interrupted');
+    if (newer) stop();
+    const saved = s.prepare(s.begin(id, 'success'), 'note', target, 't')!;
+    accepted(h, saved);
+    if (!newer) s.interruptLegacy(id, false, () => {});
+    db.prepare("UPDATE handoffs SET created_at=CASE WHEN state='interrupted' THEN ? ELSE 2 END WHERE s=?").run(tie ? 2 : newer ? 1 : 3, id);
+    return { id, newer };
+  }));
+  for (let round = 0; round < 2; round++) {
+    for (const { id } of cases) h.manager['cwdOf'].set(id, h.cwd);
+    const mark = vi.spyOn(h.dots, 'markUnread');
+    await h.mainMailbox.start();
+    await until(() => !h.manager.handoffs.active.size);
+    await h.state.idle();
+    for (const { id, newer } of cases) {
+      expect.soft(h.manager.handoffs.progress(id)?.state).toBe(newer ? undefined : 'failed');
+      expect.soft(mark.mock.calls.filter(([s]) => s === id)).toHaveLength(newer || round ? 0 : 1);
+      expect(h.dual.local.handoffs['db'].prepare('SELECT state FROM handoffs WHERE s=?').all(id)).toHaveLength(2);
+    }
+    if (!round) {
+      const copy = f.crash();
+      await h.close();
+      h = boot(copy);
+    }
+  }
 });
 
 it('扫描后截断和未受理交接跨重启各只提醒一次', async () => {
