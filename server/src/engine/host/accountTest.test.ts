@@ -515,6 +515,7 @@ describe('本机驱动额度取消与 Agy 测试后额度刷新', () => {
       store.accountDb.write([{ op: 'add', family: 'agy', account: { id, label: 'Test Agy', dir, createdAt: 1 } }]);
     }
 
+    await store.accountDb.directoriesReady();
     const r1 = await agy.testAccount(id);
     expect(r1.ok).toBe(true);
     expect(runner).toHaveBeenCalledTimes(1);

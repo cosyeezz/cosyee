@@ -87,6 +87,7 @@ async function setup() {
   for (const [id, dir] of Object.entries(dirs)) {
     store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label: id, dir, createdAt: 1 } }]);
   }
+  await store.accountDb.directoriesReady();
   const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
   cleanups.push(() => accounts.dispose());
   const workspaces = new Workspaces(store);

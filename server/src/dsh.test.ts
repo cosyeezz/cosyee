@@ -815,7 +815,8 @@ describe('DshAccounts', () => {
     const write = (token: string) => fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials(token, 'dev', PLATFORM));
     write(TOKEN);
     const identityHash = computeDshIdentityHash({ authMode: 'account', userId: 'user-1' })!;
-    db.write([{ op: 'add', family: 'dsh', account: { id: key.id, dir, label: '', createdAt: now, identityHash } }]);
+    db.write([{ op: 'add', family: 'dsh', place: 'host', account: { id: key.id, dir, label: '', createdAt: now, identityHash } }]);
+    await db.directoriesReady();
     db.seedPlaces([{ key, place: 'host' }]);
     const scheduler = new Scheduler();
     const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
@@ -858,7 +859,8 @@ describe('DshAccounts', () => {
     write(TOKEN);
     const id = 'wallet01';
     const identityHash = computeDshIdentityHash({ authMode: 'account', userId: 'user-1' })!;
-    store.accountDb.write([{ op: 'add', family: 'dsh', account: { id, dir, label: '', createdAt: now, identityHash } }]);
+    store.accountDb.write([{ op: 'add', family: 'dsh', place: 'host', account: { id, dir, label: '', createdAt: now, identityHash } }]);
+    await store.accountDb.directoriesReady();
     const restart = () => {
       const manager = new DshAccounts({ store, resolveDsh: () => 'mock', fetch: plat.fetch, now: () => ++now });
       instances.push(manager);
@@ -904,7 +906,8 @@ describe('DshAccounts', () => {
     write('a');
     const identityHash = computeDshIdentityHash({ authMode: 'account', userId: 'first' })!;
     const db = store.accountDb;
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, label: '', dir, createdAt: now, identityHash } }]);
+    db.write([{ op: 'add', family: key.family, place: 'host', account: { id: key.id, label: '', dir, createdAt: now, identityHash } }]);
+    await db.directoriesReady();
     let profile: string | null = 'first';
     plat.extra.push(url => url.pathname.endsWith('/current')
       ? ok({ id: profile, email: profile + '@example.com' })
@@ -943,13 +946,15 @@ describe('DshAccounts', () => {
     const account = { id: key.id, dir, label: '', createdAt: now };
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials(TOKEN, 'dev', PLATFORM));
+    fs.mkdirSync(path.join(tmp, 'other'));
     db.write([
-      { op: 'add', family: key.family, account },
-      { op: 'add', family: key.family, account: { ...account, dir: path.join(tmp, 'other'), id: 'other01',
+      { op: 'add', family: key.family, place: 'host', account },
+      { op: 'add', family: key.family, place: 'host', account: { ...account, dir: path.join(tmp, 'other'), id: 'other01',
         identityHash: computeDshIdentityHash({ authMode: 'account', userId: 'user-1' })! } },
       { op: 'observe', key, generation: 1, value: { at: now, quota: { available: true, fetchedAt: now,
         wallets: [{ currency: 'CNY', total: 99, granted: null, toppedUp: null }] } } },
     ]);
+    await db.directoriesReady();
     const old = db.get(key);
     const guard = acc.captureAccount(key.id);
     const refresh = () => acc.refreshSnapshot(key.id, 1, new AbortController().signal);
@@ -1043,6 +1048,7 @@ describe('DshAccounts', () => {
     fs.copyFileSync(path.join(src.dir, DSH_CRED_FILE), path.join(dupDir, DSH_CRED_FILE));
     const original = fs.readFileSync(path.join(src.dir, DSH_CRED_FILE));
     store.accountDb.write([{ op: 'add', family: 'dsh', account: { ...src, id: 'dup0001', dir: dupDir, createdAt: Date.now() + 1000 } }]);
+    await store.accountDb.directoriesReady();
     expect(acc.list()).toMatchObject({ duplicates: 1 });
     expect(acc.list().list.map((x) => x.id)).toEqual([a1]);
     expect(await acc.dedupe()).toEqual({ removed: 1, skipped: 0 });

@@ -7,7 +7,7 @@
 - 看板/并发/账号管理界面登记表 kindUi → quota-panel.md
 - 停用 → disable.md
 - 模型 → model-map.md
-- API → api-accounts.md
+- API、虚拟机 Kiro 列表投影与重登状态 → api-accounts.md
 - 积分、用量账本切换 → ledger.md
 - 重置/测试后补采/共享采集器 → agy-reset-probe.md
 - SQLite/Kiro 重登原子换代/快照目录门禁/perPlace 按位置去重与默认选择/运行位置/AccountRow.place/登记和升级补验、发送与委派门禁、中断恢复与定时任务等待核验、隔离目录归属与真实路径别名、位置冲突拒绝路由、可读目录与登记类型、迟到结果、写锁退避、监听器重入与手动补验/位置回填/拓扑账号投影 → account-snapshot.md

@@ -27,7 +27,7 @@ function bind(acc: DshAccounts) {
   acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
 }
 
-function fixture(baseUrl: string | null = null) {
+async function fixture(baseUrl: string | null = null) {
   expect(MAIN_ENGINES.dsh.vm).toBe(true);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dsh-placement-'));
   const old = process.env.COSYEE_HOME;
@@ -48,11 +48,12 @@ function fixture(baseUrl: string | null = null) {
     store.accountDb.write([{ op: 'add', family: 'dsh', place, account: { id: path.basename(home), dir: home, label: place, createdAt: 1,
       identityHash: hashDshApiKey(baseUrl ? 'fixture@' + baseUrl : 'fixture') } }]);
   }
+  await store.accountDb.directoriesReady();
   return { store, tmp, key, dir };
 }
 
-it('启动只清理虚拟机根下遗留的登录暂存，保留进行中和已登记目录', () => {
-  const { store, tmp, dir } = fixture();
+it('启动只清理虚拟机根下遗留的登录暂存，保留进行中和已登记目录', async () => {
+  const { store, tmp, dir } = await fixture();
   vi.stubEnv('COSYEE_DSH_ACCOUNTS_DIR', path.join(tmp, 'host'));
   onTestFinished(() => { vi.unstubAllEnvs(); });
   const stage = () => allocateStagingDir({ root: vmAccountRoot('dsh'), family: 'dsh', db: store.accountDb });
@@ -69,7 +70,7 @@ it('启动只清理虚拟机根下遗留的登录暂存，保留进行中和已�
 });
 
 it('停机时即使隔离目录有凭据也不播种登录观测，启动后才写入', async () => {
-  const { store, key } = fixture();
+  const { store, key } = await fixture();
   let running = false;
   const acc = new DshAccounts({ store, vmRunning: () => running });
   onTestFinished(() => acc.dispose());
@@ -84,7 +85,7 @@ it('停机时即使隔离目录有凭据也不播种登录观测，启动后才�
 });
 
 it.each(['成功', '失败'])('余额请求期间只换位置，迟到的%s不回写', async result => {
-  const { store, key } = fixture();
+  const { store, key } = await fixture();
   const db = store.accountDb;
   db.write([{ op: 'patch', key: { family: 'dsh', id: 'local001' }, patch: { identityHash: hashDshApiKey('other') } }]);
   const before = db.get(key)!;
@@ -97,12 +98,13 @@ it.each(['成功', '失败'])('余额请求期间只换位置，迟到的%s不�
   onTestFinished(() => acc.dispose());
   const refreshed = await acc.refreshSnapshot(key.id, before.generation, new AbortController().signal);
   expect(guest).toHaveBeenCalledOnce();
-  expect(db.get(key)).toEqual({ ...before, place: 'host' });
+  expect(db.get(key)).toEqual({ ...before, place: 'host', directoryPlace: 'vm' });
+  expect(db.placeOf(key)).toBeNull();
   expect(refreshed).toBe(false);
 });
 
 it('余额请求期间换用目标位置已有账号，旧账号的结果不能写回', async () => {
-  const { store, key } = fixture();
+  const { store, key } = await fixture();
   const target = { family: 'dsh', id: 'local001' } as const;
   const writes = vi.spyOn(store.accountDb, 'write');
   onTestFinished(() => { writes.mockRestore(); });
@@ -118,7 +120,7 @@ it('余额请求期间换用目标位置已有账号，旧账号的结果不能�
 });
 
 it('直接探测有官方密钥的虚拟机目录，缺少客体请求时不调用本机网络', async () => {
-  const { store, dir } = fixture();
+  const { store, dir } = await fixture();
   const fetch = vi.fn<DshFetch>(async () => Response.json({ balance_infos: [] }));
   const acc = new DshAccounts({ store, fetch });
   onTestFinished(() => acc.dispose());
@@ -128,7 +130,7 @@ it('直接探测有官方密钥的虚拟机目录，缺少客体请求时不调�
 });
 
 it.each(['guest001', 'local001'])('列表与账本只读账号库，列表和轮末共用采集入口：%s', async id => {
-  const { store } = fixture();
+  const { store } = await fixture();
   const key = { family: 'dsh', id } as const;
   const fetch = vi.fn(async () => Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '8' }] }));
   const acc = new DshAccounts({ store, resolveDsh: () => 'mock', vmRunning: () => true, vmFetch: fetch, fetch, now: () => 100 });
@@ -151,8 +153,8 @@ it.each(['guest001', 'local001'])('列表与账本只读账号库，列表和轮
   expect(queued).toEqual([id, id]);
 });
 
-it.each(['loggedOut', 'changedDir'])('虚拟机停机时不展示不再匹配的数据库余额：%s', reason => {
-  const { store, key, dir } = fixture();
+it.each(['loggedOut', 'changedDir'])('虚拟机停机时不展示不再匹配的数据库余额：%s', async reason => {
+  const { store, key, dir } = await fixture();
   const quota = { available: true, fetchedAt: 10, wallets: [{ currency: 'CNY', total: 8, granted: 0, toppedUp: 8 }] };
   store.accountDb.write([{ op: 'observe', key, generation: 1, value: { at: 10, login: { status: 'loggedIn' }, quota } }]);
   const acc = new DshAccounts({ store, resolveDsh: () => null, vmRunning: () => false });
@@ -182,7 +184,7 @@ it.each(['loggedOut', 'changedDir'])('虚拟机停机时不展示不再匹配的
 });
 
 it.each(['超时', '断网', '正文中断', '网页身份断网', '网页钱包断网', '重启后断网'])('虚拟机运行中%s：列表失败保留余额，60 秒后才重试', async reason => {
-  const { store, key, dir } = fixture();
+  const { store, key, dir } = await fixture();
   const web = reason.startsWith('网页');
   if (web) {
     fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials('fixture', 'device'));
@@ -237,7 +239,7 @@ it.each(['超时', '断网', '正文中断', '网页身份断网', '网页钱包
 });
 
 it.each(['停机', '停机后立即开机', '连接断开后立即开机', '主动取消'])('虚拟机探测途中%s：不写失败，下一次列表立即重试', async reason => {
-  const { store, key } = fixture();
+  const { store, key } = await fixture();
   let running = true;
   const controller = new AbortController();
   const guest = vi.fn(async () => Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '8' }] }));
@@ -265,7 +267,7 @@ it.each(['停机', '停机后立即开机', '连接断开后立即开机', '主�
 });
 
 it('网页账号身份与钱包共用客体读取，宿主没有命令行或网络请求', async () => {
-  const { store, key, dir } = fixture();
+  const { store, key, dir } = await fixture();
   fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderAccountCredentials('fixture', 'device'));
   writeDshAccountMeta(dir, { method: 'account', baseUrl: null });
   const identityHash = computeDshIdentityHash({ authMode: 'account', userId: 'one' })!;
@@ -289,7 +291,7 @@ it('网页账号身份与钱包共用客体读取，宿主没有命令行或网�
 });
 
 it.each([true, false])('本机安装=%s：跨位置同身份分别展示，停机不写失败，主动测试可启动', async installed => {
-  const { store, key } = fixture();
+  const { store, key } = await fixture();
   let running = true;
   const guest = vi.fn(async () => Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '8' }] }));
   const host = vi.fn(async (): Promise<Response> => { throw Error('禁止本机请求'); });
@@ -329,7 +331,7 @@ it.each([true, false])('本机安装=%s：跨位置同身份分别展示，停�
 });
 
 it.each([[true, true], [true, false], [false, false]])('真实装配跨位置：主会话在虚拟机=%s，客体 Node 过旧=%s', async (parentVm, outdated) => {
-  const { store, tmp, key, dir } = fixture();
+  const { store, tmp, key, dir } = await fixture();
   const guard = await syntheticVm('dsh');
   const host = new FakeCli('dsh'), guest = new FakeCli('dsh');
   if (outdated) guest.version = 'v20.1.0';
@@ -435,7 +437,7 @@ it.each([[true, true], [true, false], [false, false]])('真实装配跨位置：
 });
 
 it('自定义接口不请求官方余额', async () => {
-  const { store, key, dir } = fixture('https://custom.invalid');
+  const { store, key, dir } = await fixture('https://custom.invalid');
   const fetch = vi.fn<DshFetch>();
   const acc = new DshAccounts({ store, fetch, vmRunning: () => true, vmFetch: (_, url, init) => fetch(url, init) });
   onTestFinished(() => acc.dispose());

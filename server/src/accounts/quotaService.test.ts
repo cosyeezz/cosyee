@@ -481,8 +481,7 @@ it.each([false, true])('慢目录不挡本机恢复；删除重加隔离旧回�
     return add(id, dir);
   });
   db.write([add(slow.id, old), ...others, add(fast.id, local)]);
-  await db.directoryReady(fast);
-  expect(db.placeOf(fast)).toBe('host');
+  await vi.waitFor(() => expect(db.placeOf(fast)).toBe('host'), { timeout: 3000 });
   expect(db.placeOf(slow)).toBeNull();
   expect(db.get(slow)?.directoryPlace).toBe('pending');
   db.write([{ op: 'remove', key: slow, at: 2 }]);
@@ -583,7 +582,11 @@ it('目录撤销归还名额，旧任务收尾不删除恢复后的检查，迟�
     db.write([{ op: 'restore', key: target }]);
     const current = db.directoryReady(target);
     expect(current).toBeDefined();
-    await old;
+    expect(old).toBeDefined();
+    const released = vi.fn();
+    void old!.then(released);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(released).toHaveBeenCalledOnce();
     expect(db.directoryReady(target)).toBe(current);
     db.write(adds.slice(1));
     await vi.advanceTimersByTimeAsync(5000);

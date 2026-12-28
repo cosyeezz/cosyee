@@ -1243,10 +1243,11 @@ export class Accounts {
   private storedListItem(a: StoredAccount, row?: AccountRecord) {
     if (!row || (row.place !== 'vm' && !row.directoryPlace)) return;
     const info = buildLocalInfo(null, null, null);
-    info.loggedIn = row.observation?.login.status === 'loggedIn';
+    const vmKiro = row.api?.kind === 'kiro' && (row.place === 'vm' || row.directoryPlace === 'vm');
+    info.loggedIn = row.observation?.login.status === 'loggedIn' && !(vmKiro && this.isLoggingIn(a.id));
     info.name = row.observation?.name ?? null;
     info.plan = row.observation?.plan ?? null;
-    return { a, api: null, info, stored: row.api };
+    return { a, api: null, info, stored: row.api, vmKiro };
   }
 
   /** 把所有账号按真实身份分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 默认账号 > 最早添加 */
@@ -1282,7 +1283,7 @@ export class Accounts {
 
   private partitionRows(
     def: LocalInfo,
-    items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null; stored?: AccountApi }>,
+    items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null; stored?: AccountApi; vmKiro?: boolean }>,
     groups: ApiGroupMaps,
   ) {
     const active = this.activeId();
@@ -1311,7 +1312,7 @@ export class Accounts {
       });
     }
     for (let k = 0; k < items.length; k++) {
-      const { a, info: i, api, stored } = items[k]!;
+      const { a, info: i, api, stored, vmKiro } = items[k]!;
       const e: AccountEntry = {
         id: a.id,
         label: a.label,
@@ -1334,7 +1335,7 @@ export class Accounts {
         const models = group ?? stored.models;
         if (stored.kind === 'kiro') {
           e.plan = 'Kiro';
-          Object.assign(e, { kiro: { method: stored.kiroMethod, email: stored.kiroEmail ?? null, models,
+          Object.assign(e, { kiro: { method: stored.kiroMethod, ...(vmKiro && { vm: true }), email: stored.kiroEmail ?? null, models,
             modelsCustom: stored.modelsCustom, proxy: 'stopped', credential: 'unknown', error: null } });
         } else {
           Object.assign(e, { api: { authType: stored.authType, baseUrl: stored.origin ?? '', keyHint: '', models, followsGroup: !!group } });
