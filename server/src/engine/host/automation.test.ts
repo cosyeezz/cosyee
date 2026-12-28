@@ -447,6 +447,20 @@ describe('createScheduledAgent：新旧执行器分派', () => {
     return { ...kit, legacy, agent, payload };
   }
 
+  it('升级核验期间定时任务等待指定账号，未核验不提交也不提前失败', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const directoryReady = vi.fn(() => gate);
+    const f = setup({ directoryReady });
+    const result = f.agent({ ...f.payload, account: 'c1' }, runOf());
+    try {
+      expect(directoryReady).toHaveBeenCalledWith('claude', 'c1', undefined);
+      expect(f.counts.prompt).toBe(0);
+    } finally { release(); }
+    expect(await result).toMatchObject({ status: 'ok', accountId: 'c1' });
+    expect(f.counts.prompt).toBe(1);
+  });
+
   it('新会话按引擎分派', async () => {
     const f = setup();
     expect(await f.agent(f.payload, runOf())).toMatchObject({ status: 'ok', summary: 'ok', accountId: 'c1' });

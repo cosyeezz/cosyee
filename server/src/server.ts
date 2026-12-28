@@ -28,7 +28,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, hasAccountCatalog, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
+import { backendForGroup, scheduledViaSession, DELEGATE_BACKEND_IDS, familyForBackend, hasAccountCatalog, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
@@ -412,6 +412,11 @@ async function assembleServer(
   const kiroBlocked = (id: string) => hostGate('claude', id) ?? hostGate('kirocli', id);
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
   const accountDb = store.accountDb;
+  const directoryReady = (backend: string, id: string | undefined) => {
+    const family = familyForBackend(backend);
+    const target = id ?? (scheduledViaSession(backend) ? accounts?.activeId() : undefined);
+    return family && target ? accountDb.directoryReady({ family, id: target }) : undefined;
+  };
   // 先建立代理或阻断外网，再初始化可能出网的服务。
   let broadcastGlobal: (msg: ServerMsg) => void = () => {};
   const proxy = new ProxyService({ broadcast: m => broadcastGlobal(m) });
@@ -970,6 +975,7 @@ async function assembleServer(
     backendFor: (id) => !routesReady() ? null : id === 'remote' ? remoteBackend : isDelegateBackendId(id) ? delegateBackends[id] : null,
     accountsForGroup: (group) => delegateAccountsForGroup(group).filter(a => canRun(a.backend, a.id)).map((a) => a.id),
     defaultAccountForGroup: (group) => routesReady() ? store.state.delegateDefaultAccounts[group] ?? null : null,
+    directoryReady,
   };
   // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
   const translateCwd = () => path.join(dataHome(), 'translate');
@@ -1405,6 +1411,10 @@ async function assembleServer(
       prepare: (id) => accounts?.prepare(id),
       syncFromSubagent: (id) => accounts?.syncSubagentBack(id, { silent: true }),
       boundAccount: (sid) => accounts?.boundAccount(sid) ?? null,
+      directoryReady: sid => {
+        const { engine, accountId } = sessionStore.binding(sid);
+        return directoryReady(engine, accountId);
+      },
       isApi: (id) => accounts?.isApi(id) ?? false,
       isKiro: (id) => accounts?.isKiro(id) ?? false,
       validateTarget: (id) => accounts?.validateTarget(id) ?? { ok: false, code: 404, error: '账号不存在' },
@@ -2048,6 +2058,10 @@ async function assembleServer(
       defaultModel: (backend, account) => backend === 'claude'
         ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
       generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),
+      directoryReady: (backend, account, reuse) => {
+        const bound = reuse ? dual.local.store.get(reuse)?.account.accountId ?? sessionStore.binding(reuse).accountId : undefined;
+        return directoryReady(backend, bound || account);
+      },
     }))(payload, run)),
     broadcast: (msg) => broadcastGlobal(msg),
   });

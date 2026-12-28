@@ -30,6 +30,7 @@ export interface RecoveryPorts {
   prompt(id: string, answered?: string): boolean;
   matches(id: string, target: MainBinding): boolean;
   unavailable(id: string): boolean;
+  directoryReady?(id: string): Promise<void> | undefined;
   error(id: string, message: string): void;
   queue(id: string): void;
   extras(id: string): string[];
@@ -250,6 +251,12 @@ export class Recovery {
       return current() && !p.purging(id) && !p.store?.state.deleted[id] && !flow.handoff && !flow.quota &&
         !this.drains.isDraining(id) && !this.drains.isHolding(id) && (!runner || runner.status === 'idle' || flow.compact);
     };
+    const pending = p.directoryReady?.(id);
+    if (pending) {
+      const same = this.identity(id);
+      await pending;
+      if (!current() || !same(existing)) return false;
+    }
     if (!eligible() || p.unavailable(id)) return false;
     if (phase === 'deliver-only') return true;
     const turnId = store.inflightTurnId(id);

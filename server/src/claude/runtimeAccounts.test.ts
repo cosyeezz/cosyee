@@ -189,6 +189,27 @@ it('显式空标签不推断，桥接不改动解析结果', () => {
   expect(accounts.prepare).not.toHaveBeenCalled();
 });
 
+it('升级核验中不改用其他委派账号，发送可重试，恢复等待同一绑定', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let pending = true;
+  const deps = { ...routes('other'), defaultAccountForGroup: () => 'old', directoryReady: () => pending ? gate : undefined };
+  const { manager, sessionStore } = session({ boundAccount: () => 'old',
+    sessionAccountState: () => ({ id: 'old', missing: false }), directoryReady: deps.directoryReady });
+  try {
+    expect(accountCandidates('claude', { deps })).toEqual([]);
+    await expect(manager['sendInternal']('old', dir, 'test', { model: 'sonnet', effort: 'medium' })).rejects.toThrow(/正在核验.*重试/);
+    const done = vi.fn();
+    const resume = manager.coordinator.recovery.resumeSession('old', 'deliver-only', 'restart', { cwd: dir }).then(done);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(done).not.toHaveBeenCalled();
+    pending = false; release();
+    await resume;
+    expect(done).toHaveBeenCalledOnce();
+    expect(sessionStore.bind).not.toHaveBeenCalled();
+  } finally { release(); }
+});
+
 it('失效绑定拦截启动、队列和委派恢复，不改绑或清理历史', async () => {
   const stops = new StopStore({ state: { stops: {} }, save: vi.fn() } as unknown as StateStore);
   const locateSync = vi.fn();

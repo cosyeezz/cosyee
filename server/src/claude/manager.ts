@@ -476,6 +476,7 @@ export interface SessionAccounts {
   validateTarget?(accountId: string): { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string };
   /** 会话的原绑定，账号移除后仍保留 */
   boundAccount?(sessionId: string): string | null;
+  directoryReady?(sessionId: string): Promise<void> | undefined;
   /** 当前全局默认账号 id（新会话默认账号） */
   activeId?(): string;
   /** 设置新会话默认账号：不停任何进程、不整页刷新；账号不可用时抛错 */
@@ -1057,7 +1058,7 @@ export class Manager {
         switching: id => this.activeAccountSwitches.has(id),
         prompt: (id, answered) => answered ? this.mergedPromptItems(id).some(p => p.id !== answered) : this.hasPendingPrompt(id),
         matches: (id, target) => this.matchesMailbox(id, target),
-        unavailable: id => this.stopUnavailableEngine(id),
+        unavailable: id => this.stopUnavailableEngine(id), directoryReady: id => this.accounts?.directoryReady?.(id),
         error: (id, message) => this.emit(id, { t: 'error', message }), queue: id => this.emitQueue(id),
         extras: id => this.collectResumeExtras(id), fallback: id => this.defaultFallbackConfig(id),
         send: (id, cwd, text, config) => this.sendInternal(id, cwd, text, config, { source: 'system', resume: true }),
@@ -2651,9 +2652,7 @@ export class Manager {
     const aligned = this.alignedForSend(id, config);
     try {
       const account = accounts.resolve(id).id;
-      try {
-        accounts.setDefaultAccount?.(account);
-      } catch { /* 账号不可用（理论上 resolve 已排除）：不改默认 */ }
+      try { accounts.setDefaultAccount?.(account); } catch { /* 账号不可用：不改默认 */ }
       this.onNewSessionStart?.(account, aligned);
     } catch (e) {
       console.warn('[manager] 记录新会话默认账号 / 模型失败:', e instanceof Error ? e.message : e);
@@ -2678,6 +2677,7 @@ export class Manager {
       this.sessionStore.bind(id, { engine: 'claude' });
     }
     const engine = this.engineIdOf(id, cwd);
+    if (this.accounts?.directoryReady?.(id)) throw new HttpError(409, '正在核验账号目录，请稍后重试');
     this.requireSessionBinding(id);
     const messageId = opts.msgId ?? randomUUID();
     const compact = /^\/compact(?:\s|$)/.test(text.trim());
