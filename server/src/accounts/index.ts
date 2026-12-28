@@ -25,6 +25,7 @@ import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, typ
 import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
 import { apiProjection } from './account-migration.js';
 import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from './account-observation.js';
+import { tagOf } from './sources/public-fields.js';
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { EngineFault, fault, type DriverProcess } from '../engine/contract.js';
@@ -1240,7 +1241,9 @@ export class Accounts {
     if (!row || (row.place !== 'vm' && !row.directoryPlace)) return;
     const info = buildLocalInfo(null, null, null);
     info.loggedIn = row.observation?.login.status === 'loggedIn';
-    return { a, api: null, info };
+    info.name = row.observation?.name ?? null;
+    info.plan = row.observation?.plan ?? null;
+    return { a, api: null, info, stored: row.api };
   }
 
   /** 把所有账号按真实身份分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 默认账号 > 最早添加 */
@@ -1276,7 +1279,7 @@ export class Accounts {
 
   private partitionRows(
     def: LocalInfo,
-    items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null }>,
+    items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null; stored?: AccountApi }>,
     groups: ApiGroupMaps,
   ) {
     const active = this.activeId();
@@ -1305,7 +1308,7 @@ export class Accounts {
       });
     }
     for (let k = 0; k < items.length; k++) {
-      const { a, info: i, api } = items[k]!;
+      const { a, info: i, api, stored } = items[k]!;
       const e: AccountEntry = {
         id: a.id,
         label: a.label,
@@ -1314,14 +1317,30 @@ export class Accounts {
         loggedIn: i.loggedIn,
         active: active === a.id,
         isDefault: false,
-        ...(api ? {} : timeFields(i)),
+        ...(api || stored ? {} : timeFields(i)),
       };
       if (api) {
         const tag = effectiveApiTag(api);
         if (tag) e.apiTag = tag;
       }
       // Kiro 账号不下发 api，改下发 kiro；普通 API 账号标题用备注名或主机名
-      if (api?.kiro) {
+      if (stored) {
+        const tag = tagOf(stored);
+        if (tag) e.apiTag = tag;
+        const group = tag && !stored.modelsCustom ? groups[tag]?.models : undefined;
+        const models = group ?? stored.models;
+        if (stored.kind === 'kiro') {
+          e.plan = 'Kiro';
+          Object.assign(e, { kiro: { method: stored.kiroMethod, email: stored.kiroEmail ?? null, models,
+            modelsCustom: stored.modelsCustom, proxy: 'stopped', credential: 'unknown', error: null } });
+        } else {
+          Object.assign(e, { api: { authType: stored.authType, baseUrl: stored.origin ?? '', keyHint: '', models, followsGroup: !!group } });
+          if (stored.codebuddyAccountId) {
+            e.plan = 'CodeBuddy';
+            e.codebuddy = { accountId: stored.codebuddyAccountId, loggedIn: i.loggedIn };
+          }
+        }
+      } else if (api?.kiro) {
         const ps = this.deps.kiroState?.(a.id, a.dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
         const email = kiroEmail(api.kiro) ?? null;
         Object.assign(e, {
@@ -1360,7 +1379,7 @@ export class Accounts {
         createdAt: a.createdAt,
         entry: e,
         info: i,
-        kind: api?.kiro ? 'kiro' : api?.codebuddy ? 'codebuddy' : api ? 'api' : 'claude',
+        kind: stored?.kind ?? (api?.kiro ? 'kiro' : api?.codebuddy ? 'codebuddy' : api ? 'api' : 'claude'),
         key: api?.kiro ? kiroIdentity(api.kiro) : api?.codebuddy ? api.codebuddy.accountId : api ? `${api.baseUrl}\0${api.apiKey}` : null,
       });
     }

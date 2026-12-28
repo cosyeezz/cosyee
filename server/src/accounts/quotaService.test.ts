@@ -330,6 +330,23 @@ it('隔离订阅用异步身份观测采集历史，不同步读取身份或凭�
   expect(pick?.account).toBe(key.id);
 });
 
+it.each(['pending', 'invalid', 'conflict', 'vm'])('登记类型不依赖目录：%s', async state => {
+  const { db, main } = await subscription('隔离');
+  const configs = [{ kind: 'api', authType: 'apiKey' }, { kind: 'kiro', kiroMethod: 'idc' },
+    { kind: 'codebuddy', codebuddyAccountId: 'source' }] as const;
+  for (const api of configs) {
+    const id = api.kind + '01', dir = path.join(isolatedAccountsRoot(api.kind === 'kiro' ? 'kirocli' : 'claude'), id);
+    if (state !== 'invalid') fs.mkdirSync(dir, { recursive: true });
+    db.write([{ op: 'add', family: key.family, place: state === 'conflict' ? 'host' : 'vm', api,
+      account: { id, dir, label: '', createdAt: 1 } }]);
+  }
+  if (state !== 'pending') await db.directoriesReady();
+  const rows = main.list().list;
+  expect(rows.find(a => a.id === 'api01')?.api).toMatchObject({ authType: 'apiKey', keyHint: '' });
+  expect(rows.find(a => a.id === 'kiro01')?.kiro?.method).toBe('idc');
+  expect(rows.find(a => a.id === 'codebuddy01')).toMatchObject({ api: { keyHint: '' }, codebuddy: { accountId: 'source' } });
+});
+
 it('核验空窗保留登录、绑定和历史，列表、换号、停止建议、运行、采集不碰目录', async () => {
   const { dir, db, main, quota, accounts, usage } = await subscription('隔离');
   const target = { ...key, id: 'pending01' };
