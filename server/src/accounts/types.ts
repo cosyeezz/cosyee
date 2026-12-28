@@ -89,6 +89,7 @@ export interface AdapterLoginOutcome {
     id: string;
     dir: string;
     place: AccountPlace;
+    directoryPlace?: import('./isolated.js').DirectoryPlace;
     label: string;
     identityHash: string | null;
     /** 需在同一事务中软移除/隐藏并迁到新账号的旧账号列表（无则空数组；换位置遇重复账号时原账号排第一） */

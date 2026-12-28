@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { verifyDirectoryPlace, type DirectoryPlace } from './isolated.js';
 import { randomUUID } from 'node:crypto';
 import {
   ACCOUNT_KIND_ENGINE,
@@ -317,6 +318,7 @@ export interface LoginFlowManagerDeps extends NetworkBindingOps {
     place: AccountPlace;
     label: string;
     outcome: AdapterLoginOutcome;
+    directoryPlace?: DirectoryPlace;
     replaces: AccountKey[];
     duplicateId?: string;
   }) => string | void;
@@ -1192,6 +1194,7 @@ export class LoginFlowManager {
           flow.route,
           assertCommitAllowed,
           async () => {
+            const directoryPlace = flow.mode === 'relogin' ? undefined : await verifyDirectoryPlace(flow.kind, dir);
             const committed: { id: string | null } = { id: null };
             const commit = (): void => {
               if (committed.id !== null) throw fault('INTERNAL', '同一次登录不能重复写入账号库');
@@ -1200,7 +1203,7 @@ export class LoginFlowManager {
               const returnedId = this.deps.commitOutcome({
                 kind: flow.kind,
                 accountId: requestedId,
-                dir,
+                dir, directoryPlace,
                 place: flow.route.place,
                 label,
                 outcome,

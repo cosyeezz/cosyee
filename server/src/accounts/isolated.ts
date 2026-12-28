@@ -42,11 +42,22 @@ export function familyHasVmDirectory(family: AccountFamily, dir: string | null |
 
 export type DirectoryPlace = 'host' | 'vm' | 'invalid';
 
+export async function verifyDirectoryPlace(kind: AccountKind, dir: string): Promise<DirectoryPlace> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      resolveDirectoryPlace(kind, dir),
+      new Promise<'invalid'>(resolve => { timer = setTimeout(() => resolve('invalid'), 5000); timer.unref(); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 /** 登记时解析别名，不把指向其他引擎或隔离根之外的链接当作合法隔离目录。 */
-export async function resolveDirectoryPlace(kind: AccountKind, dir: string): Promise<DirectoryPlace | undefined> {
+async function resolveDirectoryPlace(kind: AccountKind, dir: string): Promise<DirectoryPlace> {
   if (/^[\\/]{2}/.test(dir)) return 'invalid';
   try {
     const real = normalizeDir(await fs.promises.realpath(dir));
+    if (!(await fs.promises.stat(real)).isDirectory()) return 'invalid';
     const type = ACCOUNT_KIND_ENGINE[kind];
     if (supportsVm(type)) {
       const root = isolatedAccountsRoot(type);
@@ -61,7 +72,7 @@ export async function resolveDirectoryPlace(kind: AccountKind, dir: string): Pro
       }
     }
     return outsideHost(dir) || outsideHost(real) ? 'invalid' : 'host';
-  } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'invalid'; }
+  } catch { return 'invalid'; }
 }
 
 /** 新增时仅为标准隔离目录预选位置，不作为真实归属证明。 */

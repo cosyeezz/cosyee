@@ -246,6 +246,9 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   await h.wait(first.flowId, 'waiting'); h.finish();
   const id = await h.wait(first.flowId, 'done');
   const key = { family: 'claude', id } as const;
+  expect(h.db.get(key)?.directoryPlace).toBeUndefined();
+  expect(h.db.directoryReady(key)).toBeUndefined();
+  expect(h.db.placeOf(key, true)).toBe(place);
   h.db.write([{ op: 'patch', key, patch: { maxRuns: 3 } }]);
   expect(h.facade.previewRemove(id, 'claude').usage.boundSessions).toBe(1);
   const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, via: 'direct' } : { place: to }, 'claude');
@@ -255,7 +258,7 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   expect((await h.manager.inspectClaudeDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
   if (mode !== '空') {
     subscription(h.dir + 'other', 'one');
-    h.db.write([{ op: 'add', place: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
+    h.db.write([{ op: 'add', place: to, directoryPlace: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
       label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
   }
   const before = h.db.snapshot();

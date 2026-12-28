@@ -633,7 +633,7 @@ it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', 
           fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'mock', refreshToken: 'mock' } }));
           fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same' } }));
         }
-        db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '', createdAt, identityHash: sha('same') } }]);
+        db.write([{ op: 'add', directoryPlace: 'host', family, place: 'host', account: { id, dir, label: '', createdAt, identityHash: sha('same') } }]);
       };
       add('keep0001', 1); add('old00001', 2);
       const old = await (family === 'claude' ? accounts : dsh).dedupe();

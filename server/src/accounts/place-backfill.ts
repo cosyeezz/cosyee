@@ -4,7 +4,6 @@ import {
 } from '@cosyee/shared';
 import { fault, type EgressBindings } from '../engine/contract.js';
 import type { AccountDatabase, AccountKey, AccountRecord, NodeBindingStatus } from './database.js';
-import { ownsVmDirectory } from './isolated.js';
 import { kindOfRecord } from './record-kind.js';
 import type { AccountPlace } from './route.js';
 
@@ -79,7 +78,7 @@ function decidePlace(
   oldPlacement: 'direct' | 'wsl2' | undefined,
   log: (line: string) => void,
 ): PlaceDecision {
-  if (ownsVmDirectory(category, row.dir)) return 'vm';
+  if (row.directoryPlace === 'vm') return 'vm';
   // 其余目录检查是否绑了节点或读不出，避免暴露本机网络。
   const binding = bindingStateOf(row, category, bindings, log);
   if (binding === 'unreadable') return 'unreadable';

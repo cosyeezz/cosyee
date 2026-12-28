@@ -68,7 +68,7 @@ it.each(engines)('%s：能力、目录、新增位置、登录身份与拓扑一
   }
   const db = openDb();
   const family = ACCOUNT_KIND_FAMILY[kind];
-  db.write([{ op: 'add', family, account: { id, dir, label: '', createdAt: 1,
+  db.write([{ op: 'add', directoryPlace: enabled ? 'vm' : 'host', family, account: { id, dir, label: '', createdAt: 1,
     ...(kind === 'pi' && { provider: 'openai', authType: 'apiKey' as const }) },
     ...(kind === 'kiro' && { api: { kind: 'kiro' as const } }) }]);
   expect(db.placeOf({ family, id })).toBe(enabled ? 'vm' : 'host');
@@ -107,7 +107,7 @@ it('未登记的引擎不能解析成本机、虚拟机或隔离目录', () => {
 });
 
 describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局设置）', () => {
-  it.each([undefined, 'direct', 'wsl2'] as const)('oldPlacement=%s：4 来源 × 7 类严格按规则填充', oldPlacement => {
+  it.each([undefined, 'direct', 'wsl2'] as const)('oldPlacement=%s：4 来源 × 7 类严格按规则填充', async oldPlacement => {
     const home = makeTempHome();
     const db = openDb();
     const nonIso = (sub: string) => {
@@ -166,6 +166,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
       setBinding(fam, `${fam}direct`, DIRECT_NAMESPACE_ID);
       setBinding(fam, `${fam}node`, 'ns-proxy');
     }
+    await db.directoriesReady();
     clearPlacesForBackfill(db);
 
     const logs: string[] = [];
@@ -239,7 +240,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     expect(() => noRowResolver.routeOf({ machine: 'local', type: 'claude', accountId: 'missingid' })).toThrow(/账号不存在/);
   });
 
-  it('网络配置损坏无法读取绑定时，非隔离账号全部留空（绝不悄悄填 host），隔离账号仍填 vm', () => {
+  it('网络配置损坏无法读取绑定时，非隔离账号全部留空（绝不悄悄填 host），隔离账号仍填 vm', async () => {
     const home = makeTempHome();
     const db = openDb();
     const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
@@ -250,6 +251,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
       { op: 'add', family: 'claude', account: { id: 'iso1', dir: isoDir, label: 'iso', createdAt: 1 } },
       { op: 'add', family: 'claude', account: { id: 'norm1', dir: normalDir, label: 'normal', createdAt: 2 } },
     ]);
+    await db.directoriesReady();
     clearPlacesForBackfill(db);
 
     backfillAccountPlaces({ db, bindings: undefined, oldPlacement: 'direct', log: () => {} });
@@ -259,7 +261,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
 });
 
 describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点绑定、读库异常不吞成不存在/本机、订阅迟挂', () => {
-  it('七类账号经 op=add 新增后不重启即可解析位置；已有节点绑定则留空；restore/replaceMoved 不改已有 place', () => {
+  it('七类账号经 op=add 新增后不重启即可解析位置；已有节点绑定则留空；restore/replaceMoved 不改已有 place', async () => {
     const home = makeTempHome();
     const db = openDb();
     const boundNodes = new Set<string>(['claude:clbound', 'codex:cxbound']);
@@ -298,6 +300,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
       bindings: { namespaceOf: () => DIRECT_NAMESPACE_ID, onChange: () => () => {} },
     });
 
+    await db.directoriesReady();
     // 隔离目录（Claude / Kiro / Agy）→ vm
     expect(resolver.routeOf({ machine: 'local', type: 'claude', accountId: 'clvm' })).toEqual({ place: 'vm', via: 'direct' });
     expect(resolver.routeOf({ machine: 'local', type: 'kirocli', accountId: 'krvm' })).toEqual({ place: 'vm', via: 'direct' });

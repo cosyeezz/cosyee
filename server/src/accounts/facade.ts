@@ -640,7 +640,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     findDuplicate,
     checkReplace: checkReplaceTarget,
     accountLocks,
-    commitOutcome: ({ accountId, dir, place, label, outcome, replaces, duplicateId }) => {
+    commitOutcome: ({ accountId, dir, place, directoryPlace, label, outcome, replaces, duplicateId }) => {
       assertNotDisposed();
       const snap = deps.db.snapshot();
       const replaceEntries = replaces.map(key => {
@@ -652,7 +652,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       return outcome.commitAccount({
         id: accountId,
         dir,
-        place,
+        place, directoryPlace,
         label,
         identityHash: outcome.identityHash,
         replaces: replaceEntries,
