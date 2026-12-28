@@ -574,7 +574,7 @@ export class Accounts {
 
   private probeAccount(id: string): AccountRecord | undefined {
     const row = this.availableAccount(id);
-    return !row || row.api || this.noHost(row.dir) || this.quotaAvailable?.() === false ? undefined : row;
+    return !row || row.api || row.place === 'vm' || row.directoryPlace || this.quotaAvailable?.() === false ? undefined : row;
   }
 
   private enableProbe(id: string, generation: number): void {
@@ -604,7 +604,7 @@ export class Accounts {
 
   private async refreshUsage(id: string, generation?: number, signal?: AbortSignal, alive?: () => boolean): Promise<UsageInfo | null> {
     const row = this.record(id);
-    if (!row || row.api || this.noHost(row.dir) || this.deps.hostBlocked?.(id) || !this.quotaRunner
+    if (!row || row.api || row.place === 'vm' || row.directoryPlace || this.deps.hostBlocked?.(id) || !this.quotaRunner
       || (generation === undefined ? row.disabled : generation !== row.generation)
       || signal?.aborted || !this.current(id, row.generation)) return null;
     const before = row.observation?.quota.fullAt ?? -1;
@@ -664,7 +664,7 @@ export class Accounts {
   }
 
   private placed(id: string): boolean {
-    return !!this.db.placeOf(claudeKey(id));
+    return !!this.db.placeOf(claudeKey(id), true);
   }
 
   private boundClaudeIds(): ReadonlySet<string> {
@@ -887,7 +887,7 @@ export class Accounts {
       login: { status: loggedIn ? 'loggedIn' : 'loggedOut',
         ...(info.loggedIn || !verified ? { expiresAt: info.loginExpiresAt } : {}) },
     } });
-    if (!fresh.api && fresh.place !== 'vm' && (loggedIn || previous?.resetProbe)) {
+    if (!fresh.api && fresh.place !== 'vm' && !fresh.directoryPlace && (loggedIn || previous?.resetProbe)) {
       const enabled = readResetProbeEnabled(dir ?? baseClaudeHome());
       const status = changedIdentity
         ? { enabled, state: 'idle' as const, window: '5h' as const }
@@ -997,7 +997,8 @@ export class Accounts {
     const now = Date.now();
     const c = this.usableCache.get(id);
     if (c && now - c.at < USABLE_TTL_MS) return c.ok;
-    const ok = dir === null ? this.isDefaultVisible() : (this.db.placeOf(claudeKey(id)) === 'vm' || fs.existsSync(dir)) && this.isStoredLoggedIn({ id, dir });
+    const place = this.db.placeOf(claudeKey(id), true);
+    const ok = dir === null ? this.isDefaultVisible() : !!place && (place === 'vm' || fs.existsSync(dir)) && this.isStoredLoggedIn({ id, dir });
     this.usableCache.set(id, { ok, at: now });
     return ok;
   }
@@ -1027,7 +1028,11 @@ export class Accounts {
     if (!this.names || Date.now() - this.names.at > 5000) {
       const map = new Map<string, string>();
       map.set(DEFAULT_ID, localInfo(null).name ?? 'Claude 账号');
-      for (const a of this.s.list) map.set(a.id, a.label || localInfo(a.dir).name || '未登录账号');
+      for (const a of this.s.list) {
+        const row = this.record(a.id);
+        const name = row?.place === 'vm' || row?.directoryPlace ? row.observation?.name : localInfo(a.dir).name;
+        map.set(a.id, a.label || name || '未登录账号');
+      }
       this.names = { at: Date.now(), map };
     }
     return this.names.map.get(id) ?? null;
@@ -1037,7 +1042,11 @@ export class Accounts {
   init(): void {
     const changes: AccountChange[] = [];
     const active = this.s.active && this.find(this.s.active);
-    if (!active || !fs.existsSync(active.dir) || this.deps.store.isAccountDisabled('claude', active.id)) {
+    const present = (id: string, dir: string) => {
+      const row = this.record(id);
+      return !!row && !row.directoryPlace && (row.place === 'vm' || fs.existsSync(dir));
+    };
+    if (!active || !present(active.id, active.dir) || this.deps.store.isAccountDisabled('claude', active.id)) {
       const next = this.firstUsableAccount()?.id ?? null;
       const id = next === DEFAULT_ID ? null : next;
       if (id !== this.s.active) changes.push({ op: 'active', family: 'claude', id });
@@ -1046,7 +1055,7 @@ export class Accounts {
       const subId = this.deps.store.state.delegateDefaultAccounts[g];
       if (!subId || subId === DEFAULT_ID) continue;
       const subMainDir = this.dirFor(subId);
-      if (!subMainDir || !fs.existsSync(subMainDir)) {
+      if (!subMainDir || !present(subId, subMainDir)) {
         changes.push({ op: 'delegate', group: g, id: null });
       }
     }
@@ -1065,7 +1074,8 @@ export class Accounts {
     const initIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id)];
     for (const id of initIds) {
       const d = this.dirFor(id);
-      if (d === undefined) continue;
+      const account = d && this.record(id);
+      if (d === undefined || (account && (account.place === 'vm' || account.directoryPlace))) continue;
       if (d && !fs.existsSync(d)) continue; // 目录没了的账号别在 prepare 里把它重建出来
       if ((this.deps.processes?.(id) ?? 0) === 0) this.prepare(id);
       // 恢复 Claude 订阅账号的重置探测开关

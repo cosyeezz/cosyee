@@ -326,14 +326,21 @@ it('隔离订阅用异步身份观测采集历史，不同步读取身份或凭�
 });
 
 it('登记时识别指向隔离目录的别名，不给本机绑定', async () => {
-  const { dir, db } = await subscription('隔离');
+  const { dir, db, main } = await subscription('隔离');
   const alias = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'alias');
   fs.mkdirSync(path.dirname(alias), { recursive: true });
   fs.symlinkSync(dir, alias, 'junction');
   db.write([{ op: 'add', family: 'claude', account: { id: 'alias', dir: alias, label: '', createdAt: 1 } }]);
   const row = () => db.get({ ...key, id: 'alias' })!;
-  await vi.waitFor(() => expect(row().place).toBe('vm'));
+  await db.directoriesReady();
+  expect(row().place).toBe('vm');
+  const stat = vi.spyOn(fs, 'statSync');
+  const read = vi.spyOn(fs, 'readFileSync');
+  const exists = vi.spyOn(fs, 'existsSync');
+  const lstat = vi.spyOn(fs, 'lstatSync');
   expect(quotaBinding(row())).toBeUndefined();
+  main.list(); main.validateTarget('alias'); main.displayName('alias');
+  for (const spy of [stat, read, exists, lstat]) expect(spy.mock.calls.some(([file]) => String(file).startsWith(alias))).toBe(false);
 });
 
 it('别名实际归属与明确选择冲突时保留位置，拒绝换号和采集', async () => {
@@ -343,7 +350,8 @@ it('别名实际归属与明确选择冲突时保留位置，拒绝换号和采�
   fs.symlinkSync(dir, alias, 'junction');
   const target = { ...key, id: 'conflict' };
   db.write([{ op: 'add', family: target.family, place: 'host', account: { id: target.id, dir: alias, label: '', createdAt: 1 } }]);
-  await vi.waitFor(() => expect(db.get(target)).toMatchObject({ place: 'host', directoryPlace: 'vm' }));
+  await db.directoriesReady();
+  expect(db.get(target)).toMatchObject({ place: 'host', directoryPlace: 'vm' });
   expect(db.placeOf(target)).toBe('host');
   expect(db.placeOf(target, true)).toBeNull();
   expect(main.validateTarget(target.id).ok).toBe(false);

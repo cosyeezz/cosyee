@@ -371,6 +371,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       });
     }
     await store.load();
+    await store.accountDb.directoriesReady();
     places.attach();
     store.accountDb.setNodeBindingCheck(createNodeBindingChecker(topology?.bindings));
     backfillAccountPlaces({

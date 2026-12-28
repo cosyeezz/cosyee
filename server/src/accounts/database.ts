@@ -16,7 +16,7 @@ import {
   listField, localFamilies, modelMap, natural, panelKey, prepareLegacy, projectFields, rollbackBindings, runs, stored, text,
   type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
 } from './account-migration.js';
-import { ownsVmDirectory, resolveDirectoryPlace, type DirectoryPlace } from './isolated.js';
+import { initialVmPlace, resolveDirectoryPlace, type DirectoryPlace } from './isolated.js';
 import { delegatePoolFor } from './sources/claude.js';
 import { accountSource, canHideLocal } from './sources/index.js';
 import { kindOfRecord } from './record-kind.js';
@@ -230,7 +230,7 @@ function rowAccount(r: Row): AccountRecord {
   if (r.hidden !== null) a.hiddenIdentity = r.hidden as string;
   if (r.display_group !== null) a.displayGroup = r.display_group as string;
   if (r.place === 'host' || r.place === 'vm') a.place = r.place;
-  if (r.directory_place && r.directory_place !== r.place) a.directoryPlace = r.directory_place as DirectoryPlace;
+  if (r.directory_place && r.directory_place !== (r.place ?? 'host')) a.directoryPlace = r.directory_place as DirectoryPlace;
   if (r.moved_to !== null && r.moved_to !== undefined) a.movedTo = String(r.moved_to);
   if (r.kind !== null) {
     a.api = { kind: r.kind as AccountApi['kind'] };
@@ -425,6 +425,8 @@ export class AccountDatabase {
     }
   }
   private directoryQueue = Promise.resolve();
+  /** 启动回填必须在真实目录归属确定之后，否则会把旧库的隔离别名先写成 host。 */
+  directoriesReady() { return this.directoryQueue; }
   private verifyDirectory(row: AccountRecord, inferred: boolean) {
     const { family, id, dir, place } = row;
     if (!dir || id === 'default') return;
@@ -810,7 +812,7 @@ export class AccountDatabase {
           affected.touchPlace({ family, id: a.id });
         } else {
           let resolved: AccountPlace | null;
-          if (ownsVmDirectory(kindOfRecord(change), a.dir)) {
+          if (initialVmPlace(kindOfRecord(change), a.dir)) {
             resolved = 'vm';
           } else {
             const bindingStatus: NodeBindingStatus = this.nodeBindingCheck?.(family, a.id, change.api?.kind) ?? 'none';

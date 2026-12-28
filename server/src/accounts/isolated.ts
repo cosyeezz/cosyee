@@ -52,8 +52,7 @@ export async function resolveDirectoryPlace(kind: AccountKind, dir: string): Pro
       const root = isolatedAccountsRoot(type);
       const resolved = await fs.promises.realpath(root).catch(() => root);
       if (pathKey(path.dirname(real)) === pathKey(normalizeDir(resolved))) {
-        const name = path.basename(real);
-        if (!isSafeId(name) || RESERVED_NAMES.has(name.toLowerCase()) || WIN_RESERVED_RE.test(name)) return 'invalid';
+        if (!validAccountName(real)) return 'invalid';
         for (const p of [path.dirname(path.dirname(root)), path.dirname(root), root, real]) {
           const stat = await fs.promises.lstat(p);
           if (!stat.isDirectory() || stat.isSymbolicLink()) return 'invalid';
@@ -63,6 +62,19 @@ export async function resolveDirectoryPlace(kind: AccountKind, dir: string): Pro
     }
     return outsideHost(dir) || outsideHost(real) ? 'invalid' : 'host';
   } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'invalid'; }
+}
+
+/** 新增时仅为标准隔离目录预选位置，不作为真实归属证明。 */
+export function initialVmPlace(kind: AccountKind, dir: string): boolean {
+  const type = ACCOUNT_KIND_ENGINE[kind];
+  if (!supportsVm(type) || !path.isAbsolute(dir) || dir.split(/[\\/]+/).includes('..')) return false;
+  const target = normalizeDir(dir);
+  return pathKey(path.dirname(target)) === pathKey(normalizeDir(isolatedAccountsRoot(type))) && validAccountName(target);
+}
+
+function validAccountName(target: string): boolean {
+  const name = path.basename(target);
+  return isSafeId(name) && !RESERVED_NAMES.has(name.toLowerCase()) && !WIN_RESERVED_RE.test(name);
 }
 
 function checkRealDirOrMissing(p: string): boolean {
@@ -94,10 +106,7 @@ export function isIsolatedDir(dir: string | null | undefined, type: string): boo
   if (pathKey(targetAbs) === pathKey(rootAbs)) return false;
   if (pathKey(path.dirname(targetAbs)) !== pathKey(rootAbs)) return false;
 
-  const name = path.basename(targetAbs);
-  if (!isSafeId(name) || RESERVED_NAMES.has(name.toLowerCase()) || WIN_RESERVED_RE.test(name)) {
-    return false;
-  }
+  if (!validAccountName(targetAbs)) return false;
 
   for (const p of [isolatedBase, accountsBase, rootAbs, targetAbs]) {
     if (!checkRealDirOrMissing(p)) return false;

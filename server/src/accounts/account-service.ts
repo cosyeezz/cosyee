@@ -351,7 +351,7 @@ export class AccountService implements AccountSnapshots {
     const target = this.targets.get(token(key));
     const origin = target?.origin;
     const binding = target?.binding;
-    if (!target || origin?.place !== 'vm' || !origin.dir || !binding?.startsWith('vm:')) return;
+    if (!target || origin?.place !== 'vm' || origin.directoryPlace || !origin.dir || !binding?.startsWith('vm:')) return;
     return isolatedBinding(origin.dir, target.identityHash).then(current => {
       if (this.available() && this.targets.get(token(key)) === target && target.binding === binding && current !== binding) {
         this.deps.db.write([{ op: 'observe', key, generation: target.generation, value: { at: Date.now(), quotaBinding: null } }]);
@@ -379,10 +379,13 @@ export class AccountService implements AccountSnapshots {
     const current = () => {
       if (signal.aborted || !this.available() || sources[family].isLoggingIn(id)) return;
       const row = db.get(key);
-      if (row?.generation === generation && row.removedAt === null && !row.disabled) return row;
+      if (row?.generation === generation && row.removedAt === null && !row.disabled && !row.directoryPlace) return row;
     };
+    // 周期采集也要先复核，不能让三分钟捷径沿用已失效的隔离样本。
+    const verification = !immediate && this.verifyIsolated(key);
+    if (verification) await verification;
     const before = current();
-    if (!before || (before.directoryPlace && before.directoryPlace !== before.place)) return false;
+    if (!before) return false;
     this.verifyBinding(before);
     assertAccountAvailable(db, key);
     const lease = acquireAccountUse(db, key, 'collection');
@@ -469,6 +472,9 @@ export class AccountService implements AccountSnapshots {
     const { family, id, generation } = key;
     try {
       if (signal.aborted || !this.available() || this.deps.sources[family].isLoggingIn(id)) return;
+      const verification = this.verifyIsolated(key);
+      if (verification) await verification;
+      if (signal.aborted || !this.available()) return;
       this.verifyBinding(key);
       assertAccountAvailable(this.deps.db, key);
       const lease = acquireAccountUse(this.deps.db, key, 'collection');
@@ -658,7 +664,7 @@ export class AccountService implements AccountSnapshots {
     if (!quota && isolated) return null;
     if (vmDir && (binding !== await isolatedBinding(vmDir, row.identityHash) || signal.aborted)) return null;
     const current = this.current(id, generation);
-    if (!current || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
+    if (!current || current.directoryPlace || current.place !== row.place || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
     if (!vmDir && binding !== quotaBinding(current)) { this.verifyBinding(current); return null; }
     if (row.api ? current.api?.kind !== 'kiro' : !isolated && !this.subscriptionCurrent(current)) return null;
     const at = quota?.kind === 'claude' ? quota.info.at : started;
