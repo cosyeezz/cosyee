@@ -160,6 +160,7 @@ export interface ComposerProps {
 
 /** 给外部（选中回复）用的命令式接口 */
 export interface ComposerHandle {
+  sessionKey: string | null;
   /** 把文字追加到编辑区末尾（空编辑区则直接填入），光标放到末尾并聚焦 */
   appendText: (text: string) => void;
   /** 拒发默认静默追加；主动撤回、回退或回复失效指定写入方式并聚焦。返回 false 时留待重试。 */
@@ -424,6 +425,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // ───────────── 选中回复：聚焦编辑区 / 追加文字 ─────────────
 
   useImperativeHandle(handleRef, () => ({
+    sessionKey,
     appendText(text: string) {
       const ed = editorRef.current;
       if (!ed || disabled) return;
@@ -498,7 +500,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         editorRef.current?.focus();
       }
     },
-  }), [disabled, afterChange, saveDraftNow, send]);
+  }), [disabled, afterChange, saveDraftNow, send, sessionKey]);
 
   // 挂载及切换会话时恢复草稿：切走前先把当前内容写回旧会话，再读新会话的正文与引用；不抢焦点
   useLayoutEffect(() => {

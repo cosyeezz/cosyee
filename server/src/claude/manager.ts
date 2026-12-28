@@ -714,7 +714,7 @@ export class Manager {
   private omitImagesSubs = new WeakMap<Client, Set<string>>();
   /** 单条大消息入队后的临时积压额度（字节）：buffer 回落到基础阈值以下时清除 */
   private bufferAllowance = new WeakMap<Client, number>();
-  /** 「会话\0消息」→ 发送它的连接，只用来回送明确拒发；送达、拒发或断线后移除，最多保留 500 条 */
+  /** 「会话\0消息」→ 发送它的连接，送达、撤回、拒发或断线后移除，不受订阅切换影响 */
   private sendOrigins = new Map<string, Client>();
   /** 新会话已登记、但还没有消息被引擎接收：会话 → 仍在途的用户消息。全部确定失败时退回草稿 */
   private unstarted = new Map<string, Set<string>>();
@@ -2560,7 +2560,6 @@ export class Manager {
       const key = msg.sessionId + '\0' + msg.id;
       // 同一编号重复提交时保留原记录：前一次可能已被接收。
       if (!this.sendOrigins.has(key)) this.sendOrigins.set(key, client);
-      if (this.sendOrigins.size > 500) this.sendOrigins.delete(this.sendOrigins.keys().next().value!);
     }
     this.checkNotPurging(msg.sessionId);
     if (typeof msg.cwd !== 'string' || !msg.cwd) throw new Error('cwd 不能为空');
@@ -2779,6 +2778,14 @@ export class Manager {
       items: this.dual.local.mailbox.queue(id) });
   }
 
+  private settleSend(sessionId: string, id: string): void {
+    const key = sessionId + '\0' + id;
+    const origin = this.sendOrigins.get(key);
+    if (!origin) return;
+    this.sendOrigins.delete(key);
+    this.safeSend(origin, { t: 'send.settled', sessionId, id });
+  }
+
   /** 撤回成功后把信箱原文填回输入框。 */
   private async queueCancel(client: Client, sessionId: string, id: string): Promise<void> {
     // Withdraw the unconsumed grant before awaiting any driver. Cancellation itself remains best-effort.
@@ -2786,7 +2793,7 @@ export class Manager {
     try {
       const result = await this.dual.local.mailbox.cancel(sessionId, id);
       if (result.ok) {
-        this.sendOrigins.delete(sessionId + '\0' + id);
+        this.settleSend(sessionId, id);
         this.safeSend(client, { t: 'queue.cancelled', sessionId, id, ok: true, text: result.text });
         return;
       }
@@ -3840,7 +3847,7 @@ export class Manager {
         !this.isQuotaCompactActive(id) && !this.coordinator.isDraining(id) && !this.coordinator.isHolding(id),
       onDelivery: messageId => {
         this.unstarted.delete(id);
-        this.sendOrigins.delete(id + '\0' + messageId);
+        this.settleSend(id, messageId);
       },
       onRewound: () => {
         this.historyRewound(id, init.cwd);

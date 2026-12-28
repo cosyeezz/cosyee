@@ -1460,6 +1460,16 @@ export class Socket {
     return () => { this.openListeners.delete(l); };
   }
 
+  /** 连接失败时，这些请求尚未发出，下一次连上才会发送。 */
+  queuedRequestIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const m of this.queue) {
+      if (m.t === 'send' && m.id) ids.add(m.id);
+      if ((m.t === 'rewind' || m.t === 'prompt.reply') && m.reqId) ids.add(m.reqId);
+    }
+    return ids;
+  }
+
   /** 连接状态变化回调（connected = true / false） */
   onConnChange(l: (connected: boolean) => void) {
     this.connListeners.add(l);

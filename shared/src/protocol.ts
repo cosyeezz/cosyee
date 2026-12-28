@@ -3619,6 +3619,8 @@ export type ServerMsg =
    * retryNew=true 表示会话还没真正开始，下次发送仍按新会话处理。
    */
   | { t: 'send.rejected'; sessionId: string; id: string; retryNew?: boolean }
+  /** 送达或撤回，只通知原发送连接释放待确认原文。 */
+  | { t: 'send.settled'; sessionId: string; id: string }
   /** rewind 的结果。ok=true 时 prefillText 为被回退消息的原文；失败时 error 为原因 */
   | {
       t: 'rewind.result'; sessionId: string; reqId: string; targetId: string; ok: boolean;

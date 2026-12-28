@@ -1208,7 +1208,7 @@ it('coalesces overlapping V2 retry polls and skips cancelled work across an I/O 
 
 describe('明确拒发只回给发送者', () => {
   const other = '3' + id.slice(1);
-  const msgId = (n: number) => `0000000${n}-0000-4000-8000-000000000000`;
+  const msgId = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;
   const message = (n: number, text: string, sessionId = id) =>
     ({ t: 'send' as const, sessionId, cwd: tmpdir(), isNew: false, text, id: msgId(n), config });
   function setup() {
@@ -1264,6 +1264,22 @@ describe('明确拒发只回给发送者', () => {
       forward.mockImplementationOnce(() => { throw new Error('未发送'); });
       manager.handle(a.origin, message(2, '正文'));
       expect(a.rejected()[1]).toEqual({ t: 'send.rejected', sessionId: id, id: msgId(2) });
+    } finally { await close(); }
+  });
+
+  it('超过五百条待确认也保留发送者，取消订阅后仍单发完成回执', async () => {
+    const { manager, hooks, client, close } = setup();
+    try {
+      const a = client(), b = client();
+      for (let n = 1; n <= 501; n++) manager.handle(a.origin, message(n, 'x'));
+      manager.handle(a.origin, { t: 'unsubscribe', sessionId: id });
+      const { onDelivery, onSendFailed } = hooks();
+      onSendFailed(msgId(1), { code: 'TRANSPORT_LOST' });
+      onDelivery(msgId(2));
+      expect(a.rejected().map(m => m.id)).toEqual([msgId(1)]);
+      const result = { t: 'send.settled', sessionId: id, id: msgId(2) };
+      expect(a.send).toHaveBeenCalledWith(result);
+      expect(b.send).not.toHaveBeenCalledWith(result);
     } finally { await close(); }
   });
 

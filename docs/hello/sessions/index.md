@@ -7,5 +7,5 @@
 - 辅助/标题 → auxiliary-models.md
 - 接续/回收站 → origin-nest.md
 - 协调器压缩、闲置预整理、交接转交、命令前快照、写库失败放行、后台任务与未读回注 → idle-compact.md
-- 草稿 → composer-draft.md
+- 草稿、拒发、撤回与回退 → composer-draft.md
 - 引擎/分支 → main-engine.md

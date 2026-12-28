@@ -1,13 +1,18 @@
 ---
 paths:
   - web/src/ui/composer/draft.ts
+  - web/src/ui/composer/Composer.tsx
+  - web/src/app/rejectedSends.ts
+  - web/src/app/MainApp.tsx
   - web/src/core/newDraftId.ts
   - web/src/core/lastSession.ts
 ---
 
 ## 概要
 
-- 输入框草稿按会话存：`web/src/ui/composer/draft.ts`，键 `cosyee.draft.<会话id>`，值含正文与引用卡片，最多保留 50 个会话。
+- 输入框草稿按会话存：`web/src/ui/composer/draft.ts`，键 `cosyee.draft.<会话id>`，值含正文与引用卡片，不按条数淘汰，也不在每次保存时扫描整个存储。配额不足时仅在本页保留，刷新前应另存。
+- 待确认发送按会话和消息编号保存，不与恢复原文共用容量。引擎接收事件、重放、撤回成功或单发给原连接的 `send.settled` 释放记录；断线只保留 Socket 尚未发出的请求。只有明确拒发恢复原文，按应答顺序追加。同目录新草稿已换编号时，首条拒发退回现有草稿。
+- 撤回、回退、失效回复和拒发按已提交的输入框编号恢复，未打开的直接写到所属草稿。组字或禁用时暂存，解除后进输入框，切走则进原草稿。
 - Composer（`web/src/ui/composer/Composer.tsx`）以 `sessionKey` 为键：正文防抖 300ms 写，引用增删改与切会话立即写；`sessionKey` 变化时先把编辑区写回旧会话，再读新会话草稿。
 - MainApp 传 `sessionKey={sel?.id}`。新建会话在发首条消息前也有 id（`draftSel` 预分配，右侧面板据此拉探测进程）。
 - 每个工作空间「未发出的新会话 id」记在 `web/src/core/newDraftId.ts`（localStorage `cz-new-draft-ids`，按目录键不区分大小写）：`draftSel` 用 `newDraftId(cwd)` 沿用；`dispatchSend` 在 `isNew` 时 `forgetNewDraftId`，下次新建才分配新 id。

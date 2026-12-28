@@ -4,6 +4,7 @@ import { act, type ReactElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountRow, AccountSnapshot, ServerMsg, SessionSummary } from '@cosyee/shared';
 import { api, socket } from '../core/api';
+import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
 import { accountStore } from '../core/accounts';
 import { MainApp } from './MainApp';
 
@@ -218,6 +219,31 @@ describe('服务端明确拒发后恢复原文', () => {
     expect(editor().textContent!.match(/原文/g)).toHaveLength(1);
     expect(editor().textContent).toMatch(/^新草稿/);
     expect(sent()).toHaveLength(1);
+  });
+
+  it('后台百条撤回不挤掉当前拒发，直接追加到带引用的草稿', async () => {
+    await open();
+    const quotes = [{ quote: '引用', reply: '回复' }];
+    writeSessionDraft('s2', { text: '已有', quotes });
+    const items = Array.from({ length: 101 }, (_, n) => `item${n}!`);
+    for (const id of items) await emit({ t: 'queue.cancelled', sessionId: 's2', id, ok: true, text: id });
+    await enter('待确认');
+    await reject(lastId());
+    expect(editor().textContent).toBe('待确认');
+    expect(readSessionDraft('s2')).toEqual({ text: ['已有', ...items].join('\n'), quotes });
+  });
+
+  it('组字时多条拒发在切走后按到达顺序写回', async () => {
+    await open();
+    await enter('甲');
+    const first = lastId();
+    await enter('乙');
+    await act(async () => { editor().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await reject(lastId());
+    await reject(first);
+    await act(async () => shell.sidebar.props.onSelectSession('s2'));
+    expect(readSessionDraft('s1').text).toBe('乙\n甲');
+    expect(editor().textContent).toBe('');
   });
 
   it('引擎接收后即使再收到拒发也不恢复', async () => {

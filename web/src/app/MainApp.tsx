@@ -150,7 +150,7 @@ import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { snapshotUsageForMeter } from '../ui/usage/UsageMeter';
-import { writeSessionDraft } from '../ui/composer/draft';
+import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
@@ -2140,13 +2140,30 @@ export function MainApp() {
   }, [sel, selCwd, ownerConfig]);
 
   // 撤回 / 回退 / prompt.reply 的结果：把原文填回输入框
+  // 只有已挂载但正在组字或禁用的输入框需要等待。切走后接在卸载保存的草稿后面。
+  const deferredText = useRef<{ id: string; text: string; how?: 'append' | 'replace' }[]>([]);
   const restoreRejected = useCallback(() => {
-    rejectedSends.current.flush(selRef.current?.id ?? null, (id, text, how) => composerRef.current?.restoreRejectedText(id, text, how) ?? false);
-  }, [selRef]);
-  const recoverText = useCallback((id: string, text: string, how: 'append' | 'replace') => {
-    rejectedSends.current.recover(id, text, how);
+    const waiting = deferredText.current;
+    if (!waiting.length) return;
+    const editor = composerRef.current;
+    let blocked = false;
+    deferredText.current = waiting.filter(({ id, text, how }) => {
+      if (editor?.sessionKey === id) {
+        blocked ||= !editor.restoreRejectedText(id, text, how);
+        return blocked;
+      }
+      const draft = readSessionDraft(id);
+      writeSessionDraft(id, { ...draft, text: how === 'replace' || !draft.text ? text : `${draft.text}\n${text}` });
+      return false;
+    });
+  }, []);
+  const recoverText = useCallback((id: string, text: string, how?: 'append' | 'replace') => {
+    deferredText.current.push({ id, text, how });
     restoreRejected();
   }, [restoreRejected]);
+  useEffect(() => socket.onConnChange(connected => {
+    if (!connected) rejectedSends.current.disconnect(socket.queuedRequestIds());
+  }), []);
   // 切回会话、解除禁用、输入框重新挂载都会重渲染；没有待恢复的原文时不做事
   useEffect(restoreRejected);
   useEffect(() => {
@@ -2170,6 +2187,7 @@ export function MainApp() {
   useEffect(() => socket.on((m) => {
     const rejected = rejectedSends.current.handle(m);
     if (rejected) {
+      let owner = rejected.sessionId;
       if (m.t === 'send.rejected' && m.retryNew) {
         // 会话还没开始：退回草稿，下次仍按新会话发送，并恢复当时选的引擎、账号、模型和强度
         const { sessionId, cwd: dir, account, config: cfg } = rejected;
@@ -2182,9 +2200,9 @@ export function MainApp() {
           const cur = selRef.current;
           if (cur && !cur.fresh) setSel({ ...cur, fresh: true });
           bumpRejected((n) => n + 1);
-        } else if (draft !== sessionId) rejectedSends.current.move(rejected, draft);
+        } else owner = draft;
       }
-      restoreRejected();
+      recoverText(owner, rejected.text);
       return;
     }
     if (m.t === 'queue.cancelled') {
@@ -2216,7 +2234,7 @@ export function MainApp() {
         flash,
       });
     }
-  }), [flash, patch, recoverText, restoreRejected, selRef, configRef, setSel, applyMode]);
+  }), [flash, patch, recoverText, selRef, configRef, setSel, applyMode]);
 
   const onInterrupt = useCallback(() => {
     if (sel) socket.send({ t: 'interrupt', sessionId: sel.id });
