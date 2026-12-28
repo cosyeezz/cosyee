@@ -226,16 +226,29 @@ describe('Composer 草稿', () => {
     expect(m.ref.current!.hasContent()).toBe(true);
   });
 
+  it('全文替换掉标签后立即卸载，重新打开也不会发出旧附件', () => {
+    writeSessionDraft(SID, { text: '看 @"/a/b.ts"' });
+    mount({ sessionKey: SID }).type('x');
+    unmount();
+    expect(readSessionDraft(SID).text).toBe('x');
+    const next = mount({ sessionKey: SID });
+    expect(next.ed().querySelector('.cz-chip')).toBeNull();
+    next.key('Enter');
+    expect(next.onSend.mock.calls[0][0]).toBe('x');
+  });
+
   it('草稿里的标签写回时还是 @"路径"', () => {
     writeSessionDraft(SID, { text: '看 @"/a/b.ts"' });
     const m = mount({ sessionKey: SID });
-    m.type('x');
+    act(() => {
+      m.ed().prepend('再');
+      m.ed().dispatchEvent(new Event('input', { bubbles: true }));
+    });
     unmount();
-    expect(readSessionDraft(SID).text).toBe('看 @"/a/b.ts"'); // 未过防抖卸载不改写
+    expect(readSessionDraft(SID).text).toBe('再看 @"/a/b.ts"'); // 未过防抖卸载也要保存，标签仍可恢复
     const m2 = mount({ sessionKey: SID });
     m2.key('Enter');
-    expect(m2.onSend.mock.calls[0][0]).toContain('@');
-    void m;
+    expect(m2.onSend.mock.calls[0][0]).toContain('@"/a/b.ts"');
   });
 
   it('发送后清除草稿', () => {
