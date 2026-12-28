@@ -32,6 +32,13 @@ it('目标子窗口优先采用自身用量并从顶层补重置时间', () => {
   expect(next?.limits).toMatchObject([{ kind: 'session', percent: 25, resetsAt: 120_000 }]);
 });
 
+it('其他子窗口已更新仍补上缺席的顶层目标窗口', () => {
+  const next = mergeClaudeEvent(null, { type: 'rate_limit_event', rate_limit_info: {
+    rateLimitType: 'five_hour', utilization: 0.8, unifiedWindows: { seven_day: { utilization: 0.25 } },
+  } }, 1);
+  expect(next?.limits).toMatchObject([{ kind: 'weekly', percent: 25 }, { kind: 'session', percent: 80 }]);
+});
+
 it('Codex 迟到推送只忽略旧周期窗口，完整读可改回', () => {
   const old = parseCodexRateLimits({ rateLimits: { primary: { rejected: true, resetsAt: 100 } } }, 1);
   const update = { rateLimits: { primary: { usedPercent: 10, resetsAt: 69 }, secondary: { usedPercent: 30 } } };
