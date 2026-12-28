@@ -15,7 +15,7 @@ export interface RetryPorts {
   delegate(id: string): boolean;
   account(id: string): { id: string; dir?: string | null } | null | undefined;
   defaultAccount: string;
-  suggest(account: string, id: string): { account: string; remainPct: number } | null | undefined;
+  suggest(account: string, id: string, update: (pick: StopInfo['suggest'] | null) => void): StopInfo['suggest'] | null | Promise<StopInfo['suggest'] | null>;
   check(id: string, runner: V2MainEngine): void;
   align(id: string, config: SessionConfig): SessionConfig;
   restored(id: string, runtime: Restored): boolean;
@@ -102,11 +102,21 @@ export class Retry {
     } else if (held === undefined) held = stops.get(id);
     const cwd = runners.get(id)?.cwd ?? cwdOf.get(id) ?? held?.cwd;
     const account = ev.kind === 'rate_limit' ? runners.get(id)?.accountId ?? this.actions.account(id)?.id : undefined;
-    let suggest;
+    let written: StopInfo | undefined, suggest: StopInfo['suggest'];
+    const update = (pick: StopInfo['suggest'] | null) => {
+      if (this.closed || !written || this.p.retrying.has(id) || !stops.isCurrent(id, written)) return;
+      if (pick?.account === suggest?.account && pick?.remainPct === suggest?.remainPct) return;
+      const next = stops.replaceIfCurrent(id, written, { ...written, suggest: pick ?? undefined });
+      if (next && owner?.held === written) owner.held = next;
+    };
     if (account) {
-      try { suggest = this.actions.suggest(account, id); } catch { /* 建议不可用不影响排期 */ }
+      try {
+        const initial = this.actions.suggest(account, id, update);
+        if (initial instanceof Promise) void initial.then(update).catch(() => {});
+        else suggest = initial ?? undefined;
+      } catch { /* 建议不可用不影响排期 */ }
     }
-    const written = stops.replaceIfCurrent(id, held, { ...scheduleStop(ev, held, this.p.now()),
+    written = stops.replaceIfCurrent(id, held, { ...scheduleStop(ev, held, this.p.now()),
       ...(cwd && { cwd }), ...(account && { account }), ...(suggest && { suggest }) });
     if (written && owner) owner.held = written;
     return written;

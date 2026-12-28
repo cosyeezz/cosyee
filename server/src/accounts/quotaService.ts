@@ -53,7 +53,32 @@ export class QuotaService {
     return { ...snapshot, stale, querySucceeded };
   }
 
-  peek(key: AccountKey): Result { return this.read(key, this.accounts.quotaSource(key, true)); }
+  private candidate(key: AccountKey, proofs?: Set<object>): Result {
+    const source = this.accounts.quotaSource(key, true);
+    const result = this.read(key, source);
+    if (source?.isolated && !(source.verified && proofs?.has(source.verified))) result.querySucceeded = false;
+    return result;
+  }
+
+  peek(key: AccountKey): Result { return this.candidate(key); }
+
+  /** 证明仅供本次选择使用；采样更换或下一次核对都会使旧证明失效。 */
+  advice<T>(ids: string[], choose: (peek: (key: AccountKey) => Result) => T, update?: (result: T) => void): T | Promise<T> {
+    const proofs = new Set<object>();
+    const checks: Promise<void>[] = [];
+    for (const id of ids) {
+      const check = this.accounts.verifyIsolated({ family: claude.family, id });
+      if (check) checks.push(check.then(proof => { if (proof) proofs.add(proof); }, () => {}));
+    }
+    const pick = () => choose(key => this.candidate(key, proofs));
+    if (!checks.length) return pick();
+    let timer: NodeJS.Timeout;
+    const timeout = new Promise<void>(done => { timer = setTimeout(done, 5000); timer.unref(); });
+    const final = Promise.race([Promise.all(checks), timeout]).finally(() => clearTimeout(timer)).then(pick);
+    if (!update) return final;
+    void final.then(update).catch(() => {});
+    return pick();
+  }
 
   async get(key: AccountKey, { refresh = false, turn = false, signal }: Options = {}): Promise<Result> {
     const verification = this.accounts.verifyIsolated(key);

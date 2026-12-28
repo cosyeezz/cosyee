@@ -324,7 +324,8 @@ it('隔离订阅用异步身份观测采集历史，不同步读取身份或凭�
   expect(main.currentUsageGeneration(key.id)).toBeUndefined();
   await collect();
   const rows = main.list().list.map(a => ({ backend: 'claude' as const, id: a.id }));
-  const pick = suggestSessionAccount('other', 'claude', undefined, rows, k => main.validateTarget(k.id).ok ? {} : undefined, k => quota.peek(k));
+  const pick = await quota.advice([key.id], peek => suggestSessionAccount('other', 'claude', undefined, rows,
+    k => main.validateTarget(k.id).ok ? {} : undefined, peek));
   expect(calls).toEqual([]);
   expect(main.validateTarget(key.id)).toEqual({ ok: true, dir });
   expect(pick?.account).toBe(key.id);
@@ -487,10 +488,10 @@ it('隔离核验在途停荐、合并请求，旧核验不撤销新采样', asyn
   await collect();
   const binding = db.get(key)?.observation?.quotaBinding;
   expect(binding).toBeTruthy();
-  expect(quota.peek(key).querySucceeded).toBe(true);
+  expect(await quota.advice([key.id], peek => peek(key).querySucceeded)).toBe(true);
   gate.resolve(); await first;
   expect(db.get(key)?.observation?.quotaBinding).toBe(binding);
-  expect(quota.peek(key).querySucceeded).toBe(true);
+  expect(await quota.advice([key.id], peek => peek(key).querySucceeded)).toBe(true);
 });
 
 it('登记时识别指向隔离目录的别名，不给本机绑定', async () => {
@@ -526,6 +527,36 @@ it('别名实际归属与明确选择冲突时保留位置，拒绝换号和采�
   expect(quotaBinding(db.get(target)!)).toBeUndefined();
   expect((await quota.get(target, { refresh: true })).querySucceeded).toBe(false);
   expect(usage).toHaveBeenCalledOnce();
+});
+
+it('隔离停止建议立即显示，五秒超时不放行', async () => {
+  const { quota } = await subscription('隔离');
+  const gate = deferred<void>();
+  const stat = fs.promises.stat;
+  vi.spyOn(fs.promises, 'stat').mockImplementationOnce(async (file, opts) => {
+    await gate.promise;
+    return stat(file, opts);
+  });
+  vi.useFakeTimers();
+  try {
+    const update = vi.fn();
+    expect(quota.advice([key.id], peek => peek(key).querySucceeded, update)).toBe(false);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(update).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(update).toHaveBeenCalledWith(false);
+  } finally { vi.useRealTimers(); gate.resolve(); }
+});
+
+it('停止建议逐次复核隔离绑定，同步读取永不沿用旧凭据', async () => {
+  const { quota, credential, web } = await subscription('隔离');
+  const pick = () => quota.advice([key.id], peek => peek(key).querySucceeded);
+  expect(quota.peek(key).querySucceeded).toBe(false);
+  expect(await pick()).toBe(true);
+  credential('changed');
+  expect(quota.peek(key).querySucceeded).toBe(false);
+  expect(await pick()).toBe(false);
+  expect(web()).toBeNull();
 });
 
 it('隔离完整采集恢复推荐，凭据续期后复核失效', async () => {

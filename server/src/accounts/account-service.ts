@@ -75,7 +75,8 @@ const roots = {
 };
 const token = ({ family, id }: AccountKey) => `${family}:${id}`;
 type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 'removedAt' | 'identityHash' | 'directoryPlace'> & {
-  checking?: Promise<void>;
+  checking?: Promise<object | undefined>;
+  verified?: object;
   sampledAt?: number | null;
   binding?: string;
   origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place' | 'directoryPlace'>;
@@ -297,7 +298,7 @@ export class AccountService implements AccountSnapshots {
     const binding = row.observation?.quotaBinding;
     const origin = binding ? { family, id, dir: row.dir, api: row.api, place: row.place, directoryPlace: row.directoryPlace } : undefined;
     if (removedAt === null && generation === old?.generation && disabled === old.disabled && old.directoryPlace === row.directoryPlace) {
-      if (old.binding !== binding || old.sampledAt !== row.observation?.quota.fullAt) old.checking = undefined;
+      if (old.binding !== binding || old.sampledAt !== row.observation?.quota.fullAt) old.checking = old.verified = undefined;
       old.sampledAt = row.observation?.quota.fullAt;
       old.binding = binding;
       old.origin = origin;
@@ -358,8 +359,10 @@ export class AccountService implements AccountSnapshots {
     const binding = target?.binding;
     if (!target || origin?.place !== 'vm' || origin.directoryPlace || !origin.dir || !binding?.startsWith('vm:')) return;
     if (target.checking) return target.checking;
-    const check = isolatedBinding(origin.dir, target.identityHash).then(current => {
-      if (this.available() && this.targets.get(token(key)) === target && target.checking === check && current !== binding) {
+    target.verified = undefined;
+    const check: Promise<object | undefined> = isolatedBinding(origin.dir, target.identityHash).then(current => {
+      if (this.available() && this.targets.get(token(key)) === target && target.checking === check) {
+        if (current === binding) return target.verified = {};
         this.deps.db.write([{ op: 'observe', key, generation: target.generation, value: { at: Date.now(), quotaBinding: null } }]);
       }
     }).finally(() => { if (target.checking === check) target.checking = undefined; });
@@ -372,7 +375,7 @@ export class AccountService implements AccountSnapshots {
     const target = this.targets.get(token(key));
     if (forAdvice && target) this.verifyBinding(target);
     const row = this.ready().view(key);
-    if (target && row) return { row, generation: target.generation, epoch: target as object, hasBinding: !!target.binding, blocked: !!target.directoryPlace || !!target.checking };
+    if (target && row) return { row, generation: target.generation, epoch: target as object, isolated: target.origin?.place === 'vm' && target.binding?.startsWith('vm:'), verified: target.verified, hasBinding: !!target.binding, blocked: !!target.directoryPlace || !!target.checking };
   }
 
   /** 即时读取复用采集的租约与身份检查，独立于周期任务的三分钟捷径。 */

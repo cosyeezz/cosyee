@@ -335,7 +335,7 @@ export interface ManagerOptions {
   /** 账号切换事件日志存储；不传时若 dots.stateDir 可用则自动创建 */
   switchLog?: AccountSwitchLog;
   /** rate_limit 时根据额度缓存推荐其它剩余最多的可用账号（无可用返回 null） */
-  suggestAccount?: (exclude: string, engine: EngineId, model: string | undefined) => { account: string; remainPct: number } | null;
+  suggestAccount?: (exclude: string, engine: EngineId, model: string | undefined, update?: (pick: StopInfo['suggest'] | null) => void) => StopInfo['suggest'] | null | Promise<StopInfo['suggest'] | null>;
   /**
    * 新会话首条消息发出后记下它的选择（账号 + 对齐后的模型 / 强度）：写该账号的模型记忆、全局默认模型、上次新会话账号。
    * 由 server 接到 StateStore.rememberModelChoice / setLastDraftAccount（与 /api/defaults、draft-account 共用同一批方法）。
@@ -1024,7 +1024,7 @@ export class Manager {
         beforeRetry: () => this.foreground.beforeRetry(),
         delegate: id => !!this.peekJobs(id)?.list().some(j => j.state === 'running'),
         account: id => this.sessionAccount(id), defaultAccount: DEFAULT_ID,
-        suggest: (account, id) => this.suggestForSession(id, account),
+        suggest: (account, id, update) => this.suggestForSession(id, account, update),
         check: (id, runner) => this.checkRunnerAccount(id, runner), align: (id, config) => this.alignedForSend(id, config),
         restored: (id, runtime) => this.quotaCompacts.get(id) === runtime,
         release: id => { if (this.quotaRetryPaused.delete(id)) this.coordinator.syncFlowHolds(id); },
@@ -1034,15 +1034,15 @@ export class Manager {
         },
         switch: async (id, stop) => {
           const engine = this.engineIdOf(id);
-          const pick = this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account);
+          const pick = await this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account);
           if (!pick) return { ok: false, error: '没有其它可用账号' };
           if (!hasAccountCatalog(engine) && !this.modelLists.get(engine + ':' + pick.account)?.length
               && !this.engineDefaults?.(engine, pick.account)?.model) {
             await this.engineList(pick.account, false, engine);
-            if (this.engineIdOf(id) !== engine || this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account)?.account !== pick.account)
-              return { ok: false, error: '没有其它可用账号' };
             if (!this.modelLists.get(engine + ':' + pick.account)?.length) return { ok: false, error: '模型不可用' };
           }
+          if ((await this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account))?.account !== pick.account || this.engineIdOf(id) !== engine)
+            return { ok: false, error: '没有其它可用账号' };
           const { model, effort } = this.defaultConfigForAccount(id, pick.account);
           if (!this.stops?.isCurrent(id, stop) || this.retrying.has(id)) return { ok: false, busy: true };
           return this.switchSessionAccount(id, pick.account, { model, effort, run: true });
@@ -3497,8 +3497,8 @@ export class Manager {
     return account;
   }
 
-  private suggestForSession(id: string, account?: string) {
-    return account ? this.suggestAccount?.(account, this.engineIdOf(id), this.sessionConfigOf(id)?.model) : null;
+  private suggestForSession(id: string, account?: string, update?: (pick: StopInfo['suggest'] | null) => void) {
+    return account ? this.suggestAccount?.(account, this.engineIdOf(id), this.sessionConfigOf(id)?.model, update) : null;
   }
 
   private sessionAccount(id: string) {
