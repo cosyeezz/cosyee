@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import type { EngineContextUsage } from '@cosyee/shared';
 import { fault, type DriverEvent, type DriverSession } from '../contract.js';
+import { waitForTurn } from '../consumers/turn.js';
 import { fixture } from './fake-adapter.js';
 import type { Session } from './session.js';
 import { readRecord } from './store.js';
@@ -145,6 +146,27 @@ it('借号压缩：换到其他账号压缩后再换回，重启显示压缩后�
   })).toBe(8_000);
 });
 
+it('回退后快照与等待只认保留的上一轮，全部截断则为空', async () => {
+  await restart(async ({ s }) => {
+    for (const messageId of ['two', 'one']) {
+      await s.invoke('rewind', 'apply', { messageId });
+      expect(s.state().lastTurn?.messageIds ?? []).toEqual(messageId === 'two' ? ['one'] : []);
+      expect(s.state().lastTurn).toEqual(s.store.lastTurn('s'));
+      const info = { ...await s.info(), lastSeq: 0 };
+      for (const state of ['duplicate', 'queued'] as const) {
+        await expect(waitForTurn({ session: s, info }, messageId, { state })).rejects.toMatchObject({ code: 'TRANSPORT_LOST' });
+      }
+    }
+  });
+});
+
+it('冷开在未结束尾轮之前找最近已结束轮', async () => {
+  await restart(async ({ s }) => {
+    s.store.start('s', { turnId: 'unfinished', startedBy: 'message', startedAt: 3, messageIds: ['three'] });
+    expect(s.store.lastTurn('s')?.messageIds).toEqual(['two']);
+  });
+});
+
 it('回退后作废旧用量，之后的新用量照常保存', async () => {
   const rewind = async ({ s, live }: Stage) => {
     live.rewind = async () => ({ kind: 'fake', id: 'rewound' });
@@ -173,6 +195,7 @@ it('回退被引擎拒绝时保留用量，结果不明的补完后作废', asyn
     expect(saved()).toBe(OLD);
     live.rewound = async () => true;
     expect(await s.settleRewind()).toBeTruthy();
+    expect(s.state().lastTurn?.messageIds).toEqual(['one']);
     expect(saved()).toBeUndefined();
   })).toBeNull();
 });

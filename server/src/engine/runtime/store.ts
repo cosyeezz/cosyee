@@ -747,7 +747,8 @@ export class Store {
     return { ...turn, messageIds, consumedSteerIds };
   }
   lastTurn(s: string) {
-    const row = this.sql('SELECT data FROM turns WHERE s=? ORDER BY rowid DESC LIMIT 1').get(s);
+    const row = this.sql(`SELECT data FROM turns WHERE s=? AND json_extract(data,'$.endedAt') IS NOT NULL
+      AND json_extract(data,'$.outcome') IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(s);
     const turn = row && this.readTurn(s, row.data);
     return turn?.outcome && turn.endedAt !== undefined ? { ...turn, outcome: turn.outcome, endedAt: turn.endedAt } : null;
   }

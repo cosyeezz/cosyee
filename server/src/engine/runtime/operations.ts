@@ -279,8 +279,10 @@ function finishRewind(s: Session, { messageId, discard }: RewindIntent, native: 
   const r = s.record;
   const { row, prefill } = s.store.point(s.sessionId, messageId);
   let settle = () => {};
+  let lastTurn = s.current.lastTurn;
   s.saveConfiguration(r, saved => {
     s.store.branch(s.sessionId, row);
+    lastTurn = s.store.lastTurn(s.sessionId);
     settle = s.registry.mailbox.discardInputs(s.sessionId, discard);
     s.saveCompaction(null);
     // 展示历史由宿主另行截断，留个标记，截完再删。
@@ -289,6 +291,7 @@ function finishRewind(s: Session, { messageId, discard }: RewindIntent, native: 
     saved.native = native;
     delete saved.lastContext;
   });
+  s.stream.rewound(lastTurn);
   r.native = native;
   // 用量随历史一起变了，等引擎重新上报。
   s.resetContext();
