@@ -17,8 +17,7 @@ import { taskPeerKey, type Mailbox } from './mailbox.js';
 
 export interface PeerSessionManager {
   startPeerTurn(params: PeerTurnStartParams): Promise<void>;
-  cancelPeerTurn(sessionId: string, msgId: string): Promise<'cancelled_queued' | 'interrupted' | 'noop'>;
-  deliverPeerQueue(sessionId: string): Promise<void>;
+  coordinator: Pick<import('../session/types.js').Coordinator, 'run'>;
   isSessionActiveOrPendingResume(sessionId: string): boolean;
   setPeerTurnListener(fn: PeerTurnListener | null): void;
 }
@@ -205,7 +204,7 @@ export class CollabExecutor {
       if (this.stopped || this.db.isClosed) return;
       if (!this.manager.isSessionActiveOrPendingResume(sid)) {
         try {
-          await this.manager.deliverPeerQueue(sid);
+          await this.manager.coordinator.run({ type: 'resume', sessionId: sid }, { by: 'system', reason: 'recovery' });
         } catch { /* ignore */ }
       }
     }
@@ -432,15 +431,18 @@ export class CollabExecutor {
       return;
     }
 
-    const outcome = await this.manager.cancelPeerTurn(task.session_id, turn.msg_id ?? '');
+    const result = await this.manager.coordinator.run({ type: 'stop', sessionId: task.session_id, messageId: turn.msg_id ?? '' },
+      { by: 'peer', machine: task.peer });
+    if (result.status === 'failed') throw new Error(result.error);
+    const outcome = result.status === 'done' ? result.stopped : undefined;
 
     if (this.stopped || this.db.isClosed) return;
     const fresh = this.db.getTurn(taskId, mail.turn);
     if (!fresh || TERMINAL_TURN_STATES.has(fresh.state)) return;
 
-    if (outcome === 'cancelled_queued') {
+    if (outcome === 'unqueued') {
       this.finishTurn(taskId, mail.turn, task.peer, task.session_id, 'cancelled', '');
-    } else if (outcome === 'noop' && !this.manager.isSessionActiveOrPendingResume(task.session_id)) {
+    } else if (outcome !== 'interrupted' && !this.manager.isSessionActiveOrPendingResume(task.session_id)) {
       this.finishTurn(taskId, mail.turn, task.peer, task.session_id, 'cancelled', '');
     }
     // outcome === 'interrupted'：等待 onPeerTurn(end) 产出 cancelled 结果

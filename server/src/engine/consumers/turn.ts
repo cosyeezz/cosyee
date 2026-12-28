@@ -23,8 +23,18 @@ async function requestStop(session: EngineSession, id: string, fastCancel?: bool
   return session.interrupt({ turnId: turn.turnId, ...(fastCancel ? { fastCancel: true } : {}) });
 }
 
+export async function stopMessage(session: EngineSession, messageId: string): Promise<import('../../session/types.js').StopDisposition> {
+  const action = await requestStop(session, messageId);
+  if (action === 'withdrawn') return 'unqueued';
+  if (action) return 'interrupted';
+  const { lastTurn, turn } = session.state();
+  if (lastTurn?.messageIds.includes(messageId)) return 'ended';
+  return turn && !turn.messageIds.includes(messageId) ? 'other-turn' : 'unknown';
+}
+
 export async function cancelMessage(session: EngineSession, messageId: string) {
-  return Boolean(await requestStop(session, messageId));
+  const action = await stopMessage(session, messageId);
+  return action === 'unqueued' || action === 'interrupted';
 }
 
 async function stopTracked(session: EngineSession, id: string, track: boolean, fastCancel?: boolean): Promise<StopEvidence> {

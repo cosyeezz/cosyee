@@ -19,6 +19,21 @@ async function working(text = 'HOLD', controls?: 'normal') {
   return { h, c: h.manager.coordinator, r: h.manager['runners'].get(SID)!, box: h.dual.local.mailbox };
 }
 
+it('跨机旧轮取消不能打断新轮；定时取消按当前轮成员中断', async () => {
+  f = crashFixture('claude', 'normal');
+  const h = f.boot();
+  const first = h.send('第一轮', undefined, true);
+  await until(() => f.received().length && h.dual.local.registry.peekLocal(SID)?.state().lastTurn?.messageIds.includes(first));
+  const second = h.send('HOLD');
+  await until(() => h.dual.local.registry.peekLocal(SID)?.state().turn?.messageIds.includes(second));
+  const c = h.manager.coordinator;
+  expect(await c.run({ type: 'stop', sessionId: SID, messageId: first }, { by: 'peer', machine: 'remote' }))
+    .toEqual({ status: 'done', stopped: 'ended' });
+  expect(h.dual.local.registry.peekLocal(SID)?.state().turn?.messageIds).toContain(second);
+  expect(await c.run({ type: 'stop', sessionId: SID, messageId: second }, { by: 'schedule', jobId: second }))
+    .toEqual({ status: 'done', stopped: 'interrupted' });
+});
+
 it('协调器配置冷会话不启动、不移除停止记录', async () => {
   f = crashFixture();
   const h = f.boot();

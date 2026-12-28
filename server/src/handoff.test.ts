@@ -1544,7 +1544,7 @@ describe('额度压缩与原账号续跑', () => {
     expect(h.accounts.boundAccount(SID)).toBe('acc-c');
     expect(h.configs.get(SID)).toEqual(original);
     expect(h.manager.hasLiveRunner(SID)).toBe(false);
-    await h.manager.deliverPeerQueue(SID);
+    await h.manager.coordinator.run({ type: 'resume', sessionId: SID }, { by: 'system', reason: 'recovery' });
     expect(h.mailbox.entries(SID)).toMatchObject([{ text: '追加', state: 'held' }]);
     await h.manager.shutdown();
     await h.store.idle();

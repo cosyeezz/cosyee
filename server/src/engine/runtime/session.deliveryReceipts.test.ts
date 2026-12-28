@@ -1020,7 +1020,9 @@ it('同轮两次插话返回不等于消费，活跃占用不可重发，明确�
     expect(h.db.prepare("SELECT state FROM delivery_receipts WHERE s='s' AND id='two'").get()).toEqual({ state: 'withdrawn' });
     expect(h.db.prepare("SELECT json_extract(data,'$.uuid') AS id FROM frames WHERE s='s'").all()).toEqual([{ id: 'base' }]);
     h.emit({ kind: 'steer.consumed', data: { messageId: 'two' } });
+    expect(h.s.state().turn?.messageIds).toEqual(['base']);
     h.emit({ kind: 'steer.consumed', data: { messageId: 'one' } });
+    expect(h.s.state().turn?.messageIds).toEqual(['base', 'one']);
     expect(reserved(h)).toEqual([]);
     expect(h.s.store.pending('s')).toEqual([]);
     expect(h.s.state().queue).toEqual([]);

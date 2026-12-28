@@ -1,5 +1,5 @@
 import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, QueueMode, CosyeeUserEvent } from '@cosyee/shared';
-import type { Accepted, CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
+import type { Accepted, CommandResult, Coordinator, SessionCommand, Trigger, StopDisposition } from '../types.js';
 import { planHandoff, type PlanPorts } from './planHandoff.js';
 import type { ActiveHandoff, Handoff, HandoffOptions } from './handoff.js';
 import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
@@ -30,6 +30,7 @@ interface SendContext {
 
 interface Ports extends DrainPorts {
   send(cmd: Command<'send'>, context?: SendContext): Promise<Accepted | void>;
+  stop(id: string, messageId?: string): Promise<StopDisposition>;
   config: ConfigPorts;
   switches: Pick<SwitchAccount, 'start'>;
   handoffs: Pick<Handoff, 'handoffSession'>;
@@ -84,6 +85,24 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
           error => ({ status: 'failed', code: error?.status === 404 ? 404 : 409, error: error instanceof Error ? error.message : '消息未受理' }),
         );
       }
+      case 'stop':
+        if (cmd.messageId !== undefined && !cmd.messageId) return Promise.resolve<CommandResult>({ status: 'failed', code: 400, error: '消息编号不能为空' });
+        return this.source.stop(id, cmd.messageId).then<CommandResult, CommandResult>(
+          stopped => ({ status: 'done', stopped }),
+          error => ({ status: 'failed', code: 409, error: error instanceof Error ? error.message : '停止失败' }),
+        );
+      case 'resume':
+        this.recovery.releaseRecovery(id);
+        return Promise.resolve<CommandResult>({ status: 'done' });
+      case 'retry':
+        if (cmd.action === 'cancel') {
+          this.retry.cancel(id);
+          return Promise.resolve<CommandResult>({ status: 'done' });
+        }
+        if (cmd.action === 'compact') task = this.source.quota(id, cmd.target!);
+        else if (cmd.action === 'now' || cmd.action === 'retry') task = this.retry.now(id);
+        else return Promise.resolve<CommandResult>({ status: 'failed', code: 400, error: '请使用交接或换号命令' });
+        break;
       case 'configure': return this.configuration.run(id, cmd.config, cmd.cwd);
       case 'switch-account': {
         const { account, model, effort, force, run } = cmd;

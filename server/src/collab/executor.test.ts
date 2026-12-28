@@ -14,16 +14,20 @@ import { Mailbox, type MailEnvelope, type MailboxPeers } from './mailbox.js';
 function makeFakeManager() {
   let listener: PeerTurnListener | null = null;
   const started: PeerTurnStartParams[] = [];
-  const cancelImpl = vi.fn<PeerSessionManager['cancelPeerTurn']>(async () => 'noop');
-  const deliverPeerQueue = vi.fn<PeerSessionManager['deliverPeerQueue']>(async () => {});
+  const cancelImpl = vi.fn<(_: string, id: string) => Promise<'cancelled_queued' | 'interrupted' | 'noop'>>(async () => 'noop');
+  const deliverPeerQueue = vi.fn(async (_: string) => {});
   const activeSessions = new Set<string>();
 
   const manager: PeerSessionManager = {
     startPeerTurn: async (params) => {
       started.push(params);
     },
-    cancelPeerTurn: cancelImpl,
-    deliverPeerQueue,
+    coordinator: { async run(cmd) {
+      if (cmd.type === 'resume') { await deliverPeerQueue(cmd.sessionId); return { status: 'done' }; }
+      if (cmd.type !== 'stop' || !cmd.messageId) throw new Error('必须指定轮次消息');
+      const action = await cancelImpl(cmd.sessionId, cmd.messageId);
+      return { status: 'done', stopped: action === 'cancelled_queued' ? 'unqueued' : action === 'noop' ? 'unknown' : action };
+    } },
     isSessionActiveOrPendingResume: (id) => activeSessions.has(id),
     setPeerTurnListener: (fn) => {
       listener = fn;

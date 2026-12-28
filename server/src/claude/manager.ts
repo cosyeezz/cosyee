@@ -102,6 +102,7 @@ import type { Pins } from '../pins.js';
 import { sanitizeReplySources } from '../replies.js';
 import type { Sessions } from '../session/index.js';
 import { SessionChanges } from '../session/changes.js';
+import { stopMessage } from '../engine/consumers/turn.js';
 import type { TranscriptWrites } from '../session/types.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
@@ -1070,6 +1071,15 @@ export class Manager {
           return { ...field, profile };
         },
       },
+      stop: async (id, messageId) => {
+        if (messageId === undefined) {
+          this.interruptSession(id);
+          return 'session';
+        }
+        if ((await this.dual.local.mailbox.cancel(id, messageId)).ok) return 'unqueued';
+        const session = this.dual.local.registry.peekLocal(id);
+        return session ? stopMessage(session, messageId) : 'unknown';
+      },
       send: async ({ sessionId: id, message }, context) => {
         const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
         if (!cwd) throw new HttpError(404, '会话不存在');
@@ -1626,16 +1636,18 @@ export class Manager {
             if (!this.explainSend(msg.sessionId, e, client)) throw e;
           }
           break;
-        case 'interrupt': {
-          const accepted = cancelRequest?.({ operationId: randomUUID(), turnId: this.runners.get(msg.sessionId)?.turnId });
+        case 'interrupt':
+        case 'retry.now':
+        case 'retry.cancel':
+        case 'retry.compact': {
           this.requireId(msg.sessionId);
-          if (this.isQuotaCompactActive(msg.sessionId)) {
-            this.interruptSession(msg.sessionId, accepted);
-            break;
-          }
-          this.coordinator.recovery.cancel(msg.sessionId);
-          abortSessionSecretWaiters(msg.sessionId);
-          this.runners.get(msg.sessionId)?.interrupt(accepted);
+          const sessionId = msg.sessionId;
+          void this.coordinator.run(msg.t === 'interrupt' ? { type: 'stop', sessionId } : {
+            type: 'retry', sessionId, action: msg.t === 'retry.now' ? 'now' : msg.t === 'retry.cancel' ? 'cancel' : 'compact',
+            target: msg.t === 'retry.compact' ? msg.compact : undefined,
+          }, { by: 'user' }).then(result => {
+            if (result.status === 'failed') this.safeSend(client, { t: 'error', message: result.error });
+          });
           break;
         }
         case 'queue.cancel':
@@ -1680,26 +1692,12 @@ export class Manager {
           if (this.activeHandoffs.has(msg.sessionId)) throw new Error('正在交接，请先取消交接再追加委派消息');
           this.delegateJobs.get(msg.sessionId)?.sendByToolUse(msg.toolUseId, msg.text, msg.mode);
           break;
-        case 'retry.now':
-          this.requireId(msg.sessionId);
-          void this.coordinator.retry.now(msg.sessionId).then(res => {
-            if (!res.ok) this.safeSend(client, { t: 'error', message: res.error ?? '重试失败' });
-          });
-          break;
         case 'delivery.resolve':
           this.requireId(msg.sessionId);
           this.requireMsgId(msg.messageId);
           if (msg.action !== 'resend' && msg.action !== 'discard') throw new Error('处置方式不合法');
           void this.coordinator.recovery.resolveDelivery(msg.sessionId, msg.messageId, msg.action)
             .catch(e => this.safeSend(client, { t: 'error', message: e instanceof Error ? e.message : '处理未成功，请重试' }));
-          break;
-        case 'retry.compact':
-          this.requireId(msg.sessionId);
-          void this.retryCompact(client, msg.sessionId, msg.compact);
-          break;
-        case 'retry.cancel':
-          this.requireId(msg.sessionId);
-          this.coordinator.retry.cancel(msg.sessionId);
           break;
         default:
           throw new Error('未知消息类型');
@@ -2452,26 +2450,6 @@ export class Manager {
       source: 'peer', machine: params.peer.machine, external: 'peer',
     });
     if (peerChanged) this.changed(params.sessionId, cwd);
-  }
-
-  /** B 侧执行器入口：取消排队中或正在执行的跨机任务轮 */
-  async cancelPeerTurn(sessionId: string, msgId: string): Promise<'cancelled_queued' | 'interrupted' | 'noop'> {
-    const r = this.runners.get(sessionId);
-    const accepted = cancelRequest?.({ operationId: randomUUID(), turnId: r?.turnId });
-    if ((await this.dual.local.mailbox.cancel(sessionId, msgId)).ok) return 'cancelled_queued';
-    if (r?.alive) {
-      if (r.status === 'running' || r.status === 'starting') {
-        abortSessionSecretWaiters(sessionId);
-        r.interrupt(accepted);
-        return 'interrupted';
-      }
-    }
-    return 'noop';
-  }
-
-  /** B 侧启动扫描入口：主动补投重启残留的持久化排队消息 */
-  async deliverPeerQueue(sessionId: string): Promise<void> {
-    this.coordinator.recovery.releaseRecovery(sessionId);
   }
 
   /** B 侧启动扫描入口：会话是否正在运行、压缩流水线中或处于重启自动续跑计划中 */
@@ -6590,15 +6568,6 @@ export class Manager {
       if (engine !== 'claude' && this.engineLoggedIn && !this.engineLoggedIn(engine, target.account)) return '压缩账号已停用或未登录';
     } catch (e) {
       return e instanceof Error ? e.message : String(e);
-    }
-  }
-
-  private async retryCompact(client: Client, id: string, target: CompactTarget): Promise<void> {
-    try {
-      const result = await this.coordinator.run({ type: 'compact', sessionId: id, target }, { by: 'user' }, {});
-      if (!result.ok) this.safeSend(client, { t: 'error', message: result.error ?? '压缩失败' });
-    } catch (e) {
-      this.safeSend(client, { t: 'error', message: e instanceof Error ? e.message : String(e) });
     }
   }
 
