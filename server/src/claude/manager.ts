@@ -5967,7 +5967,7 @@ export class Manager {
 
   private finishForkIntent(child: string) {
     // 附属信息由 StateStore 异步写入，写完才能销掉记录。
-    void Promise.resolve(this.sessionStore.idle() ?? this.store?.idle()).then(() => {
+    return Promise.resolve(this.sessionStore.idle() ?? this.store?.idle()).then(() => {
       if (!this.shuttingDown) this.dual.local.store.finishIntent(child, 'fork');
     }).catch(error => this.coordinator.recovery.backgroundFailure(child, error));
   }
@@ -5991,7 +5991,7 @@ export class Manager {
       await this.transcriptWrites.fork(from, cwd, messageId, child, true);
       if (this.shuttingDown) return;
       this.finishFork(from, child, cwd);
-      this.finishForkIntent(child);
+      return this.finishForkIntent(child);
     } catch (error) {
       if (error instanceof HttpError && (error.status === 404 || error.status === 400)) this.dropFork(child);
       else this.coordinator.recovery.backgroundFailure(child, error);
@@ -6244,13 +6244,13 @@ export class Manager {
     const recovery = this.coordinator.recovery;
     this.switches.recover();
     for (const { session: id, data } of recovery.recoveryIntents<ForkIntent>('fork')) {
-      try {
+      try { recovery.takeOperation('fork', id, () => {
         const row = store.get(id);
-        if (!row || row.account.type === 'claude') continue;
+        if (!row || row.account.type === 'claude') return;
         // 历史文件可能已经可见，先绑好引擎，否则会被当成 Claude 会话打开。
         this.bindFork(data.from, id, { engine: row.account.type as EngineId, accountId: row.account.accountId, nativeId: data.nativeId });
-        void this.recoverFork(id, data).catch(error => recovery.backgroundFailure(id, error));
-      } catch (error) { recovery.isolate(id, error, () => this.dots.markUnread(id)); }
+        return this.recoverFork(id, data);
+      }); } catch (error) { recovery.isolate(id, error, () => this.dots.markUnread(id)); }
     }
     this.handoffs.recoverSaved();
     for (const { session: id } of recovery.recoveryIntents('handoff')) {
@@ -6258,10 +6258,10 @@ export class Manager {
       catch (error) { recovery.isolate(id, error); }
     }
     for (const { session: id } of recovery.recoveryIntents('rewind')) {
-      try {
+      try { recovery.takeOperation('rewind', id, () => {
         const row = store.get(id);
-        if (row) void this.recoverRewind(id, row.cwd).catch(error => recovery.backgroundFailure(id, error));
-      } catch (error) { recovery.isolate(id, error, () => this.dots.markUnread(id)); }
+        if (row) return this.recoverRewind(id, row.cwd);
+      }); } catch (error) { recovery.isolate(id, error, () => this.dots.markUnread(id)); }
     }
   }
 

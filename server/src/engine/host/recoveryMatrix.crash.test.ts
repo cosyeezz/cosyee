@@ -596,7 +596,7 @@ it('历史中断只显示最近一条，创建先后及同毫秒均确定', asyn
   }
 });
 
-it.each(['SQLite', '普通异常', '挂起'])('提醒旁路 %s 不阻塞收件也不重复接管分支', async fault => {
+it.each(['SQLite', '普通异常', '挂起', '启动重试'])('提醒旁路 %s 不阻塞收件也不重复接管分支', async fault => {
   const h = boot(), s = h.dual.local.handoffs, db = s['db'], recovery = h.manager.coordinator.recovery;
   await queue(h);
   s.prepare(s.begin(source, 'r'), 'note', target, 't');
@@ -612,6 +612,10 @@ it.each(['SQLite', '普通异常', '挂起'])('提醒旁路 %s 不阻塞收件�
   if (fault === '普通异常') notify.mockImplementation(() => { throw Error('business'); });
   if (fault === '挂起') vi.spyOn(h.sessionStore, 'idle').mockReturnValue(gate);
   try {
+    if (fault === '启动重试') {
+      vi.spyOn(recovery['p'], 'quota').mockImplementationOnce(() => { db.prepare('SELECT * FROM missing_table'); });
+      await expect(h.mainMailbox.start()).rejects.toMatchObject({ code: 'ERR_SQLITE_ERROR' });
+    }
     const start = h.mainMailbox.start();
     if (fault === '挂起') await until(() => f.received().includes('normal'));
     await start;
@@ -619,7 +623,7 @@ it.each(['SQLite', '普通异常', '挂起'])('提醒旁路 %s 不阻塞收件�
     await until(() => f.received().includes('normal'));
     expect(fork).toHaveBeenCalledOnce();
     if (fault !== '挂起') await until(() => notify.mock.calls.length > 0);
-    expect(s.unfinished()[0]?.notified).toBeUndefined();
+    if (fault !== '启动重试') expect(s.unfinished()[0]?.notified).toBeUndefined();
     recovery.dispose();
   } finally { release(); await gate; }
   if (fault === '挂起') expect(notify).not.toHaveBeenCalled();

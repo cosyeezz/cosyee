@@ -39,6 +39,24 @@ export class Startup extends Recovery {
     return super.cancelResume(id) || permit;
   }
 
+  private readonly taking = new Set<string>();
+
+  // 同宿主重试可能早于上一轮后台收尾。同步接管异常仍交给调用方区分环境故障。
+  takeOperation(kind: 'fork' | 'rewind' | 'switch', id: string, start: () => void | Promise<void>) {
+    const key = `${kind}:${id}`;
+    if (this.taking.has(key)) return;
+    this.taking.add(key);
+    try {
+      const task = start();
+      if (task) {
+        void task.catch(error => this.backgroundFailure(id, error)).finally(() => this.taking.delete(key));
+      } else this.taking.delete(key);
+    } catch (error) {
+      this.taking.delete(key);
+      throw error;
+    }
+  }
+
   recoveryIntents<T>(kind: string) {
     const { store, mailbox } = this.p.dual.local;
     return store.recoveryIntents<T>(kind, (id, error) => this.isolate(id, error)).filter(row => !mailbox.isIsolated(row.session));
