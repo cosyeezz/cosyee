@@ -518,7 +518,7 @@ describe('主会话轮末额度', () => {
     const props = watchComposer();
     modelApis();
     vi.spyOn(engineApi, 'session').mockResolvedValue({
-      info: { account: { machine: 'local', type: engine, accountId: 'default' } }, capabilities: [],
+      info: { account: { machine: 'local', type: engine, accountId: 'default' } }, capabilities: [{ id: 'fork', version: 1 }],
     } as Awaited<ReturnType<typeof engineApi.session>>);
     let reject!: (e: Error) => void;
     const request = vi.spyOn(engineApi, 'configure').mockImplementation(() => new Promise((_, fail) => { reject = fail; }));

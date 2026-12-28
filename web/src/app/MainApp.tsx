@@ -1500,6 +1500,17 @@ export function MainApp() {
   }, [resetRequests, loadWorkspaces, loadSessions, loadPins, loadDeleted, loadStageSessions]);
 
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
+  const sendConfig = (sessionId: string, c: SessionConfig) => socket.send({ t: 'config', sessionId, config: c });
+  const engineConfigure = useSessionConfigure({
+    isCurrent: (id) => selRef.current?.id === id,
+    fallback: sendConfig,
+    restore: (id, setting) => {
+      const known = configs.current.get(id);
+      if (known) configs.current.set(id, { ...known, ...setting });
+      if (selRef.current?.id === id) setConfig((c) => ({ ...c, ...setting }));
+    },
+    notify: (message, failed) => flash(message, failed ? 'danger' : undefined),
+  });
 
   // 全局消息：会话列表刷新（任何工作空间的变化都可能影响置顶里的行）、侧栏整体刷新、账号切换、错误提示
   useEffect(() => socket.on((m) => {
@@ -1531,6 +1542,7 @@ export function MainApp() {
       }
     } else if (m.t === 'session.config') {
       // 服务端因换账号把模型 / 强度对齐到了新账号：以它为准更新本页缓存与输入框，并同步会话行里记下的配置
+      engineConfigure.receive(m.sessionId, m.config);
       configs.current.set(m.sessionId, { ...m.config });
       if (m.sessionId === selRef.current?.id) setConfig({ ...m.config });
       patchSummary(m.sessionId, { config: { ...m.config } });
@@ -1544,7 +1556,7 @@ export function MainApp() {
     } else if (m.t === 'drain.state') {
       setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
-  }), [cwd, pins, receive, loadSessions, loadPins, loadStageSessions, loadDeleted, loadWorkspaces, refreshSidebar, flash, patchSummary]);
+  }), [cwd, pins, receive, loadSessions, loadPins, loadStageSessions, loadDeleted, loadWorkspaces, refreshSidebar, flash, patchSummary, engineConfigure.receive]);
 
   // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读；
   // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
@@ -2314,17 +2326,6 @@ export function MainApp() {
     if (callState.phase === 'off' && callState.error) flash(callState.error);
   }, [callState, flash]);
 
-  const sendConfig = (sessionId: string, c: SessionConfig) => socket.send({ t: 'config', sessionId, config: c });
-  const engineConfigure = useSessionConfigure({
-    isCurrent: (id) => selRef.current?.id === id,
-    fallback: sendConfig,
-    restore: (id, setting) => {
-      const known = configs.current.get(id);
-      if (known) configs.current.set(id, { ...known, ...setting });
-      if (selRef.current?.id === id) setConfig((c) => ({ ...c, ...setting }));
-    },
-    notify: (message, failed) => flash(message, failed ? 'danger' : undefined),
-  });
   const onConfigChange = useCallback((next: SessionConfig) => {
     const c = { ...next, engine };
     const prev = ownerConfig();

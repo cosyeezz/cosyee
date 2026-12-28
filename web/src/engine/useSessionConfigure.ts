@@ -65,6 +65,14 @@ export function useSessionConfigure(options: SessionConfigureOptions) {
     else if (last && queue.done) live.current.notify(queue.done, false);
   }, []);
 
+  // 服务端推送替换确认基线，旧请求仍按序结束，但不再有权回滚界面。
+  const receive = useCallback((sessionId: string, config: SessionConfig) => {
+    const queue = queues.current.get(sessionId);
+    if (!queue) return;
+    queue.confirmed = { model: config.model, effort: config.effort };
+    queue.failed = false;
+  }, []);
+
   /** accepted 在提交成功或改走原通道后调用，用来保存默认配置。 */
   const configure = useCallback((
     sessionId: string, prev: SessionConfig, next: SessionConfig, changed: Field[], accepted: () => void,
@@ -73,6 +81,7 @@ export function useSessionConfigure(options: SessionConfigureOptions) {
       confirmed: { model: prev.model, effort: prev.effort }, failed: false, done: '', pending: 0, tail: Promise.resolve(),
     };
     queues.current.set(sessionId, queue);
+    const confirmed = queue.confirmed;
     queue.pending += 1;
     // 换模型时一并带上强度，由服务端在同一次提交里保留或调整
     const sent: Field[] = changed.includes('model') ? [...fields] : changed;
@@ -89,7 +98,7 @@ export function useSessionConfigure(options: SessionConfigureOptions) {
           if (!result.fields[field] && !changed.includes(field)) continue;
           try {
             const status = fieldStatus(result, field);
-            Object.assign(queue.confirmed, { [field]: next[field] });
+            Object.assign(confirmed, { [field]: next[field] });
             if (changed.includes(field)) applied.push(`${labels[field]}：${status}`);
           } catch (error) {
             failure ||= `${labels[field]}未更改，${(error as Error).message}`;
@@ -100,12 +109,12 @@ export function useSessionConfigure(options: SessionConfigureOptions) {
         if (error instanceof EngineHttpError && error.status === 404) {
           try {
             live.current.fallback(sessionId, next);
-            Object.assign(queue.confirmed, { model: next.model, effort: next.effort });
+            Object.assign(confirmed, { model: next.model, effort: next.effort });
             accepted();
           } catch (reason) { failure = failed(reason); }
         } else failure = failed(error);
       }
-      if (failure) queue.failed = true;
+      if (failure && confirmed === queue.confirmed) queue.failed = true;
       queue.done = failure ? '' : applied.join('；') || queue.done;
       settle(sessionId, queue, failure);
     });
@@ -120,6 +129,7 @@ export function useSessionConfigure(options: SessionConfigureOptions) {
   ) => {
     const queue = queues.current.get(sessionId);
     if (!queue) return false;
+    const confirmed = queue.confirmed;
     queue.pending += 1;
     queue.tail = queue.tail.then(() => {
       const setting = { ...queue.confirmed };
@@ -127,9 +137,9 @@ export function useSessionConfigure(options: SessionConfigureOptions) {
       let failure = '';
       try {
         run({ ...setting });
-        queue.confirmed = setting;
+        Object.assign(confirmed, setting);
       } catch (error) {
-        queue.failed = true;
+        if (confirmed === queue.confirmed) queue.failed = true;
         failure = failed(error);
       }
       settle(sessionId, queue, failure);
@@ -137,5 +147,5 @@ export function useSessionConfigure(options: SessionConfigureOptions) {
     return true;
   }, [settle]);
 
-  return { configure, defer };
+  return { configure, defer, receive };
 }

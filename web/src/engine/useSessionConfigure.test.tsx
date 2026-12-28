@@ -135,6 +135,17 @@ it('排队的配置自己也改了强度时保留这次改动，不被前面的�
   expect(spies.restore.mock.calls).toEqual([['s', { model: 'x', effort: 'high' }]]);
 });
 
+it('推送后再改强度，旧请求成功也不能改变新请求失败时的回滚基线', async () => {
+  http.mockResolvedValueOnce(ok({ model: { actual: 'y', effective: 'now' } }));
+  http.mockResolvedValueOnce(new Response(null, { status: 500 }));
+  change({ model: 'y' });
+  const server = { ...base, model: 'server' };
+  api.receive('s', server);
+  change({ effort: 'high' }, server);
+  await flush();
+  expect(spies.restore.mock.calls).toEqual([['s', server]]);
+});
+
 it('后面还排着其他配置时，成功提示仍会显示', async () => {
   http.mockResolvedValueOnce(ok({ model: { actual: 'y', effective: 'next-turn' } }));
   const first = change({ model: 'y' });
