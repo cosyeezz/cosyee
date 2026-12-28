@@ -70,6 +70,20 @@ describe('useEngineAccountLists', () => {
     expect(out.codebuddy?.quotas?.b).toMatchObject([{ key: 'cr:total', adviceUntil: at + 900_000 }]);
   });
 
+  it('普通窗口刚采集不能延长积分的换号期限', () => {
+    const at = Date.now();
+    const out = lists([{ ...common('b'), family: 'codebuddy', nickname: null, source: null,
+      quota: { status: 'ok', checkedAt: at, fetchedAt: at, fullAt: at },
+      credits: { status: 'ok', checkedAt: at - 100, fetchedAt: at - 100 },
+      unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null, windows: [
+        { kind: 'credit', key: 'cr:total', label: '总计', usedPercent: 20, sampledAt: at - 100, resetsAt: null,
+          rejected: false, severity: 'normal', unavailableReason: null },
+      ] } }]);
+    const candidates = [{ id: 'b', quota: out.codebuddy?.quotas?.b }];
+    expect(recommendAccount(candidates, null, at + 899_899)).toBe('b');
+    expect(recommendAccount(candidates, null, at + 899_900)).toBeNull();
+  });
+
   it('原址失效立即取消推荐，CodeBuddy 局部模型不能绕过积分失效', () => {
     const at = Date.now();
     const ok = { status: 'ok' as const, checkedAt: at, fetchedAt: at, fullAt: at };
