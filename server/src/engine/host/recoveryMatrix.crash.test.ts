@@ -518,6 +518,7 @@ it('未读落盘失败不记提醒，下一宿主补发', async () => {
   await h.state.idle();
   const flush = vi.spyOn(h.state as unknown as { flush(): Promise<void> }, 'flush').mockRejectedValue(new Error('disk'));
   await h.mainMailbox.start();
+  await expect(h.state.idle()).rejects.toThrow('disk');
   expect(h.state.lastSaveError?.message).toBe('disk');
   expect.soft(s.interrupted()[0]?.notified).toBeUndefined();
   const copy = f.crash();
@@ -542,8 +543,9 @@ it('未读落盘前立即发事件，迟到提醒不能覆盖取消、重选、�
   for (const row of rows) expect(event).toHaveBeenCalledWith(row.s, expect.objectContaining({ t: 'handoff' }));
   const expected = [s.advance(rows[0]!, 'cancelled'), s.retarget(rows[1]!, { ...target, model: 'next' }),
     s.advance(rows[2]!, 'delivering'), s.advance(s.advance(rows[3]!, 'delivered')!, 'done', () => 'accepted')];
+  const notified = vi.spyOn(s, 'notified');
   release();
-  await h.manager.handoffs.pendingNotices();
+  await until(() => notified.mock.calls.length === rows.length);
   expect(rows.map(row => s.begin(row.s, 'r'))).toEqual(expected);
 });
 
@@ -556,12 +558,12 @@ it('查看已落盘而提醒尚未记账时断电，不重新点亮', async () =
   vi.spyOn(s, 'notified').mockImplementation(record => { copy = f.crash(); return save(record); });
   h.manager.handoffs.recoverSaved();
   expect(h.dots.viewed(source)).toBe(true);
-  await h.manager.handoffs.pendingNotices();
+  await until(() => !!copy);
   await h.close();
   h = boot(copy);
   await h.mainMailbox.start();
   expect(h.state.state.unread[source]).toBeUndefined();
-  expect(h.dual.local.handoffs.interrupted()[0]?.notified).toBe(true);
+  await until(() => h.dual.local.handoffs.interrupted()[0]?.notified === true);
 });
 
 it('历史中断只按插入先后显示最近一条，同毫秒与时钟回拨均确定', async () => {
