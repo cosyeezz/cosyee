@@ -2408,7 +2408,7 @@ export class Accounts {
         sameIdentity: candidate => {
           const other = this.record(candidate);
           if (!other || other.api || (candidate !== DEFAULT_ID && !other.dir)) return false;
-          if (other.directoryPlace || other.place === 'vm') return !!hash && other.identityHash === hash;
+          if (other.directoryPlace) return !!hash && other.identityHash === hash;
           const current = cachedLocalInfo(candidate === DEFAULT_ID ? null : other.dir!, identities);
           return (candidate !== DEFAULT_ID || this.isDefaultVisible(current)) && sameClaudeIdentity(current, info);
         },
