@@ -564,7 +564,7 @@ it('查看已落盘而提醒尚未记账时断电，不重新点亮', async () =
   expect(h.dual.local.handoffs.interrupted()[0]?.notified).toBe(true);
 });
 
-it('历史中断只显示最近一条，创建先后及同毫秒均确定', async () => {
+it('历史中断只按插入先后显示最近一条，同毫秒与时钟回拨均确定', async () => {
   let h = boot();
   const s = h.dual.local.handoffs, db = s['db'];
   const cases = [true, false].flatMap(first => [1, 2, 3].map(time => {
@@ -575,7 +575,7 @@ it('历史中断只显示最近一条，创建先后及同毫秒均确定', asyn
     accepted(h, saved);
     if (!first) s.interruptLegacy(id, false, () => {});
     db.prepare("UPDATE handoffs SET created_at=CASE WHEN state='interrupted' THEN ? ELSE 2 END WHERE s=?").run(time, id);
-    return { id, newer: time === 2 ? first : time < 2 };
+    return { id, newer: first };
   }));
   for (let round = 0; round < 2; round++) {
     for (const { id } of cases) h.manager['cwdOf'].set(id, h.cwd);

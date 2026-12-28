@@ -117,7 +117,7 @@ export class HandoffStore {
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(s, request_id)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS handoffs_active ON handoffs(s) WHERE ${unfinished};
-    CREATE INDEX IF NOT EXISTS handoffs_history ON handoffs(s,created_at) WHERE kind='handoff';
+    CREATE INDEX IF NOT EXISTS handoffs_by_source ON handoffs(s) WHERE kind='handoff';
     CREATE INDEX IF NOT EXISTS handoffs_interrupted ON handoffs(s) WHERE state='interrupted' AND kind='handoff';`);
   }
 
@@ -150,7 +150,7 @@ export class HandoffStore {
   }
 
   // 同毫秒按插入顺序；补登记、补提醒只改变 updated_at，不改变先后。
-  private readonly latest = `SELECT rowid FROM handoffs WHERE s=h.s AND kind='handoff' ORDER BY created_at DESC,rowid DESC LIMIT 1`;
+  private readonly latest = `SELECT rowid FROM handoffs WHERE s=h.s AND kind='handoff' ORDER BY rowid DESC LIMIT 1`;
 
   latestResult(record: HandoffRecord) {
     return !!this.db.prepare(`SELECT 1 FROM handoffs h WHERE id=? AND rowid=(${this.latest})`).get(record.id);
