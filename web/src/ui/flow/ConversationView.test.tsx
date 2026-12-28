@@ -413,6 +413,16 @@ describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
     expect(forkBtnOf('t1')).toBeNull();
   });
 
+  it('没有用户编号的未交付轮与插话合并时，不把组内插话当作起点', async () => {
+    await mount({ onForkAfter: vi.fn(), turns: [
+      makeTurn('ta', { userId: 'a', answer: 'A' }),
+      makeTurn('empty'),
+      makeTurn('ts', { userId: 's', steer: true, answer: 'B' }),
+    ] });
+    expect(forkBtnOf('ta')).toBeNull();
+    expect(forkBtnOf('empty')).not.toBeNull();
+  });
+
   it('A 后还有插话及回复 B 时只允许从 B 后分支到下一轮', async () => {
     const onForkAfter = vi.fn();
     await mount({ onForkAfter, turns: [
