@@ -99,10 +99,7 @@ export class SwitchAccount {
         }
         this.finishSwitchIntent(id, accountId);
         coordinator.takeFlow(id, 'switch');
-      } catch (err) {
-        console.warn('[engine-v2] 换号恢复失败，保留意图待下次启动重试', id, err);
-        this.p.dots.markUnread(id);
-      }
+      } catch (error) { coordinator.recovery.isolate(id, error, () => this.p.dots.markUnread(id)); }
     }
   }
 
@@ -114,7 +111,7 @@ export class SwitchAccount {
     void Promise.resolve(this.p.sessionStore.idle() ?? this.p.store?.idle()).then(() => {
       if (this.p.shuttingDown || store.get(id)?.account.accountId !== account) return;
       if (store.intents('switch', id)[0]?.step === intent.step) store.finishIntent(id, 'switch');
-    }).catch(() => this.p.dots.markUnread(id));
+    }).catch(error => this.p.coordinator.recovery.backgroundFailure(id, error));
   }
   /** 加载期暂存引擎配置，成功后写入并广播一次，失败丢弃。 */
   readonly loading = new Map<string, { applied?: AppliedSettings }>();

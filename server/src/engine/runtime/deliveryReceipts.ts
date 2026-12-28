@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { StatementSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import type { EngineQueueItem } from '@cosyee/shared';
+import { DamagedRecord } from '../shared/persisted.js';
+import { inputItem } from './persisted.js';
 
 export type DeliveryClaim = {
   sessionId: string;
@@ -427,11 +429,12 @@ export class DeliveryReceipts {
       ? this.sql(`${query} ORDER BY CASE WHEN r.kind='steer' THEN i.rowid END,r.attempt,r.position`).all(sessionId)
       : this.sql(`${query} AND r.attempt=? ORDER BY r.position`).all(sessionId, attempt);
     return rows.map(row => {
-      const item: EngineQueueItem = JSON.parse(String(row.item));
+      const item = inputItem(row.item, row.id);
       const held = (row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item))
         || (row.origin == null && row.total === 1 && (bindingOnly(item) || recoveryMember(item)));
-      if (typeof row.attempt !== 'string' || row.total !== row.members || (!pending(item) && !held)
-          || item.messageId !== row.id) throw new Error('未决投递记录不完整');
+      if (typeof row.attempt !== 'string' || !row.attempt || row.total !== row.members || (!pending(item) && !held)) {
+        throw new DamagedRecord('未决投递记录不完整');
+      }
       return { attempt: row.attempt, item };
     });
   }

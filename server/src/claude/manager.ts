@@ -737,7 +737,7 @@ export class Manager {
       get coordinator() { return host.coordinator; },
       get sessionStore() { return host.sessionStore; },
       get dual() { return host.dual; },
-      dirExists, get cwdOf() { return host.cwdOf; },
+      get cwdOf() { return host.cwdOf; },
       get runners() { return host.runners; },
       get sessions() { return host.sessions; },
       get shuttingDown() { return host.shuttingDown; },
@@ -2887,7 +2887,7 @@ export class Manager {
     if (proxyPending()) await waitProxyReady();
     const config = this.sessionStore.configOf(id);
     if (!config || this.runners.has(id) || this.shuttingDown || this.coordinator.admit(id, 'configure', { exclusiveOperation: true }).action !== 'allow') return;
-    try { this.openProbe(id, cwd, config); } catch { this.dots.markUnread(id); }
+    this.openProbe(id, cwd, config);
   }
 
   /** 闲置预压缩设置（缺省按默认值） */
@@ -3121,10 +3121,9 @@ export class Manager {
     if (!this.delegateRecord || !this.delegateBackends) return;
     for (const sessionId of this.delegateRecord.listJobSessions()) {
       if (this.delegateJobs.has(sessionId)) continue;
-      const saved = this.delegateRecord.readJobs(sessionId);
-      if (saved?.jobs.some((j) => j.state === 'running')) {
-        this.jobsFor(sessionId);
-      }
+      try {
+        if (this.delegateRecord.readJobs(sessionId)?.jobs.some(j => j.state === 'running')) this.jobsFor(sessionId);
+      } catch (error) { this.coordinator.recovery.backgroundFailure(sessionId, error); }
     }
   }
 
@@ -5970,7 +5969,7 @@ export class Manager {
     // 附属信息由 StateStore 异步写入，写完才能销掉记录。
     void Promise.resolve(this.sessionStore.idle() ?? this.store?.idle()).then(() => {
       if (!this.shuttingDown) this.dual.local.store.finishIntent(child, 'fork');
-    }).catch(() => { /* 保留记录，启动后再补 */ });
+    }).catch(error => this.coordinator.recovery.backgroundFailure(child, error));
   }
 
   private dropForks(from: string, keep: ReadonlySet<string>) {
@@ -5995,7 +5994,7 @@ export class Manager {
       this.finishForkIntent(child);
     } catch (error) {
       if (error instanceof HttpError && (error.status === 404 || error.status === 400)) this.dropFork(child);
-      else console.warn('[engine-v2] 分支未能补完，下次启动再试', child, error);
+      else this.coordinator.recovery.backgroundFailure(child, error);
       this.dots.markUnread(from);
     } finally { done(); }
   }
@@ -6250,11 +6249,8 @@ export class Manager {
         if (!row || row.account.type === 'claude') continue;
         // 历史文件可能已经可见，先绑好引擎，否则会被当成 Claude 会话打开。
         this.bindFork(data.from, id, { engine: row.account.type as EngineId, accountId: row.account.accountId, nativeId: data.nativeId });
-        void this.recoverFork(id, data);
-      } catch (err) {
-        console.warn('[engine-v2] 分支恢复失败，保留意图待下次启动重试', id, err);
-        this.dots.markUnread(id);
-      }
+        void this.recoverFork(id, data).catch(error => recovery.backgroundFailure(id, error));
+      } catch (error) { recovery.isolate(id, error, () => this.dots.markUnread(id)); }
     }
     this.handoffs.recoverSaved();
     for (const { session: id } of recovery.recoveryIntents('handoff')) {
@@ -6264,11 +6260,8 @@ export class Manager {
     for (const { session: id } of recovery.recoveryIntents('rewind')) {
       try {
         const row = store.get(id);
-        if (row) void this.recoverRewind(id, row.cwd);
-      } catch (err) {
-        console.warn('[engine-v2] 回退恢复失败，保留意图待下次启动重试', id, err);
-        this.dots.markUnread(id);
-      }
+        if (row) void this.recoverRewind(id, row.cwd).catch(error => recovery.backgroundFailure(id, error));
+      } catch (error) { recovery.isolate(id, error, () => this.dots.markUnread(id)); }
     }
   }
 

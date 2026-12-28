@@ -51,7 +51,7 @@ async function finished(h: Host, child: string) {
 /** 恢复成普通会话：没有新会话，不续跑整理，提示重新发起；可以再交接一次 */
 async function lost(h: Host) {
   await until(() => shown(h) === 'lost', '没有提示交接中断');
-  if (!intent(h)) expect(h.dual.local.handoffs.interrupted()).toContain(SID);
+  if (!intent(h)) expect(h.dual.local.handoffs.interrupted()).toContainEqual(expect.objectContaining({ s: SID }));
   expect(children()).toEqual([]);
   expect(log()).not.toContain('整理');
 }
@@ -296,7 +296,8 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
     const barrier = point === 'edited' ? vi.spyOn(active.jobs, 'flushPersist') : vi.spyOn(h.sessionStore, 'idle');
     barrier.mockRejectedValueOnce(Error('disk'));
     f.release();
-    await until(() => !shown(h));
+    await until(() => shown(h) === 'lost');
+    expect(h.manager.handoffs.progress(SID)?.state).toBe('failed');
     expect(active.info.state).toBe('failed');
     expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
     const child = store.unfinished()[0]!.targetS!;
@@ -470,7 +471,7 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
   const saved = h.dual.local.handoffs.unfinished()[0]!;
   const copy = f.crash();
-  h.manager.handoffs.recoverSaved();
+  expect(() => h.manager.handoffs.recoverSaved()).toThrow('disk');
   expect.soft(delivery).toHaveBeenCalledOnce();
   await h.close();
   f.clear();
@@ -501,7 +502,7 @@ it('投递失败已告知后重启不自动投递，新回合后重新整理', a
   const deliver = vi.spyOn(next.manager, 'deliverSessionMessage');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
-  expect(next.dual.local.handoffs.unfinished()).toEqual([saved]);
+  expect(next.dual.local.handoffs.unfinished()).toEqual([{ ...saved, version: saved.version + 1, notified: true, updatedAt: expect.any(Number) }]);
   expect(deliver).not.toHaveBeenCalled();
   await clean(next);
   await start(next);

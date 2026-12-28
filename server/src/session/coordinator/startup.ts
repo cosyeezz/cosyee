@@ -107,6 +107,7 @@ export class Startup extends Recovery {
       for (const id of savedHandoffs) this.drains.pendingFlows.set(id, new Set(['handoff']));
       const planSession = (id: string) => {
         const row = store.get(id);
+        const head = store.pending(id, true, 1)[0];
         const first = mailbox.opening(id);
         // 等环境时可能已登记空壳。同步环境可能直接放行，须在开闸前补齐首条新会话的绑定。
         if (first?.isNew && first.machine === 'local' && !this.p.store?.state.deleted[id] &&
@@ -143,8 +144,7 @@ export class Startup extends Recovery {
         if (recovering || permits.has(id)) routes.set(id, 'recovery');
         else {
           // 只看队首：导入暂扣不占名额，后项暂扣也不能让普通队首跳过错峰。
-          const head = reasons.length ? store.pending(id, true, 1)[0] : undefined;
-          routes.set(id, head && mailbox.messageState(id, head.messageId) === 'held' ? 'ready' : 'staggered');
+          routes.set(id, reasons.length && head && mailbox.messageState(id, head.messageId) === 'held' ? 'ready' : 'staggered');
         }
       };
       // 断电时队列可能为空，开闸后的首条新消息也要等意图被接管。
@@ -200,7 +200,7 @@ export class Startup extends Recovery {
     let index = this.pendingResume.size;
     const planned = new Set<string>();
     for (const { sessionId: id } of store.receipts.pendingSessions()) {
-      if (planned.has(id) || mailbox.isIsolated(id) || !mailbox.hasBlockedDelivery(id) || p.store?.state.deleted[id]) continue;
+      if (planned.has(id) || p.store?.state.deleted[id] || !this.guarded(id, () => mailbox.hasBlockedDelivery(id))) continue;
       planned.add(id);
       if (!this.busy(id)) this.guarded(id, () => { void this.checkDelivery(id, 'restart', resumeAt(0, index++)); });
     }
@@ -285,10 +285,8 @@ export class Startup extends Recovery {
       try { await resume(); }
       catch (error) {
         if (this.closed) return;
-        this.isolate(id, error, () => {
-          this.p.error(id, error instanceof Error ? error.message : '恢复会话失败');
-          this.p.dots.markUnread(id);
-        });
+        this.backgroundFailure(id, error);
+        if (!this.p.dual.local.mailbox.isIsolated(id)) this.p.error(id, error instanceof Error ? error.message : '恢复会话失败');
       } finally { this.retire(id); }
     };
     if (!index) void run();

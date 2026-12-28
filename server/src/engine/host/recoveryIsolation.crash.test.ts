@@ -51,16 +51,17 @@ it.each(['prepared', 'delivering', 'delivered', '来源队列', '来源目录', 
       expect(handoffs['db'].prepare("SELECT state,json_extract(data,'$.description') AS text FROM handoffs").get()).toEqual({ state: 'done', text: note });
       expect(handoffs['db'].prepare('SELECT item FROM inputs WHERE s=?').get(child)?.item).toBe('{');
     } else if (point === '来源队列') expect(mailbox.sessionError(source)).toContain('会话数据损坏');
+    else if (point === '来源目录') expect(h.manager.handoffs.progress(source)).toBeNull();
     else expect(h.manager.handoffs.progress(source)?.state).toBe('failed');
     if (point !== '来源队列') expect(mailbox.holdReasons(source)).not.toContain('handoff');
     const id = broken ? child : source;
-    if (!i || point === '来源目录' || point === '记录') expect(unread.mock.calls.filter(([s]) => s === id)).toHaveLength(i ? 0 : 1);
+    if (!i || point === '来源目录' || point === '记录') expect(unread.mock.calls.filter(([s]) => s === id)).toHaveLength(i || point === '来源目录' ? 0 : 1);
     expect(send).not.toHaveBeenCalled();
     if (point === '来源目录' || point === '来源队列') await until(() => f.received().includes(note));
     expect(f.received().filter(t => t === note)).toHaveLength(point === '来源目录' || point === '来源队列' ? 1 : 0);
     if (i === 3) {
       if (point === '来源目录') {
-        expect(handoffs.unfinished()[0]).toMatchObject({ state: 'delivered', description: note });
+        expect(handoffs['db'].prepare('SELECT state FROM handoffs').get()?.state).toBe('done');
         h.manager['cwdOf'].set(source, h.cwd);
         h.manager.handoffs.recoverSaved();
         await until(() => !handoffs.unfinished().length);
@@ -139,8 +140,8 @@ it('开闸后放行读库失败仍抛出，不误隔离，同宿主重试成功'
   await recovery.openMailbox();
   recovery.externalRecovery.add(source);
   const get = h.store.get.bind(h.store);
-  const read = vi.spyOn(h.store, 'get').mockImplementation(id => { if (id === source) throw Error('disk'); return get(id); });
-  await expect(h.mainMailbox.start()).rejects.toThrow('disk');
+  const read = vi.spyOn(h.store, 'get').mockImplementation(id => { if (id === source) h.dual.local.handoffs['db'].prepare('SELECT * FROM missing_table'); return get(id); });
+  await expect(h.mainMailbox.start()).rejects.toMatchObject({ code: 'ERR_SQLITE_ERROR' });
   expect(h.dual.local.mailbox.isIsolated(source)).toBe(false);
   read.mockRestore();
   await h.mainMailbox.start();

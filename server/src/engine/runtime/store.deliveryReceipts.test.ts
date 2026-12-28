@@ -186,6 +186,10 @@ const worker = String.raw`
       for await (const chunk of createReadStream(exe)) hash.update(chunk);
       const sha256 = hash.digest('hex');
       if (realpathSync(file) !== file || dirname(file) !== process.env.COSYEE_HOME) throw Error('隔离库不符');
+      const { registerHooks } = await import('node:module');
+      registerHooks({ resolve(specifier, context, next) {
+        return next(specifier.endsWith('/persisted.js') ? specifier.replace(/\.js$/, '.ts') : specifier, context);
+      } });
       const { DeliveryReceipts } = await import(moduleUrl);
       const db = new DatabaseSync(file);
       db.exec('PRAGMA synchronous=NORMAL');

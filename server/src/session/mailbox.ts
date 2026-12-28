@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DamagedRecord, object, optionalText, text } from '../engine/shared/persisted.js';
 import { importQueues, migrateSends, type LegacyImportOptions, type LegacyImportReport } from './legacyImport.js';
 import { isMainEngineId } from '@cosyee/shared';
 import type { EngineQueueItem, QueueItem, QueueMode, StopInfo } from '@cosyee/shared';
@@ -587,6 +588,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     } else if (!first || first.machine !== 'local' || !isMainEngineId(first.engine) || !first.cwd.trim() || !first.accountId.trim()) return;
     const saved = this.store.readStopRow(id);
     const stop = saved?.data as StopInfo | undefined;
+    if (saved && (!object(stop) || !text(stop.state) || !optionalText(stop.account) || !optionalText(stop.cwd))) {
+      throw new DamagedRecord('停止记录损坏');
+    }
     if (stop?.error || stop?.quotaCompact || stop?.state === 'compacting' || stop?.state === 'retrying'
         || (stop?.account && stop.account !== (row?.account.accountId ?? first?.accountId))
         || (stop?.cwd && stop.cwd !== (row?.cwd ?? first?.cwd))) return;
@@ -958,7 +962,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     let blocked: Array<{ attempt: string; item: EngineQueueItem }>;
     try { blocked = this.store.receipts.blocked(sessionId); }
     catch (error) {
-      if (!isolated || !(error instanceof SyntaxError)) throw error;
+      if (!isolated || !(error instanceof SyntaxError || error instanceof DamagedRecord)) throw error;
       // 未决组本身损坏时，不把组内其余原件误报为普通待投。
       blocked = [];
     }

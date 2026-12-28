@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DelegateRecorder } from '../../delegate/record.js';
 import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
@@ -15,7 +16,7 @@ const intents = {
 };
 const columns = {
   inputs: { ...item, content: {} }, turns: { messageIds: [1] }, frames: { type: 'user', content: [null] },
-  sessions: { cwd: 'work', account: 1 }, compactions: { id: 'c', origin: 'manual', stage: 1 },
+  stops: { state: [] }, sessions: { cwd: 'work', account: 1 }, compactions: { id: 'c', origin: 'manual', stage: 1 },
   switch: { ...intents.switch, target: {} }, fork: { ...intents.fork, from: 0 }, rewind: { ...intents.rewind, discard: {} },
   handoff: { ...intents.handoff, writer: {} }, send: { args: 1 }, handoffs: { description: 'note', writer: {} },
   payload: { ...item, messageId: {} }, original: { ...item, meta: { config: 1 } },
@@ -59,6 +60,13 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
             }
             h.store.intent(id, 'handoff', 'pending', intents.handoff);
             break;
+          case 'stops':
+            h.bindAccount(id, 'a');
+            h.sessionStore.setConfig(id, CONFIG);
+            h.store.insertOpening(id, { cwd: h.cwd, accountId: 'a', engine: 'claude', machine: 'local', isNew: true, at: 1 });
+            db.prepare('INSERT INTO stops VALUES(?,?,1)').run(id, raw);
+            db.prepare("INSERT INTO inputs VALUES(?,'writer',?)").run(id, JSON.stringify({ ...item, state: 'held', heldReason: 'restart' }));
+            break;
           case 'compactions':
             db.prepare('INSERT INTO compactions VALUES(?,?)').run(id, raw);
             db.prepare("INSERT INTO inputs VALUES(?,'writer',?)").run(id, JSON.stringify({ ...item, state: 'held', heldReason: 'compact' }));
@@ -88,22 +96,36 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
     for (const [attempt, total] of [['', 1], ['a', 2]] as const) {
       const id = randomUUID();
       receipt(h, id, attempt, total);
+      expect.soft(() => h.store.receipts.blocked(id)).toThrow('未决投递记录不完整');
       cases.push({ id, field: 'payload', label: `回执 ${attempt}/${total}` });
     }
     for (let round = 0; round < 2; round++) {
       Object.assign(h.manager, { delegateRecord: recorder });
       for (const { id } of cases) h.manager['cwdOf'].set(id, h.cwd);
-      await queue(h, `normal${round}`);
+      const normal = randomUUID();
+      h.bindAccount(normal, 'a');
+      h.sessionStore.setConfig(normal, CONFIG);
+      h.sendTo(normal, `normal${round}`, undefined, true);
+      await until(() => h.store.pending(normal).length === 1);
+      if (!round) {
+        await h.manager.coordinator.recovery.openMailbox();
+        for (const { id, field, label } of cases) {
+          if (field === 'handoffs') {
+            const saved = db.prepare('SELECT data FROM handoffs WHERE s=?').get(id)!;
+            expect.soft(JSON.parse(String(saved.data)), label).toEqual({ error: '交接整理已中断，请重新发起交接。' });
+          }
+        }
+      }
       await h.mainMailbox.start();
       await h.mainMailbox.start();
-      await until(() => f.received().includes(`normal${round}`));
+      await until(() => f.received().includes(`normal${round}`) && h.manager['runners'].get(normal)?.status === 'idle', `正常会话 ${round}`);
       const { mailbox, handoffs } = h.dual.local;
       for (const { id, field, label, child } of cases) {
         if (field === 'handoffs') {
           expect.soft(h.manager.handoffs.progress(id)?.state, label).toBe('failed');
           const row = handoffs['db'].prepare('SELECT state,data FROM handoffs WHERE s=?').get(id)!;
           expect.soft(row.state, label).toBe('interrupted');
-          expect.soft(row.data, label).not.toContain('note');
+          expect.soft(JSON.parse(String(row.data)), label).toEqual({ error: '交接整理已中断，请重新发起交接。', notified: true });
         } else if (field === 'send') {
           expect.soft(handoffs['db'].prepare("SELECT 1 FROM operations WHERE s=? AND kind='send'").get(id), label).toBeTruthy();
         } else {
@@ -147,7 +169,9 @@ it.each(['登记', '确认', '目录'] as const)('已受理后%s故障持续可�
   const { handoffs } = h.dual.local, db = handoffs['db'];
   const saved = handoffs.prepare(handoffs.begin(source, 'r'), 'note', target, 't')!;
   handoffs.advance(saved, 'delivered');
-  h.manager['cwdOf'].set(source, point === '目录' ? `${h.cwd}/missing` : h.cwd);
+  h.bindAccount(source, 'a');
+  h.sessionStore.setConfig(source, CONFIG);
+  if (point === '目录') h.manager['cwdOf'].set(source, `${h.cwd}/missing`);
   const get = h.store.inputState.bind(h.store);
   const read = vi.spyOn(h.store, 'inputState').mockImplementation((id, key) => {
     if (point === '登记' && id === saved.targetS) db.prepare('SELECT * FROM missing_table');
@@ -164,12 +188,33 @@ it.each(['登记', '确认', '目录'] as const)('已受理后%s故障持续可�
     expect(h.manager.handoffs.active.has(source)).toBe(false);
     read.mockRestore();
     db.exec('DROP TRIGGER IF EXISTS refuse');
-    h.manager.handoffs.recoverSaved();
+    if (point === '登记') {
+      expect(await h.manager.startHandoff(source, { organize: target, target })).toMatchObject({ ok: true });
+    } else h.manager.handoffs.recoverSaved();
     await until(() => !handoffs.unfinished().length);
   }
   expect(handoffs.unfinished()).toHaveLength(0);
   expect(h.manager.handoffs.progress(source)).toBeNull();
   expect(send).not.toHaveBeenCalled();
+});
+
+it('文件系统错误上抛，参数绑定失败保留业务处理，无处理则隔离', () => {
+  const h = boot(), recovery = h.manager.coordinator.recovery;
+  const db = h.dual.local.handoffs['db'];
+  const handle = vi.fn();
+  const failure = (run: () => void) => {
+    try { run(); } catch (error) { return error; }
+    throw new Error('未触发预期错误');
+  };
+  const missing = failure(() => readFileSync(`${h.cwd}/missing-${randomUUID()}`));
+  expect(() => recovery.isolate(source, missing, handle)).toThrow(missing as Error);
+  const range = failure(() => db.prepare('SELECT ?').get(1, 2));
+  expect(range).toMatchObject({ code: 'ERR_SQLITE_ERROR', errcode: 25 });
+  recovery.isolate(source, range, handle);
+  expect(handle).toHaveBeenCalledOnce();
+  expect(h.dual.local.mailbox.isIsolated(source)).toBe(false);
+  recovery.isolate(source, range);
+  expect(h.dual.local.mailbox.isIsolated(source)).toBe(true);
 });
 
 it('未决收尾晚到异常也释放检查占用', async () => {
