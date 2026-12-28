@@ -167,6 +167,28 @@ describe('会话发送保护', () => {
     expect(readSessionDraft('merge').text).toBe('外部\n本地');
   });
 
+  it('同编号操作接手：上框卸载后恢复的正文立即保存', () => {
+    const writes = new DraftWrites(vi.fn());
+    const m = mount({ sessionKey: 'resume', draftWrites: writes });
+    m.pair('both');
+    m.pair('first');
+    act(() => writes.restore('resume', '恢复'));
+    expect(m.ed().textContent).toBe('恢复');
+    expect(readSessionDraft('resume').text).toBe('恢复');
+  });
+
+  it('新匿名框挂载不打断另一匿名框正在进行的组字', () => {
+    const writes = new DraftWrites(vi.fn());
+    const m = mount({ sessionKey: null, draftWrites: writes });
+    m.pair('first');
+    const a = m.ed();
+    act(() => { a.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    m.pair('both');
+    const track = vi.spyOn(writes, 'track');
+    act(() => { a.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(track).toHaveBeenCalled();
+  });
+
   it('同编号操作交接之后，旧框迟到的组字结束不提交编辑', () => {
     const writes = new DraftWrites(vi.fn());
     const m = mount({ sessionKey: 'late-ime', draftWrites: writes });
