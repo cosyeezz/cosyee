@@ -1,4 +1,4 @@
-import { turnHasMessage } from '@cosyee/shared';
+import { consumedSteerId, turnHasMessage } from '@cosyee/shared';
 import type { EngineEvent, EngineMessage, EngineTurnEnd, EventCursor, SendResult } from '@cosyee/shared';
 import { fault, type EngineSession } from '../contract.js';
 import type { Binding } from './session.js';
@@ -144,6 +144,7 @@ export async function waitForTurn(
       }
       if (e.kind === 'closed') throw fault('SESSION_CLOSED', e.data.error?.message ?? '回合结束前会话已关闭');
       if (e.kind === 'turn.start' && turnHasMessage(e.data, id)) turnId = e.turnId;
+      if (!turnId && e.kind === 'message' && consumedSteerId(e.data) === id) turnId = e.turnId;
       if (!turnId || e.turnId !== turnId) continue;
       onEvent?.(e);
       if (e.kind === 'turn.end') return { turnId, ...e.data };

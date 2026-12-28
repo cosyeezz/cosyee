@@ -1,5 +1,11 @@
 import type { EngineEvent, EngineSessionState, EngineTurn } from './contract.ts';
 
+// 只有宿主确认消费才发布 next 用户帧；排队、撤回或驱动仅收到插话都不算本轮成员。
+export function consumedSteerId(data: unknown) {
+  const frame = data as { type?: string; mode?: string; id?: unknown } | null;
+  return frame?.type === 'cosyee_user' && frame.mode === 'next' && typeof frame.id === 'string' ? frame.id : undefined;
+}
+
 export function turnHasMessage(turn: EngineTurn | null | undefined, id: string): boolean {
   return !!turn && (turn.messageIds.includes(id) || turn.consumedSteerIds?.includes(id) === true);
 }
@@ -76,12 +82,10 @@ export function applyEngineEvent(state: EngineSessionState, event: EngineEvent):
         ...state, status: 'exited', error: event.data.error, phase: null, phaseToolUseId: undefined, turn: null,
       };
     case 'message': {
-      // 只有宿主确认消费才发布 next 用户帧；排队、撤回或驱动仅收到插话都不算本轮成员。
-      const frame = event.data as { type?: string; mode?: string; id?: unknown } | null;
+      const id = consumedSteerId(event.data);
       const turn = state.turn;
-      if (!turn || (event.turnId && event.turnId !== turn.turnId) || frame?.type !== 'cosyee_user' ||
-          frame.mode !== 'next' || typeof frame.id !== 'string' || turnHasMessage(turn, frame.id)) return { ...state };
-      return { ...state, turn: { ...turn, consumedSteerIds: [...(turn.consumedSteerIds ?? []), frame.id] } };
+      if (!turn || (event.turnId && event.turnId !== turn.turnId) || id === undefined || turnHasMessage(turn, id)) return { ...state };
+      return { ...state, turn: { ...turn, consumedSteerIds: [...(turn.consumedSteerIds ?? []), id] } };
     }
     case 'notice':
     default:
