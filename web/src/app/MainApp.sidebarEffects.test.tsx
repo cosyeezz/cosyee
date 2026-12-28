@@ -1552,6 +1552,29 @@ describe('主会话轮末额度', () => {
     expect(viewed).toHaveBeenCalledWith('a', '/mock');
   });
 
+  it('连续进入两个阶段后返回最初的外层会话', async () => {
+    await mount([claude()], null); await tick(5000);
+    await emit({ t: 'session.focus', sessionId: 'outside', cwd: '/mock' });
+    for (const id of ['a', 'b']) {
+      const stage = await pendingStage('full', id);
+      await act(async () => stage.finish());
+      expect(side().currentSessionId).toBe(id);
+    }
+    await act(async () => headerBack()!.onClick());
+    expect(side().currentSessionId).toBe('outside');
+  });
+
+  it('移除非当前目录不重选当前会话', async () => {
+    const menu = vi.spyOn(workspaceMenu, 'WorkspaceMenu');
+    const list = ['/mock', '/other'].map(path => ({ path, name: path }));
+    vi.spyOn(api, 'workspaces').mockResolvedValue({ current: '/mock', list });
+    vi.spyOn(api, 'removeWorkspace').mockResolvedValue({ current: '/mock', list: list.slice(0, 1) });
+    await mount([claude()], null); await tick(5000);
+    await emit({ t: 'session.focus', sessionId: 'outside', cwd: '/mock' });
+    await act(async () => { menu.mock.calls.at(-1)![0].onRemove!('/other'); });
+    expect(side().currentSessionId).toBe('outside');
+  });
+
   it.each(['阶段目录', '当前目录', '共同目录'])('移除目录保留阶段：%s', async path => {
     const menu = vi.spyOn(workspaceMenu, 'WorkspaceMenu');
     const list = ['/mock', '/other', '/stage'].map(path => ({ path, name: path }));

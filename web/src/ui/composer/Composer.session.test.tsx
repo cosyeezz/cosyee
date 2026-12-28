@@ -252,6 +252,16 @@ describe('chipifySessionRefs / readSegments', () => {
     expect(scanEditor(ed).text).toBe(`会话「\ufffc」（sessionId: ${A}） \ufffc`);
   });
 
+  it('选区恰好止于芯片之前，退格交给浏览器', () => {
+    const { ed, chips } = mount();
+    ed().replaceChildren('甲', createSessionChip(A, '标题'));
+    setSelectionOffsets(ed(), 0, 1);
+    const event = new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true });
+    act(() => { ed().dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(false);
+    expect(chips()).toHaveLength(1);
+  });
+
   it('列表缩进映射真实引用位置，退格不误删字面对象符', () => {
     const m = mount();
     m.type(`- \ufffc ${A}`);

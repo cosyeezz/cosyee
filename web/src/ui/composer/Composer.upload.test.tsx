@@ -93,6 +93,44 @@ afterEach(() => {
 });
 
 describe('同编号交接保护', () => {
+  it('交出编辑权后旧框引用变更不能覆盖新稿', () => {
+    const writes = new DraftWrites(vi.fn()), id = '旧框引用变更';
+    const m = mount({ sessionKey: id, draftWrites: writes });
+    act(() => writes['current'](id)!.save());
+    writeSessionDraft(id, { text: '新稿', quotes: [] });
+    m.block({ quotes: [] });
+    expect(readSessionDraft(id).text).toBe('新稿');
+  });
+
+  it('交接到重新渲染之间的发送点击不能触发预检', () => {
+    const writes = new DraftWrites(vi.fn()), id = '旧框发送预检', beforeSend = vi.fn(() => true);
+    const m = mount({ sessionKey: id, draftWrites: writes, beforeSend });
+    act(() => m.ref.current!.appendText('正文'));
+    act(() => {
+      writes['current'](id)!.save();
+      m.sendBtn()!.click();
+    });
+    expect(beforeSend).not.toHaveBeenCalled();
+    expect(m.onSend).not.toHaveBeenCalled();
+  });
+
+  it('旧框迟到的 input 不读取输入法状态', () => {
+    const m = mount({ sessionKey: '旧框输入事件', draftWrites: new DraftWrites(vi.fn()) });
+    m.pair('both');
+    const input = new InputEvent('input', { bubbles: true });
+    const read = vi.spyOn(input, 'isComposing', 'get');
+    act(() => { m.ed().dispatchEvent(input); });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('禁用期间的组字开始不能阻塞重新启用后的恢复', () => {
+    const id = '禁用组字';
+    const m = mount({ sessionKey: id, disabled: true, draftWrites: new DraftWrites(vi.fn()) });
+    act(() => { m.ed().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    m.block({ disabled: false });
+    act(() => { expect(m.ref.current!.restoreRejectedText(id, '恢复', 'replace')).toBe(true); });
+    expect(m.ed().textContent).toBe('恢复');
+  });
   const rewindTargets = [{ id: 'target', text: '原文' }];
   const key = (ed: HTMLElement, key: string) => act(() => {
     ed.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
@@ -560,7 +598,9 @@ describe('会话发送保护', () => {
       writes.restore('late-ime', '恢复');
     });
     const track = vi.spyOn(writes, 'track');
+    const flushWrites = vi.spyOn(writes, 'flush');
     act(() => { a.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(flushWrites).not.toHaveBeenCalled();
     expect(track).not.toHaveBeenCalled();
     expect(b.textContent).toBe('原n\n待\n恢复');
     expect(readSessionDraft('late-ime').text).toBe(b.textContent);

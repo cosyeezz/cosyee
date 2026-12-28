@@ -63,6 +63,38 @@ it('固定种子：随机替换、插删和占位移动不覆盖用户字或最�
   }
 });
 
+it('附件后会话引用内部的听写落点吸附到引用前', () => {
+  const ref = createSessionChip('123', '标题');
+  const ed = editor(chip('/a'), ref);
+  const snap = scanDictation(ed);
+  const from = snap.text.indexOf('标题');
+  expect(from).toBeGreaterThan(2);
+  snap.apply({ from, to: from, insert: '新', caret: from + 1 }, false);
+  expect(scanEditor(ed).text).toBe('\ufffc新\ufffc');
+  expect(ed.contains(ref)).toBe(true);
+});
+
+it('首行字面对象符不占用下一行的附件索引', () => {
+  const file = chip('/b');
+  const ed = editor('\ufffc\n', file);
+  highlightEditor(ed);
+  expect(ed.contains(file)).toBe(true);
+  expect(scanEditor(ed).positions).toEqual([2]);
+  expect(highlightEditor(ed)).toBe(false);
+});
+
+it('听写替换保留两个在途节点的顺序，手动删除则移除它们', () => {
+  const a = chip('a'), b = chip('b');
+  a.dataset.pending = b.dataset.pending = '';
+  const ed = editor('甲', a, b, '乙尾');
+  scanDictation(ed).apply({ from: 0, to: 2, insert: '新', caret: 1 }, false);
+  expect(scanEditor(ed).text).toBe('新\ufffc\ufffc尾');
+  expect(scanEditor(ed).chips).toEqual([a, b]);
+  applyTextEdit(ed, { from: 1, to: 3, insert: '', caret: 1 }, false);
+  expect(scanEditor(ed).text).toBe('新尾');
+  expect(scanEditor(ed).chips).toHaveLength(0);
+});
+
 it('附件和文字之间的占位两侧都在补出的空格之后', () => {
   const p = chip('pending');
   p.dataset.pending = '';
@@ -271,6 +303,22 @@ it.each(['前', '后', '混排', '字面'])('离线听写写回会话芯片：%s
   ed.replaceChildren(...textToNodes(recovered));
   highlightEditor(ed);
   expect(ser(ed)).toBe(recovered);
+});
+
+it('组字中卸载立即将积压正文写回离线草稿', () => {
+  const id = '组字卸载', writes = new DraftWrites(() => {});
+  const detach = writes.attach({ id }, { ed: editor(), blocked: () => true, quoted: () => false,
+    save() {}, resume() {}, uploading() {}, hint() {}, changed() {} });
+  writes.restore(id, '待写', 'replace');
+  detach();
+  expect(readSessionDraft(id).text).toBe('待写');
+});
+
+it('未挂载的匿名来源没有写入目标，只提示一次', () => {
+  const notices: string[] = [], writes = new DraftWrites(message => notices.push(message));
+  const owner = { id: null };
+  for (let i = 0; i < 2; i++) writes.write(owner, { kind: 'files', items: [] });
+  expect(notices).toEqual(['文件没有可写入的会话']);
 });
 
 it('匿名认领后重复清理旧实例不摘掉当前框', () => {
