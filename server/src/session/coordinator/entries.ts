@@ -117,8 +117,12 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         }
         cwd = target;
       }
-      let config = creating ? port.defaultFallbackConfig(p.toId) : await port.resolveConfig(p.toId, cwd!);
-      if (!creating && replay()) return 'ok';
+      let config = creating ? port.defaultFallbackConfig(p.toId) : port.sessionConfigOf(p.toId);
+      if (!config) {
+        // 只有异步读取历史模型才会让出执行权，需要再核对同号受理。
+        config = await port.resolveConfig(p.toId, cwd!);
+        if (replay()) return 'ok';
+      }
       if (creating && p.handoff) {
         const engine = p.handoff.engine ?? (p.handoffFrom ? port.engineIdOf(p.handoffFrom) : 'claude');
         if (hasAccountCatalog(engine)) config = port.applyHandoffTarget(p.toId, p.handoff, config, !!port.useAccount || !!p.handoffFrom);

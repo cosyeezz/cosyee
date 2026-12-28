@@ -117,6 +117,26 @@ describe('Manager.entries.session', () => {
     expect(peerSet).not.toHaveBeenCalled();
   });
 
+  it('已知目录和配置时，投递前只核对一次同号受理', async () => {
+    captureSend();
+    manager['cwdOf'].set(TO, dir);
+    manager['sessionStore'].setConfig(TO, { model: 'sonnet', effort: 'low' });
+    const state = vi.spyOn(dual.local.mailbox, 'messageState');
+    expect(await manager.entries.session({ toId: TO, text: 'x', msgId: randomUUID(), mode: 'later' })).toBe('ok');
+    expect(state).toHaveBeenCalledOnce();
+    expect(sent).toHaveLength(1);
+  });
+
+  it('会话间投递使用已登记目录，不在受理路径同步重复检查目录', async () => {
+    manager['cwdOf'].set(TO, dir);
+    manager['sessionStore'].setConfig(TO, { model: 'sonnet', effort: 'low' });
+    const stat = vi.spyOn(fs, 'statSync');
+    const msgId = randomUUID();
+    expect(await manager.entries.session({ toId: TO, text: 'x', msgId, mode: 'later' })).toBe('ok');
+    expect(stat).not.toHaveBeenCalledWith(dir);
+    expect(dual.local.mailbox.queue(TO).map(item => item.id)).toEqual([msgId]);
+  });
+
   it.each(['先后', '并发'])('同一 msgId %s重复投递只发一次', async order => {
     const id = randomUUID();
     const { mailbox, store } = dual.local;

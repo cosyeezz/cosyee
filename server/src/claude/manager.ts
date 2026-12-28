@@ -827,6 +827,7 @@ export class Manager {
       get coordinator() { return host.coordinator; },
       missingClaudeBinding: this.missingClaudeBinding.bind(this),
       acquireAgentAccount: this.acquireAgentAccount.bind(this),
+      sessionConfigOf: this.sessionConfigOf.bind(this),
       resolveConfig: this.resolveConfig.bind(this),
       replayExternal: this.replayExternal.bind(this),
       get handoffs() { return host.handoffs; },
@@ -1132,7 +1133,8 @@ export class Manager {
       send: async ({ sessionId: id, message, fallbackCwd }, context) => {
         const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ??
           (fallbackCwd && dirExists(fallbackCwd) ? fallbackCwd : await this.sessions.findCwd(id));
-        if (!cwd || (message.external && !dirExists(cwd))) throw new HttpError(404, '会话不存在');
+        // 会话间投递只接受目录登记或已核验的新建目录，不在每次受理时再同步访问文件系统。
+        if (!cwd || (message.external && context?.external !== 'session' && !dirExists(cwd))) throw new HttpError(404, '会话不存在');
         const config = (context && message.config) ?? await this.resolveConfig(id, cwd);
         return this.submitInternal(id, cwd, message.text, config, {
           ...context, external: context?.external ?? (message.external ? 'notice' : undefined),
