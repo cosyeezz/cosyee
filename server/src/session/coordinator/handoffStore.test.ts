@@ -100,11 +100,22 @@ it('新回合作废说明，清理来源不影响其他记录', () => {
   expect(store.reusable('s', 'turn')).toEqual(saved);
   expect(store.reusable('s', 'next')).toBeNull();
   expect(store.begin('s', 'r').state).toBe('interrupted');
+  expect(store.begin('s', 'r')).not.toHaveProperty('description');
   store.begin('s', 'next');
   const other = store.begin('other', 'r');
   store.purge('s');
   expect(store.unfinished()).toEqual([other]);
   expect(store.begin('s', 'r').id).not.toBe(start.id);
+});
+
+it('清除提示仍可复用说明，取消后删除正文', () => {
+  const { store } = open();
+  store.prepare(store.begin('s', 'r'), description, target, 'turn');
+  store.dismiss('s');
+  const saved = store.reusable('s', 'turn')!;
+  expect(saved.description).toBe(description);
+  store.advance(saved, 'cancelled');
+  expect(store.begin('s', 'r')).not.toHaveProperty('description');
 });
 
 it('整理失败与取消均可释放来源，恢复扫描只取未结束状态', () => {

@@ -134,7 +134,8 @@ export class HandoffStore {
   dismiss(s: string) {
     this.durable(() => this.db.prepare(`UPDATE handoffs SET version=version+1,
       state=CASE WHEN state='interrupted' THEN 'cancelled' ELSE state END,
-      data=CASE WHEN state='interrupted' THEN data ELSE json_set(data,'$.dismissed',json('true')) END
+      data=CASE WHEN NOT json_valid(data) THEN data WHEN state='interrupted' THEN json_remove(data,'$.description')
+        ELSE json_set(data,'$.dismissed',json('true')) END
       WHERE s=? AND kind='handoff' AND state IN ('interrupted','prepared','delivering','delivered')`).run(s));
   }
 
@@ -172,6 +173,7 @@ export class HandoffStore {
   // 单条 UPDATE 即一个原子事务。只在首次保存正文时分配两个编号，后续不从调用方快照回写。
   private update(expected: Expected, state: State, patch: Partial<Record<keyof Data, unknown>>): HandoffRecord | null {
     const preparing = expected.state === 'writing' && state === 'prepared';
+    if (state === 'interrupted' || state === 'cancelled') patch.description = null;
     const row = this.durable(() => this.db.prepare(`UPDATE handoffs SET state=?, version=version+1, updated_at=?,
       target_s=coalesce(target_s, ?), message_id=coalesce(message_id, ?), data=json_patch(data, ?)
       WHERE id=? AND version=? AND state=? RETURNING *`).get(state, Date.now(), preparing ? randomUUID() : null,
