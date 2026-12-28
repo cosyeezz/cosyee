@@ -31,7 +31,9 @@ it('不带批次每次现读，未知引擎不回退到 Claude', () => {
   pools.claude.activeId.mockReturnValue('next');
   expect(accountOf('claude')).toBe('next');
   expect(accountOf('unknown')).toBeNull();
-  expect(accountMissingOf('unknown')).toBe(false);
+  let missing: boolean | undefined;
+  expect(() => { missing = accountMissingOf('unknown'); }).not.toThrow();
+  expect(missing).toBe(false);
   expect(pools.claude.activeId).toHaveBeenCalledTimes(2);
   expect(pools.claude.sessionAccountState).not.toHaveBeenCalled();
 });
