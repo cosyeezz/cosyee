@@ -14,6 +14,7 @@ export function textToNodes(text: string): Node[] {
 type Editor = {
   ed: HTMLElement; blocked(): boolean; quoted(): boolean; changed(target?: DictationSpan): void;
   uploading(count: number): void; hint(message: string): void;
+  save(): void; resume(): void;
 };
 export type DraftOwner = { id: string | null; detached?: boolean; notified?: boolean };
 type Slot = { el: HTMLElement; setProgress(ratio: number): void; progress?: number; placed?: boolean };
@@ -24,7 +25,7 @@ type Change = { kind: 'text'; text: string; how?: 'append' | 'replace' | 'prefil
 
 /** 每个页面一个。无编号时只认发起的那次挂载，自己的首发才可认领编号。 */
 export class DraftWrites {
-  private editors = new Map<string | null, Editor>();
+  private editors = new Map<string | null, Editor[]>();
   private uploads = new Map<string | null, Set<Slot>>();
   private waiting: { owner: DraftOwner; change: Change }[] = [];
   private purged = new Set<string>();
@@ -32,22 +33,45 @@ export class DraftWrites {
   private anonymous?: DraftOwner;
   constructor(private notify: (message: string) => void) {}
 
+  private current(id: string | null) { return this.editors.get(id)?.at(-1); }
+
+  private release(id: string, editor: Editor) {
+    for (const slot of this.uploads.get(id) ?? []) {
+      // 已放过但不在 DOM 的占位是用户删除的：不再投放，仍计入在途请求。
+      if (!editor.ed.contains(slot.el)) continue;
+      slot.el.remove();
+      slot.placed = false;
+    }
+  }
+
   attach(owner: DraftOwner, editor: Editor) {
     const key = owner.id;
     if (!key) this.anonymous = owner;
-    this.editors.set(key, editor);
+    const stack = this.editors.get(key) ?? [];
+    const previous = stack.at(-1);
+    if (key && previous) {
+      previous.save();
+      this.release(key, previous);
+    }
+    editor.resume();
+    stack.push(editor);
+    this.editors.set(key, stack);
     editor.uploading(this.count(key));
     this.flush();
     return () => {
-      if (this.editors.get(owner.id) === editor) this.editors.delete(owner.id);
-      if (this.anonymous === owner) this.anonymous = undefined;
+      const { id } = owner;
       owner.detached = true;
-      if (!owner.id) this.uploads.delete(null);
-      else for (const slot of this.uploads.get(owner.id) ?? []) {
-        // 已放过但不在 DOM 的占位是用户删除的：不再投放，仍计入在途请求。
-        if (!editor.ed.contains(slot.el)) continue;
-        slot.el.remove();
-        slot.placed = false;
+      if (this.anonymous === owner) this.anonymous = undefined;
+      const active = stack.at(-1) === editor;
+      stack.splice(stack.indexOf(editor), 1);
+      if (!stack.length) this.editors.delete(id);
+      if (!active) return;
+      if (!id) this.uploads.delete(null);
+      else {
+        this.release(id, editor);
+        const next = stack.at(-1);
+        next?.resume();
+        next?.uploading(this.count(id));
       }
       this.flush();
     };
@@ -110,15 +134,15 @@ export class DraftWrites {
     const pending = this.uploads.get(id) ?? new Set<Slot>();
     for (const slot of slots) pending.add(slot);
     this.uploads.set(id, pending);
-    this.editors.get(id)?.uploading(pending.size);
+    this.current(id)?.uploading(pending.size);
     this.place(id, pending, owner.detached ? null : at);
   }
   progress(owner: DraftOwner, slot: Slot, ratio: number) {
     slot.progress = ratio;
-    if (slot.placed && !this.editors.get(owner.id)?.blocked()) slot.setProgress(ratio);
+    if (slot.placed && !this.current(owner.id)?.blocked()) slot.setProgress(ratio);
   }
   private place(id: string | null, slots: Set<Slot>, at?: Range | null) {
-    const editor = this.editors.get(id);
+    const editor = this.current(id);
     if (!editor || editor.blocked()) return;
     const nodes: Node[] = [];
     for (const slot of slots) {
@@ -149,7 +173,7 @@ export class DraftWrites {
     const { id } = owner;
     if (id && this.deleted(id)) return;
     if (change.kind === 'voice' && !this.voices.has(change.voice)) return;
-    const editor = this.editors.get(id);
+    const editor = this.current(id);
     if (!id && (!editor || owner.detached)) {
       if (!owner.notified) this.notify(change.kind === 'voice' ? '语音识别结果没有可写入的会话' : '文件没有可写入的会话');
       owner.notified = true;

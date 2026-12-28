@@ -63,7 +63,11 @@ function mount(extra: Partial<ComposerProps>) {
     Object.defineProperty(event, 'clipboardData', { value: { files: [file('clip.png', 1, 'image/png')] } });
     ed().dispatchEvent(event);
   });
-  return { block, switchTo, pasteImage, onSend, pick, ref, ed, plus, input, sendBtn, pending, chips, choose, enter, host: host! };
+  const pair = (show: 'both' | 'first' | 'second') => act(() => root!.render(<>
+    {show !== 'second' && <Composer key="first" ref={ref} {...props} />}
+    {show !== 'first' && <Composer key="second" {...props} />}
+  </>));
+  return { pair, block, switchTo, pasteImage, onSend, pick, ref, ed, plus, input, sendBtn, pending, chips, choose, enter, host: host! };
 }
 
 const file = (name: string, size = 10, type = 'text/plain') => {
@@ -212,6 +216,50 @@ describe('会话发送保护', () => {
     if (mode === '并行') expect(readSessionDraft(sessionKey).text).toContain('b.txt');
     m.enter();
     expect(m.onSend).toHaveBeenCalledOnce();
+  });
+
+  it.each(['first', 'second', '完成再卸载'] as const)('同编号双实例接回进度和正文：保留 %s', async keep => {
+    const u = controlledUpload();
+    const draftWrites = new DraftWrites(vi.fn());
+    const sessionKey = '双实例' + keep;
+    const m = mount({ sessionKey, draftWrites, upload: u.upload });
+    m.pair('first');
+    act(() => m.ref.current!.appendText('正文'));
+    await m.choose([file('a.txt')]);
+    act(() => u.calls[0].progress!(0.31));
+    const first = m.ed();
+    act(() => m.ref.current!.appendText('未存'));
+    m.pair('both');
+    const second = m.host.querySelectorAll<HTMLElement>('.cz-composer__editor')[1];
+    expect.soft(second.textContent).toContain('31%');
+    expect(second.textContent).toContain('未存');
+    expect.soft(first.querySelector('[data-pending]')).toBeNull();
+    act(() => {
+      second.append('续写');
+      second.dispatchEvent(new Event('input', { bubbles: true }));
+      u.calls[0].progress!(0.74);
+    });
+    if (keep === '完成再卸载') await u.done(0);
+    m.pair(keep === 'second' ? 'second' : 'first');
+    expect(m.ed()).toBe(keep === 'second' ? second : first);
+    if (keep !== '完成再卸载') {
+      expect(m.sendBtn()?.disabled).toBe(true);
+      expect.soft(m.pending()).toHaveLength(1);
+      expect.soft(m.ed().textContent).toContain('74%');
+      m.enter();
+      expect(m.onSend).not.toHaveBeenCalled();
+      await u.done(0);
+    }
+    expect(m.pending()).toHaveLength(0);
+    expect(m.chips()).toHaveLength(1);
+    expect(m.sendBtn()?.disabled).toBe(false);
+    expect(m.ed().textContent).toContain('正文');
+    expect(m.ed().textContent).toContain('未存');
+    expect(m.ed().textContent).toContain('续写');
+    expect(readSessionDraft(sessionKey).text).toContain('a.txt');
+    m.enter();
+    expect(m.onSend).toHaveBeenCalledOnce();
+    expect(u.upload).toHaveBeenCalledOnce();
   });
 
   it('普通上传不阻塞其他会话发送', async () => {

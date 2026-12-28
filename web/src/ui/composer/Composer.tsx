@@ -486,21 +486,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     composing.current = false;
     savedRange.current = null;
     if (!ed) return;
-    const draft = readSessionDraft(sessionKey);
-    savedDraft.current = JSON.stringify(draft);
-    ed.innerHTML = '';
-    if (draft.text) ed.append(...textToNodes(draft.text));
-    if (!composing.current) {
-      chipifySessionRefs(ed, sessionTitleRef.current);
-      highlightEditor(ed);
-    }
-    relabelChips(ed);
-    setEmpty(isEditorEmpty(ed));
-    setPreview(null);
-    setSlash(null);
-    restoredQuotesRef.current = draft.quotes;
-    prevQuotesRef.current = draft.quotes;
-    latest.current.onRestoreQuotes?.(draft.quotes);
     const owner: DraftOwner = { id: sessionKey };
     ownerRef.current = owner;
     const detach = writes.attach(owner, {
@@ -508,6 +493,23 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       blocked: () => !!(composing.current || latest.current.disabled || latest.current.lock),
       quoted: () => !!latest.current.quotes?.length,
       uploading: setUploading,
+      save() { if (draftTimer.current) saveDraftNow(); },
+      resume() {
+        if (draftTimer.current || composing.current) return;
+        const draft = readSessionDraft(owner.id);
+        savedDraft.current = JSON.stringify(draft);
+        ed.innerHTML = '';
+        if (draft.text) ed.append(...textToNodes(draft.text));
+        chipifySessionRefs(ed, sessionTitleRef.current);
+        highlightEditor(ed);
+        relabelChips(ed);
+        setEmpty(isEditorEmpty(ed));
+        setPreview(null);
+        setSlash(null);
+        restoredQuotesRef.current = draft.quotes;
+        prevQuotesRef.current = draft.quotes;
+        latest.current.onRestoreQuotes?.(draft.quotes);
+      },
       hint: showHint,
       changed(target) {
         afterChange(false, target);
