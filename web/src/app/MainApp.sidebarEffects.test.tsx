@@ -710,6 +710,44 @@ describe('主会话轮末额度', () => {
     expect([serialize(readSegments(body())), readSessionDraft('s1').text]).toEqual([expected, expected]);
   });
 
+  it.each(['两次', '三次', '切走', '拒发'])('匿名首发连续提交：%s', async mode => {
+    let finish!: () => void;
+    vi.spyOn(api, 'pick').mockImplementation(() => new Promise(resolve => {
+      finish = () => resolve({ items: [{ path: '/mock/file.txt', kind: 'file', previewToken: 'a', isImage: false }], supportsMixed: false });
+    }));
+    const { editor, cb } = await dictating(true);
+    await clickComposer('正在听写，点击结束');
+    await clickComposer('添加文件');
+    const original = editor();
+    act(() => {
+      original.submit();
+      if (mode === '切走') side().onSelectSession('s2');
+      original.appendText('新稿');
+      original.submit();
+      if (mode === '三次') {
+        original.appendText('第三条');
+        original.submit();
+      }
+    });
+    const [first, second] = sends();
+    const { sessionId, config } = first;
+    expect(sends().map(m => [m.sessionId, m.text, m.isNew, m.config, m.account])).toEqual(
+      (mode === '三次' ? ['原稿', '新稿', '第三条'] : ['原稿', '新稿']).map((text, i) => [sessionId, text, i === 0, config, first.account]));
+    expect(editor().sessionKey).toBe(mode === '切走' ? 's2' : sessionId);
+    if (mode === '拒发') {
+      await emit({ t: 'send.rejected', sessionId, id: first.id!, retryNew: true });
+      await emit({ t: 'send.rejected', sessionId, id: second.id! });
+      expect(readSessionDraft(sessionId).text).toBe('原稿\n新稿');
+    }
+    act(() => cb.onFinal!('最终'));
+    await act(async () => finish());
+    await tick(500);
+    const saved = readSessionDraft(sessionId).text;
+    expect(saved).toContain('最终');
+    expect(saved).toContain('/mock/file.txt');
+    expect(serialize(readSegments(body()))).toBe(mode === '切走' ? '' : saved);
+  });
+
   it.each(['同批', '下一批'])('匿名首发同批输入，最终识别在%s', async mode => {
     const { editor, cb } = await dictating(true);
     act(() => {

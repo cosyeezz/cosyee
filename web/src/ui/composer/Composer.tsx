@@ -78,7 +78,7 @@ export interface ComposerProps {
    * 空闲时只传前两个参数；执行中 Enter 为 'next'（插话，并入当前这一轮），Ctrl+Enter 为 'later'（排队，这一轮结束后再发）。
    * 若本次发送包含带定位来源的引用，第 4 参数为 replyTo。
    */
-  onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => void;
+  onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[], adoptedId?: string) => void;
   /** 发送前拦截（在清空输入框之前调用）：返回 false 时中止发送并保留输入内容 */
   beforeSend?: () => boolean;
   onInterrupt: () => void;
@@ -402,7 +402,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (latest.current.beforeSend && !latest.current.beforeSend()) return;
     const m = take();
     if (!m) return;
-    if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
+    const adoptedId = ownerRef.current.id;
+    if (adoptedId && adoptedId !== sessionKey) {
+      onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo, adoptedId);
+    } else if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
     else if (latest.current.running) onSend(m.text, m.attachments, mode);
     else onSend(m.text, m.attachments);
   }, [take, onSend, sessionKey]);

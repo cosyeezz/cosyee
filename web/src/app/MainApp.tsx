@@ -2026,10 +2026,10 @@ export function MainApp() {
     : (sel && configs.current.get(sel.id)) ?? config, [sel, config, selRef, configRef]);
 
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
-  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[], original?: string): string | undefined => {
+  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[], original?: string, adoptedId?: string): string | undefined => {
     if (!selCwd) return undefined;
-    const cfg = ownerConfig();
-    let id = sel?.id;
+    const cfg = (adoptedId && configs.current.get(adoptedId)) || ownerConfig();
+    let id = adoptedId ?? sel?.id;
     let isNew = false;
     if (!id) {
       id = uuid();
@@ -2120,7 +2120,7 @@ export function MainApp() {
       (e: unknown) => console.warn('保存倒计时时长失败', e),
     );
   }, [sel]);
-  const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => {
+  const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[], adoptedId?: string) => {
     if (reviewPlanId && sel) {
       const feedback = text.trim();
       if (feedback) promptRepliesRef.current!.send(sel.id, reviewPlanId, { kind: 'revise', feedback });
@@ -2131,7 +2131,7 @@ export function MainApp() {
       if (correction) promptRepliesRef.current!.send(sel.id, intentId, { kind: 'intentCorrect', text: correction });
       return undefined;
     }
-    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo, text);
+    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo, text, adoptedId);
   }, [sendText, reviewPlanId, intentId, sel, current?.id]);
 
   const onQueueSendNow = useCallback((id: string) => {
