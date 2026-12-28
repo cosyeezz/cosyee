@@ -178,18 +178,26 @@ export class Session implements EngineSession {
     this.sessionId = record.sessionId;
     this.machine = engine.machine;
     this.spec = engine.specFor(record);
-    const initial = this.persistent ? this.registry.mailbox.projection(this.sessionId) : undefined;
-    if (initial) {
-      this.unknown = initial.unknown;
-      this.unsent = initial.unsent;
+    // 队列、回退意图、保留轮和用量必须来自同一份数据库快照。
+    const initial = this.persistent ? this.store.readSnapshot(() => {
+      const projection = this.store.hasMailboxRows(this.sessionId) ? this.registry.mailbox.projection(this.sessionId) : undefined;
+      const lastTurn = this.store.lastTurn(this.sessionId);
+      const usage = lastTurn ? [...this.store.usages(this.sessionId, lastTurn.turnId)] : [];
+      this.unsettledRewind = this.store.intents('rewind', this.sessionId)[0]?.step === 'started';
+      return { projection, lastTurn, usage };
+    }) : undefined;
+    if (initial?.projection) {
+      this.unknown = initial.projection.unknown;
+      this.unsent = initial.projection.unsent;
     }
     this.stream = new SessionEvents(this.sessionId, {
       egress: this.registry.placement.egress(record.account),
       settings: { model: record.model, effort: record.effort, revision: record.revision },
       ...(record.lastContext && { context: record.lastContext }),
       requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
-      queue: initial?.queue ?? [],
-      lastTurn: this.persistent ? this.store.lastTurn(this.sessionId) : null,
+      queue: initial?.projection?.queue ?? [],
+      lastTurn: initial?.lastTurn ?? null,
+      usage: initial?.usage ?? [],
     }, this.registry.options);
     for (const item of this.current.queue) this.loadedQueue.add(item);
     this.indexHeld(this.selectQueue(this.current.queue));
@@ -202,7 +210,6 @@ export class Session implements EngineSession {
       }
       return event;
     };
-    this.unsettledRewind = !record.ephemeral && this.store.intents('rewind', this.sessionId)[0]?.step === 'started';
     this.compaction = new CompactionWatchdog({
       publish: (data) => this.stream.publish('compaction', data),
       currentTurnId: () => this.current.turn?.turnId,
@@ -879,7 +886,7 @@ export class Session implements EngineSession {
     }).catch(() => this.registry.options.log?.('warn', '未能中断保存失败的回合'));
   }
 
-  private finishSteers() {
+  private finishSteers(project = true) {
     this.steerOwner = undefined;
     this.attemptedSteers.clear();
     if (!this.steering.size) return;
@@ -891,7 +898,7 @@ export class Session implements EngineSession {
       refresh = true;
     }
     this.steering.clear();
-    if (refresh) this.refreshQueue();
+    if (refresh && project) this.refreshQueue();
   }
 
   private end(data: EngineEventMap['turn.end'], ts = Date.now(), exitHostClosing?: boolean) {
@@ -929,6 +936,15 @@ export class Session implements EngineSession {
           verify = false;
         });
       } catch (error) {
+        if (error instanceof SyntaxError || error instanceof DamagedRecord) {
+          // 坏记录不能补存，也不能在隔离后再读投影或唤醒下一轮。
+          this.registry.mailbox.isolate(this.sessionId);
+          this.finishSteers(false);
+          this.closeRequests('cancelled', false);
+          this.stream.publish('turn.end', { outcome: 'error', error: fault('INTERNAL', '回合记录损坏').error }, ts);
+          if (exitHostClosing === undefined) this.changed();
+          return;
+        }
         // 外层已回滚，暂扣标记必须独立提交。普通存储故障仍按原退出路径补存。
         if (verify) this.writeBound(() => {}, false, this.record, this.record, !current);
         if (exitHostClosing !== undefined) return;

@@ -224,6 +224,10 @@ export class Store {
     return this.runTransaction(work, 'BEGIN IMMEDIATE');
   }
 
+  readSnapshot<T>(read: () => T): T {
+    return this.depth ? read() : this.runTransaction(read, 'BEGIN DEFERRED');
+  }
+
   private setSynchronous(mode: 'FULL' | 'NORMAL') {
     // PRAGMA 可在 prepare 时生效或取值，设置和读回都不能复用上一次的语句。
     if (this.depth || this.db.isTransaction) throw new Error('不能在事务内切换投递同步级别');
@@ -490,7 +494,7 @@ export class Store {
       }
       return { entries, byId };
     };
-    return this.depth ? read() : this.runTransaction(read, 'BEGIN DEFERRED');
+    return this.readSnapshot(read);
   }
   orphanStops() {
     return this.sql('SELECT session_id FROM stops WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=session_id)')
@@ -668,6 +672,11 @@ export class Store {
       catch (error) { if (error instanceof DamagedRecord) return []; throw error; }
     });
   }
+  // 冷开在同一快照内先查两个稀疏索引。即便原件为空，预留也须进入信箱完整校验。
+  hasMailboxRows(s: string) {
+    return !!this.sql('SELECT 1 FROM inputs WHERE s=? AND item IS NOT NULL LIMIT 1').get(s)
+      || this.receipts.hasPending(s);
+  }
   pending(s: string, forDelivery?: boolean, limit?: number): EngineQueueItem[] {
     const query = forDelivery
       ? `SELECT id,item FROM inputs WHERE s=? AND item IS NOT NULL AND ${this.unconfirmed} ORDER BY inputs.rowid`
@@ -736,7 +745,9 @@ export class Store {
       && (this.hasAnyInflight(s) || this.receipts.hasPending(s));
   }
   private readTurn(s: string, raw: unknown): Turn {
-    const turn = turnData(raw) as Turn;
+    return this.resolveTurn(s, turnData(raw));
+  }
+  private resolveTurn(s: string, turn: Turn): Turn {
     if (turn.consumedSteerIds) return turn;
     // 旧库混存开轮和插话，只信同轮、同编号的用户帧，不猜缺失的模式。
     const messageIds: string[] = [], consumedSteerIds: string[] = [];
@@ -751,10 +762,17 @@ export class Store {
     return { ...turn, messageIds, consumedSteerIds };
   }
   lastTurn(s: string) {
-    // 用记录解析入口区分损坏数据和数据库故障，找到最近结束轮即停止。
-    for (const row of this.sql('SELECT data FROM turns WHERE s=? ORDER BY rowid DESC').iterate(s)) {
-      const turn = this.readTurn(s, row.data);
-      if (turn.outcome && turn.endedAt != null) return { ...turn, outcome: turn.outcome, endedAt: turn.endedAt };
+    // 只在库内跳过能证明编号数组为空的未结束轮。坏 JSON 和其余结构仍交给 turnData 判错。
+    const rows = this.sql(`SELECT data FROM turns WHERE s=? AND CASE WHEN json_valid(data) THEN
+      json_type(data,'$.endedAt') IS NOT NULL OR json_type(data,'$.messageIds') IS NOT 'array'
+      OR json_array_length(data,'$.messageIds')<>0 OR (json_type(data,'$.consumedSteerIds') IS NOT NULL AND
+        (json_type(data,'$.consumedSteerIds')<>'array' OR json_array_length(data,'$.consumedSteerIds')<>0))
+      ELSE 1 END ORDER BY rowid DESC`);
+    for (const row of rows.iterate(s)) {
+      const turn = turnData(row.data) as Turn;
+      if (turn.outcome && turn.endedAt != null) {
+        return { ...this.resolveTurn(s, turn), outcome: turn.outcome, endedAt: turn.endedAt };
+      }
     }
     return null;
   }

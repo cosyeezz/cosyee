@@ -413,14 +413,25 @@ describe('ConversationView：助手回复下方分支（onForkAfter）', () => {
     expect(forkBtnOf('t1')).toBeNull();
   });
 
-  it('没有用户编号的未交付轮与插话合并时，不把组内插话当作起点', async () => {
+  it.each([false, true])('没有用户编号的未交付轮与插话合并时，不借用后续起点（后有普通轮：%s）', async later => {
     await mount({ onForkAfter: vi.fn(), turns: [
       makeTurn('ta', { userId: 'a', answer: 'A' }),
       makeTurn('empty'),
       makeTurn('ts', { userId: 's', steer: true, answer: 'B' }),
+      ...(later ? [makeTurn('tc', { userId: 'c', answer: 'C' })] : []),
     ] });
     expect(forkBtnOf('ta')).toBeNull();
     expect(forkBtnOf('empty')).not.toBeNull();
+  });
+
+  it.each([false, true])('已有回答的组经空续轮接入插话时不借用 C（插话：%s）', async steer => {
+    await mount({ onForkAfter: vi.fn(), turns: [
+      makeTurn('ta', { userId: 'a', answer: 'A' }),
+      makeTurn('resume', { note: 'continue', answer: '' }),
+      ...(steer ? [makeTurn('ts', { userId: 's', steer: true, answer: 'B' })] : []),
+      makeTurn('tc', { userId: 'c', answer: 'C' }),
+    ] });
+    expect(!!forkBtnOf('ta')).toBe(!steer);
   });
 
   it('A 后还有插话及回复 B 时只允许从 B 后分支到下一轮', async () => {

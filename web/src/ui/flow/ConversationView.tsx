@@ -591,14 +591,13 @@ export function ConversationView({
       if (i === groups.length - 1) {
         m.set(g.turn.id, getCb(undefined));
       } else if (nextTarget) {
-        m.set(g.turn.id, getCb(nextTarget));
+        // 空续轮能把已回复的轮和后来的插话并到同一组，组首回复不能跨过插话。
+        const crossed = g.parts.length > 1 && g.parts[0]!.answer.trim() && g.parts.some(p => p.steer);
+        if (!crossed) m.set(g.turn.id, getCb(nextTarget));
       }
       // 按轮截断不能停在插话之前，也不能跳过它借用下一轮的起点。
-      if (g.parts[0]?.steer) nextTarget = undefined;
-      else {
-        const part = g.parts.find((p) => p.userId && !p.steer);
-        if (part?.userId) nextTarget = part.userId;
-      }
+      const part = g.parts.find(p => p.steer || p.userId);
+      if (part) nextTarget = part.steer ? undefined : part.userId;
     }
     return m;
   }, [groups, canForkAfter]);

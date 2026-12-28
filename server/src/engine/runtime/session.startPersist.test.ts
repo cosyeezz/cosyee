@@ -435,6 +435,44 @@ it('固定种子 729：插话保存、投影失败、补存、轮末与重复确
   }
 }, 120000);
 
+it.each(['{', '{"messageIds":[1]}'])('轮末回读损坏 %s 隔离并结束运行，不向驱动抛错', async raw => {
+  const x = await heldSteer();
+  const original = x.db.prepare('SELECT data FROM turns').get()!.data;
+  try {
+    x.emit({ kind: 'steer.consumed', data: { messageId: 'b' } });
+    x.db.prepare('UPDATE turns SET data=?').run(raw);
+    expect(() => x.emit({ kind: 'turn.end', data: { outcome: 'ok' } })).not.toThrow();
+    await nextTurn();
+    expect(x.f.registry.mailbox.isIsolated('s')).toBe(true);
+    expect(x.s.state().turn).toBeNull();
+    expect(x.s.state().status).not.toBe('running');
+  } finally {
+    x.db.prepare('UPDATE turns SET data=?').run(original);
+    await x.dispose();
+  }
+});
+
+it('回退后再次冷开只恢复保留轮的用量', async () => {
+  const x = await open();
+  try {
+    for (const id of ['older', 'one', 'two']) {
+      await x.s.send(msg(id));
+      await nextTurn();
+      x.s.store.usage('s', x.s.state().lastTurn!.turnId, {
+        requestId: id, scope: 'main', at: 1, input: 1, output: 2, cacheRead: null, cacheWrite: null,
+      });
+    }
+    await x.s.invoke('rewind', 'apply', { messageId: 'two' });
+    const { lastTurn, usage } = x.s.state();
+    expect(usage.map(u => u.requestId)).toContain('one');
+    const file = database();
+    x.db.prepare('VACUUM INTO ?').run(file);
+    const cold = fixture(true, { database: file });
+    try { expect((await cold.registry.session('s')).state()).toMatchObject({ lastTurn, usage }); }
+    finally { await cold.dispose(); }
+  } finally { await x.dispose(); }
+});
+
 it('冷开逐行跳过未结束尾轮，损坏 JSON 交由会话隔离', async () => {
   const x = await open();
   try {
@@ -446,7 +484,13 @@ it('冷开逐行跳过未结束尾轮，损坏 JSON 交由会话隔离', async (
       turnId: `u${i}`, messageIds: [], startedBy: 'message', startedAt: i,
     }));
     x.db.exec('COMMIT');
+    insert.run('s', 'legacy', '{"turnId":"legacy","messageIds":["missing"]}');
+    const trace = vi.spyOn(x.s.store as unknown as { sql(query: string): unknown }, 'sql');
     expect(x.s.store.lastTurn('s')?.messageIds).toEqual(['a']);
+    expect(trace.mock.calls.filter(([sql]) => sql.includes('FROM frames'))).toHaveLength(0);
+    trace.mockRestore();
+    insert.run('s', 'bad', '{"messageIds":[],"consumedSteerIds":[null]}');
+    expect(() => x.s.store.lastTurn('s')).toThrow('回合记录损坏');
     insert.run('s', 'broken', '{');
     expect(() => x.s.store.lastTurn('s')).toThrow(SyntaxError);
     expect(x.s.store.lastTurn('clean')).toBeNull();

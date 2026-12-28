@@ -193,11 +193,11 @@ export class Rpc {
     this.onExit = this.event = undefined;
     this.fail(fault('SESSION_CLOSED', '会话已关闭'));
     return this.stopping ??= Promise.resolve().then(async () => {
-      // Windows 的强制关闭需另起 taskkill 扫描进程树。已结束回合的 Pi 可先通过 EOF 自行退出。
+      // EOF 只给正常完成的 Pi；超时、信号或非零退出仍走整树停止。
       if (gracefulPi && this.pi && !this.ended && this.process.child.stdin?.writable) {
         this.process.child.stdin.end();
-        await bounded(this.process.exited, 150).catch(() => {});
-        if (this.ended) return;
+        const exit = await bounded(this.process.exited, 150).catch(() => undefined);
+        if (exit?.code === 0 && !exit.signal) return;
       }
       await bounded(this.process.stop());
       await bounded(this.process.exited);

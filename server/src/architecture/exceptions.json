@@ -243,22 +243,6 @@
     {
       "file": "server/src/accounts/quotaService.ts",
       "reason": "等块 8c 第二段（二）接入服务端额度路由"
-    },
-    {
-      "file": "server/src/engine/runtime/windowsCommand.ts",
-      "reason": "Windows 进程托管，去留待定"
-    },
-    {
-      "file": "server/src/engine/runtime/windowsJob.ts",
-      "reason": "Windows 进程托管，去留待定"
-    },
-    {
-      "file": "server/src/engine/runtime/windowsNative.ts",
-      "reason": "Windows 进程托管，去留待定"
-    },
-    {
-      "file": "server/src/engine/runtime/windowsProcess.ts",
-      "reason": "Windows 进程托管，去留待定"
     }
   ]
 }
