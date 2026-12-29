@@ -56,6 +56,7 @@ it('拒绝空正文、非法跳转与正文重写，过期版本或预期状态�
   const saved = store.prepare(start, description, target, 'turn')!;
   expect(() => store.prepare(saved, '替换', target, 'turn')).toThrow();
   expect(() => store.advance(saved, 'done')).toThrow();
+  expect(() => store.advance(saved, 'done', () => 'accepted')).toThrow('非法交接状态跳转');
   expect(store.prepare(start, '替换', target, 'turn')).toBeNull();
   expect(store.advance({ ...saved, state: 'delivered' }, 'done', () => 'accepted')).toBeNull();
   const updated = store.retarget(saved, changed)!;
@@ -85,11 +86,23 @@ it('关库重开后说明与编号完整；准备和投递失败均可改选重�
   expect(updated).toMatchObject({ ...ids, target: changed, description });
   const delivered = store.advance(store.advance(updated, 'delivering')!, 'delivered')!;
   expect(delivered.description).toBe(description); // 断电后仍可补登记标题
+  expect(() => store.advance(delivered, 'done')).toThrow('交接确认缺少受理核对');
+  expect(store.unfinished()).toEqual([delivered]);
   const done = store.advance(delivered, 'done', () => 'accepted')!;
   expect(done).toMatchObject({ ...ids, state: 'done' });
   expect(JSON.parse(String(db.prepare('SELECT data FROM handoffs').get()!.data))).not.toHaveProperty('description');
   expect(store.unfinished()).toEqual([]);
   expect(() => store.advance(done, 'failed')).toThrow();
+});
+
+it('只读探测保留整理中记录，接管复用时结束遗留整理并释放来源', () => {
+  const { store } = open();
+  const writing = store.begin('s', 'r');
+  expect(store.reusable('s', 'turn')).toBeNull();
+  expect(store.unfinished()).toEqual([writing]);
+  expect(store.reusable('s', 'turn', store)).toBeNull();
+  expect(store.begin('s', 'r')).toMatchObject({ id: writing.id, state: 'failed', error: '交接整理报错，请重新发起交接。' });
+  expect(store.begin('s', 'next').state).toBe('writing');
 });
 
 it('新回合作废说明，清理来源不影响其他记录', () => {

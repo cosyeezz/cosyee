@@ -95,6 +95,20 @@ it.each(['target', 'stage', 'same', 'empty'])('继承阶段 %s：只为缺失或
   expect(move).toHaveBeenCalledTimes(point === 'same' || point === 'empty' ? 1 : 0);
 });
 
+it('交接确认落库失败，受理核对期间的回执写入随确认一起回滚', () => {
+  const { handoffs } = boot().dual.local;
+  const saved = handoffs.prepare(handoffs.begin(source, 'r'), note, { ...CONFIG, engine: 'claude', account: 'a' }, 'turn')!;
+  const delivered = handoffs.advance(saved, 'delivered')!;
+  const db = handoffs['db'];
+  db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
+  expect(() => handoffs.advance(delivered, 'done', () => {
+    db.prepare("INSERT INTO delivery_receipts(s,id,state) VALUES(?,?,'confirmed')").run(delivered.targetS, delivered.messageId);
+    return 'accepted';
+  })).toThrow('disk');
+  expect(handoffs.accepted(delivered)).toBe(false);
+  expect(handoffs.unfinished()).toEqual([delivered]);
+});
+
 it('仅有回执时所有状态均算受理，与信箱旧判断和启动占用一致', () => {
   const { handoffs, mailbox } = boot().dual.local;
   const saved = handoffs.prepare(handoffs.begin(source, 'r'), note, { ...CONFIG, engine: 'claude', account: 'a' }, 'turn')!;
@@ -105,6 +119,23 @@ it('仅有回执时所有状态均算受理，与信箱旧判断和启动占用�
     expect(handoffs.accepted(saved)).toBe(true);
     expect(handoffs.occupied().has(source)).toBe(true);
   }
+});
+
+it('空队列开闸仍暂扣遗留整理，隔离后清除待接管占用并跳过放行', async () => {
+  const h = boot();
+  const { handoffs, mailbox } = h.dual.local;
+  const { coordinator } = h.manager;
+  const { recovery } = coordinator;
+  handoffs.begin(source, 'r');
+  await recovery.openMailbox();
+  expect(mailbox.holdReasons(source)).toContain('handoff');
+  recovery.externalRecovery.add(source);
+  recovery.isolate(source, new SyntaxError());
+  expect(mailbox.isIsolated(source)).toBe(true);
+  expect(coordinator.pendingFlows.has(source)).toBe(false);
+  const release = vi.spyOn(recovery, 'releaseRecovery');
+  await h.mainMailbox.start();
+  expect(release.mock.calls.map(([id]) => id)).not.toContain(source);
 });
 
 it.each(['switch', 'fork', 'rewind', 'handoff'])('%s 意图损坏只隔离本会话', async kind => {
