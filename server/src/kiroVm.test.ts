@@ -316,6 +316,15 @@ describe('虚拟机里的登录', () => {
 });
 
 describe('本机 kiro.rs 与虚拟机账号隔离', () => {
+  it('运行位置改为本机但目录仍在虚拟机时，两个列表都保留虚拟机标记', async () => {
+    const h = await harness();
+    const { id } = h.add();
+    h.store.accountDb.write([{ op: 'place', key: { family: 'claude', id }, place: 'host' }]);
+    expect(h.row(id)).toMatchObject({ place: 'host', directoryPlace: 'vm' });
+    expect(h.accounts.list().list.find(a => a.id === id)?.kiro?.vm).toBe(true);
+    expect((await h.accounts.listAsync()).list.find(a => a.id === id)?.kiro?.vm).toBe(true);
+  });
+
   it('没有账号时不自动安装或启动，仍能手动管理服务', async () => {
     const { service } = await harness();
     const build = vi.spyOn(service.engine, 'startBuild');
