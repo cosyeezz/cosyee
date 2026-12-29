@@ -582,8 +582,13 @@ describe('交接安全点与委派等待', () => {
     const run = vi.spyOn(h.manager.coordinator, 'run');
     expect(await h.manager.startHandoff(SID, PREF)).toEqual({ ok: true, wrapping: 0 });
     expect(h.jobs.wrapping).toBe(true);
+    // 排空结束时换号仍占用会话，不能靠那次通知或后续轮询推进交接。
+    const wake = vi.spyOn(h.manager['switches']['p'], 'wakeHandoff');
+    const done = vi.spyOn(h.manager, 'emitAccountSwitch');
     r.finish();
     expect(await switching).toMatchObject({ ok: true });
+    expect(wake).toHaveBeenCalledWith(SID);
+    expect(wake.mock.invocationCallOrder[0]).toBeLessThan(done.mock.invocationCallOrder[0]!);
     await vi.waitFor(() => expect(h.started).toHaveLength(1));
     expect(run.mock.calls.filter(([cmd]) => cmd.type === 'switch-account')).toEqual([]);
     expect(h.accounts.boundAccount(SID)).toBe(PREF.organize.account);

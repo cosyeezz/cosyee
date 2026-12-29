@@ -1208,10 +1208,13 @@ describe('换号加载 - 公共场景', () => {
       await new Promise(r => setTimeout(r, 150));
       expect(h.readTrace().filter(t => t.event === 'user' && t.text?.includes('窗口期消息'))).toHaveLength(0);
 
+      const cancelDrain = vi.spyOn(h.manager.coordinator, 'cancelSessionDrain');
       h.releaseLoad();
       const res = await switching;
       if (engine !== 'agy' || quota) expect(res.ok).toBe(false);
       if (quota) {
+        // 即使换号暂扣仍能挡住投递，回滚解除排空时也不能授权放行。
+        expect(cancelDrain.mock.calls).toEqual([[SID, { release: false }]]);
         // 额度路径换号失败后不自动续跑（与 main 相同，performAccountSwitch 只在非额度路径 resumeSession）：消息暂存，下一次发送时一起执行
         await new Promise(r => setTimeout(r, 300));
         expect(h.readTrace().filter(t => t.event === 'user' && t.text?.includes('窗口期消息'))).toHaveLength(0);
