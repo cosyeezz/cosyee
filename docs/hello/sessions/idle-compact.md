@@ -1,5 +1,7 @@
 ---
 paths:
+  - server/src/session/coordinator/idlePrep.ts
+  - server/src/session/forwarding.ts
   - server/src/claude/manager.ts
   - server/src/claude/compactAdvisor.ts
   - server/src/claude/compressionHost.ts
@@ -26,6 +28,7 @@ paths:
 `SessionCoordinator.run` 接收 `compact`。手动 `/compact` 保留原消息编号、配置和重点，入口和应用配置后、启动前都检查占用；已有压缩时拒绝外部重复请求，不追加重点；有 `target` 时执行借号压缩，到点触发还须核对触发时的停止记录。
 
 ## 概要
+- 未接生产：`shouldPrepareIdle` 要求一小时缓存证据、空闲满 50 分钟未满一小时和未尝试等条件；`shouldRemindExpired` 独立看缓存最后写入时间。`ForwardingStore.resolve` 用户解除转交，系统不转交，链成环、目标已删除或绑定打不开时留在原会话。接线时在同一写事务内先跨会话判重，再解析关系。
 - 主会话压缩由 `CompressionHost`（`claude/compressionHost.ts`）、`session/coordinator/compaction.ts` 与 `engine/host/mainEngine.ts` 协同管理，内置委派子代理另走自己的压缩机制。
 - 手动 `/compact`、模型调用 `request_compaction` 和上下文阈值入口共用整理与收尾。七引擎（含 Pi）都可按 `triggerWindowSources` 认可的用量来源触发阈值压缩，原生自压缩另行上报。Claude 保留 `PreCompact`。
 - `mainEngine.ts` 的 `compactBlocked` 检查 Claude 常驻后台任务、Agy 和 DSH 活跃后台任务。手动压缩会提示先结束后台命令，模型和阈值入口由 `allowed` 拦截。

@@ -42,7 +42,7 @@ export interface Accepted {
 export interface Mailbox {
   /** 先落库再返回 */
   accept(m: IncomingMessage): Promise<Accepted>;
-  queue(sessionId: string, observe?: (pending: boolean, holds: HoldReason[]) => void): QueueItem[];
+  queue(sessionId: string): QueueItem[];
   /** 撤回成功时带回原文 */
   cancel(sessionId: string, messageId: string): Promise<Result<{ text: string }>>;
   sendNow(sessionId: string, messageId: string): Promise<Result>;

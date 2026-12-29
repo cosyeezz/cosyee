@@ -349,10 +349,15 @@ describe('块 8 补缺口：Codex 额度回写、账号探测、换代隔离与�
     expect(observedRates).toHaveLength(1);
     expect(observedRates[0]).toMatchObject({ rateLimits: { planType: 'pro' } });
 
-    // 3. 账号换代（retire accountId）：旧常驻进程退役、新请求起新进程，旧进程迟到帧不再污染 rates/protocolIncompatible
+    // 推送与 inspect 都不能代替本次 RPC。
+    expect((await driver.quota!(acc))?.[0].usedPercent).toBe(25);
+    authType = 'apiKey';
+    expect(await driver.quota!(acc)).toBeNull();
+    authType = 'chatgpt';
+
+    // 3. 账号换代（retire accountId）：旧常驻进程退役、新请求起新进程，旧进程迟到帧不再污染新代
     expect(poolRef!.residents('acc-1')).toBe(1);
     poolRef!.retire(undefined, { accountId: 'acc-1' });
-    expect(poolRef!.rates.has('acc-1')).toBe(false);
     await driver.models(acc);
     expect(procs.length).toBe(2);
 

@@ -3000,13 +3000,13 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.store.hasSessionState(id) && !deps.sessionStore?.has(id)) return false;
       return !(await deps.sessions.locate(id, cwd));
     };
-    const membership = (id: string, cwd: string) => {
+    const membership = (id: string, cwd: string, stage = !!deps.store.getSkillOptSession(id)) => {
       deps.manager.changes.structure(cwd);
       deps.manager.changes.scope('deleted');
-      if (deps.store.getSkillOptSession(id)) deps.manager.changes.scope('stage');
+      if (stage) deps.manager.changes.scope('stage');
     };
-    const purged = (id: string, cwd: string) => {
-      membership(id, cwd);
+    const purged = (id: string, cwd: string, stage: boolean) => {
+      membership(id, cwd, stage);
       deps.manager.forgetSession?.(id, { notify: false });
     };
     const clearGhostSession = (id: string, cwd: string): void => {
@@ -3067,7 +3067,7 @@ export function createHandler(deps: HttpDeps) {
         (sid, cwd) => deps.sessions.locate(sid, cwd),
         purged,
       );
-      return sendJson(res, 200, { purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
+      return sendJson(res, 200, { purgedIds: r.purged, purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/(pin|unpin|delete|restore|purge)$/.exec(p))) {
@@ -3083,8 +3083,18 @@ export function createHandler(deps: HttpDeps) {
         deps.trash.restore(id, membership);
         return sendJson(res, 200, { ok: true });
       } else if (action === 'purge') {
-        await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), purged);
-        return sendJson(res, 200, { ok: true });
+        const purgedIds: string[] = [];
+        try {
+          await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid, cwd, stage) => {
+            purgedIds.push(sid);
+            purged(sid, cwd, stage);
+          });
+        } catch (e) {
+          if (!purgedIds.length) throw e;
+          // 关联组按来源顺序清理，后续失败不撤销已完成的成员。
+          return sendJson(res, e instanceof HttpError ? e.status : 500, { error: e instanceof Error ? e.message : String(e), purgedIds });
+        }
+        return sendJson(res, 200, { ok: true, purgedIds });
       } else {
         const cwd = needCwd(body.cwd);
         const row = await deps.sessions.get(id, cwd);

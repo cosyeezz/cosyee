@@ -10,6 +10,10 @@ export function testSessions(dots: DotState, extra?: Partial<SessionDeps> | null
   return Object.assign(createSessions({ dots, transcripts, phase, pins: { list: () => [], isRunning: () => false }, trash: { list: () => [] }, directoryState: () => phase, ...extra }), { transcripts });
 }
 
+export function runningPins(cwd: string, ...ids: string[]): SessionDeps['pins'] {
+  return { list: () => ids.map(id => ({ id, cwd, kind: 'manual' })), isRunning: () => true };
+}
+
 const active = new WeakMap<DotState, Set<string>>();
 export function setTestRunning(dots: DotState, id: string, running: boolean) {
   let ids = active.get(dots);

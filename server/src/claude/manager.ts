@@ -657,7 +657,7 @@ export class Manager {
   private omitImagesSubs = new WeakMap<Client, Set<string>>();
   /** 单条大消息入队后的临时积压额度（字节）：buffer 回落到基础阈值以下时清除 */
   private bufferAllowance = new WeakMap<Client, number>();
-  /** 「会话\0消息」→ 发送它的连接，只用来回送明确拒发；送达、拒发或断线后移除，最多保留 500 条 */
+  /** 「会话\0消息」→ 发送它的连接，送达、撤回、拒发或断线后移除，不受订阅切换影响 */
   private sendOrigins = new Map<string, Client>();
   /** 新会话已登记、但还没有消息被引擎接收：会话 → 仍在途的用户消息。全部确定失败时退回草稿 */
   private unstarted = new Map<string, Set<string>>();
@@ -697,8 +697,8 @@ export class Manager {
   private drafts = new Set<string>();
   /** 按会话持有的动态压缩顾问（跨进程重建保留） */
   private readonly compression = new CompressionHost(id => {
-    this.activeAccountSwitches.get(id)?.wakeCompact?.();
     this.changed(id);
+    this.activeAccountSwitches.get(id)?.wakeCompact?.();
     this.emitQueue(id);
     this.activeHandoffs.get(id)?.wake?.();
   });
@@ -731,9 +731,22 @@ export class Manager {
   readonly handoffs = new Handoff(this.handoffPorts());
   private readonly activeHandoffs = this.handoffs.active;
 
+  private publishHandoff(id: string, active: ActiveHandoff, info: ActiveHandoff['info']) {
+    active.info = info;
+    this.changed(id, active.cwd);
+    this.emit(id, { t: 'handoff', sessionId: id, info });
+  }
+
+  private removeHandoff(id: string, active: ActiveHandoff) {
+    this.activeHandoffs.delete(id);
+    this.changed(id, active.cwd);
+  }
+
   private handoffPorts(): HandoffPorts {
     const host = this;
     return {
+      publish: (id, active, info) => this.publishHandoff(id, active, info),
+      remove: (id, active) => this.removeHandoff(id, active),
       get coordinator() { return host.coordinator; },
       get sessionStore() { return host.sessionStore; },
       get dual() { return host.dual; },
@@ -1107,6 +1120,10 @@ export class Manager {
       drop: id => this.dropSuspended(id),
       release: id => { if (this.dual.opened) this.coordinator.recovery.releaseRecovery(id); },
       delegateIds: () => this.delegateJobs.keys(),
+      drainingChanged: () => {
+        for (const dir of this.sessions?.listedDirs ?? []) this.changes.structure(dir);
+        this.changes.scope('pins', 'stage');
+      },
       flush: id => { if (this.delegateJobs.has(id)) void this.flushPending(id, { allowSpawn: true }); },
       wake: id => {
         if (id) this.activeHandoffs.get(id)?.wake?.();
@@ -2387,14 +2404,20 @@ export class Manager {
     this.requireSessionBinding(id);
     const cwd = normalizeDir(params.cwd);
     this.peerSessions.add(id);
-    const peerChanged = this.sessionStore.setPeer(id, params.peer) ?? false;
+    this.recordPeer(id, cwd, params.peer);
     await this.sendInternal(id, cwd, params.text, params.config, {
       isNew: params.isNew,
       msgId: params.msgId,
       mode: 'later',
       source: 'peer', machine: params.peer.machine, external: 'peer',
     });
-    if (peerChanged) this.changed(params.sessionId, cwd);
+  }
+
+  private recordPeer(id: string, cwd: string, peer: PeerOrigin) {
+    const auto = this.pins?.kind?.(id) === 'auto';
+    if (!this.sessionStore.setPeer(id, peer)) return;
+    if (auto && this.pins?.kind(id) !== 'auto') this.changes.scope('pins');
+    this.changed(id, cwd);
   }
 
   /** B 侧执行器入口：取消排队中或正在执行的跨机任务轮 */
@@ -2516,6 +2539,7 @@ export class Manager {
     }
     const binding = this.sessionStore.hasEngineBinding(id) ? this.knownBinding(id) : undefined;
     if (binding?.nativeId) this.sessionStore.bind(id, { engine: binding.engine, accountId: binding.accountId });
+    if (!this.drafts.has(id) && this.pins?.kind?.(id)) this.changes.scope('pins');
     this.drafts.add(id);
     this.revertedDrafts.add(id);
     this.profiles.unbind(id);
@@ -2532,7 +2556,6 @@ export class Manager {
       const key = msg.sessionId + '\0' + msg.id;
       // 同一编号重复提交时保留原记录：前一次可能已被接收。
       if (!this.sendOrigins.has(key)) this.sendOrigins.set(key, client);
-      if (this.sendOrigins.size > 500) this.sendOrigins.delete(this.sendOrigins.keys().next().value!);
     }
     this.checkNotPurging(msg.sessionId);
     if (typeof msg.cwd !== 'string' || !msg.cwd) throw new Error('cwd 不能为空');
@@ -2549,7 +2572,7 @@ export class Manager {
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
 
-    const peerChanged = msg.peer ? this.sessionStore.setPeer(id, msg.peer) : false;
+    if (msg.peer) this.recordPeer(id, cwd, msg.peer);
     this.foreground.begin(id);
     const messageId = msg.id ?? (client.trustedUserInput && this.capabilities ? randomUUID() : undefined);
     try {
@@ -2575,7 +2598,6 @@ export class Manager {
           if (clean.length > 0) this.replies?.record(id, msg.id, clean);
         }
         this.coordinator.recovery.releaseRecovery(id);
-        if (peerChanged) this.changed(id, cwd);
         this.dots.viewed(id);
       }, error => {
         if (messageId && this.dual.local.mailbox.messageState(id, messageId) === 'absent') this.capabilities?.ingress.revoke(id, messageId);
@@ -2756,10 +2778,16 @@ export class Manager {
   // ───────────── 排队消息 / 回退 ─────────────
 
   private emitQueue(id: string): void {
-    // 读取失败或隔离过滤了坏记录时，不能沿用上次的待投递结论。
-    this.coordinator.invalidateQueue(id);
     this.emit(id, { t: 'queue', sessionId: id, compression: this.compression.snapshot(id),
-      items: this.dual.local.mailbox.queue(id, (pending, holds) => this.coordinator.recordQueue(id, pending, holds)) });
+      items: this.dual.local.mailbox.queue(id) });
+  }
+
+  private settleSend(sessionId: string, id: string): void {
+    const key = sessionId + '\0' + id;
+    const origin = this.sendOrigins.get(key);
+    if (!origin) return;
+    this.sendOrigins.delete(key);
+    this.safeSend(origin, { t: 'send.settled', sessionId, id });
   }
 
   /** 撤回成功后把信箱原文填回输入框。 */
@@ -2769,7 +2797,7 @@ export class Manager {
     try {
       const result = await this.dual.local.mailbox.cancel(sessionId, id);
       if (result.ok) {
-        this.sendOrigins.delete(sessionId + '\0' + id);
+        this.settleSend(sessionId, id);
         this.safeSend(client, { t: 'queue.cancelled', sessionId, id, ok: true, text: result.text });
         return;
       }
@@ -3823,7 +3851,7 @@ export class Manager {
       },
       onDelivery: messageId => {
         this.unstarted.delete(id);
-        this.sendOrigins.delete(id + '\0' + messageId);
+        this.settleSend(id, messageId);
       },
       onRewound: () => {
         this.historyRewound(id, init.cwd);

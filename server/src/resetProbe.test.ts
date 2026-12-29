@@ -239,6 +239,7 @@ describe('ResetProbeScheduler 与窗口适配器', () => {
     generation = 1;
     scheduler.setEnabled('a', true);
     generation = 2;
+    expect(scheduler.statusOf('a', false, { generation, snapshot: null })).toEqual({ enabled: false, state: 'idle', window: '5h' });
     await clock.flush();
     expect(testAccount).not.toHaveBeenCalled();
     expect(onChanged.mock.calls).toEqual([['a', 1]]);

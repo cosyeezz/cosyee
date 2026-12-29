@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import {
   ACCOUNT_FAMILIES, ACCOUNT_KIND_FAMILY, familyForGroup, isAccountFamily, isDelegateAccountGroup,
@@ -498,6 +498,11 @@ export class AccountDatabase {
     const filter = key ? ' WHERE a.family=? AND a.id=?' : includeRemoved ? '' : ' WHERE a.removed IS NULL';
     return this.all(SELECT_ACCOUNT + filter + ' ORDER BY a.family,a.position,a.id', ...args).map(rowAccount);
   }
+  private familyRows?: StatementSync;
+  listFamily(family: AccountFamily): AccountRecord[] {
+    this.familyRows ??= this.db.prepare(SELECT_ACCOUNT + ' WHERE a.family=? AND a.removed IS NULL ORDER BY a.position,a.id');
+    return (this.familyRows.all(family) as Row[]).map(rowAccount);
+  }
   /** 按键读取包含墓碑。列表默认只包含未移除行（隐藏的本机 default 保留 hiddenIdentity）。 */
   get(key: AccountKey): AccountRecord | undefined {
     return this.transaction(false, () => this.readAccounts(validKey(key))[0]);
@@ -652,32 +657,37 @@ export class AccountDatabase {
   }
   /** 沿 moved_to 链解析最终活跃账号；成环或指向缺失/已移除账号时直接报错。 */
   resolveMovedTo(key: AccountKey): AccountRecord {
+    const result = this.resolveMovedToResult(key);
+    if (!result.ok) throw new Error(result.message);
+    return result.record;
+  }
+
+  resolveMovedToResult(key: AccountKey) {
     const start = validKey(key);
-    const result = this.transaction(false, (): { ok: true; record: AccountRecord } | { ok: false; message: string } => {
+    return this.transaction(false, (): { ok: true; record: AccountRecord } | {
+      ok: false; reason: 'migration-cycle' | 'migration-broken' | 'account-missing'; message: string;
+    } => {
       const visited = new Set<string>();
       let currentId = start.id;
       while (true) {
         if (visited.has(currentId)) {
-          return { ok: false, message: `账号迁移链成环: ${start.family}:${start.id}` };
+          return { ok: false, reason: 'migration-cycle', message: `账号迁移链成环: ${start.family}:${start.id}` };
         }
         visited.add(currentId);
         const rec = this.readAccounts({ family: start.family, id: currentId })[0];
         if (!rec) {
-          return { ok: false, message: `账号迁移目标不存在: ${start.family}:${currentId}` };
+          return { ok: false, reason: currentId === start.id ? 'account-missing' : 'migration-broken',
+            message: `账号迁移目标不存在: ${start.family}:${currentId}` };
         }
         if (rec.removedAt === null && rec.hiddenIdentity === undefined) {
           return { ok: true, record: rec };
         }
         if (!rec.movedTo) {
-          return { ok: false, message: `账号已移除或隐藏且无迁移目标: ${start.family}:${currentId}` };
+          return { ok: false, reason: 'migration-broken', message: `账号已移除或隐藏且无迁移目标: ${start.family}:${currentId}` };
         }
         currentId = rec.movedTo;
       }
     });
-    if (!result.ok) {
-      throw new Error(result.message);
-    }
-    return result.record;
   }
 
   /** 批内同步执行，失败整体回滚。旧代次/非更新观测、相同值不产生版本或通知。 */

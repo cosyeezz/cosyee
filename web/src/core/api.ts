@@ -366,6 +366,24 @@ export function capabilityClient(session: string, workspace: string) {
 }
 export type CapabilityClient = ReturnType<typeof capabilityClient>;
 
+function uploadBytes(url: string, file: Blob, type: string, onProgress?: (ratio: number) => void): Promise<PickedItem> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.setRequestHeader('content-type', type);
+    xhr.responseType = 'json';
+    if (onProgress) xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      const data = (xhr.response ?? {}) as { item?: PickedItem; error?: string };
+      if (xhr.status >= 200 && xhr.status < 300 && data.item) resolve(data.item);
+      else reject(new ApiError(data.error ?? `HTTP ${xhr.status}`, xhr.status, data as Record<string, unknown>));
+    };
+    xhr.onerror = () => reject(new Error('网络错误'));
+    xhr.onabort = () => reject(new Error('上传已取消'));
+    xhr.send(file);
+  });
+}
+
 export const api = {
   vmCli: (type: VmEngineId, method: 'GET' | 'POST' | 'DELETE', signal?: AbortSignal) =>
     req<VmCliStatus>(method, `/api/vm-cli?type=${type}`, undefined, signal),
@@ -420,7 +438,7 @@ export const api = {
   unpinSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/unpin`, {}),
   deleteSession: (id: string, cwd: string) => req<{ ok: true; deletedIds: string[] }>('POST', `/api/sessions/${id}/delete`, { cwd }),
   restoreSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/restore`, {}),
-  purgeSession: (id: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/purge`, {}),
+  purgeSession: (id: string) => req<{ ok: true; purgedIds: readonly string[] }>('POST', `/api/sessions/${id}/purge`, {}),
   previewDelete: (cwd: string, ids: string[], excludeOrigins?: string[], single?: boolean) =>
     req<{ related: number }>('POST', '/api/sessions/delete-preview', { cwd, ids, excludeOrigins, single })
       .catch((error: unknown) => {
@@ -432,7 +450,7 @@ export const api = {
     req<{ deleted: number; skipped: number; deletedIds: string[] }>('POST', '/api/sessions/delete-many', { cwd, ids, excludeOrigins }),
   restoreDeleted: (ids: string[]) => req<{ restored: number }>('POST', '/api/deleted/restore', { ids }),
   purgeDeleted: (ids: string[]) =>
-    req<{ purged: number; failed: number; error: string | null }>('POST', '/api/deleted/purge', { ids }),
+    req<{ purgedIds: readonly string[]; purged: number; failed: number; error: string | null }>('POST', '/api/deleted/purge', { ids }),
   sessions: (cwd: string) => req<SessionSummary[]>('GET', `/api/sessions?${q({ cwd })}`),
   sessionDetail: (id: string, cwd: string) => req<SessionDetail>('GET', `/api/sessions/${id}/detail?${q({ cwd })}`),
   /** 启动期或点击会话前提前发起 history 第一页请求，useSessionStream 首次读取时自动复用 */
@@ -827,12 +845,8 @@ export const api = {
   browse: (path?: string) => req<BrowseDir>('GET', `/api/browse${path ? `?${q({ path })}` : ''}`),
   pickPaths: (paths: string[]) => req<{ items: PickedItem[]; supportsMixed: boolean }>('POST', '/api/pick/paths', { paths }),
   /** 粘贴的图片：原始字节上传，返回与「+」选出的文件同形的项（带预览令牌） */
-  paste: async (blob: Blob): Promise<PickedItem> => {
-    const res = await fetch('/api/pastes', { method: 'POST', headers: { 'content-type': blob.type || 'application/octet-stream' }, body: blob });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
-    return (data as { item: PickedItem }).item;
-  },
+  paste: (blob: Blob, onProgress?: (ratio: number) => void) =>
+    uploadBytes('/api/pastes', blob, blob.type || 'application/octet-stream', onProgress),
   /** 按文件名读粘贴的图片（会话流里历史图片标签用，没有预览令牌）；名字见 pasteName */
   pasteInfo: (name: string) => req<PreviewInfo>('GET', `/api/pastes/${encodeURIComponent(name)}/info`),
   pasteRawUrl: (name: string) => `/api/pastes/${encodeURIComponent(name)}/raw`,
@@ -841,21 +855,7 @@ export const api = {
    * 用 XHR 是为了拿上传进度。
    */
   upload: (file: Blob, name: string, onProgress?: (ratio: number) => void): Promise<PickedItem> =>
-    new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', `/api/uploads?${q({ name })}`);
-      xhr.setRequestHeader('content-type', 'application/octet-stream');
-      xhr.responseType = 'json';
-      if (onProgress) xhr.upload.onprogress = (e) => { if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total); };
-      xhr.onload = () => {
-        const data = (xhr.response ?? {}) as { item?: PickedItem; error?: string };
-        if (xhr.status >= 200 && xhr.status < 300 && data.item) resolve(data.item);
-        else reject(new ApiError(data.error ?? `HTTP ${xhr.status}`, xhr.status, data as Record<string, unknown>));
-      };
-      xhr.onerror = () => reject(new Error('网络错误'));
-      xhr.onabort = () => reject(new Error('上传已取消'));
-      xhr.send(file);
-    }),
+    uploadBytes(`/api/uploads?${q({ name })}`, file, 'application/octet-stream', onProgress),
   /** 按「子目录 / 文件名」读上传的文件（会话流里历史标签用）；已清理时抛 ApiError(404) */
   uploadInfo: (dir: string, name: string) => reqDetailed<PreviewInfo>('GET', `/api/uploads/${encodeURIComponent(dir)}/${encodeURIComponent(name)}/info`),
   uploadRawUrl: (dir: string, name: string) => `/api/uploads/${encodeURIComponent(dir)}/${encodeURIComponent(name)}/raw`,
@@ -1460,6 +1460,16 @@ export class Socket {
   onReconnect(l: () => void) {
     this.openListeners.add(l);
     return () => { this.openListeners.delete(l); };
+  }
+
+  /** 连接失败时，这些请求尚未发出，下一次连上才会发送。 */
+  queuedRequestIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const m of this.queue) {
+      if (m.t === 'send' && m.id) ids.add(m.id);
+      if ((m.t === 'rewind' || m.t === 'prompt.reply') && m.reqId) ids.add(m.reqId);
+    }
+    return ids;
   }
 
   /** 连接状态变化回调（connected = true / false） */

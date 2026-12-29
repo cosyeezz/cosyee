@@ -3,8 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearSessionDraft,
   DRAFT_KEY,
-  DRAFT_MAX_SESSIONS,
-  DRAFT_PREFIX,
   draftKey,
   readSessionDraft,
   writeSessionDraft,
@@ -84,23 +82,14 @@ describe('旧全局草稿迁移', () => {
   });
 });
 
-describe('草稿淘汰上限（50 个会话）', () => {
-  it('超过 50 个会话时按 at 淘汰最旧的草稿', () => {
-    for (let i = 0; i < DRAFT_MAX_SESSIONS + 5; i++) {
-      writeSessionDraft(`s${i}`, { text: `t${i}` }, 1000 + i);
-    }
-    const keys: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k?.startsWith(DRAFT_PREFIX)) keys.push(k);
-    }
-    expect(keys).toHaveLength(DRAFT_MAX_SESSIONS);
-    // 最旧的 5 个（s0..s4）被淘汰，最新的保留
-    for (let i = 0; i < 5; i++) {
-      expect(localStorage.getItem(draftKey(`s${i}`))).toBeNull();
-    }
-    for (let i = 5; i < DRAFT_MAX_SESSIONS + 5; i++) {
-      expect(readSessionDraft(`s${i}`).text).toBe(`t${i}`);
-    }
-  });
+it('不同会话的草稿不因条数淘汰；配额不足时仍能在本页读取和清除', () => {
+  for (let i = 0; i < 101; i++) writeSessionDraft(`s${i}`, { text: `t${i}` });
+  expect(readSessionDraft('s0').text).toBe('t0');
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => { throw new Error('full'); });
+  try {
+    writeSessionDraft('s0', { text: '暂存' });
+    expect(readSessionDraft('s0').text).toBe('暂存');
+    clearSessionDraft('s0');
+    expect(readSessionDraft('s0').text).toBe('');
+  } finally { write.mockRestore(); }
 });

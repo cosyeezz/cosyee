@@ -57,6 +57,8 @@ export function mention(path: string): string {
   return isElementRef(path) ? path : `@"${path}"`;
 }
 
+export const needsMentionSpace = (text: string) => text !== '' && !/^[\s,.;:!?)\]，。；：！？）]/.test(text);
+
 /**
  * 序列化：文本原样拼接，标签 → `@"<路径>"`。
  * 标签前面紧贴非空白字符、后面紧跟非空白（且非标点）字符时，各补一个空格（避免路径引用和文字粘在一起）。
@@ -69,7 +71,7 @@ export function serialize(segments: Segment[]): string {
       // 前一个是标签、而本段文字以非空白开头 → 在标签后补空格
       const prev = segments[i - 1];
       // 例外：后面紧跟标点（，。；：！？）,.;:!?]）时不补，解析侧认这些标点作为引用的结束
-      if (prev?.t === 'chip' && s.text !== '' && !/^[\s,.;:!?)\]，。；：！？）]/.test(s.text)) out += ' ';
+      if (prev?.t === 'chip' && needsMentionSpace(s.text)) out += ' ';
       out += s.text;
     } else {
       if (out !== '' && !/\s$/.test(out)) out += ' ';

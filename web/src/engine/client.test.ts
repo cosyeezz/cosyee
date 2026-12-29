@@ -15,7 +15,6 @@ describe('Engine HTTP', () => {
     await engineApi.engines();
     await engineApi.accounts(type, { machine });
     await engineApi.models(type, { machine, accountId: 'a #', fresh: false }, signal);
-    await engineApi.quota(type, { fresh: true });
     const scope = { machine, sessionId: id, cwd: '/a b', accountId: undefined };
     await engineApi.tools(type, scope);
     await engineApi.skills(type, scope);
@@ -29,7 +28,7 @@ describe('Engine HTTP', () => {
     const scoped = query + '&sessionId=s%2F2%3F&cwd=%2Fa+b';
     expect(http.mock.calls.map(([url]) => url)).toEqual([
       '/api/engines?v=2', prefix + '/accounts' + query, prefix + '/models' + query + '&accountId=a+%23&fresh=false',
-      prefix + '/quota?fresh=true', prefix + '/tools' + scoped, prefix + '/skills' + scoped, prefix + '/mcp' + scoped,
+      prefix + '/tools' + scoped, prefix + '/skills' + scoped, prefix + '/mcp' + scoped,
       prefix + '/policy' + query, '/api/engine/sessions/s%2F2%3F', '/api/engine/sessions/s%2F2%3F/context' + query,
     ]);
     expect(http.mock.calls[2][1]).toMatchObject({ method: 'GET', signal });
@@ -61,9 +60,8 @@ describe('Engine HTTP', () => {
     await expect(engineApi.session(id)).rejects.toMatchObject({ status: 502, message: '请求失败（HTTP 502）' });
   });
 
-  it('未知额度和上下文保持 null', async () => {
+  it('未知上下文保持 null', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json(null)));
-    expect(await engineApi.quota(type)).toBeNull();
     expect(await engineApi.context(id)).toBeNull();
   });
 });

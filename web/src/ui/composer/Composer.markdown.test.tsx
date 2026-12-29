@@ -135,15 +135,15 @@ describe('Composer 列表', () => {
   });
 
   it('列表续写后标签仍在，序列化包含 @"路径"', () => {
-    const m = mount();
-    act(() => m.ref.current!.restoreText('- 看 @"/a/b.ts"', 'replace'));
+    const m = mount({ sessionKey: 'md' });
+    act(() => m.ref.current!.restoreRejectedText('md', '- 看 @"/a/b.ts"', 'replace'));
     expect(m.ed().querySelector('.cz-chip')).not.toBeNull();
     const n = m.ed().textContent!.length;
     act(() => setSelectionOffsets(m.ed(), n));
     m.key('Enter', { shiftKey: true });
     expect(m.ed().querySelectorAll('.cz-chip').length).toBe(1);
     m.type('x'); // 破坏性输入后再发送前先还原一个带标签的内容
-    act(() => m.ref.current!.restoreText('- 看 @"/a/b.ts"', 'replace'));
+    act(() => m.ref.current!.restoreRejectedText('md', '- 看 @"/a/b.ts"', 'replace'));
     m.key('Enter');
     expect(m.onSend).toHaveBeenCalledTimes(1);
     expect(m.onSend.mock.calls[0][0]).toContain('/a/b.ts');
@@ -153,8 +153,8 @@ describe('Composer 列表', () => {
 describe('Composer 删除标签', () => {
   // 着色后标签包在 .cz-md-line 里，不是编辑区的直接子节点
   const withChip = () => {
-    const m = mount();
-    act(() => m.ref.current!.restoreText('看 @"/a/b.png" 尾', 'replace'));
+    const m = mount({ sessionKey: 'png' });
+    act(() => m.ref.current!.restoreRejectedText('png', '看 @"/a/b.png" 尾', 'replace'));
     const chip = m.ed().querySelector<HTMLElement>('.cz-chip')!;
     expect(chip.parentElement).not.toBe(m.ed());
     return m;
@@ -226,16 +226,29 @@ describe('Composer 草稿', () => {
     expect(m.ref.current!.hasContent()).toBe(true);
   });
 
+  it('全文替换掉标签后立即卸载，重新打开也不会发出旧附件', () => {
+    writeSessionDraft(SID, { text: '看 @"/a/b.ts"' });
+    mount({ sessionKey: SID }).type('x');
+    unmount();
+    expect(readSessionDraft(SID).text).toBe('x');
+    const next = mount({ sessionKey: SID });
+    expect(next.ed().querySelector('.cz-chip')).toBeNull();
+    next.key('Enter');
+    expect(next.onSend.mock.calls[0][0]).toBe('x');
+  });
+
   it('草稿里的标签写回时还是 @"路径"', () => {
     writeSessionDraft(SID, { text: '看 @"/a/b.ts"' });
     const m = mount({ sessionKey: SID });
-    m.type('x');
+    act(() => {
+      m.ed().prepend('再');
+      m.ed().dispatchEvent(new Event('input', { bubbles: true }));
+    });
     unmount();
-    expect(readSessionDraft(SID).text).toBe('看 @"/a/b.ts"'); // 未过防抖卸载不改写
+    expect(readSessionDraft(SID).text).toBe('再看 @"/a/b.ts"'); // 未过防抖卸载也要保存，标签仍可恢复
     const m2 = mount({ sessionKey: SID });
     m2.key('Enter');
-    expect(m2.onSend.mock.calls[0][0]).toContain('@');
-    void m;
+    expect(m2.onSend.mock.calls[0][0]).toContain('@"/a/b.ts"');
   });
 
   it('发送后清除草稿', () => {

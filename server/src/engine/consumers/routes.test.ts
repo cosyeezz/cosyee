@@ -54,7 +54,7 @@ it('账号及账号引用只输出展示字段', async () => {
   expect((await request(routes.accounts(type)))?.body).toEqual([account]);
 });
 
-it('列举引擎、账号、按机器上的实际账号刷新模型和额度', async () => {
+it('列举引擎、账号、按机器上的实际账号刷新模型，不暴露额度直读入口', async () => {
   const { registry, type, engine, request } = await setup();
   expect((await request(routes.engines))?.body).toEqual([await engine.describe()]);
   expect((await request(routes.accounts(type)))?.body).toEqual(await engine.accounts());
@@ -63,10 +63,10 @@ it('列举引擎、账号、按机器上的实际账号刷新模型和额度', a
   const models = vi.spyOn(engine, 'models');
   expect((await request(routes.models(type) + query))?.status).toBe(200);
   expect(models).toHaveBeenCalledWith({ account, fresh: true });
-  expect((await request(routes.quota(type) + query))?.body).toMatchObject({ account });
+  expect(await request(`${routes.engines}/${type}/quota${query}`)).toBeUndefined();
   expect((await request(routes.engines + '?machine=other'))?.status).toBe(503);
   expect((await request(routes.models(type) + '?accountId='))?.status).toBe(400);
-  expect((await request(routes.quota(type) + '?accountId=disabled'))?.status).toBe(409);
+  expect((await request(routes.models(type) + '?accountId=disabled'))?.status).toBe(409);
 });
 
 it('读写默认策略，三类资源有会话时忽略草稿账号和目录', async () => {
@@ -141,7 +141,7 @@ it('查询参数重复、PATCH 字段/账号校验与读取请求体失败都按
   const { main, request, sessions, type, registry } = await setup();
   expect((await request(routes.accounts(type) + '?machine=' + registry.machine + '&machine=other'))?.status).toBe(400);
   expect((await request(routes.models(type) + '?fresh=true&fresh=false'))?.status).toBe(400);
-  expect((await request(routes.quota(type) + '?fresh=yes'))?.status).toBe(400);
+  expect((await request(routes.models(type) + '?fresh=yes'))?.status).toBe(400);
   const path = routes.session(main.id);
   expect((await request(path, 'PATCH', { unknown: 1 }))?.status).toBe(400);
   expect((await request(path, 'PATCH', { model: '' }))?.status).toBe(400);

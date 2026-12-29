@@ -775,6 +775,7 @@ export default function FlowDev() {
         )}
         <Composer
           ref={composerRef}
+          sessionKey="dev-flow"
           running={false}
           planReview={promptPreset === 'stale-plan'}
           placeholder={promptPreset === 'stale-plan' ? '继续完善：说说计划哪里要改（Enter 发送）' : undefined}
@@ -787,7 +788,7 @@ export default function FlowDev() {
             const hit = queue.find((q) => q.id === id);
             setQueue((list) => list.filter((q) => q.id !== id));
             if (hit) {
-              composerRef.current?.restoreText(hit.text, 'append');
+              composerRef.current?.restoreRejectedText('dev-flow', hit.text, 'append');
               setRecoveryLog(`已撤回「${hit.text.slice(0, 12)}…」至输入框`);
             }
           }}

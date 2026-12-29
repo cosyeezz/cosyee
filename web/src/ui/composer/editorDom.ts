@@ -22,6 +22,8 @@ export const SESSION_ID_ATTR = 'data-sid';
 export const SESSION_TITLE_ATTR = 'data-stitle';
 export const isSessionChip = (el: Element): boolean => el.hasAttribute(SESSION_ID_ATTR);
 
+export const sessionChipText = (el: HTMLElement) => sessionRefText(el.getAttribute(SESSION_TITLE_ATTR) ?? '', el.getAttribute(SESSION_ID_ATTR) ?? '');
+
 export function readChip(el: HTMLElement): ChipData {
   const kind = (el.dataset.kind as ChipKind) || 'file';
   return { kind, path: el.dataset.path ?? '', label: el.dataset.label ?? '', token: el.dataset.token || undefined };
@@ -48,7 +50,7 @@ export function readSegments(root: HTMLElement): Segment[] {
     if (el.classList.contains(CHIP_CLASS)) {
       if (isPendingChip(el)) return;
       if (isSessionChip(el)) {
-        pushText(sessionRefText(el.getAttribute(SESSION_TITLE_ATTR) ?? '', el.getAttribute(SESSION_ID_ATTR) ?? ''));
+        pushText(sessionChipText(el));
         return;
       }
       const c = readChip(el);
@@ -121,7 +123,9 @@ export function insertNodesAt(root: HTMLElement, saved: Range | null, nodes: Nod
   }
   range.deleteContents();
   const frag = document.createDocumentFragment();
-  const before = charBefore(range);
+  // 着色后行末是元素边界。附件前的空格要与 serialize 一致，否则重挂后听写坐标会偏一格。
+  const prev = range.startContainer.childNodes[range.startOffset - 1];
+  const before = charBefore(range) || (nodes[0] instanceof HTMLElement && prev?.textContent?.slice(-1));
   if (before && !/\s/.test(before)) frag.appendChild(document.createTextNode(' '));
   for (const n of nodes) frag.appendChild(n);
   const last = nodes[nodes.length - 1];

@@ -67,6 +67,8 @@ export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' |
     markHandoffUnread(id: string, key: string): boolean;
     hasHandoffNotice?(id: string, key: string): boolean;
   };
+  publish(id: string, active: ActiveHandoff, info: HandoffProgress): void;
+  remove(id: string, active: ActiveHandoff): void;
   handoffPrefOf?(account: string): HandoffPref | null;
   onHandoffStarted?(account: string, pref: HandoffPref): void;
   trackSessionWork(id: string): () => void;
@@ -102,9 +104,7 @@ export class Handoff {
 
   updateHandoff(id: string, active: ActiveHandoff, info: HandoffProgress): void {
     if (this.active.get(id) !== active) return;
-    active.info = info;
-    this.p.changed(id, active.cwd);
-    this.p.emit(id, { t: 'handoff', sessionId: id, info });
+    this.p.publish(id, active, info);
   }
 
   /** 按请求身份释放。旧的换号回调或投递不能结束用户重试的另一轮交接。 */
@@ -120,8 +120,7 @@ export class Handoff {
         info = { state: 'failed', error: '交接说明未能保存，请重新发起交接。' };
       }
     }
-    this.active.delete(id);
-    this.p.changed(id, active.cwd);
+    this.p.remove(id, active);
     this.releaseHandoffPause(id, active);
     active.jobs.endWrapUp();
     if (!this.p.shuttingDown) {
