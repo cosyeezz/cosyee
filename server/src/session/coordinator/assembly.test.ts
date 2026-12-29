@@ -355,3 +355,18 @@ it.each(['关停', '取消'])('额度压缩等待换号时%s，原账号和等�
   expect(h.stop?.state).toBe('waiting');
   expect(f.received()).toEqual(['你好']);
 });
+
+it('借号压缩选中原账号时向请求客户端返回拒绝原因', async () => {
+  const h = await accounts();
+  h.stops.set(SID, { kind: 'rate_limit', reason: '额度不足', cwd: h.cwd, attempts: 0, state: 'waiting', at: Date.now() });
+  const send = vi.fn();
+  const run = vi.spyOn(h.manager.coordinator, 'run');
+  h.manager.handle({ send }, { t: 'retry.compact', sessionId: SID, compact: { account: 'acca', model: 'sonnet' } });
+  expect(run).toHaveBeenNthCalledWith(1, expect.objectContaining({ type: 'retry', action: 'compact', sessionId: SID }), { by: 'user' });
+  // handle 已先注册回包回调；等待同一个业务 Promise，不依赖回包是否发生。
+  const result = await run.mock.results[0]!.value;
+  expect(result).toMatchObject({ status: 'failed', error: '请选择其它账号进行压缩' });
+  expect(send.mock.calls).toEqual([[{ t: 'error', message: '请选择其它账号进行压缩' }]]);
+  expect(h.stop).toMatchObject({ state: 'waiting', error: '请选择其它账号进行压缩' });
+  expect(f.received()).toEqual(['你好']);
+});

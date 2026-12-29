@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { engineTools, canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
 import { isDelegateBackendId } from '@cosyee/shared';
+import { APPEND_ONLY_ERROR, RECORDED_REPLY } from '../../notes/prompts.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
 import { sessionSendOkText } from '../../collab/sessionMsg.js';
@@ -96,19 +97,19 @@ async function intent(c: AppToolContext, call: CosyeeToolCall, signal: AbortSign
   } finally { signal.removeEventListener('abort', abort); }
 }
 
-// 未接入 Manager 的旧宿主仍使用原来的 text / all 契约。
-function decision(init: RunnerInit, args: CosyeeToolCall['args']) {
+function decision(init: RunnerInit, call: CosyeeToolCall) {
+  const sessionId = init.sessionId;
+  if (call.sessionId !== sessionId) throw fault('SESSION_CLOSED', '纪要会话归属不符');
+  const args = call.args ?? {};
+  if (Object.keys(args).some(key => key !== 'text')) return text(APPEND_ONLY_ERROR, true);
+  if (typeof args.text !== 'string') return text('text 必须是字符串', true);
+  if (init.decisions) return init.decisions.record_decision(call, sessionId);
   const store = init.decisionStore;
   if (!store) throw fault('UNSUPPORTED', '纪要存储不可用');
-  if ((args.text === undefined) === (args.all === undefined)) return text('text 和 all 必须且只能传一个。', true);
-  const append = args.text !== undefined;
-  const value = append ? args.text : args.all;
-  if (typeof value !== 'string') return text('纪要必须是字符串', true);
-  const now = init.now?.() ?? Date.now();
-  const result = append ? store.append(init.sessionId, value, now) : store.replaceAll(init.sessionId, value, now);
+  const result = store.append(sessionId, args.text, init.now?.() ?? Date.now());
   if (!result.ok) return text(result.error, true);
   init.hooks.onDecisions?.(result.items);
-  return text(append ? `已记录 ${result.count} 条。接着写回复，不必提及记录。` : `已整理为 ${result.count} 条。`);
+  return text(RECORDED_REPLY);
 }
 
 export function createAppTools(options: AppToolOptions = {}) {
@@ -176,7 +177,8 @@ export function createAppTools(options: AppToolOptions = {}) {
     if (!defs) return local;
     defs.push(...local.definitions.map(hostedDefinition));
     const registrations = hostRegistrations(scope(entry), claudeSdk, defs, local.policy.tools ?? {}, local.policy.mcp?.remove);
-    return { ...local, definitions: registrations.flatMap(t => t.definition ? [t.definition] : []) };
+    local.definitions = registrations.flatMap(t => t.definition ? [t.definition] : []);
+    return local;
   });
   function mode(entry: Entry) {
     if (entry.request?.permissionMode === 'plan') return 'plan';
@@ -304,14 +306,14 @@ export function createAppTools(options: AppToolOptions = {}) {
         if (!options.recall) break;
         return options.recall(call, { signal });
       case 'record_decision':
-        return init.decisions?.record_decision(call) ?? decision(init, args);
+        return decision(init, call);
       case 'request_compaction': {
         if (!init.decisions || !c.requestCompaction) break;
         const result = init.decisions.request_compaction(call);
-        // 首次调用就登记：模型整理完忘了再调一次也会压缩，再调时只更新接力重点。
+        // 首次调用即登记安全点压缩，后续调用更新重点。
         const blocked = c.requestCompaction(init.decisions.takeCompactRequest(sessionId) ?? '');
         if (!blocked) return result;
-        // 没压成，下次请求仍要先给整理清单。
+        // 登记被拒时返回实际原因，不回受理提示。
         init.decisions.resetCycle(sessionId);
         return text(blocked, true);
       }
@@ -362,5 +364,13 @@ export function createAppTools(options: AppToolOptions = {}) {
     if (sessions.get(sessionId)?.context !== expected) return;
     owner(sessionId).tools?.refreshPermissions();
   }
-  return { resources, gate, callTool, api, register, inspect, refreshPermissions };
+  function recordAllowed(c: AppToolContext): boolean {
+    const entry = sessions.get(c.init.sessionId);
+    if (!entry || entry.context !== c || entry.request?.spec.persistence !== 'durable' || !entry.enabled?.has('record_decision')) return false;
+    try {
+      return toolAllowed({ disable: liveDeny(c) }, 'record_decision') &&
+        c.init.capabilities?.toolMode('record_decision') !== 'disabled';
+    } catch { return false; } // 已失效的能力会话不能提供原件位置。
+  }
+  return { resources, gate, callTool, api, register, inspect, refreshPermissions, recordAllowed };
 }

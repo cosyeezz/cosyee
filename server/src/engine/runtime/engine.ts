@@ -74,7 +74,6 @@ export class LocalEngine implements Engine {
   private readonly offPlacement?: () => void;
   private disabled?: DriverProbe['disabled'];
   private readonly cachedModels = new Map<string, CachedEntry<EngineModel[]>>();
-  private readonly cachedQuota = new Map<string, CachedEntry<QuotaInfo>>();
   private readonly lastTarget = new Map<string, PlacementTarget>();
   private epochSeq = 0;
   private globalEpoch = 0;
@@ -86,7 +85,6 @@ export class LocalEngine implements Engine {
     this.off = adapter.watchAccounts?.(() => {
       // 账号增删、重登或换身份时立即清空缓存并推进代次，防止在途旧响应回写或被新请求合并。
       this.cachedModels.clear();
-      this.cachedQuota.clear();
       this.lastTarget.clear();
       this.bumpAllEpochs();
       registry.notify({ kind: 'accounts', type: this.type, machine: this.machine });
@@ -96,16 +94,13 @@ export class LocalEngine implements Engine {
       const key = accountKey(account);
       const prev = this.lastTarget.get(key);
       const modelsEntry = this.cachedModels.get(key);
-      const quotaEntry = this.cachedQuota.get(key);
       const targetChanged =
         (prev !== undefined && !sameTarget(prev, target))
-        || (modelsEntry !== undefined && !sameTarget(modelsEntry.target, target))
-        || (quotaEntry !== undefined && !sameTarget(quotaEntry.target, target));
+        || (modelsEntry !== undefined && !sameTarget(modelsEntry.target, target));
       this.lastTarget.set(key, target);
       if (!targetChanged) return;
       // 仅在运行位置（mode / namespaceId）真正变化时才作废缓存并推进代次；停机导致的出口状态变化不作废。
       if (modelsEntry && !sameTarget(modelsEntry.target, target)) this.cachedModels.delete(key);
-      if (quotaEntry && !sameTarget(quotaEntry.target, target)) this.cachedQuota.delete(key);
       this.bumpAccountEpoch(key);
     });
   }
@@ -127,7 +122,6 @@ export class LocalEngine implements Engine {
     const prev = this.lastTarget.get(key);
     if (prev && !sameTarget(prev, target)) {
       this.cachedModels.delete(key);
-      this.cachedQuota.delete(key);
       this.bumpAccountEpoch(key);
     }
     this.lastTarget.set(key, target);
@@ -143,7 +137,6 @@ export class LocalEngine implements Engine {
       this.off?.();
       this.offPlacement?.();
       this.cachedModels.clear();
-      this.cachedQuota.clear();
       this.lastTarget.clear();
       this.bumpAllEpochs();
       return this.registry.detach(this);
@@ -250,33 +243,20 @@ export class LocalEngine implements Engine {
     return (await this.modelsIfAvailable(o)) ?? [];
   }
 
-  async quota(a?: AccountRef, o?: { fresh?: boolean }) {
+  async quota(a?: AccountRef, { signal }: { signal?: AbortSignal } = {}): Promise<QuotaInfo | null> {
+    signal?.throwIfAborted();
     const ref = await this.account(a);
     if (!this.has('quota')) return null;
-    const key = accountKey(ref);
     return withAccount(this.registry.gate, ref, '查询额度', async () => {
-      const target = this.registry.placement.resolve(ref);
-      const epoch = this.syncTarget(key, target);
       try {
-        const windows = await this.registry.placement.withDriver(
-          ref,
-          { startVm: false },
-          async ({ driver, account }) => driver.quota?.(account, o?.fresh ? { fresh: true } : undefined),
-        );
-        if (!windows) return null;
-        const result: QuotaInfo = { account: ref, windows, asOf: Date.now() };
-        if (this.epochOf(key) === epoch && !this.closing) {
-          this.cachedQuota.set(key, { target, value: result });
-        }
-        return result;
+        const windows = await this.registry.placement.withDriver(ref, { startVm: false, signal },
+          async ({ driver, account }) => driver.quota?.(account, { signal }));
+        return windows && !signal?.aborted ? { account: ref, windows, asOf: Date.now() } : null;
       } catch (err) {
-        if (err instanceof EngineFault && err.code === 'vm_not_running') {
-          const cached = this.cachedQuota.get(key);
-          return cached && sameTarget(cached.target, target) ? cached.value : null;
-        }
+        if (err instanceof EngineFault && err.code === 'vm_not_running') return null;
         throw err;
       }
-    });
+    }, signal);
   }
 
   specFor(o: Omit<OpenSession, 'parent' | 'account'> & { account?: AccountRef; parent?: OpenSession['parent'] }) {

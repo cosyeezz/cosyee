@@ -1,9 +1,9 @@
 // 输入框：大圆角长条，左「+」、中间 contenteditable（文字与标签混排）、右侧麦克风与发送 / 停止，下方模型菜单。
 // 编辑区的内部 DOM 完全由本组件命令式维护（React 不渲染其子节点），内容变化后统一走 afterChange()。
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import type { ApiModelMap, ModelListItem, PickedItem, PreviewInfo, QueueItem, QueueMode, ReplySource, SessionConfig, UsageInfo } from '@cosyee/shared';
 import type { Attachment } from '@cosyee/shared';
-import { isVideoPath, itemKind, labelChips, type ChipKind, parseUserText, serialize, splitMentions, toAttachments, trimSegments } from '../../core/composer';
+import { isVideoPath, labelChips, type ChipKind, parseUserText, serialize, toAttachments, trimSegments } from '../../core/composer';
 import { buildQuotedMessage, type QuoteReply } from '../../core/quote';
 import { api } from '../../core/api';
 import { ensureSpeech } from '../../core/speech/ensure';
@@ -37,9 +37,10 @@ import { CHIP_CLASS, insertNodesAt, isEditorEmpty, isPendingChip, isSessionChip,
 import { chipifySessionRefs } from './sessionChip';
 import { useSessionTitleLookup } from '../flow/SessionRef';
 import { clearSessionDraft, DRAFT_DELAY_MS, readSessionDraft, writeSessionDraft } from './draft';
-import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
-import { computeDictationReplace, type DictationSpan } from './dictationRange';
-import { CHIP_CHAR, tokenize } from './mdHighlight';
+import { applyTextEdit, charBeforeNode, getSelectionOffsets, highlightEditor, scanDictation, scanEditor, setEditorContent, setSelectionOffsets } from './mdEditorDom';
+import { DictationRange, type DictationSpan } from './dictationRange';
+import { DraftWrites, keyOf, textToNodes, type DraftOwner } from './draftWrites';
+import { tokenize } from './mdHighlight';
 import { listIndentEdit, listNewlineEdit } from './mdList';
 import { filterSlash, matchSlash, type SlashItem } from './slash';
 import { cleanPastedText } from './pasteText';
@@ -77,7 +78,7 @@ export interface ComposerProps {
    * 空闲时只传前两个参数；执行中 Enter 为 'next'（插话，并入当前这一轮），Ctrl+Enter 为 'later'（排队，这一轮结束后再发）。
    * 若本次发送包含带定位来源的引用，第 4 参数为 replyTo。
    */
-  onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => void;
+  onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[], adoptedId?: string) => void;
   /** 发送前拦截（在清空输入框之前调用）：返回 false 时中止发送并保留输入内容 */
   beforeSend?: () => boolean | Promise<boolean>;
   onInterrupt: () => void;
@@ -87,9 +88,10 @@ export interface ComposerProps {
   callActive?: boolean;
   /** 当前会话：换会话时流光直接消失（不带着绕圈的光头淡出，否则会闪一道蓝光） */
   sessionKey?: string | null;
+  draftWrites?: DraftWrites;
   pick: (mode?: 'mixed' | 'files' | 'folders') => Promise<{ items: PickedItem[]; supportsMixed: boolean }>;
   /** 粘贴图片：上传到后端，返回可作为标签的项。不传则忽略剪贴板里的图片 */
-  paste?: (blob: Blob) => Promise<PickedItem>;
+  paste?: (blob: Blob, onProgress?: (ratio: number) => void) => Promise<PickedItem>;
   /**
    * 从本设备上传任意文件（图片会先压缩），返回可作为标签的项。传了才支持拖放上传；
    * 远程连接（remote）时「+」还会多出「从本设备上传」
@@ -137,7 +139,7 @@ export interface ComposerProps {
   queue?: QueueItem[];
   /** 排队项的「立即发送」：中断当前这一轮，马上执行它 */
   onQueueSendNow?: (id: string) => void;
-  /** 排队项的「撤回编辑」：撤回后原文由外部通过 restoreText 填回 */
+  /** 排队项的「撤回编辑」：撤回后原文由外部按会话填回 */
   onQueueCancel?: (id: string) => void;
   /** 双击 Esc 浮层里可回退的用户消息（旧 → 新，不含 steering） */
   rewindTargets?: RewindTarget[];
@@ -152,6 +154,7 @@ export interface ComposerProps {
   placeholder?: string;
   /** 计划 / 意图待确认：这里输入的内容作为修改/纠正意见发出（由外部 onSend 处理） */
   planReview?: boolean;
+  reviewTarget?: string;
   /** 输入框从空变有字、或从有字变空时通知（意图确认卡 / 计划卡据此暂停倒计时） */
   onEmptyChange?: (empty: boolean) => void;
   /** 可选：读取当前会话最近对话上下文（用于提升流式语音识别准确率） */
@@ -160,15 +163,11 @@ export interface ComposerProps {
 
 /** 给外部（选中回复）用的命令式接口 */
 export interface ComposerHandle {
+  sessionKey: string | null;
   /** 把文字追加到编辑区末尾（空编辑区则直接填入），光标放到末尾并聚焦 */
   appendText: (text: string) => void;
-  /**
-   * 把撤回 / 回退的原文填回输入框（`@"路径"` 还原为标签）并聚焦。
-   * replace：替换现有内容；append：编辑区为空时直接填入，否则换行后追加。
-   */
-  restoreText: (text: string, how: 'replace' | 'append') => void;
-  /** 调用方按会话和消息 ID 匹配拒发原文。返回 false 时保留记录，稍后重试。 */
-  restoreRejectedText: (sessionId: string, text: string) => boolean;
+  /** 拒发默认静默追加；主动撤回、回退或回复失效指定写入方式并聚焦。返回 false 时留待重试。 */
+  restoreRejectedText: (sessionId: string, text: string, how?: 'replace' | 'append') => boolean;
   /** 当前是否有未发送的内容（文字或标签） */
   hasContent: () => boolean;
   /** 等同按 Enter：有内容就发送 */
@@ -184,19 +183,6 @@ interface SlashState {
   node: Text;
   start: number;
   end: number;
-}
-
-/** 带 `@"路径"` 的文本 → 文字节点 + 标签元素 */
-function textToNodes(text: string): Node[] {
-  return splitMentions(text).map((seg) =>
-    seg.t === 'text' ? document.createTextNode(seg.text) : createChipElement({ kind: seg.kind, path: seg.path, label: '' }),
-  );
-}
-
-function putText(ed: HTMLElement, text: string, how: 'replace' | 'append') {
-  if (how === 'append' && !isEditorEmpty(ed)) ed.append(document.createTextNode('\n'));
-  else ed.replaceChildren();
-  ed.append(...textToNodes(text));
 }
 
 /** 单行显示：取首个非空行 */
@@ -216,8 +202,11 @@ function QueueText({ text }: { text: string }) {
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(props, handleRef) {
-  const { onSend, onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, lock } = props;
-  const disabled = props.disabled || !!lock;
+  const { onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, lock } = props;
+  const ownerRef = useRef<DraftOwner>(null!);
+  const [, refresh] = useReducer(n => n + 1, 0);
+  const actionDisabled = !!lock || !!ownerRef.current?.inactive;
+  const disabled = props.disabled || actionDisabled;
   const editorRef = useRef<HTMLDivElement>(null);
   const savedRange = useRef<Range | null>(null);
   const composing = useRef(false);
@@ -231,6 +220,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     [props.quotes],
   );
   const hasQuote = quoteItems.length > 0;
+  const availableQuotes = useRef(quoteItems);
+  useLayoutEffect(() => { availableQuotes.current = quoteItems; }, [quoteItems]);
   const [preview, setPreview] = useState<HTMLElement | null>(null);
   const [slash, setSlash] = useState<SlashState | null>(null);
   const [slashIdx, setSlashIdx] = useState(0);
@@ -241,7 +232,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // 把会变的回调放进 ref，给 ChipPreview 传稳定引用，避免它反复请求
   const latest = useRef(props);
-  latest.current = props;
+  useLayoutEffect(() => { latest.current = props; });
   // 本机已知会话 id → 标题：输入 / 粘贴完整 sessionId 后换成会话芯片
   const sessionTitleOf = useSessionTitleLookup();
   const sessionTitleRef = useRef(sessionTitleOf);
@@ -253,6 +244,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // ───────────── 草稿（按会话存储，正文防抖写，引用增删改及切会话立即写） ─────────────
 
   const sessionKey = props.sessionKey ?? null;
+  const [writes] = useState(() => props.draftWrites ?? new DraftWrites(message => showHint(message)));
   const quotesRef = useRef<HTMLDivElement>(null);
   const prevSessionRef = useRef<string | null>(null);
   const prevQuotesRef = useRef<readonly QuoteReply[]>(props.quotes ?? []);
@@ -260,26 +252,27 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const quotesInitRef = useRef(true);
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const savedDraft = useRef('');
   const saveDraftNow = useCallback(() => {
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
-    const key = latest.current.sessionKey;
+    const key = ownerRef.current.id;
     const ed = editorRef.current;
-    if (!key || !ed) return;
-    writeSessionDraft(key, {
-      text: isEditorEmpty(ed) ? '' : serialize(readSegments(ed)),
-      quotes: latest.current.quotes ?? [],
-    });
-  }, []);
+    if (!key || !ed || ownerRef.current.inactive || writes.deleted(key)) return;
+    const draft = { text: isEditorEmpty(ed) ? '' : serialize(readSegments(ed)), quotes: latest.current.quotes ?? [] };
+    writeSessionDraft(key, draft);
+    savedDraft.current = JSON.stringify(draft);
+  }, [writes]);
   const scheduleDraft = useCallback(() => {
-    if (!latest.current.sessionKey) return;
+    if (ownerRef.current.inactive || !ownerRef.current.id) return;
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = setTimeout(saveDraftNow, DRAFT_DELAY_MS);
   }, [saveDraftNow]);
   const clearDraft = useCallback(() => {
     if (draftTimer.current) clearTimeout(draftTimer.current);
     draftTimer.current = null;
-    clearSessionDraft(latest.current.sessionKey);
+    clearSessionDraft(ownerRef.current.id);
+    savedDraft.current = JSON.stringify({ text: '', quotes: [] });
   }, []);
   useEffect(() => {
     // 页面关闭 / 切后台前补写一次，避免丢最后 300ms 的输入
@@ -287,7 +280,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     window.addEventListener('pagehide', flush);
     return () => {
       window.removeEventListener('pagehide', flush);
-      if (draftTimer.current) clearTimeout(draftTimer.current);
     };
   }, [saveDraftNow]);
 
@@ -308,7 +300,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     () => (slash ? filterSlash(slashCommands, skills, slash.query) : []),
     [slash, slashCommands, skills],
   );
-  const slashOpen = slash !== null && slashItems.length > 0;
+  const slashOpen = !disabled && slash !== null && slashItems.length > 0;
 
   const evalSlash = useCallback(() => {
     const ed = editorRef.current;
@@ -345,15 +337,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setEmpty(false);
     const ed = editorRef.current;
     if (ed && !composing.current) highlightEditor(ed);
+    if (ed) writes.track(keyOf(ownerRef.current), ed);
     scheduleDraft();
-  }, [slash, scheduleDraft]);
+  }, [slash, scheduleDraft, writes]);
 
   // ───────────── 内容变化 ─────────────
 
   /**
    * skipHighlight：输入法组合期间不能动 DOM（重渲染会打断候选 / 移动光标），compositionend 之后再统一着色。
    */
-  const afterChange = useCallback((skipHighlight = false) => {
+  const inputTarget = useRef<DictationSpan | undefined>(undefined);
+  const afterChange = useCallback((skipHighlight = false, target?: DictationSpan) => {
+    if (ownerRef.current.inactive) return;
     const ed = editorRef.current;
     if (!ed) return;
     if (skipHighlight !== true && !composing.current) {
@@ -364,8 +359,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setEmpty(isEditorEmpty(ed));
     setPreview((p) => (p && p.isConnected ? p : null));
     evalSlash();
+    writes.track(keyOf(ownerRef.current), ed, target);
     scheduleDraft();
-  }, [evalSlash, scheduleDraft]);
+  }, [evalSlash, scheduleDraft, writes]);
 
   const [hint, setHint] = useState<string | null>(null);
   const hintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -377,17 +373,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   useEffect(() => () => { if (hintTimer.current) clearTimeout(hintTimer.current); }, []);
 
   /** 还在上传的文件数：大于 0 时不能发送（否则消息里会少附件） */
-  const uploadingRef = useRef(new Map<string | null, number>());
-  const [uploads, setUploads] = useState(uploadingRef.current);
-  const uploading = uploads.get(sessionKey) ?? 0;
-  const bumpUploading = useCallback((key: string | null, d: number) => {
-    const next = new Map(uploadingRef.current);
-    const count = (next.get(key) ?? 0) + d;
-    if (count > 0) next.set(key, count);
-    else next.delete(key);
-    uploadingRef.current = next;
-    setUploads(next);
-  }, []);
+  const [uploading, setUploading] = useState(0);
 
   // ───────────── 发送 ─────────────
 
@@ -395,55 +381,76 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const take = useCallback(() => {
     const ed = editorRef.current;
     if (!ed || disabled) return null;
-    if ((uploadingRef.current.get(latest.current.sessionKey ?? null) ?? 0) > 0) {
+    if (writes.count(keyOf(ownerRef.current)) > 0) {
       showHint('文件还在上传');
       return null;
     }
     const segs = labelChips(trimSegments(readSegments(ed)));
-    if (!segs.length && !hasQuote) return null; // 有引用时正文可以为空
-    const replyTo = quoteItems.map((q) => q.source).filter((s): s is ReplySource => !!s);
-    const out = { text: buildQuotedMessage(quoteItems, serialize(segs)), attachments: toAttachments(segs), replyTo };
+    const quotes = availableQuotes.current;
+    if (!segs.length && !quotes.length) return null;
+    const replyTo = quotes.map((q) => q.source).filter((s): s is ReplySource => !!s);
+    const out = { text: buildQuotedMessage(quotes, serialize(segs)), attachments: toAttachments(segs), replyTo };
+    writes.sent(keyOf(ownerRef.current));
     ed.innerHTML = '';
     setEmpty(true);
     setSlash(null);
     setPreview(null);
     clearDraft();
-    if (hasQuote) latest.current.onClearQuotes?.();
+    if (quotes.length) {
+      availableQuotes.current = [];
+      prevQuotesRef.current = []; // 同批切换时，不能把刚发出的引用再写回旧草稿
+      latest.current.onClearQuotes?.();
+    }
     return out;
-  }, [disabled, hasQuote, quoteItems, clearDraft, showHint]);
+  }, [disabled, clearDraft, showHint, writes]);
 
   // 空闲时直接发送；执行中按 mode 发给 CLI（next=插话 / later=排队），排队由后端与 CLI 维护，前端只显示快照
-  const waiting = useRef<Promise<boolean>>();
-  const send = useCallback((mode: QueueMode = 'next') => {
-    const ready = latest.current.beforeSend?.() ?? true;
-    if (!ready) return;
-    if (ready !== true) {
-      const key = latest.current.sessionKey;
+  const sendAttempt = useRef(0);
+  const send = useCallback(async (mode: QueueMode = 'next') => {
+    if (ownerRef.current.inactive || sessionKey !== prevSessionRef.current || sessionKey !== (latest.current.sessionKey ?? null)) return;
+    const attempt = ++sendAttempt.current;
+    let ready = latest.current.beforeSend?.() ?? true;
+    if (typeof ready !== 'boolean') {
+      const { sessionKey: key, reviewTarget, planReview } = latest.current;
       const editor = editorRef.current;
       const content = editor?.innerHTML;
-      waiting.current = ready;
-      void ready.then(ok => {
-        if (waiting.current !== ready || !ok || !editor || editorRef.current !== editor || latest.current.sessionKey !== key) return;
-        if (editor.innerHTML !== content) { showHint('输入已修改，请重新发送'); return; }
-        send(mode);
-      });
-      return;
+      const quotes = JSON.stringify(availableQuotes.current);
+      while (typeof ready !== 'boolean') {
+        const pending: Promise<boolean> = ready;
+        if (!await pending || attempt !== sendAttempt.current || !editor || editorRef.current !== editor) return;
+        const current = latest.current;
+        if (current.sessionKey !== key || current.disabled || current.lock || ownerRef.current.inactive) return;
+        if (editor.innerHTML !== content || quotes !== JSON.stringify(availableQuotes.current)
+          || current.reviewTarget !== reviewTarget || current.planReview !== planReview) {
+          showHint('输入已修改，请重新发送');
+          return;
+        }
+        ready = current.beforeSend?.() ?? true;
+        if (ready === pending) break;
+      }
     }
-    waiting.current = undefined;
+    if (!ready || latest.current.disabled || latest.current.lock) return;
+    const { onSend } = latest.current;
     const m = take();
     if (!m) return;
-    if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
+    const adoptedId = ownerRef.current.id;
+    if (adoptedId && adoptedId !== sessionKey) {
+      onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo, adoptedId);
+    } else if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
     else if (latest.current.running) onSend(m.text, m.attachments, mode);
     else onSend(m.text, m.attachments);
-  }, [take, onSend, showHint]);
+  }, [take, showHint, sessionKey]);
 
   // ───────────── 选中回复：聚焦编辑区 / 追加文字 ─────────────
 
+  // 调用方可能在交接前缓存了 handle，不能沿用那次渲染的 disabled。
+  const isReadOnly = () => !!(latest.current.disabled || latest.current.lock || ownerRef.current?.inactive);
   useImperativeHandle(handleRef, () => ({
+    sessionKey,
     appendText(text: string) {
       const ed = editorRef.current;
-      if (!ed || disabled) return;
-      if (isEditorEmpty(ed)) ed.innerHTML = '';
+      if (!ed || isReadOnly()) return;
+      if (isEditorEmpty(ed) && !writes.count(keyOf(ownerRef.current))) ed.innerHTML = '';
       ed.focus();
       if (text) {
         const end = document.createRange();
@@ -461,28 +468,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       afterChange();
       ed.scrollTop = ed.scrollHeight;
     },
-    restoreText(text: string, how: 'replace' | 'append') {
-      const ed = editorRef.current;
-      if (!ed || disabled) return;
-      putText(ed, text, how);
-      ed.focus();
-      const r = document.createRange();
-      r.selectNodeContents(ed);
-      r.collapse(false);
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(r);
-      afterChange();
-      ed.scrollTop = ed.scrollHeight;
-    },
-    restoreRejectedText(sessionId, text) {
+    restoreRejectedText(sessionId, text, how) {
       const ed = editorRef.current;
       if (!ed || !sessionId || sessionId !== prevSessionRef.current || sessionId !== latest.current.sessionKey
-        || disabled || composing.current || !text.trim()) return false;
-      // 异步回包不能抢焦点，也不能覆盖发送后新写的草稿。
-      putText(ed, text, 'append');
-      afterChange();
-      saveDraftNow();
+        || isReadOnly() || composing.current || (!how && !text.trim())) return false;
+      writes.restore(sessionId, text, how);
       return true;
     },
     hasContent() {
@@ -490,14 +480,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return !!ed && !isEditorEmpty(ed);
     },
     submit() {
-      send('next');
+      if (!isReadOnly()) send('next');
     },
     insertChips(chips) {
       const ed = editorRef.current;
-      if (!ed || disabled) return false;
+      if (!ed || isReadOnly()) return false;
       if (!chips.length) return true;
       const saved = savedRange.current ? savedRange.current.cloneRange() : null;
-      if (isEditorEmpty(ed)) ed.innerHTML = '';
+      if (isEditorEmpty(ed) && !writes.count(keyOf(ownerRef.current))) ed.innerHTML = '';
       const nodes: Node[] = [];
       for (const c of chips) {
         nodes.push(createChipElement({ kind: c.kind, path: c.path, label: '', token: c.token }));
@@ -509,6 +499,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return true;
     },
     focusQuote(index: number) {
+      if (isReadOnly()) return;
       const ta = quotesRef.current?.querySelector<HTMLTextAreaElement>(
         `[data-quote-index="${index}"] .cz-composer__quote-reply`,
       );
@@ -519,41 +510,81 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         editorRef.current?.focus();
       }
     },
-  }), [disabled, afterChange, saveDraftNow, send]);
+  }), [afterChange, writes, send, sessionKey]);
 
   // 挂载及切换会话时恢复草稿：切走前先把当前内容写回旧会话，再读新会话的正文与引用；不抢焦点
   useLayoutEffect(() => {
     const ed = editorRef.current;
-    const prev = prevSessionRef.current;
-    if (prev && prev !== sessionKey) {
-      if (draftTimer.current) {
-        clearTimeout(draftTimer.current);
-        draftTimer.current = null;
-      }
-      const oldText = ed && !isEditorEmpty(ed) ? serialize(readSegments(ed)) : '';
-      writeSessionDraft(prev, { text: oldText, quotes: prevQuotesRef.current });
-    }
     prevSessionRef.current = sessionKey;
-    if (draftTimer.current) {
+    inputTarget.current = undefined;
+    composing.current = false;
+    savedRange.current = null;
+    if (!ed) return;
+    const owner: DraftOwner = { id: sessionKey };
+    ownerRef.current = owner;
+    const detach = writes.attach(owner, {
+      ed,
+      blocked: () => !!(composing.current || latest.current.disabled || latest.current.lock),
+      quoted: () => !!latest.current.quotes?.length,
+      uploading: setUploading,
+      save() {
+        if (draftTimer.current || composing.current) saveDraftNow();
+        composing.current = false;
+        inputTarget.current = undefined;
+        owner.inactive = true;
+        setRewindOpen(false);
+        setSlash(null);
+        setPreview(null);
+        lastEsc.current = 0;
+        refresh();
+      },
+      resume() {
+        owner.inactive = false;
+        refresh();
+        const draft = readSessionDraft(owner.id);
+        savedDraft.current = JSON.stringify(draft);
+        ed.innerHTML = '';
+        if (draft.text) ed.append(...textToNodes(draft.text));
+        chipifySessionRefs(ed, sessionTitleRef.current);
+        highlightEditor(ed);
+        relabelChips(ed);
+        setEmpty(isEditorEmpty(ed));
+        setPreview(null);
+        setSlash(null);
+        restoredQuotesRef.current = draft.quotes;
+        prevQuotesRef.current = draft.quotes;
+        latest.current.onRestoreQuotes?.(draft.quotes);
+      },
+      hint: showHint,
+      changed(target) {
+        afterChange(false, target);
+        saveDraftNow();
+        const sel = window.getSelection();
+        if (sel?.rangeCount && ed.contains(sel.anchorNode)) savedRange.current = sel.getRangeAt(0).cloneRange();
+      },
+    });
+    return () => {
+      const key = owner.id;
+      if (!key || owner.inactive || !draftTimer.current || writes.deleted(key)) {
+        if (draftTimer.current) clearTimeout(draftTimer.current);
+        draftTimer.current = null;
+        detach();
+        return;
+      }
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
-    }
-    if (!ed || !sessionKey) return;
-    const draft = readSessionDraft(sessionKey);
-    ed.innerHTML = '';
-    if (draft.text) ed.append(...textToNodes(draft.text));
-    if (!composing.current) {
-      chipifySessionRefs(ed, sessionTitleRef.current);
-      highlightEditor(ed);
-    }
-    relabelChips(ed);
-    setEmpty(isEditorEmpty(ed));
-    setPreview(null);
-    setSlash(null);
-    restoredQuotesRef.current = draft.quotes;
-    prevQuotesRef.current = draft.quotes;
-    latest.current.onRestoreQuotes?.(draft.quotes);
-  }, [sessionKey]);
+      // 别处刚预填或恢复的草稿优先，不能用旧编辑区覆盖。
+      const stored = readSessionDraft(key);
+      const text = isEditorEmpty(ed) ? '' : serialize(readSegments(ed));
+      if (JSON.stringify(stored) === savedDraft.current) {
+        writeSessionDraft(key, { text, quotes: prevQuotesRef.current });
+      } else if (text && !stored.text.includes(text)) {
+        writeSessionDraft(key, { ...stored, text: stored.text ? `${stored.text}\n${text}` : text });
+      }
+      detach();
+    };
+  }, [sessionKey, writes]);
+  useLayoutEffect(() => { if (!disabled) writes.flush(); }, [disabled, writes]);
 
   // 引用增删改时同步写回当前会话草稿（恢复草稿本身不触发重写）
   useEffect(() => {
@@ -571,16 +602,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     restoredQuotesRef.current = null;
     if (prevQuotesRef.current === next) return;
     prevQuotesRef.current = next;
-    const key = latest.current.sessionKey;
-    const ed = editorRef.current;
-    if (!key || !ed) return;
-    if (draftTimer.current) {
-      clearTimeout(draftTimer.current);
-      draftTimer.current = null;
-    }
-    const text = isEditorEmpty(ed) ? '' : serialize(readSegments(ed));
-    writeSessionDraft(key, { text, quotes: next });
-  }, [props.quotes]);
+    saveDraftNow();
+  }, [props.quotes, saveDraftNow]);
 
   // ───────────── Markdown 列表：换行续写 / 退出、Tab 缩进 ─────────────
 
@@ -606,13 +629,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!ed || disabled || composing.current) return false;
     const sel = getSelectionOffsets(ed);
     if (!sel) return false;
-    const { text, chips } = scanEditor(ed);
+    const { text, chips, positions } = scanEditor(ed);
     const lines = tokenize(text);
     const start = Math.min(sel.anchor, sel.focus);
     const end = Math.max(sel.anchor, sel.focus);
-    const res = listIndentEdit(text, start, end, outdent, (n) => lines[n]?.fence ?? false);
+    const res = listIndentEdit(text, start, end, outdent, (n) => lines[n]?.fence ?? false, positions);
     if (!res) return false;
-    if (res.text !== text) setEditorContent(ed, res.text, chips);
+    if (res.text !== text) setEditorContent(ed, res.text, chips, positions);
     const forward = sel.anchor <= sel.focus;
     setSelectionOffsets(ed, forward ? res.start : res.end, forward ? res.end : res.start);
     afterChange();
@@ -624,6 +647,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const ed = editorRef.current;
     if (!ed) return;
     const onBeforeInput = (ev: Event) => {
+      if (ownerRef.current.inactive) return;
+      inputTarget.current = writes.target(ed, ev as InputEvent);
       const t = (ev as InputEvent).inputType;
       if (t !== 'insertLineBreak' && t !== 'insertParagraph') return;
       if ((ev as InputEvent).isComposing) return;
@@ -631,33 +656,27 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
     ed.addEventListener('beforeinput', onBeforeInput);
     return () => ed.removeEventListener('beforeinput', onBeforeInput);
-  }, [continueList]);
+  }, [continueList, writes]);
 
   // ───────────── 「+」选择文件 ─────────────
 
   const doPick = useCallback(async (shift: boolean) => {
     const ed = editorRef.current;
     if (!ed || picking.current || disabled) return;
+    const owner = ownerRef.current;
     const saved = savedRange.current ? savedRange.current.cloneRange() : null; // 点按钮前的光标位置
     const mode = supportsMixed ? 'mixed' : shift ? 'folders' : 'files';
     picking.current = true;
     try {
       const { items } = await latest.current.pick(mode);
       if (!items.length) return;
-      const nodes: Node[] = [];
-      for (const it of items) {
-        nodes.push(createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
-        nodes.push(document.createTextNode(' '));
-      }
-      ed.focus();
-      insertNodesAt(ed, saved, nodes);
-      afterChange();
+      writes.write(owner, { kind: 'files', items, saved: owner === ownerRef.current ? saved : null });
     } catch {
       /* 选择窗口失败：忽略，用户可重试 */
     } finally {
       picking.current = false;
     }
-  }, [supportsMixed, disabled, afterChange]);
+  }, [supportsMixed, disabled, writes]);
 
   // ───────────── 事件 ─────────────
 
@@ -670,7 +689,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!ed) return false;
     const sel = getSelectionOffsets(ed);
     if (!sel) return false;
-    const { text } = scanEditor(ed);
+    const { text, positions } = scanEditor(ed);
     let from = Math.min(sel.anchor, sel.focus);
     let to = Math.max(sel.anchor, sel.focus);
     if (from === to) {
@@ -678,14 +697,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       else to += 1;
       if (from < 0 || to > text.length) return false;
     }
-    if (!text.slice(from, to).includes(CHIP_CHAR)) return false;
+    if (!positions.some(at => at >= from && at < to)) return false;
     applyTextEdit(ed, { from, to, insert: '', caret: from });
     afterChange();
     return true;
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (disabled || composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashOpen) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -746,12 +765,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [mic, setMic] = useState<{ phase: 'idle' | 'recording' | 'streaming' | 'downloading' | 'recognizing'; pct?: number | null }>({ phase: 'idle' });
   const [micSecs, setMicSecs] = useState(0);
   interface ActiveDictation {
+    owner: DraftOwner;
+    range: DictationRange;
+    cancel(): void;
+    cancelled?: boolean;
     mic: Mic;
     rawChunks: Float32Array[];
     rate: number;
     chunker: Pcm16kChunker | null;
     session: SttStreamSession | null;
-    span: DictationSpan;
     lastText: string;
     silenceMs: number;
     ending: boolean;
@@ -785,15 +807,20 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const d = dictation.current;
     dictation.current = null;
     if (!d) return;
+    writes.stop(d);
     d.done = true;
     clearDictationTimers(d);
     d.session?.cancel();
     d.session = null;
-    d.mic.close();
-  }, []);
+    if (!d.ending) d.mic.close();
+  }, [writes]);
   useEffect(() => {
     micAlive.current = true;
-    return () => { micAlive.current = false; abortDictation(); };
+    return () => {
+      micAlive.current = false;
+      // 已结束录音的流仍有最终结果或超时上限；不再持有麦克风。
+      if (!dictation.current?.ending) abortDictation();
+    };
   }, [abortDictation]);
   // 进入通话模式时立即中止单次录音/听写，避免两路麦克风冲突
   useEffect(() => {
@@ -804,67 +831,48 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }, [props.callActive, abortDictation]);
 
-  const applyDictationText = (d: ActiveDictation, text: string) => {
-    const ed = editorRef.current;
-    if (!ed) return;
-    const { text: curText } = scanEditor(ed);
-    const { edit, nextSpan } = computeDictationReplace(curText.length, d.span, text);
-    applyTextEdit(ed, edit);
-    d.span = nextSpan;
+  const applyDictationText = (d: ActiveDictation, text: string, final = true) => {
     d.lastText = text;
-    afterChange();
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount && ed.contains(sel.anchorNode)) {
-      savedRange.current = sel.getRangeAt(0).cloneRange();
-    }
+    writes.write(d.owner, { kind: 'voice', voice: d, text, final });
   };
 
-  const resolveInitialDictationSpan = (): DictationSpan => {
-    const ed = editorRef.current;
-    if (!ed) return { from: 0, to: 0 };
-    const r = savedRange.current;
-    if (r && ed.contains(r.startContainer) && ed.contains(r.endContainer)) {
-      const { offsets } = scanEditor(ed, [
-        { node: r.startContainer, offset: r.startOffset },
-        { node: r.endContainer, offset: r.endOffset },
-      ]);
-      if (offsets[0] >= 0 && offsets[1] >= 0) {
-        return { from: Math.min(offsets[0], offsets[1]), to: Math.max(offsets[0], offsets[1]) };
-      }
-    }
-    const selOff = getSelectionOffsets(ed);
-    if (selOff) {
-      return { from: Math.min(selOff.anchor, selOff.focus), to: Math.max(selOff.anchor, selOff.focus) };
-    }
-    const { text } = scanEditor(ed);
-    return { from: text.length, to: text.length };
+  const initialDictationRange = (ed: HTMLElement) => {
+    const saved = savedRange.current;
+    const sel = window.getSelection();
+    const r = saved && ed.contains(saved.commonAncestorContainer) ? saved : sel?.rangeCount ? sel.getRangeAt(0) : null;
+    const { text, offsets: [from, to] } = scanDictation(ed, r ? [
+      { node: r.startContainer, offset: r.startOffset }, { node: r.endContainer, offset: r.endOffset },
+    ] : []);
+    return new DictationRange(text, from >= 0 && to >= 0 ? { from, to } : { from: text.length, to: text.length });
   };
 
   const runBatchFallback = async (d: ActiveDictation) => {
     try {
       const pcm = downsampleToInt16(d.rawChunks, d.rate, TARGET_RATE);
       const outRate = effectiveRate(d.rate, TARGET_RATE);
-      if (!micAlive.current) return;
       if (pcm.length < outRate / 4) {
-        if (!d.lastText) showHint('没有识别到语音');
+        applyDictationText(d, d.lastText);
+        if (micAlive.current && !d.lastText) showHint('没有识别到语音');
         return;
       }
-      setMic({ phase: 'downloading', pct: null });
-      await ensureSpeech('stt', (pct) => { if (micAlive.current) setMic({ phase: 'downloading', pct }); });
-      if (!micAlive.current) return;
-      setMic({ phase: 'recognizing' });
+      if (micAlive.current) setMic({ phase: 'downloading', pct: null });
+      await ensureSpeech('stt', (pct) => { if (micAlive.current && !d.cancelled) setMic({ phase: 'downloading', pct }); });
+      if (d.cancelled) return;
+      if (micAlive.current) setMic({ phase: 'recognizing' });
       const { text } = await api.stt(pcm, outRate);
-      if (!micAlive.current) return;
-      const t = text.trim();
-      if (t) applyDictationText(d, t);
-      else if (!d.lastText) showHint('没有识别到语音');
+      if (d.cancelled) return;
+      const t = text.trim() || d.lastText;
+      applyDictationText(d, t);
+      if (micAlive.current && !t) showHint('没有识别到语音');
     } catch (err) {
+      if (d.cancelled) return;
+      applyDictationText(d, d.lastText);
       // 整段兜底也失败时保留已有 partial；无 partial 才报错提示
       if (micAlive.current && !d.lastText.trim()) {
         showHint(`语音识别失败：${err instanceof Error ? err.message : err}`);
       }
     } finally {
-      if (micAlive.current) setMic({ phase: 'idle' });
+      if (micAlive.current && !d.cancelled) setMic({ phase: 'idle' });
     }
   };
 
@@ -911,7 +919,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (mic.phase !== 'idle') return; // 下载 / 识别中
     const sup = micSupport();
     if (!sup.ok) { showHint(sup.reason); return; }
-    const initialSpan = resolveInitialDictationSpan();
+    const owner = ownerRef.current;
+    const range = initialDictationRange(editorRef.current!);
+    const context = props.getSttContext?.();
     const canStream = sttStream.isSupported();
     try {
       setMic({ phase: canStream ? 'streaming' : 'recording' }); // 先占位，防止授权弹窗期间重复点击
@@ -939,15 +949,25 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         undefined,
         { echoCancellation: true, noiseSuppression: false, autoGainControl: false },
       );
-      if (!micAlive.current || latest.current.callActive) { m.close(); return; }
+      if (!micAlive.current || latest.current.callActive || (owner.id && writes.deleted(owner.id))) {
+        m.close();
+        if (micAlive.current) setMic({ phase: 'idle' });
+        return;
+      }
 
       const d: ActiveDictation = {
+        owner, range,
+        cancel() {
+          d.cancelled = true;
+          if (dictation.current === d) abortDictation();
+          else writes.stop(d);
+          if (micAlive.current && !dictation.current) setMic({ phase: 'idle' });
+        },
         mic: m,
         rawChunks: [],
         rate: m.rate,
         chunker: canStream ? new Pcm16kChunker(m.rate) : null,
         session: null,
-        span: initialSpan,
         lastText: '',
         silenceMs: 0,
         ending: false,
@@ -958,6 +978,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       };
       dRef = d;
       dictation.current = d;
+      writes.start(d);
 
       if (canStream) {
         const handleStreamFallback = () => {
@@ -975,17 +996,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           }
         };
 
-        const sttContext = latest.current.getSttContext?.();
+        const onProgress = (text: string) => {
+          if (d.done || dictation.current !== d || !text || text === d.lastText) return;
+          applyDictationText(d, text, false);
+        };
         const sess = sttStream.startSession(
           {
-            onPartial: (text) => {
-              if (d.done || dictation.current !== d || !micAlive.current) return;
-              if (text !== d.lastText) applyDictationText(d, text);
-            },
-            onDefinite: (text) => {
-              if (d.done || dictation.current !== d || !micAlive.current) return;
-              if (text !== d.lastText) applyDictationText(d, text);
-            },
+            onPartial: onProgress,
+            onDefinite: onProgress,
             onFlushed: () => {
               if (d.done || dictation.current !== d) return;
               d.flushed = true;
@@ -1007,18 +1025,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               dictation.current = null;
               clearDictationTimers(d);
               d.session = null;
-              if (!micAlive.current) return;
-              const finalText = (text || d.lastText).trim();
-              if (finalText) applyDictationText(d, finalText);
-              else if (!d.lastText) showHint('没有识别到语音');
-              setMic({ phase: 'idle' });
+              const finalText = text.trim() || d.lastText.trim();
+              applyDictationText(d, finalText);
+              if (!finalText && micAlive.current) showHint('没有识别到语音');
+              if (micAlive.current) setMic({ phase: 'idle' });
             },
             onFallback: handleStreamFallback,
             onError: handleStreamFallback,
           },
           {
             rate: TARGET_RATE,
-            ...(sttContext && sttContext.length > 0 ? { context: sttContext } : {}),
+            ...(context?.length ? { context } : {}),
           },
         );
         if (sess) {
@@ -1038,6 +1055,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         if (s >= MAX_REC_SECS) void finishRecording(); // 录音上限，到点自动停止并识别
       }, 250);
     } catch (err) {
+      abortDictation();
       if (micAlive.current) {
         setMic({ phase: 'idle' });
         showHint(`无法录音：${err instanceof Error ? err.message : err}`);
@@ -1056,81 +1074,53 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     : mic.phase === 'recognizing' ? '识别中…'
     : null;
 
-  const insertPending = useCallback((ed: HTMLElement, files: File[], at: Range | null) => {
-    if (isEditorEmpty(ed) && !ed.querySelector(`.${CHIP_CLASS}`)) ed.innerHTML = '';
+  const beginUpload = useCallback((owner: DraftOwner, files: File[], at: Range | null) => {
     const slots = files.map((f) => createPendingChip(f.name || 'file', f.type.startsWith('image/') ? 'img' : isVideoFile(f) ? 'video' : 'file'));
-    const nodes: Node[] = [];
-    for (const s of slots) nodes.push(s.el, document.createTextNode(' '));
-    ed.focus();
-    insertNodesAt(ed, at, nodes);
-    afterChange();
-    return slots;
-  }, [afterChange]);
+    writes.begin(owner, slots, at);
+    return slots.map(slot => ({ slot, progress: (ratio: number) => writes.progress(owner, slot, ratio) }));
+  }, [writes]);
 
-  /** 图片按粘贴顺序占位，上传结束后只替换仍在原会话中的标签。 */
+  /** 图片按粘贴顺序占位。 */
   const pasteImages = useCallback(async (files: File[], at: Range | null) => {
-    const ed = editorRef.current;
     const upload = latest.current.paste;
-    if (!ed || !upload) return;
-    const startKey = latest.current.sessionKey ?? null;
-    const slots = insertPending(ed, files, at);
-    bumpUploading(startKey, 1);
+    if (!upload) return;
+    const owner = ownerRef.current;
+    const slots = beginUpload(owner, files, at);
     try {
-      const items = await Promise.all(files.map((f) => upload(f)));
-      if (editorRef.current !== ed || (latest.current.sessionKey ?? null) !== startKey ||
-          (at && !ed.contains(at.commonAncestorContainer))) return;
-      items.forEach((it, i) => {
-        const slot = slots[i]!;
-        if (ed.contains(slot.el)) {
-          slot.el.replaceWith(createChipElement({ kind: itemKind(it), path: it.path, label: '', token: it.previewToken }));
-        }
-      });
+      const items = await Promise.all(files.map((f, i) => upload(f, slots[i].progress)));
+      items.forEach((item, i) => writes.write(owner, { kind: 'files', items: [item], slot: slots[i].slot }));
     } catch (err) {
-      if ((latest.current.sessionKey ?? null) === startKey) {
-        showHint(`图片粘贴失败：${err instanceof Error ? err.message : err}`);
-      }
-    } finally {
-      for (const slot of slots) slot.el.remove();
-      bumpUploading(startKey, -1);
-      if (editorRef.current === ed && (latest.current.sessionKey ?? null) === startKey) afterChange();
+      const failure = `图片粘贴失败：${err instanceof Error ? err.message : err}`;
+      for (const { slot } of slots) writes.write(owner, { kind: 'files', items: [], slot, failure });
     }
-  }, [afterChange, showHint, bumpUploading, insertPending]);
+  }, [beginUpload, writes]);
 
   /**
    * 从本设备上传（「+」→ 从本设备上传 / 拖放 / 粘贴非图片文件）：先在 at 处插入「上传中」占位标签，
    * 每个文件压缩、上传完成后把占位换成正式标签；失败删掉占位并提示。上传途中占位被删掉就丢弃结果。
    */
-  const uploadFiles = useCallback((files: File[], at: Range | null) => {
+  const uploadFiles = useCallback((files: File[], at: Range | null, owner = ownerRef.current) => {
     const ed = editorRef.current;
     const upload = latest.current.upload;
-    if (!ed || !upload || disabled || !files.length) return;
+    if (!ed || !upload || !files.length || (disabled && !owner.detached && !fileAt.current)) return;
     const ok = files.filter((f) => {
       if (f.size <= uploadLimitFor(f)) return true;
       showHint(`「${f.name || '文件'}」超过 ${isVideoFile(f) ? '2GB' : '100MB'}`);
       return false;
     });
     if (!ok.length) return;
-    const startKey = latest.current.sessionKey ?? null;
-    const slots = insertPending(ed, ok, at);
-    ok.forEach((f, i) => {
-      const slot = slots[i];
-      bumpUploading(startKey, 1);
-      void (async () => {
-        try {
-          const { blob, name } = await prepareUpload(f);
-          const item = await upload(blob, name, slot.setProgress);
-          if (!editorRef.current?.contains(slot.el)) return; // 上传途中被删掉了
-          slot.el.replaceWith(createChipElement({ kind: itemKind(item), path: item.path, label: '', token: item.previewToken }));
-        } catch (err) {
-          slot.el.remove();
-          showHint(`上传失败：${err instanceof Error ? err.message : err}`);
-        } finally {
-          bumpUploading(startKey, -1);
-          if ((latest.current.sessionKey ?? null) === startKey) afterChange();
-        }
-      })();
+    const slots = beginUpload(owner, ok, at);
+    ok.forEach(async (f, i) => {
+      const { slot, progress } = slots[i];
+      try {
+        const { blob, name } = await prepareUpload(f);
+        const item = await upload(blob, name, progress);
+        writes.write(owner, { kind: 'files', items: [item], slot });
+      } catch (err) {
+        writes.write(owner, { kind: 'files', items: [], slot, failure: `上传失败：${err instanceof Error ? err.message : err}` });
+      }
     });
-  }, [disabled, afterChange, showHint, bumpUploading, insertPending]);
+  }, [disabled, showHint, beginUpload, writes]);
 
   /** 当前光标（不在编辑区里就用最后记住的位置） */
   const caretRange = () => {
@@ -1141,6 +1131,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const onPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     e.preventDefault(); // 只接受纯文本与文件
+    if (disabled) return;
     const files = Array.from(e.clipboardData.files);
     if (files.length) {
       // 剪贴板里同时有文件和文字时（如从网页复制图片）以文件为准。图片照旧走粘贴图片，其它文件走上传
@@ -1190,15 +1181,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [plusMenu, setPlusMenu] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   /** 打开文件框时的光标位置（选文件期间编辑区可能失焦） */
-  const fileAt = useRef<Range | null>(null);
+  const fileAt = useRef<{ owner: DraftOwner; range: Range | null } | null>(null);
   const openDeviceFiles = () => {
-    fileAt.current = savedRange.current ? savedRange.current.cloneRange() : null;
+    fileAt.current = { owner: ownerRef.current, range: savedRange.current?.cloneRange() ?? null };
     fileRef.current?.click();
   };
   const onFilesChosen = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = ''; // 同一个文件可以再选一次
-    uploadFiles(files, fileAt.current);
+    uploadFiles(files, fileAt.current?.range ?? null, fileAt.current?.owner);
     fileAt.current = null;
   };
   const plusItems: MenuEntry[] = [
@@ -1252,15 +1243,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </span>
               <QueueText text={q.text} />
               {!label && (
-                <button type="button" className="cz-queue__btn" title="中断当前任务，立即执行这条" disabled={!!lock} onMouseDown={keepFocus} onClick={() => props.onQueueSendNow?.(q.id)}>立即发送</button>
+                <button type="button" className="cz-queue__btn" title="中断当前任务，立即执行这条" disabled={actionDisabled} onMouseDown={keepFocus} onClick={() => props.onQueueSendNow?.(q.id)}>立即发送</button>
               )}
-              <button type="button" className="cz-queue__btn" title="撤回这条并放回输入框编辑" disabled={!!lock} onMouseDown={keepFocus} onClick={() => props.onQueueCancel?.(q.id)}>撤回编辑</button>
+              <button type="button" className="cz-queue__btn" title="撤回这条并放回输入框编辑" disabled={actionDisabled} onMouseDown={keepFocus} onClick={() => props.onQueueCancel?.(q.id)}>撤回编辑</button>
             </li>;
           })}
         </ul>
       )}
       <div className="cz-composer__boxwrap">
-      {props.rewindEnabled !== false && rewindOpen && props.rewindTargets && props.rewindTargets.length > 0 && (
+      {!disabled && props.rewindEnabled !== false && rewindOpen && props.rewindTargets && props.rewindTargets.length > 0 && (
         <RewindPicker
           items={props.rewindTargets}
           onPick={(id) => { setRewindOpen(false); props.onRewind?.(id); }}
@@ -1325,7 +1316,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           {plusMenu && twoSources && (
             <Menu anchor={plusRef.current} items={plusItems} onClose={() => setPlusMenu(false)} placement="top" align="start" minWidth={220} />
           )}
-          {canUpload && (
+          {props.upload && (
             <input ref={fileRef} type="file" multiple className="cz-composer__file" tabIndex={-1} aria-hidden="true" onChange={onFilesChosen} />
           )}
           <div className="cz-composer__editor-wrap">
@@ -1340,15 +1331,24 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               spellCheck={false}
               data-empty={empty ? 'true' : 'false'}
               data-placeholder={lock ?? props.placeholder ?? (!running ? '输入 / 以使用命令' : touch ? '输入以插话' : 'Enter 插话 · Ctrl+Enter 排队')}
-              onInput={(e) => afterChange(composing.current || (e.nativeEvent as InputEvent).isComposing === true)}
+              onInput={(e) => {
+                if (ownerRef.current.inactive) return;
+                afterChange(composing.current || (e.nativeEvent as InputEvent).isComposing === true, inputTarget.current);
+                inputTarget.current = undefined;
+              }}
               onKeyDown={onKeyDown}
               onKeyUp={(e) => { if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') evalSlash(); }}
               onPaste={onPaste}
               onClick={onEditorClick}
               onMouseDown={onEditorMouseDown}
               onBlur={() => { setSlash(null); setRewindOpen(false); }}
-              onCompositionStart={() => { composing.current = true; }}
-              onCompositionEnd={() => { composing.current = false; afterChange(false); }}
+              onCompositionStart={() => { composing.current = !disabled; }}
+              onCompositionEnd={() => {
+                if (!composing.current) return;
+                composing.current = false;
+                afterChange(false);
+                writes.flush();
+              }}
               onDrop={(e) => e.preventDefault()}
               onDragOver={(e) => e.preventDefault()}
             />
@@ -1372,7 +1372,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               className="cz-composer__btn cz-composer__btn--stop"
               title="停止"
               aria-label="停止"
-              disabled={!!lock}
+              disabled={actionDisabled}
               onMouseDown={keepFocus}
               onClick={onInterrupt}
             >
@@ -1399,7 +1399,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               title={props.callActive ? '挂断' : '通话模式：像打电话一样实时对话，随时开口打断'}
               aria-label={props.callActive ? '挂断' : '通话模式'}
               aria-pressed={!!props.callActive}
-              disabled={!!lock}
+              disabled={actionDisabled}
               onMouseDown={keepFocus}
               onClick={props.onCall}
             >
@@ -1441,7 +1441,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} usageTarget={props.usageTarget}
           usageSnapshot={props.usageSnapshot} />}
       </div>
-      {preview && (
+      {!disabled && preview && (
         <ChipPreview
           anchor={preview}
           onClose={closePreview}
@@ -1514,6 +1514,7 @@ function QuoteRow({
         title="移除引用"
         aria-label="移除引用"
         onMouseDown={keepFocus}
+        disabled={disabled}
         onClick={onRemove}
       >
         <Icon name="close" size={12} />

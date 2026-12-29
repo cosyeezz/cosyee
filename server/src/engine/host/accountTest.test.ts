@@ -415,15 +415,16 @@ describe('ClaudeSession api_retry 处理（仅限 oneshot）', () => {
   });
 });
 
-describe('Engine quota fresh 选项与 Agy 测试后额度刷新', () => {
-  it('LocalEngine.quota 透传 fresh: true 给 driver.quota', async () => {
-    const quotaCalls: Array<{ accountId: string; fresh?: boolean }> = [];
+describe('本机驱动额度取消与 Agy 测试后额度刷新', () => {
+  it('LocalEngine.quota 透传取消信号给 driver.quota', async () => {
+    const quotaCalls: Array<{ accountId: string; signal?: AbortSignal }> = [];
+    const signal = new AbortController().signal;
     const driver: EngineDriver = {
       async probe() { return { available: true }; },
       async models() { return []; },
       async quota(a, o): Promise<QuotaWindow[] | null> {
-        quotaCalls.push({ accountId: a.accountId, fresh: o?.fresh });
-        return [{ id: 'gemini', label: 'Gemini', usedPercent: o?.fresh ? 20 : 10 }];
+        quotaCalls.push({ accountId: a.accountId, signal: o?.signal });
+        return [{ id: 'gemini', label: 'Gemini', usedPercent: quotaCalls.length * 10 }];
       },
       async inventory() { return { tools: [], mcp: [] }; },
       async start() { throw new Error('unused'); },
@@ -456,11 +457,11 @@ describe('Engine quota fresh 选项与 Agy 测试后额度刷新', () => {
     const engine = await registry.get('agy');
     const ref = { machine: 'local', type: 'agy', accountId: 'agy-1' };
     const r1 = await engine.quota!(ref);
-    const r2 = await engine.quota!(ref, { fresh: true });
+    const r2 = await engine.quota!(ref, { signal });
 
     expect(quotaCalls).toEqual([
-      { accountId: 'agy-1', fresh: undefined },
-      { accountId: 'agy-1', fresh: true },
+      { accountId: 'agy-1', signal: undefined },
+      { accountId: 'agy-1', signal },
     ]);
     expect(r1?.windows[0].usedPercent).toBe(10);
     expect(r2?.windows[0].usedPercent).toBe(20);
@@ -478,15 +479,18 @@ describe('Engine quota fresh 选项与 Agy 测试后额度刷新', () => {
       groups: [{ name: 'Gemini', buckets: [{ window: '5h', percent: 75, severity: 'normal', resetsAt: null }] }],
       at: Date.now(),
     };
-    const readTestQuota = vi.fn()
-      .mockResolvedValueOnce(freshQuota)
+    const probeStatus = vi.fn()
+      .mockResolvedValueOnce({ email: null, quota: freshQuota })
       .mockRejectedValueOnce(new Error('quota unavailable'));
+    const runner = vi.fn((_id: string, _generation: number, _manual: boolean, run: (signal: AbortSignal) => Promise<boolean>) => run(new AbortController().signal));
 
     const agy = new AgyAccounts({
       store,
       runTest: async () => ({ ok: true, model: 'gemini-3-flash', ms: 12, reply: 'OK' }),
-      readTestQuota,
+      probeStatus, livePids: () => [42], resolveAgy: () => '/fake/agy',
+      spawnProbe: () => { throw new Error('无可用进程'); },
     });
+    agy.bindQuotaRunner(runner);
     onTestFinished(async () => {
       agy.dispose();
       await agy.waitCleanups().catch(() => {});
@@ -511,14 +515,16 @@ describe('Engine quota fresh 选项与 Agy 测试后额度刷新', () => {
       store.accountDb.write([{ op: 'add', family: 'agy', account: { id, label: 'Test Agy', dir, createdAt: 1 } }]);
     }
 
+    await store.accountDb.directoriesReady();
     const r1 = await agy.testAccount(id);
     expect(r1.ok).toBe(true);
-    expect(readTestQuota).toHaveBeenCalledTimes(1);
-    const listed = agy.list().list.find((a) => a.id === id);
-    expect(listed?.quota?.groups[0].buckets[0].percent).toBe(75);
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(probeStatus).toHaveBeenCalledTimes(1);
+    expect(store.accountDb.get({ family: 'agy', id })?.observation?.quota.value).toMatchObject({ groups: [{ buckets: [{ percent: 75 }] }] });
 
     const r2 = await agy.testAccount(id);
     expect(r2.ok).toBe(true);
-    expect(readTestQuota).toHaveBeenCalledTimes(2);
+    expect(runner).toHaveBeenCalledTimes(2);
+    expect(probeStatus).toHaveBeenCalledTimes(2);
   });
 });

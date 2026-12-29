@@ -24,6 +24,7 @@ export type ApplicationContext = LocalDualContext & {
   onConfigured?: V2MainOptions['onConfigured'];
   onCompression?: V2MainOptions['onCompression'];
   compactAllowed?: V2MainOptions['compactAllowed'];
+  compactRetryAllowed?: V2MainOptions['compactRetryAllowed'];
   manualCompactError?: V2MainOptions['manualCompactError'];
 };
 
@@ -186,6 +187,7 @@ export class DualApplication {
       prior.shutdown();
     }
     let session: EngineSession | undefined;
+    let recordAllowed = (): boolean => false;
     const runner = createV2MainEngine({
       init, engine, accountId, onContext, onConfigured: context.onConfigured,
       onDelivery,
@@ -193,6 +195,8 @@ export class DualApplication {
       onCompression: context.onCompression,
       onRewound: context.onRewound,
       compactAllowed: context.compactAllowed,
+      compactRetryAllowed: context.compactRetryAllowed,
+      recordAllowed: () => recordAllowed(),
       manualCompactError: context.manualCompactError,
       inputs: () => startInputs({ engine, init, deny: context.deny }),
       nativeId: sessionId => local.nativeId(sessionId),
@@ -206,6 +210,7 @@ export class DualApplication {
           init,
           intent: runner.intent,
           compactChoice: runner.compactChoice,
+          bindRecordAllowed: (check: () => boolean) => { recordAllowed = check; },
           compactContext: runner.compactContext, toolGate: runner.toolGate, toolBatch: runner.toolBatch,
           requestCompaction: runner.requestCompaction,
           config: () => runner.config,

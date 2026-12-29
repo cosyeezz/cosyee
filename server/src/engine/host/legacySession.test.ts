@@ -20,6 +20,7 @@ import { specInput } from '../../scheduler/fixtures.js';
 import { createLegacyAgent, type LegacyTurnRequest } from '../../scheduler/legacySession.js';
 import { ScheduleService } from '../../scheduler/tasks.js';
 import { Store } from '../runtime/store.js';
+import { createScheduledAgent } from './automation.js';
 import { createLegacySessionPort, type LegacySessionDeps } from './legacySession.js';
 
 // test-setup 为每个测试文件分配并清理独立的 COSYEE_HOME。
@@ -221,6 +222,105 @@ it('Claude：真实 Manager 归还定时占用后，运行器退出前账号仍�
     db.close();
   }
 });
+
+it.each(['无绑定指定 B', '无绑定未指定时默认从 A 改为 B', '绑定 B 后换代', '绑定 B 后改绑 A', '绑定 A 指定 B', '绑定 B 指定 B'])(
+  'Claude：定时复用旧会话的实际执行账号：%s', async scenario => {
+    const dir = process.env.COSYEE_HOME!;
+    const sessionId = randomUUID();
+    const runId = randomUUID();
+    const fields = emptyFields();
+    const db = new AccountDatabase({ file: join(dir, `${sessionId}.sqlite`), legacy: { raw: fields, sanitized: fields, groupsFile: null } });
+    const a = 'workera', b = 'workerb';
+    const accountDirs = new Map<string, string>();
+    for (const id of [a, b]) {
+      const path = mkdtempSync(join(dir, id));
+      accountDirs.set(id, path);
+      db.write([{ op: 'add', family: 'claude', account: { id, dir: path, label: id, createdAt: 1 } }]);
+    }
+    const counts = () => [a, b].map(id => accountUseCount(db, { family: 'claude', id }, 'operation'));
+    const state = new StateStore(join(dir, `${sessionId}.json`));
+    const sessionStore = new SessionStore({ state, enginesFile: join(dir, `${sessionId}-engines.json`) });
+    const boundAccount = (id: string) => sessionStore.binding(id).accountId ?? null;
+    const bind = (accountId: string) => sessionStore.bind(sessionId, { engine: 'claude', accountId });
+    const conflict = scenario === '绑定 A 指定 B';
+    const unbound = scenario.startsWith('无绑定');
+    if (!unbound) bind(conflict ? a : b);
+    const requested = scenario === '无绑定未指定时默认从 A 改为 B' ? undefined : b;
+    let active = a, generation = 1;
+    const dots = new DotState(state);
+    const ports = testSessionPorts(dots);
+    const dual = testDual();
+    const manager = new Manager({ sessionStore, dual, dots, ...ports, deferRecover: true, retryPollMs: 0,
+      accounts: { boundAccount, activeId: () => active, prepare: vi.fn(), resolve(id) {
+        const account = boundAccount(id) ?? active;
+        return { id: account, dir: accountDirs.get(account)! };
+      } },
+      useAccount(key) {
+        const lease = acquireAccountUse(db, key);
+        return lease && { generation, release: () => lease.release() };
+      } });
+    manager['cwdOf'].set(sessionId, dir);
+    const { store, mailbox, registry } = dual.local;
+    const toolkitCommand = 'cosyee-toolkit';
+    const run = createScheduledAgent({ engine: { registry, toolkitCommand }, supports: () => true,
+      owns: id => store.get(id)?.kind === 'automation',
+      legacy: createLegacyAgent(createLegacySessionPort({ store, manager, backendFor: () => null, pollMs: 5 }), { toolkitCommand }) });
+    const ac = new AbortController();
+    const onSession = vi.fn();
+    let resume!: () => void, stop!: () => void;
+    let pending: ReturnType<typeof run> | undefined;
+    try {
+      await manager.coordinator.recovery.startRecovery();
+      vi.spyOn(ports.sessions, 'historyModel').mockImplementationOnce(() => new Promise(resolve => { resume = () => resolve(undefined); }));
+      const open = vi.spyOn(dual.local, 'open').mockImplementation(() => new Promise<never>((_, reject) => {
+        stop = () => reject(new Error('测试结束'));
+      }));
+      const accept = vi.spyOn(mailbox, 'accept');
+      let finished = false;
+      pending = run({ kind: 'agent', prompt: '检查', cwd: dir, backend: 'claude', session: 'reuse', sessionId, account: requested },
+        { id: runId, taskName: '检查', number: 1, signal: ac.signal, onSession }).finally(() => { finished = true; });
+      await until(() => finished || Boolean(resume));
+      if (!conflict) {
+        expect(resume).toBeDefined();
+        expect(counts()).toEqual(requested ? [0, 1] : [1, 0]);
+        if (scenario === '绑定 B 后换代') generation++;
+        if (scenario === '绑定 B 后改绑 A') bind(a);
+        if (!requested) active = b;
+        resume();
+        await until(() => finished || (open.mock.calls.length > 0 && onSession.mock.calls.length > 0));
+      }
+      if (scenario !== '绑定 B 指定 B') {
+        expect(finished).toBe(true);
+        await expect(pending).resolves.toEqual({ status: 'fail', summary: '任务绑定会话的账号不可用，或与任务指定的账号不一致。任务已保留' });
+        expect(accept).not.toHaveBeenCalled();
+        expect(open).not.toHaveBeenCalled();
+        expect(onSession).not.toHaveBeenCalled();
+        expect(store.seen(sessionId, runId)).toBe(false);
+        expect(store.intents('schedule', sessionId)).toEqual([]);
+      } else {
+        expect(finished).toBe(false);
+        const runner = manager['runners'].get(sessionId)!;
+        const actual = { reported: onSession.mock.calls[0][1], runner: runner.accountId, open: open.mock.calls[0][0].accountId, leasesAB: counts() };
+        expect(actual).toEqual({ reported: b, runner: b, open: b, leasesAB: [0, 2] });
+        ac.abort();
+        await expect(pending).rejects.toBe(ac.signal.reason);
+        expect(counts()).toEqual([0, 1]);
+        stop();
+        await until(() => runner.exited);
+      }
+      expect(counts()).toEqual([0, 0]);
+      expect(boundAccount(sessionId)).toBe(unbound ? null : conflict || scenario === '绑定 B 后改绑 A' ? a : b);
+    } finally {
+      ac.abort();
+      resume?.();
+      stop?.();
+      await pending?.catch(() => {});
+      await manager.shutdown();
+      await dual.dispose();
+      state.closeAccounts();
+      db.close();
+    }
+  });
 
 it('Claude：中止时终态已落库但没有通知，不等撤回就返回并归还账号', async () => {
   const t = setup();

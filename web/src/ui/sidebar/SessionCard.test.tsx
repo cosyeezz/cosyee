@@ -323,6 +323,21 @@ describe('SessionCard 侧栏悬浮卡片', () => {
     expect(card()!.textContent).not.toContain('这是A的旧详情');
   });
 
+  it('待答遮住执行点时，运行中浮卡仍在五秒后重新取详情', async () => {
+    const loader = vi.fn<SessionDetailLoader>(() => Promise.resolve(makeDetail()));
+    mount(<SessionDetailContext.Provider value={loader}>
+      <Sidebar {...sidebarProps({ sessions: [makeSession('a', '会话 A', { dot: 'attention', running: true })] })} />
+    </SessionDetailContext.Provider>);
+    for (const n of [1, 2]) {
+      enter(rowBtn('会话 A'));
+      act(() => { vi.advanceTimersByTime(COLD_DELAY_MS + 10); });
+      await flushPromises();
+      expect(loader).toHaveBeenCalledTimes(n);
+      pressEsc();
+      act(() => { vi.advanceTimersByTime(5100); });
+    }
+  });
+
   it('详情读取失败：显示「详情读取失败」且不影响 summary，失败不缓存', async () => {
     let calls = 0;
     const loader = vi.fn<SessionDetailLoader>(() => {

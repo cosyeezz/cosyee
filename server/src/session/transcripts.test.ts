@@ -9,7 +9,7 @@ import { stubFixtureHome } from '../../test-setup/fixture-home.js';
 import { TestStores } from '../../test-setup/state-stores.js';
 import { cosyeeHome } from '../paths.js';
 import { encodeCwd, encodeCwdCandidates, isSafeId } from '../engine/shared/pathIds.js';
-import { testSessions, type TestSessions } from './sessionFixture.js';
+import { runningPins, testSessions, type TestSessions } from './sessionFixture.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { planLabel, nameFromOauth } from '../account.js';
@@ -864,20 +864,24 @@ describe('detail', () => {
       isDeleted: () => false,
       pinKind: () => null,
       engineOf: (id) => id === SID ? 'pi' : 'agy',
+      pins: runningPins(CWD, 'draft'),
     });
     expect((await sessions.get(SID, CWD))?.engine).toBe('pi');
-    expect(sessions.placeholder('draft', CWD)?.engine).toBe('agy');
+    expect((await sessions.pins())[0]?.engine).toBe('agy');
   });
 
-  it('placeholder 标出退回草稿的会话，其他会话不带该键', () => {
-    const sessions = testSessions(dots, { isDeleted: () => false, pinKind: () => null, isDraft: (id) => id === 'draft' });
-    expect(sessions.placeholder('draft', CWD)?.draft).toBe(true);
-    expect(sessions.placeholder(SID, CWD)).not.toHaveProperty('draft');
+  it('placeholder 标出退回草稿的会话，其他会话不带该键', async () => {
+    const sessions = testSessions(dots, { pins: runningPins(CWD, 'draft', SID), isDraft: id => id === 'draft' });
+    vi.spyOn(sessions, 'locate').mockResolvedValue(null);
+    const [draft, other] = await sessions.pins();
+    expect(draft?.draft).toBe(true);
+    expect(other).not.toHaveProperty('draft');
   });
 
   it('summarize 与 placeholder 透传 peer 字段（无 peer 时不带该键）', async () => {
     const peer = { machine: 'mac-mini', sessionId: 'src-session-1', title: '来源会话' };
     const withPeer = testSessions(dots, {
+      pins: runningPins(CWD, SID, 'other-session-id'),
       isDeleted: () => false,
       pinKind: () => null,
       peerOf: (id) => (id === SID ? peer : undefined),
@@ -892,10 +896,9 @@ describe('detail', () => {
     const got = await withPeer.get(SID, CWD);
     expect(got?.peer).toEqual(peer);
 
-    const phWith = withPeer.placeholder(SID, CWD);
+    vi.spyOn(withPeer, 'locate').mockResolvedValue(null);
+    const [phWith, phWithout] = await withPeer.pins();
     expect(phWith?.peer).toEqual(peer);
-
-    const phWithout = withPeer.placeholder('other-session-id', CWD);
     expect(phWithout).not.toBeNull();
     expect('peer' in phWithout!).toBe(false);
   });
@@ -1001,6 +1004,7 @@ describe('detail', () => {
         pinKind: () => null,
         createdByOf: (id) => (id === recvId ? 'mac-mini' : undefined),
         hasTalk: (id) => id === 'placeholder-talk-id',
+        pins: runningPins(CWD, 'placeholder-talk-id', recvId),
       },
       cacheFile,
     );
@@ -1016,9 +1020,9 @@ describe('detail', () => {
     expect(bigSum?.talk).toBe(true);
 
     // 占位摘要也能带出 createdBy 与 hasTalk
-    const ph = sess.placeholder('placeholder-talk-id', CWD);
+    vi.spyOn(sess, 'locate').mockResolvedValue(null);
+    const [ph, ph2] = await sess.pins();
     expect(ph?.talk).toBe(true);
-    const ph2 = sess.placeholder(recvId, CWD);
     expect(ph2?.createdBy).toBe('mac-mini');
 
     // 落盘缓存后重载应直接命中 talk: true

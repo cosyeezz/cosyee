@@ -177,6 +177,7 @@ export interface EngineModel {
 
 export interface QuotaWindow {
   id: string;
+  rejected?: boolean;
   label: string;
   usedPercent: number | null;
   resetsAt?: number;

@@ -82,24 +82,25 @@ export class SwitchAccount {
     const { coordinator, sessionStore } = this.p;
     const intents = coordinator.recovery.recoveryIntents<{ from: string; target: string; model?: string; effort?: Effort }>('switch');
     for (const { session: id, data } of intents) {
-      try {
+      try { coordinator.recovery.takeOperation('switch', id, () => {
         const row = this.p.dual.local.store.get(id);
-        if (!row) continue;
+        if (!row) return;
         const { type, accountId } = row.account;
         if (accountId !== data.from && accountId !== data.target) {
           coordinator.takeFlow(id, 'switch');
-          continue;
+          return;
         }
-        if (!isMainEngineId(type)) continue;
+        if (!isMainEngineId(type)) return;
         if (separateAccount(type)) sessionStore.bind(id, { ...this.p.knownBinding(id), engine: type, accountId });
         else sessionStore.bind(id, { engine: type, accountId });
         const config = sessionStore.configOf(id);
         if (config && accountId === data.target && data.model) {
           sessionStore.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
         }
-        this.finishSwitchIntent(id, accountId);
+        const task = this.finishSwitchIntent(id, accountId);
         coordinator.takeFlow(id, 'switch');
-      } catch (error) { coordinator.recovery.isolate(id, error, () => this.p.dots.markUnread(id)); }
+        return task;
+      }); } catch (error) { coordinator.recovery.isolate(id, error, () => this.p.dots.markUnread(id)); }
     }
   }
 
@@ -108,7 +109,7 @@ export class SwitchAccount {
     // 绑定异步写入，等待期间可能已有下一次切换。
     const intent = store.intents('switch', id)[0];
     if (!intent) return;
-    void Promise.resolve(this.p.sessionStore.idle() ?? this.p.store?.idle()).then(() => {
+    return Promise.resolve(this.p.sessionStore.idle() ?? this.p.store?.idle()).then(() => {
       if (this.p.shuttingDown || store.get(id)?.account.accountId !== account) return;
       if (store.intents('switch', id)[0]?.step === intent.step) store.finishIntent(id, 'switch');
     }).catch(error => this.p.coordinator.recovery.backgroundFailure(id, error));

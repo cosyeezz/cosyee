@@ -25,7 +25,7 @@ export function recordCodexRateLimits(
         ['secondary', g.secondary],
       ];
       for (const [slot, w] of slots) {
-        if (!w) continue;
+        if (!w || w.usedPercent === null) continue;
         const { kind, windowMs } = classifyCodexWindow(w.windowMins, slot);
         ledger.snapshot({
           backend: 'codex',

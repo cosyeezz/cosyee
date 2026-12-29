@@ -1,4 +1,4 @@
-import type { AccountSource, Row } from './types.js';
+import { quotaStatus, type AccountSource } from './types.js';
 import type { CodexQuota, CodexQuotaWindow } from '@cosyee/shared';
 import { codexQuotaToUnified } from '../quota.js';
 import { unavailableQuota } from './types.js';
@@ -7,7 +7,8 @@ import { check, list, nullable, percent, record, text, time } from './validation
 function codexWindow(value: CodexQuotaWindow): CodexQuotaWindow {
   record(value);
   return {
-    usedPercent: percent(value.usedPercent), windowMins: nullable(value.windowMins, time),
+    ...(value.rejected === true && { rejected: true }),
+    usedPercent: value.usedPercent === null && value.rejected === true ? null : percent(value.usedPercent!), windowMins: nullable(value.windowMins, time),
     resetsAt: nullable(value.resetsAt, time),
   };
 }
@@ -38,11 +39,11 @@ export const codex: AccountSource<'codex'> = {
     const family = codex.family;
     const probe = o.resetProbe ? { resetProbe: o.resetProbe } : {};
     const email = o.email ?? null;
-    const quota = (codex.maskQuota!(o) ? unavailableQuota : o.quota) as Row<'codex'>['quota'];
+    const quota = codex.maskQuota!(o) ? unavailableQuota : o.quota;
     return {
-      ...common, family, email, quota, planType: o.planType ?? null,
+      ...common, family, email, quota: quotaStatus(quota), planType: o.planType ?? null,
       unifiedQuota: o.authMode === 'apiKey' ? { family, windows: [], sampledAt: null, unavailableReason: 'unsupported' }
-        : codexQuotaToUnified(quota.value, now),
+        : codexQuotaToUnified(quota.value as CodexQuota | null, now),
       authMode: o.authMode === 'account' ? null : o.authMode ?? null, ...probe,
     };
   },

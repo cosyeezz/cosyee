@@ -9,7 +9,6 @@ import {
   BUILTIN_PRICES,
   type KiroBalance,
   type ServerMsg,
-  type UsageInfo,
 } from '@cosyee/shared';
 import { AccountService } from './accounts/account-service.js';
 import { Scheduler } from './scheduler/engine.js';
@@ -24,7 +23,7 @@ import type { LedgerRequest } from './ledger/sink.js';
 import { createReferenceLedger } from './usageService/reference.fixture.ts';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
-import { suggestAccountFromQuota } from './server.js';
+import { suggestAccountByQuota } from './accounts/quotaAdvice.js';
 import { SessionStore } from './session/store.js';
 import { testSessions, type TestSessions } from './session/sessionFixture.js';
 import { createSessions } from './session/index.js';
@@ -49,7 +48,7 @@ function makeSnapshots(store: StateStore) {
   snapshots = new AccountService({
     db: store.accountDb, scheduler,
     sources: {
-      claude: { isLoggingIn: () => false, observeStatus: async () => false },
+      claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
       agy: source, codex: source, pi: source, dsh: source, codebuddy: source,
     },
     families: () => ({ claude: state, agy: state, codex: state, pi: state, dsh: state,
@@ -178,7 +177,11 @@ afterEach(async () => {
     try { await store.idle(); } finally { store.closeAccounts(); }
   }
   vi.unstubAllEnvs();
-  for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  for (const dir of temps.splice(0)) {
+    expect(path.dirname(dir)).toBe(path.resolve(os.tmpdir()));
+    expect(path.basename(dir)).toMatch(/^cosyee-/);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
 });
 
 describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota / by-account', () => {
@@ -256,7 +259,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       manager,
       accountSnapshots,
       accounts,
-      usage: { get: async () => null },
       store,
       previews,
       pins,
@@ -299,6 +301,12 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
         expect((await post(p, {})).status, p).toBe(404);
       }
 
+      // 独立请求不支持该模型；合并请求不再用它校验已受理的换号。
+      const unsupported = { account: 'acca', model: 'glm-4.6' };
+      const invalid = await post(`/api/sessions/${sid}/account`, unsupported);
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json() as { error: string }).error).toContain('该账号不支持模型');
+
       // 202：切到不同账号，不阻塞等待安全点
       const swRes = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(swRes.status).toBe(202);
@@ -316,6 +324,8 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       // 202：进行中再切同一账号幂等返回 202
       const samePendingRes = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(samePendingRes.status).toBe(202);
+      expect((await post(`/api/sessions/${sid}/account`, unsupported)).status).toBe(202);
+      expect(drainSpy).toHaveBeenCalledTimes(1);
 
       // DELETE：取消等待中的切换
       const cancelRes = await fetch(`${base}/api/sessions/${sid}/account`, { method: 'DELETE' });
@@ -385,7 +395,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
     const switchSpy = vi.spyOn(manager, 'switchSessionAccount').mockImplementation(
       () => new Promise((resolve) => { release = resolve; }),
     );
-    const sidebarSpy = vi.spyOn(manager.changes, 'session');
     const { base, close } = await startTestHttp({
       port: () => 0,
       version: '0.1.0-test',
@@ -394,7 +403,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       sessions,
       manager,
       accounts,
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,
@@ -414,13 +422,10 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       expect(switchSpy).toHaveBeenCalledWith(sid, 'acca', { force: false });
       await new Promise((r) => setTimeout(r, 30));
       expect(done).toBe(false);
-      manager.emitAccountSwitch({ sessionId: sid, state: 'done', from: 'default', to: 'acca' });
       release({ ok: true });
       const res = await resP;
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ ok: true });
-      expect(sidebarSpy).toHaveBeenCalledTimes(1);
-      expect(sidebarSpy.mock.calls[0]?.[0]).toBe(sid);
 
       const failP = post({ account: 'acca', wait: true });
       await vi.waitFor(() => expect(switchSpy).toHaveBeenCalledTimes(2));
@@ -488,7 +493,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       workspaces,
       sessions,
       manager,
-      usage: { get: async () => null },
       ledger: {
         list: async filter => ledger.list(filter),
         detail: async id => ledger.detail(id),
@@ -607,7 +611,6 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
       sessions,
       manager,
       accounts,
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,
@@ -697,11 +700,31 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
     }
   });
 
+  it('run:true 有停止记录但排空时仍在等用户答复：换号后恢复待答，不重试', async () => {
+    const t = await setup();
+    try {
+      t.setStop();
+      vi.mocked(t.manager.coordinator.drainSession).mockResolvedValueOnce('waiting-user');
+      const res = await t.post({ account: 'acca', run: true, wait: true });
+      expect(res.status).toBe(200);
+      expect(t.accounts.boundAccount(sid)).toBe('acca');
+      expect(t.manager.coordinator.recovery.resumeSession).toHaveBeenCalledWith(sid, 'waiting-user', 'account', expect.anything());
+      expect(t.retrySpy).not.toHaveBeenCalled();
+    } finally {
+      await t.srv.close();
+    }
+  });
+
   it('空闲且没给 run：只改绑定，不重试；run:true 且有停止记录：重试', async () => {
     const t = await setup();
     try {
       t.setStop();
+      const change = vi.spyOn(t.manager.changes, 'session');
+      const events = vi.spyOn(t.manager, 'emitAccountSwitch');
       const noRun = await t.post({ account: 'acca', wait: true });
+      const done = events.mock.calls.findIndex(([e]) => e.sessionId === sid && e.state === 'done');
+      expect(done).toBeGreaterThanOrEqual(0);
+      expect(change.mock.calls.filter(([id], i) => id === sid && change.mock.invocationCallOrder[i]! > events.mock.invocationCallOrder[done]!)).toHaveLength(1);
       expect(noRun.status).toBe(200);
       expect(t.accounts.boundAccount(sid)).toBe('acca');
       expect(t.retrySpy).not.toHaveBeenCalled();
@@ -825,35 +848,16 @@ describe('accountOf 会话绑定与 accountSwitching', () => {
 });
 
 describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
-  it('suggestAccountFromQuota 排除限流账号/未登录/API/无缓存/已满账号，选剩余百分比最多者', () => {
-    const mkUsage = (percents: number[]): UsageInfo => ({
-      limits: percents.map((percent, i) => ({
-        kind: i === 0 ? 'session' : 'weekly',
-        percent,
-        severity: percent >= 100 ? 'critical' : percent >= 80 ? 'warning' : 'normal',
-        resetsAt: 2_000_000_000_000,
-      })),
-      at: 1000,
+  it('换号建议区分真实零用量和未知百分比', () => {
+    const candidate = (id: string, usedPercent: number | null) => ({
+      id, canRun: true, querySucceeded: true,
+      windows: [{ key: 'weekly', kind: 'weekly' as const, label: '本周', usedPercent, resetsAt: null,
+        sampledAt: 1, rejected: false, severity: 'normal' as const, unavailableReason: null }],
     });
-
-    const picked = suggestAccountFromQuota('default', [
-      { id: 'default', loggedIn: true, usage: mkUsage([10]) }, // excluded
-      { id: 'a_api', loggedIn: true, isApi: true, usage: mkUsage([0]) }, // API ignored
-      { id: 'a_off', loggedIn: false, usage: mkUsage([0]) }, // not logged in
-      { id: 'a_nocache', loggedIn: true, usage: null }, // no cache
-      { id: 'a_full', loggedIn: true, usage: mkUsage([30, 100]) }, // remain = 0
-      { id: 'a_mid', loggedIn: true, usage: mkUsage([65, 40]) }, // remain = 35
-      { id: 'a_best', loggedIn: true, usage: mkUsage([20, 30]) }, // remain = 70
-    ]);
-    expect(picked).toEqual({ account: 'a_best', remainPct: 70 });
-
-    // 无可用候选返回 null
-    const none = suggestAccountFromQuota('default', [
-      { id: 'default', loggedIn: true, usage: mkUsage([99]) },
-      { id: 'a_full', loggedIn: true, usage: mkUsage([100]) },
-      { id: 'a_nocache', loggedIn: true, usage: null },
-    ]);
-    expect(none).toBeNull();
+    const unknown = candidate('other', null);
+    expect(suggestAccountByQuota('default', [unknown], 1000)).toBeNull();
+    expect(suggestAccountByQuota('default', [unknown, candidate('fresh', 0)], 1000))
+      .toEqual({ account: 'fresh', remainPct: 100 });
   });
 
   it('Manager onRunnerStopped 在 rate_limit 时记录 account 与 suggest，且 StopStore 落盘恢复后保留', async () => {
@@ -879,7 +883,7 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
     const ev: RunnerStopInfo = { kind: 'rate_limit', reason: 'rate limit reached', resetsAt: 2_000_000 };
     (manager as unknown as { onRunnerStopped(id: string, e: RunnerStopInfo): void }).onRunnerStopped(sid, ev);
 
-    expect(suggestSpy).toHaveBeenCalledWith('acc1');
+    expect(suggestSpy).toHaveBeenCalledWith('acc1', 'claude', undefined, expect.any(Function));
     const saved = stops1.get(sid);
     expect(saved?.account).toBe('acc1');
     expect(saved?.suggest).toEqual({ account: 'acc2', remainPct: 82 });
@@ -936,6 +940,14 @@ describe('WS account-switch 事件推送与信箱等待旧进程退出', () => {
     expect(recvB).toEqual([]);
     expect(recvC).toEqual([]);
     expect(onSwitch).toHaveBeenCalledTimes(2);
+    const change = vi.spyOn(manager.changes, 'session');
+    for (const state of ['waiting', 'done', 'failed', 'cancelled'] as const) {
+      manager.emitAccountSwitch({ ...singleEv, state });
+      expect(change.mock.calls.map(([id]) => id), state).toEqual([singleEv.sessionId]);
+      change.mockClear();
+    }
+    manager.emitAccountSwitch({ sessionId: '*', state: 'done' });
+    expect(change).not.toHaveBeenCalled();
   });
 
   it('公开发送遇到空闲进程账号不符时，等旧进程真正退出才建新进程并只发送一次', async () => {

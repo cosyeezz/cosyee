@@ -222,9 +222,16 @@ export class FakeMain implements V2MainEngine {
     // 程序投递可能晚于整理轮空闲，解扣后再检查已排队的控制指令。
     if (this.pendingManualCompact) queueMicrotask(() => this.wake());
   }
+  readonly compactRetryPending = false;
+  startCompactRecovery(record: Parameters<V2MainEngine['startCompactRecovery']>[0]) {
+    this.calls.push('startCompactRecovery:' + record.id);
+    this.start();
+  }
   async resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {
     this.calls.push('resumeInterrupted:' + turnId);
-    if (allowed()) this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);
+    if (!allowed()) return false;
+    this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);
+    return true;
   }
   async retryHead(text: string, config: SessionConfig, ready: () => boolean) {
     if (this.exited || this.holdingForRestart || this.draining || this.status !== 'idle' || !ready()) return false;

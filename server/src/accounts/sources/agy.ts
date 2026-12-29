@@ -1,4 +1,4 @@
-import type { AccountSource, Row } from './types.js';
+import { quotaStatus, type AccountSource } from './types.js';
 import type { AgyQuota } from '@cosyee/shared';
 import { agyQuotaToUnified } from '../quota.js';
 import { check, list, nullable, percent, record, severity, text, time } from './validation.js';
@@ -9,7 +9,8 @@ function agyQuota(value: AgyQuota): AgyQuota {
     groups: list(value.groups, g => ({
       name: text(g.name),
       buckets: list(g.buckets, b => ({
-        window: text(b.window), percent: percent(b.percent), severity: severity(b.severity),
+        ...(b.rejected === true && { rejected: true }),
+        window: text(b.window), percent: b.percent === null && b.rejected === true ? null : percent(b.percent!), severity: severity(b.severity),
         resetsAt: nullable(b.resetsAt, time),
       }), 1, 32),
     })),
@@ -27,8 +28,8 @@ export const agy: AccountSource<'agy'> = {
     const family = agy.family;
     const probe = o.resetProbe ? { resetProbe: o.resetProbe } : {};
     const email = o.email ?? null;
-    const quota = o.quota as Row<'agy'>['quota'];
-    return { ...common, family, email, quota, ...probe, unifiedQuota: agyQuotaToUnified(quota.value, now) };
+    const quota = quotaStatus(o.quota);
+    return { ...common, family, email, quota, ...probe, unifiedQuota: agyQuotaToUnified(o.quota.value as AgyQuota | null, now) };
   },
   ledgerName: row => row.email,
   delegate(row, fallback) {

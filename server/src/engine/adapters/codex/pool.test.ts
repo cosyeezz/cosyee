@@ -9,7 +9,12 @@ import { StartAttempt, trackStartSpawn } from '../../runtime/startAttempt.js';
 import { Bridge } from './common/resources.js';
 import { Slots, waitFor, type Json, type Waiter } from './common/rpc.js';
 import { createCodexDriver } from './driver.js';
-import { CodexPool, textConfig } from './pool.js';
+import { CodexPool, limits, textConfig } from './pool.js';
+
+it('Codex 限额读取保留无百分比的明确拒绝', () => {
+  expect(limits({ rateLimits: { primary: { severity: 'rejected' } } }))
+    .toMatchObject([{ id: 'codex.primary', rejected: true, usedPercent: null }]);
+});
 
 // 只替换进程的两条管道，启动保护、RPC 分派、线程监听和进程池都走实际实现。
 function worker(pid: number, hold: Set<string>, args: readonly string[], userAgent: () => string | undefined, signal?: AbortSignal) {
@@ -864,11 +869,14 @@ it('旧进程关停期间的额度通知不能覆盖同键新进程的额度', a
   const rate = (usedPercent: number) => ({
     method: 'account/rateLimits/updated', params: { rateLimits: { primary: { usedPercent } } },
   });
+  const calls = vi.spyOn(f.ctx.host, 'call');
   f.workers[1].send(rate(20));
   old.send(rate(80));
   old.exit();
   await releasing;
-  expect(f.pool.rates.get('a')?.windows[0].usedPercent).toBe(20);
+  expect(calls.mock.calls.filter(([op]) => op === 'observeRateLimits')).toEqual([
+    ['observeRateLimits', rate(20).params],
+  ]);
   await Promise.all([lease.release(), next.release()]);
 });
 

@@ -26,7 +26,8 @@ function mount(extra: Partial<ComposerProps>) {
   const ed = () => host!.querySelector<HTMLElement>('.cz-composer__editor')!;
   const key = (key: string, init: KeyboardEventInit = {}, target: EventTarget = ed()) =>
     act(() => { target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })); });
-  return { onSend, ref, ed, key, host: host! };
+  const update = (next: Partial<ComposerProps>) => act(() => root!.render(<Composer ref={ref} {...props} {...next} />));
+  return { onSend, ref, ed, key, host: host!, update };
 }
 
 afterEach(() => {
@@ -50,6 +51,26 @@ describe('Composer 发送模式', () => {
     expect(m.onSend).toHaveBeenCalledTimes(ok ? 1 : 0);
     expect(m.ed().textContent).toBe(ok ? '' : '保留这句话');
   });
+  it.each(['改回复', '改来源', '删除', '普通重渲染'])('等待配置时引用变化：%s', async mode => {
+    let finish!: (ok: boolean) => void;
+    const ready = new Promise<boolean>(resolve => { finish = resolve; });
+    const quote = { quote: '引用', reply: '原回复', source: { msgId: 'm', exact: '引用' } };
+    const onClearQuotes = vi.fn(), onSend = vi.fn();
+    const m = mount({ quotes: [quote], onClearQuotes, beforeSend: vi.fn((): boolean | Promise<boolean> => true).mockReturnValueOnce(ready) });
+    act(() => m.ref.current!.appendText('正文'));
+    m.key('Enter');
+    expect(m.onSend).not.toHaveBeenCalled();
+    m.update({ onSend, quotes: mode === '删除' ? [] : [{ ...quote, reply: mode === '改回复' ? '新回复' : quote.reply,
+      source: { ...quote.source, msgId: mode === '改来源' ? 'n' : 'm' } }] });
+    await act(async () => { finish(true); await ready; });
+    const unchanged = mode === '普通重渲染';
+    expect(m.onSend).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledTimes(unchanged ? 1 : 0);
+    expect(onClearQuotes).toHaveBeenCalledTimes(unchanged ? 1 : 0);
+    expect(m.ed().textContent).toBe(unchanged ? '' : '正文');
+    if (mode === '改回复') expect(m.host.querySelector('textarea')!.value).toBe('新回复');
+  });
+
   it('执行中：Enter = 插话（next），Ctrl+Enter = 排队（later）', () => {
     const m = mount({ running: true });
     act(() => m.ref.current!.appendText('甲'));
@@ -214,10 +235,10 @@ describe('Composer 队列列表', () => {
   });
 });
 
-describe('Composer.restoreText', () => {
+describe('Composer.restoreRejectedText', () => {
   it('编辑区为空：直接填入，@"路径" 还原为标签', () => {
-    const m = mount({});
-    act(() => m.ref.current!.restoreText('看 @"C:\\a\\b.ts" 这个', 'append'));
+    const m = mount({ sessionKey: 'q' });
+    act(() => m.ref.current!.restoreRejectedText('q', '看 @"C:\\a\\b.ts" 这个', 'append'));
     expect(m.ed().querySelectorAll('.cz-chip')).toHaveLength(1);
     expect(m.ed().querySelector<HTMLElement>('.cz-chip')?.dataset.path).toBe('C:\\a\\b.ts');
     m.key('Enter');
@@ -225,11 +246,11 @@ describe('Composer.restoreText', () => {
   });
 
   it('append：已有内容时换行追加；replace：整体替换', () => {
-    const m = mount({});
+    const m = mount({ sessionKey: 'r' });
     act(() => m.ref.current!.appendText('已有'));
-    act(() => m.ref.current!.restoreText('撤回的', 'append'));
+    act(() => m.ref.current!.restoreRejectedText('r', '撤回的', 'append'));
     expect(m.ed().textContent).toBe('已有\n撤回的');
-    act(() => m.ref.current!.restoreText('回退的', 'replace'));
+    act(() => m.ref.current!.restoreRejectedText('r', '回退的', 'replace'));
     expect(m.ed().textContent).toBe('回退的');
   });
 });

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineModel, type QuotaWindow } from '@cosyee/shared';
+import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineModel } from '@cosyee/shared';
 import { fault, notSent, toEngineError, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverMessage,
   type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
@@ -877,18 +877,21 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
   const models = new Map<string, { at: number; value: Promise<EngineModel[]> }>();
   let modelTicket = 0;
   const latestModelTicket = new Map<string, number>();
-  const rates = new Map<string, { at: number; value: Promise<QuotaWindow[] | null> }>();
 
-  async function probe<T>(a: DriverAccount, fn: (rpc: Rpc, info: Json) => Promise<T>) {
+  async function probe<T>(a: DriverAccount, fn: (rpc: Rpc, info: Json) => Promise<T>, signal?: AbortSignal) {
     const rpc = await spawnAgy(ctx, opts.cli, a, undefined, undefined, undefined, opts.autoCompactThreshold);
     probes.set(rpc, a.accountId);
+    const abort = () => { void rpc.stop().catch(() => {}); };
+    signal?.addEventListener('abort', abort, { once: true });
     try {
+      signal?.throwIfAborted();
       const info = await initialize(rpc, ctx.workDir);
       try { return await fn(rpc, info); }
       finally {
         if (info.sessionId && !rpc.closed) await rpc.call('session/close', { sessionId: info.sessionId }, 2000).catch(() => {});
       }
     } finally {
+      signal?.removeEventListener('abort', abort);
       await rpc.stop();
       await cleanupAgyLog(rpc);
       probes.delete(rpc);
@@ -901,18 +904,20 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
       ...[...live].filter(([, a]) => !id || a === id).map(([s]) => s.close()),
       ...[...probes].filter(([, a]) => !id || a === id).map(([p]) => p.stop()),
     ]);
-    if (id) { latestModelTicket.set(id, ++modelTicket); models.delete(id); rates.delete(id); }
-    else { modelTicket++; latestModelTicket.clear(); models.clear(); rates.clear(); }
+    if (id) { latestModelTicket.set(id, ++modelTicket); models.delete(id); }
+    else { modelTicket++; latestModelTicket.clear(); models.clear(); }
   }
 
-  async function readQuota(a: DriverAccount) {
+  async function readQuota(a: DriverAccount, { signal }: { signal?: AbortSignal } = {}) {
+    signal?.throwIfAborted();
     for (const [s, id] of live) {
       if (a.accountId !== id || !s.rpc || s.rpc.closed) continue;
-      const result = await quota(ctx, a, s.rpc);
+      const result = await quota(ctx, a, s.rpc, signal);
       if (result) return result;
       break;
     }
-    return probe(a, rpc => quota(ctx, a, rpc));
+    signal?.throwIfAborted();
+    return probe(a, rpc => quota(ctx, a, rpc, signal), signal);
   }
 
   return {
@@ -941,17 +946,7 @@ export function createAgyDriver(ctx: DriverContext, opts: AgyOptions = {}): Engi
         throw e;
       }
     },
-    async quota(a, o) {
-      const hit = !o?.fresh ? rates.get(a.accountId) : undefined;
-      if (hit && Date.now() - hit.at < 60000) return hit.value;
-      const value = readQuota(a);
-      rates.set(a.accountId, { at: Date.now(), value });
-      try {
-        const result = await value;
-        if (!result) rates.delete(a.accountId);
-        return result;
-      } catch (e) { rates.delete(a.accountId); throw e; }
-    },
+    quota: readQuota,
     async inventory(_a, { resources }) {
       validate('agy', resources);
       return inventory(ctx, 'agy', resources);

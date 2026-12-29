@@ -24,13 +24,13 @@ export function acpMainFixture(engine: AcpEngineId) {
   for (const id of ['a', 'b']) fs.mkdirSync(homes(id), { recursive: true });
   const row = (id: string) => ({ id, dir: homes(id), label: id, active: id === 'a', loggedIn: true });
   const rows = {
-    list: () => ({ list: ['a', 'b'].map(row) }), noteQuota() {}, quotaSnapshots: () => [],
+    list: () => ({ list: ['a', 'b'].map(row) }), noteQuota() {},
     accountFor: (id: string) => id === 'a' || id === 'b' ? row(id) : null,
   };
   const host = {
     codebuddy: { accounts: rows }, dsh: { accounts: rows },
     kirocli: { listKiroAccounts: () => rows.list().list, accountSource: { ...rows, activeAccount: () => row('a'), check: () => ({ usable: true }) },
-      pool: {}, tokens: {}, service: { cachedBalance: () => null }, credentialIdOf: () => 1 },
+      pool: {}, tokens: {}, credentialIdOf: () => 1 },
   }[engine];
   const driver = (): Partial<EngineAdapter> => ({
     async accounts() {

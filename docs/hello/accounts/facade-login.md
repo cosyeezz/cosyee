@@ -26,7 +26,8 @@ paths:
 - `server.ts` 通过 `assembleAccountManagement` 建一份门面和一套管理路由。没有拓扑时仍能管理本机账号；`accountNetwork` 拒绝虚拟机登录目标和绑定写入，绑定读取返回不可读，不自动改成本机或直连。正常启动时门面必传同一 `TopologyService` 的 `loginTargets`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding` 和 `clearNetworkBinding`。本机只登记，不核验虚拟机。虚拟机在已有登录占用下核验出口；分配目录后登记，协议完成或终止立即释放，重复确认不保留沙箱。仅登录启动器和登录浏览器读临时映射，普通位置解析与账号列表不读。原账号的会话、网络分组不随尝试变化。
 - 七类账号适配器必填 `vmLogin(method)`，声明命令和参数、目录挂载与环境、回传端口、登录页位置；只写配置的 API 子账号返回 `null`。是否开放以 `supportsVm` 登记为准。门面只在虚拟机尝试登记 `execution`，仅 `browser: 'vm'` 设置 `openIn`。`loginSandbox.start(type,id,signal,args?)` 按本次登记复用专用 Link，`profile` 和 `fetch` 也在同一沙箱读取，登录请求同时受调用者和登记生命周期约束，缺少客体网络不回落本机；撤销登记即停止回传，不代表进程已经退出，原占用和 `stopping` 仍等进程收尾。
 - Claude、Agy、Kiro 的虚拟机登录使用登录专用沙箱，挂载登记目录。登录页必须在登记后调用 `beginLogin`，身份绑定本次临时出口，不能跨重试复用。未登记拒绝启动。Claude 和 Kiro 不再先建待登录账号。Kiro 虚拟机登录只保留执行中的进程和取消句柄，`KiroAttempt` 用门面流程编号回报等待状态，重登前核对运行位置与目录，失败等进程退出后恢复凭据。
-- 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），写库失败按旧分组补偿；并发变化则拒绝覆盖并报警。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
+- 重登遇到原目录核验在途，先等该账号的结果，再检查取消、代次、目录和位置，未通过不申请虚拟机占用或启动登录句柄。
+- 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），写库失败按旧分组补偿；并发变化则拒绝覆盖并报警。暂存目录异步核验期间若取消或关闭，不提交账号；核验返回后还要重查同名账号和原账号，失败回滚绑定并清理暂存。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
 
 ## 概要
 
@@ -59,7 +60,7 @@ paths:
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：
   - `remove` / `setActive` / `setLabel` 委托适配器调用原管理器方法，不绕过直接写库；
   - `setDisabled` 实现最终停用规则（默认账号不可停用，写库后触发 `onDelegateDefaultChanged`）；
-  - `checkRemoval` 仅因 `usage.running > 0` 或同账号存在进行中的重登/换位置流程阻止移除/换位置，`boundSessions` 保留返回给界面确认而不阻止；
+  - `checkRemoval` 在 `usage.running > 0`、同账号存在进行中的登录/换位置流程或共享账号锁 `AccountLockPool` 被其他操作占用时阻止移除/换位置，`boundSessions` 保留返回给界面确认而不阻止；
   - **统一被替换账号核对**：`verifyAccountForTransition` 收口所有原账号、恢复候选与目标处重复账号的核对（活跃/可恢复状态、位置、身份匹配、运行占用、进行中流程互斥），返回 `ok` / `busy` / `changed`；`setRoute` 恢复旧登录、改用已有账号及 `finalizeCommit` 写绑定后/写库前全部走这一处核对；`expectedIdentity` 传 `undefined` 不核对、传 `null` 表示当初没有身份（中途有了算 `changed`）；
   - **统一网络绑定读写与撤回**：`withNetworkBindingRollback`（定义于 `loginFlow.ts`，由 `facade.ts` 复用）在每次写网络绑定前先经 `readNetworkBinding` 读取原始绑定（读坏/不可读直接拒绝且绝不写或清空）；读完原绑定、写新绑定前必须经必填的 `beforeWrite` 再核对一次关闭状态与账号，不通过就一个字都不写；写入或后续写库失败时，原已绑定则还原原绑定、原无绑定才清空；还原失败记日志并抛含「网络出口未能恢复，请检查」的错误；
   - **统一账号占用互斥**：`AccountLockPool`（定义于 `loginFlow.ts`，门面与 `LoginFlowManager` 共享同一实例）对所有改绑定/迁移操作（`setRoute`、使用目标处已有账号、恢复旧登录、`resolveDuplicate`、`finalizeCommit`）按**全部涉及账号**（发起账号、目标账号、被替换账号、恢复候选账号）原子获取占用，取不全则一个不占并立即可重试 `CONFLICT` 拒绝（不排队、不死锁）；`checkRemoval`、`remove` 与重登同样核对该占用；账号被占用（运行、登录、换位置、切换出口）一律抛 `AccountBusyFault`（`CONFLICT` 且可重试），不要另写占用错误；取得占用后的每一步都要在 `try` 里，保证抛错也归还；

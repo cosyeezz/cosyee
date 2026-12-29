@@ -200,7 +200,6 @@ describe('GET /api/subagents?cwd= 与 POST /api/tool-profile 的代理类型列�
       workspaces,
       sessions,
       manager,
-      usage: { get: async () => null },
       store,
       previews: {} as HttpDeps['previews'],
       pins: {} as HttpDeps['pins'],

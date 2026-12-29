@@ -228,6 +228,7 @@ describe('replaceAuthFiles', () => {
     fs.mkdirSync(dir);
     const key = { family: 'dsh' as const, id: 'mockaccount' };
     store.accountDb.write([{ op: 'add', family: key.family, account: { id: key.id, label: 'before', dir, createdAt: now } }]);
+    await store.accountDb.directoriesReady();
     const revision = store.accountDb.revision;
     const target = path.join(dir, 'auth');
     fs.writeFileSync(target, 'old');
@@ -483,7 +484,7 @@ describe('Dsh 单账号 SQL 观测和移除', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(db.revision).toBe(revision);
     expect(db.get(key)?.observation?.quota.value).toMatchObject({ wallets: [{ total: 3 }] });
-    expect(acc.list({ probe: false }).list[0]?.quota).toBeNull();
+    expect(acc.walletVisible(db.get(key)!, db.get(key)!.dir!)).toBe(false);
     fs.writeFileSync(file, renderApiKeyCredentials('mock-one'));
     const restored = acc.captureAccount(id);
     expect(restored()).toBe(true);
@@ -597,7 +598,7 @@ describe.each(['codebuddy', 'dsh'] as const)('%s 本地登录观测', (family) =
     const unused = vi.fn((): never => { throw new Error('不应触发外部操作'); });
     const acc = family === 'dsh'
       ? new DshAccounts({ store, now: () => now, resolveDsh: unused, fetch: unused })
-      : new CodeBuddyAccounts({ store, now: () => now, resolveCodeBuddy: unused, spawnAcp: unused, refreshCredits: unused });
+      : new CodeBuddyAccounts({ store, now: () => now, resolveCodeBuddy: unused, spawnAcp: unused, collectBalance: unused });
     dispose.push(() => acc.dispose());
     vi.spyOn(acc, 'list').mockImplementation(unused);
     const observe = (generation = 1, signal = new AbortController().signal) => acc.observeLocalLogin(key.id, generation, signal);
@@ -745,6 +746,7 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
 
   it('未注入新引擎 runTest 时不自建测试进程，直接返回不可用并立即释放占用', async () => {
     const { db, key, id } = registered();
+    await db.directoriesReady();
     const mock = path.join(tmp, 'mock.js');
     const acc = family === 'pi' ? new PiAccounts({
       store, resolvePi: () => ({ rawPath: mock, cliJs: null, pkgRoot: path.join(tmp, 'pkg'), installKind: 'custom' }),
@@ -824,17 +826,19 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
 });
 
 describe('Pi 本地登录观测', () => {
-  function fixture(authType: 'oauth' | 'apiKey' | 'custom' = 'apiKey', identityHash?: string) {
+  async function fixture(authType: 'oauth' | 'apiKey' | 'custom' = 'apiKey', identityHash?: string) {
     const id = 'localpi';
     const key = { family: 'pi' as const, id };
     const dir = path.join(tmp, 'pi', id);
     const provider = authType === 'custom' ? PI_CUSTOM_PROVIDER : 'anthropic';
     const file = path.join(dir, 'auth.json');
     fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'dsh', id), { recursive: true });
     store.accountDb.write([
-      { op: 'add', family: 'pi', account: { id, label: '', createdAt: now, dir, provider, authType, identityHash } },
-      { op: 'add', family: 'dsh', account: { id, label: '', createdAt: now, dir: path.join(tmp, 'dsh', id) } },
+      { op: 'add', family: 'pi', place: 'host', account: { id, label: '', createdAt: now, dir, provider, authType, identityHash } },
+      { op: 'add', family: 'dsh', place: 'host', account: { id, label: '', createdAt: now, dir: path.join(tmp, 'dsh', id) } },
     ]);
+    await store.accountDb.directoriesReady();
     const unused = vi.fn((): never => { throw new Error('unexpected operation'); });
     const acc = new PiAccounts({
       store, now: () => now, resolvePi: unused, spawnHelper: unused, fetchModels: unused, onChanged: unused,
@@ -847,7 +851,7 @@ describe('Pi 本地登录观测', () => {
   }
 
   it.each(['oauth', 'apiKey', 'custom'] as const)('%s 原子登记可信身份和登录，不触发列表、授权、CLI、额度或跨族写', async (kind) => {
-    const { acc, key, file, provider, unused, observe, row } = fixture(kind);
+    const { acc, key, file, provider, unused, observe, row } = await fixture(kind);
     const credential = kind === 'oauth' ? { type: 'oauth', access: 'short', expires: now - 100 } : { type: 'api_key', key: 'private' };
     fs.writeFileSync(file, JSON.stringify({ [provider]: credential }));
     const db = store.accountDb;
@@ -878,7 +882,7 @@ describe('Pi 本地登录观测', () => {
   });
 
   it.each(['apiKey', 'oauth', 'custom'] as const)('%s 同号保留历史，异号只换一代，迟到结果不能回写', async (kind) => {
-    const { key, file, provider, observe, row } = fixture(kind);
+    const { key, file, provider, observe, row } = await fixture(kind);
     const credential = (value: string) => kind === 'oauth' ? { type: 'oauth', accountId: value, access: 'mock' }
       : { type: 'api_key', key: value };
     const save = (value: string) => fs.writeFileSync(file, JSON.stringify({ [provider]: credential(value) }));
@@ -911,7 +915,7 @@ describe('Pi 本地登录观测', () => {
 
   it('无法确定凭据状态就保留原记录，只有确证缺失才登出，保留历史和额度', async () => {
     const identity = piIdentity('anthropic', parseCredential({ type: 'oauth', accountId: 'original', refresh: 'refresh' })).identity!;
-    const { key, file, provider, unused, observe, row } = fixture('oauth', identity);
+    const { key, file, provider, unused, observe, row } = await fixture('oauth', identity);
     const db = store.accountDb;
     db.write([{ op: 'observe', key, generation: 1, value: { at: now, login: { status: 'loggedIn', lastLoginAt: now - 10 }, name: 'history' } }]);
     const before = row().observation!;
@@ -947,7 +951,7 @@ describe('Pi 本地登录观测', () => {
   });
 
   it('进入和提交都检查取消、重登、代次和较新观测，跳过停用与墓碑', async () => {
-    const { acc, key, file, observe, row, unused } = fixture();
+    const { acc, key, file, observe, row, unused } = await fixture();
     const db = store.accountDb;
     fs.writeFileSync(file, '{}');
     const initial = db.revision;
@@ -1005,6 +1009,7 @@ describe('Pi 私有地址和被动观测', () => {
       resolvePi: () => ({ rawPath: path.join(tmp, 'mock'), cliJs: null, pkgRoot: null, installKind: 'custom' }),
     });
     dispose.push(() => acc.dispose());
+    await store.accountDb.directoriesReady();
     const revision = store.accountDb.revision;
     await flows(acc).add({ method: 'apiKey', accountId: key.id, apiKey: 'mock-private-value' });
     expect(store.accountDb.revision).toBe(revision + 1);

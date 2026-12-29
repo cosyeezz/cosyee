@@ -10,7 +10,7 @@
     },
     {
       "file": "server/src/accounts/account-service.ts",
-      "count": 4,
+      "count": 3,
       "reason": "Claude 专用可用性通知仅追踪本族变更；订阅用量和 Kiro 余额共用采集队列，返回值与采样时钟按样本类型区分"
     },
     {
@@ -100,18 +100,13 @@
     },
     {
       "file": "server/src/server.ts",
-      "count": 86,
+      "count": 72,
       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
     },
     {
       "file": "server/src/stops.ts",
       "count": 3,
       "reason": "额度压缩旧快照的绑定格式固定：claude 只读 boundAccount，配置不得指向其他引擎；engine.binding 不接受 Claude，避免恢复时混用两种格式"
-    },
-    {
-      "file": "server/src/usage.ts",
-      "count": 1,
-      "reason": "Codex 主额度组的固定 limitId，非引擎能力"
     },
     {
       "file": "server/src/usageService/normalize.ts",
@@ -189,11 +184,6 @@
       "reason": "按快照账号族匹配五类悬浮卡片与对应的强类型列表，Pi 无额度卡片"
     },
     {
-      "file": "web/src/ui/sidebar/AccountQuota.tsx",
-      "count": 1,
-      "reason": "Codex 原生限额分组名在单组时省略"
-    },
-    {
       "file": "web/src/ui/sidebar/SessionCard.tsx",
       "count": 1,
       "reason": "旧会话卡片省略 Claude 标签，与当前默认账号无关"
@@ -235,14 +225,5 @@
       "reason": "11 处反序列化构造新状态，2 处落盘副本转换，都不是另一个活绑定写入口"
     }
   ],
-  "R6": [
-    {
-      "file": "server/src/accounts/quotaAdvice.ts",
-      "reason": "等块 8c 第二段（二）B1 接入停止时的换号建议"
-    },
-    {
-      "file": "server/src/accounts/quotaService.ts",
-      "reason": "等块 8c 第二段（二）接入服务端额度路由"
-    }
-  ]
+  "R6": []
 }

@@ -2,7 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { mkdir, open, opendir, unlink } from 'node:fs/promises';
-import type { EngineModel, QuotaWindow } from '@cosyee/shared';
+import { quotaRejected, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { fault, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart } from '../../contract.js';
 import { childEnv, locate, Rpc, type Cli, type Json } from '../codex/common/rpc.js';
 import { expand, identityEnv, imageBlock, instructions, isUnattended, type Bridge } from '../codex/common/resources.js';
@@ -283,7 +283,8 @@ export async function blocks(spec: DriverStart, messages: DriverMessage[]) {
   return prompt;
 }
 
-export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc): Promise<QuotaWindow[] | null> {
+export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc, signal?: AbortSignal): Promise<QuotaWindow[] | null> {
+  signal?.throwIfAborted();
   const dir = path.join(a.home, 'log');
   try {
     let name = '';
@@ -300,7 +301,7 @@ export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc): Pro
     const res = await ctx.fetch('http://127.0.0.1:' + port + '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' },
       body: JSON.stringify({ metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' } }),
-      signal: AbortSignal.timeout(4000), redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000), redirect: 'error',
     });
     if (!res.ok || rpc.closed) return null;
     const windows: QuotaWindow[] = [];
@@ -309,7 +310,7 @@ export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc): Pro
       const group = g.displayName ?? '模型';
       const window = b.window || b.bucketId;
       const resetsAt = Date.parse(b.resetTime);
-      windows.push({ id: group + '.' + window, label: group + ' ' + window,
+      windows.push({ id: group + '.' + window, label: group + ' ' + window, ...(quotaRejected(b) && { rejected: true }),
         usedPercent: Number.isFinite(b.remainingFraction) ? Math.max(0, Math.min(100, Math.round((1 - b.remainingFraction) * 100))) : null,
         resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined });
     }

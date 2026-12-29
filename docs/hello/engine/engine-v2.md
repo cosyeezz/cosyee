@@ -1,5 +1,10 @@
 ---
 paths:
+  - server/src/engine/runtime/contextFork.ts
+  - server/src/engine/runtime/forkProgress.ts
+  - server/src/session/coordinator/notesFork.ts
+  - server/src/session/coordinator/notesForkRegistry.ts
+  - server/src/usageService/forkMeter.ts
   - shared/src/engine/contract.ts
   - shared/src/engine/topology.ts
   - server/src/engine/contract.ts
@@ -44,6 +49,8 @@ paths:
 ---
 
 ## 概要
+
+后台独立分叉（内部端口，未启用）：createNotesFork 按 S1 独占登记；contextFork 仅接受同点隔离发送，动作帧立即拒绝。仅累计正文有效增长刷新空闲时限，计量排空独立取消。超时或取消返回受限部分输出，不作候选；迟到用量经 forkMeter 核验原登记与实际请求键，修正不重计。缺发送前隔离或持久证明时禁用。
 
 - 服务外手工脚本在 `server/scripts/`：`picker-try.ts` 调原生选择框，`searchTiming.ts` 由调用方注入 runner 对比宿主与虚拟机的 Git、rg 耗时。`searchTiming.test.ts` 只用假 runner；三者不在服务端 tsconfig 覆盖范围。
 

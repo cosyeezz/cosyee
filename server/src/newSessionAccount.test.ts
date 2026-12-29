@@ -4,6 +4,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerMsg } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
+import { trustedUserInput } from './server.js';
+import type { IncomingMessage } from 'node:http';
 import { DotState } from './state.js';
 import { StateStore } from './workspaces.js';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
@@ -34,6 +36,17 @@ afterEach(async () => {
     vi.unstubAllEnvs();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
+});
+
+it('仅本机有 Origin 且不带 agent 头的 WS 是可信界面，空头也不可信', () => {
+  const origin = 'http://127.0.0.1';
+  const check = (headers: Record<string, string>, remoteAddress = '127.0.0.1') =>
+    trustedUserInput({ headers, socket: { remoteAddress } } as IncomingMessage);
+  expect(check({ origin })).toBe(true);
+  expect(check({ origin, 'x-cosyee-agent-token': '' })).toBe(false);
+  expect(check({ origin, 'x-cosyee-agent-token': 'agent' })).toBe(false);
+  expect(check({})).toBe(false);
+  expect(check({ origin }, '100.64.0.1')).toBe(false);
 });
 
 describe('新会话首条消息指定执行账号', () => {

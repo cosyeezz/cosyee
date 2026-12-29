@@ -87,6 +87,7 @@ async function setup() {
   for (const [id, dir] of Object.entries(dirs)) {
     store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label: id, dir, createdAt: 1 } }]);
   }
+  await store.accountDb.directoriesReady();
   const accounts = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {} });
   cleanups.push(() => accounts.dispose());
   const workspaces = new Workspaces(store);
@@ -109,7 +110,7 @@ async function setup() {
   let port = 0;
   const handler = createHandler({
     port: () => port, version: 'test', webDist: null, store, workspaces, accounts, authToken: token, agentToken,
-    sessions: {}, manager: {}, sessionActivity: {}, usage: { get: async () => null },
+    sessions: {}, manager: {}, sessionActivity: {},
     engineApi: { get registry() { return registry(); }, ownsChat: (id: string) => id === 'live', defaultInventory: inventory },
   } as unknown as HttpDeps);
   const server = http.createServer((req, res) => void handler(req, res));

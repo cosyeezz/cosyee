@@ -15,6 +15,7 @@ export function recordAgyQuotaSnapshot(
     const at = typeof quota.at === 'number' && Number.isFinite(quota.at) ? quota.at : Date.now();
     for (const g of quota.groups) {
       for (const b of g.buckets) {
+        if (b.percent === null) continue;
         const cls = classifyAgyWindow(b.window);
         if (cls.kind === 'scoped' || cls.windowMs === null) continue;
         ledger.snapshot({

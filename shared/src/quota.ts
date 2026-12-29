@@ -5,6 +5,20 @@ import type { AccountFamily, CodeBuddyCredits, DshQuota, KiroBalance, UsageSever
 export const QUOTA_WARNING_PERCENT = 75;
 export const QUOTA_CRITICAL_PERCENT = 90;
 
+const RESET_DRIFT_MS = 30_000;
+export function sameQuotaCycle(a: number, b: number): boolean {
+  return Math.abs(a - b) <= RESET_DRIFT_MS;
+}
+
+export function quotaAllowed(window: Parameters<typeof quotaRejected>[0]): boolean {
+  return !quotaRejected(window) && (window?.status === 'allowed' || window?.status === 'allowed_warning');
+}
+
+/** 只承认上游的明确拒绝，不从颜色或百分比反推。 */
+export function quotaRejected(window: { status?: unknown; severity?: unknown; rejected?: unknown } | null | undefined): boolean {
+  return window?.rejected === true || window?.status === 'rejected' || window?.severity === 'rejected';
+}
+
 /**
  * 唯一额度严重度计算函数（按已用百分比 0–100）。
  * reported 是上游明确给出的状态（如已拒绝请求），只会让颜色更重，不会减轻。
@@ -36,6 +50,65 @@ export function worstQuotaSeverity(windows: readonly { severity?: UsageSeverity 
 
 export function clampQuotaPercent(n: number): number {
   return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+type AdviceWindow = {
+  key: string; resetsAt: number | null; rejected?: boolean; unavailableReason?: QuotaUnavailableReason | null;
+  adviceUntil?: number;
+} & ({ usedPercent: number | null } | { percent: number | null });
+
+function used(w: AdviceWindow) {
+  const n = 'percent' in w ? w.percent : w.usedPercent;
+  return n !== null && Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
+}
+
+export function quotaBlock(w: AdviceWindow) {
+  if (quotaRejected(w)) return '上游拒绝';
+  const n = used(w);
+  return n !== null && clampQuotaPercent(100 - n) === 0 ? '已用尽' : null;
+}
+
+export function liveQuotaWindows<T extends AdviceWindow>(ws: readonly T[], now: number) {
+  return ws.filter(w => (w.adviceUntil === undefined || now < w.adviceUntil)
+    && !w.unavailableReason && !isQuotaWindowExpired(w.resetsAt, now));
+}
+
+function tighter(w: AdviceWindow, other: AdviceWindow) {
+  return (used(w) ?? -1) > (used(other) ?? -1) ||
+    (used(w) === used(other) && (w.resetsAt ?? Infinity) < (other.resetsAt ?? Infinity));
+}
+
+/** 拒绝优先于缺值。看板按选中窗口原值排序，推荐按显示余量取首个瓶颈。 */
+export function decideLiveWindows<T extends AdviceWindow>(live: T[], selected?: readonly T[]) {
+  let lowest: T | null = null;
+  let tightest: T | null = null;
+  let blocked: T | null = null;
+  let incomplete = false;
+  let until = 0;
+  let remain: number | null = null;
+  for (const w of live) {
+    if (quotaBlock(w)) {
+      until = Math.max(until, w.resetsAt ?? Infinity);
+      if (!blocked || (w.rejected && !blocked.rejected) ||
+        (!!w.rejected === !!blocked.rejected && tighter(w, blocked))) blocked = w;
+    }
+    const n = used(w);
+    if (n === null) { incomplete = true; continue; }
+    if (!tightest || tighter(w, tightest)) tightest = w;
+    const left = clampQuotaPercent(100 - n);
+    if (selected ? selected.some(s => s.key === w.key) && (!lowest || tighter(w, lowest))
+      : remain === null || left < remain) {
+      lowest = w;
+      remain = left;
+    }
+  }
+  return { live, lowest: incomplete ? null : lowest, incomplete, tight: blocked ?? (incomplete ? null : tightest),
+    reason: blocked && quotaBlock(blocked), until: blocked && Number.isFinite(until) ? until : null,
+    remain: incomplete ? null : remain, recommend: blocked || incomplete ? null : remain };
+}
+
+export function quotaDecision<T extends AdviceWindow>(ws: readonly T[], now: number) {
+  return decideLiveWindows(liveQuotaWindows(ws, now));
 }
 
 export type UnifiedQuotaWindowKind = 'session' | 'weekly' | 'scoped' | 'monthly' | 'credit' | 'balance';

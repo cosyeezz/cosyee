@@ -307,7 +307,8 @@ describe('PiAccounts', () => {
     const list = acc.list();
     expect(list.list).toHaveLength(1);
     const e = list.list[0]!;
-    expect(e).toMatchObject({ label: '工作', provider: 'anthropic', providerName: 'Anthropic', authType: 'apiKey', plan: null, loggedIn: true, authError: null, active: true, running: 0, quota: null });
+    expect(e).toMatchObject({ label: '工作', provider: 'anthropic', providerName: 'Anthropic', authType: 'apiKey', plan: null, loggedIn: true, authError: null, active: true, running: 0 });
+    expect(e).not.toHaveProperty('quota');
     expect(acc.activeId()).toBe(e.id);
     expect(acc.accountKind(e.id)).toBe('api');
     const stored = store.state.piAccounts.list[0]!;
@@ -646,7 +647,7 @@ describe('PiAccounts', () => {
     db.write([
       { op: 'active', family: 'pi', id: null },
       { op: 'invalidate', key: { family: 'pi', id: first.id } },
-      { op: 'add', family: 'pi', account: { ...first, id, dir, createdAt: first.createdAt + 1 } },
+      { op: 'add', family: 'pi', directoryPlace: 'host', account: { ...first, id, dir, createdAt: first.createdAt + 1 } },
     ]);
     index = new AccountSnapshotIndex(db.snapshot());
     expect(acc.activeId()).toBe(first.id);
@@ -679,7 +680,7 @@ describe('PiAccounts', () => {
     fs.mkdirSync(dupDir, { recursive: true });
     fs.copyFileSync(path.join(first.dir, 'auth.json'), path.join(dupDir, 'auth.json'));
     const credential = fs.readFileSync(path.join(dupDir, 'auth.json'));
-    store.accountDb.write([{ op: 'add', family: 'pi', account: { ...first, id: 'dupdup01', dir: dupDir, createdAt: first.createdAt + 1 } }]);
+    store.accountDb.write([{ op: 'add', family: 'pi', directoryPlace: 'host', account: { ...first, id: 'dupdup01', dir: dupDir, createdAt: first.createdAt + 1 } }]);
     expect(acc.list().list).toHaveLength(2);
     expect(acc.list().duplicates).toBe(1);
     expect(acc.accountFor('dupdup01')).toBeNull();
@@ -742,7 +743,6 @@ describe('Pi 模型强刷权限', () => {
       sessions,
       manager,
       delegateModels: async () => { throw new Error('拒绝的强刷不得调用后端'); },
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,

@@ -4,6 +4,7 @@ import { act, type ReactElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountRow, AccountSnapshot, ServerMsg, SessionSummary } from '@cosyee/shared';
 import { api, socket } from '../core/api';
+import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
 import { accountStore } from '../core/accounts';
 import { MainApp } from './MainApp';
 
@@ -33,7 +34,7 @@ const codex = {
   place: 'host', unifiedQuota: { family: 'codex', windows: [], sampledAt: null, unavailableReason: 'no_data' },
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn', checkedAt: at, expiresAt: null, lastLoginAt: at },
-  family: 'codex', authMode: 'chatgpt', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+  family: 'codex', authMode: 'chatgpt', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null },
 } satisfies AccountRow;
 
 const state = { installed: true, duplicates: 0 };
@@ -109,7 +110,7 @@ beforeEach(() => {
   vi.spyOn(socket, 'send').mockImplementation(() => {});
   vi.spyOn(socket, 'on').mockImplementation((fn) => { listeners.add(fn); return () => { listeners.delete(fn); }; });
   vi.spyOn(api, 'accountSnapshot').mockResolvedValue(snapshot([codex]));
-  vi.spyOn(api, 'usage').mockResolvedValue(null);
+  vi.spyOn(api, 'turnEnd').mockResolvedValue(undefined);
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -218,6 +219,34 @@ describe('服务端明确拒发后恢复原文', () => {
     expect(editor().textContent!.match(/原文/g)).toHaveLength(1);
     expect(editor().textContent).toMatch(/^新草稿/);
     expect(sent()).toHaveLength(1);
+  });
+
+  it.each([99, 100, 101])('后台 %i 条撤回不挤掉当前拒发，直接追加到带引用的草稿', async length => {
+    await open();
+    const quotes = [{ quote: '引用', reply: '回复' }];
+    writeSessionDraft('s2', { text: '已有', quotes });
+    const items = Array.from({ length }, (_, n) => `item${n}!`);
+    for (const id of items) await emit({ t: 'queue.cancelled', sessionId: 's2', id, ok: true, text: id });
+    await enter('待确认');
+    await reject(lastId());
+    expect(editor().textContent).toBe('待确认');
+    expect(readSessionDraft('s2')).toEqual({ text: ['已有', ...items].join('\n'), quotes });
+    await act(async () => shell.sidebar.props.onSelectSession('s2'));
+    expect(editor().textContent).toContain(items[0]);
+    expect(editor().textContent).toContain(items[length - 1]);
+  });
+
+  it('组字时多条拒发在切走后按到达顺序写回', async () => {
+    await open();
+    await enter('甲');
+    const first = lastId();
+    await enter('乙');
+    await act(async () => { editor().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await reject(lastId());
+    await reject(first);
+    await act(async () => shell.sidebar.props.onSelectSession('s2'));
+    expect(readSessionDraft('s1').text).toBe('乙\n甲');
+    expect(editor().textContent).toBe('');
   });
 
   it('引擎接收后即使再收到拒发也不恢复', async () => {

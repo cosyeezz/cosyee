@@ -654,8 +654,10 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     const singleP = h.manager.coordinator.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
     // 随后全局排空启动并取消
     const globalP = h.manager.coordinator.drainSessions({ timeoutMs: 5000 });
+    expect(h.manager.coordinator.state(SID2)).toBe('draining');
     h.manager.coordinator.cancelDrainSessions();
     await globalP;
+    expect(h.manager.coordinator.state(SID2)).toBe('running');
 
     // SID2 恢复正常，SID1 仍处于单会话排空与暂存状态
     expect(s2.r.draining).toBe(false);

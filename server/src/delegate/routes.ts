@@ -27,6 +27,7 @@ export interface RouteDeps {
   accountsForGroup?(group: DelegateAccountGroup): readonly string[];
   /** 某账号类型的默认委派账号 id；没设返回 null / undefined */
   defaultAccountForGroup?(group: DelegateAccountGroup): string | null | undefined;
+  directoryReady?(backend: DelegateBackendId, id: string): Promise<void> | undefined;
   /** 路线 / 账号是不是因额度用完暂时不能用（默认查进程内的额度记忆 delegateQuota；测试可注入） */
   quota?(route: QuotaRouteRef): QuotaBlock | null;
   /** 读某后端某账号的已缓存模型列表（默认调 backend.cachedModels?.(accountId)；测试可注入） */
@@ -86,6 +87,9 @@ export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCan
     return backend.available();
   };
 
+  const defId = deps.defaultAccountForGroup?.(group) ?? null;
+  const preferred = opts?.pinAccount || defId;
+  if (preferred && deps.directoryReady?.(backendId, preferred)) return [];
   const rawIds: readonly string[] = deps.accountsForGroup ? deps.accountsForGroup(group) : ['default'];
   const available: string[] = [];
   const seen = new Set<string>();
@@ -96,7 +100,6 @@ export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCan
   }
   if (!available.length) return [];
 
-  const defId = deps.defaultAccountForGroup?.(group) ?? null;
   let ordered = available;
   if (defId) {
     const idx = available.indexOf(defId);

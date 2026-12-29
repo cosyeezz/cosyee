@@ -277,7 +277,7 @@ export class PiAccounts implements PiAccountSource {
     const hasVm = list.some(a => place(a.id) === 'vm');
     const host = !hasVm || this.installed();
     const enabled = (id: string) => (place(id) === 'vm' || (host && place(id) === 'host')) && !this.deps.store.isAccountDisabled('pi', id);
-    if (active && this.find(active) && enabled(active)) return active;
+    if (active && this.find(active) && (enabled(active) || this.db.get({ family: 'pi', id: active })?.directoryPlace)) return active;
     if (this.readingSnapshotActive) return null;
     if (this.deps.snapshotActiveId) {
       this.readingSnapshotActive = true;
@@ -307,7 +307,7 @@ export class PiAccounts implements PiAccountSource {
     const key = { family: 'pi' as const, id };
     try {
       assertAccountAvailable(this.db, key);
-      const row = this.db.get(key);
+      const row = this.db.readable(key);
       if (!row?.dir || !row.provider || row.family !== key.family || row.id !== id ||
           row.removedAt !== null || (row.disabled && !isTesting('pi', id)) || row.hiddenIdentity !== undefined) return null;
       const { dir, provider, generation } = row;
@@ -352,7 +352,7 @@ export class PiAccounts implements PiAccountSource {
 
   loggedIn(id: string): boolean | null {
     if (typeof id !== 'string' || !ACCOUNT_ID_RE.test(id) || id === 'default') return null;
-    const a = this.db.get({ family: 'pi', id });
+    const a = this.db.readable({ family: 'pi', id });
     if (!a?.dir || !a.provider || a.removedAt !== null || (a.place === 'vm' && !safeGuestDir(a.dir))) return null;
     if (this.authErrorFresh(id)) return false;
     return readPiCredential(a.dir, a.provider) !== null;
@@ -375,7 +375,7 @@ export class PiAccounts implements PiAccountSource {
     const current = () => {
       if (this.disposed || signal.aborted || this.isLoggingIn(id)) return;
       try { assertAccountAvailable(this.db, key); } catch { return; }
-      const row = this.db.get(key);
+      const row = this.db.readable(key);
       if (!row?.dir || !row.provider || row.family !== key.family || row.id !== id || row.generation !== generation ||
           row.disabled || row.hiddenIdentity || row.removedAt !== null || (row.observation?.login.checkedAt ?? -1) >= at) return;
       if (row.place === 'vm' && (this.deps.vmRunning?.() === false || !safeGuestDir(row.dir))) return;
@@ -440,7 +440,7 @@ export class PiAccounts implements PiAccountSource {
   private observeAuth(id: string, status: 'loggedIn' | 'invalid'): boolean {
     if (this.disposed || this.isLoggingIn(id) || !this.find(id)) return false;
     const key = { family: 'pi' as const, id };
-    const row = this.db.get(key);
+    const row = this.db.readable(key);
     if (!row?.dir || !row.provider || row.removedAt !== null) return false;
     const identity = piIdentity(row.provider, readPiCredential(row.dir, row.provider)).identity;
     if (identity && row.identityHash && identity !== row.identityHash) return false;
@@ -573,7 +573,8 @@ export class PiAccounts implements PiAccountSource {
   }
 
   private entryOf(a: PiStoredAccount, activeId: string | null): PiAccountEntry {
-    const unsafe = this.db.placeOf({ family: 'pi', id: a.id }) === 'vm' && !safeGuestDir(a.dir);
+    const row = this.db.get({ family: 'pi', id: a.id });
+    const unsafe = !row?.place || !!row.directoryPlace || (row.place === 'vm' && !safeGuestDir(a.dir));
     const cred = unsafe ? null : readPiCredential(a.dir, a.provider);
     const authError = this.authErrorFresh(a.id) ? (this.authErrors.get(a.id) ?? null) : null;
     const { email } = piIdentity(a.provider, cred);
@@ -584,12 +585,11 @@ export class PiAccounts implements PiAccountSource {
       providerName: providerName(a.provider, a.baseUrl),
       authType: a.authType,
       plan: planOf(a.provider, a.authType),
-      loggedIn: cred !== null && !authError,
-      authError: cred === null ? '凭据文件不见了，请重新登录' : authError,
+      loggedIn: row?.directoryPlace ? row.observation?.login.status === 'loggedIn' : cred !== null && !authError,
+      authError: row?.directoryPlace ? null : cred === null ? '凭据文件不见了，请重新登录' : authError,
       active: a.id === activeId,
       running: this.running(a.id),
       email,
-      quota: null,
     };
   }
 
@@ -655,6 +655,8 @@ export class PiAccounts implements PiAccountSource {
       if (this.deps.store.isAccountDisabled('pi', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
+      const problem = this.db.directoryProblem({ family: 'pi', id });
+      if (problem) throw new HttpError(problem.code, problem.error);
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (!readPiCredential(a.dir, a.provider)) throw new HttpError(400, '该账号还没有登录');
       if (this.s.active === id) return;
@@ -682,7 +684,7 @@ export class PiAccounts implements PiAccountSource {
     if (this.inUse(id)) throw new HttpError(409, '该账号有任务正在执行，请等它们结束后再移除');
     const family = 'pi' as const;
     const next = this.s.active === id
-      ? this.s.list.find((a) => a.id !== id && !this.deps.store.isAccountDisabled(family, a.id) && !this.authErrorFresh(a.id) && readPiCredential(a.dir, a.provider))
+      ? this.s.list.find((a) => a.id !== id && !this.deps.store.isAccountDisabled(family, a.id) && this.db.placeOf({ family, id: a.id }) && !this.authErrorFresh(a.id) && readPiCredential(a.dir, a.provider))
       : undefined;
     const at = this.now();
     if (this.isLoggingIn(id) || this.inUse(id)) throw new HttpError(409, '该账号正在使用');

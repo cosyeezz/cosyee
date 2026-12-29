@@ -23,11 +23,6 @@ import { KiroVmLogin, type KiroVmLoginBridge } from './vmLogin.js';
 import { delegateQuota } from '../delegate/quota.js';
 
 type RuntimeTarget = { id: string; generation: number };
-type BalanceSlot = {
-  generation: number | undefined;
-  sample: { value: KiroBalance; fetchedAt: number; epoch: number } | null;
-  failed: boolean;
-};
 type ConfigObservation = { dir: string; generation: number; legacy: boolean | undefined; at: number };
 type ConfirmedCredential = Exclude<KiroCredentialState, 'unknown'>;
 type CredentialObservation = {
@@ -88,16 +83,14 @@ export class KiroService {
   private epoch = 0;
   private disposed = false;
   private readonly unsubscribeProxy: () => void;
-  /** 最近成功样本保留原时间；只有最新发起的查询有权更新该账号的当前状态。 */
-  private readonly balances = new Map<string, BalanceSlot>();
-  private readonly balanceNow: () => number;
+  private readonly now: () => number;
   private credsLoading: Promise<void> | null = null;
   private readonly loadingTargets = new Map<string, { dir: string; generation: number }>();
   private readonly credsTtlMs: number;
 
   constructor(opts: KiroServiceOptions) {
     this.accounts = opts.accounts;
-    this.balanceNow = opts.proxy?.now ?? (() => Date.now());
+    this.now = opts.proxy?.now ?? (() => Date.now());
     this.credsTtlMs = Math.min(opts.credentialsTtlMs ?? 30_000, OBSERVATION_TTL_MS);
     this.engine = new KiroEngine({
       ...opts.engine,
@@ -231,7 +224,6 @@ export class KiroService {
   }
 
   private forgetRuntime(id: string): void {
-    this.balances.delete(id);
     this.forgetObservation(id);
     this.scheduleExpiry();
   }
@@ -412,7 +404,7 @@ export class KiroService {
   }
 
   private hostAccounts() {
-    return this.accounts.listKiroAccounts().filter(a => !this.isolated(a.dir) && (!this.accounts.placeOf || this.accounts.placeOf(a.id) === 'host'));
+    return this.accounts.listKiroAccounts().filter(a => (!this.accounts.placeOf || this.accounts.placeOf(a.id) === 'host') && !this.isolated(a.dir));
   }
 
   /** 管理门面只查询导入来源，不探测组件或服务。 */
@@ -465,9 +457,9 @@ export class KiroService {
 
   /** 账号登记的运行位置；没选或与目录不一致时报错 */
   private placeFor(id: string, dir: string): 'host' | 'vm' {
-    const actual = this.isolated(dir) ? 'vm' : 'host';
-    const place = this.accounts.placeOf ? this.accounts.placeOf(id) : actual;
+    const place = this.accounts.placeOf?.(id);
     if (place === null) throw new HttpError(409, '请先选择运行位置');
+    const actual = this.isolated(dir) ? 'vm' : 'host';
     if (place !== undefined && place !== actual) throw new HttpError(409, PLACE_MISMATCH);
     return actual;
   }
@@ -536,69 +528,26 @@ export class KiroService {
     return handle;
   }
 
-  private balanceGeneration(id: string): number | undefined | null {
-    if (this.disposed || this.isLoggingIn(id)) return null;
-    // undefined 仅用于没有代次钩子的旧调用方；已接入时查不到有效代次一律拒绝。
-    return this.accounts.generation ? this.accounts.generation(id) ?? null : undefined;
-  }
-
-  async balance(accountId: string): Promise<KiroBalance> {
+  /** 仅供账号采集器发起原始请求；不持有样本，也不启动代理。 */
+  async probeBalance(id: string, signal: AbortSignal, manual: boolean, expectedDir: string): Promise<KiroBalance> {
     this.assertHost();
-    this.assertNetwork(accountId);
-    const generation = this.balanceGeneration(accountId);
-    if (generation === null) throw new HttpError(409, '账号状态已变化');
-    const previous = this.balances.get(accountId);
-    const slot: BalanceSlot = previous && previous.generation === generation
-      ? { ...previous } : { generation, sample: null, failed: false };
-    this.balances.set(accountId, slot);
-    const startedAt = this.balanceNow();
+    this.assertNetwork(id);
+    const started = this.now();
     const epoch = this.epoch;
-    const ready = this.proxy.serviceState().proxy === 'ready' && this.proxy.isRunning();
-    let value: KiroBalance;
-    try {
-      const dir = this.accounts.existingKiroDir(accountId);
-      value = await this.admin.balance(dir, accountId);
-    } finally {
-      // 槽位按请求替换；过时的成功或失败都不能改变后发请求的结果。
-      slot.failed = true;
-      if (this.balances.get(accountId) !== slot || this.balanceGeneration(accountId) !== generation) {
+    const generation = !this.disposed && this.accounts.generation?.(id);
+    const check = () => {
+      signal.throwIfAborted();
+      const now = this.now();
+      if (!generation || this.disposed || this.isLoggingIn(id) || epoch !== this.epoch
+          || this.accounts.generation?.(id) !== generation || this.accounts.existingKiroDir(id) !== expectedDir
+          || !Number.isSafeInteger(now) || now < started || now - started >= OBSERVATION_TTL_MS) {
         throw new HttpError(409, '账号状态已变化');
       }
-    }
-    const fetchedAt = this.balanceNow();
-    if ((ready && (this.epoch !== epoch || this.proxy.serviceState().proxy !== 'ready' || !this.proxy.isRunning()))
-      || !Number.isSafeInteger(startedAt) || startedAt <= 0 || !Number.isSafeInteger(fetchedAt)
-      || fetchedAt < startedAt || fetchedAt - startedAt >= OBSERVATION_TTL_MS
-      || (slot.sample && fetchedAt < slot.sample.fetchedAt)) throw new HttpError(409, '账号状态已变化');
-    // 按需启动前无法确认代理轮次，保留原直接查询和历史，不能当作同轮快照。
-    const { subscription, used, limit, resetsAt } = value;
-    slot.sample = { value: { subscription, used, limit, resetsAt }, fetchedAt, epoch };
-    slot.failed = !ready;
+    };
+    check();
+    const value = await this.admin.probeBalance(expectedDir, id, signal, manual, check);
+    check();
     return value;
-  }
-
-  /** 读取最近一次成功查询到的余额缓存（不发起远端请求） */
-  cachedBalance(accountId: string): KiroBalance | null {
-    const slot = this.balances.get(accountId);
-    return slot?.sample && this.balanceGeneration(accountId) === slot.generation ? { ...slot.sample.value } : null;
-  }
-
-  /** 只核对目标代次、代理内存态与原采样时间，不补查余额或续期。 */
-  currentBalance(id: string): { value: KiroBalance; fetchedAt: number } | null {
-    const slot = this.balances.get(id);
-    if (!slot?.sample || slot.failed || this.disposed || slot.generation === undefined
-      || !Number.isSafeInteger(slot.generation) || slot.generation < 1) return null;
-    const { value, fetchedAt, epoch } = slot.sample;
-    const now = this.balanceNow();
-    if (!Number.isSafeInteger(now) || now < fetchedAt || now - fetchedAt >= OBSERVATION_TTL_MS
-      || (value.resetsAt !== null && (!Number.isSafeInteger(value.resetsAt) || value.resetsAt <= now))
-      || epoch !== this.epoch || this.proxy.serviceState().proxy !== 'ready' || !this.proxy.isRunning()) return null;
-    try {
-      if (this.balanceGeneration(id) !== slot.generation) return null;
-    } catch {
-      return null;
-    }
-    return { value: { ...value }, fetchedAt };
   }
 
   /** 内置 kiro.rs 服务的管理页面地址与密钥（按需启动服务并等就绪）；全部账号共用一个管理页面 */
@@ -651,7 +600,6 @@ export class KiroService {
     this.invalidateCredentials();
     this.configs.clear();
     this.configDeadlines.clear();
-    this.balances.clear();
     delegateQuota.unsetKiroRefresher(this.refreshCredsForQuota);
     for (const attempt of this.attempts) void attempt.cancel();
     this.engine.dispose();

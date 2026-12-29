@@ -42,6 +42,7 @@ export interface PersistedState {
   workspaces: Workspace[];
   current: string | null;
   unread: Record<string, true>;
+  handoffNotice?: Record<string, string>;
   /** 上次选的模型与思考强度（全局），新会话与未改过配置的会话沿用 */
   defaults: SessionConfig | null;
   /** 按主会话账号 id 记住的最后一次模型配置（模型 + 思考强度）：新会话草稿切到该账号时自动选回 */
@@ -897,6 +898,9 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   if (o.unread && typeof o.unread === 'object') {
     for (const [k, v] of Object.entries(o.unread as Record<string, unknown>)) if (v) s.unread[k] = true;
   }
+  if (isPlainObj(o.handoffNotice)) {
+    s.handoffNotice = Object.fromEntries(Object.entries(o.handoffNotice).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+  }
   const d = o.defaults as Record<string, unknown> | undefined;
   if (d && typeof d.model === 'string' && /^[A-Za-z0-9._\[\]-]{1,100}$/.test(d.model) && isMainEffort(d.engine === 'codex' ? 'codex' : 'claude', d.effort)) {
     s.defaults = { model: d.model, effort: d.effort as Effort };
@@ -1626,7 +1630,7 @@ export class StateStore {
     const has = (map: Record<string, unknown> | undefined): boolean =>
       !!map && Object.prototype.hasOwnProperty.call(map, id);
     return (
-      has(st.unread) ||
+      has(st.unread) || has(st.handoffNotice) ||
       has(st.pinned) ||
       has(st.autoPinned) ||
       has(st.replies) ||
@@ -1649,6 +1653,7 @@ export class StateStore {
       }
     };
     drop(st.unread);
+    drop(st.handoffNotice);
     drop(st.pinned);
     drop(st.autoPinned);
     drop(st.deleted);

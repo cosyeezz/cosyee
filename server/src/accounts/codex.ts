@@ -19,6 +19,7 @@ import { EngineFault, type DriverProcess } from '../engine/contract.js';
 import { codexAccountsRoot, codexDefaultAccountHome, pathKey } from '../paths.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import type { AccountChange } from './database.js';
+import { quotaBinding } from './quota-binding.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { codexAccountArgs, codexAccountEnv, ensureCodexHome } from './codex-env.js';
@@ -42,6 +43,7 @@ import {
   ResetProbeScheduler,
   TEST_TIMEOUT_MS,
   codexQuotaToSnapshot,
+  readResetSample,
   readResetProbeEnabled,
   toLastTest,
   writeResetProbeEnabled,
@@ -282,8 +284,8 @@ export class CodexAccounts implements CodexAccountSource {
     this.resetProbe = new ResetProbeScheduler<AccountTestResult & { quota?: CodexQuota | null }>({
       testAccount: (id, manual) => this.runTestAccount(id, false, undefined, manual),
       paused: id => this.vmStopped(id),
-      readWindow: async (id) => {
-        const q = await this.refreshQuotaNow(id);
+      readWindow: async (id, alive) => {
+        const q = await this.refreshQuotaNow(id, false, undefined, alive);
         return codexQuotaToSnapshot(q, this.now());
       },
       getCachedWindow: (id) => codexQuotaToSnapshot(this.observedQuota(id), this.now()),
@@ -367,7 +369,7 @@ export class CodexAccounts implements CodexAccountSource {
     const id = this.s.active;
     if (id && this.find(id) && !this.deps.store.isAccountDisabled('codex', id)) {
       const place = this.deps.store.accountDb.placeOf({ family: 'codex', id });
-      if (place === 'vm' || (host && place === 'host')) return id;
+      if (place === 'vm' || (host && place === 'host') || this.deps.store.accountDb.get({ family: 'codex', id })?.directoryPlace) return id;
     }
     if (host && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('codex', DEFAULT_ID)
       && this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host') return DEFAULT_ID;
@@ -388,13 +390,13 @@ export class CodexAccounts implements CodexAccountSource {
   accountFor(id: string): CodexAccountRef | null {
     if (id === DEFAULT_ID) return this.defaultRef();
     const a = this.find(id);
-    if (!a) return null;
+    if (!a || !this.deps.store.accountDb.placeOf({ family: 'codex', id })) return null;
     return { id: a.id, dir: a.dir, label: a.label };
   }
 
   private dirForMeta(id: string): string | null {
     if (id === DEFAULT_ID) return this.defaultHomeFn();
-    return this.find(id)?.dir ?? null;
+    return this.deps.store.accountDb.readable({ family: 'codex', id })?.dir ?? null;
   }
 
   private cacheValid(c: ProbeCache): boolean {
@@ -540,7 +542,7 @@ export class CodexAccounts implements CodexAccountSource {
 
   private available(id: string, generation?: number, manual = false) {
     if (this.disposed || this.isLoggingIn(id) || !ACCOUNT_ID_RE.test(id)) return;
-    const row = this.deps.store.accountDb.get({ family: 'codex', id });
+    const row = this.deps.store.accountDb.readable({ family: 'codex', id });
     if (!row || row.removedAt !== null || (!manual && row.disabled) || row.hiddenIdentity) return;
     if (generation === undefined || row.generation === generation) return row;
   }
@@ -749,13 +751,15 @@ export class CodexAccounts implements CodexAccountSource {
     if (row.observation?.email && row.observation.email.toLowerCase() !== meta?.email?.toLowerCase()) return;
     if (row.observation?.quota.value && !row.identityHash && !prev?.identityHash) return;
     const base = (row.observation?.quota.value as CodexQuota | null | undefined) ?? null;
-    const merged = mergeCodexQuota(base, raw, at);
+    const binding = quotaBinding({ ...row, dir });
+    const merged = queriedAt === undefined ? mergeCodexQuota(base, raw, at) : parseCodexRateLimits(raw, at);
     if (!merged || merged === base) return;
     const current = this.taskIdentity(accountId, false);
     if (!current || current.dir !== dir || current.generation !== row.generation || current.local !== identityHash) return;
     this.deps.store.accountDb.write([{
       op: 'observe', key: { family: 'codex', id: accountId }, generation: row.generation,
       value: {
+        quotaBinding: queriedAt !== undefined ? binding : row.observation?.quotaBinding && row.observation.quotaBinding !== binding ? null : undefined,
         at, quota: merged, partialQuota: queriedAt === undefined, planType: merged.planType ?? undefined, plan: merged.planType ?? undefined,
         login: { status: 'loggedIn' }, email: prev?.email ?? meta?.email ?? undefined,
         authMode: prev?.authMode ?? meta?.authMode ?? 'chatgpt',
@@ -804,6 +808,7 @@ export class CodexAccounts implements CodexAccountSource {
   ): Promise<boolean> {
     if (this.disposed || (!this.deps.readAccount && !this.deps.readRateLimits)) return Promise.resolve(false);
     const vm = this.isVmAccount(acc.id);
+    const started = Date.now();
     if (vm ? this.deps.vmRunning?.() === false : this.deps.hostBlocked?.(acc.id)) return Promise.resolve(false);
     const row = target ?? this.available(acc.id);
     if (!row || signal?.aborted) return Promise.resolve(false);
@@ -823,9 +828,14 @@ export class CodexAccounts implements CodexAccountSource {
     if ((!info && !vm) || !this.available(acc.id, row.generation)) return Promise.resolve(false);
     const use = acquireAccountUse(this.deps.store.accountDb, { family: 'codex', id: acc.id }, 'collection');
     if (!use) return Promise.resolve(false);
+    // 从检查虚拟机状态起只给一次预算，账号、额度和客体内的 RPC 共用取消信号。
+    const deadline = vm && needQuota ? new AbortController() : undefined;
+    const timer = deadline && setTimeout(() => deadline.abort(), Math.max(0, 20_000 - (Date.now() - started)));
+    if (deadline) signal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
     const p = this.doProbe(info?.execPath ?? '', acc, needAccount, needQuota, row.generation, signal, target?.meta)
       .catch(() => false)
       .finally(() => {
+        clearTimeout(timer);
         use.release();
         if (this.probing.get(acc.id)?.promise === p) this.probing.delete(acc.id);
       });
@@ -855,7 +865,8 @@ export class CodexAccounts implements CodexAccountSource {
     const floor = this.probeFloor(initial.observation);
     const at = needQuota && floor > now ? floor + 1 : now;
     const current = () => !signal?.aborted && this.available(acc.id, generation);
-    const sample: ObservationSample = { at };
+    const binding = quotaBinding({ ...initial, dir: acc.dir });
+    const sample: ObservationSample = { at, quotaBinding: binding };
     let loggedIn = prev?.loggedIn ?? Boolean(meta?.authMode);
     let email = meta?.email ?? prev?.email ?? null;
     let authMode = meta?.authMode ?? prev?.authMode ?? null;
@@ -920,6 +931,7 @@ export class CodexAccounts implements CodexAccountSource {
     const revision = db.revision;
     const row = current();
     if (!row || (acc.id !== DEFAULT_ID && row.dir !== acc.dir)) return false;
+    if (sample.quota && binding !== quotaBinding({ ...row, dir: acc.dir })) return false;
     if (acc.id === DEFAULT_ID && row.identityHash && identityHash !== row.identityHash) return false;
     const old = row.observation;
     if (this.probeFloor(old) > at || old?.quota.checkedAt === at) return false;
@@ -974,6 +986,13 @@ export class CodexAccounts implements CodexAccountSource {
       vm: boolean;
       entry: CodexAccountEntry;
     } => {
+      const row = stored && this.deps.store.accountDb.get({ family: 'codex', id });
+      if (row?.directoryPlace) return {
+        idx: 0, createdAt: row.createdAt, hash: row.identityHash ?? null, vm: row.place === 'vm',
+        entry: { id, label, plan: row.observation?.plan ?? null, planType: row.observation?.plan ?? null,
+          loggedIn: row.observation?.login.status === 'loggedIn', active: id === active, isDefault,
+          running: this.deps.running?.(id) ?? 0, email: null, authMode: null },
+      };
       const c = this.cached(id);
       const meta = this.readLocalMeta(id);
       let loggedIn: boolean | null;
@@ -990,7 +1009,6 @@ export class CodexAccounts implements CodexAccountSource {
       const authMode = c?.authMode ?? meta?.authMode ?? null;
       const email = c?.email ?? meta?.email ?? null;
       const vm = !isDefault && this.isVmAccount(id);
-      const quota = authMode === 'apiKey' || loggedIn === false ? null : this.observedQuota(id, meta);
       return {
         idx: 0,
         createdAt: stored?.createdAt ?? 0,
@@ -1006,7 +1024,6 @@ export class CodexAccounts implements CodexAccountSource {
           email,
           authMode,
           planType,
-          quota,
         },
       };
     };
@@ -1054,7 +1071,7 @@ export class CodexAccounts implements CodexAccountSource {
         void this.triggerProbe(def, refresh);
       }
       for (const a of this.s.list) {
-        if ((host || this.isVmAccount(a.id)) && (hasCodexAuthFile(a.dir) || refresh)) {
+        if (this.deps.store.accountDb.placeOf({ family: 'codex', id: a.id }) && (host || this.isVmAccount(a.id)) && (hasCodexAuthFile(a.dir) || refresh)) {
           void this.triggerProbe({ id: a.id, dir: a.dir, label: a.label }, refresh);
         }
       }
@@ -1122,6 +1139,8 @@ export class CodexAccounts implements CodexAccountSource {
       }
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
+      const problem = this.deps.store.accountDb.directoryProblem({ family: 'codex', id });
+      if (problem) throw new HttpError(problem.code, problem.error);
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (!hasCodexAuthFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
       if (this.s.active === id) return;
@@ -1698,18 +1717,27 @@ export class CodexAccounts implements CodexAccountSource {
 
   // ───────────── 连通性测试与重置探测 ─────────────
 
-  private async refreshQuotaNow(id: string, manual = false, caller?: AbortSignal): Promise<CodexQuota | null> {
+  private async refreshQuotaNow(id: string, manual = false, caller?: AbortSignal, alive?: () => boolean): Promise<CodexQuota | null> {
     const target = this.snapshotTarget(id);
     if (!target || !this.deps.readRateLimits || this.vmStopped(id)) return null;
     const current = this.captureAccount(id);
     if (!current()) return null;
     const { generation } = target;
     const before = this.available(id, generation)?.observation?.quota.fullAt ?? -1;
-    const run = (signal: AbortSignal) => current() ? this.refreshSnapshot(id, generation, signal) : Promise.resolve(false);
-    const ok = await this.quotaRunner?.(id, generation, manual, run, caller);
-    if (!ok || !current() || this.vmStopped(id)) return null;
-    const saved = this.available(id, generation)?.observation?.quota;
-    return saved?.status === 'ok' && (saved.fullAt ?? -1) > before ? this.observedQuota(id) : null;
+    const runner = this.quotaRunner;
+    if (!runner) return null;
+    const valid = () => !caller?.aborted && (!alive || alive()) && current() && !this.vmStopped(id);
+    const request = (started?: () => void) => runner(id, generation, manual, async signal => {
+      started?.();
+      return valid() && this.refreshSnapshot(id, generation, signal);
+    }, caller);
+    const sample = () => {
+      const saved = this.available(id, generation)?.observation?.quota;
+      if ((saved?.fullAt ?? -1) <= before) return undefined;
+      return saved?.status === 'ok' ? this.observedQuota(id) : null;
+    };
+    if (alive) return readResetSample(request, valid, sample);
+    return await request() && valid() ? sample() ?? null : null;
   }
 
   /** 一次性连通性测试（支持订阅与 API Key，disabled 允许，同账号并发去重） */
@@ -1780,6 +1808,7 @@ export class CodexAccounts implements CodexAccountSource {
     signal?: AbortSignal,
   ): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
     const startMs = this.now();
+    const binding = quotaBinding({ family: 'codex', id: acc.id, dir: acc.dir });
     if (!current()) throw new HttpError(409, '测试已失效');
     if (!this.deps.runTest) {
       return {
@@ -1798,10 +1827,10 @@ export class CodexAccounts implements CodexAccountSource {
       let freshQuota: CodexQuota | null = res.quota ?? null;
       if (res.quota) {
         const row = isSub && this.available(acc.id, generation);
-        if (row && (row.observation?.quota.checkedAt ?? -1) < startMs) {
+        if (row && binding === quotaBinding({ ...row, dir: acc.dir }) && (row.observation?.quota.checkedAt ?? -1) < startMs) {
           this.deps.store.accountDb.write([{
             op: 'observe', key: { family: 'codex', id: acc.id }, generation,
-            value: { at: this.now(), quota: res.quota },
+            value: { at: this.now(), quota: res.quota, quotaBinding: binding },
           }]);
         }
       } else if (manual && res.ok && isSub && this.deps.readRateLimits && current()) {

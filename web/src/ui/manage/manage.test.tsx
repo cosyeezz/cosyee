@@ -1755,6 +1755,17 @@ describe('登录归属与输入契约', () => {
     expect(bodyText()).not.toContain('虚拟机与网络不可用');
     expect(bodyText()).toContain(view.nodes[0]!.name);
   });
+  it.each([true, false])('存在过期窗口时不回显缓存百分比，无窗口仍显示摘要：%s', async expired => {
+    const base = createMockManageClient('default');
+    await mountWithClient({ ...base, getAccountDisplayMeta: () => ({
+      summary: { kind: 'pct', left: 58, tone: 'ok' },
+      quotaWindows: expired ? [{ key: '5h', label: '5h', usedPercent: 42, resetsAt: Date.now() - 1000 }] : [],
+    }) });
+    const row = document.querySelector('[data-row="default"]')!;
+    const head = row.querySelector<HTMLElement>('.cz-am-row__head')!;
+    if (head.getAttribute('aria-expanded') === 'true') await act(async () => head.click());
+    expect(row.querySelector('.cz-am-pct')?.textContent).toBe(expired ? '—' : '58%');
+  });
   it.each([['critical', 'danger'], ['warning', 'warn']] as const)('42%% %s 折叠数字与条颜色一致', async (reported, tone) => {
     const base = createMockManageClient('default');
     await mountWithClient({ ...base, getAccountDisplayMeta: () => ({ quotaWindows: [{ key: '5h', label: '5h', usedPercent: 42, reported, rejected: reported === 'critical', resetsAt: null }] }) });

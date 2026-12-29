@@ -385,6 +385,21 @@ export class Store {
       AND CASE WHEN json_valid(item) THEN json_extract(item,'$.meta.external')=1 OR json_extract(item,'$.source')='peer'
         OR (json_extract(item,'$.source')='system' AND json_extract(item,'$.meta.auto')=1) ELSE 0 END LIMIT 1`).get(s);
   }
+  /** 只在启动扫描；不把压缩记录当作普通队列输入。分页释放读游标后才交给恢复方。 */
+  *compactWorkSessions() {
+    let after = '';
+    for (;;) {
+      const rows = this.sql(`SELECT s FROM compactions WHERE s > ? AND CASE WHEN json_valid(data) THEN
+        json_extract(data,'$.stage')='inject' AND json_extract(data,'$.origin') IN ('manual','request','threshold')
+        AND (json_type(data,'$.work') IS NULL OR json_type(data,'$.work')='object')
+        AND json_type(data,'$.terminalClaimed') IS NULL END
+        ORDER BY s LIMIT 128`).all(after);
+      for (const row of rows) yield String(row.s);
+      if (rows.length < 128) return;
+      after = String(rows[rows.length - 1].s);
+    }
+  }
+
   pendingSessions() {
     return this.sql('SELECT s FROM inputs WHERE item IS NOT NULL UNION SELECT s FROM openings').all().map(row => String(row.s));
   }

@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, snippetShell, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type Effort, type HandoffChoice, type UsageInfo, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
+import { EXEC_CODE_LIMIT, ISSUE_LAYERS, SKILL_MODES, snippetShell, type AuxiliaryModelsState, type AuxiliaryTranslateRuntime, type CollabInfo, type CollabPeersResponse, type CollabSettings, type KiroTailnetAccess, type ExecStreamMsg, type Bootstrap, type BrowserPickResult, DELEGATE_BACKEND_IDS, isDelegateBackendId, type DelegateBackendId, type SubagentState, type LedgerBackend, type LedgerSummaryRange, type LedgerWindowKind, type SessionSummary, type SkillMode, type SkillOptSessionRef, type SpeechSettingsPatch, type SpeechTestOptions, type ToolProfilePatch, type ToolStats, type RecentCalls, type CompactStats, type PreviewInfo, type PriceTable, type Effort, type HandoffChoice, type CliModelList, type DelegateModelList, type VideoErrorCode, type VideoSettings, type EvolveApplyInput, type EvolveReportInput, type IssueLayer, type IssueStatus } from '@cosyee/shared';
 import type { CheckinService } from './checkin/index.js';
 import { mailAttachmentDisposition, type MailRouting, type MailService } from './mail/index.js';
 import type { AddressService } from './address/index.js';
@@ -153,7 +153,7 @@ export interface HttpDeps {
   /** CodeBuddy 网关的共享 key 与内网开关 */
   codebuddyKeys?: GatewayKeyStore;
   /** 额度：传 session 时取该会话所用账号的额度，否则取当前账号的；传 engine 时优先按指定引擎解析（用于未落盘草稿） */
-  usage: { get(mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, account?: string | null, engine?: EngineId | null): Promise<UsageInfo | null> };
+  turnEnd?(session: string): void;
   /** CLI 报告的可用模型（模型菜单用）；账号解析同 usage。不传 = 返回 null（旧测试） */
   cliModels?: { get(refresh: boolean, session?: string | null, account?: string | null): Promise<CliModelList | null> };
   /** 委派后端的可用模型；不传则 GET /api/delegate/models 返回 404（旧测试） */
@@ -2548,8 +2548,8 @@ export function createHandler(deps: HttpDeps) {
       const scheduleEnv = !env && deps.scheduler ? parseScheduleEnvelope(raw) : null;
       const from = env?.from ?? scheduleEnv?.from;
       if (!from) throw new HttpError(400, '邮件格式无效');
-      const allowed = await verifyMailSource(req.socket.remoteAddress, from, deps.collabPeers);
-      if (!allowed) throw new HttpError(403, '来源机器 IP 校验未通过');
+      const verifiedPeer = await verifyMailSource(req.socket.remoteAddress, from, deps.collabPeers);
+      if (!verifiedPeer) throw new HttpError(403, '来源机器 IP 校验未通过');
       if (env?.type.startsWith('vault.')) {
         if (!deps.vault) throw new HttpError(403, '未启用 vault 来源核对');
         const whoisOk = await deps.vault.verifyMailWhois(req.socket.remoteAddress);
@@ -2557,7 +2557,7 @@ export function createHandler(deps: HttpDeps) {
       }
       const out = scheduleEnv
         ? receiveScheduleEnvelope(deps.collabMailbox, scheduleEnv)
-        : deps.collabMailbox.receive(env!);
+        : deps.collabMailbox.receive(env!, verifiedPeer);
       return sendJson(res, 200, out.dup ? { ok: true, dup: true } : { ok: true });
     }
     if (method === 'GET' && p === '/api/collab/peers') {
@@ -3001,13 +3001,13 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.store.hasSessionState(id) && !deps.sessionStore?.has(id)) return false;
       return !(await deps.sessions.locate(id, cwd));
     };
-    const membership = (id: string, cwd: string) => {
+    const membership = (id: string, cwd: string, stage = !!deps.store.getSkillOptSession(id)) => {
       deps.manager.changes.structure(cwd);
       deps.manager.changes.scope('deleted');
-      if (deps.store.getSkillOptSession(id)) deps.manager.changes.scope('stage');
+      if (stage) deps.manager.changes.scope('stage');
     };
-    const purged = (id: string, cwd: string) => {
-      membership(id, cwd);
+    const purged = (id: string, cwd: string, stage: boolean) => {
+      membership(id, cwd, stage);
       deps.manager.forgetSession?.(id, { notify: false });
     };
     const clearGhostSession = (id: string, cwd: string): void => {
@@ -3068,7 +3068,7 @@ export function createHandler(deps: HttpDeps) {
         (sid, cwd) => deps.sessions.locate(sid, cwd),
         purged,
       );
-      return sendJson(res, 200, { purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
+      return sendJson(res, 200, { purgedIds: r.purged, purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/(pin|unpin|delete|restore|purge)$/.exec(p))) {
@@ -3084,8 +3084,18 @@ export function createHandler(deps: HttpDeps) {
         deps.trash.restore(id, membership);
         return sendJson(res, 200, { ok: true });
       } else if (action === 'purge') {
-        await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), purged);
-        return sendJson(res, 200, { ok: true });
+        const purgedIds: string[] = [];
+        try {
+          await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid, cwd, stage) => {
+            purgedIds.push(sid);
+            purged(sid, cwd, stage);
+          });
+        } catch (e) {
+          if (!purgedIds.length) throw e;
+          // 关联组按来源顺序清理，后续失败不撤销已完成的成员。
+          return sendJson(res, e instanceof HttpError ? e.status : 500, { error: e instanceof Error ? e.message : String(e), purgedIds });
+        }
+        return sendJson(res, 200, { ok: true, purgedIds });
       } else {
         const cwd = needCwd(body.cwd);
         const row = await deps.sessions.get(id, cwd);
@@ -3329,6 +3339,10 @@ export function createHandler(deps: HttpDeps) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
+      if (method === 'DELETE' && q.get('dismiss') === '1') {
+        deps.manager.handoffs.clearLostHandoff(id, true);
+        return sendJson(res, 200, { ok: true });
+      }
       if (method === 'DELETE') return sendJson(res, 200, { ok: true, cancelled: deps.manager.cancelHandoff(id) });
       const body = await readJson(req);
       const engine = deps.manager.engineIdOf(id);
@@ -3419,6 +3433,16 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && p === '/api/git') return sendJson(res, 200, { branch: await gitBranch(needCwd(q.get('cwd'))) });
 
+    if (method === 'POST' && p === '/api/accounts/turn-end') {
+      if (!fromLocal(req) || (req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '仅允许本机界面会话通知轮末');
+      }
+      const body = await readJson(req, 4096, true);
+      if (q.size || Object.keys(body).length !== 1 || !isSafeId(body.session)) throw new HttpError(400, '只接受会话编号');
+      if (!deps.turnEnd) throw new HttpError(503, '账号快照暂不可用');
+      deps.turnEnd(body.session);
+      return sendJson(res, 202, {});
+    }
     if ((method === 'GET' && p === '/api/accounts/snapshot') ||
         (method === 'POST' && p === '/api/accounts/refresh')) {
       const service = deps.accountSnapshots;
@@ -3482,12 +3506,6 @@ export function createHandler(deps: HttpDeps) {
     if (p === '/api/mail' || p.startsWith('/api/mail/')) return mailRoutes(req, res, method, p, q);
     if (p === '/api/address' || p.startsWith('/api/address/')) return addressRoutes(req, res, method, p, q);
 
-    if (method === 'GET' && p === '/api/usage') {
-      const mode = q.get('cached') === '1' ? 'cached' : q.get('turn') === '1' ? 'turn' : q.get('refresh') === '1' ? 'refresh' : 'normal';
-      const rawEngine = q.get('engine');
-      const engine: EngineId | undefined = isMainEngineId(rawEngine) ? rawEngine : undefined;
-      return sendJson(res, 200, await deps.usage.get(mode, q.get('session'), q.get('account'), engine));
-    }
     if (method === 'GET' && p === '/api/models') {
       return sendJson(res, 200, (await deps.cliModels?.get(q.get('refresh') === '1', q.get('session'), q.get('account'))) ?? null);
     }

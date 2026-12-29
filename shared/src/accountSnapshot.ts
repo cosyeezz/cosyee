@@ -1,10 +1,10 @@
 import { familyOfKind, isAccountKind, type AccountKind } from './manage.ts';
 import type {
   AccountApiInfo, AccountEntry, AccountFamily, AccountKiroInfo, AccountLastTest, AccountList,
-  AccountModelMapInfo, AgyAccountEntry, AgyQuota, ApiModelMap, CodeBuddyAccountEntry,
-  CodeBuddyAccountList, CodeBuddyCredits, CodeBuddyQuotaObserved, CodexAccountEntry, CodexQuota,
-  DelegateAccountGroup, DshAccountEntry, DshQuota, KIROCLI_NOT_INSTALLED, KiroBalance, PiAccountEntry, ResetProbeLastRun,
-  ResetProbeStatus, UsageInfo,
+  AccountModelMapInfo, AgyAccountEntry, ApiModelMap, CodeBuddyAccountEntry,
+  CodeBuddyAccountList, CodexAccountEntry,
+  DelegateAccountGroup, DshAccountEntry, KIROCLI_NOT_INSTALLED, PiAccountEntry, ResetProbeLastRun,
+  ResetProbeStatus,
 } from './protocol.ts';
 
 /** 展示只读投影，不作运行时认证依据。按白名单逐层构造，不能直接展开旧列表、存储或探测结果。
@@ -25,14 +25,28 @@ export interface AccountLoginState {
 
 /** fetchedAt 只随成功采样推进。过期、刷新失败或窗口已到重置点时，旧值仅供标注展示，
  * 不推算已恢复；多窗口仍按各自 resetsAt / resetAt 判断。不可查询不等于余额为零。 */
-export type AccountQuota<T> = {
+export type AccountQuota = {
   checkedAt: number | null;
   /** 最近一次完整查询的采样时间；缺失或 null 表示从未完成完整查询。 */
   fullAt?: number | null;
+  /** 完整查询失败后保留，直到下一次完整成功。 */
+  fullFailureAt?: number;
+  /** 原址已变，历史窗口只供展示。 */
+  bindingLost?: true;
 } & (
-  | { status: 'unknown' | 'unavailable' | 'failed'; value: null; fetchedAt: null }
-  | { status: 'ok' | 'expired' | 'resetPending' | 'failed'; value: T; fetchedAt: number }
+  | { status: 'unknown' | 'unavailable' | 'failed'; fetchedAt: null }
+  | { status: 'ok' | 'expired' | 'resetPending' | 'failed'; fetchedAt: number }
 );
+
+export const QUOTA_SAMPLE_TTL_MS = 15 * 60_000;
+
+/** 可参与换号建议的截止时间；局部事件不能证明完整查询成功。积分没有局部更新。 */
+export function quotaAdviceUntil(sample: AccountQuota, credits = false): number | null {
+  if (sample.bindingLost || (sample.status !== 'ok' && sample.status !== 'resetPending')) return null;
+  const full = credits ? sample.fetchedAt : sample.fullAt;
+  if (full == null || (sample.fullFailureAt ?? -1) >= full) return null;
+  return full + QUOTA_SAMPLE_TTL_MS;
+}
 
 type LastTest = Pick<AccountLastTest, 'ok' | 'ms' | 'model' | 'at'>;
 type Probe = Pick<ResetProbeStatus, 'enabled' | 'state' | 'window' | 'nextAt' | 'checks'> & {
@@ -57,8 +71,7 @@ type ClaudeRow = Pick<AccountEntry, 'name' | 'subscribedAt' | 'apiTag'> & {
   codebuddy?: { accountId: string; loggedIn: boolean };
   modelMap?: Pick<AccountModelMapInfo, 'custom' | 'autoUpdates' | 'source' | 'followsGroup'>;
   resetProbe?: Probe;
-  /** 订阅用 UsageInfo，Kiro 用余额；CodeBuddy 主账号按关联 id 读取 codebuddy 行，不复制积分。 */
-  quota: AccountQuota<{ kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance }>;
+  quota: AccountQuota;
 };
 
 /** 一次 upsert 替换一整行。active、delegateDefault 是当前生效值，isDefault 仅指本机默认账号。
@@ -80,21 +93,21 @@ export type AccountRow = AccountKey & {
   lastTest?: LastTest;
 } & (
   | ClaudeRow
-  | (Pick<AgyAccountEntry, 'email'> & { family: 'agy'; quota: AccountQuota<AgyQuota>; resetProbe?: Probe })
+  | (Pick<AgyAccountEntry, 'email'> & { family: 'agy'; quota: AccountQuota; resetProbe?: Probe })
   | (Pick<CodexAccountEntry, 'email' | 'authMode' | 'planType'> & {
-      family: 'codex'; quota: AccountQuota<CodexQuota>; resetProbe?: Probe;
+      family: 'codex'; quota: AccountQuota; resetProbe?: Probe;
     })
   | (Pick<CodeBuddyAccountEntry, 'nickname' | 'source'> & {
       family: 'codebuddy';
       /** 被动观测与主动查询积分独立计时，刷新积分不能刷新观测时间。 */
-      quota: AccountQuota<CodeBuddyQuotaObserved[]>;
-      credits: AccountQuota<CodeBuddyCredits>;
+      quota: AccountQuota;
+      credits: AccountQuota;
     })
   | (Pick<DshAccountEntry, 'email' | 'authMode'> & {
-      family: 'dsh'; origin: string | null; quota: AccountQuota<DshQuota>;
+      family: 'dsh'; origin: string | null; quota: AccountQuota;
     })
   | (Pick<PiAccountEntry, 'email' | 'provider' | 'providerName' | 'authType'> & {
-      family: 'pi'; quota: { status: 'unavailable'; value: null; checkedAt: null; fetchedAt: null; fullAt?: never };
+      family: 'pi'; quota: { status: 'unavailable'; checkedAt: null; fetchedAt: null; fullAt?: never };
     })
 );
 

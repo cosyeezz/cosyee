@@ -84,6 +84,7 @@ async function seedAccounts() {
     loginFiles(dir, `u-${id}`, `W${n}`);
     store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label: '', dir, createdAt: n } }]);
   }
+  await store.accountDb.directoriesReady();
   for (const id of [DEFAULT_ID, 'work0001', 'work0002']) {
     const key = { family: 'claude' as const, id };
     store.accountDb.write([{ op: 'observe', key, generation: store.accountDb.get(key)!.generation,

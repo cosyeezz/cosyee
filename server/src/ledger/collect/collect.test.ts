@@ -14,8 +14,7 @@ import { ClaudeSessionCollector } from './claudeSession.js';
 import { recordClaudeRateLimitEvent, recordClaudeUsageSnapshot, setClaudeRateLimitListener } from './claudeSnapshots.js';
 import { delegateQuota } from '../../delegate/quota.js';
 import { clearActivityForTest } from './common.js';
-import { KiroBalanceCollector, recordKiroBalanceSnapshot } from './kiro.js';
-import { wrapClaudeUsageFetch } from './probes.js';
+import { recordKiroBalanceSnapshot } from './kiro.js';
 
 /** 内存账本 sink：模拟账本核心的按 backend+id upsert（token 取较大值） */
 class MemoryLedgerSink implements LedgerSink {
@@ -526,7 +525,7 @@ describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
     ]);
   });
 
-  it('Kiro 余额快照写入 monthly 与 used/limit，节流有效', async () => {
+  it('Kiro 余额快照写入 monthly 与 used/limit', () => {
     recordKiroBalanceSnapshot('kiro-1', { subscription: 'Pro', used: 25, limit: 100, resetsAt: 1_702_000_000_000 }, 1_700_000_000_000);
     expect(sink.snapshots).toHaveLength(1);
     expect(sink.snapshots[0]).toMatchObject({
@@ -541,26 +540,6 @@ describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
       windowMs: null,
       resetsAt: 1_702_000_000_000,
     });
-
-    let now = 1_700_000_000_000;
-    const fetchBalance = vi.fn().mockResolvedValue({ subscription: 'Pro', used: 50, limit: 100, resetsAt: 1_702_000_000_000 });
-    const kiroCol = new KiroBalanceCollector({ fetchBalance, now: () => now });
-    kiroCol.poll('kiro-1');
-    kiroCol.poll('kiro-1');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(fetchBalance).toHaveBeenCalledTimes(1);
-    expect(sink.snapshots).toHaveLength(2);
-
-    // 默认节流 180 秒：61 秒时仍跳过，满 180 秒后再次查询
-    now += 61_000;
-    kiroCol.poll('kiro-1');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(fetchBalance).toHaveBeenCalledTimes(1);
-
-    now += 120_000;
-    kiroCol.poll('kiro-1');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(fetchBalance).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -658,13 +637,13 @@ describe('DelegateJobs 无 progress 时也入账且不破坏前端事件行为',
 });
 
 describe('Claude usage 包装与采集异常隔离', () => {
-  it('wrapClaudeUsageFetch 透传结果并写入快照', async () => {
+  it('订阅采集只写入已知百分比的快照', () => {
     const info: UsageInfo = {
       at: 1_700_000_000_000,
       limits: [{ kind: 'session', percent: 55, severity: 'normal', resetsAt: 1_700_018_000_000 }],
     };
-    const out = await wrapClaudeUsageFetch('default', 'subscription', Promise.resolve(info));
-    expect(out).toBe(info);
+    info.limits.push({ kind: 'weekly', percent: null, severity: 'normal', resetsAt: null });
+    recordClaudeUsageSnapshot(info, 'default', 'subscription');
     expect(sink.snapshots).toHaveLength(1);
     expect(sink.snapshots[0]).toMatchObject({ backend: 'claude', account: 'default', kind: 'session', percent: 55, source: 'probe' });
   });

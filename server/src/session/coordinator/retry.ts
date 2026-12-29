@@ -16,7 +16,7 @@ export interface RetryPorts {
   delegate(id: string): boolean;
   account(id: string): { id: string; dir?: string | null } | null | undefined;
   defaultAccount: string;
-  suggest(account: string): { account: string; remainPct: number } | null | undefined;
+  suggest(account: string, id: string, update: (pick: StopInfo['suggest'] | null) => void): StopInfo['suggest'] | null | Promise<StopInfo['suggest'] | null>;
   check(id: string, runner: V2MainEngine): void;
   align(id: string, config: SessionConfig): SessionConfig;
   restored(id: string, runtime: Restored): boolean;
@@ -103,11 +103,21 @@ export class Retry {
     } else if (held === undefined) held = stops.get(id);
     const cwd = runners.get(id)?.cwd ?? cwdOf.get(id) ?? held?.cwd;
     const account = ev.kind === 'rate_limit' ? runners.get(id)?.accountId ?? this.actions.account(id)?.id : undefined;
-    let suggest;
+    let written: StopInfo | undefined, suggest: StopInfo['suggest'];
+    const update = (pick: StopInfo['suggest'] | null) => {
+      if (this.closed || !written || this.p.retrying.has(id) || !stops.isCurrent(id, written)) return;
+      if (pick?.account === suggest?.account && pick?.remainPct === suggest?.remainPct) return;
+      const next = stops.replaceIfCurrent(id, written, { ...written, suggest: pick ?? undefined });
+      if (next && owner?.held === written) owner.held = next;
+    };
     if (account) {
-      try { suggest = this.actions.suggest(account); } catch { /* 建议不可用不影响排期 */ }
+      try {
+        const initial = this.actions.suggest(account, id, update);
+        if (initial instanceof Promise) void initial.then(update).catch(() => {});
+        else suggest = initial ?? undefined;
+      } catch { /* 建议不可用不影响排期 */ }
     }
-    const written = stops.replaceIfCurrent(id, held, { ...scheduleStop(ev, held, this.p.now()),
+    written = stops.replaceIfCurrent(id, held, { ...scheduleStop(ev, held, this.p.now()),
       ...(cwd && { cwd }), ...(account && { account }), ...(suggest && { suggest }) });
     if (written && owner) owner.held = written;
     return written;
@@ -151,8 +161,22 @@ export class Retry {
     return this.polling ??= this.pollDue().finally(() => { this.polling = undefined; });
   }
 
+  private dueAction(id: string, info: StopInfo) {
+    return dueRetry({
+      ...this.facts(id), retrying: this.p.retrying.has(id), draining: this.drains.isDraining(id), holding: this.drains.isHolding(id),
+      switching: this.p.switching(id), purging: this.p.purging(id), stop: info,
+      expectedOperation: info, currentOperation: this.p.stops?.operation(id, info) ?? null,
+    }, this.p.now());
+  }
+
+  canSwitch(id: string, stop: StopInfo) {
+    if (this.closed || this.dueAction(id, stop) !== 'switch') return false;
+    // 只复核临时占用（含进程替换）；人工未决仍交给正式准入拒绝。
+    return decide(this.drains.occupants(id, false), 'switch-account', { run: true }).action !== 'reject';
+  }
+
   private async pollDue() {
-    const { stops, retrying } = this.p;
+    const { stops } = this.p;
     const epoch = this.actions.epoch();
     const paused = () => this.closed || this.drains.draining || this.drains.holdingForRestart || epoch !== this.actions.epoch();
     if (!stops || paused()) return;
@@ -161,11 +185,7 @@ export class Retry {
       if (paused()) return;
       await this.actions.beforeRetry();
       if (paused()) return;
-      const decision = dueRetry({
-        ...this.facts(id), retrying: retrying.has(id), draining: this.drains.isDraining(id), holding: this.drains.isHolding(id),
-        switching: this.p.switching(id), purging: this.p.purging(id), stop: info,
-        expectedOperation: info, currentOperation: stops.operation(id, info),
-      }, this.p.now());
+      const decision = this.dueAction(id, info);
       if (decision === 'skip' || this.p.unavailable(id) || !stops.isCurrent(id, info) || paused()) continue;
       if (decision === 'compact') {
         // 原生压缩可能耗时数分钟，不阻塞其它会话的到点动作。

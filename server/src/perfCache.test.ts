@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { UsageInfo } from '@cosyee/shared';
 import { stubFixtureHome } from '../test-setup/fixture-home.js';
 import { TestStores } from '../test-setup/state-stores.js';
 import { Accounts } from './accounts/index.js';
@@ -18,7 +17,6 @@ import { etagMatches, pickStaticEncoding } from './http.js';
 import { startServer } from './server.js';
 import { testSessions } from './session/sessionFixture.js';
 import { DotState } from './state.js';
-import { UsageProvider } from './usage.js';
 import { StateStore } from './workspaces.js';
 
 const stores = new TestStores();
@@ -35,160 +33,6 @@ afterEach(async () => {
     vi.unstubAllEnvs();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-});
-
-describe('UsageProvider stale-while-revalidate', () => {
-  it('TTL 过期后立即返回旧值并后台刷新；refresh=true 等待最新结果', async () => {
-    let now = 1_000_000;
-    const u1: UsageInfo = { limits: [{ kind: 'session', percent: 10, severity: 'normal', resetsAt: null }], at: now };
-    const u2: UsageInfo = { limits: [{ kind: 'session', percent: 42, severity: 'normal', resetsAt: null }], at: now + 70_000 };
-    const u3: UsageInfo = { limits: [{ kind: 'session', percent: 88, severity: 'warning', resetsAt: null }], at: now + 90_000 };
-    let release!: (v: UsageInfo | null) => void;
-    const fetcher = vi.fn<() => Promise<UsageInfo | null>>()
-      .mockResolvedValueOnce(u1)
-      .mockImplementationOnce(() => new Promise((r) => (release = r)))
-      .mockResolvedValueOnce(u3);
-
-    const p = new UsageProvider(fetcher, () => now);
-    expect(await p.get(false)).toEqual(u1);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-
-    // 超过 TTL_OK（60s）：非强制刷新立即返回旧值 u1，同时触发后台刷新
-    now += 61_000;
-    const stale = await p.get(false);
-    expect(stale).toEqual(u1);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    // 后台仍在途时再次调用不重复触发
-    expect(await p.get(false)).toEqual(u1);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-
-    release(u2);
-    await p.waitForRefresh();
-    expect(await p.get(false)).toEqual(u2);
-
-    // 显式 refresh=true 不再受 MIN_REFRESH 限制，直接重新查询
-    now += 1_000;
-    expect(await p.get(true)).toEqual(u3);
-    expect(fetcher).toHaveBeenCalledTimes(3);
-  });
-
-  it('mergeEvent：两窗口覆盖、保留 weekly.shares 与 scoped、单窗口回退、无缓存新建', async () => {
-    let now = 2_000_000;
-    const initial: UsageInfo = {
-      at: now,
-      limits: [
-        { kind: 'session', percent: 10, severity: 'normal', resetsAt: 1_700_010_000_000 },
-        {
-          kind: 'weekly',
-          percent: 20,
-          severity: 'normal',
-          resetsAt: 1_700_500_000_000,
-          shares: [{ model: 'Opus', percent: 12 }],
-        },
-        { kind: 'scoped', model: 'Opus', percent: 35, severity: 'normal', resetsAt: 1_700_500_000_000, allowance: 50 },
-      ],
-    };
-    const fetcher = vi.fn<() => Promise<UsageInfo | null>>().mockResolvedValueOnce(initial);
-    const p = new UsageProvider(fetcher, () => now);
-    await p.get(false);
-
-    // 两窗口覆盖 + 忽略 seven_day_overage_included；保留 weekly.shares 与 scoped
-    now += 5_000;
-    p.mergeEvent(
-      {
-        type: 'rate_limit_event',
-        rate_limit_info: {
-          unifiedWindows: {
-            five_hour: { utilization: 0.82, resetsAt: 1_700_018_000, status: 'allowed_warning' },
-            seven_day: { utilization: 0.45, resetsAt: 1_700_600_000 },
-            seven_day_overage_included: { utilization: 0.99, resetsAt: 1_700_600_000 },
-          },
-        },
-      },
-      now,
-    );
-    expect(p.peek()).toEqual({
-      at: now,
-      limits: [
-        { kind: 'session', percent: 82, severity: 'warning', resetsAt: 1_700_018_000_000 },
-        {
-          kind: 'weekly',
-          percent: 45,
-          severity: 'normal',
-          resetsAt: 1_700_600_000_000,
-          shares: [{ model: 'Opus', percent: 12 }],
-        },
-        { kind: 'scoped', model: 'Opus', percent: 35, severity: 'normal', resetsAt: 1_700_500_000_000, allowance: 50 },
-      ],
-    });
-
-    // 无 unifiedWindows 时回退到顶层单窗口，rejected 映射为 critical
-    now += 5_000;
-    p.mergeEvent(
-      {
-        type: 'rate_limit_event',
-        rate_limit_info: {
-          rateLimitType: 'five_hour',
-          utilization: 1,
-          resetsAt: 1_700_020_000,
-          status: 'rejected',
-        },
-      },
-      now,
-    );
-    expect(p.peek()?.limits.find((l) => l.kind === 'session')).toEqual({
-      kind: 'session',
-      percent: 100,
-      severity: 'critical',
-      rejected: true,
-      resetsAt: 1_700_020_000_000,
-    });
-
-    // 无缓存时 mergeEvent 新建缓存
-    const empty = new UsageProvider(vi.fn(), () => now);
-    expect(empty.peek()).toBeNull();
-    empty.mergeEvent(
-      {
-        type: 'rate_limit_event',
-        rate_limit_info: {
-          unifiedWindows: {
-            five_hour: { utilization: 0.3, resetsAt: 1_700_018_000 },
-          },
-        },
-      },
-      now,
-    );
-    expect(empty.peek()).toEqual({
-      at: now,
-      limits: [{ kind: 'session', percent: 30, severity: 'normal', resetsAt: 1_700_018_000_000 }],
-    });
-  });
-
-  it('afterTurn：3 分钟内返回缓存不查询，超过 3 分钟重新查询；mergeEvent 不刷新 fetchedAt', async () => {
-    let now = 3_000_000;
-    const u1: UsageInfo = { limits: [{ kind: 'session', percent: 15, severity: 'normal', resetsAt: null }], at: now };
-    const u2: UsageInfo = { limits: [{ kind: 'session', percent: 50, severity: 'normal', resetsAt: null }], at: now + 200_000 };
-    const fetcher = vi.fn<() => Promise<UsageInfo | null>>().mockResolvedValueOnce(u1).mockResolvedValueOnce(u2);
-    const p = new UsageProvider(fetcher, () => now);
-
-    // 首次未查过 get_usage：即使先 mergeEvent，afterTurn 仍触发查询
-    p.mergeEvent({
-      type: 'rate_limit_event',
-      rate_limit_info: { rateLimitType: 'five_hour', utilization: 0.1, resetsAt: 1_700_010_000 },
-    });
-    expect(await p.afterTurn()).toEqual(u1);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-
-    // 3 分钟内返回缓存
-    now += 179_000;
-    expect(await p.afterTurn()).toEqual(u1);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-
-    // 满 3 分钟后重新查询
-    now += 1_000;
-    expect(await p.afterTurn()).toEqual(u2);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-  });
 });
 
 describe('CliModelsProvider stale-while-revalidate', () => {
@@ -312,6 +156,7 @@ describe('Accounts.listAsync 与 list 一致', () => {
       stop: async () => {},
       onChanged: () => {},
     });
+    await store.accountDb.directoriesReady();
     const syncList = accounts.list();
     const asyncList = await accounts.listAsync();
     expect(asyncList).toEqual(syncList);

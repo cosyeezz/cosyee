@@ -1,4 +1,4 @@
-import { hasRemovedAccountKind, type AccountDelta, type AccountDisplayGroup, type AccountKey, type AccountSnapshot } from '@cosyee/shared';
+import { QUOTA_SAMPLE_TTL_MS, hasRemovedAccountKind, type AccountDelta, type AccountDisplayGroup, type AccountKey, type AccountSnapshot } from '@cosyee/shared';
 
 const accountKey = ({ family, id }: AccountKey) => `${family}:${id}`;
 const groupKey = ({ family, groupId }: Pick<AccountDisplayGroup, 'family' | 'groupId'>) => `${family}:${groupId}`;
@@ -293,59 +293,43 @@ export function createAccountStore(fetchSnapshot: () => Promise<AccountSnapshot>
 
 type Row = AccountSnapshot['rows'][number];
 type Sample = Row['quota'] | Extract<Row, { family: 'codebuddy' }>['credits'];
-const deadlines = new WeakMap<Sample, { reset: number; expires: number }>();
+const deadlines = new WeakMap<Sample, { source: Row['unifiedQuota']; credits: boolean; reset: number; expires: number }>();
 
 // 与服务端 account-observation 的 view / resetDue 对齐，TTL 只看最近成功采样时间。
-function sampleDeadlines(sample: Sample & { fetchedAt: number }) {
+function sampleDeadlines(sample: Sample & { fetchedAt: number }, row: Row, credits: boolean) {
   const cached = deadlines.get(sample);
-  if (cached) return cached;
-  let expires = sample.fetchedAt + 15 * 60_000;
+  if (cached && cached.source === row.unifiedQuota && cached.credits === credits) return cached;
+  let expires = sample.fetchedAt + QUOTA_SAMPLE_TTL_MS;
   let reset = Infinity;
   const consider = (time?: number | null) => {
     if (time != null && time < reset) reset = time;
   };
-  const value = sample.value;
-  if (!value || typeof value !== 'object') return null;
-  if (Array.isArray(value)) {
-    for (const item of value) consider(item.resetAt);
-  } else if ('kind' in value) {
-    if (!value.info || typeof value.info !== 'object' || Array.isArray(value.info)) return null;
-    if (value.kind === 'kiro') consider(value.info.resetsAt);
-    else {
-      // 旧版 UsageInfo 可能只有 at，没有窗口时仍按 fetchedAt 计算 TTL。
-      const limits = value.info.limits ?? [];
-      if (!Array.isArray(limits)) return null;
-      for (const limit of limits) {
-        if (!limit || typeof limit !== 'object') return null;
-        consider(limit.resetsAt);
-      }
-    }
-  } else if ('credits' in value) {
-    for (const group of value.groups) {
+  const q = row.unifiedQuota;
+  if (!Array.isArray(q?.windows)) return null;
+  for (const window of q.windows) {
+    if (!window || typeof window !== 'object') return null;
+    if (!('credits' in row) || (window.kind === 'credit') === credits) consider(window.resetsAt);
+  }
+  if (credits && q.detail && 'credits' in q.detail) {
+    if (!Array.isArray(q.detail.credits?.groups)) return null;
+    for (const group of q.detail.credits.groups) {
+      if (!group || typeof group !== 'object') return null;
       consider(group.resetsAt);
       if (group.expiresAt != null && group.expiresAt < expires) expires = group.expiresAt;
     }
-  } else if (!('wallets' in value)) {
-    if ('fetchedAt' in value) {
-      for (const group of value.groups) {
-        consider(group.primary?.resetsAt);
-        consider(group.secondary?.resetsAt);
-      }
-    } else {
-      for (const group of value.groups) for (const bucket of group.buckets) consider(bucket.resetsAt);
-    }
   }
-  const result = { reset, expires };
+  if (q.detail?.kind === 'kiro') consider(q.detail.balance.resetsAt);
+  const result = { source: q, credits, reset, expires };
   deadlines.set(sample, result);
   return result;
 }
 
 function accountTimeView(snapshot: AccountSnapshot, now: number) {
   let nextAt = Infinity;
-  function age<T extends Sample>(sample: T): T {
+  function age<T extends Sample>(sample: T, row: Row, credits = false): T {
     if (sample.fetchedAt === null || sample.status === 'failed' || sample.status === 'expired') return sample;
-    const times = sampleDeadlines(sample);
-    if (!times) return { ...sample, status: 'failed', value: null, fetchedAt: null };
+    const times = sampleDeadlines(sample, row, credits);
+    if (!times) return { ...sample, status: 'failed', fetchedAt: null };
     const { reset, expires } = times;
     if (expires <= now) return { ...sample, status: 'expired' };
     nextAt = Math.min(nextAt, expires);
@@ -358,10 +342,10 @@ function accountTimeView(snapshot: AccountSnapshot, now: number) {
 
   let rows: Row[] | undefined;
   for (const [index, row] of snapshot.rows.entries()) {
-    const quota = age(row.quota);
+    const quota = age(row.quota, row);
     let next = row;
     if ('credits' in row) {
-      const credits = age(row.credits);
+      const credits = age(row.credits, row, true);
       if (credits !== row.credits) next = { ...row, credits };
     }
     if (quota !== row.quota) {

@@ -1,5 +1,12 @@
 ---
 paths:
+  - server/src/session/bindingSegments.ts
+  - server/src/session/coordinator/engineSwitchJournal.ts
+  - server/src/session/switchDelivery.ts
+  - server/src/session/switchTarget.ts
+  - server/src/accounts/database.ts
+  - web/src/ui/header/switchEngineChoices.ts
+  - web/src/ui/header/SwitchEngineDialog.tsx
   - server/src/session/coordinator/handoffStore.ts
   - server/src/session/store.ts
   - server/src/session/store.test.ts
@@ -15,6 +22,8 @@ paths:
 ## 概要
 
 以下路径相对 server/src。
+
+- 同号换引擎尚未接入生产。`BindingSegments`、`EngineSwitchJournal` 应与正式绑定共用事务；`commit` 只给计划，不写绑定。活动非零段的首轮若被 `Store.branch` 删掉，读出为空、下次开轮可重记，关闭段不追溯。试开核对目标强度和 ultracode，不比权限；`bindNative` 禁止补入本会话试开编号。`carryQueue` 只重建已有 `meta.config` 的引擎字段，缺省继续跟随会话，保留权限、顺序与暂扣，不替信箱改回执。`checkSwitchTarget` 用 `AccountDatabase.resolveMovedToResult` 的类型化结果、缓存目录和已知位置复检，仅独占操作阻塞。`SwitchEngineDialog` 保留失效的显式选择，重选前禁止确认。预检结果的 `target` 必须是请求发出时的完整选择（含整理账号），不匹配时仍等待。失败须带递增的 `attempt`，取消只发一次，进度变化后解锁。
 
 - `session/coordinator/handoffStore.ts`（`HandoffStore`，暂未接入生产）在传入的 SQLite 连接建 `handoffs` 表，按来源和确认编号判重。保存说明时固定目标会话号、消息号和委派通知引用。`recover(dropWriter, delivery, latestTurnId)` 丢弃整理轮并标中断；`prepared` 有明确失败原因则 `waitUser`，再次发起时 `reusable` 核对来源回合，可沿用原编号改选目标。无失败原因时仅 `lastTurnId` 与来源最新回合一致才续投，否则标中断。`delivering` 先查信箱、不明则 `waitMailbox`，`delivered` 清正文只补确认，委派落盘后才 `done`。旧意图用 `legacyHandoffRecovery` 判定收尾。永久删除按来源清记录。不替代 `handoffOrigins`。
 

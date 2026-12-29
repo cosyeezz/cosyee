@@ -494,7 +494,6 @@ async function makeHarness(opts: { onToolCall?: (call: { name: string }) => Prom
       accounts: {
         list: () => ({ list: [{ id: ACCOUNT_IDS.dsh, label: 'DSH test', loggedIn: true, active: true, disabled: false, authMode: 'apiKey' }] }),
         accountFor: (id: string) => id === ACCOUNT_IDS.dsh ? { dir: dirs.dsh } : null,
-        quotaSnapshots: () => [],
       },
       env: { ...process.env, COSYEE_DSH: assets.dshPkg },
     },
@@ -510,7 +509,6 @@ async function makeHarness(opts: { onToolCall?: (call: { name: string }) => Prom
         apiKey: async () => null,
         accessToken: async () => ({ accessToken: 'test-token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), authMethod: 'social', provider: 'kiro' }),
       },
-      service: { balance: async () => ({ limit: 0, used: 0 }), cachedBalance: () => null },
       credentialIdOf: () => 1,
       watch: () => () => {},
       env: { ...process.env, COSYEE_KIROCLI: process.execPath },

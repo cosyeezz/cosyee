@@ -7,6 +7,7 @@ interface Props {
   info: HandoffProgress;
   onCancel: () => Promise<{ cancelled: boolean }>;
   onOpen?: (id: string) => void;
+  onDismiss?: () => Promise<unknown>;
 }
 
 export function handoffWaitText(remaining?: number) {
@@ -14,7 +15,7 @@ export function handoffWaitText(remaining?: number) {
     : remaining == null ? '等待主会话和子代理就绪' : `等待 ${remaining} 个子代理完成`;
 }
 
-export const HandoffNotice = memo(function HandoffNotice({ info, onCancel, onOpen }: Props) {
+export const HandoffNotice = memo(function HandoffNotice({ info, onCancel, onOpen, onDismiss }: Props) {
   const { state, remaining, newSessionId } = info;
   const [dismissed, setDismissed] = useState(false);
   const cancelling = useRef(false);
@@ -27,6 +28,15 @@ export const HandoffNotice = memo(function HandoffNotice({ info, onCancel, onOpe
   }, [state]);
   if (dismissed) return null;
 
+  const dismiss = async () => {
+    setDismissed(true);
+    if (state !== 'failed') return;
+    try { await onDismiss?.(); }
+    catch (e) {
+      setDismissed(false);
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
   const cancel = async () => {
     if (cancelling.current) return;
     cancelling.current = true;
@@ -64,10 +74,10 @@ export const HandoffNotice = memo(function HandoffNotice({ info, onCancel, onOpe
           {state === 'done' && newSessionId && onOpen && (
             <button type="button" className="cz-flow__stop-btn cz-flow__stop-btn--primary" onClick={() => onOpen(newSessionId)}>打开新会话</button>
           )}
-          {finished && <button type="button" className="cz-flow__stop-btn" onClick={() => setDismissed(true)}>知道了</button>}
+          {finished && <button type="button" className="cz-flow__stop-btn" onClick={dismiss}>知道了</button>}
         </span>
       )}
-      {wrapping && error && <span className="cz-flow__stop-sub cz-flow__stop-sub--error" role="alert">取消失败，{error}</span>}
+      {error && <span className="cz-flow__stop-sub cz-flow__stop-sub--error" role="alert">{wrapping ? '取消失败' : '未能关闭提示'}，{error}</span>}
     </div>
   );
 });

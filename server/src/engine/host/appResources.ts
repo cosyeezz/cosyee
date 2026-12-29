@@ -13,7 +13,7 @@ import {
   RECORD_DECISION_TOOL,
   REQUEST_COMPACTION_TOOL,
 } from '../../delegate/mcp.js';
-import { RECORD_NOTE_TOOL } from '../../notes/index.js';
+import { notesLocation } from '../../notes/prompts.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/index.js';
 import { guidanceTemplate, readToolOverrides, type ToolOverridesSnapshot } from '../../delegate/texts.js';
 import { readGlobalInjection } from '../../hello/global.js';
@@ -109,8 +109,7 @@ export function definitions(
     for (const t of DELEGATE_TOOLS.slice(1)) add(applyToolOverride(t, ov, { source: snap.source }));
   }
   if (init.sessionSend) add(SESSION_SEND_TOOL);
-  if (init.decisions) add(RECORD_NOTE_TOOL);
-  else if (init.decisionStore) add(RECORD_DECISION_TOOL);
+  if (init.decisions || init.decisionStore) add(RECORD_DECISION_TOOL);
   if (init.decisions && c.requestCompaction) add(applyToolOverride(REQUEST_COMPACTION_TOOL, ov, { source: snap.source }));
   if (recall) add(SEARCH_TOOL_SPEC);
   if (c.intent) add(CONFIRM_INTENT_TOOL);
@@ -149,27 +148,27 @@ export function appResources(
   const deny = denyList(c, flags);
   const ephemeral = r.spec.persistence === 'ephemeral';
   const tools = hostToolPolicy(r.spec, r.policy?.tools, deny, nativeSubagentTools(engine));
-  const defs = definitions(c, r, recall, overrides);
   const pluginDir = init.pluginDir?.();
   const allowed = (name: string) => !r.policy?.mcp?.remove?.includes('cosyee') &&
-    defs.some(t => t.name === name && toolAllowed(tools, name, t.category));
-  return {
-    configDir: init.account?.dir ?? null, pluginDir, definitions: defs,
+    local.definitions.some(t => t.name === name && toolAllowed(tools, name, t.category));
+  // prompt 在能力偏好和 SDK 登记过滤之后执行，读取同一份最终清单。
+  const local: LocalResources = {
+    configDir: init.account?.dir ?? null, pluginDir, definitions: definitions(c, r, recall, overrides),
     controlledMentions: !!init.capabilities,
     policy: { tools, skills, mcp: r.policy?.mcp },
     prompt: () => {
       if (ephemeral) return '';
       const mode = r.permissionMode ?? (c.config?.() ?? init.config).permissionMode;
       c.onPromptMode?.(mode);
-      return composeMainPrompt({
+      const notes = init.decisions && init.decisionStore && allowed('record_decision')
+        ? init.decisionStore.notes.prepare(init.sessionId, init.cwd) : undefined;
+      const prompt = composeMainPrompt({
         engine,
         ephemeral,
         permissionMode: mode,
         toolsPolicy: tools,
         toolAllowed: allowed,
-        notesDir: () => init.decisions && init.decisionStore
-          ? init.decisionStore.notes.prepare(init.sessionId, init.cwd).dir
-          : undefined,
+        notesDir: notes?.dir,
         disabledAgents: init.disabledAgents?.(),
         peer: init.peerPrompt?.() ?? '',
         caveman: init.cavemanLevel?.() ?? null,
@@ -180,6 +179,8 @@ export function appResources(
         skillOverrides: skills,
         capabilities: init.capabilities,
       }).text;
+      return notes ? `${prompt}\n\n${notesLocation(notes.file.replace(/\\/g, '/'))}` : prompt;
     },
   };
+  return local;
 }

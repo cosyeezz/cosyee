@@ -588,7 +588,6 @@ describe('POST /api/tool-profile', () => {
       workspaces: new Workspaces(store),
       sessions,
       manager,
-      usage: { get: async () => null },
       store,
       previews: {} as HttpDeps['previews'],
       pins: {} as HttpDeps['pins'],

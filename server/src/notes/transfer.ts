@@ -10,19 +10,24 @@ export interface NoteFile {
 }
 
 /** 目录里的全部普通文件，链接跳过；读不了就抛出，不产出残缺的包 */
-export function collectFiles(dir: string): NoteFile[] {
+export function collectFiles(dir: string, evidence: { read(name: string): Buffer | undefined | null; check(text: string): void }): NoteFile[] {
   const out: NoteFile[] = [];
   const walk = (rel: string) => {
     for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
       const child = rel ? `${rel}/${entry.name}` : entry.name;
+      // 在读取内容之前隔离未发布版本，不能先装包再过滤。
+      const verified = evidence.read(child);
+      if (verified === null) continue;
       if (entry.isDirectory()) walk(child);
       // 其他程序写到一半的临时文件不带走
       else if (entry.isFile() && !entry.name.endsWith('.tmp')) {
-        out.push({ path: child, data: fs.readFileSync(path.join(dir, child)).toString('base64') });
+        out.push({ path: child, data: (verified ?? fs.readFileSync(path.join(dir, child))).toString('base64') });
       }
     }
   };
   walk('');
+  const core = out.find((f) => f.path === 'notes.md');
+  if (core) evidence.check(Buffer.from(core.data, 'base64').toString());
   return out;
 }
 

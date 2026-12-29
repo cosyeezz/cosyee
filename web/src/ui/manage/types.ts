@@ -16,7 +16,7 @@ export interface AccountQuotaItem {
   key: string;
   label: string;
   /** 已用百分比 0–100 */
-  usedPercent: number;
+  usedPercent: number | null;
   /** 上游明确上报的严重度（如 'critical' 表示上游拒绝请求），只会加重颜色 */
   reported?: UsageSeverity;
   rejected?: boolean;

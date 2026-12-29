@@ -940,9 +940,9 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
   const releasing = new Map<string | undefined, Promise<void>>();
   const sessions = new Map<CodexSession, string>();
   const writers = new Map<string, CodexSession>();
-  const probe = async <T>(a: DriverAccount, fn: (rpc: Lease['rpc']) => Promise<T>) => {
+  const probe = async <T>(a: DriverAccount, fn: (rpc: Lease['rpc']) => Promise<T>, signal?: AbortSignal) => {
     if (releasing.has(undefined) || releasing.has(a.accountId)) throw cancelled();
-    const lease = await pool.acquire(a, ctx.workDir, 'probe');
+    const lease = await pool.acquire(a, ctx.workDir, 'probe', signal);
     try { return await fn(lease.rpc); } finally { await lease.release(); }
   };
   async function drain(id?: string) {
@@ -995,34 +995,28 @@ export function createCodexDriver(ctx: DriverContext, opts: CodexOptions = {}): 
         throw e;
       }
     },
-    async quota(a) {
-      const hit = pool.rates.get(a.accountId);
-      if (hit && Date.now() - hit.at < 60000) return hit.windows;
-      const rawAccGen = await ctx.host.call('accountGeneration', {}).catch(() => null);
+    async quota(a, { signal } = {}) {
+      const rawAccGen = await ctx.host.call('accountGeneration', {}, { signal }).catch(() => null);
       const accountGen = typeof rawAccGen === 'number' && Number.isInteger(rawAccGen) ? rawAccGen : undefined;
       return probe(a, async rpc => {
-        const { account } = await rpc.call('account/read', { refreshToken: false });
+        const { account } = await rpc.call('account/read', { refreshToken: false }, undefined, undefined, signal);
         if (account?.type === 'apiKey') return null;
-        const raw = await rpc.call('account/rateLimits/read', {});
+        const raw = await rpc.call('account/rateLimits/read', {}, undefined, undefined, signal);
+        signal?.throwIfAborted();
         void ctx.host.call('observeRateLimits', accountGen !== undefined ? { raw, generation: accountGen } : raw).catch(() => {});
-        const windows = limits(raw);
-        if (windows) pool.rates.set(a.accountId, { windows, at: Date.now() });
-        return windows;
-      });
+        return limits(raw);
+      }, signal);
     },
-    async inspect(a, op) {
+    async inspect(a, op, signal) {
       if (op === 'account') {
-        return probe(a, async rpc => parseAccount(await rpc.call('account/read', { refreshToken: false })));
+        return probe(a, async rpc => parseAccount(await rpc.call('account/read', { refreshToken: false }, undefined, undefined, signal)), signal);
       }
       if (op === 'rateLimits') {
         return probe(a, async rpc => {
-          const { account } = await rpc.call('account/read', { refreshToken: false });
+          const { account } = await rpc.call('account/read', { refreshToken: false }, undefined, undefined, signal);
           if (account?.type === 'apiKey') return null;
-          const raw = await rpc.call('account/rateLimits/read', {});
-          const windows = limits(raw);
-          if (windows) pool.rates.set(a.accountId, { windows, at: Date.now() });
-          return raw;
-        });
+          return rpc.call('account/rateLimits/read', {}, undefined, undefined, signal);
+        }, signal);
       }
       throw fault('UNSUPPORTED', '不支持该探测操作');
     },

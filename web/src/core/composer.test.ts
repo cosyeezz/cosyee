@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { appendHandoff } from '@cosyee/shared';
 import {
-  expandLabels, guessKind, itemKind, labelChips, parseUserText, serialize, splitMentions, toAttachments, trimSegments, type Segment,
+  expandLabels, guessKind, itemKind, labelChips, needsMentionSpace, parseUserText, serialize, splitMentions, toAttachments, trimSegments, type Segment,
 } from './composer';
 
 const chip = (kind: 'file' | 'img' | 'folder', path: string): Segment => ({ t: 'chip', kind, path, label: '' });
 const text = (s: string): Segment => ({ t: 'text', text: s });
+
+it('附件后没有正文时不补分隔空格', () => {
+  expect(needsMentionSpace('')).toBe(false);
+  expect(needsMentionSpace('正文')).toBe(true);
+});
 
 describe('labelChips', () => {
   it('按类型分别从 1 开始编号', () => {

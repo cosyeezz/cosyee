@@ -1,6 +1,6 @@
 import type { Decision } from '@cosyee/shared';
 import type { DecisionStore } from '../../claude/decisionStore.js';
-import { editFileHint, PRECOMPACT_PROMPT, RECORDED_REPLY, renderNotes, tidyReminder } from '../../notes/index.js';
+import { APPEND_ONLY_ERROR, notesLocation, RECORDED_REPLY } from '../../notes/prompts.js';
 import type { CosyeeToolCall, CosyeeToolResult } from '../contract.js';
 
 export function cleanCompactFocus(focus: string): string {
@@ -8,6 +8,8 @@ export function cleanCompactFocus(focus: string): string {
 }
 
 type DecisionToolHandler = (call: CosyeeToolCall) => CosyeeToolResult;
+/** Manager 在多个会话间共享宿主；写入目标必须来自登记上下文，而非工具调用。 */
+type RecordDecisionHandler = (call: CosyeeToolCall, ownerSessionId: string) => CosyeeToolResult;
 
 export interface DecisionHostOptions {
   store: DecisionStore;
@@ -16,11 +18,11 @@ export interface DecisionHostOptions {
 }
 
 export interface DecisionHost {
-  handlers: { record_decision: DecisionToolHandler; request_compaction: DecisionToolHandler };
-  record_decision: DecisionToolHandler;
+  handlers: { record_decision: RecordDecisionHandler; request_compaction: DecisionToolHandler };
+  record_decision: RecordDecisionHandler;
   request_compaction: DecisionToolHandler;
   takeCompactRequest(sessionId: string): string | null;
-  compactContext(q: { sessionId: string; phase: 'before' | 'after' }): string | null;
+  compactContext(q: { sessionId: string; phase: 'before' | 'after'; recordAllowed?: boolean }): string | null;
   resetCycle(sessionId: string): void;
   snapshot(sessionId: string): { items: Decision[]; archived: number };
 }
@@ -34,23 +36,19 @@ const text = (value: string, isError = false): CosyeeToolResult => ({
 export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
   const { store, now = Date.now, onChange } = options;
   const compactRequests = new Map<string, string>();
-  const checklistIssued = new Set<string>();
 
-  const afterText = (sessionId: string) => renderNotes(store.notes.raw(sessionId));
-
-  const record_decision: DecisionToolHandler = (call) => {
+  const record_decision: RecordDecisionHandler = (call, ownerSessionId) => {
+    if (!ownerSessionId || call.sessionId !== ownerSessionId) return text('纪要会话归属不符', true);
     if (call.subagent) {
       return text('record_decision 只能在主会话调用，不能在子代理中调用。', true);
     }
     const args = call.args ?? {};
-    // 整理改由模型直接编辑文件；沿用旧工具定义的模型传 all 时告诉它文件在哪
-    if (args.all !== undefined) return text(editFileHint(store.notes.prepare(call.sessionId).file), true);
+    if (Object.keys(args).some(key => key !== 'text')) return text(APPEND_ONLY_ERROR, true);
     if (typeof args.text !== 'string') return text('text 必须是字符串', true);
-    const res = store.append(call.sessionId, args.text, now());
+    const res = store.append(ownerSessionId, args.text, now());
     if (!res.ok) return text(res.error, true);
-    onChange?.(call.sessionId, res.items, store.archivedCount(call.sessionId));
-    const count = store.notes.takeTidyReminder(call.sessionId);
-    return text(count === null ? RECORDED_REPLY : `${RECORDED_REPLY}\n\n${tidyReminder(count)}`);
+    onChange?.(ownerSessionId, res.items, store.archivedCount(ownerSessionId));
+    return text(RECORDED_REPLY);
   };
 
   const request_compaction: DecisionToolHandler = (call) => {
@@ -60,11 +58,7 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
     const args = call.args ?? {};
     const focus = typeof args.focus === 'string' ? cleanCompactFocus(args.focus) : '';
     compactRequests.set(call.sessionId, focus);
-    if (checklistIssued.has(call.sessionId)) {
-      return text('Compaction scheduled. End your turn now with a one-line status.');
-    }
-    checklistIssued.add(call.sessionId);
-    return text(`${PRECOMPACT_PROMPT}\n\n完成后以一行状态结束本轮。`);
+    return text('压缩请求已受理，将在安全点压缩。请结束本轮。');
   };
 
   return {
@@ -77,16 +71,13 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
       compactRequests.delete(sessionId);
       return focus;
     },
-    compactContext({ sessionId, phase }) {
-      if (phase === 'before') {
-        checklistIssued.add(sessionId);
-        return PRECOMPACT_PROMPT;
-      }
-      return afterText(sessionId) || null;
+    compactContext({ sessionId, phase, recordAllowed }) {
+      if (phase !== 'after' || recordAllowed !== true) return null;
+      const path = store.notes.filePath(sessionId);
+      return path ? notesLocation(path) : null;
     },
-    resetCycle(sessionId: string) {
-      checklistIssued.delete(sessionId);
-    },
+    // 兼容既有轮末回调；不再维护清单状态，也不清除尚未取走的请求。
+    resetCycle() {},
     snapshot(sessionId: string) {
       return { items: store.list(sessionId), archived: store.archivedCount(sessionId) };
     },

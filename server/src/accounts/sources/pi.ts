@@ -1,4 +1,4 @@
-import type { AccountSource, Row } from './types.js';
+import type { AccountSource } from './types.js';
 import { piQuotaToUnified } from '../quota.js';
 import { check, text } from '../account-migration.js';
 
@@ -19,7 +19,7 @@ export const pi: AccountSource<'pi'> = {
     const family = pi.family;
     const email = o.email ?? null;
     return {
-      ...common, family, email, quota: o.quota as Row<'pi'>['quota'], unifiedQuota: piQuotaToUnified(), provider: a.provider!,
+      ...common, family, email, quota: { status: 'unavailable', checkedAt: null, fetchedAt: null }, unifiedQuota: piQuotaToUnified(), provider: a.provider!,
       providerName: o.name ?? a.provider!, authType: a.authType!,
     };
   },

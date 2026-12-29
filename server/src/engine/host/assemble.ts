@@ -278,7 +278,10 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     },
     placement: () => registry.placement,
     // 到线整理由压缩流程发起，压缩前不再拦截。
-    compactContext: async ({ sessionId, phase }) => phase === 'after' ? owners.get(sessionId)?.context.compactContext?.() ?? null : null,
+    compactContext: async ({ sessionId, phase }) => {
+      const c = phase === 'after' && owners.get(sessionId)?.context;
+      return c ? c.compactContext?.(tools.recordAllowed(c)) ?? null : null;
+    },
     toolGate: sessionId => owners.get(sessionId)?.context.toolGate?.() ?? null,
     toolBatch: (sessionId, calls) => owners.get(sessionId)?.context.toolBatch?.(calls) ?? null,
     async rewriteCommand(sessionId, input) {
@@ -383,12 +386,12 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     const ref = refOf('codex', accountId);
     return withAccount(registry.gate, ref, '查询 Codex 账号', async () => {
       try {
-        return await registry.placement.withDriver(ref, { startVm: false }, async site => {
+        return await registry.placement.withDriver(ref, { startVm: false, signal }, async site => {
           if (!site.driver.inspect) throw fault('UNSUPPORTED', '驱动不支持账号探测');
-          return await site.driver.inspect(site.account, op) as T;
+          return await site.driver.inspect(site.account, op, signal) as T;
         });
       } catch (err) {
-        if (err instanceof EngineFault && err.code === 'vm_not_running') return null as T;
+        if (err instanceof EngineFault && (err.code === 'vm_not_running' || err.code === 'EGRESS_BLOCKED')) return null as T;
         throw err;
       }
     }, signal);
@@ -555,6 +558,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       }
       const unregister = tools.register(c);
       try {
+        c.bindRecordAllowed?.(() => tools.recordAllowed(c));
         const session = before ? registry.localSession(id) : registry.add(local, {
           sessionId: id, cwd, kind: 'chat', account, model: config.model ?? adopted?.model ?? '', effort: effort ?? undefined,
         }, adopted && { native: adopted.native, title: adopted.title, createdAt: adopted.createdAt ?? Date.now() });

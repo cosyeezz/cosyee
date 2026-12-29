@@ -760,21 +760,35 @@ describe('Agy 旧会话迁移（migrateLegacy）中途失败', () => {
     mode: 'migrateSummaryHang' | 'migrateSummaryExit' | 'migrateReconnectHang' | 'migrateReconnectFail',
     expectReconnectEvent: boolean,
   ) {
-    const h = createHarness('agy', { timings: { requestTimeoutMs: 4000 } });
+    const hanging = mode.endsWith('Hang');
+    const h = createHarness('agy', hanging ? { timings: { requestTimeoutMs: 4000 } } : {});
     const origId = await seedLegacyAgy(h);
+    if (hanging) {
+      const create = h.manager['createEngine'].bind(h.manager);
+      vi.spyOn(h.manager as never, 'createEngine' as never).mockImplementationOnce(((...params: unknown[]) => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        return (create as (...a: unknown[]) => unknown)(...params);
+      }) as never);
+    }
 
     // holdReplay 让我们在 migrateLegacy 进行期间写入一条暂存用户消息
     h.setBehavior({ b: { mode, holdReplay: true } });
 
     const switchPromise = h.switchAccount('b', { force: true, quota: true });
 
-    await realUntil(
-      () => h.readTrace().some(t => t.account === 'b' && t.event === 'replay_waiting' && t.sessionId === origId),
-      `b 未进入 migrateLegacy replayOldSession trace=${JSON.stringify(h.readTrace())}`,
-    );
-    // 迁移期间发送用户消息（应被排空暂存，绝不能发给 b）
-    h.send('迁移期间暂存消息');
-    h.releaseGate('.release-replay');
+    try {
+      await realUntil(() => h.readTrace().some(t => t.account === 'b' && t.event === 'replay_waiting' && t.sessionId === origId),
+        'b 未进入 migrateLegacy replayOldSession');
+      h.send('迁移期间暂存消息');
+      h.releaseGate('.release-replay');
+      if (hanging) {
+        const stage = expectReconnectEvent ? 'reconnect_new' : 'summary_prompt';
+        await realUntil(() => h.readTrace().some(t => t.account === 'b' && t.event === stage), `未进入 ${stage}`);
+        vi.advanceTimersByTime(4000);
+      }
+    } finally {
+      if (hanging) vi.useRealTimers();
+    }
 
     const res = await switchPromise;
 
@@ -841,7 +855,7 @@ describe('Agy 旧会话迁移（migrateLegacy）中途失败', () => {
   }, 30_000);
 
   it('C4-manual: 手动换号在重连失败后改走交接时，原账号整理阶段仍加载原原生会话号', async () => {
-    const h = createHarness('agy', { timings: { requestTimeoutMs: 4000 } });
+    const h = createHarness('agy');
     const origId = await seedLegacyAgy(h);
 
     h.setBehavior({ b: { mode: 'migrateReconnectFail' } });

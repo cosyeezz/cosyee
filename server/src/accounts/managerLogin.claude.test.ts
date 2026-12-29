@@ -59,12 +59,13 @@ function setup(timeout = 5000) {
   const mapped = loginDeps('claude', manager, db);
   const adapter = createClaudeAdapter({ ...mapped, rootDir,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
+  const setNetworkBinding = vi.fn(), clearNetworkBinding = vi.fn();
   const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { claude: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
     management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
-    readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() });
+    readNetworkBinding: () => ({ status: 'none' }), setNetworkBinding, clearNetworkBinding });
   close = async () => {
     await facade.dispose(); manager.dispose(); db.close();
     expect([leases, pages, running]).toEqual([0, 0, 0]);
@@ -80,7 +81,7 @@ function setup(timeout = 5000) {
     await vi.waitFor(() => expect(facade.getLogin(flowId)?.status, facade.getLogin(flowId)?.error ?? status).toBe(status), { interval: 5 });
     return facade.getLogin(flowId)!.accountId!;
   };
-  return { start, finish, wait, db, facade, manager, onChanged, host, get ctx() { return ctx; }, get dir() { return dir; }, get proc() { return proc; } };
+  return { start, finish, wait, db, facade, manager, onChanged, host, setNetworkBinding, clearNetworkBinding, get ctx() { return ctx; }, get dir() { return dir; }, get proc() { return proc; } };
 }
 
 function subscription(dir: string, accountUuid?: string, emailAddress?: string) {
@@ -141,6 +142,49 @@ it.each(['缺失', '过期', '确认前登记变化', '确认前凭据变化'])(
   expect(h.facade.list('claude').some(row => row.id === 'default')).toBe(false);
 });
 
+it.each(['取消', '关闭', '同名并发', '移除原账号'])('Claude 核验暂存目录期间%s回滚网络绑定、暂存和登记', async mode => {
+  const h = setup();
+  const route = { place: 'vm', via: 'direct' } as const;
+  let origin: string | undefined;
+  if (mode === '移除原账号') {
+    const first = h.start();
+    await h.wait(first.flowId, 'waiting'); h.finish();
+    origin = await h.wait(first.flowId, 'done');
+  }
+  const move = origin && await h.facade.setRoute(origin, route, 'claude');
+  if (move && move.status !== 'login-started') throw new Error('需要登录');
+  const { flowId } = move ? move.flow : h.start(undefined, route);
+  await h.wait(flowId, 'waiting');
+  const original = fs.promises.realpath;
+  let release!: (dir: string) => void;
+  const gate = new Promise<string>(resolve => { release = resolve; });
+  const entered = vi.fn();
+  const spy = vi.spyOn(fs.promises, 'realpath').mockImplementation(async file => {
+    if (String(file) !== h.dir) return original(file);
+    entered(); return gate;
+  });
+  try {
+    h.finish();
+    await vi.waitFor(() => expect(entered).toHaveBeenCalled());
+    expect(h.setNetworkBinding).toHaveBeenCalledOnce();
+    if (origin) h.db.write([{ op: 'remove', key: { family: 'claude', id: origin }, at: Date.now() }]);
+    if (mode === '同名并发') {
+      const dir = h.dir + 'other';
+      subscription(dir, 'one');
+      h.db.write([{ op: 'add', place: 'vm', directoryPlace: 'vm', family: 'claude',
+        account: { id: 'duplicate1', dir, label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
+    }
+    const before = h.db.snapshot();
+    const stop = mode === '取消' ? h.facade.cancelLogin(flowId) : mode === '关闭' ? h.facade.dispose() : h.wait(flowId, 'failed');
+    release(h.dir);
+    await stop;
+    expect(h.clearNetworkBinding).toHaveBeenCalledOnce();
+    expect(h.db.snapshot()).toEqual(before);
+    expect(fs.existsSync(h.dir)).toBe(false);
+    expect(h.facade.activeStagingDirs().size).toBe(0);
+  } finally { release(h.dir); spy.mockRestore(); }
+});
+
 it.each(['失败', '取消', '超时', '重启'])('Claude 新增%s不留账号和占用', async mode => {
   const h = setup(mode === '超时' ? 120 : 5000);
   const before = h.db.snapshot();
@@ -163,6 +207,30 @@ it.each(['失败', '取消', '超时', '重启'])('Claude 新增%s不留账号�
   expect(h.db.snapshot()).toEqual(before);
   expect(h.onChanged).not.toHaveBeenCalled();
   expect(h.facade.activeStagingDirs().size).toBe(0);
+});
+
+it('Claude 重登先等登记目录核验，核验完成才启动登录句柄', async () => {
+  const h = setup();
+  const first = h.start();
+  await h.wait(first.flowId, 'waiting'); h.finish();
+  const id = await h.wait(first.flowId, 'done');
+  const key = { family: 'claude', id } as const;
+  const previous = h.ctx;
+  let release!: (dir: string) => void;
+  const gate = new Promise<string>(resolve => { release = resolve; });
+  const spy = vi.spyOn(fs.promises, 'realpath').mockImplementationOnce(() => gate);
+  try {
+    h.db.write([{ op: 'remove', key, at: Date.now() }]);
+    h.db.write([{ op: 'restore', key, place: 'host' }]);
+    const { flowId } = h.start(id);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(h.db.get(key)?.directoryPlace).toBe('pending');
+    expect(h.ctx === previous).toBe(true);
+    release(h.dir);
+    await h.wait(flowId, 'waiting');
+    expect(h.ctx === previous).toBe(false);
+    await h.facade.cancelLogin(flowId);
+  } finally { release(h.dir); spy.mockRestore(); }
 });
 
 it('Claude 重登退出后才恢复；写库失败、身份变化与取消不覆盖旧登录', async () => {
@@ -246,6 +314,9 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   await h.wait(first.flowId, 'waiting'); h.finish();
   const id = await h.wait(first.flowId, 'done');
   const key = { family: 'claude', id } as const;
+  expect(h.db.get(key)?.directoryPlace).toBeUndefined();
+  expect(h.db.directoryReady(key)).toBeUndefined();
+  expect(h.db.placeOf(key)).toBe(place);
   h.db.write([{ op: 'patch', key, patch: { maxRuns: 3 } }]);
   expect(h.facade.previewRemove(id, 'claude').usage.boundSessions).toBe(1);
   const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, via: 'direct' } : { place: to }, 'claude');
@@ -255,7 +326,7 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   expect((await h.manager.inspectClaudeDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
   if (mode !== '空') {
     subscription(h.dir + 'other', 'one');
-    h.db.write([{ op: 'add', place: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
+    h.db.write([{ op: 'add', place: to, directoryPlace: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
       label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
   }
   const before = h.db.snapshot();

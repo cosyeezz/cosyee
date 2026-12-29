@@ -16,7 +16,6 @@ import type {
   EngineSkillInfo,
   EngineToolInfo,
   EngineType,
-  QuotaInfo,
   ResourcePolicy,
 } from './contract.ts';
 
@@ -49,8 +48,6 @@ export const ENGINE_ROUTES = {
   accounts: (type: EngineType) => `/api/engines/${seg(type)}/accounts`,
   /** GET EngineAccountQuery → EngineModel[] */
   models: (type: EngineType) => `/api/engines/${seg(type)}/models`,
-  /** GET EngineAccountQuery → QuotaInfo | null */
-  quota: (type: EngineType) => `/api/engines/${seg(type)}/quota`,
   /** GET EngineScopeQuery → EngineToolInfo[] */
   tools: (type: EngineType) => `/api/engines/${seg(type)}/tools`,
   /** GET EngineScopeQuery → EngineSkillInfo[] */
@@ -70,7 +67,6 @@ export interface EngineApiResponses {
   engines: EngineDescriptor[];
   accounts: EngineAccountInfo[];
   models: EngineModel[];
-  quota: QuotaInfo | null;
   tools: EngineToolInfo[];
   skills: EngineSkillInfo[];
   mcp: EngineMcpInfo[];

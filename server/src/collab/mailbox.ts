@@ -116,15 +116,13 @@ function extractPeerHost(urlStr: string): string | null {
   }
 }
 
-function matchRemoteToPeer(remotePlain: string, isLoop: boolean, peer: CollabPeer | undefined): boolean {
+function matchRemoteToPeer(remotePlain: string, isLoop: boolean, peer: CollabPeer | undefined): string | false {
   if (!peer?.url) return false;
   const host = extractPeerHost(peer.url);
   if (!host) return false;
   const expected = plainAddr(host).toLowerCase();
-  if (isLoop && (expected === 'localhost' || isLoopbackAddr(expected))) {
-    return true;
-  }
-  return expected === remotePlain;
+  return expected === remotePlain || (isLoop && (expected === 'localhost' || isLoopbackAddr(expected)))
+    ? peer.name : false;
 }
 
 /**
@@ -136,7 +134,7 @@ export async function verifyMailSource(
   remoteAddr: string | undefined,
   fromMachine: string,
   peers: Pick<MailboxPeers, 'resolve' | 'refresh'> | undefined,
-): Promise<boolean> {
+): Promise<string | false> {
   if (!remoteAddr || !fromMachine.trim() || !peers) return false;
   const remotePlain = plainAddr(remoteAddr).toLowerCase();
   if (!remotePlain) return false;
@@ -144,8 +142,8 @@ export async function verifyMailSource(
   const isTs = isTailscaleAddr(remotePlain);
   if (!isLoop && !isTs) return false;
 
-  const cached = peers.resolve(fromMachine);
-  if (matchRemoteToPeer(remotePlain, isLoop, cached)) return true;
+  const cached = matchRemoteToPeer(remotePlain, isLoop, peers.resolve(fromMachine));
+  if (cached) return cached;
 
   try {
     await peers.refresh(true);
@@ -284,14 +282,15 @@ export class Mailbox {
   /**
    * 接收一封入站邮件：INSERT OR IGNORE 落盘（写盘成功才返回），重复邮件返回 dup: true，新邮件异步分发。
    */
-  receive(envelope: MailEnvelope): { ok: true; dup: boolean } {
-    if (!envelope.type.startsWith('task.')) return this.storeIncoming(envelope, envelope.from);
-    const peer = this.peers.resolve(envelope.from)?.name ?? envelope.from.trim();
+  receive(envelope: MailEnvelope, verifiedPeer?: string): { ok: true; dup: boolean } {
+    if (!envelope.type.startsWith('task.') && envelope.type !== 'session.msg') return this.storeIncoming(envelope, envelope.from);
+    const peer = verifiedPeer ?? this.peers.resolve(envelope.from)?.name ?? envelope.from.trim();
     // 远端别名可以恰好等于本机名，但解析后的机器不能冒充自投。
     if (this.isSelfPeer(peer)) {
       return this.db.transaction(() => {
         const result = this.storeIncoming(envelope, peer);
-        if (!result.dup) this.db.markMailInProcessed(envelope.id, this.now(), '远端任务来源与本机同名');
+        if (!result.dup) this.db.markMailInProcessed(envelope.id, this.now(),
+          envelope.type === 'session.msg' ? '远端消息来源与本机同名' : '远端任务来源与本机同名');
         return result;
       });
     }

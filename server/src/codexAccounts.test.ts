@@ -562,13 +562,33 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     } finally { acc.dispose(); }
   });
 
+  it.each(['合并失败', '自己失败', '合并时取消'])('Codex 重置复查：%s', async mode => {
+    const readRateLimits = vi.fn(async () => null);
+    const { acc, baseHome } = setup({ readRateLimits }, true);
+    writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
+    let alive = true;
+    let calls = 0;
+    acc.bindQuotaRunner(async (_id, _generation, _manual, run) => {
+      if (++calls === 1 && mode !== '自己失败') {
+        if (mode === '合并时取消') alive = false;
+        return false;
+      }
+      return run(new AbortController().signal);
+    });
+    try {
+      expect(await acc['refreshQuotaNow']('default', false, undefined, () => alive)).toBeNull();
+      expect(calls).toBe(mode === '合并失败' ? 2 : 1);
+      expect(readRateLimits).toHaveBeenCalledTimes(mode === '合并时取消' ? 0 : 1);
+    } finally { acc.dispose(); }
+  });
+
   function bindService(acc: CodexAccounts) {
     const db = store.accountDb;
     const scheduler = new Scheduler();
     const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false };
     const service = new AccountService({ db, scheduler, running: () => 0, occupied: () => false, broadcast: () => {},
       families: () => new AccountSnapshotIndex(db.snapshot()).snapshot().families,
-      sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, agy: source, codex: acc, pi: source, codebuddy: source, dsh: source },
+      sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false }, agy: source, codex: acc, pi: source, codebuddy: source, dsh: source },
       usage: async () => null, record: vi.fn(), balance: async () => null, cleanupKiro: async () => 'retry' });
     return { service, scheduler };
   }
@@ -638,7 +658,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     writeChatgptAuth(baseHome, 'def@example.com', 'ws-def');
     writeChatgptAuth(dir, 'extra@example.com', 'ws-extra');
     const db = store.accountDb;
-    db.write([{ op: 'add', family: 'codex', account: { id: 'extra001', dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', family: 'codex', directoryPlace: 'host', account: { id: 'extra001', dir, label: '', createdAt: 1 } }]);
     for (const home of [baseHome, dir]) fs.writeFileSync(path.join(home, 'cosyee-reset-probe.json'), JSON.stringify({ enabled: true }));
     acc.init();
     const write = db.write.bind(db);
@@ -673,7 +693,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(readRateLimits).not.toHaveBeenCalled();
     const { service, scheduler } = bindService(acc);
     try {
-      await vi.waitFor(() => expect(acc.list({ probe: false }).list[0]?.quota)
+      await vi.waitFor(() => expect(acc['observedQuota']('default'))
         .toMatchObject({ groups: [{ primary: { usedPercent: 23 } }] }));
       expect(readRateLimits).toHaveBeenCalledOnce();
       expect(enabled).toHaveBeenCalledOnce();
@@ -757,10 +777,10 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
 
     // 同刻首个观测保留，列表直接读下一次较新的推送。
     acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 60 } } });
-    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(12);
+    expect(acc['observedQuota']('default')?.groups[0]?.primary?.usedPercent).toBe(12);
     advance(1);
     acc.noteRateLimits('default', { rateLimits: { limitId: 'codex', primary: { usedPercent: 55, windowDurationMins: 300, resetsAt: 1760000000 } } });
-    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(55);
+    expect(acc['observedQuota']('default')?.groups[0]?.primary?.usedPercent).toBe(55);
 
     // 缓存新鲜时：list({ refresh: true }) 强制重新探测账号与额度
     advance(1_000);
@@ -986,7 +1006,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(saved.generation).toBe(before.generation + 1);
     const row = new AccountSnapshotIndex(db.snapshot()).snapshot().rows.find(r => r.family === key.family && r.id === key.id);
     expect(row).toMatchObject({
-      active: true, email: 'new@example.com', login: { status: 'loggedIn', lastLoginAt: null }, quota: { value: null },
+      active: true, email: 'new@example.com', login: { status: 'loggedIn', lastLoginAt: null }, unifiedQuota: { windows: [] },
     });
     expect(JSON.stringify(row)).not.toMatch(/ws-new|secret-|loginId|keyHint|[a-f0-9]{64}/);
     const checkedAt = advance(10);
@@ -1036,7 +1056,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(db.get(key)?.observation?.quota).toEqual({ status: 'unknown', checkedAt: null, fetchedAt: null, value: null });
     expect(row).toMatchObject({
       authMode: 'apiKey', login: { status: 'loggedIn', lastLoginAt: null },
-      quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+      quota: { status: 'unavailable', checkedAt: null, fetchedAt: null }, unifiedQuota: { windows: [] },
     });
     expect(db.get(key)?.generation).toBe(2);
     expect(db.get(key)?.identityHash).toMatch(/^[0-9a-f]{64}$/);
@@ -1066,7 +1086,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const first = db.get(key)!;
     advance(10);
     acc.noteRateLimits(key.id, limits(32), first.generation);
-    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(32);
+    expect(acc['observedQuota'](key.id)?.groups[0]?.primary?.usedPercent).toBe(32);
     advance(10);
     db.write([{ op: 'observe', key, generation: first.generation, value: {
       at: 1_700_000_000_020, login: { status: 'loggedIn', lastLoginAt: 300, expiresAt: 500 }, name: 'previous',
@@ -1101,7 +1121,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(db.revision).toBe(revision + 1);
       const entry = acc.list({ probe: false }).list[0];
       if (mode === '退出') expect(entry).toBeUndefined();
-      else expect(entry?.quota).toBeNull();
+      else expect(acc['observedQuota'](key.id)).toBeNull();
       await observe();
       expect(db.get(key)?.generation).toBe(next.generation);
     } finally {
@@ -1135,7 +1155,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const revision = db.revision;
     acc.noteRateLimits(key.id, limits(44), gen, 1_700_000_000_025);
     expect(db.revision).toBe(revision);
-    expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(14);
+    expect(acc['observedQuota'](key.id)?.groups[0]?.primary?.usedPercent).toBe(14);
     acc.dispose();
   });
 
@@ -1200,8 +1220,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const identityHash = computeCodexIdentityHash({ email: 'test@example.com', accountId: 'workspace-private' })!;
     const quota = parseCodexRateLimits({ rateLimits: { limitId: 'codex', primary: { usedPercent: 32 } } }, 100);
     db.write([
-      { op: 'add', family: 'agy', account: { id: key.id, dir: path.join(tmp, 'other'), label: '', createdAt: 1 } },
-      { op: 'add', family: 'codex', account: { id: key.id, dir, label: '原名', createdAt: 1,
+      { op: 'add', directoryPlace: 'host', family: 'agy', account: { id: key.id, dir: path.join(tmp, 'other'), label: '', createdAt: 1 } },
+      { op: 'add', directoryPlace: 'host', family: 'codex', account: { id: key.id, dir, label: '原名', createdAt: 1,
         ...(matched ? { identityHash } : {}) } },
       { op: 'observe', key, generation: 1, value: {
         at: 100, login: { status: 'loggedOut', lastLoginAt: 60, expiresAt: 90 }, quota, planType: 'plus',
@@ -1237,7 +1257,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     acc.noteRateLimits(key.id, limits, gen);
     const visible = () => new AccountSnapshotIndex(db.snapshot(), { now: () => advance(0) })
       .snapshot().rows.find(r => r.family === key.family && r.id === key.id);
-    expect(visible()?.quota).toMatchObject({ status: 'ok', value: { groups: [{ primary: { usedPercent: 41 } }] } });
+    expect(visible()).toMatchObject({ quota: { status: 'ok' }, unifiedQuota: { windows: [{ usedPercent: 41 }] } });
     const revision = db.revision;
     for (const raw of ['{', '{"auth_mode":"apikey"}', '{"auth_mode":"chatgpt","tokens":{"id_token":"bad"}}']) {
       fs.writeFileSync(path.join(dir, 'auth.json'), raw);
@@ -1253,15 +1273,15 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect(acc.supportsSnapshotRefresh(key.id)).toBe(false);
     expect(db.get(key)?.observation?.quota).toEqual({ status: 'unknown', checkedAt: null, fetchedAt: null, value: null });
     expect(visible()).toMatchObject({
-      authMode: 'apiKey', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+      authMode: 'apiKey', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null }, unifiedQuota: { windows: [] },
     });
     advance(1);
     writeChatgptAuth(dir, 'another@example.com', 'ws-next');
     await acc.observeLocalLogin(key.id, gen + 1, signal);
     expect(db.get(key)?.generation).toBe(gen + 2);
     acc.noteRateLimits(key.id, limits, gen);
-    expect(visible()).toMatchObject({ email: 'another@example.com', quota: { status: 'unknown', value: null } });
-    expect(acc.list({ probe: false }).list.find(r => r.id === key.id)?.quota).toBeNull();
+    expect(visible()).toMatchObject({ email: 'another@example.com', quota: { status: 'unknown' }, unifiedQuota: { windows: [] } });
+    expect(acc['observedQuota'](key.id)).toBeNull();
     advance(1);
     acc.noteRateLimits(key.id, limits, gen + 2);
     expect(visible()?.quota.status).toBe('ok');
@@ -1289,7 +1309,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const key = { family: 'codex', id: 'legacy01' } as const;
     const dir = path.join(root, key.id);
     writeChatgptAuth(dir, 'current@example.com', 'ws-now');
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', family: key.family, directoryPlace: 'host', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
     const note = () => db.write([{ op: 'observe', key, generation: 1, value: {
       at: advance(1), login: { status: 'loggedIn', lastLoginAt: 100 }, email: 'old@example.com',
       quota: parseCodexRateLimits(limits(78), advance(0)),
@@ -1328,7 +1348,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const ac = new AbortController();
     writeChatgptAuth(dir, 'first@example.com', 'ws-first');
     const identityHash = computeCodexIdentityHash(readAuthJsonMeta(dir)!)!;
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1, identityHash } }]);
+    db.write([{ op: 'add', family: key.family, directoryPlace: 'host', account: { id: key.id, dir, label: '', createdAt: 1, identityHash } }]);
     acc.noteRateLimits(key.id, limits(21), 1);
     const before = db.get(key)!;
     expect(before.observation?.quota.status).toBe('ok');
@@ -1360,7 +1380,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
         }
         if (mode === '换号' || mode === '本地观察先提交') {
           expect(db.get(key)).toMatchObject({ generation: 2, observation: { email: 'second@example.com', quota: { value: null } } });
-          expect(acc.list({ probe: false }).list[0]?.quota).toBeNull();
+          expect(acc['observedQuota'](key.id)).toBeNull();
         }
       }
     } finally {
@@ -1471,7 +1491,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       const dir = path.join(root, key.id);
       writeApiKeyAuth(dir, 'private-key');
       const db = store.accountDb;
-      db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+      db.write([{ op: 'add', directoryPlace: 'host', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
       const ac = new AbortController();
       const pending = acc.observeLocalLogin(key.id, 1, ac.signal);
       if (mode === '取消') ac.abort();
@@ -1516,7 +1536,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const identityHash = computeCodexIdentityHash(readAuthJsonMeta(dir)!)!;
     const at = advance(0);
     const initial = { rateLimits: { limitId: 'codex', primary: { usedPercent: 25 }, secondary: { usedPercent: 37 } } };
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1, identityHash } }]);
+    db.write([{ op: 'add', family: key.family, directoryPlace: 'host', account: { id: key.id, dir, label: '', createdAt: 1, identityHash } }]);
     if (cached) acc.noteRateLimits(key.id, initial, 1);
     else db.write([{ op: 'observe', key, generation: 1, value: {
       at, login: { status: 'loggedIn' }, quota: parseCodexRateLimits(initial, at),
@@ -1550,7 +1570,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       expect(same()).toBe(true);
       const entry = acc.list({ probe: false }).list.find(r => r.id === key.id);
       // 换回原身份后，只要库中仍有同身份观测，重启后也应可见。
-      expect(entry?.quota?.groups[0]?.primary?.usedPercent).toBe(25);
+      expect(entry).not.toHaveProperty('quota');
+      expect(acc['observedQuota'](key.id)?.groups[0]?.primary?.usedPercent).toBe(25);
       advance(10);
       acc.noteRateLimits(key.id, update, 1);
       expect(record).toHaveBeenCalledTimes(1);
@@ -1573,7 +1594,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const dir = path.join(root, key.id);
     const db = store.accountDb;
     writeChatgptAuth(dir, 'same@example.com', 'first');
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', family: key.family, directoryPlace: 'host', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
     const current = acc.captureAccount(key.id);
     acc.noteRateLimits(key.id, { rateLimits: { limitId: 'codex', secondary: { usedPercent: 30 } } });
     expect(current()).toBe(true);
@@ -1623,7 +1644,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const other = { family: 'agy', id: key.id } as const;
     const dir = path.join(root, key.id);
     writeChatgptAuth(dir, 'one@example.com', 'first');
-    db.write([key, other].map(k => ({ op: 'add', family: k.family, account: {
+    db.write([key, other].map(k => ({ op: 'add', family: k.family, directoryPlace: 'host', account: {
       id: k.id, label: '', dir: k === key ? dir : path.join(tmp, 'other'), createdAt: 1,
     } })));
     const list = vi.spyOn(acc, 'list');
@@ -1738,7 +1759,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const dir = path.join(root, key.id);
     writeChatgptAuth(dir, 'one@example.com', 'first');
     const db = store.accountDb;
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'host', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
     try {
       acc.runResetProbe(key.id);
       expect(db.get(key)?.observation?.resetProbe?.state).toBe('sending');
@@ -1784,7 +1805,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       const at = row.observation!.quota.checkedAt! + 1;
       store.accountDb.write([{ op: 'observe', key, generation: row.generation,
         value: { at, quota: parseCodexRateLimits(limits(77), at) } }]);
-      expect(acc.list({ probe: false }).list[0]?.quota?.groups[0]?.primary?.usedPercent).toBe(77);
+      expect(acc['observedQuota'](key.id)?.groups[0]?.primary?.usedPercent).toBe(77);
       expect(readRateLimits).toHaveBeenCalledTimes(3);
     } finally { acc.dispose(); }
   });
@@ -1817,7 +1838,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
       await vi.waitFor(() => expect(purge.accountUseCount(db, key)).toBe(0));
       expect(db.revision).toBe(revision);
       expect(db.get(key)?.observation?.quota.value).toBeNull();
-      expect(acc.list({ probe: false }).list[0]?.quota).toBeNull();
+      expect(acc['observedQuota'](key.id)).toBeNull();
     } finally {
       resume();
       acc.dispose();
@@ -1894,7 +1915,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     writeChatgptAuth(baseHome, 'host@example.com', 'ws');
     const dir = path.join(root, 'codex001');
     writeChatgptAuth(dir, 'vm@example.com', 'ws2');
-    store.accountDb.write([{ op: 'add', family: 'codex', account: { id: 'codex001', dir, label: '', createdAt: 1 } }]);
+    store.accountDb.write([{ op: 'add', family: 'codex', directoryPlace: 'vm', account: { id: 'codex001', dir, label: '', createdAt: 1 } }]);
     const signal = new AbortController().signal;
 
     // 本机账号仍被 hostBlocked 拒绝
@@ -1968,7 +1989,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     writeChatgptAuth(baseHome, 'same@example.com', 'same');
     writeChatgptAuth(dir, 'same@example.com', 'same');
     db.write([
-      { op: 'add', family: 'codex', account: { id: key.id, label: '', dir, createdAt: 1 } },
+      { op: 'add', family: 'codex', directoryPlace: 'host', account: { id: key.id, label: '', dir, createdAt: 1 } },
       { op: 'add', family: 'agy', account: { id: key.id, label: '', dir: path.join(tmp, 'other', key.id), createdAt: 1 } },
     ]);
     const peer = new StateStore(path.join(tmp, 'state.json'), { defaultDirs: { codex: baseHome } });
@@ -2012,7 +2033,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const db = store.accountDb;
     const dir = path.join(root, key.id);
     writeApiKeyAuth(dir, 'synthetic');
-    db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', family: 'codex', directoryPlace: 'host', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
     if (disabled) store.setAccountDisabled('codex', key.id, true);
     const peer = new CodexAccounts({ store, resolveCodex: () => null, baseHome: () => path.join(tmp, 'default-codex') });
     try {
@@ -2047,7 +2068,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     const db = store.accountDb;
     const dir = path.join(root, key.id);
     writeChatgptAuth(dir, 'unit@example.com', 'test');
-    db.write([{ op: 'add', family: 'codex', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', family: 'codex', directoryPlace: 'host', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
     const cleanup = purge.createAccountPurge(db, { inspect: () => ({
       running: false, loggingIn: false, shared: false, sourceBound: false, ownsDirectory: true,
       root, protectedDirs: [], external: 'none',
@@ -2098,8 +2119,8 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     writeChatgptAuth(dir2, 'other@example.com', 'ws-other', 'plus');
     const key = { family: 'codex', id: 'aaaa1111' } as const;
     store.accountDb.write([
-      { op: 'add', family: 'codex', account: { id: key.id, label: '重复', dir: dir1, createdAt: 1 } },
-      { op: 'add', family: 'codex', account: { id: 'bbbb2222', label: '独立', dir: dir2, createdAt: 2 } },
+      { op: 'add', family: 'codex', directoryPlace: 'host', account: { id: key.id, label: '重复', dir: dir1, createdAt: 1 } },
+      { op: 'add', family: 'codex', directoryPlace: 'host', account: { id: 'bbbb2222', label: '独立', dir: dir2, createdAt: 2 } },
       { op: 'delegate', group: 'codex', id: key.id },
     ]);
 
@@ -2203,7 +2224,6 @@ describe('HTTP 路由与 Manager codex 路线选择', () => {
         if (backend === 'codex') return fakeCodexBackend.models({ cwd: _cwd });
         throw new Error('not configured');
       },
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,

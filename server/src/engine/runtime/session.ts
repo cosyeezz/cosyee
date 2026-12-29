@@ -668,6 +668,7 @@ export class Session implements EngineSession {
   }
 
   // 原条目是回执和撤回的身份。正文只在调用驱动时生成，不能回写原条目。
+  consumeCompact?: (id: string, messageId: string) => void;
   renderInput?: (item: EngineQueueItem) => { body: EngineQueueItem; committed: () => void } | undefined;
   private readonly rendered = new WeakMap<EngineQueueItem, { body: EngineQueueItem; committed: () => void }>();
 
@@ -678,10 +679,7 @@ export class Session implements EngineSession {
     this.store.user(record, turnId, body, mode);
     // 开轮后、宿主收到事件前崩溃也不能再次带回同一份内容。
     const inject = body.meta?.compactInject;
-    if (typeof inject === 'string') {
-      const current = this.compactionRecord as { id?: string; stage?: string } | undefined;
-      if (current?.stage === 'inject' && current.id === inject) this.saveCompaction(null);
-    }
+    if (typeof inject === 'string') this.consumeCompact?.(inject, body.messageId);
   }
 
   private publishConsumption(item: EngineQueueItem, claim?: DeliveryClaim) {
@@ -2085,7 +2083,7 @@ export class Session implements EngineSession {
         content: [{ type: 'text', text }] };
       const origin: DeliveryOrigin = { kind: 'interrupted', turnId };
       try {
-        await this.registry.mailbox.deliverSystemHead<DriverSession, SendResult>(this.sessionId, item, {
+        return await this.registry.mailbox.deliverSystemHead<DriverSession, SendResult>(this.sessionId, item, {
           binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]), origin, separateTail,
           ready: live => {
             const allowed = ready(live);

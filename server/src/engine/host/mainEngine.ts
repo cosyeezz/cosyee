@@ -1,6 +1,7 @@
 import type { ConfigPorts } from '../../session/coordinator/configure.js';
 import { classifyEngineStop } from '../../session/coordinator/retryPolicy.js';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, MAIN_ENGINES, type CompressionProgress, type ConfigureResult,
   type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
@@ -60,6 +61,8 @@ export interface V2MainOptions {
   onCompression?(progress: CompressionProgress): void;
   /** 到线或模型请求时能否开始压缩（交接、换号期间不能） */
   compactAllowed?(): boolean;
+  compactRetryAllowed?(runner: V2MainEngine, record: CompactionRecord): boolean;
+  recordAllowed?(): boolean;
   manualCompactError?(): string | undefined;
   /** 临时权限模式变化（仅同步界面展示，不改写会话保存配置） */
   onTemporaryMode?(permissionMode: PermissionMode): void;
@@ -76,7 +79,9 @@ export interface V2MainEngine extends MainEngine {
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;
-  resumeInterrupted(turnId: string, text: string, allowed: () => boolean, separateTail?: boolean): Promise<void>;
+  resumeInterrupted(turnId: string, text: string, allowed: () => boolean, separateTail?: boolean): Promise<boolean>;
+  readonly compactRetryPending: boolean;
+  startCompactRecovery(record: CompactionRecord, bindingEpoch: string): void;
   /** 换号或重启前强行停下，回合留着以后续跑 */
   suspendTurn(): void;
   /** 不换号、不重启了，停下的回合不再续跑 */
@@ -88,11 +93,11 @@ export interface V2MainEngine extends MainEngine {
   startQuotaCompact(): Promise<void>;
   /** 交接：排队消息暂扣，未答复的旧卡片撤掉。messageId 是整理指令，发送时不排在暂扣消息后面 */
   holdForHandoff(messageId?: string): Promise<void>;
-  /** 模型调用了 request_compaction，工具已返回整理提示 */
+  /** 模型调用 request_compaction，在安全点压缩或返回阻塞原因 */
   /** 不能压缩时返回原因 */
   requestCompaction(focus: string): string | undefined;
   /** 引擎钩子来取压缩后要带回的内容。流程自己会带回时返回 null */
-  compactContext(): string | null;
+  compactContext(recordAllowed?: boolean): string | null;
   /** 正在排空时返回拒绝新工具的理由 */
   toolGate(): string | null;
   /** 每批工具执行完后要附带的提醒 */
@@ -178,11 +183,19 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let ran = false;
   /** 流程内的回合不外报，先记着第一个，流程结束且没有后续回合时补报 */
   let swallowed: TurnEndInfo | undefined;
-  let tidyTurn: string | undefined;
   /** 正带着压缩后内容投递的消息 */
   let carrier: string | undefined;
   let continuationId: string | undefined;
-  let afterCompact: ((s: Session) => Promise<void>) | undefined;
+  let afterCompact: { attempt?: CompactionRecord; emptyTurn: boolean; run(s: Session): Promise<boolean>; cancel(): void } | undefined;
+  let carriedRecord: CompactionRecord | undefined;
+  let recoveryClaim: { record: CompactionRecord; epoch: number; bindingEpoch: string } | undefined;
+  let releaseOwner: { record: CompactionRecord; epoch: number; session: Session; bindingEpoch: string;
+    compactReleased?: boolean; resumed?: boolean } | undefined;
+  function cancelResume(attempt?: CompactionRecord) {
+    if (attempt && afterCompact?.attempt !== attempt) return;
+    afterCompact?.cancel();
+    afterCompact = undefined;
+  }
   const saved = promptStore?.read(sessionId);
   let notes = saved?.notes ?? [];
   const replying = new Set<string>();
@@ -218,7 +231,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let headId: string | undefined;
   /** 正在交接：压缩完不放行排队的消息，压缩内容改由整理指令带上 */
   let parked = false;
-  const settled = () => !compaction.active && !state.turn && !state.queue.length && !list().length && !active().length
+  const settled = () => !compaction.active && !compaction.retryPending && !state.turn && !state.queue.length && !list().length && !active().length
     && !waiting().delegates && state.compaction?.phase !== 'running';
   const canReset = () => !!session && !pending && !closing && status === 'idle' && settled();
   /** 启动内容可能变了：和启动时一致就不用重建，和上次核对一致就不推迟重建 */
@@ -321,7 +334,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       new Set(added)) ?? '';
   }
   /** 压缩后要带回的内容：纪要原文、接力重点、仍在跑的后台任务、启动后的工具限制 */
-  function contextText(record?: CompactionRecord, body = ''): string {
+  function canCarryNotes(): boolean {
+    return !!init.decisionStore && !!init.decisions && options.recordAllowed?.() === true &&
+      !startInputs?.deny.includes('record_decision') && !liveDisabled.some(name => canonicalCosyeeToolName(name) === 'record_decision');
+  }
+  function contextText(record?: CompactionRecord, body = '', allowNotes = true): string {
     const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
     const unread = init.delegateJobs?.unreadResultIds(sessionId).filter(id => {
       // 只认完整编号，前后多出字符的不算已经写过。
@@ -329,7 +346,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       return !whole.test(body) && !state.queue.some(item => item.content.some(part => part.type === 'text' && whole.test(part.text)));
     });
     return [
-      init.decisions?.compactContext({ sessionId, phase: 'after' }) ?? '',
+      allowNotes && canCarryNotes() && init.decisions?.compactContext({ sessionId, phase: 'after', recordAllowed: true }),
       focus && `【接力重点】\n${focus}`,
       backgroundText([
         ...active().map(task => ({ id: task.taskId, text: task.description || task.command || task.kind || '后台任务' })),
@@ -343,41 +360,117 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   /** 把内容拼在正文前面，界面仍显示原文。没有要补的内容也要标记，这条送达后压缩才算收尾 */
   function carry(message: EngineMessage, record: CompactionRecord, text: string, shown: string): EngineMessage {
     carrier = message.messageId;
+    carriedRecord = record;
     return { ...message, content: text ? [{ type: 'text', text: `${text}\n\n` }, ...message.content] : message.content,
       meta: { ...message.meta, compactInject: record.id, displayText: shown } };
   }
   const carried = (record: CompactionRecord) => !!carrier || state.queue.some(item => item.meta?.compactInject === record.id);
-  async function release(s: EngineSession): Promise<boolean> {
+  async function release(s: EngineSession, released?: () => void, alreadyReleased = false): Promise<boolean> {
     const target = local(s);
     const lane = target.registry.mailbox;
-    const resume = afterCompact;
-    afterCompact = undefined;
+    const owner = released ? releaseOwner : undefined;
+    const resume = !owner || afterCompact?.attempt === owner.record ? afterCompact : undefined;
     const any = lane.hasPending(sessionId);
     if (resume) {
       // 恢复说明不是队列项；不能在核对旧回合前让普通泵抢走原批次。
-      lane.clearHoldSync(sessionId, 'compact');
-      await resume(target);
-      // 上面解扣时没有唤醒。旧回合若已结束，续接不会开轮，要在这里放行队首；开了轮则等轮末。
-      lane.wakeHead(sessionId);
-      // 压缩重试可能已经结清旧回合，续接头未获预留；仍用原批次许可复核后放行。
-    } else lane.finishCompact(sessionId);
-    if (any && !parked && !suspended() && lane.holdReasons(sessionId).includes('restart')) {
-      const permit = lane.recoveryPermit(sessionId, () => closing ? undefined : session);
-      permit?.();
+      if (!alreadyReleased && !owner?.compactReleased) lane.clearHoldSync(sessionId, 'compact');
+      if (owner) owner.compactReleased = true;
+      afterCompact = undefined;
+      let accepted: boolean;
+      try { accepted = await resume.run(target); }
+      catch (error) { console.warn('压缩解扣后恢复旧回合失败', error); return false; }
+      if (!accepted || (owner && owner !== releaseOwner)) return false;
+      if (owner) owner.resumed = true;
+      // 旧回合续接受理后才唤醒队尾，已开轮则等轮末。
+      try { lane.wakeHead(sessionId); }
+      catch (error) { console.warn('解扣后唤醒队首失败', error); }
+    } else if (!owner?.compactReleased) {
+      lane.finishCompact(sessionId);
+      if (owner) owner.compactReleased = true;
     }
-    return !!resume || (!parked && any);
+    // compact 已提交时只重试剩余的 restart；不能把有排队消息当作已放行。
+    if (any && !parked && lane.holdReasons(sessionId).includes('restart')) {
+      const permit = lane.recoveryPermit(sessionId, () => suspended() || (owner && owner !== releaseOwner) ? undefined : session);
+      if (!permit?.() || lane.holdReasons(sessionId).includes('restart')) throw fault('CONFLICT', '压缩队尾仍在等待重启放行');
+    }
+    released?.();
+    return !!resume || !!owner?.resumed || (!parked && any);
   }
-  async function deliver(s: EngineSession, record: CompactionRecord): Promise<boolean> {
-    if (!contextText(record)) compaction.delivered(record.id);
-    if (await release(s)) return true;
-    if (!record.resume || parked || suspended()) return false;
-    const next: EngineMessage = { messageId: randomUUID(), mode: 'queue', meta: { origin: 'continue' },
+  async function deliver(s: EngineSession, record: CompactionRecord): Promise<boolean | undefined> {
+    const target = local(s);
+    const lane = target.registry.mailbox;
+    // 启动扫描可能捡到正在恢复的 /compact 本身，也可能捡到断电前的空压缩轮。
+    // 本轮已压完且旧轮已消失，不再投递恢复说明；仍由原解扣路径放行队尾与 restart。
+    const last = state.lastTurn;
+    if (afterCompact?.attempt === record && afterCompact.emptyTurn && record.origin === 'manual' && !record.resume &&
+        last?.startedBy === 'engine' && last.compacted && last.outcome === 'ok' && !last.messageIds.length &&
+        !target.store.hasAnyInflight(sessionId)) cancelResume(record);
+    const interrupted = afterCompact?.attempt === record || !!releaseOwner?.resumed;
+    if (!interrupted && target.store.hasAnyInflight(sessionId)) return;
+    if (record.work?.delivery?.state === 'unknown' && !target.store.seen(sessionId, record.work.delivery.messageId)) return;
+    const empty = !contextText(record);
+    const valid = guard(() => compaction.injecting === record && target.registry.isCurrent(target));
+    const persist = (work: NonNullable<CompactionRecord['work']>) => {
+      if (compareWrite(record, { ...record, work }) !== true) throw fault('CANCELLED', '压缩待办已替换');
+      record.work = work;
+    };
+    if (!record.work && !interrupted && record.resume && !parked && !lane.hasPending(sessionId)) {
+      persist({ released: false, delivery: { kind: 'auto', state: 'unaccepted', messageId: randomUUID() } });
+    }
+    const delivery = record.work?.delivery;
+    let committed = !!record.work?.released;
+    try {
+      if ((!committed || interrupted) && await release(s, () => {
+        committed = true;
+        if (record.work && !interrupted) persist({ ...record.work, released: true });
+      }, committed)) {
+        if (delivery && !interrupted && delivery.state !== 'accepted' && !target.store.seen(sessionId, delivery.messageId)) return;
+        if (empty) compaction.delivered(record.id, record);
+        return true;
+      }
+    } catch (error) {
+      if (!committed) throw error;
+      console.warn('压缩解扣后续接失败', error);
+      return record.work || interrupted ? undefined : false;
+    }
+    if (interrupted) return undefined;
+    if (!delivery || delivery.kind !== 'auto') {
+      if (empty && !delivery) compaction.delivered(record.id, record);
+      return delivery ? undefined : false;
+    }
+    try {
+      return await continueCompact(target, record, delivery, empty, valid);
+    } catch (error) {
+      // 到这里解扣已提交，后续读库、对账和通知失败均不能再进入解扣退避。
+      console.warn('压缩续接待对账', error);
+      return;
+    }
+  }
+  async function continueCompact(target: Session, record: CompactionRecord,
+    delivery: NonNullable<NonNullable<CompactionRecord['work']>['delivery']>, empty: boolean, valid: () => boolean) {
+    const lane = target.registry.mailbox;
+    const accepted = () => target.store.seen(sessionId, delivery.messageId);
+    if (delivery.state === 'accepted' || accepted()) {
+      if (empty) compaction.delivered(record.id, record);
+      return true;
+    }
+    if (!valid() || parked || delivery.state !== 'unaccepted' || target.store.receipts.stateOf(sessionId, delivery.messageId)) return;
+    const next: EngineMessage = { messageId: delivery.messageId, mode: 'queue', meta: { origin: 'continue' },
       content: [{ type: 'text', text: AUTO_CONTINUE_TEXT }] };
     continuationId = next.messageId;
     let sent = false;
     try {
-      const result = await local(s).send(next, guard(() => !parked && !compaction.active && !local(s).registry.mailbox.hasPending(sessionId)));
-      return sent = !!result && result.state !== 'duplicate';
+      const result = await target.send(next, () => valid() && !parked && !lane.hasPending(sessionId));
+      sent = (!!result && result.state !== 'duplicate') || accepted();
+      if (sent && empty) compaction.delivered(record.id, record);
+      return sent || (!empty ? false : undefined);
+    } catch (error) {
+      report('压缩后续接', error);
+      if (accepted()) {
+        if (empty) compaction.delivered(record.id, record);
+        return true;
+      }
+      return empty ? undefined : false;
     } finally {
       continuationId = undefined;
       // 没发出去就让下一条消息带回；投递不明的仍在队列里，不会重复带。
@@ -388,6 +481,48 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     if (info.ok) hooks.onTurnOk?.();
     hooks.onTurnEnd(drainStopped ? { ...info, drainStopped } : info);
     drainStopped = false;
+  }
+  function ownsDelivery(record: CompactionRecord): boolean {
+    const owner = releaseOwner;
+    return !!owner && owner.record === record && owner.session === session && owner.session.registry.isCurrent(owner.session) &&
+      owner.bindingEpoch === owner.session.store.bindingEpoch(sessionId) &&
+      (!recoveryClaim || (recoveryClaim.bindingEpoch === owner.bindingEpoch && isDeepStrictEqual(recoveryClaim.record, record)));
+  }
+  const pins = new WeakMap<CompactionRecord, { target: Session; epoch: string; consumed?: boolean }>();
+  function admitDelivery(record: CompactionRecord): boolean {
+    const pin = pins.get(record);
+    return !!pin && pin.target.store.transaction(() => ownsDelivery(record) && pin.target === session &&
+      compaction.matchesPersisted(pin.target.compactionRecord, record));
+  }
+  function compareWrite(record: CompactionRecord, next: CompactionRecord | null): boolean | 'consumed' {
+    const pin = pins.get(record);
+    if (!pin) {
+      if (session instanceof Session || !compaction.matchesPersisted(temporary, record)) return false;
+      temporary = next ?? undefined;
+      compaction.persistedAs(record, next);
+      return true;
+    }
+    const { target, epoch } = pin;
+    const result = target.store.transaction(() => {
+      if (target !== session || !target.registry.isCurrent(target) || target.store.bindingEpoch(sessionId) !== epoch ||
+          (releaseOwner?.record === record && !ownsDelivery(record)) ||
+          (recoveryClaim && !isDeepStrictEqual(recoveryClaim.record, record))) return false;
+      const saved = target.compactionRecord;
+      if (saved === undefined && pin.consumed) return 'consumed';
+      if (!compaction.matchesPersisted(saved, record)) return false;
+      target.saveCompaction(next);
+      return true;
+    });
+    // 开轮清库可能还在外层事务中；回滚后仍须按原件核对，不能提前遗忘基线。
+    if (result === true && next) compaction.persistedAs(record, next);
+    return result;
+  }
+  // 开轮事务已持有写锁。仅本次载体可以消费对应的完整记录。
+  function consumeCompact(id: string, messageId: string) {
+    const record = compaction.injecting;
+    if (!record || record.id !== id || record !== carriedRecord || carrier !== messageId) return;
+    const pin = pins.get(record);
+    if (pin && compareWrite(record, null) === true) pin.consumed = true;
   }
   let temporary: CompactionRecord | undefined;
   const compaction = new Compaction({
@@ -404,7 +539,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         delegateConversationIds: (init.delegateJobs?.list() ?? [])
           .filter(job => job.state === 'running' || job.state === 'resuming').map(job => job.conversationId),
         unreadResultIds: init.delegateJobs?.unreadResultIds(sessionId) ?? [],
-        notesPath: init.decisionStore?.notes.filePath(sessionId),
+        notesPath: canCarryNotes() ? init.decisionStore?.notes.filePath(sessionId) : undefined,
       };
     },
     write(record) {
@@ -423,20 +558,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     unhold: () => {
       if (session instanceof Session) session.registry.mailbox.finishCompact(sessionId);
     },
-    tidy: (messageId, steer) => run('压缩前整理', async s => {
-      const text = init.decisions?.compactContext({ sessionId, phase: 'before' });
-      if (!text) throw fault('UNSUPPORTED', '没有整理提示');
-      tidyTurn = steer ? state.turn?.turnId : undefined;
-      const input: EngineMessage = { messageId, source: 'system', content: [{ type: 'text', text }] };
-      const target = local(s);
-      if (!steer) {
-        // 系统头不排在暂扣消息后面，也不带走它们。
-        if (!await target.send(input, () => compaction.active)) throw fault('CONFLICT', '会话正忙');
-        return;
-      }
-      if (!target.steerable) throw fault('CONFLICT', '回合已结束');
-      await target.sendSteer(input, 'compact');
-    }, true),
     async compact(focus) {
       const s = await run('压缩', async s => s, true);
       // Pi 的命令压完才返回，不能占住命令链，否则期间的消息和中断都要干等。
@@ -445,10 +566,67 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     },
     interrupt: () => run('中断', async s => { await s.interrupt(); }, true),
     completed: since => run('核对压缩结果', async s => s instanceof Session && s.compactedAfter(since), true),
-    deliver: record => run('压缩后续接', s => deliver(s, record)),
+    deliveryEpoch: () => cancelled,
+    ownsDelivery,
+    admitDelivery,
+    sameOwner(prior, next) {
+      const a = pins.get(prior), b = pins.get(next);
+      return !!a && !!b && a.target === b.target && a.epoch === b.epoch;
+    },
+    compareWrite,
+    pinRecord(record, prior) {
+      const pin = prior && pins.get(prior);
+      if (pin) {
+        pins.set(record, pin);
+        if (carriedRecord === prior) carriedRecord = record;
+      } else if (session instanceof Session) {
+        pins.set(record, { target: session, epoch: recoveryClaim?.bindingEpoch ?? session.store.bindingEpoch(sessionId) });
+      }
+    },
+    retryPaused: cancelResume,
+    retryAllowed: (record, epoch): boolean => epoch === cancelled && releaseOwner?.epoch === epoch && !suspended() && !compactBlocked() &&
+      (options.compactRetryAllowed?.(main, record) ?? options.compactAllowed?.() ?? true),
+    deliver: (record, retry) => {
+      const valid = guard((): boolean => compaction.injecting === record);
+      // 入链即固定原绑定；停止可能先于命令执行，不能按停止时的现绑定签发许可。
+      if (!retry && session instanceof Session) {
+        if (afterCompact && !afterCompact.attempt) afterCompact.attempt = record;
+        const pin = pins.get(record);
+        if (!pin || pin.target !== session) return Promise.resolve(undefined);
+        releaseOwner = { record, epoch: cancelled, session, bindingEpoch: pin.epoch };
+      }
+      return run('压缩后续接', s => {
+        if (!valid()) throw fault('CANCELLED', '压缩带回已失效');
+        const target = local(s);
+        if (!retry) {
+          const claim = recoveryClaim;
+          if (!admitDelivery(record)) return Promise.resolve(undefined);
+          if (claim) {
+            // open 后命令链还要等待配置等操作。首次执行不能重新签发绑定代次或借用替换后的记录。
+            const binding = record.completedBinding;
+            if (claim.epoch !== cancelled ||
+                target.busy || state.turn || compactBlocked() || !binding?.nativeId || binding.engine !== engine ||
+                binding.accountId !== accountId || binding.nativeId !== target.record.native?.id ||
+                target.store.hasAnyInflight(sessionId) || target.registry.mailbox.hasPending(sessionId) ||
+                target.store.receipts.hasPending(sessionId) ||
+                !(options.compactRetryAllowed?.(main, record) ?? options.compactAllowed?.() ?? true)) return Promise.resolve(undefined);
+            recoveryClaim = undefined;
+          }
+        } else {
+          const binding = record.completedBinding;
+          if (!admitDelivery(record) || releaseOwner?.epoch !== cancelled ||
+              !binding || binding.accountId !== accountId || binding.engine !== engine || binding.nativeId !== target.record.native?.id) {
+            return Promise.resolve(undefined);
+          }
+          if (target.busy || state.turn || compactBlocked() ||
+              !(options.compactRetryAllowed?.(main, record) ?? options.compactAllowed?.() ?? true)) throw fault('CANCELLED', '压缩重试已失效');
+        }
+        return deliver(s, record);
+      });
+    },
     steerContext: record => run('压缩后带回纪要', async s => {
       const text = contextText(record);
-      if (!text) { compaction.delivered(record.id); return; }
+      if (!text) { compaction.delivered(record.id, record); return; }
       if (!local(s).steerable || carried(record)) return;
       const messageId = randomUUID();
       try {
@@ -462,13 +640,18 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     }, true),
     release: () => run('释放暂扣', release),
     publish(progress) {
-      if (progress.phase === 'done' || progress.phase === 'failed') init.decisions?.resetCycle(sessionId);
+      if (progress.phase === 'done' || progress.phase === 'failed') {
+        releaseOwner = undefined;
+        recoveryClaim = undefined;
+        init.decisions?.resetCycle(sessionId);
+      }
       options.onCompression?.(progress);
     },
     settled(ok) {
       const info = swallowed;
       swallowed = undefined;
       if (info) endTurn({ ...info, compactedInTurn: ok });
+      // 空闲压缩由 onCompression 唤醒业务等待者，不冒充主回合结束。
       arm();
     },
   });
@@ -485,10 +668,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     if (msg?.type === 'cosyee_user' && typeof msg.id === 'string') {
       options.onDelivery?.(msg.id);
       const meta = msg.meta as Json | undefined;
-      compaction.tidyRead(msg.id, !!tidyTurn && tidyTurn === state.turn?.turnId);
       if (typeof meta?.compactInject === 'string') {
-        carrier = undefined;
-        compaction.delivered(meta.compactInject);
+        if (carrier === msg.id && carriedRecord && carriedRecord.id === meta.compactInject) {
+          carrier = undefined;
+          compaction.delivered(meta.compactInject, carriedRecord);
+          carriedRecord = undefined;
+        }
       }
       if (typeof meta?.legacyReply === 'string' && legacy.some(p => p.id === meta.legacyReply)) {
         legacy = legacy.filter(p => p.id !== meta.legacyReply);
@@ -678,7 +863,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     compaction.reset();
     cards?.cancel();
     legacy = [];
-    carrier = swallowed = tidyTurn = undefined;
+    carrier = swallowed = undefined;
     syncCards();
     options.onRewound?.();
   }
@@ -719,7 +904,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         }
         session = s;
         if (closing) return s;
-        if (s instanceof Session) s.renderInput = renderInput;
+        if (s instanceof Session) {
+          s.renderInput = renderInput;
+          s.consumeCompact = consumeCompact;
+        }
         // HTTP 仍读 TranscriptStore，只投影由运行时持久化的历史。
         if (history === 'runtime') {
           projection = new CodexProjection(s, cwd, s instanceof Session ? {
@@ -736,6 +924,19 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         await ready.promise;
         await settleRewind(s);
         if (s instanceof Session) {
+          if (recoveryClaim) {
+            const saved = s.compactionRecord as CompactionRecord | undefined;
+            const binding = saved?.completedBinding;
+            if (closing || suspended() || recoveryClaim.epoch !== cancelled || recoveryClaim.bindingEpoch !== s.store.bindingEpoch(sessionId) ||
+                !saved || !isDeepStrictEqual(saved, recoveryClaim.record) || saved.stage !== 'inject' ||
+                !binding?.nativeId || binding.nativeId !== s.record.native?.id || binding.engine !== engine || binding.accountId !== accountId ||
+                saved.origin === 'native' || saved.origin === 'quota' || saved.work?.delivery?.kind === 'interrupted' ||
+                saved.terminalClaimed || !s.registry.isCurrent(s) || s.busy || s.store.hasAnyInflight(sessionId) ||
+                s.registry.mailbox.hasPending(sessionId) || s.store.receipts.hasPending(sessionId) ||
+                options.compactRetryAllowed?.(main, saved) === false) {
+              throw fault('CANCELLED', '压缩恢复许可已失效');
+            }
+          }
           compaction.recover();
           if (compaction.active) s.registry.mailbox.applyHoldSync(sessionId, 'compact');
         }
@@ -770,6 +971,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     evolveMonitor.cancelOpen();
     cancelled++;
     clearTimeout(idle);
+    cancelResume();
+    releaseOwner = undefined;
     compaction.dispose();
     cards?.cancel();
     if (loading) void loading.close({ drain: false }).catch(() => {});
@@ -777,7 +980,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     void chain.then(async () => {
       // 已要求停下，或卡片还没人答复：等不到回合自然结束
       try { await session?.close({ drain: !!gate?.reason && !forced && !state.requests.length }); }
-      finally { if (session instanceof Session && session.renderInput === renderInput) session.renderInput = undefined; }
+      finally {
+        if (session instanceof Session && session.renderInput === renderInput) {
+          session.renderInput = undefined;
+          session.consumeCompact = undefined;
+        }
+      }
       // 等待读者处理完 close 之前已发布的终帧，再解除订阅。
       if (session && reader && consumed >= 0) {
         const { lastSeq } = await session.info();
@@ -1020,6 +1228,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     get resetPending() { return dirty; }, get compactedAt() { return compactedAt; },
     get liveChangedAt() { return liveChangedAt; }, get liveDisabled() { return liveDisabled; },
     profileId: init.profileId?.() ?? null, startPeerPrompt: init.peerPrompt?.() ?? null,
+    get compactRetryPending() { return compaction.retryPending; },
+    startCompactRecovery(record, bindingEpoch) {
+      if (started || opening || closing) throw fault('CONFLICT', '会话已有恢复者');
+      recoveryClaim = { record: structuredClone(record), epoch: cancelled, bindingEpoch };
+      main.start();
+    },
     start() {
       if (started || closing) return;
       started = true;
@@ -1047,6 +1261,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     pushExternal(e) { if (!closing) frame(e); },
     interrupt(accepted) {
       cancelled++;
+      cancelResume();
       evolveMonitor.cancelOpen();
       cards?.cancel();
       if (closing) return;
@@ -1054,9 +1269,17 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (retryOwner) void retryOwner.interrupt(undefined, accepted).catch(error => report('中断', error));
       else void run('中断', s => s instanceof Session && accepted ? s.interrupt(undefined, accepted) : s.interrupt());
       // 先中断再放行，免得暂存消息被这次中断带走。
-      if (compaction.cancel()) {
+      const owner = releaseOwner;
+      const cancelledCompact = compaction.cancel();
+      releaseOwner = undefined;
+      if (cancelledCompact) {
         swallowed = undefined;
-        void run('释放暂扣', release);
+        void run('释放暂扣', async s => {
+          // 中断也在命令链上；排到放行时可能已经有了新的占用者。
+          if (owner && (owner.session !== s || !owner.session.registry.isCurrent(owner.session) ||
+              owner.session.store.bindingEpoch(sessionId) !== owner.bindingEpoch || owner.session.compactionRecord)) return false;
+          return release(s);
+        });
       }
     },
     loadSession: opts => run('加载会话', s => probe(s, opts?.allowDuringDrain === true)),
@@ -1082,12 +1305,30 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     }, true),
     resumeInterrupted(turnId, text, allowed, separateTail) {
       const ready = guard(allowed);
+      const resume = async (current: Session) => {
+        const result = await current.resumeInterrupted(turnId, text, ready, separateTail);
+        return !!result && result.state !== 'duplicate';
+      };
+      // 只把登记排到命令链中，链外等待受理，否则压缩解扣无法入链。
       return run('恢复回合', async s => {
-        const target = local(s);
-        const resume = (current: Session) => current.resumeInterrupted(turnId, text, ready, separateTail);
-        if (compaction.active) { afterCompact = resume; return; }
-        await resume(target);
-      });
+        if (afterCompact || !ready()) return { result: false };
+        if (!compaction.active && !compaction.retryPending) {
+          const injecting = compaction.injecting;
+          if (!injecting || injecting.terminalClaimed || injecting.origin === 'native' || injecting.origin === 'quota') {
+            return { result: await resume(local(s)) };
+          }
+        }
+        const result = new Promise<boolean>((resolve, reject) => {
+          const store = local(s).store;
+          const emptyTurn = store.inflightTurnId(sessionId) === turnId && !store.turnInput(sessionId, turnId).length;
+          afterCompact = { attempt: compaction.injecting, emptyTurn, cancel: () => resolve(false), async run(current) {
+            try { const accepted = await resume(current); resolve(accepted); return accepted; }
+            catch (error) { reject(error); throw error; }
+          } };
+        });
+        if (!compaction.active && !compaction.retryPending) compaction.recover();
+        return { result };
+      }).then(({ result }) => result);
     },
     suspendTurn,
     dropTurn: () => { if (session instanceof Session) session.unsuspend(); },
@@ -1101,8 +1342,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     startQuotaCompact: () => run('压缩', async s => { await apply(s, config); compaction.start('quota'); }, true),
     requestCompaction(focus) {
       const blocked = compactBlocked();
-      if (!blocked) compaction.request(focus);
-      return blocked;
+      if (blocked) return blocked;
+      return compaction.request(focus) ? undefined : '压缩请求未受理，请检查会话状态后重试。';
     },
     toolGate: () => gate?.reason && !closing ? DRAIN_STOP_REASONS[gate.reason] : null,
     toolBatch(calls) {
@@ -1112,7 +1353,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       const hit = streak.record(calls);
       return hit && searchStreakReminder(hit.rounds, hit.calls);
     },
-    compactContext: () => (compaction.active || compaction.injecting ? null : contextText() || null),
+    compactContext: allowed => (compaction.active || compaction.injecting ? null : contextText(undefined, '', allowed) || null),
     fork: messageId => run('分支', async s => {
       requireSettled();
       const fork = await s.invoke('fork', 'create', { messageId, track: true });
@@ -1128,6 +1369,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       } else {
         // 目标无效时不能白白取消压缩。
         if (s instanceof Session) s.store.point(sessionId, target);
+        cancelResume();
         const cancelledCompact = compaction.cancel();
         try { result = await s.invoke('rewind', 'apply', DeliveryLane.rewindRequest(target, discard, true)); }
         catch (error) {

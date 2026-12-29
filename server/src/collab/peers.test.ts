@@ -315,7 +315,6 @@ describe('/api/collab HTTP 接口', () => {
       workspaces,
       sessions,
       manager,
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,
@@ -419,6 +418,7 @@ describe('/api/collab HTTP 接口', () => {
     const db = new CollabDb(':memory:');
     const collabMailbox = new Mailbox({ db, peers: collabPeers });
     const received: string[] = [];
+    collabMailbox.registerHandler('session.msg', () => {});
     collabMailbox.registerHandler('task.new', (mail) => {
       received.push(mail.id);
     });
@@ -432,7 +432,6 @@ describe('/api/collab HTTP 接口', () => {
       workspaces,
       sessions,
       manager,
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,
@@ -480,6 +479,7 @@ describe('/api/collab HTTP 接口', () => {
       payload: { prompt: 'hi' },
       createdAt: 1000,
     });
+    const resolve = vi.spyOn(collabPeers, 'resolve');
     const ok1 = await fetch(`${base}/api/collab/mail`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -496,6 +496,19 @@ describe('/api/collab HTTP 接口', () => {
     });
     expect(ok2.status).toBe(200);
     expect(await ok2.json()).toEqual({ ok: true, dup: true });
+    expect(resolve).toHaveBeenCalledTimes(2);
+
+    const canonical = collabPeers.resolve('local-peer')!;
+    resolve.mockClear().mockReturnValueOnce(canonical);
+    const session = await fetch(`${base}/api/collab/mail`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...JSON.parse(mailBody), id: 'mail-session', from: collabPeers.selfName(),
+        type: 'session.msg', payload: { fromMachine: 'forged' } }),
+    });
+    expect(session.status).toBe(200);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(db.getMailIn('mail-session')?.peer).toBe(canonical.name);
+    resolve.mockRestore();
 
     await collabMailbox.drainDispatch();
     expect(received).toEqual(['mail-http-1']);

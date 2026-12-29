@@ -3,20 +3,19 @@ import { ACCOUNT_KIND_ENGINE, ACCOUNT_KIND_FAMILY, MAIN_ENGINES, supportsVm } fr
 import {
   ACCOUNT_FAMILIES, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DELEGATE_ACCOUNT_GROUPS, familyForGroup,
   type AccountDelta, type AccountDisplayGroup, type AccountFamily, type AccountFamilyStates,
-  type AccountKey, type AccountQuota, type AccountRow, type AccountSnapshot, type AccountUsage, type ApiModelMap,
+  type AccountKey, type AccountRow, type AccountSnapshot, type AccountUsage, type ApiModelMap,
   type DelegateAccountGroup, type RemovedAccount, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
 import type { AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
 import { kindOfRecord } from './record-kind.js';
 import type { TopologyAccount } from '../egress/topology.js';
-import { ownsVmDirectory } from './isolated.js';
 import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
 import { kiroProjection, subagentLabel, subagentOption, type KiroProjection, type KiroRuntime } from './subagent-accounts.js';
 
 import { dshQuotaToUnified, subscriptionQuota } from './quota.js';
 import { accountSource } from './sources/index.js';
-import { unavailableQuota } from './sources/types.js';
+import { quotaStatus, unavailableQuota, type Sample, type QuotaValue } from './sources/types.js';
 import { choice, cleanApi, modelsOf, origin, tagOf, text, validId, validTag } from './sources/public-fields.js';
 import { credentialAlias, delegatePoolFor, kiroCandidate, linkedAccount } from './sources/claude.js';
 
@@ -66,12 +65,13 @@ function displayQuota(family: AccountFamily, o: AccountObservation) {
   return accountSource(family).maskQuota?.(o) ? unavailableQuota : o.quota;
 }
 
-function quotaState<T>(source: AccountQuota<T>, value: T | null): AccountQuota<T> {
+function quotaState<T>(source: Sample<T>, value: T | null): Sample<T> {
   const checkedAt = natural(source?.checkedAt) ?? null;
   const fetchedAt = natural(source?.fetchedAt);
   if (value !== null && fetchedAt !== undefined) {
     const status = choice(source.status, 'ok', 'expired', 'resetPending', 'failed') ?? 'failed';
     return { status, checkedAt, fetchedAt, value,
+      ...(source.bindingLost === true && { bindingLost: true }),
       ...(source.fullAt !== undefined && { fullAt: natural(source.fullAt) ?? null }) };
   }
   const status = choice(source?.status, 'unavailable', 'failed', 'unknown') ?? 'unknown';
@@ -79,7 +79,7 @@ function quotaState<T>(source: AccountQuota<T>, value: T | null): AccountQuota<T
 }
 
 // 仅在行进入索引时复用采集白名单，保留各通道原来的时间和失败标记。
-function cleanObservation(family: AccountFamily, o: AccountObservation): AccountObservation {
+function cleanObservation(family: AccountFamily, o: AccountObservation, blocked: boolean): AccountObservation {
   const clean = mergeObservation(family, undefined, {
     at: Math.max(natural(o.quota?.fetchedAt) ?? 0, natural(o.credits?.fetchedAt) ?? 0),
     quota: o.quota?.value ?? undefined, credits: o.credits?.value ?? undefined,
@@ -94,10 +94,15 @@ function cleanObservation(family: AccountFamily, o: AccountObservation): Account
   clean.origin = origin(o.origin);
   if (o.walletCredential) clean.walletCredential = o.walletCredential;
   if (accountSource(family).parseQuota) {
-    type Value = NonNullable<AccountRow['quota']['value']>;
-    clean.quota = quotaState<Value>(o.quota, clean.quota.value) as AccountRow['quota'];
+    clean.quota = quotaState<QuotaValue>(o.quota, clean.quota.value);
+    if (natural(o.fullFailureAt) !== undefined) clean.quota.fullFailureAt = o.fullFailureAt;
   }
   if (clean.credits && o.credits) clean.credits = quotaState(o.credits, clean.credits.value);
+  // 旧库登记过身份但无法证明采样时的凭据，只展示历史。
+  if (blocked || (!o.quotaBinding && !accountSource(family).wallet)) {
+    const sample = clean.credits ?? clean.quota;
+    if (sample.fetchedAt !== null) sample.bindingLost = true;
+  }
   return clean;
 }
 
@@ -110,7 +115,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
   if (removedAt === undefined) return;
   const maxRuns = natural(a.maxRuns);
   return {
-    ...keyOnly(a), place: a.place, label: text(a.label, 40) ?? '', dir: null, removedAt,
+    ...keyOnly(a), place: a.place, directoryPlace: a.directoryPlace, label: text(a.label, 40) ?? '', dir: null, removedAt,
     position: natural(a.position) ?? 0, createdAt: natural(a.createdAt) ?? 0, generation: natural(a.generation) ?? 0,
     identityHash: typeof a.identityHash === 'string' ? a.identityHash : undefined,
     hiddenIdentity: typeof a.hiddenIdentity === 'string' ? a.hiddenIdentity : undefined,
@@ -120,7 +125,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
     provider: text(a.provider, 64) ?? '', authType: choice(a.authType, 'apiKey', 'custom', 'oauth') ?? 'custom',
     source: choice(a.source, 'browser', 'importLocal'),
     api: a.family === ACCOUNT_KIND_FAMILY.api && a.api ? cleanApi(a.api) : undefined,
-    observation: a.observation ? cleanObservation(a.family, a.observation) : undefined,
+    observation: a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined,
   };
 }
 
@@ -423,7 +428,7 @@ export class AccountSnapshotIndex {
 
   private kiroState(a: AccountRecord, now: number) {
     // 仅消费本代原址、同一代理周期的内存观察；绝不从上一行或登录、余额推导历史。
-    const runtime = a.generation > 0 ? this.options.kiroRuntime?.(a.id, a.generation) : undefined;
+    const runtime = a.generation > 0 && !a.directoryPlace ? this.options.kiroRuntime?.(a.id, a.generation) : undefined;
     const loggedIn = this.loggedIn(a);
     const projected = kiroProjection(runtime, !a.disabled && loggedIn, now);
     if (!loggedIn) delete projected.fields.lastCredential;
@@ -532,7 +537,7 @@ export class AccountSnapshotIndex {
     if (sameFields) return;
     const { kirocli, kirocliReason, lastCredential, ...base } = old.kiro;
     const row = { ...old, kiro: { ...base, ...next.fields } };
-    row.unifiedQuota = subscriptionQuota(row, now);
+    row.unifiedQuota = subscriptionQuota(row, this.records.get(key)?.observation?.quota.value ?? null, now);
     this.rows.set(key, row);
     delta.upserts.push(row);
   }
@@ -550,7 +555,7 @@ export class AccountSnapshotIndex {
     const running = natural(this.options.running?.(keyOnly(row)));
     const quota = displayQuota(row.family, o);
     const expired = row.unifiedQuota.windows.some(w => !w.unavailableReason && w.resetsAt !== null && w.resetsAt <= now);
-    if (!expired && quota === row.quota && running === row.running && (!('credits' in row) || o.credits === row.credits)) return row;
+    if (!expired && quota.status === row.quota.status && running === row.running && (!('credits' in row) || o.credits?.status === row.credits.status)) return row;
     const updated = { ...row };
     if (expired) {
       const windows = row.unifiedQuota.windows.map(w => w.resetsAt !== null && w.resetsAt <= now
@@ -558,14 +563,19 @@ export class AccountSnapshotIndex {
       updated.unifiedQuota = { ...row.unifiedQuota, windows,
         unavailableReason: windows.every(w => w.unavailableReason) ? 'expired' : null };
     }
-    if (row.quota.value && 'wallets' in row.quota.value || quota.value && 'wallets' in quota.value) {
+    if ('origin' in row) {
       updated.unifiedQuota = dshQuotaToUnified({ quota: quota.value && 'wallets' in quota.value ? quota.value : null, baseUrl: o.origin });
     }
-    updated.quota = quota;
-    if ('credits' in updated) updated.credits = o.credits!;
+    updated.quota = quotaStatus(quota);
+    if ('credits' in updated) updated.credits = quotaStatus(o.credits!);
     if (running !== undefined) updated.running = running;
     else delete updated.running;
     return updated;
+  }
+
+  previousUsage(key: AccountKey) {
+    const value = this.records.get(keyOf(key))?.observation?.quota.value;
+    return value && 'info' in value && 'limits' in value.info ? value.info : null;
   }
 
   /** 单行展示，隐藏、重复和已移除的账号均不可见。 */
@@ -673,7 +683,7 @@ export class AccountSnapshotIndex {
       if (bridge) entry.unsupported = '桥接账号不能在虚拟机里使用';
       else if (!supportsVm(type)) entry.directOnly = '还不能在虚拟机里运行，只能直连';
       else {
-        const isolated = ownsVmDirectory(kind, this.#privateDirs.get(record));
+        const isolated = (record.directoryPlace ?? record.place) === 'vm';
         if ('topologyCheckPlace' in engine ? !row.place || isolated !== (row.place === 'vm') : !isolated) {
           entry.unsupported = '请重新添加账号，在虚拟机里登录';
         }

@@ -6,8 +6,6 @@ import type { ApiModelListing, ApiModelMap, KiroBalance, KiroLoginMethod } from 
 import { API_FILE, type ApiConfig, type KiroAccountMeta, cleanKiroEmail, hasKiroCredential, isLegacyKiro, isVmKiro, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
 import { waitForProbe } from '../accounts/shared-probe.js';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
-import { recordKiroBalanceSnapshot } from '../ledger/collect/kiro.js';
-import { delegateQuota } from '../delegate/quota.js';
 import { fetchKiroModels, buildKiroModelMap, officialModelId } from './models.js';
 import { type KiroProxyManager, adminErrorMessage } from './proxy.js';
 import { type KiroCredentialEntry, sanitizeKiroError, writeFileAtomic } from './sanitize.js';
@@ -145,9 +143,10 @@ export class KiroAccountAdmin {
   }
 
   /** 无分页参数时须返回完整列表。404、未知格式和截断都不是空列表。 */
-  private async list(field: 'credentials' | 'keys' | 'groups', recheck?: () => void): Promise<Record<string, unknown>[]> {
+  private async list(field: 'credentials' | 'keys' | 'groups', recheck?: () => void, signal?: AbortSignal): Promise<Record<string, unknown>[]> {
     recheck?.();
-    const r = await this.proxy.request('GET', field === 'keys' ? '/client-keys' : `/${field}`);
+    const r = await this.proxy.request('GET', field === 'keys' ? '/client-keys' : `/${field}`, undefined,
+      signal ? { runningOnly: true, signal } : undefined);
     const body = asRecord(r.json);
     const items = body[field];
     // 只接受已核实的无分页信封。未知游标或另一套计数不能靠 total === items.length 排除。
@@ -182,9 +181,9 @@ export class KiroAccountAdmin {
   }
 
   /** 只有已证实的目标行才允许无邮箱；不能用读取失败绕过登录查重。 */
-  private async credentialEmail(id: number, accountId?: string): Promise<string | null> {
+  private async credentialEmail(id: number, accountId?: string, signal?: AbortSignal): Promise<string | null> {
     try {
-      const row = (await this.listCredentials()).find(c => c.id === id);
+      const row = (await (signal ? this.list('credentials', undefined, signal) : this.listCredentials())).find(c => c.id === id);
       requireOwnership(row && (!accountId || (Array.isArray(row.groups) && row.groups.length === 1 && row.groups[0] === accountId)));
       return cleanKiroEmail(row.email);
     } catch {
@@ -396,25 +395,25 @@ export class KiroAccountAdmin {
   }
 
   /** 查额度后再按原代次、原绑定同步邮箱。 */
-  async balance(dir: string, accountId?: string): Promise<KiroBalance> {
+  async probeBalance(dir: string, accountId: string, signal: AbortSignal, manual: boolean, check: () => void): Promise<KiroBalance> {
     const api = readApiConfig(dir);
     if (!api?.kiro) throw new HttpError(400, '不是 Kiro 账号');
     if (isVmKiro(api.kiro)) throw new HttpError(409, VM_KIRO);
     if (isLegacyKiro(api.kiro)) throw new HttpError(409, '这是旧版的 Kiro 账号，请重新登录');
-    const generation = accountId ? this.opts.generation?.(accountId) : undefined;
-    const check = () => {
-      if (accountId && !this.current(accountId, dir, generation)) throw new HttpError(409, '账号状态已变化');
-    };
+    const generation = this.opts.generation?.(accountId);
     check();
-    const r = await this.proxy.request('GET', `/credentials/${api.kiro.credentialId}/balance`);
+    const r = await this.proxy.request('GET', `/credentials/${api.kiro.credentialId}/balance`, undefined, { runningOnly: true, signal });
     if (r.status === 404) throw new HttpError(409, '服务里没有该账号对应的凭据，请重新登录');
     if (!r.ok) throw new HttpError(502, adminErrorMessage(r, `查询额度失败（HTTP ${r.status}）`));
     const j = asRecord(r.json);
     const next = typeof j.nextResetAt === 'number' && Number.isFinite(j.nextResetAt) && j.nextResetAt > 0
       ? Math.round(j.nextResetAt * 1000) : null;
     check();
-    // 额度已成功取得，辅助查询失败只跳过邮箱同步，不能抹掉原值。
-    const email = await this.credentialEmail(api.kiro.credentialId, accountId).catch(() => null);
+    const { currentUsage, usageLimit } = j;
+    if (typeof currentUsage !== 'number' || !Number.isFinite(currentUsage) || currentUsage < 0 ||
+        typeof usageLimit !== 'number' || !Number.isFinite(usageLimit) || usageLimit < 0) throw new HttpError(502, '额度格式无效');
+    // 轮末和周期只查单凭据；手动核对邮箱失败不清空原值。
+    const email = manual ? await this.credentialEmail(api.kiro.credentialId, accountId, signal).catch(() => null) : null;
     check();
     const cur = readApiConfig(dir);
     if (!cur || !sameBinding(api, cur)) throw new HttpError(409, '账号状态已变化');
@@ -422,15 +421,7 @@ export class KiroAccountAdmin {
       writeApiConfig(dir, { ...cur, kiro: { ...api.kiro, email } });
       if (accountId) this.opts.onInfoChanged?.(accountId, generation);
     }
-    const result: KiroBalance = {
-      subscription: str(j.subscriptionTitle),
-      used: typeof j.currentUsage === 'number' && Number.isFinite(j.currentUsage) ? j.currentUsage : 0,
-      limit: typeof j.usageLimit === 'number' && Number.isFinite(j.usageLimit) ? j.usageLimit : 0,
-      resetsAt: next,
-    };
-    if (accountId) recordKiroBalanceSnapshot(accountId, result, Date.now(), 'probe');
-    if (accountId) delegateQuota.noteKiroBalance(accountId, result.resetsAt);
-    return result;
+    return { subscription: str(j.subscriptionTitle), used: currentUsage, limit: usageLimit, resetsAt: next };
   }
 
   private async fetchMap(key: string): Promise<ApiModelMap | undefined> {

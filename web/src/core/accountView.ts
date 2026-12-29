@@ -1,6 +1,6 @@
 import { DEFAULT_DELEGATE_MAX_RUNS } from '@cosyee/shared';
 import type {
-  AccountFamilyStates, AccountList, AccountQuota, AccountRow, AccountSnapshot, AgyAccountList,
+  AccountFamilyStates, AccountList, AccountRow, AccountSnapshot, AgyAccountList,
   CodeBuddyAccountList, CodexAccountList, DshAccountList, PiAccountList,
 } from '@cosyee/shared';
 
@@ -62,11 +62,8 @@ function familyProjection<K extends keyof AccountLists>(family: K, project: (row
   };
 }
 
-function createProjection(forDisplay: boolean) {
+function createProjection() {
   const snapshots = new WeakMap<AccountSnapshot, AccountLists>();
-  function quotaValue<T>(quota: AccountQuota<T>): T | null {
-    return forDisplay || quota.status === 'ok' ? quota.value : null;
-  }
 
   const claude = familyProjection('claude', (row) => {
     const { isDefault, name, subscribedAt, api, apiTag, kiro, codebuddy, modelMap, resetProbe, lastTest } = row;
@@ -81,24 +78,23 @@ function createProjection(forDisplay: boolean) {
     };
   });
   const agy = familyProjection('agy', (row) => ({
-    ...engine(row), email: row.email, quota: quotaValue(row.quota), resetProbe: row.resetProbe,
+    ...engine(row), email: row.email, resetProbe: row.resetProbe,
   }));
   const codex = familyProjection('codex', (row) => ({
     ...engine(row), email: row.email, authMode: row.authMode, planType: row.planType,
-    quota: quotaValue(row.quota), resetProbe: row.resetProbe, lastTest: row.lastTest,
+    resetProbe: row.resetProbe, lastTest: row.lastTest,
   }));
   const codebuddy = familyProjection('codebuddy', (row) => ({
     ...engine(row), nickname: row.nickname, source: row.source, lastTest: row.lastTest,
-    quota: quotaValue(row.quota) ?? undefined, credits: quotaValue(row.credits) ?? undefined,
   }));
   const dsh = familyProjection('dsh', (row) => ({
     ...engine(row), email: row.email, authMode: row.authMode, baseUrl: row.origin,
-    quota: quotaValue(row.quota), lastTest: row.lastTest,
+    lastTest: row.lastTest,
   }));
   const pi = familyProjection('pi', (row) => ({
     ...common(row), loggedIn: row.login.status === 'loggedIn', running: row.running ?? 0,
     email: row.email, provider: row.provider, providerName: row.providerName,
-    authType: row.authType, quota: null, lastTest: row.lastTest,
+    authType: row.authType, lastTest: row.lastTest,
   }));
 
   return (snapshot: AccountSnapshot): AccountLists => {
@@ -135,15 +131,12 @@ function createProjection(forDisplay: boolean) {
   };
 }
 
-const runtimeLists = createProjection(false);
-const displayLists = createProjection(true);
+const project = createProjection();
 
-/** 只读投影，输入快照及行需不可变。默认只返回 ok 额度；forDisplay 保留最近样本，
- * UI 需从同一快照的 quota / credits 读取 status、fetchedAt，不能用展示值做运行判断。
- * Claude 用量和 Kiro 余额直接读行的 quota。unknown 在布尔字段降为 false，
+/** 列表只投影账号元数据，额度读同一快照的 unifiedQuota。unknown 在布尔字段降为 false，
  * running 缺省为 0。地址仅有 origin，不能回填编辑表单。 */
 export function accountLists(
-  snapshot: AccountSnapshot, options?: { forDisplay?: boolean },
+  snapshot: AccountSnapshot,
 ): { readonly [K in keyof AccountLists]: Readonly<AccountLists[K]> } {
-  return options?.forDisplay ? displayLists(snapshot) : runtimeLists(snapshot);
+  return project(snapshot);
 }

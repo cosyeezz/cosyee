@@ -3,7 +3,7 @@ import { originChains, sessionIsRunning } from '../ui/sidebar/sidebarUtil';
 // 外壳调试页：http://127.0.0.1:5173/?dev=shell
 import { useMemo, useState } from 'react';
 import { BUILTIN_PRICES, DEFAULT_SUBAGENTS, quotaSeverity } from '@cosyee/shared';
-import type { CachePoint, CompactMark, ContextUsage, DelegateJobInfo, DelegateModelList, DeletedSession, SessionSummary, SkillMode, SubagentConfig, SubagentCost, SubagentRun, SubagentState, SubagentTypeInfo, Turn, UsageInfo, Workspace } from '@cosyee/shared';
+import type { CachePoint, CompactMark, ContextUsage, DelegateJobInfo, DelegateModelList, DeletedSession, SessionSummary, SkillMode, SubagentConfig, SubagentCost, SubagentRun, SubagentState, SubagentTypeInfo, Turn, Workspace } from '@cosyee/shared';
 import { AppShell } from '../ui/layout/AppShell';
 import { NARROW_QUERY, useMediaQuery } from '../ui/layout/useMediaQuery';
 import { PinnedRail } from '../ui/sidebar/PinnedRail';
@@ -667,13 +667,10 @@ export default function ShellDev() {
   const devHandoffQ = new URLSearchParams(location.search).get('handoff');
   const [devHandoff, setDevHandoff] = useState(!!devHandoffQ);
   const [failHandoff, setFailHandoff] = useState(() => new URLSearchParams(location.search).get('handoffFail') === '1');
-  const devQuota = (used5h: number, usedWeek: number): UsageInfo => ({
-    at: Date.now(),
-    limits: [
-      { kind: 'session', percent: used5h, severity: quotaSeverity(used5h), resetsAt: Date.now() + 2.2 * 3600_000 },
-      { kind: 'weekly', percent: usedWeek, severity: quotaSeverity(usedWeek), resetsAt: Date.now() + 3.5 * 86400_000 },
-    ],
-  });
+  const devQuota = (used5h: number, usedWeek: number) => [
+    { key: 'session', label: '5h', percent: used5h, severity: quotaSeverity(used5h), resetsAt: Date.now() + 2.2 * 3600_000 },
+    { key: 'weekly', label: '本周', percent: usedWeek, severity: quotaSeverity(usedWeek), resetsAt: Date.now() + 3.5 * 86400_000 },
+  ];
   const rename = (title: string) => {
     if (!currentId) return;
     updateSessions((l) => l.map((s) => (s.id === currentId ? { ...s, title } : s)));

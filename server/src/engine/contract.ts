@@ -48,7 +48,6 @@ import type {
   McpServerSpec,
   OpenSession,
   PermissionMode,
-  QuotaInfo,
   QuotaWindow,
   ReplyResult,
   ResourcePolicy,
@@ -153,8 +152,6 @@ export interface Engine {
   readonly machine: string;
   describe(): Promise<EngineDescriptor>;
   accounts(): Promise<EngineAccountInfo[]>;
-  /** 引擎没有额度接口时返回 null */
-  quota(account?: AccountRef, o?: { fresh?: boolean }): Promise<QuotaInfo | null>;
   models(o?: { account?: AccountRef; fresh?: boolean; startVm?: boolean }): Promise<EngineModel[]>;
   tools(scope: ResourceScope): Promise<EngineToolInfo[]>;
   skills(scope: ResourceScope): Promise<EngineSkillInfo[]>;
@@ -510,9 +507,9 @@ export interface DriverSession {
 export interface EngineDriver {
   probe(): Promise<DriverProbe>;
   models(account: DriverAccount, o?: { fresh?: boolean }): Promise<EngineModel[]>;
-  quota?(account: DriverAccount, o?: { fresh?: boolean }): Promise<QuotaWindow[] | null>;
+  quota?(account: DriverAccount, o?: { signal?: AbortSignal }): Promise<QuotaWindow[] | null>;
   /** 引擎私有的只读账号/限额探测（如 Codex 原始登录态与多组限额） */
-  inspect?(account: DriverAccount, op: string): Promise<unknown>;
+  inspect?(account: DriverAccount, op: string, signal?: AbortSignal): Promise<unknown>;
   /** 没有会话时列工具和 MCP；不得调用模型 */
   inventory(account: DriverAccount, o: { cwd: string; resources: ResolvedResources }): Promise<DriverInventory>;
   start(spec: DriverStart, emit: (event: DriverEvent) => void): Promise<DriverSession>;

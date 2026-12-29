@@ -1,5 +1,5 @@
 import { tunedFeatures } from '../../resources/tools.js';
-import type { DelegateTuningPolicy, EngineModel, QuotaWindow } from '@cosyee/shared';
+import { quotaRejected, type DelegateTuningPolicy, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
   versionLess } from './protocol.js';
 import { fault, type DriverAccount, type DriverContext, type EngineProcessInfo } from '../../contract.js';
@@ -54,7 +54,7 @@ export function limits(data: Json): QuotaWindow[] | null {
       const w = group?.[k];
       if (!w) continue;
       out.push({ id: key + '.' + k, label: (group.limitName || key) + ' ' + (w.windowDurationMins ? w.windowDurationMins + ' min' : k),
-        usedPercent: Number.isFinite(w.usedPercent) ? w.usedPercent : null,
+        ...(quotaRejected(w) && { rejected: true }), usedPercent: Number.isFinite(w.usedPercent) ? w.usedPercent : null,
         resetsAt: w.resetsAt ? w.resetsAt * 1000 : undefined });
     }
   }
@@ -105,7 +105,6 @@ export class CodexPool {
   private incompatible: string | null = null;
   /** 启动时带了结果钩子的进程；钩子要由线程配置放行才会运行 */
   readonly hooked = new WeakSet<Rpc>();
-  readonly rates = new Map<string, { at: number; windows: QuotaWindow[] }>();
   onInvalidate?: (accountId?: string) => void;
   constructor(
     private ctx: DriverContext,
@@ -169,8 +168,6 @@ export class CodexPool {
     const isCurrent = () => !rpc.closed && !worker?.retired && this.generationOf(account.accountId) === gen;
     rpc.onGlobal = (method, p) => {
       if (!isCurrent() || method !== 'account/rateLimits/updated') return;
-      const windows = limits(p);
-      if (windows) this.rates.set(account.accountId, { at: Date.now(), windows });
       void this.ctx.host.call('observeRateLimits', accountGen !== undefined ? { raw: p, generation: accountGen } : p).catch(() => {});
     };
     if (!textOnly) {
@@ -375,11 +372,9 @@ export class CodexPool {
     if (!purposes && opts?.direct === undefined) {
       if (opts?.accountId !== undefined) {
         this.generations.set(opts.accountId, (this.generations.get(opts.accountId) ?? 0) + 1);
-        this.rates.delete(opts.accountId);
         this.onInvalidate?.(opts.accountId);
       } else {
         this.globalGen++;
-        this.rates.clear();
         this.onInvalidate?.();
       }
     }
@@ -425,8 +420,6 @@ export class CodexPool {
       }
     }
     for (const [rpc, id] of this.all) if (accountId === undefined || id === accountId) stops.push(rpc.stop());
-    if (accountId !== undefined) this.rates.delete(accountId);
-    else this.rates.clear();
     const results = await Promise.allSettled(stops);
     for (const result of results) if (result.status === 'rejected') throw result.reason;
   }

@@ -48,6 +48,17 @@ function changed(result: { changes: number | bigint }) {
   if (!result.changes) throw stale;
 }
 
+// 旧记录允许整组没有 kind，按普通投递归属；不能和显式标注的成员混用。
+function groupKind(kind: unknown, origin: unknown, turn: unknown, previous?: string | null) {
+  if ((kind !== null && kind !== 'prompt' && kind !== 'steer') || (previous !== undefined && kind !== previous)
+      || (kind === 'steer'
+        ? origin !== 'steer' || typeof turn !== 'string' || !valid(turn)
+        : origin !== 'interrupted' && (turn != null || (origin != null && origin !== 'retry' && origin !== 'system')))) {
+    throw new DamagedRecord('未决投递记录不完整');
+  }
+  return kind;
+}
+
 function valid(value: string) {
   return typeof value === 'string' && value.length > 0;
 }
@@ -383,32 +394,36 @@ export class DeliveryReceipts {
     }
     // 比较预留时核实的原回合，不把后来出现的 inflight 当成本组的身份。
     if (!attempt || (expectedTurnId !== null && !valid(expectedTurnId))) return false;
-    return !!this.sql(`${query} AND r.attempt=? AND r.position=0 AND
+    return !!this.sql(`${query} AND r.attempt=? AND
       (SELECT turn_id FROM delivery_origins WHERE s=r.s AND attempt=r.attempt) IS ?`)
       .get(sessionId, attempt, expectedTurnId);
   }
 
   pendingSessions(): Array<{ sessionId: string; attempt: string }> {
-    return this.sql(`SELECT s,attempt FROM delivery_receipts INDEXED BY delivery_reserved
-      WHERE state='reserved' AND position=0 ORDER BY s,attempt`).all()
-      .map(row => ({ sessionId: String(row.s), attempt: String(row.attempt) }));
+    const groups = this.sql(`SELECT DISTINCT s,attempt FROM delivery_receipts INDEXED BY delivery_reserved
+      WHERE state='reserved' ORDER BY s,attempt`);
+    groups.setReturnArrays(true);
+    return groups.all().map(row => ({ sessionId: String(row[0]), attempt: String(row[1]) }));
   }
 
   retryState(sessionId: string, token: string | null): 'reserved' | 'confirmed' | undefined {
     if (!token || !valid(token)) return;
-    const state = this.sql(`SELECT r.state FROM delivery_origins o JOIN delivery_receipts r
-      ON r.s=o.s AND r.id=o.head AND r.attempt=o.attempt AND r.position=0
+    const state = this.sql(`SELECT coalesce((SELECT state FROM delivery_receipts INDEXED BY delivery_reserved
+        WHERE s=o.s AND attempt=o.attempt AND state='reserved'), r.state) AS state
+      FROM delivery_origins o LEFT JOIN delivery_receipts r ON r.s=o.s AND r.id=o.head AND r.attempt=o.attempt
       WHERE o.s=? AND o.retry_token=? AND o.origin='retry'`).get(sessionId, token)?.state;
     return state === 'reserved' || state === 'confirmed' ? state : undefined;
   }
 
   /** 未决投递落在哪个回合：普通投递自成一轮，插话归原回合 */
   turnOf(sessionId: string, attempt: string): { turnId: string; steer: boolean } | undefined {
-    const row = this.sql(`SELECT r.kind,o.turn_id FROM delivery_receipts r INDEXED BY delivery_reserved
+    const rows = this.sql(`SELECT DISTINCT r.kind,o.origin,o.turn_id FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_origins o ON o.s=r.s AND o.attempt=r.attempt
-      WHERE r.s=? AND r.attempt=? AND r.position=0 AND r.state='reserved'`).get(sessionId, attempt);
-    if (!row) return;
-    return row.kind === 'steer' ? { turnId: String(row.turn_id), steer: true } : { turnId: attempt, steer: false };
+      WHERE r.s=? AND r.attempt=? AND r.state='reserved'`).all(sessionId, attempt);
+    let kind: string | null | undefined;
+    for (const row of rows) kind = groupKind(row.kind, row.origin, row.turn_id, kind);
+    if (kind === undefined) return;
+    return kind === 'steer' ? { turnId: rows[0]!.turn_id as string, steer: true } : { turnId: attempt, steer: false };
   }
 
   systemHead(sessionId: string, attempt: string): string | undefined {
@@ -419,20 +434,24 @@ export class DeliveryReceipts {
 
   // 多条插话各自成组，按原输入顺序展示；同一批次只按预留位置读取。
   private reserved(sessionId: string, attempt?: string) {
-    const query = `SELECT r.attempt,r.id,r.total,r.position,o.origin,
+    const query = `SELECT r.attempt,r.id,r.total,r.position,o.origin,r.kind,o.turn_id,
         CASE WHEN r.position=0 THEN coalesce(o.payload,i.item) ELSE i.item END AS item,
-        count(*) OVER (PARTITION BY r.s,r.attempt) AS members
+        count(*) OVER (PARTITION BY r.s,r.attempt) AS members,
+        row_number() OVER (PARTITION BY r.s,r.attempt ORDER BY r.position) - 1 AS expected_position
       FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_origins o ON o.s=r.s AND o.attempt=r.attempt
       LEFT JOIN inputs i ON i.s=r.s AND i.id=r.id WHERE r.s=? AND r.state='reserved'`;
     const rows = attempt === undefined
       ? this.sql(`${query} ORDER BY CASE WHEN r.kind='steer' THEN i.rowid END,r.attempt,r.position`).all(sessionId)
       : this.sql(`${query} AND r.attempt=? ORDER BY r.position`).all(sessionId, attempt);
+    const kinds = new Map<unknown, string | null>();
     return rows.map(row => {
+      kinds.set(row.attempt, groupKind(row.kind, row.origin, row.turn_id, kinds.get(row.attempt)));
       const item = inputItem(row.item, row.id);
       const held = (row.origin === 'interrupted' && row.position !== 0 && recoveryMember(item))
         || (row.origin == null && row.total === 1 && (bindingOnly(item) || recoveryMember(item)));
-      if (typeof row.attempt !== 'string' || !row.attempt || row.total !== row.members || (!pending(item) && !held)) {
+      if (typeof row.attempt !== 'string' || !row.attempt || row.total !== row.members
+          || row.position !== row.expected_position || (!pending(item) && !held)) {
         throw new DamagedRecord('未决投递记录不完整');
       }
       return { attempt: row.attempt, item };
@@ -453,7 +472,7 @@ export class DeliveryReceipts {
     const row = this.sql(`SELECT b.digest, a.id AS sessionId, ${bindingFields} FROM delivery_receipts r INDEXED BY delivery_reserved
       LEFT JOIN delivery_bindings b ON b.s=r.s AND b.attempt=r.attempt
       LEFT JOIN sessions a ON a.id=r.s
-      WHERE r.s=? AND r.attempt=? AND r.position=0 AND r.state='reserved'`).get(s, attempt);
+      WHERE r.s=? AND r.attempt=? AND r.state='reserved'`).get(s, attempt);
     if (!row) return false;
     // 仅无会话的底层直调可处理无绑定凭证；不得用后来保存的账号补授旧预留。
     if (row.sessionId === null) return binding === undefined && row.digest === null;

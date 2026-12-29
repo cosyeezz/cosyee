@@ -41,6 +41,10 @@ paths:
 - `sources/index.ts` 按存储族选择来源。各来源负责观测解析、公开行白名单、委派候选和清除依赖；索引仍负责去重、排序和增量更新。旧库给 Claude、Agy、Codex 保留 `default`，只有 Claude、Codex 展示并允许隐藏本机默认，隐式本机配置仅适用于 Claude 引擎。
 - 来源的 `perPlace` 让 Codex、Pi、CodeBuddy、DeepSeek 按位置去重；有虚拟机账号且本机未安装时，本机行不参与默认选择。虚拟机未观测登录状态不等于登出，仍可候选，停用行除外。
 
+目录受阻或隔离时，Claude 列表按登记元数据保留 API、Kiro 和 CodeBuddy 来源标记，不读私有配置，也不把这些行当订阅去重。
+
+非默认账号的目录归属与运行位置分开保存。登录和 API 新建先异步核验真实目录，再随账号提交。同步登记、恢复和旧库补验期间保留登录观测、会话绑定与额度历史，不提供运行或推荐资格。数据库按账号独立通知核验完成，启动不等待所有目录；八路并行，五秒超时释放名额，含迟到解析共最多十六路。失败状态只在内存，迟到结果仍属原任务才接纳；仅后台核验写事务临时设 `busy_timeout=0`，通知同步监听器前恢复 5000 毫秒。写锁重试从 250 毫秒倍增至 30 秒，不占核实名额。手动刷新和换号可触发失败目录补验，同账号间隔至少 30 秒。真实归属与明确选择冲突时不改选择，不用本机方式访问该目录。Kiro 快照在目录受阻时不调用运行态回调；生产回调仅对 `readable` 返回的 VM 账号检查 Kiro 隔离根，保留重解析点防护。`placeOf` 只返回可用位置；登记选择由 `selectedPlace` 查询。核验中、失败或冲突时，各族列表保留当前选择和历史，运行引用、签到原始列表、网关与换号不能放行。升级补验时发送消息返回可重试提示，委派不绕过仍在核验的指定或默认账号；中断恢复与定时执行等待对应账号的核验任务，不等待其他账号。
+
 每类账号行都必须返回 `place`（`host`、`vm` 或未选的 `null`），不能省略。本机和虚拟机账号共用列表；未选位置的行保留展示，不进入默认池和委派候选。新建时指定位置，重登按库中位置选登录器，不能通过重登改位置。Claude、Agy、Kiro 服务的 `isolated(dir)` 只检查各自的隔离目录，不代替账号 `place`；重登时两者不一致必须拒绝。
 
 - `POST /api/manage/groups` 只改同族展示分组，不影响 [API 类型映射](model-map.md)或路由。委派按 `claude / api / kiro / kirocli / agy / codex / codebuddy / dsh / pi` 九组独立选默认。
@@ -58,4 +62,5 @@ paths:
 ## 关键变更
 
 - 账号变更按项发布，登录进度、额度、模型和委派候选各按自己的时机更新。排查旧值先对照账号键、代次、采样时间和对应版本线，不用一次全列表刷新掩盖缺口。
+- 目录归属（`directory_place`）：新增账号和旧库缺值行异步解析真实路径，包括 junction；与用户选定的 `place` 分存。实测冲突时不改选择，运行路由按位置不可用处理；登记和路由通知同一事务提交，不清除历史观测。实测一致时不重推等价行。
 - 账号位置（`place` 列与 `route.ts`）：`accounts` 表新增可空列 `place`（`'host' | 'vm'`，保持 `user_version=1` 兼容旧版只读校验；旧 v1 库在带 `expectedMigrationId` 重开时按需补列），`AccountDatabase` 与 `AccountService` 提供 `placeOf`（账号不存在或已移除返回 `undefined`，存在但未填位置返回 `null`） / `setPlace` / `seedPlaces` / `onPlaceChange`，`rollbackOf` / `importLegacy` 仅在非空时携带 `places` 以兼容旧备份（`mergeAccountRollback` 返回的 `state` 不带 `places`，位置数据保留在 `rollback.places`）。`server/src/accounts/route.ts` 的 `createRouteResolver` 实现按账号解析运行位置（`RouteResolver`）。

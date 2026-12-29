@@ -84,6 +84,7 @@ export interface ScheduledAgentOptions {
   defaultModel?: (backend: EngineType, accountId: string | undefined) => string | undefined;
   /** 账号当前的执行代次，重新登录后会变，用来避免沿用旧的模型目录。账号不可用时返回 undefined */
   generation?: (backend: EngineType, accountId: string) => number | undefined;
+  directoryReady?: (backend: EngineType, accountId: string | undefined, sessionId: string | undefined) => Promise<void> | undefined;
 }
 
 /**
@@ -112,6 +113,8 @@ export function createScheduledAgent(options: ScheduledAgentOptions) {
 
   async function execute(payload: ScheduledPayload, run: AgentRun): Promise<ExecutionResult> {
     const reuse = payload.session === 'reuse' ? payload.sessionId : undefined;
+    const pending = options.directoryReady?.(payload.backend, payload.account, reuse);
+    if (pending) await raceAbort(pending, run.signal, () => run.signal.reason);
     if (!(reuse ? owns(reuse) : supports(payload.backend))) {
       return legacy ? legacy(payload, run) : {
         status: 'fail', sessionId: reuse,

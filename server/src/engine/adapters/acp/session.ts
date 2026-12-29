@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type {
-  ConfigField, ConfigFieldResult, ContextWindowSource, EngineContextUsage, EngineError, EngineModel, EngineReply, EngineUsage, QuotaWindow,
+  ConfigField, ConfigFieldResult, ContextWindowSource, EngineContextUsage, EngineError, EngineModel, EngineReply, EngineUsage,
 } from '@cosyee/shared';
 import {
   fault, type DriverAccount, type DriverContext, type DriverEvent, type DriverInventory, type DriverPatch,
@@ -454,10 +454,6 @@ export function createDriver(type: Family, ctx: DriverContext, cli: Cli | undefi
       })().finally(() => { if (probes.get(a.accountId) === entry) probes.delete(a.accountId); }) };
       probes.set(a.accountId, entry);
       return entry.promise;
-    },
-    async quota(a) {
-      if (type === 'pi') return null;
-      return await ctx.host.call('quota', { accountId: a.accountId }) as QuotaWindow[] | null;
     },
     async inventory(account, { cwd, resources }) {
       // 只握手，不发 prompt。清单取扩展或 MCP 的实际返回值。

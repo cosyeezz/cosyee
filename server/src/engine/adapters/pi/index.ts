@@ -30,7 +30,7 @@ export function createPiAdapter(o: AdapterOptions & {
   noteAuth?(accountId: string, payload: { ok: true } | { ok: false; message: string }): Promise<void> | void;
 }) {
   const pi = adapter('pi',
-    { ...o, quota: undefined }, piSite, async (ctx, cli) => createPiDriver(ctx, cli));
+    o, piSite, async (ctx, cli) => createPiDriver(ctx, cli));
   const hostCall = pi.hostCall;
   pi.hostCall = async (op, payload, ctx) => {
     if (op === 'prepare') {

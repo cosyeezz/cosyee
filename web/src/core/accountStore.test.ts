@@ -3,7 +3,7 @@ import type { AccountDelta, AccountRow, AccountSnapshot, ServerMsg } from '@cosy
 import { createAccountStore } from './accountStore';
 import { accountLists } from './accountView';
 
-const unknown = { status: 'unknown', value: null, checkedAt: null, fetchedAt: null } as const;
+const unknown = { status: 'unknown', checkedAt: null, fetchedAt: null } as const;
 
 function common(id: string) {
   return {
@@ -545,10 +545,11 @@ describe('账号快照本地时效', () => {
   const reset = start + 5 * minute;
   const expiry = start + 15 * minute;
   const sample = { status: 'ok', fetchedAt: start, checkedAt: start + minute } as const;
-  const window5h = { usedPercent: 90, windowMins: 300, resetsAt: reset };
+  const w = { key: 's', label: '5h', kind: 'session', usedPercent: 90, severity: 'critical', rejected: false,
+    sampledAt: start, resetsAt: reset, unavailableReason: null } as const;
   function codex(id: string): Extract<AccountRow, { family: 'codex' }> {
-    const groups = [{ limitId: 'test', primary: null, secondary: window5h }];
-    return { ...common(id), family: 'codex', quota: { ...sample, value: { groups, fetchedAt: start + minute } } };
+    return { ...common(id), family: 'codex', quota: { ...sample },
+      unifiedQuota: { family: 'codex', sampledAt: start, windows: [w], unavailableReason: null } };
   }
 
   function setup(rows: AccountRow[], cleanup: (fn: () => void) => void) {
@@ -565,16 +566,15 @@ describe('账号快照本地时效', () => {
     return { store, fetch, listener, off };
   }
 
-  it('旧 Claude 缺 limits 仍可显示并按 TTL 过期，异常外层不伪造成功，也不影响其他行', async ({ onTestFinished }) => {
-    const old = { ...claude('old'), quota: { ...sample, value: { kind: 'claude' as const, info: { at: 1, limits: [] } } } };
+  it('Claude 空窗口 仍可显示并按 TTL 过期，异常外层不伪造成功，也不影响其他行', async ({ onTestFinished }) => {
+    const old = { ...claude('old'), quota: { ...sample } };
     const broken = structuredClone({ ...old, id: 'broken' });
-    Reflect.deleteProperty(old.quota.value.info, 'limits');
-    Reflect.deleteProperty(broken.quota.value, 'info');
+    Reflect.deleteProperty(broken.unifiedQuota, 'windows');
     const { store, fetch, listener } = setup([old, broken, codex('other')], onTestFinished);
     const first = await store.ensure();
-    expect(accountLists(first, { forDisplay: true }).claude.list.map(row => row.id)).toEqual(['old', 'broken']);
+    expect(accountLists(first).claude.list.map(row => row.id)).toEqual(['old', 'broken']);
     expect(first.rows[0]).toBe(old);
-    expect(first.rows[1].quota).toEqual({ status: 'failed', fetchedAt: null, checkedAt: sample.checkedAt, value: null });
+    expect(first.rows[1].quota).toEqual({ status: 'failed', fetchedAt: null, checkedAt: sample.checkedAt });
     expect(vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(reset - start);
     expect(store.getSnapshot()!.rows[0]).toBe(old);
@@ -608,32 +608,15 @@ describe('账号快照本地时效', () => {
   });
 
   it('Claude、Kiro、Agy 和 Codex 主窗口到点，Dsh 仅按 fetchedAt 过期', async ({ onTestFinished }) => {
-    const limit = { kind: 'session', percent: 10, severity: 'normal', resetsAt: reset } as const;
     const rows: AccountRow[] = [
-      {
-        ...claude('subscription'), quota: { ...sample, value: { kind: 'claude', info: {
-          at: start - 30 * minute, limits: [{ ...limit, resetsAt: null }, limit],
-        } } },
-      },
-      {
-        ...claude('kiro'), quota: { ...sample, value: { kind: 'kiro', info: {
-          subscription: null, used: 1, limit: 10, resetsAt: reset,
-        } } },
-      },
-      {
-        ...common('a'), family: 'agy', quota: { ...sample, value: {
-          at: start, groups: [{ name: 'group', buckets: [{ ...limit, window: '5h' }] }],
-        } },
-      },
-      {
-        ...codex('c'), quota: { ...sample, value: {
-          groups: [{ limitId: 'primary', primary: window5h, secondary: null }], fetchedAt: 1,
-        } },
-      },
-      {
-        ...common('d'), family: 'dsh', origin: null,
-        quota: { ...sample, value: { wallets: [], available: true, fetchedAt: 1 } },
-      },
+      { ...claude('subscription'), quota: { ...sample }, unifiedQuota: { family: 'claude', sampledAt: start - 30 * minute,
+        windows: [{ ...w, resetsAt: null }, w], unavailableReason: null } },
+      { ...claude('kiro'), quota: { ...sample }, unifiedQuota: { family: 'kiro', sampledAt: start, windows: [], unavailableReason: null,
+        detail: { kind: 'kiro', balance: { subscription: null, used: 1, limit: 10, resetsAt: reset } } } },
+      { ...common('a'), family: 'agy', quota: { ...sample }, unifiedQuota: { family: 'agy', sampledAt: start, windows: [w], unavailableReason: null } },
+      codex('c'),
+      { ...common('d'), family: 'dsh', origin: null, quota: { ...sample },
+        unifiedQuota: { family: 'dsh', sampledAt: 1, windows: [], unavailableReason: null } },
     ];
     const { store, listener, fetch } = setup(rows, onTestFinished);
     const first = await store.ensure();
@@ -655,48 +638,47 @@ describe('账号快照本地时效', () => {
   });
 
   it('CodeBuddy 观测、积分独立计时，同点积分过期优先于重置', async ({ onTestFinished }) => {
-    const observed = [{ model: 'm', percent: 90, resetAt: reset, at: start }];
     const group = { kind: 'test', name: 'g', total: 10, used: 1, remain: 9, resetsAt: reset + minute };
     const credits = { credits: 9, at: start, groups: [{ ...group, expiresAt: reset + 2 * minute }] };
-    const row = {
-      ...common('a'), family: 'codebuddy' as const, quota: { ...sample, value: observed },
-      credits: { ...sample, fetchedAt: start + minute, value: credits },
-    };
+    const buddy = (id: string, data: typeof credits): Extract<AccountRow, { family: 'codebuddy' }> => ({
+      ...common(id), family: 'codebuddy', quota: { ...sample }, credits: { ...sample, fetchedAt: start + minute },
+      unifiedQuota: { family: 'codebuddy', sampledAt: start, windows: [w, { ...w, kind: 'credit', resetsAt: group.resetsAt }],
+        detail: { kind: 'codebuddy', credits: data }, unavailableReason: null },
+    });
+    const row = buddy('a', credits);
     const tie = { ...credits, groups: [{ ...group, expiresAt: group.resetsAt }] };
-    const { store } = setup([row, { ...row, id: 'b', credits: { ...sample, value: tie } }], onTestFinished);
+    const { store } = setup([row, buddy('b', tie)], onTestFinished);
     await store.ensure();
     vi.advanceTimersByTime(reset - start);
     const pending = store.getSnapshot()!;
     expect(pending.rows[0]).toMatchObject({ quota: { status: 'resetPending' }, credits: { status: 'ok' } });
-    expect(accountLists(pending).codebuddy.list[0].quota).toBeUndefined();
-    expect(accountLists(pending).codebuddy.list[0].credits).toBe(credits);
+    expect(accountLists(pending).codebuddy.list[0]).not.toHaveProperty('quota');
+    expect(pending.rows[0].unifiedQuota.detail).toMatchObject({ credits });
     vi.advanceTimersByTime(minute);
     const due = store.getSnapshot()!;
     expect(due.rows[0].quota).toBe(pending.rows[0].quota);
     expect(due.rows[0]).toMatchObject({ credits: { status: 'resetPending' } });
     expect(due.rows[1]).toMatchObject({ credits: { status: 'expired' } });
-    expect(accountLists(due).codebuddy.list[0].credits).toBeUndefined();
+    expect(accountLists(due).codebuddy.list[0]).not.toHaveProperty('credits');
     vi.advanceTimersByTime(minute);
     const aged = store.getSnapshot()!;
     expect(aged.rows[0]).toMatchObject({ credits: { ...row.credits, status: 'expired' } });
     expect(aged.rows[1]).toBe(due.rows[1]);
-    const display = accountLists(aged, { forDisplay: true }).codebuddy.list[0];
-    expect(display.quota).toBe(observed);
-    expect(display.credits).toBe(credits);
+    expect(aged.rows[0].unifiedQuota).toBe(row.unifiedQuota);
+    expect(aged.rows[0].unifiedQuota.detail).toMatchObject({ credits });
   });
 
   it('客户端时钟落后不恢复服务端状态，失败、未知和不可查不设到期任务', async ({ onTestFinished }) => {
-    const value = { groups: [], fetchedAt: start };
     const rows: AccountRow[] = [
-      { ...codex('expired'), quota: { ...sample, value, status: 'expired' } },
-      { ...codex('failed'), quota: { ...sample, value, status: 'failed' } },
+      { ...codex('expired'), quota: { ...sample, status: 'expired' } },
+      { ...codex('failed'), quota: { ...sample, status: 'failed' } },
       { ...codex('unknown'), quota: unknown },
       { ...codex('empty'), quota: { ...unknown, status: 'failed' } },
       {
         ...common('pi'), family: 'pi', provider: 'test', providerName: 'Test', authType: 'apiKey',
         quota: { ...unknown, status: 'unavailable' },
       },
-      { ...codex('pending'), quota: { ...sample, value, status: 'resetPending' } },
+      { ...codex('pending'), quota: { ...sample, status: 'resetPending' } },
     ];
     const { store } = setup(rows, onTestFinished);
     expect((await store.ensure()).rows).toBe(rows);
@@ -772,8 +754,8 @@ describe('账号快照本地时效', () => {
     expect(replayed.revision).toBe(7);
     expect(replayed.rows[0].quota.status).toBe('expired');
     expect(vi.getTimerCount()).toBe(0);
-    const fresh = { ...sample, fetchedAt: expiry, value: { groups: [], fetchedAt: expiry } };
-    store.apply(frame(7, 8, [{ ...row, quota: fresh }]));
+    const fresh = { ...sample, fetchedAt: expiry };
+    store.apply(frame(7, 8, [{ ...row, quota: fresh, unifiedQuota: { ...row.unifiedQuota, sampledAt: expiry, windows: [] } }]));
     expect(store.getSnapshot()!.rows[0].quota).toBe(fresh);
     expect(vi.getTimerCount()).toBe(1);
     store.apply({ ...frame(8, 9), removals: [row] });
@@ -788,8 +770,9 @@ describe('账号快照本地时效', () => {
     expect(vi.getTimerCount()).toBe(1);
     store.clear();
     expect(vi.getTimerCount()).toBe(0);
-    const fresh = { ...sample, value: { groups: [], fetchedAt: start } };
-    fetch.mockResolvedValueOnce(snapshot(1, [{ ...codex('new'), quota: fresh }]));
+    const fresh = { ...sample };
+    const next = codex('new');
+    fetch.mockResolvedValueOnce(snapshot(1, [{ ...next, quota: fresh, unifiedQuota: { ...next.unifiedQuota, windows: [] } }]));
     const current = await store.ensure();
     vi.advanceTimersByTime(reset - start);
     expect(store.getSnapshot()).toBe(current);
@@ -818,14 +801,14 @@ describe('账号快照本地时效', () => {
       if (open) expect.soft(listener).toHaveBeenCalledTimes(2);
       const pending = open ? store.getSnapshot()! : await store.ensure();
       expect.soft(pending.rows[0].quota.status).toBe('resetPending');
-      expect.soft(accountLists(pending).codex.list[0].quota).toBeNull();
+      expect.soft(accountLists(pending).codex.list[0]).not.toHaveProperty('quota');
       vi.advanceTimersByTime(10 * minute - 1);
       expect(store.getSnapshot()).toBe(pending);
       vi.advanceTimersByTime(1);
       const expired = open ? store.getSnapshot()! : await store.ensure();
       expect.soft(expired.rows[0].quota).toEqual({ ...row.quota, status: 'expired' });
-      expect.soft(accountLists(expired).codex.list[0].quota).toBeNull();
-      expect(accountLists(expired, { forDisplay: true }).codex.list[0].quota).toBe(row.quota.value);
+      expect.soft(accountLists(expired).codex.list[0]).not.toHaveProperty('quota');
+      expect(expired.rows[0].unifiedQuota).toBe(row.unifiedQuota);
       expect(expired.revision).toBe(4);
       expect(first.rows[0].quota.status).toBe('ok');
       expect(fetch).toHaveBeenCalledTimes(1);
@@ -838,57 +821,37 @@ describe('账号快照本地时效', () => {
 });
 
 describe('accountLists', () => {
-  it('展示模式保留历史额度和独立积分，运行模式不使用旧值，无样本不伪造额度', () => {
+  it('列表不再复制历史额度与积分，未采样行也不伪造值', () => {
     const row = common('same');
-    const agy = { groups: [], at: 1 };
-    const codex = { groups: [], fetchedAt: 2 };
-    const dsh = { wallets: [], available: null, fetchedAt: 3 };
-    const observed = [{ model: 'test', percent: 90, resetAt: null, at: 4 }];
-    const credits = { credits: 0, groups: [], at: 5 };
     const input = snapshot(1, [
-      { ...row, family: 'agy', quota: { status: 'failed', checkedAt: 8, fetchedAt: 1, value: agy } },
-      { ...row, family: 'codex', quota: { status: 'expired', checkedAt: 9, fetchedAt: 2, value: codex } },
-      { ...row, family: 'dsh', origin: null, quota: { status: 'resetPending', checkedAt: 10, fetchedAt: 3, value: dsh } },
-      {
-        ...row, family: 'codebuddy',
-        quota: { status: 'resetPending', checkedAt: 11, fetchedAt: 4, value: observed },
-        credits: { status: 'failed', checkedAt: 12, fetchedAt: 5, value: credits },
-      },
+      { ...row, family: 'agy', quota: { status: 'failed', checkedAt: 8, fetchedAt: 1 } },
+      { ...row, family: 'codex', quota: { status: 'expired', checkedAt: 9, fetchedAt: 2 } },
+      { ...row, family: 'dsh', origin: null, quota: { status: 'resetPending', checkedAt: 10, fetchedAt: 3 } },
+      { ...row, family: 'codebuddy', quota: { status: 'resetPending', checkedAt: 11, fetchedAt: 4 },
+        credits: { status: 'failed', checkedAt: 12, fetchedAt: 5 } },
       { ...common('empty'), family: 'agy', quota: { ...unknown, status: 'failed', checkedAt: 13 } },
       { ...common('empty'), family: 'codebuddy', quota: unknown, credits: { ...unknown, status: 'unavailable' } },
     ]);
     const before = structuredClone(input);
-    const display = accountLists(input, { forDisplay: true });
-    expect(display.agy.list[0].quota).toBe(agy);
-    expect(display.codex.list[0].quota).toBe(codex);
-    expect(display.dsh.list[0].quota).toBe(dsh);
-    expect(display.codebuddy.list[0].quota).toBe(observed);
-    expect(display.codebuddy.list[0].credits).toBe(credits);
-    expect(display.agy.list[1].quota).toBeNull();
-    expect(display.codebuddy.list[1].quota).toBeUndefined();
-    expect(display.codebuddy.list[1].credits).toBeUndefined();
-    const runtime = accountLists(input);
-    expect(runtime.agy.list[0].quota).toBeNull();
-    expect(runtime.codex.list[0].quota).toBeNull();
-    expect(runtime.dsh.list[0].quota).toBeNull();
-    expect(runtime.codebuddy.list[0].quota).toBeUndefined();
-    expect(runtime.codebuddy.list[0].credits).toBeUndefined();
-    expect(accountLists(input, { forDisplay: false })).toBe(runtime);
-    expect(accountLists(input, { forDisplay: true })).toBe(display);
+    const lists = accountLists(input);
+    for (const family of Object.values(lists)) for (const entry of family.list) {
+      expect(entry).not.toHaveProperty('quota');
+      expect(entry).not.toHaveProperty('credits');
+    }
+    expect(accountLists(input)).toBe(lists);
     expect(input).toEqual(before);
   });
 
-  it.each([4, 100])('%i 行单改复用两种投影的未变族和行，切换委派与 active 同步更新关联行', async (count) => {
+  it.each([4, 100])('%i 行单改复用投影的未变族和行，切换委派与 active 同步更新关联行', async (count) => {
     const rows = Array.from({ length: count - 1 }, (_, i) => ({
       ...claude(String(i)), active: i === 0, delegateDefault: i === 0,
     }));
     const other = { ...common('0'), family: 'codex', quota: unknown } as const;
     const store = createAccountStore(async () => snapshot(1, [...rows, other]));
     const initial = await store.ensure();
-    const modes = [false, true];
-    const first = modes.map((forDisplay) => accountLists(initial, { forDisplay }));
+    const prev = accountLists(initial);
     store.apply(frame(1, 2, [{ ...rows[2], label: '已修改' }]));
-    const second = modes.map((forDisplay) => accountLists(store.getSnapshot()!, { forDisplay }));
+    const next = accountLists(store.getSnapshot()!);
     store.apply({
       ...frame(2, 3, [
         { ...rows[0], active: false, delegateDefault: false },
@@ -896,27 +859,23 @@ describe('accountLists', () => {
       ]),
       delegateDefaults: { claude: '1' },
     });
-    modes.forEach((forDisplay, mode) => {
-      const prev = first[mode];
-      const next = second[mode];
-      expect(next.claude).not.toBe(prev.claude);
-      expect(next.claude.list[2]).not.toBe(prev.claude.list[2]);
-      expect(next.claude.list[2].label).toBe('已修改');
-      prev.claude.list.forEach((entry, i) => {
-        if (i !== 2) expect(next.claude.list[i]).toBe(entry);
-      });
-      for (const key of ['agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const) {
-        expect(next[key]).toBe(prev[key]);
-        expect(next[key].list).toBe(prev[key].list);
-      }
-      const switched = accountLists(store.getSnapshot()!, { forDisplay });
-      expect(switched.claude.list[0]).toMatchObject({ active: false, delegateDefault: false });
-      expect(switched.claude.list[1]).toMatchObject({ active: true, delegateDefault: true });
-      expect(switched.claude.list[2]).toBe(next.claude.list[2]);
-      expect(switched.codex).toBe(next.codex);
-      expect(accountLists(initial, { forDisplay })).toBe(prev);
-      expect(prev.claude.list[0]).toMatchObject({ active: true, delegateDefault: true });
+    expect(next.claude).not.toBe(prev.claude);
+    expect(next.claude.list[2]).not.toBe(prev.claude.list[2]);
+    expect(next.claude.list[2].label).toBe('已修改');
+    prev.claude.list.forEach((entry, i) => {
+      if (i !== 2) expect(next.claude.list[i]).toBe(entry);
     });
+    for (const key of ['agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const) {
+      expect(next[key]).toBe(prev[key]);
+      expect(next[key].list).toBe(prev[key].list);
+    }
+    const switched = accountLists(store.getSnapshot()!);
+    expect(switched.claude.list[0]).toMatchObject({ active: false, delegateDefault: false });
+    expect(switched.claude.list[1]).toMatchObject({ active: true, delegateDefault: true });
+    expect(switched.claude.list[2]).toBe(next.claude.list[2]);
+    expect(switched.codex).toBe(next.codex);
+    expect(accountLists(initial)).toBe(prev);
+    expect(prev.claude.list[0]).toMatchObject({ active: true, delegateDefault: true });
   });
 
   it('元信息和 API 别名仅更新所属族，委派偏好不覆盖行上的生效标记', async () => {
@@ -943,13 +902,12 @@ describe('accountLists', () => {
     const active = { ...row, login: { ...row.login, status: 'loggedIn' as const, expiresAt: 33 } };
     const models = { alias: { sonnet: { id: 'test', label: '示例' } } };
     const sample = { status: 'ok', checkedAt: 22, fetchedAt: 21 } as const;
-    const info = { groups: [], at: 21 };
     const input = snapshot(2, [
       { ...claude('default'), ...active, api: { origin: null, authType: 'apiKey', models }, apiTag: 'test' },
       { ...claude('k'), kiro: { method: 'builderId', proxy: 'stopped', credential: 'unknown', kirocliDelegateDefault: true } },
-      { ...row, family: 'agy', quota: { ...sample, value: info }, disabled: true },
-      { ...active, family: 'codex', quota: { ...sample, status: 'expired', value: { groups: [], fetchedAt: 21 } }, delegateDefault: true },
-      { ...row, family: 'codebuddy', quota: unknown, credits: { ...sample, value: { ...info, credits: 0 } } },
+      { ...row, family: 'agy', quota: sample, disabled: true },
+      { ...active, family: 'codex', quota: { ...sample, status: 'expired' }, delegateDefault: true },
+      { ...row, family: 'codebuddy', quota: unknown, credits: sample },
       { ...row, family: 'dsh', origin: null, quota: unknown, login: { ...row.login, status: 'invalid' } },
       { ...row, family: 'pi', provider: 'test', providerName: 'Test', authType: 'apiKey', quota: { ...unknown, status: 'unavailable' } },
     ]);
@@ -964,13 +922,13 @@ describe('accountLists', () => {
       loggedIn: true, loginExpiresAt: 33, api: { baseUrl: '', keyHint: '', models },
     });
     expect(lists.claude.list[1]).toMatchObject({ loggedIn: false, kiro: { error: null, kirocliDelegateDefault: true } });
-    expect(lists.agy.list[0]).toMatchObject({ loggedIn: null, disabled: true, quota: info, running: 0 });
-    expect(lists.codex.list[0]).toMatchObject({ loggedIn: true, delegateDefault: true, quota: null });
-    expect(lists.codebuddy.list[0].quota).toBeUndefined();
-    expect(lists.codebuddy.list[0].credits?.credits).toBe(0);
+    expect(lists.agy.list[0]).toMatchObject({ loggedIn: null, disabled: true, running: 0 });
+    expect(lists.codex.list[0]).toMatchObject({ loggedIn: true, delegateDefault: true });
+    expect(lists.codebuddy.list[0]).not.toHaveProperty('quota');
+    expect(lists.codebuddy.list[0]).not.toHaveProperty('credits');
     expect(lists.codebuddy.localImport).toEqual(input.families.codebuddy.localImport);
-    expect(lists.dsh.list[0]).toMatchObject({ loggedIn: false, baseUrl: null, quota: null });
+    expect(lists.dsh.list[0]).toMatchObject({ loggedIn: false, baseUrl: null });
     expect(lists.pi.list).toHaveLength(1);
-    expect(lists.pi.list[0]).toMatchObject({ loggedIn: false, quota: null, provider: 'test' });
+    expect(lists.pi.list[0]).toMatchObject({ loggedIn: false, provider: 'test' });
   });
 });

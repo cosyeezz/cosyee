@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionSummary } from '@cosyee/shared';
 import { api } from '../core/api';
-import { emptyIndex, project, replaceList, updateSummary, useSessionSummaries } from './useSessionSummaries';
+import { applyItems, emptyIndex, project, replaceList, updateSummary, useSessionSummaries } from './useSessionSummaries';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const row: SessionSummary = { phase: 'idle', id: 'a', cwd: '/a', title: '原题', lastActiveAt: 1, dot: 'unread', pinned: null };
@@ -23,6 +23,12 @@ describe('会话索引', () => {
     expect(state.entries.get('a')?.summary).toBe(pin);
     state = replaceList(state, 'pins', [], 6);
     expect(state.entries.size).toBe(0);
+  });
+
+  it('目录响应按请求归属，服务端可将路径中的点段规范化', () => {
+    const key = 'dir:/a/./sub';
+    const normalized = { ...row, cwd: '/a/sub' };
+    expect(project(replaceList(emptyIndex(), key, [normalized], 1), [key])).toEqual([normalized]);
   });
 
   it('移动：先到的新目录移出旧目录，旧目录晚到不拉回，置顶指向新目录', () => {
@@ -73,17 +79,25 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function mount() {
+it('完整单行清除已消失的可选字段，迟到旧帧沿用当前记录', () => {
+  const old = { ...row, accountMissing: true };
+  const next = applyItems(replaceList(emptyIndex(), dir, [old], 1), [row], 3);
+  const entry = next.entries.get(row.id)!;
+  expect(entry.summary).not.toHaveProperty('accountMissing');
+  expect(applyItems(next, [old], 2).entries.get(row.id)).toBe(entry);
+});
+
+function mount(initial = true) {
   const root = createRoot(document.createElement('div'));
   unmount = () => act(() => root.unmount());
   let store!: ReturnType<typeof useSessionSummaries>;
-  function Probe({ stage }: { stage?: string }) {
-    store = useSessionSummaries(row.cwd, [], null, true, true, vi.fn(), stage);
+  function Probe({ cwd = row.cwd, connected = true }) {
+    store = useSessionSummaries(cwd, [], null, true, { connected, everConnected: initial || connected }, vi.fn());
     return null;
   }
-  const render = (stage?: string) => act(() => root.render(<Probe stage={stage} />));
-  render();
-  return { get: () => store, render };
+  act(() => root.render(<Probe connected={initial} />));
+  const update = (cwd: string, connected: boolean) => act(() => root.render(<Probe cwd={cwd} connected={connected} />));
+  return { get: () => store, update };
 }
 
 function deferred() {
@@ -93,6 +107,136 @@ function deferred() {
 }
 
 describe('摘要请求与本地写入', () => {
+  it('目录 A 在途，置顶 B 接收后 C 移除，A 返回仍合并第二次推送', async () => {
+    const { get } = mount();
+    const a = deferred(), b = deferred();
+    vi.spyOn(api, 'sessions').mockReturnValueOnce(a.promise);
+    vi.spyOn(api, 'pins').mockReturnValueOnce(b.promise).mockResolvedValueOnce([]);
+    const dir = get().loadSessions('/a'), pins = get().loadPins();
+    const push = (seq: number) => act(() => { get().receive({ t: 'sessions.changed', epoch: 'e', seq, items: [{ ...row, title: `push${seq}` }], dirs: [], scopes: [] }); });
+    push(1);
+    await act(async () => { b.resolve([row]); await pins; });
+    push(2);
+    await act(async () => { await get().loadPins(); });
+    await act(async () => { a.resolve([row]); await dir; });
+    expect(get().sessions[0].title).toBe('push2');
+  });
+
+  it('首次阶段单查期间合并推送，阶段列表为空仍保留打开行', async () => {
+    const { get } = mount();
+    vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
+    vi.spyOn(api, 'evolveSkillOptSessions').mockResolvedValue({ sessions: [] });
+    const apply = vi.fn();
+    const first = get().loadStage(row.id, apply);
+    act(() => { get().receive({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [{ ...row, title: 'push' }], dirs: [], scopes: [] }); });
+    await act(async () => { await first; get().loadStageSessions(); });
+    expect(apply).toHaveBeenCalledWith(row.cwd, { ...row, title: 'push' });
+    expect(get().findSession(row.id)?.title).toBe('push');
+  });
+
+  it.each(['目录返回', '单查返回', '取消单查', '整体刷新'])('%s后释放最后一份推送暂存', async mode => {
+    const { get } = mount();
+    vi.spyOn(api, 'sessions').mockResolvedValue([row]);
+    vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
+    const apply = vi.fn();
+    const request = mode === '目录返回' || mode === '整体刷新' ? get().loadSessions(row.cwd) : get().loadStage(row.id, apply);
+    const writes = vi.spyOn(Map.prototype, 'set');
+    get().receive({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [row], dirs: [], scopes: [] });
+    const buffer = writes.mock.contexts[writes.mock.calls.findIndex(([id, value]) => id === row.id && value?.summary === row)];
+    writes.mockRestore();
+    expect(buffer).toHaveProperty('size', 1);
+    if (mode === '取消单查') get().cancelStage();
+    if (mode === '整体刷新') get().resetRequests();
+    if (mode === '取消单查' || mode === '整体刷新') expect(buffer).toHaveProperty('size', 0);
+    await act(async () => {
+      await request;
+      if (mode === '取消单查') expect(apply).not.toHaveBeenCalled();
+    });
+    expect(buffer).toHaveProperty('size', 0);
+  });
+
+  it('推送完整行后乐观改名失败不能回退', async () => {
+    const { get } = mount();
+    vi.spyOn(api, 'sessions').mockResolvedValue([row]);
+    await act(async () => { await get().loadSessions('/a'); });
+    let undo!: () => void;
+    act(() => { undo = get().optimistic(row.id, 'title', '本地')!; });
+    act(() => { get().receive({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [{ ...row, title: '确认' }], dirs: [], scopes: [] }); });
+    expect(get().sessions[0].title).toBe('确认');
+    act(undo);
+    expect(get().sessions[0].title).toBe('确认');
+  });
+
+  it.each(['后发置顶先返回', '取消并行单查'])('目录在途收到推送：%s', async mode => {
+    const { get } = mount();
+    const first = deferred();
+    vi.spyOn(api, 'sessions').mockReturnValue(first.promise);
+    vi.spyOn(api, 'pins').mockResolvedValue([{ ...row, title: '新列表' }]);
+    vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
+    const load = get().loadSessions(row.cwd);
+    const apply = vi.fn();
+    const stage = mode === '取消并行单查' && get().loadStage(row.id, apply);
+    get().receive({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [{ ...row, title: '推送' }], dirs: [], scopes: [] });
+    if (stage) {
+      get().cancelStage();
+      await stage;
+      expect(apply).not.toHaveBeenCalled();
+    } else {
+      await act(async () => { await get().loadPins(); });
+      expect(get().pins[0].title).toBe('新列表');
+    }
+    await act(async () => { first.resolve([row]); await load; });
+    expect(get().sessions[0].title).toBe(stage ? '推送' : '新列表');
+  });
+
+  it('首次加载在途推送只合并确认的成员，后发列表不吃旧推送', async () => {
+    const { get } = mount();
+    const first = deferred();
+    vi.spyOn(api, 'sessions').mockReturnValueOnce(first.promise).mockResolvedValueOnce([row]);
+    const load = get().loadSessions('/a');
+    for (const seq of [1, 2]) get().receive({ t: 'sessions.changed', epoch: 'e', seq,
+      items: [{ ...row, title: String(seq) }, { ...row, id: 'x' }], dirs: [], scopes: [] });
+    expect(get().readSummary('a')).toBeUndefined();
+    await act(async () => { first.resolve([row]); await load; });
+    expect(get().sessions).toEqual([{ ...row, title: '2' }]);
+    expect(get().readSummary('x')).toBeUndefined();
+    await act(async () => { await get().loadSessions('/a'); });
+    expect(get().sessions).toEqual([row]);
+  });
+
+  it.each(['删除前', '删除后'])('%s发起的阶段单查在删除确认后失效，重新打开仍能加载', async order => {
+    const { get } = mount();
+    const result = { sessionId: row.id, cwd: row.cwd, summary: row };
+    vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue(result);
+    const ticket = order === '删除后' ? get().beginDelete() : null;
+    const apply = vi.fn();
+    const old = get().loadStage(row.id, apply);
+    act(() => { get().removeSessions([row.id], ticket ?? get().beginDelete()); });
+    await act(async () => { await old; });
+    expect(apply).not.toHaveBeenCalled();
+    expect(get().findSession(row.id)).toBeUndefined();
+    await act(async () => { await get().loadStage(row.id, apply); });
+    expect(apply).toHaveBeenCalledWith(row.cwd, row);
+    expect(get().findSession(row.id)).toEqual(row);
+  });
+
+  it.each(['单查先返回', '列表返回后推送', '列表后返回'])('删除发出后只有列表能确认恢复：%s', async mode => {
+    const { get } = mount();
+    vi.spyOn(api, 'sessions').mockResolvedValue([row]);
+    vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
+    await act(async () => { await get().loadSessions('/a'); });
+    const ticket = get().beginDelete();
+    const stage = mode === '单查先返回';
+    const request = stage ? get().loadStage(row.id, vi.fn()) : get().loadSessions(row.cwd);
+    const pushed = { ...row, title: '已恢复' };
+    if (mode !== '列表后返回') await act(async () => { await request; });
+    if (mode === '列表返回后推送') act(() => { get().receive({ t: 'sessions.changed', epoch: 'e', seq: 1, items: [pushed], dirs: [], scopes: [] }); });
+    act(() => { expect([...get().removeSessions(['a', 'other'], ticket)]).toEqual(mode === '列表返回后推送' ? ['other'] : ['a', 'other']); });
+    if (mode === '列表后返回') await act(async () => { await request; });
+    expect(get().sessions).toEqual(stage ? [] : [mode === '列表返回后推送' ? pushed : row]);
+    if (stage) expect(get().readSummary(row.id)).toBeUndefined();
+  });
+
   it('仅 phase 改变也替换对应行，不请求目录', async () => {
     const { get } = mount();
     const read = vi.spyOn(api, 'sessions').mockResolvedValueOnce([row]);
@@ -129,6 +273,78 @@ describe('摘要请求与本地写入', () => {
     expect(get().receive({ ...frame, epoch: 'next' })).toBe('reset');
   });
 
+  it('服务端换代重置请求后启动核对立即结束，忽略旧列表', async () => {
+    const { get } = mount();
+    const old = deferred();
+    const read = vi.spyOn(api, 'sessions').mockReturnValue(old.promise);
+    const frame = { t: 'sessions.changed' as const, epoch: 'first', seq: 1, items: [], dirs: [], scopes: [] };
+    expect(get().receive(frame)).toBe('accepted');
+    const done = vi.fn();
+    void get().verifySession('/a', row.id).then(done);
+    await act(async () => {});
+    expect(done).not.toHaveBeenCalled();
+    expect(get().receive({ ...frame, epoch: 'next' })).toBe('reset');
+    await act(async () => get().resetRequests());
+    expect(done.mock.calls).toEqual([[null]]);
+    await act(async () => old.resolve([row]));
+    expect(get().readSessions('/a')).toEqual([]);
+    expect(done).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it.each(['失败', '断开', '移除', '后来请求先完成'])('启动核对在%s时结束，不补拉旧目录', async path => {
+    const { get, update } = mount();
+    const old = deferred();
+    const read = vi.spyOn(api, 'sessions').mockResolvedValue([row]);
+    if (path === '失败') read.mockRejectedValueOnce(new Error('失败'));
+    else read.mockReturnValueOnce(old.promise);
+    void get().loadSessions('/a');
+    const done = vi.fn();
+    void get().verifySession('/a', 'a').then(done);
+    if (path === '断开') update('/a', false);
+    if (path === '移除') update('/b', true);
+    if (path === '后来请求先完成') await act(async () => { await get().loadSessions('/a'); });
+    await act(async () => {});
+    expect(done).toHaveBeenCalledWith(path === '后来请求先完成' ? row : null);
+    await act(async () => old.resolve([row]));
+    expect(read).toHaveBeenCalledTimes(path === '后来请求先完成' ? 2 : 1);
+    if (path === '移除') expect(get().readSummary('a')).toBeUndefined();
+  });
+
+  it('首次连接前布局阶段已等待的核对不被断开收尾提前结束', async () => {
+    const request = deferred(), done = vi.fn();
+    vi.spyOn(api, 'sessions').mockReturnValue(request.promise);
+    function Probe() {
+      const store = useSessionSummaries(row.cwd, [], null, true, { connected: false, everConnected: false }, vi.fn());
+      useLayoutEffect(() => {
+        void store.loadSessions('/a');
+        void store.verifySession('/a', 'a').then(done);
+      }, []);
+      return null;
+    }
+    const root = createRoot(document.createElement('div'));
+    unmount = () => act(() => root.unmount());
+    await act(async () => root.render(<Probe />));
+    expect(done).not.toHaveBeenCalled();
+    await act(async () => request.resolve([row]));
+    expect(done.mock.calls).toEqual([[row]]);
+  });
+
+  it.each([true, false])('启动核对登记前未连接，曾经连上：%s', async connected => {
+    const { get, update } = mount(connected);
+    const request = deferred();
+    const read = vi.spyOn(api, 'sessions').mockReturnValue(request.promise);
+    void get().loadSessions('/a');
+    update('/a', false);
+    const done = vi.fn();
+    void get().verifySession('/a', 'a').then(done);
+    await act(async () => {});
+    expect(done).toHaveBeenCalledTimes(connected ? 1 : 0);
+    await act(async () => request.resolve([row]));
+    expect(done.mock.calls).toEqual([[connected ? null : row]]);
+    expect(read).toHaveBeenCalledOnce();
+  });
+
   it('同目录并发只认最后发出的请求，恢复选择复用在途请求', async () => {
     const { get } = mount();
     const old = deferred();
@@ -152,7 +368,7 @@ describe('摘要请求与本地写入', () => {
     vi.spyOn(api, 'evolveSkillOptSessions').mockResolvedValue({ sessions: [row] });
     await act(async () => { await get().loadSessions('/a'); await get().loadPins(); get().loadStageSessions(); });
     const pending = get().loadPins();
-    act(() => get().removeSessions(['a']));
+    act(() => { get().removeSessions(['a'], get().beginDelete()); });
     await act(async () => { old.resolve([row]); await pending; });
     expect(get().allSessions).toEqual([]);
     expect(get().pins).toEqual([]);
@@ -204,7 +420,7 @@ describe('摘要请求与本地写入', () => {
     const before = get().sessions[0];
     act(() => { get().patchSummary('a', { title: '试改' }); undo(); });
     expect(get().sessions[0]).toBe(before);
-    act(() => { undo = get().optimistic('a', 'title', '恢复')!; get().removeSessions(['a']); });
+    act(() => { undo = get().optimistic('a', 'title', '恢复')!; get().removeSessions(['a'], get().beginDelete()); });
     await act(async () => { await get().loadSessions('/a'); });
     act(undo);
     expect(get().sessions[0].title).toBe('恢复');
@@ -244,14 +460,14 @@ describe('摘要请求与本地写入', () => {
   });
 
   it('阶段单查和阶段列表共用摘要，关闭视图只释放临时引用', async () => {
-    const { get, render } = mount();
+    const { get } = mount();
     vi.spyOn(api, 'evolveSkillOptSession').mockResolvedValue({ sessionId: row.id, cwd: row.cwd, summary: row });
     vi.spyOn(api, 'evolveSkillOptSessions').mockResolvedValue({ sessions: [{ ...row, title: '新阶段' }] });
-    await act(async () => { await get().loadStage(row.id); });
-    render(row.id);
+    await act(async () => { await get().loadStage(row.id, vi.fn()); });
+    act(() => get().retainOpened(row.id));
     expect(get().findSession(row.id)).toBe(row);
     await act(async () => { get().loadStageSessions(); });
-    render();
+    act(() => get().retainOpened());
     expect(get().findSession(row.id)).toBe(get().allSessions[0]);
     expect(get().findSession(row.id)?.title).toBe('新阶段');
   });

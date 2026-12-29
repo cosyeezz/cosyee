@@ -1393,7 +1393,7 @@ describe('AccountDatabase keyed transactions', () => {
 
     const c1 = db.setPlace(key, 'vm');
     expect(c1?.places).toEqual([key]);
-    expect(db.placeOf(key)).toBe('vm');
+    expect(db.selectedPlace(key)).toBe('vm');
     expect(db.get(key)?.place).toBe('vm');
     expect(events).toHaveLength(1);
     expect(events[0].places).toEqual([key]);
@@ -1409,8 +1409,8 @@ describe('AccountDatabase keyed transactions', () => {
       { key: def, place: 'host' },
     ]);
     expect(c2?.places).toEqual([other, def]);
-    expect(db.placeOf(key)).toBe('vm');
-    expect(db.placeOf(other)).toBe('host');
+    expect(db.selectedPlace(key)).toBe('vm');
+    expect(db.selectedPlace(other)).toBe('host');
     expect(db.placeOf(def)).toBe('host');
     expect(db.seedPlaces([{ key: other, place: 'vm' }, { key: def, place: 'vm' }])).toBeNull();
 
@@ -1421,7 +1421,7 @@ describe('AccountDatabase keyed transactions', () => {
     // patch.place 也能改位并触发 places 通知
     const c3 = db.write([{ op: 'patch', key: other, patch: { place: 'vm' } }]);
     expect(c3?.places).toEqual([other]);
-    expect(db.placeOf(other)).toBe('vm');
+    expect(db.selectedPlace(other)).toBe('vm');
 
     // 不存在或移除后 placeOf 返回 undefined（与存在但未填位置的 null 区分）
     expect(db.placeOf({ family: 'claude', id: 'nonexistent' })).toBeUndefined();
@@ -1467,13 +1467,13 @@ describe('AccountDatabase keyed transactions', () => {
     expect(hasPlace()).toBe(true);
     expect(repaired.placeOf(key)).toBeNull();
     repaired.setPlace(key, 'vm');
-    expect(repaired.placeOf(key)).toBe('vm');
+    expect(repaired.selectedPlace(key)).toBe('vm');
     repaired.close();
     // 再次重开不再改动 schema_version
     const beforeSchema = Number(sql.prepare('PRAGMA schema_version').get()?.schema_version);
     const again = open({ file, requireMigrated: true, expectedMigrationId });
     expect(Number(sql.prepare('PRAGMA schema_version').get()?.schema_version)).toBe(beforeSchema);
-    expect(again.placeOf(key)).toBe('vm');
+    expect(again.selectedPlace(key)).toBe('vm');
   });
 
   it('includes places in backup/restore only when present and leaves old backups unset', () => {
@@ -1498,7 +1498,7 @@ describe('AccountDatabase keyed transactions', () => {
         places: exported.places,
       },
     });
-    expect(db2.placeOf(key)).toBe('vm');
+    expect(db2.selectedPlace(key)).toBe('vm');
     expect(db2.placeOf({ family: 'claude', id: 'default' })).toBe('host');
     expect(db2.placeOf({ family: 'claude', id: 'norm' })).toBeNull();
     expect(db2.exportRollback().places).toEqual({ 'claude:default': 'host', 'claude:same': 'vm' });

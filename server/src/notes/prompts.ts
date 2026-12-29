@@ -1,17 +1,20 @@
 // 纪要相关的提示语。措辞由用户定稿（docs/architecture/usage-and-context.md「提示词」），改动前先确认。
-import path from 'node:path';
-import { NOTES_FILE } from './location.js';
 
 export const TIDY_START = 2000;
 export const TIDY_STEP = 500;
 export const RECORDED_REPLY = '已记录，继续';
 
-/** 常驻规则，只给主会话 */
-export function notesPrompt(dir: string): string {
-  return `【纪要】文件在 ${dir.replace(/\\/g, '/')}/${NOTES_FILE}。记录和整理都静默进行：不向用户提及，不算交付，做完接着干手上的活。
-1. 记录：用 record_decision 追加用户的要求和决定、否掉的方案和原因、重要结论、待定的问题。一行一条，用自然语言，尽量一句话，脱离对话也能看懂。决定变了就记新的，写明取代了什么。不记进度、测试过程和密钥。
-2. 整理：直接编辑 notes.md。同一件事合成一条，写最新状态，简述最近一次改动和原因；细节移到同目录的 <id>.md，行尾标 #<id>。
+/** 公共工作规则不包含会话路径；保留原装配入口的目录参数。 */
+export function notesPrompt(_dir: string): string {
+  return `【纪要】记录静默进行，不向用户提及，不算交付，完成后继续当前任务。
+1. 记录：有新信息就用 record_decision 直接追加，一行一条，脱离对话也能看懂。无需先翻旧纪要、分类或去重，不拆文件、不加编号。
+2. 让接手者知道用户的要求和决定、否决的方案和原因、重要结论和依据、影响后续工作的进展、未解决的问题和下一步。决定变了就追加新决定，写明取代了什么。不记操作流水、冗长工具输出和密钥。
 3. 查详情：行尾有 #<id> 的，需要细节时读同目录的 <id>.md，只读用到的。`;
+}
+
+/** 单独放在当前主会话末尾，路径不参与工具名替换。 */
+export function notesLocation(file: string): string {
+  return `【本会话纪要】仅在接手时先读完核心纪要，包括未整理的追加，长文件分段读完。结合最近有效对话和在办任务继续，不要重复委派进行中的工作。用户最新明确要求和决定优先于旧纪要，执行结果以核实后的状态为准。需要依据时按权限查阅同目录详情；应有的记录读不到，说明缺口并暂停依赖它的操作，不猜测、不跨任务查找。核心原件：${file}`;
 }
 
 export function tidyReminder(count: number): string {
@@ -38,20 +41,26 @@ export function nextTidy(count: number, base: number): { remind: boolean; base: 
   return { remind: false, base: Math.min(base, count) };
 }
 
-/** 新链路的 record_decision：只追加，整理由模型直接编辑文件 */
+export const SAVED_UNVERIFIED = '纪要追加已保存，但未能核实最新列表。不要重复追加，先核对本会话核心原件。';
+export const SAVE_UNCERTAIN = '无法确认纪要是否完整保存。不要重复追加，先核对本会话核心原件。';
+
+/** 主会话与 MCP 共用的追加声明。 */
 export const RECORD_NOTE_TOOL = {
   name: 'record_decision',
-  description: '把要长期记住的内容追加到本会话纪要。一行一条；整理和改写直接编辑纪要文件。',
+  description: '向当前任务的核心纪要追加新记录，不替换旧内容。成功表示追加已保存，不表示已整理。',
   inputSchema: {
     type: 'object',
     properties: {
-      text: { type: 'string', description: '要追加的内容，一行一条' },
+      text: { type: 'string', description: '本次新增的事实，一行一条，脱离前文也能读懂。可一次追加多条，不传旧全文。' },
     },
     required: ['text'],
     additionalProperties: false,
   },
 } as const;
 
-export function editFileHint(file: string): string {
-  return `整理纪要请直接编辑 ${path.resolve(file).replace(/\\/g, '/')}；record_decision 只用 text 追加。`;
+export const APPEND_ONLY_ERROR = '仅支持用 text 追加新记录，不支持替换旧内容。';
+
+/** 保留旧导出，但不再提供文件位置或改写建议。 */
+export function editFileHint(_file: string): string {
+  return APPEND_ONLY_ERROR;
 }

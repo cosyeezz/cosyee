@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  sameQuotaCycle,
   BUILTIN_PRICES,
   DELEGATE_EFFORTS,
   findPrice,
@@ -35,7 +36,6 @@ export const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 export const SINGLE_READ_MARGIN_MS = 2 * 60 * 1000;
 export const TWO_READ_MIN_GAP_MS = 50_000;
-export const FIXED_DRIFT_MAX_MS = 30_000;
 export const AFTER_RESET_DELAY_MS = 10_000;
 export const CHECK_INTERVAL_MS = 60_000;
 export const MAX_UNFIXED_CHECKS = 3;
@@ -130,14 +130,14 @@ export function isWindowFixedPair(prev: ResetReading, curr: ResetReading): boole
   return (
     prev.window === curr.window &&
     curr.at - prev.at >= TWO_READ_MIN_GAP_MS &&
-    Math.abs(curr.resetsAt - prev.resetsAt) <= FIXED_DRIFT_MAX_MS
+    sameQuotaCycle(curr.resetsAt, prev.resetsAt)
   );
 }
 
 export interface ResetProbeSchedulerDeps<TResult extends AccountTestResult = AccountTestResult> {
   /** `manual` 表示用户点的，可以按需启动虚拟机；自动轮次不行。 */
   testAccount: (id: string, manual: boolean) => Promise<TResult>;
-  readWindow: (id: string) => Promise<ProbeWindowSnapshot | null>;
+  readWindow: (id: string, alive: () => boolean) => Promise<ProbeWindowSnapshot | null>;
   /** 运行位置不可读时只延后，不记作检测或失败。 */
   paused?: (id: string) => boolean;
   getCachedWindow?: (id: string) => ProbeWindowSnapshot | null;
@@ -151,6 +151,19 @@ export interface ResetProbeSchedulerDeps<TResult extends AccountTestResult = Acc
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+}
+
+/** 合并后完整样本没推进时，不论对方成败只再排一次；自己读过就不重试。 */
+export async function readResetSample<T>(request: (started: () => void) => Promise<boolean>, current: () => boolean,
+  sample: () => T | null | undefined): Promise<T | null> {
+  let ran = false;
+  const started = () => { ran = true; };
+  const ok = await request(started);
+  if (!current() || (ran && !ok)) return null;
+  const value = sample();
+  // undefined 表示时间未推进；推进后样本不可用（null）也不能重复请求。
+  if (value !== undefined || ran) return value ?? null;
+  return await request(started) && current() ? sample() ?? null : null;
 }
 
 interface AccountProbeEntry {
@@ -192,8 +205,8 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     this.defaultWindow = deps.defaultWindow ?? '5h';
   }
 
-  private resolveCachedWindow(id: string): ResetProbeWindow {
-    const snap = this.deps.getCachedWindow?.(id);
+  private resolveCachedWindow(id: string, cached?: ProbeWindowSnapshot | null): ResetProbeWindow {
+    const snap = cached === undefined ? this.deps.getCachedWindow?.(id) : cached;
     return snap?.hasBucket ? snap.window : this.defaultWindow;
   }
 
@@ -280,16 +293,17 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
   }
 
   /** 读取账号的重置探测状态；未开启时也返回 idle 与当前解析出的目标窗口 */
-  statusOf(id: string, persistedEnabled = false): ResetProbeStatus {
+  statusOf(id: string, persistedEnabled = false, view?: { snapshot: ProbeWindowSnapshot | null; generation?: number }): ResetProbeStatus {
     const e = this.entries.get(id);
-    if (!e || !this.isCurrent(e)) {
+    const cached = view?.snapshot;
+    if (!e || (view ? this.disposed || view.generation !== e.generation : !this.isCurrent(e))) {
       return {
         enabled: persistedEnabled,
         state: 'idle',
-        window: this.resolveCachedWindow(id),
+        window: this.resolveCachedWindow(id, cached),
       };
     }
-    const win = e.state === 'idle' ? this.resolveCachedWindow(id) : e.window;
+    const win = e.state === 'idle' ? this.resolveCachedWindow(id, cached) : e.window;
     return {
       enabled: e.enabled,
       state: e.state,
@@ -439,7 +453,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     let snap = this.deps.getCachedWindow?.(id) ?? null;
     if (!snap) {
       try {
-        snap = await this.deps.readWindow(id);
+        snap = await this.deps.readWindow(id, () => this.isRunAlive(e, runId, false));
       } catch {
         snap = null;
       }
@@ -595,7 +609,7 @@ export class ResetProbeScheduler<TResult extends AccountTestResult = AccountTest
     if (this.deps.paused?.(id)) return this.suspend(id, e, runId);
     let snap: ProbeWindowSnapshot | null = null;
     try {
-      snap = await this.deps.readWindow(id);
+      snap = await this.deps.readWindow(id, () => this.isRunAlive(e, runId, manual));
     } catch {
       snap = null;
     }
@@ -690,7 +704,7 @@ export function claudeUsageToSnapshot(
   if (!usage) return null;
   const session = usage.limits.find((l) => l.kind === 'session') ?? null;
   const weekly = usage.limits.find((l) => l.kind === 'weekly') ?? null;
-  const blocked = weekly && Number.isFinite(weekly.percent) && weekly.percent >= 100 ? { resetsAt: weekly.resetsAt } : undefined;
+  const blocked = weekly && weekly.percent !== null && Number.isFinite(weekly.percent) && weekly.percent >= 100 ? { resetsAt: weekly.resetsAt } : undefined;
   if (!blocked && session && !Number.isFinite(session.percent)) return null;
   return {
     window: '5h',
@@ -711,7 +725,7 @@ export function codexQuotaToSnapshot(
   const group = quota.groups.find((g) => g.limitId === 'codex') ?? quota.groups[0]!;
   const primary = group.primary;
   const secondary = group.secondary;
-  const blocked = secondary && secondary.usedPercent >= 100 ? { resetsAt: secondary.resetsAt } : undefined;
+  const blocked = secondary && secondary.usedPercent !== null && secondary.usedPercent >= 100 ? { resetsAt: secondary.resetsAt } : undefined;
   const at = quota.fetchedAt || now;
   if (primary) {
     return {

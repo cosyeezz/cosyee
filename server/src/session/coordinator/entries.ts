@@ -185,14 +185,13 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       port.validateSessionConfig(id, config, !!params.isNew);
       port.requireSessionBinding(id);
       port.peerSessions.add(id);
-      const peerChanged = port.sessionStore.setPeer(id, params.peer) ?? false;
+      port.recordPeer(id, cwd, params.peer);
       await port.send(id, cwd, params.text, config, {
         isNew: params.isNew,
         msgId: params.msgId,
         mode: 'later',
         source: 'peer', machine: params.peer.machine, external: 'peer',
       });
-      if (peerChanged) port.changed(params.sessionId, cwd);
     },
 
     async delegate(id: string, n: DelegateNotification, opts: { allowSpawn: boolean }): Promise<boolean> {

@@ -136,7 +136,7 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     await checkDegraded(rootBadVm, /^虚拟机打不开/);
   });
 
-  it('七类引擎的额度和模型列表读取在虚拟机未运行时启动次数为 0，且返回上次缓存数据', async () => {
+  it('七类引擎的额度和模型列表读取在虚拟机未运行时启动次数为 0，只返回模型缓存', async () => {
     const fake = makeFakeVm({ kind: 'wsl2', state: 'running', version: '1' });
     const lc = createVmLifecycle({ vm: fake.vm });
     lifecycles.push(lc);
@@ -211,7 +211,6 @@ describe('RouteResolver 接入放置层与降级行为', () => {
 
     // 先在虚拟机运行期间读一次，建立缓存
     const cachedModels = new Map<string, EngineModel[]>();
-    const cachedQuota = new Map<string, { asOf: number; usedPercent: number | null }>();
     for (const type of families) {
       const eng = await registry.get(type);
       const ref: AccountRef = { machine: 'local', type, accountId: `${type}-1` };
@@ -220,7 +219,6 @@ describe('RouteResolver 接入放置层与降级行为', () => {
       expect(models).toHaveLength(1);
       expect(quota?.windows[0]?.usedPercent).toBe(42);
       cachedModels.set(type, models);
-      cachedQuota.set(type, { asOf: quota!.asOf, usedPercent: quota!.windows[0]!.usedPercent });
     }
 
     // 停掉虚拟机并清理已缓存沙箱站点
@@ -229,15 +227,13 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     const openCountAfterStop = openCount;
 
     // 虚拟机未运行时，再次读取 7 类模型列表与额度（含 fresh=true 与 Codex inspect）：
-    // 启动次数增量必须为 0，且返回上次缓存数据与原时间戳
+    // 启动次数增量必须为 0，只返回上次模型列表
     for (const type of families) {
       const eng = await registry.get(type);
       const ref: AccountRef = { machine: 'local', type, accountId: `${type}-1` };
       const models = await eng.models({ account: ref, fresh: true });
-      const quota = await eng.quota(ref, { fresh: true });
+      expect(await eng.quota(ref)).toBeNull();
       expect(models).toEqual(cachedModels.get(type));
-      expect(quota?.asOf).toBe(cachedQuota.get(type)!.asOf);
-      expect(quota?.windows[0]?.usedPercent).toBe(42);
     }
     // Codex driver({ startVm: false }) 也绝不拉起虚拟机
     await expect(
@@ -387,7 +383,7 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     await registry.dispose();
   });
 
-  it('真实 TopologyService + RouteResolver + RuntimePlacement + LocalEngine：停机重置出口为 idle 不清空已缓存的额度和模型，换位置才作废', async () => {
+  it('真实 TopologyService + RouteResolver + RuntimePlacement + LocalEngine：停机重置出口为 idle 只保留模型，换位置才作废', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'cosyee-rp-real-topo-'));
     temps.push(dir);
     const fake = makeFakeVm({ kind: 'wsl2', state: 'stopped', version: '1' });
@@ -510,8 +506,7 @@ describe('RouteResolver 接入放置层与降级行为', () => {
       const m2 = await eng.models({ account: ref });
       const q2 = await eng.quota(ref);
       expect(m2.map(m => m.id)).toEqual(['real-m1']);
-      expect(q2?.windows[0]?.usedPercent).toBe(67);
-      expect(q2?.asOf).toBe(q1!.asOf);
+      expect(q2).toBeNull();
       expect(fake.ensureCount).toBe(startsBeforeStop);
 
       // 4. 真正修改运行位置（vm → host）触发 onPlaceChange：旧位置缓存立即作废

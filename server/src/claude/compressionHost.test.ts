@@ -67,13 +67,15 @@ it('只能收起已结束的进度', () => {
 });
 
 it('删除会话和关停时清掉占用与进度', () => {
-  const { host } = setup();
+  const { host, publish } = setup();
   host.apply(id, progress('compact'));
   host.apply('other', progress('compact'));
   host.forget(id);
   expect(host.active).toEqual(new Set(['other']));
   expect(host.snapshot(id)).toBeUndefined();
+  publish.mockClear();
   host.clear();
+  expect(publish.mock.calls).toEqual([['other']]);
   expect(host.active.size).toBe(0);
   expect(host.snapshot('other')).toBeUndefined();
 });

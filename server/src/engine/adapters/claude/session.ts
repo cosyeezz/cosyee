@@ -163,8 +163,12 @@ export class ClaudeSession implements DriverSession {
     if (seen.tools.some(t => !this.current.allows(t.id))) throw fault('UNSUPPORTED', 'Claude 未能隐藏白名单外工具');
   }
 
-  async quota() {
-    return quotaFrom(await this.cli.request('get_usage'));
+  async quota(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const cancel = () => { void this.close().catch(() => {}); };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try { return quotaFrom(await this.cli.request('get_usage')); }
+    finally { signal?.removeEventListener('abort', cancel); }
   }
 
   async inventory() {

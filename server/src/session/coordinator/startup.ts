@@ -1,8 +1,15 @@
 import path from 'node:path';
 import { isMainEngineId } from '@cosyee/shared';
-import type { CompactionRecord } from './compaction.js';
+import { nextCompactWork, type CompactionRecord } from './compaction.js';
 import { Recovery } from './recovery.js';
 import { recoveryPlan, resumeAt } from './recoveryPolicy.js';
+
+// 首次落盘 inject 到建立 work 之间断电，下一步仍是 prepare，不能预造投递。
+function pendingInject(record: CompactionRecord | undefined) {
+  if (!record || record.terminalClaimed !== undefined) return false;
+  const { work } = record;
+  return (work === undefined || (!!work && typeof work === 'object' && !Array.isArray(work))) && !!nextCompactWork(record);
+}
 
 export class Startup extends Recovery {
   private readonly sleepers = new Set<() => void>();
@@ -36,7 +43,26 @@ export class Startup extends Recovery {
 
   override cancelResume(id: string) {
     const permit = this.startupPermits.delete(id);
-    return super.cancelResume(id) || permit;
+    const compact = this.interruptedCompactions.delete(id);
+    return super.cancelResume(id) || permit || compact;
+  }
+
+  private readonly taking = new Set<string>();
+
+  // 同宿主重试可能早于上一轮后台收尾。同步接管异常仍交给调用方区分环境故障。
+  takeOperation(kind: 'fork' | 'rewind' | 'switch', id: string, start: () => void | Promise<void>) {
+    const key = `${kind}:${id}`;
+    if (this.taking.has(key)) return;
+    this.taking.add(key);
+    try {
+      const task = start();
+      if (task) {
+        void task.catch(error => this.backgroundFailure(id, error)).finally(() => this.taking.delete(key));
+      } else this.taking.delete(key);
+    } catch (error) {
+      this.taking.delete(key);
+      throw error;
+    }
   }
 
   recoveryIntents<T>(kind: string) {
@@ -104,10 +130,11 @@ export class Startup extends Recovery {
       routes.clear();
       permits.clear();
       this.drains.pendingFlows.clear();
-      for (const id of savedHandoffs) this.drains.pendingFlows.set(id, new Set(['handoff']));
+      for (const id of savedHandoffs) if (!mailbox.isIsolated(id)) this.drains.pendingFlows.set(id, new Set(['handoff']));
       const planSession = (id: string) => {
         const row = store.get(id);
         const head = store.pending(id, true, 1)[0];
+        this.p.dual.local.handoffs.checkOriginal(id, head);
         const first = mailbox.opening(id);
         // 等环境时可能已登记空壳。同步环境可能直接放行，须在开闸前补齐首条新会话的绑定。
         if (first?.isNew && first.machine === 'local' && !this.p.store?.state.deleted[id] &&
@@ -160,8 +187,8 @@ export class Startup extends Recovery {
         this.guarded(id, () => planSession(id));
       }
       return routes;
-    }) : undefined;
-    if (report && (report.files.failedFiles.length || report.files.corruptFiles.length || report.sends.failed)) {
+    }, (id, error) => this.isolate(id, error)) : undefined;
+    if (report && (report.files.failedFiles.length || report.files.corruptFiles.length)) {
       console.warn('[manager] 部分旧消息未能迁移，保留原记录', report);
     }
   }
@@ -172,6 +199,7 @@ export class Startup extends Recovery {
     const { mailbox } = this.p.dual.local;
     this.recoveryStarted = true;
     this.p.operations();
+    if (this.closed) return;
     // 单项接管失败时保留意图和现有扣，下一次同步按实际流程判断。
     this.drains.pendingFlows.clear();
     this.p.quota();
@@ -200,8 +228,10 @@ export class Startup extends Recovery {
     let index = this.pendingResume.size;
     const planned = new Set<string>();
     for (const { sessionId: id } of store.receipts.pendingSessions()) {
-      if (planned.has(id) || p.store?.state.deleted[id] || !this.guarded(id, () => mailbox.hasBlockedDelivery(id))) continue;
+      if (planned.has(id) || p.store?.state.deleted[id]) continue;
       planned.add(id);
+      // 错峰和占用只延后投递，不延后发现损坏的批次。
+      if (!this.guarded(id, () => store.receipts.blocked(id).length)) continue;
       if (!this.busy(id)) this.guarded(id, () => { void this.checkDelivery(id, 'restart', resumeAt(0, index++)); });
     }
     // 没有开轮的首条消息不能凭旧状态点虚构中断回合。
@@ -244,37 +274,117 @@ export class Startup extends Recovery {
     // 普通压缩已落盘但尚未开轮，没有中断回合或纯重启许可负责加载会话。
     for (const [id, route] of this.startupRoutes) {
       if (route !== 'ready' || !this.guarded(id, () => mailbox.holdReasons(id).includes('compact')) || this.busy(id)) continue;
-      this.interruptedCompactions.add(id);
+      if (!this.interruptedCompactions.has(id)) {
+        const same = this.guarded(id, () => this.identity(id));
+        if (!same) continue;
+        this.interruptedCompactions.set(id, { same });
+      }
+      index = this.deferCompaction(id, index);
+    }
+    // 无输入、开场、回执或旧在途，不进普通泵，也不借用启动时签发的队尾许可。
+    for (const id of store.compactWorkSessions()) {
+      if (this.closed) break;
+      if (planned.has(id) || this.startupRoutes.has(id) || this.busy(id)) continue;
+      const prior = this.interruptedCompactions.get(id);
+      if (prior) {
+        // 启动失败清掉了错峰计时器；复用首次身份和记录号，解析中的申请由原恢复者完成。
+        if (prior.standalone) index = this.deferCompaction(id, index);
+        continue;
+      }
+      const entry = this.guarded(id, () => {
+        const record = store.readCompaction(id) as CompactionRecord | undefined;
+        if (!record || !pendingInject(record) || mailbox.hasOutstanding(id) || mailbox.hasBlockedDelivery(id)) return;
+        return { same: this.identity(id), recordId: record.id, standalone: true };
+      });
+      if (!entry) continue;
+      this.interruptedCompactions.set(id, entry);
       index = this.deferCompaction(id, index);
     }
     return index;
   }
 
-  private readonly interruptedCompactions = new Set<string>();
+  private readonly interruptedCompactions = new Map<string, {
+    same: () => boolean; recordId?: string; resolving?: boolean; standalone?: boolean;
+  }>();
+
+  // 解扣重排仍须核验首次登记的身份，不能提前释放 identity 持有的停止记录版本。
+  protected override retire(id: string) {
+    if (!this.interruptedCompactions.has(id)) super.retire(id);
+  }
 
   deferCompaction(id: string, index = this.pendingResume.size + 1) {
-    if (!this.interruptedCompactions.has(id) || this.closed || this.busy(id) || !this.isDeliveryIdle(id)) return index;
+    const entry = this.interruptedCompactions.get(id);
+    if (!entry || entry.resolving || this.closed || this.busy(id)) return index;
     const p = this.p;
     const { store, mailbox } = p.dual.local;
     const pending = () => {
       const record = store.readCompaction(id) as CompactionRecord | undefined;
+      if (entry.standalone) {
+        return pendingInject(record) && !mailbox.hasOutstanding(id) && !mailbox.hasBlockedDelivery(id)
+          ? record : undefined;
+      }
       return record && record.origin !== 'quota' && mailbox.holdReasons(id).includes('compact') ? record : undefined;
     };
-    const record = this.guarded(id, pending);
-    if (!record) { this.interruptedCompactions.delete(id); return index; }
+    const record = this.guarded(id, () => entry.same() ? pending() : undefined);
+    if (!record || (entry.recordId !== undefined && record.id !== entry.recordId)) {
+      if (this.interruptedCompactions.get(id) === entry) this.interruptedCompactions.delete(id);
+      this.retire(id);
+      return index;
+    }
+    entry.recordId = record.id;
+    const waitForRelease = () => {
+      if (this.isDeliveryIdle(id)) return false;
+      // 仅压缩待办没有 runner、队列或局部闸门。占用时登记到 flows，最后解扣仍走 onReleased。
+      if (entry.standalone && (this.drains.holdingForRestart || this.drains.draining)) {
+        this.guarded(id, () => this.drains.syncFlowHolds(id, false));
+      }
+      return true;
+    };
+    if (waitForRelease()) return index;
     return this.deferResume(id, index, async () => {
-      // 错峰期间也可能开始排空、交接或换号。留到最后一个流程解扣后重新排期。
-      if (!this.isDeliveryIdle(id)) return;
-      this.interruptedCompactions.delete(id);
-      const row = store.get(id);
-      if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
-          p.runners.has(id) || p.stops?.get(id) || p.prompt(id) || row.requests?.length ||
-          store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || mailbox.isIsolated(id) || p.store?.state.deleted[id] ||
-          pending()?.id !== record.id || p.unavailable(id)) return;
-      const config = p.sessionStore.configOf(id) ?? await p.resolveConfig?.(id, row.cwd);
-      if (!this.isDeliveryIdle(id) || p.runners.has(id) || pending()?.id !== record.id || p.store?.state.deleted[id]) return;
-      if (config && p.dirExists(row.cwd) && p.matches(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) {
-        p.acquire(id, row.cwd, config).start();
+      // 查历史模型期间解扣不能重复排期；仍被占用时由最后一次解扣重排原记录。
+      let waiting = false;
+      const ready = () => {
+        if (this.interruptedCompactions.get(id) !== entry || mailbox.isIsolated(id) || !entry.same()) return;
+        if (waitForRelease()) { waiting = true; return; }
+        const row = store.get(id);
+        if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
+            p.runners.has(id) || p.stops?.get(id) || p.prompt(id) || row.requests?.length || p.purging(id) ||
+            store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || p.store?.state.deleted[id] ||
+            pending()?.id !== record.id || p.unavailable(id) || !p.dirExists(row.cwd) ||
+            !p.matches(id, { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false })) return;
+        return row;
+      };
+      entry.resolving = true;
+      try {
+        const row = ready();
+        if (!row) return;
+        if (entry.standalone && !p.admitCompactWork) {
+          p.error(id, '压缩待办缺少恢复入口，原记录已保留');
+          return;
+        }
+        let config = p.sessionStore.configOf(id);
+        if (!config) {
+          try { config = await p.resolveConfig?.(id, row.cwd) ?? null; }
+          catch (error) {
+            // 仅等待中新增的占用可触发重排，读取失败仍交给后台恢复统一处理。
+            waiting = !this.closed && this.interruptedCompactions.get(id) === entry && waitForRelease();
+            throw error;
+          }
+          if (!ready()) return;
+        }
+        if (entry.standalone) {
+          // 不把 ready 闭包交给异步执行方；原登记在本次申请结束后即失效。
+          if (!ready()) return;
+          if (!config || !p.admitCompactWork?.(id, record.id, row.cwd, config)) {
+            p.error(id, '压缩待办未获接管，原记录已保留');
+          }
+          return;
+        }
+        if (config) p.acquire(id, row.cwd, config).start();
+      } finally {
+        entry.resolving = false;
+        if (!waiting && this.interruptedCompactions.get(id) === entry) this.interruptedCompactions.delete(id);
       }
     });
   }
@@ -282,7 +392,11 @@ export class Startup extends Recovery {
   private deferResume(id: string, index: number, resume: () => void | Promise<void>) {
     if (this.closed || this.busy(id)) return index;
     const run = async () => {
-      if (this.closed || this.p.dual.local.mailbox.isIsolated(id)) return;
+      if (this.closed || this.p.dual.local.mailbox.isIsolated(id)) {
+        this.interruptedCompactions.delete(id);
+        this.retire(id);
+        return;
+      }
       try { await resume(); }
       catch (error) {
         if (this.closed) return;

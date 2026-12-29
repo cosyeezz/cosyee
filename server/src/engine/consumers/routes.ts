@@ -69,7 +69,7 @@ function httpStatus({ code }: EngineError) {
   }
 }
 
-const engineOps = ['accounts', 'models', 'quota', 'tools', 'skills', 'mcp', 'policy'] as const;
+const engineOps = ['accounts', 'models', 'tools', 'skills', 'mcp', 'policy'] as const;
 const sessionOps = ['session', 'context'] as const;
 
 function decode(segment: string) {
@@ -137,11 +137,11 @@ export async function engineRoute(
         return ok(await engine.policy());
       }
       const account = () => accountRef({ type, accountId: param('accountId') }, engine.machine);
-      if (op === 'quota' || op === 'models') {
+      if (op === 'models') {
         const flag = param('fresh');
         if (flag !== undefined && !['1', '0', 'true', 'false'].includes(flag)) invalid();
         const fresh = flag === '1' || flag === 'true';
-        return ok(op === 'quota' ? await engine.quota(account(), { fresh }) : await engine.models({ account: account(), fresh }));
+        return ok(await engine.models({ account: account(), fresh }));
       }
       const sessionId = param('sessionId');
       if (sessionId) checkChat(sessionId, engine.machine);

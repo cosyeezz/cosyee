@@ -278,7 +278,7 @@ export class SessionMessenger {
     const msgId = asStr(raw.msgId) || mail.id;
     const toSession = asStr(raw.toSession);
     const fromSession = asStr(raw.fromSession);
-    const fromMachine = asStr(raw.fromMachine).trim() || mail.peer;
+    const fromMachine = mail.peer;
     const fromTitle = asStr(raw.fromTitle);
     const text = asStr(raw.text);
     const mode = raw.mode === 'queue' ? 'queue' : 'steer';
@@ -286,8 +286,7 @@ export class SessionMessenger {
     const rawCwd = typeof raw.cwd === 'string' ? raw.cwd.trim() : '';
     // 新建会话时缺 cwd = 对方用协作工作空间；给了就按它建，不可用则永久失败，不悄悄换目录
     const cwd = creating ? rawCwd || this.collabWorkspace() : rawCwd;
-    const selfName = this.peers.selfName().toLowerCase();
-    const isSelf = mail.peer.toLowerCase() === selfName;
+    const isSelf = this.mailbox.isSelfPeer(fromMachine);
     // 交接设置只信本机发来的：跨机消息不能指定本机新会话的账号 / 模型
     const handoff = creating && isSelf ? parseHandoff(raw.handoff) : null;
 
@@ -313,7 +312,7 @@ export class SessionMessenger {
         msgId,
         mode: mode === 'queue' ? 'later' : 'next',
         source: 'peer',
-        trigger: isSelf ? { by: 'tool', sessionId: fromSession } : { by: 'peer', machine: mail.peer },
+        trigger: isSelf ? { by: 'tool', sessionId: fromSession } : { by: 'peer', machine: fromMachine },
         ...(creating ? { createCwd: cwd } : {}),
         ...(creating && !isSelf && Array.isArray(raw.notesBundle) ? { notesBundle: raw.notesBundle } : {}),
         ...(handoff ? { handoff } : {}),
@@ -330,7 +329,7 @@ export class SessionMessenger {
       return 'retry';
     }
     if (outcome === 'ok') {
-      if (creating && !isSelf && fromMachine && fromMachine.toLowerCase() !== selfName) {
+      if (creating && !isSelf) {
         try {
           this.onRemoteSessionCreated?.(toSession, fromMachine);
         } catch { /* 记录来源失败不影响消息投递 */ }

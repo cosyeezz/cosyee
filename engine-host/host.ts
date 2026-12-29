@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Duplex } from 'node:stream';
 import {
-  EngineFault, fault, type GuestInstall, type DriverContext, type DriverSession, type DriverStart, type EngineDriver, type Link,
+  EngineFault, fault, type GuestInstall, type DriverAccount, type DriverContext, type DriverSession, type DriverStart, type EngineDriver, type Link,
 } from '../server/src/engine/contract.ts';
 import { StartAttempt, trackStartSpawn } from '../server/src/engine/runtime/startAttempt.ts';
 import { processes } from './process.ts';
@@ -39,9 +39,12 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
   const methods = ['prompt', 'steer', 'retract', 'interrupt', 'configure', 'reply', 'inventory', 'context',
     'rewind', 'fork', 'compact', 'plan', 'stopBackground', 'close'] as const;
   const off = (['probe', 'models', 'quota', 'inventory', 'inspect', 'release'] as const).map(op =>
-    link.handle('driver.' + op, async args => {
+    link.handle('driver.' + op, async (args, { signal }) => {
       if (!driver[op]) throw fault('UNSUPPORTED', '驱动不支持该操作');
-      return Reflect.apply(driver[op], driver, (args as { args: unknown[] }).args);
+      const params = (args as { args: unknown[] }).args;
+      if (op === 'quota') return driver.quota!(params[0] as DriverAccount, { signal });
+      if (op === 'inspect') return driver.inspect!(params[0] as DriverAccount, params[1] as string, signal);
+      return Reflect.apply(driver[op], driver, params);
     }));
   off.push(link.onState(state => {
     if (state === 'open') return;

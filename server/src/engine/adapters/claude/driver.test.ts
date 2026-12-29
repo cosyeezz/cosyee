@@ -18,6 +18,11 @@ import type { ClaudeIdleOptions } from './session.js';
 import { failure, quotaFrom, usageFrom } from './protocol.js';
 import { policy, type Json } from './resources.js';
 
+it('模型周额度只有显示名时仍区分不同模型', () => {
+  const limits = ['甲', '乙'].map(display_name => ({ kind: 'weekly_scoped', scope: { model: { display_name } } }));
+  expect(quotaFrom({ rate_limits: { limits } })?.map(w => w.id)).toEqual(['weekly_scoped:甲', 'weekly_scoped:乙']);
+});
+
 it('桥工具裸名与规范名停用一致，不能误伤外部同名工具', () => {
   const tools = policy({ ...spec, resources: { ...spec.resources, tools: { disable: ['vault_save'] },
     mcp: [{ name: 'ext', transport: 'stdio', command: 'test' }],

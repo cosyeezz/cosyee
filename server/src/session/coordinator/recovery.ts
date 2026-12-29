@@ -32,12 +32,15 @@ export interface RecoveryPorts {
   prompt(id: string, answered?: string): boolean;
   matches(id: string, target: MainBinding): boolean;
   unavailable(id: string): boolean;
+  directoryReady?(id: string): Promise<void> | undefined;
   error(id: string, message: string): void;
   queue(id: string): void;
   extras(id: string): string[];
   fallback(id: string): SessionConfig;
   resolveConfig?(id: string, cwd: string): Promise<SessionConfig>;
   send(id: string, cwd: string, text: string, config: SessionConfig): Promise<unknown>;
+  /** 同步申请单一恢复者。接手方须独立重新核验身份、占用、旧轮和回执；true 仅表示接管，不代表投递。 */
+  admitCompactWork?(id: string, recordId: string, cwd: string, config: SessionConfig): boolean;
   acquire(id: string, cwd: string, config: SessionConfig): V2MainEngine;
   dropWriter(id: string, writer: string): void;
   operations(): void;
@@ -83,6 +86,7 @@ interface DeliveryCheck {
 
 export class Recovery {
   protected closed = false;
+  get disposed() { return this.closed; }
   protected readonly startupRoutes = new Map<string, StartupRoute>();
   protected readonly pendingResume = new Map<string, NodeJS.Timeout>();
   private readonly running = new Map<string, object>();
@@ -280,6 +284,12 @@ export class Recovery {
       return current() && !p.purging(id) && !p.store?.state.deleted[id] && !flow.handoff && !flow.quota &&
         !this.drains.isDraining(id) && !this.drains.isHolding(id) && (!runner || runner.status === 'idle' || flow.compact);
     };
+    const pending = p.directoryReady?.(id);
+    if (pending) {
+      const same = this.identity(id);
+      await pending;
+      if (!current() || !same(existing)) return false;
+    }
     if (!eligible() || p.unavailable(id)) return false;
     if (phase === 'deliver-only') return true;
     const turnId = store.inflightTurnId(id);
@@ -309,8 +319,8 @@ export class Recovery {
         if (!eligible() || !valid()) return false;
         const runner = owner = p.acquire(id, cwd, config);
         const separate = reason === 'account' || mailbox.holdReasons(id).some(r => r === 'imported' || r === 'compact' || r === 'restart');
-        await runner.resumeInterrupted(turnId, text, () => valid() && this.canRecover(id, runner), separate);
-        return current() && same(runner) && this.canRecover(id, runner);
+        const accepted = await runner.resumeInterrupted(turnId, text, () => valid() && this.canRecover(id, runner), separate);
+        return accepted && current() && same(runner) && this.canRecover(id, runner);
       }
       if (!valid()) return false;
       await p.send(id, cwd, text, config);

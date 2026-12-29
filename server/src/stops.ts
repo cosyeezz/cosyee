@@ -1,6 +1,6 @@
 // 会话因错误停止的记录与错误分类。
 // 数据存在 state.json 的 stops 里，按 sessionId 索引；服务重启时把 retrying 状态的记录改回 waiting。
-import { DEFAULT_MAIN_ENGINE, storedMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
+import { quotaRejected, DEFAULT_MAIN_ENGINE, storedMainEffort, isMainEngineId, parseSetupIssue, type CompactTarget, type QuotaCompactSnapshot, type StopInfo, type StopKind, type StopState } from '@cosyee/shared';
 import type { StateStore } from './workspaces.js';
 
 /** 额度用尽时在 resetsAt 之后额外等待的缓冲时间（毫秒） */
@@ -22,6 +22,8 @@ const TRANSIENT_RE =
   /overloaded|\b529\b|\b5\d\d\b|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|network|timed? ?out/i;
 
 export interface RateLimitHint {
+  severity?: string;
+  rejected?: boolean;
   status?: string;
   /** 额度重置时间（epoch 秒，来自 CLI rate_limit_event） */
   resetsAt?: number;
@@ -48,7 +50,7 @@ export function transientRetryDelay(attempts: number): number {
 
 /**
  * 将一次会话错误归类为 rate_limit / transient / fatal，并计算初始状态与 retryAt。
- * - rate_limit：本轮收到 rate_limit_event 且 status !== 'allowed'，或文本命中额度限制关键字；
+ * - rate_limit：本轮收到 rate_limit_event 且上游明确拒绝，或文本命中额度限制关键字；
  *   有 resetsAt 时 retryAt = resetsAt * 1000 + 60s，否则 now + 5min。
  * - transient：过载 / 5xx / 网络 / 超时 / 进程异常退出；按 1 / 5 / 15 分钟退避。
  * - fatal：安全拦截、未登录、认证失败、上下文过长以及其它无法自动恢复的错误；state = 'stopped'，无 retryAt。
@@ -60,7 +62,7 @@ export function classifyStop(
   opts: ClassifyOptions = {},
 ): StopClassification {
   const msg = typeof text === 'string' ? text : '';
-  const hasRejectedEvent = !!rateLimit && typeof rateLimit.status === 'string' && rateLimit.status !== '' && rateLimit.status !== 'allowed';
+  const hasRejectedEvent = quotaRejected(rateLimit);
   if (hasRejectedEvent || RATE_LIMIT_RE.test(msg)) {
     const resetsAt = rateLimit?.resetsAt;
     const hasReset = typeof resetsAt === 'number' && Number.isFinite(resetsAt) && resetsAt > 0;

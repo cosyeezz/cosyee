@@ -2,11 +2,11 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { AccountRef, KiroBalance } from '@cosyee/shared';
+import type { AccountRef } from '@cosyee/shared';
 import { KirocliAccountSource } from '../../accounts/kirocli-env.js';
 import type { KiroEndpoint } from '../contract.js';
 import { fault } from '../contract.js';
-import { createKiroHost, kiroQuotaWindows, type KiroAccountSource } from './kiro.js';
+import { createKiroHost, type KiroAccountSource } from './kiro.js';
 
 let base: string;
 
@@ -63,12 +63,6 @@ function makeHarness() {
     provider: 'Google',
   }));
   const tokens = { apiKey, accessToken };
-  const service = {
-    balance: vi.fn(async (_accountId: string): Promise<KiroBalance> => ({
-      subscription: 'Pro', used: 25, limit: 100, resetsAt: clock.now + 3_600_000,
-    })),
-    cachedBalance: vi.fn((_accountId: string): KiroBalance | null => null),
-  };
   const credentialIds = new Map<string, number | null>([['a', 7], ['b', 7], ['nocred', 7], ['disabled', 7]]);
   const active = { id: 'a' };
   const accountSource: KiroAccountSource = {
@@ -81,11 +75,9 @@ function makeHarness() {
     accountSource,
     pool: { resolve },
     tokens,
-    service,
     credentialIdOf: id => credentialIds.get(id) ?? null,
-    now: () => clock.now,
   });
-  return { host, resolve, tokens, service, accountSource, endpoints, checks, refs, active, credentialIds, clock, list };
+  return { host, resolve, tokens, accountSource, endpoints, checks, refs, active, credentialIds, clock, list };
 }
 
 const refA: AccountRef = { machine: 'local', type: 'kirocli', accountId: 'a' };
@@ -117,7 +109,7 @@ it('apiKey 与 accessToken 按需调用旧 KiroTokenSource，且不在可序列�
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const access = await h.host.instances.forAccount(refA);
-  expect(Object.keys(access).sort()).toEqual(['accessToken', 'apiKey', 'credentialId', 'quota', 'url']);
+  expect(Object.keys(access).sort()).toEqual(['accessToken', 'apiKey', 'credentialId', 'url']);
   expect(JSON.stringify(access)).toBe(JSON.stringify({
     url: 'http://127.0.0.1:5001', credentialId: 7,
   }));
@@ -142,17 +134,15 @@ it('apiKey 与 accessToken 按需调用旧 KiroTokenSource，且不在可序列�
   expect(log).not.toHaveBeenCalled();
 });
 
-it('解析出的 credentialId 与账号当前配置不一致或配置缺失时拒绝取密钥/令牌/余额', async () => {
+it('解析出的 credentialId 与账号当前配置不一致或配置缺失时拒绝取密钥/令牌', async () => {
   const h = makeHarness();
   const access = await h.host.instances.forAccount(refA);
   h.credentialIds.set('a', 8);
   await expect(access.apiKey()).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
   await expect(access.accessToken({ refreshBelowMs: 300_000 })).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
-  await expect(access.quota()).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+  expect(access).not.toHaveProperty('quota');
   expect(h.tokens.apiKey).not.toHaveBeenCalled();
   expect(h.tokens.accessToken).not.toHaveBeenCalled();
-  expect(h.service.cachedBalance).not.toHaveBeenCalled();
-  expect(h.service.balance).not.toHaveBeenCalled();
 
   h.credentialIds.delete('a');
   await expect(access.apiKey()).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
@@ -186,7 +176,7 @@ it('账号不存在、凭据缺失和实例解析失败返回正确的 EngineFau
   await expect(h.host.instances.forAccount(refA)).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
 });
 
-it('令牌/密钥/余额接口出错时转换为固定文案的 EngineFault，不泄露底层错误内容', async () => {
+it('令牌/密钥接口出错时转换为固定文案的 EngineFault，不泄露底层错误内容', async () => {
   const h = makeHarness();
   const access = await h.host.instances.forAccount(refA);
   h.tokens.accessToken.mockRejectedValueOnce(new Error('token failure ksk_fixture_secret_value'));
@@ -199,43 +189,6 @@ it('令牌/密钥/余额接口出错时转换为固定文案的 EngineFault，�
   const keyErr = await access.apiKey().catch(e => e);
   expect(keyErr).toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
   expect(String(keyErr.message)).not.toContain('secret');
-
-  h.service.balance.mockRejectedValueOnce(new Error('balance failure ksk_fixture_secret_value'));
-  const balErr = await access.quota().catch(e => e);
-  expect(balErr).toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
-  expect(String(balErr.message)).not.toContain('secret');
-});
-
-it('quota 复用旧余额接口及缓存并换算成本月窗口；无额度或已重置返回 null', async () => {
-  const h = makeHarness();
-  const access = await h.host.instances.forAccount(refA);
-  const cached: KiroBalance = { subscription: 'Pro', used: 25, limit: 100, resetsAt: h.clock.now + 60_000 };
-  h.service.cachedBalance.mockReturnValueOnce(cached);
-  expect(await access.quota()).toEqual([{
-    id: 'monthly', label: '本月', usedPercent: 25, resetsAt: cached.resetsAt,
-  }]);
-  expect(h.service.balance).not.toHaveBeenCalled();
-
-  h.service.balance.mockResolvedValueOnce({ subscription: 'Pro', used: 80, limit: 100, resetsAt: null });
-  expect(await access.quota()).toEqual([{ id: 'monthly', label: '本月', usedPercent: 80 }]);
-  expect(h.service.balance).toHaveBeenCalledWith('a');
-  expect(h.service.cachedBalance).toHaveBeenCalledWith('a');
-
-  expect(kiroQuotaWindows({ subscription: null, used: 5, limit: 10, resetsAt: h.clock.now - 1 }, h.clock.now)).toBeNull();
-  expect(kiroQuotaWindows({ subscription: null, used: 0, limit: 0, resetsAt: null }, h.clock.now)).toBeNull();
-  expect(kiroQuotaWindows(null, h.clock.now)).toBeNull();
-});
-
-it.each(['limit', 'used', 'resetsAt'] as const)('quota 对 %s 的非有限值丢弃窗口', field => {
-  const now = 1_700_000_000_000;
-  const valid = { subscription: null, used: 25, limit: 100, resetsAt: now + 60_000 };
-  for (const bad of [NaN, Infinity, -Infinity, 'not-a-number'] as const) {
-    const bal = { ...valid, [field]: bad } as unknown as KiroBalance;
-    expect(kiroQuotaWindows(bal, now), `${field}=${String(bad)}`).toBeNull();
-  }
-  // 字符串数字也不是有限数
-  const numericString = { ...valid, [field]: '100' } as unknown as KiroBalance;
-  expect(kiroQuotaWindows(numericString, now), `${field} 数字字符串`).toBeNull();
 });
 
 it('账号列表复用旧账号源，投影状态、loginId 与 kiroId（不用 loginId 代替 kiroId）', async () => {
@@ -282,7 +235,7 @@ it('有运行目标回调时仍展示缺凭据和停用行，但不能执行或�
     credentialState: id => id === 'disabled' ? 'disabled' : id === 'nocred' ? 'missing' : id === 'b' ? 'unknown' : 'ok',
   });
   const accountFor = vi.spyOn(accountSource, 'accountFor');
-  const host = createKiroHost({ listKiroAccounts, accountSource, pool: { resolve: h.resolve }, tokens: h.tokens, service: h.service });
+  const host = createKiroHost({ listKiroAccounts, accountSource, pool: { resolve: h.resolve }, tokens: h.tokens });
   const accounts = await host.accounts();
   expect(accounts.map(a => [a.id, a.label, a.state, a.isDefault, a.home])).toEqual([
     ['a', 'A', 'auth-required', false, path.join(root, 'a')],
@@ -333,11 +286,7 @@ it('直接接真实 KirocliAccountSource 时，账号列表、登录态与账号
       authMethod: 'social' as const, provider: 'Google',
     })),
   };
-  const service = {
-    balance: vi.fn(async (): Promise<KiroBalance> => ({ subscription: null, used: 1, limit: 2, resetsAt: null })),
-    cachedBalance: vi.fn((): KiroBalance | null => null),
-  };
-  const host = createKiroHost({ listKiroAccounts: () => list, accountSource, pool: { resolve }, tokens, service });
+  const host = createKiroHost({ listKiroAccounts: () => list, accountSource, pool: { resolve }, tokens });
   const accounts = await host.accounts();
   expect(accounts.map(a => a.id)).toEqual(['a', 'b']);
   expect(accounts[0]).toMatchObject({
@@ -352,7 +301,7 @@ it('直接接真实 KirocliAccountSource 时，账号列表、登录态与账号
   const access = await host.instances.forAccount({ machine: 'local', type: 'kirocli', accountId: 'a' });
   expect(access).toMatchObject({ url: 'http://127.0.0.1:5001', credentialId: 7 });
   expect(await access.apiKey()).toBe('ksk_fixture_secret_value');
-  expect(await access.quota()).toEqual([{ id: 'monthly', label: '本月', usedPercent: 50 }]);
+  expect(access).not.toHaveProperty('quota');
 });
 
 it('定位、旧会话和账号变化投影', async () => {
@@ -361,7 +310,7 @@ it('定位、旧会话和账号变化投影', async () => {
   const env = { COSYEE_KIROCLI: bin };
   const off = () => {};
   const host = createKiroHost({ listKiroAccounts: () => h.list, accountSource: h.accountSource, pool: { resolve: h.resolve },
-    tokens: h.tokens, service: h.service, env, watch: () => off,
+    tokens: h.tokens, env, watch: () => off,
     legacy: id => id === 's' ? { accountId: 'a', cwd: base, nativeId: 's' } : null });
   expect(await host.locate()).toBeUndefined();
   await writeFile(bin, '');

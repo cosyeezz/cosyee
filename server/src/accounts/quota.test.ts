@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AgyQuota, CodeBuddyAccountEntry, DshQuota, KiroBalance, UsageInfo } from '@cosyee/shared';
+import type { AgyQuota, DshQuota, KiroBalance, UsageInfo } from '@cosyee/shared';
 import {
   agyQuotaToUnified,
   claudeQuotaToUnified,
@@ -11,7 +11,7 @@ import {
   piQuotaToUnified,
 } from './quota.js';
 import { parseQuota as parseAgyRaw } from './agy-status.js';
-import { agyQuotaToUsage, parseUsage, parseCodexUsage } from '../usage.js';
+import { parseUsage } from '../usage.js';
 
 const NOW = 1_760_000_000_000;
 const H = 3_600_000;
@@ -40,6 +40,11 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     const unified = claudeQuotaToUnified(parsed, NOW);
     expect(unified.unavailableReason).toBeNull();
     expect(unified.sampledAt).toBe(NOW);
+    const prior = claudeQuotaToUnified({ at: NOW - 123, limits: [
+      { kind: 'session', percent: 42, resetsAt: NOW - 1, severity: 'critical' },
+    ] }, NOW);
+    expect(prior.sampledAt).toBe(NOW - 123);
+    expect(prior.windows).toMatchObject([{ sampledAt: NOW - 123, unavailableReason: 'expired', rejected: false }]);
     expect(unified.windows.map((w) => [w.kind, w.label, w.usedPercent, w.severity, w.resetsAt])).toEqual([
       ['session', '5h', 74, 'normal', NOW + 2 * H],
       ['weekly', '本周', 75, 'warning', NOW + 5 * D],
@@ -77,7 +82,13 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       value: '75 / 100',
     }]);
 
-    // 边界：89 warning, 90 critical, 100 critical
+    expect(kiroQuotaToUnified({ ...bal, used: 74 }, NOW).windows[0]?.severity).toBe('normal');
+    for (const [used, limit] of [[0, 0], [1, 0], [0, -1], [-1, 10], [NaN, 10], [Infinity, 10], [1, Infinity], [1, NaN]]) {
+      expect(kiroQuotaToUnified({ ...bal, used, limit }, NOW).windows).toEqual([]);
+    }
+    for (const [used, usedPercent] of [[0, 0], [2.5, 25], [10, 100], [12, 100]]) {
+      expect(kiroQuotaToUnified({ ...bal, used, limit: 10 }, NOW).windows[0]).toMatchObject({ usedPercent, value: `${used} / 10` });
+    }
     expect(kiroQuotaToUnified({ ...bal, used: 89 }, NOW).windows[0]?.severity).toBe('warning');
     expect(kiroQuotaToUnified({ ...bal, used: 90 }, NOW).windows[0]?.severity).toBe('critical');
     expect(kiroQuotaToUnified({ ...bal, used: 100 }, NOW).windows[0]?.severity).toBe('critical');
@@ -133,7 +144,6 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     const bucket = (window: string, percent: number) => ({ window, percent, severity: 'normal' as const, resetsAt: null });
     const kept: AgyQuota = { at: NOW, groups: [{ name: 'G', buckets: [bucket('weekly', 22.5), bucket('5h', 12), bucket('rolling_week', 1)] }] };
     expect(agyQuotaToUnified(kept, NOW).windows.map((w) => [w.label, w.usedPercent])).toEqual([['本周', 22.5], ['5h', 12], ['本周', 1]]);
-    expect(agyQuotaToUsage(kept).limits.map((l) => l.kind)).toEqual(['weekly', 'session', 'weekly']);
   });
 
   it('Agy 和 Codex 夹取越界百分比，忽略非有限数', () => {
@@ -162,13 +172,6 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
         },
       },
     };
-    const usage = parseCodexUsage(raw, NOW);
-    expect(usage?.limits.map((l) => [l.kind, l.percent, l.severity])).toEqual([
-      ['session', 75, 'warning'],
-      ['weekly', 90, 'critical'],
-      ['scoped', 74, 'normal'],
-    ]);
-
     const merged = mergeCodexQuotaByTime(null, raw, NOW);
     expect(merged).not.toBeNull();
     // 更早的推送不覆盖已有快照
@@ -193,6 +196,7 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
       ['5 小时', 'expired'], ['每周', null], ['1 小时', null],
     ]);
     const unified = codexQuotaToUnified(updated, NOW);
+    expect(unified.windows.map(w => w.windowMs)).toEqual([18_000_000, 604_800_000, 3_600_000]);
     expect(unified.windows.map((w) => [w.group, w.kind, w.label, w.usedPercent, w.severity])).toEqual([
       ['codex', 'session', '5 小时', 89, 'warning'],
       ['codex', 'weekly', '每周', 90, 'critical'],
@@ -201,7 +205,15 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
   });
 
   it('5. CodeBuddy：合成原始数据转换前后对照（今日切片排最前、到点模型保留并标记，看板接口去掉）', () => {
-    const entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> = {
+    const credits = { at: NOW, credits: 5226.09, total: 7117, used: 1890.91, groups: [
+      { kind: 'plan_base', name: '套餐基础积分', total: 500, used: 340.31, remain: 159.69 },
+      { kind: 'plan_bonus', name: '套餐赠送积分', total: 0, used: 0, remain: 0 },
+      { kind: 'benefit', name: '平台奖励积分', total: 6617, used: 1550.6, remain: 5066.4 },
+    ] };
+    expect(codebuddyQuotaToUnified({ credits }, NOW).windows.map(w => [w.label, w.usedPercent])).toEqual([['套餐', 68], ['奖励', 23]]);
+    expect(codebuddyQuotaToUnified({ credits }, NOW, { mode: 'brief' }).windows).toMatchObject([{ label: '积分', usedPercent: 27 }]);
+    expect(codebuddyQuotaToUnified({ credits: { ...credits, total: undefined } }, NOW, { mode: 'brief' }).windows).toEqual([]);
+    const entry: NonNullable<Parameters<typeof codebuddyQuotaToUnified>[0]> = {
       credits: {
         credits: 200,
         total: 1000,
@@ -220,6 +232,7 @@ describe('七类原始额度 → 统一额度窗口对照与边界', () => {
     };
 
     const detail = codebuddyQuotaToUnified(entry, NOW, { mode: 'detail' });
+    expect(detail.windows.filter(w => w.kind === 'scoped').map(w => w.resetsAt)).toEqual([NOW + H, NOW - 1, null]);
     expect(detail.windows.map((w) => [w.kind, w.label, w.usedPercent, w.severity])).toEqual([
       ['credit', '今日', 90, 'critical'],
       ['credit', '套餐', 74, 'normal'],

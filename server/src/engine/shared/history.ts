@@ -724,6 +724,24 @@ function analyzeActive(active: IndexedEntry[]): ParsedHistory {
   return { active, turnOpeners, realTurnOpeners, totalTurns: turnOpeners.length, meta };
 }
 
+// 从目标所在的真实提问轮补到当前页，保证 prepend 后没有轮次空洞。
+export function locateHistoryTurns(parsed: ParsedHistory, target: string, before?: number) {
+  const { active, realTurnOpeners } = parsed;
+  const index = active.findIndex(({ entry, line }) =>
+    (before === undefined || line < before) && (
+      entry.uuid === target || entry.message?.id === target || entry.attachment?.source_uuid === target ||
+      (Array.isArray(entry.message?.content) && entry.message.content.some((block: Json) =>
+        block?.type === 'tool_use' && block.id === target))
+    ));
+  if (index < 0) return;
+  let turns = 1;
+  for (const opener of realTurnOpeners) {
+    if (before !== undefined && active[opener]!.line >= before) break;
+    if (opener > index) turns++;
+  }
+  return turns;
+}
+
 /**
  * 切出一页历史：
  * - turns='all'：返回 before 之前全部条目（startIdx=0，hasMore=false）；

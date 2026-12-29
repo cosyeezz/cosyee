@@ -521,11 +521,8 @@ it('account-scope 空账号值不会被当作释放全部，其他账号仍能�
   const f = fixture();
   const live = await f.take();
   const empty = await f.take(undefined, '');
-  f.pool.rates.set('', { at: 1, windows: [] });
-  f.pool.rates.set(f.account.accountId, { at: 2, windows: [] });
   await f.pool.release('');
   expect(f.children.map(c => c.stops.length)).toEqual([0, 1]);
-  expect([...f.pool.rates.keys()]).toEqual([f.account.accountId]);
   const next = await f.take();
   expect(next.rpc).toBe(live.rpc);
   await expect(live.rpc.call('probe', {})).resolves.toEqual({});

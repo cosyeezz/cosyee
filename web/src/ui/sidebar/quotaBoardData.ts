@@ -4,11 +4,11 @@
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
 import { KIND_UI } from '../manage/kindUi';
-import { familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
+import { decideLiveWindows, liveQuotaWindows, familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
-  displayWindows, meterInfo, formatMoney, remainingOf, tightestWindow,
+  displayWindows, meterInfo, formatMoney, remainingOf,
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';
@@ -20,7 +20,7 @@ export interface BoardLine {
   /** 短名：5h / 7d / 本月 / 积分 / 今日 */
   label: string;
   /** 剩余百分比 */
-  left: number;
+  left: number | null;
   /** 紧凑重置倒计时 */
   reset?: string;
 }
@@ -65,11 +65,15 @@ export interface BoardGroup {
 export const shortWin = shortQuotaWindowLabel;
 
 /** 窗口 → 行的额度部分；没有窗口算读取失败 */
-function fromWindows(ws: QuotaWindow[], now: number): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity'> {
-  if (!ws.length) return { left: null, fail: true };
+function fromWindows(ws: QuotaWindow[], now: number, live: QuotaWindow[]): Pick<BoardRow, 'left' | 'fail' | 'lines' | 'severity' | 'issue'> {
+  // 只画选中的窗口；未画出的有效窗口同样可能阻断账号或令余量未知。
+  const { reason, lowest } = decideLiveWindows(live, ws);
+  const status = reason ? { issue: reason, severity: 'critical' as const } : {};
+  if (!ws.length) return { left: null, fail: true, ...status };
   const lines = ws.map((w): BoardLine => ({ key: w.key, severity: w.severity, label: shortWin(w.label), left: remainingOf(w), reset: windowReset(w, now) }));
-  const { left } = lines.reduce((a, b) => b.left < a.left ? b : a);
-  return { left, lines };
+  const left = lowest ? remainingOf(lowest) : null;
+  if (reason || left == null) return { left, lines, ...status };
+  return { left, lines, severity: worstQuotaSeverity(live) };
 }
 
 /** 5h 在前、7d 在后，只留这两档（Claude 的模型专属周额度、Codex 其他时长的窗口不进看板） */
@@ -100,7 +104,7 @@ export function loginIssue(row: AccountRow, now: number) {
 export function quotaIssue(q: AccountRow['quota'] | Extract<AccountRow, { family: 'codebuddy' }>['credits']) {
   switch (q.status) {
     case 'expired': return '样本已过期';
-    case 'failed': return q.value ? '刷新失败' : '查询失败';
+    case 'failed': return q.fetchedAt !== null ? '刷新失败' : '查询失败';
     case 'resetPending': return '重置待确认';
     case 'unknown': return '额度未知';
     case 'unavailable': return '不可查询';
@@ -165,7 +169,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (!q || q.status === 'loading') return { ...base, left: null };
       if (q.status !== 'ok') return { ...base, left: null, fail: true };
       const u = snapshot('claude', a.id);
-      return { ...base, ...fromWindows(sessionAndWeek(u ? displayWindows(u) : []), now) };
+      const windows = u ? displayWindows(u) : [];
+      return { ...base, ...fromWindows(sessionAndWeek(windows), now, liveQuotaWindows(windows, now)) };
     });
   if (claudeRows.length) groups.push({ kind: 'claude', title: 'Claude 订阅', unit: '剩余', rows: claudeRows.sort(byLeft) });
 
@@ -180,7 +185,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       if (b.status !== 'ok') return { ...base, left: null, fail: true };
       const u = snapshot('claude', a.id);
       const windows = u ? displayWindows(u) : [];
-      return windows.length ? { ...base, ...fromWindows(windows, now) } : { ...base, left: null, noWindow: true };
+      return windows.length ? { ...base, ...fromWindows(windows, now, liveQuotaWindows(windows, now)) } : { ...base, left: null, noWindow: true };
     });
   if (kiroRows.length) groups.push({ kind: 'kiro', title: 'Kiro', unit: '剩余', rows: kiroRows.sort(byLeft) });
 
@@ -189,7 +194,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
     const u = snapshot('agy', a.id);
     if (u?.sampledAt == null) return { ...base, left: null };
-    return { ...base, ...fromWindows(agyBoardWindows(displayWindows(u)), now) };
+    const windows = displayWindows(u);
+    return { ...base, ...fromWindows(agyBoardWindows(windows), now, liveQuotaWindows(windows, now)) };
   });
   if (agyRows.length) groups.push({ kind: 'agy', title: 'Antigravity', unit: '剩余', rows: agyRows.sort(byLeft) });
 
@@ -198,7 +204,8 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
     const u = snapshot('codex', a.id);
     if (u?.sampledAt == null) return { ...base, left: null };
-    return { ...base, ...fromWindows(codexBoardWindows(displayWindows(u)), now) };
+    const windows = displayWindows(u);
+    return { ...base, ...fromWindows(codexBoardWindows(windows), now, liveQuotaWindows(windows, now)) };
   });
   if (codexRows.length) groups.push({ kind: 'codex', title: 'Codex', unit: '剩余', rows: codexRows.sort(byLeft) });
 
@@ -209,13 +216,14 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     if (!u) return { ...base, left: null };
     const credits = u.detail?.kind === 'codebuddy' ? u.detail.credits : undefined;
     const ws = displayWindows(u);
+    const live = liveQuotaWindows(ws, now);
     const w = ws.find(w => w.key.startsWith('cr:') && w.label === '今日') ?? ws.find(w => w.key === 'cr:total')
-      ?? tightestWindow(ws.filter(w => w.key.startsWith('cb:')));
+      ?? decideLiveWindows(live.filter(w => w.key.startsWith('cb:'))).tight;
     if (!w) return u.sampledAt != null ? { ...base, left: null, fail: true } : { ...base, left: null };
     // 积分总进度没有重置时间：取各积分类别里最早的重置时间
     const resets = w.key === 'cr:total' ? (credits?.groups ?? []).map(g => g.resetsAt).filter((t): t is number => t != null) : [];
     const withReset = resets.length ? { ...w, resetsAt: Math.min(...resets) } : w;
-    return { ...base, ...fromWindows([withReset], now) };
+    return { ...base, ...fromWindows([withReset], now, live) };
   });
   if (cbRows.length) groups.push({ kind: 'codebuddy', title: 'CodeBuddy', unit: '剩余', rows: cbRows.sort(byLeft) });
 
@@ -237,21 +245,17 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       const source = i.sources?.get(`${family}:${row.key.slice(2)}`);
       if (!source) continue;
       row.source = source;
-      if (row.left != null) {
-        const live = source.unifiedQuota.windows.filter(w => !w.unavailableReason && (w.resetsAt === null || w.resetsAt > now));
-        row.severity = worstQuotaSeverity(live);
-      }
       row.at = now;
       row.target = { family: source.family, id: source.id };
       const q = 'credits' in source && !row.lines?.[0]?.key.startsWith('cb:')
         ? source.credits : source.quota;
       // 登录检查与额度采样独立。未呈现数值的行不参与面板更新时间。
-      row.fetchedAt = row.left == null ? null : q.fetchedAt;
+      row.fetchedAt = row.left != null || row.lines?.some(line => line.left != null) ? q.fetchedAt : null;
       const problem = loginIssue(source, now);
       const issue = quotaIssue(q);
       row.issue = problem && row.fetchedAt != null ? `${problem} · 上次有效值`
         : problem ?? (issue === '查询失败' ? null : issue ?? row.issue);
-      if (!q.value || problem) row.fail = true;
+      if (q.fetchedAt === null || problem) row.fail = true;
     }
   }
   return groups;

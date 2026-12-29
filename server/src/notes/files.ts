@@ -2,6 +2,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// 固定路径只保证单文件替换；外部可绕过服务直接读编号，不能证明与正文成组可见。
+export const ATOMIC_DETAIL_PUBLICATION = false;
+
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 let tmpSeq = 0;
 
