@@ -104,6 +104,33 @@ it('额度压缩切出和切回时只占用额度压缩，不重复占用手动�
   expect(moves).toEqual([{ to: B, held: ['quota-compact'] }, { to: A, held: ['quota-compact'] }]);
 });
 
+it('目标绑定写入后，等待落盘完成才清除迁移意图', async () => {
+  const h = await hello();
+  const flush = h.state.idle.bind(h.state);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let reached!: () => void;
+  const waiting = new Promise<void>(resolve => { reached = resolve; });
+  const pause = vi.spyOn(h.state, 'idle').mockImplementation(async () => {
+    if (bound(h) === B) {
+      reached();
+      await gate;
+    }
+    await flush();
+  });
+  const result = swap(h, B, false);
+  try {
+    expect(await Promise.race([waiting.then(() => '写盘中'), result.then(() => '已结束')])).toBe('写盘中');
+    expect(h.store.intents('switch', SID)[0]?.step).toBe('migrate');
+  } finally {
+    pause.mockRestore();
+    release();
+    await result;
+  }
+  expect(await result).toEqual({ ok: true });
+  expect(h.store.intents('switch', SID)).toEqual([]);
+});
+
 it('空闲会话：换完用新账号接着聊', async () => {
   const h = await hello();
   expect(await swap(h, B, false)).toEqual({ ok: true });

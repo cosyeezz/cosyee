@@ -672,13 +672,14 @@ it('批量目录投影不逐行核对未决回执，借号和交接即使空队�
   const { manager, dual } = fixture(true, true);
   const c = manager.coordinator;
   try {
-    const blocked = vi.spyOn(dual.local.mailbox, 'hasBlockedDelivery').mockImplementation(() => { throw Error('逐行查回执'); });
+    const blocked = vi.spyOn(dual.local.mailbox, 'hasBlockedDelivery');
     const phase = c.directoryState();
     manager['quotaCompacts'].set(id, {} as never);
     expect(phase(id)).toBe('compacting');
     manager['quotaCompacts'].delete(id);
     c.pendingFlows.set(id, new Set(['handoff']));
     expect(phase(id)).toBe('handing-off');
+    expect(blocked).not.toHaveBeenCalled();
     blocked.mockRestore();
   } finally {
     manager['quotaCompacts'].delete(id);

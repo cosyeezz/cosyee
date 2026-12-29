@@ -793,6 +793,8 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
     await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('HOLD 第一轮')));
     h.send('换号后待处理');
     await until(() => (h.manager['runners'].get(SID)?.queueItems().length ?? 0) >= 1);
+    const resume = vi.spyOn(h.manager.coordinator.recovery, 'resumeSession');
+    const wake = vi.spyOn(h.dual.local.mailbox, 'wakeHead');
 
     const switching = h.switchAccount('b', { force: false });
     await until(() => h.switchEvents.some(e => e.state === 'waiting' && e.to === 'b'));
@@ -803,6 +805,9 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
     expect(h.boundAccount()).toBe('b');
     expect(h.storeAccount()).toBe('b');
 
+    const delivery = resume.mock.calls.findIndex(([id, phase]) => id === SID && phase === 'deliver-only');
+    expect(delivery).toBeGreaterThanOrEqual(0);
+    expect(wake.mock.calls.some(([id], i) => id === SID && wake.mock.invocationCallOrder[i] > resume.mock.invocationCallOrder[delivery])).toBe(true);
     await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'b' && t.text?.includes('换号后待处理')));
     await h.waitIdle();
 
