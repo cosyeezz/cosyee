@@ -79,6 +79,73 @@ it('运行中回退：先停下当前回合，排队的消息一起作废', asyn
   expect(f.received()).toEqual(['第2 HOLD', '继续']);
 });
 
+it('回退开始后新受理的消息保留，解扣后只发送一次', async () => {
+  const h = await talk();
+  const runner = h.manager['runners'].get(SID)!;
+  const apply = runner.rewind.bind(runner);
+  runner.rewind = async (target, discard) => {
+    h.send('回退后继续', M(4));
+    await until(() => h.dual.local.mailbox.messageState(SID, M(4)) === 'held');
+    return apply(target, discard);
+  };
+  expect(await rewind(h, 2)).toMatchObject({ rewound: true });
+  await until(() => f.received().includes('回退后继续'));
+  await idle(h);
+  expect(users(h)).toEqual([M(1), M(4)]);
+  expect(f.received()).toEqual(['回退后继续']);
+});
+
+it.each(['迟到确认', '重新签发重启许可', '先放行恢复许可', '断电重启', '旧意图缺名单'])('回退结果不确定，%s仍只作废开始时的旧编号', async mode => {
+  const h = await talk();
+  const box = h.dual.local.mailbox;
+  box.setFlowHolds(SID, new Set(['restart']));
+  await box.accept({ sessionId: SID, messageId: M(4), text: '旧消息', mode: 'later' });
+  const session = h.dual.local.registry.peekLocal(SID)!;
+  const live = session.live!;
+  const apply = live.rewind!.bind(live);
+  live.rewind = async to => {
+    await apply(to);
+    await box.accept({ sessionId: SID, messageId: M(5), text: '新消息', mode: 'later' });
+    throw new Error('原生调用超时');
+  };
+  const check = live.rewound;
+  live.rewound = async () => { throw new Error('暂时断线'); };
+  const prepare = box['delivery'].prepare;
+  box['delivery'].prepare = async () => ({ status: 'busy' });
+  await expect(rewind(h, 2)).rejects.toThrow();
+  live.rewound = check;
+  expect(h.store.intents('rewind')[0]?.data).toMatchObject({ discard: [M(4)] });
+  if (mode === '断电重启') {
+    const home = f.crash();
+    await h.close();
+    const next = await recover(home);
+    await until(() => !next.store.intents('rewind').length, '意图没有结清');
+    await until(() => f.received().includes('新消息'), '重启后未自动放行新消息');
+    await idle(next);
+    expect(users(next)).toEqual([M(1), M(5)]);
+  } else if (mode === '重新签发重启许可') {
+    for (const item of h.store.pending(SID, true)) h.store.updatePending(SID, item, { ...item, state: 'held', heldReason: 'restart' });
+    const stale = box.recoveryPermit(SID, () => session);
+    expect(stale).toBeDefined();
+    await h.manager['runners'].get(SID)!.initInfo!();
+    expect(stale!()).toBe(false);
+    expect(box.holdReasons(SID)).not.toContain('restart');
+    expect(h.store.pending(SID, true).map(item => item.messageId)).toEqual([M(5)]);
+    box['delivery'].prepare = prepare;
+  } else if (mode === '旧意图缺名单') {
+    const { discard: _discard, ...legacy } = h.store.intents<{ discard: string[] }>('rewind')[0]!.data;
+    h.store.intent(SID, 'rewind', 'started', legacy);
+    await expect(session.settleRewind()).rejects.toThrow('回退缺少待发消息编号');
+    expect(h.store.pending(SID, true).map(item => item.messageId)).toEqual([M(4), M(5)]);
+    box['delivery'].prepare = prepare;
+  } else {
+    if (mode === '先放行恢复许可') expect(box.recoveryPermit(SID, () => 1)?.()).toBe(true);
+    await session.settleRewind();
+    expect(h.store.pending(SID, true).map(item => item.messageId)).toEqual([M(5)]);
+    box['delivery'].prepare = prepare;
+  }
+});
+
 it('目标无效时不打断正在跑的回合', async () => {
   const h = await talk(1);
   h.send('第2 HOLD', M(2));

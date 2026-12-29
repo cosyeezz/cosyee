@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createEngineSessionState,
   type EngineContextUsage,
@@ -67,6 +67,11 @@ async function mountThroughMainEngine(engine: MainEngineId, model: string) {
   let wake: (() => void) | undefined;
   let closed = false;
   let compactCalls = 0;
+  let processed = 0;
+  const flush = async () => {
+    const target = seq;
+    await vi.waitFor(() => expect(processed).toBeGreaterThanOrEqual(target), { interval: 5, timeout: 2000 });
+  };
   const hostContexts: EngineContextUsage[] = [];
   const rawContexts: EngineContextUsage[] = [];
 
@@ -105,7 +110,9 @@ async function mountThroughMainEngine(engine: MainEngineId, model: string) {
           });
           continue;
         }
-        yield queue.shift()!;
+        const event = queue.shift()!;
+        yield event;
+        processed = event.seq;
       }
     },
     send: async () => ({ state: 'started' as const, turnId: 't1', messageId: 'm1' }),
@@ -145,7 +152,7 @@ async function mountThroughMainEngine(engine: MainEngineId, model: string) {
   push({ kind: 'snapshot', data: { state: createEngineSessionState(), turnMessages: [] } } as never);
   push({ kind: 'turn.start', turnId: 't0', data: { turnId: 't0', messageIds: ['m0'], startedBy: 'message', startedAt: Date.now() } } as never);
   push({ kind: 'turn.end', turnId: 't0', data: { outcome: 'ok' } } as never);
-  await new Promise(r => setTimeout(r, 35));
+  await flush();
 
   return {
     emit,
@@ -153,7 +160,7 @@ async function mountThroughMainEngine(engine: MainEngineId, model: string) {
     hostContexts,
     push, ended: () => ended, snapshot: () => main.snapshot(),
     getCompactCalls: () => compactCalls,
-    async flush() { await new Promise(r => setTimeout(r, 30)); },
+    flush,
   };
 }
 

@@ -115,12 +115,6 @@ export abstract class Session implements DriverSession, Listener {
     if (this.turn) throw fault('CONFLICT', '会话正在运行');
   }
 
-  protected async reminders() {
-    const value = await this.ctx.host.call('takeReminders', {}, { sessionId: this.spec.sessionId })
-      .catch(e => { if (e?.code !== 'UNSUPPORTED') throw e; });
-    return Array.isArray(value) ? value.filter((s): s is string => typeof s === 'string' && !!s) : [];
-  }
-
   protected begin(prompt?: Prompt, spontaneous = false) {
     this.checkIdle();
     this.turn = prompt ?? { turnId: randomUUID(), messages: [] };

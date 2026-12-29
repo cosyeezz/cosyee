@@ -299,6 +299,12 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
         expect((await post(p, {})).status, p).toBe(404);
       }
 
+      // 独立请求不支持该模型；合并请求不再用它校验已受理的换号。
+      const unsupported = { account: 'acca', model: 'glm-4.6' };
+      const invalid = await post(`/api/sessions/${sid}/account`, unsupported);
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json() as { error: string }).error).toContain('该账号不支持模型');
+
       // 202：切到不同账号，不阻塞等待安全点
       const swRes = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(swRes.status).toBe(202);
@@ -316,6 +322,8 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       // 202：进行中再切同一账号幂等返回 202
       const samePendingRes = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(samePendingRes.status).toBe(202);
+      expect((await post(`/api/sessions/${sid}/account`, unsupported)).status).toBe(202);
+      expect(drainSpy).toHaveBeenCalledTimes(1);
 
       // DELETE：取消等待中的切换
       const cancelRes = await fetch(`${base}/api/sessions/${sid}/account`, { method: 'DELETE' });
@@ -622,6 +630,28 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
     return { srv, post, manager, accounts, cfgMap, retrySpy, recv, setStop };
   }
 
+  it.each(['异常', '返回失败'])('HTTP 202 后排空前%s：只发布一次 failed', async mode => {
+    const t = await setup();
+    try {
+      const notify = vi.spyOn(t.manager, 'emitAccountSwitch');
+      const accounts = t.manager['accounts']!;
+      const check = accounts.validateTarget!.bind(accounts);
+      let checks = 0;
+      accounts.validateTarget = id => {
+        if (id !== 'acca' || ++checks === 1) return check(id);
+        if (mode === '异常') throw new Error('内部异常不可外传');
+        return { ok: false, code: 410, error: '账号不可用' };
+      };
+      const response = await t.post({ account: 'acca' });
+      expect(response.status).toBe(202);
+      await vi.waitFor(() => expect(notify.mock.calls.map(([e]) => e.state)).toEqual(['waiting', 'failed']));
+      expect(notify).toHaveBeenCalledWith(expect.objectContaining({ state: 'failed', sessionId: sid, to: 'acca',
+        error: mode === '异常' ? '账号不可用或会话迁移失败' : '账号不可用' }));
+      expect(t.manager.coordinator.drainSession).not.toHaveBeenCalled();
+      expect(t.manager.pendingAccountSwitch(sid)).toBeNull();
+    } finally { await t.srv.close(); }
+  });
+
   it('model 在目标账号不可用返回 400 且文案含「该账号不支持模型」，绑定不变', async () => {
     const t = await setup();
     try {
@@ -665,6 +695,21 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
       expect(running.status).toBe(400);
       expect(((await running.json()) as { error: string }).error).toContain('执行中');
       runners.delete(sid);
+      expect(t.retrySpy).not.toHaveBeenCalled();
+    } finally {
+      await t.srv.close();
+    }
+  });
+
+  it('run:true 有停止记录但排空时仍在等用户答复：换号后恢复待答，不重试', async () => {
+    const t = await setup();
+    try {
+      t.setStop();
+      vi.mocked(t.manager.coordinator.drainSession).mockResolvedValueOnce('waiting-user');
+      const res = await t.post({ account: 'acca', run: true, wait: true });
+      expect(res.status).toBe(200);
+      expect(t.accounts.boundAccount(sid)).toBe('acca');
+      expect(t.manager.coordinator.recovery.resumeSession).toHaveBeenCalledWith(sid, 'waiting-user', 'account', expect.anything());
       expect(t.retrySpy).not.toHaveBeenCalled();
     } finally {
       await t.srv.close();

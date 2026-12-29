@@ -654,8 +654,10 @@ describe('单会话排空（drainSession / cancelSessionDrain / awaitRunnerExit�
     const singleP = h.manager.coordinator.drainSession(SID1, { reason: 'account', timeoutMs: 5000 });
     // 随后全局排空启动并取消
     const globalP = h.manager.coordinator.drainSessions({ timeoutMs: 5000 });
+    expect(h.manager.coordinator.state(SID2)).toBe('draining');
     h.manager.coordinator.cancelDrainSessions();
     await globalP;
+    expect(h.manager.coordinator.state(SID2)).toBe('running');
 
     // SID2 恢复正常，SID1 仍处于单会话排空与暂存状态
     expect(s2.r.draining).toBe(false);
@@ -986,6 +988,24 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(log.read(SID1)[0]?.forced).toBe(true);
   });
 
+  it('仅有原生压缩、无运行器时换号仍等压缩结束', async () => {
+    const accounts = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts });
+    h.manager['compression'].apply(SID1, { phase: 'compact', origin: 'native', startedAt: 1 });
+    const c = h.manager.coordinator;
+    const decision = c.admit(SID1, 'switch-account');
+    expect(c.admit(SID1, 'send').action).toBe('allow');
+    expect(c.admit(SID1, 'compact').action).toBe('reject');
+    const task = h.manager.switchSessionAccount(SID1, 'acc-b');
+    await tick();
+    const early = accounts.boundAccount!(SID1);
+    h.manager['compression'].apply(SID1, { phase: 'done', origin: 'native', startedAt: 1 });
+    expect(await task).toEqual({ ok: true });
+    expect(early).not.toBe('acc-b');
+    expect(decision.action).toBe('wait');
+    expect(accounts.boundAccount!(SID1)).toBe('acc-b');
+  });
+
   it('同账号直接写绑定不排空；并发同会话同 target 复用 Promise、不同 target 返回 409', async () => {
     const acc = makeMockAccounts();
     const events: AccountSwitchEvent[] = [];
@@ -1042,6 +1062,21 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(begun(h.last(SID1)).map((e) => e.text)).toContain('别丢这条消息');
   });
 
+  it('排空后复验失败清掉已写的换号意图，重启不再接管', async () => {
+    const accounts = makeMockAccounts();
+    const h = makeFakeHarness(dir, { accounts });
+    const { r } = h.startSession(SID1, '干活', true);
+    const store = h.manager['dual'].local.store;
+    await h.manager.coordinator.recovery.startRecovery();
+    r.toPhase('tool-running', 'tu-lost');
+    const task = h.manager.switchSessionAccount(SID1, 'acc-b');
+    expect(store.intents('switch', SID1)[0]?.step).toBe('drain');
+    accounts.valid.delete('acc-b');
+    r.finish({ drainStopped: true });
+    expect(await task).toMatchObject({ ok: false, code: 410 });
+    expect(store.intents('switch', SID1)).toEqual([]);
+  });
+
   it('waiting-user 切换：停旧进程写绑定但不续跑，避免重复一轮', async () => {
     const acc = makeMockAccounts();
     const h = makeFakeHarness(dir, { accounts: acc });
@@ -1055,6 +1090,17 @@ describe('单会话切换账号与 resetAll 暂存保留', () => {
     expect(acc.boundAccount!(SID1)).toBe('acc-b');
     // 旧进程已退出，且没有拉起新进程发续接消息
     expect((h.manager as any).runners.has(SID1)).toBe(false);
+  });
+
+  it('跨账号受理同步发 waiting，目录查不到只补一次 failed', async () => {
+    const events: string[] = [];
+    const h = makeFakeHarness(dir, { accounts: makeMockAccounts(), findCwd: async () => null,
+      onAccountSwitch: event => events.push(event.state) });
+    const task = h.manager.switchSessionAccount(SID1, 'acc-b');
+    const first = events.slice();
+    expect(await task).toMatchObject({ ok: false, code: 404 });
+    expect(first).toEqual(['waiting']);
+    expect(events).toEqual(['waiting', 'failed']);
   });
 
   it('会话不存在返回 404，目标账号不存在返回 404', async () => {

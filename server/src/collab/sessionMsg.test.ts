@@ -35,20 +35,9 @@ function makeManager(
   const delivered: SessionMsgDelivery[] = [];
   const state = { failNext: 0 };
   const known = new Set(existing);
-  // 待交接记录：key = 发送方会话；取走即消费
-  const pending = new Map<string, HandoffChoice>();
-  const taken: string[] = [];
   return {
     delivered,
     state,
-    pending,
-    taken,
-    takePendingHandoff: (id: string) => {
-      taken.push(id);
-      const p = pending.get(id) ?? null;
-      pending.delete(id);
-      return p;
-    },
     sessionExists: async (id: string) => known.has(id),
     cwdOfSession: async (id: string) => cwdOf[id] ?? null,
     deliverSessionMessage: async (p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> => {
@@ -98,6 +87,13 @@ function setup(
   });
   mailbox.start();
   return { db, mailbox, manager, messenger, logs };
+}
+
+function legacy(mailbox: Mailbox, handoff: unknown) {
+  const msgId = crypto.randomUUID(), sessionId = crypto.randomUUID();
+  mailbox.receiveLocal(msgId, 'session.msg', msgId, 1, { msgId, fromSession: FROM, fromMachine: 'win-a',
+    fromTitle: '我的会话', toSession: sessionId, create: true, cwd: '/work/x', handoff, text: '交接说明', mode: 'steer' });
+  return { ok: true, msgId, sessionId };
 }
 
 async function waitUntil(cond: () => boolean, timeoutMs = 2000): Promise<void> {
@@ -201,25 +197,6 @@ describe('session_send 新建会话', () => {
     expect(manager.delivered[0].createCwd).toBe('/work/other');
     mailbox.stop();
     db.close();
-  });
-
-  it('跨机整理轮只传纪要包和旧端可读的正文，不传账号设置', async () => {
-    const b = setup({ self: 'mac-b', existing: [] });
-    const a = setup({ peers: new Map([['mac-b', peer('mac-b')]]), fetch: async (_url, init) => {
-      b.mailbox.receive(JSON.parse(String(init?.body)));
-      return new Response('{}');
-    } });
-    const files = [{ path: 'notes.md', data: 'YQ==' }];
-    Object.assign(a.manager, { takeRemoteHandoff: () => ({ files, fallback: '旧端文本' }) });
-    try {
-      const sent = await a.messenger.send(FROM, { machine: 'mac-b', message: '交接说明' });
-      expect(sent).toMatchObject({ ok: true, remoteHandoff: true });
-      await waitUntil(() => b.manager.delivered.length === 1);
-      expect(b.manager.delivered[0]).toMatchObject({ notesBundle: files, text: expect.stringContaining('旧端文本') });
-      expect(b.manager.delivered[0].handoff).toBeUndefined();
-    } finally {
-      for (const side of [a, b]) { side.mailbox.stop(); side.db.close(); }
-    }
   });
 
   it('跨机新建不带 cwd 时 payload 没有 cwd，由对端用协作工作空间', async () => {
@@ -337,8 +314,7 @@ describe('交接：session_send 消费待交接记录', () => {
   it.each(['agy', 'codex', 'pi', 'claude', 'codebuddy', 'dsh', 'kirocli', 'invalid'])('本机交接只保留合法引擎 %s', async engine => {
     const { messenger, mailbox, manager } = setup();
     const target = { ...HANDOFF, engine, ...(engine === 'kirocli' && { effort: 'default' }) };
-    manager.pending.set(FROM, target as HandoffChoice);
-    await messenger.send(FROM, { message: '交接说明' });
+    legacy(mailbox, target);
     await mailbox.drainDispatch();
     expect(manager.delivered[0].handoff).toEqual(engine === 'invalid' ? HANDOFF : target);
   });
@@ -353,8 +329,7 @@ describe('交接：session_send 消费待交接记录', () => {
     try {
       const base = { account: 'acc-b', model: 'model', engine };
       const target = { ...base, effort };
-      manager.pending.set(FROM, target);
-      const sent = await messenger.send(FROM, { message: '交接说明' });
+      const sent = legacy(mailbox, target);
       if (!sent.ok) throw new Error('发送失败');
       expect(JSON.parse(db.getMailIn(sent.msgId)!.payload).handoff).toEqual(target);
       await mailbox.drainDispatch();
@@ -366,19 +341,17 @@ describe('交接：session_send 消费待交接记录', () => {
     }
   });
 
-  it('本机新建（不带 session_id 也不带 machine）：消费并把 handoff 带进 payload 与投递，说明行换成交接文案', async () => {
+  it('接收旧版本机交接信件，说明行换成交接文案', async () => {
     const { messenger, db, mailbox, manager } = setup();
-    manager.pending.set(FROM, HANDOFF);
-    const res = await messenger.send(FROM, { message: '交接说明' });
+    const res = legacy(mailbox, HANDOFF);
     if (!res.ok) throw new Error('unreachable');
     expect(JSON.parse(db.getMailIn(res.msgId)!.payload)).toMatchObject({ create: true, handoff: HANDOFF });
-    expect(manager.pending.has(FROM)).toBe(false);
     await mailbox.drainDispatch();
     expect(manager.delivered[0]).toMatchObject({ toId: res.sessionId, handoff: HANDOFF, handoffFrom: FROM });
     expect(manager.delivered[0].sendFrom).toBeUndefined();
     expect(manager.delivered[0].text.split('\n').at(-1)).toBe(SESSION_MSG_HANDOFF_NOTE);
     expect(parseSessionMsgFooter(manager.delivered[0].text)?.body).toBe('交接说明');
-    // 只消费一次：同一发送方再次新建不再带 handoff
+    // 普通新建不带 handoff
     const again = await messenger.send(FROM, { message: '另一个' });
     if (!again.ok) throw new Error('unreachable');
     expect(JSON.parse(db.getMailIn(again.msgId)!.payload).handoff).toBeUndefined();
@@ -401,13 +374,10 @@ describe('交接：session_send 消费待交接记录', () => {
   it.each([HANDOFF, PI_HANDOFF])('带 session_id 或 machine 的调用不消费 $effort', async target => {
     const peers = new Map([['mac-b', peer('mac-b')]]);
     const { messenger, db, mailbox, manager } = setup({ peers, fetch: async () => new Response('{}') });
-    manager.pending.set(FROM, target);
     const toExisting = await messenger.send(FROM, { message: 'x', session_id: TO });
     expect(toExisting.ok).toBe(true);
     const remote = await messenger.send(FROM, { message: 'y', machine: 'mac-b' });
     expect(remote.ok).toBe(true);
-    expect(manager.taken).toEqual([]);
-    expect(manager.pending.get(FROM)).toEqual(target);
     await mailbox.drainDispatch();
     expect(manager.delivered.every((d) => d.handoff === undefined && d.handoffFrom === undefined && d.sendFrom === undefined)).toBe(true);
     mailbox.stop();
@@ -690,11 +660,10 @@ describe('跨机 session.msg', () => {
 
   it('交接被明确拒绝后记明原因并通知来源，不再重试', async () => {
     const { mailbox, db, manager, messenger } = setup();
-    manager.pending.set(FROM, { account: 'acc-b', model: 'opus', effort: 'high' });
     const reject = vi.fn(() => true);
-    Object.assign(manager, { rejectHandoffDelivery: reject });
+    messenger.legacyFailure = reject;
     manager.state.failNext = 1;
-    const res = await messenger.send(FROM, { message: '交接' });
+    const res = legacy(mailbox, { account: 'acc-b', model: 'opus', effort: 'high' });
     const msgId = res.ok ? res.msgId : '';
     await waitUntil(() => db.getMailIn(msgId)?.processed_at != null);
     expect(reject).toHaveBeenCalledTimes(1);

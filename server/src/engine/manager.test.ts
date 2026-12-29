@@ -387,7 +387,7 @@ it('Pi 交接同账号只查一次，已加载空目录或解析到其他账号�
   Object.assign(manager, { engineAccount: () => ({ id: 'b', dir: root }) });
   expect(await start()).toMatchObject({ ok: false, code: 404 });
   expect(piModels).toHaveBeenCalledOnce();
-  expect(manager.takePendingHandoff(id)).toBeNull();
+  expect(manager.handoffs.active.get(id)?.pending ?? null).toBeNull();
 });
 
 it('Pi validateEngineModels 按目标账号模型校验 effort', async () => {

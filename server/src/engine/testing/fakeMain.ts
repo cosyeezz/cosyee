@@ -217,7 +217,11 @@ export class FakeMain implements V2MainEngine {
   retimePrompt() { return true; }
   addPendingNote(note: string) { this.notes.push(note); }
 
-  clearHeldForRestart() { this.handoffHead = undefined; }
+  clearHeldForRestart() {
+    this.handoffHead = undefined;
+    // 程序投递可能晚于整理轮空闲，解扣后再检查已排队的控制指令。
+    if (this.pendingManualCompact) queueMicrotask(() => this.wake());
+  }
   async resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {
     this.calls.push('resumeInterrupted:' + turnId);
     if (allowed()) this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);

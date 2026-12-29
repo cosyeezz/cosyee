@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { HandoffStore } from '../../session/coordinator/handoffStore.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -371,9 +372,9 @@ it('压缩与交接开始、阶段变化和结束不依赖运行点通知', asyn
     check('idle');
     const active = { cwd: dir, jobs: { endWrapUp() {} }, info: { state: 'wrapping' } } as never;
     manager['activeHandoffs'].set(id, active);
-    manager['updateHandoff'](id, active, { state: 'preparing' });
+    manager.handoffs.updateHandoff(id, active, { state: 'preparing' });
     check('handing-off');
-    manager['endHandoff'](id, active);
+    manager.handoffs.endHandoff(id, active);
     check('idle');
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
@@ -595,6 +596,245 @@ it('代理就绪前只开闸：新会话照常投递，旧会话等恢复安排'
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
+it('轮内原生压缩不独占换号：按整轮等排空，仍阻止重复压缩和交接抢跑', async () => {
+  const { manager, dual } = fixture(true, true);
+  manager['runners'].set(id, { alive: true, status: 'running' } as never);
+  try {
+    manager['compression'].apply(id, { phase: 'compact', origin: 'native', startedAt: 1 });
+    expect(manager.coordinator.admit(id, 'switch-account')).toEqual({ action: 'wait' });
+    expect(manager.coordinator.admit(id, 'switch-account', { run: true })).toEqual({ action: 'reject', error: '会话正在执行中，无法直接执行' });
+    expect(manager.coordinator.admit(id, 'compact')).toEqual({ action: 'reject', error: '已有压缩进行中' });
+    expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'wait' });
+    expect(manager.coordinator.state(id)).toBe('running');
+  } finally {
+    manager['runners'].delete(id);
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it.each(['turn', 'compact', 'native-compact', 'handoff', 'switch-account', 'drain', 'replace', '回退', '分支', 'unknown', 'quota-compact', 'purge'])(
+  'WS config 在 %s 占用时当场更新存储和进程，只有借号压缩和永久删除拒绝', async held => {
+    const { manager, sessionStore, stops, dual } = fixture(true, true);
+    const setConfig = vi.fn();
+    const send = vi.fn();
+    const next = { ...config, model: 'opus', effort: 'high' } as const;
+    manager['runners'].set(id, { alive: true, status: held === 'turn' ? 'running' : 'idle', setConfig } as never);
+    try {
+      switch (held) {
+        case 'compact': manager['compactFlows'].add(id); break;
+        case 'native-compact': manager['compression'].apply(id, { phase: 'compact', origin: 'native', startedAt: 1 }); break;
+        case 'handoff': manager['activeHandoffs'].set(id, {} as never); break;
+        case 'switch-account': manager['activeAccountSwitches'].set(id, { stage: 'validating' } as never); break;
+        case 'drain': manager.coordinator.retainSwitch(id); break;
+        case 'replace': manager['replacingRunner'].set(id, new Promise<void>(() => {})); break;
+        case '回退': case '分支': manager['exclusiveOps'].set(id, held); break;
+        case 'unknown': {
+          const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
+          dual.local.store.enqueue(id, item);
+          expect(dual.local.store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
+          stops.set(id, { kind: 'fatal', reason: '未确认', attempts: 0, state: 'stopped', at: 1, undelivered: item.messageId });
+          break;
+        }
+        case 'quota-compact': manager['quotaCompacts'].set(id, {} as never); break;
+        case 'purge': manager['purging'].add(id); break;
+      }
+      expect(manager.coordinator.occupants(id)).toEqual([held === '回退' || held === '分支' ? { exclusive: held } : held]);
+      const validate = vi.spyOn(manager, 'validateSessionConfig');
+      manager.handle({ send } as never, { t: 'config', sessionId: id, config: next });
+      if (held === 'quota-compact' || held === 'purge') {
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({ t: 'error', message:
+          held === 'purge' ? '会话正在永久删除' : '会话正在压缩并切回原账号' }));
+        expect(validate).not.toHaveBeenCalled();
+        expect(sessionStore.configOf(id)).toEqual(config);
+        expect(setConfig).not.toHaveBeenCalled();
+      } else {
+        expect(send).not.toHaveBeenCalled();
+        expect(sessionStore.configOf(id)).toEqual(next);
+        expect(setConfig).toHaveBeenCalledOnce();
+        expect(setConfig).toHaveBeenCalledWith(next);
+      }
+    } finally {
+      manager['runners'].delete(id);
+      manager['activeHandoffs'].delete(id);
+      manager['activeAccountSwitches'].delete(id);
+      manager['replacingRunner'].delete(id);
+      manager['quotaCompacts'].delete(id);
+      manager['compactFlows'].delete(id);
+      manager['exclusiveOps'].delete(id);
+      manager['purging'].delete(id);
+      await manager.shutdown();
+      await dual.dispose();
+    }
+  });
+
+it('批量目录投影不逐行核对未决回执，借号和交接即使空队列也按流程显示', async () => {
+  const { manager, dual } = fixture(true, true);
+  const c = manager.coordinator;
+  try {
+    const blocked = vi.spyOn(dual.local.mailbox, 'hasBlockedDelivery');
+    const phase = c.directoryState();
+    manager['quotaCompacts'].set(id, {} as never);
+    expect(phase(id)).toBe('compacting');
+    manager['quotaCompacts'].delete(id);
+    c.pendingFlows.set(id, new Set(['handoff']));
+    expect(phase(id)).toBe('handing-off');
+    expect(blocked).not.toHaveBeenCalled();
+    blocked.mockRestore();
+  } finally {
+    manager['quotaCompacts'].delete(id);
+    c.pendingFlows.delete(id);
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it('活进程尚可补报开轮，有未送达停止记录才按人工未决禁止压缩', async () => {
+  const { manager, dual, stops } = fixture(true, true);
+  const { store } = dual.local;
+  const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
+  store.enqueue(id, item);
+  expect(store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
+  manager['runners'].set(id, { status: 'idle', alive: true } as never);
+  try {
+    expect(dual.local.mailbox.entries(id)).toMatchObject([{ state: 'unknown' }]);
+    expect(manager.coordinator.admit(id, 'compact')).toEqual({ action: 'allow' });
+    stops.set(id, { kind: 'fatal', reason: '未确认', attempts: 0, state: 'stopped', at: 1, undelivered: item.messageId });
+    expect(manager.coordinator.admit(id, 'compact')).toEqual({ action: 'reject', error: '有投递或绑定尚未确认' });
+  } finally {
+    manager['runners'].delete(id);
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it('永久删除锁拒绝重复删除；空信箱有待接管交接也不能按幽灵清理', async () => {
+  const { manager, dual, sessionStore } = fixture(true, true);
+  try {
+    manager['purging'].add(id);
+    await expect(manager.preparePurge([id]).then(lock => lock.release())).rejects.toMatchObject({ status: 409, message: '会话正在永久删除' });
+    manager['purging'].delete(id);
+    manager.coordinator.pendingFlows.set(id, new Set(['handoff']));
+    expect(() => manager.forgetSession(id, { ghost: true })).toThrow('会话仍有原生记录');
+    expect(sessionStore.configOf(id)).toEqual(config);
+  } finally {
+    manager['purging'].delete(id);
+    manager.coordinator.pendingFlows.delete(id);
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it('换进程时分支立即拒绝，手动压缩等退出并在关闭后放弃', async () => {
+  const { manager, dual, sessionStore, dir } = fixture(true, true);
+  let release!: () => void;
+  sessionStore.bind(id, { engine: 'pi', accountId: 'a' });
+  sessionStore.setConfig(id, { ...config, engine: 'pi' });
+  manager['cwdOf'].set(id, dir);
+  manager['replacingRunner'].set(id, new Promise<void>(resolve => { release = resolve; }));
+  try {
+    await expect(manager.fork(id, dir)).rejects.toMatchObject({ status: 409, message: '会话正在更换进程' });
+    const task = manager.coordinator.run({ type: 'compact', sessionId: id }, { by: 'user' });
+    const outcome = vi.fn();
+    void task.then(outcome);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(outcome).not.toHaveBeenCalled();
+    manager['shuttingDown'] = true;
+    manager['replacingRunner'].delete(id);
+    release();
+    expect(await task).toMatchObject({ status: 'failed', error: '服务正在关闭' });
+    expect(dual.hasOwner(id)).toBe(false);
+  } finally {
+    manager['shuttingDown'] = false;
+    manager['replacingRunner'].delete(id);
+    release();
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it('同账号改模型不排空，通知目录时仍暂扣，提交后不等收尾就解扣且不发换号事件', async () => {
+  const { manager, dual, sessionStore, dir } = fixture(false, true);
+  const { mailbox } = dual.local;
+  try {
+    sessionStore.bind(id, { engine: 'codex', accountId: 'dev' });
+    sessionStore.setConfig(id, { engine: 'codex', model: 'gpt-5.2', effort: 'medium' });
+    manager['cwdOf'].set(id, dir);
+    const drain = vi.spyOn(manager.coordinator, 'drainSession');
+    const event = vi.spyOn(manager, 'emitAccountSwitch');
+    const notices: unknown[] = [];
+    vi.spyOn(manager.changes, 'session').mockImplementation((sid, cwd) => {
+      notices.push([sid, cwd, sessionStore.configOf(sid)?.model, [...mailbox.holdReasons(sid)]]);
+    });
+    // 已知目录时同步提交，Promise 收尾还没机会兜底解扣。
+    const result = manager.switchSessionAccount(id, 'dev', { model: 'gpt-5.3-codex' });
+    const committed = [...mailbox.holdReasons(id)];
+    await expect(result).resolves.toEqual({ ok: true });
+    expect(notices).toEqual([[id, dir, 'gpt-5.3-codex', ['switch']]]);
+    expect(committed).toEqual([]);
+    expect(mailbox.holdReasons(id)).toEqual([]);
+    expect(drain).not.toHaveBeenCalled();
+    expect(event).not.toHaveBeenCalled();
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it('同账号查不到会话时解除验证暂扣，只发布一次失败终态', async () => {
+  const { manager, dual, sessionStore } = fixture(false, true);
+  const { mailbox } = dual.local;
+  try {
+    sessionStore.bind(id, { engine: 'codex', accountId: 'dev' });
+    sessionStore.setConfig(id, { engine: 'codex', model: 'gpt-5.2', effort: 'medium' });
+    vi.spyOn(manager['sessions'], 'findCwd').mockResolvedValue(null);
+    const event = vi.spyOn(manager, 'emitAccountSwitch');
+    const result = manager.switchSessionAccount(id, 'dev', { model: 'gpt-5.3-codex' });
+    expect(mailbox.holdReasons(id)).toEqual(['switch']);
+    await expect(result).resolves.toEqual({ ok: false, code: 404, error: '会话不存在' });
+    expect(mailbox.holdReasons(id)).toEqual([]);
+    expect(sessionStore.configOf(id)?.model).toBe('gpt-5.2');
+    expect(event.mock.calls).toEqual([[{ sessionId: id, from: 'dev', to: 'dev', state: 'failed', error: '会话不存在' }]]);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it('分支开始时已受理原件挂重启扣，失败退出也解除', async () => {
+  const { manager, dual, sessionStore, dir } = fixture(true, true);
+  const { mailbox } = dual.local;
+  sessionStore.bind(id, { engine: 'pi', accountId: 'a' });
+  try {
+    await mailbox.accept({ sessionId: id, messageId: 'held', mode: 'later', text: '原件', config,
+      opening: { engine: 'pi', machine: 'local', accountId: 'a', cwd: dir, isNew: true } });
+    let held: string[] = [];
+    vi.spyOn(manager, 'forkSession' as never).mockImplementationOnce(async () => {
+      held = [...mailbox.holdReasons(id)];
+      throw Error('模拟分支失败');
+    });
+    await expect(manager.fork(id, dir)).rejects.toThrow('模拟分支失败');
+    expect(held).toEqual(['restart']);
+    expect(mailbox.holdReasons(id)).toEqual([]);
+    expect(mailbox.messageState(id, 'held')).toBe('pending');
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['独占', '换进程'])('%s期间先受理暂扣，放行前不进入 prepare', async kind => {
+  const { manager, dir, dual } = fixture(false, true);
+  const { mailbox } = dual.local;
+  try {
+    await manager.coordinator.recovery.startRecovery();
+    const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
+    if (kind === '独占') manager['exclusiveOps'].set(id, '回退');
+    else manager['replacingRunner'].set(id, Promise.resolve());
+    await manager['sendInternal'](id, dir, '原文', config, { msgId: 'held' });
+    expect(mailbox.entries(id)).toMatchObject([{ id: 'held', text: '原文', state: 'held' }]);
+    expect(prepare).not.toHaveBeenCalled();
+    manager['exclusiveOps'].delete(id);
+    manager['replacingRunner'].delete(id);
+    manager.coordinator.syncFlowHolds(id);
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+  } finally {
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
 it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work delayed by old process exit: %s', async action => {
   const { manager, dir, dual } = fixture(false, true);
   const { mailbox } = dual.local;
@@ -602,18 +842,22 @@ it.each(['withdraw', 'shutdown', 'replace'] as const)('revalidates legacy work d
   manager['createEngine'] = create;
   let finish!: () => void;
   const closing = new Promise<void>(done => { finish = done; });
-  manager['replacingRunner'].set(id, closing);
   const message = { id: 'delayed', text: 'original', state: 'pending', mode: 'later', createdAt: 1 } as const;
   try {
     await manager.coordinator.recovery.startRecovery();
     const original = mailbox['delivery'].prepare.bind(mailbox['delivery']);
     const prepare = vi.spyOn(mailbox['delivery'], 'prepare');
-    prepare.mockImplementationOnce(async (...params) => { await closing; return original(...params); });
+    // 覆盖已经进入 prepare 才开始换进程的竞态；先换进程的消息由信箱暂扣。
+    prepare.mockImplementationOnce(async (...params) => {
+      manager['replacingRunner'].set(id, closing);
+      await closing;
+      return original(...params);
+    });
     await manager['sendInternal'](id, dir, message.text, config, { msgId: message.id, mode: message.mode });
     expect(manager.hasLiveRunner(id)).toBe(true);
     expect(manager.liveSessionIds()).toContain(id);
     expect(() => manager.forgetSession(id)).toThrow('更换进程');
-    await expect(manager['performAccountSwitch'](id, 'new', {})).resolves.toMatchObject({ ok: false, code: 409 });
+    await expect(manager.switchSessionAccount(id, 'new', {})).resolves.toMatchObject({ ok: false, code: 409 });
     await expect(manager.awaitRunnerExit(id)).rejects.toMatchObject({ status: 409 });
     const send = vi.fn();
     await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
@@ -651,15 +895,15 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
     const gate = manager.coordinator.openGate(id);
     manager.coordinator.pauseHandoff(id, true);
     expect(gate.reason).toBe('handoff');
-    manager['releaseHandoffPause'](id, { pausing: runner } as never);
+    manager.handoffs['releaseHandoffPause'](id, { pausing: runner } as never);
     expect(gate.reason).toBeUndefined();
     expect(runner.clearHeldForRestart).not.toHaveBeenCalled();
-    expect(manager['dualHandoffConflict'](id)).toBeUndefined();
+    expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'allow' });
     const item = { messageId: 'held', content: [{ type: 'text' as const, text: 'one' }], mode: 'queue' as const, at: 1 };
     store.enqueue(id, item);
-    expect(manager['dualHandoffConflict'](id)).toBeUndefined();
+    expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'allow' });
     expect(store.receipts.reserve(id, 'attempt', [item])).toBeTruthy();
-    expect(manager['dualHandoffConflict'](id)).toMatch(/未确认/);
+    expect(manager.coordinator.admit(id, 'handoff')).toEqual({ action: 'reject', error: '上次投递尚未确认，暂时无法交接' });
     expect(mailbox.queue(id)).toHaveLength(1);
   } finally {
     manager['runners'].delete(id);
@@ -829,6 +1073,65 @@ it.each(['idle', 'replaced', 'running', 'queued', 'other-work'] as const)(
   },
 );
 
+it.each(['缺库', '整理中', '损坏'])('冷目录和占用查询不启动引擎：%s', async scenario => {
+  const { manager, dual, database } = fixture();
+  if (scenario === '整理中') {
+    const store = new Store(database);
+    try { store.attach((db, durable) => new HandoffStore(db, durable)).begin(id, 'request'); }
+    finally { store.close(); }
+  } else if (scenario === '损坏') writeFileSync(database, 'invalid');
+  const query = () => manager.coordinator.occupants(id);
+  if (scenario === '损坏') expect(query).toThrow('暂时无法确认会话交接记录');
+  else {
+    expect(query().includes('handoff')).toBe(scenario === '整理中');
+    expect(manager.coordinator.directoryState()(id) === 'handing-off').toBe(scenario === '整理中');
+  }
+  expect(dual.opened).toBeUndefined();
+  expect(existsSync(database)).toBe(scenario !== '缺库');
+  await manager.shutdown();
+  await dual.dispose();
+});
+
+it('交接准备与投递前的持久化独占 FULL 根事务，提交后恢复 NORMAL', async () => {
+  const { manager, dual } = fixture(false, true);
+  const { store, handoffs } = dual.local;
+  const db = store['db'];
+  const sync = () => db.prepare('PRAGMA synchronous').get()?.synchronous;
+  const levels: unknown[] = [];
+  db.function('observe_handoff', () => { levels.push(sync()); return 1; });
+  db.exec(`CREATE TEMP TRIGGER observe_handoff AFTER UPDATE ON handoffs BEGIN SELECT observe_handoff(); END`);
+  try {
+    const writing = handoffs.begin(id, 'req');
+    expect(() => store.transaction(() => handoffs.writer(writing, 'wrong'))).toThrow();
+    const saved = handoffs.prepare(writing, '说明', { engine: 'claude', account: 'a', model: 'sonnet', effort: 'medium' }, 'turn')!;
+    expect(handoffs.advance(saved, 'delivering')?.state).toBe('delivering');
+    expect(levels).toEqual([2, 2]);
+    expect(sync()).toBe(1);
+  } finally {
+    await manager.shutdown();
+    await dual.dispose();
+  }
+});
+
+it.each(['来源', '目标'])('永久删除交接%s同时清理待重试记录，关闭引擎库后不能再写', async side => {
+  const { manager, dual } = fixture(false, true);
+  const { handoffs } = dual.local;
+  try {
+    const saved = handoffs.prepare(handoffs.begin(id, 'req'), '说明', {
+      engine: 'claude', account: 'a', model: 'sonnet', effort: 'medium',
+    }, 'turn')!;
+    handoffs.advance(saved, 'failed');
+    const removed = side === '来源' ? id : saved.targetS!;
+    const guard = await manager.preparePurge([removed]);
+    try { guard.remove(removed); } finally { guard.release(); }
+    expect(handoffs.unfinished()).toEqual([]);
+  } finally {
+    await manager.shutdown();
+    await dual.dispose();
+  }
+  expect(() => handoffs.begin(id, 'closed')).toThrow();
+});
+
 it('keeps the store available until an admitted permanent deletion has released its group', async () => {
   const { manager, dir, dual } = fixture(false, true);
   const { store } = dual.local;
@@ -885,7 +1188,8 @@ it('rejects a purge while switching, then closes the idle owner before forgettin
   try {
     for (const sessionId of [id, other]) {
       engines.set(sessionId, { engine: 'codex', accountId: 'dev' });
-      store.save({ sessionId, engine: 'codex', cwd: dir } as never);
+      store.save({ sessionId, kind: 'chat', model: config.model, cwd: dir, createdAt: 1, lastActiveAt: 1, revision: 0,
+        account: { machine: 'local', type: 'codex', accountId: 'dev' } });
       state.state.deleted[sessionId] = { cwd: dir, title: 'test', deletedAt: 1 };
     }
     manager['activeAccountSwitches'].set(other, {} as never);
@@ -893,15 +1197,18 @@ it('rejects a purge while switching, then closes the idle owner before forgettin
     expect(trash.isDeleted(other)).toBe(true);
     expect(forgotten).not.toHaveBeenCalled();
     manager['runners'].set(id, idle as never);
-    const purging = trash.purge(id, locate, forgotten);
-    await new Promise<void>(done => setImmediate(done));
-    expect(idle.shutdown).toHaveBeenCalledTimes(1);
-    await expect(manager['sendInternal'](id, dir, 'racing', config)).rejects.toThrow(/删除/);
-    expect(store.get(id)).toBeDefined();
-    expect(forgotten).not.toHaveBeenCalled();
-    idle.exited = true;
-    complete();
-    await purging;
+    await Promise.all([
+      trash.purge(id, locate, forgotten),
+      (async () => {
+        await new Promise<void>(done => setImmediate(done));
+        expect(idle.shutdown).toHaveBeenCalledTimes(1);
+        await expect(manager['sendInternal'](id, dir, 'racing', config)).rejects.toThrow(/删除/);
+        expect(store.get(id)).toBeDefined();
+        expect(forgotten).not.toHaveBeenCalled();
+        idle.exited = true;
+        complete();
+      })(),
+    ]);
     expect(forgotten).toHaveBeenCalledTimes(1);
     expect(manager.hasLiveRunner(id)).toBe(false);
     expect(store.get(id)).toBeUndefined();

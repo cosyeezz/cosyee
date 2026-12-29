@@ -21,7 +21,7 @@
 | 意图确认卡 | confirm_intent 延后回注 | 等待结果 | 等待结果 | 测确认、修正、超时，按卡片 id 只结算一次 |
 | AskUserQuestion | 延后回注答案 | 等待答案 | 桥工具等待答案；原生 requestUserInput 也出卡 | 测单选和多选，先排除 disabledTools |
 | 编排 MCP | HTTP bare，按开始顺序关联委派进度 | 经宿主工具桥，直接传工具 id | HTTP bare，桥设 default_tools_approval_mode=approve | 测 delegate、结果、停止、session_send，检查并发归属与禁用工具 |
-| 轮间注入 | PreInvocation 消费待注入内容 | 扩展 nextTurn 或 steer | thread/inject_items，失败回退输入前缀 | 核对隐藏消息不冒充用户，cc 轮间注入纪要，两者压缩后才回注纪要 |
+| 轮间注入 | 压缩后由宿主随下一条非命令消息带回纪要 | 扩展 nextTurn 或 steer | thread/inject_items，失败回退输入前缀 | 核对隐藏消息不冒充用户，cc 轮间注入纪要，两者压缩后才回注纪要 |
 | 系统提示 | systemPrompt.append | --append-system-prompt | developerInstructions | 核对工具前缀、工作规则和 MEMORY.md |
 | skills | mcp_cosyee_Skill | Skill | mcp__cosyee__Skill | visibleSkills 决定可见范围，禁用项不可调用 |
 | 压缩 | usage_update 达 firstThreshold，轮末启动清单，/compact 成功合成边界 | RPC compact，原生压缩事件 | thread/compact/start，turn/completed 成功且无 error 才写边界 | 分测手动、自动、闲置触发和失败。request_compaction 只提交 focus，检查 compact_boundary 与一次回注 |

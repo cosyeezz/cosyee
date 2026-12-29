@@ -94,6 +94,17 @@ describe('Manager.planHandoff', () => {
     expect(text).toBe(planHandoffMessage({ plan: '# 计划', planFilePath: '/p/plan.md', transcript: path.join(dir, 's.jsonl') }));
   });
 
+  it('协调器计划卡交接查记录期间请求失效，不中断、不绑号、不发送', async () => {
+    const prompts: PendingPrompt[] = [{ kind: 'plan', id: 'p1', at: 1, plan: '执行计划' }];
+    const { m, fake, sent, bound } = setup(prompts, async () => { prompts.length = 0; return null; });
+    await expect(m.coordinator.run({ type: 'handoff', sessionId: SID, promptId: 'p1' }, { by: 'user' }))
+      .rejects.toMatchObject({ status: 409, message: '计划请求已失效' });
+    expect(fake.interrupted).toBe(0);
+    expect(bound).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(m).not.toHaveProperty('executePlanHandoff');
+  });
+
   it('计划正文为空时读计划文件；找不到会话记录就省略那一行', async () => {
     const file = path.join(dir, 'plan.md');
     fs.writeFileSync(file, '# 文件里的计划\n');

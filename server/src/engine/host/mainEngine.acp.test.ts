@@ -139,7 +139,10 @@ describe.each(ACP_ENGINES)('%s 作主代理', engine => {
     const h = f.boot();
     await chat(h, '第一句', true);
     f.emit({ kind: 'background', data: { tasks: [{ taskId: 'job', state: 'running' }] } });
-    post(h, '/compact');
+    h.manager.handle({ send(message) {
+      if (message.t === 'error') h.errors.push(message.message);
+    } }, { t: 'send', sessionId: SID, cwd: h.cwd, text: '/compact', config: CONFIG,
+      id: crypto.randomUUID(), mode: 'later', isNew: false });
     await until(() => h.errors.length || f!.compacts.length);
     if (engine === 'dsh') {
       expect(h.errors.join()).toContain('压缩会重启 DeepSeek Harness，请先结束正在运行的后台命令');

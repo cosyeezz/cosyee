@@ -3267,10 +3267,9 @@ export function createHandler(deps: HttpDeps) {
         ...(typeof body.effort === 'string' ? { effort: body.effort as Effort } : {}),
       };
 
-      if (deps.manager.isQuotaCompactActive(id)) throw new HttpError(409, '会话正在压缩并切回原账号');
-      const pending = deps.manager.pendingAccountSwitch(id);
-      if (pending) {
-        if (pending.to !== body.account) return sendJson(res, 409, { error: '该会话正在切换账号' });
+      if (deps.manager.pendingAccountSwitch(id)) {
+        const admission = deps.manager.validateAccountSwitch(id, body.account, switchOpts);
+        if (!admission.ok) return sendJson(res, admission.code, { error: admission.error });
         if (force) deps.manager.forceSessionSwitch(id);
         return sendJson(res, 202, { ok: true, pending: true });
       }
@@ -3291,7 +3290,8 @@ export function createHandler(deps: HttpDeps) {
         return sendJson(res, 200, { ok: true });
       }
 
-      void deps.manager.switchSessionAccount(id, body.account, switchOpts).catch(() => {});
+      void deps.manager.coordinator.run({ type: 'switch-account', sessionId: id, account: body.account, ...switchOpts },
+        { by: 'user' }, { accepted: true });
       return sendJson(res, 202, { ok: true, pending: true });
     }
 
@@ -3338,13 +3338,18 @@ export function createHandler(deps: HttpDeps) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
+      if (method === 'DELETE' && q.get('dismiss') === '1') {
+        deps.manager.handoffs.clearLostHandoff(id, true);
+        return sendJson(res, 200, { ok: true });
+      }
       if (method === 'DELETE') return sendJson(res, 200, { ok: true, cancelled: deps.manager.cancelHandoff(id) });
       const body = await readJson(req);
       const engine = deps.manager.engineIdOf(id);
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
       // Manager 先冻结委派，再加载并校验对应账号的模型表。
-      const r = await deps.manager.startHandoff(id, { organize, target });
+      const r = await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, choice: { organize, target } },
+        { by: 'user' }, { background: true });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.changes.session(id, deps.manager.knownCwd(id));
       return sendJson(res, 202, r);
@@ -3401,7 +3406,7 @@ export function createHandler(deps: HttpDeps) {
         throw new HttpError(400, 'account 不合法');
       }
       const handoffOpts = typeof body.account === 'string' ? { account: body.account } : {};
-      return sendJson(res, 200, await deps.manager.planHandoff(id, body.promptId, handoffOpts));
+      return sendJson(res, 200, await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, promptId: body.promptId, ...handoffOpts }, { by: 'user' }));
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/viewed$/.exec(p))) {

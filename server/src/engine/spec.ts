@@ -38,8 +38,6 @@ export interface SessionSpec {
     interactive: boolean;
     /** 会话启动时允许自动发现哪些外部资源 */
     discovery: SessionDiscoveryPolicy;
-    /** 是否在用户消息前注入宿主提醒 */
-    hostReminders: boolean;
     /** 锁定工具是否不受停用影响 */
     lockCoreTools: boolean;
     /** 默认是否带宿主自带工具 */
@@ -95,7 +93,6 @@ export interface EngineModeProfile {
   interactive: boolean;
   nativeAgents: boolean;
   discovery: SessionDiscoveryPolicy;
-  hostReminders: boolean;
   lockCoreTools: boolean;
   hostTools: boolean;
   hostReadOnlyGuard: boolean;
@@ -127,7 +124,6 @@ const BASE_MODE_PROFILES: Record<SessionKind, EngineModeProfile> = {
     interactive: true,
     nativeAgents: true,
     discovery: { externalMcp: true, accountConfig: true, skills: true },
-    hostReminders: true,
     lockCoreTools: true,
     hostTools: true,
     hostReadOnlyGuard: true,
@@ -147,7 +143,6 @@ const BASE_MODE_PROFILES: Record<SessionKind, EngineModeProfile> = {
     interactive: false,
     nativeAgents: false,
     discovery: { externalMcp: true, accountConfig: false, skills: false },
-    hostReminders: false,
     lockCoreTools: true,
     hostTools: false,
     hostReadOnlyGuard: true,
@@ -168,7 +163,6 @@ const BASE_MODE_PROFILES: Record<SessionKind, EngineModeProfile> = {
     interactive: false,
     nativeAgents: false,
     discovery: { externalMcp: false, accountConfig: false, skills: false },
-    hostReminders: false,
     lockCoreTools: true,
     hostTools: true,
     hostReadOnlyGuard: true,
@@ -188,7 +182,6 @@ const BASE_MODE_PROFILES: Record<SessionKind, EngineModeProfile> = {
     interactive: false,
     nativeAgents: false,
     discovery: { externalMcp: false, accountConfig: false, skills: false },
-    hostReminders: false,
     lockCoreTools: true,
     hostTools: true,
     hostReadOnlyGuard: true,
@@ -390,7 +383,6 @@ export function buildSessionSpec(input: SessionSpecInput): SessionSpec {
       ...(input.extraTools !== undefined ? { extraTools: input.extraTools } : {}),
       interactive,
       discovery: { ...profile.discovery },
-      hostReminders: profile.hostReminders,
       lockCoreTools: profile.lockCoreTools,
       hostTools: profile.hostTools,
       hostReadOnlyGuard: profile.hostReadOnlyGuard,

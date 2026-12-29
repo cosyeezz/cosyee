@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { DamagedRecord } from '../engine/shared/persisted.js';
 import {
   type DelegateJobState,
   type DelegateNotification,
@@ -94,24 +95,25 @@ export function parseIndexEntry(v: unknown): DelegateIndexEntry | null {
   };
 }
 
+function validJob(j: PersistedJob) {
+  return j && typeof j.conversationId === 'string' && typeof j.toolUseId === 'string'
+    && typeof j.description === 'string' && typeof j.agent === 'string' && typeof j.background === 'boolean'
+    && JOB_STATES.has(j.state) && typeof j.startedAt === 'number';
+}
+
+function validNotice(n: DelegateNotification) {
+  return n && typeof n.conversationId === 'string' && typeof n.toolUseId === 'string'
+    && (n.status === 'done' || n.status === 'error' || n.status === 'stopped')
+    && typeof n.description === 'string' && typeof n.result === 'string';
+}
+
 export function parseJobsText(text: string): PersistedJobs | null {
   try {
     const raw = JSON.parse(text) as Partial<PersistedJobs> | null;
     if (!raw || !Array.isArray(raw.jobs)) return null;
     const jobs: PersistedJob[] = [];
     for (const j of raw.jobs) {
-      if (
-        !j ||
-        typeof j.conversationId !== 'string' ||
-        typeof j.toolUseId !== 'string' ||
-        typeof j.description !== 'string' ||
-        typeof j.agent !== 'string' ||
-        typeof j.background !== 'boolean' ||
-        !JOB_STATES.has(j.state) ||
-        typeof j.startedAt !== 'number'
-      ) {
-        continue;
-      }
+      if (!validJob(j)) continue;
       const route = parsePersistedRoute((j as Partial<PersistedJob>).route);
       const skills = Array.isArray((j as Partial<PersistedJob>).skills)
         ? (j as Partial<PersistedJob>).skills!.filter((s): s is string => typeof s === 'string' && s.length > 0)
@@ -158,15 +160,7 @@ export function parseJobsText(text: string): PersistedJobs | null {
       const out: DelegateNotification[] = [];
       if (!Array.isArray(list)) return out;
       for (const n of list) {
-        if (
-          !n ||
-          typeof n.conversationId !== 'string' ||
-          typeof n.toolUseId !== 'string' ||
-          (n.status !== 'done' && n.status !== 'error' && n.status !== 'stopped') ||
-          typeof n.description !== 'string' ||
-          typeof n.result !== 'string' ||
-          (requireResultId && (typeof n.resultId !== 'string' || !n.resultId))
-        ) {
+        if (!validNotice(n) || (requireResultId && (typeof n.resultId !== 'string' || !n.resultId))) {
           continue;
         }
         out.push({
@@ -324,10 +318,16 @@ export class DelegateStore {
 
   read(owner: string): PersistedJobs | null {
     if (!this.loaded(owner)) return null;
-    const jobs = this.sql('SELECT data FROM jobs WHERE owner=? ORDER BY pos').all(owner).map(r => JSON.parse(String(r.data)));
+    const jobs = this.sql('SELECT data FROM jobs WHERE owner=? ORDER BY pos').all(owner).map(r => {
+      const job = JSON.parse(String(r.data));
+      if (!validJob(job)) throw new DamagedRecord('委派记录损坏');
+      return job;
+    });
     const data: PersistedJobs = { jobs, pendingNotifications: [] };
     for (const r of this.sql('SELECT pending,data FROM notices WHERE owner=? ORDER BY pos').all(owner)) {
-      (r.pending ? data.pendingNotifications : (data.unreadNotifications ??= [])).push(JSON.parse(String(r.data)));
+      const notice = JSON.parse(String(r.data));
+      if (!validNotice(notice)) throw new DamagedRecord('委派通知损坏');
+      (r.pending ? data.pendingNotifications : (data.unreadNotifications ??= [])).push(notice);
     }
     return data;
   }

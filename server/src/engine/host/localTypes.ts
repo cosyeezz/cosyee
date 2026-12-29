@@ -60,7 +60,7 @@ export interface LocalDualOptions {
   database?: string;
   gate?: AccountGate;
   piAdapter?: EngineAdapter;
-  agy?: Omit<AgyHostOptions, 'locate' | 'machine' | 'placement' | 'legacy' | 'takeReminders'>;
+  agy?: Omit<AgyHostOptions, 'locate' | 'machine' | 'placement' | 'legacy'>;
   codebuddy?: Omit<CodeBuddyHostOptions, 'locate' | 'machine' | 'legacy'>;
   dsh?: Omit<DshHostOptions, 'locate' | 'machine' | 'legacy'>;
   kirocli?: Omit<KiroHostOptions, 'legacy'>;
@@ -82,6 +82,7 @@ export interface LocalDualRuntime {
   readonly registry: RuntimeRegistry;
   readonly mailbox: import('../../session/mailbox.js').SessionMailbox;
   readonly store: Store;
+  readonly handoffs: import('../../session/coordinator/handoffStore.js').HandoffStore;
   readonly vmLogin: {
     start(type: MainEngineId, accountId: string, signal: AbortSignal, args?: readonly string[]): Promise<DriverProcess>;
     fetch(type: MainEngineId, accountId: string, url: string, init: RequestInit): Promise<Response>;

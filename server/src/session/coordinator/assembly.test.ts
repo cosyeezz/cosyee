@@ -178,6 +178,42 @@ async function accounts() {
   return h;
 }
 
+it('run 保留压缩抛出的 404 和换号返回的 400，不统一改成冲突', async () => {
+  const h = await accounts();
+  const c = h.manager.coordinator;
+  const user = { by: 'user' } as const;
+  vi.spyOn(c.retry['p'].sessions, 'findCwd').mockResolvedValueOnce(null);
+  expect(await c.run({ type: 'compact', sessionId: 'missing' }, user)).toEqual({
+    status: 'failed', code: 404, error: '会话不存在',
+  });
+  expect(await c.run({ type: 'switch-account', sessionId: SID, account: 'accb', run: true }, user)).toEqual({
+    status: 'failed', code: 400, error: '会话没有可重试的停止记录，无法直接执行',
+  });
+  expect(f.received()).toEqual(['你好']);
+});
+
+it('run 三命令共用真实会话：换号取消后可交接，交接期间压缩返回原拒绝原因', async () => {
+  const h = await accounts();
+  const c = h.manager.coordinator;
+  const user = { by: 'user' } as const;
+  h.send('HOLD');
+  await until(() => f.received().length === 2 && h.manager['runners'].get(SID)?.turnId);
+  const switching = c.run({ type: 'switch-account', sessionId: SID, account: 'accb' }, user);
+  await until(() => c.waiting(SID));
+  expect(h.manager.cancelSessionSwitch(SID)).toBe(true);
+  expect(await switching).toEqual({ status: 'cancelled' });
+  const handoff = c.run({ type: 'handoff', sessionId: SID, choice: {
+    organize: { account: 'acca', model: 'sonnet' }, target: { account: 'accb', model: 'sonnet' },
+  } }, user);
+  await until(() => c.state(SID) === 'handing-off');
+  expect(await c.run({ type: 'compact', sessionId: SID }, user)).toEqual({
+    status: 'failed', code: 409, error: '会话正在交接，暂时无法压缩',
+  });
+  expect(f.received()).toEqual(['你好', 'HOLD']);
+  f.release();
+  expect(await handoff).toEqual({ status: 'done' });
+});
+
 it.each(['换号', '交接'])('%s等待安全点时关停，不迁移、不改绑定、不续跑', async mode => {
   const h = await accounts();
   const m = h.manager;
@@ -232,5 +268,15 @@ it.each(['关停', '取消'])('额度压缩等待换号时%s，原账号和等�
   expect(migrate).not.toHaveBeenCalled();
   expect(h.store.get(SID)?.account.accountId).toBe('acca');
   expect(h.stop?.state).toBe('waiting');
+  expect(f.received()).toEqual(['你好']);
+});
+
+it('借号压缩选中原账号时向请求客户端返回拒绝原因', async () => {
+  const h = await accounts();
+  h.stops.set(SID, { kind: 'rate_limit', reason: '额度不足', cwd: h.cwd, attempts: 0, state: 'waiting', at: Date.now() });
+  const send = vi.fn();
+  await h.manager['retryCompact']({ send }, SID, { account: 'acca', model: 'sonnet' });
+  expect(send.mock.calls).toEqual([[{ t: 'error', message: '请选择其它账号进行压缩' }]]);
+  expect(h.stop).toMatchObject({ state: 'waiting', error: '请选择其它账号进行压缩' });
   expect(f.received()).toEqual(['你好']);
 });

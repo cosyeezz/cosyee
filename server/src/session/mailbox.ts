@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DamagedRecord, object, optionalText, text } from '../engine/shared/persisted.js';
 import { importQueues, migrateSends, type LegacyImportOptions, type LegacyImportReport } from './legacyImport.js';
 import { isMainEngineId } from '@cosyee/shared';
 import type { EngineQueueItem, QueueItem, QueueMode, StopInfo } from '@cosyee/shared';
@@ -386,12 +387,13 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.logger.warn(`[mailbox] ${this.sessionError(id)} (${id})`);
   }
 
-  async startup(queuesDir: string, plan: () => ReadonlyMap<string, StartupRoute> | Promise<ReadonlyMap<string, StartupRoute>>) {
+  async startup(queuesDir: string, plan: () => ReadonlyMap<string, StartupRoute> | Promise<ReadonlyMap<string, StartupRoute>>,
+    isolate?: (id: string, error: unknown) => void) {
     if (!this.closed || this.starting || this.disposed) throw new Error('信箱已启动、正在启动或已关闭');
     this.starting = true;
     try {
       const files = this.importLegacyQueues(queuesDir);
-      const sends = this.migrateLegacySends();
+      const sends = this.migrateLegacySends(isolate);
       const routes = new Map(await plan());
       await this.syncEnv();
       if (this.disposed) throw new Error('信箱已关闭');
@@ -587,6 +589,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     } else if (!first || first.machine !== 'local' || !isMainEngineId(first.engine) || !first.cwd.trim() || !first.accountId.trim()) return;
     const saved = this.store.readStopRow(id);
     const stop = saved?.data as StopInfo | undefined;
+    if (saved && (!object(stop) || !text(stop.state) || !optionalText(stop.account) || !optionalText(stop.cwd))) {
+      throw new DamagedRecord('停止记录损坏');
+    }
     if (stop?.error || stop?.quotaCompact || stop?.state === 'compacting' || stop?.state === 'retrying'
         || (stop?.account && stop.account !== (row?.account.accountId ?? first?.accountId))
         || (stop?.cwd && stop.cwd !== (row?.cwd ?? first?.cwd))) return;
@@ -681,9 +686,13 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     });
   }
 
-  discardInputs(id: string) {
+  discardInputs(id: string, discard: readonly string[]) {
     const { store } = this;
-    const attempts = new Set(store.receipts.blocked(id).map(row => row.attempt));
+    const old = new Set(discard);
+    // 同一预留须整体结清，混有新原件时不能按旧回合一起丢弃。
+    const blocked = store.receipts.blocked(id);
+    const attempts = new Set(blocked.filter(row => old.has(row.item.messageId)).map(row => row.attempt));
+    if (blocked.some(row => attempts.has(row.attempt) && !old.has(row.item.messageId))) throw new Error('回退期间投递组已变更');
     for (const attempt of attempts) {
       if (!store.receipts.resolve(id, attempt, 'discard')) throw new Error('投递状态已变更');
     }
@@ -691,7 +700,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const kept = new Set<string>();
     for (const item of store.pending(id, true)) {
       const key = item.messageId;
-      if (readItemHoldReasons(item).includes('restart')) kept.add(key);
+      if (!old.has(key)) kept.add(key);
       else if (unsent.has(key)) store.acknowledge(id, key);
       else if (!store.receipts.withdraw(id, key)) throw new Error('队列已变更');
     }
@@ -954,7 +963,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     let blocked: Array<{ attempt: string; item: EngineQueueItem }>;
     try { blocked = this.store.receipts.blocked(sessionId); }
     catch (error) {
-      if (!isolated || !(error instanceof SyntaxError)) throw error;
+      if (!isolated || !(error instanceof SyntaxError || error instanceof DamagedRecord)) throw error;
       // 未决组本身损坏时，不把组内其余原件误报为普通待投。
       blocked = [];
     }
@@ -1352,8 +1361,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return importQueues(queuesDir, options, this.store, this.logger, this.now, withHoldReasons);
   }
 
-  migrateLegacySends() {
-    return migrateSends(this.store, this.logger, m => {
+  migrateLegacySends(isolate: (id: string, error: unknown) => void = (_, error) => { throw error; }) {
+    return migrateSends(this.store, isolate, m => {
       const id = m.sessionId;
       const original = m.opening!;
       const record = this.store.get(id);
