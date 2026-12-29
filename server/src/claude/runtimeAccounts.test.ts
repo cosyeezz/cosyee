@@ -198,7 +198,10 @@ it('升级核验中不改用其他委派账号，发送可重试，恢复等待�
     sessionAccountState: () => ({ id: 'old', missing: false }), directoryReady: deps.directoryReady });
   try {
     expect(accountCandidates('claude', { deps })).toEqual([]);
-    await expect(manager['sendInternal']('old', dir, 'test', { model: 'sonnet', effort: 'medium' })).rejects.toThrow(/正在核验.*重试/);
+    const failure = await manager['sendInternal']('old', dir, 'test', { model: 'sonnet', effort: 'medium' })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).toMatchObject({ status: 409, message: expect.stringMatching(/正在核验.*重试/) });
     const done = vi.fn();
     const resume = manager.coordinator.recovery.resumeSession('old', 'deliver-only', 'restart', { cwd: dir }).then(done);
     await new Promise(resolve => setImmediate(resolve));
