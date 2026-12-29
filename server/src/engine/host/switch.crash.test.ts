@@ -119,6 +119,12 @@ it('有回合在跑、有排队：停下换号，续跑后按原序发排队消�
   await settled(h, B);
 });
 
+async function snapshot(copy: Promise<string>, result: ReturnType<typeof swap>) {
+  const dir = await Promise.race([copy, result.then(() => null)]);
+  expect(dir, '换号结束前未到达断电点').not.toBeNull();
+  return dir!;
+}
+
 it.each([
   ['换号暂扣已落库、意图还未记下', 'intent', 1, true, A],
   ['意图刚记下', 'intent', 1, false, A],
@@ -131,11 +137,11 @@ it.each([
   const h = await busy();
   const copy = at === 'bind' ? f.crashAt(h.sessionStore, 'bind', { before, nth })
     : at === 'resume' ? f.crashAt(h.manager.coordinator.recovery, 'resumeSession', { before, nth }) : f.crashAt(h.store, at, { before, nth });
-  void swap(h);
-  const home = await copy;
+  const home = await snapshot(copy, swap(h));
   await h.close();
   f.keep(2);
   const next = f.boot(home);
+  if (at === 'intent' && nth === 2 && !before) expect(next.store.intents('switch', SID)[0]?.step).toBe('migrate');
   next.recover();
   await settled(next, to);
 });
@@ -146,7 +152,7 @@ it('换号失败要退回时断电：重启后仍在原账号，续跑一次', a
   h.sessionStore.bind = (id, input) => { if (input.accountId === B) throw new Error('写不进去'); bind(id, input); };
   const copy = f.crashAt(h.store, 'intent', { nth: 3 });
   const result = swap(h);
-  const home = await copy;
+  const home = await snapshot(copy, result);
   expect(await result).toMatchObject({ ok: false, code: 409 });
   expect([account(h), bound(h)]).toEqual([A, A]);
   await h.close();
@@ -155,6 +161,36 @@ it('换号失败要退回时断电：重启后仍在原账号，续跑一次', a
   expect(next.store.intents('switch', SID)[0]!.step).toBe('rollback');
   next.recover();
   await settled(next, account(next));
+});
+
+it.each(['引擎行', '会话绑定'])('排空已解除后销意图失败，%s回滚又失败，仍暂扣会话等待核对', async failed => {
+  const h = await hello();
+  h.sessionStore.bind(SID, { engine: 'claude', accountId: A });
+  const coordinator = h.manager.coordinator;
+  let released = false;
+  vi.spyOn(h.store, 'finishIntent').mockImplementationOnce(() => {
+    released = !coordinator.isDraining(SID);
+    throw new Error('销意图失败');
+  });
+  if (failed === '引擎行') {
+    const move = h.dual.switchAccount.bind(h.dual);
+    vi.spyOn(h.dual, 'switchAccount').mockImplementation((id, from, to, recorded) => {
+      if (to === A) throw new Error('引擎行还原失败');
+      return move(id, from, to, recorded);
+    });
+  } else {
+    const bind = h.sessionStore.bind.bind(h.sessionStore);
+    h.sessionStore.bind = (id, input) => {
+      if (input.accountId === A) throw new Error('绑定还原失败');
+      bind(id, input);
+    };
+  }
+  expect(await swap(h)).toMatchObject({ ok: false, code: 409, error: expect.stringContaining('已暂停会话') });
+  expect(released).toBe(true);
+  expect([account(h), bound(h)]).toEqual([failed === '引擎行' ? B : A, B]);
+  expect(h.store.intents('switch', SID)[0]?.step).toBe('rollback');
+  expect(h.dual.local.mailbox.holdReasons(SID)).toContain('switch');
+  expect(coordinator.isDraining(SID)).toBe(true);
 });
 
 it('换号失败：留在原账号，停下的回合不续跑，排队消息照常发出', async () => {
