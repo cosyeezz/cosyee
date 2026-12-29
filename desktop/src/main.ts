@@ -15,6 +15,7 @@ import path from 'node:path';
 import { BrowserWindow, Menu, Tray, app, clipboard, dialog, ipcMain, nativeImage, session, shell, utilityProcess } from 'electron';
 import type { IpcMainInvokeEvent, NativeImage, UtilityProcess } from 'electron';
 import { type Config, DEFAULT_HOST, DEFAULT_PORT, isLoopback, loadConfig, newToken, saveConfig, validate } from './config';
+import { parseTrial, stripTrialEnv, validateTrial } from '../../shared/src/hubTrialGate';
 
 const TOKEN_HEADER = 'x-cosyee-token';
 
@@ -29,6 +30,27 @@ const devUrl = `http://127.0.0.1:${Number(process.env.COSYEE_WEB_PORT) || 5273}/
 const devApi = `http://127.0.0.1:${Number(process.env.COSYEE_PORT) || 7878}`;
 
 app.setName('Cosyee');
+
+function readTrial() {
+  const text = process.env.COSYEE_HUB_TRIAL;
+  stripTrialEnv(process.env);
+  if (text === undefined || isDev) return;
+  const userData = app.getPath('userData');
+  const parsed = parseTrial(text, { packaged: app.isPackaged, dev: isDev, userData });
+  // 启动器另设的常规数据根也不能作为试用目录。
+  if (process.env.COSYEE_HOME) validateTrial(parsed.trial, {
+    packaged: app.isPackaged, dev: isDev, userData: process.env.COSYEE_HOME,
+    host: DEFAULT_HOST, authToken: parsed.token,
+  });
+  const dir = parsed.trial.dataRoot;
+  const profile = fs.mkdtempSync(path.join(dir, 'desktop-'));
+  app.setPath('userData', profile);
+  app.setPath('sessionData', profile);
+  app.setAppLogsPath(profile);
+  const dataRoot = fs.mkdtempSync(path.join(dir, 'server-'));
+  return { token: parsed.token, trial: { ...parsed.trial, dataRoot }, userData };
+}
+const trialStart = readTrial();
 
 // ───────────── 日志 ─────────────
 
@@ -163,11 +185,17 @@ function startBackend(host: string, wantPort: number): Promise<number> {
   return new Promise<number>((resolve, reject) => {
     const entry = serverEntry();
     if (!fs.existsSync(entry)) return reject(new BackendError(`找不到后端文件: ${entry}`));
+    const env = { ...process.env };
+    stripTrialEnv(env);
+    const trial = trialStart && validateTrial(trialStart.trial, {
+      packaged: app.isPackaged, dev: isDev, userData: trialStart.userData, host, authToken: cfg.token,
+    });
+    if (trial) env.COSYEE_HOME = trial.dataRoot;
     const p = utilityProcess.fork(entry, [], {
       serviceName: 'Cosyee Server',
       stdio: 'pipe',
       // 令牌不放环境变量（会被 claude 子进程继承），启动后通过消息传递
-      env: { ...process.env } as Record<string, string>,
+      env: env as Record<string, string>,
     });
     child = p;
     let settled = false;
@@ -197,7 +225,8 @@ function startBackend(host: string, wantPort: number): Promise<number> {
       if (intentional.has(p)) return;
       if (quitState === 'idle' || quitState === 'confirming') void onBackendCrashed(code);
     });
-    p.postMessage({ type: 'init', token: cfg.token, webDist: webDist(), host, port: wantPort });
+    p.postMessage({ type: 'init', token: cfg.token, webDist: webDist(), host, port: wantPort,
+      ...(trial && { trial, regularUserData: trialStart!.userData, packaged: app.isPackaged }) });
   });
 }
 
@@ -588,6 +617,7 @@ let applying = false;
 /** 保存新配置并重启后端。regen = 同时重新生成令牌（旧链接作废）。 */
 async function applySettings(host: unknown, portIn: unknown, regen: boolean): Promise<ApplyResult> {
   if (isDev) return { ok: false, error: '开发模式下后端由 npm run dev:desktop 管理，请改 COSYEE_PORT 环境变量。' };
+  if (trialStart) return { ok: false, error: '隔离试用期间不能修改连接设置。' };
   const bad = validate(host, portIn);
   if (bad) return { ok: false, error: bad };
   if (applying) return { ok: false, error: '正在应用上一次设置，请稍候。' };
@@ -719,6 +749,11 @@ if (!app.requestSingleInstanceLock()) {
       }
       win = createWindow();
       await win.loadURL(baseUrl()).catch((e) => log('loadURL 失败', String(e)));
+      return;
+    }
+    if (trialStart) {
+      cfg = { host: DEFAULT_HOST, port: 0, token: trialStart.token };
+      await startup();
       return;
     }
     cfgFile = path.join(app.getPath('userData'), 'config.json');

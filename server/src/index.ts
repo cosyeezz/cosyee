@@ -1,5 +1,6 @@
 // 入口：启动服务、打印访问地址、处理退出信号。接口约定见 shared/src/protocol.ts。
 // 源码运行（npm run dev / npm start）和独立服务端包（server/scripts/bundle.mjs 打出的 server.mjs）共用这个入口。
+import './stripTrialEnv.js';
 import os from 'node:os';
 import { TAILSCALE_MODE, devPort, setTailscaleNames, tailscaleAddrs } from './security.js';
 import { runComponentsCli } from './components/cli.js';

@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createPiAdapter } from '../adapters/pi/index.js';
 import { RuntimeGate } from '../runtime/index.js';
+import { HubChannelRegistry } from '../../hub/channelRegistry.js';
+import { DualApplication } from './application.js';
 import { createAppTools } from './appTools.js';
 import { createLocalDualRuntime, type LocalDualOptions } from './assemble.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
@@ -317,4 +319,54 @@ it('引擎打不开时占住全部委派后端并说明原因，不落到旧后�
     expect(table[type]!.available()).toBe(false);
     expect(table[type]!.availability?.()).toEqual({ ok: false, reason: '引擎库打不开' });
   }
+});
+
+it.each(['absent', 'ordinary', 'unknown', 'denied', 'protected', 'missing-current', 'foreign-registry'] as const)('DualApplication 普通主会话身份边界：%s', async mode => {
+  const { options } = fixture();
+  const cwd = mkdtempSync(join(tmpdir(), 'cosyee-identity-'));
+  const accounts = { list: () => ({ list: [{ id: 'worker', label: 'local', loggedIn: true }] }), accountFor: () => ({ dir: cwd }) };
+  let current = true;
+  const trusted = new HubChannelRegistry(), foreign = new HubChannelRegistry();
+  const ownsHubRegistry = vi.fn((registry: HubChannelRegistry) => registry === trusted);
+  const resolve = vi.fn(() => mode === 'ordinary' ? { kind: 'ordinary' as const, current: () => current }
+    : mode === 'foreign-registry' ? { kind: 'owner', registry: foreign, retired: new AbortController().signal, begin: vi.fn() }
+    : mode === 'missing-current' ? { kind: 'ordinary' as const }
+    : mode === 'denied' ? { kind: 'denied' as const } : undefined);
+  const dual = new DualApplication(() => ({ ...options, routing: undefined, ownsHubRegistry,
+    ...(mode === 'protected' ? { isHubProtected: (id: string) => id === 'identity-test' }
+      : mode !== 'absent' && { executionHost: { resolve } }),
+    agy: { accounts, watch: () => () => {} },
+  } as unknown as LocalDualOptions));
+  const runtime = dual.open();
+  const open = vi.spyOn(runtime, 'open');
+  try {
+    const runner = dual.create({ engine: 'agy', accountId: 'worker', onNativeId: vi.fn(),
+      onDelivery: vi.fn(), onSendFailed: vi.fn(), deny: () => [],
+      init: { sessionId: 'identity-test', account: { id: 'worker', dir: cwd }, cwd, isNew: true,
+        config: { model: 'offline', effort: 'medium', permissionMode: 'auto' },
+        hooks: { onEvent: vi.fn(), onStatus: vi.fn(), onSettings: vi.fn(), onTurnEnd: vi.fn(), onExit: vi.fn() } },
+    });
+    if (mode === 'absent' || mode === 'ordinary') {
+      await runner.initInfo!();
+      const context = open.mock.calls[0][0];
+      expect(context).toMatchObject({ hub: undefined, hubRoleTools: undefined });
+      expect((await open.mock.results[0].value).sessionId).toBe('identity-test');
+      const request = testResourceRequest({ type: 'agy', sessionId: 'identity-test', accountId: 'worker',
+        cwd, kind: 'chat', ephemeral: false, unattended: false });
+      request.spec.policy.discovery = { skills: false, externalMcp: false, accountConfig: false };
+      const { resources } = await runtime.registry.resources.resolve(request);
+      expect(resources.cosyeeTools.some(tool => tool.name.startsWith('hub_'))).toBe(false);
+      if (mode === 'ordinary') {
+        current = false;
+        await expect(runtime.registry.resources.resolve(request)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+        current = true;
+        await expect(runtime.registry.resources.resolve(request)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+      }
+    } else {
+      await expect(runner.initInfo!()).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+      expect(runtime.registry.localSession('identity-test')).toBeUndefined();
+    }
+    if (mode === 'foreign-registry') expect(ownsHubRegistry).toHaveBeenCalledWith(foreign);
+    expect(resolve).toHaveBeenCalledTimes(mode === 'absent' || mode === 'protected' ? 0 : 1);
+  } finally { open.mockRestore(); await dual.dispose(); }
 });

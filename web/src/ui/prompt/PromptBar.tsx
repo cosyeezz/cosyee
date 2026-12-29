@@ -1,19 +1,15 @@
-// 输入框上方的意图确认 / 计划审批操作条：顶沿细进度线 + 倒计时（点击定位到流内块）+ 暂停/继续 + 主操作；
-// 计划审批另有「选择账号 ▾」「新会话执行」（窄屏下「选择账号」收进「更多」下拉菜单）；
+// 输入框上方的意图确认操作条。
 // 「倒计时时长 ▾」就地改秒数：全局记住，当前卡按新秒数从头计时。
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { PendingPrompt, PromptReply } from '@cosyee/shared';
-import { SwitchAccountDialog } from '../header/SwitchAccountDialog';
 import { Icon } from '../icons/Icon';
 import {
   Button,
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuTrigger,
 } from '../kit';
-import type { PlanAccountMenu } from './PromptPanel';
 import './PromptBar.css';
 
 export type InlinePrompt = Extract<PendingPrompt, { kind: 'intent' | 'plan' }>;
@@ -28,14 +24,6 @@ export interface PromptBarProps {
   onPauseToggle?: (id: string, paused: boolean) => void;
   /** 点击左侧标签，定位到会话流里对应的块 */
   onLocate?: (prompt: InlinePrompt) => void;
-  /** 计划「新会话执行」 */
-  onHandoff?: (id: string, account?: string) => Promise<void>;
-  /** 计划「选择账号」菜单数据 */
-  accountMenu?: PlanAccountMenu;
-  /** 计划「所选账号 → 当前窗口批准」 */
-  onSwitchApprove?: (id: string, account: string) => Promise<void>;
-  /** 卡片自身要求暂停倒计时（选账号 / 换账号执行中） */
-  onCardHold?: (hold: boolean) => void;
   /** 改倒计时时长（秒，0 = 不自动）：全局记住，当前卡从头计时 */
   onRetime?: (prompt: InlinePrompt, seconds: number) => void;
 }
@@ -73,95 +61,29 @@ function useBarRemaining(seconds: number, deadline: number | null | undefined, f
   return s;
 }
 
-export function PromptBar({
+export function PromptBar(props: PromptBarProps) {
+  // 兼容旧数据和预览调用方，计划不能挂载计时器或操作控件。
+  if (props.prompt.kind !== 'intent') return null;
+  return <IntentBar {...props} prompt={props.prompt} />;
+}
+
+function IntentBar({
   prompt,
   more = 0,
   onReply,
   onPauseToggle,
   onLocate,
-  onHandoff,
-  accountMenu,
-  onSwitchApprove,
-  onCardHold,
   onRetime,
-}: PromptBarProps) {
-  const isIntent = prompt.kind === 'intent';
-  const stale = prompt.kind === 'plan' && !!prompt.stale;
-  const total = stale ? 0 : (prompt.seconds ?? 0);
+}: PromptBarProps & { prompt: Extract<InlinePrompt, { kind: 'intent' }> }) {
+  const total = prompt.seconds;
   const timed = total > 0;
   const paused = !!prompt.paused;
 
-  // 计划专属状态：选账号、新会话执行 / 换账号批准中、错误信息
-  const [handing, setHanding] = useState<'handoff' | 'switch' | null>(null);
-  const [error, setError] = useState('');
-  const [picked, setPicked] = useState<string | null>(null);
-  const [pickOpen, setPickOpen] = useState(false);
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => { alive.current = false; };
-  }, []);
-  // 换到另一个 prompt 时重置计划操作状态
-  useEffect(() => {
-    setHanding(null);
-    setError('');
-    setPicked(null);
-    setPickOpen(false);
-  }, [prompt.id]);
-
-  const busy = handing !== null;
-  const cardHold = !isIntent && (busy || pickOpen);
-  useEffect(() => {
-    if (!timed) return;
-    onCardHold?.(cardHold);
-  }, [cardHold, timed, onCardHold]);
-  useEffect(() => () => onCardHold?.(false), [onCardHold]);
-
-  const frozen = paused || !!prompt.held || cardHold;
+  const frozen = paused || !!prompt.held;
   const left = useBarRemaining(total, prompt.deadline, frozen, prompt.remainingMs);
   const pct = timed ? Math.max(0, Math.min(100, (left / total) * 100)) : 0;
-  const verb = isIntent ? '自动确认' : '自动批准';
-
-  const run = (kind: 'handoff' | 'switch', fail: string, task: () => Promise<void>) => {
-    if (handing) return;
-    setHanding(kind);
-    setError('');
-    task().then(
-      () => { if (alive.current) setHanding(null); },
-      (e: unknown) => {
-        if (!alive.current) return;
-        setHanding(null);
-        setError(`${fail}：${e instanceof Error ? e.message : String(e)}`);
-      },
-    );
-  };
-
-  const handoff = () => {
-    if (!onHandoff) return;
-    run('handoff', '新会话执行失败', () => (picked ? onHandoff(prompt.id, picked) : onHandoff(prompt.id)));
-  };
-
-  const confirm = () => {
-    if (isIntent) {
-      onReply(prompt.id, { kind: 'intentConfirm' });
-    } else if (picked && onSwitchApprove) {
-      run('switch', '换账号执行失败', () => onSwitchApprove(prompt.id, picked));
-    } else {
-      onReply(prompt.id, { kind: 'approve' });
-    }
-  };
-
-  const canPick = !isIntent && !!accountMenu && accountMenu.targets.length > 0 && !!onHandoff && !!onSwitchApprove;
-  const pickedLabel = picked ? accountMenu?.targets.find((t) => t.id === picked)?.label ?? null : null;
-  const openPick = () => {
-    if (handing) return;
-    accountMenu?.onOpen();
-    setPickOpen(true);
-  };
-
-  const timeText = stale
-    ? '重启前未确认，不会自动批准'
-    : !timed
+  const verb = '自动确认';
+  const timeText = !timed
       ? `不会${verb}`
       : frozen
         ? `已暂停 · 剩 ${fmtClock(left)}`
@@ -172,7 +94,7 @@ export function PromptBar({
       <div
         className={`cz-prompt-bar${frozen && timed ? ' is-paused' : ''}`}
         role="region"
-        aria-label={isIntent ? '意图确认操作' : '计划审批操作'}
+        aria-label="意图确认操作"
       >
         {timed && (
           <span className="cz-prompt-bar__track" aria-hidden="true">
@@ -186,37 +108,36 @@ export function PromptBar({
           disabled={!onLocate}
           title={onLocate ? '定位到会话里的内容' : undefined}
         >
-          <span className="cz-prompt-bar__kind">{isIntent ? '意图确认' : '计划审批'}</span>
+          <span className="cz-prompt-bar__kind">意图确认</span>
           <span className="cz-prompt-bar__time" role="timer" aria-live="off">
             {timeText}
           </span>
           {more > 0 && <span className="cz-prompt-bar__more">· 还有 {more} 个</span>}
         </button>
         <span className="cz-prompt-bar__acts">
-          {!stale && onRetime && (
+          {onRetime && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"
                   size="sm"
                   className="cz-prompt-bar__span"
-                  disabled={busy}
-                  title={`${isIntent ? '意图确认' : '计划批准'}倒计时时长，改后所有会话都按这个时长`}
-                  aria-label={`${isIntent ? '意图确认' : '计划批准'}倒计时时长：${fmtSpan(total)}`}
+                  title="意图确认倒计时时长，改后所有会话都按这个时长"
+                  aria-label={`意图确认倒计时时长：${fmtSpan(total)}`}
                 >
                   <Icon name="hourglass" size={14} />
                   {fmtSpan(total)}
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="cz-prompt-bar__span-menu">
-                <div className="cz-prompt-bar__span-head">{isIntent ? '意图确认' : '计划批准'}倒计时 · 全局</div>
+                <div className="cz-prompt-bar__span-head">意图确认倒计时 · 全局</div>
                 {(RETIME_PRESETS.includes(total) ? RETIME_PRESETS : [...RETIME_PRESETS, total].sort((a, b) => a - b)).map((s) => (
                   <DropdownMenuCheckboxItem
                     key={s}
                     checked={s === total}
                     onSelect={() => { if (s !== total) onRetime(prompt, s); }}
                   >
-                    {s === 0 ? `不自动${isIntent ? '确认' : '批准'}` : fmtSpan(s)}
+                    {s === 0 ? '不自动确认' : fmtSpan(s)}
                   </DropdownMenuCheckboxItem>
                 ))}
               </DropdownMenuContent>
@@ -226,7 +147,6 @@ export function PromptBar({
             <Button
               variant="ghost"
               size="sm"
-              disabled={busy}
               aria-pressed={paused}
               onClick={() => onPauseToggle(prompt.id, !paused)}
               title={paused ? '从剩余时间继续倒计时' : '暂停倒计时，不会自动执行'}
@@ -234,81 +154,23 @@ export function PromptBar({
               {paused ? '继续' : '暂停'}
             </Button>
           )}
-          {canPick && (
-            <>
-              <Button
-                size="sm"
-                className="cz-prompt-bar__acct"
-                disabled={busy}
-                aria-haspopup="dialog"
-                title={pickedLabel ? `执行账号：${pickedLabel}，点按更换` : '选择计划执行的账号；不选则用当前账号'}
-                onClick={openPick}
-              >
-                {pickedLabel ? `账号：${pickedLabel} ▾` : '选择账号 ▾'}
-              </Button>
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button size="sm" variant="ghost" className="cz-prompt-bar__more-btn" disabled={busy} aria-label="更多计划操作">
-                    更多
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={openPick}>
-                    {pickedLabel ? `账号：${pickedLabel}（更换）` : '选择账号'}
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </>
-          )}
-          {!isIntent && onHandoff && (
-            <Button
-              size="sm"
-              disabled={busy}
-              loading={handing === 'handoff'}
-              title={picked ? '用所选账号在新会话里按计划执行，当前会话保留' : '在新会话里按计划执行，当前会话保留'}
-              onClick={handoff}
-            >
-              新会话执行
-            </Button>
-          )}
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={busy}
-            loading={handing === 'switch'}
-            title={!isIntent && picked ? '切到所选账号并固定，再批准执行' : undefined}
-            onClick={confirm}
-          >
-            {isIntent ? '对，继续' : '批准并执行'}
+          <Button variant="primary" size="sm" onClick={() => onReply(prompt.id, { kind: 'intentConfirm' })}>
+            对，继续
           </Button>
         </span>
-        {error && <div className="cz-prompt-bar__error" role="alert">{error}</div>}
       </div>
-      {pickOpen && accountMenu && (
-        <SwitchAccountDialog
-          pickOnly
-          from={accountMenu.from}
-          targets={accountMenu.targets}
-          initial={picked}
-          running={false}
-          onRefreshQuota={accountMenu.onRefresh}
-          onConfirm={(r) => setPicked(r.account)}
-          onClose={() => setPickOpen(false)}
-        />
-      )}
     </div>
   );
 }
 
-/** 倒计时是否应由前端自动发 hold（不含手动暂停）：compact 随打字暂停；intent / plan 不随打字暂停，卡内操作、引用和划词回复会暂停。 */
+/** compact 随打字暂停；意图确认随引用和划词回复暂停。 */
 export function wantPromptAutoHold(
   kind: PendingPrompt['kind'] | undefined,
   composerEmpty: boolean,
-  cardHold: boolean,
   hasQuotes = false,
   selectionReplyOpen = false,
 ): boolean {
   if (kind === 'compact') return !composerEmpty;
-  if (kind === 'intent' || kind === 'plan') return cardHold || hasQuotes || selectionReplyOpen;
+  if (kind === 'intent') return hasQuotes || selectionReplyOpen;
   return false;
 }

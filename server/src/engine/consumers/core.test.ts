@@ -200,74 +200,46 @@ it('assistantText 只提取顶层文本增量与助手全文', () => {
 it('SessionCards 同步请求、计时器、hold/retime、回复校验与取消', async () => {
   const { binding } = await setup();
   const changed = vi.fn();
-  const approved = vi.fn();
   const cards = new SessionCards(binding.session, changed, {
     countdown: () => ({ intentSeconds: 20, planSeconds: 15 }),
-    onApproved: approved,
   });
   const question: EngineRequest = {
     kind: 'question', requestId: 'q1', at: 1,
     questions: [{ question: '问', options: [{ label: 'A' }] }],
   };
-  const plan: EngineRequest = {
-    kind: 'plan', requestId: 'p1', plan: '# 计划', at: 2,
-  };
+  const plan: EngineRequest = { kind: 'plan', requestId: 'p1', plan: '# 计划', at: 2 };
   cards.sync([question, plan]);
-  const list = cards.list();
-  expect(list.find((p) => p.id === 'q1')).toMatchObject({ kind: 'question' });
-  const planPrompt = list.find((p) => p.id === 'p1') as Extract<PendingPrompt, { kind: 'plan' }>;
-  expect(planPrompt).toMatchObject({ seconds: 15, held: false, paused: false });
-  expect(planPrompt.deadline).toBeGreaterThan(Date.now());
-  // 同 kind/同 stale 的同步保留原计时器 (deadline 不变)
-  const deadline = planPrompt.deadline;
-  cards.sync([question, plan]);
-  expect((cards.list().find((p) => p.id === 'p1') as any).deadline).toBe(deadline);
-  // 手动 hold / retime / 非法 retime
-  expect(cards.hold('p1', true, true)).toBe(true);
-  expect(cards.list().find((p) => p.id === 'p1')).toMatchObject({ held: true, paused: true, deadline: null });
-  expect(cards.retime('p1', 5)).toBe(false);
-  expect(cards.retime('p1', 20)).toBe(true);
-  expect(cards.list().find((p) => p.id === 'p1')).toMatchObject({ seconds: 20, held: false, paused: false });
+  expect(cards.list()).toMatchObject([{ kind: 'question' }, { kind: 'plan' }]);
   expect(cards.hold('q1', true)).toBe(false);
   expect(cards.retime('q1', 30)).toBe(false);
-  // 回复校验与正常批准
-  expect(await cards.reply('p1', { kind: 'answer', answers: {} })).toEqual({ ok: false, reason: 'invalid' });
   expect(await cards.reply('missing', { kind: 'approve' })).toEqual({ ok: false, reason: 'stale' });
   expect(cards.hold('missing', true)).toBe(false);
-  await binding.session.close().catch(() => {});
-  // 独立新会话测试批准触发 onApproved
-  const f2 = createMockFixture();
-  cleanups.push(() => f2.dispose());
-  const b2 = await openSession(f2.registry, { type: f2.type, cwd: f2.cwd }, 'chat');
-  cleanups.push(() => b2.session.close().catch(() => {}));
-  const cards2 = new SessionCards(b2.session, () => {}, {
-    countdown: () => ({ intentSeconds: 10, planSeconds: 10 }), onApproved: approved,
-  });
-  cards2.sync([{ kind: 'plan', requestId: 'p2', plan: 'p', at: Date.now() }]);
-  vi.spyOn(b2.session, 'reply').mockResolvedValue({ ok: true });
-  expect(await cards2.reply('p2', { kind: 'approve' })).toEqual({ ok: true });
-  expect(approved).toHaveBeenCalledWith('p2', false);
+  const send = vi.spyOn(binding.session, 'reply').mockResolvedValue({ ok: true });
+  expect((await cards.reply('q1', { kind: 'approve' })).ok).toBe(false);
+  expect((await cards.reply('q1', { kind: 'answer', answers: { 问: 'A' } })).ok).toBe(true);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledWith('q1', { kind: 'answer', answers: { 问: 'A' } });
   // intent 卡确认/修正/取消
-  const intentPromise = cards2.intent('理解为这样', 'tool');
-  const intentId = cards2.list().find((p) => p.kind === 'intent')!.id;
-  expect(await cards2.reply(intentId, { kind: 'intentCorrect', text: '改一下' }))
+  const intentPromise = cards.intent('理解为这样', 'tool');
+  const intentId = cards.list().find((p) => p.kind === 'intent')!.id;
+  expect(await cards.reply(intentId, { kind: 'intentCorrect', text: '改一下' }))
     .toEqual({ ok: true });
   expect(await intentPromise).toEqual({ outcome: 'corrected', text: '改一下' });
-  const cancelled = cards2.intent('再理解');
-  cards2.cancel();
+  const cancelled = cards.intent('再理解');
+  cards.cancel();
   expect(await cancelled).toEqual({ outcome: 'cancelled' });
   // compact 卡牌与冲突
-  const compactChoice = cards2.compact({
+  const compactChoice = cards.compact({
     kind: 'compact', id: 'c1', trigger: 'manual', seconds: 10, deadline: null, minutes: null, cost: null, held: false,
   } as any);
-  const cid = cards2.list().find((p) => p.kind === 'compact')!.id;
-  expect(await cards2.reply(cid, { kind: 'compactChoice', choice: 'direct' })).toEqual({ ok: true });
+  const cid = cards.list().find((p) => p.kind === 'compact')!.id;
+  expect(await cards.reply(cid, { kind: 'compactChoice', choice: 'direct' })).toEqual({ ok: true });
   expect(await compactChoice).toBe('direct');
-  void cards2.compact({
+  void cards.compact({
     kind: 'compact', id: 'c2', trigger: 'manual', seconds: 10, deadline: null, minutes: null, cost: null, held: false,
   } as any);
-  expect(() => cards2.sync([{ ...plan, requestId: 'c2' }])).toThrow(/卡片编号重复/);
-  cards2.cancel();
+  expect(() => cards.sync([{ ...plan, requestId: 'c2' }])).toThrow(/卡片编号重复/);
+  cards.cancel();
 });
 
 it('意图卡：手动暂停和卡内暂停互不覆盖，都解除后按剩余时间继续；改成不计时后不超时', async () => {
@@ -302,42 +274,27 @@ it('意图卡：手动暂停和卡内暂停互不覆盖，都解除后按剩余�
   expect(cards.list()).toEqual([]);
 });
 
-it('原本不计时的计划卡设了时间就开始倒数，暂停期间不批准，到点自动批准', async () => {
+it.each([false, true])('计划请求只读，旧计时、改时和迟到答复都不放行：stale=%s', async stale => {
   vi.useFakeTimers();
   const { binding } = await setup();
-  const approved = vi.fn();
-  const cards = new SessionCards(binding.session, () => {}, {
-    countdown: () => ({ intentSeconds: 10, planSeconds: 0 }), onApproved: approved,
-  });
-  vi.spyOn(binding.session, 'reply').mockResolvedValue({ ok: true });
-  cards.sync([{ kind: 'plan', requestId: 'p1', plan: 'p', at: Date.now() }]);
-  await vi.advanceTimersByTimeAsync(3_600_000);
-  expect(cards.retime('p1', 20)).toBe(true);
-  await vi.advanceTimersByTimeAsync(15_000);
-  cards.hold('p1', true);
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect(approved).not.toHaveBeenCalled();
-  cards.hold('p1', false);
-  await vi.advanceTimersByTimeAsync(4_999);
-  expect(approved).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1);
-  expect(approved).toHaveBeenCalledWith('p1', true);
-});
-
-it('SessionCards 计划卡倒计时到点自动批准', async () => {
-  vi.useFakeTimers();
-  const { binding } = await setup();
-  const approved = vi.fn();
+  const send = vi.spyOn(binding.session, 'reply').mockResolvedValue({ ok: true });
   const cards = new SessionCards(binding.session, () => {}, {
     countdown: () => ({ intentSeconds: 10, planSeconds: 10 }),
-    onApproved: approved,
   });
-  cards.sync([{ kind: 'plan', requestId: 'p1', plan: 'p', at: Date.now() }]);
-  vi.spyOn(binding.session, 'reply').mockResolvedValue({ ok: true });
-  await vi.advanceTimersByTimeAsync(10_000);
-  await vi.runAllTimersAsync();
-  expect(approved).toHaveBeenCalledWith('p1', true);
-  expect(cards.list()).toEqual([]);
+  const request = { kind: 'plan' as const, requestId: 'p', plan: '原文', at: 1, stale };
+  const before = vi.getTimerCount();
+  cards.sync([request]);
+  cards.sync([request]);
+  expect(vi.getTimerCount()).toBe(before);
+  expect(cards.hold('p', false, true)).toBe(false);
+  expect(cards.retime('p', 20)).toBe(false);
+  await vi.advanceTimersByTimeAsync(60_000);
+  for (const reply of [{ kind: 'approve' }, { kind: 'revise', feedback: '改' }, { kind: 'skip' }] as const) {
+    expect(cards.accepts('p', reply)).toBe(false);
+    expect((await cards.reply('p', reply)).ok).toBe(false);
+  }
+  expect(send).not.toHaveBeenCalled();
+  expect(cards.list()).toEqual([{ id: 'p', kind: 'plan', plan: '原文', at: 1, stale }]);
 });
 
 it('stale 计划卡不启动倒计时；sync 移除已关闭请求', async () => {

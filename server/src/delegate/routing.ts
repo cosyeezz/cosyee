@@ -482,6 +482,8 @@ export class DelegateRouting {
     note: string;
   }> {
     const { job, ctx, runner, backendId, group, fromAccountId, toAccountId, rec, reasonLabel, originalPrompt, currentPrompt, preservePrompt } = params;
+    // 管家委派没有跨账号迁移授权；不复制会话或按回退提示另建会话。
+    if (ctx.assignment) throw new Error('管家委派不能切换账号');
     this.checkUse(job, backendId, fromAccountId);
     this.holdTarget(job, backendId, toAccountId, group);
     if (rec?.sessionId && isDelegateBackendId(backendId)) {

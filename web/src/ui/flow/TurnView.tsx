@@ -154,7 +154,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
   const { focusTool, planHandoffs, planBrief, pendingPrompts } = useFlowMeta();
   const promptSteps = useMemo(() => turn.steps.filter(isPromptToolStep), [turn.steps]);
   const hasPendingPrompt = useMemo(
-    () => !!pendingPrompts?.size && promptSteps.some((s) => pendingPrompts.has(s.id)),
+    () => !!pendingPrompts?.size && promptSteps.some((s) => pendingPrompts.get(s.id)?.kind === 'intent'),
     [pendingPrompts, promptSteps],
   );
   const [expanded, setExpanded] = useState(() => hasPendingPrompt);

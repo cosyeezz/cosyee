@@ -1,14 +1,18 @@
 // 管家输入框：磨砂胶囊。左下角选「发给谁」：自动匹配 / 回复某个任务 / 在某个工作空间新建。
 // onSend 不传时（前台未接入）不可发送，也不显示发送目标。
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon';
 import { IconButton, Popover, PopoverContent, PopoverTrigger, StatusDot } from '../kit';
-import { dotProps, sortItems, type HubItem, type SendTarget, type Workspace } from './types';
+import { afterAccepted, canSupplement, dotProps, sortItems, type HubItem, type HubSubmission, type SendTarget, type Workspace } from './types';
 
 const AUTO: SendTarget = { kind: 'auto' };
 
 export interface HubComposerProps {
-  onSend?: (text: string, target: SendTarget) => void;
+  onSend?: (text: string, target: SendTarget) => HubSubmission;
+  live?: boolean;
+  busy?: boolean;
+  error?: string;
+  failedText?: string;
   target?: SendTarget;
   onTarget?: (t: SendTarget) => void;
   items?: readonly HubItem[];
@@ -16,27 +20,28 @@ export interface HubComposerProps {
   onManageWorkspaces?: () => void;
 }
 
-function TargetPicker({ target, items, workspaces, onTarget, onManageWorkspaces }: Required<Pick<HubComposerProps, 'target' | 'items' | 'workspaces' | 'onTarget'>> & Pick<HubComposerProps, 'onManageWorkspaces'>) {
+function TargetPicker({ live, busy, target, items, workspaces, onTarget, onManageWorkspaces }: Required<Pick<HubComposerProps, 'target' | 'items' | 'workspaces' | 'onTarget'>> & Pick<HubComposerProps, 'onManageWorkspaces' | 'live' | 'busy'>) {
   const [open, setOpen] = useState(false);
   const pick = (t: SendTarget) => { onTarget(t); setOpen(false); };
   const task = target.kind === 'task' ? items.find((i) => i.id === target.itemId) : undefined;
-  const ws = target.kind === 'new' ? workspaces.find((w) => w.id === target.workspaceId) : undefined;
+  const ws = target.kind === 'new' ? workspaces.find((w) => w.id === target.workspaceId && !w.disabled) : undefined;
+  const autoLabel = live ? '问答' : '自动匹配';
   const usable = workspaces.filter((w) => !w.disabled);
   return (
     <div className="cz-hub-target">
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
-          <button type="button" className={`cz-hub-target__pick${target.kind === 'auto' ? '' : ' is-set'}`} aria-label="发给谁">
+          <button type="button" className={`cz-hub-target__pick${target.kind === 'auto' ? '' : ' is-set'}`} aria-label="发给谁" disabled={busy}>
             <Icon name={task ? 'reply' : ws ? 'plus' : 'funnel'} size={13} />
-            <span>{task ? `回复 #${task.id} ${task.title}` : ws ? `新建任务 · ${ws.name}` : '自动匹配'}</span>
+            <span>{task ? `回复 #${task.id} ${task.title}` : ws ? `新建任务 · ${ws.name}` : target.kind === 'auto' ? autoLabel : '目标不可用'}</span>
             <Icon name="chevron-down" size={12} />
           </button>
         </PopoverTrigger>
         <PopoverContent className="cz-hub-pick" side="top" align="start" sideOffset={8}>
           <button type="button" className="cz-hub-pick__row" aria-pressed={target.kind === 'auto'} onClick={() => pick(AUTO)}>
             <Icon name="funnel" size={13} />
-            <span className="cz-hub-pick__name">自动匹配</span>
-            <span className="cz-hub-pick__meta">判断该交给哪个任务</span>
+            <span className="cz-hub-pick__name">{autoLabel}</span>
+            <span className="cz-hub-pick__meta">{live ? '不新建任务' : '判断该交给哪个任务'}</span>
           </button>
           {items.length > 0 && <div className="cz-hub-group__label">回复任务</div>}
           {sortItems(items).slice(0, 6).map((i) => (
@@ -63,30 +68,41 @@ function TargetPicker({ target, items, workspaces, onTarget, onManageWorkspaces 
         </PopoverContent>
       </Popover>
       {target.kind !== 'auto' && (
-        <IconButton aria-label="改回自动匹配" size="sm" onClick={() => onTarget(AUTO)}><Icon name="close" size={12} /></IconButton>
+        <IconButton aria-label={`改回${autoLabel}`} disabled={busy} size="sm" onClick={() => onTarget(AUTO)}><Icon name="close" size={12} /></IconButton>
       )}
     </div>
   );
 }
 
-export function HubComposer({ onSend, target = AUTO, onTarget, items = [], workspaces = [], onManageWorkspaces }: HubComposerProps) {
+export function HubComposer({ live, busy, error, failedText, onSend, target = AUTO, onTarget, items = [], workspaces = [], onManageWorkspaces }: HubComposerProps) {
   const [text, setText] = useState('');
   const input = useRef<HTMLTextAreaElement>(null);
   const ready = !!onSend;
+  const targets = useMemo(() => live ? items.filter(canSupplement) : items, [live, items]);
+  const unavailable = target.kind === 'new' ? !workspaces.some(w => w.id === target.workspaceId && !w.disabled)
+    : target.kind === 'task' && !targets.some(i => i.id === target.itemId);
   const send = () => {
-    const t = text.trim();
-    if (!t || !onSend) return;
-    onSend(t, target);
-    setText('');
+    if (busy || unavailable || !text.trim() || !onSend) return;
+    afterAccepted(onSend(text, target), () => {
+      setText('');
+      onTarget?.(AUTO);
+    });
   };
   // 从列表点「回复」、从弹层选好目标后，直接可以打字
   const auto = target.kind === 'auto';
   useEffect(() => {
     if (!auto) input.current?.focus({ preventScroll: true });
   }, [auto, target]);
-  const placeholder = !ready ? '管家尚未接入' : target.kind === 'task' ? '直接回复这个任务…' : target.kind === 'new' ? '要做什么…' : '交代一件事，或者接着说…';
+  const placeholder = !ready ? (live ? '等待读取管家…' : '管家尚未接入') : target.kind === 'task' ? '直接回复这个任务…' : target.kind === 'new' ? '要做什么…' : live ? '直接提问，或从左下角选择工作空间新建任务…' : '交代一件事，或者接着说…';
   return (
     <div className="cz-hub-composer">
+      {error && <div className="cz-hub-notice is-warn" role="alert"><Icon name="alert" size={13} />{error}</div>}
+      {error && failedText && failedText !== text && (
+        <details className="cz-hub-composer__hint">
+          <summary>查看上次提交的原文</summary>
+          <textarea className="cz-hub-composer__input" readOnly aria-label="上次提交的原文" value={failedText} />
+        </details>
+      )}
       <textarea
         ref={input}
         className="cz-hub-composer__input"
@@ -95,6 +111,7 @@ export function HubComposer({ onSend, target = AUTO, onTarget, items = [], works
         placeholder={placeholder}
         aria-label="交代一件事"
         disabled={!ready}
+        readOnly={busy}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -105,10 +122,10 @@ export function HubComposer({ onSend, target = AUTO, onTarget, items = [], works
       />
       <div className="cz-hub-composer__bar">
         {ready && onTarget && (
-          <TargetPicker target={target} items={items} workspaces={workspaces} onTarget={onTarget} onManageWorkspaces={onManageWorkspaces} />
+          <TargetPicker live={live} busy={busy} target={target} items={targets} workspaces={workspaces} onTarget={onTarget} onManageWorkspaces={onManageWorkspaces} />
         )}
         <span className="cz-hub-grow" />
-        <IconButton aria-label="发送" size="md" variant="neutral" className="cz-hub-send" onClick={send} disabled={!ready || !text.trim()}>
+        <IconButton aria-label="发送" size="md" variant="neutral" className="cz-hub-send" onClick={send} disabled={!ready || busy || unavailable || !text.trim()}>
           <Icon name="arrow-up" size={15} />
         </IconButton>
       </div>

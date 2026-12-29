@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ServerMsg } from '@cosyee/shared';
-import { STALE_PLAN_APPROVE_TEXT } from '../../claude/manager.js';
 import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { CONFIG, crashFixture, SID, until } from './crashFixture.js';
 
-describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPROVED_NOTE', () => {
+describe('M9：重启后旧计划卡不能续跑', () => {
   let f: ReturnType<typeof crashFixture>;
 
   beforeEach(() => {
@@ -23,7 +22,7 @@ describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPRO
 
     const planCfg = { ...CONFIG, permissionMode: 'plan' as const };
     h.sessionStore.setConfig(SID, planCfg);
-    h.manager['sendInternal'](SID, h.cwd, 'PLANCARD 写方案', planCfg, {
+    await h.manager['sendInternal'](SID, h.cwd, 'PLANCARD 写方案', planCfg, {
       msgId: crypto.randomUUID(),
       mode: 'later',
       isNew: false,
@@ -31,6 +30,9 @@ describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPRO
     await until(() => h.manager['hasPendingPrompt'](SID));
     // 预先放入一条 PLAN_APPROVED_NOTE，验证不重复注入
     h.promptStore.addNote(SID, PLAN_APPROVED_NOTE);
+    // 该用例验证已持久化的 plan 偏好不被旧卡答复改变；快照不能抢在异步写盘前。
+    await h.state.idle();
+    expect(h.sessionStore.configOf(SID)?.permissionMode).toBe('plan');
     const home = f.crash();
     await h.close();
     return home;
@@ -38,13 +40,13 @@ describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPRO
 
   it.each([
     ['未加载会话', false],
-    ['已加载会话（先 startProbe）', true],
-  ] as const)('%s批准旧计划卡：保存配置、运行配置、CLI 模式均为 auto，且只注入一次 PLAN_APPROVED_NOTE', async (_label, preload) => {
+    ['先 startProbe 被旧计划拦截后', true],
+  ] as const)('%s批准旧计划卡：不启动、不切换、不消费卡片', async (_label, preload) => {
     const home = await setupCrashedPlanCard();
-    const mark = f.starts().length;
     const recvMark = f.received().length;
 
     const n = f.boot(home);
+    expect(n.sessionStore.configOf(SID)?.permissionMode).toBe('plan');
     n.recover();
 
     const got: ServerMsg[] = [];
@@ -52,9 +54,16 @@ describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPRO
     n.manager.addClient(client as never);
     n.manager.handle(client as never, { t: 'subscribe', sessionId: SID } as never);
 
+    const mark = f.starts().length;
+    const before = n.promptStore.read(SID);
+    const requests = structuredClone(n.store.get(SID)?.requests);
     if (preload) {
-      await (n.manager as any).startProbe(SID, n.cwd);
-      await until(() => n.manager['runners'].get(SID)?.status === 'idle');
+      expect(requests).toMatchObject([{ kind: 'plan' }]);
+      const probe = await n.manager['startProbe'](SID, n.cwd);
+      await probe.whenClosed();
+      expect(n.store.get(SID)?.requests).toEqual(requests);
+      expect(got.some(m => m.t === 'status' && m.error?.includes('[CONFLICT] 旧计划已暂停'))).toBe(true);
+      expect(n.manager['runners'].has(SID)).toBe(false);
     }
 
     const promptId = n.manager['mergedPromptItems'](SID)[0]?.id ?? n.store.get(SID)?.requests?.[0]?.requestId;
@@ -71,48 +80,13 @@ describe('M9：重启后批准旧计划卡切 auto 并只注入一次 PLAN_APPRO
 
     await until(() => got.some(m => m.t === 'prompt.reply.result' && m.reqId === 'req-m9'));
     const replyRes = got.find(m => m.t === 'prompt.reply.result' && m.reqId === 'req-m9') as Extract<ServerMsg, { t: 'prompt.reply.result' }>;
-    expect(replyRes.ok).toBe(true);
-
-    // 等 CLI 收到批准消息并完成该回合
-    await until(() => f.received().length > recvMark, 'CLI 应收到批准消息');
-    await until(() => n.manager['runners'].get(SID)?.status === 'idle');
-
-    // 三处配置一致为 auto（auto 为缺省值，落盘时省略）
-    expect(n.sessionStore.configOf(SID)?.permissionMode ?? 'auto').toBe('auto');
-    expect(n.manager['runners'].get(SID)?.config?.permissionMode).toBe('auto');
-
-    const newStarts = f.starts().slice(mark);
-    const traceAfterReply = n.raw().slice(rawBeforeReply);
-    if (!preload) {
-      // 未加载会话直接拉起 CLI：启动参数必须是 bypassPermissions，而非 plan
-      expect(newStarts.length).toBeGreaterThanOrEqual(1);
-      expect(newStarts[newStarts.length - 1]!.mode).toBe('bypassPermissions');
-    } else {
-      // 已加载会话：CLI 要么以 bypassPermissions 启动，要么收到了 set_permission_mode: bypassPermissions
-      const latestStartMode = newStarts[newStarts.length - 1]?.mode;
-      const switchedToAuto = traceAfterReply.some(t => t.setMode === 'bypassPermissions');
-      expect(latestStartMode === 'bypassPermissions' || switchedToAuto).toBe(true);
-    }
-
-    // 批准消息文本与 PLAN_APPROVED_NOTE 只注入一次
-    const approveMsg = f.received()[recvMark]!;
-    expect(approveMsg).toContain(STALE_PLAN_APPROVE_TEXT);
-    expect(approveMsg.split(PLAN_APPROVED_NOTE).length - 1).toBe(1);
-
-    // 卡片与 note 均已清空
-    expect(n.promptStore.read(SID).prompts).toEqual([]);
-    expect(n.promptStore.read(SID).notes).toEqual([]);
-    expect(n.manager['mergedPromptItems'](SID)).toEqual([]);
-
-    // 再发一条普通消息，不再包含 PLAN_APPROVED_NOTE
-    const recvBeforeNext = f.received().length;
-    n.manager['sendInternal'](SID, n.cwd, '继续执行', n.sessionStore.configOf(SID)!, {
-      msgId: crypto.randomUUID(),
-      mode: 'later',
-      isNew: false,
-    });
-    await until(() => f.received().length > recvBeforeNext);
-    await until(() => n.manager['runners'].get(SID)?.status === 'idle');
-    expect(f.received()[recvBeforeNext]!).not.toContain(PLAN_APPROVED_NOTE);
+    expect(replyRes).toMatchObject({ ok: false, reason: 'stale' });
+    expect(f.starts()).toHaveLength(mark);
+    expect(f.received()).toHaveLength(recvMark);
+    expect(n.raw().slice(rawBeforeReply).some(t => t.setMode === 'bypassPermissions')).toBe(false);
+    expect(n.sessionStore.configOf(SID)?.permissionMode).toBe('plan');
+    expect(n.promptStore.read(SID)).toEqual(before);
+    if (preload) expect(n.store.get(SID)?.requests).toEqual(requests);
+    expect(n.manager['hasPendingPrompt'](SID)).toBe(true);
   }, 45_000);
 });

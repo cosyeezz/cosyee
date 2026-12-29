@@ -81,6 +81,9 @@ export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost):
       try {
         if (item.live()) {
           verifyBinding(item, done, host, bound);
+          if (host.ctx.assignment && !host.ctx.assignment.authority.check({ step: 'compact',
+            conversationId: item.job.conversationId, cwd: host.cwd, backend: done.backendId,
+            accountId: done.accountId, readOnly: host.ctx.readOnly })) throw new Error('委派未获授权');
           ready = true;
         }
       } catch {

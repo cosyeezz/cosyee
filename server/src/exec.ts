@@ -9,6 +9,11 @@ import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { type ExecResult, type SnippetShell, snippetShell } from '@cosyee/shared';
 import { HttpError } from './workspaces.js';
+import { stripTrialEnv } from '../../shared/src/hubTrialGate.js';
+
+export function snippetEnv(overrides?: NodeJS.ProcessEnv) {
+  return stripTrialEnv({ ...process.env, NO_COLOR: '1', TERM: 'dumb', PYTHONUNBUFFERED: '1', ...overrides });
+}
 
 export const EXEC_TIMEOUT_MS = 120_000;
 export const EXEC_OUTPUT_LIMIT = 64 * 1024;
@@ -76,7 +81,7 @@ export function findGitBash(): Promise<string | null> {
     const env = process.env.CLAUDE_CODE_GIT_BASH_PATH;
     if (env && isFile(env)) return env;
     const gits = await new Promise<string[]>((resolve) => {
-      execFile('where', ['git'], { windowsHide: true, timeout: 3000, encoding: 'utf8' }, (err, out) =>
+      execFile('where', ['git'], { env: stripTrialEnv({ ...process.env }), windowsHide: true, timeout: 3000, encoding: 'utf8' }, (err, out) =>
         resolve(err ? [] : out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)));
     });
     const candidates = gits.flatMap((g) => {
@@ -117,7 +122,7 @@ export function killTree(proc: ChildProcess): void {
   if (!pid) return;
   if (process.platform === 'win32') {
     try {
-      spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true, stdio: 'ignore' }).on('error', () => {});
+      spawn('taskkill', ['/T', '/F', '/PID', String(pid)], { env: stripTrialEnv({ ...process.env }), windowsHide: true, stdio: 'ignore' }).on('error', () => {});
     } catch { /* ignore */ }
     return;
   }
@@ -176,7 +181,7 @@ function runOnce(l: Launch, o: RunSnippetOpts, start: number): Promise<Outcome> 
     const proc = spawn(l.cmd, l.args, {
       cwd: o.cwd,
       // PYTHONUNBUFFERED：stdout 不是终端时 Python 默认整块缓冲，流式显示时会长时间看不到输出
-      env: { ...process.env, NO_COLOR: '1', TERM: 'dumb', PYTHONUNBUFFERED: '1', ...l.env },
+      env: snippetEnv(l.env),
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
       windowsHide: true,

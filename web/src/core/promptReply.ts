@@ -11,8 +11,6 @@ export interface PendingPromptReply {
 export interface PromptReplyHandlers {
   /** 当前选中的会话 id */
   currentSessionId: () => string | null;
-  /** approve 成功后把指定会话切到 auto 模式（isCurrent=true 表示仍在当前会话） */
-  onApproveOk: (sessionId: string, isCurrent: boolean) => void;
   /** 请求已失效且有可退回的文本时，填回输入框 */
   restoreText: (sessionId: string, text: string) => void;
   /** 顶部提示 */
@@ -34,18 +32,16 @@ export function promptReplyFallbackText(reply: PromptReply): string {
   return '';
 }
 
-/**
- * 跟踪发出的 prompt.reply 请求，等待服务端 prompt.reply.result 回执后再执行后续副作用：
- * - approve 只有在收到 ok: true 后才切换配置到 auto；
- * - 收到 stale 时不切配置，把用户填写的文本（若有）退回输入框并弹出提示。
- */
+/** 跟踪请求，失效时把用户填写的文本退回原会话。 */
 export function createPromptReplyTracker(
   sendMsg: (msg: ClientMsg) => void,
   genReqId: () => string,
 ) {
   const pending = new Map<string, PendingPromptReply>();
 
-  const send = (sessionId: string, id: string, reply: PromptReply): string => {
+  const send = (sessionId: string, id: string, reply: PromptReply): string | undefined => {
+    // 拒绝旧回调（包括等待换号后才到达的批准），不生成请求、不入重连队列。
+    if (reply.kind === 'approve' || reply.kind === 'revise') return;
     const reqId = genReqId();
     pending.set(reqId, { sessionId, id, reply });
     sendMsg({ t: 'prompt.reply', sessionId, id, reply, reqId });
@@ -58,10 +54,7 @@ export function createPromptReplyTracker(
     if (!entry || entry.sessionId !== m.sessionId || entry.id !== m.id) return;
     pending.delete(m.reqId);
     const isCurrent = handlers.currentSessionId() === m.sessionId;
-    if (m.ok) {
-      if (entry.reply.kind === 'approve') handlers.onApproveOk(m.sessionId, isCurrent);
-      return;
-    }
+    if (m.ok) return;
     const text = promptReplyFallbackText(entry.reply);
     if (text) handlers.restoreText(entry.sessionId, text);
     if (!isCurrent) return;

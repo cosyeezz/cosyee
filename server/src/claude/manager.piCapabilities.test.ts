@@ -17,7 +17,8 @@ const id = '22222222-2222-4222-8222-222222222222';
 const config = { model: 'local', effort: 'medium', permissionMode: 'auto' } as const;
 afterEach(() => vi.unstubAllEnvs());
 
-function fixture(hasGeneration = true) {
+function fixture(hasGeneration = true, recovery?: Pick<ConstructorParameters<typeof Manager>[0],
+  'delegateRecord' | 'delegateBackends' | 'hubDatabasePath'>) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-pi-scope-'));
   vi.stubEnv('COSYEE_HOME', dir);
   const state = new StateStore(join(dir, 'state.json'));
@@ -27,7 +28,7 @@ function fixture(hasGeneration = true) {
   const live = { ...account, generation: 1, enabled: true };
   const capabilities = new CapabilityService({ state: dir, generation: hasGeneration ? () => live.generation : undefined });
   const manager = new Manager({
-    dual: testDual(),
+    ...recovery, dual: testDual(),
     capabilities, sessionStore, dots, ...testSessionPorts(dots),
     stops: new StopStore(state), engineAccount: () => live, engineLoggedIn: () => live.enabled, deferRecover: true, retryPollMs: 0,
   });
@@ -120,4 +121,44 @@ it('passes a session bound to the current engine through the actual Manager runn
   manager['buildRunner'](id, dir, true, config, false, create, account);
   expect(seen!.capabilities).not.toBe(previous);
   expect(seen!.capabilities!.binding.engine).toBe('codex');
+});
+
+
+it.each([true, false])('Manager 先扫描再装配，重启后无后端会话号的受控委派不重发，持久标记=%s', async marked => {
+  const { DelegateRecorder } = await import('../delegate/record.js');
+  const { rmSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'cosyee-assignment-restart-'));
+  const { HubStore } = await import('../hub/store.js');
+  const hubDatabasePath = join(dir, 'hub.sqlite');
+  const store = new HubStore(hubDatabasePath);
+  const id = store.create({ id: 'create', actor: { role: 'user' }, at: 1, fingerprint: 'fp' }, 'test', '修复').owners.architect;
+  store.close();
+  const first = new DelegateRecorder(dir);
+  const conversationId = 'dlg_' + 'a'.repeat(24);
+  try {
+    await first.saveJobs(id, { ...(marked && { controlled: true }), pendingNotifications: [], jobs: [{
+      conversationId, toolUseId: 'use', description: '测试', agent: 'general-purpose', background: true,
+      startedAt: Date.now(), state: 'running', prompt: '不得重发', cwd: dir,
+    }] });
+  } finally { await first.close(); }
+  const record = new DelegateRecorder(dir);
+  const run = vi.fn();
+  const { manager } = fixture(true, { delegateRecord: record, hubDatabasePath: marked ? undefined : hubDatabasePath,
+    delegateBackends: { claude: { id: 'claude', label: 'test', available: () => true, models: vi.fn(), run } } });
+  try {
+    const resolve = vi.spyOn(manager as never, 'buildResumeCtx');
+    expect(record.listJobSessions()).toContain(id);
+    manager.recoverInterruptedDelegates();
+    expect(manager.assignmentJobs(id)).toBeUndefined();
+    expect(record.readJobs(id)?.jobs[0].state).toBe('running');
+    const jobs = manager['jobsFor'](id);
+    expect(jobs.controlled).toBe(true);
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('paused'));
+    expect(resolve).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  } finally {
+    await manager.shutdown();
+    await record.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -47,6 +47,10 @@ export interface KitAccount {
 
 export interface KitEngineOptions {
   type: string;
+  /** 在真实 Session.deliver 内控制驱动受理和回执两个边界。 */
+  beforePromptStart?: () => Promise<void>;
+  beforePromptReturn?: () => Promise<void>;
+  failedStartClose?: () => Promise<void>;
   label?: string;
   accounts?: KitAccount[];
   capabilities?: readonly string[];
@@ -283,6 +287,7 @@ export function createKit(options: readonly KitEngineOptions[]): Kit {
               async prompt(turn) {
                 if (closed) throw fault('SESSION_CLOSED', '会话已关闭');
                 counts.prompt++;
+                if (opt.beforePromptStart) await opt.beforePromptStart();
                 const messages = structuredClone(turn.messages);
                 prompts.push({
                   type, sessionId, accountId, turnId: turn.turnId,
@@ -377,6 +382,7 @@ export function createKit(options: readonly KitEngineOptions[]): Kit {
                 } catch (e) {
                   failHandler(e);
                 }
+                if (opt.beforePromptReturn) await opt.beforePromptReturn();
               },
               async interrupt() {
                 if (!activeTurn) return;
@@ -397,6 +403,7 @@ export function createKit(options: readonly KitEngineOptions[]): Kit {
               async reply() { return { ok: false, reason: 'stale' }; },
               async inventory() { return structuredClone(inventory); },
               async close() {
+                if (opt.failedStartClose) await opt.failedStartClose();
                 closed = true;
                 activeTurn = undefined;
                 activeInterrupt = [];
@@ -412,6 +419,8 @@ export function createKit(options: readonly KitEngineOptions[]): Kit {
                 emitRaw({ kind: 'exit', data: { reason, ...(error ? { error } : {}) } });
               },
             });
+            // 接管前退出，返回的迟到句柄必须经 StartAttempt 清理。
+            if (opt.failedStartClose) emitRaw({ kind: 'exit', data: { reason: 'crashed' } });
             return session;
           },
           async release() {},

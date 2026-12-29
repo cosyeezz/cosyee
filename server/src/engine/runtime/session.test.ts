@@ -177,7 +177,7 @@ it('请求在进程失联后保留，重开时答复一次作为新消息续接'
     const start = driver.start;
     let exit!: (event: DriverEvent) => void;
     driver.start = async (spec, emit) => { exit = emit; return start(spec, emit); };
-    f.script([{ kind: 'plan', plan: '安排' }]);
+    f.script([{ kind: 'question', questions: [] }]);
     await s.send(msg('start'));
     exit({ kind: 'exit', data: { reason: 'crashed' } });
     expect(s.state().requests[0]?.stale).toBe(true);
@@ -189,9 +189,11 @@ it('请求在进程失联后保留，重开时答复一次作为新消息续接'
   try {
     const resumed = await g.registry.session(s.sessionId);
     const [r] = resumed.state().requests;
-    expect(r).toMatchObject({ stale: true, plan: '安排' });
-    expect(await resumed.reply(r.requestId, { kind: 'approve' })).toEqual({ ok: true });
-    expect(await resumed.reply(r.requestId, { kind: 'approve' })).toEqual({ ok: false, reason: 'stale' });
+    expect(r).toMatchObject({ stale: true, kind: 'question' });
+    expect((await resumed.reply(r.requestId, { kind: 'approve' })).ok).toBe(false);
+    expect(g.requests).toEqual([]);
+    expect(await resumed.reply(r.requestId, { kind: 'skip' })).toEqual({ ok: true });
+    expect(await resumed.reply(r.requestId, { kind: 'skip' })).toEqual({ ok: false, reason: 'stale' });
     expect(g.requests).toMatchObject([{ messages: [{ messageId: 'reply-' + r.requestId }] }]);
     expect(closed).toEqual([{ requestId: r.requestId, reason: 'answered' }]);
     expect(resumed.store.get(s.sessionId)?.requests).toEqual([]);
@@ -203,11 +205,11 @@ it('显式 close 后同句柄开新轮也清除仅留在磁盘的旧待答快照
   const f = fixture(true, { database });
   try {
     const s = await (await f.registry.get(f.type)).open({ cwd: f.cwd });
-    f.script([{ kind: 'plan', plan: '旧计划' }]);
+    f.script([{ kind: 'question', questions: [] }]);
     await s.send(msg('first'));
     await s.close();
     expect(s.state().requests).toEqual([]);
-    expect(s.store.get(s.sessionId)?.requests).toMatchObject([{ plan: '旧计划' }]);
+    expect(s.store.get(s.sessionId)?.requests).toMatchObject([{ kind: 'question' }]);
     f.script([{ kind: 'gate', id: 'hold' }]);
     await s.send(msg('new'));
     expect(s.store.get(s.sessionId)?.requests).toEqual([]);
@@ -219,7 +221,7 @@ it.each(['回执', '退出补开轮'])('待投递时自主事件不清旧请求�
   const old = fixture(true, { database });
   try {
     const s = await (await old.registry.get(old.type)).open({ sessionId: 's', cwd: old.cwd });
-    old.script([{ kind: 'plan', plan: '旧计划' }]);
+    old.script([{ kind: 'question', questions: [] }]);
     await s.send(msg('first'));
   } finally { await old.dispose(); }
 

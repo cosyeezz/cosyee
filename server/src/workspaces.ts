@@ -2010,7 +2010,22 @@ export class StateStore {
 }
 
 export class Workspaces {
+  private readonly rootGuards = new Set<(dir: string) => boolean>();
   constructor(private readonly store: StateStore) {}
+
+  guardRoots(allowed: (dir: string) => boolean) {
+    this.rootGuards.add(allowed);
+    return () => { this.rootGuards.delete(allowed); };
+  }
+
+  private rootAllowed(dir: string) {
+    for (const allowed of this.rootGuards) if (!allowed(dir)) return false;
+    return true;
+  }
+
+  private checkRoot(dir: string) {
+    if (!this.rootAllowed(dir)) throw new HttpError(409, '工作空间与独占任务树重叠或无法核实隔离');
+  }
 
   list(): { current: string | null; list: Workspace[] } {
     const s = this.store.state;
@@ -2023,6 +2038,7 @@ export class Workspaces {
     const s = this.store.state;
     const key = pathKey(norm);
     const hit = s.workspaces.find((w) => pathKey(w.path) === key);
+    this.checkRoot(hit?.path ?? norm);
     if (hit) return { ...hit };
     const w: Workspace = { path: norm, name: workspaceName(norm) };
     s.workspaces.push(w);
@@ -2043,7 +2059,7 @@ export class Workspaces {
       } catch { /* 不存在 */ }
       if (!isDir) throw new HttpError(400, `目录不存在: ${p}`);
       hit = this.add(norm);
-    }
+    } else this.checkRoot(hit.path);
     s.current = hit.path;
     this.store.save();
   }
@@ -2063,7 +2079,7 @@ export class Workspaces {
 
   /**
    * 仅从 Cosyee 的最近列表移除，绝不碰磁盘上的任何文件。
-   * 移除的是当前工作空间时，current 切到原位置的下一个（没有则上一个），都没有则为 null。
+   * 移除当前项时先向后、再向前找首个允许的工作空间，均不可用则置空。
    */
   remove(p: string): void {
     const s = this.store.state;
@@ -2071,8 +2087,16 @@ export class Workspaces {
     const i = s.workspaces.findIndex((w) => pathKey(w.path) === key);
     if (i < 0) throw new HttpError(404, '工作空间不在列表里');
     const wasCurrent = s.current !== null && pathKey(s.current) === key;
+    if (wasCurrent) {
+      let next = i + 1;
+      while (next < s.workspaces.length && !this.rootAllowed(s.workspaces[next].path)) next++;
+      if (next === s.workspaces.length) {
+        next = i - 1;
+        while (next >= 0 && !this.rootAllowed(s.workspaces[next].path)) next--;
+      }
+      s.current = s.workspaces[next]?.path ?? null;
+    }
     s.workspaces.splice(i, 1);
-    if (wasCurrent) s.current = (s.workspaces[i] ?? s.workspaces[i - 1])?.path ?? null;
     this.store.save();
   }
 

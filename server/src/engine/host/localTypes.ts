@@ -16,6 +16,25 @@ import type { Opening, OpeningLookup, RecordData, Store } from '../runtime/store
 import type { Evidence } from '../runtime/nativeEvidence.js';
 import type { createAppTools } from './appTools.js';
 
+import type { MainCallBindingDeps } from '../../hub/mainCallBinding.js';
+import type { HubChannelRegistry } from '../../hub/channelRegistry.js';
+
+export interface RunnerExecutionHost {
+  /** 只能由管理器核实原始登记与当前身份，不接受来自启动参数或模型的角色。 */
+  resolve(runner: LocalMainEngine, accountId: string, cwd: string): RunnerIdentity | undefined;
+}
+export type RunnerIdentity = { kind: 'denied' } | { kind: 'ordinary'; current(): boolean } | {
+  kind: 'owner';
+  registry: HubChannelRegistry;
+  /** 本 runner 固定版本；升版、撤权或替换时同步 abort，不给旧实例重签。 */
+  retired: AbortSignal;
+  begin(session: object, driverGeneration: number, signal: AbortSignal): {
+    original: MainCallBindingDeps['original'];
+    current(): MainCallBindingDeps['original'] | undefined;
+    letterById: MainCallBindingDeps['letterById'];
+  };
+};
+
 export type MainBinding = Omit<Opening, 'at'>;
 export type MainMailboxHost = Pick<MailboxDeps, 'deliveryGuard'> & Required<Pick<MailboxDeps,
   'onQueueChange' | 'onQueueEmpty' | 'onDeliveryDeferred' | 'onDeliveryUnknown'>> & {
@@ -31,6 +50,7 @@ export interface MainMailboxOwners {
 }
 
 export interface LocalDualContext {
+  registeredRunner?: LocalMainEngine;
   engine: MainEngineId;
   init: RunnerInit;
   /** 会话当前配置，会话内重启进程时按它启动 */
@@ -48,6 +68,10 @@ export interface LocalDualContext {
   requestCompaction?(focus: string): string | undefined;
 }
 export interface LocalDualOptions {
+  executionHost?: RunnerExecutionHost;
+  ownsHubRegistry?(registry: HubChannelRegistry): boolean;
+  /** 同步查宿主维护的负责人归属索引；未能确认普通身份时拒绝。 */
+  isHubProtected?(sessionId: string): boolean;
   accounts: Pick<Accounts, 'listAsync' | 'dirFor' | 'activeId' | 'subagentClaudeId' | 'sessionAccountState' | 'resolveApi'>;
   watchClaudeAccounts?(cb: () => void): () => void;
   codexAccounts: Pick<CodexAccounts, 'list' | 'accountFor'>;

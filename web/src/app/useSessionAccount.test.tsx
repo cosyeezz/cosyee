@@ -1172,12 +1172,12 @@ describe('选择执行账号额度', () => {
   const accounts = sampleAccounts([{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }]);
   const props = { accounts, current: null, view: null, running: false, pricing: emptyPricing, findSession: () => undefined };
 
-  it.each(['agy', 'codex'] as const)('%s 草稿和计划按账号读取额度窗口', (engine) => {
+  it.each(['agy', 'codex'] as const)('%s 草稿按账号读取额度窗口', (engine) => {
     const windows = [{ key: 'week', label: '本周', percent: 40, severity: 'normal' as const, resetsAt: null }];
     const data = { ...accounts, quotas: { b: windows } };
     render({ ...props, engine, accounts: data, current: sampleSession({ engine, account: 'a' }) });
     expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([null, windows]);
-    expect(latestApi!.planAccounts!.targets[0].quota).toEqual(windows);
+    expect(latestApi).not.toHaveProperty('planAccounts');
   });
 
   it('Pi 草稿无额度信息时返回 null', () => {

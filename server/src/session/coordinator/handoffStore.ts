@@ -121,6 +121,12 @@ export class HandoffStore {
     CREATE INDEX IF NOT EXISTS handoffs_interrupted ON handoffs(s) WHERE state='interrupted' AND kind='handoff';`);
   }
 
+  // 准入只读目标，不能调用可能推进或终止记录的 reusable。
+  pendingTarget(s: string): string | undefined {
+    const target = this.db.prepare(`SELECT target_s FROM handoffs WHERE s=? AND ${unfinished} AND kind='handoff'`).get(s)?.target_s;
+    return typeof target === 'string' ? target : undefined;
+  }
+
   lastTurn(s: string): string | undefined {
     return this.db.prepare('SELECT id FROM turns WHERE s=? ORDER BY rowid DESC LIMIT 1').get(s)?.id as string | undefined;
   }
@@ -298,10 +304,10 @@ export class HandoffStore {
 
   /** 受理前的任何断点都可能已向用户报告失败，只有用户重新发起才能投递。 */
   recover(dropWriter: (s: string, writer: string) => void | false, accepted: (record: HandoffRecord) => boolean,
-    active?: ReadonlyMap<string, unknown>) {
+    active?: ReadonlyMap<string, unknown>, allowed?: (record: HandoffRecord) => boolean) {
     const actions: { action: 'interrupt' | 'confirm'; record: HandoffRecord }[] = [];
     for (const record of this.unfinished()) {
-      if (record.kind !== 'handoff' || active?.has(record.s)) continue;
+      if (record.kind !== 'handoff' || active?.has(record.s) || (allowed && !allowed(record))) continue;
       if (record.state === 'writing') {
         if (record.writer && dropWriter(record.s, record.writer) === false) continue;
         const stopped = this.failWriting(record, 'interrupted');

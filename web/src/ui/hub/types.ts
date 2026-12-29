@@ -21,6 +21,8 @@ export interface HubItem {
   title: string;
   machine: string;
   state: ItemState;
+  /** 宿主快照明确标记能否补充；演示数据可省略。 */
+  canReply?: boolean;
   /** 列表行的副标题：等你决定 / 4 分钟 / 排队中… */
   meta: string;
   parent?: string;
@@ -33,6 +35,11 @@ export interface HubItem {
   task?: TaskDetail;
   /** 最近更新时间（毫秒），同组内倒序 */
   updatedAt?: number;
+}
+
+// 只控制真实入口的展示，写入仍由宿主按当前阶段核验。
+export function canSupplement(item: HubItem): boolean {
+  return item.state !== 'done' && item.canReply === true;
 }
 
 export interface ReceiptData {
@@ -73,6 +80,13 @@ export function dotProps(s: ItemState) {
 }
 
 /* ───────── 任务协作 ───────── */
+
+/** 演示同步受理；真实入口等到拿到完整快照才清空草稿。 */
+export type HubSubmission = void | Promise<boolean>;
+export function afterAccepted(result: HubSubmission, accept: () => void): HubSubmission {
+  if (result) return result.then(ok => { if (ok) accept(); return ok; }, () => false);
+  accept();
+}
 
 /** 发给谁：自动匹配 / 直接回复某个任务 / 手选工作空间新建 */
 export type SendTarget = { kind: 'auto' } | { kind: 'task'; itemId: number } | { kind: 'new'; workspaceId: string };
@@ -117,7 +131,7 @@ export interface DecideOption {
   effect: string;
   danger?: boolean;
 }
-/** 必须由用户决定：没有倒计时，最多 3 个选项 */
+/** 必须由用户决定：没有倒计时，完整展示服务端选项 */
 export interface DecideEntry extends PanelEntry {
   kind: 'decide';
   itemId: number;

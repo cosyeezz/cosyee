@@ -110,6 +110,9 @@ export class DotState {
   private stopMarks = new Map<string, 'error' | 'retry'>();
   private readonly inflightFile: string;
   private inflight: Record<string, InflightRecord> = {};
+  // 只标记本进程中新建的运行点，不落盘；重启加载、旧点更新均仍按恢复候选处理。
+  private readonly liveInflight = new WeakSet<InflightRecord>();
+  isLiveInflight(id: string) { return this.liveInflight.has(this.inflight[id]!); }
   private tmpSeq = 0;
 
   constructor(private readonly store: StateStore) {
@@ -274,12 +277,16 @@ export class DotState {
    * 标记或更新会话正在执行中的阶段（同步原子落盘到 inflight.json）。
    * phase / cwd / toolUseId 均未变化时不重复写盘。
    */
-  markInflight(id: string, cwd: string, phase: InflightPhase = 'generating', toolUseId?: string): void {
+  markInflight(id: string, cwd: string, phase: InflightPhase = 'generating', toolUseId?: string, live = false): void {
     if (!isSafeId(id) || !cwd) return;
     const tid = phase === 'tool-running' && typeof toolUseId === 'string' && toolUseId.length > 0 ? toolUseId : undefined;
     const cur = this.inflight[id];
+    // 恢复消费前，运行期阶段通知不能覆盖旧点的原生历史定位和工具证据。
+    if (live && cur && !this.liveInflight.has(cur)) return;
     if (cur && cur.cwd === cwd && cur.phase === phase && cur.toolUseId === tid) return;
-    this.inflight[id] = { cwd, at: Date.now(), phase, ...(tid ? { toolUseId: tid } : {}) };
+    const next = { cwd, at: Date.now(), phase, ...(tid ? { toolUseId: tid } : {}) };
+    if (live) this.liveInflight.add(next);
+    this.inflight[id] = next;
     this.writeInflightSync();
   }
 

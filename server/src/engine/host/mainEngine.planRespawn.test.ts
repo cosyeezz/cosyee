@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { PromptReply, ServerMsg, SessionConfig } from '@cosyee/shared';
 import { CONFIG, crashFixture, SID, until, type Host } from './crashFixture.js';
 
-// 压缩会在同一个会话里换新的命令行进程，启动参数必须用批准后的模式，不能回到建会话时的计划模式。
+// 旧卡不能触发权限切换或后续压缩。
 describe('切换模式后压缩重启命令行', () => {
   const PLAN = { ...CONFIG, permissionMode: 'plan' } as SessionConfig;
   let f: ReturnType<typeof crashFixture>;
@@ -21,7 +21,7 @@ describe('切换模式后压缩重启命令行', () => {
     const id = h.manager['mergedPromptItems'](SID)[0]!.id;
     h.manager.handle(client as never, { t: 'prompt.reply', sessionId: SID, id, reqId: 'r', reply: { kind: 'approve' } as PromptReply } as never);
     await until(() => got.some(m => m.t === 'prompt.reply.result'));
-    expect(got.find(m => m.t === 'prompt.reply.result')).toMatchObject({ ok: true });
+    expect(got.find(m => m.t === 'prompt.reply.result')).toMatchObject({ ok: false, reason: 'stale' });
   }
   /** 放行压缩，等换回普通进程后再发一条消息，返回压缩起的全部启动模式 */
   async function compacted(h: Host, mark: number) {
@@ -55,7 +55,7 @@ describe('切换模式后压缩重启命令行', () => {
     expect(new Set(modes)).toEqual(new Set(['plan']));
   }, 60_000);
 
-  it('重启后已加载的旧计划卡：批准后手动压缩', async () => {
+  it('重启后旧计划卡阻止预启动：不接受批准，不启动后续工作', async () => {
     const h = f.boot();
     send(h, '你好', PLAN, true);
     await until(() => f.received().length === 1);
@@ -70,40 +70,38 @@ describe('切换模式后压缩重启命令行', () => {
     const n = f.boot(home);
     n.recover();
     const before = f.starts().length;
-    await n.manager['startProbe'](SID, n.cwd);
-    await idle(n);
-    // 前提：这个会话是以计划模式建起来的
-    expect(f.starts().slice(before).map(s => s.mode)).toEqual(['plan']);
     const seen = f.received().length;
+    const saved = n.promptStore.read(SID);
+    const got: ServerMsg[] = [];
+    const client = { send: (m: ServerMsg) => got.push(m) };
+    n.manager.addClient(client as never);
+    n.manager.handle(client as never, { t: 'subscribe', sessionId: SID });
+    const requests = structuredClone(n.store.get(SID)?.requests);
+    expect(requests).toMatchObject([{ kind: 'plan' }]);
+    const probe = await n.manager['startProbe'](SID, n.cwd);
+    await probe.whenClosed();
+    expect(got.some(m => m.t === 'status' && m.error?.includes('[CONFLICT] 旧计划已暂停'))).toBe(true);
+    expect(n.store.get(SID)?.requests).toEqual(requests);
+    expect(n.manager['runners'].has(SID)).toBe(false);
     await approve(n);
-    await until(() => f.received().length > seen);
-    await idle(n);
-
-    const mark = f.starts().length;
-    const savedCfg = n.sessionStore.configOf(SID)!;
-    send(n, '/compact', { ...savedCfg, permissionMode: savedCfg.permissionMode ?? 'auto' });
-    const modes = await compacted(n, mark);
-    expect(modes.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(modes)).toEqual(new Set(['bypassPermissions']));
-    expect(runner(n).config.permissionMode).toBe('auto');
-    expect(n.sessionStore.configOf(SID)?.permissionMode ?? 'auto').toBe('auto');
+    expect(f.starts()).toHaveLength(before);
+    expect(f.received()).toHaveLength(seen);
+    expect(n.promptStore.read(SID)).toEqual(saved);
+    expect(n.store.get(SID)?.requests).toEqual(requests);
+    expect(n.sessionStore.configOf(SID)?.permissionMode).toBe('plan');
+    expect(n.manager['hasPendingPrompt'](SID)).toBe(true);
   }, 60_000);
 
-  it('当场批准计划卡：同一回合里模型请求压缩', async () => {
+  it('运行中计划卡也不接受批准', async () => {
     const h = f.boot();
     h.sessionStore.setConfig(SID, PLAN);
     send(h, 'PLANCARD 写方案', PLAN, true);
     await until(() => h.manager['hasPendingPrompt'](SID));
     expect(f.starts().map(s => s.mode)).toEqual(['plan']);
     await approve(h);
-    await until(() => runner(h).config.permissionMode === 'auto', '批准后未切自动');
-    const mark = f.starts().length;
-    (runner(h) as unknown as { requestCompaction(focus: string): void }).requestCompaction('');
-    f.release();
-    const modes = await compacted(h, mark);
-    expect(modes.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(modes)).toEqual(new Set(['bypassPermissions']));
-    expect(runner(h).config.permissionMode).toBe('auto');
+    expect(runner(h).config.permissionMode).toBe('plan');
+    expect(h.manager['hasPendingPrompt'](SID)).toBe(true);
+    expect(f.starts().some(s => s.compactProc)).toBe(false);
   }, 60_000);
 
   it('以计划模式预启动还没完成时改用自动发消息', async () => {

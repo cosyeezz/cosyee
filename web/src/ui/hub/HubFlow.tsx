@@ -1,5 +1,5 @@
 // 管家会话流：你的话、前台回复（含派活回执）、歧义候选、结果卡片，以及匹配 / 意图 / 决定 / 交付卡。只按 props 渲染。
-import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import { Icon } from '../icons/Icon';
 import { DecidePanel } from './DecidePanel';
 import { DeliverPanel } from './DeliverPanel';
@@ -7,7 +7,7 @@ import { IntentPanel } from './IntentPanel';
 import { MatchPanel } from './MatchPanel';
 import { Receipt } from './Receipt';
 import { ResultCard } from './ResultCard';
-import type { FlowEntry, HubAction, HubItem, Workspace } from './types';
+import { canSupplement, type FlowEntry, type HubAction, type HubItem, type HubSubmission, type Workspace } from './types';
 
 function UserMsg({ children }: { children: ReactNode }) {
   return (
@@ -25,10 +25,11 @@ export interface HubFlowProps {
   flow: readonly FlowEntry[];
   items: readonly HubItem[];
   onOpen: (id: number) => void;
-  onReply?: (itemId: number, text: string) => void;
+  live?: boolean;
+  onReply?: (itemId: number, text: string) => HubSubmission;
   onPick?: (entryKey: string, itemId: number | null) => void;
   workspaces?: readonly Workspace[];
-  onAction?: (a: HubAction) => void;
+  onAction?: (a: HubAction) => HubSubmission;
   /** 倒计时倍速，0 为停住 */
   countdownRate?: number;
 }
@@ -36,8 +37,9 @@ export interface HubFlowProps {
 const NO_WORKSPACES: Workspace[] = [];
 const NOTICE_ICON = { info: 'info', ok: 'check', warn: 'alert' } as const;
 
-export function HubFlow({ flow, items, onOpen, onReply, onPick, workspaces = NO_WORKSPACES, onAction, countdownRate }: HubFlowProps) {
+export function HubFlow({ live, flow, items, onOpen, onReply, onPick, workspaces = NO_WORKSPACES, onAction, countdownRate }: HubFlowProps) {
   const end = useRef<HTMLDivElement>(null);
+  const byId = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
   useLayoutEffect(() => {
     end.current?.scrollIntoView({ block: 'end' });
   }, [flow.length]);
@@ -47,7 +49,7 @@ export function HubFlow({ flow, items, onOpen, onReply, onPick, workspaces = NO_
       <div className="cz-hub-flow cz-hub-flow--empty">
         <div className="cz-hub-empty">
           <p className="cz-hub-empty__title">交代一件事</p>
-          <p className="cz-hub-empty__text">管家会把它交给合适的会话和机器，结果回到这里。</p>
+          <p className="cz-hub-empty__text">{live ? '可以直接提问。要开始任务，请先选择工作空间。' : '管家会把它交给合适的会话和机器，结果回到这里。'}</p>
         </div>
       </div>
     );
@@ -83,13 +85,13 @@ export function HubFlow({ flow, items, onOpen, onReply, onPick, workspaces = NO_
               </FrontMsg>
             );
           case 'match':
-            return <MatchPanel key={e.key} entry={e} items={items} workspaces={workspaces} rate={countdownRate} onAction={onAction} />;
+            return live ? <FrontMsg key={e.key}>{e.settled ?? '请在输入框选择要补充的任务或新建任务的工作空间。'}</FrontMsg> : <MatchPanel key={e.key} entry={e} items={items} workspaces={workspaces} rate={countdownRate} onAction={onAction} />;
           case 'intent':
-            return <IntentPanel key={e.key} entry={e} item={items.find((i) => i.id === e.itemId)} rate={countdownRate} onAction={onAction} />;
+            return <IntentPanel manual={live} key={e.key} entry={e} item={byId.get(e.itemId)} rate={countdownRate} onAction={onAction} />;
           case 'decide':
-            return <DecidePanel key={e.key} entry={e} item={items.find((i) => i.id === e.itemId)} onAction={onAction} />;
+            return <DecidePanel key={e.key} entry={e} item={byId.get(e.itemId)} onAction={onAction} />;
           case 'deliver':
-            return <DeliverPanel key={e.key} entry={e} item={items.find((i) => i.id === e.itemId)} onOpen={onOpen} onAction={onAction} />;
+            return <DeliverPanel allowPush={!live} key={e.key} entry={e} item={byId.get(e.itemId)} onOpen={onOpen} onAction={onAction} />;
           case 'notice': {
             const body = <><Icon name={NOTICE_ICON[e.tone]} size={13} /><span>{e.text}</span></>;
             const id = e.itemId;
@@ -98,8 +100,8 @@ export function HubFlow({ flow, items, onOpen, onReply, onPick, workspaces = NO_
               : <button key={e.key} type="button" className={`cz-hub-notice is-${e.tone}`} onClick={() => onOpen(id)}>{body}<Icon name="chevron-right" size={13} /></button>;
           }
           case 'result': {
-            const it = items.find((i) => i.id === e.itemId);
-            return it ? <ResultCard key={e.key} item={it} onOpen={onOpen} onReply={onReply} /> : null;
+            const it = byId.get(e.itemId);
+            return it ? <ResultCard key={e.key} item={it} onOpen={onOpen} onReply={!live || canSupplement(it) ? onReply : undefined} /> : null;
           }
         }
       })}

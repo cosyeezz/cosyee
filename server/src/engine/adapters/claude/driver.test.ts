@@ -12,6 +12,11 @@ import type { DriverContext, DriverEvent, DriverMessage, DriverStart } from '../
 import { testDriverStart } from '../../testing/specFixture.js';
 import { createHostTestRegistry } from '../../runtime/testing.js';
 import { createClaudeDriver } from './driver.js';
+import * as cliModule from './cli.js';
+import { HubChannelRegistry } from '../../../hub/channelRegistry.js';
+import { runnerTools } from '../../host/appTools.js';
+import { hubAttempt } from '../../runtime/hubAttempt.js';
+import { mainCalls, retireCalls, type BoundStart } from '../../shared/mainCalls.js';
 import { FakeClaude } from './fake.js';
 import { createClaudeAdapter } from './index.js';
 import type { ClaudeIdleOptions } from './session.js';
@@ -925,4 +930,100 @@ it('MCP notifications/cancelled 按 requestId 中止在途工具调用并返回�
   // 已取消的在途工具调用不再向 CLI 回发 mcp_response
   expect(proc.stdin.find(f => f.type === 'control_response' && f.response?.request_id === 'mcp-call-1')).toBeUndefined();
   await session.close();
+});
+
+async function openHubDriver() {
+  const registry = new HubChannelRegistry();
+  const sessionId = spec.sessionId, accountId = spec.account.accountId;
+  const original = { kind: 'owner', generation: Symbol(), taskId: 1, revision: 1,
+    role: 'analyst', accountId, sessionId, authorizedMain: true, workspaceId: 'test' } as const;
+  registry.attachChannel(() => ({ definitions: () => [{ name: 'hub_expand', category: 'task', description: 'test',
+    inputSchema: { type: 'object', properties: {} } }], authorize: () => undefined }));
+  const execution = runnerTools({ kind: 'owner', registry, retired: new AbortController().signal,
+    begin: () => ({ original, current: () => original, letterById: id => ({ id, taskId: 1, revision: 1,
+      sessionId, state: 'accepted', text: 'test', to: 'analyst' }) }),
+  }, () => true);
+  let live: Awaited<ReturnType<typeof start>> | undefined;
+  let turnId: string | undefined;
+  const attempt = hubAttempt({ runner: {}, port: execution.owner!, registered: () => true }, {}, 1,
+    new AbortController().signal, () => ({ sessionId, accountId, driverGeneration: 1, driver: live, turnId }));
+  const observe = vi.fn(), run = vi.fn();
+  const bound: BoundStart = { ...spec, resources: { ...spec.resources, cosyeeTools: [{ name: 'hub_expand',
+    category: 'task', description: 'test', inputSchema: { type: 'object', properties: {} } }] },
+    [retireCalls]: attempt.close, [mainCalls]: event => {
+    const calls = attempt.calls(event);
+    if (!calls) return;
+    return { observe(msg) { observe(event.turnId, msg); calls.observe(msg); },
+      run(req, signal, invoke) { run(req); return calls.run(req, signal, invoke); } };
+  } };
+  live = await driver.start(bound, event => {
+    events.push(event);
+    if (event.kind === 'turn.start') { turnId = event.data.turnId; attempt.start(event.data); }
+    if (event.kind === 'turn.end') { turnId = undefined; attempt.end(); }
+  });
+  expect(attempt.commit(live)).toBe(true);
+  return { live, attempt, observe, run, tools: execution.hub! };
+}
+
+it('真实 ClaudeSession 轮换 --resume 后旧 CLI 回调不能向新轮写证明，中断后不进入 run', async () => {
+  const launch = cliModule.launch;
+  const frames: Parameters<typeof launch>[3][] = [];
+  const spy = vi.spyOn(cliModule, 'launch').mockImplementation((...args) => {
+    frames.push(args[3]);
+    return launch(...args);
+  });
+  try {
+    const h = await openHubDriver();
+    await h.live.prompt(prompt());
+    await wait('turn.end');
+    cli.scripts.push([{ kind: 'gate', id: 'hold-hub' }]);
+    const next = prompt();
+    await h.live.prompt(next);
+    expect(cli.processes).toHaveLength(2);
+    expect(cli.processes[0].stopped).toBe(true);
+    const args = cli.processes[1].args;
+    expect(args).toContain('--resume');
+    expect(args[args.indexOf('--resume') + 1]).toBe(spec.sessionId);
+    const block = { type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_start', index: 0,
+      content_block: { type: 'tool_use', id: 'late', name: 'mcp__cosyee__hub_expand', input: {} } } };
+    h.observe.mockClear();
+    frames[0](block);
+    expect(h.observe).not.toHaveBeenCalled();
+    const request = (id: string) => frames[1]({ type: 'control_request', request_id: id, request: { subtype: 'mcp_message',
+      server_name: 'cosyee', tool_use_id: 'late', message: { id, method: 'tools/call', params: { name: 'hub_expand' } } } });
+    request('old-source');
+    await cli.wait('old-source').entered;
+    expect(ctx.host.callTool).not.toHaveBeenCalled();
+    frames[1](block);
+    expect(h.observe).toHaveBeenCalledWith(next.turnId, block);
+    request('new-source');
+    await cli.wait('new-source').entered;
+    expect(ctx.host.callTool).toHaveBeenCalledOnce();
+    expect(ctx.host.callTool).toHaveBeenCalledWith(expect.objectContaining({ turnId: next.turnId, toolUseId: 'late' }), expect.anything());
+    h.run.mockClear();
+    cli.silent.add('interrupt');
+    await h.live.interrupt();
+    request('late');
+    expect(ctx.host.callTool).toHaveBeenCalledOnce();
+    expect(h.run).not.toHaveBeenCalled();
+    expect(cli.processes[1].stdin).toContainEqual(expect.objectContaining({ type: 'control_response',
+      response: expect.objectContaining({ request_id: 'late', response: { mcp_response: expect.objectContaining({ error: expect.anything() }) } }) }));
+  } finally { spy.mockRestore(); cli.wait('hold-hub').release(); }
+});
+
+it('轮换停止超时立即撤销运行租约，真实退出前不释放写入者', async () => {
+  const h = await openHubDriver();
+  await h.live.prompt(prompt());
+  await wait('turn.end');
+  expect(h.attempt.valid()).toBe(true);
+  const stop = vi.spyOn(cliModule.ClaudeCli.prototype, 'stop').mockRejectedValue(new Error('stop timeout'));
+  try {
+    await expect(h.live.prompt(prompt())).rejects.toThrow('stop timeout');
+    expect(h.attempt.valid()).toBe(false);
+    expect(h.tools.definitions(spec.sessionId)).toEqual([]);
+    expect(cli.processes[0].stopped).toBe(false);
+    expect(order()).not.toContain('exit');
+    await expect(start()).rejects.toMatchObject({ code: 'CONFLICT' });
+  } finally { stop.mockRestore(); await h.live.close(); }
+  expect(order()).toContain('exit');
 });

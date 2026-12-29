@@ -3,6 +3,7 @@
 // 使用 writeJsonAtomicSync 同步原子落盘，prompts 与 notes 均为空时删除文件，确保服务重启后待确认的计划 / 问答与待附送提示不丢。
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { PendingPrompt } from '@cosyee/shared';
 import { sanitizeQuestions } from '../engine/shared/planReply.js';
 import { isSafeId } from '../engine/shared/pathIds.js';
@@ -118,11 +119,12 @@ export class PromptStore {
   }
 
   /** 列出磁盘上存在 prompt 文件的全部会话 id */
-  listSessions(): string[] {
+  listSessions(strict = false): string[] {
     let names: string[];
     try {
       names = fs.readdirSync(this.dir);
-    } catch {
+    } catch (error) {
+      if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       return [];
     }
     const out: string[] = [];
@@ -132,6 +134,21 @@ export class PromptStore {
       if (isSafeId(id)) out.push(id);
     }
     return out;
+  }
+
+  /** 恢复授权不能把坏文件当作无待答。界面读取仍沿用下面的容错路径。 */
+  recoveryPrompts(sessionId: string) {
+    if (!isSafeId(sessionId)) return [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.filePath(sessionId), 'utf8'));
+      if (!Array.isArray(raw?.prompts)) throw new SyntaxError('待答记录损坏');
+      const prompts = sanitizeState(raw).prompts;
+      if (prompts.length !== raw.prompts.length) throw new SyntaxError('待答记录损坏');
+      return prompts;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
   }
 
   /** 读取会话的持久化 prompts 与 notes（不存在或损坏返回空结构） */
@@ -176,11 +193,13 @@ export class PromptStore {
   }
 
   /** 按 id 删除一条待回应请求并同步落盘（为空时删文件）；返回被移除的条目或 null */
-  removePrompt(sessionId: string, promptId: string): PersistedPrompt | null {
+  removePrompt(sessionId: string, promptId: string, expectedQuestion?: PersistedPrompt): PersistedPrompt | null {
     if (!isSafeId(sessionId) || !promptId) return null;
     const cur = this.read(sessionId);
     const idx = cur.prompts.findIndex((p) => p.id === promptId);
     if (idx < 0) return null;
+    const current = cur.prompts[idx];
+    if (expectedQuestion && (current?.kind !== 'question' || !isDeepStrictEqual(current, expectedQuestion))) return null;
     const [removed] = cur.prompts.splice(idx, 1);
     this.write(sessionId, cur);
     return removed ?? null;

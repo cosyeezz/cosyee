@@ -167,9 +167,9 @@ import { useSubagents } from './useSubagents';
 import { useToolDraft } from './useToolDraft';
 import { motionOK } from '../ui/motion/reduced';
 import { HubShell } from '../ui/hub/HubShell';
-import { ModeSwitch } from '../ui/hub/ModeSwitch';
-import { runModeTransition } from '../ui/hub/modeTransition';
-import { MODE_EVENT, MODE_STATE_EVENT, readMode, saveMode, type AppMode, type ModeEventDetail } from '../core/hubMode';
+import { useHub } from '../core/hub';
+import { Button } from '../ui/kit';
+import { useHubMode } from '../core/hubMode';
 import { installHubModeTitlebarCompat } from '../core/hubModeTitlebarCompat';
 import { useCssHeight } from '../ui/layout/useCssHeight';
 import { NARROW_QUERY, useMediaQuery } from '../ui/layout/useMediaQuery';
@@ -1084,31 +1084,8 @@ export function MainApp() {
   }, [toolboxOpen, vaultOpen, hubWin.popped, checkinOpen, tailnetOpen, collabOpen, filesOpen,
       designOpen, androidOpen, speechUsageOpen, addressOpen, tasksOpen, chromeExtOpen, closeServers]);
   const [hasTitlebar, setHasTitlebar] = useState(() => hasCosyeeTitlebar());
-  // 工作台 / 管家：标题栏（或浏览器顶栏）派发 cosyee:mode，这里统一切换并回报 cosyee:mode-state
-  const [mode, setMode] = useState<AppMode>(readMode);
-  const modeRef = useRef(mode);
-  modeRef.current = mode;
-  const switchMode = useCallback((next: AppMode, at?: { x?: number; y?: number }) => {
-    if (next === modeRef.current) return;
-    modeRef.current = next;
-    saveMode(next);
-    runModeTransition(next, () => setMode(next), at);
-  }, []);
-  useEffect(() => {
-    const onMode = (e: Event) => {
-      const d = (e as CustomEvent<ModeEventDetail>).detail;
-      if (d && (d.mode === 'work' || d.mode === 'hub')) switchMode(d.mode, d);
-    };
-    window.addEventListener(MODE_EVENT, onMode);
-    const stopCompat = installHubModeTitlebarCompat(() => modeRef.current);
-    return () => {
-      window.removeEventListener(MODE_EVENT, onMode);
-      stopCompat();
-    };
-  }, [switchMode]);
-  useEffect(() => {
-    window.dispatchEvent(new CustomEvent(MODE_STATE_EVENT, { detail: { mode } }));
-  }, [mode, hasTitlebar]);
+  const { mode, enterDebug, exitDebug } = useHubMode(authLost ? undefined : accountIdentity);
+  useLayoutEffect(() => installHubModeTitlebarCompat(), []);
   useEffect(() => {
     if (hasTitlebar) return;
     let active = true;
@@ -1508,6 +1485,7 @@ export function MainApp() {
   }, [resetRequests, loadWorkspaces, loadSessions, loadPins, loadDeleted, loadStageSessions]);
 
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
+  const fleetHub = useHub(mode === 'hub' && !authLost, reconnectEpoch, accountIdentity);
   const sendConfig = (sessionId: string, c: SessionConfig) => socket.send({ t: 'config', sessionId, config: c });
   const engineConfigure = useSessionConfigure({
     isCurrent: (id) => selRef.current?.id === id,
@@ -2080,20 +2058,18 @@ export function MainApp() {
   const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
   if (!promptRepliesRef.current) promptRepliesRef.current = createPromptReplyTracker((m) => socket.send(m), uuid);
 
-  // 计划待审批（队首是计划卡）时，主输入框发出的内容就是「继续完善」的修改意见：`@"路径"`（文件 / 粘贴的图片）原样带上，模型自己去读
-  const reviewPlanId = view?.prompts?.[0]?.kind === 'plan' ? view.prompts[0].id : undefined;
-  // 意图确认卡待处理（队首）时，主输入框发出的内容 = 对理解的纠正
-  const intentId = view?.prompts?.[0]?.kind === 'intent' ? view.prompts[0].id : undefined;
-  // 倒计时暂停：compact 仍随输入框有字暂停；intent / plan 不再随打字暂停，卡内操作、划词回复和未发送引用会暂停
+  // 旧计划只供会话流回看，不占用操作队列，也不触发语音提醒或倒计时。
+  const activePrompts = useMemo(() => view?.prompts?.filter(p => p.kind !== 'plan') ?? NO_PROMPTS, [view?.prompts]);
+  const headPrompt = activePrompts[0];
+  const intentId = headPrompt?.kind === 'intent' ? headPrompt.id : undefined;
+  // compact 随打字暂停；意图确认只随引用和划词回复暂停。
   const [composerEmpty, setComposerEmpty] = useState(true);
   const [selectionReplyOpen, setSelectionReplyOpen] = useState(false);
-  const [promptCardHold, setPromptCardHold] = useState(false);
-  const headPrompt = view?.prompts?.[0];
   const countdownId =
-    headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan' || headPrompt.kind === 'compact') && headPrompt.seconds
+    headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'compact') && headPrompt.seconds
       ? headPrompt.id
       : undefined;
-  const wantHold = wantPromptAutoHold(headPrompt?.kind, composerEmpty, promptCardHold, quotes.length > 0, selectionReplyOpen);
+  const wantHold = wantPromptAutoHold(headPrompt?.kind, composerEmpty, quotes.length > 0, selectionReplyOpen);
   const sentHold = useRef<{ id: string; hold: boolean } | null>(null);
   useEffect(() => {
     if (!sel || !countdownId || headPrompt?.kind === 'question') return;
@@ -2112,27 +2088,21 @@ export function MainApp() {
   }, [sel]);
   // 操作条上改倒计时时长：先存全局（以后的卡都用它），再让当前卡按新秒数从头计时
   const onPromptRetime = useCallback((prompt: InlinePrompt, seconds: number) => {
-    if (!sel) return;
+    if (!sel || prompt.kind !== 'intent') return;
     const sessionId = sel.id;
-    const patch = prompt.kind === 'intent' ? { intentSeconds: seconds } : { planSeconds: seconds };
-    api.setPromptCountdown(patch).then(
+    api.setPromptCountdown({ intentSeconds: seconds }).then(
       () => socket.send({ t: 'prompt.retime', sessionId, id: prompt.id, seconds }),
       (e: unknown) => console.warn('保存倒计时时长失败', e),
     );
   }, [sel]);
   const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[], adoptedId?: string) => {
-    if (reviewPlanId && sel) {
-      const feedback = text.trim();
-      if (feedback) promptRepliesRef.current!.send(sel.id, reviewPlanId, { kind: 'revise', feedback });
-      return undefined;
-    }
     if (intentId && sel) {
       const correction = text.trim();
       if (correction) promptRepliesRef.current!.send(sel.id, intentId, { kind: 'intentCorrect', text: correction });
       return undefined;
     }
     return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo, text, adoptedId);
-  }, [sendText, reviewPlanId, intentId, sel, current?.id]);
+  }, [sendText, intentId, sel, current?.id]);
 
   const onQueueSendNow = useCallback((id: string) => {
     if (sel) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
@@ -2182,7 +2152,6 @@ export function MainApp() {
     const next = applyServerMode(m, selected, configRef.current, configs.current);
     if (next) setConfig(next);
   }, [boot, readSummary, configRef, selRef, stageViewRef, setConfig]);
-  const promptReplyConfigRef = useRef<{ id: string | null; onConfigChange: (c: SessionConfig) => void } | null>(null);
   useEffect(() => socket.on((m) => {
     const rejected = rejectedSends.current.handle(m);
     if (rejected) {
@@ -2222,19 +2191,11 @@ export function MainApp() {
     } else if (m.t === 'prompt.reply.result') {
       promptRepliesRef.current?.handleResult(m, {
         currentSessionId: () => selRef.current?.id ?? null,
-        onApproveOk: (sessionId, isCurrent) => {
-          const live = promptReplyConfigRef.current;
-          if (isCurrent && live?.id === sessionId) {
-            live.onConfigChange({ ...configRef.current, permissionMode: 'auto' });
-          } else {
-            applyMode({ sessionId, permissionMode: 'auto' });
-          }
-        },
         restoreText: (id, text) => recoverText(id, text, 'append'),
         flash,
       });
     }
-  }), [flash, patch, recoverText, selRef, configRef, setSel, applyMode]);
+  }), [flash, patch, recoverText, selRef, setSel, applyMode]);
 
   const onInterrupt = useCallback(() => {
     if (sel) socket.send({ t: 'interrupt', sessionId: sel.id });
@@ -2293,9 +2254,9 @@ export function MainApp() {
       running,
       turns: shownTurns,
       answerStreaming,
-      prompts: view?.prompts ?? NO_PROMPTS,
+      prompts: activePrompts,
     });
-  }, [callState.phase, sel?.id, view?.id, view?.loading, running, shownTurns, answerStreaming, view?.prompts]);
+  }, [callState.phase, sel?.id, view?.id, view?.loading, running, shownTurns, answerStreaming, activePrompts]);
 
   // 离开页面（切走工作空间不算）时挂断，释放麦克风
   useEffect(() => () => call.hangup(), []);
@@ -2351,37 +2312,10 @@ export function MainApp() {
     sendConfig(sel.id, c);
   }, [sel, watchSelection, ownerConfig, setConfig, engine, accountCatalog, bindDraft, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
 
-  useLayoutEffect(() => { promptReplyConfigRef.current = { id: selId, onConfigChange }; }, [selId, onConfigChange]);
-
   const onPromptReply = useCallback((id: string, reply: PromptReply) => {
     if (!sel) return;
-    // 批准计划后等服务端回执 ok 再把本地权限模式切到 auto；stale 时不切配置，并退回用户输入
     promptRepliesRef.current!.send(sel.id, id, reply);
   }, [sel]);
-
-  /** 计划审批卡「新会话执行」：服务端中断原会话并以计划为首条消息新开会话，这里切过去订阅它的实时流；account = 新会话固定到该账号 */
-  const onPlanHandoff = useCallback(async (promptId: string, account?: string) => {
-    if (!sel) return;
-    const stayed = watchSelection(sel.id);
-    const { sessionId, cwd: dir } = await api.planHandoff(sel.id, promptId, account);
-    const c: SessionConfig = { ...ownerConfig(), permissionMode: 'auto' };
-    configs.current.set(sessionId, c);
-    // 首条消息已由服务端发出：按「草稿发出首条消息后」的状态切过去（记录可能还没落盘，不拉历史，靠订阅的 replay）
-    sentIds.current.add(sessionId);
-    if (!stayed()) { flash('已交接到新会话，见侧栏'); return; }
-    autoPick.current = false;
-    cancelStage();
-    setSel({ id: sessionId, cwd: dir, fresh: true });
-    setOpenSub(null);
-    setConfig(c);
-  }, [sel, ownerConfig, watchSelection, flash, cancelStage, setSel, setConfig]);
-
-  /** 计划审批卡「换账号执行 → 当前窗口」：等本会话切到 account 并固定（旧进程已关），再批准计划，走 stale 批准路径用新账号续接 */
-  const onPlanSwitchApprove = useCallback(async (promptId: string, account: string) => {
-    if (!sel) return;
-    await api.switchSessionAccount(sel.id, { account, wait: true });
-    onPromptReply(promptId, { kind: 'approve' });
-  }, [sel, onPromptReply]);
 
   const onRename = useCallback((title: string) => {
     if (!sel) return;
@@ -3089,8 +3023,8 @@ export function MainApp() {
         return false;
       }
     }
-    // 计划、意图的反馈不带模型，不受影响
-    if (sel && !draftId && !model && !reviewPlanId && !intentId) {
+    // 意图纠正不带模型
+    if (sel && !draftId && !model && !intentId) {
       flash('会话的模型还没恢复，请选择模型后再发送');
       return false;
     }
@@ -3100,7 +3034,7 @@ export function MainApp() {
     }
     return true;
   }, [activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
-    quotes.length, rememberedModel, sendWhenReady, reviewPlanId, intentId, selCwd, ownerConfig]);
+    quotes.length, rememberedModel, sendWhenReady, intentId, selCwd, ownerConfig]);
   const toolDraft = useToolDraft(
     {
       subagents,
@@ -3729,7 +3663,7 @@ export function MainApp() {
   const [termLoaded, setTermLoaded] = useState(false);
   if (termWant && !termLoaded) setTermLoaded(true);
 
-  const hasPrompts = (view?.prompts?.length ?? 0) > 0;
+  const hasPrompts = activePrompts.length > 0;
   const [promptLoaded, setPromptLoaded] = useState(false);
   if (hasPrompts && !promptLoaded) setPromptLoaded(true);
 
@@ -3961,32 +3895,28 @@ export function MainApp() {
           openModels();
         }
       }}>
-        {/* 首次出现待处理请求后再加载并保持挂载：intent / plan 走操作条 PromptBar，question / compact 走弹窗卡 PromptPanel */}
+        {/* intent 走操作条；question / compact 走弹窗卡。首次出现后保持挂载。 */}
         {promptLoaded && (
           <Suspense fallback={null}>
-            {headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan') && (
+            {headPrompt?.kind === 'intent' && (
               <PromptBar
                 prompt={headPrompt}
-                more={(view?.prompts?.length ?? 1) - 1}
+                more={activePrompts.length - 1}
                 onReply={onPromptReply}
                 onPauseToggle={onPromptPauseToggle}
                 onLocate={onLocatePrompt}
-                onHandoff={onPlanHandoff}
-                accountMenu={acctUi.planAccounts}
-                onSwitchApprove={onPlanSwitchApprove}
-                onCardHold={setPromptCardHold}
                 onRetime={onPromptRetime}
               />
             )}
             <PromptPanel
-              items={headPrompt && (headPrompt.kind === 'intent' || headPrompt.kind === 'plan') ? NO_PROMPTS : (view?.prompts ?? NO_PROMPTS)}
+              items={headPrompt?.kind === 'intent' ? NO_PROMPTS : activePrompts}
               onReply={onPromptReply}
             />
           </Suspense>
         )}
         <CallBar
           state={callState}
-          needsAttention={!!view?.prompts?.length}
+          needsAttention={hasPrompts}
           running={running}
           onHangup={call.hangup}
           onSkip={call.skipSpeaking}
@@ -4002,9 +3932,9 @@ export function MainApp() {
           beforeSend={beforeSend}
           draftWrites={draftWrites}
           onSend={onSend}
-          planReview={!!reviewPlanId || !!intentId}
+          planReview={!!intentId}
           onEmptyChange={setComposerEmpty}
-          placeholder={reviewPlanId ? '继续完善：说说计划哪里要改（Enter 发送）' : intentId ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
+          placeholder={intentId ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
           queue={view?.queue}
           onQueueSendNow={onQueueSendNow}
           onQueueCancel={onQueueCancel}
@@ -4129,17 +4059,32 @@ export function MainApp() {
     <BrowserCardContext.Provider value={browserCardActions}>
     <FlowMetaContext.Provider value={flowMeta}>
     <DelegateContext.Provider value={delegateActions}>
-      {mode === 'hub' ? (
-        <HubShell showModeSwitch={!hasTitlebar} onOpenSettings={() => openManage()} />
-      ) : (
+      <HubShell
+          key={accountIdentity}
+          suspended={mode === 'work'}
+          onOpenSettings={() => openManage()}
+          items={fleetHub.snapshot?.items}
+          flow={fleetHub.snapshot?.flow}
+          workspaces={fleetHub.snapshot?.workspaces}
+          error={fleetHub.error}
+          failedText={fleetHub.failedText}
+          busy={fleetHub.busy}
+          onSend={fleetHub.writable ? fleetHub.send : undefined}
+          onReply={fleetHub.writable ? fleetHub.reply : undefined}
+          onAction={fleetHub.writable ? fleetHub.action : undefined}
+          live
+        />
+      {mode === 'work' && (
       <AppShell
-        lead={!hasTitlebar ? <>
+        lead={<>
+          {!hasTitlebar && (
           <button className="smd-crumb" aria-expanded={!!serverAnchor} aria-haspopup="dialog"
             onClick={e => toggleServers(e.currentTarget.getBoundingClientRect())}>
             <Icon name="tailnet" size={14} /><span>{serverName}</span><Icon name="chevron-down" size={12} />
           </button>
-          <ModeSwitch mode={mode} />
-        </> : undefined}
+          )}
+          <Button size="sm" onClick={exitDebug}>退出调试模式</Button>
+        </>}
         narrow={narrow}
         onDismiss={closeDrawer}
         sidebarCollapsed={narrow ? drawer !== 'left' : collapsed}
@@ -4625,7 +4570,8 @@ export function MainApp() {
       )}
       {manage && (
         <Suspense fallback={null}>
-          <ManagePanel key={manage.seq} {...manage.target} onClose={closeManage} />
+          <ManagePanel key={manage.seq} {...manage.target} onClose={closeManage}
+            onEnterDebug={mode === 'hub' ? enterDebug : undefined} />
         </Suspense>
       )}
       {serverAnchor && (

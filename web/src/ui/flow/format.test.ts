@@ -161,11 +161,11 @@ describe('getStatusLine', () => {
 
   it('进行中、还没有文本：理解中（星轨），与 statusText 无关', () => {
     const u = getStatusLine({ ...baseTurn, status: 'understanding', statusText: '别的' }, 3_000);
-    expect(u).toEqual({ kind: 'active', phase: 'understanding', text: '正在理解问题', meta: '3 秒' });
+    expect(u).toEqual({ kind: 'active', phase: 'understanding', text: '正在理解问题', meta: '本轮 3 秒' });
     expect(getStatusLine({ ...baseTurn, statusText: '先读一下 reducer' }, 12_400)).toMatchObject({
       phase: 'understanding',
       text: '正在理解问题',
-      meta: '12 秒',
+      meta: '本轮 12 秒',
     });
   });
   it('result 已到、正在等结果类（awaited）后台任务：保持 active/waiting，显示最近任务与已运行时长', () => {
@@ -179,7 +179,7 @@ describe('getStatusLine', () => {
       kind: 'active',
       phase: 'waiting',
       text: '等待后台：盯发版 CI',
-      meta: '1 分 5 秒',
+      meta: '本轮 1 分 5 秒',
       title: '等待后台：盯发版 CI',
     });
     const many = {
@@ -193,7 +193,7 @@ describe('getStatusLine', () => {
       kind: 'active',
       phase: 'waiting',
       text: '等待后台：盯发版 CI 等 2 个',
-      meta: '10 秒',
+      meta: '本轮 10 秒',
       title: '等待后台：盯发版 CI 等 2 个',
     });
     const noDesc = {
@@ -204,7 +204,7 @@ describe('getStatusLine', () => {
       kind: 'active',
       phase: 'waiting',
       text: '等待后台任务',
-      meta: '5 秒',
+      meta: '本轮 5 秒',
     });
   });
   it('思考和工具调用不改变状态：没有文本时仍是理解中', () => {
@@ -217,7 +217,7 @@ describe('getStatusLine', () => {
       kind: 'active',
       phase: 'text',
       text: '先读一下 reducer',
-      meta: '2 秒',
+      meta: '本轮 2 秒',
       title: '先读一下 reducer',
     });
     const t2 = { ...t1, steps: [...t1.steps, tool, thinking] };
@@ -261,8 +261,28 @@ describe('getStatusLine', () => {
   it('进行中：有未完成的子代理时附加进度，全部完成后不再显示', () => {
     const sub = (status: 'running' | 'done' | 'error') => ({ toolUseId: status, title: '', status, turn: baseTurn });
     const t = { ...baseTurn, subagents: [sub('done'), sub('running'), sub('error')] };
-    expect(getStatusLine(t, 5_000).meta).toBe('5 秒 · 子代理 2/3');
-    expect(getStatusLine({ ...t, subagents: [sub('done')] }, 5_000).meta).toBe('5 秒');
+    expect(getStatusLine(t, 5_000).meta).toBe('本轮 5 秒 · 子代理 2/3');
+    expect(getStatusLine({ ...t, subagents: [sub('done')] }, 5_000).meta).toBe('本轮 5 秒');
+  });
+  it('委派已完成但标题仍是最新输出：状态行显示本轮时长，委派独立计时', () => {
+    const now = 954_000;
+    const startedAt = 890_000;
+    const endedAt = startedAt + 56_768;
+    const run: SubagentRun = {
+      toolUseId: 'review', title: '复核结果', delegate: true, afterStep: 1, status: 'done',
+      turn: { ...baseTurn, status: 'done', startedAt, endedAt },
+    };
+    const turn = { ...baseTurn, steps: [text('开始复核')], subagents: [run] };
+    expect(formatDuration(endedAt - run.turn.startedAt)).toBe('57 秒');
+    expect(getStatusLine(turn, now)).toMatchObject({ text: '委派子代理：复核结果', meta: '本轮 15 分 54 秒' });
+    expect(getStatusLine({ ...turn, answer: '正在汇总' }, now)).toMatchObject({ text: '正在汇总', meta: '本轮 15 分 54 秒' });
+    const waitingTasks = [{ id: 'ci', kind: 'awaited' as const, description: '跑测试' }];
+    expect(getStatusLine({ ...turn, waitingTasks }, now)).toMatchObject({
+      phase: 'waiting', text: '等待后台：跑测试', meta: '本轮 15 分 54 秒',
+    });
+    expect(getStatusLine({ ...turn, status: 'done', endedAt: now }, now + 60_000).meta).toBe(
+      `${formatClock(now)} · 共 1 步 · 本轮用时 15 分 54 秒`,
+    );
   });
   it('进行中：压缩前清单轮显示「压缩 1/2：整理纪要」，随后压缩轮显示「压缩 2/2：生成摘要」，直接压缩仍为「正在压缩上下文…」', () => {
     const checkTurn = { ...baseTurn, note: 'compact-check' as const, statusText: '压缩 1/2：整理纪要', answer: '正在整理…' };

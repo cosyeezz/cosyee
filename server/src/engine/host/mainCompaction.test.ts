@@ -90,7 +90,7 @@ async function open(o: { sessionId?: string; engine?: MainEngineId; claude?: boo
     emit: (e: DriverEvent) => notify(e), record: () => store.readCompaction(sessionId) };
 }
 
-it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑一次，再次重启不复现', async kind => {
+it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，仅问题可答复一次', async kind => {
   const dir = join(process.env.COSYEE_HOME!, 'cosyee-prompts-' + randomUUID());
   const first = await open({ agy: true });
   const { database, sessionId } = first;
@@ -101,10 +101,23 @@ it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，双击只续跑
   const promptStore = new PromptStore(dir);
   const h = await open({ agy: true, database, promptStore });
   expect(h.main.promptItems()).toMatchObject([{ id, kind, stale: true }]);
-  const reply = kind === 'plan' ? { kind: 'approve' as const } : { kind: 'answer' as const, answers: { 选择: '甲' } };
+  if (kind === 'plan') {
+    const before = promptStore.read(sessionId);
+    expect(h.main.reply(id, { kind: 'approve' })).toBe(false);
+    expect(h.main.reply(id, { kind: 'revise', feedback: '重写' })).toBe(false);
+    expect(h.main.reply(id, { kind: 'skip' })).toBe(false);
+    expect(h.main.alive).toBe(false);
+    await h.main.holdForHandoff();
+    expect(h.main.canReset()).toBe(false);
+    expect(h.main.promptItems()).toMatchObject([{ id, kind, stale: true }]);
+    expect(promptStore.read(sessionId)).toEqual(before);
+    expect(h.asked()).toEqual([]);
+    return;
+  }
+  const reply = { kind: 'answer' as const, answers: { 选择: '甲' } };
   expect(h.main.reply(id, reply)).toBe(true);
   expect(h.main.reply(id, reply)).toBe(false);
-  await expect.poll(h.asked).toEqual([kind === 'plan' ? '批准计划' : '{"选择":"甲"}']);
+  await expect.poll(h.asked).toEqual(['{"选择":"甲"}']);
   await expect.poll(() => promptStore.read(sessionId).prompts).toEqual([]);
   await h.stop();
   const again = await open({ agy: true, database, promptStore: new PromptStore(dir) });

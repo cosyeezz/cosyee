@@ -9,7 +9,7 @@ export function DecidePanel({ entry, item, onAction }: { entry: DecideEntry; ite
     <PanelFrame label="需要你决定" waiting itemId={entry.itemId} title={item?.title} aside={item?.project}>
       <p className="cz-hub-result__concl">{entry.question}</p>
       <div className="cz-hub-choices">
-        {entry.options.slice(0, 3).map((o) => (
+        {entry.options.map((o) => (
           <button
             key={o.id}
             type="button"

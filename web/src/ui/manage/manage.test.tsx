@@ -186,6 +186,19 @@ describe('虚拟机命令行', () => {
 });
 
 describe('统一管理入口', () => {
+  it('设置只有显式点击打开调试模式才切换，普通关闭不切换', async () => {
+    const enter = vi.fn();
+    const close = vi.fn();
+    const client = createMockManageClient();
+    await renderNode(<ManageDialog key="first" client={client} onClose={close} onEnterDebug={enter} />);
+    await clickButton('关闭');
+    expect(enter).not.toHaveBeenCalled();
+    await renderNode(<ManageDialog key="second" client={client} onClose={close} onEnterDebug={enter} />);
+    await clickButton('打开调试模式');
+    expect(enter).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
   it('管家入口可选，打开账号页，关闭后回到设置按钮', async () => {
     const label = '管理账号、代理节点和虚拟机';
     await renderNode(<HubShell showModeSwitch={false} />);

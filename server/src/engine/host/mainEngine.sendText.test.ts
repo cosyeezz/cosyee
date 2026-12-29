@@ -40,35 +40,55 @@ it('排队只保存原文，撤回不消耗提示，实际开轮才展开并清�
   const first = h.send('开轮 HOLD', undefined, true);
   await untilTurn(h, 'running', first, '未开轮');
   runner(h).addPendingNote(PLAN_APPROVED_NOTE);
+  runner(h).addPendingNote('普通提醒');
   const id = h.send('不发');
   await until(() => h.store.pending(SID).some(q => q.messageId === id));
   expect(h.store.pending(SID).find(q => q.messageId === id)?.content).toEqual([{ type: 'text', text: '不发' }]);
-  expect(h.promptStore.read(SID).notes).toContain(PLAN_APPROVED_NOTE);
+  expect(h.promptStore.read(SID).notes).toEqual(['普通提醒']);
   await runner(h).cancelQueued(id);
   const next = h.send('保留');
   await until(() => h.store.pending(SID).some(q => q.messageId === next));
   version = 2;
   f.release();
   await untilTurn(h, 'idle', next, '未续发');
-  expect(f.received()).toEqual(['开轮 HOLD+1', `${PLAN_APPROVED_NOTE}\n保留+2`]);
+  expect(f.received()).toEqual(['开轮 HOLD+1', '普通提醒\n保留+2']);
   expect(h.promptStore.read(SID).notes).toEqual([]);
 }, 30_000);
 
-it('重启后磁盘上残留的提示随第一条消息带一次，带上就从磁盘删掉', async () => {
+it('重启后旧批准只读，普通提醒只带一次，不改写用户引用的原文', async () => {
   const h = f.boot();
   h.send('第一轮', undefined, true);
   await until(() => f.received().length === 1 && runner(h).status === 'idle');
   h.promptStore.addNote(SID, PLAN_APPROVED_NOTE);
+  h.promptStore.addNote(SID, '普通提醒');
   await h.close();
 
   const n = f.boot(f.crash());
   n.send('继续执行');
   await until(() => f.received().length === 2 && runner(n)?.status === 'idle');
-  expect(f.received()[1]).toBe(`${PLAN_APPROVED_NOTE}\n继续执行`);
-  expect(n.promptStore.read(SID).notes).toEqual([]);
-  n.send('第二步');
+  expect(f.received()[1]).toBe('普通提醒\n继续执行');
+  expect(n.promptStore.read(SID).notes).toEqual([PLAN_APPROVED_NOTE]);
+  const quote = `请解释这句历史文案：${PLAN_APPROVED_NOTE}`;
+  n.send(quote);
   await until(() => f.received().length === 3 && runner(n).status === 'idle');
-  expect(f.received()[2]).toBe('第二步');
+  expect(f.received()[2]).toBe(quote);
+  expect(n.promptStore.read(SID).notes).toEqual([PLAN_APPROVED_NOTE]);
+}, 30_000);
+
+it('系统通知不携带也不消耗普通提醒，旧批准回调不能重新插入', async () => {
+  const h = f.boot();
+  h.send('开始', undefined, true);
+  await until(() => f.received().length === 1 && runner(h).status === 'idle');
+  runner(h).addPendingNote('普通提醒');
+  runner(h).addPendingNote(PLAN_APPROVED_NOTE);
+  runner(h).inject('系统通知', h.sessionStore.configOf(SID)!);
+  await until(() => f.received().length === 2 && runner(h).status === 'idle');
+  expect(f.received()[1]).toBe('系统通知');
+  expect(h.promptStore.read(SID).notes).toEqual(['普通提醒']);
+  h.send('下一轮');
+  await until(() => f.received().length === 3 && runner(h).status === 'idle');
+  expect(f.received()[2]).toBe('普通提醒\n下一轮');
+  expect(h.promptStore.read(SID).notes).toEqual([]);
 }, 30_000);
 
 it('停用或恢复工具后随下一条消息说一次，界面仍显示原文；压缩后再补一次', async () => {

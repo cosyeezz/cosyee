@@ -41,6 +41,9 @@ import { DelegateExecution } from './execute.js';
 import { DelegateTools } from './tools.js';
 
 export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
+  /** 管家任务表在恢复前即锁定；租约未签发时禁止按普通会话执行。 */
+  controlled?: boolean;
+  authority?(): import('../hub/assignmentRuntime.js').JobAuthority | undefined;
   /** 测试用：覆盖 backend.run */
   run?: RunFn;
   /** 测试用：覆盖 taskContext 的 git 调用 */
@@ -176,6 +179,19 @@ export function helloMismatchNote(text: string): string {
 }
 
 export class DelegateJobs {
+  private boundAssignment?: import('../hub/assignmentRuntime.js').JobAuthority;
+  get assignment() { return this.boundAssignment; }
+  private persistedOwner = false;
+  get controlled() { return this.persistedOwner || !!this.o.controlled || !!this.assignment; }
+  resumeAssignments(authority: import('../hub/assignmentRuntime.js').JobAuthority) {
+    if (this.assignment === authority) this.resume.resumeAssignments();
+  }
+  bindAssignment(authority: import('../hub/assignmentRuntime.js').JobAuthority) {
+    this.boundAssignment = authority;
+    return (notice: DelegateNotification) => {
+      if (this.assignment === authority) this.notifications.ackNotification(notice);
+    };
+  }
   private readonly tools: DelegateTools;
   private readonly table = new JobTable(job => this.persistence.upsertEvictedIndex(job));
   private readonly notifications: DelegateNotifications;
@@ -222,6 +238,8 @@ export class DelegateJobs {
     const retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;
     const rateLimitMaxWaitMs = o.rateLimitMaxWaitMs ?? RATE_LIMIT_MAX_WAIT_MS;
     this.persistence = new DelegatePersistence({
+      controlled: () => this.controlled,
+      authority: () => this.assignment,
       storage: { results: o.results, ids: o.ids, persist: o.persist },
       persistDebounceMs: o.persistDebounceMs ?? 200,
       getJobs: () => this.table.all,
@@ -314,7 +332,8 @@ export class DelegateJobs {
       statsOf,
       helloMismatchNote,
     });
-    this.resume = new DelegateResume(o, {
+    this.resume = new DelegateResume({ ...o, markControlled: () => { this.persistedOwner = true; },
+      authority: () => this.assignment }, {
       now: this.now, closed, live: (job, gen) => this.finish.live(job, gen), changed: () => this.changed(), mkProgress,
       table: this.table, persistence: this.persistence, notifications: this.notifications,
       execution: this.execution, drainControl: this.drainControl,
@@ -324,6 +343,10 @@ export class DelegateJobs {
 
   /** MCP tools/call：name 不带前缀；返回 MCP 工具结果 */
   async callTool(name: string, args: Json, ctx: DelegateCtx, toolUseId: string, signal: AbortSignal): Promise<Json> {
+    if ((this.controlled || ctx.assignment) && (!this.assignment
+      || ctx.assignment?.authority !== this.assignment || !ctx.assignment.valid())) {
+      return { isError: true, content: [{ type: 'text', text: '委派未获授权' }] };
+    }
     return this.tools.callTool(name, args, ctx, toolUseId, signal);
   }
 
@@ -331,6 +354,7 @@ export class DelegateJobs {
   stopByToolUse(toolUseId: string): boolean {
     if (!toolUseId) return false;
     const job = this.table.runningByToolUse(toolUseId);
+    if (this.controlled) return false;
     return job ? this.finish.stopJob(job, 'user') : false;
   }
 
@@ -339,9 +363,12 @@ export class DelegateJobs {
     if (this.wrapping || !toolUseId || !text.trim()) return false;
     const job = this.table.runningByToolUse(toolUseId);
     if (!job) return false;
+    if (this.controlled) return false;
     this.updates.append(job, text, mode);
     return true;
   }
+
+  hasConversation(id: string) { return !!this.table.find(id); }
 
   list(): DelegateJobInfo[] {
     return this.table.list();
@@ -367,7 +394,7 @@ export class DelegateJobs {
 
   /** 汇总待投通知与本次等待的前台委派结果，全文仍由 delegate_result 读取。 */
   handoffDigest(): { text: string; notifications: DelegateNotification[] } | null {
-    return this.notifications.handoffDigest();
+    return this.controlled ? null : this.notifications.handoffDigest();
   }
 
   /** 尚未成功送达主会话的通知列表快照 */
@@ -381,7 +408,7 @@ export class DelegateJobs {
 
   /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘。交接时带上目标会话，让它也能读这些结果 */
   ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
-    this.notifications.ackNotification(notification, target);
+    if (!this.controlled) this.notifications.ackNotification(notification, target);
   }
 
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */

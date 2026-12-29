@@ -87,8 +87,12 @@ export abstract class DeliveryLane {
     return this.wait?.(id, openingOf) ?? false;
   }
 
+  /** 仅主会话宿主安装；裸引擎不依赖宿主的旧记录。 */
+  legacyGuard?: (id: string) => () => boolean;
+  protected legacyAllowed(id: string) { return this.legacyGuard?.(id)() ?? true; }
+
   protected canPump(_id: string): boolean { return true; }
-  protected canStartSystem(): boolean { return true; }
+  protected canStartSystem(_id: string): boolean { return true; }
 
   protected readonly afterSystem = new Map<string, () => void>();
 
@@ -99,8 +103,10 @@ export abstract class DeliveryLane {
     deliverReserved: (prepared: T, claim: DeliveryClaim, batch: EngineQueueItem[]) => Promise<R>;
     binding: string;
   }): Promise<R | undefined> {
-    if (!this.canStartSystem()) throw fault('CONFLICT', '正在恢复，请稍后');
-    const available = () => !this.disposed && !this.preparing.has(sessionId) && !this.urgentCount.has(sessionId)
+    const permit = this.legacyGuard?.(sessionId);
+    if (permit && !permit()) return;
+    if (!this.canStartSystem(sessionId)) throw fault('CONFLICT', '正在恢复，请稍后');
+    const available = () => !this.disposed && this.canStartSystem(sessionId) && !this.preparing.has(sessionId) && !this.urgentCount.has(sessionId)
       && !this.liveEnvNeedsWait(sessionId);
     // 首次检查挡住已有未决；准备前再核对同步重入。准备返回后由预留写锁的 NOT EXISTS 判定。
     if (this.systemHeads.has(sessionId) || !available() || this.store.receipts.hasPending(sessionId)) return;
@@ -116,10 +122,11 @@ export abstract class DeliveryLane {
       const prepared = await options.prepare();
       if (this.systemHeads.get(sessionId) !== token || prepared === undefined || !available() || !options.ready(prepared) || !available()
           || this.systemHeads.get(sessionId) !== token) return;
+      if (permit && !permit()) return;
       claim = this.store.receipts.reserve(sessionId, randomUUID(), [item, ...batch], 'prompt', {
         origin: options.origin, binding: options.binding, separateTail: separate ? tail : undefined,
-        checkQueue: () => options.origin.kind !== 'interrupted' || (separate ? this.releaseResumeTail(sessionId)
-          : !this.holdReasons(sessionId).some(r => r !== 'compact' && r !== 'restart')),
+        checkQueue: () => (!permit || permit()) && (options.origin.kind !== 'interrupted' || (separate ? this.releaseResumeTail(sessionId)
+          : !this.holdReasons(sessionId).some(r => r !== 'compact' && r !== 'restart'))),
       });
       if (!claim) return;
       this.activeDeliveries.add(claim.attempt);

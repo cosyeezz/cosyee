@@ -130,6 +130,12 @@ export class DelegateExecution {
     if (!this.canContinue(job, gen)) return;
     const rec0 = this.persistence.getId(job.conversationId) ?? (await this.persistence.resolveIdRecord(job.conversationId));
     if (!this.canContinue(job, gen)) return;
+    const checkAssignment = () => {
+      const ctx = job.ctx;
+      if (ctx?.assignment && !ctx.assignment.authority.check({ step: 'dispatch', session: rec0?.sessionId, conversationId: job.conversationId,
+        cwd: job.cwd || ctx.cwd, backend: rec0?.backend, accountId: rec0?.accountId, agent: job.agent.name,
+        readOnly: ctx.readOnly })) throw new Error('委派未获授权');
+    };
     const remoteMachine =
       job.agent.remote?.machine ??
       (rec0?.backend === 'remote' && rec0.accountId ? rec0.accountId : undefined);
@@ -145,6 +151,7 @@ export class DelegateExecution {
         }
         continue;
       }
+      checkAssignment();
       request = this.routing.requestSlot(job, gen, rec0, remoteMachine);
       acquired = request.acquired;
       if (!acquired) {
@@ -182,6 +189,7 @@ export class DelegateExecution {
       }
       break;
     }
+    try { checkAssignment(); } catch (error) { acquired.release(); throw error; }
     job.queuedForSlot = false;
     queued?.();
     const release = this.routing.hold(job, acquired);

@@ -129,6 +129,7 @@ export interface PersistedJob {
 }
 
 export interface PersistedJobs {
+  controlled?: true;
   jobs: PersistedJob[];
   pendingNotifications: DelegateNotification[];
   /** 已送达主会话但尚未用 delegate_result 读完的通知（重启保留，供压缩后提醒） */

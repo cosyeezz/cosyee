@@ -48,6 +48,8 @@ export interface PersistenceStorage {
 }
 
 interface DelegatePersistenceOptions {
+  controlled?(): boolean;
+  authority?(): import('../hub/assignmentRuntime.js').JobAuthority | undefined;
   storage: PersistenceStorage;
   persistDebounceMs: number;
   getJobs: () => readonly PersistableJob[];
@@ -152,6 +154,7 @@ export class DelegatePersistence {
     }
     return {
       jobs,
+      ...(this.o.controlled?.() && { controlled: true }),
       pendingNotifications: this.o.getPending().map((p) => {
         const n = p.n;
         // 全文已单独落盘：快照里只留开头（通知注入只用开头的错误原因，全文靠 delegate_result 取）
@@ -221,6 +224,7 @@ export class DelegatePersistence {
   /** 结果先进内存，由调用方随后的快照一起落盘 */
   storeResult(text: string, conversationId: string): string {
     const resultId = `res_${randomUUID().replace(/-/g, '')}`;
+    this.o.authority?.()?.result(conversationId, resultId);
     this.results.set(resultId, text);
     if (this.results.size > MAX_JOBS) this.results.delete(this.results.keys().next().value!);
     if (this.o.storage.persist) this.commit.results = [...this.commit.results, { id: resultId, conversationId, text }];
@@ -241,6 +245,7 @@ export class DelegatePersistence {
 
   saveIdRecord(id: string, rec: DelegateIdRecord): void {
     if (this.disposed) return;
+    if (rec.sessionId) this.o.authority?.()?.started(id, rec.sessionId);
     this.cacheId(id, rec);
     this.o.storage.ids?.saveId(id, rec).catch((e) => this.warn('[delegate] 委派会话落盘失败:', e));
   }

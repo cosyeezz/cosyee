@@ -4,19 +4,20 @@ import { Button, GhostButton } from '../kit';
 import { CountNumber, PanelFrame } from './PanelFrame';
 import { ReplyBox } from './ReplyBox';
 import { useCountdown } from './useCountdown';
-import type { HubAction, HubItem, IntentEntry } from './types';
+import type { HubAction, HubItem, HubSubmission, IntentEntry } from './types';
 
 export interface IntentPanelProps {
   entry: IntentEntry;
   item?: HubItem;
   rate?: number;
-  onAction?: (a: HubAction) => void;
+  manual?: boolean;
+  onAction?: (a: HubAction) => HubSubmission;
 }
 
-function Live({ entry, item, rate, onAction }: IntentPanelProps) {
+function Live({ manual, entry, item, rate, onAction }: IntentPanelProps) {
   const [editing, setEditing] = useState(false);
   const confirm = () => onAction?.({ type: 'intent', key: entry.key, op: 'confirm' });
-  const left = useCountdown(entry.seconds, { paused: editing || !onAction, rate, onDone: confirm });
+  const left = useCountdown(entry.seconds, { paused: !!manual || editing || !onAction, rate, onDone: confirm });
   return (
     <PanelFrame
       label="我的理解"
@@ -25,11 +26,11 @@ function Live({ entry, item, rate, onAction }: IntentPanelProps) {
       aside={item?.project}
       footer={
         <>
-          <CountNumber left={left} paused={editing} />
-          <span className="cz-hub-panel__hint">到时自动开始</span>
+          {!manual && <><CountNumber left={left} paused={editing} />
+            <span className="cz-hub-panel__hint">到时自动开始</span></>}
           <span className="cz-hub-grow" />
           <GhostButton onClick={() => setEditing((v) => !v)} aria-expanded={editing}>改一下</GhostButton>
-          <Button size="sm" variant="primary" onClick={confirm} disabled={!onAction}>没错，开始</Button>
+          <Button size="sm" variant="primary" onClick={confirm} disabled={!onAction || editing}>{manual ? '确认意图' : '没错，开始'}</Button>
         </>
       }
     >
@@ -38,7 +39,7 @@ function Live({ entry, item, rate, onAction }: IntentPanelProps) {
         {entry.effects.map((e) => <li key={e}>{e}</li>)}
       </ul>
       {editing && (
-        <ReplyBox label="纠正理解" placeholder="哪里不对，直接说" onSend={(text) => onAction?.({ type: 'intent', key: entry.key, op: 'correct', text })} />
+        <ReplyBox label="纠正理解" placeholder="哪里不对，直接说" onSend={onAction && ((text) => onAction({ type: 'intent', key: entry.key, op: 'correct', text }))} />
       )}
     </PanelFrame>
   );

@@ -668,17 +668,17 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     expect(host!.querySelector('.cz-tool')).toBeNull();
   });
 
-  it('重启前未确认的计划（stale）显示「重启前未确认」且无流光', async () => {
+  it.each([false, true])('旧计划仅保留可回看正文，不提示待确认，stale=%s', async stale => {
     const prompt: PendingPrompt = {
       kind: 'plan',
       id: 'p_stale',
       toolUseId: 'tu_p_stale',
       at: 1,
       plan: '# 重启前计划',
-      stale: true,
+      stale,
     };
     const turn = makeTurn('t1', {
-      steps: [planStep('tu_p_stale', '# 重启前计划')],
+      steps: [planStep('tu_p_stale', '工具输入')],
     });
     await mount(
       { turns: [turn] },
@@ -687,8 +687,11 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
 
     const block = host!.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="tu_p_stale"]');
     expect(block).not.toBeNull();
-    expect(block!.classList.contains('is-on')).toBe(false);
-    expect(block!.textContent).toContain('重启前未确认');
+    expect(block!.querySelector('.cz-beam.is-on')).toBeNull();
+    expect(block!.hasAttribute('data-prompt-id')).toBe(false);
+    expect(block!.textContent).toContain(stale ? '重启前未确认（只读）' : '历史计划（只读）');
+    const head = block!.querySelector<HTMLButtonElement>('.cz-prompt-block__head')!;
+    if (head.getAttribute('aria-expanded') === 'false') act(() => head.click());
     expect(block!.querySelector('.cz-prompt-block__title')?.textContent).toBe('执行计划');
     expect(block!.textContent).toContain('重启前计划');
   });

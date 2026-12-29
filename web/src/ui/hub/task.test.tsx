@@ -127,6 +127,229 @@ describe('发给谁', () => {
   });
 });
 
+describe('真实管家入口', () => {
+  it('不自动处理卡片，不开放推送；决定与合并都携带原卡 key', () => {
+    const onAction = vi.fn();
+    show(<HubShell live showModeSwitch={false} items={items} flow={[match, intent, deliver, {
+      kind: 'decide', key: 'decision', itemId: 2, question: '怎么处理？',
+      options: [{ id: 'keep', label: '保留', effect: '不改' }],
+    }]} onAction={onAction} />);
+    tick(60_000);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(host.textContent).not.toMatch(/自动开始|立即确定|合并并提交/);
+    click('确认意图');
+    click('保留不改');
+    click('合并');
+    expect(onAction.mock.calls).toEqual([
+      [{ type: 'intent', key: 'i', op: 'confirm' }],
+      [{ type: 'decide', key: 'decision', optionId: 'keep' }],
+      [{ type: 'deliver', key: 'd', op: 'merge' }],
+    ]);
+  });
+
+  it('新建失败保留原文和工作空间，受理后才回问答', async () => {
+    const onSend = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    show(<HubShell live showModeSwitch={false} workspaces={workspaces} onSend={onSend} />);
+    click('发给谁');
+    expect(document.body.textContent).not.toContain('管理工作空间');
+    act(() => { [...document.querySelectorAll<HTMLElement>('.cz-hub-pick__row')].find(r => r.textContent?.includes('商城'))!.click(); });
+    type('交代一件事', ' 原文 ');
+    await act(async () => { button('发送').click(); });
+    expect(host.querySelector('textarea')!.value).toBe(' 原文 ');
+    expect(button('发给谁').textContent).toContain('商城');
+    await act(async () => { button('发送').click(); });
+    expect(onSend.mock.calls[1]).toEqual([' 原文 ', { kind: 'new', workspaceId: 'shop' }]);
+    expect(host.querySelector('textarea')!.value).toBe('');
+    expect(button('发给谁').textContent).toContain('问答');
+  });
+
+  it('已选工作空间被禁用时明确标记不可用，保留原文且不改投问答', () => {
+    const onSend = vi.fn();
+    const shell = (disabled: boolean) => <HubShell live showModeSwitch={false} onSend={onSend}
+      workspaces={[{ ...workspaces[0], disabled }]} />;
+    show(shell(false));
+    click('发给谁');
+    act(() => { document.querySelectorAll<HTMLButtonElement>('.cz-hub-pick__row')[1].click(); });
+    type('交代一件事', ' 原文 ');
+    show(shell(true));
+    expect(button('发给谁').textContent).toContain('目标不可用');
+    expect(button('发送').disabled).toBe(true);
+    expect(host.querySelector('textarea')!.value).toBe(' 原文 ');
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  const activeItem = (id: number): HubItem => ({ ...item(id, 'running', 1), canReply: true });
+  const drawerInput = () => host.querySelector<HTMLInputElement>('aside .cz-hub-reply input')!;
+  const editDrawer = (text: string) => act(() => {
+    const field = drawerInput();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, text);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  it('详情消失只读保留草稿，切换事项不串稿；恢复后仅清受理项，切换身份清空', async () => {
+    const onReply = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const shell = (view: number, seq: number, rows: HubItem[], identity = 'a') => <HubShell key={identity} live
+      showModeSwitch={false} items={rows} onReply={onReply} openRequest={{ view, seq }} />;
+    const both = [activeItem(1), activeItem(2)];
+    show(shell(1, 1, both));
+    click('回复这件事');
+    editDrawer(' 第一份 ');
+    show(shell(1, 1, [activeItem(2)]));
+    expect(host.querySelector('aside [role="alert"]')?.textContent).toContain('#1 暂不可用');
+    expect(drawerInput().value).toBe(' 第一份 ');
+    expect(drawerInput().readOnly).toBe(true);
+    const submit = () => host.querySelector<HTMLButtonElement>('aside button[aria-label="发送"]')!;
+    expect(submit().disabled).toBe(true);
+    act(() => { drawerInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    expect(onReply).not.toHaveBeenCalled();
+    show(shell(2, 2, both));
+    click('回复这件事');
+    expect(drawerInput().value).toBe('');
+    editDrawer('第二份');
+    show(shell(1, 3, both));
+    expect(drawerInput().readOnly).toBe(false);
+    await act(async () => { submit().click(); });
+    expect(drawerInput().value).toBe(' 第一份 ');
+    await act(async () => { submit().click(); });
+    expect(onReply.mock.calls).toEqual([[1, ' 第一份 '], [1, ' 第一份 ']]);
+    show(shell(2, 4, both));
+    expect(drawerInput().value).toBe('第二份');
+    show(shell(1, 5, both));
+    expect(drawerInput()).toBeNull();
+    show(shell(2, 6, both, 'b'));
+    click('回复这件事');
+    expect(drawerInput().value).toBe('');
+  });
+
+  it('旧报告与 task 详情互换及关闭重开时保留同事项草稿', () => {
+    const onReply = vi.fn();
+    const shell = (row: HubItem, seq = 1) => <HubShell live showModeSwitch={false} items={[row]}
+      onReply={onReply} openRequest={{ view: 1, seq }} />;
+    const row = activeItem(1);
+    show(shell(row));
+    click('回复这件事');
+    editDrawer('原草稿');
+    show(shell({ ...row, task: { stage: 'build', blocks: [], members: [], modules: [], edges: [], revisions: [], messages: [], log: [] } }));
+    expect(drawerInput().value).toBe('原草稿');
+    editDrawer('修改后');
+    show(shell(row));
+    expect(drawerInput().value).toBe('修改后');
+    act(() => { host.querySelector<HTMLElement>('.cz-hub-scrim')!.click(); });
+    expect(drawerInput()).toBeNull();
+    show(shell(row, 2));
+    expect(drawerInput().value).toBe('修改后');
+    expect(onReply).not.toHaveBeenCalled();
+  });
+
+  it('迁移回复全选删除后保留原输入节点，受理或离开后不残留空框', () => {
+    const onReply = vi.fn();
+    const row = activeItem(1);
+    const task: HubItem = { ...row, task: { stage: 'build', blocks: [], members: [], modules: [], edges: [], revisions: [], messages: [], log: [] } };
+    const open = (first: HubItem, view: number, seq: number) => show(<HubShell live showModeSwitch={false}
+      items={[first, { ...task, id: 2 }]} onReply={onReply} openRequest={{ view, seq }} />);
+    open(row, 1, 1);
+    click('回复这件事');
+    editDrawer('待替换');
+    open(task, 1, 1);
+    const field = drawerInput();
+    field.select();
+    editDrawer('');
+    expect(drawerInput()).toBe(field);
+    expect(field.value).toBe('');
+    const submit = () => host.querySelector<HTMLButtonElement>('aside button[aria-label="发送"]')!;
+    expect(submit().disabled).toBe(true);
+    editDrawer('改写');
+    expect(drawerInput()).toBe(field);
+    act(() => { submit().click(); });
+    expect(onReply.mock.calls).toEqual([[1, '改写']]);
+    expect(drawerInput()).toBeNull();
+    open(row, 1, 2);
+    click('回复这件事');
+    editDrawer('准备删除');
+    open(task, 1, 2);
+    editDrawer('');
+    expect(drawerInput().value).toBe('');
+    open(task, 2, 3);
+    expect(drawerInput()).toBeNull();
+    open(task, 1, 4);
+    expect(drawerInput()).toBeNull();
+  });
+
+  const locked = [
+    { ...item(1, 'running', 1), canReply: false, meta: '已批准，等待合并' },
+    { ...item(2, 'done', 2), canReply: false, meta: '已合并' },
+    { ...item(3, 'done', 3), canReply: false, meta: '已放弃' },
+  ];
+
+  it('已合并、已放弃和等待合并任务可查阅，不出现在补充目标和抽屉回复入口', () => {
+    const onSend = vi.fn();
+    const all = [...locked, { ...item(4, 'running', 4), canReply: true }];
+    const shell = (view: 'list' | number, seq: number) => <HubShell live showModeSwitch={false} items={all}
+      onSend={onSend} onReply={vi.fn()} openRequest={{ view, seq }} />;
+    show(shell('list', 1));
+    for (const it of locked) {
+      expect(host.textContent).toContain(it.title);
+      expect(host.querySelector(`[aria-label="回复 #${it.id}"]`)).toBeNull();
+    }
+    expect(button('回复 #4').disabled).toBe(false);
+    for (const it of locked) {
+      show(shell(it.id, it.id + 1));
+      expect(button('回复这件事').disabled).toBe(true);
+    }
+    click('任务');
+    click('发给谁');
+    const menu = document.querySelector('.cz-hub-pick')!;
+    for (const it of locked) expect(menu.textContent).not.toContain(it.title);
+    expect(menu.textContent).toContain('任务4');
+  });
+
+  it('选中后任务转入等待合并，主输入和已展开抽屉均不能继续发送', () => {
+    const onSend = vi.fn();
+    const onReply = vi.fn();
+    const shell = (it: HubItem, view: 'list' | number, seq: number) => <HubShell live showModeSwitch={false}
+      items={[it]} onSend={onSend} onReply={onReply} openRequest={{ view, seq }} />;
+    const active = { ...item(1, 'running', 1), canReply: true };
+    show(shell(active, 'list', 1));
+    click('回复 #1');
+    type('交代一件事', '保留草稿');
+    show(shell(active, 1, 2));
+    click('回复这件事');
+    const field = host.querySelector('input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '抽屉草稿');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    show(shell(locked[0], 1, 2));
+    expect(button('发给谁').textContent).toContain('目标不可用');
+    expect(host.querySelector('textarea')!.value).toBe('保留草稿');
+    expect(field.value).toBe('抽屉草稿');
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>('button[aria-label="发送"]')];
+    expect(buttons).toHaveLength(2);
+    expect(buttons.every(b => b.disabled)).toBe(true);
+    act(() => {
+      for (const el of [field, host.querySelector('textarea')!]) {
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      }
+    });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onReply).not.toHaveBeenCalled();
+  });
+
+  it('卡内返工失败不丢原文', async () => {
+    const onAction = vi.fn().mockResolvedValue(false);
+    show(<HubShell live showModeSwitch={false} flow={[deliver]} onAction={onAction} />);
+    click('继续修改');
+    const field = host.querySelector('input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '补证据');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { button('发送').click(); });
+    expect(field.value).toBe('补证据');
+    expect(onAction).toHaveBeenCalledWith({ type: 'deliver', key: 'd', op: 'revise', text: '补证据' });
+  });
+});
+
 describe('排序', () => {
   it('等你回复 > 进行中 > 完成，组内新的在前', () => {
     expect(sortItems(items).map((i) => i.id)).toEqual([3, 4, 2, 1]);

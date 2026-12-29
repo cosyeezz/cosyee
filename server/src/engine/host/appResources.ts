@@ -22,7 +22,7 @@ import { composeMainPrompt } from '../../systemPrompt/runtime.js';
 import { vaultTools } from '../../vault/mcp.js';
 import { fault, type CosyeeToolSpec, type ResourceRequest } from '../contract.js';
 import { isAcpEngine } from '../types.js';
-import { defaultCosyeeTools } from '../resources/catalog.js';
+import { bridgeId, defaultCosyeeTools } from '../resources/catalog.js';
 import { hostToolPolicy, toolAllowed, toolCategory } from '../resources/tools.js';
 import { HOST_DEFINITION_TOOL_NAMES, HOSTED_KIT_TOOL_NAMES } from '../tools/registry.js';
 import type { LocalResources } from '../resources/application.js';
@@ -129,8 +129,13 @@ export function definitions(
     category: toolCategory(d.name) }))];
 }
 
+export interface AppResourceContext extends AppToolContext {
+  /** 仅确认普通会话时返回 null；已登记但无授权返回 []，身份未知必须抛错。 */
+  hubRoleTools?(sessionId: string): readonly CosyeeToolSpec[] | null;
+}
+
 export function appResources(
-  c: AppToolContext,
+  c: AppResourceContext,
   r: ResourceRequest,
   recall = false,
   overrides?: ToolOverridesSnapshot,
@@ -144,6 +149,28 @@ export function appResources(
     throw fault('UNSUPPORTED', '请通过应用修改技能或 MCP 配置');
   }
   const flags = init.flagSettings?.();
+  if (c.hubRoleTools) {
+    if (!init.sessionId) throw fault('SESSION_CLOSED', '会话资源归属不符');
+    const role = c.hubRoleTools(init.sessionId);
+    if (role !== null) {
+      if (!Array.isArray(role) || r.sessionId !== init.sessionId || r.spec.sessionId !== init.sessionId) {
+        throw fault('SESSION_CLOSED', '无法确认管家会话身份');
+      }
+      // 空覆盖不会关闭磁盘发现；解析器在绑定前已取得 discovery，不能在这里替换请求。
+      const { skills, externalMcp, accountConfig } = r.spec.policy.discovery;
+      if (skills || externalMcp || accountConfig) throw fault('UNSUPPORTED', '管家会话须关闭技能和外部 MCP 发现');
+      const tools = hostToolPolicy(r.spec, r.policy?.tools, denyList(c, flags), nativeSubagentTools(engine));
+      const removed = r.policy?.mcp?.remove;
+      const defs: CosyeeToolSpec[] = removed?.includes('cosyee') ? [] : role.filter((t: CosyeeToolSpec) =>
+        (/^hub_[a-zA-Z0-9_]+$/.test(t.name) || (!!init.delegateJobs && /^delegate(?:_send|_result|_stop)?$/.test(t.name))) && toolAllowed(tools, bridgeId(t.name), t.category, false, t.name));
+      return {
+        configDir: init.account?.dir ?? null, definitions: defs, controlledMentions: true,
+        policy: { tools: { ...tools, only: defs.map(t => bridgeId(t.name)) }, readOnly: r.policy?.readOnly,
+          skills: {}, mcp: { remove: removed } },
+        prompt: () => '',
+      };
+    }
+  }
   const configured = skillModes(flags?.skillOverrides);
   const skills = { ...(init.capabilities?.effectiveSkills(configured) ?? configured), ...r.policy?.skills };
   const deny = denyList(c, flags);

@@ -9,7 +9,6 @@ import { initialEffort, usesAccountCatalog } from '../core/effort';
 import { entryTitle, claudeUsable } from '../ui/sidebar/accountParts';
 import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
 import type { HeaderAccountMark } from '../ui/header/SessionHeader';
-import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
 import type { DraftAccountMenu } from '../ui/composer/DraftAccountPicker';
 import { recommendAccount } from '../ui/header/accountAvail';
 import { SwitchAccountDialog, defaultModelConfig, type AccountModelSource } from '../ui/header/SwitchAccountDialog';
@@ -189,15 +188,6 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
     return s.accountMissing || (s.account && !menu?.enabled.has(s.account)) ? menu?.missing : menu?.normal;
   }, [rowMenus]);
   const rowAccount = rowMenus.get(engine)?.normal;
-
-  // 计划卡「选择账号」：可选账号不含当前会话的账号，一个都不剩就不显示按钮；额度与会话切换框共用同一份数据
-  const planAccounts = useMemo<PlanAccountMenu | undefined>(() => {
-    if (!multi || !current || !list) return undefined;
-    const cur = current.account ?? activeId;
-    const targets = options.filter(a => a.id !== cur).map(a => ({ ...a, quota: quotaOf(accounts, a.id) }));
-    if (!targets.length) return undefined;
-    return { from: cur ? { id: cur, label: labelOf(cur) } : null, targets, onOpen: ensureAccounts };
-  }, [multi, current, activeId, list, options, accounts, labelOf]);
 
   // 新会话底栏「选择账号」：列出全部账号；只有一个账号时不显示
   const draftAccounts = useMemo<DraftAccountMenu | undefined>(() => {
@@ -714,5 +704,5 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
   // 账号列表还没拉到（例如新会话刚切换引擎）：手机端合并选择器据此给账号段占位，不让面板忽高忽低
   const draftAccountsLoading = !list;
 
-  return { rowAccount, rowAccountOf, planAccounts, draftAccounts, draftAccountsLoading, headerMark, notice, transferring, stopHandoff, chooseNetwork, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
+  return { rowAccount, rowAccountOf, draftAccounts, draftAccountsLoading, headerMark, notice, transferring, stopHandoff, chooseNetwork, onHandoff, openDialog, trail: trailNode, dialog: dialogNode, handoffDialog: handoffNode };
 }

@@ -4,6 +4,10 @@
 //   主进程 → 本进程  { type: 'init', token, webDist, host, port, stateFile? }   必须先发，令牌不走环境变量（否则会被 claude 子进程继承）
 //                    { type: 'shutdown' }                         优雅退出
 //   本进程 → 主进程  { type: 'ready', port } | { type: 'error', message, code? } | { type: 'stopped' }
+import './stripTrialEnv.js';
+import path from 'node:path';
+import { stripTrialEnv, validateTrial, type HubTrial } from '../../shared/src/hubTrialGate.js';
+import type { HubRuntimeHost } from './hub/assembly.js';
 import { startServer } from './server.js';
 
 /** 构建时由 esbuild 注入（见 desktop/scripts/build-server.mjs）；直接用 tsx 跑时没有 */
@@ -22,6 +26,27 @@ interface InitMsg {
   host: string;
   port: number;
   stateFile?: string;
+  trial?: unknown;
+  regularUserData?: string;
+  packaged?: boolean;
+}
+
+// 仅允许将来的受信构建静态接入，不能从 IPC、环境或配置加载工厂。
+type TrialFactory = (trial: Readonly<HubTrial>) => HubRuntimeHost & { mergeGit?: never };
+function trialOptions(m: InitMsg, factory?: TrialFactory) {
+  if (m.trial === undefined) return { stateFile: m.stateFile };
+  const trial = validateTrial(m.trial, {
+    packaged: m.packaged === true, dev: process.env.COSYEE_DESKTOP_DEV === '1',
+    userData: m.regularUserData ?? '', host: m.host, authToken: m.token,
+  });
+  if (m.stateFile !== undefined || process.env.COSYEE_HOME !== trial.dataRoot || !factory) {
+    throw new Error('管家隔离试用宿主未就绪');
+  }
+  const hub = factory(Object.freeze(trial));
+  if ('mergeGit' in hub || hub.databasePath !== path.join(trial.dataRoot, 'hub.db')) {
+    throw new Error('管家隔离试用宿主配置无效');
+  }
+  return { stateFile: path.join(trial.dataRoot, 'state.json'), hub };
 }
 
 const parentPort = (process as unknown as { parentPort?: ParentPort }).parentPort;
@@ -37,11 +62,12 @@ async function onInit(m: InitMsg): Promise<void> {
   if (started) return;
   started = true;
   try {
+    stripTrialEnv(process.env);
     const srv = await startServer({
       host: m.host,
       port: m.port, // 0 = 随机；实际端口通过 ready 消息告诉主进程
       webDist: m.webDist,
-      stateFile: m.stateFile,
+      ...trialOptions(m),
       authToken: m.token,
       prefetchSpeech: process.env.COSYEE_SPEECH !== '0',
       version: typeof __COSYEE_VERSION__ === 'string' ? __COSYEE_VERSION__ : undefined,

@@ -1,14 +1,14 @@
 import { testSessions } from './session/sessionFixture.js';
 // 主会话待回应请求（AskUserQuestion / ExitPlanMode）与 pendingNotes 持久化与重启恢复单测：
 // 覆盖 PromptStore 原子写与空删、Runner 落盘同步、P4 shutdown 写 deny 且保留磁盘记录、
-// 重启快照带 stale: true、stale approve / revise / 问答回答三条路径、P5 notes 注入一次、
-// P3 planHandoff 从磁盘取正文、forgetSession 删除文件。
+// 重启快照只下发问答，旧计划不续跑、不改权限、不消费记录、
+// P3 旧计划交接不消费磁盘记录、forgetSession 删除文件。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { planHandoffMessage, type PendingPrompt, type ServerMsg, type SessionConfig } from '@cosyee/shared';
-import { Manager, STALE_PLAN_APPROVE_TEXT, formatStalePromptReply } from './claude/manager.js';
+import { type PendingPrompt, type ServerMsg, type SessionConfig } from '@cosyee/shared';
+import { Manager, formatStalePromptReply } from './claude/manager.js';
 import { PLAN_APPROVED_NOTE } from './engine/shared/planReply.js';
 import { PromptStore, toPendingPrompt } from './claude/promptStore.js';
 import { DotState } from './state.js';
@@ -121,7 +121,7 @@ describe('PromptStore 同步原子落盘与基本操作', () => {
   });
 });
 
-describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planHandoff、删除会话清理', () => {
+describe('Manager 重启恢复：问答可恢复、旧计划只读、删除会话清理', () => {
   const stores = new TestStores();
   let dir = '';
   let cwd = '';
@@ -160,7 +160,10 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       sessions: Object.assign(testSessions(dots), {
         findCwd: async () => cwd,
         locate: async () => ({ file: path.join(dir, `${SID1}.jsonl`) }),
-        locateSync: () => ({ file: path.join(dir, `${SID1}.jsonl`), dir }),
+        locateSync: (id: string) => {
+          const file = path.join(dir, `${id}.jsonl`);
+          return fs.existsSync(file) ? { file, dir } : null;
+        },
       }),
       sessionStore,
       accounts: {
@@ -171,7 +174,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     return { m, host, dots, configs, bound, promptStore: new PromptStore(dots.stateDir) };
   }
 
-  it('重启后订阅快照带 stale: true，且 waiting-user inflight 不自动续接', async () => {
+  it('重启后订阅只下发 stale 问答，且 waiting-user inflight 不自动续接', async () => {
     const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots1 = new DotState(store1);
     dots1.markInflight(SID1, cwd, 'waiting-user');
@@ -205,7 +208,6 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     });
     const promptMsg = msgs.find((x): x is Extract<ServerMsg, { t: 'prompts' }> => x.t === 'prompts')!;
     expect(promptMsg.items).toEqual<PendingPrompt[]>([
-      { kind: 'plan', id: 'p-stale-1', toolUseId: 'tu_p1', plan: '# 计划正文', planFilePath: '/tmp/plan.md', at: 1234, stale: true },
       {
         kind: 'question',
         id: 'q-stale-1',
@@ -218,106 +220,100 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     await m.shutdown(200);
   });
 
-  it('stale 计划 approve：续接原会话、切 auto、发批准文案、附带一次 PLAN_APPROVED_NOTE、删盘并推送新 prompts', async () => {
-    const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const dots1 = new DotState(store1);
-    dots1.markInflight(SID1, cwd, 'waiting-user');
-    const ps1 = new PromptStore(dots1.stateDir);
-    ps1.upsertPrompt(SID1, {
-      id: 'p-approve-1',
-      kind: 'plan',
-      toolUseId: 'tu_p',
-      input: { plan: '# 待批准计划' },
-      createdAt: 1000,
-    });
-    // 预先放一条相同的 PLAN_APPROVED_NOTE 验证不重复注入
-    ps1.addNote(SID1, PLAN_APPROVED_NOTE);
-
-    const { m, host, configs, promptStore } = createManager();
+  it('重启后旧计划批准、修改或伪装问答均不续跑，不消费在途和历史', async () => {
+    const { m, dots, configs, promptStore } = createManager();
+    dots.markInflight(SID1, cwd, 'waiting-user');
+    const plan = { id: 'p', kind: 'plan' as const, input: { plan: '# 旧计划' }, createdAt: 1000 };
+    promptStore.upsertPrompt(SID1, plan);
+    promptStore.addNote(SID1, '保留原备注');
+    const before = promptStore.read(SID1);
+    const send = vi.spyOn(m as any, 'sendInternal').mockResolvedValue(undefined);
     const msgs: ServerMsg[] = [];
     const client = { send: (msg: ServerMsg) => msgs.push(msg) };
     m.addClient(client);
-
-    m.handle(client, {
-      t: 'prompt.reply',
-      sessionId: SID1,
-      id: 'p-approve-1',
-      reqId: 'req-approve',
-      reply: { kind: 'approve' },
-    });
-
-    await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
-    // 回执 ok、配置切到 auto、磁盘 prompt 已删、推送空 prompts
-    expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
-      t: 'prompt.reply.result',
-      sessionId: SID1,
-      id: 'p-approve-1',
-      reqId: 'req-approve',
-      ok: true,
-    });
-    expect(configs.get(SID1)?.permissionMode).toBe('auto');
-    expect(promptStore.read(SID1).prompts).toEqual([]);
-    const promptPush = msgs.find((x): x is Extract<ServerMsg, { t: 'prompts' }> => x.t === 'prompts');
-    expect(promptPush?.items).toEqual([]);
-
-    // 续接原会话并以 auto 发批准文案；批准说明只留一份，由新主会话随第一条消息带上（见 mainEngine.promptPersist.test）
-    await vi.waitFor(() => expect(host.last(SID1).sends).toHaveLength(1));
-    const runner = host.last(SID1);
-    expect(runner.context.nativeId).toBe(SID1);
-    expect(runner.sends[0]).toMatchObject({ text: STALE_PLAN_APPROVE_TEXT, config: { permissionMode: 'auto' } });
-    expect(runner.sends[0]!.text.toLowerCase()).not.toContain('cosyee');
-    expect(promptStore.read(SID1).notes).toEqual([PLAN_APPROVED_NOTE]);
-
+    for (const reply of [{ kind: 'approve' }, { kind: 'revise', feedback: '修改' }, { kind: 'skip' }] as const) {
+      expect(formatStalePromptReply(plan, reply)).toBeNull();
+      m.handle(client, { t: 'prompt.reply', sessionId: SID1, id: plan.id, reqId: reply.kind, reply });
+      expect(msgs.at(-1)).toMatchObject({ t: 'prompt.reply.result', reqId: reply.kind, ok: false, reason: 'stale' });
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(configs.get(SID1)?.permissionMode).toBe('plan');
+    expect(promptStore.read(SID1)).toEqual(before);
+    expect(dots.getInflight(SID1)?.phase).toBe('waiting-user');
+    expect(m['hasPendingPrompt'](SID1)).toBe(true);
     await m.shutdown(300);
   });
 
-  it('stale 计划 revise：保持原权限模式，作为普通用户消息发送修改意见，删盘并推送新 prompts', async () => {
-    const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const dots1 = new DotState(store1);
-    dots1.markInflight(SID1, cwd, 'waiting-user');
-    const ps1 = new PromptStore(dots1.stateDir);
-    ps1.upsertPrompt(SID1, {
-      id: 'p-revise-1',
-      kind: 'plan',
-      input: { plan: '# 旧计划' },
-      createdAt: 1000,
-    });
+  const question = {
+    id: 'q', kind: 'question' as const, createdAt: 1000,
+    input: { questions: [{ question: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }] },
+  };
+  const answer = { kind: 'answer' as const, answers: { '选哪个？': 'A' } };
 
-    const { m, configs, promptStore } = createManager();
-    const sent: any[] = [];
-    vi.spyOn(m as any, 'sendInternal').mockImplementation((...args: any[]) => sent.push(args));
-
+  it('旧计划与 stale 问答共存时拒绝回答，不入箱、不删卡', async () => {
+    const { m, dots, promptStore } = createManager();
+    dots.markInflight(SID1, cwd, 'waiting-user');
+    promptStore.upsertPrompt(SID1, question);
+    const before = promptStore.upsertPrompt(SID1, { id: 'p', kind: 'plan', input: { plan: '旧计划' }, createdAt: 999 });
+    const send = vi.spyOn(m as any, 'sendInternal').mockResolvedValue(undefined);
     const msgs: ServerMsg[] = [];
     const client = { send: (msg: ServerMsg) => msgs.push(msg) };
     m.addClient(client);
+    m.handle(client, { t: 'prompt.reply', sessionId: SID1, id: question.id, reply: answer });
+    expect(msgs.at(-1)).toMatchObject({ t: 'prompt.reply.result', id: question.id, ok: false, reason: 'stale' });
+    expect(send).not.toHaveBeenCalled();
+    expect(promptStore.read(SID1)).toEqual(before);
+    expect(dots.getInflight(SID1)?.phase).toBe('waiting-user');
+    await m.shutdown(300);
+  });
 
-    m.handle(client, {
-      t: 'prompt.reply',
-      sessionId: SID1,
-      id: 'p-revise-1',
-      reqId: 'req-revise',
-      reply: { kind: 'revise', feedback: '把第二步拆细一点' },
-    });
+  it.each([
+    { id: question.id, kind: 'plan' as const, input: { plan: '旧计划' }, createdAt: question.createdAt },
+    { ...question, toolUseId: 'new-tool' },
+  ])('stale 问答入箱期间不消费同号新卡 $kind', async (replacement) => {
+    const { m, dots, promptStore } = createManager();
+    dots.markInflight(SID1, cwd, 'waiting-user');
+    promptStore.upsertPrompt(SID1, question);
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const send = vi.spyOn(m as any, 'sendInternal').mockReturnValue(pending);
+    const ticket = vi.spyOn(m.coordinator.recovery, 'legacyTicket');
+    const msgs: ServerMsg[] = [];
+    const client = { send: (msg: ServerMsg) => msgs.push(msg) };
+    m.addClient(client);
+    m.handle(client, { t: 'prompt.reply', sessionId: SID1, id: question.id, reply: answer });
+    // 只有 waiting-user 问答，没有原生文件：不能等异步扫描或签跨代许可。
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ticket).not.toHaveBeenCalled();
+    promptStore.upsertPrompt(SID1, replacement);
+    finish();
+    await vi.waitFor(() => expect(msgs.find(x => x.t === 'prompt.reply.result')).toMatchObject({ ok: true }));
+    expect(promptStore.read(SID1).prompts).toEqual([replacement]);
+    expect(dots.getInflight(SID1)?.phase).toBe('waiting-user');
+    await m.shutdown(300);
+  });
 
-    await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
-    expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
-      t: 'prompt.reply.result',
-      sessionId: SID1,
-      id: 'p-revise-1',
-      reqId: 'req-revise',
-      ok: true,
-    });
-    expect(configs.get(SID1)?.permissionMode).toBe('plan');
-    expect(sent).toHaveLength(1);
-    const [sid, sentCwd, text, cfg, opts] = sent[0];
-    expect([sid, sentCwd, opts]).toEqual([SID1, cwd, { isNew: false }]);
-    expect(cfg).toEqual(PLAN_CFG);
-    expect(text).toContain('把第二步拆细一点');
-    expect(text.toLowerCase()).not.toContain('cosyee');
-    expect(fs.existsSync(promptStore.filePath(SID1))).toBe(false);
-    expect(msgs.find((x) => x.t === 'prompts')).toEqual({ t: 'prompts', sessionId: SID1, items: [] });
-
-    await m.shutdown(200);
+  it.each(['ENOENT', 'null'])('首次 inspect 后原生文件消失，答复不入箱、不删卡：%s', async result => {
+    const { m, dots, promptStore } = createManager();
+    try {
+      dots.markInflight(SID1, cwd, 'waiting-user');
+      promptStore.upsertPrompt(SID1, question);
+      const file = path.join(dir, `${SID1}.jsonl`);
+      fs.writeFileSync(file, JSON.stringify({ type: 'assistant', message: { content: [] } }) + '\n');
+      if (result === 'ENOENT') vi.spyOn(m['sessions'], 'locateSync').mockReturnValue({ file, dir });
+      const { legacy } = m.coordinator.recovery;
+      expect(legacy.inspect(SID1).decision).toBe('review');
+      fs.unlinkSync(file);
+      const send = vi.spyOn(m as any, 'sendInternal').mockResolvedValue(undefined);
+      const msgs: ServerMsg[] = [];
+      const client = { send: (msg: ServerMsg) => msgs.push(msg) };
+      m.addClient(client);
+      m.handle(client, { t: 'prompt.reply', sessionId: SID1, id: question.id, reply: answer });
+      await vi.waitFor(() => expect(msgs.find(x => x.t === 'prompt.reply.result')).toMatchObject({ ok: false, reason: 'stale' }));
+      expect(send).not.toHaveBeenCalled();
+      expect(promptStore.read(SID1).prompts).toEqual([question]);
+      expect(dots.getInflight(SID1)?.phase).toBe('waiting-user');
+    } finally { await m.shutdown(300); }
   });
 
   it('stale 问答回答：格式化为可读文本作为普通用户消息发送，删盘并推送新 prompts', async () => {
@@ -359,6 +355,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
       },
     });
 
+    expect(sent).toHaveLength(1);
     await vi.waitFor(() => expect(msgs.some(x => x.t === 'prompt.reply.result')).toBe(true));
     expect(msgs.find((x) => x.t === 'prompt.reply.result')).toEqual({
       t: 'prompt.reply.result',
@@ -388,7 +385,7 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     await m.shutdown(200);
   });
 
-  it('P3：planHandoff 在内存无 runner 时从磁盘取计划正文，正常执行新会话交接并清理原记录', async () => {
+  it('P3：重启后拒绝旧计划交接，不消费磁盘记录或清除待答状态', async () => {
     const store1 = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots1 = new DotState(store1);
     dots1.markInflight(SID1, cwd, 'waiting-user');
@@ -414,26 +411,14 @@ describe('Manager 重启恢复：快照带 stale、三条回应路径、P3 planH
     });
     msgs.length = 0;
 
-    const res = await m.planHandoff(SID1, 'p-disk-handoff');
-    expect(res.cwd).toBe(cwd);
-    expect(res.sessionId).not.toBe(SID1);
-    expect(bound).toEqual([[res.sessionId, 'acc-1']]);
-    expect(sent).toHaveLength(1);
-    const [newId, newCwd, text, cfg, opts] = sent[0];
-    expect([newId, newCwd, opts]).toEqual([res.sessionId, cwd, { isNew: true, msgId: expect.any(String) }]);
-    expect(cfg).toEqual({ model: 'opus', effort: 'high' });
-    expect(text).toBe(
-      planHandoffMessage({
-        plan: '# 磁盘里的计划',
-        planFilePath: '/p/plan.md',
-        transcript: path.join(dir, `${SID1}.jsonl`),
-      }),
-    );
-
-    // 磁盘 prompt 已删除，推送空 prompts，且 waiting-user inflight 已清除
-    expect(fs.existsSync(promptStore.filePath(SID1))).toBe(false);
-    expect(msgs.find((x) => x.t === 'prompts')).toEqual({ t: 'prompts', sessionId: SID1, items: [] });
-    expect(dots.getInflight(SID1)).toBeNull();
+    const history = fs.readFileSync(promptStore.filePath(SID1), 'utf8');
+    const inflight = dots.getInflight(SID1);
+    await expect(m.planHandoff(SID1, 'p-disk-handoff')).rejects.toMatchObject({ status: 410 });
+    expect(bound).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(fs.readFileSync(promptStore.filePath(SID1), 'utf8')).toBe(history);
+    expect(msgs.some((x) => x.t === 'prompts')).toBe(false);
+    expect(dots.getInflight(SID1)).toEqual(inflight);
 
     await m.shutdown(200);
   });

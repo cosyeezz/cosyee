@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PendingPrompt } from '@cosyee/shared';
 import { PromptBar, wantPromptAutoHold, type InlinePrompt } from './PromptBar';
-import { PromptPanel, type PlanAccountMenu } from './PromptPanel';
+import { PromptPanel } from './PromptPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -32,10 +32,6 @@ interface BarExtra {
   more?: number;
   onPauseToggle?: (id: string, paused: boolean) => void;
   onLocate?: (p: InlinePrompt) => void;
-  onHandoff?: (id: string, account?: string) => Promise<void>;
-  accountMenu?: PlanAccountMenu;
-  onSwitchApprove?: (id: string, account: string) => Promise<void>;
-  onCardHold?: (hold: boolean) => void;
 }
 
 function mountBar(prompt: InlinePrompt, extra: BarExtra = {}) {
@@ -51,10 +47,6 @@ function mountBar(prompt: InlinePrompt, extra: BarExtra = {}) {
         onReply={onReply}
         onPauseToggle={extra.onPauseToggle}
         onLocate={extra.onLocate}
-        onHandoff={extra.onHandoff}
-        accountMenu={extra.accountMenu}
-        onSwitchApprove={extra.onSwitchApprove}
-        onCardHold={extra.onCardHold}
       />,
     ),
   );
@@ -211,7 +203,7 @@ describe('PromptPanel 提问与压缩', () => {
   });
 });
 
-describe('PromptBar 意图确认与计划审批操作条', () => {
+describe('PromptBar 仅处理意图确认', () => {
   const intent = (over: Partial<Extract<PendingPrompt, { kind: 'intent' }>> = {}): InlinePrompt => ({
     kind: 'intent',
     id: 'i1',
@@ -266,90 +258,24 @@ describe('PromptBar 意图确认与计划审批操作条', () => {
     expect(onPauseToggle).toHaveBeenCalledWith('i1', false);
   });
 
-  it('stale 计划无倒计时：不显示进度线和暂停按钮，仍可批准并执行', () => {
-    const onPauseToggle = vi.fn();
-    const m = mountBar(plan({ stale: true, seconds: undefined, deadline: undefined, held: undefined }), { onPauseToggle });
-    expect(m.host.querySelector('.cz-prompt-bar__track')).toBeNull();
-    expect([...m.host.querySelectorAll('button')].some((b) => b.textContent?.includes('暂停'))).toBe(false);
-    expect(m.host.querySelector('.cz-prompt-bar__time')?.textContent).toBe('重启前未确认，不会自动批准');
-    m.click(m.btn('批准并执行'));
-    expect(m.onReply).toHaveBeenCalledWith('pl', { kind: 'approve' });
-  });
-
-  it('计划带倒计时：超过一分钟按 分:秒 显示「后自动批准」', () => {
-    const m = mountBar(plan());
-    expect(m.host.querySelector('.cz-prompt-bar__time')?.textContent).toMatch(/2:0[45]后自动批准/);
-  });
-
-  it('计划新会话执行：进行中禁用按钮并触发 onCardHold，失败后恢复并显示原因', async () => {
-    let fail!: (e: Error) => void;
-    const onHandoff = vi.fn(() => new Promise<void>((_ok, f) => { fail = f; }));
-    const onCardHold = vi.fn();
-    const m = mountBar(plan(), { onHandoff, onCardHold });
-    const btn = m.btn('新会话执行') as HTMLButtonElement;
-    m.click(btn);
-    expect(onHandoff).toHaveBeenCalledWith('pl');
-    expect(onCardHold).toHaveBeenLastCalledWith(true);
-    for (const name of ['新会话执行', '批准并执行']) expect((m.btn(name) as HTMLButtonElement).disabled).toBe(true);
-    await act(async () => { fail(new Error('计划请求已失效')); });
-    expect((m.btn('新会话执行') as HTMLButtonElement).disabled).toBe(false);
-    expect(onCardHold).toHaveBeenLastCalledWith(false);
-    expect(m.host.querySelector('[role="alert"]')?.textContent).toContain('计划请求已失效');
-    expect(m.onReply).not.toHaveBeenCalled();
-  });
-
-  const accountMenu = (): PlanAccountMenu => ({
-    from: { id: 'acc1', label: '账号一' },
-    targets: [
-      { id: 'acc2', label: '账号二', quota: null, disabled: false },
-      { id: 'acc3', label: '账号三', quota: undefined, disabled: true, note: '登录已过期' },
-    ],
-    onOpen: vi.fn(),
-  });
-  const dialogBtn = (text: string) =>
-    [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
-  const dialogRadio = (text: string) =>
-    [...document.querySelectorAll('[role="dialog"] [role="radio"]')].find((r) => r.textContent?.includes(text)) as HTMLButtonElement | undefined;
-  const pick = (m: ReturnType<typeof mountBar>, text: string) => {
-    m.click(m.btn('选择账号'));
-    m.click(dialogRadio(text)!);
-    m.click(dialogBtn('选择')!);
-  };
-
-  it('计划选择账号：选完后不立即切换，点「批准并执行」调 onSwitchApprove，点「新会话执行」带账号', async () => {
-    let ok!: () => void;
-    const onSwitchApprove = vi.fn(() => new Promise<void>((r) => { ok = r; }));
-    const onHandoff = vi.fn(async () => {});
-    const onCardHold = vi.fn();
-    const menu = accountMenu();
-    const m = mountBar(plan(), { onHandoff, onSwitchApprove, accountMenu: menu, onCardHold });
-    pick(m, '账号二');
-    expect(menu.onOpen).toHaveBeenCalledTimes(1);
-    expect(m.btn('账号：账号二')).toBeDefined();
-    expect(onSwitchApprove).not.toHaveBeenCalled();
-
-    m.click(m.btn('批准并执行'));
-    expect(onSwitchApprove).toHaveBeenCalledWith('pl', 'acc2');
-    expect(m.onReply).not.toHaveBeenCalled();
-    expect((m.btn('批准并执行') as HTMLButtonElement).disabled).toBe(true);
-    await act(async () => { ok(); });
-    expect((m.btn('批准并执行') as HTMLButtonElement).disabled).toBe(false);
-
-    m.click(m.btn('新会话执行'));
-    expect(onHandoff).toHaveBeenCalledWith('pl', 'acc2');
-  });
-
-  it('打字不再触发 intent/plan 的自动 hold，compact 仍随打字暂停', () => {
-    for (const kind of ['intent', 'plan'] as const) {
-      expect(wantPromptAutoHold(kind, true, true, false)).toBe(true);
-      expect(wantPromptAutoHold(kind, true, false, true)).toBe(true);
-      expect(wantPromptAutoHold(kind, true, false, false, true)).toBe(true);
-      expect(wantPromptAutoHold(kind, true, false, false, false)).toBe(false);
+  it.each([true, false])('旧计划不挂操作条、定时器或账号菜单，stale=%s', stale => {
+    const timer = vi.spyOn(window, 'setInterval');
+    try {
+      const m = mountBar(plan({ stale }), { onPauseToggle: vi.fn() });
+      expect(m.host.childElementCount).toBe(0);
+      expect(timer).not.toHaveBeenCalled();
+      expect(m.onReply).not.toHaveBeenCalled();
+    } finally {
+      timer.mockRestore();
     }
-    expect(wantPromptAutoHold('intent', false, false)).toBe(false);
-    expect(wantPromptAutoHold('plan', false, false)).toBe(false);
-    expect(wantPromptAutoHold('compact', false, false)).toBe(true);
-    expect(wantPromptAutoHold('plan', true, true)).toBe(true);
-    expect(wantPromptAutoHold('compact', true, false)).toBe(false);
+  });
+
+  it('计划永不自动 hold；意图随引用、划词暂停，compact 仍随打字暂停', () => {
+    expect(wantPromptAutoHold('plan', false, true, true)).toBe(false);
+    expect(wantPromptAutoHold('intent', false)).toBe(false);
+    expect(wantPromptAutoHold('intent', true, true)).toBe(true);
+    expect(wantPromptAutoHold('intent', true, false, true)).toBe(true);
+    expect(wantPromptAutoHold('compact', false)).toBe(true);
+    expect(wantPromptAutoHold('compact', true)).toBe(false);
   });
 });

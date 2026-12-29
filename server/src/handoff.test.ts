@@ -218,6 +218,30 @@ function wrapHarness() {
   return { ...h, jobs, child, client, subscribe, states };
 }
 
+it.each(['来源', '目标'])('受管负责人作为%s时实时交接在占位前拒绝，不写记录、配置或信箱', async side => {
+  const h = makeHarness();
+  h.startSession(SID).finish();
+  const { store, handoffs, mailbox } = h.host.dual.local;
+  if (side === '目标') {
+    const saved = handoffs.prepare(handoffs.begin(SID, 'retry'), '原说明', { ...PREF.target, engine: 'claude' }, 'turn');
+    store.markManagedSession(saved!.targetS!);
+  } else store.markManagedSession(SID);
+  const before = handoffs.unfinished();
+  const begin = vi.spyOn(handoffs, 'begin');
+  const write = vi.spyOn(h.sessionStore, 'setConfig');
+  const accept = vi.spyOn(mailbox, 'accept');
+  const admit = vi.spyOn(h.manager.coordinator, 'admit');
+  const command = h.manager.coordinator.run({ type: 'handoff', sessionId: SID, choice: PREF }, { by: 'user' }, { background: true });
+  expect(h.manager.handoffs.active.has(SID)).toBe(false);
+  await expect(command).resolves.toMatchObject({ ok: false, code: 409 });
+  await expect(h.manager.handoffs.handoffSession(SID, PREF)).resolves.toMatchObject({ ok: false, code: 409 });
+  expect(admit).not.toHaveBeenCalled();
+  expect(begin).not.toHaveBeenCalled();
+  expect(handoffs.unfinished()).toEqual(before);
+  expect(write).not.toHaveBeenCalled();
+  expect(accept).not.toHaveBeenCalled();
+});
+
 describe('handoffPrefs 清洗', () => {
   const ok = (a: string) => a === 'default' || a === 'acc-b' || a === 'acc-c';
 

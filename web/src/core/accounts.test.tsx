@@ -10,6 +10,9 @@ import { createManageClient } from './manageClient';
 import { api, socket } from './api';
 import { accountStore, refreshAccount, useAccountSnapshot, useAppAccountSnapshot } from './accounts';
 
+// 这些用例专测调试外壳，不依赖主界面的默认模式。
+vi.mock('./hubMode', () => ({ useHubMode: () => ({ mode: 'work', exitDebug: () => {} }) }));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const client = createManageClient();
 const snapshotUrl = '/api/accounts/snapshot';

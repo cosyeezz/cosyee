@@ -12,8 +12,8 @@ import { EngineFault, fault, type Engine, type EngineRegistry, type EngineSessio
 import { LocalEngine } from '../runtime/engine.js';
 import { isTesting, testingAccount } from '../runtime/diagnostic.js';
 import { waitForReady } from '../consumers/oneshot.js';
-import { openSession, type Binding } from '../consumers/session.js';
-import { assistantText, runTurn, type TurnResult } from '../consumers/turn.js';
+import { accountRef, checkBinding, type Binding } from '../consumers/session.js';
+import { assistantText, runTurn, waitOrAbort, type TurnOptions, type TurnResult } from '../consumers/turn.js';
 import { groupLabel } from '../../delegate/routes.js';
 import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { textPolicy } from '../adapters/declarations.js';
@@ -66,9 +66,15 @@ export interface EngineRunnerFactoryOptions {
   log?: (msg: string) => void;
 }
 
+export type ObservedRun = TranslateRun & Pick<TurnOptions, 'onSendState' | 'onStopEvidence'>;
+export interface ObservedRunner extends TranslateRunner {
+  run(request: ObservedRun): Promise<TranslateRunResult>;
+  stop(): Promise<void>;
+}
+
 /** 满足旧 TranslateRunnerFactory，同时 create 接受任意 backend 字符串的路线 */
 export interface EngineTranslateRunnerFactory extends TranslateRunnerFactory {
-  create(route: EngineRouteStep, opts?: TranslateCreateOptions): TranslateRunner;
+  create(route: EngineRouteStep, opts?: TranslateCreateOptions): ObservedRunner;
 }
 
 function isPromise<T>(value: T | Promise<T>): value is Promise<T> {
@@ -192,7 +198,7 @@ const probeCaches = new WeakMap<EngineRegistry, Map<string, Probe>>();
 const PROBE_CACHE_LIMIT = 64;
 const PROBE_CACHE_TTL_MS = 60_000;
 
-/** 账号/模型查询失败返回 undefined，交给 openSession 报更准确的账号或模型错误。调用处紧接着就会打开会话，允许按需拉起虚拟机。 */
+/** 账号/模型查询失败返回 undefined，交给实际打开会话时报告账号或模型错误。调用处紧接着就会打开会话，允许按需拉起虚拟机。 */
 async function loadModels(engine: Engine, accountId?: string, signal?: AbortSignal): Promise<EngineModel[] | undefined> {
   try {
     const account = accountId ? { type: engine.type, machine: engine.machine, accountId } : undefined;
@@ -413,11 +419,23 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
         resolveReady();
       };
 
+      let warming: Promise<void> | undefined;
+      let stopDeadline: AbortController | undefined;
       const closeCurrent = (): Promise<void> => {
         if (closePromise) return closePromise;
         const current = session;
         if (!current) return Promise.resolve();
-        closePromise = Promise.resolve().then(() => current.close()).catch(() => {});
+        closePromise = Promise.resolve().then(async () => {
+          // serialStop 会取消 StartAttempt；其 cleanup 不等尚未返回的 driver.start。
+          // 显式停止在期限内先等原始预热交接句柄，再关闭；旧 dispose 仍立即取消。
+          if (warming && stopDeadline) {
+            try { await waitOrAbort(warming, stopDeadline.signal); }
+            catch { /* 启动失败不等于回收失败；后者由 close 连同迟到句柄一起确认。 */ }
+          }
+          await current.close();
+        });
+        // 旧 dispose 是即弃接口；保留原 Promise 的拒绝给等待停止的调用方。
+        void closePromise.catch(() => {});
         return closePromise;
       };
 
@@ -509,17 +527,23 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
             : requested;
           if (disposed) return;
           checkAccount();
-          const binding = await withTextDirect(() => openSession(deps.registry, {
-            type: route.backend,
-            ...(deps.machine !== undefined ? { machine: deps.machine } : {}),
-            accountId,
+          // 从 open 返回起就由 closeCurrent 独占句柄。info 失败和停止竞争也只关闭一次。
+          const target = { type: route.backend, machine: deps.machine, accountId };
+          const currentEngine = await withTextDirect(() => deps.registry.get(target.type, target.machine));
+          if (disposed) return;
+          checkAccount();
+          const opened = await withTextDirect(() => currentEngine.open({
+            account: accountRef(target, currentEngine.machine), kind: 'oneshot',
             ...(modelId !== undefined ? { model: modelId } : {}),
             ...(effort !== undefined ? { effort } : {}),
-            cwd,
-            systemPrompt,
-          }, 'oneshot'));
-          session = binding.session;
-          if (disposed) return closeCurrent();
+            cwd, systemPrompt,
+          }));
+          session = opened;
+          if (disposed) { void closeCurrent(); return; }
+          const info = await waitOrAbort(withTextDirect(() => opened.info()), waiting.signal);
+          if (disposed) return;
+          checkBinding(info, target);
+          const binding = { session: opened, info };
           bindingRef = binding;
           accountId = binding.info.account.accountId;
           selectedAccount = accounts.find((a) => a.ref.accountId === accountId) ?? selectedAccount;
@@ -529,7 +553,9 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           monitorAbort = ac;
           startMonitor(session, ac);
           checkAccount();
-          await withTextDirect(() => session!.warm());
+          warming = withTextDirect(() => opened.warm());
+          await waitOrAbort(warming, waiting.signal);
+          warming = undefined;
           if (disposed) return;
           checkAccount();
           settleReady();
@@ -542,7 +568,8 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
         }
       };
 
-      const run = async (r: TranslateRun): Promise<TranslateRunResult> => {
+      const cancellation = new AbortController();
+      const run = async (r: ObservedRun): Promise<TranslateRunResult> => {
         if (used) throw new Error('翻译进程只能用一次');
         used = true;
         if (r.signal.aborted) {
@@ -591,6 +618,10 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
               source: 'system',
             }, {
               signal: r.signal,
+              onSendState: r.onSendState,
+              onStopEvidence: r.onStopEvidence,
+              drainUsage: !!r.onStopEvidence,
+              closeAfterTurn: r.onStopEvidence ? closeCurrent : undefined,
               onEvent(event) {
                 if (event.kind === 'notice' && event.data.code === 'api_retry') {
                   lastRetry = /^HTTP [45]\d\d(?: authentication_failed)?$/.test(event.data.message)
@@ -643,14 +674,39 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           throw e;
         } finally {
           dispose();
-          // 预热尚未完成就被取消/释放时，close 会排在尚未返回的 driver.start 后面；
-          // 此时不阻塞取消方，等进程启动返回后由串行队列继续关闭，避免取消被慢启动拖住。
-          if (readyResolved) await closeCurrent();
+          // 预热期间取消不阻塞业务返回；显式 stop 单独等待预热与关闭。
+          // 旧翻译请求不因关闭失败触发候选重试。观察模式和 stop 均保留真实拒绝。
+          if (readyResolved && r.onStopEvidence) await closeCurrent();
+          else if (readyResolved) await closeCurrent().catch(() => {});
           else void closeCurrent();
         }
       };
 
-      const runner: TranslateRunner = {
+      const started = init();
+      let active: Promise<TranslateRunResult> | undefined;
+      let stopping: Promise<void> | undefined;
+      function stop(): Promise<void> {
+        if (stopping) return stopping;
+        const deadline = stopDeadline = new AbortController();
+        let timer: ReturnType<typeof setTimeout>;
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            deadline.abort();
+            dispose();
+            reject(new Error('单轮会话停止超时'));
+          }, 5000);
+        });
+        const settled = Promise.resolve().then(async () => {
+          // 已发送的回合由 run 在尾部观察后释放；未就绪也等迟到的 open 和真实关闭。
+          await Promise.allSettled([started, active]);
+          await closeCurrent();
+        });
+        stopping = Promise.race([settled, timeout]).finally(() => clearTimeout(timer));
+        cancellation.abort();
+        if (!active) dispose();
+        return stopping;
+      }
+      const runner: ObservedRunner = {
         oneShot: true,
         get modelLabel() { return modelLabel; },
         get accountId() { return accountId; },
@@ -661,10 +717,14 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
         } : {}),
         ready,
         exited,
-        run,
+        run(request) {
+          if (used || stopping) return Promise.reject(new Error('翻译进程只能用一次'));
+          const signal = AbortSignal.any([request.signal, cancellation.signal]);
+          return active = run({ ...request, signal });
+        },
+        stop,
         dispose,
       };
-      void init();
       return runner;
     },
   };

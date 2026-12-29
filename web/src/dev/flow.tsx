@@ -751,16 +751,12 @@ export default function FlowDev() {
             onOpen={() => setRecoveryLog('已打开新会话')} />
         ))}
         <SessionDock turns={viewTurns} sessionKey="dev" onOpenSubagent={onOpen} />
-        {prompts[0] && (prompts[0].kind === 'plan' || prompts[0].kind === 'intent') ? (
+        {prompts[0]?.kind === 'intent' ? (
           <PromptBar
             prompt={prompts[0]}
             more={prompts.length - 1}
             onReply={(_id, reply) => {
               setRecoveryLog(`已回应卡片：${reply.kind}`);
-              setPromptPreset('none');
-            }}
-            onHandoff={async () => {
-              setRecoveryLog('已触发新会话执行');
               setPromptPreset('none');
             }}
           />

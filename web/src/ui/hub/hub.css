@@ -43,6 +43,7 @@
 }
 .cz-hub-front { display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-md); line-height: 1.6; color: var(--text); }
 .cz-hub-front p { margin: 0 0 var(--sp-1); }
+.cz-hub-front p, .cz-hub-notice span, .cz-hub-result__concl { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* 派活回执 */
 .cz-hub-receipt {
@@ -225,7 +226,7 @@ button.cz-hub-receipt:active { transform: scale(.98); }
 .cz-hub-report dt { margin-top: var(--sp-2); font-size: var(--fs-2xs); letter-spacing: .06em; color: var(--text-3); }
 .cz-hub-report dt.is-accent { color: color-mix(in srgb, var(--dot-attention) 62%, var(--text)); }
 .cz-hub-report dt.is-warn { color: color-mix(in srgb, var(--warn) 58%, var(--text)); }
-.cz-hub-report dd { margin: 0; font-size: var(--fs-sm); line-height: 1.55; overflow-wrap: anywhere; }
+.cz-hub-report dd { white-space: pre-wrap; margin: 0; font-size: var(--fs-sm); line-height: 1.55; overflow-wrap: anywhere; }
 .cz-hub-report dd.cz-hub-mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: var(--fs-xs); color: var(--text-2); }
 .cz-hub-more {
   display: flex; align-items: center; gap: var(--sp-1);

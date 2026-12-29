@@ -100,6 +100,7 @@ it.each(['账号已移除', '账号已停用', '账号正在清理'])('选出候
     return 'next';
   };
   expect((await h.resume()).isError).toBe(true);
+  expect(h.rec.accountId).toBe('original');
   expect(h.migrate).not.toHaveBeenCalled();
   expect(h.saveId).not.toHaveBeenCalled();
   expect(h.run).not.toHaveBeenCalled();

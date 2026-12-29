@@ -132,11 +132,28 @@ export function readHasAnyTurn(file: string, id: string): boolean {
   } finally { db.close(); }
 }
 
+interface LegacyReplay {
+  decision: 'review' | 'plan-hold';
+  evidence: string;
+  write(decision: LegacyReplay['decision'], evidence: string): boolean;
+}
+
 export class Store {
   readonly receipts: DeliveryReceipts;
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
   private depth = 0;
+  private readonly rollbackDecisions = new Map<number, Map<string, LegacyReplay>>();
+
+  // 每层保留第一次登记的 CAS 基准；后续升级只替换决策和证据，不引用将被回滚的中间 token。
+  onLegacyRollback(id: string, next: LegacyReplay) {
+    if (!this.depth) return;
+    let layer = this.rollbackDecisions.get(this.depth);
+    if (!layer) this.rollbackDecisions.set(this.depth, layer = new Map());
+    const first = layer.get(id);
+    if (!first) layer.set(id, next);
+    else if (next.decision === 'plan-hold') layer.set(id, { ...next, write: first.write });
+  }
 
   constructor(file: string) {
     const sqlite: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
@@ -145,8 +162,16 @@ export class Store {
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, data TEXT NOT NULL, version TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS managed_sessions(s TEXT PRIMARY KEY NOT NULL);
       -- 回合、帧都会更新 usage version；续发只跟随绑定的代次，换回原值也不能复用。
+      CREATE TABLE IF NOT EXISTS legacy_recovery(s TEXT PRIMARY KEY, target TEXT NOT NULL, decision TEXT NOT NULL, evidence TEXT NOT NULL, token TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS binding_epochs(s TEXT PRIMARY KEY, token TEXT NOT NULL);
+      -- binding_change 用 UPDATE 轮换令牌；只在建行写入首代锚点，不能在首次使用时推断。
+      CREATE TABLE IF NOT EXISTS initial_bindings(s TEXT PRIMARY KEY, token TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS initial_binding_insert AFTER INSERT ON binding_epochs BEGIN
+        INSERT OR REPLACE INTO initial_bindings VALUES(NEW.s,NEW.token); END;
+      CREATE TRIGGER IF NOT EXISTS initial_binding_remove AFTER DELETE ON binding_epochs BEGIN
+        DELETE FROM initial_bindings WHERE s=OLD.s; END;
       CREATE TRIGGER IF NOT EXISTS binding_insert AFTER INSERT ON sessions BEGIN
         INSERT OR REPLACE INTO binding_epochs VALUES(NEW.id,lower(hex(randomblob(16)))); END;
       CREATE TRIGGER IF NOT EXISTS binding_change AFTER UPDATE OF data ON sessions
@@ -251,19 +276,34 @@ export class Store {
     const root = this.depth === 0;
     this.db.exec(root ? begin : `SAVEPOINT ${savepoint}`);
     this.depth++;
+    let committed = false, rolledBack = false;
     try {
       const result = work();
       this.db.exec(root ? 'COMMIT' : `RELEASE ${savepoint}`);
+      committed = true;
       return result;
     } catch (e) {
       try {
         this.db.exec(root ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+        rolledBack = true;
       } catch {}
       throw e;
     } finally {
+      const layer = this.rollbackDecisions.get(this.depth);
+      if (layer) this.rollbackDecisions.delete(this.depth);
       this.depth--;
+      // 内层回滚立即在父层重放；即使父层捕获异常并提交，也不会丢暂停。
+      if (layer && !(root && committed)) for (const [id, entry] of layer) {
+        if (committed || (rolledBack && entry.write(entry.decision, entry.evidence))) this.onLegacyRollback(id, entry);
+      }
     }
   }
+
+  // 管家可能改用外部库或下次不启用。先记归属再建稿/投递，撤销、删除都不复用负责人编号。
+  markManagedSession(id: string) {
+    this.sql('INSERT OR IGNORE INTO managed_sessions(s) VALUES(?)').run(id);
+  }
+  hasManagedSession(id: string) { return !!this.sql('SELECT 1 FROM managed_sessions WHERE s=?').get(id); }
 
   close() { this.db.close(); }
 
@@ -388,7 +428,7 @@ export class Store {
     this.transaction(() => {
       this.receipts.remove(id);
       this.sql('DELETE FROM operations WHERE s=?').run(id);
-      for (const table of ['openings', 'inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals', 'compactions']) {
+      for (const table of ['legacy_recovery', 'openings', 'inputs', 'turns', 'frames', 'locations', 'usages', 'inflight', 'quota_journals', 'compactions']) {
         this.sql('DELETE FROM ' + table + ' WHERE s=?').run(id);
       }
       this.deleteStop(id);
@@ -616,6 +656,10 @@ export class Store {
     });
     return { queue, unsent };
   }
+  isInitialBinding(s: string, epoch: string | undefined) {
+    return !!epoch && !!this.sql(`SELECT 1 FROM initial_bindings i JOIN binding_epochs b ON b.s=i.s
+      WHERE i.s=? AND i.token=? AND b.token=i.token`).get(s, epoch);
+  }
   bindingEpoch(s: string) {
     // 升级前已有的会话在首次换绑前没有代次行。
     return String(this.sql('SELECT token FROM binding_epochs WHERE s=?').get(s)?.token ?? 'legacy');
@@ -698,11 +742,13 @@ export class Store {
   private bump(s: string) {
     return this.sql('UPDATE sessions SET version=? WHERE id=?').run(randomUUID(), s).changes > 0;
   }
-  start(s: string, turn: EngineTurn, anchor?: string) {
+  start(s: string, turn: EngineTurn, anchor?: string, adopted = false) {
     this.transaction(() => {
       this.sql('DELETE FROM openings WHERE s=?').run(s);
       this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
       this.sql('INSERT OR REPLACE INTO inflight(s,t) VALUES(?,?)').run(s, turn.turnId);
+      // 暂停以会话为键；仅真实开轮事务提交才换代。回执补建不是新任务。
+      if (!adopted && turn.startedBy === 'message') this.sql('DELETE FROM legacy_recovery WHERE s=?').run(s);
       this.bump(s);
     });
   }
@@ -751,6 +797,49 @@ export class Store {
     const turn = row ? JSON.parse(String(row.data)) as Turn : undefined;
     return turn?.messageIds.includes(messageId) ? turn : undefined;
   }
+  *legacyPlanSessions() {
+    // 保留损坏记录交由逐会话 get() 处理，避免整库 json_each 在一条坏记录处中断。
+    for (const row of this.sql(`SELECT id FROM sessions WHERE CASE WHEN json_valid(data) THEN
+      EXISTS (SELECT 1 FROM json_each(data,'$.requests') WHERE type='object' AND json_extract(value,'$.kind')='plan')
+      ELSE 0 END`).iterate()) yield String(row.id);
+  }
+
+  legacyTurnBoundary(s: string) {
+    const row = this.sql('SELECT id FROM turns WHERE s=? ORDER BY rowid DESC LIMIT 1').get(s);
+    return row && String(row.id);
+  }
+
+  frameRevision(s: string, t: string) {
+    return Number(this.sql('SELECT max(n) AS n FROM frames WHERE s=? AND t=?').get(s, t)?.n ?? 0);
+  }
+
+  legacyDecision(s: string) {
+    const row = this.sql('SELECT target,decision,evidence,token FROM legacy_recovery WHERE s=?').get(s);
+    if (!row) return;
+    const { target, decision, evidence, token } = row;
+    if ((decision !== 'plan-hold' && decision !== 'review') || typeof target !== 'string' || !target ||
+        typeof token !== 'string' || !token || typeof evidence !== 'string' || !evidence) throw new DamagedRecord('旧规划暂停记录损坏');
+    return { target, decision, evidence, token } as const;
+  }
+
+  // 只替换读到的那一代；首次登记也不能覆盖另一个连接已写入的结论。
+  saveLegacyDecision(s: string, expected: string | undefined, target: string, decision: 'plan-hold' | 'review', evidence: string) {
+    const token = randomUUID();
+    return expected === undefined
+      ? !!this.sql('INSERT INTO legacy_recovery VALUES(?,?,?,?,?) ON CONFLICT(s) DO NOTHING').run(s, target, decision, evidence, token).changes
+      : !!this.sql('UPDATE legacy_recovery SET target=?,decision=?,evidence=?,token=? WHERE s=? AND token=?')
+        .run(target, decision, evidence, token, s, expected).changes;
+  }
+
+  recoveryTurn(s: string, id: string) {
+    const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
+    if (!row) return;
+    const messageIds = turnMessages(row.data);
+    const { startedAt } = JSON.parse(String(row.data));
+    if (!Number.isFinite(startedAt)) throw new DamagedRecord('中断回合时间损坏');
+    return { startedAt: startedAt as number, messageIds };
+  }
+
   turnFrames(s: string, t: string): unknown[] {
     return this.sql('SELECT data FROM frames WHERE s=? AND t=? ORDER BY n').all(s, t).map(row => JSON.parse(String(row.data)));
   }

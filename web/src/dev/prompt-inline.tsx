@@ -8,7 +8,6 @@ import { Markdown } from '../ui/flow/Markdown';
 import { Composer } from '../ui/composer/Composer';
 import { PromptBar, type InlinePrompt } from '../ui/prompt/PromptBar';
 import { PROMPT_BLOCK_STATUS_LABEL, PromptBlock, type PromptBlockStatus } from '../ui/prompt/PromptBlock';
-import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
 import { MOCK_SKILLS, MOCK_SLASH_COMMANDS, mockPick, mockPreviewInfo, mockPreviewRawUrl, mockUpload } from '../mock/composer';
 import './prompt-inline.css';
 
@@ -50,15 +49,6 @@ holdPrompt(id: string, hold: boolean, manual?: boolean): boolean
 
 const SECONDS: Record<Kind, number> = { intent: 60, plan: 180, stale: 0 };
 
-const MOCK_ACCOUNTS: PlanAccountMenu = {
-  from: { id: 'default', label: '个人 Pro' },
-  targets: [
-    { id: 'team', label: '团队 Pro', quota: null, disabled: false },
-    { id: 'api', label: '备用 API', quota: null, disabled: false },
-  ],
-  onOpen: () => {},
-};
-
 export default function PromptInlineDev() {
   const params = new URLSearchParams(location.search);
   const [kind, setKind] = useState<Kind>((params.get('kind') as Kind) || 'intent');
@@ -70,7 +60,6 @@ export default function PromptInlineDev() {
   const [note, setNote] = useState('');
   const [left, setLeft] = useState(SECONDS[kind]);
   const [paused, setPaused] = useState(false);
-  const [cardHeld, setCardHeld] = useState(false);
   const [spans, setSpans] = useState<Record<Kind, number>>(SECONDS);
   const [histFolded, setHistFolded] = useState(true);
   const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
@@ -89,20 +78,19 @@ export default function PromptInlineDev() {
     setNote('');
     setLeft(spans[k]);
     setPaused(false);
-    setCardHeld(false);
   }, [spans]);
 
-  const pending = status === 'pending' || status === 'stale';
+  const pending = kind === 'intent' && status === 'pending';
   const total = spans[kind];
-  // 本地模拟服务端倒计时：手动暂停或卡内 hold 均停表，继续从剩余时间接着走；到点按原内容执行
+  // 只模拟意图确认倒计时。
   useEffect(() => {
-    if (!pending || paused || cardHeld || total <= 0) return;
+    if (!pending || paused || total <= 0) return;
     const t = setInterval(() => setLeft((s) => Math.max(0, s - 1)), 1000);
     return () => clearInterval(t);
-  }, [pending, paused, cardHeld, total]);
+  }, [pending, paused, total]);
   useEffect(() => {
-    if (pending && total > 0 && left === 0) setStatus(kind === 'intent' ? 'timeout' : 'auto');
-  }, [left, pending, total, kind]);
+    if (pending && total > 0 && left === 0) setStatus('timeout');
+  }, [left, pending, total]);
 
   // 新内容出现 / 处理完：贴到底部
   useEffect(() => {
@@ -115,7 +103,7 @@ export default function PromptInlineDev() {
     const t = text.trim();
     if (!t) return undefined;
     setNote(t);
-    setStatus(kind === 'intent' ? 'corrected' : 'revised');
+    setStatus('corrected');
     return undefined;
   };
 
@@ -123,11 +111,11 @@ export default function PromptInlineDev() {
   const isIntent = kind === 'intent';
   const resultChoices: PromptBlockStatus[] = isIntent ? ['confirmed', 'timeout', 'corrected'] : ['approved', 'auto', 'revised', 'handoff'];
 
-  const barPrompt = useMemo<InlinePrompt>(() => {
-    const held = paused || cardHeld;
+  const barPrompt = useMemo<InlinePrompt | null>(() => {
+    const held = paused;
     const deadline = total > 0 && !held ? Date.now() + left * 1000 : null;
     const remainingMs = held && total > 0 ? left * 1000 : undefined;
-    if (isIntent) {
+    if (!isIntent) return null;
       return {
         kind: 'intent',
         id: 'dev-intent',
@@ -139,21 +127,7 @@ export default function PromptInlineDev() {
         paused,
         remainingMs,
       };
-    }
-    return {
-      kind: 'plan',
-      id: `dev-${kind}`,
-      plan: PLAN_TEXT,
-      planFilePath: '~/.claude/plans/valiant-twirling-hoare.md',
-      at: Date.now(),
-      stale: kind === 'stale' ? true : undefined,
-      seconds: total > 0 ? total : undefined,
-      deadline: total > 0 ? deadline : undefined,
-      held: total > 0 ? held : undefined,
-      paused: total > 0 ? paused : undefined,
-      remainingMs,
-    };
-  }, [isIntent, kind, total, left, paused, cardHeld]);
+  }, [isIntent, total, left, paused]);
 
   return (
     <div className="pi-page">
@@ -220,7 +194,7 @@ export default function PromptInlineDev() {
               planFilePath={!isIntent ? '~/.claude/plans/valiant-twirling-hoare.md' : undefined}
               blockRef={blockRef}
             />
-            {!pending && (
+            {status !== 'pending' && status !== 'stale' && (
               <Markdown
                 text={
                   status === 'corrected' || status === 'revised'
@@ -235,16 +209,11 @@ export default function PromptInlineDev() {
         </div>
 
         <div className="pi-input">
-          {pending && (
+          {pending && barPrompt && (
             <PromptBar
               prompt={barPrompt}
-              more={kind === 'plan' ? 1 : 0}
               onPauseToggle={(_id, next) => setPaused(next)}
-              onReply={() => setStatus(isIntent ? 'confirmed' : 'approved')}
-              onHandoff={async () => setStatus('handoff')}
-              onSwitchApprove={async () => setStatus('approved')}
-              accountMenu={!isIntent ? MOCK_ACCOUNTS : undefined}
-              onCardHold={setCardHeld}
+              onReply={() => setStatus('confirmed')}
               onRetime={(_p, sec) => { setSpans((m) => ({ ...m, [kind]: sec })); setLeft(sec); setPaused(false); }}
               onLocate={locate}
             />
@@ -262,13 +231,7 @@ export default function PromptInlineDev() {
             previewRawUrl={mockPreviewRawUrl}
             slashCommands={MOCK_SLASH_COMMANDS}
             skills={MOCK_SKILLS}
-            placeholder={
-              pending
-                ? isIntent
-                  ? '纠正理解：直接说哪里不对（Enter 发送）'
-                  : '继续完善：说说计划哪里要改（Enter 发送）'
-                : undefined
-            }
+            placeholder={pending ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
           />
         </div>
       </div>

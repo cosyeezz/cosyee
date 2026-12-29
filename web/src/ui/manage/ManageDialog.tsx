@@ -87,6 +87,7 @@ export interface ManageDialogProps {
   /** 可选外部登录画面（如内置浏览器画面流） */
   loginView?: RenderLoginView;
   onClose: () => void;
+  onEnterDebug?: () => void;
   initialTab?: ManageTab;
   initialKind?: AccountKind;
   initialLogin?: { profile?: string };
@@ -101,6 +102,7 @@ export function ManageDialog({
   client,
   loginView,
   onClose,
+  onEnterDebug,
   initialTab = 'accounts',
   initialKind,
   initialLogin,
@@ -623,6 +625,11 @@ export function ManageDialog({
                   if (next !== 'nodes') setOrigin(null);
                 }}
               />
+              {onEnterDebug && (
+                <Button size="sm" onClick={() => requestClose(() => { onClose(); onEnterDebug(); })}>
+                  打开调试模式
+                </Button>
+              )}
               <button
                 type="button"
                 className="cz-acct-mgr__x"

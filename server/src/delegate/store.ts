@@ -201,6 +201,7 @@ export class DelegateStore {
     const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
     this.db = new DatabaseSync(path.join(dir, 'delegates-v2.sqlite'));
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+      CREATE TABLE IF NOT EXISTS controlled_owners(owner TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS sessions(owner TEXT PRIMARY KEY, stamp INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tombstones(owner TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS jobs(owner TEXT, id TEXT, pos INTEGER, data TEXT, PRIMARY KEY(owner,id));
@@ -242,7 +243,7 @@ export class DelegateStore {
   deleteSession(owner: string): void {
     this.transaction(() => {
       this.sql('INSERT OR IGNORE INTO tombstones VALUES(?)').run(owner);
-      for (const table of ['sessions', 'jobs', 'notices', 'history', 'versions']) {
+      for (const table of ['sessions', 'controlled_owners', 'jobs', 'notices', 'history', 'versions']) {
         this.sql(`DELETE FROM ${table} WHERE owner=?`).run(owner);
       }
       this.sql('DELETE FROM grants WHERE target=?').run(owner);
@@ -284,6 +285,7 @@ export class DelegateStore {
     if (this.deleted(owner) || (legacy && this.loaded(owner))) return;
     const now = this.now();
     this.sql('INSERT OR REPLACE INTO sessions VALUES(?,?)').run(owner, now);
+    if (data.controlled) this.sql('INSERT OR IGNORE INTO controlled_owners VALUES(?)').run(owner);
     for (const r of commit.results ?? []) this.saveResult(owner, r.id, r.conversationId, r.text);
     const jobs = this.sql(`INSERT INTO jobs VALUES(?,?,?,?) ON CONFLICT(owner,id) DO UPDATE SET
       pos=excluded.pos,data=excluded.data WHERE pos<>excluded.pos OR data<>excluded.data`);
@@ -307,7 +309,7 @@ export class DelegateStore {
     }
     this.sql('DELETE FROM notices WHERE owner=? AND id NOT IN (SELECT value FROM json_each(?))').run(owner, JSON.stringify(ids));
     const handoff = commit.handoff;
-    if (handoff && !this.deleted(handoff.target)) {
+    if (handoff && !this.deleted(handoff.target) && !this.sql('SELECT 1 FROM controlled_owners WHERE owner=?').get(owner)) {
       const grant = this.sql('INSERT OR REPLACE INTO grants VALUES(?,?,?,?)');
       for (const n of handoff.notices) {
         if (n.resultId) grant.run(handoff.target, owner, n.resultId, 'results');
@@ -324,6 +326,7 @@ export class DelegateStore {
       return job;
     });
     const data: PersistedJobs = { jobs, pendingNotifications: [] };
+    if (this.sql('SELECT 1 FROM controlled_owners WHERE owner=?').get(owner)) data.controlled = true;
     for (const r of this.sql('SELECT pending,data FROM notices WHERE owner=? ORDER BY pos').all(owner)) {
       const notice = JSON.parse(String(r.data));
       if (!validNotice(notice)) throw new DamagedRecord('委派通知损坏');

@@ -47,6 +47,7 @@ import { rtkRewrite } from '../../toolkit/rtk.js';
 import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
 import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
+import { runnerTools } from './appTools.js';
 import type { LocalDualContext, LocalDualOptions, LocalDualRuntime, MainBinding, MainMailboxOwners } from './localTypes.js';
 
 export type { LocalDualContext, LocalDualOptions, LocalDualRuntime } from './localTypes.js';
@@ -507,6 +508,22 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   async function acquire(c: LocalDualContext): Promise<EngineSession> {
     const { engine, accountId, init } = c;
     const { sessionId: id, cwd, config } = init;
+    const runner = c.registeredRunner;
+    const host = o.executionHost;
+    // 独立 runtime 也可直接 open；只有注入身份宿主后才强制要求管理器登记。
+    const registered = () => !!runner && !!main && !main.signal.aborted && main.owner(id) === runner
+      && runner.sessionId === id && runner.engine === engine && runner.accountId === accountId && runner.cwd === cwd
+      && runner.alive && !runner.closing;
+    const identity = host === undefined
+      ? { kind: 'ordinary' as const, current: () => true }
+      : runner && registered() ? host.resolve(runner, accountId, cwd) : undefined;
+    // 固定首次解析的实例；运行中替换 registry 或总装撤下通道都必须失效。
+    const registryAtOpen = identity?.kind === 'owner' ? identity.registry : undefined;
+    const execution = runnerTools(identity, () => (host === undefined || registered())
+      && (identity?.kind !== 'owner' || (identity.registry === registryAtOpen && !!registryAtOpen
+        && o.ownsHubRegistry?.(registryAtOpen) === true))
+      && (identity?.kind !== 'ordinary' || o.isHubProtected === undefined || o.isHubProtected(id) === false));
+    if (execution.owner && engine !== 'claude') throw fault('UNSUPPORTED', '管家主会话需要 Claude');
     const effort = isAcpEngine(engine) && config.effort === 'default' ? undefined : config.effort;
     const before = owners.has(id) ? store.get(id) : await align(c, store.get(id));
     const { storage } = ADAPTER_DECLARATIONS[engine];
@@ -553,13 +570,19 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       if ('published' in storage && adopted && !storage.published(piHomes.get(accountId), adopted.native.id)) {
         throw fault('SESSION_NOT_FOUND', 'Pi 原生会话尚未落盘');
       }
-      const unregister = tools.register(c);
+      // 保持 registration 对象身份，inspect/refreshPermissions 仍按同一对象复核。
+      Object.assign(c, { hub: execution.hub, hubRoleTools: undefined });
+      const unregister = tools.register(c, execution);
       try {
         const session = before ? registry.localSession(id) : registry.add(local, {
           sessionId: id, cwd, kind: 'chat', account, model: config.model ?? adopted?.model ?? '', effort: effort ?? undefined,
         }, adopted && { native: adopted.native, title: adopted.title, createdAt: adopted.createdAt ?? Date.now() });
         if (!session) throw conflict();
         checkRecord(c, session.record);
+        if (execution.owner) {
+          session.bindHub(runner!, execution.owner, () => owners.get(id)?.session === session);
+          c = { ...c, init: { ...init, pluginDir: undefined } };
+        }
         const owner = { session, context: c, unregister, reported: storage.kind === 'file' ? legacy : requested };
         report(owner);
         owners.set(id, owner);

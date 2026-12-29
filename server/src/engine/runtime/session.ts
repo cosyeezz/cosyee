@@ -11,6 +11,8 @@ import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
   type ResolvedResources, type SessionParent,
 } from '../contract.js';
+import { hubAttempt, restrictHub, type HubRunner } from './hubAttempt.js';
+import { mainCalls, retireCalls, type BoundStart } from '../shared/mainCalls.js';
 import type { SessionSpec } from '../spec.js';
 import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
@@ -55,6 +57,7 @@ interface Delivery {
   turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean; batch?: EngineQueueItem[];
   claim?: DeliveryClaim;
   interrupted?: string;
+  hubCancelled?: boolean;
   reported?: boolean;
   replyTo?: string;
   replacements?: EngineEventMap['request'][];
@@ -84,7 +87,20 @@ export class Session implements EngineSession {
   private invalid = false;
   private chain = Promise.resolve();
   private generation = 0;
+  private hubRunner?: HubRunner;
+  private hub?: ReturnType<typeof hubAttempt>;
+
+  bindHub(runner: object, port: HubRunner['port'], registered: HubRunner['registered']) {
+    if (this.hubRunner || this.startup || this.live || !this.persistent || this.record.kind !== 'chat') {
+      throw fault('CONFLICT', '不能接管现有运行实例');
+    }
+    this.hubRunner = { runner, port, registered };
+    restrictHub(this.spec);
+  }
+
   private startup?: Startup;
+  // 归还账号会清掉 startup；单轮 close 仍需核对此次失败启动的回收结果。
+  private oneshotCleanup?: Promise<void>;
   private recoveryCheck?: () => boolean;
   private staleRecovery?: string;
   private recoveryConflictCommitted = false;
@@ -216,13 +232,15 @@ export class Session implements EngineSession {
     return !!claim && this.prompting?.delivery === this.pending && this.registry.mailbox.isDelivering(claim.attempt);
   }
   refreshSpec(overrides?: { cwd?: string; parent?: SessionParent }): SessionSpec {
-    return this.spec = this.engine.specFor({
+    this.spec = this.engine.specFor({
       ...this.record,
       cwd: overrides?.cwd ?? this.record.cwd,
       parent: overrides && 'parent' in overrides
         ? overrides.parent
         : this.launchParent !== undefined ? this.launchParent : this.record.parent,
     });
+    if (this.hubRunner) restrictHub(this.spec);
+    return this.spec;
   }
   overrideLaunchParent(parentSessionId: string): () => void {
     const prev = this.launchSourceOverride;
@@ -263,16 +281,20 @@ export class Session implements EngineSession {
     if (startup.cleanupError) throw startup.cleanupError;
   }
 
-  private serialStop(fn: () => Promise<void>, mode: 'close' | 'shutdown' | 'drain' = 'close') {
+  private serialStop(fn: () => Promise<void>, mode: 'close' | 'shutdown' | 'drain' | 'remove' = 'remove') {
     // abort 监听器也可能重入。先挡住排在关闭前的启动，最后一次关闭完成后再放行。
     this.pendingStops++;
+    this.retireHub();
     const starting = this.live ? undefined : this.startup;
     // 已进入 driver.start 的恢复交付由原串行命令结算，账号排空仍可撤销。
     if (starting && (!starting.startingRecovery || mode === 'drain')) starting.attempt.cancel();
     return this.serial(async () => {
-      if (starting) await this.checkCleanup(starting);
+      // 未确认退出时账号不会归还。单轮仍先关闭会话，再核对完整清理结果。
+      const cleanup = mode === 'close' ? this.oneshotCleanup : undefined;
+      if (starting && !cleanup) await this.checkCleanup(starting);
       await fn();
-    }, mode === 'close' ? 'close' : true).finally(() => { this.pendingStops--; });
+      if (cleanup) await cleanup;
+    }, mode === 'close' || mode === 'remove' ? 'close' : true).finally(() => { this.pendingStops--; });
   }
 
   get recoveryInvalidated() { return !!this.staleRecovery; }
@@ -287,7 +309,13 @@ export class Session implements EngineSession {
     if (this.staleRecovery) throw fault('SESSION_CLOSED', this.staleRecovery);
   }
 
-  private checkDelivery() {
+  // 显式关闭后同一句柄可能只剩持久快照；新轮回执不能替用户清掉计划。
+  private planPending() {
+    return this.current.requests.some(r => r.kind === 'plan') || !!this.record.requests?.some(r => r.kind === 'plan');
+  }
+
+  private checkDelivery(answeringLiveQuestion = false) {
+    if (!answeringLiveQuestion && this.planPending()) throw fault('CONFLICT', '旧计划已暂停，不能继续发送');
     if (this.suspended) throw fault('CONFLICT', '会话已暂停，未发送');
   }
 
@@ -320,6 +348,7 @@ export class Session implements EngineSession {
   }
   egress(info: EgressInfo) { this.stream.publish('egress', info); this.changed(); }
   invalidate() {
+    this.retireHub();
     if (this.persistent) this.registry.mailbox.detach(this.sessionId);
     this.invalid = true; this.compaction.reset(); this.compactBase = undefined; this.stream.finish();
   }
@@ -348,6 +377,7 @@ export class Session implements EngineSession {
       }
     }, deferFailure);
     if (this.writeConflict) {
+      this.retireHub();
       this.recoveryConflictCommitted = committed;
       if (!this.leave) this.releaseConflictedDelivery();
       const live = this.live;
@@ -608,8 +638,9 @@ export class Session implements EngineSession {
     if (!known) {
       const messageIds = items.map(item => item.messageId);
       const storage = storageFor(record.account.type);
-      store.start(sessionId, { turnId: turn.turnId, messageIds, startedAt: Date.now(), startedBy: 'message' },
-        storage && 'anchor' in storage ? storage.anchor(messageIds) : undefined);
+      // 补记不能用核对时钟覆盖断电前的发送意图，否则规划证据会落到恢复窗口之前。
+      store.start(sessionId, { turnId: turn.turnId, messageIds, startedAt: items[0].at, startedBy: 'message' },
+        storage && 'anchor' in storage ? storage.anchor(messageIds) : undefined, true);
     }
     for (const item of items) store.user(record, turn.turnId, item, turn.steer ? 'next' : 'start');
   }
@@ -801,6 +832,7 @@ export class Session implements EngineSession {
         for (const close of closed) this.stream.publish('request.closed', close, ts);
       }
       this.publishStart(turn, ts, delivery);
+      if (delivery && !delivery.hubCancelled && this.interruptedTurn !== data.turnId) this.hub?.start(data);
       if (delivery && replacements?.length) {
         delivery.replacements = replacements;
         for (const request of replacements) this.stream.publish('request', request, ts);
@@ -873,7 +905,10 @@ export class Session implements EngineSession {
     this.stream.publish('status', { status: 'idle', error: fault('INTERNAL', message).error });
     // 不能从驱动的同步 emit 回调重入 interrupt，也不能中断已经结束的回合。
     void Promise.resolve().then(() => {
-      if (failed.active && this.failedStart === failed && !this.stopping) return this.live?.interrupt();
+      if (failed.active && this.failedStart === failed && !this.stopping) {
+        this.revokeHubTurn();
+        return this.live?.interrupt();
+      }
     }).catch(() => this.registry.options.log?.('warn', '未能中断保存失败的回合'));
   }
 
@@ -893,6 +928,7 @@ export class Session implements EngineSession {
   }
 
   private end(data: EngineEventMap['turn.end'], ts = Date.now(), exitHostClosing?: boolean) {
+    this.hub?.end();
     this.saveUnsavedSteers();
     const turn = this.current.turn;
     if (!turn) return;
@@ -1112,6 +1148,8 @@ export class Session implements EngineSession {
   }
 
   private releaseDriver() {
+    this.retireHub();
+    this.hub = undefined;
     this.launchParent = undefined;
     this.refreshSpec();
     if (this.persistent) this.registry.mailbox.invalidateRecovery(this.sessionId);
@@ -1144,6 +1182,7 @@ export class Session implements EngineSession {
   }
 
   private receive(event: DriverEvent, fromDriver = true) {
+    if (event.kind === 'exit') this.retireHub();
     if (this.writeConflict && event.kind !== 'exit') return;
     if (fromDriver && this.failedStart && event.kind !== 'exit') {
       const failed = this.failedStart;
@@ -1420,6 +1459,7 @@ export class Session implements EngineSession {
         await this.stop();
         this.checkStart();
       } else {
+        if (this.hubRunner && !this.hub?.valid()) throw fault('SESSION_CLOSED', '管家实例已退役');
         placement.check(r.account, this.target);
         return this.live;
       }
@@ -1435,6 +1475,7 @@ export class Session implements EngineSession {
     this.recoveryCheck = guard;
     const generation = ++this.generation;
     const attempt = new StartAttempt();
+    let hub: ReturnType<typeof hubAttempt> | undefined;
     const startup: Startup = { attempt, retry: purpose === 'retry' };
     this.startup = startup;
     const isCurrent = () => this.generation === generation && this.startup === startup;
@@ -1490,6 +1531,16 @@ export class Session implements EngineSession {
           return true;
         });
         void released.catch(onCleanupError);
+        if (r.kind === 'oneshot') {
+          const release = released;
+          this.oneshotCleanup = (async () => {
+            const [exited, returned] = await Promise.all([attempt.finishCleanup(), release]);
+            if (startup.cleanupError) throw startup.cleanupError;
+            if (!exited || !returned) throw fault('ENGINE_UNAVAILABLE', '单轮启动进程未确认退出');
+          })();
+          // 关闭可能晚于账号归还，保留原拒绝给 close，不覆盖 warm 的启动错误。
+          void this.oneshotCleanup.catch(() => {});
+        }
       };
       this.stream.publish('status', { status: 'starting' });
       let startedResources: ResolvedResources | undefined;
@@ -1502,6 +1553,16 @@ export class Session implements EngineSession {
         this.paths = paths;
         this.launchStale = false;
         const request = { ...this.engine.request(r), paths };
+        if (this.hubRunner) {
+          restrictHub(request.spec);
+          hub = hubAttempt(this.hubRunner, this, generation, attempt.signal, () => {
+            if (!isCurrent() || this.invalid || this.staleRecovery || this.stopping || this.pendingStops
+              || !this.registry.isCurrent(this) || this.record !== r) return;
+            return { sessionId: this.sessionId, accountId: r.account.accountId, driverGeneration: this.generation,
+              driver: this.live, turnId: this.current.turn?.turnId };
+          });
+          this.hub = hub;
+        }
         check();
         const { resources, systemPrompt, mounts } = await resolveResources(this.registry.resources, request);
         check();
@@ -1519,11 +1580,17 @@ export class Session implements EngineSession {
           ? { ...baseParent, sessionId: this.launchSourceOverride }
           : baseParent;
         const startSpec = this.refreshSpec({ cwd, parent: effectiveParent });
-        return this.engine.launch(r.account, () => driver.start({
+        const launch: BoundStart = {
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
           parent: effectiveParent, resources, systemPrompt, native: r.native,
           spec: startSpec,
-        }, emit));
+        };
+        if (hub) {
+          if (!hub.valid()) throw fault('SESSION_CLOSED', '管家启动已失效');
+          launch[mainCalls] = hub.calls;
+          launch[retireCalls] = hub.close;
+        }
+        return this.engine.launch(r.account, () => driver.start(launch, emit));
       }, guard ? event => this.receiveRecovery(event) : event => {
         if (!buffered) return this.receive(event);
         if (!change?.committed) {
@@ -1568,6 +1635,12 @@ export class Session implements EngineSession {
           }
           check();
           this.live = session;
+          if (hub && !hub.commit(session)) {
+            // 仍由 StartAttempt 独占清理；撤下 live，不能让 exit 将其视为已接管。
+            if (this.live === session) this.live = undefined;
+            hub.close();
+            throw fault('SESSION_CLOSED', '管家启动授权未提交');
+          }
           this.activeResources = startedResources;
           this.restart = this.launchStale;
         },
@@ -1598,6 +1671,7 @@ export class Session implements EngineSession {
       check();
       return live;
     } catch (e) {
+      hub?.close();
       if (isCurrent() && !this.live && this.leave) {
         if (change && !change.committed) {
           // 未接管的新驱动不能替旧账号收尾。仍由 cleanupExited 确认真正归还。
@@ -1721,7 +1795,7 @@ export class Session implements EngineSession {
       return Promise.resolve({ status: 'busy' } as const);
     }
     return this.serial(async () => {
-      if (this.suspended || this.failedStart || this.blockedDelivery()) return { status: 'busy' };
+      if (this.suspended || this.planPending() || this.failedStart || this.blockedDelivery()) return { status: 'busy' };
       if (this.busy) {
         if (!urgent && item.mode === 'steer' && this.steerable && !this.attemptedSteers.has(item.messageId)) {
           const live = this.live!;
@@ -1730,6 +1804,7 @@ export class Session implements EngineSession {
           return { status: 'ready', reservation: { kind: 'steer', steerOwner: this.steerToken(live, steerTurnId), steerTurnId } };
         }
         if (!urgent) return { status: 'busy' };
+        this.revokeHubTurn();
         await this.live!.interrupt();
         if (this.busy) await this.stop();
       }
@@ -1746,7 +1821,7 @@ export class Session implements EngineSession {
   async deliverReserved(item: EngineQueueItem, claim: DeliveryClaim): Promise<
     { status: 'confirmed' } | { status: 'awaiting' } | { status: 'deferred'; error: string; cause?: unknown } | { status: 'unknown'; error: string }> {
     const prepared = this.prepared;
-    if (!prepared || prepared.item !== item || this.live !== prepared.live || this.invalid
+    if (!prepared || prepared.item !== item || this.live !== prepared.live || this.invalid || this.planPending()
         || (claim.kind === 'steer' ? !prepared.steerTurnId || this.current.turn?.turnId !== prepared.steerTurnId || !this.steerable
           : this.busy || !!prepared.steerTurnId)) {
       return { status: 'deferred', error: '会话已变更' };
@@ -1930,6 +2005,7 @@ export class Session implements EngineSession {
           };
         }
         if (this.busy) {
+          this.revokeHubTurn();
           await this.live!.interrupt();
           if (this.busy) await this.stop();
         }
@@ -2235,6 +2311,7 @@ export class Session implements EngineSession {
     this.checkUrgent(item);
     if (this.persistent) return this.registry.mailbox.sendQueued(this.sessionId, item.messageId, this.enginePort());
     if (this.busy) {
+      this.revokeHubTurn();
       await this.live!.interrupt();
       if (this.busy) await this.stop();
     }
@@ -2297,6 +2374,21 @@ export class Session implements EngineSession {
     if (id && this.persistent && this.current.turn?.turnId !== id) this.store.finishInflight(this.sessionId, id);
   }
 
+  private revokeHubTurn(target?: string) {
+    if (!this.hub) return;
+    if (target === undefined || this.current.turn?.turnId === target) this.hub.end();
+    const mark = (delivery?: Delivery) => {
+      if (delivery && (target === undefined || delivery.turnId === target)) delivery.hubCancelled = true;
+    };
+    mark(this.pending);
+    mark(this.prompting?.delivery);
+  }
+
+  private retireHub() {
+    this.revokeHubTurn();
+    this.hub?.close();
+  }
+
   interrupt(o?: { turnId?: string; fastCancel?: boolean }, accepted?: ReturnType<NonNullable<typeof cancelRequest>>): Promise<boolean> {
     const turnId = o?.turnId ?? this.prompting?.delivery.turnId ?? this.current.turn?.turnId ?? this.pending?.turnId;
     const accept = accepted ?? cancelRequest?.(turnId ? { turnId } : undefined);
@@ -2304,6 +2396,8 @@ export class Session implements EngineSession {
       this.startup.attempt.cancel();
       return Promise.resolve(true);
     }
+    // 在串行队列、ready 和驱动中断回执之前撤权；未开轮的交付也不能迟到补签。
+    if (turnId) this.revokeHubTurn(turnId);
     const driverOpts = o?.fastCancel ? { fastCancel: true } : undefined;
     const control = this.prompting;
     if (control) {
@@ -2317,6 +2411,7 @@ export class Session implements EngineSession {
         if (control.settled) return this.interrupt({ turnId: target, ...driverOpts }, accept);
         if (this.prompting !== control) return false;
         this.interruptedTurn = target;
+        this.revokeHubTurn(target);
         try { await control.live.interrupt(driverOpts); } catch (error) { throw asFault(error); }
         accept?.(this, target);
         return true;
@@ -2327,6 +2422,7 @@ export class Session implements EngineSession {
       const id = this.current.turn?.turnId ?? this.pending?.turnId;
       if (!id || !this.live || id !== requested) return false;
       this.interruptedTurn = id;
+      this.revokeHubTurn(id);
       await this.live.interrupt(driverOpts);
       accept?.(this, id);
       return true;
@@ -2338,12 +2434,19 @@ export class Session implements EngineSession {
     const owner = this.failedStart;
     const previous = this.current.requests.find(r => r.requestId === requestId);
     return this.serial(async () => {
+      // 在保存失败启动的请求、格式化续接文本或调用驱动前拒绝；串行等待期间编号可能复用。
+      if (reply.kind === 'approve' || reply.kind === 'revise' || previous?.kind === 'plan'
+          || this.current.requests.some(r => r.requestId === requestId && r.kind === 'plan')) {
+        return { ok: false, reason: 'invalid' };
+      }
       if (previous && (owner || previous.stale)
           && (owner !== this.failedStart || !this.current.requests.includes(previous))) return { ok: false, reason: 'stale' };
       if (this.failedStart && !this.saveFailedRequests()) return { ok: false, reason: 'invalid' };
       const r = this.current.requests.find((r) => r.requestId === requestId);
       if (!r) return { ok: false, reason: 'stale' };
+      if (r.kind !== 'question') return { ok: false, reason: 'invalid' };
       if (r.stale || this.failedStart?.reused.has(requestId)) {
+        if (this.planPending()) return { ok: false, reason: 'invalid' };
         const text = formatCardReply(reply);
         const result = await this.submit({
           messageId: 'reply-' + requestId, content: [{ type: 'text', text }], meta: { requestId },
@@ -2354,7 +2457,7 @@ export class Session implements EngineSession {
         // 直接投递由匹配的开轮回执关闭，不能抢在回执之前或误关同编号的新请求。
         if (result.state === 'started' || !this.current.requests.includes(r)) return { ok: true };
       } else {
-        this.checkDelivery();
+        this.checkDelivery(true);
         const result = await this.live?.reply(requestId, reply);
         const failed = this.failedStart;
         if (failed && result) {
@@ -2486,6 +2589,7 @@ export class Session implements EngineSession {
     this.serial(() => invoke(this, cap, op, payload))) as EngineSession['invoke'];
 
   async stop(o?: { drain?: boolean; fastCancel?: boolean }, hostClosing = false) {
+    this.retireHub();
     this.launchParent = undefined;
     this.refreshSpec();
     this.compaction.reset();
@@ -2518,7 +2622,7 @@ export class Session implements EngineSession {
     return this.serialStop(async () => {
       await this.stop(o, true);
       if (!this.persistent) this.registry.forget(this);
-    });
+    }, 'close');
   }
   remove() {
     return this.serialStop(async () => {

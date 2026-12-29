@@ -15,6 +15,7 @@ import { enabledDelegateCoreAgents } from '../../systemPrompt/assemble.js';
 import { changeNotice, stateNote, type Announced } from '../../claude/notices.js';
 import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
+import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { Compaction, type CompactionRecord } from '../../session/coordinator/compaction.js';
 import { Session } from '../runtime/session.js';
 import { DeliveryLane } from '../runtime/deliveryLane.js';
@@ -182,13 +183,16 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let continuationId: string | undefined;
   let afterCompact: ((s: Session) => Promise<void>) | undefined;
   const saved = promptStore?.read(sessionId);
-  let notes = saved?.notes ?? [];
+  // 历史批准不代表当前授权。只过滤待附送副本，不能在开轮确认时消费原记录。
+  let notes = saved?.notes.filter(note => note !== PLAN_APPROVED_NOTE) ?? [];
   const replying = new Set<string>();
   const restored = (saved?.prompts ?? []).flatMap(p => {
     const prompt = toPendingPrompt(p, { stale: true });
     return prompt ? [prompt] : [];
   });
   let legacy = restored;
+  // 只读不等于已处理：即使临时卡片被取消，也不能唤醒队列或自动续跑。
+  const planPending = () => legacy.some(p => p.kind === 'plan') || state.requests.some(r => r.kind === 'plan');
   const list = () => {
     const activeCards = cards?.list() ?? [];
     if (!legacy.length) return activeCards;
@@ -216,7 +220,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let headId: string | undefined;
   /** 正在交接：压缩完不放行排队的消息，压缩内容改由整理指令带上 */
   let parked = false;
-  const settled = () => !compaction.active && !state.turn && !state.queue.length && !list().length && !active().length
+  const settled = () => !planPending() && !compaction.active && !state.turn && !state.queue.length && !list().length && !active().length
     && !waiting().delegates && state.compaction?.phase !== 'running';
   const canReset = () => !!session && !pending && !closing && status === 'idle' && settled();
   /** 启动内容可能变了：和启动时一致就不用重建，和上次核对一致就不推迟重建 */
@@ -346,6 +350,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   }
   const carried = (record: CompactionRecord) => !!carrier || state.queue.some(item => item.meta?.compactInject === record.id);
   async function release(s: EngineSession): Promise<boolean> {
+    if (planPending()) return false;
     const target = local(s);
     const lane = target.registry.mailbox;
     const resume = afterCompact;
@@ -368,7 +373,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   async function deliver(s: EngineSession, record: CompactionRecord): Promise<boolean> {
     if (!contextText(record)) compaction.delivered(record.id);
     if (await release(s)) return true;
-    if (!record.resume || parked || suspended()) return false;
+    if (planPending() || !record.resume || parked || suspended()) return false;
     const next: EngineMessage = { messageId: randomUUID(), mode: 'queue', meta: { origin: 'continue' },
       content: [{ type: 'text', text: AUTO_CONTINUE_TEXT }] };
     continuationId = next.messageId;
@@ -419,7 +424,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     } : undefined,
     holdQueued: () => { if (session instanceof Session) session.registry.mailbox.applyHoldSync(sessionId, 'compact'); },
     unhold: () => {
-      if (session instanceof Session) session.registry.mailbox.finishCompact(sessionId);
+      if (!planPending() && session instanceof Session) session.registry.mailbox.finishCompact(sessionId);
     },
     tidy: (messageId, steer) => run('压缩前整理', async s => {
       const text = init.decisions?.compactContext({ sessionId, phase: 'before' });
@@ -489,7 +494,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         compaction.delivered(meta.compactInject);
       }
       if (typeof meta?.legacyReply === 'string' && legacy.some(p => p.id === meta.legacyReply)) {
-        legacy = legacy.filter(p => p.id !== meta.legacyReply);
+        legacy = legacy.filter(p => p.kind === 'plan' || p.id !== meta.legacyReply);
         syncCards();
       }
       if (msg.source === 'system') return;
@@ -538,7 +543,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         oldest = 0;
         ran = true;
         swallowed = compaction.active ? swallowed : undefined;
-        if (legacy.length) { legacy = []; syncCards(); }
+        if (legacy.length) { legacy = legacy.filter(p => p.kind === 'plan'); syncCards(); }
         break;
       case 'turn.end': {
         evolveMonitor.onEvent(event);
@@ -726,8 +731,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           } : undefined);
         }
         cards = new SessionCards(s, () => { hooks.onPrompts?.(list()); arm(); }, {
-          countdown: init.promptCountdown, onError: error => report('审批', error),
-          onApproved: (id, auto) => { if (auto) hooks.onPlanAutoApproved?.(id); },
+          countdown: init.promptCountdown,
         });
         const ready = signal();
         reader = read(s, ready);
@@ -843,7 +847,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   }
   function guard(allowed: () => boolean) {
     const token = cancelled;
-    return () => !closing && !gate?.holding && !gate?.reason && token === cancelled && allowed();
+    return () => !closing && !planPending() && !gate?.holding && !gate?.reason && token === cancelled && allowed();
   }
   /**
    * 查模型的进程不归会话管，放进会话命令里就会挡住关闭和回滚。先在外面查好，apply 随后直接用驱动的缓存。
@@ -946,6 +950,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const delivery = options.sendStop?.();
     return run('发送', async s => {
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
+      if (planPending()) throw fault('CONFLICT', '旧计划已暂停，不能继续发送');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
         const blocked = compactBlocked();
@@ -967,6 +972,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!suspended() && !compaction.active) await apply(s, next, seq);
       if (closing || cancelled !== token) throw fault('CANCELLED', '发送已中断');
       // 有消息暂扣到交接之后时，整理指令不能排在它们后面。
+      if (planPending()) throw fault('CONFLICT', '旧计划已暂停，不能继续发送');
       const result = id === headId ? await local(s).send(input, () => !suspended()) : await s.send(input);
       if (!result) throw fault('CONFLICT', '会话正忙，未发送');
       // 前一条还没结清时只排队不开轮，不会再有状态事件。
@@ -1096,7 +1102,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       headId = messageId;
       parked = true;
       return run('交接', async s => {
-        if (legacy.length) { legacy = []; syncCards(); }
+        if (legacy.length) { legacy = legacy.filter(p => p.kind === 'plan'); syncCards(); }
       }, true);
     },
     startQuotaCompact: () => run('压缩', async s => { await apply(s, config); compaction.start('quota'); }, true),
@@ -1158,11 +1164,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     compactChoice: prompt => cards && !closing ? cards.compact(prompt) : Promise.reject(fault('SESSION_CLOSED', '会话不可用')),
     cancelIntent: id => cards?.cancelIntent(id) ?? false,
     reply(id: string, reply: PromptReply) {
+      if (reply.kind === 'approve' || reply.kind === 'revise') return false;
       const old = legacy.find(p => p.id === id);
       if (old && !closing) {
-        if (replying.has(id)) return false;
-        const text = old.kind === 'plan' ? reply.kind === 'approve' ? '批准计划' : reply.kind === 'revise' ? reply.feedback : null
-          : reply.kind === 'skip' ? '跳过问题' : reply.kind === 'answer' && reply.answers && typeof reply.answers === 'object'
+        if (old.kind !== 'question' || planPending() || replying.has(id)) return false;
+        const text = reply.kind === 'skip' ? '跳过问题' : reply.kind === 'answer' && reply.answers && typeof reply.answers === 'object'
             && !Array.isArray(reply.answers) && Object.values(reply.answers).every(v => typeof v === 'string') ? JSON.stringify(reply.answers) : null;
         if (typeof text !== 'string' || !text.trim()) return false;
         replying.add(id);
@@ -1171,7 +1177,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
             if (!cards?.accepts(id, reply) || !(await cards.reply(id, reply)).ok) throw fault('CONFLICT', '卡片已变更');
             return;
           }
-          if (gate?.holding || gate?.reason || s.state().requests.length) throw fault('CONFLICT', '暂时无法答复旧卡片');
+          if (planPending() || gate?.holding || gate?.reason || s.state().requests.length) throw fault('CONFLICT', '暂时无法答复旧卡片');
           const answer: EngineMessage = { messageId: `reply-${id}`, content: [{ type: 'text', text }], meta: { legacyReply: id } };
           if (!compaction.active) await apply(s, config);
           await s.send(answer);
@@ -1186,7 +1192,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     },
     holdPrompt: (id, hold, manual) => cards?.hold(id, hold, manual) ?? false,
     retimePrompt: (id, seconds) => cards?.retime(id, seconds) ?? false,
-    addPendingNote(note) { if (!notes.includes(note)) notes = [...notes, note]; promptStore?.addNote(sessionId, note); },
+    addPendingNote(note) {
+      if (note === PLAN_APPROVED_NOTE) return;
+      if (!notes.includes(note)) notes = [...notes, note];
+      promptStore?.addNote(sessionId, note);
+    },
     clearHeldForRestart() {
       parked = false;
       headId = undefined;

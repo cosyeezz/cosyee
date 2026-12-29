@@ -179,7 +179,7 @@ export function getStatusLine(turn: Turn, now: number = Date.now()): StatusLine 
   switch (turn.status) {
     case 'understanding':
     case 'running': {
-      const parts = [formatDuration(now - turn.startedAt)];
+      const parts = [`本轮 ${formatDuration(now - turn.startedAt)}`];
       const sub = subagentProgress(turn.subagents);
       if (sub.total > 0 && !sub.allDone) parts.push(`子代理 ${sub.finished}/${sub.total}`);
       // result 已到、正在等结果类（awaited）后台任务：整轮保持进行中，状态行展示等待中的任务
@@ -225,7 +225,10 @@ export function getStatusLine(turn: Turn, now: number = Date.now()): StatusLine 
       const parts: string[] = [];
       if (stamp) parts.push(stamp);
       if (turn.steps.length > 0) parts.push(`共 ${turn.steps.length} 步`);
-      if (turn.endedAt != null) parts.push(`用时 ${formatDuration(turn.endedAt - turn.startedAt)}`);
+      if (turn.endedAt != null) {
+        const label = turn.subagents.length > 0 ? '本轮用时' : '用时';
+        parts.push(`${label} ${formatDuration(turn.endedAt - turn.startedAt)}`);
+      }
       if (turn.persistentTasks && turn.persistentTasks.length > 0) {
         const names = turn.persistentTasks.map((t) => plainFirstLine(t.description, 32)).filter(Boolean);
         const n = turn.persistentTasks.length;

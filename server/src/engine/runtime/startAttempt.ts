@@ -50,10 +50,17 @@ export class StartAttempt {
   private started = false;
   private committed = false;
   private fail?: (error: unknown) => void;
+  private handedOff?: Promise<void>;
   private cleaning?: Promise<void>;
   private failedExits?: Promise<boolean>;
   private pendingCleanups = 0;
   private unconfirmedStops = 0;
+
+  /** 单轮关闭还要等取消后迟到的句柄登记清理；账号排空仍走原来的非阻塞路径。 */
+  async finishCleanup() {
+    await this.handedOff;
+    return this.cleanupExited();
+  }
 
   /** 只供排空重试判断能否等归还；退出通知拒绝不算确认。 */
   get failedStopsExited() {
@@ -153,7 +160,7 @@ export class StartAttempt {
           if (currentStartSignal()) withoutStartAttempt(() => emit(event));
           else emit(event);
         };
-        void starts.run(scope, start, forward).then(accept, fail);
+        this.handedOff = starts.run(scope, start, forward).then(accept, fail);
       } catch (e) { fail(e); }
     });
   }

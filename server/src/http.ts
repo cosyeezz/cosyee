@@ -5,6 +5,7 @@ import { validAction, validHistory, type ObservabilityHost } from './observabili
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
 import { cliRoute } from './vm/cliRoute.js';
+import { hubRoute } from './hub/routes.js';
 import { DEFAULT_MAIN_ENGINE, hasAccountCatalog, isMainEngineId, MAIN_ENGINES, mainModelPolicy, TOPOLOGY_ROUTES } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { defaultMainEffort, handoffPrefKey } from '@cosyee/shared';
@@ -117,6 +118,7 @@ export interface HttpDeps {
   vmPolicy?: Pick<import('./vm/lifecycle.js').VmLifecycle, 'policy' | 'refreshPolicy' | 'setPolicy' | 'activeUses'>;
   features?: ReturnType<typeof import('./features.js').featureApi>;
   engineApi?: Parameters<typeof import('./engine/consumers/routes.js').engineRoute>[0];
+  hubApi?: Pick<import('./hub/api.js').HubApi, 'handle'>;
   observability?: ObservabilityHost;
   scheduler?: ScheduleService;
   /** 实际监听端口（listen 之后才知道，所以用函数） */
@@ -2600,6 +2602,15 @@ export function createHandler(deps: HttpDeps) {
       await deps.manageRoutes(req, res, url, (req as AuthedRequest).authKind);
       return;
     }
+    if (p === '/api/hub' || p.startsWith('/api/hub/')) {
+      if (!fromLocal(req) || (req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '管家仅限本机界面会话');
+      }
+      // 未配置令牌时，外层也会把匿名请求标为 session，不能据此代用户作决定。
+      if (deps.hubApi && !deps.authToken) throw new HttpError(403, '管家需要已认证的界面会话');
+      const reply = await hubRoute(deps.hubApi, method, req.url?.split('?', 1)[0] ?? '', () => readJson(req, BODY_LIMIT, true));
+      return sendJson(res, reply.status, reply.body);
+    }
     if (p === '/api/vm-cli') {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) throw new HttpError(403, '虚拟机命令行仅限界面会话');
       return sendJson(res, 200, await cliRoute(deps.cliManager, method, url.searchParams.get('type')));
@@ -3396,17 +3407,9 @@ export function createHandler(deps: HttpDeps) {
       return sendJson(res, 200, await deps.manager.fork(id, needCwd(body.cwd), body.targetId));
     }
 
-    // 计划审批卡片「新会话执行」：中断原会话，新建 auto 会话按计划执行，返回新会话 id
-    if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/plan-handoff$/.exec(p))) {
-      const body = await readJson(req);
-      const id = decodeURIComponent(m[1]!);
-      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
-      if (typeof body.promptId !== 'string' || !body.promptId) throw new HttpError(400, 'promptId 不合法');
-      if (body.account !== undefined && (typeof body.account !== 'string' || !body.account)) {
-        throw new HttpError(400, 'account 不合法');
-      }
-      const handoffOpts = typeof body.account === 'string' ? { account: body.account } : {};
-      return sendJson(res, 200, await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, promptId: body.promptId, ...handoffOpts }, { by: 'user' }));
+    // 旧客户端的计划审批只返回停用提示，不能再派发交接命令。
+    if (method === 'POST' && /^\/api\/sessions\/[^/]+\/plan-handoff$/.test(p)) {
+      throw new HttpError(410, '旧版计划审批已停用，请在管家中重新分析');
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/viewed$/.exec(p))) {

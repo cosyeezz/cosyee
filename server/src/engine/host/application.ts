@@ -203,6 +203,7 @@ export class DualApplication {
         this.dropUnused(id);
         const registration = {
           ...context,
+          registeredRunner: runner,
           init,
           intent: runner.intent,
           compactChoice: runner.compactChoice,

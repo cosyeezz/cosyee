@@ -3,12 +3,12 @@ import { useState } from 'react';
 import { Icon } from '../icons/Icon';
 import { GhostButton, StatusDot } from '../kit';
 import { ReplyBox } from './ReplyBox';
-import { dotProps, type HubItem } from './types';
+import { afterAccepted, dotProps, type HubItem, type HubSubmission } from './types';
 
 export interface ResultCardProps {
   item: HubItem;
   onOpen: (id: number) => void;
-  onReply?: (itemId: number, text: string) => void;
+  onReply?: (itemId: number, text: string) => HubSubmission;
 }
 
 export function ResultCard({ item, onOpen, onReply }: ResultCardProps) {
@@ -16,10 +16,8 @@ export function ResultCard({ item, onOpen, onReply }: ResultCardProps) {
   const r = item.report ?? {};
   const attention = item.state === 'attention' || item.state === 'failed';
   const send = (text: string) => {
-    const t = text.trim();
-    if (!t || !onReply) return;
-    onReply(item.id, t);
-    setReplying(false);
+    if (!text.trim() || !onReply) return Promise.resolve(false);
+    return afterAccepted(onReply(item.id, text), () => setReplying(false));
   };
   return (
     <article className={`cz-hub-result${attention ? ' is-attention' : ''}`}>
@@ -79,7 +77,7 @@ export function ResultCard({ item, onOpen, onReply }: ResultCardProps) {
         </GhostButton>
       </footer>
 
-      {replying && <ReplyBox id={item.id} label={`回复 #${item.id}`} placeholder="重做、补充要求或提问，直接发给这件事的执行方" onSend={send} />}
+      {replying && <ReplyBox id={item.id} label={`回复 #${item.id}`} placeholder="重做、补充要求或提问，直接发给这件事的执行方" onSend={onReply && send} />}
     </article>
   );
 }

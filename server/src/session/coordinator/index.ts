@@ -1,7 +1,8 @@
 import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, QueueMode, CosyeeUserEvent } from '@cosyee/shared';
 import type { CommandResult, Coordinator, SessionCommand, Trigger } from '../types.js';
 import { planHandoff, type PlanPorts } from './planHandoff.js';
-import type { Handoff, HandoffOptions } from './handoff.js';
+import { HANDOFF_BLOCKED, handoffBlocked, type Handoff, type HandoffOptions } from './handoff.js';
+import { HttpError } from '../../workspaces.js';
 import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
 import { Drains, type DrainPorts } from './drain.js';
 import { sessionPhase, type PhaseFacts } from './phase.js';
@@ -47,6 +48,11 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
   run(cmd: SessionCommand, by: Trigger): Promise<CommandResult>;
   run(cmd: SessionCommand | Plan, _by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext>) {
     const id = cmd.sessionId;
+    if (cmd.type === 'handoff' && handoffBlocked(this.source.recovery.dual, id)) {
+      if ('promptId' in cmd) return Promise.reject(new HttpError(409, HANDOFF_BLOCKED));
+      return context ? Promise.resolve<SwitchAccountResult>({ ok: false, code: 409, error: HANDOFF_BLOCKED })
+        : Promise.resolve<CommandResult>({ status: 'failed', code: 409, error: HANDOFF_BLOCKED });
+    }
     if (cmd.type === 'handoff' && 'promptId' in cmd) return planHandoff(this.source.plan(), id, cmd.promptId, { account: cmd.account });
     let task: Promise<SwitchAccountResult | CompactResult | void>;
     switch (cmd.type) {

@@ -33,6 +33,11 @@ import { randomUUID } from 'node:crypto';
 import { beginSpan, cancelRequest, turnObserver } from '../observability/host.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { encodeCwdCandidates } from '../engine/shared/pathIds.js';
+import type { ManagerGate } from '../hub/managerOwner.js';
+import { createOwnerPort, type OwnerGrant } from '../hub/owner.js';
+import { earlyOwnerIndex } from '../hub/assignments.js';
+import type { TaskStore } from '../hub/contract.js';
 import {
   DEFAULT_DELEGATE_MAX_RUNS,
   DELEGATE_ACCOUNT_GROUPS,
@@ -117,9 +122,9 @@ import { HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE } from '../session/co
 import { AutoTitle, titleSeedText, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
-import { IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
+import { DEFAULT_PROMPT_COUNTDOWN, IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced } from './notices.js';
-import { PLAN_APPROVED_NOTE, sanitizeQuestions } from '../engine/shared/planReply.js';
+import { sanitizeQuestions } from '../engine/shared/planReply.js';
 import { createDecisionHost, type DecisionHost } from '../engine/host/decisions.js';
 import type { ToolResults } from '../toolResults/index.js';
 import { renderNotes, type NoteFile } from '../notes/index.js';
@@ -267,6 +272,8 @@ export interface ManagerOptions {
   plans?: PlanStore;
   /** 委派执行过程的落盘；不传则不记（旧测试） */
   delegateRecord?: DelegateRecorder;
+  isHubProtected?(sessionId: string): boolean;
+  hubDatabasePath?: string;
   /** 委派后端集合（claude / agy / codex / remote）；不传则由 runner 用默认单例（旧测试） */
   delegateBackends?: Partial<Record<DelegateBackendId | 'remote', DelegateBackend>>;
   /** 查询会话标题（跨机协同委派给远端机器时填 origin.title） */
@@ -490,24 +497,11 @@ const DELEGATE_SEND_MAX = 100_000;
 /** 临时账号不能因引擎缺失结束事件而一直占用会话。 */
 const QUOTA_COMPACT_TIMEOUT_MS = 10 * 60_000;
 
-/** 重启后批准待确认计划时发送给主会话的用户消息文案（不含产品品牌名） */
-export const STALE_PLAN_APPROVE_TEXT = '计划已批准，按计划执行。';
-
-/** 将重启后恢复的待回应请求（stale prompt）的用户回应转换为续接消息与权限切换标记；类型不匹配返回 null */
+/** 仅将重启前的普通问答转换为续接消息；旧计划只读。 */
 export function formatStalePromptReply(
   persisted: PersistedPrompt,
   reply: PromptReply,
-): { text: string; switchToAuto: boolean } | null {
-  if (persisted.kind === 'plan' && reply.kind === 'approve') {
-    return { text: STALE_PLAN_APPROVE_TEXT, switchToAuto: true };
-  }
-  if (persisted.kind === 'plan' && reply.kind === 'revise') {
-    const fb = reply.feedback.trim();
-    const text = fb
-      ? `请根据以下意见修改计划：\n${fb}`
-      : '暂不批准当前计划，请继续完善计划或询问需要调整的地方。';
-    return { text, switchToAuto: false };
-  }
+): { text: string } | null {
   if (persisted.kind === 'question' && reply.kind === 'answer') {
     const rawQuestions = Array.isArray(persisted.input.questions) ? persisted.input.questions : [];
     const questions = sanitizeQuestions(rawQuestions);
@@ -529,10 +523,10 @@ export function formatStalePromptReply(
       lines.length > 0
         ? `关于之前的问题，我的回答如下：\n${lines.join('\n')}`
         : '关于之前的问题，请按你的判断继续。';
-    return { text, switchToAuto: false };
+    return { text };
   }
   if (persisted.kind === 'question' && reply.kind === 'skip') {
-    return { text: '跳过之前的问题，请按你的判断继续。', switchToAuto: false };
+    return { text: '跳过之前的问题，请按你的判断继续。' };
   }
   return null;
 }
@@ -791,8 +785,6 @@ export class Manager {
     };
   }
   private readonly plans?: PlanStore;
-  /** 各会话上次 emitPrompts 见过的 plan prompt id 集合（用于 diff 判 pending / dropped；服务重启后首次 emit 不判消失） */
-  private lastPlanIds = new Map<string, Set<string>>();
   /** 刚执行过 planHandoff 的原会话：随后收到的中断回合结束跳过蓝点 */
   private handoffQuiet = new Set<string>();
   /** 回合结束后仍在等后台时的明细（供订阅快照补发） */
@@ -815,6 +807,17 @@ export class Manager {
   /** MCP pending 重采：按会话的计时器与已重试次数 */
   private mcpRetry = new Map<string, { timer: NodeJS.Timeout | null; n: number }>();
   /** 会话的委派任务表（后台任务）：独立于 claude 进程，进程被空闲回收 / 重启后任务继续 */
+  /** 仅供 AssignmentAuthority.current 核对已登记的原表，不能隐式加载。 */
+  assignmentJobs(id: string) { return this.delegateJobs.get(id); }
+  private earlyOwners?: ReturnType<typeof earlyOwnerIndex>;
+  private assignmentStore?: TaskStore;
+  private readonly isHubProtected?: ManagerOptions['isHubProtected'];
+  private controlledOwner(id: string) {
+    try {
+      return !!this.delegateJobs.get(id)?.controlled || !!this.assignmentStore?.bySession(id) || !!this.earlyOwners?.has(id)
+        || (this.isHubProtected !== undefined && this.isHubProtected(id) !== false);
+    } catch { return true; }
+  }
   private delegateJobs = new Map<string, DelegateJobs>();
   /** 正在补发待送达委派通知的会话 id，避免并发重复投递 */
   private flushing = new Set<string>();
@@ -1032,6 +1035,8 @@ export class Manager {
     this.getPendingRemoteTask = opts.getPendingRemoteTask;
     this.plans = opts.plans;
     this.delegateRecord = opts.delegateRecord;
+    this.isHubProtected = opts.isHubProtected;
+    if (opts.hubDatabasePath) this.earlyOwners = earlyOwnerIndex(opts.hubDatabasePath);
     this.delegateBackends = opts.delegateBackends;
     this.delegateTitleOf = opts.delegateTitleOf;
     this.delegateAccounts = opts.delegateAccounts;
@@ -1108,6 +1113,8 @@ export class Manager {
         dirExists, now: () => this.now(), track: id => this.trackSessionWork(id),
         purging: id => this.purging.has(id), checkNotPurging: id => this.checkNotPurging(id),
         switching: id => this.activeAccountSwitches.has(id),
+        legacyPrompts: id => this.promptStore?.recoveryPrompts(id) ?? [],
+        legacySessions: () => this.promptStore?.listSessions(true) ?? [],
         prompt: (id, answered) => answered ? this.mergedPromptItems(id).some(p => p.id !== answered) : this.hasPendingPrompt(id),
         matches: (id, target) => this.matchesMailbox(id, target),
         unavailable: id => this.stopUnavailableEngine(id), directoryReady: id => this.accounts?.directoryReady?.(id),
@@ -1206,6 +1213,9 @@ export class Manager {
       cwdOf: id => this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dual.record(id)?.cwd
         ?? this.dots.getInflight?.(id)?.cwd ?? this.stops?.get(id)?.cwd,
     }) : undefined);
+    this.dual.whenReady?.(({ mailbox }) => {
+      mailbox.legacyGuard = id => this.coordinator.recovery.legacyTicket(id);
+    });
     if (this.decisionStore) this.decisions = createDecisionHost({
       store: this.decisionStore, now: this.now,
       onChange: (sessionId, items, archived) => this.emit(sessionId, { t: 'decisions', sessionId, items, archived }),
@@ -1649,11 +1659,13 @@ export class Manager {
           if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
           if (typeof msg.hold !== 'boolean') throw new Error('hold 不合法');
           if (msg.manual !== undefined && typeof msg.manual !== 'boolean') throw new Error('manual 不合法');
+          if (this.runners.get(msg.sessionId)?.promptItems?.().some(p => p.id === msg.id && p.kind === 'plan')) break;
           this.runners.get(msg.sessionId)?.holdPrompt(msg.id, msg.hold, msg.manual === true);
           break;
         case 'prompt.retime':
           this.requireId(msg.sessionId);
           if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
+          if (this.runners.get(msg.sessionId)?.promptItems?.().some(p => p.id === msg.id && p.kind === 'plan')) break;
           this.runners.get(msg.sessionId)?.retimePrompt(msg.id, msg.seconds);
           break;
         case 'delegate.stop':
@@ -1726,44 +1738,15 @@ export class Manager {
     return out;
   }
 
+  // 内部恢复仍须看见旧计划，不能因为不再下发审批卡而放行在途任务。
+  private visiblePromptItems(id: string, runnerItems?: PendingPrompt[]): PendingPrompt[] {
+    return this.mergedPromptItems(id, runnerItems).filter(p => p.kind !== 'plan');
+  }
+
   private emitPrompts(id: string, runnerItems?: PendingPrompt[]): void {
-    const items = this.mergedPromptItems(id, runnerItems);
+    const items = this.visiblePromptItems(id, runnerItems);
     this.emit(id, { t: 'prompts', sessionId: id, items });
-
-    let planChanged = false;
-    if (this.plans) {
-      const prev = this.lastPlanIds.get(id);
-      const cur = new Set<string>();
-      for (const p of items) {
-        if (p.kind !== 'plan') continue;
-        cur.add(p.id);
-        if (!prev?.has(p.id) && !this.plans.get(id, p.id)) {
-          this.plans.upsert(id, {
-            promptId: p.id,
-            ...(p.toolUseId ? { toolUseId: p.toolUseId } : {}),
-            status: 'pending',
-            at: this.now(),
-          });
-          planChanged = true;
-        }
-      }
-      // 服务重启后首次 emit（prev === undefined）只做加入不判消失，避免误标重启残留项
-      if (prev) {
-        for (const oldId of prev) {
-          if (cur.has(oldId)) continue;
-          const rec = this.plans.get(id, oldId);
-          if (rec && rec.status === 'pending') {
-            this.plans.upsert(id, { ...rec, status: 'dropped', at: this.now() });
-            planChanged = true;
-          }
-        }
-      }
-      this.lastPlanIds.set(id, cur);
-    }
-
-    // 有待回应的提问 / 计划审阅 → 橙点（需要处理）
-    const dotChanged = this.dots.setAttention?.(id, items.length > 0) ?? false;
-    if (dotChanged || planChanged) {
+    if (this.dots.setAttention?.(id, items.length > 0)) {
       const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
       this.changed(id, cwd);
     }
@@ -1771,7 +1754,7 @@ export class Manager {
 
   private readonly answeringPrompts = new Set<string>();
 
-  /** 回应 AskUserQuestion / ExitPlanMode。向发起客户端回传结果（ok / stale） */
+  /** 回应待处理请求。向发起客户端回传结果（ok / stale） */
   private promptReply(client: Client, msg: Extract<ClientMsg, { t: 'prompt.reply' }>): void {
     this.requireId(msg.sessionId);
     if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
@@ -1806,39 +1789,25 @@ export class Manager {
     }
     const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
     const key = msg.sessionId + '\0' + msg.id;
-    if (this.answeringPrompts.has(key)) {
+    const items = this.mergedPromptItems(msg.sessionId);
+    const target = items.find(p => p.id === msg.id);
+    const stored = this.promptStore?.read(msg.sessionId).prompts ?? [];
+    const persisted = stored.find(p => p.id === msg.id);
+    if (this.answeringPrompts.has(key) || rp.kind === 'approve' || rp.kind === 'revise' ||
+        target?.kind === 'plan' || persisted?.kind === 'plan') {
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
       return;
     }
-    // 在 runner.reply（会同步触发 emitPrompts）前先写计划结局，防止被 emitPrompts 快照 diff 误判为 dropped
-    const planTarget = this.mergedPromptItems(msg.sessionId).find((p) => p.id === msg.id);
-    if (planTarget?.kind === 'plan' && (msg.reply.kind === 'approve' || msg.reply.kind === 'revise')) {
-      const status: PlanStatus = msg.reply.kind === 'approve' ? 'approved' : 'dropped';
-      this.plans?.upsert(msg.sessionId, {
-        promptId: planTarget.id,
-        ...(planTarget.toolUseId ? { toolUseId: planTarget.toolUseId } : {}),
-        status,
-        at: this.now(),
-      });
-      const cwd = this.cwdOf.get(msg.sessionId) ?? this.runners.get(msg.sessionId)?.cwd;
-      this.changed(msg.sessionId, cwd);
-    }
-    const persisted = this.promptStore?.read(msg.sessionId).prompts.find((p) => p.id === msg.id);
-    const isStalePersisted = !!persisted && !!planTarget && 'stale' in planTarget && planTarget.stale === true;
+    const isStalePersisted = !!persisted && !!target && 'stale' in target && target.stale === true;
     const ok = !isStalePersisted && this.runners.get(msg.sessionId)?.reply(msg.id, msg.reply) === true;
     if (ok) {
-      if (msg.reply.kind === 'approve') {
-        // 批准计划后会话已切到 auto：记下，刷新页面后据此还原
-        const cur = this.sessionStore.configOf(msg.sessionId);
-        if (cur) this.sessionStore.setConfig(msg.sessionId, { ...cur, permissionMode: 'auto' });
-      }
       this.coordinator.recovery.releaseRecovery(msg.sessionId);
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: true });
       return;
     }
     // 活跃进程无此请求或命中磁盘重启残留的 stale prompt：统一走旧卡续跑
     const formatted = persisted ? formatStalePromptReply(persisted, msg.reply) : null;
-    if (!persisted || !formatted) {
+    if (!persisted || !formatted || items.some(p => p.kind === 'plan') || stored.some(p => p.kind === 'plan')) {
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
       return;
     }
@@ -1859,7 +1828,7 @@ export class Manager {
     client: Client,
     msg: Extract<ClientMsg, { t: 'prompt.reply' }>,
     persisted: PersistedPrompt,
-    formatted: { text: string; switchToAuto: boolean },
+    formatted: { text: string },
   ): Promise<void> {
     const reqId = msg.reqId !== undefined ? { reqId: msg.reqId } : {};
     let cwd: string | undefined;
@@ -1870,11 +1839,6 @@ export class Manager {
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
       return;
     }
-    // 等待期间可能已被其它请求消费
-    if (!this.promptStore?.read(msg.sessionId).prompts.some((p) => p.id === persisted.id)) {
-      this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
-      return;
-    }
     await this.completeStalePromptReply(client, msg, persisted, formatted, cwd);
   }
 
@@ -1882,7 +1846,7 @@ export class Manager {
     client: Client,
     msg: Extract<ClientMsg, { t: 'prompt.reply' }>,
     persisted: PersistedPrompt,
-    formatted: { text: string; switchToAuto: boolean },
+    formatted: { text: string },
     rawCwd: string,
   ): Promise<void> {
     const id = msg.sessionId;
@@ -1893,30 +1857,40 @@ export class Manager {
     if (!set) this.subs.set(id, (set = new Set()));
     set.add(client);
 
-    const prevCfg = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? this.defaultFallbackConfig(id);
-    const nextCfg: SessionConfig = formatted.switchToAuto
-      ? { ...prevCfg, permissionMode: 'auto' }
-      : prevCfg;
-    const prevNotes = this.promptStore?.read(id).notes ?? [];
-    if (formatted.switchToAuto) {
-      this.sessionStore.setConfig(id, nextCfg);
-      // 通过 pendingNotes 在本轮 UserPromptSubmit hook 注入一次 PLAN_APPROVED_NOTE（按内容去重，避免重复注入）
-      this.promptStore?.addNote(id, PLAN_APPROVED_NOTE);
-      this.runners.get(id)?.addPendingNote(PLAN_APPROVED_NOTE);
-    }
     try {
-      await this.sendInternal(id, cwd, formatted.text, nextCfg, { isNew: false });
-    } catch (e) {
-      if (formatted.switchToAuto) {
-        this.sessionStore.setConfig(id, prevCfg);
-        this.promptStore?.setNotes(id, prevNotes);
+      // 换号关闭了旧驱动，但未答复的问答仍可能挂在原回合；先按当前绑定核实历史再入箱。
+      const recovery = this.coordinator.recovery;
+      // 未扫描的候选也会显示 review。native 先排除确定阻断；无扫描时同步复核并入箱。
+      const scan = recovery.legacy.native(id);
+      let verified: boolean;
+      if (scan) {
+        const permit = recovery.legacyTicket(id);
+        verified = await scan && permit();
+      } else {
+        verified = recovery.legacy.inspect(id).decision === 'allow';
       }
+      // 查找目录或扫描期间可能换绑、出现旧计划，或同号问答已被替换。
+      const stored = this.promptStore?.read(id).prompts ?? [];
+      if (!verified || stored.some(p => p.kind === 'plan') || this.runners.get(id)?.promptItems?.().some(p => p.kind === 'plan') ||
+          !stored.some(p => p.id === persisted.id && p.kind === 'question' && isDeepStrictEqual(p, persisted))) {
+        this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: false, reason: 'stale' });
+        return;
+      }
+      this.dual.local.mailbox.finishDeferredRestart(id);
+      const config = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? this.defaultFallbackConfig(id);
+      await this.sendInternal(id, cwd, formatted.text, config, { isNew: false });
+    } catch (e) {
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: false, reason: 'stale' });
       this.safeSend(client, { t: 'error', message: e instanceof Error ? e.message : String(e) });
       return;
     }
+    // 已入箱的答复仍算成功，但不能消费同号新卡或替它解除恢复保护。
+    if (!this.promptStore?.removePrompt(id, persisted.id, persisted)) {
+      this.emitPrompts(id);
+      this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: true });
+      return;
+    }
     if (!this.undelivered(id)) this.stops?.clear(id);
-    this.promptStore?.removePrompt(id, persisted.id);
     this.emitPrompts(id);
     this.dots.viewed(id);
     if (this.dots.getInflight(id)?.phase === 'waiting-user') {
@@ -1947,7 +1921,7 @@ export class Manager {
       stop: this.stops?.get(id) ?? null,
       handoff: this.handoffs.progress(id),
       replay: () => r?.snapshot(), compression: () => this.compression.snapshot(id),
-      queue: () => this.dual.local.mailbox.queue(id), prompts: () => this.mergedPromptItems(id),
+      queue: () => this.dual.local.mailbox.queue(id), prompts: () => this.visiblePromptItems(id),
       jobs: () => this.peekJobs(id)?.list() ?? [],
     }, omitImages);
     for (const message of messages) this.safeSend(client, message);
@@ -2561,6 +2535,7 @@ export class Manager {
 
   private send(client: Client, msg: Extract<ClientMsg, { t: 'send' }>): Promise<void> {
     this.requireId(msg.sessionId);
+    if (this.dual.local.store.hasManagedSession(msg.sessionId)) throw new Error('负责人会话只接受管家原信');
     if (isSessionUuid(msg.id)) {
       if (this.dual.local.mailbox.messageState(msg.sessionId, msg.id) !== 'absent') return Promise.resolve();
       const key = msg.sessionId + '\0' + msg.id;
@@ -2663,6 +2638,7 @@ export class Manager {
    * 压缩流水线进行中或满足发送前压缩条件时，用户消息由宿主暂存，等压缩（及按需重建）完成后再投递。
    */
   private sendInternal(id: string, cwd: string, text: string, config: SessionConfig, opts: Parameters<Manager['submitInternal']>[4] = {}) {
+    if (this.dual.local.store.hasManagedSession(id)) throw new Error('负责人会话只接受管家原信');
     if (!opts.handoff && /^\/compact(?:\s|$)/.test(text.trim())) {
       return this.coordinator.run({ type: 'compact', sessionId: id, focus: text.trim().slice(8).trim() },
         opts.source === 'system' ? { by: 'system', reason: 'retry' } : { by: 'user' }, { ...opts, cwd, text, config });
@@ -2676,9 +2652,10 @@ export class Manager {
     text: string,
     config: SessionConfig,
     opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; resume?: boolean; auto?: boolean; preserveBinding?: boolean; machine?: string; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
-    compact = false,
+    compact = false, owner = false,
   ) {
     this.checkNotPurging(id);
+    if (!owner && this.dual.local.store.hasManagedSession(id)) throw new Error('负责人会话只接受管家原信');
     if (this.shuttingDown) throw new Error('服务正在关闭');
     if (opts.isNew && !this.sessionStore.hasEngineBinding(id) && this.sessionStore.isRebuilt()) {
       this.sessionStore.bind(id, { engine: 'claude' });
@@ -2740,7 +2717,8 @@ export class Manager {
       return;
     }
     this.coordinator.syncFlowHolds(id);
-    const accepted = await mailbox.accept({ sessionId: id, messageId, text, mode: opts.mode ?? 'next',
+    const accept = owner ? mailbox.acceptOwner.bind(mailbox) : mailbox.accept.bind(mailbox);
+    const accepted = await accept({ sessionId: id, messageId, text, mode: opts.mode ?? 'next',
       opening: { engine, accountId, cwd, machine: 'local', isNew }, config, origin: opts.origin, source: opts.source,
       ...(opts.auto && { auto: true }), ...(opts.external && { external: true }), ...(opts.machine && { machine: opts.machine }) }, opts.resume ? 'resume' : 'message');
     if (accepted.duplicate) {
@@ -3088,6 +3066,7 @@ export class Manager {
     let jobs = this.delegateJobs.get(id);
     if (!jobs) {
       jobs = new DelegateJobs({
+        controlled: this.controlledOwner(id),
         sessionId: id,
         titleOf: (sid) => this.delegateTitleOf?.(sid) ?? this.sessions?.cachedTitle?.(sid) ?? '',
         isSkillEnabled: (name) => this.skills?.get()[name] !== 'off',
@@ -3159,7 +3138,10 @@ export class Manager {
     for (const sessionId of this.delegateRecord.listJobSessions()) {
       if (this.delegateJobs.has(sessionId)) continue;
       try {
-        if (this.delegateRecord.readJobs(sessionId)?.jobs.some(j => j.state === 'running')) this.jobsFor(sessionId);
+        const saved = this.delegateRecord.readJobs(sessionId);
+        // 此时 Hub 可能尚未装配；不能触发 DelegateJobs 构造器的普通恢复或改写待对账状态。
+        if (!saved || saved.controlled || !saved.jobs.some(j => j.state === 'running')) continue;
+        if (!this.controlledOwner(sessionId)) this.jobsFor(sessionId);
       } catch (error) { this.coordinator.recovery.backgroundFailure(sessionId, error); }
     }
   }
@@ -3275,6 +3257,7 @@ export class Manager {
 
   /** 后台委派用量 / 时长越过阈值：只发给还活着的主会话进程，送不到就丢弃（结束时仍有完成通知） */
   private notifyDelegateProgress(id: string, text: string): void {
+    if (this.controlledOwner(id)) return;
     if (this.activeHandoffs.has(id)) return;
     if (this.shuttingDown || this.coordinator.isDraining(id) || this.coordinator.isHolding(id) || this.isQuotaCompactActive(id)) return;
     const r = this.runners.get(id);
@@ -3291,6 +3274,9 @@ export class Manager {
     const blocked = () => this.activeHandoffs.has(id) || this.shuttingDown || this.coordinator.isDraining(id) ||
       this.coordinator.isHolding(id) || this.isQuotaCompactActive(id);
     if (blocked()) return false;
+    // 自动完成和重发共用同一受理/签收路径；未挂接或已撤销时保留原件，不拉起父会话。
+    if (jobs?.assignment) return jobs.assignment.notify(n);
+    if (this.controlledOwner(id)) return false;
     const messageId = n.resultId ?? `delegate:${n.conversationId}:${n.toolUseId}`;
     const key = `${id}:${messageId}`;
     let mine = false;
@@ -3640,6 +3626,168 @@ export class Manager {
       const { models, ...caps } = { ...base, models: load };
       return { id, name, caps, models: await models() };
     }));
+  }
+
+  /** 仅内部装配。未接入持久归属的普通 gate 不得创建或续投。 */
+  hubOwnerPort(store: TaskStore, gate?: ManagerGate) {
+    const owners = gate?.openManager?.((grant, conflict) => { this.checkHubOwner(grant, conflict); });
+    this.assignmentStore = store;
+    this.earlyOwners?.close();
+    this.earlyOwners = undefined;
+    const { mailbox, store: engine } = this.dual.local;
+    const existing = (id: string) => {
+      if (!owners || !gate?.ready?.() || this.shuttingDown) return;
+      const task = store.bySession(id);
+      if (!task) return;
+      const role = task.owners.analyst === id ? 'analyst' : task.owners.architect === id ? 'architect' : undefined;
+      const grant = role && owners.gate.authorize(task, role, 'existing');
+      if (grant?.action === 'resume' && grant.sessionId === id && grant.generation && grant.tree) return grant;
+    };
+    const takeover = (grant: OwnerGrant) => {
+      const id = grant.sessionId;
+      if (!gate?.letter || !grant.generation || !grant.tree || !this.coordinator.recovery.recoveryStarted ||
+          this.coordinator.recovery.busy(id) || this.replacingRunner.has(id) || this.retrying.has(id)) return false;
+      return mailbox.takeOwner(id, (message, text) => {
+        const live = existing(id);
+        return !!live && live.generation === grant.generation && live.tree === grant.tree && live.taskId === grant.taskId &&
+          live.role === grant.role && live.accountId === grant.accountId && gate.letter?.(live, message) === text;
+      });
+    };
+    if (owners) gate?.onRecovery?.(async () => {
+      await this.coordinator.recovery.ownerChecksDone();
+      if (!gate.ready?.() || this.shuttingDown) return;
+      for (const id of mailbox.pendingSessions()) {
+        try {
+          if (!mailbox.ownerHeld(id) || mailbox.hasBlockedDelivery(id)) continue;
+          const grant = existing(id);
+          if (grant) takeover(grant);
+        } catch { /* 该会话保留原件，不阻塞其他负责人的核验。 */ }
+      }
+    });
+    return createOwnerPort(store, {
+      ensure: grant => {
+        if (grant.action === 'resume') { this.checkHubOwner(grant); return; }
+        if (!owners || !this.store) throw new Error(ACCOUNT_UNAVAILABLE);
+        const state = this.store;
+        return owners.create(grant, async () => {
+          this.checkHubOwner(grant);
+          engine.markManagedSession(grant.sessionId);
+          this.createDraft(grant.sessionId, grant.cwd, grant.config, grant.accountId);
+          this.sessionStore.bind(grant.sessionId, { engine: 'claude', accountId: grant.accountId });
+          await state.idle();
+          if (!this.sessionStore.configOf(grant.sessionId)) throw new Error(ACCOUNT_UNAVAILABLE);
+        });
+      },
+      submit: (grant, msgId, text) => {
+        const config = this.checkHubOwner(grant);
+        // 不经过用户首发偏好记录，也不经过 sendInternal 的斜杠命令分支。
+        if (gate?.letter?.(grant, msgId) !== text) throw new Error(ACCOUNT_UNAVAILABLE);
+        const managed = engine.hasManagedSession(grant.sessionId);
+        if (managed && !takeover(grant)) throw new Error(ACCOUNT_UNAVAILABLE);
+        return this.submitInternal(grant.sessionId, grant.cwd, text, config,
+          { msgId, source: 'system', preserveBinding: true }, false, managed);
+      },
+      state: (id, msgId) => {
+        const mailbox = this.dual.local.mailbox;
+        return this.shuttingDown || mailbox.isIsolated(id) ? 'unknown' : mailbox.messageState(id, msgId);
+      },
+    }, owners && gate ? {
+      authorize: (task, role, purpose) => gate.ready?.() === true ? owners.gate.authorize(task, role, purpose) : undefined,
+      provesAbsent: (id, msgId) => {
+        const mailbox = this.dual.local.mailbox;
+        return gate.ready?.() === true && owners.gate.provesAbsent?.(id, msgId) === true && !this.hasPendingSessionWork(id) &&
+          !this.replacingRunner.has(id) && !this.dual.hasOwner(id) && !mailbox.isIsolated(id) &&
+          !mailbox.hasBlockedDelivery(id) && mailbox.messageState(id, msgId) === 'absent';
+      },
+    } : undefined);
+  }
+
+  // 普通 locateSync 允许跳过不可读目录，不能用于证明 UUID 未使用。
+  private hubTranscript(id: string, cwd: string, targetDir: string | null) {
+    if (!this.store) return 'indeterminate';
+    try {
+      const dirs = this.store.state.accounts.list.map(account => account.dir);
+      if (targetDir !== null) dirs.push(targetDir);
+      const bound = this.resolveClaudeAccount(id);
+      if (!bound) return 'indeterminate';
+      if (bound.dir !== null) dirs.push(bound.dir);
+      if (dirs.some(dir => !path.isAbsolute(dir))) return 'indeterminate';
+      const roots = new Set([path.join(baseClaudeHome(), 'projects'), path.join(cosyeeHome(), 'engine-projects'),
+        ...dirs.map(dir => path.join(dir, 'projects'))]);
+      const scanned = new Set<string>();
+      const expected = encodeCwdCandidates(cwd);
+      let found = false;
+      for (const root of roots) {
+        // 仅缺失的根可略过。悬空链接、列举失败及扫描中途消失均不能证明为空。
+        if (!path.isAbsolute(root)) return 'indeterminate';
+        if (!fs.lstatSync(root, { throwIfNoEntry: false })) continue;
+        const real = fs.realpathSync.native(root);
+        if (scanned.has(real)) continue; // 额外账号通常通过链接共享默认 projects。
+        scanned.add(real);
+        for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+          const dir = path.join(root, entry.name);
+          if (!entry.isDirectory() && !(entry.isSymbolicLink() && fs.statSync(dir).isDirectory())) continue;
+          const file = fs.lstatSync(path.join(dir, `${id}.jsonl`), { throwIfNoEntry: false });
+          if (!file) continue;
+          if (!file.isFile()) return 'indeterminate';
+          if (!expected.includes(entry.name)) return 'conflict';
+          found = true;
+        }
+      }
+      return found ? 'present' : 'absent';
+    } catch { return 'indeterminate'; }
+  }
+
+  private checkHubOwner({ sessionId: id, accountId, cwd, config, action }: OwnerGrant, confirmedConflict?: () => never) {
+    this.checkNotPurging(id);
+    const accounts = this.accounts;
+    if (this.shuttingDown || this.sessionStore.isUnreadable() || !accounts?.boundAccount || accounts.activeId?.() !== accountId ||
+        accounts.directoryReady?.(id) || this.isQuotaCompactActive(id) ||
+        this.activeAccountSwitches.has(id) || this.switchLoading.has(id) || this.activeHandoffs.has(id) ||
+        this.dual.local.mailbox.isIsolated(id)) throw new Error(ACCOUNT_UNAVAILABLE);
+    const target = accounts.validateTarget?.(accountId);
+    if (!target?.ok) throw new Error(ACCOUNT_UNAVAILABLE);
+    const opening = this.dual.local.mailbox.opening(id);
+    const runner = this.runners.get(id);
+    const record = this.dual.record(id);
+    const known = this.cwdOf.get(id);
+    if (action === 'create') {
+      if (this.dual.local.store.hasManagedSession(id) || opening || runner || record || known || this.drafts.has(id) || this.sessionStore.configOf(id) || accounts.boundAccount(id) ||
+          this.sessionStore.hasEngineBinding(id) || this.profiles.isBound(id) || this.dual.hasOwner(id) || this.dual.hasAnyTurn(id) ||
+          this.hubTranscript(id, cwd, target.dir) !== 'absent') throw new Error('负责人会话未证实为空');
+      if (this.dual.local.mailbox.hasOutstanding(id) || this.replacingRunner.has(id)) throw new Error(ACCOUNT_UNAVAILABLE);
+      return config;
+    }
+    const cold = !(known || runner || opening || record);
+    if (cold && !confirmedConflict) throw new Error('负责人会话未确认');
+    if ((known !== undefined && known !== cwd) ||
+        (runner && (runner.cwd !== cwd || runner.engine !== 'claude' || runner.accountId !== accountId)) ||
+        (record && (record.cwd !== cwd || record.account.machine !== 'local' || record.account.type !== 'claude' ||
+          record.account.accountId !== accountId)) || (opening && (opening.cwd !== cwd || opening.machine !== 'local' ||
+          opening.engine !== 'claude' || opening.accountId !== accountId))) {
+      confirmedConflict?.();
+      throw new Error('负责人会话环境不匹配');
+    }
+    const binding = this.knownBinding(id, cwd);
+    if (binding.engine !== 'claude' || binding.accountId !== accountId) {
+      confirmedConflict?.();
+      throw new Error(ACCOUNT_UNAVAILABLE);
+    }
+    if (accounts.boundAccount(id) !== accountId ||
+        this.deliveryAccount(id, 'claude') !== accountId) throw new Error(ACCOUNT_UNAVAILABLE);
+    this.validateSessionConfig(id, config);
+    if (cold && confirmedConflict) {
+      // 只补尚未开场的草稿。已有转录而无运行记录时不猜测其归属。
+      const disk = this.hubTranscript(id, cwd, target.dir);
+      if (disk === 'conflict') confirmedConflict();
+      if (disk !== 'absent') throw new Error('负责人转录归属未确认');
+      if (!this.sessionStore.configOf(id) || this.drafts.has(id) || this.profiles.isBound(id) ||
+          this.dual.hasOwner(id) || this.dual.hasAnyTurn(id) || this.replacingRunner.has(id) ||
+          this.hasPendingSessionWork(id)) throw new Error(ACCOUNT_UNAVAILABLE);
+      this.cwdOf.set(id, cwd);
+      this.drafts.add(id);
+    }
+    return config;
   }
 
   createDraft(id: string, cwd: string, config: SessionConfig, account?: string) {
@@ -4021,6 +4169,24 @@ export class Manager {
     let turnStop: StopInfo | null | undefined;
     const holder: { owner?: V2MainEngine } = {};
     const capabilities = this.openCapabilities(id, cwd, account, () => holder.owner);
+    // 工厂可能同步报告初始模式；成功返回后才有可用的 runner。空槽不代表旧实例仍有权写入。
+    let constructing = true;
+    let initialMode: SessionConfig['permissionMode'];
+    let initialTemporaryMode: SessionConfig['permissionMode'];
+    const publishMode = (permissionMode: NonNullable<SessionConfig['permissionMode']>) => {
+      // 驱动可以自行进入或退出计划模式，同样需要立即撤销在途写入的许可。
+      capabilities?.refresh();
+      if (runner.engine === 'claude') this.dual.refreshToolPermissions(runner);
+      this.emit(id, { t: 'mode', sessionId: id, permissionMode });
+    };
+    const applyMode = (permissionMode: NonNullable<SessionConfig['permissionMode']>) => {
+      const cur = this.sessionStore.configOf(id) ?? runner.config;
+      if (cur) this.sessionStore.setConfig(id, { ...cur, permissionMode });
+      publishMode(permissionMode);
+      // 会话列表 / 阶段会话摘要里的 config 同步刷新
+      const cwdOfSession = this.cwdOf.get(id) ?? runner.cwd;
+      if (cwdOfSession) this.changed(id, cwdOfSession);
+    };
     const init: RunnerInit = {
       drainGate: this.coordinator.openGate(id),
       capabilities,
@@ -4067,7 +4233,7 @@ export class Manager {
       ...(this.evolve ? { evolve: this.evolve } : {}),
       ...(this.promptStore ? { promptStore: this.promptStore } : {}),
       ...(this.decisionStore ? { decisionStore: this.decisionStore } : {}),
-      ...(this.promptCountdown ? { promptCountdown: this.promptCountdown } : {}),
+      promptCountdown: () => ({ ...(this.promptCountdown?.() ?? DEFAULT_PROMPT_COUNTDOWN), planSeconds: 0 }),
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
@@ -4127,7 +4293,7 @@ export class Manager {
           if (!running) this.browserCards?.endTurn(id);
           if (running) {
             this.coordinator.running(id);
-            this.dots.markInflight(id, cwd, runner.phase ?? 'generating', runner.phaseToolUseId);
+            this.dots.markInflight(id, cwd, runner.phase ?? 'generating', runner.phaseToolUseId, true);
           } else if (!this.coordinator.protectedInflight(id)) {
             this.dots.clearInflight(id);
           }
@@ -4144,7 +4310,7 @@ export class Manager {
           if (other && other !== runner) return;
           if (this.shuttingDown) return;
           if (runner.status === 'running' || runner.status === 'starting') {
-            this.dots.markInflight(id, cwd, phase, toolUseId);
+            this.dots.markInflight(id, cwd, phase, toolUseId, true);
             if (phase === 'waiting-user') this.coordinator.waitingUser(id, runner);
           }
         },
@@ -4153,27 +4319,23 @@ export class Manager {
           if (items.length) this.activeHandoffs.get(id)?.wake?.();
         },
         onDecisions: (items) => this.emit(id, { t: 'decisions', sessionId: id, items, archived: this.decisionStore?.archivedCount(id) ?? 0 }),
-        onPlanAutoApproved: (promptId, toolUseId) => this.recordPlanAutoApproved(id, promptId, toolUseId),
         onMode: (permissionMode) => {
-          const other = this.runners.get(id);
-          if (other && other !== runner) return;
-          const cur = this.sessionStore.configOf(id) ?? runner.config;
-          if (cur) this.sessionStore.setConfig(id, { ...cur, permissionMode });
-          // 驱动可以自行进入或退出计划模式，同样需要立即撤销在途写入的许可。
-          capabilities?.refresh();
-          if (runner.engine === 'claude') this.dual.refreshToolPermissions(runner);
-          this.emit(id, { t: 'mode', sessionId: id, permissionMode });
-          // 会话列表 / 阶段会话摘要里的 config 同步刷新
-          const cwdOfSession = this.cwdOf.get(id) ?? runner.cwd;
-          if (cwdOfSession) this.changed(id, cwdOfSession);
+          if (constructing) {
+            if (!this.runners.has(id)) {
+              initialMode = permissionMode;
+              initialTemporaryMode = undefined;
+            }
+            return;
+          }
+          if (this.runners.get(id) === runner) applyMode(permissionMode);
         },
         onTemporaryMode: (permissionMode) => {
-          const other = this.runners.get(id);
-          if (other && other !== runner) return;
-          // 只推界面，不写 configs：刷新后由下面的模式快照按 autoTurn 还原
-          capabilities?.refresh();
-          if (runner.engine === 'claude') this.dual.refreshToolPermissions(runner);
-          this.emit(id, { t: 'mode', sessionId: id, permissionMode });
+          // 临时模式只推界面，不写 configs；构造期以最后上报的界面模式为准。
+          if (constructing) {
+            if (!this.runners.has(id)) initialTemporaryMode = permissionMode;
+            return;
+          }
+          if (this.runners.get(id) === runner) publishMode(permissionMode);
         },
         onBackgroundTasks: (count) => {
           const wasRunning = this.dots.isRunning(id);
@@ -4277,6 +4439,9 @@ export class Manager {
       },
     };
     const runner = this.createManagedRunner(factory, init, holder);
+    constructing = false;
+    if (initialMode !== undefined && !this.runners.has(id)) applyMode(initialMode);
+    if (initialTemporaryMode !== undefined && !this.runners.has(id)) publishMode(initialTemporaryMode);
     return runner;
   }
 
@@ -6207,7 +6372,6 @@ export class Manager {
     if (!this.profiles.unbind(id)) this.profiles.gc();
     this.waitingOf.delete(id);
     this.persistentOf.delete(id);
-    this.lastPlanIds.delete(id);
     this.handoffQuiet.delete(id);
     this.plans?.forget(id);
     this.capabilities?.ingress.clear(id);
@@ -6344,24 +6508,14 @@ export class Manager {
     } catch { /* ignore */ }
   }
 
-  private recordPlanAutoApproved(id: string, promptId: string, toolUseId?: string): void {
-    this.plans?.upsert(id, {
-      promptId,
-      ...(toolUseId ? { toolUseId } : {}),
-      status: 'approved',
-      auto: true,
-      at: this.now(),
-    });
-    const cwdOfSession = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
-    if (cwdOfSession) this.changed(id, cwdOfSession);
-  }
-
   // ───────────── 关闭 ─────────────
 
   /** 优雅关闭：清理重试轮询、关闭所有进程并等待退出（最多 timeoutMs）。 */
   async shutdown(timeoutMs = 4000): Promise<void> {
     // 静默中止所有委派任务（保留磁盘上的 running 状态，下次启动时据此报告中断）
     this.shuttingDown = true;
+    this.earlyOwners?.close();
+    this.earlyOwners = undefined;
     for (const entry of this.activeAccountSwitches.values()) entry.wakeCompact?.();
     this.changes.dispose();
     void this.coordinator.dispose();
@@ -6723,7 +6877,7 @@ export class Manager {
   private recoverQuotaCompacts(): void {
     for (const { sessionId: id, info } of this.stops?.list() ?? []) {
       // 代理就绪前 WS 可能已经接受了本次进程中的新操作。
-      if (this.quotaCompacts.has(id) || (!info.quotaCompact && info.state !== 'compacting') || this.dual.local.mailbox.isIsolated(id)) continue;
+      if (this.quotaCompacts.has(id) || (!info.quotaCompact && info.state !== 'compacting') || this.dual.local.mailbox.blocksOrdinary(id)) continue;
       if (!info.quotaCompact) {
         this.stops!.replaceIfCurrent(id, info, { ...info, state: 'waiting', error: '服务重启时缺少压缩快照，请检查账号', at: this.now() });
         continue;

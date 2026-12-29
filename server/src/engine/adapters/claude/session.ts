@@ -7,6 +7,7 @@ import { PLAN_APPROVED_NOTE, sanitizeQuestions } from '../../shared/planReply.js
 import { launch, warn, type ClaudeCli } from './cli.js';
 import { contextFrom, failure, modelsFrom, quotaFrom, usageFrom } from './protocol.js';
 import { inventory, policy, sdkRequest, toolId, userFrame, type Json, type Policy } from './resources.js';
+import { mainCalls, retireCalls, type BoundStart, type MainCalls } from '../../shared/mainCalls.js';
 import { declaredReadOnly, PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { RECALL_TOOL, shorten } from '../../shared/toolOutput.js';
 import { outputSlot } from './toolOutput.js';
@@ -36,7 +37,8 @@ export class ClaudeSession implements DriverSession {
   private current: Policy;
   private boot!: Policy['defs'];
   private initTools?: string[];
-  private turn?: { id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
+  private hubSource?: { used: boolean };
+  private turn?: { calls?: MainCalls; id: string; interrupted: boolean; text?: string; limit?: Json; compacted?: boolean };
   private lastContext: EngineContextUsage | null = null;
   private lastWindow: ContextWindowResult | null = null;
   /** 上一次 CLI get_settings 报告的实际模型；用于和下一次报告比对，避免别名与全名误判为切换模型 */
@@ -87,8 +89,10 @@ export class ClaudeSession implements DriverSession {
   get launched() { return !!this.cli; }
 
   async open(compact = false) {
+    const source = (this.spec as BoundStart)[mainCalls] ? { used: false } : undefined;
+    this.hubSource = source;
     const cli = await launch(this.ctx, { ...this.spec, native: this.native ?? undefined }, compact,
-      msg => this.frame(msg), proc => {
+      msg => { if (!source || this.hubSource === source) this.frame(msg); }, proc => {
         if (proc === this.cli && proc !== this.replacing) this.exit();
       }, proc => {
         if (proc === this.cli) this.end(this.stopping);
@@ -124,6 +128,7 @@ export class ClaudeSession implements DriverSession {
       if (this.sessionSpec.visibility === 'sidebar') void this.refreshSettings();
       if (!compact) this.armIdle();
     } catch (error) {
+      this.retireHub();
       await cli.stop().catch(() => cli.report('Claude 启动清理失败'));
       throw error;
     }
@@ -246,8 +251,12 @@ export class ClaudeSession implements DriverSession {
     this.clearIdle();
     this.probe = false;
     this.turn = { id, interrupted: false };
-    this.emit({ kind: 'turn.start', data: { turnId: id, messageIds, anchor: messageIds[0],
-      startedBy: messageIds.length ? 'message' : 'engine', startedAt: Date.now() } });
+    if (this.hubSource) this.hubSource.used = true;
+    const data = { turnId: id, messageIds, anchor: messageIds[0],
+      startedBy: messageIds.length ? 'message' as const : 'engine' as const, startedAt: Date.now() };
+    this.emit({ kind: 'turn.start', data });
+    const bind = (this.spec as BoundStart)[mainCalls];
+    if (bind && this.turn?.id === id) this.turn.calls = bind(data);
   }
 
   private async prepare(messages: DriverMessage[]) {
@@ -283,6 +292,14 @@ export class ClaudeSession implements DriverSession {
     // 展开 Skill 要异步读取文件，不能等到 write 成功才撤掉回收。
     this.clearIdle();
     try {
+      // 原始流无可信轮号。管家每轮独占一个 CLI 输入源，复用 driver 和原生会话。
+      if (this.hubSource?.used && !this.turn && !this.closing && !this.stopping && !this.exited) {
+        this.hubSource = undefined;
+        try { await (this.rotating = this.replace(false)); }
+        catch (error) { await this.rotationFailed(); throw error; }
+        finally { this.rotating = undefined; }
+        this.clearIdle();
+      }
       const { frame, noted, hasUser } = await this.prepare(turn.messages);
       if (this.exited || this.closing || this.stopping) throw fault('SESSION_CLOSED', 'Claude 会话已关闭');
       if (this.turn) throw fault('CONFLICT', 'Claude 正在执行上一轮');
@@ -326,6 +343,7 @@ export class ClaudeSession implements DriverSession {
   async interrupt() {
     if (!this.turn || this.turn.interrupted) return;
     this.turn.interrupted = true;
+    this.turn.calls = undefined;
     this.cancel('interrupted');
     // 压缩进程可能尚未启动，不能向旧进程发送中断再继续写入 /compact。
     if (this.compacting?.trigger === 'manual') {
@@ -636,15 +654,25 @@ export class ClaudeSession implements DriverSession {
           }
           return cli.respond(id, {});
         }
+        if ((this.spec as BoundStart)[mainCalls] && this.turn?.interrupted && req.message.method === 'tools/call') {
+          return cli.respond(id, { mcp_response: { jsonrpc: '2.0', id: req.message.id,
+            error: { code: -32601, message: '回合已中断' } } });
+        }
         const controller = new AbortController();
         this.calls.set(id, { controller, rpcId: req.message.id });
         const subagent = typeof req.tool_use_id === 'string' && this.subagentTools.has(req.tool_use_id);
-        void sdkRequest(this.ctx.host, req.message, this.current,
+        const calls = this.turn?.calls;
+        const invoke = () => sdkRequest(this.ctx.host, req.message, this.current,
           { sessionId: this.spec.sessionId, turnId: this.turn?.id, toolUseId: req.tool_use_id, subagent },
-          controller.signal, this.boot)
-          .then(result => {
-            if (this.calls.get(id)?.controller === controller && this.calls.delete(id)) cli.respond(id, { mcp_response: result });
-          }).catch(() => this.drop(id, 'cancelled'));
+          controller.signal, this.boot);
+        const guarded = !!(this.spec as BoundStart)[mainCalls] && req.message.method === 'tools/call';
+        const request = guarded ? calls?.run(req, controller.signal, invoke) : invoke();
+        void Promise.resolve(request).then(result => {
+          if (this.calls.get(id)?.controller !== controller || !this.calls.delete(id)) return;
+          const denied = guarded && !result;
+          cli.respond(id, { mcp_response: denied ? { jsonrpc: '2.0', id: req.message.id,
+            error: { code: -32601, message: '未提供该工具或方法' } } : result });
+        }).catch(() => { if (this.calls.get(id)?.controller === controller) this.drop(id, 'cancelled'); });
         return;
       }
     }
@@ -828,7 +856,11 @@ export class ClaudeSession implements DriverSession {
       }
     }
     if (!this.turn && (msg.type === 'assistant' || msg.type === 'stream_event') && !msg.parent_tool_use_id) {
+      if (this.hubSource?.used) return;
       this.begin(crypto.randomUUID(), []);
+    }
+    if (msg.type === 'assistant' || (msg.type === 'stream_event' && msg.event?.type === 'content_block_start')) {
+      this.turn?.calls?.observe(msg);
     }
     if (msg.type === 'result' && (!this.turn || msg.parent_tool_use_id)) return;
     if (this.waiting && !this.turn?.interrupted && !msg.parent_tool_use_id && ['stream_event', 'assistant'].includes(msg.type)) {
@@ -916,6 +948,7 @@ export class ClaudeSession implements DriverSession {
       const code = msg.error === 'authentication_failed' ? ' authentication_failed' : '';
       const retry = `HTTP ${status}${code}`;
       if (status < 500 && status !== 429) {
+        this.retireHub();
         this.finish({
           outcome: 'error',
           error: fault(
@@ -1058,7 +1091,12 @@ export class ClaudeSession implements DriverSession {
     this.compacting = undefined;
   }
 
+  private retireHub() {
+    (this.spec as BoundStart)[retireCalls]?.();
+  }
+
   private async rotationFailed() {
+    this.retireHub();
     const cli = this.cli;
     cli.report('Claude 压缩进程切换失败');
     this.end(this.stopping);
@@ -1169,6 +1207,7 @@ export class ClaudeSession implements DriverSession {
 
   // 连接不可用时先结算回合。只有当前写入者真正退出后才能发 exit 释放账号闸门。
   private end(closed: boolean) {
+    this.retireHub();
     if (!this.terminal) {
       this.stopping = true;
       const message = this.exited ? 'Claude 进程意外退出' : 'Claude 进程连接已断开';
@@ -1200,6 +1239,7 @@ export class ClaudeSession implements DriverSession {
   }
 
   close(o?: { drain?: boolean }): Promise<void> {
+    this.retireHub();
     if (this.closing) return this.closing;
     const drain = !!o?.drain;
     if (!drain) this.stopping = true;
@@ -1219,6 +1259,7 @@ export class ClaudeSession implements DriverSession {
   }
 
   private async abort() {
+    this.retireHub();
     this.stopping = true;
     if (this.turn) this.turn.interrupted = true;
     this.cancel('closed');

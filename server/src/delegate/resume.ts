@@ -22,7 +22,7 @@ interface ResumeHost {
   drainControl: Pick<DelegateDrain, 'active' | 'settled'>;
 }
 
-type ResumeOptions = SkillOptions & Pick<DelegateJobsOptions, 'resolveResumeCtx' | 'getPendingRemoteTask'>;
+type ResumeOptions = { markControlled?(): void } & SkillOptions & Pick<DelegateJobsOptions, 'resolveResumeCtx' | 'getPendingRemoteTask' | 'controlled' | 'authority'>;
 
 export class DelegateResume {
   private readonly attempts = new WeakMap<Job, symbol>();
@@ -37,10 +37,24 @@ export class DelegateResume {
     this.h.changed();
   }
 
+  // 不把等待管家接管的任务交给普通排空恢复；保留原快照，避免暂扣期间丢失路由。
+  private readonly held = new WeakMap<Job, PersistedJob>();
+  resumeAssignments(): void {
+    if (!this.o.authority?.() || this.h.closed() || this.h.drainControl.active) return;
+    for (const job of this.h.table.all) {
+      const pj = this.held.get(job);
+      if (!pj || job.state !== 'paused') continue;
+      this.held.delete(job);
+      job.state = 'resuming';
+      void this.resumeInterruptedJob(job, pj);
+    }
+  }
+
   resumePaused(): void {
+    this.resumeAssignments();
     const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
     for (const job of this.h.table.all) {
-      if (job.state !== 'paused') continue;
+      if (job.state !== 'paused' || this.held.has(job)) continue;
       const pj = toPersistedJob(job);
       job.state = 'resuming';
       toResume.push({ job, pj });
@@ -86,6 +100,18 @@ export class DelegateResume {
     this.attempts.set(job, token);
     const rec = await this.h.persistence.resolveIdRecord(pj.conversationId);
     if (!this.canResume(job, token)) return;
+    // resolveResumeCtx 会读取父会话配置、账号和路由；先根据持久记录查证原实例。
+    const before = this.o.authority?.();
+    if (this.o.controlled || before || job.ctx?.assignment) {
+      if (!before || !rec?.sessionId || !rec.backend || !pj.agent || !before.check({ step: 'restore',
+        conversationId: job.conversationId, cwd: pj.cwd || rec.cwd || '', session: rec.sessionId,
+        backend: rec.backend, accountId: rec.accountId, agent: pj.agent })) {
+        job.state = 'paused';
+        this.held.set(job, pj);
+        this.h.changed();
+        return;
+      }
+    }
     const pendingRemote = this.o.getPendingRemoteTask?.(pj.conversationId) ?? null;
     if (rec?.backend === 'remote' && !pendingRemote) {
       return this.interrupt(job, pj);
@@ -99,6 +125,14 @@ export class DelegateResume {
       ctx = fallbackCtx;
     }
     if (!this.canResume(job, token)) return;
+    const authority = this.o.authority?.();
+    if (authority !== before) return this.interrupt(job, pj);
+    if (this.o.controlled || authority || ctx?.assignment) {
+      const restored = !pendingRemote && ctx && rec?.sessionId && rec.backend && pj.agent && authority?.restore(job.conversationId, ctx,
+        pj.cwdExplicit ? pj.cwd ?? '' : ctx.cwd, rec.backend, rec.accountId, pj.agent, rec.sessionId);
+      if (!restored) return this.interrupt(job, pj);
+      ctx = restored;
+    }
     if (pendingRemote) {
       if (!ctx) {
         return this.interrupt(job, pj);
@@ -175,15 +209,22 @@ export class DelegateResume {
   restore(): void {
     const saved = this.h.persistence.load();
     if (!saved) return;
+    if (saved.controlled) {
+      this.o.markControlled?.();
+      this.o.controlled = true;
+    }
     this.h.notifications.restore(saved);
     let dirty = false;
     const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
     for (const pj of saved.jobs) {
       const wasActive = pj.state === 'running' || pj.state === 'resuming' || pj.state === 'paused';
-      const canTryResume = wasActive && !!this.o.resolveResumeCtx;
+      const canTryResume = wasActive && (!!this.o.controlled || !!this.o.resolveResumeCtx);
       const endedAt = wasActive && !canTryResume ? this.h.now() : pj.endedAt;
       const job = this.h.table.restore(pj, wasActive, canTryResume, endedAt);
-      if (canTryResume) {
+      if (wasActive && this.o.controlled && !this.o.authority?.()) {
+        job.state = 'paused';
+        this.held.set(job, pj);
+      } else if (canTryResume) {
         toResume.push({ job, pj });
         dirty = true;
       } else if (wasActive) {

@@ -7,6 +7,7 @@ import { isSafeId } from '../engine/shared/pathIds.js';
 import type { HoldReason, IncomingMessage } from './types.js';
 
 export interface LegacyImportOptions {
+  allowed?: (id: string) => boolean;
   renameFile?: (from: string, to: string) => void;
 }
 export interface LegacyImportReport {
@@ -37,9 +38,11 @@ function parseSend(sessionId: string, messageId: string, data: unknown): Incomin
     opening: { cwd: data.cwd, engine: data.engine, accountId: data.accountId, machine: 'local', isNew: data.isNew } };
 }
 
-export function migrateSends(store: Store, isolate: (id: string, error: unknown) => void, insert: (m: IncomingMessage) => void) {
+export function migrateSends(store: Store, isolate: (id: string, error: unknown) => void, insert: (m: IncomingMessage) => void,
+    allowed?: (id: string) => boolean) {
   const report = { migrated: 0, duplicates: 0, failed: 0 };
   for (const { session, id, raw } of store.rawSendIntents()) {
+    if (allowed && !allowed(session)) continue;
     try {
       const key = store.transaction(() => {
         if (!store.hasSendIntent(session, id, raw)) return;
@@ -78,6 +81,7 @@ export function importQueues(queuesDir: string, options: LegacyImportOptions | u
   for (const name of fs.readdirSync(queuesDir).sort()) {
     if (!name.endsWith('.json')) continue;
     const sessionId = name.slice(0, -5);
+    if (isSafeId(sessionId) && options?.allowed && !options.allowed(sessionId)) continue;
     const file = path.join(queuesDir, name);
     let raw: unknown[];
     try {

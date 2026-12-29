@@ -1,11 +1,54 @@
 // 任务抽屉：任务列表 ↔ 任务详情。多会话任务（item.task）用 TaskDetailPanel，面板加宽。Esc / 点遮罩关闭，窄屏（<600）占满宽。
 // 详情由程序按事项 ID 读表字段化渲染（不进模型上下文）；过程明细默认收起。
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { Icon } from '../icons/Icon';
-import { Badge, Button, GhostButton, IconButton, MeterBar, StatusDot } from '../kit';
+import { Badge, Button, IconButton, MeterBar, StatusDot } from '../kit';
 import { ReplyBox } from './ReplyBox';
 import { TaskDetailPanel } from './TaskDetailPanel';
-import { STATE_LABEL, dotProps, itemCounts, sortItems, type HubItem, type ItemState, type TaskTab } from './types';
+import { afterAccepted, canSupplement, STATE_LABEL, dotProps, itemCounts, sortItems, type HubItem, type HubSubmission, type ItemState, type TaskTab } from './types';
+
+// 常驻于按身份分隔的 HubShell，关闭抽屉、切换详情或刷新快照不销毁草稿。
+function useDrafts() {
+  const [values, setValues] = useState(() => new Map<number, string>());
+  const update = (id: number, text: string, accepted?: string) => setValues(prev => {
+    if (accepted !== undefined && prev.get(id) !== accepted) return prev;
+    const next = new Map(prev);
+    if (text) next.set(id, text);
+    else next.delete(id);
+    return next;
+  });
+  return { values, update };
+}
+const DraftContext = createContext<ReturnType<typeof useDrafts> | null>(null);
+
+export function DrawerDrafts({ children }: { children: ReactNode }) {
+  const drafts = useDrafts();
+  return <DraftContext.Provider value={drafts}>{children}</DraftContext.Provider>;
+}
+
+function DrawerReply({ id, onReply, migrated, error }: {
+  id: number;
+  onReply?: ItemsDrawerProps['onReply'];
+  migrated?: boolean;
+  error?: string;
+}) {
+  const drafts = useContext(DraftContext);
+  const value = drafts?.values.get(id);
+  // 空串不入草稿表；仅在当前 task 编辑会话内区分手动清空和受理清空。
+  const [editingEmpty, setEditingEmpty] = useState(false);
+  if (migrated && !value && !editingEmpty) return null;
+  const box = <ReplyBox id={id} label={`回复 #${id}`} placeholder="重做、补充要求或提问，直接发给这件事的执行方"
+    value={value} onDraft={drafts ? (text, accepted) => {
+      if (migrated) setEditingEmpty(text === '' && accepted === undefined);
+      drafts.update(id, text, accepted);
+    } : undefined}
+    onSend={onReply && (text => onReply(id, text))} />;
+  if (!migrated) return box;
+  return <div>
+    {error && <div role="alert" className="cz-hub-notice is-warn">{error}</div>}
+    {box}
+  </div>;
+}
 
 function ItemRow({ it, onOpen, onPickReply }: { it: HubItem; onOpen: (id: number) => void; onPickReply?: (id: number) => void }) {
   return (
@@ -29,7 +72,7 @@ function ItemRow({ it, onOpen, onPickReply }: { it: HubItem; onOpen: (id: number
   );
 }
 
-function ItemsList({ items, onOpen, onPickReply }: { items: readonly HubItem[]; onOpen: (id: number) => void; onPickReply?: (id: number) => void }) {
+function ItemsList({ live, items, onOpen, onPickReply }: { live?: boolean; items: readonly HubItem[]; onOpen: (id: number) => void; onPickReply?: (id: number) => void }) {
   if (!items.length) {
     return (
       <div className="cz-hub-items">
@@ -78,7 +121,7 @@ function ItemsList({ items, onOpen, onPickReply }: { items: readonly HubItem[]; 
               <span>{list.length}</span>
             </div>
             {list.map((it) => (
-              <ItemRow key={it.id} it={it} onOpen={onOpen} onPickReply={onPickReply} />
+              <ItemRow key={it.id} it={it} onOpen={onOpen} onPickReply={!live || canSupplement(it) ? onPickReply : undefined} />
             ))}
           </section>
         );
@@ -87,21 +130,21 @@ function ItemsList({ items, onOpen, onPickReply }: { items: readonly HubItem[]; 
   );
 }
 
-function ItemDetail({ it, onBack, onReply, onOpenSession }: {
+function ItemDetail({ it, onBack, onReply, error }: {
+  error?: string;
   it: HubItem;
   onBack: () => void;
-  onReply?: (itemId: number, text: string) => void;
-  onOpenSession?: (itemId: number) => void;
+  onReply?: (itemId: number, text: string) => HubSubmission;
 }) {
   const [more, setMore] = useState(false);
-  const [replying, setReplying] = useState(false);
+  const drafts = useContext(DraftContext);
+  const [replying, setReplying] = useState(() => !!drafts?.values.has(it.id));
   const r = it.report ?? {};
   const files = r.files ?? [];
   const hasMore = files.length > 0 || !!r.process;
-  const send = (text: string) => {
-    if (!onReply) return;
-    onReply(it.id, text);
-    setReplying(false);
+  const send = (id: number, text: string) => {
+    if (!onReply) return Promise.resolve(false);
+    return afterAccepted(onReply(id, text), () => setReplying(false));
   };
   const rows: { label: string; cls?: string; value?: string; mono?: boolean }[] = [
     { label: '结论', value: r.conclusion },
@@ -161,10 +204,10 @@ function ItemDetail({ it, onBack, onReply, onOpenSession }: {
         </>
       )}
 
-      {replying && <ReplyBox id={it.id} label={`回复 #${it.id}`} placeholder="重做、补充要求或提问，直接发给这件事的执行方" onSend={send} />}
+      {replying && error && <div role="alert" className="cz-hub-notice is-warn">{error}</div>}
+      {replying && <DrawerReply id={it.id} onReply={onReply && send} />}
 
       <div className="cz-hub-detail__foot">
-        <GhostButton disabled={!onOpenSession} onClick={() => onOpenSession?.(it.id)}><Icon name="open" size={13} /> 在工作台打开会话</GhostButton>
         <span className="cz-hub-grow" />
         <Button size="sm" disabled={!onReply} onClick={() => setReplying((v) => !v)}>回复这件事</Button>
       </div>
@@ -173,9 +216,11 @@ function ItemDetail({ it, onBack, onReply, onOpenSession }: {
 }
 
 export interface ItemsDrawerProps {
+  suspended?: boolean;
+  live?: boolean;
   items: readonly HubItem[];
-  onReply?: (itemId: number, text: string) => void;
-  onOpenSession?: (itemId: number) => void;
+  error?: string;
+  onReply?: (itemId: number, text: string) => HubSubmission;
   /** 'list' 显示列表，数字显示该事项详情 */
   view: 'list' | number;
   onView: (v: 'list' | number) => void;
@@ -185,32 +230,44 @@ export interface ItemsDrawerProps {
   tabRequest?: { tab?: TaskTab; seq: number };
 }
 
-export function ItemsDrawer({ items, view, onView, onClose, onReply, onOpenSession, onPickReply, tabRequest }: ItemsDrawerProps) {
+export function ItemsDrawer({ suspended, live, items, error, view, onView, onClose, onReply, onPickReply, tabRequest }: ItemsDrawerProps) {
   const detail = typeof view === 'number' ? items.find((i) => i.id === view) : undefined;
+  const replyable = detail && (!live || canSupplement(detail));
+  const drafts = useContext(DraftContext);
+  const draft = typeof view === 'number' && drafts?.values.get(view);
   useEffect(() => {
+    if (suspended) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { e.stopPropagation(); onClose(); }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  }, [onClose, suspended]);
   return (
     <>
       <div className="cz-hub-scrim" onClick={onClose} aria-hidden="true" />
       <aside className={`cz-hub-drawer${detail?.task ? ' is-wide' : ''}`} role="dialog" aria-label="任务">
-        {detail?.task ? (
+        {live && typeof view === 'number' && !detail ? (
+          <div className="cz-hub-detail">
+            <Button size="sm" onClick={() => onView('list')}>返回任务列表</Button>
+            <div role="alert" className="cz-hub-notice is-warn">任务 #{view} 暂不可用，无法回复。</div>
+            {draft && <DrawerReply id={view} />}
+          </div>
+        ) : detail?.task ? (
+          <>
+          <DrawerReply key={`reply-${detail.id}`} id={detail.id} migrated error={error} onReply={replyable ? onReply : undefined} />
           <TaskDetailPanel
             key={detail.id}
             item={{ ...detail, task: detail.task }}
             tabRequest={tabRequest}
             onBack={() => onView('list')}
-            onReply={onPickReply && (() => onPickReply(detail.id))}
-            onOpenSession={onOpenSession}
+            onReply={replyable && onPickReply ? () => onPickReply(detail.id) : undefined}
           />
+          </>
         ) : detail ? (
-          <ItemDetail key={detail.id} it={detail} onBack={() => onView('list')} onReply={onReply} onOpenSession={onOpenSession} />
+          <ItemDetail error={error} key={detail.id} it={detail} onBack={() => onView('list')} onReply={replyable ? onReply : undefined} />
         ) : (
-          <ItemsList items={items} onOpen={(id) => onView(id)} onPickReply={onPickReply} />
+          <ItemsList live={live} items={items} onOpen={(id) => onView(id)} onPickReply={onPickReply} />
         )}
       </aside>
     </>

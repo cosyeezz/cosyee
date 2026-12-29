@@ -247,6 +247,7 @@ export class Retry {
     const changed = { ok: false, error: '会话状态已变更' };
     const busy = { ok: false, error: '会话正在执行中，无法重试' };
     if (!stops || this.closed) return { ok: false, error: '服务正在关闭' };
+    const permit = this.recovery.legacyTicket(id);
     while (!restored) {
       const decision = this.drains.admit(id, 'retry');
       if (decision.action === 'wait') {
@@ -265,6 +266,9 @@ export class Retry {
       return dual.local.mailbox.hasBlockedDelivery(id) && decision.action === 'reject'
         ? { ok: false, error: decision.error } : { ok: true };
     }
+    const native = this.recovery.legacy.native(id);
+    if (native && (!await native || paused() || retrying.has(id) || !stops.isCurrent(id, expected))) return changed;
+    if (!permit()) return changed;
     if (!this.idle(id, restored)) return busy;
     retrying.add(id);
     let written: StopInfo | undefined;
@@ -290,7 +294,7 @@ export class Retry {
         if (decision.action !== 'wait') break;
         if (!await this.drains.waitReplacement(id)) return changed;
       }
-      if (paused() || this.p.purging(id) || !stops.isCurrent(id, expected) || current !== runners.get(id) ||
+      if (paused() || !permit() || this.p.purging(id) || !stops.isCurrent(id, expected) || current !== runners.get(id) ||
           (cwdOf.has(id) && cwdOf.get(id) !== cwd) || !bound()) return changed;
       if (!cwd) {
         stops.replaceIfCurrent(id, expected, retryAttempt(expected, undefined, this.p.now()));
@@ -300,11 +304,12 @@ export class Retry {
       if (!this.idle(id, restored)) return busy;
       const config = sessionStore.configOf(id) ?? this.p.fallback(id);
       const aligned = this.actions.align(id, config);
-      if (!bound() || paused() || !stops.isCurrent(id, expected)) return changed;
+      if (!bound() || paused() || !permit() || !stops.isCurrent(id, expected)) return changed;
       const owner = runner = this.p.acquire(id, cwd, aligned);
       let rejection: string | undefined;
       let replacing: Promise<void> | undefined;
       const ready = () => {
+        if (!permit()) return false;
         this.actions.check(id, owner);
         const decision = check(owner);
         if (decision.action === 'reject') rejection = decision.error;
@@ -317,7 +322,7 @@ export class Retry {
           !owner.promptItems().length && (owner.status === 'idle' || owner.status === 'starting') &&
           !!written && stops.isCurrent(id, written);
       };
-      if (paused() || !bound()) return changed;
+      if (paused() || !bound() || !permit()) return changed;
       written = stops.replaceIfCurrent(id, expected, retryAttempt(expected, cwd, this.p.now()));
       if (!written) return changed;
       delivery = this.delivery(id, written);
@@ -329,7 +334,7 @@ export class Retry {
         // 不在引擎串行链中等待它退出。
         if (!await this.drains.waitReplacement(id, replacing)) throw new Error('会话状态已变更，重试未发送');
       }
-      if (paused() || !bound() || !stops.isCurrent(id, written)) return changed;
+      if (paused() || !bound() || !stops.isCurrent(id, written) || this.recovery.legacy.inspect(id).decision !== 'allow') return changed;
       this.actions.release(id);
       return { ok: true };
     } catch (e) {

@@ -9,6 +9,7 @@ import { accountVmIO } from './engine/host/virtualPlacement.js';
 import { CliFileWatch, cliFiles } from './engine/host/cliFiles.js';
 import type { LocalDualOptions } from './engine/host/localTypes.js';
 import type { DelegateBackend } from './delegate/backend.js';
+import { HubError } from './hub/contract.js';
 import { DualApplication } from './engine/host/application.js';
 import { configuredClaudeAccount, createDefaultInventory } from './engine/host/defaultInventory.js';
 import type { UsageLedgerOptions } from './engine/host/usageLedger.js';
@@ -19,6 +20,7 @@ import { ApplicationPlugins } from './engine/host/applicationPlugins.js';
 import { ProxyService } from './proxy/service.js';
 import { createProxyKernelAdapter } from './components/proxyKernel.js';
 import crypto from 'node:crypto';
+import { assembleRuntimeHub, type HubRuntimeHost } from './hub/assembly.js';
 import type { AccountFamily, AccountKey } from '@cosyee/shared';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -235,6 +237,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ROOT = path.resolve(HERE, '..');
 
 export interface StartOptions {
+  /** 仅宿主显式注入按实例授权的运行通道。缺界面认证时不创建任务库。 */
+  hub?: HubRuntimeHost & Pick<LocalDualOptions, 'executionHost'>;
+  /** 即使暂未启用管家，持久归属索引也可独立阻止负责人降级。 */
+  isHubProtected?: LocalDualOptions['isHubProtected'];
   /** Trusted process configuration only. Never accept adapters or routing over HTTP. */
   enginePlacement?: Required<Pick<LocalDualOptions, 'routing' | 'codexGuest'>> & (
     { piAdapter: NonNullable<LocalDualOptions['piAdapter']>; piGuest?: never } & Pick<LocalDualOptions, 'piLaunch'>
@@ -335,6 +341,13 @@ export interface StartOptions {
 const HEARTBEAT_MS = 30_000;
 
 export async function startServer(opts: StartOptions = {}): Promise<RunningServer> {
+  // 在打开账号库或启动任何服务前固定同一对宿主，懒加载和恢复不再重读 opts.hub。
+  const hubHost = opts.hub;
+  const executionHost = hubHost?.executionHost;
+  if (hubHost !== undefined && typeof executionHost?.resolve !== 'function') {
+    throw new HubError(503, '管家主会话身份宿主尚未就绪');
+  }
+  const identity = { hubHost, executionHost, isHubProtected: opts.isHubProtected };
   const bindHost = opts.host ?? process.env.COSYEE_HOST ?? '127.0.0.1';
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
   let opened: import('./engine/host/processPlacement.js').OpenedPlacement | undefined;
@@ -379,7 +392,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
       bindings: topology?.bindings,
       oldPlacement: store.previousPlacement,
     });
-    return await assembleServer(opts, bindHost, store, settings, cleanup => { rollback = cleanup; }, topology, sources, opened);
+    return await assembleServer(opts, identity, bindHost, store, settings, cleanup => { rollback = cleanup; }, topology, sources, opened);
   } catch (error) {
     try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
     if (opened) await opened.placement.close();
@@ -389,7 +402,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 }
 
 async function assembleServer(
-  opts: StartOptions, bindHost: string, store: StateStore,
+  opts: StartOptions, identity: Pick<LocalDualOptions, 'executionHost' | 'isHubProtected'> & { hubHost?: HubRuntimeHost },
+  bindHost: string, store: StateStore,
   settings: ReturnType<typeof bootFeatures>,
   onStartupFailure: (cleanup: () => void | Promise<void>) => void,
   topology: import('./egress/topology.js').TopologyService | undefined,
@@ -1115,6 +1129,7 @@ async function assembleServer(
   // 账本晚于引擎宿主打开，所以延后读取。
   let engineUsage: RegistryOptions['onEvent'];
   const engineDatabase = path.join(sessionHome, 'engine-v2.sqlite');
+  let hub: ReturnType<typeof assembleRuntimeHub> | undefined;
   const dual: DualApplication = new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     const guests = 'claudeGuest' in placement ? placement : undefined;
@@ -1122,6 +1137,8 @@ async function assembleServer(
     const codebuddyGuest = guests?.codebuddyGuest;
     const dshGuest = guests?.dshGuest;
     return { accounts, codexAccounts, toolResults,
+      executionHost: identity.executionHost, isHubProtected: identity.isHubProtected,
+      ownsHubRegistry: registry => hub?.ownsRegistry(registry) === true,
       onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
       acquireSessionUse: ref => {
         const family = familyForBackend(ref.type);
@@ -1312,7 +1329,7 @@ async function assembleServer(
     pins,
     stops,
     toolResults,
-    delegateRecord,
+    delegateRecord, isHubProtected: identity.isHubProtected, hubDatabasePath: identity.hubHost?.databasePath,
     delegateBackends,
     delegateTitleOf: (id) => sessions.cachedTitle(id),
     delegateAccounts,
@@ -2604,6 +2621,7 @@ async function assembleServer(
   });
   const { facade: accountFacade, manageRoutes } = management;
   const handler = createHandler({
+    get hubApi() { return hub; },
     manageRoutes,
     cliManager: opened?.problem ? undefined : owned?.cliManager,
     vmPolicy: opened?.problem ? undefined : owned?.vmLifecycle,
@@ -2995,6 +3013,14 @@ async function assembleServer(
     const recover = async () => {
       if (!await recovery.untilDone(() => recovery.startRecovery(), canRecover)) return;
       manager.recoverInterruptedDelegates();
+      // 不让新投递抢在宿主恢复之前。只处理既有定向信件，不由任务状态派工。
+      if (canRecover() && identity.hubHost && opts.authToken && !hub) {
+        try {
+          hub = assembleRuntimeHub(identity.hubHost, { local: workspaces,
+            assignmentJobs: id => manager.assignmentJobs(id), owners: (tasks, gate) => manager.hubOwnerPort(tasks, gate) });
+          void hub.recover().catch(() => console.warn('[hub] 管家收件对账未完成'));
+        } catch { console.warn('[hub] 管家未就绪，入口保持关闭'); }
+      }
       // 两者都要看哪些会话正在续跑，须等恢复安排完。
       void collabExecutor.scanOnStartup().catch(() => {});
       void rebuild.deliverStartupNoticeIfNotResuming();
@@ -3023,6 +3049,9 @@ async function assembleServer(
 
   function stop(): Promise<void> {
     stopping ??= (async () => {
+      const closingHub = hub;
+      hub = undefined;
+      try { await closingHub?.close(); } catch { console.warn('[hub] 管家关闭未完成'); }
       await owned?.cliManager?.shutdown();
       await accountFacade.dispose();
       detachAccounts();

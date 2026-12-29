@@ -55,7 +55,7 @@ export class DelegateTools {
       case 'delegate_stop':
         return this.toolStop(a);
       case 'delegate_result':
-        return this.toolResult(a);
+        return this.toolResult(a, ctx);
       case 'delegate_agents':
         return this.toolAgents(a, ctx);
       default:
@@ -255,6 +255,15 @@ export class DelegateTools {
       const id = newConversationId();
       const backendId = chosenRoute?.backend.id ?? ctx.backend.id;
       const group = this.host.routing.inferGroup(backendId, chosenRoute?.accountId, chosenRoute?.group);
+      if (ctx.assignment) {
+        const { authority, requestId, valid } = ctx.assignment;
+        const readOnly = ctx.readOnly === true || allowedInPlanMode(chosen);
+        if (chosen.remote || !valid() || !authority.check({ step: 'bind', conversationId: id, cwd: jobCtx.cwd,
+          backend: backendId, accountId: chosenRoute?.accountId, agent: chosen.name, readOnly }, requestId)) {
+          return toolError('委派未获授权');
+        }
+        ctx.readOnly = readOnly;
+      }
       this.host.persistence.saveIdRecord(id, {
         backend: backendId,
         ...(group ? { group } : {}),
@@ -313,6 +322,8 @@ export class DelegateTools {
       const r = await this.waitGen(gen, signal);
       if (this.host.closing() || (r !== 'abort' && r.state === 'paused')) return toolText(FG_RESTART_PAUSE_TEXT);
       if (r === 'abort') return job.background ? toolText('交接期间前台调用已结束，原委派仍在后台执行。') : toolError('已取消');
+      if (ctx.assignment && (!ctx.assignment.valid() || !ctx.assignment.authority.check({ step: 'result',
+        conversationId: job.conversationId, cwd: job.cwd || ctx.cwd }))) return toolError('委派未获授权');
       return this.host.format(r);
     } finally {
       signal.removeEventListener('abort', onAbort);
@@ -328,6 +339,8 @@ export class DelegateTools {
     const foot = handbackFooter(cid);
     const toRunning = (job: Job): Json => {
       if (ctx.readOnly && !this.isConversationAllowedInPlanMode(ctx, job, null)) return toolError(planModeErr(ctx.agents));
+      if (ctx.assignment && (!ctx.assignment.valid() || !ctx.assignment.authority.check({ step: 'append',
+        conversationId: cid, cwd: job.cwd || ctx.cwd, agent: job.agent.name, readOnly: ctx.readOnly }))) return toolError('委派未获授权');
       const how = this.host.append(job, a.message, a.mode ?? 'steer');
       this.host.addAlias(job, toolUseId);
       return toolText(
@@ -348,6 +361,10 @@ export class DelegateTools {
     if (!job && !rec) return toolError(`Unknown conversation_id ${cid}`);
     if (this.host.draining()) return toolText(DRAINING_REJECT_TEXT);
     if (ctx.readOnly && !this.isConversationAllowedInPlanMode(ctx, job, rec)) return toolError(planModeErr(ctx.agents));
+    if (ctx.assignment && (!rec?.sessionId || !ctx.assignment.valid() || !ctx.assignment.authority.check({
+      step: 'resume', session: rec.sessionId, conversationId: cid, cwd: job?.cwdExplicit ? job.cwd : ctx.cwd,
+      backend: rec.backend, accountId: rec.accountId, agent: rec.agent, readOnly: ctx.readOnly,
+    }))) return toolError('委派未获授权');
     let target = job;
     if (!target) {
       target = this.host.create(ctx, rec?.toolUseId ?? toolUseId, 'continue', cid, resolveRecordedAgent(ctx, rec?.agent));
@@ -391,13 +408,15 @@ export class DelegateTools {
   }
 
   /** 凭完成通知里的 result_id 取完整结果，过长分段 */
-  private async toolResult(a: Json): Promise<Json> {
+  private async toolResult(a: Json, ctx: DelegateCtx): Promise<Json> {
     if (typeof a.result_id !== 'string' || !RESULT_RE.test(a.result_id)) {
       return toolError('参数错误：result_id 不合法。它只出现在 <delegate-notification> 里，任务结束前没有');
     }
     if (a.offset !== undefined && (!Number.isInteger(a.offset) || a.offset < 0)) return toolError('参数错误：offset 必须是非负整数');
+    if (ctx.assignment && !ctx.assignment.valid()) return toolError('委派未获授权');
     const cached = this.host.persistence.getCachedResult(a.result_id);
     const full = cached !== undefined ? cached : await this.host.persistence.readResult(a.result_id);
+    if (ctx.assignment && !ctx.assignment.valid()) return toolError('委派未获授权');
     if (full === null) return toolError(`Unknown result_id ${a.result_id}`);
     const from: number = a.offset ?? 0;
     let end = Math.min(full.length, from + RESULT_CHUNK);

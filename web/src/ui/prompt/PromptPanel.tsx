@@ -1,10 +1,9 @@
 // 等用户回应的请求（AskUserQuestion 提问 / 发送前压缩选择 compact）：显示在输入框上方。
-// 意图确认与计划审批已移入会话流（PromptBlock）+ 紧凑操作条（PromptBar），本组件只渲染 question / compact。
+// 意图确认由 PromptBar 处理，旧计划只在会话流中回看。
 // 只显示队首一项；换项时用 key 重置内部状态。
 // 动效：整块从输入框上沿浮起；换到下一项时卡片交叉淡入；全部回应完先下沉淡出再卸载。
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { AskQuestion, CompactOptionCost, PendingPrompt, PromptReply } from '@cosyee/shared';
-import type { SwitchAccountTarget } from '../header/SwitchAccountDialog';
 import { leavingProps, usePresence } from '../motion/usePresence';
 import './PromptPanel.css';
 
@@ -13,18 +12,6 @@ export interface PromptPanelProps {
   items: PendingPrompt[];
   /** 回应其中一个（id = PendingPrompt.id） */
   onReply: (id: string, reply: PromptReply) => void;
-}
-
-/** 计划操作条「选择账号」的数据：选择框与会话切换框共用同一份账号信息 */
-export interface PlanAccountMenu {
-  /** 当前会话的账号（选择框里显示为「从」） */
-  from: { id: string; label: string } | null;
-  /** 可选账号（不含当前会话的账号） */
-  targets: SwitchAccountTarget[];
-  /** 打开选择框时调用（刷新各账号额度） */
-  onOpen: () => void;
-  /** 选择框打开期间定时强制重读额度 */
-  onRefresh?: () => void;
 }
 
 const noop = () => {};

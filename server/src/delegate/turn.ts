@@ -143,7 +143,7 @@ function optionsFor(h: TurnHost, t: Turn, tried: RunAttempt, caller: AttemptBrow
   if (isNewSession && !attach) h.updates.recordPrompt(t, backendId, t.recordedCtx, evolveCli, !!o.authorizeSkill);
   let syncedMcp: SyncedMcp[] = [];
   try {
-    syncedMcp = mcpServersFor(backendId, readMainMcpServers({ cwd, accountDir: ctx.account?.dir ?? null }));
+    if (!ctx.assignment) syncedMcp = mcpServersFor(backendId, readMainMcpServers({ cwd, accountDir: ctx.account?.dir ?? null }));
   } catch { /* 读失败不影响委派 */ }
   const opts: BackendRunOptions = {
     ...runOptions({
@@ -347,6 +347,11 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
     const cwd = job.cwd || ctx.cwd;
     const rec = await persistence.resolveIdRecord(job.conversationId);
     if (!h.live(job, gen)) return;
+    const allowed = (backend?: string, accountId?: string, session = rec?.sessionId, launch = false) => !ctx.assignment || ctx.assignment.authority.check({
+      step: launch ? 'launch' : 'dispatch', session, conversationId: job.conversationId, cwd, backend, accountId, agent: job.agent.name, readOnly: ctx.readOnly,
+    });
+    const reject = () => h.endGen(job, gen, { state: 'error', response: '', error: '委派未获授权', conv: job.conversationId });
+    if (!allowed(rec?.backend, rec?.accountId)) return reject();
     const attach = first && gen.attach === true;
     const initialIsNewSession = !rec?.sessionId;
     let prompt = item.text;
@@ -360,6 +365,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
       prompt = injectSkills(prompt, job.skills);
     }
     first = false;
+    if (initialIsNewSession && !allowed(rec?.backend, rec?.accountId)) return reject();
     const t = prepare(h, item, { job, gen, ctx, cwd, rec, attach, initialIsNewSession, recordedCtx, prompt });
     if (!t.isNewSession && rec?.sessionId) {
       const plan = prepareResume({ job, gen, ctx, rec, prompt, originalPrompt: item.text, quota: t.quota, customRun: !!o.run }, routing, h.live);
@@ -383,6 +389,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
       const parent = parentAccountId(base.id, ctx);
       const tried = new RunAttempt(base, rec?.sessionId ? rec.accountId ?? 'default'
         : rec?.accountId ?? routed?.accountId ?? gen.slotAccountId ?? parent ?? 'default', rec?.sessionId ?? '');
+      if (!allowed(base.id, tried.accountId)) return reject();
       job.cur = tried.ctl;
       tried.group = routing.inferGroup(tried.backendId, tried.accountId, routed?.group ?? rec?.group);
       const caller = new AttemptBrowserCaller(job, gen, o.sessionId);
@@ -406,10 +413,12 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
             }
           }
           if (gen.sending) {
+            if (!allowed(tried.runner.id, tried.accountId)) return reject();
             gen.sending.handedOff = true;
             persistence.schedulePersist(true);
           }
         }
+        if (!allowed(tried.runner.id, tried.accountId, opts.sessionId, true)) return reject();
         const r = await (o.run ? o.run(opts) : tried.runner.run(opts));
         const result = accept(h, t, tried, r, emitRoute, captured);
         if (result === 'stop') return;
@@ -417,6 +426,14 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
         if (result === 'next') continue turn;
         break;
       } catch (e) {
+        // 未确认首次启动时禁止按普通任务重试或回退到新会话。
+        if (ctx.assignment && !t.rec?.sessionId) {
+          if (e instanceof BackendError && e.sessionId && t.live()) {
+            h.recordBackendSession(job, e.sessionId, e.accountId ?? tried.accountId, tried.backendId, tried.group);
+          }
+          return reject();
+        }
+        if (ctx.assignment && !allowed(tried.runner.id, tried.accountId, t.rec?.sessionId)) return reject();
         const action = failureAction(h, t, tried, e);
         if (action === 'stop') return;
         if (action === 'next') { delete gen.sending; continue turn; }
@@ -443,6 +460,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
           t.routed = routing.updateRoutedAccount(routed, job.agent.name, action.accountId, action.route, action.deps);
           note(h, job, sw.note);
         } else {
+          if (ctx.assignment) return reject();
           const fb = action.choice;
           job.fallbackNote = action.note;
           t.rec = routing.switchFallback(job, ctx, fb);

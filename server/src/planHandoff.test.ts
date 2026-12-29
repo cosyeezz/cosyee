@@ -1,10 +1,13 @@
 import { setTestRunning } from './session/sessionFixture.js';
 import fs from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type PendingPrompt, type ServerMsg } from '@cosyee/shared';
 import { Manager, type PlanStore } from './claude/manager.js';
+import { createHandler, type HttpDeps } from './http.js';
 import { Pins } from './pins.js';
 import { SessionStore } from './session/store.js';
 import { runningPins, testSessions } from './session/sessionFixture.js';
@@ -42,156 +45,20 @@ describe('计划交接文本', () => {
 
 const stores = new TestStores();
 
-describe('Manager.planHandoff', () => {
-  let dir: string;
-  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-handoff-')); });
-  afterEach(async () => {
-    await stores.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  function setup(prompts: PendingPrompt[], locate: () => Promise<{ file: string } | null> = async () => ({ file: path.join(dir, 's.jsonl') })) {
-    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
-    const bound: [string, string][] = [];
-    const origBind = sessionStore.bind.bind(sessionStore);
-    sessionStore.bind = (id, input) => {
-      if (input.engine === 'claude' && input.accountId) bound.push([id, input.accountId]);
-      return origBind(id, input);
-    };
-    const m = new Manager({
-      dual: testDual(),
-      dots: new DotState(store),
-      sessionStore,
-      sessions: { findCwd: async () => dir, locate } as any,
-      accounts: {} as any,
-    } as any);
-    const anyM = m as any;
-    const fake = {
-      sessionId: SID, cwd: dir, accountId: 'acc1', interrupted: 0,
-      config: { model: 'opus', effort: 'high', permissionMode: 'plan' },
-      promptItems: () => prompts,
-      interrupt() { fake.interrupted++; },
-    };
-    anyM.runners.set(SID, fake);
-    const sent: any[] = [];
-    anyM.sendInternal = (...a: any[]) => sent.push(a);
-    return { m, fake, sent, bound };
-  }
-
-  it('中断原会话，新会话用 auto、沿用账号和模型，首条消息是计划', async () => {
-    const { m, fake, sent, bound } = setup([{ kind: 'plan', id: 'p1', at: 1, plan: '# 计划', planFilePath: '/p/plan.md' }]);
-    const res = await m.planHandoff(SID, 'p1');
-    expect(res.cwd).toBe(dir);
-    expect(res.sessionId).not.toBe(SID);
-    expect(fake.interrupted).toBe(1);
-    expect(bound).toEqual([[res.sessionId, 'acc1']]);
-    expect(sent).toHaveLength(1);
-    const [id, cwd, text, config, opts] = sent[0];
-    expect([id, cwd]).toEqual([res.sessionId, dir]);
-    expect(config).toEqual({ model: 'opus', effort: 'high' });
-    expect(opts).toMatchObject({ isNew: true });
-    expect(text).toBe(planHandoffMessage({ plan: '# 计划', planFilePath: '/p/plan.md', transcript: path.join(dir, 's.jsonl') }));
-  });
-
-  it('协调器计划卡交接查记录期间请求失效，不中断、不绑号、不发送', async () => {
-    const prompts: PendingPrompt[] = [{ kind: 'plan', id: 'p1', at: 1, plan: '执行计划' }];
-    const { m, fake, sent, bound } = setup(prompts, async () => { prompts.length = 0; return null; });
-    await expect(m.coordinator.run({ type: 'handoff', sessionId: SID, promptId: 'p1' }, { by: 'user' }))
-      .rejects.toMatchObject({ status: 409, message: '计划请求已失效' });
-    expect(fake.interrupted).toBe(0);
-    expect(bound).toEqual([]);
-    expect(sent).toEqual([]);
-    expect(m).not.toHaveProperty('executePlanHandoff');
-  });
-
-  it('计划正文为空时读计划文件；找不到会话记录就省略那一行', async () => {
-    const file = path.join(dir, 'plan.md');
-    fs.writeFileSync(file, '# 文件里的计划\n');
-    const { m, sent } = setup([{ kind: 'plan', id: 'p1', at: 1, plan: '', planFilePath: file }], async () => null);
-    await m.planHandoff(SID, 'p1');
-    expect(sent[0][2]).toBe(planHandoffMessage({ plan: '# 文件里的计划', planFilePath: file }));
-  });
-
-  it('请求已失效 / 不是计划 / 计划为空：报错且不动原会话', async () => {
-    const q: PendingPrompt = { kind: 'question', id: 'q1', at: 1, questions: [] };
-    const a = setup([q]);
-    await expect(a.m.planHandoff(SID, 'q1')).rejects.toMatchObject({ status: 409 });
-    await expect(a.m.planHandoff(SID, 'nope')).rejects.toMatchObject({ status: 409 });
-    expect(a.fake.interrupted).toBe(0);
-    const b = setup([{ kind: 'plan', id: 'p1', at: 1, plan: '  ' }]);
-    await expect(b.m.planHandoff(SID, 'p1')).rejects.toMatchObject({ status: 400 });
-    expect(b.sent).toHaveLength(0);
-  });
-
-  function setupWithAccount(validate: (acc: string) => any) {
-    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines-acc.json') });
-    const bound: [string, string][] = [];
-    const origBind = sessionStore.bind.bind(sessionStore);
-    sessionStore.bind = (id, input) => {
-      if (input.engine === 'claude' && input.accountId) bound.push([id, input.accountId]);
-      return origBind(id, input);
-    };
-    const planMem = createPlanStore();
-    const m = new Manager({
-      dual: testDual(),
-      dots: new DotState(store),
-      plans: planMem.store,
-      sessionStore,
-      sessions: { findCwd: async () => dir, locate: async () => ({ file: path.join(dir, 's.jsonl') }) } as any,
-      accounts: {
-        validateTarget: validate,
-      } as any,
-    } as any);
-    const anyM = m as any;
-    const fake = {
-      sessionId: SID, cwd: dir, accountId: 'acc1', interrupted: 0,
-      config: { model: 'opus', effort: 'high', permissionMode: 'plan' },
-      promptItems: () => [{ kind: 'plan', id: 'p1', at: 1, plan: '# 计划' }],
-      interrupt() { fake.interrupted++; },
-    };
-    anyM.runners.set(SID, fake);
-    const sent: any[] = [];
-    anyM.sendInternal = (...a: any[]) => sent.push(a);
-    return { m, fake, sent, bound, plans: planMem.plans };
-  }
-
-  it('指定账号：新会话绑定到该账号，原会话账号不动', async () => {
-    const { m, fake, sent, bound } = setupWithAccount(() => ({ ok: true, dir: '/acc2' }));
-    const { sessionId: newId } = await m.planHandoff(SID, 'p1', { account: 'acc2' });
-    expect(fake.interrupted).toBe(1);
-    expect(bound).toEqual([[newId, 'acc2']]);
-    expect(bound.some(([id]) => id === SID)).toBe(false);
-    expect(sent).toHaveLength(1);
-  });
-
-  it('指定账号无效：报错，原会话没被中断、计划记录没写', async () => {
-    const { m, fake, sent, bound, plans } = setupWithAccount(() => ({ ok: false, code: 410, error: '账号登录已失效' }));
-    await expect(m.planHandoff(SID, 'p1', { account: 'acc2' })).rejects.toMatchObject({ status: 410 });
-    expect(fake.interrupted).toBe(0);
-    expect(sent).toHaveLength(0);
-    expect(bound).toHaveLength(0);
-    expect(plans.size).toBe(0);
-  });
-
-  it('未启用多账号时指定账号报 400', async () => {
-    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
-    const m = new Manager({
-      dual: testDual(),
-      dots: new DotState(store),
-      sessionStore,
-      sessions: { findCwd: async () => dir, locate: async () => null } as any,
-    } as any);
-    const fake = {
-      sessionId: SID, cwd: dir, interrupted: 0, config: { model: 'opus', effort: 'high' },
-      promptItems: () => [{ kind: 'plan', id: 'p1', at: 1, plan: '# 计划' }],
-      interrupt() { fake.interrupted++; },
-    };
-    (m as any).runners.set(SID, fake);
-    await expect(m.planHandoff(SID, 'p1', { account: 'acc2' })).rejects.toMatchObject({ status: 400 });
-    expect(fake.interrupted).toBe(0);
+describe('旧版计划审批 HTTP', () => {
+  it('有效的旧客户端请求返回 410，不进入协调器', async () => {
+    const run = vi.fn();
+    const handle = createHandler({ port: () => 8080, manager: { coordinator: { run } } } as unknown as HttpDeps);
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ promptId: 'p1', account: 'acc2' }))]), {
+      method: 'POST', url: `/api/sessions/${SID}/plan-handoff`,
+      headers: { host: '127.0.0.1:8080', origin: 'http://127.0.0.1:8080', 'content-type': 'application/json' },
+      socket: { remoteAddress: '127.0.0.1' },
+    });
+    const res = { writeHead: vi.fn(), end: vi.fn() };
+    await handle(req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    expect(res.writeHead).toHaveBeenCalledWith(410, expect.anything());
+    expect(res.end).toHaveBeenCalledWith(JSON.stringify({ error: '旧版计划审批已停用，请在管家中重新分析' }));
+    expect(run).not.toHaveBeenCalled();
   });
 });
 
@@ -288,104 +155,53 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     return { m, anyM, fake, dots, pins, planMem, broadcasts, client, sent, setPrompts: (next: PendingPrompt[]) => { prompts = next; } };
   }
 
-  it('四种计划结局：pending → approved / revise→dropped / 消失→dropped；重启后首次 emit 不误判消失；forgetSession 清理', () => {
-    const { m, anyM, planMem, client } = setupFull();
-    const p1: PendingPrompt = { kind: 'plan', id: 'req_1', toolUseId: 'tu_1', at: 1, plan: '# P1' };
-    const p2: PendingPrompt = { kind: 'plan', id: 'req_2', toolUseId: 'tu_2', at: 2, plan: '# P2' };
-    const p3: PendingPrompt = { kind: 'plan', id: 'req_3', toolUseId: 'tu_3', at: 3, plan: '# P3' };
-
-    // 1. 首次出现 plan → pending
-    anyM.emitPrompts(SID, [p1]);
-    expect(planMem.store.get(SID, 'req_1')).toEqual({ promptId: 'req_1', toolUseId: 'tu_1', status: 'pending', at: 10_000 });
-
-    // 2. approve → approved（同步 emitPrompts 空列表不会误覆盖为 dropped）
-    now = 11_000;
-    anyM.runners.get(SID).promptItems = () => [p1];
-    m.handle(client, { t: 'prompt.reply', sessionId: SID, id: 'req_1', reply: { kind: 'approve' } });
-    expect(planMem.store.get(SID, 'req_1')?.status).toBe('approved');
-
-    // 3. revise → dropped
-    now = 12_000;
-    anyM.emitPrompts(SID, [p2]);
-    expect(planMem.store.get(SID, 'req_2')?.status).toBe('pending');
-    now = 13_000;
-    anyM.runners.get(SID).promptItems = () => [p2];
-    m.handle(client, { t: 'prompt.reply', sessionId: SID, id: 'req_2', reply: { kind: 'revise', feedback: '改一下' } });
-    expect(planMem.store.get(SID, 'req_2')?.status).toBe('dropped');
-
-    // 4. 未经回复直接消失 → dropped
-    now = 14_000;
-    anyM.emitPrompts(SID, [p3]);
-    expect(planMem.store.get(SID, 'req_3')?.status).toBe('pending');
-    now = 15_000;
+  it('迟到快照与回复均不能创建或改写历史，显式删除会话仍清理', () => {
+    const p: PendingPrompt = { kind: 'plan', id: 'req_1', at: 1, plan: '# P1' };
+    const { m, anyM, planMem, fake, client, pins } = setupFull([p]);
+    const saved = { promptId: p.id, status: 'pending' as const, at: 1 };
+    planMem.store.upsert(SID, { ...saved });
+    const write = vi.spyOn(planMem.store, 'upsert');
+    anyM.emitPrompts(SID, [p, { ...p, id: 'late' }]);
+    m.handle(client, { t: 'prompt.reply', sessionId: SID, id: p.id, reply: { kind: 'approve' } });
     anyM.emitPrompts(SID, []);
-    expect(planMem.store.get(SID, 'req_3')?.status).toBe('dropped');
-
-    // 5. 模拟服务重启（清空 lastPlanIds）：已有 pending 记录在首次空 emit 时不会被判 dropped
-    planMem.store.upsert(SID, { promptId: 'req_restart', toolUseId: 'tu_r', status: 'pending', at: 16_000 });
-    anyM.lastPlanIds.clear();
-    anyM.emitPrompts(SID, []);
-    expect(planMem.store.get(SID, 'req_restart')?.status).toBe('pending');
-
-    // 6. forgetSession 清空 plans
+    expect(write).not.toHaveBeenCalled();
+    expect(planMem.store.get(SID, p.id)).toEqual(saved);
+    expect(fake.promptItems()).toEqual([p]);
+    anyM.runners.delete(SID);
     m.forgetSession(SID);
     expect(planMem.plans.has(SID)).toBe(false);
+    pins.dispose();
   });
 
-  it('planHandoff：写 handoff+planOrigins、清 inflight、不出蓝点、移出自动置顶、新会话 autoPin', async () => {
-    const planPrompt: PendingPrompt = { kind: 'plan', id: 'req_h', toolUseId: 'tu_plan_h', at: 1, plan: '# 计划内容' };
-    const { m, anyM, fake, dots, pins, planMem, broadcasts } = setupFull([planPrompt]);
-
-    // 原会话执行中 + 橙点 → 自动置顶，且有 inflight
+  it('手动和异步迟到的协调器交接都拒绝，不改变历史、原会话或普通问题', async () => {
+    const plan: PendingPrompt = { kind: 'plan', id: 'p1', at: 1, plan: '# 计划' };
+    const question: PendingPrompt = { kind: 'question', id: 'q1', at: 2, questions: [] };
+    const { m, fake, dots, pins, planMem, broadcasts, sent, setPrompts } = setupFull([plan]);
+    onTestFinished(() => pins.dispose());
     setTestRunning(dots, SID, true);
     dots.markInflight(SID, dir, 'waiting-user');
-    anyM.emitPrompts(SID, [planPrompt]);
-    expect(dots.dot(SID)).toBe('attention');
-    expect(pins.kind(SID)).toBe('auto');
-
-    broadcasts.length = 0;
-    const { sessionId: newId } = await m.planHandoff(SID, 'req_h');
-
-    // 计划记录与来源
-    expect(planMem.store.get(SID, 'req_h')).toMatchObject({
-      promptId: 'req_h',
-      toolUseId: 'tu_plan_h',
-      status: 'handoff',
-      handoffTo: newId,
-    });
-    expect(planMem.origins.get(newId)).toEqual({ sessionId: SID, toolUseId: 'tu_plan_h' });
-
-    // 清 inflight；原会话移出自动置顶；新会话自动置顶；广播侧栏与列表刷新
-    expect(dots.getInflight(SID)).toBeNull();
-    expect(pins.kind(SID)).toBeNull();
-    expect(pins.kind(newId)).toBe('auto');
-    m.changes.flush();
-    expect(broadcasts.filter(b => b.t === 'sessions.changed')).toMatchObject([
-      { dirs: [dir], scopes: ['pins'] },
-    ]);
-
-    // 模拟原会话中断后的回合结束（无订阅者）：不出现蓝点，也不重新自动置顶
-    setTestRunning(dots, SID, false);
-    anyM.onRunnerTurnEnd(SID, fake, dir, { ok: false, interrupted: true, compactedInTurn: false, compactRequestedInTurn: false });
-    expect(dots.dot(SID)).toBeNull();
-    expect(pins.kind(SID)).toBeNull();
-    pins.dispose();
-  });
-
-  it('planHandoff：原会话为手动置顶时保留手动置顶', async () => {
-    const planPrompt: PendingPrompt = { kind: 'plan', id: 'req_m', toolUseId: 'tu_m', at: 1, plan: '# 计划' };
-    const { m, anyM, dots, pins } = setupFull([planPrompt]);
     pins.pin(SID, dir);
-    setTestRunning(dots, SID, true);
-    anyM.emitPrompts(SID, [planPrompt]);
+    const record = { promptId: plan.id, status: 'pending' as const, at: 1 };
+    planMem.store.upsert(SID, record);
+    const inflight = dots.getInflight(SID);
+    broadcasts.length = 0;
+    const cmd = { type: 'handoff' as const, sessionId: SID, promptId: plan.id, account: 'acc2' };
+    await expect(m.coordinator.run(cmd, { by: 'user' })).rejects.toMatchObject({ status: 410 });
+    const late = Promise.resolve().then(() => m.coordinator.run(cmd, { by: 'system', reason: 'recovery' }));
+    setPrompts([question]);
+    await expect(late).rejects.toMatchObject({ status: 410 });
+    await expect(m.planHandoff(SID, question.id)).rejects.toMatchObject({ status: 410 });
+    expect(fake.promptItems()).toEqual([question]);
+    expect(fake.interrupted).toBe(0);
+    expect(planMem.store.get(SID, plan.id)).toEqual(record);
+    expect(planMem.origins.size).toBe(0);
+    expect(dots.getInflight(SID)).toEqual(inflight);
     expect(pins.kind(SID)).toBe('manual');
-
-    await m.planHandoff(SID, 'req_m');
-    expect(pins.kind(SID)).toBe('manual');
-    pins.dispose();
+    expect(broadcasts).toEqual([]);
+    expect(sent).toEqual([]);
   });
 
-  it('planHandoff / fork：源会话为 Skill 阶段会话时继承登记且不 autoPin，planHandoff 切指针而 fork 不切', async () => {
+  it('Skill 阶段会话拒绝旧计划交接，普通 fork 仍继承登记但不切指针', async () => {
     const stateStore = stores.track(new StateStore(path.join(dir, 'state-stage.json')));
     const mark = { target: 'skill:cosyee:ui-design', stage: 'struct' as const };
     stateStore.setSkillOptSession(SID, mark);
@@ -442,18 +258,18 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     anyM.cwdOf.set(SID, dir);
     anyM.sendInternal = () => {};
 
-    const { sessionId: newId } = await m.planHandoff(SID, 'req_stage');
-    expect(stateStore.getSkillOptSession(newId)).toEqual(mark);
-    expect(pins.kind(newId)).toBeNull();
-    expect(continued).toEqual([{ from: SID, to: newId, mark, cwd: dir }]);
-    expect(order).toEqual(['continued', 'interrupt']);
+    await expect(m.planHandoff(SID, 'req_stage')).rejects.toMatchObject({ status: 410 });
+    expect(stateStore.getSkillOptSession(SID)).toEqual(mark);
+    expect(continued).toEqual([]);
+    expect(order).toEqual([]);
+    prompts = [];
 
     // fork 同样继承阶段登记且不 autoPin，但不切阶段指针
     const forkRes = await m.fork(SID, dir);
     expect(forkRes.sessionId).toBe(forkedId);
     expect(stateStore.getSkillOptSession(forkedId)).toEqual(mark);
     expect(pins.kind(forkedId)).toBeNull();
-    expect(continued).toHaveLength(1);
+    expect(continued).toHaveLength(0);
     pins.dispose();
   });
 
@@ -508,20 +324,7 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     pins.dispose();
   });
 
-  it('onPlanAutoApproved 写入 auto: true，StateStore 持久化重载后保留 auto', async () => {
-    const { anyM, planMem, pins } = setupFull();
-    const p1: PendingPrompt = { kind: 'plan', id: 'req_auto', toolUseId: 'tu_auto', at: 1, plan: '# 自动批准计划' };
-    anyM.emitPrompts(SID, [p1]);
-    now = 12_000;
-    anyM.recordPlanAutoApproved(SID, 'req_auto', 'tu_auto');
-    expect(planMem.store.get(SID, 'req_auto')).toEqual({
-      promptId: 'req_auto',
-      toolUseId: 'tu_auto',
-      status: 'approved',
-      auto: true,
-      at: 12_000,
-    });
-
+  it('历史自动批准记录仍可从 StateStore 重载', () => {
     const stateFile = path.join(dir, 'legacy', 'state-auto.json');
     fs.mkdirSync(path.dirname(stateFile));
     fs.writeFileSync(
@@ -536,6 +339,5 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     expect(st.state.plans[SID]).toEqual([
       { promptId: 'req_auto', toolUseId: 'tu_auto', status: 'approved', auto: true, at: 12_000 },
     ]);
-    pins.dispose();
   });
 });

@@ -230,7 +230,10 @@ it('重启后普通消息错峰，只有导入暂扣的不占名额，用户可�
   await h.manager['sendInternal'](id, h.cwd, '用户提前发', CONFIG, { msgId: second });
   await box.whenIdle(id);
   expect(h.dual.hasOwner(id)).toBe(true);
-  await until(() => allow.mock.calls.some(([sid, route]) => sid === id && route === 'staggered'));
+  await until(() => allow.mock.calls.some(([sid, route]) => sid === id && route === 'staggered'), '原错峰回调未到达');
+  const late = allow.mock.calls.findIndex(([sid, route]) => sid === id && route === 'staggered');
+  expect(allow.mock.results[late].value).toBe(false); // 用户已放行，旧路由不能唤醒第二次。
+  expect(h.store.legacyDecision(id)).toBeUndefined();
 });
 
 it.each(['跨机', '会话间'])('%s重放先查永久受理记录，不校验新默认引擎或覆盖配置', async kind => {
@@ -340,19 +343,22 @@ it.each(['跨机', '会话间', '定时', '内部通知'])('重启后有停止�
   expect(f.received().join('\n')).toContain('已有消息');
 });
 
-function stalePlan() {
+function staleCard(kind: 'question' | 'plan' = 'question') {
   const state = setup();
   const { h } = state;
-  h.promptStore.write(SID, { prompts: [{ id: key, kind: 'plan', createdAt: 1, input: { plan: '计划' } }], notes: [] });
+  const prompt = kind === 'question'
+    ? { id: key, kind, createdAt: 1, input: { questions: [{ question: '选择' }] } }
+    : { id: key, kind, createdAt: 1, input: { plan: '计划' } };
+  h.promptStore.write(SID, { prompts: [prompt], notes: [] });
   const results: boolean[] = [];
   const reply = () => h.manager.handle({ send(m: { t: string; ok: boolean }) {
     if (m.t === 'prompt.reply.result') results.push(m.ok);
-  } } as never, { t: 'prompt.reply', sessionId: SID, id: key, reply: { kind: 'approve' } });
+  } } as never, { t: 'prompt.reply', sessionId: SID, id: key, reply: { kind: 'skip' } });
   return { ...state, results, reply };
 }
 
-it('两个窗口同时批准旧卡只受理一次，受理失败可再答', async () => {
-  const { box, results, reply } = stalePlan();
+it('两个窗口同时答复旧问答卡只受理一次，受理失败可再答', async () => {
+  const { box, results, reply } = staleCard();
   const accept = vi.spyOn(box, 'accept').mockRejectedValueOnce(new Error('写入失败'));
   reply();
   await until(() => results.length === 1);
@@ -366,7 +372,7 @@ it('两个窗口同时批准旧卡只受理一次，受理失败可再答', asyn
 });
 
 it('启动失败不丢已受理的旧卡答复，重试启动后能送达', async () => {
-  const { h, box, start, reply, results, f } = stalePlan();
+  const { h, box, start, reply, results, f } = staleCard();
   let fail!: (e: Error) => void;
   vi.spyOn(box, 'startup').mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
   const startup = start();
@@ -2088,7 +2094,7 @@ it('/compact 替换工具快照不符的空闲进程，仍是控制命令', asyn
 });
 
 it('停止记录同时有待答卡片，外部通知不能提前放行', async () => {
-  const { h, box, start, accept, f } = stalePlan();
+  const { h, box, start, accept, f } = staleCard('plan');
   await accept();
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
   await start();

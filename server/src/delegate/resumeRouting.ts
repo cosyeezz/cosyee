@@ -64,7 +64,14 @@ export function prepareResume(input: {
     };
   }
   const info = ctx.chainInfo?.(job.agent.name, group);
-  if (!info?.hasChain) return keep;
+  if (!info?.hasChain) {
+    // 默认目标可能在候选排序前刚被移除，accountCandidates 会提前过滤它。
+    // 原账号已不在列表时不能因此绕开迁移的硬失效检查；空列表和临时登出沿用原规则。
+    if (unlisted && listed?.length && !ids.length) {
+      for (const id of listed) routing.checkResumeAccount(runner, id, '目标');
+    }
+    return keep;
+  }
   const stale: StaleInfo = { label: groupLabel(group), accounts: [[current, reasonLabel]], next: info.next?.label ?? null };
   return { kind: 'stale', stale, error: staleSummary(stale, reasonLabel) };
 }

@@ -320,6 +320,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   override dispose(): void {
     if (this.disposed) return;
     super.dispose();
+    this.ownerChecks.clear();
     this.credentials.clear();
     this.pumpAgain.clear();
     this.unsubEnv?.();
@@ -374,31 +375,64 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   get gateClosed() { return this.closed; }
-  protected override canStartSystem() { return !this.closed; }
-  protected override canPump(id: string) { return !this.closed && !this.routes.has(id) && !this.isIsolated(id); }
+  protected override canStartSystem(id: string) { return !this.closed && !this.blocksOrdinary(id); }
+  protected override canPump(id: string) { return !this.routes.has(id) && this.canStartSystem(id); }
 
-  // 只隔离当前进程，保留原件，修复数据并重启后重新规划。
+  // 数据隔离、持久归属和本次启动是否已接管是三件不同的事。
   private readonly isolated = new Set<string>();
+  private readonly ownerChecks = new Map<string, (message: string, text: string) => boolean>();
   isIsolated(id: string) { return this.isolated.has(id); }
+  blocksOrdinary(id: string) { return this.isIsolated(id) || this.store.hasManagedSession(id); }
+  ownerHeld(id: string) {
+    return !this.disposed && !this.isIsolated(id) && !this.ownerChecks.has(id) && this.store.hasManagedSession(id);
+  }
+
+  // 只开放原信通道。接管不清持久标记；准备、预留时仍须复核当前授权和原文。
+  takeOwner(id: string, check: (message: string, text: string) => boolean) {
+    if (this.closed || this.disposed || this.isIsolated(id) || !this.store.hasManagedSession(id) || this.hasBlockedDelivery(id)) return false;
+    const head = this.store.pending(id, true, 1)[0];
+    if (head && !this.matchesLetter(head, check)) return false;
+    this.ownerChecks.set(id, check);
+    this.routes.delete(id);
+    if (head) this.wakeHead(id);
+    return true;
+  }
+  private matchesLetter(item: EngineQueueItem, check?: (message: string, text: string) => boolean) {
+    const [part] = item.content;
+    if (item.source !== 'system' || item.content.length !== 1 || part?.type !== 'text') return false;
+    try { return check?.(item.messageId, part.text) === true; }
+    catch { return false; }
+  }
+  private authorizedItem(id: string, item: EngineQueueItem) {
+    return !this.isIsolated(id) && (!this.store.hasManagedSession(id) || this.matchesLetter(item, this.ownerChecks.get(id)));
+  }
+  private pumpReady(id: string) {
+    if (this.canPump(id)) return true;
+    if (this.closed || this.disposed || !this.ownerChecks.has(id) || this.hasBlockedDelivery(id)) return false;
+    const head = this.store.pending(id, true, 1)[0];
+    return !!head && this.authorizedItem(id, head);
+  }
   isolate(id: string) {
     if (this.isolated.has(id)) return;
+    this.ownerChecks.delete(id);
     this.isolated.add(id);
     this.invalidateRecovery(id);
     this.logger.warn(`[mailbox] ${this.sessionError(id)} (${id})`);
   }
 
   async startup(queuesDir: string, plan: () => ReadonlyMap<string, StartupRoute> | Promise<ReadonlyMap<string, StartupRoute>>,
-    isolate?: (id: string, error: unknown) => void) {
+    isolate?: (id: string, error: unknown) => void, allowed?: (id: string) => boolean) {
     if (!this.closed || this.starting || this.disposed) throw new Error('信箱已启动、正在启动或已关闭');
     this.starting = true;
     try {
-      const files = this.importLegacyQueues(queuesDir);
-      const sends = this.migrateLegacySends(isolate);
+      const files = this.importLegacyQueues(queuesDir, { allowed });
+      const sends = this.migrateLegacySends(isolate, allowed);
       const routes = new Map(await plan());
       await this.syncEnv();
       if (this.disposed) throw new Error('信箱已关闭');
       const pending = this.store.pendingSessions();
       for (const id of pending) {
+        if (allowed && !allowed(id)) routes.set(id, 'recovery');
         if (routes.has(id)) continue;
         routes.set(id, 'recovery');
         this.logger.warn(`[mailbox] 待投会话未指定恢复去向，等待恢复放行 (${id})`);
@@ -418,8 +452,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (!this.disposed && !this.closed && !this.routes.has(id) && this.hasBlockedDelivery(id)) this.routes.set(id, 'recovery');
   }
 
-  allowSession(id: string, route: 'staggered' | 'recovery'): boolean {
+  allowSession(id: string, route: 'staggered' | 'recovery', permit?: () => boolean): boolean {
     if (this.closed || this.disposed || this.routes.get(id) !== route) return false;
+    if (!(permit ? permit() : this.legacyAllowed(id))) return false;
     this.routes.delete(id);
     this.wakeHead(id);
     return true;
@@ -459,6 +494,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 只在持有句柄串行权的引擎命令中调用。主会话 accept 不等待首投，也不撤销受理。 */
   async submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult> {
+    if (this.blocksOrdinary(id)) throw fault('CONFLICT', '会话不能普通投递');
     const key = item.messageId;
     let duplicate = false;
     let behind = false;
@@ -521,7 +557,10 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     first?: boolean; onlyTurn?: boolean; retry?: string; urgent?: boolean;
   }): Promise<SendResult | undefined> {
     const { first, onlyTurn, retry, urgent } = options;
-    const available = () => this.engines.get(id) === port && !this.disposed && this.canPump(id) && !this.systemHeads.has(id) && !this.urgentCount.has(id)
+    const permit = this.legacyGuard?.(id);
+    if (permit && !permit()) return;
+    const available = () => this.engines.get(id) === port && !this.disposed && !this.systemHeads.has(id) && !this.urgentCount.has(id)
+      && (this.canPump(id) || (!urgent && !first && !onlyTurn && !retry && this.pumpReady(id) && this.authorizedItem(id, item)))
       && !this.liveEnvNeedsWait(id) && (!this.sessionHolds.get(id)?.size
         || (onlyTurn && item.source === 'system' && this.sessionHolds.get(id)?.size === 1 && this.sessionHolds.get(id)?.has('compact')));
     if (this.preparing.has(id) || !available()) return;
@@ -531,6 +570,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     try {
       const prepared = await port.prepare(item, !!urgent);
       if (!prepared || this.preparing.get(id) !== token || !available() || !prepared.ready() || !available()) return;
+      if (permit && !permit()) return;
       const steer = prepared.steer;
       if (onlyTurn && !steer) return;
       if (!steer && this.store.receipts.hasPending(id)) return;
@@ -552,7 +592,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
         claim = this.store.receipts.reserve(id, randomUUID(), [item], steer ? 'steer' : 'prompt', {
           binding: port.binding, ...steer,
           checkQueue: () => {
-            changed = !recheck();
+            changed = (!!permit && !permit()) || !this.authorizedItem(id, item) || !recheck();
             return !changed;
           },
           origin: retry === undefined ? undefined : { kind: 'retry', token: retry },
@@ -601,6 +641,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   recoveryPermit(id: string, instance: () => unknown) {
     this.invalidateRecovery(id);
+    const permit = this.legacyGuard?.(id);
+    if (permit && !permit()) return;
     const binding = this.recoveryKey(id);
     const owner = instance();
     const items = this.store.pending(id, true);
@@ -619,7 +661,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       this.invalidateRecovery(id);
       if (this.closed || this.disposed || instance() !== owner || this.routes.get(id) === 'staggered') return false;
       const valid = this.store.transaction(() => {
-        if (this.recoveryKey(id) !== binding || this.store.hasAnyInflight(id)
+        if ((permit && !permit()) || this.recoveryKey(id) !== binding || this.store.hasAnyInflight(id)
             || this.store.receipts.hasPending(id) || active()
             || JSON.stringify(flowHolds()) !== JSON.stringify(holds)) return false;
         const current = this.store.pending(id, true, items.length);
@@ -728,6 +770,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     this.systemHeads.delete(id);
     this.afterSystem.delete(id);
     this.routes.delete(id);
+    this.ownerChecks.delete(id);
     this.isolated.delete(id);
     this.earlyUsers.delete(id);
     this.invalidateRecovery(id);
@@ -817,6 +860,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 返回该会话当前第一条记录的错误原因（兼容上层汇总查询） */
   sessionError(sessionId: string): string | undefined {
+    if (this.ownerHeld(sessionId)) return '负责人会话等待管家核验接管';
     if (this.isIsolated(sessionId)) return '会话数据损坏，已暂停投递，请修复后重启';
     const map = this.itemErrors.get(sessionId);
     if (!map || map.size === 0) return undefined;
@@ -825,13 +869,16 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 先落库再返回，按 (sessionId, messageId) 幂等去重（重启后仍有效）。 */
-  async accept(m: IncomingMessage, purpose: 'message' | 'resume' = 'message'): Promise<Accepted> {
+  acceptOwner(m: IncomingMessage) { return this.enqueueMessage(m, 'message', true); }
+  accept(m: IncomingMessage, purpose: 'message' | 'resume' = 'message') { return this.enqueueMessage(m, purpose, false); }
+  private async enqueueMessage(m: IncomingMessage, purpose: 'message' | 'resume', owner: boolean): Promise<Accepted> {
     const resume = purpose === 'resume';
     if (resume && m.source !== 'system') throw new Error('续接说明必须是系统消息');
     if (!isNonEmptyString(m.sessionId)) throw new Error('sessionId 不能为空');
     if (!isNonEmptyString(m.messageId)) throw new Error('messageId 不能为空');
     if (typeof m.text !== 'string') throw new Error('消息正文必须是字符串');
-    if (this.isIsolated(m.sessionId)) throw new Error(this.sessionError(m.sessionId));
+    if (owner ? this.disposed || this.closed || this.isIsolated(m.sessionId) || this.hasBlockedDelivery(m.sessionId) || m.source !== 'system' ||
+        !this.ownerChecks.get(m.sessionId)?.(m.messageId, m.text) : this.blocksOrdinary(m.sessionId)) throw new Error(this.sessionError(m.sessionId) ?? '负责人会话只接受管家原信');
     const envWait = this.liveEnvNeedsWait(m.sessionId);
     const user = !m.source && !m.auto && !m.machine;
     let holds: HoldReason[] = [];
@@ -840,6 +887,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (this.store.seen(m.sessionId, m.messageId) || this.store.receipts.stateOf(m.sessionId, m.messageId) !== undefined) {
         return false;
       }
+      if (resume && !this.legacyAllowed(m.sessionId)) throw new Error('旧规划尚未核实，不能续接');
       this.ensureOpening(m, baseItem.at);
       if (resume && (this.store.receipts.hasPending(m.sessionId) || this.holdReasons(m.sessionId).includes('binding'))) {
         throw new Error('有投递或绑定尚未确认');
@@ -920,6 +968,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     let changed = false;
     const live = this.sessionHolds.get(id);
     const candidates = Number.isFinite(limit) ? this.store.pending(id, true, limit) : this.store.heldItems(id);
+    if (candidates.length && !this.legacyAllowed(id)) return false;
     for (const item of candidates) {
       const reasons = readItemHoldReasons(item);
       const keep = reasons.filter(r => live?.has(r) || !(r === 'restart' || (r === 'imported' && purpose === 'user') ||
@@ -1010,6 +1059,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 撤回尚未开始投递的消息并带回原文。与投递预留通过 SQLite delivery_receipts 主键原子互斥。 */
   async cancel(sessionId: string, messageId: string): Promise<Result<{ text: string }>> {
+    if (isNonEmptyString(sessionId) && this.store.hasManagedSession(sessionId)) return { ok: false, code: 409, error: '负责人原信不可撤回' };
     if (!isNonEmptyString(sessionId) || !isNonEmptyString(messageId)) {
       return { ok: false, code: 400, error: '会话或消息编号无效' };
     }
@@ -1162,7 +1212,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
    * 状态读取抛错时照样安排，由投递循环重新判断；仍读不出则在队首留下可见原因，不会无理由停住。
    */
   override wakeHead(sessionId: string): void {
-    if (this.disposed || !this.canPump(sessionId) || (this.urgentCount.get(sessionId) ?? 0) > 0) return;
+    if (this.disposed || !this.pumpReady(sessionId) || (this.urgentCount.get(sessionId) ?? 0) > 0) return;
     try {
       const head = this.store.pending(sessionId, true, 1)[0];
       if (
@@ -1212,6 +1262,14 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   // 宿主流程跨实例。实例自身结束压缩或排空时，不能撤掉仍由宿主持有的同名扣。
   private readonly flowHolds = new Map<string, Set<HoldReason>>();
 
+  // 流程已结束，但旧回合尚未核实，原 restart 扣只能在核实后补清。新扣不继承此资格。
+  private readonly deferredRestart = new WeakSet<Set<HoldReason>>();
+
+  finishDeferredRestart(id: string) {
+    const holds = this.sessionHolds.get(id);
+    if (holds && this.deferredRestart.has(holds)) this.clearHoldSync(id, 'restart');
+  }
+
   setFlowHolds(id: string, next: Set<HoldReason>, wake = true) {
     if (this.disposed || this.isIsolated(id)) return;
     const previous = this.flowHolds.get(id);
@@ -1220,6 +1278,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     for (const reason of next) if (!previous?.has(reason)) this.applyHoldSync(id, reason);
     if (!previous) return;
     for (const reason of previous) if (!next.has(reason)) {
+      const holds = this.sessionHolds.get(id);
+      if (reason === 'restart' && holds?.has(reason)) this.deferredRestart.add(holds);
       if (wake) this.releaseSync(id, reason);
       else this.clearHoldSync(id, reason);
     }
@@ -1276,7 +1336,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 只清掉一种暂扣记录，不安排投递 */
   clearHoldSync(sessionId: string, reason: HoldReason): void {
-    if (this.flowHolds.get(sessionId)?.has(reason)) return;
+    if (this.flowHolds.get(sessionId)?.has(reason) || (reason === 'restart' && !this.legacyAllowed(sessionId))) return;
     const remainingSessionHolds = new Set(this.sessionHolds.get(sessionId));
     remainingSessionHolds.delete(reason);
     let changed = false;
@@ -1303,7 +1363,11 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   /** 运行层持有串行权和外层写事务，按捕获的 attempt 处置。补记后失配必须回滚整个事务。 */
   settleAttempt(id: string, attempt: string, action: DeliveryChoice, adopt: () => void) {
     if (this.disposed || this.isDelivering(attempt)) return false;
-    if (action === 'confirm') adopt();
+    if (action === 'confirm') {
+      // 核对回执不需要续跑许可；在原发送意图仍可见时登记同步证据。
+      this.legacyAllowed(id);
+      adopt();
+    }
     const result = this.store.receipts.resolve(id, attempt, action);
     if (!result && action === 'confirm') throw fault('CONFLICT', '未决投递状态已变更');
     return result;
@@ -1331,6 +1395,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (this.disposed) {
       return { ok: false, code: 409, error: '正在关闭' };
     }
+    if (this.blocksOrdinary(sessionId)) return { ok: false, code: 409, error: this.sessionError(sessionId) ?? '暂不可处置' };
     const blocked = this.store.receipts.blocked(sessionId);
     const hit = blocked.find((entry) => entry.item.messageId === messageId);
     if (!hit) {
@@ -1361,7 +1426,8 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return importQueues(queuesDir, options, this.store, this.logger, this.now, withHoldReasons);
   }
 
-  migrateLegacySends(isolate: (id: string, error: unknown) => void = (_, error) => { throw error; }) {
+  migrateLegacySends(isolate: (id: string, error: unknown) => void = (_, error) => { throw error; },
+      allowed?: (id: string) => boolean) {
     return migrateSends(this.store, isolate, m => {
       const id = m.sessionId;
       const original = m.opening!;
@@ -1374,7 +1440,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const changed = bound && ((['cwd', 'engine', 'machine', 'accountId'] as const).some(k => original[k] !== bound[k])
         || ('isNew' in bound && bound.isNew !== original.isNew));
       this.store.enqueue(id, changed ? withHoldReasons(item, ['binding']) : item);
-    });
+    }, allowed);
   }
 
   /** 等待该会话当前正在进行的后台投递循环结束（测试和关闭排空用）。 */
@@ -1406,7 +1472,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 统一泵送启动入口：任何提前返回或异常都在 try/finally 内清理 pumping，避免 whenIdle 死循环。 */
   private ensurePump(sessionId: string, deferStart: boolean): Promise<void> {
-    if (this.disposed || !this.canPump(sessionId)) return this.pumping.get(sessionId) ?? Promise.resolve();
+    if (this.disposed || !this.pumpReady(sessionId)) return this.pumping.get(sessionId) ?? Promise.resolve();
     if (this.systemHeads.has(sessionId)) {
       this.afterSystem.set(sessionId, () => this.wakeHead(sessionId));
       return Promise.resolve();
@@ -1578,7 +1644,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   ): Promise<DeliverResult> {
     if (this.disposed) return 'disposed';
 
-    if (this.systemHeads.has(sessionId)) return 'blocked';
+    if (this.systemHeads.has(sessionId) || !this.authorizedItem(sessionId, item)) return 'blocked';
     const owner = this.deliveryGuard?.(sessionId);
     try { return await this.deliverOwned(sessionId, item, urgent, owner); }
     finally { owner?.release(); }
@@ -1586,6 +1652,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   private async deliverOwned(sessionId: string, item: EngineQueueItem, urgent: boolean,
     owner: ReturnType<NonNullable<MailboxDeps['deliveryGuard']>>): Promise<DeliverResult> {
+    // 建行也沿用原票，不得跨准备窗口重签。
+    const permit = this.legacyGuard?.(sessionId);
+    if (permit && !permit()) return 'blocked';
     // 1. 准备会话与引擎（不发送、不占用消息）
     let prepared: DeliveryPrepared;
     const token = this.generations.get(sessionId);
@@ -1619,6 +1688,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       return applied ? 'deferred' : 'changed';
     }
 
+    if (permit && !permit()) return 'blocked';
     // 2. 同步重查（到 reserve 之间严禁出现 await）
     if (this.disposed) return 'disposed';
     if (!urgent && (this.urgentCount.get(sessionId) ?? 0) > 0) return 'yield_urgent';
@@ -1655,7 +1725,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const attempt = randomUUID();
     const res = prepared.reservation;
     const checkQueue = () => {
-      if (this.generations.get(sessionId) !== token) return false;
+      if (this.generations.get(sessionId) !== token || (permit && !permit()) || !this.authorizedItem(sessionId, item)) return false;
       if (!promptHead) return !this.hasBlockingHold(sessionId, item.messageId);
       const head = this.store.pending(sessionId, true, 1)[0];
       return !!head && sameItem(head, item);
@@ -1691,6 +1761,21 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       this.activeDeliveries.delete(claim.attempt);
       return 'disposed';
     }
+    // 队列通知可重入。驱动尚未调用，只撤销自己的预留，原消息留队。
+    let authorized = false;
+    try {
+      authorized = !permit || permit();
+    } finally {
+      if (!authorized) {
+        this.activeDeliveries.delete(claim.attempt);
+        try {
+          if (!this.store.receipts.release(claim) && this.store.receipts.hasPending(sessionId, claim.attempt)) {
+            this.onDeliveryUnknown?.(sessionId, item.messageId, '投递前授权已失效，预留仍待核对', guard);
+          }
+        } finally { this.onQueueChange?.(sessionId); }
+      }
+    }
+    if (!authorized) return 'blocked';
     let outcome: DeliveryOutcome;
     try {
       outcome = await this.delivery.deliver(sessionId, item, claim, urgent ? { urgent: true } : undefined);
@@ -1841,12 +1926,14 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       set = new Set<HoldReason>();
       this.sessionHolds.set(sessionId, set);
     }
+    if (reason === 'restart') this.deferredRestart.delete(set);
     set.add(reason);
   }
 
   private removeSessionHold(sessionId: string, reason: HoldReason): void {
     const set = this.sessionHolds.get(sessionId);
     if (!set) return;
+    if (reason === 'restart') this.deferredRestart.delete(set);
     set.delete(reason);
     if (set.size === 0) this.sessionHolds.delete(sessionId);
   }

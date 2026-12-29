@@ -35,6 +35,7 @@ interface DelegateChainInfo {
 }
 
 export interface DelegateCtx {
+  assignment?: { authority: import('../hub/assignmentRuntime.js').JobAuthority; requestId: string; valid(): boolean };
   cwd: string;
   backend: DelegateBackend;
   /** 续接历史会话时按原后端 id 取回对应后端（切换子代理类型后继续已有对话） */

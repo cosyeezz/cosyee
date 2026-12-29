@@ -12,6 +12,7 @@ export type PromptBlockKind = 'intent' | 'plan';
 
 export type PromptBlockStatus =
   | 'pending'
+  | 'history'
   | 'stale'
   | 'confirmed'
   | 'timeout'
@@ -25,7 +26,8 @@ export type PromptBlockStatus =
 
 export const PROMPT_BLOCK_STATUS_LABEL: Record<PromptBlockStatus, { text: string; variant: BadgeVariant }> = {
   pending: { text: '等你确认', variant: 'accent' },
-  stale: { text: '重启前未确认', variant: 'warn' },
+  history: { text: '历史计划（只读）', variant: 'neutral' },
+  stale: { text: '重启前未确认（只读）', variant: 'neutral' },
   confirmed: { text: '已确认', variant: 'ok' },
   timeout: { text: '超时自动确认', variant: 'neutral' },
   corrected: { text: '已纠正', variant: 'warn' },
@@ -63,21 +65,22 @@ export function PromptBlock({
   blockRef,
 }: PromptBlockProps) {
   const isIntent = kind === 'intent';
-  const pending = status === 'pending' || status === 'stale';
-  const label = PROMPT_BLOCK_STATUS_LABEL[status];
+  const pending = isIntent && status === 'pending';
+  const displayStatus = !isIntent && status === 'pending' ? 'history' : status;
+  const label = PROMPT_BLOCK_STATUS_LABEL[displayStatus];
   const ref = useRef<HTMLElement | null>(null);
   // 流光一圈的时长随周长走，长计划块上光点不至于飞奔（约 260px/s，最少 4.8s）
   const [period, setPeriod] = useState(4.8);
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (!pending || !el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
       const per = 2 * (el.offsetWidth + el.offsetHeight);
       if (per > 0) setPeriod(Math.max(4.8, per / 260));
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [pending]);
   const setRefs = (el: HTMLElement | null) => {
     ref.current = el;
     if (typeof blockRef === 'function') blockRef(el);
@@ -90,9 +93,9 @@ export function PromptBlock({
       style={{ '--beam-period': `${period.toFixed(1)}s` } as CSSProperties}
       aria-label={isIntent ? '意图识别' : '执行计划'}
       data-prompt-block={kind}
-      data-prompt-status={status}
+      data-prompt-status={displayStatus}
       data-tool-use-id={toolUseId}
-      data-prompt-id={promptId}
+      data-prompt-id={isIntent ? promptId : undefined}
     >
       <span className={`cz-beam cz-prompt-block__beam${pending ? ' is-on' : ''}`} aria-hidden="true" />
       <button type="button" className="cz-prompt-block__head" onClick={onToggle} aria-expanded={!folded} disabled={!onToggle}>
@@ -183,9 +186,8 @@ export function resolvePromptStep(
           : undefined
       : undefined;
 
-  if (pendingMatch) {
-    const status: PromptBlockStatus = pendingMatch.kind === 'plan' && pendingMatch.stale ? 'stale' : 'pending';
-    return { kind, status, text, planFilePath, pendingPrompt: pendingMatch };
+  if (pendingMatch?.kind === 'intent') {
+    return { kind, status: 'pending', text, pendingPrompt: pendingMatch };
   }
 
   if (kind === 'intent') {
@@ -216,5 +218,5 @@ export function resolvePromptStep(
     }
     return { kind, status: 'incomplete', text, planFilePath };
   }
-  return { kind, status: opts.turnActive ? 'pending' : 'incomplete', text, planFilePath };
+  return { kind, status: pendingMatch?.kind === 'plan' && pendingMatch.stale ? 'stale' : 'history', text, planFilePath };
 }

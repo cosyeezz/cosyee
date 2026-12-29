@@ -20,7 +20,6 @@ type Entry = {
 
 export interface CardOptions {
   countdown?: () => PromptCountdownSettings;
-  onApproved?: (id: string, auto: boolean) => void;
   onError?: (e: unknown) => void;
 }
 
@@ -56,7 +55,6 @@ export class SessionCards {
       this.drop(id);
       const entry: Entry = { prompt: { ...request, id } };
       this.entries.set(id, entry);
-      if (request.kind === 'plan' && !request.stale) this.reset(entry, this.countdown.planSeconds);
     }
     this.changed();
   }
@@ -88,7 +86,7 @@ export class SessionCards {
 
   private reset(entry: Entry, seconds: number) {
     const p = entry.prompt;
-    if (p.kind === 'question') return;
+    if (p.kind !== 'intent' && p.kind !== 'compact') return;
     p.seconds = seconds;
     if (p.kind !== 'compact') p.paused = false;
     entry.remaining = seconds * 1000;
@@ -97,7 +95,7 @@ export class SessionCards {
 
   private arm(entry: Entry) {
     const p = entry.prompt;
-    if (p.kind === 'question') return;
+    if (p.kind !== 'intent' && p.kind !== 'compact') return;
     clearTimeout(entry.timer);
     entry.timer = undefined;
     p.held = !!p.seconds && (!!entry.held || (p.kind !== 'compact' && !!p.paused));
@@ -108,14 +106,10 @@ export class SessionCards {
     p.deadline = Date.now() + ms;
     entry.timer = setTimeout(() => {
       if (this.entries.get(p.id) !== entry || p.held || entry.replying) return;
-      if (entry.intent || entry.compact) {
-        this.drop(p.id);
-        entry.intent?.({ outcome: 'timeout' });
-        entry.compact?.('check');
-        this.changed();
-      } else {
-        void this.reply(p.id, { kind: 'approve' }, true).catch((error) => this.options.onError?.(error));
-      }
+      this.drop(p.id);
+      entry.intent?.({ outcome: 'timeout' });
+      entry.compact?.('check');
+      this.changed();
     }, ms);
     entry.timer.unref?.();
   }
@@ -123,7 +117,7 @@ export class SessionCards {
   hold(id: string, hold: boolean, manual = false) {
     const entry = this.entries.get(id);
     const p = entry?.prompt;
-    if (!entry || !p || p.kind === 'question' || !p.seconds || entry.replying) return false;
+    if (!entry || !p || (p.kind !== 'intent' && p.kind !== 'compact') || !p.seconds || entry.replying) return false;
     if (p.deadline != null) entry.remaining = Math.max(0, p.deadline - Date.now());
     if (manual && p.kind !== 'compact') p.paused = hold;
     else entry.held = hold;
@@ -134,8 +128,7 @@ export class SessionCards {
 
   retime(id: string, seconds: number) {
     const entry = this.entries.get(id);
-    if (!entry || entry.replying || (entry.prompt.kind !== 'intent'
-      && (entry.prompt.kind !== 'plan' || entry.prompt.stale))) return false;
+    if (!entry || entry.replying || entry.prompt.kind !== 'intent') return false;
     if (!Number.isInteger(seconds) || (seconds !== 0 && (seconds < 10 || seconds > 1800))) return false;
     this.reset(entry, seconds);
     this.changed();
@@ -151,12 +144,12 @@ export class SessionCards {
         && Object.values(reply.answers).every(v => typeof v === 'string'));
       case 'intent': return reply.kind === 'intentConfirm' || (reply.kind === 'intentCorrect' && typeof reply.text === 'string');
       case 'compact': return reply.kind === 'compactChoice' && ['check', 'direct', 'handoff'].includes(reply.choice);
-      case 'plan': return reply.kind === 'approve' || (reply.kind === 'revise' && typeof reply.feedback === 'string');
+      case 'plan': return false;
       default: return false;
     }
   }
 
-  async reply(id: string, reply: PromptReply, auto = false): Promise<ReplyResult> {
+  async reply(id: string, reply: PromptReply): Promise<ReplyResult> {
     const entry = this.entries.get(id);
     if (!entry || entry.replying) return { ok: false, reason: 'stale' };
     const invalid = { ok: false, reason: 'invalid' };
@@ -169,17 +162,12 @@ export class SessionCards {
       if (reply.kind !== 'compactChoice' || !['check', 'direct', 'handoff'].includes(reply.choice)) return invalid;
       entry.compact(reply.choice);
     } else {
-      if (entry.prompt.kind === 'question') {
-        if (reply.kind !== 'skip' && !(reply.kind === 'answer' && reply.answers && typeof reply.answers === 'object'
-          && !Array.isArray(reply.answers) && Object.values(reply.answers).every((v) => typeof v === 'string'))) return invalid;
-      } else if (reply.kind !== 'approve' && !(reply.kind === 'revise' && typeof reply.feedback === 'string')) return invalid;
+      // 计划请求保留在列表中作为阻塞事实，不接受任何类型的答复。
+      if (entry.prompt.kind !== 'question' || (reply.kind !== 'skip' && reply.kind !== 'answer')
+          || !this.accepts(id, reply)) return invalid;
       entry.replying = true;
       try {
-        const result = await this.session.reply(id, reply);
-        if (!result.ok && auto) this.options.onError?.(fault('CONFLICT', '自动批准未被受理'));
-        if (!result.ok && result.reason !== 'stale') return result;
-        if (result.ok && reply.kind === 'approve') this.options.onApproved?.(id, auto);
-        return result;
+        return await this.session.reply(id, reply);
       } finally {
         entry.replying = false;
         if (this.entries.get(id) === entry && !this.session.state().requests.some((r) => r.requestId === id)) {

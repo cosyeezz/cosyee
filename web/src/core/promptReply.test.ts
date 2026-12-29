@@ -20,93 +20,49 @@ describe('createPromptReplyTracker', () => {
     const sent: ClientMsg[] = [];
     let seq = 0;
     const tracker = createPromptReplyTracker((m) => sent.push(m), () => `req-${++seq}`);
-    const onApproveOk = vi.fn();
     const restoreText = vi.fn();
     const flash = vi.fn();
-    const handlers = { currentSessionId: currentSession, onApproveOk, restoreText, flash };
-    return { tracker, sent, handlers, onApproveOk, restoreText, flash };
+    const handlers = { currentSessionId: currentSession, restoreText, flash };
+    return { tracker, sent, handlers, restoreText, flash };
   }
 
-  it('approve 收到 ok 后才触发配置切换，发出时不会提前切换', () => {
-    const { tracker, sent, handlers, onApproveOk, restoreText, flash } = setup();
-    const reqId = tracker.send(SID, 'p1', { kind: 'approve' });
-
-    expect(sent).toEqual([{ t: 'prompt.reply', sessionId: SID, id: 'p1', reqId, reply: { kind: 'approve' } }]);
-    expect(onApproveOk).not.toHaveBeenCalled();
-
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId, ok: true }, handlers);
-    expect(onApproveOk).toHaveBeenCalledWith(SID, true);
+  it('旧回调等待换号后迟到也不能批准、修改或消费请求号', async () => {
+    const { tracker, sent, handlers, restoreText, flash } = setup();
+    let finish!: () => void;
+    const switched = new Promise<void>(resolve => { finish = resolve; });
+    const late = switched.then(() => tracker.send(SID, 'p', { kind: 'approve' }));
+    tracker.disconnect(new Set());
+    finish();
+    expect(await late).toBeUndefined();
+    expect(tracker.send(SID, 'p', { kind: 'revise', feedback: '修改' })).toBeUndefined();
+    expect(sent).toEqual([]);
+    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p', reqId: 'req-1', ok: true }, handlers);
     expect(restoreText).not.toHaveBeenCalled();
     expect(flash).not.toHaveBeenCalled();
+    expect(tracker.send(SID, 'q', { kind: 'skip' })).toBe('req-1');
   });
 
-  it('approve 收到 stale：不切配置，只给失效提示', () => {
-    const { tracker, handlers, onApproveOk, restoreText, flash } = setup();
-    const reqId = tracker.send(SID, 'p1', { kind: 'approve' });
-
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId, ok: false, reason: 'stale' }, handlers);
-    expect(onApproveOk).not.toHaveBeenCalled();
-    expect(restoreText).not.toHaveBeenCalled();
-    expect(flash).toHaveBeenCalledWith('这个请求已失效');
-  });
-
-  it('revise 收到 stale：把修改意见放回输入框并提示', () => {
-    const { tracker, handlers, onApproveOk, restoreText, flash } = setup();
-    const reqId = tracker.send(SID, 'p1', { kind: 'revise', feedback: '第二步改成增量更新' });
-
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId, ok: false, reason: 'stale' }, handlers);
-    expect(onApproveOk).not.toHaveBeenCalled();
-    expect(restoreText).toHaveBeenCalledWith(SID, '第二步改成增量更新');
-    expect(flash).toHaveBeenCalledWith('这个请求已失效，内容已放回输入框');
-  });
-
-  it('answer 收到 stale：把回答内容放回输入框并提示', () => {
-    const { tracker, handlers, restoreText, flash } = setup();
-    const reqId = tracker.send(SID, 'q1', { kind: 'answer', answers: { '端口？': '8080' } });
-
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'q1', reqId, ok: false, reason: 'stale' }, handlers);
-    expect(restoreText).toHaveBeenCalledWith(SID, '8080');
-    expect(flash).toHaveBeenCalledWith('这个请求已失效，内容已放回输入框');
-  });
-
-  it('已切走会话时：stale 不干扰当前会话输入框；approve ok 标记 isCurrent=false', () => {
-    let cur: string | null = SID;
-    const { tracker, handlers, onApproveOk, restoreText, flash } = setup(() => cur);
-    const reqRevise = tracker.send(SID, 'p1', { kind: 'revise', feedback: '旧会话意见' });
-    const reqApprove = tracker.send(SID, 'p2', { kind: 'approve' });
-
-    cur = OTHER_SID;
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId: reqRevise, ok: false, reason: 'stale' }, handlers);
-    expect(restoreText.mock.calls).toEqual([[SID, '旧会话意见']]);
-    expect(flash).not.toHaveBeenCalled();
-
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p2', reqId: reqApprove, ok: true }, handlers);
-    expect(onApproveOk).toHaveBeenCalledWith(SID, false);
-  });
-
-  it('并行请求收到错会话或错问题编号时不消费，正确回执只生效一次', () => {
-    const { tracker, handlers, onApproveOk, restoreText } = setup();
-    const a = tracker.send(SID, 'a', { kind: 'approve' });
-    const b = tracker.send(SID, 'b', { kind: 'revise', feedback: '改' });
+  it('意图确认成功只消费一次；并行问答忽略错会话、错编号、未知及重复回执', () => {
+    const { tracker, sent, handlers, restoreText, flash } = setup();
+    const a = tracker.send(SID, 'a', { kind: 'intentConfirm' })!;
+    const b = tracker.send(SID, 'b', { kind: 'answer', answers: { '端口？': '8080' } })!;
+    expect(sent).toHaveLength(2);
     const ok = { t: 'prompt.reply.result', sessionId: SID, id: 'a', reqId: a, ok: true } as const;
     const stale = { ...ok, id: 'b', reqId: b, ok: false, reason: 'stale' } as const;
-    tracker.handleResult({ ...ok, id: 'b' }, handlers);
-    tracker.handleResult({ ...stale, sessionId: 'other' }, handlers);
-    expect(onApproveOk).not.toHaveBeenCalled();
-    for (const msg of [stale, ok, stale, ok]) tracker.handleResult(msg, handlers);
-    expect(onApproveOk.mock.calls).toEqual([[SID, true]]);
-    expect(restoreText.mock.calls).toEqual([[SID, '改']]);
+    tracker.handleResult({ ...stale, reqId: 'unknown' }, handlers);
+    tracker.handleResult({ ...stale, id: 'a' }, handlers);
+    tracker.handleResult({ ...stale, sessionId: OTHER_SID }, handlers);
+    expect(restoreText).not.toHaveBeenCalled();
+    for (const msg of [ok, stale, { ...stale, id: 'a', reqId: a }, stale]) tracker.handleResult(msg, handlers);
+    expect(restoreText.mock.calls).toEqual([[SID, '8080']]);
+    expect(flash.mock.calls).toEqual([['这个请求已失效，内容已放回输入框']]);
   });
 
-  it('未知或重复 reqId 的回执被忽略', () => {
-    const { tracker, handlers, onApproveOk, flash } = setup();
-    const reqId = tracker.send(SID, 'p1', { kind: 'approve' });
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId: 'other', ok: true }, handlers);
-    expect(onApproveOk).not.toHaveBeenCalled();
-
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId, ok: true }, handlers);
-    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId, ok: false, reason: 'stale' }, handlers);
-    expect(onApproveOk).toHaveBeenCalledTimes(1);
+  it('切走后失效的意图纠正只恢复到原会话，不打扰当前会话', () => {
+    const { tracker, handlers, restoreText, flash } = setup(() => OTHER_SID);
+    const reqId = tracker.send(SID, 'i', { kind: 'intentCorrect', text: '旧会话意见' })!;
+    tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'i', reqId, ok: false, reason: 'stale' }, handlers);
+    expect(restoreText.mock.calls).toEqual([[SID, '旧会话意见']]);
     expect(flash).not.toHaveBeenCalled();
   });
 });

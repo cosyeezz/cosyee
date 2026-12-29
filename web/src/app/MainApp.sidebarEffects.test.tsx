@@ -38,6 +38,9 @@ vi.mock('../ui/evolve/EvolvePanel', () => ({ EvolvePanel: vi.fn(({ focusTarget, 
 )) }));
 
 // 只挂载主会话列，保留真实的 MainApp → Composer → UsageMeter 和账号快照订阅。
+// 这些用例专测调试外壳，不依赖主界面的默认模式。
+vi.mock('../core/hubMode', () => ({ useHubMode: () => ({ mode: 'work', exitDebug: () => {} }) }));
+
 vi.mock('../ui/layout/AppShell', () => ({ AppShell: vi.fn(({ main }: AppShellProps) => main) }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -482,11 +485,13 @@ describe('主会话轮末额度', () => {
     ]);
   });
 
-  it.each(['计划', '意图', '草图', '拒发'])('同批引用附带内容：%s', async mode => {
+  it.each(['意图', '草图', '拒发'])('同批引用附带内容：%s', async mode => {
     const { editor, props } = await editing();
-    if (mode === '计划' || mode === '意图') {
-      await emit({ t: 'prompts', sessionId: 's1', items: [mode === '计划' ? { kind: 'plan', id: 'p', plan: '步骤', at }
-        : { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at }] });
+    if (mode === '意图') {
+      await emit({ t: 'prompts', sessionId: 's1', items: [
+        { kind: 'plan', id: 'old', plan: '旧计划', at },
+        { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at },
+      ] });
     }
     if (mode === '草图') (await import('../ui/sketch/sketchEdits')).saveEdit('s1', 'hash', '旧图', '新图', null);
     act(() => props().onRestoreQuotes!([{ quote: '引用', reply: '回复' }]));
@@ -505,8 +510,7 @@ describe('主会话轮末额度', () => {
       expect(sends()[0].text).toContain('新图');
     } else {
       const replies = vi.mocked(socket.send).mock.calls.map(([m]) => m).filter(m => m.t === 'prompt.reply');
-      expect(replies.map(m => m.reply)).toEqual([first, '第二条'].map(text => mode === '计划'
-        ? { kind: 'revise', feedback: text } : { kind: 'intentCorrect', text }));
+      expect(replies.map(m => [m.id, m.reply])).toEqual([first, '第二条'].map(text => ['p', { kind: 'intentCorrect', text }]));
       expect(sends()).toHaveLength(0);
     }
   });
@@ -1117,14 +1121,14 @@ describe('主会话轮末额度', () => {
     expect(editorText()).toBe('');
   });
 
-  it.each(['计划修改', '意图纠正'])('恢复原文归属：切换后提交%s，失效回执只恢复到原会话', async path => {
+  it('恢复原文归属：切换后提交意图纠正，失效回执只恢复到原会话', async () => {
     const { editor } = await editing();
-    const plan = path === '计划修改';
-    await emit({ t: 'prompts', sessionId: 's1', items: [plan ? { kind: 'plan', id: 'p', plan: '步骤', at }
-      : { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at }] });
+    await emit({ t: 'prompts', sessionId: 's1', items: [
+      { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at },
+    ] });
     act(() => { side().onSelectSession('s2'); editor().submit(); });
     const sent = vi.mocked(socket.send).mock.calls.map(([m]) => m).find(m => m.t === 'prompt.reply');
-    expect(sent).toMatchObject({ sessionId: 's1', id: 'p', reply: plan ? { kind: 'revise', feedback: '原稿' } : { kind: 'intentCorrect', text: '原稿' } });
+    expect(sent).toMatchObject({ sessionId: 's1', id: 'p', reply: { kind: 'intentCorrect', text: '原稿' } });
     await emit({ t: 'prompt.reply.result', sessionId: 's1', id: 'p', reqId: sent!.reqId, ok: false, reason: 'stale' });
     expect(editorText()).toBe('');
     await act(async () => side().onSelectSession('s1'));
@@ -1251,24 +1255,25 @@ describe('主会话轮末额度', () => {
     expect(host.textContent).toContain('已分支出新会话，见侧栏');
   });
 
-  it.each([false, true])('防线：计划交接晚到不抢选择，打开交接会话沿用原配置，切回：%s', async back => {
-    const { props } = await editing();
-    await emit({ t: 'prompts', sessionId: 's1', items: [{ kind: 'plan', id: 'p', plan: '步骤', at }] },
-      { t: 'session.config', sessionId: 's1', config: { model: 'opus', effort: 'high' } });
-    let finish!: () => void;
-    const handoff = vi.spyOn(api, 'planHandoff').mockImplementationOnce(() => new Promise(resolve => {
-      finish = () => resolve({ sessionId: 'child', cwd: session.cwd });
-    }));
+  it.each([false, true])('旧计划只读：不改输入路由，不换号、不交接、不计时，stale=%s', async stale => {
+    const { editor, props } = await editing();
+    const handoff = vi.spyOn(api, 'planHandoff');
+    const switchAccount = vi.spyOn(api, 'switchSessionAccount');
+    const countdown = vi.spyOn(api, 'setPromptCountdown');
+    await emit({ t: 'prompts', sessionId: 's1', items: [
+      { kind: 'plan', id: 'p', plan: '旧计划', at, stale, seconds: 10, deadline: Date.now() + 10000, held: true },
+    ] });
     await act(async () => { await vi.dynamicImportSettled(); });
-    await act(async () => host.querySelector<HTMLButtonElement>('button[title*="在新会话里按计划执行"]')!.click());
-    expect(handoff).toHaveBeenCalledTimes(1);
-    await select('s2');
-    if (back) await select('s1');
-    await act(async () => finish());
-    expect(side().currentSessionId).toBe(back ? 's1' : 's2');
-    expect(host.textContent).toContain('已交接到新会话，见侧栏');
-    await act(async () => side().onSelectSession('child'));
-    expect(props().config).toMatchObject({ model: 'opus', effort: 'high', permissionMode: 'auto' });
+    await tick(11000);
+    expect(host.querySelector('.cz-prompt-bar')).toBeNull();
+    expect(props().planReview).toBe(false);
+    expect(props().placeholder).toBeUndefined();
+    act(() => editor().submit());
+    expect(sends().map(m => m.text)).toEqual(['原稿']);
+    expect(vi.mocked(socket.send).mock.calls.some(([m]) => m.t.startsWith('prompt.'))).toBe(false);
+    expect(handoff).not.toHaveBeenCalled();
+    expect(switchAccount).not.toHaveBeenCalled();
+    expect(countdown).not.toHaveBeenCalled();
   });
 
   it('防线：切走同批从首条消息分支不能抢走选择', async () => {

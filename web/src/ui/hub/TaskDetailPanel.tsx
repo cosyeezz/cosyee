@@ -1,7 +1,7 @@
 // 多会话任务详情：进度（块）/ 架构（模块图 + 修订）/ 成员（谁在做什么 + 消息）。执行过程默认收起。
 import { useEffect, useState } from 'react';
 import { Icon } from '../icons/Icon';
-import { Badge, Button, GhostButton, IconButton, SegmentedControl, StatusDot } from '../kit';
+import { Badge, Button, IconButton, SegmentedControl, StatusDot } from '../kit';
 import { BlockList } from './BlockList';
 import { ModuleMap } from './ModuleMap';
 import { StageRail } from './StageRail';
@@ -73,10 +73,9 @@ export interface TaskDetailPanelProps {
   tabRequest?: { tab?: TaskTab; seq: number };
   onBack: () => void;
   onReply?: () => void;
-  onOpenSession?: (itemId: number) => void;
 }
 
-export function TaskDetailPanel({ item, tabRequest, onBack, onReply, onOpenSession }: TaskDetailPanelProps) {
+export function TaskDetailPanel({ item, tabRequest, onBack, onReply }: TaskDetailPanelProps) {
   const [tab, setTab] = useState<TaskTab>(tabRequest?.tab ?? 'progress');
   useEffect(() => {
     if (tabRequest?.tab) setTab(tabRequest.tab);
@@ -125,7 +124,6 @@ export function TaskDetailPanel({ item, tabRequest, onBack, onReply, onOpenSessi
         </div>
       )}
       <div className="cz-hub-detail__foot">
-        <GhostButton disabled={!onOpenSession} onClick={() => onOpenSession?.(item.id)}><Icon name="open-external" size={13} /> 在工作台打开</GhostButton>
         <span className="cz-hub-grow" />
         <Button size="sm" disabled={!onReply} onClick={onReply}>回复这个任务</Button>
       </div>

@@ -8,16 +8,18 @@ import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
 import { accountStore } from '../core/accounts';
 import { MainApp } from './MainApp';
 
+import * as hubMode from '../core/hubMode';
 import * as rowMenu from '../ui/sidebar/SessionRowMenu';
 
 // 默认只挂载主会话列，计数用例同时挂载真实侧栏。
 let showSidebar = false;
 const shell = vi.hoisted(() => ({} as {
+  lead: ReactNode;
   onNewSession: () => void;
   sidebar: ReactElement<{ onSelectSession: (id: string) => void }>;
 }));
 vi.mock('../ui/layout/AppShell', () => ({
-  AppShell: (props: { main: ReactNode } & typeof shell) => { Object.assign(shell, props); return showSidebar ? <>{props.sidebar}{props.main}</> : props.main; },
+  AppShell: (props: { main: ReactNode } & typeof shell) => { Object.assign(shell, props); return <>{props.lead}{showSidebar && props.sidebar}{props.main}</>; },
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -75,6 +77,7 @@ async function open(from: 'list' | 'pin' = 'list', last = '/api/bootstrap') {
   const pin = from === 'pin' ? [pinned] : [];
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url === last) await held;
+    if (url === '/api/hub') return Response.json({ revision: 1, items: [], flow: [], workspaces: [] });
     if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', defaults: { model: 'sonnet', effort: 'medium' }, lastDraftEngine: 'codex', lastDraftAccounts: lastAccounts, engineConfigs: remembered });
     if (url === '/api/workspaces') return Response.json({ current: session.cwd, list: [{ path: session.cwd, name: 'mock' }] });
     if (url.startsWith('/api/sessions?')) return Response.json(sessions);
@@ -96,6 +99,8 @@ async function open(from: 'list' | 'pin' = 'list', last = '/api/bootstrap') {
 }
 
 beforeEach(() => {
+  // 旧会话测试专测调试外壳；G1 用例恢复真实入口。
+  vi.spyOn(hubMode, 'useHubMode').mockReturnValue({ mode: 'work', exitDebug: vi.fn(), enterDebug: undefined });
   showSidebar = false;
   localStorage.clear();
   models = null;
@@ -123,6 +128,107 @@ afterEach(() => {
   localStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+vi.mock('../ui/manage/ManagePanel', () => ({
+  default: ({ onEnterDebug, onClose }: { onEnterDebug?: () => void; onClose: () => void }) => (
+    <button data-settings-debug disabled={!onEnterDebug} onClick={() => { onClose(); onEnterDebug?.(); }}>打开调试模式</button>
+  ),
+}));
+
+it('G1：旧链接、事件和快捷键不切换；设置进、退出回管家并保留原输入', async () => {
+  vi.mocked(hubMode.useHubMode).mockRestore();
+  const previous = location.href;
+  try {
+    history.replaceState(null, '', '/?mode=work&debug=1#work');
+    localStorage.setItem('cz-mode', 'work');
+    await open();
+    const hub = host.querySelector<HTMLElement>('.cz-hub')!;
+    const field = hub.querySelector<HTMLTextAreaElement>('textarea[aria-label="交代一件事"]')!;
+    expect(field.disabled).toBe(false);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '未发送');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      window.dispatchEvent(new CustomEvent('cosyee:mode', { detail: { mode: 'work' } }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, shiftKey: true, key: 'D' }));
+    });
+    expect(hub.style.display).not.toBe('none');
+    expect(host.querySelector('[data-settings-debug]')).toBeNull();
+    expect(editor()).toBeNull();
+    await act(async () => hub.querySelector<HTMLButtonElement>('button[aria-label="管理账号、代理节点和虚拟机"]')!.click());
+    await flush();
+    expect(editor()).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-debug]')!.click());
+    expect(hub.style.display).toBe('none');
+    const exit = Array.from(host.querySelectorAll('button')).find(b => b.textContent === '退出调试模式');
+    await act(async () => exit!.click());
+    expect(host.querySelector('.cz-hub')).toBe(hub);
+    expect(hub.style.display).not.toBe('none');
+    expect(field.value).toBe('未发送');
+    expect(sent()).toHaveLength(0);
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).startsWith('/api/hub/'))).toBe(false);
+  } finally { history.replaceState(null, '', previous); }
+});
+
+it.each([false, true])('G1 桌面：旧标题栏抢点和迟到事件不能绕过设置，带标记=%s', async marked => {
+  vi.mocked(hubMode.useHubMode).mockRestore();
+  const html = document.documentElement;
+  const previous = html.dataset.cosyeeTitlebar;
+  const bar = document.createElement('cosyee-titlebar');
+  const shadow = bar.attachShadow({ mode: 'open' });
+  shadow.innerHTML = '<div class="bar"><button id="m">菜单</button><span class="brand">Cosyee</span><button id="c">服务器</button></div>';
+  const menu = shadow.getElementById('m');
+  const servers = shadow.getElementById('c')!;
+  const legacy = document.createElement('div');
+  legacy.id = 'hubmode';
+  legacy.innerHTML = '<button data-m="work">工作台</button>';
+  const request = (mode: 'work' | 'hub') => {
+    window.dispatchEvent(new CustomEvent('cosyee:mode', { detail: { mode, x: 32, y: 12 } }));
+  };
+  const click = vi.fn(() => request('work'));
+  legacy.querySelector('button')!.onclick = click;
+  try {
+    if (marked) html.dataset.cosyeeTitlebar = '1';
+    else delete html.dataset.cosyeeTitlebar;
+    servers.before(legacy);
+    document.body.append(bar);
+    await open();
+    const hub = host.querySelector<HTMLElement>('.cz-hub')!;
+    const exit = () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === '退出调试模式');
+    const expectHub = () => {
+      expect(host.querySelector('.cz-hub')).toBe(hub);
+      expect(hub.style.display).not.toBe('none');
+      expect(exit()).toBeUndefined();
+    };
+    expect(legacy.isConnected).toBe(false);
+    await act(async () => {
+      // 旧壳重新插入按钮，在 MutationObserver 清理前同步点击。
+      servers.before(legacy);
+      legacy.querySelector('button')!.click();
+    });
+    expect(click).toHaveBeenCalledOnce();
+    expect(shadow.getElementById('hubmode')).toBeNull();
+    expect(shadow.getElementById('m')).toBe(menu);
+    expect(shadow.getElementById('c')).toBe(servers);
+    expectHub();
+    expect(host.querySelector('[data-settings-debug]')).toBeNull();
+    await act(async () => hub.querySelector<HTMLButtonElement>('button[aria-label="管理账号、代理节点和虚拟机"]')!.click());
+    await flush();
+    await act(async () => request('work'));
+    expectHub();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-debug]')!.click());
+    expect(exit()).toBeDefined();
+    await act(async () => request('hub'));
+    expect(hub.style.display).toBe('none');
+    await act(async () => exit()!.click());
+    await act(async () => request('work'));
+    expectHub();
+    expect(sent()).toHaveLength(0);
+  } finally {
+    bar.remove();
+    if (previous === undefined) delete html.dataset.cosyeeTitlebar;
+    else html.dataset.cosyeeTitlebar = previous;
+  }
 });
 
 it('千行：相同改名分别经目录和置顶重拉、按条推送，比较请求和实际行渲染', async () => {

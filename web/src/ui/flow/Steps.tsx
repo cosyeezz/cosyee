@@ -173,7 +173,7 @@ const PromptStepBlock = memo(function PromptStepBlock({
     planBrief: flowMeta.planBrief,
     turnActive,
   });
-  const pending = resolved.status === 'pending' || resolved.status === 'stale';
+  const pending = resolved.kind === 'intent' && resolved.status === 'pending';
   const [userFolded, setUserFolded] = useState<boolean | null>(reveal ? false : null);
   useLayoutEffect(() => {
     if (reveal?.id === step.id) setUserFolded(false);

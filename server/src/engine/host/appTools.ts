@@ -6,8 +6,9 @@ import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
 import { sessionSendOkText } from '../../collab/sessionMsg.js';
 import { resolveSecretRequest, vaultTools } from '../../vault/mcp.js';
 import { EngineFault, fault, type AccountGate, type CosyeeToolCall, type CosyeeToolResult, type HostServices,
-  type ResourceRequest, type ResourceResolver } from '../contract.js';
+  type CosyeeToolSpec, type ResourceRequest, type ResourceResolver } from '../contract.js';
 import type { SessionCards } from '../consumers/cards.js';
+import { bridgeId } from '../resources/catalog.js';
 import { createResourceResolver } from '../resources/application.js';
 import { toolAllowed } from '../resources/tools.js';
 import { RuntimeGate } from '../runtime/gate.js';
@@ -21,7 +22,70 @@ import { readToolOverrides, type ToolOverridesSnapshot } from '../../delegate/te
 import { documentText, searchText, searchTool } from '../../capabilities/bridge.js';
 import type { Operation } from '../../capabilities/activity.js';
 
+import type { RunnerIdentity } from './localTypes.js';
+
+export function runnerTools(identity: RunnerIdentity | undefined, current: () => boolean) {
+  function denied(): never { throw fault('SESSION_CLOSED', '无法核实主会话身份'); }
+  if (!identity) denied();
+  if (identity.kind === 'ordinary') {
+    let valid = true;
+    const check = () => {
+      try { if (valid && current() && identity.current() === true) return true; }
+      catch { /* 缺少身份回查或归属不可读，不能按普通会话继续。 */ }
+      return valid = false;
+    };
+    if (!check()) denied();
+    return { check, hub: undefined, owner: undefined };
+  }
+  if (!current() || identity.kind !== 'owner' || identity.retired?.aborted !== false) denied();
+  const registry = identity.registry;
+  let active: AppHubTools | undefined;
+  const check = () => current() && registry === identity.registry && !identity.retired.aborted;
+  const hub: AppHubTools = Object.freeze<AppHubTools>({
+    definitions: id => check() ? active?.definitions(id) ?? [] : [],
+    authorize: ref => check() ? active?.authorize(ref) : undefined,
+  });
+  return { check, hub, owner: { identity, registry, check,
+    bind(tools: AppHubTools) {
+      if (!check() || active) denied();
+      active = tools;
+      return () => { if (active === tools) active = undefined; };
+    },
+  } };
+}
+
+export interface AssignmentInput {
+  jobs: import('../../delegate/jobs.js').DelegateJobs;
+  ctx: import('../../delegate/jobTypes.js').DelegateCtx;
+}
+
+export interface AppHubTools {
+  /** 仅登记给管家主会话。撤权返回空清单，不回退普通资源。 */
+  definitions(sessionId: string): readonly CosyeeToolSpec[];
+  /** 由宿主核实原调用来自主会话，绑定原任务版本和稳定操作号。驱动编号仅供查证。 */
+  authorize(ref: { sessionId: string; accountId: string; turnId: string; toolUseId: string; name: string }): {
+    authorizedMain: true;
+    operationId: string;
+    execute(args: CosyeeToolCall['args'], signal: AbortSignal, input?: AssignmentInput): CosyeeToolResult | Promise<CosyeeToolResult>;
+  } | undefined;
+}
+
+const hubName = /^(?:hub_[a-zA-Z0-9_]+|delegate(?:_send|_result|_stop)?)$/;
+const hubIdentity = new Set(['sessionId', 'accountId', 'taskId', 'revision', 'role', 'authorizedMain', 'operationId',
+  'turnId', 'toolUseId', 'subagent', 'handledLetterId', 'workspaceId']);
+
+// 角色工具只使用封闭对象、数组和标量。逐层拒绝夹带的身份字段，业务值由角色端校验。
+function hubFields(value: unknown, schema: unknown): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  if (Array.isArray(value)) return 'items' in schema && value.every(item => hubFields(item, schema.items));
+  if (value === null || typeof value !== 'object') return true;
+  if (Object.getPrototypeOf(value) !== Object.prototype || !('properties' in schema)) return false;
+  const props = schema.properties as Record<string, unknown>;
+  return !!props && Object.entries(value).every(([key, item]) => !hubIdentity.has(key) && Object.hasOwn(props, key) && hubFields(item, props[key]));
+}
+
 export interface AppToolContext {
+  hub?: AppHubTools;
   engine: MainEngineId;
   init: RunnerInit & { capabilities?: import('../../capabilities/session.js').CapabilitySession };
   accountId: string;
@@ -113,20 +177,21 @@ function decision(init: RunnerInit, args: CosyeeToolCall['args']) {
 
 export function createAppTools(options: AppToolOptions = {}) {
   const gate = options.gate ?? new RuntimeGate();
-  type Entry = { context: AppToolContext; stop: AbortController; request?: ResourceRequest; checklist: boolean;
+  type Entry = { execution?: ReturnType<typeof runnerTools>; context: AppToolContext; hub?: AppHubTools; stop: AbortController; request?: ResourceRequest; checklist: boolean;
     enabled?: Set<string>; only?: string[]; tools?: EngineTools; resolving?: ResourceRequest;
     /** 进程/会话内冻结的 tools.json 覆盖与来源标记：首次解析读一次，会话中途改文件不破坏提示词缓存也不重复上报 */
     toolOverrides?: ToolOverridesSnapshot;
     accountId: string; engine: AppToolContext['engine']; cwd: string; dir?: string | null };
   const sessions = new Map<string, Entry>();
-  function register(context: AppToolContext) {
+  function register(context: AppToolContext, execution?: ReturnType<typeof runnerTools>) {
+    if (execution && (!execution.check() || context.hub !== execution.hub)) throw fault('SESSION_CLOSED', '主会话已失效');
     const { init, engine, accountId } = context;
     const id = init.sessionId;
     if (!id.trim() || !accountId.trim() || !init.cwd.trim() || (init.account && init.account.id !== accountId)) {
       throw fault('INVALID_ARGUMENT', '会话或账号归属不符');
     }
     if (sessions.has(id)) throw fault('CONFLICT', '会话已登记');
-    const entry: Entry = { context, engine, accountId, cwd: init.cwd, dir: init.account?.dir,
+    const entry: Entry = { execution, context, hub: context.hub, engine, accountId, cwd: init.cwd, dir: init.account?.dir,
       stop: new AbortController(), checklist: false };
     sessions.set(id, entry);
     return () => {
@@ -141,7 +206,8 @@ export function createAppTools(options: AppToolOptions = {}) {
     const entry = id && sessions.get(id);
     if (!entry) throw fault('SESSION_CLOSED', '会话未登记');
     const { init, accountId, engine } = entry.context;
-    if (init.sessionId !== id || accountId !== entry.accountId || engine !== entry.engine || init.cwd !== entry.cwd ||
+    if (entry.execution && !entry.execution.check()) throw fault('SESSION_CLOSED', '主会话已失效');
+    if (entry.context.hub !== entry.hub || init.sessionId !== id || accountId !== entry.accountId || engine !== entry.engine || init.cwd !== entry.cwd ||
       init.account?.dir !== entry.dir || (init.account && init.account.id !== accountId)) {
       throw fault('SESSION_CLOSED', '会话归属已变更');
     }
@@ -165,16 +231,25 @@ export function createAppTools(options: AppToolOptions = {}) {
         policy: { ...r.policy, tools: { ...r.policy?.tools, unattended: true } }, prompt: () => '' };
     }
     const entry = owner(r.sessionId);
-    const overrides = r.spec.persistence === 'ephemeral' || r.spec.origin.source !== 'user' ? undefined : (entry.toolOverrides ??= readToolOverrides());
-    const local = appResources(entry.context, r, !!options.recall, overrides);
+    const hub = entry.hub;
+    if (hub && (engineTools(entry.engine).route !== 'sdk' || r.spec.persistence !== 'durable')) {
+      throw fault('UNSUPPORTED', '管家工具仅支持持久主会话');
+    }
+    const overrides = hub || r.spec.persistence === 'ephemeral' || r.spec.origin.source !== 'user' ? undefined : (entry.toolOverrides ??= readToolOverrides());
+    const local = appResources(hub ? { ...entry.context, hubRoleTools: id => hub.definitions(id) ?? [] } : entry.context,
+      r, !!options.recall, overrides);
     const defs = staged.get(r);
     const caps = entry.context.init.capabilities;
-    if (caps && entry.resolving === r && r.spec.persistence === 'durable') {
+    if (!hub && caps && entry.resolving === r && r.spec.persistence === 'durable') {
       caps.offer(local.definitions, local.pluginDir ?? undefined);
       local.definitions = local.definitions.filter(d => caps.toolMode(d.name) !== 'disabled');
     }
     if (!defs) return local;
-    defs.push(...local.definitions.map(hostedDefinition));
+    defs.push(...local.definitions.map((spec): ToolDefinition => {
+      if (!hub) return hostedDefinition(spec);
+      if (!hubName.test(spec.name)) throw fault('INVALID_ARGUMENT', '管家工具名称无效');
+      return { ...spec, source: 'cosyee', mode: 'resident', permission: 'write', mainOnly: true };
+    }));
     const registrations = hostRegistrations(scope(entry), claudeSdk, defs, local.policy.tools ?? {}, local.policy.mcp?.remove);
     return { ...local, definitions: registrations.flatMap(t => t.definition ? [t.definition] : []) };
   });
@@ -230,13 +305,13 @@ export function createAppTools(options: AppToolOptions = {}) {
         const previous = { request: entry.request, enabled: entry.enabled, only: entry.only };
         entry.request = request;
         entry.enabled = new Set(result.resources.cosyeeTools.map(tool => tool.name));
-        entry.only = [...entry.enabled];
+        entry.only = entry.hub ? [...entry.enabled].map(bridgeId) : [...entry.enabled];
         try {
           if (defs) {
             if (entry.tools) entry.tools.replaceDefinitions(defs);
             else entry.tools = sessionTools(entry, defs);
           }
-          if (request.spec.persistence === 'durable') entry.context.init.capabilities?.boot(
+          if (!entry.hub && request.spec.persistence === 'durable') entry.context.init.capabilities?.boot(
             [...entry.enabled], result.resources.skills.map(skill => skill.name));
         } catch (error) {
           Object.assign(entry, previous);
@@ -251,7 +326,7 @@ export function createAppTools(options: AppToolOptions = {}) {
   };
   const api: HostServices['api'] = async id => {
     const entry = owner(id);
-    if (!entry.request || entry.request.spec.persistence === 'ephemeral') throw fault('UNSUPPORTED', '会话未启用技能接口');
+    if (entry.hub || !entry.request || entry.request.spec.persistence === 'ephemeral') throw fault('UNSUPPORTED', '会话未启用技能接口');
     const env = entry.context.init.extraEnv?.();
     if (env?.COSYEE_SESSION_ID !== undefined && env.COSYEE_SESSION_ID !== id) throw fault('SESSION_CLOSED', '接口归属不符');
     if (!env?.COSYEE_API_URL || !env.COSYEE_AGENT_TOKEN) throw fault('UNSUPPORTED', '未配置技能接口');
@@ -261,8 +336,9 @@ export function createAppTools(options: AppToolOptions = {}) {
     const { context: c, request } = entry;
     const { init } = c;
     const { sessionId, args, name, toolUseId } = call;
+    const disable = liveDeny(c);
     if (!request || !entry.enabled?.has(name) ||
-      !toolAllowed({ disable: liveDeny(c) }, name)) throw fault('UNSUPPORTED', '工具未启用');
+      !toolAllowed({ disable }, name)) throw fault('UNSUPPORTED', '工具未启用');
     // 所有到达原宿主分发点的写操作都执行同一检查，不能只依赖驱动的类别门禁。
     const permission = hostedPermission(name);
     if (permission && !permittedInMode(mode(entry), permission)) throw fault('UNSUPPORTED', '计划模式禁止写操作');
@@ -270,6 +346,25 @@ export function createAppTools(options: AppToolOptions = {}) {
       return text(`${name} 只能在主会话调用，不能在子代理中调用。`, true);
     }
     if (signal.aborted) throw cancelled();
+    if (entry.hub || /^hub_[a-zA-Z0-9_]+$/.test(name)) {
+      const { hub } = entry;
+      const turnId = call.turnId;
+      if (!hub || !hubName.test(name) || call.subagent !== false || !turnId?.trim() || !toolUseId?.trim() ||
+          !permittedInMode(mode(entry), 'write') || !toolAllowed({ disable }, bridgeId(name))) {
+        throw fault('UNSUPPORTED', '管家工具未授权');
+      }
+      const spec = hub.definitions(sessionId)?.find(t => t.name === name);
+      if (!spec || !args || Array.isArray(args) || typeof args !== 'object' || !hubFields(args, spec.inputSchema)) {
+        throw fault('UNSUPPORTED', '管家工具或参数无效');
+      }
+      const grant = hub.authorize({ sessionId, accountId: entry.accountId, turnId, toolUseId, name });
+      if (grant?.authorizedMain !== true || !grant.operationId?.trim()) throw fault('UNSUPPORTED', '无法核实管家调用');
+      if (name.startsWith('delegate')) {
+        if (!init.delegateJobs || request.policy?.readOnly) throw fault('UNSUPPORTED', '未绑定原委派实例');
+        return grant.execute(args, signal, { jobs: init.delegateJobs, ctx: appDelegateContext(init, c.config?.() ?? init.config) });
+      }
+      return grant.execute(args, signal);
+    }
     switch (name) {
       case searchTool.name:
         if (!init.capabilities || call.subagent) break;
@@ -332,7 +427,7 @@ export function createAppTools(options: AppToolOptions = {}) {
   }
   function run(entry: Entry, call: CosyeeToolCall, signal: AbortSignal) {
     const caps = entry.context.init.capabilities;
-    if (!caps) return dispatch(entry, call, signal);
+    if (entry.hub || !caps) return dispatch(entry, call, signal);
     if (call.name === searchTool.name || call.name === 'Skill') {
       if (!caps.permitsTool(call.name)) throw fault('UNSUPPORTED', '入口未启用');
       return dispatch(entry, call, signal);
@@ -341,10 +436,15 @@ export function createAppTools(options: AppToolOptions = {}) {
   }
   const callTool: HostServices['callTool'] = async (call, o) => {
     const entry = owner(call.sessionId);
+    if (entry.hub) {
+      const name = call.name.replace(/^mcp__cosyee__/, '');
+      if (!hubName.test(name)) throw fault('UNSUPPORTED', '管家会话不提供此工具');
+      call = { ...call, name };
+    }
     if (engineTools(entry.engine).route === 'sdk') {
       if (!entry.tools || !entry.enabled?.has(call.name)) throw fault('UNSUPPORTED', '工具未启用');
       return entry.tools.invoke<CosyeeToolResult>({
-        id: canonicalCosyeeToolName(call.name), toolUseId: call.toolUseId, turnId: call.turnId, signal: o?.signal, subagent: call.subagent,
+        id: entry.hub ? bridgeId(call.name) : canonicalCosyeeToolName(call.name), toolUseId: call.toolUseId, turnId: call.turnId, signal: o?.signal, subagent: call.subagent,
       }, signal => execute(entry, call, signal));
     }
     const signal = o?.signal ? AbortSignal.any([entry.stop.signal, o.signal]) : entry.stop.signal;

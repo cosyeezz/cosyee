@@ -147,6 +147,19 @@ function delivered(withCwd = true) {
   return { h, handoffs, mailbox, record, child, messageId, enqueue };
 }
 
+it('受控遗留交接恢复在占用 wrap-up、活动表和 flow 前退出，不普通签收', () => {
+  const { h } = delivered();
+  const jobs = h.manager['jobsFor'](SID);
+  vi.spyOn(jobs, 'controlled', 'get').mockReturnValue(true);
+  const begin = vi.spyOn(jobs, 'beginWrapUp'), ack = vi.spyOn(jobs, 'ackNotification');
+  const take = vi.spyOn(h.manager.coordinator, 'takeFlow');
+  h.manager.handoffs.recoverSaved();
+  expect(begin).not.toHaveBeenCalled();
+  expect(h.manager.handoffs.active.has(SID)).toBe(false);
+  expect(take).not.toHaveBeenCalledWith(SID, 'handoff');
+  expect(ack).not.toHaveBeenCalled();
+});
+
 it('补确认只转移原结果编号，不误认同一委派的后续结果', async () => {
   const { h, child } = delivered();
   const jobs = h.manager['jobsFor'](SID);
