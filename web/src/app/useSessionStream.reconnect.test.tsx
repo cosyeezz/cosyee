@@ -28,7 +28,8 @@ vi.mock('../core/api', () => ({
   },
 }));
 
-import { clearHistoryCache } from '../core/historyCache';
+import { historyNotices } from '../core/reducer/history';
+import { clearHistoryCache, getHistory } from '../core/historyCache';
 import { isHiddenTurn } from '../ui/flow/format';
 import { useSessionStream, type SessionView } from './useSessionStream';
 
@@ -75,10 +76,14 @@ let root: Root | null = null;
 let host: HTMLElement | null = null;
 let last: SessionView | null = null;
 
+let older: ReturnType<typeof useSessionStream>['loadOlder'];
+let allOlder: ReturnType<typeof useSessionStream>['loadAllOlder'];
 let ensure: ReturnType<typeof useSessionStream>['ensureLoaded'];
 function Probe({ id }: { id: string | null }) {
   const stream = useSessionStream(id, CWD, false);
   last = stream.view;
+  older = stream.loadOlder;
+  allOlder = stream.loadAllOlder;
   ensure = stream.ensureLoaded;
   return null;
 }
@@ -104,6 +109,425 @@ function emit(m: ServerMsg) {
 function triggerReconnect() {
   act(() => { for (const fn of h.reconnectListeners) fn(); });
 }
+
+describe('按段游标回放', () => {
+  const version = (dir = 'a', query = 'p') => `s4.${dir.repeat(43)}.${query.repeat(43)}`;
+  const line = (seq: number) => seq * 2 ** 32 + 1;
+  const gap = (seq: number) => ({ type: 'system', subtype: 'segment_unavailable', seq, reason: 'missing' });
+  const rootEntries = (n: number) => [
+    { type: 'user', uuid: `u${n}`, message: { role: 'user', content: `问题${n}` } },
+    { type: 'assistant', uuid: `a${n}`, parentUuid: `u${n}`,
+      message: { role: 'assistant', content: [{ type: 'text', text: `回答${n}` }] } },
+  ];
+  const page = (entries: unknown[], first: number, endLine: number, startTurn = 0, hasMore = false) => ({
+    version: version(), entries, range: { startLine: line(first), endLine, startTurn }, hasMore, meta: {},
+  });
+  const notices = () => historyNotices(last!.conv.meta)?.map(n => [n.seq, n.beforeTurn]) ?? [];
+  const ids = () => last!.conv.turns.map(t => t.userId);
+  const reconnect = async () => { triggerReconnect(); await flush(); };
+
+  it('首页从第零轮跨段，无断点或压缩标记也保留各根和答复', async () => {
+    h.history.mockResolvedValueOnce(page([...oneTurnEntries, ...rootEntries(2)], 0, line(1) + 1));
+    await show(SID);
+    expect(ids()).toEqual(['u1', 'u2']);
+    expect(last!.conv.turns.map(t => t.answer)).toEqual(['在的', '回答2']);
+  });
+
+  it('定位页跨段前插到零，保留末轮引用', async () => {
+    h.history.mockResolvedValueOnce(page(rootEntries(3), 2, line(2) + 1, 2, true))
+      .mockResolvedValueOnce(page([...oneTurnEntries, ...rootEntries(2)], 0, line(1) + 1));
+    await show(SID);
+    const tail = last!.conv.turns[0];
+    await act(async () => { expect(await ensure(c => c.turns[0]?.userId === 'u1', 'u1')).toBe(true); });
+    expect(ids()).toEqual(['u1', 'u2', 'u3']);
+    expect(last!.conv.turns[2]).toBe(tail);
+  });
+
+  it.each([
+    ['缺失变空', true, false, 3], ['空变缺失', false, true, 3],
+    ['目录插入', true, true, 4], ['目录删除', true, true, 2],
+  ] as const)('旧缓存已到底，%s 后重叠号与轮数相同也从新游标定位', async (_, wasMissing, missing, seq) => {
+    const tail = page(rootEntries(2), 3, line(3) + 1, 1, true);
+    const fresh = { ...page(rootEntries(2), seq, line(seq) + 1, 1, true), version: version('b') };
+    const prefix = (broken: boolean, index: number) => broken ? [...oneTurnEntries, gap(index)] : oneTurnEntries;
+    h.history.mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce(page(prefix(wasMissing, 2), 0, wasMissing ? line(2) : 2))
+      .mockResolvedValueOnce(fresh)
+      .mockResolvedValueOnce({ ...page(prefix(missing, seq - 1), 0, missing ? line(seq - 1) : 2), version: version('b', 'r') });
+    await show(SID);
+    await act(async () => { await ensure(c => c.turns.length === 2); });
+    expect(last!.hasMore).toBe(false);
+    await show(null);
+    await show(SID);
+    expect(h.history.mock.calls[2]![2].since).toBe(tail.version);
+    expect(ids()).toEqual(['u2']);
+    expect(notices()).toEqual([]);
+    expect(last!.hasMore).toBe(true);
+    expect(last!.startLine).toBe(line(seq));
+    await act(async () => { expect(await ensure(c => c.turns[0]?.userId === 'u1', 'u1')).toBe(true); });
+    expect(h.history.mock.calls[3]![2]).toMatchObject({ before: line(seq), locate: 'u1', turns: 1 });
+    expect(notices()).toEqual(missing ? [[seq - 1, 1]] : []);
+    expect(last!.hasMore).toBe(false);
+  });
+
+  it('版本缺失时不能用同一轮编号续接纯断点前缀', async () => {
+    const tail = { ...page(rootEntries(2), 1, line(1) + 1, 0, true), version: undefined };
+    h.history.mockResolvedValueOnce(tail).mockResolvedValueOnce(page([gap(0)], 0, 1))
+      .mockResolvedValueOnce(tail).mockResolvedValueOnce(tail);
+    await show(SID);
+    await act(async () => { await ensure(c => !!historyNotices(c.meta)); });
+    await reconnect();
+    expect(notices()).toEqual([]);
+    expect(last!.hasMore).toBe(true);
+  });
+
+  it('旧 locate 在新首页后完成，同一最大安全游标也不能回填或清除新请求', async () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const tail = { ...page(rootEntries(2), 0, max, 1, true), range: { startLine: max, endLine: max, startTurn: 1 } };
+    const late = deferred<unknown>();
+    const current = deferred<unknown>();
+    h.history.mockResolvedValueOnce(tail).mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce({ ...tail, version: version('a', 'q') }).mockReturnValueOnce(current.promise);
+    await show(SID);
+    let stale!: Promise<boolean>;
+    let pending!: Promise<boolean>;
+    const find = () => ensure(c => c.turns[0]?.userId === 'u1', 'u1');
+    act(() => { stale = find(); });
+    expect(h.history.mock.calls[1]![2]).toMatchObject({ before: max, locate: 'u1' });
+    await reconnect();
+    act(() => { pending = find(); });
+    expect(h.history.mock.calls[3]![2]).toMatchObject({ before: max, locate: 'u1' });
+    await act(async () => {
+      late.resolve(page([...oneTurnEntries, gap(1)], 0, line(1)));
+      expect(await stale).toBe(false);
+    });
+    expect(ids()).toEqual(['u2']);
+    expect(last!.loadingMore).toBe(true);
+    await act(async () => { current.resolve(page(oneTurnEntries, 0, 2)); expect(await pending).toBe(true); });
+    expect(ids()).toEqual(['u1', 'u2']);
+    expect(notices()).toEqual([]);
+  });
+
+  it.each([false, true])('首页校验失败不是读完；恢复后全量只用新游标，旧缓存到底=%s', async (done) => {
+    const tail = page(rootEntries(2), 2, line(2) + 1, 1, true);
+    const fresh = { ...page(rootEntries(2), 3, line(3) + 1, 1, true), version: version('a', 'q') };
+    h.history.mockResolvedValueOnce(tail);
+    await show(SID);
+    if (done) {
+      h.history.mockResolvedValueOnce(page([...oneTurnEntries, gap(1)], 0, line(1)));
+      await act(async () => { expect(await allOlder()).toBe(true); });
+    }
+    const before = last!.conv;
+    h.history.mockRejectedValueOnce(new Error('断线')).mockRejectedValueOnce(new Error('仍不可用'))
+      .mockResolvedValueOnce(fresh).mockResolvedValueOnce(page(oneTurnEntries, 0, 2));
+    await reconnect();
+    expect(last!.hasMore).toBe(!done);
+    await act(async () => { expect(await allOlder()).toBe(false); });
+    expect(last!.conv).toBe(before);
+    expect(h.history.mock.calls.at(-1)![2]).toMatchObject({ since: tail.version, turns: 1 });
+    expect(h.history.mock.calls.at(-1)![2].before).toBeUndefined();
+    await act(async () => { expect(await allOlder()).toBe(true); });
+    expect(h.history.mock.calls.at(-1)![2]).toMatchObject({ turns: 'all', before: line(3) });
+    expect(ids()).toEqual(['u1', 'u2']);
+    expect(notices()).toEqual([]);
+    expect(last!.hasMore).toBe(false);
+  });
+
+  it('缓存校验失败后普通翻页先重试首页；校验期间不发旧 locate 或全量请求', async () => {
+    const tail = page(rootEntries(2), 1, line(1) + 1, 1, true);
+    const check = deferred<unknown>();
+    h.history.mockResolvedValueOnce(tail).mockRejectedValueOnce(new Error('断线'))
+      .mockReturnValueOnce(check.promise).mockResolvedValueOnce(page(oneTurnEntries, 0, 2));
+    await show(SID);
+    await show(null);
+    await show(SID);
+    let pending!: Promise<boolean>;
+    act(() => { pending = older(); });
+    await act(async () => {
+      expect(await allOlder()).toBe(false);
+      expect(await ensure(c => c.turns.length === 2, 'u1')).toBe(false);
+    });
+    expect(h.history).toHaveBeenCalledTimes(3);
+    expect(h.history.mock.calls[2]![2].before).toBeUndefined();
+    await act(async () => {
+      check.resolve({ version: tail.version, unchanged: true });
+      expect(await pending).toBe(true);
+    });
+    expect(h.history.mock.calls[3]![2].before).toBe(line(1));
+    expect(ids()).toEqual(['u1', 'u2']);
+  });
+
+  it('旧缓存已到底但首页未核验，定位可重试并命中新首页', async () => {
+    h.history.mockResolvedValueOnce(page(rootEntries(2), 1, line(1) + 1))
+      .mockRejectedValueOnce(new Error('断线'))
+      .mockResolvedValueOnce({ ...page(oneTurnEntries, 0, 2), version: version('a', 'q') });
+    await show(SID);
+    await reconnect();
+    expect(last!.hasMore).toBe(false);
+    await act(async () => {
+      expect(await ensure(c => c.turns[0]?.userId === 'u1', 'u1')).toBe(true);
+    });
+    expect(ids()).toEqual(['u1']);
+    expect(h.history).toHaveBeenCalledTimes(3);
+    expect(h.history.mock.calls[2]![2].before).toBeUndefined();
+  });
+
+  it.each([false, true])('重连隔离普通翻页和真实定位请求，旧 locate=%s', async (oldLocate) => {
+    const { api } = await vi.importActual<typeof import('../core/api')>('../core/api');
+    const tail = page(rootEntries(2), 1, line(1) + 1, 1, true);
+    const late = deferred<Response>();
+    const current = deferred<Response>();
+    const fetchMock = vi.fn().mockReturnValueOnce(late.promise).mockReturnValueOnce(current.promise);
+    const response = (entries: unknown[]) => ({ ok: true, status: 200, json: async () => page(entries, 0, 2) }) as Response;
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      h.history.mockResolvedValueOnce(tail).mockImplementationOnce(api.history)
+        .mockResolvedValueOnce({ ...tail, version: version('a', 'q') }).mockImplementationOnce(api.history);
+      await show(SID);
+      const locate = () => ensure(c => c.turns[0]?.userId === 'u1', 'u1');
+      let prior!: Promise<boolean>;
+      let next!: Promise<boolean>;
+      act(() => { prior = oldLocate ? locate() : older(); });
+      await reconnect();
+      act(() => { next = oldLocate ? older() : locate(); });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(true);
+      const queries = fetchMock.mock.calls.map(([url]) => new URL(String(url), window.location.href).searchParams);
+      expect(queries.map(q => q.get('locate'))).toEqual(oldLocate ? ['u1', null] : [null, 'u1']);
+      expect(queries.map(q => q.get('before'))).toEqual([String(line(1)), String(line(1))]);
+      await act(async () => { late.resolve(response([...oneTurnEntries, gap(0)])); expect(await prior).toBe(false); });
+      expect(last!.loadingMore).toBe(true);
+      expect(ids()).toEqual(['u2']);
+      await act(async () => { current.resolve(response(oneTurnEntries)); expect(await next).toBe(true); });
+      expect(ids()).toEqual(['u1', 'u2']);
+      expect(notices()).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('普通单文件尾部追加仍保留已加载旧轮', async () => {
+    const tail = { ...page(twoTurnEntries.slice(2), 0, 4, 1, true), range: { startLine: 3, startTurn: 1, endLine: 4 } };
+    h.history.mockResolvedValueOnce({ ...tail, version: '6.100.1000' })
+      .mockResolvedValueOnce({ ...page(oneTurnEntries, 0, 2), version: '6.100.1000' })
+      .mockResolvedValueOnce({ ...tail, version: '6.120.1001.5' });
+    await show(SID);
+    await act(async () => { await ensure(c => c.turns.length === 2); });
+    const old = last!.conv.turns[0];
+    await reconnect();
+    expect(ids()).toEqual(['u1', 'u2']);
+    expect(last!.conv.turns[0]).toBe(old);
+  });
+
+  it('不重连：[A,B,C] 前插 X，旧 before 仍在界内却跳过 B；只恢复首页，下一次从新游标读 B', async () => {
+    const tail = page(rootEntries(3), 2, line(2) + 1, 2, true);
+    const fresh = { ...page(rootEntries(3), 3, line(3) + 1, 3, true), version: version('b') };
+    h.history.mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce({ ...page([...oneTurnEntries, gap(0)], 1, line(1) + 1, 1, true), version: version('b', 'q') })
+      .mockResolvedValueOnce(fresh)
+      .mockResolvedValueOnce({ ...page(rootEntries(2), 2, line(2) + 1, 2, true), version: version('b', 'r') });
+    await show(SID);
+    await act(async () => { expect(await older()).toBe(false); });
+    expect(h.history).toHaveBeenCalledTimes(3);
+    expect(h.history.mock.calls[2]![2]).toMatchObject({ turns: 1, bypassPrefetch: true });
+    expect(h.history.mock.calls[2]![2].since).toBeUndefined();
+    expect(ids()).toEqual(['u3']);
+    expect(notices()).toEqual([]);
+    expect(getHistory(CWD, SID)?.version).toBe(fresh.version);
+    await act(async () => { expect(await older()).toBe(true); });
+    expect(h.history.mock.calls[3]![2].before).toBe(line(3));
+    expect(ids()).toEqual(['u2', 'u3']);
+    expect(h.history).toHaveBeenCalledTimes(4);
+    expect(getHistory(CWD, SID)?.version).toBe(fresh.version);
+  });
+
+  it.each(['删除后空定位', '目录不符', '旧页无证', '旧版43位', '摘要截断', '越界拒绝'])('%s：不拼页，恢复失败不报成功、不循环', async mode => {
+    const old = '47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU';
+    const tail = { ...page(rootEntries(3), 2, line(2) + 1, 2, true), version: mode === '旧版43位' ? old : version() };
+    const stamp = mode === '旧页无证' ? undefined : mode === '旧版43位' ? old
+      : mode === '摘要截断' ? version().slice(0, -1) : version('b');
+    h.history.mockResolvedValueOnce(tail);
+    if (mode === '越界拒绝') h.history.mockRejectedValueOnce(new Error('分段历史游标无效'));
+    else h.history.mockResolvedValueOnce({ ...page(mode === '删除后空定位' ? [] : oneTurnEntries, 0, 2), version: stamp });
+    h.history.mockRejectedValueOnce(new Error('离线'));
+    await show(SID);
+    await act(async () => {
+      const ok = mode === '删除后空定位' ? await ensure(c => c.turns[0]?.userId === 'u1', 'u1') : await allOlder();
+      expect(ok).toBe(false);
+    });
+    expect(h.history).toHaveBeenCalledTimes(3);
+    expect(h.history.mock.calls[2]![2].before).toBeUndefined();
+    expect(h.history.mock.calls[2]![2].bypassPrefetch).toBe(true);
+    expect(ids()).toEqual(['u3']);
+    expect(last!.hasMore).toBe(true);
+    expect(getHistory(CWD, SID)).toBeUndefined();
+  });
+
+  it('全量遇到跨目录，恢复首页也无证：不报到底，下一次显式请求才重试', async () => {
+    const invalid = { ...page(oneTurnEntries, 0, 2), version: undefined };
+    h.history.mockResolvedValueOnce(page(rootEntries(3), 2, line(2) + 1, 2, true))
+      .mockResolvedValueOnce({ ...page(oneTurnEntries, 0, 2), version: version('b') })
+      .mockResolvedValueOnce(invalid).mockResolvedValueOnce(invalid);
+    await show(SID);
+    for (const count of [3, 4]) {
+      await act(async () => { expect(await allOlder()).toBe(false); });
+      expect(h.history).toHaveBeenCalledTimes(count);
+      expect(h.history.mock.calls.at(-1)![2].bypassPrefetch).toBe(true);
+      expect(ids()).toEqual(['u3']);
+      expect(last!.hasMore).toBe(true);
+    }
+  });
+
+  it('异步恢复期间重放 WS，失效页与等待它的定位都不能回填', async () => {
+    const late = deferred<unknown>();
+    const head = deferred<unknown>();
+    h.history.mockResolvedValueOnce(page(rootEntries(3), 2, line(2) + 1, 2, true))
+      .mockReturnValueOnce(late.promise).mockReturnValueOnce(head.promise);
+    await show(SID);
+    let first!: Promise<boolean>;
+    let waiting!: Promise<boolean>;
+    act(() => { first = older(); waiting = ensure(c => c.turns[0]?.userId === 'u1', 'u1'); });
+    subscribeBurst(SID, [{ type: 'cosyee_user', id: 'u4', text: '实时', at: 1 }]);
+    await act(async () => { late.resolve({ ...page(oneTurnEntries, 0, 2), version: version('b', 'r') }); });
+    expect(h.history).toHaveBeenCalledTimes(3);
+    emit({ t: 'event', sessionId: SID, e: assistantEvent } as ServerMsg);
+    await act(async () => {
+      head.resolve({ ...page(rootEntries(3), 1, line(1) + 1, 1, true), version: version('b') });
+      expect(await first).toBe(false);
+      expect(await waiting).toBe(false);
+    });
+    expect(ids()).toEqual(['u3', 'u4']);
+    expect(last!.conv.turns.at(-1)?.answer).toBe('后台已完成');
+    expect(h.history).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([false, true])('目录恢复失败后保留翻页及重试间的 WS，重试成功只重放一次；单文件切分段=%s', async single => {
+    const tail = single
+      ? { ...page(rootEntries(3), 0, 6, 2, true), version: '6.100.1', range: { startLine: 5, endLine: 6, startTurn: 2 } }
+      : page(rootEntries(3), 2, line(2) + 1, 2, true);
+    const late = deferred<unknown>();
+    h.history.mockResolvedValueOnce(tail).mockReturnValueOnce(late.promise)
+      .mockRejectedValueOnce(new Error('暂时离线'))
+      .mockResolvedValueOnce({ ...page(rootEntries(3), 1, line(1) + 1, 1, true), version: version('b') })
+      .mockResolvedValueOnce({ ...page(rootEntries(2), 0, 2), version: version('b', 'q') });
+    await show(SID);
+    let request!: Promise<boolean>;
+    act(() => { request = allOlder(); });
+    subscribeBurst(SID, [{ type: 'cosyee_user', id: 'u4', text: '实时', at: 1 }]);
+    await act(async () => {
+      late.resolve({ ...page(oneTurnEntries, 0, 2), version: version('b', 'r') });
+      expect(await request).toBe(false);
+    });
+    expect(ids()).toEqual(['u3', 'u4']);
+    expect(h.history).toHaveBeenCalledTimes(3);
+    emit({ t: 'event', sessionId: SID, e: assistantEvent } as ServerMsg);
+    emit({ t: 'status', sessionId: SID, status: 'running' } as ServerMsg);
+    await act(async () => { expect(await allOlder()).toBe(true); });
+    expect(h.history.mock.calls[3]![2].bypassPrefetch).toBe(true);
+    expect(h.history.mock.calls[4]![2].before).toBe(line(1));
+    expect(ids()).toEqual(['u2', 'u3', 'u4']);
+    expect(last!.conv.turns.at(-1)?.answer).toBe('后台已完成');
+  });
+
+  it.each(['hasMore', 'range'])('合法 s4 和正文缺 %s：旧页、恢复首页、显式重试都不能报读全', async field => {
+    const bad = { ...page(oneTurnEntries, 0, 2), version: version('a', 'q'), [field]: undefined };
+    h.history.mockResolvedValueOnce(page(rootEntries(3), 2, line(2) + 1, 2, true))
+      .mockResolvedValueOnce(bad).mockResolvedValueOnce(bad).mockResolvedValueOnce(bad);
+    await show(SID);
+    for (const count of [3, 4]) {
+      await act(async () => { expect(await allOlder()).toBe(false); });
+      expect(h.history).toHaveBeenCalledTimes(count);
+      expect(ids()).toEqual(['u3']);
+      expect(last!.hasMore).toBe(true);
+      expect(getHistory(CWD, SID)).toBeUndefined();
+    }
+  });
+
+  it.each(['hasMore', 'range'])('初始 s4 首页缺 %s 也不能让全量短路成功', async field => {
+    const bad = { ...page(oneTurnEntries, 0, 2), [field]: undefined };
+    h.history.mockResolvedValueOnce(bad).mockResolvedValueOnce(bad);
+    await show(SID);
+    await act(async () => { expect(await allOlder()).toBe(false); });
+    expect(h.history).toHaveBeenCalledTimes(2);
+    expect(getHistory(CWD, SID)).toBeUndefined();
+  });
+
+  it('同目录定位仅比较目录摘要，首页重连仍比较完整版本', async () => {
+    const tail = page(rootEntries(2), 1, line(1) + 1, 1, true);
+    h.history.mockResolvedValueOnce(tail).mockResolvedValueOnce({ ...page(oneTurnEntries, 0, 2), version: version('a', 'r') })
+      .mockResolvedValueOnce({ ...tail, version: version('a', 'q') });
+    await show(SID);
+    await act(async () => { expect(await ensure(c => c.turns[0]?.userId === 'u1', 'u1')).toBe(true); });
+    expect(h.history).toHaveBeenCalledTimes(2);
+    await reconnect();
+    expect(h.history.mock.calls[2]![2].since).toBe(tail.version);
+    expect(ids()).toEqual(['u2']);
+    expect(last!.hasMore).toBe(true);
+  });
+
+  it('传统单段仍按末叶裁掉废弃的用户根', async () => {
+    h.history.mockResolvedValueOnce(page([...oneTurnEntries, ...rootEntries(2)], 0, 4));
+    await show(SID);
+    expect(ids()).toEqual(['u2']);
+  });
+
+  it('重连保留边界前断点，替换尾部提示；同段恢复后不保留旧提示', async () => {
+    const tail = page([...rootEntries(2), gap(3)], 2, line(3), 1, true);
+    h.history.mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce(page([...oneTurnEntries, gap(1)], 0, line(1)))
+      .mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce({ ...page([...rootEntries(2), ...rootEntries(3)], 2, line(3) + 1, 1, true), version: version('a', 'q') })
+      .mockResolvedValueOnce(page([...oneTurnEntries, gap(1)], 0, line(1)));
+    await show(SID);
+    await act(async () => { await ensure(c => c.turns.length === 2); });
+    const old = last!.conv;
+    await reconnect();
+    expect(notices()).toEqual([[1, 1], [3, 2]]);
+    await reconnect();
+    expect(notices()).toEqual([]);
+    expect(ids()).toEqual(['u2', 'u3']);
+    await act(async () => { await ensure(c => c.turns.length === 3); });
+    expect(notices()).toEqual([[1, 1]]);
+    expect(ids()).toEqual(['u1', 'u2', 'u3']);
+    expect(historyNotices(old.meta)).toHaveLength(2);
+  });
+
+  it('零轮偏移仍能在重连后翻到纯断点页，读完不再开放翻页', async () => {
+    const tail = page(rootEntries(2), 3, line(3) + 1, 1, true);
+    h.history.mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce(page(oneTurnEntries, 2, line(2) + 1, 0, true))
+      .mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce(page([gap(1)], 1, line(1)))
+      .mockResolvedValueOnce(tail);
+    await show(SID);
+    await act(async () => { await ensure(c => c.turns.length === 2); });
+    await reconnect();
+    expect(last!.startLine).toBe(line(2));
+    expect(last!.hasMore).toBe(true);
+    await act(async () => { expect(await ensure(c => !!historyNotices(c.meta))).toBe(true); });
+    expect(h.history.mock.calls[3]![2].before).toBe(line(2));
+    await reconnect();
+    expect(last!.startLine).toBe(line(1));
+    expect(last!.hasMore).toBe(false);
+    expect(notices()).toEqual([[1, 0]]);
+    expect(ids()).toEqual(['u1', 'u2']);
+  });
+
+  it('只前插过断点，同版本且重叠轮一致才保留；整页恢复清掉断点', async () => {
+    const tail = page(rootEntries(2), 1, line(1) + 1, 0, true);
+    h.history.mockResolvedValueOnce(tail).mockResolvedValueOnce(page([gap(0)], 0, 1))
+      .mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce({ ...page([...oneTurnEntries, ...rootEntries(2)], 0, line(1) + 1), version: version('a', 'q') });
+    await show(SID);
+    await act(async () => { await ensure(c => !!historyNotices(c.meta)); });
+    await reconnect();
+    expect(notices()).toEqual([[0, 0]]);
+    expect(last!.hasMore).toBe(false);
+    await reconnect();
+    expect(notices()).toEqual([]);
+    expect(ids()).toEqual(['u1', 'u2']);
+  });
+});
 
 it('重连成功清除首次加载错误', async () => {
   h.history.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ entries: oneTurnEntries });
@@ -166,8 +590,8 @@ it('交接快照不等历史，重连补发覆盖断线前的进度，切换会�
 });
 
 it('定位旧消息只补一次历史', async () => {
-  h.history.mockResolvedValueOnce({ entries: twoTurnEntries.slice(2), range: { startLine: 3, startTurn: 1 }, hasMore: true })
-    .mockResolvedValueOnce({ entries: oneTurnEntries, range: { startLine: 1, startTurn: 0 } });
+  h.history.mockResolvedValueOnce({ version: '6.100.1', entries: twoTurnEntries.slice(2), range: { startLine: 3, startTurn: 1 }, hasMore: true })
+    .mockResolvedValueOnce({ version: '6.100.1', entries: oneTurnEntries, range: { startLine: 1, startTurn: 0 } });
   await show(SID);
   await act(async () => {
     expect(await ensure(c => c.turns.some(t => t.userId === 'u1'), 'u1')).toBe(true);

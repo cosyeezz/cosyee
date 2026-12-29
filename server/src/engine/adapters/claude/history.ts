@@ -6,7 +6,7 @@ import type { HistoryPage, HistoryQuery, SessionKind } from '@cosyee/shared';
 import { encodeCwd, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../shared/pathIds.js';
 import { branchTarget, HistoryFilter, newScan, pickTitle, scanLines, sliceHistoryPage, type ParsedHistory } from '../../shared/history.js';
 import { parseLine } from '../../shared/jsonLines.js';
-import { EngineFault, fault, type AdoptedSession, type NativeHistory, type NativeSessionRef } from '../../contract.js';
+import { EngineFault, fault, type AdoptedSession, type CompactionSince, type NativeHistory, type NativeSessionRef } from '../../contract.js';
 import { compactedIn } from '../compacted.js';
 import type { AccountSites } from './accounts.js';
 import type { Json } from './resources.js';
@@ -165,7 +165,7 @@ export class ClaudeHistory implements NativeHistory {
     return page;
   }
 
-  async compactedAfter(ref: NativeSessionRef, cwd: string, since: number) {
+  async compactedAfter(ref: NativeSessionRef, cwd: string, since: CompactionSince) {
     check(ref);
     const file = await this.locate(ref.id, cwd);
     if (!file) throw missing();

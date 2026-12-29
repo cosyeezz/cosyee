@@ -13,7 +13,7 @@ export type EngineEvent =
   | { type: 'toolStart'; id: string; name: string; input: Record<string, unknown>; bridge?: boolean }
   | { type: 'toolInputDelta'; id: string; delta: string }
   | { type: 'toolEnd'; id: string; output: string | unknown[]; isError: boolean; diff?: EditDiff | EditDiff[] }
-  | { type: 'usage'; input: number; output: number; cacheRead: number; cacheWrite: number; contextUsed: number; contextWindow: number; costUSD?: number }
+  | { type: 'usage'; input: number; output: number; cacheRead: number; cacheWrite: number; contextUsed?: number; contextWindow: number; costUSD?: number }
   | { type: 'compactStart'; trigger?: 'manual' | 'auto' }
   | { type: 'compactEnd'; summary?: string }
   | { type: 'turnEnd'; stopReason: string; error?: string }
@@ -157,12 +157,18 @@ export class CcShaper {
   private partial = '';
   private usage: Json = {};
   private total = totals();
-  private contextUsed = 0;
+  private contextUsed: number | undefined;
   private compact?: Json;
   private answer = '';
 
   constructor(private readonly options: Options, private readonly parent: string | null = null) {
     this.model = options.model;
+  }
+
+  private compactMetadata(trigger: 'manual' | 'auto' = 'auto') {
+    const before = this.contextUsed;
+    this.contextUsed = undefined;
+    return { trigger, ...(before !== undefined && { pre_tokens: before }) };
   }
 
   push(e: EngineEvent): Json[] {
@@ -312,7 +318,7 @@ export class CcShaper {
         this.answer = '';
         break;
       case 'usage':
-        this.contextUsed = e.contextUsed;
+        this.contextUsed = typeof e.contextUsed === 'number' && Number.isFinite(e.contextUsed) && e.contextUsed >= 0 ? e.contextUsed : undefined;
         this.total.contextWindow = e.contextWindow;
         this.total.inputTokens += e.input;
         this.total.outputTokens += e.output;
@@ -328,14 +334,14 @@ export class CcShaper {
         break;
       case 'compactStart':
         finish();
-        this.compact = { trigger: e.trigger ?? 'auto', pre_tokens: this.contextUsed };
+        this.compact = this.compactMetadata(e.trigger);
         emit({ type: 'system', subtype: 'status', status: 'compacting' });
         break;
       case 'compactEnd':
         finish();
         emit({
           type: 'system', subtype: 'compact_boundary',
-          compact_metadata: this.compact ?? { trigger: 'auto', pre_tokens: this.contextUsed },
+          compact_metadata: this.compact ?? this.compactMetadata(),
         });
         this.compact = undefined;
         if (e.summary !== undefined) emit({

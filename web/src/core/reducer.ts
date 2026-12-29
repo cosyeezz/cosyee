@@ -50,7 +50,7 @@ export function applyStatus(s: ConvState, status: RunStatus, error?: string, now
 /** 主会话 jsonl 条目 → 状态。opts.running：进程仍在跑，最后一轮保持未结束 */
 export function fromHistory(
   entries: unknown[],
-  opts?: { running?: boolean; turnOffset?: number; meta?: Pick<SessionMeta, 'cache' | 'compactions'>; notesOut?: DelegateNoteAt[]; peerMsgIds?: readonly string[] },
+  opts?: { running?: boolean; turnOffset?: number; crossSegment?: boolean; meta?: Pick<SessionMeta, 'cache' | 'compactions'>; notesOut?: DelegateNoteAt[]; peerMsgIds?: readonly string[] },
 ): ConvState {
   return buildFromHistory(entries, opts);
 }
@@ -68,8 +68,9 @@ export function prependHistory(
   newerNotes?: readonly DelegateNoteAt[],
   notesOut?: DelegateNoteAt[],
   peerMsgIds?: readonly string[],
+  crossSegment = false,
 ): ConvState {
-  return prependFromHistory(conv, olderEntries, startTurn, newerNotes, notesOut, peerMsgIds);
+  return prependFromHistory(conv, olderEntries, startTurn, newerNotes, notesOut, peerMsgIds, crossSegment);
 }
 
 /**

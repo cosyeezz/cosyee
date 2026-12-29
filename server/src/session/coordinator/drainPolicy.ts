@@ -65,6 +65,8 @@ export function advanceDrain(state: DrainState, event: DrainEvent): DrainState {
     case 'exit': case 'force': return forced(event.runner, false);
     case 'tick': {
       const { now, runner } = event;
+      // 自动重建没有强停权限。等待真实边界、取消或退出，不按时间中断同步工具。
+      if (state.reason === 'threshold') return state;
       if (now >= state.deadline) return forced(runner, true);
       if (now < state.checkAt) return state;
       const background = state.reason === 'account' && runner.awaitingBackground;

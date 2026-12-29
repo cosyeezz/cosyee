@@ -293,7 +293,7 @@ it.each(MAIN_ENGINE_IDS)('%s 压缩暂扣的完成通知只带一次编号，重
   await jobs.flushPersist();
 });
 
-it('编号在后面的暂扣消息中时，首条载体不再列出', async () => {
+it('后面的暂扣消息提到编号，首条载体仍带回未读引用', async () => {
   const id = 'res_' + 'f'.repeat(32);
   const jobs = new DelegateJobs({ sessionId: 's', results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
@@ -306,21 +306,32 @@ it('编号在后面的暂扣消息中时，首条载体不再列出', async () =
   h.f.release('tidy');
   await expect.poll(() => h.asked().join('').includes(`result_id: ${id}`), { interval: 10 }).toBe(true);
   expect(h.asked().join('')).toContain('【纪要】选甲');
-  expect(h.asked().join('').split(id)).toHaveLength(2);
+  expect(h.asked()[1]).toContain(`result_id ${id}`);
 });
 
-it('同行正文已有的编号不重复，仍带回其他未读编号', async () => {
+it('系统消息正文是完成通知但消息号不符，不抵扣未读引用', async () => {
+  const resultId = 'res_' + 'c'.repeat(32);
+  const n = { resultId, conversationId: 'job', toolUseId: 'tool', description: '任务', status: 'done', result: '' } as const;
+  const jobs = new DelegateJobs({ sessionId: 's', results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+    unreadNotifications: [n] }) } as never });
+  const h = await open({ claude: true, jobs });
+  await finishCompact(h);
+  await acceptNotice(h, formatDelegateNotification(n), 'other');
+  await expect.poll(() => h.asked().at(-1)).toContain(`result_id ${resultId}`);
+});
+
+it('用户正文提到编号，仍带回每条未读引用', async () => {
   const ids = ['a', 'b'].map(c => 'res_' + c.repeat(32));
   const jobs = new DelegateJobs({ sessionId: 's', results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
     unreadNotifications: ids.map(resultId => ({ resultId, conversationId: 'finished', status: 'done', result: '' })) }) } as never });
   const h = await open({ claude: true, jobs });
   await finishCompact(h);
   const text = await sendAndWait(h, `读取 ${ids[0]}`);
-  for (const id of ids) expect(text.split(id)).toHaveLength(2);
-  expect(text).toContain(`result_id ${ids[1]}`);
+  for (const id of ids) expect(text).toContain(`result_id ${id}`);
+  expect(text).toContain(`读取 ${ids[0]}`);
 });
 
-it('正文已写了唯一的未读编号时，这条送达后压缩就收尾，下一条不再补', async () => {
+it('用户提到唯一未读编号时仍补引用，送达后下一条不再补', async () => {
   const id = 'res_' + 'a'.repeat(32);
   const sessionId = randomUUID();
   const jobs = new DelegateJobs({ sessionId, results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
@@ -328,7 +339,7 @@ it('正文已写了唯一的未读编号时，这条送达后压缩就收尾，�
   const h = await open({ sessionId, engine: 'pi', jobs, notes: '' });
   h.main.send('/compact', config);
   await expect.poll(() => h.progress.at(-1)?.phase, { timeout: 3000 }).toBe('done');
-  expect(await sendAndWait(h, `读取 ${id}`)).toBe(`读取 ${id}`);
+  expect(await sendAndWait(h, `读取 ${id}`)).toContain(`result_id ${id}`);
   expect(h.record()).toBeUndefined();
   expect(await sendAndWait(h, '下一条')).toBe('下一条');
 });
@@ -343,11 +354,11 @@ it.each(['f', '_x'])('正文里的编号后面多了 %s 就不算写过，仍补
   expect(await sendAndWait(h, `读取 ${id}${tail}`)).toContain(`result_id ${id}（2 字符，finished）`);
 });
 
-it.each(['', '【纪要】选甲'])('恢复中断回合时原文已有的编号不重复，开轮后压缩收尾（纪要：%s）', async notes => {
+it.each(['', '【纪要】选甲'])('恢复中断回合时原文提到编号仍补一次未读引用，开轮后压缩收尾（纪要：%s）', async notes => {
   const sessionId = randomUUID();
   const id = 'res_' + 'a'.repeat(32);
   const jobs = new DelegateJobs({ sessionId, results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
-    unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', result: '' }] }) } as never });
+    unreadNotifications: [{ resultId: id, conversationId: 'finished', status: 'done', description: '已完成', result: '' }] }) } as never });
   const h = await open({ sessionId, claude: true, jobs, notes });
   h.main.send('/compact', config);
   await expect.poll(() => h.progress.at(-1)?.phase, { timeout: 3000 }).toBe('done');
@@ -357,7 +368,8 @@ it.each(['', '【纪要】选甲'])('恢复中断回合时原文已有的编号�
   const count = h.f.requests.length;
   await h.main.resumeInterrupted('old', `原文 ${id}`, () => true);
   await expect.poll(() => h.f.requests.length > count && h.main.status === 'idle', { interval: 10 }).toBe(true);
-  expect(h.asked().slice(count)).toEqual([notes ? `${notes}\n\n原文 ${id}` : `原文 ${id}`]);
+  const brief = `【未读委派结果】用 delegate_result 读取：\nresult_id ${id}（2 字符，finished）：已完成`;
+  expect(h.asked().slice(count)).toEqual([[notes, brief, `原文 ${id}`].filter(Boolean).join('\n\n')]);
   expect(store.hasInflight(sessionId, 'old')).toBe(false);
   expect(h.record()).toBeUndefined();
   expect(await sendAndWait(h, '下一条')).toBe('下一条');
@@ -439,16 +451,16 @@ it('同号重投不得释放先前已受理但尚无消费事件的载体', asyn
 });
 
 /** 压缩期间排进 m1，压完后它第一次投递确定没发出，仍留在队列 */
-async function unsentCarrier() {
+async function unsentCarrier(jobs?: DelegateJobs, text = '原文') {
   let fails = 0;
-  const h = await open({ prompt: async run => {
+  const h = await open({ jobs, prompt: async run => {
     if (fails) { fails--; throw notSent(new Error('没有发出')); }
     await run();
   } });
   h.f.script([{ kind: 'gate', id: 'tidy' }]);
   h.main.send('/compact', config);
   await expect.poll(() => h.f.requests.length, { interval: 10 }).toBe(1);
-  h.main.send('原文', config, 'm1', 'later');
+  h.main.send(text, config, 'm1', 'later');
   await expect.poll(() => h.main.queueItems()).toMatchObject([{ id: 'm1', held: 'compact' }]);
   fails = 1;
   h.f.release('tidy');
@@ -458,6 +470,27 @@ async function unsentCarrier() {
   expect(h.main.queueItems()).toMatchObject([{ id: 'm1' }]);
   return h;
 }
+
+it('原件重试时重新核对授权、已读和落盘，不用正文代替未读引用', async () => {
+  const ids = ['a', 'b', 'c', 'd'].map(c => 'res_' + c.repeat(32));
+  let retry = false;
+  const jobs = new DelegateJobs({ sessionId: 's', ids: { owns: id => !retry || id !== 'job0',
+    saveId: async () => {}, readId: async () => null },
+    results: { ...persistedResults, resultChars: id => retry && id === ids[1] ? undefined : 2 },
+    persist: { load: () => ({ jobs: [], pendingNotifications: [], unreadNotifications: ids.map((resultId, i) => ({
+      resultId, conversationId: `job${i}`, toolUseId: `tool${i}`, description: '任务', status: 'done', result: '',
+    })) }), save: async () => {} } as never });
+  const h = await unsentCarrier(jobs, `读取 ${ids[3]}`);
+  expect(jobs.sameSessionBrief('s').unreadResults).toHaveLength(4);
+  await jobs.callTool('delegate_result', { result_id: ids[2] }, {} as never, 'tool', new AbortController().signal);
+  retry = true;
+  await h.main.sendNow('m1');
+  await expect.poll(() => h.f.requests.length > 1 && h.main.status === 'idle').toBe(true);
+  expect(h.asked()[1]).toContain(`result_id ${ids[3]}`);
+  for (const id of ids.slice(0, 3)) expect(h.asked()[1]).not.toContain(id);
+  expect(h.record()).toBeUndefined();
+  await jobs.flushPersist();
+});
 
 it('载体确定没发出后重投同一条，仍只由它带回一次纪要', async () => {
   const h = await unsentCarrier();

@@ -33,6 +33,7 @@ delegate_send 追加的消息（steer 插话 / queue 排队 / 已结束续接）
 - 前端多轮：`SubagentRun.prevTurns` + `run.turn`（末轮）。live：委派子代理的 scoped 纯文本 user 事件把当前轮收尾进 `prevTurns` 并 `makeTurn(...,{steer})` 开新轮；history：子代理记录首条 user 文本开首轮，之后按 `steer` 开新轮，`buildSubagentHistory` 返回 `turn + prevTurns`（id `sub-<id>` / `sub-<id>-<i>`）。`withRecord`/`recordFuller` 按轮数合并；`MainApp` 调 `subagentHistoryFromHistory` 必须传 `running`，否则末轮被收尾成 done。浮层 `turns=[...prevTurns, turn]`，插话样式沿用 `mergeSteer`。
 
 - **同号恢复**　简报优先取待发的最后一条插话。交后端时只把合并前最后一条记入 `deliveredSteer`，随在办任务快照保存；已显示的插话仍可恢复。该字段不进入 `followUps`，不触发重发；暂停或重启沿用，结束不再持久化，同一子会话新任务清空。
+- **阈值换段首件**　有普通队首时暂缓窗口内已落盘、归属本会话的待发编号。首件实时复查引用，送达提交才签收实际带回的结果并保留未读；未覆盖、撤回、明确未投或无首件走普通通知。后到的结果不继承暂缓。信箱受理会在签收前触发补投；即时通知和补投按会话与消息编号共用在途标记，失败后清除标记并保留待发结果。
 - **通知与未读**　`jobs.ts` 保留 `DelegateJobs` 入口，`notifications.ts` 的 `DelegateNotifications` 独占待投递、未读、收尾目标和本次收尾已签收编号。`persistence.ts` 通过只读视图取通知快照，另存结果全文。签收不向目标会话授权，新库不建授权表，旧表保留但不再读写。后台结束先入队并安排落盘，再通知 Manager；注入失败保留待投递，受理后 `ackNotification` 移出队列并登记未读，不删正文。`delegate_result` 读到指定结果末页才清未读；空正文仅零偏移算读完。未读引用和落盘失败的待重试正文不受 `MAX_JOBS` 淘汰。`sameSessionBrief` 按本会话归属和实时授权筛选，按子会话归组列角色、任务编号、目标、运行/排队/暂停状态及最近 steer；已签收且仍未读的终态结果须在结果库中能读到才给编号与字符数。缓存命中（含空串）必须同步处理，以免同轮关闭漏写。压缩后 `mainEngine` 为七种引擎注入本会话未读编号，不带正文、不重发通知。
 - **交接时等待委派**　`DelegateJobs.beginWrapUp` 记录活跃委派，阻止新建、续跑和追加。原有本地、跨机、前台、后台和已排队的任务按原顺序自然执行。交接不向子代理插话、不发停止请求、不额外开轮。主会话暂停时若 CLI 关闭前台调用，原委派转后台继续同一轮。后续取消交接也能收到这项结果。
 - **等待与取消**　`Manager` 依据真实委派列表变化和主轮安全点继续交接，无交接超时。整理期间也保持冻结，结束或取消由 `endWrapUp` 解除。等待期间取消不改变已经在跑的子代理。

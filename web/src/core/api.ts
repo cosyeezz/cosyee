@@ -282,6 +282,8 @@ export interface HistoryResp {
 }
 
 export interface HistoryOptions {
+  /** 目录校验失败后丢弃本地旧预取，不写入查询参数。 */
+  bypassPrefetch?: boolean;
   locate?: string;
   signal?: AbortSignal;
   since?: string;
@@ -537,7 +539,7 @@ export const api = {
       const slot = historyPrefetchSlotKey(id, cwd);
       const hit = prefetchedHistory.get(slot);
       if (hit) {
-        if (Date.now() - hit.at >= PREFETCH_HISTORY_TTL_MS) {
+        if (o.bypassPrefetch || Date.now() - hit.at >= PREFETCH_HISTORY_TTL_MS) {
           hit.cancel();
           prefetchedHistory.delete(slot);
         } else if (

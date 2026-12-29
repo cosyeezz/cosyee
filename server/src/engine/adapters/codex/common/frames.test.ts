@@ -1,5 +1,18 @@
 import { expect, it } from 'vitest';
-import { ccTool, nativeToolName } from './frames.js';
+import { CcShaper, ccTool, nativeToolName } from './frames.js';
+
+it.each([undefined, NaN, Infinity, -1, 0, 97])('压缩帧只保留实测压前值 %s', contextUsed => {
+  for (const start of [false, true]) {
+    const frames = new CcShaper({ source: 'codex', sessionId: 's', cwd: '.', model: 'm' });
+    const usage = (value: number) => frames.push({ type: 'usage', input: 0, output: 0, cacheRead: 0,
+      cacheWrite: 0, contextUsed: value, contextWindow: 100 });
+    if (contextUsed !== undefined) usage(contextUsed);
+    if (start) { frames.push({ type: 'compactStart' }); usage(7); }
+    const boundary = frames.push({ type: 'compactEnd' }).find(f => f.subtype === 'compact_boundary');
+    const expected = contextUsed === 0 || contextUsed === 97 ? contextUsed : undefined;
+    expect(boundary!.compact_metadata.pre_tokens).toBe(expected);
+  }
+});
 
 it.each([
   ['commandExecution', { command: 'ls', shell: 'PowerShell' }, 'PowerShell', { command: 'ls' }, 'exec_command'],

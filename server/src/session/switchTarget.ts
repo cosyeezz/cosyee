@@ -9,7 +9,7 @@ import { kindOfRecord } from '../accounts/record-kind.js';
 import { ADAPTER_DECLARATIONS } from '../engine/adapters/declarations.js';
 import type { RouteResolver, VmHost } from '../engine/contract.js';
 import {
-  findEngineConfigModel, supportedModelEfforts, validateEngineConfig, type EngineConfigModel,
+  findEngineConfigModel, supportedModelEfforts, validateEngineConfig, validateModelChange, type EngineConfigModel,
 } from '../engine/validate.js';
 
 type CachedModel = EngineConfigModel & Pick<CliModel, 'resolvedModel'>;
@@ -109,6 +109,17 @@ function describeSwitch(source: SwitchTargetRequest['source'], target: Target): 
 
 /** 确认后仍用原请求解析迁移链，另传服务端保存的预检目标，不把终点提前写回来源绑定。 */
 export function checkSwitchTarget(request: SwitchTargetRequest, ports: SwitchTargetPorts, expected?: Target): Result {
+  return resolveTarget(request, ports, expected, false);
+}
+
+/** 仅同号重建：default 是日志的未指定标记，不是要求目录支持的档位。 */
+export function checkRebuildTarget(request: Omit<SwitchTargetRequest, 'effort'> & { effort?: string },
+  ports: SwitchTargetPorts, expected?: Target): Result {
+  const { effort = 'default' } = request;
+  return resolveTarget({ ...request, effort }, ports, expected, effort === 'default');
+}
+
+function resolveTarget(request: SwitchTargetRequest, ports: SwitchTargetPorts, expected: Target | undefined, modelOnly: boolean): Result {
   const { engine, account } = request;
   if (!isMainEngineId(engine) || MAIN_ENGINES[engine].family !== account.family) return fail('account-type');
   try {
@@ -123,13 +134,14 @@ export function checkSwitchTarget(request: SwitchTargetRequest, ports: SwitchTar
     const route = resolveRoute(engine, row, ports);
     if (typeof route === 'string') return fail(route);
     if (!state.loggedIn) return fail('not-logged-in');
-    return checkModel(request, ports, row, route, expected);
+    return checkModel(request, ports, row, route, expected, modelOnly);
   } catch {
     return fail('account-unavailable');
   }
 }
 
-function checkModel(request: SwitchTargetRequest, ports: SwitchTargetPorts, row: AccountRecord, route: Route, expected?: Target): Result {
+function checkModel(request: SwitchTargetRequest, ports: SwitchTargetPorts, row: AccountRecord, route: Route,
+  expected: Target | undefined, modelOnly: boolean): Result {
   const { engine, model, effort } = request;
   let models: CachedModels | undefined;
   try {
@@ -143,7 +155,8 @@ function checkModel(request: SwitchTargetRequest, ports: SwitchTargetPorts, row:
   const efforts = supportedModelEfforts(meta);
   if (!efforts && effort !== 'default') return fail('efforts-unavailable');
   try {
-    validateEngineConfig(engine, { model, effort }, [meta]);
+    if (modelOnly) validateModelChange(engine, model, [meta]);
+    else validateEngineConfig(engine, { model, effort }, [meta]);
   } catch (error) {
     return fail(error instanceof Error && error.message.startsWith('model ') ? 'model-missing' : 'effort-invalid');
   }

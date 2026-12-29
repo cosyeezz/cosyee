@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { PendingPrompt, SessionMeta, StopInfo, Turn } from '@cosyee/shared';
 import { ConversationView, type ConversationViewProps } from './ConversationView';
+import { fromHistory, prependHistory } from '../../core/reducer';
 import { openSelect } from '../kit/selectTestUtils';
 import { defaultSkillLoader, FlowMetaContext, type FlowMeta } from './flowContext';
 
@@ -53,6 +54,26 @@ async function mount(props: ConversationViewProps, flowMeta?: Partial<FlowMeta>)
     : <ConversationView {...props} />;
   await act(async () => root!.render(el));
 }
+
+describe('分段历史占位', () => {
+  const gap = (seq: number) => ({ type: 'system', subtype: 'segment_unavailable', seq, reason: 'missing' });
+  const question = (uuid: string) => ({ type: 'user', uuid, message: { content: uuid } });
+  it('前插重叠提示仅显示一次，保持两侧消息与尾部提示的顺序', async () => {
+    const latest = fromHistory([gap(1), question('后段'), gap(3)], { turnOffset: 5 });
+    const state = prependHistory(latest, [question('前段'), gap(1)], 4);
+    await mount({ turns: state.turns, meta: state.meta, turnOffset: state.turnOffset });
+    expect(host!.querySelectorAll('.cz-flow__item')).toHaveLength(2);
+    expect(host!.querySelectorAll('[role="note"][data-kind="segment-unavailable"]')).toHaveLength(2);
+    expect(host!.textContent).toMatch(/前段[\s\S]*第 2 段历史不可用[\s\S]*后段[\s\S]*第 4 段历史不可用/);
+  });
+  it('只有占位时不需要虚构用户轮', async () => {
+    const state = fromHistory([gap(0), gap(0), gap(1)]);
+    await mount({ turns: state.turns, meta: state.meta });
+    expect(host!.querySelector('.cz-flow__item')).toBeNull();
+    expect(Array.from(host!.querySelectorAll('.cz-flow__divider--note'), n => n.textContent))
+      .toEqual(['第 1 段历史不可用', '第 2 段历史不可用']);
+  });
+});
 
 const interruptedStop: StopInfo = {
   kind: 'interrupted',

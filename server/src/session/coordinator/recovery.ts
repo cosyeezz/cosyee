@@ -15,9 +15,16 @@ import type { DrainPorts, Drains, SessionDrainOutcome } from './drain.js';
 
 // 统一覆盖取消、清理和正常完成，包括同一调用栈内交接给下一项占用。
 export class SessionOccupancy<T> extends Map<string, T> {
-  constructor(private readonly changed: (id: string) => void) { super(); }
+  constructor(private readonly changed: (id: string) => void, private readonly replaced?: (id: string) => void) { super(); }
+  override set(id: string, value: T) {
+    const replacing = this.replaced && this.has(id) && this.get(id) !== value;
+    super.set(id, value);
+    if (replacing) this.replaced?.(id);
+    return this;
+  }
   override delete(id: string) {
     if (!super.delete(id)) return false;
+    this.replaced?.(id);
     this.changed(id);
     return true;
   }

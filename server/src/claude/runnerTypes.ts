@@ -180,7 +180,7 @@ export function validateConfig(c: SessionConfig): void {
 }
 
 /** 在工具边界停止当前轮的原因。 */
-export type DrainReason = 'account' | 'restart' | 'handoff';
+export type DrainReason = 'account' | 'restart' | 'handoff' | 'threshold';
 
 /** 主会话提示词尾部的「问题上报」段：开启自我优化且上报脚本已生成时才有，否则空串 */
 export function reportPrompt(enabled: boolean): string {
@@ -191,6 +191,7 @@ export function reportPrompt(enabled: boolean): string {
 /** 排空时拒绝新工具的理由，会给模型看，不含产品名 */
 export const DRAIN_STOP_REASONS: Record<DrainReason, string> = {
   restart: '服务即将重启，本轮在此暂停，重启后会自动续接。',
+  threshold: '本轮即将更新上下文，请勿再开始新的工具调用。',
   account: '执行账号即将切换，请在此处停下，切换完成后会自动继续。',
   handoff: '用户已发起交接，当前工作到此暂停，接下来整理交接说明。',
 };

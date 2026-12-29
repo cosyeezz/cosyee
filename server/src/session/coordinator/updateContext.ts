@@ -5,7 +5,7 @@ import type { Store } from '../../engine/runtime/store.js';
 import { BindingSegments } from '../bindingSegments.js';
 import { checkSegmentAnchor } from '../segmentAnchors.js';
 import { carryQueue } from '../switchDelivery.js';
-import { checkSwitchTarget, type SwitchTargetPorts } from '../switchTarget.js';
+import { checkRebuildTarget, type SwitchTargetPorts } from '../switchTarget.js';
 import { EngineSwitchJournal, type SwitchIntent } from './engineSwitchJournal.js';
 
 export interface ContextUpdateRequest {
@@ -34,13 +34,16 @@ export interface ContextUpdateOutcome {
 
 interface UpdatePorts {
   targets: SwitchTargetPorts;
+  /** 授权侧提供的不透明版本，不能用账号记录 generation 或路由编号替代。 */
+  authorizationVersion?(engine: MainEngineId, accountId: string): string | undefined;
   configured?(intent: SwitchIntent): void;
   compact(id: string): Promise<void>;
   /** 仅本次工具边界实际暂停的轮可随段事务结算。 */
   safePoint(id: string): Promise<void | { pausedTurnId: string }>;
-  describe?(id: string, turn: string): Promise<string | undefined>;
+  /** 试开和释放均可让出执行权，提交时须同步复核排空归属。 */
+  checkDrain?(): void;
   probe(target: SwitchIntent['target']): Promise<NonNullable<SwitchIntent['proof']>>;
-  release(id: string): Promise<void>;
+  release(id: string, recheck: () => void): Promise<void>;
   brief(id: string): SameSessionDelegateBrief;
 }
 
@@ -87,6 +90,17 @@ export class ContextUpdates {
       },
       active: id => this.segments.active(id),
       fresh: id => this.fresh(id),
+      omittedPiEffort: row => {
+        if (row.kind !== 'chat' || row.ephemeral || row.account.type !== 'pi' || row.effort !== 'default') return false;
+        // 正式补号后 fresh 已失效；恢复仍按活动段的提交请求判断，不能只看配置占位。
+        const segment = this.segments.active(row.sessionId);
+        if (!segment?.seq || segment.engine !== 'pi' || segment.accountId !== row.account.accountId ||
+            segment.native !== (row.native?.id ?? null)) return false;
+        const intent = this.journal.find(row.sessionId, segment.requestId);
+        return !!intent && (intent.phase === 'committed' || intent.phase === 'configuring' || intent.phase === 'done') &&
+          intent.injection?.seq === segment.seq && intent.createdAt === row.createdAt && intent.target.engine === 'pi' &&
+          intent.target.accountId === segment.accountId && intent.target.model === row.model && intent.target.effort === 'default';
+      },
       native: (id, native) => {
         const current = this.segments.active(id);
         if (!current?.seq || current.native !== null) throw new Error('活动段已变化');
@@ -183,42 +197,45 @@ export class ContextUpdates {
       const engine = target?.engine ?? row.account.type;
       const source = { engine: row.account.type, place: ports.targets.routeOf(row.account).place, using: [] };
       const query = { source, engine, account: { family: MAIN_ENGINES[engine].family, id: target?.accountId ?? row.account.accountId },
-        model: target?.model ?? row.model, effort: target?.effort ?? row.effort ?? 'default' };
-      const preview = checkSwitchTarget(query, ports.targets);
+        model: target?.model ?? row.model, effort: target?.effort };
+      const preview = checkRebuildTarget(query, ports.targets);
       if (!preview.ok) throw new Error(preview.reason);
       const selected = preview.target;
+      const authorizationVersion = ports.authorizationVersion?.(engine, selected.account.id);
       let intent = this.journal.begin({ sessionId: id, requestId: randomUUID(), nativeMode: 'new',
         from: { engine: source.engine, accountId: row.account.accountId, place: source.place, native: row.native.id,
           model: row.model, effort: row.effort ?? 'default' },
         target: { engine, accountId: selected.account.id, place: selected.route.place, native: null, model: selected.model, effort: selected.effort },
-        epoch: this.store.bindingEpoch(id), seq: this.segments.active(id)?.seq ?? null, createdAt: row.createdAt }, Date.now());
+        epoch: this.store.bindingEpoch(id), seq: this.segments.active(id)?.seq ?? null, createdAt: row.createdAt, authorizationVersion }, Date.now());
+      const recheck = () => {
+        ports.checkDrain?.();
+        const current = this.store.get(id);
+        if (!current || current.revision !== row.revision || current.kind !== row.kind || current.createdAt !== row.createdAt ||
+            current.account.machine !== row.account.machine || current.account.type !== row.account.type ||
+            current.account.accountId !== row.account.accountId || current.native?.kind !== row.native?.kind ||
+            current.native?.id !== row.native?.id || current.model !== row.model || current.effort !== row.effort ||
+            this.store.bindingEpoch(id) !== intent.epoch) throw new Error('来源会话已变化');
+        const checked = checkRebuildTarget(query, ports.targets, selected);
+        if (!checked.ok) throw new Error(checked.reason);
+        if (ports.targets.routeOf(row.account).place !== source.place) throw new Error('来源位置已变化');
+        if (ports.authorizationVersion?.(engine, selected.account.id) !== authorizationVersion) throw new Error('目标授权版本已变化');
+      };
+      let proof: SwitchIntent['proof'];
       try {
         const pause = await ports.safePoint(id);
         intent = this.journal.advance(intent, 'success', Date.now());
         const lastTurnId = this.lastTurn(id);
-        let descriptionId;
-        if (ports.describe) {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            const deadline = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 15_000); });
-            descriptionId = await Promise.race([ports.describe(id, lastTurnId), deadline]);
-          } catch { /* 额度不足时用段锚点 */ }
-          finally { clearTimeout(timer); }
-        }
-        intent = this.journal.advance(intent, 'success', Date.now(), { descriptionId, lastTurnId });
-        const proof = await ports.probe({ ...intent.target });
+        intent = this.journal.advance(intent, 'success', Date.now(), { lastTurnId });
+        proof = await ports.probe({ ...intent.target });
         intent = this.journal.advance(intent, 'success', Date.now(), { proof });
         // 缺失委派证据不能当作无在办任务；提交前失败仍可沿用来源。
         ports.brief(id);
-        await ports.release(id);
+        recheck();
+        await ports.release(id, recheck);
         intent = this.journal.advance(intent, 'success', Date.now());
-        seq = this.commitSegmentRebuild(intent, pause?.pausedTurnId, () => {
-          const checked = checkSwitchTarget(query, ports.targets, selected);
-          if (!checked.ok) throw new Error(checked.reason);
-          if (ports.targets.routeOf(row.account).place !== source.place) throw new Error('来源位置已变化');
-        });
+        seq = this.commitSegmentRebuild(intent, pause?.pausedTurnId, recheck);
       } catch (error) {
-        this.journal.advance(intent, 'failure', Date.now());
+        this.journal.advance(intent, 'failure', Date.now(), { proof });
         throw error;
       }
       ports.configured?.(this.journal.find(id, intent.requestId)!);

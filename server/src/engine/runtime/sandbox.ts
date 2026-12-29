@@ -181,14 +181,14 @@ export async function connectSandbox(
             if (skills.has(spec.sessionId)) throw fault('CONFLICT', '技能会话已启动');
             skills.set(spec.sessionId, { id });
           }
-          const { native } = await link.call<Pick<DriverSession, 'native'>>('driver.start', { id, spec }, {
+          const { native, startReadback } = await link.call<Pick<DriverSession, 'native' | 'startReadback'>>('driver.start', { id, spec }, {
             signal: attempt.signal,
           }).catch(e => {
             if (!attempt.signal.aborted) sessions.delete(id);
             throw e;
           });
           return {
-            native, prompt: (turn) => send('prompt', turn), steer: (message) => send('steer', message),
+            native, startReadback, prompt: (turn) => send('prompt', turn), steer: (message) => send('steer', message),
             retract: (messageId) => send('retract', messageId), interrupt: (o) => send('interrupt', o),
             configure: (patch) => send('configure', patch), reply: (requestId, reply) => send('reply', requestId, reply),
             inventory: () => send('inventory'), context: () => send('context'), rewind: (to) => send('rewind', to),

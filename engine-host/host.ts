@@ -59,7 +59,7 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
     const entry: Binding = { pending };
     sessions.set(id, entry);
     try {
-      let result!: { native: DriverSession['native']; methods: string[] };
+      let result!: Pick<DriverSession, 'native' | 'startReadback'> & { methods: string[] };
       await pending.run(emit => driver.start(spec, emit), event => {
         if (event.kind === 'exit') {
           sessions.delete(id);
@@ -69,7 +69,7 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
       }, {
         signal, isCurrent: () => sessions.get(id) === entry,
         commit(live) {
-          result = { native: live.native, methods: methods.filter(m => !!live[m]) };
+          result = { native: live.native, startReadback: live.startReadback, methods: methods.filter(m => !!live[m]) };
           entry.session = live;
           entry.pending = undefined;
         },

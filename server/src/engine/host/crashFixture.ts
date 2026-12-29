@@ -7,7 +7,7 @@ import { vi } from 'vitest';
 import { turnHasMessage } from '@cosyee/shared';
 import type { AccountRef, EgressInfo, SessionConfig, StopInfo } from '@cosyee/shared';
 import type { CavemanLevel } from '../../toolkit/caveman.js';
-import { Manager } from '../../claude/manager.js';
+import { Manager, type ManagerOptions } from '../../claude/manager.js';
 import { CollabDb } from '../../collab/db.js';
 import { Mailbox } from '../../collab/mailbox.js';
 import { SessionMessenger } from '../../collab/sessionMsg.js';
@@ -448,7 +448,7 @@ export function crashFixture(
   }
 
   /** 每次都用独立目录。from 省略时是全新环境 */
-  function boot(from?: string, opts?: { manualMailbox?: boolean; rebuild?: boolean; cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
+  function boot(from?: string, opts?: { manualMailbox?: boolean; rebuild?: boolean; thresholdRebuild?: ManagerOptions['thresholdRebuild']; cavemanLevel?: () => CavemanLevel | null; rtkBin?: () => string | null }): Host {
     const home = path.join(root, 'run' + ++generation);
     if (from) fs.cpSync(from, home, { recursive: true, filter: copyable });
     const base = path.join(home, 'claude');
@@ -667,8 +667,13 @@ export function crashFixture(
       ...(opts?.cavemanLevel ? { cavemanLevel: opts.cavemanLevel } : {}),
       ...(opts?.rtkBin ? { rtkBin: opts.rtkBin } : {}),
       ...(opts?.rebuild ? {
+        thresholdRebuild: opts.thresholdRebuild,
         suggestAccount: () => ({ account: 'acctb', remainPct: 80 }),
-        accountModels: { remembered: () => CONFIG, defaults: () => CONFIG },
+        accountModels: {
+          remembered: () => CONFIG, defaults: () => CONFIG,
+          // Claude 首次预检和排空后的同步复检共用账号目录。
+          cliModels: id => id === 'acctb' || (opts.thresholdRebuild && id === 'a') ? [{ value: 'sonnet', displayName: 'Sonnet', efforts: ['low', 'medium'] }] : null,
+        },
         rebuildTargets: {
           accounts: { resolveMovedToResult: key => ({ ok: true, record: { ...key, generation: 1, place: 'host', dir: null,
             label: '', createdAt: 1, position: 1, removedAt: null, disabled: false, shown: true } }) },

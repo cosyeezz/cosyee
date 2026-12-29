@@ -2,7 +2,7 @@ import type { ConfigPorts } from '../../session/coordinator/configure.js';
 import { classifyEngineStop } from '../../session/coordinator/retryPolicy.js';
 import { randomUUID } from 'node:crypto';
 import {
-  applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, MAIN_ENGINES, type CompressionProgress, type ConfigureResult,
+  applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, MAIN_ENGINES, parseDelegateNotification, type CompressionProgress, type ConfigureResult,
   type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
   type EngineSessionInfo, type PermissionMode, type PromptReply, type QueueItem,
   type MainEngineId, type RunStatus, type SessionConfig, type StopInfo,
@@ -53,7 +53,7 @@ export interface V2MainOptions {
   onRewound?(): void;
   sendStop?(): { held: StopInfo | null; bind(runner: object): void; release(): void };
   onSendFailed?(messageId: string, error: unknown, delivery?: { held: StopInfo | null }): void;
-  onContext?(usage: NonNullable<ReturnType<EngineSession['state']>['context']>): void;
+  onContext?(usage: NonNullable<ReturnType<EngineSession['state']>['context']>, live?: V2MainEngine): void;
   /** 引擎确认配置变更（模型/强度）后通知宿主同步持久化配置 */
   onConfigured?(info: EngineSessionInfo, result: ConfigureResult): void;
   /** 压缩进度，五种来源共用 */
@@ -80,8 +80,8 @@ export interface V2MainEngine extends MainEngine {
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean, separateTail?: boolean): Promise<void>;
   /** 换号或重启前强行停下，回合留着以后续跑 */
   suspendTurn(): void;
-  /** 不换号、不重启了，停下的回合不再续跑 */
-  dropTurn(): void;
+  /** 放弃排空；重建撤销只解指定轮运行锁，不销持久中断记录。 */
+  dropTurn(rebuild?: { turnId: string }): void;
   /** 结清最早一组未决投递，只改队列，不开轮 */
   settleUnknown(messageId: string, choice: DeliveryChoice): Promise<boolean>;
   retryHead(text: string, next: SessionConfig, allowed: () => boolean): Promise<boolean>;
@@ -165,6 +165,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   /** 主代理连续自己查找、没有委派的轮次 */
   const streak = new SearchStreak();
   const turnLimit = 100_000;
+  let incompleteTurn = false;
   let turn: unknown[] = [], oldest = 0;
   // 溢出后环形覆盖，避免每个增量搬移十万条；只在读取时恢复时间顺序。
   function orderedTurn() {
@@ -243,27 +244,40 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     idle.unref();
   }
   /** 以回合消息里工具有没有结果为准。阶段要到下一段内容开始才更新，连续调工具时一直停在执行中 */
-  function toolRunning() {
+  function toolRunning(boundary?: unknown) {
+    // 自动换段只接受本轮主工具真正配对的结果；缺失、重复或子代理结果都不算安全点。
+    if (boundary !== undefined && incompleteTurn) return true;
+    let matched = boundary === undefined;
     const seen = new Set<string>();
     const open = new Set<string>();
     for (const data of orderedTurn()) {
       const msg = data as { type?: string; parent_tool_use_id?: unknown; message?: { content?: unknown } } | null;
       if (msg?.parent_tool_use_id || !Array.isArray(msg?.message?.content)) continue;
       for (const part of msg.message.content) {
-        if (part?.type === 'tool_use') { seen.add(part.id); open.add(part.id); }
-        else if (part?.type === 'tool_result') open.delete(part.tool_use_id);
+        if (part?.type === 'tool_use') {
+          // seen 中已不在 open 的编号已经闭合；历史重放不能重新打开它。
+          if (boundary !== undefined && seen.has(part.id)) continue;
+          seen.add(part.id);
+          open.add(part.id);
+        }
+        else if (part?.type === 'tool_result') {
+          const paired = open.delete(part.tool_use_id);
+          if (paired && data === boundary && part.tool_use_id) matched = true;
+        }
       }
     }
     for (const request of state.requests) if (request.toolUseId) open.delete(request.toolUseId);
     // 参数还在生成，工具消息没到
-    return open.size > 0 || (state.phaseToolUseId ? !seen.has(state.phaseToolUseId) : state.phase === 'tool-running');
+    return !matched || open.size > 0 || (state.phaseToolUseId ? !seen.has(state.phaseToolUseId) : state.phase === 'tool-running');
   }
   function checkBoundary(data?: unknown) {
     if (!gate?.reason || !state.turn || closing || interrupting || drainStopped || forced) return;
-    const content = (data as { message?: { content?: unknown } } | null)?.message?.content;
+    const msg = data as { parent_tool_use_id?: unknown; message?: { content?: unknown } } | null;
+    if (gate.reason === 'threshold' && msg?.parent_tool_use_id) return;
+    const content = msg?.message?.content;
     const toolResult = Array.isArray(content) && content.some(part => part?.type === 'tool_result');
     const decide = () => gate.boundary({ turn: !!state.turn, closing, toolResult,
-      toolRunning: (gate.reason === 'handoff' || toolResult) && toolRunning(),
+      toolRunning: (gate.reason === 'handoff' || toolResult) && toolRunning(gate.reason === 'threshold' ? data : undefined),
       prompt: gate.reason === 'handoff' ? !!cards?.list().length : !!state.requests.length,
       compacting: gate.reason === 'handoff' ? state.compaction?.phase === 'running' : compaction.active });
     let action = decide();
@@ -321,15 +335,33 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     return stateNote({ deny: added, disabledAgents: now.disabledAgents.filter(name => !startInputs!.agents.includes(name)) },
       new Set(added)) ?? '';
   }
+  /** 只认本次在投的完成通知；投递不明后主动重发会换消息号。 */
+  function deliveringNotice(item?: EngineQueueItem) {
+    if (item?.source !== 'system' || item.meta?.external !== true || !(session instanceof Session) ||
+        item.content.length !== 1 || item.content[0]?.type !== 'text') return;
+    const notice = parseDelegateNotification(item.content[0].text);
+    if (!notice?.resultId) return;
+    const current = session.store.receipts.stateOf(sessionId, item.messageId);
+    if (current?.state !== 'reserved' || !session.registry.mailbox.isDelivering(current.attempt)) return;
+    let id = notice.resultId;
+    const seen = new Set<string>();
+    while (id !== item.messageId) {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const receipt = session.store.receipts.stateOf(sessionId, id);
+      if (receipt?.state !== 'resent' || !receipt.replacement) return;
+      id = receipt.replacement;
+    }
+    return notice;
+  }
   /** 压缩后要带回的内容：纪要位置、接力重点、仍在跑的后台任务、启动后的工具限制 */
-  function contextText(record?: CompactionRecord, body = ''): string {
+  function contextText(record?: CompactionRecord, item?: EngineQueueItem, covered?: Set<string>): string {
     const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
-    const brief = init.delegateJobs?.sameSessionBrief(sessionId);
-    const unread = brief?.unreadResults.filter(({ resultId: id }) => {
-      // 只认完整编号，前后多出字符的不算已经写过。
-      const whole = new RegExp(`(?<!\\w)${id}(?!\\w)`);
-      return !whole.test(body) && !state.queue.some(item => item.content.some(part => part.type === 'text' && whole.test(part.text)));
-    });
+    const brief = init.delegateJobs?.sameSessionBrief(sessionId, covered ? item?.messageId : undefined);
+    const notice = brief?.unreadResults.length ? deliveringNotice(item) : undefined;
+    const unread = brief?.unreadResults.filter(r => !notice || r.resultId !== notice.resultId ||
+      r.conversationId !== notice.conversationId || r.toolUseId !== notice.toolUseId);
+    if (covered && unread) for (const result of unread) covered.add(result.resultId);
     return [
       init.decisions?.compactContext({ sessionId, phase: 'after' }) ?? '',
       focus && `【接力重点】\n${focus}`,
@@ -503,6 +535,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       turn[oldest] = data;
       oldest = (oldest + 1) % turnLimit;
     }
+    if (!incompleteTurn && turn.length >= turnLimit) {
+      incompleteTurn = true;
+      gate?.thresholdChanged?.(main);
+    }
     hooks.onEvent(data);
   }
   function syncCards() {
@@ -523,9 +559,12 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     if (event.kind === 'turn.end' && prior.turn?.turnId !== event.turnId) return;
     if (event.kind === 'message' && event.turnId && event.turnId !== prior.turn?.turnId) return;
     state = applyEngineEvent(state, event);
+    if (event.kind === 'closed' || state.status === 'exited') gate?.thresholdChanged?.(main);
     switch (event.kind) {
       case 'snapshot':
         oldest = 0;
+        incompleteTurn = !!event.data.truncated || event.data.turnMessages.length >= turnLimit;
+        gate?.thresholdChanged?.(main, incompleteTurn ? undefined : state.turn?.turnId);
         turn = event.data.turnMessages.slice(-turnLimit).filter(data => {
           const msg = data as Json | null;
           return msg?.type !== 'cosyee_user' || msg.source !== 'system';
@@ -539,6 +578,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       case 'turn.start':
         turn = [];
         oldest = 0;
+        incompleteTurn = false;
+        gate?.thresholdChanged?.(main, state.turn?.turnId);
         ran = true;
         swallowed = compaction.active ? swallowed : undefined;
         if (legacy.length) { legacy = []; syncCards(); }
@@ -638,7 +679,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     if (state.context && state.context !== prior.context) {
       const { usedTokens, windowSource, windowTokens } = state.context;
       if (usedTokens === null || !windowSource || triggerWindowSources.includes(windowSource)) {
-        options.onContext?.(state.context);
+        options.onContext?.(state.context, event.kind === 'context' && ran && state.turn && event.turnId === state.turn.turnId && !suspended() &&
+          !incompleteTurn && state.compaction?.phase !== 'running' && !compaction.active && !compaction.injecting && !interrupting && !forced && !state.requests.length ? main : undefined);
         if (ran && usedTokens !== null && windowTokens) {
           compaction.usage(usedTokens, windowTokens, state.context.compactAt);
         }
@@ -768,6 +810,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let cancelQuery: (() => void) | undefined;
   function shutdown() {
     if (closing || exited) return;
+    gate?.thresholdChanged?.(main);
     closing = true;
     pendingConfig = undefined;
     evolveMonitor.cancelOpen();
@@ -915,6 +958,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     catch (error) { report('展开消息', error); return text; }
   }
   function renderInput(item: EngineQueueItem) {
+    const jobs = init.delegateJobs;
+    const covered = jobs?.briefCarrier === item.messageId ? new Set<string>() : undefined;
     const part = item.content[0];
     if (item.meta?.compactInject || item.meta?.legacyReply || item.messageId === headId) return;
     if (part?.type !== 'text' || item.content.length !== 1 || item.meta?.displayText !== undefined) {
@@ -922,11 +967,14 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       const text = item.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
       if (text.trimStart().startsWith('/') || (!text.trim() && item.content.every(block => block.type === 'text')) ||
           !session.store.segmentHooks?.reserve(sessionId, item)) return;
-      const recovery = contextText(undefined, text);
+      const recovery = contextText(undefined, item, covered);
       if (!recovery) return;
       const body: EngineQueueItem = { ...item, content: [{ type: 'text', text: `${recovery}\n\n` }, ...item.content],
         meta: { ...item.meta, displayText: item.meta?.displayText ?? text } };
-      return { body, committed() { streak.reset(); } };
+      return { body, committed() {
+        streak.reset();
+        if (covered) jobs?.finishBrief(item.messageId, covered);
+      } };
     }
     const { text } = part;
     // 自动续接按系统头预留，但向用户展示和写入历史的仍是可见的继续消息。
@@ -945,16 +993,17 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const record = compaction.injecting;
     // 上次没投成又轮到同一条时仍由它带回。
     if (record && !text.startsWith('/') && (carrier === item.messageId || !carried(record))) {
-      body = { ...body, ...carry(body, record, contextText(record, expanded), text) };
+      body = { ...body, ...carry(body, record, contextText(record, item), text) };
     }
     if (text.trim() && !text.trimStart().startsWith('/') && item.messageId !== continuationId &&
         !('compactInject' in body.meta) && session instanceof Session && session.store.segmentHooks?.reserve(sessionId, item)) {
-      const recovery = contextText(undefined, expanded);
+      const recovery = contextText(undefined, item, covered);
       if (recovery) body = { ...body, content: [{ type: 'text', text: `${recovery}\n\n` }, ...body.content],
         meta: { ...body.meta, displayText: text } };
     }
     return { body, committed() {
       streak.reset();
+      if (covered) jobs?.finishBrief(item.messageId, covered);
       if (now) init.announced?.set(now);
       if (!prefix.length) return;
       notes = notes.filter(n => !prefix.includes(n));
@@ -1112,7 +1161,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       });
     },
     suspendTurn,
-    dropTurn: () => { if (session instanceof Session) session.unsuspend(); },
+    dropTurn(rebuild) {
+      if (!(session instanceof Session)) return;
+      if (!rebuild) session.unsuspend();
+      else if (!closing) session.releaseRebuildPause(rebuild.turnId);
+    },
     holdForHandoff(messageId) {
       headId = messageId;
       parked = true;

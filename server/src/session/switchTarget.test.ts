@@ -136,6 +136,13 @@ describe('位置与网络', () => {
   });
 });
 
+it('普通 Pi 预检仍按目录校验 default', () => {
+  const f = fixture('pi');
+  f.request.effort = 'default';
+  f.models.mockReturnValue([{ id: 'model1', efforts: ['high'] }]);
+  expect(f.check()).toEqual({ ok: false, reason: 'effort-invalid' });
+});
+
 describe('模型和强度', () => {
   it.each<[string, EngineConfigModels | undefined]>([
     ['models-unavailable', undefined], ['models-unavailable', []], ['model-missing', ['other']],

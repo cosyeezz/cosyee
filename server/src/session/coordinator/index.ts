@@ -32,7 +32,7 @@ interface Ports extends DrainPorts {
   send(cmd: Command<'send'>, context?: SendContext): Promise<Accepted | void>;
   stop(id: string, messageId?: string, queuedOnly?: boolean, fastCancel?: boolean): Promise<StopDisposition>;
   config: ConfigPorts;
-  rebuild?(id: string, entry: RebuildSwitch | undefined, target: Command<'handoff'>['choice']['target'], reason: 'manual' | 'account-switch', run?: boolean): Promise<SwitchAccountResult>;
+  rebuild?(id: string, entry: RebuildSwitch | undefined, target: Command<'handoff'>['choice']['target'], reason: 'manual' | 'account-switch' | 'threshold', run?: boolean): Promise<SwitchAccountResult>;
   switches: Pick<SwitchAccount, 'start'>;
   handoffs: Pick<Handoff, 'handoffSession' | 'retryAccepted'>;
   plan(): PlanPorts;
@@ -111,13 +111,14 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
         break;
       case 'configure': return this.configuration.run(id, cmd.config, cmd.cwd);
       case 'switch-account': {
+        this.cancelThreshold(id);
         const { account, model, effort, force, run } = cmd;
         const base = this.source.config.read(id);
         if (this.source.rebuild && !context?.quota && !context?.organizing) {
           if (!base) return Promise.resolve({ ok: false, code: 409, error: '来源配置不可用' });
           const rebuild = this.source.rebuild;
           task = this.source.switches.start(id, account, { force, run, rebuild: entry => {
-            return rebuild(id, entry, { account, model: model ?? base.model, effort: effort ?? base.effort }, 'account-switch', run);
+            return rebuild(id, entry, { account, model: model ?? base.model, effort }, 'account-switch', run);
           } });
           break;
         }
@@ -150,6 +151,11 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
       return { status: 'failed', code: code === 400 || code === 404 || code === 410 || code === 500 ? code : 409,
         error: error instanceof Error ? error.message : String(error) };
     });
+  }
+
+  threshold(id: string, target: Command<'handoff'>['choice']['target']) {
+    if (this.closed || !this.source.rebuild || this.occupants(id).some(item => item !== 'turn')) return;
+    return this.source.rebuild(id, undefined, target, 'threshold');
   }
 
   override dispose() {

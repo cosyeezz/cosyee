@@ -257,7 +257,7 @@ describe('useSessionStream 历史缓存', () => {
 describe('useSessionStream 分页加载与 rAF 流式合并', () => {
   it('首页带 range/hasMore/meta，loadOlder 向上翻页 prepend 且保持已有轮引用不变', async () => {
     const page1 = {
-      version: 'v1',
+      version: '6.100.1',
       entries: [
         { type: 'user', uuid: 'u2', parentUuid: 'a1', message: { role: 'user', content: '第二问' } },
         { type: 'assistant', uuid: 'a2', parentUuid: 'u2', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: '第二答' }] } },
@@ -272,7 +272,7 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
       },
     };
     const page2 = {
-      version: 'v1',
+      version: '6.100.1',
       entries: [
         { type: 'user', uuid: 'u1', parentUuid: null, message: { role: 'user', content: '第一问' } },
         { type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: '第一答' }] } },
@@ -301,7 +301,7 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
 
   it('loadAllOlder 使用 turns=all 一次拉回全部更早轮并更新缓存', async () => {
     h.history.mockResolvedValueOnce({
-      version: 'v1',
+      version: '6.100.1',
       entries: [{ type: 'user', uuid: 'u3', message: { role: 'user', content: '三' } }],
       hasMore: true,
       range: { startLine: 7, endLine: 8, startTurn: 2, endTurn: 3, totalEntries: 6, totalTurns: 3 },
@@ -310,7 +310,7 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
     expect(last!.hasMore).toBe(true);
 
     h.history.mockResolvedValueOnce({
-      version: 'v1',
+      version: '6.100.1',
       entries: [
         { type: 'user', uuid: 'u1', parentUuid: null, message: { role: 'user', content: '一' } },
         { type: 'user', uuid: 'u2', parentUuid: 'u1', message: { role: 'user', content: '二' } },
@@ -326,7 +326,7 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
 
     // 切回后复用缓存（hasMore 仍为 false，且含全部 3 轮）
     await show(null);
-    h.history.mockResolvedValueOnce({ version: 'v1', unchanged: true });
+    h.history.mockResolvedValueOnce({ version: '6.100.1', unchanged: true });
     await show(SID);
     expect(last!.hasMore).toBe(false);
     expect(last!.conv.turns.map((t) => t.id)).toEqual(['t0', 't1', 't2']);
@@ -334,14 +334,14 @@ describe('useSessionStream 分页加载与 rAF 流式合并', () => {
 
   it('ensureLoaded 循环翻页直到目标轮出现', async () => {
     h.history.mockResolvedValueOnce({
-      version: 'v1',
+      version: '6.100.1',
       entries: [{ type: 'user', uuid: 'u2', message: { role: 'user', content: '二' } }],
       hasMore: true,
       range: { startLine: 3, endLine: 4, startTurn: 1, endTurn: 2, totalEntries: 4, totalTurns: 2 },
     });
     await show(SID);
     h.history.mockResolvedValueOnce({
-      version: 'v1',
+      version: '6.100.1',
       entries: [{ type: 'user', uuid: 'u1', message: { role: 'user', content: '一' } }],
       hasMore: false,
       range: { startLine: 1, endLine: 2, startTurn: 0, endTurn: 1, totalEntries: 4, totalTurns: 2 },

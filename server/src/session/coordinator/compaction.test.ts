@@ -1,11 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CompressionProgress } from '@cosyee/shared';
+import type { CompactionSince } from '../../engine/contract.js';
 import { Compaction, COMPACT_ATTEMPTS, COMPACT_LIMIT_MS, TIDY_TIMEOUT_MS, compactLine, type CompactionIO, type CompactionRecord } from './compaction.js';
 
 const ok = { ok: true, interrupted: false, compacted: false };
 const packed = { ...ok, compacted: true };
 const failed = { ok: false, interrupted: false, compacted: false };
 const flush = () => vi.advanceTimersByTimeAsync(0);
+
+function history(times: number[]) {
+  return async (since: CompactionSince) => {
+    if (typeof since === 'number') return times.some(at => at >= since);
+    let consumed = 0;
+    for (const at of times) {
+      if (at < since.at || (at === since.at && ++consumed <= since.consumed)) continue;
+      since.onMatch?.({ at, consumed: at === since.at ? consumed : 1 });
+      return true;
+    }
+    return false;
+  };
+}
 
 function setup(saved?: CompactionRecord) {
   const box = { saved, running: false, steerable: false, suspended: false, allowed: true, completed: false, more: false };
@@ -19,7 +33,7 @@ function setup(saved?: CompactionRecord) {
     tidy: vi.fn(async (_id: string, _steer: boolean) => { box.running = true; }),
     compact: vi.fn(async (_focus?: string) => { box.running = true; }),
     interrupt: vi.fn(async () => {}),
-    completed: vi.fn(async (_since: number) => box.completed),
+    completed: vi.fn(async (_since: CompactionSince) => box.completed),
     deliver: vi.fn(async (_r: CompactionRecord) => box.more), steerContext: vi.fn(async () => {}),
     release: vi.fn(async () => box.more),
     publish: (p: CompressionProgress) => { progress.push(p); }, settled: vi.fn(), now: Date.now,
@@ -128,7 +142,7 @@ describe('写库故障', () => {
     u.box.completed = true;
     u.flow.recover();
     await flush();
-    expect(u.io.completed.mock.calls).toEqual([[disk.callAt]]);
+    expect(u.io.completed.mock.calls).toEqual([[{ at: disk.callAt, consumed: 0, onMatch: expect.any(Function) }]]);
     expect(u.box.saved?.stage).toBe('inject');
     expect(u.io.deliver).toHaveBeenCalledOnce();
     counts(u, 0, 0, [true], 0);
@@ -358,6 +372,158 @@ describe('正常流程', () => {
 });
 
 describe('到线', () => {
+  it.each(['压中', '压后'])('%s 先降后升，同毫秒的旧边界与轮末标记都不能结清新请求', async timing => {
+    const t = setup();
+    Object.assign(t.box, { running: true, steerable: true });
+    t.flow.usage(95, 100);
+    const first = t.box.saved!.id;
+    t.flow.compaction({ trigger: 'auto', phase: 'running' }, Date.now());
+    if (timing === '压中') t.flow.usage(0, 100);
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, Date.now(), true);
+    if (timing === '压后') t.flow.usage(0, 100);
+    t.flow.usage(95, 100);
+    expect(t.box.saved!.id).not.toBe(first);
+    expect(t.box.saved).toMatchObject({ stage: 'check', origin: 'threshold' });
+    t.read(true);
+    await t.end(packed);
+    expect(t.io.compact).toHaveBeenCalledOnce();
+    expect(t.io.deliver).not.toHaveBeenCalled();
+    await t.end();
+    expect(t.io.completed).toHaveBeenCalledWith(expect.objectContaining({ at: 1_000, consumed: 1 }));
+    expect(t.io.compact).toHaveBeenCalledTimes(2);
+    await t.end(packed);
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+  });
+
+  it.each([1, 2])('同毫秒历史有 %i 条边界：重启只跳过已消费的第一代', async count => {
+    const t = setup();
+    t.box.running = true;
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, Date.now(), true);
+    t.flow.request('第二代');
+    await t.end(packed);
+    expect(t.io.compact).toHaveBeenCalledOnce();
+    const u = setup(JSON.parse(JSON.stringify(t.box.saved)));
+    t.flow.dispose();
+    u.io.completed.mockImplementation(history(Array(count).fill(1_000)));
+    u.flow.recover();
+    await flush();
+    expect(u.io.completed).toHaveBeenCalledWith(expect.objectContaining({ at: 1_000, consumed: 1 }));
+    expect(u.io.compact).toHaveBeenCalledTimes(count === 2 ? 0 : 1);
+    expect(u.io.deliver).toHaveBeenCalledTimes(count === 2 ? 1 : 0);
+  });
+
+  it('同毫秒连续从历史确认完成，每条证据只用一次', async () => {
+    const t = setup();
+    t.io.completed.mockImplementation(history([1_000, 1_000]));
+    for (let n = 1; n <= 3; n++) {
+      t.box.running = true;
+      t.flow.request('整理');
+      await t.end();
+      await t.end();
+      expect(t.io.completed).toHaveBeenLastCalledWith(expect.objectContaining({ at: 1_000, consumed: n - 1 }));
+      expect(t.box.saved?.stage).toBe(n === 3 ? 'compact' : 'inject');
+      if (n < 3) t.flow.delivered(t.box.saved!.id);
+    }
+    expect(t.io.deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it('历史命中晚于命令时，下一代不能复用上一代的完成证据', async () => {
+    const t = setup();
+    const times = [1_000, 1_000, 1_000, 1_000];
+    t.io.completed.mockImplementation(history(times));
+    for (const at of times) t.flow.compaction({ trigger: 'auto', phase: 'done' }, at, true);
+    t.box.running = true;
+    t.flow.request('第五代');
+    await t.end();
+    expect(t.box.saved).toMatchObject({ callAt: 1_000, historyCursor: { at: 1_000, consumed: 4 } });
+    vi.setSystemTime(1_001);
+    times.push(1_001);
+    await t.end();
+    expect(t.box.saved).toMatchObject({ stage: 'inject', historyCursor: { at: 1_001, consumed: 1 } });
+    t.flow.delivered(t.box.saved!.id);
+    t.box.running = true;
+    t.flow.request('第六代');
+    await t.end();
+    await t.end();
+    expect(await t.io.completed.mock.results.at(-1)!.value).toBe(false);
+    expect(t.box.saved).toMatchObject({ stage: 'compact', callAt: 1_001, attempt: 2 });
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+    times.push(1_001);
+    await t.end();
+    expect(t.box.saved).toMatchObject({ stage: 'inject', historyCursor: { at: 1_001, consumed: 2 } });
+    expect(t.io.deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([99, 0])('压缩启动前最新观测 %i 优先于触发快照 91', latest => {
+    const t = setup();
+    t.flow.usage(91, 100);
+    t.flow.usage(latest, 100);
+    t.flow.compaction({ trigger: 'auto', phase: 'running' }, Date.now());
+    t.flow.usage(8, 100);
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, Date.now());
+    expect(t.flow.injecting?.before).toBe(latest);
+  });
+
+  it('无宿主流程的原生 running 在中断轮末失效，下一轮降线后可再次触发', async () => {
+    const t = setup();
+    t.box.running = true;
+    t.flow.compaction({ trigger: 'auto', phase: 'running' }, Date.now());
+    await t.end({ ok: false, interrupted: true, compacted: false });
+    t.flow.usage(5, 100);
+    t.flow.usage(91, 100);
+    expect(t.box.saved).toMatchObject({ origin: 'threshold', before: 91 });
+  });
+
+  it.each([92, null, undefined])('压后 %s 不反复触发，新增增长可再次压缩', afterTokens => {
+    const t = setup();
+    t.flow.usage(95, 100);
+    t.flow.compaction({ trigger: 'auto', phase: 'done', afterTokens }, Date.now());
+    for (const n of [null, undefined, NaN, -1, Infinity, 92, 92, 95]) t.flow.usage(n, 100);
+    expect(t.flow.active).toBe(false);
+    t.flow.usage(93, 100);
+    expect(t.flow.active).toBe(true);
+  });
+
+  it('钩子已经处理的原生压缩不留记录，但轮末标记也不能结清后来的模型请求', async () => {
+    const t = setup();
+    t.box.running = true;
+    t.flow.compaction({ trigger: 'auto', phase: 'done' }, Date.now(), true);
+    t.flow.request('第二次');
+    await t.end(packed);
+    expect(t.io.compact).toHaveBeenCalledWith('第二次');
+    t.flow.compaction({ trigger: 'manual', phase: 'done', beforeTokens: 0 }, Date.now());
+    await t.end(packed);
+    expect(t.io.deliver).toHaveBeenCalledOnce();
+    expect(t.progress.at(-1)).toMatchObject({ phase: 'done', before: 0 });
+  });
+
+  it.each([0, 123, null, undefined, -1, NaN, Infinity])('完成实测 %s 优先，未知回退压前快照，落盘恢复一致', async beforeTokens => {
+    const t = setup();
+    t.flow.usage(80, 100);
+    t.flow.start('quota');
+    t.flow.compaction({ trigger: 'manual', phase: 'running', beforeTokens: 81 }, Date.now());
+    t.flow.usage(8, 100);
+    t.flow.compaction({ trigger: 'manual', phase: 'done', beforeTokens, afterTokens: 8 }, Date.now());
+    await t.end(packed);
+    const before = beforeTokens === 0 || beforeTokens === 123 ? beforeTokens : 81;
+    expect(t.progress.at(-1)).toMatchObject({ phase: 'done', before, after: 8 });
+    const u = setup(JSON.parse(JSON.stringify(t.box.saved)));
+    u.flow.recover();
+    expect(u.flow.injecting?.before).toBe(before);
+  });
+
+  it('流程外无压前快照时不拿压后值补零，实测零仍保留', () => {
+    const t = setup();
+    t.flow.compaction({ trigger: 'auto', phase: 'running' }, Date.now());
+    t.flow.usage(8, 100);
+    t.flow.compaction({ trigger: 'auto', phase: 'done', beforeTokens: null }, Date.now());
+    expect(t.progress.at(-1)?.before).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(t.box.saved))).not.toHaveProperty('before');
+    t.flow.compaction({ trigger: 'auto', phase: 'done', beforeTokens: 0 }, Date.now());
+    expect(t.progress.at(-1)?.before).toBe(0);
+    expect(t.box.saved?.before).toBe(0);
+  });
+
   it('取窗口九成与引擎压缩线的较小者', () => {
     expect(compactLine(200)).toBe(180);
     expect(compactLine(200, 160)).toBe(152);
@@ -586,7 +752,7 @@ describe('重启恢复', () => {
     t.box.completed = true;
     t.flow.recover();
     await flush();
-    expect(t.io.completed).toHaveBeenCalledWith(5);
+    expect(t.io.completed).toHaveBeenCalledWith(expect.objectContaining({ at: 5, consumed: 0 }));
     expect(t.io.compact).not.toHaveBeenCalled();
     expect(t.io.deliver).toHaveBeenCalledOnce();
     const u = setup(record({ stage: 'compact', attempt: 1, callAt: 5 }));

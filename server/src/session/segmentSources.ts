@@ -61,7 +61,7 @@ interface Ports {
   native: Transcripts['locate'];
   runtime: Transcripts['locate'];
   stat(file: string): Promise<Pick<Stats, 'size' | 'mtimeMs' | 'dev' | 'ino'>>;
-  parsedHistory(file: string, segment: Segment): Promise<ReadDiagnostics & { parsed: ParsedHistory }>;
+  parsedHistory(file: string, segment: Segment): Promise<ReadDiagnostics & { parsed?: ParsedHistory }>;
 }
 
 type Absent = { status: 'unopened' | 'missing' | 'empty' | 'corrupt' | 'mismatch' | 'duplicate'; range: null; file?: string; version: string };
@@ -77,8 +77,8 @@ function failure(error: unknown) {
 }
 
 // 每次请求建一份计划。按需定位，不能为取最新一页先 stat 全部旧段。
-export function segmentSources(segments: readonly Segment[], cwd: string, ports: Ports) {
-  const owners = new Map<string, number>();
+export function segmentSources(segments: readonly Segment[], cwd: string, ports: Ports,
+    owners = new Map<string, Segment>()) {
   return segments.map((segment, index) => {
     const { seq, engine, native, sessionId } = segment;
     if (seq !== index || sessionId !== segments[0]?.sessionId) throw new Error('分段目录不连续');
@@ -108,10 +108,11 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
     let pending: ReturnType<typeof inspect> | undefined;
     const locate = () => pending ??= inspect();
     // 历史和用量均从新到旧；定位和版本探测不能抢占文件。
-    const duplicate = (key: string) => owners.has(key) && owners.get(key) !== seq;
+    // 分叉链各宿主的 seq 都从零开始；用本次计划中的段对象区分认领者。
+    const duplicate = (key: string) => owners.has(key) && owners.get(key) !== segment;
     function claim(key: string) {
       if (duplicate(key)) return false;
-      owners.set(key, seq);
+      owners.set(key, segment);
       return true;
     }
     async function read(): Promise<Source> {
@@ -123,7 +124,7 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
         const { parsed, badLines, identityMatches } = await ports.parsedHistory(file, segment);
         if (identityMatches !== true) return absent('mismatch', file, version);
         if (!claim(key)) return absent('duplicate', file, version);
-        if (badLines) return absent('corrupt', file, version);
+        if (badLines || !parsed) return absent('corrupt', file, version);
         const { active } = parsed;
         if (!active.length) return absent('empty', file, version);
         return { file, status: 'ready', parsed, version,
@@ -132,7 +133,7 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
         return absent(failure(error), file, version);
       }
     }
-    return { segment, root, id, identity, locate, read, adapter: ports.adapter, duplicate, claim, owns: (key: string) => owners.get(key) === seq };
+    return { segment, root, id, identity, locate, read, adapter: ports.adapter, duplicate, claim, owns: (key: string) => owners.get(key) === segment };
   });
 }
 

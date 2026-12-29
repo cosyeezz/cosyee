@@ -321,6 +321,20 @@ it('无号、冲突或外轮终态都不能关闭本轮，来晚的成功条目�
   expect(a.phases()[1]).toMatchObject({ operationId: 'terminal', data: { phase: 'failed' } });
 });
 
+it.each([null, undefined, 0, 99])('普通轮 tokenUsage.last.totalTokens=%s 透传到原生压缩帧', async totalTokens => {
+  const a = await fixture().open();
+  await a.s.prompt({ turnId: 'p', messages: [{ messageId: 'm', source: 'user', content: [{ type: 'text', text: '普通' }] }] });
+  a.notify('thread/tokenUsage/updated', { turnId: 'prompt-1', tokenUsage: { last: { totalTokens }, modelContextWindow: 400000 } });
+  a.item('prompt-1', 'auto', 'started');
+  a.item('prompt-1', 'auto');
+  a.end('prompt-1');
+  const frames = a.events.filter(e => e.kind === 'message').map(e => e.data as Json);
+  const boundary = frames.find(f => f.subtype === 'compact_boundary');
+  expect(boundary).toBeDefined();
+  if (totalTokens == null) expect(boundary!.compact_metadata).not.toHaveProperty('pre_tokens');
+  else expect(boundary!.compact_metadata.pre_tokens).toBe(totalTokens);
+});
+
 it('普通轮自动压缩不带标记，隔轮旧通知不能冒充新的手动命令或自发轮', async () => {
   const a = await fixture().open();
   await a.s.compact!({ operationId: 'old' });

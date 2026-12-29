@@ -28,12 +28,37 @@ const INTERRUPT_PREFIX = '[Request interrupted by user';
 const CMD_NAME_RE = /<command-name>\s*([^<]*?)\s*<\/command-name>/;
 const CMD_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/;
 
+type HistoryNotice = { seq: number; beforeTurn: number; text: string };
+type HistoryMeta = SessionMeta & { historyNotices?: HistoryNotice[] };
+
+export function historyNotices(meta?: SessionMeta) {
+  return (meta as HistoryMeta | undefined)?.historyNotices;
+}
+
+// 新页覆盖的段以新结果为准；段恢复后即使没有新提示也不可沿用旧提示。
+export function prependNotices(meta: SessionMeta, older: SessionMeta, firstSeq = Infinity): SessionMeta {
+  const earlier = historyNotices(older);
+  if (!earlier?.length) return meta;
+  const newer = historyNotices(meta) ?? [];
+  const seen = new Set(newer.map(n => n.seq));
+  const fresh = earlier.filter(n => n.seq < firstSeq && !seen.has(n.seq));
+  if (!fresh.length) return meta;
+  const merged: HistoryMeta = { ...meta, historyNotices: [...fresh, ...newer] };
+  return merged;
+}
+
+function gapSequence(raw: unknown) {
+  if (!isObj(raw) || raw.isSidechain === true || raw.type !== 'system' || raw.subtype !== 'segment_unavailable') return;
+  const seq = raw.seq;
+  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 && seq < 2 ** 21) return seq;
+}
+
 interface Ctx {
   turns: Turn[];
   cur: Draft | null;
   /** 最近一次收起的轮的草稿（取它的 book 供实时事件接着用） */
   last: Draft | null;
-  meta: SessionMeta;
+  meta: HistoryMeta;
   /** 子代理模式：条目全是 isSidechain，且首条 user 是 prompt */
   sub: boolean;
   /** 当前轮由斜杠命令开启时的命令名 / 参数；紧随其后的技能正文条目据此建 user 来源的技能加载 */
@@ -138,6 +163,8 @@ function activeBranch(entries: unknown[]): unknown[] {
   const nodes = new Map<string, Node>();
   let leaf: string | null = null;
   for (const raw of entries) {
+    // 跨段页已逐文件裁过分支，不能从最后一段的叶节点反向裁掉前面的独立根。
+    if (gapSequence(raw) !== undefined) return entries;
     if (!isObj(raw) || raw.isSidechain === true) continue;
     const id = str(raw.uuid);
     if (!id) continue;
@@ -221,6 +248,7 @@ function processEntries(
   turnOffset = 0,
   serverMeta?: Pick<SessionMeta, 'cache' | 'compactions'>,
   peerMsgIds?: readonly string[],
+  crossSegment = false,
 ): Ctx {
   const hasServerMeta = !sub && Boolean(serverMeta && (serverMeta.cache?.length || serverMeta.compactions?.length));
   const initialMeta: SessionMeta = hasServerMeta
@@ -232,10 +260,20 @@ function processEntries(
   const peerSet = !sub && peerMsgIds && peerMsgIds.length > 0 ? new Set(peerMsgIds) : null;
   const ctx: Ctx = { turns: [], cur: null, last: null, meta: initialMeta, sub, cmd: null, turnOffset, serverMeta: hasServerMeta, notes: [], peerMsgIds: peerSet };
   let last = 0;
-  // 分页条目已由服务端基于全量裁剪过活跃分支（turnOffset > 0 或带 serverMeta）；全量/旧版客户端仍走 activeBranch
-  const source = sub || turnOffset > 0 || hasServerMeta ? entries : activeBranch(entries);
+  // 跨段页已逐段裁过分支；即便从零开始且没有全量元数据，也不能把各段当作同一棵树。
+  const source = sub || crossSegment || turnOffset > 0 || hasServerMeta ? entries : activeBranch(entries);
+  let seenGaps: Set<number> | undefined;
   for (const raw of source) {
     if (!isObj(raw)) continue;
+    const seq = sub ? undefined : gapSequence(raw);
+    if (seq !== undefined) {
+      if (!seenGaps?.has(seq)) {
+        (seenGaps ??= new Set()).add(seq);
+        (ctx.meta.historyNotices ??= []).push({ seq, beforeTurn: turnOffset + ctx.turns.length + (ctx.cur ? 1 : 0),
+          text: `第 ${seq + 1} 段历史不可用` });
+      }
+      continue;
+    }
     const at = entryTime(raw, last);
     last = at;
     if (!sub && raw.isSidechain === true) continue; // 主会话文件里的子代理内容不展示（走 subagent 接口）
@@ -401,6 +439,7 @@ export function buildFromHistory(
   opts: {
     running?: boolean;
     turnOffset?: number;
+    crossSegment?: boolean;
     meta?: Pick<SessionMeta, 'cache' | 'compactions'>;
     /** 收集本页的委派完成 / 停止通知（分页翻到更早一页时用来落定那页里的委派） */
     notesOut?: DelegateNoteAt[];
@@ -409,7 +448,7 @@ export function buildFromHistory(
   } = {},
 ): ConvState {
   const offset = opts.turnOffset && opts.turnOffset > 0 ? opts.turnOffset : 0;
-  const ctx = processEntries(entries, false, opts.running === true, offset, opts.meta, opts.peerMsgIds);
+  const ctx = processEntries(entries, false, opts.running === true, offset, opts.meta, opts.peerMsgIds, opts.crossSegment);
   if (opts.notesOut) opts.notesOut.push(...ctx.notes);
   return offset > 0
     ? { turns: ctx.turns, meta: ctx.meta, book: ctx.last?.book ?? null, turnOffset: offset }
@@ -430,11 +469,14 @@ export function prependFromHistory(
   newerNotes: readonly DelegateNoteAt[] = [],
   notesOut?: DelegateNoteAt[],
   peerMsgIds?: readonly string[],
+  crossSegment = false,
 ): ConvState {
   const offset = startTurn > 0 ? startTurn : 0;
-  const older = buildFromHistory(olderEntries, { running: false, turnOffset: offset, notesOut, peerMsgIds });
+  const older = buildFromHistory(olderEntries, { running: false, turnOffset: offset, notesOut, peerMsgIds, crossSegment });
   // older.turns 是刚构建的、没人持有引用，可以原地落定
   for (const { n, at } of newerNotes) settleFromNotification(older.turns, n, at);
+  const meta = prependNotices(conv.meta, older.meta);
+  if (meta !== conv.meta) conv = { ...conv, meta };
   if (older.turns.length === 0) {
     return offset === (conv.turnOffset ?? 0)
       ? conv

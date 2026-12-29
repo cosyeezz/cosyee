@@ -16,10 +16,12 @@ interface DrainSessionsResult {
 }
 
 interface GlobalGate { draining: boolean; holding: boolean }
-export type GateView = Pick<DrainGate, 'reason' | 'holding' | 'subscribe' | 'boundary'>;
+export type GateView = Pick<DrainGate, 'reason' | 'holding' | 'subscribe' | 'boundary' | 'thresholdChanged'>;
 
 export class DrainGate {
   private listeners = new Set<() => void>();
+  thresholdChanged?: (runner: Runner, turnId?: string) => void;
+  owner?: symbol;
   local?: DrainReason;
   handoff = false;
   closing = false;
@@ -30,7 +32,7 @@ export class DrainGate {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-  dispose() { this.listeners.clear(); }
+  dispose() { this.thresholdChanged = undefined; this.listeners.clear(); }
   notify() { for (const fn of this.listeners) fn(); }
   boundary(facts: Omit<Parameters<typeof atBoundary>[0], 'reason'>) {
     return this.reason ? atBoundary({ ...facts, reason: this.reason }) : 'wait';
@@ -141,7 +143,9 @@ export class Drains {
     gate.notify();
   }
   retainSwitch(id: string) {
+    this.cancelThreshold(id);
     const gate = this.gate(id);
+    gate.owner = undefined;
     gate.local = 'account';
     this.syncFlowHolds(id, false);
     gate.notify();
@@ -208,6 +212,7 @@ export class Drains {
     const state = w.state;
     clearTimeout(w.timer);
     if (state.outcome === 'waiting') {
+      if (state.reason === 'threshold') return;
       w.timer = setTimeout(() => this.advance(id, scope, w, { type: 'tick', now: this.ports.now(), runner: this.facts(r) }),
         Math.max(0, state.checkAt - this.ports.now()));
       w.timer.unref?.();
@@ -220,7 +225,7 @@ export class Drains {
     w.finish(result);
     if (outcome === 'cancelled') return;
     // 任一时限到达，两个观察者共享同一次停机；取消则只撤自己的观察者。
-    for (const [other, wait] of group) if (wait.runner === r) {
+    for (const [other, wait] of group) if (wait.runner === r && wait.turnId === w.turnId) {
       clearTimeout(wait.timer);
       group.delete(other);
       wait.finish(result);
@@ -241,6 +246,13 @@ export class Drains {
   }
   private signal(id: string, runner: Runner, event: Event, turnId?: string) {
     for (const [scope, w] of this.waits.get(id) ?? []) {
+      // 先检验等待者是否仍是当前代。不能先按事件轮次过滤，否则换代后旧 Promise 永远等不到事件。
+      if (scope === 'single' && w.state.outcome === 'waiting' && w.state.reason === 'threshold' &&
+          (this.ports.runners.get(id) !== w.runner || (w.runner.turnId && w.runner.turnId !== w.turnId) ||
+           (runner === w.runner && turnId && turnId !== w.turnId && !runner.turnId))) {
+        this.cancelThreshold(id);
+        continue;
+      }
       if (w.runner === runner && (!turnId || !w.turnId || turnId === w.turnId)) this.advance(id, scope, w, event);
     }
   }
@@ -258,7 +270,15 @@ export class Drains {
       this.gates.delete(id);
     }
   }
-  drainSession(id: string, opts: { reason?: DrainReason; timeoutMs?: number; force?: boolean } = {}): Promise<DrainOutcome> {
+  cancelThreshold(id: string) {
+    if (this.gates.get(id)?.local === 'threshold') this.cancelSessionDrain(id);
+  }
+  runnerChanged(id: string) {
+    const w = this.waits.get(id)?.get('single');
+    if (w && w.runner !== this.ports.runners.get(id)) this.cancelThreshold(id);
+  }
+  ownsDrain(id: string, owner: symbol) { return this.gates.get(id)?.owner === owner; }
+  drainSession(id: string, opts: { reason?: DrainReason; owner?: symbol; timeoutMs?: number; force?: boolean } = {}): Promise<DrainOutcome> {
     if (this.closed) return Promise.resolve('cancelled');
     const current = this.singles.get(id);
     if (current) {
@@ -267,12 +287,20 @@ export class Drains {
       return current;
     }
     const gate = this.gate(id);
+    gate.owner = opts.owner;
     const reason = gate.local = opts.reason ?? 'restart';
     this.syncFlowHolds(id);
     const r = this.ports.runners.get(id);
     if (!r) return Promise.resolve('idle');
+    if (reason === 'threshold') {
+      const expected = r.turnId;
+      gate.thresholdChanged = (runner, turnId) => {
+        if (runner === r && (!turnId || turnId !== expected)) this.cancelThreshold(id);
+      };
+    }
     const promise = this.wait(id, 'single', r, reason, opts.timeoutMs, opts.force).then(result => {
       if (this.singles.get(id) !== promise) return 'cancelled' as const;
+      gate.thresholdChanged = undefined;
       this.singles.delete(id);
       return result.outcome;
     });
@@ -323,6 +351,8 @@ export class Drains {
   cancelSessionDrain(id: string, opts?: { release?: boolean }) {
     const gate = this.gates.get(id);
     if (!gate?.local) return;
+    gate.thresholdChanged = undefined;
+    gate.owner = undefined;
     gate.local = undefined;
     this.singles.delete(id);
     this.cancel(id, 'single', opts?.release);

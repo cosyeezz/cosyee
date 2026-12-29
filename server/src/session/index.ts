@@ -335,27 +335,35 @@ class SessionReader {
     };
     const { segmentDirectory, forkOf, forkHead } = this.deps;
     const prefix = segmentDirectory && forkOf ? forkHistoryPrefix(id, segmentDirectory, forkOf, FORK_CHAIN_MAX) : [];
-    const own = this.sources(id, cwd);
+    const owners = prefix.length ? new Map<string, Segment>() : undefined;
+    const own = this.sources(id, cwd, undefined, owners);
     if (prefix.length && !own.length) {
       const head = forkHead?.(id);
-      if (head) own.push(...this.sources(id, cwd, [head]));
+      if (head) own.push(...this.sources(id, cwd, [head], owners));
     }
     // 拼接仅作用于历史；计费、委派授权和回退仍使用本会话的真实目录。
-    const sources = own.length ? [...prefix.flatMap(rows => this.sources(rows[0]!.sessionId, cwd, rows)), ...own] : own;
+    const sources = own.length && prefix.length
+      ? [...prefix.flatMap(rows => this.sources(rows[0]!.sessionId, cwd, rows, owners)), ...own] : own;
     if (!sources.length) return this.deps.transcripts.historyVersioned(id, cwd, since, opts, extra);
     const page = await numericSegmentHistory(sources, opts ?? {}, since);
     return { ...page, ...extra(!!page.unchanged) };
   }
 
-  private sources(id: string, cwd: string, directory = this.deps.segmentDirectory?.(id) ?? []) {
+  private sources(id: string, cwd: string, directory = this.deps.segmentDirectory?.(id) ?? [], owners?: Map<string, Segment>) {
     const { transcripts } = this.deps;
     return segmentSources(directory, cwd, {
       adapter: engine => ADAPTER_DECLARATIONS[engine],
       native: (key, dir) => transcripts.locateSegment('native', key, dir),
       runtime: (key, dir) => transcripts.locateSegment('runtime', key, dir),
       stat: file => fs.promises.stat(file),
-      parsedHistory: async (file, segment) => ({ ...await segmentDiagnostics(file, segment), parsed: await transcripts.parsedHistory(file) }),
-    });
+      parsedHistory: async (file, segment) => {
+        const diagnostics = await segmentDiagnostics(file, segment);
+        // 解析器会跳过坏行；不能把无法核验的坏文件当作空段或身份冲突。
+        if (diagnostics.badLines) throw new Error('分段历史无法核验');
+        if (!diagnostics.identityMatches) return diagnostics;
+        return { ...diagnostics, parsed: await transcripts.parsedHistory(file) };
+      },
+    }, owners);
   }
 
   /**

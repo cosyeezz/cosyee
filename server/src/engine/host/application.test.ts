@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
+import { planBindingChange } from '../../session/bindingSegments.js';
 import { seedLegacyQueue } from '../testing/legacyQueue.js';
 import { testSessionPorts } from '../../session/sessionFixture.js';
 import { scheduler } from '../../scheduler/index.js';
@@ -16,7 +17,8 @@ import { createV2MainEngine } from './mainEngine.js';
 import { StopStore } from '../../stops.js';
 import { Trash } from '../../trash.js';
 import { StateStore } from '../../workspaces.js';
-import { fault } from '../contract.js';
+import { fault, type DriverStart } from '../contract.js';
+import { FakeCli } from '../adapters/acp/fake.js';
 import { SessionStore } from '../../session/store.js';
 import { Store } from '../runtime/store.js';
 import { testDual } from '../testing/testDual.js';
@@ -26,7 +28,7 @@ import { RuntimeGate } from '../runtime/index.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const config = { model: 'sonnet', effort: 'medium' } as const;
-function fixture(withConfig = false, openMailbox = false, now?: () => number, rebuild = false) {
+function fixture(withConfig = false, openMailbox = false, now?: () => number, rebuild = false, piAdapter?: LocalDualOptions['piAdapter']) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-host-'));
   vi.stubEnv('COSYEE_HOME', dir);
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
@@ -43,7 +45,7 @@ function fixture(withConfig = false, openMailbox = false, now?: () => number, re
   const stops = new StopStore(store);
   const options = vi.fn(() => { throw new Error('unexpected runtime initialization'); });
   const database = join(dir, 'saved.sqlite');
-  const dual = openMailbox ? testDual({ database }) : new DualApplication(options, undefined, database);
+  const dual = openMailbox ? testDual({ database, piAdapter }) : new DualApplication(options, undefined, database);
   const pins = now ? new Pins(store, { now, hasStatus: sid => !!dots.dot(sid), isPeer: sid => !!sessionStore.peer(sid) }) : undefined;
   const release = vi.fn();
   const manager = new Manager({
@@ -75,7 +77,8 @@ it.each(['等待中', '安全点刚到'])('同号换号%s取消，不迟到试�
       createdAt: 1, lastActiveAt: 1, account: { machine: 'local', type: 'codex', accountId: 'dev' }, native: { kind: 'codex', id: 'old' } });
     const [entry] = await manager.engineList('new', false, 'codex');
     vi.spyOn(manager, 'engineList').mockResolvedValue([{ ...entry!, models: [{ id: 'two', name: 'Two', efforts: ['medium'] }] }]);
-    const trial = vi.spyOn(runtime, 'trial').mockResolvedValue('probe');
+    manager['modelLists'].set('codex:new', [{ id: 'two', name: 'Two', efforts: ['medium'] }]);
+    const trial = vi.spyOn(runtime, 'trial').mockRejectedValue(new Error('取消后不得试开'));
     const events = vi.spyOn(manager, 'emitAccountSwitch');
     manager['runners'].set(id, runner);
     const run = () => c.run({ type: 'switch-account', sessionId: id, account: 'new', model: 'two' }, { by: 'user' });
@@ -110,6 +113,35 @@ it.each(['等待中', '安全点刚到'])('同号换号%s取消，不迟到试�
   } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
 });
 
+it.each(['版本', '排空撤销', '目录撤销', '未指定强度'])('受理后%s，不得重取来源或沿用旧目录', async mode => {
+  const { manager, dual, sessionStore, dir } = fixture(false, true, undefined, true);
+  try {
+    const runtime = dual.local;
+    sessionStore.bind(id, { engine: 'codex', accountId: 'dev', nativeId: 'old' });
+    sessionStore.setConfig(id, { engine: 'codex', model: 'one', effort: 'medium' });
+    runtime.store.save({ sessionId: id, kind: 'chat', cwd: dir, model: 'one', effort: 'medium', revision: 0,
+      createdAt: 1, lastActiveAt: 1, account: { machine: 'local', type: 'codex', accountId: 'dev' }, native: { kind: 'codex', id: 'old' } });
+    const [entry] = await manager.engineList('new', false, 'codex');
+    const models = [{ id: 'two', name: 'Two', efforts: ['medium'] }];
+    manager['modelLists'].set('codex:new', models);
+    vi.spyOn(manager, 'engineList').mockImplementation(async () => {
+      if (mode === '版本') runtime.store.save({ ...runtime.store.get(id)!, revision: 1 });
+      if (mode === '排空撤销') {
+        await manager.coordinator.drainSessions();
+        manager.coordinator.cancelDrainSessions();
+      }
+      if (mode === '目录撤销') manager['modelLists'].delete('codex:new');
+      return [{ ...entry!, models }];
+    });
+    const trial = vi.spyOn(runtime, 'trial').mockRejectedValue(new Error('止于试开'));
+    const result = await manager.coordinator.run({ type: 'switch-account', sessionId: id, account: 'new', model: 'two' }, { by: 'user' }, {});
+    expect(result).toMatchObject({ ok: false });
+    if (mode === '未指定强度') expect(trial.mock.calls[0]?.[1].effort).toBe('default');
+    else expect(trial).not.toHaveBeenCalled();
+    expect(runtime.store.get(id)?.native?.id).toBe('old');
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
 it('同号换号试开失败保留旧绑定，重试成功后配置和目录一致且不启动空轮', async () => {
   const { manager, dual, sessionStore, dir } = fixture(false, true, undefined, true);
   try {
@@ -120,7 +152,14 @@ it('同号换号试开失败保留旧绑定，重试成功后配置和目录一�
       createdAt: 1, lastActiveAt: 1, account: { machine: 'local', type: 'codex', accountId: 'dev' }, native: { kind: 'codex', id: 'old' } });
     const [entry] = await manager.engineList('new', false, 'codex');
     vi.spyOn(manager, 'engineList').mockResolvedValue([{ ...entry!, models: [{ id: 'two', name: 'Two', efforts: ['medium'] }] }]);
-    const trial = vi.spyOn(runtime, 'trial').mockRejectedValueOnce(new Error('启动失败')).mockResolvedValue('probe');
+    manager['modelLists'].set('codex:new', [{ id: 'two', name: 'Two', efforts: ['medium'] }]);
+    // 只测试协调器重试：授权端口和试开端口均为固定的单测夹具，不是 Codex 适配器回执。
+    const update = runtime.updates.run.bind(runtime.updates);
+    vi.spyOn(runtime.updates, 'run').mockImplementation((request, ports) => update(request, { ...ports, authorizationVersion: () => 'fixture-v1' }));
+    const trial = vi.spyOn(runtime, 'trial').mockRejectedValueOnce(new Error('启动失败')).mockResolvedValue({
+      identity: { source: 'engine', accountId: 'new', authorizationVersion: 'fixture-v1' },
+      engine: 'codex', accountId: 'new', place: 'host', native: 'probe', actual: { source: 'rpc', model: 'two', effort: 'medium' },
+    });
     const run = () => manager.coordinator.run({ type: 'switch-account', sessionId: id, account: 'new', model: 'two' }, { by: 'user' }, {});
     expect(await run()).toMatchObject({ ok: false, error: '启动失败' });
     expect(runtime.store.get(id)?.native?.id).toBe('old');
@@ -133,6 +172,142 @@ it('同号换号试开失败保留旧绑定，重试成功后配置和目录一�
     expect(dual.hasOwner(id)).toBe(false);
     expect(runtime.store.pending(id)).toEqual([]);
   } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it.each(['首缺', '末缺', '首错', '末错', '未指定'])('Pi 试开原生文件双读：%s', async mode => {
+  const fake = new FakeCli('pi');
+  const create = fake.adapter.createDriver.bind(fake.adapter);
+  vi.spyOn(fake.adapter, 'createDriver').mockImplementation(() => create(fake.ctx));
+  let state = 0;
+  fake.intercept = (message, child) => {
+    if (message.type === 'get_state' && ++state === 1) {
+      const reply = child.reply.bind(child);
+      vi.spyOn(child, 'reply').mockImplementation((m, data = {}) => {
+        if (m.type === 'get_state') {
+          if (mode === '未指定') delete data.thinkingLevel;
+          if (mode.startsWith(state === 1 ? '首' : '末')) {
+            if (mode.endsWith('缺')) delete data.sessionFile;
+            else data.sessionFile += '.wrong';
+          }
+        }
+        reply(m, data);
+      });
+    }
+    return false;
+  };
+  const { manager, dual } = fixture(false, true, undefined, true, fake.adapter);
+  try {
+    const runtime = dual.local;
+    runtime.store.save({ sessionId: id, kind: 'chat', cwd: fake.root, model: 'test/one', revision: 0,
+      createdAt: 1, lastActiveAt: 1, account: { machine: 'local', type: 'pi', accountId: 'a' }, native: { kind: 'file', id: 'sealed.jsonl' } });
+    const trial = runtime.trial(id, { engine: 'pi', accountId: 'a', place: 'host', native: null, model: 'test/two', effort: 'default' });
+    if (mode === '未指定') {
+      await expect(trial).resolves.toMatchObject({ actual: { source: 'rpc', model: 'test/two', effort: null } });
+      expect(fake.child.input.some(m => m.type === 'set_thinking_level')).toBe(false);
+    } else await expect(trial).rejects.toThrow(/原生文件/);
+    expect(fake.requests).toEqual([]);
+  } finally {
+    try { await manager.shutdown(); await dual.dispose(); } finally { fake.cleanup(); }
+  }
+});
+
+it.each(['set_model', 'set_thinking_level', '缺编号', 'none', '正常'])('Pi 同配置强制重建：%s，试开回读与封存段隔离', async ignored => {
+  const fake = new FakeCli('pi');
+  const create = fake.adapter.createDriver.bind(fake.adapter);
+  const starts: DriverStart[] = [];
+  vi.spyOn(fake.adapter, 'createDriver').mockImplementation(async () => {
+    const driver = await create(fake.ctx);
+    const start = driver.start.bind(driver);
+    vi.spyOn(driver, 'start').mockImplementation(async (spec, emit) => {
+      starts.push(spec);
+      const live = await start(spec, event => { fake.events.push(event); emit(event); });
+      if (ignored === '缺编号') Object.defineProperty(live, 'native', { value: undefined });
+      return live;
+    });
+    return driver;
+  });
+  // 设置命令成功但未生效；get_state 仍由假 CLI 从自己的状态生成。
+  fake.intercept = (message, child) => {
+    if (message.type !== ignored) return false;
+    child.reply(message);
+    return true;
+  };
+  const { manager, dual, sessionStore } = fixture(false, true, undefined, true, fake.adapter);
+  try {
+    const runtime = dual.local;
+    const selected = { model: 'test/two', effort: ignored === 'none' ? 'none' : 'high' } as const;
+    const old = id + '.jsonl';
+    const sealed = join(fake.home, 'sessions', old);
+    mkdirSync(join(fake.home, 'sessions'), { recursive: true });
+    writeFileSync(sealed, 'sealed\n');
+    sessionStore.bind(id, { engine: 'pi', accountId: 'a', nativeId: old });
+    sessionStore.setConfig(id, { engine: 'pi', ...selected });
+    runtime.store.save({ sessionId: id, kind: 'chat', cwd: fake.root, ...selected, revision: 0,
+      createdAt: 1, lastActiveAt: 1, account: { machine: 'local', type: 'pi', accountId: 'a' }, native: { kind: 'file', id: old } });
+    const [entry] = await manager.engineList('a', false, 'pi');
+    vi.spyOn(manager, 'engineList').mockResolvedValue([{ ...entry!, models: [{ id: selected.model, name: 'Two', efforts: ['none', 'high'] }] }]);
+    manager['modelLists'].set('pi:a', [{ id: selected.model, name: 'Two', efforts: ['none', 'high'] }]);
+    const probe = vi.spyOn(runtime, 'trial');
+    const result = await manager.coordinator.run({ type: 'switch-account', sessionId: id, account: 'a', force: true, ...selected }, { by: 'user' }, {});
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(starts).toHaveLength(1);
+    const trial = starts[0]!;
+    expect(trial).toMatchObject({ ...selected, spec: { persistence: 'ephemeral' }, resources: { tools: { only: [] }, mcp: [], cosyeeTools: [] } });
+    expect(trial.native).toBeUndefined();
+    expect(trial.sessionId).not.toBe(id);
+    expect(trial.newNativeId).toBe(trial.sessionId);
+    const rpc = fake.child.input;
+    expect(rpc).toContainEqual(expect.objectContaining({ type: 'set_model', provider: 'test', modelId: 'two' }));
+    expect(rpc).toContainEqual(expect.objectContaining({ type: 'set_thinking_level', level: ignored === 'none' ? 'off' : 'high' }));
+    expect(rpc.slice(rpc.findIndex(m => m.type === 'set_thinking_level') + 1).some(m => m.type === 'get_state')).toBe(true);
+    expect(fake.requests).toEqual([]);
+    expect(readFileSync(sealed, 'utf8')).toBe('sealed\n');
+    if (ignored !== '正常' && ignored !== 'none') {
+      const error = ignored === '缺编号' ? '试开未返回原生编号' : ignored === 'set_model' ? '没有采用指定模型' : '没有采用指定思考档位';
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining(error) });
+      expect(runtime.store.get(id)?.native?.id).toBe(old);
+      expect(runtime.updates.segments.list([id])).toEqual([]);
+      return;
+    }
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('账号或授权') });
+    expect(runtime.store.get(id)?.native?.id).toBe(old);
+    expect(runtime.updates.segments.list([id])).toEqual([]);
+    expect(fake.events.filter(e => e.kind === 'settings').at(-1)?.data).toMatchObject(selected);
+    const { native: temporary, actual, identity } = await probe.mock.results[0]!.value;
+    expect(identity).toEqual({ source: 'unknown' });
+    expect(actual).toEqual({ source: 'rpc', ...selected });
+    expect(temporary).toBe(trial.newNativeId + '.jsonl');
+    // 正式开段隔离单独布置已切段状态，不把试开配置回读升级成账号凭据。
+    runtime.store.transaction(() => {
+      const from = { engine: 'pi', accountId: 'a', place: 'host', native: old } as const;
+      runtime.updates.segments.apply(planBindingChange({ sessionId: id, requestId: 'formal', seq: null, nativeMode: 'new',
+        epoch: runtime.store.bindingEpoch(id), createdAt: 1, at: 2, from, target: { ...from, native: null } }));
+      runtime.store.save({ ...runtime.store.get(id)!, native: undefined, revision: 1 });
+    });
+    expect(runtime.updates.segments.list([id])).toMatchObject([{ native: old }, { native: null }]);
+    expect(() => runtime.store.transaction(() => runtime.updates.segments.bindNative(id, 1, temporary))).toThrow(/试开/);
+    fake.events.length = 0;
+    const session = await runtime.open({ engine: 'pi', accountId: 'a', nativeId: old, onNativeId: vi.fn(),
+      init: { sessionId: id, cwd: fake.root, isNew: false, account: { id: 'a', dir: fake.home },
+        config: { engine: 'pi', ...selected }, hooks: {} as never } });
+    await session.warm();
+    expect(starts).toHaveLength(2);
+    const formal = starts[1]!;
+    expect(formal).toMatchObject({ sessionId: id, ...selected, spec: { persistence: 'durable' } });
+    expect(formal.native).toBeUndefined();
+    expect(formal.newNativeId).toBeTruthy();
+    expect(new Set([id, trial.newNativeId, formal.newNativeId]).size).toBe(3);
+    const file = formal.newNativeId + '.jsonl';
+    expect(file).not.toBe(temporary);
+    expect(fake.child.arg('--session')).toBe(join(fake.home, 'sessions', file));
+    expect(fake.events.filter(e => e.kind === 'settings').at(-1)?.data).toMatchObject(selected);
+    expect(runtime.store.get(id)?.native?.id).toBe(file);
+    expect(runtime.updates.segments.list([id])).toMatchObject([{ native: old }, { native: file }]);
+    expect(readFileSync(sealed, 'utf8')).toBe('sealed\n');
+    expect(fake.requests).toEqual([]);
+  } finally {
+    try { await manager.shutdown(); await dual.dispose(); } finally { fake.cleanup(); }
+  }
 });
 
 it('订阅清除未读时即使没有置顶监听也通知对应会话', async () => {

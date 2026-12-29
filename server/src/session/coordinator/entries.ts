@@ -221,7 +221,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         if (proxyPending()) await waitProxyReady();
         // 目录查询或代理等待期间可能已进入交接、补投成功或删除会话。
         if (blocked() || port.delegateJobs.get(id) !== jobs) return false;
-        if (jobs && !jobs.hasPendingNotification(n)) return true;
+        if (jobs && (!jobs.hasPendingNotification(n) || jobs.heldForBrief(n))) return true;
         // 另一次调用正在投这一条，补发可以接着投后面的
         if (delivering.has(key)) return true;
         const runner = port.runners.get(id);
@@ -231,6 +231,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         mine = true;
         const config = await port.resolveConfig(id, cwd);
         if (blocked() || port.delegateJobs.get(id) !== jobs) return false;
+        if (jobs && (!jobs.hasPendingNotification(n) || jobs.heldForBrief(n))) return true;
         await port.send(id, cwd, formatDelegateNotification(n), config, {
           msgId: messageId, mode: isAcpEngine(port.engineIdOf(id)) ? 'later' : 'next', source: 'system',
           external: 'notice', trigger: { by: 'system', reason: 'delegate-result' },

@@ -4,7 +4,7 @@ import { access, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/
 import path from 'node:path';
 import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineCompaction, type EngineError, type EngineModel } from '@cosyee/shared';
 import { fault, notSent, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
-  type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
+  type DriverPatch, type DriverStart, type NativeSessionRef, type StartReadback } from '../../contract.js';
 import type { SessionSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
 import { effectivePolicy, externalReadOnly, planBridgeBlocked } from '../../resources/tools.js';
@@ -74,6 +74,7 @@ async function images(messages: DriverMessage[], cwd: string) {
 }
 
 export class PiSession extends Session {
+  startReadback?: StartReadback;
   private readonly sessionSpec: SessionSpec;
   private file = '';
   private seen?: DriverInventory;
@@ -238,8 +239,13 @@ export class PiSession extends Session {
     const state = await rpc.request('get_state');
     if (!this.seen) throw fault('ENGINE_UNAVAILABLE', 'Pi 工具扩展未就绪');
     if (this.seen.tools.some(t => t.visible && !this.permitted(t.name))) throw fault('UNSUPPORTED', 'Pi 仍暴露已禁用工具');
-    this.file = state.sessionFile || this.file;
-    this.native = uuid ? { kind: 'uuid', id: uuid } : this.fileRef(this.file);
+    if (this.isTrial()) {
+      if (!state.sessionFile || state.sessionFile !== this.file) throw fault('CONFLICT', 'Pi 首次回读未确认试开原生文件');
+      this.native = this.fileRef(state.sessionFile);
+    } else {
+      this.file = state.sessionFile || this.file;
+      this.native = uuid ? { kind: 'uuid', id: uuid } : this.fileRef(this.file);
+    }
     const modelsData = await rpc.request('get_available_models');
     const levelsData = await this.thinkingLevels();
     if (refresh) await this.ctx.host.call('checkDir', {});
@@ -268,8 +274,14 @@ export class PiSession extends Session {
     this.model = current ?? '';
     const model = s.model || (this.provider && state.model?.provider !== this.provider ? this.models[0]?.id : undefined);
     if (this.provider && state.model?.provider !== this.provider && !model) throw fault('MODEL_UNAVAILABLE', '账号没有可用的 Pi 模型');
-    await this.apply({ model, effort: s.effort });
+    // 仅正式重建启动的 null 不选档；普通启动、热配置中的 null 重置及显式档位仍走原逻辑。
+    const preserve = s.spec.persistence === 'durable' && !!(s.newNativeId || s.native) && s.effort === null;
+    await this.apply({ model, effort: preserve ? undefined : s.effort }, preserve);
     rpc.onExit = e => this.crash(e.error);
+  }
+
+  private isTrial() {
+    return this.spec.spec.persistence === 'ephemeral' && !!this.spec.newNativeId && !this.spec.native;
   }
 
   private fileRef(file: string): NativeSessionRef {
@@ -324,7 +336,7 @@ export class PiSession extends Session {
     }
   }
 
-  async apply(patch: DriverPatch) {
+  async apply(patch: DriverPatch, preserveStartEffort = false) {
     const reload = await this.syncModelConfig();
     const failUnsupported = (message: string): never => {
       if (reload === 'pending') {
@@ -400,7 +412,7 @@ export class PiSession extends Session {
         if (!level || !merged.levels.includes(level)) failUnsupported('当前模型不支持该思考强度');
         targetLevel = level;
       }
-    } else if (patch.model || reload === 'reloaded') {
+    } else if (!preserveStartEffort && !(this.isTrial() && !this.started) && (patch.model || reload === 'reloaded')) {
       // 模型变化后保留仍有效的强度；无效时取有效默认/首档
       const currentLevel = typeof this.effort === 'string' && this.effort ? normalizePiLevel(this.effort) : null;
       const currentEffort = currentLevel ? piLevelToEffort(currentLevel) : null;
@@ -420,8 +432,10 @@ export class PiSession extends Session {
     }
     if (targetLevel !== null) await this.rpc.request('set_thinking_level', { level: targetLevel });
     const state = await this.rpc.request('get_state');
-    const actualModel = state.model && typeof state.model.provider === 'string' && typeof state.model.id === 'string'
-      ? state.model.provider + '/' + state.model.id : this.model;
+    if (this.isTrial() && !this.started && state.sessionFile !== this.file) throw fault('CONFLICT', 'Pi 设置后未确认试开原生文件');
+    const reported = typeof state.model?.provider === 'string' && state.model.provider.trim() &&
+      typeof state.model.id === 'string' && state.model.id.trim() ? state.model.provider + '/' + state.model.id : null;
+    const actualModel = reported ?? this.model;
     if (syncModel && actualModel !== selected) throw fault('MODEL_UNAVAILABLE', 'Pi 没有采用指定模型');
     if (actualModel) {
       const changed = actualModel !== this.model;
@@ -438,6 +452,7 @@ export class PiSession extends Session {
     }
     const actualLevel = typeof state.thinkingLevel === 'string' ? normalizePiLevel(state.thinkingLevel) : null;
     if (targetLevel !== null && actualLevel !== targetLevel) throw fault('UNSUPPORTED', 'Pi 没有采用指定思考档位');
+    this.startReadback ??= { source: 'rpc', model: reported, effort: actualLevel ? piLevelToEffort(actualLevel) : null };
     if (actualLevel) this.effort = piLevelToEffort(actualLevel);
     else if (typeof state.thinkingLevel === 'string') this.effort = state.thinkingLevel === 'off' ? 'none' : state.thinkingLevel;
     this.emit({ kind: 'settings', data: { model: this.model, effort: this.effort } });

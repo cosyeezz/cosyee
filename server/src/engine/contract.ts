@@ -287,6 +287,13 @@ export interface NativeHistory {
   remove(native: NativeSessionRef, cwd: string): Promise<void>;
 }
 
+/** 历史查询含起点；同毫秒有已消费的完成边界时，只跳过该毫秒的前 consumed 条。 */
+export type CompactionCursor = { at: number; consumed: number };
+export type CompactionSince = number | (CompactionCursor & {
+  /** 只回传本次实际命中的边界；历史查询本身仍返回布尔值。 */
+  onMatch?: (cursor: CompactionCursor) => void;
+});
+
 /**
  * 永远在 Cosyee 进程里运行：账号目录、历史、迁移、旧会话认领。
  * 不得自己联网或起进程；需要时经 Placement。
@@ -317,8 +324,8 @@ export interface EngineAdapter {
    */
   login?(accountId: string, o?: { signal?: AbortSignal; mode?: string }): Promise<DriverProcess>;
   nativeHistory?: NativeHistory;
-  /** since（毫秒时间戳）之后引擎自己的记录里是否有压缩完成的证据；用于超时重试和重启恢复。读不出来时抛错，不当作没压完 */
-  compactedAfter?(o: { native: NativeSessionRef; accountId: string; cwd: string; since: number }): Promise<boolean>;
+  /** since 起引擎自己的记录里是否有压缩完成的证据；用于超时重试和重启恢复。读不出来时抛错，不当作没压完 */
+  compactedAfter?(o: { native: NativeSessionRef; accountId: string; cwd: string; since: CompactionSince }): Promise<boolean>;
   /** 换账号时搬原生会话；缺失则换账号报 UNSUPPORTED。不得改动来源 */
   migrate?(m: { native: NativeSessionRef; from: string; to: string; cwd: string }): Promise<NativeSessionRef>;
   /** 按 id 认领旧格式或用户在终端里建的会话 */
@@ -480,8 +487,12 @@ export interface DriverInventory {
   mcp: EngineMcpInfo[];
 }
 
+/** 仅记录启动配置完成后独立查询的结果；缺项为未知，不能用请求、目录或 settings 回显补齐。 */
+export type StartReadback = { source: 'rpc'; model: string | null; effort: string | null } | { source: 'unknown' };
+
 export interface DriverSession {
   readonly native: NativeSessionRef | null;
+  readonly startReadback?: StartReadback;
   /** resolve 表示引擎已接收；此前失败则回合没有开始，运行时可安全重试 */
   prompt(turn: { turnId: string; messages: DriverMessage[] }): Promise<void>;
   /** 有 steer 能力时必备 */

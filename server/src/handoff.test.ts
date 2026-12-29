@@ -275,14 +275,16 @@ function reserveInput(h: ReturnType<typeof makeHarness>) {
   expect(store.receipts.reserve(SID, 'attempt', [item])).toBeTruthy();
 }
 
-function enableRebuild(h: ReturnType<typeof makeHarness>) {
+function enableRebuild(h: ReturnType<typeof makeHarness>, fixture: { account: string; model: string; effort?: string } = PREF.target) {
   const runtime = h.host.dual.local;
   const now = Date.now();
   runtime.store.save({ sessionId: SID, kind: 'chat', cwd: dir, ...CFG, revision: 0, createdAt: now, lastActiveAt: now,
     account: { machine: 'local', type: 'claude', accountId: 'default' }, native: { kind: 'claude', id: SID } });
   h.sessionStore.bind(SID, { engine: 'claude', accountId: 'default' });
   h.sessionStore.setConfig(SID, CFG);
-  const trial = vi.spyOn(runtime, 'trial').mockResolvedValue('probe');
+  // 仅模拟交接端口，固定用例数据，不从运行时请求构造回读。
+  const trial = vi.spyOn(runtime, 'trial').mockResolvedValue({ engine: 'claude', accountId: fixture.account,
+    place: 'host', native: 'probe', actual: { source: 'rpc', model: fixture.model, effort: fixture.effort ?? null } });
   vi.spyOn(h.manager, 'engineList').mockResolvedValue([{ id: 'claude', models: ['sonnet', 'opus', 'haiku'].map(id =>
     ({ id, name: id, efforts: ['low', 'medium', 'high'] })) }] as never);
   h.manager.coordinator['source'].rebuild = (id, entry, target, reason, run) => h.manager['rebuildSegment'](id, target, reason, {
@@ -299,7 +301,7 @@ const targets = ['default', 'acc-b', 'acc-c'].flatMap(account => choices.map(c =
 describe('同号更新上下文', () => {
   it.each(targets)('原整理账号不可用，$account / $model 新段保留源纪要和历史', async target => {
     const h = makeHarness();
-    const { runtime, trial } = enableRebuild(h);
+    const { runtime, trial } = enableRebuild(h, target);
     const notes = h.manager['decisionStore']!;
     notes.append(SID, '原会话约束');
     const before = fs.readFileSync(notes.filePath(SID));
@@ -320,7 +322,7 @@ describe('同号更新上下文', () => {
 
   it.each(targets)('试开 $account / $model 失败时保留旧绑定和排队原文，可重试', async target => {
     const h = makeHarness({ deferRecover: true });
-    const { runtime, trial } = enableRebuild(h);
+    const { runtime, trial } = enableRebuild(h, target);
     const epoch = runtime.store.bindingEpoch(SID);
     runtime.store.enqueue(SID, { messageId: MSG, content: [{ type: 'text', text: '旧原件' }], mode: 'queue', at: 1, state: 'held', heldReason: 'restart' });
     trial.mockRejectedValueOnce(new Error('试开失败'));
@@ -337,7 +339,7 @@ describe('同号更新上下文', () => {
 
   it.each(targets)('委派独立运行，不等待 $account / $model 更新也不迁移归属', async target => {
     const h = wrapHarness();
-    const { runtime } = enableRebuild(h);
+    const { runtime } = enableRebuild(h, target);
     const child = await h.child('独立任务');
     const brief = h.jobs.sameSessionBrief(SID);
     expect(brief.groups).toMatchObject([{ tasks: [{ status: 'running', description: '独立任务' }] }]);
@@ -363,10 +365,10 @@ describe('同号更新上下文', () => {
   it.each(['原配置', '换模型', '换账号'].flatMap(mode => faults.map(point => ({ mode, point }))))(
     '$mode 在 $point 写失败后保留原生身份、排队顺序、配置和旧代次', async ({ mode, point }) => {
       const h = makeHarness({ deferRecover: true });
-      const { runtime } = enableRebuild(h);
+      const target = { ...CFG, account: mode === '换账号' ? 'acc-b' : 'default', model: mode === '换模型' ? 'opus' : CFG.model };
+      const { runtime } = enableRebuild(h, target);
       const db = runtime.store['db'];
       const epoch = runtime.store.bindingEpoch(SID);
-      const target = { ...CFG, account: mode === '换账号' ? 'acc-b' : 'default', model: mode === '换模型' ? 'opus' : CFG.model };
       for (const [i, messageId] of [MSG, NEW_SID].entries()) runtime.store.enqueue(SID, {
         messageId, content: [{ type: 'text', text: `排队 ${i}` }], mode: 'queue', at: i + 1,
       });

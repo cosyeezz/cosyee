@@ -64,7 +64,7 @@ export class ClaudeSession implements DriverSession {
   private exited = false;
   private terminal?: Extract<DriverEvent, { kind: 'exit' }>['data'];
   private replacing?: ClaudeCli;
-  private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
+  private compacting?: { trigger: 'manual' | 'auto'; operationId?: string; beforeTokens?: number };
   private rotating?: Promise<void>;
   private settingsRead = 0;
   private modelGeneration = 0;
@@ -936,6 +936,10 @@ export class ClaudeSession implements DriverSession {
       this.startCompaction('auto');
       if (this.turn) this.turn.compacted = true;
       const metadata = msg.compact_metadata ?? {};
+      const before = metadata.pre_tokens;
+      if (this.compacting && typeof before === 'number' && Number.isFinite(before) && before >= 0) {
+        this.compacting.beforeTokens = before;
+      }
       this.lastContext = contextFrom({ totalTokens: metadata.post_tokens, maxTokens: this.lastContext?.windowTokens }, false, this.lastWindow?.source);
       this.emit({ kind: 'context', data: this.lastContext });
       if (this.compacting?.trigger === 'auto') this.endCompaction();
@@ -1048,9 +1052,9 @@ export class ClaudeSession implements DriverSession {
 
   private endCompaction(error?: EngineTurnEnd['error']) {
     if (!this.compacting) return;
-    const { trigger, operationId } = this.compacting;
+    const { trigger, operationId, beforeTokens } = this.compacting;
     this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }),
-      data: { phase: error ? 'failed' : 'done', trigger, error, afterTokens: this.lastContext?.usedTokens } });
+      data: { phase: error ? 'failed' : 'done', trigger, error, beforeTokens, afterTokens: this.lastContext?.usedTokens } });
     this.compacting = undefined;
   }
 

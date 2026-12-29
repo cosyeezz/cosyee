@@ -23,7 +23,7 @@ paths:
 
 以下路径相对 server/src。
 
-- `ContextUpdates` 在引擎库装配时恢复日志，分叉、回退先校验段锚点。重建事务内 `EngineSwitchJournal.commit` 给计划，`BindingSegments.apply`、绑定换代、排队消息携带与恢复令牌共库提交；可选补记 `describe` 最多等 15 秒，异常或超时直接用段锚点；网页直接重建只校验目标可用性，整理账号失效或旧模型不可用不阻塞。不能凭同引擎推定原生身份连续，生产换号、换模型及 `handoff` 目标交给 `Manager.rebuildSegment`；`assemble.trial` 在目标账号启动隔离驱动，关闭后才释放旧主引擎，不发送测试轮。运行库为正式绑定依据，`syncSegment` 经 SessionStore 同步配置，启动重放 committed/configuring。分叉校验活动段与锚点，意图保存 `sourceSeq`，正常复制和重启补办都只读该段原生编号或分段投影，校验行内身份，不回退首段。按截止点只读拼入此前封存的段，旧记录无 until 时按分叉时间限制历史，不扩展费用归属。后续段无 native 时 `assemble` 禁止认领首段文件，Claude/Pi 以 `newNativeId` 新建，正式编号和段目录同事务保存。首个可控文本按真实信箱回执预留路径式纪要与委派重查，未送释放、未知重发换键、确认消费；Claude 可先投递再补号。`numericSegmentHistory` 将段序号和文件行号编码为安全整数游标，`segmentUsage` 按主请求回合与物理文件归段去重。活动非零段的首轮若被 `Store.branch` 删掉，读出为空、下次开轮可重记，关闭段不追溯。试开核对目标强度和 ultracode，不比权限；`bindNative` 禁止补入本会话试开编号。`carryQueue` 只重建已有 `meta.config` 的引擎字段，缺省继续跟随会话，保留权限、顺序与暂扣，不替信箱改回执。`checkSwitchTarget` 用 `AccountDatabase.resolveMovedToResult` 的类型化结果、缓存目录和已知位置复检，仅独占操作阻塞。`SwitchEngineDialog` 保留失效的显式选择，重选前禁止确认。预检结果的 `target` 必须是请求发出时的完整选择（含整理账号），不匹配时仍等待。失败须带递增的 `attempt`，取消只发一次，进度变化后解锁。
+- `ContextUpdates` 在引擎库装配时恢复日志，分叉、回退先校验段锚点。重建事务内 `EngineSwitchJournal.commit` 给计划，`BindingSegments.apply`、绑定换代、排队消息携带与恢复令牌共库提交；更新不触发也不等待纪要整理，缺说明直接用段锚点；网页直接重建只校验目标可用性，整理账号失效或旧模型不可用不阻塞。不能凭同引擎推定原生身份连续，生产换号、换模型及 `handoff` 目标交给 `Manager.rebuildSegment`；`assemble.trial` 在目标账号启动隔离驱动，关闭后才释放旧主引擎，不发送测试轮。运行库为正式绑定依据，`syncSegment` 经 SessionStore 同步配置，启动重放 committed/configuring。分叉校验活动段与锚点，意图保存 `sourceSeq`，正常复制和重启补办都只读该段原生编号或分段投影，校验行内身份，不回退首段。按截止点只读拼入此前封存的段，旧记录无 until 时按分叉时间限制历史，不扩展费用归属。后续段无 native 时 `assemble` 禁止认领首段文件，Claude/Pi 以 `newNativeId` 新建，正式编号和段目录同事务保存。首个可控文本按真实信箱回执预留路径式纪要与委派重查，未送释放、未知重发换键、确认消费；Claude 可先投递再补号。`numericSegmentHistory` 将段序号和文件行号编码为安全整数游标，`segmentUsage` 按主请求回合与物理文件归段去重。活动非零段的首轮若被 `Store.branch` 删掉，读出为空、下次开轮可重记，关闭段不追溯。重建受理后保留来源身份、版本和排空代次；排空即使撤销也使旧请求失效。释放前和提交事务内复检当前目录、账号记录、来源绑定及试开证明，不认请求回显、旧凭据或更早封存段编号。Pi 试开首、末两次 `get_state.sessionFile` 必须均与隔离文件一致，不能靠启动参数补号；模型和显式强度取末次回读（`off` 对应 `none`），本机和 VM 同传，未指定不设置或要求回读强度。模型、显式强度或 ultracode 未证实均拒绝。路由账号和账号记录代次不是实际主体与授权版本；目前七家都缺独立身份和授权版本对照，`assemble.trial` 标为 `unknown`，即使 Pi 配置回读成功也不能释放旧实例或提交。Claude 临时启动还缺原生号；`bindNative` 禁止补入本会话试开编号。`carryQueue` 只重建已有 `meta.config` 的引擎字段，缺省继续跟随会话，保留权限、顺序与暂扣，不替信箱改回执。`checkSwitchTarget` 用 `AccountDatabase.resolveMovedToResult` 的类型化结果、缓存目录和已知位置复检，仅独占操作阻塞。`SwitchEngineDialog` 保留失效的显式选择，重选前禁止确认。预检结果的 `target` 必须是请求发出时的完整选择（含整理账号），不匹配时仍等待。失败须带递增的 `attempt`，取消只发一次，进度变化后解锁。
 
 - `session/coordinator/handoffStore.ts`（`HandoffStore`，历史已确认异号链寻址与恢复）在传入的 SQLite 连接建 `handoffs` 表，按来源和确认编号判重。保存说明时固定目标会话号、消息号和委派通知引用。`recover(dropWriter, delivery, latestTurnId)` 丢弃整理轮并标中断；`prepared` 有明确失败原因则 `waitUser`，再次发起时 `reusable` 核对来源回合，可沿用原编号改选目标。无失败原因时仅 `lastTurnId` 与来源最新回合一致才续投，否则标中断。`delivering` 先查信箱、不明则 `waitMailbox`，`delivered` 清正文只补确认，委派落盘后才 `done`。旧意图用 `legacyHandoffRecovery` 判定收尾。永久删除时保留已确认异号边、清正文，防止错误退回旧地址。不替代 `handoffOrigins`。
 
@@ -44,11 +44,15 @@ paths:
 
 ## 踩坑
 
+- 同号重建未选强度，Pi 目录只有具体档位时也应能试开。`Manager.rebuildSegment` 保留缺省，`ContextUpdates` 初检和复检均走 `checkRebuildTarget`：缺省或 `default` 只校验模型，仍比对完整目录快照。日志的 `default` 不代表观察值，`assemble.trial` 不传具体档位，不继承来源或补 `medium`。显式 `none` 和其他具体档位仍校验支持性与本次回读。普通 `checkSwitchTarget` 不变；身份、授权或模型未知仍不得提交。
+
 - 草稿退回、改绑和删除都查任意回合，包括已结束回合；不能用仅查未结束回合的 firstTurn 判断是否有历史。查库失败保留原绑定，旧实例尚未退出时拒绝改绑，退出后才在事务中复查回合及待发消息再清理。退回标记仅在内存中，重启后不据此放开已有绑定。
 - 本机双引擎的草稿可能在首次发送前更换引擎。刷新上下文时只读静态目录和对应引擎的工具清单，不能为了探测先认领 Claude 编号。未确认、压缩暂扣或旧实例替换期间，换号预检和实际执行都要检查当前状态。永久删除走 [本机宿主](local-dual.md) 的整组校验，不能仅凭没有 JSONL 就清掉原生绑定。
 
 - 重启后 Pi 配置丢失 → provider/model 含斜线，套用 Claude 模型正则会跳过整条记录 → 239c89a4 加载 sessionConfigs 时按 engine 校验并保留引擎字段（workspaces.ts 的 `sanitize`）。
 
 ## 关键变更
+
+- Pi 同号重建的 `default` 只在提交请求、活动段与运行行仍匹配时表示未指定。宿主查目录不拿它匹配选项；正式开段及重启续接在驱动启动边界传 `null`，不重置、不自动选首档。信箱保留完整配置，应用首件时仍按运行行的 `default` 对比，不把回读当请求。单测覆盖提交后冷开与队首投递，不证明账号授权已接通。
 
 - 0b1e5d7e 用缺省绑定兼容历史 Claude 会话，旧数据无需逐条迁移（现收口至 `SessionStore.binding`）。

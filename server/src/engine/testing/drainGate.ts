@@ -12,7 +12,7 @@ export function testDrainGate(box: DeliveryLane, id: string) {
   let parked = false;
   function publish() {
     const reasons = new Set<HoldReason>();
-    if (gate.reason) reasons.add(gate.reason === 'account' ? 'switch' : gate.reason);
+    if (gate.reason) reasons.add(gate.reason === 'account' ? 'switch' : gate.reason === 'threshold' ? 'restart' : gate.reason);
     if (parked) reasons.add('handoff');
     mailbox.setFlowHolds(id, reasons);
     gate.notify();

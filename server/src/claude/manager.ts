@@ -1,7 +1,7 @@
 import { proxyPending, waitProxyReady } from '../proxy/runtime.js';
 import { EngineFault } from '../engine/contract.js';
 import type { MainBinding } from '../engine/host/localTypes.js';
-import { hasAccountCatalog } from '@cosyee/shared';
+import { hasAccountCatalog, turnHasMessage } from '@cosyee/shared';
 import { createEntries } from '../session/coordinator/entries.js';
 import { createCoordinator } from '../session/coordinator/index.js';
 import { ACCOUNT_UNAVAILABLE, SwitchAccount, type SwitchPorts, type RebuildSwitch, type AccountSwitchEvent, type SwitchAccountResult } from '../session/coordinator/switchAccount.js';
@@ -134,7 +134,7 @@ import { TranslationStore } from '../translate/store.js';
 import { buildToolCatalog, staticEngineTools, staticSessionTools } from '../engine/kit/catalog.js';
 import { presentHostTools, presentSessionPolicy } from '../engine/tools/presentation.js';
 import { PiModelManagementError } from '../accounts/pi-status.js';
-import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEngineConfig, type EngineConfigModel } from '../engine/validate.js';
+import { effortAllowedForEngine, findEngineConfigModel, pickPiEffort, validateEngineConfig, validateModelChange, type EngineConfigModel } from '../engine/validate.js';
 import type { SessionEngineBinding, SessionStore } from '../session/store.js';
 import { isAcpEngine, mainCaps, type AcpEngineId, type EngineCaps, type EngineModel, type EngineId } from '../engine/types.js';
 import type { ForkIntent } from '../engine/runtime/operations.js';
@@ -227,6 +227,11 @@ type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
 type ScheduledAccount = { accountId: string; bound: string | null; generation?: number };
 
 export interface ManagerOptions {
+  /** 仅由能核实试开身份的宿主显式启用；独立于原生压缩线，未配置沿用原策略。 */
+  thresholdRebuild?: {
+    tokens(id: string, engine: EngineId, window: number): number | undefined;
+    authorizationVersion(engine: EngineId, accountId: string): string | undefined;
+  };
   rebuildTargets?: Omit<SwitchTargetPorts, 'models'>;
   dual: DualApplication;
   capabilities?: CapabilityService;
@@ -660,7 +665,11 @@ export class Manager {
     try { if (!this.shuttingDown) this.peerTurnListener?.(id, { kind: 'activity' }); }
     catch (error) { if (!this.shuttingDown) console.warn('[collab] 忙闲通知失败', id, error); }
   };
-  private runners = new SessionOccupancy<V2MainEngine>(this.peerActivity);
+  private runners = new SessionOccupancy<V2MainEngine>(this.peerActivity, id => this.coordinator.runnerChanged(id));
+  // 重建先退出时，最后撤重启仍须按原实例、原轮解锁。弱引用不延长已退出实例寿命。
+  private readonly restartRebuildTurns = new WeakMap<V2MainEngine, string>();
+  private readonly thresholdRebuild: ManagerOptions['thresholdRebuild'];
+  private rebuildDrainEpoch = 0;
   private readonly rebuildDrains = new Map<string, { runner?: V2MainEngine; turnId?: string; paused?: boolean }>();
   // 会话可以先解绑或换进程。目录占用跟随原实例，直到它自己的退出回调。
   private readonly runnerUses = new Map<V2MainEngine, AccountUseLease>();
@@ -817,6 +826,7 @@ export class Manager {
   private delegateJobs = new Map<string, DelegateJobs>();
   /** 正在补发待送达委派通知的会话 id，避免并发重复投递 */
   private flushing = new Set<string>();
+  private readonly delegateInFlight = new Set<string>();
   /** 外部来源共用的宿主能力；构造协调器前不能读取尚未初始化的依赖。 */
   private entryPorts() {
     const host = this;
@@ -1000,6 +1010,7 @@ export class Manager {
   }
 
   interruptSession(id: string, accepted = cancelRequest?.({ operationId: randomUUID(), turnId: this.runners.get(id)?.turnId })): boolean {
+    this.coordinator.cancelThreshold(id);
     const cancelled = this.coordinator.recovery.cancel(id);
     const quota = this.quotaCompacts.get(id);
     if (quota) {
@@ -1059,6 +1070,7 @@ export class Manager {
     this.claudePath = opts.claudePath;
     this.skills = opts.skills;
     this.tools = opts.tools;
+    if (opts.rebuildTargets) this.thresholdRebuild = opts.thresholdRebuild;
     this.compactWindow = opts.compactWindow;
     this.idleCompactStore = opts.idleCompact;
     this.subagents = opts.subagents;
@@ -1109,7 +1121,7 @@ export class Manager {
           if (!row?.native && !this.dual.opened?.updates.fresh(id)) return;
           if (!row) throw new Error('来源会话不可用');
           const result = await this.rebuildSegment(id, { account: row.account.accountId, model,
-            effort: effort ?? this.sessionConfigOf(id)?.effort }, 'manual', opts.rebuildTargets!);
+            effort: effort ?? undefined }, 'manual', opts.rebuildTargets!);
           if (!result.ok) throw new Error(result.error);
         }),
         history: async id => {
@@ -1236,6 +1248,7 @@ export class Manager {
       release: id => { if (this.dual.opened) this.coordinator.recovery.releaseRecovery(id); },
       delegateIds: () => this.delegateJobs.keys(),
       drainingChanged: () => {
+        this.rebuildDrainEpoch++;
         for (const dir of this.sessions?.listedDirs ?? []) this.changes.structure(dir);
         this.changes.scope('pins', 'stage');
       },
@@ -1270,6 +1283,12 @@ export class Manager {
         return runner;
       },
       onQueueChange: id => {
+        const jobs = this.delegateJobs.get(id);
+        const carrier = jobs?.briefCarrier;
+        // 同步送达回调在队列更新之后；让它先签收。原件撤回或换号时恢复普通补投。
+        if (jobs && carrier) queueMicrotask(() => {
+          if (!this.shuttingDown && jobs.briefCarrier === carrier && !this.dual.local.store.inputState(id, carrier).item) jobs.finishBrief(carrier);
+        });
         this.changed(id);
         this.emitQueue(id);
         this.activeHandoffs.get(id)?.wake?.();
@@ -1283,6 +1302,8 @@ export class Manager {
         return { bind: owner.bind, release: owner.release, current: () => this.sendFailureOwner(id, owner.held) !== undefined };
       },
       onDeliveryDeferred: (id, _key, error, cause, current) => {
+        const jobs = this.delegateJobs.get(id);
+        if (jobs?.briefCarrier && (!current || current())) jobs.finishBrief(jobs.briefCarrier);
         this.foreground.end(id);
         if (this.shuttingDown || !error) return;
         const runner = this.runners.get(id);
@@ -1430,9 +1451,16 @@ export class Manager {
   /** 不换号、不重启了：已经强停的回合就停在那里，以后也不再续跑 */
   private dropSuspended(id: string) {
     // 同号重建由段事务核销暂停轮。撤销排空只放行，不能清掉回滚或换轮后的恢复依据。
-    if (this.rebuildDrains.has(id)) return;
-    const store = this.dual.local.store;
     const runner = this.runners.get(id);
+    const drain = this.rebuildDrains.get(id);
+    const inherited = runner && this.restartRebuildTurns.get(runner);
+    if (inherited && runner) this.restartRebuildTurns.delete(runner);
+    if (drain || inherited) {
+      const turnId = drain ? (drain.runner === runner ? drain.turnId : undefined) : inherited;
+      if (!this.shuttingDown && turnId && runner?.alive) runner.dropTurn({ turnId });
+      return;
+    }
+    const store = this.dual.local.store;
     if (store.get(id)?.requests?.length) return;
     if (runner?.alive) { runner.dropTurn(); return; }
     for (const item of [...store.inflight()]) if (item.sessionId === id) store.finishInflight(id, item.turnId);
@@ -2070,10 +2098,14 @@ export class Manager {
     if (!result.receipt && result.code !== 404) throw new Error(result.error);
     if (queuedOnly) return result.receipt ?? 'idle';
     const session = this.dual.local.registry?.peekLocal(id);
-    if (session) return stopMessage(session, messageId, fastCancel);
+    if (session) {
+      if (turnHasMessage(session.state().turn, messageId)) this.coordinator.cancelThreshold(id);
+      return stopMessage(session, messageId, fastCancel);
+    }
     const runner = this.runners.get(id), turnId = runner?.turnId;
     const current = turnId && this.dual.opened?.store.turnInput(id, turnId)[0]?.id;
     if (current && ownsPeerMessage(box, id, messageId, current) && runner?.alive && (runner.status === 'running' || runner.status === 'starting')) {
+      this.coordinator.cancelThreshold(id);
       abortSessionSecretWaiters(id);
       runner.interrupt(cancelRequest?.({ operationId: randomUUID(), turnId }), turnId);
       return 'stopped';
@@ -2809,7 +2841,7 @@ export class Manager {
     if (r) this.checkRunnerAccount(id, r);
     if (!r) {
       if (typeof cwdHint !== 'string' || !cwdHint) throw new Error('cwd 不能为空');
-      this.validateSessionConfig(id, config);
+      this.validateBoundConfig(id, config, false, undefined, 'rewind');
       r = this.openProbe(id, normalizeDir(cwdHint), config);
     }
     const discard = this.dual.local.store.pending(id, true).map(item => item.messageId);
@@ -3191,7 +3223,19 @@ export class Manager {
    */
   private async notifyDelegate(id: string, n: DelegateNotification, _opts?: { fromRestart?: boolean }): Promise<void> {
     if (this.shuttingDown || this.coordinator.isDraining(id) || this.coordinator.isHolding(id)) return;
-    await this.entries.delegate(id, n, { allowSpawn: true });
+    await this.deliverDelegate(id, n, true);
+  }
+
+  // send 受理后会在 ackNotification 之前同步触发补投。即时通知和补投必须在进入 entries 前共用同一把锁。
+  private async deliverDelegate(id: string, n: DelegateNotification, allowSpawn: boolean): Promise<boolean> {
+    const key = `${id}:${n.resultId ?? `delegate:${n.conversationId}:${n.toolUseId}`}`;
+    if (this.delegateInFlight.has(key)) return true;
+    this.delegateInFlight.add(key);
+    try {
+      return await this.entries.delegate(id, n, { allowSpawn });
+    } finally {
+      this.delegateInFlight.delete(key);
+    }
   }
 
   /** 后台委派用量 / 时长越过阈值：只发给还活着的主会话进程，送不到就丢弃（结束时仍有完成通知） */
@@ -3219,7 +3263,9 @@ export class Manager {
     this.flushing.add(id);
     try {
       for (const item of list) {
-        const ok = await this.entries.delegate(id, item.n, { allowSpawn: opts.allowSpawn });
+        if (this.delegateJobs.get(id) !== jobs) break;
+        if (jobs.heldForBrief(item.n) || !jobs.hasPendingNotification(item.n)) continue;
+        const ok = await this.deliverDelegate(id, item.n, opts.allowSpawn);
         if (!ok) {
           if (!opts.allowSpawn && !this.runners.get(id)) continue;
           break;
@@ -3504,6 +3550,10 @@ export class Manager {
   }
 
   validateSessionConfig(id: string, config: SessionConfig, draft = false, accountId?: string) {
+    return this.validateBoundConfig(id, config, draft, accountId);
+  }
+
+  private validateBoundConfig(id: string, config: SessionConfig, draft: boolean, accountId?: string, operation?: 'rewind') {
     if (this.isQuotaCompactActive(id)) {
       if (draft) throw new Error('会话正在压缩并切回原账号');
       const engine = this.engineIdOf(id);
@@ -3530,7 +3580,21 @@ export class Manager {
     }
     const requestedAccount = draft ? accountId ?? (changingEngine ? undefined : old?.accountId) : old?.accountId;
     const account = engine === 'claude' ? null : this.engineAccount?.(engine, requestedAccount);
-    validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id) : undefined);
+    const models = account ? this.modelLists.get(engine + ':' + account.id) : undefined;
+    if (operation === 'rewind' && engine === 'pi' && config?.effort === 'default' && models?.length &&
+        old?.nativeId && account && old.accountId === account.id) {
+      const saved = this.sessionStore.configOf(id);
+      const store = this.dual.local.store;
+      const row = store.get(id);
+      // 仅冷回退复用正式段的未指定占位。保留配置语法、权限和本账号目录的模型校验。
+      if (saved?.effort === 'default' && saved.model === config.model && row?.native?.id === old.nativeId &&
+          row.account.accountId === account.id && row.model === config.model && store.segmentHooks?.omittedPiEffort?.(row)) {
+        validateEngineConfig(engine, config);
+        validateModelChange(engine, config.model, models);
+        return engine;
+      }
+    }
+    validateEngineConfig(engine, config, models);
     if (draft) {
       if (engine === 'claude') {
         if (changingEngine) this.sessionStore.unbind(id, 'engine');
@@ -3676,6 +3740,7 @@ export class Manager {
   private buildDual(init: RunnerInit, engine: EngineId, accountId: string,
     nativeId: string | undefined, onNativeId: (nativeId: string) => void) {
     const id = init.sessionId;
+    let attemptedTurn: string | undefined;
     return this.dual.create({
       engine, init: { ...init, decisions: this.decisions }, accountId, nativeId, onNativeId,
       deny: () => this.denyForSession(id, this.profileOf(id), engine),
@@ -3729,10 +3794,30 @@ export class Manager {
         this.changes.structure(init.cwd);
       },
       onConfigured: (info, result) => this.syncEngineConfigured(info, result),
-      onContext: ({ usedTokens, windowTokens }) => {
+      onContext: ({ usedTokens, windowTokens }, live) => {
         // 压缩或回退后引擎还没报新值，旧值不能再用。
         if (usedTokens === null) this.engineContext.delete(id);
         if (usedTokens === null || !windowTokens) return;
+        const policy = this.thresholdRebuild;
+        if (policy && live?.turnId && attemptedTurn !== live.turnId && !init.probe && !this.shuttingDown &&
+            engine === 'claude' && live === this.runners.get(id) && !this.rebuildDrains.has(id)) {
+          try {
+            const line = policy.tokens(id, engine, windowTokens);
+            if (line && Number.isFinite(windowTokens) && line > 0 && line <= windowTokens && Number.isFinite(usedTokens) && usedTokens >= line) {
+              const row = this.dual.record(id);
+              if (row?.kind === 'chat' && row.native && row.account.type === engine && row.account.accountId === accountId &&
+                  policy.authorizationVersion(engine, accountId)?.trim()) {
+                const task = this.coordinator.threshold(id, { account: accountId, engine, model: row.model, effort: row.effort });
+                if (task) {
+                  attemptedTurn = live.turnId;
+                  void task.then(result => {
+                    if (!result.ok) console.warn('[manager] 阈值重建未完成', id, result.error);
+                  }).catch(error => console.warn('[manager] 阈值重建失败', id, error));
+                }
+              }
+            }
+          } catch (error) { console.warn('[manager] 阈值策略不可用', id, error); }
+        }
         this.engineContext.set(id, { used: usedTokens, window: windowTokens });
         this.advisors.get(id)?.observeContext(usedTokens, windowTokens);
         if (usedTokens > 0 && !this.compactFlows.has(id)) {
@@ -6395,17 +6480,22 @@ export class Manager {
     updates.configured(id, requestId);
   }
 
-  private async rebuildSegment(id: string, choice: HandoffPref['target'], reason: 'manual' | 'account-switch',
+  private async rebuildSegment(id: string, choice: HandoffPref['target'], reason: 'manual' | 'account-switch' | 'threshold',
       targets: Omit<SwitchTargetPorts, 'models'>, run = false, entry?: RebuildSwitch): Promise<SwitchAccountResult> {
     const stop = run ? this.stops?.get(id) : null;
     if (run && (!stop || stop.state === 'retrying')) return { ok: false, code: 400, error: '会话没有可重试的停止记录，无法直接执行' };
     const runtime = this.dual.local;
     const row = runtime.store.get(id);
     const epoch = runtime.store.bindingEpoch(id);
+    const owner = reason === 'threshold' ? Symbol('threshold') : undefined;
+    const policy = owner ? this.thresholdRebuild : undefined;
+    const version = policy && row && isMainEngineId(row.account.type) ? policy.authorizationVersion(row.account.type, row.account.accountId) : undefined;
+    const drainEpoch = this.rebuildDrainEpoch;
     if (entry) entry.from = row?.account.accountId ?? null;
     const engine = choice.engine ?? row?.account.type;
     const busy = () => {
-      if (reason !== 'account-switch') return this.coordinator.occupants(id).some(item => item !== 'turn');
+      if (reason !== 'account-switch') return this.coordinator.occupants(id).some(item =>
+        item !== 'turn' && !(item === 'drain' && owner && this.coordinator.ownsDrain(id, owner)));
       // 本次换号已经登记，只排除自己的占位，不吞掉恢复中的换号。
       return this.coordinator.pendingFlows.get(id)?.has('switch') || this.coordinator.occupants(id).some(item =>
         item !== 'switch-account' && (run || item !== 'turn')) || this.retrying.has(id) || (!!stop && !this.coordinator.retry.idle(id));
@@ -6418,23 +6508,64 @@ export class Manager {
         throw new Error('来源会话不可用');
       }
     };
-    try {
+    const checkDrain = () => {
       check();
+      if (drainEpoch !== this.rebuildDrainEpoch || this.coordinator.draining || this.coordinator.holdingForRestart) throw new Error('服务正在重启');
+      if (owner && (!version?.trim() || !row || !isMainEngineId(row.account.type) ||
+          policy?.authorizationVersion(row.account.type, row.account.accountId) !== version ||
+          (held && !this.coordinator.ownsDrain(id, owner)))) throw new Error('阈值重建许可已变化');
+      const current = runtime.store.get(id);
+      if (!row || !current || runtime.store.bindingEpoch(id) !== epoch || current.revision !== row.revision ||
+          current.kind !== row.kind || current.createdAt !== row.createdAt || !isDeepStrictEqual(current.account, row.account) ||
+          !isDeepStrictEqual(current.native, row.native) || current.model !== row.model || current.effort !== row.effort) {
+        throw new Error('来源会话已变化');
+      }
+    };
+    try {
+      checkDrain();
       if (!row?.native || !isMainEngineId(engine)) throw new Error('来源会话不可用');
       if (busy()) throw new Error('会话正忙，请稍后重试');
       const key = { family: MAIN_ENGINES[engine].family, id: choice.account };
       const resolved = targets.accounts.resolveMovedToResult(key);
       if (!resolved.ok) throw new Error('目标账号不可用');
       const accountId = resolved.record.id;
+      const generation = resolved.record.generation;
       lease = this.useAccount?.({ ...key, id: accountId });
       if (lease === null) throw new Error('目标账号已停用');
+      // 首次让出执行权之前就暂扣信箱并关闭新工具入口。不能先等待目录请求。
+      let paused: { pausedTurnId: string } | undefined;
+      if (owner) {
+        const runner = this.runners.get(id);
+        if (!runner?.turnId || this.rebuildDrains.has(id) || row.account.accountId !== accountId || engine !== row.account.type ||
+            row.model !== choice.model || row.effort !== choice.effort) throw new Error('阈值重建来源已变化');
+        const drain = { runner, turnId: runner.turnId, paused: false };
+        this.rebuildDrains.set(id, drain);
+        held = true;
+        const outcome = await this.coordinator.drainSession(id, { reason: 'threshold', owner });
+        checkDrain();
+        if (outcome !== 'tool-boundary' || !drain.paused || this.runners.get(id) !== runner ||
+            runtime.store.inflightTurnId(id) !== drain.turnId) throw new Error('未取得工具边界暂停凭据');
+        paused = { pausedTurnId: drain.turnId };
+      }
       const [catalog] = await this.engineList(accountId, false, engine);
-      check();
-      if (runtime.store.bindingEpoch(id) !== epoch || busy()) throw new Error('会话正忙，请稍后重试');
+      checkDrain();
+      const current = targets.accounts.resolveMovedToResult(key);
+      if (!current.ok || current.record.id !== accountId || current.record.generation !== generation) throw new Error('目标账号已变化');
+      if (busy()) throw new Error('会话正忙，请稍后重试');
+      const modelKey = engine + ':' + accountId;
+      const requestVersion = this.modelRequests.get(modelKey);
+      const models: SwitchTargetPorts['models'] = (e, account) => {
+        if (e !== engine || account !== accountId || this.modelRequests.get(modelKey) !== requestVersion) return undefined;
+        if (engine !== 'claude') return this.modelLists.get(modelKey);
+        // Claude 的目录由账号状态提供，不进入 modelLists；同步复检不得启动 CLI。
+        return this.accountModels?.cliModels?.(accountId)?.map(m => ({ ...m, id: m.value, name: m.displayName }));
+      };
       await runtime.updates.run({ type: 'update-context', sessionId: id, strategy: 'rebuild', reason,
-        target: { engine, accountId: choice.account, model: choice.model, effort: choice.effort ?? defaultMainEffort(engine) } }, {
-        targets: { ...targets, models: (e, account) => e === engine && account === accountId ? catalog?.models : undefined },
+        target: { engine, accountId: choice.account, model: choice.model, effort: choice.effort } }, {
+        authorizationVersion: policy && ((e, account) => policy.authorizationVersion(e, account)),
+        targets: { ...targets, models: (e, account) => !held && e === 'claude' && engine === e && account === accountId ? catalog?.models : models(e, account) },
         safePoint: async () => {
+          if (paused) { checkDrain(); return paused; }
           if (entry) {
             entry.stage = 'waiting';
             this.emitAccountSwitch({ sessionId: id, from: entry.from, to: accountId, state: 'waiting' });
@@ -6447,7 +6578,7 @@ export class Manager {
           this.rebuildDrains.set(id, drain);
           held = true;
           const outcome = await this.coordinator.drainSession(id, { reason: 'account', force: entry?.forced });
-          check();
+          checkDrain();
           if (outcome === 'cancelled' || outcome === 'waiting-user') throw new Error('请先处理当前回合');
           if (entry) {
             entry.stage = 'switching';
@@ -6455,18 +6586,33 @@ export class Manager {
           }
           if (outcome === 'tool-boundary' && drain.paused && drain.turnId) return { pausedTurnId: drain.turnId };
         },
-        probe: async target => ({ ...target, native: await runtime.trial(id, target) }),
-        release: async () => {
-          check();
+        checkDrain,
+        probe: target => {
+          checkDrain();
+          return runtime.trial(id, target);
+        },
+        release: async (_, recheck) => {
           await this.awaitRunnerExit(id);
+          recheck();
           await runtime.release(id);
-          check();
+          checkDrain();
         },
         compact: async () => { await this.coordinator.run({ type: 'compact', sessionId: id }, { by: 'user' }); },
         brief: () => this.jobsFor(id).sameSessionBrief(id),
         configured: intent => this.syncSegment(intent),
       });
       await this.sessionStore.idle();
+      if (owner && this.coordinator.ownsDrain(id, owner)) {
+        const jobs = this.delegateJobs.get(id);
+        const head = jobs?.pendingNotifications().length ? runtime.store.pending(id, true, 1)[0] : undefined;
+        // 没有可靠的首件（空队列、系统头或命令）就沿用固定编号的通知投递，不能凭提交换段提前签收。
+        if (jobs && head && head.source !== 'system' && !head.meta?.legacyReply && !head.meta?.compactInject &&
+            head.content.length && !head.content.some(part => part.type === 'text' && part.text.trimStart().startsWith('/'))) {
+          jobs.holdBrief(head.messageId, () => {
+            if (this.delegateJobs.get(id) === jobs) void this.flushPending(id, { allowSpawn: true });
+          });
+        }
+      }
       if (entry) entry.committed = true;
       this.changed(id);
       if (stop) {
@@ -6485,8 +6631,14 @@ export class Manager {
     } finally {
       lease?.release();
       if (held) {
-        try { if (!entry || entry.draining) this.coordinator.cancelSessionDrain(id); }
-        finally { this.rebuildDrains.delete(id); }
+        try { if ((!entry || entry.draining) && (!owner || this.coordinator.ownsDrain(id, owner))) this.coordinator.cancelSessionDrain(id); }
+        finally {
+          const drain = this.rebuildDrains.get(id);
+          if (drain?.runner && drain.turnId && this.coordinator.holdingForRestart && this.runners.get(id) === drain.runner) {
+            this.restartRebuildTurns.set(drain.runner, drain.turnId);
+          }
+          this.rebuildDrains.delete(id);
+        }
       }
     }
   }

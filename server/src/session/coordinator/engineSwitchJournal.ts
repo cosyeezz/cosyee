@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { SessionConfig } from '@cosyee/shared';
+import type { StartReadback } from '../../engine/contract.js';
 import { planBindingChange, type SegmentBinding } from '../bindingSegments.js';
 import { deliveryGate, nextInjection, type DeliveryState, type Injection, type InjectionEvent } from '../switchDelivery.js';
 
@@ -20,11 +21,13 @@ interface Request {
   seq: number | null;
   createdAt: number;
   organizingAccountId?: string;
+  authorizationVersion?: string;
 }
 interface Evidence {
   descriptionId?: string;
   lastTurnId?: string;
-  proof?: Choice & { native: string };
+  proof?: Omit<SegmentBinding, 'accountId'> & { native: string; actual: StartReadback; accountId?: string;
+    identity?: { source: 'unknown' } | { source: 'engine'; accountId: string; authorizationVersion: string } };
 }
 export interface SwitchIntent extends Request, Evidence {
   from: Choice & { native: string };
@@ -60,6 +63,29 @@ function decode(row: Record<string, unknown>): SwitchIntent {
   return { ...data, sessionId: String(row.s), requestId: String(row.id), phase: row.step };
 }
 
+function verifiedTrial(db: DatabaseSync, intent: SwitchIntent, proof: Evidence['proof']) {
+  const { target } = intent;
+  if (!proof?.native?.trim() || proof.native === target.native || proof.native === intent.from.native ||
+      proof.engine !== target.engine || proof.place !== target.place) {
+    throw new Error('试开结果与目标不符');
+  }
+  const { engine, place, native, actual, identity } = proof;
+  if (db.prepare('SELECT 1 FROM binding_segments WHERE s=? AND native=? AND ended_at IS NOT NULL').get(intent.sessionId, native)) {
+    throw new Error('试开编号与封存段冲突');
+  }
+  if (actual?.source !== 'rpc' || !actual.model || actual.model !== target.model) throw new Error('试开未证实目标模型');
+  if (target.effort && target.effort !== 'default' && actual.effort !== target.effort) throw new Error('试开未证实目标强度');
+  if (target.ultracode) throw new Error('试开未证实超强模式');
+  // 默认档位是请求策略，不是回读值。仅持久化允许的字段，不存驱动原始响应。
+  const effort = typeof actual.effort === 'string' && actual.effort !== 'default' ? actual.effort : null;
+  if (identity?.source !== 'engine' || !intent.authorizationVersion?.trim() || identity.accountId !== target.accountId ||
+      identity.authorizationVersion !== intent.authorizationVersion || (proof.accountId !== undefined && proof.accountId !== identity.accountId)) {
+    throw new Error('试开未证实账号或授权版本');
+  }
+  return { engine, place, native, identity: { source: identity.source, accountId: identity.accountId,
+    authorizationVersion: identity.authorizationVersion }, actual: { source: actual.source, model: actual.model, effort } };
+}
+
 const ongoing = `kind='switch-engine' AND step IN ('${active.join("','")}')`;
 const completed = `kind='switch-engine' AND step='done'`;
 
@@ -73,7 +99,7 @@ export class EngineSwitchJournal {
   begin(request: Request, at: number): SwitchIntent {
     if (!request.from.native?.trim()) throw new Error('当前引擎还没打开完成');
     const { sessionId, requestId, epoch, seq, createdAt, organizingAccountId } = request;
-    const data = { epoch, seq, createdAt, organizingAccountId, nativeMode: request.nativeMode,
+    const data = { epoch, seq, createdAt, organizingAccountId, nativeMode: request.nativeMode, authorizationVersion: request.authorizationVersion,
       from: choice(request.from), target: choice(request.target), version: 0 };
     this.db.prepare(`INSERT INTO operations(s,kind,id,step,data,at) VALUES (?,'switch-engine',?,'waiting',?,?)
       ON CONFLICT DO NOTHING`).run(sessionId, requestId, JSON.stringify(data), at);
@@ -105,6 +131,9 @@ export class EngineSwitchJournal {
     if (finished.some(p => p === intent.phase)) return intent;
     if (intent.phase === 'ready' && event === 'success') throw new Error('必须在绑定事务中提交');
     if (event === 'failure') return this.update(intent, phase, at, {
+      // 失败的试开号也不能再补入正式段；只留编号，不把未经核验的字段保存为凭据。
+      ...(intent.phase === 'probing' && evidence.proof?.native?.trim() ? { proof: { native: evidence.proof.native,
+        engine: evidence.proof.engine, place: evidence.proof.place, actual: { source: 'unknown' as const } } } : {}),
       error: phase === 'failed' ? '切换未提交，保留原引擎。' : '已切换引擎，等待完成绑定和配置同步。',
     });
     if (phase === intent.phase) return intent;
@@ -114,13 +143,7 @@ export class EngineSwitchJournal {
       return this.update(intent, phase, at, { descriptionId: descriptionId?.trim() || undefined, lastTurnId });
     }
     if (phase === 'stopping') {
-      const { proof } = evidence;
-      const { target } = intent;
-      if (!proof?.native?.trim() || (target.native !== null && proof.native === target.native) || proof.native === intent.from.native ||
-          proof.engine !== target.engine || proof.accountId !== target.accountId || proof.model !== target.model ||
-          (proof.effort ?? 'default') !== (target.effort ?? 'default') || !!proof.ultracode !== !!target.ultracode ||
-          proof.place !== target.place) throw new Error('试开结果与目标不符');
-      return this.update(intent, phase, at, { proof: { ...choice(proof), native: proof.native } });
+      return this.update(intent, phase, at, { proof: verifiedTrial(this.db, intent, evidence.proof) });
     }
     if (phase === 'done') {
       // 正式打开可能晚于提交。用同一条语句核对活动段并收敛编号，重启后不必重开已补号的会话。
@@ -150,6 +173,9 @@ export class EngineSwitchJournal {
     if (intent.phase !== 'ready' || expected.version !== intent.version || !intent.proof) {
       throw new Error('切换未就绪或意图已变化');
     }
+    // 提交只信事务内重读的记录，旧版请求回显没有实际回读凭据。
+    verifiedTrial(this.db, intent, intent.proof);
+    if (intent.authorizationVersion !== expected.authorizationVersion) throw new Error('目标授权版本已变化');
     if (current.epoch !== intent.epoch || current.lastTurnId !== intent.lastTurnId) throw new Error('来源会话已变化');
     const gate = deliveryGate(current.deliveries);
     if (gate === 'reject') throw new Error('请先处理结果不明的投递');

@@ -6,6 +6,8 @@ import { applyEvent, applyEvents, applyReplay, applyStatus, delegateRouteFromHis
 import { isCosyeeTool, toolLabel } from './reducer/util';
 import { MAX_CACHE_POINTS, cachePointOf, pushCachePoint } from './reducer/cacheHit';
 import { cliCostOf } from './reducer/live';
+import { prependHistory } from './reducer';
+import { historyNotices } from './reducer/history';
 
 const FIX = path.resolve(__dirname, '../../../shared/fixtures');
 
@@ -30,6 +32,32 @@ function play(name: string, users: string[], userAt: number[] = []): ConvState {
   });
   return s;
 }
+
+describe('分段历史系统提示', () => {
+  const gap = (seq: number) => ({ type: 'system', subtype: 'segment_unavailable', seq, reason: 'missing', content: '不可信内容' });
+  const question = (uuid: string) => ({ type: 'user', uuid, message: { content: uuid } });
+  it('不同根的消息均保留，连续占位不增加轮次或改写答复', () => {
+    const state = fromHistory([question('a'), { type: 'assistant', uuid: 'reply', parentUuid: 'a',
+      message: { content: [{ type: 'text', text: '答复' }] } }, gap(1), gap(1), gap(2), question('b')]);
+    expect(state.turns.map(t => [t.id, t.userText, t.answer])).toEqual([['t0', 'a', '答复'], ['t1', 'b', '']]);
+    expect(historyNotices(state.meta)).toEqual([
+      { seq: 1, beforeTurn: 1, text: '第 2 段历史不可用' }, { seq: 2, beforeTurn: 1, text: '第 3 段历史不可用' },
+    ]);
+  });
+  it('只有提示也能前插，重叠页按段去重，不污染实时簿记', () => {
+    const only = fromHistory([gap(0), gap(-1), gap(1.5)]);
+    expect(only.turns).toEqual([]);
+    expect(historyNotices(only.meta)).toEqual([{ seq: 0, beforeTurn: 0, text: '第 1 段历史不可用' }]);
+    const latest = fromHistory([question('b'), gap(3)], { turnOffset: 1 });
+    const page = prependHistory(latest, [gap(2)], 1);
+    const all = prependHistory(page, [question('a'), gap(2)], 0);
+    expect(historyNotices(all.meta)?.map(n => [n.seq, n.beforeTurn])).toEqual([[2, 1], [3, 2]]);
+    expect(historyNotices(latest.meta)).toHaveLength(1);
+    expect(all.book).toBe(latest.book);
+    expect(all.turns[1]).toBe(latest.turns[0]);
+    expect(applyEvent(all, user('c'), 1_000_000).turns.at(-1)?.id).toBe('t2');
+  });
+});
 
 describe('实时：basic-tool', () => {
   const s = play('basic-tool.jsonl', ['看一下']);

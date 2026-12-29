@@ -30,6 +30,29 @@ describe('api.prefetchHistory 多槽预取', () => {
     vi.useRealTimers();
   });
 
+  it('真实 history 请求：定位绕过预取，最大安全 before 按十进制原样发送', async () => {
+    fetchMock.mockResolvedValueOnce(okJson({ entries: [] })).mockResolvedValueOnce(okJson({ entries: [{ uuid: 'old' }] }));
+    api.prefetchHistory('s1', CWD);
+    const locate = 'tool+1/#&';
+    const result = await api.history('s1', CWD, { turns: HISTORY_PAGE_TURNS, before: Number.MAX_SAFE_INTEGER, locate });
+    expect(result.entries).toEqual([{ uuid: 'old' }]);
+    const url = new URL(String(fetchMock.mock.calls[1]![0]), window.location.href);
+    expect(url.pathname).toBe('/api/sessions/s1/history');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ cwd: CWD, turns: '1', before: '9007199254740991', locate });
+  });
+
+  it('重建首页取消同槽旧预取，不消费、不留给下一次打开，也不增加查询字段', async () => {
+    fetchMock.mockResolvedValueOnce(okJson({ version: 'old' })).mockResolvedValueOnce(okJson({ version: 'fresh' }))
+      .mockResolvedValueOnce(okJson({ version: 'again' }));
+    api.prefetchHistory('s1', CWD);
+    const opts = { turns: HISTORY_PAGE_TURNS, bypassPrefetch: true };
+    expect((await api.history('s1', CWD, opts)).version).toBe('fresh');
+    expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(true);
+    expect(fetchMock.mock.calls[1]![0]).toBe(fetchMock.mock.calls[0]![0]);
+    expect((await api.history('s1', CWD, { turns: HISTORY_PAGE_TURNS })).version).toBe('again');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   it.each([true, false])('消费方可中止历史请求，预取=%s', (prefetch) => {
     fetchMock.mockImplementation(() => new Promise(() => {}));
     const controller = new AbortController();

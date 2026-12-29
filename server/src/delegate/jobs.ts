@@ -25,7 +25,7 @@ import { AcpProgress } from './progress.js';
 import { type DelegateIndexEntry, type PersistedJob, type PersistedJobs } from './record.js';
 import type { DelegateCommit } from './store.js';
 import { evolveConfig } from './texts.js';
-import { formatOutcome } from './format.js';
+import { formatOutcome, RESULT_RE } from './format.js';
 import { DelegateFinish } from './finish.js';
 import { DelegateResume } from './resume.js';
 import { DelegateNotifications } from './notifications.js';
@@ -405,8 +405,29 @@ export class DelegateJobs {
     this.notifications.ackNotification(notification);
   }
 
+  // 只暂缓本次换段窗口已落盘的通知；真正签收仍须等首件送达。后到的任务不受影响。
+  private carrier?: { messageId: string; ids: Set<string>; wake: () => void };
+  get briefCarrier() { return this.carrier?.messageId; }
+  holdBrief(messageId: string, wake: () => void) {
+    const ids = new Set<string>();
+    for (const { n } of this.pendingNotifications()) {
+      if (n.resultId && RESULT_RE.test(n.resultId) && this.o.results?.resultChars?.(n.resultId, n.conversationId) !== undefined) ids.add(n.resultId);
+    }
+    if (ids.size) this.carrier = { messageId, ids, wake };
+  }
+  heldForBrief(n: DelegateNotification) { return !!n.resultId && !!this.carrier?.ids.has(n.resultId); }
+  finishBrief(messageId: string, covered?: ReadonlySet<string>) {
+    const carrier = this.carrier;
+    if (!carrier || carrier.messageId !== messageId) return;
+    this.carrier = undefined;
+    try {
+      if (covered?.size) this.ackNotification(this.pendingNotifications().flatMap(({ n }) =>
+        n.resultId && carrier.ids.has(n.resultId) && covered.has(n.resultId) ? [n] : []));
+    } finally { carrier.wake(); }
+  }
+
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */
-  sameSessionBrief(sessionId: string): SameSessionDelegateBrief {
+  sameSessionBrief(sessionId: string, messageId?: string): SameSessionDelegateBrief {
     if (sessionId !== this.o.sessionId) return { groups: [], unreadResults: [] };
     const groups = new Map<string, ResumeGroup>();
     for (const job of this.table.all) {
@@ -420,13 +441,23 @@ export class DelegateJobs {
         ...(steer ? { steer } : {}) });
       for (const item of additions) if (!item.steer) group.tasks.push({ toolUseId, description: item.text, status: 'queued' });
     }
-    // 仅查签收后仍未读的结果。未签收的由信箱投递，不能在生成简报时提前签收。
+    // 默认只查签收后仍未读的结果。只有预留首件可以额外携带待发引用，生成简报不签收。
     const ids = new Set(this.unreadResultIds(sessionId));
     const unreadResults = [];
     for (const { resultId, conversationId, toolUseId, description, status } of this.notifications.unreadView()) {
       if (!resultId || !ids.has(resultId) || !['done', 'error', 'stopped'].includes(status)) continue;
       const totalChars = this.o.results?.resultChars?.(resultId, conversationId);
       if (totalChars !== undefined) unreadResults.push({ resultId, toolUseId, conversationId, description, totalChars });
+    }
+    if (messageId && messageId === this.briefCarrier) {
+      for (const { n } of this.pendingNotifications()) {
+        const { resultId, conversationId, toolUseId, description, status } = n;
+        if (!resultId || ids.has(resultId) || !this.heldForBrief(n) || !['done', 'error', 'stopped'].includes(status)) continue;
+        const totalChars = this.o.results?.resultChars?.(resultId, conversationId);
+        if (totalChars === undefined) continue;
+        unreadResults.push({ resultId, toolUseId, conversationId, description, totalChars });
+        ids.add(resultId);
+      }
     }
     return { groups: [...groups.values()], unreadResults };
   }
@@ -463,6 +494,7 @@ export class DelegateJobs {
 
   /** 会话永久删除：静默停掉任务、清空待送达通知并取消落盘定时器 */
   forget(): void {
+    this.carrier = undefined;
     this.notifications.clear();
     this.abortAll();
     this.disposed = true;

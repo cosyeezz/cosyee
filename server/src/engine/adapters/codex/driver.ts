@@ -735,7 +735,7 @@ export class CodexSession extends Session {
     this.usage({ requestId: ['codex', this.id, this.turnId, total?.totalTokens ?? this.turn?.turnId].join(':'),
       input, output, cacheRead, cacheWrite: null, reasoning, final: true });
     this.frame({ type: 'usage', input: input ?? 0, output: output ?? 0, cacheRead: cacheRead ?? 0, cacheWrite: 0,
-      contextUsed: last.totalTokens ?? 0, contextWindow: win.source === 'measured' ? win.tokens ?? 0 : 0 });
+      contextUsed: last.totalTokens ?? undefined, contextWindow: win.source === 'measured' ? win.tokens ?? 0 : 0 });
   }
 
   private rememberTotal(u: Json) {

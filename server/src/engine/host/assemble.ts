@@ -511,9 +511,11 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   async function acquire(c: LocalDualContext): Promise<EngineSession> {
     const { engine, accountId, init } = c;
     const { sessionId: id, cwd, config } = init;
-    const effort = isAcpEngine(engine) && config.effort === 'default' ? undefined : config.effort;
     const before = owners.has(id) ? store.get(id) : await align(c, store.get(id));
     const { storage } = ADAPTER_DECLARATIONS[engine];
+    const omitted = engine === 'pi' && config.effort === 'default' && before && before.model === config.model &&
+      store.segmentHooks?.omittedPiEffort?.(before);
+    const effort = (isAcpEngine(engine) || omitted) && config.effort === 'default' ? undefined : config.effort;
     const fresh = !before?.native && updates.fresh(id);
     if (fresh) c.nativeId = undefined;
     const requested = fresh ? undefined : 'name' in storage ? storage.name(id, c.nativeId, cosyeeHome) : c.nativeId;
@@ -625,9 +627,13 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
         event => { if (event.kind === 'exit') exited = true; }));
         try {
           registry.placement.check(ref, site);
-          if (exited || trial.native?.id === row.native?.id) throw conflict();
-          // 不持久化的试开没有原生文件时，记录本次独立启动的会话编号。
-          return trial.native?.id ?? newNativeId;
+          const native = trial.native?.id;
+          if (exited || native === row.native?.id) throw conflict();
+          if (!native?.trim()) throw fault('UNSUPPORTED', '试开未返回原生编号');
+          if (ref.type !== target.engine || ref.accountId !== account.accountId) throw conflict();
+          // placement 的 accountId 来自路由请求，不能证明当前登录主体或授权版本。
+          return { engine: target.engine, identity: { source: 'unknown' as const }, place: site.mode, native,
+            actual: trial.startReadback ?? { source: 'unknown' as const } };
         } finally { await trial.close(); }
       });
     },

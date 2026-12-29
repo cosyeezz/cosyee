@@ -5,9 +5,31 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AppliedSettings, ContextUsage, DelegateJobInfo, HandoffProgress, PendingPrompt, QueueItem, ReplyMap, RunStatus, TranslationMap, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
 import { setBrowserCards } from '../core/browserCards';
 import { setVaultCards } from '../core/vaultCards';
-import { api, socket } from '../core/api';
+import { prependNotices } from '../core/reducer/history';
+import { api, socket, type HistoryRange, type HistoryResp } from '../core/api';
 import { dropHistory, getHistory, HISTORY_PAGE_TURNS, putHistory } from '../core/historyCache';
 import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState, type DelegateNoteAt } from '../core/reducer';
+
+// numericSegmentHistory 的高位是拼接目录序号，不能用 32 位位运算截断游标。
+const segmentOf = (line: number) => Math.floor(line / 2 ** 32);
+const crossesSegments = (range?: HistoryRange) =>
+  !!range && range.startLine > 0 && segmentOf(range.endLine) > segmentOf(range.startLine);
+
+// 只有 Transcripts 的单文件版本允许跨版本按消息锚点拼接。数字游标本身不证明目录身份。
+const singleFileVersion = (version?: string) => !!version && /^\d+\.\d+\.-?\d+(?:\.\d+)?$/.test(version);
+
+// 页摘要含查询，只有同一首页才能比较完整版本。旧版裸摘要不能证明数字游标的目录。
+const directoryOf = (version?: string) => /^s4\.([\w-]{43})\.[\w-]{43}$/.exec(version ?? '')?.[1];
+const validLine = (line: number) => Number.isSafeInteger(line) && line > 0 && line % 2 ** 32 !== 0;
+
+// 只有明确的页边界才能证明已到底。空目录和未命中定位使用全零行号。
+const validSegmentPage = ({ entries, range, hasMore }: HistoryResp) => {
+  if (!Array.isArray(entries) || typeof hasMore !== 'boolean' || !range) return false;
+  const { startLine, endLine, startTurn } = range;
+  if (!Number.isSafeInteger(startTurn) || startTurn < 0) return false;
+  if (!entries.length) return startLine === 0 && endLine === 0;
+  return validLine(startLine) && validLine(endLine) && startLine <= endLine && (!hasMore || startLine > 1);
+};
 
 export interface SessionView {
   id: string;
@@ -68,21 +90,24 @@ type SessionMsg = Extract<ServerMsg, { sessionId: string }>;
  * 重连补拉到的最新一页从全量第 pageStart 轮开始；之前已向上翻到更早的轮次时，把 pageStart 之前的那些轮接回前面，
  * 不让重连把已加载的历史（以及其中的子代理行）整体换成只有一页。对不上（历史被 rewind / 改写过）时返回 null，按整体替换处理。
  */
-export function keepOlderTurns(prev: ConvState, next: ConvState, pageStart: number): ConvState | null {
+export function keepOlderTurns(prev: ConvState, next: ConvState, pageStart: number, firstSeq = 0): ConvState | null {
   const prevOffset = prev.turnOffset ?? 0;
   const keepCount = pageStart - prevOffset;
-  if (keepCount <= 0 || keepCount > prev.turns.length) return null;
-  const keep = prev.turns.slice(0, keepCount);
-  if (keep[keep.length - 1]?.id !== `t${pageStart - 1}`) return null;
-  if (next.turns.length > 0 && next.turns[0]!.id !== `t${pageStart}`) return null;
-  const boundary = keep[keepCount - 1]!;
-  if (boundary.status === 'running' || boundary.status === 'understanding') return null;
+  if (keepCount < 0 || keepCount > prev.turns.length) return null;
   const overlap = prev.turns[keepCount];
   if (!overlap?.userId || overlap.userId !== next.turns[0]?.userId) return null;
+  if (next.turns[0]?.id !== `t${pageStart}`) return null;
+  const meta = prependNotices(next.meta, prev.meta, firstSeq);
+  // 最早一页可能只有断点，和新页同轮次，但游标更早。
+  if (keepCount === 0) return meta === next.meta ? null : { ...next, meta };
+  const keep = prev.turns.slice(0, keepCount);
+  if (keep[keep.length - 1]?.id !== `t${pageStart - 1}`) return null;
+  const boundary = keep[keepCount - 1]!;
+  if (boundary.status === 'running' || boundary.status === 'understanding') return null;
   const turns = [...keep, ...next.turns];
   return prevOffset > 0
-    ? { turns, meta: next.meta, book: next.book, turnOffset: prevOffset }
-    : { turns, meta: next.meta, book: next.book };
+    ? { turns, meta, book: next.book, turnOffset: prevOffset }
+    : { turns, meta, book: next.book };
 }
 
 const PENDING_CHUNK_THRESHOLD = 200;
@@ -122,7 +147,19 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     let validating = false;
     let pending: SessionMsg[] = [];
     let validationBuf: SessionMsg[] = [];
+    // 失败后可能长期没有重试。超过重放预算不能拿缺事件的首页覆盖当前实时视图。
+    let replayOverflow = false;
+    let replaySize = 0;
+    const resetValidation = (buf: SessionMsg[] = []) => {
+      validationBuf = buf;
+      replaySize = buf.length;
+      replayOverflow = false;
+    };
     let historyVersion: string | undefined = cached?.version;
+    let loadSeq = 0;
+    let headState: 'ready' | 'checking' | 'failed' = 'ready';
+    let olderController: AbortController | undefined;
+    let requireFreshHead = false;
     let olderInflight: Promise<boolean> | null = null;
     const cur: SessionView = {
       id: sessionId,
@@ -263,7 +300,11 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       }
       // 缓存命中后台校验期间：loaded=true 直接应用，同时留一份副本，若校验替换了 conv 则按原序重放
       if (validating && (m.t === 'event' || m.t === 'replay' || m.t === 'status')) {
-        validationBuf.push(m);
+        if (!replayOverflow) {
+          replaySize += m.t === 'replay' ? 1 + m.events.length : 1;
+          if (replaySize <= 16_384) validationBuf.push(m);
+          else { replayOverflow = true; validationBuf = []; }
+        }
       }
       if (m.t === 'event') {
         streamQueue.push(m);
@@ -281,18 +322,42 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     const isRunning = () => cur.status === 'running' || cur.status === 'starting';
 
     const fetchOlder = (turns: number | 'all', locate?: string): Promise<boolean> => {
-      if (!alive || !cur.hasMore || cur.startLine <= 1) return Promise.resolve(false);
+      if (!alive || headState !== 'ready' || !cur.hasMore || cur.startLine <= 1) return Promise.resolve(false);
       if (olderInflight) return olderInflight;
+      const seq = loadSeq;
       const before = cur.startLine;
+      if (!loaded) return Promise.resolve(false); // 分片重放完成前不可启动新一代恢复。
+      const directory = directoryOf(historyVersion);
+      const ordinary = singleFileVersion(historyVersion);
+      // 保留翻页期间收到的实时事件。若目录失效，由首页校验路径接管重放；正常拼页不重放。
+      // 单文件请求也可能收到已切换为分段的响应。
+      validating = true;
+      resetValidation(streamQueue.slice());
+      const recover = async (): Promise<boolean> => {
+        if (!alive || seq !== loadSeq || cur.startLine !== before) return false;
+        requireFreshHead = true;
+        dropHistory(cwd, sessionId);
+        await loadHistory(true, true);
+        // 恢复首页不等于已取回请求的旧页，尤其不能让全量加载或定位循环继续。
+        return false;
+      };
+      const request = new AbortController();
+      olderController = request;
       cur.loadingMore = true;
       commit();
-      const job = api.history(sessionId, cwd, { turns, before, signal, locate })
+      const job = api.history(sessionId, cwd, { turns, before, signal: request.signal, locate })
         .then((r) => {
-          if (!alive) return false;
-          if (!r.entries || (locate && !r.entries.length) || cur.startLine !== before) return false;
+          if (!alive || seq !== loadSeq) return false;
+          if (cur.startLine !== before) return false;
+          // 空 locate 也可能是目录错位，必须先验目录，再决定是否消费条目。
+          const singlePage = ordinary && singleFileVersion(r.version);
+          if (!singlePage && (!directory || directory !== directoryOf(r.version))) return recover();
+          if (!singlePage && (!validSegmentPage(r) || !r.range || r.range.endLine >= before
+              || (turns === 'all' && r.hasMore) || (!locate && !r.entries?.length))) return recover();
+          if (!r.entries || (locate && !r.entries.length)) return false;
           const startTurn = r.range?.startTurn ?? 0;
           const olderNotes: DelegateNoteAt[] = [];
-          cur.conv = prependHistory(cur.conv, r.entries, startTurn, cur.delegateNotes, olderNotes, r.peerMsgIds);
+          cur.conv = prependHistory(cur.conv, r.entries, startTurn, cur.delegateNotes, olderNotes, r.peerMsgIds, crossesSegments(r.range));
           cur.delegateNotes = [...olderNotes, ...cur.delegateNotes];
           // 更早一页里的后台委派：通知可能早已被丢弃（只留最近的任务），再用服务端任务快照落定一遍
           applyJobs();
@@ -303,11 +368,14 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
             putHistory(cwd, sessionId, historyVersion, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
           }
           return true;
-        })
+        }, () => ordinary ? false : recover())
         .catch(() => false)
         .finally(() => {
+          if (!alive || seq !== loadSeq) return;
+          validating = false;
+          resetValidation();
+          olderController = undefined;
           olderInflight = null;
-          if (!alive) return;
           cur.loadingMore = false;
           commit();
         });
@@ -315,15 +383,29 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       return job;
     };
 
+    // 校验失败不代表已到底。仅在下一次请求时重试一次，重连抢先时不续用旧请求。
+    const readyForPaging = (seq: number) => alive && seq === loadSeq && headState === 'ready';
+
     const loadOlder = async (locate?: string): Promise<boolean> => {
+      if (!alive || headState === 'checking') return false;
+      const retry = headState === 'failed' ? loadHistory(true, true) : undefined;
+      const seq = loadSeq;
+      if (retry) await retry;
+      if (!readyForPaging(seq)) return false;
+      // 重试可能已返回全量或目标所在的首页。
+      if (retry && !cur.hasMore) return true;
       if (locate && olderInflight) await olderInflight;
+      if (seq !== loadSeq) return false;
       return fetchOlder(HISTORY_PAGE_TURNS, locate);
     };
 
     const loadAllOlder = async (): Promise<boolean> => {
-      if (!alive) return false;
+      if (!alive || headState === 'checking') return false;
+      const retry = headState === 'failed' ? loadHistory(true, true) : undefined;
+      const seq = loadSeq;
+      if (retry) await retry;
       if (olderInflight) await olderInflight;
-      if (!alive) return false;
+      if (!readyForPaging(seq)) return false;
       if (!cur.hasMore || cur.startLine <= 1) return true;
       return fetchOlder('all');
     };
@@ -409,30 +491,40 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     };
 
     /** 拉历史并重建会话流，期间到达的 event / replay / status 排队，载入后按顺序应用 */
-    let loadSeq = 0;
     const loadHistory = (quiet: boolean, validateCache = false) => {
       const seq = ++loadSeq;
+      // 同一数字在新目录中可能仍合法。先隔离在途翻页，首页判定前不再使用旧游标。
+      headState = 'checking';
+      olderController?.abort();
+      olderController = undefined;
+      olderInflight = null;
+      if (cur.loadingMore) {
+        cur.loadingMore = false;
+        commit();
+      }
       const stale = () => !alive || seq !== loadSeq;
       const previousLast = (cur.conv.turnOffset ?? 0) + cur.conv.turns.length - 1;
       const runningAtStart = isRunning();
-      const hit = runningAtStart ? undefined : getHistory(cwd, sessionId);
+      const refresh = requireFreshHead;
+      const hit = runningAtStart || refresh ? undefined : getHistory(cwd, sessionId);
       if (validateCache) {
+        if (!validating) resetValidation(streamQueue.slice());
         validating = true;
-        validationBuf = [];
       }
       let replaced = false;
       let updatedMeta = false;
       let reportError = !quiet;
-      const reqOpts = runningAtStart
+      const reqOpts = refresh ? { turns: HISTORY_PAGE_TURNS, bypassPrefetch: true } : runningAtStart
         ? { turns: HISTORY_PAGE_TURNS }
         : { since: hit?.version, turns: HISTORY_PAGE_TURNS };
-      api.history(sessionId, cwd, { ...reqOpts, signal })
+      return api.history(sessionId, cwd, { ...reqOpts, signal })
         .then(async (r) => {
           if (stale()) return;
           if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
           if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
           // 没变且进程不在跑：直接复用上次构建好的状态（含已加载页范围）
-          if (r.unchanged && hit && !isRunning()) {
+          if (r.unchanged && hit && r.version === hit.version && !isRunning()
+              && (singleFileVersion(hit.version) || directoryOf(hit.version) || (!hit.hasMore && hit.startLine <= 1 && hit.version.length < 43))) {
             cur.loadError = undefined;
             if (!validateCache) {
               cur.conv = hit.conv;
@@ -446,13 +538,27 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           }
           // 没变但进程在跑（缓存是按「已结束」构建的，最后一轮要保持未结束）：重新拉首页
           if (!r.entries) {
+            if (refresh) throw new Error('历史记录为空');
             if (validateCache) reportError = true;
             r = await api.history(sessionId, cwd, { turns: HISTORY_PAGE_TURNS, signal });
           }
           if (stale()) return;
           if (!r.entries) throw new Error('历史记录为空');
+          if (validateCache && replayOverflow) {
+            reportError = true;
+            throw new Error('实时事件过多，请重新打开会话');
+          }
+          if (directoryOf(r.version)) {
+            if (!validSegmentPage(r) || (!r.entries.length && r.hasMore)) throw new Error('分段历史首页不完整');
+          } else if (refresh && (!singleFileVersion(r.version) || typeof r.hasMore !== 'boolean' || !r.range)) {
+            throw new Error('历史首页版本或游标无效');
+          }
+          // 分段版本包含查询、目录和断点。版本变化或缺失时只采用新首页，不能用旧轮号扩页。
+          const sameHead = !!directoryOf(historyVersion) && historyVersion === r.version;
+          const ordinary = singleFileVersion(historyVersion) && singleFileVersion(r.version);
           // 跨页时补到断线前的末轮，覆盖未完成的回答，并给旧页拼接提供消息 id 锚点。
-          if (quiet && cur.conv.turns.length && r.range && r.range.startTurn > previousLast) {
+          if (!refresh && quiet && (ordinary || (!historyVersion && !r.version && cur.startLine < 2 ** 32 && (r.range?.startLine ?? 0) < 2 ** 32))
+              && cur.conv.turns.length && r.range && r.range.startTurn > previousLast) {
             const turns = (r.range.endTurn ?? r.range.startTurn + 1) - previousLast;
             r = await api.history(sessionId, cwd, { signal, turns: turns > 200 ? 'all' : turns });
             if (stale()) return;
@@ -466,17 +572,20 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           const next = fromHistory(r.entries, {
             running,
             turnOffset: pageStart,
+            crossSegment: crossesSegments(r.range),
             meta: r.meta,
             notesOut: notes,
             peerMsgIds: r.peerMsgIds,
           });
           const nextStartLine = r.range?.startLine ?? 0;
-          const kept = quiet ? keepOlderTurns(cur.conv, next, pageStart) : null;
+          const firstSeq = r.hasMore === true ? segmentOf(nextStartLine) : 0;
+          const canKeep = sameHead || (ordinary && singleFileVersion(r.version));
+          const kept = !refresh && quiet && canKeep ? keepOlderTurns(cur.conv, next, pageStart, firstSeq) : null;
           if (kept) {
             // 重连补拉 / 缓存校验更新：只替换最新一页，之前向上翻过的更早轮次保留（翻页位置也保留）
             cur.conv = kept;
-            cur.startLine = (kept.turnOffset ?? 0) === 0 ? 1 : cur.startLine;
-            cur.hasMore = r.hasMore === true && cur.startLine > 1 && cur.startLine < nextStartLine;
+            // 零轮之前仍可能有纯提示页；已翻到底也不能因首页有前文而重新开放。
+            cur.hasMore = cur.hasMore && r.hasMore === true && cur.startLine > 1 && cur.startLine < nextStartLine;
             const seenNote = new Set(notes.map((x) => `${x.n.toolUseId}:${x.at}`));
             cur.delegateNotes = [...cur.delegateNotes.filter((x) => !seenNote.has(`${x.n.toolUseId}:${x.at}`)), ...notes];
           } else {
@@ -487,6 +596,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           }
           cur.loadError = undefined;
           historyVersion = r.version;
+          requireFreshHead = false;
           replaced = true;
           if (r.version && !running) {
             putHistory(cwd, sessionId, r.version, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
@@ -496,6 +606,8 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
         })
         .catch((err: unknown) => {
           // 重连后的补拉 / 后台校验失败：保留当前会话流，只把排队的事件照旧应用上去
+          // 保留旧页的真实 hasMore；即使缓存显示已到底，也不能当作本次校验成功。
+          if (!stale()) headState = 'failed';
           if (!stale() && reportError) {
             cur.loadError = err instanceof Error ? err.message : String(err);
             updatedMeta = true;
@@ -503,10 +615,16 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
         })
         .finally(() => {
           if (stale()) return;
+          if (headState === 'checking') headState = 'ready';
           if (validateCache) {
+            // 恢复失败未换正文：事件已作用于旧视图，继续留存供下次真正替换时重放。
+            if (!replaced && requireFreshHead) {
+              if (updatedMeta) commit();
+              return;
+            }
             validating = false;
             const buf = validationBuf;
-            validationBuf = [];
+            resetValidation();
             if (!replaced) {
               if (updatedMeta) commit();
               return;
@@ -546,15 +664,18 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
       flushStream(false);
       // 首次加载还没完成时重连：照常按首次加载处理（失败要报错，否则会停在空白）
       const quiet = !cur.loading;
-      validating = false;
-      validationBuf = [];
-      loaded = false;
+      // 目录恢复失败后的重连也走同一条校验路径，不能清空尚未重放的实时事件。
+      if (!requireFreshHead) {
+        validating = false;
+        resetValidation();
+        loaded = false;
+      }
       pending = []; // 断线前排队的 status / replay 已过时，服务端会随重新订阅再发一遍
       // 重新订阅时没有等待就不发 waiting。旧委派仅供展示，等新快照再计数或重放。
       cur.waiting = null;
       cur.delegatesKnown = false;
       commit();
-      loadHistory(quiet);
+      loadHistory(quiet, requireFreshHead);
     });
 
     if (!fresh) {
@@ -568,6 +689,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     return () => {
       alive = false;
       controller.abort();
+      olderController?.abort();
       validating = false;
       cancelScheduledFlush();
       off();
@@ -588,7 +710,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
     if (!startId) return false;
     while (curRef.current?.id === startId) {
       if (predicate(curRef.current.conv)) return true;
-      if (!curRef.current.hasMore) return false;
+      // 旧缓存可能已经到底但首页校验失败，是否需要重试由 loadOlder 判断。
       const ok = await loadOlderRef.current(locate);
       if (locate) return curRef.current?.id === startId && predicate(curRef.current.conv);
       if (!ok) return false;

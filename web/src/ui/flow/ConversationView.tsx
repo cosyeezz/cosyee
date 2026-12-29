@@ -13,6 +13,7 @@ import { useFlowMeta } from './flowContext';
 import { FlowDivider } from './FlowDivider';
 import { CompressionStatus } from './CompressionStatus';
 import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, shouldShowStop } from './format';
+import { historyNotices } from '../../core/reducer/history';
 import { groupSteered, type TurnGroup } from './mergeSteer';
 import { setFlowZoom, useFlowZoomControls } from './flowZoom';
 import { ReplyMarks, type ReplyMarksHandle } from './ReplyMarks';
@@ -326,7 +327,33 @@ export function ConversationView({
     if (showProgress && t.note === 'compact-check' && !t.compacted && index === allTurns.length - 2 && allTurns[index + 1]?.local) return false;
     return !isHiddenTurn(t);
   }), [allTurns, showProgress]);
-  const groups = useMemo(() => groupSteered(turns), [turns]);
+  const notices = historyNotices(meta);
+  const { groups, gaps } = useMemo(() => {
+    if (!notices?.length) return { groups: groupSteered(turns) };
+    // 先按缺段边界切开，避免续接或插话与另一段的消息合并。隐藏轮仍参与全局定位。
+    const groups: TurnGroup[] = [];
+    const gaps = new Map<number, typeof notices>();
+    let index = 0, start = 0;
+    for (const notice of notices) {
+      let end = start;
+      while (index < allTurns.length && turnOffset + index < notice.beforeTurn) {
+        if (turns[end] === allTurns[index]) end++;
+        index++;
+      }
+      for (const group of groupSteered(turns.slice(start, end))) groups.push(group);
+      start = end;
+      const list = gaps.get(groups.length);
+      if (list) list.push(notice);
+      else gaps.set(groups.length, [notice]);
+    }
+    for (const group of groupSteered(turns.slice(start))) groups.push(group);
+    return { groups, gaps };
+  }, [allTurns, turns, turnOffset, notices]);
+  const renderGaps = (index: number) => gaps?.get(index)?.map(n => (
+    <div key={n.seq} className="cz-flow__divider cz-flow__divider--note" role="note" data-kind="segment-unavailable">
+      <span>{n.text}</span>
+    </div>
+  ));
   // buildDividers 只依赖 meta.cache / meta.compactions，流式文本增量时不重算
   const builtDividers = useMemo(
     () => buildDividers(allTurns, meta),
@@ -647,6 +674,7 @@ export function ConversationView({
             const after = placedDividers.afterGroup[i];
             return (
               <Fragment key={g.turn.id}>
+                {renderGaps(i)}
                 {before && before.length > 0 && before.map((d) => <FlowDivider key={d.key} item={d} />)}
                 <TurnItem
                   group={g}
@@ -668,6 +696,7 @@ export function ConversationView({
               </Fragment>
             );
           })}
+          {renderGaps(groups.length)}
           </BrowserCardsProvider>
           {placedDividers.trailing.map((d) => <FlowDivider key={d.key} item={d} />)}
           {/* 查不清是否送达的消息不属于任何一轮，没有回合时也要能处置 */}

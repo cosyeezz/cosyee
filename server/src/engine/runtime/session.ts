@@ -9,7 +9,7 @@ import type {
 } from '@cosyee/shared';
 import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
-  type ResolvedResources, type SessionParent,
+  type CompactionSince, type ResolvedResources, type SessionParent,
 } from '../contract.js';
 import type { SessionSpec } from '../spec.js';
 import { formatCardReply } from '../shared/planReply.js';
@@ -155,6 +155,7 @@ export class Session implements EngineSession {
   }
   private hostClosing = false;
   private suspended?: string;
+  private releaseAfterEnd?: string;
   private readonly compaction: CompactionWatchdog;
   /** 本次压缩开始时的上下文用量，完成时据此判断引擎有没有报过新值 */
   private compactBase?: number | null;
@@ -908,6 +909,7 @@ export class Session implements EngineSession {
     const hostClosing = (exitHostClosing ?? this.hostClosing) && data.outcome !== 'ok';
     this.checkWritable();
     const keep = hostClosing && !!this.record.requests?.length;
+    let releasePause = !this.persistent;
     if (!keep) next.requests = this.current.requests.filter(r => r.stale);
     if (this.persistent) {
       const current = this.registry.isCurrent(this);
@@ -924,6 +926,8 @@ export class Session implements EngineSession {
           verify = keep;
           this.store.end(this.sessionId, turn, data, ts,
             (hostClosing || this.suspended === turn.turnId) && data.outcome === 'interrupted', saved, this.record);
+          // 提前撤销后可能已换轮，在轮末事务内复核，不能让旧实例放行队尾。
+          if (this.releaseAfterEnd === turn.turnId) releasePause = !this.inflightReplaced(turn.turnId);
           verify = false;
         });
       } catch (error) {
@@ -948,6 +952,10 @@ export class Session implements EngineSession {
     if (next.lastContext) this.record.lastContext = next.lastContext;
     this.record.requests = next.requests;
     this.closeRequests(data.outcome === 'interrupted' ? 'interrupted' : 'cancelled', false);
+    if (this.releaseAfterEnd === turn.turnId) {
+      this.releaseAfterEnd = undefined;
+      if (releasePause && this.suspended === turn.turnId) this.suspended = undefined;
+    }
     this.stream.publish('turn.end', data, ts);
     if (exitHostClosing !== undefined) return; // 退出统一在 closed 后通知，不再泵送。
     this.changed();
@@ -1531,8 +1539,10 @@ export class Session implements EngineSession {
         startup.startingRecovery = purpose === 'recovery';
         const effectiveParent = this.launchParent !== undefined ? this.launchParent : r.parent;
         const startSpec = this.refreshSpec({ cwd, parent: effectiveParent });
+        // Pi 的普通 undefined 启动会按模型选档；仅已提交的未指定重建以 null 表示保留原生选择。
+        const effort = r.effort === 'default' && this.store.segmentHooks?.omittedPiEffort?.(r) ? null : r.effort;
         return this.engine.launch(r.account, () => driver.start({
-          sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
+          sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort,
           parent: effectiveParent, resources, systemPrompt, native: r.native,
           ...(!r.native && this.store.segmentHooks?.fresh(this.sessionId) ? { newNativeId: randomUUID() } : {}),
           spec: startSpec,
@@ -2297,15 +2307,35 @@ export class Session implements EngineSession {
   /** 换号或重启前停下当前回合。执行标记留在库里，之后凭它续跑 */
   suspend(): Promise<boolean> {
     // 在发出中断前锁住旧回合；连续中断或驱动退出都不能解除暂停。
+    this.releaseAfterEnd = undefined;
     this.suspended ??= this.current.turn?.turnId ?? this.prompting?.delivery.turnId;
     // 两轮之间没有回合可锁，暂扣的消息不再自动续发。
     if (this.persistent) this.registry.mailbox.invalidateRecovery(this.sessionId);
     return this.interrupt();
   }
 
+  private inflightReplaced(turnId: string) {
+    const inflight = this.store.inflightTurnId(this.sessionId);
+    return inflight !== undefined && inflight !== turnId;
+  }
+
+  /** 撤回重建只解本轮运行锁；轮末先保存中断依据，后续真实开轮才替换它。 */
+  releaseRebuildPause(turnId: string) {
+    if (this.suspended !== turnId || !this.registry.isCurrent(this)) return;
+    if (this.current.turn?.turnId === turnId) {
+      this.releaseAfterEnd = turnId;
+      return;
+    }
+    // 正常或错误收尾已清持久轮；只有换到另一轮才拒绝解锁。
+    if (this.current.turn || this.inflightReplaced(turnId)) return;
+    this.suspended = undefined;
+    this.registry.mailbox.wakeHead(this.sessionId);
+  }
+
   /** 不用续跑了，停下的回合按普通中断收尾 */
   unsuspend() {
     const id = this.suspended;
+    this.releaseAfterEnd = undefined;
     this.suspended = undefined;
     if (id && this.persistent && this.current.turn?.turnId !== id) this.store.finishInflight(this.sessionId, id);
   }
@@ -2448,12 +2478,12 @@ export class Session implements EngineSession {
     else this.temporaryCompaction = record ?? undefined;
   }
   /** 引擎自己的历史里，since 之后是否已压缩完成 */
-  async compactedAfter(since: number): Promise<boolean> {
+  async compactedAfter(since: CompactionSince): Promise<boolean> {
     const { native, cwd, account } = this.record;
     const done = !!native && await this.engine.adapter.compactedAfter?.({ native, accountId: account.accountId, cwd, since }) === true;
     const { context } = this.current;
     // 完成事件丢在上次退出里，保存的仍是压缩前的用量。
-    if (done && context && context.usedTokens !== null && context.asOf < since) {
+    if (done && context && context.usedTokens !== null && context.asOf < (typeof since === 'number' ? since : since.at)) {
       this.resetContext();
       this.saveContext();
     }

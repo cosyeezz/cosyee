@@ -27,8 +27,10 @@ for (const [phase, ...answers] of rows) {
 
 const from = { engine: 'claude', accountId: 'a', place: 'host', native: 'n0', model: 'm', effort: 'high' } as const;
 const target = { ...from, engine: 'pi', native: 'n1', accountId: 'b' } as const;
-const request = { nativeMode: 'new' as const, sessionId: 's', requestId: 'r', from, target, epoch: 'e', seq: null, createdAt: 1 };
-const proof = { ...target, native: 'temporary' };
+const request = { authorizationVersion: 'fixture-v1', nativeMode: 'new' as const, sessionId: 's', requestId: 'r', from, target, epoch: 'e', seq: null, createdAt: 1 };
+const proof = { engine: 'pi', accountId: 'b', place: 'host', native: 'temporary',
+  identity: { source: 'engine', accountId: 'b', authorizationVersion: 'fixture-v1' },
+  actual: { source: 'rpc', model: 'm', effort: 'high' } } as const;
 const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
 const dbs: InstanceType<typeof DatabaseSync>[] = [];
 afterEach(() => { for (const db of dbs.splice(0)) db.close(); });
@@ -68,16 +70,49 @@ it('同阶段未来版本不能推进', () => {
   expect(journal.unfinished()).toEqual([ready]);
 });
 
-it('试开核对强度与 ultracode，缺省等于默认值，忽略权限', () => {
+it('事务提交不接受旧版只有配置回读的凭据', () => {
+  const { db, journal, ready } = setup();
+  db.exec(`UPDATE operations SET data=json_remove(data,'$.proof.identity') WHERE step='ready'; BEGIN`);
+  try {
+    expect(() => journal.commit(ready, { epoch: 'e', lastTurnId: 't', deliveries: [] }, 7)).toThrow(/账号或授权/);
+  } finally { db.exec('ROLLBACK'); }
+});
+
+it('试开和提交均禁止复用更早封存段编号', () => {
+  const { db, journal, ready } = setup();
+  db.prepare(`INSERT INTO binding_segments(s,seq,engine,account_id,place,native,started_at,ended_at,reason,data)
+    VALUES('s',0,'pi','b','host',?,1,2,'rebuild','{}')`).run(proof.native);
+  db.exec('BEGIN');
+  try {
+    expect(() => journal.commit(ready, { epoch: 'e', lastTurnId: 't', deliveries: [] }, 7)).toThrow(/封存/);
+  } finally { db.exec('ROLLBACK'); }
+  journal.advance(ready, 'cancel', 8);
+  const waiting = journal.begin({ ...request, requestId: 'next' }, 9);
+  const probing = journal.advance(journal.advance(waiting, 'success', 10), 'success', 11, { lastTurnId: 't' });
+  expect(() => journal.advance(probing, 'success', 12, { proof })).toThrow(/封存/);
+});
+
+it('提交重读持久凭据，旧版请求回显不能凭内存中的新凭据过关', () => {
+  const { db, journal, ready } = setup();
+  db.prepare(`UPDATE operations SET data=json_set(data,'$.proof',json(?)) WHERE step='ready'`)
+    .run(JSON.stringify({ ...target, native: proof.native }));
+  db.exec('BEGIN');
+  try {
+    expect(() => journal.commit(ready, { epoch: 'e', lastTurnId: 't', deliveries: [] }, 7)).toThrow(/未证实目标模型/);
+    expect(journal.unfinished()[0]?.phase).toBe('ready');
+  } finally { db.exec('ROLLBACK'); }
+});
+
+it('试开默认档允许未报告强度，不把默认策略填入实际档位', () => {
   const { journal, ready } = setup();
   journal.advance(ready, 'cancel', 7);
   const waiting = journal.begin({ ...request, requestId: 'new', target: { ...target, effort: 'default' } }, 8);
   const writing = journal.advance(waiting, 'success', 9);
   const probing = journal.advance(writing, 'success', 10, { descriptionId: 'd', lastTurnId: 't' });
-  for (const patch of [{ effort: 'low' }, { effort: 'default', ultracode: true }]) {
-    expect(() => journal.advance(probing, 'success', 11, { proof: { ...proof, ...patch } })).toThrow(/试开/);
-  }
-  const stopping = journal.advance(probing, 'success', 12, { proof: { ...proof, effort: undefined!, ultracode: false, permissionMode: 'plan' } });
+  expect(() => journal.advance({ ...probing, target: { ...probing.target, ultracode: true } }, 'success', 11, { proof })).toThrow(/超强模式/);
+  const stopping = journal.advance(probing, 'success', 12, { proof: { ...proof, actual: { ...proof.actual, effort: null } } });
+  expect(stopping.proof?.actual).toMatchObject({ source: 'rpc', model: 'm' });
+  expect(stopping.proof?.actual).not.toHaveProperty('effort', 'default');
   expect(journal.advance(stopping, 'success', 13).phase).toBe('ready');
 });
 
@@ -94,7 +129,7 @@ it('没有模型说明仍可试开和提交，重启保留段与末轮锚点', (
 it('无来源回合、错误试开凭据、绕过提交事务均拒绝；不记驱动输出', () => {
   const { journal, writing, probing, ready, db } = setup();
   expect(() => journal.advance(writing, 'success', 4)).toThrow(/来源回合/);
-  for (const patch of [{ place: 'vm' as const }, { model: 'wrong' }, { native: target.native }, { native: from.native }]) {
+  for (const patch of [{ place: 'vm' as const }, { actual: { ...proof.actual, model: 'wrong' } }, { native: target.native }, { native: from.native }]) {
     expect(() => journal.advance(probing, 'success', 5, { proof: { ...proof, ...patch } })).toThrow(/试开/);
   }
   expect(() => journal.advance(ready, 'success', 7)).toThrow(/提交/);

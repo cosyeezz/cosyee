@@ -275,6 +275,7 @@ export class Store {
   segmentHooks?: {
     active(id: string): { seq: number; firstTurn: string | null } | null;
     fresh(id: string): boolean;
+    omittedPiEffort?(row: RecordData): boolean;
     reserve(id: string, item: EngineQueueItem): boolean;
     native(id: string, native: string): void;
     started(id: string, turn: EngineTurn): void;

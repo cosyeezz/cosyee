@@ -78,12 +78,13 @@ export interface LocalDualOptions {
   onProbe?: RegistryOptions['onProbe'];
   models?(engine: LocalDualContext['engine'], accountId: string, fresh?: boolean): Promise<EngineModel[]>;
 }
+type TrialIntent = import('../../session/coordinator/engineSwitchJournal.js').SwitchIntent;
 export interface LocalDualRuntime {
   readonly registry: RuntimeRegistry;
   readonly mailbox: import('../../session/mailbox.js').SessionMailbox;
   readonly store: Store;
   readonly handoffs: import('../../session/coordinator/handoffStore.js').HandoffStore;
-  trial(id: string, target: import('../../session/coordinator/engineSwitchJournal.js').SwitchIntent['target']): Promise<string>;
+  trial(id: string, target: TrialIntent['target']): Promise<NonNullable<TrialIntent['proof']>>;
   readonly updates: import('../../session/coordinator/updateContext.js').ContextUpdates;
   readonly vmLogin: {
     start(type: MainEngineId, accountId: string, signal: AbortSignal, args?: readonly string[]): Promise<DriverProcess>;
