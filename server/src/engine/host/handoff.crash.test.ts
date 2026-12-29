@@ -51,6 +51,7 @@ async function finished(h: Host, child: string) {
 /** 恢复成普通会话：没有新会话，不续跑整理，提示重新发起；可以再交接一次 */
 async function lost(h: Host) {
   await until(() => shown(h) === 'lost', '没有提示交接中断');
+  expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
   if (!intent(h)) expect(h.dual.local.handoffs.interrupted()).toContainEqual(expect.objectContaining({ s: SID }));
   expect(children()).toEqual([]);
   expect(log()).not.toContain('整理');

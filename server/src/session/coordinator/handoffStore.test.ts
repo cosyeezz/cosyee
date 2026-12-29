@@ -122,7 +122,10 @@ it('新回合作废说明，清理来源不影响其他记录', () => {
 });
 
 it('缺库冷读没有占用，删除目标也清掉来源的关联记录', () => {
-  expect(readOccupied(file())).toEqual(new Set());
+  const missing = file();
+  const read = vi.fn(() => readOccupied(missing));
+  expect(read).not.toThrow();
+  expect(read).toHaveReturnedWith(new Set());
   const { store } = open();
   const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
   const other = store.begin('other', 'r');
@@ -154,10 +157,14 @@ it('扫描后同状态版本推进，损坏快照不能作废新记录', () => {
 it('旧版已受理记录没有说明也能补确认，多余字段不影响读取', () => {
   const { store, db } = open();
   const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
-  store.advance(saved, 'delivered');
+  expect(() => store.advance(saved, 'delivered')).not.toThrow();
+  expect(store.unfinished()).toMatchObject([{ id: saved.id, state: 'delivered', messageId: saved.messageId }]);
   db.exec("UPDATE handoffs SET data=json_set(json_remove(data,'$.description'),'$.extra',1)");
   expect(store.recover(vi.fn(), () => true)).toMatchObject([{ action: 'confirm', record: { id: saved.id } }]);
-  expect(store.recover(vi.fn(), () => false)).toMatchObject([{ action: 'interrupt', record: { state: 'interrupted' } }]);
+  const recover = vi.fn(() => store.recover(vi.fn(), () => false));
+  expect(recover).not.toThrow();
+  expect(recover).toHaveReturnedWith([{ action: 'interrupt', record: expect.objectContaining({ id: saved.id, state: 'interrupted' }) }]);
+  expect(store.unfinished()).toEqual([]);
 });
 
 it.each(['{', '{"description":"原文","writer":{}}'])('取消损坏记录只保存固定文案：%s', data => {
@@ -206,6 +213,17 @@ it.each(['empty', 'interrupted', 'error'] as const)('整理失败只存安全原
   const failed = store.failWriting(store.begin('s', 'r'), reason)!;
   expect(failed.state).toBe(reason === 'interrupted' ? 'interrupted' : 'failed');
   expect(failed.error).toContain({ empty: '说明为空', interrupted: '中断', error: '报错' }[reason]);
+});
+
+it('恢复扫描只中断遗留整理，不撤销仍由当前宿主执行的整理轮', () => {
+  const { store } = open();
+  const live = store.begin('live', 'r', 'current');
+  store.begin('stale', 'r', 'old');
+  const drop = vi.fn();
+  const actions = store.recover(drop, () => false, new Map([[live.s, live]]));
+  expect(drop.mock.calls).toEqual([['stale', 'old']]);
+  expect(actions).toMatchObject([{ action: 'interrupt', record: { s: 'stale', state: 'interrupted' } }]);
+  expect(store.unfinished()).toEqual([live]);
 });
 
 it('重启丢弃整理轮，不续跑，已保存说明只恢复原编号和通知引用', () => {
@@ -271,6 +289,16 @@ it.each(['sent', 'unsent'] as const)('投递中重启：%s，已受理只补确�
   expect(() => store.advance(step!.record, 'failed')).toThrow();
   expect(store.advance(step!.record, 'done', () => 'accepted')?.state).toBe('done');
   expect(store.unfinished()).toEqual([]);
+});
+
+it('手动重试发现原编号已受理，即使来源已开新回合也只补确认', () => {
+  const { store } = open();
+  const saved = store.prepare(store.begin('s', 'r'), description, target, 'turn')!;
+  const accepted = vi.fn(() => true);
+  const retry = store.reusable('s', 'new', { accepted });
+  expect(accepted).toHaveBeenCalledWith(saved);
+  expect(retry).toMatchObject({ id: saved.id, state: 'delivered', targetS: saved.targetS, messageId: saved.messageId, description });
+  expect(store.unfinished()).toEqual([retry]);
 });
 
 it('手动重试也核对 delivered 的受理证据', () => {
