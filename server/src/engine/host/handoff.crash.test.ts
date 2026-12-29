@@ -394,8 +394,13 @@ it.each(['旧发送意图', '已预留'])('整理指令%s时断电，恢复时�
   await h.close();
   f.clear();
   const next = f.boot(home, { manualMailbox: true });
-  if (copy) expect(next.store.receipts.blocked(SID)[0]?.item.messageId).toBe(writer);
-  else expect(next.store.intents('send', SID)).toHaveLength(1);
+  if (copy) {
+    expect(next.store.receipts.blocked(SID)[0]?.item.messageId).toBe(writer);
+    // 开闸时就要作废整理预留，不能等交接接管时再次清理才消失。
+    await next.manager.coordinator.recovery.openMailbox();
+    expect(next.dual.local.handoffs.unfinished()).toMatchObject([{ state: 'writing', writer }]);
+    expect(next.store.receipts.blocked(SID)).toEqual([]);
+  } else expect(next.store.intents('send', SID)).toHaveLength(1);
   await next.mainMailbox.start();
   await next.dual.local.mailbox.whenIdle(SID);
   await lost(next);
