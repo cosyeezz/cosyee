@@ -423,6 +423,31 @@ describe('交接安全点与委派等待', () => {
     } finally { h.manager['replacingRunner'].delete(SID); release(); await h.store.idle(); }
   });
 
+  it('空闲会话仅靠进程替换完成唤醒交接，不等额外轮末事件', async () => {
+    const h = makeHarness();
+    h.startSession(SID).finish();
+    await h.mailbox.whenIdle(SID);
+    let release!: () => void;
+    const replacing = h.manager['replacingRunner'];
+    replacing.set(SID, new Promise<void>(resolve => { release = resolve; }));
+    try {
+      expect(await h.manager.startHandoff(SID, SAME_ACCOUNT)).toEqual({ ok: true, wrapping: 0 });
+      // 等此前的状态通知结清，替换完成后不再制造其他唤醒。
+      await h.store.idle();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(h.started).toEqual([]);
+      replacing.delete(SID);
+      release();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(h.manager.handoffs.progress(SID)?.state).toBe('preparing');
+      await vi.waitFor(() => expect(h.started).toHaveLength(1));
+    } finally {
+      replacing.delete(SID);
+      release();
+      h.manager.cancelHandoff(SID);
+    }
+  });
+
   it('待接管的交接尚无活跃对象，重复请求只并入不另起整理', async () => {
     const h = makeHarness();
     h.startSession(SID).finish();
@@ -509,6 +534,24 @@ describe('交接安全点与委派等待', () => {
     expect(h.started).toEqual([{ from: engine + ':default', pref }]);
     h.manager.forgetSession(SID, { notify: false });
     await h.store.idle();
+  });
+
+  it('手动压缩未结束就为交接预留队首，不提前发送整理指令', async () => {
+    const h = makeHarness();
+    const runner = h.startSession(SID);
+    runner.progress.origin = 'manual';
+    runner.compress('compact');
+    const hold = vi.spyOn(runner, 'holdForHandoff');
+    try {
+      expect(await h.manager.startHandoff(SID, SAME_ACCOUNT)).toEqual({ ok: true, wrapping: 0 });
+      expect(hold.mock.calls).toEqual([[]]);
+      expect(h.started).toEqual([]);
+      expect(h.mailbox.holdReasons(SID)).toContain('handoff');
+    } finally {
+      h.manager.cancelHandoff(SID);
+      runner.compress('done');
+      runner.finish();
+    }
   });
 
   it('压缩中接受交接，非委派后台任务和已排队消息不拒绝也不抢先开轮', async () => {
