@@ -661,6 +661,7 @@ export class Manager {
     catch (error) { if (!this.shuttingDown) console.warn('[collab] 忙闲通知失败', id, error); }
   };
   private runners = new SessionOccupancy<V2MainEngine>(this.peerActivity);
+  private readonly rebuildDrains = new Map<string, { runner?: V2MainEngine; turnId?: string; paused?: boolean }>();
   // 会话可以先解绑或换进程。目录占用跟随原实例，直到它自己的退出回调。
   private readonly runnerUses = new Map<V2MainEngine, AccountUseLease>();
   private clients = new Set<Client>();
@@ -1428,6 +1429,8 @@ export class Manager {
 
   /** 不换号、不重启了：已经强停的回合就停在那里，以后也不再续跑 */
   private dropSuspended(id: string) {
+    // 同号重建由段事务核销暂停轮。撤销排空只放行，不能清掉回滚或换轮后的恢复依据。
+    if (this.rebuildDrains.has(id)) return;
     const store = this.dual.local.store;
     const runner = this.runners.get(id);
     if (store.get(id)?.requests?.length) return;
@@ -2919,6 +2922,9 @@ export class Manager {
   /** 回合结束编排：排空收尾 → 正常收尾与按需重建。压缩由引擎宿主自己推进，不会报到这里 */
   private onRunnerTurnEnd(id: string, runner: V2MainEngine, cwd: string, info?: TurnEndInfo): void {
     this.cancelLiveContext(id);
+    const drain = this.rebuildDrains.get(id);
+    if (drain?.runner === runner && this.runners.get(id) === runner && info?.drainStopped && info.interrupted &&
+        info.turnId && info.turnId === drain.turnId) drain.paused = true;
     this.coordinator.turnEnd(id, runner, info?.drainStopped, info?.turnId);
 
     // 额度压缩自己负责切回和续跑，不能让普通压缩收尾投递消息或重建临时进程。
@@ -6435,6 +6441,10 @@ export class Manager {
             check();
             entry.draining = true;
           }
+          if (this.rebuildDrains.has(id)) throw new Error('会话正在更新上下文');
+          const runner = this.runners.get(id);
+          const drain = { runner, turnId: runner?.turnId, paused: false };
+          this.rebuildDrains.set(id, drain);
           held = true;
           const outcome = await this.coordinator.drainSession(id, { reason: 'account', force: entry?.forced });
           check();
@@ -6443,6 +6453,7 @@ export class Manager {
             entry.stage = 'switching';
             entry.forced ||= outcome === 'forced';
           }
+          if (outcome === 'tool-boundary' && drain.paused && drain.turnId) return { pausedTurnId: drain.turnId };
         },
         probe: async target => ({ ...target, native: await runtime.trial(id, target) }),
         release: async () => {
@@ -6462,6 +6473,7 @@ export class Manager {
         // 重试自己也受 drain 准入约束；等待新段的系统头真正受理，不能只报告换绑成功。
         check();
         this.coordinator.cancelSessionDrain(id);
+        this.rebuildDrains.delete(id);
         held = false;
         const result = await this.coordinator.retry.execute(id, stop);
         if (!result.ok) throw new Error(result.error ?? '会话当前无法立即执行');
@@ -6472,7 +6484,10 @@ export class Manager {
       return { ok: false, code: 409, error };
     } finally {
       lease?.release();
-      if (held && (!entry || entry.draining)) this.coordinator.cancelSessionDrain(id);
+      if (held) {
+        try { if (!entry || entry.draining) this.coordinator.cancelSessionDrain(id); }
+        finally { this.rebuildDrains.delete(id); }
+      }
     }
   }
 

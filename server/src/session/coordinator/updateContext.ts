@@ -36,7 +36,8 @@ interface UpdatePorts {
   targets: SwitchTargetPorts;
   configured?(intent: SwitchIntent): void;
   compact(id: string): Promise<void>;
-  safePoint(id: string): Promise<void>;
+  /** 仅本次工具边界实际暂停的轮可随段事务结算。 */
+  safePoint(id: string): Promise<void | { pausedTurnId: string }>;
   describe?(id: string, turn: string): Promise<string | undefined>;
   probe(target: SwitchIntent['target']): Promise<NonNullable<SwitchIntent['proof']>>;
   release(id: string): Promise<void>;
@@ -137,20 +138,23 @@ export class ContextUpdates {
 
   private lastTurn(id: string) { return this.store.lastTurn(id)?.turnId ?? 'initial'; }
 
-  private commitSegmentRebuild(ready: SwitchIntent, check: () => void) {
+  private commitSegmentRebuild(ready: SwitchIntent, pausedTurnId: string | undefined, check: () => void) {
     const { sessionId: id, from, target } = ready;
     return this.durable(() => {
       check();
       const row = this.store.get(id);
       if (!row || row.createdAt !== ready.createdAt || row.account.type !== from.engine || row.account.accountId !== from.accountId ||
           row.native?.id !== from.native || row.model !== from.model || (row.effort ?? 'default') !== from.effort ||
-          this.store.hasAnyInflight(id) || this.store.receipts.hasPending(id)) throw new Error('来源会话已变化或仍有未决投递');
+          this.store.receipts.hasPending(id) || this.store.inflightTurnId(id) !== pausedTurnId) {
+        throw new Error('来源会话已变化或仍有未决投递');
+      }
       const epoch = this.store.bindingEpoch(id);
       const pending = this.store.pending(id);
       const queue = pending.map(item => {
         if (item.state === 'started') throw new Error('请等待投递结束');
         return { ...item, state: item.state ?? (item.heldReason ? 'held' as const : 'pending' as const), epoch, accountId: from.accountId };
       });
+      if (pausedTurnId !== undefined && !this.store.finishInflight(id, pausedTurnId)) throw new Error('暂停回合已变化');
       const result = this.journal.commit(ready, { epoch, lastTurnId: this.lastTurn(id), deliveries: queue.map(item => item.state) }, Date.now());
       if (!result?.plan.open || !this.segments.apply(result.plan)) throw new Error('段提交冲突');
       // S1 不变，纪要路径仍由 S1 确定。段号是逻辑代次，信箱另用随机令牌防止 ABA。
@@ -189,7 +193,7 @@ export class ContextUpdates {
         target: { engine, accountId: selected.account.id, place: selected.route.place, native: null, model: selected.model, effort: selected.effort },
         epoch: this.store.bindingEpoch(id), seq: this.segments.active(id)?.seq ?? null, createdAt: row.createdAt }, Date.now());
       try {
-        await ports.safePoint(id);
+        const pause = await ports.safePoint(id);
         intent = this.journal.advance(intent, 'success', Date.now());
         const lastTurnId = this.lastTurn(id);
         let descriptionId;
@@ -208,7 +212,7 @@ export class ContextUpdates {
         ports.brief(id);
         await ports.release(id);
         intent = this.journal.advance(intent, 'success', Date.now());
-        seq = this.commitSegmentRebuild(intent, () => {
+        seq = this.commitSegmentRebuild(intent, pause?.pausedTurnId, () => {
           const checked = checkSwitchTarget(query, ports.targets, selected);
           if (!checked.ok) throw new Error(checked.reason);
           if (ports.targets.routeOf(row.account).place !== source.place) throw new Error('来源位置已变化');

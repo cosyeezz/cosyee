@@ -67,6 +67,23 @@ it('交接：并行工具仍在执行时拒绝新工具，不停掉正在执行�
   expect(h.dual.activeSegment(SID)).toMatchObject({ sessionId: SID, accountId: 'acctb', seq: 1 });
 });
 
+it('交接：工具边界暂停后试开失败，撤销排空仍保留原轮恢复依据', async () => {
+  const h = await working({ rebuild: true });
+  const turn = h.manager['runners'].get(SID)?.turnId;
+  expect(turn).toBeTruthy();
+  const epoch = h.store.bindingEpoch(SID);
+  vi.spyOn(h.manager, 'engineList').mockResolvedValue([{ id: 'claude', models: [{ id: 'sonnet', name: 'Sonnet', efforts: ['low'] }] }] as never);
+  const trial = vi.spyOn(h.dual.local, 'trial').mockRejectedValueOnce(new Error('试开不可用'));
+  const request = h.manager.startHandoff(SID, REQ);
+  try { await until(() => h.manager.coordinator.isDraining(SID)); }
+  finally { f.release(); }
+  expect(await request).toMatchObject({ ok: false, code: 409, error: '试开不可用' });
+  expect(trial).toHaveBeenCalledOnce();
+  expect(h.manager.coordinator.isDraining(SID)).toBe(false);
+  expect(h.store.bindingEpoch(SID)).toBe(epoch);
+  expect(h.store.inflightTurnId(SID)).toBe(turn);
+});
+
 describe('命令改写', () => {
   // 用 node 冒充 rtk：`node hook claude` 会执行工作目录里的 hook.js
   const rewriter = () => fs.writeFileSync(path.join(f.cwd, 'hook.js'), `let s = ''; process.stdin.on('data', d => s += d).on('end', () => {
@@ -124,11 +141,15 @@ it('主代理连续查找三轮提醒一次委派，子代理的不算，委派�
   f.release();
 }, 30_000);
 
-it('命令行自己压缩后，把纪要带回上下文', async () => {
+it('命令行自己压缩后，带回同一会话的可读纪要路径，不内联正文', async () => {
   const h = await working();
-  h.manager['decisionStore']!.append(SID, '用户选甲方案');
+  const decisions = h.manager['decisionStore']!;
+  expect(decisions.append(SID, '用户选甲方案').ok).toBe(true);
   f.selfCompacted();
   await until(() => f.carried().length);
-  expect(f.carried()[0]).toContain('用户选甲方案');
+  const file = decisions.notes.filePath(SID);
+  expect(f.carried()[0]).toContain(JSON.stringify(file.replaceAll('\\', '/')));
+  expect(f.carried()[0]).not.toContain('用户选甲方案');
+  expect(fs.readFileSync(file, 'utf8')).toContain('用户选甲方案');
   f.release();
 });

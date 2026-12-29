@@ -81,11 +81,40 @@ it.each([undefined, { accountId: 'b' }, { model: 'two' }])('同号重建 %j 无�
   expect(next.recover()).toEqual([]);
 });
 
+it.each([
+  ['未提供本次暂停轮', undefined, 'old'],
+  ['提交前换轮', 'paused', 'new'],
+  ['提交前暂停轮消失', 'paused', undefined],
+] as const)('安全点：%s 不得结算', async (_, proof, actual) => {
+  const { store, updates, ports } = setup();
+  const before = store.bindingEpoch('s');
+  if (actual) store.start('s', { startedBy: 'message', turnId: actual, messageIds: [], startedAt: 2 });
+  if (proof) ports.safePoint = async () => ({ pausedTurnId: proof });
+  await expect(updates.run(request, ports)).rejects.toThrow(/未决投递/);
+  expect(store.inflightTurnId('s')).toBe(actual);
+  expect(store.bindingEpoch('s')).toBe(before);
+  expect(updates.segments.list(['s'])).toEqual([]);
+});
+
+it('安全点：只结算本会话的暂停轮，重启不复活', async () => {
+  const { store, updates, ports, file } = setup();
+  for (const id of ['s', 'other']) store.start(id, { startedBy: 'message', turnId: 'paused', messageIds: [], startedAt: 2 });
+  ports.safePoint = async () => ({ pausedTurnId: 'paused' });
+  await expect(updates.run(request, ports)).resolves.toMatchObject({ segmentIndex: 1 });
+  store.close(); stores.delete(store);
+  const reopened = new Store(file); stores.add(reopened);
+  expect(reopened.inflightTurnId('s')).toBeUndefined();
+  expect(reopened.inflightTurnId('other')).toBe('paused');
+});
+
 it('队列写入失败时回滚段、绑定、恢复令牌和代次', async () => {
   const { store, updates, ports } = setup();
   const epoch = store.bindingEpoch('s');
+  store.start('s', { startedBy: 'message', turnId: 'paused', messageIds: [], startedAt: 2 });
+  ports.safePoint = async () => ({ pausedTurnId: 'paused' });
   store.attach(db => db.exec("CREATE TRIGGER fail_queue BEFORE UPDATE ON inputs BEGIN SELECT RAISE(ABORT,'queue'); END"));
   await expect(updates.run(request, ports)).rejects.toThrow(/queue/);
+  expect(store.inflightTurnId('s')).toBe('paused');
   expect(store.bindingEpoch('s')).toBe(epoch);
   expect(store.get('s')?.native?.id).toBe('original');
   expect(updates.segments.list(['s'])).toEqual([]);
