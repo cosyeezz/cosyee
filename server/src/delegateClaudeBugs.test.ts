@@ -28,7 +28,10 @@ const noGit = async () => {
 
 describe('Bug 复现：Windows .cmd 转义 / Claude 委派 / DelegateJobs / 主会话', () => {
   let tmp: string;
-  const dots = () => ({ stateDir: tmp, markInflight: vi.fn(), clearInflight: vi.fn(), setBackground: vi.fn(), setRunning: vi.fn() }) as never;
+  const dots = () => ({
+    stateDir: tmp, takeInflight: () => [], getInflight: () => null,
+    markInflight: vi.fn(), clearInflight: vi.fn(), setBackground: vi.fn(), setRunning: vi.fn(),
+  }) as never;
   let fakeBin: string;
 
   beforeAll(() => {
