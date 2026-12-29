@@ -502,3 +502,22 @@ describe('互斥', () => {
     expect([account(h), bound(h)]).toEqual([B, B]);
   });
 });
+
+it('空队列开闸先暂扣换号，接管绑定落盘后清除迁移意图', async () => {
+  const h = await hello();
+  h.store.intent(SID, 'switch', 'migrate', { from: B, target: A });
+  const copy = f.crash();
+  await h.close();
+  const next = f.boot(copy, { manualMailbox: true });
+  next.sessionStore.bind(SID, { engine: 'claude', accountId: B });
+  const c = next.manager.coordinator;
+  await c.recovery.openMailbox();
+  expect(next.dual.local.mailbox.holdReasons(SID)).toEqual(['switch']);
+  expect(c.occupants(SID)).toEqual(['switch-account']);
+  expect(next.store.intents('switch', SID)).toHaveLength(1);
+  await next.mainMailbox.start();
+  await next.sessionStore.idle();
+  expect(bound(next)).toBe(A);
+  expect(next.store.intents('switch', SID)).toEqual([]);
+  expect(next.dual.local.mailbox.holdReasons(SID)).toEqual([]);
+});

@@ -782,3 +782,19 @@ it('交接完成后重启：不再建会话，也不再确认', async () => {
   expect(children()).toEqual([]);
   expect(shown(next)).toBe(null);
 });
+
+it.each(['整理中', '说明未受理', '旧交接意图'])('空队列开闸到接管之间的交接暂扣：%s', async point => {
+  const h = f.boot(undefined, { manualMailbox: true });
+  const { handoffs, mailbox } = h.dual.local;
+  if (point === '旧交接意图') h.store.intent(SID, 'handoff', 'preparing', { cwd: h.cwd });
+  else {
+    const record = handoffs.begin(SID, M(1));
+    if (point === '说明未受理') handoffs.prepare(record, '交接说明', { ...REQ.target, engine: 'claude' }, M(2));
+  }
+  const c = h.manager.coordinator;
+  await c.recovery.openMailbox();
+  const held = point !== '说明未受理';
+  expect(mailbox.holdReasons(SID)).toEqual(held ? ['handoff'] : []);
+  expect(c.occupants(SID)).toEqual(held ? ['handoff'] : []);
+  expect(c.admit(SID, 'delete').action).toBe(held ? 'reject' : 'allow');
+});
