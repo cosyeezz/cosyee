@@ -156,6 +156,7 @@ describe('Accounts.listAsync 与 list 一致', () => {
       stop: async () => {},
       onChanged: () => {},
     });
+    await store.accountDb.directoriesReady();
     const syncList = accounts.list();
     const asyncList = await accounts.listAsync();
     expect(asyncList).toEqual(syncList);

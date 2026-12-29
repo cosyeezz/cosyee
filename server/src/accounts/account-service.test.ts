@@ -92,8 +92,17 @@ function memory() {
 }
 function addPi(db: AccountDatabase, id: string) {
   const account = { id, label: 'Pi', dir: path.join(home, id), createdAt: 1, provider: 'mock', authType: 'apiKey' as const };
-  db.write([{ op: 'add', family: 'pi', account }]);
+  fs.mkdirSync(account.dir, { recursive: true });
+  db.write([{ op: 'add', family: 'pi', account, place: 'host', directoryPlace: 'host' }]);
   return account.dir;
+}
+async function addAgy(db: AccountDatabase, keys: AccountKey[]) {
+  for (const { id } of keys) {
+    const dir = path.join(home, id);
+    fs.mkdirSync(dir, { recursive: true });
+    db.write([{ op: 'add', family: 'agy', place: 'host', account: { id, dir, label: id, createdAt: 1 } }]);
+  }
+  await db.directoriesReady();
 }
 function fixture(db: AccountDatabase) {
   const scheduler = new Scheduler();
@@ -178,7 +187,7 @@ it('Claude 不能从本机联网时不查额度、不记失败并保留原值；
   const dir = path.join(home, 'sub1');
   put(dir, '.credentials.json', { claudeAiOauth: { accessToken: fake } });
   const key = { family: 'claude', id: 'sub1' } as const;
-  db.write([{ op: 'add', family: 'claude', account: { id: 'sub1', label: '', dir, createdAt: 1 } }]);
+  db.write([{ op: 'add', family: 'claude', place: 'host', directoryPlace: 'host', account: { id: 'sub1', label: '', dir, createdAt: 1 } }]);
   const at = Date.now() - 600_000;
   db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quota: { kind: 'claude', info: sample(at) } } }]);
   const before = db.get(key)?.observation?.quota;
@@ -305,7 +314,8 @@ it('同名跨族隔离，普通读取/改名不再播种；回执与广播同帧
   const { sources, open, messages } = fixture(db);
   const other = { family: 'codex', id: pi.id } as const;
   addPi(db, pi.id);
-  db.write([{ op: 'add', family: other.family, account: { id: other.id, dir: path.join(home, 'cx'), label: 'Codex', createdAt: 1 } }]);
+  fs.mkdirSync(path.join(home, 'cx'), { recursive: true });
+  db.write([{ op: 'add', family: other.family, place: 'host', directoryPlace: 'host', account: { id: other.id, dir: path.join(home, 'cx'), label: 'Codex', createdAt: 1 } }]);
   const service = open();
   await vi.waitFor(() => expect(sources.pi.observeLocalLogin).toHaveBeenCalledOnce());
   const full = vi.spyOn(db, 'snapshot');
@@ -630,7 +640,7 @@ function addMain(db: AccountDatabase, id: string, kiro = false) {
   const key = { family: 'claude', id } as const;
   const dir = path.join(process.env.COSYEE_ACCOUNTS_DIR!, id);
   put(dir, 'marker', {});
-  db.write([{ op: 'add', family: key.family, account: { id, dir, label: id, createdAt: 1 },
+  db.write([{ op: 'add', family: key.family, place: 'host', directoryPlace: 'host', account: { id, dir, label: id, createdAt: 1 },
     ...(kiro && { api: { kind: 'kiro' as const } }) }]);
   return key;
 }
@@ -862,7 +872,7 @@ it('真实 get_usage 协议模拟：收到回复、abort、kill 都不提前归�
   expect(accountUseCount(db, claude)).toBe(1);
   children[1].emit('close', null, 'SIGKILL');
   expect(await last).toBe(false);
-  expect(accountUseCount(db, claude)).toBe(0);
+  await vi.waitFor(() => expect(accountUseCount(db, claude)).toBe(0));
   expect(db.revision).toBe(revision);
   expect(deps.record).toHaveBeenCalledOnce();
 });
@@ -952,8 +962,12 @@ it('本地观察没更新时不报刷新成功；API、未授权和无法确认�
   const { deps, open, scheduler, sources } = fixture(db);
   const dsh = { family: 'dsh', id: 'same' } as const;
   const buddy = { family: 'codebuddy', id: 'same' } as const;
-  for (const key of [dsh, buddy]) db.write([{ op: 'add', family: key.family,
-    account: { id: key.id, label: '', dir: path.join(home, key.family), createdAt: 1 } }]);
+  for (const key of [dsh, buddy]) {
+    const dir = path.join(home, key.family);
+    fs.mkdirSync(dir, { recursive: true });
+    db.write([{ op: 'add', family: key.family, place: 'host', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+  }
+  await db.directoriesReady();
   const api = addMain(db, 'pureapi');
   db.write([{ op: 'api', key: api, config: { kind: 'api' } }]);
   const service = open();
@@ -1007,7 +1021,7 @@ it('一次真实刷新两次提交：登录和额度均按 WS 原序回执，失
   expect(await service.refresh(claude)).toBe(false);
   const failed = service.result(ok.revision);
   expect(failed).toEqual({ revision: before + 4, delta: null, deltas: messages.slice(2).map(m => m.delta) });
-  expect(failed.deltas![1].upserts[0].quota).toEqual({ ...quota, checkedAt: at, status: 'failed' });
+  expect(failed.deltas![1].upserts[0].quota).toEqual({ ...quota, checkedAt: at, fullFailureAt: at, status: 'failed' });
   expect(JSON.stringify(failed)).not.toContain(fake);
   expect(await service.refresh(claude)).toBe(false);
   expect(service.result(failed.revision)).toEqual({ revision: failed.revision, delta: null });
@@ -1056,7 +1070,7 @@ it('手动刷新并发 2、同键单飞、失败后再点照常排队；取消�
   const db = memory();
   const { sources, open, scheduler } = fixture(db);
   const keys = ['test', 'next', 'last'].map(id => ({ family: 'agy' as const, id }));
-  for (const { id } of keys) db.write([{ op: 'add', family: 'agy', account: { id, dir: path.join(home, id), label: id, createdAt: 1 } }]);
+  await addAgy(db, keys);
   const waiting: Array<{ id: string; signal: AbortSignal; finish(ok: boolean): void }> = [];
   let clock = Date.now();
   sources.agy.observeLocalLogin.mockImplementation(async (id, generation) => {
@@ -1213,7 +1227,7 @@ it.each([4, 100])('%i 个账号：单键改名、读取和账本不重扫、不�
   const running = vi.fn((_key: AccountKey) => 2);
   deps.running = running;
   const keys = Array.from({ length: count }, (_, i) => ({ family: 'agy' as const, id: `agy${i}` }));
-  for (const { id } of keys) db.write([{ op: 'add', family: 'agy', account: { id, dir: path.join(home, id), label: id, createdAt: 1 } }]);
+  await addAgy(db, keys);
   const service = open();
   await tick();
   const full = vi.spyOn(db, 'snapshot');
