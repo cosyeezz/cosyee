@@ -341,6 +341,48 @@ describe('真实预留提交后强制结束自有 Node（非物理断电）', ()
   });
 });
 
+it('批次丢失零号回执时，剩余预留仍指向原回合，重发必须报损而非静默忽略', () => {
+  usingStore(temporaryFile(), store => {
+    enqueue(store, batch);
+    const { attempt } = reserve(store, batch);
+    expect(connection(store).prepare('DELETE FROM delivery_receipts WHERE s=? AND attempt=? AND position=0')
+      .run(session, attempt).changes).toBe(1);
+    expect(store.receipts.turnOf(session, attempt)).toStrictEqual({ turnId: attempt, steer: false });
+    expect(() => store.receipts.resolve(session, attempt, 'resend')).toThrow('未决投递记录不完整');
+    expectPending(store, batch);
+    expect(store.receipts.protectedId(session, middle.messageId)).toBe(true);
+  });
+});
+
+function reserveRetry(store: Store) {
+  const stop = store.writeStop(session, { state: 'retrying' }, 1);
+  if (!stop || !stop.token) throw new Error('缺少重试凭证');
+  const claim = store.receipts.reserve(session, randomUUID(), [{ ...head, source: 'system' }], 'prompt', {
+    origin: { kind: 'retry', token: stop.token },
+  });
+  if (!claim) throw new Error('重试预留失败');
+  return { claim, token: stop.token };
+}
+
+it('重试来源的头编号损坏时，同一尝试的预留仍阻止重复重试', () => {
+  usingStore(temporaryFile(), store => {
+    const { claim, token } = reserveRetry(store);
+    expect(connection(store).prepare('UPDATE delivery_origins SET head=? WHERE s=? AND attempt=?')
+      .run('missing', session, claim.attempt).changes).toBe(1);
+    expect(store.receipts.retryState(session, token)).toBe('reserved');
+  });
+});
+
+it('同会话后续投递的预留不覆盖已确认的重试状态', () => {
+  usingStore(temporaryFile(), store => {
+    const { claim, token } = reserveRetry(store);
+    expect(store.receipts.confirm(claim)).toBe(true);
+    enqueue(store, [tail]);
+    reserve(store, [tail]);
+    expect(store.receipts.retryState(session, token)).toBe('confirmed');
+  });
+});
+
 it('同文、同时间和同客户端字段的不同 ID 各有凭证，按输入顺序读取', () => {
   usingStore(':memory:', store => {
     enqueue(store, queue);
