@@ -513,6 +513,16 @@ describe('StateStore persistence', () => {
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
   });
 
+  it('仅剩交接提醒也算会话残留，清理只删除指定会话的提醒', async () => {
+    const store = openStore(file);
+    store.state.handoffNotice = { first: 'r:0', second: 'r:1' };
+    expect(store.hasSessionState('first')).toBe(true);
+    expect(store.clearSessionState('first')).toBe(true);
+    expect(store.state.handoffNotice).toEqual({ second: 'r:1' });
+    expect(store.hasSessionState('first')).toBe(false);
+    await store.idle();
+  });
+
   it('boundSessionCount 只统计显式绑定，换绑和解绑立即生效', () => {
     const store = openStore(file);
     const sessions = store.state.accounts.sessions;

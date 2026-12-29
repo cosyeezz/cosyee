@@ -227,6 +227,19 @@ it('未决扫描不依赖零号：普通与系统头、越界、空位置和缺�
   }
 });
 
+it('启动跳过已删除会话的残缺未决组，只隔离未删除会话', async () => {
+  const h = boot(), { mailbox, handoffs } = h.dual.local;
+  h.state.state.deleted[source] = { cwd: h.cwd, title: '已删除', deletedAt: 1 };
+  for (const id of [source, SID]) {
+    handoffs['db'].prepare("INSERT INTO delivery_receipts(s,id,attempt,position,total,state) VALUES(?,'m','a',0,2,'reserved')").run(id);
+  }
+  await expect(h.mainMailbox.start()).resolves.toBeUndefined();
+  expect(mailbox.isIsolated(SID)).toBe(true);
+  expect(mailbox.isIsolated(source)).toBe(false);
+  expect(h.state.state.unread[source]).toBeUndefined();
+  expect(h.store.receipts.stateOf(source, 'm')?.state).toBe('reserved');
+});
+
 it('重试头位置损坏不丢未决身份', () => {
   const h = boot(), db = h.dual.local.handoffs['db'];
   db.prepare("INSERT INTO delivery_origins(s,attempt,origin,head,retry_token) VALUES(?,'a','retry','writer','token')").run(source);
@@ -248,6 +261,27 @@ it('重复位置不结清整理回执', async () => {
   await until(() => f.received().includes('normal'));
   expect(h.dual.local.mailbox.sessionError(source)).toContain('会话数据损坏');
   expect(db.prepare("SELECT count(*) n FROM delivery_receipts WHERE s=? AND state='reserved'").get(source)?.n).toBe(2);
+});
+
+it('旧发送只剩放弃回执时清除意图，不重建原件', async () => {
+  const h = boot(), { mailbox, handoffs } = h.dual.local;
+  h.store.intent(source, 'send', 'waiting', legacy, 'm');
+  handoffs['db'].prepare("INSERT INTO delivery_receipts(s,id,state) VALUES(?,'m','discarded')").run(source);
+  await h.manager.coordinator.recovery.openMailbox();
+  expect(h.store.inputState(source, 'm')).toMatchObject({ state: 'discarded', item: undefined });
+  expect(h.store.intents('send', source)).toEqual([]);
+  expect(mailbox.isIsolated(source)).toBe(false);
+});
+
+it('旧发送迁移写入后原件缺失，回滚首次打开记录并保留意图', async () => {
+  const h = boot(), { mailbox, handoffs } = h.dual.local;
+  h.store.intent(source, 'send', 'waiting', legacy, 'm');
+  handoffs['db'].exec(`CREATE TEMP TRIGGER lose_input AFTER INSERT ON inputs WHEN NEW.s='${source}'
+    BEGIN DELETE FROM inputs WHERE s=NEW.s AND id=NEW.id; END`);
+  await h.manager.coordinator.recovery.openMailbox();
+  expect(mailbox.isIsolated(source)).toBe(true);
+  expect(h.store.intents('send', source)).toMatchObject([{ id: 'm', data: legacy }]);
+  expect(mailbox.opening(source)).toBeFalsy();
 });
 
 it('旧发送损坏隔离后不重新挂回交接占用', async () => {
@@ -916,6 +950,15 @@ it.each(['delivered', 'prepared', 'delivered 记账中', 'prepared 记账中', '
   expect(failed.version).toBeGreaterThan(row.version + 1);
   expect.soft(failed.reminder ?? 0).toBe(Number(fresh));
   expect.soft(h.state.state.unread[source]).toBe(fresh ? true : undefined);
+});
+
+it('信箱原件可省略配置但不能显式写入空值', () => {
+  const h = boot(), db = h.dual.local.handoffs['db'];
+  for (const [id, meta] of [[source, {}], [SID, { config: null }]] as const) {
+    db.prepare("INSERT INTO inputs VALUES(?,'writer',?)").run(id, JSON.stringify({ ...item, meta }));
+  }
+  expect(h.store.inputState(source, 'writer').item).toMatchObject(item);
+  expect(() => h.store.inputState(SID, 'writer')).toThrow('信箱原件损坏');
 });
 
 it('配置逐字段：旧发送与信箱原件同样拒绝损坏，缺省可选字段合法', async () => {

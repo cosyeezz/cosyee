@@ -316,6 +316,18 @@ it('整理轮没有回合编号时按失败收尾，不留下可投递的说明'
   expect(store.unfinished()).toEqual([]);
 });
 
+it('最新交接中断按插入顺序选取，不受旧记录补写或其他类别影响', () => {
+  const { db, store } = open();
+  const older = store.interruptLegacy('s', false, () => {});
+  const latest = store.interruptLegacy('s', false, () => {});
+  db.prepare('UPDATE handoffs SET updated_at=? WHERE id=?').run(latest.updatedAt + 1, older.id);
+  const other = store.begin('s', 'other');
+  db.prepare("UPDATE handoffs SET kind='other' WHERE id=?").run(other.id);
+  expect(store.latestResult(latest)).toBe(true);
+  expect(store.latestResult(older)).toBe(false);
+  expect(store.interrupted()).toEqual([latest]);
+});
+
 it('恢复只处理交接类记录，其他类别原样保留', () => {
   const { db, store } = open();
   const other = store.begin('s', 'r');

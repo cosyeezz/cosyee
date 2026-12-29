@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { sessionIndicators } from '../state.js';
 import { runningPins, setTestRunning } from './sessionFixture.js';
 import type { SessionDot, StopInfo } from '@cosyee/shared';
@@ -23,6 +25,16 @@ it.each([
     expect(sessionIndicators({ phase, engine, background, attention, waiting, unread, stop }))
       .toStrictEqual({ phase, dot, running });
   });
+
+it('已有未读时新交接提醒键仍单独落盘', async () => {
+  const { dots, store } = directoryFixture();
+  dots.markUnread('turn');
+  await store.idle();
+  expect(dots.markHandoffUnread('turn', 'r:1')).toBe(true);
+  await store.idle();
+  const saved = JSON.parse(await readFile(join(store.dir, 'state.json'), 'utf8'));
+  expect(saved).toMatchObject({ unread: { turn: true }, handoffNotice: { turn: 'r:1' } });
+});
 
 type Facts = {
   main?: boolean; awaited?: number; delegates?: number; persistent?: number;
