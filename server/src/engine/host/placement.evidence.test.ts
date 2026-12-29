@@ -40,6 +40,7 @@ const types = ['claude', 'codex', 'agy', 'pi', 'kirocli'] as const;
 function add(type: typeof types[number], place: 'host' | 'vm' | null): AccountRef {
   const id = type + (place ?? 'unset');
   const dir = join(place === 'vm' ? isolatedAccountsRoot(type) : root, id);
+  mkdirSync(dir, { recursive: true });
   db.write([{ op: 'add', family: type === 'kirocli' ? 'claude' : type, account: { id, dir, label: id, createdAt: 1,
       ...(type === 'pi' && { provider: 'openai', authType: 'apiKey' as const }) },
     ...(type === 'kirocli' ? { api: { kind: 'kiro' as const } } : {}), ...(place && { place }) }]);
@@ -67,6 +68,7 @@ function assemble(routing: LocalDualOptions['routing'], mixed = false) {
 
 it('同一装配内五种引擎各自混跑，留空拒绝，停虚拟机后本机驱动继续工作', async () => {
   const pairs = types.map(type => ({ type, host: add(type, 'host'), vm: add(type, 'vm'), unset: add(type, null) }));
+  await db.directoriesReady();
   let running = false;
   const stop = vi.fn(async () => { running = false; });
   const lifecycle = createVmLifecycle({ vm: {
@@ -150,6 +152,7 @@ function commandCounter() {
 it('纯本机启动、拓扑推送、账号列表、额度、委派目录、退出均不执行命令；虚拟机对照能计数', async () => {
   const { commands, install } = commandCounter();
   const host = add('claude', 'host');
+  await db.directoriesReady();
   const rows = [info(host)];
   const push = vi.fn();
   const sources = { places: accountPlacesSource(() => db), accounts: async () => rows, push };
@@ -166,7 +169,11 @@ it('纯本机启动、拓扑推送、账号列表、额度、委派目录、退�
   await vi.waitFor(() => expect(push).toHaveBeenCalledWith(expect.objectContaining({ t: 'engine.topology',
     view: expect.objectContaining({ members: [expect.objectContaining({ label: host.accountId })] }) })));
   expect(await engine.accounts()).toEqual(rows);
-  expect(await engine.quota(host, { fresh: true })).toMatchObject({ account: host, windows: [{ usedPercent: 42 }] });
+  const controller = new AbortController();
+  expect(await engine.quota(host, { signal: controller.signal })).toMatchObject({ account: host, windows: [{ usedPercent: 42 }] });
+  expect(local.quota).toHaveBeenCalledWith(expect.anything(), { signal: controller.signal });
+  controller.abort();
+  await expect(engine.quota(host, { signal: controller.signal })).rejects.toThrow();
   expect(local.quota).toHaveBeenCalledOnce();
   const directory = createDelegateBackends(registry);
   try { expect((await directory.list()).map(b => b.id)).toContain('claude'); }
@@ -176,6 +183,7 @@ it('纯本机启动、拓扑推送、账号列表、额度、委派目录、退�
 
   // 模拟已安装且属于当前引擎的磁盘，由真实启动探测读两个假命令的输出。
   rows.push(info(add('claude', 'vm')));
+  await db.directoriesReady();
   install();
   const control = await openProcessPlacement(root, VM_SETTING, sources);
   cleanup.push(() => control.close());
@@ -187,6 +195,7 @@ it('装过虚拟机但只有本机账号时，启动退出只查状态，不启�
   const { calls, install } = commandCounter();
   install();
   const host = add('claude', 'host');
+  await db.directoriesReady();
   const opened = await openProcessPlacement(root, VM_SETTING, {
     places: accountPlacesSource(() => db), accounts: async () => [info(host)],
   });

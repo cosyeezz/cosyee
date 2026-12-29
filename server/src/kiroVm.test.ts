@@ -64,7 +64,9 @@ async function harness(o: Opts = {}) {
   cleanup.push(() => store.closeAccounts());
   await store.load();
   const vmTestKiro = vi.fn(async () => ({ ok: true, model: 'auto', ms: 1 }));
-  const accounts = new Accounts({ store, running: () => 0, processes: () => 0, stop: async () => {}, onChanged: () => {}, vmTestKiro });
+  let kiro: KiroService | undefined;
+  const accounts = new Accounts({ store, running: () => 0, processes: () => 0, stop: async () => {}, onChanged: () => {}, vmTestKiro,
+    kiroLoggingIn: id => kiro?.isLoggingIn(id) ?? false });
   cleanup.push(() => accounts.dispose());
   const procs: FakeProc[] = [];
   const pages: Array<() => string | null> = [];
@@ -97,13 +99,14 @@ async function harness(o: Opts = {}) {
       page: l => { expect(l.flowId).toBe('kiro-flow'); pages.push(l.page); return { url: PUBLIC_URL, end }; },
     },
   });
+  kiro = service;
   cleanup.push(async () => { service['vmLogin']!.dispose(); await service['vmLogin']!.waitForLogin(); await service.dispose(); });
   const add = (label = '工作', login?: string) => {
     const id = `existing${store.accountDb.revision}`;
     const dir = path.join(isolatedAccountsRoot('kirocli'), id);
     fs.mkdirSync(dir, { recursive: true });
     writeApiConfig(dir, { baseUrl: '', apiKey: '', authType: 'apiKey', kiro: { method: 'google', cli: true } });
-    accounts.commitNewKiro(id, dir, label);
+    accounts.commitNewKiro(id, dir, label, undefined, undefined, 'vm');
     if (login) {
       fs.writeFileSync(path.join(dir, KIRO_DB_FILE), login);
       fs.writeFileSync(path.join(dir, KIRO_DB_FILE + '-wal'), login + '-wal');
@@ -214,7 +217,8 @@ describe('虚拟机里的登录', () => {
     expect(seen).toMatchObject({ url: PUBLIC_URL, userCode: 'WXYZ-1234' });
     expect(JSON.stringify([seen, h.service.serviceStatus(), h.accounts.list()])).not.toContain('kiro.dev');
     expect(h.pages[0]!()).toBe(REAL_URL);
-    expect(h.accounts.list().list.find(a => a.id === id)?.loggedIn).toBe(false);
+    expect(h.accounts.list().list.find(a => a.id === id)).toMatchObject({ loggedIn: false, kiro: { vm: true } });
+    expect((await h.accounts.listAsync()).list.find(a => a.id === id)).toMatchObject({ loggedIn: false, kiro: { vm: true } });
 
     fs.writeFileSync(path.join(dir, KIRO_DB_FILE), 'new');
     proc.finish(0);
@@ -312,6 +316,15 @@ describe('虚拟机里的登录', () => {
 });
 
 describe('本机 kiro.rs 与虚拟机账号隔离', () => {
+  it('运行位置改为本机但目录仍在虚拟机时，两个列表都保留虚拟机标记', async () => {
+    const h = await harness();
+    const { id } = h.add();
+    h.store.accountDb.write([{ op: 'place', key: { family: 'claude', id }, place: 'host' }]);
+    expect(h.row(id)).toMatchObject({ place: 'host', directoryPlace: 'vm' });
+    expect(h.accounts.list().list.find(a => a.id === id)?.kiro?.vm).toBe(true);
+    expect((await h.accounts.listAsync()).list.find(a => a.id === id)?.kiro?.vm).toBe(true);
+  });
+
   it('没有账号时不自动安装或启动，仍能手动管理服务', async () => {
     const { service } = await harness();
     const build = vi.spyOn(service.engine, 'startBuild');
@@ -340,7 +353,7 @@ describe('本机 kiro.rs 与虚拟机账号隔离', () => {
     vi.stubGlobal('fetch', fetch);
     h.service.init();
     const { service } = h;
-    await expect(service.balance(id)).rejects.toMatchObject({ status: 409 });
+    await expect(service.probeBalance(id, new AbortController().signal, true, dir)).rejects.toMatchObject({ status: 409 });
     await service.refreshModels(id).catch(() => {});
     service.engine.maybeAutoInstall();
     expect(await service.cleanupRemoved(id, dir, () => {})).toBe('clean');

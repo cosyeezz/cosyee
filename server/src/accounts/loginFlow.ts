@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { verifyDirectoryPlace, type DirectoryPlace } from './isolated.js';
 import { randomUUID } from 'node:crypto';
 import {
   ACCOUNT_KIND_ENGINE,
@@ -317,6 +318,7 @@ export interface LoginFlowManagerDeps extends NetworkBindingOps {
     place: AccountPlace;
     label: string;
     outcome: AdapterLoginOutcome;
+    directoryPlace?: DirectoryPlace;
     replaces: AccountKey[];
     duplicateId?: string;
   }) => string | void;
@@ -377,6 +379,7 @@ interface InternalFlow {
   commitTimedOutOnDispose: boolean;
   /** 提交锁：进入后取消/超时不再破坏已提交状态，并发确认复用同一 Promise */
   committing: boolean;
+  directoryCheck?: { cancelled: boolean };
   commitPromise: Promise<void> | null;
   failPromise: Promise<void> | null;
   terminalRecorded: boolean;
@@ -619,7 +622,7 @@ export class LoginFlowManager {
       throw fault('CONFLICT', '重登只能在同一位置切换网络出口，跨位置请使用换位置接口');
     }
     if (flow.mode === 'relocate' && flow.targetAccountId) {
-      const originPlaceRaw = this.deps.db.placeOf({ family: flow.adapter.family, id: flow.targetAccountId });
+      const originPlaceRaw = this.deps.db.selectedPlace({ family: flow.adapter.family, id: flow.targetAccountId });
       if (originPlaceRaw === undefined) {
         throw fault('CONFLICT', '原账号已不存在或已被移除，无法继续换位置');
       }
@@ -720,7 +723,8 @@ export class LoginFlowManager {
     if (isTerminal(flow.status)) {
       return this.toView(flow);
     }
-    // 已经进入提交临界区时不再中断：提交成功就以成功为准，没提交成（含占用中退回确认页）再取消
+    // 等待目录结果时尚未写库，可取消并由提交路径回滚绑定；实际写入后以提交结果为准。
+    if (flow.directoryCheck) flow.directoryCheck.cancelled = true;
     if (flow.committing && flow.commitPromise) {
       await flow.commitPromise.catch(() => {});
     }
@@ -828,6 +832,20 @@ export class LoginFlowManager {
 
     let releaseTarget: (() => void) | undefined;
     try {
+      // 在取得虚拟机占用和启动登录句柄前等原目录补验，等待期间可能取消或换代。
+      if (flow.mode === 'relogin' && flow.targetAccountId) {
+        const key = { family: flow.adapter.family, id: flow.targetAccountId };
+        const pending = this.deps.db.directoryReady(key);
+        if (pending) {
+          const original = this.deps.db.get(key);
+          await pending;
+          if (this.isAttemptAborted(flow, token, abort)) return;
+          const row = this.deps.db.get(key);
+          if (!original || !row || row.removedAt !== null || row.generation !== original.generation || row.dir !== original.dir || row.place !== flow.route.place)
+            throw fault('CONFLICT', '账号已变化，请重新登录');
+          if (row.directoryPlace) throw fault('CONFLICT', '账号目录暂时无法核验，请稍后重试');
+        }
+      }
       // 1. 虚拟机位置先通过 VmLifecycle 申请 login 占用
       if (flow.route.place === 'vm') {
         const vm = this.deps.vmLifecycle;
@@ -1192,6 +1210,16 @@ export class LoginFlowManager {
           flow.route,
           assertCommitAllowed,
           async () => {
+            // 绑定写入可能跨过关闭超时，先回滚，不能再等待一次目录 I/O。
+            assertCommitAllowed();
+            let directoryPlace: DirectoryPlace | undefined;
+            if (flow.mode !== 'relogin') {
+              const check = { cancelled: false };
+              flow.directoryCheck = check;
+              try { directoryPlace = await verifyDirectoryPlace(flow.kind, dir); }
+              finally { flow.directoryCheck = undefined; }
+              if (check.cancelled) throw fault('CONFLICT', '用户已取消登录');
+            }
             const committed: { id: string | null } = { id: null };
             const commit = (): void => {
               if (committed.id !== null) throw fault('INTERNAL', '同一次登录不能重复写入账号库');
@@ -1200,7 +1228,7 @@ export class LoginFlowManager {
               const returnedId = this.deps.commitOutcome({
                 kind: flow.kind,
                 accountId: requestedId,
-                dir,
+                dir, directoryPlace,
                 place: flow.route.place,
                 label,
                 outcome,
@@ -1229,7 +1257,10 @@ export class LoginFlowManager {
           ? await this.deps.loginTargets.committing(vmRef, save) : await save();
 
         // 写库成功后再清除暂存标记；若删标记失败绝不回退为 failed，仅记 warning 并进入 done
-        try { outcome.afterCommit?.(); }
+        try {
+          if (flow.mode === 'relogin') this.deps.db.retryDirectory({ family: flow.adapter.family, id: finalAccountId });
+          outcome.afterCommit?.();
+        }
         catch { warnings.push('账号已保存，但刷新账号状态失败'); }
         if (flow.pendingWarning) {
           warnings.push(flow.pendingWarning);

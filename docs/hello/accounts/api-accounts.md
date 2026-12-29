@@ -14,6 +14,7 @@ paths:
 ---
 ## 概要
 - 普通 API、Kiro、CodeBuddy 主账号都登记在 Claude 族。[账号库](account-snapshot.md)管类型、认证方式、安全 `origin`、关联标识、标签和映射。完整地址、密钥和托管绑定细节留在指定目录的 `cosyee-api.json`，不进展示快照或迁移备份。前端按 `claudeKind(a)` 分：有 `a.api` → `api`（普通 API 与 CodeBuddy 主账号），有 `a.kiro` → `kiro`。管理账号面板里 Kiro 是和 Antigravity、CodeBuddy 同级的独立「Kiro」分区，kiro.rs / Kiro CLI 引擎状态（`KiroEngineNote`）、登录入口和重复账号计数 都在这个分区；「API」分区只剩普通 API 与 CodeBuddy 主账号和「添加 API 账号」。悬浮卡片的组名同样区分（`AccountCard` 的 `group`）。
+- 虚拟机 Kiro 的同步、异步列表均从账号库投影 `kiro.vm`，不读隔离目录。重登期间不把旧登录观测展示成已登录；Claude 的 `AccountSites` 靠此标记排除仅供 Kiro CLI 使用的账号。
 - 添加 Kiro 和普通 API 账号都用 `LoginDialog`，按门面提供的登录方式和字段显示表单。
 - Kiro 登录方式（`KiroLoginMethod`）与官方登录页一致：`google`、`github`、`builderId`、`idc`，另有 IDE / CLI 导入和 API Key。Google / GitHub 由 `kiro/social.ts` 的 `startSocialAuth` 走 PKCE：本机固定端口监听回调，或 `POST /api/manage/logins/:flowId/code` 提交粘贴的链接，只认先到的一个；登记的方式以回调里的 `login_option` 为准。拿到令牌后仍走 `KiroAccountAdmin.addAccount / relogin`，不用 kiro.rs 自带的社交登录接口，它会绕过归属核对、查重和回滚。
 - 运行时 `joinApiConfig` 核对类型、CodeBuddy 源账号和普通 API 的 `origin`，不符不拼接。托管网关允许端口变化。普通 API 查重只按来源索引缩小候选，仍在原目录比完整地址与密钥。旧官方空地址单独查，不等同于显式填写官方域名，不能拿计费分类代替查重。

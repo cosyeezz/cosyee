@@ -499,6 +499,7 @@ const openDbs: AccountDatabase[] = [];
 const activeFacades: AccountFacade[] = [];
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (activeFacades.length) {
     await activeFacades.pop()!.dispose();
   }
@@ -633,7 +634,7 @@ it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', 
           fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'mock', refreshToken: 'mock' } }));
           fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same' } }));
         }
-        db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '', createdAt, identityHash: sha('same') } }]);
+        db.write([{ op: 'add', directoryPlace: 'host', family, place: 'host', account: { id, dir, label: '', createdAt, identityHash: sha('same') } }]);
       };
       add('keep0001', 1); add('old00001', 2);
       const old = await (family === 'claude' ? accounts : dsh).dedupe();
@@ -1351,7 +1352,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const res = await facade.setRoute('legacy1', { place: 'host' }, 'claude');
     expect(res).toEqual({ status: 'updated', accountId: 'legacy1', route: { place: 'host' } });
-    expect(db.placeOf({ family: 'claude', id: 'legacy1' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'legacy1' })).toBe('host');
   });
 
   it('A6：重登遇 node-down 后重试或同位置换出口仍沿用原目录，跨位置改出口被拒绝', async () => {
@@ -1383,7 +1384,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmAccDir = path.join(root, 'claude', 'vm', 'vmacc1');
     fs.mkdirSync(vmAccDir, { recursive: true });
-    db.write([{ op: 'add', family: 'claude', place: 'vm', account: { id: 'vmacc1', dir: vmAccDir, label: 'VM', createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'vm', family: 'claude', place: 'vm', account: { id: 'vmacc1', dir: vmAccDir, label: 'VM', createdAt: 1 } }]);
 
     const flow = facade.startLogin({
       kind: 'claude',
@@ -2528,7 +2529,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     // 15b：VM 重登改出口后写库失败 → 恢复原网络绑定
     const vmDir = path.join(root, 'claude', 'vm', 'vm15acc');
     fs.mkdirSync(vmDir, { recursive: true });
-    db.write([{ op: 'add', family: 'claude', place: 'vm', account: { id: 'vm15acc', dir: vmDir, label: 'VM15', createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'vm', family: 'claude', place: 'vm', account: { id: 'vm15acc', dir: vmDir, label: 'VM15', createdAt: 1 } }]);
     bindings.set('claude:vm15acc', { place: 'vm', via: 'node', nodeId: 'n1' });
 
     const fRelogin = facade.startLogin({ kind: 'claude', accountId: 'vm15acc', route: { place: 'vm', via: 'direct' } });
@@ -2770,8 +2771,9 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     activeFacades.push(facade);
 
     // 2a：同一账号两次并发 setRoute（恢复旧登录路径），inspectDir 挂起后放行，只能有一次成功且不破坏网络绑定
+    vi.stubEnv('COSYEE_HOME', root);
     const hostDirA = path.join(root, 'claude', 'host', 'host2a');
-    const vmOldDirA = path.join(root, 'claude', 'vm', 'vmold2a');
+    const vmOldDirA = path.join(root, 'engine-isolated', 'accounts', 'claude', 'vmold2a');
     fs.mkdirSync(hostDirA, { recursive: true });
     fs.mkdirSync(vmOldDirA, { recursive: true });
     db.write([
@@ -2800,7 +2802,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
 
     // 2a-2：inspectDir 等待期间原账号开始运行 → 写网络绑定前重查即拒绝，不改绑定也不写库
     const hostDirD = path.join(root, 'claude', 'host', 'host2d');
-    const vmOldDirD = path.join(root, 'claude', 'vm', 'vmold2d');
+    const vmOldDirD = path.join(root, 'engine-isolated', 'accounts', 'claude', 'vmold2d');
     fs.mkdirSync(hostDirD, { recursive: true });
     fs.mkdirSync(vmOldDirD, { recursive: true });
     db.write([
@@ -2823,7 +2825,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
 
     // 2b：setRoute 恢复旧登录在 setNetworkBinding 等待期间原账号开始运行 → 写库前重查拒绝，不写库且撤回网络绑定
     const hostDirB = path.join(root, 'claude', 'host', 'host2b');
-    const vmOldDirB = path.join(root, 'claude', 'vm', 'vmold2b');
+    const vmOldDirB = path.join(root, 'engine-isolated', 'accounts', 'claude', 'vmold2b');
     fs.mkdirSync(hostDirB, { recursive: true });
     fs.mkdirSync(vmOldDirB, { recursive: true });
     db.write([
@@ -2993,7 +2995,8 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
 
     // 1a：候选 ABA（检查期间候选被恢复、换身份 B、再软移除）→ 写绑定前重查必须拒绝且原绑定保留
     const hostA = path.join(root, 'claude', 'host', 'host1a');
-    const vmCand = path.join(root, 'claude', 'vm', 'vmcand1a');
+    vi.stubEnv('COSYEE_HOME', root);
+    const vmCand = path.join(root, 'engine-isolated', 'accounts', 'claude', 'vmcand1a');
     fs.mkdirSync(hostA, { recursive: true });
     fs.mkdirSync(vmCand, { recursive: true });
     db.write([
@@ -3022,7 +3025,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
 
     // 1b：检查目录期间原账号身份被改成 B → 不得把身份 A 的旧目录恢复给已变成身份 B 的原账号
     const hostB = path.join(root, 'claude', 'host', 'host1b');
-    const vmCandB = path.join(root, 'claude', 'vm', 'vmcand1b');
+    const vmCandB = path.join(root, 'engine-isolated', 'accounts', 'claude', 'vmcand1b');
     fs.mkdirSync(hostB, { recursive: true });
     fs.mkdirSync(vmCandB, { recursive: true });
     db.write([
@@ -3969,7 +3972,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       const dir = path.join(root, 'claude', place, id);
       fs.mkdirSync(dir, { recursive: true });
       db.write([{
-        op: 'add',
+        op: 'add', directoryPlace: place,
         family: 'claude',
         place,
         account: { id, dir, label: id, createdAt: 1, ...(identityHash ? { identityHash } : {}) },

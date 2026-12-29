@@ -24,7 +24,7 @@ export function limitTitle(l: UsageLimit): string {
 
 /** 触发按钮上的环取百分比最高的那条限制 */
 export function worstLimit(limits: UsageLimit[]): UsageLimit | null {
-  const tight = limits.reduce<UsageLimit | null>((a, l) => (!a || l.percent > a.percent ? l : a), null);
+  const tight = limits.reduce<UsageLimit | null>((a, l) => (l.percent !== null && (!a || a.percent === null || l.percent > a.percent) ? l : a), null);
   const severity = worstQuotaSeverity(limits);
   return tight && tight.severity !== severity ? { ...tight, severity } : tight;
 }
@@ -74,7 +74,7 @@ export function fmtCountdown(at: number | null, now = Date.now()): string {
 /** 「会话 32% · 2小时14分后重置」 */
 export function limitLine(l: UsageLimit, now = Date.now()): string {
   const r = resetShort(l.resetsAt, now);
-  return `${limitShortTitle(l)} ${l.percent}%${r ? ` · ${r}` : ''}`;
+  return `${limitShortTitle(l)} ${l.percent === null ? '未知' : `${l.percent}%`}${r ? ` · ${r}` : ''}`;
 }
 
 const DAY_MS = 24 * 3_600_000;

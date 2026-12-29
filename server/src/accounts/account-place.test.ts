@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DIRECT_NAMESPACE_ID } from '@cosyee/shared';
 import type { AccountDeltaMessage, AccountFamilyStates, AccountKey } from '@cosyee/shared';
+import { isolatedAccountsRoot } from './isolated.js';
 import { AccountDatabase } from './database.js';
 import { AccountService } from './account-service.js';
 import { createRouteResolver } from './route.js';
@@ -16,10 +17,12 @@ describe('AccountService place APIs', () => {
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-account-place-'));
+    vi.stubEnv('COSYEE_HOME', root);
   });
 
   afterEach(async () => {
     for (const fn of cleanups.splice(0).reverse()) await fn();
+    vi.unstubAllEnvs();
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -43,7 +46,7 @@ describe('AccountService place APIs', () => {
       db,
       scheduler,
       sources: {
-        claude: { isLoggingIn: () => false, observeStatus: async () => false },
+        claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
         agy: source(), codex: source(), dsh: source(), pi: source(), codebuddy: source(),
       },
       families: () => families,
@@ -59,15 +62,17 @@ describe('AccountService place APIs', () => {
     return { db, service, messages };
   }
 
-  it('reads, updates, seeds places and notifies onPlaceChange subscribers', () => {
+  it('reads, updates, seeds places and notifies onPlaceChange subscribers', async () => {
     const { db, service } = createService();
     const a1: AccountKey = { family: 'claude', id: 'acct1' };
     const a2: AccountKey = { family: 'claude', id: 'acct2' };
+    for (const id of [a1.id, a2.id]) fs.mkdirSync(path.join(root, id));
     db.setNodeBindingCheck(() => 'node');
     db.write([
       { op: 'add', family: 'claude', account: { id: 'acct1', label: 'A1', dir: path.join(root, 'acct1'), createdAt: 1 } },
       { op: 'add', family: 'claude', account: { id: 'acct2', label: 'A2', dir: path.join(root, 'acct2'), createdAt: 2 } },
     ]);
+    await db.directoriesReady();
     db.setNodeBindingCheck(undefined);
 
     const notified: AccountKey[][] = [];
@@ -76,7 +81,8 @@ describe('AccountService place APIs', () => {
     expect(service.placeOf({ family: 'claude', id: 'nonexistent' })).toBeUndefined();
     expect(service.placeOf(a1)).toBeNull();
     service.setPlace(a1, 'vm');
-    expect(service.placeOf(a1)).toBe('vm');
+    expect(db.selectedPlace(a1)).toBe('vm');
+    expect(service.placeOf(a1)).toBeNull(); // 本机目录不能按虚拟机位置路由
     expect(notified).toEqual([[a1]]);
 
     // 相同值不重复通知
@@ -85,14 +91,16 @@ describe('AccountService place APIs', () => {
 
     // seedPlaces 只补 NULL 并通知被补齐的键
     service.seedPlaces([{ key: a1, place: 'host' }, { key: a2, place: 'host' }]);
-    expect(service.placeOf(a1)).toBe('vm');
+    expect(db.selectedPlace(a1)).toBe('vm');
+    expect(service.placeOf(a1)).toBeNull();
     expect(service.placeOf(a2)).toBe('host');
     expect(notified).toEqual([[a1], [a2]]);
 
     // 取消订阅后不再收到通知
     off();
     service.setPlace(a2, 'vm');
-    expect(service.placeOf(a2)).toBe('vm');
+    expect(db.selectedPlace(a2)).toBe('vm');
+    expect(service.placeOf(a2)).toBeNull();
     expect(notified).toHaveLength(2);
 
     // 停机后拒绝操作
@@ -104,7 +112,7 @@ describe('AccountService place APIs', () => {
     expect(onAfterStop).not.toHaveBeenCalled();
   });
 
-  it('复核返工 4：真实 AccountDatabase.placeOf 直接接 createRouteResolver，区分 ACCOUNT_NOT_FOUND、ACCOUNT_UNAVAILABLE 和正常路线', () => {
+  it('复核返工 4：真实 AccountDatabase.placeOf 直接接 createRouteResolver，区分 ACCOUNT_NOT_FOUND、ACCOUNT_UNAVAILABLE 和正常路线', async () => {
     const db = new AccountDatabase({ file: ':memory:' });
     cleanups.push(() => db.close());
 
@@ -113,13 +121,17 @@ describe('AccountService place APIs', () => {
     const vmKey: AccountKey = { family: 'claude', id: 'acctvm' };
     const removedKey: AccountKey = { family: 'claude', id: 'acctremoved' };
 
+    const vmDir = path.join(isolatedAccountsRoot('claude'), vmKey.id);
+    fs.mkdirSync(vmDir, { recursive: true });
+    for (const name of ['u', 'h', 'r']) fs.mkdirSync(path.join(root, name));
     db.setNodeBindingCheck((_f, id) => (id === unsetKey.id ? 'node' : 'none'));
     db.write([
       { op: 'add', family: 'claude', account: { id: unsetKey.id, label: 'Unset', dir: path.join(root, 'u'), createdAt: 1 } },
       { op: 'add', family: 'claude', account: { id: hostKey.id, label: 'Host', dir: path.join(root, 'h'), createdAt: 2 } },
-      { op: 'add', family: 'claude', account: { id: vmKey.id, label: 'VM', dir: path.join(root, 'v'), createdAt: 3 } },
+      { op: 'add', family: 'claude', account: { id: vmKey.id, label: 'VM', dir: vmDir, createdAt: 3 } },
       { op: 'add', family: 'claude', account: { id: removedKey.id, label: 'Removed', dir: path.join(root, 'r'), createdAt: 4 } },
     ]);
+    await db.directoriesReady();
     db.setNodeBindingCheck(undefined);
     db.setPlace(hostKey, 'host');
     db.setPlace(vmKey, 'vm');

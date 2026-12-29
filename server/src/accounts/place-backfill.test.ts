@@ -28,6 +28,31 @@ function openDb(): AccountDatabase {
   return db;
 }
 
+it('目录核验提交前不等锁，通知监听器重入时恢复正常等待', async () => {
+  const dir = makeTempHome(), db = openDb();
+  const key = { family: 'claude', id: 'probe' } as const;
+  const sql = (db as unknown as { db: import('node:sqlite').DatabaseSync }).db;
+  const timeout = () => sql.prepare('PRAGMA busy_timeout').get()?.timeout;
+  db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+  const waits: unknown[] = [], begins: unknown[] = [];
+  const exec = sql.exec.bind(sql);
+  const spy = vi.spyOn(sql, 'exec').mockImplementation(statement => {
+    if (statement === 'BEGIN IMMEDIATE') begins.push(timeout());
+    exec(statement);
+  });
+  const off = db.subscribe(() => {
+    off();
+    waits.push(timeout());
+    db.setPlace(key, 'vm');
+  });
+  await db.directoriesReady();
+  spy.mockRestore();
+  expect(waits).toEqual([5000]);
+  expect(begins).toEqual([0, 5000]);
+  expect(db.selectedPlace(key)).toBe('vm');
+  expect(timeout()).toBe(5000);
+});
+
 /** 模拟历史旧库中 place 为 NULL 的未填充行 */
 function clearPlacesForBackfill(db: AccountDatabase): void {
   (db as unknown as { db: { exec(sql: string): void } }).db.exec('UPDATE accounts SET place = NULL');
@@ -68,7 +93,7 @@ it.each(engines)('%s：能力、目录、新增位置、登录身份与拓扑一
   }
   const db = openDb();
   const family = ACCOUNT_KIND_FAMILY[kind];
-  db.write([{ op: 'add', family, account: { id, dir, label: '', createdAt: 1,
+  db.write([{ op: 'add', directoryPlace: enabled ? 'vm' : 'host', family, account: { id, dir, label: '', createdAt: 1,
     ...(kind === 'pi' && { provider: 'openai', authType: 'apiKey' as const }) },
     ...(kind === 'kiro' && { api: { kind: 'kiro' as const } }) }]);
   expect(db.placeOf({ family, id })).toBe(enabled ? 'vm' : 'host');
@@ -107,7 +132,7 @@ it('未登记的引擎不能解析成本机、虚拟机或隔离目录', () => {
 });
 
 describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局设置）', () => {
-  it.each([undefined, 'direct', 'wsl2'] as const)('oldPlacement=%s：4 来源 × 7 类严格按规则填充', oldPlacement => {
+  it.each([undefined, 'direct', 'wsl2'] as const)('oldPlacement=%s：4 来源 × 7 类严格按规则填充', async oldPlacement => {
     const home = makeTempHome();
     const db = openDb();
     const nonIso = (sub: string) => {
@@ -166,6 +191,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
       setBinding(fam, `${fam}direct`, DIRECT_NAMESPACE_ID);
       setBinding(fam, `${fam}node`, 'ns-proxy');
     }
+    await db.directoriesReady();
     clearPlacesForBackfill(db);
 
     const logs: string[] = [];
@@ -225,13 +251,13 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     const bindings = { namespaceOf: () => null };
     const first = backfillAccountPlaces({ db, bindings, oldPlacement: 'direct', log: () => {} });
     expect(first.updated).toBeGreaterThan(0);
-    expect(db.placeOf({ family: 'claude', id: 'acc1' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'acc1' })).toBe('host');
 
     // 用户手动把 acc1 改成 vm 后，再次执行首次填充不得改回 host
     db.setPlace({ family: 'claude', id: 'acc1' }, 'vm');
     const second = backfillAccountPlaces({ db, bindings, oldPlacement: 'direct', log: () => {} });
     expect(second.updated).toBe(0);
-    expect(db.placeOf({ family: 'claude', id: 'acc1' })).toBe('vm');
+    expect(db.selectedPlace({ family: 'claude', id: 'acc1' })).toBe('vm');
 
     // 即使 placeOf 返回 undefined，默认 Claude 账号也不报“账号不存在”
     const noRowResolver = createRouteResolver({ placeOf: () => undefined });
@@ -239,7 +265,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
     expect(() => noRowResolver.routeOf({ machine: 'local', type: 'claude', accountId: 'missingid' })).toThrow(/账号不存在/);
   });
 
-  it('网络配置损坏无法读取绑定时，非隔离账号全部留空（绝不悄悄填 host），隔离账号仍填 vm', () => {
+  it('网络配置损坏无法读取绑定时，非隔离账号全部留空（绝不悄悄填 host），隔离账号仍填 vm', async () => {
     const home = makeTempHome();
     const db = openDb();
     const isoDir = path.join(isolatedAccountsRoot('claude'), 'iso1');
@@ -250,6 +276,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
       { op: 'add', family: 'claude', account: { id: 'iso1', dir: isoDir, label: 'iso', createdAt: 1 } },
       { op: 'add', family: 'claude', account: { id: 'norm1', dir: normalDir, label: 'normal', createdAt: 2 } },
     ]);
+    await db.directoriesReady();
     clearPlacesForBackfill(db);
 
     backfillAccountPlaces({ db, bindings: undefined, oldPlacement: 'direct', log: () => {} });
@@ -259,7 +286,7 @@ describe('backfillAccountPlaces 首次填充（4 来源 × 7 类 × 3 旧全局�
 });
 
 describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点绑定、读库异常不吞成不存在/本机、订阅迟挂', () => {
-  it('七类账号经 op=add 新增后不重启即可解析位置；已有节点绑定则留空；restore/replaceMoved 不改已有 place', () => {
+  it('七类账号经 op=add 新增后不重启即可解析位置；已有节点绑定则留空；restore/replaceMoved 不改已有 place', async () => {
     const home = makeTempHome();
     const db = openDb();
     const boundNodes = new Set<string>(['claude:clbound', 'codex:cxbound']);
@@ -298,6 +325,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
       bindings: { namespaceOf: () => DIRECT_NAMESPACE_ID, onChange: () => () => {} },
     });
 
+    await db.directoriesReady();
     // 隔离目录（Claude / Kiro / Agy）→ vm
     expect(resolver.routeOf({ machine: 'local', type: 'claude', accountId: 'clvm' })).toEqual({ place: 'vm', via: 'direct' });
     expect(resolver.routeOf({ machine: 'local', type: 'kirocli', accountId: 'krvm' })).toEqual({ place: 'vm', via: 'direct' });
@@ -317,7 +345,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
     // 软移除再 restore 不改已有 place
     db.write([{ op: 'remove', key: { family: 'claude', id: 'clvm' }, at: 100 }]);
     db.write([{ op: 'restore', key: { family: 'claude', id: 'clvm' } }]);
-    expect(db.placeOf({ family: 'claude', id: 'clvm' })).toBe('vm');
+    expect(db.selectedPlace({ family: 'claude', id: 'clvm' })).toBe('vm');
   });
 
   it('accountPlacesSource：账号库未打开或读库抛错显式报“账号位置暂时读不出”（连默认 Claude 也不落本机）；开库前订阅经 attach() 补挂生效', async () => {
@@ -376,8 +404,8 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
       { op: 'add', family: 'claude', account: { id: 'ciso', dir: iso('claude', 'ciso'), label: 'i1', createdAt: 3 } },
     ]);
     expect(db.placeOf({ family: 'claude', id: 'cnew1' })).toBeNull();
-    expect(db.placeOf({ family: 'claude', id: 'cexplicit' })).toBe('host');
-    expect(db.placeOf({ family: 'claude', id: 'ciso' })).toBe('vm');
+    expect(db.selectedPlace({ family: 'claude', id: 'cexplicit' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'ciso' })).toBe('vm');
 
     // 2) 单个账号读绑定抛错（新增账号）：返回 'unreadable'、留空、并记一条仅含类型与账号编号的可区分日志
     const addLogs: string[] = [];
@@ -407,7 +435,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
     ]);
     expect(db.placeOf({ family: 'claude', id: 'cthrow' })).toBeNull();
     expect(db.placeOf({ family: 'claude', id: 'cbound' })).toBeNull();
-    expect(db.placeOf({ family: 'claude', id: 'cgood' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'cgood' })).toBe('host');
     expect(addLogs).toHaveLength(1);
     expect(addLogs[0]).toContain('type=claude');
     expect(addLogs[0]).toContain('id=cthrow');
@@ -427,7 +455,7 @@ describe('返工项 3 & 5：新插入账号默认 place、不绕过已有节点�
       log: line => bfLogs.push(line),
     });
     // cnew1 恢复后被补成 host；cbound 绑了节点记 unset=1；cthrow 读绑定抛错记 unreadable=1
-    expect(db.placeOf({ family: 'claude', id: 'cnew1' })).toBe('host');
+    expect(db.selectedPlace({ family: 'claude', id: 'cnew1' })).toBe('host');
     expect(db.placeOf({ family: 'claude', id: 'cbound' })).toBeNull();
     expect(db.placeOf({ family: 'claude', id: 'cthrow' })).toBeNull();
     expect(summary.byCategory.claude.unset).toBe(1);

@@ -95,11 +95,7 @@ export function useLiveQuota(onRefresh?: () => void): number {
 
 /** 额度剩余（%）：取用量最高的那个窗口（忽略已过重置时间的窗口）；没有数据返回 null */
 export function remainPct(info: AvailQuota | null | undefined, now = Date.now()): number | null {
-  return roundedRemain(lowestWindow(info, now));
-}
-
-function roundedRemain(window: ReturnType<typeof lowestWindow>) {
-  return window ? Math.max(0, Math.min(100, Math.round(100 - window.percent))) : null;
+  return info ? availabilityDecision(info, now).remain : null;
 }
 
 /**
@@ -158,7 +154,7 @@ export function SwitchAccountDialog({
   const now = useLiveQuota(onRefreshQuota);
   const dialogRef = useRef<DialogHandle>(null);
 
-  const firstPick = targets.find((t) => t.id === initial && !t.disabled)
+  const firstPick = targets.find((t) => t.id === initial && recommendAccount([t], from?.id, now) === t.id)
     ?? (pickOnly ? null : targets.find((t) => t.current && !t.disabled))
     ?? targets.find((t) => !t.disabled) ?? null;
   const [pick, setPick] = useState<string | null>(firstPick?.id ?? null);
@@ -172,8 +168,9 @@ export function SwitchAccountDialog({
   const [error, setError] = useState<string | null>(null);
 
   const target = useMemo(() => targets.find((t) => t.id === pick) ?? null, [targets, pick]);
-  const lowWindow = useMemo(() => lowestWindow(target?.quota, now), [target, now]);
-  const targetRemain = roundedRemain(lowWindow);
+  const decision = useMemo(() => target?.quota ? availabilityDecision(target.quota, now) : null, [target, now]);
+  const lowWindow = decision?.lowest ?? null;
+  const targetRemain = decision?.remain ?? null;
   const low = targetRemain !== null && targetRemain < LOW_PCT;
   const recommended = useMemo(() => recommendAccount(targets, from?.id, now), [targets, from, now]);
 

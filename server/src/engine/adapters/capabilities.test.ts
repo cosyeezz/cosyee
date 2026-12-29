@@ -59,27 +59,25 @@ async function loadAdapters(overrides = {}) {
   return adapters;
 }
 
-it('七家工厂输出完整能力并保持顺序，登录和额度按注入条件声明', async () => {
+it('七家工厂输出完整能力并保持顺序，登录按注入条件声明，ACP 不提供额度读取', async () => {
   const base = ['session', 'queue', 'tools', 'skills', 'mcp', 'system-prompt', 'models', 'accounts', 'usage'];
-  for (const login of [false, true]) for (const quota of [false, true]) {
+  for (const login of [false, true]) {
     const adapters = await loadAdapters({
       ...(login ? { login: async () => { throw new Error('unused'); } } : {}),
-      ...(quota ? { quota: async () => [] } : {}),
     });
     const loginIds = login ? ['login'] : [];
-    const quotaIds = quota ? ['quota'] : [];
     const expected = {
       claude: [...base, 'steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login', 'subagents'],
       agy: [...base, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login'],
       codex: [...base, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login', 'rewind'],
       pi: [...base, 'compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', ...loginIds],
-      codebuddy: [...base, 'compact', 'ask', 'plan', 'effort', ...loginIds, 'background', ...quotaIds],
-      dsh: [...base, 'compact', 'ask', 'plan', 'effort', ...loginIds, 'background', ...quotaIds],
-      kirocli: [...base, 'compact', 'ask', 'plan', ...loginIds, 'background', 'quota'],
+      codebuddy: [...base, 'compact', 'ask', 'plan', 'effort', ...loginIds, 'background'],
+      dsh: [...base, 'compact', 'ask', 'plan', 'effort', ...loginIds, 'background'],
+      kirocli: [...base, 'compact', 'ask', 'plan', ...loginIds, 'background'],
     };
     for (const [type, ids] of Object.entries(expected)) {
       const adapter = adapters.find(a => a.type === type)!;
-      expect(adapter.capabilities, `${type} login=${login} quota=${quota}`).toEqual(ids.map(id =>
+      expect(adapter.capabilities, `${type} login=${login}`).toEqual(ids.map(id =>
         type === 'kirocli' && id === 'skills' ? { id, version: 1, disabledReason: expect.any(String) } : { id, version: 1 },
       ));
     }

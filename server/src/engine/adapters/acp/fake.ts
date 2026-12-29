@@ -452,12 +452,11 @@ export class FakeCli {
       ],
       install: async () => ({ kind: 'npm', package: type, bin: type, version: '1' }),
       locate: async () => ({ command: process.execPath, args: ['fake-' + type] }),
-      quota: async () => [{ id: 'test', label: 'test', usedPercent: null }],
     };
     this.adapter = type === 'pi' ? createPiAdapter(this.options) : type === 'codebuddy' ? createCodeBuddyAdapter(this.options)
       : type === 'dsh' ? createDshAdapter(this.options) : createKiroCliAdapter({ ...this.options, instances: {
         async forAccount() {
-          return { url: 'local', credentialId: 1, async quota() { return []; }, async apiKey() { return null; },
+          return { url: 'local', credentialId: 1, async apiKey() { return null; },
             async accessToken() { throw new Error('unexpected'); } };
         },
       } });

@@ -34,6 +34,16 @@ function event(s: AccountSnapshot, patch: Partial<AccountCommit> = {}): AccountC
   };
 }
 
+it.each(['pending', 'invalid', 'vm', 'host'] as const)('目录受阻 %s 时不调用 Kiro 运行态探测', directoryPlace => {
+  const row = account('claude', 'blocked', 1, { api: { kind: 'kiro' }, directoryPlace,
+    place: directoryPlace === 'host' ? 'vm' : 'host' });
+  const kiroRuntime = vi.fn((): subagents.KiroRuntime => ({ proxy: 'ready', credential: 'unknown', kirocliInstalled: true }));
+  const index = new AccountSnapshotIndex(state([row]), { kiroRuntime });
+  index.projectionChanges([], 'all');
+  expect(kiroRuntime).not.toHaveBeenCalled();
+  expect(index.snapshot().rows.some(a => a.id === row.id)).toBe(true);
+});
+
 describe('账号来源合同', () => {
   // 引擎、存储族、隐式目录、展示本机默认、额度、积分、探测、未知登录委派、本机未知自动选中、虚拟机未知自动选中。
   const matrix = [
@@ -297,9 +307,15 @@ describe('AccountSnapshotIndex', () => {
     expect(index.view(codex)).toMatchObject(profile);
     expect(index.view(b)).toMatchObject({
       source: 'importLocal', nickname: '小明', login: { checkedAt: 10 },
-      credits: { status: 'failed', checkedAt: 30, fetchedAt: 16, value: { credits: 0 } },
-      quota: { status: 'ok', checkedAt: 20, fetchedAt: 12, value: [{ percent: 0 }] },
+      credits: { status: 'failed', checkedAt: 30, fetchedAt: 16 },
+      quota: { status: 'ok', checkedAt: 20, fetchedAt: 12 },
+      unifiedQuota: { detail: { credits: { credits: 0 } }, windows: [{ usedPercent: 0 }] },
     });
+    const changed = state([b, codex], 2);
+    for (const row of [...index.snapshot().rows, ...index.apply(event(changed), changed).upserts]) {
+      expect(row.quota).not.toHaveProperty('value');
+      if ('credits' in row) expect(row.credits).not.toHaveProperty('value');
+    }
   });
 
   it.each(['default', 'remote'])('Codex %s 切换为 API Key 后遮蔽旧额度，重算和重建不复活，恢复登录沿用原时间', id => {
@@ -312,11 +328,12 @@ describe('AccountSnapshotIndex', () => {
     const old = structuredClone(cx.observation.quota);
     expect(old).toMatchObject({ status: 'ok', checkedAt: 11, fetchedAt: 8 });
     const index = new AccountSnapshotIndex(state([cx]), { now: () => now });
-    expect(index.view(cx)?.quota).toEqual(old);
+    const { value: _value, ...status } = { ...old, bindingLost: true };
+    expect(index.view(cx)?.quota).toEqual(status);
     cx.observation = mergeObservation('codex', cx.observation, { at: now, authMode: 'apiKey' });
     const changed = state([cx], 2);
     const delta = index.apply(event(changed), changed);
-    const unavailable = { status: 'unavailable', value: null, checkedAt: null, fetchedAt: null };
+    const unavailable = { status: 'unavailable', checkedAt: null, fetchedAt: null };
     expect(delta.upserts[0]).toMatchObject({ authMode: 'apiKey', quota: unavailable });
     for (now of [12, 20, 8 + OBSERVATION_TTL_MS]) {
       expect(index.view(cx)?.quota).toEqual(unavailable);
@@ -327,7 +344,7 @@ describe('AccountSnapshotIndex', () => {
     expect(cx.observation.quota).toEqual(old);
     cx.observation = mergeObservation('codex', cx.observation, { at: ++now, authMode: 'chatgpt', login: { status: 'loggedIn' } });
     const restored = state([cx], 3);
-    const expired = { ...old, status: 'expired' };
+    const expired = { ...status, status: 'expired' };
     expect(index.apply(event(restored), restored).upserts[0].quota).toEqual(expired);
     expect(index.view(cx)?.quota).toEqual(expired);
     expect(cx.observation.quota).toEqual(old);
@@ -343,18 +360,19 @@ describe('AccountSnapshotIndex', () => {
     const old = structuredClone(cx.observation.quota);
     expect(old).toMatchObject({ status: 'ok', checkedAt: 10, fetchedAt: 8 });
     const unknown = state([cx], 2);
-    expect(index.apply(event(unknown), unknown).upserts[0].quota).toEqual(old);
+    const { value: _value, ...status } = { ...old, bindingLost: true };
+    expect(index.apply(event(unknown), unknown).upserts[0].quota).toEqual(status);
     cx.observation = mergeObservation('codex', cx.observation, { at: 20, login: { status: 'loggedOut' } });
     const out = state([cx], 3);
-    const unavailable = { status: 'unavailable', value: null, checkedAt: null, fetchedAt: null };
+    const unavailable = { status: 'unavailable', checkedAt: null, fetchedAt: null };
     expect(index.apply(event(out), out).upserts[0].quota).toEqual(unavailable);
     expect(index.view(cx)?.quota).toEqual(unavailable);
     expect(index.snapshot().rows[0].quota).toEqual(unavailable);
     expect(cx.observation.quota).toEqual(old);
     cx.observation = mergeObservation('codex', cx.observation, { at: 30, login: { status: 'loggedIn' } });
     const back = state([cx], 4);
-    expect(index.apply(event(back), back).upserts[0].quota).toEqual(old);
-    expect(index.view(cx)?.quota).toEqual(old);
+    expect(index.apply(event(back), back).upserts[0].quota).toEqual(status);
+    expect(index.view(cx)?.quota).toEqual(status);
   });
 
   it('深层白名单、只传 origin，额度按读取时间过期，外部改写不污染索引', () => {
@@ -559,7 +577,7 @@ describe('AccountSnapshotIndex', () => {
     try {
       db.write([{ op: 'add', family: key.family, account: {
         id: key.id, dir: path.join(os.tmpdir(), 'fake-kiro'), label: '', createdAt: 1,
-      }, api: { kind: 'kiro', models: { fallback: 'fixed' } } },
+      }, place: 'host', directoryPlace: 'host', api: { kind: 'kiro', models: { fallback: 'fixed' } } },
       { op: 'observe', key, generation: 1, value: { at: 10, login: { status: 'loggedIn' } } }]);
       const before = db.snapshot();
       const runtime: subagents.KiroRuntime = { proxy: 'ready', credential: 'ok', legacy: false, kirocliInstalled: true };

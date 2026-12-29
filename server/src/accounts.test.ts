@@ -336,7 +336,7 @@ async function kiroAttempt(store: StateStore, id: string, dir: string, label?: s
 }
 
 function seedBuddy(store: StateStore, id = 'buddy001') {
-  store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
+  store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'codebuddy', account: {
     id, label: '', dir: path.join(tmp, id), createdAt: 1, source: 'browser',
   } }]);
   return id;
@@ -520,7 +520,7 @@ describe('Accounts', () => {
     const api = await a.accounts.saveApi({ baseUrl: '', apiKey: 'mock' });
     const kiro = a.accounts.allocateKiroDir();
     writeApiConfig(kiro.dir, { baseUrl: '', authType: 'apiKey', apiKey: 'mock', kiro: { method: 'builderId', legacyPort: 3002 } });
-    a.accounts.commitNewKiro(kiro.id, kiro.dir, 'Legacy');
+    a.accounts.commitNewKiro(kiro.id, kiro.dir, 'Legacy', undefined, undefined, 'host');
     const bind = vi.spyOn(a.accounts, 'bindQuotaRunner');
     const usage = vi.fn(async () => null);
     const { close } = subscriptionService(a, usage);
@@ -830,7 +830,7 @@ describe('Accounts', () => {
     const buddy = await accounts.addCodeBuddyMain(source, 'Buddy', apiKey, DEFAULT_CODEBUDDY_MODEL_MAP);
     const kiro = accounts.allocateKiroDir();
     writeApiConfig(kiro.dir, { baseUrl, apiKey, authType: 'apiKey', kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
-    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro', undefined, undefined, 'host');
     const other = await accounts.saveApi({ baseUrl: 'https://other.test/private-a', apiKey });
     const unrelated = [accounts.dirFor(other), accounts.dirFor(buddy), kiro.dir];
     const list = vi.spyOn(accounts, 'list');
@@ -941,7 +941,7 @@ describe('Accounts', () => {
       baseUrl: 'http://127.0.0.1:3010/path', apiKey: 'internal-key', authType: 'apiKey',
       kiro: { method: 'builderId', credentialId: 1, keyId: 2 },
     });
-    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro', undefined, undefined, 'host');
     for (const target of [id, 'other01', DEFAULT_ID, sub.id, kiro.id]) {
       await expect(accounts.modelList({ id: target })).rejects.toThrow();
       await expect(accounts.modelList({ id: target, baseUrl: 'https://other.test', apiKey: 'provided' })).rejects.toThrow();
@@ -1581,7 +1581,7 @@ describe('Accounts', () => {
       codebuddyInfo: () => ({ name: 'Buddy', loggedIn: true }),
     } });
     const source = 'buddy001';
-    store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
+    store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'codebuddy', account: {
       id: source, label: '', dir: path.join(tmp, 'buddy'), createdAt: 1, source: 'browser',
     } }]);
     const id = await accounts.addCodeBuddyMain(source, '', 'gateway-key', DEFAULT_CODEBUDDY_MODEL_MAP);
@@ -1669,8 +1669,8 @@ describe('Accounts', () => {
     const cfg = { baseUrl: 'http://127.0.0.1:3001/mock', authType: 'apiKey' as const, apiKey: 'mock' };
     writeApiConfig(current.dir, { ...cfg, kiro: { method: 'builderId', credentialId: 1, keyId: 2, email: 'demo@x.test' } });
     writeApiConfig(legacy.dir, { ...cfg, kiro: { method: 'builderId', legacyPort: 3002 } });
-    accounts.commitNewKiro(current.id, current.dir, 'Current', { fallback: 'test-model' });
-    accounts.commitNewKiro(legacy.id, legacy.dir, 'Legacy');
+    accounts.commitNewKiro(current.id, current.dir, 'Current', { fallback: 'test-model' }, undefined, 'host');
+    accounts.commitNewKiro(legacy.id, legacy.dir, 'Legacy', undefined, undefined, 'host');
     const apiId = await accounts.saveApi({ baseUrl: '', apiKey: 'mock' });
     const db = store.accountDb;
     const key = { family: 'claude' as const, id: current.id };
@@ -1718,7 +1718,7 @@ describe('Accounts', () => {
     const file = path.join(dir, 'cosyee-api.json');
     const cfg = { baseUrl: '', authType: 'apiKey' as const, apiKey: 'mock' };
     writeApiConfig(dir, { ...cfg, kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
-    accounts.commitNewKiro(id, dir, 'Kiro');
+    accounts.commitNewKiro(id, dir, 'Kiro', undefined, undefined, 'host');
     const observe = () => accounts.observeStatus(id, 1, new AbortController().signal);
     const row = () => store.accountDb.get({ family: 'claude', id })!;
     noteKiroConfig.mockImplementationOnce(() => { throw new Error('private-listener'); });
@@ -1754,7 +1754,7 @@ describe('Accounts', () => {
     const write = (email?: string) => writeApiConfig(dir, { baseUrl: '', authType: 'apiKey', apiKey: 'mock',
       kiro: { method: 'builderId', credentialId: 1, keyId: 2, email } });
     write();
-    accounts.commitNewKiro(id, dir, 'Kiro', { fallback: 'test-model' });
+    accounts.commitNewKiro(id, dir, 'Kiro', { fallback: 'test-model' }, undefined, 'host');
     const initial = row();
     const { generation } = initial;
     const at = initial.createdAt + 100;
@@ -1799,7 +1799,7 @@ describe('Accounts', () => {
       kiro: { method: 'builderId', credentialId, keyId: 2, email },
     });
     write('original@example.test');
-    accounts.commitNewKiro(id, dir, 'Kiro');
+    accounts.commitNewKiro(id, dir, 'Kiro', undefined, undefined, 'host');
     const initial = row();
     const generation = initial.generation;
     const revision = db.revision;
@@ -1857,7 +1857,7 @@ describe('Accounts', () => {
     const { id, dir } = accounts.allocateKiroDir();
     writeApiConfig(dir, { baseUrl: '', authType: 'apiKey', apiKey: 'mock',
       kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
-    accounts.commitNewKiro(id, dir, 'Kiro');
+    accounts.commitNewKiro(id, dir, 'Kiro', undefined, undefined, 'host');
     const key = { family: 'claude' as const, id };
     const db = store.accountDb;
     const row = () => db.get(key)!;
@@ -1910,7 +1910,7 @@ describe('Accounts', () => {
     const kiro = accounts.allocateKiroDir();
     writeApiConfig(kiro.dir, { baseUrl: gateway, apiKey: 'mock', authType: 'apiKey',
       kiro: { method: 'builderId', credentialId: 1, keyId: 2, email: 'ÄBC@x.test' } });
-    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro', undefined, undefined, 'host');
     const byKind = vi.spyOn(db, 'byClaudeKind');
     const bySource = vi.spyOn(db, 'byCodeBuddyReference');
     const byDir = vi.spyOn(db, 'byDir');
@@ -1955,7 +1955,7 @@ describe('Accounts', () => {
       kiro: { method: 'builderId' as const, credentialId: 1, keyId: 2 },
     };
     writeApiConfig(dir, cfg);
-    accounts.commitNewKiro(id, dir, 'First', { fallback: 'first' });
+    accounts.commitNewKiro(id, dir, 'First', { fallback: 'first' }, undefined, 'host');
     expect(db.get(key)?.api?.models).toEqual({ fallback: 'first' });
     expect(readApiConfig(dir)).toEqual(cfg);
     const next = { ...cfg, apiKey: 'second-key', kiro: { ...cfg.kiro, credentialId: 3, keyId: 4 } };
@@ -2039,7 +2039,7 @@ describe('Accounts', () => {
       kiro: { method: 'builderId' as const, credentialId: 123, keyId: 456 },
     };
     writeApiConfig(dir, cfg);
-    accounts.commitNewKiro(id, dir, 'Kiro', { fallback: 'old' });
+    accounts.commitNewKiro(id, dir, 'Kiro', { fallback: 'old' }, undefined, 'host');
     const key = { family: 'claude' as const, id };
     const generation = store.accountDb.get(key)!.generation;
     expect(accounts.apiTagOf(id)).toBe('kiro');
@@ -2242,7 +2242,7 @@ describe('Accounts', () => {
     const db = store.accountDb;
     const legacy = { id: 'legacy01', dir: path.join(root, 'legacy01'), label: '', createdAt: 1 };
     loginFiles(legacy.dir, 'legacy', 'Shared');
-    db.write([{ op: 'add', family: 'claude', account: legacy }]);
+    db.write([{ op: 'add', directoryPlace: 'host', family: 'claude', account: legacy }]);
     expect(db.get({ family: 'claude', id: legacy.id })?.identityHash).toBeUndefined();
     const stale = await addAccount(a, 'formerly', 'Shared');
     const priorHash = db.get({ family: 'claude', id: stale.id })?.identityHash;
@@ -2253,8 +2253,9 @@ describe('Accounts', () => {
     const kiro = accounts.allocateKiroDir();
     writeApiConfig(kiro.dir, { baseUrl: '', apiKey: 'mock', authType: 'apiKey',
       kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
-    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro', undefined, undefined, 'host');
     const forbidden = [accounts.dirFor(api), accounts.dirFor(buddy), kiro.dir];
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
     // 门面从数据库筛选同类行，不能调用管理器列表或打开其他类型的凭据。
     const list = vi.spyOn(accounts, 'list');
     const reads = vi.spyOn(fs, 'readFileSync');
@@ -2427,7 +2428,7 @@ describe('Accounts', () => {
       const dir = path.join(root, id);
       fs.mkdirSync(dir, { recursive: true });
       if (uuid) loginFiles(dir, uuid, label);
-      store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label, dir, createdAt } }]);
+      store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'claude', account: { id, label, dir, createdAt } }]);
       return dir;
     };
     const dirDupDef = mkHist('dupdef01', 100, '重复默认', 'u-default');
@@ -2492,14 +2493,14 @@ describe('Accounts', () => {
     writeJson(path.join(badDir, '.claude.json'), {
       oauthAccount: { accountUuid: 'u-bad', displayName: 'BadTime', subscriptionCreatedAt: 'not-a-date' },
     });
-    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'bad01', label: '', dir: badDir, createdAt: 100 } }]);
+    store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'claude', account: { id: 'bad01', label: '', dir: badDir, createdAt: 100 } }]);
 
     // 未登录但 .claude.json 里残留 subscriptionCreatedAt 的账号
     const unauthDir = path.join(root, 'unauth01');
     fs.mkdirSync(unauthDir, { recursive: true });
     writeJson(path.join(unauthDir, '.credentials.json'), { claudeAiOauth: { refreshTokenExpiresAt: expMs } });
     writeJson(path.join(unauthDir, '.claude.json'), { oauthAccount: { displayName: 'LoggedOut', subscriptionCreatedAt: subIso } });
-    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'unauth01', label: '未登录', dir: unauthDir, createdAt: 200 } }]);
+    store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'claude', account: { id: 'unauth01', label: '未登录', dir: unauthDir, createdAt: 200 } }]);
 
     // API 账号
     const apiId = await accounts.saveApi({ label: '代理', baseUrl: 'https://api.test', apiKey: 'sk-key-1234' });
@@ -2539,7 +2540,7 @@ describe('Accounts', () => {
       const dir = path.join(root, id);
       fs.mkdirSync(dir, { recursive: true });
       loginFiles(dir, uuid, label);
-      store.accountDb.write([{ op: 'add', family: 'claude', account: { id, label, dir, createdAt } }]);
+      store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'claude', account: { id, label, dir, createdAt } }]);
       return dir;
     };
     // 1) 与默认账号重复的 dupdef01（设为当前活跃 -> 此时默认账号 default 被隐藏，dedupe 时默认账号不可删应计入 skipped）
@@ -2665,7 +2666,7 @@ describe('Accounts', () => {
     expect(() => accounts.onProcessesIdle('nope')).not.toThrow();
   });
 
-  it('init\uff1a\u542f\u52a8\u65f6\u5bf9\u6240\u6709\u5f53\u524d\u6ca1\u6709\u8fdb\u7a0b\u7684\u8d26\u53f7\u8865\u94fe\u63a5\u5e76\u540c\u6b65 MCP\uff08\u4e0d\u53ea\u5f53\u524d\u8d26\u53f7\uff09\uff0c\u76ee\u5f55\u6ca1\u4e86\u7684\u8d26\u53f7\u4e0d\u91cd\u5efa', () => {
+  it('init\uff1a\u542f\u52a8\u65f6\u5bf9\u6240\u6709\u5f53\u524d\u6ca1\u6709\u8fdb\u7a0b\u7684\u8d26\u53f7\u8865\u94fe\u63a5\u5e76\u540c\u6b65 MCP\uff08\u4e0d\u53ea\u5f53\u524d\u8d26\u53f7\uff09\uff0c\u76ee\u5f55\u6ca1\u4e86\u7684\u8d26\u53f7\u4e0d\u91cd\u5efa', async () => {
     loginFiles(base, 'u-default', 'Main');
     writeJson(path.join(base, '.claude.json'), { oauthAccount: { accountUuid: 'u-default', displayName: 'Main' }, mcpServers: { a: { command: 'a' } } });
     const w1 = path.join(root, 'w1');
@@ -2683,7 +2684,8 @@ describe('Accounts', () => {
         sessions: {},
       },
     });
-    makeAccounts();
+    const { store } = makeAccounts();
+    await store.accountDb.directoriesReady();
     expect(readJson(path.join(w1, '.claude.json')).mcpServers).toEqual({ a: { command: 'a' } });
     expect(readJson(path.join(w2, '.claude.json')).mcpServers).toEqual({ a: { command: 'a' } });
     expect(fs.existsSync(gone)).toBe(false);
@@ -2974,7 +2976,7 @@ describe('Accounts', () => {
     const kiro = accounts.allocateKiroDir();
     writeApiConfig(kiro.dir, { baseUrl: '', apiKey: 'mock', authType: 'apiKey',
       kiro: { method: 'builderId', credentialId: 1, keyId: 2 } });
-    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro');
+    accounts.commitNewKiro(kiro.id, kiro.dir, 'Kiro', undefined, undefined, 'host');
     const db = store.accountDb;
     const reads = vi.spyOn(fs, 'readFileSync');
     const revision = db.revision;
@@ -3233,7 +3235,7 @@ describe('Accounts', () => {
     const dirW1 = path.join(root, 'w1force01');
     fs.mkdirSync(dirW1, { recursive: true });
     loginFiles(dirW1, 'u-w1', 'Work1');
-    store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'w1force01', label: 'Work1', dir: dirW1, createdAt: 100 } }]);
+    store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'claude', account: { id: 'w1force01', label: 'Work1', dir: dirW1, createdAt: 100 } }]);
     accounts.setDefaultAccount('w1force01');
     running['w1force01'] = 2;
 
@@ -3256,6 +3258,7 @@ describe('Accounts', () => {
     const readSpy = vi.spyOn(fs, 'readFileSync');
     try {
       loginFiles(base, 'u-cache-1', 'Alice');
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
       expect(accounts.isDefaultVisible()).toBe(true);
       const readsAfterFirst = readSpy.mock.calls.filter((c) => String(c[0]) === cjFile || String(c[0]) === credsFile).length;
       expect(readsAfterFirst).toBe(2);

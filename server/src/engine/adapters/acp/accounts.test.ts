@@ -40,7 +40,6 @@ it('Pi 账号投影使用引擎显示名/图标并脱敏邮箱标签，且过滤
   ];
   const pi = createPiAdapter({
     machine: 'local', accounts: async () => accounts, install: async () => install,
-    quota: async () => null,
   });
   expect((await pi.accounts())[0]).toMatchObject({
     label: 'Pi', group: 'anthropic', groupLabel: 'Pi', icon: 'pi', state: 'ready',

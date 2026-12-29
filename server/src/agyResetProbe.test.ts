@@ -10,7 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgyQuota, AgyTestResult, PriceTable } from '@cosyee/shared';
+import type { AgyTestResult } from './accounts/agy-reset-probe.js';
+import type { AgyQuota, PriceTable } from '@cosyee/shared';
 import { AccountCollector } from './accounts/account-collector.js';
 import { AgyAccounts } from './accounts/agy.js';
 import * as proxy from './proxy/runtime.js';
@@ -833,7 +834,7 @@ describe('AgyAccounts.testAccount', () => {
     const dir = path.join(agyRoot, id);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: `${id}@example.com` }));
-    store.accountDb.write([{ op: 'add', family: 'agy', account: { id, label: id, dir, createdAt: 1 } }]);
+    store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'agy', account: { id, label: id, dir, createdAt: 1 } }]);
     return dir;
   }
 
@@ -908,15 +909,16 @@ describe('AgyAccounts.testAccount', () => {
     let draining = false;
     const occupied = (id: string) => id === key.id && draining;
     const runTest = vi.fn(async () => { await gate; draining = true; return successfulTest(); });
-    const readTestQuota = vi.fn(async () => null);
-    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', runTest, readTestQuota, occupied });
+    const collect = vi.fn(async () => false);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', runTest, occupied });
+    agy.bindQuotaRunner(collect);
     const peerStore = new StateStore(path.join(tmp, 'state.json'));
     const peer = new AgyAccounts({ store: peerStore, resolveAgy: () => null, occupied });
     try {
       if (disabled) expect(acquireAccountUse(peerStore.accountDb, key, 'collection')).toBeNull();
       const pending = agy.testAccount(key.id);
       expect(runTest).toHaveBeenCalledWith(key.id, 60_000, undefined);
-      expect(readTestQuota).not.toHaveBeenCalled();
+      expect(collect).not.toHaveBeenCalled();
       expect(accountUseCount(store.accountDb, key, 'operation')).toBe(1);
       expect(accountUseCount(peerStore.accountDb, key, 'operation')).toBe(1);
       await expect(peer.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
@@ -924,7 +926,8 @@ describe('AgyAccounts.testAccount', () => {
       await expect(agy.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
       resume();
       expect(await pending).toMatchObject({ ok: true, reply: 'OK' });
-      expect(readTestQuota).toHaveBeenCalledWith(key.id);
+      if (disabled) expect(collect).not.toHaveBeenCalled();
+      else expect(collect).toHaveBeenCalledWith(key.id, store.accountDb.get(key)!.generation, false, expect.any(Function));
       await agy.waitCleanups();
       expect(accountUseCount(store.accountDb, key)).toBe(0);
       await expect(peer.remove(key.id, { force: true })).rejects.toMatchObject({ status: 409 });
@@ -948,28 +951,24 @@ describe('AgyAccounts.testAccount', () => {
     const dir = createAcc(store, key.id);
     let resume!: () => void;
     const gate = new Promise<void>(resolve => { resume = resolve; });
-    const readTestQuota = vi.fn(async () => {
-      await gate;
-      return makeQuota({ at: Date.now() });
-    });
-    const agy = new AgyAccounts({
-      store, resolveAgy: () => '/fake/agy', runTest: successfulTest, readTestQuota,
-    });
+    const collect = vi.fn(async () => { await gate; return true; });
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', runTest: successfulTest });
+    agy.bindQuotaRunner(collect);
     const db = store.accountDb;
     const revision = db.revision;
     try {
       const pending = agy.testAccount(key.id);
-      await vi.waitFor(() => expect(readTestQuota).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(collect).toHaveBeenCalledTimes(1));
       expect(accountUseCount(db, key, 'operation')).toBe(1);
       fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), JSON.stringify({ id_token_email: 'other@example.com' }));
       resume();
-      expect(await pending).toMatchObject({ ok: false, error: '测试已失效', quota: null });
+      expect(await pending).toMatchObject({ ok: false, error: '测试已失效' });
       await agy.waitCleanups();
       expect(accountUseCount(db, key)).toBe(0);
       expect(db.revision).toBe(revision);
       expect(db.get(key)?.observation).toBeUndefined();
       const entry = agy.list({ probe: false }).list[0]!;
-      expect(entry.quota).toBeNull();
+      expect(entry).not.toHaveProperty('quota');
       expect(entry.resetProbe?.lastTest).toBeUndefined();
     } finally {
       resume();
@@ -987,23 +986,27 @@ describe('AgyAccounts.testAccount', () => {
       at: 100, login: { status: 'loggedIn' }, email: 'list001@example.com', quota: makeQuota({ at: 100 }),
     } }]);
     const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
-    const list = () => agy.list({ probe: false }).list[0];
+    const probe = vi.spyOn(agy['resetProbe'], 'statusOf');
+    const list = () => {
+      expect(agy.list({ probe: false }).list[0]).not.toHaveProperty('quota');
+      return probe.mock.lastCall?.[2]?.snapshot;
+    };
     fs.utimesSync(file, 100, 100);
     const read = vi.spyOn(fs, 'readFileSync');
     const get = vi.spyOn(db, 'get');
     try {
-      expect(list().quota).toBeTruthy();
+      expect(list()).toBeTruthy();
       expect(read.mock.calls.filter(([p]) => p === file)).toHaveLength(1);
       expect(get).not.toHaveBeenCalled();
       fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list002@example.com' }));
       fs.utimesSync(file, 100, 100);
-      expect(list().quota).toBeNull();
+      expect(list()).toBeNull();
       fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list001@example.com' }));
-      expect(list().quota).toBeTruthy();
+      expect(list()).toBeTruthy();
       fs.writeFileSync(file, JSON.stringify({ id_token_email: 'list001@example.com', logged_out: true }));
-      expect(list().quota).toBeNull();
+      expect(list()).toBeNull();
       fs.unlinkSync(file);
-      expect(list().quota).toBeNull();
+      expect(list()).toBeNull();
     } finally { get.mockRestore(); read.mockRestore(); agy.dispose(); }
   });
 
@@ -1019,7 +1022,7 @@ describe('AgyAccounts.testAccount', () => {
     if (mode === '停用') store.setAccountDisabled('agy', key.id, true);
     expect(db.get(key)?.observation?.quota.value).toBeTruthy();
     const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy' });
-    try { expect(agy.list({ probe: false }).list[0].quota).toBeFalsy(); } finally { agy.dispose(); }
+    try { expect(agy['observedQuota'](key.id)).toBeFalsy(); } finally { agy.dispose(); }
   });
 
   it('同代完整采集后凭据丢失身份字段，不再展示此前身份的额度', async () => {
@@ -1030,9 +1033,9 @@ describe('AgyAccounts.testAccount', () => {
       probeStatus: async () => ({ email: null, quota: makeQuota({ at: Date.now() }) }) });
     try {
       expect(await agy.refreshSnapshot(id, 1, new AbortController().signal)).toBe(true);
-      expect(agy.list({ probe: false }).list[0].quota).toBeTruthy();
+      expect(agy['observedQuota'](id)).toBeTruthy();
       fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), '{}');
-      expect(agy.list({ probe: false }).list[0].quota).toBeFalsy();
+      expect(agy['observedQuota'](id)).toBeFalsy();
     } finally { agy.dispose(); }
   });
 
@@ -1049,7 +1052,7 @@ describe('AgyAccounts.testAccount', () => {
       for (let i = 0; i < 400; i++) {
         const original = i % 2 === 0;
         fs.writeFileSync(file, JSON.stringify({ id_token_email: original ? 'race001@example.com' : 'race002@example.com' }));
-        expect(!!agy.list({ probe: false }).list[0].quota).toBe(original);
+        expect(!!agy['observedQuota'](key.id)).toBe(original);
       }
     } finally { agy.dispose(); }
   });
@@ -1098,7 +1101,11 @@ describe('AgyAccounts.testAccount', () => {
     const original = fs.readFileSync;
     const read = vi.spyOn(fs, 'readFileSync');
     const reads = () => read.mock.calls.filter(([p]) => p === file).length;
-    const shown = () => !!agy.list({ probe: false }).list[0].quota;
+    const probe = vi.spyOn(agy['resetProbe'], 'statusOf');
+    const shown = () => {
+      agy.list({ probe: false });
+      return !!probe.mock.lastCall?.[2]?.snapshot;
+    };
     try {
       // 修改时间早已过去，但变更时间就在刚才，不能算稳定。
       expect([shown(), shown(), reads()]).toEqual([true, true, 2]);
@@ -1303,11 +1310,11 @@ describe('AgyAccounts.testAccount', () => {
     const proc = new FakeAcpProc({ dir, sid });
     const spawnProbe = vi.fn(() => proc as unknown as ChildProcess);
     const runTest = vi.fn(successfulTest);
-    const readTestQuota = vi.fn(async () => makeQuota({ at, h5ResetsAt: at + FIVE_HOURS_MS }));
+    let live = true;
     const agy = new AgyAccounts({
-      store, resolveAgy: () => '/fake/agy', spawnProbe, runTest, readTestQuota, livePids: () => [42],
+      store, resolveAgy: () => '/fake/agy', spawnProbe, runTest, livePids: () => [42],
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
-      probeStatus: async (_dir, pid) => pid === 42 ? null : ({ email: null, quota: makeQuota({ at: clock.nowMs, h5ResetsAt: at + FIVE_HOURS_MS }) }),
+      probeStatus: async (_dir, pid) => pid === 42 && !live ? null : ({ email: null, quota: makeQuota({ at: clock.nowMs, h5ResetsAt: at + FIVE_HOURS_MS }) }),
     });
     const collected = vi.fn();
     agy.bindQuotaRunner((id, generation, manual, run) => {
@@ -1333,7 +1340,8 @@ describe('AgyAccounts.testAccount', () => {
       expect(checking.quota.fetchedAt).toBe(at);
       expect(db.get(other)?.observation).toBeUndefined();
       expect(runTest).toHaveBeenCalledTimes(1);
-      expect(readTestQuota).toHaveBeenCalledWith(key.id);
+      expect(collected).toHaveBeenCalledWith(key.id, db.get(key)!.generation, false);
+      live = false;
       expect(spawnProbe).not.toHaveBeenCalled();
       expect(list).not.toHaveBeenCalled();
       expect(snapshot).not.toHaveBeenCalled();
@@ -1346,7 +1354,7 @@ describe('AgyAccounts.testAccount', () => {
       await vi.waitFor(() => expect(db.get(key)?.observation?.resetProbe).toMatchObject({
         state: 'idle', lastRun: { ok: true },
       }));
-      expect(collected.mock.calls).toEqual([[key.id, db.get(key)!.generation, false]]);
+      expect(collected.mock.calls).toEqual(Array(2).fill([key.id, db.get(key)!.generation, false]));
       expect(db.get(key)?.observation?.quota.fullAt).toBe(clock.nowMs);
       expect(spawnProbe).toHaveBeenCalledTimes(1);
       expect(proc.killed).toBe(true);
@@ -1451,14 +1459,15 @@ describe('AgyAccounts.testAccount', () => {
     const clock = new FakeClock();
     let resume!: () => void;
     const gate = new Promise<void>(resolve => { resume = resolve; });
-    const readTestQuota = vi.fn(async () => { await gate; return makeQuota({ at: clock.nowMs }); });
+    const collect = vi.fn(async () => { await gate; return true; });
     const agy = new AgyAccounts({
-      store, resolveAgy: () => '/fake/agy', runTest: successfulTest, readTestQuota,
+      store, resolveAgy: () => '/fake/agy', runTest: successfulTest,
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
+    agy.bindQuotaRunner(collect);
     try {
       agy.runResetProbe(key.id);
-      await vi.waitFor(() => expect(readTestQuota).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(collect).toHaveBeenCalledTimes(1));
       expect(db.get(key)?.observation?.resetProbe?.state).toBe('sending');
       store.setAccountDisabled('agy', key.id, true);
       expect(() => agy.runResetProbe(key.id)).toThrow();
@@ -1483,14 +1492,15 @@ describe('AgyAccounts.testAccount', () => {
     let resume!: () => void;
     const gate = new Promise<void>(resolve => { resume = resolve; });
     const runTest = vi.fn(successfulTest);
-    const readTestQuota = vi.fn(async () => makeQuota({ at: clock.nowMs, h5Percent: 15 }));
+    let first = true;
     const spawnProbe = vi.fn((): ChildProcess => { throw new Error('unexpected probe'); });
     const probeStatus = vi.fn(async (_dir: string, pid: number | undefined) => {
-      if (pid === 42) await gate;
+      if (pid === 42 && !first) await gate;
+      first = false;
       return { email: null, quota: makeQuota({ at: clock.nowMs, h5Percent: 75 }) };
     });
     const agy = new AgyAccounts({
-      store, resolveAgy: () => '/fake/agy', runTest, readTestQuota, spawnProbe, probeStatus, livePids: () => [42],
+      store, resolveAgy: () => '/fake/agy', runTest, spawnProbe, probeStatus, livePids: () => [42],
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
     agy.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
@@ -1507,8 +1517,7 @@ describe('AgyAccounts.testAccount', () => {
       resume();
       await vi.waitFor(() => expect(accountUseCount(db, key)).toBe(0));
       expect(runTest).toHaveBeenCalledTimes(1);
-      expect(readTestQuota).toHaveBeenCalledTimes(1);
-      expect(probeStatus).toHaveBeenCalledTimes(1);
+      expect(probeStatus).toHaveBeenCalledTimes(2);
       expect(probeStatus.mock.calls[0]?.[1]).toBe(42);
       expect(spawnProbe).not.toHaveBeenCalled();
       expect(db.revision).toBe(revision);
@@ -1619,28 +1628,28 @@ describe('AgyAccounts.testAccount', () => {
     createAcc(store, 'acc001');
     store.setAccountDisabled('agy', 'acc001', true);
     const longReply = 'OK ' + 'x'.repeat(250);
-    const quota = makeQuota({ at: 1_700_000_000_000, h5ResetsAt: 1_700_010_000_000, h5Percent: 12 });
 
     const run = vi.fn(async () => ({ text: longReply }));
     const { runTest, create, dispose } = fakeEngine(run);
-    const readTestQuota = vi.fn(async () => quota);
-    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', runTest, readTestQuota });
+    const collect = vi.fn(async () => false);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', runTest });
+    agy.bindQuotaRunner(collect);
 
     const [r1, r2] = await Promise.all([agy.testAccount('acc001'), agy.testAccount('acc001')]);
     expect(runTest.mock.calls).toEqual([['acc001', 60_000, undefined]]);
-    expect(readTestQuota.mock.calls).toEqual([['acc001']]);
+    expect(collect).not.toHaveBeenCalled();
     expect(r1).toEqual(r2);
     expect(r1.ok).toBe(true);
     expect(r1.model).toBe('gemini-4-hydrogen-low');
     expect(r1.reply).toBe(longReply.slice(0, 200));
-    expect(r1.quota).toEqual(quota);
+    expect(r1).not.toHaveProperty('quota');
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ backend: 'agy', model: r1.model }), expect.objectContaining({ rawMessage: true }));
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ text: AGY_TEST_PROMPT }));
     expect(dispose).toHaveBeenCalledTimes(1);
 
     // 停用诊断不写当前值，重新启用也不能从管理器复活它。
     store.setAccountDisabled('agy', 'acc001', false);
-    expect(agy.list({ probe: false }).list[0]?.quota).toBeNull();
+    expect(agy['observedQuota']('acc001')).toBeNull();
 
     expect(accountUseCount(store.accountDb, { family: 'agy', id: 'acc001' })).toBe(0);
     agy.dispose();
@@ -1659,8 +1668,9 @@ describe('AgyAccounts.testAccount', () => {
       if (error) throw error;
       return { text };
     });
-    const readTestQuota = vi.fn(async () => null);
-    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', testTimeoutMs: 60, runTest, readTestQuota });
+    const collect = vi.fn(async () => false);
+    const agy = new AgyAccounts({ store, resolveAgy: () => '/fake/agy', testTimeoutMs: 60, runTest });
+    agy.bindQuotaRunner(collect);
 
     expect(await agy.testAccount('acc002')).toMatchObject({ ok: false, error: '账号额度已用尽' });
     expect(dispose).toHaveBeenCalledTimes(1);
@@ -1669,7 +1679,7 @@ describe('AgyAccounts.testAccount', () => {
     expect(await agy.testAccount('acc002')).toMatchObject({ ok: false, error: '连通性测试超时' });
     expect(runTest).toHaveBeenLastCalledWith('acc002', 60, undefined);
     expect(dispose).toHaveBeenCalledTimes(3);
-    expect(readTestQuota).not.toHaveBeenCalled();
+    expect(collect).not.toHaveBeenCalled();
     expect(accountUseCount(store.accountDb, { family: 'agy', id: 'acc002' })).toBe(0);
     await agy.waitCleanups();
     agy.dispose();

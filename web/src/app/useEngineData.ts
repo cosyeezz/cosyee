@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { isMainEngineId, isSafeEffortValue, normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type ModelListItem } from '@cosyee/shared';
-import { displayWindows, meterInfo, type QuotaWindow } from '../ui/sidebar/AccountQuota';
+import { quotaAdviceUntil, isMainEngineId, isSafeEffortValue, normalizeEffortId, normalizeEffortList, type AccountList, type AccountSnapshot, type ModelListItem } from '@cosyee/shared';
+import { displayWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
 import type { AvailQuota } from '../ui/header/accountAvail';
 import { claudeUsable } from '../ui/sidebar/accountParts';
 import { usePiModelVersions } from '../core/piModelVersions';
@@ -86,12 +86,11 @@ const orNull = (windows: QuotaWindow[]) => (windows.length ? windows : null);
 
 function selectable(row: AccountSnapshot['rows'][number]) {
   const q = row.unifiedQuota;
-  // 仅按来源状态筛选；重置时间由 accountAvail 用本次推荐/渲染的时钟复核。
-  const ws = displayWindows(q).filter(w => {
-    const sample = w.kind === 'credit' && 'credits' in row ? row.credits : row.quota;
-    // 有窗口到点时整行是 resetPending，其余窗口仍然有效。
-    return (sample.status === 'ok' || sample.status === 'resetPending') && !w.unavailableReason;
-  });
+  const adviceUntil = 'credits' in row ? quotaAdviceUntil(row.credits, true) : quotaAdviceUntil(row.quota);
+  const ws: QuotaWindow[] = [];
+  for (const w of displayWindows(q)) {
+    if (adviceUntil !== null && !w.unavailableReason) ws.push({ ...w, adviceUntil });
+  }
   if (!q.windows.some(w => w.kind === 'credit')) return orNull(ws);
   const brief = ws.find(w => w.key.startsWith('cr:') && w.label === '今日') ?? ws.find(w => w.key === 'cr:total');
   return orNull([...(brief ? [brief] : []), ...ws.filter(w => w.key.startsWith('cb:'))]);
@@ -142,10 +141,7 @@ function claudeList(snapshot: AccountSnapshot, lists: Lists): EngineAccountList 
     if (row.codebuddy) {
       const q = unified.get(row.codebuddy.accountId);
       quotas[row.id] = q ? selectable(q) : null;
-    } else if (row.quota.status === 'ok' || row.quota.status === 'resetPending') {
-      quotas[row.id] = row.unifiedQuota.family === row.family && !row.unifiedQuota.windows.length
-        ? meterInfo(row.unifiedQuota) : selectable(row);
-    } else quotas[row.id] = null;
+    } else quotas[row.id] = selectable(row);
   }
   // 虚拟机里登录的 Kiro 账号只能用官方命令行，不能给 Claude 会话用
   const list = lists.claude.list.filter(a => !a.kiro?.vm);

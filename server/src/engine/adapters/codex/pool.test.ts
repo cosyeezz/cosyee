@@ -9,7 +9,12 @@ import { StartAttempt, trackStartSpawn } from '../../runtime/startAttempt.js';
 import { Bridge } from './common/resources.js';
 import { Slots, waitFor, type Json, type Waiter } from './common/rpc.js';
 import { createCodexDriver } from './driver.js';
-import { CodexPool, textConfig } from './pool.js';
+import { CodexPool, limits, textConfig } from './pool.js';
+
+it('Codex 限额读取保留无百分比的明确拒绝', () => {
+  expect(limits({ rateLimits: { primary: { severity: 'rejected' } } }))
+    .toMatchObject([{ id: 'codex.primary', rejected: true, usedPercent: null }]);
+});
 
 // 只替换进程的两条管道，启动保护、RPC 分派、线程监听和进程池都走实际实现。
 function worker(pid: number, hold: Set<string>, args: readonly string[], userAgent: () => string | undefined, signal?: AbortSignal) {

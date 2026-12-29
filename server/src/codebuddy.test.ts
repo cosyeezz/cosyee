@@ -1,6 +1,7 @@
 import { type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import { quotaBinding } from './accounts/quota-binding.js';
 import { fault } from './engine/contract.js';
 import os from 'node:os';
 import path from 'node:path';
@@ -355,8 +356,8 @@ describe('CodeBuddyAccounts', () => {
     const host = path.join(tmp, 'local001');
     for (const file of [credFileIn(dir), credFileIn(host), local]) writeCred(file);
     store.accountDb.write([
-      { op: 'add', family: 'codebuddy', place: 'host', account: { id: 'local001', dir: host, createdAt: 1, label: '' } },
-      { op: 'add', family: 'codebuddy', place: 'vm', account: { id: 'guest001', dir, createdAt: 2, label: '' } },
+      { op: 'add', family: 'codebuddy', place: 'host', directoryPlace: 'host', account: { id: 'local001', dir: host, createdAt: 1, label: '' } },
+      { op: 'add', family: 'codebuddy', place: 'vm', directoryPlace: 'vm', account: { id: 'guest001', dir, createdAt: 2, label: '' } },
       { op: 'active', family: 'codebuddy', id: 'local001' },
     ]);
     expect(acc.activeId()).toBe('guest001');
@@ -393,7 +394,7 @@ describe('CodeBuddyAccounts', () => {
   function registerGuest(store: StateStore, dir: string) {
     const id = path.basename(dir);
     writeCred(credFileIn(dir));
-    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: 'vm', account: {
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: 'vm', directoryPlace: 'vm', account: {
       id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')!,
     } }]);
     return id;
@@ -479,7 +480,7 @@ describe('CodeBuddyAccounts', () => {
     const { store, acc, changed } = await setup({ vmRunning: () => true, vmProbe: guest });
     const db = store.accountDb;
     writeCred(credFileIn(dir), { nickname: '' });
-    db.write([{ op: 'add', family: key.family, place: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    db.write([{ op: 'add', family: key.family, place: 'vm', directoryPlace: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
     const before = db.get(key)!;
     guest.mockImplementationOnce(async () => {
       if (reason.startsWith('换代')) db.write([{ op: 'invalidate', key }]);
@@ -500,7 +501,7 @@ describe('CodeBuddyAccounts', () => {
     expect(changed).not.toHaveBeenCalled();
     expect(result).toBe(false);
     expect(db.get(key)).toEqual({ ...before, generation: before.generation + Number(reason.startsWith('换代')),
-      place: reason.startsWith('换位置') ? 'host' : 'vm' });
+      ...(reason.startsWith('换位置') ? { place: 'host', directoryPlace: 'vm' } : { place: 'vm' }) });
     if (reason.startsWith('换位置')) db.setPlace(key, 'vm');
     const refresh = vi.spyOn(acc, 'triggerRefresh');
     acc.list();
@@ -527,7 +528,7 @@ describe('CodeBuddyAccounts', () => {
     const id = 'guest001', dir = path.join(isolatedAccountsRoot('codebuddy'), id);
     writeCred(credFileIn(dir), { nickname: '' });
     const key = { family: 'codebuddy', id } as const;
-    store.accountDb.write([{ op: 'add', family: key.family, place: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    store.accountDb.write([{ op: 'add', family: key.family, place: 'vm', directoryPlace: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
     await acc.triggerRefresh(id);
     const old = store.accountDb.get(key)?.observation;
     expect(old?.login.status).toBe('loggedIn');
@@ -614,7 +615,8 @@ describe('CodeBuddyAccounts', () => {
 
     const list = acc.list();
     expect(list.localImport.added).toBe(true);
-    expect(list.list[0]).toMatchObject({ id, label: '工作', nickname: '小明', plan: '个人版', loggedIn: true, active: true, source: 'importLocal', quota: [] });
+    expect(list.list[0]).toMatchObject({ id, label: '工作', nickname: '小明', plan: '个人版', loggedIn: true, active: true, source: 'importLocal' });
+    expect(list.list[0]).not.toHaveProperty('quota');
     expect(JSON.stringify(list)).not.toContain(SECRET);
     expect(acc.activeAccount()).toEqual({ id, dir: a.dir, label: '工作', generation: 1 });
 
@@ -816,35 +818,64 @@ describe('CodeBuddyAccounts', () => {
     await until(() => (fs.existsSync(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!) ? fs.readdirSync(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!).length === 0 : true));
   });
 
-  it('额度观测持久化：落盘只含观测、重启读回并丢弃过期项、同模型较新者覆盖', async () => {
+  it('额度只写账号库：旧文件不读不改，重启丢弃过期项、同模型较新者覆盖', async () => {
     const quotaFile = path.join(tmp, 'codebuddy-quota.json');
     let now = 1_000_000;
-    const { acc, local, store } = await setup({ quotaFile, now: () => now });
+    const old = JSON.stringify({ old: [] });
+    fs.writeFileSync(quotaFile, old);
+    const read = vi.spyOn(fs, 'readFileSync');
+    const { acc, local, store } = await setup({ now: () => now });
     writeCred(local);
     const a1 = await flows.add({ method: 'importLocal' });
     acc.noteQuota(a1!, { model: 'm-live', percent: 40, resetAt: 5_000_000 });
     acc.noteQuota(a1!, { model: 'm-soon', percent: 90, resetAt: 2_000_000 });
     now = 1_500_000;
     acc.noteQuota(a1!, { model: 'm-live', percent: 55, resetAt: 5_000_000 });
-    const saved = JSON.parse(fs.readFileSync(quotaFile, 'utf8'));
-    expect(Object.keys(saved)).toEqual([a1]);
-    expect(saved[a1!].find((q: any) => q.model === 'm-live')).toEqual({ model: 'm-live', percent: 55, resetAt: 5_000_000, at: 1_500_000 });
+    const saved = store.accountDb.get({ family: 'codebuddy', id: a1 })!.observation!.quota.value;
+    expect(saved).toContainEqual({ model: 'm-live', percent: 55, resetAt: 5_000_000, at: 1_500_000 });
     expect(JSON.stringify(saved)).not.toContain(SECRET);
 
     // 重启：m-soon 在 now=2_500_000 时已过期，不读回、也不输出
     now = 2_500_000;
-    const again = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => 'C:\\codebuddy.js', localCredFile: () => local, quotaFile, now: () => now });
+    const again = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => 'C:\\codebuddy.js', localCredFile: () => local, now: () => now });
     cleanups.push(() => again.dispose());
-    expect(again.list({ probe: false }).list.find((x) => x.id === a1)?.quota?.map((q) => q.model)).toEqual(['m-live']);
+    expect(again['quotaOf'](store.accountDb.get({ family: 'codebuddy', id: a1 })!).map((q) => q.model)).toEqual(['m-live']);
     // 运行中过期也不再输出
     now = 6_000_000;
-    expect(again.list({ probe: false }).list.find((x) => x.id === a1)?.quota).toEqual([]);
+    expect(again['quotaOf'](store.accountDb.get({ family: 'codebuddy', id: a1 })!)).toEqual([]);
+    await again.remove(a1);
+    expect(read.mock.calls.some(([file]) => file === quotaFile)).toBe(false);
+    read.mockRestore();
+    expect(fs.readFileSync(quotaFile, 'utf8')).toBe(old);
+  });
+
+  it('手动刷新不借用在途登录探测，积分切片可入库；失败保留成功时间，模型事件不清失败', async () => {
+    let now = Date.now();
+    const collectBalance = vi.fn(async () => true);
+    const { acc, store, local } = await setup({ now: () => now, collectBalance });
+    writeCred(local);
+    const id = await flows.add({ method: 'importLocal' });
+    const key = { family: 'codebuddy' as const, id };
+    const signal = new AbortController().signal;
+    now++;
+    const login = acc.triggerRefresh(id);
+    const result = acc.refreshSnapshot(id, 1, signal, true);
+    await login;
+    expect(await result).toBe(true);
+    expect(collectBalance).toHaveBeenCalledWith(id, 1, signal, true);
+    const at = ++now;
+    expect(acc.observeBalance(id, 1, at, { at, credits: 9, groups: [
+      { kind: 'slice:test', name: '今日切片额度', total: 10, used: 1, remain: 9 },
+    ] }, quotaBinding(store.accountDb.get(key)!))).toBe(true);
+    expect(acc.observeBalance(id, 1, ++now)).toBe(true);
+    acc.noteQuota(id, { model: 'new', percent: 0, resetAt: null }, 1);
+    expect(store.accountDb.get(key)?.observation?.credits).toMatchObject({ status: 'failed', fetchedAt: at, value: { credits: 9 } });
   });
 
   it('重开只恢复当前 SQL 额度，旧文件不重新采样，积分使用原采样时间', async () => {
     let now = Date.now();
     const quotaFile = path.join(tmp, 'quota-reopen.json');
-    const { acc, store, local } = await setup({ quotaFile, now: () => now });
+    const { acc, store, local } = await setup({ now: () => now });
     writeCred(local);
     const id = await flows.add({ method: 'importLocal' });
     const key = { family: 'codebuddy' as const, id };
@@ -853,11 +884,12 @@ describe('CodeBuddyAccounts', () => {
     acc.noteQuota(id, { model: 'current', percent: 33, resetAt: null }, 1);
     const original = db.get(key)!.observation!.quota;
     const at = ++now;
-    const creditsOf = vi.fn(() => ({ at, credits: 12, groups: [] }));
+    expect(acc.observeBalance(id, 1, at, { at, credits: 12, groups: [] }, 'previous')).toBe(false);
+    expect(acc.observeBalance(id, 1, at, { at, credits: 12, groups: [] }, quotaBinding(db.get(key)!))).toBe(true);
     const reopen = () => {
       fs.writeFileSync(quotaFile, JSON.stringify({ [id]: [{ model: 'old', percent: 99, resetAt: null, at: at - 100 }] }));
       const manager = new CodeBuddyAccounts({
-        store, quotaFile, now: () => now, creditsOf, localCredFile: () => local,
+        store, now: () => now, localCredFile: () => local,
         resolveCodeBuddy: () => 'mock', spawnAcp: userInfoAcp([]),
       });
       cleanups.push(() => manager.dispose());
@@ -866,18 +898,20 @@ describe('CodeBuddyAccounts', () => {
     now += 100;
     const first = reopen();
     const signal = new AbortController().signal;
-    expect(first.list({ probe: false }).list[0]?.quota).toEqual(original.value);
-    expect(creditsOf).not.toHaveBeenCalled();
+    expect(first['quotaOf'](db.get(key)!)).toEqual(original.value);
     expect(await first.refreshSnapshot(id, 1, signal)).toBe(true);
     expect(db.get(key)?.observation?.quota).toEqual(original);
     expect(db.get(key)?.observation?.credits).toMatchObject({ checkedAt: at, fetchedAt: at, value: { credits: 12 } });
-    expect(first.list({ probe: false }).list[0]?.credits?.at).toBe(at);
-    expect(creditsOf).toHaveBeenCalledTimes(1);
+    expect(first.list({ probe: false }).list[0]).not.toHaveProperty('credits');
+    expect(db.get(key)?.observation?.credits?.value?.at).toBe(at);
+    expect(first.observeBalance(id, 1, ++now)).toBe(true);
+    first.noteQuota(id, { model: 'current', percent: 44, resetAt: null }, 1);
+    expect(db.get(key)?.observation?.credits).toMatchObject({ status: 'failed', fetchedAt: at, value: { credits: 12 } });
     now++;
     expect(await flows.add({ method: 'importLocal', accountId: id })).toBe(id);
     now++;
     const second = reopen();
-    expect(second.list({ probe: false }).list[0]?.quota).toEqual([]);
+    expect(second.list({ probe: false }).list[0]).not.toHaveProperty('quota');
     expect(await second.refreshSnapshot(id, 2, signal)).toBe(true);
     expect(db.get(key)?.observation).toMatchObject({ quota: { value: null, checkedAt: null }, credits: { value: null } });
   });
@@ -885,7 +919,7 @@ describe('CodeBuddyAccounts', () => {
   it('transcript 回填：每个模型取最新非空 quota，跳过 null / 过期项，并入后持久化并推 onChanged', async () => {
     const quotaFile = path.join(tmp, 'codebuddy-quota.json');
     const now = Date.now();
-    const { acc, local, store, changed } = await setup({ quotaFile });
+    const { acc, local, store, changed } = await setup();
     writeCred(local);
     const a1 = await flows.add({ method: 'importLocal' });
     const dir = store.state.codebuddyAccounts.list.find((x) => x.id === a1)!.dir;
@@ -912,12 +946,14 @@ describe('CodeBuddyAccounts', () => {
 
     changed.mockClear();
     acc.list();
-    await until(() => acc.list().list.find((x) => x.id === a1)?.quota?.length === 2);
-    const quota = acc.list().list.find((x) => x.id === a1)!.quota!;
+    acc.list();
+    const models = () => acc['quotaOf'](store.accountDb.get({ family: 'codebuddy', id: a1 })!);
+    await until(() => models().length === 2);
+    const quota = models();
     expect(quota.map((q) => [q.model, q.percent]).sort()).toEqual([['ds-flash', 20], ['hy4-flash', 5]]);
     expect(quota.find((q) => q.model === 'ds-flash')).toMatchObject({ resetAt: Math.floor((now + 3_600_000) / 1000) * 1000, at: now - 3000 });
     await until(() => changed.mock.calls.length > 0);
-    expect(Object.keys(JSON.parse(fs.readFileSync(quotaFile, 'utf8')))).toEqual([a1]);
+    expect(fs.existsSync(quotaFile)).toBe(false);
   });
 
   it('额度观测、切换、改名、执行中不能移除、移除保留目录和凭据', async () => {
@@ -934,7 +970,7 @@ describe('CodeBuddyAccounts', () => {
     expect(changed).toHaveBeenCalledTimes(1);
     acc.noteQuota(a1!, { model: 'hy4-flash', percent: 20, resetAt: null });
     expect(changed).toHaveBeenCalledTimes(1);
-    expect(acc.list().list.find((x) => x.id === a1)?.quota).toMatchObject([{ model: 'hy4-flash', percent: 20 }]);
+    expect(acc['quotaOf'](store.accountDb.get({ family: 'codebuddy', id: a1 })!)).toMatchObject([{ model: 'hy4-flash', percent: 20 }]);
     acc.noteQuota('nope', { model: 'm', percent: 1, resetAt: null });
 
     await acc.switchTo(a2!);
@@ -961,7 +997,7 @@ describe('CodeBuddyAccounts', () => {
     // 模拟旧数据里的重复条目
     const dup = path.join(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!, 'dup0000001');
     writeCred(credFileIn(dup));
-    store.accountDb.write([{ op: 'add', family: 'codebuddy', account: {
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', directoryPlace: 'host', account: {
       id: 'dup0000001', label: '', dir: dup, createdAt: Date.now() + 1000,
     } }]);
     expect(acc.list().duplicates).toBe(1);
@@ -1000,7 +1036,7 @@ describe('CodeBuddyAccounts', () => {
     let finishCredits!: (value: boolean) => void;
     let finishScan!: () => void;
     const refreshCredits = vi.fn(() => new Promise<boolean>((resolve) => { finishCredits = resolve; }));
-    const { acc, store, local, changed } = await setup({ refreshCredits });
+    const { acc, store, local, changed } = await setup({ collectBalance: refreshCredits });
     const db = store.accountDb;
     writeCred(local);
     const id = await flows.add({ method: 'importLocal' });
@@ -1013,7 +1049,9 @@ describe('CodeBuddyAccounts', () => {
       expect(refreshCredits).not.toHaveBeenCalled();
       expect(accountUseCount(db, key)).toBe(0);
       acc.list();
-      await until(() => accountUseCount(db, key, 'collection') === 2);
+      expect(refreshCredits).not.toHaveBeenCalled();
+      const probe = acc.refreshSnapshot(id, 1, new AbortController().signal, true);
+      await until(() => refreshCredits.mock.calls.length === 1 && accountUseCount(db, key, 'collection') === 2);
       expect(scan).toHaveBeenCalledTimes(1);
       expect(refreshCredits).toHaveBeenCalledTimes(1);
       await acc.remove(id);
@@ -1025,6 +1063,8 @@ describe('CodeBuddyAccounts', () => {
       await until(() => accountUseCount(db, key) === 1);
       await expect(purge({ ...key, confirm: 'purge' })).rejects.toThrow(/占用/);
       finishCredits(true);
+      await probe;
+      expect(acc.observeBalance(id, 1, Date.now(), { at: Date.now(), credits: 12, groups: [] })).toBe(false);
       await until(() => accountUseCount(db, key) === 0);
       expect(db.revision).toBe(revision);
       expect(changed).not.toHaveBeenCalled();
@@ -1037,11 +1077,9 @@ describe('CodeBuddyAccounts', () => {
 
   it('同大小同时间外部换人，在途本地观察、额度回填和后台积分都不能落地', async () => {
     let now = Date.now();
-    let finishCredits!: () => void;
     let finishScan!: () => void;
-    const creditsOf = vi.fn(() => ({ credits: 19, groups: [], at: now }));
-    const refreshCredits = vi.fn(() => new Promise<boolean>(resolve => { finishCredits = () => resolve(true); }));
-    const { acc, store, local, changed } = await setup({ now: () => now, creditsOf, refreshCredits });
+    const collectBalance = vi.fn(async () => true);
+    const { acc, store, local, changed } = await setup({ now: () => now, collectBalance });
     writeCred(local);
     const id = await flows.add({ method: 'importLocal' });
     const db = store.accountDb;
@@ -1059,22 +1097,20 @@ describe('CodeBuddyAccounts', () => {
       const observation = acc.observeLocalLogin(id, 1, new AbortController().signal);
       acc.list();
       expect(scan).toHaveBeenCalledTimes(1);
-      expect(refreshCredits).toHaveBeenCalledTimes(1);
+      expect(collectBalance).not.toHaveBeenCalled();
       writeCred(file, { uid: 'uid-2' });
       fs.utimesSync(file, time, time);
       expect(fs.statSync(file)).toMatchObject({ size: original.size, mtimeMs: original.mtimeMs });
-      finishCredits();
+      expect(acc.observeBalance(id, 1, now, { at: now, credits: 19, groups: [] })).toBe(false);
       finishScan();
       await observation;
       await until(() => accountUseCount(db, key) === 0);
       expect(acc.verifySource(id)).toBe(false);
-      expect(acc.list().list[0]).toMatchObject({ loggedIn: false, nickname: null, quota: [] });
-      expect(refreshCredits).toHaveBeenCalledTimes(1);
-      expect(creditsOf).not.toHaveBeenCalled();
+      expect(acc.list().list[0]).toMatchObject({ loggedIn: false, nickname: null });
+      expect(collectBalance).not.toHaveBeenCalled();
       expect(db.revision).toBe(revision);
       expect(changed).not.toHaveBeenCalled();
     } finally {
-      finishCredits?.();
       finishScan?.();
       scan.mockRestore();
     }
@@ -1083,7 +1119,7 @@ describe('CodeBuddyAccounts', () => {
   it('只读列表、写操作不触发探测、积分刷新或 transcript 回填，单账号刷新不登录', async () => {
     let now = Date.now();
     const refreshCredits = vi.fn(async () => true);
-    const { acc, store, local, envs } = await setup({ refreshCredits, now: () => now });
+    const { acc, store, local, envs } = await setup({ collectBalance: refreshCredits, now: () => now });
     const scan = vi.spyOn(acc, 'backfillQuota');
     writeCred(local);
     const id = await flows.add({ method: 'importLocal' });
@@ -1154,9 +1190,9 @@ describe('CodeBuddyAccounts', () => {
     const original = fs.readFileSync(file);
     const api = { kind: 'codebuddy' as const, codebuddyAccountId: id, tag: 'custom' as const };
     db.write([
-      { op: 'add', family: key.family, account: { id, dir, label: '', createdAt: 1,
+      { op: 'add', directoryPlace: 'host', family: key.family, account: { id, dir, label: '', createdAt: 1,
         ...(method === 'browser' && { identityHash: hashUid(uid)! }) } },
-      { op: 'add', family: main.family, account: { id: main.id, label: '', dir: path.join(tmp, main.id), createdAt: 2 }, api },
+      { op: 'add', directoryPlace: 'host', family: main.family, account: { id: main.id, label: '', dir: path.join(tmp, main.id), createdAt: 2 }, api },
     ]);
     const retry = async () => {
       writeCred(local, { uid, nickname: 'updated' });
@@ -1195,8 +1231,8 @@ describe('CodeBuddyAccounts', () => {
   it.each(['free', 'bound', 'tombstone'])('本地 UID 更换 %s 隔离旧额度，已引用源始终保留原身份', async (kind) => {
     let now = Date.now();
     const quotaFile = path.join(tmp, 'quota.json');
-    const creditsOf = vi.fn(() => ({ at: now - 1, credits: 12, groups: [] }));
-    const { acc, local, store, envs } = await setup({ quotaFile, now: () => now, creditsOf });
+    const collectBalance = vi.fn(async () => true);
+    const { acc, local, store, envs } = await setup({ now: () => now, collectBalance });
     const db = store.accountDb;
     writeCred(local);
     const id = await flows.add({ method: 'importLocal' });
@@ -1204,7 +1240,7 @@ describe('CodeBuddyAccounts', () => {
     const file = credFileIn(db.get(key)!.dir!);
     const main = { family: 'claude' as const, id: 'boundmain' };
     if (kind !== 'free') {
-      db.write([{ op: 'add', family: main.family,
+      db.write([{ op: 'add', directoryPlace: 'host', family: main.family,
         account: { id: main.id, label: '', createdAt: now, dir: path.join(tmp, main.id) },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } }]);
       if (kind === 'tombstone') db.write([{ op: 'remove', key: main, at: now }]);
@@ -1228,9 +1264,10 @@ describe('CodeBuddyAccounts', () => {
     const bytes = fs.readFileSync(file);
     expect(acc.verifySource(id)).toBe(false);
     const conflicted = acc.list({ probe: false }).list[0]!;
-    expect(conflicted).toMatchObject({ loggedIn: false, nickname: null, plan: null, quota: [] });
-    expect(conflicted.credits).toBeUndefined();
-    expect(creditsOf).not.toHaveBeenCalled();
+    expect(conflicted).toMatchObject({ loggedIn: false, nickname: null, plan: null });
+    expect(conflicted).not.toHaveProperty('quota');
+    expect(conflicted).not.toHaveProperty('credits');
+    expect(collectBalance).not.toHaveBeenCalled();
     expect(await acc.refreshSnapshot(id, 1, new AbortController().signal)).toBe(false);
     expect(db.get(key)).toEqual(original);
     const late = observe(1);
@@ -1245,10 +1282,10 @@ describe('CodeBuddyAccounts', () => {
         quota: { value: null }, credits: { value: null } },
     });
     expect(acc.verifySource(id, 'another')).toBe(kind === 'free');
-    expect(acc.list({ probe: false }).list[0]!.quota).toEqual([]);
-    expect(acc.list({ probe: false }).list[0]!.credits).toBeUndefined();
-    expect(creditsOf).not.toHaveBeenCalled();
-    expect(JSON.parse(fs.readFileSync(quotaFile, 'utf8'))).toEqual({});
+    expect(acc.list({ probe: false }).list[0]).not.toHaveProperty('quota');
+    expect(acc.list({ probe: false }).list[0]).not.toHaveProperty('credits');
+    expect(collectBalance).not.toHaveBeenCalled();
+    expect(fs.existsSync(quotaFile)).toBe(false);
     const revision = db.revision;
     now++;
     await observe(2);
@@ -1277,7 +1314,7 @@ describe('CodeBuddyAccounts', () => {
     const file = credFileIn(dir);
     writeCred(file);
     db.write([
-      { op: 'add', family: key.family, account: { id: key.id, dir, createdAt: now, label: '' } },
+      { op: 'add', directoryPlace: 'host', family: key.family, account: { id: key.id, dir, createdAt: now, label: '' } },
       { op: 'observe', key, generation: 1, value: { at: now, quota: [{ model: 'old', percent: 18, resetAt: null, at: now }],
         credits: { at: now, credits: 12, groups: [] } } },
     ]);
@@ -1294,8 +1331,8 @@ describe('CodeBuddyAccounts', () => {
     const again = new CodeBuddyAccounts({ store, resolveCodeBuddy: () => 'mock', localCredFile: () => local, now: () => now });
     cleanups.push(() => again.dispose());
     const entry = again.list({ probe: false }).list[0]!;
-    expect(entry.quota).toEqual([]);
-    expect(entry.credits).toBeUndefined();
+    expect(entry).not.toHaveProperty('quota');
+    expect(entry).not.toHaveProperty('credits');
     expect(db.revision).toBe(revision);
     writeCred(file);
     expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
@@ -1304,8 +1341,8 @@ describe('CodeBuddyAccounts', () => {
   });
 
   it('探测返回另一 UID 或等待中换入另一 UID，不能写 SQL、缓存或通知', async () => {
-    const creditsOf = vi.fn(() => null);
-    const { acc, store, local, changed } = await setup({ creditsOf });
+    const collectBalance = vi.fn(async () => true);
+    const { acc, store, local, changed } = await setup({ collectBalance });
     writeCred(local);
     const id = await flows.add({ method: 'importLocal' });
     const key = { family: 'codebuddy' as const, id };
@@ -1324,7 +1361,7 @@ describe('CodeBuddyAccounts', () => {
     writeCred(file, { uid: 'other' });
     expect(await pending).toBe(false);
     expect(db.revision).toBe(revision);
-    expect(creditsOf).not.toHaveBeenCalled();
+    expect(collectBalance).not.toHaveBeenCalled();
     expect(changed).not.toHaveBeenCalled();
     expect(acc.list({ probe: false }).list[0]).toMatchObject({ loggedIn: false, nickname: null, plan: null });
     probe.mockRestore();
@@ -1332,8 +1369,8 @@ describe('CodeBuddyAccounts', () => {
 
   it('主动刷新区分暂时不可读和确证缺失，不启动探测或拼入余额', async () => {
     let now = Date.now();
-    const creditsOf = vi.fn(() => null);
-    const { store, acc, envs, local } = await setup({ now: () => now, creditsOf });
+    const collectBalance = vi.fn(async () => true);
+    const { store, acc, envs, local } = await setup({ now: () => now, collectBalance });
     writeCred(local);
     const id = await flows.add({ method: 'importLocal' });
     const key = { family: 'codebuddy' as const, id };
@@ -1348,7 +1385,7 @@ describe('CodeBuddyAccounts', () => {
     fs.unlinkSync(file);
     expect(await refresh()).toBe(true);
     expect(db.get(key)?.observation?.login).toMatchObject({ status: 'loggedOut', checkedAt: now });
-    expect(creditsOf).not.toHaveBeenCalled();
+    expect(collectBalance).not.toHaveBeenCalled();
     expect(envs).toHaveLength(0);
   });
 
@@ -1372,7 +1409,7 @@ describe('CodeBuddyAccounts', () => {
     const id = 'unknownbefore';
     const key = { family: 'codebuddy' as const, id };
     const dir = path.join(tmp, id);
-    db.write([{ op: 'add', family: key.family, account: { id, dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'host', family: key.family, account: { id, dir, label: '', createdAt: 1 } }]);
     const file = credFileIn(dir);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, '{}');
@@ -1386,7 +1423,7 @@ describe('CodeBuddyAccounts', () => {
       expect(fs.readFileSync(file)).not.toEqual(original);
       expect(accountUseCount(db, key, 'operation')).toBe(1);
       expect(acc.isLoggingIn(id)).toBe(true);
-      db.write([{ op: 'add', family: 'claude',
+      db.write([{ op: 'add', directoryPlace: 'host', family: 'claude',
         account: { id: 'newmain', label: '', createdAt: 1, dir: path.join(tmp, 'newmain') },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } }]);
       revision = db.revision;
@@ -1412,8 +1449,8 @@ describe('CodeBuddyAccounts', () => {
     const dir = path.join(tmp, id);
     const account = { id, label: '', dir, createdAt: 1 };
     db.write([
-      { op: 'add', family: 'codebuddy', account },
-      { op: 'add', family: 'claude', account: { ...account, id: 'boundmain', dir: path.join(tmp, 'boundmain') },
+      { op: 'add', directoryPlace: 'host', family: 'codebuddy', account },
+      { op: 'add', directoryPlace: 'host', family: 'claude', account: { ...account, id: 'boundmain', dir: path.join(tmp, 'boundmain') },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } },
     ]);
     writeCred(local);
@@ -1436,8 +1473,8 @@ describe('CodeBuddyAccounts', () => {
     const account = { id, dir, label: '', createdAt: Date.now() + 1000 };
     const main = { family: 'claude' as const, id: 'mainaccount' };
     store.accountDb.write([
-      { op: 'add', family: 'codebuddy', account },
-      { op: 'add', family: main.family, account: { ...account, id: main.id, dir: path.join(tmp, main.id) },
+      { op: 'add', directoryPlace: 'host', family: 'codebuddy', account },
+      { op: 'add', directoryPlace: 'host', family: main.family, account: { ...account, id: main.id, dir: path.join(tmp, main.id) },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } },
     ]);
     await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });

@@ -10,7 +10,8 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HandoffPref, SessionConfig } from '@cosyee/shared';
 import { retryPromptText } from './session/coordinator/retry.js';
-import { Manager, type SessionAccounts } from './claude/manager.js';
+import { suggestSessionAccount } from './accounts/quotaAdvice.js';
+import { Manager, type ManagerOptions, type SessionAccounts } from './claude/manager.js';
 import type { DecisionStore } from './claude/decisionStore.js';
 import { buildHandoffInstruction, HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE, HANDOFF_INSTRUCTION } from './session/coordinator/handoffInstruction.js';
 import { createHandler, type HttpDeps } from './http.js';
@@ -48,6 +49,8 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   await stores.close();
   // 服务关闭后可能还有异步落盘在收尾，删目录遇 ENOTEMPTY 重试
+  expect(path.dirname(dir)).toBe(path.resolve(os.tmpdir()));
+  expect(path.basename(dir)).toMatch(/^cosyee-handoff-/);
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
@@ -80,7 +83,8 @@ function makeHarness(opts: {
   deferRecover?: boolean;
   prefs?: Record<string, HandoffPref>;
   sessionDefaults?: SessionConfig | null;
-  suggestAccount?: (excludeAccount: string) => { account: string; remainPct: number } | null;
+  suggestAccount?: ManagerOptions['suggestAccount'];
+  prepare?: (runner: FakeMain) => void;
 } = {}) {
   const store = stores.track(new StateStore(path.join(dir, 'state.json')));
   const sessionStore = new SessionStore({ state: store, enginesFile: path.join(dir, 'session-engines.json') });
@@ -102,7 +106,7 @@ function makeHarness(opts: {
     set: (id: string, c: SessionConfig) => sessionStore.setConfig(id, c),
   };
   const sessions = Object.assign(testSessions(dots), { findCwd: async (id: string) => (id === SID ? dir : null), locate: async () => null, scan: async () => null });
-  const host = fakeMainHost({ accounts: fakeMainAccounts(accounts.valid, dir) });
+  const host = fakeMainHost({ accounts: fakeMainAccounts(accounts.valid, dir), prepare: opts.prepare });
   const started: Array<{ from: string; pref: HandoffPref }> = [];
   const handoffOrigins: Record<string, string> = {};
   const sendOrigins: Record<string, string> = {};
@@ -1545,6 +1549,195 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
     expect(h.manager.setStopOnReset(SID, 'retry')).toEqual({ ok: true });
     expect(h.stops.get(SID)?.onReset).toBeUndefined();
     expect(h.store.state.stops[SID]?.onReset).toBeUndefined();
+  });
+
+  function prepareNative(runner: FakeMain) {
+    if (runner.engine !== 'claude') Object.assign(runner, { loadSession: async () => { runner.start(); } });
+  }
+
+  function bindNative(h: ReturnType<typeof makeHarness>, engine: 'codex' | 'pi') {
+    h.sessionStore.bind(SID, { engine, accountId: 'default', nativeId: SID });
+    h.configs.set(SID, { engine, model: 'vendor/current', effort: 'medium' });
+    const { local } = h.host.dual;
+    local.store.save({ sessionId: SID, account: { machine: 'local', type: engine, accountId: 'default' },
+      cwd: dir, model: 'vendor/current', kind: 'chat', createdAt: Date.now(), lastActiveAt: Date.now(), revision: 0 });
+    // 不访问原生账号目录，只替换宿主迁移；准入、绑定和重投仍走协调器。
+    vi.spyOn(local, 'switchAccount').mockImplementation(async (id, from, to) => {
+      const row = local.store.get(id)!;
+      expect(row.account.accountId).toBe(from);
+      expect(local.store.save({ ...row, account: { ...row.account, accountId: to } }, row, 'switch')).toBeTruthy();
+    });
+  }
+
+  function expectSwitched(h: ReturnType<typeof makeHarness>, engine: string, model: string) {
+    expect(h.stops.get(SID), h.stops.get(SID)?.reason).toMatchObject({ state: 'retrying' });
+    expect(h.sessionStore.binding(SID)).toMatchObject({ engine, accountId: 'acc-b' });
+    const runner = h.host.last(SID);
+    expect(runner.engine).toBe(engine);
+    expect(runner.accountId).toBe('acc-b');
+    expect(runner.sends).toMatchObject([{ text: retryPromptText('rate_limit'), config: { model } }]);
+  }
+
+  it.each(['原记录', '换新记录'] as const)('异步停止建议迟到补发：%s', async scenario => {
+    const pick = { account: 'acc-b', remainPct: 80 };
+    let finish!: (value: typeof pick) => void;
+    const pending = new Promise<typeof pick>(resolve => { finish = resolve; });
+    const h = makeHarness({ suggestAccount: (_exclude, _engine, _model, update) => {
+      // 与 QuotaService.advice 一致：先同步返回，隔离核验完再补发。
+      if (!update) return pending;
+      void pending.then(update);
+      return null;
+    } });
+    h.sessionStore.bind(SID, { engine: 'claude', accountId: 'default' });
+    const changes = vi.fn();
+    const unsubscribe = h.stops.onChange(changes);
+    try {
+      h.manager['onRunnerStopped'](SID, { kind: 'rate_limit', reason: 'limit' });
+      const original = h.stops.get(SID)!;
+      expect(original.state).toBe('waiting');
+      expect(original.suggest).toBeUndefined();
+      if (scenario === '换新记录') h.stops.set(SID, { ...original, reason: '新停止' });
+      const current = h.stops.get(SID)!;
+      changes.mockClear();
+      finish(pick);
+      await pending;
+      if (scenario === '原记录') {
+        expect(changes).toHaveBeenCalledTimes(1);
+        expect(changes).toHaveBeenCalledWith(SID, { ...original, suggest: pick });
+        expect(h.store.state.stops[SID]?.suggest).toEqual(pick);
+      } else {
+        expect(changes).not.toHaveBeenCalled();
+        expect(h.stops.isCurrent(SID, current)).toBe(true);
+        expect(h.stops.get(SID)?.suggest).toBeUndefined();
+      }
+    } finally { unsubscribe(); await h.manager.shutdown(); }
+  });
+
+  it.each(['压缩', '进程替换', '换新记录', '人工未决'])('到点换号异步复核期间进入%s', async scenario => {
+    const now = Date.now();
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let calls = 0;
+    const h = makeHarness({ now: () => now, suggestAccount: async () => {
+      if (++calls === 2) { entered(); await pending; }
+      return { account: 'acc-b', remainPct: 80 };
+    } });
+    h.sessionStore.bind(SID, { engine: 'claude', accountId: 'default' });
+    h.configs.set(SID, CFG);
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'switch' }));
+    const original = h.stops.get(SID)!;
+    const move = vi.spyOn(h.manager.coordinator, 'run');
+    const poll = () => h.manager.coordinator.retry.poll();
+    const first = poll();
+    try {
+      await started;
+      if (scenario === '压缩') h.manager['compactFlows'].add(SID);
+      if (scenario === '进程替换') h.manager['replacingRunner'].set(SID, pending);
+      if (scenario === '换新记录') h.stops.set(SID, { ...original, reason: '新停止' });
+      if (scenario === '人工未决') reserveInput(h);
+      const current = h.stops.get(SID)!;
+      release();
+      await first;
+      expect(h.accounts.boundAccount(SID)).toBe('default');
+      if (scenario === '人工未决') {
+        expect(h.stops.get(SID)).toMatchObject({ state: 'stopped', reason: '切换账号失败：上次投递尚未确认，暂时无法切换账号' });
+        expect(h.stops.get(SID)?.onReset).toBeUndefined();
+        await poll();
+        expect(move).toHaveBeenCalledTimes(1);
+      } else {
+        expect(h.stops.get(SID)).toEqual(current);
+        expect(h.stops.isCurrent(SID, current)).toBe(true);
+        expect(move).not.toHaveBeenCalled();
+        if (scenario === '换新记录') return;
+        expect(h.stops.isCurrent(SID, original)).toBe(true);
+        h.manager['compactFlows'].delete(SID);
+        h.manager['replacingRunner'].delete(SID);
+        await poll();
+        await poll();
+        expect(move).toHaveBeenCalledTimes(1);
+        expectSwitched(h, 'claude', 'opus');
+      }
+    } finally {
+      release();
+      h.manager['compactFlows'].delete(SID);
+      h.manager['replacingRunner'].delete(SID);
+      await h.manager.shutdown();
+    }
+  });
+
+  describe.each(['claude', 'codex', 'pi'] as const)('%s 停止建议与到点换号', engine => {
+    it.each(['合格候选', '只有其他引擎', '额度未知', '完整查询失败'])('%s', async scenario => {
+      const now = Date.now();
+      const foreign = engine === 'claude' ? 'codex' : 'claude';
+      const h = makeHarness({ now: () => now, prepare: prepareNative, suggestAccount: (exclude, backend, model) =>
+        suggestSessionAccount(exclude, backend, model, [
+          { backend: foreign, id: 'foreign' }, { backend: engine, id: 'default' },
+          ...(scenario === '只有其他引擎' ? [] : [{ backend: engine, id: 'acc-b' }, { backend: engine, id: 'blocked' }]),
+          ...(engine === 'pi' && scenario !== '只有其他引擎' ? [{ backend: engine, id: 'wrong-provider' }] : []),
+        ], ({ id }) => id === 'blocked' ? undefined : engine === 'pi' ? { provider: id === 'wrong-provider' ? 'other' : 'vendor' } : {},
+        ({ family, id }) => ({ querySucceeded: family === engine && scenario !== '完整查询失败', windows: [{
+          kind: 'weekly', key: 'weekly', label: '周', sampledAt: now, resetsAt: null, rejected: false,
+          severity: 'normal', unavailableReason: null, usedPercent: id !== 'acc-b' ? 0 : scenario === '额度未知' ? null : 20,
+        }] })) });
+      if (engine === 'claude') {
+        h.sessionStore.bind(SID, { engine, accountId: 'default' });
+        h.configs.set(SID, { engine, model: 'vendor/current', effort: 'medium' });
+      } else bindNative(h, engine);
+      Object.assign(h.manager, { engineAccount: (_: string, id: string) => ({ id, dir }),
+        engineDefaults: (e: string, id: string) => ({ model: `vendor/${e}-${id}`, effort: 'high' }) });
+      const move = vi.spyOn(h.manager.coordinator, 'run');
+      h.manager['onRunnerStopped'](SID, { kind: 'rate_limit', reason: 'limit' });
+      const stop = h.stops.get(SID)!;
+      expect(stop.suggest).toEqual(scenario === '合格候选' ? { account: 'acc-b', remainPct: 80 } : undefined);
+      h.stops.set(SID, h.waitingStop({ account: undefined, retryAt: now - 1, onReset: 'switch', suggest: { account: 'foreign', remainPct: 100 } }));
+      await h.manager.coordinator.retry.poll();
+      if (scenario === '合格候选') {
+        const model = engine === 'claude' ? 'opus' : `vendor/${engine}-acc-b`;
+        expect(move).toHaveBeenCalledWith({ type: 'switch-account', sessionId: SID, account: 'acc-b',
+          run: true, effort: 'high', model }, { by: 'system', reason: 'quota' }, {});
+        expectSwitched(h, engine, model);
+      } else {
+        expect(move).not.toHaveBeenCalled();
+        expect(h.stops.get(SID)?.reason).toContain('没有其它可用账号');
+      }
+      await h.manager.shutdown();
+    });
+  });
+
+  it.each(['可用', '无模型', '加载后失效', '加载期间压缩'])('Codex 到点没有记忆时只加载目标模型：%s', async state => {
+    const now = Date.now();
+    let valid = true;
+    const h = makeHarness({ now: () => now, prepare: prepareNative, suggestAccount: () => valid ? { account: 'acc-b', remainPct: 80 } : null });
+    bindNative(h, 'codex');
+    const load = vi.fn(async () => {
+      if (state === '加载期间压缩') h.manager['compactFlows'].add(SID);
+      valid = state !== '加载后失效';
+      return state === '无模型' ? [] : [{ id: 'native', name: 'Native' }];
+    });
+    Object.assign(h.manager, { engineAccount: (_: string, id: string) => ({ id, dir }), codexModels: load });
+    const move = vi.spyOn(h.manager.coordinator, 'run');
+    h.stops.set(SID, h.waitingStop({ retryAt: now - 1, onReset: 'switch' }));
+    const original = h.stops.get(SID)!;
+    await h.manager.coordinator.retry.poll();
+    expect(load).toHaveBeenCalledWith('acc-b', false);
+    if (state === '加载期间压缩') {
+      h.manager['compactFlows'].delete(SID);
+      expect(h.stops.isCurrent(SID, original)).toBe(true);
+      expect(move).not.toHaveBeenCalled();
+      expect(h.sessionStore.binding(SID).accountId).toBe('default');
+      await h.manager.coordinator.retry.poll();
+      expect(load).toHaveBeenCalledTimes(1);
+    }
+    if (state === '可用' || state === '加载期间压缩') {
+      expect(move).toHaveBeenCalledWith({ type: 'switch-account', sessionId: SID, account: 'acc-b',
+        run: true, effort: 'medium', model: 'native' }, { by: 'system', reason: 'quota' }, {});
+      expectSwitched(h, 'codex', 'native');
+    } else {
+      expect(move).not.toHaveBeenCalled();
+      expect(h.stops.get(SID)?.reason).toContain(state === '无模型' ? '模型不可用' : '没有其它可用账号');
+    }
+    await h.manager.shutdown();
   });
 
   it('到点且 onReset=switch：切到建议账号并触发重跑', async () => {

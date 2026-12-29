@@ -1,6 +1,6 @@
-// Kiro CLI 适配器的账号宿主接线：端点/凭据来自新 egress KiroPool，令牌与余额复用旧 KiroTokenSource/KiroService，
+// Kiro CLI 适配器的账号宿主接线：端点/凭据来自新 egress KiroPool，令牌复用 KiroTokenSource，
 // 账号列表、登录态与 loginId 复用旧 KirocliAccountSource（不另建「Kiro 当前账号」状态）。
-import { backendForGroup, type AccountRef, type EngineAccountInfo, type KiroBalance, type QuotaWindow } from '@cosyee/shared';
+import { backendForGroup, type AccountRef, type EngineAccountInfo } from '@cosyee/shared';
 import { hasKiroCredential, isVmKiro, readApiConfig } from '../../accounts/api-config.js';
 import type { KirocliAccountSource } from '../../accounts/kirocli-env.js';
 import { resolveKiroCliInfo } from '../../delegate/kirocli.js';
@@ -16,12 +16,6 @@ export interface KiroTokenReader {
   accessToken(accountId: string): Promise<KiroAccessToken>;
 }
 
-/** 旧 KiroService.balance/cachedBalance 的只读调用面；balance 内部会写余额缓存。 */
-export interface KiroBalanceSource {
-  balance(accountId: string): Promise<KiroBalance>;
-  cachedBalance(accountId: string): KiroBalance | null;
-}
-
 /** 旧 KirocliAccountSource 的公开调用面。 */
 export type KiroAccountSource = Pick<KirocliAccountSource, 'check' | 'accountFor' | 'activeAccount'>
   & Partial<Pick<KirocliAccountSource, 'displayHome'>>;
@@ -32,7 +26,6 @@ export interface KiroHostOptions {
   accountSource: KiroAccountSource;
   pool: Pick<KiroEndpoints, 'resolve'>;
   tokens: KiroTokenReader;
-  service: KiroBalanceSource;
   /** 测试替换：读账号当前 cosyee-api.json 里的 Kiro credentialId；默认按 listKiroAccounts 的目录读文件。 */
   credentialIdOf?(accountId: string): number | null;
   /** 旧账号服务没有订阅接口，由宿主转成可订阅的形式 */
@@ -42,7 +35,6 @@ export interface KiroHostOptions {
   /** 沙箱安装信息；没有来源时不传 */
   install?(): Promise<GuestInstall>;
   env?: NodeJS.ProcessEnv;
-  now?(): number;
   /** 虚拟机账号不使用本机 Kiro 命令行 */
   vm?: boolean;
 }
@@ -60,22 +52,7 @@ export interface KiroHost {
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
-function quotaWindows(bal: KiroBalance | null | undefined, now: number): QuotaWindow[] | null {
-  if (!bal || !Number.isFinite(bal.limit) || bal.limit <= 0 || !Number.isFinite(bal.used)) return null;
-  const resetsAt = bal.resetsAt ?? null;
-  if (resetsAt !== null && (!Number.isFinite(resetsAt) || resetsAt <= now)) return null;
-  const usedPercent = Math.max(0, Math.min(100, Math.round((bal.used / bal.limit) * 100)));
-  return [{
-    id: 'monthly',
-    label: '本月',
-    usedPercent,
-    ...(resetsAt !== null ? { resetsAt } : {}),
-  }];
-}
-
 export function createKiroHost(o: KiroHostOptions): KiroHost {
-  const now = o.now ?? Date.now;
-
   function credentialIdOf(accountId: string): number | null {
     if (o.credentialIdOf) return o.credentialIdOf(accountId);
     const dir = o.listKiroAccounts().find(a => a.id === accountId)?.dir;
@@ -140,17 +117,6 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
             throw fault('AUTH_REQUIRED', 'Kiro 登录已过期或凭据不可用');
           }
         },
-        async quota() {
-          assertCredential(id, credentialId);
-          try {
-            const cached = o.service.cachedBalance(id);
-            const bal = cached ?? await o.service.balance(id);
-            return quotaWindows(bal, now());
-          } catch (e) {
-            if (e instanceof EngineFault) throw e;
-            throw fault('ACCOUNT_UNAVAILABLE', 'Kiro 余额不可用');
-          }
-        },
       };
     },
   };
@@ -207,8 +173,6 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
     ...(o.watch && { watchAccounts: o.watch }),
   };
 }
-
-export { quotaWindows as kiroQuotaWindows };
 
 export interface LocalKiroPoolDeps {
   namespaceOf?: (ref: AccountRef) => string | null | undefined;

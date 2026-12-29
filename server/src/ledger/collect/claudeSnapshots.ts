@@ -1,6 +1,6 @@
 // Claude 订阅额度快照采集：
 // 1. CLI stdout 的 rate_limit_event（主会话与 Claude 委派进程都会推送）；
-// 2. control_request get_usage 返回的 UsageInfo（空闲探测与 /api/usage 调用）。
+// 2. control_request get_usage 返回的 UsageInfo（账号采集成功后）。
 import type { LedgerAccountKind, LedgerWindowKind, UsageInfo } from '@cosyee/shared';
 import { FIVE_HOURS_MS, WEEK_MS, ledger } from '../sink.js';
 import { clampPercent, isObj, str, toEpochMs, utilizationToPercent } from './common.js';
@@ -47,7 +47,7 @@ export function captureClaudeGeneration(
   return () => initial !== undefined && Number.isSafeInteger(initial) && initial > 0 && generation() === initial;
 }
 
-/** 注册 Claude rate_limit_event 监听器（例如喂给 UsageProvider 内存缓存） */
+/** 注册 Claude rate_limit_event 监听器，只通知当前代次 */
 export function setClaudeRateLimitListener(fn: ClaudeRateLimitListener | null): void {
   rateLimitListener = fn;
 }
@@ -141,6 +141,7 @@ export function recordClaudeUsageSnapshot(
     if (!info || accountKind !== 'subscription') return;
     const at = typeof info.at === 'number' && Number.isFinite(info.at) ? info.at : Date.now();
     for (const lim of info.limits) {
+      if (lim.percent === null || !Number.isFinite(lim.percent)) continue;
       if (lim.kind === 'session') {
         ledger.snapshot({
           backend: 'claude',

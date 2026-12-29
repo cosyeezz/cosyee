@@ -88,11 +88,11 @@ it('额度查询从在线同账号日志取端口，每次读取新值且不写�
   const pid = [...f.processes][0];
   await writeFile(path.join(log, 'acp-server-now-' + pid + '.log'), 'Language server listening on random port at 12345 for HTTP');
   const fetch = vi.fn(async () => Response.json({ response: { groups: [{ displayName: 'g', buckets: [
-    { window: 'weekly', remainingFraction: 0.3 }, { window: 'session' },
+    { window: 'weekly', remainingFraction: 0.3 }, { window: 'session', status: 'rejected' },
   ] }] } }));
   Object.assign(f.ctx, { fetch });
   const read = () => f.driver.quota!(f.spec.account);
-  expect((await read())?.map(w => w.usedPercent)).toEqual([70, null]);
+  expect(await read()).toMatchObject([{ usedPercent: 70 }, { usedPercent: null, rejected: true }]);
   fetch.mockResolvedValueOnce(Response.json({ response: { groups: [{ displayName: 'g', buckets: [
     { window: 'weekly', remainingFraction: 0.2 },
   ] }] } }));

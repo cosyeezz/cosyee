@@ -4,6 +4,7 @@ import path from 'node:path';
 import { ACCOUNT_KIND_ENGINE, type AccountRow, type DelegateAccountGroup, type SubagentAccountOption, type UsageLimit } from '@cosyee/shared';
 import { kirocliHomeRoot, subagentAccountDir } from '../../paths.js';
 import type { AccountRecord } from '../database.js';
+import { quotaStatus } from './types.js';
 import { subscriptionQuota } from '../quota.js';
 import { origin, tagOf } from './public-fields.js';
 import { codebuddy } from './codebuddy.js';
@@ -13,7 +14,7 @@ function usage(item: UsageLimit): UsageLimit {
   const result: UsageLimit = {
     kind: choice(item.kind, ['session', 'weekly', 'scoped']),
     ...(item.rejected === true && { rejected: true }),
-    severity: severity(item.severity), percent: percent(item.percent), resetsAt: nullable(item.resetsAt, time),
+    severity: severity(item.severity), percent: nullable(item.percent, percent), resetsAt: nullable(item.resetsAt, time),
   };
   if (item.model !== undefined) result.model = text(item.model);
   if (item.allowance !== undefined) result.allowance = nullable(item.allowance, percent);
@@ -77,9 +78,9 @@ export const claude: AccountSource<'claude'> = {
     const probe = o.resetProbe ? { resetProbe: o.resetProbe } : {};
     const { label } = common;
     const row: Omit<Row<'claude'>, 'unifiedQuota'> = {
-      ...common, family, name: o.name ?? null, quota: o.quota as Row<'claude'>['quota'],
+      ...common, family, name: o.name ?? null, quota: quotaStatus(o.quota),
     };
-    if (!api) return { ...row, ...probe, unifiedQuota: subscriptionQuota(row, now) };
+    if (!api) return { ...row, ...probe, unifiedQuota: subscriptionQuota(row, o.quota.value, now) };
     const tag = tagOf(api);
     if (tag) row.apiTag = tag;
     const custom = !!(api.modelsCustom && api.models);
@@ -113,7 +114,7 @@ export const claude: AccountSource<'claude'> = {
         if (accountId) row.codebuddy = { accountId, loggedIn: row.login.status === 'loggedIn' };
       }
     }
-    return { ...row, unifiedQuota: subscriptionQuota(row, now) };
+    return { ...row, unifiedQuota: subscriptionQuota(row, o.quota.value, now) };
   },
   ledgerName: row => row.name,
   delegate(row, fallback) {

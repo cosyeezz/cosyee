@@ -11,7 +11,7 @@ import { AgyAccounts, type AgyAccountsDeps } from './accounts/agy.js';
 import { agyAccountArgs, agyAccountEnv } from './accounts/agy-env.js';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
 import { fault } from './engine/contract.js';
-import { fetchAgyUsage, quotaInfoToAgy } from './usage.js';
+import { quotaInfoToAgy } from './usage.js';
 import { StateStore } from './workspaces.js';
 
 const TOKEN = 'antigravity-oauth-token';
@@ -109,7 +109,7 @@ function add(h: H, id: string, o: { email?: string; host?: boolean } = {}): stri
     fs.writeFileSync(path.join(dir, TOKEN), token(o.email, 'old'));
     fs.writeFileSync(path.join(dir, STATE), 'old-state');
   }
-  h.store.accountDb.write([{ op: 'add', family: 'agy', account: { id, label: id, dir, createdAt: 1 } }]);
+  h.store.accountDb.write([{ op: 'add', family: 'agy', directoryPlace: o.host ? 'host' : 'vm', account: { id, label: id, dir, createdAt: 1 } }]);
   return dir;
 }
 
@@ -225,8 +225,10 @@ describe('虚拟机账号不启动本机 agy', () => {
     expect(h.accounts.supportsSnapshotRefresh('aaaa1111')).toBe(true);
     expect(await h.accounts.refreshSnapshot('aaaa1111', generation, new AbortController().signal, true)).toBe(true);
     expect(h.vmQuota).toHaveBeenCalledWith('aaaa1111', expect.anything(), true);
-    expect(h.accounts.list().list[0]!.quota).toEqual(quota);
-    expect(await h.accounts.testAccount('aaaa1111')).toMatchObject({ ok: true, quota });
+    expect(h.accounts['observedQuota']('aaaa1111')).toEqual(quota);
+    const result = await h.accounts.testAccount('aaaa1111');
+    expect(result.ok).toBe(true);
+    expect(result).not.toHaveProperty('quota');
     expect(h.vmTest).toHaveBeenCalledTimes(1);
     expect(() => h.accounts.setResetProbe('aaaa1111', true)).toThrow(/不支持重置探测/);
     try { h.accounts.runResetProbe('aaaa1111'); } catch { /* 没开启时报错即可 */ }
@@ -242,7 +244,7 @@ describe('虚拟机账号不启动本机 agy', () => {
     expect(await refresh()).toBe(true);
     h.vmQuota.mockResolvedValue(null);
     expect(await refresh()).toBe(false);
-    expect(h.accounts.list().list[0]!.quota).toEqual(quota);
+    expect(h.accounts['observedQuota']('aaaa1111')).toEqual(quota);
   });
 
   it('同一服务列出两处账号，默认按添加顺序', async () => {
@@ -314,7 +316,6 @@ describe('虚拟机账号不启动本机 agy', () => {
     fs.mkdirSync(dir, { recursive: true });
     expect(() => agyAccountEnv(dir)).toThrow('只能在虚拟机里使用');
     expect(() => agyAccountArgs(dir)).toThrow('只能在虚拟机里使用');
-    expect(await fetchAgyUsage(dir)).toBeNull();
   });
 });
 

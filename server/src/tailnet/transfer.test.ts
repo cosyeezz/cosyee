@@ -165,7 +165,7 @@ describe('TransferService', () => {
     let port = 0;
     const handler = createHandler({
       port: () => port, version: 'test', webDist: null, workspaces: new Workspaces(store), sessions,
-      manager: new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins }), usage: { get: async () => null },
+      manager: new Manager({ sessionStore: testSessionStore(), dual: testDual(), dots, sessions, pins }),
       pricing: { table: () => ({ fetchedAt: 0, source: 'builtin', models: [] }) }, store, previews: new Previews(), pins,
       trash: new Trash(store, dots, pins), transfer: svc,
     });

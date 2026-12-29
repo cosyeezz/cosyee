@@ -9,7 +9,6 @@ import {
   BUILTIN_PRICES,
   type KiroBalance,
   type ServerMsg,
-  type UsageInfo,
 } from '@cosyee/shared';
 import { AccountService } from './accounts/account-service.js';
 import { Scheduler } from './scheduler/engine.js';
@@ -24,7 +23,7 @@ import type { LedgerRequest } from './ledger/sink.js';
 import { createReferenceLedger } from './usageService/reference.fixture.ts';
 import { Pins } from './pins.js';
 import { Previews } from './preview.js';
-import { suggestAccountFromQuota } from './server.js';
+import { suggestAccountByQuota } from './accounts/quotaAdvice.js';
 import { SessionStore } from './session/store.js';
 import { testSessions, type TestSessions } from './session/sessionFixture.js';
 import { createSessions } from './session/index.js';
@@ -49,7 +48,7 @@ function makeSnapshots(store: StateStore) {
   snapshots = new AccountService({
     db: store.accountDb, scheduler,
     sources: {
-      claude: { isLoggingIn: () => false, observeStatus: async () => false },
+      claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
       agy: source, codex: source, pi: source, dsh: source, codebuddy: source,
     },
     families: () => ({ claude: state, agy: state, codex: state, pi: state, dsh: state,
@@ -178,7 +177,11 @@ afterEach(async () => {
     try { await store.idle(); } finally { store.closeAccounts(); }
   }
   vi.unstubAllEnvs();
-  for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  for (const dir of temps.splice(0)) {
+    expect(path.dirname(dir)).toBe(path.resolve(os.tmpdir()));
+    expect(path.basename(dir)).toMatch(/^cosyee-/);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
 });
 
 describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota / by-account', () => {
@@ -256,7 +259,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       manager,
       accountSnapshots,
       accounts,
-      usage: { get: async () => null },
       store,
       previews,
       pins,
@@ -401,7 +403,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       sessions,
       manager,
       accounts,
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,
@@ -492,7 +493,6 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       workspaces,
       sessions,
       manager,
-      usage: { get: async () => null },
       ledger: {
         list: async filter => ledger.list(filter),
         detail: async id => ledger.detail(id),
@@ -611,7 +611,6 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
       sessions,
       manager,
       accounts,
-      usage: { get: async () => null },
       store,
       previews: new Previews(),
       pins,
@@ -849,35 +848,16 @@ describe('accountOf 会话绑定与 accountSwitching', () => {
 });
 
 describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
-  it('suggestAccountFromQuota 排除限流账号/未登录/API/无缓存/已满账号，选剩余百分比最多者', () => {
-    const mkUsage = (percents: number[]): UsageInfo => ({
-      limits: percents.map((percent, i) => ({
-        kind: i === 0 ? 'session' : 'weekly',
-        percent,
-        severity: percent >= 100 ? 'critical' : percent >= 80 ? 'warning' : 'normal',
-        resetsAt: 2_000_000_000_000,
-      })),
-      at: 1000,
+  it('换号建议区分真实零用量和未知百分比', () => {
+    const candidate = (id: string, usedPercent: number | null) => ({
+      id, canRun: true, querySucceeded: true,
+      windows: [{ key: 'weekly', kind: 'weekly' as const, label: '本周', usedPercent, resetsAt: null,
+        sampledAt: 1, rejected: false, severity: 'normal' as const, unavailableReason: null }],
     });
-
-    const picked = suggestAccountFromQuota('default', [
-      { id: 'default', loggedIn: true, usage: mkUsage([10]) }, // excluded
-      { id: 'a_api', loggedIn: true, isApi: true, usage: mkUsage([0]) }, // API ignored
-      { id: 'a_off', loggedIn: false, usage: mkUsage([0]) }, // not logged in
-      { id: 'a_nocache', loggedIn: true, usage: null }, // no cache
-      { id: 'a_full', loggedIn: true, usage: mkUsage([30, 100]) }, // remain = 0
-      { id: 'a_mid', loggedIn: true, usage: mkUsage([65, 40]) }, // remain = 35
-      { id: 'a_best', loggedIn: true, usage: mkUsage([20, 30]) }, // remain = 70
-    ]);
-    expect(picked).toEqual({ account: 'a_best', remainPct: 70 });
-
-    // 无可用候选返回 null
-    const none = suggestAccountFromQuota('default', [
-      { id: 'default', loggedIn: true, usage: mkUsage([99]) },
-      { id: 'a_full', loggedIn: true, usage: mkUsage([100]) },
-      { id: 'a_nocache', loggedIn: true, usage: null },
-    ]);
-    expect(none).toBeNull();
+    const unknown = candidate('other', null);
+    expect(suggestAccountByQuota('default', [unknown], 1000)).toBeNull();
+    expect(suggestAccountByQuota('default', [unknown, candidate('fresh', 0)], 1000))
+      .toEqual({ account: 'fresh', remainPct: 100 });
   });
 
   it('Manager onRunnerStopped 在 rate_limit 时记录 account 与 suggest，且 StopStore 落盘恢复后保留', async () => {
@@ -903,7 +883,7 @@ describe('StopInfo.account 与 StopInfo.suggest 选择', () => {
     const ev: RunnerStopInfo = { kind: 'rate_limit', reason: 'rate limit reached', resetsAt: 2_000_000 };
     (manager as unknown as { onRunnerStopped(id: string, e: RunnerStopInfo): void }).onRunnerStopped(sid, ev);
 
-    expect(suggestSpy).toHaveBeenCalledWith('acc1');
+    expect(suggestSpy).toHaveBeenCalledWith('acc1', 'claude', undefined, expect.any(Function));
     const saved = stops1.get(sid);
     expect(saved?.account).toBe('acc1');
     expect(saved?.suggest).toEqual({ account: 'acc2', remainPct: 82 });

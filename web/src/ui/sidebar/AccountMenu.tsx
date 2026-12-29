@@ -47,7 +47,7 @@ export function AccountMenu({ account, initialOpen = false }: AccountMenuProps) 
   const card = useAccountCard(open);
   const enabled = open || mounted;
   const snapshot = useAccountSnapshot(enabled);
-  const lists = snapshot ? accountLists(snapshot, { forDisplay: true }) : null;
+  const lists = snapshot ? accountLists(snapshot) : null;
   const display = useMemo(() => snapshotDisplay(snapshot?.rows), [snapshot?.rows]);
   const { quotas, kiroBalances } = display;
   const close = useCallback(() => {

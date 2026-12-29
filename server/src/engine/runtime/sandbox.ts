@@ -139,8 +139,8 @@ export async function connectSandbox(
   return { driver: {
     probe: () => call('probe'),
     models: (account, options) => call('models', account, options),
-    quota: (account, options) => call('quota', account, options),
-    inspect: (account, op) => call('inspect', account, op),
+    quota: (account, options) => link.call('driver.quota', { args: [account] }, { signal: options?.signal }),
+    inspect: (account, op, signal) => link.call('driver.inspect', { args: [account, op] }, { signal }),
     inventory: (account, options) => call('inventory', account, options),
     release: async (accountId) => { if (link.state !== 'closed') await call('release', accountId); },
     dispose: async () => {

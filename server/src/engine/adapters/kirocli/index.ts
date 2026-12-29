@@ -1,4 +1,4 @@
-import type { AccountRef, QuotaWindow } from '@cosyee/shared';
+import type { AccountRef } from '@cosyee/shared';
 import { fault } from '../../contract.js';
 import { adapter, homeSite, type AdapterOptions } from '../acp/adapter.js';
 import { createAcpDriver } from '../acp/driver.js';
@@ -10,7 +10,6 @@ export interface KiroAccess {
   accessToken(o: { refreshBelowMs: number }): Promise<{
     accessToken: string; expiresAt: string; profileArn?: string; authMethod: 'social' | 'IdC'; provider: string;
   }>;
-  quota(): Promise<QuotaWindow[] | null>;
 }
 
 /** I 组按账号定位唯一实例。回调闭包已绑定该实例与凭据，不接收来自驱动的地址或账号。 */
@@ -25,7 +24,6 @@ export function createKiroCliAdapter(o: AdapterOptions & { instances: KiroAccess
   return adapter('kirocli',
     {
       ...o,
-      quota: async ref => await cliAuth(ref) ? null : (await get(ref)).quota(),
       disabledCapabilities: {
         ...o.disabledCapabilities,
         skills: 'Kiro 文档对自定义 agent 是否默认继承 skills 互相矛盾，chat.disableInheritingDefaultResources 是 CLI 全局/工作区设置，ACP _meta 无法按会话传入，excludedTools 只排除工具不等于关闭原生 skills 资源发现',

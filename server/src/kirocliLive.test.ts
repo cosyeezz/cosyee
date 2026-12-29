@@ -124,10 +124,6 @@ describe.skipIf(!live)('Kiro CLI 真机冒烟（COSYEE_KIROCLI_LIVE=1）', () =>
           },
           apiKey: (id) => tokens.apiKey(id),
         },
-        service: {
-          balance: async () => ({ used: 0, limit: 100, resetsAt: null } as never),
-          cachedBalance: () => null,
-        },
       },
     });
     const table = holdLocalDelegates({}, 'init');

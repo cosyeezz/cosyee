@@ -20,7 +20,7 @@ export function commitStagedAccount(
   const to = { family: add.family, id: add.account.id };
   if (commit && (commit.id !== to.id || commit.dir !== add.account.dir)) throw new Error('登录目录已变化');
   db.write([
-    commit ? { ...add, place: commit.place } : add,
+    commit ? { ...add, place: commit.place, directoryPlace: commit.directoryPlace } : add,
     ...changes,
     ...(commit?.replaces ?? []).map(({ key, hideIdentity }, index) => ({
       op: 'replaceMoved' as const, from: key, to, at: add.account.createdAt,

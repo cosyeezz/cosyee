@@ -51,10 +51,10 @@ const common = (id: string, label = id) => ({
   login: { status: 'loggedIn' as const, checkedAt: null, expiresAt: null, lastLoginAt: null },
 });
 const unavailable = { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null } as const;
-import { mockQuota } from '../dev/accountSnapshotMock';
+import { withMockQuota, type MockRow } from '../dev/accountSnapshotMock';
 
-function snapshot(rows: AccountRow[]): AccountSnapshot {
-  rows = rows.map(row => ({ ...row, unifiedQuota: mockQuota(row) }));
+function snapshot(rows: MockRow[]): AccountSnapshot {
+  rows = rows.map(withMockQuota);
   const state = { installed: true, duplicates: 0 };
   return {
     revision: 1, rows, removed: [], apiGroups: {}, displayGroups: [], delegateDefaults: {},
@@ -694,7 +694,7 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
   });
 
-  it('停止提示条选「切换账号执行」后点立即执行：弹出切换账号框并默认选中建议账号', async () => {
+  it.each(['claude', 'codex', 'pi'] as const)('%s 停止提示条和切换账号框都使用服务端建议账号', async engine => {
     const accounts = sampleAccounts([
       { id: 'default', name: 'Main', active: true },
       { id: 'b1', name: 'Backup' },
@@ -710,15 +710,20 @@ describe('useSessionAccount: accountMissing 自动弹框与拦截重开', () => 
       suggest: { account: 'b1', remainPct: 80 },
       onReset: 'switch',
     };
-    const cur = sampleSession({ id: 's1', account: 'default' });
-    render({
-      accounts,
+    const cur = sampleSession({ id: 's1', account: 'default', engine });
+    const props = {
+      accounts, engine,
       current: cur,
       view: { id: 's1', accountSwitch: null, stop },
       running: false,
       pricing: emptyPricing,
       findSession: () => cur,
-    });
+    };
+    const windows = [{ key: 'week', label: '本周', percent: 20, severity: 'normal' as const, resetsAt: null, adviceUntil: Date.now() + 60000 }];
+    render(props);
+    await flush();
+    expect(latestApi!.stopHandoff?.switchSummary).not.toContain('Backup');
+    render({ ...props, accounts: { ...accounts, quotas: { b1: windows } } });
     await flush();
     expect(latestApi!.stopHandoff?.onSwitchNow).toBeTruthy();
     expect(latestApi!.stopHandoff?.switchSummary).toContain('Backup');
@@ -1182,7 +1187,7 @@ describe('选择执行账号额度', () => {
   });
 
   it('Kiro 只有有效的 ok 月度窗口参与选号：零用量可推荐，超额用尽，非法或失效样本未知', () => {
-    function kiro(id: string, used: number, limit: number, status: 'ok' | 'failed' | 'expired' | 'resetPending' = 'ok'): AccountRow {
+    function kiro(id: string, used: number, limit: number, status: 'ok' | 'failed' | 'expired' | 'resetPending' = 'ok'): MockRow {
       const info = { subscription: null, used, limit, resetsAt: status === 'resetPending' ? 98 : 100 };
       return { ...common(id), family: 'claude', name: id,
         quota: { status, value: { kind: 'kiro', info }, fetchedAt: 1, checkedAt: 1 } };
@@ -1222,7 +1227,7 @@ describe('选择执行账号额度', () => {
 
   it('Claude 草稿随快照按账号读取 UsageInfo，打开不强刷，过期样本不参与选择', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(2);
-    const info = { at: 1, limits: [] };
+    const info = { at: 1, limits: [{ kind: 'session' as const, percent: 42, severity: 'normal' as const, resetsAt: null }] };
     const sample = { value: { kind: 'claude' as const, info }, fetchedAt: 1, checkedAt: 1 };
     vi.stubGlobal('fetch', vi.fn(async () => Response.json(snapshot([
       { ...common('a'), family: 'claude', name: 'A', quota: { ...sample, status: 'ok' } },
@@ -1234,7 +1239,7 @@ describe('选择执行账号额度', () => {
     await flush();
     act(() => latestApi!.draftAccounts!.onOpen());
     await flush();
-    expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([info, null]);
+    expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([[expect.objectContaining({ percent: 42 })], null]);
     clock.mockReturnValue(1 + 15 * 60_000);
     act(() => { window.dispatchEvent(new Event('focus')); });
     expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([null, null]);

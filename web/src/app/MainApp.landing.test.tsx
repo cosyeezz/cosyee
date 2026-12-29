@@ -34,7 +34,7 @@ const codex = {
   place: 'host', unifiedQuota: { family: 'codex', windows: [], sampledAt: null, unavailableReason: 'no_data' },
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn', checkedAt: at, expiresAt: null, lastLoginAt: at },
-  family: 'codex', authMode: 'chatgpt', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null },
+  family: 'codex', authMode: 'chatgpt', quota: { status: 'unavailable', checkedAt: null, fetchedAt: null },
 } satisfies AccountRow;
 
 const state = { installed: true, duplicates: 0 };
@@ -110,7 +110,7 @@ beforeEach(() => {
   vi.spyOn(socket, 'send').mockImplementation(() => {});
   vi.spyOn(socket, 'on').mockImplementation((fn) => { listeners.add(fn); return () => { listeners.delete(fn); }; });
   vi.spyOn(api, 'accountSnapshot').mockResolvedValue(snapshot([codex]));
-  vi.spyOn(api, 'usage').mockResolvedValue(null);
+  vi.spyOn(api, 'turnEnd').mockResolvedValue(undefined);
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);

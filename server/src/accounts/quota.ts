@@ -4,7 +4,8 @@
 import type {
   AccountRow,
   AgyQuota,
-  CodeBuddyAccountEntry,
+  CodeBuddyCredits,
+  CodeBuddyQuotaObserved,
   CodexQuota,
   DshQuota,
   KiroBalance,
@@ -56,9 +57,9 @@ export function claudeQuotaToUnified(info: UsageInfo | null | undefined, now = D
   const sampledAt = Number.isFinite(info.at) ? info.at : null;
   const windows: UnifiedQuotaWindow[] = [];
   info.limits.forEach((l, i) => {
-    if (!l || typeof l.percent !== 'number' || !Number.isFinite(l.percent)) return;
+    if (!l) return;
     const resetsAt = typeof l.resetsAt === 'number' && Number.isFinite(l.resetsAt) ? l.resetsAt : null;
-    const usedPercent = limitPercent(l.percent);
+    const usedPercent = l.percent !== null && Number.isFinite(l.percent) ? limitPercent(l.percent) : null;
     const label = l.kind === 'session' ? '5h' : l.kind === 'weekly' ? '本周' : (l.model ?? '模型');
     windows.push({
       key: `${l.kind}:${l.model ?? ''}:${i}`,
@@ -131,10 +132,10 @@ export function agyQuotaToUnified(quota: AgyQuota | null | undefined, now = Date
   const windows: UnifiedQuotaWindow[] = [];
   for (const g of quota.groups) {
     for (const b of g.buckets ?? []) {
-      if (!Number.isFinite(b.percent)) continue;
+      if (!Number.isFinite(b.percent) && !b.rejected) continue;
       const resetsAt = typeof b.resetsAt === 'number' && Number.isFinite(b.resetsAt) ? b.resetsAt : null;
       const cls = classifyAgyWindow(b.window);
-      const usedPercent = limitPercent(b.percent);
+      const usedPercent = b.percent === null ? null : limitPercent(b.percent);
       windows.push({
         key: `${g.name}:${b.window}`,
         kind: cls.kind,
@@ -142,8 +143,8 @@ export function agyQuotaToUnified(quota: AgyQuota | null | undefined, now = Date
         usedPercent,
         resetsAt,
         sampledAt,
-        rejected: false,
-        severity: quotaSeverity(usedPercent, b.severity),
+        rejected: b.rejected === true,
+        severity: quotaSeverity(usedPercent, b.rejected ? 'rejected' : b.severity),
         unavailableReason: expiredReason(resetsAt, now),
         group: g.name,
         ...(cls.windowMs !== null ? { windowMs: cls.windowMs } : {}),
@@ -184,10 +185,10 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
       ['secondary', g.secondary],
     ];
     for (const [slot, w] of slots) {
-      if (!w || !Number.isFinite(w.usedPercent)) continue;
+      if (!w || (!Number.isFinite(w.usedPercent) && !w.rejected)) continue;
       const resetsAt = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
       const cls = classifyCodexWindow(w.windowMins, slot);
-      const usedPercent = clampQuotaPercent(w.usedPercent);
+      const usedPercent = w.usedPercent === null ? null : clampQuotaPercent(w.usedPercent);
       windows.push({
         key: `${g.limitId}:${slot}`,
         kind: !isCodexDefaultLimit(g.limitId) ? 'scoped' : cls.kind,
@@ -195,8 +196,8 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
         usedPercent,
         resetsAt,
         sampledAt,
-        rejected: false,
-        severity: quotaSeverity(usedPercent),
+        rejected: w.rejected === true,
+        severity: quotaSeverity(usedPercent, w.rejected ? 'rejected' : undefined),
         unavailableReason: expiredReason(resetsAt, now),
         windowMs: cls.windowMs,
         ...(group ? { group } : {}),
@@ -213,7 +214,7 @@ export function codexQuotaToUnified(quota: CodexQuota | null | undefined, now = 
 
 /** 5. CodeBuddy：积分 + 按模型观测额度 → 统一额度窗口（今日切片排最前；模型观测额度到点保留并标 expired） */
 export function codebuddyQuotaToUnified(
-  entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'> | null | undefined,
+  entry: { credits?: CodeBuddyCredits; quota?: CodeBuddyQuotaObserved[] } | null | undefined,
   now = Date.now(),
   opts?: { mode?: 'detail' | 'brief' },
 ): UnifiedQuotaSnapshot {
@@ -345,15 +346,16 @@ export function piQuotaToUnified(): UnifiedQuotaSnapshot {
   return { family: 'pi', windows: [], sampledAt: null, unavailableReason: 'unsupported' };
 }
 
-export function subscriptionQuota(row: Pick<Extract<AccountRow, { family: 'claude' }>, 'family' | 'quota' | 'kiro' | 'api'>, now: number) {
-  const value = row.quota.value;
+export function subscriptionQuota(row: Pick<Extract<AccountRow, { family: 'claude' }>, 'family' | 'quota' | 'kiro' | 'api'>,
+  sample: import('./sources/types.js').QuotaValue | null, now: number) {
+  const value = sample && 'kind' in sample ? sample : null;
   if (row.kiro) return kiroQuotaToUnified(value?.kind === 'kiro' ? value.info : null, now,
     { vm: row.kiro.vm, sampledAt: row.quota.fetchedAt });
   if (!row.api) return claudeQuotaToUnified(value?.kind === row.family ? value.info : null, now);
   return { family: row.family, windows: [], sampledAt: null, unavailableReason: 'unsupported' } as UnifiedQuotaSnapshot;
 }
 
-export function buddyQuota(entry: Pick<CodeBuddyAccountEntry, 'credits' | 'quota'>, now: number) {
+export function buddyQuota(entry: { credits?: CodeBuddyCredits; quota?: CodeBuddyQuotaObserved[] }, now: number) {
   const result = codebuddyQuotaToUnified(entry, now);
   // 有分组无今日切片时，看板还需要总进度，详情仍只列分组。
   const credits = entry.credits;

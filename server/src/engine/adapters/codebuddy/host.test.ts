@@ -49,25 +49,23 @@ it('停用账号不能启动，默认账号可用，未接登录时不声明登�
   expect((await engine.site('a', 'host')).home).toBe(dir);
   expect(await engine.defaultAccount({ preferDelegate: true })).toBe('a');
   expect(engine.capabilities.some(c => c.id === 'login')).toBe(false);
-  expect(engine.capabilities.some(c => c.id === 'quota')).toBe(true);
+  expect(engine.capabilities.some(c => c.id === 'quota')).toBe(false);
 });
 
-it('额度读观测值，驱动报来的额度带代次写回旧服务，缺失代次只记历史不写当前额度', async () => {
+it('没有独立读口，驱动报来的额度带代次写回账号库，缺失代次只记历史不写当前额度', async () => {
   const history: Array<{ id: string; q: CodeBuddyQuota }> = [];
   const { host, noteQuota } = setup([
-    entry('a', { quota: [{ model: 'm1', percent: 40, resetAt: 9, at: 1 }, { model: 'm2', percent: 5, resetAt: null, at: 1 }] }),
+    entry('a'),
     entry('b'),
   ], { recordQuotaHistory: (id, q) => history.push({ id, q }) });
   const ref = (accountId: string) => ({ machine: 'local', type: 'codebuddy', accountId });
-  expect(await host.quota!(ref('a'))).toEqual([
-    { id: 'm1', label: 'm1', usedPercent: 40, resetsAt: 9 }, { id: 'm2', label: 'm2', usedPercent: 5 }]);
-  expect(await host.quota!(ref('b'))).toBeNull();
+  expect(host).not.toHaveProperty('quota');
   const engine = createCodeBuddyAdapter(host);
   expect(await engine.hostCall!('accountGeneration', {}, { accountId: 'a' })).toBe(1);
   await engine.hostCall!('observeQuota', { window: { id: 'm1', label: 'm1', usedPercent: 41, resetsAt: 10 }, generation: 1 }, { accountId: 'a' } as never);
   host.observeQuota!(ref('a'), { id: 'm2', label: 'm2', usedPercent: 6 }, 1);
   // 缺失代次：只记历史，不写当前额度
-  host.observeQuota!(ref('a'), { id: 'm2', label: 'm2', usedPercent: 8 });
+  await engine.hostCall!('observeQuota', { window: { id: 'm2', label: 'm2', usedPercent: 8 } }, { accountId: 'a' });
   host.observeQuota!(ref('a'), { id: 'm3', label: 'm3', usedPercent: null }, 1);
   expect(noteQuota.mock.calls).toEqual([
     ['a', { model: 'm1', percent: 41, resetAt: 10 }, 1], ['a', { model: 'm2', percent: 6, resetAt: null }, 1]]);
@@ -108,6 +106,7 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
     const accountsDir = path.join(dir, 'cb-accounts');
     const localCred = path.join(dir, 'local-auth.json');
     const quotaFile = path.join(dir, 'quota.json');
+    writeFileSync(quotaFile, '{}');
     vi.stubEnv('COSYEE_CODEBUDDY_ACCOUNTS_DIR', accountsDir);
     const store = new StateStore(path.join(dir, 'state.json'));
     await store.load();
@@ -116,7 +115,6 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
     const acc = new CodeBuddyAccounts({
       store,
       localCredFile: () => localCred,
-      quotaFile,
       resolveCodeBuddy: () => 'fake-cb',
       onChanged: changed,
       now: () => ++now,
@@ -188,13 +186,14 @@ describe('CodeBuddy 额度代次防护（真实 CodeBuddyAccounts + 真实账号
       const assertStale = async (s: Awaited<ReturnType<typeof startSession>>, percent: number) => {
         const revision = db.revision;
         const bytes = readFileSync(quotaFile);
-        const before = acc.list({ probe: false }).list.map(a => a.quota);
+        const samples = () => db.snapshot().accounts.map(a => a.observation?.quota);
+        const before = samples();
         const histBefore = history.length;
         changed.mockClear();
         await sendQuota(s, percent);
         expect(history.length).toBe(histBefore + 1);
         expect(db.revision).toBe(revision);
-        expect(acc.list({ probe: false }).list.map(a => a.quota)).toEqual(before);
+        expect(samples()).toEqual(before);
         expect(readFileSync(quotaFile)).toEqual(bytes);
         expect(changed).not.toHaveBeenCalled();
       };

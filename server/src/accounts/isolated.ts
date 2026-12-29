@@ -15,6 +15,15 @@ export function isolatedAccountsRoot(type: string): string {
   return path.join(cosyeeHome(), 'engine-isolated', 'accounts', type);
 }
 
+// 只用于拒绝同步读取，不能代替含真实路径检查的归属校验。
+export function outsideHost(dir: string | null): boolean {
+  if (!dir) return false;
+  if (/^[\\/]{2}/.test(dir)) return true;
+  const base = pathKey(normalizeDir(path.join(cosyeeHome(), 'engine-isolated', 'accounts')));
+  const target = pathKey(normalizeDir(dir));
+  return target === base || target.startsWith(base + path.sep);
+}
+
 export function vmAccountRoot(kind: AccountKind): string {
   const type = ACCOUNT_KIND_ENGINE[kind];
   if (!supportsVm(type)) throw new Error(`引擎 ${type} 暂不支持在虚拟机中运行`);
@@ -29,6 +38,58 @@ export function ownsVmDirectory(kind: AccountKind, dir: string | null | undefine
 /** 阻止同族不同类型的隔离凭据被当成本机凭据读取。 */
 export function familyHasVmDirectory(family: AccountFamily, dir: string | null | undefined): boolean {
   return MAIN_ENGINE_IDS.some(type => MAIN_ENGINES[type].family === family && supportsVm(type) && isIsolatedDir(dir, type));
+}
+
+export type DirectoryPlace = 'host' | 'vm' | 'invalid';
+
+export async function verifyDirectoryPlace(kind: AccountKind, dir: string): Promise<DirectoryPlace> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      resolveDirectoryPlace(kind, dir),
+      new Promise<'invalid'>(resolve => { timer = setTimeout(() => resolve('invalid'), 5000); timer.unref(); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+/** 登记时解析别名，不把指向其他引擎或隔离根之外的链接当作合法隔离目录。 */
+export async function resolveDirectoryPlace(kind: AccountKind, dir: string, missing?: () => void): Promise<DirectoryPlace> {
+  if (/^[\\/]{2}/.test(dir)) return 'invalid';
+  try {
+    const real = normalizeDir(await fs.promises.realpath(dir).catch(error => {
+      if (error.code === 'ENOENT') missing?.();
+      throw error;
+    }));
+    if (/^[\\/]{2}/.test(real)) return 'invalid';
+    if (!(await fs.promises.stat(real)).isDirectory()) return 'invalid';
+    const type = ACCOUNT_KIND_ENGINE[kind];
+    if (supportsVm(type)) {
+      const root = isolatedAccountsRoot(type);
+      const resolved = await fs.promises.realpath(root).catch(() => root);
+      if (pathKey(path.dirname(real)) === pathKey(normalizeDir(resolved))) {
+        if (!validAccountName(real)) return 'invalid';
+        for (const p of [path.dirname(path.dirname(root)), path.dirname(root), root, real]) {
+          const stat = await fs.promises.lstat(p);
+          if (!stat.isDirectory() || stat.isSymbolicLink()) return 'invalid';
+        }
+        return 'vm';
+      }
+    }
+    return outsideHost(dir) || outsideHost(real) ? 'invalid' : 'host';
+  } catch { return 'invalid'; }
+}
+
+/** 新增时仅为标准隔离目录预选位置，不作为真实归属证明。 */
+export function initialVmPlace(kind: AccountKind, dir: string): boolean {
+  const type = ACCOUNT_KIND_ENGINE[kind];
+  if (!supportsVm(type) || !path.isAbsolute(dir) || dir.split(/[\\/]+/).includes('..')) return false;
+  const target = normalizeDir(dir);
+  return pathKey(path.dirname(target)) === pathKey(normalizeDir(isolatedAccountsRoot(type))) && validAccountName(target);
+}
+
+function validAccountName(target: string): boolean {
+  const name = path.basename(target);
+  return isSafeId(name) && !RESERVED_NAMES.has(name.toLowerCase()) && !WIN_RESERVED_RE.test(name);
 }
 
 function checkRealDirOrMissing(p: string): boolean {
@@ -60,10 +121,7 @@ export function isIsolatedDir(dir: string | null | undefined, type: string): boo
   if (pathKey(targetAbs) === pathKey(rootAbs)) return false;
   if (pathKey(path.dirname(targetAbs)) !== pathKey(rootAbs)) return false;
 
-  const name = path.basename(targetAbs);
-  if (!isSafeId(name) || RESERVED_NAMES.has(name.toLowerCase()) || WIN_RESERVED_RE.test(name)) {
-    return false;
-  }
+  if (!validAccountName(targetAbs)) return false;
 
   for (const p of [isolatedBase, accountsBase, rootAbs, targetAbs]) {
     if (!checkRealDirOrMissing(p)) return false;

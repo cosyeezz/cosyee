@@ -17,7 +17,7 @@ const common = (id: string) => ({
   showInQuota: true, maxRuns: 12, displayGroupId: null,
   login: { status: 'loggedIn' as const, checkedAt: null, expiresAt: null, lastLoginAt: null },
 });
-const none = { status: 'unavailable', checkedAt: null, fetchedAt: null, value: null } as const;
+const none = { status: 'unavailable', checkedAt: null, fetchedAt: null } as const;
 const kiro = (id: string, extra: object, row: object = {}): AccountRow => ({
   ...common(id), family: 'claude', name: id, subscribedAt: null, quota: none,
   kiro: { method: 'google', proxy: 'stopped', credential: 'unknown', ...extra }, ...row,
@@ -46,10 +46,10 @@ describe('useEngineAccountLists', () => {
       severity: 'normal' as const, rejected: false, unavailableReason: null };
     const stale = { status, checkedAt: at, fetchedAt: at };
     const out = lists([
-      { ...common('a'), family: 'agy', quota: { ...stale, value: { at, groups: [] } }, unifiedQuota: { family: 'agy', windows: [window], sampledAt: at, unavailableReason: null } },
-      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: { ...stale, value: { fetchedAt: at, groups: [] } }, unifiedQuota: { family: 'codex', windows: [window], sampledAt: at, unavailableReason: null } },
-      { ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: { ...stale, value: [] },
-        credits: { ...stale, value: { at, credits: 10, groups: [] } }, unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null,
+      { ...common('a'), family: 'agy', quota: stale, unifiedQuota: { family: 'agy', windows: [window], sampledAt: at, unavailableReason: null } },
+      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: stale, unifiedQuota: { family: 'codex', windows: [window], sampledAt: at, unavailableReason: null } },
+      { ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: stale,
+        credits: stale, unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null,
           windows: [window, { ...window, kind: 'credit', key: 'cr:total' }] } },
       { ...common('c'), family: 'claude', name: 'c', subscribedAt: null, quota: none, codebuddy: { accountId: 'b', loggedIn: true } },
     ]);
@@ -59,16 +59,76 @@ describe('useEngineAccountLists', () => {
     }
   });
 
+  it('积分不用完整窗口时间，按自身采集时间到期', () => {
+    const at = Date.now();
+    const out = lists([{ ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: none,
+      credits: { status: 'ok', checkedAt: at, fetchedAt: at },
+      unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null, windows: [
+        { kind: 'credit', key: 'cr:total', label: '总计', usedPercent: 20, sampledAt: at, resetsAt: null,
+          rejected: false, severity: 'normal', unavailableReason: null },
+      ] } }]);
+    expect(out.codebuddy?.quotas?.b).toMatchObject([{ key: 'cr:total', adviceUntil: at + 900_000 }]);
+  });
+
+  it('普通窗口刚采集不能延长积分的换号期限', () => {
+    const at = Date.now();
+    const out = lists([{ ...common('b'), family: 'codebuddy', nickname: null, source: null,
+      quota: { status: 'ok', checkedAt: at, fetchedAt: at, fullAt: at },
+      credits: { status: 'ok', checkedAt: at - 100, fetchedAt: at - 100 },
+      unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null, windows: [
+        { kind: 'credit', key: 'cr:total', label: '总计', usedPercent: 20, sampledAt: at - 100, resetsAt: null,
+          rejected: false, severity: 'normal', unavailableReason: null },
+      ] } }]);
+    const candidates = [{ id: 'b', quota: out.codebuddy?.quotas?.b }];
+    expect(recommendAccount(candidates, null, at + 899_899)).toBe('b');
+    expect(recommendAccount(candidates, null, at + 899_900)).toBeNull();
+  });
+
+  it('原址失效立即取消推荐，CodeBuddy 局部模型不能绕过积分失效', () => {
+    const at = Date.now();
+    const ok = { status: 'ok' as const, checkedAt: at, fetchedAt: at, fullAt: at };
+    const lost = { ...ok, bindingLost: true as const };
+    const w = { key: 'cb:m', kind: 'scoped' as const, label: 'm', usedPercent: 12, sampledAt: at, resetsAt: null,
+      severity: 'normal' as const, rejected: false, unavailableReason: null };
+    const out = lists([
+      { ...common('a'), family: 'claude', name: 'a', subscribedAt: null, quota: lost,
+        unifiedQuota: { family: 'claude', windows: [w], sampledAt: at, unavailableReason: null } },
+      { ...common('b'), family: 'codebuddy', nickname: null, source: null, quota: ok, credits: lost,
+        unifiedQuota: { family: 'codebuddy', sampledAt: at, unavailableReason: null, windows: [w, { ...w, kind: 'credit', key: 'cr:total' }] } },
+    ]);
+    for (const quota of [out.claude?.quotas?.a, out.codebuddy?.quotas?.b]) {
+      expect(recommendAccount([{ id: 'other', quota }], null)).toBeNull();
+    }
+  });
+
+  it('完整失败后局部成功不恢复推荐，重新完整成功后只在有效期内推荐', () => {
+    const at = Date.now();
+    const window = { key: 'weekly', kind: 'weekly' as const, label: '本周', usedPercent: 42, sampledAt: at, resetsAt: null,
+      severity: 'normal' as const, rejected: false, unavailableReason: null };
+    const out = lists(['failed', 'recovered', 'partial'].map(id => ({
+      ...common(id), family: 'claude', name: id, subscribedAt: null,
+      quota: { status: 'ok', checkedAt: at, fetchedAt: at, fullAt: id === 'partial' ? null : id === 'failed' ? at - 2 : at,
+        ...(id === 'failed' && { fullFailureAt: at - 1 }) },
+      unifiedQuota: { family: 'claude', windows: [window], sampledAt: at, unavailableReason: null },
+    })));
+    const pick = (id: string, now: number) => recommendAccount([{ id, quota: out.claude?.quotas?.[id] }], null, now);
+    expect.soft(pick('failed', at)).toBeNull();
+    expect.soft(pick('partial', at)).toBeNull();
+    expect(out.claude?.quotas?.partial).toBeNull();
+    expect(pick('recovered', at)).toBe('recovered');
+    expect(pick('recovered', at + 900_000)).toBeNull();
+  });
+
   it('一个窗口到点只排除该窗口，其余窗口照常参与换号', () => {
     const at = Date.now();
     const live = { key: 'weekly', kind: 'weekly' as const, label: '本周', usedPercent: 95, sampledAt: at, resetsAt: at + 60_000,
       severity: 'critical' as const, rejected: false, unavailableReason: null };
     const due = { ...live, key: 'session', kind: 'session' as const, label: '5h', usedPercent: 100, resetsAt: at - 1, unavailableReason: 'expired' as const };
-    const quota = { status: 'resetPending' as const, checkedAt: at, fetchedAt: at };
+    const quota = { status: 'resetPending' as const, checkedAt: at, fetchedAt: at, fullAt: at };
     const out = lists([
-      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: { ...quota, value: { fetchedAt: at, groups: [] } },
+      { ...common('x'), family: 'codex', authMode: 'chatgpt', quota: quota,
         unifiedQuota: { family: 'codex', windows: [due, live], sampledAt: at, unavailableReason: null } },
-      { ...common('c'), family: 'claude', name: 'c', subscribedAt: null, quota: { ...quota, value: { kind: 'claude', info: { at, limits: [] } } },
+      { ...common('c'), family: 'claude', name: 'c', subscribedAt: null, quota: quota,
         unifiedQuota: { family: 'claude', windows: [due, live], sampledAt: at, unavailableReason: null } },
     ]);
     for (const q of [out.codex?.quotas?.x, out.claude?.quotas?.c]) {

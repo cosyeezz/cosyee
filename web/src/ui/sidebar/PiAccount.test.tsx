@@ -131,7 +131,6 @@ const piEntry = (over: Partial<PiAccountEntry> = {}): PiAccountEntry => ({
   active: true,
   running: 0,
   email: 'me@example.com',
-  quota: null,
   ...over,
 });
 

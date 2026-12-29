@@ -205,9 +205,7 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       expect(models.some((m) => m.efforts.length > 0)).toBe(supports('effort'));
       expect((await (await open({ model: models[0].id })).info()).model).toBe(models[0].id);
       await expect(open({ model: randomUUID() })).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' });
-      const quota = await engine.quota(account);
-      if (supports('quota')) expect(quota?.account).toEqual(account);
-      else expect(quota).toBeNull();
+      if (engine.machine !== 'local') expect(engine).not.toHaveProperty('quota');
     });
 
     it('tools/skills/mcp 列出实际资源，only 按工具 id 限制模型工具表', async (ctx) => {

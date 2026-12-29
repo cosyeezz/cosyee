@@ -3,11 +3,11 @@ import { MenuWithHost } from './ManageHost.testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { AccountList, AgyAccountList, CodexAccountEntry, CodexAccountList, CodexQuota } from '@cosyee/shared';
+import type { AccountList, AgyAccountList, CodexAccountEntry, CodexAccountList, UnifiedQuotaSnapshot } from '@cosyee/shared';
 import { codexWindowLabel } from '@cosyee/shared';
 
 import { CodexCardBody } from './AccountCard';
-import { CardQuota, CodexQuotaView, codexWindows } from './AccountQuota';
+import { CardQuota, CodexQuotaView, displayWindows } from './AccountQuota';
 import { codexPlan, codexSubtitle, codexTitle, planChip } from './accountParts';
 import { managerRowOf, managerSection, menuLabelsOf, rowAct } from './managerTestUtils';
 vi.mock('../../core/manageClient', async () => ({ createManageClient: (await import('../../dev/manage/mock')).createMockManageClient }));
@@ -31,15 +31,13 @@ const flush = async () => {
 };
 const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
 
-const sampleQuota = (now: number): CodexQuota => ({
-  fetchedAt: now,
-  planType: 'pro',
-  groups: [
-    {
-      limitId: 'codex',
-      primary: { usedPercent: 42, windowMins: 300, resetsAt: now + 2 * 3_600_000 },
-      secondary: { usedPercent: 91, windowMins: 10080, resetsAt: now + 3 * 86_400_000 },
-    },
+const sampleQuota = (now: number): UnifiedQuotaSnapshot => ({
+  family: 'codex', sampledAt: now, unavailableReason: null,
+  windows: [
+    { kind: 'session', key: 'primary', label: '5 小时', usedPercent: 42, severity: 'normal', rejected: false,
+      sampledAt: now, resetsAt: now + 3600_000, unavailableReason: null },
+    { kind: 'weekly', key: 'secondary', label: '每周', usedPercent: 91, severity: 'critical', rejected: false,
+      sampledAt: now, resetsAt: now + 86400_000, unavailableReason: null },
   ],
 });
 
@@ -54,7 +52,6 @@ const codexEntry = (over: Partial<CodexAccountEntry> = {}): CodexAccountEntry =>
   active: true,
   isDefault: true,
   running: 0,
-  quota: null,
   ...over,
 });
 
@@ -84,7 +81,7 @@ describe('Codex accountParts & AccountQuota', () => {
     expect(codexPlan(codexEntry({ plan: null, planType: null, authMode: 'apiKey' }))).toBe('API Key');
   });
 
-  it('codexWindowLabel 与 codexWindows 按 windowMins 格式化', () => {
+  it('codexWindowLabel 与 displayWindows 按 windowMins 格式化', () => {
     expect(codexWindowLabel(300, 'primary')).toBe('5 小时');
     expect(codexWindowLabel(10080, 'secondary')).toBe('每周');
     expect(codexWindowLabel(30, 'primary')).toBe('30 分钟');
@@ -92,13 +89,13 @@ describe('Codex accountParts & AccountQuota', () => {
     expect(codexWindowLabel(2880, 'secondary')).toBe('2 天');
 
     const now = Date.now();
-    const ws = codexWindows(sampleQuota(now));
+    const ws = displayWindows(sampleQuota(now));
     expect(ws.map((w) => [w.label, w.percent, w.severity])).toEqual([
       ['5 小时', 42, 'normal'],
       ['每周', 91, 'critical'],
     ]);
 
-    mount(<CodexQuotaView quota={sampleQuota(now)} now={now} />);
+    mount(<CardQuota.Provider value={sampleQuota(now)}><CodexQuotaView now={now} /></CardQuota.Provider>);
     expect(host!.textContent).toContain('5 小时');
     expect(host!.textContent).toContain('剩余58%');
     expect(host!.textContent).toContain('每周');
@@ -111,7 +108,7 @@ describe('Codex accountParts & AccountQuota', () => {
       kind: 'session', key: 'primary', label: '5 小时', usedPercent: 42, severity: 'critical', rejected: false,
       resetsAt: null, sampledAt: now, unavailableReason: null,
     }] }}>
-      <CodexCardBody a={codexEntry({ label: '主力 Pro', planType: 'pro', quota: sampleQuota(now) })} now={now} />
+      <CodexCardBody a={codexEntry({ label: '主力 Pro', planType: 'pro' })} now={now} />
     </CardQuota.Provider>);
     expect(host!.querySelector('.cz-acctq__line.is-critical')?.textContent).toContain('剩余58%');
     expect(host!.textContent).toContain('主力 Pro');
@@ -141,7 +138,7 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     const codex: CodexAccountList = {
       installed: true,
       list: [
-        codexEntry({ id: 'default', isDefault: true, active: true, quota: sampleQuota(now) }),
+        codexEntry({ id: 'default', isDefault: true, active: true }),
         codexEntry({ id: 'cx-2', label: '工作 Codex', email: 'work@openai.com', planType: 'team', isDefault: false, active: false }),
         codexEntry({ id: 'cx-off', label: '已登出', email: null, loggedIn: false, isDefault: false, active: false }),
       ],

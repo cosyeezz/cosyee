@@ -383,12 +383,12 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     const ref = refOf('codex', accountId);
     return withAccount(registry.gate, ref, '查询 Codex 账号', async () => {
       try {
-        return await registry.placement.withDriver(ref, { startVm: false }, async site => {
+        return await registry.placement.withDriver(ref, { startVm: false, signal }, async site => {
           if (!site.driver.inspect) throw fault('UNSUPPORTED', '驱动不支持账号探测');
-          return await site.driver.inspect(site.account, op) as T;
+          return await site.driver.inspect(site.account, op, signal) as T;
         });
       } catch (err) {
-        if (err instanceof EngineFault && err.code === 'vm_not_running') return null as T;
+        if (err instanceof EngineFault && (err.code === 'vm_not_running' || err.code === 'EGRESS_BLOCKED')) return null as T;
         throw err;
       }
     }, signal);

@@ -16,7 +16,7 @@ import {
   listField, localFamilies, modelMap, natural, panelKey, prepareLegacy, projectFields, rollbackBindings, runs, stored, text,
   type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
 } from './account-migration.js';
-import { ownsVmDirectory } from './isolated.js';
+import { initialVmPlace, resolveDirectoryPlace, type DirectoryPlace } from './isolated.js';
 import { delegatePoolFor } from './sources/claude.js';
 import { accountSource, canHideLocal } from './sources/index.js';
 import { kindOfRecord } from './record-kind.js';
@@ -35,6 +35,8 @@ export type NodeBindingStatus = 'none' | 'node' | 'unreadable';
 export interface DisplayGroup extends AccountKey { name: string; position: number }
 /** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
 export interface AccountRecord extends AccountKey {
+  /** 仅不允许使用目录时附带：未核实、无效或与所选位置不符。 */
+  directoryPlace?: DirectoryPlace | 'pending';
   dir: string | null;
   label: string;
   createdAt: number;
@@ -80,11 +82,11 @@ export interface AccountPatch {
   place?: AccountPlace;
 }
 export type AccountChange =
-  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi; place?: AccountPlace }
+  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi; place?: AccountPlace; directoryPlace?: DirectoryPlace }
   | { op: 'patch'; key: AccountKey; patch: AccountPatch }
   | { op: 'remove'; key: AccountKey; at: number }
   /** 恢复已软移除的账号行，或解除隐藏的本机默认账号行（用于换位置复用目标处尚有效的旧登录目录）。 */
-  | { op: 'restore'; key: AccountKey; place?: AccountPlace; label?: string; identityHash?: string | null }
+  | { op: 'restore'; key: AccountKey; directoryPlace?: DirectoryPlace; place?: AccountPlace; label?: string; identityHash?: string | null }
   /** 单事务将 from 软移除（或对支持隐藏的本机默认账号设为隐藏）并指向 to，同时迁移默认、委派默认与（可选）属性。 */
   | {
     op: 'replaceMoved';
@@ -151,7 +153,7 @@ const SCHEMA = `
     family TEXT NOT NULL, id TEXT NOT NULL, dir TEXT, dir_key TEXT, label TEXT NOT NULL, created INTEGER NOT NULL,
     position INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1, removed INTEGER, identity_hash TEXT,
     source TEXT, provider TEXT, auth_type TEXT, origin TEXT, hidden TEXT, disabled INTEGER NOT NULL DEFAULT 0,
-    max_runs INTEGER, display_group TEXT, place TEXT CHECK(place IS NULL OR place IN ('host','vm')),
+    max_runs INTEGER, display_group TEXT, directory_place TEXT, place TEXT CHECK(place IS NULL OR place IN ('host','vm')),
     moved_to TEXT,
     kind TEXT, tag TEXT, models TEXT CHECK(models IS NULL OR json_valid(models)), custom INTEGER,
     api_auth TEXT, api_origin TEXT, kiro_method TEXT, kiro_email TEXT, codebuddy_id TEXT,
@@ -213,6 +215,13 @@ function bool(value: unknown) { check(typeof value === 'boolean'); return Number
 function placeValue(value: unknown): AccountPlace { check(value === 'host' || value === 'vm'); return value; }
 function groupId(id: string) { check(/^[a-zA-Z0-9_-]+$/.test(text(id, 64))); return id; }
 function decodeMap(value: string | number | null) { return modelMap(JSON.parse(value as string)); }
+function directoryBlock(r: Row): AccountRecord['directoryPlace'] {
+  if (r.id === 'default') return;
+  if (r.directory_place == null || r.directory_place === 'inferred') return 'pending';
+  const actual = r.directory_place === 'inferred:host' ? 'host' : r.directory_place === 'inferred:vm' ? 'vm' : r.directory_place;
+  if (actual !== 'host' && actual !== 'vm') return 'invalid';
+  if (actual !== r.place) return actual;
+}
 function rowAccount(r: Row): AccountRecord {
   const a: AccountRecord = {
     ...keyFrom(r), dir: r.dir as string | null, label: r.label as string, createdAt: Number(r.created),
@@ -228,6 +237,8 @@ function rowAccount(r: Row): AccountRecord {
   if (r.hidden !== null) a.hiddenIdentity = r.hidden as string;
   if (r.display_group !== null) a.displayGroup = r.display_group as string;
   if (r.place === 'host' || r.place === 'vm') a.place = r.place;
+  const block = directoryBlock(r);
+  if (block) a.directoryPlace = block;
   if (r.moved_to !== null && r.moved_to !== undefined) a.movedTo = String(r.moved_to);
   if (r.kind !== null) {
     a.api = { kind: r.kind as AccountApi['kind'] };
@@ -402,20 +413,132 @@ export class AccountDatabase {
             check(expectedMigrationId === this.migrationId);
             this.db.exec("ALTER TABLE accounts ADD COLUMN place TEXT CHECK(place IS NULL OR place IN ('host','vm'))");
           }
+          if (!columns.has('directory_place')) {
+            check(expectedMigrationId === this.migrationId);
+            this.db.exec('ALTER TABLE accounts ADD COLUMN directory_place TEXT');
+          }
           if (!columns.has('moved_to')) {
             check(expectedMigrationId === this.migrationId);
             this.db.exec('ALTER TABLE accounts ADD COLUMN moved_to TEXT');
           }
         });
       }
+      for (const raw of this.all(SELECT_ACCOUNT + " WHERE a.removed IS NULL AND (a.directory_place IS NULL OR a.directory_place IN ('invalid','inferred')) AND a.dir IS NOT NULL")) {
+        this.verifyDirectory(rowAccount(raw), raw.directory_place === 'inferred' || !raw.place);
+      }
     } catch {
       db?.close();
       throw new Error('账号库打开或迁移失败；已禁止自动重建，请检查迁移标志及备份');
     }
   }
+  private readonly states = new Map<string, 'pending' | 'invalid' | 'missing'>();
+  private readonly owners = new Map<string, object>();
+  private readonly retries = new Map<string, NodeJS.Timeout>();
+  private readonly triggered = new Map<string, number>();
+  private resolving = 0;
+  private readonly record = (raw: Row) => {
+    const row = rowAccount(raw);
+    const state = this.states.get(keyOf(row));
+    if (state) row.directoryPlace = state === 'pending' ? state : 'invalid';
+    return row;
+  };
+  private readonly checks = new Map<string, Promise<void>>();
+  private readonly waiting = new Set<() => void>();
+  private readonly running = new Set<Promise<void>>();
+  async directoriesReady() { await Promise.all([...this.checks.values(), ...this.running]); }
+  directoryReady(key: AccountKey) { return this.checks.get(keyOf(key)); }
+
+  directoryMissing(key: AccountKey) { return this.states.get(keyOf(key)) === 'missing'; }
+
+  retryDirectory(key: AccountKey) {
+    const token = keyOf(key), now = Date.now();
+    if (this.closed || this.owners.has(token) || now - (this.triggered.get(token) ?? -Infinity) < 30_000) return false;
+    const row = this.get(key);
+    if (!row?.dir || !row.directoryPlace || row.removedAt !== null) return false;
+    this.triggered.set(token, now);
+    this.verifyDirectory(row, !row.place);
+    this.notifyDirectory(key);
+    return true;
+  }
+
+  private notifyDirectory(key: AccountKey) {
+    try { this.commit([], undefined, affected => { affected.touch(key); affected.touchPlace(key); }); }
+    catch { /* 写锁期间保留内存状态，归属提交成功时再推送。 */ }
+  }
+
+  private pump() {
+    // 超时解析不能取消；另留八个迟到名额，避免无限积压系统调用。
+    while (this.running.size < 8 && this.resolving < 16) {
+      const next = this.waiting.values().next().value;
+      if (!next) break;
+      this.waiting.delete(next); next();
+    }
+  }
+
+  private verifyDirectory(row: AccountRecord, inferred: boolean) {
+    const { family, id, dir } = row;
+    if (!dir || id === 'default' || row.removedAt !== null) return;
+    const key = { family, id }, token = keyOf(key), owner = {};
+    this.owners.set(token, owner);
+    this.states.set(token, 'pending');
+    const active = () => !this.closed && this.owners.get(token) === owner;
+    let delay = 250, missing = false;
+    const save = (actual: DirectoryPlace) => {
+      if (!active()) return;
+      this.retries.delete(token);
+      if (actual === 'invalid') this.states.set(token, missing ? 'missing' : 'invalid');
+      else this.states.delete(token);
+      try {
+        this.commit([], undefined, affected => {
+          const current = this.one('SELECT place,directory_place FROM accounts WHERE family=? AND id=? AND dir=? AND removed IS NULL', family, id, dir);
+          if (!current) return;
+          if (actual !== 'invalid') {
+            const auto = String(current.directory_place).startsWith('inferred') || (inferred && !current.place);
+            if (auto && (actual === 'vm' || current.place || !this.nodeBindingCheck) && current.place !== actual)
+              this.apply({ op: 'place', key, place: actual }, affected);
+            this.run('UPDATE accounts SET directory_place=? WHERE family=? AND id=?', auto ? 'inferred:' + actual : actual, family, id);
+          }
+          affected.touch(key);
+          affected.touchPlace(key);
+        }, true);
+        if (active()) this.owners.delete(token);
+      } catch {
+        if (!active()) return;
+        this.states.set(token, 'invalid');
+        this.retries.set(token, setTimeout(() => save(actual), delay).unref());
+        delay = Math.min(delay * 2, 30_000);
+      }
+    };
+    let start!: () => void;
+    const slot = new Promise<void>(resolve => { start = () => { this.running.add(task); this.resolving++; resolve(); }; });
+    const task: Promise<void> = slot.then(async () => {
+      if (!active()) { this.resolving--; return; }
+      let timer: NodeJS.Timeout;
+      const timeout = new Promise<void>(done => { timer = setTimeout(() => {
+        if (active()) { this.states.set(token, 'invalid'); this.notifyDirectory(key); }
+        done();
+      }, 5000).unref(); });
+      const work = resolveDirectoryPlace(kindOfRecord(row), dir, () => { missing = true; }).then(save).finally(() => {
+        clearTimeout(timer); this.resolving--; this.pump();
+      });
+      await Promise.race([work, timeout]);
+    }).finally(() => {
+      if (this.checks.get(token) === task) this.checks.delete(token);
+      this.running.delete(task);
+      this.pump();
+    });
+    this.checks.set(token, task);
+    this.waiting.add(start);
+    this.pump();
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.checks.clear();
+    this.owners.clear();
+    for (const timer of this.retries.values()) clearTimeout(timer);
+    this.retries.clear();
     this.listeners.clear();
     this.db.close();
   }
@@ -496,22 +619,43 @@ export class AccountDatabase {
   private readAccounts(key?: AccountKey, includeRemoved = false): AccountRecord[] {
     const args = key ? [key.family, key.id] : [];
     const filter = key ? ' WHERE a.family=? AND a.id=?' : includeRemoved ? '' : ' WHERE a.removed IS NULL';
-    return this.all(SELECT_ACCOUNT + filter + ' ORDER BY a.family,a.position,a.id', ...args).map(rowAccount);
+    return this.all(SELECT_ACCOUNT + filter + ' ORDER BY a.family,a.position,a.id', ...args).map(this.record);
   }
   private familyRows?: StatementSync;
   listFamily(family: AccountFamily): AccountRecord[] {
     this.familyRows ??= this.db.prepare(SELECT_ACCOUNT + ' WHERE a.family=? AND a.removed IS NULL ORDER BY a.position,a.id');
-    return (this.familyRows.all(family) as Row[]).map(rowAccount);
+    return (this.familyRows.all(family) as Row[]).map(this.record);
   }
   /** 按键读取包含墓碑。列表默认只包含未移除行（隐藏的本机 default 保留 hiddenIdentity）。 */
   get(key: AccountKey): AccountRecord | undefined {
     return this.transaction(false, () => this.readAccounts(validKey(key))[0]);
   }
   /** 账号不存在或已移除返回 undefined；存在但未设位置返回 null；已设位置返回 'host' | 'vm'，不隐式兜底。 */
-  placeOf(key: AccountKey): AccountPlace | null | undefined {
+  selectedPlace(key: AccountKey): AccountPlace | null | undefined {
     const { family, id } = validKey(key);
     const row = this.one('SELECT place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
+    return row?.place as AccountPlace | null | undefined;
+  }
+
+  directoryProblem(key: AccountKey, missing = '账号的数据目录不存在了，请移除后重新添加') {
+    const row = this.get(key);
+    if (!row?.directoryPlace) return;
+    if (row.directoryPlace === 'pending' || (row.directoryPlace === 'invalid' && this.retryDirectory(key)))
+      return { code: 400, error: '正在核验账号目录' } as const;
+    if (this.directoryMissing(key)) return { code: 410, error: missing } as const;
+    return { code: 400, error: row.directoryPlace === 'invalid' ? '账号目录暂时无法核验，请稍后重试' : '账号目录与运行位置不符' } as const;
+  }
+
+  readable(key: AccountKey) {
+    const row = this.get(key);
+    return row && row.removedAt === null && !row.directoryPlace && (row.place || row.id === 'default') ? row : undefined;
+  }
+
+  placeOf(key: AccountKey): AccountPlace | null | undefined {
+    const { family, id } = validKey(key);
+    const row = this.one('SELECT id,place,directory_place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
     if (!row) return undefined;
+    if (this.states.has(keyOf(key)) || directoryBlock(row)) return null;
     return row.place === 'host' || row.place === 'vm' ? row.place : null;
   }
   setPlace(key: AccountKey, place: AccountPlace): AccountCommit | null {
@@ -551,7 +695,7 @@ export class AccountDatabase {
         const { family, id } = validKey(key);
         const row = stmt.get(family, id) as Row | undefined;
         if (!row) continue;
-        accounts.push(rowAccount(row));
+        accounts.push(this.record(row));
         if (row.effective_tag) tags.add(String(row.effective_tag));
         if (row.display_group) {
           const g = { family, id: String(row.display_group) };
@@ -652,7 +796,7 @@ export class AccountDatabase {
     check(isAccountFamily(family));
     const h = hash(identityHash);
     return this.transaction(false, () =>
-      this.all(SELECT_ACCOUNT + ' WHERE a.family=? AND a.identity_hash=? ORDER BY a.position,a.id', family, h).map(rowAccount),
+      this.all(SELECT_ACCOUNT + ' WHERE a.family=? AND a.identity_hash=? ORDER BY a.position,a.id', family, h).map(this.record),
     );
   }
   /** 沿 moved_to 链解析最终活跃账号；成环或指向缺失/已移除账号时直接报错。 */
@@ -692,10 +836,15 @@ export class AccountDatabase {
 
   /** 批内同步执行，失败整体回滚。旧代次/非更新观测、相同值不产生版本或通知。 */
   write(changes: readonly AccountChange[], expectedRevision?: number): AccountCommit | null {
-    const event = this.transaction(true, () => {
+    return this.commit(changes, expectedRevision);
+  }
+
+  private commit(changes: readonly AccountChange[], expectedRevision?: number, verify?: (affected: Affected) => void, noWait = false) {
+    const apply = () => {
       const revision = this.revision;
       check(expectedRevision === undefined || expectedRevision === revision);
       const affected = new Affected();
+      verify?.(affected);
       // 投影针对本批最终状态，不能把同批后续已移除或换代的键发给渲染层。
       let projections: Extract<AccountChange, { op: 'invalidateProjection' }>[] | undefined;
       for (const change of changes) {
@@ -706,10 +855,33 @@ export class AccountDatabase {
       const event = affected.event(natural(revision + 1));
       if (event) check(this.run('UPDATE metadata SET revision=? WHERE singleton=1', event.revision));
       return event;
-    });
+    };
+    // 仅后台核验事务不等写锁；同步监听器重入前必须恢复普通写入的等待时间。
+    let event: ReturnType<typeof apply>;
+    try {
+      if (noWait) this.db.exec('PRAGMA busy_timeout=0');
+      event = this.transaction(true, apply);
+    } finally {
+      if (noWait && !this.closed) this.db.exec('PRAGMA busy_timeout=5000');
+    }
     if (event && this.rollbackBatch) {
       this.rollbackBatch.current = false;
       this.rollbackBatch = undefined;
+    }
+    if (event) for (const change of changes) {
+      if (change.op === 'purge' || change.op === 'remove' || change.op === 'restore') {
+        const token = keyOf(change.key);
+        this.checks.delete(token); this.states.delete(token); this.owners.delete(token); this.triggered.delete(token);
+        clearTimeout(this.retries.get(token)); this.retries.delete(token);
+      }
+      if (change.op === 'place' && this.states.has(keyOf(change.key))) queueMicrotask(() => this.retryDirectory(change.key));
+      if ((change.op === 'restore' || change.op === 'add') && change.directoryPlace === 'invalid') {
+        this.states.set(keyOf(change.op === 'restore' ? change.key : { family: change.family, id: change.account.id }), 'invalid');
+      }
+      if ((change.op === 'restore' || change.op === 'add') && !change.directoryPlace) {
+        const row = this.readAccounts(change.op === 'restore' ? change.key : { family: change.family, id: change.account.id })[0];
+        if (row) this.verifyDirectory(row, change.place === undefined && change.op === 'add');
+      }
     }
     if (event) for (const fn of [...this.listeners]) {
       try { fn(structuredClone(event)); } catch { /* 已提交，订阅者失败不能令调用方误重试 */ }
@@ -764,13 +936,17 @@ export class AccountDatabase {
         check(!this.hasReservedId({ family, id: a.id }));
         const pos = this.one('SELECT max(position) AS last FROM accounts WHERE family=? AND removed IS NULL', family);
         this.insert(family, a, natural(Number(pos?.last ?? 0) + 1));
+        this.run('UPDATE accounts SET directory_place=? WHERE family=? AND id=?',
+          change.directoryPlace && change.directoryPlace !== 'invalid'
+            ? (change.place ? change.directoryPlace : 'inferred:' + change.directoryPlace)
+            : (change.place === undefined ? 'inferred' : null), family, a.id);
         if (change.place !== undefined) {
           const place = placeValue(change.place);
           this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, family, a.id);
           affected.touchPlace({ family, id: a.id });
         } else {
           let resolved: AccountPlace | null;
-          if (ownsVmDirectory(kindOfRecord(change), a.dir)) {
+          if (change.directoryPlace ? change.directoryPlace === 'vm' : initialVmPlace(kindOfRecord(change), a.dir)) {
             resolved = 'vm';
           } else {
             const bindingStatus: NodeBindingStatus = this.nodeBindingCheck?.(family, a.id, change.api?.kind) ?? 'none';
@@ -800,8 +976,8 @@ export class AccountDatabase {
         check(old);
         const fields = isDefault
           ? ['hidden=NULL', 'moved_to=NULL', 'generation=generation+1']
-          : ['removed=NULL', 'moved_to=NULL', 'generation=generation+1'];
-        const values: SQLInputValue[] = [];
+          : ['removed=NULL', 'moved_to=NULL', 'directory_place=?', 'generation=generation+1'];
+        const values: SQLInputValue[] = isDefault ? [] : [change.directoryPlace === 'invalid' ? null : change.directoryPlace ?? null];
         if (change.place !== undefined) {
           const place = placeValue(change.place);
           fields.push('place=?');
@@ -1006,7 +1182,8 @@ export class AccountDatabase {
         for (const entry of change.entries) {
           const key = validKey(entry.key);
           const place = placeValue(entry.place);
-          if (this.run('UPDATE accounts SET place=? WHERE family=? AND id=? AND removed IS NULL AND place IS NULL',
+          if (this.run(`UPDATE accounts SET place=?,directory_place=COALESCE(directory_place,'inferred')
+            WHERE family=? AND id=? AND removed IS NULL AND place IS NULL`,
             place, key.family, key.id)) {
             affected.touch(key);
             affected.touchPlace(key);
@@ -1064,8 +1241,9 @@ export class AccountDatabase {
       case 'invalidate': this.invalidate(key); break;
       case 'place': {
         const place = placeValue(change.place);
-        if (row.place === place) return;
-        this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, ...args);
+        if (row.place === place && !String(row.directory_place).startsWith('inferred')) return;
+        this.run(`UPDATE accounts SET place=?,directory_place=CASE WHEN directory_place='inferred' THEN NULL WHEN directory_place LIKE 'inferred:%' THEN substr(directory_place,10) ELSE directory_place END
+          WHERE family=? AND id=?`, place, ...args);
         affected.touchPlace(key);
         break;
       }

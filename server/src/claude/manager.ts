@@ -45,6 +45,7 @@ import {
   isAccountFamily,
   MAIN_ENGINE_IDS,
   defaultMainEffort,
+  hasAccountCatalog,
   isMainEffort,
   type AccountFamily,
   type DelegateAccountGroup,
@@ -334,7 +335,7 @@ export interface ManagerOptions {
   /** 账号切换事件日志存储；不传时若 dots.stateDir 可用则自动创建 */
   switchLog?: AccountSwitchLog;
   /** rate_limit 时根据额度缓存推荐其它剩余最多的可用账号（无可用返回 null） */
-  suggestAccount?: (exclude: string) => { account: string; remainPct: number } | null;
+  suggestAccount?: (exclude: string, engine: EngineId, model: string | undefined, update?: (pick: StopInfo['suggest'] | null) => void) => StopInfo['suggest'] | null | Promise<StopInfo['suggest'] | null>;
   /**
    * 新会话首条消息发出后记下它的选择（账号 + 对齐后的模型 / 强度）：写该账号的模型记忆、全局默认模型、上次新会话账号。
    * 由 server 接到 StateStore.rememberModelChoice / setLastDraftAccount（与 /api/defaults、draft-account 共用同一批方法）。
@@ -419,6 +420,7 @@ export interface SessionAccounts {
   validateTarget?(accountId: string): { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string };
   /** 会话的原绑定，账号移除后仍保留 */
   boundAccount?(sessionId: string): string | null;
+  directoryReady?(sessionId: string): Promise<void> | undefined;
   /** 当前全局默认账号 id（新会话默认账号） */
   activeId?(): string;
   /** 设置新会话默认账号：不停任何进程、不整页刷新；账号不可用时抛错 */
@@ -927,7 +929,7 @@ export class Manager {
   private readonly piAccountKind: ((accountId: string) => LedgerAccountKind) | undefined;
   private readonly onAccountSwitch: ((ev: AccountSwitchEvent) => void) | undefined;
   private readonly switchLog: AccountSwitchLog | undefined;
-  private readonly suggestAccount: ((exclude: string) => { account: string; remainPct: number } | null) | undefined;
+  private readonly suggestAccount: ManagerOptions['suggestAccount'];
   private readonly onNewSessionStart: ((account: string, config: SessionConfig) => void) | undefined;
   /** 空闲进程因账号/配置不符需要重建时，串行等待旧进程真正退出再启动新进程 */
   private readonly replacingRunner = new Map<string, Promise<void>>();
@@ -1072,7 +1074,7 @@ export class Manager {
         beforeRetry: () => this.foreground.beforeRetry(),
         delegate: id => !!this.peekJobs(id)?.list().some(j => j.state === 'running'),
         account: id => this.sessionAccount(id), defaultAccount: DEFAULT_ID,
-        suggest: account => this.suggestAccount?.(account),
+        suggest: (account, id, update) => this.suggestForSession(id, account, update),
         check: (id, runner) => this.checkRunnerAccount(id, runner), align: (id, config) => this.alignedForSend(id, config),
         restored: (id, runtime) => this.quotaCompacts.get(id) === runtime,
         release: id => { if (this.quotaRetryPaused.delete(id)) this.coordinator.syncFlowHolds(id); },
@@ -1082,10 +1084,18 @@ export class Manager {
             { by: 'system', reason: 'quota' }, { record: false, background: true });
         },
         switch: async (id, stop) => {
-          const pick = this.suggestAccount?.(stop.account ?? this.accounts?.resolve(id).id ?? DEFAULT_ID);
+          const engine = this.engineIdOf(id);
+          const pick = await this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account);
           if (!pick) return { ok: false, error: '没有其它可用账号' };
+          if (!hasAccountCatalog(engine) && !this.modelLists.get(engine + ':' + pick.account)?.length
+              && !this.engineDefaults?.(engine, pick.account)?.model) {
+            await this.engineList(pick.account, false, engine);
+            if (!this.modelLists.get(engine + ':' + pick.account)?.length) return { ok: false, error: '模型不可用' };
+          }
+          if ((await this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account))?.account !== pick.account || this.engineIdOf(id) !== engine)
+            return { ok: false, error: '没有其它可用账号' };
           const { model, effort } = this.defaultConfigForAccount(id, pick.account);
-          if (!this.stops?.isCurrent(id, stop) || this.retrying.has(id)) return { ok: false, busy: true };
+          if (!this.coordinator.retry.canSwitch(id, stop)) return { ok: false, busy: true };
           return this.coordinator.run({ type: 'switch-account', sessionId: id, account: pick.account, model, effort, run: true },
             { by: 'system', reason: 'quota' }, {});
         },
@@ -1100,7 +1110,7 @@ export class Manager {
         switching: id => this.activeAccountSwitches.has(id),
         prompt: (id, answered) => answered ? this.mergedPromptItems(id).some(p => p.id !== answered) : this.hasPendingPrompt(id),
         matches: (id, target) => this.matchesMailbox(id, target),
-        unavailable: id => this.stopUnavailableEngine(id),
+        unavailable: id => this.stopUnavailableEngine(id), directoryReady: id => this.accounts?.directoryReady?.(id),
         error: (id, message) => this.emit(id, { t: 'error', message }), queue: id => this.emitQueue(id),
         extras: id => this.collectResumeExtras(id), fallback: id => this.defaultFallbackConfig(id),
         send: (id, cwd, text, config) => this.sendInternal(id, cwd, text, config, { source: 'system', resume: true }),
@@ -2640,9 +2650,7 @@ export class Manager {
     const aligned = this.alignedForSend(id, config);
     try {
       const account = accounts.resolve(id).id;
-      try {
-        accounts.setDefaultAccount?.(account);
-      } catch { /* 账号不可用（理论上 resolve 已排除）：不改默认 */ }
+      try { accounts.setDefaultAccount?.(account); } catch { /* 账号不可用：不改默认 */ }
       this.onNewSessionStart?.(account, aligned);
     } catch (e) {
       console.warn('[manager] 记录新会话默认账号 / 模型失败:', e instanceof Error ? e.message : e);
@@ -2683,6 +2691,7 @@ export class Manager {
       if (this.shuttingDown) throw new Error('服务正在关闭');
     }
     const engine = this.engineIdOf(id, cwd);
+    if (this.accounts?.directoryReady?.(id)) throw new HttpError(409, '正在核验账号目录，请稍后重试');
     this.requireSessionBinding(id);
     const messageId = opts.msgId ?? randomUUID();
     const { mailbox } = this.dual.local;
@@ -3499,6 +3508,10 @@ export class Manager {
     const bound = this.accounts.boundAccount?.(id);
     if (!account || (bound && account.id !== bound)) throw new HttpError(409, ACCOUNT_UNAVAILABLE);
     return account;
+  }
+
+  private suggestForSession(id: string, account?: string, update?: (pick: StopInfo['suggest'] | null) => void) {
+    return account ? this.suggestAccount?.(account, this.engineIdOf(id), this.sessionConfigOf(id)?.model, update) : null;
   }
 
   private sessionAccount(id: string) {

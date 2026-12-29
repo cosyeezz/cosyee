@@ -125,7 +125,7 @@ describe('独立账号目录（isolated）', () => {
     fs.mkdirSync(dir, { recursive: true });
     const at = Date.now();
     store.accountDb.write([
-      { op: 'add', family: 'claude', account: { id, label, dir, createdAt: at } },
+      { op: 'add', directoryPlace: 'vm', family: 'claude', account: { id, label, dir, createdAt: at } },
       { op: 'observe', key: { family: 'claude', id }, generation: 1, value: { at, login: { status: 'loggedOut' } } },
     ]);
     return id;
@@ -288,7 +288,7 @@ describe('独立账号目录（isolated）', () => {
         occupied: () => false,
         families: () => families,
         sources: {
-          claude: { isLoggingIn: () => false, observeStatus: async () => false },
+          claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false },
           agy: emptySource(), codex: emptySource(), dsh: emptySource(), pi: emptySource(), codebuddy: emptySource(),
         },
         usage: async () => null,
@@ -619,7 +619,7 @@ describe('独立账号目录（isolated）', () => {
 
       // 先登记两个本机账号
       const host = new Accounts(deps);
-      store.accountDb.write([{ op: 'add', family: 'claude', account: { id: 'host1', label: 'Host', dir: hostDir, createdAt: 1 } }]);
+      store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'claude', account: { id: 'host1', label: 'Host', dir: hostDir, createdAt: 1 } }]);
       const apiId = await host.saveApi({ baseUrl: 'https://api.example.test', apiKey: 'sk-host', label: 'Host API', tag: 'hostgroup',
         models: { default: 'claude-sonnet-4-6' } });
       expect(isIsolatedDir(host.dirFor(apiId), 'claude')).toBe(false);
@@ -685,7 +685,7 @@ describe('独立账号目录（isolated）', () => {
         sources: {
           claude: {
             isLoggingIn: () => false,
-            observeStatus: async () => true,
+            currentUsageGeneration: () => undefined, observeStatus: async () => true,
           },
           agy: emptySource,
           codex: emptySource,
@@ -700,8 +700,12 @@ describe('独立账号目录（isolated）', () => {
       });
       cleanup.push(() => svc.stop());
 
-      // 手动触发 usage：传入 manual=true，返回 null 且不写 quotaFailed
-      expect(await svc.usage(isoId)).toBeNull();
+      // 手动采集未执行，不写 quotaFailed。
+      const key = { family: 'claude', id: isoId } as const;
+      const before = store.accountDb.get(key)!.observation!.quota;
+      for (const manual of [true, false]) expect(await svc.collectQuota(key, rec.generation, manual)).toBe(true);
+      expect(usageSpy).toHaveBeenCalledTimes(2);
+      expect(store.accountDb.get(key)!.observation!.quota).toEqual(before);
       expect(usageSpy).toHaveBeenCalledWith(isoId, isoDir, expect.any(AbortSignal), true);
       expect(balanceSpy).not.toHaveBeenCalled();
       const row = store.accountDb.get({ family: 'claude', id: isoId });
@@ -721,7 +725,7 @@ describe('独立账号目录（isolated）', () => {
       const db = store.accountDb;
       const key = { family: 'codex', id: 'guest001' } as const;
       const dir = guest ? path.join(vmAccountRoot('codex'), key.id) : path.join(tmp, key.id);
-      db.write([{ op: 'add', family: 'codex', place: guest ? 'vm' : 'host', account: { id: key.id, dir, label: 'cx', createdAt: 1 } }]);
+      db.write([{ op: 'add', directoryPlace: guest ? 'vm' : 'host', family: 'codex', place: guest ? 'vm' : 'host', account: { id: key.id, dir, label: 'cx', createdAt: 1 } }]);
       db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: { at: Date.now(), ...sample } }]);
       const other = { supportsSnapshotRefresh: () => false, refreshSnapshot: async () => false, isLoggingIn: () => false };
       // 停机时适配器不读登录、不写观测。
@@ -732,7 +736,7 @@ describe('独立账号目录（isolated）', () => {
         db, scheduler, broadcast: () => {}, running: () => 0, occupied: () => false,
         families: () => ({ claude: state, agy: state, codex: state, dsh: state, pi: state,
           codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } }),
-        sources: { claude: { isLoggingIn: () => false, observeStatus: async () => false }, codex, agy: other, codebuddy: other, dsh: other, pi: other },
+        sources: { claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => false }, codex, agy: other, codebuddy: other, dsh: other, pi: other },
         usage: async () => null, balance: async () => null, record: () => {}, cleanupKiro: async () => 'clean',
       });
       cleanup.push(async () => { svc.stop(); await scheduler.shutdown(); });
@@ -787,7 +791,7 @@ describe('独立账号目录（isolated）', () => {
         occupied: () => false,
         families,
         sources: {
-          claude: { isLoggingIn: () => false, observeStatus: async () => true },
+          claude: { isLoggingIn: () => false, currentUsageGeneration: () => undefined, observeStatus: async () => true },
           agy: emptySource, codex: emptySource, codebuddy: emptySource, dsh: emptySource, pi: emptySource,
         },
         usage: async () => null,

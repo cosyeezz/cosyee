@@ -11,6 +11,7 @@ import type { RowAccountMenu } from '../ui/sidebar/SessionRowMenu';
 import type { HeaderAccountMark } from '../ui/header/SessionHeader';
 import type { PlanAccountMenu } from '../ui/prompt/PromptPanel';
 import type { DraftAccountMenu } from '../ui/composer/DraftAccountPicker';
+import { recommendAccount } from '../ui/header/accountAvail';
 import { SwitchAccountDialog, defaultModelConfig, type AccountModelSource } from '../ui/header/SwitchAccountDialog';
 import { HandoffDialog, type HandoffAccountOption, type HandoffTargetSource } from '../ui/header/HandoffDialog';
 import type { EngineCatalog } from '../ui/composer/DraftEnginePicker';
@@ -278,7 +279,16 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
   // 停止提示只读交接设置，说明文字和压缩选项复用已有映射和列表，不启动模型探测。
   const actionable = !!stop && stop.state !== 'retrying' && !compacting;
   const resetFrom = actionable ? stop.account ?? curAccount : null;
-  const suggestAccount = stop?.suggest?.account ?? null;
+  const suggested = stop?.suggest && options.find(a => a.id === stop.suggest?.account);
+  const quota = suggested && quotaOf(accounts, suggested.id);
+  const suggestAccount = suggested && quota ? recommendAccount([{ ...suggested, quota }], curAccount) : null;
+  const [, refreshAdvice] = useState(0);
+  const deadline = suggestAccount && quota ? Math.min(...quota.map(w => w.adviceUntil ?? Infinity)) : Infinity;
+  useEffect(() => {
+    if (!Number.isFinite(deadline) || deadline <= Date.now()) return;
+    const timer = window.setTimeout(() => refreshAdvice(n => n + 1), deadline - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [deadline]);
   useEffect(() => {
     if (resetFrom) void loadPrefs();
   }, [engine, resetFrom, loadPrefs, identity]);
@@ -467,7 +477,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
         await api.handoffSession(id, resetChoices);
         void loadPrefs();
       },
-      onSwitchNow: multi ? () => openDialog(current, stop.suggest?.account ?? null) : undefined,
+      onSwitchNow: multi ? () => openDialog(current, suggestAccount) : undefined,
       onResetAction: (action, compact) => api.setRetryAction(id, action, compact).then(() => {}),
       compactAccounts,
       compactChoices,
@@ -476,7 +486,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
       summary,
       switchSummary,
     };
-  }, [current, list, stop, actionable, multi, openDialog, openHandoff, engine, sources, resetChoices, loadPrefs, compactAccounts, compactChoices, compactLoad, compactScope, loadCompactModels, summary, switchSummary]);
+  }, [current, list, stop, actionable, suggestAccount, multi, openDialog, openHandoff, engine, sources, resetChoices, loadPrefs, compactAccounts, compactChoices, compactLoad, compactScope, loadCompactModels, summary, switchSummary]);
 
   // 会话账号没选网络时，停止提示里可以直接去选
   const networkAccount = current ? current.account ?? activeId : null;

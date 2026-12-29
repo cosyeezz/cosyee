@@ -1564,8 +1564,9 @@ export interface ComponentSummary {
 /** Antigravity 一条额度窗口（同组模型共享）：window = '5h' | 'weekly' | 其它原样透传 */
 export interface AgyQuotaBucket {
   window: string;
+  rejected?: boolean;
   /** 已用百分比 0–100（agy 给的是剩余比例，这里换算成已用，与 Claude 额度一致） */
-  percent: number;
+  percent: number | null;
   severity: UsageSeverity;
   /** 重置时间，毫秒时间戳 */
   resetsAt: number | null;
@@ -1603,12 +1604,6 @@ export interface AccountLastTest {
   model: string;
   at: number;
   error?: string;
-}
-
-/** Antigravity 账号「测试连通性」单次结果 */
-export interface AgyTestResult extends AccountTestResult {
-  /** 测试后回读的最新额度 */
-  quota?: AgyQuota | null;
 }
 
 export type ResetProbeState = 'idle' | 'waiting' | 'sending' | 'checking' | 'warn';
@@ -1671,8 +1666,6 @@ export interface AgyAccountEntry {
   running: number;
   /** 登录的 Google 账号邮箱（优先读自令牌文件，探测结果可作补充，不落盘）；读不到为 null。没起备注名时用它当标题 */
   email?: string | null;
-  /** 各组模型的额度（有存活委派进程时直接读其 language server，无进程时后台探测）；还没读到 / 读取失败为 null */
-  quota?: AgyQuota | null;
   /** 重置探测调度状态（开启或有最近测试记录时下发） */
   resetProbe?: AgyResetProbeStatus;
 }
@@ -1774,8 +1767,6 @@ export interface PiAccountEntry {
   running: number;
   /** 登录的邮箱（能从令牌里读到才有）；读不到为 null */
   email?: string | null;
-  /** 恒为 null：Pi 没有额度接口（字段保留，与其它后端的账号卡片一致） */
-  quota?: null;
   /** 最近一次测试连通性结果摘要 */
   lastTest?: AccountLastTest;
 }
@@ -1793,8 +1784,9 @@ export type CodexLoginMethod = 'chatgpt' | 'deviceAuth' | 'apiKey';
 
 /** Codex 一个限额窗口（primary = 短窗口如 5h，secondary = 长窗口如每周） */
 export interface CodexQuotaWindow {
+  rejected?: boolean;
   /** 已用百分比 0–100 */
-  usedPercent: number;
+  usedPercent: number | null;
   /** 窗口时长（分钟）；未知为 null */
   windowMins: number | null;
   /** 重置时间，毫秒时间戳；未知为 null */
@@ -1846,8 +1838,6 @@ export interface CodexAccountEntry {
   authMode?: 'chatgpt' | 'apiKey' | null;
   /** 套餐类型原始值（同 quota.planType）；还没读到为 null */
   planType?: string | null;
-  /** 限额；还没读到 / 读取失败 / API Key 账号为 null */
-  quota?: CodexQuota | null;
   /** 重置探测调度状态（仅 Codex 订阅账号下发） */
   resetProbe?: ResetProbeStatus;
   /** 最近一次测试连通性结果摘要 */
@@ -1897,13 +1887,6 @@ export interface CodeBuddyAccountEntry {
   nickname?: string | null;
   /** 怎么加进来的：复制本机登录 / 网页登录；旧数据没有 */
   source?: CodeBuddyLoginMethod | null;
-  /**
-   * 额度：CodeBuddy 没有查询额度的接口，这里是委派时从用量帧里观测到的各计费模型已用百分比（最近一次，只在内存里）；
-   * 还没观测到为空数组。
-   */
-  quota?: CodeBuddyQuotaObserved[];
-  /** WorkBuddy 积分余额快照（来自积分接口，节流刷新）；还没查到为空 */
-  credits?: CodeBuddyCredits;
   /** 最近一次测试连通性结果摘要 */
   lastTest?: AccountLastTest;
 }
@@ -2017,8 +2000,6 @@ export interface DshAccountEntry {
   authMode?: DshLoginMethod | null;
   /** API Key 账号的自定义 Base URL（只显示 origin）；官方地址为 null */
   baseUrl?: string | null;
-  /** 余额；还没读到 / 读取失败 / 自定义 Base URL 为 null */
-  quota?: DshQuota | null;
   /** 最近一次测试连通性结果摘要 */
   lastTest?: AccountLastTest;
 }
@@ -2613,8 +2594,8 @@ export interface UsageLimit {
   rejected?: boolean;
   /** session=当前 5 小时会话窗口；weekly=每周总额；scoped=某个模型单独的每周额度 */
   kind: 'session' | 'weekly' | 'scoped';
-  /** 0–100 */
-  percent: number;
+  /** 0–100；未知不能当作未使用。 */
+  percent: number | null;
   severity: UsageSeverity;
   /** 重置时间，毫秒时间戳 */
   resetsAt: number | null;
@@ -2696,8 +2677,7 @@ export interface UsageInfo {
 // GET  /api/preview/:token/raw              → 文件原始内容（仅图片）
 // POST /api/defaults {model,effort,account?} → { ok: true }   记住模型与思考强度（全局，下次启动沿用）；带 account 时同时记为该账号的
 //                                             最后一次配置（Bootstrap.accountConfigs，新会话草稿切到该账号时选回）
-// GET  /api/usage?refresh=1&session=&account= → UsageInfo | null   订阅额度（refresh=1 跳过缓存）；带 session 时取该会话所用账号的额度（并行模式），
-//                                             否则取当前账号的；带 account=<账号 id> 时取指定账号的（各账号各自缓存，账号菜单逐个账号显示额度用），优先于 session；账号不存在 404
+// POST /api/accounts/turn-end {session} → 202 {}   本机界面通知轮末；服务端按当前会话绑定补采，额度只从账号快照读取
 // POST /api/skills {name, mode}             → { ok: true }   设置一个 skill 的状态（全局，存 ~/.cosyee/state.json，不改 ~/.claude 配置）；
 //                                             立即下发给所有运行中的会话，订阅者随后收到新的 context
 // POST /api/skills {modes: {名字: mode}}    → { ok: true }   批量设置（勾选批量操作与撤销用），只落盘 / 下发 / 采集一次

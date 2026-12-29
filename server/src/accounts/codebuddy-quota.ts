@@ -1,4 +1,4 @@
-// CodeBuddy 按模型限额观测的持久化与 CLI transcript 回填。
+// CodeBuddy 按模型限额观测的校验与 CLI transcript 回填。
 // 数据源只有每次模型响应的 usage.quota {model, percent, reset_at}；CLI 会把它落盘在账号目录
 // <dir>/.codebuddy/projects/<proj>/<sessionId>.jsonl 的 providerData.rawUsage.quota（很多行是 null）。
 // 这里只读 transcript 尾部，绝不读 / 存任何凭据。
@@ -14,39 +14,12 @@ export const TRANSCRIPT_MAX_FILES = 20;
 /** 每个文件只读最后这么多字节 */
 export const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 
-type Store = Record<string, CodeBuddyQuotaObserved[]>;
-
 /** 文件没有可信身份，不能独立证明归属。重开及换代均以当前 SQL 行的模型观测为准。 */
 export function currentModelQuota(value: unknown, now: number): CodeBuddyQuotaObserved[] {
   if (!Array.isArray(value)) return [];
   return value.map(q => q && typeof q === 'object' ? parseObserved(q, now) : null)
     .filter((q): q is CodeBuddyQuotaObserved => !!q && q.at <= now)
     .sort((a, b) => b.at - a.at);
-}
-
-/** 读持久化文件；格式不对、过期（resetAt<=now）的丢弃 */
-export function loadQuotaFile(file: string, now: number): Map<string, Map<string, CodeBuddyQuotaObserved>> {
-  const out = new Map<string, Map<string, CodeBuddyQuotaObserved>>();
-  let raw: unknown;
-  try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return out;
-  }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  for (const [id, arr] of Object.entries(raw as Store)) {
-    if (!Array.isArray(arr)) continue;
-    for (const e of arr) {
-      if (!e || typeof e !== 'object') continue;
-      const q = parseObserved(e, now);
-      if (!q) continue;
-      let m = out.get(id);
-      if (!m) out.set(id, (m = new Map()));
-      const prev = m.get(q.model);
-      if (!prev || q.at >= prev.at) m.set(q.model, q);
-    }
-  }
-  return out;
 }
 
 function parseObserved(e: unknown, now: number): CodeBuddyQuotaObserved | null {
@@ -57,25 +30,6 @@ function parseObserved(e: unknown, now: number): CodeBuddyQuotaObserved | null {
   if (resetAt !== null && resetAt <= now) return null;
   const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : 0;
   return { model: o.model.slice(0, 80), percent: Math.max(0, Math.min(100, o.percent)), resetAt, at };
-}
-
-/** 原子写（临时文件 + rename）；失败静默 */
-export function saveQuotaFile(file: string, data: Map<string, Map<string, CodeBuddyQuotaObserved>>, now: number): void {
-  const store: Store = {};
-  for (const [id, m] of data) {
-    const arr = [...m.values()].filter((q) => q.resetAt === null || q.resetAt > now);
-    if (arr.length) store[id] = arr;
-  }
-  const tmp = `${file}.${process.pid}.tmp`;
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(store), 'utf8');
-    fs.renameSync(tmp, file);
-  } catch {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch { /* ignore */ }
-  }
 }
 
 async function readTail(file: string, size: number): Promise<string> {

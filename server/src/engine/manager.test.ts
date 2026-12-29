@@ -9,7 +9,6 @@ import { StopStore } from '../stops.js';
 import { DotState } from '../state.js';
 import { StateStore } from '../workspaces.js';
 import { testSessionPorts, testSessions } from '../session/sessionFixture.js';
-import { parseAgyUsage, parseCodexUsage } from '../usage.js';
 import { TranscriptStore } from './kit/transcript.js';
 import { SessionStore } from '../session/store.js';
 import type { EngineModel } from './types.js';
@@ -198,11 +197,6 @@ it.each(['agy', 'pi'] as const)('%s 排空停机后换号，以原生会话启�
   else for (const suffix of ['', '-wal', '-shm']) {
     expect(fs.readFileSync(path.join(dest, 'native.db' + suffix), 'utf8')).toBe('data' + suffix);
   }
-});
-
-it('agy 额度映射到 UsageProvider 的窗口', () => {
-  expect(parseAgyUsage({ command: { data: { groups: [{ buckets: [{ window: 'weekly', remaining_fraction: 0.25 }] }] } } }, 10))
-    .toMatchObject({ at: 10, limits: [{ kind: 'weekly', percent: 75 }] });
 });
 
 // afterEach 逆序执行，删除临时目录前先关闭共享夹具的 SQLite 连接。
@@ -784,11 +778,6 @@ it('Codex 缺失 rollout 时保留原绑定并报错', async () => {
   expect(events).toHaveBeenLastCalledWith({ sessionId: id, state: 'failed', from: 'a', to: 'b', error });
   expect(bind).not.toHaveBeenCalled();
   expect(engines.get(id)).toEqual({ engine: 'codex', accountId: 'a', nativeId: 'missing' });
-});
-
-it('Codex 额度转换为主会话用量', () => {
-  expect(parseCodexUsage({ rateLimits: { primary: { usedPercent: 20 }, secondary: { usedPercent: 40 } } }, 1))
-    .toMatchObject({ at: 1, limits: [{ kind: 'session', percent: 20 }, { kind: 'weekly', percent: 40 }] });
 });
 
 it('非 Claude 引擎冷启动 probeContext 不拉起 CLI 进程，直接返回静态目录与 toolCatalog', async () => {

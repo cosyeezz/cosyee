@@ -140,7 +140,7 @@ export function createClaudeDriver(ctx: DriverContext, idle?: ClaudeIdleOptions)
       if (!s.models.length) throw fault('MODEL_UNAVAILABLE', 'Claude 未返回可用模型');
       return s.models;
     }),
-    quota: account => inspect(account, s => s.quota()),
+    quota: (account, options) => inspect(account, s => s.quota(options?.signal)),
     inventory: (account, o) => inspect(account, s => s.inventory(), o.cwd, o.resources),
     release,
     async dispose() {

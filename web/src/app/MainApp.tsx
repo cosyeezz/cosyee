@@ -2609,8 +2609,8 @@ export function MainApp() {
   const loadUsage = useCallback(async (refresh: boolean | 'turn') => {
     if (!usageId || !usageKind || !usageRow || authLostRef.current || liveUsageTarget.current !== usageTarget) return null;
     if (refresh === 'turn' && turnSession && MAIN_ENGINES[usageKind].ui.meter === 'turn') {
-      // 旧接口只有采集时间，不能区分失败保留值。只通知采集，结果由账号快照下发。
-      void api.usage(false, turnSession, usageId, 'turn', usageKind).catch(() => {});
+      // 服务端按当前绑定补采，结果只由账号快照下发。
+      void api.turnEnd(turnSession).catch(() => {});
     }
     return usageSnapshot;
   }, [usageId, usageKind, usageTarget, turnSession, usageRow, usageSnapshot]);

@@ -14,6 +14,7 @@ import { type AgyStatus, findLsPort, parseQuota, quotaGroupName } from './accoun
 import type { AgyQuota } from '@cosyee/shared';
 import { accountUseCount, acquireAccountUse, createAccountPurge } from './accounts/account-purge.js';
 import * as accountFiles from './accounts/fs.js';
+import { isolatedAccountsRoot } from './accounts/isolated.js';
 import * as agyLedger from './ledger/collect/agy.js';
 import { delegateQuota } from './delegate/quota.js';
 import { loginFacade } from './accounts/managerLoginTestHelper.js';
@@ -44,6 +45,8 @@ afterEach(async () => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+  expect(path.dirname(tmp)).toBe(path.resolve(os.tmpdir()));
+  expect(path.basename(tmp)).toMatch(/^cosyee-agy-acc-/);
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
@@ -200,7 +203,7 @@ function addStored(
   const dir = path.join(agyRoot, id);
   fs.mkdirSync(dir, { recursive: true });
   if (o.token !== null) fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), o.token ?? tokenJson(null));
-  h.store.accountDb.write([{ op: 'add', family: 'agy', account: {
+  h.store.accountDb.write([{ op: 'add', directoryPlace: 'host', family: 'agy', account: {
     id, label: id, dir, createdAt, ...(o.identityHash ? { identityHash: o.identityHash } : {}),
   } }]);
   return dir;
@@ -338,7 +341,7 @@ describe('AgyAccounts 登录、判重与重新登录', () => {
     expect(list.list.map((a) => a.label)).toEqual(['', '']);
     expect(list.list.map((a) => a.email)).toEqual(['Alice@Example.com', 'Bob@Example.com']);
     expect(list.list.map((a) => a.active)).toEqual([true, false]);
-    expect(list.list.every((a) => a.loggedIn === true && a.isDefault === false && a.plan === null && a.quota === null)).toBe(true);
+    expect(list.list.every((a) => a.loggedIn === true && a.isDefault === false && a.plan === null && !('quota' in a))).toBe(true);
 
     await h.store.idle();
     const state = fs.readFileSync(path.join(tmp, 'state.json'), 'utf8');
@@ -1264,7 +1267,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
         email: 'second@example.com', login: { status: 'loggedIn', lastLoginAt: null },
         quota: { status: 'unknown', value: null, checkedAt: null },
       } });
-      expect(h.accounts.list({ probe: false }).list[0]).toMatchObject({ email: 'second@example.com', plan: null, quota: null });
+      expect(h.accounts.list({ probe: false }).list[0]).toMatchObject({ email: 'second@example.com', plan: null });
     } finally {
       resume();
       await pending;
@@ -1562,9 +1565,10 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
 
     // 首次 list 不阻塞，立即返回 quota=null，后台异步刷新
     const l0 = h.accounts.list();
-    expect(l0.list[0]!.quota).toBeNull();
+    expect(l0.list[0]).not.toHaveProperty('quota');
+    expect(h.accounts['observedQuota']('acc00001')).toBeNull();
     expect(l0.list[0]!.email).toBe('tok@example.com');
-    await until(() => h.accounts.list().list[0]!.quota !== null);
+    await until(() => h.accounts['observedQuota']('acc00001') !== null);
 
     expect(spawnProbe).not.toHaveBeenCalled();
     expect(probeStatus).toHaveBeenCalledTimes(1);
@@ -1573,7 +1577,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     const l1 = h.accounts.list();
     // 邮箱仍以令牌文件为准
     expect(l1.list[0]!.email).toBe('tok@example.com');
-    expect(l1.list[0]!.quota?.groups[0]!.buckets[0]!.percent).toBe(20);
+    expect(h.accounts['observedQuota'](l1.list[0]!.id)?.groups[0]!.buckets[0]!.percent).toBe(20);
 
     // 90 秒内再调用 list() 不重复刷新
     clock += 89_000;
@@ -1585,7 +1589,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     clock += 2_000;
     pct = 45;
     h.accounts.list();
-    await until(() => h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent === 45);
+    await until(() => h.accounts['observedQuota']('acc00001')?.groups[0]!.buckets[0]!.percent === 45);
     expect(probeStatus).toHaveBeenCalledTimes(2);
     expect(h.changed).toHaveBeenCalledTimes(2);
     expect(spawnProbe).not.toHaveBeenCalled();
@@ -1598,7 +1602,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
 
     pct = 55;
     h.accounts.list({ refresh: true });
-    await until(() => h.accounts.list({ probe: false }).list[0]!.quota?.groups[0]!.buckets[0]!.percent === 55);
+    await until(() => h.accounts['observedQuota']('acc00001')?.groups[0]!.buckets[0]!.percent === 55);
     expect(probeStatus).toHaveBeenCalledTimes(3);
     h.accounts.dispose();
   });
@@ -1635,14 +1639,14 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     // 连续多次并发 list 只启动 1 次探测，且不探测未登录账号
     h.accounts.list();
     h.accounts.list({ refresh: true });
-    await until(() => h.accounts.list().list.find((a) => a.id === 'acc00002')?.quota !== null);
+    await until(() => h.accounts['observedQuota']('acc00002') !== null);
     await h.accounts.waitCleanups();
 
     expect(spawnProbe).toHaveBeenCalledTimes(1);
     const entry = h.accounts.list().list.find((a) => a.id === 'acc00002')!;
     expect(entry.plan).toBe('Google AI Pro');
     expect(entry.email).toBe('probed@example.com');
-    expect(entry.quota?.groups[0]!.buckets[0]!.percent).toBe(60);
+    expect(h.accounts['observedQuota'](entry.id)?.groups[0]!.buckets[0]!.percent).toBe(60);
     expect(entry.loggedIn).toBe(true);
     expect(h.accounts.list().list.find((a) => a.id === 'off00001')!.loggedIn).toBe(false);
     // 探测空会话已清理
@@ -1686,7 +1690,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     const dir = addStored(h, 'acc00004', 1);
 
     h.accounts.list();
-    await until(() => h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent === 35);
+    await until(() => h.accounts['observedQuota'](h.accounts.list().list[0]!.id)?.groups[0]!.buckets[0]!.percent === 35);
 
     // 下次刷新失败：保留旧缓存，不报错，不触发 onChanged
     h.changed.mockClear();
@@ -1695,7 +1699,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     h.accounts.list({ refresh: true });
     await until(() => probeStatus.mock.calls.length === 2);
     await tick();
-    expect(h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent).toBe(35);
+    expect(h.accounts['observedQuota'](h.accounts.list().list[0]!.id)?.groups[0]!.buckets[0]!.percent).toBe(35);
     expect(h.changed).not.toHaveBeenCalled();
 
     // 墓碑禁止复用 ID。直接核实旧缓存已清，换一个 ID 添加也不能继承旧额度。
@@ -1708,8 +1712,52 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
       id: 'acc00004', label: '', dir: path.join(agyRoot, 'another1'), createdAt: 2,
     } }])).toThrow();
     addStored(h, 'acc00008', 2);
-    expect(h.accounts.list().list[0]!.quota).toBeNull();
+    expect(h.accounts['observedQuota'](h.accounts.list().list[0]!.id)).toBeNull();
     h.accounts.dispose();
+  });
+
+  it('VM 账号无本地邮箱且未登记身份时，列表仍按已有额度显示周窗口', () => {
+    const h = makeHarness();
+    const key = { family: 'agy', id: 'quota021' } as const;
+    const dir = path.join(isolatedAccountsRoot('agy'), key.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'antigravity-oauth-token'), tokenJson(null));
+    const db = h.store.accountDb;
+    db.write([{ op: 'add', directoryPlace: 'vm', family: key.family, account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+    expect(db.get(key)?.place).toBe('vm');
+    expect(db.get(key)?.identityHash).toBeFalsy();
+    const at = Date.now();
+    const quota = sampleQuota(42, at);
+    quota.groups[0]!.buckets[0]!.window = 'weekly';
+    db.write([{ op: 'observe', key, generation: 1, value: { at, quota, login: { status: 'loggedIn' } } }]);
+    expect(h.accounts.list({ probe: false }).list).toMatchObject([
+      { id: key.id, loggedIn: true, resetProbe: { window: 'weekly' } },
+    ]);
+  });
+
+  it('列表令牌写入未满两秒逐次读取，满两秒才缓存身份', () => {
+    const h = makeHarness();
+    const dir = addStored(h, 'quota022', 1, { token: tokenJson(['cache', 'example.invalid'].join('@')) });
+    const file = path.join(dir, 'antigravity-oauth-token');
+    const st = fs.lstatSync(file, { bigint: true });
+    const latest = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
+    const written = Number((latest + 999_999n) / 1_000_000n);
+    const clock = vi.spyOn(Date, 'now');
+    const read = vi.spyOn(fs, 'readFileSync');
+    try {
+      const listAt = (age: number) => {
+        clock.mockReturnValue(written + age);
+        h.accounts.list({ probe: false });
+        return read.mock.calls.filter(([name]) => name === file).length;
+      };
+      expect(listAt(1500)).toBe(1);
+      expect(listAt(1999)).toBe(2);
+      expect(listAt(2000)).toBe(3);
+      expect(listAt(2001)).toBe(3);
+    } finally {
+      read.mockRestore();
+      clock.mockRestore();
+    }
   });
 
   it('dispose 终止进行中的探测进程', async () => {
@@ -1748,7 +1796,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
       at: now, login: { status: 'loggedIn' }, email: 'first@example.com', quota: sampleQuota(10, now),
     } }]);
     const before = db.get(key);
-    expect(h.accounts.list({ probe: false }).list[0]?.quota).toEqual(before?.observation?.quota.value);
+    expect(h.accounts['observedQuota'](key.id)).toEqual(before?.observation?.quota.value);
     const revision = db.revision;
     const current = h.accounts.captureAccount(key.id);
     const record = vi.spyOn(agyLedger, 'recordAgyQuotaSnapshot');
@@ -1772,7 +1820,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
       await h.accounts.waitCleanups();
       expect(db.revision).toBe(revision);
       expect(db.get(key)).toEqual(before);
-      expect(h.accounts.list({ probe: false }).list[0]?.quota).toBeNull();
+      expect(h.accounts['observedQuota'](key.id)).toBeNull();
       expect(h.changed).not.toHaveBeenCalled();
       expect(accountUseCount(db, key)).toBe(0);
       expect(record).not.toHaveBeenCalled();
@@ -1827,7 +1875,7 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
     expect(h.accounts.captureAccount(key.id)()).toBe(true);
     expect(db.revision).toBe(revision);
     expect(db.get(key)?.observation).toBeUndefined();
-    expect(h.accounts.list({ probe: false }).list[0]?.quota).toBeNull();
+    expect(h.accounts['observedQuota'](key.id)).toBeNull();
     expect(h.changed).not.toHaveBeenCalled();
     expect(accountUseCount(db, key)).toBe(0);
   });
@@ -1882,13 +1930,13 @@ describe('AgyAccounts 额度与账号信息刷新', () => {
 
     await h.accounts.refreshFromLiveProc('acc00006', 9999, { retry: true });
     expect(probeStatus).toHaveBeenCalledTimes(2);
-    expect(h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent).toBe(15);
+    expect(h.accounts['observedQuota'](h.accounts.list().list[0]!.id)?.groups[0]!.buckets[0]!.percent).toBe(15);
 
     // 紧接着一轮委派结束（未满 90s），立即刷新到最新额度
     clock += 5_000;
     await h.accounts.refreshFromLiveProc('acc00006');
     expect(probeStatus).toHaveBeenCalledTimes(3);
-    expect(h.accounts.list().list[0]!.quota?.groups[0]!.buckets[0]!.percent).toBe(55);
+    expect(h.accounts['observedQuota'](h.accounts.list().list[0]!.id)?.groups[0]!.buckets[0]!.percent).toBe(55);
     h.accounts.dispose();
   });
 });

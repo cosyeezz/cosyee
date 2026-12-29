@@ -86,6 +86,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 2 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
+    await store.accountDb.directoriesReady();
     let running = true, skew = 0;
     const resolveCodex = vi.fn(() => installed ? { execPath: 'host-only' } as never : null);
     const readRateLimits = vi.fn(async (_o: { account: { id: string } }) => ({ rateLimits: { primary: { usedPercent: 35 } } }));
@@ -154,13 +155,15 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 1 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
+    await store.accountDb.directoriesReady();
     let running = true, skew = 0;
     const timers: (() => void)[] = [];
     const resolveCodex = vi.fn(() => null);
-    const readRateLimits = vi.fn(async (): Promise<unknown> => ({ rateLimits: { primary: { usedPercent: 35 } } }));
+    const readAccount = vi.fn(async (_o: { signal?: AbortSignal }) => ({ account: { type: 'chatgpt' }, requiresOpenaiAuth: true }));
+    const readRateLimits = vi.fn(async (_o: { signal?: AbortSignal }): Promise<unknown> => ({ rateLimits: { primary: { usedPercent: 35 } } }));
     const runTest = vi.fn(async (_o: { startVm?: boolean }) => ({ ok: true, model: 'base', ms: 1 }));
     const create = () => new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
-      isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readRateLimits, runTest,
+      isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readAccount, readRateLimits, runTest,
       setTimer: fn => timers.push(fn), clearTimer: () => {} });
     let acc = create();
     onTestFinished(async () => { acc.dispose(); await cleanup(); });
@@ -169,6 +172,30 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const signal = new AbortController().signal;
     expect(await acc.refreshSnapshot(key.id, 1, signal)).toBe(true);
     const old = store.accountDb.get(key)?.observation;
+
+    vi.useFakeTimers();
+    try {
+      readAccount.mockImplementationOnce(async () => {
+        await new Promise(resolve => setTimeout(resolve, 15_000));
+        return { account: { type: 'chatgpt' }, requiresOpenaiAuth: true };
+      });
+      readRateLimits.mockImplementationOnce(async () => {
+        await new Promise(resolve => setTimeout(resolve, 5_001));
+        return { rateLimits: { primary: { usedPercent: 90 } } };
+      });
+      skew += 1000;
+      const work = acc.refreshSnapshot(key.id, store.accountDb.get(key)!.generation, signal);
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(readRateLimits).toHaveBeenCalledTimes(2);
+      const deadline = readRateLimits.mock.calls.at(-1)![0].signal!;
+      expect(deadline).toBe(readAccount.mock.calls.at(-1)![0].signal);
+      expect(deadline.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(deadline.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await work).toBe(false);
+      expect(store.accountDb.get(key)?.observation).toEqual(old);
+    } finally { vi.useRealTimers(); }
 
     // 客体没给结果，或读到一半停机，都不算一次采集。
     skew += 3600_000;
@@ -183,7 +210,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     writeResetProbeEnabled(dir, true);
     const left = allocateStagingDir({ root: vmAccountRoot('codex'), family: 'codex', db: store.accountDb });
     acc = create();
-    expect(acc.list({ probe: false }).list[0].quota).toEqual(old?.quota.value);
+    expect(acc['observedQuota'](acc.list({ probe: false }).list[0].id)).toEqual(old?.quota.value);
     resolveCodex.mockClear();
     readRateLimits.mockClear();
     acc.init();
@@ -218,6 +245,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: 'codex', place: 'host', account: { id: 'local001', dir: host.home, label: 'local', createdAt: 1 } },
       { op: 'add', family: 'codex', place: 'vm', account: { id: 'guest001', dir, label: 'guest', createdAt: 2 } },
     ]);
+    await store.accountDb.directoriesReady();
     const info = { execPath: 'fake-host', rawPath: 'fake-host', installKind: 'npm' } as const;
     vi.spyOn(localCli, 'resolveCodexInfo').mockReturnValue(info);
     vi.spyOn(localCli, 'readCodexVersion').mockResolvedValue('0.177.1');
@@ -228,7 +256,9 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const bindings = { namespaceOf: (r: { accountId: string }) => vm(r.accountId) ? 'direct' : null,
       info: () => ({ mode: 'direct', placement: 'vm', state: blocked ? 'fault' : 'ok' } as const), onChange: () => () => {} };
     const acc = new CodexAccounts({ store, resolveCodex: () => info, baseHome: () => path.join(tmp, 'default'), isVmAccount: vm,
-      vmRunning: () => running, readRateLimits: o => runtime.codexRateLimits(o.account.id) });
+      vmRunning: () => running, readRateLimits: o => runtime.codexRateLimits(o.account.id, o.signal) });
+    let hold = false;
+    const waiting: AbortSignal[] = [];
     const spawn = vi.fn(guest.spawn);
     const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: acc,
       createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
@@ -250,6 +280,14 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
               cli: { command: 'guest-cli', version: outdated ? '0.100.0' : '0.177.1' }, fetch: unexpected });
             const start = driver.start.bind(driver);
             driver.start = (spec, emit) => { starts.push(spec); return start(spec, emit); };
+            const pause = (signal?: AbortSignal) => new Promise<null>(resolve => {
+              if (!signal) throw Error('客体未收到取消信号');
+              waiting.push(signal);
+              signal.addEventListener('abort', () => resolve(null), { once: true });
+            });
+            const inspect = driver.inspect!.bind(driver), quota = driver.quota!.bind(driver);
+            driver.inspect = (a, op, signal) => hold ? pause(signal) : inspect(a, op, signal);
+            driver.quota = (a, opts) => hold ? pause(opts?.signal) : quota(a, opts);
             const dispose = await bindDriver(b, driver);
             b.handle('driver.init', async () => {});
             b.handle('driver.dispose', dispose);
@@ -279,9 +317,18 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(quota).toBeTruthy();
     expect(await acc.refreshSnapshot(account.accountId, 1, new AbortController().signal)).toBe(true);
     expect(guest.wire.some(r => r.method === 'account/rateLimits/read')).toBe(true);
+    hold = true;
+    const cancel = new AbortController();
+    const pending = Promise.allSettled([engine.quota(account, { signal: cancel.signal }),
+      runtime.codexRateLimits(account.accountId, cancel.signal)]);
+    try { await waitFor(() => waiting.length === 2); }
+    finally { cancel.abort(); }
+    expect(waiting.every(s => s.aborted)).toBe(true);
+    await pending;
+    hold = false;
     running = false;
     expect(await engine.models({ account, fresh: true })).toEqual(models);
-    expect(await engine.quota(account, { fresh: true })).toEqual(quota);
+    expect(await engine.quota(account)).toBeNull();
     expect(await runtime.codexRateLimits(account.accountId)).toBeNull();
     expect(running).toBe(false);
     expect(host.wire).toHaveLength(0);
@@ -339,15 +386,16 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       await cleanup();
     });
 
-    const subDir = path.join(root, 'abcd2001');
-    const apiDir = path.join(root, 'abcd2002');
+    const subDir = path.join(vmAccountRoot('codex'), 'abcd2001');
+    const apiDir = path.join(vmAccountRoot('codex'), 'abcd2002');
     writeCodexChatgptAuth(subDir, 'vm@example.com', 'acct-vm');
     writeCodexApiKeyAuth(apiDir);
     store.accountDb.write([
-      { op: 'add', family: 'codex', account: { id: 'abcd2001', dir: subDir, label: 'VM Sub', createdAt: 1 } },
-      { op: 'add', family: 'codex', account: { id: 'abcd2002', dir: apiDir, label: 'VM Api', createdAt: 2 } },
+      { op: 'add', family: 'codex', place: 'vm', account: { id: 'abcd2001', dir: subDir, label: 'VM Sub', createdAt: 1 } },
+      { op: 'add', family: 'codex', place: 'vm', account: { id: 'abcd2002', dir: apiDir, label: 'VM Api', createdAt: 2 } },
     ]);
 
+    await store.accountDb.directoriesReady();
     const signal = new AbortController().signal;
     // 订阅账号：自动采集 + 手动测试均通过
     expect(acc.supportsSnapshotRefresh('abcd2001')).toBe(true);
@@ -393,6 +441,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: 'pi', account: { id: 'abcd3002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
+    await store.accountDb.directoriesReady();
     // 虚拟机 Pi 放行
     const ok = await pi.testAccount('abcd3001');
     expect(ok.ok).toBe(true);
@@ -426,6 +475,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       { op: 'add', family: 'pi', account: { id: 'abcd4002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
+    await store.accountDb.directoriesReady();
     store.accountDb.write([{ op: 'active', family: 'pi', id: 'abcd4002' }]);
     expect(pi.activeId()).toBe('abcd4001');
     expect(pi.list().installed).toBe(false);
@@ -464,6 +514,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
         identityHash: piIdentity('test', readPiCredential(home, 'test')).identity!,
       } }]);
     }
+    await store.accountDb.directoriesReady();
     const installed = async () => ({ kind: 'npm' as const, package: '@earendil-works/pi-coding-agent', version: '1.11.0', bin: 'pi' });
     expect(acc.list().list.map(a => a.id).sort()).toEqual(['guest001', 'local001']);
     const placed = piPlacement('local', () => acc, installed, undefined, vm);

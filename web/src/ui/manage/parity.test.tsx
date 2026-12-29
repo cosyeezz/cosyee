@@ -319,10 +319,15 @@ it('Kiro Google 回调错误可原地修正；收尾短暂失败后继续，套�
   let refresh!: Parameters<ManageClient['subscribeState']>[0];
   client.subscribeState = fn => { refresh = fn; return () => {}; };
   client.getAccountDisplayMeta = (_, id) => id !== 'created' ? undefined : { row: {
-    family: 'claude', id, kiro: {}, quota: failed ? { status: 'failed', value: null } : { status: 'ok', value: {
-      kind: 'kiro', info: { subscription: 'KIRO PRO', used: 0.39, limit: 320, resetsAt: null },
+    family: 'claude', id, name: null, kiro: { method: 'builderId', proxy: 'stopped', credential: 'unknown' },
+    place: 'host', label: '', plan: null, active: false, isDefault: false, delegateDefault: false, disabled: false,
+    showInQuota: true, maxRuns: 12, displayGroupId: null,
+    login: { status: 'loggedIn', lastLoginAt: null, checkedAt: 1, expiresAt: null },
+    quota: { status: failed ? 'failed' : 'ok', fetchedAt: 1, checkedAt: 1 },
+    unifiedQuota: { family: 'kiro', windows: [], sampledAt: 1, unavailableReason: null, detail: {
+      kind: 'kiro', balance: { subscription: 'KIRO PRO', used: 0.39, limit: 320, resetsAt: null },
     } },
-  } as AccountRow };
+  } };
   const pending = flow('kiro', { waiting: { input: 'callback', openIn: null, authCode: 'none' } });
   vi.spyOn(client, 'getLogin').mockResolvedValueOnce(pending).mockRejectedValueOnce(new Error('正在收尾')).mockResolvedValue(done('kiro'));
   const submit = vi.spyOn(client, 'submitLoginCode').mockRejectedValueOnce(new Error('回调无效')).mockResolvedValue(flow('kiro', { status: 'preparing' }));

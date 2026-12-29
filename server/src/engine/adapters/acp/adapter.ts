@@ -38,7 +38,6 @@ export interface AdapterOptions {
   locate?(): Promise<Cli | undefined>;
   install(): Promise<GuestInstall>;
   legacy?(sessionId: string): Promise<AdoptedSession | null>;
-  quota?(account: AccountRef): Promise<QuotaWindow[] | null>;
   accountGeneration?(account: AccountRef): number | undefined;
   observeQuota?(account: AccountRef, window: QuotaWindow, generation?: number): void;
   /** 引擎支持但当前按会话无法保证可用的能力，原因直接给用户看 */
@@ -61,7 +60,7 @@ export function adapter(type: Family, o: AdapterOptions,
   const ref = (accountId: string) => ({ machine: o.machine, type, accountId });
   const login = o.login;
   const hasLogin = typeof login === 'function';
-  const caps = [...REQUIRED_CAPS, ...optional, ...(o.quota ? ['quota'] : [])];
+  const caps = [...REQUIRED_CAPS, ...optional];
   if (hasLogin && !caps.includes('login')) caps.push('login');
   const declaredCaps = caps.filter((id, i) => caps.indexOf(id) === i && (id !== 'login' || hasLogin));
   async function account(id: string, login = false) {
@@ -125,7 +124,6 @@ export function adapter(type: Family, o: AdapterOptions,
     },
     async hostCall(op, payload, { accountId }) {
       const a = ref(accountId);
-      if (op === 'quota' && o.quota) return o.quota(a);
       if (op === 'accountGeneration') return o.accountGeneration?.(a) ?? null;
       if (op === 'observeQuota' && o.observeQuota) {
         const p = payload as { window?: QuotaWindow; generation?: unknown } & QuotaWindow;

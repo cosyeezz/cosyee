@@ -4,11 +4,11 @@
 // 只收在管理账号里打开「在额度面板显示」（showInQuota）且没有停用的账号；没有额度数据的类型（API Key、Pi）不进看板。
 import type { AccountEntry, AccountKey, AccountRow, AgyAccountEntry, CodeBuddyAccountEntry, CodexAccountEntry, DshAccountEntry } from '@cosyee/shared';
 import { KIND_UI } from '../manage/kindUi';
-import { familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
+import { decideLiveWindows, liveQuotaWindows, familyOfKind, type AccountKind, worstQuotaSeverity, pickSessionAndWeekWindows, selectAgyBoardWindows, selectCodexBoardWindows, shortQuotaWindowLabel } from '@cosyee/shared';
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
-  displayWindows, meterInfo, formatMoney, remainingOf, decideLiveWindows, liveQuotaWindows,
+  displayWindows, meterInfo, formatMoney, remainingOf,
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';
@@ -104,7 +104,7 @@ export function loginIssue(row: AccountRow, now: number) {
 export function quotaIssue(q: AccountRow['quota'] | Extract<AccountRow, { family: 'codebuddy' }>['credits']) {
   switch (q.status) {
     case 'expired': return '样本已过期';
-    case 'failed': return q.value ? '刷新失败' : '查询失败';
+    case 'failed': return q.fetchedAt !== null ? '刷新失败' : '查询失败';
     case 'resetPending': return '重置待确认';
     case 'unknown': return '额度未知';
     case 'unavailable': return '不可查询';
@@ -255,7 +255,7 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
       const issue = quotaIssue(q);
       row.issue = problem && row.fetchedAt != null ? `${problem} · 上次有效值`
         : problem ?? (issue === '查询失败' ? null : issue ?? row.issue);
-      if (!q.value || problem) row.fail = true;
+      if (q.fetchedAt === null || problem) row.fail = true;
     }
   }
   return groups;

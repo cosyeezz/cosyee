@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AccountDedupeResult, AccountEntry, AccountKiroInfo, AccountLastTest, AccountList, AccountModelMapInfo, AccountTestResult, ApiModelListing, ApiModelMap, ModelMapOptions, ResetProbeStatus, UsageInfo } from '@cosyee/shared';
-import { nameFromOauth, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
+import { claudeIdentityHash, fileStatStamp, localHash, nameFromOauth, oauthIdentity, planLabel, readClaudeJson, readClaudeJsonAsync } from '../account.js';
 import { claudeEnv, findClaude, resolveClaude } from '../claude/bin.js';
 import { spawnSpec, watchProxyChild } from '../cli/process.js';
 import { fetchCliModels, type FetchedModels } from '../cliModels.js';
@@ -25,10 +25,11 @@ import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, typ
 import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
 import { apiProjection } from './account-migration.js';
 import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from './account-observation.js';
+import { tagOf } from './sources/public-fields.js';
 import type { AccountApi, AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { EngineFault, fault, type DriverProcess } from '../engine/contract.js';
-import { familyHasVmDirectory, isIsolatedDir, isolatedAccountsRoot } from './isolated.js';
+import { familyHasVmDirectory, isIsolatedDir, isolatedAccountsRoot, outsideHost, verifyDirectoryPlace, type DirectoryPlace } from './isolated.js';
 import { ensureLinks } from './links.js';
 import { lstat } from './fs.js';
 import { cleanupStagingDirs, commitStagedAccount, discardStagingDirSync, type LoginCommit } from './loginStaging.js';
@@ -232,14 +233,6 @@ function readJson(file: string): Record<string, unknown> | null {
   }
 }
 
-/** 邮箱转小写后做 sha256 哈希，仅在内存用于判重，不暴露原文 */
-function hashEmail(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const norm = raw.trim().toLowerCase();
-  if (!norm) return null;
-  return crypto.createHash('sha256').update(norm).digest('hex');
-}
-
 /** 判断两个 Claude 本地账号是否为同一个真实账号：优先比对 accountUuid，任一方缺 uuid 时用邮箱哈希兜底 */
 function sameClaudeIdentity(a: Pick<LocalInfo, 'uuid' | 'emailHash'>, b: Pick<LocalInfo, 'uuid' | 'emailHash'>): boolean {
   if (a.uuid && b.uuid) return a.uuid === b.uuid;
@@ -368,15 +361,6 @@ async function observeClaudeFiles(dir: string | null): Promise<LocalInfo | null>
   } catch { return null; }
 }
 
-type LocalIdentity = Pick<LocalInfo, 'uuid' | 'emailHash'>;
-
-function oauthIdentity(oauth: unknown): LocalIdentity {
-  if (!oauth || typeof oauth !== 'object' || Array.isArray(oauth)) return { uuid: null, emailHash: null };
-  const uuid = 'accountUuid' in oauth && typeof oauth.accountUuid === 'string' ? oauth.accountUuid.trim().toLowerCase() : '';
-  const email = ('emailAddress' in oauth ? oauth.emailAddress : null) ?? ('email' in oauth ? oauth.email : null);
-  return { uuid: uuid || null, emailHash: hashEmail(email) };
-}
-
 function buildLocalInfo(api: ApiConfig | null, j: Record<string, unknown> | null, creds: Record<string, unknown> | null): LocalInfo {
   // 虚拟机里登录的账号要看目录里的登录库，由 Accounts.apiLocalInfo 判断
   if (api?.kiro) return { name: 'Kiro', plan: 'Kiro', loggedIn: !isVmKiro(api.kiro), subscribedAt: null, loginExpiresAt: null, uuid: null, emailHash: null };
@@ -396,11 +380,6 @@ function buildLocalInfo(api: ApiConfig | null, j: Record<string, unknown> | null
     loginExpiresAt: loggedIn ? parseEpochMs(ai?.refreshTokenExpiresAt) : null,
     ...oauthIdentity(oauth),
   };
-}
-
-/** 只在本地比较可信身份，显示名不能解除隐藏。 */
-function localHash(info: LocalIdentity): string | null {
-  return info.uuid ? crypto.createHash('sha256').update('uuid:' + info.uuid).digest('hex') : info.emailHash;
 }
 
 function claudeLocalIdentity(info: LocalInfo): string {
@@ -423,16 +402,6 @@ interface LocalInfoCacheEntry {
 const localInfoCache = new Map<string, LocalInfoCacheEntry>();
 const LOCAL_INFO_CACHE_MAX = 64;
 
-function fileStatStamp(file: string): string {
-  try {
-    const st = fs.statSync(file, { bigint: true });
-    return `${st.mtimeNs}:${st.ctimeNs}:${st.size}:${st.ino}`;
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException)?.code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? 'ENOENT' : `ERR:${code ?? 'unknown'}`;
-  }
-}
-
 /** 某个配置目录（null = 默认账号）的本地登录信息：只读文件，不起进程。API / Kiro 账号有配置就算已登录 */
 export function localInfo(dir: string | null): LocalInfo {
   const api = readApiConfig(dir);
@@ -451,7 +420,7 @@ function cachedLocalInfo(dir: string | null, cache = localInfoCache): LocalInfo 
   if (cached && cached.stamp === stamp) return { ...cached.value };
   const value = localInfo(dir);
   // 文件被短暂占用时读取会失败并得到“未登录”或缺身份的结果，文件却不会再变化，因此只缓存完整结果
-  if (!stamp.includes('ERR:') && value.loggedIn && (value.uuid || value.emailHash)) {
+  if (!stamp.includes('unstable') && !stamp.includes('ERR:') && value.loggedIn && (value.uuid || value.emailHash)) {
     if (cache.size >= LOCAL_INFO_CACHE_MAX) cache.clear();
     cache.set(key, { stamp, value });
   }
@@ -597,7 +566,7 @@ export class Accounts {
     try {
       if (this.disposed || this.isLoggingIn(id)) return;
       const row = this.record(id);
-      if (!row || row.disabled || row.hiddenIdentity || (id !== DEFAULT_ID && !row.dir)
+      if (!row || row.directoryPlace || row.disabled || row.hiddenIdentity || (id !== DEFAULT_ID && !row.dir)
         || !Number.isSafeInteger(row.generation) || row.generation < 1) return;
       assertAccountAvailable(this.db, claudeKey(id));
       return row;
@@ -606,7 +575,7 @@ export class Accounts {
 
   private probeAccount(id: string): AccountRecord | undefined {
     const row = this.availableAccount(id);
-    return !row || row.api || this.noHost(row.dir) || this.quotaAvailable?.() === false ? undefined : row;
+    return !row || row.api || row.place === 'vm' || row.directoryPlace || this.quotaAvailable?.() === false ? undefined : row;
   }
 
   private enableProbe(id: string, generation: number): void {
@@ -636,7 +605,7 @@ export class Accounts {
 
   private async refreshUsage(id: string, generation?: number, signal?: AbortSignal, alive?: () => boolean): Promise<UsageInfo | null> {
     const row = this.record(id);
-    if (!row || row.api || this.noHost(row.dir) || this.deps.hostBlocked?.(id) || !this.quotaRunner
+    if (!row || row.api || row.place === 'vm' || row.directoryPlace || this.deps.hostBlocked?.(id) || !this.quotaRunner
       || (generation === undefined ? row.disabled : generation !== row.generation)
       || signal?.aborted || !this.current(id, row.generation)) return null;
     const before = row.observation?.quota.fullAt ?? -1;
@@ -717,7 +686,7 @@ export class Accounts {
   /** 运行层传入主账号目录，不能用另一账号的凭据拼接映射。 */
   resolveApi(accountId: string, dir: string | null): ApiConfig | null {
     const row = this.record(accountId);
-    if (!row?.api || !dir || !row.dir || pathKey(row.dir) !== pathKey(dir)) return null;
+    if (!row?.api || row.directoryPlace || !dir || !row.dir || pathKey(row.dir) !== pathKey(dir)) return null;
     try { assertAccountAvailable(this.db, claudeKey(accountId)); } catch { return null; }
     const cfg = joinApiConfig(readApiConfig(dir), row.api);
     if (!cfg || (cfg.codebuddy && !this.codeBuddySource(cfg.codebuddy.accountId))) return null;
@@ -743,7 +712,10 @@ export class Accounts {
   }
 
   private isStoredLoggedIn(a: Pick<StoredAccount, 'id' | 'dir'>): boolean {
-    const meta = this.record(a.id)?.api;
+    const row = this.record(a.id);
+    if (!row || row.directoryPlace) return false;
+    if (row?.place === 'vm') return row.observation?.login.status === 'loggedIn' && row.api?.kind !== 'kiro';
+    const meta = row?.api;
     if (!meta) {
       if (readApiConfig(a.dir)) return false;
       return buildLocalInfo(null, readClaudeJson(a.dir), readJson(path.join(a.dir, '.credentials.json'))).loggedIn;
@@ -767,7 +739,8 @@ export class Accounts {
       if (a.id === excludeId) continue;
       if (!this.placed(a.id)) continue;
       if (this.deps.store.isAccountDisabled('claude', a.id)) continue;
-      if (!fs.existsSync(a.dir)) continue;
+      const place = this.db.placeOf(claudeKey(a.id));
+      if (!place || (place === 'host' && !fs.existsSync(a.dir))) continue;
       if (opts?.subscriptionOnly && this.isApi(a.id)) continue;
       if (!this.isStoredLoggedIn(a)) continue;
       return { id: a.id, dir: a.dir };
@@ -804,14 +777,14 @@ export class Accounts {
 
   activeId(): string {
     const id = this.s.active;
-    if (id && this.placed(id) && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
+    if (id && (this.placed(id) || this.record(id)?.directoryPlace) && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
   /** Claude 委派子代理当前选用的默认账号 id（账号不在时回落到第一个可用账号，都没有时退回 'default'） */
   subagentClaudeId(): string {
     const id = this.deps.store.state.delegateDefaultAccounts.claude;
-    if (id && this.placed(id) && this.has(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
+    if (id && (this.placed(id) || this.record(id)?.directoryPlace) && this.has(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? DEFAULT_ID;
   }
 
@@ -842,9 +815,9 @@ export class Accounts {
         default: return;
       }
     }
-    if (!row.identityHash) return;
-    const oauth = readClaudeJson(id === DEFAULT_ID ? null : row.dir)?.oauthAccount;
-    const hash = localHash(oauthIdentity(oauth));
+    if (!row.identityHash || row.place === 'vm' || row.directoryPlace
+      || (id === DEFAULT_ID && outsideHost(baseClaudeHome()))) return;
+    const hash = claudeIdentityHash(id === DEFAULT_ID ? null : row.dir);
     return hash === row.identityHash ? row.generation : undefined;
   }
 
@@ -852,7 +825,7 @@ export class Accounts {
   async observeStatus(id: string, generation: number, signal: AbortSignal): Promise<boolean> {
     if (this.disposed || signal.aborted || this.isLoggingIn(id)) return false;
     const row = this.record(id);
-    if (!row || row.disabled || row.generation !== generation) return false;
+    if (!row || row.directoryPlace || row.disabled || row.generation !== generation) return false;
     const dir = id === DEFAULT_ID ? null : row.dir;
     if (id !== DEFAULT_ID && !dir) return false;
     const at = this.now();
@@ -916,7 +889,7 @@ export class Accounts {
       login: { status: loggedIn ? 'loggedIn' : 'loggedOut',
         ...(info.loggedIn || !verified ? { expiresAt: info.loginExpiresAt } : {}) },
     } });
-    if (!fresh.api && !this.noHost(dir) && (loggedIn || previous?.resetProbe)) {
+    if (!fresh.api && fresh.place !== 'vm' && !fresh.directoryPlace && (loggedIn || previous?.resetProbe)) {
       const enabled = readResetProbeEnabled(dir ?? baseClaudeHome());
       const status = changedIdentity
         ? { enabled, state: 'idle' as const, window: '5h' as const }
@@ -963,7 +936,12 @@ export class Accounts {
   validateTarget(id: string): { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string } {
     const dir = this.dirFor(id);
     if (dir === undefined) return { ok: false, code: 404, error: '账号不存在' };
-    if (dir && !fs.existsSync(dir)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
+    const row = this.record(id);
+    if (row?.directoryPlace) {
+      const problem = this.db.directoryProblem(row, '账号的配置目录不存在了，请移除后重新添加');
+      if (problem) return { ok: false, ...problem };
+    }
+    if (dir && row?.place !== 'vm' && !fs.existsSync(dir)) return { ok: false, code: 410, error: '账号的配置目录不存在了，请移除后重新添加' };
     if (this.deps.store.isAccountDisabled('claude', id)) return { ok: false, code: 400, error: '该账号已停用' };
     if (this.isLoggingIn(id)) return { ok: false, code: 400, error: '该账号正在登录' };
     if (this.isVmKiroAccount(id)) return { ok: false, code: 400, error: VM_KIRO_ONLY };
@@ -975,6 +953,7 @@ export class Accounts {
   isVmKiroAccount(id: string): boolean {
     const row = this.record(id);
     if (row?.api?.kind !== 'kiro') return false;
+    if (row.place === 'vm' || row.directoryPlace) return true;
     const kiro = readApiConfig(row.dir)?.kiro;
     return !!kiro && isVmKiro(kiro);
   }
@@ -985,7 +964,9 @@ export class Accounts {
     try { assertAccountAvailable(this.db, claudeKey(id)); } catch { return null; }
     if (id === DEFAULT_ID) return this.isDefaultVisible() ? { id, dir: null } : null;
     const dir = row.dir;
-    if (!dir || !fs.existsSync(dir)) return null;
+    if (!dir || row.directoryPlace) return null;
+    if (row.place === 'vm') return this.isStoredLoggedIn({ id, dir }) ? { id, dir } : null;
+    if (!fs.existsSync(dir)) return null;
     if (row.api) {
       const cfg = this.resolveApi(id, dir);
       if (!cfg || (cfg.kiro && isVmKiro(cfg.kiro))
@@ -1021,7 +1002,8 @@ export class Accounts {
     const now = Date.now();
     const c = this.usableCache.get(id);
     if (c && now - c.at < USABLE_TTL_MS) return c.ok;
-    const ok = dir === null ? this.isDefaultVisible() : fs.existsSync(dir) && this.isStoredLoggedIn({ id, dir });
+    const place = this.db.placeOf(claudeKey(id));
+    const ok = dir === null ? this.isDefaultVisible() : !!place && (place === 'vm' || fs.existsSync(dir)) && this.isStoredLoggedIn({ id, dir });
     this.usableCache.set(id, { ok, at: now });
     return ok;
   }
@@ -1038,6 +1020,7 @@ export class Accounts {
     const row = this.record(bound);
     if (!row || row.hiddenIdentity || row.disabled || this.isLoggingIn(bound)) return { id: bound, missing: true };
     try { assertAccountAvailable(this.db, claudeKey(bound)); } catch { return { id: bound, missing: true }; }
+    if (row.directoryPlace === 'pending') return { id: bound, missing: false };
     const dir = bound === DEFAULT_ID ? null : row.dir;
     return { id: bound, missing: (!dir && bound !== DEFAULT_ID) || !this.fileUsable(bound, dir)
       || (!!row.api?.codebuddyAccountId && !this.codeBuddySource(row.api.codebuddyAccountId)) };
@@ -1051,7 +1034,11 @@ export class Accounts {
     if (!this.names || Date.now() - this.names.at > 5000) {
       const map = new Map<string, string>();
       map.set(DEFAULT_ID, localInfo(null).name ?? 'Claude 账号');
-      for (const a of this.s.list) map.set(a.id, a.label || localInfo(a.dir).name || '未登录账号');
+      for (const a of this.s.list) {
+        const row = this.record(a.id);
+        const name = row?.place === 'vm' || row?.directoryPlace ? row.observation?.name : localInfo(a.dir).name;
+        map.set(a.id, a.label || name || '未登录账号');
+      }
       this.names = { at: Date.now(), map };
     }
     return this.names.map.get(id) ?? null;
@@ -1061,7 +1048,11 @@ export class Accounts {
   init(): void {
     const changes: AccountChange[] = [];
     const active = this.s.active && this.find(this.s.active);
-    if (!active || !fs.existsSync(active.dir) || this.deps.store.isAccountDisabled('claude', active.id)) {
+    const present = (id: string, dir: string) => {
+      const row = this.record(id);
+      return !!row && (!!row.directoryPlace || row.place === 'vm' || fs.existsSync(dir));
+    };
+    if (!active || !present(active.id, active.dir) || this.deps.store.isAccountDisabled('claude', active.id)) {
       const next = this.firstUsableAccount()?.id ?? null;
       const id = next === DEFAULT_ID ? null : next;
       if (id !== this.s.active) changes.push({ op: 'active', family: 'claude', id });
@@ -1070,7 +1061,7 @@ export class Accounts {
       const subId = this.deps.store.state.delegateDefaultAccounts[g];
       if (!subId || subId === DEFAULT_ID) continue;
       const subMainDir = this.dirFor(subId);
-      if (!subMainDir || !fs.existsSync(subMainDir)) {
+      if (!subMainDir || !present(subId, subMainDir)) {
         changes.push({ op: 'delegate', group: g, id: null });
       }
     }
@@ -1088,8 +1079,20 @@ export class Accounts {
     // 启动时所有账号都还没有进程：逐个补链接并同步 MCP（不只当前账号，并行运行的账号早就可能与主文件漂移）
     const initIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id)];
     for (const id of initIds) {
+      const pending = this.db.directoryReady(claudeKey(id));
+      if (pending) {
+        void pending.then(() => {
+          if (!this.disposed && this.placed(id)) this.initAccounts([id]);
+        }).catch(() => { /* 下次启动重试 */ });
+      } else this.initAccounts([id]);
+    }
+  }
+
+  private initAccounts(ids: string[]) {
+    for (const id of ids) {
       const d = this.dirFor(id);
-      if (d === undefined) continue;
+      const account = d && this.record(id);
+      if (d === undefined || (account && (account.place === 'vm' || account.directoryPlace))) continue;
       if (d && !fs.existsSync(d)) continue; // 目录没了的账号别在 prepare 里把它重建出来
       if ((this.deps.processes?.(id) ?? 0) === 0) this.prepare(id);
       // 恢复 Claude 订阅账号的重置探测开关
@@ -1132,7 +1135,7 @@ export class Accounts {
    */
   prepare(accountId: string): void {
     const dir = this.dirFor(accountId);
-    if (dir && this.noHost(dir)) return;
+    if (dir && (this.db.placeOf(claudeKey(accountId)) !== 'host' || this.noHost(dir))) return;
     this.syncSubagentBack(accountId, { silent: true });
     if (!dir) return;
     try {
@@ -1147,7 +1150,7 @@ export class Accounts {
    */
   syncSubagentBack(accountId: string, opts?: { silent?: boolean }): boolean {
     const mainDir = this.dirFor(accountId);
-    if (mainDir === undefined || this.noHost(mainDir)) return false;
+    if (mainDir === undefined || (mainDir && this.db.placeOf(claudeKey(accountId)) !== 'host') || this.noHost(mainDir)) return false;
     if (this.isLoggingIn(accountId)) return false;
     try {
       const wrote = syncSubagentToMain(accountId, mainDir, this.deps.subagentSpace);
@@ -1175,6 +1178,7 @@ export class Accounts {
     if (row.disabled) throw new HttpError(400, '账号已停用');
     if (!this.availableTarget(id)) {
       if (id === DEFAULT_ID) throw new HttpError(404, '账号不存在');
+      if (row.directoryPlace || row.place === 'vm') throw new HttpError(400, '账号目录不可用');
       if (!row.dir || !fs.existsSync(row.dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
       throw new HttpError(400, this.isVmKiroAccount(id) ? VM_KIRO_ONLY : '该账号还没有登录');
     }
@@ -1217,13 +1221,13 @@ export class Accounts {
       return;
     }
     const a = this.find(accountId);
-    if (a && fs.existsSync(a.dir)) this.sync(a.dir);
+    if (a && this.db.placeOf(claudeKey(a.id)) === 'host' && fs.existsSync(a.dir)) this.sync(a.dir);
   }
 
   private listMetadata() {
     const { groups, accounts } = this.db.snapshot();
-    const metadata = new Map<string, AccountApi>();
-    for (const row of accounts) if (row.family === 'claude' && row.api) metadata.set(row.id, row.api);
+    const metadata = new Map<string, AccountRecord>();
+    for (const row of accounts) if (row.family === 'claude') metadata.set(row.id, row);
     return { groups, metadata };
   }
 
@@ -1235,6 +1239,17 @@ export class Accounts {
     return { api, info: this.apiLocalInfo(api, dir) };
   }
 
+  /** 同步和异步列表均使用登记的登录观测，不探测未核实或隔离目录。 */
+  private storedListItem(a: StoredAccount, row?: AccountRecord) {
+    if (!row || (row.place !== 'vm' && !row.directoryPlace)) return;
+    const info = buildLocalInfo(null, null, null);
+    const vmKiro = row.api?.kind === 'kiro' && (row.place === 'vm' || row.directoryPlace === 'vm');
+    info.loggedIn = row.observation?.login.status === 'loggedIn' && !(vmKiro && this.isLoggingIn(a.id));
+    info.name = row.observation?.name ?? null;
+    info.plan = row.observation?.plan ?? null;
+    return { a, api: null, info, stored: row.api, vmKiro };
+  }
+
   /** 把所有账号按真实身份分为「列表保留项」与「去重隐藏项」；优先级 当前账号 > 默认账号 > 最早添加 */
   private partition(dedupe = false) {
     const def = localInfo(null);
@@ -1242,8 +1257,10 @@ export class Accounts {
     const view = dedupe ? null : this.listMetadata();
     const groups = view?.groups ?? {};
     const items = this.s.list.map((a) => {
-      const meta = view ? view.metadata.get(a.id) : this.record(a.id)?.api;
-      const entry = this.listApiInfo(a.dir, meta, readApiConfig(a.dir), view?.groups);
+      const row = view ? view.metadata.get(a.id) : this.record(a.id);
+      const stored = this.storedListItem(a, row);
+      if (stored) return stored;
+      const entry = this.listApiInfo(a.dir, row?.api, readApiConfig(a.dir), view?.groups);
       return entry ? { a, ...entry } : { a, api: null, info: subscriptionInfo(a.dir) };
     });
     return this.partitionRows(def, items, groups);
@@ -1254,7 +1271,10 @@ export class Accounts {
     const [def, items] = await Promise.all([
       localInfoAsync(null),
       mapLimited([...this.s.list], 8, async (a) => {
-        const entry = this.listApiInfo(a.dir, metadata.get(a.id), await readApiConfigAsync(a.dir), groups);
+        const row = metadata.get(a.id);
+        const stored = this.storedListItem(a, row);
+        if (stored) return stored;
+        const entry = this.listApiInfo(a.dir, row?.api, await readApiConfigAsync(a.dir), groups);
         return entry ? { a, ...entry } : { a, api: null, info: await localInfoAsync(a.dir, null) };
       }),
     ]);
@@ -1263,7 +1283,7 @@ export class Accounts {
 
   private partitionRows(
     def: LocalInfo,
-    items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null }>,
+    items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null; stored?: AccountApi; vmKiro?: boolean }>,
     groups: ApiGroupMaps,
   ) {
     const active = this.activeId();
@@ -1292,7 +1312,7 @@ export class Accounts {
       });
     }
     for (let k = 0; k < items.length; k++) {
-      const { a, info: i, api } = items[k]!;
+      const { a, info: i, api, stored, vmKiro } = items[k]!;
       const e: AccountEntry = {
         id: a.id,
         label: a.label,
@@ -1301,14 +1321,30 @@ export class Accounts {
         loggedIn: i.loggedIn,
         active: active === a.id,
         isDefault: false,
-        ...(api ? {} : timeFields(i)),
+        ...(api || stored ? {} : timeFields(i)),
       };
       if (api) {
         const tag = effectiveApiTag(api);
         if (tag) e.apiTag = tag;
       }
       // Kiro 账号不下发 api，改下发 kiro；普通 API 账号标题用备注名或主机名
-      if (api?.kiro) {
+      if (stored) {
+        const tag = tagOf(stored);
+        if (tag) e.apiTag = tag;
+        const group = tag && !stored.modelsCustom ? groups[tag]?.models : undefined;
+        const models = group ?? stored.models;
+        if (stored.kind === 'kiro') {
+          e.plan = 'Kiro';
+          Object.assign(e, { kiro: { method: stored.kiroMethod, ...(vmKiro && { vm: true }), email: stored.kiroEmail ?? null, models,
+            modelsCustom: stored.modelsCustom, proxy: 'stopped', credential: 'unknown', error: null } });
+        } else {
+          Object.assign(e, { api: { authType: stored.authType, baseUrl: stored.origin ?? '', keyHint: '', models, followsGroup: !!group } });
+          if (stored.codebuddyAccountId) {
+            e.plan = 'CodeBuddy';
+            e.codebuddy = { accountId: stored.codebuddyAccountId, loggedIn: i.loggedIn };
+          }
+        }
+      } else if (api?.kiro) {
         const ps = this.deps.kiroState?.(a.id, a.dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
         const email = kiroEmail(api.kiro) ?? null;
         Object.assign(e, {
@@ -1347,7 +1383,7 @@ export class Accounts {
         createdAt: a.createdAt,
         entry: e,
         info: i,
-        kind: api?.kiro ? 'kiro' : api?.codebuddy ? 'codebuddy' : api ? 'api' : 'claude',
+        kind: stored?.kind ?? (api?.kiro ? 'kiro' : api?.codebuddy ? 'codebuddy' : api ? 'api' : 'claude'),
         key: api?.kiro ? kiroIdentity(api.kiro) : api?.codebuddy ? api.codebuddy.accountId : api ? `${api.baseUrl}\0${api.apiKey}` : null,
       });
     }
@@ -1403,7 +1439,7 @@ export class Accounts {
         if (e.id === apiDef) e.delegateDefault = true;
       } else {
         if (e.id === claudeDef) e.delegateDefault = true;
-        if (e.loggedIn && !this.noHost(this.dirFor(e.id))) e.resetProbe = this.resetProbe.statusOf(e.id);
+        if (e.loggedIn && this.db.placeOf(claudeKey(e.id)) === 'host') e.resetProbe = this.resetProbe.statusOf(e.id);
       }
       const lt = this.lastTests.get(e.id);
       if (lt) e.lastTest = { ...lt };
@@ -1417,6 +1453,16 @@ export class Accounts {
         ...(this.subagentClaudeError ? { claudeError: this.subagentClaudeError } : {}),
       },
     };
+  }
+
+  /** 停止建议沿用列表去重和登录判断，避免再逐项读一遍 API、公开身份和凭据。 */
+  subscriptionCandidates(): string[] {
+    const { kept } = this.partition();
+    return kept.filter(a => {
+      if (!a.loggedIn || a.api || a.kiro || this.isLoggingIn(a.id)) return false;
+      const row = this.record(a.id);
+      return row && !row.api && !row.disabled && !row.directoryPlace && !!row.place;
+    }).map(a => a.id);
   }
 
   list(): AccountList {
@@ -1455,7 +1501,9 @@ export class Accounts {
   setDefaultAccount(id: string): void {
     const dir = this.dirOf(id);
     if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '该账号已停用，先启用再使用');
-    if (dir && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
+    const place = this.db.placeOf(claudeKey(id));
+    if (dir && !place) throw new HttpError(400, '账号目录不可用');
+    if (dir && place === 'host' && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
     if (id === this.activeId() && (this.s.active || DEFAULT_ID) === id) return;
     if (!this.fileUsable(id, dir)) throw new HttpError(400, '该账号还没有登录');
     this.db.write([{ op: 'active', family: 'claude', id: id === DEFAULT_ID ? null : id }]);
@@ -1572,7 +1620,7 @@ export class Accounts {
     const out: Array<{ id: string; dir: string; label: string }> = [];
     for (const { id } of this.db.byClaudeKind('kiro')) {
       const a = this.record(id);
-      if (a?.dir && readApiConfig(a.dir)?.kiro) out.push({ id, dir: a.dir, label: a.label || 'Kiro' });
+      if (a?.dir && !a.directoryPlace && readApiConfig(a.dir)?.kiro) out.push({ id, dir: a.dir, label: a.label || 'Kiro' });
     }
     return out;
   }
@@ -1598,10 +1646,10 @@ export class Accounts {
   codebuddyMainAccounts(): Array<{ id: string; dir: string }> {
     const out: Array<{ id: string; dir: string; position: number }> = [];
     for (const source of this.deps.store.state.codebuddyAccounts.list) {
-      if (this.db.placeOf({ family: 'codebuddy', id: source.id }) === 'vm') continue;
+      if (this.db.placeOf({ family: 'codebuddy', id: source.id }) !== 'host') continue;
       for (const { id } of this.db.byCodeBuddyReference(source.id)) {
         const a = this.record(id);
-        if (a?.dir && a.api?.codebuddyAccountId === source.id && joinApiConfig(readApiConfig(a.dir), a.api)) {
+        if (a?.dir && !a.directoryPlace && a.api?.codebuddyAccountId === source.id && joinApiConfig(readApiConfig(a.dir), a.api)) {
           out.push({ id, dir: a.dir, position: a.position });
         }
       }
@@ -1625,7 +1673,7 @@ export class Accounts {
       const { id, dir } = this.allocateKiroDir();
       try {
         writeApiConfig(dir, { baseUrl: base, apiKey, authType: 'apiKey', codebuddy: { accountId: codebuddyAccountId } });
-        this.commitNewKiro(id, dir, label || this.deps.codebuddyInfo?.(codebuddyAccountId)?.name || '', models, source);
+        this.commitNewKiro(id, dir, label || this.deps.codebuddyInfo?.(codebuddyAccountId)?.name || '', models, source, await verifyDirectoryPlace('api', dir));
       } catch {
         this.pendingSync.delete(dir);
         discardStagingDirSync({ dir, root: accountsRoot(), family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
@@ -1661,6 +1709,7 @@ export class Accounts {
     if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不是 Kiro 账号');
     const a = this.record(id);
     if (!a?.dir) throw new HttpError(404, '账号不存在');
+    if (a.directoryPlace) throw new HttpError(409, '账号目录暂时无法核验，请稍后重试');
     if (a.api?.kind !== 'kiro') throw new HttpError(400, '该账号不是 Kiro 账号');
     assertAccountAvailable(this.db, claudeKey(id));
     return a.dir;
@@ -1672,7 +1721,7 @@ export class Accounts {
   }
 
   /** Kiro 新账号登录成功后登记 */
-  commitNewKiro(id: string, dir: string, label: string, models?: ApiModelMap, expectedSource?: Pick<AccountRecord, 'id' | 'generation'>): void {
+  commitNewKiro(id: string, dir: string, label: string, models?: ApiModelMap, expectedSource?: Pick<AccountRecord, 'id' | 'generation'>, directoryPlace?: DirectoryPlace): void {
     const cfg = readApiConfig(dir);
     if (!cfg?.kiro && !cfg?.codebuddy) throw new HttpError(400, '账号配置不完整');
     const revision = this.db.revision;
@@ -1690,7 +1739,7 @@ export class Accounts {
     const api = projectApi({ ...cfg, models });
     const at = this.now();
     this.db.write([
-      { op: 'add', family: 'claude', account: { id, label: cleanLabel(label), dir, createdAt: at }, api },
+      { op: 'add', family: 'claude', account: { id, label: cleanLabel(label), dir, createdAt: at }, api, directoryPlace },
       ...(cfg.kiro && isVmKiro(cfg.kiro)
         ? [{ op: 'observe' as const, key: claudeKey(id), generation: 1, value: { at, login: { status: 'loggedOut' as const } } }] : []),
     ], revision);
@@ -1992,15 +2041,16 @@ export class Accounts {
         discard();
         throw new HttpError(500, '无法添加 API 账号');
       }
+      const directoryPlace = ctx ? undefined : await verifyDirectoryPlace('api', dir);
       return {
         dir, identityHash: null, canCompareIdentity: false, sameIdentity: () => false,
         commitAccount: (commit?: LoginCommit) => {
           ctx?.signal.throwIfAborted();
           const current = this.db.revision;
-          if (ctx && revision !== current) this.assertApiUnique(cfg, api);
+          if (revision !== current) this.assertApiUnique(cfg, api);
           try {
-            commitStagedAccount(this.db, { op: 'add', family: 'claude', api,
-              account: { id, label: cleanLabel(opts.label), dir, createdAt: this.now() } }, [], commit, ctx ? current : revision);
+            commitStagedAccount(this.db, { op: 'add', family: 'claude', api, directoryPlace,
+              account: { id, label: cleanLabel(opts.label), dir, createdAt: this.now() } }, [], commit, current);
           } catch {
             discard();
             throw new HttpError(500, '无法添加 API 账号');
@@ -2382,6 +2432,7 @@ export class Accounts {
         sameIdentity: candidate => {
           const other = this.record(candidate);
           if (!other || other.api || (candidate !== DEFAULT_ID && !other.dir)) return false;
+          if (other.directoryPlace) return !!hash && other.identityHash === hash;
           const current = cachedLocalInfo(candidate === DEFAULT_ID ? null : other.dir!, identities);
           return (candidate !== DEFAULT_ID || this.isDefaultVisible(current)) && sameClaudeIdentity(current, info);
         },

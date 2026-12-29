@@ -28,7 +28,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sanitizeIdleCompact } from '@cosyee/shared';
-import { backendForGroup, DELEGATE_BACKEND_IDS, familyForBackend, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type PriceTable, type ServerMsg, type SubagentAccountOption, type UsageInfo } from '@cosyee/shared';
+import { backendForGroup, scheduledViaSession, DELEGATE_BACKEND_IDS, familyForBackend, hasAccountCatalog, isDelegateBackendId, isMainEngineId, KIROCLI_NOT_INSTALLED, type ClientMsg, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type PriceTable, type ServerMsg, type SubagentAccountOption } from '@cosyee/shared';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
@@ -45,7 +45,7 @@ import { loginProfileType, type LoginProfileType } from './egress/loginProfile.j
 import { isIsolatedDir } from './accounts/isolated.js';
 import { filterRunnableAccounts } from './accounts/subagent-accounts.js';
 import { resolveLocalKiroEndpoint } from './engine/host/kiro.js';
-import { hasKiroCredential, isVmKiro } from './accounts/api-config.js';
+import { isVmKiro } from './accounts/api-config.js';
 import { AccountService } from './accounts/account-service.js';
 import { accountFamilyOfRefType, accountPlacesSource, backfillAccountPlaces, createNodeBindingChecker } from './accounts/place-backfill.js';
 import { acquireAccountUse, assertAccountAvailable } from './accounts/account-purge.js';
@@ -56,7 +56,8 @@ import { findClaude, setBeforeClaudeEnv, setClaudeApiResolver } from './claude/b
 import { Manager } from './claude/manager.js';
 import type { RunnerTimings } from './claude/runnerTypes.js';
 import { SessionStore } from './session/store.js';
-import { isAcpEngine, type EngineId } from './engine/types.js';
+import { wireQuota } from './accounts/quotaService.js';
+import { suggestSessionAccount } from './accounts/quotaAdvice.js';
 import { cachedMappedDelegateModels } from './engine/host/claudeDelegateProtocol.js';
 import { CodeBuddyCli } from './delegate/codebuddyCli.js';
 import { KiroCli } from './delegate/kirocliCli.js';
@@ -131,7 +132,7 @@ import { SqliteSchedulerPersist } from './scheduler/db.js';
 import { scheduleMailbox } from './scheduler/remote.js';
 import { ScheduleService } from './scheduler/tasks.js';
 import { setLedgerSink } from './ledger/sink.js';
-import { KiroBalanceCollector, recordClaudeUsageSnapshot, recordCodeBuddyQuotaSnapshot, recordKiroBalanceSnapshot, setClaudeRateLimitListener } from './ledger/collect/index.js';
+import { recordClaudeUsageSnapshot, recordCodeBuddyQuotaSnapshot, recordKiroBalanceSnapshot, setClaudeRateLimitListener } from './ledger/collect/index.js';
 import { Pins } from './pins.js';
 import { PricingService } from './pricing.js';
 import { Replies } from './replies.js';
@@ -176,7 +177,7 @@ import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
-import { UsageProvider, agyQuotaToUsage, fetchUsage, fetchAgyUsage, fetchVmQuota, parseCodexUsage, fetchIsolatedClaudeQuota, quotaInfoToAgy, type VmQuotaBridge } from './usage.js';
+import { fetchUsage, fetchVmQuota, fetchIsolatedClaudeQuota, quotaInfoToAgy, type VmQuotaBridge } from './usage.js';
 import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, fetchIsolatedClaudeModels, fetchVmModels, type FetchedModels, type VmModelsBridge } from './cliModels.js';
 import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
@@ -190,7 +191,7 @@ import { setWorkspaceSource } from './evolve/roots.js';
 import { EvolveService } from './evolve/service.js';
 import { createClaudeOneShot, type OneShotModelFn, type ClaudeOneShotDeps } from './evolve/triggerEval.js';
 import { createEngineRunnerFactory, runAccountTest, type AccountTestDeps } from './engine/host/oneshotRunner.js';
-import { isTesting, testingAccount } from './engine/runtime/diagnostic.js';
+import { isTesting } from './engine/runtime/diagnostic.js';
 import { createScheduledAgent } from './engine/host/automation.js';
 import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
@@ -412,6 +413,11 @@ async function assembleServer(
   const kiroBlocked = (id: string) => hostGate('claude', id) ?? hostGate('kirocli', id);
   const wantPort = opts.port ?? (process.env.COSYEE_PORT ? Number(process.env.COSYEE_PORT) : 7878);
   const accountDb = store.accountDb;
+  const directoryReady = (backend: string, id: string | undefined) => {
+    const family = familyForBackend(backend);
+    const target = id ?? (scheduledViaSession(backend) ? accounts?.activeId() : undefined);
+    return family && target ? accountDb.directoryReady({ family, id: target }) : undefined;
+  };
   // 先建立代理或阻断外网，再初始化可能出网的服务。
   let broadcastGlobal: (msg: ServerMsg) => void = () => {};
   const proxy = new ProxyService({ broadcast: m => broadcastGlobal(m) });
@@ -538,14 +544,9 @@ async function assembleServer(
     }
     return ids;
   };
-  // 账本：Kiro 账号每轮结束后节流查余额（只在 kiro.rs 已运行时查，不额外启动）
-  const kiroBalanceCollector = new KiroBalanceCollector({
-    fetchBalance: async (accountId) => {
-      // 实际落账在单飞请求通过代次和时间复核后统一完成，这里只用轮末节流。
-      if (kiro?.proxy.isRunning()) await accountSnapshots.balance(accountId);
-      return null;
-    },
-  });
+  const onKiroTurnEnd = (id: string) => {
+    if (accountsOpen() && kiro?.proxy.isRunning()) quotaService.kiroTurnEnd(id);
+  };
   // CLI 预读可能在账号经理装配前完成。账号自身的 onChanged 不接入环境探测。
   let syncCli: ((id: DelegateBackendId, updated?: boolean) => void) | undefined;
   let syncCodexProtocol: (() => void) | undefined;
@@ -975,6 +976,7 @@ async function assembleServer(
     backendFor: (id) => !routesReady() ? null : id === 'remote' ? remoteBackend : isDelegateBackendId(id) ? delegateBackends[id] : null,
     accountsForGroup: (group) => delegateAccountsForGroup(group).filter(a => canRun(a.backend, a.id)).map((a) => a.id),
     defaultAccountForGroup: (group) => routesReady() ? store.state.delegateDefaultAccounts[group] ?? null : null,
+    directoryReady,
   };
   // 选中翻译引擎：按「全局设置 → 翻译」选的路线保持一个待命进程；固定空目录做 cwd，不带项目上下文
   const translateCwd = () => path.join(dataHome(), 'translate');
@@ -1144,7 +1146,7 @@ async function assembleServer(
           if (acc?.type === 'agy') void agyAccounts?.refreshFromLiveProc(acc.accountId);
           else if (acc?.type === 'dsh') dshAccounts?.refreshAfterRun(acc.accountId);
           else if (acc?.type === 'kirocli' || (acc?.type === 'claude' && accounts?.isKiro(acc.accountId))) {
-            kiroBalanceCollector.poll(acc.accountId);
+            onKiroTurnEnd(acc.accountId);
           }
         }
       }, routing: placement.routing, piAdapter: localPi?.piAdapter ?? placement.piAdapter,
@@ -1168,7 +1170,7 @@ async function assembleServer(
         : undefined,
       kirocli: kiro ? {
         listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],
-        accountSource: kirocliAccounts, tokens: kiroTokens, service: kiro, watch: watchAdapter('kirocli'),
+        accountSource: kirocliAccounts, tokens: kiroTokens, watch: watchAdapter('kirocli'),
         ...(kiroGuest && { install: async () => kiroGuest }),
         pool: { async resolve(ref) {
           return resolveLocalKiroEndpoint(ref, {
@@ -1286,7 +1288,7 @@ async function assembleServer(
     },
     toolProfiles,
     resumeExtras: (sessionId) => rebuild.resumeExtras(sessionId),
-    onKiroTurnEnd: (id) => kiroBalanceCollector.poll(id),
+    onKiroTurnEnd,
     codexAccountKind: (id) => codexAccounts?.accountKind(id) ?? 'subscription',
     piAccountKind: (id) => piAccounts?.accountKind(id) ?? 'api',
     pluginDir: browserPlugin,
@@ -1414,6 +1416,10 @@ async function assembleServer(
       prepare: (id) => accounts?.prepare(id),
       syncFromSubagent: (id) => accounts?.syncSubagentBack(id, { silent: true }),
       boundAccount: (sid) => accounts?.boundAccount(sid) ?? null,
+      directoryReady: sid => {
+        const { engine, accountId } = sessionStore.binding(sid);
+        return directoryReady(engine, accountId);
+      },
       isApi: (id) => accounts?.isApi(id) ?? false,
       isKiro: (id) => accounts?.isKiro(id) ?? false,
       validateTarget: (id) => accounts?.validateTarget(id) ?? { ok: false, code: 404, error: '账号不存在' },
@@ -1476,18 +1482,20 @@ async function assembleServer(
       store.setLastDraftAccount(account);
     },
     onSessionCreated,
-    suggestAccount: (exclude) => {
+    suggestAccount: (exclude, engine, model, update) => {
       if (!routesReady() || !accounts) return null;
-      const list = accounts.list().list;
-      return suggestAccountFromQuota(
-        exclude,
-        list.map((a) => ({
-          id: a.id,
-          loggedIn: a.loggedIn && canRun('claude', a.id) && accounts!.validateTarget(a.id).ok,
-          isApi: Boolean(a.api || a.kiro || accounts!.isApi(a.id)),
-          usage: usages.get(a.id)?.peek() ?? null,
-        })),
-      );
+      const list = hasAccountCatalog(engine)
+        ? accounts.subscriptionCandidates().map(id => ({ backend: engine, id }))
+        : accountSnapshots.subagentAccounts(true);
+      const verify = hasAccountCatalog(engine) ? list.filter(a => a.id !== exclude).map(a => a.id) : [];
+      return quotaService.advice(verify, peek => suggestSessionAccount(exclude, engine, model, list, key => {
+        const { id } = key;
+        if (!canRun(engine, id) || !(environment[engine].installed || isVmAccount(engine)(id))) return;
+        if (hasAccountCatalog(engine)) return {};
+        const row = accountSnapshots.quotaSource(key)?.row;
+        if (!row || row.disabled || row.login.status !== 'loggedIn' || sources[key.family].isLoggingIn(id)) return;
+        return 'provider' in row ? { provider: row.provider } : {};
+      }, peek), update);
     },
   });
   onGlobalChanged = () => manager.onGlobalInjectionChanged();
@@ -1579,20 +1587,15 @@ async function assembleServer(
   };
   // 额度用完 / 恢复（含到点自动失效）会改变各类型实际走的路线。
   const unsubQuota = delegateQuota.subscribe(notifySubagentAccounts);
-  // 账号信息与额度按账号分开缓存（并行模式下每个会话看它自己账号的）
-  const usages = new Map<string, UsageProvider>();
   const modelLists = new Map<string, CliModelsProvider>();
   const modelProbes = new CliModelProbes();
   const modelsDisk = new CliModelsDisk(opts.cliModels === false ? null : path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'cli-models.json'));
   const resetProviders = ({ family, id }: AccountKey) => {
-    const key = family === 'claude' ? id : `${family}:${id}`;
-    usages.get(key)?.reset();
-    usages.delete(key);
     if (family !== 'claude') return;
-    const models = modelLists.get(key);
+    const models = modelLists.get(id);
     if (models) models.reset();
-    else modelsDisk.set(key, null);
-    modelLists.delete(key);
+    else modelsDisk.set(id, null);
+    modelLists.delete(id);
   };
   const providerFor = <T>(map: Map<string, T>, make: (dir: string | null) => T, id: string, dir: string | null): T => {
     let p = map.get(id);
@@ -1604,7 +1607,7 @@ async function assembleServer(
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
     vmRunning: async () => vmIO.vmRunning(),
-    quota: async ref => (await dual.local.registry.get(ref.type)).quota(ref),
+    quota: async (ref, signal) => (await dual.local.registry.get(ref.type)).quota(ref, { signal }),
     models: async (ref, fresh) => (await dual.local.registry.get(ref.type)).models({
       account: ref, ...(fresh ? { fresh: true } : {}),
     }),
@@ -1612,103 +1615,7 @@ async function assembleServer(
   const vmAgyModels = async (id: string, fresh = false) => await fetchVmModels(vmBridge, 'agy', id, fresh) ?? [];
   const vmAgyQuota = async (id: string, signal?: AbortSignal, manual = false) =>
     quotaInfoToAgy(await fetchVmQuota(vmBridge, 'agy', id, manual, signal));
-  // 用户手动刷新的额度可以拉起空闲的网络，后台刷新不行
-  const manualAgyUsage = new Set<string>();
   const activeAccount = () => accounts ? { id: accounts.activeId(), dir: accounts.activeDir() } : { id: DEFAULT_ID, dir: null };
-  // 仅同一条事件的同步 peek / merge 共享证据，不缓存到下一帧或异步返回。
-  let usageEvent: { id: string; generation: number } | undefined;
-  const claudeUsageProvider = (id: string) => providerFor(usages, () => new UsageProvider(
-    () => accountSnapshots.usage(id), undefined,
-    () => usageEvent?.id === id && accountsOpen() ? usageEvent.generation : claudeGeneration(id),
-  ), id, null);
-  const fetchUsageByMode = (id: string, mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn'): Promise<UsageInfo | null> => {
-    const p = claudeUsageProvider(id);
-    if (mode === 'cached') return Promise.resolve(p.peek());
-    return mode === 'turn' ? p.afterTurn() : p.get(mode === 'refresh' || mode === true);
-  };
-  // invalidate 已限定请求和实例；同一请求等待期间 mergeEvent 替换的新值也不能被旧失证清掉。
-  const invalidateOriginal = (provider: UsageProvider, invalidate: () => void) => {
-    const original = provider.peek();
-    return () => { if (provider.peek() === original) invalidate(); };
-  };
-  const usage = {
-    get: (mode: boolean | 'normal' | 'refresh' | 'cached' | 'turn', session?: string | null, accountId?: string | null, engineHint?: EngineId | null) => {
-      if (!accountsOpen()) return Promise.resolve(null);
-      const binding = session ? sessionStore.binding(session) : null;
-      if (binding && !isMainEngineId(binding.engine)) return Promise.resolve(null);
-      const effEngine = engineHint ?? binding?.engine;
-      if (mode === 'cached' && (effEngine === 'codex' || effEngine === 'agy')) {
-        // 不经 active()/accountKind()：缓存未命中也不补读登录文件。
-        try {
-          const id = accountId || (binding?.engine === effEngine && binding.accountId) || snapshotActiveId?.(effEngine);
-          return Promise.resolve(id ? usages.get(`${effEngine}:${id}`)?.peek() ?? null : null);
-        } catch { return Promise.resolve(null); }
-      }
-      if (effEngine === 'codex') {
-        const id = accountId || (binding?.engine === 'codex' ? binding.accountId : undefined);
-        const account = id ? codexAccounts?.accountFor(id) : codexAccounts?.active();
-        const vmCodex = account ? isVmAccount('codex')(account.id) : false;
-        if (!account || codexAccounts?.accountKind(account.id) === 'api' || (!vmCodex && hostGate('codex', account.id))) return Promise.resolve(null);
-        const p: UsageProvider = providerFor(usages, () => new UsageProvider({
-          async fetchWithInvalidation(invalidate) {
-            if (!vmCodex && !resolveCodexInfo()) return null;
-            return accountSnapshots.directUsage({ family: 'codex', id: account.id }, account.dir,
-              () => dual.local.codexRateLimits(account.id),
-              (raw, generation, at) => {
-                codexAccounts?.noteRateLimits(account.id, raw, generation, at);
-                return parseCodexUsage(raw, at);
-              }, invalidateOriginal(p, invalidate));
-          },
-        }), 'codex:' + account.id, account.dir);
-        return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
-      }
-      // 这几种没有会话额度条，不能落到下面的 Claude 查询
-      if (effEngine === 'pi' || (effEngine && isAcpEngine(effEngine))) return Promise.resolve(null);
-      if (effEngine === 'agy') {
-        const id = accountId || (binding?.engine === 'agy' ? binding.accountId : undefined);
-        const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
-        const inGuest = account && isVmAccount('agy')(account.id);
-        if (!account || (!inGuest && hostGate('agy', account.id))) return Promise.resolve(null);
-        const p: UsageProvider = providerFor(usages, d => new UsageProvider({
-          fetchWithInvalidation: invalidate => accountSnapshots.directUsage(
-            { family: 'agy', id: account.id }, d, async signal => {
-              if (!inGuest) return fetchAgyUsage(d, signal);
-              const quota = await vmAgyQuota(account.id, signal, manualAgyUsage.delete(account.id));
-              return quota && agyQuotaToUsage(quota);
-            }, info => info, invalidateOriginal(p, invalidate),
-          ),
-        }), 'agy:' + account.id, account.dir);
-        if (inGuest && (mode === true || mode === 'refresh')) manualAgyUsage.add(account.id);
-        return mode === 'turn' ? p.afterTurn() : p.get(mode === true || mode === 'refresh');
-      }
-      // account 优先（账号菜单里逐个账号看额度）：必须是已存在的账号，各账号各自缓存
-      if (accountId) {
-        const dir = accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
-        if (dir === undefined) throw new HttpError(404, '账号不存在');
-        // API 账号按量计费，没有订阅额度
-        if (accounts?.isApi(accountId)) return Promise.resolve(null);
-        return fetchUsageByMode(accountId, mode);
-      }
-      const a = session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount();
-      if (!a.id || accounts?.isApi(a.id)) return Promise.resolve(null);
-      return fetchUsageByMode(a.id, mode);
-    },
-  };
-  setClaudeRateLimitListener((ev, id, at) => {
-    if (!accountsOpen()) return;
-    const generation = claudeGeneration(id);
-    if (generation === undefined || accounts?.isApi(id)) return;
-    const provider = claudeUsageProvider(id);
-    const previous = usageEvent;
-    usageEvent = { id, generation };
-    let info: UsageInfo | null;
-    try {
-      if ((provider.peek()?.at ?? -1) >= at) return;
-      provider.mergeEvent(ev, at);
-      info = provider.peek();
-    } finally { usageEvent = previous; }
-    if (info?.at === at) accountSnapshots.noteUsage(id, info, generation);
-  });
   // 模型菜单：账号实际可用的模型。与额度不同，API 账号也要（别名重映射会体现在里面）
   const cliModels = {
     get: async (refresh: boolean, session?: string | null, accountId?: string | null) => {
@@ -1842,7 +1749,7 @@ async function assembleServer(
     kiroLoggingIn: id => kiro?.isLoggingIn(id) ?? false,
     removeKiroAccount: (id, dir) => kiro?.removeAccount(id, dir) ?? Promise.resolve(),
     codebuddyInfo: (id) => {
-      if (accountDb.placeOf({ family: 'codebuddy', id }) === 'vm') return null;
+      if (accountDb.placeOf({ family: 'codebuddy', id }) !== 'host') return null;
       const a = codebuddyAccounts?.accountFor(id);
       if (!a || store.isAccountDisabled('codebuddy', id)) return null;
       return { name: a.label || id, loggedIn: codebuddyAccounts?.loggedIn(id) === true };
@@ -1971,8 +1878,6 @@ async function assembleServer(
         model: pickAgyTestModel(list.map(m => ({ id: m.id, name: m.label })), list.find(m => m.isDefault)?.id ?? null),
       }),
     }),
-    readTestQuota: id => testingAccount({ type: 'agy', accountId: id }, async () =>
-      quotaInfoToAgy(await (await dual.local.registry.get('agy')).quota({ machine: 'local', type: 'agy', accountId: id }, { fresh: true }))),
     running: (id) => running({ family: 'agy', id }),
     ...externalOccupancy('agy'),
     livePids: (id) => id ? (dual.opened?.pids('agy', id) ?? []) : [],
@@ -2044,9 +1949,7 @@ async function assembleServer(
       notifyProjection?.(['codebuddy']);
       notifyCodeBuddyChanged();
     },
-    creditsOf: (id) => checkin?.getBalanceSnapshot(id) ?? null,
-    refreshCredits: (id) => checkin?.refreshBalanceThrottled(id) ?? Promise.resolve(false),
-    quotaFile: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'codebuddy-quota.json'),
+    collectBalance: (id, generation, signal, manual) => checkin?.collectBalance(id, generation, signal, manual) ?? Promise.resolve(false),
   });
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({
@@ -2082,11 +1985,15 @@ async function assembleServer(
     placeOf: id => accountsOpen() ? accountDb.placeOf({ family: 'codebuddy', id }) : null,
     balanceGeneration: id => {
       try {
-        if (!accountsOpen() || !codebuddyAccounts || codebuddyAccounts.isLoggingIn(id)) return;
-        const row = accountDb.get({ family: 'codebuddy', id });
-        if (row && row.removedAt === null && !row.disabled && !row.hiddenIdentity) return row.generation;
+        if (accountsOpen()) return codebuddyAccounts?.balanceGeneration(id);
       } catch { return undefined; }
     },
+    readBalance: (id, generation) => {
+      const row = accountDb.get({ family: 'codebuddy', id });
+      return row?.generation === generation ? row?.observation?.credits?.value ?? null : null;
+    },
+    observeBalance: (id, generation, at, value, binding) => generation !== undefined && accountsOpen()
+      && !!codebuddyAccounts?.observeBalance(id, generation, at, value, binding),
     listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
     hostBlocked: hostBlocked('codebuddy'),
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
@@ -2157,6 +2064,10 @@ async function assembleServer(
       defaultModel: (backend, account) => backend === 'claude'
         ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
       generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),
+      directoryReady: (backend, account, reuse) => {
+        const bound = reuse ? dual.local.store.get(reuse)?.account.accountId ?? sessionStore.binding(reuse).accountId : undefined;
+        return directoryReady(backend, bound || account);
+      },
     }))(payload, run)),
     broadcast: (msg) => broadcastGlobal(msg),
   });
@@ -2317,13 +2228,12 @@ async function assembleServer(
     onClaudeAccountsChanged: () => {
       for (const cb of claudeListeners) cb();
     },
-    onUsageInvalid: id => usages.get(id)?.reset(),
     kiroRuntime: (id, generation) => {
-      const row = accountDb.get({ family: 'claude', id });
-      const vm = isIsolatedDir(row?.dir, 'kirocli');
+      const row = accountDb.readable({ family: 'claude', id });
+      const vm = row?.place === 'vm' && isIsolatedDir(row.dir, 'kirocli');
       return { ...kiro!.peekAccountState(id, generation), kirocliInstalled: environment.kirocli.installed,
         // 登录流程核实后才写登录状态，这里不再读文件
-        ...(vm && { vm: { loggedIn: row?.observation?.login.status === 'loggedIn' } }) };
+        ...(vm && { vm: { loggedIn: row.observation?.login.status === 'loggedIn' } }) };
     },
     onGenerationChange: (key, identityChanged, kiro) => {
       if (kiro) kiroTokens.forget(key.id);
@@ -2354,22 +2264,12 @@ async function assembleServer(
     running,
     occupied,
     hostBlocked: id => (accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id)) !== undefined,
-    usage: (id, dir, signal, manual = false) => isIsolatedDir(dir, 'claude')
-      ? fetchIsolatedClaudeQuota(vmBridge, id, manual, signal)
-      : fetchUsage(dir, signal),
-    balance: async (id, dir, signal) => {
-      // 旧 balance() 还会枚举全部凭据同步邮箱。这里只用同一 Admin 单账号余额入口，不启动服务。
-      if (signal.aborted || !kiro!.proxy.isRunning() || kiro!.proxy.serviceState().proxy !== 'ready') return null;
-      const meta = resolveApi(id, dir)?.kiro;
-      if (!meta || !hasKiroCredential(meta)) return null;
-      const { ok, json } = await kiro!.proxy.request('GET', `/credentials/${meta.credentialId}/balance`);
-      if (signal.aborted || !ok || !json || typeof json !== 'object') return null;
-      const { currentUsage, usageLimit, subscriptionTitle, nextResetAt } = json as Record<string, unknown>;
-      if (typeof currentUsage !== 'number' || !Number.isFinite(currentUsage) || currentUsage < 0 ||
-          typeof usageLimit !== 'number' || !Number.isFinite(usageLimit) || usageLimit < 0) return null;
-      return { used: currentUsage, limit: usageLimit, subscription: typeof subscriptionTitle === 'string' ? subscriptionTitle : null,
-        resetsAt: typeof nextResetAt === 'number' && Number.isFinite(nextResetAt) && nextResetAt > 0 ? Math.round(nextResetAt * 1000) : null };
+    usage: (id, dir, signal, manual = false) => {
+      const place = accountDb.placeOf({ family: 'claude', id });
+      if (!place) throw new Error('账号目录暂时无法核验，请稍后重试');
+      return place === 'vm' ? fetchIsolatedClaudeQuota(vmBridge, id, manual, signal) : fetchUsage(dir, signal);
     },
+    balance: (id, dir, signal, manual = false) => kiro!.probeBalance(id, signal, manual, dir),
     record: (id, sample, at) => {
       if (sample.kind === 'claude') recordClaudeUsageSnapshot(sample.info, id, 'subscription');
       else {
@@ -2381,6 +2281,7 @@ async function assembleServer(
   });
   stopSnapshots = () => accountSnapshots.stop();
   snapshotClaudeDir = accountSnapshots.activeClaudeDir.bind(accountSnapshots);
+  const { quotaService, turnEnd } = wireQuota(accountSnapshots, accountsOpen, claudeGeneration, session => sessionStore.binding(session));
   snapshotActiveId = accountSnapshots.activeId.bind(accountSnapshots);
   publicModelSource = accountSnapshots.subagentModelSource.bind(accountSnapshots);
   cancelUsage = id => accountSnapshots.cancelUsage(id);
@@ -2759,7 +2660,7 @@ async function assembleServer(
     kiro,
     codebuddyGateway: () => codebuddyGateway,
     codebuddyKeys,
-    usage,
+    turnEnd,
     cliModels,
     store,
     previews,
@@ -3125,7 +3026,6 @@ async function assembleServer(
       await owned?.cliManager?.shutdown();
       await accountFacade.dispose();
       detachAccounts();
-      for (const provider of usages.values()) provider.reset();
       for (const provider of modelLists.values()) provider.stop();
       const probesClosed = modelProbes.stop();
       setClaudeRateLimitListener(null);
@@ -3259,31 +3159,4 @@ async function assembleServer(
 
   observability?.sink.tryRecord({ kind: 'event', name: 'runtime.start', at: Date.now(), status: 'started' });
   return { port: actualPort, agentToken, manager, sessions, workspaces, store, pins, trash, stops, evolve, stop };
-}
-
-export interface QuotaSuggestCandidate {
-  id: string;
-  loggedIn: boolean;
-  missing?: boolean;
-  isApi?: boolean;
-  usage: UsageInfo | null;
-}
-
-/** 从候选账号的额度缓存中选出除 exclude 外剩余窗口百分比最多的可用账号（剩余 = 100 - max(已用)） */
-export function suggestAccountFromQuota(
-  exclude: string,
-  candidates: readonly QuotaSuggestCandidate[],
-): { account: string; remainPct: number } | null {
-  let best: { account: string; remainPct: number } | null = null;
-  for (const c of candidates) {
-    if (c.id === exclude || !c.loggedIn || c.missing || c.isApi) continue;
-    if (!c.usage || !c.usage.limits.length) continue;
-    const maxUsed = Math.max(...c.usage.limits.map((l) => l.percent));
-    const remainPct = Math.max(0, Math.min(100, Math.round(100 - maxUsed)));
-    if (remainPct <= 0) continue;
-    if (!best || remainPct > best.remainPct) {
-      best = { account: c.id, remainPct };
-    }
-  }
-  return best;
 }

@@ -2,7 +2,7 @@
 import type {
   CapabilityActivity, CapabilityEdit, CapabilityMatches, CapabilityOverview, CapabilityQuery, CapabilitySettingsInput,
   DecisionEndpoint, DecisionRegistryView, SharedSkillSelection, SkillScanRow, SkillSyncSelection, SkillSyncResult,
-  HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, DelegateModelList, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, UsageInfo, VideoSettings, VideoStatus, Workspace,
+  HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, DelegateModelList, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, VideoSettings, VideoStatus, Workspace,
   AccountMutationResult, AccountRefreshRequest, AccountSnapshot,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxyKernelKind, ProxyKernelView, ProxyMonitorView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
@@ -613,21 +613,7 @@ export const api = {
     req<{ sessionId: string; cwd: string }>('POST', `/api/sessions/${id}/plan-handoff`, account ? { promptId, account } : { promptId }),
   viewed: (id: string, cwd: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/viewed`, { cwd }),
   git: (cwd: string) => req<{ branch: string | null }>('GET', `/api/git?${q({ cwd })}`),
-  /**
-   * 额度：传会话 id 时取该会话所用账号的额度（并行模式下各会话账号可能不同）；传 engine 时优先按指定主代理引擎解析（未落盘的新会话草稿用）。
-   * refresh = 强制重新查询；mode 'cached' = 只读服务端已保存的值（可能为 null），'turn' = 一轮结束后的查询（3 分钟内查过就返回已保存的值）
-   */
-  usage: (refresh = false, session?: string | null, account?: string | null, mode?: 'cached' | 'turn', engine?: EngineId | null) => {
-    const p: Record<string, string> = {};
-    if (mode === 'cached') p.cached = '1';
-    else if (mode === 'turn') p.turn = '1';
-    else if (refresh) p.refresh = '1';
-    if (session) p.session = session;
-    if (account) p.account = account;
-    if (engine) p.engine = engine;
-    const qs = q(p);
-    return req<UsageInfo | null>('GET', `/api/usage${qs ? `?${qs}` : ''}`);
-  },
+  turnEnd: (session: string) => req<void>('POST', '/api/accounts/turn-end', { session }),
   /** 订阅用量账本：按账号 / 窗口类型查窗口摘要列表（按 end 倒序） */
   ledgerWindows: (o: { backend?: LedgerBackend; account?: string; kind?: LedgerWindowKind } = {}) => {
     const p: Record<string, string> = {};

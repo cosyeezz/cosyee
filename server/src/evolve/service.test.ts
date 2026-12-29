@@ -559,7 +559,6 @@ describe('HTTP 路由与鉴权', () => {
       workspaces: {} as HttpDeps['workspaces'],
       sessions: {} as HttpDeps['sessions'],
       manager: {} as HttpDeps['manager'],
-      usage: { get: async () => null },
       store: { state: {} } as HttpDeps['store'],
       previews: {} as HttpDeps['previews'],
       pins: {} as HttpDeps['pins'],

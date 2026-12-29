@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { AccountDedupeResult, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AgyTestResult } from '@cosyee/shared';
+import type { AccountDedupeResult, AgyAccountEntry, AgyAccountList, AgyQuota, AgyResetProbeStatus, AccountTestResult } from '@cosyee/shared';
 import { killTree, spawnSpec } from '../cli/process.js';
 import { resolveAgy } from '../delegate/agy.js';
 import { agyAccountsRoot, pathKey } from '../paths.js';
@@ -20,9 +20,11 @@ import { type Json, LineSplitter } from '../engine/shared/jsonLines.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
 import type { AccountChange, AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
+import { stableIdentityFile } from '../account.js';
+import { quotaBinding } from './quota-binding.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './agy-env.js';
-import { agyQuotaToSnapshot } from './agy-reset-probe.js';
+import { agyQuotaToSnapshot, type AgyTestResult } from './agy-reset-probe.js';
 import { readResetSample, ResetProbeScheduler } from './reset-probe.js';
 import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
 import { hashEmail, lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, retrySilently, cleanupEmptyAccountDirs, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
@@ -90,8 +92,6 @@ export interface AgyAccountsDeps {
   vmTest?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<Omit<AgyTestResult, 'quota'>>;
   /** 统一连通性测试入口（走新引擎一次性会话） */
   runTest?: (id: string, timeoutMs: number, signal?: AbortSignal) => Promise<Omit<AgyTestResult, 'quota'>>;
-  /** 测试成功后实时回读最新额度（跳过 60 秒缓存，读失败不影响测试结果） */
-  readTestQuota?: (id: string) => Promise<AgyQuota | null>;
   /** 测试替换：解析 agy 路径 */
   resolveAgy?: () => string | null;
   /** 测试替换：启动登录进程 */
@@ -301,8 +301,7 @@ function listToken(dir: string) {
       return;
     }
     // 文件系统时间粒度可能掩盖等长改写。读取前已稳定两秒才允许命中或填充缓存。
-    const cutoff = BigInt(Date.now() - 2000) * 1_000_000n;
-    const stable = st.ino && st.ctimeNs && st.mtimeNs <= cutoff && st.ctimeNs <= cutoff;
+    const stable = stableIdentityFile(st);
     const stamp = stable ? tokenStamp(st) : undefined;
     const hit = emailCache.get(key);
     if (stamp && hit?.stamp === stamp) return hit;
@@ -513,7 +512,7 @@ export class AgyAccounts {
   activeId(): string | null {
     const id = this.s.active;
     const current = id && this.find(id);
-    if (current && this.usable(current.dir, current.id) && !this.deps.store.isAccountDisabled('agy', current.id)) return current.id;
+    if (current && (this.deps.store.accountDb.get({ family: 'agy', id: current.id })?.directoryPlace || this.usable(current.dir, current.id)) && !this.deps.store.isAccountDisabled('agy', current.id)) return current.id;
     return this.s.list.find(a => a.id !== 'default' && this.usable(a.dir) && !this.deps.store.isAccountDisabled('agy', a.id))?.id ?? null;
   }
 
@@ -528,7 +527,7 @@ export class AgyAccounts {
   /** 按 id 取账号引用；不存在返回 null */
   accountFor(id: string): AgyAccountRef | null {
     const a = this.find(id);
-    if (!a || !this.usable(a.dir)) return null;
+    if (!a || !this.usable(a.dir, id)) return null;
     return { id: a.id, dir: a.dir, label: a.label };
   }
 
@@ -631,10 +630,10 @@ export class AgyAccounts {
     const rows = accounts.filter(a => a.id !== 'default').map((a, idx) => {
       const dir = a.dir!;
       const vm = a.place === 'vm';
-      const usable = !!a.place && this.isolated(dir) === vm;
-      if (usable && !a.disabled && (!active || a.id === selected)) active = a.id;
+      const usable = !!a.place && !a.directoryPlace && this.isolated(dir) === vm;
+      if ((usable || (a.directoryPlace && a.id === selected)) && !a.disabled && (!active || a.id === selected)) active = a.id;
       const token = usable ? listToken(dir) : undefined;
-      const loggedIn = !!token;
+      const loggedIn = a.directoryPlace ? a.observation?.login.status === 'loggedIn' : !!token;
       const email = token?.email;
       const c = this.cache.get(a.id);
       const local = hashEmail(email);
@@ -642,7 +641,7 @@ export class AgyAccounts {
         && email !== undefined && this.matchesIdentity(a, local);
       const quota = eligible ? this.rowQuota(a) : null;
       const generation = eligible ? this.probeGeneration(a.id, a, { generation: a.generation, dir, registered: a.identityHash, local }) : undefined;
-      if (opts.probe && loggedIn && !vm) {
+      if (opts.probe && usable && loggedIn && !vm) {
         const hasLive = (this.deps.livePids?.(a.id)?.length ?? 0) > 0;
         if (opts.refresh || this.shouldProbe(c) || (hasLive && this.quotaStale(c))) {
           void this.triggerRefresh(a.id, dir);
@@ -655,7 +654,7 @@ export class AgyAccounts {
         entry: {
           id: a.id,
           label: a.label,
-          plan: c?.plan ?? null,
+          plan: c?.plan ?? a.observation?.plan ?? null,
           loggedIn,
           active: a.id === selected,
           ...(a.disabled && { disabled: true }),
@@ -665,7 +664,6 @@ export class AgyAccounts {
           isDefault: false,
           running: this.deps.running?.(a.id) ?? 0,
           email: !vm ? email ?? c?.email ?? null : c?.email ?? null,
-          quota,
         } satisfies AgyAccountEntry,
       };
     });
@@ -859,9 +857,10 @@ export class AgyAccounts {
   private async refreshVm(id: string, dir: string, g: number, signal: AbortSignal, manual: boolean): Promise<boolean> {
     const at = this.now();
     const current = this.captureAccount(id);
+    const binding = quotaBinding({ family: 'agy', id, dir });
     try {
       const quota = await this.deps.vmQuota?.(id, signal, manual);
-      return !!quota && !signal.aborted && this.applyStatus(id, dir, g, at, current, { ok: true, quota }, 'snapshot');
+      return !!quota && !signal.aborted && this.applyStatus(id, dir, g, at, current, binding, { ok: true, quota }, 'snapshot');
     } catch { return false; }
   }
 
@@ -872,12 +871,14 @@ export class AgyAccounts {
     g: number,
     started: number,
     current: () => boolean,
+    binding: string | undefined,
     res: { ok: boolean; plan?: string | null; email?: string | null; quota?: AgyQuota | null },
-    source: 'probe' | 'test' | 'snapshot' = 'probe',
+    source: 'probe' | 'snapshot' = 'probe',
   ): boolean {
     if (!current()) return false;
-    const row = this.available(id, g, source === 'test');
+    const row = this.available(id, g);
     if (!row || row.dir !== dir || (row.observation?.quota.checkedAt ?? -1) >= started) return false;
+    if (binding !== quotaBinding(row)) return false;
     if (res.quota && (row.observation?.quota.fetchedAt ?? -1) >= res.quota.at) return false;
     const tokenEmail = this.taskEmail(dir);
     if (tokenEmail === undefined) return false;
@@ -894,7 +895,7 @@ export class AgyAccounts {
     if (!row.disabled) {
       const key = { family: 'agy', id } as const;
       const value: ObservationSample = {
-        at: now, quota: res.quota ?? undefined, quotaFailed: !res.quota,
+        at: now, quotaBinding: binding, quota: res.quota ?? undefined, quotaFailed: !res.quota,
         email: tokenEmail ?? res.email ?? undefined, plan: res.plan ?? undefined,
       };
       if (res.ok) value.login = { status: 'loggedIn' };
@@ -987,17 +988,18 @@ export class AgyAccounts {
     if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
     const current = this.captureAccount(id);
+    const binding = quotaBinding({ family: 'agy', id, dir });
     const p = (async () => {
       const pids = this.deps.livePids?.(id) ?? [];
       if (pids.length > 0) {
         const st = await this.readLiveStatus(id, g, dir, pids, current, signal);
-        if (!resetAlive || st?.quota) return !signal?.aborted && this.applyStatus(id, dir, g, at, current,
+        if (!resetAlive || st?.quota) return !signal?.aborted && this.applyStatus(id, dir, g, at, current, binding,
           { ok: !!st, email: st?.email, quota: st?.quota }, source);
         if (signal?.aborted || !current() || this.blocked(id)) return false;
       }
       // 读取可能已被常规采集合并，复查关闭只拦新进程，已读到的结果照常入库。
       const res = await this.runProbe(dir, signal, { id, generation: g, current, start: resetAlive });
-      return !signal?.aborted && this.applyStatus(id, dir, g, at, current, res.kind === 'ok'
+      return !signal?.aborted && this.applyStatus(id, dir, g, at, current, binding, res.kind === 'ok'
         ? { ok: true, plan: res.plan, email: res.email, quota: res.quota }
         : { ok: false }, source);
     })().catch(() => false).finally(() => {
@@ -1026,6 +1028,7 @@ export class AgyAccounts {
     if (!this.quotaRunner && existing?.generation === g) return existing.promise;
     const at = this.now();
     const current = this.captureAccount(id);
+    const binding = quotaBinding({ family: 'agy', id, dir });
     const getPids = (): readonly number[] => (pid !== undefined ? [pid] : (this.deps.livePids?.(id) ?? []));
     const p = (async () => {
       const retry = () => {
@@ -1033,7 +1036,7 @@ export class AgyAccounts {
         return getPids();
       };
       const st = await this.readLiveStatus(id, g, dir, getPids(), current, signal, retryPort ? retry : undefined);
-      return !signal?.aborted && !!st && this.applyStatus(id, dir, g, at, current, { ok: true, email: st.email, quota: st.quota });
+      return !signal?.aborted && !!st && this.applyStatus(id, dir, g, at, current, binding, { ok: true, email: st.email, quota: st.quota });
     })().catch(() => false).finally(() => {
       if (this.probing.get(id)?.promise === p) this.probing.delete(id);
     });
@@ -1298,8 +1301,8 @@ export class AgyAccounts {
    * 起 agy acp → initialize → session/new → 挑最便宜的 Gemini 组低强度模型 → session/set_model →
    * 发固定英文短问候 → 收集回复并回读最新额度 → 杀进程并清理 conversations/brain 垃圾。
    */
-  testAccount(id: string, signal?: AbortSignal): Promise<AgyTestResult> {
-    return this.runTestAccount(id, true, signal);
+  testAccount(id: string, signal?: AbortSignal): Promise<AccountTestResult> {
+    return this.runTestAccount(id, true, signal).then(({ quota: _quota, ...result }) => result);
   }
 
   private runTestAccount(id: string, manual: boolean, caller?: AbortSignal): Promise<AgyTestResult> {
@@ -1328,7 +1331,7 @@ export class AgyAccounts {
     const g = row.generation;
     const valid = this.captureTask(id, manual);
     const current = () => !signal?.aborted && valid();
-    const p = this.execEngineTest(id, dir, g, manual, current, testFn && ((accountId, timeout) => testFn(accountId, timeout, signal)))
+    const p = this.execEngineTest(id, manual, current, testFn && ((accountId, timeout) => testFn(accountId, timeout, signal)))
       .then((res) => {
         if (!current()) return { ok: false, model: '', ms: res.ms, error: '测试已失效', quota: null };
         if (this.available(id, g, true)) {
@@ -1349,8 +1352,6 @@ export class AgyAccounts {
 
   private async execEngineTest(
     id: string,
-    dir: string,
-    gen: number,
     manual: boolean,
     current: () => boolean,
     testFn: ((id: string, timeoutMs: number) => Promise<Omit<AgyTestResult, 'quota'>>) | undefined,
@@ -1369,11 +1370,8 @@ export class AgyAccounts {
       }
       const res = await testFn(id, this.testTimeoutMs);
       let quota: AgyQuota | null = this.vm(id) && manual ? this.observedQuota(id) : null;
-      if (res.ok && !this.vm(id) && this.deps.readTestQuota && current()) {
-        const freshQuota = await this.deps.readTestQuota(id).catch(() => null);
-        if (freshQuota && current()) {
-          if (this.applyStatus(id, dir, gen, startMs, current, { ok: true, quota: freshQuota }, 'test')) quota = freshQuota;
-        }
+      if (res.ok && !this.vm(id) && current()) {
+        quota = await this.refreshQuotaNow(id, current).catch(() => null);
       }
       return { ...res, quota };
     } finally {
@@ -1498,7 +1496,9 @@ export class AgyAccounts {
     return this.serial(async () => {
       const a = this.find(id);
       if (!a) throw new HttpError(404, '账号不存在');
-      if (!this.usable(a.dir)) throw this.wrongMode();
+      const problem = this.deps.store.accountDb.directoryProblem({ family: 'agy', id });
+      if (problem) throw new HttpError(problem.code, problem.error);
+      if (!this.usable(a.dir, id)) throw this.wrongMode();
       if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (this.deps.store.isAccountDisabled('agy', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       if (!hasTokenFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
