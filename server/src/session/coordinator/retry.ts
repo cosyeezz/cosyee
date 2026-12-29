@@ -161,8 +161,22 @@ export class Retry {
     return this.polling ??= this.pollDue().finally(() => { this.polling = undefined; });
   }
 
+  private dueAction(id: string, info: StopInfo) {
+    return dueRetry({
+      ...this.facts(id), retrying: this.p.retrying.has(id), draining: this.drains.isDraining(id), holding: this.drains.isHolding(id),
+      switching: this.p.switching(id), purging: this.p.purging(id), stop: info,
+      expectedOperation: info, currentOperation: this.p.stops?.operation(id, info) ?? null,
+    }, this.p.now());
+  }
+
+  canSwitch(id: string, stop: StopInfo) {
+    if (this.closed || this.dueAction(id, stop) !== 'switch') return false;
+    // 只复核临时占用（含进程替换）；人工未决仍交给正式准入拒绝。
+    return decide(this.drains.occupants(id, false), 'switch-account', { run: true }).action !== 'reject';
+  }
+
   private async pollDue() {
-    const { stops, retrying } = this.p;
+    const { stops } = this.p;
     const epoch = this.actions.epoch();
     const paused = () => this.closed || this.drains.draining || this.drains.holdingForRestart || epoch !== this.actions.epoch();
     if (!stops || paused()) return;
@@ -171,11 +185,7 @@ export class Retry {
       if (paused()) return;
       await this.actions.beforeRetry();
       if (paused()) return;
-      const decision = dueRetry({
-        ...this.facts(id), retrying: retrying.has(id), draining: this.drains.isDraining(id), holding: this.drains.isHolding(id),
-        switching: this.p.switching(id), purging: this.p.purging(id), stop: info,
-        expectedOperation: info, currentOperation: stops.operation(id, info),
-      }, this.p.now());
+      const decision = this.dueAction(id, info);
       if (decision === 'skip' || this.p.unavailable(id) || !stops.isCurrent(id, info) || paused()) continue;
       if (decision === 'compact') {
         // 原生压缩可能耗时数分钟，不阻塞其它会话的到点动作。

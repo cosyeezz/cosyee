@@ -1095,7 +1095,7 @@ export class Manager {
           if ((await this.suggestForSession(id, this.sessionAccount(id)?.id ?? stop.account))?.account !== pick.account || this.engineIdOf(id) !== engine)
             return { ok: false, error: '没有其它可用账号' };
           const { model, effort } = this.defaultConfigForAccount(id, pick.account);
-          if (!this.stops?.isCurrent(id, stop) || this.retrying.has(id)) return { ok: false, busy: true };
+          if (!this.coordinator.retry.canSwitch(id, stop)) return { ok: false, busy: true };
           return this.coordinator.run({ type: 'switch-account', sessionId: id, account: pick.account, model, effort, run: true },
             { by: 'system', reason: 'quota' }, {});
         },
