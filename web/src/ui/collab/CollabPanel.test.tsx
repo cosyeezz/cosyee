@@ -51,7 +51,7 @@ describe('collabReceived', () => {
   it('按来源机器 + 来源会话归组，按最近活动倒序，运行中任一即运行中', () => {
     const out = collabReceived([
       s('a', 'mac', 'x', '旧标题', 10),
-      s('b', 'mac', 'x', '新标题', 30, 'running'),
+      { ...s('b', 'mac', 'x', '新标题', 30, 'attention'), running: true },
       s('c', 'pc', 'y', '别的', 20),
       { id: 'local', cwd: '/', title: 't', lastActiveAt: 99, dot: null } as unknown as SessionSummary,
     ]);

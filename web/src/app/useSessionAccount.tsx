@@ -264,6 +264,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
       key={`${liveId}:${progress.state}:${progress.newSessionId ?? progress.error ?? ''}`}
       info={progress}
       onCancel={() => api.cancelHandoff(liveId)}
+      onDismiss={() => api.dismissHandoff(liveId)}
       onOpen={selectSession && (id => selectSession(id, current?.cwd))}
     />
   ) : null, [liveId, progress, selectSession, current?.cwd]);
@@ -583,9 +584,9 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
     const candidates = dialogAccounts?.list ?? [];
     const from = s.account ?? candidates.find((a) => a.active)?.id ?? null;
     const ctx = isCurrent ? contextTokens ?? null : null;
-    const sRunning = isCurrent ? running : s.dot === 'running' || s.dot === 'waiting';
+    const sRunning = isCurrent ? running : !!s.running;
     // 会话有停止记录（额度 / 出错停下）且当前没在执行：允许「立即执行」
-    const stopped = !sRunning && (isCurrent ? actionable : s.dot === 'error' || s.dot === 'retry');
+    const stopped = !sRunning && (isCurrent ? actionable : !!s.actionableStop);
     dialogNode = (
       <SwitchAccountDialog
         from={from ? { id: from, label: fromLabel(s, from, dialogAccounts) } : null}
@@ -656,7 +657,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
       // 侧栏其它会话没有订阅明细，不借用当前会话的委派人数。
       const source = isCurrent ? live : null;
       const waiting = source?.waiting;
-      const busy = isCurrent ? (!view || !!live) && running : s.running || s.dot === 'running' || s.dot === 'waiting';
+      const busy = isCurrent ? (!view || !!live) && running : !!s.running;
       // Codex 主轮执行时 waiting 可能为空。新快照到达前只信本次订阅的正数，忙碌时未知不等于零。
       const delegatesRunning = source?.handoff?.state === 'wrapping' ? source.handoff.remaining ?? null
         : source?.handoff?.state === 'preparing' ? 0

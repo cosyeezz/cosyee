@@ -3000,14 +3000,24 @@ export function createHandler(deps: HttpDeps) {
       if (!deps.store.hasSessionState(id) && !deps.sessionStore?.has(id)) return false;
       return !(await deps.sessions.locate(id, cwd));
     };
-    const clearGhostSession = (id: string, notify: boolean): void => {
+    const membership = (id: string, cwd: string, stage = !!deps.store.getSkillOptSession(id)) => {
+      deps.manager.changes.structure(cwd);
+      deps.manager.changes.scope('deleted');
+      if (stage) deps.manager.changes.scope('stage');
+    };
+    const purged = (id: string, cwd: string, stage: boolean) => {
+      membership(id, cwd, stage);
+      deps.manager.forgetSession?.(id, { notify: false });
+    };
+    const clearGhostSession = (id: string, cwd: string): void => {
       if (deps.manager.forgetSession) {
-        deps.manager.forgetSession(id, { notify, ghost: true });
+        deps.manager.forgetSession(id, { cwd, ghost: true });
       } else {
         deps.sessionStore?.remove(id);
         deps.store.clearSessionState(id);
         deps.pins.clear(id);
-        if (notify) deps.manager.notifySidebar();
+        deps.manager.changes.structure(cwd);
+        deps.manager.changes.scope('pins');
       }
     };
     if (method === 'POST' && (p === '/api/sessions/delete-many' || p === '/api/sessions/delete-preview')) {
@@ -3036,18 +3046,18 @@ export function createHandler(deps: HttpDeps) {
       for (const id of ids) {
         if (handled.has(id)) continue;
         if (await isGhostSession(id, cwd)) {
-          clearGhostSession(id, false);
+          clearGhostSession(id, cwd);
           deletedIds.push(id);
           handled.add(id);
         }
       }
-      if (deletedIds.length) deps.manager.notifySidebar();
+      for (const id of r.deleted) membership(id, deps.store.state.deleted[id]?.cwd ?? cwd);
+      if (r.deleted.length) deps.manager.changes.scope('pins');
       return sendJson(res, 200, { deleted: deletedIds.length, skipped: r.skipped.length, deletedIds });
     }
 
     if (method === 'POST' && p === '/api/deleted/restore') {
-      const restored = deps.trash.restoreMany(needIds((await readJson(req)).ids));
-      if (restored.length) deps.manager.notifySidebar();
+      const restored = deps.trash.restoreMany(needIds((await readJson(req)).ids), membership);
       return sendJson(res, 200, { restored: restored.length });
     }
 
@@ -3055,10 +3065,9 @@ export function createHandler(deps: HttpDeps) {
       const r = await deps.trash.purgeMany(
         needIds((await readJson(req)).ids),
         (sid, cwd) => deps.sessions.locate(sid, cwd),
-        (sid) => deps.manager.forgetSession?.(sid, { notify: false }),
+        purged,
       );
-      if (r.purged.length) deps.manager.notifySidebar();
-      return sendJson(res, 200, { purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
+      return sendJson(res, 200, { purgedIds: r.purged, purged: r.purged.length, failed: r.failed.length, error: r.failed[0]?.error ?? null });
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/(pin|unpin|delete|restore|purge)$/.exec(p))) {
@@ -3067,39 +3076,47 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       const body = await readJson(req);
       if (action === 'unpin') {
+        const { pinned, autoPinned } = deps.store.state;
+        deps.manager.changes.session(id, pinned[id]?.cwd ?? autoPinned[id]?.cwd);
         deps.pins.unpin(id);
       } else if (action === 'restore') {
-        deps.trash.restore(id);
-      } else if (action === 'purge') {
-        let changed = false;
-        try {
-          await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid) => {
-            changed = true;
-            deps.manager.forgetSession?.(sid, { notify: false });
-          });
-        } finally {
-          if (changed) deps.manager.notifySidebar();
-        }
+        deps.trash.restore(id, membership);
         return sendJson(res, 200, { ok: true });
+      } else if (action === 'purge') {
+        const purgedIds: string[] = [];
+        try {
+          await deps.trash.purge(id, (sid, cwd) => deps.sessions.locate(sid, cwd), (sid, cwd, stage) => {
+            purgedIds.push(sid);
+            purged(sid, cwd, stage);
+          });
+        } catch (e) {
+          if (!purgedIds.length) throw e;
+          // 关联组按来源顺序清理，后续失败不撤销已完成的成员。
+          return sendJson(res, e instanceof HttpError ? e.status : 500, { error: e instanceof Error ? e.message : String(e), purgedIds });
+        }
+        return sendJson(res, 200, { ok: true, purgedIds });
       } else {
         const cwd = needCwd(body.cwd);
         const row = await deps.sessions.get(id, cwd);
         if (!row) {
           if (action === 'delete' && await isGhostSession(id, cwd)) {
-            clearGhostSession(id, true);
+            clearGhostSession(id, cwd);
             return sendJson(res, 200, { ok: true, deletedIds: [id] });
           }
           throw new HttpError(404, '会话不存在');
         }
-        if (action === 'pin') deps.pins.pin(id, cwd);
-        else {
+        if (action === 'pin') {
+          deps.pins.pin(id, cwd);
+          deps.manager.changes.session(id, cwd);
+        } else {
           const origins = await deps.trash.loadOrigins([row], findTrashOrigin);
           const deletedIds = deps.trash.softDelete(id, cwd, row.title, origins);
-          deps.manager.notifySidebar();
+          for (const sid of deletedIds) membership(sid, deps.store.state.deleted[sid]?.cwd ?? cwd);
+          deps.manager.changes.scope('pins');
           return sendJson(res, 200, { ok: true, deletedIds });
         }
       }
-      deps.manager.notifySidebar();
+      deps.manager.changes.scope('pins');
       return sendJson(res, 200, { ok: true });
     }
 
@@ -3250,10 +3267,9 @@ export function createHandler(deps: HttpDeps) {
         ...(typeof body.effort === 'string' ? { effort: body.effort as Effort } : {}),
       };
 
-      if (deps.manager.isQuotaCompactActive(id)) throw new HttpError(409, '会话正在压缩并切回原账号');
-      const pending = deps.manager.pendingAccountSwitch(id);
-      if (pending) {
-        if (pending.to !== body.account) return sendJson(res, 409, { error: '该会话正在切换账号' });
+      if (deps.manager.pendingAccountSwitch(id)) {
+        const admission = deps.manager.validateAccountSwitch(id, body.account, switchOpts);
+        if (!admission.ok) return sendJson(res, admission.code, { error: admission.error });
         if (force) deps.manager.forceSessionSwitch(id);
         return sendJson(res, 202, { ok: true, pending: true });
       }
@@ -3271,11 +3287,11 @@ export function createHandler(deps: HttpDeps) {
       if (curAccount === body.account || body.wait === true) {
         const r = await deps.manager.switchSessionAccount(id, body.account, switchOpts);
         if (!r.ok) return sendJson(res, r.code, { error: r.error });
-        deps.manager.notifySidebar();
         return sendJson(res, 200, { ok: true });
       }
 
-      void deps.manager.switchSessionAccount(id, body.account, switchOpts).catch(() => {});
+      void deps.manager.coordinator.run({ type: 'switch-account', sessionId: id, account: body.account, ...switchOpts },
+        { by: 'user' }, { accepted: true });
       return sendJson(res, 202, { ok: true, pending: true });
     }
 
@@ -3322,15 +3338,20 @@ export function createHandler(deps: HttpDeps) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (!deps.accounts) throw new HttpError(404, '未找到');
+      if (method === 'DELETE' && q.get('dismiss') === '1') {
+        deps.manager.handoffs.clearLostHandoff(id, true);
+        return sendJson(res, 200, { ok: true });
+      }
       if (method === 'DELETE') return sendJson(res, 200, { ok: true, cancelled: deps.manager.cancelHandoff(id) });
       const body = await readJson(req);
       const engine = deps.manager.engineIdOf(id);
       const organize = parseHandoffChoice(body.organize, 'organize', engine);
       const target = parseHandoffChoice(body.target, 'target', engine);
       // Manager 先冻结委派，再加载并校验对应账号的模型表。
-      const r = await deps.manager.startHandoff(id, { organize, target });
+      const r = await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, choice: { organize, target } },
+        { by: 'user' }, { background: true });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
-      deps.manager.notifySidebar();
+      deps.manager.changes.session(id, deps.manager.knownCwd(id));
       return sendJson(res, 202, r);
     }
 
@@ -3385,7 +3406,7 @@ export function createHandler(deps: HttpDeps) {
         throw new HttpError(400, 'account 不合法');
       }
       const handoffOpts = typeof body.account === 'string' ? { account: body.account } : {};
-      return sendJson(res, 200, await deps.manager.planHandoff(id, body.promptId, handoffOpts));
+      return sendJson(res, 200, await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, promptId: body.promptId, ...handoffOpts }, { by: 'user' }));
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/viewed$/.exec(p))) {

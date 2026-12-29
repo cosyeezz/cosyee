@@ -239,7 +239,21 @@ export type SessionPhase =
   | 'idle' | 'waiting-env' | 'running' | 'waiting-user' | 'waiting-retry'
   | 'compacting' | 'handing-off' | 'switching' | 'draining' | 'closed';
 
+export type SessionScope = 'pins' | 'stage' | 'deleted' | 'workspaces';
+export interface SessionsChanged {
+  t: 'sessions.changed';
+  epoch: string;
+  seq: number;
+  /** 完整摘要，缺省字段表示已清除；集合成员只由重拉决定。 */
+  items: SessionSummary[];
+  dirs: string[];
+  /** 四项同时失效表示整体校正，含已加载目录。 */
+  scopes: SessionScope[];
+}
+
 export interface SessionSummary {
+  /** 有可操作的停止记录（非 retrying、compacting）；缺省为否，待答点可能遮住停止点。 */
+  actionableStop?: boolean;
   /** 服务端协调阶段；与运行点区分，排队不等于正在执行。 */
   phase: SessionPhase;
   engine?: MainEngineId;
@@ -2624,11 +2638,13 @@ export interface UsageInfo {
 // GET  /api/deleted                         → DeletedSession[]   已删除（软删除）的会话，按删除时间倒序
 // POST /api/sessions/:id/delete {cwd}       → { ok: true }   软删除：移入已删除列表，不碰会话记录文件；执行中的会话返回 409
 // POST /api/sessions/:id/restore                → { ok: true }   从已删除列表恢复
-// POST /api/sessions/:id/purge                  → { ok: true }   永久删除：删除记录文件 <id>.jsonl 与同名目录；只允许已在已删除列表里的会话
+// POST /api/sessions/:id/purge                  → { ok: true; purgedIds: string[] }   永久删除：删除记录文件 <id>.jsonl 与同名目录；只允许已在已删除列表里的会话
 // POST /api/sessions/delete-many {cwd, ids}  → { deleted: number; skipped: number }   批量软删除（工作空间分组的「删除全部会话」）：
 //                                             只处理该工作空间里存在且未删除的 id；执行中的跳过（计入 skipped）
 // POST /api/deleted/restore {ids}           → { restored: number }   批量恢复；不在已删除列表里的 id 忽略
-// POST /api/deleted/purge   {ids}           → { purged: number; failed: number; error: string | null }   批量永久删除；
+// POST /api/deleted/purge   {ids}           → { purgedIds: string[]; purged: number; failed: number; error: string | null }   批量永久删除；
+//                                             两种永久删除的 purgedIds 都只含实际成功的编号（含关联会话），不含失败项
+//                                             单个删除关联组中途出错时，错误响应也带上已成功的 purgedIds
 //                                             每个 id 走单个 purge 的全部校验，单个失败不影响其它，error 为第一个失败的原因
 // GET  /api/git?cwd=                        → { branch: string | null }
 // 账号管理与登录（/api/manage/*、accounts.login）见 shared/src/manage.ts。
@@ -3585,6 +3601,8 @@ export type ServerMsg =
    * retryNew=true 表示会话还没真正开始，下次发送仍按新会话处理。
    */
   | { t: 'send.rejected'; sessionId: string; id: string; retryNew?: boolean }
+  /** 送达或撤回，只通知原发送连接释放待确认原文。 */
+  | { t: 'send.settled'; sessionId: string; id: string }
   /** rewind 的结果。ok=true 时 prefillText 为被回退消息的原文；失败时 error 为原因 */
   | {
       t: 'rewind.result'; sessionId: string; reqId: string; targetId: string; ok: boolean;
@@ -3599,10 +3617,7 @@ export type ServerMsg =
       t: 'prompt.reply.result'; sessionId: string; id: string; reqId?: string; ok: false;
       reason: 'stale'; epoch?: string; seq?: number;
     }
-  /** 会话列表需要刷新（新会话、状态点变化、改名） */
-  | { t: 'sessions.changed'; cwd: string }
-  /** 置顶 / 已删除集合变化（手动置顶、删除、恢复、自动置顶到期）：前端重取置顶、已删除与当前工作空间的会话列表 */
-  | { t: 'sidebar.changed' }
+  | SessionsChanged
   /** 服务排空状态（编译重启前）：active 时前端显示「即将重启」横幅；连接建立时补发一次当前状态 */
   | { t: 'drain.state'; state: DrainStateView }
   /** 账号变了。reload = true：前端整页刷新（已不再发出，保留兼容）；false：只重取账号列表 / 会话列表 / 额度 */

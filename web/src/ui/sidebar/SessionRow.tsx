@@ -44,7 +44,7 @@ export const SessionRow = memo(function SessionRow({
   originCount = 0, relatedDeleteCount = 0, onPreviewDelete, originsOpen = false, onToggleOrigins, nested = false,
 }: SessionRowProps) {
   const hasOrigins = originCount > 0 && !!onToggleOrigins;
-  const running = s.running ?? (s.dot === 'running' || s.dot === 'waiting');
+  const running = !!s.running;
   // 旧会话没有 engine 字段时按现有有效引擎回退
   const engine = s.engine ?? s.config?.engine ?? 'claude';
   // 标题下方的小字：来源机器（跨机委派或跨机 session_send 新建，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
@@ -74,6 +74,7 @@ export const SessionRow = memo(function SessionRow({
     title: s.title,
     lastActiveAt: s.lastActiveAt,
     dot: s.dot,
+    running,
     pinned: s.pinned,
     // 卡片上的账号行一律显示会话所用账号，用显示名
     account: account ? ((s.account ?? account.active) ? account.labelOf((s.account ?? account.active)!) : null) : null,
@@ -83,7 +84,7 @@ export const SessionRow = memo(function SessionRow({
     persistent: s.persistent,
     workspaceLabel,
     engine,
-  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel, engine]);
+  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, running, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel, engine]);
   // 菜单开着时不弹悬浮卡，免得盖住菜单
   const cardProps = useSessionCardTarget(menu ? null : target);
 

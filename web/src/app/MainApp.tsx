@@ -14,7 +14,7 @@ import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData 
 import { accountStore, useAppAccountSnapshot } from '../core/accounts';
 import { entryTitle } from '../ui/sidebar/accountParts';
 import { sharedSkillSelection } from '../ui/capabilities/sharedSkillSelection';
-import { api, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
+import { api, ApiError, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
@@ -150,7 +150,7 @@ import type { EntityTarget } from '../ui/preview/EntityPreview';
 const EntityPreview = lazyRetry(() => import('../ui/preview/EntityPreview').then((m) => ({ default: m.EntityPreview })), 'entity-preview');
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { snapshotUsageForMeter } from '../ui/usage/UsageMeter';
-import { writeSessionDraft } from '../ui/composer/draft';
+import { DraftWrites } from '../ui/composer/draftWrites';
 import { rewriteEvolve, withLocalCommands } from '../ui/composer/slash';
 import { carrySketchEdits } from '../ui/sketch/sketchEdits';
 import { TransferNotice } from '../ui/transfer/TransferNotice';
@@ -481,6 +481,18 @@ export function useDelegateModels(identity: string | undefined, rows: readonly A
   return { delegateModels, loadDelegateModels, delegateEpoch, setDelegateModels };
 }
 
+// 同一批回调之间不等 React 提交；ref 和渲染状态只能从这里一起写。
+function useCommittedState<T extends object | null>(initial: T) {
+  const [value, render] = useState(initial);
+  const latest = useRef(initial);
+  const commit = useCallback((next: T | ((prev: T) => T)) => {
+    const value = typeof next === 'function' ? (next as (prev: T) => T)(latest.current) : next;
+    latest.current = value;
+    render(value);
+  }, []);
+  return [value, commit, latest] as const;
+}
+
 export function MainApp() {
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   const [authCycle, setAuthCycle] = useState(0);
@@ -523,12 +535,15 @@ export function MainApp() {
    * 上一份会话状态存起来，关面板 / 点「返回」时恢复。
    */
   const evolveSkillsRef = useRef<readonly ContextSkill[] | undefined>(undefined);
-  const [stageView, setStageView] = useState<{
+  type OuterTarget = { id?: string; cwd: string } | null;
+  const [stageView, commitStageView, stageViewRef] = useCommittedState<{
     sessionId: string;
     cwd: string;
     mode: 'dock' | 'full';
     prev: {
       sel: { id: string; cwd: string; fresh: boolean } | null;
+      // 未替换时恢复原快照；替换后到退出阶段才打开会话或在指定目录新建草稿。
+      replacement?: OuterTarget;
       collapsed: boolean;
       ctxCollapsed: boolean;
       config: SessionConfig;
@@ -537,18 +552,22 @@ export function MainApp() {
   } | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ message: string; tone?: NoticeTone } | null>(null);
-  const [wsConnected, setWsConnected] = useState(true);
+  const [connection, setConnection] = useState({ connected: true, everConnected: false });
+  const wsConnected = connection.connected;
   const wsConnectedRef = useRef(wsConnected);
   wsConnectedRef.current = wsConnected;
-  const [wsState, setWsState] = useState<{ current: string | null; list: Workspace[] }>({ current: null, list: [] });
+  const [wsState, setWsState, workspaceRef] = useCommittedState<{ current: string | null; list: Workspace[] }>({ current: null, list: [] });
   const [deleted, setDeleted] = useState<DeletedSession[]>([]);
   const [wsLoaded, setWsLoaded] = useState(false);
   /** 启动时的选择（含异步核对上次会话是否还在）已做完：之后才允许「自动打开第一个」 */
   const [startupDone, setStartupDone] = useState(false);
   /** 打开的会话。cwd 是它所属的工作空间：从「置顶」点开别的工作空间的会话时，不改变当前工作空间与列表 */
-  const [sel, setSel] = useState<{ id: string; cwd: string; fresh: boolean } | null>(null);
-  const selRef = useRef(sel);
-  selRef.current = sel;
+  const [sel, commitSel, selRef] = useCommittedState<{ id: string; cwd: string; fresh: boolean } | null>(null);
+  const outerSession = useCallback((): typeof sel | OuterTarget => {
+    const prev = stageViewRef.current?.prev;
+    if (!prev) return selRef.current;
+    return prev.replacement === undefined ? prev.sel : prev.replacement;
+  }, [stageViewRef, selRef]);
   /**
    * 已调用 selectSession、新的 sel 还没提交。启动时在 effect 里选中会话，同一轮靠后的 effect 和
    * 账号快照触发的同步渲染看到的仍是旧 sel，不能据此改写配置。
@@ -561,7 +580,7 @@ export function MainApp() {
     setAuthRejectedHandler(() => {
       authLostRef.current = true;
       wsConnectedRef.current = false;
-      setWsConnected(false);
+      setConnection(prev => ({ ...prev, connected: false }));
       setAuthLost(true);
       setAuthCycle((n) => n + 1);
       accountStore.clear();
@@ -602,7 +621,7 @@ export function MainApp() {
     return () => window.removeEventListener('cosyee:back', onBack);
   }, [termPrefs.open, closeTerminal]);
   const [draftEngine, setDraftEngine] = useState<EngineId>(DEFAULT_MAIN_ENGINE);
-  const [config, setConfig] = useState<SessionConfig>(FALLBACK_CONFIG);
+  const [config, setConfig, configRef] = useCommittedState<SessionConfig>(FALLBACK_CONFIG);
   const [drainState, setDrainState] = useState<DrainStateView>(IDLE_DRAIN_STATE);
   const [openSub, setOpenSub] = useState<{ turnId: string; toolUseId: string } | null>(null);
   const [loadedSub, setLoadedSub] = useState<SubagentRun | null>(null);
@@ -1217,15 +1236,32 @@ export function MainApp() {
     window.setTimeout(() => setNotice((n) => (n === next ? null : n)), 4000);
   }, []);
 
+  const [draftWrites] = useState(() => new DraftWrites(flash));
   const cwd = wsState.current;
   // 跨机协同：协作工作空间不进工作空间列表，但其中全部会话都读进来，归入侧栏「跨机协作」组
   const [collabDir, setCollabDir] = useState<string | null>(null);
   const collabDirRef = useRef<string | null>(null);
   collabDirRef.current = collabDir;
   const { sessions, allSessions, pins, pinsLoaded, sessionsFor, preloaded, verifySession, loadSessions, loadPins,
-    loadStageSessions, loadStage, findSession, readSummary, patchSummary, optimistic, removeSessions } = useSessionSummaries(
-    cwd, wsState.list, collabDir, wsLoaded, wsConnected, flash, stageView?.sessionId,
+    receive, resetRequests, loadStageSessions, loadStage, cancelStage, retainOpened, findSession, readSummary, readPins, readSessions,
+    patchSummary, optimistic, beginDelete, removeSessions } = useSessionSummaries(
+    cwd, wsState.list, collabDir, wsLoaded, connection, flash,
   );
+  const setStageView = useCallback((next: typeof stageView) => {
+    // 同批打开再关闭可能根本没有阶段渲染，必须在写入视图时同步释放单查行。
+    retainOpened(next?.sessionId);
+    commitStageView(next);
+  }, [commitStageView, retainOpened]);
+  const selectionCount = useRef(0);
+  const watchSelection = useCallback((id: string | undefined) => {
+    const count = selectionCount.current;
+    return () => count === selectionCount.current && selRef.current?.id === id;
+  }, [selRef]);
+  const setSel = useCallback((next: typeof sel, source: 'user' | 'auto' | 'outer' = 'user') => {
+    if (source === 'user' || next?.id !== selRef.current?.id) selectionCount.current++;
+    if (stageViewRef.current && stageViewRef.current.sessionId !== next?.id) setStageView(null);
+    commitSel(next);
+  }, [commitSel, setStageView, stageViewRef, selRef]);
   const taskSessions = useMemo<TaskSessionOption[]>(
     () => [...allSessions]
       .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
@@ -1275,7 +1311,9 @@ export function MainApp() {
     (index: number, reply: string) => setQuotes((list) => list.map((q, i) => (i === index ? { ...q, reply } : q))),
     [],
   );
-  const onClearQuotes = useCallback(() => setQuotes((q) => (q.length ? [] : q)), []);
+  const onClearQuotes = useCallback(() => {
+    if (selRef.current?.id === sel?.id) setQuotes((q) => (q.length ? [] : q));
+  }, [sel?.id, selRef]);
   const onFocusDraftQuote = useCallback((index: number) => composerRef.current?.focusQuote(index), []);
 
   const scheduleNotificationPermission = useRef<Promise<NotificationPermission> | null>(null);
@@ -1342,6 +1380,32 @@ export function MainApp() {
   }, [flash]);
 
   const startupSeq = useRef(0);
+  const workspaceTicket = useRef(0);
+  const workspacePending = useRef(false);
+  const workspaceComplete = useRef(false);
+  const loadWorkspaces = useCallback((startup = false) => {
+    const ticket = ++workspaceTicket.current;
+    workspacePending.current = true;
+    api.workspaces().then(w => {
+      if (ticket !== workspaceTicket.current) return;
+      workspaceComplete.current = true;
+      setWsState(w);
+      setWsLoaded(true);
+    }, e => {
+      if (ticket !== workspaceTicket.current || authLostRef.current) return;
+      // 只有实际断线才会在重连时补拉，HTTP 错误类型不能代替连接状态。
+      if (!startup && !wsConnectedRef.current) return;
+      if (!workspaceComplete.current) setFatal(errText(e));
+      else flash(`读取工作空间失败：${errText(e)}`);
+    }).finally(() => {
+      if (ticket === workspaceTicket.current) workspacePending.current = false;
+    });
+  }, [flash]);
+  const writeWorkspace = useCallback((next: Parameters<typeof setWsState>[0]) => {
+    setWsState(next);
+    // 局部写入不能代替首份完整列表，也不能丢掉在途刷新中的其他目录。
+    if (!workspaceComplete.current || workspacePending.current) loadWorkspaces();
+  }, [loadWorkspaces]);
   // 首屏并发启动：bootstrap / workspaces / pins / deleted / WebSocket 同时发起；
   // 若本地记着上次会话，同时预拉该会话的列表与 history，消除串行等待链
   useEffect(() => {
@@ -1372,19 +1436,16 @@ export function MainApp() {
         if (cancelled || seq !== startupSeq.current || authLostRef.current) return;
         setFatal(errText(e));
       });
-    api.workspaces()
-      .then((w) => { if (!cancelled && seq === startupSeq.current) setWsState(w); }, (e) => {
-        if (!cancelled && seq === startupSeq.current && !authLostRef.current) setFatal(errText(e));
-      })
-      .finally(() => { if (!cancelled && seq === startupSeq.current) setWsLoaded(true); });
+    loadWorkspaces(true);
     loadPins();
     loadDeleted();
     return () => {
       cancelled = true;
+      ++workspaceTicket.current;
       accountStore.clear();
       releaseSocket();
     };
-  }, [loadSessions, loadPins, loadDeleted]);
+  }, [loadSessions, loadPins, loadDeleted, loadWorkspaces]);
 
   useEffect(() => {
     if (!cwd) return;
@@ -1404,7 +1465,7 @@ export function MainApp() {
         preloadedCwdRef.current = null;
         if (preloaded(w.path)) continue;
       }
-      void loadSessions(w.path);
+      if (!preloaded(w.path)) void loadSessions(w.path);
     }
   }, [wsPaths, loadSessions, preloaded]);
 
@@ -1419,8 +1480,8 @@ export function MainApp() {
   }, [boot]);
   useEffect(() => {
     if (!collabDir || samePath(collabDir, cwdRef.current) || wsListRef.current.some((w) => samePath(w.path, collabDir))) return;
-    void loadSessions(collabDir);
-  }, [collabDir, wsPaths, loadSessions]);
+    if (!preloaded(collabDir)) void loadSessions(collabDir);
+  }, [collabDir, wsPaths, loadSessions, preloaded]);
 
   // Skill 优化阶段会话：启动空闲后读一次，之后随阶段目录的会话变化与侧栏刷新重读（老版本服务端没有这个接口，静默）
   useEffect(() => {
@@ -1434,9 +1495,9 @@ export function MainApp() {
     if (selCwd) api.git(selCwd).then((r) => setBranch(r.branch)).catch(() => setBranch(null));
   }, [selCwd]);
 
-  /** 置顶 / 删除 / 恢复之类的操作之后：三块数据一起重读；工作空间列表也重取（会话间消息新建会话会自动加入） */
   const refreshSidebar = useCallback(() => {
-    api.workspaces().then(setWsState).catch(() => {});
+    resetRequests();
+    loadWorkspaces();
     loadSessions(cwdRef.current);
     for (const w of wsListRef.current) if (!samePath(w.path, cwdRef.current)) loadSessions(w.path);
     const cd = collabDirRef.current;
@@ -1444,62 +1505,54 @@ export function MainApp() {
     loadStageSessions();
     loadPins();
     loadDeleted();
-  }, [loadSessions, loadPins, loadDeleted, loadStageSessions]);
+  }, [resetRequests, loadWorkspaces, loadSessions, loadPins, loadDeleted, loadStageSessions]);
 
-  // sessions.changed 尾部防抖（150ms）：同一批实时更新里按 cwd 合并 loadSessions，并合并 loadPins
-  const sessionsChangedCwdsRef = useRef<Map<string, string>>(new Map());
-  const sessionsChangedPinsRef = useRef(false);
-  const sessionsChangedStageRef = useRef(false);
-  const sessionsChangedTimerRef = useRef<number | null>(null);
-  const sessionsChangedLoadersRef = useRef({ loadSessions, loadPins, loadStageSessions });
-  sessionsChangedLoadersRef.current = { loadSessions, loadPins, loadStageSessions };
-  useEffect(() => () => {
-    if (sessionsChangedTimerRef.current !== null) {
-      window.clearTimeout(sessionsChangedTimerRef.current);
-      sessionsChangedTimerRef.current = null;
-    }
-  }, []);
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
+  const sendConfig = (sessionId: string, c: SessionConfig) => socket.send({ t: 'config', sessionId, config: c });
+  const engineConfigure = useSessionConfigure({
+    isCurrent: (id) => selRef.current?.id === id,
+    fallback: sendConfig,
+    restore: (id, setting) => {
+      const known = configs.current.get(id);
+      if (known) configs.current.set(id, { ...known, ...setting });
+      if (selRef.current?.id === id) setConfig((c) => ({ ...c, ...setting }));
+    },
+    notify: (message, failed) => flash(message, failed ? 'danger' : undefined),
+  });
 
   // 全局消息：会话列表刷新（任何工作空间的变化都可能影响置顶里的行）、侧栏整体刷新、账号切换、错误提示
   useEffect(() => socket.on((m) => {
     if (m.t === 'session.focus') {
       // Chrome 扩展的 AI 搜索新建了会话：切过去（会话建在默认协作工作空间，列表可能还没刷新到它）
-      selectSessionRef.current(m.sessionId, m.cwd ?? collabDirRef.current ?? undefined);
+      selectSessionRef.current(m.sessionId, m.cwd ?? collabDirRef.current ?? undefined, 'auto');
       return;
     }
     if (m.t === 'sessions.changed') {
-      // 侧栏显示所有工作空间的会话：列表里任何一个工作空间有变化都要重读（150ms 尾部防抖合并）
-      if (samePath(m.cwd, cwd) || wsListRef.current.some((w) => samePath(w.path, m.cwd)) || (collabDirRef.current && samePath(m.cwd, collabDirRef.current))) {
-        sessionsChangedCwdsRef.current.set(pathKey(m.cwd), m.cwd);
+      const result = receive(m);
+      if (result === 'old') return;
+      if (result === 'reset') return refreshSidebar();
+      const scopes = new Set(m.scopes);
+      if (scopes.size === 4) return refreshSidebar();
+      for (const dir of new Map(m.dirs.map(d => [pathKey(d), d])).values()) {
+        if (samePath(dir, cwd) || wsListRef.current.some(w => samePath(w.path, dir)) || samePath(dir, collabDirRef.current)) {
+          void loadSessions(dir);
+        } else if (pins.some(p => samePath(p.cwd, dir))) scopes.add('pins');
+        if (isStageDir(dir)) scopes.add('stage');
       }
-      if (isStageDir(m.cwd)) sessionsChangedStageRef.current = true;
-      sessionsChangedPinsRef.current = true;
-      if (sessionsChangedTimerRef.current !== null) window.clearTimeout(sessionsChangedTimerRef.current);
-      sessionsChangedTimerRef.current = window.setTimeout(() => {
-        sessionsChangedTimerRef.current = null;
-        const cwds = [...sessionsChangedCwdsRef.current.values()];
-        sessionsChangedCwdsRef.current.clear();
-        const doPins = sessionsChangedPinsRef.current;
-        sessionsChangedPinsRef.current = false;
-        const doStage = sessionsChangedStageRef.current;
-        sessionsChangedStageRef.current = false;
-        const loaders = sessionsChangedLoadersRef.current;
-        for (const dir of cwds) void loaders.loadSessions(dir);
-        if (doStage) loaders.loadStageSessions();
-        if (doPins) loaders.loadPins();
-      }, 150);
-    } else if (m.t === 'sidebar.changed') {
-      refreshSidebar();
+      if (scopes.has('pins')) void loadPins();
+      if (scopes.has('stage')) loadStageSessions();
+      if (scopes.has('deleted')) loadDeleted();
+      if (scopes.has('workspaces')) loadWorkspaces();
     } else if (m.t === 'account-switch') {
-      // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的 sidebar.changed 再从服务端对齐
+      // 单会话换账号完成：先就地改会话行的账号（模型菜单 / 映射 / 计费都按它走），随后的完整摘要再从服务端对齐
       if (m.state === 'done' && m.sessionId !== '*' && m.to) {
         patchSummary(m.sessionId, { account: m.to, accountMissing: false, accountSwitching: null });
       }
     } else if (m.t === 'session.config') {
       // 服务端因换账号把模型 / 强度对齐到了新账号：以它为准更新本页缓存与输入框，并同步会话行里记下的配置
+      engineConfigure.receive(m.sessionId, m.config);
       configs.current.set(m.sessionId, { ...m.config });
-      if (m.sessionId === selIdRef.current) setConfig({ ...m.config });
+      if (m.sessionId === selRef.current?.id) setConfig({ ...m.config });
       patchSummary(m.sessionId, { config: { ...m.config } });
     } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed' || m.t === 'pi.changed' || m.t === 'kirocli.changed') {
       // 旧族级通知只作委派模型失效信号。账号由 accounts.delta 维护，委派路由由 subagents.changed 对齐。
@@ -1511,7 +1564,7 @@ export function MainApp() {
     } else if (m.t === 'drain.state') {
       setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
-  }), [cwd, loadSessions, loadPins, loadStageSessions, refreshSidebar, flash, patchSummary]);
+  }), [cwd, pins, receive, loadSessions, loadPins, loadStageSessions, loadDeleted, loadWorkspaces, refreshSidebar, flash, patchSummary, engineConfigure.receive]);
 
   // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读；
   // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
@@ -1525,9 +1578,11 @@ export function MainApp() {
   // WebSocket 连接状态（断线时在界面上提示，避免消息默默排队、用户以为发不了；断线后排空横幅由断线提示接管）
   useEffect(() => socket.onConnChange((connected) => {
     wsConnectedRef.current = connected;
-    setWsConnected(connected);
+    setConnection(prev => ({ connected, everConnected: connected || prev.everConnected }));
     if (!connected) setDrainState(IDLE_DRAIN_STATE);
-  }), []);
+    // 重连先走 refreshSidebar，首次连上则只补尚未取得的列表。
+    else if (!workspaceComplete.current && !workspacePending.current && !authLostRef.current) loadWorkspaces();
+  }), [loadWorkspaces]);
 
   // ───────────── 当前会话派生数据 ─────────────
 
@@ -1591,22 +1646,24 @@ export function MainApp() {
     if (last.id === activeSessionId && last.running && !running) reloadEngineSession();
   }, [activeSessionId, running, reloadEngineSession]);
   /** 工作空间列表里实际显示的会话（已置顶的在「置顶」里） */
-  const listed = useMemo(() => excludeHidden(excludePinned(sessions, pins)), [sessions, pins]);
+  const readListed = useCallback((dir: string, pinned: SessionSummary[]) =>
+    excludeHidden(excludePinned(readSessions(dir), pinned)), [readSessions]);
   const selId = sel?.id ?? null;
 
   // ───────────── 工作空间与会话切换 ─────────────
 
   /** 新会话输入框里换工作空间：停在这个工作空间的空白新会话上（不去打开它的某个旧会话） */
   const selectWorkspace = useCallback((path: string) => {
+    cancelStage();
     api.setCurrentWorkspace(path)
       .then(() => {
         autoPick.current = false;
-        setWsState((w) => ({ ...w, current: path }));
+        writeWorkspace((w) => ({ ...w, current: path }));
         setSel(draftSel(path));
         setOpenSub(null);
       })
       .catch((e) => flash(errText(e)));
-  }, [flash]);
+  }, [flash, cancelStage, writeWorkspace, setSel]);
 
   const openFolder = useCallback(() => {
     const picked: Promise<{ workspace: Workspace | null }> = window.cosyeeDesktop?.pick
@@ -1620,33 +1677,42 @@ export function MainApp() {
     picked
       .then(({ workspace }) => {
         if (!workspace) return;
+        cancelStage();
         autoPick.current = false;
-        setWsState((w) => ({
+        writeWorkspace((w) => ({
           current: workspace.path,
           list: w.list.some((x) => samePath(x.path, workspace.path)) ? w.list : [...w.list, workspace],
         }));
         setSel(draftSel(workspace.path)); // 新打开的文件夹：直接进入它的新会话
       })
       .catch((e) => flash(`打开文件夹失败：${errText(e)}`));
-  }, [flash, remote, askPaths]);
+  }, [flash, remote, askPaths, cancelStage, writeWorkspace, setSel]);
+
+  // 阶段显示期间只更新返回目标，不预取、不标已读、不改当前配置。
+  const replaceOuter = useCallback((replacement: OuterTarget) => {
+    const stage = stageViewRef.current;
+    if (!stage) return false;
+    setStageView({ ...stage, prev: { ...stage.prev, replacement } });
+    return true;
+  }, [stageViewRef, setStageView]);
 
   /** dirHint：列表里还没有这个会话时用它的工作目录（刚分支出来的会话，侧栏可能还没刷新到） */
-  const selectSession = useCallback((id: string, dirHint?: string) => {
+  const selectSession = useCallback((id: string, dirHint?: string, source: 'user' | 'auto' | 'outer' = 'user') => {
     // 会话可能来自当前工作空间的列表，也可能来自「置顶」（任何工作空间）
     const hit = readSummary(id);
     const dir = hit?.cwd ?? dirHint ?? cwd;
     if (!dir) return;
+    if (source === 'outer' && replaceOuter({ id, cwd: dir })) return;
     // 切换会话：点击当下就发首页或增量校验请求，不等渲染提交 + useSessionStream 的 effect（useSessionStream 首次读取时复用）
     // 首条消息没发出去的会话没有记录可读，按草稿打开；本页刚又发出过的以本页为准
     const draft = !!hit?.draft && !sentIds.current.has(id);
-    if (id !== selIdRef.current && !draft) api.prefetchHistory(id, dir, getHistory(dir, id)?.version);
-    // 阶段对话里切到别的会话（侧栏 / 会话坞等）：退出阶段视图，之后就是普通地打开那个会话
-    setStageView((cur) => (!cur || cur.sessionId === id ? cur : null));
-    setSel({ id, cwd: dir, fresh: draft });
+    const next = { id, cwd: dir, fresh: draft };
+    const nextConfig = configs.current.get(id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG);
+    if (id !== selRef.current?.id && !draft) api.prefetchHistory(id, dir, getHistory(dir, id)?.version);
+    if (source === 'user') cancelStage();
+    setSel(next, source);
     selecting.current = true;
     setOpenSub(null);
-    // 每个会话各自的配置：本页记着的 > 服务端记下的（刷新页面后也在）> 会话记录里最后用的模型 + 全局默认
-    const nextConfig = configs.current.get(id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG);
     setConfig(nextConfig);
     if (draft && !returnedDrafts.current.has(id)) {
       // 刷新页面后内存里没有当时的选择，用服务端记下的
@@ -1655,32 +1721,34 @@ export function MainApp() {
     }
     const undo = hit?.dot === 'unread' ? optimistic(id, 'dot', null) : undefined;
     api.viewed(id, dir).catch(() => undo?.());
-  }, [cwd, boot, readSummary, optimistic]);
+  }, [cwd, boot, readSummary, optimistic, cancelStage, replaceOuter, selRef, setSel, setConfig]);
 
-  const newSession = useCallback(() => {
+  const openDraft = useCallback((targetDir?: string | null) => {
     autoPick.current = false;
     const dir = cwdRef.current;
     // 已经停在空白的新会话上：沿用它（不再多起一个探测进程）；否则在当前打开的会话所属的工作空间里新建（没有打开会话就用当前工作空间）；
     // 会话目录不是已打开的工作空间（委派 / 跨机协作指定的目录）时也用当前工作空间
-    setSel((s) => {
-      if (s && isDraft(s)) return s;
-      const d = draftDir(s?.cwd ?? dir, wsListRef.current, dir);
-      return d ? draftSel(d) : null;
-    });
-    setOpenSub(null);
+    const s = selRef.current;
+    const d = targetDir === undefined ? draftDir(s?.cwd ?? dir, wsListRef.current, dir) : targetDir;
+    const next = targetDir === undefined && s && isDraft(s) ? s : d ? draftSel(d) : null;
     const nextEngine = rememberedDraftEngine(boot);
+    const c = configRef.current;
+    const nextConfig = usesAccountCatalog(nextEngine) ? (boot?.defaults ?? FALLBACK_CONFIG)
+      : (c.engine === nextEngine ? c : engineDraftConfig(nextEngine));
+    setSel(next);
+    setOpenSub(null);
     setDraftEngine(nextEngine);
     if (draftEngine !== nextEngine) {
       setDraftAcct(null);
       draftInitRef.current = null;
     }
-    setConfig((c) => (
-      usesAccountCatalog(nextEngine)
-        ? (boot?.defaults ?? FALLBACK_CONFIG)
-        : (c.engine === nextEngine ? c : engineDraftConfig(nextEngine))
-    ));
+    setConfig(nextConfig);
     setDraftEpoch((n) => n + 1); // 沿用同一个草稿时也重新选回账号记忆的模型
-  }, [boot, draftEngine]);
+  }, [boot, draftEngine, selRef, configRef, setSel, setConfig]);
+  const newSession = useCallback(() => {
+    cancelStage();
+    openDraft();
+  }, [cancelStage, openDraft]);
 
   // 自我优化：达阈值圆点 / 轻提示来自服务端推送；面板里发起优化、跳转会话都走已有的新建 / 切换会话
   const evolveFeed = useEvolveFeed();
@@ -1728,23 +1796,24 @@ export function MainApp() {
 
   /** 进入阶段对话前的会话与布局（只取最外层：dock ↔ full 来回切换时沿用第一次的） */
   const stagePrev = useCallback((cur: { prev: NonNullable<typeof stageView>['prev'] } | null) =>
-    cur?.prev ?? { sel: selRef.current, collapsed, ctxCollapsed, config, evolveOpen },
-  [collapsed, ctxCollapsed, config, evolveOpen]);
+    cur?.prev ?? { sel: selRef.current, collapsed, ctxCollapsed, config: configRef.current, evolveOpen },
+  [collapsed, ctxCollapsed, configRef, evolveOpen, selRef]);
 
   /**
    * 切到阶段会话。mode=dock：面板保持打开，会话列渲染进 Skill 页右栏；mode=full（最大化）：关面板，主界面正常打开，
    * reopen 记下「返回自我优化」时重开面板落在哪个 skill。dirHint 缺省时向服务端问会话所在目录。
    */
   const enterStage = useCallback((id: string, dirHint: string | null, mode: 'dock' | 'full', reopen?: string | null) => {
+    cancelStage();
     const apply = (dir: string, summary: SessionSummary | null) => {
-      setStageView((prev) => {
-        if (prev?.sessionId === id && prev.mode === mode) return prev;
+      const prev = stageViewRef.current;
+      if (prev?.sessionId !== id || prev.mode !== mode) {
         const p = stagePrev(prev);
         const evo = mode === 'full' && reopen !== undefined
           ? { target: reopen, tab: 'skills' as const, nonce: (p.evolveOpen?.nonce ?? 0) + 1 }
           : p.evolveOpen;
-        return { sessionId: id, cwd: dir, mode, prev: { ...p, evolveOpen: evo } };
-      });
+        setStageView({ sessionId: id, cwd: dir, mode, prev: { ...p, evolveOpen: evo } });
+      }
       if (selRef.current?.id !== id) {
         setOpenSub(null);
         setQuotes([]);
@@ -1760,24 +1829,25 @@ export function MainApp() {
       apply(dirHint, readSummary(id) ?? null);
       return;
     }
-    loadStage(id).then(
-      (r) => { if (r?.cwd) apply(r.cwd, r.summary); },
-      (e) => flash(`打不开阶段对话：${errText(e)}`),
-    );
-  }, [stagePrev, readSummary, loadStage, boot, flash]);
+    loadStage(id, apply).catch(e => flash(`打不开阶段对话：${errText(e)}`));
+  }, [stagePrev, readSummary, loadStage, cancelStage, boot, flash, stageViewRef, selRef, setStageView, setSel, setConfig]);
 
   /** 恢复进入阶段对话前的会话与配置；reopen=true 时连面板一起恢复（最大化后点「返回自我优化」） */
-  const restoreStagePrev = useCallback((p: NonNullable<typeof stageView>['prev'], reopen: boolean) => {
-    setSel(p.sel);
-    setConfig(p.config);
+  const restoreStagePrev = useCallback((reopen: boolean) => {
+    const p = stageViewRef.current?.prev;
+    if (!p) return;
+    setStageView(null);
+    const target = p.replacement;
+    if (target === undefined) {
+      setSel(p.sel, 'auto');
+      // 只接受外层会话自己的新配置；阶段改过的全局默认不参与恢复。
+      setConfig((p.sel && configs.current.get(p.sel.id)) ?? p.config);
+    } else if (target?.id) selectSession(target.id, target.cwd, 'auto');
+    else openDraft(target?.cwd ?? null);
     if (reopen) setEvolveOpen(p.evolveOpen);
     setOpenSub(null);
     setQuotes([]);
-    if (p.sel) {
-      const hit = readSummary(p.sel.id) ?? null;
-      if (hit) setConfig(configs.current.get(hit.id) ?? resolveSessionConfig(hit, boot?.defaults ?? FALLBACK_CONFIG));
-    }
-  }, [readSummary, boot]);
+  }, [stageViewRef, setStageView, setSel, setConfig, selectSession, openDraft]);
 
   /** Skill 页右栏要显示的阶段会话变了（换 skill / 换阶段 / 刚开始一个阶段）；null = 没有可显示的，退回原会话 */
   const dockStage = useCallback((ref: { sessionId: string; cwd: string | null } | null) => {
@@ -1787,12 +1857,10 @@ export function MainApp() {
       enterStage(ref.sessionId, ref.cwd, 'dock');
       return;
     }
-    setStageView((cur) => {
-      if (!cur || cur.mode !== 'dock') return cur; // 最大化时面板卸载也会走到这里，不能把刚打开的会话退掉
-      restoreStagePrev(cur.prev, false);
-      return null;
-    });
-  }, [enterStage, restoreStagePrev]);
+    cancelStage();
+    // 最大化时面板卸载不能把刚打开的会话退掉。
+    if (stageViewRef.current?.mode === 'dock') restoreStagePrev(false);
+  }, [enterStage, restoreStagePrev, cancelStage, stageViewRef, selRef]);
 
   /** 最大化：关面板，主界面正常打开这个阶段会话（面板里的「最大化」与历史抽屉「展开」都走这里） */
   const openStageSession = useCallback((id: string, dirHint: string | null, target?: string | null) => {
@@ -1802,21 +1870,14 @@ export function MainApp() {
   /** 关面板：右栏嵌着阶段对话时，主界面退回进入前的会话 */
   const closeEvolve = useCallback(() => {
     setEvolveOpen(null);
-    setStageView((cur) => {
-      if (!cur || cur.mode !== 'dock') return cur;
-      restoreStagePrev(cur.prev, false);
-      return null;
-    });
-  }, [restoreStagePrev]);
+    dockStage(null);
+  }, [dockStage]);
 
   /** 退出最大化的阶段对话（顶栏「返回自我优化」）：恢复进入前的会话，并重开面板 */
   const closeStageSession = useCallback(() => {
-    setStageView((cur) => {
-      if (!cur) return null;
-      restoreStagePrev(cur.prev, true);
-      return null;
-    });
-  }, [restoreStagePrev]);
+    cancelStage();
+    restoreStagePrev(true);
+  }, [restoreStagePrev, cancelStage]);
 
   // 记下打开的会话，刷新 / 重开页面后回到它（草稿只记工作空间）；阶段对话是隐藏会话，不记，免得重启后进来找不到
   useEffect(() => {
@@ -1829,64 +1890,71 @@ export function MainApp() {
   const startupPick = useRef(true);
   const selectSessionRef = useRef(selectSession);
   selectSessionRef.current = selectSession;
+  // 启动异步核对结束时再判断，用户可能已经选中普通会话或打开了阶段。
+  const pickStartup = useCallback((dir: string, id?: string) => {
+    if (outerSession()) return;
+    autoPick.current = false;
+    if (id) selectSessionRef.current(id, dir, 'outer');
+    else if (!replaceOuter({ cwd: dir })) setSel(draftSel(dir));
+  }, [outerSession, replaceOuter, setSel]);
   useEffect(() => {
     if (!startupPick.current || !boot || !pinsLoaded || !wsLoaded) return;
     startupPick.current = false;
     const finish = () => setStartupDone(true);
+    if (outerSession()) return finish();
     const openFirstPin = () => {
-      const first = pins.find((p) => !p.hidden);
+      const first = readPins().find((p) => !p.hidden);
       if (!first) return finish();
-      autoPick.current = false;
-      if (samePath(first.cwd, cwd)) {
-        selectSessionRef.current(first.id);
+      if (samePath(first.cwd, workspaceRef.current.current)) {
+        pickStartup(first.cwd, first.id);
         return finish();
       }
-      api.setCurrentWorkspace(first.cwd)
-        .then(() => setWsState((w) => ({
-          current: first.cwd,
-          list: w.list.some((x) => samePath(x.path, first.cwd)) ? w.list : [...w.list, { path: first.cwd, name: first.cwd.split(/[\\/]/).filter(Boolean).pop() ?? first.cwd }],
-        })))
-        .catch(() => { /* 工作空间已不在列表里：只打开会话，不改当前工作空间 */ })
-        .finally(() => { selectSessionRef.current(first.id); finish(); });
+      const settle = (changed: boolean) => {
+        if (outerSession()) return finish();
+        const next = readPins().find(p => !p.hidden);
+        if (!next) return finish(); // 置顶已清空，交给当前目录的自动选择
+        if (!samePath(next.cwd, first.cwd)) return openFirstPin();
+        if (changed) writeWorkspace((w) => ({
+          current: next.cwd,
+          list: w.list.some(x => samePath(x.path, next.cwd)) ? w.list : [...w.list, { path: next.cwd, name: next.cwd.split(/[\\/]/).filter(Boolean).pop() ?? next.cwd }],
+        }));
+        pickStartup(next.cwd, next.id);
+        finish();
+      };
+      // 工作空间已不在列表里时，只打开会话，不改当前工作空间。
+      void api.setCurrentWorkspace(first.cwd).then(() => settle(true), () => settle(false));
     };
     const last = readLastSession();
     if (!last) return openFirstPin();
-    const pinned = pins.find((p) => p.id === last.id);
+    const pinned = readPins().find((p) => p.id === last.id);
     if (pinned) {
-      autoPick.current = false;
-      selectSessionRef.current(pinned.id, pinned.cwd);
+      pickStartup(pinned.cwd, pinned.id);
       return finish();
     }
-    const knownDir = (cwd && samePath(last.cwd, cwd)) || wsState.list.some((w) => samePath(w.path, last.cwd));
-    if (!knownDir) return openFirstPin();
+    const knownDir = () => samePath(last.cwd, workspaceRef.current.current) || workspaceRef.current.list.some(w => samePath(w.path, last.cwd));
+    if (!knownDir()) return openFirstPin();
     if (last.draft) {
-      autoPick.current = false;
-      setSel(draftSel(last.cwd));
+      pickStartup(last.cwd);
       return finish();
     }
-    const selectHit = (hit: SessionSummary | null) => {
-      if (selRef.current) return finish(); // 核对期间用户已经自己选了
-      if (!hit) return openFirstPin();
-      autoPick.current = false;
-      selectSessionRef.current(hit.id, hit.cwd ?? last.cwd);
+    const selectHit = () => {
+      if (outerSession()) return finish();
+      const latest = readSessions(last.cwd).find(s => s.id === last.id);
+      if (!latest || !knownDir()) return openFirstPin();
+      pickStartup(latest.cwd, latest.id);
       finish();
     };
-    // 优先复用已加载或在途的会话列表核对上次会话是否存在，避免重复发一次 /api/sessions；找不到时再回退原请求
+    // 目录连续重拉时跟到最新请求结束，再从摘要索引和置顶读取目标。
     void verifySession(last.cwd, last.id).then(selectHit);
-  }, [boot, pins, pinsLoaded, wsLoaded, cwd, wsState.list, verifySession]);
+  }, [boot, pinsLoaded, wsLoaded, cwd, wsState.list, verifySession, outerSession, pickStartup, writeWorkspace, readPins, readSessions, workspaceRef]);
 
   // 启动 / 切换工作空间后，列表加载完且没有选中会话时，自动打开列表（显示顺序）里的第一个
   useEffect(() => {
     if (!startupDone || !autoPick.current || !cwd || !samePath(sessionsFor.current, cwd)) return; // 列表还没为当前工作空间加载完
     autoPick.current = false; // 每次只尝试一次（空列表也算），之后不再抢用户的选择
-    if (sel) return;
-    const first = listed[0];
-    if (first) selectSession(first.id);
-    else {
-      // 工作空间里还没有会话：直接进入新会话草稿
-      setSel(draftSel(cwd));
-    }
-  }, [listed, cwd, sel, selectSession, startupDone]);
+    const first = readListed(cwd, readPins())[0];
+    pickStartup(first?.cwd ?? cwd, first?.id);
+  }, [sessions, pins, cwd, readListed, readPins, pickStartup, startupDone]);
 
   // ───────────── 发送、中断、配置 ─────────────
 
@@ -1894,24 +1962,18 @@ export function MainApp() {
   const modelAccountRef = useRef<string | null>(null);
   const modelListRef = useRef<readonly ModelListItem[] | null | undefined>(null);
   // 新会话底栏选的执行账号：按草稿会话 id 记，换了草稿就不算数
-  const [draftAcct, setDraftAcct] = useState<{ id: string; account: string } | null>(null);
-  const draftAcctRef = useRef(draftAcct);
-  draftAcctRef.current = draftAcct;
+  const [draftAcct, setDraftAcct, draftAcctRef] = useCommittedState<{ id: string; account: string } | null>(null);
   /** 新建会话次数（沿用同一草稿 id 时也变），让草稿重新选回账号记忆的模型 */
   const [draftEpoch, setDraftEpoch] = useState(0);
-
-  /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
-  /** 点开阶段对话时切过去的配置；阶段会话里发的消息先记下它，之后按会话配置走 */
-  const stageConfigRef = useRef<SessionConfig | null>(null);
-  stageConfigRef.current = stageView && sel?.id === stageView.sessionId ? config : null;
 
   const rejectedSends = useRef(createRejectedSends());
   /** 首条消息被拒后会话退回草稿；sentIds 是 ref，改了要主动重渲染 */
   const [, bumpRejected] = useState(0);
   /** 退回草稿的会话当时用的引擎和账号；配置在 configs 里。再次发送或用户改选后移除 */
   const returnedDrafts = useRef(new Map<string, { engine: EngineId; account?: string }>());
+  /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
   const dispatchSend = useCallback((
-    target: { id: string; cwd: string; isNew: boolean; config?: SessionConfig; hidden?: boolean; account?: string },
+    target: { id: string; cwd: string; isNew: boolean; config: SessionConfig; hidden?: boolean; account?: string },
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
@@ -1919,8 +1981,7 @@ export function MainApp() {
     original?: string,
   ): string | undefined => {
     if (authLostRef.current) return undefined;
-    // 阶段隐藏会话：沿用点开时主界面用的配置（与服务端新建时用的默认一致）；调用方没给就按它的会话配置兜底
-    const cfg: SessionConfig = target.config ?? stageConfigRef.current ?? configs.current.get(target.id) ?? (boot?.defaults ?? FALLBACK_CONFIG);
+    const cfg = target.config;
     // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
     const pick = draftAcctRef.current;
     const picked = target.isNew && pick?.id === target.id ? pick.account : undefined;
@@ -1928,10 +1989,11 @@ export function MainApp() {
     if (picked) setDraftAcct(null);
     returnedDrafts.current.delete(target.id);
     // 任何方式发出消息，立刻停止正在进行的朗读（含手动朗读）并清空队列
-    call.onUserTextSent();
+    const selected = selRef.current?.id === target.id;
+    if (selected) call.onUserTextSent();
     sentIds.current.add(target.id);
     if (target.isNew) forgetNewDraftId(target.id); // 发出后不再作为该工作空间的新会话沿用
-    if (!target.hidden) saveLastSession({ id: target.id, cwd: target.cwd, draft: false }); // 草稿发出首条消息后就是真会话了
+    if (selected && !target.hidden && !stageViewRef.current) saveLastSession({ id: target.id, cwd: target.cwd, draft: false }); // 草稿发出首条消息后就是真会话了
     configs.current.set(target.id, cfg); // 这个会话此刻显示的配置就是实际执行的配置
     // 消息 id 由前端生成：CLI 以它作为 user 消息的 uuid，也是之后 rewind / 撤回 / 立即发送的目标
     const msgId = uuid();
@@ -1957,22 +2019,31 @@ export function MainApp() {
       });
     }
     return msgId;
-  }, [patch, boot]);
+  }, [patch]);
+
+  // 回调属于渲染它的输入框。选择已切走时只能读该会话的记录，不能借用新页面的配置。
+  const ownerConfig = useCallback(() => selRef.current?.id === sel?.id ? configRef.current
+    : (sel && configs.current.get(sel.id)) ?? config, [sel, config, selRef, configRef]);
 
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
-  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[], original?: string): string | undefined => {
+  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[], original?: string, adoptedId?: string): string | undefined => {
     if (!selCwd) return undefined;
-    let id = sel?.id;
+    const cfg = (adoptedId && configs.current.get(adoptedId)) || ownerConfig();
+    let id = adoptedId ?? sel?.id;
     let isNew = false;
     if (!id) {
       id = uuid();
       isNew = true;
-      setSel({ id, cwd: selCwd, fresh: true });
+      if (!selRef.current) {
+        if (original !== undefined) draftWrites.adopt(id);
+        cancelStage();
+        setSel({ id, cwd: selCwd, fresh: true });
+      }
     } else if (sel?.fresh && !sentIds.current.has(id)) {
       isNew = true;
     }
-    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...config, engine } }, text, mode, replyTo, original);
-  }, [selCwd, sel, config, engine, dispatchSend]);
+    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...cfg, engine: cfg.engine ?? engine } }, text, mode, replyTo, original);
+  }, [selCwd, sel, ownerConfig, engine, dispatchSend, cancelStage, selRef, setSel, draftWrites]);
 
   /**
    * 打开（或沿用同目录）空白新会话并直接发送首条消息；窄屏顺手收起抽屉。
@@ -1997,13 +2068,13 @@ export function MainApp() {
       defaultConfig: accountCatalog ? { ...(boot?.defaults ?? FALLBACK_CONFIG), engine }
         : { engine, model: config.model, effort: config.effort },
       setAutoPick: (v) => { autoPick.current = v; },
-      setSel,
+      setSel: next => { cancelStage(); setSel(next); },
       setOpenSub,
       setConfig,
       closeDrawer: narrow ? closeDrawer : undefined,
       send: (target, body) => { dispatchSend({ ...target, account: implicitAccount ? undefined : modelAccountRef.current ?? undefined }, rewriteEvolve(body), undefined, undefined, body); },
     }, text, dir);
-  }, [boot, narrow, closeDrawer, dispatchSend, engine, implicitAccount, accountCatalog, config.model, config.effort, flash]);
+  }, [boot, narrow, closeDrawer, dispatchSend, engine, implicitAccount, accountCatalog, config.model, config.effort, flash, cancelStage]);
 
 
   const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
@@ -2049,7 +2120,7 @@ export function MainApp() {
       (e: unknown) => console.warn('保存倒计时时长失败', e),
     );
   }, [sel]);
-  const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[]) => {
+  const onSend = useCallback((text: string, _attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[], adoptedId?: string) => {
     if (reviewPlanId && sel) {
       const feedback = text.trim();
       if (feedback) promptRepliesRef.current!.send(sel.id, reviewPlanId, { kind: 'revise', feedback });
@@ -2060,7 +2131,7 @@ export function MainApp() {
       if (correction) promptRepliesRef.current!.send(sel.id, intentId, { kind: 'intentCorrect', text: correction });
       return undefined;
     }
-    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo, text);
+    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo, text, adoptedId);
   }, [sendText, reviewPlanId, intentId, sel, current?.id]);
 
   const onQueueSendNow = useCallback((id: string) => {
@@ -2079,81 +2150,91 @@ export function MainApp() {
     [shownTurns],
   );
   /** 进行中的 rewind 请求 id，用来对应 rewind.result */
-  const rewindReq = useRef<string | null>(null);
+  const rewindReq = useRef(new Map<string, { reqId: string; targetId: string }>());
   const onRewind = useCallback((targetId: string) => {
-    if (!sel || !selCwd) return;
+    if (!sel || !selCwd || rewindReq.current.has(sel.id)) return;
     const reqId = uuid();
-    rewindReq.current = reqId;
-    socket.send({ t: 'rewind', sessionId: sel.id, cwd: selCwd, config, targetId, reqId });
-  }, [sel, selCwd, config]);
+    rewindReq.current.set(sel.id, { reqId, targetId });
+    socket.send({ t: 'rewind', sessionId: sel.id, cwd: selCwd, config: ownerConfig(), targetId, reqId });
+  }, [sel, selCwd, ownerConfig]);
 
   // 撤回 / 回退 / prompt.reply 的结果：把原文填回输入框
-  const selIdRef = useRef<string | null>(null);
-  selIdRef.current = sel?.id ?? null;
-  const restoreRejected = useCallback(() => {
-    rejectedSends.current.flush(selIdRef.current, (id, text) => composerRef.current?.restoreRejectedText(id, text) ?? false);
-  }, []);
-  // 切回会话、解除禁用、输入框重新挂载都会重渲染；没有待恢复的原文时不做事
-  useEffect(restoreRejected);
-  useEffect(() => {
-    window.addEventListener('compositionend', restoreRejected);
-    return () => window.removeEventListener('compositionend', restoreRejected);
-  }, [restoreRejected]);
-  const promptReplyConfigRef = useRef<{ config: SessionConfig; onConfigChange: (c: SessionConfig) => void } | null>(null);
+  const recoverText = useCallback((id: string, text: string, how?: 'append' | 'replace') => {
+    draftWrites.restore(id, text, how);
+  }, [draftWrites]);
+  useEffect(() => socket.onConnChange(connected => {
+    if (connected) return;
+    const queued = socket.queuedRequestIds();
+    rejectedSends.current.disconnect(queued);
+    promptRepliesRef.current?.disconnect(queued);
+    for (const [id, request] of rewindReq.current) if (!queued.has(request.reqId)) rewindReq.current.delete(id);
+  }), []);
+  // 非当前会话可能尚未在本页发送过，按它自己的快照补齐模式更新的基线。
+  const applyMode = useCallback((m: Parameters<typeof applyServerMode>[0]) => {
+    const id = m.sessionId;
+    const selected = selRef.current?.id ?? null;
+    if (id !== selected && !configs.current.has(id)) {
+      const prev = stageViewRef.current?.prev;
+      const row = readSummary(id);
+      if (prev?.sel?.id === id) configs.current.set(id, prev.config);
+      else if (row) configs.current.set(id, resolveSessionConfig(row, boot?.defaults ?? FALLBACK_CONFIG));
+    }
+    const next = applyServerMode(m, selected, configRef.current, configs.current);
+    if (next) setConfig(next);
+  }, [boot, readSummary, configRef, selRef, stageViewRef, setConfig]);
+  const promptReplyConfigRef = useRef<{ id: string | null; onConfigChange: (c: SessionConfig) => void } | null>(null);
   useEffect(() => socket.on((m) => {
     const rejected = rejectedSends.current.handle(m);
     if (rejected) {
+      let owner = rejected.sessionId;
       if (m.t === 'send.rejected' && m.retryNew) {
         // 会话还没开始：退回草稿，下次仍按新会话发送，并恢复当时选的引擎、账号、模型和强度
         const { sessionId, cwd: dir, account, config: cfg } = rejected;
         sentIds.current.delete(sessionId);
         const draft = newDraftId(dir, () => sessionId);
-        const selected = selIdRef.current === sessionId;
+        const selected = selRef.current?.id === sessionId;
         if (selected || draft === sessionId) returnedDrafts.current.set(sessionId, { engine: cfg?.engine ?? DEFAULT_MAIN_ENGINE, ...(account ? { account } : {}) });
         if (selected) {
           saveLastSession({ id: sessionId, cwd: dir, draft: true });
-          setSel((cur) => cur?.id === sessionId && !cur.fresh ? { ...cur, fresh: true } : cur);
+          const cur = selRef.current;
+          if (cur && !cur.fresh) setSel({ ...cur, fresh: true }, 'auto');
           bumpRejected((n) => n + 1);
-        } else if (draft !== sessionId) rejectedSends.current.move(rejected, draft);
+        } else owner = draft;
       }
-      restoreRejected();
+      recoverText(owner, rejected.text);
       return;
     }
     if (m.t === 'queue.cancelled') {
-      if (m.sessionId !== selIdRef.current) return;
-      if (m.ok) composerRef.current?.restoreText(m.text ?? '', 'append'); // 输入框为空直接填入，否则换行追加
-      else flash('这条消息已经开始执行，无法撤回');
+      if (m.ok) recoverText(m.sessionId, m.text ?? '', 'append');
+      else if (m.sessionId === selRef.current?.id && !draftWrites.deleted(m.sessionId)) flash('这条消息已经开始执行，无法撤回');
     } else if (m.t === 'rewind.result') {
-      if (m.sessionId !== selIdRef.current || m.reqId !== rewindReq.current) return;
-      rewindReq.current = null;
+      const request = rewindReq.current.get(m.sessionId);
+      if (!request || m.reqId !== request.reqId || m.targetId !== request.targetId) return;
+      rewindReq.current.delete(m.sessionId);
       if (m.ok) {
         patch((v) => { if (v.id === m.sessionId) v.conv = rewindTo(v.conv, m.targetId); });
-        composerRef.current?.restoreText(m.prefillText ?? '', 'replace');
-      } else {
+        recoverText(m.sessionId, m.prefillText ?? '', 'replace');
+      } else if (m.sessionId === selRef.current?.id) {
         flash(`回退失败：${m.error ?? '未知原因'}`);
       }
     } else if (m.t === 'mode') {
-      const live = promptReplyConfigRef.current;
-      if (!live) return;
-      const next = applyServerMode(m, selIdRef.current, live.config, configs.current);
-      if (next) setConfig(next);
+      applyMode(m);
     } else if (m.t === 'prompt.reply.result') {
       promptRepliesRef.current?.handleResult(m, {
-        currentSessionId: () => selIdRef.current,
+        currentSessionId: () => selRef.current?.id ?? null,
         onApproveOk: (sessionId, isCurrent) => {
           const live = promptReplyConfigRef.current;
-          if (isCurrent && live) {
-            live.onConfigChange({ ...live.config, permissionMode: 'auto' });
+          if (isCurrent && live?.id === sessionId) {
+            live.onConfigChange({ ...configRef.current, permissionMode: 'auto' });
           } else {
-            const prev = configs.current.get(sessionId);
-            if (prev) configs.current.set(sessionId, { ...prev, permissionMode: 'auto' });
+            applyMode({ sessionId, permissionMode: 'auto' });
           }
         },
-        restoreText: (text) => composerRef.current?.restoreText(text, 'append'),
+        restoreText: (id, text) => recoverText(id, text, 'append'),
         flash,
       });
     }
-  }), [flash, patch]);
+  }), [flash, patch, recoverText, selRef, configRef, setSel, applyMode]);
 
   const onInterrupt = useCallback(() => {
     if (sel) socket.send({ t: 'interrupt', sessionId: sel.id });
@@ -2224,29 +2305,19 @@ export function MainApp() {
     if (callState.phase === 'off' && callState.error) flash(callState.error);
   }, [callState, flash]);
 
-  const configRef = useRef(config);
-  configRef.current = config;
-  const sendConfig = (sessionId: string, c: SessionConfig) => socket.send({ t: 'config', sessionId, config: c });
-  const engineConfigure = useSessionConfigure({
-    isCurrent: (id) => selIdRef.current === id,
-    fallback: sendConfig,
-    restore: (id, setting) => {
-      const known = configs.current.get(id);
-      if (known) configs.current.set(id, { ...known, ...setting });
-      if (selIdRef.current === id) setConfig((c) => ({ ...c, ...setting }));
-    },
-    notify: (message, failed) => flash(message, failed ? 'danger' : undefined),
-  });
   const onConfigChange = useCallback((next: SessionConfig) => {
     const c = { ...next, engine };
-    const prev = configRef.current;
-    configRef.current = c;
-    setConfig(c);
+    const prev = ownerConfig();
+    const stayed = watchSelection(sel?.id);
+    const selected = stayed();
+    if (selected) setConfig(c);
+    if (sel) configs.current.set(sel.id, c);
     // 全局记忆：下次启动 / 新会话沿用
     // 权限模式只属于当前会话：不进全局默认，新会话永远从自动模式开始
     // 同时记为模型菜单所用账号的最后一次配置（新会话切到该账号时选回）
     const acct = modelAccountRef.current;
     const remember = ({ permissionMode: _pm, ...persistent }: SessionConfig) => {
+      if (!selected || !stayed()) return;
       api.saveDefaults(persistent, acct).catch(() => { /* 记忆失败不影响使用 */ });
       if (!accountCatalog) {
         const key = engine + ':' + (acct ?? '');
@@ -2262,7 +2333,6 @@ export function MainApp() {
     // 新引擎的会话只改模型 / 强度时走配置接口，不再经 socket 重复下发；引擎接受后才记为默认
     const changed = engineView && activeSessionId ? settingChanges(prev, c) : [];
     if (activeSessionId && changed.length) {
-      configs.current.set(activeSessionId, c);
       engineConfigure.configure(activeSessionId, prev, c, changed, () => remember(c));
       return;
     }
@@ -2272,21 +2342,16 @@ export function MainApp() {
       const queued = { ...c, ...setting };
       sendConfig(activeSessionId, queued);
       remember(queued);
-    })) {
-      configs.current.set(activeSessionId, c);
-      return;
-    }
+    })) return;
     remember(c);
-    if (draftId && returnedDrafts.current.has(draftId)) configs.current.set(draftId, c);
     // 服务端收到非 Claude 的 config 就会绑定引擎，草稿等首条消息再提交。
     if (!bindDraft && draftId) return;
     if (!sel) return;
-    configs.current.set(sel.id, c);
     // 进程在就立即下发（下一轮生效）；不在则服务端只记下，随下一次 send 带上。无论哪种都要发，服务端据此持久化这个会话的配置
     sendConfig(sel.id, c);
-  }, [sel, view, engine, accountCatalog, bindDraft, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
+  }, [sel, watchSelection, ownerConfig, setConfig, engine, accountCatalog, bindDraft, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
 
-  promptReplyConfigRef.current = { config, onConfigChange };
+  useLayoutEffect(() => { promptReplyConfigRef.current = { id: selId, onConfigChange }; }, [selId, onConfigChange]);
 
   const onPromptReply = useCallback((id: string, reply: PromptReply) => {
     if (!sel) return;
@@ -2297,16 +2362,19 @@ export function MainApp() {
   /** 计划审批卡「新会话执行」：服务端中断原会话并以计划为首条消息新开会话，这里切过去订阅它的实时流；account = 新会话固定到该账号 */
   const onPlanHandoff = useCallback(async (promptId: string, account?: string) => {
     if (!sel) return;
+    const stayed = watchSelection(sel.id);
     const { sessionId, cwd: dir } = await api.planHandoff(sel.id, promptId, account);
-    const c: SessionConfig = { ...config, permissionMode: 'auto' };
+    const c: SessionConfig = { ...ownerConfig(), permissionMode: 'auto' };
     configs.current.set(sessionId, c);
     // 首条消息已由服务端发出：按「草稿发出首条消息后」的状态切过去（记录可能还没落盘，不拉历史，靠订阅的 replay）
     sentIds.current.add(sessionId);
+    if (!stayed()) { flash('已交接到新会话，见侧栏'); return; }
     autoPick.current = false;
+    cancelStage();
     setSel({ id: sessionId, cwd: dir, fresh: true });
     setOpenSub(null);
     setConfig(c);
-  }, [sel, config]);
+  }, [sel, ownerConfig, watchSelection, flash, cancelStage, setSel, setConfig]);
 
   /** 计划审批卡「换账号执行 → 当前窗口」：等本会话切到 account 并固定（旧进程已关），再批准计划，走 stale 批准路径用新账号续接 */
   const onPlanSwitchApprove = useCallback(async (promptId: string, account: string) => {
@@ -2321,7 +2389,6 @@ export function MainApp() {
     const undo = optimistic(sel.id, 'title', title);
     const reload = () => { loadSessions(sel.cwd); loadPins(); };
     api.rename(sel.id, sel.cwd, title)
-      .then(reload)
       .catch((e) => { undo?.(); flash(`改名失败：${errText(e)}`); reload(); });
   }, [sel, current, flash, loadSessions, loadPins, optimistic]);
 
@@ -2337,34 +2404,33 @@ export function MainApp() {
     const prefill = turn ? expandLabels(turn.userText, turn.attachments) : '';
     // 第一条消息之前没有内容：分支就是同一工作目录下的空白新会话（沿用当前模型 / 思考强度），原文先写入新会话草稿再切换
     if (turns[0]?.userId === targetId) {
-      if (stay) return;
+      if (stay || selRef.current?.id !== sel.id) return;
       // 会话目录不是已打开的工作空间（委派 / 跨机协作指定的目录）时，新会话开在当前工作空间
       const d = draftDir(dir, wsListRef.current, cwdRef.current);
       if (!d) return;
       // 预填原文时另起一个 id（不覆盖该工作空间新会话里已有的草稿），并记为它的新会话
       const next = prefill ? { id: uuid(), cwd: d, fresh: true } : draftSel(d);
       if (prefill) {
-        writeSessionDraft(next.id, { text: prefill });
+        draftWrites.restore(next.id, prefill, 'prefill');
         setNewDraftId(d, next.id);
       }
       autoPick.current = false;
       setDraftEngine(engine);
+      cancelStage();
       setSel(next);
       setOpenSub(null);
       return;
     }
+    const stayed = watchSelection(sel.id);
     api.forkSession(sel.id, dir, targetId)
       .then(({ sessionId }) => {
-        configs.current.set(sessionId, config); // 分支沿用当前会话此刻的模型 / 思考强度
-        if (stay) {
-          flash('已分支出新会话，见侧栏');
-          return;
-        }
-        if (prefill) writeSessionDraft(sessionId, { text: prefill });
-        selectSession(sessionId, dir);
+        configs.current.set(sessionId, config);
+        if (!stay && prefill) draftWrites.restore(sessionId, prefill, 'prefill');
+        if (!stay && stayed() && !draftWrites.deleted(sessionId)) selectSession(sessionId, dir);
+        else flash('已分支出新会话，见侧栏');
       })
       .catch((e) => flash(`分支失败：${errText(e)}`));
-  }, [sel, selCwd, turns, shownTurns, config, selectSession, flash, engine]);
+  }, [sel, selCwd, turns, shownTurns, config, selectSession, flash, engine, cancelStage, watchSelection, draftWrites, selRef, setSel]);
 
   /**
    * 从某条助手回复之后分支出新会话：targetId 是下一组用户消息的 id，省略表示复制整份记录。
@@ -2373,17 +2439,15 @@ export function MainApp() {
   const onForkAfter = useCallback((targetId: string | undefined, stay: boolean) => {
     if (!sel || !selCwd) return;
     const dir = selCwd;
+    const stayed = watchSelection(sel.id);
     api.forkSession(sel.id, dir, targetId)
       .then(({ sessionId }) => {
-        configs.current.set(sessionId, config); // 分支沿用当前会话此刻的模型 / 思考强度
-        if (stay) {
-          flash('已分支出新会话，见侧栏');
-          return;
-        }
-        selectSession(sessionId, dir);
+        configs.current.set(sessionId, config);
+        if (!stay && stayed() && !draftWrites.deleted(sessionId)) selectSession(sessionId, dir);
+        else flash('已分支出新会话，见侧栏');
       })
       .catch((e) => flash(`分支失败：${errText(e)}`));
-  }, [sel, selCwd, config, selectSession, flash]);
+  }, [sel, selCwd, config, selectSession, flash, watchSelection, draftWrites]);
 
   // 新会话底栏选 / 清执行账号：服务端立即固定并用该账号重新预热（首条消息直接复用预热进程），顺带刷新上下文面板；
   // 失败时退回原来的选择。首条消息仍带上账号，作为兜底
@@ -2403,7 +2467,7 @@ export function MainApp() {
       });
   }, [patch, flash]);
   const pickDraftAccount = useCallback((account: string | null) => {
-    if (!sel) return;
+    if (!sel || selRef.current?.id !== sel.id) return;
     returnedDrafts.current.delete(sel.id);
     if (bindDraft) {
       applyDraftAccount(sel.id, sel.cwd, engine, account);
@@ -2630,7 +2694,7 @@ export function MainApp() {
     else setDraftAcct({ id: draftId, account: pre.account });
   }, [bindDraft, engine, draftId, sel, boot, sessionAccounts, applyDraftAccount]);
   const changeDraftEngine = (next: EngineId) => {
-    if (next === engine) return;
+    if (next === engine || selRef.current?.id !== sel?.id) return;
     if (draftId) returnedDrafts.current.delete(draftId);
     setDraftEngine(next);
     setDraftAcct(null);
@@ -2992,6 +3056,8 @@ export function MainApp() {
   const proxyLockRef = useRef(proxyLock);
   proxyLockRef.current = proxyLock;
   const beforeSend = useCallback(() => {
+    if (!selCwd) return false;
+    const model = ownerConfig().model;
     if (authLostRef.current) {
       flash('授权已失效，请重新授权');
       return false;
@@ -3018,13 +3084,13 @@ export function MainApp() {
         flash('该账号暂无可用模型');
         return false;
       }
-      if (!modelList.some((m) => m.value === config.model)) {
-        flash(config.model ? '所选模型已不可用，请重新选择' : '请选择模型');
+      if (!modelList.some((m) => m.value === model)) {
+        flash(model ? '所选模型已不可用，请重新选择' : '请选择模型');
         return false;
       }
     }
     // 计划、意图的反馈不带模型，不受影响
-    if (sel && !draftId && !config.model && !reviewPlanId && !intentId) {
+    if (sel && !draftId && !model && !reviewPlanId && !intentId) {
       flash('会话的模型还没恢复，请选择模型后再发送');
       return false;
     }
@@ -3034,7 +3100,7 @@ export function MainApp() {
     }
     return true;
   }, [activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
-    quotes.length, rememberedModel, sendWhenReady, reviewPlanId, intentId]);
+    quotes.length, rememberedModel, sendWhenReady, reviewPlanId, intentId, selCwd, ownerConfig]);
   const toolDraft = useToolDraft(
     {
       subagents,
@@ -3162,53 +3228,84 @@ export function MainApp() {
 
   const togglePin = useCallback((s: SessionSummary) => {
     (s.pinned ? api.unpinSession(s.id) : api.pinSession(s.id, s.cwd))
-      .then(refreshSidebar)
-      .catch((e) => flash(`${s.pinned ? '取消置顶' : '置顶'}失败：${errText(e)}`));
-  }, [refreshSidebar, flash]);
+      .catch((e) => { void loadPins(); flash(`${s.pinned ? '取消置顶' : '置顶'}失败：${errText(e)}`); });
+  }, [loadPins, flash]);
 
-  const selectAfterDelete = useCallback((ids: string[]) => {
-    removeSessions(ids);
+  const selectAfterDelete = useCallback((ids: string[], ticket: number) => {
+    const outer = outerSession();
+    const draft = outer?.id && ('fresh' in outer ? isDraft(outer) : readSummary(outer.id)?.draft);
+    // 恢复重拉过的行保留在索引里，但删除操作仍应切离本批删除的目标。
     const gone = new Set(ids);
-    if (!selRef.current || !gone.has(selRef.current.id)) return;
-    const next = listed.find((x) => !gone.has(x.id)) ?? pins.find((x) => !gone.has(x.id));
-    if (next) selectSession(next.id);
-    else newSession();
-  }, [listed, pins, selectSession, newSession, removeSessions]);
+    removeSessions(ids, ticket);
+    if (outer?.id && gone.has(outer.id)) {
+      if (draft) forgetNewDraftId(outer.id);
+      const ws = workspaceRef.current;
+      const pinned = readPins();
+      const next = (ws.current && readListed(ws.current, pinned).find(s => !gone.has(s.id)))
+        || pinned.find(p => !p.hidden && !gone.has(p.id));
+      if (next) selectSession(next.id, next.cwd, 'outer');
+      else {
+        const dir = draftDir(outer.cwd, ws.list, ws.current);
+        if (!replaceOuter(dir ? { cwd: dir } : null)) openDraft(dir);
+      }
+    }
+    // 先修正返回目标，再退出被删的阶段；同一批可能两者都删。
+    const stage = stageViewRef.current;
+    if (stage && gone.has(stage.sessionId)) restoreStagePrev(stage.mode === 'full');
+  }, [readListed, readPins, workspaceRef, selectSession, openDraft, removeSessions, outerSession, replaceOuter, stageViewRef, restoreStagePrev, readSummary]);
 
   const deleteSession = useCallback((s: SessionSummary) => {
+    const ticket = beginDelete();
     api.deleteSession(s.id, s.cwd)
-      .then((r) => { selectAfterDelete(r.deletedIds ?? [s.id]); refreshSidebar(); })
-      .catch((e) => { flash(`删除失败：${errText(e)}`); refreshSidebar(); });
-  }, [selectAfterDelete, refreshSidebar, flash]);
+      .then((r) => selectAfterDelete(r.deletedIds ?? [s.id], ticket))
+      .catch((e) => { flash(`删除失败：${errText(e)}`); void loadSessions(s.cwd); loadDeleted(); void loadPins(); });
+  }, [selectAfterDelete, loadSessions, loadPins, loadDeleted, flash]);
 
   const restoreSession = useCallback((id: string) => {
-    api.restoreSession(id).then(refreshSidebar).catch((e) => flash(`恢复失败：${errText(e)}`));
-  }, [refreshSidebar, flash]);
+    api.restoreSession(id).catch((e) => { loadDeleted(); flash(`恢复失败：${errText(e)}`); });
+  }, [loadDeleted, flash]);
 
+  const forgetPurged = useCallback(({ purgedIds }: { purgedIds: readonly string[] }) => {
+    const ids = new Set(purgedIds);
+    rejectedSends.current.forget(ids);
+    promptRepliesRef.current?.forget(ids);
+    for (const id of ids) {
+      draftWrites.purge(id);
+      rewindReq.current.delete(id);
+      returnedDrafts.current.delete(id);
+    }
+  }, []);
   const purgeSession = useCallback((id: string) => {
-    api.purgeSession(id).then(refreshSidebar).catch((e) => { flash(`永久删除失败：${errText(e)}`); refreshSidebar(); });
-  }, [refreshSidebar, flash]);
+    api.purgeSession(id).then(forgetPurged).catch((e) => {
+      const ids = e instanceof ApiError && e.data.purgedIds;
+      if (Array.isArray(ids) && ids.every(id => typeof id === 'string')) forgetPurged({ purgedIds: ids });
+      flash(`永久删除失败：${errText(e)}`);
+      loadDeleted();
+    });
+  }, [forgetPurged, loadDeleted, flash]);
 
   const deleteSessions = useCallback((dir: string, ids: string[], excludeOrigins?: string[]) => {
+    const ticket = beginDelete();
     api.deleteSessions(dir, ids, excludeOrigins)
       .then((r) => {
-        selectAfterDelete(r.deletedIds ?? (r.skipped ? [] : ids));
+        selectAfterDelete(r.deletedIds ?? (r.skipped ? [] : ids), ticket);
         if (r.skipped > 0) flash(`已删除 ${r.deleted} 个会话，${r.skipped} 组因会话正在执行而跳过`);
-        refreshSidebar();
       })
-      .catch((e) => { flash(`删除失败：${errText(e)}`); refreshSidebar(); });
-  }, [selectAfterDelete, refreshSidebar, flash]);
+      .catch((e) => { flash(`删除失败：${errText(e)}`); void loadSessions(dir); loadDeleted(); void loadPins(); });
+  }, [selectAfterDelete, loadSessions, loadDeleted, loadPins, flash]);
 
   const restoreSessions = useCallback((ids: string[]) => {
-    api.restoreDeleted(ids).then(refreshSidebar).catch((e) => flash(`恢复失败：${errText(e)}`));
-  }, [refreshSidebar, flash]);
+    api.restoreDeleted(ids).catch((e) => { loadDeleted(); flash(`恢复失败：${errText(e)}`); });
+  }, [loadDeleted, flash]);
 
   const purgeSessions = useCallback((ids: string[]) => {
     api.purgeDeleted(ids)
-      .then((r) => { if (r.failed > 0) flash(`${r.failed} 个会话永久删除失败：${r.error ?? '未知原因'}`); })
-      .catch((e) => flash(`永久删除失败：${errText(e)}`))
-      .finally(refreshSidebar);
-  }, [refreshSidebar, flash]);
+      .then((r) => {
+        forgetPurged(r);
+        if (r.failed > 0) flash(`${r.failed} 个会话永久删除失败：${r.error ?? '未知原因'}`);
+      })
+      .catch((e) => { loadDeleted(); flash(`永久删除失败：${errText(e)}`); });
+  }, [forgetPurged, loadDeleted, flash]);
 
   // 侧栏回调稳定化：通过 ref 读取最新闭包，避免 MainApp 随 WS 流重渲染时破坏 Sidebar / SessionRow 的 memo
   const sidebarActionsRef = useRef({
@@ -3262,7 +3359,7 @@ export function MainApp() {
 
   const moveWorkspaceTop = useCallback((path: string) => {
     api.moveWorkspaceTop(path)
-      .then((r) => setWsState((w) => ({ ...w, list: r.list })))
+      .then((r) => writeWorkspace((w) => ({ ...w, list: r.list })))
       .catch((e) => flash(`置于顶部失败：${errText(e)}`));
   }, [flash]);
 
@@ -3270,18 +3367,22 @@ export function MainApp() {
     api.removeWorkspace(path)
       .then((r) => {
         // 只改 Cosyee 的最近列表；移除的是当前工作空间时，服务端已切到下一个（或没有）
-        if (!samePath(r.current, cwd)) {
+        if (stageViewRef.current) {
+          if (samePath(outerSession()?.cwd, path)) replaceOuter(r.current ? { cwd: r.current } : null);
+        } else if (!samePath(r.current, workspaceRef.current.current)) {
+          cancelStage();
           autoPick.current = true;
           setSel(null);
           setOpenSub(null);
-        } else if (sel && samePath(sel.cwd, path)) {
+        } else if (selRef.current && samePath(selRef.current.cwd, path)) {
+          cancelStage();
           setSel(r.current ? draftSel(r.current) : null);
           setOpenSub(null);
         }
-        setWsState({ current: r.current, list: r.list });
+        writeWorkspace({ current: r.current, list: r.list });
       })
       .catch((e) => flash(`移除失败：${errText(e)}`));
-  }, [cwd, sel, flash]);
+  }, [workspaceRef, selRef, stageViewRef, outerSession, replaceOuter, flash, cancelStage, writeWorkspace, setSel]);
 
   const revealWorkspace = useCallback((path: string) => {
     api.revealWorkspace(path).catch((e) => flash(`打开文件夹失败：${errText(e)}`));
@@ -3899,6 +4000,7 @@ export function MainApp() {
           onClearQuotes={onClearQuotes}
           onRestoreQuotes={onRestoreQuotes}
           beforeSend={beforeSend}
+          draftWrites={draftWrites}
           onSend={onSend}
           planReview={!!reviewPlanId || !!intentId}
           onEmptyChange={setComposerEmpty}

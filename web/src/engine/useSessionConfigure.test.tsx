@@ -36,6 +36,16 @@ const flush = () => act(async () => { for (let i = 0; i < 20; i++) await Promise
 const ok = (fields: object) => Response.json({ revision: 1, fields });
 const bodies = () => http.mock.calls.map(([, init]) => JSON.parse(String(init.body)));
 
+it('两个会话的配置完成后都不再延后提交', async () => {
+  http.mockResolvedValueOnce(ok({ model: { actual: 'new', effective: 'now' } }))
+    .mockResolvedValueOnce(new Response(null, { status: 500 }));
+  for (const id of ['s', 'other']) api.configure(id, base, { ...base, model: 'new' }, ['model'], accepted);
+  await flush();
+  expect(accepted).toHaveBeenCalledOnce();
+  expect(spies.restore).toHaveBeenCalledWith('other', base);
+  expect(['s', 'other'].map(id => api.defer(id, base, base, vi.fn()))).toEqual([false, false]);
+});
+
 it('只有模型与强度的改动走配置接口', () => {
   expect(settingChanges(base, { ...base, engine: 'pi', ultracode: false, model: 'y' })).toEqual(['model']);
   expect(settingChanges(base, { ...base, model: 'y', effort: 'high' })).toEqual(['model', 'effort']);
@@ -133,6 +143,48 @@ it('排队的配置自己也改了强度时保留这次改动，不被前面的�
   await flush();
   expect(run.mock.calls).toEqual([[{ model: 'x', effort: 'high' }]]);
   expect(spies.restore.mock.calls).toEqual([['s', { model: 'x', effort: 'high' }]]);
+});
+
+it.each(['配置接口', '原通道'])('推送后旧提交失败不再回滚：%s', async path => {
+  let answer!: (response: Response) => void;
+  http.mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+  const first = change({ model: 'old' });
+  if (path === '原通道') {
+    expect(api.defer('s', first, { ...first, ultracode: true }, () => { throw new Error('连接已断开'); })).toBe(true);
+  }
+  await flush();
+  api.receive('s', { model: 'server', effort: 'high' });
+  answer(path === '原通道' ? ok({ model: { actual: 'old', effective: 'now' } }) : new Response(null, { status: 500 }));
+  await flush();
+  expect(spies.notify).toHaveBeenCalledWith(expect.any(String), true);
+  expect(spies.restore).not.toHaveBeenCalled();
+});
+
+it('前项失败后推送接管，末项成功不再回滚', async () => {
+  let answer!: (response: Response) => void;
+  http.mockResolvedValueOnce(new Response(null, { status: 500 }))
+    .mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+  const first = change({ model: 'old' });
+  change({ model: 'next' }, first);
+  await flush();
+  expect(spies.notify).toHaveBeenCalledWith(expect.any(String), true);
+  expect(http).toHaveBeenCalledTimes(2);
+  api.receive('s', { model: 'server', effort: 'high' });
+  answer(ok({ model: { actual: 'next', effective: 'now' } }));
+  await flush();
+  expect(accepted).toHaveBeenCalledOnce();
+  expect(spies.restore).not.toHaveBeenCalled();
+});
+
+it('推送后再改强度，旧请求成功也不能改变新请求失败时的回滚基线', async () => {
+  http.mockResolvedValueOnce(ok({ model: { actual: 'y', effective: 'now' } }));
+  http.mockResolvedValueOnce(new Response(null, { status: 500 }));
+  change({ model: 'y' });
+  const server = { ...base, model: 'server' };
+  api.receive('s', server);
+  change({ effort: 'high' }, server);
+  await flush();
+  expect(spies.restore.mock.calls).toEqual([['s', server]]);
 });
 
 it('后面还排着其他配置时，成功提示仍会显示', async () => {

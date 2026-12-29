@@ -452,7 +452,7 @@ describe('Sidebar', () => {
   });
 
   it('运行中的会话：操作菜单里的删除禁用', () => {
-    mount(<Sidebar {...props({ sessions: [s('a', 'Alpha', { dot: 'running' })] })} />);
+    mount(<Sidebar {...props({ sessions: [s('a', 'Alpha', { dot: 'attention', running: true })] })} />);
     click(document.querySelector('.cz-sidebar__list [role="listitem"] [aria-label="更多操作"]')!);
     const del = [...document.querySelectorAll<HTMLElement>('.cz-menu__row')].find((r) => r.textContent?.includes('删除会话'))!;
     expect(del.getAttribute('aria-disabled')).toBe('true');
@@ -463,7 +463,7 @@ describe('Sidebar', () => {
   it('组头「删除全部会话」：气泡确认后只删这一组显示的、不在执行中的会话；双击不能跳过确认', () => {
     const onDeleteSessions = vi.fn();
     const sessions = [
-      s('a', 'Alpha'), s('b', 'Beta', { pinned: 'manual' }), s('r', 'Run', { dot: 'running' }),
+      s('a', 'Alpha'), s('b', 'Beta', { pinned: 'manual' }), s('r', 'Run', { dot: 'running', running: true }),
       s('z', 'Zed', { cwd: 'D:\\axiom' }),
     ];
     mount(<Sidebar {...props({ sessions, pinned: [sessions[1]!], onDeleteSessions })} />);

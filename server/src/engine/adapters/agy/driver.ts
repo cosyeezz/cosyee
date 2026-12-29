@@ -77,11 +77,6 @@ export class AgySession extends Session {
       const name = p.toolCall?.name ?? p.toolName ?? p.tool_name;
       const args = p.toolCall?.args ?? p.toolInput ?? p.tool_input ?? {};
       switch (p.hookEventName) {
-        case 'PreInvocation':
-          if (!this.turn || this.cancelled || !this.sessionSpec.policy.hostReminders) return {};
-          return this.reminders().then(queue => ({
-            injectSteps: queue.map(systemMessage => ({ systemMessage: { systemMessage } })),
-          }));
         case 'PreToolUse':
           this.tasks?.step(p.toolCall?.id, p.stepIdx);
           return this.allow(name, args).then(verdict => verdict === true ? { decision: 'allow' }

@@ -32,7 +32,6 @@ export interface HostOptions {
   watchAccounts?: EngineAdapter['watchAccounts'];
   // 旧绑定表没有 cwd 和模型，接线时与旧会话索引合并后传入。
   legacy?(id: string): Promise<(Omit<AdoptedSession, 'native'> & { engine: string; nativeId?: string }) | null>;
-  takeReminders?(accountId: string, sessionId: string): Promise<string[]>;
   /** Codex 运行期收到限额更新或主动查到原始限额时回写账号服务（带进程创建时代次） */
   onRateLimits?(accountId: string, raw: unknown, generation?: number): void;
   /** Codex 运行期检测到 CLI 协议不兼容时通知宿主 */
@@ -155,11 +154,7 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       if (codex && options.cli?.version) return { kind: 'npm', package: '@openai/codex', bin: type, version: options.cli.version };
       throw fault('ENGINE_UNAVAILABLE', '缺少与宿主版本匹配的 CLI 安装清单');
     },
-    async hostCall(op, payload, { sessionId, accountId }) {
-      if (op === 'takeReminders') {
-        if (!sessionId) throw fault('UNSUPPORTED', '不支持该宿主操作');
-        return options.takeReminders?.(accountId, sessionId) ?? [];
-      }
+    async hostCall(op, payload, { accountId }) {
       if (codex && op === 'accountGeneration') {
         return options.accounts.accountFor(accountId)?.generation ?? null;
       }

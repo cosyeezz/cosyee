@@ -208,7 +208,7 @@ describe('Manager 实时事件图片裁剪', () => {
     // 在 replay 之上继续积压超过「基础阈值 + replay 额度」后仍断开并移除
     buffered = replayBytes + base + 1;
     const before = sent.length;
-    m.notifySidebar();
+    m.changes.scope('pins'); m.changes.flush();
     expect(close).toHaveBeenCalledWith(1013, 'backpressure');
     expect(sent).toHaveLength(before);
     expect(anyM.clients.has(client)).toBe(false);
@@ -229,7 +229,7 @@ describe('Manager 实时事件图片裁剪', () => {
       send(msg) {
         sent.push(msg);
         if (msg.t === 'replay') buffered += replayBytes;
-        else if (msg.t === 'sidebar.changed') buffered += chunk;
+        else if (msg.t === 'sessions.changed') buffered += chunk;
         else buffered += Buffer.byteLength(JSON.stringify(msg));
       },
       bufferedAmount: () => buffered,
@@ -242,7 +242,7 @@ describe('Manager 实时事件图片裁剪', () => {
 
     // 每条 sidebar 广播只增 4MB：额度存在期间不能因 replay 字节被误断；
     // 积压超过 replay + 16MB 后下一次发送触发断开
-    for (let i = 0; i < 5; i++) m.notifySidebar();
+    for (let i = 0; i < 5; i++) { m.changes.scope('pins'); m.changes.flush(); }
     expect(close).toHaveBeenCalledTimes(1);
     expect(close).toHaveBeenCalledWith(1013, 'backpressure');
     expect(m.hasSubscribers(SID)).toBe(false);
@@ -264,11 +264,11 @@ describe('Manager 实时事件图片裁剪', () => {
     await Promise.resolve();
     expect(client2Close).not.toHaveBeenCalled();
     buffered2 = 0;
-    m.notifySidebar();
+    m.changes.scope('pins'); m.changes.flush();
     expect(client2Close).not.toHaveBeenCalled();
-    expect(sent2.at(-1)?.t).toBe('sidebar.changed');
+    expect(sent2.at(-1)?.t).toBe('sessions.changed');
     buffered2 = base + 1;
-    m.notifySidebar();
+    m.changes.scope('pins'); m.changes.flush();
     expect(client2Close).toHaveBeenCalledWith(1013, 'backpressure');
     expect(m.hasSubscribers(SID)).toBe(false);
   });
@@ -293,9 +293,9 @@ describe('Manager 实时事件图片裁剪', () => {
       send: vi.fn(),
       bufferedAmount: () => { throw new Error('closed'); },
     };
-    m.notifySidebar();
+    m.changes.scope('pins'); m.changes.flush();
     m.addClient(badAmount);
-    m.notifySidebar();
+    m.changes.scope('pins'); m.changes.flush();
     expect(badAmount.send).toHaveBeenCalledTimes(1);
 
     const fastCount = fast.msgs.length;

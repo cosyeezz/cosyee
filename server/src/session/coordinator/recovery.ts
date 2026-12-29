@@ -1,4 +1,6 @@
 import type { SessionConfig } from '@cosyee/shared';
+import { constants } from 'node:os';
+import { DamagedRecord } from '../../engine/shared/persisted.js';
 import { accountKey } from '../../engine/runtime/common.js';
 import type { MainBinding } from '../../engine/host/localTypes.js';
 import type { DualApplication } from '../../engine/host/application.js';
@@ -43,8 +45,7 @@ export interface RecoveryPorts {
   poll(): void;
   protectedGhost(id: string): boolean;
   accountDir(id: string): string | null;
-  forgetGhost(id: string): void;
-  sidebar(): void;
+  forgetGhost(id: string, cwd?: string): void;
   undelivered(id: string): void;
 }
 
@@ -82,6 +83,7 @@ interface DeliveryCheck {
 
 export class Recovery {
   protected closed = false;
+  get disposed() { return this.closed; }
   protected readonly startupRoutes = new Map<string, StartupRoute>();
   protected readonly pendingResume = new Map<string, NodeJS.Timeout>();
   private readonly running = new Map<string, object>();
@@ -95,6 +97,34 @@ export class Recovery {
   constructor(protected readonly p: RecoveryPorts, protected readonly drains: Drains, protected readonly host: DrainPorts) {}
 
   hasPendingResume(id: string) { return this.pendingResume.has(id) || !!this.checks.get(id)?.timer; }
+  protected guarded<T>(id: string, run: () => T): T | undefined {
+    if (this.p.dual.local.mailbox.isIsolated(id)) return;
+    try { return run(); }
+    catch (error) { this.isolate(id, error); }
+  }
+
+  isolate(id: string, error: unknown, otherwise?: () => void) {
+    const failure = error as (NodeJS.ErrnoException & { errcode?: number }) | null;
+    const code = failure?.code;
+    // 多绑参数也是 ERR_SQLITE_ERROR，但 SQLITE_RANGE (25) 不是库故障。
+    if (typeof code === 'string' && (Object.hasOwn(constants.errno, code) || (code.startsWith('ERR_SQLITE_') && failure?.errcode !== 25))) throw error;
+    if (otherwise && !(error instanceof SyntaxError || error instanceof DamagedRecord)) return otherwise();
+    const { mailbox } = this.p.dual.local;
+    this.drains.pendingFlows.delete(id);
+    if (mailbox.isIsolated(id)) return;
+    mailbox.isolate(id);
+    if (!this.p.store?.state.unread?.[id]) this.p.dots.markUnread(id);
+  }
+
+  // 已交给后台的任务不能再拒绝启动，保留意图供下次接管。
+  backgroundFailure(id: string, error: unknown) {
+    try { this.isolate(id, error, () => this.p.dots.markUnread(id)); }
+    catch (cause) {
+      console.warn('[engine-v2] 后台恢复失败，待下次启动重试', id, cause);
+      this.p.dots.markUnread(id);
+    }
+  }
+
   busy(id: string) { return this.pendingResume.has(id) || this.running.has(id) || this.checks.has(id); }
 
   stopChanged(id: string) {
@@ -291,8 +321,8 @@ export class Recovery {
       if (!valid()) return false;
       await p.send(id, cwd, text, config);
       return true;
-    } catch {
-      if (valid()) this.fallbackInterrupted(id, reason);
+    } catch (error) {
+      this.isolate(id, error, () => { if (valid()) this.fallbackInterrupted(id, reason); });
       return false;
     }
   }
@@ -353,14 +383,21 @@ export class Recovery {
         } finally { p.retrying.delete(id); done(); }
       }
     } catch (error) {
-      if (check.current()) p.error(id, error instanceof Error ? error.message : '恢复会话失败');
+      this.backgroundFailure(id, error);
+      if (!p.dual.local.mailbox.isIsolated(id) && this.checks.get(id) === check) p.error(id, error instanceof Error ? error.message : '恢复会话失败');
     }
-    if (this.finishCheck(id, check)) {
+    if (p.dual.local.mailbox.isIsolated(id)) {
+      if (this.checks.get(id) === check) this.checks.delete(id);
+      this.retire(id);
+      return;
+    }
+    try {
+      if (!this.finishCheck(id, check)) return;
       // 结清后授权才失效（新消息、停止、换绑）也要放行队尾；中途新出现的停止记录只挡续跑。
       const resume = check.resume && (settled || !p.stops?.get(id)) && p.dual.local.store.inflightTurnId(id);
       const phase = resume ? 'generating' : 'deliver-only';
       await this.resumeReady(id, phase, check.resume ?? 'restart');
-    }
+    } catch (error) { this.backgroundFailure(id, error); }
   }
 
   private occupied(id: string, check: DeliveryCheck) {
@@ -376,16 +413,23 @@ export class Recovery {
     }
     clearTimeout(check.timer);
     const p = this.p;
-    const live = !this.closed && !p.purging(id) && !p.store?.state.deleted[id];
-    const blocked = p.dual.local.mailbox.hasBlockedDelivery(id);
-    // 停止后仍有未决就立即交给用户；已经结清的继续等占用结束再放行。
-    if (live && (!check.stopped || !blocked || this.host.flow(id).quota) && this.occupied(id, check)) {
-      check.waiting = true;
-      this.scheduleCheck(id, check, 1000);
-      return false;
+    let live: boolean, blocked: boolean;
+    check.waiting = false;
+    try {
+      live = !this.closed && !p.purging(id) && !p.store?.state.deleted[id];
+      blocked = p.dual.local.mailbox.hasBlockedDelivery(id);
+      // 停止后仍有未决就立即交给用户；已经结清的继续等占用结束再放行。
+      if (live && (!check.stopped || !blocked || this.host.flow(id).quota) && this.occupied(id, check)) {
+        this.scheduleCheck(id, check, 1000);
+        check.waiting = true;
+        return false;
+      }
+    } finally {
+      if (!check.waiting) {
+        this.checks.delete(id);
+        this.retire(id);
+      }
     }
-    this.checks.delete(id);
-    this.retire(id);
     if (!live) return false;
     // 先撤销旧授权。只按当前队首登记选择入口，不用旧查询结果，也不查新账号历史。
     const undelivered = p.stops?.get(id)?.undelivered;

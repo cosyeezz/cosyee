@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { openObservability } from '../../observability/host.js';
 import { Session } from '../runtime/session.js';
+import { seedBlockedHead } from '../testing/blockedHead.js';
 import { currentStartSignal } from '../runtime/startAttempt.js';
 import { HttpError } from '../../workspaces.js';
 import { ClaudeSession } from '../adapters/claude/session.js';
@@ -194,7 +195,9 @@ it.each([
   if (table === 'sessions') db.prepare('INSERT INTO sessions(id,data,version) VALUES(?,?,1)').run(SID, '{broken');
   if (table === 'operations') db.prepare('INSERT INTO operations(s,kind,id,step,data) VALUES(?,?,?,?,?)').run(SID, 'handoff', key, 'writing', '{broken');
   if (flow) h.store.intent(SID, flow, 'preparing', { from: 'a', target: 'b', cwd: h.cwd });
-  await start();
+  await expect(start()).resolves.toBeUndefined();
+  expect(box.isIsolated(SID)).toBe(true);
+  expect(box.isIsolated(second)).toBe(false);
   await until(() => f.received().includes('正常'));
   expect(f.received()).toEqual(['正常']);
   expect(h.stop?.state).toBe('stopped');
@@ -526,7 +529,7 @@ for (const reason of ['handoff', 'switch'] as const) {
     f.clear();
     const n = f.boot(copy, { manualMailbox: true });
     const lane = n.dual.local.mailbox;
-    n.manager.setHandoffMail(() => 'pending');
+    n.manager.handoffs.mail = () => 'pending';
     await n.manager.coordinator.recovery.openMailbox();
     if (action === '用户发送') await n.manager['sendInternal'](SID, n.cwd, '新消息', CONFIG, { msgId: third });
     else if (action === '跨会话发送') await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
@@ -544,7 +547,7 @@ for (const reason of ['handoff', 'switch'] as const) {
       await lane.whenIdle(SID);
       expect(lane.holdReasons(SID)).toContain('handoff');
       expect(f.received()).toEqual([]);
-      await n.manager['handoffDelivery'](SID, key, third);
+      await n.manager.handoffs.handoffDelivery(SID, key, third);
     }
     const extra = action !== '新排空结束';
     await until(() => f.received().length >= (extra ? 2 : 1), '接管结束未放行');
@@ -566,7 +569,7 @@ it.each(['handoff', 'switch'] as const)('断电时队列为空，%s 未接管前
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
   const lane = n.dual.local.mailbox;
-  n.manager.setHandoffMail(() => 'pending');
+  n.manager.handoffs.mail = () => 'pending';
   await n.manager.coordinator.recovery.openMailbox();
   await n.manager.deliverSessionMessage({ toId: SID, text: '新消息', msgId: third, mode: 'later' });
   await lane.whenIdle(SID);
@@ -576,7 +579,7 @@ it.each(['handoff', 'switch'] as const)('断电时队列为空，%s 未接管前
   if (reason === 'handoff') {
     await lane.whenIdle(SID);
     expect(f.received()).toEqual([]);
-    await n.manager['handoffDelivery'](SID, key, third);
+    await n.manager.handoffs.handoffDelivery(SID, key, third);
   }
   await untilTurn(n, 'idle', third, '收尾后未放行');
   expect(f.received()).toEqual(['新消息']);
@@ -616,7 +619,7 @@ it.each(['排空', '交接'])('普通压缩恢复遇到%s，结束后接着压�
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
   const lane = n.dual.local.mailbox;
-  n.manager.setHandoffMail(() => 'pending');
+  n.manager.handoffs.mail = () => 'pending';
   await n.manager.coordinator.recovery.openMailbox();
   if (flow === '排空') n.manager.coordinator.setHoldForRestart(true);
   await n.mainMailbox.start();
@@ -624,7 +627,7 @@ it.each(['排空', '交接'])('普通压缩恢复遇到%s，结束后接着压�
   expect(n.manager['runners'].has(SID)).toBe(false);
   expect(f.received()).toEqual([]);
   if (flow === '排空') n.manager.coordinator.setHoldForRestart(false);
-  else await n.manager['handoffDelivery'](SID, key, third);
+  else await n.manager.handoffs.handoffDelivery(SID, key, third);
   await until(() => f.received().includes('/compact'), '流程结束后没有接着压缩');
   f.release();
   await untilTurn(n, 'idle', second, '压缩完成未恢复队尾');
@@ -661,7 +664,7 @@ it('交接说明投递失败后重启：接管当场收尾并放行队尾', asyn
   await h.close();
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
-  n.manager.setHandoffMail(() => ({ error: '目标会话创建失败' }));
+  n.manager.handoffs.mail = () => ({ error: '目标会话创建失败' });
   await n.manager.coordinator.recovery.openMailbox();
   expect(n.dual.local.mailbox.holdReasons(SID)).toContain('handoff');
   await n.mainMailbox.start();
@@ -692,7 +695,17 @@ it('换号恢复失败保留意图，不留下待接管标记阻挡后续同步'
   expect(f.received()).toEqual(['旧队尾']);
 });
 
-it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩'])('%s不由普通压缩恢复开轮', async blocked => {
+it('永久删除时撤销锁定后到达的待接管登记', async () => {
+  const { h } = await idleHost();
+  const purge = await h.manager.preparePurge([second]);
+  try {
+    h.manager.coordinator.pendingFlows.set(second, new Set(['switch']));
+    purge.remove(second);
+    expect(h.manager.coordinator.pendingFlows.has(second)).toBe(false);
+  } finally { purge.release(); }
+});
+
+it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩', '记录被替换'])('%s不由普通压缩恢复开轮', async blocked => {
   const { h, f, box } = await idleHost();
   box.applyHoldSync(SID, 'compact');
   await box.accept({ sessionId: SID, messageId: second, text: '队尾', mode: 'later', config: CONFIG });
@@ -703,6 +716,14 @@ it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩'])
   await h.close();
   f.clear();
   const n = f.boot(copy, { manualMailbox: true });
+  if (blocked === '记录被替换') {
+    const recovery = n.manager.coordinator.recovery;
+    const defer = recovery['deferResume'].bind(recovery);
+    recovery['deferResume'] = (id, index, run) => {
+      n.store.writeCompaction(id, { id: second, stage: 'compact', origin: 'manual', attempt: 1, resume: false, startedAt: 2 });
+      return defer(id, index, run);
+    };
+  }
   if (blocked === '停止') n.stops.set(SID, { kind: 'fatal', reason: '已停止', attempts: 0, state: 'stopped', at: 1 });
   if (blocked === '待回应') n.store.save({ ...n.store.get(SID)!, requests: [{ kind: 'question', requestId: 'q', at: 1, questions: [] }] });
   if (blocked === '已删除') n.state.state.deleted[SID] = { cwd: n.cwd, title: 'test', deletedAt: 1 };
@@ -710,6 +731,7 @@ it.each(['停止', '待回应', '已删除', '引擎不可用', '额度压缩'])
   await n.mainMailbox.start();
   expect(n.manager['runners'].has(SID)).toBe(false);
   expect(n.manager.coordinator.recovery['pendingResume'].has(SID)).toBe(false);
+  if (blocked === '记录被替换') expect(n.store.readCompaction(SID)).toMatchObject({ id: second });
   expect(n.dual.local.mailbox.holdReasons(SID)).toContain('compact');
   expect(f.received()).toEqual([]);
 });
@@ -778,10 +800,16 @@ it.each(['handoff', 'switch'] as const)('断电后 %s 意图收尾同时解除�
   const n = f.boot(copy, { manualMailbox: true });
   await n.manager.coordinator.recovery.openMailbox();
   expect(n.dual.local.mailbox.holdReasons(SID)).toEqual([reason, 'restart']);
+  const c = n.manager.coordinator;
+  expect(c.occupants(SID)).toEqual([reason === 'switch' ? 'switch-account' : 'handoff']);
+  expect(c.state(SID)).toBe(reason === 'switch' ? 'switching' : 'handing-off');
+  expect(c.admit(SID, 'delete').action).toBe('reject');
+  expect(c.admit(SID, 'compact').action).toBe('reject');
   expect(n.manager.coordinator.recovery['startupPermits'].has(SID)).toBe(false);
   expect(f.received()).toEqual([]);
   await n.mainMailbox.start();
   await untilTurn(n, 'idle', second, '流程恢复后未解除排空扣');
+  expect(c.occupants(SID)).toEqual([]);
   expect(f.received()).toEqual(['流程后投递']);
 });
 
@@ -796,7 +824,7 @@ it('热会话已经调用驱动、尚未收到开轮回执时，换号排空等�
   try {
     await until(() => vi.mocked(live.prompt).mock.calls.length === 1);
     expect(box.messageState(SID, second)).toBe('delivering');
-    expect(manager['switchConflict'](SID)).toBeUndefined();
+    expect(manager.coordinator.admit(SID, 'switch-account')).toEqual({ action: 'wait' });
     expect(runner.status).not.toBe('idle');
     const drained = manager.coordinator.drainSession(SID, { reason: 'account' });
     expect(manager.coordinator.waiting(SID)).toBe(true);
@@ -843,14 +871,20 @@ it.each([true, false])('额度压缩切回成功=%s：临时实例结束压缩�
   }
 }, 35000);
 
-it('关停废止已签出的原批次许可', async () => {
+it.each(['关停', '回退加扣再解除'])('%s废止已签出的原批次许可', async mode => {
   const { h, box, manager } = await idleHost();
   await manager.awaitRunnerExit(SID);
   setProxyReadiness({ state: 'connecting', since: Date.now() });
   await manager['sendInternal'](SID, h.cwd, '未投', CONFIG, { msgId: second });
   const permit = box.recoveryPermit(SID, () => manager);
   expect(permit).toBeDefined();
-  await manager.shutdown();
+  if (mode === '关停') await manager.shutdown();
+  else {
+    manager['exclusiveOps'].set(SID, '回退');
+    manager.coordinator.syncFlowHolds(SID);
+    manager['exclusiveOps'].delete(SID);
+    manager.coordinator.syncFlowHolds(SID, false);
+  }
   expect(permit!()).toBe(false);
   expect(box.queue(SID)).toMatchObject([{ id: second }]);
 });
@@ -1421,6 +1455,216 @@ it.each(['新建记录', '改期', '同值重写', '后来一轮引擎写停', '
   }
 });
 
+it.each(['next', 'later'] as const)('轮内原生压缩时 WS %s 消息不加宿主扣，插话可在原轮结束前送达', async mode => {
+  const { h, f, box, start, accept } = setup();
+  await accept('HOLD');
+  await start();
+  await untilTurn(h, 'running', key, '首轮未启动');
+  await until(() => f.received().includes('HOLD'));
+  h.manager['compression'].apply(SID, { phase: 'compact', origin: 'native', startedAt: 1 });
+  expect(h.manager.coordinator.state(SID)).toBe('running');
+  expect(h.manager.coordinator.admit(SID, 'send').action).toBe('allow');
+  const text = `轮内消息-${mode}`;
+  const send = vi.fn();
+  h.manager.handle({ send }, { t: 'send', sessionId: SID, cwd: h.cwd, text, config: CONFIG, id: second, mode, isNew: false });
+  await until(() => box.messageState(SID, second) !== 'absent');
+  expect(box.holdReasons(SID)).toEqual([]);
+  expect(box.messageState(SID, second)).not.toBe('held');
+  if (mode === 'next') await until(() => f.received().includes(text), '插话被宿主暂扣');
+  else expect(f.received()).toEqual(['HOLD']);
+  f.release();
+  await until(() => f.received().includes(text));
+  expect(f.received()).toEqual(['HOLD', text]);
+});
+
+it.each(['同账号', '目录缺失', '取消'])('查目录时强制换号：%s不提前排空，结束后放行原件', async mode => {
+  const { h, f, start, box, accept } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }] });
+  await start();
+  h.manager['cwdOf'].delete(SID);
+  h.sessionStore.setConfig(SID, CONFIG);
+  let release!: (cwd: string | null) => void;
+  const lookup = new Promise<string | null>(resolve => { release = resolve; });
+  const find = vi.spyOn(h.manager.coordinator.retry['p'].sessions, 'findCwd').mockReturnValueOnce(lookup);
+  const switching = h.manager.switchSessionAccount(SID, 'a');
+  await until(() => find.mock.calls.length);
+  if (mode === '同账号') expect(h.manager.switchSessionAccount(SID, 'a', { force: true })).toBe(switching);
+  else h.manager.forceSessionSwitch(SID);
+  const drained = h.manager.coordinator.isDraining(SID);
+  const summary = h.manager.pendingAccountSwitch(SID);
+  await accept('继续');
+  if (mode === '取消') h.manager.cancelSessionSwitch(SID);
+  release(mode === '目录缺失' ? null : h.cwd);
+  expect((await switching).ok).toBe(mode === '同账号');
+  expect(box.holdReasons(SID)).toEqual([]);
+  expect(drained).toBe(false);
+  expect(summary).toBeNull(); // 同账号没有完成事件，目录也不能显示等待。
+  await untilTurn(h, 'idle', key, '换号结束未唤醒原件');
+  expect(f.received()).toEqual(['继续']);
+});
+
+it('同账号提交即放行 validating 期间受理的消息，无需再发一条，按序各送一次', async () => {
+  const { h, f, start, box, accept } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }] });
+  await start();
+  h.manager['cwdOf'].delete(SID);
+  h.sessionStore.setConfig(SID, CONFIG);
+  let release!: (cwd: string) => void;
+  const lookup = new Promise<string>(resolve => { release = resolve; });
+  const find = vi.spyOn(h.manager.coordinator.retry['p'].sessions, 'findCwd').mockReturnValueOnce(lookup);
+  const switching = h.manager.switchSessionAccount(SID, 'a');
+  await until(() => find.mock.calls.length);
+  await accept('第一条');
+  await accept('第二条', second);
+  expect(box.messageState(SID, key)).toBe('held');
+  expect(f.received()).toEqual([]);
+  release(h.cwd);
+  // 目录查询的续体已提交绑定，异步收尾尚未执行。
+  await Promise.resolve();
+  expect(box.holdReasons(SID)).not.toContain('switch');
+  expect(await switching).toEqual({ ok: true });
+  await untilTurn(h, 'idle', second, '同账号提交未唤醒原件');
+  expect(f.received()).toEqual(['第一条', '第二条']);
+});
+
+it('借号压缩缺少目标时提示选择账号和模型，不启动普通压缩', async () => {
+  const { manager, h, f } = await idleHost();
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+  // retry.compact 缺少 compact 时，转交的命令仍带 target 字段。
+  const result = await manager.coordinator.run({ type: 'compact', sessionId: SID, target: undefined }, { by: 'user' });
+  expect(result).toEqual({ status: 'failed', code: 409, error: '请选择压缩账号和模型' });
+  expect(h.stop).toMatchObject({ kind: 'rate_limit', state: 'waiting', error: '请选择压缩账号和模型' });
+  expect(h.store.readCompaction(SID)).toBeUndefined();
+  expect(f.received()).toEqual(['首条']);
+});
+
+it.each(['重试', '压缩'])('%s遇到已完成但未撤登记的替换，不空转、不投递', async kind => {
+  const { manager, h, f } = await idleHost();
+  const c = manager.coordinator;
+  const pending = Promise.resolve();
+  manager['replacingRunner'].set(SID, pending);
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+  const stop = h.stop;
+  // 即使护栏被删除，也让错误循环在有限次内结束。
+  let remaining = 8;
+  const guard = vi.spyOn(c, 'replacement').mockImplementation(() => {
+    expect(remaining--, '重复等待相同的替换').toBeGreaterThan(0);
+    return pending;
+  });
+  try {
+    expect(await c.waitReplacement(SID), '同一替换仍在登记，等待后不能继续').toBe(false);
+    if (kind === '重试') expect(await c.retry.now(SID)).toEqual({ ok: false, error: '会话状态已变更' });
+    else expect(await c.run({ type: 'compact', sessionId: SID }, { by: 'user' })).toEqual({ status: 'failed', code: 409, error: '会话状态已变更' });
+    expect(h.stop).toEqual(stop);
+    expect(h.store.readCompaction(SID)).toBeUndefined();
+    expect(f.received()).toEqual(['首条']);
+  } finally { guard.mockRestore(); manager['replacingRunner'].delete(SID); }
+});
+
+it('没有待换进程时不能把下一次登记误认成本次等待成功', async () => {
+  const { h } = setup();
+  const result = h.manager.coordinator.waitReplacement(SID);
+  h.manager['replacingRunner'].set(SID, Promise.resolve());
+  try { expect(await result).toBe(false); }
+  finally { h.manager['replacingRunner'].delete(SID); }
+});
+
+it.each(['分支', '回退'] as const)('%s独占期间已受理原件也落库暂扣，解扣后送达', async operation => {
+  const { h, f, start, accept } = setup();
+  await accept();
+  h.manager['exclusiveOps'].set(SID, operation);
+  try {
+    h.manager.coordinator.syncFlowHolds(SID);
+    expect(h.store.pending(SID, true)[0]?.heldReason).toBe('restart');
+    expect(f.received()).toEqual([]);
+  } finally {
+    h.manager['exclusiveOps'].delete(SID);
+    h.manager.coordinator.syncFlowHolds(SID);
+  }
+  await start();
+  await untilTurn(h, 'idle', key, '独占结束未放行');
+  expect(f.received()).toEqual(['首条']);
+});
+
+it('重试在入口等换进程，退出后重新检查分支占用，不提前消费停止记录', async () => {
+  const { h, f, start } = setup();
+  await start();
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+  const original = h.stop;
+  let release!: () => void;
+  h.manager['replacingRunner'].set(SID, new Promise<void>(resolve => { release = resolve; }));
+  const task = h.manager.coordinator.retry.now(SID);
+  const settled = vi.fn();
+  void task.then(settled);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(settled).not.toHaveBeenCalled();
+    expect(h.manager['retrying'].has(SID)).toBe(false);
+    h.manager['exclusiveOps'].set(SID, '分支');
+    h.manager['replacingRunner'].delete(SID);
+    release();
+    expect(await task).toEqual({ ok: false, error: '会话正在分支' });
+    expect(h.stop).toEqual(original);
+    expect(f.starts()).toEqual([]);
+  } finally { h.manager['replacingRunner'].delete(SID); h.manager['exclusiveOps'].delete(SID); release(); }
+});
+
+it('手动重试先核对人工未决，已有送达证据则确认原件而非另开轮', async () => {
+  const { h, f, start, box } = setup();
+  await start();
+  h.store.save({ sessionId: SID, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0, createdAt: 1, lastActiveAt: 1,
+    account: { type: 'claude', machine: 'local', accountId: 'a' } });
+  const undelivered = seedBlockedHead(h.store, SID);
+  h.stops.set(SID, { ...dueStop, state: 'stopped', undelivered, cwd: h.cwd });
+  vi.spyOn(h.dual.local, 'evidence').mockResolvedValue('present');
+  expect(await h.manager.coordinator.retry.now(SID)).toEqual({ ok: true });
+  expect(box.hasBlockedDelivery(SID)).toBe(false);
+  expect(f.received()).toEqual([]);
+});
+
+it('恢复回退意图时已有独占操作，不再拉起探测进程', async () => {
+  const { h, start, f } = setup();
+  h.store.save({ sessionId: SID, kind: 'chat', cwd: h.cwd, model: CONFIG.model, revision: 0, createdAt: 1, lastActiveAt: 1,
+    account: { type: 'claude', machine: 'local', accountId: 'a' } });
+  h.sessionStore.setConfig(SID, CONFIG);
+  h.store.intent(SID, 'rewind', 'started', { messageId: 'm', dropTurns: 1 });
+  h.manager['exclusiveOps'].set(SID, '分支');
+  try {
+    await start();
+    expect(h.manager.hasLiveRunner(SID)).toBe(false);
+    expect(h.store.intents('rewind', SID)).toHaveLength(1);
+    expect(f.starts()).toEqual([]);
+  } finally { h.manager['exclusiveOps'].delete(SID); }
+});
+
+it('引擎请求自动压缩时遇到回退，不开启压缩也不挂扣', async () => {
+  const { manager, runner, box, h } = await idleHost();
+  manager['exclusiveOps'].set(SID, '回退');
+  try {
+    runner.requestCompaction('保留重点');
+    expect(h.store.readCompaction(SID)).toBeUndefined();
+    expect(box.holdReasons(SID)).toEqual([]);
+  } finally { manager['exclusiveOps'].delete(SID); }
+});
+
+it('草稿换账号等旧进程退出，已受理原件先挂扣再放行', async () => {
+  const { h, box } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }, { id: 'b', label: 'B', placement: 'host' }] });
+  const m = h.manager;
+  const old = { accountId: 'a', status: 'idle', shutdown: vi.fn(), exited: false, killSync: vi.fn() };
+  vi.spyOn(m, 'refreshContext').mockResolvedValue(null);
+  vi.spyOn(m['profiles'], 'isBound').mockReturnValue(false);
+  vi.spyOn(m['sessions'], 'locate').mockResolvedValue(null);
+  m['runners'].set(SID, old as never);
+  h.store.enqueue(SID, { messageId: key, content: [{ type: 'text', text: '原件' }], mode: 'queue', at: 1 });
+  const task = m.setDraftAccount(SID, h.cwd, 'b');
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(box.holdReasons(SID)).toEqual(['restart']);
+    old.exited = true;
+    await task;
+    expect(box.holdReasons(SID)).toEqual([]);
+    expect(box.messageState(SID, key)).toBe('pending');
+  } finally { old.exited = true; m['runners'].delete(SID); await task; }
+});
+
 it('会话正在切换账号时手动重试报错，不启动引擎也不改停止记录', async () => {
   const { h, f, start } = setup({ accounts: [{ id: 'a', label: 'A', placement: 'host' }, { id: 'b', label: 'B', placement: 'host' }] });
   await start();
@@ -1522,6 +1766,74 @@ it('重试发送中停止直达驱动，不等发送返回', async () => {
     await new Promise(resolve => setImmediate(resolve));
     expect(interrupt).toHaveBeenCalledOnce();
   } finally { release(); await task; }
+});
+
+for (const stage of ['取目录', '预留前']) {
+  it.each(['换号', '回退', '更换进程'])(`重试${stage}出现%s：重新准入，不投递且保留原停止记录`, async kind => {
+    const { h, f, start, box } = setup();
+    await start();
+    const { manager, stops } = h;
+    const c = manager.coordinator;
+    manager['cwdOf'].delete(SID);
+    h.sessionStore.setConfig(SID, CONFIG);
+    stops.set(SID, dueStop);
+    let release!: () => void;
+    const replacement = new Promise<void>(resolve => { release = resolve; });
+    const block = () => {
+      if (kind === '换号') c.pendingFlows.set(SID, new Set(['switch']));
+      else if (kind === '回退') manager['exclusiveOps'].set(SID, '回退');
+      else manager['replacingRunner'].set(SID, replacement);
+    };
+    vi.spyOn(c.retry['p'].sessions, 'findCwd').mockImplementationOnce(async () => {
+      if (stage === '取目录') block();
+      return h.cwd;
+    });
+    if (stage === '预留前') {
+      const deliver = box.deliverSystemHead.bind(box);
+      vi.spyOn(box, 'deliverSystemHead').mockImplementationOnce((id, item, options) => deliver(id, item, {
+        ...options, prepare: async () => { const prepared = await options.prepare(); block(); return prepared; },
+      }));
+    }
+    try {
+      const task = c.retry.now(SID);
+      if (kind === '更换进程') {
+        await until(() => manager['replacingRunner'].has(SID));
+        await new Promise(resolve => setImmediate(resolve));
+        expect(f.received()).toEqual([]);
+        manager['exclusiveOps'].set(SID, '回退');
+        manager['replacingRunner'].delete(SID);
+        release();
+      }
+      expect(await task).toEqual({ ok: false, error: kind === '换号' ? '会话正在切换账号' : '会话正在回退' });
+      expect(h.stop).toEqual(dueStop);
+      expect(f.received()).toEqual([]);
+      expect(h.store.receipts.blocked(SID)).toEqual([]);
+    } finally {
+      manager['exclusiveOps'].delete(SID);
+      manager['replacingRunner'].delete(SID);
+      c.pendingFlows.delete(SID);
+      release();
+    }
+  });
+}
+
+it('重试取目录出现回退且目录缺失，不用旧查询结果消耗重试次数', async () => {
+  const { h, f, start } = setup();
+  await start();
+  const retry = h.manager.coordinator.retry;
+  h.manager['cwdOf'].delete(SID);
+  h.stops.set(SID, dueStop);
+  vi.spyOn(retry['p'].sessions, 'findCwd').mockImplementationOnce(async () => {
+    h.manager['exclusiveOps'].set(SID, '回退');
+    return null;
+  });
+  try {
+    expect(await retry.now(SID)).toEqual({ ok: false, error: '会话正在回退' });
+    expect(h.stop).toEqual(dueStop);
+    expect(f.received()).toEqual([]);
+  } finally {
+    h.manager['exclusiveOps'].delete(SID);
+  }
 });
 
 it('确认缺目录期间同值重排，不由旧结果收尾', async () => {
@@ -1730,6 +2042,24 @@ it.each(['排空', '压缩', '交接', '换号', '额度压缩', '关闭'])('%s�
   }
 });
 
+it('手动压缩应用配置期间开始回退：返回入口原拒绝原因，不留下压缩和暂扣', async () => {
+  const { h, manager, f, box } = await idleHost();
+  const session = h.dual.local.registry.peekLocal(SID)!;
+  const info = session.info.bind(session);
+  vi.spyOn(session, 'info').mockImplementationOnce(async () => {
+    const result = await info();
+    manager['exclusiveOps'].set(SID, '回退');
+    return result;
+  });
+  try {
+    expect(await manager.coordinator.run({ type: 'compact', sessionId: SID, focus: '进度' }, { by: 'user' }))
+      .toEqual({ status: 'failed', code: 409, error: '会话正在回退' });
+    expect(session.compactionRecord).toBeFalsy();
+    expect(box.holdReasons(SID)).toEqual([]);
+    expect(f.received()).toEqual(['首条']);
+  } finally { manager['exclusiveOps'].delete(SID); }
+});
+
 it('/compact 替换账号已不符的空闲进程，不写入信箱', async () => {
   const { h, host, start, box, f } = setup();
   await start();
@@ -1771,13 +2101,13 @@ it('停止记录同时有待答卡片，外部通知不能提前放行', async (
 
 it('整理指令等待期间交接被取消，调用方不报告失败或覆盖接替者', async () => {
   const { h, manager, runner } = await idleHost();
-  const fail = vi.spyOn(manager, 'failHandoff' as never);
+  const fail = vi.spyOn(manager.handoffs, 'failHandoff');
   const hold = runner.holdForHandoff.bind(runner);
   const next = { info: { state: 'wrapping' as const }, jobs: manager['jobsFor'](SID), cwd: h.cwd };
   vi.spyOn(runner, 'holdForHandoff').mockImplementation(async id => {
     await hold(id);
     if (!id) return;
-    manager['endHandoff'](SID, manager['activeHandoffs'].get(SID)!, { state: 'cancelled' });
+    manager.handoffs.endHandoff(SID, manager['activeHandoffs'].get(SID)!, { state: 'cancelled' });
     manager['activeHandoffs'].set(SID, next);
   });
   const result = await manager.startHandoff(SID, { organize: { account: 'a', model: 'sonnet' }, target: { account: 'b', model: 'sonnet' } });
@@ -1801,7 +2131,7 @@ it('整理指令等待暂扣时交接已结束，不发给旧实例', async () =
   manager['activeHandoffs'].set(SID, active);
   const send = vi.spyOn(runner, 'send');
   const pending = manager['sendInternal'](SID, h.cwd, '整理', CONFIG, { handoff: active, source: 'system' });
-  manager['endHandoff'](SID, active, { state: 'cancelled' });
+  manager.handoffs.endHandoff(SID, active, { state: 'cancelled' });
   await expect(pending).rejects.toThrow(/交接/);
   expect(send).not.toHaveBeenCalled();
 });

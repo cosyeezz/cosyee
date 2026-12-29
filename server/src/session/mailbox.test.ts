@@ -360,13 +360,13 @@ describe('SessionMailbox', () => {
       store.enqueue('s', { ...item, messageId: reason, state: 'held', heldReason: 'restart', meta: { holdReasons: [reason] } });
     }
     expect(() => store.transaction(() => {
-      box.discardInputs('s');
+      box.discardInputs('s', ['head', 'switch']);
       throw Error('回滚');
     })).toThrow('回滚');
     expect(change).not.toHaveBeenCalled();
     expect(box.projection('s').unknown.get('head')?.attempt).toBe('attempt');
     expect(store.pending('s')).toHaveLength(3);
-    const publish = store.transaction(() => box.discardInputs('s'));
+    const publish = store.transaction(() => box.discardInputs('s', ['head', 'switch']));
     expect(change).not.toHaveBeenCalled();
     publish();
     expect(change).toHaveBeenCalledOnce();
@@ -811,7 +811,9 @@ describe('SessionMailbox', () => {
     for (const id of ['a', 'b']) store.intent('s', 'send', 'waiting', send(id), id);
     const finish = store.finishIntent.bind(store);
     vi.spyOn(store, 'finishIntent').mockImplementationOnce(finish).mockImplementationOnce(() => { throw Error('断电'); });
-    expect(box.migrateLegacySends()).toEqual({ migrated: 1, duplicates: 0, failed: 1 });
+    const isolate = vi.fn();
+    expect(box.migrateLegacySends(isolate)).toEqual({ migrated: 1, duplicates: 0, failed: 1 });
+    expect(isolate).toHaveBeenCalledWith('s', expect.objectContaining({ message: '断电' }));
     expect(store.pending('s').map(i => i.messageId)).toEqual(['a']);
     box.dispose(); store.close();
     ({ store, box } = boot());
@@ -819,8 +821,9 @@ describe('SessionMailbox', () => {
     store.intent('s', 'send', 'waiting', {}, 'a');
     store.intent('s', 'send', 'waiting', {}, 'bad');
     store.intent('s', 'send', 'waiting', send('c'), 'c');
-    expect(box.migrateLegacySends()).toEqual({ migrated: 2, duplicates: 1, failed: 1 });
-    expect(warn).toHaveBeenCalledTimes(2);
+    expect(box.migrateLegacySends(isolate)).toEqual({ migrated: 2, duplicates: 1, failed: 1 });
+    expect(isolate).toHaveBeenCalledTimes(2);
+    expect(warn).not.toHaveBeenCalled();
     expect(box.opening('s')).toMatchObject(opening);
     expect(store.pending('s')).toMatchObject(['a', 'b', 'c'].map(messageId => ({ messageId, mode: 'steer', source: 'peer',
       content: [{ type: 'text', text: '首\n条' }], meta: { config, origin: 'continue', auto: true } })));

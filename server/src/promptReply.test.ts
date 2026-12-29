@@ -103,12 +103,13 @@ describe('Manager prompt.reply 回执', () => {
     (runner as any).hooks.onMode('plan');
 
     expect(configs.get(SID)?.permissionMode).toBe('plan');
-    // 订阅者收到 mode；所有客户端收到 sessions.changed（会话列表 / 阶段摘要里的 config 同步刷新）
+    expect(otherReceived).toEqual([]);
+    m.changes.flush();
     expect(received).toEqual([
       { t: 'mode', sessionId: SID, permissionMode: 'plan' },
-      { t: 'sessions.changed', cwd: dir },
+      expect.objectContaining({ t: 'sessions.changed', dirs: [dir] }),
     ]);
-    expect(otherReceived).toEqual([{ t: 'sessions.changed', cwd: dir }]);
+    expect(otherReceived).toEqual([received.at(-1)]);
   });
 
   it('订阅快照：服务端有模式记录时补发 { t: mode }，没有记录时不发', async () => {

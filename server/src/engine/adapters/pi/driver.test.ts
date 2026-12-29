@@ -239,11 +239,9 @@ it('并发 prompt 只有一个开始，冲突方不发 RPC，中断后下一轮�
   expect((await trace()).filter(c => c.type === 'prompt').map(c => c.message)).toEqual(['hold', '继续']);
 });
 
-it('Pi 不提供旧压缩提醒接口', async () => {
+it('Pi 拒绝未知宿主操作', async () => {
   const adapter = createPiAdapter(f.options);
-  for (const op of ['takeReminders', 'returnReminders', 'unknown']) {
-    await expect(adapter.hostCall!(op, {}, { accountId: 'a', sessionId: 'session' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
-  }
+  await expect(adapter.hostCall!('unknown', {}, { accountId: 'a', sessionId: 'session' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
 it.each(['异步拒绝', '同步抛错'])('rpc prompt %s后下一正常回合仍可继续', async mode => {
@@ -282,8 +280,7 @@ it.each(['异步拒绝', '同步抛错'])('rpc prompt %s后下一正常回合仍
   expect(prompts.map(p => p.message)).toEqual(['hello', 'again']);
 });
 
-it('压缩、临时和普通回合均不再请求宿主提醒', async () => {
-  const calls = vi.spyOn(f.ctx.host, 'call');
+it('临时回合与压缩后普通消息原样送达', async () => {
   const spec = await f.spec();
   const eph = await driver.start(testDriverStart('pi', { ...spec, spec: undefined, sessionId: 'ephemeral-session', ephemeral: true }), emit);
   await eph.prompt(turn('ephemeral turn'));
@@ -294,7 +291,6 @@ it('压缩、临时和普通回合均不再请求宿主提醒', async () => {
   await ended(2);
   await s.prompt(turn('hello'));
   await ended(3);
-  expect(calls.mock.calls.map(([op]) => op)).not.toContain('takeReminders');
   expect((await trace()).filter(c => c.type === 'prompt').at(-1)?.message).toBe('hello');
 });
 

@@ -381,7 +381,7 @@ it('Pi 交接同账号只查一次，已加载空目录或解析到其他账号�
   Object.assign(manager, { engineAccount: () => ({ id: 'b', dir: root }) });
   expect(await start()).toMatchObject({ ok: false, code: 404 });
   expect(piModels).toHaveBeenCalledOnce();
-  expect(manager.takePendingHandoff(id)).toBeNull();
+  expect(manager.handoffs.active.get(id)?.pending ?? null).toBeNull();
 });
 
 it('Pi validateEngineModels 按目标账号模型校验 effort', async () => {
@@ -732,9 +732,9 @@ it('回退先回复发起连接，再通知侧栏', async () => {
   manager['runners'].set(id, {
     alive: true, cwd: root, caps: { rewind: 'native' }, rewind: async () => ({ rewound: true }),
   } as never);
-  vi.spyOn(manager as any, 'changed').mockImplementation(() => events.push('changed'));
+  vi.spyOn(manager.changes, 'structure').mockImplementation(cwd => { events.push(cwd ?? ''); });
   await manager.rewindSession(id, root, 'target', config, () => events.push('reply'));
-  expect(events).toEqual(['reply', 'changed']);
+  expect(events).toEqual(['reply', root]);
 });
 
 it('Codex 模型按账号缓存，旧响应不能覆盖强刷结果', async () => {

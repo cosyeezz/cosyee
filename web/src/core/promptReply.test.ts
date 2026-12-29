@@ -56,7 +56,7 @@ describe('createPromptReplyTracker', () => {
 
     tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId, ok: false, reason: 'stale' }, handlers);
     expect(onApproveOk).not.toHaveBeenCalled();
-    expect(restoreText).toHaveBeenCalledWith('第二步改成增量更新');
+    expect(restoreText).toHaveBeenCalledWith(SID, '第二步改成增量更新');
     expect(flash).toHaveBeenCalledWith('这个请求已失效，内容已放回输入框');
   });
 
@@ -65,7 +65,7 @@ describe('createPromptReplyTracker', () => {
     const reqId = tracker.send(SID, 'q1', { kind: 'answer', answers: { '端口？': '8080' } });
 
     tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'q1', reqId, ok: false, reason: 'stale' }, handlers);
-    expect(restoreText).toHaveBeenCalledWith('8080');
+    expect(restoreText).toHaveBeenCalledWith(SID, '8080');
     expect(flash).toHaveBeenCalledWith('这个请求已失效，内容已放回输入框');
   });
 
@@ -77,11 +77,25 @@ describe('createPromptReplyTracker', () => {
 
     cur = OTHER_SID;
     tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p1', reqId: reqRevise, ok: false, reason: 'stale' }, handlers);
-    expect(restoreText).not.toHaveBeenCalled();
+    expect(restoreText.mock.calls).toEqual([[SID, '旧会话意见']]);
     expect(flash).not.toHaveBeenCalled();
 
     tracker.handleResult({ t: 'prompt.reply.result', sessionId: SID, id: 'p2', reqId: reqApprove, ok: true }, handlers);
     expect(onApproveOk).toHaveBeenCalledWith(SID, false);
+  });
+
+  it('并行请求收到错会话或错问题编号时不消费，正确回执只生效一次', () => {
+    const { tracker, handlers, onApproveOk, restoreText } = setup();
+    const a = tracker.send(SID, 'a', { kind: 'approve' });
+    const b = tracker.send(SID, 'b', { kind: 'revise', feedback: '改' });
+    const ok = { t: 'prompt.reply.result', sessionId: SID, id: 'a', reqId: a, ok: true } as const;
+    const stale = { ...ok, id: 'b', reqId: b, ok: false, reason: 'stale' } as const;
+    tracker.handleResult({ ...ok, id: 'b' }, handlers);
+    tracker.handleResult({ ...stale, sessionId: 'other' }, handlers);
+    expect(onApproveOk).not.toHaveBeenCalled();
+    for (const msg of [stale, ok, stale, ok]) tracker.handleResult(msg, handlers);
+    expect(onApproveOk.mock.calls).toEqual([[SID, true]]);
+    expect(restoreText.mock.calls).toEqual([[SID, '改']]);
   });
 
   it('未知或重复 reqId 的回执被忽略', () => {

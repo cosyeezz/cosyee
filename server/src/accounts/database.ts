@@ -801,32 +801,37 @@ export class AccountDatabase {
   }
   /** 沿 moved_to 链解析最终活跃账号；成环或指向缺失/已移除账号时直接报错。 */
   resolveMovedTo(key: AccountKey): AccountRecord {
+    const result = this.resolveMovedToResult(key);
+    if (!result.ok) throw new Error(result.message);
+    return result.record;
+  }
+
+  resolveMovedToResult(key: AccountKey) {
     const start = validKey(key);
-    const result = this.transaction(false, (): { ok: true; record: AccountRecord } | { ok: false; message: string } => {
+    return this.transaction(false, (): { ok: true; record: AccountRecord } | {
+      ok: false; reason: 'migration-cycle' | 'migration-broken' | 'account-missing'; message: string;
+    } => {
       const visited = new Set<string>();
       let currentId = start.id;
       while (true) {
         if (visited.has(currentId)) {
-          return { ok: false, message: `账号迁移链成环: ${start.family}:${start.id}` };
+          return { ok: false, reason: 'migration-cycle', message: `账号迁移链成环: ${start.family}:${start.id}` };
         }
         visited.add(currentId);
         const rec = this.readAccounts({ family: start.family, id: currentId })[0];
         if (!rec) {
-          return { ok: false, message: `账号迁移目标不存在: ${start.family}:${currentId}` };
+          return { ok: false, reason: currentId === start.id ? 'account-missing' : 'migration-broken',
+            message: `账号迁移目标不存在: ${start.family}:${currentId}` };
         }
         if (rec.removedAt === null && rec.hiddenIdentity === undefined) {
           return { ok: true, record: rec };
         }
         if (!rec.movedTo) {
-          return { ok: false, message: `账号已移除或隐藏且无迁移目标: ${start.family}:${currentId}` };
+          return { ok: false, reason: 'migration-broken', message: `账号已移除或隐藏且无迁移目标: ${start.family}:${currentId}` };
         }
         currentId = rec.movedTo;
       }
     });
-    if (!result.ok) {
-      throw new Error(result.message);
-    }
-    return result.record;
   }
 
   /** 批内同步执行，失败整体回滚。旧代次/非更新观测、相同值不产生版本或通知。 */

@@ -1,5 +1,7 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { sessionIndicators } from '../state.js';
-import { setTestRunning } from './sessionFixture.js';
+import { runningPins, setTestRunning } from './sessionFixture.js';
 import type { SessionDot, StopInfo } from '@cosyee/shared';
 import { expect, it, vi } from 'vitest';
 import { cwd, directoryFixture, stop } from './directoryFixture.js';
@@ -23,6 +25,16 @@ it.each([
     expect(sessionIndicators({ phase, engine, background, attention, waiting, unread, stop }))
       .toStrictEqual({ phase, dot, running });
   });
+
+it('已有未读时新交接提醒键仍单独落盘', async () => {
+  const { dots, store } = directoryFixture();
+  dots.markUnread('turn');
+  await store.idle();
+  expect(dots.markHandoffUnread('turn', 'r:1')).toBe(true);
+  await store.idle();
+  const saved = JSON.parse(await readFile(join(store.dir, 'state.json'), 'utf8'));
+  expect(saved).toMatchObject({ unread: { turn: true }, handoffNotice: { turn: 'r:1' } });
+});
 
 type Facts = {
   main?: boolean; awaited?: number; delegates?: number; persistent?: number;
@@ -50,9 +62,10 @@ const cases: [Facts, SessionDot, boolean][] = [
   [{ delegates: 1, stopped: 'compacting' }, 'running', true],
 ];
 
-it('状态真值表：状态点和运行标志相互独立，常驻数只进摘要', () => {
+it('状态真值表：状态点和运行标志相互独立，常驻数只进摘要', async () => {
   const { dots, store, open } = directoryFixture();
-  const { sessions } = open({ persistentOf: id => cases[Number(id)]![0].persistent ?? 0 });
+  const { sessions } = open({ pins: runningPins(cwd, ...cases.map((_, i) => String(i))), persistentOf: id => cases[Number(id)]![0].persistent ?? 0 });
+  vi.spyOn(sessions, 'locate').mockResolvedValue(null);
   for (const [i, [facts, dot, running]] of cases.entries()) {
     const id = String(i);
     if (facts.unread) store.state.unread[id] = true;
@@ -63,7 +76,10 @@ it('状态真值表：状态点和运行标志相互独立，常驻数只进摘�
     dots.setWaiting(id, !!facts.waiting);
     dots.setAttention(id, !!facts.attention);
     expect([dots.dot(id), dots.isRunning(id)], JSON.stringify(facts)).toEqual([dot, running]);
-    const summary = sessions.placeholder(id, cwd)!;
+  }
+  const rows = await sessions.pins();
+  for (const [i, [facts, dot, running]] of cases.entries()) {
+    const summary = rows[i]!;
     expect([summary.dot, summary.running, summary.persistent]).toEqual([dot, running, facts.persistent]);
   }
 });

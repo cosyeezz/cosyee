@@ -89,7 +89,6 @@ async function openHarness(env: ReturnType<typeof fakeWork>, sessionId = 's1') {
     decisions: {
       compactContext: ({ phase }: { phase: string }) => phase === 'before' ? '整理提示' : '【纪要】选甲',
       resetCycle() {},
-      takeReminders: () => [],
     },
     hooks: {
       onStatus() {}, onExit() {}, onSettings() {},
@@ -511,7 +510,7 @@ it('assemble directory 按账号位置解析站点：虚拟机/未选网 Agy、�
       isNew: true,
       account: { id: accountId, dir },
       config: {},
-      decisions: { compactContext: () => '', resetCycle() {}, takeReminders: () => [] },
+      decisions: { compactContext: () => '', resetCycle() {} },
       hooks: { onStatus() {}, onExit() {}, onSettings() {}, onTurnEnd() {}, onEvent() {} },
     },
     onNativeId() {},

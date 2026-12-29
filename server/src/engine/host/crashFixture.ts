@@ -10,7 +10,7 @@ import { Manager } from '../../claude/manager.js';
 import { CollabDb } from '../../collab/db.js';
 import { Mailbox } from '../../collab/mailbox.js';
 import { SessionMessenger } from '../../collab/sessionMsg.js';
-import { HANDOFF_INSTRUCTION } from '../../claude/handoff.js';
+import { HANDOFF_INSTRUCTION } from '../../session/coordinator/handoffInstruction.js';
 import { PromptStore } from '../../claude/promptStore.js';
 import { encodeCwd } from '../shared/pathIds.js';
 import { testSessions } from '../../session/sessionFixture.js';
@@ -105,7 +105,7 @@ process.stdin.on('data', d => {
       if (text.startsWith('/compact')) { held = compacting = true; continue; }
       save(m);
       send({ type: 'system', subtype: 'init', session_id: id, model: 'sonnet', tools: [] });
-      say('回复:' + text);
+      say(text.startsWith(process.env.TEST_CLI_HOLD) ? '交接说明：继续剩余工作' : '回复:' + text);
       held = /HOLD|ASK|TOOL|BUSY_EXIT|PLANCARD/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
       if (text.includes('TOOL')) tool('Bash', { command: 'sleep' });
       if (text.includes('ASK')) {
@@ -674,7 +674,9 @@ export function crashFixture(
     const mailbox = new Mailbox({ db: mail, peers, redispatchMs: 50 });
     const messenger = new SessionMessenger({ db: mail, mailbox, peers, manager, titleOf: () => '', collabWorkspace: () => cwd });
     manager.setSessionSender((id, args) => messenger.send(id, args));
-    manager.setHandoffMail(id => messenger.mailState(id));
+    manager.handoffs.mail = id => messenger.mailState(id);
+    manager.handoffs.format = (...params) => messenger.handoffText(...params);
+    messenger.legacyFailure = (...params) => manager.legacyHandoffFailure(...params);
     const errorsBySession = new Map<string, string[]>();
     const ensureSub = (sessionId: string) => {
       let list = errorsBySession.get(sessionId);
@@ -711,7 +713,7 @@ export function crashFixture(
       },
       raw: () => read(),
       recover() { mailbox.start(); manager.coordinator.recovery.startRecovery(); },
-      sessionSend: (message, from = SID) => manager['sessionSender']!(from, { message }),
+      sessionSend: (message, from = SID) => manager.sendSessionMessage(from, { message }),
       close: () => closed ??= (async () => {
         mailbox.stop();
         await manager.shutdown();

@@ -1,12 +1,163 @@
+import { Accounts } from '../accounts/index.js';
+import { AccountDatabase } from '../accounts/database.js';
+import type { StatementSync } from 'node:sqlite';
+import { CollabDb } from '../collab/db.js';
+import { SessionChanges } from './changes.js';
 import { Store } from '../engine/runtime/store.js';
 import { SessionMailbox } from './mailbox.js';
 import { createCoordinator } from './coordinator/index.js';
-import { setTestRunning } from './sessionFixture.js';
+import { runningPins, setTestRunning } from './sessionFixture.js';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { cwd, directoryFixture, epoch, mixedDirectory, question } from './directoryFixture.js';
+
+it('真实 SQLite：1/20/100/1000 行目录和置顶的标题、互动、信箱 SELECT 不随行数增长', async () => {
+  const { open, write, dots } = directoryFixture();
+  const store = new Store(':memory:');
+  const db = new CollabDb(':memory:');
+  const box = new SessionMailbox({ store, startClosed: true, delivery: { prepare: vi.fn(), deliver: vi.fn() } });
+  const coord = createCoordinator({ runners: new Map(), mailbox: () => box, recovery: {}, retry: {},
+    facts: () => ({}), flow: () => ({}) } as never);
+  const ids: string[] = [];
+  const accountDb = new AccountDatabase({ file: ':memory:' });
+  let multi = false;
+  const boundAccount = (id: string) => multi && Number(id.slice(1)) % 2 ? 'second' : 'default';
+  const accounts = new Accounts({ store: { accountDb } as never, boundAccount, running: vi.fn(), stop: vi.fn(), onChanged: vi.fn() });
+  let limit = 1000;
+  const deps = { directoryState: () => coord.directoryState(), phase: (id: string) => coord.state(id),
+    hasTalk: (id: string) => db.hasLocalTurnForSession(id), accountOf: boundAccount, accountMissingOf: (id: string) => accounts.sessionAccountState(id).missing,
+    pins: { list: () => ids.slice(0, limit).map(id => ({ id, cwd, kind: 'manual' as const })), isRunning: () => false } };
+  const { sessions } = open({ ...deps, accountBinding: id => ({ engine: 'claude', accountId: boundAccount(id) }),
+    talkSessions: list => db.localTurnSessions(list) });
+  const changes = new SessionChanges((id, dir) => sessions.cachedSummary(id, dir), f => {
+    if (f.dirs.length) throw Error('热目录不应降级');
+    JSON.stringify(f);
+  }, () => () => {});
+  const hot = (count: number) => {
+    for (const id of ids.slice(0, count)) changes.session(id, cwd);
+    return changes.flush();
+  };
+  vi.spyOn(fs, 'watch').mockImplementation(() => Object.assign(new EventEmitter(), { close() {} }) as fs.FSWatcher);
+  const counts: number[][] = [];
+  try {
+    for (const n of [1, 20, 100, 1000]) {
+      while (ids.length < n) {
+        const id = `s${ids.length}`;
+        write(id, ids.length, [question(id)]);
+        ids.push(id);
+        sessions.transcripts.titles.save(id, cwd, `标题${id}`, 'manual');
+        db.insertLocalTurn({ msg_id: id, session_id: id, origin: 'local', created_at: 1 });
+      }
+      await sessions.list(cwd);
+      const sql: string[] = [];
+      const { StatementSync } = process.getBuiltinModule('node:sqlite');
+      const spies = (['get', 'all', 'iterate'] as const).map(method => {
+        const original = StatementSync.prototype[method];
+        return vi.spyOn(StatementSync.prototype, method).mockImplementation(function(this: StatementSync, ...args: unknown[]) {
+          if (/SELECT/i.test(this.sourceSQL)) sql.push(this.sourceSQL);
+          return Reflect.apply(original, this, args);
+        });
+      });
+      for (multi of [false, true]) {
+        const result: number[] = [];
+        for (const query of [() => sessions.list(cwd), () => sessions.pins()]) {
+          sql.length = 0;
+          const rows = await query();
+          expect(rows).toHaveLength(n);
+          expect(rows.every(r => r.account === boundAccount(r.id) && r.talk && r.title === `标题${r.id}`)).toBe(true);
+          for (const table of ['titles', 'local_turn', 'inputs']) expect(sql.filter(q => q.includes(table)), table).toHaveLength(table === 'inputs' ? 2 : 1);
+          result.push(sql.length);
+        }
+        for (const size of [1, Math.min(n, 20)]) {
+          sql.length = 0;
+          await hot(size);
+          result.push(sql.length - 4 * size);
+        }
+        counts.push(result);
+        const extra = multi && n > 1 ? 2 : 1;
+        expect(result).toEqual([5 + extra, 5 + extra, 1, extra]);
+      }
+      multi = false;
+      spies.forEach(s => s.mockRestore());
+    }
+    console.log('目录、置顶总 SELECT；单行、至多 20 行账号 SELECT', counts);
+    const base = process.env.COSYEE_NOTIFY_BASE;
+    if (!base) return;
+    const baseline = await import(/* @vite-ignore */ base + '/server/src/session/sessionFixture.ts');
+    const old = baseline.testSessions(dots, deps);
+    try {
+      const sample = async (runs: (() => unknown)[]) => {
+        const values = runs.map(() => [] as number[]);
+        for (let i = 0; i < 110; i++) for (let j = 0; j < runs.length; j++) {
+          const k = (i + j) % runs.length;
+          const start = performance.now();
+          const rows = await runs[k]!();
+          if (i >= 10) values[k]!.push(performance.now() - start);
+          if (Array.isArray(rows)) expect(rows).toHaveLength(limit);
+        }
+        return values.map(xs => { xs.sort((a,b) => a-b); return [xs[49], xs[94]]; });
+      };
+      console.log('目录 old/new', await sample([() => old.list(cwd), () => sessions.list(cwd)]));
+      console.log('单行/20行', await sample([() => hot(1), () => hot(20)]));
+      for (limit of [20, 100]) console.log('置顶', limit, await sample([() => sessions.pins()]));
+    } finally { old.transcripts.titles.close(); }
+  } finally { changes.dispose(); store.close(); db.close(); accountDb.close(); }
+}, 240000);
+
+it.each(['shared', undefined])('跨引擎同编号账号的目录状态与单行一致（绑定账号：%s）', async accountId => {
+  const { open, write } = directoryFixture();
+  write('a', 0, [question('a')]);
+  write('b', 1, [question('b')]);
+  const engineOf = (id: string) => id === 'a' ? 'claude' as const : 'codex' as const;
+  const { sessions } = open({
+    engineOf,
+    accountBinding: id => ({ engine: engineOf(id), accountId }),
+    accountOf: id => accountId ?? `${engineOf(id)}-default`,
+    accountMissingOf: id => engineOf(id) === 'codex',
+  });
+  const rows = await sessions.list(cwd);
+  expect(rows).toHaveLength(2);
+  for (const [id, engine] of [['a', 'claude'], ['b', 'codex']] as const) {
+    const single = await sessions.get(id, cwd);
+    expect(single).toMatchObject({ id, engine, account: accountId ?? `${engine}-default` });
+    expect(single?.accountMissing).toBe(engine === 'codex' ? true : undefined);
+    expect(rows.find(row => row.id === id)).toEqual(single);
+  }
+});
+
+it('1/20/100 个执行中置顶占位只批查一次互动', async () => {
+  const { open } = directoryFixture();
+  const db = new CollabDb(':memory:');
+  let count = 1;
+  const { sessions } = open({ pins: { list: () => Array.from({ length: count }, (_, i) => ({ id: `p${i}`, cwd, kind: 'manual' as const })), isRunning: () => true },
+    hasTalk: id => db.hasLocalTurnForSession(id), talkSessions: ids => db.localTurnSessions(ids) });
+  vi.spyOn(sessions, 'locate').mockResolvedValue(null);
+  const { StatementSync } = process.getBuiltinModule('node:sqlite');
+  let selects = 0;
+  const spies = (['get', 'all', 'iterate'] as const).map(method => {
+    const original = StatementSync.prototype[method];
+    return vi.spyOn(StatementSync.prototype, method).mockImplementation(function(this: StatementSync, ...args: unknown[]) {
+      if (/SELECT/i.test(this.sourceSQL)) selects++;
+      return Reflect.apply(original, this, args);
+    });
+  });
+  try {
+    for (count of [1, 20, 100]) {
+      selects = 0;
+      expect(await sessions.pins()).toHaveLength(count);
+      expect.soft(selects).toBe(2); // 标题、互动各一次
+    }
+  } finally { spies.forEach(s => s.mockRestore()); db.close(); }
+});
+
+it('置顶标题按工作空间区分同一编号', () => {
+  const { sessions } = directoryFixture().open();
+  const titles = sessions.transcripts.titles;
+  for (const dir of [cwd, cwd + '-other']) titles.save('same', dir, dir, 'manual');
+  for (const dir of [cwd, cwd + '-other']) expect(titles.pinTitles([{ id: 'same', cwd: dir }]).get('same')).toBe(dir);
+});
 
 it('目录及置顶每批只读一次信箱，坏消息只降级本行，整库失败不吞行且流程判断仍抛错', async () => {
   const { open, write } = directoryFixture();
@@ -307,7 +458,7 @@ it('几百个目录只保留有限监听，关闭时全部释放', async () => {
 });
 
 it('双根按活动时间交错排序，标题区分覆盖、空记录和未导入；单查和集合的可见性不同', async () => {
-  const { get, sessions, write, dots, pins } = mixedDirectory();
+  const { get, sessions, write, dots, pins, open } = mixedDirectory();
   vi.spyOn(Date, 'now').mockReturnValue(epoch);
   const base = { cwd, phase: 'idle', dot: null, running: false, pinned: null };
   const claude = { ...base, phase: 'running', id: 'claude', engine: 'claude', lastActiveAt: epoch + 1100, title: '手工', lastModel: 'synthetic', dot: 'running', running: true, pinned: 'manual' };
@@ -325,7 +476,7 @@ it('双根按活动时间交错排序，标题区分覆盖、空记录和未导�
   expect(await sessions.get('stage', cwd)).toEqual({ ...base, id: 'stage', engine: 'claude', lastActiveAt: epoch + 8000, title: '旧 stage', hidden: true, skillOpt: { target: 'skill:cosyee:browser', stage: 'struct' } });
   expect(await sessions.get('released', cwd)).toEqual({ ...base, id: 'released', engine: 'claude', lastActiveAt: epoch + 10000, title: '旧 released' });
   for (const id of ['removed', 'gone', 'new', 'missing']) expect(await sessions.get(id, cwd)).toBeNull();
-  expect(sessions.placeholder('removed', cwd)).toBeNull();
+  expect(await open({ pins: runningPins(cwd, 'removed') }).sessions.pins()).toEqual([]);
   expect(await get('deleted')).toStrictEqual([
     { id: 'gone', cwd, title: '文件已丢失', deletedAt: 3 },
     { id: 'removed', cwd, title: '删除时标题', deletedAt: 2 },

@@ -793,6 +793,8 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
     await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'a' && t.text?.includes('HOLD 第一轮')));
     h.send('换号后待处理');
     await until(() => (h.manager['runners'].get(SID)?.queueItems().length ?? 0) >= 1);
+    const resume = vi.spyOn(h.manager.coordinator.recovery, 'resumeSession');
+    const wake = vi.spyOn(h.dual.local.mailbox, 'wakeHead');
 
     const switching = h.switchAccount('b', { force: false });
     await until(() => h.switchEvents.some(e => e.state === 'waiting' && e.to === 'b'));
@@ -803,6 +805,9 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
     expect(h.boundAccount()).toBe('b');
     expect(h.storeAccount()).toBe('b');
 
+    const delivery = resume.mock.calls.findIndex(([id, phase]) => id === SID && phase === 'deliver-only');
+    expect(delivery).toBeGreaterThanOrEqual(0);
+    expect(wake.mock.calls.some(([id], i) => id === SID && wake.mock.invocationCallOrder[i] > resume.mock.invocationCallOrder[delivery])).toBe(true);
     await until(() => h.readTrace().some(t => t.event === 'user' && t.account === 'b' && t.text?.includes('换号后待处理')));
     await h.waitIdle();
 
@@ -875,12 +880,24 @@ describe.each<NativeEngine>(['codex', 'pi', 'agy'])('换号加载 - %s', engine 
     await seedSession(h);
 
     h.setBehavior({ b: { mode: 'hangLoad' } });
+    const delay = globalThis.setTimeout.bind(globalThis);
+    const create = h.manager['createEngine'].bind(h.manager);
+    vi.spyOn(h.manager as never, 'createEngine' as never).mockImplementationOnce(((...params: unknown[]) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      return (create as (...a: unknown[]) => unknown)(...params);
+    }) as never);
     const startedAt = Date.now();
-    const res = await h.switchAccount('b', { force: true, quota: engine === 'agy' });
-    const elapsed = Date.now() - startedAt;
-
+    const switching = h.switchAccount('b', { force: true, quota: engine === 'agy' });
+    try {
+      while (!h.readTrace().some(t => t.event === 'load' && t.account === 'b')) {
+        expect(Date.now() - startedAt).toBeLessThan(8_000);
+        await new Promise<void>(resolve => delay(resolve, 15));
+      }
+      vi.advanceTimersByTime(1_500);
+    } finally { vi.useRealTimers(); }
+    const res = await switching;
     expect(res.ok).toBe(false);
-    expect(elapsed).toBeLessThan(8_000);
+    expect(Date.now() - startedAt).toBeLessThan(8_000);
     expect(h.boundAccount()).toBe('a');
     expect(h.storeAccount()).toBe('a');
 
@@ -949,6 +966,27 @@ describe('换号加载 - 公共场景', () => {
 
     const spawnsAfter = h.readTrace().filter(t => t.event === 'spawn').length;
     expect(spawnsAfter).toBe(spawnsBefore);
+  }, 30_000);
+
+  it('Agy 回滚后交接兜底前账号失效：仅一次 failed，不发起交接', async () => {
+    const h = createSwitchHarness('agy');
+    await seedSession(h);
+    h.setBehavior({ b: { mode: 'failLoad' } });
+    const account = h.manager['engineAccount']!;
+    const migrate = h.dual.switchAccount.bind(h.dual);
+    let restored = false;
+    vi.spyOn(h.dual, 'switchAccount').mockImplementation(async (...params) => {
+      const result = await migrate(...params);
+      if (params[2] === 'a') restored = true;
+      return result;
+    });
+    vi.spyOn(h.manager, 'handoffSession');
+    vi.spyOn(h.manager as unknown as { engineAccount: typeof account }, 'engineAccount').mockImplementation((engine, target) =>
+      restored && target === 'b' ? null : account(engine, target));
+    expect(await h.switchAccount('b')).toMatchObject({ ok: false, code: 409 });
+    expect(restored).toBe(true);
+    expect(h.switchEvents.map(e => e.state)).toEqual(['waiting', 'failed']);
+    expect(h.manager.handoffSession).not.toHaveBeenCalled();
   }, 30_000);
 
   it('S10: Agy 手动换号加载失败时触发交接兜底，行为与 main 一致', async () => {
@@ -1170,10 +1208,13 @@ describe('换号加载 - 公共场景', () => {
       await new Promise(r => setTimeout(r, 150));
       expect(h.readTrace().filter(t => t.event === 'user' && t.text?.includes('窗口期消息'))).toHaveLength(0);
 
+      const cancelDrain = vi.spyOn(h.manager.coordinator, 'cancelSessionDrain');
       h.releaseLoad();
       const res = await switching;
       if (engine !== 'agy' || quota) expect(res.ok).toBe(false);
       if (quota) {
+        // 即使换号暂扣仍能挡住投递，回滚解除排空时也不能授权放行。
+        expect(cancelDrain.mock.calls).toEqual([[SID, { release: false }]]);
         // 额度路径换号失败后不自动续跑（与 main 相同，performAccountSwitch 只在非额度路径 resumeSession）：消息暂存，下一次发送时一起执行
         await new Promise(r => setTimeout(r, 300));
         expect(h.readTrace().filter(t => t.event === 'user' && t.text?.includes('窗口期消息'))).toHaveLength(0);

@@ -17,6 +17,7 @@ import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.j
 import { SessionCards } from '../consumers/cards.js';
 import { Compaction, type CompactionRecord } from '../../session/coordinator/compaction.js';
 import { Session } from '../runtime/session.js';
+import { DeliveryLane } from '../runtime/deliveryLane.js';
 import { configOrder } from '../../session/mailbox.js';
 import type { DeliveryChoice } from '../runtime/deliveryReceipts.js';
 import { isAcpEngine, mainCaps, type MainEngine } from '../types.js';
@@ -58,6 +59,7 @@ export interface V2MainOptions {
   onCompression?(progress: CompressionProgress): void;
   /** 到线或模型请求时能否开始压缩（交接、换号期间不能） */
   compactAllowed?(): boolean;
+  manualCompactError?(): string | undefined;
   /** 临时权限模式变化（仅同步界面展示，不改写会话保存配置） */
   onTemporaryMode?(permissionMode: PermissionMode): void;
   /** 只在启动时读一次的内容。运行中改了再改回来，压缩后就不必重建 */
@@ -389,6 +391,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   const compaction = new Compaction({
     now: Date.now,
     read: () => (session instanceof Session ? session.compactionRecord as CompactionRecord | undefined : temporary),
+    binding: () => ({ engine, accountId, nativeId: session instanceof Session ? session.record.native?.id : options.nativeId(sessionId) }),
     snapshot() {
       const current = session instanceof Session ? session.record : undefined;
       return {
@@ -681,7 +684,15 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   async function settleRewind(s: EngineSession) {
     if (!(s instanceof Session) || !s.unsettledRewind) return;
     const done = await s.settleRewind();
-    if (done) { await projection?.sync(); afterRewind(); }
+    if (done) {
+      await projection?.sync();
+      afterRewind();
+      // 作废旧编号使启动时的整批许可失效，按剩余原件重新核对后放行。
+      const lane = s.registry.mailbox;
+      if (lane.holdReasons(sessionId).includes('restart')) {
+        lane.recoveryPermit(sessionId, () => closing ? undefined : session)?.();
+      } else lane.wakeHead(sessionId);
+    }
   }
   function requireSettled() {
     if (!settled()) throw fault('CONFLICT', '会话还有排队消息、待答复卡片、后台任务或压缩，请处理后再试');
@@ -940,6 +951,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         const blocked = compactBlocked();
         if (blocked) throw fault('CONFLICT', blocked);
         if (!suspended()) await apply(s, next, seq);
+        const denied = options.manualCompactError?.();
+        if (denied) throw fault('CONFLICT', denied);
+        if (closing || cancelled !== token) throw fault('CANCELLED', '发送已中断');
         compaction.start('manual', compact[1]);
         return;
       }
@@ -957,7 +971,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!result) throw fault('CONFLICT', '会话正忙，未发送');
       // 前一条还没结清时只排队不开轮，不会再有状态事件。
       if (!closing && status === 'starting' && result.state === 'queued' && s instanceof Session && !s.busy) change('idle');
-    }, false, () => delivery?.bind(main)).catch(error => {
+    }, origin === 'compact-request', () => delivery?.bind(main)).catch(error => {
+      if (origin === 'compact-request') throw error;
       if (carrier === id) carrier = undefined;
       if (delivery === undefined) options.onSendFailed?.(id, error);
       else options.onSendFailed?.(id, error, delivery);
@@ -1019,7 +1034,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     send(...args) {
       if (closing) throw fault('SESSION_CLOSED', '会话正在关闭');
       // 整理指令必须等系统头预留完成，调用方才能结束交接准备阶段。
-      if (headId && args[2] === headId) return submit(...args);
+      if (args[4] === 'compact-request' || (headId && args[2] === headId)) return submit(...args);
       void submit(...args).catch(() => {});
     },
     inject: (text, cfg, messageId) => {
@@ -1106,16 +1121,16 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!native) throw fault('CONFLICT', '缺少分支原生会话编号');
       return native;
     }),
-    rewind: target => run('回退', async s => {
+    rewind: (target, discard) => run('回退', async s => {
       let result;
       if (projection) {
         requireSettled();
-        result = await projection.rewind(target);
+        result = await projection.rewind(target, discard);
       } else {
         // 目标无效时不能白白取消压缩。
         if (s instanceof Session) s.store.point(sessionId, target);
         const cancelledCompact = compaction.cancel();
-        try { result = await s.invoke('rewind', 'apply', { messageId: target, interrupt: true }); }
+        try { result = await s.invoke('rewind', 'apply', DeliveryLane.rewindRequest(target, discard, true)); }
         catch (error) {
           if (cancelledCompact) { swallowed = undefined; await release(s); }
           throw error;

@@ -4,8 +4,8 @@ import { isTesting } from '../../runtime/diagnostic.js';
 import type { HostOptions } from '../codex/common/host.js';
 import type { Cli } from '../codex/common/rpc.js';
 
-/** guest、placement、takeReminders、onProcReady 原样交给公共适配器；不传 placement 时不能登录 */
-export interface AgyHostOptions extends Pick<HostOptions, 'guest' | 'placement' | 'takeReminders' | 'onProcReady'> {
+/** guest、placement、onProcReady 原样交给公共适配器；不传 placement 时不能登录 */
+export interface AgyHostOptions extends Pick<HostOptions, 'guest' | 'placement' | 'onProcReady'> {
   machine: string;
   accounts: {
     list(opts: { probe: false }): AgyAccountList;
@@ -40,7 +40,6 @@ export function createAgyHost(o: AgyHostOptions): HostOptions {
     get cli() { return o.locate(o.env); },
     guest: o.guest,
     placement: o.placement,
-    takeReminders: o.takeReminders,
     onProcReady: o.onProcReady,
     ...(o.watch && { watchAccounts: o.watch }),
     async legacy(id) {

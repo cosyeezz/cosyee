@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream';
 import { expect, it } from 'vitest';
 import { DELEGATE_ACCOUNT_GROUPS, backendForGroup, handoffPrefKey } from '@cosyee/shared';
 import { createHandler, type HttpDeps } from './http.js';
+import { decide } from './session/coordinator/occupancy.js';
 
 function fixture(sessionEngine?: string, engineConfigs = {}) {
   const calls: unknown[] = [];
@@ -19,7 +20,12 @@ function fixture(sessionEngine?: string, engineConfigs = {}) {
     manager: {
       engineIdOf: () => sessionEngine,
       sessionConfigOf: () => ({}),
-      isQuotaCompactActive: () => true,
+      pendingAccountSwitch: () => false,
+      listActiveSessions: () => [{ id: 's1' }],
+      validateAccountSwitch: () => {
+        const admission = decide(['quota-compact'], 'switch-account');
+        return admission.action === 'reject' ? { ok: false, code: 409, error: admission.error } : { ok: true };
+      },
       setDraftAccount: () => ({}),
       setStopOnReset: () => { calls.push('compact'); return { ok: true }; },
       validateEngineModels: (engine: string) => { calls.push(`validate:${engine}`); },

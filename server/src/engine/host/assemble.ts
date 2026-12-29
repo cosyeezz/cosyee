@@ -40,6 +40,7 @@ import { SessionMailbox, type MailboxEnvPort } from '../../session/mailbox.js';
 import { hostOnlyRouteResolver, RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
+import { HandoffStore } from '../../session/coordinator/handoffStore.js';
 import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
 import { SEARCH_TOOL } from '../../toolResults/recall.js';
 import { rtkRewrite } from '../../toolkit/rtk.js';
@@ -263,6 +264,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     if (sessionId === id && account.machine === machine && account.type === 'pi') return { accountId: account.accountId, cwd };
   }
   const { store } = registry;
+  const handoffs = store.attach((db, durable) => new HandoffStore(db, durable));
   const { accounts, codexAccounts } = o;
   const claude = createClaudeAdapter({ machine, accounts, guest: o.claudeGuest,
     watchAccounts: o.watchClaudeAccounts,
@@ -329,10 +331,6 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     onProcReady: agyProcReady && ((id, pid) => {
       if (!disposed && registry.placement.resolve(refOf('agy', id)).mode === 'host') agyProcReady(id, pid);
     }),
-    async takeReminders(accountId, sessionId) {
-      const c = owners.get(sessionId)?.context;
-      return c?.engine === 'agy' && c.accountId === accountId ? c.init.decisions?.takeReminders(accountId, sessionId) ?? [] : [];
-    },
     legacy: id => legacyDelegate('agy', id),
   });
   if (agy) {
@@ -599,7 +597,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       });
     });
   }
-  return { registry, store, mailbox, nativeId, evidence,
+  return { registry, store, handoffs, mailbox, nativeId, evidence,
     vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts, ...fileAccountSites() }), async type => (await registry.get(type)).adapter),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),

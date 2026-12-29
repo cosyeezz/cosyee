@@ -9,6 +9,8 @@ import type {
 } from '@cosyee/shared';
 import { fault, type NativeSessionRef, type SessionParent } from '../contract.js';
 import { userFrame } from './common.js';
+import { DamagedRecord } from '../shared/persisted.js';
+import { compactionData, content, inputItem, intentData, sessionData, turnMessages } from './persisted.js';
 import { DeliveryReceipts, deliveryRows } from './deliveryReceipts.js';
 
 export interface Opening {
@@ -202,6 +204,11 @@ export class Store {
     }
   }
 
+  /** 装配同库组件，外部动作前的写入沿用投递预留的持久性。 */
+  attach<T>(create: (db: DatabaseSync, durable: <R>(work: () => R) => R) => T): T {
+    return create(this.db, work => this.reserveTransaction(work));
+  }
+
   private sql(query: string, fresh = false) {
     if (fresh) return this.db.prepare(query);
     let statement = this.statements.get(query);
@@ -300,7 +307,7 @@ export class Store {
 
   get(id: string): RecordData | undefined {
     const row = this.sql('SELECT data FROM sessions WHERE id=?').get(id);
-    return row && JSON.parse(String(row.data));
+    return row && sessionData(row.data);
   }
 
   *records(): Generator<RecordData> {
@@ -318,17 +325,16 @@ export class Store {
   intents<T>(kind: string, session?: string) {
     const rows = session === undefined ? this.sql('SELECT * FROM operations WHERE kind=? ORDER BY rowid').all(kind)
       : this.sql('SELECT * FROM operations WHERE s=? AND kind=? ORDER BY rowid').all(session, kind);
-    return rows.map(r => ({ session: String(r.s), id: String(r.id), step: String(r.step), data: JSON.parse(String(r.data)) as T }));
+    return rows.map(r => ({ session: String(r.s), id: String(r.id), step: String(r.step), data: intentData<T>(kind, r) }));
   }
   // 启动批量恢复不能让一条坏意图阻断其他会话；普通读写仍严格解析，禁止当作不存在。
-  recoveryIntents<T>(kind: string, isolate: (id: string) => void) {
-    const rows = this.sql('SELECT s,data FROM operations WHERE kind=? ORDER BY rowid').all(kind);
+  recoveryIntents<T>(kind: string, isolate: (id: string, error: unknown) => void) {
+    const rows = this.sql('SELECT s,step,data FROM operations WHERE kind=? ORDER BY rowid').all(kind);
     return rows.flatMap(row => {
       const session = String(row.s);
-      try { return [{ session, data: JSON.parse(String(row.data)) as T }]; }
+      try { return [{ session, data: intentData<T>(kind, row) }]; }
       catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
-        isolate(session);
+        isolate(session, error);
         return [];
       }
     });
@@ -393,7 +399,7 @@ export class Store {
   /** 未完成的压缩，每会话最多一条 */
   readCompaction(s: string): unknown {
     const row = this.sql('SELECT data FROM compactions WHERE s=?').get(s);
-    return row && JSON.parse(String(row.data));
+    return row && compactionData(row.data);
   }
   writeCompaction(s: string, data: unknown) {
     if (data === null) this.sql('DELETE FROM compactions WHERE s=?').run(s);
@@ -590,21 +596,21 @@ export class Store {
     const row = this.sql(`SELECT i.item,r.attempt,r.state FROM (SELECT ? AS s, ? AS id) q
       LEFT JOIN inputs i USING(s,id) LEFT JOIN delivery_receipts r USING(s,id)`).get(s, id)!;
     return { attempt: row.attempt, state: row.state,
-      item: typeof row.item === 'string' ? JSON.parse(row.item) as EngineQueueItem : undefined };
+      item: row.item === null ? undefined : inputItem(row.item, id) };
   }
   // 开轮提交后通常没有未决；单条查询同时验证这一点，否则由信箱读取完整回执。
   confirmedQueue(s: string) {
-    const rows = this.sql(`SELECT i.item,u.digest,i.rowid AS pos FROM inputs i LEFT JOIN delivery_unsent u
+    const rows = this.sql(`SELECT i.id,i.item,u.digest,i.rowid AS pos FROM inputs i LEFT JOIN delivery_unsent u
       ON u.s=i.s AND u.id=i.id AND json_extract(i.item,'$.messageId')=u.id
         AND NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=u.s AND r.id=u.id)
       WHERE i.s=? AND i.item IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM delivery_receipts r WHERE r.s=i.s AND r.id=i.id AND r.state='confirmed')
-      UNION ALL SELECT NULL,NULL,NULL WHERE EXISTS (
+      UNION ALL SELECT NULL,NULL,NULL,NULL WHERE EXISTS (
         SELECT 1 FROM delivery_receipts INDEXED BY delivery_reserved WHERE s=? AND state='reserved') ORDER BY pos`).all(s, s);
     if (rows.some(row => row.item === null)) return;
     const unsent = new Map<string, string>();
     const queue = rows.map(row => {
-      const item: EngineQueueItem = JSON.parse(String(row.item));
+      const item = inputItem(row.item, row.id);
       if (typeof row.digest === 'string') unsent.set(item.messageId, row.digest);
       return item;
     });
@@ -616,14 +622,14 @@ export class Store {
   }
   // 仅取授权前缀。索引按 (s,rowid) 排序，不能用 IN 忽略插队或重排。
   deliveryPrefix(s: string, count: number) {
-    return this.sql(`SELECT item ${deliveryRows} LIMIT ?`).all(s, count).map(row => JSON.parse(String(row.item)) as EngineQueueItem);
+    return this.sql(`SELECT id,item ${deliveryRows} LIMIT ?`).all(s, count).map(row => inputItem(row.item, row.id));
   }
   private readonly unconfirmed = `NOT EXISTS (SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state='confirmed')`;
   private readonly heldRows = `FROM inputs INDEXED BY held_order WHERE item IS NOT NULL
       AND CASE WHEN json_valid(item) THEN json_extract(item,'$.heldReason') IS NOT NULL
         OR json_array_length(item,'$.meta.holdReasons')>0 ELSE 1 END
       AND ${this.unconfirmed}`;
-  private readonly heldQuery = `SELECT item ${this.heldRows} AND s=?`;
+  private readonly heldQuery = `SELECT id,item ${this.heldRows} AND s=?`;
 
   // 目录只读待投递 id 和暂扣索引中的项（含坏 JSON），不搬运普通消息正文。
   directoryInputs() {
@@ -650,20 +656,23 @@ export class Store {
   heldItems(s: string, through?: string): EngineQueueItem[] {
     const rows = through === undefined ? this.sql(this.heldQuery).all(s)
       : this.sql(this.heldQuery + ' AND rowid<=(SELECT rowid FROM inputs WHERE s=? AND id=?)').all(s, s, through);
-    return rows.map(row => JSON.parse(String(row.item)));
+    return rows.map(row => inputItem(row.item, row.id));
   }
   // 仅用于已隔离会话的界面快照，不可据此投递或判断队列为空。
   readableInputs(s: string): EngineQueueItem[] {
-    return this.sql(`SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND json_valid(item) AND NOT EXISTS (
+    return this.sql(`SELECT id,item FROM inputs WHERE s=? AND item IS NOT NULL AND json_valid(item) AND NOT EXISTS (
       SELECT 1 FROM delivery_receipts r WHERE r.s=inputs.s AND r.id=inputs.id AND r.state IN ('confirmed','reserved')
-    ) ORDER BY rowid`).all(s).map(row => JSON.parse(String(row.item)));
+    ) ORDER BY rowid`).all(s).flatMap(row => {
+      try { return [inputItem(row.item, row.id)]; }
+      catch (error) { if (error instanceof DamagedRecord) return []; throw error; }
+    });
   }
   pending(s: string, forDelivery?: boolean, limit?: number): EngineQueueItem[] {
     const query = forDelivery
-      ? `SELECT item FROM inputs WHERE s=? AND item IS NOT NULL AND ${this.unconfirmed} ORDER BY inputs.rowid`
-      : 'SELECT item FROM inputs WHERE s=? AND item IS NOT NULL ORDER BY rowid';
+      ? `SELECT id,item FROM inputs WHERE s=? AND item IS NOT NULL AND ${this.unconfirmed} ORDER BY inputs.rowid`
+      : 'SELECT id,item FROM inputs WHERE s=? AND item IS NOT NULL ORDER BY rowid';
     const rows = limit === undefined ? this.sql(query).all(s) : this.sql(query + ' LIMIT ?').all(s, limit);
-    return rows.map((row) => JSON.parse(String(row.item)));
+    return rows.map(row => inputItem(row.item, row.id));
   }
   enqueue(s: string, item: EngineQueueItem, position: 'head' | 'tail' = 'tail') {
     // 普通消息仍由 SQLite 分配 rowid；仅续接说明占用现有队首之前的位置。
@@ -723,9 +732,14 @@ export class Store {
   }
   turnInput(s: string, id: string): { id: string; text: string }[] {
     const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
-    const ids = row ? (JSON.parse(String(row.data)) as Turn).messageIds : [];
-    return ids.map(id => ({ id, text: ((this.detail(s, id)?.content ?? []) as EngineQueueItem['content'])
-      .map(part => part.type === 'text' ? part.text : part.path ? `@"${part.path}"` : '[图片]').join('') }));
+    const ids = row ? turnMessages(row.data) : [];
+    return ids.map(id => {
+      const frame = this.detail(s, id);
+      if (frame === null) return { id, text: '' };
+      const parts: unknown = frame.content;
+      if (!content(parts)) throw new DamagedRecord('用户帧损坏');
+      return { id, text: parts.map(part => part.type === 'text' ? part.text : part.path ? `@"${part.path}"` : '[图片]').join('') };
+    });
   }
   /** 已结束的回合也算，不用首轮崩溃恢复的判据。 */
   hasAnyTurn(s: string): boolean { return !!this.sql(anyTurn).get(s); }
@@ -799,7 +813,10 @@ export class Store {
   detail(s: string, id: string) {
     const row = this.sql('SELECT data FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?)')
       .get(s, s, id);
-    return row ? JSON.parse(String(row.data)) : null;
+    if (!row) return null;
+    const frame = JSON.parse(String(row.data));
+    if (!frame || typeof frame.type !== 'string') throw new DamagedRecord('历史帧损坏');
+    return frame;
   }
 
   page(s: string, q: HistoryQuery): HistoryPage {

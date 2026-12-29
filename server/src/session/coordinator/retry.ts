@@ -3,6 +3,7 @@ import type { RunnerStopInfo } from '../../claude/runnerTypes.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import { scheduler } from '../../scheduler/index.js';
 import type { DrainPorts, Drains } from './drain.js';
+import { decide } from './occupancy.js';
 import type { Recovery, RecoveryPorts } from './recovery.js';
 import { due, dueRetry, idleForRetry, retryAttempt, scheduleStop } from './retryPolicy.js';
 
@@ -216,7 +217,6 @@ export class Retry {
 
   async now(id: string): Promise<Result> {
     if (!this.p.stops) return { ok: false, error: '未启用重试记录' };
-    if (this.p.switching(id)) return { ok: false, error: '会话正在切换账号' };
     const info = this.p.stops.get(id);
     return info ? this.execute(id, info) : { ok: false, error: '该会话没有停止记录' };
   }
@@ -236,14 +236,24 @@ export class Retry {
     const paused = () => this.closed || epoch !== this.actions.epoch() || this.drains.isDraining(id) || this.drains.isHolding(id);
     const changed = { ok: false, error: '会话状态已变更' };
     const busy = { ok: false, error: '会话正在执行中，无法重试' };
-    if (this.p.purging(id)) return { ok: false, error: '会话正在永久删除' };
-    if (!stops || paused()) return { ok: false, error: '服务正在关闭' };
+    if (!stops || this.closed) return { ok: false, error: '服务正在关闭' };
+    while (!restored) {
+      const decision = this.drains.admit(id, 'retry');
+      if (decision.action === 'wait') {
+        if (!await this.drains.waitReplacement(id)) return changed;
+        continue;
+      }
+      if (decision.action === 'reject' && !this.drains.occupants(id).includes('unknown')) return { ok: false, error: decision.error };
+      break;
+    }
+    if (paused()) return { ok: false, error: '服务正在关闭' };
     if (retrying.has(id)) return { ok: false, error: '正在重试中' };
     if (!stops.isCurrent(id, expected)) return { ok: false, error: '停止记录已变更' };
     if (dual.local.mailbox.hasBlockedDelivery(id)) {
       await this.recovery.resumeSession(id, 'deliver-only', 'restart');
-      return dual.local.mailbox.hasBlockedDelivery(id)
-        ? { ok: false, error: '上一条消息可能没有送达，请选择重新发送或放弃' } : { ok: true };
+      const decision = this.drains.admit(id, 'retry');
+      return dual.local.mailbox.hasBlockedDelivery(id) && decision.action === 'reject'
+        ? { ok: false, error: decision.error } : { ok: true };
     }
     if (!this.idle(id, restored)) return busy;
     retrying.add(id);
@@ -261,6 +271,15 @@ export class Retry {
       if (!cwd && sessions?.findCwd) {
         try { cwd = (await sessions.findCwd(id)) ?? undefined; } catch { /* 查不到按放弃处理 */ }
       }
+      // 借号切回的续跑不拦自己；新建执行器的 starting 也不是另一轮。
+      const check = (owner?: V2MainEngine) => decide(this.drains.occupants(id).filter(f =>
+        !(restored && f === 'quota-compact') && !(f === 'turn' && owner?.status === 'starting' && runners.get(id) === owner)), 'retry');
+      for (;;) {
+        const decision = check();
+        if (decision.action === 'reject') return { ok: false, error: decision.error };
+        if (decision.action !== 'wait') break;
+        if (!await this.drains.waitReplacement(id)) return changed;
+      }
       if (paused() || this.p.purging(id) || !stops.isCurrent(id, expected) || current !== runners.get(id) ||
           (cwdOf.has(id) && cwdOf.get(id) !== cwd) || !bound()) return changed;
       if (!cwd) {
@@ -273,8 +292,14 @@ export class Retry {
       const aligned = this.actions.align(id, config);
       if (!bound() || paused() || !stops.isCurrent(id, expected)) return changed;
       const owner = runner = this.p.acquire(id, cwd, aligned);
+      let rejection: string | undefined;
+      let replacing: Promise<void> | undefined;
       const ready = () => {
         this.actions.check(id, owner);
+        const decision = check(owner);
+        if (decision.action === 'reject') rejection = decision.error;
+        if (decision.action === 'wait') replacing = this.drains.replacement(id);
+        if (decision.action !== 'allow') return false;
         return bound() && owner.cwd === cwd && owner.accountId === (account?.id ?? this.actions.defaultAccount) &&
           cwdOf.get(id) === cwd && runners.get(id) === owner && !owner.exited && !paused() && !this.p.purging(id) &&
           !this.host.flow(id).handoff && (restored ? this.actions.restored(id, restored) && !restored.cancelled : !this.host.flow(id).quota) &&
@@ -287,7 +312,13 @@ export class Retry {
       if (!written) return changed;
       delivery = this.delivery(id, written);
       delivery.bind(owner);
-      if (!ready() || !await owner.retryHead(retryPromptText(expected.kind), aligned, ready)) throw new Error('会话状态已变更，重试未发送');
+      for (;;) {
+        replacing = undefined;
+        if (ready() && await owner.retryHead(retryPromptText(expected.kind), aligned, ready)) break;
+        if (rejection || !replacing || dual.local.mailbox.hasBlockedDelivery(id)) throw new Error(rejection ?? '会话状态已变更，重试未发送');
+        // 不在引擎串行链中等待它退出。
+        if (!await this.drains.waitReplacement(id, replacing)) throw new Error('会话状态已变更，重试未发送');
+      }
       if (paused() || !bound() || !stops.isCurrent(id, written)) return changed;
       this.actions.release(id);
       return { ok: true };

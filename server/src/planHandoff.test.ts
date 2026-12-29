@@ -2,12 +2,12 @@ import { setTestRunning } from './session/sessionFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { appendHandoff, HANDOFF_BLOCK, planHandoffMessage, stripHandoff, type PendingPrompt, type ServerMsg } from '@cosyee/shared';
 import { Manager, type PlanStore } from './claude/manager.js';
 import { Pins } from './pins.js';
 import { SessionStore } from './session/store.js';
-import { testSessions } from './session/sessionFixture.js';
+import { runningPins, testSessions } from './session/sessionFixture.js';
 import { stripAdded } from './engine/shared/history.js';
 import { DotState } from './state.js';
 import { StateStore, type PlanOrigin, type PlanRecord } from './workspaces.js';
@@ -92,6 +92,17 @@ describe('Manager.planHandoff', () => {
     expect(config).toEqual({ model: 'opus', effort: 'high' });
     expect(opts).toMatchObject({ isNew: true });
     expect(text).toBe(planHandoffMessage({ plan: '# 计划', planFilePath: '/p/plan.md', transcript: path.join(dir, 's.jsonl') }));
+  });
+
+  it('协调器计划卡交接查记录期间请求失效，不中断、不绑号、不发送', async () => {
+    const prompts: PendingPrompt[] = [{ kind: 'plan', id: 'p1', at: 1, plan: '执行计划' }];
+    const { m, fake, sent, bound } = setup(prompts, async () => { prompts.length = 0; return null; });
+    await expect(m.coordinator.run({ type: 'handoff', sessionId: SID, promptId: 'p1' }, { by: 'user' }))
+      .rejects.toMatchObject({ status: 409, message: '计划请求已失效' });
+    expect(fake.interrupted).toBe(0);
+    expect(bound).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(m).not.toHaveProperty('executePlanHandoff');
   });
 
   it('计划正文为空时读计划文件；找不到会话记录就省略那一行', async () => {
@@ -348,8 +359,10 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     expect(dots.getInflight(SID)).toBeNull();
     expect(pins.kind(SID)).toBeNull();
     expect(pins.kind(newId)).toBe('auto');
-    expect(broadcasts.some((b) => b.t === 'sidebar.changed')).toBe(true);
-    expect(broadcasts.some((b) => b.t === 'sessions.changed')).toBe(true);
+    m.changes.flush();
+    expect(broadcasts.filter(b => b.t === 'sessions.changed')).toMatchObject([
+      { dirs: [dir], scopes: ['pins'] },
+    ]);
 
     // 模拟原会话中断后的回合结束（无订阅者）：不出现蓝点，也不重新自动置顶
     setTestRunning(dots, SID, false);
@@ -444,10 +457,11 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     pins.dispose();
   });
 
-  it('Transcripts.placeholder 透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', () => {
+  it('置顶占位透出 plan / planHandoffs / planFrom / persistent，为空时不带字段', async () => {
     const stateStore = stores.track(new StateStore(path.join(dir, 'state-sess.json')));
     const dots = new DotState(stateStore);
     const sessions = testSessions(dots, {
+      pins: runningPins(dir, SID, '22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333'),
       isDeleted: () => false,
       pinKind: () => null,
       planOf: (id) =>
@@ -463,19 +477,21 @@ describe('Manager 计划记录与 planHandoff 状态/置顶联动', () => {
     });
 
     onTestFinished(() => sessions.transcripts.titles.close());
-    const withPlan = sessions.placeholder(SID, dir)!;
+    vi.spyOn(sessions, 'locate').mockResolvedValue(null);
+    const rows = await sessions.pins();
+    const withPlan = rows[0]!;
     expect(withPlan.plan).toEqual({ status: 'handoff', toolUseId: 'tu_1', handoffTo: '22222222-2222-4222-8222-222222222222', at: 100 });
     expect(withPlan.planHandoffs).toEqual([{ toolUseId: 'tu_1', to: '22222222-2222-4222-8222-222222222222' }]);
     expect(withPlan.planFrom).toBeUndefined();
     expect(withPlan.persistent).toBe(2);
 
-    const other = sessions.placeholder('22222222-2222-4222-8222-222222222222', dir)!;
+    const other = rows[1]!;
     expect('plan' in other).toBe(false);
     expect('planHandoffs' in other).toBe(false);
     expect('planFrom' in other).toBe(false);
     expect('persistent' in other).toBe(false);
     expect(withPlan.origin).toBeUndefined();
-    expect(sessions.placeholder('33333333-3333-4333-8333-333333333333', dir)!.origin).toEqual({ sessionId: SID, kind: 'handoff' });
+    expect(rows[2]!.origin).toEqual({ sessionId: SID, kind: 'handoff' });
   });
 
   it('订阅快照在 waiting 有值时补发 t:"waiting"', async () => {
