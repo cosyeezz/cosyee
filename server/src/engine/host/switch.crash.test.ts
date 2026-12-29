@@ -57,6 +57,51 @@ async function settled(h: Host, to: string, first = 'HOLD 进行中') {
   expect(f.starts().at(-1)).toMatchObject({ account: to === B ? `claude-${B}` : 'claude', resume: true });
 }
 
+it('额度重置自动换号拿不到原账号租约时不排空也不改绑', async () => {
+  const h = await hello();
+  h.sessionStore.bind(SID, { engine: 'claude', accountId: A });
+  h.stops.set(SID, { kind: 'rate_limit', reason: '额度不足', attempts: 0, state: 'waiting', at: Date.now(), onReset: 'switch' });
+  const release = vi.fn();
+  Object.assign(h.manager, { useAccount: ({ id }: { id: string }) => id === B ? { release } : null });
+  const drain = vi.spyOn(h.manager.coordinator, 'drainSession');
+  const result = await h.manager.switchSessionAccount(SID, B, { run: true });
+  expect(drain).not.toHaveBeenCalled();
+  expect(result).toMatchObject({ ok: false, code: 409, error: '会话账号不可用，请重新选择账号' });
+  expect(release).toHaveBeenCalledOnce();
+  expect([account(h), bound(h)]).toEqual([A, A]);
+});
+
+it('换号排空期间出现未确认投递时保留原件并拒绝迁移', async () => {
+  const h = await hello();
+  const coordinator = h.manager.coordinator;
+  const drain = coordinator.drainSession.bind(coordinator);
+  const item = { messageId: M(2), content: [{ type: 'text' as const, text: '待确认' }], mode: 'queue' as const, at: Date.now() };
+  vi.spyOn(coordinator, 'drainSession').mockImplementationOnce(async (...params) => {
+    const outcome = await drain(...params);
+    h.store.enqueue(SID, item);
+    h.store.receipts.reserve(SID, 'attempt', [item]);
+    h.stops.set(SID, { kind: 'fatal', reason: '未确认', attempts: 0, state: 'stopped', at: Date.now(), undelivered: item.messageId });
+    return outcome;
+  });
+  expect(await swap(h, B, false)).toMatchObject({ ok: false, code: 409, error: '上次投递尚未确认，暂时无法切换账号' });
+  expect(h.dual.local.mailbox.entries(SID)).toMatchObject([{ id: item.messageId, state: 'unknown' }]);
+  expect([account(h), bound(h)]).toEqual([A, A]);
+  expect(h.store.intents('switch', SID)).toEqual([]);
+});
+
+it('排空完成后等待原生压缩时取消换号返回已取消而非迁移失败', async () => {
+  const h = await hello();
+  const m = h.manager;
+  m['compression'].apply(SID, { phase: 'compact', origin: 'native', startedAt: Date.now() });
+  const result = swap(h, B, false);
+  await until(() => !!m['activeAccountSwitches'].get(SID)?.wakeCompact);
+  expect(m.cancelSessionSwitch(SID)).toBe(true);
+  expect(await result).toMatchObject({ ok: false, code: 409, error: '已取消切换' });
+  expect([account(h), bound(h)]).toEqual([A, A]);
+  expect(h.store.intents('switch', SID)).toEqual([]);
+  expect(m.coordinator.isDraining(SID)).toBe(false);
+});
+
 it('真实排空后账号复验失败，立即断电重启也没有残留换号意图', async () => {
   const h = await hello();
   const accounts = h.manager['accounts']!;
